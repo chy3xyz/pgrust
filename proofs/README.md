@@ -16,15 +16,19 @@ theorem, with its bounds recorded in the ledger.
 
 ## Headline results
 
-Counted from `USER_FACING_FUNCTIONS.tsv` at this commit (3,400 rows;
-3,189 unique oids — the current ledger has 211 duplicate-oid rows and
-`check-ledger-completeness.py` fails; see
-`docs/production/verification-gaps.md`):
+Counted from `USER_FACING_FUNCTIONS.tsv` at this commit (3,189 rows;
+3,189 unique oids — the 211 duplicate-oid rows were reconciled and
+removed in the ledger repair, and `check-ledger-completeness.py` passes;
+see `LEDGER-REPAIR-NOTES.md` and
+`LEDGER-DUPLICATE-RECONCILIATION.tsv`):
 
-- **1,397 functions proved** equivalent to the verbatim C (status
-  `proved(...)`, bounds in each row), plus 466 more covered by exhaustive
-  or mass-sampled *native differential* testing where the solver walls
-  (`tested(differential)` — weaker than proof, recorded as such).
+- **1,336 functions proved** equivalent to the verbatim C (status
+  `proved(...)`, bounds in each row), plus 466 rows with a `tested(...)`
+  verdict covering exhaustive or mass-sampled *native differential*
+  testing where the solver walls (429 `tested(differential)` and 37
+  `tested(exhaustive)`; weaker than proof, recorded as such). A further
+  63 `proved(...)` rows also carry a `+ tested(...)` evidence clause in
+  their status.
 - **The campaign found 12 real divergence findings: 8 pgrust bugs and
   4 upstream PostgreSQL bugs.** (One site — `money` division at
   `MIN/-1` — contributed one finding to each column: the pgrust side
@@ -108,8 +112,23 @@ platform split the cross-platform suite replication exposed.
   standard remedies). Read this before writing a new harness.
 - `LEDGER-AUDIT-2026-07-28.md` — mechanical completeness audit of the
   ledger against the `pg_proc` catalog.
+- `LEDGER-REPAIR-NOTES.md` — before/after counts, duplicate reconciliation
+  methodology, and open catalog-drift items for the repaired ledger
+  baseline.
+- `LEDGER-DUPLICATE-RECONCILIATION.tsv` — per-oid record of all 211
+  removed duplicate rows: retained/dropped original line numbers, rule,
+  evidence, and both statuses for review.
 - `PROVENANCE-AUDIT.md` — fetch-and-diff audit of every vendored C file
   against `REL_18_STABLE`.
+
+**Open catalog drift:** `canonical.rs` is generated from PostgreSQL
+18.3, while the repository also carries a PostgreSQL 18.6 catalog
+reference (`crates/postgres-18.6-reference/`) and 44 PG 18.6-only
+internal functions are in the ledger. `check-ledger-completeness.py`
+tracks those 44 explicitly as `PG186_CATALOG_EXTRAS` (verified against
+the 18.6 `pg_proc.dat` reference) rather than silently accepting them;
+regenerating `canonical.rs` from 18.6 or pinning the ledger target
+catalog version remains open (see `LEDGER-REPAIR-NOTES.md`).
 - `<family>/` — one standalone harness crate per function family
   (e.g. `utf8/`, `geo-cmp/`, `mbconv/`). Each crate: `Cargo.toml`
   (path-dependency on the **real shipped pgrust crate**, plus a
