@@ -7,18 +7,20 @@ replication, WAL/archiver).
 
 ## Method and verification boundary
 
-This snapshot was produced by **reading production code and existing tests** and
-by adding one targeted regression module. It is **not** a test-execution pass:
+This snapshot was initially produced by **reading production code and existing
+tests** and adding one targeted regression module. **Update (later on
+2026-12-22):** after `cargo fetch --locked` populated the dependency cache and
+a macOS arm64 dev build was available, the full QA suite compiled and passed
+(`cargo test --locked --offline -p pgrc_qa --test pgrc_qa_suite`: **43 passed,
+0 failed**, including all three new `t_dml_compaction` tests; see
+`docs/production/columnar-test-plan.md`). The earlier snapshot boundary:
 
-- No Rust build/test was run to completion in this worktree. The local Cargo
-  cache lacks `cc v1.4.0`, and network installs are disallowed. The attempted
-  command was
-  `cargo check -p pgrc_qa --test pgrc_qa_suite --locked --offline`
-  (failed in dependency resolution before compiling; see
-  `docs/production/columnar-test-plan.md`).
+- No Rust build/test was run to completion in the initial worktree (missing
+  local `cc v1.4.0`; network installs disallowed at that time).
 - New tests in
   `crates/backend/access/pgrcolumnar/pgrc_qa/tests/dml_compaction.rs` were
-  syntax/format checked with `rustfmt --edition 2021 --check` only.
+  syntax/format checked with `rustfmt --edition 2021 --check` initially,
+  then compiled and executed in the later live run above.
 - The existing isolation overlay under `regress/isolation-overlay/` contains
   pgrcolumnar specs and expected outputs, but **no runnable driver** is present
   in this checkout (`scripts/pgrc-isolation.sh` and several referenced

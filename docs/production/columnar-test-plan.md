@@ -192,7 +192,24 @@ cargo test -p indexcmds --lib pgrc_index_check --locked
 
 ## Local snapshot blockers / what was attempted
 
-- Attempted (2026-12-22, in this worktree):
+### Later live run (2026-12-22): compiled and passed
+
+After `cargo fetch --locked` populated the dependency cache and a macOS arm64
+dev build was available, the full QA suite was compiled and executed in the
+dev worktree:
+
+```bash
+cargo test --locked --offline -p pgrc_qa --test pgrc_qa_suite
+```
+
+Result: **43 passed; 0 failed; 0 ignored** (1.03 s), including all three new
+`t_dml_compaction` tests:
+`delete_vector_visibility_replace_and_compaction_after_delete`,
+`null_duplicate_and_empty_batch_roundtrip`, and
+`ddl_add_drop_column_manifest_evolution`. The earlier blocked attempt below is
+kept for historical accuracy.
+
+- Attempted earlier (2026-12-22, before `cargo fetch`):
 
   ```bash
   time cargo check -p pgrc_qa --test pgrc_qa_suite --locked --offline
