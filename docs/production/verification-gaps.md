@@ -28,6 +28,13 @@ verify. It is not a verification pass.
   Silicon / arm64, nightly + `workflow_dispatch`, 25 min). It runs the fast
   Python/doc static lanes and `/bin/bash -n`/`py_compile` checks under the
   stock macOS bash 3.2 toolchain; see §(d).
+- W29 update: a weekly Linux live smoke workflow
+  `.github/workflows/live-smoke.yml` (Ubuntu 24.04 x86_64, weekly +
+  `workflow_dispatch`, 60 min) builds pgrust with `--profile fast-profile`
+  (default features) and runs `scripts/ci/live-pgrust-drills.sh` with
+  `--modes core,columnar,health,supervisor`; see §(d). Live pgrust drills are
+  now partially CI-wired; backup-restore, replication, PITR, upgrade, and soak
+  remain unwired, and the workflow has not yet executed on GitHub Actions.
 - All counts below were collected from this checkout with read-only shell
   commands; no Rust workspace build or proof suite was run while writing this
   inventory.
@@ -44,7 +51,7 @@ verify. It is not a verification pass.
 | `crates/bin/fuzzgen/` | Yes — `cargo test -p fuzzgen --locked` and offline `sitediff smoke --dry-run`; live modes need servers | Gate: `fuzzgen` (offline modes only) |
 | `regress/isolation-overlay/` | **No** — specs/expected/schedule data only, no executable driver in this checkout | Explicit GAP: lane exits 78; workflow annotates a warning |
 | Existing workspace PR lanes | `xtask` hygiene and the 8-crate `ci.yml` test subset | Re-run nightly; full workspace tests/sanitizers **not wired** |
-| Operational scripts (`scripts/ops`, `scripts/replication`, `scripts/soak`, `scripts/bench`, `scripts/release`, `deploy/**`) | Static lint + offline help/dry-run/plan smoke; backup/restore/PITR and native-to-native replication drills run live in `native-pg18-drills` (Docker `postgres:18`); pgrust live modes need a built pgrust server | Gate: `script-lint` + `script-dry-runs` in nightly `script-gates`; native PG18 reference drills in `native-pg18-drills`; live pgrust drills not wired |
+| Operational scripts (`scripts/ops`, `scripts/replication`, `scripts/soak`, `scripts/bench`, `scripts/release`, `deploy/**`) | Static lint + offline help/dry-run/plan smoke; backup/restore/PITR and native-to-native replication drills run live in `native-pg18-drills` (Docker `postgres:18`); pgrust live modes need a built pgrust server | Gate: `script-lint` + `script-dry-runs` in nightly `script-gates`; native PG18 reference drills in `native-pg18-drills`; live pgrust drills partially wired in weekly `live-smoke` (`core,columnar,health,supervisor` only; backup-restore/replication/PITR/upgrade/soak not wired) |
 
 ## (a) Referenced-but-missing files, scripts, and docs
 
@@ -347,7 +354,8 @@ pgrust runtime backup/restore/PITR, logical subscriber, physical replica,
 promotion, soak/bench, healthcheck, and supervisor behavior remain
 NEEDS-VERIFICATION. The logical/physical invocations use native-pg18
 `--target-flavor native` / `--replica-flavor native` self-checks only and are
-not pgrust compatibility evidence. Live pgrust drills remain unwired.
+not pgrust compatibility evidence. Live pgrust drills were still unwired at
+W19; see the W29 `live-smoke` job below for the partial Linux smoke.
 
 ### W23 macOS (Apple Silicon/arm64) nightly static gates job
 
@@ -377,6 +385,38 @@ The macOS job deliberately does **not** install Homebrew packages or
 shellcheck/actionlint/YAML gate (and exits 78 if shellcheck is missing); the
 macOS job covers only its `/bin/bash -n` and `py_compile` portions directly.
 Operational-script dry-run smoke checks remain Ubuntu-only.
+
+### W29 Linux live pgrust smoke job (partial live-drill wiring)
+
+`.github/workflows/live-smoke.yml` (weekly Sunday 04:17 UTC + `workflow_dispatch`;
+single `live-smoke` job on `ubuntu-24.04`, `timeout-minutes: 60`,
+`permissions: contents: read`) builds pgrust on Linux and runs the live harness
+against the freshly built binaries:
+
+- checks out the repo, installs Rust 1.96.0 via `dtolnay/rust-toolchain` and
+  `Swatinem/rust-cache@v2` (`shared-key: live-smoke`), and installs
+  `build-essential pkg-config libre2-dev libssl-dev` via apt;
+- runs `bash -n scripts/ci/live-pgrust-drills.sh`;
+- builds `cargo build --locked --profile fast-profile -p main_main -p initdb
+  -p psql` with **default features only** (no `main_main/full`, so the
+  Snowball stemmers/contrib/vendored OpenSSL are skipped; `native-code`,
+  `pagepool-global`, and `pgrcolumnar` are included);
+- runs `scripts/ci/live-pgrust-drills.sh --bin-dir target/fast-profile --modes
+  core,columnar,health,supervisor --timeout 180 --report
+  "$RUNNER_TEMP/pgrust-live-report.md" --json-report
+  "$RUNNER_TEMP/pgrust-live-report.json"`, appends the Markdown report to
+  `$GITHUB_STEP_SUMMARY`, and uploads both reports as the
+  `live-pgrust-report` artifact (`if: always()`).
+
+Covered by this job: `core`, `columnar`, `health`, and `supervisor` (including
+`pgrust-supervisor.sh --check` configuration validation only). Not covered in
+CI: `backup-restore` (omitted from `--modes`; needs official PostgreSQL 18
+tools), `pitr` (gated/experimental), replication/failover, upgrade, long
+connection/RSS soak, crash injection, the shipped `main_main/full` release
+build (release workflow), and Linux aarch64. **No GitHub Actions run evidence
+is recorded in this checkout**; the workflow has not yet been executed, so the
+local macOS live result in `docs/production/live-verification.md` remains the
+only recorded live smoke run.
 
 ## (e) Recommended next steps (ordered by production impact)
 
@@ -417,7 +457,9 @@ Operational-script dry-run smoke checks remain Ubuntu-only.
 7. **P1 — wire live pgrust drills.** The nightly `native-pg18-drills` job now
    executes `scripts/ops` backup/restore/PITR and the native-to-native
    replication self-checks inside `postgres:18` (official PG18 reference paths
-   only). Next, add scheduled live pgrust drills (logical subscriber, physical
-   replica, soak, bench, healthcheck, supervisor) against a built pgrust
-   server while keeping native PG18 as the source-of-truth reference. The W15
-   script gates still only lint and dry-run smoke-test these tools.
+   only). W29 adds the weekly Linux `live-smoke` job for pgrust
+   `core`/`columnar`/`health`/`supervisor`; next, extend scheduled live pgrust
+   drills to logical subscriber, physical replica, backup/restore with PG18
+   tools, upgrade, soak, and bench against a built pgrust server while keeping
+   native PG18 as the source-of-truth reference. The W15 script gates still
+   only lint and dry-run smoke-test these tools.
