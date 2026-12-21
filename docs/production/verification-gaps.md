@@ -8,6 +8,9 @@ verify. It is not a verification pass.
 - Local entry point: `scripts/ci/verify-all.sh` (`--list`, `--lane <name>`).
 - Nightly workflow: `.github/workflows/nightly.yml` (Ubuntu, nightly +
   `workflow_dispatch`).
+- W15 update: nightly also runs a `script-gates` job (Ubuntu 24.04, 30 min)
+  covering `script-lint` and `script-dry-runs`; see §(d). Live pgrust drills
+  are still not wired.
 - All counts below were collected from this checkout with read-only shell
   commands; no Rust workspace build or proof suite was run while writing this
   inventory.
@@ -24,6 +27,7 @@ verify. It is not a verification pass.
 | `crates/bin/fuzzgen/` | Yes — `cargo test -p fuzzgen --locked` and offline `sitediff smoke --dry-run`; live modes need servers | Gate: `fuzzgen` (offline modes only) |
 | `regress/isolation-overlay/` | **No** — specs/expected/schedule data only, no executable driver in this checkout | Explicit GAP: lane exits 78; workflow annotates a warning |
 | Existing workspace PR lanes | `xtask` hygiene and the 8-crate `ci.yml` test subset | Re-run nightly; full workspace tests/sanitizers **not wired** |
+| Operational scripts (`scripts/ops`, `scripts/replication`, `scripts/soak`, `scripts/bench`, `scripts/release`, `deploy/**`) | Static lint + offline help/dry-run/plan smoke only; live modes need PostgreSQL 18 / pgrust servers | Gate: `script-lint` + `script-dry-runs` in nightly `script-gates` (no server) |
 
 ## (a) Referenced-but-missing files, scripts, and docs
 
@@ -238,7 +242,45 @@ The full 943-member workspace test suite is not run (build cost/time);
 `scripts/pagepool-tsan.sh` and other sanitizer wrappers referenced by code
 are absent, so no sanitizer gate is wired.
 
-## (d) Recommended next steps (ordered by production impact)
+## (d) Script gates wired by W15 (and remaining live-drill gaps)
+
+The nightly `script-gates` job (Ubuntu 24.04, 30 min) runs two new
+`scripts/ci/verify-all.sh` lanes without building or starting pgrust:
+
+- `script-lint`: `bash -n` on all tracked `*.sh`; `shellcheck` scoped to
+  `scripts/{ci,ops,replication,soak,bench,release}` and `deploy/**` (legacy
+  `scripts/pg-reference.sh` and `scripts/termux-dev-env.sh` are excluded so
+  unrelated pre-existing findings do not fail the gate); YAML parse of all
+  `.github/workflows/*.yml` via Ruby (or `python3` + PyYAML if Ruby is
+  absent); `actionlint` using a local binary when present, otherwise
+  `docker run --rm -v "$PWD:/repo" -w /repo rhysd/actionlint:latest`, with a
+  clear SKIP message if neither is available; and `python3 -m py_compile` on
+  every tracked `*.py` (bytecode cache redirected to a temp prefix).
+- `script-dry-runs`: `--help` for every `scripts/ops/*.sh` and
+  `scripts/replication/*.sh`; `scripts/soak/connection_soak.sh --dry-run`;
+  `scripts/bench/reproducible_bench.sh --plan --database bench_test --schema
+  w11_bench`; `scripts/release/build_release.sh --help`;
+  `deploy/monitoring/healthcheck.sh --help`;
+  `deploy/supervisor/pgrust-supervisor.sh --help` plus a temp-dir `--check`
+  with a dummy executable and `PGRUST_SKIP_DATA_CHECK=1
+  PGRUST_ALLOW_LOW_STACK=1`.
+
+GitHub hosted `ubuntu-24.04` provides `bash`, `python3`, `ruby`, `git`,
+`shellcheck`, and Docker; the workflow still installs `shellcheck` via apt if
+it is absent. `psql`/`pgbench` are not assumed: the soak/bench dry-run and
+plan modes report missing tools as warnings without contacting a server.
+
+Remaining gaps (unchanged): the operational scripts' real execution paths are
+not exercised in CI. In particular `scripts/ops` backup/restore/PITR/logical
+upgrade `--dry-run` validates a live source connection and PostgreSQL 18
+client tools, and the replication drills, soak/bench run modes, healthcheck,
+and supervisor run mode need live PostgreSQL 18 or pgrust servers. A
+`native-pg18-drills` job using a `postgres:18` service/container was
+deliberately not added yet because it needs a matching PostgreSQL 18 client
+toolchain on the runner or in-container orchestration and could not be
+validated end-to-end in this branch. Live pgrust drills remain unwired.
+
+## (e) Recommended next steps (ordered by production impact)
 
 1. **P0 — repair the proof ledger/audit and make it gating.** Reconcile the
    211 duplicate ledger oids and 44 unexplained oids in
@@ -272,3 +314,9 @@ are absent, so no sanitizer gate is wired.
    `crates/context/`, missing `scripts/gravity-*` helpers, and the stale
    `scripts/pg-reference/README.md` gitignore claim; add a CI doc-reference
    existence check so new missing paths fail fast.
+7. **P1 — wire live PostgreSQL 18 and live pgrust drills.** Add a scheduled
+   `native-pg18-drills` job (official `postgres:18` service/container plus
+   PostgreSQL 18 client tools) to exercise `scripts/ops` backup/restore/PITR
+   and then wire live pgrust drills (replication, soak, bench, healthcheck,
+   supervisor) against a built server. The W15 script gates only lint and
+   dry-run smoke-test these tools today.
