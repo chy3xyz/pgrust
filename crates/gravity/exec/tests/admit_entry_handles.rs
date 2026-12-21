@@ -1,10 +1,13 @@
-use gravity_exec::admit::entry::instrument::{prune_result, root_rows, rti_unpruned};
+use gravity_exec::admit::entry::instrument::{
+    never_executed_rows, prune_result, root_rows, rti_unpruned,
+};
 use gravity_exec::admit::entry::{decode, encode, is_ours, refusal, MAX_DESCS};
+use types_core::instrument::GravityNodeRows;
 use types_nodes::nodes_enums::CmdType;
 use types_portal::QueryDescHandle;
 use types_slot::{
     EXEC_FLAG_BACKWARD, EXEC_FLAG_EXPLAIN_GENERIC, EXEC_FLAG_EXPLAIN_ONLY, EXEC_FLAG_MARK,
-    EXEC_FLAG_REWIND,
+    EXEC_FLAG_REWIND, EXEC_FLAG_WITH_NO_DATA,
 };
 
 #[test]
@@ -113,6 +116,25 @@ fn the_root_counts_the_statements_rows_or_is_not_counted() {
         "not done: not counted"
     );
     assert_eq!(root_rows(Some(false), false, false, false, 0), None);
+}
+
+/// A plan PostgreSQL never ran at all (EXPLAIN ANALYZE CREATE TABLE AS ... WITH NO DATA) reports 0 rows and 0 loops for
+/// every node, which the printer renders as `(never executed)`, not as `(actual: not counted)`. Other flags do not mark
+/// a plan never executed.
+#[test]
+fn with_no_data_nodes_are_never_executed_not_uncounted() {
+    assert_eq!(
+        never_executed_rows(EXEC_FLAG_WITH_NO_DATA),
+        Some(GravityNodeRows::Counted {
+            rows: 0.0,
+            loops: 0.0
+        })
+    );
+    assert_eq!(never_executed_rows(0), None);
+    assert_eq!(
+        never_executed_rows(EXEC_FLAG_EXPLAIN_ONLY | EXEC_FLAG_EXPLAIN_GENERIC),
+        None
+    );
 }
 
 /// EXPLAIN ANALYZE of run-time pruning (entry.md §4): the served desc answers PostgreSQL's initial pruning results, an
