@@ -12,6 +12,7 @@
 #   P0/P1 PITR reference: pitr_drill.sh with local WAL archiving
 #   P1    logical replication self-check: logical_drill.sh --target-flavor native
 #   P1    physical failover self-check: physical_failover_drill.sh --replica-flavor native
+#   P0    fault-injection matrix: fault_injection_drill.sh (native PG18 reference)
 #
 # Safety:
 #   - Uses disposable clusters under a private mktemp run directory, non-default
@@ -112,6 +113,10 @@ with official PostgreSQL 18 server/client binaries):
   4. P1 physical streaming/failover self-check:
      physical_failover_drill.sh --replica-flavor native (native PG18 primary
      and native PG18 replica, including native promotion; NOT pgrust evidence).
+  5. P0 fault-injection crash/data-safety matrix (native PG18 reference):
+     fault_injection_drill.sh --target-flavor native (kill9, page_corruption,
+     wal_truncate, wal_corruption, checkpoint_interrupt PASS; enospc/eio/fsync
+     explicit SKIP with reasons). No pgrust binary is exercised.
 
 Scope: this job produces evidence for the official PostgreSQL 18 reference
 paths and the drill scripts. No pgrust binary is built or exercised; pgrust
@@ -275,6 +280,7 @@ REQUIRED_REPO_SCRIPTS=(
     scripts/ops/backup_logical.sh
     scripts/ops/restore_drill.sh
     scripts/ops/pitr_drill.sh
+    scripts/ops/fault_injection_drill.sh
     scripts/replication/logical_drill.sh
     scripts/replication/physical_failover_drill.sh
 )
@@ -632,6 +638,49 @@ step_pitr() {
 }
 
 # shellcheck disable=SC2329
+step_fault_injection() {
+    local dir="$RUN_DIR/p0-fault-injection"
+    local log="$dir/fault.log"
+    local report="$dir/fault-report.md"
+    local json="$dir/fault-report.json"
+    local pass_count skip_count fail_count mode_count
+
+    mkdir -p -- "$dir"
+    run_logged "$log" bash "$ROOT_DIR/scripts/ops/fault_injection_drill.sh" \
+        --pg-bin "$PG_BIN_USE" \
+        --target-flavor native \
+        --work-dir "$dir" --timeout "$TIMEOUT" \
+        --report "$report" --json-report "$json"
+
+    if [ ! -s "$json" ]; then
+        die "fault_injection_drill.sh did not write a JSON report: $json"
+    fi
+    if ! grep -q '"kind": "fault-injection-drill"' "$json" || \
+       ! grep -q '"target_flavor": "native"' "$json"; then
+        tail -n 80 "$json" >&2 || true
+        die "fault_injection_drill.sh report has unexpected kind or target flavor"
+    fi
+    if grep -q '"status": "FAIL"' "$json"; then
+        tail -n 80 "$json" >&2 || true
+        die "fault_injection_drill.sh reported a FAIL mode"
+    fi
+    if ! grep -q '"status": "PASS_WITH_SKIPS"' "$json" && \
+       ! grep -q '"status": "PASS"' "$json"; then
+        tail -n 80 "$json" >&2 || true
+        die "fault_injection_drill.sh report status is not PASS/PASS_WITH_SKIPS"
+    fi
+    mode_count=$(grep -c '"name": "' "$json" || true)
+    pass_count=$(grep '"name": "' "$json" | grep -c '"status": "PASS"' || true)
+    skip_count=$(grep '"name": "' "$json" | grep -c '"status": "SKIP"' || true)
+    fail_count=$(grep '"name": "' "$json" | grep -c '"status": "FAIL"' || true)
+    if [ "$mode_count" -lt 8 ] || [ "$pass_count" -lt 5 ] || [ "$skip_count" -lt 3 ] || [ "$fail_count" -ne 0 ]; then
+        tail -n 80 "$json" >&2 || true
+        die "fault_injection_drill.sh report has unexpected mode counts (modes=$mode_count pass=$pass_count skip=$skip_count fail=$fail_count)"
+    fi
+    printf '%s\n' "fault_injection_drill native PG18 reference PASS_WITH_SKIPS: $pass_count PASS (kill9/page_corruption/wal_truncate/wal_corruption/checkpoint_interrupt), $skip_count SKIP (enospc/eio/fsync: no reliable unprivileged fault mount), 0 FAIL; pgrust fault path NEEDS-VERIFICATION" > "$STEP_DETAIL_FILE"
+}
+
+# shellcheck disable=SC2329
 step_logical_native() {
     local dir="$RUN_DIR/p1-logical-native"
     local log="$dir/logical.log"
@@ -891,9 +940,19 @@ if [ "$DRY_RUN" -eq 1 ]; then
     if [ "$pitr_gate_rc" -ne 3 ]; then
         die "pitr_drill.sh pgrust gate expected exit 3, got $pitr_gate_rc"
     fi
+    # Verify the documented pgrust fault-injection gate refuses without the
+    # explicit experimental acknowledgement (exit 3), without starting any
+    # server or writing a report.
+    fault_gate_rc=0
+    bash "$ROOT_DIR/scripts/ops/fault_injection_drill.sh" \
+        --target-flavor pgrust --dry-run >/dev/null 2>&1 || fault_gate_rc=$?
+    if [ "$fault_gate_rc" -ne 3 ]; then
+        die "fault_injection_drill.sh pgrust gate expected exit 3, got $fault_gate_rc"
+    fi
 
     record_step "P0 logical backup + restore" "SKIP" "dry-run: backup_logical.sh/restore_drill.sh --help validated; not executed (no server started)" "0"
     record_step "P0/P1 PITR reference" "SKIP" "dry-run: pitr_drill.sh --help + pgrust gate (exit 3) validated; not executed (no server started)" "0"
+    record_step "P0 fault-injection matrix (native reference)" "SKIP" "dry-run: fault_injection_drill.sh --help + pgrust gate (exit 3) validated; not executed (no server started)" "0"
     record_step "P1 logical replication (native self-check)" "SKIP" "dry-run: logical_drill.sh --help + --check --target-flavor native validated; not executed (no server started)" "0"
     record_step "P1 physical failover (native self-check)" "SKIP" "dry-run: physical_failover_drill.sh --help + --check --replica-flavor native validated; not executed (no server started)" "0"
     if ! write_reports; then
@@ -908,6 +967,7 @@ info "run directory: $RUN_DIR"
 
 run_step "P0 logical backup + restore" step_backup_restore
 run_step "P0/P1 PITR reference" step_pitr
+run_step "P0 fault-injection matrix (native reference)" step_fault_injection
 run_step "P1 logical replication (native self-check)" step_logical_native
 run_step "P1 physical failover (native self-check)" step_physical_native
 
