@@ -1,0 +1,175 @@
+# pgrust postgres_exporter custom-queries configuration.
+#
+# Usage (postgres_exporter v0.11+; --extend.query-path is deprecated upstream
+# but still supported in v0.11.x/v0.15+; see deploy/monitoring/README.md):
+#
+#   postgres_exporter \
+#     --extend.query-path=deploy/monitoring/postgres_exporter.yml \
+#     --datasource.uri=/run/pgrust:5432/postgres?sslmode=disable
+#
+# NOTE: This file is the legacy custom-query YAML (--extend.query-path), NOT
+# postgres_exporter's auth_modules `--config.file`. Keep `--metric-prefix` at
+# its default `pg`: postgres_exporter names custom-query metrics as
+# `<namespace>_<column>`, where the namespace is this top-level query key with
+# the first "pg" replaced by --metric-prefix. Every key below starts with
+# `pgrust_`, so with the default prefix the exposed metric names match the
+# `pgrust_*` contract names in deploy/monitoring/alerts.yml exactly.
+#
+# Every query is read-only and uses only views/functions verified in
+# crates/bin/initdb/share/system_views.sql and deploy/monitoring/queries.sql.
+# The same SQL is in deploy/monitoring/metrics_queries.sql for manual psql
+# verification. Grant the exporter role pg_read_all_stats (or use postgres
+# over the local socket) so activity/replication fields are visible:
+#
+#   CREATE ROLE pgrust_monitor LOGIN;
+#   GRANT pg_read_all_stats TO pgrust_monitor;
+#
+# The monitoring role's own connection is included in pgrust_connections_current
+# (matching max_connections accounting). No password/conninfo is selected.
+#
+# Metric map (alert -> metric):
+#   PgrustConnectionsHigh/Critical       pgrust_connections_current, pgrust_connections_max
+#   PgrustAdmissionGateWaiting           pgrust_admission_gate_waiters
+#   PgrustLongRunningQueries             pgrust_active_queries_over_60s
+#   PgrustChecksumFailure                pgrust_checksum_failures_total{datname}
+#   PgrustReplicationLagHigh/Critical    pgrust_replication_lag_seconds{application_name}
+#   PgrustReplicationBroken              pgrust_replication_streaming_standbys,
+#                                        pgrust_replication_expected_standbys
+#   PgrustWalReceiverDown                pgrust_wal_receiver_connected
+#   PgrustWalArchiverFailing             pgrust_wal_archiver_failing
+#
+# Not covered here (see README.md): admission connection-queue depth has no SQL
+# view (only `pgrust: admission stats` NOTICE output); log/artifact/drill/
+# healthcheck/TLS/disk signals are exported by pgrust_metrics_watcher.sh.
+
+pgrust_connections:
+  query: |
+    SELECT
+      COALESCE(SUM(CASE WHEN backend_type = 'client backend' THEN 1 ELSE 0 END), 0) AS "current",
+      CAST(current_setting('max_connections') AS integer) AS "max"
+    FROM pg_stat_activity
+  master: true
+  metrics:
+    - current:
+        usage: "GAUGE"
+        description: "Current client backend sessions in pg_stat_activity"
+    - max:
+        usage: "GAUGE"
+        description: "Configured max_connections"
+
+pgrust_admission_gate:
+  query: |
+    SELECT COUNT(*) AS waiters
+    FROM pg_stat_activity
+    WHERE wait_event_type = 'Extension'
+      AND wait_event = 'MaxActiveQueries'
+  master: true
+  metrics:
+    - waiters:
+        usage: "GAUGE"
+        description: "Transactions waiting at the D1 max_active_queries admission gate"
+
+pgrust_active_queries:
+  query: |
+    SELECT COUNT(*) AS over_60s
+    FROM pg_stat_activity
+    WHERE state = 'active'
+      AND query_start IS NOT NULL
+      AND pid <> pg_backend_pid()
+      AND now() - query_start > interval '60 seconds'
+  master: true
+  metrics:
+    - over_60s:
+        usage: "GAUGE"
+        description: "Active client queries running longer than 60 seconds"
+
+# checksum_failures is NULL when data checksums are disabled. Rows with NULL
+# are intentionally omitted so the alert stays silent rather than false-firing.
+pgrust_checksum_failures:
+  query: |
+    SELECT datname, checksum_failures AS total
+    FROM pg_stat_database
+    WHERE datname IS NOT NULL
+      AND checksum_failures IS NOT NULL
+  master: true
+  metrics:
+    - datname:
+        usage: "LABEL"
+        description: "Database name"
+    - total:
+        usage: "COUNTER"
+        description: "Data page checksum failures reported by pg_stat_database"
+
+# Aggregate per application_name so multiple standbys sharing a name do not
+# emit duplicate label sets (Prometheus rejects duplicate series).
+pgrust_replication_lag:
+  query: |
+    SELECT application_name,
+           COALESCE(MAX(EXTRACT(EPOCH FROM replay_lag)), 0)::double precision AS seconds
+    FROM (
+      SELECT COALESCE(application_name, '') AS application_name, replay_lag
+      FROM pg_stat_replication
+    ) AS replication
+    GROUP BY application_name
+  master: true
+  metrics:
+    - application_name:
+        usage: "LABEL"
+        description: "Standby application_name"
+    - seconds:
+        usage: "GAUGE"
+        description: "Maximum standby replay lag in seconds (0 when replay_lag is NULL)"
+
+# Edit the literal 0 to the number of standbys you expect to enable
+# PgrustReplicationBroken (0 keeps that rule disabled). Empty pg_stat_replication
+# still returns one row with streaming_standbys=0.
+pgrust_replication:
+  query: |
+    SELECT
+      COALESCE(SUM(CASE WHEN state = 'streaming' THEN 1 ELSE 0 END), 0) AS streaming_standbys,
+      0 AS expected_standbys
+    FROM pg_stat_replication
+  master: true
+  metrics:
+    - streaming_standbys:
+        usage: "GAUGE"
+        description: "Standbys in pg_stat_replication with state='streaming'"
+    - expected_standbys:
+        usage: "GAUGE"
+        description: "Configured expected standby count (0 disables PgrustReplicationBroken)"
+
+# Emits a row only while this server is in recovery: on a primary the metric is
+# absent (avoiding a false critical alert), on a standby it is 1 for streaming or
+# 0 when pg_stat_wal_receiver is empty/not streaming. conninfo is never selected.
+pgrust_wal_receiver:
+  query: |
+    SELECT CASE
+             WHEN EXISTS (
+               SELECT 1 FROM pg_stat_wal_receiver WHERE status = 'streaming'
+             ) THEN 1 ELSE 0
+           END AS connected
+    FROM (SELECT 1 AS probe) AS probe_row
+    WHERE pg_is_in_recovery()
+  master: true
+  metrics:
+    - connected:
+        usage: "GAUGE"
+        description: "1 when standby pg_stat_wal_receiver.status='streaming', else 0; absent on primary"
+
+# 0 when archive_mode=off; otherwise 1 when the latest archiver failure is newer
+# than the latest success (or no success exists yet).
+pgrust_wal_archiver:
+  query: |
+    SELECT CASE
+             WHEN current_setting('archive_mode') = 'off' THEN 0
+             WHEN last_failed_time IS NOT NULL
+                  AND (last_archived_time IS NULL OR last_failed_time > last_archived_time)
+               THEN 1
+             ELSE 0
+           END AS failing
+    FROM pg_stat_archiver
+  master: true
+  metrics:
+    - failing:
+        usage: "GAUGE"
+        description: "1 when WAL archiving is enabled and the latest attempt failed"

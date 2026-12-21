@@ -1,0 +1,52 @@
+# /etc/systemd/system/pgrust-watcher.service
+#
+# Oneshot cycle for deploy/monitoring/pgrust_metrics_watcher.sh, triggered by
+# pgrust-watcher.timer. Install scripts under /usr/local/lib/pgrust/:
+#   healthcheck.sh pgrust_metrics_watcher.sh pgrust_metrics_watcher.py
+# and create the textfile/report/state directories (see README.md §3).
+# Adjust paths, user, healthcheck args, and optional --tls-cert/--journal-unit
+# flags for your deployment before enabling.
+[Unit]
+Description=pgrust metrics watcher (node_exporter textfile)
+Documentation=file:/usr/local/lib/pgrust/README.md
+After=local-fs.target
+
+[Service]
+Type=oneshot
+User=postgres
+Group=postgres
+
+# /var/lib/pgrust-monitoring is created/chowned by systemd (StateDirectory).
+StateDirectory=pgrust-monitoring
+StateDirectoryMode=0750
+
+# ProtectSystem=full keeps /usr, /boot, /etc read-only while /var remains
+# writable for PGDATA, logs, textfile output, and watcher state.
+ProtectSystem=full
+ProtectHome=true
+PrivateTmp=true
+NoNewPrivileges=true
+
+ExecStart=/usr/local/lib/pgrust/pgrust_metrics_watcher.sh --once \
+  --output /var/lib/node_exporter/textfile_collector/pgrust_watcher.prom \
+  --state-file /var/lib/pgrust-monitoring/watcher-state.json \
+  --data-dir /var/lib/pgrust \
+  --log-dir /var/log/pgrust \
+  --artifact-dir /var/log/pgrust/crash \
+  --report-dir /var/lib/pgrust-monitoring/reports \
+  --healthcheck-script /usr/local/lib/pgrust/healthcheck.sh \
+  --healthcheck-arg=--data-dir=/var/lib/pgrust \
+  --healthcheck-arg=--socket-dir=/run/pgrust \
+  --healthcheck-arg=--user=postgres \
+  --healthcheck-arg=--database=postgres \
+  --healthcheck-timeout=20 \
+  --tls-cert server=/etc/pgrust/tls/server.crt \
+  --tls-cert aux=/etc/pgrust/tls/aux.crt
+
+# Uncomment for systemd-only deployments (no supervisor file logs) so the
+# watcher scans journald using a persistent cursor file:
+#   --journal-unit pgrust
+# Note: if both file logs and journal are scanned, events are counted per
+# source label (see README.md). Remove --tls-cert lines if TLS is not deployed.
+
+TimeoutStartSec=60s
