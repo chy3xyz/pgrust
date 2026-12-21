@@ -86,7 +86,7 @@ fn classify(
         ));
     }
     // SAFETY: pure wctype call.
-    Ok(::pg_locale::with_backend_ctype(|| unsafe { wide_class(wc[0]) }) != 0)
+    Ok(::pg_locale::with_backend_ctype(|| unsafe { wide_class(wc[0] as u32) }) != 0)
 }
 
 pub fn t_isalpha(s: &[u8]) -> PgResult<bool> {

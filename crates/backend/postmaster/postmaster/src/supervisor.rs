@@ -774,7 +774,7 @@ fn unix_path_of(fd: i32) -> Option<Vec<u8>> {
         .unwrap_or(su.sun_path.len());
     let mut path = Vec::new();
     path.try_reserve(len).ok()?;
-    path.extend(su.sun_path[..len].iter().copied());
+    path.extend(su.sun_path[..len].iter().map(|&c| c as u8));
     if path.is_empty() || path[0] == b'@' {
         return None;
     }

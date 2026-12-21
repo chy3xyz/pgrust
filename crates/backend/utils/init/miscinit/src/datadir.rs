@@ -90,7 +90,8 @@ pub fn checkDataDir() -> PgResult<()> {
             .finish(loc(361, "checkDataDir"))?;
     }
 
-    if st.st_mode & libc::S_IFMT != libc::S_IFDIR {
+    let mode = st.st_mode as u32;
+    if mode & (libc::S_IFMT as u32) != libc::S_IFDIR as u32 {
         ereport(FATAL)
             .errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE)
             .errmsg(format!(
@@ -112,7 +113,7 @@ pub fn checkDataDir() -> PgResult<()> {
             .finish(loc(385, "checkDataDir"))?;
     }
 
-    if st.st_mode & PG_MODE_MASK_GROUP != 0 {
+    if mode & PG_MODE_MASK_GROUP != 0 {
         ereport(FATAL)
             .errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE)
             .errmsg(format!(
@@ -122,7 +123,7 @@ pub fn checkDataDir() -> PgResult<()> {
             .finish(loc(405, "checkDataDir"))?;
     }
 
-    let mask = set_data_directory_create_perm(st.st_mode);
+    let mask = set_data_directory_create_perm(mode);
     // SAFETY: umask is async-signal-safe and process-global by design here.
     // wasm32: no umask on WASI (files carry no mode bits); the create-mode
     // globals above still record the owner/group decision for lock files.

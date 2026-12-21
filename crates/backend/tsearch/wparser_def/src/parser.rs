@@ -372,7 +372,7 @@ fn char2wchar_default(head: &[u8]) -> PgResult<Vec<u32>> {
     if n < out.len() {
         out[n] = 0;
     }
-    Ok(out.into_iter().collect())
+    Ok(out.into_iter().map(|w| w as u32).collect())
 }
 
 // Kept safe on purpose: C's tparser_init takes the text pointer and length the caller owns for the parse's lifetime.
