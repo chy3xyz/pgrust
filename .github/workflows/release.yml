@@ -1,0 +1,514 @@
+name: Release
+
+# Release workflow scaffold (W12).
+#
+# Trigger:
+#   - push of a version tag `v*` (e.g. v0.4-beta, v0.4.0-rc.1, v0.4.0)
+#   - manual workflow_dispatch *from a tag ref*: select the tag in the
+#     "Use workflow from" selector. The tag must exist and point at HEAD;
+#     dispatching from a branch fails the preflight on purpose.
+#
+# What this scaffold does:
+#   - preflight: validates the tag/commit, clean checkout, script syntax,
+#     and the offline proofs manifest lint
+#   - supply-chain: cargo-deny against deny.toml (added by W4; must be merged)
+#   - build matrix: Linux x86_64, Linux aarch64, macOS arm64, dist profile,
+#     main_main/full, binaries postgres + initdb + psql and staged share tree
+#   - packages each target with scripts/release/build_release.sh
+#     (tarball + .sha256 + BUILD_INFO.json + SHA256SUMS)
+#   - smoke-tests the unpacked tarball (layout, SHA256SUMS, --version checks)
+#   - creates a DRAFT GitHub Release with aggregate SHA256SUMS + MANIFEST.txt
+#
+# What is NOT implemented yet (TODO / BLOCKING — do not fake):
+#   - macOS Developer ID signing + notarization (requires Apple secrets;
+#     currently binaries are ad-hoc signed only, see README Gatekeeper note)
+#   - SBOM generation/attachment (requires pinned cargo-cyclonedx/syft tooling)
+#   - SLSA-style provenance / Sigstore attestations (requires id-token and
+#     attestations permissions plus pinned tooling)
+#   - cargo-audit gate (cargo-deny runs; cargo-audit still needs a pinned tool
+#     version and a reviewed baseline)
+#   - Docker image build/publish + digest recording (requires registry
+#     credentials and multi-arch buildx infrastructure)
+#   - tuned/PGO artifacts (linux-x86_64-znver3, linux-aarch64-neoverse-v2) and
+#     macOS x86_64/universal: README lists them for v0.4-beta, but the PGO
+#     builder scripts referenced by benchmarks/pgo/README.md are not present
+#     in this checkout
+#   - glibc floor validation: README claims glibc 2.34+, build.rs notes Ubuntu
+#     24.04 builds need GLIBC_2.38; see docs/release/process.md
+#
+# Policies: never move/delete a published tag; artifacts are immutable; publish
+# the draft only after RELEASE_CHECKLIST.md passes. No credentials are faked in
+# this scaffold. See docs/release/process.md and docs/release/supply-chain.md.
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      draft:
+        description: "Create the GitHub Release as a draft (recommended)"
+        required: false
+        default: true
+        type: boolean
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  RELEASE_OUT_DIR: target/release-artifacts
+
+jobs:
+  preflight:
+    name: release preflight (tag, clean tree, metadata)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+      version: ${{ steps.meta.outputs.version }}
+      commit: ${{ steps.meta.outputs.commit }}
+      short_commit: ${{ steps.meta.outputs.short_commit }}
+      prerelease: ${{ steps.meta.outputs.prerelease }}
+      draft: ${{ steps.meta.outputs.draft }}
+      source_date_epoch: ${{ steps.meta.outputs.source_date_epoch }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Validate tag, clean tree, and release metadata
+        id: meta
+        env:
+          INPUT_DRAFT: ${{ github.event.inputs.draft }}
+        run: |
+          set -euo pipefail
+          TAG="${GITHUB_REF_NAME}"
+          case "$TAG" in
+            v[0-9]*) ;;
+            *)
+              echo "::error title=Invalid release ref::Expected a tag ref v<version>, got '$TAG'. Dispatch this workflow from a tag ref, or push a v* tag." >&2
+              exit 1
+              ;;
+          esac
+          VERSION="${TAG#v}"
+          case "$VERSION" in
+            ''|*[!0-9A-Za-z._+-]*)
+              echo "::error title=Invalid version::Tag '$TAG' does not contain a SemVer-like version token." >&2
+              exit 1
+              ;;
+          esac
+          HEAD_SHA="$(git rev-parse HEAD)"
+          if ! git rev-parse -q --verify "refs/tags/$TAG" >/dev/null; then
+            echo "::error title=Tag not found::Tag '$TAG' does not exist in this checkout; create and push the tag first." >&2
+            exit 1
+          fi
+          TAG_SHA="$(git rev-parse "refs/tags/$TAG^{commit}")"
+          if [ "$TAG_SHA" != "$HEAD_SHA" ]; then
+            echo "::error title=Tag mismatch::Tag '$TAG' points to $TAG_SHA, not checked-out HEAD $HEAD_SHA." >&2
+            exit 1
+          fi
+          if [ -n "$(git status --porcelain --untracked-files=all)" ]; then
+            echo "::error title=Dirty checkout::Release builds must start from a clean checkout." >&2
+            git status --short >&2
+            exit 1
+          fi
+          DRAFT="${INPUT_DRAFT:-true}"
+          case "$DRAFT" in
+            true|false) ;;
+            *)
+              echo "::error title=Invalid draft input::Expected true or false, got '$DRAFT'." >&2
+              exit 1
+              ;;
+          esac
+          PRERELEASE=false
+          case "$VERSION" in
+            *-*) PRERELEASE=true ;;
+          esac
+          SOURCE_DATE_EPOCH="$(git show -s --format=%ct HEAD)"
+          SHORT_COMMIT="$(git rev-parse --short=7 HEAD)"
+          {
+            echo "tag=$TAG"
+            echo "version=$VERSION"
+            echo "commit=$HEAD_SHA"
+            echo "short_commit=$SHORT_COMMIT"
+            echo "prerelease=$PRERELEASE"
+            echo "draft=$DRAFT"
+            echo "source_date_epoch=$SOURCE_DATE_EPOCH"
+          } >> "$GITHUB_OUTPUT"
+          echo "Release $TAG (version $VERSION, commit $HEAD_SHA, prerelease=$PRERELEASE, draft=$DRAFT)"
+      - name: Validate release packaging script syntax
+        run: |
+          bash -n scripts/release/build_release.sh
+          scripts/release/build_release.sh --help >/dev/null
+      - name: Proofs manifest lint (offline, fast W1 gate)
+        run: scripts/ci/verify-all.sh --lane proofs-manifest
+      - name: Release gate reminder (BLOCKING TODO for GA)
+        run: |
+          # TODO(release-eng)/BLOCKING for GA: require full W1 release-gate
+          # evidence for this commit (ci.yml, nightly.yml, release-gate proofs,
+          # live crash-sim/fuzz drills, sanitizers) before publishing a
+          # non-prerelease release. The nightly workflow records known gaps
+          # (proofs-ledger failure, isolation-overlay no runner, full proofs and
+          # live modes not wired) as warnings; this scaffold does not treat
+          # those as green evidence. See docs/release/process.md.
+          echo "::notice title=Release gates::Prerelease (beta) may proceed with documented waivers; GA is blocked until W1 release gates are wired and green."
+
+  supply-chain:
+    name: supply-chain audit (cargo-deny; TODO cargo-audit/SBOM)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    needs: preflight
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.96.0
+      - name: Verify deny.toml is present (W4)
+        run: |
+          if [ ! -f deny.toml ]; then
+            echo "::error title=deny.toml missing::W4 adds deny.toml; merge W4 before enabling the release workflow." >&2
+            exit 1
+          fi
+      - name: Install pinned cargo-deny (0.22.3, per deny.toml)
+        run: cargo install --locked cargo-deny --version 0.22.3
+      - name: cargo-deny check (advisories, bans, licenses, sources)
+        run: cargo deny check advisories bans licenses sources
+      - name: "TODO: cargo-audit + SBOM + provenance (BLOCKING for GA)"
+        env:
+          PRERELEASE: ${{ needs.preflight.outputs.prerelease }}
+        run: |
+          # TODO(release-eng): BLOCKING for GA, waived for prerelease only with
+          # a documented checklist note:
+          #   * add a pinned `cargo-audit` (RustSec) gate; do not use unpinned
+          #     tool installs; record the version in docs/release/supply-chain.md
+          #   * generate a CycloneDX SBOM with pinned cargo-cyclonedx and/or
+          #     syft and upload it as a release artifact (do not fabricate one)
+          #   * add SLSA-style provenance / Sigstore attestations (needs
+          #     id-token: write + attestations: write and pinned tooling)
+          # These steps are intentionally not faked in this scaffold.
+          if [ "${PRERELEASE:-}" = "true" ]; then
+            echo "::warning title=Supply-chain gaps waived for prerelease::cargo-audit, SBOM, and provenance attestations are TODO; prerelease proceeds with cargo-deny only. See docs/release/supply-chain.md."
+          else
+            echo "::error title=Supply-chain gaps block GA release::cargo-audit, SBOM, and provenance attestations must be implemented before a non-prerelease release." >&2
+            exit 1
+          fi
+
+  build:
+    name: build + package (${{ matrix.platform }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 360
+    needs: preflight
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Linux x86_64/aarch64 and macOS arm64 are the baseline release
+          # matrix. The arm64 runner label requires GitHub-hosted arm64
+          # runners (public repos) or a matching self-hosted runner.
+          # TODO(release-eng): README claims a glibc 2.34+ floor, while the
+          # build.rs comment notes Ubuntu 24.04 builds need GLIBC_2.38. Build
+          # in a pinned older-glibc container or update the README contract
+          # before GA; see docs/release/process.md.
+          - platform: linux-x86_64
+            os: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+          - platform: linux-aarch64
+            os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+          - platform: macos-arm64
+            os: macos-14
+            target: aarch64-apple-darwin
+    env:
+      TARGET: ${{ matrix.target }}
+      PLATFORM: ${{ matrix.platform }}
+      VERSION: ${{ needs.preflight.outputs.version }}
+      COMMIT: ${{ needs.preflight.outputs.commit }}
+      SOURCE_DATE_EPOCH: ${{ needs.preflight.outputs.source_date_epoch }}
+      PGRUST_BUILD_ID: ${{ needs.preflight.outputs.short_commit }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Install Rust 1.96.0 (pinned)
+        uses: dtolnay/rust-toolchain@1.96.0
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: release-${{ matrix.platform }}
+      - name: Install system dependencies (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential pkg-config libre2-dev perl
+      - name: Install system dependencies (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          brew install re2 pkg-config
+      - name: Build release binaries (dist profile, main_main/full)
+        run: |
+          # Heavy fat-LTO build (~943 workspace members). Not run in W12
+          # validation; see README "Building from source" and
+          # docs/release/process.md. psql is the Rust client in crates/bin/psql;
+          # the tarball contract is bin/{postgres,initdb,psql} + bin/share/.
+          cargo build \
+            --profile dist \
+            --locked \
+            --target "$TARGET" \
+            -p main_main -p initdb -p psql \
+            --features main_main/full
+      - name: Verify built binaries and staged share tree
+        run: |
+          set -euo pipefail
+          BIN_DIR="target/$TARGET/dist"
+          test -x "$BIN_DIR/postgres"
+          test -x "$BIN_DIR/initdb"
+          test -x "$BIN_DIR/psql"
+          test -f "$BIN_DIR/share/postgres.bki"
+          test -d "$BIN_DIR/share/timezone"
+          test -d "$BIN_DIR/share/extension"
+          "$BIN_DIR/postgres" --version
+          "$BIN_DIR/initdb" --version
+          "$BIN_DIR/psql" --version
+      - name: "TODO: macOS Developer ID sign + notarize (BLOCKING for GA; gated on secrets)"
+        if: runner.os == 'macOS'
+        env:
+          MACOS_SIGN_CERT_P12_BASE64: ${{ secrets.MACOS_SIGN_CERT_P12_BASE64 }}
+          MACOS_SIGN_CERT_PASSWORD: ${{ secrets.MACOS_SIGN_CERT_PASSWORD }}
+          MACOS_SIGN_IDENTITY: ${{ secrets.MACOS_SIGN_IDENTITY }}
+          APPLE_NOTARY_KEY_ID: ${{ secrets.APPLE_NOTARY_KEY_ID }}
+          APPLE_NOTARY_ISSUER_ID: ${{ secrets.APPLE_NOTARY_ISSUER_ID }}
+          APPLE_NOTARY_KEY_P8_BASE64: ${{ secrets.APPLE_NOTARY_KEY_P8_BASE64 }}
+          PRERELEASE: ${{ needs.preflight.outputs.prerelease }}
+        run: |
+          set -euo pipefail
+          # TODO(release-eng): BLOCKING for non-prerelease macOS artifacts.
+          # Current state (README "A note on Gatekeeper"): binaries are signed
+          # ad hoc, not notarized. A real implementation must run here, BEFORE
+          # packaging/checksums so the tarball contains signed binaries:
+          #   1. import the Developer ID Application cert into a temporary
+          #      keychain (never print secrets)
+          #   2. codesign --timestamp --options runtime each of bin/postgres,
+          #      bin/initdb, bin/psql; verify with codesign --verify --strict
+          #   3. xcrun notarytool submit --wait with an App Store Connect API
+          #      key; staple the chosen distributable (pkg/dmg; tarballs cannot
+          #      be stapled) and verify with spctl -a -vv
+          #   4. delete the temporary keychain in an always() cleanup step
+          # Secrets are never printed. If secrets are absent, prerelease ships
+          # ad-hoc signed with a warning; non-prerelease fails closed.
+          if [ -z "${MACOS_SIGN_CERT_P12_BASE64:-}" ] || [ -z "${APPLE_NOTARY_KEY_P8_BASE64:-}" ]; then
+            if [ "${PRERELEASE:-}" = "true" ]; then
+              echo "::warning title=macOS artifacts are ad-hoc signed only::No Apple Developer ID/notarization secrets configured; prerelease artifacts remain ad-hoc signed (README Gatekeeper note). GA requires notarization."
+              exit 0
+            fi
+            echo "::error title=macOS signing/notarization required::Non-prerelease releases require MACOS_SIGN_CERT_P12_BASE64, MACOS_SIGN_CERT_PASSWORD, MACOS_SIGN_IDENTITY, and APPLE_NOTARY_* secrets." >&2
+            exit 1
+          fi
+          echo "::error title=macOS signing/notarization not implemented::Secrets are configured, but the signing/notarization automation is still a TODO in this scaffold; refusing to publish unverified artifacts." >&2
+          exit 1
+      - name: Package release tarball, checksums, and build metadata
+        run: |
+          set -euo pipefail
+          RUSTC_VERSION="$(rustc --version)"
+          CARGO_VERSION="$(cargo --version)"
+          scripts/release/build_release.sh \
+            --version "$VERSION" \
+            --commit "$COMMIT" \
+            --target "$TARGET" \
+            --platform "$PLATFORM" \
+            --bin-dir "target/$TARGET/dist" \
+            --share-dir "target/$TARGET/dist/share" \
+            --out-dir "$RELEASE_OUT_DIR" \
+            --profile dist \
+            --features main_main/full \
+            --source-date-epoch "$SOURCE_DATE_EPOCH" \
+            --rustc "$RUSTC_VERSION" \
+            --cargo "$CARGO_VERSION"
+      - name: Smoke-test packaged tarball (layout + checksums + --version)
+        run: |
+          set -euo pipefail
+          TARBALL="$RELEASE_OUT_DIR/pgrust-${VERSION}-${PLATFORM}.tar.gz"
+          SHAFILE="${TARBALL}.sha256"
+          test -f "$TARBALL"
+          test -f "$SHAFILE"
+          (
+            cd "$RELEASE_OUT_DIR"
+            if command -v sha256sum >/dev/null 2>&1; then
+              sha256sum -c "$(basename "$SHAFILE")"
+            else
+              shasum -a 256 -c "$(basename "$SHAFILE")"
+            fi
+          )
+          SMOKE_DIR="$(mktemp -d "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/pgrust-smoke.XXXXXX")"
+          trap 'rm -rf "$SMOKE_DIR"' EXIT
+          tar -xzf "$TARBALL" -C "$SMOKE_DIR"
+          ROOT="$SMOKE_DIR/pgrust-${VERSION}-${PLATFORM}"
+          test -f "$ROOT/README.md"
+          test -f "$ROOT/LICENSE"
+          test -f "$ROOT/NOTICE"
+          test -f "$ROOT/BUILD_INFO.json"
+          test -f "$ROOT/SHA256SUMS"
+          test -f "$ROOT/bin/share/postgres.bki"
+          test -d "$ROOT/bin/share/timezone"
+          (
+            cd "$ROOT"
+            if command -v sha256sum >/dev/null 2>&1; then
+              sha256sum -c SHA256SUMS
+            else
+              shasum -a 256 -c SHA256SUMS
+            fi
+          )
+          "$ROOT/bin/postgres" --version
+          "$ROOT/bin/initdb" --version
+          "$ROOT/bin/psql" --version
+          # TODO(release-eng): add a full initdb + server start + psql
+          # SELECT version() smoke here (see RELEASE_CHECKLIST.md). The
+          # --version checks above catch packaging/layout regressions without
+          # needing a live server in this scaffold.
+          echo "::notice title=Tarball smoke::$(basename "$TARBALL") unpacked and passed --version checks."
+      - name: Upload platform release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.platform }}
+          path: |
+            target/release-artifacts/pgrust-${{ needs.preflight.outputs.version }}-${{ matrix.platform }}.tar.gz
+            target/release-artifacts/pgrust-${{ needs.preflight.outputs.version }}-${{ matrix.platform }}.tar.gz.sha256
+            target/release-artifacts/pgrust-${{ needs.preflight.outputs.version }}-${{ matrix.platform }}.BUILD_INFO.json
+          if-no-files-found: error
+          retention-days: 14
+
+  release:
+    name: draft GitHub Release (aggregate checksums + manifest)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    needs: [preflight, supply-chain, build]
+    permissions:
+      contents: write
+    steps:
+      - name: Download platform artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist/release
+          pattern: release-*
+          merge-multiple: true
+      - name: Generate aggregate SHA256SUMS and MANIFEST.txt
+        env:
+          VERSION: ${{ needs.preflight.outputs.version }}
+          TAG: ${{ needs.preflight.outputs.tag }}
+          COMMIT: ${{ needs.preflight.outputs.commit }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist/release
+          cd dist/release
+          shopt -s nullglob
+          tarballs=(pgrust-*.tar.gz)
+          if [ "${#tarballs[@]}" -eq 0 ]; then
+            echo "::error title=No release tarballs::download-artifact produced no tarballs." >&2
+            exit 1
+          fi
+          : > SHA256SUMS
+          for base in "${tarballs[@]}"; do
+            if command -v sha256sum >/dev/null 2>&1; then
+              hash="$(sha256sum "$base" | awk '{print $1}')"
+            else
+              hash="$(shasum -a 256 "$base" | awk '{print $1}')"
+            fi
+            printf '%s  %s\n' "$hash" "$base" >> SHA256SUMS
+          done
+          python3 - "$VERSION" "$TAG" "$COMMIT" <<'PY'
+          import glob
+          import json
+          import sys
+
+          version, tag, commit = sys.argv[1], sys.argv[2], sys.argv[3]
+          lines = [
+              f"pgrust {version} ({tag})",
+              f"commit: {commit}",
+              "",
+          ]
+          for path in sorted(glob.glob("pgrust-*.BUILD_INFO.json")):
+              with open(path, encoding="utf-8") as handle:
+                  info = json.load(handle)
+              tarball = path[: -len(".BUILD_INFO.json")] + ".tar.gz"
+              lines.append(
+                  f"{tarball}  platform={info.get('platform')}  "
+                  f"target={info.get('target')}  rustc={info.get('rustc')}  "
+                  f"dirty={info.get('dirty')}"
+              )
+          lines.extend(
+              [
+                  "",
+                  "Checksums: see SHA256SUMS and each <tarball>.sha256.",
+                  "Tarballs contain README.md, LICENSE, NOTICE, ACKNOWLEDGEMENTS.md,",
+                  "CHANGELOG.md, BUILD_INFO.json, SHA256SUMS and bin/{postgres,initdb,psql,share/}.",
+              ]
+          )
+          with open("MANIFEST.txt", "w", encoding="utf-8") as handle:
+              handle.write("\n".join(lines) + "\n")
+          PY
+          ls -la
+          cat SHA256SUMS
+          cat MANIFEST.txt
+      - name: "TODO: attach SBOM + signed provenance attestations (BLOCKING for GA)"
+        env:
+          PRERELEASE: ${{ needs.preflight.outputs.prerelease }}
+        run: |
+          # TODO(release-eng): BLOCKING for GA. This scaffold attaches only
+          # tarballs, .sha256 sidecars, BUILD_INFO.json, SHA256SUMS and
+          # MANIFEST.txt. Do not attach placeholder/fake SBOM or attestation
+          # files. See docs/release/supply-chain.md.
+          if [ "${PRERELEASE:-}" = "true" ]; then
+            echo "::warning title=SBOM/provenance not attached::Prerelease ships without SBOM or signed provenance; see docs/release/supply-chain.md."
+          else
+            echo "::error title=SBOM/provenance required::Attach a real SBOM and signed provenance before publishing a non-prerelease release." >&2
+            exit 1
+          fi
+      - name: Create draft GitHub Release and upload artifacts
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.preflight.outputs.tag }}
+          VERSION: ${{ needs.preflight.outputs.version }}
+          DRAFT: ${{ needs.preflight.outputs.draft }}
+          PRERELEASE: ${{ needs.preflight.outputs.prerelease }}
+        run: |
+          set -euo pipefail
+          # Re-running after a draft release already exists fails by design:
+          # delete/replace the draft manually, and never mutate a published
+          # release (tags and artifacts are immutable; see
+          # docs/release/process.md rollback/yank policy).
+          args=(release create "$TAG" --title "pgrust $TAG" --generate-notes)
+          if [ "$DRAFT" = "true" ]; then
+            args+=(--draft)
+          fi
+          if [ "$PRERELEASE" = "true" ]; then
+            args+=(--prerelease)
+          fi
+          shopt -s nullglob
+          files=(
+            dist/release/pgrust-*.tar.gz
+            dist/release/pgrust-*.tar.gz.sha256
+            dist/release/pgrust-*.BUILD_INFO.json
+            dist/release/SHA256SUMS
+            dist/release/MANIFEST.txt
+          )
+          if [ "${#files[@]}" -eq 0 ]; then
+            echo "::error title=No release files::nothing to attach." >&2
+            exit 1
+          fi
+          gh "${args[@]}" "${files[@]}"
+
+# TODO(release-eng): Docker image build/publish job (BLOCKING for image
+# releases; requires secrets.DOCKERHUB_USERNAME / secrets.DOCKERHUB_TOKEN and
+# multi-arch buildx/QEMU infrastructure). It must:
+#   - build root Dockerfile with PGRUST_CARGO_PROFILE=dist, PGRUST_BUILD_ID,
+#     PGRUST_SOURCE_URL, pinned POSTGRES_BASE digest and pinned RUST_IMAGE
+#     digest (currently a tag)
+#   - push malisper/pgrust:v<version> (multi-arch amd64+arm64) plus per-arch
+#     tags v<version>-amd64 / v<version>-arm64; never move `latest` for a
+#     prerelease
+#   - record and publish the resulting image digest(s) in release notes and
+#     MANIFEST.txt; attach a container SBOM/provenance attestation
+# This job is intentionally not enabled in the scaffold; see
+# docs/release/process.md "Docker image digest publishing".
