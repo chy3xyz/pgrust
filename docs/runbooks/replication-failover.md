@@ -122,7 +122,9 @@ on `synchronous_standby_names` or claim RPO 0.
   replication targets; use ordinary heap tables for replicated tables unless
   you have verified columnar apply in a disposable drill. pgrust v0.3 columnar
   tables require dump/restore before v0.4 (`README.md`).
-- pgrust supports `UTF8` and `SQL_ASCII` only; use `UTF8`.
+- Only `UTF8` is accepted as a server encoding in v0.4; SQL_ASCII and other
+  non-UTF8 server encodings are refused at create/connect time
+  (`docs/design/carve-ratifications.md` §11 Addendum, 2026-09-16).
 
 ## 2. Prerequisites
 

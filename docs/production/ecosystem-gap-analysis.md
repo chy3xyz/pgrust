@@ -1,10 +1,18 @@
 # Ecosystem Gap Analysis vs Production PostgreSQL Expectations
 
-- Status: planning snapshot for `v0.4-beta`, 2026-12-22 (W10)
-- Companion docs: `docs/architecture/extension-and-compatibility-adr.md`,
+- Status: planning snapshot for `v0.4-beta`, 2026-12-22 (W10); reconciled
+  with W1–W12 repository artifacts (W14, 2026-12-22). Harness/docs presence is
+  not live verification; runtime paths without a built binary/recorded run
+  remain **NEEDS-VERIFICATION / to-verify**.
+- Companion docs: `docs/production/README.md`,
+  `docs/architecture/extension-and-compatibility-adr.md`,
   `docs/compatibility-matrix.md`, `docs/production/GOALS.md`,
   `docs/production/verification-gaps.md`, `docs/design/carve-ratifications.md`,
-  `docs/runbooks/operations.md`, `README.md`.
+  `docs/runbooks/operations.md`, `docs/runbooks/backup-restore-pitr.md`,
+  `docs/runbooks/upgrade.md`, `docs/runbooks/observability.md`,
+  `docs/runbooks/replication-failover.md`, `docs/security/hardening.md`,
+  `docs/security/threat-model.md`, `docs/release/process.md`,
+  `docs/release/supply-chain.md`, `README.md`.
 - Wedge definitions from `docs/production/GOALS.md`: **Wedge 1** = read-only
   analytical replica / columnar query engine fed from native PostgreSQL 18
   source of truth (now → 3–6 months); **Wedge 2** = single-node primary for
@@ -33,10 +41,10 @@ upgrade policy, security/compliance, and support expectations are closed.
 |---|---|---|---|
 | C extension ecosystem / no plugin ABI | Medium (High if schema depends on PostGIS/TimescaleDB/Citus/pg_partman) | High | Publish in-tree boundary now; prioritize in-tree coverage by wedge; defer plugin ABI |
 | Missing PL/Python, PL/Perl, PL/Tcl | Low–Medium | Medium–High | Publish rewrite/migration guidance now; port only on concrete demand |
-| Backup / restore / upgrade tooling gaps | Medium–High (source rebuild mitigates data-loss risk; restore/PITR drills still needed) | High (critical) | W3 backup/restore/PITR drills with official PG18 clients first; W7 upgrade policy; native tools later |
+| Backup / restore / upgrade tooling gaps | Medium–High (source rebuild mitigates data-loss risk; restore/PITR drills still needed) | High (critical) | W3 backup/restore/PITR scripts/runbook (present; execute and record drills); W7 upgrade policy/tooling; native tools later |
 | Client / tooling compatibility gaps | Low–Medium | Medium | Wire/client compatibility matrix + drill against official PG18 tools; package clients |
-| Packaging / service-manager gaps | Low–Medium | Medium–High | Keep tarball/Docker/systemd/supervisor path current; distro/release engineering after W2/W12 |
-| Support / LTS / security / AGPL/commercial licensing gaps | Medium (AGPL compliance review needed) | High | W4 security + AGPL note; W12 release engineering; publish support/LTS policy before primary wedge |
+| Packaging / service-manager gaps | Low–Medium | Medium–High | Keep tarball/Docker/systemd/supervisor path current; W12 release scaffold present; distro/GA release engineering still open |
+| Support / LTS / security / AGPL/commercial licensing gaps | Medium (AGPL compliance review needed) | High | W4 security baseline present; W12 release docs/scaffold; publish support/LTS policy, close release/audit TODOs before primary wedge |
 
 ## 1. C extension ecosystem
 
@@ -159,16 +167,24 @@ and cross-engine migration paths.
   checkout.
 - The Docker image retains official PostgreSQL 18 client tools for init
   scripts, operator access, and logical backup drills (`Dockerfile` header;
-  `README.md` Docker section). `docs/runbooks/operations.md` §12 directs users
-  to PostgreSQL 18 client tools where the backup runbook specifies, but that
-  runbook (`docs/runbooks/backup-restore-pitr.md`) and `scripts/ops/` are
-  absent in this checkout (W3 pending).
+  `README.md` Docker section). W3 delivered `docs/runbooks/backup-restore-pitr.md`
+  and `scripts/ops/backup_logical.sh`, `scripts/ops/restore_drill.sh`, and
+  `scripts/ops/pitr_drill.sh`, which require official PG18 tools via
+  `PG_BIN`/`--pg-bin`; no live pgrust drill result is checked in, and the
+  `pitr_drill.sh` pgrust source path is gated behind `--experimental-pgrust`
+  and restores into a native PG18 disposable target (not production pgrust PITR
+  evidence).
 - Upgrade: stock PostgreSQL 18 data directories are compatible with pgrust for
   supported/UTF8 formats (`README.md`; carve §1/§11), v0.3 columnar tables
-  require dump/restore into v0.4 (`README.md`), and on-disk/WAL/columnar format
-  versioning + upgrade/rollback policy is GOALS G1/G4, W7 pending. Carve pins
-  and e2e scripts cited in `docs/design/carve-ratifications.md` are absent
-  from this checkout (`docs/production/verification-gaps.md` §a).
+  require dump/restore into v0.4 (`README.md`), and W7 delivered
+  `docs/architecture/format-and-upgrade-policy.md`, `docs/runbooks/upgrade.md`,
+  `scripts/ops/preflight_upgrade.sh`, and `scripts/ops/logical_upgrade.sh`.
+  The policy is still proposed (open questions include an explicit format
+  marker, constant drift, v0.3 dump tooling, extension lifecycle), and no
+  upgrade drill from a prior pgrust release or native PG18 is recorded here;
+  pgrust-side upgrade runtime remains **NEEDS-VERIFICATION**. Carve pin/e2e
+  scripts cited in `docs/design/carve-ratifications.md` remain absent from this
+  checkout (`docs/production/verification-gaps.md` §a).
 
 **Impact.**
 
@@ -184,18 +200,22 @@ and cross-engine migration paths.
 
 **Recommended sequence.**
 
-1. **P0 now (W3, depends on W1/W2):** create `docs/runbooks/backup-restore-pitr.md`
-   and `scripts/ops/*`; run automated backup/restore/PITR drills using the
-   official PG18 client tools and validate exactly which client operations
-   work against pgrust; restore to a disposable native PostgreSQL 18 instance
-   checksum-validated as G1 requires.
+1. **P0 (W3 scaffolding landed; live evidence still needed):** use
+   `docs/runbooks/backup-restore-pitr.md` and `scripts/ops/*` to run and archive
+   automated backup/restore/PITR drills using the official PG18 client tools,
+   validate exactly which client operations work against pgrust, and restore to
+   a disposable native PostgreSQL 18 instance with checksum validation as G1
+   requires. These are not yet evidence until drill results/RTO/RPO are
+   recorded; pgrust-side PITR remains gated/NEEDS-VERIFICATION.
 2. **Wedge 1:** test columnar backup/PITR/replication consistency and
-   compaction recovery as part of W9; document rebuild-from-source procedure
-   and RTO/RPO.
-3. **Wedge 2:** publish versioned on-disk/WAL/columnar format policy and
-   upgrade/rollback drills (W7); implement native tooling where GOALS G4
-   requires (dump/restore, base backup/verify, control/checksums, upgrade or
-   documented official-client support) and gate releases on upgrade drills.
+   compaction recovery (W9 readiness/test plan present, runtime tests still to
+   run); document rebuild-from-source procedure and RTO/RPO.
+3. **Wedge 2:** adopt/ratify the W7 format policy and execute upgrade/rollback
+   drills (`docs/runbooks/upgrade.md` / `scripts/ops/preflight_upgrade.sh` and
+   `logical_upgrade.sh` present but unexecuted here); implement native tooling
+   where GOALS G4 requires (dump/restore, base backup/verify, control/checksums,
+   upgrade or documented official-client support) and gate releases on upgrade
+   drills.
 4. Keep official PG18 clients packaged in Docker/tarball-adjacent guidance
    until native equivalents are verified.
 
@@ -216,14 +236,23 @@ assume PostgreSQL server capabilities.
   `README.md` Docker/Fork image sections).
 - Missing native admin/backup utilities listed in §3; extension-dependent
   monitoring/inspection tools may fail where they rely on extensions or C
-  internals. `docs/runbooks/operations.md` notes there is no built-in HTTP
-  health endpoint and health checks use SQL/process checks; observability
-  automation is W5 pending (`deploy/monitoring/` absent).
-- Verification-gaps inventory records CI only runs an 8-crate lib test subset
-  and no regression/isolation/fuzz/sanitizer/benchmark jobs in baseline
-  (`docs/production/verification-gaps.md` §c.5; `docs/production/GOALS.md`
-  Baseline). Client compatibility claims are not backed by a published,
-  reproducible client test matrix in this checkout.
+  internals. W5 delivered `deploy/monitoring/healthcheck.sh`,
+  `deploy/monitoring/alerts.yml`, `deploy/monitoring/queries.sql`, and
+  `docs/runbooks/observability.md`, which document SQL/process health checks
+  and the optional opt-in `pgrust.instance_aux` JSON endpoint (off by default,
+  mTLS-only, not a default HTTP health endpoint). There is still no built-in
+  Prometheus exporter/`/metrics` endpoint or bundled dashboard, and alerts are
+  contract metrics requiring an external exporter/textfile/log pipeline; W5
+  was written from source/catalog inspection without a live server run.
+- Verification-gaps inventory records PR CI still runs only the 8-crate core
+  lib test subset plus xtask hygiene, while `.github/workflows/nightly.yml` and
+  `scripts/ci/verify-all.sh` add offline nightly/manual lanes with explicit
+  known-gap warnings (isolation overlay still has no runner; proofs ledger
+  still fails; full proofs/live crash-sim/fuzz/sanitizers not wired). Client
+  compatibility claims are still not backed by a published, reproducible client
+  test matrix in this checkout; W6 `scripts/replication/logical_drill.sh`
+  exercises `pg_dump`/`psql` through native PG18 harness paths only after a
+  live drill is run.
 
 **Impact.**
 
@@ -238,13 +267,14 @@ assume PostgreSQL server capabilities.
 **Recommended sequence.**
 
 1. **Now/Wedge 1:** publish a tested client/tooling matrix (at minimum
-   `psql`, official PG18 `pg_dump`/`pg_restore` where W3 validates them,
+   `psql`, official PG18 `pg_dump`/`pg_restore` where W3 drills validate them,
    common drivers/ORMs) with pinned commands; fix/record incompatibilities.
 2. **Wedge 1/2:** keep official PG18 client tools packaged for operator and
-   backup workflows; add compatibility tests for high-value tools once W1's CI
-   lanes exist.
-3. **Wedge 2:** fold monitoring/alerting (W5) and release/hardening docs (W2,
-   W4) into the supported operations baseline.
+   backup workflows; add compatibility tests for high-value tools using the W1
+   nightly/verify-all scaffolding and W6 drill harnesses once executed.
+3. **Wedge 2:** fold monitoring/alerting (W5), W2 deployment, and W4
+   security/release docs into the supported operations baseline; live
+   validation remains outstanding.
 
 ## 5. Packaging and service-manager gaps
 
@@ -264,17 +294,25 @@ containers), package repositories/version channels, service integration
 - Service management: `deploy/systemd/pgrust.service`,
   `deploy/systemd/pgrust.env.example`, and
   `deploy/supervisor/pgrust-supervisor.sh` plus
-  `docs/runbooks/operations.md` exist (W2 outputs). No distro package
-  manifests/repositories exist in the top-level tree, and there is no native
-  `pg_ctl` (`docs/runbooks/operations.md` §1).
+  `docs/runbooks/operations.md` exist (W2 outputs; live clean-host startup not
+  recorded here). No distro package manifests/repositories exist in the
+  top-level tree, and there is no native `pg_ctl`
+  (`docs/runbooks/operations.md` §1).
 - Required runtime settings are non-standard and must be packaged/documented:
   `RUST_MIN_STACK=33554432`, stack limit 65520 KiB, `max_stack_depth=60000`,
   `io_method=sync`, dedicated non-root `postgres` user, writable PGDATA/
   socket/log paths (`docs/runbooks/operations.md` §1–§2).
-- GOALS G4/W12 release engineering (reproducible builds, SBOM,
-  signing/notarization, dependency audit) is pending; baseline has no
-  signed/notarized release automation or dependency-audit config
-  (`docs/production/GOALS.md` Baseline; `deny.toml` absent in this checkout).
+- W12 delivered release-engineering scaffolding:
+  `.github/workflows/release.yml`, `scripts/release/build_release.sh`,
+  `docs/release/process.md`, `docs/release/supply-chain.md`,
+  `RELEASE_CHECKLIST.md`, and `CHANGELOG.md`; W4's `deny.toml` is present and
+  the release workflow's `supply-chain` job runs cargo-deny. The release
+  workflow has not been executed in this checkout and is draft/scaffold-only.
+  Still TODO/blocking for GA: macOS Developer ID signing/notarization, SBOM,
+  provenance attestations, pinned `cargo-audit`, automated Docker multi-arch
+  publish/digest recording, tuned/PGO and macOS x86_64/universal artifacts,
+  and verifying the README glibc 2.34+ floor (Ubuntu 24.04 build yields newer
+  GLIBC symbols). See `docs/release/process.md` §1 and `docs/release/supply-chain.md`.
 
 **Impact.**
 
@@ -292,9 +330,10 @@ containers), package repositories/version channels, service integration
    `deploy/supervisor/*`, Docker/entrypoint contract, and tarball requirements
    synchronized and exercised (W2); verify systemd/supervisor startup on a
    clean host.
-2. **Wedge 2:** W12 release engineering (reproducible builds, SBOM,
-   signing/notarization, dependency audit/changelog); then distro packages/
-   repositories (deb/rpm/Homebrew) if users require them.
+2. **Wedge 2:** close W12 release-engineering TODOs (reproducible builds,
+   SBOM, signing/notarization, provenance, pinned dependency audit/changelog,
+   Docker publish/digests); then distro packages/repositories
+   (deb/rpm/Homebrew) if users require them.
 3. Keep macOS Gatekeeper/notarization caveat visible until notarization is
    added (`README.md`).
 
@@ -312,14 +351,27 @@ culture.
   and third-party notices; README explicitly does not recommend production use
   and says to keep PostgreSQL as source of truth
   (`README.md` Status/License; `LICENSE`; `NOTICE`).
-- Missing at baseline: `SECURITY.md`, SBOM, signed/notarized release
-  automation, dependency-audit config (`docs/production/GOALS.md` Baseline;
-  confirmed absent: `SECURITY.md`, `deny.toml`, release/sign workflows in
-  `.github/workflows/`). GOALS G2/W4 and G4/W12 target these.
-- No support/LTS policy or commercial-support terms are published in the repo
-  (`SUPPORT.md` absent; no LTS doc in `docs/`); `README.md` contact channels
-  are Discord/email/X. AGPL compliance note is a G2 deliverable, not yet
-  present (`docs/production/GOALS.md` G2).
+- W4 delivered the security baseline: `SECURITY.md` (disclosure process and
+  beta best-effort support statement), `deny.toml` (cargo-deny advisories/
+  licenses/bans/sources), `docs/security/threat-model.md`,
+  `docs/security/hardening.md`, `deploy/security/postgresql.hardening.conf`,
+  and `deploy/security/pg_hba.conf.template`. W12 delivered release docs and a
+  draft workflow scaffold (`docs/release/process.md`,
+  `docs/release/supply-chain.md`, `.github/workflows/release.yml`,
+  `RELEASE_CHECKLIST.md`, `CHANGELOG.md`), which references `deny.toml` and
+  runs cargo-deny on release tags.
+- Still missing or unverified: no SBOM generated/attached, no macOS Developer
+  ID signing/notarization automation, no provenance/Sigstore attestations, no
+  pinned `cargo-audit` gate or online cargo-deny baseline run, no Docker
+  publish/digest automation, and no external security audit. `SECURITY.md`
+  still has repository/private-reporting/maintainer-contact placeholders; no
+  support/LTS policy (`SUPPORT.md` is absent; no LTS doc in `docs/`); README
+  contact channels are Discord/email/X. AGPL compliance notes exist in
+  `docs/security/hardening.md` §4 and `docs/release/supply-chain.md` §10, but
+  legal review and final distribution/license packaging remain TODO; W4
+  `deny.toml` baseline notes 38 workspace members lacking publish/license
+  metadata and 108 external crates lacking offline license data that need an
+  online audit.
 - Licensing implication of the extension decision: in-tree distribution keeps
   bundled code under repo AGPL/PostgreSQL/third-party notices, while an
   in-process third-party plugin ABI would raise combined-work and distribution
@@ -342,33 +394,53 @@ culture.
 
 **Recommended sequence.**
 
-1. **P0 (W4):** publish `SECURITY.md` and vulnerability-response process,
-   threat model, hardening templates, dependency audit config, and AGPL
-   compliance note (G2).
+1. **Now (security baseline delivered, close placeholders and TODOs):** use
+   `SECURITY.md`, `docs/security/threat-model.md`,
+   `docs/security/hardening.md`, `deploy/security/*`, and `deny.toml`; fill
+   SECURITY.md contact/repo placeholders, run the online cargo-deny/cargo-audit
+   baseline, add the release build guard for test-only features, and record
+   the AGPL/license review (`docs/release/supply-chain.md` §10).
 2. **Wedge 1:** publish release checksums/MANIFEST/SBOM plan and support
    boundaries (`README.md` Status language is already conservative—keep it);
-   confirm AGPL obligations with counsel.
-3. **Wedge 2:** W12 reproducible/signed/notarized releases, SBOM distribution,
-   version support/LTS policy (e.g., which pgrust versions get security fixes
-   and upgrade paths), changelog, and if applicable commercial support terms.
+   execute and attach real SBOM/provenance/signing work before GA; confirm AGPL
+   obligations with counsel.
+3. **Wedge 2:** finish W12 reproducible/signed/notarized releases, SBOM
+   distribution, version support/LTS policy (e.g., which pgrust versions get
+   security fixes and upgrade paths), changelog, and if applicable commercial
+   support terms.
 4. **Wedge 3:** external security audit closed and support/compliance
    materials published per GOALS G4 exit gate.
 
 ## Suggested overall sequencing (ecosystem work relative to GOALS)
 
-1. **Immediately (documentation, no code):** ratify ADR Option B, publish this
-   gap analysis and the compatibility matrix, and fix doc drift called out in
-   `docs/compatibility-matrix.md` §12 (UTF8-only vs SQL_ASCII, missing scripts/
-   notes/runbook handoffs, stale proof/wasm ledger references).
-2. **Before any Wedge 1 production claim:** W3 backup/restore/PITR drills with
-   official PG18 clients where supported; bundled-extension catalog +
-   per-extension verification status; analytical-wedge compatibility tests
-   (columnar DML/Parquet/replication per W9/G3); release artifact
-   `pg_available_extensions` check; client/tooling compatibility drill.
-3. **Before any Wedge 2 primary claim:** format/version upgrade policy and
-   drills (W7), W4 security/AGPL baseline, W12 release engineering/supply
-   chain, W5 observability, W6 replication/failover drill, W8 connection/soak
-   targets, and a published support/LTS policy.
+1. **Immediately (documentation, no code):** ratify ADR Option B and keep this
+   gap analysis/matrix synchronized. W14 reconciliation completed the UTF8-only
+   versus SQL_ASCII wording alignment in docs/runbooks and docs/security; root
+   `SECURITY.md`/`CHANGELOG.md` wording remains a follow-up outside W14's
+   `docs/**` + `README.md` scope) and replaced stale "W3–W9 absent/pending"
+   notes with the now-present `scripts/ops/`, `docs/runbooks/backup-restore-pitr.md`,
+   `docs/runbooks/upgrade.md`, `docs/runbooks/observability.md`,
+   `docs/runbooks/replication-failover.md`, `docs/security/`,
+   `deploy/security/`, `deploy/monitoring/`, `scripts/replication/`,
+   `scripts/soak/`, `scripts/bench/`, `scripts/release/`,
+   `docs/architecture/format-and-upgrade-policy.md`,
+   `.github/workflows/nightly.yml`, and `.github/workflows/release.yml`.
+   Remaining drift is tracked in `docs/compatibility-matrix.md` §12 (proof
+   ledger, missing carve pin scripts, wasm ledger, live verification gaps).
+2. **Before any Wedge 1 production claim:** execute and record W3
+   backup/restore/PITR drills with official PG18 clients (scripts/runbook
+   present; pgrust PITR gated/experimental); build the bundled-extension
+   catalog + per-extension verification status; run analytical-wedge
+   compatibility tests (columnar DML/Parquet/replication per W9/G3 — W9
+   readiness/test plan/source now present but not built/run here); check
+   release artifact `pg_available_extensions`; execute client/tooling
+   compatibility drills.
+3. **Before any Wedge 2 primary claim:** adopt and execute W7 format/upgrade
+   policy and drills, W4 security/AGPL baseline closeout (assets present,
+   audit/placeholders open), W12 release engineering/supply chain (scaffold
+   present, GA TODOs open), W5 observability live validation, W6
+   replication/failover drill evidence, W8 connection/soak targets, and a
+   published support/LTS policy.
 4. **Defer:** new plugin ABI (Rust/WASM) and native equivalents of every
    PostgreSQL client/backup tool until concrete demand and prerequisite gates
    justify the engineering/support cost; do not let feature breadth outrank

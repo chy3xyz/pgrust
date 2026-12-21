@@ -158,3 +158,70 @@ only after prerequisite gates are green.
 - Every worker ends with a `worker_done` report: outcome, files changed, checks run,
   blockers, and suggested next task.
 - Coordinator reviews each completed branch, fixes gaps, and merges in dependency order.
+
+## Current status (after W1–W12)
+
+Status as of 2026-12-22 after the W1–W12 branches merged on `main`. This is a
+repository-artifact reconciliation, **not** a runtime verification pass: no Rust
+build/test, live server, backup/restore/PITR/upgrade/replication/soak/benchmark/
+columnar run, or release workflow execution was performed while updating this
+section. "Delivered" means the named files exist in this checkout and were
+reviewed; it is not evidence that a workflow lane, drill, or runtime path
+passed. In particular, **pgrust-side replication, PITR, upgrade, soak,
+columnar, and benchmark runtime paths remain NEEDS-VERIFICATION without built
+binaries and recorded run evidence.**
+
+Verified workstreams in this checkout are W1–W12 only. No W13+ follow-up
+deliverables are merged/present here (list follow-ups only when verified).
+
+### Goal status
+
+| Goal | Delivered artifacts/evidence | Remaining exit-gate gaps (not green) |
+|---|---|---|
+| **G0 — Reproducible verification foundation** | `.github/workflows/nightly.yml`; `scripts/ci/verify-all.sh`; `docs/production/verification-gaps.md`; `scripts/ci/verify-all.sh --list` entry point. | Exit gate not met. `regress/isolation-overlay/` still has no runner (lane exits 78); `proofs/check-ledger-completeness.py` still exits nonzero (211 duplicate ledger oids, 44 unexplained at baseline); full `proofs/run-suite.sh` tiers and `proofs/check-suite-names.py` not wired; crash-simulator/fuzzgen live modes not wired; full 943-member workspace tests and sanitizers not wired; no nightly run pass/fail artifacts recorded in this checkout; no doc-reference link check wired; headline perf claims unverified. |
+| **G1 — Data safety and crash recovery** | W2 `deploy/systemd/*`, `deploy/supervisor/pgrust-supervisor.sh`, `docs/runbooks/operations.md`; W3 `scripts/ops/backup_logical.sh`, `scripts/ops/restore_drill.sh`, `scripts/ops/pitr_drill.sh`, `docs/runbooks/backup-restore-pitr.md`; W7 `docs/architecture/format-and-upgrade-policy.md`, `scripts/ops/preflight_upgrade.sh`, `scripts/ops/logical_upgrade.sh`, `docs/runbooks/upgrade.md`. | Exit gate not met. No injected failure matrix results (`kill -9`, torn pages, power loss, WAL corruption, ENOSPC/EIO/fsync failure, checkpoint interruption); no recorded restore/PITR drill RTO/RPO in checkout; `pitr_drill.sh` pgrust source path is gated (`--experimental-pgrust`) and still restores into native PG18, not pgrust production PITR; no upgrade drill from prior pgrust release or native PG18; pgrust-side upgrade/PITR runtime paths **NEEDS-VERIFICATION**; no native `pg_dump`/`pg_restore`/`pg_basebackup`/`pg_verifybackup`/`pg_upgrade`/`pg_ctl`/`pg_rewind`/`pg_checksums`. |
+| **G2 — Operations, security, and packaging baseline** | W2 deployment/systemd/supervisor/ops runbook; W4 `SECURITY.md`, `deny.toml`, `docs/security/threat-model.md`, `docs/security/hardening.md`, `deploy/security/pg_hba.conf.template`, `deploy/security/postgresql.hardening.conf`; W5 `deploy/monitoring/healthcheck.sh`, `deploy/monitoring/alerts.yml`, `deploy/monitoring/queries.sql`, `docs/runbooks/observability.md`; W12 `docs/release/process.md`, `docs/release/supply-chain.md`, `.github/workflows/release.yml`, `scripts/release/build_release.sh`, `RELEASE_CHECKLIST.md`. | Exit gate not met. No recorded clean-host systemd/supervisor/hardening run; healthcheck/observability written from source/catalog inspection with no live server run in W5; alerts require external exporter/textfile/log pipeline (no built-in Prometheus exporter/`/metrics`, optional `pgrust.instance_aux` off by default/mTLS-only JSON); `deny.toml` exists but online `cargo deny`/`cargo audit` baseline not run and release workflow not exercised here; `SECURITY.md` repo/contact placeholders remain; no external audit; signing/notarization/SBOM/provenance/Docker publish TODOs. |
+| **G3 — Replication, connection scale, and columnar productionization** | W6 `scripts/replication/preflight.sh`, `scripts/replication/logical_drill.sh`, `scripts/replication/physical_failover_drill.sh`, `docs/runbooks/replication-failover.md`; W8 `scripts/soak/connection_soak.sh`, `scripts/soak/soak_report.py`, `docs/production/soak-and-connection-testing.md`; W9 `docs/production/columnar-readiness.md`, `docs/production/columnar-test-plan.md`, `crates/backend/access/pgrcolumnar/pgrc_qa/tests/dml_compaction.rs`. | Exit gate not met. No live pgrust physical/logical replication drill JSON report checked in; pgrust replication/promotion/failover **NEEDS-VERIFICATION** (pgrust promotion gated/experimental); no 5k Linux validation or 24–72h soak run; W8 harness not CI-wired; ~3 MB/conn (macOS) / ~6 MB/conn (Linux D4) vs ≤1 MB target and RSS-creep marker unresolved; W9 new tests not built/run (cargo offline resolution failed; rustfmt only); columnar runtime/SQL/concurrency/Parquet/backup/PITR/replication/compaction paths **NEEDS-VERIFICATION**; columnar `ON CONFLICT`/`MERGE` refused. |
+| **G4 — Ecosystem, upgrades, and productization** | W10 `docs/architecture/extension-and-compatibility-adr.md`, `docs/compatibility-matrix.md`, `docs/production/ecosystem-gap-analysis.md`; W7 format/upgrade policy + tools/runbook; W11 `scripts/bench/reproducible_bench.sh`, `benchmarks/queries/*`, `benchmarks/README.md`, `docs/production/performance-gates.md`; W12 release docs/scripts/workflow/checklist/`CHANGELOG.md`. | Exit gate not met. W10 ADR Option B still Proposed pending ratification; Phase 1 bundled-extension catalog not built; no prior-version/native-PG18 upgrade drill result; performance harness has no CI lane/baselines/results and README ClickBench/ClickHouse/PGO claims remain unverified; pgrust benchmark runtime path **NEEDS-VERIFICATION**; no SBOM, macOS Developer ID signing/notarization, provenance attestations, pinned `cargo-audit`, Docker publish automation, or verified glibc floor; no support/LTS policy; no external security audit. |
+
+### Workstream status
+
+| ID | Delivered artifacts/evidence | Remaining gaps / follow-ups |
+|---|---|---|
+| **W1** | `.github/workflows/nightly.yml`, `scripts/ci/verify-all.sh`, `docs/production/verification-gaps.md` | Static/offline lanes only; keep known gaps as non-green warnings until isolation runner, proof ledger, full proofs, live modes, broader tests/sanitizers land. |
+| **W2** | `deploy/systemd/pgrust.service`, `deploy/systemd/pgrust.env.example`, `deploy/supervisor/pgrust-supervisor.sh`, `docs/runbooks/operations.md` | Scripts/docs present; no clean-host systemd/supervisor/crash-artifact drill recorded. |
+| **W3** | `scripts/ops/backup_logical.sh`, `scripts/ops/restore_drill.sh`, `scripts/ops/pitr_drill.sh`, `docs/runbooks/backup-restore-pitr.md` | Requires official PG18 client tools; no live restore/PITR drill evidence checked in; pgrust PITR/basebackup gated/experimental and **NEEDS-VERIFICATION**. |
+| **W4** | `SECURITY.md`, `deny.toml`, `docs/security/threat-model.md`, `docs/security/hardening.md`, `deploy/security/pg_hba.conf.template`, `deploy/security/postgresql.hardening.conf` | Static baseline; fill SECURITY.md placeholders; run online cargo-deny/cargo-audit; live TLS/auth/hardening validation; external audit absent. |
+| **W5** | `deploy/monitoring/healthcheck.sh`, `deploy/monitoring/alerts.yml`, `deploy/monitoring/queries.sql`, `docs/runbooks/observability.md` | No live server run; contract metrics need external exporter/textfile/log watcher; no built-in metrics/health HTTP endpoint (optional off-by-default mTLS JSON `pgrust.instance_aux` only). |
+| **W6** | `scripts/replication/preflight.sh`, `scripts/replication/logical_drill.sh`, `scripts/replication/physical_failover_drill.sh`, `docs/runbooks/replication-failover.md` | No live pgrust replication drill result checked in; all pgrust replication/failover paths **NEEDS-VERIFICATION**; native PG18 remains source of truth. |
+| **W7** | `docs/architecture/format-and-upgrade-policy.md`, `docs/runbooks/upgrade.md`, `scripts/ops/preflight_upgrade.sh`, `scripts/ops/logical_upgrade.sh` | Policy has open questions (explicit format marker, constant drift, v0.3 tooling, extension lifecycle); no upgrade drills executed; pgrust-side upgrade runtime **NEEDS-VERIFICATION**. |
+| **W8** | `scripts/soak/connection_soak.sh`, `scripts/soak/soak_report.py`, `docs/production/soak-and-connection-testing.md` | Harness/methodology only; not CI-wired; no soak results; 5k Linux and 24–72h gates open; ≤1 MB target and RSS creep open. |
+| **W9** | `docs/production/columnar-readiness.md`, `docs/production/columnar-test-plan.md`, `crates/backend/access/pgrcolumnar/pgrc_qa/tests/dml_compaction.rs`, `crates/backend/access/pgrcolumnar/pgrc_qa/tests/pgrc_qa_suite.rs` | Not compiled/executed in this checkout; runtime/columnar e2e/backup/PITR/replication/soak paths **NEEDS-VERIFICATION**; ON CONFLICT/MERGE unsupported. |
+| **W10** | `docs/architecture/extension-and-compatibility-adr.md`, `docs/compatibility-matrix.md`, `docs/production/ecosystem-gap-analysis.md` | ADR Option B proposed pending ratification; bundled extension catalog/per-extension maturity not built; matrix retains `To verify` where no live run exists. |
+| **W11** | `scripts/bench/reproducible_bench.sh`, `benchmarks/queries/README.md`, `benchmarks/queries/fixture.sql`, `benchmarks/queries/queries/`, `benchmarks/README.md`, `docs/production/performance-gates.md` | No benchmark CI lane/baselines/results; README performance claims unverified; pgrust benchmark runtime **NEEDS-VERIFICATION**. |
+| **W12** | `.github/workflows/release.yml`, `scripts/release/build_release.sh`, `docs/release/process.md`, `docs/release/supply-chain.md`, `RELEASE_CHECKLIST.md`, `CHANGELOG.md` | Scaffold only, not run here; GA blockers: macOS signing/notarization, SBOM, provenance, pinned cargo-audit, Docker publish/digest automation, tuned/PGO artifacts, glibc floor verification. |
+
+### Cross-cutting reconciliation notes
+
+- **SQL_ASCII vs UTF8-only:** the Baseline bullet above ("server encodings
+  limited to UTF8/SQL_ASCII") records the planning-time state. The 2026-09-16
+  §11 Addendum in `docs/design/carve-ratifications.md` (owner ruling) and
+  `README.md` ("Upgrading"/"What's new in v0.4-beta") make **UTF8 the only
+  accepted server encoding**: SQL_ASCII and all other non-UTF8 server encodings
+  are refused at `CREATE DATABASE` (including inherited templates) and at
+  connect time. Code guards are cited in the addendum (`server_encoding_gate`
+  in `crates/backend/commands/dbcommands/src/createdb.rs` and
+  `unsupported_database_encoding_error` in
+  `crates/backend/utils/init/postinit/src/lib.rs`). Docs under `docs/` and
+  `docs/runbooks/` were reconciled to UTF8-only in W14; root `SECURITY.md` and
+  `CHANGELOG.md` still contain older SQL_ASCII wording (outside W14's
+  `docs/**` + `README.md` write scope, follow-up). The carve pin script
+  `scripts/utf8-only-ratification-e2e.sh` is still absent from this checkout,
+  so behavior remains documentation/code-fenced, not re-run here.
+- **Verification boundary:** nightly/verify-all lanes are *wired*, not shown
+  green here; `docs/production/verification-gaps.md` remains the authoritative
+  inventory of missing/miswired verification assets. No live runtime evidence
+  was added by this documentation sync.
+- See `docs/production/README.md` for the single index/dashboard of docs,
+  runbooks, scripts, deploy templates, workflows, and benchmark/soak/columnar
+  assets.

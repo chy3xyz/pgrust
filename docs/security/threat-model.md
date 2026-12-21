@@ -1,8 +1,17 @@
 # pgrust Threat Model (v0.4-beta)
 
-Status: initial baseline, 2026-12. Applies to the `v0.4-beta` tree
+Status: initial baseline, 2026-12 (W4). Applies to the `v0.4-beta` tree
 (including the W4 security-baseline additions on branch
 `swarm/w4-security-baseline`, based on commit `dde30f9049`).
+
+Freshness note (W14, 2026-12-22): this is the W4 baseline threat model. W1–W12
+later added scaffolding that closes some baseline-branch notes (systemd/
+supervisor, backup/restore/PITR scripts, security templates, observability
+rules, replication drills, release docs); see `docs/production/README.md`.
+Presence of those artifacts is not live verification, and the roadmap/gaps
+below remain open unless explicitly marked delivered. The 2026-09-16 carve
+§11 Addendum also supersedes the earlier UTF8/SQL_ASCII bullet below: UTF8 is
+the only accepted server encoding.
 
 Method and limits: this is a static, repository-derived threat model. It is
 based on the architecture/status documents (`README.md`,
@@ -77,8 +86,10 @@ PostgreSQL extension/process mechanisms.
   directories including `pgvector`, `pg_cron`, `pgcrypto`, `file_fdw`,
   `dblink`, `postgres_fdw`, `passwordcheck`, and others). Only PL/pgSQL is
   present under `crates/pl/`; PL/Python/PL/Perl/PL/Tcl are unsupported.
-- **Known compatibility limits relevant to security.** Server encodings are
-  limited to UTF-8 and SQL_ASCII (`carve-ratifications.md` §11); `io_method`
+- **Known compatibility limits relevant to security.** Only UTF-8 server
+  encoding is accepted in v0.4; SQL_ASCII and other non-UTF8 server encodings
+  are refused at create/template/connect time (`carve-ratifications.md` §11
+  Addendum 2026-09-16); `io_method`
   supports `sync` and `worker` only and rejects `io_uring` (§5); COPY Parquet
   is read-only (§7); there are no native `pg_dump`, `pg_restore`,
   `pg_basebackup`, `pg_verifybackup`, `pg_upgrade`, `pg_ctl`, `pg_rewind`, or
@@ -519,8 +530,11 @@ whole-server crash loops.
 - No automated crash/fault-injection matrix in CI (`kill -9`, torn pages,
   power-loss simulation, WAL truncation/corruption, `ENOSPC`, `EIO`, fsync
   failure — `docs/production/GOALS.md` G1).
-- No checksum-failure alerting/runbook baseline yet (W5 observability);
-  checksum failure counters need to be surfaced and monitored.
+- No CI in-tree sanitizer/fuzzing ladder for checksum/parser paths as of the
+  W4 baseline; W5 delivered `deploy/monitoring/alerts.yml` (checksum-failure
+  contract rule) and `docs/runbooks/observability.md` §4.2/§6 patterns, but
+  alerting still needs an external metric/log pipeline and live validation, and
+  the crash/fault-injection matrix remains G1 work.
 - No at-rest encryption/TDE; external volume/backup encryption is required.
 - On-disk/WAL format versioning/upgrade/rollback policy and malicious-input
   fuzzing not yet established (G1/W7).
@@ -601,8 +615,11 @@ whole-server crash loops.
   scan; checksums provide integrity only if the manifest/storage channel is
   trusted (attacker who can modify both data and manifest can re-checksum).
   Operators must encrypt backups and protect manifest integrity externally.
-- No verified native backup/restore/verify workflow for pgrust yet
-  (`docs/production/GOALS.md` G1/G3/W3); PITR/restore drills absent.
+- No verified live native backup/restore/verify workflow for pgrust yet
+  (`docs/production/GOALS.md` G1/G3/W3); W3 delivered
+  `docs/runbooks/backup-restore-pitr.md` and `scripts/ops/` harnesses, but no
+  drill result/RTO/RPO is recorded in this checkout and pgrust-side PITR remains
+  gated/NEEDS-VERIFICATION.
 - No CI replication/failover security tests (TLS enforcement, channel binding
   require, permission checks) yet; W6 owns validation.
 
@@ -682,8 +699,9 @@ whole-server crash loops.
   no dedicated auth-failure metric/alert yet (W5).
 - Container image includes stock upstream client tools that need their own
   CVE patching/tracking; no image scanning/SBOM workflow yet.
-- OS-level hardening guidance is split with W2 (`deploy/systemd/*`,
-  `deploy/supervisor/*`, not present in this baseline branch); JIT W^X
+- Deployment hardening guidance is split with W2 (`deploy/systemd/*`,
+  `deploy/supervisor/*`, now present and documented in
+  `docs/runbooks/operations.md`; absent from the W4 baseline branch); JIT W^X
   requires `MemoryDenyWriteExecute`/seccomp compatibility notes and
   stack-limit settings to stay aligned.
 

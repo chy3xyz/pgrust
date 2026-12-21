@@ -22,7 +22,10 @@ It accompanies:
 > security audit, no signed/notarized release automation, and no native
 > `pg_dump`/`pg_basebackup`/`pg_upgrade` tooling in the release tarball. Treat
 > everything below as a hardening baseline for evaluation and the
-> read-only analytical replica wedge, not as a certification.
+> read-only analytical replica wedge, not as a certification. Related
+> production-readiness scaffolding (W1–W12) is indexed in
+> [`docs/production/README.md`](../production/README.md); live validation of
+> those paths is still outstanding.
 
 ## 1. Deployment checklist
 
@@ -71,8 +74,9 @@ It accompanies:
 - [ ] If using GSSAPI/ICU/OpenSSL, confirm the exact feature set and shared
   libraries of the deployed binary, and track updates.
 - [ ] Review authentication failures in logs and alert on bursts (see
-  `docs/runbooks/observability.md` once merged; otherwise monitor the server
-  log for `authentication`/`FATAL` lines).
+  `docs/runbooks/observability.md` and `deploy/monitoring/` for log patterns
+  and alerting; otherwise monitor the server log for `authentication`/`FATAL`
+  lines).
 
 ### OS-level isolation
 
@@ -171,9 +175,12 @@ It accompanies:
   exposure until fuzzing/sanitizer gates are in place.
 - [ ] **No C extension ABI:** only built-in/in-tree extensions are supported;
   do not attempt to load `.so` PostgreSQL extensions. Evaluate extension needs
-  before migrating (see compatibility/ADR docs once merged).
-- [ ] **Limited encodings/platforms:** server encodings are UTF-8 and
-  SQL_ASCII only; Linux/macOS only. Validate client encoding expectations.
+  before migrating (see `docs/architecture/extension-and-compatibility-adr.md`
+  and `docs/compatibility-matrix.md`).
+- [ ] **Limited encodings/platforms:** only UTF-8 server encoding is accepted in
+  v0.4; SQL_ASCII and other non-UTF8 server encodings are refused at create/
+  connect time (`docs/design/carve-ratifications.md` §11 Addendum, 2026-09-16).
+  Linux/macOS only. Validate client encoding expectations.
 - [ ] **Backup/upgrade tooling:** no native `pg_dump`/`pg_restore`/
   `pg_basebackup`/`pg_verifybackup`/`pg_upgrade`/`pg_ctl` in the release
   tarball; use tested official PostgreSQL 18 clients and the backup/upgrade

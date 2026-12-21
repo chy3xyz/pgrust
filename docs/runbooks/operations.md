@@ -11,12 +11,28 @@ GUCs, fd/thread ceilings).
 Owned elsewhere (handoff pointers, not duplicated here):
 
 - **Backup / restore / PITR:** `docs/runbooks/backup-restore-pitr.md` and
-  `scripts/ops/` (W3).
-- **Upgrade / on-disk format policy and migration tooling:** W7; columnar
-  v0.3 → v0.4 requires dump/restore (see `README.md`).
-- **Security baseline / TLS / pg_hba templates:** W4 (`docs/security/`,
-  `deploy/security/`).
-- **Metrics, alerts, health-check automation:** W5 (`deploy/monitoring/`).
+  `scripts/ops/` (`backup_logical.sh`, `restore_drill.sh`, `pitr_drill.sh`;
+  W3). Requires official PostgreSQL 18 tools; pgrust-side PITR/basebackup is
+  gated/experimental and **NEEDS-VERIFICATION**.
+- **Upgrade / on-disk format policy and migration tooling:**
+  `docs/architecture/format-and-upgrade-policy.md`, `docs/runbooks/upgrade.md`,
+  `scripts/ops/preflight_upgrade.sh`, and `scripts/ops/logical_upgrade.sh` (W7);
+  columnar v0.3 → v0.4 requires dump/restore (see `README.md`). No native
+  `pg_upgrade`; no live upgrade drill result is recorded in this checkout.
+- **Security baseline / TLS / pg_hba templates:** `SECURITY.md`,
+  `docs/security/hardening.md`, `docs/security/threat-model.md`,
+  `deploy/security/pg_hba.conf.template`,
+  `deploy/security/postgresql.hardening.conf`, and `deny.toml` (W4).
+- **Metrics, alerts, health-check automation, optional instance aux JSON:**
+  `deploy/monitoring/healthcheck.sh`, `deploy/monitoring/alerts.yml`,
+  `deploy/monitoring/queries.sql`, and `docs/runbooks/observability.md` (W5).
+- **Replication / failover validation:** `docs/runbooks/replication-failover.md`
+  and `scripts/replication/` (W6); pgrust replication/failover paths remain
+  **NEEDS-VERIFICATION** and native PostgreSQL 18 stays the source of truth.
+- **Release / supply chain:** `docs/release/process.md`,
+  `docs/release/supply-chain.md`, `RELEASE_CHECKLIST.md`,
+  `scripts/release/build_release.sh`, and `.github/workflows/release.yml`
+  (W12 scaffold; GA TODOs documented there).
 
 ## 1. Required runtime baseline
 
@@ -76,7 +92,10 @@ sudo -u postgres /opt/pgrust/bin/initdb \
   -D /var/lib/pgrust --no-locale --encoding UTF8 -U postgres
 ```
 
-- pgrust supports `UTF8` and `SQL_ASCII` server encodings; use `UTF8`.
+- Only `UTF8` is accepted as a server encoding in v0.4. SQL_ASCII and other
+  non-UTF8 server encodings are refused at `CREATE DATABASE`/template
+  inheritance and at connection time (`docs/design/carve-ratifications.md` §11
+  Addendum, 2026-09-16); initialize and use `UTF8`.
 - `PGDATA` must be owned by `postgres` and mode `0700`; `initdb` refuses a
   non-empty directory. The on-disk format matches PostgreSQL 18, but pgrust's
   own `initdb` is the supported path.
@@ -340,8 +359,18 @@ and make sure the hard limit allows it (`ulimit -H -c`); the supervisor applies
 
 ## 9. Health checks
 
-There is no built-in HTTP health endpoint; use SQL over the Unix socket (or
-configured listener) plus process/log checks:
+There is no built-in HTTP health endpoint in the default configuration; use
+SQL over the Unix socket (or configured listener) plus process/log checks.
+W5 provides the dependency-light health check
+`deploy/monitoring/healthcheck.sh` (process, socket/TCP, SQL `SELECT 1`, data
+dir writability, disk/inode thresholds, optional `--check-replication`,
+`--check-archiver`, and `--ssl-cert` expiry; `--brief`, `--json`; exit codes
+`0` healthy / `1` degraded / `2` unhealthy / `3` usage). Run it as the
+`postgres` service user (or with a least-privilege monitoring role) via a
+systemd timer/cron; see `docs/runbooks/observability.md` §2 for full usage,
+role setup, textfile alerting, and limitations.
+
+Manual liveness checks:
 
 ```bash
 # Unit/process alive
@@ -356,16 +385,39 @@ PGCONNECT_TIMEOUT=3 psql -h /run/pgrust -p 5432 -U postgres -d postgres \
 PGCONNECT_TIMEOUT=3 psql -h /run/pgrust -p 5432 -U postgres -d postgres \
   -tAc 'SELECT version()'
 
+# W5 healthcheck (example: local socket + systemd-style paths)
+sudo -u postgres deploy/monitoring/healthcheck.sh \
+  --data-dir /var/lib/pgrust --socket-dir /run/pgrust \
+  --port 5432 --user postgres --database postgres --json
+
 # Listeners / sockets (Linux)
 ss -ltnp | grep ':5432'
 ss -lx | grep '.s.PGSQL.5432'
 ```
 
+Metrics, SQL probes, alert rules, and response playbooks live in
+`docs/runbooks/observability.md` with `deploy/monitoring/alerts.yml` and
+`deploy/monitoring/queries.sql`. There is no built-in Prometheus exporter,
+`/metrics` endpoint, or bundled dashboard; `alerts.yml` metrics are contract
+metrics that require an external SQL exporter, log watcher, textfile writer,
+or an instance-aux JSON bridge. The optional `pgrust.instance_aux` process is
+**off by default** (`pgrust.instance_aux=false`, restart required); when
+enabled it serves a mutually authenticated TLS HTTP/JSON control/status API
+(no plaintext HTTP mode; client cert trusted by `pgrust.instance_aux_ca_file`)
+on `pgrust.instance_aux_listen` or `pgrust.instance_aux_socket`. Read-only
+monitoring endpoints are `GET /v1/status`, `/v1/role`, `/v1/probe/startup`,
+`/v1/probe/ready`, and `/v1/probe/live`; `/v1/probe/live` only checks the aux
+listener, so prefer `/v1/probe/ready` or `healthcheck.sh`. The response is
+JSON, not Prometheus exposition, and mutating endpoints (`/v1/config/*`,
+`/v1/promote`, `/v1/fence`, `/v1/roles/apply`, `/v1/tls/reload`) are
+admin-gated and must not be exposed to monitoring networks. Details and
+verified GUCs are in `docs/runbooks/observability.md` §1.4.
+
 Also monitor: recent crash artifacts (`ls -lt <artifact-dir>/crash-*.json`),
 log error patterns, disk space/inodes on `PGDATA` and log dirs (`df -h`,
 `df -i`), fd/thread counts on Linux (`ls /proc/<pid>/fd | wc -l`,
 `grep Threads /proc/<pid>/status`), and repeated internal restart messages in
-logs. W5 adds metrics/alerts on top of these signals.
+logs.
 
 ## 10. Log locations and rotation
 
@@ -396,7 +448,9 @@ logs. W5 adds metrics/alerts on top of these signals.
 - Watch for: startup/ready lines, `crash:` supervisor records, internal
   `all server processes terminated; reinitializing`, `shutting down due to
   startup process failure`, `No space left on device`, OOM lines, and
-  authentication/TLS errors (once W4 templates are applied).
+  authentication/TLS errors (after W4 security templates are applied); see
+  `docs/runbooks/observability.md` §4.2 for exact log patterns and alert
+  signals.
 
 ## 11. Common failure modes
 
@@ -415,19 +469,46 @@ logs. W5 adds metrics/alerts on top of these signals.
 | `cannot create socket` / missing `/run/pgrust` | Socket directory absent or not writable; systemd `RuntimeDirectory` removed on stop or path override mismatch. | Ensure `/run/pgrust` exists and is owned/writable by `postgres` (or let systemd create it); supervisor creates it when parent is writable. |
 | Wrong server behavior/version | Connected to stock PostgreSQL on the same port, or old binary still running. | `SELECT version()`; check `postgres --version` and `systemctl show -p MainPID`; verify `/opt/pgrust` replacement and restart. |
 
-## 12. Backup and upgrade handoff
+## 12. Backup, upgrade, and handoff pointers
 
 - **Backup/restore/PITR:** follow `docs/runbooks/backup-restore-pitr.md` and
-  the tooling under `scripts/ops/` (W3). Take and verify a backup before every
-  binary/config/format change; run periodic restore drills and record RTO/RPO.
-  pgrust does not ship native `pg_dump`/`pg_restore`/`pg_basebackup`/
-  `pg_upgrade`/`pg_checksums`; use PostgreSQL 18 client tools where the backup
-  runbook specifies.
-- **Upgrade:** stop gracefully, back up, install the new release tree alongside
-  the old one (keep rollback), verify `postgres --version` and `share/`, start,
-  then run health checks (§9) and watch logs. Test upgrades on a copy first.
-  On-disk/WAL/columnar format compatibility and migration tooling are owned by
-  W7; v0.3 columnar tables require dump/restore into v0.4 (`README.md`).
+  the tooling under `scripts/ops/` (`backup_logical.sh`, `restore_drill.sh`,
+  `pitr_drill.sh`). Take and verify a backup before every binary/config/format
+  change; run periodic restore drills and record RTO/RPO. pgrust does not ship
+  native `pg_dump`/`pg_restore`/`pg_basebackup`/`pg_verifybackup`/`pg_upgrade`/
+  `pg_checksums`; use official PostgreSQL 18 client tools via `PG_BIN`/
+  `--pg-bin` where the backup runbook specifies. `pitr_drill.sh` defaults to a
+  native PG18 reference drill; its pgrust source path is gated behind
+  `--experimental-pgrust` and is not production PITR evidence. Live drill
+  results are not recorded in this checkout; pgrust-side PITR remains
+  **NEEDS-VERIFICATION**.
+- **Upgrade:** follow `docs/architecture/format-and-upgrade-policy.md` and
+  `docs/runbooks/upgrade.md`; run `scripts/ops/preflight_upgrade.sh`
+  (read-only) before any upgrade. Stop gracefully, back up, install the new
+  release tree alongside the old one (keep rollback), verify
+  `postgres --version` and `share/`, start, then run health checks (§9) and
+  watch logs. In-place binary swap is only for same-format releases; any
+  format change (including v0.3 → v0.4 columnar) requires logical dump/restore
+  (`scripts/ops/logical_upgrade.sh` + official PG18 `pg_dump`/`pg_restore`).
+  There is no native `pg_upgrade`; test upgrades on a copy first and record
+  drill results (runtime upgrade path **NEEDS-VERIFICATION** until then).
 - **Rollback:** stop, restore the previous binary tree, and if any on-disk
   format change occurred restore the matching verified backup; never downgrade
-  in place against a newer data directory without format guidance.
+  in place against a newer data directory without format guidance. See
+  `docs/runbooks/upgrade.md` §9 and `docs/runbooks/backup-restore-pitr.md` §8
+  for rollback decision trees.
+- **Security:** use `SECURITY.md` for vulnerability reporting,
+  `docs/security/hardening.md` + `deploy/security/` for TLS/HBA templates, and
+  `docs/security/threat-model.md` for known risks.
+- **Observability:** see `docs/runbooks/observability.md` and
+  `deploy/monitoring/` (`healthcheck.sh`, `alerts.yml`, `queries.sql`); §9
+  above covers manual health checks and the optional off-by-default mTLS
+  `pgrust.instance_aux` JSON endpoint.
+- **Replication/failover:** follow `docs/runbooks/replication-failover.md` and
+  `scripts/replication/`; native PostgreSQL 18 remains the source of truth and
+  pgrust promotion/failover is gated/experimental (**NEEDS-VERIFICATION**).
+- **Release/supply chain:** see `docs/release/process.md`,
+  `docs/release/supply-chain.md`, `RELEASE_CHECKLIST.md`,
+  `scripts/release/build_release.sh`, and `.github/workflows/release.yml`.
+  GA-blocking TODOs (signing/notarization, SBOM, provenance, cargo-audit,
+  Docker publish, glibc floor) are documented there.
