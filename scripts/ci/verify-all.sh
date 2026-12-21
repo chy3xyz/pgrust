@@ -39,8 +39,14 @@ Lanes:
   workspace-tests     ci.yml's 8-crate core lib test subset
   isolation-overlay   data-only asset; exits 78 (EX_GAP), no runner in checkout
   gaps                checks the gap inventory doc and prints tracked gaps
+  script-lint         bash -n all *.sh; shellcheck on operational scripts and
+                      deploy/**; workflow YAML parse + actionlint; py_compile
+  script-dry-runs     --help/--dry-run/--plan/--check smoke checks for ops,
+                      replication, soak, bench, release, healthcheck, supervisor
 
-Exit 78 means GAP (not a pass). See docs/production/verification-gaps.md.
+Exit 78 means GAP (not a pass), including when a required tool for a lane
+(shellcheck, python3, a YAML parser, cargo, Kani, ...) is missing. See
+docs/production/verification-gaps.md.
 EOF
 }
 
@@ -64,11 +70,27 @@ Lanes in scripts/ci/verify-all.sh (mirrored by .github/workflows/nightly.yml):
                                       present; no executable runner exists here
   gaps               [report only]    validates docs/production/verification-gaps.md
                                       and prints known gaps (NOT a verification pass)
+  script-lint        [gate]           bash -n on all tracked *.sh; shellcheck on
+                                      scripts/{ci,ops,replication,soak,bench,release}
+                                      and deploy/**; YAML parse of .github/workflows
+                                      (ruby or python3+PyYAML) + actionlint (local
+                                      binary or docker rhysd/actionlint:latest);
+                                      python3 -m py_compile on all tracked *.py
+  script-dry-runs    [gate]           --help on scripts/ops/*.sh and
+                                      scripts/replication/*.sh; --dry-run on soak;
+                                      --plan on bench; --help on release/healthcheck/
+                                      supervisor; supervisor temp --check
+                                      (no server or PostgreSQL client needed)
+
+Exit codes: 0 lane passed, 1 lane failed, 2 usage error, 78 (EX_GAP) missing
+required tool or documented verification gap (never a pass).
 
 Not wired here (see docs/production/verification-gaps.md):
   - full proofs/run-suite.sh tiers (serial 6 GiB protocol; per-commit > 4.3h known)
   - proofs/check-suite-names.py (runs `cargo kani list` across 75 families)
   - live-server crash-simulator / fuzzgen modes (DUT or two PostgreSQL servers)
+  - live operational drills (ops backup/restore/PITR/upgrade, replication
+    logical/physical drills, soak/bench run modes, healthcheck/supervisor run)
   - full 943-member workspace test suite and sanitizer runs
 EOF
 }
@@ -163,6 +185,163 @@ lane_workspace_tests() {
         -p mcx --lib --locked
 }
 
+lane_script_lint() {
+    require_cmd bash script-lint
+    require_cmd shellcheck script-lint
+    require_cmd python3 script-lint
+
+    # 1. bash -n on every tracked shell script (all trees, including
+    #    vendored/proof/wasm helpers; syntax-only, no execution).
+    local sh_files
+    sh_files=()
+    if command -v git >/dev/null 2>&1; then
+        while IFS= read -r f; do
+            [ -n "$f" ] && sh_files+=("$f")
+        done < <(git ls-files '*.sh')
+    fi
+    if [ "${#sh_files[@]}" -eq 0 ]; then
+        while IFS= read -r f; do
+            [ -n "$f" ] && sh_files+=("$f")
+        done < <(find . -path ./.git -prune -o -name '*.sh' -type f -print)
+    fi
+    [ "${#sh_files[@]}" -gt 0 ] || gap "no shell scripts found for bash -n"
+    local f
+    for f in "${sh_files[@]}"; do
+        bash -n "$f"
+    done
+    echo "script-lint: bash -n OK (${#sh_files[@]} scripts)"
+
+    # 2. shellcheck on the new operational scripts plus deploy/**. Legacy
+    #    scripts outside these directories (scripts/pg-reference.sh,
+    #    scripts/termux-dev-env.sh) are intentionally out of scope.
+    local sc_files
+    sc_files=()
+    local dir
+    for dir in scripts/ci scripts/ops scripts/replication scripts/soak scripts/bench scripts/release deploy; do
+        [ -d "$dir" ] || continue
+        while IFS= read -r f; do
+            [ -n "$f" ] && sc_files+=("$f")
+        done < <(find "$dir" -type f -name '*.sh' | sort)
+    done
+    [ "${#sc_files[@]}" -gt 0 ] || gap "no scoped shell scripts found for shellcheck"
+    shellcheck "${sc_files[@]}"
+    echo "script-lint: shellcheck OK (${#sc_files[@]} scripts; scripts/{ci,ops,replication,soak,bench,release} + deploy)"
+
+    # 3. Workflow YAML parse + actionlint (if available).
+    local yml_files
+    yml_files=()
+    if [ -d .github/workflows ]; then
+        while IFS= read -r f; do
+            [ -n "$f" ] && yml_files+=("$f")
+        done < <(find .github/workflows -maxdepth 1 -type f \( -name '*.yml' -o -name '*.yaml' \) | sort)
+    fi
+    [ "${#yml_files[@]}" -gt 0 ] || gap ".github/workflows has no YAML files"
+    if command -v ruby >/dev/null 2>&1; then
+        ruby -ryaml -e 'ARGV.each { |path| YAML.load_file(path) }' "${yml_files[@]}"
+        echo "script-lint: workflow YAML parse OK via ruby (${#yml_files[@]} files)"
+    elif python3 -c 'import yaml' >/dev/null 2>&1; then
+        python3 -c 'import sys, yaml
+for path in sys.argv[1:]:
+    with open(path, "r", encoding="utf-8") as handle:
+        yaml.safe_load(handle)
+' "${yml_files[@]}"
+        echo "script-lint: workflow YAML parse OK via python3 PyYAML (${#yml_files[@]} files)"
+    else
+        gap "no YAML parser available (need ruby or python3 with PyYAML)"
+    fi
+    if command -v actionlint >/dev/null 2>&1; then
+        actionlint "${yml_files[@]}"
+        echo "script-lint: actionlint OK (local binary)"
+    elif command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1; then
+        docker run --rm -v "$ROOT:/repo" -w /repo rhysd/actionlint:latest "${yml_files[@]}"
+        echo "script-lint: actionlint OK (docker image rhysd/actionlint:latest)"
+    else
+        echo "script-lint: SKIP actionlint (no local binary and no usable docker daemon; workflow YAML parse still enforced)"
+    fi
+
+    # 4. Compile every tracked Python script to bytecode (cache redirected to
+    #    a temp prefix so the worktree stays clean).
+    local py_files
+    py_files=()
+    if command -v git >/dev/null 2>&1; then
+        while IFS= read -r f; do
+            [ -n "$f" ] && py_files+=("$f")
+        done < <(git ls-files '*.py')
+    fi
+    if [ "${#py_files[@]}" -eq 0 ]; then
+        while IFS= read -r f; do
+            [ -n "$f" ] && py_files+=("$f")
+        done < <(find . -path ./.git -prune -o -name '*.py' -type f -print)
+    fi
+    [ "${#py_files[@]}" -gt 0 ] || gap "no Python scripts found to compile"
+    local pycache
+    pycache="$(mktemp -d "${TMPDIR:-/tmp}/pgrust-pycache.XXXXXX")"
+    if ! PYTHONPYCACHEPREFIX="$pycache" python3 -m py_compile "${py_files[@]}"; then
+        rm -rf "$pycache"
+        echo "FAIL: python3 -m py_compile failed" >&2
+        exit 1
+    fi
+    rm -rf "$pycache"
+    echo "script-lint: py_compile OK (${#py_files[@]} Python files)"
+}
+
+lane_script_dry_runs() {
+    require_cmd bash script-dry-runs
+
+    local f out
+    for f in scripts/ops/*.sh scripts/replication/*.sh; do
+        [ -f "$f" ] || gap "expected smoke-test script is missing: $f"
+        bash "$f" --help >/dev/null
+    done
+    echo "script-dry-runs: --help OK (scripts/ops/*.sh, scripts/replication/*.sh)"
+
+    out="$(bash scripts/soak/connection_soak.sh --dry-run)"
+    if ! grep -q 'connection_soak.sh plan (dry-run' <<< "$out"; then
+        echo "FAIL: connection_soak.sh --dry-run did not print the expected plan header" >&2
+        exit 1
+    fi
+    echo "script-dry-runs: scripts/soak/connection_soak.sh --dry-run OK"
+
+    out="$(bash scripts/bench/reproducible_bench.sh --plan --database bench_test --schema w11_bench)"
+    if ! grep -q 'no server contacted and no files written' <<< "$out"; then
+        echo "FAIL: reproducible_bench.sh --plan did not report offline plan mode" >&2
+        exit 1
+    fi
+    echo "script-dry-runs: scripts/bench/reproducible_bench.sh --plan OK"
+
+    bash scripts/release/build_release.sh --help >/dev/null
+    echo "script-dry-runs: scripts/release/build_release.sh --help OK"
+
+    bash deploy/monitoring/healthcheck.sh --help >/dev/null
+    echo "script-dry-runs: deploy/monitoring/healthcheck.sh --help OK"
+
+    bash deploy/supervisor/pgrust-supervisor.sh --help >/dev/null
+    local tmp
+    tmp="$(mktemp -d "${TMPDIR:-/tmp}/pgrust-supervisor-check.XXXXXX")"
+    : > "$tmp/postgres"
+    chmod +x "$tmp/postgres"
+    mkdir -p "$tmp/data" "$tmp/log" "$tmp/socket" "$tmp/run"
+    if ! PGRUST_SKIP_DATA_CHECK=1 PGRUST_ALLOW_LOW_STACK=1 \
+        bash deploy/supervisor/pgrust-supervisor.sh --check \
+        --bin "$tmp/postgres" --data-dir "$tmp/data" \
+        --socket-dir "$tmp/socket" --log-dir "$tmp/log" \
+        --artifact-dir "$tmp/log/crash" --pid-file "$tmp/run/supervisor.pid" \
+        >"$tmp/check.out" 2>"$tmp/check.err"; then
+        cat "$tmp/check.err" >&2
+        rm -rf "$tmp"
+        echo "FAIL: deploy/supervisor/pgrust-supervisor.sh --check failed" >&2
+        exit 1
+    fi
+    if ! grep -q '^check: OK$' "$tmp/check.out"; then
+        cat "$tmp/check.out" >&2
+        rm -rf "$tmp"
+        echo "FAIL: deploy/supervisor/pgrust-supervisor.sh --check did not print 'check: OK'" >&2
+        exit 1
+    fi
+    rm -rf "$tmp"
+    echo "script-dry-runs: deploy/supervisor/pgrust-supervisor.sh --help + --check OK"
+}
+
 lane_isolation_overlay() {
     [ -d regress/isolation-overlay/specs ] || gap "regress/isolation-overlay/specs is missing"
     [ -d regress/isolation-overlay/expected ] || gap "regress/isolation-overlay/expected is missing"
@@ -188,7 +367,10 @@ lane_gaps() {
         "notes/" \
         "crates/context/" \
         "proofs/README.md" \
-        "crates/README.md"; do
+        "crates/README.md" \
+        "script-lint" \
+        "script-dry-runs" \
+        "live pgrust drills"; do
         if ! grep -Fq -- "$token" "$doc"; then
             echo "FAIL: $doc does not mention required gap token: $token" >&2
             missing=1
@@ -202,6 +384,7 @@ NOT A PASS — tracked verification gaps (docs/production/verification-gaps.md):
   - proofs full suite: serial 6 GiB protocol; per-commit rows alone have 15,695.7s (~4.36h) documented known time + 95 "?" rows
   - proofs harness-name check: needs `cargo kani list` across 75 families (compiles every family)
   - crash-simulator/fuzzgen live-server modes: need a DUT or two servers; nightly runs only offline tests, profile CLI, and sitediff dry-run
+  - live pgrust drills: ops/replication/soak/bench/healthcheck/supervisor scripts are linted and dry-run smoke-tested only; no live server or PG18 drill is wired
   - missing referenced docs/scripts: scripts/check.sh, scripts/pg-regress-fast.sh, docs/verification/, notes/, crates/context/, proofs/TRIAGE.md, etc.
   - stale docs: proofs/README.md headline stats (corrected minimally); crates/README.md context/ refs; PG 18.3 vs locked 18.6 proof-target drift
 EOF
@@ -232,6 +415,8 @@ case "$1" in
             workspace-tests)   lane_workspace_tests ;;
             isolation-overlay) lane_isolation_overlay ;;
             gaps)              lane_gaps ;;
+            script-lint)       lane_script_lint ;;
+            script-dry-runs)   lane_script_dry_runs ;;
             *)
                 echo "verify-all: unknown lane '$2'" >&2
                 usage >&2
