@@ -266,6 +266,28 @@ including pgvector, pg_cron, pg_stat_statements, pg_trgm, hstore, pgcrypto,
 postgres_fdw and most of contrib. PL/Python, PL/Perl and PL/Tcl are not
 supported yet.
 
+## Production readiness
+
+**pgrust is still `v0.4-beta` and is not recommended for production use.**
+The production-readiness program (goals G0–G4 and workstreams W1–W12) has
+landed verification, runbook, security, monitoring, and release scaffolding,
+but live pgrust deployments still have to be validated for backup/restore/PITR,
+upgrades, replication/failover, soak, columnar, and performance gates.
+
+- Start with the [production-readiness index](docs/production/README.md) and
+  [goals/status](docs/production/GOALS.md).
+- Operational runbooks: [operations](docs/runbooks/operations.md),
+  [backup/restore/PITR](docs/runbooks/backup-restore-pitr.md),
+  [upgrade](docs/runbooks/upgrade.md),
+  [observability](docs/runbooks/observability.md), and
+  [replication/failover](docs/runbooks/replication-failover.md).
+- Security: [SECURITY.md](SECURITY.md),
+  [threat model](docs/security/threat-model.md), and
+  [hardening guide](docs/security/hardening.md).
+
+Keep native PostgreSQL 18 as the source of truth for data you can't afford
+to lose until those gates are verified and closed.
+
 ## Performance
 
 Measured on `c8g.4xlarge` (AWS Graviton4), pgrust with pgrcolumnar, its

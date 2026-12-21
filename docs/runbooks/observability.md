@@ -16,12 +16,19 @@ compatible) deployment on a VPS. Companion files:
 Owned elsewhere (handoff pointers, not duplicated here):
 
 - **Backup / restore / PITR:** `docs/runbooks/backup-restore-pitr.md` and
-  `scripts/ops/` (W3). At the baseline commit of this W5 branch those files
-  were not yet present; see §10.
-- **TLS/security baseline and `pg_hba.conf` templates:** `docs/security/` and
-  `deploy/security/` (W4). Not present at this baseline.
-- **Upgrade/format policy:** W7; columnar v0.3 → v0.4 requires dump/restore
-  (see `README.md`).
+  `scripts/ops/` (W3; present in this checkout; live drill results still need
+  to be recorded).
+- **TLS/security baseline and `pg_hba.conf` templates:** `SECURITY.md`,
+  `docs/security/hardening.md`, `docs/security/threat-model.md`, and
+  `deploy/security/` (W4; present).
+- **Upgrade/format policy:** `docs/architecture/format-and-upgrade-policy.md`,
+  `docs/runbooks/upgrade.md`, and `scripts/ops/` (W7); columnar v0.3 → v0.4
+  requires dump/restore (see `README.md`).
+- **Replication/failover:** `docs/runbooks/replication-failover.md` and
+  `scripts/replication/` (W6); live pgrust replication validation remains
+  NEEDS-VERIFICATION.
+- **Soak/memory:** `docs/production/soak-and-connection-testing.md` and
+  `scripts/soak/` (W8).
 
 > **Honesty note.** pgrust has **no built-in Prometheus exporter, no `/metrics`
 > endpoint, and no bundled dashboards**. Most metrics below are real SQL/log
@@ -208,9 +215,9 @@ always-ok listener check, so use `ready`/`status` for server health.
 
 **Gap:** `/v1/status` is JSON, not Prometheus exposition; an external bridge or
 lifecycle controller must scrape it to provide `pgrust_instance_aux_*` and
-`pgrust_tls_*` metrics. `operations.md` §9 was written before the aux endpoint
-and says there is no HTTP health endpoint; that remains true for the default
-configuration, while the aux endpoint is purely opt-in and mTLS-only.
+`pgrust_tls_*` metrics. `operations.md` §9 documents the same opt-in caveat:
+there is no HTTP health endpoint in the default configuration, while the aux
+endpoint is purely opt-in and mTLS-only.
 
 ### 1.5 Logs and crash artifacts
 
@@ -462,7 +469,7 @@ with `queries.sql` §10 (`pg_settings`).
 | Checksums | `pg_stat_database.checksum_failures`; logs (§4.2) | Yes: SQL exporter/log watcher. Checksums on by default. |
 | Slow queries | `log_min_duration_statement` log lines; `pg_stat_activity`; optional `pg_stat_statements` | Yes: log watcher or SQL exporter; enable GUCs deliberately. |
 | TLS expiry | instaux `tls.server/aux.not_after`; healthcheck `--ssl-cert`; `pg_stat_ssl` only shows cipher/session | Yes: instaux bridge or healthcheck textfile/external cert probe. |
-| Backup / restore drill | W3 tooling (`scripts/ops/`, `docs/runbooks/backup-restore-pitr.md`) | **Gap at this baseline**; needs W3 hook writing metrics/textfile. |
+| Backup / restore drill | W3 tooling (`scripts/ops/`, `docs/runbooks/backup-restore-pitr.md`); W12 `CHANGELOG.md`/`RELEASE_CHECKLIST.md` | Scripts/runbook exist, but no built-in backup schedule/last-success metric or automated textfile hook; alerts remain contract metrics until an operator wrapper exports exit status/timestamps. |
 
 Collect every 15–30 s for SQL counters/gauges (use `rate()`/`increase()` on
 monotonic counters, resetting when `stats_reset` changes), 60 s for logs and
@@ -689,14 +696,17 @@ Response playbooks:
 ### Backup failed/stale or restore drill failed/stale (`PgrustBackupFailed`,
 `PgrustBackupStale`, `PgrustRestoreDrillFailed`, `PgrustRestoreDrillStale`)
 
-1. These rules are **contract-only at this baseline**: `docs/runbooks/
-   backup-restore-pitr.md` and `scripts/ops/` (W3) were not present in this
-   checkout. If W3 is merged, use its drill logs and exit statuses.
+1. No built-in backup metric hook exists (W3 delivered the scripts/runbook but
+   no exporter/textfile writer); use the drill logs and exit statuses from
+   `scripts/ops/backup_logical.sh` / `restore_drill.sh` / `pitr_drill.sh` and
+   have your wrapper write a contract metric/textfile if alerting on these
+   rules.
 2. Check the backup job log, destination free space/credentials, and whether the
    last verified backup exists. Preserve the failed run's log.
 3. Re-run the dump/restore drill against native PostgreSQL 18 on a disposable
-   instance; record RTO/RPO and restore verification (`pg_verify_restore` is
-   not part of pgrust; use PostgreSQL 18 client tools per W3).
+   instance per `docs/runbooks/backup-restore-pitr.md`; record RTO/RPO and
+   restore verification (`pg_restore`/`pg_verifybackup` are official PG18
+   tools, not pgrust binaries).
 4. Do not assume a fresh dump is recoverable until a restore drill succeeds;
    escalate data-safety risk if two consecutive runs fail.
 
@@ -923,14 +933,18 @@ conninfo`, TLS private keys, or unsanitized SQL with sensitive literals.
   unauthenticated health route). `/v1/probe/live` is effectively an aux
   listener liveness check (always ok in current `probes.rs`); prefer `ready` or
   `healthcheck.sh`.
-- **Backup/restore drill runbook and tooling (W3) are not in this checkout**
-  (`docs/runbooks/backup-restore-pitr.md`, `scripts/ops/` missing). Backup and
-  restore alerts in `alerts.yml` are contract-only until W3 merges and writes
-  the metric/textfile hook. No built-in backup schedule/last-success metric.
-- **Security/TLS templates (W4) are not in this checkout** (`docs/security/`,
-  `deploy/security/` missing); certificate renewal/reload procedure and
-  `pg_hba.conf` hardening depend on W4. `ssl` defaults off, and `pg_stat_ssl`
-  does not expose certificate expiry.
+- **Backup/restore drill runbook and tooling (W3) are now present**
+  (`docs/runbooks/backup-restore-pitr.md`, `scripts/ops/backup_logical.sh`,
+  `restore_drill.sh`, `pitr_drill.sh`). Backup and restore alerts in
+  `alerts.yml` remain contract-only because no built-in backup schedule or
+  last-success metric/textfile hook exists; pgrust-side PITR is
+  gated/experimental and no live drill result is recorded in this checkout.
+- **Security/TLS templates (W4) are now present** (`SECURITY.md`,
+  `docs/security/hardening.md`, `docs/security/threat-model.md`,
+  `deploy/security/`); certificate rotation/reload procedure and template
+  validation still require a live deployment rehearsal. `ssl` defaults off, and
+  `pg_stat_ssl` does not expose certificate expiry (use `healthcheck.sh
+  --ssl-cert` or instance aux `tls.*`).
 - **No native PostgreSQL server utility suite**: no `pg_ctl`, `pg_isready`,
   `pg_dump`, `pg_restore`, `pg_basebackup`, `pg_verifybackup`, `pg_upgrade`,
   `pg_rewind`, or `pg_checksums` (per `docs/production/GOALS.md` and repo
@@ -958,9 +972,11 @@ conninfo`, TLS private keys, or unsanitized SQL with sensitive literals.
   gate; monitor checkpointer counters and logs instead.
 - **Replication is implemented in-tree but not production-validated**:
   end-to-end physical/logical replication, failover, and lag alerts (G3) are
-  pending; replication views are empty without configured standbys, and
-  `pg_stat_wal_receiver.conninfo` is sensitive. Slot/streaming behavior has not
-  been live-tested by W5.
+  pending; W6 delivered `scripts/replication/` and
+  `docs/runbooks/replication-failover.md` harnesses/runbook, but no live pgrust
+  drill result is recorded here. Replication views are empty without configured
+  standbys, and `pg_stat_wal_receiver.conninfo` is sensitive. Slot/streaming
+  behavior has not been live-tested by W5.
 - **No built-in cgroup/host memory metrics**: `node_exporter` does not export
   cgroup v2 `memory.max`/`memory.current`/`memory.events`; use cAdvisor, a
   textfile collector, or node cgroup metrics if the host/container has a cgroup

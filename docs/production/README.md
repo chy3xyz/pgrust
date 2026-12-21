@@ -1,0 +1,206 @@
+# pgrust Production-Readiness Index
+
+Status: documentation index / reconciliation after W1–W12 landed (2026-12-22,
+W14). This is a map of what exists in the repository and what remains
+unverified, **not** a production-readiness certification or a verification pass.
+
+pgrust is `v0.4-beta` and `README.md` "Status" explicitly does not recommend
+production use yet. Keep native PostgreSQL 18 as the source of truth for data
+you cannot afford to lose. In this checkout no Rust build/test, live server,
+backup/restore/PITR/upgrade/replication/soak/benchmark/columnar run, or release
+workflow run was performed while writing this index. "Delivered" below means
+the named repository artifacts are present and were reviewed; it is **not**
+evidence that a runtime path or CI lane passed.
+
+## Wedge strategy (from `docs/production/GOALS.md`)
+
+Priority order: **Data safety > Compatibility > Performance > Feature breadth**.
+A verification asset that is not wired into an automated gate does not count
+as evidence, and every public claim must be reproducible from the repository
+with a documented command and pinned environment.
+
+1. **Wedge 1 (now → 3–6 months):** production-grade **read-only analytical
+   replica / columnar query engine** fed from a native PostgreSQL 18 source of
+   truth.
+2. **Wedge 2 (6–12 months):** **single-node primary database** for bounded,
+   non-critical workloads once data-safety gates are continuously green.
+3. **Wedge 3 (12+ months):** general-purpose primary / HA database, only after
+   ecosystem, upgrade, security-audit, and support gates are closed.
+
+## Goal status after W1–W12
+
+| Goal | Exit-gate intent | Repo status after W1–W12 | Remaining exit-gate gaps |
+|---|---|---|---|
+| **G0 — Reproducible verification foundation** | Layered executable verification gates; consistent docs/scripts/proof stats; one command reproduces headline claims | **Scaffolding only; exit gate not met.** `scripts/ci/verify-all.sh` and `.github/workflows/nightly.yml` wire offline lanes (`proofs-manifest`, workspace hygiene/tests subset, offline crash-simulator, offline fuzzgen/sitediff dry-run, one Kani smoke) and record known gaps in `docs/production/verification-gaps.md`. | Regression/isolation runner absent (`regress/isolation-overlay/` exits 78); `proofs/check-ledger-completeness.py` still fails; full proof tiers and live crash/fuzz modes not wired; full workspace tests and sanitizers not wired; no nightly run evidence recorded in this checkout; headline perf claims remain unverified. |
+| **G1 — Data safety and crash recovery** | Committed data survives injected failures; recorded restore drill RTO/RPO; crash auto-recovery with diagnosable artifacts | **Scaffolding only; exit gate not met.** W2 supervisor/systemd and crash artifacts; W3 `scripts/ops/` backup/restore/PITR drills + `docs/runbooks/backup-restore-pitr.md`; W7 format/upgrade policy + preflight/logical-upgrade tooling. | No injected-failure matrix results; no recorded restore/PITR drill RTO/RPO in checkout; pgrust-side basebackup/PITR is gated/experimental and **NEEDS-VERIFICATION**; upgrade drills from prior version and native PG18 not run; no native `pg_dump`/`pg_restore`/`pg_basebackup`/`pg_verifybackup`/`pg_upgrade`/`pg_checksums`. |
+| **G2 — Operations, security, and packaging baseline** | Hardening checklist passes; restore/crash restart observable; security policy and audit config exercised in CI | **Partial baseline; exit gate not met.** W2 systemd/supervisor/operations runbook; W4 `SECURITY.md`, `deny.toml`, threat model, hardening guide, `deploy/security/*`; W5 `deploy/monitoring/*` + `docs/runbooks/observability.md`; W12 release workflow scaffold and release docs. | No recorded clean-host deployment/hardening run; observability docs written from source/catalog inspection without a live server run and require an external exporter/textfile for alerts (optional `pgrust.instance_aux` is off by default, mTLS-only JSON); network dependency audit/cargo-deny baseline not run; security intake placeholders remain; no external audit; release signing/notarization/SBOM/provenance/cargo-audit/Docker publish are TODO. |
+| **G3 — Replication, connection scale, and columnar productionization** | 72h soak stable; failover drill with bounded loss; columnar DML/compaction differential green | **Harness/snapshot only; exit gate not met.** W6 `scripts/replication/*` + `docs/runbooks/replication-failover.md`; W8 `scripts/soak/*` + `docs/production/soak-and-connection-testing.md`; W9 `docs/production/columnar-readiness.md`, `docs/production/columnar-test-plan.md`, and new `pgrc_qa` test source. | No live pgrust replication/failover drill report; pgrust-side replication/columnar runtime paths **NEEDS-VERIFICATION**; no 5k Linux validation or 24–72h soak run; ≤1 MB/connection target not met; W8 harness not CI-wired; `pgrcolumnar` tests not built/run in this checkout (cargo offline resolution failed; rustfmt only); columnar `ON CONFLICT`/`MERGE` remain refused; backup/PITR/replication consistency for columnar unverified. |
+| **G4 — Ecosystem, upgrades, and productization** | External audit closed; upgrade drills from prior version and native PG18; reproducible performance claims; support/compliance published | **Partial scaffolding; exit gate not met.** W10 ADR (Proposed), compatibility matrix, ecosystem gap analysis; W7 format/upgrade policy + upgrade runbook/tooling; W11 reproducible benchmark driver, synthetic query suite, methodology; W12 release engineering docs/scripts/workflow/checklist/changelog. | ADR awaiting ratification and per-extension catalog not built; no upgrade drill results; benchmark/columnar/replication/soak runtime paths **NEEDS-VERIFICATION**; no benchmark CI gate/baselines and README performance claims remain unverified; no SBOM, signing/notarization, provenance attestations, pinned cargo-audit, Docker publish automation, or verified glibc floor; no support/LTS policy or external security audit; W12 workflow not run in this checkout. |
+
+## Workstream status (W1–W12)
+
+Only W1–W12 are present and merged at this checkout's `main`/branch base. No
+W13+ follow-up deliverables are present/verified in this checkout.
+
+| ID | Workstream | Delivered artifacts in this checkout | Remaining gaps / honesty status |
+|---|---|---|---|
+| **W1** | CI verification gates + asset/doc inventory | `.github/workflows/nightly.yml`; `scripts/ci/verify-all.sh`; `docs/production/verification-gaps.md` | Offline gates only; isolation runner absent (exit 78); proof ledger fails; full proofs/live crash-sim/fuzz/sanitizers/full workspace tests not wired; no nightly run result recorded here. |
+| **W2** | Crash supervisor + systemd/ops packaging | `deploy/systemd/pgrust.service`; `deploy/systemd/pgrust.env.example`; `deploy/supervisor/pgrust-supervisor.sh`; `docs/runbooks/operations.md` | Scripts/docs present; no clean-host systemd/supervisor/crash-restart drill recorded here. |
+| **W3** | Backup/restore/PITR drills + runbooks | `scripts/ops/backup_logical.sh`; `scripts/ops/restore_drill.sh`; `scripts/ops/pitr_drill.sh`; `docs/runbooks/backup-restore-pitr.md` | Requires official PostgreSQL 18 tools; pgrust source path in `pitr_drill.sh` gated behind `--experimental-pgrust` and not production evidence; no live pgrust restore/PITR drill result checked in; pgrust-side PITR **NEEDS-VERIFICATION**. |
+| **W4** | Security baseline and threat model | `SECURITY.md`; `deny.toml`; `docs/security/threat-model.md`; `docs/security/hardening.md`; `deploy/security/pg_hba.conf.template`; `deploy/security/postgresql.hardening.conf` | Static baseline; online `cargo deny`/`cargo audit` not run here; `SECURITY.md` repo/contact placeholders; no external audit; TLS/auth templates not live-validated. |
+| **W5** | Observability and alert baseline | `deploy/monitoring/healthcheck.sh`; `deploy/monitoring/alerts.yml`; `deploy/monitoring/queries.sql`; `docs/runbooks/observability.md` | Source/catalog-inspected docs, no live server run in W5; no built-in Prometheus exporter/`/metrics` or dashboards; alert metrics are contract metrics requiring external exporter/textfile/log pipeline; optional `pgrust.instance_aux` is off by default, mTLS-only JSON. |
+| **W6** | Replication/failover validation harness | `scripts/replication/preflight.sh`; `scripts/replication/logical_drill.sh`; `scripts/replication/physical_failover_drill.sh`; `docs/runbooks/replication-failover.md` | Harness present, no live drill JSON report checked in; all pgrust replication/failover paths **NEEDS-VERIFICATION**; pgrust promotion gated/experimental only; native PG18 remains source of truth. |
+| **W7** | Upgrade/format policy and migration tooling | `docs/architecture/format-and-upgrade-policy.md`; `docs/runbooks/upgrade.md`; `scripts/ops/preflight_upgrade.sh`; `scripts/ops/logical_upgrade.sh` | Policy proposes format rules but explicit format marker/constant drift/open questions remain; no upgrade drill from prior pgrust version or native PG18 executed here; pgrust-side upgrade runtime path **NEEDS-VERIFICATION**; no native `pg_upgrade`. |
+| **W8** | Connection/memory soak harness | `scripts/soak/connection_soak.sh`; `scripts/soak/soak_report.py`; `docs/production/soak-and-connection-testing.md` | Harness/methodology only; not wired into CI; no soak run result in checkout; 5k Linux validation pending; ~3 MB/conn macOS / ~6 MB/conn Linux D4 documented claims not met vs ≤1 MB target; soak RSS creep unresolved; runtime **NEEDS-VERIFICATION**. |
+| **W9** | Columnar correctness hardening | `docs/production/columnar-readiness.md`; `docs/production/columnar-test-plan.md`; `crates/backend/access/pgrcolumnar/pgrc_qa/tests/dml_compaction.rs`; `crates/backend/access/pgrcolumnar/pgrc_qa/tests/pgrc_qa_suite.rs` | Read/source snapshot + new regression source; no Rust build/test completed (offline dependency fetch failed; rustfmt check only); SQL/concurrency/parquet/backup/PITR/replication/compaction/columnar runtime paths **NEEDS-VERIFICATION**; ON CONFLICT/MERGE etc. remain refused/unsupported. |
+| **W10** | Extension/compatibility strategy ADR | `docs/architecture/extension-and-compatibility-adr.md`; `docs/compatibility-matrix.md`; `docs/production/ecosystem-gap-analysis.md` | ADR Option B is Proposed awaiting coordinator/product ratification; Phase 1 bundled-extension catalog not started; compatibility matrix keeps `To verify` statuses where no live run exists. |
+| **W11** | Reproducible benchmark gate | `scripts/bench/reproducible_bench.sh`; `benchmarks/queries/fixture.sql`; `benchmarks/queries/queries/`; `benchmarks/queries/README.md`; `benchmarks/README.md`; `docs/production/performance-gates.md` | Driver/inventory/methodology only; no benchmark lane in CI, no baselines/results checked in; README ClickBench/ClickHouse/PGO claims remain unverified; pgrust benchmark runtime path **NEEDS-VERIFICATION**. |
+| **W12** | Release engineering/supply chain | `.github/workflows/release.yml`; `scripts/release/build_release.sh`; `docs/release/process.md`; `docs/release/supply-chain.md`; `RELEASE_CHECKLIST.md`; `CHANGELOG.md` | Workflow/docs/script scaffold present, not run here; draft-only release flow; macOS Developer ID signing/notarization, SBOM, provenance/Sigstore, pinned cargo-audit, Docker publish/digest automation, tuned/PGO artifacts, and glibc-floor verification are TODO/blocking for GA; `README.md` artifact matrix drift documented. |
+
+## Documentation map
+
+### Production, architecture, and design
+
+- [`docs/production/GOALS.md`](GOALS.md) — goals, exit gates, W1–W12 backlog,
+  and "Current status (after W1–W12)".
+- [`docs/production/verification-gaps.md`](verification-gaps.md) — W1 baseline
+  inventory of what is runnable and known verification gaps.
+- [`docs/production/ecosystem-gap-analysis.md`](ecosystem-gap-analysis.md) —
+  ecosystem gaps vs production PostgreSQL expectations (W10, freshness-updated).
+- [`docs/compatibility-matrix.md`](../compatibility-matrix.md) — compatibility
+  matrix with explicit `To verify` statuses (W10, freshness-updated).
+- [`docs/production/soak-and-connection-testing.md`](soak-and-connection-testing.md)
+  — connection-scale/memory soak harness and methodology (W8).
+- [`docs/production/columnar-readiness.md`](columnar-readiness.md) — W9
+  pgrcolumnar readiness snapshot (read/source analysis, not execution).
+- [`docs/production/columnar-test-plan.md`](columnar-test-plan.md) — W9 test
+  plan and exact commands.
+- [`docs/production/performance-gates.md`](performance-gates.md) — performance
+  gate procedure and unverified README claim audit (W11).
+- [`docs/architecture/extension-and-compatibility-adr.md`](../architecture/extension-and-compatibility-adr.md)
+  — ADR-0001 extension/compatibility boundary (Option B proposed).
+- [`docs/architecture/format-and-upgrade-policy.md`](../architecture/format-and-upgrade-policy.md)
+  — format, versioning, and upgrade policy (W7).
+- [`docs/design/carve-ratifications.md`](../design/carve-ratifications.md) —
+  ratified product carves (including UTF8-only §11 Addendum).
+- [`docs/design/connection-scaling.md`](../design/connection-scaling.md) —
+  connection-scaling design and measurements.
+- [`docs/conformance/tie-ordering.md`](../conformance/tie-ordering.md) — tie
+  ordering conformance notes.
+- [`docs/fuzzing/rulings.toml`](../fuzzing/rulings.toml) — fuzzing rulings.
+- [`docs/no-drop.md`](../no-drop.md) — no-drop project note.
+
+### Runbooks
+
+- [`docs/runbooks/operations.md`](../runbooks/operations.md) — deployment
+  baseline, systemd/supervisor, crash artifacts, health checks, handoff.
+- [`docs/runbooks/backup-restore-pitr.md`](../runbooks/backup-restore-pitr.md)
+  — logical backup, restore drill, native PG18 PITR drill, rollback tree.
+- [`docs/runbooks/upgrade.md`](../runbooks/upgrade.md) — in-place same-format
+  swap vs logical dump/restore upgrade, cutover, rollback.
+- [`docs/runbooks/observability.md`](../runbooks/observability.md) —
+  healthcheck, SQL stats, `pgrust.instance_aux`, alerts, response playbooks.
+- [`docs/runbooks/replication-failover.md`](../runbooks/replication-failover.md)
+  — physical/logical replication topology, drills, rebuild, data-loss boundary.
+
+### Security and release docs
+
+- [`SECURITY.md`](../../SECURITY.md) — vulnerability disclosure policy
+  (beta best-effort, placeholders noted).
+- [`docs/security/threat-model.md`](../security/threat-model.md) — W4
+  repository-derived threat model.
+- [`docs/security/hardening.md`](../security/hardening.md) — operator hardening
+  checklist.
+- [`deny.toml`](../../deny.toml) — cargo-deny configuration.
+- [`docs/release/process.md`](../release/process.md) — release runbook and
+  artifact matrix (W12 scaffold).
+- [`docs/release/supply-chain.md`](../release/supply-chain.md) — supply-chain,
+  SBOM, provenance, reproducibility, signing, AGPL plan.
+- [`RELEASE_CHECKLIST.md`](../../RELEASE_CHECKLIST.md) — release operator
+  checklist.
+- [`CHANGELOG.md`](../../CHANGELOG.md) — change log / release notes baseline.
+
+### Deploy templates
+
+- [`deploy/systemd/pgrust.service`](../../deploy/systemd/pgrust.service)
+- [`deploy/systemd/pgrust.env.example`](../../deploy/systemd/pgrust.env.example)
+- [`deploy/supervisor/pgrust-supervisor.sh`](../../deploy/supervisor/pgrust-supervisor.sh)
+- [`deploy/security/pg_hba.conf.template`](../../deploy/security/pg_hba.conf.template)
+- [`deploy/security/postgresql.hardening.conf`](../../deploy/security/postgresql.hardening.conf)
+- [`deploy/monitoring/healthcheck.sh`](../../deploy/monitoring/healthcheck.sh)
+- [`deploy/monitoring/alerts.yml`](../../deploy/monitoring/alerts.yml)
+- [`deploy/monitoring/queries.sql`](../../deploy/monitoring/queries.sql)
+
+### Scripts
+
+- Verification/CI: [`scripts/ci/verify-all.sh`](../../scripts/ci/verify-all.sh)
+- Backup/restore/PITR/upgrade:
+  - [`scripts/ops/backup_logical.sh`](../../scripts/ops/backup_logical.sh)
+  - [`scripts/ops/restore_drill.sh`](../../scripts/ops/restore_drill.sh)
+  - [`scripts/ops/pitr_drill.sh`](../../scripts/ops/pitr_drill.sh)
+  - [`scripts/ops/preflight_upgrade.sh`](../../scripts/ops/preflight_upgrade.sh)
+  - [`scripts/ops/logical_upgrade.sh`](../../scripts/ops/logical_upgrade.sh)
+- Replication/failover:
+  - [`scripts/replication/preflight.sh`](../../scripts/replication/preflight.sh)
+  - [`scripts/replication/logical_drill.sh`](../../scripts/replication/logical_drill.sh)
+  - [`scripts/replication/physical_failover_drill.sh`](../../scripts/replication/physical_failover_drill.sh)
+- Soak: [`scripts/soak/connection_soak.sh`](../../scripts/soak/connection_soak.sh),
+  [`scripts/soak/soak_report.py`](../../scripts/soak/soak_report.py)
+- Benchmark: [`scripts/bench/reproducible_bench.sh`](../../scripts/bench/reproducible_bench.sh)
+- Release/packaging: [`scripts/release/build_release.sh`](../../scripts/release/build_release.sh),
+  [`scripts/build-image.sh`](../../scripts/build-image.sh)
+- Observability helper: [`scripts/memory-broker-views.sql`](../../scripts/memory-broker-views.sql)
+- Reference-tree helpers: [`scripts/pg-reference.sh`](../../scripts/pg-reference.sh),
+  [`scripts/pg-reference/README.md`](../../scripts/pg-reference/README.md)
+
+### CI workflows
+
+- [`.github/workflows/ci.yml`](../../.github/workflows/ci.yml) — PR build/lint
+  lanes.
+- [`.github/workflows/nightly.yml`](../../.github/workflows/nightly.yml) —
+  nightly/manual verification gates and known-gap warnings (W1).
+- [`.github/workflows/release.yml`](../../.github/workflows/release.yml) —
+  release workflow scaffold (W12, draft/dry-run scoped; TODOs noted inline).
+- [`.github/workflows/wasm.yml`](../../.github/workflows/wasm.yml) — wasm build
+  gate.
+
+### Benchmark, soak, and columnar assets
+
+- [`benchmarks/README.md`](../../benchmarks/README.md) — verified inventory of
+  benchmark assets and missing claims data.
+- [`benchmarks/queries/README.md`](../../benchmarks/queries/README.md) —
+  synthetic analytical query suite; [`benchmarks/queries/fixture.sql`](../../benchmarks/queries/fixture.sql)
+  and [`benchmarks/queries/queries/`](../../benchmarks/queries/queries/).
+- [`benchmarks/pgo/README.md`](../../benchmarks/pgo/README.md) — PGO training
+  corpus and overlap lint docs.
+- [`docs/production/performance-gates.md`](performance-gates.md) — benchmark
+  methodology, thresholds, runner requirements, claims audit.
+- [`docs/production/soak-and-connection-testing.md`](soak-and-connection-testing.md)
+  — soak matrix and analysis methodology.
+- [`docs/production/columnar-readiness.md`](columnar-readiness.md) and
+  [`docs/production/columnar-test-plan.md`](columnar-test-plan.md) — columnar
+  readiness/plan; new regression source:
+  [`crates/backend/access/pgrcolumnar/pgrc_qa/tests/dml_compaction.rs`](../../crates/backend/access/pgrcolumnar/pgrc_qa/tests/dml_compaction.rs)
+  and suite root
+  [`crates/backend/access/pgrcolumnar/pgrc_qa/tests/pgrc_qa_suite.rs`](../../crates/backend/access/pgrcolumnar/pgrc_qa/tests/pgrc_qa_suite.rs).
+
+## Verification posture and next evidence
+
+The harnesses above are deliberately honest about what has not been run. Before
+any production claim:
+
+1. Run and archive the W1 nightly lanes plus the missing regression/isolation
+   runner, proof ledger reconciliation, full proof tiers, and sanitizer/live
+   differential work.
+2. Execute records for W3 restore/PITR drills (native PG18 reference first;
+   pgrust PITR remains gated/experimental), W7 upgrade drills, W6
+   replication/failover drills, W8 24–72h Linux soak/5k validation, W9
+   columnar build/tests/e2e checks, and W11 reproducible benchmark baselines on
+   pinned hardware.
+3. Wire security/dependency checks (`cargo deny`, pinned `cargo audit`, SBOM,
+   provenance, signing/notarization) into release gates and close W4/W12
+   placeholders before any GA claim.
+
+Repository-relative paths in this index were checked to exist in this checkout
+as part of the W14 docs sync; see `docs/production/verification-gaps.md` for
+paths that are documented as intentionally absent.
