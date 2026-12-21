@@ -8,11 +8,10 @@ keeping the existing honesty rules: missing prerequisites are never reported as
 PASS, gated experimental paths are SKIPped explicitly, and every run writes a
 machine-readable JSON report plus a Markdown summary.
 
-**This worktree contains no built pgrust binaries, so no live pgrust run was
-performed while writing this document.** Only static validation, `--help`,
-`--dry-run`, and the live missing-prerequisite failure path were exercised; see
-[Current results](#current-results) for exact commands and outcomes. pgrust
-remains `v0.4-beta` and is not recommended for production use.
+A live run was subsequently executed on macOS arm64 against a dev-profile build
+(commit `b655e5de86`, build id `bd3510b`); see
+[Current results](#current-results). PITR and long soak remain explicit SKIPs.
+pgrust remains `v0.4-beta` and is not recommended for production use.
 
 ## What the harness verifies
 
@@ -140,7 +139,57 @@ appending to the Actions summary).
 
 ## Current results
 
-Validation performed in the isolated worktree on 2026-12-22:
+### Live run (macOS arm64, dev-profile build, 2026-12-22)
+
+Command:
+
+```bash
+scripts/ci/live-pgrust-drills.sh \
+  --bin-dir /Users/nx3/ws_outrepo/pgrust-wt/w24-macos-build/target/debug \
+  --pg-bin /Users/nx3/hb/bin \
+  --report /tmp/pgrust-live-report/report.md \
+  --json-report /tmp/pgrust-live-report/report.json \
+  --timeout 120
+```
+
+Result: **exit 0** (`PASS_WITH_SKIPS`, 11 PASS / 0 FAIL / 2 SKIP; binary built
+from the macOS portability fix commit `b655e5de86`, build id `bd3510b`):
+
+- PASS `prerequisites` — pgrust `0.4-beta` PostgreSQL 18.6-compatible,
+  `initdb (pgrust) 18.6`, `psql (PostgreSQL) 18.6 (pgrust)`, share tree staged;
+- PASS `initdb` — disposable cluster initialized (`--no-locale --encoding UTF8`);
+- PASS `server_start` — ready over unix socket with `io_method=sync`,
+  `max_stack_depth=60000`, `shared_buffers=16MB`, `ulimit -s 65520`,
+  `RUST_MIN_STACK=33554432`;
+- PASS `core_version` — `PostgreSQL 18.6 (pgrust 0.4-beta, build bd3510b) on
+  aarch64-apple-darwin, 64-bit`, `server_encoding=UTF8`;
+- PASS `core_dml` — database/table create, insert/select/update/delete, NULL and
+  UTF-8 text checks;
+- PASS `core_transaction` — BEGIN/INSERT/UPDATE/ROLLBACK left values unchanged;
+- PASS `core_types` — basic types, aggregates, join and sort assertions;
+- PASS `core_encoding_gate` — `CREATE DATABASE ... ENCODING 'SQL_ASCII'`
+  rejected with the UTF-8-only error;
+- PASS `columnar` — `pgrcolumnar` registered; insert/select/update/delete
+  verified (final 2 rows, sum 14.0);
+- PASS `health` — `deploy/monitoring/healthcheck.sh --json` returned
+  `status=healthy`, exit 0;
+- PASS `backup-restore` — `backup_logical.sh` dumped pgrust DB with official
+  PG18 `pg_dump` (sha256 OK); `restore_drill.sh` restored into a disposable
+  native PostgreSQL 18 cluster and verified marker/rows/UTF-8 value;
+- SKIP `pitr` — pgrust PITR path gated by `pitr_drill.sh` (exit 3), not
+  production evidence;
+- PASS `supervisor` — `pgrust-supervisor.sh --check` accepted binary/share/
+  data-dir/stack config (configuration check only; no crash/restart drill);
+- SKIP `soak` — long connection/RSS soak not part of smoke run.
+
+Note: the first live run exposed an arithmetic error in this harness's initial
+columnar assertion (`sum(val)=6.0` for values 1.5+2.5+3.5); it was corrected
+to `7.5` (commit `1a1231cdbf`) and the rerun passed. A separate manual live
+smoke also confirmed CRUD, transaction rollback, columnar CRUD, healthcheck,
+and logical backup on the same build. This is a smoke gate, not a full
+production certification.
+
+### Static and dry-run validation (worktree, 2026-12-22)
 
 - `bash -n scripts/ci/live-pgrust-drills.sh` — **OK** (GNU bash 3.2.57, the
   macOS system bash).
@@ -161,11 +210,10 @@ Validation performed in the isolated worktree on 2026-12-22:
 - Invalid option checks (`--modes bogus`, `--timeout 0`, identical report and
   JSON paths) — **expected usage errors**, exit 2.
 
-**Not performed:** no pgrust binary existed in this worktree (or in the main
-checkout's build directories at test time), so there was no live
-`initdb`/server/core/columnar/health/backup-restore/PITR/supervisor execution.
-The host's official PostgreSQL 18.7 tools were only used for tool resolution in
-dry-run; they are not pgrust evidence.
+**Other not performed:** PITR cross-check (gated), long soak, replication/
+failover, upgrade drill, and full columnar/compaction tests remain unexecuted;
+official PostgreSQL 18.7 tools were used for backup/restore into native PG18
+only and are not pgrust server evidence.
 
 ## Integration path for nightly CI
 
