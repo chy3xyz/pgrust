@@ -1,0 +1,916 @@
+#!/usr/bin/env bash
+# Restore a custom-format logical dump into a disposable PostgreSQL 18
+# instance and verify the restore. The target is either a fresh local cluster
+# created with official PostgreSQL 18 initdb/postgres binaries (--mode local)
+# or a disposable official postgres:18 Docker container (--mode docker).
+#
+# Safety:
+#   - Never restores into an existing non-empty data directory.
+#   - Local mode uses its own mktemp directory, a non-default port, a private
+#     unix socket directory and listen_addresses='' (no TCP exposure).
+#   - Shuts the server down and removes its own temporary directory unless
+#     --keep is given.
+#   - Never prints passwords; the disposable cluster uses trust auth on a
+#     private unix socket only.
+#
+# Exit codes: 0 success, 1 runtime/validation error, 2 usage error.
+set -euo pipefail
+umask 077
+
+SCRIPT_NAME=$(basename "$0")
+REQUIRED_PG_MAJOR=18
+DEFAULT_PORT=55432
+
+PG_BIN=${PG_BIN:-}
+DUMP_FILE=""
+CHECKSUM_FILE=""
+REQUIRE_CHECKSUM=0
+MODE=${RESTORE_DRILL_MODE:-local}
+DOCKER_IMAGE=${RESTORE_DRILL_IMAGE:-postgres:18}
+USER_DATA_DIR=""
+PORT=$DEFAULT_PORT
+TARGET_DB=restore_drill
+TIMEOUT=60
+KEEP=0
+DRY_RUN=0
+
+TABLES=()
+TABLE_COUNT=0
+EXPECT_ROWS_TABLES=()
+EXPECT_ROWS_COUNTS=()
+EXPECT_ROWS_COUNT=0
+EXPECT_CHECKSUM_TABLES=()
+EXPECT_CHECKSUMS=()
+EXPECT_CHECKSUM_COUNT=0
+VERIFY_SQLS=()
+VERIFY_SQL_COUNT=0
+
+RUN_DIR=""
+DATA_DIR=""
+SOCKET_DIR=""
+SERVER_LOG=""
+SERVER_PID=""
+CONTAINER_NAME=""
+CONTAINER_CREATED=0
+
+usage() {
+    cat <<'EOF'
+Usage: restore_drill.sh --dump FILE [options]
+
+Restore a pg_dump -Fc custom-format dump into a disposable, brand-new
+PostgreSQL 18 instance, verify the restore exit code and optional table
+row counts / checksums / SQL assertions, then shut down and clean up.
+
+Required:
+  --dump FILE             Custom-format dump file (e.g. from backup_logical.sh).
+
+Dump integrity:
+  --checksum-file FILE    SHA-256 file to verify (default: FILE.sha256 if it
+                          exists). Format: "<64 hex>  <basename>".
+  --require-checksum      Fail if no checksum file is found.
+
+Target / mode:
+  --mode local|docker     local (default): initdb + postgres on a non-default
+                          port in a disposable mktemp directory. Requires
+                          official PostgreSQL 18 server+client binaries in
+                          --pg-bin / PG_BIN (initdb, postgres, pg_restore,
+                          psql). docker: disposable official postgres:18
+                          container (no published ports, --network none).
+  --pg-bin DIR            Directory with official PostgreSQL 18 binaries
+                          (or PG_BIN). Local mode only. pgrust tarballs do NOT
+                          contain pg_restore; use official PG18 tools or
+                          --mode docker.
+  --docker-image IMAGE    Docker image for --mode docker (default postgres:18
+                          or RESTORE_DRILL_IMAGE). The image must already exist
+                          locally; the script never pulls images.
+  --data-dir DIR          Optional local disposable data directory. Must not
+                          exist or must be an empty directory; refuses
+                          non-empty directories and PGDATA. Owned/removed
+                          unless --keep. Not valid with --mode docker.
+  --port PORT             Local port (default 55432; must not be 5432).
+  --target-db NAME        Database created in the disposable cluster
+                          (default restore_drill; simple identifier only).
+  --timeout SECONDS       Startup/readiness timeout (default 60).
+
+Verification:
+  --table TABLE           Repeatable. Table (table or schema.table) to verify:
+                          checks it exists and reports its row count. Use
+                          --expect-rows / --expect-checksum to assert values.
+  --expect-rows T=N       Repeatable. Assert TABLE has exactly N rows.
+  --expect-checksum T=MD5 Repeatable. Assert TABLE's deterministic checksum
+                          (md5 over sorted row md5s) equals MD5 (32 hex).
+  --verify-sql SQL        Repeatable. SQL returning a single truthy scalar
+                          (t/true/1/ok/yes). Nonzero psql exit or false value
+                          fails the drill. Example:
+                          --verify-sql "SELECT count(*) = 42 FROM public.t"
+
+Lifecycle:
+  --keep                  Leave the disposable local data dir / Docker
+                          container in place after shutdown for inspection.
+  --dry-run, --check      Validate arguments, tools, dump/checksum and target
+                          safety rules, then exit without starting a server.
+  -h, --help              Show this help.
+
+Notes:
+  - Local mode creates a checksummed cluster (initdb --data-checksums) with
+    UTF8 encoding, trust auth on a private unix socket, and listen_addresses=''.
+  - pg_restore runs with --exit-on-error --no-owner --no-privileges
+    --no-tablespaces so a fresh cluster without source roles/tablespaces can
+    be used; pre-create roles/tablespaces manually if you need exact restore.
+  - The dump must be readable by the current user; it is not modified.
+  - A table checksum query sorts md5(t::text) for the whole table; use small or
+    bounded verification tables (or --verify-sql) on very large databases.
+EOF
+}
+
+die() {
+    printf '%s: error: %s\n' "$SCRIPT_NAME" "$*" >&2
+    exit 1
+}
+
+usage_error() {
+    printf '%s: error: %s\n' "$SCRIPT_NAME" "$*" >&2
+    printf 'Try %s --help\n' "$SCRIPT_NAME" >&2
+    exit 2
+}
+
+info() {
+    printf '%s: %s\n' "$SCRIPT_NAME" "$*"
+}
+
+warn() {
+    printf '%s: warning: %s\n' "$SCRIPT_NAME" "$*" >&2
+}
+
+need_value() {
+    if [ "$2" -lt 2 ]; then
+        usage_error "option $1 requires a value"
+    fi
+}
+
+is_valid_table_name() {
+    local re='^[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)?$'
+    [[ "$1" =~ $re ]]
+}
+
+is_valid_db_name() {
+    local re='^[A-Za-z_][A-Za-z0-9_]*$'
+    [[ "$1" =~ $re ]]
+}
+
+quote_table_sql() {
+    local table=$1
+    case "$table" in
+        *.*)
+            printf '"%s"."%s"' "${table%%.*}" "${table#*.}"
+            ;;
+        *)
+            printf '"%s"' "$table"
+            ;;
+    esac
+}
+
+add_table() {
+    if ! is_valid_table_name "$1"; then
+        usage_error "invalid --table name '$1' (expected table or schema.table)"
+    fi
+    TABLES[TABLE_COUNT]=$1
+    TABLE_COUNT=$((TABLE_COUNT + 1))
+}
+
+add_expect_rows() {
+    local spec=$1 key val
+    case "$spec" in
+        *=*) ;;
+        *) usage_error "--expect-rows expects TABLE=COUNT, got '$spec'" ;;
+    esac
+    key=${spec%%=*}
+    val=${spec#*=}
+    if ! is_valid_table_name "$key"; then
+        usage_error "invalid table name in --expect-rows: '$key'"
+    fi
+    case "$val" in
+        ''|*[!0-9]*) usage_error "--expect-rows count must be a non-negative integer: '$spec'" ;;
+    esac
+    EXPECT_ROWS_TABLES[EXPECT_ROWS_COUNT]=$key
+    EXPECT_ROWS_COUNTS[EXPECT_ROWS_COUNT]=$val
+    EXPECT_ROWS_COUNT=$((EXPECT_ROWS_COUNT + 1))
+}
+
+add_expect_checksum() {
+    local spec=$1 key val
+    case "$spec" in
+        *=*) ;;
+        *) usage_error "--expect-checksum expects TABLE=MD5, got '$spec'" ;;
+    esac
+    key=${spec%%=*}
+    val=${spec#*=}
+    if ! is_valid_table_name "$key"; then
+        usage_error "invalid table name in --expect-checksum: '$key'"
+    fi
+    local re='^[0-9a-fA-F]{32}$'
+    if [[ ! "$val" =~ $re ]]; then
+        usage_error "--expect-checksum value must be 32 hex characters: '$spec'"
+    fi
+    EXPECT_CHECKSUM_TABLES[EXPECT_CHECKSUM_COUNT]=$key
+    EXPECT_CHECKSUMS[EXPECT_CHECKSUM_COUNT]=$val
+    EXPECT_CHECKSUM_COUNT=$((EXPECT_CHECKSUM_COUNT + 1))
+}
+
+add_verify_sql() {
+    if [ -z "$1" ]; then
+        usage_error "--verify-sql requires a non-empty SQL statement"
+    fi
+    VERIFY_SQLS[VERIFY_SQL_COUNT]=$1
+    VERIFY_SQL_COUNT=$((VERIFY_SQL_COUNT + 1))
+}
+
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --dump)
+            need_value "$1" "$#"
+            DUMP_FILE=$2
+            shift 2
+            ;;
+        --dump=*)
+            DUMP_FILE=${1#*=}
+            shift
+            ;;
+        --checksum-file)
+            need_value "$1" "$#"
+            CHECKSUM_FILE=$2
+            shift 2
+            ;;
+        --checksum-file=*)
+            CHECKSUM_FILE=${1#*=}
+            shift
+            ;;
+        --require-checksum)
+            REQUIRE_CHECKSUM=1
+            shift
+            ;;
+        --mode)
+            need_value "$1" "$#"
+            MODE=$2
+            shift 2
+            ;;
+        --mode=*)
+            MODE=${1#*=}
+            shift
+            ;;
+        --pg-bin)
+            need_value "$1" "$#"
+            PG_BIN=$2
+            shift 2
+            ;;
+        --pg-bin=*)
+            PG_BIN=${1#*=}
+            shift
+            ;;
+        --docker-image)
+            need_value "$1" "$#"
+            DOCKER_IMAGE=$2
+            shift 2
+            ;;
+        --docker-image=*)
+            DOCKER_IMAGE=${1#*=}
+            shift
+            ;;
+        --data-dir)
+            need_value "$1" "$#"
+            USER_DATA_DIR=$2
+            shift 2
+            ;;
+        --data-dir=*)
+            USER_DATA_DIR=${1#*=}
+            shift
+            ;;
+        --port)
+            need_value "$1" "$#"
+            PORT=$2
+            shift 2
+            ;;
+        --port=*)
+            PORT=${1#*=}
+            shift
+            ;;
+        --target-db)
+            need_value "$1" "$#"
+            TARGET_DB=$2
+            shift 2
+            ;;
+        --target-db=*)
+            TARGET_DB=${1#*=}
+            shift
+            ;;
+        --timeout)
+            need_value "$1" "$#"
+            TIMEOUT=$2
+            shift 2
+            ;;
+        --timeout=*)
+            TIMEOUT=${1#*=}
+            shift
+            ;;
+        --table)
+            need_value "$1" "$#"
+            add_table "$2"
+            shift 2
+            ;;
+        --table=*)
+            add_table "${1#*=}"
+            shift
+            ;;
+        --expect-rows)
+            need_value "$1" "$#"
+            add_expect_rows "$2"
+            shift 2
+            ;;
+        --expect-rows=*)
+            add_expect_rows "${1#*=}"
+            shift
+            ;;
+        --expect-checksum)
+            need_value "$1" "$#"
+            add_expect_checksum "$2"
+            shift 2
+            ;;
+        --expect-checksum=*)
+            add_expect_checksum "${1#*=}"
+            shift
+            ;;
+        --verify-sql)
+            need_value "$1" "$#"
+            add_verify_sql "$2"
+            shift 2
+            ;;
+        --verify-sql=*)
+            add_verify_sql "${1#*=}"
+            shift
+            ;;
+        --keep)
+            KEEP=1
+            shift
+            ;;
+        --dry-run|--check)
+            DRY_RUN=1
+            shift
+            ;;
+        -h|--help)
+            usage
+            exit 0
+            ;;
+        --)
+            shift
+            if [ $# -gt 0 ]; then
+                usage_error "unexpected positional argument: $1"
+            fi
+            ;;
+        -*)
+            usage_error "unknown option: $1"
+            ;;
+        *)
+            usage_error "unexpected positional argument: $1"
+            ;;
+    esac
+done
+
+# --- Validate arguments -----------------------------------------------------
+
+[ -n "$DUMP_FILE" ] || usage_error "missing --dump FILE"
+case "$MODE" in
+    local|docker) ;;
+    *) usage_error "--mode must be local or docker" ;;
+esac
+if ! is_valid_db_name "$TARGET_DB"; then
+    usage_error "--target-db must be a simple identifier [A-Za-z_][A-Za-z0-9_]*"
+fi
+case "$PORT" in
+    ''|*[!0-9]*) usage_error "--port must be a positive integer" ;;
+esac
+if [ "$PORT" -lt 1 ] || [ "$PORT" -gt 65535 ]; then
+    usage_error "--port must be between 1 and 65535"
+fi
+if [ "$PORT" -eq 5432 ]; then
+    usage_error "--port must not be the default PostgreSQL port 5432"
+fi
+case "$TIMEOUT" in
+    ''|*[!0-9]*) usage_error "--timeout must be a positive integer" ;;
+esac
+if [ "$TIMEOUT" -lt 1 ]; then
+    usage_error "--timeout must be >= 1"
+fi
+if [ "$MODE" = docker ]; then
+    if [ -n "$USER_DATA_DIR" ]; then
+        usage_error "--data-dir is only valid with --mode local"
+    fi
+    if [ -n "$PG_BIN" ]; then
+        warn "--pg-bin is ignored in --mode docker"
+    fi
+fi
+
+table_in_list() {
+    local needle=$1 i=0
+    while [ "$i" -lt "$TABLE_COUNT" ]; do
+        if [ "${TABLES[$i]}" = "$needle" ]; then
+            return 0
+        fi
+        i=$((i + 1))
+    done
+    return 1
+}
+
+i=0
+while [ "$i" -lt "$EXPECT_ROWS_COUNT" ]; do
+    if ! table_in_list "${EXPECT_ROWS_TABLES[$i]}"; then
+        usage_error "--expect-rows references table '${EXPECT_ROWS_TABLES[$i]}' that is not listed with --table"
+    fi
+    i=$((i + 1))
+done
+i=0
+while [ "$i" -lt "$EXPECT_CHECKSUM_COUNT" ]; do
+    if ! table_in_list "${EXPECT_CHECKSUM_TABLES[$i]}"; then
+        usage_error "--expect-checksum references table '${EXPECT_CHECKSUM_TABLES[$i]}' that is not listed with --table"
+    fi
+    i=$((i + 1))
+done
+
+if [ ! -e "$DUMP_FILE" ]; then
+    die "dump file does not exist: $DUMP_FILE"
+fi
+if [ ! -f "$DUMP_FILE" ]; then
+    die "dump path is not a regular file: $DUMP_FILE"
+fi
+if [ ! -r "$DUMP_FILE" ]; then
+    die "dump file is not readable: $DUMP_FILE"
+fi
+if [ ! -s "$DUMP_FILE" ]; then
+    die "dump file is empty: $DUMP_FILE"
+fi
+
+# --- Helper functions -------------------------------------------------------
+
+sha256_file() {
+    local file=$1
+    if command -v sha256sum >/dev/null 2>&1; then
+        sha256sum "$file" | awk '{print $1}'
+    elif command -v shasum >/dev/null 2>&1; then
+        shasum -a 256 "$file" | awk '{print $1}'
+    else
+        return 1
+    fi
+}
+
+verify_dump_checksum() {
+    local dump=$1
+    local cksum_file=${CHECKSUM_FILE:-}
+    local expected actual expected_lc actual_lc
+    if [ -z "$cksum_file" ]; then
+        if [ -f "${dump}.sha256" ]; then
+            cksum_file="${dump}.sha256"
+        fi
+    fi
+    if [ -z "$cksum_file" ]; then
+        if [ "$REQUIRE_CHECKSUM" -eq 1 ]; then
+            die "checksum file required but not found: ${dump}.sha256"
+        fi
+        warn "no checksum file found for dump (expected ${dump}.sha256); skipping sha256 verification"
+        return 0
+    fi
+    [ -r "$cksum_file" ] || die "checksum file is not readable: $cksum_file"
+    expected=$(awk 'NR == 1 { print $1 }' "$cksum_file")
+    case "$expected" in
+        ''|*[!0-9a-fA-F]*) die "invalid sha256 in checksum file: $cksum_file" ;;
+    esac
+    if [ "${#expected}" -ne 64 ]; then
+        die "sha256 in checksum file must be 64 hex characters: $cksum_file"
+    fi
+    if ! actual=$(sha256_file "$dump"); then
+        die "neither sha256sum nor shasum is available to verify dump"
+    fi
+    expected_lc=$(printf '%s' "$expected" | tr 'A-F' 'a-f')
+    actual_lc=$(printf '%s' "$actual" | tr 'A-F' 'a-f')
+    if [ "$expected_lc" != "$actual_lc" ]; then
+        die "dump checksum mismatch for $dump (expected $expected_lc, got $actual_lc)"
+    fi
+    info "dump checksum OK: $cksum_file"
+}
+
+escape_conf_squote() {
+    printf '%s' "$1" | sed "s/'/''/g"
+}
+
+resolve_local_tool() {
+    local tool=$1
+    local path=""
+    if [ -n "$PG_BIN" ]; then
+        path="${PG_BIN%/}/$tool"
+        if [ ! -x "$path" ]; then
+            die "required tool '$tool' not found or not executable at '$path' (PG_BIN/--pg-bin). pgrust release tarballs do not ship pg_restore; point PG_BIN/--pg-bin at official PostgreSQL 18 server+client binaries or use --mode docker."
+        fi
+        printf '%s\n' "$path"
+    else
+        if ! path=$(command -v "$tool" 2>/dev/null) || [ -z "$path" ]; then
+            die "required tool '$tool' not found on PATH. Install official PostgreSQL 18 server+client binaries, set PG_BIN/--pg-bin, or use --mode docker. pgrust does not ship pg_restore."
+        fi
+        printf '%s\n' "$path"
+    fi
+}
+
+check_pg_major() {
+    local label=$1
+    local tool=$2
+    local version_line major
+    if ! version_line=$("$tool" --version 2>/dev/null); then
+        die "failed to run '$tool --version' for $label"
+    fi
+    major=$(printf '%s\n' "$version_line" | sed -n 's/.*PostgreSQL[^0-9]*\([0-9][0-9]*\).*/\1/p' | head -n 1)
+    if [ -z "$major" ]; then
+        die "could not parse PostgreSQL major version for $label: $version_line"
+    fi
+    if [ "$major" != "$REQUIRED_PG_MAJOR" ]; then
+        die "$label must be PostgreSQL $REQUIRED_PG_MAJOR (found major $major: $version_line)"
+    fi
+}
+
+check_local_target_dir() {
+    local dir=$1
+    local canonical pgdata_canonical
+    case "$dir" in
+        /) die "refusing to use / as --data-dir" ;;
+    esac
+    if [ -n "${HOME:-}" ] && [ "$dir" = "$HOME" ]; then
+        die "refusing to use HOME as --data-dir: $dir"
+    fi
+    if [ -e "$dir" ]; then
+        if [ ! -d "$dir" ]; then
+            die "--data-dir exists and is not a directory: $dir"
+        fi
+        canonical=$(cd "$dir" && pwd -P) || die "cannot resolve --data-dir: $dir"
+        if [ "$canonical" = "/" ]; then
+            die "refusing to use / as --data-dir"
+        fi
+        if [ -n "${HOME:-}" ]; then
+            local home_canonical
+            home_canonical=$(cd "$HOME" 2>/dev/null && pwd -P || printf '%s' "$HOME")
+            if [ "$canonical" = "$home_canonical" ]; then
+                die "refusing to use HOME as --data-dir: $dir"
+            fi
+        fi
+        if [ -n "${PGDATA:-}" ]; then
+            pgdata_canonical=$(cd "$PGDATA" 2>/dev/null && pwd -P || printf '%s' "$PGDATA")
+            if [ "$canonical" = "$pgdata_canonical" ]; then
+                die "refusing --data-dir equal to PGDATA: $dir"
+            fi
+        fi
+        if [ -n "$(find "$dir" -mindepth 1 -maxdepth 1 -print -quit 2>/dev/null)" ]; then
+            die "refusing to restore into non-empty --data-dir: $dir"
+        fi
+    fi
+}
+
+# --- Resolve tools / preflight ---------------------------------------------
+
+if [ "$MODE" = local ]; then
+    INITDB_BIN=$(resolve_local_tool initdb)
+    POSTGRES_BIN=$(resolve_local_tool postgres)
+    PG_RESTORE_BIN=$(resolve_local_tool pg_restore)
+    PSQL_BIN=$(resolve_local_tool psql)
+    check_pg_major initdb "$INITDB_BIN"
+    check_pg_major postgres "$POSTGRES_BIN"
+    check_pg_major pg_restore "$PG_RESTORE_BIN"
+    check_pg_major psql "$PSQL_BIN"
+
+    if ! "$PG_RESTORE_BIN" --list "$DUMP_FILE" >/dev/null 2>&1; then
+        die "dump does not look like a readable pg_dump custom-format archive: $DUMP_FILE"
+    fi
+
+    if [ -n "$USER_DATA_DIR" ]; then
+        check_local_target_dir "$USER_DATA_DIR"
+    fi
+else
+    if ! command -v docker >/dev/null 2>&1; then
+        die "--mode docker requires the docker CLI on PATH"
+    fi
+    if ! docker image inspect "$DOCKER_IMAGE" >/dev/null 2>&1; then
+        die "Docker image '$DOCKER_IMAGE' is not available locally; pull it first (docker pull $DOCKER_IMAGE) or pass --docker-image. The script never pulls images automatically."
+    fi
+fi
+
+verify_dump_checksum "$DUMP_FILE"
+
+if [ "$TABLE_COUNT" -eq 0 ] && [ "$VERIFY_SQL_COUNT" -eq 0 ]; then
+    warn "no --table or --verify-sql verification supplied; only the restore exit code will be verified"
+fi
+
+if [ "$DRY_RUN" -eq 1 ]; then
+    info "dry-run: validation OK (mode=$MODE, dump=$DUMP_FILE, target_db=$TARGET_DB, tables=$TABLE_COUNT, verify_sql=$VERIFY_SQL_COUNT)"
+    if [ "$MODE" = local ]; then
+        info "dry-run: would initdb a checksummed UTF8 cluster on port $PORT and restore into disposable target"
+    else
+        info "dry-run: would start disposable container from $DOCKER_IMAGE (no published ports) and restore into target"
+    fi
+    exit 0
+fi
+
+# --- Cleanup ----------------------------------------------------------------
+
+# shellcheck disable=SC2329
+stop_local_server() {
+    local i=0
+    if [ -n "${SERVER_PID:-}" ] && kill -0 "$SERVER_PID" 2>/dev/null; then
+        kill -INT "$SERVER_PID" 2>/dev/null || true
+        while kill -0 "$SERVER_PID" 2>/dev/null && [ "$i" -lt 50 ]; do
+            sleep 0.2
+            i=$((i + 1))
+        done
+        if kill -0 "$SERVER_PID" 2>/dev/null; then
+            kill -TERM "$SERVER_PID" 2>/dev/null || true
+            sleep 1
+        fi
+        if kill -0 "$SERVER_PID" 2>/dev/null; then
+            kill -KILL "$SERVER_PID" 2>/dev/null || true
+        fi
+        wait "$SERVER_PID" 2>/dev/null || true
+    fi
+    SERVER_PID=""
+}
+
+# shellcheck disable=SC2329
+cleanup() {
+    local status=$?
+    trap - EXIT INT TERM
+    set +e
+    if [ "$MODE" = local ]; then
+        stop_local_server
+        if [ -n "${DATA_DIR:-}" ] && [ -f "$DATA_DIR/.pgrust_restore_drill_owned" ]; then
+            if [ "$KEEP" -eq 1 ]; then
+                info "keeping disposable data directory: $DATA_DIR"
+            else
+                rm -rf -- "$DATA_DIR"
+            fi
+        fi
+        if [ -n "${RUN_DIR:-}" ]; then
+            if [ "$KEEP" -eq 1 ]; then
+                info "keeping run directory/logs: $RUN_DIR"
+            else
+                rm -rf -- "$RUN_DIR"
+            fi
+        fi
+    else
+        if [ "$CONTAINER_CREATED" -eq 1 ] && [ -n "${CONTAINER_NAME:-}" ]; then
+            if [ "$KEEP" -eq 1 ]; then
+                info "keeping disposable container: $CONTAINER_NAME (remove with: docker rm -f $CONTAINER_NAME)"
+            else
+                docker rm -f "$CONTAINER_NAME" >/dev/null 2>&1 || true
+            fi
+        fi
+    fi
+    exit "$status"
+}
+
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+# --- Connection helpers -----------------------------------------------------
+
+psql_postgres() {
+    if [ "$MODE" = docker ]; then
+        docker exec -i "$CONTAINER_NAME" psql -X -w -v ON_ERROR_STOP=1 \
+            -h 127.0.0.1 -p 5432 -U postgres -d postgres "$@"
+    else
+        "$PSQL_BIN" -X -w -v ON_ERROR_STOP=1 \
+            -h "$SOCKET_DIR" -p "$PORT" -U postgres -d postgres "$@"
+    fi
+}
+
+psql_target() {
+    if [ "$MODE" = docker ]; then
+        docker exec -i "$CONTAINER_NAME" psql -X -w -v ON_ERROR_STOP=1 \
+            -h 127.0.0.1 -p 5432 -U postgres -d "$TARGET_DB" "$@"
+    else
+        "$PSQL_BIN" -X -w -v ON_ERROR_STOP=1 \
+            -h "$SOCKET_DIR" -p "$PORT" -U postgres -d "$TARGET_DB" "$@"
+    fi
+}
+
+wait_local_ready() {
+    local i=0
+    while [ "$i" -lt "$TIMEOUT" ]; do
+        if ! kill -0 "$SERVER_PID" 2>/dev/null; then
+            wait "$SERVER_PID" 2>/dev/null || true
+            SERVER_PID=""
+            return 1
+        fi
+        if "$PSQL_BIN" -X -w -h "$SOCKET_DIR" -p "$PORT" -U postgres -d postgres -At -c "SELECT 1" >/dev/null 2>&1; then
+            return 0
+        fi
+        sleep 1
+        i=$((i + 1))
+    done
+    return 1
+}
+
+start_local_server() {
+    RUN_DIR=$(mktemp -d "${TMPDIR:-/tmp}/pgrust-restore-drill.XXXXXX") || die "cannot create temporary directory"
+    SOCKET_DIR="$RUN_DIR/socket"
+    SERVER_LOG="$RUN_DIR/postgres.log"
+    mkdir -p -- "$SOCKET_DIR" || die "cannot create socket directory"
+
+    if [ -n "$USER_DATA_DIR" ]; then
+        if [ -d "$USER_DATA_DIR" ]; then
+            DATA_DIR=$(cd "$USER_DATA_DIR" && pwd -P) || die "cannot resolve --data-dir"
+        else
+            mkdir -p -- "$USER_DATA_DIR" || die "cannot create --data-dir: $USER_DATA_DIR"
+            DATA_DIR=$(cd "$USER_DATA_DIR" && pwd -P) || die "cannot resolve --data-dir"
+        fi
+        check_local_target_dir "$DATA_DIR"
+    else
+        DATA_DIR="$RUN_DIR/data"
+        mkdir -p -- "$DATA_DIR" || die "cannot create temporary data directory"
+    fi
+
+    info "initializing disposable PostgreSQL 18 cluster (checksums on, UTF8)"
+    if ! "$INITDB_BIN" -D "$DATA_DIR" --no-locale --encoding=UTF8 -U postgres \
+            -A trust --data-checksums >"$RUN_DIR/initdb.log" 2>&1; then
+        tail -n 60 "$RUN_DIR/initdb.log" >&2 || true
+        die "initdb failed"
+    fi
+    : > "$DATA_DIR/.pgrust_restore_drill_owned"
+
+    {
+        printf '\n# --- restore_drill.sh disposable target ---\n'
+        printf 'port = %s\n' "$PORT"
+        printf "listen_addresses = ''\n"
+        printf "unix_socket_directories = '%s'\n" "$(escape_conf_squote "$SOCKET_DIR")"
+    } >> "$DATA_DIR/postgresql.conf"
+
+    info "starting disposable PostgreSQL 18 on port $PORT (unix socket only)"
+    "$POSTGRES_BIN" -D "$DATA_DIR" >"$SERVER_LOG" 2>&1 &
+    SERVER_PID=$!
+
+    if ! wait_local_ready; then
+        tail -n 60 "$SERVER_LOG" >&2 || true
+        die "disposable PostgreSQL server failed to become ready within ${TIMEOUT}s"
+    fi
+}
+
+start_docker_container() {
+    local i=0 cname
+    cname="pgrust-restore-drill-$$-$(date +%s)"
+    info "starting disposable container from $DOCKER_IMAGE (no published ports)"
+    if ! docker run -d --name "$cname" --network none \
+            -e POSTGRES_HOST_AUTH_METHOD=trust \
+            -e POSTGRES_USER=postgres \
+            -e POSTGRES_DB=postgres \
+            "$DOCKER_IMAGE" >/dev/null; then
+        die "failed to start disposable container from $DOCKER_IMAGE"
+    fi
+    CONTAINER_NAME=$cname
+    CONTAINER_CREATED=1
+
+    while [ "$i" -lt "$TIMEOUT" ]; do
+        if [ "$(docker inspect -f '{{.State.Running}}' "$CONTAINER_NAME" 2>/dev/null || true)" != "true" ]; then
+            docker logs "$CONTAINER_NAME" >&2 || true
+            die "disposable container exited during startup"
+        fi
+        if docker exec "$CONTAINER_NAME" psql -X -w -h 127.0.0.1 -p 5432 \
+                -U postgres -d postgres -At -c "SELECT 1" >/dev/null 2>&1; then
+            return 0
+        fi
+        sleep 1
+        i=$((i + 1))
+    done
+    docker logs "$CONTAINER_NAME" >&2 || true
+    die "timed out waiting for disposable container PostgreSQL to accept connections"
+}
+
+# --- Start disposable target -----------------------------------------------
+
+if [ "$MODE" = local ]; then
+    start_local_server
+else
+    start_docker_container
+fi
+
+# --- Create target database and restore ------------------------------------
+
+if ! psql_postgres -At -c "CREATE DATABASE \"$TARGET_DB\" OWNER postgres" >/dev/null; then
+    die "failed to create target database '$TARGET_DB'"
+fi
+
+if ! SERVER_VERSION=$(psql_target -At -c "SELECT version()" 2>/dev/null); then
+    die "failed to query target server version"
+fi
+SERVER_VERSION=$(printf '%s' "$SERVER_VERSION" | tr '\n' ' ')
+
+RESTORE_START=$(date +%s)
+info "restoring $DUMP_FILE into database '$TARGET_DB'"
+if [ "$MODE" = local ]; then
+    RESTORE_LOG="$RUN_DIR/pg_restore.log"
+    if ! "$PG_RESTORE_BIN" --exit-on-error --no-owner --no-privileges --no-tablespaces \
+            -w -h "$SOCKET_DIR" -p "$PORT" -U postgres -d "$TARGET_DB" \
+            "$DUMP_FILE" >"$RESTORE_LOG" 2>&1; then
+        tail -n 80 "$RESTORE_LOG" >&2 || true
+        die "pg_restore failed"
+    fi
+else
+    if ! docker cp "$DUMP_FILE" "$CONTAINER_NAME:/tmp/restore-drill.dump" >/dev/null; then
+        die "failed to copy dump into disposable container"
+    fi
+    if ! docker exec "$CONTAINER_NAME" pg_restore --exit-on-error --no-owner \
+            --no-privileges --no-tablespaces -w -h 127.0.0.1 -p 5432 \
+            -U postgres -d "$TARGET_DB" /tmp/restore-drill.dump >/dev/null; then
+        die "pg_restore failed in disposable container"
+    fi
+fi
+RESTORE_END=$(date +%s)
+RESTORE_SECONDS=$((RESTORE_END - RESTORE_START))
+info "pg_restore exit code 0 (${RESTORE_SECONDS}s)"
+
+# --- Verification -----------------------------------------------------------
+
+find_expect_rows() {
+    local table=$1 i=0
+    while [ "$i" -lt "$EXPECT_ROWS_COUNT" ]; do
+        if [ "${EXPECT_ROWS_TABLES[$i]}" = "$table" ]; then
+            printf '%s\n' "${EXPECT_ROWS_COUNTS[$i]}"
+            return 0
+        fi
+        i=$((i + 1))
+    done
+    return 1
+}
+
+find_expect_checksum() {
+    local table=$1 i=0
+    while [ "$i" -lt "$EXPECT_CHECKSUM_COUNT" ]; do
+        if [ "${EXPECT_CHECKSUM_TABLES[$i]}" = "$table" ]; then
+            printf '%s\n' "${EXPECT_CHECKSUMS[$i]}"
+            return 0
+        fi
+        i=$((i + 1))
+    done
+    return 1
+}
+
+i=0
+while [ "$i" -lt "$TABLE_COUNT" ]; do
+    table=${TABLES[$i]}
+    qt=$(quote_table_sql "$table")
+    count_sql="SELECT count(*) FROM $qt"
+    if ! count_out=$(psql_target -At -c "$count_sql"); then
+        die "table verification failed: cannot query table '$table'"
+    fi
+    count_out=$(printf '%s' "$count_out" | tr -d '[:space:]')
+    case "$count_out" in
+        ''|*[!0-9]*) die "unexpected row count output for table '$table': '$count_out'" ;;
+    esac
+    if expected_rows=$(find_expect_rows "$table"); then
+        if [ "$count_out" != "$expected_rows" ]; then
+            die "row count mismatch for table '$table': expected $expected_rows, restored $count_out"
+        fi
+        info "table $table: rows=$count_out (expected OK)"
+    else
+        info "table $table: rows=$count_out (no --expect-rows assertion)"
+    fi
+    if expected_checksum=$(find_expect_checksum "$table"); then
+        checksum_sql="SELECT md5(coalesce(string_agg(md5(t::text), '' ORDER BY md5(t::text)), '')) FROM $qt AS t"
+        if ! checksum_out=$(psql_target -At -c "$checksum_sql"); then
+            die "checksum verification failed: cannot query table '$table'"
+        fi
+        checksum_out=$(printf '%s' "$checksum_out" | tr -d '[:space:]' | tr 'A-F' 'a-f')
+        expected_checksum=$(printf '%s' "$expected_checksum" | tr 'A-F' 'a-f')
+        if [ "$checksum_out" != "$expected_checksum" ]; then
+            die "checksum mismatch for table '$table': expected $expected_checksum, restored $checksum_out"
+        fi
+        info "table $table: checksum=$checksum_out (expected OK)"
+    fi
+    i=$((i + 1))
+done
+
+i=0
+while [ "$i" -lt "$VERIFY_SQL_COUNT" ]; do
+    sql=${VERIFY_SQLS[$i]}
+    if ! sql_out=$(psql_target -At -c "$sql"); then
+        die "--verify-sql #$((i + 1)) failed to execute"
+    fi
+    sql_trim=$(printf '%s' "$sql_out" | tr -d '[:space:]' | tr '[:upper:]' '[:lower:]')
+    case "$sql_trim" in
+        t|true|1|ok|yes|y)
+            info "--verify-sql #$((i + 1)): OK"
+            ;;
+        *)
+            die "--verify-sql #$((i + 1)) returned non-truthy value: '$sql_out' (expected t/true/1/ok/yes)"
+            ;;
+    esac
+    i=$((i + 1))
+done
+
+DRILL_END=$(date +%s)
+DRILL_SECONDS=$((DRILL_END - RESTORE_START))
+info "target_server=$SERVER_VERSION"
+info "RESTORE_DRILL_OK mode=$MODE dump=$(basename "$DUMP_FILE") target_db=$TARGET_DB tables=$TABLE_COUNT verify_sql=$VERIFY_SQL_COUNT restore_seconds=$RESTORE_SECONDS total_seconds=$DRILL_SECONDS"
+
+exit 0
