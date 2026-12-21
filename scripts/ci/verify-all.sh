@@ -31,7 +31,7 @@ usage:
 
 Lanes:
   proofs-manifest     offline structural lint of proofs/SUITE.tsv (Python 3)
-  proofs-ledger       proofs/check-ledger-completeness.py (KNOWN FAILING here)
+  proofs-ledger       python3 proofs/check-ledger-completeness.py
   proofs-smoke        one documented per-commit Kani harness (needs Kani 0.67)
   crash-simulator     crash-simulator/ standalone workspace tests + profile CLI
   fuzzgen             fuzzgen tests + offline sitediff smoke --dry-run
@@ -59,7 +59,7 @@ list_lanes() {
 Lanes in scripts/ci/verify-all.sh (mirrored by .github/workflows/nightly.yml):
 
   proofs-manifest    [gate]           python3 proofs/lint-suite-rows.py
-  proofs-ledger      [KNOWN FAILING]  python3 proofs/check-ledger-completeness.py
+  proofs-ledger      [gate]           python3 proofs/check-ledger-completeness.py
                                       currently exits 1: duplicate/unexplained oids
   proofs-smoke       [gate, Kani]     proofs/utf8 islegal_len1 (Kani 0.67.0);
                                       exits 78 if cargo-kani / C compiler absent
@@ -125,8 +125,7 @@ lane_proofs_manifest() {
 
 lane_proofs_ledger() {
     require_cmd python3 proofs-ledger
-    # Runnable, but known to exit nonzero at this commit. Propagate the real
-    # status so callers cannot mistake it for a green gate.
+    # Ledger completeness gate (duplicates / unexplained catalog extras).
     python3 proofs/check-ledger-completeness.py
 }
 
@@ -407,11 +406,11 @@ lane_gaps() {
     cat <<'EOF'
 NOT A PASS — tracked verification gaps (docs/production/verification-gaps.md):
   - regress/isolation-overlay: data-only (444 specs / 407 expected); no runner -> --lane isolation-overlay exits 78
-  - proofs ledger completeness: check-ledger-completeness.py fails at this commit -> --lane proofs-ledger exits nonzero
+  - proofs ledger completeness: repaired (0 duplicates / 0 unexplained extras); gate via --lane proofs-ledger
   - proofs full suite: serial 6 GiB protocol; per-commit rows alone have 15,695.7s (~4.36h) documented known time + 95 "?" rows
   - proofs harness-name check: needs `cargo kani list` across 75 families (compiles every family)
   - crash-simulator/fuzzgen live-server modes: need a DUT or two servers; nightly runs only offline tests, profile CLI, and sitediff dry-run
-  - live pgrust drills: ops/replication/soak/bench/healthcheck/supervisor scripts are linted and dry-run smoke-tested only; no live server or PG18 drill is wired
+  - live pgrust drills: ops/replication/soak/bench/healthcheck/supervisor scripts are linted and dry-run smoke-tested only; no live pgrust server is wired (nightly native-pg18-drills runs native PG18 reference paths only)
   - missing referenced docs/scripts: scripts/pg-regress-fast.sh, docs/verification/, notes/, crates/context/, proofs/TRIAGE.md, etc.; doc-path drift is gated by `doc-paths` with intentional documented-absent entries in scripts/ci/doc_path_allowlist.txt
   - scripts/check.sh is present as a shim over scripts/ci/verify-all.sh (no duplicate lane logic)
   - stale docs: proofs/README.md headline stats (corrected minimally); crates/README.md context/ refs; PG 18.3 vs locked 18.6 proof-target drift

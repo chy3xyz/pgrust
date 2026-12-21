@@ -32,6 +32,8 @@ jobs:
         run: scripts/ci/verify-all.sh --lane proofs-manifest
       - name: Gap inventory documentation check
         run: scripts/ci/verify-all.sh --lane gaps
+      - name: Documentation path drift gate
+        run: scripts/ci/verify-all.sh --lane doc-paths
       - name: "isolation-overlay (known GAP: no runner — not a pass)"
         shell: bash
         run: |
@@ -44,18 +46,8 @@ jobs:
             exit 1
           fi
           echo "::warning title=Known verification gap::regress/isolation-overlay is data-only in this checkout (444 specs / 407 expected, no executable runner). See docs/production/verification-gaps.md."
-      - name: Proofs ledger completeness audit (known failing gap)
-        shell: bash
-        run: |
-          set +e
-          scripts/ci/verify-all.sh --lane proofs-ledger
-          rc=$?
-          set -e
-          if [ "$rc" -eq 0 ]; then
-            echo "::warning title=Known gap may be closed::proofs/check-ledger-completeness.py now passes; update docs/production/verification-gaps.md and remove known-fail handling in nightly.yml."
-          else
-            echo "::warning title=Known proof ledger audit failure::proofs/check-ledger-completeness.py exited $rc (211 duplicate ledger oids and 44 unexplained extras at baseline dde30f9049; tracked in docs/production/verification-gaps.md)."
-          fi
+      - name: Proofs ledger completeness audit
+        run: scripts/ci/verify-all.sh --lane proofs-ledger
       - name: Publish known-gap summary
         shell: bash
         run: |
@@ -63,11 +55,11 @@ jobs:
             echo "### Nightly verification: known gaps (NOT green evidence)"
             echo ""
             echo "- \`regress/isolation-overlay/\`: data-only; no executable runner in this checkout."
-            echo "- \`proofs/check-ledger-completeness.py\`: runnable but exits nonzero (duplicate/unexplained ledger oids)."
             echo "- Full \`proofs/run-suite.sh\` tiers: not wired (mandatory serial 6 GiB protocol; per-commit rows alone have 15,695.7s documented known solve time + 95 unknown rows). Only one Kani per-commit harness runs in \`proofs-smoke\`."
             echo "- Live-server crash-simulator / fuzzgen modes: not wired (need a DUT or two servers and missing cell scripts). Offline tests, profile validation, and \`sitediff smoke --dry-run\` are wired."
+            echo "- Live pgrust drills: not wired; nightly \`native-pg18-drills\` runs native PostgreSQL 18 reference drills in the \`postgres:18\` container only."
             echo "- Full workspace tests and sanitizers: not wired; nightly re-runs the ci.yml 8-crate core test subset and xtask hygiene."
-            echo "- Missing referenced docs/scripts and stale statistics: see \`docs/production/verification-gaps.md\`."
+            echo "- Missing referenced docs/scripts and stale statistics: see \`docs/production/verification-gaps.md\`; doc-path drift is gated by the \`doc-paths\` lane."
           } >> "$GITHUB_STEP_SUMMARY"
 
   script-gates:

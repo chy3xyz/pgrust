@@ -32,7 +32,7 @@ verify. It is not a verification pass.
 | Asset | Runnable in this checkout? | Nightly status |
 |---|---|---|
 | `proofs/SUITE.tsv` structural lint | Yes — `python3 proofs/lint-suite-rows.py` passes (3,379 rows, 0 advisories/violations) | Gate: `proofs-manifest` |
-| `proofs/check-ledger-completeness.py` | Yes, but **fails** (`rc=1`: 211 duplicate ledger oids, 44 unexplained extras) | Known-gap probe: reported as `::warning::`, not green |
+| `proofs/check-ledger-completeness.py` | Yes — **passes** (3,189 rows / 3,189 unique oids; 0 duplicates; 0 unexplained extras; 44 PG 18.6 catalog additions classified) | Gate: `proofs-ledger` |
 | `proofs/utf8` Kani harness `islegal_len1` | Needs Kani 0.67.0 + C toolchain; documented in `proofs/README.md` | Gate: `proofs-smoke` (installs pinned Kani 0.67.0, one harness only) |
 | Full `proofs/run-suite.sh` tiers | Needs Kani and the mandatory serial 6 GiB protocol; known solve time alone is hours | **Not wired** (see §c) |
 | `crash-simulator/` standalone workspace | Yes — own Cargo workspace with `cargo test --locked` + `simharness` profile CLI; live-server modes need a DUT | Gate: `crash-simulator` (offline modes only) |
@@ -116,8 +116,8 @@ the stale claims below are recorded for auditability.
 
 | Claim in `proofs/README.md` at baseline | Actual value in this checkout |
 |---|---|
-| "3,189 rows = every SQL-callable internal builtin ... completeness-audited in `LEDGER-AUDIT-2026-07-28.md`" (line 19) | 3,400 data rows; **3,189 unique oids**; 211 duplicate oid rows. `LEDGER-AUDIT-2026-07-28.md` is absent. |
-| "1,086 functions proved" (line 23) | **1,397** rows with status prefix `proved`. |
+| "3,189 rows = every SQL-callable internal builtin ... completeness-audited in `LEDGER-AUDIT-2026-07-28.md`" (line 19) | At baseline: 3,400 data rows / 3,189 unique oids / 211 duplicate rows. W16 repaired the ledger to **3,189 rows / 3,189 unique oids** (see `proofs/LEDGER-REPAIR-NOTES.md`); `LEDGER-AUDIT-2026-07-28.md` remains absent. |
+| "1,086 functions proved" (line 23) | Baseline had 1,397 `proved` rows; after W16 duplicate reconciliation the ledger reports **1,336 `proved`** rows (466 `tested`, 63 proved+tested hybrids) per `proofs/README.md`. |
 | "26 more covered by ... tested" (line 24) | **466** rows with status prefix `tested`. |
 | "`SUITE.tsv` — ... (1,850 rows)" (line 99) | **3,379** data rows (+1 comment line at line 2314). |
 
@@ -135,14 +135,17 @@ Other `USER_FACING_FUNCTIONS.tsv` status counts (prefix before `(`):
 - `python3 proofs/lint-suite-rows.py` passes: 3,379 rows, 0 advisories,
   0 violations.
 
-`python3 proofs/check-ledger-completeness.py` currently exits 1:
+`python3 proofs/check-ledger-completeness.py` now passes (W16
+repair; see `proofs/LEDGER-REPAIR-NOTES.md` and
+`proofs/LEDGER-DUPLICATE-RECONCILIATION.tsv`):
 
-- catalog rows in `canonical.rs`: 3,058; ledger rows 3,400 (3,189 unique
+- catalog rows in `canonical.rs`: 3,058; ledger rows 3,189 (3,189 unique
   oids); fmgr-registered catalog oids: 217; catalog oids with no
-  `FmgrBuiltin` registration: 2,841; ledger extras explained by the audit
-  doc: 87;
-- FAIL: 211 duplicate ledger oids (first: 3210, 3214, 3215, ...) and 44
-  ledger oids not in the catalog and not explained (first: 2770, 2771, ...).
+  `FmgrBuiltin` registration: 2,841; ledger extras beyond canonical.rs: 131
+  (3 SQL-language/native builtins + 84 prolang=c encoding conversions + 44
+  PG 18.6 catalog additions);
+- 0 duplicate ledger oids and 0 unexplained extras; PG 18.6 catalog extras
+  were verified against the in-tree reference `pg_proc.dat`.
 
 The root `README.md` (lines 295-299) agrees with the actual TSV
 (3,400 functions, 1,397 proved, 466 tested) and needs no stat change.
@@ -343,12 +346,12 @@ not pgrust compatibility evidence. Live pgrust drills remain unwired.
 
 ## (e) Recommended next steps (ordered by production impact)
 
-1. **P0 — repair the proof ledger/audit and make it gating.** Reconcile the
-   211 duplicate ledger oids and 44 unexplained oids in
-   `USER_FACING_FUNCTIONS.tsv` (or update the generated catalog/checker if it
-   is stale), restore or remove `proofs/LEDGER-AUDIT-2026-07-28.md` and the
-   other absent proof-audit docs, then promote `--lane proofs-ledger` to a
-   blocking nightly gate. Decide and document the 18.3 vs 18.6 target.
+1. **P0 — close the proof-target drift (ledger repair done in W16).** The
+   211 duplicate ledger oids and 44 unexplained extras are repaired and
+   `--lane proofs-ledger` is a blocking nightly gate. Remaining:
+   regenerate `canonical.rs` from PG 18.6 or explicitly pin proofs to 18.3,
+   and restore or remove `proofs/LEDGER-AUDIT-2026-07-28.md` and the other
+   absent proof-audit docs.
 2. **P0 — give `regress/isolation-overlay/` a real executable path.**
    Restore `scripts/pg-regress-fast.sh` (and the shadow-schedule builder) or
    add an in-tree isolation/regression driver over the overlay's 444 specs,
