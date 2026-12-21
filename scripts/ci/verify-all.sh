@@ -45,6 +45,8 @@ Lanes:
                       replication, soak, bench, release, healthcheck, supervisor
   security-ratchet    static unsafe/panic token ratchet vs committed baseline
                       scripts/ci/security-baseline.json (Python 3)
+  doc-paths           markdown repo-relative path-citation gate vs
+                      scripts/ci/doc_path_allowlist.txt (Python 3)
 
 Exit 78 means GAP (not a pass), including when a required tool for a lane
 (shellcheck, python3, a YAML parser, cargo, Kani, ...) is missing. See
@@ -87,6 +89,10 @@ Lanes in scripts/ci/verify-all.sh (mirrored by .github/workflows/nightly.yml):
                                       --self-test and --check against
                                       scripts/ci/security-baseline.json
                                       (fails if any crate/metric count increases)
+  doc-paths          [gate]           python3 scripts/ci/check_doc_paths.py --root .
+                                      checks repo-relative markdown path citations
+                                      (backticks/links) exist; documented-absent
+                                      paths are listed in doc_path_allowlist.txt
 
 Exit codes: 0 lane passed, 1 lane failed, 2 usage error, 78 (EX_GAP) missing
 required tool or documented verification gap (never a pass).
@@ -355,6 +361,13 @@ lane_security_ratchet() {
     python3 scripts/ci/security_ratchet.py --check
 }
 
+lane_doc_paths() {
+    require_cmd python3 doc-paths
+    [ -f scripts/ci/check_doc_paths.py ] || gap "scripts/ci/check_doc_paths.py is missing"
+    [ -f scripts/ci/doc_path_allowlist.txt ] || gap "scripts/ci/doc_path_allowlist.txt is missing"
+    python3 scripts/ci/check_doc_paths.py --root "$ROOT"
+}
+
 lane_isolation_overlay() {
     [ -d regress/isolation-overlay/specs ] || gap "regress/isolation-overlay/specs is missing"
     [ -d regress/isolation-overlay/expected ] || gap "regress/isolation-overlay/expected is missing"
@@ -383,6 +396,7 @@ lane_gaps() {
         "crates/README.md" \
         "script-lint" \
         "script-dry-runs" \
+        "doc-paths" \
         "live pgrust drills"; do
         if ! grep -Fq -- "$token" "$doc"; then
             echo "FAIL: $doc does not mention required gap token: $token" >&2
@@ -398,7 +412,8 @@ NOT A PASS — tracked verification gaps (docs/production/verification-gaps.md):
   - proofs harness-name check: needs `cargo kani list` across 75 families (compiles every family)
   - crash-simulator/fuzzgen live-server modes: need a DUT or two servers; nightly runs only offline tests, profile CLI, and sitediff dry-run
   - live pgrust drills: ops/replication/soak/bench/healthcheck/supervisor scripts are linted and dry-run smoke-tested only; no live server or PG18 drill is wired
-  - missing referenced docs/scripts: scripts/check.sh, scripts/pg-regress-fast.sh, docs/verification/, notes/, crates/context/, proofs/TRIAGE.md, etc.
+  - missing referenced docs/scripts: scripts/pg-regress-fast.sh, docs/verification/, notes/, crates/context/, proofs/TRIAGE.md, etc.; doc-path drift is gated by `doc-paths` with intentional documented-absent entries in scripts/ci/doc_path_allowlist.txt
+  - scripts/check.sh is present as a shim over scripts/ci/verify-all.sh (no duplicate lane logic)
   - stale docs: proofs/README.md headline stats (corrected minimally); crates/README.md context/ refs; PG 18.3 vs locked 18.6 proof-target drift
 EOF
 }
@@ -431,6 +446,7 @@ case "$1" in
             script-lint)       lane_script_lint ;;
             script-dry-runs)   lane_script_dry_runs ;;
             security-ratchet)  lane_security_ratchet ;;
+            doc-paths)         lane_doc_paths ;;
             *)
                 echo "verify-all: unknown lane '$2'" >&2
                 usage >&2

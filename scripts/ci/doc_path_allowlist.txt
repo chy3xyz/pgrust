@@ -1,0 +1,89 @@
+# scripts/ci/doc_path_allowlist.txt — intentional documented-absent doc paths.
+# Format: repo-relative path or bare doc filename<TAB>reason
+# Entries ending in '/' cover that directory and its children.
+# Keep this list small and honest: fix drift in docs instead of adding entries,
+# and only allowlist references that are genuinely documented as absent
+# (see docs/production/verification-gaps.md) or pre-existing missing
+# verification assets tracked there.
+#
+# --- Missing orientation/context docs documented in crates/README.md and verification-gaps.md ---
+crates/context/	docs explicitly say crates/context/ (and its 7 orientation docs) is absent; verification-gaps.md §(a)/(b)
+GOAL.md	crates/context/GOAL.md is absent per crates/README.md and verification-gaps.md
+RENAME-MAP.md	crates/context/RENAME-MAP.md is absent per crates/README.md and verification-gaps.md
+lessons.md	crates/context/lessons.md is absent per crates/README.md and verification-gaps.md
+beat-postgres.md	crates/context/beat-postgres.md is absent per crates/README.md and verification-gaps.md
+perf-doctrine.md	crates/context/perf-doctrine.md is absent per crates/README.md and verification-gaps.md
+#
+# --- Missing notes/ and docs/verification/ and docs/gravity/ doc sets (verification-gaps.md §(a)) ---
+notes/	notes/ tree is documented absent in verification-gaps.md §(a); 176 references inventoried
+docs/verification/	docs/verification/ tree is documented absent in verification-gaps.md §(a)
+docs/gravity/	docs/gravity/ design docs are documented largely absent in verification-gaps.md §(a)
+milestone-1b.md	docs/gravity/milestone-1b.md is documented absent in verification-gaps.md §(a)
+#
+# --- Missing proof docs documented in verification-gaps.md §(a) ---
+proofs/TRIAGE.md	proofs/TRIAGE.md is documented absent in verification-gaps.md §(a)
+proofs/PROVENANCE-AUDIT.md	proofs/PROVENANCE-AUDIT.md is documented absent in verification-gaps.md §(a)
+proofs/LEDGER-AUDIT-2026-07-28.md	proofs/LEDGER-AUDIT-2026-07-28.md is documented absent in verification-gaps.md §(a)/(b)
+proofs/FLEET-SOLVING.md	proofs/FLEET-SOLVING.md is documented absent in verification-gaps.md §(a)
+proofs/TESTING-STRATEGY.md	proofs/TESTING-STRATEGY.md is documented absent in verification-gaps.md §(a)
+TRIAGE.md	proofs/TRIAGE.md cited by bare name in proofs/README.md / verification-gaps.md; absent
+PROVENANCE-AUDIT.md	proofs/PROVENANCE-AUDIT.md cited by bare name in proofs/README.md; absent
+LEDGER-AUDIT-2026-07-28.md	proofs/LEDGER-AUDIT-2026-07-28.md cited by bare name; absent
+FLEET-SOLVING.md	proofs/FLEET-SOLVING.md cited by bare name in proofs/README.md; absent
+TESTING-STRATEGY.md	proofs/TESTING-STRATEGY.md cited by bare name in verification-gaps.md; absent
+#
+# --- Missing design/reference docs referenced by stale or explicitly pending docs ---
+SUPPORT.md	docs/production/ecosystem-gap-analysis.md states SUPPORT.md is absent
+docs/design/lanev3-m3-chunks.md	absent design doc; format-and-upgrade-policy.md notes repo lacks it
+docs/design/pgrc-format.md	absent design doc; format-and-upgrade-policy.md lists it as missing/to add
+docs/design/pgrcolumnar-impl.md	absent design doc; format-and-upgrade-policy.md notes repo lacks it
+docs/design/pgrcolumnar-v2.md	absent design doc; format-and-upgrade-policy.md lists it as missing/to add
+docs/design/pgrcolumnar-zone-adaptive.md	absent design doc referenced by conformance/tie-ordering.md
+docs/design/wasm-crate-ledger.md	stale path; actual doc is wasm/wasm-crate-ledger.md (noted in extension ADR)
+docs/file-descriptors.md	soak-and-connection-testing.md states docs/file-descriptors.md is not present
+pgrc-format.md	format-and-upgrade-policy.md TODO explicitly says missing pgrc-format.md
+pgrcolumnar-v2.md	format-and-upgrade-policy.md TODO explicitly says missing pgrcolumnar-v2.md design doc
+#
+# --- Missing verification/gate scripts documented in verification-gaps.md §(a) or docs ---
+scripts/active.sql	generated lab-harness SQL artifact; soak-and-connection-testing.md says generated/adapt, not checked in
+scripts/armed-witness-e2e.sh	missing verification script documented in verification-gaps.md §(a)
+scripts/carve-fences-e2e.sh	missing verification script documented in verification-gaps.md §(a)
+scripts/covloop.sh	missing verification script documented in verification-gaps.md §(a)
+scripts/drop-glue-audit.sh	missing gate script referenced by docs/no-drop.md; not present in checkout
+scripts/gm-tree-parity-e2e.sh	missing verification script referenced by docs/conformance/tie-ordering.md
+scripts/gravity-capture-plans.sh	missing verification script documented in verification-gaps.md §(a)
+scripts/gravity-facts-check.sh	missing verification script documented in verification-gaps.md §(a)
+scripts/lane-adaptivetopk-e2e.sh	missing verification script referenced by docs/conformance/tie-ordering.md
+scripts/lane-epq-inc1-e2e.sh	missing verification script documented in verification-gaps.md §(a)
+scripts/lint-alloc.allow	missing lint config referenced by crates/_support/seams_init/tests/lint-alloc.sh; verification-gaps.md §(a)
+scripts/lint-alloc.sh	missing lint wrapper documented in verification-gaps.md §(a)
+scripts/maq-txn-gate-e2e.sh	missing verification script referenced by docs/compatibility-matrix.md / connection-scaling.md
+scripts/native-boot-e2e.sh	missing verification script documented in verification-gaps.md §(a)
+scripts/native-initdb-e2e.sh	missing verification script documented in verification-gaps.md §(a)
+scripts/pagepool-tsan.sh	missing sanitizer wrapper documented in verification-gaps.md §(a)
+scripts/pg-regress-fast.sh	missing regression runner documented in verification-gaps.md §(a)/(c)
+scripts/pgrc-crash-durability-e2e.sh	missing columnar e2e script referenced by columnar-test-plan.md
+scripts/pgrc-ddl-e2e.sh	missing columnar e2e script referenced by columnar-test-plan.md
+scripts/pgrc-isolation.sh	missing columnar isolation runner documented in columnar-readiness.md
+scripts/pgrc-parquet-parallel-e2e.sh	missing columnar e2e script referenced by columnar-test-plan.md
+scripts/pgrc-trickle-gate-e2e.sh	missing columnar e2e script referenced by columnar-test-plan.md
+scripts/pgref-build.sh	missing C-oracle build recipe documented in verification-gaps.md §(a)
+scripts/regress-order-compare.py	missing conformance helper referenced by docs/conformance/tie-ordering.md
+scripts/release/connqueue-bypass-e2e.sh	missing e2e gate referenced by compatibility-matrix.md / connection-scaling.md
+scripts/release/linux-builder.sh	missing benchmark/release helper referenced by benchmarks/README.md and release docs
+scripts/release/pgo-train.sh	missing PGO helper referenced by benchmarks/README.md and release docs
+scripts/simharness/smoke-1k.sh	missing smoke wrapper documented in verification-gaps.md §(a)/(c)
+scripts/single-user-e2e.sh	missing e2e script referenced by docs/design/carve-ratifications.md
+scripts/sitediff-cell.sh	missing cell script documented in verification-gaps.md §(a)/(c)
+scripts/sqlsmith/triage.py	missing sqlsmith triage script documented in verification-gaps.md §(a)/(c)
+scripts/utf8-only-ratification-e2e.sh	missing UTF8-only e2e gate referenced by compatibility-matrix.md and GOALS.md
+scripts/waldesc-diff.sh	missing helper referenced by docs/compatibility-matrix.md
+scripts/wasm-build.sh	missing wasm build script referenced by docs/design/carve-ratifications.md
+benchmarks/build-pgo.sh	missing PGO build script referenced by benchmarks/README.md and release docs
+#
+# --- Pre-existing stale code/install path citations (not fixable in doc-gate scope) ---
+crates/backend/access/pgrcolumnar/src/reader.rs	stale citation in docs/design/carve-ratifications.md:265; path moved/absent
+crates/backend/access/pgrcolumnar/src/writer.rs	stale citation in docs/design/carve-ratifications.md:266; path moved/absent
+crates/backend/executor/execmain/src/lanev2.rs	stale citation in docs/conformance/tie-ordering.md:112; path absent
+crates/backend/utils/adt/regexp_alt/src/program.rs	stale citation in ACKNOWLEDGEMENTS.md:87; path absent
+crates/bin/initdb/share/extension/	runtime install tree, not a checked-in source path (crates/bin/initdb source has no share/extension dir here)

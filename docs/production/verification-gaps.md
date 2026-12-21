@@ -11,6 +11,14 @@ verify. It is not a verification pass.
 - W15 update: nightly also runs a `script-gates` job (Ubuntu 24.04, 30 min)
   covering `script-lint` and `script-dry-runs`; see §(d). Live pgrust drills
   are still not wired.
+- W18 update: the conventional top-level `scripts/check.sh` entry point is
+  restored as a thin bash 3.2-safe shim over `scripts/ci/verify-all.sh`
+  (delegating `--help`, `--list`, and `--lane <name>`; no duplicate lane
+  logic). A new `doc-paths` lane runs
+  `python3 scripts/ci/check_doc_paths.py --root .` to gate repo-relative
+  markdown path citations; intentional documented-absent and pre-existing
+  stale references are tracked with reasons in
+  `scripts/ci/doc_path_allowlist.txt`. See §(d).
 - All counts below were collected from this checkout with read-only shell
   commands; no Rust workspace build or proof suite was run while writing this
   inventory.
@@ -44,7 +52,6 @@ grep -rn "scripts/sitediff-cell.sh" --exclude-dir=.git --exclude-dir=postgres-18
 
 | Missing path | Verified occurrences | Representative references |
 |---|---|---|
-| `scripts/check.sh` | `check.sh` appears 10 times in 7 files (`scripts/check.sh` literally in 1) | `docs/production/GOALS.md:46`; `Cargo.toml:1021`; `crates/gravity/lint/alloclint/ratchet.py:399,784,1493`; `crates/gravity/lint/rules/rt_thread_state.py:173`; `crates/gravity/driver/tests/timeout_d3214_stall_progress.rs:7`; `crates/gravity/exec/tests/admit_d842_kept_key_expr.rs:39,60` |
 | `docs/verification/` | 4 occurrences in 4 files | `docs/production/GOALS.md:46`; `docs/design/carve-ratifications.md:7` (`docs/verification/phase1-carve-census.md`); `proofs/scalar-datum/src/lib.rs:3` (`docs/verification/phase1-routes.tsv`); `crates/backend/regex/regex_core/tests/deep_refloor_repros.rs:14` |
 | `notes/` | 176 occurrences in 126 files; dozens of distinct `notes/...` paths (e.g. `notes/crash-restart-design.md` 32 times, `notes/latch-atomics.md` 7, `notes/connection-scaling-measurements.md` 5) | `docs/design/carve-ratifications.md`, `docs/design/connection-scaling.md`, `crates/_support/types/types_storage/src/latch.rs`, `crates/backend/executor/runtime/tests/loom.rs` |
 | `crates/context/` (and `crates/README.md`'s `context/`) | `crates/context/` in 4 files: 3 gravity lint skip-lists + `GOALS.md:47`; `crates/README.md:21,41-51` documents a `context/` directory with 7 docs | `crates/gravity/lint/rules/{rcf_charge_first,ro_owner,rsn_spawn_pinned}.py`; `crates/README.md` lists `GOAL.md`, `AGENTS.md`, `CATALOG.tsv`, `lessons.md`, `perf-doctrine.md`, `beat-postgres.md`, `RENAME-MAP.md`; none exist anywhere in this checkout (`ls crates/context` fails) |
@@ -270,6 +277,19 @@ GitHub hosted `ubuntu-24.04` provides `bash`, `python3`, `ruby`, `git`,
 it is absent. `psql`/`pgbench` are not assumed: the soak/bench dry-run and
 plan modes report missing tools as warnings without contacting a server.
 
+W18 restores the conventional top-level `scripts/check.sh` entry point as a
+shim over `scripts/ci/verify-all.sh` (`--help`, `--list`, `--lane <name>`;
+no arguments prints help plus the lane list and runs nothing), so it adds no
+duplicate lane logic. W18 also adds the `doc-paths` lane, which runs
+`python3 scripts/ci/check_doc_paths.py --root .` over top-level `*.md`,
+`docs/**/*.md`, `proofs/README.md`, `crates/README.md`, `benchmarks/README.md`,
+`deploy/**/*.md`, and `scripts/**/*.md`. It checks inline-backtick and
+relative-markdown-link repo-relative path citations against the checkout
+(ignoring URLs, absolute paths, globs/variables/placeholders, line refs,
+anchors, and fenced/comment blocks) and fails on new drift. Documented-absent
+references and remaining pre-existing stale citations are listed with
+per-entry reasons in `scripts/ci/doc_path_allowlist.txt`.
+
 Remaining gaps (unchanged): the operational scripts' real execution paths are
 not exercised in CI. In particular `scripts/ops` backup/restore/PITR/logical
 upgrade `--dry-run` validates a live source connection and PostgreSQL 18
@@ -309,11 +329,13 @@ validated end-to-end in this branch. Live pgrust drills remain unwired.
 5. **P1 — expand workspace test/sanitizer coverage.** Grow the nightly test
    subset beyond 8 crates in shard-friendly batches and restore sanitizer
    wrappers (`scripts/pagepool-tsan.sh`, etc.) with explicit timeouts.
-6. **P2 — clean up documentation/reference drift.** Restore or remove
-   references to `scripts/check.sh`, `docs/verification/`, `notes/`,
-   `crates/context/`, missing `scripts/gravity-*` helpers, and the stale
-   `scripts/pg-reference/README.md` gitignore claim; add a CI doc-reference
-   existence check so new missing paths fail fast.
+6. **P2 — clean up documentation/reference drift.** `scripts/check.sh` is
+   restored as a shim over `scripts/ci/verify-all.sh` and the `doc-paths` lane
+   now gates markdown path citations against `scripts/ci/doc_path_allowlist.txt`;
+   keep shrinking that allowlist by resolving the remaining references to
+   `docs/verification/`, `notes/`, `crates/context/`, stale design/code paths,
+   missing `scripts/gravity-*` and other verification helpers, and the stale
+   `scripts/pg-reference/README.md` gitignore claim.
 7. **P1 — wire live PostgreSQL 18 and live pgrust drills.** Add a scheduled
    `native-pg18-drills` job (official `postgres:18` service/container plus
    PostgreSQL 18 client tools) to exercise `scripts/ops` backup/restore/PITR
