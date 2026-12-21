@@ -1,0 +1,572 @@
+# pgrust Release Process and Runbook
+
+Status: baseline release-engineering runbook for `v0.4-beta` (W12, 2026-12-22).
+This document describes how releases are versioned, gated, packaged, verified,
+signed, published, and rolled back. It is a **scaffold plus plan**: several
+steps (macOS Developer ID signing/notarization, SBOM, provenance attestations,
+Docker publish automation, full release-gate proofs, tuned/PGO artifacts) are
+explicitly **TODO / blocking** and are called out below. Do not treat a
+planned step as done.
+
+Related documents:
+
+- [`README.md`](../../README.md) — user-facing install, tarball, Docker, and
+  runtime claims (glibc 2.34+, macOS 11+, ad-hoc signing, tarball layout).
+- [`docs/production/GOALS.md`](../production/GOALS.md) — production-readiness
+  goals and the W1–W12 workstream backlog.
+- [`docs/production/verification-gaps.md`](../production/verification-gaps.md)
+  — what is actually runnable today and what the nightly workflow does not
+  claim to verify.
+- [`docs/release/supply-chain.md`](supply-chain.md) — dependency audit, SBOM,
+  provenance, reproducibility, keys/custody, AGPL notes.
+- [`RELEASE_CHECKLIST.md`](../../RELEASE_CHECKLIST.md) — operator checklist
+  for tagging a release.
+- [`CHANGELOG.md`](../../CHANGELOG.md) — Keep-a-Changelog release notes.
+- [`scripts/release/build_release.sh`](../../scripts/release/build_release.sh)
+  — tarball/checksum/build-metadata packager.
+- `.github/workflows/release.yml` — release workflow scaffold (preflight,
+  supply-chain, Linux/macOS build matrix, packaging, draft GitHub Release).
+- W4 (on `main`, merge prerequisite for this worktree):
+  `SECURITY.md`, `deny.toml`, `docs/security/hardening.md`,
+  `docs/security/threat-model.md`. W12 does not edit those files.
+
+## 1. Current baseline and blockers
+
+At `v0.4-beta` the project is a beta and **not recommended for production**
+(`README.md`, "Status"). Native PostgreSQL 18 should remain the source of
+truth for data that cannot be lost.
+
+What exists in this checkout:
+
+- Source builds with the pinned Rust 1.96.0 toolchain
+  (`rust-toolchain.toml`; LLVM 22 is required for aarch64), `--locked`,
+  `main_main/full` for the shipped feature set, and `--profile dist`
+  (fat LTO) for published binaries. The server binary is `postgres`
+  (from crate `main_main`); `initdb` and `psql` are separate crates in
+  `crates/bin/`. `main_main`'s build script stages `share/` at
+  `target/<triple>/<profile>/share/` (initdb share files, contrib/pl
+  extension files, tsearch data, timezone data).
+- The root `Dockerfile` builds a fork image from the checkout; its runtime
+  base is pinned to a `postgres@sha256:...` digest, while the build image
+  `rust:1.96.0-bookworm` is still tag-pinned (TODO: pin by digest).
+  `scripts/build-image.sh` is the local image builder.
+- `scripts/release/build_release.sh` (new in W12) stages
+  `bin/{postgres,initdb,psql,share/}` plus docs, writes `BUILD_INFO.json`
+  and `SHA256SUMS`, and creates a deterministic-ish `.tar.gz` with a
+  `.sha256` sidecar.
+- `.github/workflows/release.yml` (new in W12) is a draft workflow scaffold:
+  it validates the tag and clean tree, runs `cargo-deny` (requires W4's
+  `deny.toml`), builds the Linux x86_64/aarch64 and macOS arm64 tarballs,
+  smoke-tests `--version`, and creates a **draft** GitHub Release. It does
+  **not** sign/notarize macOS artifacts, generate an SBOM, create provenance
+  attestations, or publish a Docker image yet.
+- CI (`ci.yml`) runs Ubuntu checks/lint/test subset; nightly (`nightly.yml`)
+  runs offline verification lanes and records known gaps. See
+  [`docs/production/verification-gaps.md`](../production/verification-gaps.md).
+
+Blocking gaps for a production/GA release (not all block a beta prerelease;
+see §4):
+
+1. **Verification gaps (W1).** `regress/isolation-overlay/` has no executable
+   runner (lane exits 78); `proofs/check-ledger-completeness.py` currently
+   fails (duplicate/unexplained ledger oids); the full `proofs/run-suite.sh`
+   release-gate tier is not wired (documented known time is on the order of
+   hours/days under a mandatory serial 6 GiB protocol); live-server
+   crash-simulator and fuzzgen modes need a DUT/cell; the full workspace test
+   suite and sanitizers are not wired.
+2. **macOS signing/notarization.** Current binaries are signed ad hoc, not
+   notarized (`README.md`, Gatekeeper note). No Apple Developer credentials
+   or signing automation exist in the repository. The workflow gates on
+   secrets and fails closed for non-prerelease tags once secrets are present
+   but automation is still a TODO.
+3. **SBOM and provenance.** No SBOM, no signed provenance/attestations, no
+   `cargo-audit` gate yet (cargo-deny config comes from W4).
+4. **Docker publishing.** No automated multi-arch build/push, digest
+   recording, or container SBOM/provenance.
+5. **Artifact matrix drift.** `README.md` lists tuned/PGO artifacts
+   (`linux-x86_64-znver3`, `linux-aarch64-neoverse-v2`) and macOS x86_64 and
+   universal tarballs for `v0.4-beta`, but the baseline workflow only builds
+   Linux x86_64/aarch64 and macOS arm64. `benchmarks/pgo/README.md` references
+   `scripts/release/linux-builder.sh`, `scripts/release/pgo-train.sh`, and
+   `benchmarks/build-pgo.sh`, none of which are present in this checkout, so
+   the README's tuned/PGO artifacts are not reproducible from this tree yet.
+6. **Linux glibc floor discrepancy.** `README.md` claims Linux binaries need
+   glibc 2.34+ (Debian 12, Ubuntu 22.04, RHEL/Rocky 9). A comment in
+   `crates/backend/main/main_main/build.rs` says shipped builds built on
+   Ubuntu 24.04 already need `GLIBC_2.38` (and the Docker image builds on
+   Debian 12, glibc 2.36). The release workflow scaffold builds on
+   `ubuntu-24.04`/`ubuntu-24.04-arm`, so it cannot satisfy a 2.34 floor.
+   **Before GA:** verify the real symbol-version floor with
+   `objdump -T bin/postgres | grep GLIBC_` on each Linux artifact, build in a
+   pinned older-glibc container (or update the README contract), and test on
+   the oldest supported distro. Do not silently ship a different floor than
+   documented.
+7. **Runtime layout/verification.** Tarballs use `bin/share/` (README and
+   deploy templates set `PGRUST_PGSHAREDIR=/opt/pgrust/bin/share`); keep that
+   layout and run a full unpacked `initdb` → server start → `psql SELECT
+   version()` smoke before publishing (the workflow scaffold currently runs
+   `--version` checks only; see the checklist).
+
+## 2. Versioning and channels
+
+pgrust uses SemVer-like versions with pre-release suffixes:
+
+| Form | Example | Channel | Notes |
+| --- | --- | --- | --- |
+| `MAJOR.MINOR.PATCH-beta` / `-beta.N` | `0.4-beta` | Beta pre-release | Current beta line. `README.md` and `PGRUST_VERSION` say `0.4-beta`. |
+| `MAJOR.MINOR.PATCH-rc.N` | `0.4.0-rc.1` | Release candidate | Pre-release; only for a commit that is expected to become the final release. |
+| `MAJOR.MINOR.PATCH` | `0.4.0` | GA/stable | Only after all GA blocking gates in §4 are closed. |
+
+Rules:
+
+- The git tag is `v<version>` (`v0.4-beta`, `v0.4.0-rc.1`, `v0.4.0`); the
+  artifact filename uses `<version>` without the leading `v`
+  (`pgrust-0.4-beta-linux-x86_64.tar.gz`). The release workflow strips the
+  leading `v` and derives `version`, `tag`, and `prerelease` (a `-` in the
+  version marks a prerelease).
+- The server version string is compiled from
+  `PGRUST_VERSION` in
+  `crates/backend/utils/misc/guc_tables/src/consts.rs` (currently
+  `"0.4-beta"`). Bump that constant (and any tests/README claims that pin
+  it) in the release commit. Do not rely on the tag alone: `postgres
+  --version` and `select version()` report the compiled constant.
+- The build id beside the version comes from `PGRUST_BUILD_ID` at build
+  time, falling back to the short git HEAD in a checkout
+  (`main_main/build.rs`; max 40 chars of `[0-9A-Za-z._+-]`). Release builds
+  set `PGRUST_BUILD_ID` to the short commit (`git rev-parse --short=7 HEAD`)
+  in CI so the tarball and `select version()` identify the source commit.
+- Published versions are immutable. Never move, delete, or re-point a
+  published tag, re-upload a published asset under the same name, or reuse a
+  version for different content. Fixes ship as a new pre-release or patch
+  version.
+- `latest` channels: do not move Docker `latest` (or any website "latest"
+  pointer) for a prerelease/beta. `README.md` notes `malisper/pgrust:latest`
+  still points at v0.3; moving it is a separate, deliberate GA action.
+- Dates in `CHANGELOG.md` are filled in only when a release is published;
+  the v0.4-beta entry is marked TBD because this checkout records no release
+  date.
+
+## 3. Branching and tagging
+
+- Development happens on `main` (`README.md`, "Developing in the open").
+  Release tags are cut from `main` (or from an optional `release/vX.Y`
+  stabilization branch created at freeze).
+- For a stabilization period, create `release/vX.Y` from `main`; land only
+  release fixes there (cherry-picked from `main` where possible). Do not
+  rewrite shared history.
+- Hotfixes: fix on `main` first, then cherry-pick to the active release branch
+  if one exists, and tag a new patch/pre-release version. `SECURITY.md`
+  (W4) states there is no LTS branch and no backport window yet; fixes target
+  the current beta/`main` on a best-effort basis.
+- Tagging procedure (operator runs this; see
+  [`RELEASE_CHECKLIST.md`](../../RELEASE_CHECKLIST.md)):
+  1. Ensure the release commit is on `main`/release branch, CI is green,
+     and the working tree is clean.
+  2. Update `PGRUST_VERSION`, `CHANGELOG.md` (move `Unreleased` entries to
+     the new version, fill notes/TBD only when known), and README claims if
+     needed.
+  3. Create an annotated tag (`git tag -a v<version> -m "pgrust <version>"`);
+     use a signed tag (`git tag -s ...`) once release signing keys/custody
+     are established (TODO; see `docs/release/supply-chain.md`).
+  4. Push the tag (`git push origin v<version>`). Pushing a `v*` tag triggers
+     `.github/workflows/release.yml`. Alternatively, run the workflow via
+     `workflow_dispatch` **from the tag ref** (select the tag in "Use
+     workflow from"); preflight rejects a branch ref or a tag that does not
+     point at HEAD.
+  5. The workflow creates a **draft** GitHub Release. Review and publish it
+     manually only after the checklist and post-build checks pass.
+- Tag protection: configure repository tag rulesets so `v*` tags cannot be
+  moved/deleted by accident (TODO: repository settings, not in this
+  checkout). GitHub Actions secrets should be scoped to a protected
+  `release` environment with required reviewers (TODO).
+
+## 4. Pre-release gates
+
+A release candidate must have evidence on the exact commit being tagged.
+"Green" means the command ran and passed; known gaps are not green evidence
+and must be listed in the release notes/checklist as waivers for a beta.
+
+| Gate | Workflow / command | What it covers today | v0.4-beta / prerelease | GA / stable |
+| --- | --- | --- | --- | --- |
+| PR CI | `.github/workflows/ci.yml` | Ubuntu 24.04: `xtask` workspace-deps + test-registry hygiene, `check-fast`, `lint-fast`, `check-dev`, 8-crate core lib test subset | Required green on the tagged commit | Required green |
+| Nightly verification (W1) | `.github/workflows/nightly.yml`, `scripts/ci/verify-all.sh` | static gates (`proofs-manifest`, gap inventory), workspace hygiene/tests, offline crash-simulator, offline fuzzgen + `sitediff smoke --dry-run`, one Kani proof smoke | Required green or explicit documented waiver for known gaps | Required green with no unresolved gap waivers |
+| Proofs (W1) | `proofs/lint-suite-rows.py`, `proofs/run-suite.sh` tiers, Kani 0.67.0 | Manifest lint passes; one per-commit harness runs nightly; full `per-commit` (~4.36 h known) and `release-gate` (~19.7 h known with `per-commit`) are **not wired**; `check-ledger-completeness.py` currently **fails** (211 duplicate oids, 44 unexplained at baseline `dde30f9049`) | Waiver required; record proof ledger status and the single smoke result in release notes | **Blocking**: fix ledger, wire `release-gate` tier on a dedicated serial runner, record results |
+| Crash simulator (W1) | `scripts/ci/verify-all.sh --lane crash-simulator` | Offline standalone workspace tests + `simharness validate-profile profiles/default.json` | Required green (offline) | **Blocking**: live-server/fault drills against a built DUT |
+| Fuzzgen (W1) | `scripts/ci/verify-all.sh --lane fuzzgen` | `cargo test -p fuzzgen --locked` + offline `sitediff smoke --dry-run` | Required green (offline) | **Blocking**: live differential/cell runs (missing `sitediff-cell.sh`, `covloop.sh`) |
+| Regression/isolation (W1) | `scripts/ci/verify-all.sh --lane isolation-overlay` | Data-only overlay (444 specs, 407 expected, schedule.extra); no runner; exits 78 (GAP) | Waiver required; not verified | **Blocking**: real executable driver + DUT + expected-output pass |
+| Workspace tests / sanitizers (W1) | `ci.yml` tests, nightly `workspace-tests` | 8-crate core lib subset; full 943-member suite and sanitizer wrappers are **not wired** | Core subset required green; note gap | **Blocking**: broader test shards + sanitizer lane |
+| Supply-chain audit (W4/W12) | `release.yml` `supply-chain` job: `cargo deny check advisories bans licenses sources` using `deny.toml` (cargo-deny 0.22.3) | Runs on release tags; `cargo-audit`, SBOM, provenance are TODO; deny.toml needs an online advisory/cache run (see `docs/release/supply-chain.md`) | Required green; `cargo-audit`/SBOM/provenance waiver recorded | **Blocking**: pinned `cargo-audit`, SBOM, signed provenance/attestations |
+| Packaging + smoke | `scripts/release/build_release.sh`, release workflow smoke step | Staging, tarball layout, SHA256SUMS, BUILD_INFO.json, `--version` checks | Required green | Required green **plus** full unpacked `initdb` + server start + `psql SELECT version()` on each target; glibc floor verified |
+| macOS signing/notarization | release workflow gated TODO step | Currently ad-hoc signed only | Waiver (README Gatekeeper note); warning emitted | **Blocking**: Developer ID + hardened runtime + notarization verified |
+| Docker image | manual `scripts/build-image.sh` (no publish automation yet) | Root `Dockerfile` builds fork image | Build/verify manually; record digest in notes | **Blocking**: automated multi-arch build/publish, digest recording, SBOM/provenance, AGPL source/labels |
+| Release checklist | [`RELEASE_CHECKLIST.md`](../../RELEASE_CHECKLIST.md) | Manual operator review of draft release, notes, checksums, artifacts | Required | Required |
+
+Notes:
+
+- Known W1 gaps are tracked in
+  [`docs/production/verification-gaps.md`](../production/verification-gaps.md).
+  The nightly workflow deliberately emits warnings for them; do not copy
+  "workflow succeeded" into release notes as proof that those assets passed.
+- The release workflow preflight runs the fast offline proofs manifest lint
+  and script syntax checks; it does **not** rerun the entire nightly or the
+  full proof tiers. Operators must attach/link the CI/nightly run URLs for
+  the tagged commit in the release checklist.
+- Supply-chain tooling/network: `cargo deny` needs the RustSec advisory
+  database (network access in CI) and a resolved dependency graph; the
+  repository baseline has not run an online audit yet (see
+  `docs/release/supply-chain.md`). A failure is a release blocker unless
+  triaged and documented.
+
+## 5. Artifact matrix
+
+Baseline workflow matrix (`.github/workflows/release.yml`):
+
+| Artifact platform | Rust target triple | Runner (scaffold) | Tarball name | Runtime claim / notes |
+| --- | --- | --- | --- | --- |
+| Linux x86_64 | `x86_64-unknown-linux-gnu` | `ubuntu-24.04` | `pgrust-<version>-linux-x86_64.tar.gz` | README claims glibc 2.34+; see §1 blocker #6 (Ubuntu 24.04 build yields newer GLIBC symbols). |
+| Linux aarch64 | `aarch64-unknown-linux-gnu` | `ubuntu-24.04-arm` | `pgrust-<version>-linux-aarch64.tar.gz` | Same glibc-floor caveat; requires arm64 runner (public-repo hosted label or self-hosted). |
+| macOS arm64 | `aarch64-apple-darwin` | `macos-14` | `pgrust-<version>-macos-arm64.tar.gz` | README claims macOS 11+; currently ad-hoc signed, not notarized. |
+
+Each tarball contains:
+
+```
+pgrust-<version>-<platform>/
+  README.md
+  LICENSE
+  NOTICE
+  ACKNOWLEDGEMENTS.md
+  CHANGELOG.md
+  BUILD_INFO.json
+  SHA256SUMS
+  bin/postgres
+  bin/initdb
+  bin/psql
+  bin/share/...        # postgres.bki, timezone/, extension/, tsearch_data/, ...
+```
+
+Binary contract: `postgres` (crate `main_main`, bin `postgres`), `initdb`
+(crate/bin `initdb`), `psql` (crate/bin `psql`, the Rust client port). Other
+bin crates in the workspace (`pg_walsummary`, `pg_combinebackup`, `waldesc`,
+`pagemask`) are **not** part of the published tarball contract today; the
+tarball does not include `pg_dump`, `pg_restore`, `pg_basebackup`, `pg_ctl`,
+or other native PostgreSQL server/backup tools (use official PostgreSQL 18
+client tools or the Docker image where the runbooks say so).
+
+Additional artifacts described in `README.md` for `v0.4-beta` but **not**
+produced by the scaffold workflow:
+
+- `linux-x86_64-znver3` and `linux-aarch64-neoverse-v2`: CPU-tuned builds
+  (AMD Zen 3+ / Neoverse-V2); require target-cpu flags and profile-guided
+  optimization. The PGO training corpus lives in `benchmarks/pgo/` and logs a
+  `PGO-CORPUS sha256=...`; the release builder/PGO scripts referenced there
+  are absent in this checkout. **TODO**: restore/document the PGO builder,
+  pin the profile/corpus hashes, and add matrix entries (or stop claiming
+  these artifacts until reproducible).
+- `macos-x86_64` (Intel) and `macos-universal` (both architectures via lipo):
+  need an x86_64 macOS runner/build plus universal packaging and the same
+  signing/notarization work. **TODO**.
+- Website downloads (`https://pgrust.com/downloads/v<version>/`):
+  `MANIFEST.txt` plus per-tarball `.sha256` files. The GitHub Release draft
+  carries aggregate `SHA256SUMS` and `MANIFEST.txt`; uploading to the website
+  is a manual follow-up until automated.
+
+Docker image:
+
+- Published image name per README: `malisper/pgrust`; tags
+  `v<version>` (multi-arch amd64+arm64), `v<version>-amd64`,
+  `v<version>-arm64`. Root `Dockerfile` builds a fork image from source
+  using `postgres@sha256:f1ea...` as the runtime base and removes stock
+  server-side binaries while keeping PostgreSQL 18 client tools (`psql`,
+  `pg_dump`, `pg_restore`, `pg_isready`, ...) and pgrust's `postgres`/
+  `initdb` plus entrypoint.
+- Baseline image build: `scripts/build-image.sh` with
+  `PGRUST_CARGO_PROFILE=dist` (default), `PGRUST_BUILD_ID` short commit,
+  `PGRUST_SOURCE_URL`; see README "Building a fork image".
+- **TODO**: pin `RUST_IMAGE` (`rust:1.96.0-bookworm`) by digest, add a
+  release workflow job (gated on `DOCKERHUB_USERNAME`/`DOCKERHUB_TOKEN` and
+  multi-arch buildx) that builds/pushes and records the resulting digest(s).
+  Also include license/NOTICE/source metadata in the image (AGPL; see
+  `docs/release/supply-chain.md`).
+
+## 6. Packaging and checksums
+
+The packaging script does not build binaries and never uses the network.
+Build first (heavy; fat-LTO `dist` profile over a ~943-member workspace; do
+not run in light validation):
+
+```bash
+cargo build --profile dist --locked --target <triple> \
+  -p main_main -p initdb -p psql --features main_main/full
+```
+
+Prerequisites: pinned Rust 1.96.0 (`rust-toolchain.toml`), RE2
+(`libre2-dev` on Debian/Ubuntu; `brew install re2` on macOS), `pkg-config`,
+C toolchain and perl for vendored OpenSSL (`main_main/full` activates
+`vendored-openssl`; `.cargo/config.toml` wires
+`scripts/openssl-src-perl.sh`). The build stages the share tree at
+`target/<triple>/dist/share/`.
+
+Package:
+
+```bash
+scripts/release/build_release.sh \
+  --version <version> \
+  --commit <full-git-sha> \
+  --target <triple> \
+  --platform <platform-label> \
+  --bin-dir target/<triple>/dist \
+  --share-dir target/<triple>/dist/share \
+  --out-dir target/release-artifacts \
+  --profile dist --features main_main/full \
+  --source-date-epoch <git-commit-epoch> \
+  --rustc "$(rustc --version)" --cargo "$(cargo --version)"
+```
+
+Script behavior:
+
+- Refuses a dirty git worktree (tracked or untracked changes), a non-git
+  tree, or a `--commit` that does not match HEAD unless `--allow-dirty` is
+  passed; records `dirty` in `BUILD_INFO.json` (`true`, `false`, or `null`
+  for non-git). Real releases must be clean (`dirty: false`).
+- Requires executable `postgres`, `initdb`, `psql` (or `--bin NAME=PATH`
+  overrides) and a share tree containing `postgres.bki`, `timezone/`, and
+  `extension/`.
+- Copies `README.md`, `LICENSE`, `NOTICE` (required) plus
+  `ACKNOWLEDGEMENTS.md` and `CHANGELOG.md` when present; normalizes modes
+  (`0755` binaries/dirs, `0644` files), normalizes mtimes to
+  `SOURCE_DATE_EPOCH` (default: HEAD commit time), sorts the tar member list,
+  uses ustar with root/0 ownership, and compresses with `gzip -n` (no
+  timestamp/name in the gzip header). Re-running with the same inputs/epoch
+  produces the same tarball hash in practice; cross-platform byte-identical
+  builds are a goal, not a guarantee (see `docs/release/supply-chain.md`).
+- Writes inside the tarball:
+  - `BUILD_INFO.json` — schema version, name, version, tag, commit, target
+    triple, platform label, profile, features, dirty flag,
+    `source_date_epoch`/`source_date_utc`, rustc/cargo versions, binaries,
+    layout.
+  - `SHA256SUMS` — sorted SHA-256 of every payload file relative to the
+    tarball root (excluding `SHA256SUMS` itself).
+- Writes next to the tarball in `--out-dir`:
+  - `pgrust-<version>-<platform>.tar.gz`
+  - `pgrust-<version>-<platform>.tar.gz.sha256` (standard
+    `<64-hex>  <basename>` sidecar; works with `sha256sum -c` and
+    `shasum -a 256 -c`)
+  - `pgrust-<version>-<platform>.BUILD_INFO.json`
+  - `SHA256SUMS` — aggregate tarball checksums, updated/sorted per run.
+- The release workflow's release job downloads all platform artifacts,
+  regenerates aggregate `SHA256SUMS`, and generates `MANIFEST.txt` from the
+  `BUILD_INFO.json` files before attaching them to the draft release.
+
+Verification commands (Linux / macOS):
+
+```bash
+# From the directory containing the downloaded tarball and .sha256 sidecar:
+sha256sum -c pgrust-<version>-<platform>.tar.gz.sha256
+# macOS: shasum -a 256 -c pgrust-<version>-<platform>.tar.gz.sha256
+
+tar -xzf pgrust-<version>-<platform>.tar.gz
+cd pgrust-<version>-<platform>
+sha256sum -c SHA256SUMS        # or: shasum -a 256 -c SHA256SUMS
+bin/postgres --version
+bin/initdb --version
+bin/psql --version
+cat BUILD_INFO.json
+```
+
+Checksums protect against accidental corruption and mirror tampering, not a
+compromised release channel. Authenticity requires signed checksums/tags or
+provenance attestations (TODO; see `docs/release/supply-chain.md`). Never
+publish a release whose `.sha256` does not match the uploaded tarball.
+
+## 7. Signing and notarization
+
+### macOS
+
+Current state (`README.md`, "A note on Gatekeeper"): macOS binaries are
+signed **ad hoc**, not notarized. Downloads via `curl` do not get the
+quarantine flag so Gatekeeper stays out of the way; browser downloads are
+refused until the user clears quarantine or approves each binary. Do not
+describe current artifacts as "signed and notarized".
+
+Planned release flow (TODO; secrets-gated in `.github/workflows/release.yml`):
+
+1. **Sign** each Mach-O binary (`bin/postgres`, `bin/initdb`, `bin/psql`)
+   with a Developer ID Application certificate:
+   `codesign --force --timestamp --options runtime --sign "$MACOS_SIGN_IDENTITY" <binary>`,
+   then verify with `codesign --verify --strict --verbose=2 <binary>` and
+   check hardened runtime. Signing must happen **before** packaging and
+   checksum generation so the tarball hashes cover the signed binaries.
+2. **Notarize** using `xcrun notarytool submit --wait` with an App Store
+   Connect API key (`APPLE_NOTARY_KEY_ID`, `APPLE_NOTARY_ISSUER_ID`,
+   `APPLE_NOTARY_KEY_P8_BASE64`), submitting a zip/pkg/dmg of the signed
+   artifacts. Tarballs and standalone Mach-O binaries cannot be stapled;
+   decide whether to ship a notarized `.pkg`/`.dmg` alongside the tarball or
+   document the online Gatekeeper check. Staple the chosen distributable
+   where supported and verify with `spctl -a -vv`.
+3. **Cleanup** the temporary keychain and notary key files in an
+   `always()` step; never print secret material.
+
+Required GitHub Actions secrets (names are placeholders until configured in
+the repository/organization `release` environment; do not create fake
+values): `MACOS_SIGN_CERT_P12_BASE64`, `MACOS_SIGN_CERT_PASSWORD`,
+`MACOS_SIGN_IDENTITY`, `APPLE_NOTARY_KEY_ID`, `APPLE_NOTARY_ISSUER_ID`,
+`APPLE_NOTARY_KEY_P8_BASE64`. The scaffold step checks presence via env,
+emits a warning and proceeds ad-hoc signed for prereleases, and fails closed
+for non-prerelease tags. If secrets are present, the scaffold still refuses
+until the real signing/notarization implementation replaces the TODO block.
+
+Key custody and rotation: see `docs/release/supply-chain.md` §"Signing keys
+and custody".
+
+### Linux and tags
+
+- Tag signing: use GPG/SSH-signed annotated tags (`git tag -s`) once release
+  signing keys are established; currently unsigned annotated tags are the
+  baseline. Publish the public key/fingerprint in the repository/security
+  docs.
+- Artifact signing/attestations: prefer Sigstore keyless (GitHub OIDC
+  `id-token: write`, `attestations: write`) for checksums/artifacts, or a
+  detached GPG/minisign signature over `SHA256SUMS`; no signing is wired in
+  the scaffold yet (TODO/blocking for GA). Verification commands must be
+  documented next to the signatures.
+
+## 8. Docker image digest publishing
+
+Current state: README documents published `malisper/pgrust` tags
+(`v0.4-beta`, `v0.4-beta-amd64`, `v0.4-beta-arm64`); the repository has the
+root `Dockerfile` and `scripts/build-image.sh` for building a fork image,
+but no automated publish workflow or digest recording.
+
+Release procedure (TODO to automate; manual until then):
+
+1. Ensure the release commit is clean and tagged. Build the image from that
+   exact checkout with `PGRUST_CARGO_PROFILE=dist`, `PGRUST_BUILD_ID` =
+   short commit, and `PGRUST_SOURCE_URL` set; pin `POSTGRES_BASE` to the
+   `postgres@sha256:...` digest in `Dockerfile`/`scripts/build-image.sh`
+   (already pinned) and **TODO** pin `RUST_IMAGE` by digest.
+2. Build multi-arch (`linux/amd64`, `linux/arm64`) with `docker buildx`
+   (QEMU or native arm runners) and push by tag. Suggested tags:
+   `malisper/pgrust:v<version>` (manifest list),
+   `malisper/pgrust:v<version>-amd64`,
+   `malisper/pgrust:v<version>-arm64`. Never move `latest` for a prerelease;
+   GA promotion of `latest` is a separate decision.
+3. Record the immutable digest(s) from `docker buildx imagetools inspect
+   malisper/pgrust:v<version>` (or the push output) in the release notes,
+   `CHANGELOG.md`/release record, and `MANIFEST.txt`. Consumers should pin
+   production candidates by digest (`malisper/pgrust@sha256:...`); README
+   already recommends pinning base images by digest.
+4. Verify the image: `docker run --rm malisper/pgrust:v<version> postgres
+   --version`, check `initdb --version`, start a container with
+   `POSTGRES_PASSWORD`, connect with `psql`, and verify the entrypoint and
+   `PGDATA` volume behavior. Record results.
+5. **TODO / GA blocking:** add a release workflow job gated on
+   `DOCKERHUB_USERNAME`/`DOCKERHUB_TOKEN` (stored in the protected `release`
+   environment), attach container SBOM/provenance, and include
+   `LICENSE`/`NOTICE`/source offer labels per AGPL (see
+   `docs/release/supply-chain.md`).
+
+## 9. Release notes generation
+
+- Source of truth: [`CHANGELOG.md`](../../CHANGELOG.md) (Keep a Changelog
+  structure: Added, Changed, Deprecated, Removed, Fixed, Security, plus
+  upgrade notes/known gaps for this project). Move `Unreleased` entries into
+  the new version section at release time; never invent dates or versions.
+- The release workflow currently runs `gh release create ... --generate-notes`
+  to seed the **draft** with GitHub's commit/PR list. Before publishing,
+  replace/augment that with curated notes:
+  - summary from the CHANGELOG section for this version;
+  - upgrade/compatibility notes (e.g., v0.3 columnar tables require
+    dump/restore; supported server encodings; unsupported columnar
+    `ON CONFLICT`/`MERGE`);
+  - known gaps/waivers from `docs/production/verification-gaps.md` and the
+    checklist (verification gaps, signing/SBOM status, glibc floor, missing
+    tools);
+  - artifact list with SHA-256 checksums, `BUILD_INFO.json` commit/target,
+    and Docker image digest(s);
+  - security advisories/fixes per `SECURITY.md` (W4);
+  - verification instructions (checksum commands, smoke steps) and links to
+    CI/nightly runs for the tagged commit.
+- Do not publish auto-generated notes unedited: they omit known gaps and
+  upgrade caveats that beta users need.
+- Website/downloads `MANIFEST.txt` and release post links are updated as a
+  follow-up to publishing the GitHub Release; keep them consistent with the
+  attached `SHA256SUMS`/`BUILD_INFO.json`.
+
+## 10. Publish procedure (summary)
+
+1. Complete [`RELEASE_CHECKLIST.md`](../../RELEASE_CHECKLIST.md) and collect
+   CI/nightly/gate evidence URLs for the commit.
+2. Tag and push (or dispatch the workflow from the tag). Wait for preflight,
+   supply-chain, all platform builds, smoke tests, and the draft release.
+3. Review the draft release assets: one tarball per platform, `.sha256`
+   sidecar, `BUILD_INFO.json`, aggregate `SHA256SUMS`, `MANIFEST.txt`;
+   verify checksums locally; confirm `dirty: false` and the expected commit
+   in every `BUILD_INFO.json`.
+4. Perform the full unpacked smoke test per target (at minimum Linux
+   x86_64/aarch64 and macOS arm64 where available): `initdb`, start server
+   with README runtime settings (`ulimit -s 65520`, `RUST_MIN_STACK=33554432`,
+   `io_method=sync`, `max_stack_depth=60000`), connect with `psql`, check
+   `select version()` and `postgres --version`, and confirm `bin/share`
+   resolution.
+5. Edit the draft notes (see §9), confirm prerelease flag is set for
+   `-beta`/`-rc`, and publish.
+6. Build/verify the Docker image and record digests (§8) if the release
+   includes an image; update website downloads/manifest; announce.
+7. Post-release: verify downloads/checksums from the public URL, watch
+   issues/security reports, and ensure any follow-up fixes use a new version
+   (never mutate the published release).
+
+## 11. Rollback and yank policy
+
+- **Tags and published artifacts are immutable.** Do not delete or re-point a
+  published tag, and do not replace an asset under the same name. Any fix or
+  rebuild gets a new pre-release/patch version (for example
+  `v0.4.0-rc.2` or `v0.4.1`) so users can distinguish artifacts.
+- **Bad but not security-critical release** (packaging bug, regression,
+  wrong docs):
+  1. Stop promotion (do not move `latest`/website "latest"; if a release was
+     just published and is clearly unusable, mark the GitHub Release as a
+     pre-release or clearly annotate it as superseded — do not silently
+     rewrite its assets).
+  2. Publish a fixed version with notes explaining the affected version and
+     workaround.
+  3. Update `CHANGELOG.md` with a "Yanked"/"Superseded" note for the bad
+     version and keep the old artifacts available for reproducibility.
+- **Security issue or compromised artifact/key:**
+  1. Follow `SECURITY.md` (W4) coordinated-disclosure and severity
+     handling; rotate any exposed signing/registry/notary credentials
+     immediately; revoke compromised signatures/attestations.
+  2. Remove affected downloads from primary channels (GitHub Release assets
+     can be deleted only with explicit maintainer approval after preserving
+     hashes/evidence; website downloads withdrawn), publish an advisory with
+     affected versions, fixed version, and mitigations.
+  3. Rebuild from a clean, audited commit with new keys if necessary and
+     publish a new version; never reuse the compromised version/tag.
+- **Docker:** tags are mutable pointers, digests are immutable. To yank an
+  image, stop pointing tags at the bad digest, push a fixed digest under a
+  new version tag, and document the retracted digest in the advisory/release
+  notes. Keep `latest` on the last known-good digest (currently v0.3 per
+  README) until a GA promotion.
+- **User rollback guidance:** keep the previous unpacked tree (e.g.
+  `/opt/pgrust` copy) and a verified backup; stop the server gracefully,
+  restore the previous binary tree, and if an on-disk format changed restore
+  the matching backup (see `docs/runbooks/operations.md` and
+  `docs/runbooks/backup-restore-pitr.md`). v0.3 columnar data requires the
+  documented dump/restore; do not downgrade in place without format guidance
+  (W7 owns the format/upgrade policy).
+
+## 12. Open items and ownership
+
+| Item | Owner | Status |
+| --- | --- | --- |
+| Fix proof ledger; wire full release-gate proofs; regression/isolation runner; live crash-sim/fuzz; sanitizer lane | W1 | Open; beta waivers recorded, GA blocking |
+| Security policy, threat model, hardening baseline, `deny.toml` | W4 | On `main`; merge prerequisite for release workflow supply-chain job |
+| macOS Developer ID signing + notarization automation + Apple secrets | W12/release-eng | TODO, blocking for GA (and for removing README Gatekeeper caveat) |
+| SBOM (CycloneDX via pinned cargo-cyclonedx/syft) + attachment | W12/release-eng | TODO, blocking for GA |
+| SLSA-style provenance / Sigstore attestations | W12/release-eng | TODO, blocking for GA |
+| Pinned `cargo-audit` gate and online baseline audit | W12/W4 | TODO |
+| Docker multi-arch build/publish workflow, digest recording, container SBOM/provenance | W12/release-eng | TODO |
+| PGO/tuned/universal/x86_64-macOS artifacts and missing PGO builder scripts | W11/W12 | Gap vs README v0.4-beta claims |
+| Resolve glibc 2.34 vs GLIBC_2.38 discrepancy; pin build container/toolchain digests | W12/release-eng | Open; verify with `objdump -T` |
+| Full unpacked initdb/start/psql smoke in release workflow | W12/release-eng | TODO; manual checklist step now |
+| Repository tag protection, protected `release` environment, action SHA pinning | Maintainers | TODO |
