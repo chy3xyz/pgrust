@@ -577,11 +577,11 @@ fn file_info_from_stat(st: &libc::stat) -> FileInfo {
     let (mtime_sec, mtime_nsec) = (st.st_mtim.tv_sec as i64, st.st_mtim.tv_nsec as i64);
     FileInfo {
         size: st.st_size,
-        mode: st.st_mode,
+        mode: st.st_mode as u32,
         nlink: st.st_nlink.into(),
         mtime_sec,
         mtime_nsec,
-        dev: st.st_dev,
+        dev: st.st_dev as u64,
         ino: st.st_ino,
         uid: st.st_uid,
         gid: st.st_gid,

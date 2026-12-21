@@ -609,7 +609,7 @@ fn serialize_indented(
         } else if !parsed.content_nodes.is_null() {
             // Non-singly-rooted XML: fake content-root container, newline
             // text node between non-text children (xml.c:757-816).
-            let root = (x.xmlNewNode)(core::ptr::null_mut(), c"content-root".as_ptr());
+            let root = (x.xmlNewNode)(core::ptr::null_mut(), b"content-root\0".as_ptr());
             if root.is_null() || xml_err_occurred() {
                 (x.xmlSaveClose)(ctxt);
                 (x.xmlBufferFree)(buf);
@@ -621,7 +621,7 @@ fn serialize_indented(
             }
             (x.xmlAddChildList)(root, parsed.content_nodes);
 
-            let newline = (x.xmlNewDocText)(core::ptr::null_mut(), c"\n".as_ptr());
+            let newline = (x.xmlNewDocText)(core::ptr::null_mut(), b"\n\0".as_ptr());
             if newline.is_null() || xml_err_occurred() {
                 (x.xmlSaveClose)(ctxt);
                 (x.xmlBufferFree)(buf);
@@ -1263,7 +1263,7 @@ pub fn xml_parse_doc_ext(
                 return Err(oom("could not allocate XML document").into());
             }
             let hdr = doc as *mut xmlDocHdr;
-            (*hdr).encoding = (x.xmlStrdup)(c"UTF-8".as_ptr());
+            (*hdr).encoding = (x.xmlStrdup)(b"UTF-8\0".as_ptr());
             if (*hdr).encoding.is_null() || xml_err_occurred() {
                 (x.xmlFreeDoc)(doc);
                 return Err(oom("could not allocate XML document").into());
