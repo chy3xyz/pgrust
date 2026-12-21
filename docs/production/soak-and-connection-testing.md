@@ -3,7 +3,9 @@
 Status: W8 deliverable (2026-12-22). Harness and methodology for measuring
 connection memory, admission behavior, and long-run RSS stability. This is a
 measurement asset, not a claim that the known risks are closed. It is not yet
-wired into CI (see [Gaps and unknowns](#gaps-and-unknowns)).
+wired into CI (see [Gaps and unknowns](#gaps-and-unknowns)). A live short-run
+harness validation on macOS arm64 (dev build) is recorded in
+[`soak-live-results.md`](soak-live-results.md); it is not a 24–72h soak.
 
 ## Why this exists
 
@@ -76,7 +78,8 @@ scripts/soak/connection_soak.sh --idle-conns 100 --hold-seconds 300 \
 scripts/soak/connection_soak.sh --host 10.0.0.10 --port 5432 \
   --user soak --db postgres \
   --idle-conns 5000 --hold-seconds 24h --sample-interval 30 \
-  --server-pid "$(pgrep -x postgres)" --data-dir /var/lib/pgrust/data \
+  --pgrep-pattern 'postgres -D /var/lib/pgrust/data' \
+  --data-dir /var/lib/pgrust/data \
   --server-log /var/log/pgrust/postgres.log \
   --output-dir /var/tmp/soak-5k-idle
 
@@ -111,8 +114,13 @@ failure).
   falls back to `psql` `\watch` workers if `pgbench` is absent (best effort;
   `pgbench` is recommended).
 - Discovers the server PID via `--server-pid`, or `--pgrep-pattern` (all
-  matching PIDs summed; use this for C PostgreSQL postmaster + backends), or
-  default `pgrep -x postgres`. Filters out its own shell/client processes.
+  matching PIDs summed; use this for C PostgreSQL postmaster + backends, and
+  for pgrust's crash-supervisor parent + server child), or default
+  `pgrep -x postgres`. `--server-pid` samples exactly one PID: with pgrust's
+  crash supervisor the parent stays resident while the server child holds
+  the backends, so sampling only one misses the other's RSS/threads. On
+  Linux sum PSS for shared pages; on macOS RSS-only sums double-count shared
+  pages. Filters out its own shell/client processes.
 - Probes the server read-only (`SELECT 1`, `SELECT version()`, selected
   `pg_settings`) and refuses to run if target + 1 sampler connection exceeds
   `max_connections`, unless `--allow-over-max-connections` is passed. It
@@ -123,7 +131,9 @@ failure).
 - Writes `run-meta.json`, `samples.csv`, `logs/`, and `scripts/` under
   `--output-dir` (refuses to reuse a non-empty output directory).
 - Samples `baseline` before load, `ramp`/`hold` during load, and `post` after
-  stopping its own workload children.
+  stopping its own workload children. At normal completion it waits up to 3
+  seconds for client children to exit naturally so pgbench flushes summary
+  and error logs before TERM/KILL; signal traps skip the grace period.
 - Runs `soak_report.py` to write `summary.json` and exits with the analyzer's
   pass/fail code.
 
@@ -237,11 +247,15 @@ unrelated clients contaminate connection counts and memory readings.
    100 → 1k → 5k) with a short settle at each step.
 3. **Hold**: keep clients open for `--hold-seconds`. For idle profiles the
    pgbench script is `SELECT 1;` followed by `\sleep 5`, so connections are
-   open and idle most of the time. Passivation happens after
-   `idle_passivate_timeout` (default 60s; see GUC table); record both the
-   warmed phase and the passivated floor (use a sample interval ≤30s and
-   note the passivation time). Warmed memory is what a burst of new sessions
-   pays before passivation; passivated memory is the long-idle steady state.
+   idle in `pg_stat_activity` most of the time but still execute a read every
+   ~5s. That periodic query resets pgrust's one-shot idle passivation timer,
+   so with the default `idle_passivate_timeout=60s` standard idle rows
+   measure the **warmed** floor, not the passivated floor. To observe
+   passivation, use a server configured with `idle_passivate_timeout` below
+   the inter-query interval (e.g. 3s) or a separate quiet-client lab harness
+   that holds sessions without periodic queries, and record which mode was
+   used. Warmed memory is what a burst of new sessions pays before
+   passivation; passivated memory is the long-idle steady state.
 4. **Post**: stop only the driver's own children, wait briefly, and sample
    again. `end` in the summary is the last RSS sample (post-load); the
    difference from baseline shows retained memory after clients disconnect.
@@ -278,7 +292,7 @@ unrelated clients contaminate connection counts and memory readings.
 
 | Profile | Driver settings | Query/behavior | Notes |
 |---|---|---|---|
-| Idle floor | `--idle-conns N --active-conns 0` | pgbench custom script `SELECT 1; \sleep 5` | Idle connections stay open; sample after passivation for idle floor. Requires pgbench. |
+| Idle floor | `--idle-conns N --active-conns 0` | pgbench custom script `SELECT 1; \sleep 5` | Idle connections stay open and mostly idle; default 60s passivation is not reached because the ~5s SELECT resets the timer, so this measures the warmed floor. For passivated floor use a shorter `idle_passivate_timeout` or a quiet-client lab harness. Requires pgbench. |
 | Warmed idle | same, short hold (< `idle_passivate_timeout`) or sample during ramp/hold before 60s | same | Captures warmed per-connection memory (cache estate); compare with passivated. |
 | Active read | `--active-conns N --active-query 'SELECT ...'` | pgbench `-f active.sql` (`SELECT 1;` default); read-only | Use a representative read query (e.g. catalog count or analytical SELECT on a prepared read-only fixture). No DDL/DML. |
 | Mixed | `--idle-conns N --active-conns M` | idle + active clients | D4 gate: 2k/5k idle + 64 active; tps@64-active flat within 5% from 0 to 5k idle (`connection-scaling.md:372-376`). |
@@ -364,7 +378,8 @@ Minimum per run (summary JSON + CSV already capture most):
   not in `pg_stat_activity` until they get a PGPROC.
 - **Connections/threads**: achieved `conns_total`/`conns_idle`/`conns_active`
   from `pg_stat_activity`; server `threads` from proc sampling; process count
-  (pgrust expects 1 process; C PostgreSQL sums postmaster + backends).
+  (pgrust normally shows 2 with the crash supervisor parent + server child;
+  C PostgreSQL sums postmaster + backends).
 - **Disk**: filesystem used/available/percent for data dir and `du -sk` of
   data dir; a read-only soak should show no meaningful data-dir growth
   (WAL/checkpoint/temp effects should be explained).
@@ -597,14 +612,17 @@ client placement. Pin the comparison:
 3. **`io_method`**: pin explicitly on both sides (e.g. `io_method=sync`) or
    record the divergence: pgrust defaults to `sync`, C 18 defaults to
    `worker` (`carve-ratifications.md:166-195`; `tables.rs:2470-2473`).
-4. **Process model**: pgrust backends are threads in one process
-   (`carve-ratifications.md:130-164`); C PostgreSQL is postmaster + per-backend
+4. **Process model**: pgrust backends are threads in the server child process
+   (`carve-ratifications.md:130-164`) plus a small crash-supervisor parent
+   that forks the server child; C PostgreSQL is postmaster + per-backend
    processes. With `--server-pid` on C you measure only the postmaster, not
-   the backends. Use `--pgrep-pattern` to match all server processes (verify
+   the backends; on pgrust you measure only one of supervisor/child. Use
+   `--pgrep-pattern` to match all server processes (verify
    `server_processes` > 1 in CSV), and prefer **PSS** on Linux: summing RSS
    across C processes double-counts shared buffers; PSS apportions shared
-   pages. pgrust's single process RSS is its whole footprint (PSS ~ RSS unless
-   shared mappings). Record `server_processes` and whether PSS was available.
+   pages. pgrust has no per-backend processes, but supervisor + child share
+   pages too; on macOS RSS-only sums double-count them. Record
+   `server_processes` and whether PSS was available.
 5. **GUC parity**: C 18 has no `max_active_queries`, `connection_queue_size`,
    `idle_passivate_timeout`, `shared_catalog_cache`, `catcache_size_limit`,
    `relcache_size_limit`, or `pgrust.*` memory GUCs. `pgrust: admission stats`
@@ -676,9 +694,17 @@ client placement. Pin the comparison:
   needs a separate setup/run.
 - **Sampling limitations**: linear slope is sensitive to phase changes
   (passivation, cache warm-up, compaction); inspect the CSV/plots and use
-  phase-separated analysis. RSS includes allocator-retained pages and OS page
-  cache for the process; PSS only exists on Linux. `mb_per_conn` uses the
-  configured target connection count; verify achieved connections in CSV.
+  phase-separated analysis. With one ramp step (`--ramp-steps 1`), the first
+  `hold` sample is taken immediately after spawning clients and can be
+  partially loaded, so the full-hold slope includes the connection/load step;
+  short holds exaggerate this (long holds amortize it, or analyze loaded
+  steady-state samples separately). RSS includes allocator-retained pages and
+  OS page cache for the process; PSS only exists on Linux. `mb_per_conn` uses
+  the configured target connection count; verify achieved connections in CSV.
+- **Passivation not covered by default idle rows**: the generated idle
+  script queries every ~5s, resetting `idle_passivate_timeout` (default 60s);
+  use a shorter timeout or quiet-client lab harness as described in
+  [Phases, warm-up, and passivation](#phases-warm-up-and-passivation).
 - **C comparison caveats**: process-sum RSS double-counts shared memory;
   `io_method` defaults differ; pgrust-only admission/memory GUCs have no C
   equivalents; C lacks pgrust's D1/D6 features. Document all differences with
