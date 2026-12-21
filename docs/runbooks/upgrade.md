@@ -1,0 +1,654 @@
+# pgrust Upgrade and Rollback Runbook
+
+Status: operational runbook for pgrust `v0.4-beta` and PostgreSQL 18.6.
+Covers same-format in-place binary replacement and logical dump/restore
+upgrades using the tools in `scripts/ops/` and official PostgreSQL 18 client
+tools. Format policy and verified constants live in
+`docs/architecture/format-and-upgrade-policy.md`.
+
+**Production posture:** pgrust v0.4-beta is not recommended as a production
+primary. In the current wedge, native PostgreSQL 18 is the source of truth and
+pgrust is a read-only analytical replica/query engine. Keep native PG18
+backups/PITR procedures in place. Do not treat a pgrust cluster as the only
+copy of data you cannot afford to lose (`docs/runbooks/backup-restore-pitr.md`).
+
+Related documents:
+
+- `docs/architecture/format-and-upgrade-policy.md` — format versions, upgrade
+  path matrix, downgrade stance, open questions.
+- `docs/runbooks/backup-restore-pitr.md` — logical backup, restore drill, PITR,
+  rollback decision tree and drill log template.
+- `docs/runbooks/operations.md` — runtime baseline, systemd/supervisor,
+  shutdown, health checks, crash artifacts.
+- `README.md` — release artifacts, v0.3 columnar dump/restore notice, required
+  process stack/env settings.
+
+## 1. Prerequisites and hard rules
+
+1. **Never run a pgrust server as root.** Run scripts as the `postgres` service
+   user (or the owner of the data directory). Data directory mode is `0700`.
+2. **No native `pg_upgrade`.** pgrust release tarballs carry `postgres`,
+   `initdb`, `psql`, and the `share/` tree; they do not ship `pg_upgrade`,
+   `pg_dump`, `pg_restore`, `pg_basebackup`, `pg_ctl`, `pg_checksums`, or
+   `pg_controldata`. Point `--pg-bin` / `PG_BIN` at official PostgreSQL 18
+   client tools (or the repository Docker image that retains them; verify the
+   image contents).
+3. **Do not use native `pg_upgrade` against pgrust.** Binary-upgrade
+   scaffolding exists in the server, but no pgrust `pg_upgrade` or validated
+   drill exists. Use in-place binary swap only when the format tuple is
+   unchanged, otherwise logical dump/restore.
+4. **Know the format boundary.** In-place binary replacement is allowed only
+   for a patch or minor release that changes no format identifier
+   (`PG_VERSION` major, `PG_CONTROL_VERSION`, `CATALOG_VERSION_NO`,
+   `XLOG_PAGE_MAGIC`, `PG_DATA_CHECKSUM_VERSION`, `RM_PGRC_ID` WAL records,
+   `pgrcolumnar` `FORMAT_VERSION` and auxiliary versions). Any format change —
+   including `v0.3` → `v0.4` columnar — requires a new data directory and
+   logical dump/restore. See the policy document for the matrix.
+5. **UTF8 only in v0.4.** pgrust refuses non-UTF8 databases at create/connect
+   time. Target databases in `logical_upgrade.sh` are created UTF8 from
+   `template0`; validate transcoding for native PG18 non-UTF8 sources.
+6. **Checksums on by default.** pgrust `initdb` enables data page checksums by
+   default (`data_checksum_version = 1`), and `logical_upgrade.sh` initializes
+   the target with `--data-checksums`. No `pg_checksums` tool is shipped, so
+   checksums cannot be toggled or verified offline.
+7. **Runtime baseline for the new server:** `RUST_MIN_STACK=33554432`,
+   `ulimit -s 65520` (systemd `LimitSTACK=65520K`), `io_method=sync`,
+   `max_stack_depth=60000`, share tree beside the binary or
+   `PGRUST_PGSHAREDIR`, and `share/` retained with the release.
+   `logical_upgrade.sh` enforces stack/limit prerequisites and starts its
+   temporary target with these settings.
+8. **Never overwrite or delete the old data directory or the only backup.**
+   Preserve the old data directory, old binary/share tree, WAL/archives, logs,
+   dumps, and checksums through the agreed rollback window.
+9. **A backup is not evidence until restored and verified.** Rehearse the
+   upgrade and a restore on a disposable copy before the production window.
+
+### 1.1 Tooling roles
+
+| Tool | Role |
+|---|---|
+| `scripts/ops/preflight_upgrade.sh` | Read-only checks of binaries, data directory/control metadata, extensions, columnar tables, disk, running service; PASS/WARN/FAIL; `--json`. Never mutates data. |
+| `scripts/ops/logical_upgrade.sh` | Dump source databases with official PG18 `pg_dump -Fc` + SHA-256, create new pgrust data dir with pgrust `initdb`, start on private socket/new port, restore with PG18 `pg_restore`, verify, stop temporary server. Never performs switchover or deletes old/new data dirs. |
+| `scripts/ops/backup_logical.sh` (W3) | Daily per-database logical backup with `.sha256`/`.meta`; used for pre-upgrade backups. |
+| `scripts/ops/restore_drill.sh` (W3) | Disposable PG18 restore drill proving a custom-format dump restores and verifies. |
+| `scripts/ops/pitr_drill.sh` (W3) | Native PG18 PITR drill; pgrust source path is gated/experimental and not production evidence. |
+| Official PG18 `pg_dump`, `pg_restore`, `psql`, `pg_dumpall` | Dump/restore/query/globals. pgrust tarballs do not ship `pg_dump`/`pg_restore`. |
+
+## 2. Maintenance window and downtime drivers
+
+Open a change ticket naming the operator, reviewer/approver, rollback decision
+owner, window (UTC), freeze start, rollback deadline, and communication
+contacts. Choose a window long enough to complete dump + restore + verification
++ application smoke and still leave time for rollback.
+
+There are no universal fixed timing numbers; measure them in a rehearsal on a
+copy of equivalent size. The main downtime drivers are:
+
+| Driver | Why it takes time / how to bound it |
+|---|---|
+| Write freeze / session drain | Long transactions, DDL migrations, cron/background workers must stop. Wait for open transactions; freeze writes before the final dump so post-dump changes cannot be lost at cutover. |
+| Logical dump | One official `pg_dump -Fc` per database, single process; reads all rows (including `pgrcolumnar` tables) over the wire. Bound by source size, table/column count, I/O, CPU for compression, and network path. Dumps of multiple databases are separate snapshots and not cross-database atomic. |
+| Restore | `pg_restore --exit-on-error` re-creates schema, data, indexes, extensions; target `pgrcolumnar` tables ingest/compact; bounded by target disk speed, WAL/fsync, index builds, and single-process restore. Allocate ample free space on the target. |
+| Automatic verification | Row counts for every user table on source and target; deterministic MD5 checksums (`md5(string_agg(md5(t::text), ...))` sorts all rows) for every table by default. This can dominate large databases. Use `--checksum-row-limit N` or `--no-checksums` plus bounded `--verify-sql`/`--expect-*` assertions if the full checksum exceeds the window (row counts still run). |
+| Temporary new server start/stop | pgrust startup, catalog/columnar prewarm, graceful shutdown (`--stop-timeout`, default 90s). Watch logs for errors. |
+| Configuration/auth/globals | `logical_upgrade.sh` restores with `--no-owner --no-privileges --no-tablespaces` and temporary trust auth. Production `pg_hba.conf`, `postgresql.conf`, TLS files, roles/globals, tablespaces, and database-level settings are manual cutover work. |
+| Cutover and clients | Stop new/old appropriately, swap service config/data dir/port/DNS/connection strings/poolers, restart clients, warm caches, run smoke tests. |
+| Rollback window | Keep old data dir, old binary/share, dumps, and verification output until the application has run cleanly for the agreed observation period. |
+
+## 3. Pre-upgrade record and backup
+
+### 3.1 Record baseline
+
+As the service user (or with credentials), record in the change ticket:
+
+```sql
+SELECT version();
+SHOW server_version_num;
+SHOW data_checksums;
+SELECT extname, extversion FROM pg_extension ORDER BY 1;
+SELECT c.relnamespace::regnamespace AS schema, c.relname, am.amname
+FROM pg_class c JOIN pg_am am ON am.oid = c.relam
+WHERE c.relkind IN ('r','p') AND am.amname = 'pgrcolumnar'
+ORDER BY 1, 2;
+SELECT datname, pg_encoding_to_char(encoding) FROM pg_database ORDER BY 1;
+SELECT count(*) AS non_builtin_roles FROM pg_roles WHERE oid >= 16384;
+SELECT count(*) AS user_tablespaces FROM pg_tablespace WHERE oid >= 16384;
+SELECT count(*) AS replication_slots FROM pg_replication_slots;
+```
+
+Also record:
+
+- `postgres --version`, `postgres -V`, `initdb --version` (old binaries), binary
+  paths/checksums, share tree path and tree checksum;
+- `postgresql.conf`, `postgresql.auto.conf`, `pg_hba.conf`, `pg_ident.conf`,
+  external extension/config files (paths and digests);
+- service manager/supervisor configuration, port/listen/socket settings, jobs,
+  cron/pg_cron schedules, external consumers;
+- old/new binary paths (`--current-pgrust-bin`, `--new-pgrust-bin`) and
+  rollback artifact locations.
+
+### 3.2 Take and verify backups
+
+1. Quiesce writes where possible; schedule the final backup close to freeze.
+2. Dump every database with official PG18 client tools. For example per
+   database using W3 `backup_logical.sh`:
+
+   ```bash
+   export PG_BIN=/usr/lib/postgresql/18/bin
+   export PGHOST=db-primary.example.internal PGPORT=5432 PGUSER=pgrust_backup
+   export PGPASSFILE=/etc/pgrust-backup/pgpass   # mode 0600
+   scripts/ops/backup_logical.sh \
+     --pg-bin "$PG_BIN" --db appdb \
+     --output-dir /var/backups/pgrust/logical \
+     --compress gzip:6 --keep 14
+   ```
+
+   Or let `logical_upgrade.sh` create its own per-DB custom dumps in
+   `--dump-dir` (see Section 5). Either way, verify `.sha256` files and copy
+   the encrypted set offsite.
+3. Dump globals/roles separately (not included in per-database dumps):
+
+   ```bash
+   umask 077
+   "$PG_BIN/pg_dumpall" -w -h "$PGHOST" -p "$PGPORT" -U "$PGUSER" \
+     --globals-only -f "/var/backups/pgrust/globals_$(date -u +%Y%m%dT%H%M%SZ).sql"
+   ```
+
+   Protect/encrypt globals like dumps; never put passwords in argv or tickets.
+4. For rollback safety, take a **stopped** data-directory copy when practical:
+   stop the server gracefully (`SIGINT`/`SIGTERM` or service manager; pgrust has
+   no `pg_ctl`), copy the entire data directory plus configuration to a new
+   path, record checksums, and keep the old binary/share tree with it. Do not
+   rely on a live snapshot being crash-consistent.
+5. Verify the backup with a restore drill into a disposable PG18 target
+   (`scripts/ops/restore_drill.sh --dump FILE --require-checksum --table ...
+   --expect-rows ... --verify-sql ...`). Record measured restore RTO and any
+   failed assertions. For pgrust/columnar data, also rehearse the target
+   restore path (`logical_upgrade.sh --dry-run`, then a disposable full run).
+6. For `v0.3` → `v0.4` columnar data: v0.4 refuses `v0.3.x` columnar tables
+   (`0A000`) and README requires dumping them with the v0.3 tooling before
+   restoring into v0.4. Confirm the v0.3 dump tooling available to you (see
+   the open question in the format policy) and rehearse the full dump/restore
+   into a disposable v0.4 cluster, verifying every columnar table.
+
+## 4. Preflight gate
+
+Run the read-only preflight tool before any upgrade/rehearsal. It never mutates
+the data directory or database. Example:
+
+```bash
+export PG_BIN=/usr/lib/postgresql/18/bin
+export NEW_PGRUST_BIN=/opt/pgrust-new/bin
+export OLD_PGRUST_BIN=/opt/pgrust/bin
+export PGDATA=/var/lib/pgrust
+export PGHOST=db-primary.example.internal PGPORT=5432 PGUSER=pgrust_backup
+export PGPASSFILE=/etc/pgrust-backup/pgpass
+
+mkdir -p /var/backups/pgrust/preflight
+scripts/ops/preflight_upgrade.sh \
+  --data-dir "$PGDATA" \
+  --pgrust-bin "$NEW_PGRUST_BIN" \
+  --current-pgrust-bin "$OLD_PGRUST_BIN" \
+  --pg-bin "$PG_BIN" \
+  --target-dir /var/lib \
+  --target-dir /var/backups/pgrust/upgrade \
+  --host "$PGHOST" --port "$PGPORT" --user "$PGUSER" --db postgres \
+  --scan-v03-columnar \
+  --json > "/var/backups/pgrust/preflight/$(date -u +%Y%m%dT%H%M%SZ).json"
+```
+
+Notes and interpretation:
+
+- `--share-dir` is optional if `share/` is beside the binary (`bin/share` or
+  `bin/../share` depending on layout); `--extension-dir` overrides extension
+  control discovery. Pass `--password-file` instead of putting a password in
+  argv if needed. As the service user you may omit online connection options
+  and use a local Unix socket. The example `--target-dir` values check free
+  space on the parent/new-datadir filesystem and the dump-destination
+  filesystem; adjust them to your host layout.
+- Exit codes: `0` no `FAIL` (warnings allowed unless `--strict`), `1` at least
+  one `FAIL` (or warnings with `--strict`), `2` usage error. The report has
+  `PASS`/`WARN`/`FAIL` lines (human) or one JSON document with `summary`,
+  `metadata`, and `checks`.
+- Checks include: pgrust `postgres --version`/`-V`/`initdb --version` and
+  PostgreSQL 18.6 compatibility; official PG18 `pg_dump`/`pg_restore`/`psql`
+  major versions (`pg_dumpall` optional warning); `PG_VERSION` major 18;
+  `global/pg_control` fields (`pg_control_version=1800`,
+  `catalog_version_no=202506291`, geometry, WAL segment size,
+  `data_checksum_version=1`/warning if 0); data directory layout/permissions;
+  running/stale `postmaster.pid` warning; disk free space on data dir and
+  `--target-dir`s; optional `--scan-v03-columnar` read-only main-fork magic
+  scan; and when psql is reachable: server version/flavor, data_directory
+  identity, recovery state, checksums, database encodings, roles/tablespaces/
+  slots, non-UTF8 databases, installed extension versions vs target share
+  `default_version`, and `pgrcolumnar` tables across connectable databases.
+- **Gate:** resolve every `FAIL` before proceeding. Review each `WARN` and
+  record why it is acceptable or remediate it. Typical accepted warnings:
+  `--current-pgrust-bin`/target not provided in an offline check, data dir
+  mode not `0700` during a read-only inspection, no server reachable for
+  online checks, non-builtin roles/tablespaces/slots that must be recreated
+  manually, non-UTF8 databases needing conversion rehearsal, extension
+  versions differing from target defaults, running service that must be
+  stopped before cutover/in-place swap, `v0.3` columnar segments requiring
+  dump/restore, or free space below the default 1024 MiB threshold (increase
+  space or choose another target filesystem).
+- Known limits: control-file CRC is not checked by preflight (server checks it
+  on startup); pgrust ships no `pg_checksums`/`pg_controldata`; `--offline`
+  skips all SQL checks; the v0.3 magic scan is opt-in, reads `base/*` only
+  (default tablespace) and can be slow on large clusters. Archive the JSON
+  report with the change ticket.
+
+## 5. Choose the upgrade path
+
+- **In-place binary swap (format tuple unchanged):** go to Section 6. This is
+  valid only for same-format patch/minor releases (or a rebuild), verified by
+  release notes + preflight constants. It is **not** valid for `v0.3` → `v0.4`
+  columnar or any catalog/control/WAL/columnar format bump.
+- **Logical dump/restore:** go to Section 7. Required for any format change,
+  `v0.3` → `v0.4` columnar (with v0.3 dump tooling), native PG18 ↔ pgrust
+  migration in production, or whenever format compatibility is uncertain.
+- **Never** run native `pg_upgrade`.
+
+## 6. In-place binary swap (same format only)
+
+Use only after Section 3 backups and Section 4 preflight, and only when the
+release notes and preflight show all format identifiers unchanged.
+
+1. Drain/stop clients and jobs; freeze writes.
+2. Stop the old server gracefully:
+   `sudo systemctl stop pgrust` (or `kill -INT <postmaster pid>`). Verify
+   process/socket are gone; do not `kill -9` and do not start a second server on
+   the same data dir/port (`docs/runbooks/operations.md` §8).
+3. Preserve the stopped data directory copy and the old binary/share tree
+   (for example `/opt/pgrust-old` plus a data-dir copy with checksums).
+4. Install the new release tree alongside/at `/opt/pgrust`; keep the old tree
+   for rollback. Verify `new/bin/postgres --version`, `postgres -V`,
+   `initdb --version`, and `share/` presence before starting.
+5. Review release notes for new/removed GUCs or extension `default_version`
+   changes; reconcile `postgresql.conf`/`postgresql.auto.conf`.
+6. Start the new binary under systemd/supervisor with baseline settings
+   (`RUST_MIN_STACK=33554432`, stack limit 65520 KiB, `io_method=sync`,
+   `max_stack_depth=60000`). Watch logs and run Section 10 post-upgrade checks.
+7. On failure before writing new-format state, roll back per Section 9.1
+   (stop new, restore old binary/share, start old on same data dir). If there
+   is any doubt about new-format state, restore the pre-upgrade snapshot into
+   a new directory instead.
+
+## 7. Logical dump/restore upgrade
+
+### 7.1 Prepare and rehearse
+
+1. Run the full procedure on a disposable copy/test instance first with the
+   same release binaries and tools. Measure dump, restore, verification, and
+   cutover times and free-space needs; record actual RTO/RPO in the ticket.
+2. Ensure the target filesystem has space for dumps + a full restored cluster
+   + WAL + verification overhead. Pre-create the parent directory of
+   `--new-datadir` and `--dump-dir` owned by the service user (mode `0700`).
+   `--new-datadir` must not exist or must be an empty directory (a non-empty
+   directory is refused). The script never deletes it.
+3. Pick a free `--new-port` that is not `5432` and not the source port (default
+   `55434`). The temporary target listens on a private Unix socket only
+   (`listen_addresses=''`).
+4. Prepare production configuration/auth files for cutover
+   (`postgresql.conf`, `pg_hba.conf`, TLS/auth material) and the globals SQL
+   file. The script does **not** install these.
+5. Confirm formats/versions:
+   - source server must be PostgreSQL 18 compatible (pgrust 0.4 or native
+     PG18; `logical_upgrade.sh` checks `server_version_num` and refuses other
+     majors);
+   - official PG18 `pg_dump`, `pg_restore`, `psql`;
+   - target pgrust `postgres`/`initdb` with PostgreSQL 18.6 compatibility and
+     `share/` tree;
+   - for pgrust `pgrcolumnar` tables: rehearse that official PG18 `pg_dump`
+     can dump the source columnar tables and `pg_restore` restores them into
+     the target pgrust (`CREATE ACCESS METHOD pgrcolumnar` is user-defined and
+     dumped by PG18 `pg_dump`; target pgrust recognizes it by name). If any
+     object is unsupported, follow the release export path/documented gap
+     before the window;
+   - for `v0.3` columnar tables: use the v0.3 dump/restore path documented in
+     README and the format policy (v0.4 refuses v0.3 columnar tables). Do not
+     assume this script replaces v0.3 tooling; rehearse separately.
+   - for native PG18 non-UTF8 databases: pgrust accepts UTF8 only; target
+     databases are created UTF8 from `template0`. Validate transcoding and
+     application behavior in rehearsal.
+6. Credentials: prefer `PGPASSFILE` (mode `0600`) or `--password-file` over
+   `PGPASSWORD` in shell history/wrappers. Never pass passwords on the command
+   line that is logged or stored in the ticket; the script never prints them.
+
+### 7.2 Dry run
+
+Set paths and run `--dry-run` first. It validates arguments, tools, target
+safety (empty/non-overlapping new dir), stack limit, source connection/version,
+and database access; it creates no files, dumps, or servers.
+
+```bash
+export PG_BIN=/usr/lib/postgresql/18/bin
+export NEW_PGRUST_BIN=/opt/pgrust-new/bin
+export PGPASSFILE=/etc/pgrust-backup/pgpass
+TS=$(date -u +%Y%m%dT%H%M%SZ)
+NEW_DATADIR=/var/lib/pgrust-new
+DUMP_DIR=/var/backups/pgrust/upgrade/$TS
+
+scripts/ops/logical_upgrade.sh \
+  --pg-bin "$PG_BIN" \
+  --new-pgrust-bin "$NEW_PGRUST_BIN" \
+  --host db-primary.example.internal --port 5432 --user pgrust_upgrade \
+  --db appdb \
+  --source-datadir /var/lib/pgrust \
+  --new-datadir "$NEW_DATADIR" \
+  --dump-dir "$DUMP_DIR" \
+  --new-port 55434 \
+  --checksum-row-limit 0 \
+  --table public.my_table \
+  --expect-rows public.my_table=42 \
+  --expect-checksum public.my_table=0123456789abcdef0123456789abcdef \
+  --verify-sql "SELECT count(*) = 42 FROM public.my_table" \
+  --dry-run
+```
+
+Notes:
+
+- `--share-dir` is optional if `share/` is found beside
+  `--new-pgrust-bin`; otherwise pass it (or `PGRUST_PGSHAREDIR`).
+- Use `--db appdb --db otherdb` (repeatable) or `--all-databases` for multiple
+  databases. `--all-databases` requires a connection to source database
+  `postgres` and dumps every connectable non-template database. Each database
+  is dumped in its own snapshot; cross-database consistency is not atomic.
+- `--target-db NAME` is only valid with a single `--db`; by default target
+  databases use the source names. A source database named `postgres` is
+  restored into the fresh cluster's existing `postgres` database.
+- `--expect-rows`, `--expect-checksum`, and `--verify-sql` apply to each
+  upgraded database; they are intended for single-database runs.
+- Use `--no-checksums` or `--checksum-row-limit N` only when full checksums
+  exceed the window or fail on unsupported table types; row counts, table
+  lists, pgrcolumnar lists, extension checks, and custom assertions still run.
+  Record why checksums were limited.
+
+### 7.3 Execute
+
+Run the same command without `--dry-run` (add `--compress gzip:6`/`zstd:3` if
+desired and supported by PG18 `pg_dump`; add `--keep` to retain temporary run
+logs/socket for inspection). The script performs:
+
+1. **Dump source:** one `pg_dump -Fc` per database into `--dump-dir` as
+   `<db>_<UTC>.dump` (mode `0600` under `umask 077`) via a partial temp file,
+   computes/self-verifies SHA-256, moves into place, writes `.sha256`
+   (`<hex>  <basename>`) and `.meta` (source db/version, pg_dump version,
+   timestamps, size, SHA-256; no password). Existing dumps are never
+   overwritten or deleted; partial temp files are cleaned on failure.
+2. **Initialize new cluster:** pgrust `initdb -n -D <new-datadir> --no-locale
+   --encoding=UTF8 -U <superuser> -A trust --data-checksums
+   --no-instructions`. Checksums and UTF8 are enforced; temporary trust auth
+   is for the private socket only. `-n` leaves the target in place on failure
+   for inspection.
+3. **Start temporary target:** pgrust `postgres` on the new data directory,
+   private Unix socket directory under its temp run dir, `--new-port`,
+   `listen_addresses=''`, `ulimit -s 65520`, `RUST_MIN_STACK=33554432`,
+   `io_method=sync`, `max_stack_depth=60000`. Verifies `version()` reports
+   pgrust 18.6, `data_checksums=on`, and `data_directory` matches the new dir.
+4. **Restore:** creates each target database as UTF8 from `template0`
+   (except reusing fresh `postgres` for source `postgres`), re-verifies dump
+   checksum and archive readability, runs `pg_restore --exit-on-error
+   --no-owner --no-privileges --no-tablespaces` against the private socket.
+5. **Verify:** per database checks target encoding is UTF8; compares table
+   lists and all ordinary/partitioned table row counts source vs target;
+   compares deterministic MD5 checksums (`SELECT md5(coalesce(string_agg(
+   md5(t::text), '' ORDER BY md5(t::text)), '')) FROM <table> AS t`) for each
+   table within the row limit; compares `pgrcolumnar` table lists; compares
+   extension names and versions (allowing a target version change only when
+   it equals the target share `default_version`, reported as an extension
+   upgrade); runs `--table`/`--expect-*`/`--verify-sql` assertions.
+6. **Stop and retain:** stops the temporary server gracefully; prints
+   `LOGICAL_UPGRADE_OK ...`, the new data directory, dump directory, and
+   manual cutover instructions. It **never** switches over traffic and never
+   deletes the old or new data directory. Unless `--keep`, it removes only its
+   own temp run directory/logs/socket. Dumps, `.sha256`, `.meta`, and the new
+   data directory remain.
+
+Failure behavior: non-zero exit means the upgrade is incomplete. The old data
+directory and old binaries are untouched; dumps already written remain; the
+new data directory is left for inspection; temporary server is stopped and
+the script's own temp files are cleaned (use `--keep` on retry for logs). Do
+not delete the old data dir. Fix the cause, then rerun into a fresh empty
+`--new-datadir` (or inspect/clean the failed target manually after preserving
+logs), keeping old dumps if useful. Tail of `pg_restore`/server logs is printed
+on failure.
+
+### 7.4 Restore globals and manual metadata
+
+After the target server is started for cutover (Section 8), or during a
+staging rehearsal:
+
+- restore globals/roles from the encrypted `pg_dumpall --globals-only` file if
+  needed; review role passwords/attributes; do not paste secrets into tickets;
+- recreate user tablespaces if the source had them (`--no-tablespaces` was used
+  during restore);
+- restore database-level owners/ACLs/settings/comments not represented by
+  per-database `pg_dump` without `--create`;
+- verify extension versions and run `ALTER EXTENSION UPDATE` only if the
+  application/release notes require it and the target default version differs;
+- reconfigure `pg_cron`/background worker settings (`pg_cron` 1.6 requires its
+  documented preload/config if used; review extension docs).
+
+## 8. Cutover (explicit manual step)
+
+`logical_upgrade.sh` stops after verification and never changes services,
+routing, or data. Perform cutover only after all gates pass:
+
+1. **Freeze writes and final delta check:** stop/fence client writes, jobs,
+   cron/pg_cron, and long transactions. If any writes occurred after the dump
+   snapshot used by the script, either accept the measured RPO or take a final
+   dump and re-run into a fresh empty `--new-datadir` (the script refuses a
+   non-empty target). Do not silently discard the gap.
+2. **Stop old server gracefully:** service manager or `SIGINT`/`SIGTERM`;
+   verify process/socket gone. Preserve its data directory and old binary/share
+   tree untouched.
+3. **Install production config in new data dir:** copy/adapt
+   `postgresql.conf`, `postgresql.auto.conf`, `pg_hba.conf`, `pg_ident.conf`,
+   TLS/cert files, `pg_logical`/extension configs; remove/replace the temporary
+   trust-only auth; set production `port`, `listen_addresses`,
+   `unix_socket_directories`, `io_method=sync`, `max_stack_depth=60000`;
+   ensure ownership `postgres:postgres` and data dir mode `0700`.
+4. **Start new pgrust:** launch the new binary on the new data directory under
+   systemd/supervisor with `RUST_MIN_STACK=33554432`, stack limit
+   `65520K`/`ulimit -s 65520`, and share tree beside binary/`PGRUST_PGSHAREDIR`.
+   Watch startup/ready logs and verify `SELECT version()` is the new release on
+   the expected port/socket/data_directory.
+5. **Redirect traffic:** update connection strings, poolers, service
+   configuration (`PGDATA`, binary path), DNS/load-balancer targets, and
+   dependent services. Re-enable jobs/workers.
+6. **Verify and re-protect:** run application smoke/health checks (Section 10),
+   confirm no error/FATAL/PANIC log lines, take fresh backups and
+   `pg_dumpall --globals-only` on the new instance, confirm monitoring/alerting
+   and backup schedules, and retain the old data directory, old binary/share,
+   dumps, checksums, and preflight/verification output through the rollback
+   window.
+
+## 9. Rollback
+
+Triggers include failed preflight gate, failed restore/verification, cutover
+startup failure, crash loop/unclean recovery, or application/data correctness
+failure discovered after cutover. Decide promptly against the rollback
+deadline and record the decision.
+
+General rules: preserve the failed state (stop servers gracefully; do not
+delete old or new data dirs, WAL, logs, or dumps; never run destructive repair
+or `pg_resetwal`); never run an old binary against a newer-format data dir;
+never overwrite the only backup.
+
+### 9.1 In-place binary-swap rollback (format unchanged)
+
+1. Stop the new server/service gracefully.
+2. Restore the previous `/opt/pgrust` binary + `share/` tree (or point service
+   back to the old tree).
+3. Start the old binary on the same data directory; watch logs and run health
+   checks/verification SQL.
+4. This is safe only if the new binary wrote no newer format state. If a new
+   feature/format may have been written, stop and restore the pre-upgrade
+   stopped snapshot (or verified logical dump) into a new directory with the
+   old binary instead.
+
+### 9.2 Logical-upgrade rollback
+
+Before cutover, the old server/data dir were never modified: keep serving from
+the old binary/dir; preserve the new data dir/dumps/logs for diagnosis.
+
+After cutover:
+
+1. Stop the new server gracefully; preserve the new data directory, logs,
+   dumps, and verification output (do not delete).
+2. Point service configuration back to the old binary and old data directory;
+   start the old server; watch logs.
+3. Run health checks and table counts/checksums/application smoke on the old
+   instance.
+4. Redirect clients/poolers/DNS back to the old instance and re-enable jobs.
+5. Note the data-loss boundary: writes accepted between the dump snapshot and
+   write freeze exist only in the old data directory if they occurred before
+   the old server was stopped; if the old server was online during the dump,
+   rollback retains those writes (the new cluster lacks them). Record the
+   actual RPO/RTO. If the old data directory was modified or corrupted after
+   cutover, restore the pre-upgrade stopped snapshot or verified logical dump
+   into a fresh directory using the old binaries.
+6. If the source of truth is native PostgreSQL 18 and it is healthy, keep
+   serving from it and rebuild/retry the pgrust replica after root cause is
+   understood; do not promote pgrust to primary.
+
+### 9.3 Full restore
+
+Use the pre-upgrade stopped snapshot or the latest verified logical dump +
+globals, restored into a new directory/instance with the old binaries;
+`docs/runbooks/backup-restore-pitr.md` §4/§5/§8 covers `restore_drill.sh`,
+`pitr_drill.sh`, and the native PG18 recovery decision tree. Restore to a new
+path, verify, then cut over. Record measured RPO/RTO and incident evidence.
+
+## 10. Post-upgrade validation
+
+Run after cutover (and on the rehearsal target before cutover):
+
+1. **Process/service health:** systemd/service active, supervisor logs, PID
+   and process count, socket present, no crash artifacts (`crashes.jsonl`),
+   no repeated internal restart lines, no OOM/ENOSPC, clean journal/log scan
+   (`docs/runbooks/operations.md` §9-§11).
+2. **Version and identity:** `SELECT version()`, `SHOW server_version_num`
+   (expect `180006` for pgrust 0.4-beta), `postgres --version`/`-V`,
+   `initdb --version`, confirm connected server is the intended new pgrust
+   (not old server or stock PG on the same port).
+3. **Configuration/checksums:** `SHOW data_checksums` is `on`,
+   `SHOW data_directory` is the new directory, `SHOW wal_segment_size`,
+   critical GUCs match operations baseline; production auth rejects
+   unauthorized connections (temporary trust auth is gone).
+4. **Data verification:** run table counts/checksums (`logical_upgrade.sh`
+   output plus spot checks/application queries), extension list/versions and
+   update paths, `pgrcolumnar` table list and sample analytical queries,
+   sequences/serial values, large objects, indexes/constraints, views/triggers,
+   and application smoke tests. Compare against pre-upgrade baseline.
+5. **Write/transaction smoke:** after approval, run an application write +
+   read transaction (or synthetic transaction on a disposable schema/table)
+   and verify visibility/rollback; watch logs for errors.
+6. **Resources:** disk free/inodes on PGDATA/WAL/log volumes; memory budget,
+   connections, fd/thread counts, background/columnar compaction workers, WAL
+   generation; adjust alerts.
+7. **Backups and recovery:** take a fresh logical backup +
+   `pg_dumpall --globals-only`; verify checksums; confirm WAL archiving/base
+   backup schedule if applicable; schedule a restore drill soon after the
+   upgrade and record RTO/RPO. For native PG18 source-of-truth clusters, keep
+   native PITR procedures active.
+8. **Cleanup and closure:** keep old data directory/old binaries/dumps through
+   the agreed rollback window; only then archive/retire per retention policy
+   (never delete the only backup). Update CMDB/inventory/runbook/asset notes,
+   record actual downtime, RTO/RPO, verification results, and close the change
+   with a post-implementation review.
+
+## 11. Communication checklist
+
+- [ ] **T-48h/T-24h:** announce window (UTC start/end), affected service,
+      write freeze, expected impact/downtime estimate, contact/on-call, rollback
+      plan; confirm application owner availability.
+- [ ] **T-1h:** confirm preflight/backup/drill ready, release binaries/digests
+      staged, rollback artifacts verified, disk space checked, final go/no-go
+      with approver.
+- [ ] **Start:** notify window start and freeze; confirm jobs/clients drained.
+- [ ] **Milestones:** report backup complete (with checksum verification),
+      preflight result, dump complete, restore complete, verification result,
+      and cutover start/complete with timestamps (UTC) in the ticket/chat.
+- [ ] **Incident/rollback:** announce rollback decision promptly with reason,
+      current service state, expected restoration time, and data-loss/RPO
+      statement; keep stakeholders updated until service is verified.
+- [ ] **Completion:** announce service restored/upgraded, verification summary,
+      post-upgrade monitoring period, and next restore-drill date; open
+      follow-up tickets for warnings/gaps (never paste passwords or secret
+      material into tickets/chat).
+- [ ] **Post-window:** record actual downtime, measured RTO/RPO, artifacts kept
+      for rollback, and lessons learned; update runbook/format policy if a new
+      limitation or gap was found.
+
+## 12. What is not automated
+
+The scripts deliberately do **not** do the following; plan and assign owners:
+
+- native `pg_upgrade` or binary in-place format migration (not supported);
+- `v0.3` columnar dump tooling acquisition/execution (v0.3→v0.4 requires the
+  v0.3 dump path; see policy open question);
+- roles/globals/password hashes, tablespaces, database-level owners/ACLs/
+  settings/comments, replication slots/subscriptions/logical-decoding state;
+- final delta capture between dump snapshot and write freeze (freeze before the
+  final dump or rerun; cross-database snapshots are not atomic);
+- production `postgresql.conf`/`pg_hba.conf`/TLS/extension config installation,
+  removing temporary trust auth, and role/extension update decisions;
+- service stop/start, systemd/supervisor changes, port/socket/DNS/connection
+  pool cutover, client restarts, and application smoke tests;
+- offline data checksum verification (`pg_checksums` absent), control-file CRC
+  verification (server checks on startup), WAL archiving/base backup/PITR;
+- extension downgrade or automatic compatibility decisions when target
+  `default_version` changes;
+- deleting old data directories, old binaries, or old dumps (manual after the
+  rollback window, per retention policy);
+- multi-database cross-consistency, large-object/encoding application
+  validation, and monitoring/alert rule updates.
+
+## Appendix A: Command quick reference
+
+```bash
+# Preflight (read-only), JSON archived
+scripts/ops/preflight_upgrade.sh \
+  --data-dir "$PGDATA" --pgrust-bin "$NEW_PGRUST_BIN" \
+  --current-pgrust-bin "$OLD_PGRUST_BIN" --pg-bin "$PG_BIN" \
+  --target-dir /var/lib --target-dir /var/backups/pgrust/upgrade \
+  --scan-v03-columnar --json > /var/backups/pgrust/preflight.json
+
+# Logical upgrade dry-run, then real run (omit --dry-run; add --keep for logs)
+scripts/ops/logical_upgrade.sh \
+  --pg-bin "$PG_BIN" --new-pgrust-bin "$NEW_PGRUST_BIN" \
+  --host "$PGHOST" --port "$PGPORT" --user "$PGUSER" \
+  --db appdb --source-datadir "$PGDATA" \
+  --new-datadir /var/lib/pgrust-new \
+  --dump-dir /var/backups/pgrust/upgrade/$(date -u +%Y%m%dT%H%M%SZ) \
+  --new-port 55434 --dry-run
+
+# Multiple databases (one snapshot per database; source postgres DB reachable)
+scripts/ops/logical_upgrade.sh ... --all-databases --new-datadir /var/lib/pgrust-new
+
+# Pre-upgrade backup + restore drill (W3 tools)
+scripts/ops/backup_logical.sh --pg-bin "$PG_BIN" --db appdb \
+  --output-dir /var/backups/pgrust/logical --keep 14
+scripts/ops/restore_drill.sh --pg-bin "$PG_BIN" --dump /var/backups/pgrust/logical/<dump> \
+  --require-checksum --table public.my_table --expect-rows public.my_table=42 \
+  --verify-sql "SELECT count(*) = 42 FROM public.my_table"
+
+# Graceful stop/start and health checks (no pg_ctl)
+sudo systemctl stop pgrust           # or kill -INT <postmaster pid>
+sudo systemctl start pgrust          # systemd/supervisor baseline
+psql -h /run/pgrust -p 5432 -U postgres -d postgres -Atc 'SELECT version()'
+```
+
+## Appendix B: Change/drill log fields
+
+Record in the change ticket or operations log: change/drill ID; UTC
+start/end; operator/reviewer/approver; source/target versions,
+`server_version_num`, build id, binary paths/digests; old/new data dirs; dump
+paths + SHA-256; preflight JSON path/result; restore/verification results
+(table counts, checksums, extension versions, columnar tables, custom SQL);
+measured dump/restore/verification/cutover seconds and actual downtime;
+RPO/RTO; rollback decision point/owner; artifacts retained and expiry;
+communication timestamps; follow-ups. See also the drill log template in
+`docs/runbooks/backup-restore-pitr.md` §6.
