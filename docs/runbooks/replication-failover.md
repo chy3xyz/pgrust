@@ -1,0 +1,743 @@
+# Replication and Failover Runbook
+
+Status: operational runbook for pgrust `v0.4-beta` and PostgreSQL 18, covering
+the analytical-replica wedge and the reproduction harness in
+`scripts/replication/`. Companion documents:
+`docs/runbooks/backup-restore-pitr.md` (backup, restore, PITR),
+`docs/runbooks/operations.md` (server runtime baseline), and
+`docs/production/GOALS.md` (production-readiness goals).
+
+**Production posture:** native PostgreSQL 18 is the source of truth. pgrust
+`v0.4-beta` is a **read-only analytical replica / query engine** fed from that
+native source. pgrust is **not** a production primary and **not** a supported
+failover target; keep native PostgreSQL 18 PITR, backups, and native-to-native
+standby promotion as the data-safety path. See `README.md` ("Status": keep
+Postgres as the source of truth for data you cannot afford to lose) and
+`docs/production/GOALS.md` (Wedge 1).
+
+**Honesty status of replication support in this checkout (2026-12-22):** the
+repository contains substantial implementations of physical streaming,
+standby recovery/promotion, basebackup, and logical replication (cited in §1).
+The harness in `scripts/replication/` validates them with disposable or
+explicitly guarded test instances. **No live pgrust replication drill result is
+recorded in this checkout yet**; until the drills pass against the exact
+pgrust binary and native PostgreSQL 18 build you deploy, treat every pgrust
+replication capability below as **NEEDS-VERIFICATION**. The preflight matrix
+and drill JSON reports are the evidence record.
+
+## 1. Supported topology, code support, and boundaries
+
+### 1.1 Recommended wedge topology
+
+| Role | Software | Mode | Notes |
+|---|---|---|---|
+| Source of truth / publisher / primary | native PostgreSQL 18 (official) | read/write, WAL archiving and backups per `backup-restore-pitr.md` | `wal_level=logical` only for logical mode; `replica` is enough for physical streaming |
+| Analytical read replica / subscriber | pgrust `v0.4-beta` (`bin/postgres` + `bin/initdb` + `share/`) | read-only (physical hot standby or logical subscriber) | Start in foreground under systemd/supervisor; pgrust has no `pg_ctl` |
+| Tooling host / operators | official PostgreSQL 18 client/server tools | `psql`, `pg_dump`, `pg_restore`, `pg_basebackup`, `pg_verifybackup` | pgrust release tarballs do not ship these tools; the repo `Dockerfile` removes stock server-side tools and keeps official client tools |
+
+Two feed mechanisms are implemented in the tree:
+
+1. **Physical streaming standby (recommended first target):** official PG18
+   `pg_basebackup` creates a base backup from the native PG18 primary; pgrust
+   starts on that data directory with `standby.signal`, `primary_conninfo`
+   (and optional `primary_slot_name`), `hot_standby=on`, and streams/applies
+   WAL. It stays read-only while in recovery. This matches the
+   analytical-replica wedge and keeps all writes on native PostgreSQL 18.
+2. **Logical replication:** native PG18 `CREATE PUBLICATION` -> pgrust
+   `CREATE SUBSCRIPTION` (`pgoutput`, tablesync/apply workers). Useful for
+   table-level subsets/schema separation, but has the caveats in §1.4 and
+   needs explicit drill verification; a snapshot fallback is documented in §4.
+
+### 1.2 What the code in this checkout actually contains
+
+Inspect and cite these paths when reporting evidence (paths are relative to
+the repository root):
+
+| Capability | Code paths | Status |
+|---|---|---|
+| Physical walsender protocol | `crates/backend/replication/walsender/src/lib.rs` (`IDENTIFY_SYSTEM`, `START_REPLICATION`, `BASE_BACKUP`, `TIMELINE_HISTORY`, replication-slot commands; logical `START_REPLICATION`); `crates/backend/replication/repl_gram/`, `repl_scanner/`; dispatched from `crates/backend/tcop/postgres/src/main_loop.rs` (`exec_replication_command`) | Implemented in tree; NEEDS-VERIFICATION against pgrust binary |
+| Walsender connection identity | `crates/backend/tcop/backend_startup/src/lib.rs` (`replication=true` sets physical/logical walsender flags); `crates/backend/libpq/auth/src/lib.rs`, `hba/src/check.rs` (replication HBA handling) | Implemented in tree; NEEDS-VERIFICATION |
+| WAL receiver / standby streaming | `crates/backend/replication/walreceiver/src/lib.rs`, `client.rs` (in-tree `libpqwalreceiver`-equivalent client); `walreceiverfuncs/src/lib.rs`; child process registration in `crates/backend/postmaster/launch_backend/src/lib.rs` (`wal_receiver`) and `postmaster/src/serverloop.rs` | Implemented in tree; NEEDS-VERIFICATION |
+| Standby recovery, hot standby, promotion | `crates/backend/access/transam/xlogrecovery/src/lib.rs` (`standby.signal`/`recovery.signal`, recovery targets, hot standby, timeline source selection); `xlogrecovery/src/targets.rs` (`CheckForStandbyTrigger`, `promote` file handling); `crates/backend/utils/adt/adt_misc/src/builtins.rs` (`pg_promote` writes `promote`, signals postmaster SIGUSR1, waits for `RecoveryInProgress()` to clear); GUCs in `crates/backend/utils/misc/guc_tables/src/tables.rs` | Implemented in tree; NEEDS-VERIFICATION. Not a production failover path for pgrust |
+| Server-side basebackup | `crates/backend/backup/basebackup/src/lib.rs` (basebackup sink chain, manifest, WAL inclusion, compression, incremental support); wired through `walsender_seams::base_backup` in `walsender/src/lib.rs` | Implemented in tree; pgrust clients still need official PG18 `pg_basebackup`/`pg_verifybackup`. NEEDS-VERIFICATION |
+| Logical publication DDL / output plugin | `crates/backend/commands/publicationcmds/src/lib.rs`; `crates/contrib/pgoutput/src/lib.rs` (streaming, two-phase, row filters, column lists, schema publications, origin forwarding) | Implemented in tree; NEEDS-VERIFICATION |
+| Logical subscription DDL / publisher handshake | `crates/backend/commands/subscriptioncmds/src/lib.rs` (`CreateSubscription`, `AlterSubscription`, `DropSubscription`); `subscriptioncmds/src/{connect.rs,conninfo.rs,origin.rs}` (slot creation, table list fetch, conninfo validation) | Implemented in tree. **Note:** the file header comment at `subscriptioncmds/src/lib.rs:1-2` still says logical-replication execution is "unported"; the body, `connect.rs`, worker and launcher wiring show that comment is stale. Do not rely on either the comment or the code alone: run the drill. NEEDS-VERIFICATION |
+| Logical launcher / apply / tablesync | `crates/backend/replication/launcher/src/lib.rs` (`ApplyLauncherRegister`, `ApplyLauncherShmemInit`, worker pool); `crates/backend/replication/logical/worker/src/{lib.rs,tablesync.rs,apply.rs,parallel.rs,stream_apply.rs,conflict.rs}`; `logical/{logical,logical_decode,snapbuild,reorderbuffer,relation}/`; `origin/`; `slot/`; `slotfuncs/`; `slotsync/`; registered from `crates/backend/postmaster/postmaster/src/main_entry.rs` and `crates/_support/seams_init/src/lib.rs` | Implemented in tree; NEEDS-VERIFICATION. Tablesync scope is a subset (see §1.4) |
+| Observable views | `crates/bin/initdb/share/system_views.sql`: `pg_stat_replication` (line 906), `pg_stat_wal_receiver` (945), `pg_stat_subscription` (979), `pg_replication_slots` (1019), `pg_stat_replication_slots` (1045), `pg_stat_subscription_stats` (1384) | Views exist; field behavior on pgrust is NEEDS-VERIFICATION. Use replicas' SQL plus primary-side native views in drills |
+| Packaging | `Dockerfile` removes stock `postgres`, `initdb`, `pg_ctl`, `pg_rewind`, `pg_checksums`, `pg_upgrade`, `pg_waldump`, etc. (lines ~78-93); pgrust `postgres`/`initdb` and `share/` are installed; official PG18 client tools remain | Verified from Dockerfile. The prebuilt Docker Hub image's documented contents differ (`psql` only C component); verify the image you deploy before relying on `pg_dump`/`pg_basebackup` |
+
+### 1.3 Key GUCs and defaults (from `crates/backend/utils/misc/guc_tables/src/tables.rs`)
+
+| GUC | Context | Default in this checkout | Use |
+|---|---|---|---|
+| `wal_level` | postmaster | `replica` | Set `logical` on the native PG18 publisher for logical replication; `replica` or `logical` is enough for physical streaming |
+| `max_wal_senders` | postmaster | `10` | Must be >0 on a primary/reachable source; fails startup with an explicit error when `wal_level` is incompatible (postmaster startup check) |
+| `max_replication_slots` | postmaster | `10` | Primary slots; also subscriber capacity check |
+| `max_logical_replication_workers` | postmaster | `4` | Must be >=1 on a logical subscriber (0 disables the launcher registration) |
+| `max_sync_workers_per_subscription` | sighup | `2` | Initial table sync concurrency |
+| `max_parallel_apply_workers_per_subscription` | sighup | `2` | Parallel apply workers |
+| `max_active_replication_origins` | postmaster | `10` | Logical apply origin capacity |
+| `primary_conninfo` | sighup | empty | Standby connection string to the native primary (host/port/user/dbname/passfile etc.) |
+| `primary_slot_name` | sighup | empty | Optional physical or logical slot on the sender |
+| `hot_standby` | postmaster | `on` | Allows reads during recovery |
+| `wal_receiver_status_interval` | sighup | `10` s | Receiver status feedback |
+| `wal_receiver_timeout` | sighup | `60000` ms | Receiver timeout |
+| `archive_mode` | postmaster | `off` | Leave off for a read replica unless deliberately archiving |
+| `recovery_target_action` | postmaster | `pause` | PITR only; not required for standby streaming |
+| `recovery_target_inclusive` | postmaster | `on` | PITR only; see `backup-restore-pitr.md` |
+
+Physical/synchronous replication must not be sold as zero-data-loss:
+`crates/backend/access/transam/xact/src/engine.rs` (~line 198) and
+`crates/backend/access/transam/twophase/src/core.rs` (~line 622) still note
+that `SyncRepWaitForLSN` is unported/no-op without sync standbys. Do not rely
+on `synchronous_standby_names` or claim RPO 0.
+
+### 1.4 Explicit limitations and non-goals
+
+- pgrust is not recommended as a production primary (`README.md` Status;
+  `docs/production/GOALS.md`); pgrust promotion/failover is **gated** in
+  `physical_failover_drill.sh` and must not be used for production failover.
+- pgrust release tarballs do not ship `pg_basebackup`, `pg_verifybackup`,
+  `pg_dump`, `pg_restore`, `pg_ctl`, `pg_rewind`, `pg_checksums`, or
+  `pg_upgrade`. Use official PostgreSQL 18 binaries (`--pg-bin`/`PG_BIN`);
+  pgrust has no `pg_rewind` so replica rebuild is a fresh basebackup (or
+  logical resync).
+- pgrust-specific PITR/basebackup is not production-validated; the W3
+  `pitr_drill.sh` `--source-flavor pgrust` path is gated behind
+  `--experimental-pgrust` and restores into native PG18, not pgrust. Use native
+  PG18 for source-of-truth PITR (`backup-restore-pitr.md` §5).
+- Logical replication does not replicate DDL or sequence state. Apply schema
+  changes to the target manually before dependent rows replicate, and manage
+  sequences independently (the drill asserts non-replication and verifies the
+  manual-DDL path).
+- Tablesync implementation scope (`crates/backend/replication/logical/worker/src/tablesync.rs:1-6`)
+  is a subset: plain non-partitioned tables; row filters, published generated
+  columns, and binary COPY are refused loudly. The drill uses a simple plain
+  table with a primary key. Advanced publication features are NEEDS-VERIFICATION.
+- `walsender/src/lib.rs` (~line 1141) notes snapbuild snapshot `export`/`use`
+  remains a contained refusal. The wedge direction is native PG18 publisher ->
+  pgrust subscriber; pgrust as a logical publisher (and snapshot export) is not
+  claimed or validated here.
+- Logical/columnar caveat: `pgrcolumnar` tables are not validated as logical
+  replication targets; use ordinary heap tables for replicated tables unless
+  you have verified columnar apply in a disposable drill. pgrust v0.3 columnar
+  tables require dump/restore before v0.4 (`README.md`).
+- pgrust supports `UTF8` and `SQL_ASCII` only; use `UTF8`.
+
+## 2. Prerequisites
+
+### 2.1 Binaries and versions
+
+- **Official PostgreSQL 18** (major 18 enforced by scripts):
+  - local/drills: `initdb`, `postgres`, `psql`;
+  - physical drill: `pg_basebackup`, `pg_verifybackup`, `psql`;
+  - logical snapshot fallback / logical backup: `pg_dump` (and `psql`);
+  - verify with `--version`; the scripts refuse a pgrust binary where an
+    official PG18 tool is required.
+- **pgrust `v0.4-beta`**: `bin/postgres`, `bin/initdb`, and the `share/` tree
+  (`postgres.bki`, timezone, timezonesets, tsearch, local setup SQL). Point
+  `--pgrust-bin DIR` (or `PGRUST_BIN_DIR`) at the directory containing both
+  binaries; `--pgrust-share-dir`/`PGRUST_PGSHAREDIR` overrides share
+  discovery. pgrust `bin/postgres --version` prints
+  `pgrust 0.4-beta (PostgreSQL 18.6 compatible)`; `initdb --version` prints
+  `initdb (pgrust) 18.6`. Stock PostgreSQL binaries are refused in pgrust
+  arguments.
+- Do not assume a Docker image contains tools; the prebuilt Docker Hub image
+  documents only `psql` as a C component, while the repo `Dockerfile` retains
+  official PG18 client tools and removes stock server binaries.
+
+### 2.2 pgrust runtime baseline
+
+Follow `docs/runbooks/operations.md` §1 and `deploy/systemd/pgrust.service`:
+dedicated non-root account, data directory owned by it with mode `0700`,
+`RUST_MIN_STACK=33554432` (32 MiB), process stack limit `ulimit -s 65520`,
+`io_method=sync`, `max_stack_depth=60000`, writable Unix socket directory, and
+a reachable `share/` tree. pgrust has no `pg_ctl`: start `bin/postgres`
+directly (foreground, under systemd/supervisor) and stop it with `SIGINT`
+(fast shutdown) or `SIGTERM` (smart); the drill scripts start and stop their
+own disposable processes with `SIGINT` and remove only their own temp
+directories unless `--keep`.
+
+### 2.3 Authentication and connection security
+
+- Use a dedicated replication role with `REPLICATION` (or superuser only for
+  bootstrap/drills) on the native primary, and explicit `pg_hba.conf` rules
+  for the replication host/database. Disposable drills use `trust` only on
+  `127.0.0.1` with private non-default ports; never copy that configuration to
+  production.
+- Never put passwords in argv, shell history, logs, reports, or SQL text
+  visible in `psql` history. Prefer `PGPASSFILE`/`--source-passfile`/
+  `--primary-passfile` mode `0600`. When a password is needed for a
+  subscription or `primary_conninfo`, the scripts embed only
+  `passfile=<absolute path>` in the connection string (the pgrust/libpq
+  conninfo parser recognizes `passfile`, `crates/backend/commands/subscriptioncmds/src/conninfo.rs`,
+  and `walreceiver/src/client.rs` uses libpq conninfo parsing). Ensure the file
+  is readable by the server account.
+- Keep the replication port on a private network/allow-list; pgrust replica
+  listeners in drills bind `127.0.0.1` and use private Unix socket directories
+  under `/tmp` to stay below the ~104-byte socket-path limit on macOS.
+- For TLS, configure it on native PostgreSQL 18 first and include libpq
+  parameters (`sslmode`, etc.) in `primary_conninfo`/subscription conninfo;
+  pgrust's TLS/replication combination is NEEDS-VERIFICATION and should be
+  exercised in the drill before relying on it.
+
+### 2.4 Run preflight first
+
+```bash
+# Install/pin official PG18 and pgrust trees first. Example:
+export PG_BIN=/usr/lib/postgresql/18/bin        # or Homebrew path
+export PGRUST_BIN_DIR=/opt/pgrust/bin           # contains postgres, initdb, share/
+export PGRUST_PGSHAREDIR=/opt/pgrust/bin/share
+
+# Read-only preflight; creates/removes only a probe temp dir under --work-dir
+scripts/replication/preflight.sh \
+  --pg-bin "$PG_BIN" \
+  --pgrust-bin "$PGRUST_BIN_DIR" \
+  --pgrust-share-dir "$PGRUST_PGSHAREDIR" \
+  --for all
+
+# Official-only check (useful before pgrust binaries are staged)
+scripts/replication/preflight.sh --for reference --pg-bin "$PG_BIN"
+
+# Validate the exact disposable ports you plan to use
+scripts/replication/preflight.sh \
+  --pg-bin "$PG_BIN" --pgrust-bin "$PGRUST_BIN_DIR" --for physical \
+  --primary-port 55442 --replica-port 55443
+```
+
+`preflight.sh` prints `[PASS]`/`[WARN]`/`[FAIL]` rows and a support matrix
+(`logical_drill_ready`, `logical_snapshot_fallback`, `physical_drill_ready`,
+`pgrust_promotion` = WARN/GATED) and exits `0` only when every required check
+for the selected `--for` scope passes. It checks tool versions (major 18 and
+pgrust identity), share tree, work-dir writability, port validity (5432 is
+refused; duplicates and busy 127.0.0.1 ports fail), and never starts a server,
+creates a cluster, or modifies an existing instance. If pgrust binaries are
+missing, pgrust scopes correctly FAIL rather than claiming readiness.
+
+## 3. Physical streaming read replica (recommended wedge path)
+
+### 3.1 Initial sync and start
+
+On the native PostgreSQL 18 primary (adjust names/paths; run as the database
+owner, not root):
+
+```sql
+-- On native primary; verify wal_level is replica or logical.
+SHOW wal_level; SHOW max_wal_senders; SHOW max_replication_slots;
+
+-- Create a physical slot (recommended for production WAL retention; monitor it).
+SELECT * FROM pg_create_physical_replication_slot('pgrust_replica_slot');
+```
+
+On the pgrust host, with official PostgreSQL 18 binaries in `PG_BIN`:
+
+```bash
+export PGBASE=/srv/pgrust/replica
+export PGHOST=db-primary.example.internal
+export PGPORT=5432
+export PGUSER=pgrust_replica            # REPLICATION or superuser
+export PGPASSFILE=/etc/pgrust-replica/pgpass   # mode 0600
+export PGRUST_BIN_DIR=/opt/pgrust/bin
+export PGRUST_PGSHAREDIR=/opt/pgrust/bin/share
+
+# Take a fresh base backup from the native primary into a NEW empty directory.
+"$PG_BIN/pg_basebackup" -h "$PGHOST" -p "$PGPORT" -U "$PGUSER" \
+  -D "$PGBASE" -X stream -c fast -w
+
+# Verify the backup manifest before starting pgrust.
+"$PG_BIN/pg_verifybackup" "$PGBASE"
+
+# Put the pgrust instance into standby mode. Do not copy primary_conninfo
+# secrets into logs; use a passfile-readable conninfo.
+touch "$PGBASE/standby.signal"
+cat >>"$PGBASE/postgresql.auto.conf" <<'EOF'
+primary_conninfo = 'host=db-primary.example.internal port=5432 user=pgrust_replica application_name=pgrust_replica passfile=/etc/pgrust-replica/pgpass'
+primary_slot_name = 'pgrust_replica_slot'
+hot_standby = on
+EOF
+# Ensure the data dir and passfile are owned/readable by the pgrust account
+# and mode 0700/0600. Start pgrust in the foreground under systemd/supervisor:
+ulimit -s 65520
+RUST_MIN_STACK=33554432 "$PGRUST_BIN_DIR/postgres" -D "$PGBASE" \
+  -c io_method=sync -c max_stack_depth=60000 \
+  -c listen_addresses='' -k /run/pgrust
+```
+
+If you set `primary_conninfo` through a file, remember it is a `PGC_SIGHUP`
+GUC (`tables.rs:2281`): reload (`SIGHUP`) or restart after changing it. A
+physical replay slot is not a backup; it retains WAL only while the primary
+and slot exist (`max_slot_wal_keep_size` / disk monitoring required).
+
+### 3.2 Verify streaming and read-only behavior
+
+```sql
+-- On pgrust replica:
+SELECT pg_is_in_recovery(), pg_last_wal_receive_lsn(),
+       pg_last_wal_replay_lsn(), pg_last_xact_replay_timestamp();
+SELECT * FROM pg_stat_wal_receiver;   -- view exists (system_views.sql:945); NEEDS-VERIFICATION
+
+-- On native primary:
+SELECT application_name, state, sent_lsn, write_lsn, flush_lsn, replay_lsn,
+       pg_wal_lsn_diff(pg_current_wal_lsn(), replay_lsn) AS replay_lag_bytes
+FROM pg_stat_replication;
+SELECT slot_name, slot_type, active, restart_lsn, confirmed_flush_lsn
+FROM pg_replication_slots WHERE slot_name = 'pgrust_replica_slot';
+```
+
+Confirm a write on the primary is replayed (compare LSN and row checksums) and
+that a write attempt on the replica while in recovery fails with a read-only
+error. The disposable drill does exactly this:
+
+```bash
+# After pgrust binaries are staged: streaming + read-only check only (no promotion)
+scripts/replication/physical_failover_drill.sh \
+  --pg-bin "$PG_BIN" --pgrust-bin "$PGRUST_BIN_DIR" \
+  --replica-flavor pgrust --no-promote \
+  --timeout 90 --report /tmp/pgrust-physical-stream-report.json
+
+# Default pgrust invocation runs the same streaming checks and then exits 3
+# (GATED) because pgrust promotion is not production-supported.
+```
+
+The drill creates a disposable native PG18 primary and disposable replica,
+runs official `pg_basebackup -X stream -c fast` + `pg_verifybackup`, starts the
+replica with `standby.signal`/`primary_conninfo`, writes INSERT/UPDATE/DELETE,
+verifies replay LSN and row checksum catch-up, records lag, attempts a write on
+the replica and requires rejection, then cleans up (unless `--keep`). Use
+`--check` for validation without creating anything. For a self-check of the
+harness with official tools only, add `--replica-flavor native` (not evidence
+for pgrust).
+
+## 4. Logical replication (native PG18 publisher -> pgrust subscriber)
+
+### 4.1 When and caveats
+
+Use logical replication when table-level selection or a separate target schema
+is required and you have verified the pgrust subscriber path with a drill.
+Requirements on the native publisher: `wal_level=logical` (postmaster change
+requires restart), `max_wal_senders` and `max_replication_slots` sufficient,
+and a replication-capable role. Requirements on pgrust subscriber: a
+logical-capable pgrust binary with `max_logical_replication_workers >= 1`,
+`max_sync_workers_per_subscription >= 1`, `max_active_replication_origins >= 1`
+(postmaster GUCs in `tables.rs`; set before startup), and a superuser (or an
+equivalently privileged role) to create subscriptions. Target tables must
+already exist with matching column definitions; target DDL and sequence state
+are not replicated. The drill verifies this explicitly.
+
+### 4.2 Procedure outline
+
+1. On native publisher, create the table/schema and publication:
+
+   ```sql
+   CREATE PUBLICATION app_pub FOR TABLE public.items;
+   SELECT pubname, puballtables FROM pg_publication;
+   ```
+
+2. On pgrust subscriber, create the same schema/table (and any sequence, set
+   independently), then create the subscription. Prefer a `passfile` path in
+   the connection string; do not paste passwords into shell history:
+
+   ```sql
+   CREATE SUBSCRIPTION app_sub
+     CONNECTION 'host=db-primary.example.internal port=5432 user=pgrust_sub dbname=appdb passfile=/etc/pgrust-sub/pgpass application_name=pgrust_sub'
+     PUBLICATION app_pub
+     WITH (slot_name = 'app_sub_slot', create_slot = true, copy_data = true,
+           enabled = true, connect = true);
+   ```
+
+   `CREATE SUBSCRIPTION ... WITH (create_slot = true)` cannot run inside an
+   explicit transaction block; `password_required = false` is superuser-only
+   in `subscriptioncmds`. The subscription creates a logical slot on the
+   native publisher (`pg_replication_slots`, slot_type `logical`). pgrust as
+   a publisher is not the wedge and has snapshot-export refusals; keep the
+   publisher native PG18.
+
+3. Wait and verify:
+
+   ```sql
+   -- Subscriber:
+   SELECT subname, subenabled FROM pg_subscription;
+   SELECT srsubid, srrelid, srsubstate FROM pg_subscription_rel; -- 'r' = READY
+   SELECT * FROM pg_stat_subscription;  -- view exists (system_views.sql:979); NEEDS-VERIFICATION
+   -- Compare row counts/checksums against the native publisher.
+
+   -- Native publisher:
+   SELECT slot_name, active, confirmed_flush_lsn,
+          pg_wal_lsn_diff(pg_current_wal_lsn(), confirmed_flush_lsn) AS lag_bytes
+   FROM pg_replication_slots WHERE slot_name = 'app_sub_slot';
+   ```
+
+4. Apply source DML and wait for `pg_subscription_rel.srsubstate = 'r'` and
+   matching row-level checksums. Run the disposable/guarded drill:
+
+   ```bash
+   scripts/replication/logical_drill.sh \
+     --pg-bin "$PG_BIN" --pgrust-bin "$PGRUST_BIN_DIR" \
+     --mode logical --target-flavor pgrust \
+     --timeout 90 --report /tmp/pgrust-logical-report.json
+   ```
+
+   The drill creates a test schema `pgrust_drill_<UTCstamp>_<pid>` and table
+   `items(id, note, val)` plus sequence `item_seq` on both sides, publishes
+   the table, subscribes with `copy_data=true`, verifies initial copy
+   checksums, applies INSERT/UPDATE/DELETE, verifies checksum catch-up,
+   inserts a `nextval()`-generated row and records sequence-state divergence,
+   then alters the source table to add `tag text`, confirms the target did not
+   receive the DDL, manually applies the same DDL to the target, inserts a
+   tagged row, and verifies it replicates. All progress goes to stderr; one
+   JSON report is printed to stdout and written to `--report` (exit `0` PASS,
+   `1` failure/validation, `2` usage).
+
+### 4.3 Existing instances and destructive-action guards
+
+The drill supports existing source/target instances via flags or environment
+(`--existing-source`, `--source-host`, `--source-port`, `--source-user`,
+`--source-db`, `--source-passfile`; `--existing-target`, `--target-host`,
+`--target-port`, `--target-user`, `--target-db`, `--target-passfile`; env
+`REPL_SOURCE_*`, `REPL_TARGET_*`). Guards enforced before any change:
+
+- existing database names and the schema must start with `pgrust_drill_`
+  (lower-case schema `[a-z0-9_]`; derived slot name must be lower-case);
+- the script refuses if the schema, publication, or subscription already
+  exists (fresh names only; never reuses or touches pre-existing objects);
+- cleanup drops only the objects this run created (subscription/publication
+  and its slot, then its schema; never drops a database), and cleanup failure
+  is reported as a failure. `--keep` preserves only the local disposable run
+  directory/logs; owned objects on existing instances are still cleaned up to
+  avoid orphan slots retaining WAL. Always get change approval and run against
+  a disposable cluster first; `--check` validates connectivity, versions,
+  privileges and name guards without writing.
+
+### 4.4 Documented snapshot fallback
+
+If subscription execution is unavailable or fails validation on the pgrust
+build in use, use the explicit non-replicating fallback documented and
+exercised by `logical_drill.sh --mode snapshot-fallback`: create identical
+schema/table/sequence DDL on both sides; take an official PG18
+`pg_dump --data-only --no-owner --no-privileges --schema=<test schema>` from
+the native source and restore it into pgrust via `psql`; verify checksums;
+apply source INSERT/UPDATE/DELETE and verify the target stays at the old
+snapshot (stale). Refresh by truncating the test table and restoring a new
+dump, then verify checksums again; repeat the DDL caveat (manual target DDL,
+then refresh) and record sequence behavior. This proves only a manual refresh
+workflow: RPO is the refresh interval (not continuous replication), and
+sequence state is carried only if `pg_dump` emits `setval` (when called).
+Keep using native PG18 backups/PITR (`backup-restore-pitr.md`) for the source
+of truth.
+
+## 5. Monitoring replication lag and health
+
+Use native primary views as the primary observability source, and pgrust
+replica queries as a secondary check. All pgrust view fields are
+NEEDS-VERIFICATION until the drill/staging run confirms them; if a view query
+fails on pgrust, alert on the failure and fall back to application freshness
+checks (e.g., `max(updated_at)` or periodic row checksums).
+
+| Where | Query / signal | What to alert on |
+|---|---|---|
+| Native primary (physical) | `pg_stat_replication` (`state`, `sent_lsn`, `write_lsn`, `flush_lsn`, `replay_lsn`, `pg_wal_lsn_diff(pg_current_wal_lsn(), replay_lsn)`) | no walsender row; `state <> 'streaming'`; replay lag above agreed byte/time threshold |
+| Native primary (physical slot) | `pg_replication_slots` (`active`, `restart_lsn`, `wal_status`, `safe_wal_size`, `confirmed_flush_lsn`) | slot inactive; `wal_status` not `reserved`; `safe_wal_size` low; disk/WAL growth; never leave orphan slots after decommission |
+| Native primary (logical) | `pg_replication_slots WHERE slot_type='logical'` (`active`, `confirmed_flush_lsn`, `wal_status`), `pg_stat_replication` | slot inactive; `confirmed_flush_lsn` not advancing while writes occur; WAL retention growth |
+| Native primary (base) | `pg_current_wal_lsn()`, archive/backup failure alerts (W3), disk usage, `archive_mode` if used | WAL/disk pressure; archive failure; backup age |
+| pgrust replica (physical) | `pg_is_in_recovery()`, `pg_last_wal_receive_lsn()`, `pg_last_wal_replay_lsn()`, `pg_last_xact_replay_timestamp()`, `pg_stat_wal_receiver` (view `system_views.sql:945`) | not in recovery after restart/rebuild; receive/replay LSN stalled; receiver not streaming; replay delay/RPO breach |
+| pgrust replica (logical) | `pg_subscription_rel` (`srsubstate`), `pg_stat_subscription` (`system_views.sql:979`), `pg_subscription.subenabled`, `pg_stat_subscription_stats` (`system_views.sql:1384`) | `srsubstate` not `r` after initial sync; `subenabled=false`; apply worker missing; conflict/error counters increasing; lag breach |
+| Host/process | pgrust process alive, restart/OOM logs, crash artifacts, memory/disk, `RUST_MIN_STACK`/stack limit unchanged | process crash/restart loop; disk full; memory pressure; logs not advancing |
+
+Measured lag in the physical drill is recorded in the JSON report
+(`promotion.primary_lsn`, `promotion.replica_replay_lsn`,
+`promotion.lag_bytes`, step `lag_observation`). Record actual RPO/RTO
+measurements in the change/incident log rather than claiming targets from
+defaults. Alert rules in `deploy/monitoring/` (W5) are owned separately; this
+runbook defines the signals.
+
+## 6. Failover, switchover, and data-loss boundary
+
+### 6.1 Production rule
+
+For the wedge, **native PostgreSQL 18 remains the source of truth**. A pgrust
+analytical replica failure must never be "failed over to" as a primary, and a
+pgrust data directory must not become the authoritative copy of production
+data. Source-of-truth failover is native PG18 -> native PG18 (or restore from
+verified backup/PITR per `docs/runbooks/backup-restore-pitr.md`). pgrust is
+rebuilt/repointed as a read replica after the new native primary is verified.
+
+### 6.2 Planned switchover / repoint
+
+1. Announce maintenance; stop writes to the old native primary (or switch the
+   application to read-only) and wait for the final WAL to reach the native
+   standby/new primary using native PG18 procedures. For the pgrust read
+   replica, wait until `pg_last_wal_replay_lsn()` (or logical apply/checksum)
+   reaches the recorded final LSN and record any residual lag/RPO.
+2. Promote the **native PG18** standby (or perform the planned native primary
+   switch using native PG18 tooling) and verify application checks on it.
+3. Preserve the old primary and pgrust replica data/logs. Repoint pgrust to
+   the new native primary by performing a fresh rebuild (§7) — physical
+   basebackup or logical resync. Do not promote pgrust.
+4. Verify the rebuilt pgrust replica is in recovery / subscription READY,
+   read-only, caught up, and returns matching row checksums; re-enable
+   analytical queries; record timings and last applied LSN.
+
+### 6.3 Unplanned failure
+
+- **pgrust replica fails (process crash, host loss, lag/error):** native PG18
+  source of truth is unaffected. Keep serving writes/authoritative reads from
+  native PG18; preserve pgrust data dir, logs and crash artifacts; alert on the
+  stalled receiver/subscription; rebuild pgrust (§7) after root cause is known
+  or after a clean basebackup. Do not attempt to promote pgrust to recover
+  availability.
+- **native primary fails:** fence/preserve the failed primary; recover the
+  source of truth using native PG18 standby promotion or the PITR/restore
+  procedures in `backup-restore-pitr.md` (§5–§8). pgrust's replica is stale
+  relative to whatever was lost and is not authoritative; do not point writes
+  at pgrust. Once the new native primary is verified, preserve old pgrust data
+  and rebuild/repoint the analytical replica (§7). Record measured RPO (gap
+  between last verified recoverable point and failure) and RTO.
+- **uncertain/unknown pgrust-specific corruption:** do not guess or repair in
+  place; keep native PG18 serving, preserve artifacts, rebuild the pgrust
+  replica from a verified basebackup/snapshot, and escalate.
+
+### 6.4 Data-loss boundary (RPO)
+
+Physical streaming and logical replication are **asynchronous**. On an
+unplanned failure, committed transactions on the native primary that were not
+yet received/replayed (physical) or decoded/applied/confirmed (logical) can be
+lost; a slot protects WAL only while the primary's storage and slot survive.
+The measured RPO is the gap between the last verified recoverable/replayed
+point and the failure point; record the last replay/apply LSN and lag at
+incident time. Do not rely on synchronous replication or claim RPO 0: the
+code comments in `crates/backend/access/transam/xact/src/engine.rs` and
+`twophase/src/core.rs` note synchronous wait is unported. For source-of-truth
+RPO beyond the replica lag, configure native PG18 WAL archiving, verified base
+backups and PITR exercises per `backup-restore-pitr.md`; a pgrust replica is
+not a backup.
+
+### 6.5 Gated pgrust promotion drill
+
+`physical_failover_drill.sh` with `--replica-flavor pgrust` runs the streaming
+and read-only checks and then stops with exit code `3` and report status
+`PASS_WITH_GATED_PROMOTE` unless `--experimental-pgrust-promote` is explicitly
+passed on a disposable cluster. With that flag, it calls
+`pg_promote(true, timeout)` on the disposable pgrust replica, verifies
+`pg_is_in_recovery() = false`, data checksums and a probe write, and marks the
+report `experimental_pgrust_promote: true`, `production_supported: false`.
+That is characterization of the code in `xlogrecovery`/`pg_promote`, **not**
+production failover evidence. For process validation of promotion use the
+official PostgreSQL 18 reference path:
+
+```bash
+scripts/replication/physical_failover_drill.sh \
+  --pg-bin "$PG_BIN" --replica-flavor native --timeout 90 \
+  --report /tmp/pgrust-native-failover-report.json
+```
+
+## 7. Replica rebuild
+
+### 7.1 Physical pgrust replica
+
+1. Preserve the old data directory, logs, and any crash artifacts. Stop the
+   old pgrust process with `SIGINT`/`SIGTERM` (no `pg_ctl`); verify it exited
+   before reusing ports/mounts.
+2. On the native primary, inspect `pg_replication_slots`; drop stale pgrust
+   slots after confirming the old replica is gone (an orphan slot retains WAL
+   and can fill the primary disk), or create a fresh slot. Avoid reusing a slot
+   with divergent history.
+3. Take a fresh official PG18 `pg_basebackup -X stream -c fast` into a **new
+   empty** directory and verify it with `pg_verifybackup` (never overwrite the
+   only copy; never reuse a diverged pgrust data dir without `pg_rewind`,
+   which pgrust does not ship).
+4. Add `standby.signal`, set `primary_conninfo` (and `primary_slot_name` if
+   used), `hot_standby=on`, pgrust runtime baseline, start pgrust, and verify
+   recovery, streaming LSNs, lag, read-only rejection, and row checksums as in
+   §3.2. Re-run `scripts/replication/physical_failover_drill.sh --no-promote`
+   in staging and archive the report.
+
+### 7.2 Logical pgrust subscriber
+
+1. Stop dependent reads/queries; preserve logs.
+2. On the pgrust subscriber, disable and drop the subscription:
+
+   ```sql
+   ALTER SUBSCRIPTION app_sub DISABLE;
+   DROP SUBSCRIPTION app_sub;
+   ```
+
+   `DROP SUBSCRIPTION` normally connects to the native publisher to drop the
+   slot. If the publisher is unreachable, set `slot_name = NONE` on the
+   disabled subscription, drop it, then drop the leftover logical slot on the
+   native publisher after confirming no apply worker is active
+   (`pg_replication_slots`). Never leave an orphan logical slot.
+3. Recreate target schema/tables from reviewed DDL (native PG18 `pg_dump
+   --schema-only` or manual DDL); target DDL is not replicated. Verify any
+   pgrust-specific DDL/extension/columnar compatibility in a disposable target
+   first; ordinary heap tables are the validated baseline.
+4. Recreate the publication if needed and re-run `CREATE SUBSCRIPTION ...
+   WITH (copy_data=true, create_slot=true, ...)`; wait for
+   `pg_subscription_rel.srsubstate = 'r'`, verify row counts/checksums, and
+   confirm the slot's `confirmed_flush_lsn` advances. Re-run
+   `scripts/replication/logical_drill.sh` (or snapshot fallback) and archive
+   the report.
+
+## 8. Drill cadence, commands, and evidence
+
+### 8.1 Commands
+
+```bash
+# 1. Preflight (always; read-only)
+scripts/replication/preflight.sh --pg-bin "$PG_BIN" --pgrust-bin "$PGRUST_BIN_DIR" --for all
+
+# 2. Logical drill (disposable native PG18 source + disposable pgrust target)
+scripts/replication/logical_drill.sh \
+  --pg-bin "$PG_BIN" --pgrust-bin "$PGRUST_BIN_DIR" \
+  --mode logical --target-flavor pgrust \
+  --timeout 90 --report /var/log/pgrust-drills/logical-$(date -u +%Y%m%dT%H%M%SZ).json
+
+# Harness self-check with native target (official PG18 only; not pgrust evidence)
+scripts/replication/logical_drill.sh \
+  --pg-bin "$PG_BIN" --target-flavor native \
+  --mode logical --timeout 60 --report /tmp/logical-native-report.json
+
+# Snapshot fallback (pg_dump/psql; non-replicating)
+scripts/replication/logical_drill.sh \
+  --pg-bin "$PG_BIN" --pgrust-bin "$PGRUST_BIN_DIR" \
+  --mode snapshot-fallback --target-flavor pgrust \
+  --report /var/log/pgrust-drills/logical-snapshot-report.json
+
+# Existing guarded instances (approved test DBs only; names start pgrust_drill_)
+scripts/replication/logical_drill.sh \
+  --pg-bin "$PG_BIN" --existing-source --source-host db-test --source-port 5432 \
+  --source-user postgres --source-db pgrust_drill_app --source-passfile /etc/pgrust-drills/source.pgpass \
+  --existing-target --target-host replica-test --target-port 5432 \
+  --target-user postgres --target-db pgrust_drill_app --target-passfile /etc/pgrust-drills/target.pgpass \
+  --target-flavor pgrust --report /var/log/pgrust-drills/logical-existing-report.json
+
+# 3. Physical streaming stream-only check against pgrust replica (no promote, exit 0)
+scripts/replication/physical_failover_drill.sh \
+  --pg-bin "$PG_BIN" --pgrust-bin "$PGRUST_BIN_DIR" \
+  --replica-flavor pgrust --no-promote \
+  --timeout 90 --report /var/log/pgrust-drills/physical-stream-report.json
+
+# Gated default: pgrust promotion is NOT run; exits 3 with report explaining next steps
+scripts/replication/physical_failover_drill.sh \
+  --pg-bin "$PG_BIN" --pgrust-bin "$PGRUST_BIN_DIR" --replica-flavor pgrust
+
+# Optional disposable-only characterization of pg_promote() on pgrust (not production evidence)
+scripts/replication/physical_failover_drill.sh \
+  --pg-bin "$PG_BIN" --pgrust-bin "$PGRUST_BIN_DIR" \
+  --replica-flavor pgrust --experimental-pgrust-promote \
+  --timeout 90 --report /tmp/pgrust-experimental-promote-report.json
+
+# Official PG18 reference promotion drill (disposable native primary + native replica)
+scripts/replication/physical_failover_drill.sh \
+  --pg-bin "$PG_BIN" --replica-flavor native --timeout 90 \
+  --report /var/log/pgrust-drills/native-physical-failover-report.json
+```
+
+All three scripts accept `--help` and `--dry-run`/`--check` (preflight is
+always check-only). Drill scripts write progress/diagnostics to stderr and a
+single JSON report to stdout plus `--report FILE`; `--keep` keeps the local
+disposable run directory, logs, report copy and short `/tmp` socket directory
+(servers are still stopped; existing-instance owned objects are still
+cleaned up). Exit codes:
+
+| Script | Exit codes |
+|---|---|
+| `preflight.sh` | `0` all required checks for `--for` scope PASS (WARN allowed), `1` any required FAIL, `2` usage |
+| `logical_drill.sh` | `0` PASS, `1` runtime/validation error, `2` usage |
+| `physical_failover_drill.sh` | `0` PASS (including `--no-promote` or completed native/experimental promotion), `1` error, `2` usage, `3` pgrust promotion GATED (default pgrust run without `--experimental-pgrust-promote`) |
+
+Existing-instance guardrails: logical drill requires existing source/target
+database names and schema to start with `pgrust_drill_`; physical drill with
+`--primary-mode existing` requires `--allow-primary-writes`, a primary
+database/schema starting with `pgrust_drill_`, and any `--slot` starting with
+`pgrust_drill_`. Both refuse pre-existing test schema/slot/publication/
+subscription names and clean up only objects created by the run (owned
+slots/schemas/publication/subscription), even with `--keep`. Use disposable
+clusters by default; existing-instance runs need explicit change approval and
+prefer an isolated test cluster.
+
+### 8.2 Cadence
+
+- Run `preflight.sh` before every drill and after any package/binary,
+  `pg_hba.conf`, TLS, port, or GUC change.
+- Run `logical_drill.sh` weekly in staging (or after any pgrust/PostgreSQL
+  change, publication/subscription change, or replication incident); run both
+  `logical` and `snapshot-fallback` where the fallback is part of the runbook.
+- Run `physical_failover_drill.sh --replica-flavor pgrust --no-promote`
+  weekly against the pgrust replica candidate, and after any pgrust version
+  change; record lag/checksum results.
+- Run the native PG18 reference `--replica-flavor native` promotion drill at
+  least quarterly and after PostgreSQL minor upgrades or failover-procedure
+  changes (or monthly for critical services); record measured RPO/RTO and
+  verify cleanup left no test objects on shared instances.
+- Run `--experimental-pgrust-promote` only on disposable clusters when
+  tracking pgrust recovery fixes; label reports as experimental evidence, not
+  production readiness. Re-run the native PG18 backup/restore/PITR drills
+  (`scripts/ops/backup_logical.sh`, `restore_drill.sh`, `pitr_drill.sh`) on
+  their own cadence from `backup-restore-pitr.md`.
+
+## 9. Verification checklist
+
+Copy into the drill/change record and mark each item:
+
+- [ ] Scope and approval recorded: disposable cluster or approved existing
+      test instances; database/schema/slot names use `pgrust_drill_`.
+- [ ] Preflight PASS for the exact scope (`preflight.sh --for ...`); official
+      PostgreSQL 18 tools and pgrust `postgres`/`initdb`/share tree versions
+      recorded; work dir writable; drill ports free/distinct (non-5432).
+- [ ] Source of truth confirmed native PostgreSQL 18 (`SELECT version()`;
+      not pgrust), `wal_level` appropriate (`replica`/`logical` physical,
+      `logical` logical), `max_wal_senders`/`max_replication_slots` sufficient.
+- [ ] Replication role/pg_hba/TLS plan reviewed; credentials only via mode-0600
+      passfile/secret store (no passwords in argv, logs, report, or SQL text
+      where avoidable).
+- [ ] pgrust runtime baseline: `RUST_MIN_STACK=33554432`, stack limit 65520,
+      `io_method=sync`, `max_stack_depth=60000`, data dir 0700, non-root
+      account, share tree readable.
+- [ ] Physical path: official `pg_basebackup -X stream -c fast` into new dir,
+      `pg_verifybackup` PASS, `standby.signal` created, `primary_conninfo`
+      validated, `hot_standby=on`, optional physical slot monitored.
+- [ ] Physical replica is in recovery (`pg_is_in_recovery()=true`), streams
+      (receive/replay LSNs advance), and rejects writes (read-only error).
+- [ ] Logical path: publication/publication table list correct; matching
+      target DDL (including sequence setup) exists before subscription;
+      `pg_subscription_rel.srsubstate='r'`; subscriber enabled; `pg_stat_subscription`
+      workers present; publisher logical slot active/advancing.
+- [ ] Initial snapshot checksum matches source; INSERT/UPDATE/DELETE
+      replication checksum matches; sequence-state divergence observed and
+      recorded; DDL non-replication confirmed; manually applied target DDL
+      followed by replicated tagged row verified.
+- [ ] Lag measured on primary and replica (`pg_stat_replication`/
+      `pg_replication_slots`/replay LSN or logical confirmed_flush_lsn);
+      thresholds/alerts and owner recorded; measured RPO/RTO recorded.
+- [ ] Promotion decision recorded: production path keeps native PG18 as
+      source of truth and does NOT promote pgrust; any pgrust promotion run is
+      disposable and `experimental_pgrust_promote=true`/`production_supported=false`;
+      native reference promotion verified `pg_is_in_recovery()=false`, matching
+      checksum and accepted probe write.
+- [ ] Cleanup verified: disposable processes stopped and temp dir removed
+      (unless `--keep`); no orphan slots/publications/subscriptions/schemas
+      left on existing instances; JSON report archived with stdout/report paths.
+- [ ] Follow-up actions/tickets recorded for any FAIL/WARN/NEEDS-VERIFICATION
+      item; next drill date scheduled.
+
+## 10. Open verification items
+
+Until a passing drill report is attached for the exact binaries/environment,
+the following remain **NEEDS-VERIFICATION** (not claims):
+
+- pgrust physical standby end-to-end (basebackup start, streaming, hot
+  standby read-only, replay catches up) on the deployed pgrust build;
+- pgrust logical subscriber end-to-end (`CREATE SUBSCRIPTION`, tablesync,
+  apply DML, manual DDL follow-up, sequence caveat) on the deployed build;
+  note the stale `subscriptioncmds/src/lib.rs` header comment;
+- pgrust monitoring view fields (`pg_stat_wal_receiver`,
+  `pg_stat_subscription`, `pg_stat_subscription_stats`) versus native PG18;
+- pgrust logical publisher / snapshot export/use (contained refusal in
+  `walsender/src/lib.rs:1141`); keep the publisher native PG18;
+- pgrust promotion/failover (gated, experimental only; not a production path);
+- any pgrust columnar-table target or advanced logical features (row filters,
+  partitioned tables, generated columns, binary COPY) beyond the tablesync
+  subset;
+- TLS-authenticated replication between native PG18 and pgrust;
+- pgrust PITR/basebackup recovery (W3 `pitr_drill.sh` pgrust path remains
+  explicitly gated; use native PG18 PITR).
