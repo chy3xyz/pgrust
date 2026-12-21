@@ -23,6 +23,11 @@ verify. It is not a verification pass.
   45 min) that executes the native PostgreSQL 18 reference drills in the
   official `postgres:18` Docker image; see §(d). It does not build or run
   pgrust, and live pgrust drills remain unwired.
+- W23 update: a separate macOS nightly static-gate workflow
+  `.github/workflows/macos.yml` runs on GitHub-hosted `macos-14` (Apple
+  Silicon / arm64, nightly + `workflow_dispatch`, 25 min). It runs the fast
+  Python/doc static lanes and `/bin/bash -n`/`py_compile` checks under the
+  stock macOS bash 3.2 toolchain; see §(d).
 - All counts below were collected from this checkout with read-only shell
   commands; no Rust workspace build or proof suite was run while writing this
   inventory.
@@ -343,6 +348,35 @@ promotion, soak/bench, healthcheck, and supervisor behavior remain
 NEEDS-VERIFICATION. The logical/physical invocations use native-pg18
 `--target-flavor native` / `--replica-flavor native` self-checks only and are
 not pgrust compatibility evidence. Live pgrust drills remain unwired.
+
+### W23 macOS (Apple Silicon/arm64) nightly static gates job
+
+`.github/workflows/macos.yml` (nightly at 03:47 UTC + `workflow_dispatch`;
+single `static-gates` job on `macos-14`, GitHub-hosted Apple Silicon/arm64,
+`timeout-minutes: 25`, `permissions: contents: read`) runs the fast static
+gates under the stock macOS `/bin/bash` 3.2 toolchain:
+
+- reports `uname -a`, `sw_vers`, `/bin/bash --version`, `python3 --version`,
+  and asserts `/bin/bash` is 3.2.x so the compatibility claim stays meaningful;
+- runs `/bin/bash scripts/check.sh --list` and
+  `/bin/bash scripts/ci/verify-all.sh --lane <name>` for `proofs-manifest`,
+  `proofs-ledger`, `security-ratchet`, `doc-paths`, and `gaps`;
+- runs `python3 -m py_compile` over every `*.py` file under `scripts/` and
+  `deploy/` (bytecode cache redirected to a temp prefix);
+- runs `/bin/bash -n` over every `*.sh` file under `scripts/` and `deploy/`.
+
+Bash 3.2 exclusions: **none**. All 22 shell scripts under `scripts/` and
+`deploy/` are bash 3.2 compatible (validated locally on macOS with
+`/bin/bash` 3.2.57 and `scripts/ci/verify-all.sh --lane script-lint`); if a
+script ever requires bash 4+, it must be explicitly excluded in
+`.github/workflows/macos.yml` and recorded here with the reason.
+
+The macOS job deliberately does **not** install Homebrew packages or
+`shellcheck`, and does not run `cargo`, Rust toolchain installs, Docker,
+`script-lint`, or `script-dry-runs`. The Ubuntu `script-lint` lane remains the
+shellcheck/actionlint/YAML gate (and exits 78 if shellcheck is missing); the
+macOS job covers only its `/bin/bash -n` and `py_compile` portions directly.
+Operational-script dry-run smoke checks remain Ubuntu-only.
 
 ## (e) Recommended next steps (ordered by production impact)
 
