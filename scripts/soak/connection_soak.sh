@@ -124,6 +124,8 @@ RUN_PHASE="init"
 START_TIME_ISO=""
 SAMPLE_COUNT=0
 PROGRESS_EVERY=1
+CHILD_EXIT_GRACE_SECONDS=3
+CHILD_FAST_STOP=0
 
 CSV_HEADER="timestamp,epoch,elapsed_s,phase,target_idle,target_active,target_conns,server_pids,server_processes,server_alive,rss_kb,pss_kb,threads,activity_ok,conns_total,conns_active,conns_idle,conns_idle_in_tx,conns_admission_waiting,admission_stats_ok,admission_active,admission_waiters,admission_total_waits,admission_total_wait_ms,connqueue_queued,connqueue_total_queued,connqueue_served,connqueue_timeouts,connqueue_hangups,errors_delta,errors_total,timeouts_delta,timeouts_total,sampler_errors_total,server_errors_total,query_cancels_total,disk_used_kb,disk_avail_kb,disk_used_pct,data_dir_kb"
 
@@ -156,7 +158,9 @@ Run length / sampling:
   --hold-seconds DUR       Hold duration after ramp completes (default: 300;
                            accepts integer seconds or suffix s/m/h, e.g. 24h, 72h)
   --sample-interval SEC    Sample interval in seconds (default: 5)
-  --server-pid PID         Server PID to sample (pgrust is one process)
+  --server-pid PID         Server PID to sample. With pgrust's crash supervisor
+                           the supervisor and server child are two PIDs; pass
+                           --pgrep-pattern (or omit) to sum both
   --pgrep-pattern PATTERN  pgrep -f pattern for server processes; all matches are
                            summed (use for C PostgreSQL postmaster+backends)
                            Default discovery: pgrep -x postgres
@@ -829,14 +833,39 @@ spawn_ramp_step() {
 }
 
 stop_children() {
-    local pid
+    local pid any deadline
     if [ "${#CHILD_PIDS[@]}" -eq 0 ]; then
         return 0
     fi
+    # At normal run end, give clients a short grace period to finish the
+    # in-flight transaction and flush their summaries/error logs naturally
+    # before terminating them. Signal traps set CHILD_FAST_STOP=1 to skip it.
+    if [ "$CHILD_FAST_STOP" != "1" ]; then
+        deadline=$(( $(date +%s) + CHILD_EXIT_GRACE_SECONDS ))
+        while true; do
+            any=0
+            for pid in "${CHILD_PIDS[@]}"; do
+                if kill -0 "$pid" 2>/dev/null; then
+                    any=1
+                    break
+                fi
+            done
+            if [ "$any" = "0" ] || [ "$(date +%s)" -ge "$deadline" ]; then
+                break
+            fi
+            sleep 1
+        done
+    fi
+    any=0
     for pid in "${CHILD_PIDS[@]}"; do
-        kill -TERM "$pid" 2>/dev/null || true
+        if kill -0 "$pid" 2>/dev/null; then
+            kill -TERM "$pid" 2>/dev/null || true
+            any=1
+        fi
     done
-    sleep 1
+    if [ "$any" = "1" ]; then
+        sleep 1
+    fi
     for pid in "${CHILD_PIDS[@]}"; do
         if kill -0 "$pid" 2>/dev/null; then
             kill -KILL "$pid" 2>/dev/null || true
@@ -1168,9 +1197,9 @@ run_soak() {
     fi
     prepare_workload_scripts
     trap cleanup_on_exit EXIT
-    trap 'exit 130' INT
-    trap 'exit 143' TERM
-    trap 'exit 129' HUP
+    trap 'CHILD_FAST_STOP=1; exit 130' INT
+    trap 'CHILD_FAST_STOP=1; exit 143' TERM
+    trap 'CHILD_FAST_STOP=1; exit 129' HUP
 
     if ! prereq_checks; then
         fail_prereq "prerequisite checks failed"
