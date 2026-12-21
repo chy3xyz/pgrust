@@ -1,0 +1,253 @@
+# Live pgrust fault-injection drill results (experimental)
+
+Status: W28 deliverable (2026-12-22). First recorded live run of the gated
+`--target-flavor pgrust --experimental-pgrust` fault-injection path in
+`scripts/ops/fault_injection_drill.sh` against a real dev-profile pgrust build.
+These results are **experimental characterization on one macOS arm64 host and
+one debug build**; they are **not production evidence** and do not close the
+G1 fault-injection boundary. Native PostgreSQL 18 remains the verified
+reference path and the source of truth for data that cannot be lost.
+
+Related: `docs/production/fault-injection-matrix.md`,
+`scripts/ops/fault_injection_drill.sh`, `docs/production/live-verification.md`,
+`docs/runbooks/operations.md`, and `docs/production/verification-gaps.md`.
+
+## Build, host, and environment
+
+| Item | Value |
+|---|---|
+| Date (UTC) | 2026-12-21T20:44Z–20:45Z (local 2026-12-22 CST) |
+| Host | macOS 27.2.1 (Darwin 27.2.0, `aarch64-apple-darwin`), Apple arm64 |
+| Worktree | `/Users/nx3/ws_outrepo/pgrust-wt/w28-fault-pgrust`, branch `swarm/w28-fault-pgrust` |
+| pgrust build (read-only) | `/Users/nx3/ws_outrepo/pgrust-wt/w24-macos-build/target/debug` (w24 worktree HEAD `b655e5de864c34419d8e09afef7f11927e783593`) |
+| pgrust `postgres --version` | `pgrust 0.4-beta (PostgreSQL 18.6 compatible)` |
+| pgrust `initdb --version` | `initdb (pgrust) 18.6` |
+| pgrust `psql --version` | `psql (PostgreSQL) 18.6 (pgrust)` |
+| pgrust runtime identity | `PostgreSQL 18.6 (pgrust 0.4-beta, build bd3510b) on aarch64-apple-darwin, 64-bit` |
+| pgrust share tree | `<pgrust-bin>/share` (`postgres.bki`, timezone, etc. present) |
+| Official PG18 reference tools | `/Users/nx3/hb/bin`: `postgres`/`initdb`/`psql` `18.7 (Homebrew)` |
+| Shell/tools | GNU bash 3.2.57 (macOS system bash), ShellCheck 0.12.0, Python 3.9.6 |
+| Runtime baseline | `ulimit -s 65520`, `RUST_MIN_STACK=33554432`, `-c io_method=sync -c max_stack_depth=60000`, UTF8 cluster, trust auth on private unix socket, non-default ports `55800`–`55807` |
+
+The pgrust dev debug build emits non-fatal startup log noise (`cost profile:
+reference (a debug build)...`, file-descriptor budget, CPU affinity, gravity
+catalog/cache warming, memory watchdog). It did not affect the drill results.
+
+## Harness changes (safe, pgrust-path only; no Rust product changes)
+
+`scripts/ops/fault_injection_drill.sh` assumed native PostgreSQL 18 in several
+places that do not match pgrust. Only the gated pgrust path was adapted;
+native PG18 behavior was preserved and re-verified.
+
+1. **pgrust runtime baseline and share tree.** `init_cluster` and
+   `start_pg_server` now run pgrust `initdb`/`postgres` with
+   `ulimit -s 65520`, `RUST_MIN_STACK=33554432`, and server GUCs
+   `-c io_method=sync -c max_stack_depth=60000`. The staged share tree beside
+   the binaries (or `PGRUST_PGSHAREDIR`) is exported as `PGRUST_PGSHAREDIR` and
+   `PGRUST_TZDIR` when present. Native PG18 commands are unchanged.
+2. **pgrust psql flags and session naming.** pgrust `psql` rejects `-w`
+   (`psql: error: unrecognized option "-w"`) and ignores `PGAPPNAME` (sends
+   `argv[0]` as `application_name`). The harness adds a `psql_run` wrapper that
+   omits `-w` only for pgrust, and for pgrust prefixes the uncommitted-session
+   SQL with `SET application_name = 'fault-drill-uncommitted';` so
+   `pg_stat_activity` polling works.
+3. **Whole-process-tree crash semantics.** pgrust is a threaded server
+   generation behind a lightweight crash-supervisor parent (two OS processes,
+   no per-backend/checkpointer children). `crash_postmaster` still SIGKILLs the
+   top-level PID and its child(ren); `kill9` no longer requires observing a
+   child process for pgrust (it still records the observed count) and reports
+   the pgrust process-tree wording.
+4. **WAL/layout mode fixes.** `wal_truncate` and `wal_corruption` restarts now
+   go through `start_pg_server` so the pgrust env/GUC baseline applies on
+   restart too. The `wal_truncate` log matcher uses `PANIC:` (not bare
+   `PANIC`, which accidentally matched the Rust `panicked` line) and notes the
+   pgrust startup panic/abort when observed. The `wal_corruption` result text
+   names the target flavor instead of hard-coding PG18.
+5. **`checkpoint_interrupt` is an explicit pgrust SKIP.** pgrust's checkpointer
+   is an in-process thread, not a child process to `SIGSTOP`. The unadapted
+   path failed with `could not identify checkpointer child of postmaster pid
+   ...`; the harness now returns an explicit SKIP with the architectural reason
+   for pgrust (never counted as PASS). Native PG18 still runs the mode.
+6. **Gate unchanged.** `--target-flavor pgrust` without `--experimental-pgrust`
+   still exits `3`; pgrust runs remain marked experimental/NOT validated
+   evidence in Markdown/JSON reports. `--help` and doc examples were updated.
+
+## Live pgrust run and per-mode results
+
+Canonical command (fresh temp `OUT`; disposable run directory under `WORK` was
+kept only to capture the log excerpts below, then removed):
+
+```bash
+WORK=/private/var/folders/8k/pjmkcq61475bb6m4hxkvqdhw0000gn/T/opencode
+OUT=$(mktemp -d "$WORK/w28-pgrust-keep.XXXXXX")
+scripts/ops/fault_injection_drill.sh \
+  --target-flavor pgrust --experimental-pgrust \
+  --pg-bin /Users/nx3/ws_outrepo/pgrust-wt/w24-macos-build/target/debug \
+  --work-dir "$WORK" --port-base 55800 --timeout 60 \
+  --report "$OUT/pgrust-fault.md" --json-report "$OUT/pgrust-fault.json" \
+  --keep
+```
+
+Result: **exit 0**, overall `PASS_WITH_SKIPS` (4 PASS, 0 FAIL, 4 SKIP), 12 s.
+A second no-`--keep` run with the same options also exited 0 with the same
+4 PASS / 4 SKIP result and left no run directory or server processes behind.
+
+| Mode | Result | Seconds | Exact recorded detail |
+|---|---|---|---|
+| `kill9` | **PASS** | 3 | `kill -9 whole pgrust process tree (top-level crash supervisor + 1 server-generation child) dead; active uncommitted session thread died with the server process; restart recovered committed rows 1-2 and excluded uncommitted row 3; crash-recovery log present` |
+| `page_corruption` | **PASS** | 3 | `zeroed 64 bytes in heap block 1 (base/5/16384) with data checksums on; restart ready but SELECT failed rc=1 (ERROR:  invalid page in block 1 of relation "base/5/16384" ); log: page verification failed, calculated checksum 6816 but expected 5748` |
+| `wal_truncate` | **PASS** | 3 | `checkpoint WAL segment 000000010000000000000001 truncated at offset 7665784 (through checkpoint record at 0/174F870); restart exited rc=1 as expected; log:  could not locate a valid checkpoint record at 0/174F870; pgrust startup thread also panicked/aborted (Rust panic, signal 6) after reporting PANIC` |
+| `wal_corruption` | **PASS** | 3 | `corrupted 64 bytes at offset 7667776 of 000000010000000000000001; pgrust detected WAL corruption and stopped recovery (incorrect resource manager data checksum in record at 0/174FF20), server started with pre-checkpoint seed only (count=1, post-checkpoint transaction invisible)` |
+| `checkpoint_interrupt` | **SKIP** | 0 | `SKIP: pgrust runs the checkpointer as an in-process thread, not a separate child process; there is no checkpointer child to SIGSTOP, so the deterministic pending-checkpoint freeze cannot be injected without product fault hooks (observed process tree: top-level crash-supervisor parent + one server-generation child). Whole-process crash recovery is covered by kill9; pgrust pending/mid-checkpoint interruption remains NEEDS-VERIFICATION; not counted as PASS` |
+| `enospc` | **SKIP** | 0 | Explicit SKIP: ENOSPC needs a dedicated fault-injection/small filesystem or privileged mount; not simulated; not counted as PASS. |
+| `eio` | **SKIP** | 0 | Explicit SKIP: EIO needs dm-flakey/dm-error, scsi_debug, or another fault-injection block device; not simulated; not counted as PASS. |
+| `fsync` | **SKIP** | 0 | Explicit SKIP: fsync failure/power-loss needs block/syscall fault injection or a VM/power-cut harness; not simulated; not counted as PASS. |
+
+### Log excerpts
+
+`initdb` accepted `--data-checksums` (and enables checksums by default):
+
+```text
+Data page checksums are enabled.
+Success. You can now start the database server using:
+```
+
+`kill9` restart log (whole process tree killed; active session was an
+in-process thread):
+
+```text
+LOG:  starting pgrust 0.4-beta, build bd3510b (PostgreSQL 18.6 compatible)
+LOG:  database system was interrupted; last known up at 2026-12-22 04:44:41 CST
+LOG:  database system was not properly shut down; automatic recovery in progress
+LOG:  redo starts at 0/174FCB0
+LOG:  invalid record length at 0/17570C0: expected at least 24, got 0
+LOG:  database system is ready to accept connections
+```
+
+`page_corruption` query error and server log:
+
+```text
+ERROR:  invalid page in block 1 of relation "base/5/16384"
+
+LOG:  page verification failed, calculated checksum 6816 but expected 5748
+LOG:  invalid page in block 1 of relation "base/5/16384"
+```
+
+`wal_truncate` restart exited `rc=1`; pgrust reported the expected `PANIC`
+checkpoint failure but then aborted the startup thread with a Rust panic
+(`signal 6`), and the supervisor exited:
+
+```text
+LOG:  database system was interrupted; last known up at 2026-12-22 04:44:47 CST
+LOG:  could not read from WAL segment 000000010000000000000001, LSN 0/174E000, offset 7659520: read 6264 of 8192
+LOG:  invalid checkpoint record
+PANIC:  could not locate a valid checkpoint record at 0/174F870
+
+thread 'pg:startup:1002' (8249355) panicked at crates/backend/utils/error/elog/src/stack.rs:607:9:
+Box<dyn Any>
+LOG:  startup process (PID 1002) was terminated by signal 6: Abort trap: 6
+LOG:  shutting down due to startup process failure
+LOG:  database system is shut down
+```
+
+`wal_corruption` restart stopped redo at the corrupt record and served only the
+pre-checkpoint seed:
+
+```text
+LOG:  database system was interrupted; last known up at 2026-12-22 04:44:50 CST
+LOG:  database system was not properly shut down; automatic recovery in progress
+LOG:  redo starts at 0/174F818
+LOG:  incorrect resource manager data checksum in record at 0/174FF20
+LOG:  redo done at 0/174F8E8 ...
+LOG:  database system is ready to accept connections
+```
+
+A repeat run with a slightly different checkpoint offset (`corrupt_off` landed
+on an 8 KiB WAL page boundary) reported the other accepted corruption error
+instead: `invalid magic number FFFF in WAL segment 000000010000000000000001,
+LSN 0/1750000, offset 7667712`, stopped recovery the same way, and still served
+only the pre-checkpoint seed (`count=1`). Both are covered by the harness's WAL
+corruption matcher.
+
+`checkpoint_interrupt` was also attempted before adding the explicit pgrust
+SKIP; the unadapted harness failed exactly as expected for the thread model:
+
+```text
+fault_injection_drill.sh: [FAIL] checkpoint_interrupt (8s) - failed with exit status 1: could not identify checkpointer child of postmaster pid 67784 (re-run with --keep for logs)
+```
+
+## pgrust vs native PostgreSQL 18 differences observed
+
+- **Process model:** pgrust runs one multi-threaded server generation as a child
+  of a lightweight crash-supervisor parent process (observed 2 OS processes).
+  Backends/checkpointer are threads, not children. `kill -9` must kill the whole
+  process tree; the active uncommitted session dies with the server-generation
+  process, and restart recovery works (`database system was interrupted`,
+  `automatic recovery in progress`, `redo starts at`).
+- **Checksums:** pgrust `initdb` accepts `--data-checksums` and says
+  `Data page checksums are enabled.` by default; `SHOW data_checksums` is `on`.
+  Corrupt page detection, `ERROR: invalid page in block 1 of relation ...`, and
+  `page verification failed, calculated checksum ... but expected ...` match the
+  native PostgreSQL 18 behavior.
+- **WAL truncation/corruption:** detection messages and recovery-stop/serve-seed
+  behavior match PG18 semantics. On truncated checkpoint WAL, pgrust logs the
+  same `PANIC: could not locate a valid checkpoint record at ...` but then
+  additionally panics the startup thread (`Rust panic`, `terminated by signal
+  6: Abort trap: 6`) before the supervisor exits `rc=1`; native PG18 exits with
+  the PANIC path without a Rust panic. This is a product observation (not a
+  harness failure) and did not change the data-safety outcome.
+- **Tooling quirks:** pgrust `psql` does not implement `-w` and does not honor
+  `PGAPPNAME`; pgrust has no separate `pg_ctl`/checkpointer process. The harness
+  now handles these on the pgrust path only.
+- **Checkpointer interruption:** the deterministic `SIGSTOP` checkpointer-freeze
+  mode cannot be applied to an in-process checkpointer thread; it is explicitly
+  SKIPped for pgrust and remains unverified.
+
+## Harness validation
+
+- `bash -n scripts/ops/fault_injection_drill.sh` — OK (GNU bash 3.2.57).
+- `shellcheck scripts/ops/fault_injection_drill.sh` — OK (ShellCheck 0.12.0,
+  exit 0).
+- `scripts/ops/fault_injection_drill.sh --help` — OK (exit 0).
+- `scripts/ops/fault_injection_drill.sh --target-flavor pgrust --dry-run` —
+  **expected gate exit 3** (no `--experimental-pgrust`; no report/server made).
+- `scripts/ops/fault_injection_drill.sh --dry-run --modes kill9,enospc ...` —
+  exit 0, both modes reported SKIP/DRY_RUN, no server started, JSON valid.
+- `scripts/ops/fault_injection_drill.sh --target-flavor pgrust
+  --experimental-pgrust --pg-bin ... --modes kill9,checkpoint_interrupt
+  --dry-run ...` — exit 0, both modes SKIP/DRY_RUN, pgrust warning printed,
+  JSON valid.
+- Native PostgreSQL 18 regression after the edits (full default mode set):
+  `scripts/ops/fault_injection_drill.sh --pg-bin /Users/nx3/hb/bin --work-dir
+  ... --port-base 55820 --timeout 60 --report ... --json-report ...` — exit 0,
+  `PASS_WITH_SKIPS` (5 PASS, 0 FAIL, 3 SKIP, ~8 s): `kill9` (9 children),
+  `page_corruption`, `wal_truncate`, `wal_corruption`, `checkpoint_interrupt`
+  all PASS; `enospc`/`eio`/`fsync` explicit SKIP. Native behavior is unchanged.
+- `python3 scripts/ci/check_doc_paths.py` — OK (43 files, 2212 citations
+  checked, 0 missing).
+- Cleanup: no pgrust or PG18 drill processes remained; disposable run
+  directories and temp reports were removed; the w24 build tree was only read
+  and never modified.
+
+## Still NEEDS-VERIFICATION
+
+- **`checkpoint_interrupt` on pgrust:** pending/mid-checkpoint crash injection
+  on an in-process checkpointer thread (needs a product fault hook or a
+  deterministic load/crash harness); not covered by this run.
+- **ENOSPC, EIO, fsync failure, and true power loss** for both native PG18 and
+  pgrust: require privileged block/filesystem fault injection or a VM power-cut
+  harness; explicitly SKIPped here.
+- **Crash artifacts and supervisor behavior:** this run killed the whole process
+  tree and restarted manually; it did not exercise pgrust's internal
+  `restart_after_crash` generation restart, external supervisor crash JSON,
+  core dumps, or systemd restart policy.
+- **Build/host coverage:** one macOS arm64 dev/debug profile build. Release/full
+  builds (including columnar/`pgrcolumnar` data), Linux hosts, and staged
+  release tarballs are unverified.
+- **WAL tail truncation and partial-record edge cases:** existing open gap;
+  `wal_truncate` intentionally cuts through the checkpoint record. The pgrust
+  startup Rust panic/abort after `PANIC` should be reviewed by pgrust owners as
+  a quality/observability issue even though startup correctly failed nonzero.
+- **Concurrency/workload scope:** small single-table workloads only; no large
+  dirty-page checkpoint load, concurrent writers, or `fsync=on` power-loss
+  durability measurement.

@@ -17,9 +17,14 @@
 #   checkpoint_interrupt pending CHECKPOINT frozen then crash (postmaster kill)
 #   enospc | eio | fsync explicit SKIP (no reliable unprivileged simulation)
 #
-# pgrust path: --target-flavor pgrust requires --experimental-pgrust and is
-# gated/NEEDS-VERIFICATION until a built pgrust binary is available; no pgrust
-# runtime behavior is claimed by the native PostgreSQL 18 reference drills.
+# pgrust path: --target-flavor pgrust requires --experimental-pgrust and a
+# built pgrust bin dir (postgres, initdb, psql, staged share/) via --pg-bin.
+# The harness applies the pgrust runtime baseline (ulimit -s 65520,
+# RUST_MIN_STACK=33554432, -c io_method=sync -c max_stack_depth=60000),
+# adapts psql/session naming for pgrust's psql, treats kill -9 as killing the
+# whole process tree (crash-supervisor parent + server-generation child), and
+# explicitly SKIPs checkpoint_interrupt (in-process checkpointer thread).
+# pgrust results remain experimental and are never production evidence.
 #
 # Exit codes: 0 success (including explicit SKIPs; overall PASS_WITH_SKIPS),
 # 1 runtime/validation failure, 2 usage error, 3 pgrust path gated.
@@ -52,6 +57,10 @@ POSTGRES_BIN=""
 INITDB_BIN=""
 PSQL_BIN=""
 POSTGRES_VERSION_LINE=""
+PG_BIN_USE=""
+PGRUST_SHARE_DIR=""
+PGRUST_TZ_DIR=""
+UNCOMMITTED_SETUP_SQL=""
 
 RUN_DIR=""
 MODE_DETAIL_FILE=""
@@ -115,7 +124,9 @@ Modes (comma-separated, repeatable --modes; default: all):
   checkpoint_interrupt Freeze the checkpointer with SIGSTOP, issue CHECKPOINT,
                        kill -9 the postmaster and all children before the
                        checkpoint completes, restart and verify committed rows
-                       survive and the uncommitted row is absent.
+                       survive and the uncommitted row is absent. On pgrust
+                       this is an explicit SKIP: the checkpointer is an
+                       in-process thread, not a freezeable child process.
   enospc               Explicit SKIP: ENOSPC needs a dedicated fault-injection
                        filesystem or privileged small mount; not simulated.
   eio                  Explicit SKIP: EIO needs dm-flakey/dm-error, scsi_debug,
@@ -129,13 +140,21 @@ Options:
   --pg-bin DIR            Directory with PostgreSQL server/client binaries:
                           postgres, initdb, psql (or PG_BIN). Default: dir of
                           initdb on PATH, else /usr/lib/postgresql/18/bin.
+                          For pgrust, pass the built bin dir; its staged
+                          share/ tree is found beside the binaries or via
+                          PGRUST_PGSHAREDIR.
   --target-flavor native|pgrust
                           native (default): official PostgreSQL 18 reference.
-                          pgrust: gated; requires --experimental-pgrust and
-                          pgrust binaries via --pg-bin. NOT validated here.
+                          pgrust: gated experimental path; requires
+                          --experimental-pgrust and pgrust binaries via
+                          --pg-bin. NOT production evidence.
   --experimental-pgrust   Explicit acknowledgement for --target-flavor pgrust.
-                          pgrust fault-injection behavior remains
-                          NEEDS-VERIFICATION until a built binary is tested.
+                          The harness applies the pgrust runtime baseline
+                          (ulimit -s 65520, RUST_MIN_STACK=33554432,
+                          io_method=sync, max_stack_depth=60000) and adapts
+                          psql/session naming and whole-process-tree kill; it
+                          never changes pgrust product code or claims
+                          production validity.
   --work-dir DIR          Writable parent directory for disposable clusters
                           (or FAULT_DRILL_WORK_DIR; default TMPDIR or /tmp).
   --report FILE           Markdown report path (or FAULT_DRILL_REPORT).
@@ -157,6 +176,8 @@ Safety:
   - Disposable mktemp run directory under --work-dir, removed on exit unless
     --keep; server sockets are private unix sockets, listen_addresses='', trust
     auth, checksums enabled (initdb --data-checksums), non-default ports.
+  - For pgrust, the runtime baseline and share env above are applied by the
+    harness; pgrust initdb accepts --data-checksums and enables it by default.
   - Cleanup stops only processes started by this script.
   - Explicit SKIP modes never count as PASS; overall status is
     PASS_WITH_SKIPS when any mode is skipped.
@@ -368,6 +389,11 @@ fi
 if [ "$TARGET_FLAVOR" = native ] && [ "$EXPERIMENTAL_PGRUST" -eq 1 ]; then
     usage_error "--experimental-pgrust requires --target-flavor pgrust"
 fi
+if [ "$TARGET_FLAVOR" = pgrust ]; then
+    # pgrust psql ignores PGAPPNAME (it sends argv[0] as application_name),
+    # so name the drill's uncommitted session explicitly in its SQL.
+    UNCOMMITTED_SETUP_SQL="SET application_name = 'fault-drill-uncommitted'; "
+fi
 
 case "$TIMEOUT" in
     ''|*[!0-9]*) usage_error "--timeout must be a positive integer" ;;
@@ -475,6 +501,23 @@ check_native_tool() {
     printf '%s\n' "$version_line"
 }
 
+resolve_pgrust_share() {
+    local candidate=""
+    if [ -n "${PGRUST_PGSHAREDIR:-}" ] && [ -f "${PGRUST_PGSHAREDIR%/}/postgres.bki" ]; then
+        candidate=${PGRUST_PGSHAREDIR%/}
+    elif [ -f "$PG_BIN_USE/share/postgres.bki" ]; then
+        candidate="$PG_BIN_USE/share"
+    fi
+    if [ -n "$candidate" ]; then
+        PGRUST_SHARE_DIR=$(cd "$candidate" && pwd -P) || PGRUST_SHARE_DIR=$candidate
+        if [ -d "$PGRUST_SHARE_DIR/timezone" ]; then
+            PGRUST_TZ_DIR="$PGRUST_SHARE_DIR/timezone"
+        fi
+    else
+        warn "pgrust share tree not found under $PG_BIN_USE/share or PGRUST_PGSHAREDIR; relying on pgrust's built-in share lookup"
+    fi
+}
+
 check_pgrust_tool() {
     local label=$1 path=$2 version_line major
     if [ ! -x "$path" ]; then
@@ -507,6 +550,7 @@ else
     POSTGRES_VERSION_LINE=$(check_pgrust_tool postgres "$POSTGRES_BIN")
     check_pgrust_tool initdb "$INITDB_BIN" >/dev/null
     check_pgrust_tool psql "$PSQL_BIN" >/dev/null
+    resolve_pgrust_share
     warn "experimental pgrust fault-injection path enabled; this script's native PostgreSQL 18 assertions and process-kill assumptions are NOT validated against pgrust"
 fi
 
@@ -625,8 +669,30 @@ process_state() {
     fi
 }
 
+run_pgrust_initdb() {
+    local data=$1 log=$2
+    (
+        ulimit -s 65520 2>/dev/null || true
+        export RUST_MIN_STACK=33554432
+        if [ -n "$PGRUST_SHARE_DIR" ]; then
+            export PGRUST_PGSHAREDIR="$PGRUST_SHARE_DIR"
+        fi
+        if [ -n "$PGRUST_TZ_DIR" ]; then
+            export PGRUST_TZDIR="$PGRUST_TZ_DIR"
+        fi
+        exec "$INITDB_BIN" -D "$data" --no-locale --encoding=UTF8 \
+            -U postgres -A trust --data-checksums
+    ) >"$log" 2>&1
+}
+
 init_cluster() {
     local data=$1 log=$2
+    if [ "$TARGET_FLAVOR" = pgrust ]; then
+        if ! run_pgrust_initdb "$data" "$log"; then
+            die "initdb failed (see $log): $(tail -n 1 "$log" 2>/dev/null || true)"
+        fi
+        return 0
+    fi
     if ! "$INITDB_BIN" -D "$data" --no-locale --encoding=UTF8 \
             -U postgres -A trust --data-checksums >"$log" 2>&1; then
         die "initdb failed (see $log): $(tail -n 1 "$log" 2>/dev/null || true)"
@@ -636,11 +702,37 @@ init_cluster() {
 start_pg_server() {
     local data=$1 sock=$2 port=$3 log=$4
     shift 4
-    "$POSTGRES_BIN" -D "$data" -k "$sock" -p "$port" \
-        -c "listen_addresses=" -c log_min_messages=log \
-        -c fsync=on -c synchronous_commit=on -c log_checkpoints=on \
-        "$@" >>"$log" 2>&1 &
+    if [ "$TARGET_FLAVOR" = pgrust ]; then
+        (
+            ulimit -s 65520 2>/dev/null || true
+            export RUST_MIN_STACK=33554432
+            if [ -n "$PGRUST_SHARE_DIR" ]; then
+                export PGRUST_PGSHAREDIR="$PGRUST_SHARE_DIR"
+            fi
+            if [ -n "$PGRUST_TZ_DIR" ]; then
+                export PGRUST_TZDIR="$PGRUST_TZ_DIR"
+            fi
+            exec "$POSTGRES_BIN" -D "$data" -k "$sock" -p "$port" \
+                -c "listen_addresses=" -c log_min_messages=log \
+                -c fsync=on -c synchronous_commit=on -c log_checkpoints=on \
+                -c io_method=sync -c max_stack_depth=60000 \
+                "$@"
+        ) >>"$log" 2>&1 &
+    else
+        "$POSTGRES_BIN" -D "$data" -k "$sock" -p "$port" \
+            -c "listen_addresses=" -c log_min_messages=log \
+            -c fsync=on -c synchronous_commit=on -c log_checkpoints=on \
+            "$@" >>"$log" 2>&1 &
+    fi
     SERVER_PID=$!
+}
+
+psql_run() {
+    if [ "$TARGET_FLAVOR" = pgrust ]; then
+        "$PSQL_BIN" -X "$@"
+    else
+        "$PSQL_BIN" -X -w "$@"
+    fi
 }
 
 wait_pg_ready() {
@@ -653,7 +745,7 @@ wait_pg_ready() {
             tail -n 60 "$log" >&2 || true
             return 1
         fi
-        if PGCONNECT_TIMEOUT=5 "$PSQL_BIN" -X -w -h "$sock" -p "$port" \
+        if PGCONNECT_TIMEOUT=5 psql_run -h "$sock" -p "$port" \
                 -U postgres -d postgres -At -c "SELECT 1" >/dev/null 2>&1; then
             return 0
         fi
@@ -666,7 +758,7 @@ wait_pg_ready() {
 
 psql_at() {
     local sock=$1 port=$2 sql=$3
-    PGCONNECT_TIMEOUT=5 "$PSQL_BIN" -X -w -v ON_ERROR_STOP=1 \
+    PGCONNECT_TIMEOUT=5 psql_run -v ON_ERROR_STOP=1 \
         -h "$sock" -p "$port" -U postgres -d postgres -At -c "$sql"
 }
 
@@ -766,16 +858,16 @@ mode_kill9() {
         fail_mode "failed to insert post-checkpoint committed row: $(tail -n 1 "$dir/committed.log")"
     fi
 
-    PGAPPNAME=fault-drill-uncommitted "$PSQL_BIN" -X -w \
+    PGAPPNAME=fault-drill-uncommitted psql_run \
         -h "$sock" -p "$port" -U postgres -d postgres -At \
-        -c "BEGIN; INSERT INTO public.fault_items (id, note, val) VALUES (3, 'uncommitted-hidden', 30); SELECT pg_sleep(120); COMMIT;" \
+        -c "${UNCOMMITTED_SETUP_SQL}BEGIN; INSERT INTO public.fault_items (id, note, val) VALUES (3, 'uncommitted-hidden', 30); SELECT pg_sleep(120); COMMIT;" \
         >"$dir/uncommitted.log" 2>&1 &
     upid=$!
 
     active=0
     deadline=$(( $(date +%s) + TIMEOUT ))
     while [ "$(date +%s)" -lt "$deadline" ]; do
-        active=$(PGCONNECT_TIMEOUT=5 "$PSQL_BIN" -X -w -h "$sock" -p "$port" \
+        active=$(PGCONNECT_TIMEOUT=5 psql_run -h "$sock" -p "$port" \
             -U postgres -d postgres -At \
             -c "SELECT count(*) FROM pg_stat_activity WHERE application_name = 'fault-drill-uncommitted' AND state = 'active'" \
             2>/dev/null || true)
@@ -795,7 +887,7 @@ mode_kill9() {
     if [ "$CRASH_CHILDREN_SURVIVED" -ne 0 ]; then
         fail_mode "child process(es) survived SIGKILL (count=$CRASH_CHILDREN_SURVIVED, last=$CRASH_LAST_CHILD)"
     fi
-    if [ "$CRASH_CHILD_COUNT" -lt 1 ]; then
+    if [ "$TARGET_FLAVOR" = native ] && [ "$CRASH_CHILD_COUNT" -lt 1 ]; then
         fail_mode "no child processes were observed before kill -9 (cannot verify child kill/backend termination)"
     fi
 
@@ -815,7 +907,11 @@ mode_kill9() {
         fail_mode "restart log has no crash-recovery evidence (expected interrupted/redo message)"
     fi
     stop_server
-    pass_mode "kill -9 postmaster + $CRASH_CHILD_COUNT children (incl. active/uncommitted backend) all dead; restart recovered committed rows 1-2 and excluded uncommitted row 3; crash-recovery log present"
+    if [ "$TARGET_FLAVOR" = pgrust ]; then
+        pass_mode "kill -9 whole pgrust process tree (top-level crash supervisor + $CRASH_CHILD_COUNT server-generation child) dead; active uncommitted session thread died with the server process; restart recovered committed rows 1-2 and excluded uncommitted row 3; crash-recovery log present"
+    else
+        pass_mode "kill -9 postmaster + $CRASH_CHILD_COUNT children (incl. active/uncommitted backend) all dead; restart recovered committed rows 1-2 and excluded uncommitted row 3; crash-recovery log present"
+    fi
 }
 
 # --- Mode: page_corruption / torn_page --------------------------------------
@@ -925,7 +1021,7 @@ wal_new_log() {
 # --- Mode: wal_truncate -----------------------------------------------------
 
 mode_wal_truncate() {
-    local rc res startup_err
+    local rc res startup_err pgrust_abort_note=""
     wal_prepare_cluster wal_truncate
     if [ ! -f "$WAL_FILE" ]; then
         fail_mode "checkpoint WAL segment not found: $WAL_FILE"
@@ -943,11 +1039,7 @@ mode_wal_truncate() {
         fail_mode "failed to truncate WAL segment: $WAL_FILE"
     fi
 
-    "$POSTGRES_BIN" -D "$WAL_DATA" -k "$WAL_SOCK" -p "$WAL_PORT" \
-        -c "listen_addresses=" -c log_min_messages=log \
-        -c fsync=on -c synchronous_commit=on -c log_checkpoints=on \
-        >>"$WAL_LOG" 2>&1 &
-    SERVER_PID=$!
+    start_pg_server "$WAL_DATA" "$WAL_SOCK" "$WAL_PORT" "$WAL_LOG"
     res=""
     local deadline
     deadline=$(( $(date +%s) + TIMEOUT ))
@@ -956,7 +1048,7 @@ mode_wal_truncate() {
             res=EXITED
             break
         fi
-        if PGCONNECT_TIMEOUT=1 "$PSQL_BIN" -X -w -h "$WAL_SOCK" -p "$WAL_PORT" \
+        if PGCONNECT_TIMEOUT=1 psql_run -h "$WAL_SOCK" -p "$WAL_PORT" \
                 -U postgres -d postgres -At -c "SELECT 1" >/dev/null 2>&1; then
             res=READY
             break
@@ -983,11 +1075,14 @@ mode_wal_truncate() {
         fail_mode "server exited 0 after WAL truncation (expected nonzero recovery failure)"
     fi
     wal_new_log "$WAL_DIR/startup.log"
-    if ! grep -Eqi 'PANIC|could not locate a valid checkpoint record|invalid checkpoint record|could not read from WAL segment' "$WAL_DIR/startup.log"; then
+    if ! grep -Eqi 'PANIC:|could not locate a valid checkpoint record|invalid checkpoint record|could not read from WAL segment' "$WAL_DIR/startup.log"; then
         fail_mode "startup failed rc=$rc but log has no checkpoint/WAL recovery failure message"
     fi
-    startup_err=$(grep -Ei 'PANIC|could not locate a valid checkpoint record|invalid checkpoint record|could not read from WAL segment' "$WAL_DIR/startup.log" | tail -n 1 | sed 's/^.*: //')
-    pass_mode "checkpoint WAL segment $WAL_SEG truncated at offset $((WAL_OFF_CKPT + 8)) (through checkpoint record at $WAL_CKPT); restart exited rc=$rc as expected; log: $startup_err"
+    startup_err=$(grep -Ei 'PANIC:|could not locate a valid checkpoint record|invalid checkpoint record|could not read from WAL segment' "$WAL_DIR/startup.log" | tail -n 1 | sed 's/^.*: //')
+    if [ "$TARGET_FLAVOR" = pgrust ] && grep -Eq 'panicked at|startup process .* terminated by signal 6' "$WAL_DIR/startup.log"; then
+        pgrust_abort_note="; pgrust startup thread also panicked/aborted (Rust panic, signal 6) after reporting PANIC"
+    fi
+    pass_mode "checkpoint WAL segment $WAL_SEG truncated at offset $((WAL_OFF_CKPT + 8)) (through checkpoint record at $WAL_CKPT); restart exited rc=$rc as expected; log: $startup_err$pgrust_abort_note"
 }
 
 # --- Mode: wal_corruption ---------------------------------------------------
@@ -1010,11 +1105,7 @@ mode_wal_corruption() {
         fail_mode "failed to overwrite WAL record bytes at offset $corrupt_off in $WAL_FILE"
     fi
 
-    "$POSTGRES_BIN" -D "$WAL_DATA" -k "$WAL_SOCK" -p "$WAL_PORT" \
-        -c "listen_addresses=" -c log_min_messages=log \
-        -c fsync=on -c synchronous_commit=on -c log_checkpoints=on \
-        >>"$WAL_LOG" 2>&1 &
-    SERVER_PID=$!
+    start_pg_server "$WAL_DATA" "$WAL_SOCK" "$WAL_PORT" "$WAL_LOG"
     res=""
     local deadline
     deadline=$(( $(date +%s) + TIMEOUT ))
@@ -1023,7 +1114,7 @@ mode_wal_corruption() {
             res=EXITED
             break
         fi
-        if PGCONNECT_TIMEOUT=1 "$PSQL_BIN" -X -w -h "$WAL_SOCK" -p "$WAL_PORT" \
+        if PGCONNECT_TIMEOUT=1 psql_run -h "$WAL_SOCK" -p "$WAL_PORT" \
                 -U postgres -d postgres -At -c "SELECT 1" >/dev/null 2>&1; then
             res=READY
             break
@@ -1070,7 +1161,11 @@ mode_wal_corruption() {
     if [ "$out" != "1|1|0" ]; then
         fail_mode "WAL corruption was not safely handled: expected pre-checkpoint seed only (1|1|0 = count|seed|post-checkpoint-committed), got $out"
     fi
-    pass_mode "corrupted 64 bytes at offset $corrupt_off of $WAL_SEG; PG18 detected WAL corruption and stopped recovery ($corrupt_log), server started with pre-checkpoint seed only (count=1, post-checkpoint transaction invisible)"
+    if [ "$TARGET_FLAVOR" = pgrust ]; then
+        pass_mode "corrupted 64 bytes at offset $corrupt_off of $WAL_SEG; pgrust detected WAL corruption and stopped recovery ($corrupt_log), server started with pre-checkpoint seed only (count=1, post-checkpoint transaction invisible)"
+    else
+        pass_mode "corrupted 64 bytes at offset $corrupt_off of $WAL_SEG; PG18 detected WAL corruption and stopped recovery ($corrupt_log), server started with pre-checkpoint seed only (count=1, post-checkpoint transaction invisible)"
+    fi
 }
 
 # --- Mode: checkpoint_interrupt --------------------------------------------
@@ -1082,6 +1177,11 @@ mode_checkpoint_interrupt() {
     local port sock upid ckpid args state
     local deadline active cpid ck_starts_before ck_completes_before ck_starts_after ck_completes_after
     local out expected
+
+    if [ "$TARGET_FLAVOR" = pgrust ]; then
+        printf '%s\n' "SKIP: pgrust runs the checkpointer as an in-process thread, not a separate child process; there is no checkpointer child to SIGSTOP, so the deterministic pending-checkpoint freeze cannot be injected without product fault hooks (observed process tree: top-level crash-supervisor parent + one server-generation child). Whole-process crash recovery is covered by kill9; pgrust pending/mid-checkpoint interruption remains NEEDS-VERIFICATION; not counted as PASS" >"$MODE_DETAIL_FILE"
+        exit 99
+    fi
 
     port=$(port_for_mode checkpoint_interrupt)
     sock="$RUN_DIR/s-$port"
@@ -1101,15 +1201,15 @@ mode_checkpoint_interrupt() {
         fail_mode "failed to insert post-checkpoint workload: $(tail -n 1 "$dir/committed.log")"
     fi
 
-    PGAPPNAME=fault-drill-uncommitted "$PSQL_BIN" -X -w \
+    PGAPPNAME=fault-drill-uncommitted psql_run \
         -h "$sock" -p "$port" -U postgres -d postgres -At \
-        -c "BEGIN; INSERT INTO public.fault_ckpt (id, note, val) VALUES (9999, 'uncommitted-hidden', 99); SELECT pg_sleep(120); COMMIT;" \
+        -c "${UNCOMMITTED_SETUP_SQL}BEGIN; INSERT INTO public.fault_ckpt (id, note, val) VALUES (9999, 'uncommitted-hidden', 99); SELECT pg_sleep(120); COMMIT;" \
         >"$dir/uncommitted.log" 2>&1 &
     upid=$!
     active=0
     deadline=$(( $(date +%s) + TIMEOUT ))
     while [ "$(date +%s)" -lt "$deadline" ]; do
-        active=$(PGCONNECT_TIMEOUT=5 "$PSQL_BIN" -X -w -h "$sock" -p "$port" \
+        active=$(PGCONNECT_TIMEOUT=5 psql_run -h "$sock" -p "$port" \
             -U postgres -d postgres -At \
             -c "SELECT count(*) FROM pg_stat_activity WHERE application_name = 'fault-drill-uncommitted' AND state = 'active'" \
             2>/dev/null || true)
