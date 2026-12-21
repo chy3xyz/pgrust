@@ -1628,9 +1628,11 @@ info "verification OK: databases=$RESTORE_COUNT tables=$TOTAL_TABLES checksums=$
 info "stopping temporary new pgrust server"
 stop_target_server
 if [ -f "$RUN_DIR/postgres.log" ] && [ -s "$RUN_DIR/postgres.log" ]; then
-    if grep -qiE 'FATAL|PANIC|ERROR' "$RUN_DIR/postgres.log" 2>/dev/null; then
-        warn "temporary server log contains ERROR/FATAL/PANIC lines; inspect $RUN_DIR/postgres.log (or keep logs with --keep):"
-        grep -iE 'FATAL|PANIC|ERROR' "$RUN_DIR/postgres.log" 2>/dev/null | tail -n 10 >&2 || true
+    log_problems=$(grep -E '(^|[[:space:]])(ERROR|FATAL|PANIC):' "$RUN_DIR/postgres.log" 2>/dev/null \
+        | grep -vE 'FATAL:[[:space:]]+terminating connection due to administrator command' || true)
+    if [ -n "$log_problems" ]; then
+        warn "temporary server log contains ERROR/FATAL/PANIC lines; inspect $RUN_DIR/postgres.log (use --keep to preserve logs):"
+        printf '%s\n' "$log_problems" | tail -n 10 >&2 || true
     fi
 fi
 
