@@ -16,6 +16,10 @@ Related documents:
 
 - `docs/architecture/format-and-upgrade-policy.md` — format versions, upgrade
   path matrix, downgrade stance, open questions.
+- `docs/production/upgrade-live-results.md` — live macOS validation of
+  `preflight_upgrade.sh` and `logical_upgrade.sh` (same-release pgrust 0.4
+  round-trip; cross-version, downgrade, and native PG18 paths still
+  NEEDS-VERIFICATION).
 - `docs/runbooks/backup-restore-pitr.md` — logical backup, restore drill, PITR,
   rollback decision tree and drill log template.
 - `docs/runbooks/operations.md` — runtime baseline, systemd/supervisor,
@@ -237,6 +241,10 @@ Notes and interpretation:
   skips all SQL checks; the v0.3 magic scan is opt-in, reads `base/*` only
   (default tablespace) and can be slow on large clusters. Archive the JSON
   report with the change ticket.
+- Live validation: a disposable pgrust 0.4-beta run on macOS confirmed online
+  and offline PASS/WARN/FAIL plus JSON output, and an offline preflight left
+  the stopped data directory byte-, size-, and mtime-identical; see
+  `docs/production/upgrade-live-results.md` for exact commands and results.
 
 ## 5. Choose the upgrade path
 
@@ -298,7 +306,10 @@ release notes and preflight show all format identifiers unchanged.
      majors);
    - official PG18 `pg_dump`, `pg_restore`, `psql`;
    - target pgrust `postgres`/`initdb` with PostgreSQL 18.6 compatibility and
-     `share/` tree;
+     `share/` tree; the script targets pgrust only and rejects native PG18
+     binaries as `--new-pgrust-bin` (native PG18 as a restore target requires a
+     separate manual path/columnar decision and is not handled by
+     `logical_upgrade.sh`);
    - for pgrust `pgrcolumnar` tables: rehearse that official PG18 `pg_dump`
      can dump the source columnar tables and `pg_restore` restores them into
      the target pgrust (`CREATE ACCESS METHOD pgrcolumnar` is user-defined and
@@ -398,7 +409,10 @@ logs/socket for inspection). The script performs:
    extension names and versions (allowing a target version change only when
    it equals the target share `default_version`, reported as an extension
    upgrade); runs `--table`/`--expect-*`/`--verify-sql` assertions.
-6. **Stop and retain:** stops the temporary server gracefully; prints
+6. **Stop and retain:** stops the temporary server gracefully; scans its log
+   for genuine `ERROR:`/`FATAL:`/`PANIC:` severity lines (excluding the normal
+   shutdown `terminating connection due to administrator command`) and warns if
+   found (use `--keep` to preserve logs for inspection); prints
    `LOGICAL_UPGRADE_OK ...`, the new data directory, dump directory, and
    manual cutover instructions. It **never** switches over traffic and never
    deletes the old or new data directory. Unless `--keep`, it removes only its
