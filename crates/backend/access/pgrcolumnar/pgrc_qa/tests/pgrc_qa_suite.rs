@@ -15,6 +15,8 @@
 mod t_clog_fence;
 #[path = "dict_gather.rs"]
 mod t_dict_gather;
+#[path = "dml_compaction.rs"]
+mod t_dml_compaction;
 #[path = "framed_view.rs"]
 mod t_framed_view;
 #[path = "grain_ladder.rs"]
