@@ -176,6 +176,18 @@ deliverables are merged/present here (list follow-ups only when verified).
 
 ### Goal status
 
+**Live verification update (2026-12-22):** a macOS arm64 dev-profile build
+(after W24 portability fixes) passed the live smoke harness (11 PASS / 0 FAIL /
+2 SKIP), live pgrust logical replication/physical standby (`--no-promote`)
+drills, live backup/restore and same-release logical upgrade drill, short
+connection soak, and the full `pgrc_qa` suite (43 passed). Experimental pgrust
+fault injection passed `kill9`, `page_corruption`, `wal_truncate`,
+`wal_corruption` and skipped `checkpoint_interrupt`/ENOSPC/EIO/fsync. Linux and
+release/full-feature builds, GitHub Actions execution, promotion/failover,
+PITR, 5k Linux soak, cross-version upgrades, and privileged fault injection
+remain open; see `docs/production/README.md` for the detailed live table.
+
+
 | Goal | Delivered artifacts/evidence | Remaining exit-gate gaps (not green) |
 |---|---|---|
 | **G0 — Reproducible verification foundation** | `.github/workflows/nightly.yml`; `scripts/ci/verify-all.sh`; `scripts/check.sh`; `docs/production/verification-gaps.md`; `proofs/LEDGER-REPAIR-NOTES.md`; `scripts/ci/security_ratchet.py`; `scripts/ci/check_doc_paths.py`; `scripts/ci/native-pg18-drills.sh`. | Exit gate not met. `regress/isolation-overlay/` still has no runner (lane exits 78); full `proofs/run-suite.sh` tiers and `proofs/check-suite-names.py` not wired; crash-simulator/fuzzgen live modes not wired; full 943-member workspace tests and sanitizers not wired; live pgrust drills not wired (native PG18 reference drills run in `postgres:18`); no GitHub Actions run pass/fail artifacts recorded in this checkout; headline perf claims unverified. |

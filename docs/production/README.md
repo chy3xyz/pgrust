@@ -37,6 +37,49 @@ with a documented command and pinned environment.
 | **G3 — Replication, connection scale, and columnar productionization** | 72h soak stable; failover drill with bounded loss; columnar DML/compaction differential green | **Harness/snapshot only; exit gate not met.** W6 `scripts/replication/*` + `docs/runbooks/replication-failover.md`; W8 `scripts/soak/*` + `docs/production/soak-and-connection-testing.md`; W9 `docs/production/columnar-readiness.md`, `docs/production/columnar-test-plan.md`, and new `pgrc_qa` test source. | No live pgrust replication/failover drill report; pgrust-side replication/columnar runtime paths **NEEDS-VERIFICATION**; no 5k Linux validation or 24–72h soak run; ≤1 MB/connection target not met; W8 harness not CI-wired; `pgrcolumnar` tests not built/run in this checkout (cargo offline resolution failed; rustfmt only); columnar `ON CONFLICT`/`MERGE` remain refused; backup/PITR/replication consistency for columnar unverified. |
 | **G4 — Ecosystem, upgrades, and productization** | External audit closed; upgrade drills from prior version and native PG18; reproducible performance claims; support/compliance published | **Partial scaffolding; exit gate not met.** W10 ADR (Proposed), compatibility matrix, ecosystem gap analysis; W7 format/upgrade policy + upgrade runbook/tooling; W11 reproducible benchmark driver, synthetic query suite, methodology; W12 release engineering docs/scripts/workflow/checklist/changelog. | ADR awaiting ratification and per-extension catalog not built; no upgrade drill results; benchmark/columnar/replication/soak runtime paths **NEEDS-VERIFICATION**; no benchmark CI gate/baselines and README performance claims remain unverified; no SBOM, signing/notarization, provenance attestations, pinned cargo-audit, Docker publish automation, or verified glibc floor; no support/LTS policy or external security audit; W12 workflow not run in this checkout. |
 
+## Live verification update (W13–W28, 2026-12-22)
+
+On macOS arm64, a dev-profile pgrust build (PostgreSQL 18.6-compatible,
+`pgrust 0.4-beta`, build id `bd3510b`, built after the macOS portability fixes
+in W24) was started and exercised for the first time. This evidence is a
+macOS/dev-build smoke baseline, **not** production certification; Linux and
+release/full-feature builds plus GitHub Actions execution remain
+NEEDS-VERIFICATION.
+
+| Area | Live/automated evidence | Status / remaining gaps |
+|---|---|---|
+| Build (macOS) | W24 portability fixes across 12 files; `cargo check`/dev `cargo build` pass; `scripts/ci/live-pgrust-drills.sh` PASS_WITH_SKIPS (11 PASS / 0 FAIL / 2 SKIP) | Release/full (`main_main/full`) needs `libre2`/`pkg-config` on host; Linux build/live smoke workflow added in W29 (not yet executed); no macOS release build evidence |
+| Core / encoding | `core_version`, `core_dml`, `core_transaction`, `core_types`, `core_encoding_gate` PASS; SQL_ASCII rejected per UTF8-only ruling | Broader SQL regression/isolation corpus still not runnable (`regress/isolation-overlay/` runner absent) |
+| Columnar | `pgrcolumnar` live access-method CRUD PASS; full `pgrc_qa` suite **43 passed / 0 failed** (including 3 new `t_dml_compaction` tests) | Compaction under concurrency, Parquet, backup/PITR/replication consistency, ON CONFLICT/MERGE still NEEDS-VERIFICATION |
+| Backup / restore / upgrade | `backup_logical.sh` pgrust dump + native PG18 restore drill PASS; preflight online 34 PASS/4 WARN/0 FAIL, offline 23 PASS/2 WARN/0 FAIL read-only; logical upgrade pgrust→pgrust `LOGICAL_UPGRADE_OK` PASS (3 DB/5 tables/5 checksums) | pgrust PITR gated; cross-version/downgrade/native PG18↔pgrust, v0.3 columnar dump tooling, format marker open |
+| Fault injection | Native PG18 `postgres:18` drill 5 PASS / 3 explicit SKIP; experimental pgrust drill 4 PASS / 4 SKIP (`kill9`, `page_corruption`, `wal_truncate`, `wal_corruption` PASS) | pgrust `checkpoint_interrupt` (in-process checkpointer thread), ENOSPC/EIO/fsync/power-loss require privileged/VM fault lab; startup logs Rust panic/abort after PANIC on truncated WAL (data-safety outcome preserved) |
+| Replication | Official PG18.7 publisher → pgrust logical subscription drill PASS (initial sync/DML/caveats), snapshot-fallback PASS, physical streaming standby + catch-up PASS with `--no-promote` | Gated/experimental promotion/failover not run; sustained streaming, reconnect, TLS/SCRAM, Linux/release builds unverified |
+| Observability | Live `healthcheck.sh --json` returns healthy; W20 aux bridge + admission-stats watcher parser with 11 unit/mock tests; 39 alerts, no CONTRACT-UNAVAILABLE rules | Aux metrics need opt-in `pgrust.instance_aux` + PKI + bridge timer; no live Prometheus/postgres_exporter/promtool validation |
+| Connection/soak | Short macOS dev soak (100/300 idle, 100+16 active): 0 errors/timeouts, child ~1.82 MB/conn, ~107k tps mixed; harness child-flush bug fixed | Not 24–72h, not 5k Linux, release/Linux memory floor differs; short-run slope non-zero and not extrapolated as leak |
+| Security / macOS CI | W20/W23/W24/W29 follow-ups; macOS nightly static gates workflow added; security ratchet baseline committed | GitHub Actions runs not observed here; external audit, signing/SBOM/provenance, online cargo-deny/audit baseline still TODO |
+
+## Follow-up workstreams (W13–W29)
+
+| ID | Deliverable |
+|---|---|
+| W13 | Observability exporter/watcher layer (`postgres_exporter.yml`, `pgrust_metrics_watcher.py/.sh`) |
+| W14 | Production docs index + freshness reconciliation (this index, GOALS, matrix, gap analysis, README pointer) |
+| W15 | Nightly `script-gates` job; `script-lint`/`script-dry-runs` lanes |
+| W16 | Proof ledger repair (211 duplicates removed, 44 PG18.6 catalog extras classified; `proofs-ledger` gate) |
+| W17 | Security/panic static ratchet + baseline + `security-ratchet` lane |
+| W18 | Documentation path gate `scripts/ci/check_doc_paths.py`, allowlist, restored `scripts/check.sh` shim |
+| W19 | Nightly native PostgreSQL 18 reference drills (`scripts/ci/native-pg18-drills.sh`, `postgres:18`) |
+| W20 | `pgrust.instance_aux` mTLS JSON→Prometheus bridge; admission-stats log metrics; alerts gap closure |
+| W21 | Native PG18 fault-injection drill (`scripts/ops/fault_injection_drill.sh`) wired into nightly native drills |
+| W22 | Reusable live pgrust harness (`scripts/ci/live-pgrust-drills.sh`) + `docs/production/live-verification.md` |
+| W23 | macOS arm64 nightly static-gates workflow (`.github/workflows/macos.yml`) |
+| W24 | macOS libc/portability fixes (12 Rust files) + `docs/production/macos-build-notes.md` |
+| W25 | Live pgrust replication validation results (`docs/production/replication-live-results.md`) |
+| W26 | Live pgrust upgrade/preflight validation results + logical-upgrade log-scan fix |
+| W27 | Live short connection soak validation + child log-flush fix (`docs/production/soak-live-results.md`) |
+| W28 | Experimental pgrust fault-injection results (`docs/production/fault-injection-pgrust-results.md`) |
+| W29 | Linux live-smoke workflow (`.github/workflows/live-smoke.yml`) pending merge/execution |
+
 ## Workstream status (W1–W12)
 
 W1–W12 are merged, plus follow-ups W13–W19 and W23: observability exporter/watcher
