@@ -201,6 +201,15 @@ surfaced, not faked: `scripts/ci/verify-all.sh --lane isolation-overlay`
 prints `GAP:` and exits **78**; the nightly `static-gates` job asserts that
 documented GAP status and emits a GitHub warning annotation.
 
+W31 note: a separate live upstream SQL regression runner now exists at
+`scripts/regress/run-sql-regression.sh`, with baseline results in
+`docs/production/sql-regression-live-results.md`. It runs the vendored
+`crates/postgres-18.6-reference/src/test/regress` SQL corpus with real
+`pg_regress` against a disposable pgrust cluster (using official PG18 `psql`
+because pgrust `psql` rejects `-a`, and explicitly excluding C `regress.so`
+tests). It does **not** provide the missing isolation-overlay driver above;
+that gap remains open.
+
 ### 2. Full `proofs/run-suite.sh` tiers — too large for nightly
 
 `proofs/run-suite.sh` is present and executable but:
