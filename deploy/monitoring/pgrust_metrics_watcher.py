@@ -4,8 +4,9 @@
 Emits pgrust_* metrics that cannot be obtained from the SQL views alone:
   * supervisor crash artifacts (crashes.jsonl) and supervisor/server/systemd
     log lines (crash, memory watchdog, governor, cancel, slow query, connection
-    queue timeout events), with persistent per-file line offsets / journal
-    cursor so restarts do not double count;
+    queue timeout events, and `pgrust: admission stats` NOTICE gauges for
+    connection queue depth/active queries), with persistent per-file line
+    offsets / journal cursor so restarts do not double count;
   * backup / restore-drill / PITR-drill report status and last-success time;
   * filesystem usage for PGDATA, pg_wal, log, artifact, report, and extra paths;
   * healthcheck.sh --json exit code (executed as configured);
@@ -58,6 +59,13 @@ CANCEL_PATTERNS = (
 )
 TERMINATE_PATTERN = "terminating the session of pid"
 QUEUE_TIMEOUT_PATTERN = "connection admission queue: timeout after "
+# Exact NOTICE emitted by `psql -c 'pgrust: admission stats'` (see
+# crates/backend/tcop/postgres/src/simple_query.rs: admission_stats_command).
+ADMISSION_STATS_RE = re.compile(
+    r"admission stats: max_active_queries active=(\d+) waiters=(\d+) "
+    r"total_waits=(\d+) total_wait_ms=(\d+) \| connection_queue queued=(\d+) "
+    r"total_queued=(\d+) served=(\d+) timeouts=(\d+) hangups=(\d+)"
+)
 
 REPORT_KINDS = {
     "backup": {
@@ -101,9 +109,27 @@ COUNTER_HELP = {
     ),
 }
 
+ADMISSION_FIELDS = (
+    "active",
+    "waiters",
+    "total_waits",
+    "total_wait_ms",
+    "queued",
+    "total_queued",
+    "served",
+    "timeouts",
+    "hangups",
+)
+
 
 def new_state():
-    return {"version": STATE_VERSION, "files": {}, "counters": {}, "reports": {}}
+    return {
+        "version": STATE_VERSION,
+        "files": {},
+        "counters": {},
+        "reports": {},
+        "admission": {},
+    }
 
 
 def counter_key(labels):
@@ -443,7 +469,8 @@ class Watcher:
             )
             return new_state()
         state.setdefault("version", STATE_VERSION)
-        for key in ("files", "counters", "reports"):
+        state.setdefault("admission", {})
+        for key in ("files", "counters", "reports", "admission"):
             if not isinstance(state.get(key), dict):
                 self.warn(
                     "state file %s has invalid %s; resetting that section"
@@ -519,6 +546,15 @@ class Watcher:
             self.add_counter(
                 "pgrust_connection_queue_timeouts_total", {"source": source}
             )
+        admission = ADMISSION_STATS_RE.search(line)
+        if admission:
+            record = {
+                field: int(value)
+                for field, value in zip(ADMISSION_FIELDS, admission.groups())
+            }
+            record["observed_at"] = int(time.time())
+            record["source"] = source
+            self.state["admission"] = record
 
     def process_crash_jsonl_line(self, line, source):
         stripped = line.strip()
@@ -847,6 +883,54 @@ class Watcher:
                 if previous is None or ts > previous:
                     bucket["last_success_timestamp_seconds"] = ts
 
+    def add_admission_families(self, families):
+        bucket = self.state.get("admission")
+        if not isinstance(bucket, dict):
+            return
+        samples = (
+            (
+                "pgrust_connection_queue_depth",
+                "Connection admission queue queued count from latest "
+                "'pgrust: admission stats' NOTICE (D6 queue depth)",
+                "queued",
+            ),
+            (
+                "pgrust_admission_queue_depth",
+                "Alias of pgrust_connection_queue_depth from latest "
+                "'pgrust: admission stats' NOTICE (queued count)",
+                "queued",
+            ),
+            (
+                "pgrust_admission_active_queries",
+                "Active queries at the admission gate from latest "
+                "'pgrust: admission stats' NOTICE",
+                "active",
+            ),
+            (
+                "pgrust_admission_stats_waiters",
+                "Gate waiters from latest 'pgrust: admission stats' NOTICE",
+                "waiters",
+            ),
+            (
+                "pgrust_admission_stats_total_wait_ms",
+                "Cumulative admission-gate wait milliseconds from latest "
+                "'pgrust: admission stats' NOTICE",
+                "total_wait_ms",
+            ),
+            (
+                "pgrust_admission_stats_observed_timestamp_seconds",
+                "Unix timestamp when the watcher parsed the latest "
+                "'pgrust: admission stats' NOTICE",
+                "observed_at",
+            ),
+        )
+        for metric, help_text, field in samples:
+            value = bucket.get(field)
+            if isinstance(value, int) and not isinstance(value, bool):
+                add_sample(
+                    families, metric, help_text, "gauge", {}, value
+                )
+
     def add_report_families(self, families):
         reports_state = self.state["reports"]
         for kind in ("backup", "restore_drill", "pitr_drill"):
@@ -1141,6 +1225,7 @@ class Watcher:
         families = {}
         self.add_counter_families(families)
         self.add_report_families(families)
+        self.add_admission_families(families)
 
         healthcheck_code = self.collect_healthcheck()
         if healthcheck_code is not None:

@@ -1,0 +1,39 @@
+# /etc/systemd/system/pgrust-aux-bridge.service
+#
+# Oneshot cycle for deploy/monitoring/pgrust_aux_bridge.sh, triggered by
+# pgrust-aux-bridge.timer. Scrapes the opt-in pgrust.instance_aux endpoint
+# GET /v1/status over mutual TLS (read-only; no mutating aux routes are used)
+# and writes pgrust_instance_aux_* metrics to the node_exporter textfile
+# collector. Install scripts under /usr/local/lib/pgrust/:
+#   pgrust_aux_bridge.sh pgrust_aux_bridge.py
+# The service user must be able to read the aux CA and client cert/key files
+# and write the textfile/state directories; adjust User/Group and paths.
+[Unit]
+Description=pgrust instance aux status bridge (node_exporter textfile)
+Documentation=file:/usr/local/lib/pgrust/README.md
+After=local-fs.target
+
+[Service]
+Type=oneshot
+User=postgres
+Group=postgres
+
+# /var/lib/pgrust-monitoring is created/chowned by systemd (StateDirectory).
+StateDirectory=pgrust-monitoring
+StateDirectoryMode=0750
+
+ProtectSystem=full
+ProtectHome=true
+PrivateTmp=true
+NoNewPrivileges=true
+
+ExecStart=/usr/local/lib/pgrust/pgrust_aux_bridge.sh --once \
+  --url https://127.0.0.1:9432/v1/status \
+  --ca-file /etc/pgrust/tls/aux-ca.crt \
+  --cert-file /etc/pgrust/tls/aux-client.crt \
+  --key-file /etc/pgrust/tls/aux-client.key \
+  --timeout 5 \
+  --output /var/lib/node_exporter/textfile_collector/pgrust_aux_bridge.prom \
+  --state-file /var/lib/pgrust-monitoring/aux-bridge-state.json
+
+TimeoutStartSec=15s

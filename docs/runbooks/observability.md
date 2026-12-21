@@ -11,14 +11,21 @@ compatible) deployment on a VPS. Companion files:
   metrics named in `alerts.yml`.
 - `deploy/monitoring/pgrust_metrics_watcher.sh` (and `.py`) — one-shot/daemon
   watcher writing Prometheus textfile metrics atomically for crash/log
-  counters, healthcheck exit code, backup/restore/PITR drill reports, disk
+  counters, `pgrust: admission stats` NOTICE gauges (queue depth/active
+  queries), healthcheck exit code, backup/restore/PITR drill reports, disk
   usage, and TLS certificate expiry.
-- `deploy/monitoring/pgrust-watcher.service` / `.timer` — example systemd
-  oneshot timer wiring for the watcher.
+- `deploy/monitoring/pgrust_aux_bridge.sh` (and `.py`) — one-shot/daemon
+  read-only mTLS bridge scraping `pgrust.instance_aux` `GET /v1/status` into
+  `pgrust_instance_aux_*` Prometheus textfile metrics atomically.
+- `deploy/monitoring/pgrust-watcher.service` / `.timer` and
+  `deploy/monitoring/pgrust-aux-bridge.service` / `.timer` — example systemd
+  oneshot timer wiring for the watcher and aux bridge.
+- `deploy/monitoring/tests/test_monitoring.py` — stdlib unittest fixture and
+  local mTLS mock-server regressions for both wrappers.
 - `deploy/monitoring/README.md` — deployment wiring, Prometheus scrape
   example, metric-to-alert map, and known gaps.
 - `deploy/monitoring/alerts.yml` — Prometheus alerting rules with the metric
-  sources and remaining `CONTRACT-UNAVAILABLE` rules called out inline.
+  sources called out inline (no remaining `CONTRACT-UNAVAILABLE` rules).
 - `deploy/monitoring/queries.sql` — verified read-only SQL for `psql` or manual
   evidence capture.
 - `docs/runbooks/operations.md` — install, systemd/supervisor, shutdown,
@@ -45,16 +52,20 @@ Owned elsewhere (handoff pointers, not duplicated here):
   `scripts/soak/` (W8).
 
 > **Honesty note.** pgrust has **no built-in Prometheus exporter, no `/metrics`
-> endpoint, and no bundled dashboards**. The `deploy/monitoring/` layer now
-> ships the configuration and wrapper scripts that turn real SQL/log/drill
-> signals into the `pgrust_*` contract metrics in `alerts.yml`, but the
-> operator must run external `postgres_exporter` and `node_exporter` (textfile
-> collector) processes. Every alert now has either a concrete configured source
-> or is explicitly marked `CONTRACT-UNAVAILABLE` (instance aux mTLS bridge and
-> live connection-queue depth); see §8 and `deploy/monitoring/README.md`.
-> Queries and scripts were verified against source/catalog and synthetic
-> artifacts; **no live pgrust server or exporter was run** as part of W5/W13.
-> Run `deploy/monitoring/queries.sql`/`metrics_queries.sql` on a scratch server
+> endpoint, and no bundled dashboards**. The `deploy/monitoring/` layer ships
+> the configuration and wrapper scripts that turn real SQL/log/drill and
+> optional instance_aux JSON signals into the `pgrust_*` contract metrics in
+> `alerts.yml`, but the operator must run external `postgres_exporter` and
+> `node_exporter` (textfile collector) processes and wire the opt-in sources.
+> Every alert now has a shipped concrete source or operator-deployed bridge
+> (instance aux mTLS bridge for `pgrust_instance_aux_*`; watcher parsing of
+> `pgrust: admission stats` NOTICE lines for `pgrust_connection_queue_depth`).
+> Metrics stay absent (alerts silent) until the corresponding source is
+> enabled/configured; see §8 and `deploy/monitoring/README.md`. Queries and
+> scripts were verified against source/catalog, synthetic artifacts, and a
+> local temporary mTLS mock server; **no live pgrust server, exporter, or
+> Prometheus was run** as part of W5/W13/W20. Run
+> `deploy/monitoring/queries.sql`/`metrics_queries.sql` on a scratch server
 > before depending on optional views/extensions.
 
 ---
@@ -142,7 +153,12 @@ Verified observability surfaces:
   total waits/wait ms for the gate and queued/total_queued/served/timeouts/
   hangups for the queue. It is a pgrust simple-query debug command, **not
   PostgreSQL SQL** and not a SQL view. There is no SQL counter view for the
-  connection queue.
+  connection queue. The watcher parses that exact NOTICE log line into gauges
+  (`pgrust_connection_queue_depth`, alias `pgrust_admission_queue_depth`,
+  `pgrust_admission_active_queries`,
+  `pgrust_admission_stats_waiters`, `pgrust_admission_stats_total_wait_ms`,
+  `pgrust_admission_stats_observed_timestamp_seconds`); see §8.2/§8.3 for
+  scheduling requirements.
 
 ### 1.4 Optional instance aux HTTP JSON (`pgrust.instance_aux`)
 
@@ -229,16 +245,21 @@ wedged, hot standby inactive, or standby lag above `ready_lag`. Startup probe
 fails after `startup_stall` without progress. `live` is currently an
 always-ok listener check, so use `ready`/`status` for server health.
 
-**Gap:** `/v1/status` is JSON, not Prometheus exposition; an external bridge or
-lifecycle controller must scrape it to provide `pgrust_instance_aux_*` (and
-optionally `pgrust_tls_*`). The bundled watcher covers TLS expiry via
-`--tls-cert` but does **not** scrape the mTLS aux endpoint, so
-`PgrustInstanceAuxNotReady`, `PgrustInstanceFenced`, and
-`PgrustAuxReportsCrashRestart` remain `CONTRACT-UNAVAILABLE` until that bridge
-is deployed. Cross-reference: `docs/runbooks/operations.md` §9 (health checks)
-documents that there is no built-in HTTP health endpoint; that remains true
-for the default configuration, while the aux endpoint is purely opt-in and
-mTLS-only.
+`deploy/monitoring/pgrust_aux_bridge.sh`/`.py` now bridges `/v1/status` to a
+Prometheus textfile (with `pgrust-aux-bridge.service`/`.timer`): it emits
+`pgrust_instance_aux_ready` (`probes.ready.ok`), `pgrust_instance_aux_fenced`
+(`fenced`), `pgrust_instance_aux_crash_restart` (`crash_restart`), plus
+`pgrust_instance_aux_up` and diagnostic gauges for role, server_state, probes,
+liveness/commit age, sample age, disk data/wal total/avail/used and WAL budget,
+lag bytes/ms, connections current/max, and `tls.{aux,server}.not_after`
+(`pgrust_instance_aux_tls_not_after_timestamp_seconds{cert}`), with last
+success/scrape timestamps. It requires opt-in `pgrust.instance_aux=on` and the
+mTLS CA/client cert/key; on a scrape failure it writes `up 0` and `ready 0`
+(non-zero `--once` exit) and omits fenced/crash gauges. See
+`deploy/monitoring/README.md` §3.5 for deployment. Cross-reference:
+`docs/runbooks/operations.md` §9 (health checks) documents that there is no
+built-in HTTP health endpoint; that remains true for the default
+configuration, while the aux endpoint is opt-in and mTLS-only.
 
 ### 1.5 Logs and crash artifacts
 
@@ -478,16 +499,16 @@ with `queries.sql` §10 (`pg_settings`).
 
 | Area | Primary signal (built-in source) | Bundled export path (external daemons still required) |
 |---|---|---|
-| Liveness / health | `SELECT 1` over socket, `pg_stat_activity` (or instaux `/v1/probe/ready`), process/systemd state | watcher runs `healthcheck.sh --json` → `pgrust_healthcheck_exit_code`; `up{job="pgrust"}` via postgres_exporter job; instaux requires external mTLS bridge. |
-| Crash / restart | Log patterns (§4.2), supervisor crash JSON/JSONL, instaux `crash_restart` | watcher `pgrust_crash_log_events_total{source}` from `crashes.jsonl` and supervisor/server/journal logs; instaux `crash_restart` still needs external bridge. |
-| Disk / inodes | `df` via healthcheck; instaux `disk.data/wal`; node_exporter filesystem metrics | `node_exporter --collector.filesystem` for `node_filesystem_*` alerts; watcher also emits `pgrust_disk_*{path}` diagnostically. |
+| Liveness / health | `SELECT 1` over socket, `pg_stat_activity` (or instaux `/v1/probe/ready`), process/systemd state | watcher runs `healthcheck.sh --json` → `pgrust_healthcheck_exit_code`; `up{job="pgrust"}` via postgres_exporter job; instaux readiness via shipped `pgrust_aux_bridge` (`pgrust_instance_aux_*`). |
+| Crash / restart | Log patterns (§4.2), supervisor crash JSON/JSONL, instaux `crash_restart` | watcher `pgrust_crash_log_events_total{source}` from `crashes.jsonl` and supervisor/server/journal logs; instaux `crash_restart` via shipped mTLS aux bridge (`pgrust_instance_aux_crash_restart`). |
+| Disk / inodes | `df` via healthcheck; instaux `disk.data/wal`; node_exporter filesystem metrics | `node_exporter --collector.filesystem` for `node_filesystem_*` alerts; watcher also emits `pgrust_disk_*{path}` diagnostically; aux bridge emits `pgrust_instance_aux_disk_*` gauges. |
 | Memory pressure / cancellations | Watchdog log lines (§4.2); memory broker/ladder views after applying `scripts/memory-broker-views.sql`; instaux? (no memory fields) | watcher log counters (`pgrust_memory_watchdog_tier_events_total`, `pgrust_memory_governor_refused_total`, `pgrust_memory_cancel_events_total`); `node_exporter` for host memory. |
-| Connections / admission | `pg_stat_activity` states/waits; `pgrust: admission stats`; connection queue logs; instaux `connections` | postgres_exporter for `pgrust_connections_*`, `pgrust_admission_gate_waiters`; watcher counts queue timeouts from logs; live queue depth has no SQL view and remains contract-unavailable. |
-| Replication | `pg_stat_replication`, `pg_stat_wal_receiver`, `pg_replication_slots`, instaux `lag`/`lsn` | postgres_exporter custom queries for lag/streaming/wal receiver; only populated when replication configured. |
+| Connections / admission | `pg_stat_activity` states/waits; `pgrust: admission stats`; connection queue logs; instaux `connections` | postgres_exporter for `pgrust_connections_*`, `pgrust_admission_gate_waiters`; watcher counts queue timeouts from logs and parses scheduled admission-stats NOTICE lines into `pgrust_connection_queue_depth`/`pgrust_admission_active_queries`; aux bridge emits connection gauges. |
+| Replication | `pg_stat_replication`, `pg_stat_wal_receiver`, `pg_replication_slots`, instaux `lag`/`lsn` | postgres_exporter custom queries for lag/streaming/wal receiver; only populated when replication configured; aux bridge emits lag/term/timeline gauges. |
 | WAL archive | `pg_stat_archiver`; logs `archive command ...` | postgres_exporter `pgrust_wal_archiver_failing`; archiver failure logs available via log pipeline/watcher patterns (not a separate alert contract). |
 | Checksums | `pg_stat_database.checksum_failures`; logs (§4.2) | postgres_exporter `pgrust_checksum_failures_total{datname}`; checksums on by default. |
 | Slow queries | `log_min_duration_statement` log lines; `pg_stat_activity`; optional `pg_stat_statements` | watcher `pgrust_slow_query_log_events_total` (enable GUC deliberately); postgres_exporter `pgrust_active_queries_over_60s`. |
-| TLS expiry | instaux `tls.server/aux.not_after`; healthcheck `--ssl-cert`; `pg_stat_ssl` only shows cipher/session | watcher `--tls-cert NAME=PATH` → `pgrust_tls_cert_expiry_timestamp_seconds{cert}`; instaux bridge optional. |
+| TLS expiry | instaux `tls.server/aux.not_after`; healthcheck `--ssl-cert`; `pg_stat_ssl` only shows cipher/session | watcher `--tls-cert NAME=PATH` → `pgrust_tls_cert_expiry_timestamp_seconds{cert}`; aux bridge emits `pgrust_instance_aux_tls_not_after_timestamp_seconds{cert}`. |
 | Backup / restore / PITR drill | `scripts/ops/backup_logical.sh`, `restore_drill.sh`, `pitr_drill.sh` reports (`docs/runbooks/backup-restore-pitr.md`) | watcher parses operator report files → `pgrust_backup_*`, `pgrust_restore_drill_*`, `pgrust_pitr_drill_*`; metric absent until a report is wired/seen. |
 
 Collect every 15–30 s for SQL counters/gauges (use `rate()`/`increase()` on
@@ -536,8 +557,16 @@ a persistent cursor, and emits `pgrust_crash_log_events_total{source}`,
 `pgrust_memory_watchdog_tier_events_total{tier,source}`,
 `pgrust_memory_governor_refused_total{source}`,
 `pgrust_memory_cancel_events_total{kind,source}`,
-`pgrust_slow_query_log_events_total{source}`, and
-`pgrust_connection_queue_timeouts_total{source}` to the node_exporter textfile.
+`pgrust_slow_query_log_events_total{source}`,
+`pgrust_connection_queue_timeouts_total{source}`, and the latest admission
+stats NOTICE gauges (`pgrust_connection_queue_depth`,
+`pgrust_admission_active_queries`, `pgrust_admission_stats_waiters`,
+`pgrust_admission_stats_total_wait_ms`,
+`pgrust_admission_stats_observed_timestamp_seconds`) to the node_exporter
+textfile. The admission stats command is read-only and must be scheduled
+periodically into watched logs/journal (e.g. `psql -c 'pgrust: admission
+stats' >> /var/log/pgrust/admission-stats.log 2>&1`); no SQL view exists and
+the metric is absent until the first exact NOTICE line is scanned.
 File offsets are persisted in `--state-file`, so restarts do not recount lines
 (the first run backfills existing files). If you also run a log pipeline for
 search/dashboards (Loki/Promtail, Vector, Fluent Bit, Alloy), keep its queries
@@ -616,10 +645,10 @@ Build one dashboard per primary/standby instance with a `job="pgrust"` label
 and host/cluster variables. Suggested rows, top to bottom:
 
 1. **Status strip** — `up{job="pgrust"}`, `pgrust_healthcheck_exit_code`,
-   `pgrust_instance_aux_ready`, `pgrust_instance_aux_fenced`,
-   `pgrust_instance_aux_crash_restart`; version/build/uptime from
-   `SELECT version()`, `pg_postmaster_start_time()`. Source: exporter,
-   healthcheck textfile, optional instaux bridge.
+   `pgrust_instance_aux_up`, `pgrust_instance_aux_ready`,
+   `pgrust_instance_aux_fenced`, `pgrust_instance_aux_crash_restart`; version/
+   build/uptime from `SELECT version()`, `pg_postmaster_start_time()`. Source:
+   exporter, healthcheck textfile, opted-in aux bridge textfile.
 2. **Crashes & restarts** — rate of `pgrust_crash_log_events_total` (or backup:
    increase over 15m/1h) and latest supervisor crash artifact timestamp; table
    of recent crash JSON fields summarized by a small exporter is optional.
@@ -629,7 +658,9 @@ and host/cluster variables. Suggested rows, top to bottom:
 4. **Connections & admission** — sessions by `pg_stat_activity.state`,
    connections current/max %, admission-gate waiters (`Extension/
    MaxActiveQueries`), connection queue depth and timeout rate
-   (`pgrust: admission stats` parsed by exporter), active queries count.
+   (`pgrust_connection_queue_depth` from watcher parsing scheduled
+   `pgrust: admission stats` NOTICE lines; `pgrust_connection_queue_timeouts_total`
+   from logs), active queries count, latest `pgrust_admission_active_queries`.
 5. **Query activity** — sessions by `wait_event_type/wait_event` (top 10),
    active query runtime p50/p95/max, long-running count >60s, idle-in-tx count
    and max age; optional top queries table from `pg_stat_statements`.
@@ -653,8 +684,10 @@ and host/cluster variables. Suggested rows, top to bottom:
     log line error-severity rate by pipeline (if log aggregation is available);
     never display raw SQL text with credentials/literals on shared screens.
 11. **TLS & backup/restore** — days until certificate expiry per `cert` label
-    (`server`/`aux`), backup last success age/exit code, restore and PITR
-    drill last success age/exit code (from watcher report metrics).
+    (`pgrust_tls_cert_expiry_timestamp_seconds{cert="server|aux"}` from watcher
+    `--tls-cert`, or `pgrust_instance_aux_tls_not_after_timestamp_seconds` from
+    the aux bridge), backup last success age/exit code, restore and PITR drill
+    last success age/exit code (from watcher report metrics).
 
 Use `increase()`/`rate()` on counters (not raw counter values) and make
 `stats_reset` visible or reset dashboards when stats are reset.
@@ -670,8 +703,9 @@ Prometheus-compatible rules engine (`promtool check rules
 deploy/monitoring/alerts.yml` if Prometheus tooling is available). Rules are
 only active when their **contract metrics** exist; check the header of
 `alerts.yml` and `deploy/monitoring/README.md` for the metric-to-source map.
-All rules have a concrete configured source except the explicitly marked
-`CONTRACT-UNAVAILABLE` instance-aux and queue-depth rules (§8.3).
+All rules have a shipped concrete source (postgres_exporter/node_exporter,
+watcher, or the opt-in aux bridge); see §8.3 for deployment/freshness
+requirements of the two bridged sources.
 
 Response playbooks:
 
@@ -845,9 +879,14 @@ Response playbooks:
 ### Instance aux not ready / fenced (`PgrustInstanceAuxNotReady`,
 `PgrustInstanceFenced`)
 
-1. `curl` `/v1/status` with the client cert; inspect `probes.ready.reason`,
-   `fenced`/`fence_reason`, `crash_restart`, `liveness.write_wedged`,
-   `liveness.commit_age_ms`, `disk.*.avail_bytes`, `lag.*`.
+1. Check the bridge metric `pgrust_instance_aux_up`/`ready` and its stderr
+   (`journalctl -u pgrust-aux-bridge.service` if using the example timer) for
+   the failure stage (`connection`, `http_status`, `parse`, `tls_config`);
+   `up 0`/`ready 0` can mean the aux process is down, certs/CA are rejected,
+   or a scrape failed. Then `curl` `/v1/status` with the client cert; inspect
+   `probes.ready.reason`, `fenced`/`fence_reason`, `crash_restart`,
+   `liveness.write_wedged`, `liveness.commit_age_ms`, `disk.*.avail_bytes`,
+   `lag.*`.
 2. If fenced, follow the lifecycle controller/fencing procedure; do not
    manually delete the state file (`pgrust_instance_aux.state`) or fence
    metadata without understanding epoch/term. If ready fails due to writes
@@ -991,6 +1030,17 @@ Signals and output:
   not double count; first run backfills existing files, missing files are
   skipped, and truncation/rotation resets that file's offset. Only complete
   newline-terminated lines are counted.
+- **Admission stats gauges:** parses the exact `admission stats:
+  max_active_queries active=N waiters=N total_waits=N total_wait_ms=N |
+  connection_queue queued=N total_queued=N served=N timeouts=N hangups=N`
+  NOTICE line emitted by `psql -c 'pgrust: admission stats'` and emits
+  `pgrust_connection_queue_depth` (queued; `PgrustConnectionQueueWaiting`),
+  `pgrust_admission_queue_depth` (alias of the same value),
+  `pgrust_admission_active_queries`, `pgrust_admission_stats_waiters`,
+  `pgrust_admission_stats_total_wait_ms`, and
+  `pgrust_admission_stats_observed_timestamp_seconds`. Latest values persist
+  in state; absent until an operator schedules the read-only command into
+  `--log-dir`/journal (`deploy/monitoring/README.md` §3.6).
 - **Drill reports:** parses operator-written report files for
   `backup_logical.sh` (`backup complete:` / `.meta` timestamp), an
   `EXIT_CODE=N` wrapper line, and `restore_drill.sh` (`RESTORE_DRILL_OK`) /
@@ -1016,22 +1066,42 @@ Signals and output:
 The watcher never emits log line bodies, healthcheck detail text, DSNs,
 certificate contents, or passwords.
 
-### 8.3 Remaining `CONTRACT-UNAVAILABLE` alert metrics
+### 8.3 Bridged sources and deployment requirements
 
-Two alert signals have no bundled source and stay explicitly marked in
-`alerts.yml`:
+All alert rules in `alerts.yml` now map to shipped sources; two require
+explicit operator wiring (metrics stay absent and their alerts silent until
+wired):
 
-1. **Instance aux JSON:** `pgrust_instance_aux_ready`,
-   `pgrust_instance_aux_fenced`, `pgrust_instance_aux_crash_restart`
-   (`PgrustInstanceAuxNotReady`, `PgrustInstanceFenced`,
-   `PgrustAuxReportsCrashRestart`) require an external mTLS client scraping
-   `/v1/status` (`probes.ready.ok`, `fenced`, `crash_restart`). The watcher does
-   not call the mTLS endpoint.
-2. **Connection queue depth:** `pgrust_connection_queue_depth`
-   (`PgrustConnectionQueueWaiting`) has no SQL view; only
-   `psql -c 'pgrust: admission stats'` NOTICE output exposes live `queued=`.
-   The watcher exports timeouts from logs but not depth. An operator bridge
-   parsing admission stats is required.
+1. **Instance aux JSON (`deploy/monitoring/pgrust_aux_bridge.sh`/`.py`,
+   `pgrust-aux-bridge.service`/`.timer`):** performs a read-only mTLS
+   `GET /v1/status` and writes atomically:
+   - `pgrust_instance_aux_up` (1 on HTTP 200 + valid JSON, 0 on failure)
+   - `pgrust_instance_aux_ready` (`probes.ready.ok`; also 0 on bridge failure)
+   - `pgrust_instance_aux_fenced` (`fenced`; omitted on bridge failure)
+   - `pgrust_instance_aux_crash_restart` (`crash_restart`; omitted on failure)
+   - diagnostic gauges listed in §1.4 (`probes.{startup,live}.ok`, role/
+     server_state info, liveness commit age/write_wedged, sample_age_ms,
+     epoch/term/timeline, disk data/wal total/avail/used + wal budget,
+     lag bytes/ms, connections current/max, TLS `not_after` by cert,
+     last-success/scrape timestamps).
+
+   Requires `pgrust.instance_aux=on` and the aux CA/client cert/key readable
+   by the service user; configure the unit paths as in
+   `deploy/monitoring/README.md` §3.5. `--once` exits non-zero on
+   connection/TLS/HTTP 503/JSON parse failure; warnings log only stage and
+   exception class. Never fetch mutating aux routes from monitoring. Null JSON
+   fields are omitted; no response body/secrets are emitted.
+2. **Connection queue depth (`pgrust_connection_queue_depth`):** no SQL view
+   exists; only `psql -c 'pgrust: admission stats'` NOTICE output exposes live
+   `queued=`. The watcher parses the exact NOTICE line from `*.log` in
+   `--log-dir` or `journalctl --journal-unit` and emits
+   `pgrust_connection_queue_depth` (alias `pgrust_admission_queue_depth`) plus
+   `pgrust_admission_active_queries`,
+   `pgrust_admission_stats_waiters`, `pgrust_admission_stats_total_wait_ms`,
+   and `pgrust_admission_stats_observed_timestamp_seconds` (§8.2). Schedule
+   the read-only command periodically into watched logs/journal (example cron
+   in `deploy/monitoring/README.md` §3.6). The gauge is only as fresh as the
+   last observed NOTICE; timeouts are separately counted from logs.
 
 Everything else in `alerts.yml` maps to `postgres_exporter.yml`, the watcher,
 or standard `node_exporter`/`up` metrics; see `deploy/monitoring/README.md` §4.
@@ -1093,13 +1163,22 @@ or standard `node_exporter`/`up` metrics; see `deploy/monitoring/README.md` §4.
   validation still require a live deployment rehearsal. `ssl` defaults off, and
   `pg_stat_ssl` does not expose certificate expiry (use `healthcheck.sh
   --ssl-cert`, the watcher `--tls-cert`, or instance aux `tls.*`).
-- **Instance aux metrics are not bridged in-tree.** `pgrust_instance_aux_*`
-  alert metrics remain `CONTRACT-UNAVAILABLE` until an external mTLS `/v1/status`
-  bridge is deployed.
-- **Connection queue depth is not exported.** No SQL view; only
-  `pgrust: admission stats` output has live `queued=`, so
-  `PgrustConnectionQueueWaiting` stays `CONTRACT-UNAVAILABLE`; timeouts are
-  counted from logs by the watcher.
+- **Instance aux metrics require opt-in mTLS bridge deployment.** The shipped
+  `pgrust_aux_bridge.sh`/`pgrust-aux-bridge.service` supplies
+  `pgrust_instance_aux_*` from a read-only `/v1/status` GET; it needs
+  `pgrust.instance_aux=on`, server cert/key/CA, a monitoring client cert/key,
+  and the timer/daemon enabled (see `deploy/monitoring/README.md` §3.5). If
+  disabled/not deployed, metrics are absent and aux alerts stay silent. Its
+  `tls.*.not_after` gauges are diagnostic; alerts use
+  `pgrust_tls_cert_expiry_timestamp_seconds` from watcher `--tls-cert` or
+  wire dashboard expressions explicitly.
+- **Connection queue depth is log-bridged, not SQL-backed.** No SQL view;
+  only `pgrust: admission stats` output has live `queued=`. The watcher parses
+  that exact NOTICE line into `pgrust_connection_queue_depth`; the metric is
+  absent unless the read-only command is scheduled into watched logs/journal,
+  and is only as fresh as the last observed line
+  (`pgrust_admission_stats_observed_timestamp_seconds`). Timeouts are counted
+  from logs by the watcher.
 - **Watcher scan scope/caveats:** scans only `*.log` directly in `--log-dir`
   (rotated/compressed files excluded) and optional `journalctl` cursor;
   substring patterns are exact; first run backfills existing files and deleting
@@ -1161,9 +1240,11 @@ or standard `node_exporter`/`up` metrics; see `deploy/monitoring/README.md` §4.
   psql port does not support `-w`, `PGCONNECT_TIMEOUT`, or `PGOPTIONS`). It
   intentionally does not verify backup freshness, checksum details, or
   replication byte lag on standbys.
-- **Queries and watcher not live-tested here**: SQL was reviewed against
-  source/catalog; watcher/YAML validated with syntax/parse checks and synthetic
-  temp-dir artifacts. No server build, live exporter, `promtool`, or Prometheus
+- **Queries, watcher, and bridge not live-tested against a server**: SQL was
+  reviewed against source/catalog; watcher/YAML/bridge validated with
+  syntax/parse checks, fixture tests, synthetic temp-dir artifacts, and a local
+  temporary mTLS mock HTTPS server for the bridge (real pgrust `instance_aux`
+  was not started). No server build, live exporter, `promtool`, or Prometheus
   was available. Verify optional views/extensions and counter semantics on a
   scratch server; values that depend on disabled GUCs (`track_io_timing`,
   `track_functions`, `track_wal_io_timing`) or disabled/absent features
@@ -1200,13 +1281,19 @@ or standard `node_exporter`/`up` metrics; see `deploy/monitoring/README.md` §4.
    `track_io_timing` (IO), `log_lock_waits` (lock waits),
    `pgrust.memory_*` defaults; apply `scripts/memory-broker-views.sql` if you
    want budget/ladder panels. Avoid `log_statement=all`.
-8. Optionally enable `pgrust.instance_aux` with mTLS and deploy a read-only
-   `/v1/status` bridge if you need `pgrust_instance_aux_*` alerts/metrics;
-   restrict `instance_aux_admin_identities` and do not expose mutating routes.
-9. Keep TLS/security templates (`deploy/security/`, `docs/security/`) and
-   certificate renewal in place; point watcher `--tls-cert server=...`/`aux=...`
-   at deployed certificates.
-10. Re-run `queries.sql`/`metrics_queries.sql` on a scratch server after
+8. Optionally enable `pgrust.instance_aux` with mTLS and deploy
+   `deploy/monitoring/pgrust_aux_bridge.sh`/`.py` + `pgrust-aux-bridge.service`/
+   `.timer` for `pgrust_instance_aux_*` alerts/metrics; restrict
+   `instance_aux_admin_identities` and do not expose mutating routes.
+9. Schedule `psql -X -q -A -t -c 'pgrust: admission stats'` periodically into a
+   watched log/journal for `pgrust_connection_queue_depth`/active-query gauges
+   (`deploy/monitoring/README.md` §3.6); verify
+   `pgrust_admission_stats_observed_timestamp_seconds` stays fresh.
+10. Keep TLS/security templates (`deploy/security/`, `docs/security/`) and
+    certificate renewal in place; point watcher `--tls-cert server=...`/`aux=...`
+    at deployed certificates (and bridge `--ca-file`/`--cert-file`/`--key-file`
+    at the aux PKI).
+11. Re-run `queries.sql`/`metrics_queries.sql` on a scratch server after
     upgrades, verify `pgrust_watcher_last_run_timestamp_seconds` is fresh, and
     revisit thresholds against real workload; report any crash with captured
     evidence (§7).
