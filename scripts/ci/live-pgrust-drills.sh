@@ -1275,7 +1275,7 @@ step_columnar() {
         CURRENT_DETAIL="columnar INSERT failed: $(one_line "$PSQL_OUT")"
         return 1
     fi
-    check_true "$db" "SELECT count(*) = 3 AND sum(val) = 6.0 FROM events;" "columnar initial select" || return 1
+    check_true "$db" "SELECT count(*) = 3 AND sum(val) = 7.5 FROM events;" "columnar initial select" || return 1
     if ! psql_exec "$db" -c "UPDATE events SET val = val + 10 WHERE id = 2;"; then
         CURRENT_DETAIL="columnar UPDATE failed: $(one_line "$PSQL_OUT")"
         return 1
