@@ -167,7 +167,9 @@ Security issues in this repository, including:
 - **Explicitly documented beta limitations and missing features** (no native
   `pg_dump`/`pg_restore`/`pg_basebackup`/`pg_verifybackup`/`pg_upgrade`/
   `pg_ctl`/`pg_rewind`/`pg_checksums`, no C extension ABI, only
-  UTF-8/SQL_ASCII server encodings, no built-in encryption-at-rest, etc.);
+  UTF8 server encodings (SQL_ASCII and other non-UTF8 encodings are refused
+  per the `docs/design/carve-ratifications.md` §11 addendum), no built-in
+  encryption-at-rest, etc.);
   report those as hardening/feature requests rather than vulnerabilities.
 - **Attacks requiring an already-compromised superuser or OS account**
   (superusers can already execute server-side programs/files by design), pure

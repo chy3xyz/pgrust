@@ -212,10 +212,9 @@ deliverables are merged/present here (list follow-ups only when verified).
   connect time. Code guards are cited in the addendum (`server_encoding_gate`
   in `crates/backend/commands/dbcommands/src/createdb.rs` and
   `unsupported_database_encoding_error` in
-  `crates/backend/utils/init/postinit/src/lib.rs`). Docs under `docs/` and
-  `docs/runbooks/` were reconciled to UTF8-only in W14; root `SECURITY.md` and
-  `CHANGELOG.md` still contain older SQL_ASCII wording (outside W14's
-  `docs/**` + `README.md` write scope, follow-up). The carve pin script
+  `crates/backend/utils/init/postinit/src/lib.rs`). Docs under `docs/`,
+  `docs/runbooks/`, root `SECURITY.md`, and `CHANGELOG.md` were reconciled to
+  UTF8-only (W14 follow-up). The carve pin script
   `scripts/utf8-only-ratification-e2e.sh` is still absent from this checkout,
   so behavior remains documentation/code-fenced, not re-run here.
 - **Verification boundary:** nightly/verify-all lanes are *wired*, not shown

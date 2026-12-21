@@ -110,9 +110,10 @@ history.
   private releases (per `README.md`).
 - **Upgrade note:** columnar tables written in the v0.3.x format are refused
   by v0.4-beta. Dump them with the v0.3 binary and restore into v0.4-beta;
-  in-place upgrade is not supported. Server encoding support is limited to
-  UTF8 and SQL_ASCII (UTF8 recommended), and `io_method` supports `sync` and
-  `worker` only.
+  in-place upgrade is not supported. Server encoding support is UTF8 only
+  (SQL_ASCII and other non-UTF8 encodings are refused per the
+  `docs/design/carve-ratifications.md` §11 addendum; UTF8 is the only accepted
+  server encoding), and `io_method` supports `sync` and `worker` only.
 
 ### Removed
 
@@ -139,8 +140,8 @@ history.
   for data you cannot afford to lose.
 - **Compatibility/architecture limits (from `docs/production/GOALS.md`
   baseline):** no C extension ABI (extensions are in-tree); PL/Python,
-  PL/Perl, and PL/Tcl are not supported; server encodings limited to
-  UTF8/SQL_ASCII; `io_method` sync/worker only; no native `pg_dump`,
+  PL/Perl, and PL/Tcl are not supported; server encodings UTF8 only
+  (SQL_ASCII and other non-UTF8 encodings refused); `io_method` sync/worker only; no native `pg_dump`,
   `pg_restore`, `pg_basebackup`, `pg_verifybackup`, `pg_upgrade`, `pg_ctl`,
   `pg_rewind`, or `pg_checksums` (release tarballs ship only `postgres`,
   `initdb`, and `psql`; use official PostgreSQL 18 client tools or the Docker
