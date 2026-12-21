@@ -39,12 +39,13 @@ with a documented command and pinned environment.
 
 ## Workstream status (W1–W12)
 
-W1–W12 are merged, plus follow-ups W13–W19: observability exporter/watcher
+W1–W12 are merged, plus follow-ups W13–W19 and W23: observability exporter/watcher
 (`deploy/monitoring/`), security/panic ratchet (`scripts/ci/security_ratchet.py`),
 documentation path gate (`scripts/ci/check_doc_paths.py`), `scripts/check.sh`,
-proof-ledger repair (`proofs/LEDGER-REPAIR-NOTES.md`), and nightly native
-PostgreSQL 18 reference drills (`native-pg18-drills`). See
-`docs/production/verification-gaps.md` for current gap state.
+proof-ledger repair (`proofs/LEDGER-REPAIR-NOTES.md`), nightly native
+PostgreSQL 18 reference drills (`native-pg18-drills`), and the macOS
+Apple Silicon/arm64 nightly static-gate workflow (`.github/workflows/macos.yml`).
+See `docs/production/verification-gaps.md` for current gap state.
 
 | ID | Workstream | Delivered artifacts in this checkout | Remaining gaps / honesty status |
 |---|---|---|---|
@@ -163,6 +164,9 @@ PostgreSQL 18 reference drills (`native-pg18-drills`). See
   lanes.
 - [`.github/workflows/nightly.yml`](../../.github/workflows/nightly.yml) —
   nightly/manual verification gates and known-gap warnings (W1).
+- [`.github/workflows/macos.yml`](../../.github/workflows/macos.yml) — macOS
+  Apple Silicon/arm64 nightly static gates under stock `/bin/bash` 3.2
+  (proofs/doc/security lanes, `py_compile`, `bash -n`; no exclusions).
 - [`.github/workflows/release.yml`](../../.github/workflows/release.yml) —
   release workflow scaffold (W12, draft/dry-run scoped; TODOs noted inline).
 - [`.github/workflows/wasm.yml`](../../.github/workflows/wasm.yml) — wasm build

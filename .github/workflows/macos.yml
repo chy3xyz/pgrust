@@ -1,0 +1,115 @@
+name: macOS nightly static gates
+
+# macOS (Apple Silicon / arm64) nightly static-gate lane.
+# Complements .github/workflows/nightly.yml (Ubuntu-only) by proving the fast,
+# non-Rust static gates and the operational/CI shell scripts work under the
+# stock macOS bash 3.2 toolchain. No cargo/Rust builds, Rust toolchain
+# installs, Docker, shellcheck, or Homebrew/network package installs are used.
+#
+# Runner label note: GitHub-hosted `macos-14` is Apple Silicon (arm64).
+# (GitHub's `macos-13` label is x86_64; `macos-14` and newer are arm64.)
+
+on:
+  schedule:
+    # 03:47 UTC daily (offset from nightly.yml's 03:17 UTC).
+    - cron: "47 3 * * *"
+  workflow_dispatch:
+
+concurrency:
+  group: macos-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  static-gates:
+    name: macOS static gates (bash 3.2 + python3)
+    runs-on: macos-14  # GitHub-hosted Apple Silicon (arm64)
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Report environment
+        shell: bash
+        run: |
+          uname -a
+          sw_vers
+          /bin/bash --version | head -n 1
+          python3 --version
+
+      - name: Assert stock /bin/bash is 3.2
+        shell: bash
+        run: |
+          version="$(/bin/bash -c 'printf "%s\n" "$BASH_VERSION"')"
+          echo "stock /bin/bash version: ${version}"
+          case "$version" in
+            3.2.*) ;;
+            *)
+              echo "::error title=Unexpected /bin/bash::expected macOS bash 3.2, got ${version}"
+              exit 1
+              ;;
+          esac
+
+      - name: scripts/check.sh --list under /bin/bash
+        shell: bash
+        run: /bin/bash scripts/check.sh --list
+
+      - name: Fast static gates under /bin/bash
+        shell: bash
+        run: |
+          set -euo pipefail
+          for lane in proofs-manifest proofs-ledger security-ratchet doc-paths gaps; do
+            echo "::group::verify-all --lane ${lane}"
+            /bin/bash scripts/ci/verify-all.sh --lane "$lane"
+            echo "::endgroup::"
+          done
+
+      - name: Compile Python scripts (scripts/ + deploy/) with python3 -m py_compile
+        shell: bash
+        run: |
+          set -euo pipefail
+          py_files=()
+          while IFS= read -r f; do
+            [ -n "$f" ] && py_files+=("$f")
+          done < <(find scripts deploy -type f -name '*.py' | sort)
+          [ "${#py_files[@]}" -gt 0 ] || { echo "::error::no Python files found under scripts/ and deploy/"; exit 1; }
+          pycache="$(mktemp -d "${TMPDIR:-/tmp}/pgrust-macos-pycache.XXXXXX")"
+          trap 'rm -rf "$pycache"' EXIT
+          PYTHONPYCACHEPREFIX="$pycache" python3 -m py_compile "${py_files[@]}"
+          echo "py_compile OK (${#py_files[@]} Python files)"
+
+      - name: bash -n (stock /bin/bash 3.2) over scripts/ + deploy/ shell scripts
+        shell: bash
+        run: |
+          set -euo pipefail
+          # All shell scripts under scripts/ and deploy/ are expected to stay
+          # bash 3.2 compatible; none are intentionally bash 4+ only. If a
+          # script ever needs bash 4+, document and exclude it explicitly here
+          # and in docs/production/verification-gaps.md.
+          sh_files=()
+          while IFS= read -r f; do
+            [ -n "$f" ] && sh_files+=("$f")
+          done < <(find scripts deploy -type f -name '*.sh' | sort)
+          [ "${#sh_files[@]}" -gt 0 ] || { echo "::error::no shell scripts found under scripts/ and deploy/"; exit 1; }
+          for f in "${sh_files[@]}"; do
+            /bin/bash -n "$f"
+          done
+          echo "bash -n OK (${#sh_files[@]} shell scripts under /bin/bash 3.2; no exclusions)"
+
+      - name: Publish macOS static-gate summary
+        if: always()
+        shell: bash
+        env:
+          JOB_STATUS: ${{ job.status }}
+        run: |
+          {
+            echo "### macOS static gates (${JOB_STATUS})"
+            echo ""
+            echo "- Runner: \`macos-14\` (GitHub-hosted Apple Silicon / arm64)"
+            echo "- Stock shell: \`/bin/bash\` $(/bin/bash -c 'printf "%s" "$BASH_VERSION"')"
+            echo "- Static lanes via \`/bin/bash scripts/ci/verify-all.sh\`: \`proofs-manifest\`, \`proofs-ledger\`, \`security-ratchet\`, \`doc-paths\`, \`gaps\`; plus \`scripts/check.sh --list\`"
+            echo "- Syntax: \`/bin/bash -n\` over all \`scripts/\` + \`deploy/\` shell scripts (bash 3.2 compatible set; no exclusions)"
+            echo "- Python: \`python3 -m py_compile\` over all \`scripts/\` + \`deploy/\` Python files"
+            echo "- Not run here: cargo/Rust builds/tests, Docker, shellcheck/Homebrew installs; see \`docs/production/verification-gaps.md\`."
+          } >> "$GITHUB_STEP_SUMMARY"
