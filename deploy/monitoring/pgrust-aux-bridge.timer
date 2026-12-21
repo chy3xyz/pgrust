@@ -1,0 +1,17 @@
+# /etc/systemd/system/pgrust-aux-bridge.timer
+#
+# Runs pgrust-aux-bridge.service (--once) every 15 seconds for the critical
+# aux readiness alerts (2m for). Enable with:
+#   systemctl daemon-reload
+#   systemctl enable --now pgrust-aux-bridge.timer
+[Unit]
+Description=Periodic pgrust instance aux status bridge
+
+[Timer]
+OnBootSec=15s
+OnUnitActiveSec=15s
+AccuracySec=5s
+Unit=pgrust-aux-bridge.service
+
+[Install]
+WantedBy=timers.target

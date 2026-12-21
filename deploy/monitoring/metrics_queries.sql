@@ -13,11 +13,14 @@
 -- contract names used in deploy/monitoring/alerts.yml.
 --
 -- Not available as SQL (see deploy/monitoring/README.md):
---   * pgrust_connection_queue_depth / pgrust_connection_queue_timeouts_total:
+--   * pgrust_connection_queue_depth / pgrust_admission_active_queries:
 --     no catalog view; `psql -c 'pgrust: admission stats'` emits one NOTICE
---     with the D6 connection-queue counters, and timeout log lines are counted
---     by deploy/monitoring/pgrust_metrics_watcher.sh.
---   * pgrust_instance_aux_*: /v1/status is mTLS JSON, not SQL; needs a bridge.
+--     with the D6 connection-queue counters, parsed from watched logs by
+--     deploy/monitoring/pgrust_metrics_watcher.sh; timeout log lines are
+--     counted by the same watcher. pgrust_connection_queue_depth is the
+--     alert metric (the watcher also emits diagnostic admission-stats gauges).
+--   * pgrust_instance_aux_*: /v1/status is mTLS JSON, not SQL; scraped by
+--     deploy/monitoring/pgrust_aux_bridge.sh/.py (read-only bridge).
 
 -- pgrust_connections_current, pgrust_connections_max
 SELECT
