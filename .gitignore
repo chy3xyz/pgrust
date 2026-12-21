@@ -5,6 +5,9 @@ target-mut/
 *.profraw
 __pycache__/
 
+# CodeGraph local index (large per-machine database, never commit)
+.codegraph/
+
 # cargo-mutants working/output directory (transient audit artifacts)
 mutants.out/
 mutants.out.old/
