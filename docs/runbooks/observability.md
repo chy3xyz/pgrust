@@ -1,0 +1,1030 @@
+# pgrust Observability and Alerting Runbook
+
+Operational guide for monitoring a pgrust `v0.4-beta` (PostgreSQL 18.6
+compatible) deployment on a VPS. Companion files:
+
+- `deploy/monitoring/healthcheck.sh` — dependency-light process/socket/SQL/disk
+  health check (`--brief`, `--json`, optional replication/archiver/TLS checks).
+- `deploy/monitoring/alerts.yml` — Prometheus alerting rules with the metric
+  sources and exporter gaps called out inline.
+- `deploy/monitoring/queries.sql` — verified read-only SQL for `psql` or an
+  external SQL exporter.
+- `docs/runbooks/operations.md` — install, systemd/supervisor, shutdown,
+  crash artifacts, core dumps, log rotation, and common failure modes (W2).
+- `docs/production/GOALS.md` — production-readiness scope and known blockers.
+
+Owned elsewhere (handoff pointers, not duplicated here):
+
+- **Backup / restore / PITR:** `docs/runbooks/backup-restore-pitr.md` and
+  `scripts/ops/` (W3). At the baseline commit of this W5 branch those files
+  were not yet present; see §10.
+- **TLS/security baseline and `pg_hba.conf` templates:** `docs/security/` and
+  `deploy/security/` (W4). Not present at this baseline.
+- **Upgrade/format policy:** W7; columnar v0.3 → v0.4 requires dump/restore
+  (see `README.md`).
+
+> **Honesty note.** pgrust has **no built-in Prometheus exporter, no `/metrics`
+> endpoint, and no bundled dashboards**. Most metrics below are real SQL/log
+> signals in the server, but turning them into Prometheus time series requires
+> an external exporter (for example `postgres_exporter` custom queries or a
+> small bridge for the optional instance aux JSON). `alerts.yml` marks every
+> `pgrust_*` metric as a **contract metric** that does not exist until an
+> exporter or textfile writer produces it. This guide was written from source
+> and catalog inspection; no live server was run as part of W5. Run
+> `deploy/monitoring/queries.sql` on a scratch server before depending on
+> optional views/extensions.
+
+---
+
+## 1. What is actually available
+
+### 1.1 Built-in SQL statistics
+
+`crates/bin/initdb/share/system_views.sql` ships the view definitions and
+`crates/backend/utils/adt/pgstatfuncs/` implements the underlying
+`pg_stat_get_*` functions. The following views are defined in that catalog:
+
+| View | Useful for | Notes |
+|---|---|---|
+| `pg_stat_activity` | sessions, states, active/long queries, wait events, application_name, `query_id` | `track_activities=on` default; `query` text visibility depends on privileges (`pg_read_all_stats` or superuser). |
+| `pg_stat_database` | commits/rollbacks, blocks/tuples, temp files/bytes, deadlocks, `checksum_failures`, sessions, parallel workers | `checksum_*` are NULL unless data checksums are enabled (pgrust `initdb` enables them by default). |
+| `pg_stat_all_tables` / `pg_stat_user_tables` / `pg_stat_xact_*` | scans, writes, dead/live tuples, vacuum/analyze ages | Requires `track_counts=on` (default). |
+| `pg_statio_all_tables`, `pg_statio_*_indexes`, `pg_statio_*_sequences` | buffer/cache IO by relation | |
+| `pg_stat_all_indexes` / `pg_stat_user_indexes` | index usage | |
+| `pg_stat_io` | reads/writes/fsync/evictions by backend/object/context | `read_time`/`write_time`/`fsync_time` useful only with `track_io_timing=on` (default off). |
+| `pg_stat_wal` | WAL records/FPI/bytes/`wal_buffers_full` | |
+| `pg_stat_checkpointer` | timed/requested/done checkpoints, restartpoints, write/sync times, buffers written | Counters/times only; no last-checkpoint timestamp in this view. |
+| `pg_stat_bgwriter` | clean buffers, maxwritten_clean, buffers_alloc | |
+| `pg_stat_archiver` | archived/failed counts, last WAL/time | Check `archive_mode`; archiving is off unless configured. |
+| `pg_stat_slru` | SLRU cache hits/reads/writes/flushes | |
+| `pg_stat_replication` | streaming standbys, LSNs, write/flush/replay lag, sync state | Empty without a configured standby. Replication production validation is G3. |
+| `pg_replication_slots`, `pg_stat_replication_slots` | slot activity/retained WAL/spill stats | |
+| `pg_stat_wal_receiver` | standby receiver status/LSN/timestamps | **Do not select `conninfo`**: it can contain a password. |
+| `pg_stat_database_conflicts` | standby recovery conflicts | |
+| `pg_stat_ssl` | TLS enabled/cipher/version/bits per session | Does **not** show certificate expiry. |
+| `pg_stat_gssapi` | GSSAPI auth fields | |
+| `pg_stat_progress_analyze` / `_vacuum` / `_cluster` / `_create_index` / `_basebackup` / `_copy` | long-running utility progress | |
+| `pg_stat_subscription`, `pg_stat_subscription_stats`, `pg_stat_recovery_prefetch`, `pg_stat_user_functions` | optional/feature-specific | Verify rows appear when the feature is configured. |
+| `pg_settings`, `pg_backend_memory_contexts` | configuration, per-backend memory contexts | `pg_backend_memory_contexts` needs `pg_read_all_stats`/superuser. |
+
+Verified helper functions used in `queries.sql`: `version()`,
+`current_database()`, `pg_postmaster_start_time()`, `pg_is_in_recovery()`,
+`pg_last_wal_receive_lsn()`, `pg_last_wal_replay_lsn()`, `pg_wal_lsn_diff()`,
+`pg_backend_pid()`, `current_setting()`. Replication/slot implementation code
+exists under `crates/backend/replication/` (walsender, walreceiver, slots,
+logical, syncrep); end-to-end failover validation remains G3 work.
+
+### 1.2 Memory watchdog, cancellations, and optional memory views
+
+- The memory watchdog (`pgrust.memory_watchdog=on` by default) samples
+  periodically (`pgrust.memory_watchdog_interval=1000` ms) and logs escalating
+  tier lines at `pgrust.memory_watchdog_threshold=80` → default tiers
+  **80 / 90 / 95 %** of the limit (`pgrust.memory_watchdog_limit`, else the
+  cgroup v2 `memory.max`, else physical memory). It also logs when usage
+  recedes and re-arms. See §4.2 for exact log prefixes.
+- At `pgrust.memory_cancel_threshold=90` % (default), the watchdog cancels the
+  running statement holding the most memory (at least 32 MB) with an
+  out-of-memory error (SQLSTATE 53200). `pgrust.memory_governor_threshold=0`
+  (off by default) is a separate allocation-failure governor;
+  `pgrust.statement_mem_limit=0` (off) and `pgrust.memory_target=0` (derived)
+  are additional pgrust knobs.
+- `scripts/memory-broker-views.sql` defines `pgrust_memory_budget`,
+  `pgrust_memory_broker`, `pgrust_memory_accounts`, `pgrust_memory_ladder`,
+  `pgrust_memory_ladder_episodes`, `pgrust_memory_settings`, etc. over reserved
+  builtins (OIDs 9070–9081, `crates/gravity/hosts/src/membroker/view.rs`).
+  **These views are created on demand by a superuser; the shipped catalog has
+  no such views** (the script header says so; it starts with `DROP IF EXISTS`).
+  Apply it once per database where you want memory observability. The
+  `pgrust_memory_settings` view also surfaces `pgrust.memory*` GUCs from
+  `pg_settings`.
+- `pgrust: memctx` is a superuser simple-query debug command that dumps the
+  current backend's memory context forest and cache-entry counts as NOTICEs
+  (`psql -c 'pgrust: memctx'`).
+
+### 1.3 Admission gate and connection queue signals
+
+`max_active_queries=0` (off by default) is the D1 transaction-grain admission
+gate; `connection_queue_size=0` (off) and `connection_queue_timeout=5000` ms
+are the D6 connection queue (`docs/design/connection-scaling.md`).
+
+Verified observability surfaces:
+
+- Waiters at the admission gate appear in `pg_stat_activity` with
+  `wait_event_type='Extension'` and `wait_event='MaxActiveQueries'`.
+- Gravity memory waits appear as `wait_event_type='Extension'`,
+  `wait_event='GravityMemory'` (custom wait event from the executor).
+- Connection-queue wait/exit messages are logged with
+  `connection admission queue: ...` (§4.2).
+- `psql ... -c 'pgrust: admission stats'` emits one NOTICE with active/waiters/
+  total waits/wait ms for the gate and queued/total_queued/served/timeouts/
+  hangups for the queue. It is a pgrust simple-query debug command, **not
+  PostgreSQL SQL** and not a SQL view. There is no SQL counter view for the
+  connection queue.
+
+### 1.4 Optional instance aux HTTP JSON (`pgrust.instance_aux`)
+
+pgrust can run an auxiliary process that serves a **mutually authenticated TLS
+HTTP/JSON** control/status interface. It is **off by default**
+(`pgrust.instance_aux=false`, PGC_POSTMASTER). When enabled, both read and
+write endpoints require a client certificate trusted by
+`pgrust.instance_aux_ca_file`; the TLS acceptor sets
+`PEER | FAIL_IF_NO_PEER_CERT`. There is no plaintext HTTP mode.
+
+Minimum configuration (restart required; paths must be readable by `postgres`):
+
+```ini
+pgrust.instance_aux = on
+pgrust.instance_aux_listen = '127.0.0.1:9432'    # or pgrust.instance_aux_socket = '/run/pgrust/aux.sock'
+pgrust.instance_aux_cert_file = '/etc/pgrust/tls/aux-server.crt'
+pgrust.instance_aux_key_file = '/etc/pgrust/tls/aux-server.key'
+pgrust.instance_aux_ca_file = '/etc/pgrust/tls/aux-ca.crt'
+pgrust.instance_aux_admin_identities = 'pgrust-controller'  # SAN identities allowed to mutate
+pgrust.instance_aux_cluster = 'prod-main'
+pgrust.instance_aux_instance = 'prod-main-1'
+pgrust.instance_aux_incarnation = '1'
+```
+
+The aux process size: one auxiliary process slot. Optional tuning GUCs:
+`pgrust.instance_aux_ready_commit_age` (5000 ms),
+`pgrust.instance_aux_ready_lag` (10000 ms),
+`pgrust.instance_aux_startup_stall` (60000 ms),
+`pgrust.instance_aux_liveness_interval` (1000 ms),
+`pgrust.instance_aux_wedge_timeout` (10000 ms). Default state/managed-conf
+paths are `pgrust_instance_aux.state` and `pgrust.managed.conf` relative to the
+data directory.
+
+Read endpoints (GET; still require a trusted client certificate):
+
+| Endpoint | Response |
+|---|---|
+| `/v1/status` | JSON schema `pgrust.instance_aux.status/v1` (fields below) |
+| `/v1/role` | `role`, `term`, `timeline`, `fenced`, `incarnation` |
+| `/v1/probe/startup` | JSON `{"ok": bool, "reason": string|null}`; HTTP 200 / 503 |
+| `/v1/probe/ready` | JSON `{"ok": bool, "reason": string|null}`; HTTP 200 / 503 |
+| `/v1/probe/live` | JSON `{"ok": bool, ...}`; currently returns ok while the aux listener answers |
+
+Mutating endpoints: `POST /v1/config/check` (not admin-gated),
+`POST /v1/config/apply`, `/v1/promote`, `/v1/fence`, `/v1/roles/apply`,
+`/v1/tls/reload` (admin identity required). `/update` is refused with HTTP 410.
+Only the read endpoints are relevant to monitoring; do not expose mutating
+routes to a monitoring network path.
+
+Example read (no secrets in output; certificate/key paths are local):
+
+```bash
+curl -sS --fail-with-body \
+  --cacert /etc/pgrust/tls/aux-ca.crt \
+  --cert /etc/pgrust/tls/aux-client.crt \
+  --key /etc/pgrust/tls/aux-client.key \
+  https://127.0.0.1:9432/v1/status
+```
+
+`/v1/status` includes (from `crates/backend/postmaster/instaux/src/status.rs`
+and `sample.rs`):
+
+- `identity` (`cluster`, `instance`, `incarnation`, `system_identifier`,
+  `version`), `role`, `server_state`, `fenced`, `fence_reason`, `epoch`, `term`,
+  `timeline`.
+- `crash_restart` (true when the postmaster records a fatal error / crash
+  recovery) and `lsn` (`insert`, `flush`, `receive`, `replay`, `durable`,
+  `log_end`).
+- `lag.bytes` / `lag.ms` (standby recovery lag when recovering),
+  `liveness.source`/`seq`/`lsn`/`commit_age_ms`/`write_wedged`.
+- `probes.startup`, `probes.ready`, `probes.live` each with `ok`/`reason`.
+- `config.applied_hash`, `config.pending_restart[]`,
+  `config.decreased_sensitive[]`, `config.restart_ready`.
+- `disk.data` and `disk.wal` each `{total_bytes, avail_bytes}` from `statvfs`,
+  `wal_budget_bytes`, `connections.current`, `connections.max`.
+- `tls.aux` and `tls.server` each `{serial, not_after}` where `not_after` is a
+  Unix timestamp in seconds (server entry only when `ssl=on`).
+- `sample_age_ms`, and `ext` (custom extra fields when installed).
+
+Ready-probe behavior (`probes.rs`): fails if fenced, not accepting (`fatal_error`
+or postmaster not RUN/HOT_STANDBY), aux sample older than 5 s, crash recovery
+in progress, no acknowledged liveness commit within `ready_commit_age`, writes
+wedged, hot standby inactive, or standby lag above `ready_lag`. Startup probe
+fails after `startup_stall` without progress. `live` is currently an
+always-ok listener check, so use `ready`/`status` for server health.
+
+**Gap:** `/v1/status` is JSON, not Prometheus exposition; an external bridge or
+lifecycle controller must scrape it to provide `pgrust_instance_aux_*` and
+`pgrust_tls_*` metrics. `operations.md` §9 was written before the aux endpoint
+and says there is no HTTP health endpoint; that remains true for the default
+configuration, while the aux endpoint is purely opt-in and mTLS-only.
+
+### 1.5 Logs and crash artifacts
+
+- systemd deployment sends stdout/stderr to journald (`SyslogIdentifier=pgrust`).
+- Non-systemd deployments can use `deploy/supervisor/pgrust-supervisor.sh`,
+  which writes timestamped run logs, `supervisor.log`, `current.log` symlink,
+  and crash artifacts (`crash-<UTC>-run<N>.json`, append-only `crashes.jsonl`).
+  This is the only source of structured crash JSON in-tree.
+- Built-in logging collector: `logging_collector=off` by default. With
+  `logging_collector=on`, `log_destination` accepts `stderr`, `syslog`,
+  `csvlog`, and `jsonlog` (combinations allowed; `csvlog`/`jsonlog` require the
+  collector). Files live under `log_directory` (default `log` relative to
+  PGDATA), names from `log_filename`, rotation by `log_rotation_age` (1d) and
+  `log_rotation_size` (10MB), `log_truncate_on_rotation`, and `log_file_mode`
+  (0600). `current_logfiles` records active destinations. The supervisor does
+  not auto-rotate its logs; use logrotate (example in `operations.md` §10).
+- Default `log_line_prefix = '%m [%p] '`; default `log_timezone = 'GMT'`.
+- `jsonlog` fields emitted by `crates/backend/postmaster/syslogger/src/errlog.rs`:
+  `timestamp`, `user`, `dbname`, `pid`, `remote_host`, `remote_port`,
+  `session_id`, `line_num`, `ps`, `session_start`, `vxid`, `txid`,
+  `error_severity`, `state_code`, `message`, `detail`, `hint`,
+  `internal_query`, `internal_position`, `context`, `statement`,
+  `cursor_position` (when applicable), `func_name`/`file_name`/`file_line_num`
+  (verbose verbosity), `application_name`, `backend_type`, `leader_pid`,
+  `query_id`. `csvlog` carries the PostgreSQL 18 column order
+  (`timestamp,user,dbname,pid,remote_host:port,session_id,line_num,ps,
+  session_start,vxid,txid,error_severity,state_code,message,detail,hint,
+  internal_query,internal_position,context,statement,cursor_position,
+  func_name,file_name,file_line_num,application_name,backend_type,leader_pid,
+  query_id`).
+- Log privacy: statement logs (`log_statement`, `log_min_duration_statement`)
+  can capture SQL text; `log_parameter_max_length=-1` (default) logs full bind
+  values when statement logging applies, while
+  `log_parameter_max_length_on_error=0` (default) truncates bind values on
+  error. Avoid `log_statement=all` in production, restrict log access, and
+  never send `pg_stat_wal_receiver.conninfo` to dashboards or tickets.
+
+### 1.6 Optional compiled-in contrib
+
+`crates/contrib/pg_stat_statements/` provides the Rust module and extension SQL
+(`extension/pg_stat_statements*.sql`, `pg_stat_statements.control`). The shipped
+`main_main/full` feature set includes the contrib collection, and
+`crates/backend/main/main_main/build.rs` stages extension SQL from contrib into
+`share/extension` at build time. This tree has no checked-in
+`crates/bin/initdb/share/extension/` directory, so verify your binary's share
+tree:
+
+- Enable at boot with pgrust's compiled-in preload GUC
+  `preload_contrib = 'pg_stat_statements'` (restart required). Do not rely on
+  `shared_preload_libraries` for compiled-in modules.
+- Then `CREATE EXTENSION pg_stat_statements;` and check
+  `SELECT * FROM pg_available_extensions WHERE name = 'pg_stat_statements';`.
+- If the module or extension SQL is absent in your build (for example a
+  minimal/dev or dist binary without staged extension files), `CREATE EXTENSION`
+  fails or `pg_stat_statements` functions report that the module must be loaded.
+  `pg_stat_statements` is optional; no alert depends on it.
+
+---
+
+## 2. Health check (`deploy/monitoring/healthcheck.sh`)
+
+Syntax and usage:
+
+```bash
+# Validate syntax and lint locally (no server needed)
+bash -n deploy/monitoring/healthcheck.sh
+shellcheck deploy/monitoring/healthcheck.sh
+deploy/monitoring/healthcheck.sh --help
+
+# Typical systemd/local-socket check as the postgres service user
+sudo -u postgres /usr/local/lib/pgrust/healthcheck.sh \
+  --data-dir /var/lib/pgrust --socket-dir /run/pgrust \
+  --port 5432 --user postgres --database postgres
+
+# TCP + JSON + optional probes + TLS certificate expiry
+./deploy/monitoring/healthcheck.sh \
+  --tcp-host 127.0.0.1 --port 5432 --data-dir /var/lib/pgrust \
+  --user pgrust_health --database postgres \
+  --check-replication --check-archiver \
+  --ssl-cert /etc/pgrust/tls/server.crt \
+  --json
+
+# Single-line for shell monitoring
+./deploy/monitoring/healthcheck.sh --data-dir /var/lib/pgrust --brief
+```
+
+Checks performed:
+
+1. **process** — PID file (`--pid-file` / `PGRUST_PID_FILE`) if supplied;
+   otherwise `pgrep -f "-D <data-dir>"`, then `pgrep -x postgres`. Checks
+   `kill -0` and rejects a zombie. For systemd, pass `--pid-file` or use the
+   process lookup; for supervisor, `PGRUST_PID_FILE` is the supervisor PID.
+2. **transport** — Unix socket `SOCKET_DIR/.s.PGSQL.PORT` must be a socket, or
+   for `--tcp-host` a TCP connection preflight with `nc` or bash `/dev/tcp`.
+   Unix socket mode relies on the SQL check for accept/auth (a stale socket
+   alone is not sufficient proof of liveness).
+3. **sql** — `psql` (explicit `--psql`, `PGRUST_PSQL`, `psql` in `PATH`, then
+   `/opt/pgrust/bin/psql`) runs `SELECT 1` with `-X -q -A -t`,
+   `ON_ERROR_STOP=1`, stdin `/dev/null`, and stdout/stderr sanitized (newlines
+   collapsed, `password=`/`PGPASSWORD=`/URI credentials redacted, 240-char
+   cap). The script detects pgrust's own psql port via `--version` and omits
+   stock psql's `-w` flag, which the pgrust psql port does not accept.
+   Passwords are never passed as arguments; use peer auth, `.pgpass`, or
+   `PGPASSWORD` in the service environment.
+4. **data_dir** — directory exists, is writable, and a temporary
+   `.pgrust-healthcheck.XXXXXX` file can be created and removed. Run as the
+   `postgres` service account for an authoritative test; when run as root the
+   detail notes that the check was root.
+5. **disk_used** / **disk_inodes** — `df -P -k` (and `-i`) percentage used for
+   the data directory filesystem against `--disk-warn` (80) and `--disk-crit`
+   (90). Inode statistics are skipped if the filesystem does not report them.
+6. Optional `--check-replication` — calls `pg_is_in_recovery()`. On a primary,
+   queries `pg_stat_replication` for standby count and max
+   `EXTRACT(EPOCH FROM replay_lag)`; on a standby checks
+   `pg_stat_wal_receiver.status = 'streaming'`. Thresholds `--lag-warn` (30 s)
+   and `--lag-crit` (300 s). Probe errors are warnings (degraded), not fatal.
+7. Optional `--check-archiver` — reads `pg_stat_archiver` and
+   `current_setting('archive_mode')`; skipped when `archive_mode=off`; warns
+   when the latest failed attempt is newer than the latest archived WAL.
+8. Optional `--ssl-cert FILE` — `openssl x509 -checkend` for warning/critical
+   days (`--cert-warn-days` 30, `--cert-crit-days` 7); no network call. Missing
+   `openssl` is a warning; unreadable/expired cert is critical.
+
+Exit codes (also in `--json` `exit_code`):
+
+| Code | Status | Meaning |
+|---|---|---|
+| `0` | `healthy` | All checks ok (explicit skips are allowed). |
+| `1` | `degraded` | At least one warning, no critical failure. |
+| `2` | `unhealthy` | At least one critical failure. |
+| `3` | usage error | Bad option/threshold/combination; the check did not run. |
+
+Details:
+
+- `--brief` prints one line `healthy|degraded|unhealthy name=status ...`.
+  `--json` prints one JSON object `{status, exit_code, critical, warning,
+  checks:[{name,status,detail}]}`. They are mutually exclusive (exit 3).
+- `timeout`/`gtimeout` is used as a hard command wrapper when available.
+  Without it, the script relies on `PGCONNECT_TIMEOUT=3` and `PGOPTIONS`
+  `statement_timeout=5000` (stock psql honors both; **pgrust's own psql port
+  does not read those two env vars**, so install coreutils `timeout` or use a
+  stock PostgreSQL psql if the server can hang). `PGRUST_HEALTHCHECK_SQL_TIMEOUT_MS`
+  adjusts the SQL timeout (default 5000 ms), `PGCONNECT_TIMEOUT` the connect
+  timeout (default 3 s).
+- **Least-privilege monitoring role:** psql connects as `--user`/`--database`.
+  Connect over the Unix socket with peer auth or create a dedicated role with
+  `pg_read_all_stats` for optional probes and full activity/replication fields:
+
+  ```sql
+  CREATE ROLE pgrust_health LOGIN;
+  GRANT pg_read_all_stats TO pgrust_health;
+  ```
+
+  Do not put passwords on the healthcheck command line; configure
+  `/var/lib/pgrust/.pgpass` (mode 0600 owned by the service user) or the
+  service environment.
+- **Scheduling:** the script is one-shot. Run it from a systemd timer, cron, or
+  your monitoring agent. To alert with `alerts.yml`, have the wrapper write
+  `pgrust_healthcheck_exit_code <rc>` (and optionally timestamp) into a
+  node_exporter textfile such as
+  `/var/lib/node_exporter/textfile_collector/pgrust_healthcheck.prom`. Example
+  command in a timer service:
+
+  ```ini
+  [Service]
+  Type=oneshot
+  User=postgres
+  ExecStart=/usr/local/lib/pgrust/healthcheck.sh --json --data-dir /var/lib/pgrust --socket-dir /run/pgrust --user postgres --database postgres
+  ```
+
+  The script itself does not ship a timer unit (W5 scope is
+  `deploy/monitoring/**` and this runbook).
+
+---
+
+## 3. GUCs relevant to observability (verified defaults)
+
+Values below were read from `crates/backend/utils/misc/guc_tables/src/tables.rs`.
+Contexts are noted only where they matter (`POSTMASTER` needs restart, `SIGHUP`
+can reload, `SUSET` is superuser/session). Always verify the running values
+with `queries.sql` §10 (`pg_settings`).
+
+| GUC | Default | Notes |
+|---|---|---|
+| `track_activities` | `on` | Enables `pg_stat_activity` command/state/timestamps. |
+| `track_counts` | `on` | Enables table/database counters. |
+| `track_io_timing` | `off` | Turn on to populate `pg_stat_io` / `pg_stat_database` timing fields (has overhead). |
+| `track_wal_io_timing` | `off` | WAL IO timing. |
+| `track_functions` | `none` (`off`) | Enables `pg_stat_user_functions`. |
+| `compute_query_id` | `auto` | Query IDs in `pg_stat_activity`/`pg_stat_statements`. |
+| `stats_fetch_consistency` | `cache` | Stats snapshot consistency (`none`/`cache`/`snapshot`). |
+| `log_min_duration_statement` | `-1` (disabled) | Set e.g. `1000` (ms) to log `duration: N ms  statement: ...`; `log_duration`, sampling GUCs exist. |
+| `log_statement` | `none` | `none`/`ddl`/`mod`/`all`; avoid `all` in production. |
+| `log_min_error_statement` | `error` | Statements causing errors at/above this level are logged. |
+| `log_connections` | `''` (off) | List options: `receipt`, `authentication`, `authorization`, `setup_durations`, `all` (also accepts bool words). |
+| `log_disconnections` | `off` | Logs end of session including duration. |
+| `log_line_prefix` | `%m [%p] ` | |
+| `log_timezone` | `GMT` | Timestamps in server logs and jsonlog/csvlog. |
+| `log_destination` | `stderr` | Accepts `stderr`, `syslog`, `csvlog`, `jsonlog`; csvlog/jsonlog require `logging_collector=on`. |
+| `logging_collector` | `off` | Enables file collector with rotation. |
+| `log_rotation_age` / `log_rotation_size` | `1d` / `10MB` | `log_truncate_on_rotation=off` default. |
+| `log_checkpoints` | `on` | Logs checkpoints. |
+| `log_autovacuum_min_duration` | `600000` ms | `-1` disables; `0` logs all. |
+| `log_lock_waits` | `off` | Logs lock waits past `deadlock_timeout`. |
+| `log_lock_failures` | `off` | Logs lock failures. |
+| `log_temp_files` | `-1` | `0` logs all temp files. |
+| `log_parameter_max_length` / `_on_error` | `-1` / `0` | Watch statement-log privacy. |
+| `max_connections` | `100` | POSTMASTER. |
+| `superuser_reserved_connections` / `reserved_connections` | `3` / `0` | POSTMASTER. |
+| `max_active_queries` | `0` (off) | Admission gate (SIGHUP). |
+| `connection_queue_size` / `connection_queue_timeout` | `0` (off) / `5000` ms | Connection queue (POSTMASTER / SIGHUP). |
+| `statement_timeout` / `idle_in_transaction_session_timeout` | `0` / `0` | Off by default; consider setting for primary workloads. |
+| `pgrust.memory_watchdog` | `on` | Watchdog logs tiers, arms/re-arms, cancels. |
+| `pgrust.memory_watchdog_interval` | `1000` ms | SIGHUP. |
+| `pgrust.memory_watchdog_threshold` | `80` | Base tier; tiers `T`, `T+(100-T)/2`, `T+3*(100-T)/4` → 80/90/95. |
+| `pgrust.memory_watchdog_limit` | `0` (cgroup `memory.max` else physical) | `MB`; SIGHUP. |
+| `pgrust.memory_watchdog_dump` | `on` | Requests context dumps when tier fires. |
+| `pgrust.memory_cancel_threshold` | `90` (%) | Cancel largest statement past this percent; `0` disables. |
+| `pgrust.memory_governor_threshold` | `0` (off) | Separate allocation-failure governor percent. |
+| `pgrust.memory_target` | `0` (derived) | Upper bound on cache+execution memory budget. |
+| `pgrust.memory_broker` | `advise` | `off`/`advise`/`on` (developer-facing). |
+| `pgrust.memory_ladder` | `off` | `off`/`shadow`/`on` (developer-facing). |
+| `pgrust.memory_cancel_rule` | `threshold` | `threshold`/`projection`. |
+| `pgrust.statement_mem_limit` | `0` (off) | Per-statement memory cap (`kB`). |
+| `work_mem` / `shared_buffers` | `4096 kB` / `16384` blocks | Capacity tuning. |
+| `ssl` | `off` | SIGHUP; `ssl_cert_file` default `server.crt`, `ssl_key_file` default `server.key`, `ssl_ca_file` default empty (relative paths resolve under PGDATA per PostgreSQL convention). TLS templates are W4-owned. |
+| `archive_mode` / `archive_command` | `off` / `''` | POSTMASTER / SIGHUP. |
+| `wal_level` / `max_wal_senders` / `max_replication_slots` | `replica` / `10` / `10` | POSTMASTER. |
+| `preload_contrib` | `''` | pgrust compiled-in contrib preload list (e.g. `pg_stat_statements`). |
+| `pgrust.instance_aux` | `off` | POSTMASTER; see §1.4. |
+| `pgrust.instance_aux_ready_commit_age` / `_ready_lag` / `_startup_stall` | `5000` / `10000` / `60000` ms | Probe thresholds. |
+| `pgrust.instance_aux_liveness_interval` / `_wedge_timeout` | `1000` / `10000` ms | Liveness sampling. |
+
+---
+
+## 4. What to monitor
+
+### 4.1 Monitoring plan
+
+| Area | Primary signal (built-in source) | External pipeline needed? |
+|---|---|---|
+| Liveness / health | `SELECT 1` over socket, `pg_stat_activity` (or instaux `/v1/probe/ready`), process/systemd state | Yes for dashboards/alerts: healthcheck textfile wrapper or SQL exporter + node_exporter. |
+| Crash / restart | Log patterns (§4.2), supervisor crash JSON/JSONL, instaux `crash_restart` | Yes: log watcher/artifact exporter or instaux JSON bridge. |
+| Disk / inodes | `df` via healthcheck; instaux `disk.data/wal`; node_exporter filesystem metrics | Yes: healthcheck textfile or node_exporter. |
+| Memory pressure / cancellations | Watchdog log lines (§4.2); memory broker/ladder views after applying `scripts/memory-broker-views.sql`; instaux? (no memory fields) | Yes: log watcher or SQL exporter; node_exporter for host memory. |
+| Connections / admission | `pg_stat_activity` states/waits; `pgrust: admission stats`; connection queue logs; instaux `connections` | Yes: SQL exporter/log watcher/instaux bridge. |
+| Replication | `pg_stat_replication`, `pg_stat_wal_receiver`, `pg_replication_slots`, instaux `lag`/`lsn` | Yes: SQL exporter; only if replication configured. |
+| WAL archive | `pg_stat_archiver`; logs `archive command ...` | Yes: SQL exporter/log watcher. |
+| Checksums | `pg_stat_database.checksum_failures`; logs (§4.2) | Yes: SQL exporter/log watcher. Checksums on by default. |
+| Slow queries | `log_min_duration_statement` log lines; `pg_stat_activity`; optional `pg_stat_statements` | Yes: log watcher or SQL exporter; enable GUCs deliberately. |
+| TLS expiry | instaux `tls.server/aux.not_after`; healthcheck `--ssl-cert`; `pg_stat_ssl` only shows cipher/session | Yes: instaux bridge or healthcheck textfile/external cert probe. |
+| Backup / restore drill | W3 tooling (`scripts/ops/`, `docs/runbooks/backup-restore-pitr.md`) | **Gap at this baseline**; needs W3 hook writing metrics/textfile. |
+
+Collect every 15–30 s for SQL counters/gauges (use `rate()`/`increase()` on
+monotonic counters, resetting when `stats_reset` changes), 60 s for logs and
+node metrics, 5 min for healthcheck textfile if not alerting faster, and hourly
+for certificate/drill timestamps.
+
+### 4.2 Log fields and patterns to watch
+
+Use `journalctl -u pgrust -f` on systemd hosts, `tail -f
+<log-dir>/current.log` plus `<log-dir>/supervisor.log` with the supervisor, or
+the `jsonlog`/`csvlog` files when `logging_collector=on`. Exact substrings
+verified in source:
+
+| Pattern (case-sensitive substring) | Source / meaning | Operator action |
+|---|---|---|
+| `server process was terminated by signal` / `was terminated by signal` / `server process (PID` + `terminated by signal` | Postmaster crash handler / supervisor reaping a dead backend or whole server (`crates/backend/postmaster/postmaster/src/crash_signals.rs`, `supervisor.rs`). | Treat as a crash bug. Do not ignore repeated internal restarts. Capture newest crash JSON, last log, core, dmesg, `/v1/status`. |
+| `all server processes terminated; reinitializing` | Internal postmaster crash supervisor restarting a server generation after a crash/fatal error. | The top-level PID may stay alive; systemd does not see a restart. Preserve logs and report. |
+| `shutting down due to startup process failure` | Startup process failed during recovery/startup; whole server shuts down. | Follow operations §6/§11; inspect `restart_after_crash`, WAL, permissions, disk. |
+| `database system is ready to accept connections` / `database system is shut down` | Startup/shutdown lifecycle markers. | Correlate restarts/outages; check for unexpected ready after crash lines. |
+| `memory watchdog: armed: limit=` | Watchdog found a limit and its tiers (`source=pgrust.memory_watchdog_limit`/cgroup/physical). | Confirms which limit/watchdog applies; if `idle: no memory limit signal` appears, set `pgrust.memory_watchdog_limit` or a cgroup limit. |
+| `memory watchdog: memory use ` + `% of limit crossed the ` + `% tier:` | Tier warning (default 80/90/95%) with usage/limit/RSS/cgroup/accounted details. Emitted once per tier per excursion. | Investigate memory holders (memory broker views, `pg_stat_activity`); reduce concurrency/large work_mem or add memory. |
+| `memory watchdog: memory use receded to` | Usage fell below the re-arm threshold; watchdog re-armed. | Incident recovery marker. |
+| `memory watchdog: resident ` + `is past ` + `canceling the statement holding the most memory` (or `canceling the statement holding the most memory`) | Watchdog canceled the largest statement past `memory_cancel_threshold` (default 90%); client sees out-of-memory error SQLSTATE 53200. | Capture victim pid, resident/charged MB, ranked candidates; reduce load; check query memory usage. |
+| `terminating the session of pid` / `canceling the statement holding the most memory` | Memory pressure escalation (ladder R6 timeout/never-answered cancel can terminate the session). | Same as above; preserve logs; if unexpected, file a bug with memory settings. |
+| `memory watchdog: memory governor refused` | Allocation refused by memory governor; includes refusal count and offending context/name/projected MB. | Precedes query failures; inspect memory and statement patterns. |
+| `out of memory` + SQLSTATE `53200` on client/error logs | Statement cancellation/refusal surfaced to client (server log depends on `log_min_error_statement`, default `ERROR`). | Correlate with watchdog lines; do not mask with retry storms. |
+| `connection admission queue: entered (depth ` | D6 connection queue parked a connection (`connection_queue_size` > 0). Includes depth/size/timeout. | Check connection churn, max_connections, long transactions. |
+| `connection admission queue: admitted after ` | Queued connection got a slot after N ms. | Latency/queue metrics; watch upward trend. |
+| `connection admission queue: timeout after ` | Queued connection exceeded `connection_queue_timeout` and fails with 53300. | Critical client-impacting event; raise capacity or fix slow slot holders. |
+| `connection admission queue: client disconnected while queued` | Client hung up while queued. | Expected client timeout/retry pattern; correlates with queue delay. |
+| `page verification failed, calculated checksum` | Checksum mismatch found on a page (`bufmgr` PageIsVerified). May be preceded/followed by `invalid page in block ...`. | **Critical**: checksum failure counter increments; preserve logs, stop writes if corruption spreads, inspect storage, restore from verified backup; keep `ignore_checksum_failure=off`. |
+| `invalid page in block ` + `of relation` | Corrupt page (zeroed or error path). `ignoring checksum failure in block` appears when `ignore_checksum_failure` is on. | Same as checksum failure; never rely on ignore mode for production. |
+| `archive command failed with exit code` / `archive command was terminated by signal` | Archiver `archive_command` failed or died by signal. | Check `archive_command`, permissions, destination space; `pg_stat_archiver.last_failed_time`; WAL retention grows. |
+| `No space left on device` (including `could not extend file` / `could not write to WAL`) | Filesystem full/inodes exhausted. | Stop restart loops; free safe space/logs/artifacts; expand volume; follow backup/restore for data safety; never delete WAL/data files manually. |
+| `deadlock detected` | Deadlock detector aborted a transaction. | Check `pg_stat_database.deadlocks`, queries/locks; reduce conflicting transaction order. |
+| `process ` + ` still waiting for ` + ` after ` | Lock wait logged when `log_lock_waits=on`. | Inspect blocking pids/locks; set `lock_timeout`/fix application. |
+| `duration: ` + ` ms  statement: ` / `duration: ` + ` ms` | Slow query logging (`log_min_duration_statement`) or `log_duration`; extended protocol variants use `parse`/`bind`/`execute`. Requires GUC enabled (default off). | Triage slow queries with `EXPLAIN` and `pg_stat_statements`; watch sensitive literals. |
+| `statement: ` | `log_statement` (default `none`). | Audit/DDL change correlation; avoid `all` in prod. |
+| `still waiting for all required WAL segments to be archived` | Backup/restore waiting on archive. | Check archiver; restore drill. |
+
+Log-based alerting requires a log pipeline (Loki/Promtail, Vector, Fluent Bit,
+Alloy, etc.). The rules in `alerts.yml` expect counters such as
+`pgrust_crash_log_events_total` and
+`pgrust_memory_watchdog_tier_events_total{tier="80|90|95"}`; those are
+**contract metrics** you must export from the log pipeline. Example (Loki only;
+not a Prometheus rule, keep in the log platform):
+
+```logql
+{unit="pgrust"} |= "all server processes terminated; reinitializing"
+{unit="pgrust"} |= "page verification failed, calculated checksum"
+{unit="pgrust"} |= "canceling the statement holding the most memory"
+```
+
+### 4.3 SQL for key stats
+
+Use `deploy/monitoring/queries.sql` directly:
+
+```bash
+psql -X -h /run/pgrust -p 5432 -U postgres -d postgres \
+  -v ON_ERROR_STOP=1 -f deploy/monitoring/queries.sql
+```
+
+Sections 1–10 work with the shipped catalog (assuming privileges); section 9
+(`pg_stat_statements`) requires the optional extension/preload; section 11
+(memory broker/ladder views) requires a superuser to apply
+`scripts/memory-broker-views.sql` first. Key one-liners:
+
+```sql
+-- Sessions by state
+SELECT COALESCE(state,'background') AS state, count(*)
+FROM pg_stat_activity GROUP BY 1 ORDER BY 2 DESC;
+
+-- Admission gate waiters and Gravity memory waits
+SELECT wait_event_type, wait_event, count(*) AS sessions
+FROM pg_stat_activity
+WHERE wait_event_type = 'Extension'
+GROUP BY 1,2 ORDER BY 3 DESC;
+
+-- Long-active queries (replace 60s threshold as needed)
+SELECT pid, usename, datname, state, wait_event_type, wait_event,
+       EXTRACT(EPOCH FROM (now() - query_start))::numeric(12,1) AS runtime_s,
+       substr(query, 1, 200) AS query
+FROM pg_stat_activity
+WHERE state = 'active' AND query_start IS NOT NULL
+  AND pid <> pg_backend_pid()
+  AND now() - query_start > interval '60 seconds'
+ORDER BY query_start ASC;
+
+-- Database health counters
+SELECT datname, numbackends, xact_commit, xact_rollback, deadlocks,
+       temp_files, temp_bytes, checksum_failures, checksum_last_failure
+FROM pg_stat_database ORDER BY datname;
+
+-- Checkpoint/WAL/archiver snapshot
+SELECT num_timed, num_requested, num_done, write_time, sync_time, buffers_written
+FROM pg_stat_checkpointer;
+SELECT wal_records, wal_fpi, wal_bytes, wal_buffers_full FROM pg_stat_wal;
+SELECT archived_count, failed_count, last_archived_time, last_failed_time,
+       current_setting('archive_mode') AS archive_mode
+FROM pg_stat_archiver;
+
+-- Primary replication lag (when standbys exist)
+SELECT application_name, state, sent_lsn, replay_lsn,
+       EXTRACT(EPOCH FROM replay_lag) AS replay_lag_s
+FROM pg_stat_replication ORDER BY application_name;
+```
+
+Do not dump `pg_stat_wal_receiver.conninfo` (may include passwords). For a
+monitoring role, grant `pg_read_all_stats` (or use `postgres` over the local
+socket) so replication details and full activity/wait fields are visible;
+`pg_stat_activity.query` of other users is restricted without it.
+
+---
+
+## 5. Dashboard layout recommendation
+
+Build one dashboard per primary/standby instance with a `job="pgrust"` label
+and host/cluster variables. Suggested rows, top to bottom:
+
+1. **Status strip** — `up{job="pgrust"}`, `pgrust_healthcheck_exit_code`,
+   `pgrust_instance_aux_ready`, `pgrust_instance_aux_fenced`,
+   `pgrust_instance_aux_crash_restart`; version/build/uptime from
+   `SELECT version()`, `pg_postmaster_start_time()`. Source: exporter,
+   healthcheck textfile, optional instaux bridge.
+2. **Crashes & restarts** — rate of `pgrust_crash_log_events_total` (or backup:
+   increase over 15m/1h) and latest supervisor crash artifact timestamp; table
+   of recent crash JSON fields summarized by a small exporter is optional.
+3. **Capacity** — filesystem used % and free bytes/inodes for PGDATA, `pg_wal`,
+   log and artifact directories (node_exporter or healthcheck/instaux disk
+   fields); `wal_budget_bytes`/WAL directory usage from instaux if enabled.
+4. **Connections & admission** — sessions by `pg_stat_activity.state`,
+   connections current/max %, admission-gate waiters (`Extension/
+   MaxActiveQueries`), connection queue depth and timeout rate
+   (`pgrust: admission stats` parsed by exporter), active queries count.
+5. **Query activity** — sessions by `wait_event_type/wait_event` (top 10),
+   active query runtime p50/p95/max, long-running count >60s, idle-in-tx count
+   and max age; optional top queries table from `pg_stat_statements`.
+6. **Memory** — host/cgroup memory used and available; memory watchdog tier
+   events by tier (`pgrust_memory_watchdog_tier_events_total`), governor
+   refusals, cancel events; charts from memory broker views if applied
+   (`pgrust_memory_budget.b_bytes/free_b_bytes/unattributed_bytes`,
+   `pgrust_memory_broker.current_bytes` by consumer, ladder waits/cancels).
+7. **WAL, checkpoint, IO** — rates of `pg_stat_wal` (wal_bytes, wal_records,
+   wal_buffers_full), checkpoint counts/times and buffers written
+   (`pg_stat_checkpointer`), `pg_stat_io` read/write/fsync time by backend/object
+   (with `track_io_timing=on`), `pg_stat_bgwriter.buffers_alloc`, SLRU activity.
+8. **Archiver & replication** — `pg_stat_archiver` last success/failure age and
+   failed count; `pg_stat_replication` lag per application/state and
+   `pg_stat_replication` row count vs expected; standby `pg_stat_wal_receiver`
+   status and LSN diff; replication slot active/retained status.
+9. **Database reliability** — per-database commit/rollback rates, deadlocks,
+   temp files/bytes, sessions abandoned/fatal/killed, `checksum_failures` delta
+   (alert threshold 0), and last `checksum_last_failure` age.
+10. **Slow queries & logs** — slow query log event rate, longest active query;
+    log line error-severity rate by pipeline (if log aggregation is available);
+    never display raw SQL text with credentials/literals on shared screens.
+11. **TLS & backup/restore** — days until certificate expiry per `cert` label
+    (`server`/`aux`), backup last success age/exit code, restore drill last
+    success age/exit code (W3-dependent).
+
+Use `increase()`/`rate()` on counters (not raw counter values) and make
+`stats_reset` visible or reset dashboards when stats are reset.
+
+---
+
+## 6. Alerting and response steps
+
+`deploy/monitoring/alerts.yml` defines rule groups for availability, crash
+recovery, disk/inodes, memory, connections, reliability (checksum/archive/
+replication), backup/restore, TLS, and slow queries. Load it with your
+Prometheus-compatible rules engine (`promtool check rules
+deploy/monitoring/alerts.yml` if Prometheus tooling is available). Rules are
+only active when their **contract metrics** exist; check the header of
+`alerts.yml` for the metric-to-source map and gaps.
+
+Response playbooks:
+
+### Server down / unhealthy / failed unit (`PgrustInstanceDown`,
+`PgrustHealthcheckUnhealthy`, `PgrustSystemdUnitFailed`)
+
+1. Confirm whether only the exporter/scrape is down or the server itself:
+   run `healthcheck.sh` locally (as `postgres`) over the socket. Check
+   `systemctl status pgrust`, `journalctl -u pgrust -n 200`, supervisor
+   `current.log`/`supervisor.log`, and `pgrep -af postgres`.
+2. If the unit hit the start limit (`StartLimitBurst=10` in 300 s), stop
+   restart loops before fixing the cause (`systemctl stop pgrust`), then
+   `systemctl reset-failed pgrust` only after the fix (operations §6/§11).
+3. Preserve evidence first (§7): newest crash JSON, logs, `dmesg -T | tail`,
+   core if enabled. Check disk/inodes and memory/OOM before restarting.
+4. Do not delete WAL/data/lock files to force startup. If data files are
+   damaged, follow backup/restore (W3); do not start a second server on the same
+   data directory/port/socket.
+
+### Crash restart logged / aux reports `crash_restart`
+(`PgrustCrashRestartLogged`, `PgrustAuxReportsCrashRestart`)
+
+1. Treat as a crash bug unless an operator/SIGKILL/OOM is known. Stop the
+   external restart loop long enough to collect:
+   newest `<artifact-dir>/crash-*.json`, `crashes.jsonl` tail,
+   `last_log_path`/`current.log`, `journalctl -u pgrust` around the crash,
+   `dmesg -T` OOM/hardware lines, and core (`coredumpctl info` or configured
+   core path). Enable cores per operations §7 only when storage permits.
+2. Distinguish internal postmaster restarts (`all server processes terminated;
+   reinitializing` with top-level PID unchanged) from external systemd/supervisor
+   restarts (crash JSON/unit restart). Repeated internal restarts are serious:
+   reduce traffic/reproduce on a copy and report with artifacts.
+3. Check stack/env baseline (`RUST_MIN_STACK=33554432`, `LimitSTACK=65520K`,
+   `max_stack_depth=60000`, `io_method=sync`) and recent binary/config changes.
+4. Only restart normally after the cause is understood/mitigated; verify
+   `healthcheck.sh` healthy and watch `ready` probe/logs for recurrence.
+
+### Disk >80% / >90% / inodes high (`PgrustDiskSpaceHigh`,
+`PgrustDiskSpaceCritical`, `PgrustInodesHigh`, `PgrustInodesCritical`)
+
+1. Identify the filesystem and growth source: `df -h`, `df -i`,
+   `du -sh /var/lib/pgrust/* /var/log/pgrust /var/lib/pgrust/pg_wal`,
+   `ls -lt` crash artifacts/cores, `pg_stat_archiver` failures.
+2. Free only safe space: rotate/remove old rotated logs/artifacts/cores;
+   fix WAL archiving if archived WAL is accumulating; expand the volume.
+   Never `rm` live WAL/data files or `pg_wal` directories.
+3. Watch for `No space left on device` errors and crash loops; stop writes/load
+   before the filesystem hits 100%, and verify backups remain intact.
+
+### Backup failed/stale or restore drill failed/stale (`PgrustBackupFailed`,
+`PgrustBackupStale`, `PgrustRestoreDrillFailed`, `PgrustRestoreDrillStale`)
+
+1. These rules are **contract-only at this baseline**: `docs/runbooks/
+   backup-restore-pitr.md` and `scripts/ops/` (W3) were not present in this
+   checkout. If W3 is merged, use its drill logs and exit statuses.
+2. Check the backup job log, destination free space/credentials, and whether the
+   last verified backup exists. Preserve the failed run's log.
+3. Re-run the dump/restore drill against native PostgreSQL 18 on a disposable
+   instance; record RTO/RPO and restore verification (`pg_verify_restore` is
+   not part of pgrust; use PostgreSQL 18 client tools per W3).
+4. Do not assume a fresh dump is recoverable until a restore drill succeeds;
+   escalate data-safety risk if two consecutive runs fail.
+
+### Replication lag / broken / WAL receiver down (`PgrustReplicationLagHigh`,
+`PgrustReplicationLagCritical`, `PgrustReplicationBroken`,
+`PgrustWalReceiverDown`)
+
+1. Only applicable if a standby is configured (G3 replication hardening is
+   pending). On primary run `queries.sql` §7 (`pg_stat_replication`,
+   `pg_replication_slots`); on standby inspect `pg_stat_wal_receiver` status and
+   logs **without printing `conninfo`**.
+2. Check primary WAL generation, network throughput/latency, standby disk/CPU,
+   recovery conflicts, and active replication slots (`wal_status`,
+   `safe_wal_size`, `inactive_since`).
+3. If lag is unbounded or receiver is down, protect primary availability (WAL
+   retention/slot `max_slot_wal_keep_size`) and decide failover only per the
+   replication runbook (W6/G3). Preserve `pg_stat_*` snapshots and logs.
+
+### High connections / admission wait / queue timeouts
+(`PgrustConnectionsHigh`, `PgrustConnectionsCritical`,
+`PgrustAdmissionGateWaiting`, `PgrustConnectionQueueWaiting`,
+`PgrustConnectionQueueTimeouts`)
+
+1. Query `pg_stat_activity` by state/application/user; find idle-in-transaction
+   sessions and long active transactions (`queries.sql` §2). Run
+   `psql -c 'pgrust: admission stats'` to read gate/queue counters.
+2. Check for connection leaks/retry storms, pooler misconfiguration, or
+   `max_active_queries`/`connection_queue_size`/`connection_queue_timeout`
+   settings. Terminate only confirmed leaked/idle sessions
+   (`pg_terminate_backend`), preferably after capturing evidence.
+3. Protect reserved slots (`superuser_reserved_connections`); avoid raising
+   `max_connections` beyond memory/fd (`LimitNOFILE`) capacity without
+   measuring per-connection memory.
+
+### Memory pressure / governor refusals / cancellation
+(`PgrustMemoryPressure`, `PgrustMemoryPressureCritical`,
+`PgrustMemoryGovernorRefusing`, `PgrustMemoryQueryCanceled`,
+`PgrustHostMemoryLow`, `PgrustHostMemoryCritical`)
+
+1. Read the memory watchdog log lines (tier, limit source, RSS/cgroup/accounted
+   details) and note `pgrust.memory_watchdog_limit`,
+   `pgrust.memory_watchdog_threshold`, `pgrust.memory_cancel_threshold`,
+   `pgrust.memory_target`, `pgrust.statement_mem_limit` values.
+2. If optional views are installed, query `pgrust_memory_budget`,
+   `pgrust_memory_broker`, `pgrust_memory_accounts`, `pgrust_memory_ladder`
+   (`queries.sql` §11); otherwise inspect top statements via
+   `pg_stat_activity`/`pg_stat_statements` and `pgrust: memctx` for a backend.
+3. Reduce concurrency/large sorts/hash loads, adjust `work_mem` or admission
+   limits, and verify the container/cgroup (`memory.max` vs actual host memory)
+   so the watchdog limit matches the intended budget. Capture watchdog lines
+   before/after incident for bug reports; do not disable the watchdog in
+   production.
+
+### Checksum failures (`PgrustChecksumFailure`)
+
+1. Confirm `checksum_failures` increased in `pg_stat_database` and correlate
+   with log lines `page verification failed, calculated checksum ...` /
+   `invalid page in block ... of relation ...`.
+2. Treat as storage corruption until disproven: preserve logs and affected
+   relation/block names, check `dmesg` for I/O/storage errors, stop writes if
+   corruption is spreading, and verify `ignore_checksum_failure` remains off.
+3. Restore/recover from a verified backup/PITR (W3 of this repository's
+   campaign; use PostgreSQL 18 tools as specified there). Do not run
+   destructive checksum-zeroing tools casually.
+
+### Slow queries / long-running queries (`PgrustSlowQueriesLogged`,
+`PgrustLongRunningQueries`)
+
+1. Inspect slow log lines (`duration: N ms  statement: ...`), active queries and
+   wait events (`queries.sql` §2), and optional `pg_stat_statements` top
+   queries (§9). Capture `EXPLAIN (ANALYZE, BUFFERS, VERBOSE)` / `EXPLAIN
+   (FORMAT JSON)` for representative statements (remember `ANALYZE` executes
+   the statement; use a copy or read-only statement).
+2. Check lock waits (`log_lock_waits`), temp file spills (`log_temp_files`,
+   `pg_stat_database.temp_bytes`), memory waits, and plan regressions. Tune
+   indexes/queries or set `statement_timeout`/`idle_in_transaction_session_timeout`
+   only with application agreement. Slow query logging can expose SQL text;
+   restrict log access.
+
+### TLS certificate expiring/expired (`PgrustTLSCertExpiringSoon`,
+`PgrustTLSCertExpiringCritical`)
+
+1. Check expiry with `openssl x509 -in <cert> -noout -dates -subject
+   -issuer`; identify whether `cert="server"` (`ssl_cert_file`) or `cert="aux"`
+   (`pgrust.instance_aux_cert_file`) is affected.
+2. Renew/replace the certificate and key per W4 TLS baseline (follow `docs/
+   security/` when merged), keep permissions/ownership (key readable only by
+   `postgres`), and reload/restart as required (`pgrust.instance_aux` supports
+   `POST /v1/tls/reload` admin endpoint; server TLS uses SIGHUP reload where
+   supported by W4).
+3. Verify with `/v1/status` `tls.*.not_after` (or `healthcheck.sh --ssl-cert`)
+   and a fresh TLS connection.
+
+### WAL archiver failing (`PgrustWalArchiverFailing`)
+
+1. Check `archive_mode`, `archive_command`, destination path/permissions/space,
+   and log lines `archive command failed ...` / `archive command was terminated
+   by signal ...`.
+2. Fix the archive command/destination; watch WAL directory growth and disk
+   alerts; confirm `pg_stat_archiver.last_archived_time` advances. Do not
+   disable archiving to clear the alert without an explicit retention decision.
+
+### Instance aux not ready / fenced (`PgrustInstanceAuxNotReady`,
+`PgrustInstanceFenced`)
+
+1. `curl` `/v1/status` with the client cert; inspect `probes.ready.reason`,
+   `fenced`/`fence_reason`, `crash_restart`, `liveness.write_wedged`,
+   `liveness.commit_age_ms`, `disk.*.avail_bytes`, `lag.*`.
+2. If fenced, follow the lifecycle controller/fencing procedure; do not
+   manually delete the state file (`pgrust_instance_aux.state`) or fence
+   metadata without understanding epoch/term. If ready fails due to writes
+   wedged/commit age, investigate disk/WAL stall before restarting.
+
+---
+
+## 7. Capturing evidence for bug reports
+
+Capture and attach a redacted bundle; keep timestamps in UTC, note the exact
+build/commit, and record whether stock PostgreSQL 18 reproduces the behavior.
+Never include passwords, `PGPASSWORD`, `.pgpass`, full `pg_stat_wal_receiver.
+conninfo`, TLS private keys, or unsanitized SQL with sensitive literals.
+
+1. **Identity and environment**
+
+   ```bash
+   /opt/pgrust/bin/postgres --version
+   psql -X -h /run/pgrust -p 5432 -U postgres -d postgres -c 'SELECT version();'
+   uname -a
+   systemctl show pgrust -p MainPID,ExecMainStatus,ExecMainSignal,Restart,NRestarts,LimitSTACK,LimitNOFILE,TasksMax,OOMScoreAdjust,NoNewPrivileges
+   systemctl status pgrust --no-pager
+   # If not systemd:
+   ps -ef | grep '[p]ostgres'
+   ulimit -a
+   cat /proc/$(pgrep -x postgres | head -1)/status 2>/dev/null | grep -E 'Threads|VmRSS|VmHWM'
+   ```
+
+   Include `PGRUST_PGSHAREDIR`/install layout and pgrust GUCs from `queries.sql`
+   §10 (`pg_settings` subset). `SELECT version()` includes the build commit.
+
+2. **Logs and crash artifacts**
+
+   ```bash
+   journalctl -u pgrust --since '30 min ago' --no-pager > pgrust-journal.txt
+   # or supervisor:
+   ls -lt /var/log/pgrust/
+   cp -a /var/log/pgrust/current.log pgrust-current.log
+   cp -a /var/log/pgrust/supervisor.log pgrust-supervisor.log
+   # Crash records (preserve newest; do not delete while investigating):
+   ls -lt <artifact-dir>/crash-*.json | head
+   cp -a "$(ls -t <artifact-dir>/crash-*.json | head -1)" pgrust-crash.json
+   tail -n 50 <artifact-dir>/crashes.jsonl > pgrust-crashes-tail.jsonl
+   # Core dumps / OOM evidence:
+   dmesg -T | tail -n 200 > dmesg-tail.txt
+   coredumpctl list pgrust 2>/dev/null; coredumpctl info <pid> 2>/dev/null
+   cat /proc/sys/kernel/core_pattern
+   ```
+
+   If `logging_collector=on`, record `current_logfiles` and collect the matching
+   stderr/csvlog/jsonlog files. Note `log_line_prefix` and `log_timezone`.
+
+3. **SQL evidence** (read-only unless noted)
+
+   - Run `deploy/monitoring/queries.sql` sections relevant to the symptom and
+     save output with headers (`psql -X -e` or redirect).
+   - Active/waiting sessions: `SELECT * FROM pg_stat_activity` filtered to
+     active/long/idle-in-transaction; include `wait_event_type`, `wait_event`,
+     `query_start`, `state_change`, `application_name`, `backend_type`.
+   - Counters: `pg_stat_database`, `pg_stat_wal`, `pg_stat_checkpointer`,
+     `pg_stat_bgwriter`, `pg_stat_archiver`, `pg_stat_io`, `pg_stat_replication`,
+     `pg_stat_wal_receiver` (omit `conninfo`).
+   - Memory: watchdog lines; if the views are installed, `pgrust_memory_budget`,
+     `pgrust_memory_broker`, `pgrust_memory_accounts`, `pgrust_memory_ladder`;
+     for a specific backend as superuser `psql -c 'pgrust: memctx'`.
+   - Plans: `EXPLAIN (ANALYZE, BUFFERS, VERBOSE) <query>` or `EXPLAIN (FORMAT
+     JSON) <query>`; for planner/optimizer bugs also `EXPLAIN (VERBOSE,
+     COSTS)` without `ANALYZE` if the statement modifies data.
+   - Slow queries: if `pg_stat_statements` is available, include top rows and
+     `pg_stat_statements_info`; otherwise the slow log excerpt.
+
+4. **Reproduction details**
+
+   Minimal SQL/schema/data or workload generator, concurrency and timing,
+   client/driver and pgrust version, relevant `SHOW` values (`work_mem`,
+   `max_active_queries`, `connection_queue_*`, memory knobs, `io_method`,
+   `max_stack_depth`), and whether the issue reproduces on a copy/stock
+   PostgreSQL 18. Archive logs, artifacts, query output, and config snapshots
+   together (e.g. `tar czf pgrust-evidence-<UTC>.tgz <bundle>`), after
+   redacting secrets.
+
+---
+
+## 8. Known observability gaps (verified against this checkout)
+
+### Verified present / usable
+
+- Catalog views and `pg_stat_get_*` implementations listed in §1.1;
+  `pgrust: admission stats` and `pgrust: memctx` debug commands; memory
+  watchdog tier/cancel/governor log lines; admission gate wait events
+  (`Extension/MaxActiveQueries`, `Extension/GravityMemory`); connection queue
+  log lines.
+- Optional `pgrust.instance_aux` mTLS HTTP JSON status/probes
+  (`/v1/status`, `/v1/role`, `/v1/probe/{startup,ready,live}`) with disk,
+  connections, lag, liveness, config pending restart, and TLS expiry fields.
+- Log destinations `stderr`/`syslog`/`csvlog`/`jsonlog` with `logging_collector`
+  rotation; structured csvlog/jsonlog writers; supervisor crash JSON/JSONL and
+  timestamped logs; systemd journald integration.
+- Memory broker/ladder/budget SQL views via
+  `scripts/memory-broker-views.sql` (on demand, superuser).
+- Compiled-in contrib `pg_stat_statements` source and extension SQL under
+  `crates/contrib/pg_stat_statements/`; `preload_contrib` GUC.
+- `deploy/monitoring/healthcheck.sh`, `alerts.yml` (contract rules),
+  `queries.sql`; `deploy/supervisor/pgrust-supervisor.sh`;
+  `deploy/systemd/pgrust.service`.
+
+### Missing / requires external component or future workstream
+
+- **No Prometheus exporter or `/metrics` endpoint** anywhere in the repo; no
+  bundled dashboards/recording rules. All `pgrust_*` alert metrics are contract
+  metrics that need an external SQL exporter, log watcher, textfile writer, or
+  instance aux JSON bridge.
+- **No default HTTP health endpoint.** `docs/runbooks/operations.md` §9's
+  statement is true for default config; `pgrust.instance_aux` is opt-in,
+  requires restart, mTLS cert/key/CA, and is JSON-only (not a plain
+  unauthenticated health route). `/v1/probe/live` is effectively an aux
+  listener liveness check (always ok in current `probes.rs`); prefer `ready` or
+  `healthcheck.sh`.
+- **Backup/restore drill runbook and tooling (W3) are not in this checkout**
+  (`docs/runbooks/backup-restore-pitr.md`, `scripts/ops/` missing). Backup and
+  restore alerts in `alerts.yml` are contract-only until W3 merges and writes
+  the metric/textfile hook. No built-in backup schedule/last-success metric.
+- **Security/TLS templates (W4) are not in this checkout** (`docs/security/`,
+  `deploy/security/` missing); certificate renewal/reload procedure and
+  `pg_hba.conf` hardening depend on W4. `ssl` defaults off, and `pg_stat_ssl`
+  does not expose certificate expiry.
+- **No native PostgreSQL server utility suite**: no `pg_ctl`, `pg_isready`,
+  `pg_dump`, `pg_restore`, `pg_basebackup`, `pg_verifybackup`, `pg_upgrade`,
+  `pg_rewind`, or `pg_checksums` (per `docs/production/GOALS.md` and repo
+  binaries); release tarball README lists `postgres`, `initdb`, and `psql`.
+  Use `healthcheck.sh` (SQL) instead of `pg_isready`; use PostgreSQL 18 client
+  tools where W3 backup/restore specifies.
+- **`pg_stat_statements` is optional and build/share dependent**: it requires
+  `preload_contrib = 'pg_stat_statements'` (restart), `CREATE EXTENSION`, and
+  staged extension files in `share/extension`; minimal/dev or dist binaries may
+  not include them. Verify `pg_available_extensions` before relying on it.
+  No alert depends on it.
+- **Memory broker/ladder views are not shipped in the catalog**; a superuser
+  must apply `scripts/memory-broker-views.sql` (drops/recreates views). The
+  memory watchdog logs remain available without those views. `pgrust.memory_
+  ledger_v2`, `memory_ladder=shadow/on`, `memory_cancel_rule=projection`, and
+  `memory_revoke` are advanced/off-by-default knobs; do not assume their
+  behavior in production monitoring without validation.
+- **No SQL view/metric for connection queue depth or admission wait totals**:
+  only `pg_stat_activity` wait events (gate waiters), `pgrust: admission stats`
+  NOTICE output, and log lines. An exporter must parse the command output or
+  count wait events.
+- **No checkpoint-lag / last-checkpoint timestamp metric** in
+  `pg_stat_checkpointer`/`pg_stat_bgwriter` (counts/times/`stats_reset` only;
+  `log_checkpoints=on` logs checkpoint events). Healthcheck has no checkpoint
+  gate; monitor checkpointer counters and logs instead.
+- **Replication is implemented in-tree but not production-validated**:
+  end-to-end physical/logical replication, failover, and lag alerts (G3) are
+  pending; replication views are empty without configured standbys, and
+  `pg_stat_wal_receiver.conninfo` is sensitive. Slot/streaming behavior has not
+  been live-tested by W5.
+- **No built-in cgroup/host memory metrics**: `node_exporter` does not export
+  cgroup v2 `memory.max`/`memory.current`/`memory.events`; use cAdvisor, a
+  textfile collector, or node cgroup metrics if the host/container has a cgroup
+  limit. The watchdog's limit source and refusal/cancel logs are the in-process
+  signal.
+- **Crash artifacts are supervisor-only**: systemd deployments use journald
+  and core dumps (off by default per operations §7); the internal postmaster
+  crash-supervisor restarts generations inside the same top-level PID and only
+  logs lines plus instance_aux `crash_restart` (when enabled). There is no
+  built-in crash-artifact exporter.
+- **Log-based signals need a real log pipeline**: slow query logs are disabled
+  by default (`log_min_duration_statement=-1`), may contain sensitive SQL/bind
+  values, and `log_statement=all` is unsafe in production. Log-based alert
+  counters are contract metrics; `alerts.yml` cannot fire on logs alone.
+- **Healthcheck limitations**: one-shot (needs timer/cron); temporary dotfile
+  write in PGDATA; root write-test caveat; Unix socket mode verifies socket
+  existence and relies on psql for accept/auth; TCP preflight needs `nc` or
+  bash `/dev/tcp`; hard timeout requires `timeout`/`gtimeout` (pgrust's own
+  psql port does not support `-w`, `PGCONNECT_TIMEOUT`, or `PGOPTIONS`). It
+  intentionally does not verify backup freshness, checksum details, or
+  replication byte lag on standbys.
+- **Queries not live-tested**: W5 inspected source/catalog only (no server
+  build/live run per task constraints). Verify optional views/extensions and
+  counter semantics on a scratch server; values that depend on disabled GUCs
+  (`track_io_timing`, `track_functions`, `track_wal_io_timing`) or
+  disabled/absent features (replication, slots, checksums off) may be zero,
+  NULL, or empty.
+- **Supervisor logs are not auto-rotated**; configure logrotate/cleanup (see
+  operations §10) or `logging_collector` rotation; preserve crash artifacts per
+  policy.
+- **W5 validation scope**: only shell/YAML syntax and mock script runs plus
+  Ruby YAML parsing were performed; no `promtool`, live exporter, or live
+  pgrust server was available.
+
+---
+
+## 9. Quick checklist for a VPS deployment
+
+1. Deploy with systemd (`deploy/systemd/`) or the supervisor; keep
+   `RUST_MIN_STACK`, `LimitSTACK`, `io_method=sync`, `max_stack_depth=60000`,
+   dedicated `postgres` user, and `PGDATA` mode 0700 (operations §1–§4).
+2. Ensure `PGDATA`/`pg_wal`/log/artifact filesystems have alerting at 80/90%
+   bytes and inodes; add logrotate for supervisor logs or enable
+   `logging_collector=on` with rotation.
+3. Install the health check as a timer/service running as `postgres`; write its
+   JSON/exit code to the node_exporter textfile collector and alert on
+   `pgrust_healthcheck_exit_code`.
+4. Configure log shipping (journald/Vector/Promtail or supervisor files) and
+   build crash, memory-tier, cancel, slow-query, and queue-timeout counters.
+5. Deploy an SQL exporter (e.g. postgres_exporter custom queries from
+   `queries.sql`) for `pg_stat_*` and node_exporter for host/systemd/disk; map
+   `alerts.yml` contract metric names.
+6. Enable only the GUCs you need: `log_min_duration_statement` (slow queries),
+   `track_io_timing` (IO), `log_lock_waits` (lock waits),
+   `pgrust.memory_*` defaults; apply `scripts/memory-broker-views.sql` if you
+   want budget/ladder panels. Avoid `log_statement=all`.
+7. Optionally enable `pgrust.instance_aux` with mTLS and scrape `/v1/status`
+   and `/v1/probe/ready`; restrict `instance_aux_admin_identities` and do not
+   expose mutating routes.
+8. Once W3 merges, wire backup/restore drill exit codes and timestamps into the
+   contract metrics in `alerts.yml`; run periodic restore drills and record
+   RTO/RPO.
+9. Keep W4 TLS/security templates and certificate renewal in place; watch
+   certificate expiry via instaux or healthcheck `--ssl-cert`.
+10. Re-run `queries.sql` on a scratch server after upgrades and revisit
+    thresholds against real workload; report any crash with captured evidence
+    (§7).
