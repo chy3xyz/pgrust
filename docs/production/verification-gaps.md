@@ -11,6 +11,10 @@ verify. It is not a verification pass.
 - W15 update: nightly also runs a `script-gates` job (Ubuntu 24.04, 30 min)
   covering `script-lint` and `script-dry-runs`; see §(d). Live pgrust drills
   are still not wired.
+- W19 update: nightly also runs a `native-pg18-drills` job (Ubuntu 24.04,
+  45 min) that executes the native PostgreSQL 18 reference drills in the
+  official `postgres:18` Docker image; see §(d). It does not build or run
+  pgrust, and live pgrust drills remain unwired.
 - All counts below were collected from this checkout with read-only shell
   commands; no Rust workspace build or proof suite was run while writing this
   inventory.
@@ -27,7 +31,7 @@ verify. It is not a verification pass.
 | `crates/bin/fuzzgen/` | Yes — `cargo test -p fuzzgen --locked` and offline `sitediff smoke --dry-run`; live modes need servers | Gate: `fuzzgen` (offline modes only) |
 | `regress/isolation-overlay/` | **No** — specs/expected/schedule data only, no executable driver in this checkout | Explicit GAP: lane exits 78; workflow annotates a warning |
 | Existing workspace PR lanes | `xtask` hygiene and the 8-crate `ci.yml` test subset | Re-run nightly; full workspace tests/sanitizers **not wired** |
-| Operational scripts (`scripts/ops`, `scripts/replication`, `scripts/soak`, `scripts/bench`, `scripts/release`, `deploy/**`) | Static lint + offline help/dry-run/plan smoke only; live modes need PostgreSQL 18 / pgrust servers | Gate: `script-lint` + `script-dry-runs` in nightly `script-gates` (no server) |
+| Operational scripts (`scripts/ops`, `scripts/replication`, `scripts/soak`, `scripts/bench`, `scripts/release`, `deploy/**`) | Static lint + offline help/dry-run/plan smoke; backup/restore/PITR and native-to-native replication drills run live in `native-pg18-drills` (Docker `postgres:18`); pgrust live modes need a built pgrust server | Gate: `script-lint` + `script-dry-runs` in nightly `script-gates`; native PG18 reference drills in `native-pg18-drills`; live pgrust drills not wired |
 
 ## (a) Referenced-but-missing files, scripts, and docs
 
@@ -270,15 +274,52 @@ GitHub hosted `ubuntu-24.04` provides `bash`, `python3`, `ruby`, `git`,
 it is absent. `psql`/`pgbench` are not assumed: the soak/bench dry-run and
 plan modes report missing tools as warnings without contacting a server.
 
-Remaining gaps (unchanged): the operational scripts' real execution paths are
-not exercised in CI. In particular `scripts/ops` backup/restore/PITR/logical
+Remaining gaps: the operational scripts' real pgrust execution paths are not
+exercised in CI. In particular `scripts/ops` backup/restore/PITR/logical
 upgrade `--dry-run` validates a live source connection and PostgreSQL 18
 client tools, and the replication drills, soak/bench run modes, healthcheck,
-and supervisor run mode need live PostgreSQL 18 or pgrust servers. A
-`native-pg18-drills` job using a `postgres:18` service/container was
-deliberately not added yet because it needs a matching PostgreSQL 18 client
-toolchain on the runner or in-container orchestration and could not be
-validated end-to-end in this branch. Live pgrust drills remain unwired.
+and supervisor run mode need live PostgreSQL 18 or pgrust servers.
+
+### W19 native PostgreSQL 18 reference drills job
+
+The nightly `native-pg18-drills` job (Ubuntu 24.04, 45 min) runs
+`scripts/ci/native-pg18-drills.sh` inside the official `postgres:18` image
+(`docker pull postgres:18`; `--user postgres`; `--network none`; repo mounted
+read-only at `/repo`; `/tmp` tmpfs; writable `/out` report mount). The script
+checks PG18 tool majors, starts disposable clusters on non-default ports with
+unix sockets/trust auth, cleans up its own processes/temp dirs, and writes
+markdown + JSON reports (appended to the Actions summary and uploaded as the
+`native-pg18-drills-report` artifact):
+
+- **P0 logical backup + restore:** disposable PG18 source ->
+  `scripts/ops/backup_logical.sh` -> `.dump`/`.sha256`/`.meta` + SHA-256
+  verification -> `scripts/ops/restore_drill.sh --mode local` with
+  `--require-checksum`, row-count and SQL assertions (`RESTORE_DRILL_OK`).
+- **P0/P1 PITR reference:** disposable PG18 source with `archive_mode=on` and
+  local WAL archive -> `scripts/ops/pitr_drill.sh --source-flavor native`
+  (fresh `pg_basebackup`, `pg_verifybackup`, `--after-backup-sql`,
+  `--switch-wal`, `--target-time now`, recovery/table/SQL checks;
+  `PITR_DRILL_OK`).
+- **P1 logical replication self-check:** `scripts/replication/logical_drill.sh` with
+  `--mode logical --target-flavor native` (native PG18 source and native PG18
+  target; table sync, DML, sequence/DDL caveats; JSON report verified PASS).
+- **P1 physical failover self-check:** `scripts/replication/physical_failover_drill.sh`
+  with `--replica-flavor native` (native PG18 primary and replica; streaming,
+  read-only check, native promotion and post-promote write/checksum
+  verification; JSON report verified PASS).
+
+Validated locally on 2026-12-22 with Docker `postgres:18` (PostgreSQL 18.7,
+digest `sha256:5bf055c7e002b432aea71501b03b09c53097f68e4456a87529efb48637fae579`):
+all four steps PASS in ~8 s; `--dry-run` marks every step SKIPPED after
+validating PG18 tools, script `--help`/`--check` interfaces and the
+`pitr_drill.sh` pgrust gate (exit 3).
+
+What this job does **not** cover: it never builds or runs a pgrust binary, so
+pgrust runtime backup/restore/PITR, logical subscriber, physical replica,
+promotion, soak/bench, healthcheck, and supervisor behavior remain
+NEEDS-VERIFICATION. The logical/physical invocations use native-pg18
+`--target-flavor native` / `--replica-flavor native` self-checks only and are
+not pgrust compatibility evidence. Live pgrust drills remain unwired.
 
 ## (e) Recommended next steps (ordered by production impact)
 
@@ -314,9 +355,10 @@ validated end-to-end in this branch. Live pgrust drills remain unwired.
    `crates/context/`, missing `scripts/gravity-*` helpers, and the stale
    `scripts/pg-reference/README.md` gitignore claim; add a CI doc-reference
    existence check so new missing paths fail fast.
-7. **P1 — wire live PostgreSQL 18 and live pgrust drills.** Add a scheduled
-   `native-pg18-drills` job (official `postgres:18` service/container plus
-   PostgreSQL 18 client tools) to exercise `scripts/ops` backup/restore/PITR
-   and then wire live pgrust drills (replication, soak, bench, healthcheck,
-   supervisor) against a built server. The W15 script gates only lint and
-   dry-run smoke-test these tools today.
+7. **P1 — wire live pgrust drills.** The nightly `native-pg18-drills` job now
+   executes `scripts/ops` backup/restore/PITR and the native-to-native
+   replication self-checks inside `postgres:18` (official PG18 reference paths
+   only). Next, add scheduled live pgrust drills (logical subscriber, physical
+   replica, soak, bench, healthcheck, supervisor) against a built pgrust
+   server while keeping native PG18 as the source-of-truth reference. The W15
+   script gates still only lint and dry-run smoke-test these tools.
