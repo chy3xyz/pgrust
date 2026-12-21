@@ -1,0 +1,6616 @@
+{
+  "crates": {
+    "crates/_support/allocarena": {
+      "files": 2,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 58,
+      "unwrap_expect": 0
+    },
+    "crates/_support/alp": {
+      "files": 8,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 6
+    },
+    "crates/_support/cancelpoll": {
+      "files": 3,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 4,
+      "unwrap_expect": 0
+    },
+    "crates/_support/cost_profile": {
+      "files": 16,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 3
+    },
+    "crates/_support/fires": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 0
+    },
+    "crates/_support/fp_contract": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 0
+    },
+    "crates/_support/jit_deform": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 22,
+      "unwrap_expect": 0
+    },
+    "crates/_support/leader_tls": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 0
+    },
+    "crates/_support/mcx": {
+      "files": 24,
+      "panic": 11,
+      "unimplemented_todo": 0,
+      "unsafe_count": 358,
+      "unwrap_expect": 85
+    },
+    "crates/_support/memledger": {
+      "files": 10,
+      "panic": 1,
+      "unimplemented_todo": 0,
+      "unsafe_count": 17,
+      "unwrap_expect": 40
+    },
+    "crates/_support/mempolicy": {
+      "files": 25,
+      "panic": 1,
+      "unimplemented_todo": 0,
+      "unsafe_count": 2,
+      "unwrap_expect": 31
+    },
+    "crates/_support/order_key": {
+      "files": 4,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 0
+    },
+    "crates/_support/pagegive": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 40,
+      "unwrap_expect": 12
+    },
+    "crates/_support/pagepool": {
+      "files": 22,
+      "panic": 3,
+      "unimplemented_todo": 0,
+      "unsafe_count": 317,
+      "unwrap_expect": 12
+    },
+    "crates/_support/pg_qsort": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 10,
+      "unwrap_expect": 0
+    },
+    "crates/_support/pgrust/pg_ffi_fgram": {
+      "files": 6,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 15,
+      "unwrap_expect": 0
+    },
+    "crates/_support/pgrust/trace": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 0
+    },
+    "crates/_support/pgsync": {
+      "files": 13,
+      "panic": 12,
+      "unimplemented_todo": 0,
+      "unsafe_count": 11,
+      "unwrap_expect": 28
+    },
+    "crates/_support/seam_core": {
+      "files": 1,
+      "panic": 12,
+      "unimplemented_todo": 0,
+      "unsafe_count": 7,
+      "unwrap_expect": 0
+    },
+    "crates/_support/seams_init": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 0
+    },
+    "crates/_support/secure_zero": {
+      "files": 2,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 1,
+      "unwrap_expect": 0
+    },
+    "crates/_support/test_boot": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 9
+    },
+    "crates/_support/test_registry": {
+      "files": 1,
+      "panic": 7,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 6
+    },
+    "crates/_support/types/array": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 0
+    },
+    "crates/_support/types/datum": {
+      "files": 5,
+      "panic": 6,
+      "unimplemented_todo": 0,
+      "unsafe_count": 35,
+      "unwrap_expect": 6
+    },
+    "crates/_support/types/fmgr": {
+      "files": 10,
+      "panic": 7,
+      "unimplemented_todo": 0,
+      "unsafe_count": 90,
+      "unwrap_expect": 3
+    },
+    "crates/_support/types/gist": {
+      "files": 3,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 18,
+      "unwrap_expect": 2
+    },
+    "crates/_support/types/hash": {
+      "files": 3,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 3,
+      "unwrap_expect": 0
+    },
+    "crates/_support/types/locale": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 0
+    },
+    "crates/_support/types/nodes": {
+      "files": 15,
+      "panic": 1,
+      "unimplemented_todo": 0,
+      "unsafe_count": 425,
+      "unwrap_expect": 39
+    },
+    "crates/_support/types/pathnodes": {
+      "files": 4,
+      "panic": 7,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 30
+    },
+    "crates/_support/types/portal": {
+      "files": 2,
+      "panic": 2,
+      "unimplemented_todo": 0,
+      "unsafe_count": 21,
+      "unwrap_expect": 0
+    },
+    "crates/_support/types/regex": {
+      "files": 2,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 0
+    },
+    "crates/_support/types/rel": {
+      "files": 9,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 2
+    },
+    "crates/_support/types/rel_vocab": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 0
+    },
+    "crates/_support/types/snapshot": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 0
+    },
+    "crates/_support/types/stringinfo": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 14,
+      "unwrap_expect": 0
+    },
+    "crates/_support/types/types_bloom": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 3
+    },
+    "crates/_support/types/types_brin": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 8,
+      "unwrap_expect": 12
+    },
+    "crates/_support/types/types_core": {
+      "files": 13,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 2,
+      "unwrap_expect": 0
+    },
+    "crates/_support/types/types_dest": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 0
+    },
+    "crates/_support/types/types_error": {
+      "files": 6,
+      "panic": 1,
+      "unimplemented_todo": 0,
+      "unsafe_count": 1,
+      "unwrap_expect": 4
+    },
+    "crates/_support/types/types_error_ext": {
+      "files": 2,
+      "panic": 2,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 0
+    },
+    "crates/_support/types/types_guc": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 0
+    },
+    "crates/_support/types/types_hnsw": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 0
+    },
+    "crates/_support/types/types_nbtree": {
+      "files": 7,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 19,
+      "unwrap_expect": 0
+    },
+    "crates/_support/types/types_resowner": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 0
+    },
+    "crates/_support/types/types_scan": {
+      "files": 3,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 0
+    },
+    "crates/_support/types/types_slot": {
+      "files": 1,
+      "panic": 4,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 1
+    },
+    "crates/_support/types/types_spgist": {
+      "files": 3,
+      "panic": 1,
+      "unimplemented_todo": 0,
+      "unsafe_count": 10,
+      "unwrap_expect": 0
+    },
+    "crates/_support/types/types_startup": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 0
+    },
+    "crates/_support/types/types_storage": {
+      "files": 19,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 62,
+      "unwrap_expect": 21
+    },
+    "crates/_support/types/types_trigger": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 0
+    },
+    "crates/_support/types/types_trigger_call": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 3,
+      "unwrap_expect": 0
+    },
+    "crates/_support/types/types_tuple": {
+      "files": 7,
+      "panic": 5,
+      "unimplemented_todo": 0,
+      "unsafe_count": 74,
+      "unwrap_expect": 1
+    },
+    "crates/backend/access/brin/brin": {
+      "files": 1,
+      "panic": 1,
+      "unimplemented_todo": 0,
+      "unsafe_count": 6,
+      "unwrap_expect": 26
+    },
+    "crates/backend/access/brin/brin_bloom": {
+      "files": 2,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 9,
+      "unwrap_expect": 5
+    },
+    "crates/backend/access/brin/brin_build": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 3,
+      "unwrap_expect": 4
+    },
+    "crates/backend/access/brin/brin_funcs": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 5
+    },
+    "crates/backend/access/brin/brin_inclusion": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 1,
+      "unwrap_expect": 6
+    },
+    "crates/backend/access/brin/brin_minmax": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 0
+    },
+    "crates/backend/access/brin/brin_minmax_multi": {
+      "files": 3,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 24,
+      "unwrap_expect": 21
+    },
+    "crates/backend/access/brin/brin_pageops": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 37,
+      "unwrap_expect": 0
+    },
+    "crates/backend/access/brin/brin_tuple": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 9,
+      "unwrap_expect": 1
+    },
+    "crates/backend/access/brin/brin_validate": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 1
+    },
+    "crates/backend/access/brin/brin_xlog": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 17,
+      "unwrap_expect": 4
+    },
+    "crates/backend/access/common/bufmask": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 5,
+      "unwrap_expect": 4
+    },
+    "crates/backend/access/common/detoast": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 12,
+      "unwrap_expect": 1
+    },
+    "crates/backend/access/common/detoast_seams": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 0
+    },
+    "crates/backend/access/common/heaptuple": {
+      "files": 5,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 32,
+      "unwrap_expect": 0
+    },
+    "crates/backend/access/common/printtup": {
+      "files": 3,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 6,
+      "unwrap_expect": 11
+    },
+    "crates/backend/access/common/relation": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 0
+    },
+    "crates/backend/access/common/relation_seams": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 0
+    },
+    "crates/backend/access/common/reloptions": {
+      "files": 2,
+      "panic": 14,
+      "unimplemented_todo": 0,
+      "unsafe_count": 4,
+      "unwrap_expect": 7
+    },
+    "crates/backend/access/common/syncscan": {
+      "files": 1,
+      "panic": 1,
+      "unimplemented_todo": 0,
+      "unsafe_count": 6,
+      "unwrap_expect": 3
+    },
+    "crates/backend/access/common/syncscan_seams": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 0
+    },
+    "crates/backend/access/common/tidstore": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 10,
+      "unwrap_expect": 0
+    },
+    "crates/backend/access/common/tidstore/bench/rig": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 1,
+      "unwrap_expect": 7
+    },
+    "crates/backend/access/common/toast_internals_seams": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 0
+    },
+    "crates/backend/access/common/toastdesc": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 1
+    },
+    "crates/backend/access/common/tupdesc": {
+      "files": 1,
+      "panic": 2,
+      "unimplemented_todo": 0,
+      "unsafe_count": 5,
+      "unwrap_expect": 0
+    },
+    "crates/backend/access/gin/gin": {
+      "files": 16,
+      "panic": 5,
+      "unimplemented_todo": 0,
+      "unsafe_count": 257,
+      "unwrap_expect": 75
+    },
+    "crates/backend/access/gin/gin_btree_seams": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 0
+    },
+    "crates/backend/access/gin/gin_funcs": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 0
+    },
+    "crates/backend/access/gin/gin_hstore_seams": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 0
+    },
+    "crates/backend/access/gin/gin_int4_seams": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 0
+    },
+    "crates/backend/access/gin/gin_trgm_seams": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 0
+    },
+    "crates/backend/access/gin/gin_validate": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 1
+    },
+    "crates/backend/access/gin/gin_vocab": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 3,
+      "unwrap_expect": 2
+    },
+    "crates/backend/access/gin/gin_xlog": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 30,
+      "unwrap_expect": 18
+    },
+    "crates/backend/access/gin/ginbuild": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 4,
+      "unwrap_expect": 4
+    },
+    "crates/backend/access/gist/gist": {
+      "files": 9,
+      "panic": 1,
+      "unimplemented_todo": 0,
+      "unsafe_count": 51,
+      "unwrap_expect": 78
+    },
+    "crates/backend/access/gist/gist_validate": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 1
+    },
+    "crates/backend/access/gist/gist_xlog": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 12,
+      "unwrap_expect": 8
+    },
+    "crates/backend/access/gist/gistbuild": {
+      "files": 3,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 19,
+      "unwrap_expect": 36
+    },
+    "crates/backend/access/gist/gistproc": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 70,
+      "unwrap_expect": 20
+    },
+    "crates/backend/access/hash/hash": {
+      "files": 7,
+      "panic": 1,
+      "unimplemented_todo": 0,
+      "unsafe_count": 125,
+      "unwrap_expect": 2
+    },
+    "crates/backend/access/hash/hash_validate": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 1
+    },
+    "crates/backend/access/hash/hash_xlog": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 52,
+      "unwrap_expect": 18
+    },
+    "crates/backend/access/hash/hashsort": {
+      "files": 1,
+      "panic": 4,
+      "unimplemented_todo": 0,
+      "unsafe_count": 5,
+      "unwrap_expect": 4
+    },
+    "crates/backend/access/heap/heapam": {
+      "files": 10,
+      "panic": 4,
+      "unimplemented_todo": 0,
+      "unsafe_count": 125,
+      "unwrap_expect": 50
+    },
+    "crates/backend/access/heap/heapam_handler": {
+      "files": 1,
+      "panic": 1,
+      "unimplemented_todo": 0,
+      "unsafe_count": 8,
+      "unwrap_expect": 18
+    },
+    "crates/backend/access/heap/heapam_visibility": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 0
+    },
+    "crates/backend/access/heap/heapam_visibility_seams": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 0
+    },
+    "crates/backend/access/heap/heapam_xlog": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 45,
+      "unwrap_expect": 48
+    },
+    "crates/backend/access/heap/heaptoast": {
+      "files": 6,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 38,
+      "unwrap_expect": 3
+    },
+    "crates/backend/access/heap/heaptoast_seams": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 0
+    },
+    "crates/backend/access/heap/pruneheap": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 33,
+      "unwrap_expect": 11
+    },
+    "crates/backend/access/heap/pruneheap_seams": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 0
+    },
+    "crates/backend/access/heap/rewriteheap": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 3,
+      "unwrap_expect": 8
+    },
+    "crates/backend/access/heap/rewriteheap_seams": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 0
+    },
+    "crates/backend/access/heap/vacuumlazy": {
+      "files": 2,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 17,
+      "unwrap_expect": 13
+    },
+    "crates/backend/access/heap/visibilitymap": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 13,
+      "unwrap_expect": 3
+    },
+    "crates/backend/access/index/amapi": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 1,
+      "unwrap_expect": 3
+    },
+    "crates/backend/access/index/genam": {
+      "files": 1,
+      "panic": 4,
+      "unimplemented_todo": 0,
+      "unsafe_count": 4,
+      "unwrap_expect": 6
+    },
+    "crates/backend/access/index/genam_seams": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 0
+    },
+    "crates/backend/access/index/index_amvalidate": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 0
+    },
+    "crates/backend/access/index/indexam": {
+      "files": 2,
+      "panic": 5,
+      "unimplemented_todo": 0,
+      "unsafe_count": 6,
+      "unwrap_expect": 14
+    },
+    "crates/backend/access/index/indexam_seams": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 0
+    },
+    "crates/backend/access/index/relscan": {
+      "files": 2,
+      "panic": 3,
+      "unimplemented_todo": 0,
+      "unsafe_count": 1,
+      "unwrap_expect": 1
+    },
+    "crates/backend/access/nbtree/compare": {
+      "files": 2,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 6,
+      "unwrap_expect": 0
+    },
+    "crates/backend/access/nbtree/nbt_validate": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 1
+    },
+    "crates/backend/access/nbtree/nbtree": {
+      "files": 19,
+      "panic": 12,
+      "unimplemented_todo": 0,
+      "unsafe_count": 201,
+      "unwrap_expect": 88
+    },
+    "crates/backend/access/nbtree/nbtree_xlog": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 42,
+      "unwrap_expect": 42
+    },
+    "crates/backend/access/nbtree/nbtsort": {
+      "files": 3,
+      "panic": 1,
+      "unimplemented_todo": 0,
+      "unsafe_count": 18,
+      "unwrap_expect": 13
+    },
+    "crates/backend/access/parquet_read": {
+      "files": 13,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 3,
+      "unwrap_expect": 27
+    },
+    "crates/backend/access/pgrcolumnar/pgrc_am": {
+      "files": 31,
+      "panic": 14,
+      "unimplemented_todo": 0,
+      "unsafe_count": 38,
+      "unwrap_expect": 379
+    },
+    "crates/backend/access/pgrcolumnar/pgrc_batch": {
+      "files": 11,
+      "panic": 1,
+      "unimplemented_todo": 0,
+      "unsafe_count": 68,
+      "unwrap_expect": 4
+    },
+    "crates/backend/access/pgrcolumnar/pgrc_claim": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 9
+    },
+    "crates/backend/access/pgrcolumnar/pgrc_codec": {
+      "files": 20,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 8,
+      "unwrap_expect": 69
+    },
+    "crates/backend/access/pgrcolumnar/pgrc_colcache": {
+      "files": 8,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 7,
+      "unwrap_expect": 6
+    },
+    "crates/backend/access/pgrcolumnar/pgrc_compact": {
+      "files": 6,
+      "panic": 1,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 11
+    },
+    "crates/backend/access/pgrcolumnar/pgrc_format": {
+      "files": 32,
+      "panic": 1,
+      "unimplemented_todo": 0,
+      "unsafe_count": 18,
+      "unwrap_expect": 243
+    },
+    "crates/backend/access/pgrcolumnar/pgrc_front": {
+      "files": 28,
+      "panic": 8,
+      "unimplemented_todo": 0,
+      "unsafe_count": 8,
+      "unwrap_expect": 114
+    },
+    "crates/backend/access/pgrcolumnar/pgrc_front_seams": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 0
+    },
+    "crates/backend/access/pgrcolumnar/pgrc_ingest_par": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 5,
+      "unwrap_expect": 1
+    },
+    "crates/backend/access/pgrcolumnar/pgrc_maint": {
+      "files": 3,
+      "panic": 1,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 4
+    },
+    "crates/backend/access/pgrcolumnar/pgrc_marks": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 4,
+      "unwrap_expect": 2
+    },
+    "crates/backend/access/pgrcolumnar/pgrc_meta": {
+      "files": 15,
+      "panic": 2,
+      "unimplemented_todo": 0,
+      "unsafe_count": 19,
+      "unwrap_expect": 46
+    },
+    "crates/backend/access/pgrcolumnar/pgrc_qa": {
+      "files": 8,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 6,
+      "unwrap_expect": 20
+    },
+    "crates/backend/access/pgrcolumnar/pgrc_read": {
+      "files": 13,
+      "panic": 3,
+      "unimplemented_todo": 0,
+      "unsafe_count": 44,
+      "unwrap_expect": 65
+    },
+    "crates/backend/access/pgrcolumnar/pgrc_scan": {
+      "files": 8,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 10,
+      "unwrap_expect": 20
+    },
+    "crates/backend/access/pgrcolumnar/pgrc_spool": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 0
+    },
+    "crates/backend/access/pgrcolumnar/pgrc_wal": {
+      "files": 7,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 1,
+      "unwrap_expect": 2
+    },
+    "crates/backend/access/pgrcolumnar/pgrc_wal_seams": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 0
+    },
+    "crates/backend/access/pgrcolumnar/pgrc_write": {
+      "files": 28,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 14,
+      "unwrap_expect": 166
+    },
+    "crates/backend/access/rmgrdesc": {
+      "files": 23,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 2,
+      "unwrap_expect": 2
+    },
+    "crates/backend/access/session": {
+      "files": 1,
+      "panic": 1,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 1
+    },
+    "crates/backend/access/session_seams": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 0
+    },
+    "crates/backend/access/spgist/spgist": {
+      "files": 5,
+      "panic": 6,
+      "unimplemented_todo": 0,
+      "unsafe_count": 45,
+      "unwrap_expect": 9
+    },
+    "crates/backend/access/spgist/spgist_box": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 27,
+      "unwrap_expect": 0
+    },
+    "crates/backend/access/spgist/spgist_build": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 1,
+      "unwrap_expect": 0
+    },
+    "crates/backend/access/spgist/spgist_kdtree": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 17,
+      "unwrap_expect": 0
+    },
+    "crates/backend/access/spgist/spgist_proc": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 5,
+      "unwrap_expect": 3
+    },
+    "crates/backend/access/spgist/spgist_quadtree": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 26,
+      "unwrap_expect": 0
+    },
+    "crates/backend/access/spgist/spgist_text": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 32,
+      "unwrap_expect": 0
+    },
+    "crates/backend/access/spgist/spgist_validate": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 1,
+      "unwrap_expect": 1
+    },
+    "crates/backend/access/spgist/spgist_xlog": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 26,
+      "unwrap_expect": 3
+    },
+    "crates/backend/access/table/table": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 0
+    },
+    "crates/backend/access/table/table_seams": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 0
+    },
+    "crates/backend/access/table/tableam": {
+      "files": 3,
+      "panic": 9,
+      "unimplemented_todo": 0,
+      "unsafe_count": 5,
+      "unwrap_expect": 12
+    },
+    "crates/backend/access/table/tableam_seams": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 0
+    },
+    "crates/backend/access/table/tableam_vocab": {
+      "files": 2,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 2
+    },
+    "crates/backend/access/tablesample/tablesample": {
+      "files": 1,
+      "panic": 1,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 1
+    },
+    "crates/backend/access/transam/clog": {
+      "files": 1,
+      "panic": 2,
+      "unimplemented_todo": 0,
+      "unsafe_count": 5,
+      "unwrap_expect": 4
+    },
+    "crates/backend/access/transam/commit_ts": {
+      "files": 2,
+      "panic": 4,
+      "unimplemented_todo": 0,
+      "unsafe_count": 3,
+      "unwrap_expect": 8
+    },
+    "crates/backend/access/transam/commit_ts_seams": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 0
+    },
+    "crates/backend/access/transam/generic_xlog": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 8,
+      "unwrap_expect": 0
+    },
+    "crates/backend/access/transam/multixact": {
+      "files": 1,
+      "panic": 6,
+      "unimplemented_todo": 0,
+      "unsafe_count": 2,
+      "unwrap_expect": 24
+    },
+    "crates/backend/access/transam/multixact_seams": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 0
+    },
+    "crates/backend/access/transam/multixactfuncs": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 1,
+      "unwrap_expect": 4
+    },
+    "crates/backend/access/transam/parallel": {
+      "files": 3,
+      "panic": 5,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 9
+    },
+    "crates/backend/access/transam/parallel_seams": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 0
+    },
+    "crates/backend/access/transam/rmgr": {
+      "files": 2,
+      "panic": 1,
+      "unimplemented_todo": 0,
+      "unsafe_count": 2,
+      "unwrap_expect": 2
+    },
+    "crates/backend/access/transam/slru": {
+      "files": 4,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 28,
+      "unwrap_expect": 6
+    },
+    "crates/backend/access/transam/subtrans": {
+      "files": 1,
+      "panic": 2,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 4
+    },
+    "crates/backend/access/transam/subtrans_seams": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 0
+    },
+    "crates/backend/access/transam/timeline": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 0
+    },
+    "crates/backend/access/transam/timeline_seams": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 0
+    },
+    "crates/backend/access/transam/transam": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 0
+    },
+    "crates/backend/access/transam/transam_seams": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 0
+    },
+    "crates/backend/access/transam/transam_xlog": {
+      "files": 12,
+      "panic": 6,
+      "unimplemented_todo": 0,
+      "unsafe_count": 59,
+      "unwrap_expect": 35
+    },
+    "crates/backend/access/transam/transam_xlog_seams": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 0
+    },
+    "crates/backend/access/transam/twophase": {
+      "files": 8,
+      "panic": 3,
+      "unimplemented_todo": 0,
+      "unsafe_count": 146,
+      "unwrap_expect": 28
+    },
+    "crates/backend/access/transam/twophase_config": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 0
+    },
+    "crates/backend/access/transam/twophase_rmgr": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 0
+    },
+    "crates/backend/access/transam/twophase_seams": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 0
+    },
+    "crates/backend/access/transam/varsup": {
+      "files": 1,
+      "panic": 3,
+      "unimplemented_todo": 0,
+      "unsafe_count": 15,
+      "unwrap_expect": 1
+    },
+    "crates/backend/access/transam/varsup_seams": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 0
+    },
+    "crates/backend/access/transam/xact": {
+      "files": 5,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 3,
+      "unwrap_expect": 23
+    },
+    "crates/backend/access/transam/xact_portal_seams": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 0
+    },
+    "crates/backend/access/transam/xact_seams": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 0
+    },
+    "crates/backend/access/transam/xlogarchive": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 0
+    },
+    "crates/backend/access/transam/xlogarchive_seams": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 0
+    },
+    "crates/backend/access/transam/xlogbackup": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 2
+    },
+    "crates/backend/access/transam/xloginsert": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 7,
+      "unwrap_expect": 9
+    },
+    "crates/backend/access/transam/xloginsert_seams": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 0
+    },
+    "crates/backend/access/transam/xlogprefetcher": {
+      "files": 1,
+      "panic": 1,
+      "unimplemented_todo": 0,
+      "unsafe_count": 1,
+      "unwrap_expect": 17
+    },
+    "crates/backend/access/transam/xlogprefetcher_seams": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 0
+    },
+    "crates/backend/access/transam/xlogreader": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 3,
+      "unwrap_expect": 9
+    },
+    "crates/backend/access/transam/xlogreader_seams": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 3,
+      "unwrap_expect": 1
+    },
+    "crates/backend/access/transam/xlogrecovery": {
+      "files": 3,
+      "panic": 1,
+      "unimplemented_todo": 0,
+      "unsafe_count": 2,
+      "unwrap_expect": 28
+    },
+    "crates/backend/access/transam/xlogrecovery_seams": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 0
+    },
+    "crates/backend/access/transam/xlogstats": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 2
+    },
+    "crates/backend/access/transam/xlogutils": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 2,
+      "unwrap_expect": 1
+    },
+    "crates/backend/access/transam/xlogutils_seams": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 0
+    },
+    "crates/backend/archive/shell_archive": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 0
+    },
+    "crates/backend/backup/backup_copy": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 0
+    },
+    "crates/backend/backup/backup_copy_seams": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 0
+    },
+    "crates/backend/backup/basebackup": {
+      "files": 2,
+      "panic": 2,
+      "unimplemented_todo": 0,
+      "unsafe_count": 7,
+      "unwrap_expect": 49
+    },
+    "crates/backend/backup/basebackup_incremental": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 3
+    },
+    "crates/backend/backup/basebackup_target": {
+      "files": 2,
+      "panic": 1,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 3
+    },
+    "crates/backend/backup/compress": {
+      "files": 4,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 17
+    },
+    "crates/backend/backup/manifest": {
+      "files": 2,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 10
+    },
+    "crates/backend/backup/sink": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 12
+    },
+    "crates/backend/backup/sink_support": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 0
+    },
+    "crates/backend/backup/throttle": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 0
+    },
+    "crates/backend/bootstrap/bootstrap": {
+      "files": 4,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 5,
+      "unwrap_expect": 5
+    },
+    "crates/backend/bootstrap/bootstrap_seams": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 0
+    },
+    "crates/backend/catalog/aclchk": {
+      "files": 4,
+      "panic": 14,
+      "unimplemented_todo": 0,
+      "unsafe_count": 19,
+      "unwrap_expect": 27
+    },
+    "crates/backend/catalog/aclchk_seams": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 0
+    },
+    "crates/backend/catalog/catalog": {
+      "files": 2,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 0
+    },
+    "crates/backend/catalog/catalog_dependency": {
+      "files": 3,
+      "panic": 1,
+      "unimplemented_todo": 0,
+      "unsafe_count": 4,
+      "unwrap_expect": 100
+    },
+    "crates/backend/catalog/catalog_heap": {
+      "files": 5,
+      "panic": 4,
+      "unimplemented_todo": 0,
+      "unsafe_count": 4,
+      "unwrap_expect": 10
+    },
+    "crates/backend/catalog/catalog_index": {
+      "files": 4,
+      "panic": 9,
+      "unimplemented_todo": 0,
+      "unsafe_count": 8,
+      "unwrap_expect": 6
+    },
+    "crates/backend/catalog/catalog_index_seams": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 0
+    },
+    "crates/backend/catalog/catalog_indexing": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 1,
+      "unwrap_expect": 1
+    },
+    "crates/backend/catalog/catalog_namespace": {
+      "files": 6,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 2,
+      "unwrap_expect": 10
+    },
+    "crates/backend/catalog/catalog_seams": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 0
+    },
+    "crates/backend/catalog/catalog_storage": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 5
+    },
+    "crates/backend/catalog/catalog_toasting": {
+      "files": 1,
+      "panic": 2,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 0
+    },
+    "crates/backend/catalog/dependency_seams": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 0
+    },
+    "crates/backend/catalog/namespace_seams": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 0
+    },
+    "crates/backend/catalog/objectaccess": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 12
+    },
+    "crates/backend/catalog/objectaddress": {
+      "files": 5,
+      "panic": 8,
+      "unimplemented_todo": 0,
+      "unsafe_count": 16,
+      "unwrap_expect": 115
+    },
+    "crates/backend/catalog/objectaddress_seams": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 0
+    },
+    "crates/backend/catalog/pg_aggregate": {
+      "files": 1,
+      "panic": 3,
+      "unimplemented_todo": 0,
+      "unsafe_count": 2,
+      "unwrap_expect": 1
+    },
+    "crates/backend/catalog/pg_attrdef": {
+      "files": 1,
+      "panic": 1,
+      "unimplemented_todo": 0,
+      "unsafe_count": 5,
+      "unwrap_expect": 1
+    },
+    "crates/backend/catalog/pg_cast": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 0
+    },
+    "crates/backend/catalog/pg_class": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 0
+    },
+    "crates/backend/catalog/pg_class_seams": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 0
+    },
+    "crates/backend/catalog/pg_collation": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 3
+    },
+    "crates/backend/catalog/pg_constraint": {
+      "files": 1,
+      "panic": 1,
+      "unimplemented_todo": 0,
+      "unsafe_count": 32,
+      "unwrap_expect": 15
+    },
+    "crates/backend/catalog/pg_conversion": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 1,
+      "unwrap_expect": 2
+    },
+    "crates/backend/catalog/pg_database": {
+      "files": 1,
+      "panic": 1,
+      "unimplemented_todo": 0,
+      "unsafe_count": 3,
+      "unwrap_expect": 0
+    },
+    "crates/backend/catalog/pg_database_seams": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 0
+    },
+    "crates/backend/catalog/pg_db_role_setting": {
+      "files": 1,
+      "panic": 1,
+      "unimplemented_todo": 0,
+      "unsafe_count": 6,
+      "unwrap_expect": 0
+    },
+    "crates/backend/catalog/pg_db_role_setting_seams": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 0
+    },
+    "crates/backend/catalog/pg_depend": {
+      "files": 1,
+      "panic": 5,
+      "unimplemented_todo": 0,
+      "unsafe_count": 20,
+      "unwrap_expect": 39
+    },
+    "crates/backend/catalog/pg_enum": {
+      "files": 1,
+      "panic": 1,
+      "unimplemented_todo": 0,
+      "unsafe_count": 2,
+      "unwrap_expect": 6
+    },
+    "crates/backend/catalog/pg_enum_seams": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 0
+    },
+    "crates/backend/catalog/pg_inherits": {
+      "files": 1,
+      "panic": 1,
+      "unimplemented_todo": 0,
+      "unsafe_count": 8,
+      "unwrap_expect": 0
+    },
+    "crates/backend/catalog/pg_inherits_seams": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 0
+    },
+    "crates/backend/catalog/pg_largeobject": {
+      "files": 1,
+      "panic": 1,
+      "unimplemented_todo": 0,
+      "unsafe_count": 2,
+      "unwrap_expect": 0
+    },
+    "crates/backend/catalog/pg_namespace": {
+      "files": 1,
+      "panic": 1,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 0
+    },
+    "crates/backend/catalog/pg_operator": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 2,
+      "unwrap_expect": 1
+    },
+    "crates/backend/catalog/pg_parameter_acl": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 0
+    },
+    "crates/backend/catalog/pg_proc": {
+      "files": 1,
+      "panic": 5,
+      "unimplemented_todo": 0,
+      "unsafe_count": 6,
+      "unwrap_expect": 9
+    },
+    "crates/backend/catalog/pg_publication": {
+      "files": 1,
+      "panic": 1,
+      "unimplemented_todo": 0,
+      "unsafe_count": 4,
+      "unwrap_expect": 10
+    },
+    "crates/backend/catalog/pg_range": {
+      "files": 1,
+      "panic": 1,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 0
+    },
+    "crates/backend/catalog/pg_shdepend": {
+      "files": 1,
+      "panic": 1,
+      "unimplemented_todo": 0,
+      "unsafe_count": 2,
+      "unwrap_expect": 3
+    },
+    "crates/backend/catalog/pg_subscription": {
+      "files": 1,
+      "panic": 1,
+      "unimplemented_todo": 0,
+      "unsafe_count": 4,
+      "unwrap_expect": 3
+    },
+    "crates/backend/catalog/pg_type": {
+      "files": 1,
+      "panic": 3,
+      "unimplemented_todo": 0,
+      "unsafe_count": 4,
+      "unwrap_expect": 0
+    },
+    "crates/backend/catalog/pgrc_companion": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 1
+    },
+    "crates/backend/catalog/storage_seams": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 0
+    },
+    "crates/backend/catalog/storage_xlog": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 1,
+      "unwrap_expect": 17
+    },
+    "crates/backend/commands/aggregatecmds": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 6
+    },
+    "crates/backend/commands/alter": {
+      "files": 1,
+      "panic": 3,
+      "unimplemented_todo": 0,
+      "unsafe_count": 2,
+      "unwrap_expect": 17
+    },
+    "crates/backend/commands/alter_seams": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 0
+    },
+    "crates/backend/commands/amcmds": {
+      "files": 1,
+      "panic": 1,
+      "unimplemented_todo": 0,
+      "unsafe_count": 1,
+      "unwrap_expect": 1
+    },
+    "crates/backend/commands/analyze": {
+      "files": 8,
+      "panic": 4,
+      "unimplemented_todo": 0,
+      "unsafe_count": 21,
+      "unwrap_expect": 32
+    },
+    "crates/backend/commands/async_seams": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 0
+    },
+    "crates/backend/commands/cluster": {
+      "files": 3,
+      "panic": 6,
+      "unimplemented_todo": 0,
+      "unsafe_count": 6,
+      "unwrap_expect": 12
+    },
+    "crates/backend/commands/cluster_seams": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 0
+    },
+    "crates/backend/commands/collationcmds": {
+      "files": 3,
+      "panic": 1,
+      "unimplemented_todo": 0,
+      "unsafe_count": 3,
+      "unwrap_expect": 13
+    },
+    "crates/backend/commands/commands_analyze_seams": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 0
+    },
+    "crates/backend/commands/commands_async": {
+      "files": 3,
+      "panic": 2,
+      "unimplemented_todo": 0,
+      "unsafe_count": 18,
+      "unwrap_expect": 12
+    },
+    "crates/backend/commands/commands_define": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 1,
+      "unwrap_expect": 50
+    },
+    "crates/backend/commands/comment": {
+      "files": 1,
+      "panic": 1,
+      "unimplemented_todo": 0,
+      "unsafe_count": 2,
+      "unwrap_expect": 3
+    },
+    "crates/backend/commands/constraint_cmd": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 2,
+      "unwrap_expect": 1
+    },
+    "crates/backend/commands/conversioncmds": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 4
+    },
+    "crates/backend/commands/copy": {
+      "files": 12,
+      "panic": 10,
+      "unimplemented_todo": 0,
+      "unsafe_count": 28,
+      "unwrap_expect": 74
+    },
+    "crates/backend/commands/copy_seams": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 0
+    },
+    "crates/backend/commands/createas": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 3,
+      "unwrap_expect": 25
+    },
+    "crates/backend/commands/createas_seams": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 0
+    },
+    "crates/backend/commands/dbcommands": {
+      "files": 6,
+      "panic": 4,
+      "unimplemented_todo": 0,
+      "unsafe_count": 16,
+      "unwrap_expect": 16
+    },
+    "crates/backend/commands/dbcommands_seams": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 0
+    },
+    "crates/backend/commands/define": {
+      "files": 1,
+      "panic": 1,
+      "unimplemented_todo": 0,
+      "unsafe_count": 1,
+      "unwrap_expect": 23
+    },
+    "crates/backend/commands/discard": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 0
+    },
+    "crates/backend/commands/dropcmds": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 33
+    },
+    "crates/backend/commands/event_trigger": {
+      "files": 4,
+      "panic": 5,
+      "unimplemented_todo": 0,
+      "unsafe_count": 20,
+      "unwrap_expect": 17
+    },
+    "crates/backend/commands/event_trigger_seams": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 0
+    },
+    "crates/backend/commands/explain": {
+      "files": 5,
+      "panic": 3,
+      "unimplemented_todo": 0,
+      "unsafe_count": 7,
+      "unwrap_expect": 180
+    },
+    "crates/backend/commands/explain_dr": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 2,
+      "unwrap_expect": 3
+    },
+    "crates/backend/commands/extension": {
+      "files": 8,
+      "panic": 6,
+      "unimplemented_todo": 0,
+      "unsafe_count": 21,
+      "unwrap_expect": 23
+    },
+    "crates/backend/commands/extension_seams": {
+      "files": 2,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 0
+    },
+    "crates/backend/commands/foreigncmds": {
+      "files": 3,
+      "panic": 1,
+      "unimplemented_todo": 0,
+      "unsafe_count": 16,
+      "unwrap_expect": 24
+    },
+    "crates/backend/commands/foreigncmds_seams": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 0
+    },
+    "crates/backend/commands/functioncmds": {
+      "files": 2,
+      "panic": 7,
+      "unimplemented_todo": 0,
+      "unsafe_count": 11,
+      "unwrap_expect": 36
+    },
+    "crates/backend/commands/indexcmds": {
+      "files": 3,
+      "panic": 5,
+      "unimplemented_todo": 0,
+      "unsafe_count": 7,
+      "unwrap_expect": 34
+    },
+    "crates/backend/commands/indexcmds_seams": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 0
+    },
+    "crates/backend/commands/lockcmds": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 3
+    },
+    "crates/backend/commands/matview": {
+      "files": 1,
+      "panic": 1,
+      "unimplemented_todo": 0,
+      "unsafe_count": 2,
+      "unwrap_expect": 12
+    },
+    "crates/backend/commands/matview_seams": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 0
+    },
+    "crates/backend/commands/opclasscmds": {
+      "files": 2,
+      "panic": 3,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 14
+    },
+    "crates/backend/commands/opclasscmds_seams": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 0
+    },
+    "crates/backend/commands/operatorcmds": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 5
+    },
+    "crates/backend/commands/policy": {
+      "files": 1,
+      "panic": 1,
+      "unimplemented_todo": 0,
+      "unsafe_count": 3,
+      "unwrap_expect": 11
+    },
+    "crates/backend/commands/policy_seams": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 0
+    },
+    "crates/backend/commands/portalcmds": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 3,
+      "unwrap_expect": 4
+    },
+    "crates/backend/commands/portalcmds_seams": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 0
+    },
+    "crates/backend/commands/prepare": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 7,
+      "unwrap_expect": 10
+    },
+    "crates/backend/commands/prepare_seams": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 0
+    },
+    "crates/backend/commands/proclang": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 2
+    },
+    "crates/backend/commands/publicationcmds": {
+      "files": 1,
+      "panic": 2,
+      "unimplemented_todo": 0,
+      "unsafe_count": 3,
+      "unwrap_expect": 28
+    },
+    "crates/backend/commands/publicationcmds_seams": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 0
+    },
+    "crates/backend/commands/schemacmds": {
+      "files": 1,
+      "panic": 1,
+      "unimplemented_todo": 0,
+      "unsafe_count": 2,
+      "unwrap_expect": 4
+    },
+    "crates/backend/commands/seclabel": {
+      "files": 1,
+      "panic": 1,
+      "unimplemented_todo": 0,
+      "unsafe_count": 2,
+      "unwrap_expect": 5
+    },
+    "crates/backend/commands/sequence": {
+      "files": 2,
+      "panic": 1,
+      "unimplemented_todo": 0,
+      "unsafe_count": 17,
+      "unwrap_expect": 69
+    },
+    "crates/backend/commands/sequence_seams": {
+      "files": 2,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 0
+    },
+    "crates/backend/commands/sequence_xlog": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 5,
+      "unwrap_expect": 2
+    },
+    "crates/backend/commands/statscmds": {
+      "files": 1,
+      "panic": 1,
+      "unimplemented_todo": 0,
+      "unsafe_count": 1,
+      "unwrap_expect": 7
+    },
+    "crates/backend/commands/subscriptioncmds": {
+      "files": 4,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 2,
+      "unwrap_expect": 15
+    },
+    "crates/backend/commands/tablecmds": {
+      "files": 14,
+      "panic": 31,
+      "unimplemented_todo": 0,
+      "unsafe_count": 113,
+      "unwrap_expect": 340
+    },
+    "crates/backend/commands/tablecmds_seams": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 0
+    },
+    "crates/backend/commands/tablespace": {
+      "files": 1,
+      "panic": 3,
+      "unimplemented_todo": 0,
+      "unsafe_count": 11,
+      "unwrap_expect": 22
+    },
+    "crates/backend/commands/tablespace_seams": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 0
+    },
+    "crates/backend/commands/trigger": {
+      "files": 7,
+      "panic": 6,
+      "unimplemented_todo": 0,
+      "unsafe_count": 33,
+      "unwrap_expect": 54
+    },
+    "crates/backend/commands/trigger_seams": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 0
+    },
+    "crates/backend/commands/tsearchcmds": {
+      "files": 2,
+      "panic": 5,
+      "unimplemented_todo": 0,
+      "unsafe_count": 14,
+      "unwrap_expect": 10
+    },
+    "crates/backend/commands/typecmds": {
+      "files": 3,
+      "panic": 6,
+      "unimplemented_todo": 0,
+      "unsafe_count": 15,
+      "unwrap_expect": 50
+    },
+    "crates/backend/commands/typecmds_seams": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 0
+    },
+    "crates/backend/commands/user": {
+      "files": 1,
+      "panic": 1,
+      "unimplemented_todo": 0,
+      "unsafe_count": 4,
+      "unwrap_expect": 29
+    },
+    "crates/backend/commands/vacuum": {
+      "files": 1,
+      "panic": 3,
+      "unimplemented_todo": 0,
+      "unsafe_count": 3,
+      "unwrap_expect": 10
+    },
+    "crates/backend/commands/vacuum_morsels": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 1
+    },
+    "crates/backend/commands/vacuum_seams": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 0
+    },
+    "crates/backend/commands/vacuumparallel": {
+      "files": 1,
+      "panic": 1,
+      "unimplemented_todo": 0,
+      "unsafe_count": 3,
+      "unwrap_expect": 5
+    },
+    "crates/backend/commands/variable": {
+      "files": 1,
+      "panic": 1,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 19
+    },
+    "crates/backend/commands/view": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 1,
+      "unwrap_expect": 8
+    },
+    "crates/backend/executor/execexpr": {
+      "files": 10,
+      "panic": 26,
+      "unimplemented_todo": 0,
+      "unsafe_count": 464,
+      "unwrap_expect": 168
+    },
+    "crates/backend/executor/execgrouping": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 21,
+      "unwrap_expect": 2
+    },
+    "crates/backend/executor/execindexing": {
+      "files": 3,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 5,
+      "unwrap_expect": 26
+    },
+    "crates/backend/executor/execjunk": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 1,
+      "unwrap_expect": 2
+    },
+    "crates/backend/executor/execmain": {
+      "files": 5,
+      "panic": 1,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 11
+    },
+    "crates/backend/executor/execmain_seams": {
+      "files": 2,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 0
+    },
+    "crates/backend/executor/execpartition": {
+      "files": 2,
+      "panic": 4,
+      "unimplemented_todo": 0,
+      "unsafe_count": 7,
+      "unwrap_expect": 26
+    },
+    "crates/backend/executor/execreplication": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 0
+    },
+    "crates/backend/executor/execreplication_seams": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 0
+    },
+    "crates/backend/executor/execscan": {
+      "files": 1,
+      "panic": 2,
+      "unimplemented_todo": 0,
+      "unsafe_count": 7,
+      "unwrap_expect": 39
+    },
+    "crates/backend/executor/exectuples": {
+      "files": 5,
+      "panic": 3,
+      "unimplemented_todo": 0,
+      "unsafe_count": 78,
+      "unwrap_expect": 36
+    },
+    "crates/backend/executor/exectuples_output": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 1
+    },
+    "crates/backend/executor/executils": {
+      "files": 1,
+      "panic": 2,
+      "unimplemented_todo": 0,
+      "unsafe_count": 32,
+      "unwrap_expect": 17
+    },
+    "crates/backend/executor/hstore_subs_seams": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 0
+    },
+    "crates/backend/executor/instrument": {
+      "files": 1,
+      "panic": 3,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 0
+    },
+    "crates/backend/executor/nodeforeignscan": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 1,
+      "unwrap_expect": 7
+    },
+    "crates/backend/executor/nodefunctionscan": {
+      "files": 1,
+      "panic": 1,
+      "unimplemented_todo": 0,
+      "unsafe_count": 10,
+      "unwrap_expect": 12
+    },
+    "crates/backend/executor/nodemodifytable": {
+      "files": 1,
+      "panic": 4,
+      "unimplemented_todo": 0,
+      "unsafe_count": 8,
+      "unwrap_expect": 13
+    },
+    "crates/backend/executor/nodenamedtuplestorescan": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 1
+    },
+    "crates/backend/executor/nodetablefuncscan": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 7,
+      "unwrap_expect": 14
+    },
+    "crates/backend/executor/runtime": {
+      "files": 19,
+      "panic": 4,
+      "unimplemented_todo": 0,
+      "unsafe_count": 14,
+      "unwrap_expect": 67
+    },
+    "crates/backend/executor/spi": {
+      "files": 6,
+      "panic": 3,
+      "unimplemented_todo": 0,
+      "unsafe_count": 12,
+      "unwrap_expect": 18
+    },
+    "crates/backend/executor/spi_seams": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 0
+    },
+    "crates/backend/executor/spillset": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 3
+    },
+    "crates/backend/executor/sql_functions": {
+      "files": 5,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 18,
+      "unwrap_expect": 56
+    },
+    "crates/backend/executor/sql_functions_seams": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 0
+    },
+    "crates/backend/executor/tstore_receiver": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 4,
+      "unwrap_expect": 6
+    },
+    "crates/backend/lib/binaryheap": {
+      "files": 1,
+      "panic": 2,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 1
+    },
+    "crates/backend/lib/bloomfilter": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 2,
+      "unwrap_expect": 0
+    },
+    "crates/backend/lib/dshash": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 26,
+      "unwrap_expect": 3
+    },
+    "crates/backend/lib/dshash/bench/rig": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 1,
+      "unwrap_expect": 13
+    },
+    "crates/backend/lib/hyperloglog": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 0
+    },
+    "crates/backend/lib/integerset": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 0
+    },
+    "crates/backend/lib/pairingheap": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 7
+    },
+    "crates/backend/lib/radixtree": {
+      "files": 2,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 75,
+      "unwrap_expect": 7
+    },
+    "crates/backend/libpq/auth": {
+      "files": 9,
+      "panic": 1,
+      "unimplemented_todo": 0,
+      "unsafe_count": 58,
+      "unwrap_expect": 79
+    },
+    "crates/backend/libpq/auth_oauth": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 7
+    },
+    "crates/backend/libpq/auth_sasl": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 1
+    },
+    "crates/backend/libpq/auth_scram": {
+      "files": 2,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 1
+    },
+    "crates/backend/libpq/auth_seams": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 0
+    },
+    "crates/backend/libpq/be_fsstubs": {
+      "files": 2,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 15,
+      "unwrap_expect": 16
+    },
+    "crates/backend/libpq/be_fsstubs_seams": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 0
+    },
+    "crates/backend/libpq/be_gssapi_common": {
+      "files": 2,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 24,
+      "unwrap_expect": 2
+    },
+    "crates/backend/libpq/be_secure": {
+      "files": 3,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 13,
+      "unwrap_expect": 9
+    },
+    "crates/backend/libpq/be_secure_common": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 4,
+      "unwrap_expect": 1
+    },
+    "crates/backend/libpq/be_secure_openssl": {
+      "files": 4,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 44,
+      "unwrap_expect": 41
+    },
+    "crates/backend/libpq/be_secure_seams": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 0
+    },
+    "crates/backend/libpq/crypt": {
+      "files": 1,
+      "panic": 1,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 1
+    },
+    "crates/backend/libpq/fdnb": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 12,
+      "unwrap_expect": 4
+    },
+    "crates/backend/libpq/hba": {
+      "files": 7,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 7,
+      "unwrap_expect": 3
+    },
+    "crates/backend/libpq/hba_seams": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 0
+    },
+    "crates/backend/libpq/ifaddr": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 3,
+      "unwrap_expect": 3
+    },
+    "crates/backend/libpq/libpq_pqsignal": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 8,
+      "unwrap_expect": 0
+    },
+    "crates/backend/libpq/oauth_validators": {
+      "files": 7,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 4
+    },
+    "crates/backend/libpq/pqcomm": {
+      "files": 2,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 38,
+      "unwrap_expect": 7
+    },
+    "crates/backend/libpq/pqcomm_seams": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 0
+    },
+    "crates/backend/libpq/pqcomm_simnet": {
+      "files": 2,
+      "panic": 7,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 3
+    },
+    "crates/backend/libpq/pqcomm_stdio": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 2,
+      "unwrap_expect": 0
+    },
+    "crates/backend/libpq/pqformat": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 0
+    },
+    "crates/backend/libpq/pqmq": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 0
+    },
+    "crates/backend/main/main_main": {
+      "files": 3,
+      "panic": 1,
+      "unimplemented_todo": 0,
+      "unsafe_count": 56,
+      "unwrap_expect": 30
+    },
+    "crates/backend/nodes/copyfuncs": {
+      "files": 2,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 5,
+      "unwrap_expect": 324
+    },
+    "crates/backend/nodes/nodes_core": {
+      "files": 5,
+      "panic": 9,
+      "unimplemented_todo": 0,
+      "unsafe_count": 3,
+      "unwrap_expect": 537
+    },
+    "crates/backend/nodes/outfuncs": {
+      "files": 3,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 4,
+      "unwrap_expect": 138
+    },
+    "crates/backend/nodes/params": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 1,
+      "unwrap_expect": 4
+    },
+    "crates/backend/nodes/queryjumble": {
+      "files": 2,
+      "panic": 1,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 20
+    },
+    "crates/backend/nodes/readfuncs": {
+      "files": 1,
+      "panic": 28,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 27
+    },
+    "crates/backend/nodes/tidbitmap": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 12,
+      "unwrap_expect": 17
+    },
+    "crates/backend/optimizer/path/allpaths": {
+      "files": 2,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 0
+    },
+    "crates/backend/optimizer/path/costsize": {
+      "files": 6,
+      "panic": 13,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 113
+    },
+    "crates/backend/optimizer/path/equivclass": {
+      "files": 1,
+      "panic": 1,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 27
+    },
+    "crates/backend/optimizer/path/indxpath": {
+      "files": 1,
+      "panic": 2,
+      "unimplemented_todo": 0,
+      "unsafe_count": 1,
+      "unwrap_expect": 46
+    },
+    "crates/backend/optimizer/plan/planner": {
+      "files": 78,
+      "panic": 150,
+      "unimplemented_todo": 0,
+      "unsafe_count": 264,
+      "unwrap_expect": 2427
+    },
+    "crates/backend/optimizer/plan/planner_seams": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 0
+    },
+    "crates/backend/optimizer/util/clauses": {
+      "files": 5,
+      "panic": 7,
+      "unimplemented_todo": 0,
+      "unsafe_count": 10,
+      "unwrap_expect": 123
+    },
+    "crates/backend/optimizer/util/clauses_seams": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 0
+    },
+    "crates/backend/optimizer/util/pathnode": {
+      "files": 2,
+      "panic": 10,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 24
+    },
+    "crates/backend/optimizer/util/pgrc_zonequal": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 2
+    },
+    "crates/backend/optimizer/util/var_seams": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 0
+    },
+    "crates/backend/optimizer/util/vars": {
+      "files": 2,
+      "panic": 6,
+      "unimplemented_todo": 0,
+      "unsafe_count": 27,
+      "unwrap_expect": 114
+    },
+    "crates/backend/parser/analyze_seams": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 0
+    },
+    "crates/backend/parser/coerce": {
+      "files": 1,
+      "panic": 2,
+      "unimplemented_todo": 0,
+      "unsafe_count": 5,
+      "unwrap_expect": 44
+    },
+    "crates/backend/parser/gram_core": {
+      "files": 8,
+      "panic": 14,
+      "unimplemented_todo": 0,
+      "unsafe_count": 111,
+      "unwrap_expect": 504
+    },
+    "crates/backend/parser/parse_agg": {
+      "files": 1,
+      "panic": 6,
+      "unimplemented_todo": 0,
+      "unsafe_count": 15,
+      "unwrap_expect": 62
+    },
+    "crates/backend/parser/parse_clause": {
+      "files": 2,
+      "panic": 9,
+      "unimplemented_todo": 0,
+      "unsafe_count": 14,
+      "unwrap_expect": 140
+    },
+    "crates/backend/parser/parse_clause_seams": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 0
+    },
+    "crates/backend/parser/parse_collate": {
+      "files": 1,
+      "panic": 2,
+      "unimplemented_todo": 0,
+      "unsafe_count": 8,
+      "unwrap_expect": 103
+    },
+    "crates/backend/parser/parse_collate_seams": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 0
+    },
+    "crates/backend/parser/parse_expr": {
+      "files": 3,
+      "panic": 5,
+      "unimplemented_todo": 0,
+      "unsafe_count": 6,
+      "unwrap_expect": 175
+    },
+    "crates/backend/parser/parse_func": {
+      "files": 1,
+      "panic": 4,
+      "unimplemented_todo": 0,
+      "unsafe_count": 3,
+      "unwrap_expect": 9
+    },
+    "crates/backend/parser/parse_func_seams": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 0
+    },
+    "crates/backend/parser/parse_oper": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 5
+    },
+    "crates/backend/parser/parse_relation": {
+      "files": 1,
+      "panic": 6,
+      "unimplemented_todo": 0,
+      "unsafe_count": 6,
+      "unwrap_expect": 94
+    },
+    "crates/backend/parser/parse_relation_seams": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 0
+    },
+    "crates/backend/parser/parse_target": {
+      "files": 1,
+      "panic": 2,
+      "unimplemented_todo": 0,
+      "unsafe_count": 8,
+      "unwrap_expect": 57
+    },
+    "crates/backend/parser/parse_utilcmd": {
+      "files": 2,
+      "panic": 8,
+      "unimplemented_todo": 0,
+      "unsafe_count": 61,
+      "unwrap_expect": 234
+    },
+    "crates/backend/parser/parse_utilcmd_seams": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 0
+    },
+    "crates/backend/parser/parser_analyze": {
+      "files": 5,
+      "panic": 8,
+      "unimplemented_todo": 0,
+      "unsafe_count": 36,
+      "unwrap_expect": 239
+    },
+    "crates/backend/parser/parser_driver": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 0
+    },
+    "crates/backend/parser/parser_seams": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 0
+    },
+    "crates/backend/parser/parser_small1": {
+      "files": 5,
+      "panic": 5,
+      "unimplemented_todo": 0,
+      "unsafe_count": 3,
+      "unwrap_expect": 10
+    },
+    "crates/backend/parser/scan_fgram": {
+      "files": 4,
+      "panic": 2,
+      "unimplemented_todo": 0,
+      "unsafe_count": 5,
+      "unwrap_expect": 3
+    },
+    "crates/backend/partitioning/partbounds": {
+      "files": 3,
+      "panic": 11,
+      "unimplemented_todo": 0,
+      "unsafe_count": 11,
+      "unwrap_expect": 35
+    },
+    "crates/backend/partitioning/partdesc": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 6,
+      "unwrap_expect": 2
+    },
+    "crates/backend/partitioning/partprune": {
+      "files": 1,
+      "panic": 3,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 2
+    },
+    "crates/backend/port/pg_sema": {
+      "files": 1,
+      "panic": 1,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 3
+    },
+    "crates/backend/port/pg_sema_seams": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 0
+    },
+    "crates/backend/port/sysv_shmem": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 8,
+      "unwrap_expect": 0
+    },
+    "crates/backend/postmaster/autovacuum": {
+      "files": 5,
+      "panic": 5,
+      "unimplemented_todo": 0,
+      "unsafe_count": 11,
+      "unwrap_expect": 12
+    },
+    "crates/backend/postmaster/autovacuum_seams": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 0
+    },
+    "crates/backend/postmaster/auxjob": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 4
+    },
+    "crates/backend/postmaster/auxprocess": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 0
+    },
+    "crates/backend/postmaster/bgjobs": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 7
+    },
+    "crates/backend/postmaster/bgworker": {
+      "files": 1,
+      "panic": 4,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 2
+    },
+    "crates/backend/postmaster/bgworker_seams": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 0
+    },
+    "crates/backend/postmaster/bgwriter": {
+      "files": 2,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 5
+    },
+    "crates/backend/postmaster/checkpointer": {
+      "files": 1,
+      "panic": 3,
+      "unimplemented_todo": 0,
+      "unsafe_count": 19,
+      "unwrap_expect": 1
+    },
+    "crates/backend/postmaster/checkpointer_seams": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 0
+    },
+    "crates/backend/postmaster/instaux": {
+      "files": 22,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 6,
+      "unwrap_expect": 0
+    },
+    "crates/backend/postmaster/instaux_seams": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 0
+    },
+    "crates/backend/postmaster/interrupt": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 0
+    },
+    "crates/backend/postmaster/io_worker": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 0
+    },
+    "crates/backend/postmaster/janitor": {
+      "files": 13,
+      "panic": 10,
+      "unimplemented_todo": 0,
+      "unsafe_count": 8,
+      "unwrap_expect": 18
+    },
+    "crates/backend/postmaster/janitor_seams": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 0
+    },
+    "crates/backend/postmaster/launch_backend": {
+      "files": 5,
+      "panic": 10,
+      "unimplemented_todo": 0,
+      "unsafe_count": 4,
+      "unwrap_expect": 4
+    },
+    "crates/backend/postmaster/memruntime": {
+      "files": 7,
+      "panic": 1,
+      "unimplemented_todo": 0,
+      "unsafe_count": 27,
+      "unwrap_expect": 44
+    },
+    "crates/backend/postmaster/pgarch": {
+      "files": 2,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 4,
+      "unwrap_expect": 2
+    },
+    "crates/backend/postmaster/pmchild": {
+      "files": 1,
+      "panic": 8,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 0
+    },
+    "crates/backend/postmaster/pmchild_seams": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 0
+    },
+    "crates/backend/postmaster/postmaster": {
+      "files": 7,
+      "panic": 4,
+      "unimplemented_todo": 0,
+      "unsafe_count": 83,
+      "unwrap_expect": 15
+    },
+    "crates/backend/postmaster/postmaster_seams": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 0
+    },
+    "crates/backend/postmaster/startup": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 0
+    },
+    "crates/backend/postmaster/startup_seams": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 0
+    },
+    "crates/backend/postmaster/syslogger": {
+      "files": 2,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 20,
+      "unwrap_expect": 14
+    },
+    "crates/backend/postmaster/syslogger_seams": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 0
+    },
+    "crates/backend/postmaster/walsummarizer": {
+      "files": 2,
+      "panic": 1,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 18
+    },
+    "crates/backend/postmaster/walsummarizer_seams": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 0
+    },
+    "crates/backend/postmaster/walwriter": {
+      "files": 2,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 5
+    },
+    "crates/backend/regex/regex_core": {
+      "files": 12,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 40,
+      "unwrap_expect": 135
+    },
+    "crates/backend/regex/regex_core_seams": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 0
+    },
+    "crates/backend/replication/launcher": {
+      "files": 2,
+      "panic": 2,
+      "unimplemented_todo": 0,
+      "unsafe_count": 1,
+      "unwrap_expect": 1
+    },
+    "crates/backend/replication/launcher_seams": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 0
+    },
+    "crates/backend/replication/logical/logical": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 82,
+      "unwrap_expect": 13
+    },
+    "crates/backend/replication/logical/logical_decode": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 13,
+      "unwrap_expect": 20
+    },
+    "crates/backend/replication/logical/logical_message": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 1
+    },
+    "crates/backend/replication/logical/logicalfuncs": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 9,
+      "unwrap_expect": 4
+    },
+    "crates/backend/replication/logical/proto": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 5,
+      "unwrap_expect": 3
+    },
+    "crates/backend/replication/logical/relation": {
+      "files": 1,
+      "panic": 1,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 3
+    },
+    "crates/backend/replication/logical/reorderbuffer": {
+      "files": 8,
+      "panic": 2,
+      "unimplemented_todo": 0,
+      "unsafe_count": 5,
+      "unwrap_expect": 87
+    },
+    "crates/backend/replication/logical/reorderbuffer_seams": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 0
+    },
+    "crates/backend/replication/logical/snapbuild": {
+      "files": 2,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 4,
+      "unwrap_expect": 8
+    },
+    "crates/backend/replication/logical/worker": {
+      "files": 6,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 7,
+      "unwrap_expect": 42
+    },
+    "crates/backend/replication/logical_seams": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 0
+    },
+    "crates/backend/replication/logical_worker_seams": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 0
+    },
+    "crates/backend/replication/origin": {
+      "files": 2,
+      "panic": 3,
+      "unimplemented_todo": 0,
+      "unsafe_count": 59,
+      "unwrap_expect": 11
+    },
+    "crates/backend/replication/origin_seams": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 0
+    },
+    "crates/backend/replication/repl_gram": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 0
+    },
+    "crates/backend/replication/repl_scanner": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 0
+    },
+    "crates/backend/replication/slot": {
+      "files": 2,
+      "panic": 3,
+      "unimplemented_todo": 0,
+      "unsafe_count": 153,
+      "unwrap_expect": 13
+    },
+    "crates/backend/replication/slot_seams": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 0
+    },
+    "crates/backend/replication/slotfuncs": {
+      "files": 2,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 32,
+      "unwrap_expect": 20
+    },
+    "crates/backend/replication/slotsync": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 41,
+      "unwrap_expect": 7
+    },
+    "crates/backend/replication/slotsync_seams": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 0
+    },
+    "crates/backend/replication/snapbuild_seams": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 0
+    },
+    "crates/backend/replication/syncrep": {
+      "files": 2,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 40,
+      "unwrap_expect": 9
+    },
+    "crates/backend/replication/syncrep_seams": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 0
+    },
+    "crates/backend/replication/walreceiver": {
+      "files": 3,
+      "panic": 14,
+      "unimplemented_todo": 0,
+      "unsafe_count": 13,
+      "unwrap_expect": 53
+    },
+    "crates/backend/replication/walreceiverfuncs": {
+      "files": 1,
+      "panic": 3,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 9
+    },
+    "crates/backend/replication/walreceiverfuncs_seams": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 0
+    },
+    "crates/backend/replication/walsender": {
+      "files": 7,
+      "panic": 1,
+      "unimplemented_todo": 0,
+      "unsafe_count": 26,
+      "unwrap_expect": 69
+    },
+    "crates/backend/replication/walsender_config": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 0
+    },
+    "crates/backend/replication/walsender_seams": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 0
+    },
+    "crates/backend/rewrite/rewrite_define": {
+      "files": 1,
+      "panic": 1,
+      "unimplemented_todo": 0,
+      "unsafe_count": 7,
+      "unwrap_expect": 8
+    },
+    "crates/backend/rewrite/rewrite_define_seams": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 0
+    },
+    "crates/backend/rewrite/rewrite_handler": {
+      "files": 2,
+      "panic": 2,
+      "unimplemented_todo": 0,
+      "unsafe_count": 50,
+      "unwrap_expect": 177
+    },
+    "crates/backend/rewrite/rewrite_handler_seams": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 0
+    },
+    "crates/backend/rewrite/rewrite_manip": {
+      "files": 1,
+      "panic": 3,
+      "unimplemented_todo": 0,
+      "unsafe_count": 43,
+      "unwrap_expect": 86
+    },
+    "crates/backend/rewrite/rewrite_search_cycle": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 6,
+      "unwrap_expect": 42
+    },
+    "crates/backend/rewrite/rowsecurity": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 2,
+      "unwrap_expect": 6
+    },
+    "crates/backend/snowball/dict_snowball": {
+      "files": 55,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 1244,
+      "unwrap_expect": 1
+    },
+    "crates/backend/statistics/statistics": {
+      "files": 7,
+      "panic": 3,
+      "unimplemented_todo": 0,
+      "unsafe_count": 24,
+      "unwrap_expect": 35
+    },
+    "crates/backend/statistics/stats_import": {
+      "files": 3,
+      "panic": 1,
+      "unimplemented_todo": 0,
+      "unsafe_count": 4,
+      "unwrap_expect": 1
+    },
+    "crates/backend/storage/aio/aio_core": {
+      "files": 7,
+      "panic": 5,
+      "unimplemented_todo": 0,
+      "unsafe_count": 102,
+      "unwrap_expect": 7
+    },
+    "crates/backend/storage/aio/aio_funcs": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 1,
+      "unwrap_expect": 1
+    },
+    "crates/backend/storage/aio/aio_seams": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 0
+    },
+    "crates/backend/storage/aio/aio_uring": {
+      "files": 1,
+      "panic": 1,
+      "unimplemented_todo": 0,
+      "unsafe_count": 22,
+      "unwrap_expect": 47
+    },
+    "crates/backend/storage/aio/read_stream": {
+      "files": 1,
+      "panic": 1,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 1
+    },
+    "crates/backend/storage/buffer/bufmgr": {
+      "files": 24,
+      "panic": 7,
+      "unimplemented_todo": 0,
+      "unsafe_count": 114,
+      "unwrap_expect": 26
+    },
+    "crates/backend/storage/buffer/bufmgr_seams": {
+      "files": 2,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 2,
+      "unwrap_expect": 0
+    },
+    "crates/backend/storage/file/fd": {
+      "files": 11,
+      "panic": 1,
+      "unimplemented_todo": 0,
+      "unsafe_count": 19,
+      "unwrap_expect": 28
+    },
+    "crates/backend/storage/file/file_seams": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 0
+    },
+    "crates/backend/storage/file/vfs": {
+      "files": 4,
+      "panic": 3,
+      "unimplemented_todo": 0,
+      "unsafe_count": 59,
+      "unwrap_expect": 20
+    },
+    "crates/backend/storage/file/write_governor": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 0
+    },
+    "crates/backend/storage/freespace/freespace": {
+      "files": 2,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 15,
+      "unwrap_expect": 6
+    },
+    "crates/backend/storage/freespace/freespace_seams": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 0
+    },
+    "crates/backend/storage/ipc/dsm_core": {
+      "files": 3,
+      "panic": 1,
+      "unimplemented_todo": 0,
+      "unsafe_count": 36,
+      "unwrap_expect": 8
+    },
+    "crates/backend/storage/ipc/dsm_registry": {
+      "files": 1,
+      "panic": 1,
+      "unimplemented_todo": 0,
+      "unsafe_count": 3,
+      "unwrap_expect": 3
+    },
+    "crates/backend/storage/ipc/ipc": {
+      "files": 1,
+      "panic": 2,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 4
+    },
+    "crates/backend/storage/ipc/ipc_portal_seams": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 0
+    },
+    "crates/backend/storage/ipc/ipc_seams": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 0
+    },
+    "crates/backend/storage/ipc/ipci": {
+      "files": 1,
+      "panic": 1,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 0
+    },
+    "crates/backend/storage/ipc/ipci_seams": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 0
+    },
+    "crates/backend/storage/ipc/latch": {
+      "files": 1,
+      "panic": 3,
+      "unimplemented_todo": 0,
+      "unsafe_count": 1,
+      "unwrap_expect": 4
+    },
+    "crates/backend/storage/ipc/latch_seams": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 0
+    },
+    "crates/backend/storage/ipc/pg_barrier": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 11
+    },
+    "crates/backend/storage/ipc/pmsignal": {
+      "files": 1,
+      "panic": 3,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 0
+    },
+    "crates/backend/storage/ipc/pmsignal_seams": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 0
+    },
+    "crates/backend/storage/ipc/procarray": {
+      "files": 3,
+      "panic": 4,
+      "unimplemented_todo": 0,
+      "unsafe_count": 113,
+      "unwrap_expect": 37
+    },
+    "crates/backend/storage/ipc/procarray_seams": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 0
+    },
+    "crates/backend/storage/ipc/procsignal": {
+      "files": 1,
+      "panic": 6,
+      "unimplemented_todo": 0,
+      "unsafe_count": 18,
+      "unwrap_expect": 3
+    },
+    "crates/backend/storage/ipc/procsignal_seams": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 0
+    },
+    "crates/backend/storage/ipc/shm_mq": {
+      "files": 2,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 12,
+      "unwrap_expect": 4
+    },
+    "crates/backend/storage/ipc/shmem": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 3,
+      "unwrap_expect": 5
+    },
+    "crates/backend/storage/ipc/shmem_seams": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 0
+    },
+    "crates/backend/storage/ipc/signalfuncs": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 0
+    },
+    "crates/backend/storage/ipc/sinval": {
+      "files": 1,
+      "panic": 1,
+      "unimplemented_todo": 0,
+      "unsafe_count": 5,
+      "unwrap_expect": 4
+    },
+    "crates/backend/storage/ipc/sinval_seams": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 0
+    },
+    "crates/backend/storage/ipc/standby": {
+      "files": 2,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 2,
+      "unwrap_expect": 23
+    },
+    "crates/backend/storage/ipc/standby_seams": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 0
+    },
+    "crates/backend/storage/ipc/waiter": {
+      "files": 3,
+      "panic": 6,
+      "unimplemented_todo": 0,
+      "unsafe_count": 8,
+      "unwrap_expect": 2
+    },
+    "crates/backend/storage/ipc/waiteventset": {
+      "files": 4,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 12,
+      "unwrap_expect": 3
+    },
+    "crates/backend/storage/ipc/waiteventset_seams": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 0
+    },
+    "crates/backend/storage/large_object": {
+      "files": 1,
+      "panic": 1,
+      "unimplemented_todo": 0,
+      "unsafe_count": 3,
+      "unwrap_expect": 1
+    },
+    "crates/backend/storage/lmgr/condition_variable": {
+      "files": 1,
+      "panic": 1,
+      "unimplemented_todo": 0,
+      "unsafe_count": 6,
+      "unwrap_expect": 1
+    },
+    "crates/backend/storage/lmgr/condition_variable_seams": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 0
+    },
+    "crates/backend/storage/lmgr/deadlock": {
+      "files": 1,
+      "panic": 2,
+      "unimplemented_todo": 0,
+      "unsafe_count": 12,
+      "unwrap_expect": 4
+    },
+    "crates/backend/storage/lmgr/deadlock_seams": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 0
+    },
+    "crates/backend/storage/lmgr/lmgr": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 0
+    },
+    "crates/backend/storage/lmgr/lmgr_proc": {
+      "files": 4,
+      "panic": 9,
+      "unimplemented_todo": 0,
+      "unsafe_count": 80,
+      "unwrap_expect": 17
+    },
+    "crates/backend/storage/lmgr/lmgr_proc_seams": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 0
+    },
+    "crates/backend/storage/lmgr/lmgr_seams": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 0
+    },
+    "crates/backend/storage/lmgr/lock": {
+      "files": 8,
+      "panic": 5,
+      "unimplemented_todo": 0,
+      "unsafe_count": 125,
+      "unwrap_expect": 23
+    },
+    "crates/backend/storage/lmgr/lock_seams": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 0
+    },
+    "crates/backend/storage/lmgr/lwlock": {
+      "files": 1,
+      "panic": 1,
+      "unimplemented_todo": 0,
+      "unsafe_count": 27,
+      "unwrap_expect": 5
+    },
+    "crates/backend/storage/lmgr/predicate": {
+      "files": 5,
+      "panic": 5,
+      "unimplemented_todo": 0,
+      "unsafe_count": 75,
+      "unwrap_expect": 9
+    },
+    "crates/backend/storage/lmgr/predicate_seams": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 0
+    },
+    "crates/backend/storage/lmgr/s_lock": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 0
+    },
+    "crates/backend/storage/lmgr/s_lock_seams": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 0
+    },
+    "crates/backend/storage/smgr/bulkwrite": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 1
+    },
+    "crates/backend/storage/smgr/md": {
+      "files": 2,
+      "panic": 1,
+      "unimplemented_todo": 0,
+      "unsafe_count": 7,
+      "unwrap_expect": 21
+    },
+    "crates/backend/storage/smgr/smgr": {
+      "files": 1,
+      "panic": 1,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 21
+    },
+    "crates/backend/storage/smgr/smgr_seams": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 0
+    },
+    "crates/backend/storage/sync/sync": {
+      "files": 1,
+      "panic": 3,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 1
+    },
+    "crates/backend/storage/sync/sync_seams": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 0
+    },
+    "crates/backend/tcop/backend_startup": {
+      "files": 2,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 2,
+      "unwrap_expect": 2
+    },
+    "crates/backend/tcop/cmdtag": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 0
+    },
+    "crates/backend/tcop/dest": {
+      "files": 1,
+      "panic": 4,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 0
+    },
+    "crates/backend/tcop/fastpath": {
+      "files": 1,
+      "panic": 2,
+      "unimplemented_todo": 0,
+      "unsafe_count": 6,
+      "unwrap_expect": 1
+    },
+    "crates/backend/tcop/gravity_entry_seams": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 0
+    },
+    "crates/backend/tcop/postgres": {
+      "files": 13,
+      "panic": 14,
+      "unimplemented_todo": 0,
+      "unsafe_count": 35,
+      "unwrap_expect": 70
+    },
+    "crates/backend/tcop/postgres_seams": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 0
+    },
+    "crates/backend/tcop/pquery": {
+      "files": 2,
+      "panic": 1,
+      "unimplemented_todo": 0,
+      "unsafe_count": 6,
+      "unwrap_expect": 23
+    },
+    "crates/backend/tcop/pquery_seams": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 0
+    },
+    "crates/backend/tcop/utility": {
+      "files": 7,
+      "panic": 2,
+      "unimplemented_todo": 0,
+      "unsafe_count": 85,
+      "unwrap_expect": 232
+    },
+    "crates/backend/tcop/utility_seams": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 0
+    },
+    "crates/backend/test_regress": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 68,
+      "unwrap_expect": 28
+    },
+    "crates/backend/timezone/localtime": {
+      "files": 4,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 0
+    },
+    "crates/backend/timezone/pgtz": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 1
+    },
+    "crates/backend/timezone/pgtz_seams": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 0
+    },
+    "crates/backend/timezone/strftime": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 0
+    },
+    "crates/backend/tsearch/dict": {
+      "files": 4,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 15,
+      "unwrap_expect": 4
+    },
+    "crates/backend/tsearch/spell": {
+      "files": 6,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 4,
+      "unwrap_expect": 6
+    },
+    "crates/backend/tsearch/to_tsany": {
+      "files": 8,
+      "panic": 1,
+      "unimplemented_todo": 0,
+      "unsafe_count": 15,
+      "unwrap_expect": 5
+    },
+    "crates/backend/tsearch/ts_locale": {
+      "files": 3,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 10,
+      "unwrap_expect": 0
+    },
+    "crates/backend/tsearch/ts_parse": {
+      "files": 3,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 5
+    },
+    "crates/backend/tsearch/wparser_def": {
+      "files": 5,
+      "panic": 1,
+      "unimplemented_todo": 0,
+      "unsafe_count": 28,
+      "unwrap_expect": 9
+    },
+    "crates/backend/utils/activity/backend_progress": {
+      "files": 2,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 10,
+      "unwrap_expect": 0
+    },
+    "crates/backend/utils/activity/backend_progress_seams": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 0
+    },
+    "crates/backend/utils/activity/backend_status": {
+      "files": 1,
+      "panic": 4,
+      "unimplemented_todo": 0,
+      "unsafe_count": 47,
+      "unwrap_expect": 5
+    },
+    "crates/backend/utils/activity/backend_status_seams": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 0
+    },
+    "crates/backend/utils/activity/pgstat": {
+      "files": 18,
+      "panic": 3,
+      "unimplemented_todo": 0,
+      "unsafe_count": 14,
+      "unwrap_expect": 28
+    },
+    "crates/backend/utils/activity/pgstat_seams": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 0
+    },
+    "crates/backend/utils/activity/waitevent": {
+      "files": 3,
+      "panic": 1,
+      "unimplemented_todo": 0,
+      "unsafe_count": 13,
+      "unwrap_expect": 9
+    },
+    "crates/backend/utils/activity/waitevent_seams": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 0
+    },
+    "crates/backend/utils/adt/acl": {
+      "files": 6,
+      "panic": 1,
+      "unimplemented_todo": 0,
+      "unsafe_count": 12,
+      "unwrap_expect": 6
+    },
+    "crates/backend/utils/adt/acl_seams": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 0
+    },
+    "crates/backend/utils/adt/adt_amutils": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 3,
+      "unwrap_expect": 0
+    },
+    "crates/backend/utils/adt/adt_ascii": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 3,
+      "unwrap_expect": 0
+    },
+    "crates/backend/utils/adt/adt_date": {
+      "files": 3,
+      "panic": 2,
+      "unimplemented_todo": 0,
+      "unsafe_count": 23,
+      "unwrap_expect": 5
+    },
+    "crates/backend/utils/adt/adt_datetime": {
+      "files": 9,
+      "panic": 2,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 9
+    },
+    "crates/backend/utils/adt/adt_enum": {
+      "files": 2,
+      "panic": 1,
+      "unimplemented_todo": 0,
+      "unsafe_count": 5,
+      "unwrap_expect": 6
+    },
+    "crates/backend/utils/adt/adt_misc": {
+      "files": 5,
+      "panic": 1,
+      "unimplemented_todo": 0,
+      "unsafe_count": 18,
+      "unwrap_expect": 29
+    },
+    "crates/backend/utils/adt/adt_timestamp": {
+      "files": 3,
+      "panic": 7,
+      "unimplemented_todo": 0,
+      "unsafe_count": 47,
+      "unwrap_expect": 26
+    },
+    "crates/backend/utils/adt/array_userfuncs": {
+      "files": 2,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 27,
+      "unwrap_expect": 18
+    },
+    "crates/backend/utils/adt/arrayfuncs": {
+      "files": 9,
+      "panic": 5,
+      "unimplemented_todo": 0,
+      "unsafe_count": 96,
+      "unwrap_expect": 63
+    },
+    "crates/backend/utils/adt/arrayutils": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 0
+    },
+    "crates/backend/utils/adt/bool": {
+      "files": 2,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 9,
+      "unwrap_expect": 0
+    },
+    "crates/backend/utils/adt/cash": {
+      "files": 2,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 4,
+      "unwrap_expect": 0
+    },
+    "crates/backend/utils/adt/char": {
+      "files": 2,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 3,
+      "unwrap_expect": 0
+    },
+    "crates/backend/utils/adt/cryptohashfuncs": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 7,
+      "unwrap_expect": 0
+    },
+    "crates/backend/utils/adt/dbsize": {
+      "files": 2,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 5,
+      "unwrap_expect": 4
+    },
+    "crates/backend/utils/adt/domains": {
+      "files": 1,
+      "panic": 1,
+      "unimplemented_todo": 0,
+      "unsafe_count": 4,
+      "unwrap_expect": 7
+    },
+    "crates/backend/utils/adt/encode": {
+      "files": 2,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 10,
+      "unwrap_expect": 0
+    },
+    "crates/backend/utils/adt/expandedrecord": {
+      "files": 1,
+      "panic": 1,
+      "unimplemented_todo": 0,
+      "unsafe_count": 53,
+      "unwrap_expect": 22
+    },
+    "crates/backend/utils/adt/expandedrecord_seams": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 0
+    },
+    "crates/backend/utils/adt/float": {
+      "files": 5,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 30,
+      "unwrap_expect": 14
+    },
+    "crates/backend/utils/adt/format_type": {
+      "files": 2,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 3,
+      "unwrap_expect": 7
+    },
+    "crates/backend/utils/adt/formatting": {
+      "files": 13,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 15,
+      "unwrap_expect": 4
+    },
+    "crates/backend/utils/adt/formatting_seams": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 0
+    },
+    "crates/backend/utils/adt/genfile": {
+      "files": 2,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 4,
+      "unwrap_expect": 3
+    },
+    "crates/backend/utils/adt/geo": {
+      "files": 12,
+      "panic": 1,
+      "unimplemented_todo": 0,
+      "unsafe_count": 95,
+      "unwrap_expect": 102
+    },
+    "crates/backend/utils/adt/hbafuncs": {
+      "files": 1,
+      "panic": 2,
+      "unimplemented_todo": 0,
+      "unsafe_count": 2,
+      "unwrap_expect": 2
+    },
+    "crates/backend/utils/adt/int": {
+      "files": 3,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 25,
+      "unwrap_expect": 3
+    },
+    "crates/backend/utils/adt/int8": {
+      "files": 2,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 14,
+      "unwrap_expect": 3
+    },
+    "crates/backend/utils/adt/json": {
+      "files": 9,
+      "panic": 11,
+      "unimplemented_todo": 0,
+      "unsafe_count": 37,
+      "unwrap_expect": 32
+    },
+    "crates/backend/utils/adt/jsonb": {
+      "files": 16,
+      "panic": 50,
+      "unimplemented_todo": 0,
+      "unsafe_count": 65,
+      "unwrap_expect": 63
+    },
+    "crates/backend/utils/adt/jsonb_pathstats": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 12
+    },
+    "crates/backend/utils/adt/jsonb_shred": {
+      "files": 9,
+      "panic": 1,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 6
+    },
+    "crates/backend/utils/adt/jsonpath": {
+      "files": 8,
+      "panic": 3,
+      "unimplemented_todo": 0,
+      "unsafe_count": 6,
+      "unwrap_expect": 10
+    },
+    "crates/backend/utils/adt/jsonpath_exec": {
+      "files": 3,
+      "panic": 26,
+      "unimplemented_todo": 0,
+      "unsafe_count": 8,
+      "unwrap_expect": 24
+    },
+    "crates/backend/utils/adt/like": {
+      "files": 2,
+      "panic": 2,
+      "unimplemented_todo": 0,
+      "unsafe_count": 6,
+      "unwrap_expect": 1
+    },
+    "crates/backend/utils/adt/lockfuncs": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 4
+    },
+    "crates/backend/utils/adt/mac": {
+      "files": 2,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 4,
+      "unwrap_expect": 0
+    },
+    "crates/backend/utils/adt/mac8": {
+      "files": 2,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 5,
+      "unwrap_expect": 0
+    },
+    "crates/backend/utils/adt/mcxtfuncs": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 3,
+      "unwrap_expect": 1
+    },
+    "crates/backend/utils/adt/multirangetypes": {
+      "files": 3,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 37,
+      "unwrap_expect": 26
+    },
+    "crates/backend/utils/adt/name": {
+      "files": 2,
+      "panic": 1,
+      "unimplemented_todo": 0,
+      "unsafe_count": 8,
+      "unwrap_expect": 7
+    },
+    "crates/backend/utils/adt/network": {
+      "files": 6,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 8,
+      "unwrap_expect": 5
+    },
+    "crates/backend/utils/adt/network_gist": {
+      "files": 1,
+      "panic": 1,
+      "unimplemented_todo": 0,
+      "unsafe_count": 31,
+      "unwrap_expect": 1
+    },
+    "crates/backend/utils/adt/network_spgist": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 23,
+      "unwrap_expect": 0
+    },
+    "crates/backend/utils/adt/numeric": {
+      "files": 15,
+      "panic": 5,
+      "unimplemented_todo": 0,
+      "unsafe_count": 150,
+      "unwrap_expect": 29
+    },
+    "crates/backend/utils/adt/numutils": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 7,
+      "unwrap_expect": 1
+    },
+    "crates/backend/utils/adt/oracle_compat": {
+      "files": 3,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 19,
+      "unwrap_expect": 1
+    },
+    "crates/backend/utils/adt/orderedsetaggs": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 37,
+      "unwrap_expect": 43
+    },
+    "crates/backend/utils/adt/partitionfuncs": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 1,
+      "unwrap_expect": 7
+    },
+    "crates/backend/utils/adt/pg_locale": {
+      "files": 10,
+      "panic": 5,
+      "unimplemented_todo": 0,
+      "unsafe_count": 131,
+      "unwrap_expect": 13
+    },
+    "crates/backend/utils/adt/pg_locale_seams": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 0
+    },
+    "crates/backend/utils/adt/pg_lsn": {
+      "files": 2,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 8,
+      "unwrap_expect": 3
+    },
+    "crates/backend/utils/adt/pg_upgrade_support": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 6,
+      "unwrap_expect": 4
+    },
+    "crates/backend/utils/adt/pgstatfuncs": {
+      "files": 4,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 16,
+      "unwrap_expect": 22
+    },
+    "crates/backend/utils/adt/pseudorandomfuncs": {
+      "files": 2,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 1,
+      "unwrap_expect": 3
+    },
+    "crates/backend/utils/adt/pseudotypes": {
+      "files": 2,
+      "panic": 1,
+      "unimplemented_todo": 0,
+      "unsafe_count": 4,
+      "unwrap_expect": 1
+    },
+    "crates/backend/utils/adt/quote": {
+      "files": 2,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 3,
+      "unwrap_expect": 0
+    },
+    "crates/backend/utils/adt/rangetypes": {
+      "files": 4,
+      "panic": 6,
+      "unimplemented_todo": 0,
+      "unsafe_count": 47,
+      "unwrap_expect": 34
+    },
+    "crates/backend/utils/adt/rangetypes_gist": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 36,
+      "unwrap_expect": 5
+    },
+    "crates/backend/utils/adt/rangetypes_spgist": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 23,
+      "unwrap_expect": 5
+    },
+    "crates/backend/utils/adt/regexp": {
+      "files": 3,
+      "panic": 2,
+      "unimplemented_todo": 0,
+      "unsafe_count": 8,
+      "unwrap_expect": 7
+    },
+    "crates/backend/utils/adt/regexp_alt": {
+      "files": 3,
+      "panic": 2,
+      "unimplemented_todo": 0,
+      "unsafe_count": 4,
+      "unwrap_expect": 0
+    },
+    "crates/backend/utils/adt/regexp_seams": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 0
+    },
+    "crates/backend/utils/adt/regproc": {
+      "files": 2,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 7,
+      "unwrap_expect": 1
+    },
+    "crates/backend/utils/adt/regproc_seams": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 0
+    },
+    "crates/backend/utils/adt/ri_triggers": {
+      "files": 1,
+      "panic": 6,
+      "unimplemented_todo": 0,
+      "unsafe_count": 16,
+      "unwrap_expect": 35
+    },
+    "crates/backend/utils/adt/ri_triggers_seams": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 0
+    },
+    "crates/backend/utils/adt/rowtypes": {
+      "files": 3,
+      "panic": 1,
+      "unimplemented_todo": 0,
+      "unsafe_count": 36,
+      "unwrap_expect": 51
+    },
+    "crates/backend/utils/adt/ruleutils": {
+      "files": 9,
+      "panic": 33,
+      "unimplemented_todo": 0,
+      "unsafe_count": 16,
+      "unwrap_expect": 342
+    },
+    "crates/backend/utils/adt/ruleutils_seams": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 0
+    },
+    "crates/backend/utils/adt/scalar": {
+      "files": 4,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 51,
+      "unwrap_expect": 5
+    },
+    "crates/backend/utils/adt/scalar_seams": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 0
+    },
+    "crates/backend/utils/adt/skipsupport": {
+      "files": 1,
+      "panic": 1,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 9
+    },
+    "crates/backend/utils/adt/timestamp_seams": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 0
+    },
+    "crates/backend/utils/adt/trigfuncs": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 3,
+      "unwrap_expect": 2
+    },
+    "crates/backend/utils/adt/tsginidx": {
+      "files": 2,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 1,
+      "unwrap_expect": 0
+    },
+    "crates/backend/utils/adt/tsgistidx": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 50,
+      "unwrap_expect": 4
+    },
+    "crates/backend/utils/adt/tsquery_core": {
+      "files": 6,
+      "panic": 4,
+      "unimplemented_todo": 0,
+      "unsafe_count": 13,
+      "unwrap_expect": 4
+    },
+    "crates/backend/utils/adt/tsquery_rewrite": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 5,
+      "unwrap_expect": 16
+    },
+    "crates/backend/utils/adt/tsrank": {
+      "files": 4,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 9,
+      "unwrap_expect": 5
+    },
+    "crates/backend/utils/adt/tsvector_core": {
+      "files": 8,
+      "panic": 9,
+      "unimplemented_todo": 0,
+      "unsafe_count": 29,
+      "unwrap_expect": 21
+    },
+    "crates/backend/utils/adt/tsvector_stat": {
+      "files": 2,
+      "panic": 1,
+      "unimplemented_todo": 0,
+      "unsafe_count": 8,
+      "unwrap_expect": 4
+    },
+    "crates/backend/utils/adt/uuid": {
+      "files": 3,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 5,
+      "unwrap_expect": 1
+    },
+    "crates/backend/utils/adt/varbit": {
+      "files": 1,
+      "panic": 1,
+      "unimplemented_todo": 0,
+      "unsafe_count": 33,
+      "unwrap_expect": 6
+    },
+    "crates/backend/utils/adt/varchar": {
+      "files": 2,
+      "panic": 5,
+      "unimplemented_todo": 0,
+      "unsafe_count": 25,
+      "unwrap_expect": 4
+    },
+    "crates/backend/utils/adt/varlena": {
+      "files": 10,
+      "panic": 4,
+      "unimplemented_todo": 0,
+      "unsafe_count": 108,
+      "unwrap_expect": 21
+    },
+    "crates/backend/utils/adt/waitfuncs": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 1,
+      "unwrap_expect": 3
+    },
+    "crates/backend/utils/adt/windowfuncs": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 3,
+      "unwrap_expect": 0
+    },
+    "crates/backend/utils/adt/xid8funcs": {
+      "files": 2,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 4,
+      "unwrap_expect": 5
+    },
+    "crates/backend/utils/adt/xml": {
+      "files": 8,
+      "panic": 2,
+      "unimplemented_todo": 0,
+      "unsafe_count": 106,
+      "unwrap_expect": 1
+    },
+    "crates/backend/utils/adt/xmlmap": {
+      "files": 2,
+      "panic": 2,
+      "unimplemented_todo": 0,
+      "unsafe_count": 2,
+      "unwrap_expect": 3
+    },
+    "crates/backend/utils/cache/attoptcache": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 1,
+      "unwrap_expect": 0
+    },
+    "crates/backend/utils/cache/cache_evtcache": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 5,
+      "unwrap_expect": 0
+    },
+    "crates/backend/utils/cache/cache_syscache": {
+      "files": 3,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 39,
+      "unwrap_expect": 21
+    },
+    "crates/backend/utils/cache/catcache": {
+      "files": 9,
+      "panic": 6,
+      "unimplemented_todo": 0,
+      "unsafe_count": 65,
+      "unwrap_expect": 22
+    },
+    "crates/backend/utils/cache/catcache_seams": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 0
+    },
+    "crates/backend/utils/cache/inval": {
+      "files": 7,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 6,
+      "unwrap_expect": 14
+    },
+    "crates/backend/utils/cache/inval_seams": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 0
+    },
+    "crates/backend/utils/cache/l2cache": {
+      "files": 1,
+      "panic": 2,
+      "unimplemented_todo": 0,
+      "unsafe_count": 3,
+      "unwrap_expect": 16
+    },
+    "crates/backend/utils/cache/lsyscache": {
+      "files": 11,
+      "panic": 4,
+      "unimplemented_todo": 0,
+      "unsafe_count": 1,
+      "unwrap_expect": 3
+    },
+    "crates/backend/utils/cache/lsyscache_seams": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 0
+    },
+    "crates/backend/utils/cache/partcache": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 9,
+      "unwrap_expect": 15
+    },
+    "crates/backend/utils/cache/plancache": {
+      "files": 1,
+      "panic": 6,
+      "unimplemented_todo": 0,
+      "unsafe_count": 3,
+      "unwrap_expect": 28
+    },
+    "crates/backend/utils/cache/plancache_portal_seams": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 0
+    },
+    "crates/backend/utils/cache/relcache": {
+      "files": 17,
+      "panic": 1,
+      "unimplemented_todo": 0,
+      "unsafe_count": 24,
+      "unwrap_expect": 44
+    },
+    "crates/backend/utils/cache/relcache_build": {
+      "files": 8,
+      "panic": 4,
+      "unimplemented_todo": 0,
+      "unsafe_count": 24,
+      "unwrap_expect": 8
+    },
+    "crates/backend/utils/cache/relcache_build_seams": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 0
+    },
+    "crates/backend/utils/cache/relcache_seams": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 0
+    },
+    "crates/backend/utils/cache/relfilenumbermap": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 1,
+      "unwrap_expect": 2
+    },
+    "crates/backend/utils/cache/relfilenumbermap_seams": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 0
+    },
+    "crates/backend/utils/cache/relmapper": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 5,
+      "unwrap_expect": 5
+    },
+    "crates/backend/utils/cache/relmapper_seams": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 0
+    },
+    "crates/backend/utils/cache/spccache": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 0
+    },
+    "crates/backend/utils/cache/syscache_seams": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 0
+    },
+    "crates/backend/utils/cache/ts_cache": {
+      "files": 2,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 2,
+      "unwrap_expect": 0
+    },
+    "crates/backend/utils/cache/typcache": {
+      "files": 5,
+      "panic": 1,
+      "unimplemented_todo": 0,
+      "unsafe_count": 2,
+      "unwrap_expect": 6
+    },
+    "crates/backend/utils/cache/typcache_seams": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 0
+    },
+    "crates/backend/utils/error/elog": {
+      "files": 11,
+      "panic": 1,
+      "unimplemented_todo": 0,
+      "unsafe_count": 18,
+      "unwrap_expect": 16
+    },
+    "crates/backend/utils/error/elog_seams": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 0
+    },
+    "crates/backend/utils/error/error_small_seams": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 0
+    },
+    "crates/backend/utils/fmgr/dfmgr": {
+      "files": 1,
+      "panic": 5,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 39
+    },
+    "crates/backend/utils/fmgr/fmgr_core": {
+      "files": 3,
+      "panic": 8,
+      "unimplemented_todo": 0,
+      "unsafe_count": 7,
+      "unwrap_expect": 2
+    },
+    "crates/backend/utils/fmgr/fmgr_seams": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 0
+    },
+    "crates/backend/utils/fmgr/funcapi": {
+      "files": 3,
+      "panic": 1,
+      "unimplemented_todo": 0,
+      "unsafe_count": 7,
+      "unwrap_expect": 20
+    },
+    "crates/backend/utils/fmgr/funcapi_srf": {
+      "files": 1,
+      "panic": 1,
+      "unimplemented_todo": 0,
+      "unsafe_count": 1,
+      "unwrap_expect": 2
+    },
+    "crates/backend/utils/hash/dynahash": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 46,
+      "unwrap_expect": 4
+    },
+    "crates/backend/utils/init/init_small": {
+      "files": 7,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 77,
+      "unwrap_expect": 15
+    },
+    "crates/backend/utils/init/init_small_seams": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 0
+    },
+    "crates/backend/utils/init/miscinit": {
+      "files": 7,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 7,
+      "unwrap_expect": 14
+    },
+    "crates/backend/utils/init/miscinit_seams": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 0
+    },
+    "crates/backend/utils/init/postinit": {
+      "files": 1,
+      "panic": 1,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 4
+    },
+    "crates/backend/utils/mb/conv": {
+      "files": 28,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 206,
+      "unwrap_expect": 0
+    },
+    "crates/backend/utils/mb/mbutils": {
+      "files": 2,
+      "panic": 2,
+      "unimplemented_todo": 0,
+      "unsafe_count": 8,
+      "unwrap_expect": 3
+    },
+    "crates/backend/utils/mb/mbutils_seams": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 0
+    },
+    "crates/backend/utils/misc/conffiles": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 1
+    },
+    "crates/backend/utils/misc/conffiles_seams": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 0
+    },
+    "crates/backend/utils/misc/guc": {
+      "files": 18,
+      "panic": 4,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 21
+    },
+    "crates/backend/utils/misc/guc_file": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 1
+    },
+    "crates/backend/utils/misc/guc_file_seams": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 0
+    },
+    "crates/backend/utils/misc/guc_funcs": {
+      "files": 3,
+      "panic": 5,
+      "unimplemented_todo": 0,
+      "unsafe_count": 6,
+      "unwrap_expect": 29
+    },
+    "crates/backend/utils/misc/guc_seams": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 0
+    },
+    "crates/backend/utils/misc/guc_tables": {
+      "files": 10,
+      "panic": 3,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 3
+    },
+    "crates/backend/utils/misc/injection_point": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 7
+    },
+    "crates/backend/utils/misc/pg_config": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 1,
+      "unwrap_expect": 1
+    },
+    "crates/backend/utils/misc/pg_controldata": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 1,
+      "unwrap_expect": 6
+    },
+    "crates/backend/utils/misc/pg_rusage": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 2,
+      "unwrap_expect": 0
+    },
+    "crates/backend/utils/misc/ps_status": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 0
+    },
+    "crates/backend/utils/misc/ps_status_seams": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 0
+    },
+    "crates/backend/utils/misc/queryenvironment": {
+      "files": 2,
+      "panic": 2,
+      "unimplemented_todo": 0,
+      "unsafe_count": 2,
+      "unwrap_expect": 0
+    },
+    "crates/backend/utils/misc/rls": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 1,
+      "unwrap_expect": 0
+    },
+    "crates/backend/utils/misc/rls_seams": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 0
+    },
+    "crates/backend/utils/misc/stack_depth": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 0
+    },
+    "crates/backend/utils/misc/stack_depth_core": {
+      "files": 2,
+      "panic": 1,
+      "unimplemented_todo": 0,
+      "unsafe_count": 4,
+      "unwrap_expect": 2
+    },
+    "crates/backend/utils/misc/superuser": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 0
+    },
+    "crates/backend/utils/misc/superuser_seams": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 0
+    },
+    "crates/backend/utils/misc/timeout": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 16
+    },
+    "crates/backend/utils/misc/timeout_seams": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 0
+    },
+    "crates/backend/utils/misc/tzparser": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 3
+    },
+    "crates/backend/utils/mmgr/mcxt_seams": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 0
+    },
+    "crates/backend/utils/mmgr/mcxt_stats": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 0
+    },
+    "crates/backend/utils/mmgr/portalmem": {
+      "files": 2,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 5,
+      "unwrap_expect": 4
+    },
+    "crates/backend/utils/resowner/resowner": {
+      "files": 2,
+      "panic": 2,
+      "unimplemented_todo": 0,
+      "unsafe_count": 6,
+      "unwrap_expect": 9
+    },
+    "crates/backend/utils/resowner/resowner_portal_seams": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 0
+    },
+    "crates/backend/utils/resowner/resowner_seams": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 0
+    },
+    "crates/backend/utils/sort/sharedtuplestore": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 9,
+      "unwrap_expect": 16
+    },
+    "crates/backend/utils/sort/sort_storage": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 7
+    },
+    "crates/backend/utils/sort/tuplesort": {
+      "files": 7,
+      "panic": 15,
+      "unimplemented_todo": 0,
+      "unsafe_count": 124,
+      "unwrap_expect": 26
+    },
+    "crates/backend/utils/sort/tuplesort_seams": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 0
+    },
+    "crates/backend/utils/sort/tuplestore": {
+      "files": 2,
+      "panic": 1,
+      "unimplemented_todo": 0,
+      "unsafe_count": 9,
+      "unwrap_expect": 19
+    },
+    "crates/backend/utils/sort/tuplestore_hold_seams": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 0
+    },
+    "crates/backend/utils/time/combocid": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 1
+    },
+    "crates/backend/utils/time/combocid_seams": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 0
+    },
+    "crates/backend/utils/time/snapmgr": {
+      "files": 2,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 2,
+      "unwrap_expect": 13
+    },
+    "crates/backend/utils/time/snapmgr_portal_seams": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 0
+    },
+    "crates/backend/utils/time/snapmgr_seams": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 0
+    },
+    "crates/bin/fuzzgen": {
+      "files": 139,
+      "panic": 17,
+      "unimplemented_todo": 0,
+      "unsafe_count": 3,
+      "unwrap_expect": 319
+    },
+    "crates/bin/initdb": {
+      "files": 6,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 10,
+      "unwrap_expect": 10
+    },
+    "crates/bin/pagemask": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 5
+    },
+    "crates/bin/pg_combinebackup": {
+      "files": 9,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 10,
+      "unwrap_expect": 20
+    },
+    "crates/bin/pg_walsummary": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 1,
+      "unwrap_expect": 0
+    },
+    "crates/bin/psql": {
+      "files": 11,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 13,
+      "unwrap_expect": 15
+    },
+    "crates/bin/waldesc": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 6,
+      "unwrap_expect": 15
+    },
+    "crates/bin/xtask": {
+      "files": 4,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 0
+    },
+    "crates/common/archive": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 0
+    },
+    "crates/common/base64": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 0
+    },
+    "crates/common/blkreftable": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 2,
+      "unwrap_expect": 2
+    },
+    "crates/common/compression": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 0
+    },
+    "crates/common/controldata_utils": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 6
+    },
+    "crates/common/ct_carrier_mimalloc": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 0
+    },
+    "crates/common/hashfn": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 1
+    },
+    "crates/common/hmac": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 2
+    },
+    "crates/common/ip": {
+      "files": 2,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 34,
+      "unwrap_expect": 2
+    },
+    "crates/common/keywords": {
+      "files": 2,
+      "panic": 5,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 15
+    },
+    "crates/common/lz4_block": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 3
+    },
+    "crates/common/md5": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 2
+    },
+    "crates/common/parse_manifest": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 5
+    },
+    "crates/common/percentrepl": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 1
+    },
+    "crates/common/pg_prng": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 0
+    },
+    "crates/common/pglz": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 21,
+      "unwrap_expect": 0
+    },
+    "crates/common/relpath": {
+      "files": 1,
+      "panic": 1,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 4
+    },
+    "crates/common/relpath_seams": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 0
+    },
+    "crates/common/ryu": {
+      "files": 5,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 0
+    },
+    "crates/common/saslprep": {
+      "files": 2,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 0
+    },
+    "crates/common/scram_common": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 3,
+      "unwrap_expect": 1
+    },
+    "crates/common/sha1": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 1
+    },
+    "crates/common/sha2": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 4
+    },
+    "crates/common/string": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 6
+    },
+    "crates/common/string_seams": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 0
+    },
+    "crates/common/unicode_case": {
+      "files": 2,
+      "panic": 6,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 13
+    },
+    "crates/common/unicode_category": {
+      "files": 2,
+      "panic": 4,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 10
+    },
+    "crates/common/unicode_norm": {
+      "files": 4,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 0
+    },
+    "crates/common/wait_error": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 8,
+      "unwrap_expect": 4
+    },
+    "crates/common/wchar": {
+      "files": 2,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 2,
+      "unwrap_expect": 2
+    },
+    "crates/contrib/amcheck": {
+      "files": 5,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 118,
+      "unwrap_expect": 30
+    },
+    "crates/contrib/auto_explain": {
+      "files": 3,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 2,
+      "unwrap_expect": 1
+    },
+    "crates/contrib/autoinc": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 4,
+      "unwrap_expect": 2
+    },
+    "crates/contrib/bloom": {
+      "files": 6,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 2,
+      "unwrap_expect": 3
+    },
+    "crates/contrib/bloom_build": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 0
+    },
+    "crates/contrib/btree_gin": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 7,
+      "unwrap_expect": 5
+    },
+    "crates/contrib/btree_gist": {
+      "files": 3,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 46,
+      "unwrap_expect": 24
+    },
+    "crates/contrib/citext": {
+      "files": 2,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 9,
+      "unwrap_expect": 18
+    },
+    "crates/contrib/cube": {
+      "files": 5,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 66,
+      "unwrap_expect": 12
+    },
+    "crates/contrib/dblink": {
+      "files": 5,
+      "panic": 1,
+      "unimplemented_todo": 0,
+      "unsafe_count": 28,
+      "unwrap_expect": 17
+    },
+    "crates/contrib/dict_int": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 4,
+      "unwrap_expect": 0
+    },
+    "crates/contrib/dict_xsyn": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 4,
+      "unwrap_expect": 0
+    },
+    "crates/contrib/earthdistance": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 2,
+      "unwrap_expect": 0
+    },
+    "crates/contrib/exec_hooks": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 1,
+      "unwrap_expect": 1
+    },
+    "crates/contrib/file_fdw": {
+      "files": 1,
+      "panic": 1,
+      "unimplemented_todo": 0,
+      "unsafe_count": 13,
+      "unwrap_expect": 16
+    },
+    "crates/contrib/fuzzystrmatch": {
+      "files": 4,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 7,
+      "unwrap_expect": 0
+    },
+    "crates/contrib/hstore": {
+      "files": 9,
+      "panic": 2,
+      "unimplemented_todo": 0,
+      "unsafe_count": 79,
+      "unwrap_expect": 34
+    },
+    "crates/contrib/injection_points": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 1,
+      "unwrap_expect": 0
+    },
+    "crates/contrib/insert_username": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 4,
+      "unwrap_expect": 3
+    },
+    "crates/contrib/intarray": {
+      "files": 5,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 72,
+      "unwrap_expect": 6
+    },
+    "crates/contrib/isn": {
+      "files": 4,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 2,
+      "unwrap_expect": 2
+    },
+    "crates/contrib/lo": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 5,
+      "unwrap_expect": 2
+    },
+    "crates/contrib/ltree": {
+      "files": 7,
+      "panic": 3,
+      "unimplemented_todo": 0,
+      "unsafe_count": 57,
+      "unwrap_expect": 63
+    },
+    "crates/contrib/moddatetime": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 4,
+      "unwrap_expect": 1
+    },
+    "crates/contrib/pageinspect": {
+      "files": 9,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 68,
+      "unwrap_expect": 37
+    },
+    "crates/contrib/passwordcheck": {
+      "files": 2,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 0
+    },
+    "crates/contrib/pg_buffercache": {
+      "files": 1,
+      "panic": 1,
+      "unimplemented_todo": 0,
+      "unsafe_count": 3,
+      "unwrap_expect": 1
+    },
+    "crates/contrib/pg_cron": {
+      "files": 10,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 9,
+      "unwrap_expect": 11
+    },
+    "crates/contrib/pg_freespacemap": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 0
+    },
+    "crates/contrib/pg_logicalinspect": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 4,
+      "unwrap_expect": 5
+    },
+    "crates/contrib/pg_overexplain": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 27
+    },
+    "crates/contrib/pg_prewarm": {
+      "files": 3,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 1,
+      "unwrap_expect": 0
+    },
+    "crates/contrib/pg_stat_statements": {
+      "files": 6,
+      "panic": 1,
+      "unimplemented_todo": 0,
+      "unsafe_count": 5,
+      "unwrap_expect": 23
+    },
+    "crates/contrib/pg_surgery": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 8,
+      "unwrap_expect": 0
+    },
+    "crates/contrib/pg_trgm": {
+      "files": 5,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 26,
+      "unwrap_expect": 25
+    },
+    "crates/contrib/pg_visibility": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 15,
+      "unwrap_expect": 11
+    },
+    "crates/contrib/pg_walinspect": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 5,
+      "unwrap_expect": 7
+    },
+    "crates/contrib/pgcrypto": {
+      "files": 26,
+      "panic": 4,
+      "unimplemented_todo": 0,
+      "unsafe_count": 30,
+      "unwrap_expect": 29
+    },
+    "crates/contrib/pgoutput": {
+      "files": 1,
+      "panic": 5,
+      "unimplemented_todo": 0,
+      "unsafe_count": 11,
+      "unwrap_expect": 23
+    },
+    "crates/contrib/pgrowlocks": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 4,
+      "unwrap_expect": 3
+    },
+    "crates/contrib/pgstattuple": {
+      "files": 4,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 26,
+      "unwrap_expect": 20
+    },
+    "crates/contrib/pgvector": {
+      "files": 3,
+      "panic": 1,
+      "unimplemented_todo": 0,
+      "unsafe_count": 29,
+      "unwrap_expect": 3
+    },
+    "crates/contrib/pgvector_hnsw": {
+      "files": 6,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 44,
+      "unwrap_expect": 61
+    },
+    "crates/contrib/pgvector_hnsw_build": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 6,
+      "unwrap_expect": 7
+    },
+    "crates/contrib/postgres_fdw": {
+      "files": 13,
+      "panic": 1,
+      "unimplemented_todo": 0,
+      "unsafe_count": 30,
+      "unwrap_expect": 226
+    },
+    "crates/contrib/refint": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 8,
+      "unwrap_expect": 4
+    },
+    "crates/contrib/seg": {
+      "files": 6,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 40,
+      "unwrap_expect": 13
+    },
+    "crates/contrib/sslinfo": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 2,
+      "unwrap_expect": 4
+    },
+    "crates/contrib/tablefunc": {
+      "files": 4,
+      "panic": 2,
+      "unimplemented_todo": 0,
+      "unsafe_count": 6,
+      "unwrap_expect": 12
+    },
+    "crates/contrib/tcn": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 3,
+      "unwrap_expect": 2
+    },
+    "crates/contrib/test_custom_types": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 0
+    },
+    "crates/contrib/test_decoding": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 13,
+      "unwrap_expect": 8
+    },
+    "crates/contrib/test_oat_hooks": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 4
+    },
+    "crates/contrib/tsm_system_rows": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 0
+    },
+    "crates/contrib/tsm_system_time": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 0
+    },
+    "crates/contrib/unaccent": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 7,
+      "unwrap_expect": 2
+    },
+    "crates/contrib/uuid_ossp": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 6,
+      "unwrap_expect": 0
+    },
+    "crates/contrib/xml2": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 24,
+      "unwrap_expect": 2
+    },
+    "crates/gravity/abi": {
+      "files": 16,
+      "panic": 2,
+      "unimplemented_todo": 0,
+      "unsafe_count": 344,
+      "unwrap_expect": 4
+    },
+    "crates/gravity/backend": {
+      "files": 9,
+      "panic": 1,
+      "unimplemented_todo": 0,
+      "unsafe_count": 18,
+      "unwrap_expect": 34
+    },
+    "crates/gravity/backend/interp": {
+      "files": 2,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 8,
+      "unwrap_expect": 5
+    },
+    "crates/gravity/backend/tpde": {
+      "files": 7,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 7,
+      "unwrap_expect": 95
+    },
+    "crates/gravity/backend/tpde_off": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 2,
+      "unwrap_expect": 0
+    },
+    "crates/gravity/backend/wasm": {
+      "files": 7,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 1,
+      "unwrap_expect": 5
+    },
+    "crates/gravity/decompose": {
+      "files": 125,
+      "panic": 2,
+      "unimplemented_todo": 0,
+      "unsafe_count": 7,
+      "unwrap_expect": 416
+    },
+    "crates/gravity/deps": {
+      "files": 1,
+      "panic": 1,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 5
+    },
+    "crates/gravity/dict": {
+      "files": 11,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 118,
+      "unwrap_expect": 0
+    },
+    "crates/gravity/driver": {
+      "files": 66,
+      "panic": 7,
+      "unimplemented_todo": 0,
+      "unsafe_count": 475,
+      "unwrap_expect": 198
+    },
+    "crates/gravity/exec": {
+      "files": 176,
+      "panic": 8,
+      "unimplemented_todo": 0,
+      "unsafe_count": 466,
+      "unwrap_expect": 478
+    },
+    "crates/gravity/expr": {
+      "files": 54,
+      "panic": 5,
+      "unimplemented_todo": 0,
+      "unsafe_count": 142,
+      "unwrap_expect": 138
+    },
+    "crates/gravity/fn": {
+      "files": 58,
+      "panic": 5,
+      "unimplemented_todo": 0,
+      "unsafe_count": 3508,
+      "unwrap_expect": 136
+    },
+    "crates/gravity/hosts": {
+      "files": 161,
+      "panic": 18,
+      "unimplemented_todo": 0,
+      "unsafe_count": 313,
+      "unwrap_expect": 521
+    },
+    "crates/gravity/hosts_it": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 0
+    },
+    "crates/gravity/ir": {
+      "files": 8,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 7,
+      "unwrap_expect": 21
+    },
+    "crates/gravity/kernels": {
+      "files": 108,
+      "panic": 2,
+      "unimplemented_todo": 0,
+      "unsafe_count": 1057,
+      "unwrap_expect": 66
+    },
+    "crates/gravity/lint": {
+      "files": 2,
+      "panic": 1,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 17
+    },
+    "crates/gravity/lower": {
+      "files": 13,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 22,
+      "unwrap_expect": 48
+    },
+    "crates/gravity/lowerv4": {
+      "files": 679,
+      "panic": 26,
+      "unimplemented_todo": 0,
+      "unsafe_count": 455,
+      "unwrap_expect": 763
+    },
+    "crates/gravity/lowerv4_kinds": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 0
+    },
+    "crates/gravity/lowerv4_memo": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 0
+    },
+    "crates/gravity/lowerv4_vocab": {
+      "files": 6,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 1,
+      "unwrap_expect": 0
+    },
+    "crates/gravity/parallel": {
+      "files": 10,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 119,
+      "unwrap_expect": 16
+    },
+    "crates/gravity/pool": {
+      "files": 3,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 15,
+      "unwrap_expect": 1
+    },
+    "crates/gravity/prewarm": {
+      "files": 2,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 2,
+      "unwrap_expect": 0
+    },
+    "crates/gravity/program": {
+      "files": 39,
+      "panic": 3,
+      "unimplemented_todo": 0,
+      "unsafe_count": 67,
+      "unwrap_expect": 48
+    },
+    "crates/gravity/wire": {
+      "files": 5,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 11,
+      "unwrap_expect": 7
+    },
+    "crates/interfaces/pgclient": {
+      "files": 5,
+      "panic": 4,
+      "unimplemented_todo": 0,
+      "unsafe_count": 49,
+      "unwrap_expect": 135
+    },
+    "crates/pl/plpgsql": {
+      "files": 10,
+      "panic": 38,
+      "unimplemented_todo": 0,
+      "unsafe_count": 76,
+      "unwrap_expect": 211
+    },
+    "crates/port/crc32c": {
+      "files": 5,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 7,
+      "unwrap_expect": 0
+    },
+    "crates/port/pg_bitutils": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 10,
+      "unwrap_expect": 0
+    },
+    "crates/port/pg_clock": {
+      "files": 4,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 4,
+      "unwrap_expect": 0
+    },
+    "crates/port/pg_errno": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 5,
+      "unwrap_expect": 0
+    },
+    "crates/port/pg_path": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 18,
+      "unwrap_expect": 2
+    },
+    "crates/port/pg_prng_seams": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 0
+    },
+    "crates/port/pg_strong_random": {
+      "files": 3,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 5,
+      "unwrap_expect": 0
+    },
+    "crates/port/pgstrcasecmp": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 4,
+      "unwrap_expect": 0
+    },
+    "crates/port/timingsafe_bcmp": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 0
+    },
+    "crates/tpde/assembler": {
+      "files": 4,
+      "panic": 1,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 0
+    },
+    "crates/tpde/base": {
+      "files": 2,
+      "panic": 2,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 0
+    },
+    "crates/tpde/compiler": {
+      "files": 16,
+      "panic": 11,
+      "unimplemented_todo": 0,
+      "unsafe_count": 7,
+      "unwrap_expect": 16
+    },
+    "crates/tpde/compiler-a64": {
+      "files": 9,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 1,
+      "unwrap_expect": 36
+    },
+    "crates/tpde/compiler-x64": {
+      "files": 7,
+      "panic": 4,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 8
+    },
+    "crates/tpde/core": {
+      "files": 12,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 16,
+      "unwrap_expect": 3
+    },
+    "crates/tpde/disarm": {
+      "files": 7,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 11
+    },
+    "crates/tpde/disarm-gen": {
+      "files": 6,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 82
+    },
+    "crates/tpde/elf-mapper": {
+      "files": 4,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 53,
+      "unwrap_expect": 2
+    },
+    "crates/tpde/fadec": {
+      "files": 4,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 19
+    },
+    "crates/tpde/fadec-gen": {
+      "files": 7,
+      "panic": 2,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 47
+    },
+    "crates/tpde/function-writer": {
+      "files": 3,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 6,
+      "unwrap_expect": 4
+    },
+    "crates/tpde/function-writer-a64": {
+      "files": 3,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 1
+    },
+    "crates/tpde/function-writer-x64": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 0
+    },
+    "crates/tpde/string-table": {
+      "files": 3,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 2,
+      "unwrap_expect": 2
+    },
+    "crates/tpde/test-ir": {
+      "files": 6,
+      "panic": 2,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 26
+    },
+    "crates/tpde/util": {
+      "files": 12,
+      "panic": 6,
+      "unimplemented_todo": 0,
+      "unsafe_count": 73,
+      "unwrap_expect": 43
+    }
+  },
+  "description": "Static security/panic ratchet baseline. Per-crate counts of unsafe_count, unwrap_expect, panic, and unimplemented_todo in non-test Rust source under crates/. Only decreases are allowed without --update; see docs/security/ratchet.md.",
+  "generated_by": "python3 scripts/ci/security_ratchet.py --update",
+  "methodology": "docs/security/ratchet.md",
+  "metrics": [
+    "unsafe_count",
+    "unwrap_expect",
+    "panic",
+    "unimplemented_todo"
+  ],
+  "schema": 1,
+  "totals": {
+    "crates": 942,
+    "files": 4440,
+    "panic": 1485,
+    "unimplemented_todo": 0,
+    "unsafe_count": 20510,
+    "unwrap_expect": 19274
+  }
+}

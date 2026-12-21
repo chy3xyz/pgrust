@@ -92,6 +92,8 @@ jobs:
         run: scripts/ci/verify-all.sh --lane script-lint
       - name: Script help/dry-run smoke checks (no server required)
         run: scripts/ci/verify-all.sh --lane script-dry-runs
+      - name: Security/panic static ratchet (unsafe, unwrap/expect, panic!)
+        run: scripts/ci/verify-all.sh --lane security-ratchet
 
   workspace-hygiene:
     name: workspace hygiene (workspace-deps + test-registry)
