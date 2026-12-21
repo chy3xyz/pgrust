@@ -43,6 +43,8 @@ Lanes:
                       deploy/**; workflow YAML parse + actionlint; py_compile
   script-dry-runs     --help/--dry-run/--plan/--check smoke checks for ops,
                       replication, soak, bench, release, healthcheck, supervisor
+  security-ratchet    static unsafe/panic token ratchet vs committed baseline
+                      scripts/ci/security-baseline.json (Python 3)
 
 Exit 78 means GAP (not a pass), including when a required tool for a lane
 (shellcheck, python3, a YAML parser, cargo, Kani, ...) is missing. See
@@ -81,6 +83,10 @@ Lanes in scripts/ci/verify-all.sh (mirrored by .github/workflows/nightly.yml):
                                       --plan on bench; --help on release/healthcheck/
                                       supervisor; supervisor temp --check
                                       (no server or PostgreSQL client needed)
+  security-ratchet   [gate]           python3 scripts/ci/security_ratchet.py
+                                      --self-test and --check against
+                                      scripts/ci/security-baseline.json
+                                      (fails if any crate/metric count increases)
 
 Exit codes: 0 lane passed, 1 lane failed, 2 usage error, 78 (EX_GAP) missing
 required tool or documented verification gap (never a pass).
@@ -342,6 +348,13 @@ lane_script_dry_runs() {
     echo "script-dry-runs: deploy/supervisor/pgrust-supervisor.sh --help + --check OK"
 }
 
+lane_security_ratchet() {
+    require_cmd python3 security-ratchet
+    [ -f scripts/ci/security_ratchet.py ] || gap "scripts/ci/security_ratchet.py is missing"
+    python3 scripts/ci/security_ratchet.py --self-test
+    python3 scripts/ci/security_ratchet.py --check
+}
+
 lane_isolation_overlay() {
     [ -d regress/isolation-overlay/specs ] || gap "regress/isolation-overlay/specs is missing"
     [ -d regress/isolation-overlay/expected ] || gap "regress/isolation-overlay/expected is missing"
@@ -417,6 +430,7 @@ case "$1" in
             gaps)              lane_gaps ;;
             script-lint)       lane_script_lint ;;
             script-dry-runs)   lane_script_dry_runs ;;
+            security-ratchet)  lane_security_ratchet ;;
             *)
                 echo "verify-all: unknown lane '$2'" >&2
                 usage >&2
