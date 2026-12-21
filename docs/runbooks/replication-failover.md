@@ -19,11 +19,17 @@ Postgres as the source of truth for data you cannot afford to lose) and
 repository contains substantial implementations of physical streaming,
 standby recovery/promotion, basebackup, and logical replication (cited in §1).
 The harness in `scripts/replication/` validates them with disposable or
-explicitly guarded test instances. **No live pgrust replication drill result is
-recorded in this checkout yet**; until the drills pass against the exact
-pgrust binary and native PostgreSQL 18 build you deploy, treat every pgrust
-replication capability below as **NEEDS-VERIFICATION**. The preflight matrix
-and drill JSON reports are the evidence record.
+explicitly guarded test instances. First live pgrust-target results are
+recorded in `docs/production/replication-live-results.md` (disposable macOS
+arm64 dev build `bd3510b`, official PG18.7): logical subscriber, snapshot
+fallback, and physical hot-standby streaming/read-only checks passed; the
+default pgrust promotion gate exited 3 without promoting. That is one
+disposable-host result, **not** production evidence: promotion/failover,
+restart/reconnect, pgrust monitoring view fields, TLS/auth, advanced logical
+features, and Linux/release builds remain **NEEDS-VERIFICATION**. Re-run the
+preflight matrix and drills against the exact pgrust binary and native
+PostgreSQL 18 build you deploy and archive the JSON reports as the evidence
+record.
 
 ## 1. Supported topology, code support, and boundaries
 
@@ -728,12 +734,20 @@ Until a passing drill report is attached for the exact binaries/environment,
 the following remain **NEEDS-VERIFICATION** (not claims):
 
 - pgrust physical standby end-to-end (basebackup start, streaming, hot
-  standby read-only, replay catches up) on the deployed pgrust build;
+  standby read-only, replay catches up) on the deployed pgrust build — passed
+  on one disposable macOS dev build (see
+  `docs/production/replication-live-results.md`); still needs deployed-build,
+  Linux/release, and restart/reconnect coverage;
 - pgrust logical subscriber end-to-end (`CREATE SUBSCRIPTION`, tablesync,
-  apply DML, manual DDL follow-up, sequence caveat) on the deployed build;
-  note the stale `subscriptioncmds/src/lib.rs` header comment;
+  apply DML, manual DDL follow-up, sequence caveat) on the deployed build —
+  passed for a plain table on the same disposable run (see
+  `docs/production/replication-live-results.md`); advanced features and
+  snapshot-mode sequence `setval` remain unverified. Note the stale
+  `subscriptioncmds/src/lib.rs` header comment;
 - pgrust monitoring view fields (`pg_stat_wal_receiver`,
-  `pg_stat_subscription`, `pg_stat_subscription_stats`) versus native PG18;
+  `pg_stat_subscription`, `pg_stat_subscription_stats`, and replica-side
+  `pg_stat_wal_receiver` fields) versus native PG18 — not yet exercised on
+  success paths;
 - pgrust logical publisher / snapshot export/use (contained refusal in
   `walsender/src/lib.rs:1141`); keep the publisher native PG18;
 - pgrust promotion/failover (gated, experimental only; not a production path);
