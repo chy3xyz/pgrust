@@ -246,8 +246,9 @@ mod tests {
 
     #[test]
     fn options_c_knows_come_back_for_main_to_judge() {
-        // -a / --csv are C psql options this port does not implement: main.rs refuses them.
+        // -a / --echo-all are implemented in main.rs; --csv is still refused there.
         assert_eq!(run(&["-aA"]), Ok(vec![o("-a", None), o("-A", None)]));
+        assert_eq!(run(&["--echo-all"]), Ok(vec![o("--echo-all", None)]));
         assert_eq!(run(&["--csv"]), Ok(vec![o("--csv", None)]));
         assert_eq!(run(&["-?"]), Ok(vec![o("-?", None)]));
     }

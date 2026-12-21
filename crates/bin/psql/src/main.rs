@@ -43,6 +43,9 @@ pub struct PsqlState {
     pub popt: PrintOptions,
     pub timing: bool,
     pub quiet: bool,
+    /// -a / --echo-all: echo every non-interactive input line (and -c action)
+    /// to stdout before executing it (mainloop.c, startup.c).
+    pub echo_all: bool,
     pub interactive: bool,
     /// stdin is a terminal (PSQL_INTERACTIVE overrides the fd report).
     pub stdin_is_tty: bool,
@@ -466,6 +469,7 @@ fn main() {
     let mut commands: Vec<String> = Vec::new();
     let mut files: Vec<String> = Vec::new();
     let mut quiet = false;
+    let mut echo_all = false;
     let mut set_vars: Vec<(String, String)> = Vec::new();
     let mut popt = PrintOptions::default();
     let mut fd_transport: Option<(i32, i32)> = None;
@@ -497,6 +501,7 @@ fn main() {
             "-f" | "--file" => files.push(need()),
             "-X" | "--no-psqlrc" => {}
             "-q" | "--quiet" => quiet = true,
+            "-a" | "--echo-all" => echo_all = true,
             "-t" | "--tuples-only" => popt.tuples_only = true,
             "-A" | "--no-align" => popt.format = print::FORMAT_UNALIGNED,
             "-x" | "--expanded" => popt.expanded = true,
@@ -572,6 +577,7 @@ fn main() {
         popt,
         timing: false,
         quiet,
+        echo_all,
         interactive,
         stdin_is_tty: tty,
         last_error: false,
@@ -611,6 +617,10 @@ fn main() {
         let mut input = input::InputStack::empty();
         let mut rc = 0;
         for c in &commands {
+            if st.echo_all {
+                println!("{c}");
+                let _ = std::io::stdout().flush();
+            }
             if let Some(rest) = c.trim_start().strip_prefix('\\') {
                 let mut scan = ScanState::new();
                 commands::exec_meta(&mut st, rest, &mut input, &mut scan);
@@ -698,6 +708,12 @@ fn main_loop(st: &mut PsqlState, input: &mut input::InputStack) {
             break;
         };
 
+        // mainloop.c: empty lines are skipped before echoing unless we are
+        // inside a quoted literal or block comment.
+        if line.is_empty() && !scan.in_quote() {
+            continue;
+        }
+
         // Interactive convenience words (psql: only when buffer is empty).
         if st.interactive && scan.buf.is_empty() {
             let t = line.trim();
@@ -713,6 +729,14 @@ fn main_loop(st: &mut PsqlState, input: &mut input::InputStack) {
                 println!("       \\q to quit");
                 continue;
             }
+        }
+
+        // mainloop.c: echo-all writes each non-interactive input line (SQL,
+        // comments, blank-inside-quote lines, and meta-commands) to stdout
+        // before parsing it. Quiet only suppresses result tags/banners.
+        if st.echo_all && !(st.interactive && input.current_is_stdin()) {
+            println!("{line}");
+            let _ = std::io::stdout().flush();
         }
 
         let vars = st.vars.clone();

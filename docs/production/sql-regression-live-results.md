@@ -331,12 +331,72 @@ reports from these runs were removed. The pgrust `psql` `-a` gap remains
 unaddressed (out of scope; the harness still uses official PG18 `psql` as
 the client).
 
+## W34 psql -a (2026-12-22)
+
+Worktree `/Users/nx3/ws_outrepo/pgrust-wt/w34-psql-echo-all`
+(branch `swarm/w34-psql-echo-all`). Implemented `-a` / `--echo-all` in the
+bundled `crates/bin/psql`:
+
+- Each non-interactive input line is echoed to stdout (flushed) before
+  parsing/execution, matching `mainloop.c`: SQL, comments, meta-commands, and
+  blank lines inside quoted literals/block comments are echoed; empty lines
+  outside quotes are skipped as C psql does. `-q` does not suppress the echo.
+  `-c` action strings are echoed before execution (`startup.c`). COPY FROM
+  STDIN data lines are not echoed (C `handleCopyIn` reads them directly).
+  Interactive stdin is not echoed; `\i` included files are echoed under
+  `-a`. Blank lines inside quoted literals/block comments are now also kept
+  in the scanned SQL text (previously dropped) to match C query-buffer
+  handling.
+- Unit/integration tests cover option parsing, option acceptance (no longer
+  "unrecognized option"), a scripted stdout-order/blank-line test against a
+  fake PostgreSQL v3 wire server, and `-c` action echo.
+
+Validation:
+
+```bash
+cargo test --locked --offline -p psql
+# 50 unit tests passed; 9 psql_suite integration tests passed (including registry guard)
+cargo build --locked --offline -p psql
+# succeeded
+```
+
+Live comparison against disposable pgrust server (W24 binaries, read-only)
+with official PG18.7 `psql` on a sample script containing comments, SQL,
+meta-commands, a blank line inside a string literal/block comment, and a
+`COPY ... FROM STDIN` block:
+
+```bash
+psql -X -a -q -v ON_ERROR_STOP=1 -d postgres -f sample.sql
+```
+
+Result: pgrust psql and official psql both rc=0, stdout/stderr byte-identical
+(460 bytes each); COPY data lines were not echoed by either client.
+
+`pg_regress` with pgrust psql as the actual client was validated by pointing
+`--pg-bin` at a temp dir symlinking official `pg_config` and this worktree's
+`target/debug/psql` (using W24 server/initdb binaries read-only):
+
+```bash
+bash scripts/regress/run-sql-regression.sh \
+  --bin-dir /Users/nx3/ws_outrepo/pgrust-wt/w24-macos-build/target/debug \
+  --pg-bin "$TMPBIN" --tests boolean,int4 --timeout 120
+```
+
+Result: `int4` passed; `boolean` failed only because pgrust psql still lacks
+`\pset` (`boolean.sql` runs `\pset null '(null)'`; pgrust prints
+`invalid command \pset` and NULLs render empty, producing the expected diff).
+Fixture setup via `psql -X -a -q < test_setup.sql` completed and created all
+4 fixture tables; `-a` itself works with the real pg_regress invocation.
+Remaining psql gaps observed: `\pset` (blocks `boolean`), and other C psql
+options/long options still unimplemented (e.g. `--csv`, `-e`, `-E`, `-P`,
+`-o`, `-L`, `-1`, etc.).
+
 ## Blockers and honest limitations
 
-- **pgrust psql lacks `-a`**, so pg_regress cannot use it directly; the
-  harness uses official PG18 psql as the client. The server under test is
-  pgrust. This means these runs verify server behavior plus client/server wire
-  compatibility with official psql, not pgrust's bundled psql.
+- **pgrust psql `-a` fixed in W34; `\pset` still missing**: the harness
+  invokes official PG18 psql for its historical runs, and pg_regress can now
+  invoke pgrust psql with `-a` (validated with `int4`), but `boolean` still
+  needs `\pset` support. Other bundled-psql gaps remain (see W34 note).
 - **No C extension ABI / `regress.so`**: 15 upstream tests require the
   C-language `regress` extension and are excluded with reasons; upstream
   `test_setup.sql`'s C helper `binary_coercible` fails as expected. Tests that
@@ -374,8 +434,9 @@ the client).
    into a scheduled live job (like `live-smoke`) with an explicit expected
    failure/allowlist policy rather than masking diffs; the smoke suite
    currently fails 2/13 by design (real bugs).
-4. Fix pgrust `psql` option compatibility (`-a` and other pg_regress-required
-   psql options) so the driver can eventually use the shipped client.
+4. Extend pgrust `psql` compatibility beyond `-a` (implement `\pset`, then
+   other pg_regress/client options) so the driver can use the shipped client
+   for the wider suite.
 5. Consider a small C-extension substitute or explicit `regress` extension
    shim only if pgrust ever adds a safe test-extension path; otherwise keep
    those 15 tests explicitly excluded and documented.
