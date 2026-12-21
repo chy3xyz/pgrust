@@ -1,0 +1,1045 @@
+#!/usr/bin/env bash
+# PITR drill: take (or reuse) a pg_basebackup, restore it with archived WAL to
+# a target time or LSN on a disposable PostgreSQL 18 instance, validate, then
+# shut down and clean up.
+#
+# Supported reference path: native PostgreSQL 18 primary -> official PG18
+# pg_basebackup/pg_verifybackup -> disposable native PostgreSQL 18 restore
+# target. pgrust does not ship pg_basebackup/pg_verifybackup/pg_ctl, and
+# pgrust-specific basebackup/PITR is NOT production-validated yet; the pgrust
+# source path is therefore explicitly gated behind --source-flavor pgrust
+# --experimental-pgrust.
+#
+# Exit codes: 0 success, 1 runtime/validation error, 2 usage error, 3 gated.
+set -euo pipefail
+umask 077
+
+SCRIPT_NAME=$(basename "$0")
+REQUIRED_PG_MAJOR=18
+DEFAULT_PORT=55433
+
+PG_BIN=${PG_BIN:-}
+SOURCE_HOST=${PITR_SOURCE_HOST:-${PGHOST:-localhost}}
+SOURCE_PORT=${PITR_SOURCE_PORT:-${PGPORT:-5432}}
+SOURCE_USER=${PITR_SOURCE_USER:-${PGUSER:-postgres}}
+SOURCE_DB=${PITR_SOURCE_DB:-postgres}
+SOURCE_FLAVOR=native
+EXPERIMENTAL_PGRUST=0
+PASSWORD_FILE=""
+WAL_ARCHIVE=""
+BASEBACKUP_DIR=""
+TARGET_TIME=""
+TARGET_LSN=""
+PORT=$DEFAULT_PORT
+TIMEOUT=300
+ARCHIVE_WAIT=60
+KEEP=0
+DRY_RUN=0
+SWITCH_WAL=0
+VERIFY_DB=""
+AFTER_BACKUP_SQLS=()
+AFTER_BACKUP_SQL_COUNT=0
+
+TABLES=()
+TABLE_COUNT=0
+EXPECT_ROWS_TABLES=()
+EXPECT_ROWS_COUNTS=()
+EXPECT_ROWS_COUNT=0
+EXPECT_CHECKSUM_TABLES=()
+EXPECT_CHECKSUMS=()
+EXPECT_CHECKSUM_COUNT=0
+VERIFY_SQLS=()
+VERIFY_SQL_COUNT=0
+
+RUN_DIR=""
+DATA_DIR=""
+SOCKET_DIR=""
+SERVER_LOG=""
+SERVER_PID=""
+
+usage() {
+    cat <<'EOF'
+Usage: pitr_drill.sh [options]
+
+Point-in-time recovery drill using official PostgreSQL 18 client/server tools.
+By default this is the native PostgreSQL 18 reference drill: pg_basebackup
+from a native PG18 source (or reuse an existing plain-format base backup), then
+recover a disposable copy with archived WAL to a target time or LSN, verify,
+and clean up.
+
+Required:
+  --wal-archive DIR       Local directory containing archived WAL segments
+                          (read-only; e.g. archive_command destination).
+  --target-time TIME      Recovery target timestamp (e.g. '2026-12-22
+                          12:00:00+00'), or 'now' to capture the source clock
+                          after --after-backup-sql. 'now' requires --switch-wal
+                          and writes a harmless post-target commit transaction
+                          on the source so recovery sees a record after the
+                          target and stops exactly at it.
+  --target-lsn LSN        Recovery target LSN (e.g. '0/16B3748'). Mutually
+                          exclusive with --target-time.
+  --verify-sql SQL        Repeatable. SQL returning a single truthy scalar
+                          (t/true/1/ok/yes) run against the recovered cluster.
+  --table TABLE           Repeatable. Table to verify in the recovered cluster
+                          (with optional --expect-rows/--expect-checksum).
+  --expect-rows T=N       Assert TABLE has N rows.
+  --expect-checksum T=MD5 Assert TABLE checksum equals MD5 (32 hex).
+  At least one --verify-sql or --table is required for an actual drill.
+
+Source connection:
+  --source-host HOST      Source host or socket dir (default PITR_SOURCE_HOST,
+                          PGHOST, or localhost).
+  --source-port PORT      Source port (default PITR_SOURCE_PORT, PGPORT, 5432).
+  --source-user USER      Replication/superuser role (default PITR_SOURCE_USER,
+                          PGUSER, or postgres). Needs REPLICATION (or superuser)
+                          for pg_basebackup.
+  --source-db DB          Database for source SQL checks and
+                          --after-backup-sql (default PITR_SOURCE_DB or postgres).
+  --password-file FILE    Read password from first line of FILE into PGPASSWORD
+                          (never printed). PGPASSFILE/PGPASSWORD also work.
+  --source-flavor native|pgrust
+                          Source server flavor (default native). pgrust is
+                          gated: pgrust does not ship pg_basebackup and its
+                          basebackup/PITR path is not production-validated;
+                          use the native PG18 reference drill instead.
+  --experimental-pgrust   Explicit acknowledgement required together with
+                          --source-flavor pgrust. Uses official PG18
+                          pg_basebackup against the source and restores into a
+                          native PG18 disposable target; still not evidence
+                          for production readiness.
+
+Base backup / WAL:
+  --pg-bin DIR            Directory with official PostgreSQL 18 binaries (or
+                          PG_BIN): pg_basebackup, pg_verifybackup, postgres,
+                          psql. pgrust tarballs lack all but postgres/psql.
+  --basebackup DIR        Optional existing plain-format pg_basebackup directory
+                          to copy into the disposable work dir and verify
+                          instead of running a fresh pg_basebackup.
+  --after-backup-sql SQL  Repeatable. Run SQL on the source after the base
+                          backup (and before recovery) to generate post-backup
+                          WAL/workload. Mutates the source: use only on a test
+                          or approved drill source. Not run in --dry-run.
+  --switch-wal            Run pg_switch_wal() on the source after post-backup
+                          SQL and wait for the completed segment to appear in
+                          --wal-archive.
+  --archive-wait SECONDS  Timeout waiting for switched WAL to be archived
+                          (default 60).
+  --verify-db NAME        Database to verify in the recovered cluster (default:
+                          same as --source-db).
+
+Target:
+  --port PORT             Disposable server port (default 55433; not 5432).
+  --timeout SECONDS       Recovery/promotion timeout (default 300).
+  --keep                  Keep the disposable run directory/logs after
+                          shutdown for inspection.
+  --dry-run, --check      Validate options, tools, source connection, archive
+                          directory and target settings, then exit without
+                          basebackup, source SQL, recovery or temp dirs.
+  -h, --help              Show this help.
+
+Notes:
+  - The disposable cluster uses a private unix socket directory,
+    listen_addresses='', and trust auth for the local postgres user.
+  - The WAL archive is only read. The script never modifies the source except
+    for explicitly requested --after-backup-sql and --switch-wal.
+  - Recovery uses recovery.signal, restore_command reading --wal-archive,
+    recovery_target_time/lsn, and recovery_target_action='promote'. Readiness
+    requires pg_is_in_recovery() = false.
+  - Table checksums sort md5(t::text) for the whole table; prefer small tables
+    or --verify-sql for very large databases.
+EOF
+}
+
+die() {
+    printf '%s: error: %s\n' "$SCRIPT_NAME" "$*" >&2
+    exit 1
+}
+
+usage_error() {
+    printf '%s: error: %s\n' "$SCRIPT_NAME" "$*" >&2
+    printf 'Try %s --help\n' "$SCRIPT_NAME" >&2
+    exit 2
+}
+
+info() {
+    printf '%s: %s\n' "$SCRIPT_NAME" "$*"
+}
+
+warn() {
+    printf '%s: warning: %s\n' "$SCRIPT_NAME" "$*" >&2
+}
+
+need_value() {
+    if [ "$2" -lt 2 ]; then
+        usage_error "option $1 requires a value"
+    fi
+}
+
+is_valid_table_name() {
+    local re='^[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)?$'
+    [[ "$1" =~ $re ]]
+}
+
+quote_table_sql() {
+    local table=$1
+    case "$table" in
+        *.*)
+            printf '"%s"."%s"' "${table%%.*}" "${table#*.}"
+            ;;
+        *)
+            printf '"%s"' "$table"
+            ;;
+    esac
+}
+
+add_table() {
+    if ! is_valid_table_name "$1"; then
+        usage_error "invalid --table name '$1' (expected table or schema.table)"
+    fi
+    TABLES[TABLE_COUNT]=$1
+    TABLE_COUNT=$((TABLE_COUNT + 1))
+}
+
+add_expect_rows() {
+    local spec=$1 key val
+    case "$spec" in
+        *=*) ;;
+        *) usage_error "--expect-rows expects TABLE=COUNT, got '$spec'" ;;
+    esac
+    key=${spec%%=*}
+    val=${spec#*=}
+    if ! is_valid_table_name "$key"; then
+        usage_error "invalid table name in --expect-rows: '$key'"
+    fi
+    case "$val" in
+        ''|*[!0-9]*) usage_error "--expect-rows count must be a non-negative integer: '$spec'" ;;
+    esac
+    EXPECT_ROWS_TABLES[EXPECT_ROWS_COUNT]=$key
+    EXPECT_ROWS_COUNTS[EXPECT_ROWS_COUNT]=$val
+    EXPECT_ROWS_COUNT=$((EXPECT_ROWS_COUNT + 1))
+}
+
+add_expect_checksum() {
+    local spec=$1 key val
+    local re='^[0-9a-fA-F]{32}$'
+    case "$spec" in
+        *=*) ;;
+        *) usage_error "--expect-checksum expects TABLE=MD5, got '$spec'" ;;
+    esac
+    key=${spec%%=*}
+    val=${spec#*=}
+    if ! is_valid_table_name "$key"; then
+        usage_error "invalid table name in --expect-checksum: '$key'"
+    fi
+    if [[ ! "$val" =~ $re ]]; then
+        usage_error "--expect-checksum value must be 32 hex characters: '$spec'"
+    fi
+    EXPECT_CHECKSUM_TABLES[EXPECT_CHECKSUM_COUNT]=$key
+    EXPECT_CHECKSUMS[EXPECT_CHECKSUM_COUNT]=$val
+    EXPECT_CHECKSUM_COUNT=$((EXPECT_CHECKSUM_COUNT + 1))
+}
+
+add_verify_sql() {
+    if [ -z "$1" ]; then
+        usage_error "--verify-sql requires a non-empty SQL statement"
+    fi
+    VERIFY_SQLS[VERIFY_SQL_COUNT]=$1
+    VERIFY_SQL_COUNT=$((VERIFY_SQL_COUNT + 1))
+}
+
+add_after_backup_sql() {
+    if [ -z "$1" ]; then
+        usage_error "--after-backup-sql requires a non-empty SQL statement"
+    fi
+    AFTER_BACKUP_SQLS[AFTER_BACKUP_SQL_COUNT]=$1
+    AFTER_BACKUP_SQL_COUNT=$((AFTER_BACKUP_SQL_COUNT + 1))
+}
+
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --pg-bin)
+            need_value "$1" "$#"
+            PG_BIN=$2
+            shift 2
+            ;;
+        --pg-bin=*)
+            PG_BIN=${1#*=}
+            shift
+            ;;
+        --source-host)
+            need_value "$1" "$#"
+            SOURCE_HOST=$2
+            shift 2
+            ;;
+        --source-host=*)
+            SOURCE_HOST=${1#*=}
+            shift
+            ;;
+        --source-port)
+            need_value "$1" "$#"
+            SOURCE_PORT=$2
+            shift 2
+            ;;
+        --source-port=*)
+            SOURCE_PORT=${1#*=}
+            shift
+            ;;
+        --source-user)
+            need_value "$1" "$#"
+            SOURCE_USER=$2
+            shift 2
+            ;;
+        --source-user=*)
+            SOURCE_USER=${1#*=}
+            shift
+            ;;
+        --source-db)
+            need_value "$1" "$#"
+            SOURCE_DB=$2
+            shift 2
+            ;;
+        --source-db=*)
+            SOURCE_DB=${1#*=}
+            shift
+            ;;
+        --password-file)
+            need_value "$1" "$#"
+            PASSWORD_FILE=$2
+            shift 2
+            ;;
+        --password-file=*)
+            PASSWORD_FILE=${1#*=}
+            shift
+            ;;
+        --source-flavor)
+            need_value "$1" "$#"
+            SOURCE_FLAVOR=$2
+            shift 2
+            ;;
+        --source-flavor=*)
+            SOURCE_FLAVOR=${1#*=}
+            shift
+            ;;
+        --experimental-pgrust)
+            EXPERIMENTAL_PGRUST=1
+            shift
+            ;;
+        --wal-archive)
+            need_value "$1" "$#"
+            WAL_ARCHIVE=$2
+            shift 2
+            ;;
+        --wal-archive=*)
+            WAL_ARCHIVE=${1#*=}
+            shift
+            ;;
+        --basebackup)
+            need_value "$1" "$#"
+            BASEBACKUP_DIR=$2
+            shift 2
+            ;;
+        --basebackup=*)
+            BASEBACKUP_DIR=${1#*=}
+            shift
+            ;;
+        --target-time)
+            need_value "$1" "$#"
+            TARGET_TIME=$2
+            shift 2
+            ;;
+        --target-time=*)
+            TARGET_TIME=${1#*=}
+            shift
+            ;;
+        --target-lsn)
+            need_value "$1" "$#"
+            TARGET_LSN=$2
+            shift 2
+            ;;
+        --target-lsn=*)
+            TARGET_LSN=${1#*=}
+            shift
+            ;;
+        --port)
+            need_value "$1" "$#"
+            PORT=$2
+            shift 2
+            ;;
+        --port=*)
+            PORT=${1#*=}
+            shift
+            ;;
+        --timeout)
+            need_value "$1" "$#"
+            TIMEOUT=$2
+            shift 2
+            ;;
+        --timeout=*)
+            TIMEOUT=${1#*=}
+            shift
+            ;;
+        --archive-wait)
+            need_value "$1" "$#"
+            ARCHIVE_WAIT=$2
+            shift 2
+            ;;
+        --archive-wait=*)
+            ARCHIVE_WAIT=${1#*=}
+            shift
+            ;;
+        --keep)
+            KEEP=1
+            shift
+            ;;
+        --dry-run|--check)
+            DRY_RUN=1
+            shift
+            ;;
+        --switch-wal)
+            SWITCH_WAL=1
+            shift
+            ;;
+        --verify-db)
+            need_value "$1" "$#"
+            VERIFY_DB=$2
+            shift 2
+            ;;
+        --verify-db=*)
+            VERIFY_DB=${1#*=}
+            shift
+            ;;
+        --table)
+            need_value "$1" "$#"
+            add_table "$2"
+            shift 2
+            ;;
+        --table=*)
+            add_table "${1#*=}"
+            shift
+            ;;
+        --expect-rows)
+            need_value "$1" "$#"
+            add_expect_rows "$2"
+            shift 2
+            ;;
+        --expect-rows=*)
+            add_expect_rows "${1#*=}"
+            shift
+            ;;
+        --expect-checksum)
+            need_value "$1" "$#"
+            add_expect_checksum "$2"
+            shift 2
+            ;;
+        --expect-checksum=*)
+            add_expect_checksum "${1#*=}"
+            shift
+            ;;
+        --verify-sql)
+            need_value "$1" "$#"
+            add_verify_sql "$2"
+            shift 2
+            ;;
+        --verify-sql=*)
+            add_verify_sql "${1#*=}"
+            shift
+            ;;
+        --after-backup-sql)
+            need_value "$1" "$#"
+            add_after_backup_sql "$2"
+            shift 2
+            ;;
+        --after-backup-sql=*)
+            add_after_backup_sql "${1#*=}"
+            shift
+            ;;
+        -h|--help)
+            usage
+            exit 0
+            ;;
+        --)
+            shift
+            if [ $# -gt 0 ]; then
+                usage_error "unexpected positional argument: $1"
+            fi
+            ;;
+        -*)
+            usage_error "unknown option: $1"
+            ;;
+        *)
+            usage_error "unexpected positional argument: $1"
+            ;;
+    esac
+done
+
+# --- Validate arguments -----------------------------------------------------
+
+[ -n "$WAL_ARCHIVE" ] || usage_error "missing --wal-archive DIR"
+if [ -z "$TARGET_TIME" ] && [ -z "$TARGET_LSN" ]; then
+    usage_error "one of --target-time TIME or --target-lsn LSN is required"
+fi
+if [ -n "$TARGET_TIME" ] && [ -n "$TARGET_LSN" ]; then
+    usage_error "--target-time and --target-lsn are mutually exclusive"
+fi
+if [ "$TARGET_TIME" = now ] && [ "$SWITCH_WAL" -ne 1 ]; then
+    usage_error "--target-time now requires --switch-wal (to archive the WAL record written after the captured target time)"
+fi
+
+case "$SOURCE_FLAVOR" in
+    native|pgrust) ;;
+    *) usage_error "--source-flavor must be native or pgrust" ;;
+esac
+if [ "$SOURCE_FLAVOR" = pgrust ] && [ "$EXPERIMENTAL_PGRUST" -ne 1 ]; then
+    printf '%s: error: pgrust-specific basebackup/PITR is gated: pgrust release tarballs do not ship pg_basebackup/pg_verifybackup/pg_ctl, and pgrust basebackup/recovery is not production-validated yet.\n' "$SCRIPT_NAME" >&2
+    printf '%s:        Use the native PostgreSQL 18 reference drill (--source-flavor native, default), or pass --source-flavor pgrust --experimental-pgrust to run the experimental cross-check against a native PG18 disposable target.\n' "$SCRIPT_NAME" >&2
+    printf '%s:        See docs/runbooks/backup-restore-pitr.md.\n' "$SCRIPT_NAME" >&2
+    exit 3
+fi
+if [ "$SOURCE_FLAVOR" = native ] && [ "$EXPERIMENTAL_PGRUST" -eq 1 ]; then
+    usage_error "--experimental-pgrust requires --source-flavor pgrust"
+fi
+
+case "$SOURCE_PORT" in
+    ''|*[!0-9]*) usage_error "--source-port must be a positive integer" ;;
+esac
+if [ "$SOURCE_PORT" -lt 1 ] || [ "$SOURCE_PORT" -gt 65535 ]; then
+    usage_error "--source-port must be between 1 and 65535"
+fi
+case "$PORT" in
+    ''|*[!0-9]*) usage_error "--port must be a positive integer" ;;
+esac
+if [ "$PORT" -lt 1 ] || [ "$PORT" -gt 65535 ]; then
+    usage_error "--port must be between 1 and 65535"
+fi
+if [ "$PORT" -eq 5432 ]; then
+    usage_error "--port must not be the default PostgreSQL port 5432"
+fi
+case "$TIMEOUT" in
+    ''|*[!0-9]*) usage_error "--timeout must be a positive integer" ;;
+esac
+if [ "$TIMEOUT" -lt 1 ]; then
+    usage_error "--timeout must be >= 1"
+fi
+case "$ARCHIVE_WAIT" in
+    ''|*[!0-9]*) usage_error "--archive-wait must be a positive integer" ;;
+esac
+if [ "$ARCHIVE_WAIT" -lt 1 ]; then
+    usage_error "--archive-wait must be >= 1"
+fi
+
+if [ -n "$TARGET_LSN" ]; then
+    lsn_re='^[0-9A-Fa-f]+/[0-9A-Fa-f]+$'
+    if [[ ! "$TARGET_LSN" =~ $lsn_re ]]; then
+        usage_error "--target-lsn must look like X/Y (hex LSN), got '$TARGET_LSN'"
+    fi
+fi
+if [ -n "$TARGET_TIME" ] && [ "$TARGET_TIME" != now ]; then
+    case "$TARGET_TIME" in
+        *$'\n'*) usage_error "--target-time must not contain newlines" ;;
+    esac
+fi
+
+if [ "$TABLE_COUNT" -eq 0 ] && [ "$VERIFY_SQL_COUNT" -eq 0 ]; then
+    usage_error "at least one --verify-sql or --table is required to validate the PITR drill"
+fi
+
+if [ -z "$VERIFY_DB" ]; then
+    VERIFY_DB=$SOURCE_DB
+fi
+
+table_in_list() {
+    local needle=$1 i=0
+    while [ "$i" -lt "$TABLE_COUNT" ]; do
+        if [ "${TABLES[$i]}" = "$needle" ]; then
+            return 0
+        fi
+        i=$((i + 1))
+    done
+    return 1
+}
+
+i=0
+while [ "$i" -lt "$EXPECT_ROWS_COUNT" ]; do
+    if ! table_in_list "${EXPECT_ROWS_TABLES[$i]}"; then
+        usage_error "--expect-rows references table '${EXPECT_ROWS_TABLES[$i]}' that is not listed with --table"
+    fi
+    i=$((i + 1))
+done
+i=0
+while [ "$i" -lt "$EXPECT_CHECKSUM_COUNT" ]; do
+    if ! table_in_list "${EXPECT_CHECKSUM_TABLES[$i]}"; then
+        usage_error "--expect-checksum references table '${EXPECT_CHECKSUM_TABLES[$i]}' that is not listed with --table"
+    fi
+    i=$((i + 1))
+done
+
+if [ -n "$PASSWORD_FILE" ]; then
+    [ -r "$PASSWORD_FILE" ] || die "password file is not readable: $PASSWORD_FILE"
+    [ -f "$PASSWORD_FILE" ] || die "password file is not a regular file: $PASSWORD_FILE"
+    IFS= read -r PGPASSWORD < "$PASSWORD_FILE" || true
+    if [ -z "${PGPASSWORD:-}" ]; then
+        die "password file first line is empty: $PASSWORD_FILE"
+    fi
+    export PGPASSWORD
+fi
+
+if [ ! -d "$WAL_ARCHIVE" ]; then
+    die "WAL archive directory does not exist: $WAL_ARCHIVE"
+fi
+if [ ! -r "$WAL_ARCHIVE" ]; then
+    die "WAL archive directory is not readable: $WAL_ARCHIVE"
+fi
+if [ -z "$(find "$WAL_ARCHIVE" -maxdepth 1 -type f -name '0000000*' -print -quit 2>/dev/null)" ]; then
+    die "no archived WAL segment files (0000000*) found in: $WAL_ARCHIVE"
+fi
+WAL_ARCHIVE_CANON=$(cd "$WAL_ARCHIVE" && pwd -P) || die "cannot resolve WAL archive directory"
+WAL_ARCHIVE=$WAL_ARCHIVE_CANON
+
+if [ -n "$BASEBACKUP_DIR" ]; then
+    if [ ! -d "$BASEBACKUP_DIR" ]; then
+        die "--basebackup directory does not exist: $BASEBACKUP_DIR"
+    fi
+    if [ ! -r "$BASEBACKUP_DIR" ]; then
+        die "--basebackup directory is not readable: $BASEBACKUP_DIR"
+    fi
+    for required in PG_VERSION backup_label backup_manifest; do
+        if [ ! -e "$BASEBACKUP_DIR/$required" ]; then
+            die "--basebackup directory is missing $required (need a plain-format pg_basebackup with manifest): $BASEBACKUP_DIR"
+        fi
+    done
+    BASEBACKUP_CANON=$(cd "$BASEBACKUP_DIR" && pwd -P) || die "cannot resolve --basebackup directory"
+    BASEBACKUP_DIR=$BASEBACKUP_CANON
+fi
+
+# --- Resolve and validate tools --------------------------------------------
+
+resolve_tool() {
+    local tool=$1
+    local path=""
+    if [ -n "$PG_BIN" ]; then
+        path="${PG_BIN%/}/$tool"
+        if [ ! -x "$path" ]; then
+            die "required tool '$tool' not found or not executable at '$path' (PG_BIN/--pg-bin). pgrust release tarballs do not ship pg_basebackup or pg_verifybackup; point PG_BIN/--pg-bin at official PostgreSQL 18 server+client binaries."
+        fi
+        printf '%s\n' "$path"
+    else
+        if ! path=$(command -v "$tool" 2>/dev/null) || [ -z "$path" ]; then
+            die "required tool '$tool' not found on PATH. Install official PostgreSQL 18 server+client binaries or set PG_BIN/--pg-bin. pgrust does not ship pg_basebackup/pg_verifybackup."
+        fi
+        printf '%s\n' "$path"
+    fi
+}
+
+check_pg_major() {
+    local label=$1
+    local tool=$2
+    local version_line major
+    if ! version_line=$("$tool" --version 2>/dev/null); then
+        die "failed to run '$tool --version' for $label"
+    fi
+    major=$(printf '%s\n' "$version_line" | sed -n 's/.*PostgreSQL[^0-9]*\([0-9][0-9]*\).*/\1/p' | head -n 1)
+    if [ -z "$major" ]; then
+        die "could not parse PostgreSQL major version for $label: $version_line"
+    fi
+    if [ "$major" != "$REQUIRED_PG_MAJOR" ]; then
+        die "$label must be PostgreSQL $REQUIRED_PG_MAJOR (found major $major: $version_line)"
+    fi
+}
+
+PG_BASEBACKUP_BIN=$(resolve_tool pg_basebackup)
+PG_VERIFYBACKUP_BIN=$(resolve_tool pg_verifybackup)
+POSTGRES_BIN=$(resolve_tool postgres)
+PSQL_BIN=$(resolve_tool psql)
+check_pg_major pg_basebackup "$PG_BASEBACKUP_BIN"
+check_pg_major pg_verifybackup "$PG_VERIFYBACKUP_BIN"
+check_pg_major postgres "$POSTGRES_BIN"
+check_pg_major psql "$PSQL_BIN"
+
+# --- Validate source connection --------------------------------------------
+
+SOURCE_CONN_ARGS=(-h "$SOURCE_HOST" -p "$SOURCE_PORT" -U "$SOURCE_USER")
+
+source_psql() {
+    "$PSQL_BIN" -X -w -v ON_ERROR_STOP=1 ${SOURCE_CONN_ARGS[@]+"${SOURCE_CONN_ARGS[@]}"} -d "$SOURCE_DB" "$@"
+}
+
+SOURCE_META=""
+if ! SOURCE_META=$(source_psql -At -F '|' \
+        -c "SELECT current_setting('server_version_num'), current_setting('wal_level'), current_setting('archive_mode'), version()" 2>/dev/null); then
+    die "cannot connect to source database '$SOURCE_DB' at $SOURCE_HOST:$SOURCE_PORT as '$SOURCE_USER' (check connection and PGPASSWORD/PGPASSFILE/--password-file). Connection test failed."
+fi
+SOURCE_VERSION_NUM=${SOURCE_META%%|*}
+SOURCE_REST=${SOURCE_META#*|}
+SOURCE_WAL_LEVEL=${SOURCE_REST%%|*}
+SOURCE_REST=${SOURCE_REST#*|}
+SOURCE_ARCHIVE_MODE=${SOURCE_REST%%|*}
+SOURCE_VERSION=${SOURCE_REST#*|}
+SOURCE_VERSION=$(printf '%s' "$SOURCE_VERSION" | tr '\n' ' ')
+
+case "$SOURCE_VERSION_NUM" in
+    18[0-9][0-9][0-9][0-9]) ;;
+    *)
+        die "source server is not PostgreSQL 18 compatible (server_version_num='$SOURCE_VERSION_NUM')"
+        ;;
+esac
+case "$SOURCE_WAL_LEVEL" in
+    replica|logical) ;;
+    *) die "source wal_level is '$SOURCE_WAL_LEVEL'; pg_basebackup/PITR requires wal_level=replica or logical" ;;
+esac
+case "$SOURCE_ARCHIVE_MODE" in
+    on|always) ;;
+    *) warn "source archive_mode is '$SOURCE_ARCHIVE_MODE'; --wal-archive must still be populated by some mechanism for PITR" ;;
+esac
+
+case "$SOURCE_VERSION" in
+    *pgrust*|*PGRUST*)
+        if [ "$SOURCE_FLAVOR" = native ]; then
+            die "source reports a pgrust server version but --source-flavor is native; use --source-flavor pgrust --experimental-pgrust to run the explicitly gated experimental cross-check, or point at a native PostgreSQL 18 source"
+        fi
+        ;;
+    *)
+        if [ "$SOURCE_FLAVOR" = pgrust ]; then
+            warn "source does not appear to be pgrust (version: $SOURCE_VERSION); continuing with --source-flavor pgrust --experimental-pgrust"
+        fi
+        ;;
+esac
+if [ "$SOURCE_FLAVOR" = pgrust ]; then
+    warn "experimental pgrust source path enabled: pgrust basebackup/PITR is not production-validated; restore target is a native PostgreSQL 18 disposable cluster"
+fi
+
+if [ "$DRY_RUN" -eq 1 ]; then
+    info "dry-run: validation OK"
+    info "dry-run: source=$SOURCE_FLAVOR $SOURCE_HOST:$SOURCE_PORT/$SOURCE_DB user=$SOURCE_USER wal_level=$SOURCE_WAL_LEVEL archive_mode=$SOURCE_ARCHIVE_MODE"
+    if [ -n "$BASEBACKUP_DIR" ]; then
+        info "dry-run: would reuse and pg_verifybackup existing basebackup: $BASEBACKUP_DIR"
+    else
+        info "dry-run: would run pg_basebackup -X stream into a disposable data dir"
+    fi
+    info "dry-run: wal_archive=$WAL_ARCHIVE"
+    if [ -n "$TARGET_TIME" ]; then
+        info "dry-run: target_time=$TARGET_TIME"
+    else
+        info "dry-run: target_lsn=$TARGET_LSN"
+    fi
+    if [ "$AFTER_BACKUP_SQL_COUNT" -gt 0 ]; then
+        info "dry-run: would run $AFTER_BACKUP_SQL_COUNT --after-backup-sql statement(s) on source (not run in dry-run)"
+    fi
+    if [ "$SWITCH_WAL" -eq 1 ]; then
+        info "dry-run: would call pg_switch_wal() and wait up to ${ARCHIVE_WAIT}s for archiving"
+    fi
+    info "dry-run: would start disposable PostgreSQL 18 on port $PORT, recover, verify in database '$VERIFY_DB', then clean up"
+    exit 0
+fi
+
+# --- Cleanup ----------------------------------------------------------------
+
+# shellcheck disable=SC2329
+stop_local_server() {
+    local i=0
+    if [ -n "${SERVER_PID:-}" ] && kill -0 "$SERVER_PID" 2>/dev/null; then
+        kill -INT "$SERVER_PID" 2>/dev/null || true
+        while kill -0 "$SERVER_PID" 2>/dev/null && [ "$i" -lt 50 ]; do
+            sleep 0.2
+            i=$((i + 1))
+        done
+        if kill -0 "$SERVER_PID" 2>/dev/null; then
+            kill -TERM "$SERVER_PID" 2>/dev/null || true
+            sleep 1
+        fi
+        if kill -0 "$SERVER_PID" 2>/dev/null; then
+            kill -KILL "$SERVER_PID" 2>/dev/null || true
+        fi
+        wait "$SERVER_PID" 2>/dev/null || true
+    fi
+    SERVER_PID=""
+}
+
+# shellcheck disable=SC2329
+cleanup() {
+    local status=$?
+    trap - EXIT INT TERM
+    set +e
+    stop_local_server
+    if [ -n "${RUN_DIR:-}" ]; then
+        if [ "$KEEP" -eq 1 ]; then
+            info "keeping disposable PITR run directory/logs: $RUN_DIR"
+        else
+            rm -rf -- "$RUN_DIR"
+        fi
+    fi
+    exit "$status"
+}
+
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+# --- Prepare disposable work dir and base backup ---------------------------
+
+RUN_DIR=$(mktemp -d "${TMPDIR:-/tmp}/pgrust-pitr-drill.XXXXXX") || die "cannot create temporary directory"
+DATA_DIR="$RUN_DIR/data"
+SOCKET_DIR="$RUN_DIR/socket"
+SERVER_LOG="$RUN_DIR/postgres.log"
+mkdir -p -- "$SOCKET_DIR" || die "cannot create socket directory"
+
+if [ -n "$BASEBACKUP_DIR" ]; then
+    info "copying existing base backup into disposable work dir"
+    mkdir -p -- "$DATA_DIR" || die "cannot create data directory"
+    if ! cp -a "$BASEBACKUP_DIR/." "$DATA_DIR/"; then
+        die "failed to copy base backup from $BASEBACKUP_DIR"
+    fi
+else
+    BASEBACKUP_START=$(date +%s)
+    info "running pg_basebackup from $SOURCE_HOST:$SOURCE_PORT (streaming WAL)"
+    if ! "$PG_BASEBACKUP_BIN" -h "$SOURCE_HOST" -p "$SOURCE_PORT" -U "$SOURCE_USER" \
+            -w -D "$DATA_DIR" -X stream -c fast; then
+        die "pg_basebackup failed"
+    fi
+    BASEBACKUP_END=$(date +%s)
+    info "pg_basebackup complete in $((BASEBACKUP_END - BASEBACKUP_START))s"
+fi
+chmod 700 "$DATA_DIR" || true
+
+info "verifying base backup with pg_verifybackup"
+if ! "$PG_VERIFYBACKUP_BIN" "$DATA_DIR" >"$RUN_DIR/verifybackup.log" 2>&1; then
+    tail -n 60 "$RUN_DIR/verifybackup.log" >&2 || true
+    die "pg_verifybackup failed"
+fi
+info "pg_verifybackup OK"
+
+# --- Post-backup source workload / WAL switch ------------------------------
+
+i=0
+while [ "$i" -lt "$AFTER_BACKUP_SQL_COUNT" ]; do
+    sql=${AFTER_BACKUP_SQLS[$i]}
+    if ! source_psql -At -c "$sql" >/dev/null; then
+        die "--after-backup-sql #$((i + 1)) failed on source"
+    fi
+    info "executed --after-backup-sql #$((i + 1)) on source"
+    i=$((i + 1))
+done
+
+if [ "$TARGET_TIME" = now ]; then
+    if ! TARGET_TIME=$(source_psql -At -c "SELECT to_char(clock_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS.US') || '+00'"); then
+        die "failed to capture source clock for --target-time now"
+    fi
+    TARGET_TIME=$(printf '%s' "$TARGET_TIME" | tr -d '\r\n')
+    info "captured --target-time now as $TARGET_TIME (source clock)"
+    if ! source_psql -At -c "BEGIN; SELECT txid_current(); COMMIT;" >/dev/null; then
+        die "failed to write post-target marker transaction on source for --target-time now"
+    fi
+    info "wrote post-target marker transaction on source so recovery can stop at captured time"
+fi
+
+if [ "$SWITCH_WAL" -eq 1 ]; then
+    if ! OLD_WAL=$(source_psql -At -c "SELECT pg_walfile_name(pg_current_wal_lsn())"); then
+        die "failed to determine current WAL segment on source"
+    fi
+    OLD_WAL=$(printf '%s' "$OLD_WAL" | tr -d '[:space:]')
+    if [ -z "$OLD_WAL" ]; then
+        die "source returned empty WAL segment name"
+    fi
+    if ! source_psql -At -c "SELECT pg_switch_wal()" >/dev/null; then
+        die "pg_switch_wal() failed on source"
+    fi
+    j=0
+    while [ "$j" -lt "$ARCHIVE_WAIT" ]; do
+        if [ -f "$WAL_ARCHIVE/$OLD_WAL" ]; then
+            info "archived WAL segment $OLD_WAL is present in $WAL_ARCHIVE"
+            break
+        fi
+        sleep 1
+        j=$((j + 1))
+    done
+    if [ "$j" -ge "$ARCHIVE_WAIT" ]; then
+        die "timed out after ${ARCHIVE_WAIT}s waiting for $OLD_WAL in $WAL_ARCHIVE (check source archive_command/archive_mode)"
+    fi
+fi
+
+# --- Write recovery configuration ------------------------------------------
+
+shell_squote() {
+    printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"
+}
+
+escape_conf_squote() {
+    printf '%s' "$1" | sed "s/'/''/g"
+}
+
+RESTORE_CMD_SCRIPT="$RUN_DIR/restore_wal.sh"
+ARCHIVE_SH_QUOTED=$(shell_squote "$WAL_ARCHIVE")
+{
+    printf '#!/bin/sh\n'
+    cat <<EOF
+src=${ARCHIVE_SH_QUOTED}/"\$1"
+[ -f "\$src" ] || exit 1
+exec cp -- "\$src" "\$2"
+EOF
+} > "$RESTORE_CMD_SCRIPT"
+chmod 700 "$RESTORE_CMD_SCRIPT"
+
+RESTORE_CMD_SHELL="$(shell_squote "$RESTORE_CMD_SCRIPT") %f %p"
+RESTORE_CMD_CONF=$(escape_conf_squote "$RESTORE_CMD_SHELL")
+SOCKET_CONF=$(escape_conf_squote "$SOCKET_DIR")
+
+rm -f -- "$DATA_DIR/standby.signal" "$DATA_DIR/postmaster.pid"
+: > "$DATA_DIR/recovery.signal"
+
+{
+    printf '\n# --- pitr_drill.sh recovery settings (disposable copy) ---\n'
+    printf 'port = %s\n' "$PORT"
+    printf "listen_addresses = ''\n"
+    printf "unix_socket_directories = '%s'\n" "$SOCKET_CONF"
+    printf "restore_command = '%s'\n" "$RESTORE_CMD_CONF"
+    if [ -n "$TARGET_LSN" ]; then
+        printf "recovery_target_lsn = '%s'\n" "$TARGET_LSN"
+    else
+        printf "recovery_target_time = '%s'\n" "$(escape_conf_squote "$TARGET_TIME")"
+    fi
+    printf "recovery_target_action = 'promote'\n"
+    printf 'recovery_target_inclusive = on\n'
+    printf 'archive_mode = off\n'
+} >> "$DATA_DIR/postgresql.conf"
+
+# --- Start recovery and wait for promotion ---------------------------------
+
+psql_recovered() {
+    "$PSQL_BIN" -X -w -v ON_ERROR_STOP=1 -h "$SOCKET_DIR" -p "$PORT" \
+        -U postgres -d "$VERIFY_DB" "$@"
+}
+
+wait_recovery_complete() {
+    local i=0 out
+    while [ "$i" -lt "$TIMEOUT" ]; do
+        if ! kill -0 "$SERVER_PID" 2>/dev/null; then
+            wait "$SERVER_PID" 2>/dev/null || true
+            SERVER_PID=""
+            return 1
+        fi
+        if out=$("$PSQL_BIN" -X -w -h "$SOCKET_DIR" -p "$PORT" \
+                -U postgres -d postgres -At -c "SELECT pg_is_in_recovery()" 2>/dev/null); then
+            out=$(printf '%s' "$out" | tr -d '[:space:]')
+            if [ "$out" = "f" ]; then
+                return 0
+            fi
+            if [ "$out" = "t" ]; then
+                sleep 1
+                i=$((i + 1))
+                continue
+            fi
+            return 1
+        fi
+        sleep 1
+        i=$((i + 1))
+    done
+    return 1
+}
+
+RECOVERY_START=$(date +%s)
+info "starting disposable PostgreSQL 18 recovery on port $PORT (unix socket only)"
+"$POSTGRES_BIN" -D "$DATA_DIR" >"$SERVER_LOG" 2>&1 &
+SERVER_PID=$!
+
+if ! wait_recovery_complete; then
+    tail -n 100 "$SERVER_LOG" >&2 || true
+    die "disposable recovery failed or did not reach target within ${TIMEOUT}s (see PostgreSQL log above)"
+fi
+RECOVERY_END=$(date +%s)
+RECOVERY_SECONDS=$((RECOVERY_END - RECOVERY_START))
+info "recovery promoted after ${RECOVERY_SECONDS}s (pg_is_in_recovery=false)"
+
+if ! RECOVERED_VERSION=$(psql_recovered -At -c "SELECT version()" 2>/dev/null); then
+    die "recovered server is not accepting connections to verify database '$VERIFY_DB'"
+fi
+RECOVERED_VERSION=$(printf '%s' "$RECOVERED_VERSION" | tr '\n' ' ')
+
+# --- Verification -----------------------------------------------------------
+
+find_expect_rows() {
+    local table=$1 i=0
+    while [ "$i" -lt "$EXPECT_ROWS_COUNT" ]; do
+        if [ "${EXPECT_ROWS_TABLES[$i]}" = "$table" ]; then
+            printf '%s\n' "${EXPECT_ROWS_COUNTS[$i]}"
+            return 0
+        fi
+        i=$((i + 1))
+    done
+    return 1
+}
+
+find_expect_checksum() {
+    local table=$1 i=0
+    while [ "$i" -lt "$EXPECT_CHECKSUM_COUNT" ]; do
+        if [ "${EXPECT_CHECKSUM_TABLES[$i]}" = "$table" ]; then
+            printf '%s\n' "${EXPECT_CHECKSUMS[$i]}"
+            return 0
+        fi
+        i=$((i + 1))
+    done
+    return 1
+}
+
+i=0
+while [ "$i" -lt "$TABLE_COUNT" ]; do
+    table=${TABLES[$i]}
+    qt=$(quote_table_sql "$table")
+    count_sql="SELECT count(*) FROM $qt"
+    if ! count_out=$(psql_recovered -At -c "$count_sql"); then
+        die "table verification failed: cannot query table '$table'"
+    fi
+    count_out=$(printf '%s' "$count_out" | tr -d '[:space:]')
+    case "$count_out" in
+        ''|*[!0-9]*) die "unexpected row count output for table '$table': '$count_out'" ;;
+    esac
+    if expected_rows=$(find_expect_rows "$table"); then
+        if [ "$count_out" != "$expected_rows" ]; then
+            die "row count mismatch for table '$table': expected $expected_rows, recovered $count_out"
+        fi
+        info "table $table: rows=$count_out (expected OK)"
+    else
+        info "table $table: rows=$count_out (no --expect-rows assertion)"
+    fi
+    if expected_checksum=$(find_expect_checksum "$table"); then
+        checksum_sql="SELECT md5(coalesce(string_agg(md5(t::text), '' ORDER BY md5(t::text)), '')) FROM $qt AS t"
+        if ! checksum_out=$(psql_recovered -At -c "$checksum_sql"); then
+            die "checksum verification failed: cannot query table '$table'"
+        fi
+        checksum_out=$(printf '%s' "$checksum_out" | tr -d '[:space:]' | tr 'A-F' 'a-f')
+        expected_checksum=$(printf '%s' "$expected_checksum" | tr 'A-F' 'a-f')
+        if [ "$checksum_out" != "$expected_checksum" ]; then
+            die "checksum mismatch for table '$table': expected $expected_checksum, recovered $checksum_out"
+        fi
+        info "table $table: checksum=$checksum_out (expected OK)"
+    fi
+    i=$((i + 1))
+done
+
+i=0
+while [ "$i" -lt "$VERIFY_SQL_COUNT" ]; do
+    sql=${VERIFY_SQLS[$i]}
+    if ! sql_out=$(psql_recovered -At -c "$sql"); then
+        die "--verify-sql #$((i + 1)) failed to execute"
+    fi
+    sql_trim=$(printf '%s' "$sql_out" | tr -d '[:space:]' | tr '[:upper:]' '[:lower:]')
+    case "$sql_trim" in
+        t|true|1|ok|yes|y)
+            info "--verify-sql #$((i + 1)): OK"
+            ;;
+        *)
+            die "--verify-sql #$((i + 1)) returned non-truthy value: '$sql_out' (expected t/true/1/ok/yes)"
+            ;;
+    esac
+    i=$((i + 1))
+done
+
+DRILL_END=$(date +%s)
+DRILL_SECONDS=$((DRILL_END - RECOVERY_START))
+if [ -n "$TARGET_LSN" ]; then
+    TARGET_DESC="lsn:$TARGET_LSN"
+else
+    TARGET_DESC="time:$TARGET_TIME"
+fi
+info "recovered_server=$RECOVERED_VERSION"
+info "PITR_DRILL_OK source_flavor=$SOURCE_FLAVOR source=$SOURCE_HOST:$SOURCE_PORT/$SOURCE_DB basebackup=$(if [ -n "$BASEBACKUP_DIR" ]; then printf existing; else printf fresh; fi) target=$TARGET_DESC verify_db=$VERIFY_DB tables=$TABLE_COUNT verify_sql=$VERIFY_SQL_COUNT recovery_seconds=$RECOVERY_SECONDS total_seconds=$DRILL_SECONDS"
+
+exit 0

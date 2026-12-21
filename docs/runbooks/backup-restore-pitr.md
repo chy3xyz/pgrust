@@ -1,0 +1,953 @@
+# Backup, Restore, and PITR Runbook
+
+Status: operational runbook for pgrust v0.4-beta and PostgreSQL 18. This runbook
+covers the scripts in `scripts/ops/` and the supported backup, restore-drill, and
+point-in-time recovery (PITR) procedures.
+
+**Production posture:** pgrust v0.4-beta is not recommended as a production
+primary. For the current analytical-replica wedge, the native PostgreSQL 18
+cluster is the source of truth and pgrust is a read-only replica/query engine.
+Keep native PostgreSQL 18 backups and PITR procedures in place; do not treat a
+pgrust cluster as the only copy of data you cannot afford to lose.
+
+## 1. Safety rules
+
+These rules apply to every procedure in this runbook:
+
+- **Never restore over a live or non-empty data directory.** Restore into a new
+  disposable or staging directory, verify it, and only then cut over. The
+  scripts in this runbook enforce disposable-target rules and refuse unsafe
+  targets; production restore steps must preserve the same discipline.
+- **Do not put passwords in argv, shell history, logs, or metadata.** Prefer
+  `PGPASSFILE` with mode `0600`, a systemd credential, or the scripts'
+  `--password-file` option. The scripts never print the password, and
+  `backup_logical.sh` sets `umask 077` for dump files.
+- **Backups contain sensitive data.** Encrypt dumps and globals before they
+  leave the host or staging area. Store keys separately from backups.
+- **A backup is not evidence until it has been restored and verified.** Run
+  restore drills at least weekly and record the result and measured RTO.
+- **Use official PostgreSQL 18 tools for backup, restore, and PITR.** pgrust
+  release tarballs do not ship `pg_dump`, `pg_restore`, `pg_basebackup`,
+  `pg_verifybackup`, `pg_upgrade`, `pg_ctl`, or `pg_checksums`. Point
+  `PG_BIN` / `--pg-bin` at an official PostgreSQL 18 installation (or use a
+  container image that actually contains the official client tools). The
+  scripts fail clearly when a required binary is missing and enforce major
+  version 18.
+- **Keep WAL archives separate from the primary's data disk.** A WAL archive on
+  the same failed volume is not a recovery archive. Replicate the archive
+  offsite and monitor archive failures.
+- **No destructive defaults.** Pruning is opt-in (`--keep` / `--prune`), and
+  restore/PITR targets are disposable by default. Read the `--help` output and
+  use `--dry-run` / `--check` before scheduling any new invocation.
+
+## 2. Supported tool matrix
+
+The repository has three different delivery shapes. Do not assume a tool exists
+just because it exists in another shape.
+
+| Tool / capability | pgrust release tarball | Repo `Dockerfile` fork image | Official PostgreSQL 18 install |
+|---|---|---|---|
+| Server | pgrust `bin/postgres` | pgrust `postgres` (`/usr/local/bin`) | `postgres` |
+| Cluster initialization | pgrust `bin/initdb` (data checksums on by default) | pgrust `initdb` (`/usr/local/bin`) | `initdb` |
+| `psql` | pgrust `bin/psql` | Official PG18 `psql` retained | `psql` |
+| `pg_dump`, `pg_restore` | Not documented/shipped | Official PG18 client tools retained | Included |
+| `pg_basebackup`, `pg_verifybackup` | Not documented/shipped | Official PG18 client tools retained | Included |
+| `pg_isready` and other PG18 client tools | Not documented/shipped | Official PG18 client tools retained | Included |
+| `pg_upgrade`, `pg_ctl`, `pg_checksums`, `pg_rewind`, `pg_resetwal`, `pg_controldata`, `pg_archivecleanup`, `pg_waldump`, `pg_walsummary`, `pg_createsubscriber`, `pg_test_fsync`, `pg_test_timing` | Not documented/shipped | Stock server-side binaries removed; pgrust server binaries used instead | Included |
+| Share files | `share/` tree beside `bin/` | pgrust share tree staged under `/usr/local/bin/share` (`PGRUST_PGSHAREDIR`) | Included |
+
+Details and caveats:
+
+- The release README documents that each pgrust tarball carries pgrust's own
+  `bin/postgres`, `bin/initdb`, and `bin/psql`, plus the share files they read.
+  It does not document native backup, restore, upgrade, control, or checksum
+  tools.
+- The source tree also has maintenance/utility crates under `crates/bin/`
+  (`pg_combinebackup`, `pg_walsummary`, `waldesc`, `pagemask`, `fuzzgen`,
+  `xtask`). They are not a substitute for the official PG18 backup/restore/PITR
+  tools and should not be assumed present in a release tarball; check the
+  release `MANIFEST.txt`/tarball before relying on any of them.
+- The repository `Dockerfile` builds on the official PostgreSQL 18 image,
+  removes the stock server-side binaries, and installs pgrust's `postgres` and
+  `initdb`. It intentionally retains the official PostgreSQL 18 client tools
+  (`psql`, `pg_dump`, `pg_restore`, `pg_isready`, `pg_basebackup`,
+  `pg_verifybackup`, and others) for operator access and backup/restore drills.
+  The README's description of the prebuilt Docker Hub image says its only C
+  PostgreSQL component is `psql`, so verify the actual image you deploy before
+  assuming `pg_dump`/`pg_restore`/`pg_basebackup` are present, for example:
+  `docker run --rm --entrypoint sh IMAGE -c 'command -v psql pg_dump pg_restore pg_basebackup pg_verifybackup'`.
+- The published pgrust `initdb` enables data page checksums by default
+  (`-k`/`--data-checksums` is the default; `--no-data-checksums` disables).
+  pgrust does not ship `pg_checksums`.
+
+### Tools required by each script
+
+| Script | Required binaries | Where they must come from |
+|---|---|---|
+| `scripts/ops/backup_logical.sh` | `pg_dump`, `psql` | Official PostgreSQL 18 client tools via `PG_BIN`/`--pg-bin` or `PATH`; major 18 is enforced |
+| `scripts/ops/restore_drill.sh` (`--mode local`) | `initdb`, `postgres`, `pg_restore`, `psql` | Official PostgreSQL 18 server+client tools via `PG_BIN`/`--pg-bin` or `PATH`; major 18 is enforced |
+| `scripts/ops/restore_drill.sh` (`--mode docker`) | Docker CLI and a locally present `postgres:18` image | The image must be pre-pulled/preloaded; the script never pulls images |
+| `scripts/ops/pitr_drill.sh` | `pg_basebackup`, `pg_verifybackup`, `postgres`, `psql` | Official PostgreSQL 18 tools via `PG_BIN`/`--pg-bin` or `PATH`; major 18 is enforced |
+
+Common prerequisites: bash (the scripts are compatible with bash 3.2+), standard
+POSIX utilities (`find`, `awk`, `sed`, `mktemp`, `date`, `cp`, `rm`), and either
+`sha256sum` or `shasum` for SHA-256 verification.
+
+### Script behavior and exit codes
+
+| Script | Purpose | Dry-run/check | Exit codes |
+|---|---|---|---|
+| `backup_logical.sh` | Consistent custom-format logical dump of one database, plus `.sha256` and `.meta`, optional compression and retention pruning | `--dry-run` / `--check`: validates arguments, tools, connection, server version, and output directory; no dump or prune | `0` success, `1` runtime/validation error, `2` usage error |
+| `restore_drill.sh` | Restore a custom-format dump into a brand-new disposable PostgreSQL 18 cluster (local or Docker), verify integrity/counts/checksums/SQL, then clean up | `--dry-run` / `--check`: validates arguments, tools, dump/checksum, and target safety; no server start | `0` success, `1` runtime/validation error, `2` usage error |
+| `pitr_drill.sh` | Native PostgreSQL 18 reference PITR drill: base backup plus archived WAL recovered to a target time or LSN in a disposable cluster, verify, then clean up | `--dry-run` / `--check`: validates arguments, tools, source connection, WAL archive, basebackup directory, and target settings; no base backup, source SQL, recovery, or temp dirs | `0` success, `1` runtime/validation error, `2` usage error, `3` pgrust path gated |
+
+Run `scripts/ops/<script>.sh --help` for the complete option list.
+
+## 3. Daily logical backup
+
+### 3.1 What is covered
+
+`backup_logical.sh` runs official PostgreSQL 18 `pg_dump -Fc` (custom format) for
+one database. It writes:
+
+- `<safe_db>_<YYYYMMDDTHHMMSSZ>[_n].dump` — the custom-format dump, mode `0600`
+  under the script's `umask 077`;
+- `<dump>.sha256` — standard `<64-hex>  <basename>` checksum;
+- `<dump>.meta` — key/value metadata (backup file/path, UTC timestamps, duration,
+  database, host/port/user, server version, `pg_dump` version/path, compression,
+  byte count, SHA-256). It never contains a password.
+
+The dump is written to a temporary partial file in the output directory, its
+SHA-256 is computed and self-checked, and only then is it moved into place. A
+failed dump does not publish a partial `.dump` file. The script validates the
+connection with `psql` and checks that the server reports PostgreSQL 18
+compatibility and that `pg_dump` is major version 18 before dumping.
+
+**Not included:** cluster roles/globals, tablespace definitions, or WAL. Dump
+globals separately with official PostgreSQL 18 `pg_dumpall --globals-only` (see
+below). Logical dumps support a recovery point at the dump snapshot; for
+point-in-time recovery also configure WAL archiving and base backups (Section 5).
+
+### 3.2 Credentials and connection
+
+Use a dedicated backup role with read access to the databases it dumps (and
+`REPLICATION` only if you separately use `pg_basebackup`). Connection settings
+come from options or standard libpq environment variables: `PGHOST`, `PGPORT`,
+`PGUSER`, `PGPASSWORD`, `PGPASSFILE`, and `PGDATABASE` (or `--db`).
+
+Prefer `PGPASSFILE` (mode `0600`) or `--password-file` (first line read into
+`PGPASSWORD` for child processes only) over `PGPASSWORD` in a shell. Do not use
+`set -x` in cron/systemd wrappers around these commands, and do not pass
+passwords on the command line.
+
+### 3.3 Procedure
+
+Set `PG_BIN` to the official PostgreSQL 18 binary directory (examples:
+`/usr/lib/postgresql/18/bin` on Debian/Ubuntu, `/opt/homebrew/opt/postgresql@18/bin`
+on macOS Homebrew, or the path inside a container image that retains the PG18
+client tools). Adjust paths for your environment.
+
+```bash
+export PG_BIN=/usr/lib/postgresql/18/bin
+export PGHOST=db-primary.example.internal
+export PGPORT=5432
+export PGUSER=pgrust_backup
+export PGPASSFILE=/etc/pgrust-backup/pgpass        # mode 0600, owned by backup user
+export BACKUP_DIR=/var/backups/pgrust/logical
+
+# Validate first (connects and checks tools/server/output dir; does not dump or prune)
+scripts/ops/backup_logical.sh \
+  --pg-bin "$PG_BIN" \
+  --db appdb \
+  --output-dir "$BACKUP_DIR" \
+  --dry-run
+
+# Daily backup, custom-format, compressed, keeping 14 local copies for this database
+scripts/ops/backup_logical.sh \
+  --pg-bin "$PG_BIN" \
+  --db appdb \
+  --output-dir "$BACKUP_DIR" \
+  --compress gzip:6 \
+  --keep 14
+```
+
+Equivalent environment-driven form (useful in a scheduler):
+
+```bash
+PGDATABASE=appdb BACKUP_DIR=/var/backups/pgrust/logical BACKUP_COMPRESS=zstd:3 \
+BACKUP_KEEP=14 scripts/ops/backup_logical.sh --pg-bin "$PG_BIN"
+```
+
+Notes on options and retention:
+
+- `--db` (or `PGDATABASE`) and `--output-dir` (or `BACKUP_DIR`) are required.
+- `--compress SPEC` is passed to `pg_dump --compress` (for example `gzip:6`,
+  `zstd:3`, `lz4:1`, or a level `0`–`9`), subject to support in the `pg_dump`
+  build. Omit it for the default.
+- `--keep N` (or `BACKUP_KEEP=N`) keeps the `N` newest timestamped backups for
+  that database prefix in the output directory and prunes older ones **after a
+  successful backup**. Supplying `--keep` enables pruning.
+- `--prune` enables pruning explicitly and requires `--keep N` (or
+  `BACKUP_KEEP`). There is no prune-only mode.
+- Pruning only considers files directly inside the resolved output directory
+  whose names match this database's timestamped dump pattern
+  (`<safe_db>_YYYYMMDDTHHMMSSZ.dump` or with a `_N` collision suffix), plus
+  their `.sha256`/`.meta` sidecars. It refuses candidates outside the resolved
+  output directory and does not touch unrelated files or subdirectories.
+- Run one invocation per database. For example, a scheduler loop over database
+  names should call the script once per database with its own output directory
+  or retention policy; do not concatenate multiple databases into one dump.
+
+Verify the published files before copying them offsite:
+
+```bash
+# From the backup directory; the .sha256 file names the dump basename
+(cd "$BACKUP_DIR" && sha256sum -c appdb_20261222T020000Z.dump.sha256)
+# macOS without coreutils:
+# (cd "$BACKUP_DIR" && shasum -a 256 -c appdb_20261222T020000Z.dump.sha256)
+
+cat "$BACKUP_DIR"/appdb_20261222T020000Z.dump.meta
+```
+
+Dump cluster globals (roles and role configuration) separately with the
+official PostgreSQL 18 `pg_dumpall`; it is not part of `backup_logical.sh`:
+
+```bash
+umask 077
+"$PG_BIN/pg_dumpall" -w -h "$PGHOST" -p "$PGPORT" -U "$PGUSER" \
+  --globals-only \
+  -f "$BACKUP_DIR/globals_$(date -u +%Y%m%dT%H%M%SZ).sql"
+```
+
+Globals can contain role password hashes and role settings. Protect and encrypt
+them like dumps, and include them in the same offsite retention policy.
+
+### 3.4 Offsite, encryption, and retention policy
+
+The scripts do **not** encrypt or upload files. Operators must add encryption,
+offsite replication, and immutability. A recommended baseline policy (adjust to
+business/regulatory requirements and record the approved values):
+
+- **3-2-1 copies:** keep at least three copies (production data plus at least
+  two backups), on two media/locations, with at least one offsite and
+  preferably versioned/immutable (object lock or append-only storage).
+- **Local retention:** keep enough recent local backups for fast restores;
+  example: 14 daily logical backups per database (`--keep 14`). Local backups
+  are a cache, not the disaster-recovery copy.
+- **Offsite retention:** example grandfather-father-son policy: daily copies for
+  14 days, weekly copies for 8 weeks, monthly copies for 12 months. Retain at
+  least one verified restore point for every required recovery window.
+- **PITR retention:** retain every WAL segment needed by the oldest base backup
+  you keep, plus the agreed PITR window. Never prune WAL that covers a retained
+  base backup; keep an offsite copy of the WAL archive.
+- **Encryption:** encrypt dumps and globals before offsite transfer (for example
+  `age` or `gpg`). Keep decryption keys in a secret manager/KMS or an
+  offline-protected identity file, separate from backup storage. Test decryption
+  during restore drills. Do not pass passphrases in argv or log them.
+
+Example encryption and upload staging with `age` (replace recipients/paths;
+never print the identity or passphrase):
+
+```bash
+umask 077
+DUMP=/var/backups/pgrust/logical/appdb_20261222T020000Z.dump
+AGE_RECIPIENT=age1examplepublickeyreplace
+STAGE=/var/backups/pgrust/offsite-staging
+
+age -r "$AGE_RECIPIENT" -o "$STAGE/$(basename "$DUMP").age" "$DUMP"
+sha256sum "$STAGE/$(basename "$DUMP").age" > "$STAGE/$(basename "$DUMP").age.sha256"
+cp "$DUMP.sha256" "$DUMP.meta" "$STAGE/"
+# Upload the .age, .age.sha256, .sha256, and .meta files with your object-store
+# client (versioning/object lock enabled), then verify remote checksums.
+```
+
+Decrypt into a scratch directory and verify the original dump checksum before
+restoring:
+
+```bash
+age -d -i "$AGE_IDENTITY" -o "$SCRATCH/appdb.dump" "$STAGE/appdb_20261222T020000Z.dump.age"
+# The .sha256 file contains the basename; verify in the directory containing the dump
+(cd "$SCRATCH" && sha256sum -c appdb_20261222T020000Z.dump.sha256)
+```
+
+For `gpg`, use `gpg --batch --encrypt --recipient ... --output ...` and decrypt
+with `gpg --batch --decrypt --output ...`; use key files/agents rather than
+putting passphrases on the command line. If using a tool other than `age`/`gpg`,
+preserve authenticated encryption, key separation, and checksum verification of
+both the encrypted object and the decrypted dump.
+
+Because `backup_logical.sh` prunes at the end of the same successful backup run,
+ensure offsite replication runs frequently enough that the local `--keep`
+window exceeds the worst-case replication/upload delay, or keep a larger local
+window and let a separate archival process apply the longer retention. Never
+let local pruning delete the only copy of a backup; confirm offsite checksum
+verification and retention before relying on pruning.
+
+### 3.5 Failure handling
+
+- A nonzero exit means no new dump was published; temporary partial files are
+  removed by the cleanup trap. Fix the connection, tool, permission, or disk
+  error and rerun.
+- Pruning runs only after a successful backup, so a failed backup does not
+  remove older good backups.
+- Alert on backup failure, missing backup for the expected interval, checksum
+  mismatch, and low disk space. Investigate before the next retention window.
+
+## 4. Weekly restore drill
+
+### 4.1 Purpose and schedule
+
+Run `restore_drill.sh` at least weekly against a recent production backup, and
+after any change to backup configuration, PostgreSQL/pgrust version, or restore
+tooling. The drill must verify data, not just `pg_restore`'s exit code, and must
+record measured RTO. Prefer restoring a copy pulled from offsite storage on a
+regular cadence to prove the offsite copy and decryption path work.
+
+### 4.2 Prepare expectations
+
+Before the drill, choose a small/bounded set of tables and assertions from the
+source or an approved reference snapshot:
+
+- expected row counts (`--expect-rows TABLE=N`);
+- deterministic table checksums (`--expect-checksum TABLE=MD5`), computed with
+  the same query the script uses:
+  ```sql
+  SELECT md5(coalesce(string_agg(md5(t::text), '' ORDER BY md5(t::text)), ''))
+  FROM public.my_table AS t;
+  ```
+  This sorts `md5(t::text)` over the entire table. It is intended for small or
+  bounded verification tables; for large tables use a bounded `--verify-sql`
+  assertion instead.
+- SQL assertions (`--verify-sql SQL`) that return a single truthy scalar:
+  `t`, `true`, `1`, `ok`, `yes`, or `y` (case-insensitive, surrounding
+  whitespace ignored). A nonzero `psql` exit or any other value fails the drill.
+  Example: `--verify-sql "SELECT count(*) = 42 FROM public.my_table"`.
+
+`--expect-rows` and `--expect-checksum` must reference a table listed with
+`--table`. Every `--table` is checked for existence and row count; add
+`--expect-rows` / `--expect-checksum` to assert exact values.
+
+### 4.3 Local drill (default)
+
+Local mode uses official PostgreSQL 18 `initdb`, `postgres`, `pg_restore`, and
+`psql` to create a brand-new disposable cluster in a `mktemp` directory. It uses
+UTF-8 encoding, data page checksums (`initdb --data-checksums`), trust
+authentication only on a private Unix socket directory, `listen_addresses=''`
+(no TCP exposure), and a non-default port (default `55432`; port `5432` is
+refused). It restores with `pg_restore --exit-on-error --no-owner
+--no-privileges --no-tablespaces`, then runs the requested checks. On exit it
+stops its server and removes its own run/data directory unless `--keep` is
+given.
+
+```bash
+export PG_BIN=/usr/lib/postgresql/18/bin
+
+# Validate tools, dump readability, checksum, and target safety without starting a server
+scripts/ops/restore_drill.sh \
+  --pg-bin "$PG_BIN" \
+  --dump /var/backups/pgrust/logical/appdb_20261222T020000Z.dump \
+  --require-checksum \
+  --table public.my_table \
+  --expect-rows public.my_table=42 \
+  --expect-checksum public.my_table=0123456789abcdef0123456789abcdef \
+  --verify-sql "SELECT count(*) = 42 FROM public.my_table" \
+  --dry-run
+
+# Actual weekly drill
+scripts/ops/restore_drill.sh \
+  --pg-bin "$PG_BIN" \
+  --dump /var/backups/pgrust/logical/appdb_20261222T020000Z.dump \
+  --require-checksum \
+  --table public.my_table \
+  --expect-rows public.my_table=42 \
+  --expect-checksum public.my_table=0123456789abcdef0123456789abcdef \
+  --verify-sql "SELECT count(*) = 42 FROM public.my_table"
+```
+
+Details and safety behavior:
+
+- `--dump FILE` must be a non-empty readable custom-format archive. The script
+  validates it with `pg_restore --list` in local mode.
+- Dump integrity: by default the script verifies `<dump>.sha256` if present.
+  `--checksum-file FILE` selects an explicit SHA-256 file; `--require-checksum`
+  fails if no checksum file is found. The checksum file must start with a
+  64-hex-character SHA-256. Use `--require-checksum` in scheduled drills.
+- `--target-db NAME` (default `restore_drill`) is created in the disposable
+  cluster. `--timeout SECONDS` bounds startup/readiness (default 60).
+- `--data-dir DIR` is local-mode only. It must not exist or must be an empty
+  directory. The script refuses `/`, `$HOME`, `PGDATA`, non-directories, and
+  non-empty directories. It marks the directory it initialized and removes it
+  on cleanup unless `--keep`; if the directory already existed empty and was
+  used, it is still owned/removed by cleanup unless `--keep`.
+- `--keep` leaves the disposable local data directory and run directory/logs in
+  place after shutdown for inspection. Use it when investigating a failed drill,
+  because without `--keep` cleanup removes the run directory and logs.
+- Verification failures (row count mismatch, checksum mismatch, failed SQL
+  assertion, restore error) exit nonzero. The script does not print passwords or
+  dump contents.
+
+### 4.4 Docker drill
+
+`--mode docker` starts a disposable container from a **locally present**
+`postgres:18` image (or `--docker-image IMAGE`), with `--network none` and no
+published ports, trust auth inside the disposable container, and restores via
+`docker exec pg_restore` / `psql`. It copies the dump into the container,
+verifies it the same way, and removes the container on exit unless `--keep` is
+given. The script never pulls images; pre-pull or preload the image yourself
+(`docker pull postgres:18`) and verify it contains the official PG18 client
+tools if you rely on this mode.
+
+```bash
+scripts/ops/restore_drill.sh \
+  --mode docker \
+  --docker-image postgres:18 \
+  --dump /var/backups/pgrust/logical/appdb_20261222T020000Z.dump \
+  --require-checksum \
+  --table public.my_table \
+  --expect-rows public.my_table=42 \
+  --verify-sql "SELECT count(*) = 42 FROM public.my_table"
+```
+
+`--data-dir` is invalid with `--mode docker`; `--pg-bin` is ignored with a
+warning because the tools come from the image. With `--keep`, the disposable
+container is left in place and the script prints the `docker rm -f <name>`
+command to remove it. Without `--keep`, the script removes its own container on
+exit.
+
+### 4.5 Recording results and investigating failures
+
+A successful run prints a machine-readable summary line, for example:
+
+```text
+restore_drill.sh: RESTORE_DRILL_OK mode=local dump=appdb_20261222T020000Z.dump target_db=restore_drill tables=1 verify_sql=1 restore_seconds=12 total_seconds=31
+```
+
+Record the drill result, backup artifact/checksum, verification assertions, and
+measured RTO in the drill log template in Section 7. If the drill fails:
+
+1. Re-run with `--keep` (and a fresh empty `--data-dir` or default temp dir) to
+   preserve logs and the disposable data directory.
+2. Check whether the failure is checksum/integrity, `pg_restore` (for example
+   unsupported pgrust-specific objects in a stock PG18 target), or verification
+   expectation mismatch. Do not weaken assertions to make a drill pass; fix the
+   backup or restore procedure.
+3. Treat a failed scheduled restore drill as a backup incident: alert, preserve
+   the failing artifact, try the next newest verified backup, and record the
+   incident and recovery-point gap.
+
+## 5. PITR procedure and drills
+
+### 5.1 Continuous archiving prerequisites (native PostgreSQL 18)
+
+PITR requires a base backup plus all WAL from that backup through the recovery
+target. Configure the native PostgreSQL 18 source of truth with:
+
+- `wal_level = replica` (or `logical`) — required by `pg_basebackup` and PITR;
+- `archive_mode = on` (requires a restart when changed);
+- an `archive_command` that atomically copies completed WAL segments to a
+  durable archive directory that is not on the same disk as the primary's data;
+- `archive_timeout` (for example `60s`) to bound the WAL switch interval on an
+  idle server, which helps bound RPO;
+- a schedule for plain-format `pg_basebackup` runs, plus verification with
+  `pg_verifybackup`;
+- monitoring for `pg_stat_archiver` failures, archive backlog/lag, archive disk
+  space, and base-backup success;
+- offsite replication of both base backups and WAL archive, with retention that
+  keeps all WAL required by the oldest retained base backup.
+
+Example configuration (adapt paths/permissions; the archive directory must be
+owned by the PostgreSQL OS user or reachable by the archive command):
+
+```conf
+wal_level = replica
+archive_mode = on
+archive_command = 'tmp=/srv/pgwal/%f.tmp; test ! -f /srv/pgwal/%f && cp %p "$tmp" && mv "$tmp" /srv/pgwal/%f'
+archive_timeout = 60s
+```
+
+The archive command must be idempotent for already-archived segments (PostgreSQL
+retries on failure and may re-archive after a crash), must not overwrite a
+completed segment with different content, and must return nonzero on any
+failure so PostgreSQL retries. A shared/NFS archive should use appropriate
+durability and locking semantics; verify it survives a restore test. Keep WAL
+archives off the primary data volume and replicate them offsite.
+
+Take a plain-format base backup with the official PostgreSQL 18
+`pg_basebackup` (the `--basebackup` option of `pitr_drill.sh` requires
+`PG_VERSION`, `backup_label`, and `backup_manifest`; plain format with manifest
+is expected). Example:
+
+```bash
+umask 077
+BASE=/srv/basebackups/pg18-$(date -u +%Y%m%dT%H%M%SZ)
+"$PG_BIN/pg_basebackup" -w -h "$PGHOST" -p "$PGPORT" -U "$PGUSER" \
+  -D "$BASE" -X stream -c fast
+"$PG_BIN/pg_verifybackup" "$BASE"
+```
+
+The replication role needs `REPLICATION` (or superuser), and `pg_hba.conf` must
+permit replication connections. `pg_basebackup` and `pg_verifybackup` are
+official PG18 tools; pgrust tarballs do not ship them.
+
+Retention rule: a base backup is usable only while every WAL segment from its
+backup start/end through the PITR target is present in the archive. Retain WAL
+from the oldest retained base backup onward, plus an offsite copy. Do not delete
+WAL merely because a newer base backup exists until the older base backup is
+also retired.
+
+### 5.2 Reference PITR drill (`pitr_drill.sh`)
+
+`pitr_drill.sh` implements the **native PostgreSQL 18 reference drill** by
+default (`--source-flavor native`). It either runs a fresh official PG18
+`pg_basebackup -X stream -c fast` from the source, or copies an existing
+plain-format base backup given with `--basebackup DIR`. It verifies the base
+backup with `pg_verifybackup`, writes recovery settings (`recovery.signal`,
+`restore_command` reading the local `--wal-archive` read-only,
+`recovery_target_time` or `recovery_target_lsn`, `recovery_target_inclusive=on`,
+`recovery_target_action='promote'`), starts a disposable PostgreSQL 18 server on
+a private Unix socket (`listen_addresses=''`, default port `55433`, port `5432`
+refused, trust auth for the local `postgres` user), waits for promotion
+(`pg_is_in_recovery() = false`), verifies the requested tables/SQL, then stops
+the server and removes its `mktemp` run directory unless `--keep` is given.
+
+Required options:
+
+- `--wal-archive DIR` — local directory containing archived WAL segments
+  (read-only; must contain at least one `0000000*` file);
+- exactly one of `--target-time TIME` or `--target-lsn LSN`;
+- at least one `--verify-sql SQL` or `--table TABLE` (with optional
+  `--expect-rows` / `--expect-checksum`).
+
+Source connection options default to `--source-host localhost`,
+`--source-port 5432`, `--source-user postgres`, `--source-db postgres` (also
+honoring `PITR_SOURCE_HOST`, `PITR_SOURCE_PORT`, `PITR_SOURCE_USER`,
+`PITR_SOURCE_DB`, and `PGHOST`/`PGPORT`/`PGUSER` where applicable). Use
+`PGPASSFILE`, `PGPASSWORD`, or `--password-file` for credentials; the password
+is never printed. `--verify-db NAME` selects the database verified in the
+recovered cluster (default: same as `--source-db`). `--pg-bin DIR` / `PG_BIN`
+must point at official PostgreSQL 18 tools (`pg_basebackup`, `pg_verifybackup`,
+`postgres`, `psql`).
+
+Dry-run and explicit-target drill examples:
+
+```bash
+export PG_BIN=/usr/lib/postgresql/18/bin
+export PGPASSFILE=/etc/pgrust-backup/pgpass
+
+scripts/ops/pitr_drill.sh \
+  --pg-bin "$PG_BIN" \
+  --source-host db-primary.example.internal \
+  --source-port 5432 \
+  --source-user pgrust_backup \
+  --source-db postgres \
+  --wal-archive /srv/pgwal \
+  --target-time '2026-12-22 12:00:00+00' \
+  --table public.my_table \
+  --expect-rows public.my_table=42 \
+  --verify-sql "SELECT count(*) = 42 FROM public.my_table" \
+  --dry-run
+
+scripts/ops/pitr_drill.sh \
+  --pg-bin "$PG_BIN" \
+  --source-host db-primary.example.internal \
+  --source-port 5432 \
+  --source-user pgrust_backup \
+  --source-db postgres \
+  --wal-archive /srv/pgwal \
+  --target-time '2026-12-22 12:00:00+00' \
+  --table public.my_table \
+  --expect-rows public.my_table=42 \
+  --verify-sql "SELECT count(*) = 42 FROM public.my_table"
+
+# Reuse an existing verified plain-format base backup and target by LSN
+scripts/ops/pitr_drill.sh \
+  --pg-bin "$PG_BIN" \
+  --source-host db-primary.example.internal \
+  --source-user pgrust_backup \
+  --wal-archive /srv/pgwal \
+  --basebackup /srv/basebackups/pg18-20261222T020000Z \
+  --target-lsn 0/16B3748 \
+  --verify-sql "SELECT count(*) = 42 FROM public.my_table"
+```
+
+Target-time/target-LSN semantics and source mutations:
+
+- `--target-time TIME` is an explicit timestamp understood by PostgreSQL
+  recovery (for example `'2026-12-22 12:00:00+00'`). Recovery stops at the
+  inclusive target; commits after it are not replayed. For a time target, the
+  WAL archive must contain WAL past the target (or another record after it) so
+  recovery can detect the stop point; for an LSN target, the archive must
+  contain WAL through the target. Ensure archived WAL covers the target (use
+  `--switch-wal` on an approved drill source after ensuring a post-target WAL
+  record exists). `--target-lsn LSN` is a hexadecimal WAL LSN such as
+  `0/16B3748`, mutually exclusive with `--target-time`.
+- `--after-backup-sql SQL` (repeatable) runs SQL on the **source** after the
+  base backup and before recovery to generate post-backup workload/WAL. It
+  mutates the source and is skipped in `--dry-run`; use only on a test or
+  explicitly approved drill source.
+- `--switch-wal` calls `pg_switch_wal()` on the source after the post-backup
+  SQL and waits up to `--archive-wait SECONDS` (default 60) for the completed
+  segment to appear in `--wal-archive`. It mutates the source (WAL switch).
+- `--target-time now` captures the source clock after `--after-backup-sql`,
+  requires `--switch-wal`, and writes a harmless post-target marker transaction
+  (`BEGIN; SELECT txid_current(); COMMIT;`) on the source so recovery sees a
+  record after the captured time and promotes at the target. This is convenient
+  for an end-to-end test on a disposable source, but it also mutates the
+  source; do not run it against a production primary without approval.
+
+Example fresh-basebackup drill on a test/approved source with post-backup
+workload and `--target-time now`:
+
+```bash
+scripts/ops/pitr_drill.sh \
+  --pg-bin "$PG_BIN" \
+  --source-host test-pg18.example.internal \
+  --source-user pgrust_drill \
+  --source-db postgres \
+  --wal-archive /srv/pgwal-test \
+  --after-backup-sql "INSERT INTO public.my_table VALUES (1, 'after-backup')" \
+  --switch-wal \
+  --target-time now \
+  --table public.my_table \
+  --expect-rows public.my_table=1 \
+  --verify-sql "SELECT count(*) = 1 FROM public.my_table"
+```
+
+Use `--keep` to preserve the disposable PITR run directory and PostgreSQL logs
+after shutdown for failure analysis. Without `--keep`, cleanup stops the
+disposable server and removes its own `mktemp` directory. The WAL archive is
+only read; the script never modifies it.
+
+### 5.3 pgrust-specific PITR path is gated
+
+pgrust does not ship `pg_basebackup`, `pg_verifybackup`, or `pg_ctl`, and
+pgrust-specific basebackup/PITR is **not production-validated**. The pgrust
+source path is therefore gated:
+
+- `--source-flavor pgrust` without `--experimental-pgrust` exits with status
+  `3` and explains the gate.
+- `--source-flavor pgrust --experimental-pgrust` is an explicit experimental
+  acknowledgement. It still uses official PostgreSQL 18 `pg_basebackup` and
+  `psql` against the source, restores into a disposable **native PostgreSQL 18**
+  target, and warns that the path is not production evidence.
+- If the source reports a pgrust server version while `--source-flavor native`
+  is selected, the script refuses to proceed. Point at a native PostgreSQL 18
+  source for the reference drill, or use the explicitly gated experimental
+  mode for a compatibility cross-check.
+- The reference drill checks that the source reports PostgreSQL 18 compatibility
+  and `wal_level` is `replica` or `logical`; if `archive_mode` is not `on` or
+  `always`, it warns but still requires the supplied `--wal-archive` to contain
+  WAL segments.
+
+For the current wedge (pgrust as read-only analytical replica/query engine with
+native PostgreSQL 18 as source of truth), run PITR drills against the native
+PostgreSQL 18 primary. Do not claim pgrust PITR recovery capability based on the
+experimental cross-check; pgrust basebackup/recovery remains a gap until native
+or officially supported tooling and validation exist.
+
+### 5.4 Production PITR recovery outline
+
+`pitr_drill.sh` restores into a disposable cluster and is not a production
+failover tool. For a real production recovery, use the same principles with
+change approval and a new target data directory; never overwrite the failed
+primary's data directory or the only copy of a backup:
+
+1. **Contain and preserve:** stop/fence writes to the failed primary if it is
+   still reachable; do not delete its data directory, WAL, or logs. Record the
+   incident time, last known good time/LSN, and the recovery decision owner.
+2. **Choose the target:** pick a timestamp or LSN before the logical error (for
+   example before a bad migration/DELETE) or the latest recoverable point for
+   storage loss. Use logs/audit records to bound the bad transaction; remember
+   recovery target is inclusive, so choose a target strictly before the
+   unwanted transaction unless you intend to include it.
+3. **Restore a base backup:** copy the newest verified base backup (and confirm
+   `pg_verifybackup` on the copy) into a new data directory owned by the
+   PostgreSQL OS user with mode `0700`. Keep the original base backup
+   unchanged.
+4. **Configure recovery:** create `recovery.signal`; set `restore_command` to
+   read from the WAL archive (read-only copy), set `recovery_target_time` or
+   `recovery_target_lsn`, set `recovery_target_action = 'promote'` (or `pause`
+   if you need to inspect before promotion), and set `archive_mode = off` or
+   point `archive_command` at a new archive so the recovered instance cannot
+   overwrite the original archive. Ensure `listen_addresses`/port/socket settings
+   do not conflict with the failed or existing server.
+5. **Recover and verify:** start the official PostgreSQL 18 server, monitor logs
+   until recovery reaches the target and promotes (`pg_is_in_recovery() = false`
+   if using `promote`; if using `pause`, call `pg_wal_replay_resume()` only after
+   review), then run table counts, checksums, `--verify-sql`-style assertions,
+   application smoke tests, and timeline/WAL checks. Validate before redirecting
+   clients.
+6. **Cut over and re-establish backups:** redirect clients only after
+   verification passes; take a fresh base backup and confirm WAL archiving works
+   on the new timeline before retiring the old failed instance. Record actual
+   RPO/RTO and preserve evidence.
+
+If the incident is confined to the pgrust analytical replica while native
+PostgreSQL 18 remains healthy, do not promote pgrust to primary: continue
+serving from the native PostgreSQL 18 source of truth, preserve pgrust
+logs/data for diagnosis, and rebuild the pgrust replica from a validated backup
+or base backup after the fault is understood.
+
+## 6. RPO/RTO definitions and recording
+
+- **RPO (Recovery Point Objective):** maximum acceptable amount of data loss
+  measured in time, and for a drill/incident the **measured** recovery-point gap
+  — the interval between the last recoverable point (successful logical dump
+  snapshot or last archived WAL/recovery target) and the failure/incident time.
+  Daily logical backups alone leave an RPO up to the backup interval (for
+  example up to 24 hours for a daily schedule, plus awareness of changes after
+  the dump snapshot). PITR with continuous WAL archiving can reduce RPO to the
+  unarchived-WAL window, bounded by archive command latency/durability,
+  `archive_timeout`, and archive failures; a lost WAL archive or failed
+  `archive_command` increases actual RPO.
+- **RTO (Recovery Time Objective):** maximum acceptable time to restore and
+  verify service, and the **measured** elapsed time from recovery decision/start
+  to a verified, usable restored database. `restore_drill.sh` reports
+  `restore_seconds` and `total_seconds`; `pitr_drill.sh` reports
+  `recovery_seconds` and `total_seconds`. Use the total end-to-end drill time
+  (including locating/decrypting the backup and verifying assertions) when
+  assessing RTO, and record it for every drill.
+
+Agree explicit RPO/RTO targets with the service owner and record them alongside
+measured values; do not claim a target is met without a recent passing drill.
+Suggested baseline cadence: daily logical backups, weekly restore drills,
+quarterly (or after significant configuration/version changes) PITR drills, and
+a PITR drill whenever WAL archiving or base-backup tooling changes.
+
+### Drill log template
+
+Copy this table into the operations log (or ticket) for every drill:
+
+| Field | Value |
+|---|---|
+| Drill ID / date (UTC) | |
+| Operator / reviewer | |
+| Drill type | logical restore / PITR / pre-upgrade snapshot restore |
+| Source system, version, and role | e.g. native PostgreSQL 18 primary; include `SELECT version()` output |
+| Backup artifact and SHA-256 | path/object key, dump filename, `.sha256` value, checksum verified? |
+| Globals artifact (if applicable) | path/object key, SHA-256, encryption key reference (not key material) |
+| Base backup / WAL archive (PITR) | basebackup path/ID, `pg_verifybackup` result, archive location, timeline |
+| Recovery target | target time (with timezone) or LSN; inclusive semantics noted |
+| Target mode / environment | local official PG18 / Docker `postgres:18` / staging; host/container ID |
+| Command / script version | script path and relevant options (never include passwords) |
+| Start / end time (UTC) | |
+| RTO measured (seconds) | restore/recovery seconds and total seconds |
+| RPO estimate (minutes/hours) | last recoverable point vs incident/reference time; basis |
+| Verification performed | tables, row counts, checksums, `--verify-sql` assertions and results |
+| Result | PASS / FAIL; failed assertion or error summary |
+| Follow-up / ticket | corrective action, owner, due date |
+
+Example entry (illustrative values only):
+
+| Field | Value |
+|---|---|
+| Drill ID / date (UTC) | `RD-2026-12-22` / 2026-12-22T03:00Z |
+| Operator / reviewer | backup-oncall / db-lead |
+| Drill type | logical restore |
+| Source system, version, and role | native PostgreSQL 18 primary, 18.6; `appdb` |
+| Backup artifact and SHA-256 | `appdb_20261222T020000Z.dump`, SHA-256 verified with `--require-checksum` |
+| Globals artifact (if applicable) | `globals_20261222T020500Z.sql`, encrypted offsite; not restored in this drill |
+| Base backup / WAL archive (PITR) | n/a |
+| Recovery target | latest dump snapshot (2026-12-22T02:00Z) |
+| Target mode / environment | local official PG18 disposable cluster |
+| Command / script version | `scripts/ops/restore_drill.sh --require-checksum --table public.my_table --expect-rows public.my_table=42 --verify-sql ...` |
+| Start / end time (UTC) | 03:00:05Z / 03:00:41Z |
+| RTO measured (seconds) | restore=12s, total=36s |
+| RPO estimate (minutes/hours) | ~1h to dump snapshot (daily backup cadence); accepted for this drill |
+| Verification performed | row count 42 OK; `SELECT count(*) = 42` truthy OK |
+| Result | PASS |
+| Follow-up / ticket | none; next scheduled drill 2026-12-29 |
+
+## 7. Pre-upgrade snapshot
+
+Before upgrading pgrust (or changing on-disk/columnar formats), take a fresh
+recoverable snapshot and prove it can be restored. pgrust has no native
+`pg_upgrade`, `pg_basebackup`, `pg_ctl`, or `pg_checksums`; plan for logical
+export/import and/or a stopped data-directory copy, plus offsite retention.
+
+Checklist:
+
+- [ ] Record the current version/build and configuration:
+  `SELECT version(); SHOW server_version_num;`, the pgrust release/build ID,
+  extensions (`SELECT extname, extversion FROM pg_extension;`), roles,
+  tablespaces, access methods, and columnar tables:
+  ```sql
+  SELECT c.relnamespace::regnamespace AS schema,
+         c.relname,
+         am.amname
+  FROM pg_class c
+  JOIN pg_am am ON am.oid = c.relam
+  WHERE c.relkind = 'r' AND am.amname = 'pgrcolumnar';
+  ```
+  Also record `pg_hba.conf`, `postgresql.conf`, `postgresql.auto.conf`, and any
+  external extension/configuration files.
+- [ ] Quiesce writes or schedule a maintenance window; ensure no schema
+  migration or long-running DDL is in flight.
+- [ ] Take a fresh logical dump of **every** database using official
+  PostgreSQL 18 `pg_dump`/`backup_logical.sh` (one invocation per database),
+  plus official `pg_dumpall --globals-only` for roles/globals. Verify every
+  `.sha256` and copy the encrypted set offsite.
+- [ ] For a pgrust data directory, also take a stopped copy if practical: stop
+  the server gracefully (Ctrl-C or `kill -INT <pid>`; pgrust has no `pg_ctl`),
+  copy the entire data directory and configuration to a new path, record
+  checksums, and keep the old binaries and `share/` tree with the copy. Do not
+  rely on a live filesystem snapshot being crash-consistent unless your storage
+  guarantees it; a stopped copy is the safer rollback artifact.
+- [ ] For pgrust v0.3 → v0.4 columnar migration: per the README, columnar tables
+  in the v0.3.x format are refused by v0.4-beta; dump them with the v0.3 tooling
+  (`pg_dump` as documented for v0.3) and restore them into v0.4-beta. Do not
+  expect an in-place open of v0.3 columnar tables to work. UTF-8 is the only
+  server encoding in v0.4-beta. Rehearse the dump/restore in a disposable
+  instance and verify table row counts/checksums before touching production.
+- [ ] Rehearse restoring the snapshot into a disposable target with
+  `restore_drill.sh` (for custom-format dumps that target official PostgreSQL
+  18) or the documented restore procedure for pgrust/columnar data. Verify
+  representative table row counts, checksums, and application-level SQL
+  assertions; record RTO.
+- [ ] Keep the pre-upgrade snapshot (logical and/or stopped data-directory
+  copy), old binaries, and old `share/` tree until the upgrade has been
+  validated in production for the agreed rollback window. Record the snapshot
+  location, SHA-256, and owner in the change ticket.
+
+If a dump from pgrust is not accepted by official PG18 `pg_dump`/`pg_restore`
+(for example due to pgrust-specific access methods, extensions, or table
+options), do not assume compatibility: preserve the stopped data-directory copy,
+use the release's documented export path, and test the restore into the target
+version before the upgrade window.
+
+## 8. Rollback and recovery decision tree
+
+Use this tree when a failure or failed upgrade is detected. Always preserve the
+failed node's data directory, WAL archive, logs, and binaries before making
+changes, and restore into a new path rather than overwriting the only copy.
+
+```text
+Failure detected
+|
++-- Is the native PostgreSQL 18 source of truth healthy?
+|   |
+|   +-- YES (pgrust replica/query engine failed or failed to upgrade)
+|   |     -> Keep serving from native PG18 source of truth.
+|   |     -> Preserve pgrust data dir/logs; do NOT promote pgrust to primary.
+|   |     -> If upgrade failed: stop new binary, roll back to old binary +
+|   |        pre-upgrade stopped snapshot, or restore pre-upgrade logical
+|   |        dump into old version; for v0.3->v0.4 columnar use v0.3 dump.
+|   |     -> Verify row counts/checksums/application SQL, then reopen.
+|   |     -> Rebuild pgrust replica from validated PG18 backup/basebackup
+|   |        after root cause is fixed.
+|   |
+|   +-- NO (native PG18 primary lost/corrupted/needs rollback)
+|         -> Fence writes; preserve failed node, WAL archive, logs.
+|         -> Identify failure type:
+|            |
+|            +-- Logical error (bad migration/DELETE/UPDATE) with known time:
+|            |     -> PITR to new instance at target time/LSN strictly before
+|            |        the bad transaction (Section 5.4); verify; cut over.
+|            |     -> If WAL archive/base backup unavailable: restore latest
+|            |        logical dump before the error; accept measured RPO.
+|            |
+|            +-- Storage/hardware loss:
+|            |     -> PITR from verified base backup + WAL archive to new
+|            |        instance if archive is complete; otherwise restore
+|            |        latest verified logical dump; verify; cut over.
+|            |
+|            +-- Backup artifact corrupt/checksum mismatch:
+|            |     -> Quarantine artifact; try next newest verified backup;
+|            |        never delete suspected-good copies; investigate.
+|            |
+|            +-- Unknown / pgrust-specific corruption:
+|                  -> Do not attempt undocumented repair; use logical dumps,
+|                     stopped snapshots, or native PG18 source of truth;
+|                     escalate; record RPO/RTO.
+|
++-- Restore drill or PITR drill failed?
+      -> Block promotion/cutover; preserve logs with --keep; fix and rerun;
+         record failed drill and incident; do not weaken assertions.
+```
+
+Rules for every branch:
+
+- **Do not overwrite the failed primary's data directory or the only backup.**
+  Restore to a new directory/instance, verify, then change DNS/connection
+  routing or promote during an approved change window.
+- **Choose the recovery path with the least data loss that can be verified.**
+  If both PITR and logical restore are possible, prefer PITR when the archive
+  and base backup verify and the target is known; otherwise fall back to the
+  newest verified logical dump and explicitly record the larger RPO.
+- **Verify before cutover:** restore exit status, `pg_verifybackup` (for base
+  backups), `pg_is_in_recovery() = false`, table counts/checksums, and
+  application-level SQL/health checks.
+- **Re-establish protection after recovery:** configure WAL archiving and take a
+  fresh base backup on the recovered/new timeline; confirm backups succeed
+  before closing the incident.
+- **Escalate when uncertain:** data-safety incidents, suspected pgrust-specific
+  format corruption, or a failed restore drill require owner review; preserve
+  evidence and do not guess.
+
+## 9. Known limitations and caveats
+
+- **No native pgrust backup/restore/PITR tools.** pgrust release tarballs do
+  not ship native `pg_dump`, `pg_restore`, `pg_basebackup`, `pg_verifybackup`,
+  `pg_upgrade`, `pg_ctl`, `pg_rewind`, or `pg_checksums`. Use official
+  PostgreSQL 18 tools via `PG_BIN`/`--pg-bin` or a container image that
+  actually retains them. The scripts fail with a clear error when a required
+  tool is missing; they never install tools or pull images.
+- **Docker image contents differ by build.** The repository `Dockerfile` fork
+  image retains official PG18 client tools, but the README's description of the
+  prebuilt Docker Hub image says only `psql` remains as a C PostgreSQL
+  component. Verify the image you use before depending on `pg_dump`,
+  `pg_restore`, `pg_basebackup`, or `pg_verifybackup` inside it.
+- **pgrust basebackup/PITR is experimental and gated.** `pitr_drill.sh` uses
+  native PostgreSQL 18 as the reference source and restore target.
+  `--source-flavor pgrust` requires `--experimental-pgrust` (otherwise exit 3)
+  and still restores into a native PG18 disposable target; it is not evidence
+  of pgrust production PITR readiness. pgrust v0.4-beta is not recommended as a
+  production primary; keep native PostgreSQL 18 as source of truth for data you
+  cannot afford to lose.
+- **Logical dump/restore compatibility caveats.** `restore_drill.sh` targets a
+  fresh official PostgreSQL 18 cluster and runs `pg_restore --exit-on-error
+  --no-owner --no-privileges --no-tablespaces`. Source roles, ownership, and
+  tablespaces are not recreated; pre-create roles/tablespaces if you need an
+  exact restore outside the drill. Dumps containing pgrust-specific features
+  (for example the `pgrcolumnar` access method or pgrust-specific extensions/
+  table options) may fail or behave differently when restored into stock
+  PostgreSQL 18; validate with a disposable drill and use the appropriate
+  pgrust restore path for pgrust-specific data.
+- **Columnar v0.3 → v0.4 requires dump and restore.** pgrust v0.4-beta refuses
+  v0.3.x-format columnar tables. Per the README, dump them with the v0.3 tooling
+  (`pg_dump`) and restore into v0.4-beta before upgrading; UTF-8 is the only
+  server encoding. This is not an in-place upgrade; pgrust has no native
+  `pg_upgrade`. Rehearse and verify the dump/restore before cutover.
+- **Data checksums are on by default in pgrust `initdb`.** pgrust's `initdb`
+  enables data page checksums by default (`-k`/`--data-checksums` is the
+  default; `--no-data-checksums` disables). `restore_drill.sh` explicitly passes
+  `--data-checksums` to official PG18 `initdb`. pgrust does not ship
+  `pg_checksums`, so you cannot toggle or verify checksums with that native
+  tool; checksums are not a substitute for backups, WAL archiving, or restore
+  drills.
+- **Logical backups are per-database and do not include globals/WAL.**
+  `backup_logical.sh` dumps one database; use `pg_dumpall --globals-only`
+  separately and configure WAL archiving + base backups for PITR. Logical
+  backups have an RPO up to the backup interval and do not capture changes
+  after the dump snapshot.
+- **Encryption, offsite replication, immutability, and key management are
+  operator responsibilities.** The scripts write local files only (with mode
+  `0600` via `umask 077`); they do not encrypt, upload, or enforce 3-2-1
+  retention. Implement encryption and offsite/versioned storage before relying
+  on a backup for disaster recovery.
+- **Local pruning is irreversible.** `--keep N` (which enables pruning) or
+  `--prune --keep N` deletes older matching dumps and sidecars in the output
+  directory after a successful backup. Ensure offsite copies and checksums are
+  verified before the local retention window expires. Pruning never touches
+  files outside the resolved output directory or files not matching the
+  database's timestamped naming pattern.
+- **Drills are disposable-target tools, not production failover.** Neither
+  `restore_drill.sh` nor `pitr_drill.sh` modifies production data by design
+  (except explicitly requested `--after-backup-sql`, `--switch-wal`, and
+  `--target-time now` on the source in `pitr_drill.sh`). Follow the production
+  recovery outline in Section 5.4 with change approval for real incidents.
+- **Tooling environment.** The scripts require bash 3.2+ and either
+  `sha256sum` or `shasum`; official PostgreSQL 18 binary major version is
+  enforced. `restore_drill.sh --mode docker` requires a local Docker daemon and
+  a locally present `postgres:18` image; it never pulls images and isolates the
+  container with `--network none` and no published ports.
