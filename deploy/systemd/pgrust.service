@@ -1,0 +1,170 @@
+# /etc/systemd/system/pgrust.service
+#
+# Production baseline systemd unit for the pgrust single-process, thread-model
+# server. Install from deploy/systemd/pgrust.service, then:
+#
+#   install -d -m 0755 /etc/pgrust
+#   install -m 0644 deploy/systemd/pgrust.env.example /etc/pgrust/pgrust.env
+#   $EDITOR /etc/pgrust/pgrust.env
+#   systemctl daemon-reload
+#   systemctl enable --now pgrust
+#
+# Prerequisites (see docs/runbooks/operations.md):
+#   * a dedicated `postgres` user/group exists;
+#   * an initialized cluster exists at ${PGDATA} (owned by postgres, mode 0700);
+#   * the pgrust release tree is installed under /opt/pgrust (bin/postgres plus
+#     the share/ tree beside it), or PGRUST_BIN/PGRUST_PGSHAREDIR are overridden
+#     in /etc/pgrust/pgrust.env.
+#
+# Why this unit is shaped this way:
+#   * pgrust runs all backends as threads in ONE server process. Current builds
+#     fork a small postmaster crash-supervisor parent that can restart a
+#     crashed server generation after a backend signal/panic, but startup
+#     crashes, fatal aborts, OOM/SIGKILL, or restart_after_crash=off still take
+#     the whole unit down. Restart=on-failure plus bounded StartLimit* is the
+#     availability baseline for those cases; use core dumps (see the runbook)
+#     for post-mortem debugging.
+#   * pgrust needs 32 MiB Rust thread stacks and a 65520 KiB process stack limit;
+#     without them the server refuses to boot or overflows query stacks.
+#   * io_method=sync and max_stack_depth=60000 are the supported baseline GUCs
+#     (passed on the command line so a stale postgresql.conf cannot break them).
+#   * The Gravity JIT emits executable machine code, so MemoryDenyWriteExecute
+#     must stay false. Do not enable W^X/seccomp policies that forbid PROT_EXEC.
+
+[Unit]
+Description=pgrust PostgreSQL-compatible database server
+Documentation=file:/opt/pgrust/docs/runbooks/operations.md
+After=network.target local-fs.target
+Wants=network.target
+
+# Bounded crash-loop protection: allow at most 10 starts in 5 minutes. After
+# the limit the unit enters the failed state; fix the cause, then run
+# `systemctl reset-failed pgrust` before starting again.
+StartLimitIntervalSec=300
+StartLimitBurst=10
+
+[Service]
+Type=simple
+
+# Dedicated unprivileged account. Create it before enabling the unit:
+#   useradd --system --home-dir /var/lib/pgrust --shell /usr/sbin/nologin postgres
+User=postgres
+Group=postgres
+
+# ---------------------------------------------------------------------------
+# Paths and environment
+# ---------------------------------------------------------------------------
+# Defaults below match deploy/systemd/pgrust.env.example. Values in
+# /etc/pgrust/pgrust.env override these defaults. If you move PGDATA or the
+# socket/log directories, also update StateDirectory=, RuntimeDirectory=,
+# LogsDirectory= and ReadWritePaths= below (or use `systemctl edit pgrust`).
+Environment=PGRUST_BIN=/opt/pgrust/bin/postgres
+Environment=PGRUST_PGSHAREDIR=/opt/pgrust/bin/share
+Environment=PGDATA=/var/lib/pgrust
+Environment=PGRUST_SOCKET_DIR=/run/pgrust
+Environment=PGRUST_LOG_DIR=/var/log/pgrust
+# Required Rust thread stack size (32 MiB). Also forced on ExecStart below so
+# an environment file cannot accidentally lower it.
+Environment=RUST_MIN_STACK=33554432
+EnvironmentFile=-/etc/pgrust/pgrust.env
+
+# systemd creates and owns these directories for User=/Group= and keeps them
+# writable under ProtectSystem=strict. Modes: PGDATA 0700, logs 0750,
+# runtime/socket dir 0755 so local clients can traverse to the unix socket.
+StateDirectory=pgrust
+StateDirectoryMode=0700
+LogsDirectory=pgrust
+LogsDirectoryMode=0750
+RuntimeDirectory=pgrust
+RuntimeDirectoryMode=0755
+
+# ---------------------------------------------------------------------------
+# Process and command
+# ---------------------------------------------------------------------------
+# /usr/bin/env guarantees RUST_MIN_STACK=33554432 even if the environment file
+# contains a different value. $PGRUST_EXTRA_OPTS is word-split by systemd and
+# may hold e.g. "-c listen_addresses=127.0.0.1 -c port=5432".
+ExecStart=/usr/bin/env RUST_MIN_STACK=33554432 ${PGRUST_BIN} -D ${PGDATA} -c io_method=sync -c max_stack_depth=60000 -c unix_socket_directories=${PGRUST_SOCKET_DIR} $PGRUST_EXTRA_OPTS
+
+# Restart only on abnormal exit (non-zero exit code, signal, timeout). A clean
+# exit 0 (for example after an operator SIGINT) does not restart.
+Restart=on-failure
+RestartSec=5s
+
+# SIGHUP reloads postgresql.conf/pg_hba.conf (pgrust's postmaster forwards it
+# to the server generation; SIGHUP-scoped GUCs take effect without a restart).
+ExecReload=/bin/kill -HUP $MAINPID
+
+# Graceful shutdown: pgrust treats SIGINT as fast shutdown (safe, like Ctrl-C
+# in the foreground). Wait up to 90s for it to finish, then SIGKILL the process
+# group. KillMode=mixed signals the main process first, then the group.
+KillSignal=SIGINT
+KillMode=mixed
+TimeoutStopSec=90s
+TimeoutStartSec=120s
+SendSIGKILL=yes
+
+# Logs go to journald; read with `journalctl -u pgrust`.
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=pgrust
+
+# ---------------------------------------------------------------------------
+# Resource limits
+# ---------------------------------------------------------------------------
+# Process stack limit: `ulimit -s 65520` is 65520 KiB. pgrust's per-statement
+# frames are large; max_stack_depth=60000 assumes this limit. systemd sets both
+# soft and hard RLIMIT_STACK.
+LimitSTACK=65520K
+
+# One process owns every connection's file descriptors. pgrust reserves ~68 fds
+# per session (162 sessions reserve ~10,962), so 131072 covers ~1,900 sessions
+# plus headroom; raise via a drop-in for larger max_connections.
+LimitNOFILE=131072
+
+# Thread-per-connection: allow enough threads in the cgroup pids limit.
+TasksMax=65536
+
+# Protect the database from the kernel OOM killer. pgrust has its own memory
+# manager and cancels queries before the host runs out of memory, but an OOM
+# kill of this single process is a full-server outage. Use a drop-in to tune if
+# pgrust shares a small host with other critical services.
+OOMScoreAdjust=-500
+
+# ---------------------------------------------------------------------------
+# Filesystem and privilege hardening
+# ---------------------------------------------------------------------------
+# Read-only root filesystem; only the API dirs and explicit writable paths
+# below remain writable. Keep PGDATA/WAL, logs and the socket dir writable.
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ReadWritePaths=/var/lib/pgrust /var/log/pgrust /run/pgrust
+
+# Do not gain new privileges, drop all capabilities (the server binds only
+# unprivileged ports/sockets), and restrict kernel/namespace surfaces.
+NoNewPrivileges=true
+CapabilityBoundingSet=
+AmbientCapabilities=
+RestrictSUIDSGID=true
+RestrictRealtime=true
+LockPersonality=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
+ProtectControlGroups=true
+ProtectClock=true
+ProtectHostname=true
+SystemCallArchitectures=native
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+
+# pgrust's JIT needs writable-then-executable mappings; leave W^X enforcement
+# off. This is intentional, not an omission.
+MemoryDenyWriteExecute=false
+
+# Keep newly created data/WAL files private to the postgres user. Socket
+# permissions are controlled by the server's unix_socket_permissions GUC.
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target
