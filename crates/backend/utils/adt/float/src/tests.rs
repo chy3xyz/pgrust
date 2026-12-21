@@ -424,7 +424,9 @@ fn math_domains_and_live_pg_values() {
     assert!(dsin(f64::INFINITY).is_err());
     assert!(dcos(f64::INFINITY).unwrap_err().message() == "input is out of range");
     assert!(dacosh(0.5).is_err());
+    assert!(dacosh(f64::NAN).unwrap().is_nan());
     assert!(datanh(1.0).unwrap().is_infinite());
+    assert!(datanh(f64::NAN).unwrap().is_nan());
 }
 
 #[test]
@@ -1108,6 +1110,8 @@ fn datanh_matches_platform_libm() {
     assert_eq!(funcs::datanh(-1.0).unwrap(), f64::NEG_INFINITY);
     assert!(funcs::datanh(1.5).is_err());
     assert_eq!(funcs::datanh(0.0).unwrap(), 0.0);
+    // NaN is not out of range in C: atanh(NaN) returns NaN.
+    assert!(funcs::datanh(f64::NAN).unwrap().is_nan());
 }
 
 // strtod_c ERANGE model vs glibc ground truth (C probe run in the

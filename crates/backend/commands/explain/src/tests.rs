@@ -902,6 +902,48 @@ fn explain_analyze_never_executed_matches_pg() {
     );
 }
 
+// show_gravity_rows: a served node the run did not count keeps pgrust's
+// `(actual: not counted)` label (text) / `"Actual Counted": false` (structured);
+// a never-executed node arrives as Counted{rows: 0, loops: 0} and takes
+// PostgreSQL's standard `(never executed)` path instead.
+#[test]
+fn gravity_not_counted_label_is_distinct_from_never_executed() {
+    install_fixtures();
+    let mcx = leaked_mcx();
+    let mut es = NewExplainState(mcx).unwrap();
+    crate::node::show_gravity_rows(
+        Some(types_core::instrument::GravityNodeRows::NotCounted),
+        &mut es,
+    )
+    .unwrap();
+    assert_eq!(es_text(&es), " (actual: not counted)");
+
+    let mut es = NewExplainState(mcx).unwrap();
+    es.format = EXPLAIN_FORMAT_JSON;
+    ExplainBeginOutput(&mut es).unwrap();
+    crate::node::show_gravity_rows(
+        Some(types_core::instrument::GravityNodeRows::NotCounted),
+        &mut es,
+    )
+    .unwrap();
+    ExplainEndOutput(&mut es).unwrap();
+    let out = String::from_utf8(es.str.as_bytes().to_vec()).unwrap();
+    assert!(out.contains("\"Actual Counted\": false"), "{out}");
+
+    // A counted node (including the 0-row/0-loop never-executed form) is
+    // printed by the standard Instrumentation path, not by this helper.
+    let mut es = NewExplainState(mcx).unwrap();
+    crate::node::show_gravity_rows(
+        Some(types_core::instrument::GravityNodeRows::Counted {
+            rows: 0.0,
+            loops: 0.0,
+        }),
+        &mut es,
+    )
+    .unwrap();
+    assert_eq!(es_text(&es), "");
+}
+
 // show_wal_usage text arm (C explain.c): positive-only segments, exact
 // labels including the space in "buffers full".
 #[test]

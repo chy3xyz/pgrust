@@ -15,7 +15,7 @@ use types_core::instrument::{
 use types_error::PgResult;
 use types_nodes::plannodes::PlannedStmt;
 use types_portal::QueryDescHandle;
-use types_slot::EXEC_FLAG_ENGINE_REPORT;
+use types_slot::{EXEC_FLAG_ENGINE_REPORT, EXEC_FLAG_WITH_NO_DATA};
 
 /// EXPLAIN ANALYZE scratch (one call's list of ids): charged to the statement's owner where the calling thread has one
 /// (`gravity_driver::stmt_context`: the portal its backend executes, else its running statement), uncharged outside both.
@@ -82,11 +82,25 @@ fn root_id(pstmt: &PlannedStmt<'_>) -> Option<i32> {
         .map(|p| p.plan_node_id)
 }
 
+/// A served EXPLAIN ANALYZE whose plan never ran at all: `EXEC_FLAG_WITH_NO_DATA` (CREATE TABLE AS ... WITH NO DATA;
+/// `ExplainOnePlan` runs `NoMovementScanDirection`, which skips `ExecutePlan`). PostgreSQL leaves every node's
+/// Instrumentation at nloops == 0, so text prints `(never executed)` and structured formats print 0 rows and 0 loops;
+/// that is distinct from a run that ran but did not count a node (`NotCounted`, `(actual: not counted)`).
+pub fn never_executed_rows(eflags: i32) -> Option<GravityNodeRows> {
+    (eflags & EXEC_FLAG_WITH_NO_DATA != 0).then_some(GravityNodeRows::Counted {
+        rows: 0.0,
+        loops: 0.0,
+    })
+}
+
 /// A served EXPLAIN ANALYZE's node: its rows where the run counts them exactly (the root), not counted elsewhere. `None`
 /// for a desc that is no EXPLAIN ANALYZE or never served.
 fn gravity_node(qd: &QueryDesc, plan_node_id: i32) -> Option<GravityNodeRows> {
     stack_depth_core::check_stack_depth_or_panic();
     let s = qd.serve.as_ref().filter(|s| s.report.is_some())?;
+    if let Some(rows) = never_executed_rows(qd.eflags) {
+        return Some(rows);
+    }
     if root_id(qd.plannedstmt()) != Some(plan_node_id) {
         match init_ran(qd, plan_node_id) {
             InitRan::Never => {

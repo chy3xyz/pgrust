@@ -274,6 +274,63 @@ PostgreSQL prints `(never executed)` for plan nodes in a `WITH NO DATA` CTAS.
 No other diffs occurred in the 24-test subset. The full
 `out/regression.diffs` was captured in the run directory before cleanup.
 
+## W32 fixes (2026-12-22)
+
+Both real product diffs from live run 3 were fixed in worktree
+`/Users/nx3/ws_outrepo/pgrust-wt/w32-fix-regression-diffs` (branch
+`swarm/w32-fix-regression-diffs`) and re-verified live against a fresh
+dev-profile build of `main_main`/`initdb`/`psql` in that worktree.
+
+- `float8` — `atanh(float8 'nan')`: `datanh` now uses C `float.c`'s ordered
+  range check (`arg1 < -1.0 || arg1 > 1.0`), so NaN passes through to libm
+  `atanh` and returns `NaN` instead of raising `input is out of range`.
+  `dacosh` already matched C's `arg1 < 1.0` NaN behavior (no code change).
+  Unit coverage for NaN was added in
+  `crates/backend/utils/adt/float/src/tests.rs`, keeping the
+  platform-libm bit test.
+- `select_into` — EXPLAIN ANALYZE never-executed nodes: served EXPLAIN
+  ANALYZE plans that never ran (`EXEC_FLAG_WITH_NO_DATA`, e.g. CTAS /
+  `EXECUTE ... WITH NO DATA`, whose `NoMovementScanDirection` skips
+  execution) now answer 0 rows and 0 loops for every node
+  (`never_executed_rows` in
+  `crates/gravity/exec/src/admit/entry/instrument.rs`). The printer
+  therefore emits PostgreSQL's `(never executed)` in text and 0 rows/loops
+  in structured formats, while genuinely served-but-uncounted nodes keep
+  `(actual: not counted)` / `"Actual Counted": false`. Targeted tests were
+  added in `crates/gravity/exec/tests/admit_entry_handles.rs` and
+  `crates/backend/commands/explain/src/tests.rs`.
+
+Validation commands and results (fresh worktree `target/`, offline):
+
+```bash
+cargo test --locked --offline -p adt_float --lib
+# 28 passed; 0 failed (22.5s)
+cargo test --locked --offline -p explain --lib
+# 33 passed; 0 failed (51.9s)
+cargo test --locked --offline -p gravity_exec --test gravity_exec_suite t_admit_entry_handles::
+# 5 passed; 0 failed, 145 filtered out (29.8s)
+cargo build --locked --offline -p main_main -p initdb -p psql
+# dev profile built (16m16s from cold target)
+bash scripts/regress/run-sql-regression.sh \
+  --bin-dir target/debug --pg-bin /Users/nx3/hb/bin \
+  --tests float8,select_into
+# PASS: 2 passed, 0 failed, 0 skipped (pg_regress rc=0)
+bash scripts/regress/run-sql-regression.sh \
+  --bin-dir target/debug --pg-bin /Users/nx3/hb/bin \
+  --suite smoke
+# PASS: 13 passed, 0 failed, 0 skipped (was 11/13)
+bash scripts/regress/run-sql-regression.sh \
+  --bin-dir target/debug --pg-bin /Users/nx3/hb/bin \
+  --tests "boolean,char,name,varchar,text,int2,int4,int8,oid,float4,float8,bit,numeric,txid,uuid,enum,money,rangetypes,pg_lsn,regproc,select_having,case,strings,select_into"
+# PASS: 24 passed, 0 failed, 0 skipped (was 22/24)
+```
+
+Updated live pass counts: smoke **13/13** (was 11/13); extended subset
+**24/24** (was 22/24). Temporary clusters, sockets, run directories and
+reports from these runs were removed. The pgrust `psql` `-a` gap remains
+unaddressed (out of scope; the harness still uses official PG18 `psql` as
+the client).
+
 ## Blockers and honest limitations
 
 - **pgrust psql lacks `-a`**, so pg_regress cannot use it directly; the

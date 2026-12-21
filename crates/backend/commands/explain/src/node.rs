@@ -3457,7 +3457,7 @@ fn ExplainIndexScanDetails(
 // pgrust-fast docs/gravity/entry.md §4): `(actual: not counted)`;
 // structured formats "Actual Counted": false. A counted node prints
 // PostgreSQL's own form from the Instrumentation its run answers.
-fn show_gravity_rows(
+pub(crate) fn show_gravity_rows(
     rows: Option<types_core::instrument::GravityNodeRows>,
     es: &mut ExplainState<'_>,
 ) -> PgResult<()> {
