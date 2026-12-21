@@ -18,7 +18,6 @@ versa), byte-identical error codes and messages — but faster.
 |---|---|
 | `backend/`, `common/`, `bin/`, `interfaces/`, `pl/`, `port/`, `contrib/`, `_support/` | **The actual new codebase.** All Rust crates. This is the code under review. |
 | `postgres-18.6-reference/` | **Read-only context, not our code.** The complete, pristine C source of PostgreSQL 18.6 (extracted from the upstream `REL_18_6` git tag). It exists so you can compare how pgrust does something against how original Postgres does the same thing. Never edit it; never review it as if it were ours. |
-| `context/` | Copies of the repo's key orientation docs (see below). |
 
 ## The one rule that frames every review finding
 
@@ -38,19 +37,13 @@ If you find a place where pgrust's observable output could differ from what
 the code in `postgres-18.6-reference/` would produce, that is a finding —
 report it, regardless of whether the pgrust version looks "better."
 
-## Context docs (in `context/`)
+## Context docs
 
-- `GOAL.md` — the full goal statement and the dual performance gate
-  (≤1.0× C instructions AND ≤1.0× C wall time) every claim must pass.
-- `AGENTS.md` — the operational manual; explains the relationship to the
-  earlier `pgrust-reference` port and where the reference material lives.
-- `CATALOG.tsv` — the unit-by-unit porting catalog (~970 units): which C
-  units are ported, to which crate, with benchmark status.
-- `lessons.md` — the 11 overhead families that made the first port
-  slow, and the refuted optimization levers. Read before judging idioms.
-- `perf-doctrine.md` — the performance rules crates are held to.
-- `beat-postgres.md` — the strategy doc for beating C.
-- `RENAME-MAP.md` — the cbstore→pgrcolumnar rename, in case old names appear.
+The `context/` directory of copied orientation docs (`GOAL.md`, `AGENTS.md`,
+`CATALOG.tsv`, `lessons.md`, `perf-doctrine.md`, `beat-postgres.md`,
+`RENAME-MAP.md`) is not present in this checkout. The available
+repository-level orientation docs include the root `README.md`, `AGENTS.md`,
+and `docs/production/GOALS.md`; see `docs/production/verification-gaps.md`.
 
 ## What a useful review produces
 
