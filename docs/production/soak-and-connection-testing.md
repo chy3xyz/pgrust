@@ -1,0 +1,691 @@
+# Connection-scale and memory soak testing
+
+Status: W8 deliverable (2026-12-22). Harness and methodology for measuring
+connection memory, admission behavior, and long-run RSS stability. This is a
+measurement asset, not a claim that the known risks are closed. It is not yet
+wired into CI (see [Gaps and unknowns](#gaps-and-unknowns)).
+
+## Why this exists
+
+`docs/production/GOALS.md:43-44` records the open connection/memory risks:
+
+- **~3 MB per connection vs the ≤1 MB target** (`GOALS.md:104-106`).
+- **5k-connection validation on Linux is pending** (D4 fleet legs;
+  `docs/design/connection-scaling.md:54,365-376`).
+- **An unresolved soak RSS-growth marker** (`GOALS.md:44`).
+- Admission gate + pooler interaction and a **24–72h soak** are part of G3
+  (`GOALS.md:104-110`); the G3 exit gate requires a **72h soak stable with
+  documented memory/latency**.
+
+The connection-scaling campaign landed substantial wins, but did not hit the
+≤1 MB bar. `docs/design/connection-scaling.md:15-39` reports warmed **3.46**
+and passivated **2.99** fp MB/conn on macOS against the ≤1 MB target; the
+remaining floor is allocator page geometry (mimalloc per-thread heaps), not
+caches. D4 Linux validation found **mechanisms PASS, memory numbers DO NOT
+TRANSFER**: Linux idle floor is ~6 MB/conn RSS (~4.3x the macOS fp numbers),
+plus an unresolved soak RSS-creep flag (`connection-scaling.md:9-13`). The
+measurement notes referenced there (`notes/connection-scaling-measurements.md`)
+are not present in this checkout (`docs/production/verification-gaps.md:45`),
+so the harness is the reproducible measurement path going forward.
+
+This document defines:
+
+1. How to run the soak harness and analyzer.
+2. The 24–72h soak matrix, ramp steps, and workload profiles.
+3. What to record and how pass/fail is decided.
+4. Linux host tuning for 5k connections.
+5. The pgrust GUCs/defaults that matter, with source paths.
+6. How to compare against C PostgreSQL 18.
+7. Explicit gaps and unknowns.
+
+## Harness files and quick start
+
+Files:
+
+- `scripts/soak/connection_soak.sh` — configurable soak driver (bash,
+  `set -euo pipefail`, `--help`, `--dry-run`/`--plan`).
+- `scripts/soak/soak_report.py` — stdlib-only analyzer (linear RSS slope,
+  per-connection memory estimate, threshold checks, summary JSON,
+  `--self-test` with synthetic CSVs).
+
+The driver assumes the server is already running. It never starts/stops the
+server, never edits `postgresql.conf`/GUCs/sysctls, never writes tables, and
+kills only the child PIDs it spawned. Workload queries are read-only:
+`--active-query` must start with `SELECT`, `WITH`, `VALUES`, `TABLE`, or
+`SHOW`, may not contain `;` inside, and is rejected if it contains write/DDL
+keywords (`INSERT`, `UPDATE`, `DELETE`, `DROP`, `ALTER`, `CREATE`, `TRUNCATE`,
+`GRANT`, `REVOKE`, `COPY`, `VACUUM`, `REFRESH`, `REINDEX`, `CLUSTER`, `MERGE`,
+`CALL`, `DO`, `LOCK`, `COMMENT`).
+
+### Quick commands
+
+```bash
+# Inspect the plan, tools, prerequisite warnings, and Linux tuning notes.
+scripts/soak/connection_soak.sh --dry-run \
+  --host 127.0.0.1 --port 5432 --user postgres --db postgres \
+  --idle-conns 1000 --active-conns 64 --hold-seconds 24h \
+  --sample-interval 30 --ramp-steps 4 --ramp-interval 60 \
+  --output-dir /var/tmp/soak-1k-24h
+
+# 100 idle connections, 5-minute hold.
+scripts/soak/connection_soak.sh --idle-conns 100 --hold-seconds 300 \
+  --output-dir /var/tmp/soak-100
+
+# 5,000 idle connections on a tuned Linux host (server max_connections must
+# be > 5000 + reserved + 1 sampler; driver refuses otherwise).
+scripts/soak/connection_soak.sh --host 10.0.0.10 --port 5432 \
+  --user soak --db postgres \
+  --idle-conns 5000 --hold-seconds 24h --sample-interval 30 \
+  --server-pid "$(pgrep -x postgres)" --data-dir /var/lib/pgrust/data \
+  --server-log /var/log/pgrust/postgres.log \
+  --output-dir /var/tmp/soak-5k-idle
+
+# Mixed idle + read-only active workload (pgbench custom SELECT script).
+scripts/soak/connection_soak.sh --idle-conns 1000 --active-conns 64 \
+  --active-query 'SELECT count(*) FROM pg_class' \
+  --hold-seconds 24h --sample-interval 30 \
+  --output-dir /var/tmp/soak-1k-64a
+
+# Analyze an existing CSV standalone (exit 0 pass, 1 fail, 2 input error).
+python3 scripts/soak/soak_report.py --csv /var/tmp/soak-1k-24h/samples.csv \
+  --summary-json /var/tmp/soak-1k-24h/summary.json \
+  --target-conns 1064 --max-mb-per-conn 1.0 --max-slope-mb-per-hour 1.0
+
+# Synthetic analyzer unit tests (stdlib only, no server needed).
+python3 scripts/soak/soak_report.py --self-test
+```
+
+Exit codes: `0` soak completed and all checks passed; `1` soak completed but
+one or more thresholds/checks failed; `2` usage/configuration error; `3`
+prerequisite/runtime error (missing tool, no server, probe failure, analyzer
+failure).
+
+### What the driver does
+
+- Resolves `psql`/`pgbench` preferring explicit `--psql`/`--pgbench`, then
+  `--pg-bin`/`PG_BIN`, repo-local pgrust clients
+  (`target/release/psql`, `target/debug/psql`, `bin/psql`), PostgreSQL 18
+  paths (`/usr/lib/postgresql/18/bin`, `/usr/local/pgsql/bin`,
+  `/opt/homebrew/opt/postgresql@18/bin`, `/usr/local/opt/postgresql@18/bin`),
+  then `PATH`. `pgbench` is required for idle connections; active workload
+  falls back to `psql` `\watch` workers if `pgbench` is absent (best effort;
+  `pgbench` is recommended).
+- Discovers the server PID via `--server-pid`, or `--pgrep-pattern` (all
+  matching PIDs summed; use this for C PostgreSQL postmaster + backends), or
+  default `pgrep -x postgres`. Filters out its own shell/client processes.
+- Probes the server read-only (`SELECT 1`, `SELECT version()`, selected
+  `pg_settings`) and refuses to run if target + 1 sampler connection exceeds
+  `max_connections`, unless `--allow-over-max-connections` is passed. It
+  warns if the ordinary (non-reserved) ceiling is exceeded.
+- Checks client `ulimit -n` and `ulimit -u` against target connections + 256
+  headroom; warns on macOS when target > 2000 (~2048 thread ceiling per
+  process).
+- Writes `run-meta.json`, `samples.csv`, `logs/`, and `scripts/` under
+  `--output-dir` (refuses to reuse a non-empty output directory).
+- Samples `baseline` before load, `ramp`/`hold` during load, and `post` after
+  stopping its own workload children.
+- Runs `soak_report.py` to write `summary.json` and exits with the analyzer's
+  pass/fail code.
+
+Workload clients are started with `PGAPPNAME=connection_soak` so they do not
+accidentally match pgrust's default `pgrust.admission_bypass_applications`
+list (which includes interactive tools such as `psql`; `pgbench` is not in the
+list — `connection-scaling.md:351-358`). The sampling `psql` keeps its default
+application name so, when the soak user is a superuser, it can still bypass a
+full connection queue to take samples. Note the corollary: admission-gate
+(`max_active_queries`) tests must use a **non-superuser** role because
+superusers and replication connections are exempt from D1
+(`crates/backend/tcop/postgres/src/admission.rs:66-78`).
+
+### Sampling and outputs
+
+Per-interval CSV columns (`samples.csv`):
+
+- Identity/time: `timestamp`, `epoch`, `elapsed_s`, `phase`
+  (`baseline`/`ramp`/`hold`/`post`), `target_idle`, `target_active`,
+  `target_conns`.
+- Server process: `server_pids`, `server_processes`, `server_alive`, `rss_kb`,
+  `pss_kb` (Linux `/proc/<pid>/smaps_rollup`; empty on macOS), `threads`
+  (`/proc/<pid>/status` on Linux; `ps -M` on macOS).
+- Connections (`pg_stat_activity` if available): `activity_ok`, `conns_total`,
+  `conns_active`, `conns_idle`, `conns_idle_in_tx`,
+  `conns_admission_waiting` (wait event type `Extension`, event
+  `MaxActiveQueries`). The view is defined in
+  `crates/bin/initdb/share/system_views.sql:878-904`.
+- Admission/queue (`pgrust: admission stats` if available):
+  `admission_stats_ok`, `admission_active`, `admission_waiters`,
+  `admission_total_waits`, `admission_total_wait_ms`, `connqueue_queued`,
+  `connqueue_total_queued`, `connqueue_served`, `connqueue_timeouts`,
+  `connqueue_hangups`. The debug command and NOTICE format are in
+  `crates/backend/tcop/postgres/src/simple_query.rs:436-450`; counters come
+  from `crates/backend/tcop/postgres/src/admission.rs` and
+  `crates/backend/storage/lmgr/lmgr_proc/src/connqueue.rs`. On C PostgreSQL
+  this command is unavailable and the fields are empty; that is expected.
+- Errors/timeouts: `errors_delta`, `errors_total` (cumulative matching client
+  log lines: `ERROR:`, `FATAL:`, `PANIC:`, timeout/connection failure, out of
+  memory), `timeouts_delta`, `timeouts_total` (cumulative connection-queue
+  timeouts from admission stats when available), `sampler_errors_total`
+  (`pg_stat_activity` sampling failures), optional `server_errors_total` and
+  `query_cancels_total` (tail of `--server-log` from its start-of-run offset;
+  counts `ERROR:/FATAL:/PANIC:/out of memory/terminating connection` and
+  `canceling statement`).
+- Disk: `disk_used_kb`, `disk_avail_kb`, `disk_used_pct` for `--data-dir` (or
+  output dir if no data dir), plus `data_dir_kb` (`du -sk` of `--data-dir`
+  when provided).
+
+`summary.json` (schema `pgrust-soak-summary/1`) records baseline, peak, end,
+steady-state (hold median) RSS, linear RSS slope (`slope_mb_per_hour`,
+`slope_mb_per_day`, R², points, basis), `mb_per_conn` and
+`mb_per_conn_peak`, errors/timeouts/cancels, thresholds, per-check pass/fail,
+overall `pass`, notes, and embedded `run-meta.json` (config, tool versions,
+server version/GUC snapshot, host `uname`, ulimits).
+
+Thresholds (configurable):
+
+| Check | CLI option | Default | Meaning |
+|---|---|---|---|
+| Per-connection memory | `--max-mb-per-conn` | `1.0` | `(median hold RSS − baseline RSS) / 1024 / target_conns`; `mb_per_conn_peak` is also reported but not gated |
+| RSS slope | `--max-slope-mb-per-hour` | `1.0` | OLS slope of RSS MB vs elapsed hours over hold samples (fallback: load/all rows) |
+| Client errors | `--max-errors` | `0` | Final cumulative `errors_total` |
+| Queue timeouts | `--max-timeouts` | `0` | Final cumulative `timeouts_total` |
+| Samples | — | `>= 2` | At least two RSS samples |
+| Server alive | — | alive | No sample with `server_alive=0` |
+
+The analyzer skips rows without valid `rss_kb`; missing optional columns are
+reported in `notes` and do not crash it. PSS and admission/queue counters are
+optional because macOS lacks PSS and C PostgreSQL lacks the pgrust debug
+command.
+
+## Methodology
+
+### Environment pinning and preconditions
+
+Record in the run output / report (the driver embeds most of this in
+`run-meta.json`):
+
+- pgrust (or C PostgreSQL 18) build/commit and binary path; `SELECT version()`.
+- Host: CPU model/count, RAM, kernel (`uname -a`), virtualization/bare metal,
+  storage, THP/overcommit/swappiness/cgroup v2 memory limit.
+- Client placement (same host loopback vs separate host/network); client
+  `ulimit -n`/`ulimit -u`; `PG_BIN`/client versions.
+- Server config: `max_connections`, `superuser_reserved_connections`,
+  `reserved_connections`, `max_active_queries`, `connection_queue_size`,
+  `connection_queue_timeout`, `idle_passivate_timeout`,
+  `idle_passivate_stack`, `shared_catalog_cache`, `catcache_size_limit`,
+  `relcache_size_limit`, `io_method`, `shared_buffers`, `work_mem`,
+  `max_stack_depth`, and memory-watchdog/budget GUCs. Use a fixed config per
+  matrix row; do not change server config mid-run.
+- `ulimit -s 65520`, `RUST_MIN_STACK=33554432`, `-c io_method=sync`,
+  `-c max_stack_depth=60000` are the documented pgrust startup settings
+  (`README.md:97-104,192-199,360-363`).
+
+Use a dedicated server/cluster for soaks. The driver counts all client
+backends in `pg_stat_activity` (excluding its own sampler connection), so
+unrelated clients contaminate connection counts and memory readings.
+
+### Phases, warm-up, and passivation
+
+1. **Baseline**: one sample before any workload clients are spawned. This is
+   the RSS floor of the running server with no soak connections (but includes
+   whatever caches/buffers are already warm). Record it; do not compare
+   against a cold process after restart unless the run starts immediately
+   after server start.
+2. **Ramp**: spawn idle/active clients in equal steps
+   (`--ramp-steps`, `--ramp-interval`). Ramp steps let you observe connect
+   bursts and admission queueing; for D4 the recommended steps are
+   0 → 100 → 500 → 1,000 → 2,000 → 5,000 connections (or at least
+   100 → 1k → 5k) with a short settle at each step.
+3. **Hold**: keep clients open for `--hold-seconds`. For idle profiles the
+   pgbench script is `SELECT 1;` followed by `\sleep 5`, so connections are
+   open and idle most of the time. Passivation happens after
+   `idle_passivate_timeout` (default 60s; see GUC table); record both the
+   warmed phase and the passivated floor (use a sample interval ≤30s and
+   note the passivation time). Warmed memory is what a burst of new sessions
+   pays before passivation; passivated memory is the long-idle steady state.
+4. **Post**: stop only the driver's own children, wait briefly, and sample
+   again. `end` in the summary is the last RSS sample (post-load); the
+   difference from baseline shows retained memory after clients disconnect.
+5. **Reactivation (optional, separate script)**: after passivation, send one
+   catalog-heavy read query on idle sessions and record the reactivation
+   latency/peak; `connection-scaling.md:304-307` reports ~4ms worst probe on
+   macOS. The current driver does not implement a reactivation burst.
+
+### Connection ramp steps
+
+- Use `--ramp-steps`/`--ramp-interval` for linear steps; for a specific
+  sequence (100/1k/5k) run separate matrix rows or a short custom ramp.
+- Watch `conns_total` vs target during ramp: pgbench/psql connection setup
+  can lag; if `conns_total` never reaches target, the MB/conn estimate is
+  diluted. The analyzer uses the configured target (`target_conns`), not
+  observed connections; check the CSV connection columns for the achieved
+  count.
+- For queue testing, intentionally set target > `max_connections - band`
+  with `connection_queue_size > 0` and `--allow-over-max-connections`; expect
+  queueing and possibly 53300 timeouts after `connection_queue_timeout`.
+  Remember D6 queue waiters are parked before PGPROC allocation, so they do
+  not appear in `pg_stat_activity`; `pgrust: admission stats`
+  (`connqueue_queued`, `total_queued`, `served`, `timeouts`, `hangups`) is
+  the authoritative source. `connection_queue_size=0` restores immediate
+  53300 at the ceiling (`connection-scaling.md:317-363`).
+- For admission-gate testing, set `max_active_queries` > 0 and run active
+  clients as a **non-superuser** role; superusers/replication bypass D1.
+  Waiters appear in `pg_stat_activity` as `Extension` / `MaxActiveQueries`
+  (`admission.rs:88-90`) and counters via `pgrust: admission stats`. The gate
+  is transaction-grain: a transaction holds its slot until transaction end
+  (`admission.rs:1-78`; `connection-scaling.md:107-129`).
+
+### Workload profiles
+
+| Profile | Driver settings | Query/behavior | Notes |
+|---|---|---|---|
+| Idle floor | `--idle-conns N --active-conns 0` | pgbench custom script `SELECT 1; \sleep 5` | Idle connections stay open; sample after passivation for idle floor. Requires pgbench. |
+| Warmed idle | same, short hold (< `idle_passivate_timeout`) or sample during ramp/hold before 60s | same | Captures warmed per-connection memory (cache estate); compare with passivated. |
+| Active read | `--active-conns N --active-query 'SELECT ...'` | pgbench `-f active.sql` (`SELECT 1;` default); read-only | Use a representative read query (e.g. catalog count or analytical SELECT on a prepared read-only fixture). No DDL/DML. |
+| Mixed | `--idle-conns N --active-conns M` | idle + active clients | D4 gate: 2k/5k idle + 64 active; tps@64-active flat within 5% from 0 to 5k idle (`connection-scaling.md:372-376`). |
+| Admission gate | mixed with server `max_active_queries=16`, non-superuser | active transactions > gate | Expect queueing, no starvation; p99 should improve or not regress vs ungated; zero errors/timeouts with sufficient timeout. |
+| Connection queue burst | target > max_connections, `connection_queue_size>0`, `--allow-over-max-connections` | short burst/ramp | Zero errors if queue fits; timeout leg exercises 53300 after `connection_queue_timeout`. D6 e2e coverage is `scripts/release/connqueue-bypass-e2e.sh` per design doc. |
+| Memory pressure / cancel (lab) | read-only large sort/hash join or test-only `pgrust.memory_watchdog_test_hog` in a disposable lab | read-only; no destructive DDL | Verify memory watchdog/cancel logs and `query_cancels_total`; not a normal production soak profile. |
+
+No workload profile may run destructive DDL or modify data. The driver only
+supports a single read-only `--active-query`; for a complex read-only pgbench
+script, adapt the generated `scripts/active.sql` in a separate lab harness
+(and keep the same read-only rule).
+
+## 24–72h soak matrix
+
+Run each row on a pinned host/config, archive the whole output directory, and
+compare against the baseline row and C PostgreSQL 18 where applicable.
+
+| ID | Connections (idle + active) | Duration | Workload | Primary purpose / gate |
+|---|---|---|---|---|
+| S0 | 0 + 0 (baseline; driver requires >0, so use a minimal 1-connection baseline or separate server baseline sample) | 1–24h | idle server | RSS floor, background cache/allocator drift, no-connection stability |
+| S1 | 100 idle | 24h | idle hold | Warmed vs passivated MB/conn; small-scale regression gate |
+| S2 | 1,000 idle | 24h | idle hold | Mid-scale MB/conn, thread/fd behavior, passivation floor |
+| S3 | 5,000 idle | 24h | idle hold | **Linux only**; D4 5k idle leg; RSS/PSS floor, thread ceiling, admission queue not active |
+| S4 | 100 idle + 16 active | 24h | read-only `SELECT` | Mixed workload baseline; p99 if available |
+| S5 | 1,000 idle + 64 active | 24h | read-only `SELECT` | D4-like mixed scaling; admission gate optional |
+| S6 | 5,000 idle + 64 active | **72h** | read-only `SELECT` | **G3 release gate**: stable memory/latency; D4 tps@64 flat within 5% from 0 to 5k idle; Linux only |
+| S7 | 1,000 idle + 64 active, `max_active_queries=16`, non-superuser | 24h | read-only transactions | Admission gate fairness/no starvation; queue depth/time; no errors |
+| S8 | burst over ceiling with `connection_queue_size` > 0 | 1–24h / burst | connect burst + active | D6 queueing, timeouts, hangups, reserved-slot bypass behavior |
+| S9 | 1,000 idle + 64 active (C PostgreSQL 18 reference) | 24h | same read-only profile | C comparison on identical host/config; PSS-aware process sum |
+
+Guidance:
+
+- **S0**: the driver currently requires at least one connection; for a true
+  0-connection server baseline, take a baseline RSS sample externally or run
+  a 1-idle-connection row and treat the pre-load `baseline` row as the floor.
+- **24h vs 72h**: 24h rows catch ramp/passivation issues and short-term
+  drift; 72h is required for the G3 release gate and to distinguish slow RSS
+  creep from noise. Repeat the release row at least twice on separate boots
+  before declaring stability.
+- **Sample interval**: 5–10s for ramp/short runs; 30–60s for 24–72h runs
+  (a 72h run at 30s is ~8,640 rows; at 5s ~51,840 rows). Keep the interval
+  fixed per row and record it.
+- **Repetitions**: at least 2 runs per matrix row for regression claims;
+  record run-to-run spread (peak/steady MB/conn and slope).
+- **Pooler interaction**: pgrust's design rejects a built-in transaction
+  pooler (`connection-scaling.md:64-70`). If an external pooler (e.g.
+  pgbouncer) is in front, run a separate matrix with the pooler and compare
+  session vs transaction pooling; the driver measures the server process
+  only, so record pooler process memory separately. Admission-gate behavior
+  is transaction-grain and matches transaction-pooling slot semantics
+  (`connection-scaling.md:114-129`).
+
+## What to record
+
+Minimum per run (summary JSON + CSV already capture most):
+
+- **RSS floor**: baseline RSS before load; warmed hold RSS; passivated RSS
+  after `idle_passivate_timeout` (record the time and sample). On Linux also
+  record **PSS** from `/proc/<pid>/smaps_rollup`; PSS is the fair metric when
+  shared pages exist (and is required for meaningful C PostgreSQL multi-process
+  comparison). On macOS PSS is unavailable; RSS only.
+- **Per-connection memory**: `(steady hold RSS − baseline RSS) / 1024 /
+  target_conns` (driver/analyzer `mb_per_conn`), plus `mb_per_conn_peak`.
+  Report both warmed and passivated values; do not quote a single number
+  without the phase and platform.
+- **RSS slope**: linear slope over hold phase in MB/hour (and MB/day), with
+  R² and number of points. Treat a positive slope with R² high and magnitude
+  above the configured threshold as a failure; also inspect residuals/phase
+  plot for step changes (passivation, compaction, cache warm-up) that a
+  single linear fit can smear.
+- **Query cancels**: `query_cancels_total` from `--server-log` (matches
+  `canceling statement`); also inspect server log for memory-watchdog
+  cancellations/out-of-memory messages (`pgrust.memory_cancel_threshold`
+  behavior). Expect 0 cancels in normal read-only soak rows; nonzero is only
+  expected in the memory-pressure lab profile.
+- **Errors/timeouts**: `errors_total` (client workload errors), `timeouts_total`
+  (D6 connection-queue timeouts), `connqueue_hangups`, `sampler_errors_total`,
+  `server_errors_total`. Record exact SQLSTATE/text for any non-zero count.
+  Zero client errors/timeouts is the normal soak requirement.
+- **Admission counters**: `admission_active`, `admission_waiters`,
+  `admission_total_waits`, `admission_total_wait_ms`, queue
+  queued/total/served/timeouts/hangups; note that D6 queued connections are
+  not in `pg_stat_activity` until they get a PGPROC.
+- **Connections/threads**: achieved `conns_total`/`conns_idle`/`conns_active`
+  from `pg_stat_activity`; server `threads` from proc sampling; process count
+  (pgrust expects 1 process; C PostgreSQL sums postmaster + backends).
+- **Disk**: filesystem used/available/percent for data dir and `du -sk` of
+  data dir; a read-only soak should show no meaningful data-dir growth
+  (WAL/checkpoint/temp effects should be explained).
+- **p99 latency (if available)**: the driver does not compute latency. When
+  needed, collect pgbench transaction logs (`pgbench -l --log-prefix ...`,
+  optionally `--sampling-rate` to bound size) or an external latency
+  collector, and record p50/p95/p99, tps, and failures per matrix row.
+  For admission-gate rows, compare p99 gated vs ungated (D1 gate:
+  `connection-scaling.md:144-147`); for D4, record tps at 64 active with 0 vs
+  5k idle connections (must stay within 5%).
+- **Environment**: host/kernel/CPU/RAM, client placement, pgrust build and
+  `SELECT version()`, server GUC snapshot, ulimits, THP/overcommit/cgroup,
+  exact command line, and any server log excerpts around anomalies.
+
+## Acceptance criteria
+
+### Per-run checks (automated by `soak_report.py`)
+
+A run passes only if all of these pass:
+
+1. `samples`: at least two valid RSS samples.
+2. `server_alive`: no sample shows the server process exited.
+3. `per_connection_memory`: `mb_per_conn <= --max-mb-per-conn` (default
+   `1.0` MB/conn, the G3 target). **Current known state**: the macOS campaign
+   measured 3.46 warmed / 2.99 passivated fp MB/conn
+   (`connection-scaling.md:15-39`), and the D4 Linux idle floor is ~6 MB/conn
+   RSS (`connection-scaling.md:9-13`), so current pgrust runs are expected to
+   **fail** this default gate until the floor work lands or the target is
+   formally revised. Do not hide that by raising the threshold in a release
+   report; record the threshold and exception explicitly.
+4. `rss_slope`: `slope_mb_per_hour <= --max-slope-mb-per-hour` (default
+   `1.0` MB/h). For the unresolved soak RSS-creep marker, tighten the release
+   gate (e.g. `0.5` MB/h or near-zero within noise) once a baseline is
+   established; record slope, R², and duration.
+5. `errors`: final `errors_total <= --max-errors` (default 0). Any non-zero
+   count must be triaged from logs; expected queue-timeout scenario rows may
+   set `--max-timeouts`/`--max-errors` explicitly and document why.
+6. `timeouts`: final `timeouts_total <= --max-timeouts` (default 0).
+7. Supplementary (not currently gated, inspect manually): `server_errors_total`
+   and `query_cancels_total` zero for normal rows; `sampler_errors_total` zero
+   (or explained); disk growth bounded; achieved connections equal target;
+   `conns_admission_waiting` and queue counters consistent with the scenario.
+
+### Release / G3 exit criteria
+
+From `GOALS.md:104-110` and `connection-scaling.md:100-105,365-376`:
+
+- **72h soak stable** with documented memory/latency (matrix S6): server alive,
+  zero unplanned client errors/timeouts/cancels, RSS slope within the agreed
+  threshold, no monotonic RSS creep unexplained by workload, p99/tps
+  documented.
+- **5k connections on Linux validated**: 5k idle + 64 active, mechanisms and
+  memory measured on the fleet; D4 gate **tps@64-active flat within 5% from
+  0 to 5k idle connections**.
+- **≤1 MB/connection target reached or revised target documented**:
+  `GOALS.md:104-105` says "reach ≤1 MB per connection target (or document the
+  revised target)"; the campaign's honest verdict is the bar is not hit yet
+  (`connection-scaling.md:15-39`). Until then, report the measured warmed and
+  passivated MB/conn by platform and the named floor causes.
+- **Soak RSS creep resolved**: the unresolved marker from the D4/notes
+  measurements must be reproduced by the harness and either fixed or bounded
+  with evidence (slope/R² over 72h, phase-separated warm-up/passivation).
+- **Admission gate + pooler interaction exercised**: D1 gate fairness/no
+  starvation and D6 queue behavior, plus a pooler comparison if a pooler is in
+  front; no permanent freezes; timeouts/53300 behavior matches documented
+  semantics.
+- **C PostgreSQL 18 comparison recorded** on identical hardware/config
+  (PSS-aware, same client workload): pgrust vs C MB/conn, slope, latency,
+  errors.
+
+For beta/regression gating before the target is met, treat the matrix as a
+**regression ratchet**: require no worse MB/conn/slope/error counts than the
+previous accepted baseline on the same platform/config, with the known
+target gaps listed explicitly. An automated gate must run the same command
+and thresholds; a report that cannot be reproduced from the repo does not
+count (`GOALS.md:21-25`).
+
+## Linux host tuning checklist (5k connections)
+
+Read-only notes; the driver never changes these. Inspect with `ulimit -n`,
+`ulimit -u`, `sysctl`, `/proc/sys/...`, `/sys/kernel/mm/transparent_hugepage/enabled`.
+
+### Client and server limits
+
+- **File descriptors**: raise client shell `ulimit -n` and server
+  `LimitNOFILE` to at least `target + 256` (use `65536` for 5k, plus headroom
+  for WAL/data files). `connection-scaling.md:383-386` notes one pgrust
+  process has one fd table and that 162 sessions already reserve 10,962 fds;
+  the referenced `docs/file-descriptors.md` is not present in this checkout.
+- **Threads/processes**: `ulimit -u` / systemd `LimitNPROC` >= `target + 256`;
+  `kernel.threads-max` > target (pgrust uses one thread per connection;
+  `carve-ratifications.md:130-164`, `connection-scaling.md:159-166`). Also
+  `kernel.pid_max` high enough if the client uses psql worker processes
+  (pgbench uses threads, not one process per connection).
+- **Stacks**: server start with `ulimit -s 65520`, `RUST_MIN_STACK=33554432`,
+  `-c max_stack_depth=60000` (`README.md:97-104,360-363`). Verify reserved
+  vs committed thread stacks; Linux default stack rlimit affects reservations.
+- **macOS**: per-process thread ceiling ~2,048 (`connection-scaling.md:54,89`);
+  5k validation must run on Linux. The driver warns for >2,000 target on
+  Darwin.
+
+### Network
+
+- `net.core.somaxconn` >= 4096 (8,192 for bursty 5k) and
+  `net.ipv4.tcp_max_syn_backlog` >= 4096; `net.core.netdev_max_backlog`
+  adequate for the NIC.
+- `net.ipv4.ip_local_port_range` wide enough for the client connection count
+  (e.g. `10000 65000` gives ~55k ports; a single host making 5k connections
+  plus reconnect churn needs headroom). Use `net.ipv4.tcp_tw_reuse=1` for
+  client-side churn if appropriate; keep server side sane.
+- `fs.file-max` and `fs.nr_open` above target + overhead; check
+  `cat /proc/sys/fs/file-max`.
+
+### Memory / VM
+
+- `vm.max_map_count` >= `target * 2` (each thread stack and mappings count).
+- `vm.overcommit_memory`: `0` (heuristic) or `1` (always overcommit) rather
+  than strict `2`, because thousands of thread stacks reserve virtual address
+  space without committing pages; record the setting and `CommitLimit`.
+- Transparent huge pages: prefer `madvise` or `never` for stable RSS/PSS
+  measurements; `always` can inflate RSS/PSS and confuse per-connection
+  comparisons. pgrust's `pgrust.buffer_pool_thp` default is `false`
+  (`crates/backend/utils/misc/guc_tables/src/tables.rs:1887`); if enabled,
+  record it.
+- Low `vm.swappiness` (e.g. 1–10) and adequate RAM; avoid swap-induced RSS
+  noise. In containers, record cgroup v2 `memory.max`/`memory.current`; the
+  pgrust memory watchdog defaults to the cgroup limit when
+  `pgrust.memory_watchdog_limit=0` (`tables.rs:2150`).
+
+### Server configuration for 5k
+
+- `max_connections` must exceed `target + superuser_reserved_connections +
+  reserved_connections + 1 sampler` (default `max_connections=100`,
+  `superuser_reserved_connections=3`, `reserved_connections=0`; raise is
+  deferred until D4, `connection-scaling.md:55,388-389`). The driver fails
+  fast if target+1 > `max_connections` (override only for intentional queue
+  tests with `--allow-over-max-connections`).
+- `io_method`: pgrust accepts `sync` and `worker` only; `io_uring` is
+  deliberately unlisted (`carve-ratifications.md:166-195`;
+  `crates/backend/storage/aio/aio_core/src/lib.rs:54-73,568-623`). Default is
+  `sync` in pgrust, diverging from C 18's `worker` default
+  (`tables.rs:2470-2473`); pin and record `io_method` for comparisons.
+- `shared_buffers` default 16384 blocks (8kB blocks = 128MB;
+  `tables.rs:1991`); size for host RAM and leave room for per-connection
+  memory and page cache.
+- `idle_passivate_timeout=60` default (`tables.rs:1983`) and
+  `idle_passivate_stack=on` default (`tables.rs:1903`); keep defaults for
+  standard matrix rows and record any change.
+- `max_active_queries=0` default (gate off; `tables.rs:1974`) and
+  `connection_queue_size=0` default (queue off; `tables.rs:1978`) unless the
+  matrix row specifically exercises D1/D6.
+
+## Known pgrust GUCs and defaults (from code)
+
+Line references are to this checkout. Context abbreviations: POSTMASTER =
+requires restart; SIGHUP = reload; USERSET = session/user; BACKEND = startup
+packet/backend.
+
+### Connections, admission, passivation, I/O
+
+| GUC | Context | Default | Behavior / notes | Source |
+|---|---|---|---|---|
+| `max_connections` | POSTMASTER | `100` | Max concurrent connections; max `MAX_BACKENDS=262143`; default raise deferred until D4 | `crates/backend/utils/misc/guc_tables/src/tables.rs:1969`; `consts.rs:139`; `connection-scaling.md:55` |
+| `superuser_reserved_connections` | POSTMASTER | `3` | Slots reserved for superusers; part of D6 bypass band | `tables.rs:1970` |
+| `reserved_connections` | POSTMASTER | `0` | Slots reserved for `pg_use_reserved_connections` roles; part of band | `tables.rs:1971` |
+| `max_active_queries` | SIGHUP | `0` (off) | D1 admission gate at **transaction grain**, FIFO; slot held to transaction end; superusers/replication exempt; waiters show as `Extension`/`MaxActiveQueries`; counters via `pgrust: admission stats` | `tables.rs:1974`; `crates/backend/tcop/postgres/src/admission.rs:1-95`; `simple_query.rs:436-450` |
+| `connection_queue_size` | POSTMASTER | `0` (off) | D6 bounded FIFO for over-limit connections; 0 = immediate SQLSTATE 53300; waiters beyond bound fail immediately; adds headroom to pmchild pool at boot | `tables.rs:1978`; `crates/backend/storage/lmgr/lmgr_proc/src/connqueue.rs:1-90` |
+| `connection_queue_timeout` | SIGHUP | `5000` ms | Max wait in D6 queue; 0 = wait forever; expiry raises 53300 | `tables.rs:1984`; `connqueue.rs:28-30` |
+| `pgrust.admission_bypass` | BACKEND | `off` | Startup-packet claim to skip queue (verified after auth; only superuser/`pg_use_reserved_connections` gets reserved band); no effect when queue size 0 | `tables.rs:1904-1914` |
+| `pgrust.admission_bypass_applications` | SIGHUP | interactive/admin tool prefixes (psql, pgcli, pgAdmin, ...; never pgbench/drivers/poolers) | Case-insensitive startup `application_name` prefix claim | `tables.rs:2376-2383`; `connection-scaling.md:351-358` |
+| `idle_passivate_timeout` | SIGHUP | `60` s | After idle outside transaction, passivate caches (drop L1 relcache/catcache/generic plan bodies; return retained allocator memory); 0 disables | `tables.rs:1983`; `crates/backend/tcop/postgres/src/passivate.rs:1-63` |
+| `idle_passivate_stack` | SIGHUP | `on` | Release dirty idle thread-stack pages below parked frame at passivation (Linux `MADV_DONTNEED`, macOS `MADV_FREE_REUSABLE`); no effect if timeout 0 | `tables.rs:1903`; `connection-scaling.md:27-30` |
+| `catcache_size_limit` | SIGHUP | `2048` | Per-session catcache tuple cap (0=off); trims at idle point | `tables.rs:1988` |
+| `relcache_size_limit` | SIGHUP | `512` | Per-session relcache entry cap (0=off); LRU eviction | `tables.rs:1989` |
+| `shared_catalog_cache` | POSTMASTER | `on` | Shared L2 immutable catalog/relcache cores; off = private caches like stock PG | `tables.rs:1915` |
+| `io_method` | POSTMASTER | `sync` | Options only `sync`, `worker`; `io_uring` unlisted; pgrust default `sync` vs C 18 `worker` | `tables.rs:2470-2473`; `carve-ratifications.md:166-195`; `crates/backend/storage/aio/aio_core/src/lib.rs:54-73,568-623` |
+| `shared_buffers` | POSTMASTER | `16384` blocks (128 MB) | GUC unit blocks (8kB) | `tables.rs:1991` |
+| `work_mem` | USERSET | `4096` kB | Per-operation sort/hash workspace | `tables.rs:2008` |
+| `max_stack_depth` | SUSET | `100` kB | README startup uses `-c max_stack_depth=60000` with `ulimit -s 65520` and `RUST_MIN_STACK=33554432` | `tables.rs:2011`; `README.md:97-104,360-363` |
+
+### Memory budget, watchdog, and cancel behavior
+
+| GUC | Context | Default | Behavior / notes | Source |
+|---|---|---|---|---|
+| `pgrust.memory_watchdog` | SIGHUP | `on` | Postmaster memory sampler; logs ledgers/context dumps at thresholds; idles after one boot line with no limit/cgroup | `tables.rs:1881-1889` |
+| `pgrust.memory_watchdog_dump` | SIGHUP | `on` | On breach, request memory-context dumps from live backends | `tables.rs:1916-1919` |
+| `pgrust.memory_watchdog_interval` | SIGHUP | `1000` ms | Sampler cadence | `tables.rs:2143` |
+| `pgrust.memory_watchdog_threshold` | SIGHUP | `80` % | Base warning tier; escalation T, T+(100−T)/2, T+3(100−T)/4 | `tables.rs:2144` |
+| `pgrust.memory_watchdog_limit` | SIGHUP | `0` (MB) | 0 = use cgroup v2 `memory.max`; else physical memory (limit for thresholds) | `tables.rs:2150` |
+| `pgrust.memory_target` | SIGHUP | `0` (MB) | 0 = derived from limit less OS reserve/page-cache floor, capped by governor bar; setting only lowers it | `tables.rs:2151` |
+| `pgrust.memory_cancel_threshold` | SIGHUP | `90` % | Past this % of limit, cancel running statement holding most memory (≥32 MB) with out-of-memory error; 0=off | `tables.rs:2149` |
+| `pgrust.memory_cancel_rule` | SIGHUP | `threshold` | `threshold` (default) or `projection`; threshold cancel remains backstop | `tables.rs:2418` |
+| `pgrust.memory_governor_threshold` | SIGHUP | `0` % (off) | Allocation failure (53200) past % of limit; 0=off | `tables.rs:2147` |
+| `pgrust.statement_mem_limit` | USERSET | `0` kB (off) | Per-statement memory-context cap across its threads; 0=off | `tables.rs:2148` |
+| `pgrust.memory_release_threshold` | SIGHUP | `65536` kB | Freed bytes after statement peak above which memory is returned to OS before next command; 0=disables | `tables.rs:2156` |
+| `pgrust.memory_ladder` | SIGHUP | `off` | `off`/`shadow`/`on` memory ladder decisions; `on` makes ladder decide cancels | `tables.rs:2419` |
+| `pgrust.memory_broker` | SIGHUP | `advise` | `off`/`advise`/`on` one memory budget; `advise` computes/reports without applying | `tables.rs:2469` |
+| `pgrust.memory_broker_actuators` | SIGHUP | `all` | Reclaimer/caches/work_pool/part_cache/shared_buffers when broker on | `tables.rs:2368` |
+| `pgrust.memory_revoke` | SIGHUP | `off` | Ladder may ask statements to spill | `tables.rs:1890` |
+| `pgrust.memory_ledger_v2` | SIGHUP | `off` | Rank cancels by owner-held bytes | `tables.rs:1891` |
+| `pgrust.memory_page_cache_floor_mb` / `pgrust.memory_reserve_mb` | SIGHUP | `0` / `0` | 0 = derived OS reserve / page-cache floor in budget | `tables.rs:2153-2154` |
+| `pgrust.condition_cache_size` | USERSET | `-1` (derived) | Columnar condition-cache budget; -1 = 1/64 machine RAM capped by Gravity grant pool | `tables.rs:2141` |
+| `pgrust.buffer_pool_thp` | POSTMASTER | `off` | Linux-only request for THP on buffer-pool reservation; refuses start elsewhere | `tables.rs:1887` |
+| `pgrust.memory_watchdog_test_hog` | SUSET | `0` MB | Test-only leak/plain-heap hog for watchdog tests; not for production soak | `tables.rs:2167` |
+
+Observability helpers (not GUCs):
+
+- `pgrust: admission stats` — read-only debug command returning one NOTICE
+  with D1/D6 counters (`simple_query.rs:436-450,496`); parsed by the driver.
+- `pgrust: memctx` — superuser-gated memory-census dump (`simple_query.rs:248-258,502`);
+  not sampled by the driver.
+- `scripts/memory-broker-views.sql` — optional SQL to create memory broker
+  views over internal builtins; requires DDL, so the soak driver does not
+  apply it. A separate superuser setup can create them for extra memory
+  introspection.
+- `pg_stat_activity` columns `state`, `wait_event_type`, `wait_event`,
+  `application_name`, `backend_type`, `query` (`system_views.sql:878-904`).
+
+## Comparing against C PostgreSQL 18
+
+Run the same matrix row on C PostgreSQL 18 on identical hardware/config and
+client placement. Pin the comparison:
+
+1. **Same host/config**: same CPU/RAM/kernel/THP/ulimits, same client host
+   (loopback vs network), same client binaries (PG18 `psql`/`pgbench`), same
+   `max_connections`, `shared_buffers`, `work_mem`, `max_stack_depth`.
+2. **Server encoding**: pgrust accepts only UTF8 server encoding
+   (`carve-ratifications.md:362-391`); initialize C with
+   `initdb --encoding=UTF8` and use the same database/schema/data fixture.
+3. **`io_method`**: pin explicitly on both sides (e.g. `io_method=sync`) or
+   record the divergence: pgrust defaults to `sync`, C 18 defaults to
+   `worker` (`carve-ratifications.md:166-195`; `tables.rs:2470-2473`).
+4. **Process model**: pgrust backends are threads in one process
+   (`carve-ratifications.md:130-164`); C PostgreSQL is postmaster + per-backend
+   processes. With `--server-pid` on C you measure only the postmaster, not
+   the backends. Use `--pgrep-pattern` to match all server processes (verify
+   `server_processes` > 1 in CSV), and prefer **PSS** on Linux: summing RSS
+   across C processes double-counts shared buffers; PSS apportions shared
+   pages. pgrust's single process RSS is its whole footprint (PSS ~ RSS unless
+   shared mappings). Record `server_processes` and whether PSS was available.
+5. **GUC parity**: C 18 has no `max_active_queries`, `connection_queue_size`,
+   `idle_passivate_timeout`, `shared_catalog_cache`, `catcache_size_limit`,
+   `relcache_size_limit`, or `pgrust.*` memory GUCs. `pgrust: admission stats`
+   is unavailable on C; the analyzer notes empty admission columns and gates
+   errors/timeouts from client logs. For pooler/admission comparison, run C
+   with pgbouncer (separate process memory) and pgrust with D1/D6; do not
+   compare gated pgrust against ungated C without stating it.
+6. **Same matrix and thresholds**: run S1/S2/S5/S6 on both, same sample
+   interval/hold/ramp, compare warmed/passivated MB/conn, RSS slope, p99/tps
+   (if collected), errors/timeouts, and disk. Record C's baseline RSS floor
+   too (shared_buffers + postmaster).
+7. **Known baseline from campaign**: Phase 0 measured pgrust warmed 3.2–4.4
+   vs C 8.6–14.1 MB/conn on macOS (`connection-scaling.md:41-44,80-98`);
+   reconnect/connect ~1ms both; idle tps flat at 400 both. Treat those as
+   historical macOS data points, not substitutes for a fresh Linux run.
+
+## Gaps and unknowns
+
+- **Target not met**: pgrust is ~3 MB/conn on macOS (3.46 warmed / 2.99
+  passivated fp) vs ≤1 MB target; Linux D4 idle floor reported ~6 MB/conn RSS
+  and an unresolved soak RSS-creep marker (`connection-scaling.md:9-39`;
+  `GOALS.md:43-44`). This harness measures the gap; it does not close it.
+- **5k Linux validation pending**: D4 fleet legs (2k/5k idle + 64 active)
+  are still pending (`connection-scaling.md:54,365-376`). The driver checks
+  `max_connections`/ulimits and warns on macOS >2k, but it cannot validate
+  kernel/thread/fd ceilings on the target host by itself.
+- **Measurement notes missing**: `notes/connection-scaling-measurements.md`
+  (and the `notes/` tree) is referenced by the design doc but absent in this
+  checkout (`verification-gaps.md:45`); `docs/file-descriptors.md` referenced
+  at `connection-scaling.md:383` is also absent. Historical numbers cited here
+  are therefore documentation claims until reproduced by this harness.
+- **Not wired into CI**: W8 adds standalone scripts/docs; nightly/CI wiring
+  and a provisioned Linux soak host are follow-up (W1/W11). A verification
+  asset not wired into an automated gate does not count as evidence
+  (`GOALS.md:23`).
+- **No server lifecycle**: driver assumes an already-running server and does
+  not restart, initialize, or configure it. `pgrust` has no native `pg_ctl`
+  (`GOALS.md:41-43`); use the documented foreground start or an external
+  supervisor.
+- **pgbench availability**: pgrust release tarballs carry `postgres`,
+  `initdb`, and `psql` (`README.md:57-59`); `pgbench` comes from PG18 client
+  tools. Idle connections require `pgbench`; active fallback to `psql \watch`
+  is best effort and may show fewer active samples than pgbench.
+- **PSS on macOS**: unavailable; macOS numbers are RSS only and cannot be
+  compared one-to-one with Linux PSS. `ps -M` thread counts may be permission
+  sensitive for other users' processes.
+- **Optional stats**: `pgrust: admission stats` is an internal debug command
+  whose NOTICE text is not a stable public API; the driver parses it
+  defensively and marks unavailable on C PostgreSQL. D6 queue waiters have no
+  PGPROC and therefore do not appear in `pg_stat_activity`; only the stats
+  counters show them. `pg_stat_activity` counts require the view/permission
+  and exclude the sampler connection via `pid <> pg_backend_pid()`.
+- **Admission gate exemptions**: superusers and replication connections are
+  exempt from `max_active_queries`; run D1 gate rows as a non-superuser role.
+  With a full connection queue, a non-superuser sampler using psql's default
+  application name may be refused; use a superuser for queue-only sampling or
+  accept `sampler_errors_total` on overload rows and document it.
+- **Server log tailing**: `--server-log` counts only new lines from its
+  start-of-run offset, matches fixed regexes, and does not handle log rotation
+  beyond offset reset on shrink. Query cancels/memory watchdog messages are
+  only visible if the server logs them; configure `log_min_messages`/logging
+  appropriately in the soak config.
+- **p99 latency not computed**: driver collects errors/timeouts and memory
+  only. Use pgbench `-l` (with `--sampling-rate`) or an external collector and
+  attach p50/p95/p99/tps to the report manually.
+- **Memory broker views/census**: driver does not create
+  `scripts/memory-broker-views.sql` objects (would require DDL) and does not
+  call superuser-gated `pgrust: memctx`; per-account/owner memory breakdown
+  needs a separate setup/run.
+- **Sampling limitations**: linear slope is sensitive to phase changes
+  (passivation, cache warm-up, compaction); inspect the CSV/plots and use
+  phase-separated analysis. RSS includes allocator-retained pages and OS page
+  cache for the process; PSS only exists on Linux. `mb_per_conn` uses the
+  configured target connection count; verify achieved connections in CSV.
+- **C comparison caveats**: process-sum RSS double-counts shared memory;
+  `io_method` defaults differ; pgrust-only admission/memory GUCs have no C
+  equivalents; C lacks pgrust's D1/D6 features. Document all differences with
+  the comparison.
+- **`max_connections` default remains 100**: raising it is deferred until D4
+  (`connection-scaling.md:55,388-389`); 1k/5k runs require explicit server
+  configuration, which the driver checks but never changes.
+- **`io_method`**: only `sync` and `worker`; `io_uring` is unlisted pending its
+  lane (`carve-ratifications.md:166-195`). Soak results are for the chosen
+  method; record it.
