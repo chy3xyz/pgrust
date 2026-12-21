@@ -95,6 +95,53 @@ jobs:
       - name: Security/panic static ratchet (unsafe, unwrap/expect, panic!)
         run: scripts/ci/verify-all.sh --lane security-ratchet
 
+  native-pg18-drills:
+    name: native PostgreSQL 18 reference drills (Docker postgres:18)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - name: Validate native-pg18-drills script syntax
+        run: bash -n scripts/ci/native-pg18-drills.sh
+      - name: Run native PostgreSQL 18 reference drills in postgres:18
+        shell: bash
+        run: |
+          set -euo pipefail
+          out_dir="$RUNNER_TEMP/native-pg18-drills-report"
+          mkdir -p "$out_dir"
+          chmod 0777 "$out_dir"
+          docker pull postgres:18
+          set +e
+          docker run --rm \
+            --user postgres \
+            --network none \
+            --tmpfs /tmp:rw,exec,nosuid,nodev,size=1g \
+            -e HOME=/tmp \
+            -e TMPDIR=/tmp \
+            -v "$GITHUB_WORKSPACE:/repo:ro" \
+            -v "$out_dir:/out:rw" \
+            -w /repo \
+            postgres:18 \
+            bash scripts/ci/native-pg18-drills.sh \
+              --report /out/native-pg18-drills.md \
+              --json-report /out/native-pg18-drills.json \
+              --timeout 120
+          rc=$?
+          set -e
+          if [ -f "$out_dir/native-pg18-drills.md" ]; then
+            cat "$out_dir/native-pg18-drills.md" >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "::warning title=Native PG18 drill report missing::native-pg18-drills.sh exited $rc without writing a markdown report"
+          fi
+          exit "$rc"
+      - name: Upload native PG18 drill report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: native-pg18-drills-report
+          path: ${{ runner.temp }}/native-pg18-drills-report
+          if-no-files-found: warn
+
   workspace-hygiene:
     name: workspace hygiene (workspace-deps + test-registry)
     runs-on: ubuntu-24.04
