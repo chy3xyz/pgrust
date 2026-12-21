@@ -13,6 +13,11 @@ A live run was subsequently executed on macOS arm64 against a dev-profile build
 [Current results](#current-results). PITR and long soak remain explicit SKIPs.
 pgrust remains `v0.4-beta` and is not recommended for production use.
 
+A scheduled Linux CI job (`.github/workflows/live-smoke.yml`, W29) wires a
+subset of the harness on GitHub Actions `ubuntu-24.04`; it has not yet been
+executed, so no GitHub Actions run evidence exists yet (see
+[Integration status](#integration-status)).
+
 ## What the harness verifies
 
 The script starts one disposable pgrust cluster under a fresh `mktemp -d` run
@@ -215,11 +220,43 @@ failover, upgrade drill, and full columnar/compaction tests remain unexecuted;
 official PostgreSQL 18.7 tools were used for backup/restore into native PG18
 only and are not pgrust server evidence.
 
+## Integration status
+
+- Workflow: `.github/workflows/live-smoke.yml` (W29; weekly Sunday 04:17 UTC +
+  `workflow_dispatch`, single `live-smoke` job on `ubuntu-24.04`,
+  `timeout-minutes: 60`, `permissions: contents: read`, concurrency group
+  `live-smoke-${{ github.ref }}`).
+- Build: installs Rust 1.96.0 + `Swatinem/rust-cache@v2`
+  (`shared-key: live-smoke`); apt installs
+  `build-essential pkg-config libre2-dev libssl-dev`; runs
+  `bash -n scripts/ci/live-pgrust-drills.sh`; then
+  `cargo build --locked --profile fast-profile -p main_main -p initdb -p psql`
+  with default features only. No `main_main/full`: the Snowball stemmers,
+  extra contrib extensions, and vendored OpenSSL are skipped; `native-code`,
+  `pagepool-global`, and `pgrcolumnar` are included (columnar is not
+  feature-gated).
+- Live run: `scripts/ci/live-pgrust-drills.sh --bin-dir target/fast-profile
+  --modes core,columnar,health,supervisor --timeout 180 --report
+  "$RUNNER_TEMP/pgrust-live-report.md" --json-report
+  "$RUNNER_TEMP/pgrust-live-report.json"`; the Markdown report is appended to
+  `$GITHUB_STEP_SUMMARY`, and both reports are uploaded as the
+  `live-pgrust-report` artifact (`if: always()`).
+- Covered: `core`, `columnar`, `health`, `supervisor` (`--check` configuration
+  validation only).
+- Not CI-wired here: `backup-restore` (omitted from `--modes`; needs official
+  PostgreSQL 18 tools), `pitr` (gated/experimental), replication/failover,
+  upgrade, long soak, crash injection, the shipped `main_main/full`
+  dist-profile release build (release workflow), and Linux aarch64.
+- Status: **workflow added, not yet executed on GitHub Actions.** No GitHub
+  Actions run result or artifact is recorded in this checkout; the macOS live
+  run below remains the only recorded live execution.
+
 ## Integration path for nightly CI
 
-This worktree intentionally does not modify `.github/workflows/**`,
-`scripts/ci/verify-all.sh`, or other existing files. Once a nightly or release
-artifact/binary build job exists, wire the harness in a follow-up change:
+The W22 worktree intentionally did not modify `.github/workflows/**`,
+`scripts/ci/verify-all.sh`, or other existing files. W29 adds the scheduled
+`live-smoke` workflow described above for the `core,columnar,health,supervisor`
+subset; the remaining follow-ups are:
 
 1. Add a build/artifact job that compiles pgrust (for example
    `cargo build --locked --profile fast-profile -p main_main -p initdb -p psql`

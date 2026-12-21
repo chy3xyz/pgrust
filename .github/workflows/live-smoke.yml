@@ -1,0 +1,119 @@
+name: Linux live pgrust smoke
+
+# Scheduled Linux (Ubuntu 24.04 x86_64) live smoke: builds pgrust from this
+# checkout and runs scripts/ci/live-pgrust-drills.sh against the resulting
+# binaries. Complements .github/workflows/nightly.yml (static/offline gates +
+# native PostgreSQL 18 reference drills) and .github/workflows/macos.yml
+# (macOS static gates).
+#
+# Schedule: weekly (Sunday 04:17 UTC), offset from nightly.yml (03:17 UTC) and
+# macos.yml (03:47 UTC). A cold fast-profile build of this large workspace is
+# expensive, so the smoke runs weekly plus workflow_dispatch rather than
+# nightly; manual dispatch is available for release/PR validation.
+#
+# Covered by this job (modes core,columnar,health,supervisor):
+#   - core: version/server_encoding, DDL/DML, transaction rollback, basic
+#     types/aggregates/join/sort, UTF8 text and the UTF8-only encoding gate
+#   - columnar: pgrcolumnar access method + insert/select/update/delete
+#   - health: deploy/monitoring/healthcheck.sh --json against the live cluster
+#   - supervisor: deploy/supervisor/pgrust-supervisor.sh --check
+#
+# Build profile/features: `--profile fast-profile` (inherits release, lto=false,
+# codegen-units=16) with default features only. Default features include
+# native-code and pagepool-global; pgrcolumnar is unconditional in the
+# postmaster, so plain builds cover columnar. Skipping `main_main/full` avoids
+# the Snowball stemmers (~218k lines), extra contrib extensions and the
+# vendored OpenSSL build, keeping the job inside the 60-minute timeout. The
+# shipped `main_main/full` dist-profile release build is covered by the release
+# workflow, not here. Default features link the system OpenSSL, hence
+# libssl-dev/pkg-config; fast-profile is release-family and requires libre2-dev.
+#
+# NOT covered here:
+#   - backup-restore: needs official PostgreSQL 18 tools; omitted from --modes
+#     (harness SKIPs it when PG18 tools are absent)
+#   - pitr: gated/experimental pgrust PITR path (explicit default SKIP in the
+#     harness)
+#   - replication/failover, upgrade, long connection/RSS soak, crash injection,
+#     full-feature release build, and Linux aarch64 builds/runs
+#   - this workflow has not yet been executed on GitHub Actions; no CI run
+#     evidence is claimed in the docs until it runs green.
+
+on:
+  schedule:
+    # Sunday 04:17 UTC weekly (offset from nightly.yml/macos.yml).
+    - cron: "17 4 * * 0"
+  workflow_dispatch:
+
+concurrency:
+  group: live-smoke-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  live-smoke:
+    name: Linux live pgrust smoke (fast-profile, core/columnar/health/supervisor)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@1.96.0
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: live-smoke
+
+      - name: System dependencies (build-essential, pkg-config, libre2-dev, system OpenSSL)
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential pkg-config libre2-dev libssl-dev
+
+      - name: Validate live harness syntax
+        shell: bash
+        run: bash -n scripts/ci/live-pgrust-drills.sh
+
+      - name: Build pgrust binaries (fast-profile, default features)
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo build --locked --profile fast-profile -p main_main -p initdb -p psql
+          ls -l target/fast-profile/postgres target/fast-profile/initdb target/fast-profile/psql
+          test -f target/fast-profile/share/postgres.bki
+
+      - name: Run live pgrust smoke drills
+        shell: bash
+        run: |
+          set -euo pipefail
+          report="$RUNNER_TEMP/pgrust-live-report.md"
+          json_report="$RUNNER_TEMP/pgrust-live-report.json"
+          set +e
+          scripts/ci/live-pgrust-drills.sh \
+            --bin-dir target/fast-profile \
+            --modes core,columnar,health,supervisor \
+            --timeout 180 \
+            --report "$report" \
+            --json-report "$json_report"
+          rc=$?
+          set -e
+          if [ -f "$report" ]; then
+            cat "$report" >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "::warning title=Live pgrust report missing::live-pgrust-drills.sh exited $rc without writing $report"
+          fi
+          exit "$rc"
+
+      - name: Upload live pgrust report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: live-pgrust-report
+          path: |
+            ${{ runner.temp }}/pgrust-live-report.md
+            ${{ runner.temp }}/pgrust-live-report.json
+          if-no-files-found: warn
