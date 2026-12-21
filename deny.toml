@@ -1,0 +1,137 @@
+# cargo-deny configuration for pgrust (validated with cargo-deny 0.22.3)
+# ============================================================================
+# Run from the repository root:
+#   cargo deny check
+#   cargo deny check advisories bans licenses sources
+#
+# Notes for this workspace (see docs/security/hardening.md for operator steps):
+#   * `Cargo.lock` pins 1,158 packages: 946 path/workspace packages (943
+#     workspace members plus vendored/non-member path crates) and 212 crates
+#     from crates.io, with 0 git dependencies.
+#   * Workspace crates are unpublished (`[workspace.package] publish = false`,
+#     inherited by 901 members; 4 members set `publish = false` explicitly).
+#     38 workspace members currently omit both `publish` and `license`
+#     metadata; `[licenses.private] ignore = true` only skips unpublished
+#     crates, so `cargo deny check licenses` may report those 38 as
+#     `unlicensed` until their Cargo.toml metadata is fixed (outside this
+#     file's scope). Do not paper over that with guessed clarifications.
+#   * Two path-patched third-party crates are intentional `[patch.crates-io]`
+#     overrides in `third_party/`:
+#       - libmimalloc-sys 0.1.49 (MIT; vendored mimalloc v3.3.2, 9 local
+#         patches documented in Cargo.toml, including CVE-2026-74674)
+#       - allocator-api2 0.2.21 (MIT OR Apache-2.0)
+#     Review/re-audit these patches whenever bumping the crates.
+#   * A first online run is required to fetch the RustSec advisory database
+#     and crate sources not present in a local cache; this repository's
+#     baseline validation only parsed the TOML (see hardening.md).
+#   * cargo-deny 0.22 removed the `vulnerability` and `notice` keys from
+#     `[advisories]`; vulnerabilities are always denied. Do not copy older
+#     `vulnerability = "deny"` examples into this file.
+# ============================================================================
+
+# Audit the union of features, including the shipped `main_main/full` set
+# (vendored-openssl / openssl-src, pgcrypto, contrib, parquet codecs) and
+# optional test/feature-gated crates. If this produces noise from test-only
+# dependencies, document explicit exceptions rather than dropping coverage of
+# the shipped dependency graph.
+[graph]
+all-features = true
+no-default-features = false
+
+[output]
+feature-depth = 1
+
+# ----------------------------------------------------------------------------
+# Security advisories (RustSec advisory database)
+# ----------------------------------------------------------------------------
+[advisories]
+db-urls = ["https://github.com/rustsec/advisory-db"]
+# Vulnerabilities (RUSTSEC informational/patched vulnerabilities) are always
+# errors in cargo-deny 0.22; there is no lint-level key to disable them.
+# Policy for unmaintained/unsound crates: warn on the entire graph so they
+# are triaged and documented; promote to deny once the baseline is clean.
+# Allowed values in 0.22.3: "all", "workspace", "transitive", "none".
+unmaintained = "all"
+# Warn (do not fail) on yanked crate versions; lockfile updates should remove
+# them. Valid values: "allow", "warn", "deny".
+yanked = "warn"
+# Suppress specific advisories/yanked versions only with a reason, e.g.:
+# ignore = [
+#   { id = "RUSTSEC-0000-0000", reason = "not reachable; tracked in issue #..." },
+# ]
+ignore = []
+
+# ----------------------------------------------------------------------------
+# Licenses
+# ----------------------------------------------------------------------------
+[licenses]
+# Allow-list of permissive licenses observed in the local Cargo registry cache
+# (104/212 external crates had resolvable license data offline; 108 were not
+# in the local cache and must be checked by an online/cached `cargo deny
+# check licenses`). Add new licenses only after review; do not add
+# copyleft/AGPL-incompatible licenses just to silence a failure.
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "0BSD",
+    "ISC",
+    "Zlib",
+    "BSL-1.0",
+    "Unlicense",
+    "CC0-1.0",
+    "Unicode-3.0",
+]
+confidence-threshold = 0.8
+
+# Per-crate exceptions / clarifications should be added only with evidence,
+# for example:
+# exceptions = [
+#   { allow = ["Zlib"], crate = "example-crate" },
+# ]
+# [[licenses.clarify]]
+# crate = "example-crate"
+# expression = "MIT AND ISC"
+# license-files = [{ path = "LICENSE", hash = 0x00000000 }]
+
+[licenses.private]
+# All workspace crates are internal/unpublished by policy. This lets their
+# missing per-crate license metadata pass; external dependency licenses are
+# still checked. See the header note about 38 manifests lacking publish=false.
+ignore = true
+
+# ----------------------------------------------------------------------------
+# Bans (duplicates, wildcards, feature/policy checks)
+# ----------------------------------------------------------------------------
+[bans]
+# Warn on duplicate versions rather than fail; known lockfile duplicates
+# include embedded-io, getrandom, hashbrown, syn, and windows-sys. Triage on
+# dependency updates; no blanket `skip` entries are added here.
+multiple-versions = "warn"
+wildcards = "allow"
+highlight = "all"
+workspace-default-features = "allow"
+external-default-features = "allow"
+# deny = [
+#   { crate = "some-crate", reason = "policy reason / advisory", wrappers = [] },
+# ]
+# skip = [
+#   { crate = "some-crate@1.0.0", reason = "pinned by upstream crate X" },
+# ]
+# skip-tree = []
+
+# ----------------------------------------------------------------------------
+# Sources: crates.io only, no unapproved registries or git dependencies
+# ----------------------------------------------------------------------------
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []
+
+[sources.allow-org]
+github = []
+gitlab = []
+bitbucket = []
