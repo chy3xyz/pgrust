@@ -1,0 +1,1744 @@
+#!/usr/bin/env bash
+# shellcheck disable=SC2329
+# live-pgrust-drills.sh — disposable live verification harness for pgrust.
+#
+# Starts a throwaway pgrust cluster from already-built binaries (never builds
+# anything itself), then exercises the live paths that the static/offline gates
+# can only dry-run:
+#
+#   core             version, DDL/DML, transactions/rollback, types,
+#                    aggregates, joins, sort, UTF8 text and UTF8-only gate
+#   columnar         pgrcolumnar access method + insert/select/update/delete
+#   health           deploy/monitoring/healthcheck.sh against the live cluster
+#   backup-restore   scripts/ops/backup_logical.sh against pgrust, then
+#                    scripts/ops/restore_drill.sh into a disposable native PG18
+#                    cluster (SKIP when official PostgreSQL 18 tools are absent)
+#   pitr             pgrust PITR source path is gated by scripts/ops/pitr_drill.sh;
+#                    default is an explicit SKIP after checking the gate exits 3;
+#                    --experimental-pgrust-pitr opts into the experimental
+#                    cross-check (not production evidence)
+#   supervisor       deploy/supervisor/pgrust-supervisor.sh --check only
+#   soak             explicitly SKIPped: long connection/RSS soak is not a
+#                    cheap smoke check; use scripts/soak/connection_soak.sh
+#
+# Safety:
+#   - Uses a fresh mktemp run directory, a private short unix-socket directory,
+#     a dynamically selected free port, listen_addresses='' (unix socket only),
+#     and trust auth. It never touches existing data directories or ports.
+#   - Cleanup stops only the server process it started, then removes only its
+#     own temporary directories unless --keep is given.
+#   - Requires RUST_MIN_STACK=33554432, ulimit -s 65520, io_method=sync,
+#     max_stack_depth=60000 and a small shared_buffers, matching README.md.
+#
+# Bash 3.2+ compatible (macOS and Linux), no associative arrays.
+#
+# Exit codes: 0 all executed steps passed (or dry-run), 1 any FAIL,
+#             2 usage error.
+
+set -euo pipefail
+umask 077
+
+SCRIPT_NAME=$(basename "$0")
+SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)
+ROOT_DIR=$(cd "$SCRIPT_DIR/../.." && pwd -P)
+
+# Defaults / options.
+BIN_DIR_OPT=""
+BIN_DIR_FROM_ENV="${PGRUST_BIN_DIR:-}"
+BIN_DIR=""
+TIMEOUT=60
+KEEP=0
+DRY_RUN=0
+MODES_RAW="all"
+PG_BIN_OPT=""
+PG_BIN_FROM_ENV="${PG_BIN:-}"
+REPORT_FILE="${PGRUST_LIVE_REPORT:-}"
+JSON_REPORT_FILE="${PGRUST_LIVE_JSON_REPORT:-}"
+REPORT_APPEND=0
+EXPERIMENTAL_PGRUST_PITR=0
+
+# Repository scripts.
+HEALTHCHECK_SCRIPT="$ROOT_DIR/deploy/monitoring/healthcheck.sh"
+SUPERVISOR_SCRIPT="$ROOT_DIR/deploy/supervisor/pgrust-supervisor.sh"
+BACKUP_SCRIPT="$ROOT_DIR/scripts/ops/backup_logical.sh"
+RESTORE_SCRIPT="$ROOT_DIR/scripts/ops/restore_drill.sh"
+PITR_SCRIPT="$ROOT_DIR/scripts/ops/pitr_drill.sh"
+SOAK_SCRIPT="$ROOT_DIR/scripts/soak/connection_soak.sh"
+
+# Resolved pgrust paths and tool state.
+POSTGRES_BIN=""
+INITDB_BIN=""
+PSQL_BIN=""
+SHARE_DIR=""
+POSTGRES_OK=0
+INITDB_OK=0
+PSQL_OK=0
+PGRUST_FLAVOR_OK=0
+SCRIPTS_OK=1
+POSTGRES_VERSION_LINE=""
+INITDB_VERSION_LINE=""
+PSQL_VERSION_LINE=""
+PREREQ_OK=1
+PREREQ_MISSING=""
+
+# Official PostgreSQL 18 tools (only needed by backup-restore / experimental PITR).
+PG_TOOLS_OK=0
+PG_BIN_USE=""
+PG_TOOLS_REASON=""
+PG_VERSION_LINE=""
+
+# Runtime state.
+PORT=""
+DATA_DIR=""
+SOCKET_DIR=""
+SERVER_LOG=""
+PID_FILE=""
+SERVER_PID=""
+PITR_SERVER_PID=""
+RUN_DIR=""
+STEP_LOG_DIR=""
+RESTORE_PORT=""
+SERVER_VERSION_LINE=""
+
+# Mode selection.
+MODES=()
+MODE_COUNT=0
+
+# Step reporting state.
+STEP_NAMES=()
+STEP_STATUSES=()
+STEP_DETAILS=()
+STEP_SECONDS=()
+STEP_LOGS=()
+STEP_COUNT=0
+FAIL_STEP_NAMES=()
+FAIL_LOG_PATHS=()
+FAIL_LOG_TAILS=()
+FAIL_STEP_COUNT=0
+CURRENT_DETAIL=""
+LAST_STEP_STATUS=""
+REPORTS_READY=0
+REPORTS_WRITTEN=0
+REPORT_PASS_COUNT=0
+REPORT_FAIL_COUNT=0
+REPORT_SKIP_COUNT=0
+
+STARTED_AT=""
+START_EPOCH=0
+
+usage() {
+    cat <<'EOF'
+Usage: live-pgrust-drills.sh [options]
+
+Run live, disposable-cluster verification drills against built pgrust
+binaries. The harness never builds binaries and never touches existing data
+directories or ports.
+
+Options:
+  --bin-dir DIR           Directory containing pgrust postgres, initdb and psql
+                          plus the staged share/ tree beside them (or
+                          ../share/postgresql/). Default: $PGRUST_BIN_DIR if set,
+                          otherwise target/release under the repository root.
+                          Relative paths resolve from the current directory.
+  --pg-bin DIR            Optional directory of official PostgreSQL 18 tools
+                          (pg_dump, pg_restore, initdb, postgres, psql) for
+                          backup-restore and experimental PITR. Default:
+                          $PG_BIN if set, otherwise the directory of initdb on
+                          PATH. Missing tools make backup-restore SKIP.
+  --modes LIST            Comma-separated modes (default: all):
+                            all, core, columnar, health, backup-restore,
+                            pitr, supervisor, soak
+  --timeout SECONDS       Readiness/operation timeout in seconds (default 60).
+  --keep                  Keep the disposable run directory, logs and socket
+                          directory after shutdown for inspection.
+  --experimental-pgrust-pitr
+                          Opt into the gated pgrust PITR cross-check
+                          (pitr_drill.sh --source-flavor pgrust
+                          --experimental-pgrust). Not production evidence.
+  --report FILE           Markdown report path (default:
+                          $PGRUST_LIVE_REPORT, else $GITHUB_STEP_SUMMARY with
+                          append mode when set, else
+                          /tmp/pgrust-live-drills-report.md).
+  --json-report FILE      JSON report path (default:
+                          $PGRUST_LIVE_JSON_REPORT, else sibling .json for an
+                          explicit markdown report, else
+                          /tmp/pgrust-live-drills-report.json).
+  --dry-run, --check      Validate options/paths/tools, print resolved config
+                          and planned steps, write reports with planned steps
+                          marked SKIP, and exit 0 without starting a server or
+                          creating a temporary cluster. Missing prerequisites
+                          are reported as SKIP in dry-run; a live run treats
+                          them as FAIL.
+  -h, --help              Show this help and exit 0.
+
+Environment:
+  PGRUST_BIN_DIR, PGRUST_PGSHAREDIR, PGRUST_TZDIR, PG_BIN, GITHUB_STEP_SUMMARY,
+  PGRUST_LIVE_REPORT, PGRUST_LIVE_JSON_REPORT.
+
+Safety and runtime:
+  * Disposable cluster under mktemp -d; unix socket only; dynamic free port;
+    RUST_MIN_STACK=33554432; ulimit -s 65520; -c io_method=sync
+    -c max_stack_depth=60000 -c shared_buffers=16MB.
+  * Cleanup sends SIGINT/SIGTERM to the server started by this script and
+    removes only its own temporary directories unless --keep.
+  * Modes are independent checks; backup-restore is SKIPped when official
+    PostgreSQL 18 tools are unavailable; pgrust PITR is gated and SKIPped
+    unless --experimental-pgrust-pitr is passed; soak is always SKIPped here.
+  * Writes a markdown + JSON summary (PASS/FAIL/SKIP counts, durations,
+    versions, resolved bin dir, failure log tails). Exits nonzero on any FAIL.
+
+Exit codes: 0 success or dry-run, 1 any FAIL or runtime error, 2 usage error.
+EOF
+}
+
+usage_error() {
+    printf '%s: error: %s\n' "$SCRIPT_NAME" "$*" >&2
+    printf "Try '%s --help'.\n" "$SCRIPT_NAME" >&2
+    exit 2
+}
+
+die() {
+    printf '%s: error: %s\n' "$SCRIPT_NAME" "$*" >&2
+    exit 1
+}
+
+info() {
+    printf '%s: %s\n' "$SCRIPT_NAME" "$*"
+}
+
+need_value() {
+    if [ "$2" -lt 2 ]; then
+        usage_error "option $1 requires a value"
+    fi
+}
+
+is_uint() {
+    case "${1:-}" in
+        ''|*[!0-9]*) return 1 ;;
+        *) return 0 ;;
+    esac
+}
+
+first_line() {
+    printf '%s' "${1:-}" | tr -d '\r' | awk 'NF { print; exit }'
+}
+
+one_line() {
+    printf '%s' "${1:-}" | tr '\r\n\t' '   ' | tr -s ' ' | awk '{ print substr($0, 1, 400) }'
+}
+
+# ---------------------------------------------------------------------------
+# Argument parsing
+# ---------------------------------------------------------------------------
+while [ $# -gt 0 ]; do
+    case "$1" in
+        -h|--help)
+            usage
+            exit 0
+            ;;
+        --bin-dir)
+            need_value "$1" "$#"
+            BIN_DIR_OPT="$2"
+            shift 2
+            ;;
+        --bin-dir=*)
+            BIN_DIR_OPT="${1#*=}"
+            shift
+            ;;
+        --pg-bin)
+            need_value "$1" "$#"
+            PG_BIN_OPT="$2"
+            shift 2
+            ;;
+        --pg-bin=*)
+            PG_BIN_OPT="${1#*=}"
+            shift
+            ;;
+        --modes)
+            need_value "$1" "$#"
+            MODES_RAW="$2"
+            shift 2
+            ;;
+        --modes=*)
+            MODES_RAW="${1#*=}"
+            shift
+            ;;
+        --timeout)
+            need_value "$1" "$#"
+            TIMEOUT="$2"
+            shift 2
+            ;;
+        --timeout=*)
+            TIMEOUT="${1#*=}"
+            shift
+            ;;
+        --keep)
+            KEEP=1
+            shift
+            ;;
+        --experimental-pgrust-pitr)
+            EXPERIMENTAL_PGRUST_PITR=1
+            shift
+            ;;
+        --report)
+            need_value "$1" "$#"
+            REPORT_FILE="$2"
+            shift 2
+            ;;
+        --report=*)
+            REPORT_FILE="${1#*=}"
+            shift
+            ;;
+        --json-report)
+            need_value "$1" "$#"
+            JSON_REPORT_FILE="$2"
+            shift 2
+            ;;
+        --json-report=*)
+            JSON_REPORT_FILE="${1#*=}"
+            shift
+            ;;
+        --dry-run|--check)
+            DRY_RUN=1
+            shift
+            ;;
+        --)
+            shift
+            if [ $# -gt 0 ]; then
+                usage_error "unexpected positional argument: $1"
+            fi
+            ;;
+        -*)
+            usage_error "unknown option: $1"
+            ;;
+        *)
+            usage_error "unexpected positional argument: $1"
+            ;;
+    esac
+done
+
+if ! is_uint "$TIMEOUT" || [ "$TIMEOUT" -lt 1 ]; then
+    usage_error "--timeout must be a positive integer (got '$TIMEOUT')"
+fi
+
+# ---------------------------------------------------------------------------
+# Mode parsing (comma-separated, deduplicated, bash 3.2-safe)
+# ---------------------------------------------------------------------------
+mode_known() {
+    case "$1" in
+        core|columnar|health|backup-restore|pitr|supervisor|soak) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+add_mode() {
+    local candidate="$1" i=0
+    if ! mode_known "$candidate"; then
+        usage_error "unknown mode '$candidate' (allowed: all, core, columnar, health, backup-restore, pitr, supervisor, soak)"
+    fi
+    while [ "$i" -lt "$MODE_COUNT" ]; do
+        if [ "${MODES[$i]}" = "$candidate" ]; then
+            return 0
+        fi
+        i=$((i + 1))
+    done
+    MODES[MODE_COUNT]="$candidate"
+    MODE_COUNT=$((MODE_COUNT + 1))
+}
+
+add_all_modes() {
+    add_mode core
+    add_mode columnar
+    add_mode health
+    add_mode backup-restore
+    add_mode pitr
+    add_mode supervisor
+    add_mode soak
+}
+
+if [ -z "$MODES_RAW" ]; then
+    usage_error "--modes must not be empty"
+fi
+modes_rest="${MODES_RAW},"
+while [ -n "$modes_rest" ]; do
+    mode_item="${modes_rest%%,*}"
+    modes_rest="${modes_rest#*,}"
+    if [ -z "$mode_item" ]; then
+        continue
+    fi
+    case "$mode_item" in
+        all) add_all_modes ;;
+        *) add_mode "$mode_item" ;;
+    esac
+done
+if [ "$MODE_COUNT" -eq 0 ]; then
+    usage_error "--modes did not select any mode"
+fi
+
+mode_enabled() {
+    local needle="$1" i=0
+    while [ "$i" -lt "$MODE_COUNT" ]; do
+        if [ "${MODES[$i]}" = "$needle" ]; then
+            return 0
+        fi
+        i=$((i + 1))
+    done
+    return 1
+}
+
+modes_csv() {
+    local i=0 out=""
+    while [ "$i" -lt "$MODE_COUNT" ]; do
+        if [ -z "$out" ]; then
+            out="${MODES[$i]}"
+        else
+            out="$out,${MODES[$i]}"
+        fi
+        i=$((i + 1))
+    done
+    printf '%s' "$out"
+}
+
+# ---------------------------------------------------------------------------
+# Configuration resolution
+# ---------------------------------------------------------------------------
+resolve_bin_dir() {
+    local raw="$1"
+    if [ -z "$raw" ]; then
+        raw="$ROOT_DIR/target/release"
+    fi
+    case "$raw" in
+        /*) ;;
+        *) raw="$PWD/$raw" ;;
+    esac
+    if [ -d "$raw" ]; then
+        BIN_DIR=$(cd "$raw" && pwd -P) || BIN_DIR="$raw"
+    else
+        BIN_DIR="$raw"
+    fi
+}
+
+add_prereq_missing() {
+    if [ -z "$PREREQ_MISSING" ]; then
+        PREREQ_MISSING="$1"
+    else
+        PREREQ_MISSING="$PREREQ_MISSING; $1"
+    fi
+    PREREQ_OK=0
+}
+
+resolve_pgrust_paths() {
+    POSTGRES_BIN="$BIN_DIR/postgres"
+    INITDB_BIN="$BIN_DIR/initdb"
+    PSQL_BIN="$BIN_DIR/psql"
+
+    if [ -f "$POSTGRES_BIN" ] && [ -x "$POSTGRES_BIN" ]; then
+        POSTGRES_OK=1
+        POSTGRES_VERSION_LINE=$("$POSTGRES_BIN" --version 2>&1 | head -n 1 || true)
+    fi
+    if [ -f "$INITDB_BIN" ] && [ -x "$INITDB_BIN" ]; then
+        INITDB_OK=1
+        INITDB_VERSION_LINE=$("$INITDB_BIN" --version 2>&1 | head -n 1 || true)
+    fi
+    if [ -f "$PSQL_BIN" ] && [ -x "$PSQL_BIN" ]; then
+        PSQL_OK=1
+        PSQL_VERSION_LINE=$("$PSQL_BIN" --version 2>&1 | head -n 1 || true)
+    fi
+
+    SHARE_DIR=""
+    if [ -n "${PGRUST_PGSHAREDIR:-}" ] && [ -f "${PGRUST_PGSHAREDIR%/}/postgres.bki" ]; then
+        SHARE_DIR="${PGRUST_PGSHAREDIR%/}"
+    elif [ -f "$BIN_DIR/share/postgres.bki" ]; then
+        SHARE_DIR="$BIN_DIR/share"
+    elif [ -f "$BIN_DIR/../share/postgresql/postgres.bki" ]; then
+        if [ -d "$BIN_DIR/../share/postgresql" ]; then
+            SHARE_DIR=$(cd "$BIN_DIR/../share/postgresql" && pwd -P) || SHARE_DIR="$BIN_DIR/../share/postgresql"
+        fi
+    fi
+    if [ -n "$SHARE_DIR" ] && [ -d "$SHARE_DIR" ]; then
+        SHARE_DIR=$(cd "$SHARE_DIR" && pwd -P) || true
+    fi
+
+    PGRUST_FLAVOR_OK=0
+    if [ "$POSTGRES_OK" -eq 1 ] && [ "$INITDB_OK" -eq 1 ]; then
+        case "$POSTGRES_VERSION_LINE" in
+            *pgrust*|*PGRUST*) pg_flavor=1 ;;
+            *) pg_flavor=0 ;;
+        esac
+        case "$INITDB_VERSION_LINE" in
+            *pgrust*|*PGRUST*) initdb_flavor=1 ;;
+            *) initdb_flavor=0 ;;
+        esac
+        if [ "$pg_flavor" -eq 1 ] && [ "$initdb_flavor" -eq 1 ]; then
+            PGRUST_FLAVOR_OK=1
+        fi
+    fi
+
+    SCRIPTS_OK=1
+    if [ ! -f "$HEALTHCHECK_SCRIPT" ]; then SCRIPTS_OK=0; fi
+    if [ ! -f "$SUPERVISOR_SCRIPT" ]; then SCRIPTS_OK=0; fi
+    if [ ! -f "$BACKUP_SCRIPT" ]; then SCRIPTS_OK=0; fi
+    if [ ! -f "$RESTORE_SCRIPT" ]; then SCRIPTS_OK=0; fi
+    if [ ! -f "$PITR_SCRIPT" ]; then SCRIPTS_OK=0; fi
+    if [ ! -f "$SOAK_SCRIPT" ]; then SCRIPTS_OK=0; fi
+
+    if [ ! -d "$BIN_DIR" ]; then
+        add_prereq_missing "binary directory not found: $BIN_DIR"
+    fi
+    if [ "$POSTGRES_OK" -ne 1 ]; then
+        add_prereq_missing "postgres binary missing or not executable: $POSTGRES_BIN"
+    fi
+    if [ "$INITDB_OK" -ne 1 ]; then
+        add_prereq_missing "initdb binary missing or not executable: $INITDB_BIN"
+    fi
+    if [ "$PSQL_OK" -ne 1 ]; then
+        add_prereq_missing "psql binary missing or not executable: $PSQL_BIN"
+    fi
+    if [ -z "$SHARE_DIR" ]; then
+        add_prereq_missing "pgrust share tree not found (postgres.bki missing beside binary; set PGRUST_PGSHAREDIR)"
+    fi
+    if [ "$POSTGRES_OK" -eq 1 ] && [ "$INITDB_OK" -eq 1 ] && [ "$PGRUST_FLAVOR_OK" -ne 1 ]; then
+        add_prereq_missing "postgres/initdb do not identify as pgrust (postgres: ${POSTGRES_VERSION_LINE:-?}; initdb: ${INITDB_VERSION_LINE:-?})"
+    fi
+    if [ "$SCRIPTS_OK" -ne 1 ]; then
+        add_prereq_missing "one or more repository drill scripts are missing under $ROOT_DIR"
+    fi
+}
+
+resolve_pg_tools() {
+    local candidate_dir="" tool path version_line major
+    if [ -n "$PG_BIN_OPT" ]; then
+        candidate_dir="$PG_BIN_OPT"
+    elif [ -n "$PG_BIN_FROM_ENV" ]; then
+        candidate_dir="$PG_BIN_FROM_ENV"
+    elif command -v initdb >/dev/null 2>&1; then
+        candidate_dir=$(dirname "$(command -v initdb)")
+    fi
+
+    if [ -z "$candidate_dir" ]; then
+        PG_TOOLS_REASON="official PostgreSQL 18 tools not found (set --pg-bin/PG_BIN or put PG18 initdb on PATH)"
+        return 0
+    fi
+    if [ ! -d "$candidate_dir" ]; then
+        PG_TOOLS_REASON="official PostgreSQL 18 tools directory does not exist: $candidate_dir"
+        return 0
+    fi
+    PG_BIN_USE=$(cd "$candidate_dir" && pwd -P) || {
+        PG_TOOLS_REASON="cannot resolve PostgreSQL tools directory: $candidate_dir"
+        return 0
+    }
+
+    for tool in pg_dump pg_restore initdb postgres psql; do
+        path="$PG_BIN_USE/$tool"
+        if [ ! -f "$path" ] || [ ! -x "$path" ]; then
+            PG_TOOLS_REASON="missing official PostgreSQL 18 tool '$tool' in $PG_BIN_USE"
+            PG_BIN_USE=""
+            return 0
+        fi
+        version_line=$("$path" --version 2>&1 | head -n 1 || true)
+        case "$version_line" in
+            *pgrust*|*PGRUST*)
+                PG_TOOLS_REASON="$tool at $path reports pgrust, not official PostgreSQL 18: $version_line"
+                PG_BIN_USE=""
+                return 0
+                ;;
+        esac
+        major=$(printf '%s\n' "$version_line" | sed -n 's/.*PostgreSQL[^0-9]*\([0-9][0-9]*\).*/\1/p' | head -n 1)
+        if [ "$major" != "18" ]; then
+            PG_TOOLS_REASON="$tool at $path is not official PostgreSQL 18: $version_line"
+            PG_BIN_USE=""
+            return 0
+        fi
+        if [ -z "$PG_VERSION_LINE" ] && [ "$tool" = "postgres" ]; then
+            PG_VERSION_LINE="$version_line"
+        fi
+    done
+    PG_TOOLS_OK=1
+    PG_TOOLS_REASON=""
+}
+
+resolve_report_paths() {
+    if [ -z "$REPORT_FILE" ]; then
+        if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+            REPORT_FILE="$GITHUB_STEP_SUMMARY"
+            REPORT_APPEND=1
+        else
+            REPORT_FILE="/tmp/pgrust-live-drills-report.md"
+        fi
+    fi
+    if [ -z "$JSON_REPORT_FILE" ]; then
+        if [ "$REPORT_APPEND" -eq 0 ]; then
+            case "$REPORT_FILE" in
+                *.md) JSON_REPORT_FILE="${REPORT_FILE%.md}.json" ;;
+                *) JSON_REPORT_FILE="${REPORT_FILE}.json" ;;
+            esac
+        else
+            JSON_REPORT_FILE="/tmp/pgrust-live-drills-report.json"
+        fi
+    fi
+    if [ "$REPORT_FILE" = "$JSON_REPORT_FILE" ]; then
+        usage_error "--report and --json-report must be different files"
+    fi
+    local report_dir json_dir
+    report_dir=$(dirname "$REPORT_FILE")
+    json_dir=$(dirname "$JSON_REPORT_FILE")
+    if [ ! -d "$report_dir" ]; then
+        mkdir -p -- "$report_dir" || die "cannot create report directory: $report_dir"
+    fi
+    if [ ! -d "$json_dir" ]; then
+        mkdir -p -- "$json_dir" || die "cannot create report directory: $json_dir"
+    fi
+    if [ ! -w "$report_dir" ]; then
+        die "report directory is not writable: $report_dir"
+    fi
+    if [ ! -w "$json_dir" ]; then
+        die "report directory is not writable: $json_dir"
+    fi
+    if [ -e "$REPORT_FILE" ] && [ ! -w "$REPORT_FILE" ]; then
+        die "report file exists and is not writable: $REPORT_FILE"
+    fi
+    if [ -e "$JSON_REPORT_FILE" ] && [ ! -w "$JSON_REPORT_FILE" ]; then
+        die "JSON report file exists and is not writable: $JSON_REPORT_FILE"
+    fi
+}
+
+choose_free_port() {
+    local attempt=0 p=""
+    while [ "$attempt" -lt 5 ]; do
+        p=""
+        if command -v python3 >/dev/null 2>&1; then
+            p=$(python3 -c 'import socket; s=socket.socket(socket.AF_INET, socket.SOCK_STREAM); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1]); s.close()' 2>/dev/null || true)
+            case "$p" in
+                ''|*[!0-9]*) p="" ;;
+            esac
+        fi
+        if [ -z "$p" ]; then
+            p=$((20000 + (RANDOM % 40000)))
+            if command -v lsof >/dev/null 2>&1; then
+                if lsof -nP -iTCP:"$p" -sTCP:LISTEN >/dev/null 2>&1; then
+                    p=""
+                fi
+            fi
+        fi
+        if [ -n "$p" ] && [ "$p" -ge 1024 ] && [ "$p" -le 65535 ] && [ "$p" -ne 5432 ]; then
+            printf '%s\n' "$p"
+            return 0
+        fi
+        attempt=$((attempt + 1))
+    done
+    return 1
+}
+
+print_config() {
+    local modes_display pg_display share_display data_display socket_display port_display
+    modes_display=$(modes_csv)
+    if [ "$PG_TOOLS_OK" -eq 1 ]; then
+        pg_display="$PG_BIN_USE"
+    elif [ -n "$PG_TOOLS_REASON" ]; then
+        pg_display="unavailable ($PG_TOOLS_REASON)"
+    else
+        pg_display="unavailable"
+    fi
+    share_display="${SHARE_DIR:-<not found>}"
+    data_display="${DATA_DIR:-<mktemp>/data}"
+    socket_display="${SOCKET_DIR:-<mktemp>/socket}"
+    port_display="${PORT:-<dynamic>}"
+
+    printf 'live-pgrust-drills.sh resolved configuration:\n'
+    printf '  bin_dir=%s\n' "$BIN_DIR"
+    printf '  postgres=%s\n' "$POSTGRES_BIN"
+    printf '  initdb=%s\n' "$INITDB_BIN"
+    printf '  psql=%s\n' "$PSQL_BIN"
+    printf '  share_dir=%s\n' "$share_display"
+    printf '  pg_bin=%s\n' "$pg_display"
+    printf '  modes=%s\n' "$modes_display"
+    printf '  timeout=%ss\n' "$TIMEOUT"
+    printf '  port=%s\n' "$port_display"
+    printf '  data_dir=%s\n' "$data_display"
+    printf '  socket_dir=%s\n' "$socket_display"
+    printf '  postgres_version=%s\n' "${POSTGRES_VERSION_LINE:-<unavailable>}"
+    printf '  initdb_version=%s\n' "${INITDB_VERSION_LINE:-<unavailable>}"
+    printf '  psql_version=%s\n' "${PSQL_VERSION_LINE:-<unavailable>}"
+    printf '  official_pg18=%s\n' "${PG_VERSION_LINE:-<unavailable>}"
+    if [ "$PREREQ_OK" -eq 1 ]; then
+        printf '  prerequisites=OK\n'
+    else
+        printf '  prerequisites=MISSING: %s\n' "$PREREQ_MISSING"
+    fi
+    printf '  report=%s\n' "$REPORT_FILE"
+    printf '  json_report=%s\n' "$JSON_REPORT_FILE"
+}
+
+# ---------------------------------------------------------------------------
+# Reporting
+# ---------------------------------------------------------------------------
+json_escape() {
+    printf '%s' "$1" | awk '
+    BEGIN { ORS = ""; print "\"" }
+    {
+        if (NR > 1) print "\\n"
+        gsub(/\\/, "\\\\")
+        gsub(/"/, "\\\"")
+        gsub(/\t/, "\\t")
+        gsub(/\r/, "\\r")
+        print
+    }
+    END { print "\"" }'
+}
+
+record_step() {
+    local name="$1" status="$2" detail="$3" seconds="$4" logfile="$5"
+    STEP_NAMES[STEP_COUNT]="$name"
+    STEP_STATUSES[STEP_COUNT]="$status"
+    STEP_DETAILS[STEP_COUNT]="$detail"
+    STEP_SECONDS[STEP_COUNT]="$seconds"
+    STEP_LOGS[STEP_COUNT]="$logfile"
+    STEP_COUNT=$((STEP_COUNT + 1))
+    LAST_STEP_STATUS="$status"
+    printf '%s: [%s] %s (%ss) - %s\n' "$SCRIPT_NAME" "$status" "$name" "$seconds" "$detail"
+}
+
+capture_failure_tail() {
+    local step_name="$1" logfile="$2" tail_text=""
+    if [ -n "$logfile" ] && [ -f "$logfile" ]; then
+        tail_text=$(tail -n 30 "$logfile" 2>/dev/null | tail -c 4000 || true)
+    fi
+    if [ -z "$tail_text" ]; then
+        tail_text="(no log output captured)"
+    fi
+    FAIL_STEP_NAMES[FAIL_STEP_COUNT]="$step_name"
+    FAIL_LOG_PATHS[FAIL_STEP_COUNT]="$logfile"
+    FAIL_LOG_TAILS[FAIL_STEP_COUNT]="$tail_text"
+    FAIL_STEP_COUNT=$((FAIL_STEP_COUNT + 1))
+}
+
+run_step() {
+    local name="$1" fn="$2"
+    local start end rc seconds logfile
+    start=$(date +%s)
+    logfile="$STEP_LOG_DIR/step-${STEP_COUNT}-${name}.log"
+    : > "$logfile"
+    CURRENT_DETAIL=""
+    set +e
+    "$fn" >"$logfile" 2>&1
+    rc=$?
+    set -e
+    end=$(date +%s)
+    seconds=$((end - start))
+    if [ "$seconds" -lt 0 ]; then
+        seconds=0
+    fi
+    if [ "$rc" -eq 0 ]; then
+        if [ -z "$CURRENT_DETAIL" ]; then
+            CURRENT_DETAIL="completed"
+        fi
+        record_step "$name" "PASS" "$CURRENT_DETAIL" "$seconds" "$logfile"
+    elif [ "$rc" -eq 99 ]; then
+        if [ -z "$CURRENT_DETAIL" ]; then
+            CURRENT_DETAIL="skipped"
+        fi
+        record_step "$name" "SKIP" "$CURRENT_DETAIL" "$seconds" "$logfile"
+    else
+        if [ -z "$CURRENT_DETAIL" ]; then
+            CURRENT_DETAIL="failed with exit status $rc"
+        fi
+        record_step "$name" "FAIL" "$CURRENT_DETAIL" "$seconds" "$logfile"
+        capture_failure_tail "$name" "$logfile"
+    fi
+}
+
+emit_markdown() {
+    local overall="$1" finished_utc="$2" total_seconds="$3"
+    local i=0 detail modes_display pg_display
+    modes_display=$(modes_csv)
+    if [ "$PG_TOOLS_OK" -eq 1 ]; then
+        pg_display="$PG_BIN_USE ($PG_VERSION_LINE)"
+    else
+        pg_display="unavailable ($PG_TOOLS_REASON)"
+    fi
+    printf '### Live pgrust verification drills\n\n'
+    printf -- '- Overall: **%s** (%s pass, %s fail, %s skip)\n' "$overall" "$REPORT_PASS_COUNT" "$REPORT_FAIL_COUNT" "$REPORT_SKIP_COUNT"
+    printf -- '- Started: %s\n' "$STARTED_AT"
+    printf -- '- Finished: %s\n' "$finished_utc"
+    printf -- '- Duration: %ss\n' "$total_seconds"
+    if [ "$DRY_RUN" -eq 1 ]; then
+        printf -- '- Mode: dry-run (no server started, no temporary cluster created)\n'
+    else
+        printf -- '- Mode: live disposable cluster (unix socket only, port %s)\n' "${PORT:-?}"
+    fi
+    printf -- "- Resolved bin dir: \`%s\`\n" "$BIN_DIR"
+    printf -- "- Binaries: postgres=\`%s\`; initdb=\`%s\`; psql=\`%s\`; share=\`%s\`\n" "$POSTGRES_BIN" "$INITDB_BIN" "$PSQL_BIN" "${SHARE_DIR:-<not found>}"
+    printf -- "- Official PG18 tools: \`%s\`\n" "$pg_display"
+    printf -- "- Modes: \`%s\`; timeout=%ss\n" "$modes_display" "$TIMEOUT"
+    printf -- "- Versions: postgres=\`%s\`; initdb=\`%s\`; psql=\`%s\`; server=\`%s\`\n" \
+        "${POSTGRES_VERSION_LINE:-<unavailable>}" "${INITDB_VERSION_LINE:-<unavailable>}" \
+        "${PSQL_VERSION_LINE:-<unavailable>}" "${SERVER_VERSION_LINE:-<not started>}"
+    printf -- '- Scope: disposable live smoke only; does not cover replication/failover, long soak, crash-injection, upgrade, or production hardening. pgrust remains v0.4-beta and is not recommended for production use.\n'
+    printf '\n| Step | Status | Seconds | Detail |\n|---|---|---|---|\n'
+    while [ "$i" -lt "$STEP_COUNT" ]; do
+        detail=$(printf '%s' "${STEP_DETAILS[$i]:-}" | tr '\r\n|' '   ')
+        printf '| %s | %s | %s | %s |\n' \
+            "${STEP_NAMES[$i]:-}" "${STEP_STATUSES[$i]:-}" "${STEP_SECONDS[$i]:-0}" "$detail"
+        i=$((i + 1))
+    done
+    printf '\n'
+    if [ "$FAIL_STEP_COUNT" -gt 0 ]; then
+        printf '#### Failure log tails\n\n'
+        i=0
+        while [ "$i" -lt "$FAIL_STEP_COUNT" ]; do
+            printf '##### %s\n\n' "${FAIL_STEP_NAMES[$i]:-unknown}"
+            printf "Log: \`%s\`\n\n" "${FAIL_LOG_PATHS[$i]:-<none>}"
+            printf '%s\n' "${FAIL_LOG_TAILS[$i]:-}" | sed 's/^/    /'
+            printf '\n'
+            i=$((i + 1))
+        done
+    fi
+}
+
+emit_json() {
+    local overall="$1" finished_utc="$2" total_seconds="$3"
+    local i=0 sep mode_sep
+    printf '{\n'
+    printf '  "schema_version": 1,\n'
+    printf '  "kind": "live-pgrust-drills",\n'
+    printf '  "status": %s,\n' "$(json_escape "$overall")"
+    printf '  "started_at_utc": %s,\n' "$(json_escape "$STARTED_AT")"
+    printf '  "finished_at_utc": %s,\n' "$(json_escape "$finished_utc")"
+    printf '  "duration_seconds": %s,\n' "$total_seconds"
+    printf '  "dry_run": %s,\n' "$(if [ "$DRY_RUN" -eq 1 ]; then printf true; else printf false; fi)"
+    printf '  "pass": %s,\n' "$REPORT_PASS_COUNT"
+    printf '  "fail": %s,\n' "$REPORT_FAIL_COUNT"
+    printf '  "skip": %s,\n' "$REPORT_SKIP_COUNT"
+    printf '  "resolved_bin_dir": %s,\n' "$(json_escape "$BIN_DIR")"
+    printf '  "resolved": {\n'
+    printf '    "postgres": %s,\n' "$(json_escape "$POSTGRES_BIN")"
+    printf '    "initdb": %s,\n' "$(json_escape "$INITDB_BIN")"
+    printf '    "psql": %s,\n' "$(json_escape "$PSQL_BIN")"
+    printf '    "share_dir": %s,\n' "$(json_escape "$SHARE_DIR")"
+    printf '    "pg_bin": %s,\n' "$(json_escape "$PG_BIN_USE")"
+    printf '    "pg_tools_ok": %s,\n' "$(if [ "$PG_TOOLS_OK" -eq 1 ]; then printf true; else printf false; fi)"
+    printf '    "pg_tools_reason": %s,\n' "$(json_escape "$PG_TOOLS_REASON")"
+    printf '    "port": %s,\n' "${PORT:-0}"
+    printf '    "timeout_seconds": %s,\n' "$TIMEOUT"
+    printf '    "modes": ['
+    mode_sep=""
+    i=0
+    while [ "$i" -lt "$MODE_COUNT" ]; do
+        printf '%s%s' "$mode_sep" "$(json_escape "${MODES[$i]}")"
+        mode_sep=", "
+        i=$((i + 1))
+    done
+    printf ']\n'
+    printf '  },\n'
+    printf '  "versions": {\n'
+    printf '    "postgres": %s,\n' "$(json_escape "$POSTGRES_VERSION_LINE")"
+    printf '    "initdb": %s,\n' "$(json_escape "$INITDB_VERSION_LINE")"
+    printf '    "psql": %s,\n' "$(json_escape "$PSQL_VERSION_LINE")"
+    printf '    "official_postgres": %s,\n' "$(json_escape "$PG_VERSION_LINE")"
+    printf '    "server": %s\n' "$(json_escape "$SERVER_VERSION_LINE")"
+    printf '  },\n'
+    printf '  "steps": [\n'
+    i=0
+    while [ "$i" -lt "$STEP_COUNT" ]; do
+        sep=","
+        if [ "$i" -eq $((STEP_COUNT - 1)) ]; then
+            sep=""
+        fi
+        printf '    {"name": %s, "status": %s, "seconds": %s, "detail": %s, "log": %s}%s\n' \
+            "$(json_escape "${STEP_NAMES[$i]:-}")" \
+            "$(json_escape "${STEP_STATUSES[$i]:-}")" \
+            "${STEP_SECONDS[$i]:-0}" \
+            "$(json_escape "${STEP_DETAILS[$i]:-}")" \
+            "$(json_escape "${STEP_LOGS[$i]:-}")" "$sep"
+        i=$((i + 1))
+    done
+    printf '  ],\n'
+    printf '  "failure_log_tails": [\n'
+    i=0
+    while [ "$i" -lt "$FAIL_STEP_COUNT" ]; do
+        sep=","
+        if [ "$i" -eq $((FAIL_STEP_COUNT - 1)) ]; then
+            sep=""
+        fi
+        printf '    {"step": %s, "log": %s, "tail": %s}%s\n' \
+            "$(json_escape "${FAIL_STEP_NAMES[$i]:-}")" \
+            "$(json_escape "${FAIL_LOG_PATHS[$i]:-}")" \
+            "$(json_escape "${FAIL_LOG_TAILS[$i]:-}")" "$sep"
+        i=$((i + 1))
+    done
+    printf '  ]\n'
+    printf '}\n'
+}
+
+write_reports() {
+    local overall finished_utc total_seconds i status
+    local pass_count=0 fail_count=0 skip_count=0
+    i=0
+    while [ "$i" -lt "$STEP_COUNT" ]; do
+        status="${STEP_STATUSES[$i]:-}"
+        case "$status" in
+            PASS) pass_count=$((pass_count + 1)) ;;
+            SKIP) skip_count=$((skip_count + 1)) ;;
+            *) fail_count=$((fail_count + 1)) ;;
+        esac
+        i=$((i + 1))
+    done
+    if [ "$DRY_RUN" -eq 1 ]; then
+        overall="DRY_RUN"
+    elif [ "$fail_count" -gt 0 ]; then
+        overall="FAIL"
+    elif [ "$skip_count" -gt 0 ]; then
+        overall="PASS_WITH_SKIPS"
+    else
+        overall="PASS"
+    fi
+    REPORT_PASS_COUNT="$pass_count"
+    REPORT_FAIL_COUNT="$fail_count"
+    REPORT_SKIP_COUNT="$skip_count"
+    finished_utc=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+    total_seconds=$(( $(date +%s) - START_EPOCH ))
+    if [ "$total_seconds" -lt 0 ]; then
+        total_seconds=0
+    fi
+
+    if [ "$REPORT_APPEND" -eq 1 ]; then
+        emit_markdown "$overall" "$finished_utc" "$total_seconds" >>"$REPORT_FILE" || return 1
+    else
+        emit_markdown "$overall" "$finished_utc" "$total_seconds" >"$REPORT_FILE" || return 1
+        chmod 0644 "$REPORT_FILE" 2>/dev/null || true
+    fi
+    emit_json "$overall" "$finished_utc" "$total_seconds" >"$JSON_REPORT_FILE" || return 1
+    chmod 0644 "$JSON_REPORT_FILE" 2>/dev/null || true
+    REPORTS_WRITTEN=1
+    info "report: $REPORT_FILE"
+    info "JSON report: $JSON_REPORT_FILE"
+    return 0
+}
+
+# ---------------------------------------------------------------------------
+# Cleanup and server lifecycle
+# ---------------------------------------------------------------------------
+stop_server() {
+    local pid="${SERVER_PID:-}" i=0
+    SERVER_PID=""
+    if [ -z "$pid" ]; then
+        return 0
+    fi
+    if kill -0 "$pid" 2>/dev/null; then
+        kill -INT "$pid" 2>/dev/null || true
+        while kill -0 "$pid" 2>/dev/null && [ "$i" -lt 50 ]; do
+            sleep 0.2
+            i=$((i + 1))
+        done
+        if kill -0 "$pid" 2>/dev/null; then
+            kill -TERM "$pid" 2>/dev/null || true
+            i=0
+            while kill -0 "$pid" 2>/dev/null && [ "$i" -lt 25 ]; do
+                sleep 0.2
+                i=$((i + 1))
+            done
+        fi
+        if kill -0 "$pid" 2>/dev/null; then
+            kill -KILL "$pid" 2>/dev/null || true
+        fi
+    fi
+    wait "$pid" 2>/dev/null || true
+}
+
+stop_pitr_server() {
+    local pid="${PITR_SERVER_PID:-}" i=0
+    PITR_SERVER_PID=""
+    if [ -z "$pid" ]; then
+        return 0
+    fi
+    if kill -0 "$pid" 2>/dev/null; then
+        kill -INT "$pid" 2>/dev/null || true
+        while kill -0 "$pid" 2>/dev/null && [ "$i" -lt 50 ]; do
+            sleep 0.2
+            i=$((i + 1))
+        done
+        if kill -0 "$pid" 2>/dev/null; then
+            kill -TERM "$pid" 2>/dev/null || true
+            i=0
+            while kill -0 "$pid" 2>/dev/null && [ "$i" -lt 25 ]; do
+                sleep 0.2
+                i=$((i + 1))
+            done
+        fi
+        if kill -0 "$pid" 2>/dev/null; then
+            kill -KILL "$pid" 2>/dev/null || true
+        fi
+    fi
+    wait "$pid" 2>/dev/null || true
+}
+
+cleanup() {
+    local status=$?
+    trap - EXIT INT TERM
+    set +e
+    stop_pitr_server
+    stop_server
+    if [ "$REPORTS_READY" -eq 1 ] && [ "$REPORTS_WRITTEN" -eq 0 ]; then
+        CURRENT_DETAIL="unexpected exit status $status before reports were written"
+        record_step "harness_aborted" "FAIL" "$CURRENT_DETAIL" 0 ""
+        write_reports >/dev/null 2>&1 || true
+    fi
+    if [ -n "${RUN_DIR:-}" ] && [ -d "$RUN_DIR" ]; then
+        if [ "$KEEP" -eq 1 ]; then
+            printf '%s: keeping run directory: %s\n' "$SCRIPT_NAME" "$RUN_DIR" >&2
+        else
+            rm -rf -- "$RUN_DIR"
+        fi
+    fi
+    if [ -n "${SOCKET_DIR:-}" ] && [ -d "$SOCKET_DIR" ]; then
+        if [ "$KEEP" -eq 1 ]; then
+            printf '%s: keeping socket directory: %s\n' "$SCRIPT_NAME" "$SOCKET_DIR" >&2
+        else
+            rm -rf -- "$SOCKET_DIR"
+        fi
+    fi
+    exit "$status"
+}
+
+# ---------------------------------------------------------------------------
+# SQL and readiness helpers
+# ---------------------------------------------------------------------------
+psql_exec() {
+    local db="$1" rc=0
+    shift
+    PSQL_OUT=$(PGCONNECT_TIMEOUT=5 "$PSQL_BIN" -X -q -v ON_ERROR_STOP=1 \
+        -h "$SOCKET_DIR" -p "$PORT" -U postgres -d "$db" "$@" 2>&1) || rc=$?
+    return "$rc"
+}
+
+psql_scalar() {
+    local db="$1" sql="$2" rc=0
+    PSQL_OUT=$(PGCONNECT_TIMEOUT=5 "$PSQL_BIN" -X -q -A -t -v ON_ERROR_STOP=1 \
+        -h "$SOCKET_DIR" -p "$PORT" -U postgres -d "$db" -c "$sql" 2>&1) || rc=$?
+    return "$rc"
+}
+
+check_true() {
+    local db="$1" sql="$2" label="$3" norm=""
+    if ! psql_scalar "$db" "$sql"; then
+        CURRENT_DETAIL="$label: query failed: $(one_line "$PSQL_OUT")"
+        return 1
+    fi
+    norm=$(printf '%s' "$PSQL_OUT" | tr -d '[:space:]' | tr '[:upper:]' '[:lower:]')
+    case "$norm" in
+        t|true|1) return 0 ;;
+        *)
+            CURRENT_DETAIL="$label: expected true, got '$(one_line "$PSQL_OUT")'"
+            return 1
+            ;;
+    esac
+}
+
+wait_for_ready_on() {
+    local sock="$1" port="$2" pid="$3" log="$4" label="$5"
+    local deadline out
+    deadline=$(( $(date +%s) + TIMEOUT ))
+    while :; do
+        if [ -n "$pid" ] && ! kill -0 "$pid" 2>/dev/null; then
+            wait "$pid" 2>/dev/null || true
+            tail -n 40 "$log" >&2 || true
+            CURRENT_DETAIL="$label server exited before becoming ready (log: $log)"
+            return 1
+        fi
+        out=$(PGCONNECT_TIMEOUT=2 "$PSQL_BIN" -X -q -A -t -h "$sock" -p "$port" \
+            -U postgres -d postgres -c "SELECT 1" 2>/dev/null || true)
+        if [ "$(printf '%s' "$out" | tr -d '[:space:]')" = "1" ]; then
+            return 0
+        fi
+        if [ "$(date +%s)" -ge "$deadline" ]; then
+            tail -n 40 "$log" >&2 || true
+            CURRENT_DETAIL="$label server not ready within ${TIMEOUT}s (log: $log)"
+            return 1
+        fi
+        sleep 0.2
+    done
+}
+
+run_pgrust_initdb() {
+    local data_dir="$1" log="$2" rc=0
+    (
+        ulimit -s 65520 2>/dev/null || true
+        export RUST_MIN_STACK=33554432
+        if [ -n "$SHARE_DIR" ]; then
+            export PGRUST_PGSHAREDIR="$SHARE_DIR"
+            if [ -d "$SHARE_DIR/timezone" ]; then
+                export PGRUST_TZDIR="$SHARE_DIR/timezone"
+            fi
+        fi
+        exec "$INITDB_BIN" -D "$data_dir" --no-locale --encoding UTF8 -U postgres -A trust
+    ) >"$log" 2>&1 || rc=$?
+    return "$rc"
+}
+
+# ---------------------------------------------------------------------------
+# Step functions (each returns 0 PASS, 99 SKIP, other FAIL)
+# ---------------------------------------------------------------------------
+step_prerequisites() {
+    if [ "$PREREQ_OK" -ne 1 ]; then
+        CURRENT_DETAIL="prerequisites failed: $PREREQ_MISSING"
+        return 1
+    fi
+    CURRENT_DETAIL="postgres=${POSTGRES_VERSION_LINE}; initdb=${INITDB_VERSION_LINE}; psql=${PSQL_VERSION_LINE}; share=$SHARE_DIR; timezone=$(if [ -d "$SHARE_DIR/timezone" ]; then printf yes; else printf no; fi)"
+    return 0
+}
+
+step_initdb() {
+    DATA_DIR="$RUN_DIR/data"
+    mkdir -p "$DATA_DIR"
+    if ! run_pgrust_initdb "$DATA_DIR" "$STEP_LOG_DIR/initdb.log"; then
+        tail -n 40 "$STEP_LOG_DIR/initdb.log" >&2 || true
+        CURRENT_DETAIL="pgrust initdb failed (log: $STEP_LOG_DIR/initdb.log)"
+        return 1
+    fi
+    if [ ! -f "$DATA_DIR/PG_VERSION" ]; then
+        CURRENT_DETAIL="pgrust initdb exited 0 but $DATA_DIR/PG_VERSION is missing"
+        return 1
+    fi
+    CURRENT_DETAIL="initialized disposable cluster at $DATA_DIR (initdb --no-locale --encoding UTF8 -U postgres -A trust)"
+    return 0
+}
+
+step_server_start() {
+    DATA_DIR="$RUN_DIR/data"
+    SERVER_LOG="$STEP_LOG_DIR/server.log"
+    PID_FILE="$RUN_DIR/server.pid"
+    : > "$SERVER_LOG"
+    (
+        ulimit -s 65520 2>/dev/null || true
+        export RUST_MIN_STACK=33554432
+        if [ -n "$SHARE_DIR" ]; then
+            export PGRUST_PGSHAREDIR="$SHARE_DIR"
+            if [ -d "$SHARE_DIR/timezone" ]; then
+                export PGRUST_TZDIR="$SHARE_DIR/timezone"
+            fi
+        fi
+        exec "$POSTGRES_BIN" -D "$DATA_DIR" -k "$SOCKET_DIR" -p "$PORT" \
+            -c "listen_addresses=" \
+            -c "io_method=sync" \
+            -c "max_stack_depth=60000" \
+            -c "shared_buffers=16MB"
+    ) >>"$SERVER_LOG" 2>&1 &
+    SERVER_PID=$!
+    printf '%s\n' "$SERVER_PID" > "$PID_FILE"
+    if ! wait_for_ready_on "$SOCKET_DIR" "$PORT" "$SERVER_PID" "$SERVER_LOG" "primary"; then
+        return 1
+    fi
+    CURRENT_DETAIL="server ready pid=$SERVER_PID socket=$SOCKET_DIR port=$PORT (listen_addresses='', io_method=sync, max_stack_depth=60000, shared_buffers=16MB)"
+    return 0
+}
+
+step_core_version() {
+    if ! psql_scalar postgres "SELECT version()"; then
+        CURRENT_DETAIL="SELECT version() failed: $(one_line "$PSQL_OUT")"
+        return 1
+    fi
+    SERVER_VERSION_LINE=$(first_line "$PSQL_OUT")
+    case "$SERVER_VERSION_LINE" in
+        *pgrust*|*PGRUST*) ;;
+        *)
+            CURRENT_DETAIL="server does not identify as pgrust: $SERVER_VERSION_LINE"
+            return 1
+            ;;
+    esac
+    if ! psql_scalar postgres "SHOW server_encoding"; then
+        CURRENT_DETAIL="SHOW server_encoding failed: $(one_line "$PSQL_OUT")"
+        return 1
+    fi
+    local enc
+    enc=$(printf '%s' "$PSQL_OUT" | tr -d '[:space:]')
+    if [ "$enc" != "UTF8" ]; then
+        CURRENT_DETAIL="server_encoding expected UTF8, got '$enc'"
+        return 1
+    fi
+    CURRENT_DETAIL="version=$SERVER_VERSION_LINE; server_encoding=UTF8"
+    return 0
+}
+
+step_core_dml() {
+    local db="pgrust_live_smoke"
+    local sqlfile="$RUN_DIR/sql/core_dml.sql"
+    if ! psql_exec postgres -c "CREATE DATABASE $db"; then
+        CURRENT_DETAIL="CREATE DATABASE $db failed: $(one_line "$PSQL_OUT")"
+        return 1
+    fi
+    cat > "$sqlfile" <<'SQL'
+CREATE TABLE smoke_items (
+    id integer PRIMARY KEY,
+    name text NOT NULL,
+    amount numeric(10,2),
+    active boolean,
+    created_at timestamp
+);
+INSERT INTO smoke_items (id, name, amount, active, created_at) VALUES
+    (1, 'alpha', 10.50, true, '2026-01-01 12:00:00'),
+    (2, 'café 日本語', 20.25, false, '2026-01-02 12:00:00'),
+    (3, 'naïve 🚀', NULL, true, '2026-01-03 12:00:00');
+SQL
+    if ! psql_exec "$db" -f "$sqlfile"; then
+        CURRENT_DETAIL="core table create/insert failed: $(one_line "$PSQL_OUT")"
+        return 1
+    fi
+    check_true "$db" "SELECT count(*) = 3 FROM smoke_items;" "initial row count" || return 1
+    check_true "$db" "SELECT name = 'café 日本語' FROM smoke_items WHERE id = 2;" "UTF8 text round-trip" || return 1
+    check_true "$db" "SELECT amount IS NULL FROM smoke_items WHERE id = 3;" "NULL value" || return 1
+    if ! psql_exec "$db" -c "UPDATE smoke_items SET amount = 21.25 WHERE id = 2"; then
+        CURRENT_DETAIL="core UPDATE failed: $(one_line "$PSQL_OUT")"
+        return 1
+    fi
+    check_true "$db" "SELECT amount = 21.25 FROM smoke_items WHERE id = 2;" "UPDATE visibility" || return 1
+    if ! psql_exec "$db" -c "DELETE FROM smoke_items WHERE id = 3"; then
+        CURRENT_DETAIL="core DELETE failed: $(one_line "$PSQL_OUT")"
+        return 1
+    fi
+    check_true "$db" "SELECT count(*) = 2 FROM smoke_items;" "DELETE row count" || return 1
+    CURRENT_DETAIL="database/table create, insert/select/update/delete, NULL and UTF8 text checks passed"
+    return 0
+}
+
+step_core_transaction() {
+    local db="pgrust_live_smoke"
+    local sqlfile="$RUN_DIR/sql/core_transaction.sql"
+    cat > "$sqlfile" <<'SQL'
+BEGIN;
+INSERT INTO smoke_items (id, name, amount, active, created_at)
+    VALUES (4, 'rolled-back', 99.99, true, '2026-01-04 00:00:00');
+UPDATE smoke_items SET name = 'changed' WHERE id = 1;
+ROLLBACK;
+SQL
+    if ! psql_exec "$db" -f "$sqlfile"; then
+        CURRENT_DETAIL="transaction rollback SQL failed: $(one_line "$PSQL_OUT")"
+        return 1
+    fi
+    check_true "$db" "SELECT count(*) = 2 FROM smoke_items;" "rollback row count" || return 1
+    check_true "$db" "SELECT name = 'alpha' FROM smoke_items WHERE id = 1;" "rollback UPDATE undone" || return 1
+    CURRENT_DETAIL="BEGIN/INSERT/UPDATE/ROLLBACK left row count and values unchanged"
+    return 0
+}
+
+step_core_types() {
+    local db="pgrust_live_smoke"
+    if ! psql_exec "$db" -c "CREATE TABLE smoke_tags (item_id integer NOT NULL, tag text NOT NULL); INSERT INTO smoke_tags (item_id, tag) VALUES (1, 'x'), (1, 'y'), (2, 'x');"; then
+        CURRENT_DETAIL="create/insert smoke_tags failed: $(one_line "$PSQL_OUT")"
+        return 1
+    fi
+    check_true "$db" "SELECT count(*) = 3 FROM smoke_items s JOIN smoke_tags t ON t.item_id = s.id;" "join row count" || return 1
+    check_true "$db" "SELECT count(*) = 2 AND sum(amount) = 31.75 AND min(amount) = 10.50 AND max(amount) = 21.25 FROM smoke_items;" "aggregates" || return 1
+    check_true "$db" "SELECT string_agg(id::text, ',' ORDER BY amount DESC) = '2,1' FROM smoke_items;" "sort order" || return 1
+    CURRENT_DETAIL="basic types, aggregates, join and sort assertions passed"
+    return 0
+}
+
+step_core_encoding_gate() {
+    local rc=0 lc=""
+    psql_exec postgres -c "CREATE DATABASE pgrust_live_bad ENCODING 'SQL_ASCII';"
+    rc=$?
+    if [ "$rc" -eq 0 ]; then
+        CURRENT_DETAIL="CREATE DATABASE ... ENCODING 'SQL_ASCII' unexpectedly succeeded (UTF8-only gate not enforced)"
+        return 1
+    fi
+    lc=$(printf '%s' "$PSQL_OUT" | tr '[:upper:]' '[:lower:]')
+    if grep -E -q 'server encoding|sql_ascii|utf8|not supported' <<< "$lc"; then
+        CURRENT_DETAIL="SQL_ASCII database rejected as expected: $(one_line "$PSQL_OUT")"
+        return 0
+    fi
+    CURRENT_DETAIL="SQL_ASCII database creation failed with unexpected error: $(one_line "$PSQL_OUT")"
+    return 1
+}
+
+step_columnar() {
+    local db="pgrust_live_columnar" rc=0 lc=""
+    if ! psql_exec postgres -c "CREATE DATABASE $db"; then
+        CURRENT_DETAIL="CREATE DATABASE $db failed: $(one_line "$PSQL_OUT")"
+        return 1
+    fi
+    psql_exec "$db" -c "CREATE ACCESS METHOD pgrcolumnar TYPE TABLE HANDLER heap_tableam_handler;"
+    rc=$?
+    if [ "$rc" -ne 0 ]; then
+        lc=$(printf '%s' "$PSQL_OUT" | tr '[:upper:]' '[:lower:]')
+        if grep -E -q 'not supported|does not exist|unknown access method|not available|0a000' <<< "$lc"; then
+            CURRENT_DETAIL="pgrcolumnar unavailable: $(one_line "$PSQL_OUT")"
+            return 99
+        fi
+        CURRENT_DETAIL="CREATE ACCESS METHOD pgrcolumnar failed: $(one_line "$PSQL_OUT")"
+        return 1
+    fi
+    if ! psql_exec "$db" -c "CREATE TABLE events (id bigint, kind text, val double precision, at timestamp) USING pgrcolumnar;"; then
+        CURRENT_DETAIL="CREATE TABLE ... USING pgrcolumnar failed: $(one_line "$PSQL_OUT")"
+        return 1
+    fi
+    if ! psql_exec "$db" -c "INSERT INTO events VALUES (1, 'alpha', 1.5, '2026-01-01 00:00:00'), (2, 'beta', 2.5, '2026-01-02 00:00:00'), (3, 'gamma', 3.5, '2026-01-03 00:00:00');"; then
+        CURRENT_DETAIL="columnar INSERT failed: $(one_line "$PSQL_OUT")"
+        return 1
+    fi
+    check_true "$db" "SELECT count(*) = 3 AND sum(val) = 6.0 FROM events;" "columnar initial select" || return 1
+    if ! psql_exec "$db" -c "UPDATE events SET val = val + 10 WHERE id = 2;"; then
+        CURRENT_DETAIL="columnar UPDATE failed: $(one_line "$PSQL_OUT")"
+        return 1
+    fi
+    check_true "$db" "SELECT val = 12.5 FROM events WHERE id = 2;" "columnar UPDATE visibility" || return 1
+    if ! psql_exec "$db" -c "DELETE FROM events WHERE id = 3;"; then
+        CURRENT_DETAIL="columnar DELETE failed: $(one_line "$PSQL_OUT")"
+        return 1
+    fi
+    check_true "$db" "SELECT count(*) = 2 AND sum(val) = 14.0 FROM events;" "columnar final select" || return 1
+    CURRENT_DETAIL="pgrcolumnar registered; insert/select/update/delete verified (final 2 rows, sum 14.0)"
+    return 0
+}
+
+step_health() {
+    local out="" rc=0 status=""
+    out=$(bash "$HEALTHCHECK_SCRIPT" \
+        --socket-dir "$SOCKET_DIR" --port "$PORT" --user postgres --database postgres \
+        --psql "$PSQL_BIN" --data-dir "$DATA_DIR" --pid-file "$PID_FILE" \
+        --disk-warn 99 --disk-crit 100 --json 2>&1) || rc=$?
+    printf '%s\n' "$out"
+    status=$(printf '%s\n' "$out" | sed -n 's/^[[:space:]]*"status": "\([^"]*\)".*/\1/p' | head -n 1)
+    if [ "$rc" -eq 0 ] && [ "$status" = "healthy" ]; then
+        CURRENT_DETAIL="healthcheck.sh status=healthy exit=0 (JSON; process/socket/SQL/data-dir/disk checks)"
+        return 0
+    fi
+    CURRENT_DETAIL="healthcheck.sh failed: exit=$rc status=${status:-unknown} output=$(one_line "$out")"
+    return 1
+}
+
+step_supervisor() {
+    local out="" rc=0
+    out=$(RUST_MIN_STACK=33554432 PGRUST_PGSHAREDIR="${SHARE_DIR:-}" bash "$SUPERVISOR_SCRIPT" --check \
+        --bin "$POSTGRES_BIN" --data-dir "$DATA_DIR" --socket-dir "$SOCKET_DIR" \
+        --log-dir "$RUN_DIR/supervisor-logs" --artifact-dir "$RUN_DIR/supervisor-crash" \
+        --pid-file "$RUN_DIR/supervisor.pid" 2>&1) || rc=$?
+    printf '%s\n' "$out"
+    if [ "$rc" -eq 0 ] && grep -q '^check: OK$' <<< "$out"; then
+        CURRENT_DETAIL="pgrust-supervisor.sh --check OK (binary/share/data-dir/stack config validated; no supervised crash/restart drill)"
+        return 0
+    fi
+    CURRENT_DETAIL="pgrust-supervisor.sh --check failed: exit=$rc output=$(one_line "$out")"
+    return 1
+}
+
+step_backup_restore() {
+    local db="pgrust_live_backup"
+    local backup_dir="$RUN_DIR/backups"
+    local backup_log="$RUN_DIR/logs/backup_logical.log"
+    local restore_log="$RUN_DIR/logs/restore_drill.log"
+    local dump="" base="" bytes="" rc=0 candidate="" attempts=0
+
+    if [ "$PG_TOOLS_OK" -ne 1 ]; then
+        CURRENT_DETAIL="official PostgreSQL 18 tools unavailable: $PG_TOOLS_REASON"
+        return 99
+    fi
+    if ! psql_exec postgres -c "CREATE DATABASE $db"; then
+        CURRENT_DETAIL="CREATE DATABASE $db failed: $(one_line "$PSQL_OUT")"
+        return 1
+    fi
+    if ! psql_exec "$db" -c "CREATE TABLE public.drill_items (id bigint PRIMARY KEY, note text NOT NULL, val integer NOT NULL); INSERT INTO public.drill_items (id, note, val) VALUES (1, 'alpha', 10), (2, 'café 日本語', 20), (3, 'gamma', 30); CREATE TABLE public.drill_marker (tag text); INSERT INTO public.drill_marker (tag) VALUES ('live-pgrust-backup-restore');"; then
+        CURRENT_DETAIL="seed backup database failed: $(one_line "$PSQL_OUT")"
+        return 1
+    fi
+
+    mkdir -p "$backup_dir"
+    bash "$BACKUP_SCRIPT" --pg-bin "$PG_BIN_USE" --host "$SOCKET_DIR" --port "$PORT" \
+        --user postgres --db "$db" --output-dir "$backup_dir" >"$backup_log" 2>&1 || rc=$?
+    if [ "$rc" -ne 0 ]; then
+        tail -n 40 "$backup_log" >&2 || true
+        CURRENT_DETAIL="backup_logical.sh failed (rc=$rc; log: $backup_log)"
+        return 1
+    fi
+    dump=$(find "$backup_dir" -maxdepth 1 -type f -name '*.dump' -print | head -n 1)
+    if [ -z "$dump" ] || [ ! -s "$dump" ]; then
+        CURRENT_DETAIL="backup_logical.sh did not create a non-empty .dump in $backup_dir"
+        return 1
+    fi
+    if [ ! -s "$dump.sha256" ] || [ ! -s "$dump.meta" ]; then
+        CURRENT_DETAIL="backup_logical.sh did not create .sha256 and .meta sidecars for $dump"
+        return 1
+    fi
+    if ! grep -q '^format=pgrust-backup-metadata-v1$' "$dump.meta"; then
+        CURRENT_DETAIL="backup metadata format marker missing in $dump.meta"
+        return 1
+    fi
+    if ! grep -q '^server_version_num=18' "$dump.meta"; then
+        CURRENT_DETAIL="backup metadata does not record PostgreSQL 18 server_version_num in $dump.meta"
+        return 1
+    fi
+    base=$(basename "$dump")
+    if command -v sha256sum >/dev/null 2>&1; then
+        if ! ( cd "$backup_dir" && sha256sum -c "$base.sha256" ) >/dev/null 2>&1; then
+            CURRENT_DETAIL="backup sha256 verification failed for $base"
+            return 1
+        fi
+    elif command -v shasum >/dev/null 2>&1; then
+        if ! ( cd "$backup_dir" && shasum -a 256 -c "$base.sha256" ) >/dev/null 2>&1; then
+            CURRENT_DETAIL="backup sha256 verification failed for $base"
+            return 1
+        fi
+    else
+        CURRENT_DETAIL="neither sha256sum nor shasum is available to verify $base.sha256"
+        return 1
+    fi
+    bytes=$(wc -c < "$dump" | tr -d '[:space:]')
+
+    while [ "$attempts" -lt 8 ]; do
+        candidate=$(choose_free_port) || candidate=""
+        if [ -n "$candidate" ] && [ "$candidate" != "$PORT" ] && [ "$candidate" != "5432" ]; then
+            RESTORE_PORT="$candidate"
+            break
+        fi
+        attempts=$((attempts + 1))
+    done
+    if [ -z "$RESTORE_PORT" ]; then
+        CURRENT_DETAIL="could not choose a free port for restore_drill.sh"
+        return 1
+    fi
+
+    rc=0
+    bash "$RESTORE_SCRIPT" --mode local --pg-bin "$PG_BIN_USE" \
+        --dump "$dump" --checksum-file "$dump.sha256" --require-checksum \
+        --port "$RESTORE_PORT" --target-db restore_drill --timeout "$TIMEOUT" \
+        --table public.drill_items --expect-rows public.drill_items=3 \
+        --table public.drill_marker --expect-rows public.drill_marker=1 \
+        --verify-sql "SELECT count(*) = 3 FROM public.drill_items" \
+        --verify-sql "SELECT count(*) = 1 FROM public.drill_items WHERE note = 'café 日本語'" \
+        --verify-sql "SELECT count(*) = 1 FROM public.drill_marker WHERE tag = 'live-pgrust-backup-restore'" \
+        >"$restore_log" 2>&1 || rc=$?
+    if [ "$rc" -ne 0 ]; then
+        tail -n 60 "$restore_log" >&2 || true
+        CURRENT_DETAIL="restore_drill.sh failed (rc=$rc; log: $restore_log)"
+        return 1
+    fi
+    if ! grep -q 'RESTORE_DRILL_OK' "$restore_log"; then
+        tail -n 60 "$restore_log" >&2 || true
+        CURRENT_DETAIL="restore_drill.sh log is missing RESTORE_DRILL_OK marker"
+        return 1
+    fi
+    CURRENT_DETAIL="backup=$base bytes=$bytes sha256 OK; restore_drill RESTORE_DRILL_OK; drill_items rows=3 (incl UTF8 note) and drill_marker verified"
+    return 0
+}
+
+step_pitr() {
+    local gate_rc=0 gate_out=""
+    if [ "$EXPERIMENTAL_PGRUST_PITR" -ne 1 ]; then
+        gate_out=$(bash "$PITR_SCRIPT" --source-flavor pgrust \
+            --wal-archive "$RUN_DIR/pitr-no-archive" --target-time now --switch-wal 2>&1) || gate_rc=$?
+        if [ "$gate_rc" -ne 3 ]; then
+            CURRENT_DETAIL="pitr_drill.sh pgrust gate expected exit 3, got $gate_rc: $(one_line "$gate_out")"
+            return 1
+        fi
+        CURRENT_DETAIL="pgrust PITR path gated by pitr_drill.sh (exit 3); not executed; pass --experimental-pgrust-pitr to attempt experimental cross-check (not production evidence)"
+        return 99
+    fi
+    if [ "$PG_TOOLS_OK" -ne 1 ]; then
+        CURRENT_DETAIL="experimental pgrust PITR skipped: official PostgreSQL 18 tools unavailable: $PG_TOOLS_REASON"
+        return 99
+    fi
+
+    local pitr_dir="$RUN_DIR/pitr"
+    local pitr_data="$pitr_dir/data"
+    local pitr_sock="$RUN_DIR/pitr-socket"
+    local pitr_archive="$pitr_dir/wal-archive"
+    local pitr_initdb_log="$RUN_DIR/logs/pitr-initdb.log"
+    local pitr_source_log="$RUN_DIR/logs/pitr-source.log"
+    local pitr_drill_log="$RUN_DIR/logs/pitr_drill.log"
+    local pitr_port="" pitr_target_port="" candidate="" attempts=0 rc=0 out="" deadline=""
+
+    mkdir -p "$pitr_data" "$pitr_sock" "$pitr_archive"
+    if ! run_pgrust_initdb "$pitr_data" "$pitr_initdb_log"; then
+        tail -n 40 "$pitr_initdb_log" >&2 || true
+        CURRENT_DETAIL="experimental PITR source initdb failed (log: $pitr_initdb_log)"
+        return 1
+    fi
+    while [ "$attempts" -lt 8 ]; do
+        candidate=$(choose_free_port) || candidate=""
+        if [ -n "$candidate" ] && [ "$candidate" != "$PORT" ] && [ "$candidate" != "${RESTORE_PORT:-}" ] && [ "$candidate" != "5432" ]; then
+            pitr_port="$candidate"
+            break
+        fi
+        attempts=$((attempts + 1))
+    done
+    if [ -z "$pitr_port" ]; then
+        CURRENT_DETAIL="could not choose a free port for experimental PITR source"
+        return 1
+    fi
+    (
+        ulimit -s 65520 2>/dev/null || true
+        export RUST_MIN_STACK=33554432
+        if [ -n "$SHARE_DIR" ]; then
+            export PGRUST_PGSHAREDIR="$SHARE_DIR"
+            if [ -d "$SHARE_DIR/timezone" ]; then
+                export PGRUST_TZDIR="$SHARE_DIR/timezone"
+            fi
+        fi
+        exec "$POSTGRES_BIN" -D "$pitr_data" -k "$pitr_sock" -p "$pitr_port" \
+            -c "listen_addresses=" \
+            -c "io_method=sync" \
+            -c "max_stack_depth=60000" \
+            -c "shared_buffers=16MB" \
+            -c "wal_level=logical" \
+            -c "archive_mode=on" \
+            -c "archive_command=cp %p '$pitr_archive/%f'" \
+            -c "max_wal_senders=10" \
+            -c "max_replication_slots=10"
+    ) >>"$pitr_source_log" 2>&1 &
+    PITR_SERVER_PID=$!
+    if ! wait_for_ready_on "$pitr_sock" "$pitr_port" "$PITR_SERVER_PID" "$pitr_source_log" "PITR source"; then
+        stop_pitr_server
+        return 1
+    fi
+
+    if ! out=$(PGCONNECT_TIMEOUT=5 "$PSQL_BIN" -X -q -v ON_ERROR_STOP=1 \
+            -h "$pitr_sock" -p "$pitr_port" -U postgres -d postgres \
+            -c "CREATE TABLE public.pitr_items (id bigint PRIMARY KEY, note text NOT NULL, val integer NOT NULL); INSERT INTO public.pitr_items (id, note, val) VALUES (1, 'alpha', 10), (2, 'beta', 20), (3, 'gamma', 30); SELECT pg_switch_wal();" 2>&1); then
+        tail -n 40 "$pitr_source_log" >&2 || true
+        stop_pitr_server
+        CURRENT_DETAIL="experimental PITR source seed/switch_wal failed: $(one_line "$out")"
+        return 1
+    fi
+    deadline=$(( $(date +%s) + TIMEOUT ))
+    while [ "$(date +%s)" -lt "$deadline" ]; do
+        if [ -n "$(find "$pitr_archive" -maxdepth 1 -type f -name '0000000*' -print -quit 2>/dev/null)" ]; then
+            break
+        fi
+        if ! kill -0 "$PITR_SERVER_PID" 2>/dev/null; then
+            tail -n 40 "$pitr_source_log" >&2 || true
+            stop_pitr_server
+            CURRENT_DETAIL="experimental PITR source exited before archiving WAL"
+            return 1
+        fi
+        sleep 0.25
+    done
+    if [ -z "$(find "$pitr_archive" -maxdepth 1 -type f -name '0000000*' -print -quit 2>/dev/null)" ]; then
+        tail -n 40 "$pitr_source_log" >&2 || true
+        stop_pitr_server
+        CURRENT_DETAIL="experimental PITR source did not archive a WAL segment within ${TIMEOUT}s"
+        return 1
+    fi
+
+    attempts=0
+    while [ "$attempts" -lt 8 ]; do
+        candidate=$(choose_free_port) || candidate=""
+        if [ -n "$candidate" ] && [ "$candidate" != "$PORT" ] && [ "$candidate" != "$pitr_port" ] && [ "$candidate" != "${RESTORE_PORT:-}" ] && [ "$candidate" != "5432" ]; then
+            pitr_target_port="$candidate"
+            break
+        fi
+        attempts=$((attempts + 1))
+    done
+    if [ -z "$pitr_target_port" ]; then
+        stop_pitr_server
+        CURRENT_DETAIL="could not choose a free port for experimental PITR restore target"
+        return 1
+    fi
+
+    rc=0
+    bash "$PITR_SCRIPT" --pg-bin "$PG_BIN_USE" \
+        --source-host "$pitr_sock" --source-port "$pitr_port" \
+        --source-user postgres --source-db postgres \
+        --source-flavor pgrust --experimental-pgrust \
+        --wal-archive "$pitr_archive" \
+        --after-backup-sql "INSERT INTO public.pitr_items (id, note, val) VALUES (4, 'after-backup', 40);" \
+        --switch-wal --archive-wait "$TIMEOUT" --target-time now \
+        --port "$pitr_target_port" --timeout "$TIMEOUT" \
+        --table public.pitr_items --expect-rows public.pitr_items=4 \
+        --verify-sql "SELECT count(*) = 4 FROM public.pitr_items" \
+        --verify-sql "SELECT count(*) = 1 FROM public.pitr_items WHERE id = 4" \
+        >"$pitr_drill_log" 2>&1 || rc=$?
+    stop_pitr_server
+    if [ "$rc" -ne 0 ]; then
+        tail -n 60 "$pitr_drill_log" >&2 || true
+        CURRENT_DETAIL="experimental pgrust PITR drill failed (rc=$rc; log: $pitr_drill_log)"
+        return 1
+    fi
+    if ! grep -q 'PITR_DRILL_OK' "$pitr_drill_log"; then
+        tail -n 60 "$pitr_drill_log" >&2 || true
+        CURRENT_DETAIL="experimental pgrust PITR log is missing PITR_DRILL_OK marker"
+        return 1
+    fi
+    CURRENT_DETAIL="experimental pgrust PITR cross-check passed (PITR_DRILL_OK; NOT production evidence)"
+    return 0
+}
+
+step_soak() {
+    CURRENT_DETAIL="not run by live smoke: long connection/RSS soak requires a sustained hold and pgbench; use scripts/soak/connection_soak.sh (see docs/production/soak-and-connection-testing.md)"
+    return 99
+}
+
+# ---------------------------------------------------------------------------
+# Dry-run planning
+# ---------------------------------------------------------------------------
+run_dry_run() {
+    local modes_display
+    modes_display=$(modes_csv)
+    printf 'DRY-RUN plan (no server started, no temporary cluster created):\n'
+    printf '  modes=%s\n' "$modes_display"
+    printf '  initdb: %s -D <mktemp>/data --no-locale --encoding UTF8 -U postgres -A trust\n' "$INITDB_BIN"
+    printf '  server: RUST_MIN_STACK=33554432 ulimit -s 65520 %s -D <mktemp>/data -k <socket-dir> -p %s -c listen_addresses= -c io_method=sync -c max_stack_depth=60000 -c shared_buffers=16MB\n' "$POSTGRES_BIN" "${PORT:-<dynamic>}"
+    printf '  cleanup: SIGINT/SIGTERM own server pid; remove own temp dirs unless --keep\n'
+
+    if [ "$PREREQ_OK" -eq 1 ]; then
+        record_step "prerequisites" "PASS" "postgres=${POSTGRES_VERSION_LINE}; initdb=${INITDB_VERSION_LINE}; psql=${PSQL_VERSION_LINE}; share=$SHARE_DIR" 0 ""
+    else
+        record_step "prerequisites" "SKIP" "dry-run: prerequisites not satisfied: $PREREQ_MISSING" 0 ""
+    fi
+    record_step "initdb" "SKIP" "dry-run: would initialize disposable cluster in a mktemp dir with --no-locale --encoding UTF8 -U postgres -A trust" 0 ""
+    record_step "server_start" "SKIP" "dry-run: would start pgrust server on unix socket only with dynamic port ${PORT:-<dynamic>}, io_method=sync, max_stack_depth=60000, shared_buffers=16MB" 0 ""
+
+    if mode_enabled core; then
+        record_step "core_smoke" "SKIP" "dry-run: would run version/server_encoding, create database/table, insert/select/update/delete, transaction rollback, types/aggregates/join/sort, UTF8 text, and SQL_ASCII encoding gate" 0 ""
+    fi
+    if mode_enabled columnar; then
+        record_step "columnar" "SKIP" "dry-run: would CREATE ACCESS METHOD pgrcolumnar, create columnar table, insert/select/update/delete; unsupported access method would SKIP with exact error" 0 ""
+    fi
+    if mode_enabled health; then
+        record_step "health" "SKIP" "dry-run: would invoke deploy/monitoring/healthcheck.sh --json against the cluster and require status=healthy exit=0" 0 ""
+    fi
+    if mode_enabled backup-restore; then
+        if [ "$PG_TOOLS_OK" -eq 1 ]; then
+            record_step "backup-restore" "SKIP" "dry-run: would run backup_logical.sh against pgrust and restore_drill.sh --mode local into disposable native PG18 using $PG_BIN_USE" 0 ""
+        else
+            record_step "backup-restore" "SKIP" "dry-run: would SKIP backup-restore because official PostgreSQL 18 tools are unavailable: $PG_TOOLS_REASON" 0 ""
+        fi
+    fi
+    if mode_enabled pitr; then
+        if [ "$EXPERIMENTAL_PGRUST_PITR" -eq 1 ]; then
+            if [ "$PG_TOOLS_OK" -eq 1 ]; then
+                record_step "pitr" "SKIP" "dry-run: would attempt experimental pgrust PITR cross-check via pitr_drill.sh --source-flavor pgrust --experimental-pgrust (not production evidence)" 0 ""
+            else
+                record_step "pitr" "SKIP" "dry-run: would SKIP experimental PITR because official PostgreSQL 18 tools are unavailable: $PG_TOOLS_REASON" 0 ""
+            fi
+        else
+            record_step "pitr" "SKIP" "dry-run: would verify pitr_drill.sh pgrust gate exits 3 and SKIP the gated experimental pgrust PITR path (pass --experimental-pgrust-pitr to opt in)" 0 ""
+        fi
+    fi
+    if mode_enabled supervisor; then
+        record_step "supervisor" "SKIP" "dry-run: would run deploy/supervisor/pgrust-supervisor.sh --check against the disposable cluster (no server start under supervisor)" 0 ""
+    fi
+    if mode_enabled soak; then
+        record_step "soak" "SKIP" "dry-run: soak mode is SKIPped by this harness; run scripts/soak/connection_soak.sh separately for connection/RSS soak" 0 ""
+    fi
+}
+
+# ---------------------------------------------------------------------------
+# Main
+# ---------------------------------------------------------------------------
+STARTED_AT=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+START_EPOCH=$(date +%s)
+
+if [ -n "$BIN_DIR_OPT" ]; then
+    resolve_bin_dir "$BIN_DIR_OPT"
+elif [ -n "$BIN_DIR_FROM_ENV" ]; then
+    resolve_bin_dir "$BIN_DIR_FROM_ENV"
+else
+    resolve_bin_dir "$ROOT_DIR/target/release"
+fi
+resolve_pgrust_paths
+resolve_pg_tools
+resolve_report_paths
+REPORTS_READY=1
+
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+if [ "$DRY_RUN" -eq 1 ]; then
+    PORT=$(choose_free_port) || PORT=""
+    print_config
+    run_dry_run
+    if ! write_reports; then
+        die "failed to write reports"
+    fi
+    exit 0
+fi
+
+if [ "$PREREQ_OK" -ne 1 ]; then
+    # Still write a structured report with the prerequisite failure.
+    RUN_DIR=$(mktemp -d "${TMPDIR:-/tmp}/pgrust-live-drills.XXXXXX") || die "cannot create temporary run directory"
+    STEP_LOG_DIR="$RUN_DIR/logs"
+    mkdir -p "$STEP_LOG_DIR"
+    PORT=$(choose_free_port) || PORT="0"
+    print_config
+    run_step "prerequisites" step_prerequisites
+    if ! write_reports; then
+        die "failed to write reports"
+    fi
+    exit 1
+fi
+
+RUN_DIR=$(mktemp -d "${TMPDIR:-/tmp}/pgrust-live-drills.XXXXXX") || die "cannot create temporary run directory"
+STEP_LOG_DIR="$RUN_DIR/logs"
+mkdir -p "$STEP_LOG_DIR" "$RUN_DIR/data" "$RUN_DIR/sql" "$RUN_DIR/backups"
+if [ -d /tmp ] && [ -w /tmp ]; then
+    SOCKET_DIR=$(mktemp -d "/tmp/pgrust-live-sock.XXXXXX") || {
+        SOCKET_DIR="$RUN_DIR/sock"
+        mkdir -p "$SOCKET_DIR"
+    }
+else
+    SOCKET_DIR="$RUN_DIR/sock"
+    mkdir -p "$SOCKET_DIR"
+fi
+DATA_DIR="$RUN_DIR/data"
+SERVER_LOG="$RUN_DIR/logs/server.log"
+PID_FILE="$RUN_DIR/server.pid"
+PORT=$(choose_free_port) || die "could not select a free TCP port"
+print_config
+
+run_step "prerequisites" step_prerequisites
+if [ "$LAST_STEP_STATUS" != "PASS" ]; then
+    if ! write_reports; then
+        die "failed to write reports"
+    fi
+    exit 1
+fi
+
+run_step "initdb" step_initdb
+if [ "$LAST_STEP_STATUS" != "PASS" ]; then
+    if ! write_reports; then
+        die "failed to write reports"
+    fi
+    exit 1
+fi
+
+run_step "server_start" step_server_start
+if [ "$LAST_STEP_STATUS" != "PASS" ]; then
+    if ! write_reports; then
+        die "failed to write reports"
+    fi
+    exit 1
+fi
+
+if mode_enabled core; then
+    run_step "core_version" step_core_version
+    run_step "core_dml" step_core_dml
+    run_step "core_transaction" step_core_transaction
+    run_step "core_types" step_core_types
+    run_step "core_encoding_gate" step_core_encoding_gate
+fi
+if mode_enabled columnar; then
+    run_step "columnar" step_columnar
+fi
+if mode_enabled health; then
+    run_step "health" step_health
+fi
+if mode_enabled backup-restore; then
+    run_step "backup-restore" step_backup_restore
+fi
+if mode_enabled pitr; then
+    run_step "pitr" step_pitr
+fi
+if mode_enabled supervisor; then
+    run_step "supervisor" step_supervisor
+fi
+if mode_enabled soak; then
+    run_step "soak" step_soak
+fi
+
+if ! write_reports; then
+    die "failed to write reports"
+fi
+if [ "$REPORT_FAIL_COUNT" -gt 0 ]; then
+    exit 1
+fi
+exit 0
