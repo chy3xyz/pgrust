@@ -72,6 +72,12 @@ impl ScanState {
         self.state
     }
 
+    /// psql_scan_in_quote: inside a string literal, dollar quote, or block
+    /// comment (but not the quote-stop lookahead, which we model as None).
+    pub fn in_quote(&self) -> bool {
+        self.state != QuoteState::None
+    }
+
     /// True when nothing (or only whitespace) is buffered.
     pub fn buffer_empty(&self) -> bool {
         self.buf.trim().is_empty()
@@ -231,6 +237,16 @@ impl ScanState {
         let chars: Vec<char> = line.chars().collect();
         let mut i = 0usize;
         let n = chars.len();
+
+        // Empty lines inside a quoted literal or block comment are meaningful
+        // data: mainloop.c keeps them by appending a newline to query_buf.
+        // (Empty lines outside a quote are skipped before reaching the lexer.)
+        if line.is_empty() && self.in_quote() {
+            if !self.buf.is_empty() {
+                self.buf.push('\n');
+            }
+            return out;
+        }
 
         // If this is a fresh line being appended to a non-empty buffer,
         // join with a newline (psql keeps the original line structure).
@@ -630,6 +646,15 @@ mod tests {
     fn multiline() {
         let (s, _, _) = scan_all(&["select", "1;"]);
         assert_eq!(s, vec!["select\n1;"]);
+    }
+
+    #[test]
+    fn empty_line_inside_quote_is_preserved() {
+        let (s, _, st) = scan_all(&["select 'a", "", "b';"]);
+        assert_eq!(s, vec!["select 'a\n\nb';"]);
+        assert!(!st.in_quote());
+        let (s, _, _) = scan_all(&["/* block", "", "*/ select 1;"]);
+        assert_eq!(s, vec!["/* block\n\n*/ select 1;"]);
     }
 
     #[test]
