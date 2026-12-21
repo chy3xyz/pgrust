@@ -16,12 +16,13 @@ theorem, with its bounds recorded in the ledger.
 
 ## Headline results
 
-Counted from `USER_FACING_FUNCTIONS.tsv` at this commit (3,189 rows =
-every SQL-callable internal builtin in the PostgreSQL 18.3 `pg_proc`
-catalog, completeness-audited in `LEDGER-AUDIT-2026-07-28.md`):
+Counted from `USER_FACING_FUNCTIONS.tsv` at this commit (3,400 rows;
+3,189 unique oids — the current ledger has 211 duplicate-oid rows and
+`check-ledger-completeness.py` fails; see
+`docs/production/verification-gaps.md`):
 
-- **1,086 functions proved** equivalent to the verbatim C (status
-  `proved(...)`, bounds in each row), plus 26 more covered by exhaustive
+- **1,397 functions proved** equivalent to the verbatim C (status
+  `proved(...)`, bounds in each row), plus 466 more covered by exhaustive
   or mass-sampled *native differential* testing where the solver walls
   (`tested(differential)` — weaker than proof, recorded as such).
 - **The campaign found 12 real divergence findings: 8 pgrust bugs and
@@ -96,7 +97,7 @@ platform split the cross-platform suite replication exposed.
   `proved` row states exactly what domain and modulo which documented
   seams/models the theorem holds; a `wall` row records the RSS cap it
   was measured under.
-- `SUITE.tsv` — the harness manifest (1,850 rows: family, harness name,
+- `SUITE.tsv` — the harness manifest (3,379 rows: family, harness name,
   kani flags, expected result, tier, documented solve time). Tiers:
   `per-commit` (<10s documented), `release-gate` (10–30s),
   `calibration` (>30s greens), `defect-witness` (must-FAIL negative
