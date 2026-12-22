@@ -516,6 +516,255 @@ fn update_and_unknown_endpoints_are_refused() {
     assert_eq!(r.status, 405);
 }
 
+fn prom_sample<'a>(text: &'a str, series: &str) -> &'a str {
+    let prefix = format!("{series} ");
+    text.lines()
+        .find_map(|l| l.strip_prefix(&prefix))
+        .unwrap_or_else(|| panic!("missing sample {series} in:\n{text}"))
+}
+
+fn assert_prometheus_text(text: &str) {
+    assert!(text.ends_with('\n'), "text format ends with a newline");
+    let mut types = std::collections::BTreeSet::new();
+    for line in text.lines() {
+        if let Some(rest) = line.strip_prefix("# TYPE ") {
+            let (name, kind) = rest.split_once(' ').unwrap();
+            assert_eq!(kind, "gauge", "{line}");
+            assert!(name.starts_with("pgrust_instance_aux_"), "{line}");
+            assert!(types.insert(name.to_string()), "duplicate TYPE {name}");
+        } else if let Some(rest) = line.strip_prefix("# HELP ") {
+            let (name, help) = rest.split_once(' ').unwrap();
+            assert!(name.starts_with("pgrust_instance_aux_"), "{line}");
+            assert!(!help.is_empty(), "{line}");
+            assert!(!help.contains('\n'), "{line}");
+        } else {
+            assert!(!line.is_empty(), "no blank lines in text format");
+            let (series, value) = line.rsplit_once(' ').unwrap();
+            let name = series.split('{').next().unwrap();
+            assert!(types.contains(name), "sample before TYPE: {line}");
+            assert!(value.parse::<f64>().is_ok(), "non-numeric value: {line}");
+            assert!(!line.contains('\r'), "no stray carriage returns: {line}");
+        }
+    }
+}
+
+#[test]
+fn metrics_endpoint_renders_prometheus_text_for_fixture() {
+    let s = fixture();
+    let text = crate::metrics::render(&view(Some(&s)));
+    assert_prometheus_text(&text);
+
+    assert_eq!(prom_sample(&text, "pgrust_instance_aux_up"), "1");
+    assert_eq!(prom_sample(&text, "pgrust_instance_aux_ready"), "1");
+    assert_eq!(prom_sample(&text, "pgrust_instance_aux_probe_startup_ok"), "1");
+    assert_eq!(prom_sample(&text, "pgrust_instance_aux_probe_live_ok"), "1");
+    assert_eq!(prom_sample(&text, "pgrust_instance_aux_fenced"), "0");
+    assert_eq!(prom_sample(&text, "pgrust_instance_aux_crash_restart"), "0");
+    assert_eq!(
+        prom_sample(&text, r#"pgrust_instance_aux_role_info{role="primary"}"#),
+        "1"
+    );
+    assert_eq!(
+        prom_sample(&text, r#"pgrust_instance_aux_server_state_info{server_state="run"}"#),
+        "1"
+    );
+    assert_eq!(prom_sample(&text, "pgrust_instance_aux_epoch"), "7");
+    assert_eq!(
+        prom_sample(
+            &text,
+            r#"pgrust_instance_aux_identity_info{cluster="t-123",instance="t-123-1",incarnation="3"}"#
+        ),
+        "1"
+    );
+    assert_eq!(prom_sample(&text, "pgrust_instance_aux_timeline"), "2");
+    assert_eq!(prom_sample(&text, "pgrust_instance_aux_sample_age_ms"), "100");
+    assert_eq!(prom_sample(&text, "pgrust_instance_aux_liveness_seq"), "42");
+    assert_eq!(
+        prom_sample(&text, r#"pgrust_instance_aux_liveness_source_info{source="local"}"#),
+        "1"
+    );
+    assert_eq!(prom_sample(&text, "pgrust_instance_aux_term"), "5");
+    assert_eq!(prom_sample(&text, "pgrust_instance_aux_write_wedged"), "0");
+    assert_eq!(prom_sample(&text, "pgrust_instance_aux_liveness_commit_age_ms"), "300");
+    assert_eq!(prom_sample(&text, "pgrust_instance_aux_wal_budget_bytes"), "1073741824");
+    assert_eq!(prom_sample(&text, "pgrust_instance_aux_connections_current"), "3");
+    assert_eq!(prom_sample(&text, "pgrust_instance_aux_connections_max"), "100");
+    assert_eq!(
+        prom_sample(&text, "pgrust_instance_aux_disk_data_total_bytes").parse::<u64>().unwrap(),
+        100u64 << 30
+    );
+    assert_eq!(
+        prom_sample(&text, "pgrust_instance_aux_disk_data_avail_bytes").parse::<u64>().unwrap(),
+        60u64 << 30
+    );
+    assert_eq!(
+        prom_sample(&text, "pgrust_instance_aux_disk_data_used_bytes").parse::<u64>().unwrap(),
+        40u64 << 30
+    );
+    assert_eq!(
+        prom_sample(&text, "pgrust_instance_aux_disk_wal_total_bytes").parse::<u64>().unwrap(),
+        20u64 << 30
+    );
+    assert_eq!(
+        prom_sample(&text, "pgrust_instance_aux_disk_wal_used_bytes").parse::<u64>().unwrap(),
+        1u64 << 30
+    );
+    assert_eq!(
+        prom_sample(
+            &text,
+            r#"pgrust_instance_aux_tls_not_after_timestamp_seconds{cert="aux"}"#
+        ),
+        "1800000000"
+    );
+    assert_eq!(
+        prom_sample(
+            &text,
+            r#"pgrust_instance_aux_tls_not_after_timestamp_seconds{cert="server"}"#
+        ),
+        "1790000000"
+    );
+    assert!(!text.contains("pgrust_instance_aux_lag_bytes"));
+    assert!(!text.contains("pgrust_instance_aux_lag_ms"));
+}
+
+#[test]
+fn metrics_render_failure_and_fenced_values_and_omit_nulls() {
+    let mut s = fixture();
+    s.live.acked_ms = None;
+    s.live.seq = 0;
+    s.data_disk = None;
+    s.wal_disk = None;
+    s.tls_aux = None;
+    s.tls_server = None;
+    s.lag_bytes = Some(4096);
+    s.lag_ms = Some(1500);
+    let mut v = view(Some(&s));
+    v.fenced = true;
+    v.write_wedged = true;
+    v.epoch = 0;
+    let text = crate::metrics::render(&v);
+    assert_prometheus_text(&text);
+    assert_eq!(prom_sample(&text, "pgrust_instance_aux_up"), "1");
+    assert_eq!(prom_sample(&text, "pgrust_instance_aux_ready"), "0");
+    assert_eq!(prom_sample(&text, "pgrust_instance_aux_fenced"), "1");
+    assert_eq!(prom_sample(&text, "pgrust_instance_aux_write_wedged"), "1");
+    assert_eq!(prom_sample(&text, "pgrust_instance_aux_lag_bytes"), "4096");
+    assert_eq!(prom_sample(&text, "pgrust_instance_aux_lag_ms"), "1500");
+    assert!(!text.contains("pgrust_instance_aux_liveness_commit_age_ms"));
+    assert!(!text.contains("pgrust_instance_aux_disk_data_"));
+    assert!(!text.contains("pgrust_instance_aux_disk_wal_"));
+    assert!(!text.contains("pgrust_instance_aux_tls_not_after_timestamp_seconds"));
+
+    // No sample yet: metadata is still answered, sample-derived gauges are omitted.
+    let text = crate::metrics::render(&view(None));
+    assert_prometheus_text(&text);
+    assert_eq!(prom_sample(&text, "pgrust_instance_aux_ready"), "0");
+    assert_eq!(prom_sample(&text, "pgrust_instance_aux_probe_live_ok"), "1");
+    assert_eq!(
+        prom_sample(&text, r#"pgrust_instance_aux_role_info{role="starting"}"#),
+        "1"
+    );
+    assert!(!text.contains("pgrust_instance_aux_identity_info"));
+    assert!(!text.contains("pgrust_instance_aux_timeline"));
+    assert!(!text.contains("pgrust_instance_aux_connections_current"));
+    assert!(!text.contains("pgrust_instance_aux_tls_not_after_timestamp_seconds"));
+}
+
+#[test]
+fn metrics_label_values_escape_without_invalid_escapes() {
+    assert_eq!(
+        crate::metrics::escape_label_value("a\"b\\c\nline\r\tend"),
+        "a\\\"b\\\\c\\nline  end"
+    );
+    assert_eq!(crate::metrics::escape_label_value("plain"), "plain");
+
+    let mut s = fixture();
+    s.identity.cluster = "cl\"u\\st\nline\r\t".into();
+    s.identity.instance = "inst\"1".into();
+    let text = crate::metrics::render(&view(Some(&s)));
+    assert_prometheus_text(&text);
+    assert!(
+        text.contains("cluster=\"cl\\\"u\\\\st\\nline  \""),
+        "escaped labels present:\n{text}"
+    );
+    assert!(
+        text.contains(r#"instance="inst\"1""#),
+        "quoted label value present:\n{text}"
+    );
+    // Every backslash in the label area must start one of the three valid escapes.
+    for line in text.lines().filter(|l| l.contains("identity_info{")) {
+        let labels = line.split_once('{').unwrap().1;
+        let mut chars = labels.chars();
+        while let Some(c) = chars.next() {
+            if c == '\\' {
+                let next = chars.next().expect("escape has a following character");
+                assert!(
+                    matches!(next, '\\' | '"' | 'n'),
+                    "invalid escape \\{next} in {line}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn metrics_route_is_read_only_get_and_keeps_content_type() {
+    let req = |method: &str| Request {
+        method: method.into(),
+        path: "/metrics".into(),
+        body: vec![],
+    };
+    let r = crate::api::handle(&req("GET"), &[]);
+    assert_eq!(r.status, 200);
+    assert_eq!(r.content_type, crate::metrics::CONTENT_TYPE);
+    assert!(r.body.starts_with("# HELP pgrust_instance_aux_up "));
+    assert_prometheus_text(&r.body);
+
+    let mut method_denied = None;
+    for method in ["POST", "PUT", "DELETE"] {
+        let denied = crate::api::handle(&req(method), &["pfd".into()]);
+        assert_eq!(denied.status, 405, "{method}");
+        assert_eq!(denied.content_type, crate::http::JSON_CONTENT_TYPE);
+        assert!(denied.body.contains("method_not_allowed"), "{method}: {}", denied.body);
+        method_denied = Some(denied);
+    }
+    assert!(pgsync::lock(&crate::shared::SHARED.jobs).pending.is_none());
+
+    let status = crate::api::handle(
+        &Request {
+            method: "GET".into(),
+            path: "/v1/status".into(),
+            body: vec![],
+        },
+        &[],
+    );
+    assert_eq!(status.status, 200);
+    assert_eq!(status.content_type, crate::http::JSON_CONTENT_TYPE);
+    assert!(status.body.starts_with("{\"schema\":\"pgrust.instance_aux.status/v1\""));
+
+    let mut wire = Vec::new();
+    crate::http::write_response(&mut wire, &method_denied.unwrap()).unwrap();
+    let wire = String::from_utf8(wire).unwrap();
+    assert!(
+        wire.contains(&format!(
+            "HTTP/1.1 405 Method Not Allowed\r\nContent-Type: {}\r\n",
+            crate::http::JSON_CONTENT_TYPE
+        )),
+        "{wire}"
+    );
+    let mut wire = Vec::new();
+    crate::http::write_response(&mut wire, &crate::http::Response::metrics(200, "# HELP x y\n".into())).unwrap();
+    let wire = String::from_utf8(wire).unwrap();
+    assert!(
+        wire.contains(&format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: {}\r\nContent-Length: 11\r\n",
+            crate::metrics::CONTENT_TYPE
+        )),
+        "{wire}"
+    );
+    assert!(wire.ends_with("\r\n\r\n# HELP x y\n"), "{wire}");
+}
+
 fn tls_key() -> PKey<Private> {
     let group = EcGroup::from_curve_name(Nid::X9_62_PRIME256V1).unwrap();
     PKey::from_ec_key(EcKey::generate(&group).unwrap()).unwrap()

@@ -240,7 +240,7 @@ enum Target {
 trait Stream: Read + Write + std::fmt::Debug {}
 impl<T: Read + Write + std::fmt::Debug> Stream for T {}
 
-fn call(
+fn call_raw(
     ca: &Path,
     target: &Target,
     who: Option<&Ident>,
@@ -248,7 +248,7 @@ fn call(
     path: &str,
     body: Option<&Value>,
     timeout: Duration,
-) -> Result<(u16, Value), String> {
+) -> Result<(u16, String, String), String> {
     let mut b = SslConnector::builder(SslMethod::tls_client()).map_err(|e| e.to_string())?;
     b.set_ca_file(ca).map_err(|e| e.to_string())?;
     if let Some(id) = who {
@@ -292,7 +292,25 @@ fn call(
         .nth(1)
         .and_then(|s| s.parse().ok())
         .ok_or("bad status line")?;
-    Ok((status, serde_json::from_str(body).unwrap_or(Value::Null)))
+    let content_type = head
+        .lines()
+        .find_map(|l| l.strip_prefix("Content-Type: "))
+        .unwrap_or("")
+        .to_string();
+    Ok((status, content_type, body.to_string()))
+}
+
+fn call(
+    ca: &Path,
+    target: &Target,
+    who: Option<&Ident>,
+    method: &str,
+    path: &str,
+    body: Option<&Value>,
+    timeout: Duration,
+) -> Result<(u16, Value), String> {
+    let (status, _content_type, body) = call_raw(ca, target, who, method, path, body, timeout)?;
+    Ok((status, serde_json::from_str(&body).unwrap_or(Value::Null)))
 }
 
 struct Server {
@@ -567,12 +585,13 @@ fn ready(s: &Value) -> bool {
     s["probes"]["ready"]["ok"] == json!(true)
 }
 
-const ENDPOINTS: [(&str, &str); 12] = [
+const ENDPOINTS: [(&str, &str); 13] = [
     ("GET", "/v1/status"),
     ("GET", "/v1/role"),
     ("GET", "/v1/probe/startup"),
     ("GET", "/v1/probe/ready"),
     ("GET", "/v1/probe/live"),
+    ("GET", "/metrics"),
     ("POST", "/v1/config/check"),
     ("POST", "/v1/config/apply"),
     ("POST", "/v1/promote"),
@@ -1240,4 +1259,123 @@ impl Server {
         self.start();
         self.wait_for("ready", 60, ready);
     }
+}
+
+fn prom_value<'a>(body: &'a str, series: &str) -> &'a str {
+    let prefix = format!("{series} ");
+    body.lines()
+        .find_map(|l| l.strip_prefix(&prefix))
+        .unwrap_or_else(|| panic!("missing Prometheus sample {series} in:\n{body}"))
+}
+
+#[test]
+fn metrics_endpoint_exposes_prometheus_text_read_only_over_mtls() {
+    let e = need_env!();
+    let mut s = Server::init(&e, "metrics-1");
+    s.start();
+    s.wait_for("ready primary", 60, ready);
+    for target in [s.tcp(), s.unix()] {
+        let (code, ct, body) = call_raw(
+            &s.certs.ca,
+            &target,
+            Some(&s.certs.reader),
+            "GET",
+            "/metrics",
+            None,
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        assert_eq!(code, 200, "{body}");
+        assert_eq!(
+            ct, "text/plain; version=0.0.4; charset=utf-8",
+            "native Prometheus text content type"
+        );
+        assert!(body.ends_with('\n'));
+        assert!(body.contains("# HELP pgrust_instance_aux_up "));
+        assert!(body.contains("# TYPE pgrust_instance_aux_ready gauge"));
+        let mut types = std::collections::BTreeSet::new();
+        for line in body.lines() {
+            if let Some(rest) = line.strip_prefix("# TYPE ") {
+                let (name, kind) = rest.split_once(' ').unwrap();
+                assert_eq!(kind, "gauge", "{line}");
+                assert!(types.insert(name.to_string()), "duplicate TYPE {name}");
+            } else if !line.starts_with('#') {
+                let (series, value) = line.rsplit_once(' ').unwrap();
+                let name = series.split('{').next().unwrap();
+                assert!(types.contains(name), "sample before TYPE: {line}");
+                assert!(name.starts_with("pgrust_instance_aux_"), "{line}");
+                assert!(value.parse::<f64>().is_ok(), "non-numeric value: {line}");
+                assert!(!line.contains('\r'), "stray CR in {line}");
+            }
+        }
+        assert_eq!(prom_value(&body, "pgrust_instance_aux_up"), "1");
+        assert_eq!(prom_value(&body, "pgrust_instance_aux_ready"), "1");
+        assert_eq!(prom_value(&body, "pgrust_instance_aux_fenced"), "0");
+        assert_eq!(prom_value(&body, "pgrust_instance_aux_crash_restart"), "0");
+        assert_eq!(prom_value(&body, "pgrust_instance_aux_probe_startup_ok"), "1");
+        assert_eq!(prom_value(&body, "pgrust_instance_aux_probe_live_ok"), "1");
+        assert_eq!(
+            prom_value(&body, r#"pgrust_instance_aux_role_info{role="primary"}"#),
+            "1"
+        );
+        assert_eq!(
+            prom_value(&body, r#"pgrust_instance_aux_server_state_info{server_state="run"}"#),
+            "1"
+        );
+        assert_eq!(
+            prom_value(
+                &body,
+                r#"pgrust_instance_aux_identity_info{cluster="c1-e2e",instance="metrics-1",incarnation="1"}"#
+            ),
+            "1"
+        );
+        assert!(prom_value(&body, "pgrust_instance_aux_timeline").parse::<u64>().unwrap() >= 1);
+        assert!(prom_value(&body, "pgrust_instance_aux_sample_age_ms").parse::<i64>().unwrap() >= 0);
+        assert!(prom_value(&body, "pgrust_instance_aux_disk_data_total_bytes").parse::<u64>().unwrap() > 0);
+        assert!(prom_value(&body, "pgrust_instance_aux_disk_wal_total_bytes").parse::<u64>().unwrap() > 0);
+        assert!(prom_value(&body, "pgrust_instance_aux_wal_budget_bytes").parse::<u64>().unwrap() > 0);
+        assert!(prom_value(&body, "pgrust_instance_aux_connections_max").parse::<i64>().unwrap() > 0);
+        assert!(
+            prom_value(
+                &body,
+                r#"pgrust_instance_aux_tls_not_after_timestamp_seconds{cert="aux"}"#
+            )
+            .parse::<i64>()
+                .unwrap()
+                > 0
+        );
+        assert!(
+            !body.contains("pgrust_instance_aux_tls_not_after_timestamp_seconds{cert=\"server\"}"),
+            "ssl=off has no server certificate sample"
+        );
+    }
+    let (code, ct, body) = call_raw(
+        &s.certs.ca,
+        &s.tcp(),
+        Some(&s.certs.admin),
+        "POST",
+        "/metrics",
+        Some(&json!({})),
+        Duration::from_secs(5),
+    )
+    .unwrap();
+    assert_eq!(code, 405, "{body}");
+    assert_eq!(ct, "application/json");
+    assert!(body.contains("method_not_allowed"), "{body}");
+    // /v1/status JSON stays unchanged and readable after native metric scrapes.
+    let (code, ct, body) = call_raw(
+        &s.certs.ca,
+        &s.unix(),
+        Some(&s.certs.reader),
+        "GET",
+        "/v1/status",
+        None,
+        Duration::from_secs(5),
+    )
+    .unwrap();
+    assert_eq!(code, 200, "{body}");
+    assert_eq!(ct, "application/json");
+    let status: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(status["schema"], "pgrust.instance_aux.status/v1");
+    assert_eq!(status["probes"]["ready"]["ok"], json!(true));
 }
