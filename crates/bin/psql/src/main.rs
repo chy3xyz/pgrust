@@ -1980,6 +1980,7 @@ fn main() {
             "-X" | "--no-psqlrc" => {}
             "-q" | "--quiet" => quiet = true,
             "-a" | "--echo-all" => echo_all = true,
+            "-E" | "--echo-hidden" => set_vars.push(("ECHO_HIDDEN".to_string(), "on".to_string())),
             "-t" | "--tuples-only" => popt.tuples_only = true,
             "-A" | "--no-align" => popt.format = print::FORMAT_UNALIGNED,
             "-x" | "--expanded" => popt.expanded = 1,

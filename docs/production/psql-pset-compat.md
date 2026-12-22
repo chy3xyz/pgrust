@@ -1,6 +1,6 @@
 # psql `\pset` and output-format CLI compatibility
 
-Status: W36 deliverable (2026-12-22), extended by W59 (2026-12-22), W61 (2026-12-22), W62 (2026-12-22), W65 (2026-12-22), W67 (2026-12-22), W75 (2026-12-22), W81 (2026-12-22), and W88 (2026-12-22).
+Status: W36 deliverable (2026-12-22), extended by W59 (2026-12-22), W61 (2026-12-22), W62 (2026-12-22), W65 (2026-12-22), W67 (2026-12-22), W75 (2026-12-22), W81 (2026-12-22), W88 (2026-12-22), and W90 (2026-12-22).
 This documents the `\pset` meta-command and the output-format CLI flags
 implemented in the pgrust `psql` port
 (`crates/bin/psql/src/{args.rs,commands.rs,print.rs,main.rs}`), what they
@@ -550,9 +550,130 @@ W88 ports the remaining small `command.c` meta-commands needed for upstream
   `describe.c` privilege family `\z`/`\zS`/`\zx` (plus existing
   `crosstabview`/`lo_*`) report
   `\<cmd>: not supported by this psql port yet` and set `last_error`
-  instead of `invalid command`.
+  instead of `invalid command`. (W90 implements `\z`/`\zS`/`\zx` and the
+  describe command families below; the remaining W90 unsupported describe
+  commands keep clear errors.)
+
+### Describe command families, `\z`/`\dp`, and `ECHO_HIDDEN` (W90)
+
+W90 ports the next `describe.c` command families with C-exact SQL text
+(queries byte-compared against official PG18.7 psql), titles, headers,
+alignments, footers, not-found diagnostics, quiet-mode behavior, extra-argument
+warnings, and `ECHO_HIDDEN` output:
+
+- **Implemented describe commands**: `\l`/`\l+` (version-gated locale/ACL
+  columns, exact `listAllDbs` query), `\dn`/`\dn+`/`\dnS` (verbose ACL
+  column, pattern-triggered `pg_publication_namespace` footers on PG>=15),
+  `\dt`/`\dv`/`\dm`/`\ds`/`\di`/`\dE` and multi-kind suffixes with `+`
+  (verbose `Persistence`/`Access method`/`Size`/`Description`),
+  `S` (system schemas/TOAST/legacy `s`), `x` (per-command expanded output),
+  and all `listTables` titles/not-found wording, `\dp`/`\z`/`\zS`/`\zx`/
+  `\zSx`/`\zxS` (`permissionsList`, version-gated `Policies` column),
+  `\ddp`, `\du`/`\dg` (`describeRoles`, attribute lines, connection counts,
+  password-valid-until, `+` descriptions), `\dx`/`\dx+` (`listExtensions`
+  and per-extension `pg_describe_object` listings), `\dy`/`\dy+`,
+  `\dL`/`\dLS`/`\dL+`, `\dD`, `\dC`, `\dO`, `\dc`, `\dconfig`,
+  `\dA`, `\db`, `\da`, `\dT`, `\dX`, `\dF`/`\dFp`/`\dFd`/`\dFt`
+  (including verbose dictionaries/templates), `\dew`/`\des`/`\deu`/`\det`,
+  `\dRp`/`\dRp+` (publication table/schema footers), `\dRs`,
+  `\drds`, `\drg`, and `\dP`/`\dPt`/`\dPi`/`\dPn`/`\dP+`/`\dPx`.
+  `\df` (function type options `a/n/p/t/w/S/x/+` and argument type
+  patterns) and `\do` (operator patterns with `force_escape`, one/two
+  argument patterns, `-` placeholder) match C's SQL generation and validation.
+- **`\d` relation details** (`describeTableDetails`/`describeOneTableDetails`
+  ported for the PG12+ PG18 catalog shape): exact general-info query, columns
+  metadata query (collation/nullable/default/identity/generated/index key/def/
+  FDW options/verbose storage/compression/stats target/description), sequence
+  branch (`pg_sequence`, owned-by/identity footer, unlogged title), index
+  branch and footer (unique/nulls-not-distinct/primary/predicate/clustered/
+  invalid/deferrable/replica identity/tablespace), table footers (partition
+  parent/key/constraint, TOAST owning table, indexes, check constraints,
+  foreign keys including partition ancestors, referenced-by, RLS policies,
+  extended statistics, rules, publications, not-null constraints, view
+  definition/rules, triggers by category with inherited parent, inherits,
+  child tables/partitions, typed tables, replica identity, OIDs, tablespaces,
+  access method, relation options), and title variants (unlogged/partitioned/
+  foreign/materialized/TOAST/composite/index/sequence).
+- **Pattern processing**: `processSQLNamePattern`/`patternToSQLRegex` ported
+  from `fe_utils/string_utils.c` including quote handling/doubled quotes,
+  unquoted lowercasing, `*`/`?` wildcards, `$` and `[]` escaping,
+  `quoted`/`force_escape` regex escaping, `^(.*)$` optimization, alt-name
+  clauses, visibility rules, per-command `maxparts`, and C's
+  `improper qualified name (too many dotted names)` /
+  `cross-database references are not implemented` validation errors.
+  Unterminated single/double quotes emit `unterminated quoted string` and drop
+  the option like `psqlscanslash.l`.
+- **`ECHO_HIDDEN` and output/stream fidelity**: `\set ECHO_HIDDEN on|off|noexec`
+  (and CLI `-E`/`--echo-hidden`) prints `/******** QUERY *********/` blocks to
+  stdout before catalog execution; `noexec` skips execution and marks the
+  command failed (honoring `ON_ERROR_STOP`), and invalid values produce C's
+  `unrecognized value ... Available values are: on, off, noexec.` error.
+  Catalog results and `\d` detail tables now honor `\o` redirection and
+  numeric locale; empty explicit footer lists no longer emit extra vertical/
+  HTML blank footers (fixes expanded/HTML output for `\du`, `\d`, etc.).
+  `psql_scan_slash_command_end`'s doubled-backslash end-of-command behavior
+  now leaves trailing text to be scanned as SQL/meta input.
+
+**Remaining describe gaps (clear unsupported errors)**: `\dAc`/`\dAf`/`\dAo`/
+`\dAp` (operator classes/families/operators/functions), `\dd` (object
+descriptions), `\dl` (large objects), verbose `\dF+`/`\dFp+` text-search
+config/parser descriptions, and pre-PG12/pre-PG11 `describe.c` server-version
+branches (the PG18 catalog path is the verified path). These report
+`\<cmd>: not supported by this psql port yet` instead of guessing output.
 
 ## Tests
+
+### W90 describe command families tests
+
+Commands run in the worktree `/Users/nx3/ws_outrepo/pgrust-wt/w90-psql-describe`:
+
+```bash
+cargo test --locked --offline -p psql
+cargo build --locked --offline -p psql
+cargo xtask check test-registry
+cargo fmt -p psql -- --check
+python3 scripts/ci/security_ratchet.py --check
+git diff --check
+```
+
+Result (W90): `115 passed` unit tests + `105 passed` integration tests, 0
+failed; `cargo build --locked --offline -p psql` succeeds; `cargo xtask check
+test-registry` passes; `cargo fmt -p psql -- --check` passes;
+`security_ratchet.py --check` passes with no baseline refresh needed; `git
+diff --check` passes.
+
+W90 added:
+
+- `describe.rs` unit tests: `pattern_to_sql_regex` (wildcards, quoting,
+  doubled quotes, literal dbname, dotted splitting/counting, `force_escape`,
+  `$`/`[]` escaping, quoted uppercase), `map_typename_pattern`, and
+  `acl_column` exact SQL.
+- `tests/describe_cmds.rs` (registered in `tests/psql_suite.rs`; fake wire
+  server with exact catalog SQL/row fixtures): exact SQL/query bytes for
+  `\dt`/`\dt+`/`\dm`/`\ds`/`\di`/`\dtS`/`\dti`, `\l`, `\dn+`/
+  `\dn pub*` (publication footer), `\du+` attributes, `\dx+` multi-query
+  extension contents, `\dconfig`, `\dy+`, `\z`/`\zx`/`\zS`/`\dp+` ACL
+  and policy clauses, `\ddp`, `\df`/`\do` type patterns, `\d` table and
+  sequence detail query sequences and byte-exact rendered output, pattern
+  validation/cross-database errors, quote diagnostics, quiet/OES not-found
+  behavior, extra-argument warnings, `ECHO_HIDDEN` on/off/noexec/invalid and
+  `-E`, `\o` redirection of catalog output, and clear unsupported errors for
+  `\dd`/`\dAc`/`\dl`/`\dF+`.
+- `tests/small_meta.rs`: unsupported-command list updated now that `\z`/`\zx`
+  are implemented (uses `\dd`, `\dAc`, `\dl`), while `\z` in an inactive
+  `\if` branch remains suppressed.
+- Side-by-side fake-wire comparison against official Homebrew PG18.7
+  `/Users/nx3/hb/bin/psql`: **349 / 349 scripts byte-identical on stdout,
+  stderr, exit code, and ordered simple-query bytes sent to the server**
+  across: 113 command/format/list rendering cases; 149 pattern/validation/
+  not-found/extra-arg/expanded/invalid/ECHO_HIDDEN cases; 51 relation-detail
+  `\d`/`\d+` scenario cases (tables, views, matviews, sequences, indexes,
+  partitioned/child/foreign/TOAST/composite relations, policies, rules,
+  triggers, publications, statistics, not-null constraints, tablespaces,
+  replica identity); 30 relation-detail output-format cases (`-x`, `-A`,
+  `--csv`, HTML, quiet); 2 `\o` redirection/ECHO_HIDDEN cases; and 4 catalog
+  query-error cases. Compared cases exclude the remaining deliberately
+  unsupported describe commands listed above.
 
 ### W88 small meta-command tests
 

@@ -2,6 +2,8 @@
 mod t_argv;
 #[path = "copy_watch.rs"]
 mod t_copy_watch;
+#[path = "describe_cmds.rs"]
+mod t_describe_cmds;
 #[path = "extended_pipeline.rs"]
 mod t_extended_pipeline;
 #[path = "meta.rs"]
