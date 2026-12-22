@@ -6290,7 +6290,7 @@
       "files": 58,
       "panic": 4,
       "unimplemented_todo": 0,
-      "unsafe_count": 1787,
+      "unsafe_count": 165,
       "unwrap_expect": 66
     },
     "crates/gravity/hosts": {
@@ -6610,7 +6610,7 @@
     "files": 4440,
     "panic": 1156,
     "unimplemented_todo": 0,
-    "unsafe_count": 17947,
+    "unsafe_count": 16325,
     "unwrap_expect": 14613
   }
 }

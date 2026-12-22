@@ -134,10 +134,73 @@ pub enum ArgKind {
 
 /// The dynamic entry: slot, region, collation, the resolved types (one per `Shim.tyargs`), arguments.
 pub type DynShim = fn(*mut ErrSlot, *mut Region, u32, &[u32], &[Arg]) -> Ret;
+/// A shim entry point with its typed ABI erased: `extern "C-unwind" fn(...) -> Ret` differing
+/// only in the shim's argument list. It is stored for its code address only and never called as
+/// `fn()`; `Shim::addr()` exposes the address as a `usize` for hosts/kernels to cast back to the
+/// shim's typed signature.
 pub type RawFn = unsafe extern "C-unwind" fn();
 
+/// A shim's type-erased entry-point code address.
 #[derive(Clone, Copy)]
 pub struct Addr(pub RawFn);
+
+/// A function pointer, a data pointer, and `usize` must share a representation for `Addr::from_fn`
+/// and `Shim::addr` to round-trip the code address; all supported pgrust targets are 64-bit.
+const _: () = assert!(
+    core::mem::size_of::<RawFn>() == core::mem::size_of::<*const ()>(),
+    "RawFn must have the same size as a code pointer"
+);
+
+impl Addr {
+    /// The single audited raw-ABI constructor: type-erase a shim entry point's code address into
+    /// `Addr`. Generated `catalog.rs` entries and the hand-written `text.rs` twins call this with
+    /// `shim_fn as extern "C-unwind" fn(...) -> Ret as *const ()`, so rustc checks the function
+    /// item against the generated shim signature and all per-entry `transmute`s disappear.
+    ///
+    /// # Safety invariant (audited caller contract)
+    ///
+    /// `code` must be the code address of a function with the shim ABI
+    /// `extern "C-unwind" fn(*mut ErrSlot, ...) -> Ret`, produced by casting a real function item
+    /// to its exact typed `extern "C-unwind" fn(...) -> Ret` signature and then to `*const ()`.
+    /// The stored `RawFn` is only ever read as an integer address via `Shim::addr()`; callers cast
+    /// that address back to the shim's typed signature before invoking it. Casting a function
+    /// pointer to `*const ()` and transmuting the code pointer to another function-pointer type
+    /// preserves the address on all supported targets (pinned by the `size_of` assertion above).
+    #[inline(always)]
+    pub const fn from_fn(code: *const ()) -> Addr {
+        // SAFETY: the caller contract above guarantees `code` is a valid shim entry-point
+        // address obtained from a typed function pointer; converting between function pointers
+        // and code data pointers preserves the address, and the erased pointer is never invoked
+        // through `RawFn`.
+        Addr(unsafe { core::mem::transmute::<*const (), RawFn>(code) })
+    }
+}
+
+#[cfg(test)]
+mod addr_tests {
+    use super::{Addr, ErrSlot, Ret};
+
+    extern "C-unwind" fn sample(_e: *mut ErrSlot, value: i64) -> Ret {
+        Ret {
+            val: value + 2,
+            status: super::OK,
+        }
+    }
+
+    type SampleFn = extern "C-unwind" fn(*mut ErrSlot, i64) -> Ret;
+
+    static SAMPLE: Addr = Addr::from_fn(sample as SampleFn as *const ());
+
+    #[test]
+    fn from_fn_round_trips_the_typed_entry_point() {
+        let expected = sample as SampleFn as *const () as usize;
+        assert_eq!(SAMPLE.0 as *const () as usize, expected);
+        // SAFETY: SAMPLE was built from `sample`'s typed `SampleFn` address above.
+        let f: SampleFn = unsafe { core::mem::transmute(SAMPLE.0) };
+        let mut slot = ErrSlot::NONE;
+        assert_eq!(f(&mut slot, 40).val, 42);
+    }
+}
 
 pub struct Shim {
     pub oid: u32,
