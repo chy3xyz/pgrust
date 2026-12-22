@@ -22,6 +22,17 @@ The reactivation latency probe (`scripts/soak/reactivation_latency.py`) found
 ~0.24 MB/conn over target and mimalloc ~0.13 MB/conn over; the analyzer keeps
 its honest FAIL on `--max-mb-per-conn 1.0` and on the short-run slope check.
 
+**W123 follow-up (2026-12-23):** idle-tail release is now **default ON for
+Linux Hearth** with explicit opt-out (`PGRUST_POOL_IDLE_TAIL=0`/`false`/`off`;
+non-Linux defaults off; `PGRUST_ALLOCATOR=mimalloc` ignores the switch), and
+was revalidated on a current fast-profile artifact: default-on measured
+**1.150 MB/conn** at 1k idle, **1.246 MB/conn** at 5k idle and **1.264
+MB/conn** at 5k idle + 64 active, versus explicit opt-out **1.961 / 2.507 /
+2.334 MB/conn**, with 0 errors/timeouts/cancels and no consistent reactivation
+latency regression (shared-VM noise caveat applies). The ≤1 MB/conn target is
+still **not met** (+0.15–0.26 MB/conn) and the 24–72h soak remains open. See
+“W123 follow-up: default-on adoption” below.
+
 All “MB” values below are `KiB / 1024` (MiB), matching W45/W64 conventions.
 PSS is from `/proc/<pid>/smaps_rollup` summed over the pgrust crash-supervisor
 parent and server child; steady values are hold-phase medians.
@@ -204,21 +215,168 @@ Interpretation:
 - Probes were run on a shared host with loopback clients; they show no
   regression signal but are not an isolated p99 latency certification.
 
+## W123 follow-up: default-on adoption (2026-12-23)
+
+Phase 3 W123 implements the W66 recommendation's default-on step for Linux
+Hearth and re-measures it on a fresh artifact built from base commit
+`0d8bcee2eb` + W123 changes. This remains a shared-VM short-run container lab
+(container logs `2026-12-22T19:13–19:31Z`), **not** an isolated-host p99
+certification or a 24–72h soak.
+
+### Code/default change and tests
+
+- `crates/_support/pagepool/src/small.rs` (`tail_env_on`/`tail_on`): unset or
+  unrecognized `PGRUST_POOL_IDLE_TAIL` is **on** on Linux, **off** on
+  non-Linux; explicit `0`/`false`/`off` opts out on every platform; explicit
+  `1`/`true`/`on` opts in on every platform; values are trimmed and ASCII
+  case-insensitive. `idle_tails` still requires `on()` (Hearth serving), so
+  the `PGRUST_ALLOCATOR=mimalloc` hatch ignores the switch. Updated comments,
+  `deploy/systemd/pgrust.env.example`, `docs/runbooks/operations.md`, and
+  `scripts/soak/reactivation_latency.py` docstring.
+- Tests added/updated: `small::tests::tail_env_default_and_explicit_values`
+  (lib unit) and `tests/idle_tails.rs`
+  `idle_tail_default_is_on_for_linux_hearth_with_explicit_opt_out` (fresh-child
+  process probes for unset/1/true/on/0/false/off/OFF, since the switch is read
+  once at pool init).
+- Validation commands/results: `cargo test --locked --offline -p pagepool
+  --lib` (12 passed), `--features global` (15 passed), Docker Linux
+  `idle_tails` (3 passed), `idle_tails_held` (1 passed),
+  `idle_tails_held_budgeted` (1 passed), `tenants_default` (1 passed),
+  `global_policy` (1 passed, 1 ignored child), clippy clean. Docker TSan
+  (`scripts/pagepool-tsan.sh --docker --filter lib,idle_tails`) passed 4
+  targets: lib (15 tests), idle_tails (3), idle_tails_held (1),
+  idle_tails_held_budgeted (1), all PASS under `-Zsanitizer=thread` (rc=0).
+
+### Artifact and exact commands
+
+Artifact outside the repo at
+`/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w123-idletail/bin/`
+(container `rust:1.96-bookworm`, Rust 1.96.0; `cargo build --locked --profile
+fast-profile -p main_main -p initdb -p psql -j 12`; 131 s build). SHA-256:
+`postgres` `0db53722eecfe734f811b990a79f209328cdf7ee8773bc3204ff73443fe47438`,
+`initdb` `3466cc16ca00930acc2ceeb735a82e379f1f61ff1c0490405ccb58cabbdf18e6`,
+`psql` `24fb963ceb13d43aa4ea80cbcef4afb7f383531b71e1487d5f8a19a95f5dc876`.
+
+```bash
+# Build container: worktree mounted ro at /repo, artifact target at /artifacts/target.
+docker run -d --name w123-build --ulimit nofile=1048576:1048576 \
+  -v "$WT:/repo:ro" -v "$ART:/artifacts" -e CARGO_TARGET_DIR=/artifacts/target \
+  -w /repo rust:1.96-bookworm sleep infinity
+docker exec w123-build bash -c '
+  export DEBIAN_FRONTEND=noninteractive
+  apt-get update -qq && apt-get install -y --no-install-recommends \
+    build-essential pkg-config libre2-dev libssl-dev python3 procps ca-certificates
+  rustup toolchain install 1.96.0 --profile minimal
+  export RUSTUP_TOOLCHAIN=1.96.0
+  cd /repo && cargo build --locked --profile fast-profile -p main_main -p initdb -p psql -j 12
+'
+```
+
+```bash
+# Lab container w123-lab (unprivileged user lab): same ulimits/sysctls/PGDG 18.7 client
+# tools as W66; fresh initdb + server per leg. Helper scripts are outside the repo at
+# $ART/run_leg_container.sh, $ART/run_latency_container.sh and orchestrated by
+# $ART/run_soak_all.sh / run_soak_extra.sh / run_latency_all.sh / run_latency_repeat.sh.
+docker exec --user lab w123-lab bash /artifacts/run_leg_container.sh \
+  <LEG> <IDLE> <ACTIVE> <HOLD> "<EXTRA_ENV>"
+# EXTRA_ENV: unset (default-on) or PGRUST_POOL_IDLE_TAIL=0 (opt-out baseline);
+# extra legs PGRUST_POOL_PEAK_RELEASE=1 and PGRUST_ALLOCATOR=mimalloc.
+# Latency probe (fresh server per probe, idle_passivate_timeout 60 or 5):
+docker exec --user lab w123-lab bash /artifacts/run_latency_container.sh \
+  <NAME> <CONNS> <CYCLES> <IDLE_SECONDS> <PASS_TIMEOUT> "<EXTRA_ENV>"
+# which runs scripts/soak/reactivation_latency.py on 127.0.0.1:55432 as postgres.
+```
+
+### Soak results
+
+| Leg (hold, sample) | Baseline RSS / PSS (MB) | Peak RSS / PSS (MB) | Hold-median RSS / PSS (MB) | End RSS / PSS (MB) | Steady MB/conn RSS / PSS | Peak-delta MB/conn RSS / PSS | Threads base→hold→post | Errors / timeouts / cancels |
+|---|---|---|---|---|---|---|---|---|
+| 1k idle default-on (30s, 2s) | 446.82 / 417.73 | 1713.44 / 1683.72 | 1597.02 / 1567.30 | 1126.34 / 1096.84 | **1.150 / 1.150** | 1.267 / 1.266 | 49→1049→49 | 0 / 0 / 0 |
+| 1k idle `PGRUST_POOL_IDLE_TAIL=0` (30s, 2s) | 444.87 / 415.80 | 3328.86 / 3299.16 | 2405.72 / 2375.96 | 1813.36 / 1783.72 | **1.961 / 1.960** | 2.884 / 2.883 | 49→1049→49 | 0 / 0 / 0 |
+| 5k idle default-on (75s, 2s) | 447.87 / 418.79 | 7557.59 / 7528.09 | 6678.41 / 6653.62 | 5348.55 / 5319.42 | **1.246 / 1.247** | 1.422 / 1.422 | 49→5049→49 | 0 / 0 / 0 |
+| 5k idle `PGRUST_POOL_IDLE_TAIL=0` (75s, 2s) | 441.56 / 412.51 | 14617.82 / 14588.42 | 12975.62 / 12945.78 | 11715.16 / 11685.98 | **2.507 / 2.507** | 2.835 / 2.835 | 49→5049→49 | 0 / 0 / 0 |
+| 5k+64 active default-on (45s, 2s) | 443.23 / 414.16 | 10057.57 / 10138.07 | 6844.92 / 6815.21 | 5357.31 / 5328.07 | **1.264 / 1.264** | 1.899 / 1.920 | 49→5113→49 | 0 / 0 / 0 |
+| 5k+64 active `PGRUST_POOL_IDLE_TAIL=0` (45s, 2s) | 436.73 / 407.66 | 14857.30 / 14827.63 | 12256.61 / 12226.50 | 10821.04 / 10791.84 | **2.334 / 2.334** | 2.848 / 2.848 | 49→5113→49 | 0 / 0 / 0 |
+| 5k idle default-on + `PGRUST_POOL_PEAK_RELEASE=1` (75s, 2s) | 430.38 / 401.29 | 8253.28 / 8325.85 | 6794.68 / 6764.71 | 5456.33 / 5427.01 | 1.273 / 1.273 | 1.565 / 1.585 | 49→5049→49 | 0 / 0 / 0 |
+| 5k idle `PGRUST_ALLOCATOR=mimalloc` (75s, 2s) | 444.80 / 354.13 | 6096.84 / 6005.28 | 6093.39 / 6001.82 | 707.90 / 617.20 | **1.130 / 1.130** | 1.130 / 1.130 | 47→5047→47 | 0 / 0 / 0 |
+
+- Default-on vs explicit opt-out saving: **0.811 MB/conn** at 1k idle
+  (−41%), **1.261 MB/conn** at 5k idle (−50%), **1.070 MB/conn** at 5k+64
+  active (−46%). Default-on 5k idle (1.246) matches W66's 1.238 within
+  shared-VM noise; 5k+64 active is 1.264 vs W66 1.246. The current artifact's
+  explicit `=0` 5k-idle baseline (2.507) ran higher than W45/W66's 2.308–2.331;
+  the opt-out 5k+64 leg (2.334) matches W45 (2.331), so relative saving is
+  reported per contemporaneous pair.
+- All legs: `server_alive=1`, `activity_ok=1`, `admission_stats_ok=1`,
+  `sampler_errors_total=0`, `server_errors_total=0`, `query_cancels_total=0`,
+  `conns_admission_waiting=0`; full connection targets reached (1,000 / 5,000 /
+  5,064); threads 49→1049/5049/5113→49; data dir ~39.6 MB stable; logs had no
+  `ERROR`/`PANIC`/cancel/OOM lines and only the expected shutdown
+  `FATAL: terminating connection due to administrator command`; 0 passivation
+  lines (`idle_passivate_timeout=60` warmed floor). Active leg default-on
+  processed 32,260,615 transactions (0 failed, avg 0.089 ms, 717,286 tps) vs
+  opt-out 34,462,982 (0 failed, avg 0.084 ms, 766,092 tps): single-run active
+  tps on the shared VM is informational and not an isolated throughput gate.
+- Further reduction probes: `PGRUST_POOL_PEAK_RELEASE=1` on default-on was
+  **slightly worse** (1.273 vs 1.246 MB/conn; peak 8253 vs 7558 MB) — no
+  further gain from this lever. `PGRUST_ALLOCATOR=mimalloc` reproduced W66's
+  lowest floor at **1.130 MB/conn** (peak 6097 MB, post-disconnect 708 MB) but
+  still remains above 1.0 MB/conn and is an allocator-wide alternative.
+- **≤1 MB/conn target: still NOT met.** Default-on leaves ~**+0.246 MB/conn**
+  at 5k idle (~1.23 GB total), ~**+0.264 MB/conn** at 5k+64 active (~1.34 GB),
+  and ~+0.15 MB/conn at 1k idle; the analyzer also keeps its honest FAIL on
+  `--max-mb-per-conn 1.0` and on the short-run slope check.
+
+### Reactivation latency
+
+`scripts/soak/reactivation_latency.py` (fresh server per probe; same config
+plus `idle_passivate_timeout=5` or `60`; default-on unset vs explicit `=0`).
+First run plus a repeated pair (`-r2`) are both shown because other swarm
+containers (`w124-build-tools`, `w125-repl-lab`) drove shared-host load
+average to ~16–20 on 18 CPUs during probes. All probes had 0 errors and
+`pass=true`; logs had only the expected shutdown FATAL. Passivation lines:
+0 for timeout 60, exactly 10,000 (2 cycles × 5,000) for clean timeout-5 probes;
+the first `5k-t5-default` probe had a 7.6 s connect (host contention) so 1,522
+early sessions passivated before the warm query (`11,522` lines) and is marked
+as contaminated.
+
+| Probe (conns, idle, timeout) | Variant / run | Cycle | p50 (ms) | p95 (ms) | p99 (ms) | max (ms) | Errors |
+|---|---|---|---|---|---|---|---|
+| 5,000, 12s, timeout 60 | default run 1 | 1 / 2 | 207.638 / 175.363 | 323.510 / 244.542 | 329.935 / 253.112 | 332.392 / 254.911 | 0 |
+| 5,000, 12s, timeout 60 | `=0` run 1 | 1 / 2 | 599.784 / 620.074 | 921.062 / 925.584 | 934.094 / 946.548 | 956.548 / 952.823 | 0 |
+| 5,000, 12s, timeout 60 | default r2 | 1 / 2 | 108.723 / 73.440 | 139.541 / 97.007 | 143.862 / 99.974 | 145.476 / 100.865 | 0 |
+| 5,000, 12s, timeout 60 | `=0` r2 | 1 / 2 | 109.639 / 96.760 | 141.824 / 121.080 | 144.937 / 123.867 | 146.631 / 125.277 | 0 |
+| 5,000, 12s, timeout 5 (includes passivation) | default run 1 (contaminated connect) | 1 / 2 | 801.024 / 176.674 | 1167.715 / 251.622 | 1194.905 / 257.139 | 1205.538 / 258.867 | 0 |
+| 5,000, 12s, timeout 5 | `=0` run 1 | 1 / 2 | 174.750 / 160.865 | 270.952 / 201.455 | 277.507 / 205.063 | 280.939 / 206.417 | 0 |
+| 5,000, 12s, timeout 5 | default r2 (clean 10k passivations) | 1 / 2 | 158.335 / 143.167 | 263.551 / 214.819 | 267.641 / 224.952 | 268.763 / 228.289 | 0 |
+| 5,000, 12s, timeout 5 | `=0` r2 (clean 10k passivations) | 1 / 2 | 267.453 / 106.549 | 442.129 / 145.889 | 456.690 / 148.497 | 460.158 / 149.812 | 0 |
+| 200, 8s, timeout 60 | default | 1 / 2 / 3 | 3.195 / 11.759 / 12.612 | 4.222 / 16.624 / 16.393 | 4.310 / 16.973 / 16.596 | 4.489 / 17.177 / 16.801 | 0 |
+| 200, 8s, timeout 60 | `=0` | 1 / 2 / 3 | 10.647 / 12.374 / 11.395 | 14.380 / 17.449 / 14.775 | 14.483 / 17.755 / 14.989 | 14.561 / 18.467 / 15.130 | 0 |
+
+Interpretation: there is **no consistent reactivation-latency regression**
+from making idle-tail default-on. The clean repeated timeout-60 probes are
+essentially equal at cycle 1 and faster at cycle 2 under default-on; the
+timeout-5 repeated probes are mixed (default faster cycle 1, slower cycle 2)
+and both single runs are dominated by shared-host contention (the first
+timeout-60 `=0` probe and the first timeout-5 default probe are obvious
+outliers). The 200-connection probe is mixed and within shared-VM variance.
+This supports keeping default-on for Linux Hearth, but the absolute p99
+numbers here are not an isolated-host latency certification; repeat on a
+quiet dedicated Linux host and extend to 24–72h.
+
 ## Recommendation and caveats
 
-1. **Adopt `PGRUST_POOL_IDLE_TAIL=1` as the documented Linux/Hearth opt-in
-   mitigation now**, and keep it recommended in
-   `deploy/systemd/pgrust.env.example` (commented, with the mimalloc
-   alternative noted). Evidence: ~1.07–1.09 MB/conn saved at 1k–5k, 0 errors/
-   timeouts/cancels, active tps not regressed, no reactivation latency signal.
-   It is a single existing Hearth pagepool switch, scoped to Linux Hearth
-   memory retention; no Rust change is required.
-2. **Do not change the Rust default blindly from this lab.** Before making
-   idletail default-on, repeat the latency/throughput gates (and 1k→5k mixed
+1. **Adopted in W123: `PGRUST_POOL_IDLE_TAIL` is default ON for Linux Hearth**
+   with explicit opt-out `PGRUST_POOL_IDLE_TAIL=0`/`false`/`off` (non-Linux
+   defaults off; mimalloc ignores it), documented in
+   `deploy/systemd/pgrust.env.example` and the runbook. W123 re-measured the
+   default-on vs opt-out pair on a current artifact and found no consistent
+   latency regression; see the W123 section above.
+2. **Remaining gates:** repeat the latency/throughput gates (and 1k→5k mixed
    workload) on an isolated Linux host with p50/p95/p99 and 24–72h stability,
    plus CRUD/DDL/pagepool regression suites. Keep the ≤1 MB/conn target
-   honest: residual ~0.13–0.24 MB/conn over target is live contexts + ~0.19
-   MB/conn thread stacks + residual allocator retention.
+   honest: default-on still leaves ~0.15–0.26 MB/conn over target (live
+   contexts + ~0.19 MB/conn thread stacks + residual allocator retention).
 3. **`PGRUST_ALLOCATOR=mimalloc` is the alternative for lowest floor and
    burst peak** (1.128 MB/conn at 5k, peak 6.09 GB vs idletail 8.68 GB,
    post-disconnect 0.71 GB vs 5.38 GB), but it is an allocator-wide choice;

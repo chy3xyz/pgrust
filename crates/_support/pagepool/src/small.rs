@@ -1188,10 +1188,35 @@ pub(crate) const TAIL_BINS: usize = 16;
 /// superpage's folio first.
 static TAIL_BUDGET_NS: AtomicU64 = AtomicU64::new(500_000);
 
+/// pppress card 10 (`PGRUST_POOL_IDLE_TAIL`) default policy: Linux Hearth ships with idle-tail release ON (W123),
+/// after W64/W66 measured ~1.07–1.09 MB/conn saved at 5k idle/active with 0 errors and no reactivation-latency
+/// regression. Non-Linux keeps the historical default OFF. Explicit values always win on any platform:
+/// `0`/`false`/`off` opt out, `1`/`true`/`on` opt in; unset or unrecognized uses the platform default. The pool's
+/// mimalloc hatch (`PGRUST_ALLOCATOR=mimalloc`) never reaches this switch (`idle_tails` checks `on()`).
+fn tail_env_on(value: Option<&str>) -> bool {
+    match value.map(str::trim) {
+        Some(v)
+            if v.eq_ignore_ascii_case("0")
+                || v.eq_ignore_ascii_case("false")
+                || v.eq_ignore_ascii_case("off") =>
+        {
+            false
+        }
+        Some(v)
+            if v.eq_ignore_ascii_case("1")
+                || v.eq_ignore_ascii_case("true")
+                || v.eq_ignore_ascii_case("on") =>
+        {
+            true
+        }
+        _ => cfg!(target_os = "linux"),
+    }
+}
+
 pub(crate) fn tail_on() -> bool {
     match TAIL_SWITCH.load(Relaxed) {
         0 => {
-            let v = if crate::os::env_is_one(c"PGRUST_POOL_IDLE_TAIL") {
+            let v = if tail_env_on(crate::os::env_str(c"PGRUST_POOL_IDLE_TAIL")) {
                 2
             } else {
                 1
@@ -1569,6 +1594,31 @@ pub(crate) mod tests {
         }
         assert_eq!(seen, vec![504, 200, 136, 128]);
         assert_eq!(remote_take(&w), (0, 0));
+    }
+
+    #[test]
+    fn tail_env_default_and_explicit_values() {
+        let linux = cfg!(target_os = "linux");
+        assert_eq!(
+            tail_env_on(None),
+            linux,
+            "unset: Linux default on, elsewhere off"
+        );
+        assert_eq!(tail_env_on(Some("")), linux, "empty: platform default");
+        assert_eq!(
+            tail_env_on(Some("maybe")),
+            linux,
+            "unrecognized: platform default"
+        );
+        for on in ["1", "true", "TRUE", "on", " On "] {
+            assert!(tail_env_on(Some(on)), "{on:?} opts in on every platform");
+        }
+        for off in ["0", "false", "FALSE", "off", " OFF "] {
+            assert!(
+                !tail_env_on(Some(off)),
+                "{off:?} opts out on every platform"
+            );
+        }
     }
 
     /// Run by `crate::tests::pool_kernels` (and Miri): distinct aligned blocks, remote frees, abandonment, all back.

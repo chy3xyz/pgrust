@@ -157,6 +157,15 @@ Unit behavior and customization:
   `max_connections`; also verify `fs.nr_open`/`fs.file-max` and host memory.
 - `systemctl reload pgrust` sends SIGHUP (`ExecReload=`) to reload
   `postgresql.conf`/`pg_hba.conf` and SIGHUP-scoped GUCs without restarting.
+- **Linux Hearth idle-tail release is on by default (W123):** on Linux, the
+  default Hearth allocator returns idle pagepool run tails to the OS at the
+  idle release point (`PGRUST_POOL_IDLE_TAIL`, measured 2.31 → 1.24 MB/conn
+  at 5k idle). To restore the old retention behavior set
+  `PGRUST_POOL_IDLE_TAIL=0` (also accepts `false` or `off`) in
+  `/etc/pgrust/pgrust.env` and restart; `1`/`true`/`on` forces it on for
+  non-Linux Hearth runs. Non-Linux defaults off, and
+  `PGRUST_ALLOCATOR=mimalloc` ignores the switch. Evidence and the remaining
+  ≤1 MB/conn gap are in `docs/production/idletail-5k-results.md`.
 
 Updating the binary (also take a backup first; see §12):
 
