@@ -1168,3 +1168,19 @@ Details: `docs/production/soak-linux-results.md` (“W133 24h Linux soak
   fixed in both release workflows (container bash shell default, ldd|head
   SIGPIPE, git safe.directory); a fresh dry-run on the final commit is
   dispatched after this merge.
+
+### Final hosted verification for W139-W141 (3728868c12)
+
+- **CI** run 51198664451 **success** (all 5 jobs).
+- **Concurrency quality gates** run 51198760908 **success** (loom+shuttle,
+  Miri 27, Docker ASan/TSan + pagepool TSan).
+- **Wasm** run 51198766958 **success**.
+- **Release dry-run** run 51198755039 **success** on final commit: preflight,
+  pinned cargo-deny 0.22.3/cargo-audit 0.23.0 + CycloneDX SBOM, Linux x86_64
+  dist six-binary build + <=GLIBC_2.34 check, packaging, unpacked smoke,
+  deterministic assemble/verify bundle (no release/signing/attestation).
+- **W139 clean 24h soak still in progress**: container `w139-soak-24h-clean`
+  Up 49 min at 23:50Z, 92+ samples, checkpoint elapsed 2700s `pass=true`
+  **0.9752 MB/conn**, slope -57.8 MB/h R² 0.014, 0 errors/timeouts/cancels/
+  sampler/server errors, host `caffeinate -dimsu` PID 23344 active; expected
+  completion 2026-12-23T23:02Z, worktree w139-soak-clean retained for mount.
