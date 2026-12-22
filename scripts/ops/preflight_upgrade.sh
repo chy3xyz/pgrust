@@ -3,8 +3,8 @@
 #
 # This tool never writes to the data directory or any database and never
 # starts/stops services. It inspects binaries, data directory metadata,
-# control file fields, extensions, disk space, and optionally runs read-only
-# SQL through psql when a server is reachable.
+# control file fields and CRC, extensions, disk space, and optionally runs
+# read-only SQL through psql when a server is reachable.
 #
 # Output: human-readable PASS/WARN/FAIL lines, or one JSON document with
 # --json. Exit codes: 0 no FAIL (WARN allowed unless --strict), 1 FAIL or
@@ -31,6 +31,11 @@ DATA_DIR=${PGDATA:-}
 PG_BIN=${PG_BIN:-}
 PGRUST_BIN=${PGRUST_BIN:-}
 CURRENT_PGRUST_BIN=${CURRENT_PGRUST_BIN:-}
+CONTROLDATA_BIN=${PG_CONTROLDATA:-}
+CONTROLDATA_EXPLICIT=0
+if [ -n "$CONTROLDATA_BIN" ]; then
+    CONTROLDATA_EXPLICIT=1
+fi
 SHARE_DIR=${PGRUST_PGSHAREDIR:-}
 SHARE_DIR_EXPLICIT=0
 SHARE_DIR_CLI=""
@@ -76,6 +81,10 @@ CTL_XLOG_SEG_SIZE=""
 CTL_FLOAT8BYVAL=""
 CTL_CHECKSUM_VERSION=""
 CTL_FILE_SIZE=""
+CONTROL_CRC_STATUS=""
+CONTROL_CRC_DETAIL=""
+CONTROLDATA_TOOL_PATH=""
+CONTROLDATA_TOOL_VERSION=""
 
 TARGET_PGRUST_VERSION=""
 TARGET_INITDB_VERSION=""
@@ -115,6 +124,14 @@ Binaries (all version checks only run `--version`/`-V`):
   --pg-bin DIR              Official PostgreSQL 18 client tools (pg_dump,
                             pg_restore, psql; pg_dumpall optional), or PG_BIN.
                             pgrust tarballs do NOT ship pg_dump/pg_restore.
+  --pg-controldata FILE     Optional pg_controldata binary for control-file
+                            CRC/WAL cross-check (or PG_CONTROLDATA). pgrust
+                            release tarballs ship bin/pg_controldata; when not
+                            set explicitly it is auto-detected beside
+                            --pgrust-bin/--current-pgrust-bin/--pg-bin. If no
+                            tool is found, a built-in read-only CRC32C probe
+                            still validates the control file and a WARN records
+                            the skipped tool cross-check.
   --share-dir DIR           pgrust share directory containing postgres.bki and
                             extension/*.control (or PGRUST_PGSHAREDIR).
   --extension-dir DIR       Directory containing extension *.control files
@@ -158,8 +175,14 @@ Notes / known limits:
     (PG_CONTROL_VERSION=1800, CATALOG_VERSION_NO=202506291, 8192-byte control
     block, data_checksum_version @252). Offsets are decoded little-endian
     (supported x86-64/aarch64 Linux and macOS targets). The control-file CRC
-    is not verified here (the server verifies it on startup); pgrust does not
-    ship pg_controldata/pg_checksums.
+    (CRC32C over bytes 0..291, stored little-endian @292) is always verified
+    read-only: via --pg-controldata/PG_CONTROLDATA or a pg_controldata found
+    beside --pgrust-bin/--current-pgrust-bin/--pg-bin when present, otherwise
+    via a built-in bash/od CRC32C probe. pg_controldata exits 0 even on a CRC
+    mismatch, so its warning output is parsed and turned into FAIL. When no
+    pg_controldata binary is found, datadir.control_crc still PASS/FAILs via
+    the built-in probe and datadir.controldata_tool is WARN (strict fails).
+    pgrust ships pg_controldata; pg_checksums remains unshipped.
   - pgrust v0.4 accepts UTF8 databases only; non-UTF8 databases are reported as
     a WARN and must be restored into UTF8 after conversion testing.
   - PGRUST_FORMAT (written by pgrust initdb) is validated read-only when
@@ -256,6 +279,163 @@ read_u8() {
         return 1
     fi
     printf '%d' "0x$h" 2>/dev/null
+}
+
+# Compute CRC-32C (Castagnoli, reflected, init/final 0xFFFFFFFF) over the first
+# 292 (OFFSETOF_CRC) bytes of the control file, matching PostgreSQL
+# pg_comp_crc32c / controldata_utils::crc_of_image. Read-only; prints the
+# unsigned decimal checksum. Pure bash 3.2 + od so no external tool is needed.
+control_crc32c_bash() {
+    local file=$1 bytes crc b i
+    bytes=$(od -An -v -tu1 -j 0 -N 292 "$file" 2>/dev/null) || return 1
+    # Intentional word splitting: od prints whitespace-separated byte values.
+    # shellcheck disable=SC2086
+    set -- $bytes
+    if [ "$#" -ne 292 ]; then
+        return 1
+    fi
+    crc=$((0xFFFFFFFF))
+    for b in "$@"; do
+        crc=$((crc ^ b))
+        i=0
+        while [ "$i" -lt 8 ]; do
+            if [ $((crc & 1)) -ne 0 ]; then
+                crc=$(((crc >> 1) ^ 0x82F63B78))
+            else
+                crc=$((crc >> 1))
+            fi
+            i=$((i + 1))
+        done
+    done
+    printf '%d\n' $((crc ^ 0xFFFFFFFF))
+}
+
+# Find pg_controldata: explicit --pg-controldata/PG_CONTROLDATA first, else
+# beside one of the configured pgrust/PG binary directories. Returns 0 with
+# the path on stdout, 2 when an explicit value is unusable, 1 when not found.
+resolve_pg_controldata() {
+    local candidate
+    if [ "$CONTROLDATA_EXPLICIT" -eq 1 ]; then
+        if [ -f "$CONTROLDATA_BIN" ] && [ -x "$CONTROLDATA_BIN" ]; then
+            printf '%s\n' "$CONTROLDATA_BIN"
+            return 0
+        fi
+        return 2
+    fi
+    for candidate in \
+        "${PGRUST_BIN:+${PGRUST_BIN%/}/pg_controldata}" \
+        "${CURRENT_PGRUST_BIN:+${CURRENT_PGRUST_BIN%/}/pg_controldata}" \
+        "${PG_BIN:+${PG_BIN%/}/pg_controldata}"; do
+        [ -n "$candidate" ] || continue
+        if [ -f "$candidate" ] && [ -x "$candidate" ]; then
+            printf '%s\n' "$candidate"
+            return 0
+        fi
+    done
+    return 1
+}
+
+# Verify the control-file CRC read-only. Prefer pg_controldata when available
+# (also catches invalid WAL segment warnings); otherwise use the built-in
+# CRC32C probe and record an explicit WARN that the tool cross-check was skipped.
+check_control_file_crc() {
+    local control_file=$1
+    local tool="" tool_res=0 version_out version_line major tool_err tool_rc
+    local tool_warnings computed stored
+
+    CONTROL_CRC_STATUS=""
+    CONTROL_CRC_DETAIL=""
+    CONTROLDATA_TOOL_PATH=""
+    CONTROLDATA_TOOL_VERSION=""
+
+    if tool=$(resolve_pg_controldata); then
+        :
+    else
+        tool_res=$?
+        tool=""
+    fi
+
+    if [ "$tool_res" -eq 2 ]; then
+        record "datadir.controldata_tool" FAIL "explicit pg_controldata binary is missing or not executable: $CONTROLDATA_BIN"
+        tool=""
+    fi
+
+    if [ -n "$tool" ]; then
+        CONTROLDATA_TOOL_PATH=$tool
+        if ! version_out=$("$tool" --version 2>&1); then
+            record "datadir.controldata_tool" FAIL "failed to run $tool --version: $(first_line "$version_out")"
+            tool=""
+        else
+            version_line=$(first_line "$version_out")
+            CONTROLDATA_TOOL_VERSION=$version_line
+            major=$(printf '%s' "$version_line" | sed -n 's/.*PostgreSQL[^0-9]*\([0-9][0-9]*\).*/\1/p' | head -n 1)
+            if [ "$major" != "$REQUIRED_PG_MAJOR" ]; then
+                record "datadir.controldata_tool" FAIL "expected PostgreSQL major $REQUIRED_PG_MAJOR pg_controldata (or pgrust), got '${major:-?}': $version_line"
+                tool=""
+            fi
+        fi
+    fi
+
+    if [ -n "$tool" ]; then
+        if tool_err=$("$tool" -D "$DATA_DIR_CANON" 2>&1 >/dev/null); then
+            tool_rc=0
+        else
+            tool_rc=$?
+        fi
+        if [ "$tool_rc" -ne 0 ]; then
+            CONTROL_CRC_STATUS="error"
+            CONTROL_CRC_DETAIL="pg_controldata failed (exit $tool_rc): $(first_line "$tool_err")"
+            record "datadir.control_crc" FAIL "$CONTROL_CRC_DETAIL"
+            record "datadir.controldata_tool" FAIL "pg_controldata failed (exit $tool_rc): $tool"
+            return 0
+        fi
+        case "$tool_err" in
+            *"calculated CRC checksum does not match"*)
+                CONTROL_CRC_STATUS="mismatch"
+                CONTROL_CRC_DETAIL="control-file CRC mismatch reported by $tool ($version_line): $(first_line "$tool_err")"
+                record "datadir.control_crc" FAIL "$CONTROL_CRC_DETAIL"
+                ;;
+            *)
+                CONTROL_CRC_STATUS="valid"
+                CONTROL_CRC_DETAIL="control-file CRC32C valid (verified by $tool; $version_line)"
+                record "datadir.control_crc" PASS "$CONTROL_CRC_DETAIL"
+                ;;
+        esac
+        tool_warnings=$(printf '%s\n' "$tool_err" \
+            | grep -v 'invalid PGRUST_FORMAT marker' \
+            | grep 'pg_controldata: warning:' || true)
+        if [ -n "$tool_warnings" ]; then
+            record "datadir.controldata_tool" FAIL "pg_controldata reported warning(s): $(first_line "$tool_warnings")"
+        else
+            record "datadir.controldata_tool" PASS "pg_controldata=$tool version=\"$version_line\" exit=0 no control-file warnings"
+        fi
+        return 0
+    fi
+
+    if computed=$(control_crc32c_bash "$control_file"); then
+        stored=$(read_le_u32 "$control_file" 292 || true)
+        if [ -z "$stored" ]; then
+            CONTROL_CRC_STATUS="error"
+            CONTROL_CRC_DETAIL="could not read stored control-file CRC from offset 292: $control_file"
+            record "datadir.control_crc" FAIL "$CONTROL_CRC_DETAIL"
+        elif [ "$computed" = "$stored" ]; then
+            CONTROL_CRC_STATUS="valid"
+            CONTROL_CRC_DETAIL="control-file CRC32C valid (built-in read-only probe; stored=$stored computed=$computed)"
+            record "datadir.control_crc" PASS "$CONTROL_CRC_DETAIL"
+        else
+            CONTROL_CRC_STATUS="mismatch"
+            CONTROL_CRC_DETAIL="control-file CRC32C mismatch (built-in read-only probe; stored=$stored computed=$computed)"
+            record "datadir.control_crc" FAIL "$CONTROL_CRC_DETAIL"
+        fi
+    else
+        CONTROL_CRC_STATUS="error"
+        CONTROL_CRC_DETAIL="could not compute control-file CRC32C (od failed or file shorter than 292 bytes)"
+        record "datadir.control_crc" FAIL "$CONTROL_CRC_DETAIL"
+    fi
+    if [ "$tool_res" -eq 1 ]; then
+        record "datadir.controldata_tool" WARN "pg_controldata binary not found (pass --pg-controldata FILE or PG_CONTROLDATA, or place it beside --pgrust-bin/--current-pgrust-bin/--pg-bin); built-in CRC32C probe used, WAL-segment/marker cross-check skipped"
+    fi
+    return 0
 }
 
 find_share_dir() {
@@ -420,6 +600,17 @@ while [ $# -gt 0 ]; do
             ;;
         --pg-bin=*)
             PG_BIN=${1#*=}
+            shift
+            ;;
+        --pg-controldata)
+            need_value "$1" "$#"
+            CONTROLDATA_BIN=$2
+            CONTROLDATA_EXPLICIT=1
+            shift 2
+            ;;
+        --pg-controldata=*)
+            CONTROLDATA_BIN=${1#*=}
+            CONTROLDATA_EXPLICIT=1
             shift
             ;;
         --share-dir)
@@ -1014,16 +1205,32 @@ if [ "$DATA_DIR_OK" -eq 1 ]; then
     CONTROL_FILE="$DATA_DIR_CANON/global/pg_control"
     if [ ! -f "$CONTROL_FILE" ]; then
         record "datadir.control" FAIL "missing control file: $CONTROL_FILE"
+        CONTROL_CRC_STATUS="error"
+        CONTROL_CRC_DETAIL="control file missing: $CONTROL_FILE"
+        record "datadir.control_crc" FAIL "$CONTROL_CRC_DETAIL"
     elif [ ! -r "$CONTROL_FILE" ]; then
         record "datadir.control" FAIL "control file is not readable: $CONTROL_FILE"
+        CONTROL_CRC_STATUS="error"
+        CONTROL_CRC_DETAIL="control file is not readable: $CONTROL_FILE"
+        record "datadir.control_crc" FAIL "$CONTROL_CRC_DETAIL"
     else
         CTL_FILE_SIZE=$(wc -c < "$CONTROL_FILE" 2>/dev/null | tr -d ' ')
         case "$CTL_FILE_SIZE" in
-            ''|*[!0-9]*) record "datadir.control" FAIL "could not determine control file size: $CONTROL_FILE"; CTL_FILE_SIZE="" ;;
+            ''|*[!0-9]*)
+                record "datadir.control" FAIL "could not determine control file size: $CONTROL_FILE"
+                CTL_FILE_SIZE=""
+                CONTROL_CRC_STATUS="error"
+                CONTROL_CRC_DETAIL="could not determine control file size: $CONTROL_FILE"
+                record "datadir.control_crc" FAIL "$CONTROL_CRC_DETAIL"
+                ;;
             *)
                 if [ "$CTL_FILE_SIZE" -lt 296 ]; then
                     record "datadir.control" FAIL "control file is too small ($CTL_FILE_SIZE bytes; ControlFileData is 296 bytes)"
+                    CONTROL_CRC_STATUS="error"
+                    CONTROL_CRC_DETAIL="control file too small for CRC verification ($CTL_FILE_SIZE bytes; need at least 296)"
+                    record "datadir.control_crc" FAIL "$CONTROL_CRC_DETAIL"
                 else
+                    check_control_file_crc "$CONTROL_FILE"
                     if CTL_SYSTEM_ID=$(read_le_u64_hex "$CONTROL_FILE" 0) \
                         && CTL_CONTROL_VERSION=$(read_le_u32 "$CONTROL_FILE" 8) \
                         && CTL_CATALOG_VERSION=$(read_le_u32 "$CONTROL_FILE" 12) \
@@ -1462,6 +1669,10 @@ if [ "$JSON" -eq 1 ]; then
     printf '    "pg_version_file": "%s",\n' "$(json_escape "$PG_VERSION_FILE_VALUE")"
     printf '    "pgrust_format_status": "%s",\n' "$(json_escape "$PGRUST_FORMAT_STATUS")"
     printf '    "pgrust_format_detail": "%s",\n' "$(json_escape "$PGRUST_FORMAT_DETAIL")"
+    printf '    "control_crc_status": "%s",\n' "$(json_escape "$CONTROL_CRC_STATUS")"
+    printf '    "control_crc_detail": "%s",\n' "$(json_escape "$CONTROL_CRC_DETAIL")"
+    printf '    "pg_controldata_path": "%s",\n' "$(json_escape "$CONTROLDATA_TOOL_PATH")"
+    printf '    "pg_controldata_version": "%s",\n' "$(json_escape "$CONTROLDATA_TOOL_VERSION")"
     printf '    "system_identifier": "%s",\n' "$(json_escape "$CTL_SYSTEM_ID")"
     printf '    "pg_control_version": "%s",\n' "$(json_escape "$CTL_CONTROL_VERSION")"
     printf '    "catalog_version_no": "%s",\n' "$(json_escape "$CTL_CATALOG_VERSION")"

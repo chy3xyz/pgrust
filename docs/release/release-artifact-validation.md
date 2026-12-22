@@ -14,6 +14,18 @@ validated source-SBOM attachment + provenance attestation steps to the
 workflow config (see [`sbom-validation.md`](sbom-validation.md) §9), still
 with no hosted run evidence.
 
+**W108 update (2026-12-23):** release packaging now stages
+`bin/pg_controldata` alongside `postgres`, `initdb`, and `psql`;
+`build_release.sh`, `.github/workflows/release.yml`,
+`assemble_release_assets.sh`, and `test_assemble_release_assets.sh` were
+updated and locally validated with synthetic fixture binaries/share only (no
+full `dist` build, no real release tarball rebuild, no hosted workflow run).
+All tarball measurements below are historical W57/W60 evidence from before
+`pg_controldata` was added (three binaries, 885 checksummed files) and are
+not measurements of the new four-binary tarball. The W57 tarballs also lack
+`bin/pg_controldata` and therefore cannot be validated by the updated
+`assemble_release_assets.sh` `BUILD_INFO.json` binaries/layout check.
+
 Related documents:
 
 - [`docs/release/process.md`](process.md) — release runbook, artifact matrix,

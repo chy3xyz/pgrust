@@ -50,22 +50,31 @@ What exists in this checkout:
   (`rust-toolchain.toml`; LLVM 22 is required for aarch64), `--locked`,
   `main_main/full` for the shipped feature set, and `--profile dist`
   (fat LTO) for published binaries. The server binary is `postgres`
-  (from crate `main_main`); `initdb` and `psql` are separate crates in
-  `crates/bin/`. `main_main`'s build script stages `share/` at
+  (from crate `main_main`); `initdb`, `psql`, and the read-only
+  `pg_controldata` tool are separate crates in `crates/bin/`
+  (`pg_controldata` package `pg_controldata_cli`, which validates the
+  control-file CRC/WAL segment size and reports `PGRUST_FORMAT`).
+  `main_main`'s build script stages `share/` at
   `target/<triple>/<profile>/share/` (initdb share files, contrib/pl
   extension files, tsearch data, timezone data).
 - The root `Dockerfile` builds a fork image from the checkout; its runtime
   base is pinned to a `postgres@sha256:...` digest, while the build image
   `rust:1.96.0-bookworm` is still tag-pinned (TODO: pin by digest).
   `scripts/build-image.sh` is the local image builder.
-- `scripts/release/build_release.sh` (new in W12) stages
-  `bin/{postgres,initdb,psql,share/}` plus docs, writes `BUILD_INFO.json`
-  and `SHA256SUMS`, and creates a deterministic-ish `.tar.gz` with a
-  `.sha256` sidecar. Locally validated on Linux aarch64 (2026-12-22, W57)
-  against `fast-profile` and `release` `main_main/full` binaries:
+- `scripts/release/build_release.sh` (new in W12; `pg_controldata` added to
+  the staged binary set in W108) stages
+  `bin/{postgres,initdb,psql,pg_controldata,share/}` plus docs, writes
+  `BUILD_INFO.json` and `SHA256SUMS`, and creates a deterministic-ish `.tar.gz`
+  with a `.sha256` sidecar. Locally validated on Linux aarch64 (2026-12-22,
+  W57) against `fast-profile` and `release` `main_main/full` binaries:
   byte-identical rerun, verified sidecar/internal/aggregate checksums, clean
   layout, and unpacked `initdb` → server → `psql` live smoke; see
-  [`release-artifact-validation.md`](release-artifact-validation.md).
+  [`release-artifact-validation.md`](release-artifact-validation.md). W108
+  updated packaging, the release workflow build/verify/smoke steps, the
+  assembler `BUILD_INFO.json` validation, and the offline fixture test for
+  `bin/pg_controldata`; the full `dist` build with the added package and the
+  hosted tag workflow have not been run here (local fixture packaging and
+  script tests only).
 - `.github/workflows/release.yml` (new in W12; supply-chain updates in W54;
   build/smoke hardening in W60; SBOM attachment + provenance wired in W93) is
   a draft workflow scaffold: it validates the tag and clean tree, runs pinned
@@ -78,9 +87,10 @@ What exists in this checkout:
   (exact Rust 1.96.0 installed via rustup per `rust-toolchain.toml`, with a
   fail-closed check rejecting GLIBC symbols newer than 2.34) and macOS arm64
   on `macos-15`, smoke-tests the unpacked tarball (layout, checksums,
-  `--version`, then a disposable `initdb` -> server -> `psql`
-  `SELECT version()` plus SQL/columnar checks; Linux runs as unprivileged
-  `pgrust` because the server refuses root), assembles/validates release
+  `--version`/`--help`, a fresh-cluster `pg_controldata -D <data>` check, then
+  a disposable `initdb` -> server -> `psql` `SELECT version()` plus
+  SQL/columnar checks; Linux runs as unprivileged `pgrust` because the server
+  refuses root), assembles/validates release
   assets + SBOM with `scripts/release/assemble_release_assets.sh`, attests
   the exact release subjects with pinned `actions/attest-build-provenance`
   in a least-privilege `attest` job (`id-token: write`, `attestations:
@@ -131,8 +141,11 @@ see §4):
 6. **Linux glibc floor and x86_64 evidence.** `README.md` claims Linux
    binaries need glibc 2.34+ (Debian 12, Ubuntu 22.04, RHEL/Rocky 9). W57
    measured `readelf --version-info`/`objdump -T` max symbol version
-   **`GLIBC_2.34`** on all three binaries from a Debian 12
-   (`rust:1.96-bookworm`, glibc 2.36) `release`/`dist` aarch64 build; see
+   **`GLIBC_2.34`** on all three binaries then shipped (pre-W108; the
+   workflow glibc check now also covers the added `pg_controldata` binary,
+   which has not been measured in a hosted/local `dist` build here) from a
+   Debian 12 (`rust:1.96-bookworm`, glibc 2.36) `release`/`dist` aarch64
+   build; see
    [`release-artifact-validation.md`](release-artifact-validation.md). W60
    moved the Linux release jobs from Ubuntu 24.04 runners (which needed
    `GLIBC_2.38`) into the digest-pinned Debian 12 container
@@ -239,7 +252,7 @@ and must be listed in the release notes/checklist as waivers for a beta.
 | Regression/isolation (W1) | `scripts/ci/verify-all.sh --lane isolation-overlay` | Data-only overlay (444 specs, 407 expected, schedule.extra); no runner; exits 78 (GAP) | Waiver required; not verified | **Blocking**: real executable driver + DUT + expected-output pass |
 | Workspace tests / sanitizers (W1) | `ci.yml` tests, nightly `workspace-tests` | 8-crate core lib subset; full 943-member suite and sanitizer wrappers are **not wired** | Core subset required green; note gap | **Blocking**: broader test shards + sanitizer lane |
 | Supply-chain audit (W4/W12/W54/W93) | `release.yml` `supply-chain` job: `cargo deny check advisories bans licenses sources` (cargo-deny 0.22.3) + `cargo audit` (cargo-audit 0.23.0) + required source SBOM (`source-sbom` artifact, cargo-cyclonedx 0.5.10), all fail closed using `deny.toml`/`Cargo.lock`; `attest` job with pinned `actions/attest-build-provenance`; `release` job with `assemble_release_assets.sh --verify-only` + `gh attestation verify`; weekly/manual `.github/workflows/supply-chain.yml` | Wired in workflow config only (no GitHub Actions run evidence yet); W52 online baseline run was green (see `docs/release/supply-chain-baseline.md`); W93 SBOM/attestation code locally tested only | Required green for all tags (SBOM + provenance no longer waived for prerelease); hosted draft run pending | **Blocking**: first hosted workflow run evidence, container SBOM/provenance, remaining Action SHA pinning, macOS signing/notarization |
-| Packaging + smoke | `scripts/release/build_release.sh`, release workflow smoke step | Staging, tarball layout, SHA256SUMS, BUILD_INFO.json, `--version` checks, unpacked `initdb` + server start + `psql` `SELECT version()` + SQL/columnar smoke with cleanup (W60); Linux glibc `<= 2.34` symbol check in build container | Required green | Required green on all targets, including hosted execution and x86_64 validation |
+| Packaging + smoke | `scripts/release/build_release.sh`, release workflow smoke step | Staging, tarball layout, SHA256SUMS, BUILD_INFO.json, `--version` checks, unpacked `initdb` + server start + `psql` `SELECT version()` + SQL/columnar smoke with cleanup (W60); Linux glibc `<= 2.34` symbol check in build container; W108 added `bin/pg_controldata` staging, `--help`/`--version` smoke, and a read-only `pg_controldata -D <tmp>/data` check on the fresh cluster (workflow config and offline fixtures locally validated only) | Required green | Required green on all targets, including hosted execution and x86_64 validation |
 | macOS signing/notarization | release workflow gated TODO step | Currently ad-hoc signed only | Waiver (README Gatekeeper note); warning emitted | **Blocking**: Developer ID + hardened runtime + notarization verified |
 | Docker image | manual `scripts/build-image.sh` (no publish automation yet) | Root `Dockerfile` builds fork image. W57 validated a local release-profile `docker build` (176 s) and full image/entrypoint smoke (init scripts, pgcrypto, columnar, restart) plus runtime overlay; dist-profile Docker build/publish, digest recording, container SBOM/provenance, AGPL labels still TODO | Build/verify manually; record digest in notes | **Blocking**: automated multi-arch build/publish, digest recording, SBOM/provenance, AGPL source/labels |
 | Release checklist | [`RELEASE_CHECKLIST.md`](../../RELEASE_CHECKLIST.md) | Manual operator review of draft release, notes, checksums, artifacts | Required | Required |
@@ -286,16 +299,22 @@ pgrust-<version>-<platform>/
   bin/postgres
   bin/initdb
   bin/psql
+  bin/pg_controldata
   bin/share/...        # postgres.bki, timezone/, extension/, tsearch_data/, ...
 ```
 
 Binary contract: `postgres` (crate `main_main`, bin `postgres`), `initdb`
-(crate/bin `initdb`), `psql` (crate/bin `psql`, the Rust client port). Other
+(crate/bin `initdb`), `psql` (crate/bin `psql`, the Rust client port), and
+`pg_controldata` (crate/bin `pg_controldata`, package `pg_controldata_cli`,
+read-only control-file CRC/WAL-segment and `PGRUST_FORMAT` display). Other
 bin crates in the workspace (`pg_walsummary`, `pg_combinebackup`, `waldesc`,
 `pagemask`) are **not** part of the published tarball contract today; the
 tarball does not include `pg_dump`, `pg_restore`, `pg_basebackup`, `pg_ctl`,
-or other native PostgreSQL server/backup tools (use official PostgreSQL 18
-client tools or the Docker image where the runbooks say so).
+`pg_checksums`, `pg_waldump`, or other native PostgreSQL server/backup tools
+(use official PostgreSQL 18 client tools or the Docker image where the
+runbooks say so). Root `README.md`'s tarball tool list predates the W108
+`pg_controldata` addition; this process doc and `scripts/release/build_release.sh`
+are the current packaging contract.
 
 Additional artifacts described in `README.md` for `v0.4-beta` but **not**
 produced by the scaffold workflow:
@@ -345,7 +364,8 @@ not run in light validation):
 
 ```bash
 cargo build --profile dist --locked --target <triple> \
-  -p main_main -p initdb -p psql --features main_main/full
+  -p main_main -p initdb -p psql -p pg_controldata_cli \
+  --features main_main/full
 ```
 
 Prerequisites: pinned Rust 1.96.0 (`rust-toolchain.toml`), RE2
@@ -377,9 +397,9 @@ Script behavior:
   tree, or a `--commit` that does not match HEAD unless `--allow-dirty` is
   passed; records `dirty` in `BUILD_INFO.json` (`true`, `false`, or `null`
   for non-git). Real releases must be clean (`dirty: false`).
-- Requires executable `postgres`, `initdb`, `psql` (or `--bin NAME=PATH`
-  overrides) and a share tree containing `postgres.bki`, `timezone/`, and
-  `extension/`.
+- Requires executable `postgres`, `initdb`, `psql`, `pg_controldata` (or
+  `--bin NAME=PATH` overrides for each) and a share tree containing
+  `postgres.bki`, `timezone/`, and `extension/`.
 - Copies `README.md`, `LICENSE`, `NOTICE` (required) plus
   `ACKNOWLEDGEMENTS.md` and `CHANGELOG.md` when present; normalizes modes
   (`0755` binaries/dirs, `0644` files), normalizes mtimes to
@@ -424,7 +444,11 @@ sha256sum -c SHA256SUMS        # or: shasum -a 256 -c SHA256SUMS
 bin/postgres --version
 bin/initdb --version
 bin/psql --version
+bin/pg_controldata --version
+bin/pg_controldata --help >/dev/null
 cat BUILD_INFO.json
+# after creating a disposable cluster with bin/initdb -D <tmp>/data:
+bin/pg_controldata -D <tmp>/data
 ```
 
 Checksums protect against accidental corruption and mirror tampering, not a
@@ -470,8 +494,8 @@ describe current artifacts as "signed and notarized".
 
 Planned release flow (TODO; secrets-gated in `.github/workflows/release.yml`):
 
-1. **Sign** each Mach-O binary (`bin/postgres`, `bin/initdb`, `bin/psql`)
-   with a Developer ID Application certificate:
+1. **Sign** each Mach-O binary (`bin/postgres`, `bin/initdb`, `bin/psql`,
+   `bin/pg_controldata`) with a Developer ID Application certificate:
    `codesign --force --timestamp --options runtime --sign "$MACOS_SIGN_IDENTITY" <binary>`,
    then verify with `codesign --verify --strict --verbose=2 <binary>` and
    check hardened runtime. Signing must happen **before** packaging and

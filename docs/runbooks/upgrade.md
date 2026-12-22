@@ -32,15 +32,17 @@ Related documents:
 1. **Never run a pgrust server as root.** Run scripts as the `postgres` service
    user (or the owner of the data directory). Data directory mode is `0700`.
 2. **No native `pg_upgrade`.** pgrust release tarballs carry `postgres`,
-   `initdb`, `psql`, and the `share/` tree; they do not ship `pg_upgrade`,
-   `pg_dump`, `pg_restore`, `pg_basebackup`, `pg_ctl`, `pg_checksums`, or
-   `pg_controldata`. The workspace also provides a read-only `pg_controldata`
-   CLI (`crates/bin/pg_controldata`, package `pg_controldata_cli`; build with
-   `cargo build --locked -p pg_controldata_cli`) for control-file CRC/WAL
-   segment and `PGRUST_FORMAT` inspection, but it is not packaged in the
-   release tarball. Point `--pg-bin` / `PG_BIN` at official PostgreSQL 18
-   client tools (or the repository Docker image that retains them; verify the
-   image contents).
+   `initdb`, `psql`, the read-only `pg_controldata` CLI (`crates/bin/pg_controldata`,
+   package `pg_controldata_cli`, staged as `bin/pg_controldata`), and the
+   `share/` tree; they do not ship `pg_upgrade`, `pg_dump`, `pg_restore`,
+   `pg_basebackup`, `pg_ctl`, `pg_checksums`, or `pg_waldump`. `pg_controldata`
+   provides control-file CRC/WAL-segment and `PGRUST_FORMAT` inspection
+   without modifying the data directory (from a workspace checkout build it
+   with `cargo build --locked -p pg_controldata_cli`). Point `--pg-bin` /
+   `PG_BIN` at official PostgreSQL 18 client tools (or the repository Docker
+   image that retains them; verify the image contents), and pass
+   `--pg-controldata FILE` / `PG_CONTROLDATA` (or `--pgrust-bin` containing
+   `pg_controldata`) to `preflight_upgrade.sh`.
 3. **Do not use native `pg_upgrade` against pgrust.** Binary-upgrade
    scaffolding exists in the server, but no pgrust `pg_upgrade` or validated
    drill exists. Use in-place binary swap only when the format tuple is
@@ -82,7 +84,8 @@ Related documents:
 
 | Tool | Role |
 |---|---|
-| `scripts/ops/preflight_upgrade.sh` | Read-only checks of binaries, data directory/control metadata, extensions, columnar tables, disk, running service; PASS/WARN/FAIL; `--json`. Never mutates data. |
+| `scripts/ops/preflight_upgrade.sh` | Read-only checks of binaries, data directory/control metadata and CRC (via `pg_controldata` when available, else built-in CRC32C probe with explicit WARN when the tool cross-check is skipped), extensions, columnar tables, disk, running service; PASS/WARN/FAIL; `--json`. Never mutates data. |
+| `pg_controldata` (`bin/pg_controldata` in release tarballs; workspace package `pg_controldata_cli`) | Read-only control-file CRC/WAL-segment validation, PG18 `pg_controldata` fields, and `PGRUST_FORMAT` marker status. Exits 0 even on CRC mismatch with a warning on stderr, which preflight treats as `FAIL`. |
 | `scripts/ops/logical_upgrade.sh` | Dump source databases with official PG18 `pg_dump -Fc` + SHA-256, create new pgrust data dir with pgrust `initdb`, start on private socket/new port, restore with PG18 `pg_restore`, verify, stop temporary server. Never performs switchover or deletes old/new data dirs. |
 | `scripts/ops/backup_logical.sh` (W3) | Daily per-database logical backup with `.sha256`/`.meta`; used for pre-upgrade backups. |
 | `scripts/ops/restore_drill.sh` (W3) | Disposable PG18 restore drill proving a custom-format dump restores and verifies. |
@@ -205,6 +208,7 @@ scripts/ops/preflight_upgrade.sh \
   --pgrust-bin "$NEW_PGRUST_BIN" \
   --current-pgrust-bin "$OLD_PGRUST_BIN" \
   --pg-bin "$PG_BIN" \
+  --pg-controldata "$NEW_PGRUST_BIN/pg_controldata" \
   --target-dir /var/lib \
   --target-dir /var/backups/pgrust/upgrade \
   --host "$PGHOST" --port "$PGPORT" --user "$PGUSER" --db postgres \
@@ -230,7 +234,13 @@ Notes and interpretation:
   major versions (`pg_dumpall` optional warning); `PG_VERSION` major 18;
   `global/pg_control` fields (`pg_control_version=1800`,
   `catalog_version_no=202506291`, geometry, WAL segment size,
-  `data_checksum_version=1`/warning if 0); `PGRUST_FORMAT` marker validation
+  `data_checksum_version=1`/warning if 0) and read-only CRC validation
+  (`datadir.control_crc` PASS/FAIL via `--pg-controldata`/`PG_CONTROLDATA`,
+  auto-detected beside `--pgrust-bin`/`--current-pgrust-bin`/`--pg-bin`, or
+  the built-in CRC32C probe; `datadir.controldata_tool` is PASS when the tool
+  runs cleanly, WARN when no tool was found and the built-in probe was used,
+  or FAIL for an explicit missing/incompatible tool or tool warnings);
+  `PGRUST_FORMAT` marker validation
   (`datadir.pgrust_format`: PASS for the current tuple, FAIL for
   malformed/newer/older/mismatched markers, WARN for the legacy absent-marker
   baseline); data directory layout/permissions;
@@ -248,14 +258,20 @@ Notes and interpretation:
   manually, non-UTF8 databases needing conversion rehearsal, extension
   versions differing from target defaults, running service that must be
   stopped before cutover/in-place swap, `v0.3` columnar segments requiring
-  dump/restore, or free space below the default 1024 MiB threshold (increase
-  space or choose another target filesystem).
-- Known limits: preflight itself does not check control-file CRC (server
-  startup checks it and the read-only `pg_controldata` CLI validates it);
-  pgrust ships no `pg_checksums` or `pg_waldump`; `--offline` skips all SQL
-  checks; the v0.3 magic scan is opt-in, reads `base/*` only (default
-  tablespace) and can be slow on large clusters. Archive the JSON report with
-  the change ticket.
+  dump/restore, free space below the default 1024 MiB threshold (increase
+  space or choose another target filesystem), or `datadir.controldata_tool`
+  WARN when no `pg_controldata` binary is available and the built-in CRC32C
+  probe was used (prefer passing `--pg-controldata`/`--pgrust-bin` with the
+  shipped tool so the WAL-segment/marker cross-check also runs; `--strict`
+  fails on this WARN). A control-file CRC mismatch is always FAIL.
+- Known limits: pgrust still ships no `pg_checksums` or `pg_waldump` (data
+  page checksums and WAL records cannot be verified offline); `--offline`
+  skips all SQL checks; the v0.3 magic scan is opt-in, reads `base/*` only
+  (default tablespace) and can be slow on large clusters. Archive the JSON
+  report with the change ticket. The preflight `--pg-controldata` integration
+  and built-in CRC32C probe are locally tested on synthetic fixtures; the
+  hosted release-tag workflow and a live preflight run against a real pgrust
+  data directory with the packaged tool remain unverified here.
 - Live validation: a disposable pgrust 0.4-beta run on macOS confirmed online
   and offline PASS/WARN/FAIL plus JSON output, and an offline preflight left
   the stopped data directory byte-, size-, and mtime-identical; see
@@ -628,9 +644,11 @@ The scripts deliberately do **not** do the following; plan and assign owners:
   pool cutover, client restarts, and application smoke tests;
 - offline data page checksum verification (`pg_checksums` absent) and WAL
   record inspection (`pg_waldump` absent); read-only control-file CRC and
-  `PGRUST_FORMAT` inspection is available via the workspace `pg_controldata`
-  CLI (server startup checks CRC too), but WAL archiving/base backup/PITR
-  remain manual;
+  `PGRUST_FORMAT` inspection is available via `pg_controldata` (shipped as
+  `bin/pg_controldata` in release tarballs and integrated into
+  `preflight_upgrade.sh`, with a built-in CRC32C fallback if the tool is not
+  available; server startup also checks CRC), but WAL archiving/base
+  backup/PITR remain manual;
 - extension downgrade or automatic compatibility decisions when target
   `default_version` changes;
 - deleting old data directories, old binaries, or old dumps (manual after the
@@ -645,6 +663,7 @@ The scripts deliberately do **not** do the following; plan and assign owners:
 scripts/ops/preflight_upgrade.sh \
   --data-dir "$PGDATA" --pgrust-bin "$NEW_PGRUST_BIN" \
   --current-pgrust-bin "$OLD_PGRUST_BIN" --pg-bin "$PG_BIN" \
+  --pg-controldata "$NEW_PGRUST_BIN/pg_controldata" \
   --target-dir /var/lib --target-dir /var/backups/pgrust/upgrade \
   --scan-v03-columnar --json > /var/backups/pgrust/preflight.json
 

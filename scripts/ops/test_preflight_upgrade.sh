@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
-# Offline tests for scripts/ops/preflight_upgrade.sh PGRUST_FORMAT checks.
-# Builds synthetic PG18-shaped data directories and stub version-only binaries
-# so no server, network, or real cluster is required.
+# Offline tests for scripts/ops/preflight_upgrade.sh PGRUST_FORMAT and
+# control-file CRC checks. Builds synthetic PG18-shaped data directories and
+# stub version-only binaries so no server, network, or real cluster is
+# required.
 set -euo pipefail
 
 SCRIPT_NAME=$(basename "$0")
@@ -20,7 +21,9 @@ trap 'rm -rf "$TMPROOT"' EXIT HUP INT TERM
 
 PGRUST_BIN="$TMPROOT/pgrustbin"
 PG_BIN="$TMPROOT/pgbin"
-mkdir -p "$PGRUST_BIN" "$PG_BIN"
+PGRUST_BIN_NOTOOL="$TMPROOT/pgrustbin-notool"
+PG_BIN_NOTOOL="$TMPROOT/pgbin-notool"
+mkdir -p "$PGRUST_BIN" "$PG_BIN" "$PGRUST_BIN_NOTOOL" "$PG_BIN_NOTOOL"
 
 cat > "$PGRUST_BIN/postgres" <<'EOF'
 #!/usr/bin/env bash
@@ -42,8 +45,60 @@ if [ "\${1:-}" = "--version" ]; then echo "$tool (PostgreSQL) 18.6"; exit 0; fi
 exit 1
 EOF
 done
-chmod +x "$PGRUST_BIN/postgres" "$PGRUST_BIN/initdb" \
+cat > "$PGRUST_BIN/pg_controldata" <<'EOF'
+#!/usr/bin/env bash
+if [ "${1:-}" = "--version" ] || [ "${1:-}" = "-V" ]; then
+    echo "pg_controldata (PostgreSQL) 18.6 (pgrust)"
+    exit 0
+fi
+if [ "${1:-}" = "--help" ] || [ "${1:-}" = "-?" ]; then
+    echo "pg_controldata displays control information of a PostgreSQL database cluster."
+    exit 0
+fi
+dir=""
+if [ "${1:-}" = "-D" ]; then
+    dir="${2:-}"
+else
+    dir="${1:-}"
+fi
+if [ -z "$dir" ]; then
+    echo "pg_controldata: error: no data directory specified" >&2
+    exit 1
+fi
+python3 - "$dir/global/pg_control" <<'PY'
+import struct
+import sys
+
+path = sys.argv[1]
+try:
+    with open(path, 'rb') as f:
+        data = f.read(296)
+except OSError as exc:
+    print(f'pg_controldata: error: could not open file "{path}": {exc}', file=sys.stderr)
+    raise SystemExit(1)
+if len(data) < 296:
+    print(f'pg_controldata: error: could not read file "{path}": read {len(data)} of 296', file=sys.stderr)
+    raise SystemExit(1)
+
+def crc32c(buf):
+    crc = 0xFFFFFFFF
+    for b in buf:
+        crc ^= b
+        for _ in range(8):
+            crc = (crc >> 1) ^ 0x82F63B78 if crc & 1 else crc >> 1
+    return crc ^ 0xFFFFFFFF
+
+computed = crc32c(data[:292])
+stored = struct.unpack_from('<I', data, 292)[0]
+if computed != stored:
+    print('pg_controldata: warning: calculated CRC checksum does not match value stored in control file', file=sys.stderr)
+print('pg_control version number:            1800')
+PY
+EOF
+chmod +x "$PGRUST_BIN/postgres" "$PGRUST_BIN/initdb" "$PGRUST_BIN/pg_controldata" \
     "$PG_BIN/pg_dump" "$PG_BIN/pg_restore" "$PG_BIN/psql" "$PG_BIN/pg_dumpall"
+cp "$PGRUST_BIN/postgres" "$PGRUST_BIN/initdb" "$PGRUST_BIN_NOTOOL/"
+cp "$PG_BIN/pg_dump" "$PG_BIN/pg_restore" "$PG_BIN/psql" "$PG_BIN/pg_dumpall" "$PG_BIN_NOTOOL/"
 
 make_datadir() {
     local dir=$1
@@ -53,6 +108,16 @@ make_datadir() {
     python3 - "$dir/global/pg_control" <<'PY'
 import struct
 import sys
+
+
+def crc32c(buf):
+    crc = 0xFFFFFFFF
+    for b in buf:
+        crc ^= b
+        for _ in range(8):
+            crc = (crc >> 1) ^ 0x82F63B78 if crc & 1 else crc >> 1
+    return crc ^ 0xFFFFFFFF
+
 
 buf = bytearray(8192)
 struct.pack_into('<Q', buf, 0, 123456789)
@@ -65,8 +130,23 @@ struct.pack_into('<I', buf, 216, 8192)
 struct.pack_into('<I', buf, 228, 16777216)
 buf[248] = 1
 struct.pack_into('<I', buf, 252, 1)
+struct.pack_into('<I', buf, 292, crc32c(buf[:292]))
 with open(sys.argv[1], 'wb') as f:
     f.write(buf)
+PY
+}
+
+corrupt_control_crc() {
+    local path=$1/global/pg_control
+    python3 - "$path" <<'PY'
+import sys
+
+path = sys.argv[1]
+with open(path, 'rb') as f:
+    data = bytearray(f.read())
+data[292] ^= 0xFF
+with open(path, 'wb') as f:
+    f.write(data)
 PY
 }
 
@@ -167,4 +247,98 @@ write_valid_marker "$TMPROOT/unknown.datadir/PGRUST_FORMAT"
 printf 'future_field=1\n' >> "$TMPROOT/unknown.datadir/PGRUST_FORMAT"
 run_case unknown FAIL invalid 1
 
-echo "$SCRIPT_NAME: all preflight PGRUST_FORMAT tests passed (7 cases)"
+run_crc_case() {
+    local name=$1 expected_exit=$2 crc_status=$3 tool_status=$4
+    local bin_dir=$5 pg_bin_dir=$6 corrupt=$7 marker=$8 expect_substr=$9
+    shift 9
+    local extra=("$@")
+    local dir="$TMPROOT/$name.datadir"
+    local out="$TMPROOT/$name.json"
+    local err="$TMPROOT/$name.err"
+    local rc
+
+    make_datadir "$dir"
+    if [ "$marker" = "yes" ]; then
+        write_valid_marker "$dir/PGRUST_FORMAT"
+    fi
+    if [ "$corrupt" = "yes" ]; then
+        corrupt_control_crc "$dir"
+    fi
+
+    set +e
+    "$PREFLIGHT" \
+        --data-dir "$dir" \
+        --pgrust-bin "$bin_dir" \
+        --pg-bin "$pg_bin_dir" \
+        --share-dir "$SHARE_DIR" \
+        --offline --min-free-mb 0 --json \
+        ${extra[@]+"${extra[@]}"} > "$out" 2> "$err"
+    rc=$?
+    set -e
+    if [ "$rc" -ne "$expected_exit" ]; then
+        echo "$SCRIPT_NAME: FAIL case=$name exit=$rc expected=$expected_exit" >&2
+        cat "$err" >&2
+        cat "$out" >&2
+        exit 1
+    fi
+    python3 - "$out" "$name" "$crc_status" "$tool_status" "$marker" "$expect_substr" <<'PY'
+import json
+import sys
+
+path, name, crc_status, tool_status, marker, expect_substr = sys.argv[1:7]
+with open(path, encoding='utf-8') as f:
+    data = json.load(f)
+checks = {c["id"]: c for c in data["checks"]}
+crc = checks.get("datadir.control_crc")
+tool = checks.get("datadir.controldata_tool")
+fmt = checks.get("datadir.pgrust_format")
+if not crc:
+    raise SystemExit(f"{name}: missing datadir.control_crc check")
+if crc["status"] != crc_status:
+    raise SystemExit(f"{name}: control_crc status {crc['status']!r} != {crc_status!r}: {crc}")
+if expect_substr not in crc["detail"]:
+    raise SystemExit(f"{name}: control_crc detail missing {expect_substr!r}: {crc}")
+if not tool:
+    raise SystemExit(f"{name}: missing datadir.controldata_tool check")
+if tool["status"] != tool_status:
+    raise SystemExit(f"{name}: controldata_tool status {tool['status']!r} != {tool_status!r}: {tool}")
+if not fmt:
+    raise SystemExit(f"{name}: missing datadir.pgrust_format check")
+want_fmt = "PASS" if marker == "yes" else "WARN"
+if fmt["status"] != want_fmt:
+    raise SystemExit(f"{name}: pgrust_format status {fmt['status']!r} != {want_fmt!r}: {fmt}")
+meta = data["metadata"]
+want_meta = "valid" if crc_status == "PASS" else "mismatch"
+if meta.get("control_crc_status") != want_meta:
+    raise SystemExit(f"{name}: metadata control_crc_status {meta.get('control_crc_status')!r} != {want_meta!r}")
+if tool_status == "PASS":
+    if not meta.get("pg_controldata_path"):
+        raise SystemExit(f"{name}: metadata pg_controldata_path is empty")
+    if "18.6" not in meta.get("pg_controldata_version", ""):
+        raise SystemExit(f"{name}: unexpected pg_controldata_version {meta.get('pg_controldata_version')!r}")
+if tool_status == "WARN" and meta.get("pg_controldata_path"):
+    raise SystemExit(f"{name}: missing tool but metadata pg_controldata_path is set")
+PY
+    printf 'PASS case=%s control_crc=%s tool=%s exit=%s\n' \
+        "$name" "$crc_status" "$tool_status" "$rc"
+}
+
+run_crc_case crc-valid-tool 0 PASS PASS \
+    "$PGRUST_BIN" "$PG_BIN" no yes "verified by"
+run_crc_case crc-invalid-tool 1 FAIL FAIL \
+    "$PGRUST_BIN" "$PG_BIN" yes yes "CRC mismatch"
+run_crc_case crc-valid-builtin 0 PASS WARN \
+    "$PGRUST_BIN_NOTOOL" "$PG_BIN_NOTOOL" no yes "built-in read-only probe"
+run_crc_case crc-invalid-builtin 1 FAIL WARN \
+    "$PGRUST_BIN_NOTOOL" "$PG_BIN_NOTOOL" yes yes "built-in read-only probe"
+run_crc_case crc-explicit-valid 0 PASS PASS \
+    "$PGRUST_BIN_NOTOOL" "$PG_BIN_NOTOOL" no yes "verified by" \
+    "--pg-controldata=$PGRUST_BIN/pg_controldata"
+run_crc_case crc-explicit-missing 1 PASS FAIL \
+    "$PGRUST_BIN_NOTOOL" "$PG_BIN_NOTOOL" no yes "built-in read-only probe" \
+    "--pg-controldata=$TMPROOT/no-such-pg-controldata"
+run_crc_case crc-valid-strict-builtin 1 PASS WARN \
+    "$PGRUST_BIN_NOTOOL" "$PG_BIN_NOTOOL" no yes "built-in read-only probe" \
+    --strict
+
+echo "$SCRIPT_NAME: all preflight PGRUST_FORMAT/CRC tests passed (7 marker + 7 CRC cases)"

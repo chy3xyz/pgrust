@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # build_release.sh — deterministic-ish pgrust release tarball builder.
 #
-# Packages already-built binaries (postgres, initdb, psql), the staged share
-# tree, and repository docs into pgrust-<version>-<platform>.tar.gz with
-# SHA-256 checksums and BUILD_INFO.json. It never builds binaries and never
+# Packages already-built binaries (postgres, initdb, psql, pg_controldata), the
+# staged share tree, and repository docs into pgrust-<version>-<platform>.tar.gz
+# with SHA-256 checksums and BUILD_INFO.json. It never builds binaries and never
 # touches the network.
 #
 # Build prerequisites (run separately; heavy fat-LTO workspace build):
@@ -11,7 +11,8 @@
 #   # Linux: build-essential pkg-config libre2-dev perl
 #   # macOS: brew install re2 pkg-config
 #   cargo build --profile dist --locked --target <triple> \
-#     -p main_main -p initdb -p psql --features main_main/full
+#     -p main_main -p initdb -p psql -p pg_controldata_cli \
+#     --features main_main/full
 # The build stages the share tree at target/<triple>/<profile>/share.
 #
 # See --help for usage and output layout.
@@ -41,13 +42,15 @@ Required:
   --commit COMMIT         Git commit SHA (7-40 hex characters).
   --target TRIPLE         Rust target triple, e.g. x86_64-unknown-linux-gnu,
                           aarch64-unknown-linux-gnu, aarch64-apple-darwin.
-  --bin-dir DIR           Directory containing executable postgres, initdb
-                          and psql (built into target/<triple>/<profile>/).
-                          Alternatively pass --bin NAME=PATH for each binary.
+  --bin-dir DIR           Directory containing executable postgres, initdb,
+                          psql and pg_controldata (built into
+                          target/<triple>/<profile>/). Alternatively pass
+                          --bin NAME=PATH for each binary.
 
 Binary / share overrides:
-  --bin NAME=PATH         Override one binary: postgres, initdb or psql.
-                          May be repeated; overrides --bin-dir entries.
+  --bin NAME=PATH         Override one binary: postgres, initdb, psql or
+                          pg_controldata. May be repeated; overrides --bin-dir
+                          entries.
   --share-dir DIR         Staged share tree (default: DIR/share beside the
                           postgres binary). Must contain postgres.bki,
                           timezone/ and extension/.
@@ -83,7 +86,7 @@ Output layout (inside pgrust-<version>-<platform>.tar.gz):
     README.md LICENSE NOTICE ACKNOWLEDGEMENTS.md CHANGELOG.md
     BUILD_INFO.json
     SHA256SUMS                    # payload checksums, relative to this dir
-    bin/postgres bin/initdb bin/psql
+    bin/postgres bin/initdb bin/psql bin/pg_controldata
     bin/share/...                 # postgres.bki, timezone/, extension/, ...
 
 Files written to --out-dir:
@@ -94,7 +97,8 @@ Files written to --out-dir:
 
 Build command prerequisites (heavy; not run by this script):
   cargo build --profile dist --locked --target <triple> \
-    -p main_main -p initdb -p psql --features main_main/full
+    -p main_main -p initdb -p psql -p pg_controldata_cli \
+    --features main_main/full
   Requires the pinned Rust 1.96.0 toolchain (rust-toolchain.toml), RE2
   (libre2-dev on Debian/Ubuntu, `brew install re2` on macOS), pkg-config,
   and a C toolchain/perl. The build stages share/ at
@@ -151,6 +155,7 @@ BIN_DIR=""
 BIN_POSTGRES=""
 BIN_INITDB=""
 BIN_PSQL=""
+BIN_CONTROLDATA=""
 SHARE_DIR=""
 OUT_DIR="$ROOT/target/release-artifacts"
 PROFILE="dist"
@@ -197,7 +202,8 @@ while [ "$#" -gt 0 ]; do
                 postgres=*) BIN_POSTGRES="${2#postgres=}" ;;
                 initdb=*) BIN_INITDB="${2#initdb=}" ;;
                 psql=*) BIN_PSQL="${2#psql=}" ;;
-                *) usage_error "invalid --bin '$2' (expected postgres=PATH, initdb=PATH, or psql=PATH)" ;;
+                pg_controldata=*) BIN_CONTROLDATA="${2#pg_controldata=}" ;;
+                *) usage_error "invalid --bin '$2' (expected postgres=PATH, initdb=PATH, psql=PATH, or pg_controldata=PATH)" ;;
             esac
             shift 2
             ;;
@@ -248,7 +254,7 @@ done
 if [ -z "$VERSION" ]; then usage_error "--version is required"; fi
 if [ -z "$COMMIT" ]; then usage_error "--commit is required"; fi
 if [ -z "$TARGET" ]; then usage_error "--target is required"; fi
-if [ -z "$BIN_DIR" ] && [ -z "$BIN_POSTGRES" ] && [ -z "$BIN_INITDB" ] && [ -z "$BIN_PSQL" ]; then
+if [ -z "$BIN_DIR" ] && [ -z "$BIN_POSTGRES" ] && [ -z "$BIN_INITDB" ] && [ -z "$BIN_PSQL" ] && [ -z "$BIN_CONTROLDATA" ]; then
     usage_error "either --bin-dir DIR or --bin NAME=PATH overrides are required"
 fi
 
@@ -301,13 +307,15 @@ if [ -n "$BIN_DIR" ]; then
     if [ -z "$BIN_POSTGRES" ]; then BIN_POSTGRES="$BIN_DIR/postgres"; fi
     if [ -z "$BIN_INITDB" ]; then BIN_INITDB="$BIN_DIR/initdb"; fi
     if [ -z "$BIN_PSQL" ]; then BIN_PSQL="$BIN_DIR/psql"; fi
+    if [ -z "$BIN_CONTROLDATA" ]; then BIN_CONTROLDATA="$BIN_DIR/pg_controldata"; fi
 fi
 
 if [ -z "$BIN_POSTGRES" ]; then usage_error "postgres binary is required (--bin-dir or --bin postgres=PATH)"; fi
 if [ -z "$BIN_INITDB" ]; then usage_error "initdb binary is required (--bin-dir or --bin initdb=PATH)"; fi
 if [ -z "$BIN_PSQL" ]; then usage_error "psql binary is required (--bin-dir or --bin psql=PATH)"; fi
+if [ -z "$BIN_CONTROLDATA" ]; then usage_error "pg_controldata binary is required (--bin-dir or --bin pg_controldata=PATH)"; fi
 
-for pair in "postgres:$BIN_POSTGRES" "initdb:$BIN_INITDB" "psql:$BIN_PSQL"; do
+for pair in "postgres:$BIN_POSTGRES" "initdb:$BIN_INITDB" "psql:$BIN_PSQL" "pg_controldata:$BIN_CONTROLDATA"; do
     name="${pair%%:*}"
     path="${pair#*:}"
     [ -f "$path" ] || die "$name binary not found: $path"
@@ -316,6 +324,7 @@ done
 BIN_POSTGRES="$(abs_file "$BIN_POSTGRES")"
 BIN_INITDB="$(abs_file "$BIN_INITDB")"
 BIN_PSQL="$(abs_file "$BIN_PSQL")"
+BIN_CONTROLDATA="$(abs_file "$BIN_CONTROLDATA")"
 
 if [ -z "$SHARE_DIR" ]; then
     SHARE_DIR="$(dirname "$BIN_POSTGRES")/share"
@@ -451,7 +460,8 @@ done
 cp "$BIN_POSTGRES" "$STAGE/bin/postgres"
 cp "$BIN_INITDB" "$STAGE/bin/initdb"
 cp "$BIN_PSQL" "$STAGE/bin/psql"
-chmod 0755 "$STAGE" "$STAGE/bin" "$STAGE/bin/postgres" "$STAGE/bin/initdb" "$STAGE/bin/psql"
+cp "$BIN_CONTROLDATA" "$STAGE/bin/pg_controldata"
+chmod 0755 "$STAGE" "$STAGE/bin" "$STAGE/bin/postgres" "$STAGE/bin/initdb" "$STAGE/bin/psql" "$STAGE/bin/pg_controldata"
 
 cp -R "$SHARE_DIR/." "$STAGE/bin/share/"
 find "$STAGE/bin/share" -type d -exec chmod 0755 {} +
@@ -473,8 +483,8 @@ cat > "$STAGE/BUILD_INFO.json" <<EOF
   "source_date_utc": "$(json_escape "$SOURCE_DATE_UTC")",
   "rustc": "$(json_escape "$RUSTC_VERSION")",
   "cargo": "$(json_escape "$CARGO_VERSION")",
-  "binaries": ["postgres", "initdb", "psql"],
-  "layout": "bin/{postgres,initdb,psql,share/}"
+  "binaries": ["postgres", "initdb", "psql", "pg_controldata"],
+  "layout": "bin/{postgres,initdb,psql,pg_controldata,share/}"
 }
 EOF
 chmod 0644 "$STAGE/BUILD_INFO.json"

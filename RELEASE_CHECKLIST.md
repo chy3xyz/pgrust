@@ -93,14 +93,15 @@ release notes and checklist record.
   - [ ] `linux-aarch64` (`aarch64-unknown-linux-gnu`)
   - [ ] `macos-arm64` (`aarch64-apple-darwin`)
 - [ ] Build logs show `cargo build --profile dist --locked --target <triple>
-      -p main_main -p initdb -p psql --features main_main/full` and
-      `PGRUST_BUILD_ID=<short commit>`.
+      -p main_main -p initdb -p psql -p pg_controldata_cli
+      --features main_main/full` and `PGRUST_BUILD_ID=<short commit>`.
 - [ ] Linux jobs built inside the digest-pinned Debian 12 container
       (`rust@sha256:a339861...`, exact `rustc 1.96.0`) and the workflow's
       `GLIBC_<=2.34` symbol check passed; macOS job ran on `macos-15`.
 - [ ] Each build job's unpacked tarball smoke passed (sidecar/internal
-      checksums, `--version`, disposable `initdb`/server/`psql`
-      `SELECT version()` + SQL/columnar, clean shutdown).
+      checksums, `--version`/`--help` including `pg_controldata`, disposable
+      `initdb`/server/`psql` `SELECT version()` + SQL/columnar, fresh-cluster
+      `pg_controldata -D <data>` with no stderr warnings, clean shutdown).
 - [ ] `attest` job passed: `scripts/release/assemble_release_assets.sh`
       validated tarballs/sidecars/BUILD_INFO/source SBOM against `Cargo.lock`
       and wrote aggregate `SHA256SUMS`/`MANIFEST.txt`; pinned
@@ -132,12 +133,16 @@ build job; still independently verify the downloaded draft assets below.
 - [ ] Inspect tarball layout: top-level
       `pgrust-<version>-<platform>/` with `README.md`, `LICENSE`, `NOTICE`,
       `ACKNOWLEDGEMENTS.md`, `CHANGELOG.md`, `BUILD_INFO.json`,
-      `SHA256SUMS`, `bin/{postgres,initdb,psql}`, and `bin/share/`
-      (`postgres.bki`, `timezone/`, `extension/`).
+      `SHA256SUMS`, `bin/{postgres,initdb,psql,pg_controldata}`, and
+      `bin/share/` (`postgres.bki`, `timezone/`, `extension/`). Confirm
+      `BUILD_INFO.json` lists all four binaries/layout.
 - [ ] Smoke test each unpacked target:
   - [ ] `bin/postgres --version`, `bin/initdb --version`,
-        `bin/psql --version`.
-  - [ ] `bin/initdb -D <tmp>/data --no-locale --encoding UTF8 -U postgres`.
+        `bin/psql --version`, `bin/pg_controldata --version`,
+        `bin/pg_controldata --help`.
+  - [ ] `bin/initdb -D <tmp>/data --no-locale --encoding UTF8 -U postgres`;
+        then `bin/pg_controldata -D <tmp>/data` succeeds with no stderr
+        warnings (valid control-file CRC/WAL segment, marker if present).
   - [ ] Start server with runtime baseline:
         `ulimit -s 65520`, `RUST_MIN_STACK=33554432`,
         `bin/postgres -D <tmp>/data -k <tmp> -p <port> -c listen_addresses=
