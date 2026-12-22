@@ -204,10 +204,14 @@ suite checks the string/numeric agreement.
   (`crates/postgres-18.6-reference/src/include/access/rmgrlist.h:30-51`).
   Therefore pgrust WAL containing pgrcolumnar records is not replayable by
   native PostgreSQL 18.
-- No pgrust binary ships `pg_waldump`, `pg_walsummary` (as a release tool), or
-  `pg_resetwal`; source crates `crates/bin/pg_walsummary`, `waldesc`, and
-  `pagemask` exist as maintenance/utility code but are not documented release
-  tools (`docs/runbooks/backup-restore-pitr.md:65-69`).
+- No pgrust release tarball ships `pg_waldump`, `pg_walsummary` (as a release
+  tool), or `pg_resetwal`; the workspace provides a read-only `pg_waldump` CLI
+  (`crates/bin/pg_waldump`; package `pg_waldump_cli`, built with
+  `cargo build --locked -p pg_waldump_cli`) matching PG18 WAL listing/
+  formatting and options (see §6 item 10), while source crates
+  `crates/bin/pg_walsummary`, `waldesc`, and `pagemask` remain maintenance/
+  utility code not documented release tools
+  (`docs/runbooks/backup-restore-pitr.md:65-69`).
 
 **Open question (full WAL compatibility):** the repository claims the same
 on-disk format and crash-recovery semantics as PostgreSQL 18.6
@@ -319,7 +323,9 @@ auxiliary versions before relying on the freeze contract.
   `pg_restore` in the release artifacts. `pg_checksums`
   (`crates/bin/pg_checksums`; package `pg_checksums_cli`) was added to the
   release tarball (W117), and `pg_controldata` was added in W108 (integrated
-  into `preflight_upgrade.sh`); `docs/production/GOALS.md:40-45` and
+  into `preflight_upgrade.sh`). The workspace also provides `pg_waldump`
+  (`crates/bin/pg_waldump`; package `pg_waldump_cli`), not yet staged in
+  release tarballs. `docs/production/GOALS.md:40-45` and
   `docs/runbooks/backup-restore-pitr.md:49-57` still list the pre-W108
   tool set where they pin it by hand. `pg_waldump` remains unshipped.
 - Binary-upgrade scaffolding exists in the server: postmaster/standalone `-b`
@@ -614,7 +620,7 @@ General rules:
    extension `default_version`s (full vs minimal build feature gates), update
    paths, and downgrade stance; validate `pg_dump` restore when source and
    target default versions differ.
-10. **Offline verification tools (pg_controldata + pg_checksums packaged; waldump remaining):**
+10. **Offline verification tools (pg_controldata + pg_checksums packaged; workspace pg_waldump delivered, packaging remaining):**
     pgrust provides the read-only `pg_controldata` CLI
     (`crates/bin/pg_controldata`; package `pg_controldata_cli`), which
     validates control-file CRC and WAL segment size, prints PG18
@@ -660,10 +666,33 @@ General rules:
     `--sync-method` help line). It has not been run against a pgrust
     `initdb`/server data directory here; the release workflow now includes a
     fresh-cluster `pg_checksums --check` smoke on the packaged binary, but the
-    hosted workflow has not run yet. `pg_waldump` remains unshipped, and
-    WAL-record verification is still unavailable. Remaining: validate
-    `pg_checksums` on a pgrust data directory in a hosted/full build run, and
-    decide whether to ship `pg_waldump`.
+    hosted workflow has not run yet.
+    The workspace `pg_waldump` CLI (`crates/bin/pg_waldump`; package
+    `pg_waldump_cli`, built with `cargo build --locked -p pg_waldump_cli`)
+    provides PG18-compatible WAL decoding/display over the landed
+    `xlogreader` + `rmgr`/`rmgrdesc` tables: `-p/--path` and positional
+    STARTSEG/ENDSEG (plus cwd/`PGDATA/pg_wal` discovery), `-s/--start`,
+    `-e/--end`, `-n/--limit`, `-r/--rmgr` (`list`, builtin names, `custom###`),
+    `-x/--xid`, `-R/--relation`, `-B/--block`, `-F/--fork`, `-w/--fullpage`,
+    `-b/--bkp-details`, `-q/--quiet`, `-t/--timeline`, `-f/--follow`,
+    `-z/--stats[=record|rmgr]`, `--save-fullpage=DIR`, `-V/--version`, and
+    `-?/--help`. pgrust extensions: `-D/--pgdata=DIR` (alias for `--path DIR`)
+    and `--stats-only` (alias for `--stats`); `--rmgr=list` appends the
+    compiled-in `pgrc` resource manager and records from `RM_PGRC_ID = 150`
+    decode through `rmgrdesc::pgrcdesc` (native PG18 prints `custom150`).
+    Record-line formatting and the frontend `timestamptz_to_str` callback are
+    shared with `waldesc` (`crates/bin/waldesc` now exposes a library; the
+    `waldesc` oracle binary remains). Validated with synthetic 1 MB-segment
+    fixtures (`crates/bin/pg_waldump/tests/cli.rs`) and direct comparison
+    against official PG18.7 `pg_waldump` on synthetic segments and a stock
+    cluster (record lines, statistics, and common help text byte-identical
+    except the declared pgrust options/`pgrc` entry, the version string, and
+    platform-dependent getopt quote style). It is read-only (no lock or data
+    directory writes), is not staged in release tarballs, and has not been run
+    against pgrust `initdb`/server WAL. Remaining: package/stage
+    `bin/pg_waldump` in release artifacts, validate `pg_checksums` and
+    `pg_waldump` on a pgrust data directory, optionally wire them into release
+    smoke/preflight, and add a pgrust/native WAL cross-verification drill.
 11. **Cluster-wide logical upgrade:** per-database `pg_dump`/`pg_restore` does
     not restore roles/globals, tablespaces, database-level owners/ACLs/settings,
     replication slots/subscriptions, or cross-database snapshot consistency.
