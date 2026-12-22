@@ -297,3 +297,29 @@ fn a_small_build_hashes_at_one_eighth_load_and_a_tight_region_keeps_the_seven_ei
     );
     assert_eq!(HashBuild::table_cap_for(12), 1024);
 }
+
+#[test]
+fn a_dense_partition_keeps_its_own_cap_below_the_power_of_two_table_ceiling() {
+    let total = 32 << 10;
+    let mut buf = region(total);
+    let p = buf.as_mut_ptr() as *mut u8;
+    unsafe { HashAgg::arm(p, total as u32) };
+    let b = unsafe { HashBuild::at_share(p, BUILD_PARTITION) };
+    assert_eq!(b.cap, 2046);
+    assert!(
+        b.cap > HashBuild::table_cap_of(total as u32),
+        "the dense entry cap is not a power-of-two table ceiling"
+    );
+    assert_eq!(
+        b.max_cap(),
+        b.cap,
+        "a partition's zeroing bound is its dense cap"
+    );
+    for k in 0..128i32 {
+        assert!(b.insert(k * 7, k as i64));
+    }
+    b.clear();
+    assert_eq!((b.len, b.cap, b.max_cap()), (0, 2046, 2046));
+    assert!(b.hash_in_place(), "the cleared partition still hashes");
+    assert_eq!(b.max_cap(), HashBuild::table_cap_of(b.region));
+}

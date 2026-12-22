@@ -1037,6 +1037,8 @@ const _: () = {
     assert!(offset_of!(NodeRep<Unique>, payload) == offset_of!(NodeRep<Plan>, payload));
     assert!(offset_of!(Agg, plan) == 0);
     assert!(offset_of!(NodeRep<Agg>, payload) == offset_of!(NodeRep<Plan>, payload));
+    assert!(offset_of!(WindowAgg, plan) == 0);
+    assert!(offset_of!(NodeRep<WindowAgg>, payload) == offset_of!(NodeRep<Plan>, payload));
     assert!(offset_of!(ModifyTable, plan) == 0);
     assert!(offset_of!(NodeRep<ModifyTable>, payload) == offset_of!(NodeRep<Plan>, payload));
     assert!(offset_of!(Limit, plan) == 0);

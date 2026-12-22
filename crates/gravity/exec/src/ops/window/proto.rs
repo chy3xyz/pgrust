@@ -377,7 +377,7 @@ fn spec(
     let child = plan
         .plan
         .lefttree
-        .and_then(crate::raw::plan_of)
+        .and_then(|n| n.as_plan())
         .ok_or_else(|| glue::internal("gravity: a WindowAgg without its child"))?;
     // D1354: an equal VOLATILE window function is its own entry (PG's contain_volatile_functions, as lowering's facts
     // read it); lowering's count rides in the arg's bits 40..56, a different reading an internal error, never a layout
@@ -497,7 +497,7 @@ fn plan_node(pstmt: &'static PlannedStmt<'static>, id: i32) -> Option<Node<'stat
     fn under(n: Option<Node<'static>>, id: i32) -> Option<Node<'static>> {
         stack_depth_core::check_stack_depth_or_panic();
         let n = n?;
-        let p = crate::raw::plan_of(n)?;
+        let p = n.as_plan()?;
         if p.plan_node_id == id {
             return Some(n);
         }

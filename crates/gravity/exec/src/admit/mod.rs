@@ -754,7 +754,7 @@ fn first_gates<'p>(
 ) -> Vec<(Oid, shapes::AclObject)> {
     fn node(n: Node<'_>, both: &[Oid], first: &mut Vec<(Oid, shapes::AclObject)>) {
         stack_depth_core::check_stack_depth_or_panic();
-        let Some(p) = crate::raw::plan_of(n) else {
+        let Some(p) = n.as_plan() else {
             return;
         };
         let arms = n

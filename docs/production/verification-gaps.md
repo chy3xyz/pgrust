@@ -965,6 +965,27 @@ not changed by W53.
   `table_cap_of` 1024); root fix belongs in `crates/gravity/abi` (out of W136
   scope) and is the recommended next task. `security_ratchet.py --check`
   stayed green at the unchanged W127-W132 baseline.
+- W138 update (ABI breaker / WindowAgg plan tags): fixed both W136-surfaced
+  root causes in disjoint crates. `gravity_abi` `HashBuild::max_cap()` treats
+  a `BUILD_PARTITION` as its own dense `cap` rather than a power-of-two table
+  ceiling, so `clear()`'s `zero_entries` bounds check holds for region-sized
+  partitions; added a dense-partition/clear/hash-in-place regression test.
+  `types_nodes` now registers the three omitted plan tags `WindowAgg`,
+  `TidScan` and `TidRangeScan` (41 `PLAN_VARIANTS`), asserts `WindowAgg`
+  offset 0, and tests `as_plan()`/`with_plan_mut()` on those nodes. Removed
+  W136's `gravity_exec` `raw::plan_of` helper and front HashJoin cost mirror;
+  all exec/decompose plan walks use `Node::as_plan()` directly. Local results:
+  `gravity_driver --test spill` 14/14; `gravity_abi` 5 lib + 54 breaker + 65
+  suite (2 ignored) + 3 unwind; `types_nodes` 84; `gravity_exec` 299 lib + 3
+  standalone + 150 suite; `gravity_lowerv4` 641; `gravity_hosts` 141 lib +
+  suites; `gravity_decompose` 81 lib + 2 census + 7 histogram + 9 zero-alloc
+  green. `gravity_decompose_suite` is 166 passed/1 ignored/1 failed:
+  `procfacts_is_the_generators_output` is a pre-existing unrelated stale
+  generated `src/effects/procfacts.rs` (rustfmt layout vs `gen/procfacts.py`
+  chunking) left untouched by W138. Clippy `--lib --no-deps -- -D warnings`
+  on changed crates, `cargo metadata --locked --offline`, `git diff --check`,
+  doc-path check and `security_ratchet.py --check` all pass; ratchet baseline
+  unchanged.
 
 ## (e) Recommended next steps (ordered by production impact)
 

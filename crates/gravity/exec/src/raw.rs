@@ -2,16 +2,6 @@
 #![allow(unsafe_code)]
 use crate::Backend;
 
-/// The embedded `Plan` of a plan-tree node. `Node::as_plan` omits `WindowAgg` from
-/// `types_nodes`' plan-tag list (its `NodeVariant` is registered, the `Plan` prefix
-/// matches `WindowAgg::plan`), so every exec plan walk reads the base through this
-/// helper until that registry lists it (`crates/_support/types/nodes/src/variants.rs`).
-pub(crate) fn plan_of<'p>(
-    n: types_nodes::Node<'p>,
-) -> Option<&'p types_nodes::plannodes::Plan<'p>> {
-    n.as_plan().or_else(|| n.as_window_agg().map(|w| &w.plan))
-}
-
 impl Backend {
     pub fn admit_mcx(&self) -> mcx::Mcx<'static> {
         // SAFETY: the admit context lives with the backend state and the admissions placed in it (`Admitted::keep`), dropped after

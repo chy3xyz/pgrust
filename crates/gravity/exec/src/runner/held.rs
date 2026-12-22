@@ -221,7 +221,7 @@ impl<'p> Walk<'_, 'p> {
         if let Some(sub) = n.as_subquery_scan().and_then(|s| s.subplan) {
             self.node(sub);
         }
-        if let Some(p) = crate::raw::plan_of(n) {
+        if let Some(p) = n.as_plan() {
             for c in [p.lefttree, p.righttree].into_iter().flatten() {
                 self.node(c);
             }

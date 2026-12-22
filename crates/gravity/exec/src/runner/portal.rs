@@ -1053,11 +1053,7 @@ pub fn portal_current_of(
 /// program's own `OutCol::collation` where no plan is kept). CREATE TABLE AS defines its columns from this descriptor.
 pub fn desc_of(mcx: Mcx<'static>, a: &Admitted) -> Rc<types_tuple::TupleDescData<'static>> {
     let mut desc = build_desc(mcx, &a.program);
-    let Some(plan) = a
-        .pstmt
-        .and_then(|p| p.planTree)
-        .and_then(crate::raw::plan_of)
-    else {
+    let Some(plan) = a.pstmt.and_then(|p| p.planTree).and_then(|n| n.as_plan()) else {
         return desc;
     };
     let Some(d) = Rc::get_mut(&mut desc) else {

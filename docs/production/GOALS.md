@@ -868,6 +868,27 @@ soak/benchmark remain local Linux evidence only.
   `max_cap()` on `BUILD_PARTITION` (2047 cap vs `table_cap_of` 1024). Clippy
   `--lib --no-deps -D warnings`, fmt, metadata, doc paths and ratchet
   `--check` clean; baseline unchanged.
+- **W138 ABI breaker / WindowAgg plan-tag fixes (2026-12-23):** fixed the two
+  root causes surfaced by W136. `HashBuild::max_cap()` now returns a
+  `BUILD_PARTITION`'s dense `cap` (its allocated entry area) instead of the
+  region's power-of-two `table_cap_of` ceiling, so `clear`/`zero_entries` no
+  longer trip the debug assertion on non-power-of-two partitions and
+  `gravity_driver --test spill` is 14/14 green. `types/nodes` plan registry
+  now lists the omitted plan tags `WindowAgg`, `TidScan` and `TidRangeScan`
+  (41 plan variants; `WindowAgg` base-offset assertion added), with unit tests
+  for `as_plan()` and `with_plan_mut()` on all three; the W136 exec
+  `raw::plan_of` workaround and front HashJoin cost mirror are removed so exec
+  and decompose use `Node::as_plan()` directly. `gravity_abi` 5 lib + 54
+  breaker + 65 suite (2 ignored) + 3 unwind green; `types_nodes` 84;
+  `gravity_exec` 299 lib + 3 standalone + 150 suite; `gravity_lowerv4` 641;
+  `gravity_hosts` 141 lib + suites; `gravity_decompose` 81 lib + 2 census + 7
+  histogram + 9 zero-alloc green, with `gravity_decompose_suite` 166 pass/1
+  ignored and one unrelated pre-existing failure
+  (`procfacts_is_the_generators_output`: rustfmt-expanded generated
+  `src/effects/procfacts.rs` vs generator chunking). Clippy
+  `--lib --no-deps -D warnings` on changed crates, fmt on changed files,
+  metadata, diff check, doc paths and ratchet `--check` clean; baseline
+  unchanged.
 - **Merged baseline (W127-W132):** 4,451 files / 945 crates;
   `unsafe=14,076`, `unwrap_expect=13,968`, `panic=1,130`,
   `unimplemented_todo=0`. Wasm portability fix (`bufmgr` sysconf `c_long`

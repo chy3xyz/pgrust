@@ -6478,9 +6478,10 @@ impl HashBuild {
         (0..n).map(|i| self.entry(i)).filter(|e| e.used != 0)
     }
 
-    /// The largest hashed capacity this table may grow to inside its region (its own when fixed).
+    /// The largest entry capacity this build may zero or grow to (its own dense `cap` for a partition, which is not
+    /// hashed until `hash_in_place`; otherwise the region's largest power-of-two table when fixed or growable).
     pub fn max_cap(&self) -> u32 {
-        if self.region == 0 {
+        if self.table == BUILD_PARTITION || self.region == 0 {
             self.cap
         } else {
             HashBuild::table_cap_of(self.region)
