@@ -18,6 +18,9 @@ Related documents:
   online cargo-deny/cargo-audit baseline results, W52 dependency remediation
   and green re-run, remaining blockers, and concrete
   SBOM/signing/provenance/CI implementation plan.
+- [`docs/release/release-artifact-validation.md`](release-artifact-validation.md)
+  — local Linux aarch64 release-artifact validation (tarballs, release/dist
+  profile builds, glibc symbol floor, Docker runtime/entrypoint).
 - [`scripts/release/supply_chain_audit.sh`](../../scripts/release/supply_chain_audit.sh)
   — helper running the pinned online baseline in Docker or with local tools.
 - [`RELEASE_CHECKLIST.md`](../../RELEASE_CHECKLIST.md) — operator checklist.
@@ -77,7 +80,12 @@ Present in this checkout:
   features, rustc/cargo versions, `SOURCE_DATE_EPOCH`, dirty state, and
   binary layout in `BUILD_INFO.json`, and produces SHA-256 checksums and a
   normalized tarball (sorted members, normalized modes/mtimes/owner,
-  `gzip -n`). It does not sign anything.
+  `gzip -n`). It does not sign anything. W57 validated it on Linux aarch64
+  with both `fast-profile` and `release` `main_main/full` binaries: a rerun
+  produced a byte-identical tarball on GNU tar, the macOS bsdtar branch
+  produced equivalent contents but different archive bytes, and the unpacked
+  tarball passed live `initdb`/server/`psql` smoke in a fresh container; see
+  [`release-artifact-validation.md`](release-artifact-validation.md).
 
 Not present / not wired yet (TODO / blocking for GA):
 
@@ -349,7 +357,20 @@ authenticity proof.
   list, ustar format, normalized `0755`/`0644` modes and root/0 ownership,
   normalized mtimes, and `gzip -n` (no gzip timestamp/name). A repeat
   packaging run with identical inputs and epoch produced an identical tarball
-  hash in the W12 dry-run validation.
+  hash in the W12 dry-run validation and in the W57 Linux aarch64 validation
+  (fast-profile tarball SHA-256 `4bb12454...ff04d66`, byte-identical rerun;
+  release tarball SHA-256 `ec79763a...d8733ef`; see
+  [`release-artifact-validation.md`](release-artifact-validation.md)). The
+  macOS bsdtar packaging branch also produced valid, content-equivalent
+  tarball bytes with a different archive hash, so cross-platform byte identity is
+  still not guaranteed. A local Debian 12 `rust:1.96-bookworm` release build
+  (`main_main/full`, aarch64) produced binaries whose highest required glibc
+  symbol version is `GLIBC_2.34`; the image digest is still not pinned.
+  A real Docker build (release profile, 176 s) validated the build stage,
+  runtime base digest, entrypoint, and image smoke, but the Docker-built
+  `postgres` hash differed from the worktree release binary (`/src` vs
+  `/repo` build path) while `initdb` matched exactly — concrete evidence
+  that path remapping is still needed for reproducibility.
 - The *compiled binaries* are not yet guaranteed bit-reproducible:
   workspace paths can be embedded (panic/source paths, even with
   `debug = 0`, `strip = "symbols"` in `profile.dist`); linker/build-id and
@@ -541,7 +562,7 @@ Distribution requirements and controls:
 | --- | --- | --- |
 | Pinned Rust 1.96.0 (`rust-toolchain.toml`) + `--locked` | Maintainers | In place; record rustc/cargo in `BUILD_INFO.json` |
 | `deny.toml` (W4) + cargo-deny 0.22.3 release job | W4/W12 | On `main`; W47 baseline recorded 53 advisories + 4 yanked warnings; W52 lockfile remediation makes the full online audit green (advisories/bans/licenses/sources ok; 0 yanked; no ignores); W54 wired fail-closed release + weekly/manual workflow config, GitHub Actions run evidence pending |
-| Pin `RUST_IMAGE` and Linux build container/package set by digest | W12/release-eng | TODO |
+| Pin `RUST_IMAGE` and Linux build container/package set by digest | W12/release-eng | TODO; W57 validated a local release/dist build in `rust:1.96-bookworm` (Debian 12) and max `GLIBC_2.34` symbols, but digest pinning and workflow container switch remain |
 | Pin GitHub Actions by SHA; Dependabot/Renovate | W12/maintainers | TODO |
 | Pinned `cargo-audit` gate | W12 | W47 baseline run with 0.23.0 (53 vulns, 15 warnings); W52 online re-run green (0 vulnerabilities, 0 warnings); W54 wired fail-closed in `release.yml` + scheduled/manual `supply-chain.yml`; GitHub Actions run evidence pending |
 | Scheduled online audit workflow (weekly + `workflow_dispatch`) | W12/W54 | Workflow config added (`.github/workflows/supply-chain.yml`, cargo-deny + cargo-audit); local YAML/actionlint validation only, no hosted run yet |

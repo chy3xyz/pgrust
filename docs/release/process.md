@@ -24,6 +24,10 @@ Related documents:
 - [`CHANGELOG.md`](../../CHANGELOG.md) — Keep-a-Changelog release notes.
 - [`scripts/release/build_release.sh`](../../scripts/release/build_release.sh)
   — tarball/checksum/build-metadata packager.
+- [`docs/release/release-artifact-validation.md`](release-artifact-validation.md)
+  — local Linux aarch64 validation of `build_release.sh` tarballs (fast-profile
+  and release), unpacked live smoke, `release`/`dist` profile builds, glibc
+  symbol check, and Docker runtime/entrypoint validation.
 - `.github/workflows/release.yml` — release workflow scaffold (preflight,
   supply-chain, Linux/macOS build matrix, packaging, draft GitHub Release).
 - W4 (on `main`, merge prerequisite for this worktree):
@@ -53,7 +57,11 @@ What exists in this checkout:
 - `scripts/release/build_release.sh` (new in W12) stages
   `bin/{postgres,initdb,psql,share/}` plus docs, writes `BUILD_INFO.json`
   and `SHA256SUMS`, and creates a deterministic-ish `.tar.gz` with a
-  `.sha256` sidecar.
+  `.sha256` sidecar. Locally validated on Linux aarch64 (2026-12-22, W57)
+  against `fast-profile` and `release` `main_main/full` binaries:
+  byte-identical rerun, verified sidecar/internal/aggregate checksums, clean
+  layout, and unpacked `initdb` → server → `psql` live smoke; see
+  [`release-artifact-validation.md`](release-artifact-validation.md).
 - `.github/workflows/release.yml` (new in W12; supply-chain updates in W54)
   is a draft workflow scaffold: it validates the tag and clean tree, runs
   pinned fail-closed `cargo-deny 0.22.3` (requires W4's `deny.toml`) and
@@ -99,16 +107,18 @@ see §4):
    `benchmarks/build-pgo.sh`, none of which are present in this checkout, so
    the README's tuned/PGO artifacts are not reproducible from this tree yet.
 6. **Linux glibc floor discrepancy.** `README.md` claims Linux binaries need
-   glibc 2.34+ (Debian 12, Ubuntu 22.04, RHEL/Rocky 9). A comment in
-   `crates/backend/main/main_main/build.rs` says shipped builds built on
-   Ubuntu 24.04 already need `GLIBC_2.38` (and the Docker image builds on
-   Debian 12, glibc 2.36). The release workflow scaffold builds on
-   `ubuntu-24.04`/`ubuntu-24.04-arm`, so it cannot satisfy a 2.34 floor.
-   **Before GA:** verify the real symbol-version floor with
-   `objdump -T bin/postgres | grep GLIBC_` on each Linux artifact, build in a
-   pinned older-glibc container (or update the README contract), and test on
-   the oldest supported distro. Do not silently ship a different floor than
-   documented.
+   glibc 2.34+ (Debian 12, Ubuntu 22.04, RHEL/Rocky 9). W57 measured
+   `readelf --version-info`/`objdump -T` max symbol version **`GLIBC_2.34`**
+   on all three binaries from a Debian 12 (`rust:1.96-bookworm`, glibc 2.36)
+   `release`-profile aarch64 build (and on the W48 `fast-profile` artifact);
+   see [`release-artifact-validation.md`](release-artifact-validation.md).
+   The `build.rs` comment about needing `GLIBC_2.38` still applies to binaries
+   built on the workflow's current `ubuntu-24.04` runners, so the workflow
+   cannot satisfy the README floor as configured. **Before GA:** move the
+   Linux release builds into a pinned Debian 12 (or older) container and
+   record the build-image digest, validate x86_64 the same way, and/or update
+   the README contract; test on the oldest supported distro. Do not silently
+   ship a different floor than documented.
 7. **Runtime layout/verification.** Tarballs use `bin/share/` (README and
    deploy templates set `PGRUST_PGSHAREDIR=/opt/pgrust/bin/share`); keep that
    layout and run a full unpacked `initdb` → server start → `psql SELECT
@@ -206,7 +216,7 @@ and must be listed in the release notes/checklist as waivers for a beta.
 | Supply-chain audit (W4/W12/W54) | `release.yml` `supply-chain` job: `cargo deny check advisories bans licenses sources` (cargo-deny 0.22.3) + `cargo audit` (cargo-audit 0.23.0), both fail closed using `deny.toml`/`Cargo.lock`; weekly/manual `.github/workflows/supply-chain.yml` | Wired in workflow config only (no GitHub Actions run evidence yet); validated SBOM attachment and provenance are TODO; W52 online baseline run was green (see `docs/release/supply-chain-baseline.md`) | Required green; SBOM/provenance waiver recorded (experimental `vars.ENABLE_SBOM` artifact is not the GA SBOM) | **Blocking**: validated SBOM attachment, signed provenance/attestations, first hosted workflow run evidence |
 | Packaging + smoke | `scripts/release/build_release.sh`, release workflow smoke step | Staging, tarball layout, SHA256SUMS, BUILD_INFO.json, `--version` checks | Required green | Required green **plus** full unpacked `initdb` + server start + `psql SELECT version()` on each target; glibc floor verified |
 | macOS signing/notarization | release workflow gated TODO step | Currently ad-hoc signed only | Waiver (README Gatekeeper note); warning emitted | **Blocking**: Developer ID + hardened runtime + notarization verified |
-| Docker image | manual `scripts/build-image.sh` (no publish automation yet) | Root `Dockerfile` builds fork image | Build/verify manually; record digest in notes | **Blocking**: automated multi-arch build/publish, digest recording, SBOM/provenance, AGPL source/labels |
+| Docker image | manual `scripts/build-image.sh` (no publish automation yet) | Root `Dockerfile` builds fork image. W57 validated a local release-profile `docker build` (176 s) and full image/entrypoint smoke (init scripts, pgcrypto, columnar, restart) plus runtime overlay; dist-profile Docker build/publish, digest recording, container SBOM/provenance, AGPL labels still TODO | Build/verify manually; record digest in notes | **Blocking**: automated multi-arch build/publish, digest recording, SBOM/provenance, AGPL source/labels |
 | Release checklist | [`RELEASE_CHECKLIST.md`](../../RELEASE_CHECKLIST.md) | Manual operator review of draft release, notes, checksums, artifacts | Required | Required |
 
 Notes:
@@ -387,6 +397,17 @@ Checksums protect against accidental corruption and mirror tampering, not a
 compromised release channel. Authenticity requires signed checksums/tags or
 provenance attestations (TODO; see `docs/release/supply-chain.md`). Never
 publish a release whose `.sha256` does not match the uploaded tarball.
+
+Local validation evidence (Linux aarch64, 2026-12-22, W57): both a
+`fast-profile` and a `release` `main_main/full` tarball packaged cleanly from
+a clean worktree, reruns produced a byte-identical tarball (GNU tar), the
+macOS bsdtar branch produced equivalent contents, and extraction in a fresh
+unprivileged container passed the full `initdb` → server start → `psql`
+core/columnar/full-feature smoke. The `release` tarball (34,417,428 bytes,
+SHA-256 `ec79763a...d8733ef`) carried `build 40a2cf0` in `select version()`.
+The workflow's own smoke step still only checks `--version`; add the full
+live smoke there. Details and exact commands:
+[`release-artifact-validation.md`](release-artifact-validation.md).
 
 ## 7. Signing and notarization
 
@@ -575,8 +596,8 @@ Release procedure (TODO to automate; manual until then):
 | SBOM (CycloneDX via pinned cargo-cyclonedx/syft) + attachment | W12/release-eng | TODO, blocking for GA |
 | SLSA-style provenance / Sigstore attestations | W12/release-eng | TODO, blocking for GA |
 | Pinned `cargo-audit` gate and scheduled online audit workflow | W12/W4/W54 | Online baseline green (W47/W52); fail-closed workflow config wired (W54); GitHub Actions run evidence pending |
-| Docker multi-arch build/publish workflow, digest recording, container SBOM/provenance | W12/release-eng | TODO |
+| Docker multi-arch build/publish workflow, digest recording, container SBOM/provenance | W12/release-eng | TODO; local release-profile image build/smoke PASS (W57), README/Dockerfile PGDATA path comment needs fix |
 | PGO/tuned/universal/x86_64-macOS artifacts and missing PGO builder scripts | W11/W12 | Gap vs README v0.4-beta claims |
-| Resolve glibc 2.34 vs GLIBC_2.38 discrepancy; pin build container/toolchain digests | W12/release-eng | Open; verify with `objdump -T` |
-| Full unpacked initdb/start/psql smoke in release workflow | W12/release-eng | TODO; manual checklist step now |
+| Resolve glibc 2.34 vs GLIBC_2.38 discrepancy; pin build container/toolchain digests | W12/release-eng | Debian 12 aarch64 release build measured max `GLIBC_2.34` (W57); move workflow off Ubuntu 24.04 runners to pinned Debian 12 container, validate x86_64, pin image digest |
+| Full unpacked initdb/start/psql smoke in release workflow | W12/release-eng | Local unpacked smoke PASS from fast-profile and release aarch64 tarballs (W57); still TODO in hosted workflow (workflow runs `--version` only) |
 | Repository tag protection, protected `release` environment, action SHA pinning | Maintainers | TODO |
