@@ -20,10 +20,11 @@
 #   self-pitr        experimental pgrust source -> pgrust target self-restore PITR;
 #                    default is an explicit SKIP after checking the target gate
 #                    exits 3; --experimental-pgrust-pitr opts into the
-#                    experimental drill plus concurrent-writer-during-basebackup
-#                    and pgrcolumnar-table scenarios and archive-failure/
-#                    missing-segment/early-target negatives (not production
-#                    evidence)
+#                    experimental drill plus concurrent-writer-during-basebackup,
+#                    pgrcolumnar-table, extra-database/DDL/sequence, and
+#                    pgrcolumnar-by-reference/pgrc_archive_parts scenarios and
+#                    archive-failure/missing-segment/early-target/
+#                    missing-archive-part negatives (not production evidence)
 #   supervisor       deploy/supervisor/pgrust-supervisor.sh --check only
 #   soak             explicitly SKIPped: long connection/RSS soak is not a
 #                    cheap smoke check; use scripts/soak/connection_soak.sh
@@ -169,9 +170,11 @@ Options:
                           `pitr` runs a pgrust-source cross-check into a
                           native PG18 target; `self-pitr` runs a pgrust
                           source -> pgrust target self-restore drill plus
-                          concurrent-writer-during-basebackup and pgrcolumnar
-                          table scenarios and archive-failure/missing-segment/
-                          early-target negatives. Not production evidence.
+                          concurrent-writer-during-basebackup, pgrcolumnar
+                          table, extra-database/DDL/sequence, and by-reference
+                          pgrc_archive_parts scenarios plus archive-failure/
+                          missing-segment/early-target/missing-archive-part
+                          negatives. Not production evidence.
   --report FILE           Markdown report path (default:
                           $PGRUST_LIVE_REPORT, else $GITHUB_STEP_SUMMARY with
                           append mode when set, else
@@ -1695,9 +1698,10 @@ step_self_pitr() {
     local src_log="$sp_root/source.log"
     local wal_now="$sp_root/wal-now"
     local lsn_base="$sp_root/lsn-basebackup"
+    local byref_base="$sp_root/byref-basebackup"
     local src_port="" target_port="" early_port="" fail_port="" fail_target_port=""
-    local conc_port="" col_port=""
-    local rc=0 out="" old_wal="" target_wal="" target_lsn=""
+    local conc_port="" col_port="" ddl_port="" byref_port="" byref_fail_port=""
+    local rc=0 out="" old_wal="" target_wal="" target_lsn="" byref_target=""
     local neg_timeout="$TIMEOUT"
     if [ "$neg_timeout" -gt 20 ]; then
         neg_timeout=20
@@ -1989,6 +1993,179 @@ step_self_pitr() {
         return 1
     fi
 
+    # --- Scenario 5: extra database, schema/sequence, concurrent and post-backup DDL ---
+    if ! out=$(PGCONNECT_TIMEOUT=5 "$PSQL_BIN" -X -q -v ON_ERROR_STOP=1 \
+            -h "$src_sock" -p "$src_port" -U postgres -d postgres \
+            -c "CREATE DATABASE self_pitr_extra" 2>&1); then
+        tail -n 40 "$src_log" >&2 || true
+        CURRENT_DETAIL="experimental self-PITR extra-database create failed: $(one_line "$out")"
+        return 1
+    fi
+    if ! out=$(PGCONNECT_TIMEOUT=5 "$PSQL_BIN" -X -q -v ON_ERROR_STOP=1 \
+            -h "$src_sock" -p "$src_port" -U postgres -d self_pitr_extra \
+            -c "CREATE SCHEMA app; CREATE SEQUENCE app.item_seq START WITH 100; CREATE TABLE app.ddl_items (id bigint PRIMARY KEY DEFAULT nextval('app.item_seq'), note text NOT NULL, qty integer NOT NULL); INSERT INTO app.ddl_items (id, note, qty) VALUES (1, 'seed-1', 1), (2, 'seed-2', 2); SELECT setval('app.item_seq', 10, true);" 2>&1); then
+        tail -n 40 "$src_log" >&2 || true
+        CURRENT_DETAIL="experimental self-PITR extra-database schema/sequence seed failed: $(one_line "$out")"
+        return 1
+    fi
+    if ! ddl_port=$(choose_other_port "$src_port" "${RESTORE_PORT:-}"); then
+        CURRENT_DETAIL="could not choose a free port for experimental self-PITR extra-database DDL target"
+        return 1
+    fi
+    rc=0
+    bash "$PITR_SCRIPT" --pg-bin "$SELF_PITR_PG_BIN" \
+        --source-host "$src_sock" --source-port "$src_port" \
+        --source-user postgres --source-db self_pitr_extra \
+        --source-flavor pgrust --target-flavor pgrust --experimental-pgrust \
+        --target-pg-bin "$BIN_DIR" --target-pgrust-sharedir "$SHARE_DIR" \
+        --wal-archive "$wal_now" \
+        --concurrent-writer-sql "ALTER TABLE app.ddl_items ADD COLUMN IF NOT EXISTS during_col text DEFAULT 'ddl-during'; INSERT INTO app.ddl_items (note, qty) VALUES ('during-basebackup', 5);" \
+        --concurrent-writer-interval 0.02 --concurrent-writer-max 200 \
+        --after-backup-sql "ALTER TABLE app.ddl_items ADD COLUMN after_col integer DEFAULT 7; CREATE TABLE app.ddl_after (id bigint PRIMARY KEY, note text NOT NULL); INSERT INTO app.ddl_after (id, note) VALUES (1, 'created-after-backup');" \
+        --after-backup-sql "INSERT INTO app.ddl_items (note, qty, during_col, after_col) VALUES ('after-backup', 9, 'from-after', 11);" \
+        --after-backup-sql "CREATE TABLE app.ddl_control (name text PRIMARY KEY, value bigint NOT NULL); INSERT INTO app.ddl_control (name, value) SELECT 'pre_target_rows', count(*) FROM app.ddl_items; INSERT INTO app.ddl_control (name, value) SELECT 'pre_target_seq', last_value FROM app.item_seq;" \
+        --after-target-sql "INSERT INTO app.ddl_items (note, qty) VALUES ('after-target', 99);" \
+        --after-target-sql "INSERT INTO app.ddl_after (id, note) VALUES (2, 'after-target');" \
+        --switch-wal --archive-wait "$TIMEOUT" --target-time now \
+        --verify-db self_pitr_extra \
+        --table app.ddl_items --table app.ddl_after --expect-rows app.ddl_after=1 \
+        --verify-sql "SELECT (SELECT count(*) FROM app.ddl_items) = (SELECT value FROM app.ddl_control WHERE name = 'pre_target_rows')" \
+        --verify-sql "SELECT count(*) >= 1 FROM app.ddl_items WHERE note = 'during-basebackup'" \
+        --verify-sql "SELECT count(*) = 1 FROM app.ddl_items WHERE note = 'after-backup' AND during_col = 'from-after' AND after_col = 11" \
+        --verify-sql "SELECT count(*) = 0 FROM app.ddl_items WHERE note = 'after-target'" \
+        --verify-sql "SELECT count(*) >= 1 FROM information_schema.columns WHERE table_schema = 'app' AND table_name = 'ddl_items' AND column_name = 'during_col'" \
+        --verify-sql "SELECT count(*) = 1 FROM information_schema.columns WHERE table_schema = 'app' AND table_name = 'ddl_items' AND column_name = 'after_col'" \
+        --verify-sql "SELECT (SELECT last_value FROM app.item_seq) >= (SELECT value FROM app.ddl_control WHERE name = 'pre_target_seq')" \
+        --verify-sql "SELECT nextval('app.item_seq') > (SELECT value FROM app.ddl_control WHERE name = 'pre_target_seq')" \
+        --verify-sql "SELECT count(*) = 1 FROM app.ddl_after WHERE id = 1 AND note = 'created-after-backup'" \
+        --verify-sql "SELECT count(*) = 0 FROM app.ddl_after WHERE id = 2" \
+        --port "$ddl_port" --timeout "$TIMEOUT" \
+        >"$sp_root/self-pitr-ddl.log" 2>&1 || rc=$?
+    if [ "$rc" -ne 0 ]; then
+        tail -n 100 "$sp_root/self-pitr-ddl.log" >&2 || true
+        CURRENT_DETAIL="experimental pgrust self-PITR extra-database/DDL scenario failed (rc=$rc; log: $sp_root/self-pitr-ddl.log)"
+        return 1
+    fi
+    if ! grep -q 'PITR_DRILL_OK source_flavor=pgrust target_flavor=pgrust' "$sp_root/self-pitr-ddl.log" || \
+            ! grep -q 'source=.*/self_pitr_extra' "$sp_root/self-pitr-ddl.log" || \
+            ! grep -q 'verify_db=self_pitr_extra' "$sp_root/self-pitr-ddl.log" || \
+            ! grep -q 'basebackup=fresh' "$sp_root/self-pitr-ddl.log" || \
+            ! grep -q 'concurrent_writer=1' "$sp_root/self-pitr-ddl.log" || \
+            ! grep -q 'concurrent writer committed .* during pg_basebackup' "$sp_root/self-pitr-ddl.log" || \
+            ! grep -q 'after_target_sql=2' "$sp_root/self-pitr-ddl.log" || \
+            ! grep -q 'pg_verifybackup OK' "$sp_root/self-pitr-ddl.log"; then
+        tail -n 100 "$sp_root/self-pitr-ddl.log" >&2 || true
+        CURRENT_DETAIL="experimental pgrust self-PITR extra-database/DDL log missing expected markers (log: $sp_root/self-pitr-ddl.log)"
+        return 1
+    fi
+
+    # --- Scenario 6: pgrcolumnar by-reference archive parts (pgrc_archive_parts) PITR ---
+    if ! out=$(PGCONNECT_TIMEOUT=5 "$PSQL_BIN" -X -q -v ON_ERROR_STOP=1 \
+            -h "$src_sock" -p "$src_port" -U postgres -d postgres \
+            -c "CREATE TABLE public.self_pitr_columnar_ref (id bigint, kind text, val double precision) USING pgrcolumnar; INSERT INTO public.self_pitr_columnar_ref (id, kind, val) VALUES (1, 'seed', 1.0), (2, 'seed', 2.0); SELECT pgrc_flush('public.self_pitr_columnar_ref');" 2>&1); then
+        tail -n 40 "$src_log" >&2 || true
+        CURRENT_DETAIL="experimental self-PITR by-reference columnar seed failed: $(one_line "$out")"
+        return 1
+    fi
+    rm -rf -- "$byref_base"
+    if ! "$SELF_PITR_PG_BIN/pg_basebackup" -h "$src_sock" -p "$src_port" -U postgres \
+            -w -D "$byref_base" -X stream -c fast >"$sp_root/byref-basebackup.log" 2>&1; then
+        tail -n 40 "$sp_root/byref-basebackup.log" >&2 || true
+        CURRENT_DETAIL="experimental self-PITR by-reference pg_basebackup failed (log: $sp_root/byref-basebackup.log)"
+        return 1
+    fi
+    if ! "$SELF_PITR_PG_BIN/pg_verifybackup" "$byref_base" >>"$sp_root/byref-basebackup.log" 2>&1; then
+        tail -n 40 "$sp_root/byref-basebackup.log" >&2 || true
+        CURRENT_DETAIL="experimental self-PITR by-reference pg_verifybackup failed (log: $sp_root/byref-basebackup.log)"
+        return 1
+    fi
+    if ! byref_port=$(choose_other_port "$src_port" "${RESTORE_PORT:-}"); then
+        CURRENT_DETAIL="could not choose a free port for experimental self-PITR by-reference target"
+        return 1
+    fi
+    rc=0
+    bash "$PITR_SCRIPT" --pg-bin "$SELF_PITR_PG_BIN" \
+        --source-host "$src_sock" --source-port "$src_port" \
+        --source-user postgres --source-db postgres \
+        --source-flavor pgrust --target-flavor pgrust --experimental-pgrust \
+        --target-pg-bin "$BIN_DIR" --target-pgrust-sharedir "$SHARE_DIR" \
+        --wal-archive "$wal_now" --basebackup "$byref_base" \
+        --source-guc "pgrust.pgrc_parts_in_wal=reference" \
+        --source-guc "pgrust.pgrc_archive_parts=on" \
+        --source-guc "pgrust.pgrc_ref_min_bytes=1" \
+        --after-backup-sql "INSERT INTO public.self_pitr_columnar_ref (id, kind, val) VALUES (3, 'after-backup-ref', 3.0); SELECT pgrc_flush('public.self_pitr_columnar_ref');" \
+        --after-target-sql "INSERT INTO public.self_pitr_columnar_ref (id, kind, val) VALUES (4, 'after-target-ref', 4.0); SELECT pgrc_flush('public.self_pitr_columnar_ref');" \
+        --switch-wal --archive-wait "$TIMEOUT" --target-time now \
+        --table public.self_pitr_columnar_ref --expect-rows public.self_pitr_columnar_ref=3 \
+        --verify-sql "SELECT count(*) = 3 AND sum(val) = 6.0 FROM public.self_pitr_columnar_ref" \
+        --verify-sql "SELECT count(*) = 1 FROM public.self_pitr_columnar_ref WHERE id = 3 AND kind = 'after-backup-ref'" \
+        --verify-sql "SELECT count(*) = 0 FROM public.self_pitr_columnar_ref WHERE id = 4 OR kind = 'after-target-ref'" \
+        --verify-sql "SELECT count(*) = 1 FROM pg_am WHERE amname = 'pgrcolumnar'" \
+        --port "$byref_port" --timeout "$TIMEOUT" \
+        >"$sp_root/self-pitr-columnar-ref.log" 2>&1 || rc=$?
+    if [ "$rc" -ne 0 ]; then
+        tail -n 100 "$sp_root/self-pitr-columnar-ref.log" >&2 || true
+        CURRENT_DETAIL="experimental pgrust self-PITR pgrcolumnar by-reference scenario failed (rc=$rc; log: $sp_root/self-pitr-columnar-ref.log)"
+        return 1
+    fi
+    if ! grep -q 'PITR_DRILL_OK source_flavor=pgrust target_flavor=pgrust' "$sp_root/self-pitr-columnar-ref.log" || \
+            ! grep -q 'basebackup=existing' "$sp_root/self-pitr-columnar-ref.log" || \
+            ! grep -q 'after_target_sql=1' "$sp_root/self-pitr-columnar-ref.log" || \
+            ! grep -q 'source_gucs=3' "$sp_root/self-pitr-columnar-ref.log" || \
+            ! grep -q 'pg_verifybackup OK' "$sp_root/self-pitr-columnar-ref.log"; then
+        tail -n 100 "$sp_root/self-pitr-columnar-ref.log" >&2 || true
+        CURRENT_DETAIL="experimental pgrust self-PITR by-reference log missing expected markers (log: $sp_root/self-pitr-columnar-ref.log)"
+        return 1
+    fi
+    if [ -z "$(find "$wal_now" -maxdepth 1 -type f -name '*.pgrc' -print -quit 2>/dev/null)" ]; then
+        tail -n 100 "$sp_root/self-pitr-columnar-ref.log" >&2 || true
+        CURRENT_DETAIL="experimental self-PITR by-reference scenario archived no .pgrc parts in $wal_now (by-reference path not exercised)"
+        return 1
+    fi
+    byref_target=$(sed -n 's/.*captured --target-time now as \(.*\) (source clock).*/\1/p' "$sp_root/self-pitr-columnar-ref.log" | tail -n 1)
+    if [ -z "$byref_target" ]; then
+        tail -n 100 "$sp_root/self-pitr-columnar-ref.log" >&2 || true
+        CURRENT_DETAIL="experimental self-PITR by-reference scenario could not parse captured target time (log: $sp_root/self-pitr-columnar-ref.log)"
+        return 1
+    fi
+    local byref_wal_missing="$sp_root/wal-byref-missing-parts"
+    rm -rf -- "$byref_wal_missing"
+    if ! cp -a "$wal_now" "$byref_wal_missing"; then
+        CURRENT_DETAIL="experimental self-PITR could not copy WAL archive for missing-archive-part negative"
+        return 1
+    fi
+    find "$byref_wal_missing" -maxdepth 1 -type f -name '*.pgrc' -exec rm -f -- {} +
+    if [ -n "$(find "$byref_wal_missing" -maxdepth 1 -type f -name '*.pgrc' -print -quit 2>/dev/null)" ]; then
+        CURRENT_DETAIL="experimental self-PITR could not remove .pgrc archive parts for missing-archive-part negative"
+        return 1
+    fi
+    if ! byref_fail_port=$(choose_other_port "$src_port" "${RESTORE_PORT:-}"); then
+        CURRENT_DETAIL="could not choose a free port for experimental self-PITR missing-archive-part negative"
+        return 1
+    fi
+    rc=0
+    bash "$PITR_SCRIPT" --pg-bin "$SELF_PITR_PG_BIN" \
+        --source-host "$src_sock" --source-port "$src_port" \
+        --source-user postgres --source-db postgres \
+        --source-flavor pgrust --target-flavor pgrust --experimental-pgrust \
+        --target-pg-bin "$BIN_DIR" --target-pgrust-sharedir "$SHARE_DIR" \
+        --wal-archive "$byref_wal_missing" --basebackup "$byref_base" \
+        --target-time "$byref_target" \
+        --table public.self_pitr_columnar_ref --expect-rows public.self_pitr_columnar_ref=3 \
+        --verify-sql "SELECT count(*) = 3 FROM public.self_pitr_columnar_ref" \
+        --port "$byref_fail_port" --timeout "$neg_timeout" \
+        >"$sp_root/self-pitr-columnar-ref-missing-part.log" 2>&1 || rc=$?
+    if [ "$rc" -ne 1 ]; then
+        tail -n 80 "$sp_root/self-pitr-columnar-ref-missing-part.log" >&2 || true
+        CURRENT_DETAIL="experimental pgrust self-PITR missing-archive-part negative expected exit 1, got $rc (log: $sp_root/self-pitr-columnar-ref-missing-part.log)"
+        return 1
+    fi
+    if ! grep -q 'is not available' "$sp_root/self-pitr-columnar-ref-missing-part.log"; then
+        tail -n 80 "$sp_root/self-pitr-columnar-ref-missing-part.log" >&2 || true
+        CURRENT_DETAIL="experimental pgrust self-PITR missing-archive-part negative did not fail with missing referenced part (log: $sp_root/self-pitr-columnar-ref-missing-part.log)"
+        return 1
+    fi
+
     # --- Negative: missing WAL segment fails recovery (exit 1) ---
     local wal_missing="$sp_root/wal-missing"
     rm -rf -- "$wal_missing"
@@ -2139,7 +2316,7 @@ step_self_pitr() {
         return 1
     fi
 
-    CURRENT_DETAIL="experimental pgrust self-PITR passed: fresh time-now rows=3; reused-basebackup target-lsn rows=2; concurrent-writer-during-basebackup fresh time-now with post-target row excluded; pgrcolumnar table DML/flush/concat-compaction time-now rows=5 with post-target row excluded; negatives exited 1 as expected (missing-segment recovery failure, early-target row-count mismatch, failing archive_command wait timeout) (NOT production evidence)"
+    CURRENT_DETAIL="experimental pgrust self-PITR passed: fresh time-now rows=3; reused-basebackup target-lsn rows=2; concurrent-writer-during-basebackup fresh time-now with post-target row excluded; pgrcolumnar table DML/flush/concat-compaction time-now rows=5 with post-target row excluded; extra database/schema/sequence + concurrent and post-backup DDL with post-target exclusion; pgrcolumnar by-reference pgrc_archive_parts PITR with archived .pgrc parts and missing-archive-part negative; other negatives exited 1 as expected (missing-segment recovery failure, early-target row-count mismatch, failing archive_command wait timeout) (NOT production evidence)"
     return 0
 }
 
@@ -2198,7 +2375,7 @@ run_dry_run() {
     if mode_enabled self-pitr; then
         if [ "$EXPERIMENTAL_PGRUST_PITR" -eq 1 ]; then
             if [ "$SELF_PITR_PG_TOOLS_OK" -eq 1 ]; then
-                record_step "self-pitr" "SKIP" "dry-run: would attempt experimental pgrust self-PITR (pgrust source -> pgrust target, fresh --target-time now + reused-basebackup --target-lsn + concurrent-writer-during-basebackup + pgrcolumnar DML/compaction, plus missing-segment/early-target/archive-failure negatives) via pitr_drill.sh --source-flavor pgrust --target-flavor pgrust --experimental-pgrust using $SELF_PITR_PG_BIN (not production evidence)" 0 ""
+                record_step "self-pitr" "SKIP" "dry-run: would attempt experimental pgrust self-PITR (pgrust source -> pgrust target, fresh --target-time now + reused-basebackup --target-lsn + concurrent-writer-during-basebackup + pgrcolumnar DML/compaction + extra-database/DDL-during-backup/sequence + pgrcolumnar by-reference pgrc_archive_parts, plus missing-segment/early-target/archive-failure/missing-archive-part negatives) via pitr_drill.sh --source-flavor pgrust --target-flavor pgrust --experimental-pgrust using $SELF_PITR_PG_BIN (not production evidence)" 0 ""
             else
                 record_step "self-pitr" "SKIP" "dry-run: would SKIP experimental self-PITR because official PostgreSQL 18 tools (pg_basebackup, pg_verifybackup, psql) are unavailable: $SELF_PITR_PG_TOOLS_REASON" 0 ""
             fi

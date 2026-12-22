@@ -1,11 +1,13 @@
 #!/usr/bin/env bash
 # Offline tests for scripts/ops/pitr_drill.sh option validation, pgrust
-# gating, pgrust restore-target dry-run resolution, archive validation
-# failures, and stub-tool runtime failure paths.
+# gating, pgrust restore-target dry-run resolution, source-session GUC and
+# extra-database/DDL options, archive validation failures, and stub-tool
+# runtime failure paths.
 # Uses stub binaries and temporary WAL archives; no server, connection, or
-# Docker image is required. (Archive-failure, missing-segment and
-# target-before-backup recovery behavior is also exercised live by the
-# experimental self-pitr mode in scripts/ci/live-pgrust-drills.sh.)
+# Docker image is required. (Archive-failure, missing-segment,
+# target-before-backup and pgrcolumnar by-reference/missing-archive-part
+# recovery behavior is also exercised live by the experimental self-pitr mode
+# in scripts/ci/live-pgrust-drills.sh.)
 set -euo pipefail
 
 SCRIPT_NAME=$(basename "$0")
@@ -326,6 +328,33 @@ run_case concurrent-writer-stub-failure 1 "concurrent writer failed before pg_ba
     --wal-archive "$WAL" --target-time now --switch-wal \
     --verify-sql "SELECT true" \
     --concurrent-writer-sql "SELECT 1" --concurrent-writer-max 5
+
+# --- Source-session GUC, extra database, and post-backup DDL options ------
+run_case after-backup-sql-dry-run 0 "would run 1 --after-backup-sql" \
+    --pg-bin "$PG_BIN" "${COMMON_ARGS[@]}" \
+    --after-backup-sql "CREATE TABLE ddl_t (id int); ALTER TABLE ddl_t ADD COLUMN note text;" --dry-run
+run_case extra-db-verify-db-dry-run 0 "verify in database 'self_pitr_extra'" \
+    --source-flavor pgrust --experimental-pgrust \
+    --target-flavor pgrust --target-pg-bin "$PGRUST_BIN" --pg-bin "$PG_BIN" \
+    --source-host 127.0.0.1 --source-port 55453 --source-user postgres \
+    --source-db self_pitr_extra --verify-db self_pitr_extra \
+    --wal-archive "$WAL" --target-time now --switch-wal \
+    --verify-sql "SELECT true" --port 55454 --dry-run
+run_case source-guc-requires-experimental 2 "experimental and require --experimental-pgrust" \
+    --pg-bin "$PG_BIN" "${COMMON_ARGS[@]}" \
+    --source-guc "pgrust.pgrc_parts_in_wal=reference" --dry-run
+run_case source-guc-invalid 2 "--source-guc expects NAME=VALUE without whitespace" \
+    --pg-bin "$PG_BIN" "${COMMON_ARGS[@]}" \
+    --source-guc "pgrust.pgrc_parts_in_wal reference" --dry-run
+run_case source-guc-missing-value 2 "--source-guc requires a value" \
+    --pg-bin "$PG_BIN" "${COMMON_ARGS[@]}" --source-guc
+run_case source-guc-dry-run 0 "would set source session GUC pgrust.pgrc_parts_in_wal=reference" \
+    --source-flavor pgrust --experimental-pgrust \
+    --target-flavor pgrust --target-pg-bin "$PGRUST_BIN" --pg-bin "$PG_BIN" \
+    "${COMMON_ARGS[@]}" \
+    --source-guc "pgrust.pgrc_parts_in_wal=reference" \
+    --source-guc=pgrust.pgrc_archive_parts=on \
+    --source-guc "pgrust.pgrc_ref_min_bytes=1" --dry-run
 
 # --- Stub-tool runtime failures (no real server) ---------------------------
 # The stub pg_basebackup always fails; schema/tool/archive validation passes

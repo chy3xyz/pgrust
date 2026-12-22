@@ -44,6 +44,9 @@ AFTER_BACKUP_SQLS=()
 AFTER_BACKUP_SQL_COUNT=0
 AFTER_TARGET_SQLS=()
 AFTER_TARGET_SQL_COUNT=0
+SOURCE_GUCS=()
+SOURCE_GUC_COUNT=0
+SOURCE_GUC_RE='^[A-Za-z_][A-Za-z0-9_.]*=[A-Za-z0-9_.,:+-]+$'
 CONCURRENT_WRITER_SQLS=()
 CONCURRENT_WRITER_SQL_COUNT=0
 CONCURRENT_WRITER_INTERVAL=0.02
@@ -110,6 +113,14 @@ Source connection:
                           for pg_basebackup.
   --source-db DB          Database for source SQL checks and
                           --after-backup-sql (default PITR_SOURCE_DB or postgres).
+                          Use an extra database plus --verify-db to verify it
+                          after whole-cluster basebackup recovery.
+  --source-guc NAME=VALUE Experimental (requires --experimental-pgrust).
+                          Repeatable. Set a source session GUC via PGOPTIONS
+                          for source SQL sessions (for example
+                          pgrust.pgrc_parts_in_wal=reference or
+                          pgrust.pgrc_archive_parts=on); whitespace is not
+                          allowed. Not applied to pg_basebackup itself.
   --password-file FILE    Read password from first line of FILE into PGPASSWORD
                           (never printed). PGPASSFILE/PGPASSWORD also work.
   --source-flavor native|pgrust
@@ -202,13 +213,16 @@ Notes:
     RUST_MIN_STACK=33554432 (unless already set), a 60 MB stack limit, and
     -c io_method=sync -c max_stack_depth=60000; it still uses official PG18
     pg_basebackup/pg_verifybackup and the normal recovery.signal settings.
-  - --concurrent-writer-sql and --after-target-sql are experimental and
-    require --experimental-pgrust. The concurrent writer runs in the
-    background while a fresh pg_basebackup runs, stops before
+  - --concurrent-writer-sql, --after-target-sql, and --source-guc are
+    experimental and require --experimental-pgrust. The concurrent writer runs
+    in the background while a fresh pg_basebackup runs, stops before
     --after-backup-sql, and the drill fails unless at least one iteration
     commits during pg_basebackup. --after-target-sql runs after the target
     time/LSN is captured (for 'now', after the post-target marker
-    transaction) so its rows should be excluded from recovery.
+    transaction) so its rows should be excluded from recovery. --source-guc
+    sets the named GUC for source psql sessions only (including post-target
+    marker/target clocks); it is intended for experimental pgrust session
+    options such as columnar by-reference archive parts.
 EOF
 }
 
@@ -333,6 +347,14 @@ add_concurrent_writer_sql() {
     CONCURRENT_WRITER_SQL_COUNT=$((CONCURRENT_WRITER_SQL_COUNT + 1))
 }
 
+add_source_guc() {
+    if [[ ! "$1" =~ $SOURCE_GUC_RE ]]; then
+        usage_error "--source-guc expects NAME=VALUE without whitespace (got '$1')"
+    fi
+    SOURCE_GUCS[SOURCE_GUC_COUNT]=$1
+    SOURCE_GUC_COUNT=$((SOURCE_GUC_COUNT + 1))
+}
+
 while [ $# -gt 0 ]; do
     case "$1" in
         --pg-bin)
@@ -378,6 +400,15 @@ while [ $# -gt 0 ]; do
             ;;
         --source-db=*)
             SOURCE_DB=${1#*=}
+            shift
+            ;;
+        --source-guc)
+            need_value "$1" "$#"
+            add_source_guc "$2"
+            shift 2
+            ;;
+        --source-guc=*)
+            add_source_guc "${1#*=}"
             shift
             ;;
         --password-file)
@@ -660,9 +691,9 @@ elif [ "$EXPERIMENTAL_PGRUST" -eq 1 ]; then
     usage_error "--experimental-pgrust requires --source-flavor pgrust and/or --target-flavor pgrust"
 fi
 
-if [ "$CONCURRENT_WRITER_SQL_COUNT" -gt 0 ] || [ "$AFTER_TARGET_SQL_COUNT" -gt 0 ]; then
+if [ "$CONCURRENT_WRITER_SQL_COUNT" -gt 0 ] || [ "$AFTER_TARGET_SQL_COUNT" -gt 0 ] || [ "$SOURCE_GUC_COUNT" -gt 0 ]; then
     if [ "$EXPERIMENTAL_PGRUST" -ne 1 ]; then
-        usage_error "--concurrent-writer-sql/--after-target-sql are experimental and require --experimental-pgrust with a pgrust source/target"
+        usage_error "--concurrent-writer-sql/--after-target-sql/--source-guc are experimental and require --experimental-pgrust with a pgrust source/target"
     fi
 fi
 if [ "$CONCURRENT_WRITER_SQL_COUNT" -gt 0 ] && [ -n "$BASEBACKUP_DIR" ]; then
@@ -901,7 +932,20 @@ fi
 SOURCE_CONN_ARGS=(-h "$SOURCE_HOST" -p "$SOURCE_PORT" -U "$SOURCE_USER")
 
 source_psql() {
-    "$PSQL_BIN" -X -w -v ON_ERROR_STOP=1 ${SOURCE_CONN_ARGS[@]+"${SOURCE_CONN_ARGS[@]}"} -d "$SOURCE_DB" "$@"
+    local psql_opts="${PGOPTIONS:-}" i=0
+    while [ "$i" -lt "$SOURCE_GUC_COUNT" ]; do
+        if [ -n "$psql_opts" ]; then
+            psql_opts="$psql_opts -c ${SOURCE_GUCS[$i]}"
+        else
+            psql_opts="-c ${SOURCE_GUCS[$i]}"
+        fi
+        i=$((i + 1))
+    done
+    if [ -n "$psql_opts" ]; then
+        PGOPTIONS="$psql_opts" "$PSQL_BIN" -X -w -v ON_ERROR_STOP=1 ${SOURCE_CONN_ARGS[@]+"${SOURCE_CONN_ARGS[@]}"} -d "$SOURCE_DB" "$@"
+    else
+        "$PSQL_BIN" -X -w -v ON_ERROR_STOP=1 ${SOURCE_CONN_ARGS[@]+"${SOURCE_CONN_ARGS[@]}"} -d "$SOURCE_DB" "$@"
+    fi
 }
 
 SOURCE_META=""
@@ -993,6 +1037,13 @@ if [ "$DRY_RUN" -eq 1 ]; then
         info "dry-run: target_time=$TARGET_TIME"
     else
         info "dry-run: target_lsn=$TARGET_LSN"
+    fi
+    if [ "$SOURCE_GUC_COUNT" -gt 0 ]; then
+        i=0
+        while [ "$i" -lt "$SOURCE_GUC_COUNT" ]; do
+            info "dry-run: would set source session GUC ${SOURCE_GUCS[$i]}"
+            i=$((i + 1))
+        done
     fi
     if [ "$AFTER_BACKUP_SQL_COUNT" -gt 0 ]; then
         info "dry-run: would run $AFTER_BACKUP_SQL_COUNT --after-backup-sql statement(s) on source (not run in dry-run)"
@@ -1461,6 +1512,6 @@ else
     TARGET_DESC="time:$TARGET_TIME"
 fi
 info "recovered_server=$RECOVERED_VERSION"
-info "PITR_DRILL_OK source_flavor=$SOURCE_FLAVOR target_flavor=$TARGET_FLAVOR source=$SOURCE_HOST:$SOURCE_PORT/$SOURCE_DB basebackup=$(if [ -n "$BASEBACKUP_DIR" ]; then printf existing; else printf fresh; fi) target=$TARGET_DESC verify_db=$VERIFY_DB tables=$TABLE_COUNT verify_sql=$VERIFY_SQL_COUNT concurrent_writer=$CONCURRENT_WRITER_SQL_COUNT after_target_sql=$AFTER_TARGET_SQL_COUNT recovery_seconds=$RECOVERY_SECONDS total_seconds=$DRILL_SECONDS"
+info "PITR_DRILL_OK source_flavor=$SOURCE_FLAVOR target_flavor=$TARGET_FLAVOR source=$SOURCE_HOST:$SOURCE_PORT/$SOURCE_DB basebackup=$(if [ -n "$BASEBACKUP_DIR" ]; then printf existing; else printf fresh; fi) target=$TARGET_DESC verify_db=$VERIFY_DB tables=$TABLE_COUNT verify_sql=$VERIFY_SQL_COUNT concurrent_writer=$CONCURRENT_WRITER_SQL_COUNT after_target_sql=$AFTER_TARGET_SQL_COUNT source_gucs=$SOURCE_GUC_COUNT recovery_seconds=$RECOVERY_SECONDS total_seconds=$DRILL_SECONDS"
 
 exit 0

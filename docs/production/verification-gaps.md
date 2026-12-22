@@ -190,6 +190,7 @@ verify. It is not a verification pass.
   compaction, fsync/power loss, archive retention/backlog/offsite/encryption,
   x86_64/release, and scheduled CI remain open; see
   `docs/production/pitr-pgrust-live-results.md`.
+<<<<<<< HEAD
 - W124 update: fixed two offline-tool correctness gaps and re-ran the W120 live
   Linux validation with rebuilt workspace binaries on the W109 arm64 artifact:
   `pg_checksums` now skips pgrust `pgrcolumnar` per-table directories
@@ -216,6 +217,33 @@ verify. It is not a verification pass.
   CRCs and does not detect v0.3 columnar segment files (v0.3 requires
   dump/restore); no pgrust/native WAL cross-verification/replay drill; hosted
   release workflow/preflight with packaged binaries still unexecuted.
+=======
+- W126 update: added experimental `--source-guc NAME=VALUE` to
+  `scripts/ops/pitr_drill.sh` (requires `--experimental-pgrust`, validated
+  no-whitespace NAME=VALUE, applied via PGOPTIONS to source psql sessions only,
+  dry-run reported, `source_gucs=N` in `PITR_DRILL_OK`) and extended
+  `scripts/ops/test_pitr_drill.sh` to 44 offline cases. Extended
+  `scripts/ci/live-pgrust-drills.sh --modes self-pitr` with (a) an extra
+  database `self_pitr_extra` containing schema/sequence/table, 88 concurrent
+  DDL+insert iterations during fresh `pg_basebackup`, post-backup
+  `ALTER TABLE ADD COLUMN`/`CREATE TABLE`/data, and post-target exclusions
+  (recovered 92 pre-target rows, columns, table and monotonic sequence state),
+  and (b) a `pgrcolumnar` by-reference `pgrc_archive_parts` scenario using
+  `--source-guc` for `reference`/`on`/`min_bytes=1` with an empty-spool base
+  backup, 6 archived `.pgrc` parts fetched by `restore_command`, recovered 3
+  rows/sum 6.0 with post-target excluded, plus a missing-archive-part negative
+  (removed `.pgrc` parts exit 1 with fail-loud `FILE_REF ... is not available`).
+  One live Linux arm64 Docker `postgres:18` run on the W109 artifact
+  (`7b966c5883`, `postgres` SHA-256 `5cf8d182...`) passed 4 PASS / 0 FAIL /
+  0 SKIP, gate/dry-run checks (`PASS_WITH_SKIPS` / `DRY_RUN`), and 44/44
+  offline cases; no pgrust Rust change was needed. Still experimental
+  small-scale evidence, not production PITR: extensions/tablespaces, large
+  objects, long transactions, WALGEN/corrupted-part generation negatives,
+  multiple promotions/timeline history, high-volume/concurrent columnar DML/
+  compaction, fsync/power loss, archive retention/backlog/offsite/encryption,
+  x86_64/release, and scheduled CI drills remain open; see
+  `docs/production/pitr-pgrust-live-results.md`.
+>>>>>>> swarm/w126-pitr-hardening
 - W87 update: fixed three pre-existing code-level test failures: `gravity_fn`
   `t_tiers::lints` (rustfmt-moved allocation tags accepted within the
   allocation's balanced expression, generator tags after rustfmt, hand-written
