@@ -31,8 +31,16 @@ name: Linux live pgrust smoke
 # NOT covered here:
 #   - backup-restore: needs official PostgreSQL 18 tools; omitted from --modes
 #     (harness SKIPs it when PG18 tools are absent)
-#   - pitr: gated/experimental pgrust PITR path (explicit default SKIP in the
-#     harness)
+#   - pitr: gated/experimental pgrust PITR cross-check into a native PG18
+#     target (explicit default SKIP in the harness; opt-in only)
+#   - self-pitr: gated/experimental pgrust source -> pgrust target self-restore
+#     PITR drill (explicit default SKIP; opt-in --experimental-pgrust-pitr and
+#     needs official PG18 pg_basebackup/pg_verifybackup/psql, which this job
+#     does not install). Kept out of the weekly/PR gate on purpose; run it
+#     locally or in an explicit postgres:18 container job via
+#     `scripts/ci/live-pgrust-drills.sh --modes self-pitr
+#     --experimental-pgrust-pitr --bin-dir <artifact> --pg-bin <pg18-bin>`.
+#     See docs/production/pitr-pgrust-live-results.md (W116 addendum).
 #   - replication/failover, upgrade, long connection/RSS soak, crash injection,
 #     full-feature release build, and Linux aarch64 builds/runs
 #   - this workflow has not yet been executed on GitHub Actions; no CI run
