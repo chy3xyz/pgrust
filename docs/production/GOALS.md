@@ -192,10 +192,12 @@ remain open; see `docs/production/README.md` for the detailed live table.
 retraction) and isolation overlay runners; fixed `atanh(NaN)` and EXPLAIN
 ANALYZE `(never executed)`; implemented pgrust psql `-a` and core `\pset`
 (boolean regression passes with bundled psql). Real bugs remaining include
-debug-build `leader_tls` FREE-touch ERROR, D1018 join lowerer refusal, JSON
-stack-depth error mismatch, aggregate parallel-combine semantics, and catalog
-memory-view rows. Apparent GIN/isolation "hangs" were traced to macOS host
-maintenance sleep, not pgrust.
+debug-build `leader_tls` FREE-touch ERROR (fixed W38), D1018 join lowerer
+refusal (fixed W39), JSON stack-depth error mismatch (fixed W40), aggregate
+parallel-combine semantics, and `sysviews` `Caller tuples` architectural
+divergence. Apparent GIN/isolation "hangs" were traced to macOS host
+maintenance sleep, not pgrust. Current SQL regression baseline after these
+fixes: 98 PASS / 14 FAIL out of 112 tests.
 
 
 | Goal | Delivered artifacts/evidence | Remaining exit-gate gaps (not green) |

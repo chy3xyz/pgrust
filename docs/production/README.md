@@ -61,13 +61,14 @@ NEEDS-VERIFICATION.
 ## SQL regression and isolation live results (W30–W37)
 
 - **Upstream SQL regression** (`scripts/regress/run-sql-regression.sh`, PG18.7 `pg_regress` against pgrust):
-  112 upstream tests attempted → **97 PASS / 15 FAIL** after W32 fixes (`atanh(NaN)`,
-  `EXPLAIN ANALYZE never executed`) and W37 retraction of the spurious `gin` timeout.
-  Real remaining failures include debug-build `leader_tls ... FREE touched in a pool
-  claim` (`subselect`/`aggregates`), D1018 join lowerer refusal (`join`),
-  `json` stack-depth error mismatch, aggregate parallel-combine semantics
-  (`aggregates`), `sysviews` memory-context row, `euc_kr` conversion module, and
-  several planner/EXPLAIN/order-output diffs; see
+  112 upstream tests attempted → **98 PASS / 14 FAIL** after W32 fixes (`atanh(NaN)`,
+  `EXPLAIN ANALYZE never executed`), W37 `gin` retraction (host sleep false
+  positive), W38 `leader_tls` fix, W39 D1018 join fix, and W40 `json`
+  stack-depth fix. Remaining failures are aggregate parallel-combine semantics
+  (`aggregates`), `sysviews` `Caller tuples` architectural divergence,
+  `euc_kr` conversion module, and planner/EXPLAIN/order-output diffs (`inet`,
+  `geometry`, `create_index`, `updatable_views`, `select_distinct*`, `subselect`,
+  `union`, `join`, `portals`, `btree_index`); see
   `docs/production/sql-regression-expanded-results.md`.
 - **Isolation overlay** (`scripts/regress/run-isolation-overlay.sh`, vendored
   PG18.6 isolation harness): vendor 5/5 subset PASS, overlay 4/4 PASS with
@@ -111,6 +112,9 @@ NEEDS-VERIFICATION.
 | W35 | Expanded SQL regression 112 tests: 97 PASS / 15 FAIL after `gin` retraction (`docs/production/sql-regression-expanded-results.md`) |
 | W36 | pgrust `psql` core `\pset` support (null/format/border/expanded/tuples_only/separators; `boolean` passes with pgrust psql) |
 | W37 | GIN "hang" confirmed host-maintenance-sleep false positive; `gin` passes ~9s with 0 diffs |
+| W38 | `leader_tls` FREE-touch false positive fixed; `gravity_deps` debug regression test (`docs/production/leader-tls-investigation.md`) |
+| W39 | D1018 join lowerer refusal fixed for volatile builtin kept-hash-build feeder; regression fixture/test (`docs/production/join-d1018-investigation.md`) |
+| W40 | JSON stack-depth guard fixed (`json` regression PASS); `sysviews` `Caller tuples` divergence documented (`docs/production/json-sysviews-fixes.md`) |
 
 ## Workstream status (W1–W12)
 
