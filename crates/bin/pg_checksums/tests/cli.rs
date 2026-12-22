@@ -13,6 +13,26 @@ use controldata_utils::{
     DB_SHUTDOWNED_IN_RECOVERY, OFFSETOF_CRC, PG_CONTROL_FILE_SIZE, PG_CONTROL_VERSION,
     SIZEOF_CONTROL_FILE_DATA,
 };
+use pgrc_format::bankstats::{build_image, ColInput, PartIdent};
+use pgrc_format::facts::{FactsHeader, FactsImage};
+use pgrc_format::geom::{band_count, granule_count, GranuleGrain};
+use pgrc_format::manifest::{
+    ext_records, stats_ref, with_stats_ref, CommitPointer, Manifest, ManifestHeader, PartRecord,
+    COMMIT_POINTER_LEN, MANIFEST_MAGIC,
+};
+use pgrc_format::part::{
+    FooterFixed, PartHeader, PartTail, SectionEntry, SectionKind, FOOTER_MAGIC,
+};
+use pgrc_format::rowid::{encode_rowid_file, encode_segext, ROWID_FIRST};
+use pgrc_format::rowmap;
+use pgrc_format::sections::{
+    assemble, manifest_crc, SECTIONS_HEADER_LEN, SECTIONS_MAGIC, SECTIONS_VERSION,
+    SECTION_ENTRY_LEN,
+};
+use pgrc_format::sidecar::{encode_stats_payload, SidecarFileHeader, SidecarKind, SIDECAR_MAGIC};
+use pgrc_format::statsrun::{encode_run, RunImage, RunRef};
+use pgrc_format::wire::crc32c;
+use pgrc_format::FORMAT_VERSION;
 use types_core::BLCKSZ;
 
 const RELSEG_SIZE: u32 = 131072;
@@ -156,6 +176,212 @@ fn write_file(path: &Path, bytes: &[u8]) {
         std::fs::create_dir_all(parent).expect("create parent");
     }
     std::fs::write(path, bytes).expect("write fixture file");
+}
+
+/// Minimal valid pgrcolumnar part: one Stats section carrying `body`, a
+/// section table whose CRC is recorded in the footer, and header/footer/tail
+/// magic+CRC fields matching the format crate.
+fn minimal_pgrc_part(part_no: u32, relfilenumber: u64) -> (Vec<u8>, u64) {
+    let schema_fingerprint = 0x1122_3344_5566_7788u64;
+    let body = b"columnar-test-payload";
+    let header = PartHeader::new(part_no, schema_fingerprint, 0, 5, relfilenumber);
+    let mut out = Vec::new();
+    header.encode_into(&mut out);
+    assert_eq!(out.len(), pgrc_format::part::PART_HEADER_LEN);
+    let section_off = out.len() as u64;
+    out.extend_from_slice(body);
+    let entry = SectionEntry {
+        off: section_off,
+        len: body.len() as u64,
+        kind: SectionKind::Stats.as_u16(),
+        flags: 0,
+        attno: 1,
+        path_ord: 0,
+        crc: crc32c(body),
+    };
+    while out.len() % 8 != 0 {
+        out.push(0);
+    }
+    let section_table_off = out.len() as u64;
+    let mut table = Vec::new();
+    entry.encode_into(&mut table);
+    let section_table_crc = crc32c(&table);
+    out.extend_from_slice(&table);
+    let footer_off = out.len() as u64;
+    let rows = 1u64;
+    let footer = FooterFixed {
+        magic: FOOTER_MAGIC,
+        format_version: FORMAT_VERSION,
+        rows,
+        granule_count: granule_count(rows),
+        band_count: band_count(rows),
+        section_count: 1,
+        flags: 0,
+        section_table_off,
+        section_table_crc,
+        part_no,
+        schema_fingerprint,
+        stream_count: 0,
+        granule_rows: GranuleGrain::DEFAULT.rows(),
+        reserved: [0u8; 28],
+        footer_crc: 0,
+    };
+    footer.encode_into(&mut out);
+    PartTail::new(footer_off).encode_into(&mut out);
+    (out, footer_off)
+}
+
+fn sidecar_image(kind: SidecarKind, payload: &[u8], key_fingerprint: u64) -> Vec<u8> {
+    let header = SidecarFileHeader {
+        part_uuid: [0u8; 16],
+        key_fingerprint,
+        payload_len: payload.len() as u64,
+        magic: SIDECAR_MAGIC,
+        kind: kind.as_u16(),
+        flags: 0,
+        version: FORMAT_VERSION,
+        pad: 0,
+    };
+    let mut out = Vec::new();
+    header.encode_into(&mut out);
+    out.extend_from_slice(payload);
+    let crc = crc32c(&out);
+    out.extend_from_slice(&crc.to_le_bytes());
+    out
+}
+
+/// Write a complete valid minimal pgrcolumnar table directory and return
+/// `(files_scanned, files_skipped)` that `pg_checksums --check` should report.
+fn write_minimal_pgrc_dir(dir: &Path, relfilenumber: u64, with_run: bool) -> (i64, i64) {
+    let schema_fingerprint = 0x1122_3344_5566_7788u64;
+    let (part_bytes, footer_off) = minimal_pgrc_part(0, relfilenumber);
+    let part_len = part_bytes.len() as u64;
+    let rows = 1u64;
+    let ident = PartIdent {
+        part_no: 0,
+        granule_count: granule_count(rows),
+        band_count: band_count(rows),
+        rows,
+        footer_off,
+    };
+
+    let mut ext = Vec::new();
+    if with_run {
+        let facts = FactsImage {
+            header: FactsHeader {
+                gen: 1,
+                publisher_fxid: 7,
+                schema_fingerprint,
+                rows,
+                bytes: 64,
+                granules: 1,
+                parts: 1,
+            },
+            cols: Vec::new(),
+        };
+        let run_image = encode_run(&RunImage {
+            gen: 1,
+            publisher_fxid: 7,
+            schema_fingerprint,
+            parts: &[ident],
+            facts: &facts,
+            answers: &[],
+            root: None,
+            partext: &[],
+        })
+        .expect("encode stats run");
+        let run_ref = RunRef::of(1, 0, 1, &run_image);
+        write_file(&dir.join("srun-1-0.pgrcr"), &run_image);
+        ext = with_stats_ref(&ext, Some(&run_ref)).expect("stats ref ext");
+    }
+
+    let header = ManifestHeader {
+        gen: 1,
+        prev_gen: 0,
+        publisher_fxid: 7,
+        relfilenumber,
+        schema_fingerprint,
+        magic: MANIFEST_MAGIC,
+        format_version: FORMAT_VERSION,
+        spc: 0,
+        db: 5,
+        part_count: 1,
+        next_part_no: 1,
+        flags: 0,
+        reserved: 0,
+    };
+    let part_record = PartRecord {
+        rows,
+        file_len: part_len,
+        footer_off,
+        dv_gen: 0,
+        dv_len: 0,
+        part_no: 0,
+        flags: 0,
+        granule_count: granule_count(rows),
+        band_count: band_count(rows),
+        dv_crc: 0,
+        granule_rows: 0,
+    };
+    let manifest = Manifest::new(header, vec![part_record]).with_ext(ext);
+    let manifest_bytes = manifest.encode();
+    assert!(ext_records(&manifest.ext).is_ok());
+    assert!(stats_ref(&manifest).expect("stats_ref").is_some() == with_run);
+    let mcrc = manifest_crc(&manifest_bytes);
+
+    let current = CommitPointer::new(1, manifest_bytes.len() as u64, mcrc).encode();
+    assert_eq!(current.len(), COMMIT_POINTER_LEN);
+
+    let sections = assemble(&manifest, mcrc, &[]).expect("assemble sections");
+    assert_eq!(
+        &sections[..4],
+        &SECTIONS_MAGIC.to_le_bytes(),
+        "sections magic"
+    );
+    assert_eq!(
+        &sections[4..8],
+        &SECTIONS_VERSION.to_le_bytes(),
+        "sections version"
+    );
+    let _ = (SECTIONS_HEADER_LEN, SECTION_ENTRY_LEN);
+
+    let stats_payload = encode_stats_payload(&[]);
+    let stats_sidecar = sidecar_image(SidecarKind::Stats, &stats_payload, 0);
+    let rowmap_payload =
+        rowmap::encode(&[ROWID_FIRST], rowmap::Opts::default()).expect("encode rowmap payload");
+    let rowmap_sidecar = sidecar_image(SidecarKind::RowIdentMap, &rowmap_payload, 0);
+
+    let bankstats = build_image(
+        1,
+        schema_fingerprint,
+        &[ident],
+        &[ColInput {
+            attno: 1,
+            stats_bodies: vec![b"stats-body"],
+            digests: vec![None],
+        }],
+    )
+    .expect("bankstats image");
+
+    let files: Vec<(&str, Vec<u8>)> = vec![
+        ("CURRENT", current.to_vec()),
+        ("manifest-1.pgrcm", manifest_bytes),
+        ("part-0.pgrc", part_bytes),
+        ("sections-1.pgrcx", sections),
+        ("bankstats-1.pgrcbs", bankstats),
+        ("part-0-stats-1.pgrcs", stats_sidecar),
+        ("part-0-rowmap-1.pgrcs", rowmap_sidecar),
+        ("rowid", encode_rowid_file(ROWID_FIRST + 1).to_vec()),
+        ("segext", encode_segext(&[]).expect("encode segext")),
+    ];
+    let mut scanned = files.len() as i64;
+    for (name, bytes) in files {
+        write_file(&dir.join(name), &bytes);
+    }
+    if with_run {
+        scanned += 1;
+    }
+    (scanned, 0)
 }
 
 fn run(args: &[&str]) -> (String, String, i32) {
@@ -582,24 +808,16 @@ fn check_skips_excluded_and_temp_files_and_counts_empty_files() {
 }
 
 #[test]
-fn check_and_enable_skip_pgrcolumnar_table_directories() {
+fn check_validates_and_enable_preserves_pgrcolumnar_table_directories() {
     let dir = TempDir::new("pgrc-check");
     write_control(dir.path(), 1);
     write_file(&dir.path().join("base/5/12345"), &make_page(0, 1));
-    // pgrcolumnar table directories hold columnar manifests/parts/sidecars
-    // and row-ID counters, not fixed 8 KiB heap pages. Their short and
-    // arbitrarily sized files must not be read as relation blocks.
-    write_file(&dir.path().join("base/5/pgrc_16393/rowid"), &[0u8; 16]);
-    write_file(
-        &dir.path().join("base/5/pgrc_16393/part-0.pgrc"),
-        &vec![0x5Au8; BLCKSZ + 123],
-    );
-    write_file(&dir.path().join("base/5/pgrc_16393/CURRENT"), b"0\n");
-    write_file(&dir.path().join("base/5/pgrc_t7_16394/rowid"), &[0u8; 16]);
-    write_file(
-        &dir.path().join("base/5/pgrc_t7_16394/part-0.pgrc"),
-        b"small",
-    );
+    // A complete minimal pgrcolumnar table directory: manifest + CURRENT,
+    // part, sections, bankstats, stats/rowmap sidecars, stats run, rowid,
+    // segext. Every completed file must validate; none may be read as heap.
+    let (n1, _) = write_minimal_pgrc_dir(&dir.path().join("base/5/pgrc_16393"), 16393, true);
+    let (n2, _) = write_minimal_pgrc_dir(&dir.path().join("base/5/pgrc_t7_16394"), 16394, true);
+    let expected_scanned = n1 + n2;
 
     let before = snapshot_tree(dir.path());
     let (stdout, stderr, code) = run(&["--check", dir.path_str()]);
@@ -607,11 +825,16 @@ fn check_and_enable_skip_pgrcolumnar_table_directories() {
     assert_eq!(stderr, "");
     assert_eq!(
         stdout,
-        "Checksum operation completed\n\
-         Files scanned:   1\n\
-         Blocks scanned:  1\n\
-         Bad checksums:  0\n\
-         Data checksum version: 1\n"
+        format!(
+            "Checksum operation completed\n\
+             Files scanned:   1\n\
+             Blocks scanned:  1\n\
+             Columnar files scanned: {expected_scanned}\n\
+             Columnar files skipped: 0\n\
+             Bad checksums:  0\n\
+             Bad columnar files: 0\n\
+             Data checksum version: 1\n"
+        )
     );
     assert_eq!(before, snapshot_tree(dir.path()));
 
@@ -622,16 +845,12 @@ fn check_and_enable_skip_pgrcolumnar_table_directories() {
     let mut page = make_page(0, 17);
     page[8..10].copy_from_slice(&0u16.to_ne_bytes());
     write_file(&enable.path().join("base/5/12345"), &page);
-    let pgrc_files = [
-        ("base/5/pgrc_16393/rowid", vec![0u8; 16]),
-        ("base/5/pgrc_16393/part-0.pgrc", vec![0x5Au8; BLCKSZ + 123]),
-        ("base/5/pgrc_16393/CURRENT", b"0\n".to_vec()),
-        ("base/5/pgrc_t7_16394/rowid", vec![0u8; 16]),
-        ("base/5/pgrc_t7_16394/part-0.pgrc", b"small".to_vec()),
-    ];
-    for (name, bytes) in &pgrc_files {
-        write_file(&enable.path().join(name), bytes);
-    }
+    let (n, _) = write_minimal_pgrc_dir(&enable.path().join("base/5/pgrc_16393"), 16393, true);
+    let pgrc_before: Vec<_> = snapshot_tree(enable.path())
+        .into_iter()
+        .filter(|(rel, _)| rel.to_string_lossy().starts_with("base/5/pgrc_"))
+        .collect();
+    assert!(!pgrc_before.is_empty());
     let (stdout, stderr, code) = run(&["--enable", "--no-sync", "--verbose", enable.path_str()]);
     assert_eq!(code, 0, "{stderr}");
     let rel = enable.path().join("base/5/12345");
@@ -653,30 +872,199 @@ fn check_and_enable_skip_pgrcolumnar_table_directories() {
             rel.display()
         )
     );
-    for (name, expected) in &pgrc_files {
-        assert_eq!(
-            &std::fs::read(enable.path().join(name)).expect("read pgrc file"),
-            expected,
-            "{name}"
-        );
-    }
+    let pgrc_after: Vec<_> = snapshot_tree(enable.path())
+        .into_iter()
+        .filter(|(rel, _)| rel.to_string_lossy().starts_with("base/5/pgrc_"))
+        .collect();
+    assert_eq!(pgrc_before, pgrc_after);
     assert_eq!(read_control(enable.path()).0.data_checksum_version, 1);
     let (stdout, stderr, code) = run(&["--check", enable.path_str()]);
     assert_eq!(code, 0, "{stderr}");
     assert_eq!(stderr, "");
     assert_eq!(
         stdout,
+        format!(
+            "Checksum operation completed\n\
+             Files scanned:   1\n\
+             Blocks scanned:  1\n\
+             Columnar files scanned: {n}\n\
+             Columnar files skipped: 0\n\
+             Bad checksums:  0\n\
+             Bad columnar files: 0\n\
+             Data checksum version: 1\n"
+        )
+    );
+}
+
+#[test]
+fn check_skips_recognized_staging_and_unrecognized_auxiliary_columnar_files() {
+    let dir = TempDir::new("pgrc-skip");
+    write_control(dir.path(), 1);
+    write_file(&dir.path().join("base/5/12345"), &make_page(0, 1));
+    let (n, _) = write_minimal_pgrc_dir(&dir.path().join("base/5/pgrc_16393"), 16393, true);
+    let skipped = [
+        ("base/5/pgrc_16393/CURRENT.tmp", b"partial".as_slice()),
+        ("base/5/pgrc_16393/tmp-7-1.pgrct", b"scratch".as_slice()),
+        (
+            "base/5/pgrc_16393/srun-2-0.pgrcr.tmp",
+            b"partial".as_slice(),
+        ),
+        (
+            "base/5/pgrc_16393/bankstats-2.pgrcbs.tmp",
+            b"partial".as_slice(),
+        ),
+        ("base/5/pgrc_16393/notes.txt", b"aux".as_slice()),
+    ];
+    for (name, bytes) in skipped {
+        write_file(&dir.path().join(name), bytes);
+    }
+    let nskipped = skipped.len() as i64;
+    let (stdout, stderr, code) = run(&["--check", "--verbose", dir.path_str()]);
+    assert_eq!(code, 0, "{stderr}");
+    assert!(
+        stdout.contains(&format!("Columnar files scanned: {n}\n")),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains(&format!("Columnar files skipped: {nskipped}\n")),
+        "{stdout}"
+    );
+    assert!(stdout.contains("Bad columnar files: 0\n"), "{stdout}");
+    assert!(stderr.contains("columnar file \""), "{stderr}");
+    assert!(stderr.contains("skipped (writer scratch file)"), "{stderr}");
+    assert!(
+        stderr.contains("skipped (staging commit pointer)"),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("skipped (unrecognized auxiliary file)"),
+        "{stderr}"
+    );
+    assert!(stderr.contains("verified (manifest)"), "{stderr}");
+    assert!(stderr.contains("verified (part)"), "{stderr}");
+}
+
+#[test]
+fn corrupt_columnar_part_and_manifest_fail_with_clear_paths() {
+    let dir = TempDir::new("pgrc-corrupt-part");
+    write_control(dir.path(), 1);
+    write_file(&dir.path().join("base/5/12345"), &make_page(0, 1));
+    let (n, _) = write_minimal_pgrc_dir(&dir.path().join("base/5/pgrc_16393"), 16393, true);
+    let part_path = dir.path().join("base/5/pgrc_16393/part-0.pgrc");
+    let mut part = std::fs::read(&part_path).expect("read part");
+    // Byte 64 is the first byte of section 0's body (past the 64-B header).
+    part[64] ^= 0x40;
+    std::fs::write(&part_path, &part).expect("write corrupt part");
+    let before = snapshot_tree(dir.path());
+    let (stdout, stderr, code) = run(&["--check", dir.path_str()]);
+    assert_eq!(code, 1);
+    assert!(
+        stdout.contains(&format!("Columnar files scanned: {n}\n")),
+        "{stdout}"
+    );
+    assert!(stdout.contains("Bad columnar files: 1\n"), "{stdout}");
+    assert!(
+        stderr.contains(&format!(
+            "pg_checksums: error: columnar file \"{}\" failed integrity check:",
+            part_path.display()
+        )),
+        "{stderr}"
+    );
+    assert!(stderr.contains("crc mismatch"), "{stderr}");
+    assert_eq!(
+        before,
+        snapshot_tree(dir.path()),
+        "--check must not modify files"
+    );
+
+    let dir = TempDir::new("pgrc-corrupt-manifest");
+    write_control(dir.path(), 1);
+    write_file(&dir.path().join("base/5/12345"), &make_page(0, 1));
+    let (n, _) = write_minimal_pgrc_dir(&dir.path().join("base/5/pgrc_16393"), 16393, true);
+    let manifest_path = dir.path().join("base/5/pgrc_16393/manifest-1.pgrcm");
+    let mut manifest = std::fs::read(&manifest_path).expect("read manifest");
+    let mid = manifest.len() - 8;
+    manifest[mid] ^= 0x20;
+    std::fs::write(&manifest_path, &manifest).expect("write corrupt manifest");
+    let before = snapshot_tree(dir.path());
+    let (stdout, stderr, code) = run(&["--check", dir.path_str()]);
+    assert_eq!(code, 1);
+    assert!(
+        stdout.contains(&format!("Columnar files scanned: {n}\n")),
+        "{stdout}"
+    );
+    assert!(stdout.contains("Bad columnar files: 1\n"), "{stdout}");
+    assert!(
+        stderr.contains(&format!(
+            "pg_checksums: error: columnar file \"{}\" failed integrity check:",
+            manifest_path.display()
+        )),
+        "{stderr}"
+    );
+    assert!(stderr.contains("Manifest"), "{stderr}");
+    assert_eq!(
+        before,
+        snapshot_tree(dir.path()),
+        "--check must not modify files"
+    );
+}
+
+#[test]
+fn v03_columnar_segment_magic_is_detected_and_refused() {
+    const V1_MAGIC: [u8; 8] = 0x6362_7374_6f72_6531u64.to_le_bytes();
+    let dir = TempDir::new("pgrc-v03");
+    write_control(dir.path(), 1);
+    write_file(&dir.path().join("base/5/12345"), &make_page(0, 1));
+    let mut v03 = V1_MAGIC.to_vec();
+    v03.resize(BLCKSZ, 0);
+    let seg_path = dir.path().join("base/5/23456");
+    write_file(&seg_path, &v03);
+    let before = snapshot_tree(dir.path());
+    let (stdout, stderr, code) = run(&["--check", dir.path_str()]);
+    assert_eq!(code, 1);
+    assert_eq!(
+        stdout,
         "Checksum operation completed\n\
-         Files scanned:   1\n\
+         Files scanned:   2\n\
          Blocks scanned:  1\n\
+         Columnar files scanned: 1\n\
+         Columnar files skipped: 0\n\
          Bad checksums:  0\n\
+         Bad columnar files: 1\n\
          Data checksum version: 1\n"
     );
+    assert_eq!(
+        stderr,
+        format!(
+            "pg_checksums: error: file \"{}\" is a pgrcolumnar v0.3 segment file (V1_MAGIC); v0.3 columnar data is not readable by this version and requires dump/restore with the v0.3 binary\n",
+            seg_path.display()
+        )
+    );
+    assert_eq!(
+        before,
+        snapshot_tree(dir.path()),
+        "--check must not modify files"
+    );
+
+    // --enable must refuse too, without updating the control file.
+    let enable = TempDir::new("pgrc-v03-enable");
+    write_control(enable.path(), 0);
+    let seg = enable.path().join("base/5/23456");
+    write_file(&seg, &v03);
+    let (stdout, stderr, code) = run(&["--enable", "--no-sync", enable.path_str()]);
+    assert_eq!(code, 1);
+    assert_eq!(stdout, "");
+    assert!(
+        stderr.contains("is a pgrcolumnar v0.3 segment file (V1_MAGIC)"),
+        "{stderr}"
+    );
+    assert_eq!(std::fs::read(&seg).expect("read v03 segment"), v03);
+    assert_eq!(read_control(enable.path()).0.data_checksum_version, 0);
 }
 
 #[cfg(unix)]
 #[test]
-fn check_skips_pgrcolumnar_dirs_in_tablespaces() {
+fn check_validates_pgrcolumnar_dirs_in_tablespaces() {
     let dir = TempDir::new("tablespace-pgrc");
     write_control(dir.path(), 1);
     write_file(&dir.path().join("base/5/12345"), &make_page(0, 1));
@@ -687,20 +1075,14 @@ fn check_skips_pgrcolumnar_dirs_in_tablespaces() {
             .join("5/67890"),
         &make_page(0, 5),
     );
-    write_file(
-        &dir.path()
-            .join("tsdata")
-            .join(TABLESPACE_VERSION_DIRECTORY)
-            .join("5/pgrc_67891/rowid"),
-        &[0u8; 16],
-    );
-    write_file(
-        &dir.path()
-            .join("tsdata")
-            .join(TABLESPACE_VERSION_DIRECTORY)
-            .join("5/pgrc_t3_67892/part-0.pgrc"),
-        b"not a heap page",
-    );
+    let ts_dir = dir
+        .path()
+        .join("tsdata")
+        .join(TABLESPACE_VERSION_DIRECTORY)
+        .join("5");
+    let (n1, _) = write_minimal_pgrc_dir(&ts_dir.join("pgrc_67891"), 67891, true);
+    let (n2, _) = write_minimal_pgrc_dir(&ts_dir.join("pgrc_t3_67892"), 67892, true);
+    let expected_scanned = n1 + n2;
     std::os::unix::fs::symlink(
         dir.path().join("tsdata"),
         dir.path().join("pg_tblspc/16385"),
@@ -711,11 +1093,16 @@ fn check_skips_pgrcolumnar_dirs_in_tablespaces() {
     assert_eq!(stderr, "");
     assert_eq!(
         stdout,
-        "Checksum operation completed\n\
-         Files scanned:   2\n\
-         Blocks scanned:  2\n\
-         Bad checksums:  0\n\
-         Data checksum version: 1\n"
+        format!(
+            "Checksum operation completed\n\
+             Files scanned:   2\n\
+             Blocks scanned:  2\n\
+             Columnar files scanned: {expected_scanned}\n\
+             Columnar files skipped: 0\n\
+             Bad checksums:  0\n\
+             Bad columnar files: 0\n\
+             Data checksum version: 1\n"
+        )
     );
 }
 
@@ -834,6 +1221,36 @@ fn filenode_filter_limits_relation_check() {
          Blocks scanned:  0\n\
          Bad checksums:  0\n\
          Data checksum version: 1\n"
+    );
+}
+
+#[test]
+fn filenode_filter_limits_columnar_directory_validation() {
+    let dir = TempDir::new("filenode-pgrc");
+    write_control(dir.path(), 1);
+    write_file(&dir.path().join("base/5/12345"), &make_page(0, 1));
+    let (n, _) = write_minimal_pgrc_dir(&dir.path().join("base/5/pgrc_12345"), 12345, true);
+    // Corrupt the other table's part: selecting 12345 must not validate it.
+    let _ = write_minimal_pgrc_dir(&dir.path().join("base/5/pgrc_23456"), 23456, true);
+    let other = dir.path().join("base/5/pgrc_23456/part-0.pgrc");
+    let mut bytes = std::fs::read(&other).expect("read other part");
+    bytes[64] ^= 0x10;
+    std::fs::write(&other, &bytes).expect("corrupt other part");
+    let (stdout, stderr, code) = run(&["--check", "--filenode=12345", dir.path_str()]);
+    assert_eq!(code, 0, "{stderr}");
+    assert_eq!(stderr, "");
+    assert_eq!(
+        stdout,
+        format!(
+            "Checksum operation completed\n\
+             Files scanned:   1\n\
+             Blocks scanned:  1\n\
+             Columnar files scanned: {n}\n\
+             Columnar files skipped: 0\n\
+             Bad checksums:  0\n\
+             Bad columnar files: 0\n\
+             Data checksum version: 1\n"
+        )
     );
 }
 

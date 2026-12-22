@@ -185,7 +185,10 @@ suite checks the string/numeric agreement.
   validation; W124 live validation on the same Linux artifact passed both the
   fresh cluster (950 files/2875 blocks/0 bad) and a heap + index +
   `pgrcolumnar` DML/`pgrc_flush` clean-shutdown cluster (960 files/2884
-  blocks/0 bad); see §6 item 10.
+  blocks/0 bad); W135 then extended `--check` to validate pgrcolumnar format
+  CRCs/structure (manifests, parts, sections, sidecars, bankstats, stats
+  runs, run reverses, rowid/segext) and reject v0.3 `V1_MAGIC` files; see §6
+  item 10.
 - UTF8 is the only accepted server encoding in v0.4; non-UTF8 databases are
   refused at `CREATE DATABASE` and connect time
   (`docs/design/carve-ratifications.md:362-393`). A stock PG 18 data directory
@@ -684,23 +687,55 @@ General rules:
     and `pg_tblspc/` traversal: `--check` no longer reads columnar manifests/
     parts/sidecars as heap pages, `--enable` never rewrites them, and heap/
     index relation files retain the exact 8 KiB block-size and checksum
-    validation. Columnar data integrity uses the columnar format's own CRC
-    chain and is **not** verified by `pg_checksums`; v0.3 columnar segment
-    main-fork files are not specially detected (v0.3 requires dump/restore).
-    New synthetic tests cover short/garbage columnar files, temporary and
-    tablespace directories, and `--enable` leaving columnar bytes untouched.
-    W124 live validation on the W109 Linux arm64 artifact with rebuilt tools:
-    fresh `initdb` `pg_checksums --check` PASS (950 files, 2875 blocks, 0 bad,
-    checksum version 1); after starting the server, creating heap table/index
-    and a `pgrcolumnar` table, inserting rows, running `pgrc_flush`, and clean
-    shutdown, `pg_checksums --check` PASS (960 files, 2884 blocks, 0 bad;
-    verbose output mentions no `pgrc_` path); on a copy, `--disable` then
-    `--enable --no-sync --verbose` rewrote 0 blocks, left all 10 `pgrc_*` files
-    SHA-256-identical, and a follow-up `--check` PASSed. Treat `pg_checksums`
-    as validated for heap/index page checksums with columnar directories
-    skipped, not as a columnar data checker. The release workflow includes a
-    fresh-cluster `pg_checksums --check` smoke on the packaged binary, but the
-    hosted workflow has not run yet.
+    validation. W135 replaced that skip with read-only validation of each
+    completed columnar format file through `pgrc_format` decoders/CRCs:
+    `CURRENT` (commit-pointer magic/version/CRC plus manifest length/CRC
+    binding), `manifest-<gen>.pgrcm` (whole-file CRC, magic/version, record/
+    geometry/extension invariants), `part-<n>.pgrc` (header/footer/tail CRC
+    and geometry, section-table CRC, bounds/non-overlap and per-section CRCs,
+    StreamDir extent tables and extent CRCs), sidecars (`SidecarFileHeader`
+    envelope CRC plus DV/rowmap/stats payload checks), `sections-<gen>.pgrcx`
+    (table + every section CRC and manifest binding), `srun-*.pgrcr` (section
+    CRCs, structural parse and manifest `EXT_STATS` `RunRef` length/CRC/parts
+    binding when present), `runrev-*.pgrcv` (page-0 header + every 4 KiB page
+    CRC), `rowid` (`decode_rowid_file`), `segext` (`decode_segext`), and
+    `bankstats-*.pgrcbs` (meta CRC + every column payload CRC/shape).
+    Recognized staging/unrecognized auxiliary files with no completed CRC
+    (`tmp-*.pgrct`, `CURRENT.tmp`, `srun-*.pgrcr.tmp`,
+    `bankstats-*.pgrcbs.tmp`, other unknown names) are counted/skipped (shown
+    under `--verbose`); columnar tables report `Columnar files scanned`,
+    `Columnar files skipped`, and `Bad columnar files`, and any corrupt
+    columnar file logs its path + typed error and exits nonzero. v0.3
+    columnar segment main-fork files are explicitly detected by their actual
+    8-byte `V1_MAGIC` and refused with a clear error requiring dump/restore
+    (never silently accepted; `--enable` refuses too without updating the
+    control file). `--enable`/`--disable` still never mutate columnar files.
+    Not covered: full column-space decode, archived `.pgrc` parts outside
+    `PGDATA`, `pg_pgrc_spool`, full structural validation of every derived
+    sidecar payload beyond its CRC/envelope (stats/rowmap/DV are also
+    structurally checked), repair, and streaming validation (each columnar
+    file is read whole into memory). W124 live validation on the W109 Linux
+    arm64 artifact with rebuilt tools: fresh `initdb` `pg_checksums --check`
+    PASS (950 files, 2875 blocks, 0 bad, checksum version 1); after starting
+    the server, creating heap table/index and a `pgrcolumnar` table, inserting
+    rows, running `pgrc_flush`, and clean shutdown, `pg_checksums --check`
+    PASS (960 files, 2884 blocks, 0 bad; verbose output mentions no `pgrc_`
+    path); on a copy, `--disable` then `--enable --no-sync --verbose` rewrote 0
+    blocks, left all 10 `pgrc_*` files SHA-256-identical, and a follow-up
+    `--check` PASSed. W135 live validation on the W128 Linux arm64 artifact:
+    fresh cluster PASS (950 files/2875 blocks/0 bad); heap + index +
+    `pgrcolumnar` DML/update/delete/`pgrc_flush` x2/`pgrc_compact('concat')` +
+    by-reference archive table clean shutdown: 982 files/2903 blocks, 34
+    columnar files scanned, 0 skipped, 0 bad pages, 0 bad columnar; verbose
+    reported 34 verified (CURRENT/manifest/part/sidecar/bankstats/rowid/
+    segext), progress 22/22 MB; copying and corrupting one part byte or one
+    manifest byte exited 1 with path + `failed integrity check` and `Bad
+    columnar files: 1`; a copy with a v0.3 `V1_MAGIC` main-fork file exited 1
+    with the explicit v0.3 message; disable/enable on a copy rewrote 0 blocks
+    and left all 34 `pgrc_*` files SHA-256-identical (7 archived `.pgrc` parts
+    were created in the WAL archive, outside the PGDATA scan). The release
+    workflow includes a fresh-cluster `pg_checksums --check` smoke on the
+    packaged binary, but the hosted workflow has not run yet.
     The packaged `pg_waldump` CLI (`crates/bin/pg_waldump`; package
     `pg_waldump_cli`, built with `cargo build --locked -p pg_waldump_cli`)
     provides PG18-compatible WAL decoding/display over the landed

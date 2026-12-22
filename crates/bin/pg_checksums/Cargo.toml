@@ -10,4 +10,5 @@ path = "src/main.rs"
 
 [dependencies]
 controldata_utils = { path = "../../common/controldata_utils" }
+pgrc_format = { path = "../../backend/access/pgrcolumnar/pgrc_format" }
 types_core = { path = "../../_support/types/types_core" }

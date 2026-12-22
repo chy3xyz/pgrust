@@ -22,13 +22,19 @@
 //!   fsyncs the data directory like `sync_pgdata(..., true)`.
 //! - pgrust `pgrcolumnar` per-table directories (`pgrc_<relfilenumber>` and
 //!   temporary `pgrc_t<procno>_<relfilenumber>`) store columnar manifests,
-//!   parts, sidecars, and row-ID state, not fixed-size heap pages (they use
-//!   the columnar format's own CRCs). They are skipped during directory
-//!   traversal so `--check` does not interpret them as relation blocks and
-//!   `--enable` never rewrites them; heap/index relation files retain the
-//!   exact PostgreSQL page-size and checksum validation below.
+//!   parts, sidecars, and row-ID state, not fixed-size heap pages. During
+//!   `--check`, each completed columnar format file is validated read-only
+//!   through `pgrc_format`'s own decoders and CRC chains (see `columnar.rs`);
+//!   writer staging/auxiliary files without a completed CRC are recognized
+//!   and skipped. `--enable`/`--disable` never touch columnar files, and
+//!   heap/index relation files retain the exact PostgreSQL page-size and
+//!   checksum validation below. A v0.3 columnar segment main-fork file
+//!   (first 8 bytes equal to its `V1_MAGIC`) is detected explicitly and
+//!   refused (v0.3 columnar data requires dump/restore with the v0.3 binary).
 //! - No unsafe code or libc calls are used; OS error text is derived from
 //!   `std::io::Error` with Rust's ` (os error N)` suffix removed.
+
+mod columnar;
 
 use std::fs::{File, OpenOptions};
 use std::io::{self, IsTerminal, Read, Seek, SeekFrom, Write};
@@ -49,6 +55,9 @@ const RELSEG_SIZE: u32 = (1024 * 1024 * 1024) / BLCKSZ as u32;
 const PG_TBLSPC_DIR: &str = "pg_tblspc";
 const TABLESPACE_VERSION_DIRECTORY: &str = "PG_18_202506291";
 const PG_TEMP_FILE_PREFIX: &str = "pgsql_tmp";
+/// D4853: the 8-byte magic at the start of a v0.3.x pgrcolumnar segment
+/// main-fork file (`V1_MAGIC` in `pgrc_am::dirpath`, stored little-endian).
+const PGRC_V03_V1_MAGIC: [u8; 8] = 0x6362_7374_6f72_6531u64.to_le_bytes();
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Mode {
@@ -64,6 +73,10 @@ struct Stats {
     blocks_scanned: i64,
     blocks_written: i64,
     badblocks: i64,
+    columnar_files_scanned: i64,
+    columnar_files_skipped: i64,
+    bad_columnar: i64,
+    saw_columnar: bool,
     total_size: i64,
     current_size: i64,
     last_progress_report: i64,
@@ -181,14 +194,13 @@ fn skipfile(name: &str) -> bool {
     false
 }
 
-/// True if `name` is a pgrcolumnar per-table directory: `pgrc_<n>` for a
-/// permanent relation or `pgrc_t<procno>_<n>` for a temporary relation.
-/// Mirrors `pgrc_format::dirlayout::parse_table_dir_name` (strict canonical
-/// decimal numbers, no leading zeroes) without pulling the backend format
-/// crate into this frontend tool. These flat directories hold columnar
-/// manifests, parts, sidecars, and row-ID counters rather than 8 KiB heap
-/// pages.
-fn is_pgrcolumnar_table_dir(name: &str) -> bool {
+/// Parse a pgrcolumnar per-table directory name: `(None, n)` for `pgrc_<n>`
+/// or `(Some(procno), n)` for temporary `pgrc_t<procno>_<n>`. Mirrors
+/// `pgrc_format::dirlayout::parse_table_dir_name` (strict canonical decimal
+/// numbers, no leading zeroes) with the same flat directory vocabulary:
+/// columnar manifests, parts, sidecars, and row-ID state rather than 8 KiB
+/// heap pages.
+fn parse_pgrcolumnar_table_dir(name: &str) -> Option<(Option<u32>, u64)> {
     fn decimal_u64(s: &str) -> Option<u64> {
         if s.is_empty() || (s.len() > 1 && s.starts_with('0')) {
             return None;
@@ -198,20 +210,22 @@ fn is_pgrcolumnar_table_dir(name: &str) -> bool {
         }
         s.parse().ok()
     }
-    let Some(rest) = name.strip_prefix("pgrc_") else {
-        return false;
-    };
+    let rest = name.strip_prefix("pgrc_")?;
     if let Some(temp) = rest.strip_prefix('t') {
-        let Some((procno, relfilenumber)) = temp.split_once('_') else {
-            return false;
-        };
-        decimal_u64(procno)
-            .and_then(|v| u32::try_from(v).ok())
-            .is_some()
-            && decimal_u64(relfilenumber).is_some()
+        let (procno, relfilenumber) = temp.split_once('_')?;
+        let procno = decimal_u64(procno).and_then(|v| u32::try_from(v).ok())?;
+        let relfilenumber = decimal_u64(relfilenumber)?;
+        Some((Some(procno), relfilenumber))
     } else {
-        decimal_u64(rest).is_some()
+        Some((None, decimal_u64(rest)?))
     }
+}
+
+/// True if `name` is a pgrcolumnar per-table directory: `pgrc_<n>` for a
+/// permanent relation or `pgrc_t<procno>_<n>` for a temporary relation.
+#[cfg(test)]
+fn is_pgrcolumnar_table_dir(name: &str) -> bool {
+    parse_pgrcolumnar_table_dir(name).is_some()
 }
 
 /// C atoi() enough for relation segment suffixes (leading whitespace, optional
@@ -646,6 +660,19 @@ fn scan_file(ctx: &mut Context, fn_path: &str, segmentno: i32) {
         if r == 0 {
             break;
         }
+        if r >= PGRC_V03_V1_MAGIC.len() && buf[..PGRC_V03_V1_MAGIC.len()] == PGRC_V03_V1_MAGIC {
+            let msg = format!(
+                "file \"{fn_path}\" is a pgrcolumnar v0.3 segment file (V1_MAGIC); v0.3 columnar data is not readable by this version and requires dump/restore with the v0.3 binary"
+            );
+            if ctx.mode == Mode::Check {
+                log_error(&msg);
+                ctx.stats.saw_columnar = true;
+                ctx.stats.columnar_files_scanned += 1;
+                ctx.stats.bad_columnar += 1;
+                return;
+            }
+            pg_fatal(&msg);
+        }
         if r != BLCKSZ {
             pg_fatal(&format!(
                 "could not read block {blockno} in file \"{fn_path}\": read {r} of {BLCKSZ}"
@@ -709,6 +736,90 @@ fn scan_file(ctx: &mut Context, fn_path: &str, segmentno: i32) {
         ctx.stats.files_written += 1;
         ctx.stats.blocks_written += blocks_written_in_file;
     }
+}
+
+/// Validate one pgrcolumnar per-table directory (or only sum its file sizes
+/// for the --progress total pass). Called only for `--check`; never opens
+/// files for write. Files are visited in name order so manifests are parsed
+/// before the sections/stats-run files that bind to them.
+fn scan_pgrcolumnar_directory(ctx: &mut Context, dir_path: &str, sizeonly: bool) -> i64 {
+    let entries = match std::fs::read_dir(dir_path) {
+        Ok(d) => d,
+        Err(e) => pg_fatal(&format!(
+            "could not open directory \"{dir_path}\": {}",
+            os_error(&e)
+        )),
+    };
+    let mut files: Vec<(String, u64)> = Vec::new();
+    for entry_res in entries {
+        let entry = match entry_res {
+            Ok(e) => e,
+            Err(e) => pg_fatal(&format!(
+                "could not read directory \"{dir_path}\": {}",
+                os_error(&e)
+            )),
+        };
+        let os_name = entry.file_name();
+        let name = os_name.to_string_lossy().into_owned();
+        if name == "." || name == ".." || name == ".DS_Store" {
+            continue;
+        }
+        let path = format!("{dir_path}/{name}");
+        let meta = match std::fs::symlink_metadata(&path) {
+            Ok(m) => m,
+            Err(e) => pg_fatal(&format!("could not stat file \"{path}\": {}", os_error(&e))),
+        };
+        if meta.file_type().is_file() {
+            files.push((name, meta.len()));
+        }
+    }
+    files.sort_by(|a, b| a.0.cmp(&b.0));
+
+    if sizeonly {
+        return files.iter().map(|(_, len)| *len as i64).sum();
+    }
+
+    let mut total: i64 = 0;
+    let mut state = columnar::DirState::new();
+    for (name, _size) in files {
+        let path = format!("{dir_path}/{name}");
+        let bytes = match File::open(&path).and_then(|mut f| {
+            let mut b = Vec::new();
+            f.read_to_end(&mut b)?;
+            Ok(b)
+        }) {
+            Ok(b) => b,
+            Err(e) => pg_fatal(&format!("could not read file \"{path}\": {}", os_error(&e))),
+        };
+        let len = bytes.len() as i64;
+        ctx.stats.current_size += len;
+        total += len;
+        match columnar::validate_file(&mut state, dir_path, &name, &bytes) {
+            Ok(columnar::FileCheck::Verified(kind)) => {
+                ctx.stats.columnar_files_scanned += 1;
+                if ctx.verbose {
+                    log_info(&format!("columnar file \"{path}\" verified ({kind})"));
+                }
+            }
+            Ok(columnar::FileCheck::Skipped(reason)) => {
+                ctx.stats.columnar_files_skipped += 1;
+                if ctx.verbose {
+                    log_info(&format!("columnar file \"{path}\" skipped ({reason})"));
+                }
+            }
+            Err(msg) => {
+                ctx.stats.columnar_files_scanned += 1;
+                ctx.stats.bad_columnar += 1;
+                log_error(&format!(
+                    "columnar file \"{path}\" failed integrity check: {msg}"
+                ));
+            }
+        }
+        if ctx.showprogress {
+            progress_report(&mut ctx.stats, false);
+        }
+    }
+    total
 }
 
 /// C: scan_directory — recursively walk a cluster directory, returning the
@@ -789,7 +900,17 @@ fn scan_directory(ctx: &mut Context, basedir: &str, subdir: &str, sizeonly: bool
             // pgrcolumnar table directories are siblings of the relation's
             // (empty) main fork: columnar parts/metadata live inside and do
             // not use heap page headers or pg_checksums page checksums.
-            if is_pgrcolumnar_table_dir(&name) {
+            // `--check` validates their own format CRC chains read-only;
+            // `--enable` never visits or rewrites them.
+            if let Some((temp, relfilenumber)) = parse_pgrcolumnar_table_dir(&name) {
+                let selected = match &ctx.only_filenode {
+                    None => true,
+                    Some(only) => temp.is_none() && only == &relfilenumber.to_string(),
+                };
+                if ctx.mode == Mode::Check && selected {
+                    ctx.stats.saw_columnar = true;
+                    dirsize += scan_pgrcolumnar_directory(ctx, &fn_path, sizeonly);
+                }
                 continue;
             }
             if subdir.starts_with(PG_TBLSPC_DIR) {
@@ -1035,10 +1156,23 @@ fn main() {
         println!("Checksum operation completed");
         println!("Files scanned:   {}", ctx.stats.files_scanned);
         println!("Blocks scanned:  {}", ctx.stats.blocks_scanned);
+        if ctx.stats.saw_columnar {
+            println!(
+                "Columnar files scanned: {}",
+                ctx.stats.columnar_files_scanned
+            );
+            println!(
+                "Columnar files skipped: {}",
+                ctx.stats.columnar_files_skipped
+            );
+        }
         if ctx.mode == Mode::Check {
             println!("Bad checksums:  {}", ctx.stats.badblocks);
+            if ctx.stats.saw_columnar {
+                println!("Bad columnar files: {}", ctx.stats.bad_columnar);
+            }
             println!("Data checksum version: {}", cf.data_checksum_version);
-            if ctx.stats.badblocks > 0 {
+            if ctx.stats.badblocks > 0 || ctx.stats.bad_columnar > 0 {
                 std::process::exit(1);
             }
         } else if ctx.mode == Mode::Enable {

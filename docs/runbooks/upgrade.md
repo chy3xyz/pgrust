@@ -93,7 +93,7 @@ Related documents:
 |---|---|
 | `scripts/ops/preflight_upgrade.sh` | Read-only checks of binaries, data directory/control metadata and CRC (via `pg_controldata` when available, else built-in CRC32C probe with explicit WARN when the tool cross-check is skipped), extensions, columnar tables, disk, running service; PASS/WARN/FAIL; `--json`. Never mutates data. |
 | `pg_controldata` (`bin/pg_controldata` in release tarballs; workspace package `pg_controldata_cli`) | Read-only control-file CRC/WAL-segment validation, PG18 `pg_controldata` fields, and `PGRUST_FORMAT` marker status. Exits 0 even on CRC mismatch with a warning on stderr, which preflight treats as `FAIL`. |
-| `pg_checksums` (`bin/pg_checksums` in release tarballs; workspace package `pg_checksums_cli`) | Offline `--check` (read-only default), `--enable`, and `--disable` of PG18 data page checksums on a shut-down cluster, with `--filenode`, `--verbose`, `--progress`, and `--no-sync`; validates `global/pg_control`, scans `global/`, `base/`, and `pg_tblspc/`, skips pgrcolumnar per-table directories (`pgrc_*`, whose parts/manifests/sidecars are not heap pages and use columnar CRCs), and exits nonzero on corrupt or mis-sized heap/index blocks. Does not verify columnar data integrity or v0.3 segment files. |
+| `pg_checksums` (`bin/pg_checksums` in release tarballs; workspace package `pg_checksums_cli`) | Offline `--check` (read-only default), `--enable`, and `--disable` of PG18 data page checksums on a shut-down cluster, with `--filenode`, `--verbose`, `--progress`, and `--no-sync`; validates `global/pg_control`, scans `global/`, `base/`, and `pg_tblspc/`, validates pgrcolumnar per-table directories (`pgrc_*`) read-only through the columnar format's own CRCs/structure (CURRENT/manifest/parts/sections/sidecars/bankstats/stats runs/runrev/rowid/segext), counts/skips recognized staging or unrecognized auxiliary files without completed CRCs, explicitly refuses v0.3 `V1_MAGIC` segment main-fork files (dump/restore required), and exits nonzero on corrupt or mis-sized heap/index blocks or any bad columnar file; `--enable`/`--disable` never mutate columnar files. Does not repair corruption or scan archived `.pgrc` parts outside `PGDATA`. |
 | `pg_waldump` (`bin/pg_waldump` in release tarballs; workspace package `pg_waldump_cli`) | Offline read-only PG18-compatible WAL record/statistics decode/display (`--path`/`-p`, `-D/--pgdata`, `--start`/`--end`/`--limit`, `--rmgr`, `--xid`, `--relation`/`--block`/`--fork`, `--fullpage`, `--bkp-details`, `--quiet`, `--timeline`, `--follow`, `--stats[=record|rmgr]`, `--save-fullpage`); supports pgrust `pgrc` WAL descriptions and stops cleanly at an all-zero WAL tail (exit 0) while still erroring on nonzero/corrupt tail bytes. Does not verify WAL consistency or replay. |
 | `scripts/ops/logical_upgrade.sh` | Dump source databases with official PG18 `pg_dump -Fc` + SHA-256, create new pgrust data dir with pgrust `initdb`, start on private socket/new port, restore with PG18 `pg_restore`, verify, stop temporary server. Never performs switchover or deletes old/new data dirs. |
 | `scripts/ops/backup_logical.sh` (W3) | Daily per-database logical backup with `.sha256`/`.meta`; used for pre-upgrade backups. |
@@ -289,11 +289,25 @@ Notes and interpretation:
   0 bad/checksum version 1) and on a heap + index + `pgrcolumnar` table cluster
   after DML/`pgrc_flush`/clean shutdown (960 files/2884 blocks/0 bad), with
   `--verbose` showing no `pgrc_*` paths and a disable/enable round-trip on a
-  copy leaving all 10 `pgrc_*` files SHA-256-identical; `pg_checksums` skips
-  pgrcolumnar per-table directories (`pgrc_<relfilenumber>` / temporary
-  `pgrc_t<procno>_<relfilenumber>`) rather than validating columnar payloads,
-  does not verify the columnar format CRCs, and does not specially handle
-  v0.3 columnar segment files (v0.3 requires dump/restore). `--offline`
+  copy leaving all 10 `pgrc_*` files SHA-256-identical. W135 extended
+  `pg_checksums --check` to validate pgrcolumnar directories read-only
+  (CURRENT/manifest/part/sections/sidecar/bankstats/stats-run/runrev/rowid/
+  segext CRCs and structure via `pgrc_format`), report `Columnar files
+  scanned` / `Columnar files skipped` / `Bad columnar files`, skip only
+  recognized staging or unrecognized auxiliary files without completed CRCs,
+  and refuse v0.3 `V1_MAGIC` main-fork files explicitly (v0.3 requires
+  dump/restore); `--enable`/`--disable` still leave columnar files untouched.
+  W135 live validation on the W128 Linux arm64 artifact passed fresh (950
+  files/2875 blocks/0 bad) and a heap+index+`pgrcolumnar`
+  DML/update/delete/`pgrc_flush`x2/`pgrc_compact('concat')` + by-reference
+  archive-table cluster (982 files/2903 blocks, 34 columnar files scanned,
+  0 skipped, 0 bad pages, 0 bad columnar; verbose 34 verified, progress
+  22/22 MB); corrupting one part byte or one manifest byte on copies exited 1
+  with the file path and `failed integrity check` (`Bad columnar files: 1`);
+  a v0.3 `V1_MAGIC` copy exited 1 with the explicit v0.3 message; a
+  disable/enable copy round-trip rewrote 0 blocks with all 34 `pgrc_*` files
+  SHA-256-identical. Archived `.pgrc` parts outside `PGDATA` are not scanned.
+  `--offline`
   skips all SQL checks; the v0.3 magic scan is opt-in, reads `base/*` only
   (default tablespace) and can be slow on large clusters. Archive the JSON
   report with the change ticket. The preflight `--pg-controldata` integration
@@ -676,9 +690,9 @@ The scripts deliberately do **not** do the following; plan and assign owners:
 - offline data page checksum verification/toggling is available via the
   packaged `pg_checksums` CLI (`bin/pg_checksums` in release tarballs;
   workspace `crates/bin/pg_checksums`, package `pg_checksums_cli`), not wired
-  into these scripts and not yet validated on pgrust `pgrcolumnar` clusters
-  (it fails on non-8 KiB `base/.../pgrc_*` files; fresh heap-only clusters
-  pass); read-only WAL record inspection is available via the packaged
+  into these scripts; fresh heap-only and heap + `pgrcolumnar` clusters pass
+  `--check` (columnar format CRCs validated, v0.3 `V1_MAGIC` refused); read-only
+  WAL record inspection is available via the packaged
   `pg_waldump` CLI (`bin/pg_waldump` in release tarballs; workspace
   `crates/bin/pg_waldump`, package `pg_waldump_cli`; decodes/filters/stats
   but does not verify WAL consistency; use bounded `--limit`/`--end` on

@@ -192,6 +192,37 @@ verify. It is not a verification pass.
   compaction, fsync/power loss, archive retention/backlog/offsite/encryption,
   x86_64/release, and scheduled CI remain open; see
   `docs/production/pitr-pgrust-live-results.md`.
+- W135 update: extended `pg_checksums --check` to validate pgrust `pgrcolumnar`
+  per-table directories read-only instead of skipping them: completed
+  CURRENT/manifest/part (header/footer/section-table/section/StreamDir extent
+  CRCs)/sections/sidecar/bankstats/stats-run/runrev/rowid/segext files are
+  checked through `pgrc_format` decoders/CRCs; recognized staging and
+  unrecognized auxiliary files with no completed CRC are counted/skipped
+  (verbose reasons); summary adds `Columnar files scanned`, `Columnar files
+  skipped`, `Bad columnar files` when columnar content is present; v0.3
+  columnar segment main-fork files are detected by actual `V1_MAGIC` and
+  refused with a clear dump/restore error (also refused by `--enable` without
+  control update); `--enable`/`--disable` never mutate columnar files. Live
+  validation on the W128 Linux arm64 artifact with current pg_checksums:
+  fresh `--check` PASS (950 files/2875 blocks/0 bad); heap+index+`pgrcolumnar`
+  table with inserts/update/delete/flush x2/`pgrc_compact('concat')` plus a
+  by-reference archive table and clean shutdown PASS (982 files/2903 blocks,
+  34 columnar files scanned, 0 skipped, 0 bad pages, 0 bad columnar; verbose
+  34 verified, progress 22/22 MB); corrupt part byte and corrupt manifest byte
+  copies exited 1 with clear path/error and `Bad columnar files: 1`; v0.3
+  `V1_MAGIC` copy exited 1 with explicit v0.3 message; disable/enable copy
+  round-trip rewrote 0 blocks and left all 34 `pgrc_*` files SHA-256-identical
+  (7 archived `.pgrc` parts created in the WAL archive, outside PGDATA scan).
+  Synthetic tests cover valid minimal fixtures for all validated file classes
+  plus staging/unrecognized skips, temporary/tablespace dirs, corrupt part and
+  manifest, v0.3 magic in check/enable, read-only snapshots, and enable
+  preservation. Remaining columnar checksum limits: no repair; archived
+  `.pgrc` parts outside PGDATA and `pg_pgrc_spool` are not scanned; derived
+  sidecar payloads are CRC/envelope-validated (stats/rowmap/DV also structural,
+  other derived kinds envelope-only); stats-run whole-file CRCs bind to the
+  manifest `EXT_STATS` root ref when present and each run's sections/parse are
+  still checked; no full column-space decode; each columnar file is read whole
+  into memory (no streaming validation).
 - W124 update: fixed two offline-tool correctness gaps and re-ran the W120 live
   Linux validation with rebuilt workspace binaries on the W109 arm64 artifact:
   `pg_checksums` now skips pgrust `pgrcolumnar` per-table directories
@@ -204,7 +235,8 @@ verify. It is not a verification pass.
   `pgrc_` path), and a copy disable/enable round-trip rewrote 0 blocks while
   all 10 `pgrc_*` files stayed SHA-256-identical and rechecked PASS. Synthetic
   tests cover short/garbage columnar files, temporary/tablespace directories,
-  and `--enable` byte preservation. `pg_waldump` now treats an all-zero
+  and `--enable` byte preservation (W135 superseded the skip-only columnar
+  behavior above with CRC/structure validation and v0.3 detection). `pg_waldump` now treats an all-zero
   trailing WAL range after the last record as clean end-of-WAL (exit 0) while
   retaining PG18 errors (exit 1) for nonzero trailing bytes, missing/truncated
   segments, and corrupt records; official PG18.7 exits 1 with `invalid record
@@ -214,13 +246,19 @@ verify. It is not a verification pass.
   stderr (24,833 records); after heap+columnar DML/`pgrc_flush`/clean shutdown
   bounded and unbounded reads exit 0 with empty stderr (25,235 records, 13
   `pgrc`); synthetic tests cover clean tail plus a nonzero trailing byte that
-  must still fail. Remaining: `pg_checksums` does not verify columnar format
-  CRCs and does not detect v0.3 columnar segment files (v0.3 requires
-  dump/restore); no pgrust/native WAL cross-verification/replay drill; hosted
-  release workflow/preflight with packaged binaries still unexecuted (W137
-  added `.github/workflows/release-dry-run.yml` branch dry-run path and shared
-  `scripts/release/smoke_release_tarball.sh`, locally validated only; first
-  hosted dry-run and tag-triggered runs remain pending).
+  must still fail. W135 closed the `pg_checksums` columnar gap: `--check` now
+  validates pgrcolumnar table dirs read-only through `pgrc_format` CRC chains
+  (CURRENT/manifest/parts/sidecars/sections/run files/runrev/rowid/segext/
+  bankstats), skips recognized staging/aux files, refuses v0.3 `V1_MAGIC`
+  with nonzero exit, and never mutates columnar files; live W135 PASS on fresh
+  (950 files/2875 blocks) and heap+index+`pgrcolumnar` + by-reference archive
+  (982 files/2903 blocks/34 columnar files/0 bad) clusters, with corrupt
+  part/manifest/v0.3 copies each exiting 1. Remaining: no pgrust/native WAL
+  cross-verification/replay drill; hosted release workflow/preflight with
+  packaged binaries still unexecuted (W137 added `.github/workflows/release-dry-run.yml`
+  branch dry-run path and shared `scripts/release/smoke_release_tarball.sh`,
+  locally validated only; first hosted dry-run and tag-triggered runs remain
+  pending).
 - W126 update: added experimental `--source-guc NAME=VALUE` to
   `scripts/ops/pitr_drill.sh` (requires `--experimental-pgrust`, validated
   no-whitespace NAME=VALUE, applied via PGOPTIONS to source psql sessions only,
