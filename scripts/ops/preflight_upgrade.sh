@@ -21,6 +21,11 @@ EXPECTED_PG_VERSION_FILE_MAJOR=18
 EXPECTED_BLCKSZ=8192
 EXPECTED_MAXALIGN=8
 EXPECTED_DATA_CHECKSUM_VERSION=1
+EXPECTED_PGRUST_MARKER_VERSION=1
+EXPECTED_PGRUST_FORMAT_VERSION=1
+EXPECTED_PGRUST_XLOG_PAGE_MAGIC="0xd118"
+EXPECTED_PGRUST_PGRC_FORMAT_VERSION=1
+EXPECTED_PGRUST_FORMAT_MAX_BYTES=16384
 
 DATA_DIR=${PGDATA:-}
 PG_BIN=${PG_BIN:-}
@@ -57,6 +62,8 @@ SUMMARY_FAIL=0
 DATA_DIR_CANON=""
 DATA_DIR_OK=0
 PG_VERSION_FILE_VALUE=""
+PGRUST_FORMAT_STATUS=""
+PGRUST_FORMAT_DETAIL=""
 CTL_SYSTEM_ID=""
 CTL_CONTROL_VERSION=""
 CTL_CATALOG_VERSION=""
@@ -155,6 +162,14 @@ Notes / known limits:
     ship pg_controldata/pg_checksums.
   - pgrust v0.4 accepts UTF8 databases only; non-UTF8 databases are reported as
     a WARN and must be restored into UTF8 after conversion testing.
+  - PGRUST_FORMAT (written by pgrust initdb) is validated read-only when
+    present: marker_version, pgrust_format_version, pg_compat_version,
+    pg_control_version, catalog_version_no, xlog_page_magic, and
+    pgrc_format_version must match this release's tuple (the same check the
+    server and pg_combinebackup enforce). A missing marker is a WARN: stock
+    PostgreSQL 18 / native or pre-marker pgrust data directories are accepted
+    as the legacy PostgreSQL 18.6 baseline and are never modified. Malformed,
+    unknown, newer, older, or mismatched markers are FAIL.
   - Columnar format FORMAT_VERSION is 1 in v0.4; v0.3.x segment files are
     refused by v0.4 and require dump with v0.3 tooling + restore.
   - Online object checks (encodings, extensions, pgrcolumnar tables, roles,
@@ -770,6 +785,174 @@ fi
 
 # --- Data directory metadata ------------------------------------------------
 
+check_pgrust_format_marker() {
+    local data_dir=$1
+    local path="${data_dir}/PGRUST_FORMAT"
+    local line key val size xlog_lc
+    local seen_mv=0 seen_fv=0 seen_pg=0 seen_pgc=0 seen_cat=0 seen_xlog=0 seen_pgrc=0
+    local mv="" fv="" pg="" pgc="" cat="" xlog="" pgrc=""
+    local bad="" missing="" duplicate="" status="invalid"
+
+    PGRUST_FORMAT_STATUS=""
+    PGRUST_FORMAT_DETAIL=""
+
+    if [ ! -e "$path" ]; then
+        PGRUST_FORMAT_STATUS="legacy-absent"
+        PGRUST_FORMAT_DETAIL="missing PGRUST_FORMAT marker (legacy PostgreSQL $EXPECTED_PG_VERSION / native or pre-marker pgrust data directory accepted as the PG18.6 baseline; pgrust-specific format compatibility cannot be proven beyond PG_VERSION/control/catalog checks; preflight never writes the marker)"
+        record "datadir.pgrust_format" WARN "$PGRUST_FORMAT_DETAIL"
+        return 0
+    fi
+    if [ ! -f "$path" ] || [ ! -r "$path" ]; then
+        PGRUST_FORMAT_STATUS="invalid"
+        PGRUST_FORMAT_DETAIL="PGRUST_FORMAT is not a readable regular file: $path"
+        record "datadir.pgrust_format" FAIL "$PGRUST_FORMAT_DETAIL"
+        return 0
+    fi
+    size=$(wc -c < "$path" 2>/dev/null | tr -d ' ')
+    case "$size" in
+        ''|*[!0-9]*)
+            PGRUST_FORMAT_STATUS="invalid"
+            PGRUST_FORMAT_DETAIL="could not determine PGRUST_FORMAT size: $path"
+            record "datadir.pgrust_format" FAIL "$PGRUST_FORMAT_DETAIL"
+            return 0
+            ;;
+        *)
+            if [ "$size" -gt "$EXPECTED_PGRUST_FORMAT_MAX_BYTES" ]; then
+                PGRUST_FORMAT_STATUS="invalid"
+                PGRUST_FORMAT_DETAIL="PGRUST_FORMAT is too large ($size bytes; maximum $EXPECTED_PGRUST_FORMAT_MAX_BYTES)"
+                record "datadir.pgrust_format" FAIL "$PGRUST_FORMAT_DETAIL"
+                return 0
+            fi
+            ;;
+    esac
+
+    while IFS= read -r line || [ -n "$line" ]; do
+        line=${line%$'\r'}
+        line=$(printf '%s' "$line" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')
+        case "$line" in
+            ''|'#'*) continue ;;
+        esac
+        case "$line" in
+            *=*) ;;
+            *)
+                bad="malformed marker line (expected key=value): $line"
+                break
+                ;;
+        esac
+        key=${line%%=*}
+        val=${line#*=}
+        key=$(printf '%s' "$key" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')
+        val=$(printf '%s' "$val" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')
+        if [ -z "$key" ] || [ -z "$val" ]; then
+            bad="malformed marker line with empty key or value: $line"
+            break
+        fi
+        case "$key" in
+            marker_version)
+                if [ "$seen_mv" -eq 1 ]; then duplicate=$key; break; fi
+                seen_mv=1; mv=$val ;;
+            pgrust_format_version)
+                if [ "$seen_fv" -eq 1 ]; then duplicate=$key; break; fi
+                seen_fv=1; fv=$val ;;
+            pg_compat_version)
+                if [ "$seen_pg" -eq 1 ]; then duplicate=$key; break; fi
+                seen_pg=1; pg=$val ;;
+            pg_control_version)
+                if [ "$seen_pgc" -eq 1 ]; then duplicate=$key; break; fi
+                seen_pgc=1; pgc=$val ;;
+            catalog_version_no)
+                if [ "$seen_cat" -eq 1 ]; then duplicate=$key; break; fi
+                seen_cat=1; cat=$val ;;
+            xlog_page_magic)
+                if [ "$seen_xlog" -eq 1 ]; then duplicate=$key; break; fi
+                seen_xlog=1; xlog=$val ;;
+            pgrc_format_version)
+                if [ "$seen_pgrc" -eq 1 ]; then duplicate=$key; break; fi
+                seen_pgrc=1; pgrc=$val ;;
+            *)
+                bad="unknown field '$key'"
+                break
+                ;;
+        esac
+    done < "$path"
+
+    if [ -n "$duplicate" ]; then
+        bad="duplicate field '$duplicate'"
+    fi
+    if [ -z "$bad" ]; then
+        if [ "$seen_mv" -ne 1 ]; then missing="$missing marker_version"; fi
+        if [ "$seen_fv" -ne 1 ]; then missing="$missing pgrust_format_version"; fi
+        if [ "$seen_pg" -ne 1 ]; then missing="$missing pg_compat_version"; fi
+        if [ "$seen_pgc" -ne 1 ]; then missing="$missing pg_control_version"; fi
+        if [ "$seen_cat" -ne 1 ]; then missing="$missing catalog_version_no"; fi
+        if [ "$seen_xlog" -ne 1 ]; then missing="$missing xlog_page_magic"; fi
+        if [ "$seen_pgrc" -ne 1 ]; then missing="$missing pgrc_format_version"; fi
+        if [ -n "$missing" ]; then
+            bad="missing required field(s):$missing"
+        fi
+    fi
+
+    if [ -z "$bad" ]; then
+        case "$mv" in
+            ''|*[!0-9]*) bad="invalid marker_version '$mv'"; status="invalid" ;;
+            "$EXPECTED_PGRUST_MARKER_VERSION") ;;
+            *)
+                bad="unsupported marker_version=$mv (this preflight supports $EXPECTED_PGRUST_MARKER_VERSION)"
+                status="incompatible"
+                ;;
+        esac
+    fi
+    if [ -z "$bad" ]; then
+        case "$fv" in
+            ''|*[!0-9]*) bad="invalid pgrust_format_version '$fv'"; status="invalid" ;;
+            "$EXPECTED_PGRUST_FORMAT_VERSION") ;;
+            *)
+                if [ "$fv" -gt "$EXPECTED_PGRUST_FORMAT_VERSION" ]; then
+                    bad="data directory uses newer pgrust_format_version=$fv (this release supports $EXPECTED_PGRUST_FORMAT_VERSION); dump/restore into a new cluster or use matching binaries"
+                else
+                    bad="data directory uses older pgrust_format_version=$fv (this release supports $EXPECTED_PGRUST_FORMAT_VERSION); dump/restore into a new cluster"
+                fi
+                status="incompatible"
+                ;;
+        esac
+    fi
+    if [ -z "$bad" ] && [ "$pg" != "$EXPECTED_PG_VERSION" ]; then
+        bad="field pg_compat_version is '$pg', expected '$EXPECTED_PG_VERSION'"
+        status="incompatible"
+    fi
+    if [ -z "$bad" ] && [ "$pgc" != "$EXPECTED_PG_CONTROL_VERSION" ]; then
+        bad="field pg_control_version is '$pgc', expected '$EXPECTED_PG_CONTROL_VERSION'"
+        status="incompatible"
+    fi
+    if [ -z "$bad" ] && [ "$cat" != "$EXPECTED_CATALOG_VERSION_NO" ]; then
+        bad="field catalog_version_no is '$cat', expected '$EXPECTED_CATALOG_VERSION_NO'"
+        status="incompatible"
+    fi
+    if [ -z "$bad" ]; then
+        xlog_lc=$(printf '%s' "$xlog" | tr 'ABCDEF' 'abcdef')
+        if [ "$xlog_lc" != "$EXPECTED_PGRUST_XLOG_PAGE_MAGIC" ]; then
+            bad="field xlog_page_magic is '$xlog', expected '$EXPECTED_PGRUST_XLOG_PAGE_MAGIC'"
+            status="incompatible"
+        fi
+    fi
+    if [ -z "$bad" ] && [ "$pgrc" != "$EXPECTED_PGRUST_PGRC_FORMAT_VERSION" ]; then
+        bad="field pgrc_format_version is '$pgrc', expected '$EXPECTED_PGRUST_PGRC_FORMAT_VERSION'"
+        status="incompatible"
+    fi
+
+    if [ -n "$bad" ]; then
+        PGRUST_FORMAT_STATUS=$status
+        PGRUST_FORMAT_DETAIL="invalid PGRUST_FORMAT marker ($path): $bad"
+        record "datadir.pgrust_format" FAIL "$PGRUST_FORMAT_DETAIL"
+        return 0
+    fi
+
+    PGRUST_FORMAT_STATUS="valid"
+    PGRUST_FORMAT_DETAIL="PGRUST_FORMAT marker valid: marker_version=$mv pgrust_format_version=$fv pg_compat_version=$pg pg_control_version=$pgc catalog_version_no=$cat xlog_page_magic=$xlog pgrc_format_version=$pgrc"
+    record "datadir.pgrust_format" PASS "$PGRUST_FORMAT_DETAIL"
+    return 0
+}
+
 if [ ! -d "$DATA_DIR" ]; then
     record "datadir.exists" FAIL "data directory does not exist: $DATA_DIR"
 elif [ ! -r "$DATA_DIR" ]; then
@@ -912,6 +1095,8 @@ if [ "$DATA_DIR_OK" -eq 1 ]; then
             record "datadir.checksums" FAIL "unknown data_checksum_version=$CTL_CHECKSUM_VERSION (expected 0 or $EXPECTED_DATA_CHECKSUM_VERSION)"
         fi
     fi
+
+    check_pgrust_format_marker "$DATA_DIR_CANON"
 
     if [ -n "${CTL_STATE:-}" ]; then
         case "$CTL_STATE" in
@@ -1275,6 +1460,8 @@ if [ "$JSON" -eq 1 ]; then
         "$SUMMARY_PASS" "$SUMMARY_WARN" "$SUMMARY_FAIL" "$OVERALL"
     printf '  "metadata": {\n'
     printf '    "pg_version_file": "%s",\n' "$(json_escape "$PG_VERSION_FILE_VALUE")"
+    printf '    "pgrust_format_status": "%s",\n' "$(json_escape "$PGRUST_FORMAT_STATUS")"
+    printf '    "pgrust_format_detail": "%s",\n' "$(json_escape "$PGRUST_FORMAT_DETAIL")"
     printf '    "system_identifier": "%s",\n' "$(json_escape "$CTL_SYSTEM_ID")"
     printf '    "pg_control_version": "%s",\n' "$(json_escape "$CTL_CONTROL_VERSION")"
     printf '    "catalog_version_no": "%s",\n' "$(json_escape "$CTL_CATALOG_VERSION")"

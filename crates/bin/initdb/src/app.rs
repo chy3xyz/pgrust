@@ -16,6 +16,13 @@ mod fsutil;
 mod pgrust_rows;
 mod tsearch_langs;
 
+// Single authoritative PGRUST_FORMAT tuple/parser shared with miscinit and
+// pg_combinebackup (plain std-only source file; included without a Cargo
+// dependency so initdb keeps its libc-only lockfile footprint).
+#[allow(dead_code)]
+#[path = "../../../backend/utils/init/miscinit/src/pgrust_format.rs"]
+mod pgrust_format;
+
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -1080,6 +1087,7 @@ impl Ctx {
         }
         println!("ok");
         self.write_version_file(None)?;
+        write_format_marker_file(&self.pg_data, self.file_mode)?;
         std::fs::write(self.pg_data.join("postgresql.conf"), "").map_err(|e| e.to_string())?;
         self.test_config_settings();
         self.setup_config()?;
@@ -1226,6 +1234,14 @@ impl Ctx {
             }
         }
     }
+}
+
+/// Write `PGDATA/PGRUST_FORMAT` with the canonical current format tuple.
+fn write_format_marker_file(pg_data: &Path, file_mode: u32) -> Result<(), String> {
+    let path = pg_data.join(pgrust_format::FORMAT_FILE_NAME);
+    std::fs::write(&path, pgrust_format::render_marker())
+        .map_err(|e| format!("could not write file \"{}\": {e}", path.display()))?;
+    fsutil::chmod(&path, file_mode).map_err(|e| e.to_string())
 }
 
 fn pretty_bufs(n_buffers: i32) -> String {
@@ -1670,5 +1686,33 @@ mod tests {
         assert_eq!(encoding_from_locale("C"), PG_UTF8);
         assert_eq!(encoding_from_locale("POSIX"), PG_UTF8);
         assert_eq!(encoding_from_locale("en_US.UTF-8"), PG_UTF8);
+    }
+
+    #[test]
+    fn initdb_writes_canonical_pgrust_format_marker() {
+        let dir = std::env::temp_dir().join(format!(
+            "pgrust_initdb_format_marker_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        write_format_marker_file(&dir, 0o600).unwrap();
+        let path = dir.join("PGRUST_FORMAT");
+        let contents = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(
+            contents,
+            "marker_version=1\n\
+             pgrust_format_version=1\n\
+             pg_compat_version=18.6\n\
+             pg_control_version=1800\n\
+             catalog_version_no=202506291\n\
+             xlog_page_magic=0xD118\n\
+             pgrc_format_version=1\n"
+        );
+        assert_eq!(
+            pgrust_format::parse_and_validate(contents.as_bytes()).unwrap(),
+            pgrust_format::FormatMarker::current()
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

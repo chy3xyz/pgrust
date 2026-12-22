@@ -45,9 +45,14 @@ Related documents:
    for a patch or minor release that changes no format identifier
    (`PG_VERSION` major, `PG_CONTROL_VERSION`, `CATALOG_VERSION_NO`,
    `XLOG_PAGE_MAGIC`, `PG_DATA_CHECKSUM_VERSION`, `RM_PGRC_ID` WAL records,
-   `pgrcolumnar` `FORMAT_VERSION` and auxiliary versions). Any format change —
-   including `v0.3` → `v0.4` columnar — requires a new data directory and
-   logical dump/restore. See the policy document for the matrix.
+   `pgrcolumnar` `FORMAT_VERSION` and auxiliary versions, and the persisted
+   `PGDATA/PGRUST_FORMAT` tuple). pgrust `initdb` writes `PGRUST_FORMAT`;
+   server startup, preflight, and `pg_combinebackup` refuse malformed, newer,
+   older, or mismatched markers, while a missing marker is the legacy
+   PostgreSQL 18.6/native/pre-marker baseline (preflight WARN, server never
+   writes it). Any format change — including `v0.3` → `v0.4` columnar —
+   requires a new data directory and logical dump/restore. See the policy
+   document §3.1 for exact tuple fields and bump rules.
 5. **UTF8 only in v0.4.** pgrust refuses non-UTF8 databases at create/connect
    time. Target databases in `logical_upgrade.sh` are created UTF8 from
    `template0`; validate transcoding for native PG18 non-UTF8 sources.
@@ -219,7 +224,10 @@ Notes and interpretation:
   major versions (`pg_dumpall` optional warning); `PG_VERSION` major 18;
   `global/pg_control` fields (`pg_control_version=1800`,
   `catalog_version_no=202506291`, geometry, WAL segment size,
-  `data_checksum_version=1`/warning if 0); data directory layout/permissions;
+  `data_checksum_version=1`/warning if 0); `PGRUST_FORMAT` marker validation
+  (`datadir.pgrust_format`: PASS for the current tuple, FAIL for
+  malformed/newer/older/mismatched markers, WARN for the legacy absent-marker
+  baseline); data directory layout/permissions;
   running/stale `postmaster.pid` warning; disk free space on data dir and
   `--target-dir`s; optional `--scan-v03-columnar` read-only main-fork magic
   scan; and when psql is reachable: server version/flavor, data_directory

@@ -22,6 +22,11 @@ mod load_manifest;
 mod reconstruct;
 mod write_manifest;
 
+// Shared PGRUST_FORMAT parser (single source of truth in miscinit).
+#[allow(dead_code)]
+#[path = "../../../backend/utils/init/miscinit/src/pgrust_format.rs"]
+mod pgrust_format;
+
 use copy_file::CopyMethod;
 use flog::{
     errno_message, log_debug, log_error, log_error_hint, log_warning, log_warning_hint, pg_fatal,
@@ -141,6 +146,10 @@ pub fn main() {
     /* Read the server version from the final backup. */
     let version = read_pg_version_file(operands.last().unwrap());
     let _ = version;
+
+    /* Refuse input backups whose persisted pgrust format marker is invalid or
+     * incompatible; a missing marker is the legacy PG18.6 baseline. */
+    check_pgrust_format_markers(&operands);
 
     /* Sanity-check control files. */
     let n_backups = operands.len();
@@ -877,6 +886,31 @@ fn scan_for_existing_tablespaces(
     tslist
 }
 
+/// Validate `PGRUST_FORMAT` for one backup input directory. Missing marker is
+/// accepted as the legacy PG18.6 baseline; present markers must parse and
+/// match this binary's tuple.
+fn validate_pgrust_format_dir(directory: &str) -> Result<(), String> {
+    let path = format!("{directory}/{}", pgrust_format::FORMAT_FILE_NAME);
+    match std::fs::read(&path) {
+        Ok(bytes) => pgrust_format::parse_and_validate(&bytes)
+            .map(|_| ())
+            .map_err(|e| format!("{path}: {e}")),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!(
+            "could not open file \"{path}\" for reading: {}",
+            errno_message(&e)
+        )),
+    }
+}
+
+fn check_pgrust_format_markers(backup_dirs: &[String]) {
+    for directory in backup_dirs {
+        if let Err(message) = validate_pgrust_format_dir(directory) {
+            pg_fatal!("{message}");
+        }
+    }
+}
+
 /// C: read_pg_version_file.
 fn read_pg_version_file(directory: &str) -> i32 {
     let filename = format!("{directory}/PG_VERSION");
@@ -1284,6 +1318,36 @@ INCREMENTAL FROM TLI: 1\n";
         let mut buf = Vec::new();
         write_manifest::escape_json(&mut buf, "a\"b\\c\nd\x01e");
         assert_eq!(buf, b"\"a\\\"b\\\\c\\nd\\u0001e\"");
+    }
+
+    #[test]
+    fn pgrust_format_marker_validation_accepts_legacy_and_current() {
+        let dir = std::env::temp_dir().join(format!(
+            "pgrust_combinebackup_format_marker_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let dir_str = dir.to_str().unwrap();
+        // Absent marker (legacy PG18 data dir) is accepted.
+        validate_pgrust_format_dir(dir_str).unwrap();
+        // Current marker is accepted.
+        std::fs::write(
+            dir.join(pgrust_format::FORMAT_FILE_NAME),
+            pgrust_format::render_marker(),
+        )
+        .unwrap();
+        validate_pgrust_format_dir(dir_str).unwrap();
+        // Newer marker is refused cleanly.
+        std::fs::write(
+            dir.join(pgrust_format::FORMAT_FILE_NAME),
+            pgrust_format::render_marker()
+                .replace("pgrust_format_version=1", "pgrust_format_version=2"),
+        )
+        .unwrap();
+        let err = validate_pgrust_format_dir(dir_str).unwrap_err();
+        assert!(err.contains("newer pgrust_format_version 2"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

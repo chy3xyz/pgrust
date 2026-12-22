@@ -17,6 +17,7 @@ use types_error::{PgError, PgResult};
 mod datadir;
 mod guard;
 mod lockfile;
+pub mod pgrust_format;
 mod preload;
 mod process;
 mod userid;
@@ -36,7 +37,7 @@ pub use preload::{
 pub use process::{
     ChangeToDataDir, InitPostmasterChild, InitProcessGlobals, InitProcessLocalLatch,
     InitReusedPostmasterChild, InitStandaloneProcess, LocalLatchReleaseGuard,
-    SwitchBackToLocalLatch, SwitchToSharedLatch, ValidatePgVersion,
+    SwitchBackToLocalLatch, SwitchToSharedLatch, ValidatePgVersion, ValidatePgrustFormat,
 };
 pub use userid::*;
 

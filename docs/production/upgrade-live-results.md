@@ -339,9 +339,14 @@ Post-fix `--dry-run` also exited 0 and created no files.
   native-PG18 restore of pgrust columnar data, and any explicit restore error
   path remain unverified. No columnar restore failure occurred in this drill
   to capture.
-- **Explicit pgrust format marker:** still absent; preflight infers format
-  compatibility from `PG_VERSION`, control/catalog fields, checksums, and the
-  optional v0.3 magic scan. Serialized `RM_PGRC_ID` WAL/columnar format
+- **Explicit pgrust format marker:** implemented after the W26 live run:
+  `PGDATA/PGRUST_FORMAT` is written by `initdb` and validated by server startup,
+  preflight (`datadir.pgrust_format`), and `pg_combinebackup`; see
+  `docs/architecture/format-and-upgrade-policy.md` §3.1. Unit tests and
+  `scripts/ops/test_preflight_upgrade.sh` cover valid/legacy/malformed/newer/
+  mismatched markers, but preflight has not yet been re-run live against a
+  freshly initialized cluster carrying the marker, and no cross-version
+  marker-bump drill exists. Serialized `RM_PGRC_ID` WAL/columnar format
   compatibility across releases remains a design/open item.
 - **Preflight negative/edge cases:** corrupt/truncated control file, control
   CRC mismatch (not checked by script), wrong catalog version, non-UTF8

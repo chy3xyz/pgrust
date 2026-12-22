@@ -6,7 +6,7 @@ use types_error::{
     ErrorLocation, PgResult, ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE, ERROR, FATAL,
 };
 
-use crate::process::{loc, ValidatePgVersion};
+use crate::process::{loc, ValidatePgVersion, ValidatePgrustFormat};
 
 // make_absolute_path (port/path.c): prepend cwd and canonicalize. A
 // getcwd() failure is the backend's elog(ERROR, "could not get current
@@ -138,5 +138,6 @@ pub fn checkDataDir() -> PgResult<()> {
     let _ = mask;
     g::set_data_directory_mode(fd::vfd::pg_dir_create_mode() as i32);
 
-    ValidatePgVersion(data_dir)
+    ValidatePgVersion(data_dir)?;
+    ValidatePgrustFormat(data_dir)
 }

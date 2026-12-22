@@ -9,6 +9,7 @@ use types_error::{
 };
 use types_storage::latch::LatchHandle;
 
+use crate::pgrust_format;
 use crate::{MISCINIT_C, PG_VERSION};
 
 thread_local! {
@@ -323,6 +324,93 @@ pub fn ValidatePgVersion(path: &str) -> PgResult<()> {
             .finish(loc(1816, "ValidatePgVersion"))?;
     }
     Ok(())
+}
+
+/// Validate the optional `PGDATA/PGRUST_FORMAT` marker.
+///
+/// A missing marker is accepted as the legacy PostgreSQL 18.6 / pre-marker
+/// pgrust baseline (stock PG18 and existing pgrust v0.4 data directories must
+/// keep starting). A present marker is parsed strictly and must match this
+/// binary's tuple; malformed, unknown, newer, older, or mismatched markers
+/// are refused with a typed FATAL before any data is read.
+pub fn ValidatePgrustFormat(path: &str) -> PgResult<()> {
+    let full_path = format!("{path}/{}", pgrust_format::FORMAT_FILE_NAME);
+    let meta = match std::fs::metadata(&full_path) {
+        Ok(m) => m,
+        Err(e) => {
+            let errno = e.raw_os_error().unwrap_or(0);
+            if errno == libc::ENOENT {
+                // No marker: stock PG18 initdb or a pre-marker pgrust data
+                // directory. Accepted explicitly; never written implicitly.
+                return Ok(());
+            }
+            ereport(FATAL)
+                .with_saved_errno(errno)
+                .errcode_for_file_access()
+                .errmsg(format!("could not open file \"{full_path}\": {PCT_M}"))
+                .finish(loc(1789, "ValidatePgrustFormat"))?;
+            return Ok(());
+        }
+    };
+    if !meta.is_file() {
+        ereport(FATAL)
+            .errcode(ERRCODE_INVALID_PARAMETER_VALUE)
+            .errmsg("data directory format marker is invalid")
+            .errdetail(format!("File \"{full_path}\" is not a regular file."))
+            .errhint("Restore the data directory from backup or reinitialize it with initdb.")
+            .finish(loc(1789, "ValidatePgrustFormat"))?;
+    }
+    if meta.len() > pgrust_format::MAX_MARKER_BYTES as u64 {
+        let err = pgrust_format::FormatMarkerError::TooLarge(meta.len() as usize);
+        ereport(FATAL)
+            .errcode(ERRCODE_INVALID_PARAMETER_VALUE)
+            .errmsg("data directory format marker is invalid")
+            .errdetail(format!("File \"{full_path}\": {err}"))
+            .errhint("Restore the data directory from backup or reinitialize it with initdb.")
+            .finish(loc(1789, "ValidatePgrustFormat"))?;
+    }
+    let contents = match std::fs::read(&full_path) {
+        Ok(b) => b,
+        Err(e) => {
+            let errno = e.raw_os_error().unwrap_or(0);
+            ereport(FATAL)
+                .with_saved_errno(errno)
+                .errcode_for_file_access()
+                .errmsg(format!("could not open file \"{full_path}\": {PCT_M}"))
+                .finish(loc(1795, "ValidatePgrustFormat"))?;
+            return Ok(());
+        }
+    };
+    match pgrust_format::parse_and_validate(&contents) {
+        Ok(_) => Ok(()),
+        Err(err) if err.is_incompatible() => {
+            ereport(FATAL)
+                .errcode(ERRCODE_INVALID_PARAMETER_VALUE)
+                .errmsg("database files are incompatible with server")
+                .errdetail(format!(
+                    "The data directory's pgrust format marker \"{full_path}\" is not compatible \
+                     with this server: {err}."
+                ))
+                .errhint(
+                    "Dump the data directory with a matching pgrust release and restore into a \
+                     new cluster, or restore the matching binary.",
+                )
+                .finish(loc(1816, "ValidatePgrustFormat"))?;
+            Ok(())
+        }
+        Err(err) => {
+            ereport(FATAL)
+                .errcode(ERRCODE_INVALID_PARAMETER_VALUE)
+                .errmsg("data directory format marker is invalid")
+                .errdetail(format!("File \"{full_path}\": {err}"))
+                .errhint(
+                    "Restore the data directory from backup or reinitialize it with initdb; \
+                     do not edit PGRUST_FORMAT.",
+                )
+                .finish(loc(1816, "ValidatePgrustFormat"))?;
+            Ok(())
+        }
+    }
 }
 
 // strtol(s, NULL, 10): skips C-locale isspace only.

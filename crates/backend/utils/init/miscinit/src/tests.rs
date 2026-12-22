@@ -53,6 +53,8 @@ fn version_constants_agree_on_postgresql_18_6() {
     // PG_MODULE_MAGIC's ABI version is PG_VERSION_NUM / 100 (fmgr.h).
     assert_eq!(types_core::fmgr::PgAbiValues::server().version, 1800);
     assert_eq!(crate::PG_VERSION, compat);
+    // The persisted format marker pins the same PG compatibility string.
+    assert_eq!(crate::pgrust_format::PG_COMPAT_VERSION, compat);
 }
 
 #[test]
@@ -292,6 +294,76 @@ fn validate_pg_version() {
     assert!(fatals(|| ValidatePgVersion(&dir)));
     std::fs::write(format!("{dir}/PG_VERSION"), "junk\n").unwrap();
     assert!(fatals(|| ValidatePgVersion(&dir)));
+}
+
+#[test]
+fn validate_pgrust_format_marker() {
+    setup();
+    let dir = scratch_dir("pgrust_format");
+    let marker_path = format!("{dir}/PGRUST_FORMAT");
+
+    // Legacy/native PG18 data directories (and pre-marker pgrust v0.4
+    // clusters) have no marker and are accepted explicitly.
+    assert!(std::fs::metadata(&marker_path).is_err());
+    ValidatePgrustFormat(&dir).unwrap();
+
+    // A valid current marker is accepted.
+    std::fs::write(&marker_path, crate::pgrust_format::render_marker()).unwrap();
+    ValidatePgrustFormat(&dir).unwrap();
+
+    // Malformed marker: typed FATAL, never a panic or silent acceptance.
+    std::fs::write(&marker_path, "not a marker\n").unwrap();
+    let refusal = refuses(|| ValidatePgrustFormat(&dir));
+    assert_eq!(
+        refusal.sqlstate,
+        types_error::ERRCODE_INVALID_PARAMETER_VALUE
+    );
+    assert_eq!(refusal.message, "data directory format marker is invalid");
+    assert!(refusal
+        .hint
+        .as_deref()
+        .unwrap_or("")
+        .contains("do not edit PGRUST_FORMAT"));
+
+    // Non-UTF-8 marker bytes are also invalid, not a panic.
+    std::fs::write(&marker_path, b"\xff\xfe").unwrap();
+    let refusal = refuses(|| ValidatePgrustFormat(&dir));
+    assert_eq!(refusal.message, "data directory format marker is invalid");
+
+    // Newer or structurally-incompatible markers are refused as incompatible
+    // data files with a dump/restore hint.
+    let base = crate::pgrust_format::render_marker();
+    let newer = base.replace("pgrust_format_version=1", "pgrust_format_version=2");
+    std::fs::write(&marker_path, newer).unwrap();
+    let refusal = refuses(|| ValidatePgrustFormat(&dir));
+    assert_eq!(
+        refusal.message,
+        "database files are incompatible with server"
+    );
+    assert!(refusal
+        .hint
+        .as_deref()
+        .unwrap_or("")
+        .contains("Dump the data directory with a matching pgrust release"));
+
+    let wrong_catalog = base.replace(
+        "catalog_version_no=202506291",
+        "catalog_version_no=202506292",
+    );
+    std::fs::write(&marker_path, wrong_catalog).unwrap();
+    let refusal = refuses(|| ValidatePgrustFormat(&dir));
+    assert_eq!(
+        refusal.message,
+        "database files are incompatible with server"
+    );
+
+    let future_schema = base.replace("marker_version=1", "marker_version=2");
+    std::fs::write(&marker_path, future_schema).unwrap();
+    let refusal = refuses(|| ValidatePgrustFormat(&dir));
+    assert_eq!(
+        refusal.message,
+        "database files are incompatible with server"
+    );
 }
 
 fn scratch_dir(tag: &str) -> String {
