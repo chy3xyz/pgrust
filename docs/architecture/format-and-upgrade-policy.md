@@ -144,8 +144,15 @@ suite checks the string/numeric agreement.
   `crates/common/controldata_utils/src/lib.rs:21-28`).
 - There is SQL access to control metadata through `pg_control_system()`,
   `pg_control_checkpoint()`, `pg_control_recovery()`, and `pg_control_init()`
-  (`crates/backend/utils/misc/pg_controldata/src/lib.rs:181-212`), but the
-  standalone `pg_controldata` client binary is not shipped by pgrust.
+  (`crates/backend/utils/misc/pg_controldata/src/lib.rs:181-212`), and a
+  standalone read-only `pg_controldata` CLI
+  (`crates/bin/pg_controldata`; package `pg_controldata_cli`). It reads
+  `global/pg_control` through `controldata_utils::get_controlfile`, validates
+  its CRC and WAL segment size, prints the PG18 `pg_controldata` field output,
+  and reports a present `PGDATA/PGRUST_FORMAT` marker read-only (an invalid
+  marker warns; a missing marker is the legacy baseline and adds no output).
+  It does not write control or marker files and is not included in the
+  minimal release tarball (`bin/{postgres,initdb,psql}`).
 - **Data checksums are enabled by default in `initdb`.** pgrust `initdb`
   initializes `data_checksums: true` (`crates/bin/initdb/src/app.rs:139,256`),
   documents `-k, --data-checksums` as default and `--no-data-checksums` as the
@@ -586,10 +593,17 @@ General rules:
    extension `default_version`s (full vs minimal build feature gates), update
    paths, and downgrade stance; validate `pg_dump` restore when source and
    target default versions differ.
-10. **Offline verification tools:** pgrust ships no `pg_checksums`,
-    `pg_controldata`, or `pg_waldump`; preflight parses `pg_control` read-only
-    without verifying its CRC. Decide whether to ship read-only control/checksum
-    verification utilities or add CRC validation to preflight.
+10. **Offline verification tools (pg_controldata delivered; checksums/waldump remaining):**
+    pgrust provides the read-only `pg_controldata` workspace binary
+    (`crates/bin/pg_controldata`; package `pg_controldata_cli`, not in the
+    minimal release tarball), which validates control-file CRC and WAL
+    segment size, prints PG18 `pg_controldata` fields, and reports a present
+    `PGDATA/PGRUST_FORMAT` marker without modifying the data directory.
+    `pg_checksums` and `pg_waldump` are still not shipped, and
+    `scripts/ops/preflight_upgrade.sh` still parses `pg_control` read-only
+    without verifying its CRC (use `pg_controldata` or server startup for
+    offline CRC validation). Remaining: decide whether to ship
+    `pg_checksums`/`pg_waldump` or add CRC validation to preflight.
 11. **Cluster-wide logical upgrade:** per-database `pg_dump`/`pg_restore` does
     not restore roles/globals, tablespaces, database-level owners/ACLs/settings,
     replication slots/subscriptions, or cross-database snapshot consistency.

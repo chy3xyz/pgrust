@@ -13585,6 +13585,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "pg_controldata_cli"
+version = "0.1.0"
+dependencies = [
+ "controldata_utils",
+ "libc",
+ "types_core",
+]
+
+[[package]]
 name = "pg_conversion"
 version = "0.1.0"
 dependencies = [
