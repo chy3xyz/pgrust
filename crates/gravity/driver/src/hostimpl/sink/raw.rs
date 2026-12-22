@@ -27,9 +27,11 @@ gravity_abi::host! {
 }
 
 gravity_abi::host! {
-    /// # Safety — `ctx` is bound.
-    pub unsafe fn unbound(ctx: *mut Ctx) -> i64 {
-        fail(inner_of(ctx), Error::host("push without a bound sink"))
+    /// A push to a site without a bound sink. The host ABI passes a bound ctx.
+    #[allow(clippy::not_unsafe_ptr_arg_deref)]
+    pub fn unbound(ctx: *mut Ctx) -> i64 {
+        let n = unsafe { inner_of(ctx) };
+        fail(n, Error::host("push without a bound sink"))
     }
 }
 

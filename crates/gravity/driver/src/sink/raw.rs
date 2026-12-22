@@ -8,13 +8,18 @@ use gravity_abi::program::PushFn;
 
 use super::*;
 
+/// Monomorphised call targets for a sink erased behind `SinkRef::ptr`.
+///
+/// The fields are private and the table is only constructed by `Calls::<S>::OF` for the
+/// concrete `S` of `SinkRef::of` (or `Calls::<NoSink>::OF` for `none()`), so each safe
+/// trampoline below is called only with a live pointer to its own `S`.
 pub struct SinkCalls {
-    pub push: PushFn,
-    pub batch: unsafe fn(*mut u8, BorrowedBatch<'_>) -> Result<Flow>,
-    pub leg: unsafe fn(*mut u8, u16) -> Option<LegRef<'static>>,
-    pub ordered: unsafe fn(*mut u8) -> bool,
-    pub drain: unsafe fn(*mut u8, &[u64]) -> Result<Flow>,
-    pub buffered: unsafe fn(*mut u8) -> u64,
+    push: PushFn,
+    batch: fn(*mut u8, BorrowedBatch<'_>) -> Result<Flow>,
+    leg: fn(*mut u8, u16) -> Option<LegRef<'static>>,
+    ordered: fn(*mut u8) -> bool,
+    drain: fn(*mut u8, &[u64]) -> Result<Flow>,
+    buffered: fn(*mut u8) -> u64,
 }
 
 struct Calls<S>(PhantomData<S>);
@@ -29,24 +34,29 @@ impl<S: Sink> Calls<S> {
         buffered: Self::buffered,
     };
 
-    unsafe fn buffered(p: *mut u8) -> u64 {
-        (*(p as *mut S)).buffered()
+    fn buffered(p: *mut u8) -> u64 {
+        // SAFETY: `p` is the live `S` this table was built for (`SinkRef::of` invariant).
+        unsafe { &*(p as *const S) }.buffered()
     }
 
-    unsafe fn ordered(p: *mut u8) -> bool {
-        (*(p as *mut S)).ordered()
+    fn ordered(p: *mut u8) -> bool {
+        // SAFETY: as `buffered`.
+        unsafe { &*(p as *const S) }.ordered()
     }
 
-    unsafe fn drain(p: *mut u8, los: &[u64]) -> Result<Flow> {
-        (*(p as *mut S)).drain_ready(los)
+    fn drain(p: *mut u8, los: &[u64]) -> Result<Flow> {
+        // SAFETY: as `buffered`, and this table is only called through `&mut SinkRef`.
+        unsafe { &mut *(p as *mut S) }.drain_ready(los)
     }
 
-    unsafe fn batch(p: *mut u8, b: BorrowedBatch<'_>) -> Result<Flow> {
-        (*(p as *mut S)).push(b)
+    fn batch(p: *mut u8, b: BorrowedBatch<'_>) -> Result<Flow> {
+        // SAFETY: as `drain`.
+        unsafe { &mut *(p as *mut S) }.push(b)
     }
 
-    unsafe fn leg(p: *mut u8, k: u16) -> Option<LegRef<'static>> {
-        (*(p as *mut S)).leg(k).map(|l| LegRef {
+    fn leg(p: *mut u8, k: u16) -> Option<LegRef<'static>> {
+        // SAFETY: as `buffered`; the returned `LegRef` is tied to the same `S` by `SinkRef::leg`.
+        unsafe { &*(p as *const S) }.leg(k).map(|l| LegRef {
             ptr: l.ptr,
             push: l.push,
             claims: l.claims,
@@ -92,11 +102,11 @@ impl<'a> SinkRef<'a> {
     }
 
     pub fn push(&mut self, batch: BorrowedBatch<'_>) -> Result<Flow> {
-        unsafe { (self.calls.batch)(self.ptr, batch) }
+        (self.calls.batch)(self.ptr, batch)
     }
 
     pub fn leg(&self, ordinal: u16) -> Option<LegRef<'a>> {
-        unsafe { (self.calls.leg)(self.ptr, ordinal) }.map(|l| LegRef {
+        (self.calls.leg)(self.ptr, ordinal).map(|l| LegRef {
             ptr: l.ptr,
             push: l.push,
             claims: l.claims,
@@ -109,15 +119,15 @@ impl<'a> SinkRef<'a> {
     }
 
     pub fn ordered(&self) -> bool {
-        unsafe { (self.calls.ordered)(self.ptr) }
+        (self.calls.ordered)(self.ptr)
     }
 
     pub fn drain_ready(&mut self, los: &[u64]) -> Result<Flow> {
-        unsafe { (self.calls.drain)(self.ptr, los) }
+        (self.calls.drain)(self.ptr, los)
     }
 
     pub fn buffered(&self) -> u64 {
-        unsafe { (self.calls.buffered)(self.ptr) }
+        (self.calls.buffered)(self.ptr)
     }
 }
 
@@ -129,9 +139,10 @@ pub struct LegRef<'a> {
     _p: PhantomData<&'a ()>,
 }
 
+/// Monomorphised leg-claim targets; private like `SinkCalls` and only built for `LegRef::of`'s `L`.
 pub struct LegClaims {
-    begin: unsafe fn(*const u8, gravity_abi::MorselRange),
-    end: unsafe fn(*const u8, bool),
+    begin: fn(*const u8, gravity_abi::MorselRange),
+    end: fn(*const u8, bool),
 }
 
 struct ClaimCalls<L>(PhantomData<L>);
@@ -142,12 +153,14 @@ impl<L: SinkLeg> ClaimCalls<L> {
         end: Self::end,
     };
 
-    unsafe fn begin(p: *const u8, c: gravity_abi::MorselRange) {
-        (*(p as *const L)).claim_begin(c)
+    fn begin(p: *const u8, c: gravity_abi::MorselRange) {
+        // SAFETY: `p` is the live `L` this table was built for (`LegRef::of` invariant).
+        unsafe { &*(p as *const L) }.claim_begin(c)
     }
 
-    unsafe fn end(p: *const u8, ok: bool) {
-        (*(p as *const L)).claim_end(ok)
+    fn end(p: *const u8, ok: bool) {
+        // SAFETY: as `begin`.
+        unsafe { &*(p as *const L) }.claim_end(ok)
     }
 }
 
@@ -162,11 +175,11 @@ impl<'a> LegRef<'a> {
     }
 
     pub fn claim_begin(&self, claim: gravity_abi::MorselRange) {
-        unsafe { (self.claims.begin)(self.ptr, claim) }
+        (self.claims.begin)(self.ptr, claim)
     }
 
     pub fn claim_end(&self, ok: bool) {
-        unsafe { (self.claims.end)(self.ptr, ok) }
+        (self.claims.end)(self.ptr, ok)
     }
 
     pub fn target(&self) -> (PushFn, *mut u8) {

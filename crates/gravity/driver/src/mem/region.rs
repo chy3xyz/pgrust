@@ -453,13 +453,9 @@ impl ParkParts {
             pool,
             kept,
         } = self;
-        // SAFETY: `[ptr + len, ptr + len + gone)` is inside this allocation of `reserve` bytes; its contents are dead (the
-        // region parks with its share only) and nothing else holds the region until its insertion
-        let at = unsafe { buf.ptr.as_ptr().add(buf.len) };
+        let at = buf.ptr.as_ptr().wrapping_add(buf.len);
         dontneed(at, gone);
-        // SAFETY: `[ptr + keep, ptr + keep + tail)` is inside this region's mapping (`tail` != 0 only for one); its contents
-        // are dead (given back above), and nothing reads or writes them until a commit opens them again
-        if tail != 0 && !unsafe { protect_none(buf.ptr.as_ptr().add(keep), tail) } {
+        if tail != 0 && !buf.protect_none_range(keep, tail) {
             PARK_PROTECT_REFUSED.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
         }
         crate::mem::giveback::probe(at as usize, gone);
@@ -541,14 +537,18 @@ impl RegionBuf {
 /// C1-c's witness: a floor reservation of `reserve` bytes holding `share`, `more` bytes committed past it in place and
 /// written, as a breaker's region is before its put.
 #[doc(hidden)]
-pub fn park_witness_region(share: usize, reserve: usize, more: usize) -> RegionBuf {
-    let mut r = reserved_region(share, reserve, None, None, true).expect("a reservation");
-    let held = road_held_now(more, None, None, false).expect("an unadmitted draw holds pool bytes");
-    assert!(r.commit(more, held), "a commit within the reservation");
+pub fn park_witness_region(share: usize, reserve: usize, more: usize) -> Result<RegionBuf> {
+    let mut r = reserved_region(share, reserve, None, None, true)?;
+    let Some(held) = road_held_now(more, None, None, false) else {
+        return Err(Error::host("gravity: witness draw did not hold pool bytes"));
+    };
+    if !r.commit(more, held) {
+        return Err(Error::host("gravity: witness commit past the reservation"));
+    }
     let (p, n) = (r.as_mut_ptr(), r.len() + more);
     // SAFETY: the share and the committed bytes are writable
     unsafe { core::ptr::write_bytes(p, 0x5c, n) };
-    r
+    Ok(r)
 }
 
 /// C1-c's witness: a take of the parked reservation of that shape (`RegionDepot::take_reserved`).
@@ -1035,7 +1035,7 @@ impl RegionBuf {
             self.pool_dead_off(self.len, c);
         } else {
             // SAFETY: `committed` bytes past `len`, inside this allocation of `reserve` bytes; the caller proved them dead
-            dontneed(unsafe { self.ptr.as_ptr().add(self.len) }, c);
+            dontneed(self.ptr.as_ptr().wrapping_add(self.len), c);
         }
         self.committed = 0;
         self.extra.clear();
@@ -1073,7 +1073,7 @@ impl RegionBuf {
                 self.pool_dead_off(keep, self.len - keep);
             } else {
                 // SAFETY: `[ptr + keep, ptr + len)` is inside this allocation; the caller proved its contents dead
-                dontneed(unsafe { self.ptr.as_ptr().add(keep) }, self.len - keep);
+                dontneed(self.ptr.as_ptr().wrapping_add(keep), self.len - keep);
             }
             given += self.len - keep;
             self.len = keep;
@@ -1104,7 +1104,7 @@ impl RegionBuf {
                 self.pool_dead_off(self.len, self.committed);
             } else {
                 // SAFETY: `committed` bytes past `len`, inside this allocation of `reserve` bytes; their contents are dead.
-                dontneed(unsafe { self.ptr.as_ptr().add(self.len) }, self.committed);
+                dontneed(self.ptr.as_ptr().wrapping_add(self.len), self.committed);
             }
             self.committed = 0;
             // D3872: its pages left: the next residency pass reads it again
@@ -1122,9 +1122,7 @@ impl RegionBuf {
             self.rw = keep;
             self.listed();
         }
-        // SAFETY: `[ptr + keep, ptr + rw)` is inside this region's mapping (`map_reserved`: rw != 0 only for one); its
-        // contents are dead (given back above), and nothing reads or writes them until a commit opens them again
-        if self.rw > keep && unsafe { protect_none(self.ptr.as_ptr().add(keep), self.rw - keep) } {
+        if self.rw > keep && self.protect_none_range(keep, self.rw - keep) {
             self.charge.give((self.rw - keep) as u64);
             self.rw = keep;
             self.listed();
@@ -1164,8 +1162,7 @@ impl RegionBuf {
                 self.pool_live_on(self.rw, rw - self.rw);
                 true
             } else {
-                // SAFETY: `[ptr + self.rw, ptr + rw)` is inside this region's mapping (`map_reserved`); only its protection changes
-                unsafe { protect_rw(self.ptr.as_ptr().add(self.rw), rw - self.rw) }
+                self.protect_rw_range(self.rw, rw - self.rw)
             };
             if !opened {
                 return false;
@@ -1340,6 +1337,36 @@ impl RegionBuf {
     #[doc(hidden)]
     pub fn residency_acct(&self) -> Option<memledger::Acct> {
         memledger::resident::acct_of(self.res)
+    }
+}
+
+impl RegionBuf {
+    /// Debug/SCRIBBLE poison of the region's first `len` bytes: only called when `region_debug()`
+    /// selected poison and `len <= la.len()` is the laid extent this `RegionBuf` owns.
+    fn poison_debug(&mut self, len: usize) {
+        if region_debug() & POISON == 0 {
+            return;
+        }
+        let len = len.min(self.len);
+        if len == 0 {
+            return;
+        }
+        // SAFETY: `self` owns `len` writable bytes starting at `self.ptr`.
+        unsafe { core::ptr::write_bytes(self.ptr.as_ptr(), 0xA5, len) };
+    }
+
+    /// Make `[start, start + len)` of this mapped region inaccessible again (`protect_none`).
+    fn protect_none_range(&self, start: usize, len: usize) -> bool {
+        debug_assert!(start.saturating_add(len) <= mapped_len(self.reserve));
+        // SAFETY: the caller only passes ranges inside this live mapping (`self.reserve`).
+        unsafe { protect_none(self.ptr.as_ptr().wrapping_add(start), len) }
+    }
+
+    /// Make `[start, start + len)` of this mapped region readable and writable (`protect_rw`).
+    fn protect_rw_range(&self, start: usize, len: usize) -> bool {
+        debug_assert!(start.saturating_add(len) <= mapped_len(self.reserve));
+        // SAFETY: the caller only passes ranges inside this live mapping (`self.reserve`).
+        unsafe { protect_rw(self.ptr.as_ptr().wrapping_add(start), len) }
     }
 }
 
@@ -1644,10 +1671,7 @@ fn reserved_with(
     buf.held = held;
     buf.floor = floor && buf.is_reserved();
     buf.laid = false;
-    if region_debug() & POISON != 0 {
-        // SAFETY: `buf` holds `len` u8 (the share; the reservation's rest is laid by the fold before it is read)
-        unsafe { core::ptr::write_bytes(buf.as_mut_ptr(), 0xA5, len) };
-    }
+    buf.poison_debug(len);
     if buf.is_floor() {
         fires::fire_shared("breaker.floor_reserve"); // shapecheck: a breaker binds in a reservation of its PostgreSQL floor, its modeled share charged (D2894)
     } else if buf.is_reserved() {
@@ -2236,10 +2260,7 @@ fn held_region(bytes: usize, held: crate::mem::grant::Held, zeroed: bool) -> Opt
     let mut buf = RegionBuf::alloc(bytes, zeroed)?; // alloc: Exec
     buf.held = held;
     if !zeroed {
-        if region_debug() & POISON != 0 {
-            // SAFETY: `buf` holds `bytes` u8; as `uninit_region`'s poison.
-            unsafe { core::ptr::write_bytes(buf.as_mut_ptr(), 0xA5, bytes) };
-        }
+        buf.poison_debug(bytes);
         if !buf.pool {
             advise_huge(buf.as_mut_ptr(), bytes);
         }
@@ -2296,10 +2317,7 @@ fn region_held_by(
         RegionBuf::alloc(bytes, false).ok_or_else(oom)?
     };
     v.held = hold(pool).ok_or_else(oom)?;
-    if region_debug() & POISON != 0 {
-        // SAFETY: `v` holds `bytes` u8; a table that reads a byte it never wrote now sees 0xA5, not the mapping's zero.
-        unsafe { core::ptr::write_bytes(v.as_mut_ptr(), 0xA5, bytes) };
-    }
+    v.poison_debug(bytes);
     if !v.pool {
         advise_huge(v.as_mut_ptr(), bytes);
     }

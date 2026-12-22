@@ -141,7 +141,10 @@ unsafe fn write_in(ctx: *mut Ctx, op: u32, site: u64) -> i64 {
         }
     }
     if o == Outcome::Done && !n.counts_pushed && main {
-        n.binding().add_rows(1);
+        let Some(b) = n.binding() else {
+            return fail(n, Error::host("gravity: write host on an unbound node"));
+        };
+        b.add_rows(1);
     }
     if o == Outcome::Recheck && main {
         n.recheck_pos = rpos;
@@ -230,16 +233,14 @@ unsafe fn lock_in(ctx: *mut Ctx, arg: u64) -> i64 {
 }
 
 gravity_abi::host! {
-    /// A worker's program has no write or lock.
-    /// # Safety — `ctx` is a bound ctx.
-    pub unsafe fn trap_write(ctx: *mut Ctx, _op: u32, _site: u64) -> i64 {
-        fail(inner_of(ctx), Error::Unsupported(gravity_abi::status::UNSUPPORTED_ON_WORKER))
+    /// A worker's program has no write or lock. The host ABI passes a bound ctx.
+    pub fn trap_write(ctx: *mut Ctx, _op: u32, _site: u64) -> i64 {
+        crate::hostimpl::unsupported_on_worker(ctx)
     }
 }
 
 gravity_abi::host! {
-    /// # Safety — `ctx` is a bound ctx.
-    pub unsafe fn trap_lock(ctx: *mut Ctx, _site: u64) -> i64 {
-        fail(inner_of(ctx), Error::Unsupported(gravity_abi::status::UNSUPPORTED_ON_WORKER))
+    pub fn trap_lock(ctx: *mut Ctx, _site: u64) -> i64 {
+        crate::hostimpl::unsupported_on_worker(ctx)
     }
 }

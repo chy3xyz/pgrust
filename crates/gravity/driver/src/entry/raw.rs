@@ -162,10 +162,10 @@ pub(super) fn slot_bytes<'a>(src: *const u8, len: usize) -> &'a [u8] {
 }
 
 /// C10 2b (D3582): the produced slot's region apart from the node's borrow, for a batched slot's header laid beside its
-/// spill table (`Entry::own_batched_of`).
-pub(super) fn slot_bytes_mut<'a>(r: &mut [u8]) -> &'a mut [u8] {
-    // SAFETY: the slot's region, idle past its producer on the leader thread; the node outlives the lay that writes it.
-    unsafe { core::slice::from_raw_parts_mut(r.as_mut_ptr(), r.len()) }
+/// spill table (`Entry::own_batched_of`). The returned lifetime is the caller's region borrow; the
+/// slot is idle past its producer on the leader thread.
+pub(super) fn slot_bytes_mut(r: &mut [u8]) -> &mut [u8] {
+    r
 }
 
 /// Site `i` of the leader's ctx.

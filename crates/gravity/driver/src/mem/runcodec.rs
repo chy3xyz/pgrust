@@ -490,7 +490,12 @@ const fn var_alloc(size: u32) -> u32 {
 
 #[inline(always)]
 fn rd32(b: &[u8], at: usize) -> u32 {
-    u32::from_le_bytes(b[at..at + 4].try_into().expect("4 bytes"))
+    let Some(bytes) = b.get(at..at + 4) else {
+        // Callers pass 4-byte fields validated inside the record/head; a short slice reads zero
+        // instead of panicking on a malformed record (the length checks reject it upstream).
+        return 0;
+    };
+    u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])
 }
 
 #[inline(always)]
@@ -500,7 +505,13 @@ fn wr32(b: &mut [u8], at: usize, v: u32) {
 
 #[inline(always)]
 fn word_at(w: &[u8]) -> u64 {
-    u64::from_le_bytes(w[..8].try_into().expect("8 bytes"))
+    let Some(bytes) = w.get(..8) else {
+        // Callers pass 8-byte head words (as_chunks); a short buffer reads zero, never panics.
+        return 0;
+    };
+    u64::from_le_bytes([
+        bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+    ])
 }
 
 /// A word's bytes without its zero high bytes.
@@ -1280,6 +1291,18 @@ pub fn reader(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn short_slices_read_zero_without_panicking() {
+        assert_eq!(rd32(&[1, 2, 3], 0), 0);
+        assert_eq!(rd32(&[1, 2, 3, 4], 0), u32::from_le_bytes([1, 2, 3, 4]));
+        assert_eq!(rd32(&[1, 2, 3, 4], 1), 0);
+        assert_eq!(word_at(&[0u8; 7]), 0);
+        assert_eq!(
+            word_at(&[1, 0, 0, 0, 0, 0, 0, 0]),
+            u64::from_le_bytes([1, 0, 0, 0, 0, 0, 0, 0])
+        );
+    }
 
     /// A test's `RowEncoder::push` onto a plain `Vec` (the coders take a `ChargedVecMut`; this one charged to no one).
     fn push_into(e: &mut RowEncoder, bytes: &[u8], out: &mut Vec<u8>) -> Result<()> {

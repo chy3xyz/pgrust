@@ -267,7 +267,9 @@ impl Park {
         let idx = match free {
             Some(i) => i,
             None => {
-                let victim = self.lru_victim();
+                let Some(victim) = self.lru_victim() else {
+                    return false;
+                };
                 self.remove(victim);
                 self.evictions += 1;
                 victim
@@ -299,10 +301,12 @@ impl Park {
         self.live += 1;
         self.hint = idx;
         while self.live > 1 && self.total > self.cap_bytes {
-            let victim = (0..self.slots.len())
+            let Some(victim) = (0..self.slots.len())
                 .filter(|&i| i != idx && self.slots[i].is_some())
                 .max_by_key(|&i| self.slots[i].as_ref().map_or(0, |e| e.bytes))
-                .expect("an older entry");
+            else {
+                break;
+            };
             self.remove(victim);
             self.evictions += 1;
         }
@@ -757,7 +761,9 @@ impl RegionDepot {
         let mut doomed = Vec::new(); // alloc: Cold
         while self.bytes.load(Ordering::Relaxed) > keep {
             let Some(k) = classes.oldest() else { break };
-            let (_, victim) = classes.q[k].pop_front().expect("a front");
+            let Some((_, victim)) = classes.q[k].pop_front() else {
+                break;
+            };
             self.bytes.fetch_sub(victim.len(), Ordering::Relaxed);
             freed += victim.len();
             self.evictions.fetch_add(1, Ordering::Relaxed);
@@ -802,7 +808,9 @@ impl RegionDepot {
                     break;
                 }
                 let Some(k) = classes.oldest() else { break };
-                let (_, v) = classes.q[k].pop_front().expect("a front");
+                let Some((_, v)) = classes.q[k].pop_front() else {
+                    break;
+                };
                 self.bytes.fetch_sub(v.len(), Ordering::Relaxed);
                 self.evictions.fetch_add(1, Ordering::Relaxed);
                 v
@@ -949,7 +957,9 @@ impl RegionDepot {
             let mut lru = 0u64;
             while over() {
                 let Some(k) = classes.oldest() else { break };
-                let (_, victim) = classes.q[k].pop_front().expect("a front");
+                let Some((_, victim)) = classes.q[k].pop_front() else {
+                    break;
+                };
                 self.bytes.fetch_sub(victim.len(), Ordering::Relaxed);
                 drop(victim);
                 lru += 1;

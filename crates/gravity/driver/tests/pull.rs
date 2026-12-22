@@ -477,3 +477,17 @@ fn a_run_over_region_keep_leaves_no_region_behind() {
         );
     }
 }
+
+#[test]
+fn closed_adapter_fetch_and_rewind_report_typed_errors() {
+    let mut entry = Entry::new(4);
+    let mut adapter = PullAdapter::new(2, 4);
+    let err = adapter
+        .fetch(&mut entry, 1, &mut |_, _| Ok(()))
+        .expect_err("a closed adapter has no execution to fetch from");
+    assert!(matches!(err, gravity_driver::Error::Host(_)), "{err:?}");
+    let err = adapter
+        .rewind(&mut entry)
+        .expect_err("a closed adapter has no execution to rewind");
+    assert!(matches!(err, gravity_driver::Error::Host(_)), "{err:?}");
+}

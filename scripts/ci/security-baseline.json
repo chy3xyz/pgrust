@@ -6274,10 +6274,10 @@
     },
     "crates/gravity/driver": {
       "files": 66,
-      "panic": 6,
+      "panic": 5,
       "unimplemented_todo": 0,
-      "unsafe_count": 453,
-      "unwrap_expect": 45
+      "unsafe_count": 415,
+      "unwrap_expect": 2
     },
     "crates/gravity/exec": {
       "files": 176,
@@ -6615,9 +6615,9 @@
   "totals": {
     "crates": 943,
     "files": 4443,
-    "panic": 1133,
+    "panic": 1132,
     "unimplemented_todo": 0,
-    "unsafe_count": 15743,
-    "unwrap_expect": 14421
+    "unsafe_count": 15705,
+    "unwrap_expect": 14378
   }
 }

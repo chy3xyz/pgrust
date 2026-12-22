@@ -589,15 +589,16 @@ missing) all passed. Baseline diff touches only `crates/gravity/fn`
 ## Current baseline snapshot (2026-12-22)
 
 Generated with `python3 scripts/ci/security_ratchet.py --update` on the
-merged baseline after W102/W103/W105 (adds W103 `pg_controldata` CLI crate
-with 1 audited unsafe + W105 `execexpr` phase-2 safe boundary helpers).
-Scanned: **4,443 files in 943 crate directories**.
+merged baseline after W101-W105 (adds W103 `pg_controldata` CLI crate with
+1 audited unsafe, W104 `gravity/driver` safe abstractions/unwrap burndown,
+W105 `execexpr` phase-2 safe boundary helpers). Scanned:
+**4,443 files in 943 crate directories**.
 
 | Metric | Count |
 |---|---:|
-| `unsafe_count` | 15,743 |
-| `unwrap_expect` | 14,421 |
-| `panic` | 1,133 |
+| `unsafe_count` | 15,705 |
+| `unwrap_expect` | 14,378 |
+| `panic` | 1,132 |
 | `unimplemented_todo` | 0 |
 
 Top offenders by crate (current snapshot):
@@ -608,7 +609,7 @@ Top offenders by crate (current snapshot):
 | --- | ---: |
 | `crates/backend/snowball/dict_snowball` | 1244 |
 | `crates/gravity/kernels` | 760 |
-| `crates/gravity/driver` | 453 |
+| `crates/gravity/driver` | 415 |
 | `crates/_support/types/nodes` | 425 |
 | `crates/gravity/abi` | 344 |
 | `crates/_support/mcx` | 333 |
@@ -836,3 +837,52 @@ harness run). Validation (offline, locked, crate-local): `cargo test --locked
 `--check` / `--self-test` (26 checks) passed. Baseline diff touches only
 `crates/backend/executor/execexpr` (`unsafe_count` 373 -> 87) and totals
 (`16028 -> 15742`).
+
+## W104 gravity/driver safety burndown (2026-12-23)
+
+Focused audit on branch `swarm/w104-driver-safety` inside
+`crates/gravity/driver/**` only (doc and baseline changes scoped to this
+section). Full category audit, safe helpers, SAFETY arguments, pre-existing
+test notes, and validation are in
+[`docs/production/unsafe-audit-pilot.md`](../production/unsafe-audit-pilot.md#w104-gravitydriver-safety-burndown-2026-12-23).
+
+| Crate | Metric | Before | After | Delta |
+| --- | --- | ---: | ---: | ---: |
+| `crates/gravity/driver` | `unsafe_count` | 453 | 415 | -38 |
+| `crates/gravity/driver` | `unwrap_expect` | 45 | 2 | -43 |
+| `crates/gravity/driver` | `panic` | 6 | 5 | -1 |
+| **Totals** | `unsafe_count` | 16028 | 15990 | -38 |
+| **Totals** | `unwrap_expect` | 14421 | 14378 | -43 |
+| **Totals** | `panic` | 1133 | 1132 | -1 |
+| **Totals** | `unimplemented_todo` | 0 | 0 | 0 |
+
+The change adds the audited `StmtRef` reservation pointer newtype (unsafe
+constructor, safe field-borrow accessor) and removes repeated raw statement
+derefs across `hostimpl/arena`, `node/raw`, `mem/grow`; makes the
+`SinkCalls`/`LegClaims` monomorphised trampolines safe private function
+pointers with one documented unsafe conversion each; centralizes worker trap
+hosts behind one `unsupported_on_worker` boundary; adds bounded
+`RegionBuf` poison/protection helpers and safe `wrapping_add` offsets; stores
+fence copies as bytes (`Vec<u8>`) with no byte-view cast; drops the raw
+`Open.program` pointer in favour of the exec's program reference; and
+converts closed pull adapter, missing spill/section/park/RowMark/shift,
+malformed short-slice and witness-helper paths to typed errors or checked
+fallbacks (keeping the 5 deliberate mode-gated abort/check panics and 2
+`pull::with_open` generic-adapter expects). Tests added:
+`short_slices_read_zero_without_panicking`,
+`closed_adapter_fetch_and_rewind_report_typed_errors`, and
+`stmt_ref_round_trips_a_reservation_or_none`; witness test call sites were
+updated for the fallible helper API.
+
+Validation (offline, locked, crate-local): `cargo check --locked --offline
+-p gravity_driver --all-targets` passed; `cargo test --locked --offline
+-p gravity_driver --lib` passed 140/140 (1 pre-existing platform test
+skipped; full-package macOS/pre-existing failures reproduced unchanged on
+clean HEAD, with targeted filtered suite modules passing); `cargo clippy
+--locked --offline -p gravity_driver --lib --no-deps -- -D warnings` clean;
+`cargo fmt -p gravity_driver -- --check`, `cargo metadata --locked
+--no-deps`, `git diff --check`, and `security_ratchet.py --check/--update/
+--check/--self-test` (26 checks) passed. Baseline diff touches only
+`crates/gravity/driver` (`unsafe_count` 453 -> 415, `unwrap_expect` 45 -> 2,
+`panic` 6 -> 5) and totals (`16028 -> 15990`, `14421 -> 14378`, `1133 ->
+1132`).

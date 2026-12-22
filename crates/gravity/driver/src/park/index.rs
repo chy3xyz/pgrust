@@ -196,39 +196,35 @@ impl Park {
         got
     }
 
-    /// The entry put least recently (every slot is full): the count cap's victim.
-    pub(super) fn lru_victim(&self) -> usize {
+    /// The entry put least recently (every slot is full): the count cap's victim; `None` for an empty park.
+    pub(super) fn lru_victim(&self) -> Option<usize> {
         let walked = || {
             (0..self.slots.len())
+                .filter(|&i| self.slots[i].is_some())
                 .min_by_key(|&i| self.slots[i].as_ref().map_or(0, |e| e.stamp))
-                .expect("non-empty park")
         };
         if !self.ix.on {
             return walked();
         }
-        let got = self.ix.oldest as usize;
+        let got = Some(self.ix.oldest as usize);
         if index_check() {
             let want = walked();
             if got != want {
                 index_mismatch(format_args!(
-                    "evict: index victim slot {got}, walk victim slot {want}"
+                    "evict: index victim slot {got:?}, walk victim slot {want:?}"
                 ));
                 return want;
             }
         }
-        got
+        got.filter(|&i| self.at(i as u32).is_some())
     }
 
-    fn at(&self, i: u32) -> &Entry {
-        self.slots[i as usize]
-            .as_ref()
-            .expect("an indexed slot holds its entry")
+    fn at(&self, i: u32) -> Option<&Entry> {
+        self.slots.get(i as usize).and_then(Option::as_ref)
     }
 
-    fn at_mut(&mut self, i: u32) -> &mut Entry {
-        self.slots[i as usize]
-            .as_mut()
-            .expect("an indexed slot holds its entry")
+    fn at_mut(&mut self, i: u32) -> Option<&mut Entry> {
+        self.slots.get_mut(i as usize).and_then(Option::as_mut)
     }
 
     /// The switch read: an index built when it turns on (from the slots) and the park has grown `PARK_INDEX_FROM` slots,
@@ -313,8 +309,10 @@ impl Park {
                 return None;
             }
             if x.tag == tag
-                && self.slots[x.slot as usize]
-                    .as_ref()
+                && self
+                    .slots
+                    .get(x.slot as usize)
+                    .and_then(Option::as_ref)
                     .is_some_and(|e| e.key == key)
             {
                 return Some(b);
@@ -325,7 +323,10 @@ impl Park {
 
     /// Slot `i`'s new entry (the newest of all) into the index: the LRU's newest end, its key's chain head, its bit.
     pub(super) fn ix_link(&mut self, i: usize) {
-        let (key, slot) = (self.at(i as u32).key, i as u32);
+        let Some(e) = self.at(i as u32) else {
+            return;
+        };
+        let (key, slot) = (e.key, i as u32);
         let w = i / 64;
         if w >= self.ix.used.len() && self.ix.used.resize(w + 1, 0).is_err() {
             return self.ix_refuse();
@@ -333,20 +334,30 @@ impl Park {
         self.ix.used.as_mut_slice()[w] |= 1 << (i % 64);
         let newest = self.ix.newest;
         {
-            let e = self.at_mut(slot);
+            let Some(e) = self.at_mut(slot) else {
+                return;
+            };
             (e.older, e.newer, e.kolder, e.knewer) = (newest, NIL, NIL, NIL);
         }
         match newest {
             NIL => self.ix.oldest = slot,
-            n => self.at_mut(n).newer = slot,
+            n => {
+                if let Some(e) = self.at_mut(n) {
+                    e.newer = slot;
+                }
+            }
         }
         self.ix.newest = slot;
         let h = key_hash(key);
         match self.ix_find(key, h) {
             Some(b) => {
                 let head = self.ix.table.as_slice()[b].slot;
-                self.at_mut(slot).kolder = head;
-                self.at_mut(head).knewer = slot;
+                if let Some(e) = self.at_mut(slot) {
+                    e.kolder = head;
+                }
+                if let Some(e) = self.at_mut(head) {
+                    e.knewer = slot;
+                }
                 self.ix.table.as_mut_slice()[b].slot = slot;
             }
             None if (self.ix.keys + 1) * 2 > self.ix.table.len() => {
@@ -393,32 +404,45 @@ impl Park {
     /// the key's bucket moves to its next older entry, or goes when it had none.
     pub(super) fn ix_unlink(&mut self, i: usize) {
         let (key, older, newer, kolder, knewer) = {
-            let e = self.at(i as u32);
+            let Some(e) = self.at(i as u32) else {
+                return;
+            };
             (e.key, e.older, e.newer, e.kolder, e.knewer)
         };
         match older {
             NIL => self.ix.oldest = newer,
-            o => self.at_mut(o).newer = newer,
+            o => {
+                if let Some(e) = self.at_mut(o) {
+                    e.newer = newer;
+                }
+            }
         }
         match newer {
             NIL => self.ix.newest = older,
-            n => self.at_mut(n).older = older,
+            n => {
+                if let Some(e) = self.at_mut(n) {
+                    e.older = older;
+                }
+            }
         }
         if knewer != NIL {
-            self.at_mut(knewer).kolder = kolder;
-        } else {
-            let b = self
-                .ix_find(key, key_hash(key))
-                .expect("an indexed key's newest entry has its bucket");
+            if let Some(e) = self.at_mut(knewer) {
+                e.kolder = kolder;
+            }
+        } else if let Some(b) = self.ix_find(key, key_hash(key)) {
             match kolder {
                 NIL => self.ix_remove_bucket(b),
                 k => self.ix.table.as_mut_slice()[b].slot = k,
             }
         }
         if kolder != NIL {
-            self.at_mut(kolder).knewer = knewer;
+            if let Some(e) = self.at_mut(kolder) {
+                e.knewer = knewer;
+            }
         }
-        self.ix.used.as_mut_slice()[i / 64] &= !(1 << (i % 64));
+        if let Some(bits) = self.ix.used.as_mut_slice().get_mut(i / 64) {
+            *bits &= !(1 << (i % 64));
+        }
     }
 
     /// Bucket `hole` emptied, the probe runs after it shifted back over it (no tombstones).
@@ -432,7 +456,10 @@ impl Park {
                 break;
             }
             // `x` may fill the hole unless its home bucket lies after the hole, up to `j` (cyclically)
-            let at = home(key_hash(self.at(x.slot).key), len);
+            let Some(entry) = self.at(x.slot) else {
+                break;
+            };
+            let at = home(key_hash(entry.key), len);
             if (j.wrapping_sub(at) & mask) >= (j.wrapping_sub(hole) & mask) {
                 self.ix.table.as_mut_slice()[hole] = x;
                 hole = j;

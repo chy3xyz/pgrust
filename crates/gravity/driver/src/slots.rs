@@ -965,27 +965,33 @@ impl SlotDepot {
             self.puts.fetch_add(1, Ordering::Relaxed);
             self.release_locked(&mut e, &mut doomed);
             while e.iter().filter(|p| p.key == key).count() > DEPOT_SETS_PER_KEY {
-                let victim = (0..e.len())
+                let Some(victim) = (0..e.len())
                     .filter(|&i| e[i].key == key && e[i].stamp != stamp)
                     .min_by_key(|&i| e[i].stamp)
-                    .expect("an older set of the key");
+                else {
+                    break;
+                };
                 Parked::evict_at(&mut e, victim, &mut evicted);
                 self.evictions.fetch_add(1, Ordering::Relaxed);
             }
             while e.len() > DEPOT_SETS {
-                let victim = (0..e.len())
+                let Some(victim) = (0..e.len())
                     .filter(|&i| e[i].stamp != stamp)
                     .min_by_key(|&i| e[i].stamp)
-                    .expect("an older set");
+                else {
+                    break;
+                };
                 Parked::evict_at(&mut e, victim, &mut evicted);
                 self.evictions.fetch_add(1, Ordering::Relaxed);
             }
             let cap = depot_bytes();
             while e.len() > 1 && e.iter().map(|p| p.bytes).sum::<usize>() > cap {
-                let victim = (0..e.len())
+                let Some(victim) = (0..e.len())
                     .filter(|&i| e[i].stamp != stamp)
                     .max_by_key(|&i| e[i].bytes)
-                    .expect("an older entry");
+                else {
+                    break;
+                };
                 Parked::evict_at(&mut e, victim, &mut evicted);
                 self.evictions.fetch_add(1, Ordering::Relaxed);
             }
@@ -1049,7 +1055,9 @@ impl SlotDepot {
         {
             let mut e = self.entries.lock().unwrap_or_else(|p| p.into_inner());
             while freed < bytes && !e.is_empty() {
-                let oldest = (0..e.len()).min_by_key(|&i| e[i].stamp).expect("non-empty");
+                let Some(oldest) = (0..e.len()).min_by_key(|&i| e[i].stamp) else {
+                    break;
+                };
                 let p = e.swap_remove(oldest);
                 freed += p.bytes;
                 victims.push(p); // alloc: Cold
@@ -1074,7 +1082,9 @@ impl SlotDepot {
                 return 0;
             };
             while freed < bytes && e.len() > mempolicy::keep::NEWEST_KEPT {
-                let oldest = (0..e.len()).min_by_key(|&i| e[i].stamp).expect("non-empty");
+                let Some(oldest) = (0..e.len()).min_by_key(|&i| e[i].stamp) else {
+                    break;
+                };
                 let p = e.swap_remove(oldest);
                 freed += p.bytes;
                 victims.push(p); // alloc: Cold

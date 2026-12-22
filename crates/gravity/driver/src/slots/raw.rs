@@ -86,7 +86,7 @@ pub(crate) unsafe fn grow_partial_in_place(
         new,
         tail,
         Some(&mut n.w),
-        n.stmt.as_ref(),
+        n.stmt.get(),
         worker,
         spills,
     )? {
@@ -133,7 +133,7 @@ pub(crate) unsafe fn grow_partial(
     let new = crate::mem::grow::grown_len(len, need, head, tail).ok_or_else(|| {
         crate::mem::grow::max_region(head.saturating_add(tail).saturating_add(need))
     })?;
-    let stmt = n.stmt.as_ref();
+    let stmt = n.stmt.get();
     let (mut buf, base) = crate::mem::grow::reopen(
         old,
         len as usize,
@@ -166,7 +166,7 @@ pub(crate) unsafe fn grow_partial_to(
             "gravity: region_grow on a worker with no partial region",
         ));
     }
-    let stmt = n.stmt.as_ref();
+    let stmt = n.stmt.get();
     let Some((mut buf, base)) = crate::mem::grow::reopen_road(
         old,
         len as usize,

@@ -12,6 +12,40 @@ use crate::mem::spill::region_live;
 
 use super::*;
 
+/// A raw pointer to the statement's `Reservation` with its lifetime erased.
+///
+/// `Inner` stores this pointer while an `Exec` holds the `Node`; `Entry::start` sets it from the
+/// `Exec`'s `Rc<Reservation>` and `Entry::release` clears it before the reservation can drop.
+/// Construction is `unsafe` (only the `Entry` lifetime protocol may call it); the accessor is
+/// safe because that protocol keeps the reservation alive for every read through a stored `StmtRef`.
+#[derive(Clone, Copy)]
+pub(crate) struct StmtRef(Option<NonNull<crate::mem::grant::Reservation>>);
+
+impl StmtRef {
+    pub(crate) const NONE: StmtRef = StmtRef(None);
+
+    /// # Safety
+    /// `r`, when `Some`, must outlive every use of the returned `StmtRef` (the containing `Node`'s
+    /// bound lifetime, cleared before the reservation is released).
+    pub(crate) unsafe fn from_ref(r: Option<&crate::mem::grant::Reservation>) -> StmtRef {
+        StmtRef(r.map(NonNull::from))
+    }
+
+    pub(crate) fn get(&self) -> Option<&crate::mem::grant::Reservation> {
+        // SAFETY: the constructor contract (`from_ref`) binds this pointer to the statement
+        // reservation that outlives the `Inner` holding it (`Entry::start` sets, `release` clears).
+        self.0.map(|p| unsafe { p.as_ref() })
+    }
+}
+
+impl Node {
+    /// # Safety
+    /// The statement reservation `stmt` refers to must outlive the node's bound execution (see `StmtRef`).
+    pub(crate) unsafe fn set_stmt(&mut self, stmt: Option<&crate::mem::grant::Reservation>) {
+        self.inner.stmt = StmtRef::from_ref(stmt);
+    }
+}
+
 impl Drop for AttachBack {
     fn drop(&mut self) {
         // SAFETY: the node `Node::attach_raw` was given, alive while this guard lives (its contract)
@@ -47,7 +81,7 @@ impl Node {
         let inner = &mut *self.inner;
         let r = &mut self.slots[k];
         // SAFETY: the statement's reservation the Exec keeps alive while it holds this Node (`Inner::stmt`)
-        let stmt = unsafe { inner.stmt.as_ref() };
+        let stmt = inner.stmt.get();
         // SAFETY: the leader's own slot region, on the leader's thread, no producer writing it (the section's jobs ended)
         // one exact draw of the owners' counted need (`grow::commit_exact`), never the past-G grow road
         if new > len
@@ -405,9 +439,7 @@ unsafe fn lent<R>(ctx: *mut gravity_abi::Ctx, call: impl FnOnce() -> R) -> (R, b
 impl Inner {
     /// The statement this `Inner` draws for (the leader's while an `Exec` holds it).
     pub(crate) fn stmt(&self) -> Option<&crate::mem::grant::Reservation> {
-        // SAFETY: set from the `Exec`'s `Rc<Reservation>` at `Entry::start` and cleared before the Exec gives the Node up
-        // (`Entry::release`); the Exec keeps the reservation alive meanwhile.
-        unsafe { self.stmt.as_ref() }
+        self.stmt.get()
     }
 
     /// The binding's push target into the program block (abi-v2 §2.3), the binding kept for settle.
@@ -556,11 +588,14 @@ impl Inner {
                 if kind == gravity_abi::status::UNSUPPORTED_SCRATCH
                     && stored.is_none()
                     && pin_debt.is_some()
-                    && n.stmt.as_ref().is_some_and(|s| s.refused() != 0) =>
+                    && n.stmt.get().is_some_and(|s| s.refused() != 0) =>
             {
-                let (s, pool) = (&*n.stmt, &crate::mem::grant::POOL);
+                let (bytes, pool) = (
+                    n.stmt.get().map_or(0, |s| s.refused()),
+                    &crate::mem::grant::POOL,
+                );
                 Err(Error::OutOfMemory {
-                    bytes: s.refused(),
+                    bytes,
                     held: pool.held(),
                     capacity: pool.capacity(),
                     why: pin_debt,
@@ -640,7 +675,10 @@ impl Inner {
                     // SAFETY: the node's own ctx, a site slot per descriptor
                     p[i] = unsafe { (*site_ptr(self.ctx, i)).pos };
                 } else if matches!(self.descs[i].kind, gravity_program::SiteKind::RowOf { .. }) {
-                    let m = marks.next().expect("a RowMark per RowOf site");
+                    let Some(m) = marks.next() else {
+                        debug_assert!(false, "a RowMark per RowOf site");
+                        continue;
+                    };
                     if m.of_positioned && m.taken.is_valid() {
                         p[m.of as usize] = m.taken;
                     }
@@ -669,7 +707,10 @@ impl Inner {
                 // SAFETY: the node's own ctx, a site slot per descriptor
                 self.positions_eager[i] = unsafe { (*site_ptr(self.ctx, i)).pos };
             } else if let gravity_program::SiteKind::RowOf { of } = self.descs[i].kind {
-                let m = marks.next().expect("a RowMark per RowOf site");
+                let Some(m) = marks.next() else {
+                    debug_assert!(false, "a RowMark per RowOf site");
+                    continue;
+                };
                 if m.taken.is_valid() {
                     self.positions_eager[of as usize] = m.taken;
                 }
@@ -677,11 +718,10 @@ impl Inner {
         }
     }
 
-    pub(crate) fn binding(&mut self) -> &mut (dyn Attached + 'static) {
-        match self.attached {
-            Some(mut p) => unsafe { p.as_mut() },
-            None => panic!("host call on an unbound node"),
-        }
+    pub(crate) fn binding(&mut self) -> Option<&mut (dyn Attached + 'static)> {
+        // SAFETY: `attached` is set only from a live binding `Inner::attach`/`attach_raw` recorded, and
+        // cleared by `Inner::detach` before that binding ends.
+        self.attached.map(|mut p| unsafe { p.as_mut() })
     }
 
     /// The node's partials block written (its own and the consumed slots' regions).
@@ -1025,7 +1065,7 @@ pub(super) fn set_worker_ordinal(ctx: *mut Ctx, ordinal: u16) {
 
 #[cfg(test)]
 mod sealed_run_tests {
-    use super::sealed_fixed_run;
+    use super::{sealed_fixed_run, StmtRef};
     use gravity_abi::breaker::SortRun;
 
     /// A sealed share-wide run of two 16-byte rows in a 4 KiB region, with `copy` bytes of var copies reserved.
@@ -1056,5 +1096,14 @@ mod sealed_run_tests {
             !sealed_fixed_run(run(&mut buf, 16), 4096),
             "a run holding var copies (var_bytes 0 until its kernel's put) is not"
         );
+    }
+
+    #[test]
+    fn stmt_ref_round_trips_a_reservation_or_none() {
+        assert!(StmtRef::NONE.get().is_none());
+        let r = crate::mem::grant::Reservation::unadmitted(crate::mem::grant::Grant::of(0));
+        // SAFETY: the reservation `r` outlives the local `StmtRef` and the assertion below.
+        let s = unsafe { StmtRef::from_ref(Some(&r)) };
+        assert!(core::ptr::eq(s.get().expect("a stored reservation"), &r));
     }
 }

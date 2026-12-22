@@ -53,7 +53,7 @@ impl Grew {
 #[derive(Clone, Copy)]
 pub(crate) struct Leader {
     region: *mut SlotRegion,
-    stmt: *const Reservation,
+    stmt: crate::node::StmtRef,
     counters: *const Counters,
     kind: Option<BreakerKind>,
     /// M7-SPILL: the slot's stream, for a merge that spills (`State::spill_write`, the leader's file, index 0).
@@ -238,7 +238,7 @@ unsafe fn region_grow_capped(
     match n.home {
         Home::Slot(r) => {
             let r = &mut *r;
-            let stmt = n.stmt.as_ref();
+            let stmt = n.stmt.get();
             let Some((mut buf, base)) = reopen_road(
                 r.ptr,
                 len as usize,
@@ -1156,7 +1156,7 @@ pub(crate) unsafe fn uncapped_op(
         return Ok(());
     };
     let left = if leader {
-        n.stmt.as_ref().map(|s| s.left())
+        n.stmt.get().map(|s| s.left())
     } else {
         None
     };
@@ -1201,7 +1201,7 @@ pub(crate) unsafe fn debt_pin_refused(
     road: Option<NoSpill>,
 ) -> bool {
     road.is_some()
-        && (home_debt_lever(n) || n.stmt.as_ref().is_some_and(|s| s.grant.refuse_debt))
+        && (home_debt_lever(n) || n.stmt.get().is_some_and(|s| s.grant.refuse_debt))
         && bytes > uncapped_cap(0, held.0, held.1)
 }
 
@@ -1216,7 +1216,7 @@ fn uncapped_state(s: &State<'_>, bytes: usize, debt: Option<NoSpill>) -> Result<
             (*h.region).debt,
             (*h.region).bytes as u64,
             (*h.region).ceil,
-            h.stmt.as_ref().map(|r| r.left()),
+            h.stmt.get().map(|r| r.left()),
             (*h.region).fault.get().debt,
         )
     };
@@ -1235,7 +1235,7 @@ fn uncapped_state(s: &State<'_>, bytes: usize, debt: Option<NoSpill>) -> Result<
 pub(crate) unsafe fn region_grow(n: &mut Inner, need: u64, head: u64, tail: u64) -> Result<u64> {
     match n.home {
         Home::Slot(r) => {
-            let stmt = n.stmt.as_ref();
+            let stmt = n.stmt.get();
             let base = grow_slot(
                 &mut *r,
                 need,
@@ -1340,7 +1340,7 @@ pub(crate) unsafe fn region_commit(n: &mut Inner, need: u64) -> Result<u64> {
         }
         return Ok(0);
     }
-    let stmt = n.stmt.as_ref();
+    let stmt = n.stmt.get();
     if stmt.is_some_and(|s| s.region_draw().is_err()) {
         return Ok(0);
     }
@@ -1552,12 +1552,16 @@ pub(crate) unsafe fn commit_exact(
 /// The exact draw's witness: a laid reservation of `reserve` bytes holding `start` under `stmt`, committed in one exact
 /// draw to `new` (`commit_exact`, the owner phase's `owners_in_place`); whether it committed. Refused, nothing is drawn.
 #[doc(hidden)]
-pub fn exact_commit_witness(start: usize, reserve: usize, new: u64, stmt: &Reservation) -> bool {
-    let mut buf = crate::mem::region::laid_region(start, reserve, start, None, Some(stmt))
-        .expect("a laid region");
+pub fn exact_commit_witness(
+    start: usize,
+    reserve: usize,
+    new: u64,
+    stmt: &Reservation,
+) -> Result<bool> {
+    let mut buf = crate::mem::region::laid_region(start, reserve, start, None, Some(stmt))?;
     let base = buf.as_mut_ptr();
     // SAFETY: `buf` is this thread's own reservation and `base` its base; nothing else reads it
-    unsafe { commit_exact(&mut buf, base, new, None, Some(stmt)) }
+    Ok(unsafe { commit_exact(&mut buf, base, new, None, Some(stmt)) })
 }
 
 /// `Program.spill(ctx, SPILL_REGION_PLACE, &[need, head])`: the calling owner's produced region, when it started small
@@ -1598,7 +1602,7 @@ pub(crate) unsafe fn region_grow_place(n: &mut Inner, need: u64, head: u64) -> u
         new,
         0,
         Some(&mut n.w),
-        n.stmt.as_ref(),
+        n.stmt.get(),
         worker,
         true,
     ) != Some(true)
@@ -1661,7 +1665,7 @@ pub(crate) unsafe fn region_grow_in(
             head,
             tail,
             Some(&mut n.w),
-            n.stmt.as_ref(),
+            n.stmt.get(),
             true,
             false,
             ceil,
@@ -1690,7 +1694,7 @@ pub(crate) unsafe fn region_grow_in(
     let Some(new) = grown_len(len, need, head, tail) else {
         return Ok(None);
     };
-    let g = leader && n.stmt.as_ref().is_some_and(|s| s.left() >= new);
+    let g = leader && n.stmt.get().is_some_and(|s| s.left() >= new);
     if n.w < new && !g {
         return Ok(None);
     }
@@ -1731,7 +1735,7 @@ pub(crate) unsafe fn region_grow_within(
         };
         let new = g.min((buf.reserve() as u64).max(head.saturating_add(tail).saturating_add(need)));
         let draw = new.saturating_sub((buf.len() + buf.committed()) as u64);
-        let in_g = leader && n.stmt.as_ref().is_some_and(|s| s.left() >= draw);
+        let in_g = leader && n.stmt.get().is_some_and(|s| s.left() >= draw);
         if draw > 0 && n.w < draw && !in_g {
             return Ok(None);
         }
@@ -1784,7 +1788,7 @@ impl Node {
         let kind = kind_of(self.program(), slot);
         Leader {
             region: &mut self.slots[slot as usize] as *mut SlotRegion,
-            stmt: self.stmt_ptr(),
+            stmt: self.stmt_ref(),
             counters: &self.counters as *const Counters,
             kind,
             spill: &mut *self.spill as *mut crate::mem::spill::SpillTable,
@@ -1797,7 +1801,7 @@ impl Node {
 pub(crate) fn hash_ceiling(s: &State<'_>) -> u64 {
     // SAFETY: as `exact_build`'s: the reservation belongs to the Node this State borrows, read on the leader's thread.
     s.home
-        .and_then(|h| unsafe { h.stmt.as_ref() }.map(|r| r.grant.hash_ceil))
+        .and_then(|h| h.stmt.get().map(|r| r.grant.hash_ceil))
         .unwrap_or(0)
 }
 
@@ -1834,7 +1838,7 @@ pub(crate) fn grow_state_debt(
 pub(crate) fn exact_build(s: &State<'_>) -> bool {
     // SAFETY: the reservation belongs to the Node this State borrows (it outlives the State), read on the leader's thread.
     s.home
-        .is_some_and(|h| unsafe { h.stmt.as_ref() }.is_some_and(|r| r.grant.exact_build()))
+        .is_some_and(|h| h.stmt.get().is_some_and(|r| r.grant.exact_build()))
 }
 
 /// exactsize B1a: `State::grow_exact` / `grow_in_exact`: the region grown to the counted `bytes` (`exact_len`) when the
@@ -1904,7 +1908,7 @@ pub(crate) fn room_in(s: &State<'_>) -> u64 {
         if r.ceil != 0 {
             return reserved.max(ceil_cap(r.ceil));
         }
-        match h.stmt.as_ref() {
+        match h.stmt.get() {
             Some(st) if st.admitted() => reserved.max(st.left()),
             _ => u64::MAX,
         }
@@ -1940,7 +1944,7 @@ fn grow_state_at(s: &mut State<'_>, bytes: usize, exact: bool) -> Result<()> {
             len as u64,
             0,
             &mut w,
-            h.stmt.as_ref(),
+            h.stmt.get(),
             &mut g,
             false,
             exact,
@@ -1966,7 +1970,7 @@ fn grow_state_in_at(s: &mut State<'_>, bytes: usize, exact: bool) -> Result<bool
         ));
     };
     // SAFETY: as `grow_state`: the slot and the reservation belong to the Node this State borrows, on the leader's thread.
-    let (len, stmt) = unsafe { ((*h.region).bytes as u64, h.stmt.as_ref()) };
+    let (len, stmt) = unsafe { ((*h.region).bytes as u64, h.stmt.get()) };
     if bytes as u64 <= len {
         return Ok(true);
     }
@@ -2033,7 +2037,7 @@ fn grow_state_capped(s: &mut State<'_>, bytes: usize, ceil: u64, exact: bool) ->
         let Some(new) = capped_len(len, bytes as u64 - len, len, 0, ceil, exact) else {
             return Ok(false);
         };
-        let stmt = h.stmt.as_ref();
+        let stmt = h.stmt.get();
         let mut w = 0;
         let Some((mut buf, base)) = reopen_road(
             r.ptr,

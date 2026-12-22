@@ -1240,10 +1240,12 @@ impl SpillTable {
             let f = spill_factory().ok_or(Error::Unsupported(UNSUPPORTED_SPILL))?;
             *set = Some(f.create()?);
         }
-        let mut f = set
-            .as_mut()
-            .expect("a spill set")
-            .open(purpose, generation, worker, nparts)?;
+        let Some(set) = set.as_mut() else {
+            return Err(Error::host(
+                "gravity: spill set missing after its factory created one",
+            ));
+        };
+        let mut f = set.open(purpose, generation, worker, nparts)?;
         f.charge_to(self.streams[slot as usize].owner);
         Ok(f)
     }
@@ -1302,7 +1304,10 @@ impl SpillTable {
                 "gravity: a spill's partition count changed mid-execution",
             ));
         }
-        Ok((io, s.files[index].as_mut().expect("opened").as_mut()))
+        let Some(file) = s.files[index].as_mut() else {
+            return Err(Error::host("gravity: a spill file missing after open"));
+        };
+        Ok((io, file.as_mut()))
     }
 
     /// M7-SPILL (V4R-359): `bytes` (whole records or rows) staged for partition `part` of owner `index`'s stored file of
@@ -1435,12 +1440,12 @@ impl SpillTable {
                 1 << pbits,
             )?);
         }
-        scatter_t1(
-            region as *mut T1,
-            0,
-            pbits,
-            (*entry).as_mut().expect("opened").as_mut(),
-        )
+        let Some(file) = (*entry).as_mut() else {
+            return Err(Error::host(
+                "gravity: a round-2 spill file missing after open",
+            ));
+        };
+        scatter_t1(region as *mut T1, 0, pbits, file.as_mut())
     }
 
     /// D533: owner `ordinal`'s round-2 file of `slot` dropped (a two-round owner folds round 1 again in a grown region; the
@@ -1496,7 +1501,9 @@ impl SpillTable {
                 s.shapes[index] = shape;
             }
             let shape = s.shapes[index].as_ref().filter(|_| known);
-            let (f, part) = s.runs[index].at_mut(run).expect("a run's chained file");
+            let Some((f, part)) = s.runs[index].at_mut(run) else {
+                return Err(Error::host("gravity: a run's chained file missing"));
+            };
             // D2572: as LZ4 blocks (`runcodec`), D2572-c its rows compacted; `run_open` reads the rows back; D3190:
             // its fences built as it is written (the bytes unchanged). D3974: the fences serve only the co-split cut, which
             // takes at most MAXORDER runs of the stream in all (exec ops/sort/cosplit.rs): an owner's runs past that are
@@ -1820,8 +1827,10 @@ impl SpillTable {
         let Stream {
             files, destaged, ..
         } = &mut self.streams[slot as usize];
-        let file = files[index].as_mut().expect("opened").as_mut();
-        scatter_t1_destaging(t, file, &mut destaged[index])
+        let Some(file) = files[index].as_mut() else {
+            return Err(Error::host("gravity: a spill file missing for destaging"));
+        };
+        scatter_t1_destaging(t, file.as_mut(), &mut destaged[index])
     }
 
     /// NEW-53 (D1443): the phase-1 table at `region` of a resident keyed end (its records keep key copies: never a spill's)
@@ -1851,7 +1860,11 @@ impl SpillTable {
                     "gravity: a spill's partition count changed mid-execution",
                 ));
             }
-            let f: &mut dyn SpillFile = s.files[index].as_deref_mut().expect("opened");
+            let Some(f) = s.files[index].as_deref_mut() else {
+                return Err(Error::host(
+                    "gravity: a spill file missing for a resident hand-off",
+                ));
+            };
             if !f.in_memory() {
                 return Err(Error::host(
                     "gravity: a resident end's hand-off found a disk file at its memory index",
@@ -1893,10 +1906,9 @@ impl SpillTable {
         let next_shift = shift + bits;
         if table_kind(region) == TABLE_AGG {
             // the partition's records share its route bits: the table's homes read below them
-            (*(region as *mut HashAgg)).set_route_bits(
-                gravity_abi::hash::Depth::part(next_shift as u32)
-                    .expect("a spill window inside the route bits"),
-            );
+            let depth = gravity_abi::hash::Depth::part(next_shift as u32)
+                .ok_or_else(|| Error::host("gravity: a spill window outside the route bits"))?;
+            (*(region as *mut HashAgg)).set_route_bits(depth);
         }
         let split = core::cell::Cell::new(None::<usize>);
         let split_ref = &split;
@@ -1961,14 +1973,10 @@ impl SpillTable {
                 )?;
             }
         } else {
-            let f = (*this)
-                .streams
-                .as_ptr()
-                .add(slot as usize)
-                .as_ref()
-                .expect("stream")
-                .splits[owner]
-                .extras[token.extra as usize - 1]
+            let Some(stream) = (*this).streams.as_ptr().add(slot as usize).as_ref() else {
+                return Err(Error::host("gravity: a spill stream missing for a refill"));
+            };
+            let f = stream.splits[owner].extras[token.extra as usize - 1]
                 .file
                 .as_ref();
             n += refill_region(
@@ -2564,8 +2572,8 @@ pub fn scatter(table: &mut HashAgg, shift: u8, bits: u8, file: &mut dyn SpillFil
         true
     })?;
     let nkeys = table.layout.partition_keys();
-    let at =
-        gravity_abi::hash::Depth::part(shift as u32).expect("a spill window inside the route bits");
+    let at = gravity_abi::hash::Depth::part(shift as u32)
+        .ok_or_else(|| Error::host("gravity: a spill window outside the route bits"))?;
     let part_of = |p: *const u8| {
         unsafe { gravity_abi::breaker::hash_at(p, nkeys) }.home(bits as u32, at) as u32
     };
@@ -2989,8 +2997,9 @@ pub fn refill_build(
                         return Err(Error::Unsupported(UNSUPPORTED_SPILL));
                     }
                 }
-                let store =
-                    unsafe { RowStore::of_mut(build_ptr as *mut u8) }.expect("a stored build");
+                let Some(store) = (unsafe { RowStore::of_mut(build_ptr as *mut u8) }) else {
+                    return Err(Error::host("gravity: a stored build lost its row store"));
+                };
                 cur = store.part_range(slice).1;
                 read_rows(rows.as_mut(), store, slice, len)?;
                 markers += 1;
