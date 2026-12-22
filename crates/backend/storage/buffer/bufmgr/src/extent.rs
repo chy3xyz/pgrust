@@ -146,7 +146,7 @@ fn reservation_layout(geo: &Geometry) -> Option<ReservationLayout> {
 fn sysconf(name: libc::c_int) -> i64 {
     // SAFETY: sysconf has no pointer arguments; `name` is one of libc's
     // _SC_* constants.
-    unsafe { libc::sysconf(name) }
+    i64::from(unsafe { libc::sysconf(name) })
 }
 
 fn os_page_size() -> usize {
