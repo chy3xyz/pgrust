@@ -2,7 +2,8 @@
 """Measure first-query reactivation latency on pre-established connections.
 
 Intended for validating idle-memory release/passivation options (for example
-pgrust's PGRUST_POOL_IDLE_TAIL=1 and idle_passivate_timeout): open N raw
+pgrust's PGRUST_POOL_IDLE_TAIL, on by default for Linux Hearth since W123 and
+opt-out with PGRUST_POOL_IDLE_TAIL=0, and idle_passivate_timeout): open N raw
 PostgreSQL v3 wire-protocol connections (trust auth), run one query on all to
 arm idle timers, sleep for --idle-seconds, then send one query concurrently on
 every connection and record per-connection round-trip latency. Repeat for

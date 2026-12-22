@@ -18,6 +18,60 @@ static A: PoolAlloc = PoolAlloc;
 const RUN: usize = 64 << 10;
 const SIZE: usize = 768;
 const PAGE: usize = 4096;
+const PROBE: &str = "PP_IDLE_TAIL_PROBE";
+
+fn run_probe(value: Option<&str>, want: bool) {
+    let mut c = std::process::Command::new(std::env::current_exe().expect("this test binary"));
+    c.args([
+        "--exact",
+        "idle_tail_probe",
+        "--nocapture",
+        "--test-threads=1",
+    ])
+    .env(PROBE, if want { "true" } else { "false" })
+    .env("PGRUST_ALLOCATOR", "hearth");
+    match value {
+        Some(v) => c.env("PGRUST_POOL_IDLE_TAIL", v),
+        None => c.env_remove("PGRUST_POOL_IDLE_TAIL"),
+    };
+    let out = c.output().expect("the idle-tail probe child");
+    let text =
+        String::from_utf8_lossy(&out.stdout).into_owned() + &String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success() && text.contains("idle tail probe ok"),
+        "PGRUST_POOL_IDLE_TAIL={value:?} (want {want}):\n{text}"
+    );
+}
+
+#[test]
+fn idle_tail_default_is_on_for_linux_hearth_with_explicit_opt_out() {
+    // Linux Hearth default: unset and unrecognized are ON; explicit off spellings turn it off; explicit on spellings
+    // turn it on. Each case is a fresh process because the switch is read once at pool init.
+    assert!(cfg!(target_os = "linux"));
+    run_probe(None, true);
+    run_probe(Some("1"), true);
+    run_probe(Some("true"), true);
+    run_probe(Some("on"), true);
+    run_probe(Some("0"), false);
+    run_probe(Some("false"), false);
+    run_probe(Some("off"), false);
+    run_probe(Some("OFF"), false);
+}
+
+#[test]
+fn idle_tail_probe() {
+    let Ok(want) = std::env::var(PROBE) else {
+        return;
+    };
+    let got = pagepool::idle_tail_counts().0;
+    assert_eq!(
+        got.to_string(),
+        want,
+        "PGRUST_POOL_IDLE_TAIL={:?}: idle-tail switch",
+        std::env::var("PGRUST_POOL_IDLE_TAIL").ok()
+    );
+    println!("idle tail probe ok");
+}
 
 fn fill(p: usize, v: u8) {
     // SAFETY: a live block of SIZE bytes the test holds.

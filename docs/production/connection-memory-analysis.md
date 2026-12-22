@@ -31,6 +31,19 @@ probe found no measurable regression under idletail; the ≤1 MB/conn target
 remains unmet at 5k (~0.13–0.24 MB/conn over) pending long-soak/isolated-host
 gates.
 
+**W123 default-on follow-up:** `PGRUST_POOL_IDLE_TAIL` is now **default ON for
+Linux Hearth** (explicit opt-out `PGRUST_POOL_IDLE_TAIL=0`/`false`/`off`;
+non-Linux defaults off; `PGRUST_ALLOCATOR=mimalloc` ignores it). On a current
+fast-profile artifact, default-on measured **1.150 MB/conn** at 1k idle,
+**1.246 MB/conn** at 5k idle and **1.264 MB/conn** at 5k idle + 64 active
+versus explicit opt-out **1.961 / 2.507 / 2.334 MB/conn** (0 errors/timeouts/
+cancels, 0 passivations in timeout-60 legs). Reactivation probes showed no
+consistent regression within shared-VM noise; `PGRUST_ALLOCATOR=mimalloc`
+reproduced 1.130 MB/conn and `PGRUST_POOL_PEAK_RELEASE=1` did not improve on
+default-on (1.273). ≤1 MB/conn is still **not met** (+0.15–0.26 MB/conn over);
+the 24–72h soak and isolated-host p99 gate remain open. Details and exact
+commands are in the W123 section of [`idletail-5k-results.md`](idletail-5k-results.md).
+
 All "MB" values below are `KiB / 1024` (MiB), matching the W45 analyzer
 convention. Raw kernel units are KiB.
 
@@ -267,9 +280,13 @@ Breakdown of the idletail N=500 steady delta vs paired fresh baseline:
 `PGRUST_POOL_IDLE_TAIL`; `give_idle_tails` returns pages past each partial
 run's last used block to the OS) and is invoked from `passivate.rs:94`
 (idle release stage) and `passivate.rs:170-178` (`idle_timer_fired`), via
-`pagepool::idle_tails` (`pagepool/src/lib.rs:805`). It is default-off
-(`tail_on()` returns false without the env variable). `PEAK_RELEASE` only
-trims on claim climbs and did not change idle steady state.
+`pagepool::idle_tails` (`pagepool/src/lib.rs:805`). It was default-off through
+W66; W123 makes it default-on for Linux Hearth (`tail_on()` reads
+`PGRUST_POOL_IDLE_TAIL`, with explicit `0`/`false`/`off` opt-out, explicit
+`1`/`true`/`on` opt-in, non-Linux default off, and the mimalloc hatch still
+ignoring it). `PEAK_RELEASE` only trims on claim climbs and did not change idle
+steady state in W64 (nor improve on default-on in W123 at 5k: 1.273 vs 1.246
+MB/conn).
 
 Mimalloc's lower floor is consistent with its release hook calling
 `mi_collect(true)` (`crates/_support/allocarena/src/lib.rs:542-560` and
@@ -362,23 +379,21 @@ probe is the direct decomposition used above.
 
 ## Prioritized recommendations and next steps
 
-1. **Adopt an explicit Linux Hearth mitigation after gating (highest value,
-   no Rust change):** evaluate `PGRUST_POOL_IDLE_TAIL=1` for Linux Hearth
-   servers or `PGRUST_ALLOCATOR=mimalloc` as the Linux default if its
-   throughput/match holds. Both remove ~0.94–0.97 MB/conn of idle floor
-   (`small.rs:1150-1230`, `bin/postgres.rs` allocator hatch). Gate with:
-   (a) reactivation/first-query latency and p99 after idle-tail refault
-   (idletail madvises tail pages; this lab did not benchmark latency),
-   (b) W45 1k/5k idle + 64 active zero-error legs using `--max-mb-per-conn 1.0`
-   and steady phase-aware PSS/RSS, (c) CRUD/DDL/SQL regression and pagepool
-   tests, (d) 24h+ drift. If clean, consider making idletail default-on for
-   Hearth or promoting it to a documented/GUC-backed setting (do not change
-   default blindly before the latency gate).
-2. **Re-run the W45 5k Linux leg with `PGRUST_POOL_IDLE_TAIL=1` (and a
-   mimalloc comparison leg) on the full artifact** to confirm the ~0.94 MB/conn
-   saving scales to 5k and to check whether the 1k→5k non-linearity (+0.42
-   MB/conn in W45) shrinks. Keep the ≤1 MB/conn target honest; expect ~1.1–1.2
-   MB/conn plus any remaining scale term until stack/live work lands.
+1. **Adopted in W123: `PGRUST_POOL_IDLE_TAIL` is default ON for Linux Hearth**
+   with explicit opt-out `PGRUST_POOL_IDLE_TAIL=0`/`false`/`off` (non-Linux
+   defaults off; mimalloc ignores it; see `small.rs` `tail_env_on`). W66/W123
+   evidence: ~0.81–1.26 MB/conn saved across 1k/5k/5k+64 pairs, 0 errors/
+   timeouts/cancels, pagepool unit/integration tests pass, and reactivation
+   probes show no consistent latency regression within shared-VM noise.
+   Remaining gates: CRUD/DDL/SQL regression, isolated-host p99 certification,
+   and 24–72h drift. `PGRUST_ALLOCATOR=mimalloc` remains the allocator-wide
+   alternative (1.130 MB/conn at 5k idle in W123) requiring its own workload
+   validation.
+2. **Re-run the 5k Linux legs on your host/isolated lab and a 24–72h soak**
+   (`PGRUST_POOL_IDLE_TAIL` now default-on, with an explicit `=0` comparison
+   leg) to confirm the 1k→5k scaling and check drift. Keep the ≤1 MB/conn
+   target honest; default-on still measures ~1.15–1.26 MB/conn (W123) until
+   stack/live/residual-allocator work lands.
 3. **Attack the remaining ~0.2–0.4 MB/conn live/stack estate only with
    measurements:** (a) thread reuse (`backend_thread_reuse=1` memory-policy
    knob, default 0; cpool D4682) for churn and active pools, checking parked
@@ -427,10 +442,12 @@ probe is the direct decomposition used above.
   this verifies mechanism but may change timer coalescing/allocator timing.
   Warmed legs used timeout 60 s with one `SELECT 1` per connection rather than
   W45's repeated ~5 s query loop.
-- **Idletail/mimalloc mitigation was measured for memory only**: no
-  reactivation latency, throughput, or long-term regression gate was run for
-  `PGRUST_POOL_IDLE_TAIL=1` or Linux mimalloc. Treat it as a high-priority
-  candidate requiring the gates above, not a validated default.
+- **Idletail latency/throughput was measured only in short shared-VM labs**:
+  W66 and W123 ran reactivation probes (0 errors; no consistent regression
+  within shared-VM noise) and W123 validated the default-on/opt-out memory
+  pairs, but there is still no isolated-host p99 certification, CRUD/DDL/SQL
+  workload regression gate, or 24–72h soak for default-on idletail or Linux
+  mimalloc.
 - **`memctx` probes perturb one connection**: the designated connection's
   `pgrust: memctx` query re-arms its idle timer and adds a small transient
   allocation; per-conn live numbers are representative, not exact accounting

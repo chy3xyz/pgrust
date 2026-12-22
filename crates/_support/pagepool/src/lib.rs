@@ -373,7 +373,7 @@ pub fn init(cfg: &Config) -> bool {
     let _ = api::fit_on();
     // pppress card 11: PGRUST_POOL_PRESENT_MINCORE is read once, here, before the first sweep
     present::init_reader();
-    // pppress card 10: PGRUST_POOL_IDLE_TAIL is read once, here, before the first session
+    // pppress card 10: PGRUST_POOL_IDLE_TAIL is read once, here, before the first session (default on for Linux Hearth)
     #[cfg(all(feature = "global", not(target_family = "wasm")))]
     let _ = small::tail_on();
     // ppround (card 12): PGRUST_POOL_FIT_TAIL is read once, here, before the first span
@@ -797,7 +797,8 @@ unsafe fn give_back_whole(lo: usize, len: usize, huge: bool) -> core::ffi::c_int
     0
 }
 
-/// pppress card 10 (`PGRUST_POOL_IDLE_TAIL`, default off): at a session's idle release, each small run the calling thread
+/// pppress card 10 (`PGRUST_POOL_IDLE_TAIL`; default ON for Linux Hearth, explicit `0`/`false`/`off` turns it off, and
+/// non-Linux defaults off): at a session's idle release, each small run the calling thread
 /// owns with blocks out gives its whole pages past its last used block back to the OS, for 0.5 ms or so a call. The
 /// resident bytes given back (0 with the switch off, the pool off, or no small heap on this thread), and whether the
 /// call stopped at its budget with runs left: then call again with `resume` (a timer slice later), which goes on from

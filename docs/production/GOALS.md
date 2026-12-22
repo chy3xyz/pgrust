@@ -420,11 +420,17 @@ soak/benchmark remain local Linux evidence only.
   PASS (unit `WorkingDirectory` fix); W62/W65 psql HTML/asciidoc/latex/troff
   formats + meta-commands reaching 313/313 byte-identical comparison scripts;
   W64/W66 connection memory breakdown and Linux 5k validation of
-  `PGRUST_POOL_IDLE_TAIL=1` (2.31 -> 1.238 MB/conn) and
+  `PGRUST_POOL_IDLE_TAIL` (2.31 -> 1.238 MB/conn) and
   `PGRUST_ALLOCATOR=mimalloc` (1.128 MB/conn), 0 errors and no measurable
-  reactivation regression, opt-in via env example; <=1 MB target, 24-72h soak,
-  fsync/power-loss lab, hosted release tag flow, signing/SBOM/provenance,
-  meta-command parity, and owner divergence rulings remain open.
+  reactivation regression; **W123 made idle-tail default ON for Linux Hearth**
+  (`PGRUST_POOL_IDLE_TAIL=0`/`false`/`off` opt-out; non-Linux default off) and
+  revalidated current artifact default-on 1.150 / 1.246 / 1.264 MB/conn at
+  1k / 5k / 5k+64 vs opt-out 1.961 / 2.507 / 2.334, 0 errors, no consistent
+  latency regression within shared-VM noise, `PGRUST_POOL_PEAK_RELEASE=1` no
+  gain (1.273), mimalloc 1.130; <=1 MB target still unmet (+0.15–0.26
+  MB/conn), 24-72h soak, fsync/power-loss lab, hosted release tag flow,
+  signing/SBOM/provenance, meta-command parity, and owner divergence rulings
+  remain open.
 
 ### Item 6 security/quality status (W67–W73, 2026-12-22)
 

@@ -22,6 +22,18 @@ validates `PGRUST_POOL_IDLE_TAIL=1` at 5k on the full fast-profile artifact:
 `scripts/soak/reactivation_latency.py` probe found no measurable reactivation
 latency regression under idletail. Target ≤1 MB/conn still not met.
 
+**W123 default-on follow-up:** `PGRUST_POOL_IDLE_TAIL` is now default ON for
+Linux Hearth (`=0`/`false`/`off` explicit opt-out; non-Linux default off;
+mimalloc ignores it). On a current fast-profile artifact (W123) default-on vs
+explicit `=0` measured **1.150 vs 1.961 MB/conn** at 1k idle (**1.246 vs
+2.507** at 5k idle, **1.264 vs 2.334** at 5k+64 active), all with 0 errors/
+timeouts/cancels and full connection counts; reactivation probes show no
+consistent regression within shared-VM noise; `PGRUST_ALLOCATOR=mimalloc`
+reproduced **1.130 MB/conn** at 5k idle and `PGRUST_POOL_PEAK_RELEASE=1` did
+not improve default-on (1.273). The ≤1 MB/conn target remains **NOT met**
+(+0.15–0.26 MB/conn over), and the 24–72h soak remains open. Exact commands and
+legs are in `docs/production/idletail-5k-results.md`.
+
 All three clean legs kept the server alive with zero client errors, zero
 admission-queue timeouts, zero server errors and zero query cancels, reached
 their full connection targets (1,000 / 5,000 / 5,064) on Linux, and produced
@@ -248,8 +260,10 @@ Additional per-leg details:
 - **≤1 MB/connection target: NOT MET.** Clean Linux fast-profile runs measure
   **1.889 MB/conn** at 1k idle, **2.308 MB/conn** at 5k idle and **2.331
   MB/conn** at 5k idle + 64 active on steady RSS and PSS (~1.9–2.3× the
-  target), with peak-delta 2.73–2.76 MB/conn. Report this as a measured gap,
-  not a pass; do not raise `--max-mb-per-conn` to make it green.
+  target), with peak-delta 2.73–2.76 MB/conn. With W123 default-on idletail
+  the current artifact improves to **1.150 / 1.246 / 1.264 MB/conn** but still
+  exceeds target by 0.15–0.26 MB/conn. Report this as a measured gap, not a
+  pass; do not raise `--max-mb-per-conn` to make it green.
 - **5k connection liveness on Linux: confirmed for these short legs.** 5,000
   idle and 5,000+64 active connections were accepted on one server process
   (one thread per connection), alive, with zero client/server errors, zero
