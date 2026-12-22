@@ -367,3 +367,28 @@ soak/benchmark remain local Linux evidence only.
   reactivation regression, opt-in via env example; <=1 MB target, 24-72h soak,
   fsync/power-loss lab, hosted release tag flow, signing/SBOM/provenance,
   meta-command parity, and owner divergence rulings remain open.
+
+### Item 6 security/quality status (W67–W73, 2026-12-22)
+
+- psql remaining meta-commands (W67): `\g`/`\gx` options, `\gset`, `\gexec`,
+  `\gdesc`, `\if`/`\elif`/`\else`/`\endif`, `\o`, `\qecho`, `\warn`,
+  `\cd`, `\getenv`, `\setenv`, `\!`; 90 unit + 55 integration tests and
+  107/107 byte-identical comparison scripts; remaining gaps `\copy`, `\watch`,
+  `\bind`/prepared, `\h`, `\prompt`, pager/`-W`, some `\d`/result vars.
+- Concurrency/Miri/sanitizer gates (W69/W71/W72/W73): hosted
+  `quality-gates.yml` run 51040527159 **success** (loom+shuttle, Miri
+  `types_error`+`pg_errno`+`pg_qsort`+`secure_zero` 27 tests with 60m timeout,
+  Docker ASan `pg_qsort`+`waiter` and TSan `waiter`); Miri UB findings fixed
+  (pg_qsort empty-slice, secure_zero Stacked Borrows), waiter ASan test leak
+  fixed; pagepool `shuttle_r1` fallback accounting fixed and promoted to the
+  shuttle gate (6 shuttle models). W73-hosted re-dispatch pending; remaining:
+  UBSan unsupported on rustc 1.96, loom static blockers
+  (`memledger`/`pgstat`), pagepool TSan wrapper absent, broader Miri/sanitizer
+  coverage.
+- Security audit readiness (W70): `SECURITY.md` disclosure metadata finalized
+  (GitHub private vulnerability reporting), external-audit readiness package
+  `docs/security/audit-readiness.md`, threat-model/hardening status updates.
+  External audit, private-reporting enablement, macOS signing/notarization,
+  SBOM artifact/provenance, and tag-triggered release workflow execution remain
+  open; unsafe/panic ratchet burndown (baseline 20515/19277/1485) still a
+  gradual follow-up.
