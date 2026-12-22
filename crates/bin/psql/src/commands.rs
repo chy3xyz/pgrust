@@ -1,7 +1,7 @@
 //! Meta-command (backslash command) parsing and execution, mirroring psql's
 //! command.c semantics for the increment-1 command set:
 //!   \q \c[onnect] \conninfo \l \d \dt \di \dv \ds \df \dn \? \timing \x \a
-//!   \echo \i \set \unset \pset
+//!   \echo \i \set \unset \pset \H/\html \T \C \f
 //! Everything else gets psql's "invalid command" error; the deliberately
 //! unimplemented psql features (\copy, \gexec, crosstabview, \h, large
 //! objects) get a clean "not supported" message instead of a half port.
@@ -19,6 +19,7 @@ use crate::{describe, do_connect, help, print, ConnParams, PsqlState};
 fn scan_option(
     rest: &mut &str,
     vars: &std::collections::HashMap<String, String>,
+    strip_semicolon: bool,
 ) -> Option<String> {
     let s = rest.trim_start();
     if s.is_empty() || s.starts_with('\\') {
@@ -29,12 +30,18 @@ fn scan_option(
     let mut i = 0usize;
     let n = chars.len();
     let mut out = String::new();
+    let mut had_quote = false;
+    // Counts trailing output bytes that came from unquoted text, mirroring
+    // psqlscanslash.l's unquoted_option_chars for trailing-';' stripping.
+    let mut unquoted_tail = 0usize;
     while i < n {
         let c = chars[i];
         match c {
             ' ' | '\t' => break,
             '\\' => break, // next backslash command starts here
             '\'' => {
+                had_quote = true;
+                unquoted_tail = 0;
                 i += 1;
                 while i < n {
                     let q = chars[i];
@@ -66,6 +73,8 @@ fn scan_option(
             }
             '"' => {
                 // Copied verbatim INCLUDING the quotes.
+                had_quote = true;
+                unquoted_tail = 0;
                 out.push('"');
                 i += 1;
                 while i < n {
@@ -83,22 +92,36 @@ fn scan_option(
                     j += 1;
                 }
                 let name: String = chars[i + 1..j].iter().collect();
+                had_quote = true;
+                unquoted_tail = 0;
                 if let Some(v) = vars.get(&name) {
                     out.push_str(v);
-                    i = j;
                 } else {
-                    out.push(':');
-                    i += 1;
+                    for &ch in &chars[i..j] {
+                        out.push(ch);
+                    }
                 }
+                i = j;
             }
             _ => {
                 out.push(c);
+                unquoted_tail += c.len_utf8();
                 i += 1;
             }
         }
     }
+    if strip_semicolon {
+        while unquoted_tail > 0 && out.ends_with(';') {
+            out.pop();
+            unquoted_tail -= 1;
+        }
+    }
     *rest = &s[chars[..i].iter().map(|c| c.len_utf8()).sum::<usize>()..];
-    Some(out)
+    if out.is_empty() && !had_quote {
+        None
+    } else {
+        Some(out)
+    }
 }
 
 /// Execute one backslash line (without the leading '\'). May contain a
@@ -120,10 +143,14 @@ pub fn exec_meta(st: &mut PsqlState, line: &str, input: &mut InputStack, scan: &
     let vars = st.vars.clone();
     let mut opts: Vec<String> = Vec::new();
     let mut opt_rest = rest;
-    // Pre-scan all options (commands consume what they need).
+    // Pre-scan all options (commands consume what they need). C scans the
+    // first argument of \C, \t, and \x with trailing unquoted semicolons
+    // stripped.
+    let strip_first_semicolon = matches!(cmd, "C" | "t" | "x");
     loop {
         let before = opt_rest;
-        match scan_option(&mut opt_rest, &vars) {
+        let strip = strip_first_semicolon && opts.is_empty();
+        match scan_option(&mut opt_rest, &vars, strip) {
             Some(o) => opts.push(o),
             None => {
                 opt_rest = before.trim_start();
@@ -295,13 +322,7 @@ fn pset_value_string(param: &str, popt: &print::PrintOptions) -> String {
         "fieldsep" => pset_quoted_string(&popt.fieldsep),
         "fieldsep_zero" => pset_bool_string(popt.fieldsep_zero).to_string(),
         "footer" => pset_bool_string(popt.default_footer).to_string(),
-        "format" => match popt.format {
-            print::FORMAT_UNALIGNED => "unaligned".to_string(),
-            print::FORMAT_CSV => "csv".to_string(),
-            print::FORMAT_WRAPPED => "wrapped".to_string(),
-            print::FORMAT_HTML => "html".to_string(),
-            _ => "aligned".to_string(),
-        },
+        "format" => print::format_name(popt.format).to_string(),
         "linestyle" => popt.linestyle.clone(),
         "null" => pset_quoted_string(&popt.null_string),
         "numericlocale" => pset_bool_string(popt.numericlocale).to_string(),
@@ -404,14 +425,7 @@ fn print_pset_info(param: &str, popt: &print::PrintOptions) {
             }
         }
         "format" => {
-            let name = match popt.format {
-                print::FORMAT_UNALIGNED => "unaligned",
-                print::FORMAT_CSV => "csv",
-                print::FORMAT_WRAPPED => "wrapped",
-                print::FORMAT_HTML => "html",
-                _ => "aligned",
-            };
-            println!("Output format is {name}.");
+            println!("Output format is {}.", print::format_name(popt.format));
         }
         "linestyle" => println!("Line style is {}.", popt.linestyle),
         "null" => println!("Null display is \"{}\".", popt.null_string),
@@ -561,25 +575,19 @@ fn do_pset_impl(
                     }
                 }
                 if let Some(i) = match_pos {
-                    match FORMATS[i] {
-                        "aligned" => popt.format = print::FORMAT_ALIGNED,
-                        "unaligned" => popt.format = print::FORMAT_UNALIGNED,
-                        "csv" => popt.format = print::FORMAT_CSV,
-                        "wrapped" => popt.format = print::FORMAT_WRAPPED,
-                        "html" => popt.format = print::FORMAT_HTML,
-                        name => {
-                            errors.push(format!(
-                                "\\pset: format \"{name}\" is not supported by this psql port (supported formats: aligned, csv, html, unaligned, wrapped)"
-                            ));
-                            return false;
-                        }
-                    }
+                    popt.format = match FORMATS[i] {
+                        "aligned" => print::FORMAT_ALIGNED,
+                        "asciidoc" => print::FORMAT_ASCIIDOC,
+                        "csv" => print::FORMAT_CSV,
+                        "html" => print::FORMAT_HTML,
+                        "latex" => print::FORMAT_LATEX,
+                        "troff-ms" => print::FORMAT_TROFF_MS,
+                        "unaligned" => print::FORMAT_UNALIGNED,
+                        "wrapped" => print::FORMAT_WRAPPED,
+                        _ => unreachable!(),
+                    };
                 } else if ci_prefix("latex-longtable", v) {
-                    errors.push(
-                        "\\pset: format \"latex-longtable\" is not supported by this psql port (supported formats: aligned, csv, html, unaligned, wrapped)"
-                            .to_string(),
-                    );
-                    return false;
+                    popt.format = print::FORMAT_LATEX_LONGTABLE;
                 } else {
                     errors.push(
                         "\\pset: allowed formats are aligned, asciidoc, csv, html, latex, latex-longtable, troff-ms, unaligned, wrapped"
@@ -824,6 +832,12 @@ fn do_pset_impl(
     true
 }
 
+fn warn_extra_args(cmd: &str, opts: &[String], used: usize) {
+    for extra in opts.iter().skip(used) {
+        eprintln!("\\{cmd}: extra argument \"{extra}\" ignored");
+    }
+}
+
 fn dispatch(
     st: &mut PsqlState,
     cmd: &str,
@@ -838,14 +852,18 @@ fn dispatch(
             None => print_pset_list(&st.popt),
             Some(param) => {
                 let value = opts.get(1).map(|s| s.as_str());
-                if !do_pset(&mut st.popt, param, value, st.quiet) {
+                if do_pset(&mut st.popt, param, value, st.quiet) {
+                    warn_extra_args(cmd, opts, 2);
+                } else {
                     st.last_error = true;
                 }
             }
         },
         "x" => {
             let opt = opts.first().map(|s| s.as_str());
-            if !do_pset(&mut st.popt, "expanded", opt, st.quiet) {
+            if do_pset(&mut st.popt, "expanded", opt, st.quiet) {
+                warn_extra_args(cmd, opts, 1);
+            } else {
                 st.last_error = true;
             }
         }
@@ -862,10 +880,49 @@ fn dispatch(
                     println!("Output format is unaligned.");
                 }
             }
+            warn_extra_args(cmd, opts, 0);
+        }
+        "H" | "html" => {
+            let target = if st.popt.format == print::FORMAT_HTML {
+                "aligned"
+            } else {
+                "html"
+            };
+            if do_pset(&mut st.popt, "format", Some(target), st.quiet) {
+                warn_extra_args(cmd, opts, 0);
+            } else {
+                st.last_error = true;
+            }
+        }
+        "C" => {
+            let opt = opts.first().map(|s| s.as_str());
+            if do_pset(&mut st.popt, "title", opt, st.quiet) {
+                warn_extra_args(cmd, opts, 1);
+            } else {
+                st.last_error = true;
+            }
+        }
+        "T" => {
+            let opt = opts.first().map(|s| s.as_str());
+            if do_pset(&mut st.popt, "tableattr", opt, st.quiet) {
+                warn_extra_args(cmd, opts, 1);
+            } else {
+                st.last_error = true;
+            }
+        }
+        "f" => {
+            let opt = opts.first().map(|s| s.as_str());
+            if do_pset(&mut st.popt, "fieldsep", opt, st.quiet) {
+                warn_extra_args(cmd, opts, 1);
+            } else {
+                st.last_error = true;
+            }
         }
         "t" => {
             let opt = opts.first().map(|s| s.as_str());
-            if !do_pset(&mut st.popt, "tuples_only", opt, st.quiet) {
+            if do_pset(&mut st.popt, "tuples_only", opt, st.quiet) {
+                warn_extra_args(cmd, opts, 1);
+            } else {
                 st.last_error = true;
             }
         }
@@ -1199,15 +1256,41 @@ mod tests {
     }
 
     #[test]
-    fn do_pset_rejects_unsupported_or_invalid_values() {
+    fn do_pset_accepts_all_c_formats_and_rejects_invalid_values() {
         let mut p = PrintOptions::default();
-        assert!(do_pset(&mut p, "format", Some("html"), true));
-        assert_eq!(p.format, print::FORMAT_HTML);
-        assert_eq!(pset_value_string("format", &p), "html");
-        assert!(!do_pset(&mut p, "format", Some("asciidoc"), true));
-        assert_eq!(p.format, print::FORMAT_HTML);
-        assert!(do_pset(&mut p, "format", Some("aligned"), true));
+        for (value, format, name) in [
+            ("aligned", print::FORMAT_ALIGNED, "aligned"),
+            ("asciidoc", print::FORMAT_ASCIIDOC, "asciidoc"),
+            ("csv", print::FORMAT_CSV, "csv"),
+            ("html", print::FORMAT_HTML, "html"),
+            ("latex", print::FORMAT_LATEX, "latex"),
+            (
+                "latex-longtable",
+                print::FORMAT_LATEX_LONGTABLE,
+                "latex-longtable",
+            ),
+            ("troff-ms", print::FORMAT_TROFF_MS, "troff-ms"),
+            ("unaligned", print::FORMAT_UNALIGNED, "unaligned"),
+            ("wrapped", print::FORMAT_WRAPPED, "wrapped"),
+        ] {
+            assert!(do_pset(&mut p, "format", Some(value), true), "{value}");
+            assert_eq!(p.format, format, "{value}");
+            assert_eq!(pset_value_string("format", &p), name);
+            assert_eq!(print::format_name(format), name);
+        }
+        // C prefix matching: "l" is latex; latex-longtable is special-cased.
+        assert!(do_pset(&mut p, "format", Some("l"), true));
+        assert_eq!(p.format, print::FORMAT_LATEX);
+        assert!(do_pset(&mut p, "format", Some("latex-l"), true));
+        assert_eq!(p.format, print::FORMAT_LATEX_LONGTABLE);
+        assert!(do_pset(&mut p, "format", Some("T"), true));
+        assert_eq!(p.format, print::FORMAT_TROFF_MS);
+        // "a" is ambiguous between aligned and asciidoc; state is unchanged.
+        let before = p.format;
         assert!(!do_pset(&mut p, "format", Some("a"), true));
+        assert_eq!(p.format, before);
+        assert!(!do_pset(&mut p, "format", Some("bogus"), true));
+        assert_eq!(p.format, before);
         assert!(!do_pset(&mut p, "linestyle", Some("bogus"), true));
         assert_eq!(p.linestyle, "ascii");
         assert!(!do_pset(&mut p, "xheader_width", Some("0"), true));
@@ -1220,6 +1303,32 @@ mod tests {
         assert!(!do_pset(&mut p, "pager", Some("sometimes"), true));
         assert!(!do_pset(&mut p, "pager_min_lines", Some("abc"), true));
         assert!(!do_pset(&mut p, "expanded", Some("maybe"), true));
+    }
+
+    #[test]
+    fn scan_option_trailing_semicolon_matches_c() {
+        let vars = std::collections::HashMap::new();
+        let mut rest = "foo;;";
+        assert_eq!(scan_option(&mut rest, &vars, true).as_deref(), Some("foo"));
+        let mut rest = "foo;bar;";
+        assert_eq!(
+            scan_option(&mut rest, &vars, true).as_deref(),
+            Some("foo;bar")
+        );
+        let mut rest = "'foo;';";
+        assert_eq!(scan_option(&mut rest, &vars, true).as_deref(), Some("foo;"));
+        let mut rest = "'foo;'";
+        assert_eq!(scan_option(&mut rest, &vars, true).as_deref(), Some("foo;"));
+        let mut rest = ";";
+        assert_eq!(scan_option(&mut rest, &vars, true), None);
+        let mut rest = "''";
+        assert_eq!(scan_option(&mut rest, &vars, true).as_deref(), Some(""));
+        // Without the flag (\T, \pset, ...), semicolons are kept verbatim.
+        let mut rest = "foo;";
+        assert_eq!(
+            scan_option(&mut rest, &vars, false).as_deref(),
+            Some("foo;")
+        );
     }
 
     #[test]

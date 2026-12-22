@@ -223,6 +223,16 @@ fn run_pset_script(script: &str) -> (i32, String, String) {
 }
 
 fn run_pset_script_with_args(script: &str, extra_args: &[&str]) -> (i32, String, String) {
+    run_pset_script_inner(script, extra_args, true)
+}
+
+/// Run a script without `-q` so `\pset`/`\H`/`\C`/`\T`/`\f`
+/// informational messages are exercised.
+fn run_pset_script_verbose(script: &str, extra_args: &[&str]) -> (i32, String, String) {
+    run_pset_script_inner(script, extra_args, false)
+}
+
+fn run_pset_script_inner(script: &str, extra_args: &[&str], quiet: bool) -> (i32, String, String) {
     use std::sync::atomic::{AtomicUsize, Ordering};
     static NEXT_ID: AtomicUsize = AtomicUsize::new(0);
     let (port, server) = start_fake_pg();
@@ -233,9 +243,11 @@ fn run_pset_script_with_args(script: &str, extra_args: &[&str]) -> (i32, String,
     std::fs::write(&path, script).expect("write script");
     let script_file = std::fs::File::open(&path).expect("open script");
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_psql"));
-    cmd.args(extra_args).args([
-        "-X",
-        "-q",
+    cmd.args(extra_args).arg("-X");
+    if quiet {
+        cmd.arg("-q");
+    }
+    cmd.args([
         "-h",
         "127.0.0.1",
         "-p",
@@ -338,13 +350,19 @@ fn pset_fieldsep_and_recordsep_affect_unaligned_output() {
 }
 
 #[test]
-fn pset_unsupported_and_unknown_options_error_clearly() {
+fn pset_invalid_format_and_unknown_options_error_clearly() {
     let (rc, out, err) = run_pset_script(
-        "\\pset format latex\n\\pset bogus x\n\\pset null '(null)'\nselect * from t;\n",
+        "\\pset format bogus\n\\pset format a\n\\pset bogus x\n\\pset null '(null)'\nselect * from t;\n",
     );
     assert_eq!(rc, 0, "stderr: {err}");
     assert!(
-        err.contains("\\pset: format \"latex\" is not supported by this psql port (supported formats: aligned, csv, html, unaligned, wrapped)"),
+        err.contains("\\pset: allowed formats are aligned, asciidoc, csv, html, latex, latex-longtable, troff-ms, unaligned, wrapped"),
+        "{err}"
+    );
+    assert!(
+        err.contains(
+            "\\pset: ambiguous abbreviation \"a\" matches both \"aligned\" and \"asciidoc\""
+        ),
         "{err}"
     );
     assert!(err.contains("\\pset: unknown option: bogus"), "{err}");
@@ -706,4 +724,341 @@ fn cli_html_table_attr_and_format_override_order() {
     assert_eq!(rc, 0, "stderr: {err}");
     assert_eq!(err, "", "stderr: {err}");
     assert!(out.contains("format                   html\n"), "{out}");
+}
+
+#[test]
+fn pset_new_formats_render_like_c() {
+    let cases: &[(&str, &str)] = &[
+        (
+            "\\pset format asciidoc\nselect * from t;\n",
+            r#"
+[options="header",cols=">l,<l",frame="none"]
+|====
+^l|a ^l|b
+|1 |
+|2 |x
+|====
+
+....
+(2 rows)
+....
+"#,
+        ),
+        (
+            "\\pset format latex\nselect * from t;\n",
+            r#"\begin{tabular}{r | l}
+\textit{a} & \textit{b} \\
+\hline
+1 &  \\
+2 & x \\
+\end{tabular}
+
+\noindent (2 rows) \\
+
+"#,
+        ),
+        (
+            "\\pset format latex-longtable\nselect * from t;\n",
+            r#"\begin{longtable}{r | l}
+\small\textbf{\textit{a}} & \small\textbf{\textit{b}} \\
+\midrule
+\endfirsthead
+\small\textbf{\textit{a}} & \small\textbf{\textit{b}} \\
+\midrule
+\endhead
+\raggedright{1}
+&
+\raggedright{} \tabularnewline
+\raggedright{2}
+&
+\raggedright{x} \tabularnewline
+\end{longtable}
+"#,
+        ),
+        (
+            "\\pset format troff-ms\nselect * from t;\n",
+            ".LP\n.TS\ncenter;\nr | l.\n\\fIa\\fP\t\\fIb\\fP\n_\n1\t\n2\tx\n.TE\n.DS L\n(2 rows)\n.DE\n",
+        ),
+    ];
+    for (script, expected) in cases {
+        let (rc, out, err) = run_pset_script(script);
+        assert_eq!(rc, 0, "{script}: stderr: {err}");
+        assert_eq!(err, "", "{script}: stderr: {err}");
+        assert_eq!(&out, expected, "{script}");
+    }
+}
+
+#[test]
+fn pset_new_formats_expanded_and_tuples_routing() {
+    let cases: &[(&str, &str)] = &[
+        (
+            "\\pset format asciidoc\n\\pset expanded on\nselect * from t;\n",
+            concat!(
+                r#"
+[cols="h,l",frame="none"]
+|====
+2+^|Record 1
+<l|a >l|1
+<l|b <l|"#,
+                " \n",
+                r#"2+^|Record 2
+<l|a >l|2
+<l|b <l|x
+|====
+"#
+            ),
+        ),
+        (
+            "\\pset format latex\n\\pset expanded on\nselect * from t;\n",
+            concat!(
+                r#"\begin{tabular}{c|l}
+\multicolumn{2}{c}{\textit{Record 1}} \\
+\hline
+a & 1 \\
+b &  \\
+\multicolumn{2}{c}{\textit{Record 2}} \\
+\hline
+a & 2 \\
+b & x \\
+\end{tabular}
+
+\noindent"#,
+                " \n"
+            ),
+        ),
+        (
+            "\\pset format latex-longtable\n\\pset expanded on\nselect * from t;\n",
+            concat!(
+                r#"\begin{tabular}{c|l}
+\multicolumn{2}{c}{\textit{Record 1}} \\
+\hline
+a & 1 \\
+b &  \\
+\multicolumn{2}{c}{\textit{Record 2}} \\
+\hline
+a & 2 \\
+b & x \\
+\end{tabular}
+
+\noindent"#,
+                " \n"
+            ),
+        ),
+        (
+            "\\pset format troff-ms\n\\pset expanded on\nselect * from t;\n",
+            ".LP\n.TS\ncenter;\nc s.\n\\fIRecord 1\\fP\n_\n.T&\nc | l.\na\t1\nb\t\n.T&\nc s.\n\\fIRecord 2\\fP\n_\n.T&\nc | l.\na\t2\nb\tx\n.TE\n.DS L\n.DE\n",
+        ),
+        (
+            "\\pset format asciidoc\n\\pset expanded auto\n\\pset columns 1\nselect * from t;\n",
+            r#"
+[options="header",cols=">l,<l",frame="none"]
+|====
+^l|a ^l|b
+|1 |
+|2 |x
+|====
+
+....
+(2 rows)
+....
+"#,
+        ),
+    ];
+    for (script, expected) in cases {
+        let (rc, out, err) = run_pset_script(script);
+        assert_eq!(rc, 0, "{script}: stderr: {err}");
+        assert_eq!(err, "", "{script}: stderr: {err}");
+        assert_eq!(&out, expected, "{script}");
+    }
+}
+
+#[test]
+fn pset_listing_and_prefixes_cover_new_formats() {
+    for (fmt, prefix) in [
+        ("asciidoc", "as"),
+        ("latex", "l"),
+        ("latex-longtable", "latex-l"),
+        ("troff-ms", "t"),
+    ] {
+        let (rc, out, err) = run_pset_script(&format!("\\pset format {prefix}\n\\pset\n"));
+        assert_eq!(rc, 0, "{fmt}: stderr: {err}");
+        assert_eq!(err, "", "{fmt}: stderr: {err}");
+        assert!(
+            out.contains(&format!("format                   {fmt}\n")),
+            "{fmt}: {out}"
+        );
+    }
+    let (rc, out, err) = run_pset_script("\\pset format l\n\\pset\n");
+    assert_eq!(rc, 0, "stderr: {err}");
+    assert_eq!(err, "", "stderr: {err}");
+    assert!(out.contains("format                   latex\n"), "{out}");
+    let (rc, out, err) = run_pset_script("\\pset format latex-longtable\n\\pset\n");
+    assert_eq!(rc, 0, "stderr: {err}");
+    assert_eq!(err, "", "stderr: {err}");
+    assert!(
+        out.contains("format                   latex-longtable\n"),
+        "{out}"
+    );
+}
+
+const HTML_T_BASIC: &str = "<table border=\"1\">\n  <tr>\n    <th align=\"center\">a</th>\n    <th align=\"center\">b</th>\n  </tr>\n  <tr valign=\"top\">\n    <td align=\"right\">1</td>\n    <td align=\"left\">&nbsp; </td>\n  </tr>\n  <tr valign=\"top\">\n    <td align=\"right\">2</td>\n    <td align=\"left\">x</td>\n  </tr>\n</table>\n<p>(2 rows)<br />\n</p>\n";
+
+#[test]
+fn meta_h_and_html_toggle_and_ordering() {
+    let aligned = " a | b \n---+---\n 1 | \n 2 | x\n(2 rows)\n\n";
+    for script in ["\\H\nselect * from t;\n", "\\html\nselect * from t;\n"] {
+        let (rc, out, err) = run_pset_script(script);
+        assert_eq!(rc, 0, "{script}: stderr: {err}");
+        assert_eq!(err, "", "{script}: stderr: {err}");
+        assert_eq!(out, HTML_T_BASIC, "{script}");
+    }
+    let (rc, out, err) = run_pset_script("\\H\n\\H\nselect * from t;\n");
+    assert_eq!(rc, 0, "stderr: {err}");
+    assert_eq!(err, "", "stderr: {err}");
+    assert_eq!(out, aligned);
+
+    // \H switches any non-html format to html; html toggles back to aligned.
+    let (rc, out, err) = run_pset_script("\\pset format latex\n\\H\nselect * from t;\n");
+    assert_eq!(rc, 0, "stderr: {err}");
+    assert_eq!(err, "", "stderr: {err}");
+    assert_eq!(out, HTML_T_BASIC);
+    let (rc, out, err) = run_pset_script("\\pset format html\n\\H\nselect * from t;\n");
+    assert_eq!(rc, 0, "stderr: {err}");
+    assert_eq!(err, "", "stderr: {err}");
+    assert_eq!(out, aligned);
+
+    // CLI format overrides and script overrides follow argv/script order.
+    let (rc, out, err) =
+        run_pset_script_with_args("\\pset format latex\nselect * from t;\n", &["-H"]);
+    assert_eq!(rc, 0, "stderr: {err}");
+    assert_eq!(err, "", "stderr: {err}");
+    assert!(out.starts_with("\\begin{tabular}{r | l}\n"), "{out}");
+    let (rc, out, err) =
+        run_pset_script_with_args("\\H\nselect * from t;\n", &["-P", "format=asciidoc"]);
+    assert_eq!(rc, 0, "stderr: {err}");
+    assert_eq!(err, "", "stderr: {err}");
+    assert_eq!(out, HTML_T_BASIC);
+    let (rc, out, err) = run_pset_script_with_args(
+        "\\pset format asciidoc\nselect * from t;\n",
+        &["-P", "format=latex"],
+    );
+    assert_eq!(rc, 0, "stderr: {err}");
+    assert_eq!(err, "", "stderr: {err}");
+    assert!(out.starts_with("\n[options=\"header\""), "{out}");
+}
+
+#[test]
+fn meta_c_t_f_commands_parse_and_apply() {
+    // \C sets the same title used by all renderers; unquoted trailing
+    // semicolons are stripped, quoted semicolons are kept.
+    let (rc, out, err) = run_pset_script("\\pset format latex\n\\C 'T & <t>'\nselect * from t;\n");
+    assert_eq!(rc, 0, "stderr: {err}");
+    assert_eq!(err, "", "stderr: {err}");
+    assert!(
+        out.starts_with("\\begin{center}\nT \\& \\textless{}t\\textgreater{}\n\\end{center}\n\n\\begin{tabular}"),
+        "{out}"
+    );
+    let (rc, out, err) = run_pset_script("\\pset format asciidoc\n\\C foo;\nselect * from t;\n");
+    assert_eq!(rc, 0, "stderr: {err}");
+    assert_eq!(err, "", "stderr: {err}");
+    assert!(out.starts_with("\n.foo\n"), "{out}");
+    let (rc, out, err) = run_pset_script("\\pset format asciidoc\n\\C 'foo;'\nselect * from t;\n");
+    assert_eq!(rc, 0, "stderr: {err}");
+    assert_eq!(err, "", "stderr: {err}");
+    assert!(out.starts_with("\n.foo;\n"), "{out}");
+    let (rc, out, err) =
+        run_pset_script("\\pset format asciidoc\n\\C foo\n\\C\nselect * from t;\n");
+    assert_eq!(rc, 0, "stderr: {err}");
+    assert_eq!(err, "", "stderr: {err}");
+    assert!(out.starts_with("\n[options="), "{out}");
+
+    // \T sets/unsets HTML table attributes (empty string is distinct).
+    let (rc, out, err) = run_pset_script("\\pset format html\n\\T class=x\nselect * from t;\n");
+    assert_eq!(rc, 0, "stderr: {err}");
+    assert_eq!(err, "", "stderr: {err}");
+    assert!(out.starts_with("<table border=\"1\" class=x>\n"), "{out}");
+    let (rc, out, err) =
+        run_pset_script("\\pset format html\n\\T class=x\n\\T\nselect * from t;\n");
+    assert_eq!(rc, 0, "stderr: {err}");
+    assert_eq!(err, "", "stderr: {err}");
+    assert_eq!(out, HTML_T_BASIC);
+    let (rc, out, err) = run_pset_script("\\pset format html\n\\T ''\nselect * from t;\n");
+    assert_eq!(rc, 0, "stderr: {err}");
+    assert_eq!(err, "", "stderr: {err}");
+    assert!(out.starts_with("<table border=\"1\" >\n"), "{out}");
+
+    // \f sets the unaligned field separator (clearing fieldsep_zero) and
+    // CLI -F can be overridden by a later script \f.
+    let (rc, out, err) = run_pset_script(
+        "\\pset format unaligned\n\\pset tuples_only on\n\\f ,\nselect * from t;\n",
+    );
+    assert_eq!(rc, 0, "stderr: {err}");
+    assert_eq!(err, "", "stderr: {err}");
+    assert_eq!(out, "1,\n2,x\n");
+    let (rc, out, err) = run_pset_script_with_args(
+        "\\pset format unaligned\n\\pset tuples_only on\nselect * from t;\n",
+        &["-F", ","],
+    );
+    assert_eq!(rc, 0, "stderr: {err}");
+    assert_eq!(err, "", "stderr: {err}");
+    assert_eq!(out, "1,\n2,x\n");
+    let (rc, out, err) = run_pset_script_with_args(
+        "\\pset format unaligned\n\\pset tuples_only on\n\\f ;\nselect * from t;\n",
+        &["-F", ","],
+    );
+    assert_eq!(rc, 0, "stderr: {err}");
+    assert_eq!(err, "", "stderr: {err}");
+    assert_eq!(out, "1;\n2;x\n");
+    let (rc, out, err) = run_pset_script(
+        "\\pset format unaligned\n\\pset tuples_only on\n\\pset fieldsep_zero\n\\f ,\nselect * from t;\n",
+    );
+    assert_eq!(rc, 0, "stderr: {err}");
+    assert_eq!(err, "", "stderr: {err}");
+    assert_eq!(out, "1,\n2,x\n");
+}
+
+#[test]
+fn meta_commands_verbose_messages_and_extra_arg_warnings() {
+    let (rc, out, err) = run_pset_script_verbose(
+        "\\H\n\\C 'My Title'\n\\T class=x\n\\f ,\n\\pset format latex\n",
+        &[],
+    );
+    assert_eq!(rc, 0, "stderr: {err}");
+    assert_eq!(err, "", "stderr: {err}");
+    assert_eq!(
+        out,
+        "Output format is html.\n\
+Title is \"My Title\".\n\
+Table attributes are \"class=x\".\n\
+Field separator is \",\".\n\
+Output format is latex.\n"
+    );
+
+    let (rc, out, err) = run_pset_script_verbose("\\C\n\\T\n\\f\n\\pset fieldsep_zero\n\\f\n", &[]);
+    assert_eq!(rc, 0, "stderr: {err}");
+    assert_eq!(err, "", "stderr: {err}");
+    assert_eq!(
+        out,
+        "Title is unset.\n\
+Table attributes unset.\n\
+Field separator is \"|\".\n\
+Field separator is zero byte.\n\
+Field separator is zero byte.\n"
+    );
+
+    // Extra arguments after a successful command are reported and ignored,
+    // matching C's HandleSlashCmds diagnostics.
+    let (rc, out, err) = run_pset_script(
+        "\\pset title T extra\n\\C Title two\n\\T class=x more\n\\f , x\n\\H bogus\n",
+    );
+    assert_eq!(rc, 0, "stderr: {err}");
+    assert_eq!(out, "");
+    assert_eq!(
+        err,
+        "\\pset: extra argument \"extra\" ignored\n\
+\\C: extra argument \"two\" ignored\n\
+\\T: extra argument \"more\" ignored\n\
+\\f: extra argument \"x\" ignored\n\
+\\H: extra argument \"bogus\" ignored\n"
+    );
 }

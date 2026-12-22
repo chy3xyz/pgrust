@@ -1,6 +1,6 @@
 # psql `\pset` and output-format CLI compatibility
 
-Status: W36 deliverable (2026-12-22), extended by W59 (2026-12-22), W61 (2026-12-22), and W62 (2026-12-22).
+Status: W36 deliverable (2026-12-22), extended by W59 (2026-12-22), W61 (2026-12-22), W62 (2026-12-22), and W65 (2026-12-22).
 This documents the `\pset` meta-command and the output-format CLI flags
 implemented in the pgrust `psql` port
 (`crates/bin/psql/src/{args.rs,commands.rs,print.rs,main.rs}`), what they
@@ -27,18 +27,20 @@ wired to the same `do_pset`/`PrintOptions` implementation as the meta-command.
 
 No-argument `\pset` prints the full C psql parameter list in the same order
 and `%-24s %s` format as `pset_value_string` (`psql.out` lines 444-466),
-including defaults for parameters whose output format is not implemented
-(`unicode_*_linestyle`, `xheader_width`, `pager`). Option names are matched
-exactly like C `do_pset` (lowercase plus the C aliases `t`/`tuples_only`,
-`x`/`expanded`/`vertical`, `C`/`title`, `T`/`tableattr`); values use C's
-case-insensitive prefix/boolean parsing (`ParseVariableBool`: `true/false`,
-`yes/no`, `on/off`, `1/0` and unique prefixes; `o` is rejected for `on/off`,
-`of` is accepted for `off`).
+including defaults for parameters whose behavior is stored only (`pager`).
+Option names are matched exactly like C `do_pset` (lowercase plus the C
+aliases `t`/`tuples_only`, `x`/`expanded`/`vertical`, `C`/`title`,
+`T`/`tableattr`); values use C's case-insensitive prefix/boolean parsing
+(`ParseVariableBool`: `true/false`, `yes/no`, `on/off`, `1/0` and unique
+prefixes; `o` is rejected for `on/off`, `of` is accepted for `off`).
+Extra arguments after a successful command produce C's
+`\<cmd>: extra argument "<arg>" ignored` warnings (implemented for `\pset`,
+`\H`/`\html`, `\C`, `\T`, `\f`, `\t`, `\x`, and `\a`).
 
 | Option | Behavior |
 | --- | --- |
 | `null STRING` | Stored and rendered in all formats (including CSV); no value leaves it unchanged. |
-| `format aligned\|unaligned\|csv\|html\|wrapped` | Implemented; C-style prefix matching including ambiguity errors (`a` matches `aligned`/`asciidoc`; `h` selects `html`). `wrapped` shrinks columns using C's max/average-ratio algorithm and wraps at `columns`. `html` renders HTML tables (`print_html_text`/`print_html_vertical`). |
+| `format aligned\|asciidoc\|csv\|html\|latex\|latex-longtable\|troff-ms\|unaligned\|wrapped` | Implemented for all C formats; C-style prefix matching including ambiguity errors (`a` matches `aligned`/`asciidoc`; `l` selects `latex`; `latex-l`/`latex-longtable` select the special longtable format; `T` selects `troff-ms`). `wrapped` shrinks columns using C's max/average-ratio algorithm and wraps at `columns`. `html`, `asciidoc`, `latex`, `latex-longtable`, and `troff-ms` render the C formats described below. |
 | `tuples_only` / `t [BOOL]` | Implemented; no value toggles. Suppresses headers, titles, footers and command tags (CSV vertical output keeps headers, matching C `print_csv_vertical`). |
 | `expanded` / `x` / `vertical [on\|off\|auto]` | Implemented; no value toggles. `auto` switches aligned output to vertical when `columns` is smaller than the natural width (multi-column results); CSV treats only `on` as vertical. |
 | `border N` | Implemented for aligned and expanded output: 0 (no borders, space separator), 1 (ASCII rules, default), 2 (full `+-|` box). Other values clamp to 2 like print.c. |
@@ -53,8 +55,8 @@ case-insensitive prefix/boolean parsing (`ParseVariableBool`: `true/false`,
 | `numericlocale [BOOL]` | Implemented: right-aligned numeric cells are grouped using `localeconv()` exactly like `print.c`'s `format_numeric_locale`/`setDecimalLocale`. Applied before rendering, including CSV, as C's `printQuery` does. |
 | `pager [on\|off\|always]` | Stored/reported and toggled like C; this port has no pager, so the setting has no rendering effect (safe for scripts that say `\pset pager off`). |
 | `pager_min_lines N` | Parsed with C `ParseVariableNum` base-0 rules and stored/reported. |
-| `tableattr` / `T [STRING]` | Stored/reported and applied to HTML output as raw attributes after `<table border="N"` (no value unsets; `''` prints a trailing space like C). No effect on non-HTML formats. |
-| `title` / `C [STRING]` | Stored/reported; sets the query-result title line (no value unsets), rendered as an escaped `<caption>` in HTML. Titles/footers are ignored by CSV like C. |
+| `tableattr` / `T [STRING]` | Stored/reported and applied to HTML output as raw attributes after `<table border="N"`; also supplies `p{<width>\textwidth}` column widths for left-aligned `latex-longtable` columns (no value unsets; `''` is an empty string distinct from unset and prints a trailing space in HTML like C). Ignored by other formats. Also set by `\T`. |
+| `title` / `C [STRING]` | Stored/reported; sets the query-result title line (no value unsets), rendered per format: centered/raw in aligned/asciidoc/troff, escaped `<caption>` in HTML, LaTeX `\begin{center}`/longtable captions. Titles/footers are ignored by CSV like C. Also set by `\C`. |
 | `unicode_border_linestyle`, `unicode_column_linestyle`, `unicode_header_linestyle` | Implemented (`single`/`double`), selecting the box-drawing joins used by `linestyle unicode` (all 8 combinations match C). |
 | `xheader_width full\|column\|page\|N` | Implemented: `full` (default), `column` (record header stops above the first column), `page` (truncates record header to `columns`), or a positive/negative exact width (stored/reported as the decimal number, like C; `0`/non-numeric is rejected with C's error). |
 
@@ -125,6 +127,71 @@ printer with C `print_aligned_text`/`print_aligned_vertical` wrapping logic:
   follow C argv ordering; `-T`/`--table-attr`/`\pset tableattr` apply to HTML
   and are ignored by other formats.
 
+### Asciidoc, LaTeX, longtable, and troff-ms formats (W65)
+
+`\pset format asciidoc`, `latex`, `latex-longtable`, and `troff-ms` (or
+`-P format=...`) render via ports of the corresponding `print.c` functions
+for both horizontal and expanded (`\x`) tables:
+
+- **asciidoc** (`print_asciidoc_text`/`print_asciidoc_vertical`): leading
+  blank line, `.title` line (raw title), `[options="header",cols="..."]`
+  table header with right columns `>l` and others `<l`, border 0/1/2 frame
+  options (`frame="none",grid="none"` / `frame="none"` / `frame="all",grid="all"`;
+  other border values omit the frame suffix like C), `|====` markers, `^l|`
+  headers and `|` cells, escaping `|` as `\|`, whitespace-only cells leave
+  C's protected spaces, default/explicit footers in a `....` literal block
+  for horizontal output. Expanded output emits `2+^|Record N` (or `2+|` in
+  tuples-only), `<l|header <l|` / `>l|` rows, explicit footers only, and
+  ignores expanded-auto.
+- **latex** (`print_latex_text`/`print_latex_vertical`): optional escaped
+  `\begin{center}` title, `\begin{tabular}{...}` with alignments and border
+  pipes, escaped `\textit{...}` headers, `\\` row endings, border 2 bottom
+  `\hline` and border 3 per-row `\hline`, escaped default/explicit footers
+  after `\end{tabular}\n\n\noindent `; escaping matches
+  `latex_escaped_print` (`# $ % & < > \ ^ _ { | } ~` and newline -> `\\`).
+  Expanded output uses two columns (`c|l` / `|c|l|` / `cl`) with
+  `\textit{Record N}` header rows and explicit footers only.
+- **latex-longtable** (`print_latex_longtable_text`, expanded delegates to
+  latex vertical): `\begin{longtable}{...}`, `\small\textbf{\textit{...}}`
+  first/secondary heads, `\toprule`/`\midrule`/`\bottomrule`,
+  `\caption[...]` continued/final captions when a title is set, border 3
+  per-row ` \hline`, `\raggedright{...}` cells with `\n&\n` separators and
+  ` \tabularnewline`. `tableattr` tokens split on spaces/tabs/newlines become
+  `p{<token>\textwidth}` for left-aligned columns (repeating the last
+  token; right-aligned columns stay `r`). Longtable prints no footers.
+- **troff-ms** (`print_troff_ms_text`/`print_troff_ms_vertical`): `.LP`/`.TS`
+  table preamble with `center;` or `center box;`, alignment specs joined by
+  ` | `, `\fI`/`\fP` italic headers followed by `_`, tab-separated escaped
+  cells (escaping `\` as `\(rs`), `.TE`/`.DS L` footer block, title in
+  `.DS C ... .DE`; expanded output emits `c s.`/`.T&`/`c l.` or `c | l.`
+  layout switches and `\fIRecord N\fP`, tuples-only adds `c l;` and prints
+  explicit footers only.
+
+Titles/footers/tableattr are output where C outputs them; `tuples_only`
+suppresses headers/titles/default footers per format, `expanded auto` stays
+horizontal for these non-aligned formats (C only checks `expanded == 1`), and
+`null` replacement is applied before escaping/blank checks. Border values
+follow C's `unsigned short` conversion and per-format clamping.
+
+### Meta-commands `\H`/`\html`, `\C`, `\T`, `\f` (W65)
+
+- `\H` / `\html` toggles HTML output: switches to `format html` unless
+  already HTML, in which case switches to `aligned`; prints
+  `Output format is html.` / `Output format is aligned.` unless quiet.
+- `\C [STRING]` sets the query-result title (`\pset title`), or unsets it
+  when no argument is given; prints `Title is "..."`/`Title is unset.` unless
+  quiet. Its argument is scanned with C's trailing-unquoted-semicolon stripping
+  (so `\C foo;` sets `foo`, while `\C 'foo;'` keeps the semicolon).
+- `\T [STRING]` sets HTML/table attributes (`\pset tableattr`) or unsets
+  them with no argument; prints `Table attributes are "..."` /
+  `Table attributes unset.` unless quiet.
+- `\f [STRING]` sets the unaligned field separator (`\pset fieldsep`,
+  clearing `fieldsep_zero`); with no argument it reports the current separator
+  (`Field separator is "|".` / `Field separator is zero byte.`) like C.
+- Script meta-commands run after CLI flags, so later `\pset`/`\H`/`\C`/
+  `\T`/`\f` override `-H`/`-P`/`-T`/`-F` and each other in input order.
+  Invalid values and extra arguments follow C diagnostics.
+
 ### Line styles (W61)
 
 The three C `printTextFormat` styles are ported as data tables:
@@ -148,38 +215,36 @@ unaligned output).
 
 | CLI option | Behavior |
 | --- | --- |
-| `-P, --pset=VAR[=ARG]` | Shared with `\pset` via `do_pset_impl`. Splits at the first `=` only; no `=` passes no value (toggles boolean options such as `-P expanded`, and is a no-op for options without values). Runs quietly (no info lines), like C's `do_pset(..., true)`. Supports `-P VAR=ARG`, `-PVAR=ARG`, `--pset=VAR=ARG`, and `--pset VAR=ARG`; multiple `-P` options apply in order. On error prints C-shaped `psql: error: ...` diagnostic(s) plus `psql: error: could not set printing parameter "<param>"` and exits 1 before connecting. |
+| `-P, --pset=VAR[=ARG]` | Shared with `\pset` via `do_pset_impl`, including all output formats. Splits at the first `=` only; no `=` passes no value (toggles boolean options such as `-P expanded`, and is a no-op for options without values). Runs quietly (no info lines), like C's `do_pset(..., true)`. Supports `-P VAR=ARG`, `-PVAR=ARG`, `--pset=VAR=ARG`, and `--pset VAR=ARG`; multiple `-P` options apply in order. On error prints C-shaped `psql: error: ...` diagnostic(s) plus `psql: error: could not set printing parameter "<param>"` and exits 1 before connecting. |
 | `-F, --field-separator=STRING` | Sets `fieldsep` and clears `fieldsep_zero` (C `-F`). |
 | `-R, --record-separator=STRING` | Sets `recordsep` and clears `recordsep_zero` (C `-R`). |
 | `-z, --field-separator-zero` | Sets zero-byte field separator; later `-F` restores an explicit separator. |
 | `-0, --record-separator-zero` | Sets zero-byte record separator; later `-R` restores an explicit separator. |
 | `--csv` | Sets `format csv`. |
 | `-w, --no-password` | Accepted as a no-op: C sets `getPassword = TRI_NO`; this port never prompts for a password, so behavior is equivalent. |
-| `-T, --table-attr=TEXT` | Implemented in argv order (`popt.tableattr = TEXT`), stored/reported by `\pset tableattr`, and applied to HTML output; text/CSV output is unchanged. |
-| `-H, --html` | Selects the HTML output format; like C it can be overridden by a later `-P format=...`, `-A`, or `--csv` (and overrides an earlier format option). |
+| `-T, --table-attr=TEXT` | Implemented in argv order (`popt.tableattr = TEXT`), stored/reported by `\pset tableattr`, applied to HTML output and `latex-longtable` column widths; other formats ignore it. |
+| `-H, --html` | Selects the HTML output format; like C it can be overridden by a later `-P format=...`, `-A`, or `--csv` (and overrides an earlier format option). Script `\H`/`\html` toggles after argv parsing. |
 | `-W, --password` | Parsed and evaluated after all options so a later `-w` overrides it like C; if still active it exits 1 with `psql: error: -W/--password prompting is not supported by this psql port (set PGPASSWORD instead)`. |
 
 `--help`/`-?` text lists these output-format and connection options
 (including `-T`, `-H` and `-W`) and the supported `\pset` formats
-(`aligned|csv|html|unaligned|wrapped`), line styles, and `xheader_width`
-values.
+(`aligned|asciidoc|csv|html|latex|latex-longtable|troff-ms|unaligned|wrapped`),
+line styles, and `xheader_width` values.
 
 ## Explicitly unsupported (clear errors, no silent wrong output)
 
-- `format` values other than `aligned`/`unaligned`/`csv`/`html`/`wrapped`:
-  `asciidoc`, `latex`, `latex-longtable`, `troff-ms` return
-  `\pset: format "<name>" is not supported by this psql port (supported formats: aligned, csv, html, unaligned, wrapped)`.
-  Unknown values return C's allowed-formats error.
 - `-W/--password` without a later `-w` returns the clear prompting-unsupported
   error above (exit 1 before connecting).
 - Pager options are parsed/stored only; this port has no pager (`pager`/`pager_min_lines` have no rendering effect).
 - Unknown options return `\pset: unknown option: <param>`; invalid
-  booleans/numbers/csv separators/xheader widths/line styles return the
-  corresponding C-shaped error.
+  format/booleans/numbers/csv separators/xheader widths/line styles return
+  the corresponding C-shaped error. `latex-longtable` is the intentional
+  special case after `latex` so `l` resolves to `latex` and `latex-*` to
+  `latex-longtable`, matching C.
 
 ## Tests
 
-Commands run in the worktree `/Users/nx3/ws_outrepo/pgrust-wt/w62-psql-html`:
+Commands run in the worktree `/Users/nx3/ws_outrepo/pgrust-wt/w65-psql-formats2`:
 
 ```bash
 cargo test --locked --offline -p psql
@@ -188,9 +253,10 @@ cargo xtask check test-registry
 cargo fmt -p psql -- --check
 ```
 
-Result: `78 passed` unit tests + `40 passed` integration tests, 0 failed;
-`cargo build --locked --offline -p psql` succeeds; test-registry guard passes;
-`cargo fmt -p psql -- --check` passes.
+Result (W65): `84 passed` unit tests + `46 passed` integration tests, 0 failed;
+`cargo build --locked --offline -p psql` succeeds; `cargo xtask check
+test-registry` passes; `cargo fmt -p psql -- --check` passes; `git diff --check`
+passes.
 
 W36 added:
 
@@ -262,6 +328,28 @@ W62 added:
 - `tests/argv.rs` updated: `-H`/`--html`/`-P format=html` accepted before
   connecting and override ordering preserved; `-W`/`--password` still reports
   its clear unsupported error.
+
+W65 added:
+
+- `print.rs` unit tests: exact C output for `asciidoc` horizontal/vertical
+  (escaping `|`, title, border frame options, tuples-only, blank/whitespace
+  cells, multiline UTF-8 cells, empty results, explicit footers);
+  `latex` text/vertical (borders 0/1/2/3, title, `latex_escaped_print`
+  specials/newlines, expanded layout switches, explicit footers);
+  `latex-longtable` (tableattr token splitting/repetition, border 0/1/2/3,
+  caption/footer/head rules, empty results, expanded delegation);
+  `troff-ms` text/vertical (borders 0/1/2, title escaping, `\(rs`, expanded
+  `c s.`/`.T&`/`c l.` transitions, tuples-only, explicit footers, empty).
+- `commands.rs` unit tests updated for all C format names/prefixes and
+  ambiguity, `format_name`, and `scan_option` trailing-semicolon stripping
+  (including quoted semicolons and empty quoted args).
+- `tests/pset.rs` fake-wire integration tests for all four new formats
+  horizontal/expanded/tuples-only/auto, format listing/prefixes, `\H`/
+  `\html` toggles and CLI ordering, `\C` (set/quote/unset/semicolon
+  stripping), `\T` (set/empty/unset), `\f` (set/CLI override/fieldsep_zero),
+  verbose info messages, and extra-argument warnings.
+- `tests/argv.rs` extended to accept `-P format=asciidoc|latex|
+  latex-longtable|troff-ms` before connecting.
 
 ## Live validation
 
@@ -363,27 +451,50 @@ results), ran 161 scripts (`-X -q`, `PGCLIENTENCODING=UTF8`, `LC_ALL=C`):
   validation/abbreviation cases (`format h`, `format a` ambiguity, `format
   bogus`) were byte-identical.
 
+### 6. W65 side-by-side new formats and meta-commands vs official psql 18.7
+
+Using the installed official Homebrew `psql` 18.7 (`/Users/nx3/hb/bin/psql`)
+and the W65 built pgrust `psql` against the same disposable Python PG v3 fake
+wire server (SSLRequest refusal, AuthenticationOk, ParameterStatus, simple
+query `T`/`D`/`C`/`Z`; datasets covering NULLs, quotes/CSV-special/escaped
+characters, multiline headers/cells, UTF-8 `日本`/`β`, whitespace/blank cells,
+single-row, empty and multi-row tables), ran 313 scripts (`-X -q` or verbose
+where testing info output, `PGCLIENTENCODING=UTF8`, `LC_ALL=C`):
+
+- **313 / 313 cases byte-identical on stdout, stderr, and exit code.**
+- Matrix covered `format asciidoc|latex|latex-longtable|troff-ms` across five
+  datasets; border 0/1/2/3/4/-1; expanded on/auto and tuples-only; `footer
+  off`; NULL display (including empty/blank); titles (empty, special-escaped,
+  newline and variable-expanded); `tableattr` (empty, repeated widths, tabs/
+  newlines); non-quiet `\pset` listing/info; `\H`/`\html` toggles and
+  `\pset format` overrides; `\C` set/empty/unset/quoted & unquoted trailing
+  semicolons; `\T` set/empty/unset; `\f` set/no-arg/`fieldsep_zero`/quoted
+  separator; CLI `-H`/`-P format=...`/`-T`/`-F`/`-z` ordering; format prefix
+  validation including `as`, `l`, `latex-l`, `t`, ambiguous `a`, and invalid
+  `bogus`; and extra-argument warnings for `\pset`, `\C`, `\T`, `\f`, `\H`,
+  and `\html`.
+- This closes the 8 remaining formats/meta-command diffs noted in the W62
+  comparison (W62's 153/161 and W61's 1,081/1,086 results remain historical;
+  the format-policy diffs they recorded are now implemented and covered by the
+  W65 matrix).
+
 ## Remaining psql compatibility gaps
 
-- Output formats `asciidoc`, `latex`, `latex-longtable`, `troff-ms` are not
-  rendered (`format html`/`wrapped` and all line styles are now implemented).
-  `psql.sql` still needs those remaining output formats, plus `\g
-  (format=...)` options, extended-query meta commands, etc.
 - `-W/--password` is parsed with a clear unsupported error (interactive
-  password prompting is not implemented). The `\H`/`\html`, `\T`, `\C`,
-  and `\f` meta-commands are not implemented (the equivalent `\pset`
-  options and `-H`/`-T` CLI flags are). No pager is implemented (pager options
-  are stored only); terminal `$COLUMNS`/ioctl width detection is not
+  password prompting is not implemented). No pager is implemented (pager
+  options are stored only); terminal `$COLUMNS`/ioctl width detection is not
   implemented (only `\pset columns` drives widths).
-- Other meta-commands remain unimplemented or deliberately unsupported:
-  `\f`, `\C`, `\T`, `\H`, `\g`/`\gx` options, `\gset`, `\gexec`, `\gdesc`,
+- `\g`/`\gx` `(pset-option=...)` options, `\gset`, `\gexec`, `\gdesc`,
   `\copy`, `\watch`, `\if`/`\elif`/`\else`/`\endif`, `\bind` family, `\o`,
-  `\qecho`, `\warn`, `\cd`, `\getenv`, `\setenv`, `\prompt`, `\!`, `\h`.
-- Non-interactive error prefix/locus formatting, extra-argument warnings for
-  `\pset`, and psqlrc handling are not fully aligned with C psql; existing
-  behavior was preserved.
-- Recommended next task: implement the remaining output formats (`asciidoc`,
-  `latex`, `latex-longtable`, `troff-ms`) and wire the small `\H`/`\T`/
-  `\C`/`\f` meta-commands to finish the `psql.sql` output-format section;
-  after that, `\g` options and `\gset`/`\gexec`/`\copy`/`\watch`/`\if`
-  family are the other large psql regression gap.
+  `\qecho`, `\warn`, `\cd`, `\getenv`, `\setenv`, `\prompt`, `\!`, `\h`,
+  extended-query/pipeline meta commands, and `\d` families beyond the
+  current implementation remain unimplemented or deliberately unsupported.
+- Non-interactive error prefix/locus formatting (the `psql:file:line:` prefix
+  some C diagnostics carry) and psqlrc handling are not fully aligned with C
+  psql; existing behavior was preserved. Extra-argument warnings are
+  implemented for `\pset`, `\H`/`\html`, `\C`, `\T`, `\f`, `\t`, `\x`, and
+  `\a`; other commands still ignore trailing arguments without C's warning.
+- Recommended next task: implement `\g`/`\gx` options and
+  `\gset`/`\gexec`/`\copy`/`\watch`/`\if` family, the next large psql
+  regression gap now that all output formats and formatting meta-commands are
+  in place.

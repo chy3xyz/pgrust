@@ -591,10 +591,10 @@ Connection options:\n\
   -w, --no-password        never prompt for password\n\
   -W, --password           force password prompt (unsupported; use PGPASSWORD)\n\n\
 \\pset supported options: border (0-2), columns, csv_fieldsep, expanded\n\
-(on|off|auto), fieldsep, fieldsep_zero, footer, format (aligned|csv|html|unaligned|wrapped),\n\
-linestyle (ascii|old-ascii|unicode), null, numericlocale, pager, pager_min_lines,\n\
-recordsep, recordsep_zero, tableattr, title, tuples_only, unicode_*_linestyle,\n\
-xheader_width (full|column|page|N). Other formats report a clear error."
+(on|off|auto), fieldsep, fieldsep_zero, footer, format (aligned|asciidoc|csv|html|\n\
+latex|latex-longtable|troff-ms|unaligned|wrapped), linestyle (ascii|old-ascii|unicode),\n\
+null, numericlocale, pager, pager_min_lines, recordsep, recordsep_zero, tableattr,\n\
+title, tuples_only, unicode_*_linestyle, xheader_width (full|column|page|N)."
                 );
                 return;
             }
