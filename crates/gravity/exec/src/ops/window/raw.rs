@@ -15,7 +15,7 @@ pub(super) fn pull(mut frame: Frame, members: &[u16]) -> gravity_driver::Result<
     // SAFETY: the frame is the runner's, published on this thread while it runs the program (gravity_parallel `publish`,
     // whose guard takes it back on every exit); this call is inside one of its calls (the window object's, from the reader
     // pipeline on the leader), and nothing else uses the frame while the members run.
-    unsafe { frame.as_mut() }.pull_members(members, 1)
+    crate::raw::frame_on_demand(&mut frame).pull_members(members, 1)
 }
 
 /// D4237: pulled set `members` re-armed through the runner's frame (`OnDemand::rearm_pulled`, the CTE re-arm's entry): a
@@ -23,7 +23,7 @@ pub(super) fn pull(mut frame: Frame, members: &[u16]) -> gravity_driver::Result<
 pub(super) fn rearm(mut frame: Frame, members: &[u16]) -> gravity_driver::Result<()> {
     // SAFETY: as `pull`: the runner's frame, published on this thread while it runs the program; this call is inside one of
     // its calls (the rerun set's run, from its owner on the leader), and nothing else uses the frame meanwhile.
-    unsafe { frame.as_mut() }.rearm_pulled(members)
+    crate::raw::frame_on_demand(&mut frame).rearm_pulled(members)
 }
 
 /// D4237: each window whose handle word is in `windows` re-armed (hosts `WinObj::rearm`). `ctx` is the caller's context,
@@ -40,12 +40,7 @@ pub(crate) fn rearm_windows(ctx: *mut Ctx, windows: &[usize]) -> PgResult<()> {
     }
     for &h in windows {
         // SAFETY: the caller's bound context (above); its params hold the handle words
-        let w = unsafe {
-            *(*(ctx as *const u8)
-                .add(gravity_abi::ctx::hdr::PARAMS)
-                .cast::<*const u64>())
-            .add(h)
-        };
+        let w = crate::raw::ctx_param(ctx, h);
         // SAFETY: a nonzero handle word is the window object's cell exec's prepare laid (`rearm_at` checks its magic first)
         unsafe { gravity_hosts::ops::window::object::rearm_at(w) }?;
     }

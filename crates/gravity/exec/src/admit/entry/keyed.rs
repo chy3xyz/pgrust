@@ -66,7 +66,9 @@ pub fn forsake(home: usize, key: Option<PlanKey>, a: Box<Admitted>) {
     let mut a = Some(a);
     let _ = crate::admit::reentry::enter(None, None, false, |b, depth| {
         if depth == home {
-            b.drop_admission(key, a.take().expect("once"));
+            if let Some(a) = a.take() {
+                b.drop_admission(key, a);
+            }
         }
     });
     if let Some(a) = a {
@@ -85,7 +87,9 @@ pub fn release(
     let mut served = Some(a); // D1216: boxed since its take (or its admission): never copied back into a box
     let _ = crate::admit::reentry::enter(None, None, false, |b, depth| {
         if depth == home {
-            give_back(b, key, cplan, pstmt, served.take().expect("once"));
+            if let Some(a) = served.take() {
+                give_back(b, key, cplan, pstmt, a);
+            }
         }
     });
     // D3346: off its home level, retired there

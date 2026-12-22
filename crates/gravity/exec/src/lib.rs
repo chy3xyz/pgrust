@@ -30,6 +30,7 @@ pub use gravity_hosts::membroker::view::BROKER_BUILTINS as MEMBROKER_BUILTINS;
 pub use gravity_program::cost::runtime::{MAX_EXECS, MAX_PLANS, PREWARM_IMAGE_CHUNK};
 pub use runner::ExecSlot;
 pub use shapes::{Admitted, KeySrc};
+mod bytes;
 pub mod inputs;
 pub mod ops;
 pub mod pulled;
@@ -993,7 +994,9 @@ impl Backend {
         if !self.pinned(i) {
             return false;
         }
-        let key = self.plans[i].as_ref().map(|s| s.key).expect("pinned");
+        let Some(key) = self.plans.get(i).and_then(Option::as_ref).map(|s| s.key) else {
+            return false;
+        };
         self.execs
             .iter_mut()
             .flatten()

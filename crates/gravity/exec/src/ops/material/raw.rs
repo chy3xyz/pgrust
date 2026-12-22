@@ -34,18 +34,13 @@ pub(crate) fn restart_spools(ctx: *mut Ctx, spools: &[usize]) -> PgResult<()> {
     for &h in spools {
         // SAFETY: the caller's bound context (above); its params hold the handle words, a nonzero one the spool cell's head,
         // its magic checked before any other read
-        let o = unsafe {
-            *(*(ctx as *const u8)
-                .add(gravity_abi::ctx::hdr::PARAMS)
-                .cast::<*const u64>())
-            .add(h)
-        } as *const abi::Head;
+        let o = crate::raw::ctx_param(ctx, h) as *const abi::Head;
         // SAFETY: as above: a nonzero handle word is a laid cell's head
-        if o.is_null() || unsafe { (*o).magic } != abi::SPOOL_MAGIC {
+        if o.is_null() || crate::raw::head_magic(o.cast()) != abi::SPOOL_MAGIC {
             return Err(glue::internal("gravity: m8_rerun: a re-armed CTE's spool handle word is not its spool (setop_rec-0043)"));
         }
         // SAFETY: the head is a spool cell's (magic checked), the first field of a live `SpoolObj` (repr(C))
-        restart(unsafe { &*o.cast::<SpoolObj>() })?;
+        restart(crate::raw::ref_at(o.cast::<SpoolObj>()))?;
     }
     Ok(())
 }
@@ -61,6 +56,18 @@ const MAX_RECORD: u64 = {
 
 /// Where a region comes from: the execution's statement through the calling ctx (`object_region`), or a test's pool.
 pub(crate) type Draw = unsafe fn(*mut Ctx, usize) -> Option<RegionBuf>;
+
+/// Call the region draw callback (caller contract: `ctx` is the execution's bound context, live for the call).
+fn drawn(draw: Draw, ctx: *mut Ctx, bytes: usize) -> Option<RegionBuf> {
+    // SAFETY: caller contract above.
+    unsafe { draw(ctx, bytes) }
+}
+
+/// A shared temp-file mapping of `bytes` through the driver's road (caller contract: `ctx` is the bound context).
+fn map_object(ctx: *mut Ctx, bytes: usize) -> gravity_driver::Result<Option<TempMap>> {
+    // SAFETY: caller contract above.
+    unsafe { gravity_driver::hostimpl::arena::object_map(ctx, bytes) }
+}
 
 /// The cell and the runtime state behind it (`h` points at the cell, the first field).
 #[repr(C)]
@@ -149,8 +156,8 @@ struct Road {
 
 impl Road {
     /// A whole mapping of `bytes`; `None` without a file road.
-    unsafe fn map(ctx: *mut Ctx, bytes: usize) -> PgResult<Option<TempMap>> {
-        gravity_driver::hostimpl::arena::object_map(ctx, bytes).map_err(glue::pg_error)
+    fn map(ctx: *mut Ctx, bytes: usize) -> PgResult<Option<TempMap>> {
+        map_object(ctx, bytes).map_err(glue::pg_error)
     }
 
     /// The spool took the road (a mapping is held).
@@ -168,7 +175,7 @@ impl Road {
     }
 
     /// `bytes` (rounded up to 8) from the newest mapping, or a new one when it has no room; `None` without a file road.
-    unsafe fn carve(&mut self, ctx: *mut Ctx, bytes: usize) -> PgResult<Option<usize>> {
+    fn carve(&mut self, ctx: *mut Ctx, bytes: usize) -> PgResult<Option<usize>> {
         let bytes = bytes.next_multiple_of(8);
         if self.end - self.at < bytes {
             let want = self
@@ -298,7 +305,7 @@ pub(crate) fn new_owned(rec: u64, draw: Draw) -> PgResult<Box<OwnedObj>> {
 pub(crate) fn seal(o: &OwnedObj, ctx: *mut Ctx, wide: Option<u16>) -> gravity_driver::Result<()> {
     use gravity_driver::Error;
     // SAFETY: no owner runs (the fill pipeline completed); the leader alone reads and writes the object here.
-    let sp = unsafe { &mut *o.spools.get() };
+    let sp = crate::raw::mut_at(o.spools.get());
     let rec = sp.cell.rec;
     let total: u64 = sp.slots.iter().map(|s| s.n).sum();
     let bytes = total
@@ -353,12 +360,9 @@ pub(crate) fn seal(o: &OwnedObj, ctx: *mut Ctx, wide: Option<u16>) -> gravity_dr
     let mut merged = match bytes {
         0 => None,
         // SAFETY: the leader's bound ctx (the caller's), as any grow's; past the pool's refusal a temp file (D3236, `Road`)
-        n => Some(match unsafe { (o.draw)(ctx, n) } {
+        n => Some(match drawn(o.draw, ctx, n) {
             Some(r) => Buf::Pool(r),
-            None => Buf::File(
-                unsafe { gravity_driver::hostimpl::arena::object_map(ctx, n) }?
-                    .ok_or_else(|| oom(n))?,
-            ),
+            None => Buf::File(map_object(ctx, n)?.ok_or_else(|| oom(n))?),
         }),
     };
     let (mut at, mut pooled) = (0usize, false);
@@ -375,17 +379,18 @@ pub(crate) fn seal(o: &OwnedObj, ctx: *mut Ctx, wide: Option<u16>) -> gravity_dr
         if let Some(m) = merged.as_mut() {
             // SAFETY: the owner's region holds `cap >= n` records from `base` (checked above); the merged region `total * rec`
             // bytes, `at + n` at most `total * rec`
-            let (src, dst) = (owner.cell.base as *const u8, unsafe {
-                m.as_mut_ptr().add(at)
-            });
+            let (src, dst) = (
+                owner.cell.base as *const u8,
+                m.as_mut_ptr().wrapping_add(at),
+            );
             // D4628: by the pool's threads under the road, past the floor
             let wide = match wide {
-                Some(width) => unsafe { copy_wide(src, dst, n, width) }?,
+                Some(width) => copy_wide(src, dst, n, width)?,
                 None => false,
             };
             if !wide {
                 // SAFETY: as above
-                unsafe { core::ptr::copy_nonoverlapping(src, dst, n) };
+                crate::raw::copy_nonoverlapping(src, dst, n);
             }
             pooled |= wide;
         }
@@ -406,14 +411,9 @@ pub(crate) fn seal(o: &OwnedObj, ctx: *mut Ctx, wide: Option<u16>) -> gravity_dr
 /// D4628: `len` bytes from `src` copied to `dst` by `width` threads of the statement's pool, cut into `SEAL_CHUNK` chunks,
 /// each copied whole by one claim, so the destination's pages are first touched on many threads. `Ok(false)`: not run
 /// (under `SEAL_FLOOR` chunks, width 1, or no pool): the caller copies.
-/// # Safety
-/// `src` holds `len` readable bytes and `dst` `len` writable ones, disjoint, and nothing else writes either while it runs.
-unsafe fn copy_wide(
-    src: *const u8,
-    dst: *mut u8,
-    len: usize,
-    width: u16,
-) -> gravity_driver::Result<bool> {
+/// Caller contract: `src` holds `len` readable bytes and `dst` `len` writable ones, disjoint, and nothing else
+/// writes either while it runs.
+fn copy_wide(src: *const u8, dst: *mut u8, len: usize, width: u16) -> gravity_driver::Result<bool> {
     let chunks = len.div_ceil(SEAL_CHUNK);
     let Some(pool) =
         gravity_parallel::installed_pool().filter(|_| width >= 2 && chunks >= SEAL_FLOOR)
@@ -426,13 +426,11 @@ unsafe fn copy_wide(
             let (lo, hi) = (k * SEAL_CHUNK, ((k + 1) * SEAL_CHUNK).min(len));
             // SAFETY: bytes `lo..hi` of both ranges (the caller's); every byte is in one chunk, every chunk in one claim, so
             // no two threads write one byte
-            unsafe {
-                core::ptr::copy_nonoverlapping(
-                    (src + lo) as *const u8,
-                    (dst + lo) as *mut u8,
-                    hi - lo,
-                )
-            };
+            crate::raw::copy_nonoverlapping(
+                (src.wrapping_add(lo)) as *const u8,
+                (dst.wrapping_add(lo)) as *mut u8,
+                hi - lo,
+            );
         }
         Ok(())
     };
@@ -449,7 +447,7 @@ unsafe fn copy_wide(
 /// read on the leader after its fill pipeline (no worker runs).
 pub(crate) fn sealed_total(h: u64) -> u64 {
     // SAFETY: `h` is an `OwnedObj`'s handle, its `OwnedSpools` (the object's first field), alive to the execution's end
-    unsafe { (*(h as *const abi::OwnedSpools)).total }
+    crate::raw::ref_at((h as *const u8).cast::<abi::OwnedSpools>()).total
 }
 
 /// The merged cell's runtime: nothing appends to it (each owner fills its own spool).
@@ -483,7 +481,7 @@ unsafe fn op(h: *mut abi::Head, ctx: *mut Ctx, code: u64, a: u64, b: u64) -> i64
 
 impl SpoolRt {
     /// The region doubled (the first: `FIRST_RECORDS`), its `cap` records copied over; the cell names the new one.
-    unsafe fn grow(&mut self, ctx: *mut Ctx, cell: &mut abi::SpoolCell) -> PgResult<i64> {
+    fn grow(&mut self, ctx: *mut Ctx, cell: &mut abi::SpoolCell) -> PgResult<i64> {
         let cap = if cell.cap == 0 {
             FIRST_RECORDS
         } else {
@@ -499,7 +497,7 @@ impl SpoolRt {
         let mut next = self.take(ctx, bytes)?;
         if let Some(old) = self.region.as_ref() {
             let n = (cell.cap * cell.rec) as usize;
-            core::ptr::copy_nonoverlapping(old.as_ptr(), next.as_mut_ptr(), n);
+            crate::raw::copy_nonoverlapping(old.as_ptr(), next.as_mut_ptr(), n);
         }
         cell.base = next.as_mut_ptr() as u64;
         cell.cap = cap;
@@ -522,15 +520,15 @@ impl SpoolRt {
     }
 
     /// `len` bytes at `ptr` copied into the copies' arena (8-aligned; never moved, never reused while its fill's records
-    /// live: `restart`).
-    unsafe fn copy(&mut self, ctx: *mut Ctx, ptr: *const u8, len: usize) -> PgResult<i64> {
+    /// live: `restart`). Caller contract: `ptr` is readable for `len` bytes (or null when `len` is 0).
+    fn copy(&mut self, ctx: *mut Ctx, ptr: *const u8, len: usize) -> PgResult<i64> {
         if ptr.is_null() && len > 0 {
             return Err(bad("m8_spool_copy: a null datum of nonzero length"));
         }
         let n = len.div_ceil(8).max(1) * 8;
         if n > COPY_CHUNK / 4 {
             let mut c = self.take_copy(ctx, n)?;
-            core::ptr::copy_nonoverlapping(ptr, c.as_mut_ptr(), len);
+            crate::raw::copy_nonoverlapping(ptr, c.as_mut_ptr(), len);
             let at = c.as_mut_ptr() as i64;
             self.large.push(c); // alloc: Exec
             return Ok(at);
@@ -543,9 +541,9 @@ impl SpoolRt {
         let Some(c) = self.copies.last_mut() else {
             return Err(bad("m8_spool_copy: no open chunk"));
         };
-        let at = c.as_mut_ptr().add(self.used);
+        let at = c.as_mut_ptr().wrapping_add(self.used);
         if len > 0 {
-            core::ptr::copy_nonoverlapping(ptr, at, len);
+            crate::raw::copy_nonoverlapping(ptr, at, len);
         }
         self.used += n;
         Ok(at as i64)
@@ -553,8 +551,8 @@ impl SpoolRt {
 
     /// The record region's `bytes`: from `draw`, else (the pool refused it) a temp file of its own (`Road`), else the pool's
     /// out of memory.
-    unsafe fn take(&mut self, ctx: *mut Ctx, bytes: usize) -> PgResult<Buf> {
-        if let Some(r) = (self.draw)(ctx, bytes) {
+    fn take(&mut self, ctx: *mut Ctx, bytes: usize) -> PgResult<Buf> {
+        if let Some(r) = drawn(self.draw, ctx, bytes) {
             return Ok(Buf::Pool(r));
         }
         Road::map(ctx, bytes)?
@@ -564,11 +562,11 @@ impl SpoolRt {
 
     /// A copies chunk or a large copy of `bytes`: the rest of the road's newest mapping when it holds them, else from
     /// `draw`, else (the pool refused it) carved from a new mapping of the road; else the pool's out of memory.
-    unsafe fn take_copy(&mut self, ctx: *mut Ctx, bytes: usize) -> PgResult<Buf> {
+    fn take_copy(&mut self, ctx: *mut Ctx, bytes: usize) -> PgResult<Buf> {
         if let Some(p) = self.road.carve_held(bytes) {
             return Ok(Buf::Carved(p, bytes));
         }
-        if let Some(r) = (self.draw)(ctx, bytes) {
+        if let Some(r) = drawn(self.draw, ctx, bytes) {
             return Ok(Buf::Pool(r));
         }
         self.road

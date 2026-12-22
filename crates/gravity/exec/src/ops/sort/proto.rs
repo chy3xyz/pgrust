@@ -141,7 +141,9 @@ impl ArmSort {
         let (mut runs, rb, shape) = self
             .run
             .runs(held.iter().map(|b| (b.as_ptr() as usize, b.len())))?;
-        let s = shape.expect("a held run");
+        let Some(s) = shape else {
+            return Err(Error::host("gravity: a held run without its shape"));
+        };
         let mut sink = NoRows;
         let mut leader = node.leader_state(slot, SinkRef::of(&mut sink));
         let vb = runs.iter().map(|r| raw::var_bytes(&s, r.0)).sum();

@@ -379,11 +379,13 @@ fn remove(h: QueryDescHandle) -> Box<QueryDesc> {
     let (idx, generation) = decode(h);
     DESCS.with(|d| {
         let mut d = d.borrow_mut();
-        let taken = match d.slots.get_mut(idx as usize) {
-            Some(slot) if slot.as_ref().is_some_and(|q| q.generation == generation) => {
-                slot.take().expect("live")
-            }
-            _ => panic!("gravity_entry: stale QueryDescHandle {h:?} (already freed)"),
+        let Some(taken) = d
+            .slots
+            .get_mut(idx as usize)
+            .filter(|slot| slot.as_ref().is_some_and(|q| q.generation == generation))
+            .and_then(Option::take)
+        else {
+            panic!("gravity_entry: stale QueryDescHandle {h:?} (already freed)");
         };
         assert!(
             !taken.in_use.get(),
@@ -1327,8 +1329,12 @@ fn start_ours(h: QueryDescHandle, eflags: i32) -> PgResult<()> {
             ident = Some(match &taken {
                 Some(((_, a), _)) => {
                     qd.ident = a.ident.clone();
-                    a.pstmt
-                        .expect("keyed::take: an identity admission holds its plan copy")
+                    let Some(pstmt) = a.pstmt else {
+                        return Err(crate::glue::internal(
+                            "keyed::take: an identity admission holds its plan copy",
+                        ));
+                    };
+                    pstmt
                 }
                 None => identity_copy(qd, orig)?,
             });
@@ -1821,7 +1827,12 @@ fn rerun_in_plan_order(
     let r = crate::runner::plan_order_for(count, || {
         executor_start(h, eflags)?;
         if once && !restarts && with_desc(h, |qd| qd.state != State::Serving) {
-            return Err(first.take().expect("the first run's error"));
+            let Some(first) = first.take() else {
+                return Err(crate::glue::internal(
+                    "gravity_entry: plan-order restart without the first run's error",
+                ));
+            };
+            return Err(first);
         }
         with_desc(h, |qd| qd.started = once);
         run_entry(h, direction, count, dest)
@@ -1951,8 +1962,11 @@ fn executor_finish(h: QueryDescHandle) -> PgResult<()> {
 fn finish_entry(h: QueryDescHandle) -> PgResult<()> {
     with_desc(h, |qd| match qd.state {
         State::Serving => {
+            let Some(serve) = qd.serve.as_ref() else {
+                return Ok(());
+            };
             let r = crate::ops::modifytable::after_query::finish(
-                qd.serve.as_ref().expect("serving").cmd,
+                serve.cmd,
                 qd.eflags & EXEC_FLAG_SKIP_TRIGGERS != 0,
             )
             .and_then(|_| finish_pin(qd));
@@ -2058,7 +2072,9 @@ fn executor_finish_and_park(h: QueryDescHandle) -> PgResult<bool> {
             qd.params = ParamListHandle::NULL;
             qd.parked = true;
             qd.parked_trims = pool_trims();
-            qd.serve.as_mut().expect("retainable").shed();
+            if let Some(serve) = qd.serve.as_mut() {
+                serve.shed();
+            }
         }
         keep
     });
@@ -2122,6 +2138,9 @@ fn rearm(
     else {
         return Ok(false);
     };
+    let Some(serve) = qd.serve.as_ref() else {
+        return Ok(false);
+    };
     if nested_now()
         || refusal(
             pstmt.commandType,
@@ -2137,9 +2156,7 @@ fn rearm(
     // D2663: a support proc changed since the admission (a pg_amproc row, a pg_proc row under its OID). The plan keeps its
     // identity (PostgreSQL's plancache follows neither), so the key may be served again, by a newer admission, while this
     // shell holds the old one: its programs and Node bound to the old support procs and language handlers
-    if crate::Backend::serve_stale(&qd.serve.as_ref().expect("retained").a)
-        || !crate::admit::folded_hold(&qd.serve.as_ref().expect("retained").a, params)
-    {
+    if crate::Backend::serve_stale(&serve.a) || !crate::admit::folded_hold(&serve.a, params) {
         return Ok(false);
     }
     if !crate::with_backend(|b| matches!(b.lookup(key), Some(crate::Verdict::Served(_))))
@@ -2151,18 +2168,23 @@ fn rearm(
     if qd.parked_trims != pool_trims() {
         return Ok(false);
     }
-    prologue(pstmt, &qd.serve.as_ref().expect("retained").a, None)?;
+    let Some(serve) = qd.serve.as_ref() else {
+        return Ok(false);
+    };
+    prologue(pstmt, &serve.a, None)?;
     qd.snapshot = snapmgr::RegisterSnapshot(snapshot.as_ref())?;
     qd.params = params;
     qd.fetched = i64::MIN;
     qd.parked = false;
-    qd.serve.as_mut().expect("retained").rearm();
-    qd.serve.as_mut().expect("retained").named_cursor = named_cursor(pstmt);
+    let Some(serve) = qd.serve.as_mut() else {
+        return Ok(false);
+    };
+    serve.rearm();
+    serve.named_cursor = named_cursor(pstmt);
     // B2-31 / D2890: the portal a rearm starts already holds this desc (PortalStartParked), where a fresh start finds
     // none: the visible portal of the plan is reached by its later Executes all the same (`rearmed_portal`)
-    qd.serve.as_mut().expect("retained").fetch_portal =
-        fetch_portal(pstmt) || rearmed_portal(pstmt);
-    qd.serve.as_mut().expect("retained").hold(params)?;
+    serve.fetch_portal = fetch_portal(pstmt) || rearmed_portal(pstmt);
+    serve.hold(params)?;
     Ok(true)
 }
 

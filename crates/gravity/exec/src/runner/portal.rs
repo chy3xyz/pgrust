@@ -448,7 +448,12 @@ fn bind_owned(
         };
         // a locking SELECT runs under the Bind-time snapshot (portal_snapshot.rs, as PortalStart's); a write here is an
         // unnamed portal's without RETURNING rows (`entry_routed` sent the rest to the portal's own strategy)
-        let cmd = b.plans[plan_idx].as_ref().expect("admitted").served.cmd;
+        let Some(plan) = b.plans[plan_idx].as_ref() else {
+            return Err(glue::internal(
+                "gravity: portal bind without its admitted plan",
+            ));
+        };
+        let cmd = plan.served.cmd;
         start_checks(pstmt, cmd, b.admit_mcx())?;
         // a parallel program is the entry seam's on the extended protocol: the portal runs it through the executor, whose
         // seam pulls it after its producers (entry run.rs, `Producers`). Routing, never a refusal (no `fall`). So is a
@@ -475,7 +480,11 @@ fn bind_owned(
             named_home,
             ..
         } = b;
-        let a: &mut Admitted = plans[plan_idx].as_mut().expect("admitted").served.as_mut();
+        let Some(a) = plans[plan_idx].as_mut().map(|p| p.served.as_mut()) else {
+            return Err(glue::internal(
+                "gravity: portal bind without its admitted plan",
+            ));
+        };
         // the free slot's key words, sized by the statement and bound in place (its buffers reused from its last Bind)
         let slot = execs[slot_idx].get_or_insert_with(|| Box::new(ExecSlot::new())); // alloc: Cold charged ExecSlot::held
         slot.size_words(key_words(a));
@@ -603,8 +612,16 @@ pub fn describe(portal: &Portal<'static>) -> PgResult<bool> {
             return Ok(false);
         };
         let Backend { execs, plans, .. } = b;
-        let slot = execs[idx].as_mut().expect("slot");
-        let a = plans[slot.plan].as_ref().expect("admitted").served.as_ref();
+        let Some(slot) = execs[idx].as_mut() else {
+            return Err(glue::internal("gravity: portal describe without its slot"));
+        };
+        let Some(a) = plans
+            .get(slot.plan)
+            .and_then(Option::as_ref)
+            .map(|p| p.served.as_ref())
+        else {
+            return Err(glue::internal("gravity: portal describe without its plan"));
+        };
         if !emits_rows(a.cmd, a.out_natts) {
             return Ok(false); // a write portal without RETURNING has no tupDesc; tcop sends NoData
         }
@@ -877,16 +894,18 @@ fn drop_away(mut w: Away, k: usize) {
         false,
         |b, depth| {
             let at_home = depth == home;
-            slot.as_mut()
-                .expect("once")
-                .drop_portal(&mut b.entry, at_home);
-            if at_home {
-                let idx = ((token & 0xff) as usize).wrapping_sub(1);
-                if b.execs.get(idx).is_some_and(Option::is_none) {
-                    b.execs[idx] = slot.take();
-                }
-                if last {
-                    b.give_back_away(key, w.take().expect("once").a);
+            if let Some(s) = slot.as_mut() {
+                s.drop_portal(&mut b.entry, at_home);
+                if at_home {
+                    let idx = ((token & 0xff) as usize).wrapping_sub(1);
+                    if b.execs.get(idx).is_some_and(Option::is_none) {
+                        b.execs[idx] = slot.take();
+                    }
+                    if last {
+                        if let Some(w) = w.take() {
+                            b.give_back_away(key, w.a);
+                        }
+                    }
                 }
             }
         },
@@ -926,7 +945,10 @@ pub fn forget_live(b: &mut Backend) {
 
 pub(super) fn register_snapshot() -> PgResult<Rc<SnapshotData<'static>>> {
     let snap = snapmgr::GetTransactionSnapshot()?;
-    Ok(snapmgr::RegisterSnapshot(Some(&snap))?.expect("a live snapshot registers"))
+    let Some(registered) = snapmgr::RegisterSnapshot(Some(&snap))? else {
+        return Err(glue::internal("gravity: a live snapshot did not register"));
+    };
+    Ok(registered)
 }
 
 /// The portal's token and result descriptor. The descriptor is `cache`'s when it was built for this plan (`key`: the plan
@@ -1034,7 +1056,9 @@ pub fn desc_of(mcx: Mcx<'static>, a: &Admitted) -> Rc<types_tuple::TupleDescData
     let Some(plan) = a.pstmt.and_then(|p| p.planTree).and_then(|n| n.as_plan()) else {
         return desc;
     };
-    let d = Rc::get_mut(&mut desc).expect("a fresh descriptor");
+    let Some(d) = Rc::get_mut(&mut desc) else {
+        return desc;
+    };
     let mut k = 0i16;
     for tle in plan.targetlist.iter() {
         let Some(t) = tle.as_target_entry() else {

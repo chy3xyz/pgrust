@@ -33,13 +33,14 @@ pub(crate) fn lay(cell: &mut [u64], rt: &NestPruneRt) -> u64 {
     assert!(cell.len() >= WORDS, "nest.prune's object cell");
     let c = cell.as_mut_ptr();
     // SAFETY: `cell` holds at least WORDS 8-aligned words: the head (two words), then the state's address.
-    unsafe {
-        c.cast::<PruneHead>().write(PruneHead {
+    crate::raw::write(
+        c.cast::<PruneHead>(),
+        PruneHead {
             magic: PRUNE_MAGIC,
             op,
-        });
-        c.add(WORDS - 1).write(rt as *const NestPruneRt as u64);
-    }
+        },
+    );
+    crate::raw::write(c.wrapping_add(WORDS - 1), rt as *const NestPruneRt as u64);
     c as u64
 }
 
@@ -62,9 +63,8 @@ unsafe fn op(h: *mut PruneHead, ctx: *mut Ctx) -> i64 {
 
 /// The nest's parameters `rt.ids` from `ctx`'s frame words (the words site's keys).
 ///
-/// # Safety
-/// `ctx` is null or the caller's context, bound for this call.
-unsafe fn params(rt: &NestPruneRt, ctx: *mut Ctx) -> PgResult<([ExecWord; EXEC_WORDS], usize)> {
+/// Caller contract: `ctx` is null or the caller's context, bound for this call.
+fn params(rt: &NestPruneRt, ctx: *mut Ctx) -> PgResult<([ExecWord; EXEC_WORDS], usize)> {
     let mut words = [ExecWord {
         param: -1,
         value: 0,
@@ -101,11 +101,12 @@ unsafe fn params(rt: &NestPruneRt, ctx: *mut Ctx) -> PgResult<([ExecWord; EXEC_W
             // SAFETY: the caller's bound context; site `ws` is the program's words site, whose keys array holds the frame
             // words, one pair per param id up to the largest a producer sets (lowerv4 params.rs `reserve`), as exec
             // rerun's `frame_param`.
-            keys = *(ctx as *const u8)
-                .add(gravity_abi::ctx::site_off(ws) + gravity_abi::site::site::KEYS)
-                .cast::<*const u64>();
+            keys = crate::raw::ctx_site_keys(ctx, ws);
         }
-        let (v, f) = (*keys.add(2 * id as usize), *keys.add(2 * id as usize + 1));
+        let (v, f) = (
+            crate::raw::read_unaligned(keys.wrapping_add(2 * id as usize)),
+            crate::raw::read_unaligned(keys.wrapping_add(2 * id as usize + 1)),
+        );
         if f & 1 == 0 {
             return Err(crate::glue::internal(&format!(
                 "gravity: m8_prune reads exec param {id} before the nest set it (D2013)"
@@ -133,17 +134,16 @@ pub(super) fn state_params<'e>(params: ParamListHandle) -> &'e [ParamExternData]
 }
 
 /// `VARSIZE_ANY` of the image at `p` as `gravity_expr::byref::image_len` reads it, or the fixed `typlen`.
-/// # Safety
-/// `p` is a live by-reference datum of a type whose `typlen` is `typlen`.
-unsafe fn image_len(p: *const u8, typlen: i16) -> usize {
+/// Caller contract: `p` is a live by-reference datum of a type whose `typlen` is `typlen`.
+fn image_len(p: *const u8, typlen: i16) -> usize {
     if typlen > 0 {
         return typlen as usize;
     }
-    let b0 = *p;
+    let b0 = crate::raw::read(p);
     if b0 & 1 != 0 {
         return if b0 == 1 { 18 } else { (b0 >> 1) as usize };
     }
-    ((core::ptr::read_unaligned(p as *const u32) >> 2) & 0x3fff_ffff) as usize
+    ((crate::raw::read_unaligned(p.cast::<u32>()) >> 2) & 0x3fff_ffff) as usize
 }
 
 impl ArmSpool {
@@ -151,14 +151,13 @@ impl ArmSpool {
     pub(super) fn push_rows(&mut self, b: &BorrowedBatch<'_>) -> Result<()> {
         for (v, n) in b.iter() {
             // SAFETY: the batch's by-reference datums point into its region or a statement-stable image (`BorrowedBatch.region`).
-            unsafe { self.row(v, n)? };
+            self.row(v, n)?;
         }
         Ok(())
     }
 
-    /// # Safety
-    /// The by-reference datums of `v` that are not NULL are live images of their columns' types.
-    unsafe fn row(&mut self, v: &[Datum], isnull: &[u8]) -> Result<()> {
+    /// Caller contract: the by-reference datums of `v` that are not NULL are live images of their columns' types.
+    fn row(&mut self, v: &[Datum], isnull: &[u8]) -> Result<()> {
         let natts = self.cols.len();
         let fixed = fixed_words(natts) * 8;
         let mut bytes = fixed;
@@ -185,7 +184,7 @@ impl ArmSpool {
                 Some(l) => {
                     let p = v[k] as usize as *const u8;
                     let len = image_len(p, l);
-                    row[img..img + len].copy_from_slice(core::slice::from_raw_parts(p, len));
+                    row[img..img + len].copy_from_slice(crate::raw::slice_at(p, len));
                     let d = img as u64;
                     img += (len + 7) & !7;
                     d

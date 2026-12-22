@@ -26,18 +26,15 @@ pub(crate) fn rearm_ctes(ctx: *mut Ctx, ctes: &[usize]) -> PgResult<()> {
     for &h in ctes {
         // SAFETY: the caller's bound context (above); its params hold the handle words, a nonzero one the object's head, its
         // magic checked before any other read
-        let o = unsafe {
-            *(*(ctx as *const u8)
-                .add(gravity_abi::ctx::hdr::PARAMS)
-                .cast::<*const u64>())
-            .add(h)
-        } as *const Head;
+        let o = crate::raw::ctx_param(ctx, h) as *const Head;
         // SAFETY: as above: a nonzero handle word is a laid object's head
-        if o.is_null() || unsafe { (*o).magic } != CTE_MAGIC {
+        if o.is_null() || crate::raw::head_magic(o.cast()) != CTE_MAGIC {
             return Err(glue::internal("gravity: m8_rerun: a re-armed CTE's handle word is not its object (setop_rec-0043)"));
         }
         // SAFETY: the trailing word names the state `lay` made beside this object; both live until the execution's end
-        super::proto::rearm(unsafe { &*(*o.cast::<u64>().add(WORDS - 1) as *const CteRt) })?;
+        super::proto::rearm(crate::raw::ref_at(crate::raw::read(
+            o.cast::<u64>().wrapping_add(WORDS - 1),
+        ) as *const CteRt))?;
     }
     Ok(())
 }
@@ -47,7 +44,7 @@ pub(crate) fn rearm_ctes(ctx: *mut Ctx, ctes: &[usize]) -> PgResult<()> {
 pub(crate) fn on_demand(f: &mut Frame) -> &mut (dyn gravity_driver::OnDemand + 'static) {
     // SAFETY: the frame is the runner's own object, alive while it is published (the CTE object drops its copy when the
     // runner unpublishes it: `Live::frame(None)`); this thread only
-    unsafe { f.as_mut() }
+    crate::raw::frame_on_demand(f)
 }
 
 /// The object laid in `cell` (WORDS words, proto.rs `lay`): the head, whose operation is `op` below, then the address of
@@ -59,14 +56,15 @@ pub(crate) fn lay_head(cell: &mut [u64], rt: &CteRt) {
         "nest.cte's object is its head and its state's address"
     );
     // SAFETY: `cell` is WORDS words: the head, then the state's address; both live in the Live to the execution's end.
-    unsafe {
-        let c = cell.as_mut_ptr();
-        c.cast::<Head>().write(Head {
+    let c = cell.as_mut_ptr();
+    crate::raw::write(
+        c.cast::<Head>(),
+        Head {
             magic: CTE_MAGIC,
             op,
-        });
-        c.add(WORDS - 1).write(rt as *const CteRt as u64);
-    }
+        },
+    );
+    crate::raw::write(c.wrapping_add(WORDS - 1), rt as *const CteRt as u64);
 }
 
 /// The object's `Head::op`: `OP_CTE_PULL` (`a` = the rows to take) only.

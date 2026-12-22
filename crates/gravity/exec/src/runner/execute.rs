@@ -150,6 +150,13 @@ enum At<'w> {
     Away(&'w mut ExecSlot, &'w mut Admitted),
 }
 
+/// The slot's registered snapshot, or the entry's internal error when its Bind did not register one.
+fn registered_snap(pins: &super::portal::PortalPins) -> PgResult<Rc<SnapshotData<'static>>> {
+    pins.snap
+        .clone()
+        .ok_or_else(|| glue::internal("gravity: portal slot has no registered snapshot"))
+}
+
 /// One Execute (or FETCH) of the slot `at` names, on the driver entry and admit context of level `b`, which runs it.
 /// `home`: that level is the slot's own, whose park its Node comes from and goes back to; away from it the run opens under
 /// no key and its Node is torn down at its end (D2190: a Node built over a lent admission is never parked at another
@@ -175,7 +182,9 @@ fn step_slot(
     } = &mut *b;
     let (slot, a): (&mut ExecSlot, Option<&mut Admitted>) = match at {
         At::Home(idx) => {
-            let slot = execs[idx].as_mut().expect("slot");
+            let Some(slot) = execs.get_mut(idx).and_then(Option::as_mut) else {
+                return Err(glue::internal("gravity: portal exec slot missing"));
+            };
             let a = plans
                 .get_mut(slot.plan)
                 .and_then(Option::as_mut)
@@ -196,7 +205,9 @@ fn step_slot(
         let tag = a.map_or(slot.cmd, |a| a.tag());
         return Ok(Some(Some(gravity_wire::completion(tag, 0))));
     }
-    let a = a.expect("admitted");
+    let Some(a) = a else {
+        return Err(glue::internal("gravity: portal admission missing"));
+    };
     // D4131: the PL state before the open and the step, for what a dropped held error's callee leaves (below)
     let start = PlState::now();
     let remote = matches!(
@@ -217,7 +228,7 @@ fn step_slot(
                 let (snap, cid) = crate::portal_snapshot::at_execute(a, owner)?;
                 (slot.pins.snap, slot.cid, slot.pins.owner) = (Some(snap), cid, owner);
             }
-            let snap = slot.pins.snap.clone().expect("registered");
+            let snap = registered_snap(&slot.pins)?;
             // the slot's key words, sized by the statement and bound in place (evaluated again at every Execute)
             slot.size_words(key_words(a));
             snapmgr::PushActiveSnapshot(&snap)?;
@@ -260,7 +271,7 @@ fn step_slot(
         }
         slot.wired = false;
         if a.graph.as_ref().is_some_and(|g| !g.inits.is_empty()) {
-            let snap = slot.pins.snap.clone().expect("registered");
+            let snap = registered_snap(&slot.pins)?;
             snapmgr::PushActiveSnapshot(&snap)?;
             let nk = a.nkparams;
             let r = run_inits(
@@ -290,9 +301,11 @@ fn step_slot(
         } else {
             None
         };
-        let run = s.pins.run.as_mut().expect("adapter");
+        let snap = registered_snap(&s.pins)?;
+        let Some(run) = s.pins.run.as_mut() else {
+            return Err(glue::internal("gravity: portal slot has no pull adapter"));
+        };
         crate::ops::modifytable::after_query::begin(slot.cmd);
-        let snap = s.pins.snap.clone().expect("registered");
         snapmgr::PushActiveSnapshot(&snap)?;
         // D264: a serial pull over a granule relation resolves the statement's relations itself (no producers here)
         let opened = resolve_pull(amcx, &a.registry, &snap)
@@ -324,13 +337,12 @@ fn step_slot(
                     .map_or((&s.kparams[..s.nkparams], &s.knulls[..s.nkparams]), |w| {
                         w.words()
                     });
-                let parts = glue::binding_parts(
-                    s.pins.snap.as_ref().expect("registered"),
-                    cid,
-                    kp,
-                    kn,
-                    s.pins.pulled.as_deref(),
-                );
+                let Some(snap) = s.pins.snap.as_ref() else {
+                    return Err(glue::internal(
+                        "gravity: portal slot has no registered snapshot",
+                    ));
+                };
+                let parts = glue::binding_parts(snap, cid, kp, kn, s.pins.pulled.as_deref());
                 // the extended protocol's pull is not admitted (F8: its grant is the GUCs', no longer an 8 MiB default)
                 run.open(
                     entry,
@@ -356,7 +368,7 @@ fn step_slot(
         slot.wired = true;
     }
     let mechs = (a.program.key.0, a.program.used); // MECHCORPUS: the mechanisms line's key and record, read before the run
-    let snap = slot.pins.snap.clone().expect("registered");
+    let snap = registered_snap(&slot.pins)?;
     snapmgr::PushActiveSnapshot(&snap)?;
     let out = match bounded_step(entry, a, slot, amcx, max_rows, remote, receiver) {
         Ok(Some(rows)) => crate::ops::modifytable::after_query::end(slot.cmd).map(|()| Some(rows)),
@@ -448,7 +460,9 @@ fn bounded_step(
     }
     let wire = &mut slot.wire as *mut gravity_wire::WireNode;
     let sp: *mut ExecSlot = slot;
-    let run = slot.pins.run.as_mut().expect("adapter");
+    let Some(run) = slot.pins.run.as_mut() else {
+        return Err(glue::internal("gravity: portal slot has no pull adapter"));
+    };
     // D2890: an Execute under max_rows (a SQL FETCH n of the portal too) asks for the rows it owes only (D439's cap,
     // `set_owed_cap`): PostgreSQL computes a row in the Execute that reads it, so a SET between two Executes (TimeZone,
     // DateStyle) reaches the rows after it. An Execute that reads every row asks for a whole block, as does a write (it
@@ -491,11 +505,12 @@ fn bounded_step(
                                          // not the arm's (an arm binds its key params, as the entry's open_next_arm)
                 s.pins.serial.as_deref().map_or(Ok(()), SerialWords::end)?;
                 s.pins.serial = None;
-                s.pins.pulled = resolve_pull(
-                    amcx,
-                    &arm.registry,
-                    s.pins.snap.as_ref().expect("registered"),
-                )?;
+                let Some(snap) = s.pins.snap.as_ref() else {
+                    return Err(glue::internal(
+                        "gravity: portal slot has no registered snapshot",
+                    ));
+                };
+                s.pins.pulled = resolve_pull(amcx, &arm.registry, snap)?;
                 file_pull_sets(
                     amcx,
                     &arm.program,
@@ -504,8 +519,13 @@ fn bounded_step(
                     params,
                     s.pins.pulled.as_deref_mut(),
                 )?;
+                let Some(snap) = s.pins.snap.as_ref() else {
+                    return Err(glue::internal(
+                        "gravity: portal slot has no registered snapshot",
+                    ));
+                };
                 let parts = glue::binding_parts(
-                    s.pins.snap.as_ref().expect("registered"),
+                    snap,
                     s.cid,
                     &s.kparams[..s.nkparams],
                     &s.knulls[..s.nkparams],
@@ -530,7 +550,9 @@ fn bounded_step(
                 total += run.take_partial();
                 let pos = run.recheck_pos();
                 let positions: Vec<gravity_abi::ScanPos> = run.positions().to_vec(); // alloc: Cold
-                let binding = run.binding_mut().expect("open");
+                let Some(binding) = run.binding_mut() else {
+                    return Err(glue::internal("gravity: portal run is not open"));
+                };
                 let more = crate::rerun::epq::recheck(
                     entry,
                     a,
@@ -913,7 +935,12 @@ fn simple_at(
     }
     crate::phases::reset();
     let mut kept = KeptGuard::take();
-    let (_, ctx, wire, _) = &mut **kept.0.as_mut().expect("kept");
+    let Some(kept_slot) = kept.0.as_mut() else {
+        return Err(glue::internal(
+            "gravity_entry: a simple statement without its kept slot",
+        ));
+    };
+    let (_, ctx, wire, _) = &mut **kept_slot;
     wire.drop_held(); // D719: a failed held statement's messages are never sent
     let mcx: Mcx<'static> = super::raw::kept_mcx(ctx.mcx());
     let pstmt_s: &'static PlannedStmt<'static> = super::raw::current_stmt(pstmt);

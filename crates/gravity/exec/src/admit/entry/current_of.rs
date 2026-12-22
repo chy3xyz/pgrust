@@ -267,7 +267,9 @@ fn add(mcx: Mcx<'static>, n: Node<'static>, junk: bool) -> PgResult<Option<i16>>
             None => return Ok(None),
         },
         NodeTag::T_SubqueryScan => {
-            let s = n.as_variant::<SubqueryScan>().expect("T_SubqueryScan");
+            let Some(s) = n.as_variant::<SubqueryScan>() else {
+                return Ok(None);
+            };
             match s.subplan.map(|c| add(mcx, c, true)).transpose()?.flatten() {
                 Some(r) => (s.scan.scanrelid as i32, r),
                 None => return Ok(None),
@@ -275,12 +277,10 @@ fn add(mcx: Mcx<'static>, n: Node<'static>, junk: bool) -> PgResult<Option<i16>>
         }
         NodeTag::T_Append => {
             let mut at = None;
-            for c in n
-                .as_variant::<Append>()
-                .expect("T_Append")
-                .appendplans
-                .iter()
-            {
+            let Some(append) = n.as_variant::<Append>() else {
+                return Ok(None);
+            };
+            for c in append.appendplans.iter() {
                 let arm = if shape(Some(c)) {
                     add(mcx, c, false)?
                 } else if nullable(c) {

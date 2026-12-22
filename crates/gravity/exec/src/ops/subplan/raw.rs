@@ -39,20 +39,15 @@ pub(crate) fn rearm_sets(ctx: *mut Ctx, sets: &[usize]) -> PgResult<()> {
     for &h in sets {
         // SAFETY: the caller's bound context (above); its params hold the handle words, a nonzero one the object's head,
         // its magic checked before any other read
-        let o = unsafe {
-            *(*(ctx as *const u8)
-                .add(gravity_abi::ctx::hdr::PARAMS)
-                .cast::<*const u64>())
-            .add(h)
-        } as *const abi::Head;
+        let o = crate::raw::ctx_param(ctx, h) as *const abi::Head;
         // SAFETY: as above: a nonzero handle word is a laid object's head
-        if o.is_null() || unsafe { (*o).magic } != abi::SUBHASH_MAGIC {
+        if o.is_null() || crate::raw::head_magic(o.cast()) != abi::SUBHASH_MAGIC {
             return Err(glue::internal(
                 "gravity: m8_rerun: a LAZY hashed set's handle word is not its set",
             ));
         }
         // SAFETY: the head is a SubHash object's (magic checked), the first field of a live `SetObj`
-        unsafe { &*o.cast::<SetObj>() }.rearm()?;
+        crate::raw::ref_at(o.cast::<SetObj>()).rearm()?;
     }
     Ok(())
 }
@@ -242,7 +237,11 @@ impl Arrays {
         let now = self
             .lanes
             .iter()
-            .map(|l| unsafe { (*l.get()).as_ref().map_or(0, |a| a.bytes() as u64) })
+            .map(|l| {
+                crate::raw::ref_at(l.get())
+                    .as_ref()
+                    .map_or(0, |a| a.bytes() as u64)
+            })
             .sum();
         exec.reservation().charge_growth(&self.charged, now);
         None
@@ -346,7 +345,10 @@ impl Multi {
         for (c, nc) in null.iter_mut().enumerate().take(n) {
             let by = self.bytes >> c & 1 != 0;
             // SAFETY: the caller's.
-            let (k, w) = unsafe { (*row.add(at), *row.add(nw + c)) };
+            let (k, w) = (
+                crate::raw::read_unaligned(row.wrapping_add(at)),
+                crate::raw::read_unaligned(row.wrapping_add(nw + c)),
+            );
             if w > most {
                 return Err(format!(
                     "{op}: null word {w} in column {c} ({})",
@@ -358,7 +360,7 @@ impl Multi {
                 (false, 0) => enc.extend_from_slice(&(k & self.masks[c]).to_le_bytes()),
                 (true, 0) => {
                     // SAFETY: the caller's.
-                    let len = unsafe { *row.add(at + 1) };
+                    let len = crate::raw::read_unaligned(row.wrapping_add(at + 1));
                     if len != 0 && k == 0 {
                         return Err(format!(
                             "{op}: a null pointer for the {len} bytes of column {c}"
@@ -369,7 +371,7 @@ impl Multi {
                     enc.extend_from_slice(if len == 0 {
                         &[]
                     } else {
-                        unsafe { core::slice::from_raw_parts(k as *const u8, len as usize) }
+                        crate::raw::slice_at(k as *const u8, len as usize)
                     });
                 }
                 _ => enc.extend_from_slice(&[0; 8]),

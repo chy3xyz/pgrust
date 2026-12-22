@@ -6294,11 +6294,11 @@
       "unwrap_expect": 2
     },
     "crates/gravity/exec": {
-      "files": 176,
+      "files": 177,
       "panic": 3,
       "unimplemented_todo": 0,
-      "unsafe_count": 291,
-      "unwrap_expect": 144
+      "unsafe_count": 204,
+      "unwrap_expect": 8
     },
     "crates/gravity/expr": {
       "files": 54,
@@ -6628,10 +6628,10 @@
   "schema": 1,
   "totals": {
     "crates": 945,
-    "files": 4450,
+    "files": 4451,
     "panic": 1130,
     "unimplemented_todo": 0,
-    "unsafe_count": 14163,
-    "unwrap_expect": 14104
+    "unsafe_count": 14076,
+    "unwrap_expect": 13968
   }
 }

@@ -167,7 +167,11 @@ pub fn plan_skip<'mcx>(
 fn result_plan<'mcx>(mcx: Mcx<'mcx>, q: &Query<'mcx>) -> PgResult<PlannedStmt<'mcx>> {
     let mut tlist = NodeList::nil();
     for t in q.targetList.iter() {
-        let te = t.as_target_entry().expect("checked by nofrom_refusal");
+        let Some(te) = t.as_target_entry() else {
+            return Err(crate::glue::internal(
+                "nofrom: a target list entry that is no TargetEntry",
+            ));
+        };
         let expr = clauses::fold::eval_const_expressions(mcx, te.expr)?;
         nodes_core::fix_opfuncids(expr)?;
         tlist.lappend(mcx, Node::mk(mcx, TargetEntry { expr, ..*te })?)?;
@@ -309,7 +313,8 @@ pub(super) fn serve(
         }
         return None;
     }
-    let r = run(pstmt, tlist.expect("checked above"));
+    let tlist = tlist?;
+    let r = run(pstmt, tlist);
     if reporting() {
         report(match (built, r.is_ok()) {
             (true, true) => "served nofrom rows=1",
@@ -342,12 +347,15 @@ fn project<'p: 'm, 'm>(
         .try_reserve_exact(n)
         .map_err(|_| mcx.oom(n * core::mem::size_of::<usize>()))?;
     for t in tlist.iter() {
-        let te = t.as_target_entry().expect("checked by bare_result");
+        let Some(te) = t.as_target_entry() else {
+            return Err(crate::glue::internal(
+                "nofrom: a target list entry that is no TargetEntry",
+            ));
+        };
         cols.push(out_col(te)?);
-        states.push(
-            execexpr::exec_init_expr(mcx, Some(te.expr), execexpr::ParamBind::NONE)?
-                .expect("a target entry has an expression"),
-        );
+        let state = execexpr::exec_init_expr(mcx, Some(te.expr), execexpr::ParamBind::NONE)?
+            .ok_or_else(|| crate::glue::internal("nofrom: a target entry without an expression"))?;
+        states.push(state);
     }
     wire.prepare_cols(&cols, None)?;
     wire.reset();

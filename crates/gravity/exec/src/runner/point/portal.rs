@@ -239,7 +239,11 @@ fn open(
             0,
         );
     }
-    let c8 = c8.0.take().expect("set above");
+    let Some(c8) = c8.0.take() else {
+        return Err(crate::glue::internal(
+            "gravity: point portal owner already ended",
+        ));
+    };
     LIVE.with(|l| {
         *l.borrow_mut() = Some(Point {
             token,
@@ -313,7 +317,11 @@ fn open_kept(
             0,
         );
     }
-    let c8 = c8.0.take().expect("set above");
+    let Some(c8) = c8.0.take() else {
+        return Err(crate::glue::internal(
+            "gravity: point portal owner already ended",
+        ));
+    };
     let tlist: &'static NodeList<'static> = &s.scan.scan.plan.targetlist;
     LIVE.with(|l| {
         *l.borrow_mut() = Some(Point {
@@ -363,12 +371,16 @@ fn build<'m>(
     cols.try_reserve_exact(k)
         .map_err(|_| mcx.oom(k * core::mem::size_of::<OutCol>()))?;
     for t in tlist.iter() {
-        let te = t.as_target_entry().expect("checked by bare_result");
+        let Some(te) = t.as_target_entry() else {
+            return Err(crate::glue::internal(
+                "gravity: point portal target entry is not a TargetEntry",
+            ));
+        };
         cols.push(out_col(te)?);
-        states.push(
-            execexpr::exec_init_expr(mcx, Some(te.expr), bind)?
-                .expect("a target entry has an expression"),
-        );
+        let state = execexpr::exec_init_expr(mcx, Some(te.expr), bind)?.ok_or_else(|| {
+            crate::glue::internal("gravity: point portal target entry without an expression")
+        })?;
+        states.push(state);
     }
     Ok(Bound {
         body: Body::NoFrom(states),
@@ -426,7 +438,12 @@ fn build_probe<'m>(
         cols.try_reserve_exact(k)
             .map_err(|_| mcx.oom(k * core::mem::size_of::<OutCol>()))?;
         for t in tlist.iter() {
-            cols.push(out_col(t.as_target_entry().expect("checked by shape"))?);
+            let Some(te) = t.as_target_entry() else {
+                return Err(crate::glue::internal(
+                    "gravity: point probe target entry is not a TargetEntry",
+                ));
+            };
+            cols.push(out_col(te)?);
         }
         scan.rescan()?;
         Ok(cols)

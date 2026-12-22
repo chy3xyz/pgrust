@@ -1127,11 +1127,14 @@ impl Serve {
                 let (a, run) = (&mut self.a, &mut self.run);
                 let registry: *mut _ = &mut a.registry;
                 p.with_frame(entry, x, b, registry, |entry| {
+                    let Some(binding) = run.binding_mut() else {
+                        return Err(glue::internal("gravity_entry: recheck of an unopened run"));
+                    };
                     crate::rerun::epq::recheck_with(
                         entry,
                         a,
                         None,
-                        run.binding_mut().expect("open"),
+                        binding,
                         &positions,
                         site as usize,
                         pos,
@@ -1140,7 +1143,9 @@ impl Serve {
                 })
             }
             _ => {
-                let binding = self.run.binding_mut().expect("open");
+                let Some(binding) = self.run.binding_mut() else {
+                    return Err(glue::internal("gravity_entry: recheck of an unopened run"));
+                };
                 crate::rerun::epq::recheck_with(
                     entry,
                     &mut self.a,
@@ -1289,10 +1294,12 @@ pub fn executor_run(
         gravity_hosts::ops::modifytable::write::Crosscheck::set(qd.crosscheck.clone());
     // the binding borrows the desc's snapshot for as long as the adapter is open (a cursor's
     // fetches): the desc is boxed and keeps it until free, so the pointer is stable
-    let snap_ptr: *const Rc<types_snapshot::SnapshotData<'static>> = qd
-        .snapshot
-        .as_ref()
-        .expect("a served statement has a snapshot");
+    let Some(snapshot) = qd.snapshot.as_ref() else {
+        return Err(glue::internal(
+            "gravity_entry: a served statement has no snapshot",
+        ));
+    };
+    let snap_ptr: *const Rc<types_snapshot::SnapshotData<'static>> = snapshot;
     let (params, instrumented, rewindable) = (
         qd.params,
         qd.instrument_options != 0,
@@ -1300,7 +1307,11 @@ pub fn executor_run(
     );
     let operation = qd.plannedstmt().commandType as i32;
     let started = core::mem::take(&mut qd.started);
-    let serve = qd.serve.as_mut().expect("serving");
+    let Some(serve) = qd.serve.as_mut() else {
+        return Err(glue::internal(
+            "gravity_entry: a run without a served statement",
+        ));
+    };
     serve.es_processed = 0;
     let _sent = gravity_driver::ahead_trace::statement(serve.sent > 0); // construct C2 R3: a portal's earlier fetch sent rows
     if ScanDirectionIsBackward(direction) {

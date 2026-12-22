@@ -313,7 +313,12 @@ fn probe_rows<'m>(
     cols.try_reserve_exact(n)
         .map_err(|_| mcx.oom(n * core::mem::size_of::<OutCol>()))?;
     for t in tlist.iter() {
-        cols.push(out_col(t.as_target_entry().expect("checked by shape"))?);
+        let Some(te) = t.as_target_entry() else {
+            return Err(crate::glue::internal(
+                "gravity: point probe target entry is not a TargetEntry",
+            ));
+        };
+        cols.push(out_col(te)?);
     }
     wire.prepare_cols(&cols, None)?;
     wire.reset();

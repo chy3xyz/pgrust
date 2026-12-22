@@ -204,12 +204,14 @@ pub(super) fn plan_skip<'mcx>(
     // the table's own tests come before anything is evaluated: past the fold the statement is planned here, and the
     // planner expands a virtual generated column before it folds (expand_virtual_generated_columns), so the order of the
     // fold's evaluations would differ from its
-    let relid = querytrees[0]
+    let Some(relid) = querytrees[0]
         .rtable
         .nth(0)
         .as_range_tbl_entry()
-        .expect("checked by candidate")
-        .relid;
+        .map(|rte| rte.relid)
+    else {
+        return Ok(Err(querytrees));
+    };
     if let Some(why) = table_check(mcx, relid)? {
         if reporting() {
             report(&format!("noplan declined ({why})")); // alloc: Cold
@@ -448,12 +450,18 @@ fn fold<'mcx>(mcx: Mcx<'mcx>, q: &mut Query<'mcx>) -> PgResult<()> {
     if !q.targetList.is_nil() {
         let tl = core::mem::replace(&mut q.targetList, NodeList::nil());
         let folded = clauses::fold::eval_const_expressions(mcx, Node::mk_list(mcx, tl)?)?;
-        q.targetList = folded
-            .as_list()
-            .expect("a list folds to a list")
-            .clone_in(mcx)?;
+        let Some(list) = folded.as_list() else {
+            return Err(crate::glue::internal(
+                "gravity: folding a target list did not yield a list",
+            ));
+        };
+        q.targetList = list.clone_in(mcx)?;
     }
-    let f = q.jointree.expect("checked by candidate");
+    let Some(f) = q.jointree else {
+        return Err(crate::glue::internal(
+            "gravity: folding a point query without its jointree",
+        ));
+    };
     if let Some(w) = f.quals {
         let quals = Some(clauses::fold::eval_const_expressions(mcx, w)?);
         q.jointree = Some(mcx::alloc_leak_in(
@@ -496,11 +504,11 @@ fn point_road<'mcx>(
     key: &Key,
     mode: i32,
 ) -> PgResult<PlannedStmt<'mcx>> {
-    let rte = q
-        .rtable
-        .nth(0)
-        .as_range_tbl_entry()
-        .expect("checked by candidate");
+    let Some(rte) = q.rtable.nth(0).as_range_tbl_entry() else {
+        return Err(crate::glue::internal(
+            "gravity: a point plan without its range table entry",
+        ));
+    };
     let (relid, lockmode) = (rte.relid, rte.rellockmode);
     let quals = point_quals(mcx, q)?;
     let why = match quals {
@@ -513,7 +521,9 @@ fn point_road<'mcx>(
         }
         return plan_now(mcx, q);
     }
-    let quals = quals.expect("checked above");
+    let Some(quals) = quals else {
+        return plan_now(mcx, q);
+    };
     match hit(mcx, q, &quals, key)? {
         Look::Hit(stmt, checked, tick) => {
             check(mcx, q, &stmt, checked, mode)?;
@@ -817,15 +827,19 @@ fn build<'m>(
     quals: &NodeList<'m>,
     f: &Filed<'_>,
 ) -> PgResult<PlannedStmt<'m>> {
-    let s0 = scan_of(f.root).expect("checked at filing");
+    let Some(s0) = scan_of(f.root) else {
+        return Err(crate::glue::internal(
+            "gravity: a filed point plan without its index scan",
+        ));
+    };
     let scan = Node::mk(mcx, build_scan(mcx, q, quals, s0, &f.orig_of)?)?;
     let root = if let Some(lr0) = f.root.as_lock_rows() {
-        let stl = &scan
-            .as_index_scan()
-            .expect("built above")
-            .scan
-            .plan
-            .targetlist;
+        let Some(scan_node) = scan.as_index_scan() else {
+            return Err(crate::glue::internal(
+                "gravity: built point scan is not an IndexScan",
+            ));
+        };
+        let stl = &scan_node.scan.plan.targetlist;
         let mut tl = NodeList::with_capacity(mcx, lr0.plan.targetlist.len())?;
         for (i, t) in lr0.plan.targetlist.iter().enumerate() {
             let constant = t
@@ -874,15 +888,20 @@ fn build_scan<'m>(
     let mut tl = NodeList::with_capacity(mcx, s0.scan.plan.targetlist.len())?;
     let mut entries = q.targetList.iter();
     for t in s0.scan.plan.targetlist.iter() {
-        let te0 = t.as_target_entry().expect("checked at filing");
+        let Some(te0) = t.as_target_entry() else {
+            return Err(crate::glue::internal(
+                "gravity: a filed point target entry is not a TargetEntry",
+            ));
+        };
         if te0.resjunk {
             tl.lappend(mcx, copyfuncs::copy_object(mcx, t)?)?;
             continue;
         }
-        let te1 = entries
-            .next()
-            .and_then(|n| n.as_target_entry())
-            .expect("checked by same_shape");
+        let Some(te1) = entries.next().and_then(|n| n.as_target_entry()) else {
+            return Err(crate::glue::internal(
+                "gravity: a point statement changed shape while filed",
+            ));
+        };
         nodes_core::fix_opfuncids(te1.expr)?;
         let te = TargetEntry {
             expr: te1.expr,
@@ -902,8 +921,11 @@ fn build_scan<'m>(
         let clause = quals.nth(usize::from(orig_of[i]));
         nodes_core::fix_opfuncids(clause)?;
         indexqualorig.lappend(mcx, clause)?;
-        let op0 = c0.as_op_expr().expect("checked at filing");
-        let op1 = clause.as_op_expr().expect("checked by point_quals");
+        let (Some(op0), Some(op1)) = (c0.as_op_expr(), clause.as_op_expr()) else {
+            return Err(crate::glue::internal(
+                "gravity: a point index qual is not an operator expression",
+            ));
+        };
         let args = NodeList::make2(
             mcx,
             copyfuncs::copy_object(mcx, op0.args.nth(0))?,
@@ -1165,8 +1187,12 @@ fn file(
         put(key, held, None, None);
         return Ok(Err(why));
     }
-    let root = p.planTree.expect("checked by plan_gate");
-    let scan = scan_of(root).expect("checked by plan_gate");
+    let Some(root) = p.planTree else {
+        return Ok(Err("plan"));
+    };
+    let Some(scan) = scan_of(root) else {
+        return Ok(Err("plan"));
+    };
     let choice = Choice {
         index: scan.indexid,
         top: root.node_tag(),
@@ -1344,8 +1370,12 @@ fn fill_entry<'e>(
     let Some(quals) = point_quals(m, &e.qf)? else {
         return Ok(Err("folded where"));
     };
-    let root = p.planTree.expect("checked by plan_gate");
-    let scan = scan_of(root).expect("checked by plan_gate");
+    let Some(root) = p.planTree else {
+        return Ok(Err("plan"));
+    };
+    let Some(scan) = scan_of(root) else {
+        return Ok(Err("plan"));
+    };
     let n = scan.indexqualorig.len();
     let mut used = [false; types_core::fmgr::INDEX_MAX_KEYS as usize];
     if quals.len() != n || n > used.len() {
@@ -1407,7 +1437,9 @@ fn fill_entry<'e>(
         }
     }
     let c = copyfuncs::copy_planned_stmt(m, p)?;
-    let root = c.planTree.expect("checked by plan_gate");
+    let Some(root) = c.planTree else {
+        return Ok(Err("plan"));
+    };
     e.filed = Some(Filed {
         shell: PlannedStmt {
             planTree: None,

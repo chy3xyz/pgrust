@@ -49,14 +49,17 @@ impl Protocol for Arena {
         let agg = plan_node(pstmt, p.arg as i32)
             .filter(|n| n.as_agg().is_some())
             .ok_or_else(|| glue::internal("gravity: agg.arena's node is no Agg of the plan"))?;
-        let plan = agg.as_plan().expect("an Agg is a plan");
+        let Some(plan) = agg.as_plan() else {
+            return Err(glue::internal("gravity: agg.arena's node is no plan"));
+        };
         let mut aggrefs: memledger::ChargedVec<&'static Aggref<'static>> = cx.charged_vec();
         for e in plan.targetlist.iter().chain(plan.qual.iter()) {
             // decompose agg.rs `collect`'s list: every aggregate the Agg runs, a FORMAT JSON value's unread raw one too
             gravity_decompose::expr::run_aggrefs(e, &mut |x| {
-                let a = x.as_aggref().expect("run_aggrefs gives aggregates");
-                if !aggrefs.iter().any(|b| b.aggno == a.aggno) {
-                    aggrefs.with_vec(|v| v.push(a)); // alloc: Exec charged cx.owner
+                if let Some(a) = x.as_aggref() {
+                    if !aggrefs.iter().any(|b| b.aggno == a.aggno) {
+                        aggrefs.with_vec(|v| v.push(a)); // alloc: Exec charged cx.owner
+                    }
                 }
             });
         }

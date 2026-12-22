@@ -334,26 +334,28 @@ fn recheck(
         h.epq = Some(epq_walk(e, h.held)?);
     }
     let bound = &mut h.epq_bound;
-    h.epq
-        .as_mut()
-        .expect("made")
-        .with_mut(|x| -> PgResult<Option<ScanPos>> {
-            let s = &mut *x.walk;
-            if !*bound {
-                s.bind(b).map_err(crate::glue::pg_error)?;
-                *bound = true;
-            }
-            s.substitute(at);
-            let (kw, kn) = keys.words();
-            s.seek(kw, kn).map_err(crate::glue::pg_error)?;
-            // EvalPlanQualNext's fetch is ExecScanFetch's too: its CHECK_FOR_INTERRUPTS before the test tuple is handed out
-            cancelpoll::interrupts::check()?;
-            Ok(if s.next(values, isnull).map_err(crate::glue::pg_error)? {
-                Some(s.position())
-            } else {
-                None
-            })
+    let Some(epq) = h.epq.as_mut() else {
+        return Err(crate::glue::internal(
+            "gravity: an EPQ recheck without its walk",
+        ));
+    };
+    epq.with_mut(|x| -> PgResult<Option<ScanPos>> {
+        let s = &mut *x.walk;
+        if !*bound {
+            s.bind(b).map_err(crate::glue::pg_error)?;
+            *bound = true;
+        }
+        s.substitute(at);
+        let (kw, kn) = keys.words();
+        s.seek(kw, kn).map_err(crate::glue::pg_error)?;
+        // EvalPlanQualNext's fetch is ExecScanFetch's too: its CHECK_FOR_INTERRUPTS before the test tuple is handed out
+        cancelpoll::interrupts::check()?;
+        Ok(if s.next(values, isnull).map_err(crate::glue::pg_error)? {
+            Some(s.position())
+        } else {
+            None
         })
+    })
 }
 
 /// An UPDATE's new row (keep.rs `SetKept`), as ExecGetUpdateNewTuple makes it from the scanned version and the SET values.

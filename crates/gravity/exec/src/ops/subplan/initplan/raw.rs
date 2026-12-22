@@ -20,20 +20,22 @@ use crate::ops::Frame;
 fn cell(w: u64) -> Option<*mut abi::InitCell> {
     let h = w as *mut abi::Head;
     // SAFETY: a nonzero handle word is an object's head (`lay`); the magic is read before any other field
-    (!h.is_null() && unsafe { (*h).magic } == abi::INIT_MAGIC).then_some(h.cast::<abi::InitCell>())
+    (!h.is_null() && crate::raw::head_magic(h.cast()) == abi::INIT_MAGIC)
+        .then_some(h.cast::<abi::InitCell>())
 }
 
 /// The cell's state word, its pairs (value then null word per param) and its runtime state.
-///
-/// # Safety
-/// `c` is a live cell (`cell`): the header, `n` pairs, then the address of its `InitRt` (`lay`).
-unsafe fn parts<'a>(c: *mut abi::InitCell) -> (&'a AtomicU32, *mut u64, usize, &'a InitRt) {
-    let n = (*c).n as usize;
-    let state = &*core::ptr::addr_of!((*c).state).cast::<AtomicU32>();
-    let rt = &*(*c.cast::<u64>().add(abi::init_pair(n) / 8) as *const InitRt);
+/// Caller contract: `c` is a live cell (`cell`): the header, `n` pairs, then the address of its `InitRt` (`lay`).
+fn parts<'a>(c: *mut abi::InitCell) -> (&'a AtomicU32, *mut u64, usize, &'a InitRt) {
+    let cell = crate::raw::ref_at(c);
+    let n = cell.n as usize;
+    let state = crate::raw::ref_at(core::ptr::from_ref(&cell.state).cast::<AtomicU32>());
+    let rt = crate::raw::ref_at(crate::raw::read(
+        c.cast::<u64>().wrapping_add(abi::init_pair(n) / 8),
+    ) as *const InitRt);
     (
         state,
-        c.cast::<u8>().add(abi::init_pair(0)).cast::<u64>(),
+        c.cast::<u8>().wrapping_add(abi::init_pair(0)).cast::<u64>(),
         2 * n,
         rt,
     )
@@ -45,12 +47,12 @@ unsafe fn parts<'a>(c: *mut abi::InitCell) -> (&'a AtomicU32, *mut u64, usize, &
 pub(super) fn take_done(w: u64) -> Option<(Box<[u64]>, Copies)> {
     let c = cell(w)?;
     // SAFETY: a live cell (`cell`)
-    let (state, pairs, n, rt) = unsafe { parts(c) };
+    let (state, pairs, n, rt) = parts(c);
     if state.load(Ordering::Acquire) != DONE {
         return None;
     }
     // SAFETY: `n` words of the live cell's pairs
-    let pairs = unsafe { core::slice::from_raw_parts(pairs, n) }.into(); // alloc: Exec
+    let pairs = crate::raw::slice_of(pairs, n).into(); // alloc: Exec
     Some((pairs, rt.copies.borrow_mut().take()))
 }
 
@@ -59,12 +61,12 @@ pub(super) fn take_done(w: u64) -> Option<(Box<[u64]>, Copies)> {
 pub(super) fn lay_done(w: u64, pairs: &[u64], copies: Copies) -> Result<(), &'static str> {
     let c = cell(w).ok_or("a carried InitPlan's handle word is not its Init cell at the reopen")?;
     // SAFETY: a live cell (`cell`)
-    let (state, at, n, rt) = unsafe { parts(c) };
+    let (state, at, n, rt) = parts(c);
     if pairs.len() != n {
         return Err("a carried InitPlan's pairs are not its Init cell's at the reopen");
     }
     // SAFETY: `n` words of the live cell's pairs, disjoint from `pairs` (another execution's copy)
-    unsafe { core::ptr::copy_nonoverlapping(pairs.as_ptr(), at, n) };
+    crate::raw::copy_nonoverlapping(pairs.as_ptr().cast(), at.cast(), n * 8);
     rt.copies.borrow_mut().extend(copies);
     state.store(DONE, Ordering::Release);
     Ok(())
@@ -89,7 +91,7 @@ pub(crate) struct Armed {
 pub(crate) fn epq_arm(w: u64) -> Option<Armed> {
     let c = cell(w)?;
     // SAFETY: a live cell (`cell`)
-    if unsafe { parts(c) }.3.epq.get() {
+    if parts(c).3.epq.get() {
         return None;
     }
     arm_cell(c)
@@ -99,13 +101,13 @@ pub(crate) fn epq_arm(w: u64) -> Option<Armed> {
 /// frame is published.
 fn arm_cell(c: *mut abi::InitCell) -> Option<Armed> {
     // SAFETY: a live cell (`cell`)
-    let (state, at, n, rt) = unsafe { parts(c) };
+    let (state, at, n, rt) = parts(c);
     let s = state.load(Ordering::Acquire);
     if !rt.has_frame() || !matches!(s, DONE | NOT_RUN | STALE) {
         return None;
     }
     // SAFETY: `n` words of the live cell's pairs
-    let pairs = unsafe { core::slice::from_raw_parts(at, n) }.into(); // alloc: Cold
+    let pairs = crate::raw::slice_of(at, n).into(); // alloc: Cold
     if s == DONE {
         state.store(STALE, Ordering::Release);
     }
@@ -124,7 +126,7 @@ fn arm_cell(c: *mut abi::InitCell) -> Option<Armed> {
 /// recheck arms it. A failed run stays failed (its error is the recheck's).
 pub(crate) fn epq_back(a: Armed) {
     // SAFETY: the live cell `epq_arm` found (the execution's protocols outlive its rechecks)
-    let rt = unsafe { parts(a.c) }.3;
+    let rt = parts(a.c).3;
     let ran = put_back(a);
     rt.epq.set(rt.epq.get() || ran);
 }
@@ -132,7 +134,7 @@ pub(crate) fn epq_back(a: Armed) {
 /// `epq_back` without the execution's mark: whether the recheck ran the members (false for a failed run, left failed).
 fn put_back(a: Armed) -> bool {
     // SAFETY: the live cell `epq_arm` found (the execution's protocols outlive its rechecks)
-    let (state, at, n, rt) = unsafe { parts(a.c) };
+    let (state, at, n, rt) = parts(a.c);
     // D4442: the copies the restored pairs point into go back to the cell; the recheck's own copies stay beside them (its
     // rows were the recheck's) until the cell's next run again or the execution's end
     rt.copies.borrow_mut().extend(a.copies);
@@ -142,7 +144,7 @@ fn put_back(a: Armed) -> bool {
         _ => return false,
     };
     // SAFETY: `n` words of the live cell's pairs, disjoint from `a.pairs` (a copy)
-    unsafe { core::ptr::copy_nonoverlapping(a.pairs.as_ptr(), at, n.min(a.pairs.len())) };
+    crate::raw::copy_nonoverlapping(a.pairs.as_ptr().cast(), at.cast(), n.min(a.pairs.len()) * 8);
     let back = if ran && a.state != DONE {
         STALE
     } else {
@@ -158,42 +160,44 @@ fn put_back(a: Armed) -> bool {
 pub(super) fn lay_cell(cell: &mut [u64], n: usize, rt: &InitRt) {
     let nwords = cell.len();
     // SAFETY: `cell` holds `nwords` 8-aligned words: the InitCell header, `n` pairs, then the state's address.
-    unsafe {
-        let c = cell.as_mut_ptr();
-        c.cast::<abi::InitCell>().write(abi::InitCell {
+    let c = cell.as_mut_ptr();
+    crate::raw::write(
+        c.cast::<abi::InitCell>(),
+        abi::InitCell {
             head: abi::Head {
                 magic: abi::INIT_MAGIC,
                 op,
             },
             state: NOT_RUN,
             n: n as u32,
-        });
-        c.add(nwords - 1).write(rt as *const InitRt as u64);
-    }
+        },
+    );
+    crate::raw::write(c.wrapping_add(nwords - 1), rt as *const InitRt as u64);
 }
 
 /// The state word of an Init's own cell (`lay_cell`'s), for the leader's late step (D1035 step 2, init.rs `late_words`).
 pub(super) fn own_state(cell: &[u64]) -> &AtomicU32 {
     // SAFETY: the cell's state word; nothing runs the members concurrently (the leader's late step, no call on the stack)
-    unsafe {
-        &*core::ptr::addr_of!((*cell.as_ptr().cast::<abi::InitCell>()).state).cast::<AtomicU32>()
-    }
+    let cell = crate::raw::ref_at(cell.as_ptr().cast::<abi::InitCell>());
+    crate::raw::ref_at(core::ptr::from_ref(&cell.state).cast::<AtomicU32>())
 }
 
 /// The runner's frame `f` an Init holds (published by the runner on this thread while it runs the program), for one call
 /// made inside one of the runner's calls or late steps, nothing else using the frame meanwhile.
 pub(crate) fn on_demand(f: &mut Frame) -> &mut (dyn gravity_driver::OnDemand + 'static) {
     // SAFETY: the runner's frame, published on this thread while it runs the program (as `ensure`'s)
-    unsafe { f.as_mut() }
+    crate::raw::frame_on_demand(f)
 }
 
 /// The Init cell's `Head::op`: `OP_INIT_RUN` (`a` = the exec param), `OP_INIT_COPY` (`a` = the bytes, `b` = their length)
 /// and `OP_INIT_EPQ` (`a` nonzero: arm, else put back).
 pub(super) unsafe fn op(h: *mut abi::Head, _ctx: *mut Ctx, code: u64, a: u64, b: u64) -> i64 {
     let cell = h.cast::<abi::InitCell>();
-    let n = (*cell).n as usize;
+    let n = crate::raw::ref_at(cell).n as usize;
     // SAFETY: the trailing word names the state `prepare` laid beside this cell; both live until the execution's end.
-    let rt = &*(*h.cast::<u64>().add(abi::init_pair(n) / 8) as *const InitRt);
+    let rt = crate::raw::ref_at(crate::raw::read(
+        h.cast::<u64>().wrapping_add(abi::init_pair(n) / 8),
+    ) as *const InitRt);
     match code {
         abi::OP_INIT_RUN => run(cell, rt, a as u32 as i32),
         abi::OP_INIT_COPY => copy(rt, a as *const u8, b as usize),
@@ -208,7 +212,7 @@ pub(super) unsafe fn op(h: *mut abi::Head, _ctx: *mut Ctx, code: u64, a: u64, b:
 /// D3272 `OP_INIT_EPQ` (`m8_init_epq`, an EvalPlanQual recheck in the IR): `arm` arms the cell for the recheck (`epq_arm`,
 /// the arming kept in `InitRt::armed` until its put back; nothing when one is kept already or `epq_arm` leaves the cell
 /// alone), else puts it back (`epq_back` of the kept arming; none kept, nothing). 0.
-unsafe fn epq(cell: *mut abi::InitCell, rt: &InitRt, arm: bool) -> i64 {
+fn epq(cell: *mut abi::InitCell, rt: &InitRt, arm: bool) -> i64 {
     if arm {
         if rt.armed.borrow().is_none() {
             let a = epq_arm(cell as u64);
@@ -232,7 +236,7 @@ unsafe fn epq(cell: *mut abi::InitCell, rt: &InitRt, arm: bool) -> i64 {
 /// (`InitRt::keyed`) until its put back; `INIT_EPQ_BACK` puts the innermost back (`put_back`), marking its state when its
 /// recheck ran the members (`InitRt::ran`); `INIT_EPQ_END` ends the state at the current depth, so its next recheck arms
 /// afresh. 0.
-unsafe fn keyed(cell: *mut abi::InitCell, rt: &InitRt, op: u64, key: u32) -> i64 {
+fn keyed(cell: *mut abi::InitCell, rt: &InitRt, op: u64, key: u32) -> i64 {
     let nested = !rt.keyed.borrow().is_empty();
     match op {
         abi::INIT_EPQ_ARM => {
@@ -265,7 +269,7 @@ unsafe fn keyed(cell: *mut abi::InitCell, rt: &InitRt, op: u64, key: u32) -> i64
 }
 
 /// `OP_INIT_RUN`: the address of `paramid`'s pair (`ensure`), or ERROR with the error stashed for the reader's host return.
-unsafe fn run(cell: *mut abi::InitCell, rt: &InitRt, paramid: i32) -> i64 {
+fn run(cell: *mut abi::InitCell, rt: &InitRt, paramid: i32) -> i64 {
     match ensure(cell, rt, paramid) {
         Ok(pair) => pair,
         Err(e) => {
@@ -276,8 +280,9 @@ unsafe fn run(cell: *mut abi::InitCell, rt: &InitRt, paramid: i32) -> i64 {
 }
 
 /// The address of `paramid`'s pair once this execution's run is done: run now (nested, through the frame), or earlier.
-unsafe fn ensure(cell: *mut abi::InitCell, rt: &InitRt, paramid: i32) -> PgResult<i64> {
-    let n = (*cell).n as i64;
+fn ensure(cell: *mut abi::InitCell, rt: &InitRt, paramid: i32) -> PgResult<i64> {
+    let cell_ref = crate::raw::ref_at(cell);
+    let n = cell_ref.n as i64;
     let k = paramid as i64 - rt.first as i64;
     if !(0..n).contains(&k) {
         return Err(bad(&format!(
@@ -287,7 +292,7 @@ unsafe fn ensure(cell: *mut abi::InitCell, rt: &InitRt, paramid: i32) -> PgResul
         ))); // alloc: Cold
     }
     // SAFETY: `state` is a u32 of the live cell, written only here (the leader, RT-1).
-    let state = &*core::ptr::addr_of_mut!((*cell).state).cast::<AtomicU32>();
+    let state = crate::raw::ref_at(core::ptr::from_ref(&cell_ref.state).cast::<AtomicU32>());
     let pair = cell as i64 + abi::init_pair(k as usize) as i64;
     match state.load(Ordering::Acquire) {
         DONE => return Ok(pair),
@@ -323,9 +328,9 @@ unsafe fn ensure(cell: *mut abi::InitCell, rt: &InitRt, paramid: i32) -> PgResul
     // late steps, and nothing else uses the frame while the members run. D1262: a stale run's members ran before, each
     // kept slot reset in place first (`rerun_members`).
     let ran = if again {
-        f.as_mut().rerun_members(&rt.members)
+        crate::raw::frame_on_demand(&mut f).rerun_members(&rt.members)
     } else {
-        f.as_mut().run_members(&rt.members)
+        crate::raw::frame_on_demand(&mut f).run_members(&rt.members)
     };
     match ran {
         Ok(()) => {
@@ -341,20 +346,23 @@ unsafe fn ensure(cell: *mut abi::InitCell, rt: &InitRt, paramid: i32) -> PgResul
 
 /// D2998: an EXISTS InitPlan's run starts with its pair false and not NULL; its rows store only true (lowerv4 initplan
 /// lower.rs), so a section's worker that saw no row leaves the pair alone.
-/// # Safety
-/// `cell` is a live Init cell of at least one pair; nothing reads or writes its pairs while its run starts (the leader).
-unsafe fn exists_false(cell: *const abi::InitCell, rt: &InitRt) {
+/// Caller contract: `cell` is a live Init cell of at least one pair; nothing reads or writes its pairs while its run
+/// starts (the leader).
+fn exists_false(cell: *const abi::InitCell, rt: &InitRt) {
     if rt.exists {
-        let pair = cell.cast::<u8>().add(abi::init_pair(0)).cast::<AtomicU64>();
-        (*pair).store(0, Ordering::Relaxed);
-        (*pair.add(1)).store(0, Ordering::Relaxed);
+        let pair = cell
+            .cast::<u8>()
+            .wrapping_add(abi::init_pair(0))
+            .cast::<AtomicU64>();
+        crate::raw::ref_at(pair).store(0, Ordering::Relaxed);
+        crate::raw::ref_at(pair.wrapping_add(1)).store(0, Ordering::Relaxed);
     }
 }
 
 /// `exists_false` on an Init's own cell (`lay_cell`'s), for the leader's late step (D1035 step 2, init.rs `late_words`).
 pub(super) fn exists_false_own(cell: &[u64], rt: &InitRt) {
     // SAFETY: `cell` is `lay_cell`'s: the header, then `n >= 1` pairs (`lay` refuses 0), then the state's address
-    unsafe { exists_false(cell.as_ptr().cast::<abi::InitCell>(), rt) }
+    exists_false(cell.as_ptr().cast::<abi::InitCell>(), rt);
 }
 
 /// L0-k: the value and null of exec param `paramid` from the Init cell at `cell` (a handle word exec's prepare laid), its
@@ -364,29 +372,33 @@ pub(crate) fn read_param(cell: u64, paramid: i32) -> PgResult<(u64, u8)> {
     let h = cell as *mut abi::Head;
     // SAFETY: a nonzero handle word is a cell `lay` made for this execution (its magic checked before any other read);
     // the cell and its state live until the execution's end.
-    unsafe {
-        if h.is_null() || (*h).magic != abi::INIT_MAGIC {
-            return Err(bad(&format!(
-                "src.prune: exec param {paramid}'s word is not an Init cell ({cell:#x})"
-            ))); // alloc: Cold
-        }
-        let c = h.cast::<abi::InitCell>();
-        let rt = &*(*h.cast::<u64>().add(abi::init_pair((*c).n as usize) / 8) as *const InitRt);
-        let pair = ensure(c, rt, paramid)? as *const u64;
-        Ok((*pair, (*pair.add(1) != 0) as u8))
+    if h.is_null() || crate::raw::head_magic(h.cast()) != abi::INIT_MAGIC {
+        return Err(bad(&format!(
+            "src.prune: exec param {paramid}'s word is not an Init cell ({cell:#x})"
+        ))); // alloc: Cold
     }
+    let c = h.cast::<abi::InitCell>();
+    let n = crate::raw::ref_at(c).n as usize;
+    let rt = crate::raw::ref_at(crate::raw::read(
+        h.cast::<u64>().wrapping_add(abi::init_pair(n) / 8),
+    ) as *const InitRt);
+    let pair = ensure(c, rt, paramid)? as *const u64;
+    Ok((
+        crate::raw::read(pair),
+        (crate::raw::read(pair.wrapping_add(1)) != 0) as u8,
+    ))
 }
 
 /// A by-reference result copied verbatim into the Init's copies (8-aligned; until the cell's next run again, D4442, or the
 /// execution's end).
-unsafe fn copy(rt: &InitRt, ptr: *const u8, len: usize) -> i64 {
+fn copy(rt: &InitRt, ptr: *const u8, len: usize) -> i64 {
     if ptr.is_null() && len > 0 {
         return fail("m8_init_copy: a null value of nonzero length");
     }
     // The block is the copies' from here (`Copies::push` charges it to the execution's owner before the call returns)
     let mut buf = vec![0u64; len.div_ceil(8).max(1)].into_boxed_slice(); // alloc: Exec charged rt.copies
     if len > 0 {
-        core::ptr::copy_nonoverlapping(ptr, buf.as_mut_ptr().cast::<u8>(), len);
+        crate::raw::copy_nonoverlapping(ptr, buf.as_mut_ptr().cast::<u8>(), len);
     }
     let at = buf.as_ptr() as i64;
     rt.copies.borrow_mut().push(buf);

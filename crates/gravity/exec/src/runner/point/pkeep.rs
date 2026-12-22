@@ -98,7 +98,9 @@ impl Keep {
             if s.as_ref()
                 .is_some_and(|slot| slot.held.deps().superseded_in(db))
             {
-                let slot = s.take().expect("checked above");
+                let Some(slot) = s.take() else {
+                    continue;
+                };
                 BYTES.with(|x| x.set(x.get().saturating_sub(slot.bytes)));
                 n += 1;
                 b += slot.bytes;
@@ -310,7 +312,12 @@ impl Probe {
                     .and_then(|()| table::table_close(heap, NoLock));
                 let r = other?;
                 closed?;
-                return Ok(Err(r.err().expect("the Ok arm returned above")));
+                let Err(r) = r else {
+                    return Err(super::keep::internal(
+                        "gravity: a kept portal probe built twice",
+                    ));
+                };
+                return Ok(Err(r));
             }
         };
         let probe = Probe {
@@ -396,7 +403,12 @@ impl Probe {
                     )?);
                 }
             }
-            self.scan.as_mut().expect("set above").rescan()
+            let Some(scan) = self.scan.as_mut() else {
+                return Err(super::keep::internal(
+                    "gravity: a kept portal probe re-armed without its scan",
+                ));
+            };
+            scan.rescan()
         })();
         match armed {
             Ok(()) => Ok((heap, index)),
@@ -544,7 +556,9 @@ fn take(key: PlanKey, root: usize) -> Option<(gravity_deps::Held, KeptBox, u64)>
             else {
                 return (None, None);
             };
-            let slot = g.slots[i].take().expect("found above");
+            let Some(slot) = g.slots[i].take() else {
+                return (None, None);
+            };
             BYTES.with(|b| b.set(b.get().saturating_sub(slot.bytes)));
             if !slot.held.stands() {
                 return (None, Some((1, slot.bytes)));

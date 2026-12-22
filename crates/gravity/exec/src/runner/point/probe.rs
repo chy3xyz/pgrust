@@ -165,7 +165,11 @@ pub(super) fn params_fit(indexqual: &NodeList<'_>, params: &[ParamExternData]) -
 /// gets PostgreSQL's 'permission denied for function' (D4541). `indexqual` passed `index_refusal`.
 pub(super) fn key_gates(indexqual: &NodeList<'_>) -> PgResult<()> {
     for clause in indexqual.iter() {
-        let k = key_of(clause).expect("checked by index_refusal");
+        let Some(k) = key_of(clause) else {
+            return Err(crate::glue::internal(
+                "gravity: an index qual clause that is no key",
+            ));
+        };
         if k.opfuncid != 0 {
             gravity_expr::nodes::func::execute_gate(k.opfuncid)?;
         }
@@ -210,7 +214,11 @@ impl<'m> Scan<'m> {
         keys.try_reserve_exact(n)
             .map_err(|_| mcx.oom(n * core::mem::size_of::<ScanKeyData>()))?;
         for (clause, &(strategy, right)) in indexqual.iter().zip(ops.iter()) {
-            let k = key_of(clause).expect("checked by index_refusal");
+            let Some(k) = key_of(clause) else {
+                return Err(crate::glue::internal(
+                    "gravity: an index qual clause that is no key",
+                ));
+            };
             let (value, isnull) = k.value.get(params).ok_or_else(no_value)?;
             let mut sk = ScanKeyData::empty();
             sk.sk_flags = if isnull { SK_ISNULL } else { 0 };

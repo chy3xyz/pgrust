@@ -380,7 +380,9 @@ fn exec_setup<'mcx>(
         };
         check_pin(pstmt, index, &valid)?;
     }
-    let pstmt = es.es_plannedstmt.expect("set by over_state");
+    let Some(pstmt) = es.es_plannedstmt else {
+        return Ok(None);
+    };
     let mcx = es.es_query_cxt;
     let n_exec = pstmt.paramExecTypes.len();
     // sized before the steps compile: their contexts point into this array
