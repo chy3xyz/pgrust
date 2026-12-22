@@ -35,7 +35,10 @@ Related documents:
    `initdb`, `psql`, the read-only `pg_controldata` CLI (`crates/bin/pg_controldata`,
    package `pg_controldata_cli`, staged as `bin/pg_controldata`), and the
    `share/` tree; they do not ship `pg_upgrade`, `pg_dump`, `pg_restore`,
-   `pg_basebackup`, `pg_ctl`, `pg_checksums`, or `pg_waldump`. `pg_controldata`
+   `pg_basebackup`, `pg_ctl`, `pg_checksums`, or `pg_waldump`. The workspace
+   `pg_checksums` CLI (`crates/bin/pg_checksums`, package `pg_checksums_cli`)
+   is built from a checkout with `cargo build --locked -p pg_checksums_cli`
+   and is not yet packaged in release tarballs. `pg_controldata`
    provides control-file CRC/WAL-segment and `PGRUST_FORMAT` inspection
    without modifying the data directory (from a workspace checkout build it
    with `cargo build --locked -p pg_controldata_cli`). Point `--pg-bin` /
@@ -64,10 +67,12 @@ Related documents:
    `template0`; validate transcoding for native PG18 non-UTF8 sources.
 6. **Checksums on by default.** pgrust `initdb` enables data page checksums by
    default (`data_checksum_version = 1`), and `logical_upgrade.sh` initializes
-   the target with `--data-checksums`. No `pg_checksums` tool is shipped, so
-   checksums cannot be toggled or verified offline; the read-only
-   `pg_controldata` CLI only reports the control-file `data_checksum_version`
-   and CRC, it does not verify data pages.
+   the target with `--data-checksums`. The workspace `pg_checksums` CLI
+   (`crates/bin/pg_checksums`, package `pg_checksums_cli`; not yet packaged in
+   release tarballs) can verify (`--check`), enable, or disable offline
+   checksums on a shut-down cluster; the read-only `pg_controldata` CLI only
+   reports the control-file `data_checksum_version` and CRC, it does not
+   verify data pages.
 7. **Runtime baseline for the new server:** `RUST_MIN_STACK=33554432`,
    `ulimit -s 65520` (systemd `LimitSTACK=65520K`), `io_method=sync`,
    `max_stack_depth=60000`, share tree beside the binary or
@@ -86,6 +91,7 @@ Related documents:
 |---|---|
 | `scripts/ops/preflight_upgrade.sh` | Read-only checks of binaries, data directory/control metadata and CRC (via `pg_controldata` when available, else built-in CRC32C probe with explicit WARN when the tool cross-check is skipped), extensions, columnar tables, disk, running service; PASS/WARN/FAIL; `--json`. Never mutates data. |
 | `pg_controldata` (`bin/pg_controldata` in release tarballs; workspace package `pg_controldata_cli`) | Read-only control-file CRC/WAL-segment validation, PG18 `pg_controldata` fields, and `PGRUST_FORMAT` marker status. Exits 0 even on CRC mismatch with a warning on stderr, which preflight treats as `FAIL`. |
+| `pg_checksums` (workspace package `pg_checksums_cli`; not yet in release tarballs) | Offline `--check` (read-only default), `--enable`, and `--disable` of PG18 data page checksums on a shut-down cluster, with `--filenode`, `--verbose`, `--progress`, and `--no-sync`; validates `global/pg_control`, scans `global/`, `base/`, and `pg_tblspc/`, and exits nonzero on corrupt or mis-sized blocks. |
 | `scripts/ops/logical_upgrade.sh` | Dump source databases with official PG18 `pg_dump -Fc` + SHA-256, create new pgrust data dir with pgrust `initdb`, start on private socket/new port, restore with PG18 `pg_restore`, verify, stop temporary server. Never performs switchover or deletes old/new data dirs. |
 | `scripts/ops/backup_logical.sh` (W3) | Daily per-database logical backup with `.sha256`/`.meta`; used for pre-upgrade backups. |
 | `scripts/ops/restore_drill.sh` (W3) | Disposable PG18 restore drill proving a custom-format dump restores and verifies. |
@@ -264,8 +270,10 @@ Notes and interpretation:
   probe was used (prefer passing `--pg-controldata`/`--pgrust-bin` with the
   shipped tool so the WAL-segment/marker cross-check also runs; `--strict`
   fails on this WARN). A control-file CRC mismatch is always FAIL.
-- Known limits: pgrust still ships no `pg_checksums` or `pg_waldump` (data
-  page checksums and WAL records cannot be verified offline); `--offline`
+- Known limits: `pg_waldump` remains absent (WAL records cannot be verified
+  offline), and the workspace `pg_checksums` CLI (`crates/bin/pg_checksums`)
+  is not yet packaged in release tarballs (data page checksums can be
+  verified or toggled offline from a checkout build); `--offline`
   skips all SQL checks; the v0.3 magic scan is opt-in, reads `base/*` only
   (default tablespace) and can be slow on large clusters. Archive the JSON
   report with the change ticket. The preflight `--pg-controldata` integration
@@ -642,13 +650,15 @@ The scripts deliberately do **not** do the following; plan and assign owners:
   removing temporary trust auth, and role/extension update decisions;
 - service stop/start, systemd/supervisor changes, port/socket/DNS/connection
   pool cutover, client restarts, and application smoke tests;
-- offline data page checksum verification (`pg_checksums` absent) and WAL
-  record inspection (`pg_waldump` absent); read-only control-file CRC and
-  `PGRUST_FORMAT` inspection is available via `pg_controldata` (shipped as
-  `bin/pg_controldata` in release tarballs and integrated into
-  `preflight_upgrade.sh`, with a built-in CRC32C fallback if the tool is not
-  available; server startup also checks CRC), but WAL archiving/base
-  backup/PITR remain manual;
+- offline data page checksum verification/toggling is available from a
+  checkout build via the workspace `pg_checksums` CLI (`crates/bin/pg_checksums`,
+  package `pg_checksums_cli`, not yet packaged in release tarballs and not
+  wired into these scripts); WAL record inspection (`pg_waldump` absent);
+  read-only control-file CRC and `PGRUST_FORMAT` inspection is available via
+  `pg_controldata` (shipped as `bin/pg_controldata` in release tarballs and
+  integrated into `preflight_upgrade.sh`, with a built-in CRC32C fallback if
+  the tool is not available; server startup also checks CRC), but WAL
+  archiving/base backup/PITR remain manual;
 - extension downgrade or automatic compatibility decisions when target
   `default_version` changes;
 - deleting old data directories, old binaries, or old dumps (manual after the

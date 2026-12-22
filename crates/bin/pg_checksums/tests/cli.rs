@@ -1,0 +1,1048 @@
+//! pg_checksums CLI tests against synthetic clusters (`global/pg_control`,
+//! relation files under `base/`, `global/` and `pg_tblspc/`) and page
+//! checksums computed with the PostgreSQL 18 algorithm. Expected messages,
+//! summary formatting, and exit codes follow the PostgreSQL 18.6 C reference
+//! (`crates/postgres-18.6-reference/src/bin/pg_checksums/pg_checksums.c`).
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use controldata_utils::{
+    crc_of_image, ControlFileData, CATALOG_VERSION_NO, DB_IN_PRODUCTION, DB_SHUTDOWNED,
+    DB_SHUTDOWNED_IN_RECOVERY, OFFSETOF_CRC, PG_CONTROL_FILE_SIZE, PG_CONTROL_VERSION,
+    SIZEOF_CONTROL_FILE_DATA,
+};
+use types_core::BLCKSZ;
+
+const RELSEG_SIZE: u32 = 131072;
+const TABLESPACE_VERSION_DIRECTORY: &str = "PG_18_202506291";
+
+static NEXT_ID: AtomicUsize = AtomicUsize::new(0);
+
+struct TempDir {
+    path: PathBuf,
+}
+
+impl TempDir {
+    fn new(label: &str) -> Self {
+        let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "pg_checksums_{label}_{}_{}",
+            std::process::id(),
+            id
+        ));
+        let _ = std::fs::remove_dir_all(&path);
+        std::fs::create_dir_all(path.join("global")).expect("create global");
+        std::fs::create_dir_all(path.join("base")).expect("create base");
+        std::fs::create_dir_all(path.join("pg_tblspc")).expect("create pg_tblspc");
+        std::fs::create_dir_all(path.join("pg_wal")).expect("create pg_wal");
+        TempDir { path }
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+
+    fn path_str(&self) -> &str {
+        self.path.to_str().expect("utf-8 temp path")
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
+}
+
+fn bin() -> &'static str {
+    env!("CARGO_BIN_EXE_pg_checksums")
+}
+
+// Postgres page checksum (same C implementation as src/main.rs); integration
+// tests keep an independent copy so valid/corrupt fixtures are built by the
+// algorithm under test rather than by invoking the binary itself.
+fn pg_checksum_page_ref(page: &[u8], blkno: u32) -> u16 {
+    const N_SUMS: usize = 32;
+    const FNV_PRIME: u32 = 16777619;
+    const CHECKSUM_BASE_OFFSETS: [u32; N_SUMS] = [
+        0x5B1F36E9, 0xB8525960, 0x02AB50AA, 0x1DE66D2A, 0x79FF467A, 0x9BB9F8A3, 0x217E7CD2,
+        0x83E13D2C, 0xF8D4474F, 0xE39EB970, 0x42C6AE16, 0x993216FA, 0x7B093B5D, 0x98DAFF3C,
+        0xF718902A, 0x0B1C9CDB, 0xE58F764B, 0x187636BC, 0x5D7B3BB1, 0xE73DE7DE, 0x92BEC979,
+        0xCCA6C0B2, 0x304A0979, 0x85AA43D4, 0x783125BB, 0x6CA8EAA2, 0xE407EAC6, 0x4B5CFC3E,
+        0x9FBF8C76, 0x15CA20BE, 0xF2CA9FD3, 0x959BD756,
+    ];
+    #[inline(always)]
+    fn comp(sum: &mut u32, value: u32) {
+        let tmp = *sum ^ value;
+        *sum = tmp.wrapping_mul(FNV_PRIME) ^ (tmp >> 17);
+    }
+    assert_eq!(page.len(), BLCKSZ);
+    let mut sums = CHECKSUM_BASE_OFFSETS;
+    let rows = BLCKSZ / (4 * N_SUMS);
+    for row in 0..rows {
+        for (lane, sum) in sums.iter_mut().enumerate() {
+            let off = (row * N_SUMS + lane) * 4;
+            let v = if off == 8 {
+                u32::from_ne_bytes([0, 0, page[10], page[11]])
+            } else {
+                u32::from_ne_bytes(page[off..off + 4].try_into().unwrap())
+            };
+            comp(sum, v);
+        }
+    }
+    for _ in 0..2 {
+        for sum in sums.iter_mut() {
+            comp(sum, 0);
+        }
+    }
+    let mut checksum: u32 = sums.into_iter().fold(0, |a, s| a ^ s);
+    checksum ^= blkno;
+    (checksum % 65535 + 1) as u16
+}
+
+fn sample_control_file(checksum_version: u32) -> ControlFileData {
+    let mut cf = ControlFileData::ZEROED;
+    cf.system_identifier = 0x1122_3344_5566_7788;
+    cf.pg_control_version = PG_CONTROL_VERSION;
+    cf.catalog_version_no = CATALOG_VERSION_NO;
+    cf.state = DB_SHUTDOWNED;
+    cf.blcksz = BLCKSZ as u32;
+    cf.relseg_size = RELSEG_SIZE;
+    cf.xlog_blcksz = BLCKSZ as u32;
+    cf.xlog_seg_size = 16 * 1024 * 1024;
+    cf.maxAlign = 8;
+    cf.data_checksum_version = checksum_version;
+    cf
+}
+
+fn write_control_file_data(dir: &Path, cf: &ControlFileData) {
+    let mut image = cf.to_disk_bytes().to_vec();
+    assert_eq!(image.len(), SIZEOF_CONTROL_FILE_DATA);
+    let crc = crc_of_image(&image);
+    image[OFFSETOF_CRC..OFFSETOF_CRC + 4].copy_from_slice(&crc.to_ne_bytes());
+    let mut file = vec![0u8; PG_CONTROL_FILE_SIZE.max(image.len())];
+    file[..image.len()].copy_from_slice(&image);
+    std::fs::write(dir.join("global/pg_control"), file).expect("write pg_control");
+}
+
+fn write_control(dir: &Path, checksum_version: u32) {
+    write_control_file_data(dir, &sample_control_file(checksum_version));
+}
+
+fn read_control(dir: &Path) -> (ControlFileData, bool) {
+    let bytes = std::fs::read(dir.join("global/pg_control")).expect("read pg_control");
+    let cf = ControlFileData::from_disk_bytes(&bytes);
+    let crc_ok = crc_of_image(&bytes) == cf.crc;
+    (cf, crc_ok)
+}
+
+fn make_page(blkno: u32, seed: u8) -> [u8; BLCKSZ] {
+    let mut page = [0u8; BLCKSZ];
+    page[12..14].copy_from_slice(&24u16.to_ne_bytes()); // pd_lower
+    page[14..16].copy_from_slice(&(BLCKSZ as u16).to_ne_bytes()); // pd_upper != 0
+    page[16..18].copy_from_slice(&(BLCKSZ as u16).to_ne_bytes()); // pd_special
+    page[18..20].copy_from_slice(&0x2004u16.to_ne_bytes()); // pd_pagesize_version
+    for (i, b) in page[24..512].iter_mut().enumerate() {
+        *b = seed.wrapping_add(i as u8);
+    }
+    let csum = pg_checksum_page_ref(&page, blkno);
+    page[8..10].copy_from_slice(&csum.to_ne_bytes());
+    page
+}
+
+fn write_file(path: &Path, bytes: &[u8]) {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).expect("create parent");
+    }
+    std::fs::write(path, bytes).expect("write fixture file");
+}
+
+fn run(args: &[&str]) -> (String, String, i32) {
+    run_with(args, None)
+}
+
+fn run_with(args: &[&str], pgdata: Option<&str>) -> (String, String, i32) {
+    let mut cmd = Command::new(bin());
+    cmd.args(args)
+        .env_remove("PGDATA")
+        .env("LC_ALL", "C")
+        .env("TZ", "UTC");
+    if let Some(d) = pgdata {
+        cmd.env("PGDATA", d);
+    }
+    let out = cmd.output().expect("run pg_checksums");
+    (
+        String::from_utf8_lossy(&out.stdout).into_owned(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+        out.status.code().expect("exit code"),
+    )
+}
+
+fn snapshot_tree(root: &Path) -> Vec<(PathBuf, Vec<u8>)> {
+    fn walk(base: &Path, dir: &Path, out: &mut Vec<(PathBuf, Vec<u8>)>) {
+        let mut entries: Vec<_> = std::fs::read_dir(dir)
+            .expect("read fixture dir")
+            .map(|e| e.expect("entry").path())
+            .collect();
+        entries.sort();
+        for p in entries {
+            let meta = std::fs::symlink_metadata(&p).expect("lstat");
+            if meta.is_dir() {
+                walk(base, &p, out);
+            } else if meta.is_file() {
+                let rel = p.strip_prefix(base).expect("relative").to_path_buf();
+                out.push((rel, std::fs::read(&p).expect("read file")));
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(root, root, &mut out);
+    out
+}
+
+fn simple_valid_cluster(label: &str) -> TempDir {
+    let dir = TempDir::new(label);
+    write_control(dir.path(), 1);
+    write_file(&dir.path().join("base/5/12345"), &make_page(0, 1));
+    dir
+}
+
+#[test]
+fn help_and_version_follow_c_early_options() {
+    let help_expected = r#"pg_checksums enables, disables, or verifies data checksums in a PostgreSQL database cluster.
+
+Usage:
+  pg_checksums [OPTION]... [DATADIR]
+
+Options:
+ [-D, --pgdata=]DATADIR    data directory
+  -c, --check              check data checksums (default)
+  -d, --disable            disable data checksums
+  -e, --enable             enable data checksums
+  -f, --filenode=FILENODE  check only relation with specified filenode
+  -N, --no-sync            do not wait for changes to be written safely to disk
+  -P, --progress           show progress information
+  -v, --verbose            output verbose messages
+  -V, --version            output version information, then exit
+  -?, --help               show this help, then exit
+
+If no data directory (DATADIR) is specified, the environment variable PGDATA
+is used.
+
+Report bugs to <pgsql-bugs@lists.postgresql.org>.
+PostgreSQL home page: <https://www.postgresql.org/>
+"#;
+    for flag in ["--help", "-?"] {
+        let (stdout, stderr, code) = run(&[flag, "ignored"]);
+        assert_eq!(code, 0);
+        assert_eq!(stderr, "");
+        assert_eq!(stdout, help_expected, "{flag}");
+    }
+    for flag in ["--version", "-V"] {
+        let (stdout, stderr, code) = run(&[flag, "ignored"]);
+        assert_eq!(code, 0);
+        assert_eq!(stderr, "");
+        assert_eq!(stdout, "pg_checksums (PostgreSQL) 18.6 (pgrust)\n");
+    }
+    // Only argv[1] gets the early help/version treatment, like C.
+    let (_, stderr, code) = run(&["-c", "--help"]);
+    assert_eq!(code, 1);
+    assert!(stderr.starts_with("pg_checksums: unrecognized option '--help'\n"));
+    assert!(
+        stderr.ends_with("pg_checksums: hint: Try \"pg_checksums --help\" for more information.\n")
+    );
+}
+
+#[test]
+fn missing_and_extra_arguments_fail_like_c() {
+    let (stdout, stderr, code) = run(&[]);
+    assert_eq!(code, 1);
+    assert_eq!(stdout, "");
+    assert_eq!(
+        stderr,
+        "pg_checksums: error: no data directory specified\n\
+         pg_checksums: hint: Try \"pg_checksums --help\" for more information.\n"
+    );
+
+    for args in [
+        vec!["/a", "/b"],
+        vec!["-D", "/a", "/b"],
+        vec!["--pgdata=/a", "/b"],
+        vec!["/a", "--", "/b"],
+    ] {
+        let (stdout, stderr, code) = run(&args);
+        assert_eq!(code, 1, "{args:?}");
+        assert_eq!(stdout, "", "{args:?}");
+        assert!(stderr.starts_with(
+            "pg_checksums: error: too many command-line arguments (first is \"/b\")\n"
+        ));
+        assert!(stderr
+            .ends_with("pg_checksums: hint: Try \"pg_checksums --help\" for more information.\n"));
+    }
+}
+
+#[test]
+fn bad_options_and_sync_method_errors() {
+    for args in [vec!["-x"], vec!["--bogus"], vec!["foo", "--bogus"]] {
+        let (stdout, stderr, code) = run(&args);
+        assert_eq!(code, 1, "{args:?}");
+        assert_eq!(stdout, "", "{args:?}");
+        assert!(
+            stderr.contains("invalid option -- 'x'")
+                || stderr.contains("unrecognized option '--bogus'"),
+            "{args:?}: {stderr}"
+        );
+        assert!(stderr
+            .ends_with("pg_checksums: hint: Try \"pg_checksums --help\" for more information.\n"));
+    }
+    let (_, stderr, code) = run(&["-D"]);
+    assert_eq!(code, 1);
+    assert!(stderr.starts_with("pg_checksums: option requires an argument -- 'D'\n"));
+    let (_, stderr, code) = run(&["--pgdata"]);
+    assert_eq!(code, 1);
+    assert!(stderr.starts_with("pg_checksums: option '--pgdata' requires an argument\n"));
+    let (_, stderr, code) = run(&["--sync-method"]);
+    assert_eq!(code, 1);
+    assert!(stderr.starts_with("pg_checksums: option '--sync-method' requires an argument\n"));
+
+    let (stdout, stderr, code) = run(&["--sync-method=bogus", "-D", "x"]);
+    assert_eq!(code, 1);
+    assert_eq!(stdout, "");
+    assert_eq!(
+        stderr,
+        "pg_checksums: error: unrecognized sync method: bogus\n"
+    );
+
+    let (stdout, stderr, code) = run(&["--sync-method", "syncfs", "-D", "x"]);
+    assert_eq!(code, 1);
+    assert_eq!(stdout, "");
+    assert_eq!(
+        stderr,
+        "pg_checksums: error: this build does not support sync method \"syncfs\"\n"
+    );
+
+    let (_, stderr, code) = run(&["--enable=1", "-D", "x"]);
+    assert_eq!(code, 1);
+    assert!(stderr.starts_with("pg_checksums: option '--enable' doesn't allow an argument\n"));
+}
+
+#[test]
+fn filenode_option_validation_matches_c() {
+    for (val, expected) in [
+        (
+            "foo",
+            "pg_checksums: error: invalid value \"foo\" for option -f/--filenode\n",
+        ),
+        (
+            "12x",
+            "pg_checksums: error: invalid value \"12x\" for option -f/--filenode\n",
+        ),
+        (
+            "-1",
+            "pg_checksums: error: -f/--filenode must be in range 0..2147483647\n",
+        ),
+        (
+            "2147483648",
+            "pg_checksums: error: -f/--filenode must be in range 0..2147483647\n",
+        ),
+    ] {
+        let (stdout, stderr, code) = run(&["-f", val, "-D", "x"]);
+        assert_eq!(code, 1, "{val}");
+        assert_eq!(stdout, "", "{val}");
+        assert_eq!(stderr, expected, "{val}");
+    }
+
+    let dir = TempDir::new("filenode-mode");
+    write_control(dir.path(), 0);
+    for mode in ["--enable", "--disable"] {
+        let (stdout, stderr, code) = run(&[mode, "--filenode=1234", "-D", dir.path_str()]);
+        assert_eq!(code, 1, "{mode}");
+        assert_eq!(stdout, "");
+        assert_eq!(
+            stderr,
+            "pg_checksums: error: option -f/--filenode can only be used with --check\n\
+             pg_checksums: hint: Try \"pg_checksums --help\" for more information.\n",
+            "{mode}"
+        );
+    }
+}
+
+#[test]
+fn control_file_errors_match_c() {
+    let missing = TempDir::new("missing-control");
+    std::fs::remove_file(missing.path().join("global/pg_control")).ok();
+    let (stdout, stderr, code) = run(&[missing.path_str()]);
+    assert_eq!(code, 1);
+    assert_eq!(stdout, "");
+    assert_eq!(
+        stderr,
+        format!(
+            "pg_checksums: error: could not open file \"{}/global/pg_control\" for reading: No such file or directory\n",
+            missing.path_str()
+        )
+    );
+
+    let trunc = TempDir::new("trunc-control");
+    write_file(&trunc.path().join("global/pg_control"), &[0u8; 100]);
+    let (_, stderr, code) = run(&[trunc.path_str()]);
+    assert_eq!(code, 1);
+    assert_eq!(
+        stderr,
+        format!(
+            "pg_checksums: error: could not read file \"{}/global/pg_control\": read 100 of 296\n",
+            trunc.path_str()
+        )
+    );
+
+    let crc = TempDir::new("crc-control");
+    write_control(crc.path(), 1);
+    let path = crc.path().join("global/pg_control");
+    let mut bytes = std::fs::read(&path).expect("read control");
+    bytes[0] ^= 0xFF;
+    std::fs::write(&path, bytes).expect("write corrupt control");
+    let (stdout, stderr, code) = run(&[crc.path_str()]);
+    assert_eq!(code, 1);
+    assert_eq!(stdout, "");
+    assert_eq!(
+        stderr,
+        "pg_checksums: error: pg_control CRC value is incorrect\n"
+    );
+
+    let oldver = TempDir::new("old-control");
+    let mut cf = sample_control_file(1);
+    cf.pg_control_version = PG_CONTROL_VERSION - 1;
+    write_control_file_data(oldver.path(), &cf);
+    let (_, stderr, code) = run(&[oldver.path_str()]);
+    assert_eq!(code, 1);
+    assert_eq!(
+        stderr,
+        "pg_checksums: error: cluster is not compatible with this version of pg_checksums\n"
+    );
+
+    let blk = TempDir::new("blk-control");
+    let mut cf = sample_control_file(1);
+    cf.blcksz = 4096;
+    write_control_file_data(blk.path(), &cf);
+    let (_, stderr, code) = run(&[blk.path_str()]);
+    assert_eq!(code, 1);
+    assert_eq!(
+        stderr,
+        "pg_checksums: error: database cluster is not compatible\n\
+         pg_checksums: detail: The database cluster was initialized with block size 4096, but pg_checksums was compiled with block size 8192.\n"
+    );
+
+    let running = TempDir::new("running-control");
+    let mut cf = sample_control_file(1);
+    cf.state = DB_IN_PRODUCTION;
+    write_control_file_data(running.path(), &cf);
+    let (_, stderr, code) = run(&[running.path_str()]);
+    assert_eq!(code, 1);
+    assert_eq!(stderr, "pg_checksums: error: cluster must be shut down\n");
+
+    let disabled = TempDir::new("disabled-control");
+    write_control(disabled.path(), 0);
+    let (_, stderr, code) = run(&["--check", disabled.path_str()]);
+    assert_eq!(code, 1);
+    assert_eq!(
+        stderr,
+        "pg_checksums: error: data checksums are not enabled in cluster\n"
+    );
+    let (_, stderr, code) = run(&["--disable", disabled.path_str()]);
+    assert_eq!(code, 1);
+    assert_eq!(
+        stderr,
+        "pg_checksums: error: data checksums are already disabled in cluster\n"
+    );
+    let (stdout, stderr, code) = run(&["--enable", "--no-sync", disabled.path_str()]);
+    assert_eq!(code, 0, "{stderr}");
+    assert_eq!(stderr, "pg_checksums: updating control file\n");
+    assert_eq!(stdout, "Checksum operation completed\nFiles scanned:   0\nBlocks scanned:  0\nFiles written:  0\nBlocks written: 0\nChecksums enabled in cluster\n");
+    assert_eq!(read_control(disabled.path()).0.data_checksum_version, 1);
+
+    let enabled = TempDir::new("enabled-control");
+    write_control(enabled.path(), 1);
+    let (_, stderr, code) = run(&["--enable", enabled.path_str()]);
+    assert_eq!(code, 1);
+    assert_eq!(
+        stderr,
+        "pg_checksums: error: data checksums are already enabled in cluster\n"
+    );
+
+    let recovery = TempDir::new("recovery-control");
+    let mut cf = sample_control_file(1);
+    cf.state = DB_SHUTDOWNED_IN_RECOVERY;
+    write_control_file_data(recovery.path(), &cf);
+    let (stdout, stderr, code) = run(&[recovery.path_str()]);
+    assert_eq!(code, 0, "{stderr}");
+    assert_eq!(stderr, "");
+    assert!(stdout.contains("Checksum operation completed\n"));
+}
+
+#[test]
+fn check_valid_cluster_and_option_forms() {
+    let dir = TempDir::new("valid");
+    write_control(dir.path(), 1);
+    write_file(
+        &dir.path().join("base/5/12345"),
+        &[make_page(0, 1), make_page(1, 2)].concat(),
+    );
+    // Segment suffix mixes segmentno * RELSEG_SIZE into the block number.
+    write_file(
+        &dir.path().join("global/12345.1"),
+        &make_page(RELSEG_SIZE, 3),
+    );
+    // A new (uninitialized) page is skipped.
+    write_file(&dir.path().join("base/5/12346"), &vec![0u8; BLCKSZ]);
+    // Fork names parse filenode before '_' and segment after '.'.
+    write_file(
+        &dir.path().join("base/5/12347_fsm.1"),
+        &make_page(RELSEG_SIZE, 4),
+    );
+
+    let expected = "Checksum operation completed\n\
+                    Files scanned:   4\n\
+                    Blocks scanned:  5\n\
+                    Bad checksums:  0\n\
+                    Data checksum version: 1\n";
+    let path = dir.path_str();
+    for args in [
+        vec![path],
+        vec!["-c", path],
+        vec!["--check", path],
+        vec!["-D", path],
+        vec![&format!("-D{path}")],
+        vec!["--pgdata", path],
+        vec![&format!("--pgdata={path}")],
+        vec!["--", path],
+        vec!["--check", "--no-sync", "--sync-method=fsync", path],
+        vec!["-cvN", path],
+    ] {
+        let args_ref: Vec<&str> = args.iter().map(|s| s.as_ref()).collect();
+        let (stdout, stderr, code) = run(&args_ref);
+        assert_eq!(code, 0, "{args:?}: {stderr}");
+        assert_eq!(stdout, expected, "{args:?}");
+        if args[0] == "-cvN" {
+            // -cvN also enables verbose output.
+            assert!(stderr.contains("pg_checksums: checksums verified in file "));
+        } else {
+            assert_eq!(stderr, "", "{args:?}");
+        }
+    }
+    let (stdout, stderr, code) = run_with(&[], Some(path));
+    assert_eq!(code, 0, "{stderr}");
+    assert_eq!(stdout, expected);
+    assert_eq!(stderr, "");
+}
+
+#[test]
+fn check_skips_excluded_and_temp_files_and_counts_empty_files() {
+    let dir = TempDir::new("skip");
+    write_control(dir.path(), 1);
+    write_file(&dir.path().join("base/5/12345"), &make_page(0, 9));
+    // Junk in these paths must be ignored (excluded/temp/macOS files).
+    for name in [
+        "global/pg_filenode.map",
+        "global/pg_internal.init",
+        "global/pg_internal.init.123",
+        "global/pg_internal.init.123.1",
+        "global/PG_VERSION",
+        "global/pgsql_tmp_123",
+        "global/.DS_Store",
+        "pg_tblspc/.DS_Store",
+        "base/5/pgsql_tmp/1.1",
+        "base/pgsql_tmp_9",
+    ] {
+        write_file(&dir.path().join(name), b"foo");
+    }
+    // Authorized (empty) relation file names are scanned but have no blocks.
+    for name in [
+        "global/99999",
+        "global/99999.123",
+        "global/99999_fsm",
+        "global/99999_init",
+        "global/99999_vm",
+        "global/99999_init.123",
+        "global/99999_fsm.123",
+        "global/99999_vm.123",
+    ] {
+        write_file(&dir.path().join(name), b"");
+    }
+    let (stdout, stderr, code) = run(&["--check", dir.path_str()]);
+    assert_eq!(code, 0, "{stderr}");
+    assert_eq!(stderr, "");
+    assert_eq!(
+        stdout,
+        "Checksum operation completed\n\
+         Files scanned:   9\n\
+         Blocks scanned:  1\n\
+         Bad checksums:  0\n\
+         Data checksum version: 1\n"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn check_scans_tablespace_version_directory_only() {
+    let dir = TempDir::new("tablespace");
+    write_control(dir.path(), 1);
+    write_file(&dir.path().join("base/5/12345"), &make_page(0, 1));
+    // Tablespace target has the valid version directory plus a foreign one.
+    write_file(
+        &dir.path()
+            .join("tsdata")
+            .join(TABLESPACE_VERSION_DIRECTORY)
+            .join("5/67890"),
+        &make_page(0, 5),
+    );
+    write_file(&dir.path().join("tsdata/PG_99_999999991/foo"), b"123");
+    std::os::unix::fs::symlink(
+        dir.path().join("tsdata"),
+        dir.path().join("pg_tblspc/16385"),
+    )
+    .expect("symlink tablespace");
+    let (stdout, stderr, code) = run(&["--check", dir.path_str()]);
+    assert_eq!(code, 0, "{stderr}");
+    assert_eq!(stderr, "");
+    assert_eq!(
+        stdout,
+        "Checksum operation completed\n\
+         Files scanned:   2\n\
+         Blocks scanned:  2\n\
+         Bad checksums:  0\n\
+         Data checksum version: 1\n"
+    );
+}
+
+#[test]
+fn corrupt_page_reports_exact_failure_and_check_is_read_only() {
+    let dir = TempDir::new("corrupt");
+    write_control(dir.path(), 1);
+    let mut corrupt_page = make_page(1, 7);
+    let stored = u16::from_ne_bytes([corrupt_page[8], corrupt_page[9]]);
+    corrupt_page[100] ^= 0xFF;
+    let calculated = pg_checksum_page_ref(&corrupt_page, 1);
+    write_file(
+        &dir.path().join("base/5/12345"),
+        &[make_page(0, 6), corrupt_page].concat(),
+    );
+
+    let before = snapshot_tree(dir.path());
+    let (stdout, stderr, code) = run(&["--check", dir.path_str()]);
+    assert_eq!(code, 1);
+    assert_eq!(
+        stdout,
+        "Checksum operation completed\n\
+         Files scanned:   1\n\
+         Blocks scanned:  2\n\
+         Bad checksums:  1\n\
+         Data checksum version: 1\n"
+    );
+    let file_path = dir.path().join("base/5/12345");
+    assert_eq!(
+        stderr,
+        format!(
+            "pg_checksums: error: checksum verification failed in file \"{}\", block 1: calculated checksum {calculated:X} but block contains {stored:X}\n",
+            file_path.display()
+        )
+    );
+    let after = snapshot_tree(dir.path());
+    assert_eq!(before, after, "--check must not modify or create files");
+}
+
+#[test]
+fn filenode_filter_limits_relation_check() {
+    let dir = TempDir::new("filenode");
+    write_control(dir.path(), 1);
+    write_file(&dir.path().join("base/5/12345"), &make_page(0, 1));
+    let mut bad = make_page(0, 2);
+    bad[100] ^= 0x55;
+    write_file(&dir.path().join("base/5/22222"), &bad);
+
+    let (stdout, stderr, code) = run(&["--check", dir.path_str()]);
+    assert_eq!(code, 1);
+    assert_eq!(stderr.lines().count(), 1);
+    assert!(stderr.contains("in file \"") && stderr.contains("base/5/22222\""));
+    assert!(stdout.contains("Bad checksums:  1\n"));
+
+    let expected_ok = "Checksum operation completed\n\
+                       Files scanned:   1\n\
+                       Blocks scanned:  1\n\
+                       Bad checksums:  0\n\
+                       Data checksum version: 1\n";
+    for args in [
+        vec!["--check", "--filenode=12345", dir.path_str()],
+        vec!["--check", "-f", "12345", dir.path_str()],
+        vec!["--check", "-f12345", dir.path_str()],
+    ] {
+        let (stdout, stderr, code) = run(&args);
+        assert_eq!(code, 0, "{args:?}: {stderr}");
+        assert_eq!(stderr, "", "{args:?}");
+        assert_eq!(stdout, expected_ok, "{args:?}");
+    }
+
+    let (stdout, stderr, code) = run(&["--check", "-f", "22222", dir.path_str()]);
+    assert_eq!(code, 1, "{stderr}");
+    assert!(stderr.contains("checksum verification failed"));
+    assert!(stdout.contains("Bad checksums:  1\n"));
+
+    let (stdout, stderr, code) = run(&["--check", "--filenode", "99999", dir.path_str()]);
+    assert_eq!(code, 0, "{stderr}");
+    assert_eq!(stderr, "");
+    assert_eq!(
+        stdout,
+        "Checksum operation completed\n\
+         Files scanned:   0\n\
+         Blocks scanned:  0\n\
+         Bad checksums:  0\n\
+         Data checksum version: 1\n"
+    );
+}
+
+#[test]
+fn short_files_and_invalid_segment_names_are_fatal() {
+    let short = TempDir::new("short");
+    write_control(short.path(), 1);
+    write_file(&short.path().join("base/5/12345"), b"foo");
+    let (stdout, stderr, code) = run(&["--check", short.path_str()]);
+    assert_eq!(code, 1);
+    assert_eq!(stdout, "");
+    assert_eq!(
+        stderr,
+        format!(
+            "pg_checksums: error: could not read block 0 in file \"{}/base/5/12345\": read 3 of 8192\n",
+            short.path_str()
+        )
+    );
+
+    let odd = TempDir::new("odd");
+    write_control(odd.path(), 1);
+    write_file(
+        &odd.path().join("base/5/12345"),
+        &[make_page(0, 1).as_slice(), b"abc"].concat(),
+    );
+    let (_, stderr, code) = run(&["--check", odd.path_str()]);
+    assert_eq!(code, 1);
+    assert_eq!(
+        stderr,
+        format!(
+            "pg_checksums: error: could not read block 1 in file \"{}/base/5/12345\": read 3 of 8192\n",
+            odd.path_str()
+        )
+    );
+
+    for bad_name in ["global/99990.0", "global/99991.foo"] {
+        let dir = TempDir::new("badseg");
+        write_control(dir.path(), 1);
+        write_file(&dir.path().join(bad_name), b"foo");
+        let (stdout, stderr, code) = run(&["--check", dir.path_str()]);
+        assert_eq!(code, 1, "{bad_name}");
+        assert_eq!(stdout, "", "{bad_name}");
+        assert_eq!(
+            stderr,
+            format!(
+                "pg_checksums: error: invalid segment number 0 in file name \"{}/{bad_name}\"\n",
+                dir.path_str()
+            ),
+            "{bad_name}"
+        );
+    }
+}
+
+#[test]
+fn missing_cluster_directories_are_reported() {
+    let dir = TempDir::new("missing-base");
+    write_control(dir.path(), 1);
+    std::fs::remove_dir_all(dir.path().join("base")).expect("remove base");
+    let (_, stderr, code) = run(&["--check", dir.path_str()]);
+    assert_eq!(code, 1);
+    assert_eq!(
+        stderr,
+        format!(
+            "pg_checksums: error: could not open directory \"{}/base\": No such file or directory\n",
+            dir.path_str()
+        )
+    );
+
+    let dir = TempDir::new("missing-tblspc");
+    write_control(dir.path(), 1);
+    std::fs::remove_dir_all(dir.path().join("pg_tblspc")).expect("remove pg_tblspc");
+    let (_, stderr, code) = run(&["--check", dir.path_str()]);
+    assert_eq!(code, 1);
+    assert_eq!(
+        stderr,
+        format!(
+            "pg_checksums: error: could not open directory \"{}/pg_tblspc\": No such file or directory\n",
+            dir.path_str()
+        )
+    );
+}
+
+#[test]
+fn verbose_and_progress_output() {
+    let dir = TempDir::new("verbose");
+    write_control(dir.path(), 1);
+    let rel = dir.path().join("base/5/12345");
+    write_file(&rel, &make_page(0, 1));
+    let (stdout, stderr, code) = run(&["--check", "--verbose", dir.path_str()]);
+    assert_eq!(code, 0, "{stderr}");
+    assert!(stdout.starts_with("Checksum operation completed\n"));
+    assert_eq!(
+        stderr,
+        format!(
+            "pg_checksums: checksums verified in file \"{}\"\n",
+            rel.display()
+        )
+    );
+
+    let (stdout, stderr, code) = run(&["--check", "--progress", dir.path_str()]);
+    assert_eq!(code, 0, "{stderr}");
+    assert!(stdout.starts_with("Checksum operation completed\n"));
+    assert!(stderr.contains("0/0 MB (100%) computed\n"), "{stderr:?}");
+    assert!(stderr.ends_with(" computed\n"), "{stderr:?}");
+}
+
+#[test]
+fn enable_rewrites_checksums_and_updates_control_file() {
+    let dir = TempDir::new("enable");
+    write_control(dir.path(), 0);
+    // Page 0 has an initialized header with wrong checksum (zero), page 1 is
+    // already valid, page 2 is new (pd_upper == 0) and must stay untouched.
+    let mut page0 = make_page(0, 11);
+    page0[8..10].copy_from_slice(&0u16.to_ne_bytes());
+    let valid1 = make_page(1, 12);
+    let new_page = [0u8; BLCKSZ];
+    write_file(
+        &dir.path().join("base/5/12345"),
+        &[page0.as_slice(), valid1.as_slice(), new_page.as_slice()].concat(),
+    );
+
+    let (stdout, stderr, code) = run(&["--enable", "--no-sync", "--verbose", dir.path_str()]);
+    assert_eq!(code, 0, "{stderr}");
+    assert_eq!(
+        stdout,
+        "Checksum operation completed\n\
+         Files scanned:   1\n\
+         Blocks scanned:  3\n\
+         Files written:  1\n\
+         Blocks written: 1\n\
+         Data checksum version: 1\n\
+         Checksums enabled in cluster\n"
+    );
+    assert_eq!(
+        stderr,
+        format!(
+            "pg_checksums: checksums enabled in file \"{}\"\n\
+             pg_checksums: updating control file\n",
+            dir.path().join("base/5/12345").display()
+        )
+    );
+
+    let (cf, crc_ok) = read_control(dir.path());
+    assert!(crc_ok);
+    assert_eq!(cf.data_checksum_version, 1);
+    assert_eq!(cf.pg_control_version, PG_CONTROL_VERSION);
+    assert_eq!(cf.blcksz, BLCKSZ as u32);
+
+    let bytes = std::fs::read(dir.path().join("base/5/12345")).expect("read rewritten file");
+    assert_eq!(bytes.len(), 3 * BLCKSZ);
+    let rewritten0 = &bytes[..BLCKSZ];
+    assert_eq!(
+        u16::from_ne_bytes([rewritten0[8], rewritten0[9]]),
+        pg_checksum_page_ref(rewritten0, 0)
+    );
+    let untouched1 = &bytes[BLCKSZ..2 * BLCKSZ];
+    assert_eq!(untouched1, &valid1[..]);
+    assert_eq!(&bytes[2 * BLCKSZ..], &new_page[..]);
+
+    // Check now passes, and enabling again fails without modifying anything.
+    let (stdout, stderr, code) = run(&["--check", dir.path_str()]);
+    assert_eq!(code, 0, "{stderr}");
+    assert_eq!(stderr, "");
+    assert_eq!(
+        stdout,
+        "Checksum operation completed\n\
+         Files scanned:   1\n\
+         Blocks scanned:  3\n\
+         Bad checksums:  0\n\
+         Data checksum version: 1\n"
+    );
+    let before = snapshot_tree(dir.path());
+    let (_, stderr, code) = run(&["--enable", "--no-sync", dir.path_str()]);
+    assert_eq!(code, 1);
+    assert_eq!(
+        stderr,
+        "pg_checksums: error: data checksums are already enabled in cluster\n"
+    );
+    assert_eq!(before, snapshot_tree(dir.path()));
+}
+
+#[test]
+fn enable_default_sync_runs_and_logs() {
+    let dir = TempDir::new("enable-sync");
+    write_control(dir.path(), 0);
+    let mut page = make_page(0, 21);
+    page[8..10].copy_from_slice(&0u16.to_ne_bytes());
+    write_file(&dir.path().join("base/5/12345"), &page);
+    let (stdout, stderr, code) = run(&["--enable", dir.path_str()]);
+    assert_eq!(code, 0, "{stderr}");
+    assert_eq!(
+        stderr,
+        "pg_checksums: syncing data directory\n\
+         pg_checksums: updating control file\n"
+    );
+    assert!(stdout.ends_with("Checksums enabled in cluster\n"));
+    assert_eq!(read_control(dir.path()).0.data_checksum_version, 1);
+}
+
+#[test]
+fn disabled_mode_updates_only_control_and_keeps_pages() {
+    let dir = TempDir::new("disable");
+    write_control(dir.path(), 1);
+    let page = make_page(0, 31);
+    let rel = dir.path().join("base/5/12345");
+    write_file(&rel, &page);
+
+    let (stdout, stderr, code) = run(&["--disable", "--no-sync", "--verbose", dir.path_str()]);
+    assert_eq!(code, 0, "{stderr}");
+    assert_eq!(
+        stdout,
+        "Data checksum version: 0\n\
+         Checksums disabled in cluster\n"
+    );
+    assert_eq!(stderr, "pg_checksums: updating control file\n");
+    assert_eq!(std::fs::read(&rel).expect("read relation"), page);
+    let (cf, crc_ok) = read_control(dir.path());
+    assert!(crc_ok);
+    assert_eq!(cf.data_checksum_version, 0);
+
+    let before = snapshot_tree(dir.path());
+    let (_, stderr, code) = run(&["--disable", "--no-sync", dir.path_str()]);
+    assert_eq!(code, 1);
+    assert_eq!(
+        stderr,
+        "pg_checksums: error: data checksums are already disabled in cluster\n"
+    );
+    assert_eq!(before, snapshot_tree(dir.path()));
+
+    let (_, stderr, code) = run(&["--check", dir.path_str()]);
+    assert_eq!(code, 1);
+    assert_eq!(
+        stderr,
+        "pg_checksums: error: data checksums are not enabled in cluster\n"
+    );
+}
+
+#[test]
+fn enable_failure_on_short_file_leaves_control_unchanged() {
+    let dir = TempDir::new("enable-short");
+    write_control(dir.path(), 0);
+    write_file(&dir.path().join("base/5/12345"), b"foo");
+    let (stdout, stderr, code) = run(&["--enable", "--no-sync", dir.path_str()]);
+    assert_eq!(code, 1);
+    assert_eq!(stdout, "");
+    assert_eq!(
+        stderr,
+        format!(
+            "pg_checksums: error: could not read block 0 in file \"{}/base/5/12345\": read 3 of 8192\n",
+            dir.path_str()
+        )
+    );
+    let (cf, crc_ok) = read_control(dir.path());
+    assert!(crc_ok);
+    assert_eq!(cf.data_checksum_version, 0);
+}
+
+/// Cross-check stdout/stderr/exit codes against an official pg_checksums when
+/// PG_CHECKSUMS_OFFICIAL points at one (manual validation helper; no-op in CI
+/// when the variable is unset).
+#[test]
+fn matches_official_pg_checksums_when_configured() {
+    let Ok(official) = std::env::var("PG_CHECKSUMS_OFFICIAL") else {
+        return;
+    };
+    if !Path::new(&official).is_file() {
+        return;
+    }
+    let run_official = |args: &[&str]| -> (String, String, i32) {
+        let out = Command::new(&official)
+            .args(args)
+            .env_remove("PGDATA")
+            .env("LC_ALL", "C")
+            .output()
+            .expect("run official pg_checksums");
+        (
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+            out.status.code().expect("exit code"),
+        )
+    };
+
+    // Read-only check of a valid cluster on the exact same fixture.
+    let valid = simple_valid_cluster("official-valid");
+    let args = ["--check", valid.path_str()];
+    let ours = run(&args);
+    let theirs = run_official(&args);
+    assert_eq!(ours, theirs, "valid --check differs from official");
+
+    // Corrupt page diagnostics (same fixture path so stderr paths match).
+    let corrupt = TempDir::new("official-corrupt");
+    write_control(corrupt.path(), 1);
+    let mut page = make_page(0, 41);
+    page[100] ^= 0x77;
+    write_file(&corrupt.path().join("base/5/12345"), &page);
+    let args = ["--check", corrupt.path_str()];
+    let ours = run(&args);
+    let theirs = run_official(&args);
+    assert_eq!(ours, theirs, "corrupt --check differs from official");
+
+    // Mutating modes: compare output/exit + resulting control/pages on separate
+    // but identical fixtures.
+    let make_disabled = |label: &str| -> TempDir {
+        let d = TempDir::new(label);
+        write_control(d.path(), 0);
+        let mut p = make_page(0, 42);
+        p[8..10].copy_from_slice(&0u16.to_ne_bytes());
+        write_file(&d.path().join("base/5/12345"), &p);
+        d
+    };
+    let ours_dir = make_disabled("official-enable-ours");
+    let theirs_dir = make_disabled("official-enable-theirs");
+    let a = ["--enable", "--no-sync", "--verbose", ours_dir.path_str()];
+    let b = ["--enable", "--no-sync", "--verbose", theirs_dir.path_str()];
+    let ours = run(&a);
+    let theirs = run_official(&b);
+    assert_eq!(ours.2, theirs.2, "enable exit differs");
+    assert_eq!(ours.0, theirs.0, "enable stdout differs");
+    // Verbose stderr includes the differing fixture path; normalize it.
+    assert_eq!(
+        ours.1.replace(ours_dir.path_str(), "<D>"),
+        theirs.1.replace(theirs_dir.path_str(), "<D>"),
+        "enable stderr differs"
+    );
+    assert_eq!(
+        read_control(ours_dir.path()).0.data_checksum_version,
+        read_control(theirs_dir.path()).0.data_checksum_version
+    );
+    assert_eq!(
+        std::fs::read(ours_dir.path().join("base/5/12345")).expect("ours page"),
+        std::fs::read(theirs_dir.path().join("base/5/12345")).expect("theirs page"),
+        "enable rewritten pages differ"
+    );
+
+    let ours_dir = make_disabled("official-disable-ours");
+    write_control(ours_dir.path(), 1);
+    let theirs_dir = make_disabled("official-disable-theirs");
+    write_control(theirs_dir.path(), 1);
+    let a = ["--disable", "--no-sync", "--verbose", ours_dir.path_str()];
+    let b = ["--disable", "--no-sync", "--verbose", theirs_dir.path_str()];
+    let ours = run(&a);
+    let theirs = run_official(&b);
+    assert_eq!(ours.2, theirs.2, "disable exit differs");
+    assert_eq!(ours.0, theirs.0, "disable stdout differs");
+    assert_eq!(ours.1, theirs.1, "disable stderr differs");
+    assert_eq!(
+        read_control(ours_dir.path()).0.data_checksum_version,
+        read_control(theirs_dir.path()).0.data_checksum_version
+    );
+}
