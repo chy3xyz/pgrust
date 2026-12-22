@@ -199,15 +199,17 @@ and the release/signing workflow still have no executed-run evidence here.
   and tested on x86_64 Ubuntu runners via Docker (in addition to local arm64
   evidence), so Linux x86_64 build/live/SQL/isolation are validated in CI;
   hosted `release.yml` tag flow remains unexecuted.
-- **Concurrency quality gates (W69):** `scripts/ci/concurrency-quality-gates.sh`
+- **Concurrency quality gates (W69/W72):** `scripts/ci/concurrency-quality-gates.sh`
   and weekly `.github/workflows/quality-gates.yml` wire 41 passing loom tests
-  + 5 passing shuttle models, 16 passing Miri tests (`types_error` +
-  `pg_errno`), Docker ASan (`pg_qsort`, 5 tests) and TSan (`waiter`, 26 pass /
-  1 ignored); local evidence only (macOS arm64 host + Linux arm64 Docker),
-  **hosted workflow not yet executed**. Known findings/blockers (deterministic
-  `shuttle_r1` failure, Miri UB in `pg_qsort`/`secure_zero`, `memledger` E0015
-  blocking `latch`/`pg_barrier`/`pgrc_read`/`runtime`/`pgrc_write` loom
-  models, no Rust UBSan on 1.96.0) are recorded in
+  + 5 passing shuttle models, 27 passing Miri tests (`types_error` + `pg_errno`
+  + `pg_qsort` + `secure_zero`, ~402 s dominated by `pg_qsort`), Docker ASan
+  (`pg_qsort` 6 tests + `waiter` 26 pass / 1 ignored) and TSan (`waiter`,
+  26 pass / 1 ignored); local evidence is macOS arm64 host + Linux arm64
+  Docker, and hosted W69 run 51038179057 was green with the original lanes
+  (W72-extended lanes not yet dispatched). Remaining findings/blockers
+  (deterministic `shuttle_r1` reproducer, `memledger` E0015 blocking
+  `latch`/`pg_barrier`/`pgrc_read`/`runtime`/`pgrc_write` loom models, no Rust
+  UBSan on 1.96.0) are recorded in
   `docs/production/concurrency-quality-gates.md`.
 
 ## Follow-up workstreams (W13–W37)
@@ -364,7 +366,7 @@ See `docs/production/verification-gaps.md` for current gap state.
   [`scripts/ci/linux-full-regress.sh`](../../scripts/ci/linux-full-regress.sh)
   (Linux/Docker full-regression orchestrator; SQL policy gate + isolation),
   [`scripts/ci/concurrency-quality-gates.sh`](../../scripts/ci/concurrency-quality-gates.sh)
-  (W69 loom/shuttle/Miri/ASan/TSan gates; see
+  (W69/W72 loom/shuttle/Miri/ASan/TSan gates; see
   [`docs/production/concurrency-quality-gates.md`](concurrency-quality-gates.md))
 - Backup/restore/PITR/upgrade:
   - [`scripts/ops/backup_logical.sh`](../../scripts/ops/backup_logical.sh)
@@ -398,8 +400,9 @@ See `docs/production/verification-gaps.md` for current gap state.
   — weekly Linux full-regression Docker lane (W53: build/smoke, 112-test SQL
   policy gate, 510-test isolation; **not yet executed on GitHub Actions**).
 - [`.github/workflows/quality-gates.yml`](../../.github/workflows/quality-gates.yml)
-  — weekly/manual concurrency-quality gates (W69: loom/shuttle, Miri,
-  Docker ASan/TSan; **not yet executed on GitHub Actions**).
+  — weekly/manual concurrency-quality gates (W69/W72: loom/shuttle, Miri
+  27 tests, Docker ASan/TSan; hosted W69 run 51038179057 green with original
+  lanes, W72-extended lanes not yet dispatched).
 - [`.github/workflows/release.yml`](../../.github/workflows/release.yml) —
   release workflow scaffold (W12, draft/dry-run scoped; TODOs noted inline).
 - [`.github/workflows/wasm.yml`](../../.github/workflows/wasm.yml) — wasm build

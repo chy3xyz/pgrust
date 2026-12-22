@@ -5,12 +5,15 @@ name: Concurrency quality gates
 # counts, runtimes, and blockers are recorded in
 # docs/production/concurrency-quality-gates.md.
 #
-# Status: locally validated on macOS arm64 (loom/shuttle/Miri host lanes) and
-# Linux arm64 Docker (ASan/TSan lanes), plus bash -n/shellcheck/actionlint.
-# This workflow has NOT yet been executed on GitHub Actions. Hosted x86_64
-# Linux, Docker image pulls, and runner time limits remain unvalidated until
-# the first run. No secrets are required; network access fetches cargo crates
-# and the in-container rust-src component.
+# Status: W69 hosted run 51038179057 was green with the original lanes.
+# W72 extended the Miri lane to pg_qsort + secure_zero (27 tests, ~402 s
+# locally dominated by pg_qsort) and the ASan lane to pg_qsort + waiter.
+# Locally validated on macOS arm64 and Linux arm64 Docker, plus bash -n /
+# shellcheck / actionlint; the W72-extended lanes have not yet been
+# dispatched on GitHub Actions. Hosted x86_64 Linux timings, Docker image
+# pulls, and runner time limits for the extended lanes remain unvalidated
+# until dispatch. No secrets are required; network access fetches cargo
+# crates and the in-container rust-src component.
 
 on:
   schedule:
@@ -72,15 +75,17 @@ jobs:
             echo "### Concurrency quality gates: loom + shuttle (${OUTCOME:-unknown})"
             echo ""
             echo "- Lanes: \`loom\` (waiter 25 + loom_litmus 1, fdnb 2, pgrc_marks 7, pagepool fast subset 6 = 41 tests) and \`shuttle\` (pagepool claim/dead/retag/shed/shelf = 5 tests)."
-            echo "- Excluded: \`shuttle-r1\` is a known deterministic failure (run \`--lane shuttle-r1\` to reproduce); slow pagepool loom tests and static-blocked loom crates are documented gaps."
-            echo "- Not run here: Miri (\`miri\` job), ASan/TSan (\`sanitizers\` job), UBSan (documented-only: rustc 1.96.0 has no \`-Zsanitizer=undefined\`)."
+            echo "- Excluded: \`shuttle-r1\` is a separate known deterministic failure reproducer (run \`--lane shuttle-r1\` to reproduce); slow pagepool loom tests and static-blocked loom crates (\`latch\`, \`pg_barrier\`, \`pgrc_read\`, \`runtime\`, \`pgrc_write\`) are documented gaps."
+            echo "- Not run here: Miri (\`miri\` job), ASan/TSan (\`sanitizers\` job), UBSan (documented-only GAP: rustc 1.96.0 has no \`-Zsanitizer=undefined\`)."
             echo "- Evidence/blockers: \`docs/production/concurrency-quality-gates.md\`."
           } >> "$GITHUB_STEP_SUMMARY"
 
   miri:
-    name: Miri (types_error + pg_errno, pinned nightly)
+    name: Miri (types_error + pg_errno + pg_qsort + secure_zero, pinned nightly)
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    # ~402 s locally (dominated by pg_qsort) plus cold Miri setup/compile;
+    # 60 min leaves ample headroom on hosted x86_64 runners.
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
       - name: Install pinned nightly with miri + rust-src
@@ -119,13 +124,14 @@ jobs:
             echo "### Concurrency quality gates: Miri (${OUTCOME:-unknown})"
             echo ""
             echo "- Toolchain: pinned \`nightly-2026-12-21\` + \`miri\` + \`rust-src\`."
-            echo "- Command: \`scripts/ci/concurrency-quality-gates.sh --lanes miri\` (\`cargo +nightly-2026-12-21 miri test -p types_error -p pg_errno --lib --locked\`; 16 tests)."
-            echo "- Known Miri findings outside this passing set: \`pg_qsort\` hits UB on empty-slice pointer arithmetic (\`lib.rs:155\`) and \`secure_zero\` test hits Stacked Borrows UB (\`lib.rs:98\`); both are tracked in \`docs/production/concurrency-quality-gates.md\` and excluded from the passing lane."
-            echo "- Not run here: full workspace Miri (FFI/mmap/page-pool crates blocked; see docs)."
+            echo "- Command: \`scripts/ci/concurrency-quality-gates.sh --lanes miri\` (\`cargo +nightly-2026-12-21 miri test -p types_error -p pg_errno -p pg_qsort -p secure_zero --lib --locked\`; 27 tests: 15+1+6+5)."
+            echo "- Runtime: ~402 s locally dominated by \`pg_qsort\`; job timeout is 60 min to cover cold Miri setup/compile on hosted runners."
+            echo "- W71 fixed the previously reported Miri UB in \`pg_qsort\` and \`secure_zero\`; both are wired into this lane, and no known Miri findings remain in the gated set."
+            echo "- Not run here: full workspace Miri (FFI/mmap/page-pool crates blocked; \`mempolicy\` not wired; see \`docs/production/concurrency-quality-gates.md\`)."
           } >> "$GITHUB_STEP_SUMMARY"
 
   sanitizers:
-    name: sanitizers (ASan pg_qsort + TSan waiter, Docker)
+    name: sanitizers (ASan pg_qsort + waiter, TSan waiter, Docker)
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
@@ -162,9 +168,8 @@ jobs:
             echo "### Concurrency quality gates: sanitizers (${OUTCOME:-unknown})"
             echo ""
             echo "- Runner image: \`rust:1.96-bookworm\` Docker, pinned 1.96.0 via \`rust-toolchain.toml\`, \`RUSTC_BOOTSTRAP=1\`, \`-Zbuild-std\`; host packages are not modified."
-            echo "- \`asan\`: \`-Zsanitizer=address cargo test -p pg_qsort --lib\` (5 tests)."
+            echo "- \`asan\`: \`-Zsanitizer=address cargo test -p pg_qsort --lib\` (6 tests) and \`-p waiter --lib\` (26 passed, 1 ignored), each in a fresh disposable container with leak detection enabled; W71 fixed the test-only \`waiter\` leak and both crates pass with no ASan/LSan report."
             echo "- \`tsan\`: \`-Zsanitizer=thread cargo test -p waiter --lib\` (26 passed, 1 ignored)."
-            echo "- \`ubsan\`: documented-only gap (rustc 1.96.0 rejects \`-Zsanitizer=undefined\`; no fake passing job)."
-            echo "- \`waiter\` under ASan reports a 40-byte LeakSanitizer allocation by default; not wired (documented in docs)."
+            echo "- \`ubsan\`: documented-only GAP (rustc 1.96.0 rejects \`-Zsanitizer=undefined\`; no fake passing job)."
             echo "- Evidence/blockers: \`docs/production/concurrency-quality-gates.md\`."
           } >> "$GITHUB_STEP_SUMMARY"

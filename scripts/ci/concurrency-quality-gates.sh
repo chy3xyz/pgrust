@@ -24,8 +24,11 @@
 #               fast pagepool loom subset (41 tests)
 #   shuttle     pagepool passing shuttle models: claim/dead/retag/shed/shelf
 #               (5 tests; shuttle_r1 is a separate known-failing reproducer)
-#   miri        types_error + pg_errno lib tests under Miri (16 tests)
-#   asan        pg_qsort lib tests under AddressSanitizer in Docker
+#   miri        types_error + pg_errno + pg_qsort + secure_zero lib tests
+#               under Miri (15 + 1 + 6 + 5 = 27 tests; ~402 s locally,
+#               dominated by pg_qsort; allow a >=60 min hosted job timeout)
+#   asan        pg_qsort + waiter lib tests under AddressSanitizer in Docker
+#               (6 + 26 passed/1 ignored; leak detection enabled)
 #   tsan        waiter lib tests under ThreadSanitizer in Docker
 #   ubsan       GAP (rustc has no -Zsanitizer=undefined on pinned 1.96.0)
 #   shuttle-r1  known-failing deterministic reproducer; NOT in default set
@@ -101,11 +104,14 @@ Lanes (see docs/production/concurrency-quality-gates.md for pass evidence):
   shuttle     RUSTFLAGS="--cfg shuttle": pagepool shuttle_claim, shuttle_dead,
               shuttle_retag, shuttle_shed, shuttle_shelf (5 tests).
               shuttle_r1 is excluded: it fails deterministically (known finding).
-  miri        cargo +<toolchain> miri test -p types_error -p pg_errno --lib
-              (15 + 1 tests; pinned nightly with miri + rust-src).
-  asan        Docker rust:1.96-bookworm: RUSTC_BOOTSTRAP=1
-              RUSTFLAGS="-Zsanitizer=address" cargo test -p pg_qsort --lib
-              -Zbuild-std --target <host> (5 tests).
+  miri        cargo +<toolchain> miri test -p types_error -p pg_errno
+              -p pg_qsort -p secure_zero --lib (15 + 1 + 6 + 5 = 27
+              tests; pinned nightly with miri + rust-src). Slow: ~402 s
+              locally, dominated by pg_qsort; allow >=60 min on CI.
+  asan        Docker rust:1.96-bookworm, one fresh container per crate:
+              RUSTC_BOOTSTRAP=1 RUSTFLAGS="-Zsanitizer=address"
+              cargo test -p pg_qsort --lib (6 tests) and -p waiter --lib
+              (26 pass, 1 ignored), both with leak detection enabled.
   tsan        Docker rust:1.96-bookworm: RUSTC_BOOTSTRAP=1
               RUSTFLAGS="-Zsanitizer=thread" cargo test -p waiter --lib
               -Zbuild-std --target <host> (26 pass, 1 ignored).
@@ -130,9 +136,12 @@ Lanes in scripts/ci/concurrency-quality-gates.sh:
   shuttle     [gate]  RUSTFLAGS="--cfg shuttle" cargo test --release --locked
                       pagepool shuttle_claim/dead/retag/shed/shelf (5)
   miri        [gate]  cargo +nightly-2026-12-21 miri test -p types_error
-                      -p pg_errno --lib --locked (16 tests; needs miri+rust-src)
+                      -p pg_errno -p pg_qsort -p secure_zero --lib --locked
+                      (27 tests; ~402 s dominated by pg_qsort; needs miri+rust-src)
   asan        [gate]  Docker rust:1.96-bookworm: -Zsanitizer=address
-                      -Zbuild-std cargo test -p pg_qsort --lib (5 tests)
+                      -Zbuild-std cargo test -p pg_qsort (6 tests) and
+                      -p waiter (26 pass, 1 ignored) --lib; two fresh
+                      containers, leak detection enabled
   tsan        [gate]  Docker rust:1.96-bookworm: -Zsanitizer=thread
                       -Zbuild-std cargo test -p waiter --lib (26 pass, 1 ignored)
   ubsan       [GAP]   exits 78: -Zsanitizer=undefined is not supported by
@@ -265,7 +274,7 @@ lane_shuttle_r1() {
 }
 
 lane_miri() {
-    echo "== lane: miri (toolchain: $MIRI_TOOLCHAIN) =="
+    echo "== lane: miri (toolchain: $MIRI_TOOLCHAIN; 27 tests; ~402 s dominated by pg_qsort) =="
     if [ "$DRY_RUN" -eq 0 ]; then
         command -v cargo >/dev/null 2>&1 || gap "cargo is not installed; miri lane cannot run"
         if ! cargo "+$MIRI_TOOLCHAIN" miri --version >/dev/null 2>&1; then
@@ -273,7 +282,7 @@ lane_miri() {
         fi
     fi
     run_cargo "" "+$MIRI_TOOLCHAIN" miri test -p types_error -p pg_errno \
-        --lib --locked
+        -p pg_qsort -p secure_zero --lib --locked
 }
 
 # Sanitizer lanes use a disposable Linux container; no host packages or
@@ -313,8 +322,9 @@ RUSTC_BOOTSTRAP=1 RUSTFLAGS="-Zsanitizer=${SANITIZER}" \
 }
 
 lane_asan() {
-    echo "== lane: asan (pg_qsort, Docker $DOCKER_IMAGE) =="
+    echo "== lane: asan (pg_qsort + waiter, Docker $DOCKER_IMAGE) =="
     run_sanitizer_container address pg_qsort
+    run_sanitizer_container address waiter
 }
 
 lane_tsan() {
@@ -350,7 +360,7 @@ self_test() {
         echo "self-test FAIL: dry-run all exited non-zero" >&2
         return 1
     fi
-    for token in "DRY-RUN" "--cfg loom" "--cfg shuttle" "miri test" "types_error" "pg_errno" "-Zsanitizer=address" "-Zsanitizer=thread" "pg_qsort" "waiter" "--offline"; do
+    for token in "DRY-RUN" "--cfg loom" "--cfg shuttle" "miri test" "types_error" "pg_errno" "pg_qsort" "secure_zero" "-Zsanitizer=address" "-Zsanitizer=thread" "SANITIZER=address -e CRATE=pg_qsort" "SANITIZER=address -e CRATE=waiter" "waiter" "--offline"; do
         case "$out" in *"$token"*) ;; *) echo "self-test FAIL: dry-run output missing '$token'" >&2; return 1 ;; esac
     done
 
