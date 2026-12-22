@@ -742,3 +742,36 @@ soak/benchmark remain local Linux evidence only.
   **success** (all 5 jobs), Wasm gate 51126122779 **success**, quality-gates
   51126244465 **success** (loom+shuttle, Miri 27, Docker ASan/TSan +
   pagepool-tsan).
+
+### Item 6 follow-up W115–W126 (2026-12-23)
+
+- **Safety burndown:** W115 kernels unsafe 760->619 (-141) with checked
+  `view.rs` boundaries; W121 `mcx` unsafe 333->271, unwrap_expect 20->2 with
+  sealed `AtomicFn`/scoped ledger borrow; W122 `gravity/abi` unsafe 344->268,
+  unwrap 4->1; W106 driver unsafe 415->119. Merged baseline (4,449 files / 945
+  crates): `unsafe=14,210`, `unwrap_expect=14,312`, `panic=1,130`.
+- **Offline tools:** W112 `pg_checksums` (pure safe Rust, `--check`/
+  `--enable`/`--disable`, PG18 byte-compatible), W118 `pg_waldump` (shared
+  `waldesc` formatting, PG18 options/stats/save-fullpage), W117/W120 packaged
+  both into release tarballs/workflow smoke/preflight, W124 fixed
+  `pg_checksums` to skip `pgrcolumnar` per-table dirs and `pg_waldump` to stop
+  cleanly at all-zero WAL tail (declared difference); live W124 PASS on fresh
+  and heap+index+`pgrcolumnar` clusters (960 files/2884 blocks/0 bad; 25,235
+  records exit 0).
+- **Memory floor:** W123 made `PGRUST_POOL_IDLE_TAIL` default-on on Linux
+  Hearth with explicit opt-out; live 5k idle 1.246/1.247 MB/conn (opt-out
+  2.507), 5k+64 active 1.264 (opt-out 2.334), 1k idle 1.150, 0 errors/timeouts;
+  ≤1 MB/conn remains unmet (+0.15-0.26 MB/conn), 24-72h soak/isolated-host
+  latency gate open.
+- **Replication:** W125 live Linux promotion drill PASS (`pg_promote` true,
+  `pg_is_in_recovery=false`, timeline 1->2, post-promote writes, matching
+  checksums), bounded reconnect/stress + manual TLSv1.3/SCRAM PASS; promotion
+  remains gated/experimental (fencing/split-brain/sync RPO=0/soak/CI open).
+- **Backup/PITR:** W126 live pgrust self-PITR extra DB/schema/sequence + 88
+  concurrent DDL/insert iterations during basebackup (92 pre-target rows,
+  post-target excluded) and `pgrcolumnar` by-reference `pgrc_archive_parts`
+  (6 archived parts, 3 rows/sum 6.0, missing-part negative exit 1); 44 offline
+  cases; still experimental small-scale evidence.
+- **Hosted verification (094f57cbce):** CI run 51151345486 **success** (all 5
+  jobs), quality-gates 51152028173 **success** (loom+shuttle, Miri 27, Docker
+  ASan/TSan + 34-target pagepool TSan), Wasm 51152535997 **success**.
