@@ -444,3 +444,55 @@ soak/benchmark remain local Linux evidence only.
 - **Hosted evidence:** CI push run 51065770619 **success** (all 5 jobs);
   quality-gates run 51065620093 **success** (expanded 104-test loom+shuttle,
   Miri 27 tests, Docker ASan pg_qsort+waiter, TSan waiter+pagepool 34-target).
+
+
+### Item 6 code-level follow-up (W85–W93, 2026-12-22)
+
+- **Gravity raw-ABI and shim unsafe burndown (W85/W86):** centralized the
+  1,621 catalog `Addr(transmute)` casts plus 2 text twins behind audited
+  `Addr::from_fn` (`gravity/fn/src/lib.rs`), then replaced most localized shim
+  `unsafe` with `ShimExtra<T>`, `View::timetz/varlena_is_plain/varlena_is_short`,
+  and slice-bounded `raw.rs` helpers. `crates/gravity/fn` unsafe
+  2416 -> 165; generated family body blocks 670 -> 38; all-crate unsafe
+  baseline 18,576 -> 16,325; generator `--check`, `gravity_fn` 76 lib tests,
+  `t_tiers:: --skip lints` and clippy passed. W95 continues the remainder.
+- **Pre-existing test failures (W87/W92):** fixed `gravity_fn` `t_tiers::lints`
+  allocation-tag placement in rustfmt-moved expressions/generator plus 34
+  hand-written sites, planner stale `fold.rs`/`AggRow` parity path (404 lib
+  tests green), macOS pagepool `pool_kernels` via Rust TLS `Shelf::Drop`, and
+  remaining `gravity_lint` alloc-site/deps-thread tests (35 passed; 729 tagged
+  sites recognized without source changes). W87 also reduced pagepool unsafe
+  309 -> 307.
+- **psql small meta-commands and describe families (W88/W90):** W88 added
+  `\r`, `\p`, `\w`, `\s`, `\encoding`, `\errverbose`, `\copyright`,
+  `\restrict`/`\unrestrict`, `\ir`, `\sf`/`\sv`, `\lx` with 112 unit +
+  96 integration tests and 102/102 fake-wire comparisons byte-identical;
+  W90 ported `describe.c` command families (`\l`, `\dn`, `\dt`/`\dv`/
+  `\dm`/`\ds`/`\di`/`\dE`, `\dp`/`\z`, `\du`/`\dg`, `\dx`, `\dy`,
+  `\dL`/`\dD`/`\dC`/`\dO`/`\dc`, `\dconfig`, `\dA`/`\db`/`\da`/
+  `\dT`/`\dX`, `\df`/`\do`/`\dF*`/`\de*`, `\dRp*`/`\dr*`, `\dP*`,
+  full PG18 `\d` relation details), `patternToSQLRegex`, and `ECHO_HIDDEN`
+  (`-E`), with 115 unit + 105 integration tests and 349/349 fake-wire
+  comparisons byte-identical. Remaining psql gaps: `\dAc`/`\dAf`/`\dAo`/
+  `\dAp`, `\dd`, `\dl`, verbose `\dF+`/`\dFp+`, `crosstabview`, large
+  objects, editor/pager/`-W`.
+- **PG_VERSION_NUM drift (W91):** `types_core::fmgr::PG_VERSION_NUM` updated
+  from stale 180_003 to 180_006 (PostgreSQL 18.6), guc_tables uses canonical
+  const, compile-time guard in `miscinit` plus regression tests; affected crate
+  tests passed and format policy doc updated.
+- **pagepool TLS teardown (W89):** moved `small.rs` heap exit cleanup to Rust
+  TLS `Drop`, removed pthread-key destructor, added shelf `try_with` teardown
+  fallbacks, and avoided shelf/stats-slot access on exiting run homing; fixes
+  hosted Linux x86_64 TSan `AccessError` in `pool_kernels`. pagepool unsafe
+  307 -> 303 (all-crate baseline 16,323 -> 16,319); local macOS
+  `--lib --features global` 14 passed (5 runs), `global_alloc` 10 passed, Docker
+  TSan 34-target lane 59 passed/0 failed/55 ignored; hosted quality-gates run
+  51083715757 **success** after merge (CI 51083715606 and Wasm 51083715874
+  green).
+- **Release SBOM attachment and provenance scaffold (W93):** `release.yml`
+  now requires source SBOM generation/validation/attachment for all tags,
+  pins `actions/attest-build-provenance` (v4.2.2 SHA), adds least-privilege
+  `attest` job and `gh attestation verify` in release job; new deterministic
+  `scripts/release/assemble_release_assets.sh` with offline fixture tests;
+  docs updated. Hosted tag/dispatch run remains unexecuted; macOS signing,
+  container SBOM, remaining unpinned Actions and broader GA gates remain open.
