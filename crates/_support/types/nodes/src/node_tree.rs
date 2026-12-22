@@ -71,10 +71,20 @@ impl<'mcx> Node<'mcx> {
     }
 }
 
-/// # Safety: `TAG` must uniquely identify `Self` among all `NodeVariant` impls
-/// (the `as_*` cast trusts the tag alone).
-#[allow(clippy::missing_safety_doc)]
-pub unsafe trait NodeVariant<'mcx>: Sized + 'mcx {
+/// Crate-private sealing supertraits: because downstream crates cannot name
+/// or implement these, `NodeVariant`/`PlanVariant` can be safe traits even
+/// though `as_variant`/`as_plan` rely on tag/type uniqueness. The only impls
+/// are emitted by `variants.rs` from one audited table (plus the value-node
+/// impls below); tests assert no two types claim the same tag.
+pub(crate) mod sealed {
+    pub trait NodeVariantSealed {}
+    pub trait PlanVariantSealed {}
+}
+
+/// `TAG` uniquely identifies `Self` among all node types (the `as_*` casts
+/// trust the tag alone). Sealed: implement outside this crate is impossible.
+#[allow(private_bounds)]
+pub trait NodeVariant<'mcx>: Sized + 'mcx + sealed::NodeVariantSealed {
     const TAG: NodeTag;
 }
 
@@ -103,28 +113,36 @@ pub struct BitString<'mcx> {
     pub bsval: &'mcx str,
 }
 
-// SAFETY (each): tag/type pairing mirrors value.h and pg_list.h/bitmapset.h.
-unsafe impl NodeVariant<'_> for Integer {
+// Tag/type pairing mirrors value.h and pg_list.h/bitmapset.h. These are
+// built-in payloads (not header node structs) so they live beside `Node`.
+impl NodeVariant<'_> for Integer {
     const TAG: NodeTag = NodeTag::T_Integer;
 }
-unsafe impl<'mcx> NodeVariant<'mcx> for Float<'mcx> {
+impl<'mcx> NodeVariant<'mcx> for Float<'mcx> {
     const TAG: NodeTag = NodeTag::T_Float;
 }
-unsafe impl NodeVariant<'_> for Boolean {
+impl NodeVariant<'_> for Boolean {
     const TAG: NodeTag = NodeTag::T_Boolean;
 }
-unsafe impl<'mcx> NodeVariant<'mcx> for String<'mcx> {
+impl<'mcx> NodeVariant<'mcx> for String<'mcx> {
     const TAG: NodeTag = NodeTag::T_String;
 }
-unsafe impl<'mcx> NodeVariant<'mcx> for BitString<'mcx> {
+impl<'mcx> NodeVariant<'mcx> for BitString<'mcx> {
     const TAG: NodeTag = NodeTag::T_BitString;
 }
-unsafe impl<'mcx, F: ListFlavor + 'mcx> NodeVariant<'mcx> for List<'mcx, F> {
+impl<'mcx, F: ListFlavor + 'mcx> NodeVariant<'mcx> for List<'mcx, F> {
     const TAG: NodeTag = F::TAG;
 }
-unsafe impl<'mcx> NodeVariant<'mcx> for Bitmapset<'mcx> {
+impl<'mcx> NodeVariant<'mcx> for Bitmapset<'mcx> {
     const TAG: NodeTag = NodeTag::T_Bitmapset;
 }
+impl sealed::NodeVariantSealed for Integer {}
+impl sealed::NodeVariantSealed for Boolean {}
+impl sealed::NodeVariantSealed for Float<'_> {}
+impl sealed::NodeVariantSealed for String<'_> {}
+impl sealed::NodeVariantSealed for BitString<'_> {}
+impl<'mcx, F: ListFlavor + 'mcx> sealed::NodeVariantSealed for List<'mcx, F> {}
+impl sealed::NodeVariantSealed for Bitmapset<'_> {}
 
 impl<'mcx> Node<'mcx> {
     pub fn mk<T: NodeVariant<'mcx>>(mcx: Mcx<'mcx>, payload: T) -> PgResult<Node<'mcx>> {

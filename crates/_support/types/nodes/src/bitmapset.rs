@@ -127,6 +127,13 @@ impl<'mcx> Bitmapset<'mcx> {
     }
 
     #[inline]
+    fn word_slice_mut(&mut self) -> &mut [bitmapword] {
+        // SAFETY: the first nwords words are initialized and `&mut self` is
+        // exclusive; dangling+0 is valid.
+        unsafe { core::slice::from_raw_parts_mut(self.words.as_ptr(), self.nwords as usize) }
+    }
+
+    #[inline]
     pub fn as_words(&self) -> &[bitmapword] {
         self.word_slice()
     }
@@ -154,7 +161,12 @@ impl<'mcx> Bitmapset<'mcx> {
                 Allocator::allocate(&mcx, new_layout)
             } else {
                 let old_layout =
-                    Layout::array::<bitmapword>(self.awords as usize).expect("valid old layout");
+                    Layout::array::<bitmapword>(self.awords as usize).map_err(|_| {
+                        crate::oom(
+                            mcx,
+                            self.awords as usize * core::mem::size_of::<bitmapword>(),
+                        )
+                    })?;
                 // SAFETY: words holds awords words from this arena with
                 // old_layout; new_layout is strictly larger.
                 unsafe { Allocator::grow(&mcx, self.words.cast(), old_layout, new_layout) }
@@ -162,8 +174,10 @@ impl<'mcx> Bitmapset<'mcx> {
             self.words = ptr.map_err(|_| crate::oom(mcx, bytes))?.cast();
             self.awords = n as i32;
         }
-        for i in self.nwords as usize..n {
-            // SAFETY: i < awords; zero-fill the enlarged portion as C does.
+        let old_nwords = self.nwords as usize;
+        for i in old_nwords..n {
+            // SAFETY: i < awords (freshly grown); raw write zero-fills the
+            // enlarged portion as C does without referencing uninit words.
             unsafe { self.words.as_ptr().add(i).write(0) };
         }
         self.nwords = n as i32;
@@ -177,8 +191,7 @@ impl<'mcx> Bitmapset<'mcx> {
         let wn = wordnum(x);
         let mut s = Self::empty();
         s.enlarge(mcx, wn + 1)?;
-        // SAFETY: wn < nwords.
-        unsafe { *s.words.as_ptr().add(wn) = 1 << bitnum(x) };
+        s.word_slice_mut()[wn] = 1 << bitnum(x);
         Ok(s)
     }
 
@@ -226,8 +239,7 @@ impl<'mcx> Bitmapset<'mcx> {
         if wn >= self.nwords as usize {
             return false;
         }
-        // SAFETY: wn < nwords.
-        (unsafe { *self.words.as_ptr().add(wn) } & (1 << bitnum(x))) != 0
+        (self.word_slice()[wn] & (1 << bitnum(x))) != 0
     }
 
     #[inline]
@@ -239,8 +251,7 @@ impl<'mcx> Bitmapset<'mcx> {
         if wn >= self.nwords as usize {
             self.enlarge(mcx, wn + 1)?;
         }
-        // SAFETY: wn < nwords.
-        unsafe { *self.words.as_ptr().add(wn) |= 1 << bitnum(x) };
+        self.word_slice_mut()[wn] |= 1 << bitnum(x);
         Ok(())
     }
 
@@ -258,19 +269,17 @@ impl<'mcx> Bitmapset<'mcx> {
         let lwordnum = wordnum(lower);
         let lbitnum = bitnum(lower);
         let ushiftbits = BITS_PER_BITMAPWORD - (bitnum(upper) + 1);
-        let w = self.words.as_ptr();
-        // SAFETY: lwordnum..=uwordnum < nwords after the enlarge above.
-        unsafe {
-            if lwordnum == uwordnum {
-                *w.add(lwordnum) |=
-                    !(((1 as bitmapword) << lbitnum) - 1) & ((!0 as bitmapword) >> ushiftbits);
-            } else {
-                *w.add(lwordnum) |= !(((1 as bitmapword) << lbitnum) - 1);
-                for i in lwordnum + 1..uwordnum {
-                    *w.add(i) = !0;
-                }
-                *w.add(uwordnum) |= (!0 as bitmapword) >> ushiftbits;
+        // lwordnum..=uwordnum < nwords after the enlarge above.
+        let words = self.word_slice_mut();
+        if lwordnum == uwordnum {
+            words[lwordnum] |=
+                !(((1 as bitmapword) << lbitnum) - 1) & ((!0 as bitmapword) >> ushiftbits);
+        } else {
+            words[lwordnum] |= !(((1 as bitmapword) << lbitnum) - 1);
+            for w in &mut words[lwordnum + 1..uwordnum] {
+                *w = !0;
             }
+            words[uwordnum] |= (!0 as bitmapword) >> ushiftbits;
         }
         Ok(())
     }
@@ -280,22 +289,21 @@ impl<'mcx> Bitmapset<'mcx> {
             negative_member();
         }
         let wn = wordnum(x);
-        if wn >= self.nwords as usize {
+        let nwords = self.nwords as usize;
+        if wn >= nwords {
             return;
         }
-        // SAFETY: wn < nwords throughout; only nwords shrinks below.
-        unsafe {
-            let w = self.words.as_ptr();
-            *w.add(wn) &= !(1 << bitnum(x));
-            if *w.add(wn) == 0 && wn == self.nwords as usize - 1 {
-                for i in (0..wn).rev() {
-                    if *w.add(i) != 0 {
-                        self.nwords = i as i32 + 1;
-                        return;
-                    }
+        let words = self.word_slice_mut();
+        words[wn] &= !(1 << bitnum(x));
+        if words[wn] == 0 && wn + 1 == nwords {
+            let mut new_nwords = 0;
+            for i in (0..wn).rev() {
+                if words[i] != 0 {
+                    new_nwords = i + 1;
+                    break;
                 }
-                self.nwords = 0;
             }
+            self.nwords = new_nwords as i32;
         }
     }
 
@@ -305,11 +313,9 @@ impl<'mcx> Bitmapset<'mcx> {
         } else {
             (self, other)
         };
-        let result = longer.clone_in(mcx)?;
-        let dst = result.words.as_ptr();
-        for (i, &w) in shorter.word_slice().iter().enumerate() {
-            // SAFETY: i < shorter.nwords <= result.nwords.
-            unsafe { *dst.add(i) |= w };
+        let mut result = longer.clone_in(mcx)?;
+        for (dst, &w) in result.word_slice_mut().iter_mut().zip(shorter.word_slice()) {
+            *dst |= w;
         }
         Ok(result)
     }
@@ -319,10 +325,8 @@ impl<'mcx> Bitmapset<'mcx> {
         if other.nwords > self.nwords {
             self.enlarge(mcx, other.nwords as usize)?;
         }
-        let dst = self.words.as_ptr();
-        for (i, &w) in other.word_slice().iter().enumerate() {
-            // SAFETY: i < other.nwords <= self.nwords.
-            unsafe { *dst.add(i) |= w };
+        for (dst, &w) in self.word_slice_mut().iter_mut().zip(other.word_slice()) {
+            *dst |= w;
         }
         Ok(())
     }
@@ -336,11 +340,9 @@ impl<'mcx> Bitmapset<'mcx> {
         if b.is_empty() {
             return a;
         }
-        let (result, other) = if a.nwords < b.nwords { (b, a) } else { (a, b) };
-        let dst = result.words.as_ptr();
-        for (i, &w) in other.word_slice().iter().enumerate() {
-            // SAFETY: i < other.nwords <= result.nwords.
-            unsafe { *dst.add(i) |= w };
+        let (mut result, other) = if a.nwords < b.nwords { (b, a) } else { (a, b) };
+        for (dst, &w) in result.word_slice_mut().iter_mut().zip(other.word_slice()) {
+            *dst |= w;
         }
         result
     }
@@ -358,14 +360,8 @@ impl<'mcx> Bitmapset<'mcx> {
         if other.nwords > self.nwords {
             self.enlarge(mcx, other.nwords as usize)?;
         }
-        // SAFETY: other.nwords <= self.awords after the enlarge above.
-        unsafe {
-            core::ptr::copy_nonoverlapping(
-                other.words.as_ptr(),
-                self.words.as_ptr(),
-                other.nwords as usize,
-            );
-        }
+        let n = other.nwords as usize;
+        self.word_slice_mut()[..n].copy_from_slice(other.word_slice());
         self.nwords = other.nwords;
         Ok(())
     }
@@ -380,15 +376,12 @@ impl<'mcx> Bitmapset<'mcx> {
             (other, self)
         };
         let mut result = shorter.clone_in(mcx)?;
-        let dst = result.words.as_ptr();
+        let longer_words = longer.word_slice();
         let mut lastnonzero: i32 = -1;
-        for i in 0..result.nwords as usize {
-            // SAFETY: i < result.nwords; longer has at least as many words.
-            unsafe {
-                *dst.add(i) &= *longer.words.as_ptr().add(i);
-                if *dst.add(i) != 0 {
-                    lastnonzero = i as i32;
-                }
+        for (i, dst) in result.word_slice_mut().iter_mut().enumerate() {
+            *dst &= longer_words[i];
+            if *dst != 0 {
+                lastnonzero = i as i32;
             }
         }
         result.nwords = lastnonzero + 1;
@@ -397,14 +390,13 @@ impl<'mcx> Bitmapset<'mcx> {
 
     /// bms_int_members: recycling intersect into self.
     pub fn int_members(&mut self, other: &Self) {
-        let shortlen = core::cmp::min(self.nwords, other.nwords) as usize;
-        let dst = self.words.as_ptr();
+        let other_words = other.word_slice();
         let mut lastnonzero: i32 = -1;
-        for i in 0..shortlen {
-            // SAFETY: i < shortlen <= both nwords.
-            unsafe {
-                *dst.add(i) &= *other.words.as_ptr().add(i);
-                if *dst.add(i) != 0 {
+        {
+            let self_words = self.word_slice_mut();
+            for (i, (dst, &ow)) in self_words.iter_mut().zip(other_words).enumerate() {
+                *dst &= ow;
+                if *dst != 0 {
                     lastnonzero = i as i32;
                 }
             }
@@ -424,19 +416,18 @@ impl<'mcx> Bitmapset<'mcx> {
 
     /// bms_del_members: recycling difference into self.
     pub fn del_members(&mut self, other: &Self) {
-        let dst = self.words.as_ptr();
         if self.nwords > other.nwords {
-            for (i, &w) in other.word_slice().iter().enumerate() {
-                // SAFETY: i < other.nwords < self.nwords.
-                unsafe { *dst.add(i) &= !w };
+            for (dst, &w) in self.word_slice_mut().iter_mut().zip(other.word_slice()) {
+                *dst &= !w;
             }
         } else {
+            let other_words = other.word_slice();
             let mut lastnonzero: i32 = -1;
-            for i in 0..self.nwords as usize {
-                // SAFETY: i < self.nwords <= other.nwords.
-                unsafe {
-                    *dst.add(i) &= !*other.words.as_ptr().add(i);
-                    if *dst.add(i) != 0 {
+            {
+                let self_words = self.word_slice_mut();
+                for (i, (dst, &ow)) in self_words.iter_mut().zip(other_words).enumerate() {
+                    *dst &= !ow;
+                    if *dst != 0 {
                         lastnonzero = i as i32;
                     }
                 }
@@ -470,10 +461,9 @@ impl<'mcx> Bitmapset<'mcx> {
 
     pub fn subset_compare(&self, other: &Self) -> BmsComparison {
         let mut result = BmsComparison::BmsEqual;
-        let shortlen = core::cmp::min(self.nwords, other.nwords) as usize;
-        for i in 0..shortlen {
-            // SAFETY: i < both nwords.
-            let (aw, bw) = unsafe { (*self.words.as_ptr().add(i), *other.words.as_ptr().add(i)) };
+        let self_words = self.word_slice();
+        let other_words = other.word_slice();
+        for (&aw, &bw) in self_words.iter().zip(other_words) {
             if aw & !bw != 0 {
                 if result == BmsComparison::BmsSubset1 {
                     return BmsComparison::BmsDifferent;
@@ -508,15 +498,15 @@ impl<'mcx> Bitmapset<'mcx> {
             return -1;
         }
         let wn = wordnum(x);
+        let words = self.word_slice();
         let mut result: i32 = 0;
-        for &w in &self.word_slice()[..wn] {
+        for &w in &words[..wn] {
             if w != 0 {
                 result += w.count_ones() as i32;
             }
         }
         let mask = ((1 as bitmapword) << bitnum(x)) - 1;
-        // SAFETY: wn < nwords since x is a member.
-        result += (unsafe { *self.words.as_ptr().add(wn) } & mask).count_ones() as i32;
+        result += (words[wn] & mask).count_ones() as i32;
         result
     }
 
@@ -531,15 +521,13 @@ impl<'mcx> Bitmapset<'mcx> {
         if self.is_empty() || xs.is_empty() {
             return false;
         }
+        let words = self.word_slice();
         for &x in xs {
             if x < 0 {
                 negative_member();
             }
             let wn = wordnum(x);
-            if wn < self.nwords as usize
-                // SAFETY: wn < nwords.
-                && unsafe { *self.words.as_ptr().add(wn) } & ((1 as bitmapword) << bitnum(x)) != 0
-            {
+            if wn < words.len() && words[wn] & ((1 as bitmapword) << bitnum(x)) != 0 {
                 return true;
             }
         }
@@ -608,12 +596,11 @@ impl<'mcx> Bitmapset<'mcx> {
     /// returns -2 when exhausted.
     #[inline]
     pub fn next_member(&self, prevbit: i32) -> i32 {
-        let nwords = self.nwords as usize;
+        let words = self.word_slice();
         let prevbit = prevbit + 1;
         let mut mask: bitmapword = !0 << bitnum(prevbit);
-        for wn in wordnum(prevbit)..nwords {
-            // SAFETY: wn < nwords.
-            let w = unsafe { *self.words.as_ptr().add(wn) } & mask;
+        for (wn, &word) in words.iter().enumerate().skip(wordnum(prevbit)) {
+            let w = word & mask;
             if w != 0 {
                 return (wn * BITS_PER_BITMAPWORD) as i32 + rightmost_one_pos(w);
             }
@@ -643,12 +630,11 @@ impl<'mcx> Bitmapset<'mcx> {
         } else {
             prevbit - 1
         };
+        let words = self.word_slice();
         let ushiftbits = BITS_PER_BITMAPWORD - (bitnum(prevbit) + 1);
         let mut mask: bitmapword = !0 >> ushiftbits;
         for wn in (0..=wordnum(prevbit)).rev() {
-            // SAFETY: wn <= wordnum(prevbit) < nwords (prev_member contract:
-            // prevbit is at most one above the highest representable bit).
-            let w = unsafe { *self.words.as_ptr().add(wn) } & mask;
+            let w = words[wn] & mask;
             if w != 0 {
                 return (wn * BITS_PER_BITMAPWORD) as i32 + leftmost_one_pos(w);
             }

@@ -1451,3 +1451,125 @@ touches only `crates/gravity/driver` and totals.
   453/45/6), `--update`, `--check` after (415/2/5; totals 15990/14378/1132),
   `--self-test` (26 checks): passed. Baseline diff touches only
   `crates/gravity/driver` and totals.
+
+## W110 types/nodes safe node-registry boundary (2026-12-23)
+
+Focused audit on branch `swarm/w110-nodes-safety` inside
+`crates/_support/types/nodes/**` only (doc and baseline changes scoped to
+that crate and totals; concurrent W106/W107 baseline edits may need totals
+rebased at merge). Before: `unsafe_count=425`, `unwrap_expect=39`,
+`panic=1`, `unimplemented_todo=0`; after: `unsafe_count=42` (`-383`),
+`unwrap_expect=1` (`-38`), `panic=1` (unchanged), `unimplemented_todo=0`.
+Totals changed by the same amounts (`15705 -> 15322`, `14378 -> 14340`,
+`1132 -> 1132`).
+
+### Baseline categories
+
+- **Node/plan variant safety boundary (362 unsafe tokens):** 315 per-struct
+  `unsafe impl NodeVariant` in `parsenodes.rs` (103), `plannodes.rs` (50),
+  `primnodes.rs` (66), `rawnodes.rs` (96), 7 builtin value/list/bitmapset
+  impls in `node_tree.rs`, 38 `unsafe impl PlanVariant` in `plannodes.rs`,
+  and the two `unsafe trait` declarations. The tag/type pairing was
+  duplicated per file; a latent duplicate `T_CollateClause` impl existed for
+  two distinct identical-layout structs (`primnodes::CollateClause` and
+  `rawnodes::CollateClause`), violating the trait's uniqueness contract.
+- **Raw pointer/slice arithmetic in containers (40):** `bitmapset.rs` 24
+  (word raw-pointer reads/writes/copies + `ArenaSafe`/`ForgetSafe`),
+  `list.rs` 16 (cell writes/shifts/copies + slice views + allocation prefix
+  + `ArenaSafe`/`ForgetSafe`).
+- **Audited node/support/equal boundaries (23):** `node_tree.rs` 8
+  (allocation init, tag field read, variant/plan payload casts,
+  `with_mut`), `plannodes.rs` 3 (`as_plan`/`with_plan_mut` prefix casts),
+  `supportnodes.rs` 8 (prosupport pointer demux), `equal.rs` 4 (datum image
+  header/cstring scan + `varsize_any`).
+- **Panic/unwrap debt (39 unwrap/expect, 1 panic):** `equal.rs` 34 arm
+  `unwrap`s and the unknown-tag `panic!`, `list.rs` 2 const/old-layout
+  `expect`s, `parsenodes.rs` 2 `cte_target_list` invariant `expect`s.
+
+### Changes and safe helpers
+
+- **Sealed safe traits + single registry (`lib.rs`, `node_tree.rs`,
+  `variants.rs`, `plannodes.rs`):** `NodeVariant` and `PlanVariant` now have
+  crate-private sealing supertraits, so downstream crates cannot implement
+  or retag them and the traits need no `unsafe`. All 314 header node struct
+  pairings live once in `src/variants.rs` (`define_lifetime_node_variants!`
+  / `define_value_node_variants!`), and `define_plan_variants!` emits both
+  the 38 `PlanVariant` impls and `is_plan_tag` from one list so the
+  predicate cannot drift. `Node::as_variant` remains the one audited cast
+  site (tag match + sealed uniqueness contract), and `offset_of!` assertions
+  in `plannodes.rs` continue to pin the `Plan` prefix. Duplicate
+  `rawnodes::CollateClause` was replaced with `pub use
+  crate::primnodes::CollateClause;`, so one type owns `T_CollateClause`
+  while both public paths stay available.
+- **`bitmapset.rs` (`24 -> 7` unsafe, `1 -> 0` expect):** added private
+  `word_slice_mut()` and rewrote `make_singleton`, `is_member`,
+  `add_member`, `add_range`, `del_member` (shrink scan), `union`,
+  `add_members`, `join`, `replace_members` (`copy_from_slice`), `intersect`,
+  `int_members`, `del_members`, `subset_compare`, `member_index`,
+  `overlap_list`, `next_member`, and `prev_member` over checked
+  `word_slice()`/`word_slice_mut()` slices. `enlarge` now returns the OOM
+  `PgError` instead of `expect("valid old layout")`. Remaining 7 are the
+  two `mcx` marker impls, two slice-view helpers, `Allocator::grow`,
+  zero-fill of freshly grown words, and the clone copy into fresh words.
+- **`list.rs` (`16 -> 12` unsafe, `2 -> 0` expect):** added private
+  `uninit_cells_mut()` returning `&mut [MaybeUninit<Cell>]`; `lappend`,
+  `lcons`, `insert_nth`, `from_slice`, and `concat` now use safe
+  `MaybeUninit::write`/`copy_within`/copy loops with no references to
+  uninitialized cells. Both `Layout` `expect`s now map to `crate::oom`.
+  Remaining 12 are `ArenaSafe`/`ForgetSafe`, `as_slice`/`as_mut_slice`,
+  `uninit_cells_mut`, `nth_unchecked` (fn+block), allocation prefix
+  write/grow/read (`first_cell_alloc`, `enlarge`, `from_raw_parts`).
+- **`equal.rs` (`34 -> 0` unwrap, 1 panic preserved):** added
+  `missing_comparator(tag)` and routed both `macro_rules! cmp` and
+  `cmp_variant!` arms through `match (Some(..), Some(..))` fallback plus all
+  14 special arms and the default arm through that one cold `panic!`,
+  preserving the existing `equalfuncs.c` message/panic payload convention
+  without per-arm unwraps.
+- **`parsenodes.rs` (`2 -> 1` expect):** `cte_target_list` combines the
+  `ctequery`/`as_query` checks with `Option::and_then(..).expect("analyzed
+  CTE")`; the single remaining expect is the documented analyzed-CTE
+  contract.
+- **Tests added (`tests.rs`):**
+  `node_variant_registry_is_unique_and_matches_plan_tags` (314 unique
+  tags, 38 plan tags subset with matching `NodeVariant` tags and
+  `is_plan_tag`, non-plan tags rejected),
+  `collate_clause_has_one_canonical_node_type` (type-identity alias +
+  round-trip), `list_safe_cell_writes_cover_empty_middle_and_concat_growth`,
+  and `bitmapset_slice_mutations_cover_multiword_edges`.
+
+### Remaining and next steps
+
+- Remaining `unsafe_count=42`: `bitmapset.rs` 7, `list.rs` 12,
+  `equal.rs` 4, `node_tree.rs` 8, `plannodes.rs` 3, `supportnodes.rs` 8.
+  These are the retained low-level arena/pointer boundaries
+  (`ArenaSafe`/`ForgetSafe`, raw allocation prefix/copy views, node
+  payload/Plan prefix casts, prosupport pointer demux, datum image byte
+  reads); each has a local `SAFETY` justification.
+- Remaining `unwrap_expect=1` is `parsenodes::CommonTableExpr::cte_target_list`
+  (contractual expect; making it `PgResult` would touch two
+  `parse_target` callers and can be a follow-up if that API change is
+  acceptable). Remaining `panic=1` is `equal::missing_comparator` (the
+  intentional C-elog error path for unknown tags). No Miri/ASan run was
+  available for the pinned toolchain; next high-leverage targets are a
+  shared tag-demux helper for `supportnodes.rs` and consolidating the
+  duplicated `NodeRep<T>`/`NodeRep<Plan>` payload borrow helpers in
+  `node_tree.rs`/`plannodes.rs`.
+
+### Validation (offline, locked, crate-local)
+
+- `cargo test --locked --offline -p types_nodes`: 84 passed, 0 failed.
+- `cargo check --locked --offline -p types_nodes --all-targets`: passed.
+- `cargo clippy --locked --offline -p types_nodes --lib --no-deps -- -D
+  warnings`: passed. `cargo fmt -p types_nodes -- --check`: clean.
+- `cargo metadata --locked --no-deps`, `git diff --check`: passed.
+- `python3 scripts/ci/security_ratchet.py --check` before (types/nodes
+  425/39/1), `--update`, `--check` after (42/1/1; totals
+  15322/14340/1132), `--self-test` (26 checks): passed. Baseline diff
+  touches only `crates/_support/types/nodes` (`unsafe_count` 425 -> 42,
+  `unwrap_expect` 39 -> 1, `files` 15 -> 16 for `src/variants.rs`) and
+  totals (`15705 -> 15322`, `14378 -> 14340`).
+- Dependent compile checks: `cargo check --locked --offline -p nodes_core
+  -p readfuncs -p outfuncs -p copyfuncs -p execexpr -p gram_core
+  --all-targets` passed (only pre-existing unused-import/dead-code/`libre2`
+  warnings in other crates); `cargo check --locked --offline -p
+  gravity_lowerv4 --lib` passed.

@@ -72,6 +72,18 @@ fn varno_as(a: i32, b: i32) -> bool {
     va != 0 && a == va && b == vb
 }
 
+/// C's equal() default arm (equalfuncs.c) raises elog(ERROR) for a node tag
+/// outside the carried vocabulary; equal returns bare bool so the error
+/// travels as a panic payload restored by pg_error_from_panic.
+#[cold]
+#[inline(never)]
+fn missing_comparator(tag: NodeTag) -> ! {
+    panic!(
+        "equal() (equalfuncs.c): node type {tag:?} not in the carried vocabulary — \
+         unit backend-nodes-equalfuncs"
+    );
+}
+
 pub fn equal(a: Node<'_>, b: Node<'_>) -> bool {
     if a.ptr_eq(b) {
         return true;
@@ -85,9 +97,18 @@ pub fn equal(a: Node<'_>, b: Node<'_>) -> bool {
     stack_depth_core::check_stack_depth_or_panic();
     macro_rules! cmp {
         ($as_variant:ident) => {
-            a.$as_variant()
-                .unwrap()
-                .node_equal(b.$as_variant().unwrap())
+            match (a.$as_variant(), b.$as_variant()) {
+                (Some(a), Some(b)) => a.node_equal(b),
+                _ => missing_comparator(tag),
+            }
+        };
+    }
+    macro_rules! cmp_variant {
+        ($ty:ty) => {
+            match (a.as_variant::<$ty>(), b.as_variant::<$ty>()) {
+                (Some(a), Some(b)) => a.node_equal(b),
+                _ => missing_comparator(tag),
+            }
         };
     }
     match tag {
@@ -137,10 +158,7 @@ pub fn equal(a: Node<'_>, b: Node<'_>) -> bool {
         NodeTag::T_InferenceElem => cmp!(as_inference_elem),
         NodeTag::T_AlternativeSubPlan => cmp!(as_alternative_sub_plan),
         NodeTag::T_SetToDefault => cmp!(as_set_to_default),
-        NodeTag::T_NextValueExpr => a
-            .as_variant::<NextValueExpr>()
-            .unwrap()
-            .node_equal(b.as_variant::<NextValueExpr>().unwrap()),
+        NodeTag::T_NextValueExpr => cmp_variant!(NextValueExpr),
         NodeTag::T_SetOperationStmt => cmp!(as_set_operation_stmt),
         NodeTag::T_WindowClause => cmp!(as_window_clause),
         NodeTag::T_RowMarkClause => cmp!(as_row_mark_clause),
@@ -163,9 +181,10 @@ pub fn equal(a: Node<'_>, b: Node<'_>) -> bool {
         NodeTag::T_WithCheckOption => cmp!(as_with_check_option),
         NodeTag::T_CommonTableExpr => cmp!(as_common_table_expr),
         NodeTag::T_RTEPermissionInfo => cmp!(as_rte_permission_info),
-        NodeTag::T_SortGroupClause => {
-            a.as_sort_group_clause().unwrap() == b.as_sort_group_clause().unwrap()
-        }
+        NodeTag::T_SortGroupClause => match (a.as_sort_group_clause(), b.as_sort_group_clause()) {
+            (Some(a), Some(b)) => a == b,
+            _ => missing_comparator(tag),
+        },
         NodeTag::T_TransactionStmt => cmp!(as_transaction_stmt),
         NodeTag::T_DefElem => cmp!(as_def_elem),
         NodeTag::T_VariableSetStmt => cmp!(as_variable_set_stmt),
@@ -230,77 +249,35 @@ pub fn equal(a: Node<'_>, b: Node<'_>) -> bool {
         NodeTag::T_InferClause => cmp!(as_infer_clause),
         NodeTag::T_IndexElem => cmp!(as_index_elem),
         NodeTag::T_ReturningClause => cmp!(as_returning_clause),
-        NodeTag::T_ReturningOption => a
-            .as_variant::<ReturningOption>()
-            .unwrap()
-            .node_equal(b.as_variant::<ReturningOption>().unwrap()),
+        NodeTag::T_ReturningOption => cmp_variant!(ReturningOption),
         NodeTag::T_MultiAssignRef => cmp!(as_multi_assign_ref),
         NodeTag::T_ColumnDef => cmp!(as_column_def),
-        NodeTag::T_Constraint => a
-            .as_variant::<Constraint>()
-            .unwrap()
-            .node_equal(b.as_variant::<Constraint>().unwrap()),
+        NodeTag::T_Constraint => cmp_variant!(Constraint),
         NodeTag::T_MergeStmt => cmp!(as_merge_stmt),
         NodeTag::T_MergeWhenClause => cmp!(as_merge_when_clause),
-        NodeTag::T_CreateTableAsStmt => a
-            .as_variant::<CreateTableAsStmt>()
-            .unwrap()
-            .node_equal(b.as_variant::<CreateTableAsStmt>().unwrap()),
-        NodeTag::T_CreateStmt => a
-            .as_variant::<CreateStmt>()
-            .unwrap()
-            .node_equal(b.as_variant::<CreateStmt>().unwrap()),
-        NodeTag::T_IndexStmt => a
-            .as_variant::<IndexStmt>()
-            .unwrap()
-            .node_equal(b.as_variant::<IndexStmt>().unwrap()),
+        NodeTag::T_CreateTableAsStmt => cmp_variant!(CreateTableAsStmt),
+        NodeTag::T_CreateStmt => cmp_variant!(CreateStmt),
+        NodeTag::T_IndexStmt => cmp_variant!(IndexStmt),
         NodeTag::T_CallStmt => cmp!(as_call_stmt),
-        NodeTag::T_AlterTableStmt => a
-            .as_variant::<AlterTableStmt>()
-            .unwrap()
-            .node_equal(b.as_variant::<AlterTableStmt>().unwrap()),
-        NodeTag::T_AlterTableCmd => a
-            .as_variant::<AlterTableCmd>()
-            .unwrap()
-            .node_equal(b.as_variant::<AlterTableCmd>().unwrap()),
+        NodeTag::T_AlterTableStmt => cmp_variant!(AlterTableStmt),
+        NodeTag::T_AlterTableCmd => cmp_variant!(AlterTableCmd),
         NodeTag::T_CopyStmt => cmp!(as_copy_stmt),
         NodeTag::T_DropStmt => cmp!(as_drop_stmt),
         NodeTag::T_GrantStmt => cmp!(as_grant_stmt),
         NodeTag::T_TruncateStmt => cmp!(as_truncate_stmt),
         NodeTag::T_VacuumStmt => cmp!(as_vacuum_stmt),
         NodeTag::T_VacuumRelation => cmp!(as_vacuum_relation),
-        NodeTag::T_RuleStmt => a
-            .as_variant::<RuleStmt>()
-            .unwrap()
-            .node_equal(b.as_variant::<RuleStmt>().unwrap()),
+        NodeTag::T_RuleStmt => cmp_variant!(RuleStmt),
         NodeTag::T_DeclareCursorStmt => cmp!(as_declare_cursor_stmt),
-        NodeTag::T_ViewStmt => a
-            .as_variant::<ViewStmt>()
-            .unwrap()
-            .node_equal(b.as_variant::<ViewStmt>().unwrap()),
+        NodeTag::T_ViewStmt => cmp_variant!(ViewStmt),
         NodeTag::T_NotifyStmt => cmp!(as_notify_stmt),
         NodeTag::T_AccessPriv => cmp!(as_access_priv),
         NodeTag::T_RoleSpec => cmp!(as_role_spec),
-        NodeTag::T_TableLikeClause => a
-            .as_variant::<TableLikeClause>()
-            .unwrap()
-            .node_equal(b.as_variant::<TableLikeClause>().unwrap()),
-        NodeTag::T_PartitionSpec => a
-            .as_variant::<PartitionSpec>()
-            .unwrap()
-            .node_equal(b.as_variant::<PartitionSpec>().unwrap()),
-        NodeTag::T_PartitionBoundSpec => a
-            .as_variant::<PartitionBoundSpec>()
-            .unwrap()
-            .node_equal(b.as_variant::<PartitionBoundSpec>().unwrap()),
-        NodeTag::T_PartitionElem => a
-            .as_variant::<PartitionElem>()
-            .unwrap()
-            .node_equal(b.as_variant::<PartitionElem>().unwrap()),
-        NodeTag::T_PartitionRangeDatum => a
-            .as_variant::<PartitionRangeDatum>()
-            .unwrap()
-            .node_equal(b.as_variant::<PartitionRangeDatum>().unwrap()),
+        NodeTag::T_TableLikeClause => cmp_variant!(TableLikeClause),
+        NodeTag::T_PartitionSpec => cmp_variant!(PartitionSpec),
+        NodeTag::T_PartitionBoundSpec => cmp_variant!(PartitionBoundSpec),
+        NodeTag::T_PartitionElem => cmp_variant!(PartitionElem),
+        NodeTag::T_PartitionRangeDatum => cmp_variant!(PartitionRangeDatum),
         NodeTag::T_JsonOutput => cmp!(as_json_output),
         NodeTag::T_JsonArgument => cmp!(as_json_argument),
         NodeTag::T_JsonFuncExpr => cmp!(as_json_func_expr),
@@ -314,10 +291,7 @@ pub fn equal(a: Node<'_>, b: Node<'_>) -> bool {
         NodeTag::T_JsonAggConstructor => cmp!(as_json_agg_constructor),
         NodeTag::T_JsonObjectAgg => cmp!(as_json_object_agg),
         NodeTag::T_JsonArrayAgg => cmp!(as_json_array_agg),
-        other => panic!(
-            "equal() (equalfuncs.c): node type {other:?} not in the carried vocabulary — \
-             unit backend-nodes-equalfuncs"
-        ),
+        other => missing_comparator(other),
     }
 }
 

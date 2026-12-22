@@ -11,7 +11,7 @@ use crate::bitmapset::Bitmapset;
 use crate::list::{IntList, NodeList, OidList, OptNodeList};
 use crate::node_tree::{Node, NodeRep, NodeVariant};
 use crate::nodes_enums::{CmdType, LimitOption, LockClauseStrength, LockWaitPolicy};
-use crate::tags::NodeTag;
+use crate::variants::is_plan_tag;
 
 pub struct PlannedStmt<'mcx> {
     pub commandType: CmdType,
@@ -965,236 +965,15 @@ pub struct PlanInvalItem {
     pub hashValue: u32,
 }
 
-/// # Safety: implementors must be `repr(C)` with a [`Plan`] first field, so a
-/// `NodeRep<Self>` reads as a `NodeRep<Plan>` prefix, and their tag must be
-/// listed in [`is_plan_tag`].
-#[allow(clippy::missing_safety_doc)]
-pub unsafe trait PlanVariant<'mcx>: NodeVariant<'mcx> {}
-
-// SAFETY (each): tag/type pairing mirrors plannodes.h.
-unsafe impl<'mcx> NodeVariant<'mcx> for PlannedStmt<'mcx> {
-    const TAG: NodeTag = NodeTag::T_PlannedStmt;
+/// Implementors are `repr(C)` with a [`Plan`] first field (directly or via a
+/// base struct), so a `NodeRep<Self>` reads as a `NodeRep<Plan>` prefix, and
+/// their tag is listed in the central `variants::is_plan_tag` predicate.
+/// Sealed: only the crate's central registry can implement it.
+#[allow(private_bounds)]
+pub trait PlanVariant<'mcx>:
+    NodeVariant<'mcx> + crate::node_tree::sealed::PlanVariantSealed
+{
 }
-unsafe impl NodeVariant<'_> for PlanInvalItem {
-    const TAG: NodeTag = NodeTag::T_PlanInvalItem;
-}
-unsafe impl<'mcx> NodeVariant<'mcx> for Result<'mcx> {
-    const TAG: NodeTag = NodeTag::T_Result;
-}
-unsafe impl<'mcx> NodeVariant<'mcx> for ProjectSet<'mcx> {
-    const TAG: NodeTag = NodeTag::T_ProjectSet;
-}
-unsafe impl<'mcx> NodeVariant<'mcx> for SeqScan<'mcx> {
-    const TAG: NodeTag = NodeTag::T_SeqScan;
-}
-unsafe impl<'mcx> NodeVariant<'mcx> for SampleScan<'mcx> {
-    const TAG: NodeTag = NodeTag::T_SampleScan;
-}
-unsafe impl<'mcx> NodeVariant<'mcx> for TidScan<'mcx> {
-    const TAG: NodeTag = NodeTag::T_TidScan;
-}
-unsafe impl<'mcx> NodeVariant<'mcx> for TidRangeScan<'mcx> {
-    const TAG: NodeTag = NodeTag::T_TidRangeScan;
-}
-unsafe impl<'mcx> NodeVariant<'mcx> for IndexScan<'mcx> {
-    const TAG: NodeTag = NodeTag::T_IndexScan;
-}
-unsafe impl<'mcx> NodeVariant<'mcx> for IndexOnlyScan<'mcx> {
-    const TAG: NodeTag = NodeTag::T_IndexOnlyScan;
-}
-unsafe impl<'mcx> NodeVariant<'mcx> for BitmapAnd<'mcx> {
-    const TAG: NodeTag = NodeTag::T_BitmapAnd;
-}
-unsafe impl<'mcx> NodeVariant<'mcx> for BitmapOr<'mcx> {
-    const TAG: NodeTag = NodeTag::T_BitmapOr;
-}
-unsafe impl<'mcx> NodeVariant<'mcx> for BitmapIndexScan<'mcx> {
-    const TAG: NodeTag = NodeTag::T_BitmapIndexScan;
-}
-unsafe impl<'mcx> NodeVariant<'mcx> for BitmapHeapScan<'mcx> {
-    const TAG: NodeTag = NodeTag::T_BitmapHeapScan;
-}
-unsafe impl<'mcx> NodeVariant<'mcx> for Append<'mcx> {
-    const TAG: NodeTag = NodeTag::T_Append;
-}
-unsafe impl<'mcx> NodeVariant<'mcx> for MergeAppend<'mcx> {
-    const TAG: NodeTag = NodeTag::T_MergeAppend;
-}
-unsafe impl<'mcx> NodeVariant<'mcx> for Gather<'mcx> {
-    const TAG: NodeTag = NodeTag::T_Gather;
-}
-unsafe impl<'mcx> NodeVariant<'mcx> for GatherMerge<'mcx> {
-    const TAG: NodeTag = NodeTag::T_GatherMerge;
-}
-unsafe impl<'mcx> NodeVariant<'mcx> for PartitionPruneInfo<'mcx> {
-    const TAG: NodeTag = NodeTag::T_PartitionPruneInfo;
-}
-unsafe impl<'mcx> NodeVariant<'mcx> for PartitionedRelPruneInfo<'mcx> {
-    const TAG: NodeTag = NodeTag::T_PartitionedRelPruneInfo;
-}
-unsafe impl<'mcx> NodeVariant<'mcx> for PartitionPruneStepOp<'mcx> {
-    const TAG: NodeTag = NodeTag::T_PartitionPruneStepOp;
-}
-unsafe impl<'mcx> NodeVariant<'mcx> for PartitionPruneStepCombine<'mcx> {
-    const TAG: NodeTag = NodeTag::T_PartitionPruneStepCombine;
-}
-unsafe impl<'mcx> NodeVariant<'mcx> for AppendRelInfo<'mcx> {
-    const TAG: NodeTag = NodeTag::T_AppendRelInfo;
-}
-unsafe impl<'mcx> NodeVariant<'mcx> for SubqueryScan<'mcx> {
-    const TAG: NodeTag = NodeTag::T_SubqueryScan;
-}
-unsafe impl<'mcx> NodeVariant<'mcx> for SetOp<'mcx> {
-    const TAG: NodeTag = NodeTag::T_SetOp;
-}
-unsafe impl<'mcx> NodeVariant<'mcx> for FunctionScan<'mcx> {
-    const TAG: NodeTag = NodeTag::T_FunctionScan;
-}
-unsafe impl<'mcx> NodeVariant<'mcx> for TableFuncScan<'mcx> {
-    const TAG: NodeTag = NodeTag::T_TableFuncScan;
-}
-unsafe impl<'mcx> NodeVariant<'mcx> for CteScan<'mcx> {
-    const TAG: NodeTag = NodeTag::T_CteScan;
-}
-unsafe impl<'mcx> NodeVariant<'mcx> for NamedTuplestoreScan<'mcx> {
-    const TAG: NodeTag = NodeTag::T_NamedTuplestoreScan;
-}
-unsafe impl<'mcx> NodeVariant<'mcx> for WorkTableScan<'mcx> {
-    const TAG: NodeTag = NodeTag::T_WorkTableScan;
-}
-unsafe impl<'mcx> NodeVariant<'mcx> for RecursiveUnion<'mcx> {
-    const TAG: NodeTag = NodeTag::T_RecursiveUnion;
-}
-unsafe impl<'mcx> NodeVariant<'mcx> for ValuesScan<'mcx> {
-    const TAG: NodeTag = NodeTag::T_ValuesScan;
-}
-unsafe impl<'mcx> NodeVariant<'mcx> for ForeignScan<'mcx> {
-    const TAG: NodeTag = NodeTag::T_ForeignScan;
-}
-unsafe impl<'mcx> NodeVariant<'mcx> for Sort<'mcx> {
-    const TAG: NodeTag = NodeTag::T_Sort;
-}
-unsafe impl<'mcx> NodeVariant<'mcx> for IncrementalSort<'mcx> {
-    const TAG: NodeTag = NodeTag::T_IncrementalSort;
-}
-unsafe impl<'mcx> NodeVariant<'mcx> for Group<'mcx> {
-    const TAG: NodeTag = NodeTag::T_Group;
-}
-unsafe impl<'mcx> NodeVariant<'mcx> for Unique<'mcx> {
-    const TAG: NodeTag = NodeTag::T_Unique;
-}
-unsafe impl<'mcx> NodeVariant<'mcx> for Agg<'mcx> {
-    const TAG: NodeTag = NodeTag::T_Agg;
-}
-unsafe impl<'mcx> NodeVariant<'mcx> for WindowAgg<'mcx> {
-    const TAG: NodeTag = NodeTag::T_WindowAgg;
-}
-unsafe impl<'mcx> NodeVariant<'mcx> for ModifyTable<'mcx> {
-    const TAG: NodeTag = NodeTag::T_ModifyTable;
-}
-unsafe impl<'mcx> NodeVariant<'mcx> for Limit<'mcx> {
-    const TAG: NodeTag = NodeTag::T_Limit;
-}
-unsafe impl<'mcx> NodeVariant<'mcx> for NestLoop<'mcx> {
-    const TAG: NodeTag = NodeTag::T_NestLoop;
-}
-unsafe impl<'mcx> NodeVariant<'mcx> for NestLoopParam<'mcx> {
-    const TAG: NodeTag = NodeTag::T_NestLoopParam;
-}
-unsafe impl<'mcx> NodeVariant<'mcx> for MergeJoin<'mcx> {
-    const TAG: NodeTag = NodeTag::T_MergeJoin;
-}
-unsafe impl<'mcx> NodeVariant<'mcx> for HashJoin<'mcx> {
-    const TAG: NodeTag = NodeTag::T_HashJoin;
-}
-unsafe impl<'mcx> NodeVariant<'mcx> for Hash<'mcx> {
-    const TAG: NodeTag = NodeTag::T_Hash;
-}
-unsafe impl<'mcx> NodeVariant<'mcx> for Material<'mcx> {
-    const TAG: NodeTag = NodeTag::T_Material;
-}
-unsafe impl<'mcx> NodeVariant<'mcx> for Memoize<'mcx> {
-    const TAG: NodeTag = NodeTag::T_Memoize;
-}
-unsafe impl<'mcx> NodeVariant<'mcx> for LockRows<'mcx> {
-    const TAG: NodeTag = NodeTag::T_LockRows;
-}
-unsafe impl NodeVariant<'_> for PlanRowMark {
-    const TAG: NodeTag = NodeTag::T_PlanRowMark;
-}
-// SAFETY: repr(C), Plan first (offset asserted below), tag in is_plan_tag.
-unsafe impl<'mcx> PlanVariant<'mcx> for Result<'mcx> {}
-// SAFETY: repr(C), Plan first (offset asserted below), tag in is_plan_tag.
-unsafe impl<'mcx> PlanVariant<'mcx> for ProjectSet<'mcx> {}
-// SAFETY: repr(C), Plan first via the Scan base (offsets asserted below).
-unsafe impl<'mcx> PlanVariant<'mcx> for SeqScan<'mcx> {}
-// SAFETY: repr(C), Plan first via the Scan base (offsets asserted below).
-unsafe impl<'mcx> PlanVariant<'mcx> for SampleScan<'mcx> {}
-// SAFETY: repr(C), Plan first via the Scan base (offsets asserted below).
-unsafe impl<'mcx> PlanVariant<'mcx> for IndexScan<'mcx> {}
-// SAFETY: repr(C), Plan first via the Scan base (offsets asserted below).
-unsafe impl<'mcx> PlanVariant<'mcx> for IndexOnlyScan<'mcx> {}
-// SAFETY: repr(C), Plan first (offsets asserted below), tag in is_plan_tag.
-unsafe impl<'mcx> PlanVariant<'mcx> for BitmapAnd<'mcx> {}
-// SAFETY: repr(C), Plan first (offsets asserted below), tag in is_plan_tag.
-unsafe impl<'mcx> PlanVariant<'mcx> for BitmapOr<'mcx> {}
-// SAFETY: repr(C), Plan first via the Scan base (offsets asserted below).
-unsafe impl<'mcx> PlanVariant<'mcx> for BitmapIndexScan<'mcx> {}
-// SAFETY: repr(C), Plan first via the Scan base (offsets asserted below).
-unsafe impl<'mcx> PlanVariant<'mcx> for BitmapHeapScan<'mcx> {}
-// SAFETY: repr(C), Plan first (offsets asserted below), tag in is_plan_tag.
-unsafe impl<'mcx> PlanVariant<'mcx> for Append<'mcx> {}
-unsafe impl<'mcx> PlanVariant<'mcx> for MergeAppend<'mcx> {}
-// SAFETY: repr(C), Plan first (offsets asserted below), tag in is_plan_tag.
-unsafe impl<'mcx> PlanVariant<'mcx> for Gather<'mcx> {}
-// SAFETY: repr(C), Plan first (offsets asserted below), tag in is_plan_tag.
-unsafe impl<'mcx> PlanVariant<'mcx> for GatherMerge<'mcx> {}
-// SAFETY: repr(C), Plan first via the Scan base (offsets asserted below).
-unsafe impl<'mcx> PlanVariant<'mcx> for SubqueryScan<'mcx> {}
-// SAFETY: repr(C), Plan first (offsets asserted below), tag in is_plan_tag.
-unsafe impl<'mcx> PlanVariant<'mcx> for SetOp<'mcx> {}
-// SAFETY: repr(C), Plan first via the Scan base (offsets asserted below).
-unsafe impl<'mcx> PlanVariant<'mcx> for FunctionScan<'mcx> {}
-// SAFETY: repr(C), Plan first via the Scan base (offsets asserted below).
-unsafe impl<'mcx> PlanVariant<'mcx> for TableFuncScan<'mcx> {}
-// SAFETY: repr(C), Plan first via the Scan base (offsets asserted below).
-unsafe impl<'mcx> PlanVariant<'mcx> for CteScan<'mcx> {}
-// SAFETY: repr(C), Plan first via the Scan base (offsets asserted below).
-unsafe impl<'mcx> PlanVariant<'mcx> for NamedTuplestoreScan<'mcx> {}
-unsafe impl<'mcx> PlanVariant<'mcx> for WorkTableScan<'mcx> {}
-unsafe impl<'mcx> PlanVariant<'mcx> for RecursiveUnion<'mcx> {}
-// SAFETY: repr(C), Plan first via the Scan base (offsets asserted below).
-unsafe impl<'mcx> PlanVariant<'mcx> for ValuesScan<'mcx> {}
-// SAFETY: repr(C), Plan first via the Scan base (offsets asserted below).
-unsafe impl<'mcx> PlanVariant<'mcx> for ForeignScan<'mcx> {}
-// SAFETY: repr(C), Plan first (offsets asserted below), tag in is_plan_tag.
-unsafe impl<'mcx> PlanVariant<'mcx> for Sort<'mcx> {}
-// SAFETY: repr(C), Plan first via the Sort base (offsets asserted below).
-unsafe impl<'mcx> PlanVariant<'mcx> for IncrementalSort<'mcx> {}
-// SAFETY: repr(C), Plan first (offsets asserted below), tag in is_plan_tag.
-unsafe impl<'mcx> PlanVariant<'mcx> for Group<'mcx> {}
-// SAFETY: repr(C), Plan first (offsets asserted below), tag in is_plan_tag.
-unsafe impl<'mcx> PlanVariant<'mcx> for Unique<'mcx> {}
-// SAFETY: repr(C), Plan first (offsets asserted below), tag in is_plan_tag.
-unsafe impl<'mcx> PlanVariant<'mcx> for Agg<'mcx> {}
-// SAFETY: repr(C), Plan first (offsets asserted below), tag in is_plan_tag.
-unsafe impl<'mcx> PlanVariant<'mcx> for ModifyTable<'mcx> {}
-// SAFETY: repr(C), Plan first (offsets asserted below), tag in is_plan_tag.
-unsafe impl<'mcx> PlanVariant<'mcx> for Limit<'mcx> {}
-// SAFETY: repr(C), Plan first via the Join base (offsets asserted below).
-unsafe impl<'mcx> PlanVariant<'mcx> for NestLoop<'mcx> {}
-// SAFETY: repr(C), Plan first via the Join base (offsets asserted below).
-unsafe impl<'mcx> PlanVariant<'mcx> for MergeJoin<'mcx> {}
-// SAFETY: repr(C), Plan first via the Join base (offsets asserted below).
-unsafe impl<'mcx> PlanVariant<'mcx> for HashJoin<'mcx> {}
-// SAFETY: repr(C), Plan first (offset asserted below), tag in is_plan_tag.
-unsafe impl<'mcx> PlanVariant<'mcx> for Hash<'mcx> {}
-// SAFETY: repr(C), Plan first (offset asserted below), tag in is_plan_tag.
-unsafe impl<'mcx> PlanVariant<'mcx> for Material<'mcx> {}
-// SAFETY: repr(C), Plan first (offset asserted below), tag in is_plan_tag.
-unsafe impl<'mcx> PlanVariant<'mcx> for Memoize<'mcx> {}
-// SAFETY: repr(C), Plan first (offset asserted below), tag in is_plan_tag.
-unsafe impl<'mcx> PlanVariant<'mcx> for LockRows<'mcx> {}
 
 const _: () = {
     assert!(offset_of!(Result, plan) == 0);
@@ -1276,53 +1055,6 @@ const _: () = {
     assert!(offset_of!(Memoize, plan) == 0);
     assert!(offset_of!(NodeRep<Memoize>, payload) == offset_of!(NodeRep<Plan>, payload));
 };
-
-fn is_plan_tag(tag: NodeTag) -> bool {
-    matches!(
-        tag,
-        NodeTag::T_Result
-            | NodeTag::T_ProjectSet
-            | NodeTag::T_SeqScan
-            | NodeTag::T_SampleScan
-            | NodeTag::T_TidScan
-            | NodeTag::T_TidRangeScan
-            | NodeTag::T_IndexScan
-            | NodeTag::T_IndexOnlyScan
-            | NodeTag::T_BitmapAnd
-            | NodeTag::T_BitmapOr
-            | NodeTag::T_BitmapIndexScan
-            | NodeTag::T_BitmapHeapScan
-            | NodeTag::T_Append
-            | NodeTag::T_MergeAppend
-            | NodeTag::T_Gather
-            | NodeTag::T_GatherMerge
-            | NodeTag::T_SubqueryScan
-            | NodeTag::T_SetOp
-            | NodeTag::T_FunctionScan
-            | NodeTag::T_TableFuncScan
-            | NodeTag::T_CteScan
-            | NodeTag::T_NamedTuplestoreScan
-            | NodeTag::T_WorkTableScan
-            | NodeTag::T_RecursiveUnion
-            | NodeTag::T_ValuesScan
-            | NodeTag::T_ForeignScan
-            | NodeTag::T_Sort
-            | NodeTag::T_IncrementalSort
-            | NodeTag::T_Group
-            | NodeTag::T_Unique
-            | NodeTag::T_Agg
-            | NodeTag::T_WindowAgg
-            | NodeTag::T_ModifyTable
-            | NodeTag::T_Limit
-            | NodeTag::T_NestLoop
-            | NodeTag::T_MergeJoin
-            | NodeTag::T_HashJoin
-            | NodeTag::T_Hash
-            | NodeTag::T_Material
-            | NodeTag::T_Memoize
-            | NodeTag::T_LockRows
-    )
-}
 
 impl<'mcx> Node<'mcx> {
     #[inline]
