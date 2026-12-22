@@ -1,5 +1,4 @@
-use core::cell::UnsafeCell;
-use core::sync::atomic::{AtomicU32, Ordering};
+use core::sync::atomic::{AtomicI32, AtomicU32, Ordering};
 
 use condition_variable::ConditionVariable;
 use init_small::globals;
@@ -16,31 +15,102 @@ pub const PG_IO_ALIGN_SIZE: usize = 4096;
 
 #[repr(C)]
 pub struct BufferDesc {
-    tag: UnsafeCell<buftag>,
+    tag: TagWords,
     pub buf_id: i32,
     pub state: AtomicU32,
-    wait_backend_pgprocno: UnsafeCell<i32>,
-    free_next: UnsafeCell<i32>,
-    io_wref: UnsafeCell<PgAioWaitRef>,
+    wait_backend_pgprocno: AtomicI32,
+    free_next: AtomicI32,
+    io_wref: AioWaitRefCells,
     pub content_lock: LWLock,
 }
 
-// SAFETY: C's buf_internals.h concurrency contract — `tag`, `wait_backend_pgprocno`,
-// `io_wref` are written only while BM_LOCKED is held in `state` (and `tag` is
-// stable while any pin is held); `free_next` is written only under the strategy
-// spinlock; `state` is atomic; `content_lock` is Sync.
-unsafe impl Sync for BufferDesc {}
-unsafe impl Send for BufferDesc {}
+// Tag fields are kept as atomic words (rather than an UnsafeCell POD) so even
+// the C-tolerated unlocked precheck (`tag_racy_snapshot`) is a race-free
+// operation in the Rust abstract machine. Header-lock protocol still governs
+// cross-field consistency; a snapshot may see a mixed old/new tag exactly as
+// C's torn unlocked compare can, and callers re-check under LockBufHdr.
+struct TagWords([AtomicU32; 5]);
+
+impl TagWords {
+    fn new(tag: buftag) -> TagWords {
+        let words = [
+            tag.spcOid,
+            tag.dbOid,
+            tag.relNumber,
+            tag.forkNum as i32 as u32,
+            tag.blockNum,
+        ];
+        TagWords(core::array::from_fn(|i| AtomicU32::new(words[i])))
+    }
+
+    #[inline]
+    fn load(&self) -> buftag {
+        buftag {
+            spcOid: self.0[0].load(Ordering::Relaxed),
+            dbOid: self.0[1].load(Ordering::Relaxed),
+            relNumber: self.0[2].load(Ordering::Relaxed),
+            forkNum: ForkNumber::from_i32(self.0[3].load(Ordering::Relaxed) as i32)
+                .unwrap_or(ForkNumber::InvalidForkNumber),
+            blockNum: self.0[4].load(Ordering::Relaxed),
+        }
+    }
+
+    #[inline]
+    fn store(&self, tag: buftag) {
+        self.0[0].store(tag.spcOid, Ordering::Relaxed);
+        self.0[1].store(tag.dbOid, Ordering::Relaxed);
+        self.0[2].store(tag.relNumber, Ordering::Relaxed);
+        self.0[3].store(tag.forkNum as i32 as u32, Ordering::Relaxed);
+        self.0[4].store(tag.blockNum, Ordering::Relaxed);
+    }
+}
+
+/// Atomic mirror of `PgAioWaitRef`; all three fields are normally accessed
+/// under the buffer header lock, so Relaxed ordering is sufficient while the
+/// atomics remove the raw UnsafeCell data-race hazard.
+struct AioWaitRefCells {
+    aio_index: AtomicU32,
+    generation_upper: AtomicU32,
+    generation_lower: AtomicU32,
+}
+
+impl AioWaitRefCells {
+    fn new(w: PgAioWaitRef) -> AioWaitRefCells {
+        AioWaitRefCells {
+            aio_index: AtomicU32::new(w.aio_index),
+            generation_upper: AtomicU32::new(w.generation_upper),
+            generation_lower: AtomicU32::new(w.generation_lower),
+        }
+    }
+
+    #[inline]
+    fn load(&self) -> PgAioWaitRef {
+        PgAioWaitRef {
+            aio_index: self.aio_index.load(Ordering::Relaxed),
+            generation_upper: self.generation_upper.load(Ordering::Relaxed),
+            generation_lower: self.generation_lower.load(Ordering::Relaxed),
+        }
+    }
+
+    #[inline]
+    fn store(&self, w: PgAioWaitRef) {
+        self.aio_index.store(w.aio_index, Ordering::Relaxed);
+        self.generation_upper
+            .store(w.generation_upper, Ordering::Relaxed);
+        self.generation_lower
+            .store(w.generation_lower, Ordering::Relaxed);
+    }
+}
 
 impl BufferDesc {
     pub(crate) fn initial(buf_id: i32, free_next: i32) -> BufferDesc {
         BufferDesc {
-            tag: UnsafeCell::new(cleared_buftag()),
+            tag: TagWords::new(cleared_buftag()),
             buf_id,
             state: AtomicU32::new(0),
-            wait_backend_pgprocno: UnsafeCell::new(INVALID_PROC_NUMBER),
-            free_next: UnsafeCell::new(free_next),
-            io_wref: UnsafeCell::new(PgAioWaitRef::default()),
+            wait_backend_pgprocno: AtomicI32::new(INVALID_PROC_NUMBER),
+            free_next: AtomicI32::new(free_next),
+            io_wref: AioWaitRefCells::new(PgAioWaitRef::default()),
             content_lock: LWLockPadded::new_unlocked(LWTRANCHE_BUFFER_CONTENT).lock,
         }
     }
@@ -48,8 +118,7 @@ impl BufferDesc {
     /// Caller holds a pin or the header lock (writers require refcount 0).
     #[inline]
     pub fn tag(&self) -> buftag {
-        // SAFETY: caller contract above.
-        unsafe { *self.tag.get() }
+        self.tag.load()
     }
 
     /// Racy, unlocked snapshot of the tag for whole-pool sweep prechecks
@@ -58,47 +127,42 @@ impl BufferDesc {
     /// under the header lock; a torn or stale value here only costs (or skips)
     /// one recheck and never decides anything.
     ///
-    /// # Safety / concurrency
-    /// `read_volatile` of a `Copy` POD reads the bytes without ever forming a
-    /// `&buftag` reference over the `UnsafeCell`, so it does not conflict with
-    /// `set_tag`'s write in the C11/Rust reference model the way the plain
-    /// `tag()` accessor (which materializes `&buftag`) would. The read may be
-    /// torn or stale; that is the TOLERATED racy precheck, exactly as in C.
+    /// Each tag word is an atomic load, so the read is defined even while a
+    /// writer under the header lock stores a new tag; cross-field tearing is
+    /// tolerated exactly as C's unlocked compare tolerates it.
     #[inline]
     pub fn tag_racy_snapshot(&self) -> buftag {
-        // SAFETY: `tag` points at a live, aligned `buftag` for the process
-        // lifetime; volatile POD read, tearing/staleness tolerated per above.
-        unsafe { core::ptr::read_volatile(self.tag.get()) }
+        self.tag.load()
     }
 
-    /// # Safety: header lock held, no other pins.
+    /// Header-lock protocol: the caller must hold BM_LOCKED (or have exclusive
+    /// crash-reset access). The tag words are atomics, so a missed lock is a
+    /// consistency bug rather than undefined behavior.
     #[inline]
-    pub(crate) unsafe fn set_tag(&self, tag: buftag) {
-        *self.tag.get() = tag;
+    pub(crate) fn set_tag(&self, tag: buftag) {
+        self.tag.store(tag);
     }
 
     #[inline]
     pub(crate) fn wait_backend_pgprocno(&self) -> i32 {
-        // SAFETY: read under header lock at all call sites.
-        unsafe { *self.wait_backend_pgprocno.get() }
+        self.wait_backend_pgprocno.load(Ordering::Relaxed)
     }
 
     /// # Safety: header lock held.
     #[inline]
-    pub(crate) unsafe fn set_wait_backend_pgprocno(&self, procno: i32) {
-        *self.wait_backend_pgprocno.get() = procno;
+    pub(crate) fn set_wait_backend_pgprocno(&self, procno: i32) {
+        self.wait_backend_pgprocno.store(procno, Ordering::Relaxed);
     }
 
     #[inline]
     pub(crate) fn free_next(&self) -> i32 {
-        // SAFETY: read under the strategy spinlock at all call sites.
-        unsafe { *self.free_next.get() }
+        self.free_next.load(Ordering::Relaxed)
     }
 
     /// # Safety: strategy spinlock held.
     #[inline]
-    pub(crate) unsafe fn set_free_next(&self, next: i32) {
-        *self.free_next.get() = next;
+    pub(crate) fn set_free_next(&self, next: i32) {
+        self.free_next.store(next, Ordering::Relaxed);
     }
 
     /// Read under the header lock; armed == a uring read is (or was) in flight.
@@ -106,22 +170,20 @@ impl BufferDesc {
     #[allow(dead_code)]
     #[inline]
     pub(crate) fn io_wref_armed(&self) -> bool {
-        // SAFETY: header lock held per contract above.
-        let w = unsafe { &*self.io_wref.get() };
+        let w = self.io_wref.load();
         w.aio_index != 0 || w.generation_upper != 0 || w.generation_lower != 0
     }
 
     /// Read under the header lock.
     #[inline]
     pub(crate) fn io_wref(&self) -> PgAioWaitRef {
-        // SAFETY: header lock held per contract above.
-        unsafe { *self.io_wref.get() }
+        self.io_wref.load()
     }
 
     /// # Safety: header lock held.
     #[inline]
-    pub(crate) unsafe fn set_io_wref(&self, w: PgAioWaitRef) {
-        *self.io_wref.get() = w;
+    pub(crate) fn set_io_wref(&self, w: PgAioWaitRef) {
+        self.io_wref.store(w);
     }
 }
 
@@ -400,11 +462,13 @@ pub fn BufferManagerShmemResetAfterCrash() {
         };
         // SAFETY: every child is dead (crash choreography); the postmaster
         // thread has exclusive access — no pin, lock holder, or waiter exists.
+        desc.set_tag(cleared_buftag());
+        desc.set_wait_backend_pgprocno(INVALID_PROC_NUMBER);
+        desc.set_free_next(free_next);
+        desc.set_io_wref(PgAioWaitRef::default());
+        // SAFETY: exclusive postmaster access as above; waiters is an
+        // UnsafeCell serialized by LW_FLAG_LOCKED in ordinary operation.
         unsafe {
-            desc.set_tag(cleared_buftag());
-            desc.set_wait_backend_pgprocno(INVALID_PROC_NUMBER);
-            desc.set_free_next(free_next);
-            *desc.io_wref.get() = PgAioWaitRef::default();
             *desc.content_lock.waiters.get() = lmgr_proc_seams::proclist_head {
                 head: INVALID_PROC_NUMBER,
                 tail: INVALID_PROC_NUMBER,

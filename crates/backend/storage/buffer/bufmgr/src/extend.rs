@@ -14,9 +14,7 @@ use types_storage::buf::{
 use types_storage::lock::ExclusiveLock;
 use types_storage::{ReadBufferMode, RelFileLocatorBackend};
 
-use crate::buf_hdr::{
-    BufferDescriptorGetBuffer, BufferGetBlockPtr, GetBufferDescriptor, LockBufHdr, UnlockBufHdr,
-};
+use crate::buf_hdr::{BufferDescriptorGetBuffer, GetBufferDescriptor, LockBufHdr, UnlockBufHdr};
 use crate::buf_table::{BufMappingPartitionLock, BufTableHashCode, BufTableInsert};
 use crate::freelist::{GetPinLimit, IOContextForStrategy, StrategyFreeBuffer};
 use crate::pin::{buffer_refcount, PinBuffer, UnpinBuffer};
@@ -297,17 +295,30 @@ fn ExtendBufferedRelShared(
     LimitAdditionalPins(&mut extend_by);
     debug_assert!(extend_by as usize <= buffers.len());
 
+    // The relation-extension-lock form needs a Relation. Validate this before
+    // acquiring victim pins so the invariant violation returns a typed ERROR
+    // with no leaked pins instead of panicking mid-extension.
+    let extension_rel = if flags & bufmgr_seams::EB_SKIP_EXTENSION_LOCK == 0 {
+        let Some(rel) = rel else {
+            return Err(Box::new(
+                types_error::PgError::new(ERROR, "relation extension lock requires a Relation")
+                    .with_error_location(loc("ExtendBufferedRelShared")),
+            ));
+        };
+        Some(rel)
+    } else {
+        None
+    };
+
     // Victim acquisition and zeroing happen before the extension lock: the
     // pins keep these invalid buffers from being re-victimized.
     for slot in buffers.iter_mut().take(extend_by as usize) {
         *slot = GetVictimBuffer(strategy, io_context)?;
-        // SAFETY: pinned, tag-invalid victim: this backend owns the image.
-        unsafe { core::ptr::write_bytes(BufferGetBlockPtr(*slot), 0, BLCKSZ) };
+        // Pinned, tag-invalid victim: this backend owns the image.
+        crate::ops::zero_buffer_page(*slot);
     }
 
-    let hold_extension_lock = flags & bufmgr_seams::EB_SKIP_EXTENSION_LOCK == 0;
-    if hold_extension_lock {
-        let rel = rel.expect("relation extension lock requires a Relation");
+    if let Some(rel) = extension_rel {
         lmgr::LockRelationForExtension(rel, ExclusiveLock)?;
     }
 
@@ -334,8 +345,8 @@ fn ExtendBufferedRelShared(
             UnpinBuffer(desc);
         }
         if extend_by == 0 {
-            if hold_extension_lock {
-                lmgr::UnlockRelationForExtension(rel.unwrap(), ExclusiveLock)?;
+            if let Some(rel) = extension_rel {
+                lmgr::UnlockRelationForExtension(rel, ExclusiveLock)?;
             }
             return Ok((first_block, 0));
         }
@@ -382,15 +393,14 @@ fn ExtendBufferedRelShared(
             // A failed prior extension or a beyond-EOF read left a buffer for
             // this block; legitimate leftovers are zero-filled.
             let existing_desc = GetBufferDescriptor(existing_id);
-            let valid = PinBuffer(existing_desc, strategy);
+            let valid = PinBuffer(existing_desc, strategy)?;
             LWLockRelease(partition_lock)?;
             StrategyFreeBuffer(victim_desc.buf_id);
             UnpinBuffer(victim_desc);
 
             buffers[i] = BufferDescriptorGetBuffer(existing_desc);
-            let existing_page = BufferGetBlockPtr(buffers[i]);
-            // SAFETY: pinned page image; PageIsNew reads pd_upper at offset 14.
-            let page_is_new = unsafe { existing_page.add(14).cast::<u16>().read() == 0 };
+            // Pinned page image; PageIsNew reads pd_upper.
+            let page_is_new = crate::ops::buffer_page_is_new(buffers[i]);
             if valid && !page_is_new {
                 ereport(ERROR)
                     .errmsg(format!(
@@ -412,8 +422,8 @@ fn ExtendBufferedRelShared(
             let mut buf_state = LockBufHdr(victim_desc);
             debug_assert!(buf_state & (BM_VALID | BM_TAG_VALID | BM_DIRTY | BM_JUST_DIRTIED) == 0);
             debug_assert!(buffer_refcount(buf_state) == 1);
-            // SAFETY: header lock held, our pin is the only reference.
-            unsafe { victim_desc.set_tag(tag) };
+            // Header lock held, our pin is the only reference.
+            victim_desc.set_tag(tag);
             buf_state |= BM_TAG_VALID | BUF_USAGECOUNT_ONE;
             if relpersistence == RELPERSISTENCE_PERMANENT || fork == INIT_FORKNUM {
                 buf_state |= BM_PERMANENT;
@@ -428,8 +438,8 @@ fn ExtendBufferedRelShared(
 
     smgr_seams::smgr_zeroextend::call(smgr, fork, first_block, extend_by as i32, false)?;
 
-    if hold_extension_lock {
-        lmgr::UnlockRelationForExtension(rel.unwrap(), ExclusiveLock)?;
+    if let Some(rel) = extension_rel {
+        lmgr::UnlockRelationForExtension(rel, ExclusiveLock)?;
     }
 
     pgstat_count_io_op_time(

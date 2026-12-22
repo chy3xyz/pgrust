@@ -126,8 +126,8 @@ pub fn LockBufferForCleanup(buffer: Buffer) -> PgResult<()> {
                 )),
             ));
         }
-        // SAFETY: header lock held.
-        unsafe { desc.set_wait_backend_pgprocno(globals::MyProcNumber()) };
+        // Header lock held.
+        desc.set_wait_backend_pgprocno(globals::MyProcNumber());
         set_pin_count_wait_buf(desc.buf_id);
         buf_state |= BM_PIN_COUNT_WAITER;
         UnlockBufHdr(desc, buf_state);
@@ -304,6 +304,22 @@ pub fn BufferGetTag(buffer: Buffer) -> buftag {
         return crate::localbuf::local_desc(buffer).tag();
     }
     shared_desc(buffer).tag()
+}
+
+/// Clears a pinned buffer's BLCKSZ page image to zeroes. Caller holds a pin
+/// and owns the image exclusively (invalid/new page, local buffer, or an AIO
+/// completion's BM_IO_IN_PROGRESS buffer).
+pub(crate) fn zero_buffer_page(buffer: Buffer) {
+    debug_assert!(BufferIsValid(buffer));
+    let p = if buffer < 0 {
+        crate::localbuf::local_block_ptr(buffer)
+    } else {
+        BufferGetBlockPtr(buffer)
+    };
+    debug_assert!(!p.is_null());
+    // SAFETY: pinned page image of BLCKSZ bytes; caller owns the image
+    // exclusively as documented above.
+    unsafe { core::ptr::write_bytes(p, 0, BLCKSZ) };
 }
 
 /// BufferGetPage: raw page pointer, valid while the caller's pin is held.

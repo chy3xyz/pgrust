@@ -1,4 +1,3 @@
-use core::cell::UnsafeCell;
 use core::sync::atomic::{AtomicI32, AtomicU32, Ordering};
 use std::sync::OnceLock;
 
@@ -55,7 +54,7 @@ impl SpinLock {
 
 struct ClockSweep {
     next_victim_buffer: AtomicU32,
-    complete_passes: UnsafeCell<u32>,
+    complete_passes: AtomicU32,
 }
 
 // false sharing: every backend fetch-adds the clock hand under buffer
@@ -66,15 +65,14 @@ struct BufferStrategyControl {
     clock: CacheAligned<ClockSweep>,
     buffer_strategy_lock: SpinLock,
     first_free_buffer: AtomicI32,
-    last_free_buffer: UnsafeCell<i32>,
+    last_free_buffer: AtomicI32,
     num_buffer_allocs: AtomicU32,
     bgwprocno: AtomicI32,
 }
 
-// SAFETY: `last_free_buffer`/`complete_passes` are touched only under
-// `buffer_strategy_lock` (C freelist.c contract); the rest are atomics.
-unsafe impl Sync for BufferStrategyControl {}
-unsafe impl Send for BufferStrategyControl {}
+// `last_free_buffer`/`complete_passes` are updated only under
+// `buffer_strategy_lock` (C freelist.c contract); they are atomics so even a
+// missed lock would be defined (though logically inconsistent) rather than UB.
 
 static STRATEGY: OnceLock<BufferStrategyControl> = OnceLock::new();
 
@@ -109,19 +107,27 @@ pub fn StrategyInitialize(nbuffers: i32) -> PgResult<()> {
     // freelist.c:494: the control block's ShmemIndex row; the live state is
     // the OnceLock below.
     shmem::ShmemInitStruct("Buffer Strategy Status", C_SIZEOF_BUFFER_STRATEGY_CONTROL)?;
-    STRATEGY
-        .set(BufferStrategyControl {
-            clock: CacheAligned(ClockSweep {
-                next_victim_buffer: AtomicU32::new(0),
-                complete_passes: UnsafeCell::new(0),
-            }),
-            buffer_strategy_lock: SpinLock::new(),
-            first_free_buffer: AtomicI32::new(0),
-            last_free_buffer: UnsafeCell::new(nbuffers - 1),
-            num_buffer_allocs: AtomicU32::new(0),
-            bgwprocno: AtomicI32::new(-1),
-        })
-        .unwrap_or_else(|_| panic!("bufmgr: strategy control initialized twice"));
+    let control = BufferStrategyControl {
+        clock: CacheAligned(ClockSweep {
+            next_victim_buffer: AtomicU32::new(0),
+            complete_passes: AtomicU32::new(0),
+        }),
+        buffer_strategy_lock: SpinLock::new(),
+        first_free_buffer: AtomicI32::new(0),
+        last_free_buffer: AtomicI32::new(nbuffers - 1),
+        num_buffer_allocs: AtomicU32::new(0),
+        bgwprocno: AtomicI32::new(-1),
+    };
+    if STRATEGY.set(control).is_err() {
+        return Err(Box::new(
+            types_error::PgError::new(ERROR, "bufmgr: strategy control initialized twice")
+                .with_error_location(ErrorLocation::new(
+                    file!(),
+                    line!() as i32,
+                    "StrategyInitialize",
+                )),
+        ));
+    }
     Ok(())
 }
 
@@ -132,11 +138,8 @@ pub(crate) fn StrategyResetAfterCrash(nbuffers: i32) {
     c.buffer_strategy_lock.release();
     c.clock.next_victim_buffer.store(0, Ordering::Relaxed);
     c.first_free_buffer.store(0, Ordering::Relaxed);
-    // SAFETY: exclusive postmaster access (crash choreography).
-    unsafe {
-        *c.last_free_buffer.get() = nbuffers - 1;
-        *c.clock.complete_passes.get() = 0;
-    }
+    c.last_free_buffer.store(nbuffers - 1, Ordering::Relaxed);
+    c.clock.complete_passes.store(0, Ordering::Relaxed);
     c.num_buffer_allocs.store(0, Ordering::Relaxed);
     c.bgwprocno.store(-1, Ordering::Relaxed);
 }
@@ -174,8 +177,7 @@ pub(crate) fn fold_clock_hand(mut expected: u32) {
             Ordering::Relaxed,
         ) {
             Ok(_) => {
-                // SAFETY: strategy spinlock held.
-                unsafe { *c.clock.complete_passes.get() += 1 };
+                c.clock.complete_passes.fetch_add(1, Ordering::Relaxed);
                 break;
             }
             Err(v) => expected = v,
@@ -220,8 +222,7 @@ pub fn StrategyGetBuffer(strategy: &BufferAccessStrategy) -> PgResult<(Victim, b
                 debug_assert!(buf.free_next() != FREENEXT_NOT_IN_LIST);
                 c.first_free_buffer
                     .store(buf.free_next(), Ordering::Relaxed);
-                // SAFETY: strategy spinlock held.
-                unsafe { buf.set_free_next(FREENEXT_NOT_IN_LIST) };
+                buf.set_free_next(FREENEXT_NOT_IN_LIST);
                 head
             });
             if buf_id < 0 {
@@ -306,12 +307,9 @@ pub fn StrategyFreeBuffer(buf_id: i32) {
     c.buffer_strategy_lock.with(|| {
         if buf.free_next() == FREENEXT_NOT_IN_LIST {
             let head = c.first_free_buffer.load(Ordering::Relaxed);
-            // SAFETY: strategy spinlock held.
-            unsafe {
-                buf.set_free_next(head);
-                if head < 0 {
-                    *c.last_free_buffer.get() = buf_id;
-                }
+            buf.set_free_next(head);
+            if head < 0 {
+                c.last_free_buffer.store(buf_id, Ordering::Relaxed);
             }
             c.first_free_buffer.store(buf_id, Ordering::Relaxed);
         }
@@ -332,12 +330,9 @@ pub(crate) fn StrategyFreeBufferRange(lo: i32, hi: i32) {
                 continue;
             }
             let head = c.first_free_buffer.load(Ordering::Relaxed);
-            // SAFETY: strategy spinlock held.
-            unsafe {
-                buf.set_free_next(head);
-                if head < 0 {
-                    *c.last_free_buffer.get() = buf_id;
-                }
+            buf.set_free_next(head);
+            if head < 0 {
+                c.last_free_buffer.store(buf_id, Ordering::Relaxed);
             }
             c.first_free_buffer.store(buf_id, Ordering::Relaxed);
         }
@@ -357,8 +352,8 @@ pub(crate) fn strategy_sync_start() -> (i32, u32, u32, i32) {
         let nbuffers = crate::extent::span() as u32;
         let hand = c.clock.next_victim_buffer.load(Ordering::Relaxed);
         let result = (hand % nbuffers) as i32;
-        // SAFETY: strategy spinlock held.
-        let complete_passes = unsafe { *c.clock.complete_passes.get() } + hand / nbuffers;
+        // Strategy spinlock held.
+        let complete_passes = c.clock.complete_passes.load(Ordering::Relaxed) + hand / nbuffers;
         let num_buf_alloc = c.num_buffer_allocs.swap(0, Ordering::Relaxed);
         (result, complete_passes, num_buf_alloc, nbuffers as i32)
     })

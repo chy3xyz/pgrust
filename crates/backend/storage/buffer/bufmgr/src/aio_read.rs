@@ -6,7 +6,7 @@
 use std::sync::atomic::Ordering;
 
 use elog::ereport;
-use types_core::{Buffer, BLCKSZ};
+use types_core::Buffer;
 use types_error::{ErrorLevel, PgResult, ERRCODE_DATA_CORRUPTED, LOG_SERVER_ONLY};
 use types_storage::aio::{
     PgAioResult, PgAioResultStatus, PgAioTargetData, PGAIO_HCB_SHARED_BUFFER_READV,
@@ -59,8 +59,8 @@ fn buffer_readv_stage(ioh: u32, _cb_data: u8, is_temp: bool) {
         // AIO's own pin: issuer-side error cleanup releasing its pins must
         // not let the buffer be replaced while IO is ongoing.
         buf_state += BUF_REFCOUNT_ONE;
-        // SAFETY: header lock held.
-        unsafe { desc.set_io_wref(tagged) };
+        // Header lock held; io_wref is atomic.
+        desc.set_io_wref(tagged);
         UnlockBufHdr(desc, buf_state);
 
         forget_buffer_io_resowner(buffer);
@@ -179,8 +179,8 @@ fn buffer_readv_complete_one(
         let blk = BufferGetBlockPtr(buffer);
         if !page_is_verified(blk, tag_blocknum, piv_flags, Some(&mut failed_checksum)) {
             if cb_data as u32 & READ_BUFFERS_ZERO_ON_ERROR != 0 {
-                // SAFETY: BM_IO_IN_PROGRESS + the AIO pin: we own the image.
-                unsafe { core::ptr::write_bytes(blk, 0, BLCKSZ) };
+                // BM_IO_IN_PROGRESS + the AIO pin: we own the image.
+                crate::ops::zero_buffer_page(buffer);
                 zeroed_buffer = true;
             } else {
                 buffer_invalid = true;

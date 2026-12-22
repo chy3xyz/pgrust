@@ -1071,3 +1071,135 @@ contract across crates.
 - `python3 scripts/ci/check_doc_paths.py --paths
   docs/production/unsafe-audit-pilot.md docs/security/ratchet.md`: 2 files,
   206 citations checked, 0 missing.
+
+## W99 bufmgr storage-safety audit (2026-12-23)
+
+Focused audit on branch `swarm/w99-bufmgr-safety`, scope
+`crates/backend/storage/buffer/bufmgr/**` only. Before: `unsafe_count=114`,
+`unwrap_expect=26`, `panic=7`, `unimplemented_todo=0`; after:
+`unsafe_count=61` (`-53`), `unwrap_expect=4` (`-22`), `panic=4` (`-3`).
+Totals deltas are recorded in [`docs/security/ratchet.md`](../security/ratchet.md).
+
+### Category audit and safety changes
+
+- **Header/strategy lock-protected fields (`buf_hdr.rs`, `freelist.rs`).**
+  `BufferDesc`'s `tag`, `wait_backend_pgprocno`, `free_next` and `io_wref`,
+  and `BufferStrategyControl`'s `complete_passes`/`last_free_buffer`, moved
+  from `UnsafeCell`/raw handles to atomics (`TagWords` = five `AtomicU32`s,
+  `AioWaitRefCells` = three `AtomicU32`s, atomic `i32`/`u32` scalars). All
+  are still accessed under the existing header/strategy lock protocol
+  (`Relaxed` is sufficient behind those locks), but even the C-tolerated
+  unlocked `tag_racy_snapshot` precheck and any missed-lock bug are now
+  race-free Rust operations instead of undefined behavior. The two
+  `unsafe impl Sync/Send` blocks disappeared because the types are now
+  naturally `Send + Sync`; cross-field tag tearing is still tolerated
+  exactly like C's unlocked compare and every authoritative check still
+  re-reads under `LockBufHdr`.
+- **Buffer mapping table (`buf_table.rs`).** Replaced the raw partition
+  pointer array with `OnceLock<PartitionTable>` holding
+  `UnsafeCell<Partition>` cells guarded per index by the partition LWLocks
+  (still documented `unsafe impl Send/Sync`). `Partition` now owns a RAII
+  `EntryArray` with fallible 64-byte-aligned layout (`Layout::array` /
+  `align_to` errors map to the existing `ERRCODE_OUT_OF_MEMORY` shapes)
+  whose `Drop` frees the old allocation; a failed partial `InitBufTable`
+  drops and frees already-built entries instead of leaking. Slots are
+  accessed through bounds-checked slices with explicit lock contracts
+  (`&mut` only under the exclusive partition lock), `grow`/`rehash`/
+  `BufTableShrinkToFit` are safe functions, and `BufTableHashCode`
+  serializes the five tag fields with safe byte construction (unit-tested
+  equal to the previous unaligned C-layout read for representative tags).
+- **Local buffers and page images (`localbuf.rs`, `ops.rs`, `read.rs`,
+  `aio_read.rs`, `write.rs`, `extend.rs`).** Local-buffer TLS uses
+  `RefCell<Option<LocalBufs>>` (checked borrow instead of an aliased
+  `UnsafeCell<&mut>`); local chunk layout failure is a typed `OOM` error
+  with the same detail; the local descriptor/entry and shared page zeroing
+  paths now go through bounded `wrapping_add` and one audited
+  `with_local_block_mut(buffer, ...)` closure plus `zero_buffer_page`.
+  `extend.rs` uses the safe `buffer_page_is_new` page view instead of a raw
+  offset read. Shared-page write/checksum raw operations that intentionally
+  admit concurrent hint-bit writers remain localized with their existing
+  safety arguments.
+- **Typed error propagation instead of pin/I/O panics (`pin.rs`,
+  `privref.rs`, `read.rs`, `localbuf.rs`, `extend.rs`,
+  `drop_buffers.rs`, `dbcopy.rs`, `write.rs`, `pool_sql.rs`, `freelist.rs`).**
+  - `RememberBufferPin`, `PinBuffer`, `PinBuffer_Locked`,
+    `PinLocalBuffer`/`pin_local` now return `PgResult`; the resource-owner
+    remember happens before the shared/header counters change, rolling back
+    the private-entry reservation or restoring the header lock on error.
+    `ReleaseBuffer` checks the private/local pin count and returns a typed
+    ERROR for an unpinned release; `track_unpin` returns `None` instead of
+    panicking and `UnpinBufferNoOwner` warns without corrupting the shared
+    refcount (C's `Assert(ref != NULL)` accounting contract).
+  - `StartBufferIO` propagates `ResourceOwnerRemember`; `TerminateBufferIO`
+    and the AIO stage handoff warn (never panic on abort/completion paths,
+    matching `ForgetBufferPin`) if an owner-forget fails.
+  - `WaitIO` returns a typed ERROR when an armed untagged `io_wref` has no
+    installed uring wait seam (instead of panicking), and now cancels its
+    condition-variable sleep on **all** error paths (including
+    `pgaio_wref_wait`/`ConditionVariableSleep` errors) so a failed waiter
+    cannot stay registered on the buffer's IO CV.
+  - `ExtendBufferedRelShared` validates the relation required by the
+    extension lock before taking any victim pin and returns a typed ERROR;
+    fork loops in `drop_buffers.rs`/`dbcopy.rs` use explicit fork tables;
+    `BufferSync` returns typed errors for impossible missing
+    tablespace-status entries; `composite_result` in `pool_sql.rs` returns
+    typed errors for missing `FmgrInfo`/tuple descriptor; `page_checksum`
+    no longer uses `try_into().unwrap()`; duplicate `StrategyInitialize`
+    returns a typed error.
+- **Durability boundary preserved.** No fsync/WAL-flush or PANIC behavior
+  was weakened: `FlushBuffer` still propagates `xlog_flush` and `smgr_write`
+  failures with the write context and leaves `BM_IO_IN_PROGRESS` for the
+  resowner `AbortBufferIO` cleanup exactly as before; `IssuePendingWritebacks`,
+  `FlushLocalBuffer`, local/shared flush error contexts, and all
+  `ERROR`/`PANIC` escalation paths are unchanged. The new tests only add
+  error/recovery coverage around pin/owner/checkpoint metadata and condition
+  variable cleanup.
+
+### Tests added
+
+- `buf_table::tests::hash_matches_c_layout_raw_reads` (safe hash equals the
+  prior C-layout unaligned raw reads).
+- `tests::release_unpinned_shared_and_local_buffers_returns_typed_error`
+  (typed ERROR, shared/local counts untouched).
+- `tests::extend_extension_lock_without_relation_is_typed_error` (no panic,
+  no leaked victim pin).
+- `tests::pin_buffer_resowner_failure_rolls_back_pin_state` (simulated full
+  resowner array: `PinBuffer` rolls back private/shared counts;
+  `PinBuffer_Locked` releases the header lock; later pin succeeds).
+- `tests::waitio_missing_uring_seam_is_error_and_cancels_sleep` (typed ERROR
+  and `ConditionVariableCancelSleep` de-lists the thread; buffer state
+  restored afterward).
+- The existing stream-read strategy-limit test now explicitly installs the
+  `setup_uring_prefetch_seams` fixture it depends on, removing an
+  order-dependent seam assumption exposed by the new test set.
+
+### Remaining categories and next steps
+
+- Remaining `unwrap_expect=4`: one `freelist::ctl` expect before
+  `StrategyInitialize`, one `localbuf::with` expect before local-buffer
+  init, and the two `pin::IncrBufferRefCount` void-seam expects
+  (`ResourceOwnerEnlarge`/`ResourceOwnerRememberBuffer`) that cannot
+  propagate across the seam's `fn(Buffer)` signature. Remaining `panic=4`:
+  loud boot-order panics (`BufferManagerShmemInit`/`InitBufTable` not
+  called), the impossible local-buffer AIO completion callback, and
+  `privref::track_incr`'s post-`assert!(BufferIsPinned)` invariant panic
+  (all documented).
+- Remaining `unsafe_count=61` is concentrated in FFI/mapping syscall code
+  (`extent.rs` 19), shared pool bootstrap/raw-pointer table helpers
+  (`buf_hdr.rs` 9, `buf_table.rs` 9), raw page views (`ops.rs` 7,
+  `write.rs` 5, `read.rs` 4), and single audited boundaries (`localbuf.rs`
+  2, `pool_sql.rs` 2, `dbcopy.rs`/`resize.rs`/`lib.rs`/`privref.rs` 1 each).
+  Next high-leverage steps: wrap `extent.rs`'s safe syscall/address
+  arithmetic behind checked helpers, give `page_is_verified`/checksum a
+  typed page view shared with `PageRef`, and add Miri/ASan coverage for the
+  remaining raw pool/page paths.
+
+Validation (offline, locked, crate-local): `cargo test --locked --offline
+-p bufmgr` (121 lib tests passed, 0 failed; doc-tests 0), `cargo clippy
+--locked --offline -p bufmgr --lib --no-deps -- -D warnings` (clean),
+`cargo metadata --locked --no-deps` (exit 0), `git diff --check` (clean),
+`python3 scripts/ci/security_ratchet.py --check` before/after and
+`--update`/`--check`/`--self-test` (26 checks OK); baseline diff is only
+`crates/backend/storage/buffer/bufmgr` (`unsafe_count` 114 -> 61,
+`unwrap_expect` 26 -> 4, `panic` 7 -> 4) and totals (`16171 -> 16118`,
+`14608 -> 14586`, `1156 -> 1153`), with no increases elsewhere.

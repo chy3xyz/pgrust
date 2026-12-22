@@ -576,12 +576,13 @@ pub mod bench {
     use types_core::Buffer;
 
     #[inline]
-    pub fn pin_unpin(buffer: Buffer) {
+    pub fn pin_unpin(buffer: Buffer) -> types_error::PgResult<()> {
         crate::privref::ReservePrivateRefCountEntry();
-        crate::pin::resowner_enlarge_for_pin().expect("ResourceOwnerEnlarge");
+        crate::pin::resowner_enlarge_for_pin()?;
         let desc = crate::buf_hdr::GetBufferDescriptor(buffer - 1);
-        crate::pin::PinBuffer(desc, &None);
+        crate::pin::PinBuffer(desc, &None)?;
         crate::pin::UnpinBuffer(desc);
+        Ok(())
     }
 }
 

@@ -3200,7 +3200,7 @@
       "unwrap_expect": 0
     },
     "crates/backend/postmaster/instaux": {
-      "files": 22,
+      "files": 23,
       "panic": 0,
       "unimplemented_todo": 0,
       "unsafe_count": 6,
@@ -3684,10 +3684,10 @@
     },
     "crates/backend/storage/buffer/bufmgr": {
       "files": 24,
-      "panic": 7,
+      "panic": 4,
       "unimplemented_todo": 0,
-      "unsafe_count": 114,
-      "unwrap_expect": 26
+      "unsafe_count": 61,
+      "unwrap_expect": 4
     },
     "crates/backend/storage/buffer/bufmgr_seams": {
       "files": 2,
@@ -5202,7 +5202,7 @@
       "unwrap_expect": 0
     },
     "crates/backend/utils/init/miscinit": {
-      "files": 7,
+      "files": 8,
       "panic": 0,
       "unimplemented_todo": 0,
       "unsafe_count": 7,
@@ -6607,10 +6607,10 @@
   "schema": 1,
   "totals": {
     "crates": 942,
-    "files": 4440,
-    "panic": 1137,
+    "files": 4442,
+    "panic": 1134,
     "unimplemented_todo": 0,
-    "unsafe_count": 16081,
-    "unwrap_expect": 14443
+    "unsafe_count": 16028,
+    "unwrap_expect": 14421
   }
 }

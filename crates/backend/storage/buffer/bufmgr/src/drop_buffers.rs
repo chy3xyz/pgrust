@@ -193,8 +193,8 @@ fn InvalidateBuffer(desc: &BufferDesc, buf_state_in: u32) -> PgResult<()> {
         }
 
         let old_flags = buf_state & BUF_FLAG_MASK;
-        // SAFETY: header lock held; refcount is zero (checked above).
-        unsafe { desc.set_tag(cleared_buftag()) };
+        // Header lock held; refcount is zero (checked above).
+        desc.set_tag(cleared_buftag());
         buf_state &= !(BUF_FLAG_MASK | BUF_USAGECOUNT_MASK);
         UnlockBufHdr(desc, buf_state);
 
@@ -296,19 +296,24 @@ pub fn DropRelationsAllBuffers(smgr_reln: &[RelFileLocatorBackend]) -> PgResult<
         return Ok(());
     }
 
-    let nforks = MAX_FORKNUM as usize + 1;
-    let mut block: Vec<[BlockNumber; 4]> = ::mcx::std_vec_from_elem(
+    // Explicit fork table: the historical 0..=MAX_FORKNUM index conversion
+    // used `.expect("fork number")`; enumerating the exact set avoids any
+    // fallible i32->ForkNumber conversion on the drop path.
+    const FORKS: [ForkNumber; MAX_FORKNUM as usize + 1] = [
+        ForkNumber::MAIN_FORKNUM,
+        ForkNumber::FSM_FORKNUM,
+        ForkNumber::VISIBILITYMAP_FORKNUM,
+        ForkNumber::INIT_FORKNUM,
+    ];
+    let mut block: Vec<[BlockNumber; FORKS.len()]> = ::mcx::std_vec_from_elem(
         "DropRelationsAllBuffers",
-        [InvalidBlockNumber; 4],
+        [InvalidBlockNumber; FORKS.len()],
         rels.len(),
     )?;
-    debug_assert!(nforks == 4);
     let mut n_blocks_to_invalidate: u64 = 0;
     let mut cached = true;
     'outer: for (i, r) in rels.iter().enumerate() {
-        #[allow(clippy::needless_range_loop)]
-        for j in 0..nforks {
-            let fork = ForkNumber::from_i32(j as i32).expect("fork number");
+        for (j, &fork) in FORKS.iter().enumerate() {
             let nblocks = smgr_seams::smgr_nblocks_cached::call(*r, fork);
             block[i][j] = nblocks;
             if nblocks == InvalidBlockNumber {
@@ -324,12 +329,10 @@ pub fn DropRelationsAllBuffers(smgr_reln: &[RelFileLocatorBackend]) -> PgResult<
 
     if cached && n_blocks_to_invalidate < buf_drop_full_scan_threshold() {
         for (i, r) in rels.iter().enumerate() {
-            #[allow(clippy::needless_range_loop)]
-            for j in 0..nforks {
+            for (j, &fork) in FORKS.iter().enumerate() {
                 if block[i][j] == InvalidBlockNumber {
                     continue;
                 }
-                let fork = ForkNumber::from_i32(j as i32).expect("fork number");
                 FindAndDropRelationBuffers(r.locator, fork, block[i][j], 0)?;
             }
         }
