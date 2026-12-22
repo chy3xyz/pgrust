@@ -104,3 +104,52 @@ fn alloc_patterns_are_code_tokens() {
         Some("Vec::new(")
     );
 }
+
+#[test]
+fn multiline_rustfmt_tags_and_sibling_isolation() {
+    let dir = std::env::temp_dir().join(format!(
+        "gravity_lint_alloc_sites_{}_{}",
+        std::process::id(),
+        std::thread::current()
+            .name()
+            .unwrap_or("test")
+            .replace("::", "_")
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("src")).unwrap();
+    std::fs::write(
+        dir.join("src/lib.rs"),
+        r#"
+fn ok() {
+    let a = Box::new(
+        // alloc: Cold
+        crate::x(),
+    ); // alloc: Cold
+    let b = format!(
+        "x"
+    ); // alloc: Cold
+    let c = vec![1, 2]; // alloc: Exec
+}
+fn bad() {
+    let a = Box::new(
+        // alloc: Cold
+        crate::x(),
+    );
+    let b = Box::new(crate::y());
+}
+"#,
+    )
+    .unwrap();
+    let sites = alloc_sites(&dir);
+    assert_eq!(
+        sites.len(),
+        1,
+        "{:?}",
+        sites
+            .iter()
+            .map(|s| (s.line_no, s.line.clone()))
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(sites[0].line, "let b = Box::new(crate::y());");
+    let _ = std::fs::remove_dir_all(&dir);
+}

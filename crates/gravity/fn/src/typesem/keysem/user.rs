@@ -625,6 +625,7 @@ pub fn spec(id: u64) -> R<UserKey> {
     let t = SPECS.read().unwrap_or_else(|e| e.into_inner());
     t.iter().find(|e| e.0 == id).map(|e| e.1).ok_or_else(|| {
         Box::new(crate::PgError::error(format!(
+            // alloc: Cold
             "gravity: rep.hosted.hash: user key {id:#x} was not built in this process"
         )))
     }) // alloc: Cold

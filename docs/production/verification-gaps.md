@@ -19,6 +19,18 @@ verify. It is not a verification pass.
   markdown path citations; intentional documented-absent and pre-existing
   stale references are tracked with reasons in
   `scripts/ci/doc_path_allowlist.txt`. See §(d).
+- W87 update: fixed three pre-existing code-level test failures: `gravity_fn`
+  `t_tiers::lints` (rustfmt-moved allocation tags accepted within the
+  allocation's balanced expression, generator tags after rustfmt, hand-written
+  tags added; all 9 `t_tiers::` tests pass), `planner`
+  `plan_shapes::rider_order_matches_pg_proc_and_lowerv4` (current
+  `gravity/lowerv4_vocab/src/fold.rs` path/pins and multi-line aggregate table
+  parsing), and macOS `pagepool` `tests::pool_kernels` (Rust TLS is destroyed
+  before pthread-key destructors on macOS; `Shelf` now flushes via `Drop` and
+  releases its stats slot, 12/12 `pagepool --lib` tests pass). Merged with
+  W85/W86 (`Addr::from_fn` 1,621 catalog entries and W86 safe shim helpers
+  preserved); merged security baseline `unsafe_count=16323`. Details in
+  `docs/production/unsafe-audit-pilot.md`.
 - W19 update: nightly also runs a `native-pg18-drills` job (Ubuntu 24.04,
   45 min) that executes the native PostgreSQL 18 reference drills in the
   official `postgres:18` Docker image; see §(d). It does not build or run

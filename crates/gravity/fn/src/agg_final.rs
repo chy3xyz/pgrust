@@ -150,11 +150,11 @@ fn special_ret(e: *mut ErrSlot, r: *mut Region, code: i64) -> Ret {
                 e,
                 Box::new(
                     crate::PgError::error(
-                        "gravity: a numeric sum past the packed sum's range (2^126)".to_string(),
+                        "gravity: a numeric sum past the packed sum's range (2^126)".to_string(), // alloc: Cold
                     )
                     .with_sqlstate(types_error::ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE),
-                ),
-            )
+                ), // alloc: Cold
+            );
         } // alloc: Cold
     };
     let mut var = adt_numeric::NumericVar::new();

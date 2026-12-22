@@ -283,7 +283,11 @@ pub(crate) fn in_use(tag: Tag, d: isize) {
 
 #[inline]
 pub(crate) fn shelved(d: isize) {
-    let i = crate::shelf::slot_index();
+    shelved_at(crate::shelf::slot_index(), d);
+}
+
+#[inline]
+pub(crate) fn shelved_at(i: usize, d: isize) {
     let s = SLOTS.get(i).unwrap_or(&SHARED);
     bump(&s.shelved, d, i >= NSLOTS);
 }

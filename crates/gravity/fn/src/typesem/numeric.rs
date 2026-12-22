@@ -352,7 +352,7 @@ pub fn typmod_overflow(typmod: i32) -> Box<crate::PgError> {
         // alloc: Cold
         Err(e) => e,
         Ok(_) => Box::new(crate::PgError::error(
-            "gravity: a typmod cast's overflow that apply_typmod passes".to_string(),
+            "gravity: a typmod cast's overflow that apply_typmod passes".to_string(), // alloc: Cold
         )), // alloc: Cold
     }
 }
@@ -784,7 +784,7 @@ mod tests {
         let text = |m: i64, s: u32| {
             let a = m.unsigned_abs().to_string(); // alloc: Cold
             let a = if a.len() <= s as usize {
-                format!("{}{a}", "0".repeat(s as usize + 1 - a.len()))
+                format!("{}{a}", "0".repeat(s as usize + 1 - a.len())) // alloc: Cold
             } else {
                 a
             }; // alloc: Cold

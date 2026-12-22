@@ -90,21 +90,159 @@ CHECK = '--check' in sys.argv
 CHECK_STALE = []
 
 
+ALLOC_PATTERNS = ['Vec::new(', 'vec![', 'Box::new(', 'String::from(', '.to_string()', 'format!(']
+
+
+def _code_only(text):
+    """The source with comments and string / char literal contents blanked, newlines kept (the
+    same lexical rule as gravity_lint::code_only, so generated tags follow the allocation lint)."""
+    out = list(text)
+    n = len(text)
+
+    def wipe(a, z):
+        for k in range(a, min(z, n)):
+            if out[k] != '\n':
+                out[k] = ' '
+
+    def ident(c):
+        return c.isalnum() or c == '_'
+
+    def raw_start(i):
+        if text.startswith('br', i):
+            k = 2
+        elif text[i] == 'r':
+            k = 1
+        else:
+            return None
+        hashes = 0
+        while i + k + hashes < n and text[i + k + hashes] == '#':
+            hashes += 1
+        if i + k + hashes < n and text[i + k + hashes] == '"':
+            return (k + hashes + 1, hashes)
+        return None
+
+    i = 0
+    while i < n:
+        c = text[i]
+        if c == '/' and i + 1 < n and text[i + 1] == '/':
+            z = text.find('\n', i)
+            z = n if z < 0 else z
+            wipe(i, z)
+            i = z
+        elif c == '/' and i + 1 < n and text[i + 1] == '*':
+            depth, j = 1, i + 2
+            while j < n and depth > 0:
+                if text.startswith('/*', j):
+                    depth += 1
+                    j += 2
+                elif text.startswith('*/', j):
+                    depth -= 1
+                    j += 2
+                else:
+                    j += 1
+            wipe(i, j)
+            i = j
+        elif c in 'rb' and (i == 0 or not ident(text[i - 1])) and raw_start(i) is not None:
+            open_len, hashes = raw_start(i)
+            close = '"' + '#' * hashes
+            body = i + open_len
+            z = text.find(close, body)
+            z = n if z < 0 else z + len(close)
+            wipe(body, max(body, z - len(close)))
+            i = z
+        elif c == '"':
+            j = i + 1
+            while j < n and text[j] != '"':
+                j += 2 if text[j] == '\\' else 1
+            wipe(i + 1, min(j, n))
+            i = j + 1
+        elif c == "'":
+            if i + 3 < n and text[i + 1] == '\\':
+                z = text.find("'", i + 3)
+                z = n if z < 0 else z
+                wipe(i + 1, z)
+                i = z + 1
+            elif i + 2 < n and text[i + 2] == "'":
+                wipe(i + 1, i + 2)
+                i += 3
+            else:
+                i += 1
+        else:
+            i += 1
+    return ''.join(out)
+
+
+def _alloc_pattern(code_line):
+    ident = lambda c: c.isalnum() or c == '_'
+    for p in ALLOC_PATTERNS:
+        anchored = ident(p[0])
+        start = 0
+        while True:
+            at = code_line.find(p, start)
+            if at < 0:
+                break
+            if not anchored or at == 0 or not ident(code_line[at - 1]):
+                return p
+            start = at + 1
+    return None
+
+
+def tag_alloc_lines(text):
+    """Tag each line that allocates after rustfmt has laid the expression out: a moved trailing
+    comment on the closing delimiter is no tag for the allocation line (gravity_lint::alloc_sites
+    reads the allocation line itself). Error construction is Cold; the retained EXTRA__ cell is
+    Node; other generated-body allocations are Exec."""
+    lines = text.split('\n')
+    code = _code_only(text).split('\n')
+    cold_marks = ('PgError', 'types_error::ERROR', 'error_raw_message', 'with_sqlstate')
+    for i, line in enumerate(lines):
+        if '// alloc:' in line or _alloc_pattern(code[i]) is None:
+            continue
+        c = code[i]
+        if 'EXTRA__' in c:
+            life = 'Node'
+        elif any(m in c for m in cold_marks):
+            life = 'Cold'
+        elif 'Box::new(' in c and i + 1 < len(code) and any(
+            m in code[i + 1] for m in ('PgError', 'types_error::ERROR')
+        ):
+            life = 'Cold'
+        elif not any(
+            x.rstrip().endswith((';', '}')) for x in code[max(0, i - 2):i]
+        ) and any(
+            any(m in x for m in ('PgError', 'types_error::ERROR'))
+            for x in code[max(0, i - 2):i]
+        ):
+            life = 'Cold'
+        else:
+            life = 'Exec'
+        lines[i] = line + '  // alloc: ' + life
+    return '\n'.join(lines)
+
+
 def format_rust(text, path):
     """The generated `.rs` files are rustfmt-formatted in the tree; format each generated file
-    through the toolchain's pinned rustfmt so `--check` compares like-for-like and regeneration is
-    deterministic."""
+    through the toolchain's pinned `rustfmt` so `--check` compares like-for-like and regeneration is
+    deterministic. Allocation tags are placed after formatting, on the lines that allocate."""
     if not path.endswith('.rs'):
         return text
-    proc = subprocess.run(
-        ['rustfmt', '--edition', '2021', '--emit', 'stdout'],
-        input=text, text=True, capture_output=True,
-    )
-    if proc.returncode != 0:
-        sys.stderr.write(f'rustfmt failed for {path}:\n{proc.stderr}')
-        raise SystemExit(1)
-    return proc.stdout
+    def rustfmt(src):
+        proc = subprocess.run(
+            ['rustfmt', '--edition', '2021', '--emit', 'stdout'],
+            input=src, text=True, capture_output=True,
+        )
+        if proc.returncode != 0:
+            sys.stderr.write(f'rustfmt failed for {path}:\n{proc.stderr}')
+            raise SystemExit(1)
+        return proc.stdout
 
+    formatted = rustfmt(text)
+    tagged = tag_alloc_lines(formatted)
+    if tagged == formatted:
+        return formatted
+    # Format once more so the tags land where rustfmt keeps them (the closing delimiter line
+    # or the next line); gravity_lint::alloc_sites accepts a tag anywhere in the expression.
+    return rustfmt(tagged)
 
 class _Out(io.StringIO):
     def __init__(self, path):
@@ -3635,7 +3773,6 @@ def emit_family(fam, path):
     return n
 
 
-ALLOC_PATTERNS = ['Vec::new(', 'vec![', 'Box::new(', 'String::from(', '.to_string()', 'format!(']
 EXEC_ALLOC = set()
 FAMILY_FILES = ['byval', 'byref_val', 'byref_ref', 'view_val', 'val_view']
 fam_n = {f: emit_family(f, os.path.join(FN, 'src', 'shims', f + '.rs')) for f in FAMILY_FILES}

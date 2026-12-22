@@ -566,6 +566,7 @@ unsafe fn copy_datum(mcx: Mcx<'static>, p: *const u8, attlen: i16, flat: bool) -
 fn tupledesc_match(dst: &TupleDescData<'_>, src: &TupleDescData<'_>) -> PgResult<()> {
     let mismatch = |detail: String| {
         Box::new(
+            // alloc: Cold
             PgError::error("function return row and query-specified return row do not match")
                 .with_sqlstate(types_error::ERRCODE_DATATYPE_MISMATCH)
                 .with_detail(detail),
@@ -629,6 +630,7 @@ fn setof_record_not_accepted() -> Box<PgError> {
 fn protocol(mode: &str) -> Box<PgError> {
     Box::new(
         PgError::error(format!(
+            // alloc: Cold
             "table-function protocol for {mode} mode was not followed"
         ))
         .with_sqlstate(types_error::ERRCODE_E_R_I_E_SRF_PROTOCOL_VIOLATED),

@@ -441,6 +441,7 @@ pub fn by_id(id: u64) -> R<&'static Form> {
     let t = INTERNED.read().unwrap_or_else(|e| e.into_inner());
     let f = t.iter().find(|e| e.0 == id).map(|e| e.1).ok_or_else(|| {
         Box::new(PgError::error(format!(
+            // alloc: Cold
             "gravity: rep.hosted.hash: canonical form {id:#x} was not built in this process"
         )))
     })?; // alloc: Cold
@@ -663,7 +664,7 @@ fn bucket_build(typid: Oid, depth: u32) -> R<Option<Form>> {
                     len: t.typlen,
                     byval: t.typbyval,
                     align: align_of(t.typalign),
-                    kind: Kind::Range(Box::new(f)),
+                    kind: Kind::Range(Box::new(f)), // alloc: Cold
                 })), // alloc: Cold
                 Err(_) => Ok(None),
             }
@@ -679,7 +680,7 @@ fn bucket_build(typid: Oid, depth: u32) -> R<Option<Form>> {
                     len: t.typlen,
                     byval: t.typbyval,
                     align: align_of(t.typalign),
-                    kind: Kind::Array(Box::new(f)),
+                    kind: Kind::Array(Box::new(f)), // alloc: Cold
                 })), // alloc: Cold
                 None => Ok(None),
             }
@@ -1248,7 +1249,7 @@ pub fn integral_word(p: &[u8]) -> R<i64> {
 #[cold]
 fn int4_out_of_range() -> Box<PgError> {
     Box::new(
-        PgError::error("integer out of range".to_string())
+        PgError::error("integer out of range".to_string()) // alloc: Cold
             .with_sqlstate(types_error::ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE),
     ) // alloc: Cold
 }
@@ -1644,20 +1645,21 @@ mod tests {
             len: -1,
             byval: false,
             align: 8,
-            kind: Kind::Record(vec![leafform(Leaf::Bytes, 4), leafform(Leaf::Varlena, -1)]),
+            kind: Kind::Record(vec![leafform(Leaf::Bytes, 4), leafform(Leaf::Varlena, -1)]), // alloc: Cold
         }; // alloc: Cold
         let anon = record_of(vec![leafform(Leaf::Bytes, 4), leafform(Leaf::Varlena, -1)]); // alloc: Cold
         assert_eq!(id_of(&anon), id_of(&named));
         assert_ne!(
             id_of(&anon),
             id_of(&record_of(vec![
+                // alloc: Cold
                 leafform(Leaf::Varlena, -1),
                 leafform(Leaf::Bytes, 4)
             ]))
         ); // alloc: Cold
         assert_ne!(
             id_of(&anon),
-            id_of(&record_of(vec![leafform(Leaf::Bytes, 4)]))
+            id_of(&record_of(vec![leafform(Leaf::Bytes, 4)])) // alloc: Cold
         ); // alloc: Cold
            // a heap tuple datum (HeapTupleHeader: t_infomask2 at 18, t_infomask at 20, t_hoff at 22, the null bitmap at 23)
         let tuple = |a: Option<i32>, b: &[u8]| {
@@ -1694,13 +1696,13 @@ mod tests {
             len: -1,
             byval: false,
             align: 8,
-            kind: Kind::Record(vec![leafform(Leaf::Bytes, 4)]),
+            kind: Kind::Record(vec![leafform(Leaf::Bytes, 4)]), // alloc: Cold
         }); // alloc: Cold
         let (ib, b) = intern(Form {
             len: -1,
             byval: false,
             align: 8,
-            kind: Kind::Record(vec![leafform(Leaf::Bytes, 4)]),
+            kind: Kind::Record(vec![leafform(Leaf::Bytes, 4)]), // alloc: Cold
         }); // alloc: Cold
         assert!(
             core::ptr::eq(a, b) && ia == ib,
@@ -1711,12 +1713,12 @@ mod tests {
             len: -1,
             byval: false,
             align: 8,
-            kind: Kind::Record(vec![leafform(Leaf::Bytes, 4), leafform(Leaf::Varlena, -1)]),
+            kind: Kind::Record(vec![leafform(Leaf::Bytes, 4), leafform(Leaf::Varlena, -1)]), // alloc: Cold
         }); // alloc: Cold
         assert_ne!(ia, ic);
         assert_eq!(
             by_id(ia).unwrap().kind,
-            Kind::Record(vec![leafform(Leaf::Bytes, 4)])
+            Kind::Record(vec![leafform(Leaf::Bytes, 4)]) // alloc: Cold
         ); // alloc: Cold
            // a pool worker's thread resolves it with no catalog; an id no lowering built is an error, not a catalog read
         let got = std::thread::spawn(move || {
@@ -1745,7 +1747,7 @@ mod tests {
             len: -1,
             byval: false,
             align: 8,
-            kind: Kind::Record(vec![leafform(a, alen), leafform(Leaf::Varlena, -1)]),
+            kind: Kind::Record(vec![leafform(a, alen), leafform(Leaf::Varlena, -1)]), // alloc: Cold
         }; // alloc: Cold
            // DROP + CREATE TYPE m6cd: (a int, b text) -> (a numeric, b text)
         let (int_id, int_f) = intern(rec(Leaf::Bytes, 4));
@@ -1970,7 +1972,7 @@ mod tests {
             len: -1,
             byval: false,
             align: 4,
-            kind: Kind::Array(Box::new(leafform(Leaf::Bytes, 4))),
+            kind: Kind::Array(Box::new(leafform(Leaf::Bytes, 4))), // alloc: Cold
         }; // alloc: Cold
            // int4[] {7, 8}, lower bound 1: no bitmap (dataoffset 0, data at ARR_OVERHEAD_NONULLS = MAXALIGN(16 + 8) = 24 from the
            // varlena's start, payload byte 20)
@@ -2049,7 +2051,7 @@ mod tests {
             len: -1,
             byval: false,
             align: 4,
-            kind: Kind::Multirange(Box::new(leafform(Leaf::Bytes, 4))),
+            kind: Kind::Multirange(Box::new(leafform(Leaf::Bytes, 4))), // alloc: Cold
         } // alloc: Cold
     }
 
@@ -2113,19 +2115,21 @@ mod tests {
         assert!(int4mr_form().holds_multirange()); // alloc: Cold
         assert!(boxed(Kind::Array(Box::new(int4mr_form()))).holds_multirange()); // alloc: Cold
         assert!(
-            boxed(Kind::Record(vec![leafform(Leaf::Bytes, 4), int4mr_form()])).holds_multirange()
+            boxed(Kind::Record(vec![leafform(Leaf::Bytes, 4), int4mr_form()])).holds_multirange() // alloc: Cold
         ); // alloc: Cold
         assert!(boxed(Kind::Range(Box::new(int4mr_form()))).holds_multirange()); // alloc: Cold
                                                                                  // does not apply: a leaf, an array, a composite and a range with no multirange (trunk's keys)
         assert!(!leafform(Leaf::Varlena, -1).holds_multirange());
         assert!(!boxed(Kind::Array(Box::new(leafform(Leaf::Bytes, 4)))).holds_multirange()); // alloc: Cold
         assert!(!boxed(Kind::Record(vec![
+            // alloc: Cold
             leafform(Leaf::Bytes, 4),
             leafform(Leaf::Varlena, -1)
         ]))
         .holds_multirange()); // alloc: Cold
         assert!(
             !boxed(Kind::Range(Box::new(boxed(Kind::Record(vec![leafform(
+                // alloc: Cold
                 Leaf::Numeric,
                 -1
             )])))))
@@ -2191,7 +2195,7 @@ mod tests {
             len: -1,
             byval: false,
             align: 4,
-            kind: Kind::Multirange(Box::new(leafform(Leaf::Bytes, 8))),
+            kind: Kind::Multirange(Box::new(leafform(Leaf::Bytes, 8))), // alloc: Cold
         }; // alloc: Cold
         let big = 1i64 << 40;
         for n in 2..=9usize {
@@ -2290,7 +2294,7 @@ mod tests {
             len: -1,
             byval: false,
             align: 8,
-            kind: Kind::Record(vec![leafform(Leaf::Varlena, -1), leafform(Leaf::Bytes, 4)]),
+            kind: Kind::Record(vec![leafform(Leaf::Varlena, -1), leafform(Leaf::Bytes, 4)]), // alloc: Cold
         }; // alloc: Cold
         let text: Vec<u8> = b"ab"
             .iter()
@@ -2319,7 +2323,7 @@ mod tests {
             len: -1,
             byval: false,
             align: 8,
-            kind: Kind::Range(Box::new(f)),
+            kind: Kind::Range(Box::new(f)), // alloc: Cold
         }; // alloc: Cold
         let range = |a: &[u8], b: &[u8]| {
             let mut p = 3905u32.to_le_bytes().to_vec(); // the range type's oid (not read)

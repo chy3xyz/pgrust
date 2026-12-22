@@ -794,20 +794,20 @@ fn rider_order_matches_pg_proc_and_lowerv4() {
             "oid {oid}: a rider class not pinned"
         );
     }
-    let fold = read("gravity/lowerv4/src/effects/fold.rs")
+    let fold = read("gravity/lowerv4_vocab/src/fold.rs")
         .split_whitespace()
         .collect::<Vec<_>>()
         .join(" ");
     for pin in [
-        "let exact = |c| matches!(c, CountStar | CountAny | CountPair | SumI64 | SumI128 | SumNum | AvgI128 | AvgNum | BoolAnd | BoolOr | BitI64(_)) || matches!(c, Min(Ext::Int | Ext::U64 | Ext::Tid) | Max(Ext::Int | Ext::U64 | Ext::Tid));",
-        "Min(Ext::Text | Ext::Bytes) | Max(Ext::Text | Ext::Bytes) => d.coll.bytes_eq && args_one_image(d.fnoid),",
-        "Min(Ext::Num | Ext::Opaque) | Max(Ext::Num | Ext::Opaque) => matches!(d.reg, Register::MinNum | Register::MaxNum),",
+        "let exact = |c| { matches!( c, CountStar | CountAny | CountPair | SumI64 | SumI128 | SumNum | AvgI128 | AvgNum | BoolAnd | BoolOr | BitI64(_) ) || matches!( c, Min(Ext::Int | Ext::U64 | Ext::Tid) | Max(Ext::Int | Ext::U64 | Ext::Tid) ) };",
+        "Min(Ext::Text | Ext::Bytes) | Max(Ext::Text | Ext::Bytes) => { d.coll.bytes_eq && args_one_image(d.fnoid) }",
+        "Min(Ext::Num | Ext::Opaque) | Max(Ext::Num | Ext::Opaque) => { matches!(d.reg, Register::MinNum | Register::MaxNum) }",
         "!kept && g.aggs.iter().all(|d| exact(d.class) || home(d))",
         "order_free(g) && g.aggs.iter().all(member)",
     ] {
         assert!(
             fold.contains(pin),
-            "lowerv4 effects/fold.rs order_free changed: re-derive rider_order and this pin: {pin}"
+            "lowerv4_vocab fold.rs order_free changed: re-derive rider_order and this pin: {pin}"
         );
     }
     let lowerv4 = |fnoid: u32, class: &str| {
@@ -837,12 +837,20 @@ fn rider_order_matches_pg_proc_and_lowerv4() {
         }
     };
     let mut classed = Vec::new();
-    for line in read("gravity/decompose/src/ops/agg/trans/table.rs").lines() {
-        let Some(row) = line.trim().strip_prefix("AggRow { fnoid: ") else {
-            continue;
+    for block in read("gravity/decompose/src/ops/agg/trans/table.rs")
+        .split("AggRow {")
+        .skip(1)
+    {
+        let block = block.split("},").next().unwrap_or(block);
+        let field = |name: &str| {
+            block
+                .lines()
+                .find_map(|l| l.trim().strip_prefix(name))
+                .unwrap_or_else(|| panic!("AggRow without {name}: {block}"))
+                .trim_end_matches(',')
         };
-        let fnoid: u32 = row[..row.find(',').unwrap()].parse().unwrap();
-        let class = row[row.find("class: Class::").unwrap() + 14..].trim_end_matches(" },");
+        let fnoid: u32 = field("fnoid: ").parse().unwrap();
+        let class = field("class: Class::");
         assert_eq!(
             rider_order(fnoid),
             lowerv4(fnoid, class),

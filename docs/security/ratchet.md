@@ -402,8 +402,9 @@ Validation (offline, locked, crate-local):
   regeneration idempotent.
 - `cargo test --locked --offline -p gravity_fn --lib`: 72 passed, 0 failed.
 - `cargo test --locked --offline -p gravity_fn --test gravity_fn_suite --
-  t_tiers:: --skip lints`: 9 passed, 0 failed. `t_tiers::lints` still fails
-  with the pre-existing untagged-allocation list (unchanged by W85).
+  t_tiers:: --skip lints`: 9 passed, 0 failed. `t_tiers::lints` still failed
+  with the pre-existing untagged-allocation list at W85 (resolved by W87 on
+  merge).
 - `cargo clippy --locked --offline -p gravity_fn --lib --no-deps -- -D
   warnings`: exit 0.
 - `cargo metadata --locked --no-deps`, `git diff --check`,
@@ -421,8 +422,8 @@ one audited `Addr::from_fn` helper (`lib.rs` 22, `srf.rs` 28,
 `arena/raw.rs` 27, `keysem/call/raw.rs` 10, `srf_fmgr.rs` 10,
 `fmgr_call.rs` 9, `result_life.rs` 5, `agg_final.rs` 4, and smaller raw
 boundary/alias modules). Next: safe `View`/payload/`EXTRA__` helpers for the
-670 generated blocks and an SRF/arena boundary review; fix the pre-existing
-`t_tiers::lints` allocation-tag drift separately; then Snowball (1,244),
+670 generated blocks and an SRF/arena boundary review; the pre-existing
+`t_tiers::lints` allocation-tag drift was fixed by W87 on merge; then Snowball (1,244),
 kernels (860), and execexpr/driver/support crates remain the next large
 unsafe targets.
 
@@ -481,9 +482,9 @@ Validation (offline, locked, crate-local, on the merged tree):
   metadata --locked --no-deps`: exit 0; `git diff --check`: clean.
 - `cargo test --locked --offline -p gravity_fn --test gravity_fn_suite --
   t_tiers:: --skip lints`: 9 passed (including W85
-  `shim_addresses_are_the_typed_entry_points`); full `t_tiers::`: 9 passed, 1
-  failed (`t_tiers::lints`, pre-existing allocation-tag drift; per-file
-  untagged counts in generated files unchanged before/after). Extra targeted:
+  `shim_addresses_are_the_typed_entry_points`); full `t_tiers::` at W86: 9
+  passed, 1 failed (`t_tiers::lints`, pre-existing allocation-tag drift;
+  resolved by W87 on merge). Extra targeted:
   `t_differential::` 3 passed, `hostcall` 8 passed.
 - `python3 scripts/ci/security_ratchet.py --check` before/after (crate
   794 -> 165, totals 16954 -> 16325), `--update`, `--check` OK, `--self-test`
@@ -501,16 +502,42 @@ helper (`lib.rs` 22, `srf.rs` 28, `arena/raw.rs` 27, `keysem/call/raw.rs` 10,
 `shims/raw.rs` 4, and smaller raw boundary/alias modules). Next targets: the
 remaining shim families or Snowball/kernels/driver unsafe boundaries.
 
+## W87 pre-existing test fixes (merged 2026-12-22)
+
+Merged after W85/W86 on main `64a4d5dfdf`; preserves W85's `Addr::from_fn`
+constructor (1,621 `catalog.rs` entries) and W86's safe shim helpers. Details
+are in
+[`docs/production/unsafe-audit-pilot.md`](../production/unsafe-audit-pilot.md#w87-pre-existing-test-fixes-2026-12-22).
+
+- `gravity_lint::alloc_sites` accepts rustfmt-moved `// alloc:` tags on the
+  next standalone line or within the allocation's own balanced expression;
+  the generator tags allocation lines after rustfmt and formats again; the
+  hand-written `gravity/fn` tag drift is fixed. `t_tiers::` passes 9/9.
+- `planner` `plan_shapes::rider_order_matches_pg_proc_and_lowerv4` reads
+  `gravity/lowerv4_vocab/src/fold.rs`, pins its current source, and parses the
+  multi-line aggregate table; planner `--lib` passes 404/404.
+- macOS `pagepool` `tests::pool_kernels`: `Shelf` flushes via Rust TLS `Drop`
+  instead of a pthread-key destructor (which runs after TLS teardown on macOS),
+  removing the two `unsafe` pthread calls; `pagepool --lib` passes 12/12.
+
+| Crate | Metric | Before | After | Delta |
+| --- | --- | ---: | ---: | ---: |
+| `crates/_support/pagepool` | `unsafe_count` | 309 | 307 | -2 |
+| **Totals** | `unsafe_count` | 16325 | 16323 | -2 |
+
+`unwrap_expect=14613`, `panic=1156`, `unimplemented_todo=0` are unchanged.
+
 ## Current baseline snapshot (2026-12-22)
 
 Generated with `python3 scripts/ci/security_ratchet.py --update` on the
 merged worktree baseline (W82 masker fix + W80 generator unsafe cleanup +
-W85 catalog raw-ABI constructor + W86 safe shim helpers). Scanned:
+W85 catalog raw-ABI constructor + W86 safe shim helpers + W87 pagepool
+pthread-key removal). Scanned:
 **4,440 files in 942 crate directories**.
 
 | Metric | Count |
 |---|---:|
-| `unsafe_count` | 16,325 |
+| `unsafe_count` | 16,323 |
 | `unwrap_expect` | 14,613 |
 | `panic` | 1,156 |
 | `unimplemented_todo` | 0 |
@@ -529,7 +556,7 @@ Top offenders by crate (current snapshot):
 | `crates/gravity/abi` | 344 |
 | `crates/_support/mcx` | 333 |
 | `crates/gravity/lowerv4` | 309 |
-| `crates/_support/pagepool` | 309 |
+| `crates/_support/pagepool` | 307 |
 | `crates/gravity/hosts` | 296 |
 
 ### `unwrap_expect`

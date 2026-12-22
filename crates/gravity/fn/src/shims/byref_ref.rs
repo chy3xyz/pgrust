@@ -32,7 +32,7 @@ mod byteaout_m__ {
                     let out__: &'_ mut Vec<u8> = {
                         if !slot__.is_some() {
                             {
-                                let _ = slot__.replace(Vec::new());
+                                let _ = slot__.replace(Vec::new()); // alloc: Exec
                             };
                         }
                         &mut (*slot__.as_mut().unwrap())
@@ -139,7 +139,7 @@ mod textin_m__ {
                     let out__: &'_ mut Vec<u8> = {
                         if !slot__.is_some() {
                             {
-                                let _ = slot__.replace(Vec::new());
+                                let _ = slot__.replace(Vec::new()); // alloc: Exec
                             };
                         }
                         &mut (*slot__.as_mut().unwrap())
@@ -251,7 +251,7 @@ mod unknownout_m__ {
                         let out__: &'_ mut Vec<u8> = {
                             if !slot__.is_some() {
                                 {
-                                    let _ = slot__.replace(Vec::new());
+                                    let _ = slot__.replace(Vec::new()); // alloc: Exec
                                 };
                             }
                             &mut (*slot__.as_mut().unwrap())
@@ -289,7 +289,7 @@ mod point_out_m__ {
                     };
                     if !slot__.is_some() {
                         {
-                            let _ = slot__.replace(Vec::new());
+                            let _ = slot__.replace(Vec::new()); // alloc: Exec
                         };
                     }
                     let buf = &mut (*slot__.as_mut().unwrap());
@@ -328,7 +328,7 @@ mod lseg_out_m__ {
                     };
                     if !slot__.is_some() {
                         {
-                            let _ = slot__.replace(Vec::new());
+                            let _ = slot__.replace(Vec::new()); // alloc: Exec
                         };
                     }
                     let buf = &mut (*slot__.as_mut().unwrap());
@@ -371,7 +371,7 @@ mod path_out_m__ {
                     let fill_1__ = |buf| adt_geo::io::path_out(&p, buf);
                     if !slot__.is_some() {
                         {
-                            let _ = slot__.replace(Vec::new());
+                            let _ = slot__.replace(Vec::new()); // alloc: Exec
                         };
                     }
                     let buf = &mut (*slot__.as_mut().unwrap());
@@ -410,7 +410,7 @@ mod box_out_m__ {
                     };
                     if !slot__.is_some() {
                         {
-                            let _ = slot__.replace(Vec::new());
+                            let _ = slot__.replace(Vec::new()); // alloc: Exec
                         };
                     }
                     let buf = &mut (*slot__.as_mut().unwrap());
@@ -615,7 +615,7 @@ mod poly_out_m__ {
                     let fill_1__ = |buf| adt_geo::io::poly_out(&p, buf);
                     if !slot__.is_some() {
                         {
-                            let _ = slot__.replace(Vec::new());
+                            let _ = slot__.replace(Vec::new()); // alloc: Exec
                         };
                     }
                     let buf = &mut (*slot__.as_mut().unwrap());
@@ -1667,7 +1667,9 @@ pub extern "C-unwind" fn aclinsert(
         ({
             let out__: Box<types_error::PgError> = {
                 Box::new(
+                    // alloc: Cold
                     types_error::PgError::error(format!(
+                        // alloc: Cold
                         "{what} is no longer supported",
                         what = "aclinsert"
                     ))
@@ -1691,7 +1693,9 @@ pub extern "C-unwind" fn aclremove(
         ({
             let out__: Box<types_error::PgError> = {
                 Box::new(
+                    // alloc: Cold
                     types_error::PgError::error(format!(
+                        // alloc: Cold
                         "{what} is no longer supported",
                         what = "aclremove"
                     ))
@@ -1725,7 +1729,7 @@ mod bpcharout_m__ {
                         let out__: &'_ mut Vec<u8> = {
                             if !slot__.is_some() {
                                 {
-                                    let _ = slot__.replace(Vec::new());
+                                    let _ = slot__.replace(Vec::new()); // alloc: Exec
                                 };
                             }
                             &mut (*slot__.as_mut().unwrap())
@@ -1767,7 +1771,7 @@ mod varcharout_m__ {
                         let out__: &'_ mut Vec<u8> = {
                             if !slot__.is_some() {
                                 {
-                                    let _ = slot__.replace(Vec::new());
+                                    let _ = slot__.replace(Vec::new()); // alloc: Exec
                                 };
                             }
                             &mut (*slot__.as_mut().unwrap())
@@ -3076,7 +3080,7 @@ mod circle_out_m__ {
                     };
                     if !slot__.is_some() {
                         {
-                            let _ = slot__.replace(Vec::new());
+                            let _ = slot__.replace(Vec::new()); // alloc: Exec
                         };
                     }
                     let buf = &mut (*slot__.as_mut().unwrap());
@@ -3298,7 +3302,7 @@ mod line_out_m__ {
                     };
                     if !slot__.is_some() {
                         {
-                            let _ = slot__.replace(Vec::new());
+                            let _ = slot__.replace(Vec::new()); // alloc: Exec
                         };
                     }
                     let buf = &mut (*slot__.as_mut().unwrap());
@@ -3488,7 +3492,7 @@ pub extern "C-unwind" fn like_escape(
                     -1,
                 );
             }
-            let mut buf = Vec::new();
+            let mut buf = Vec::new(); // alloc: Exec
             buf.extend_from_slice(&[0; datum::varlena::VARHDRSZ]);
             {
                 match adt_like::like_escape_into(a0__.bytes(), a1__.bytes(), &mut buf) {
@@ -4473,7 +4477,9 @@ pub extern "C-unwind" fn to_ascii_enc(
                 ({
                     let out__: Box<types_error::PgError> = {
                         Box::new(
+                            // alloc: Cold
                             types_error::PgError::error(format!(
+                                // alloc: Cold
                                 "{enc} is not a valid encoding code"
                             ))
                             .with_sqlstate(types_error::ERRCODE_UNDEFINED_OBJECT),
@@ -4523,6 +4529,7 @@ pub extern "C-unwind" fn to_ascii_encname(
                 ({
                     let out__: Box<types_error::PgError> = {
                         Box::new(
+                            // alloc: Cold
                             types_error::PgError::error_bytes(
                                 "",
                                 encname,
@@ -4677,6 +4684,7 @@ pub extern "C-unwind" fn int8_avg(e__: *mut ErrSlot, r__: *mut Region, a0__: Vie
                                         return Err({
                                             let out__: Box<types_error::PgError> = {
                                                 Box::new(types_error::PgError::error(
+                                                    // alloc: Cold
                                                     "expected 2-element int8 array",
                                                 ))
                                             };
@@ -4851,7 +4859,7 @@ pub extern "C-unwind" fn like_escape_bytea(
                     -1,
                 );
             }
-            let mut buf = Vec::new();
+            let mut buf = Vec::new(); // alloc: Exec
             buf.extend_from_slice(&[0; datum::varlena::VARHDRSZ]);
             {
                 match adt_like::like_escape_bytea_into(a0__.bytes(), a1__.bytes(), &mut buf) {
@@ -5199,7 +5207,7 @@ mod cstring_out_m__ {
                         let out__: &'_ mut Vec<u8> = {
                             if !slot__.is_some() {
                                 {
-                                    let _ = slot__.replace(Vec::new());
+                                    let _ = slot__.replace(Vec::new()); // alloc: Exec
                                 };
                             }
                             &mut (*slot__.as_mut().unwrap())
@@ -6100,7 +6108,7 @@ mod xml_out_m__ {
                 };
                 if !slot__.is_some() {
                     {
-                        let _ = slot__.replace(Vec::new());
+                        let _ = slot__.replace(Vec::new()); // alloc: Exec
                     };
                 }
                 let buf = &mut (*slot__.as_mut().unwrap());
@@ -6568,9 +6576,9 @@ pub extern "C-unwind" fn pg_size_pretty_numeric(
                         Err(err__) => return fail(e__, err__.into()),
                     });
                 }
-                let mut out = Vec::new();
+                let mut out = Vec::new(); // alloc: Exec
                 adt_numeric::io::numeric_out_into(size.num(), &mut out);
-                (result = format!("{} {name}", String::from_utf8_lossy(&out)));
+                (result = format!("{} {name}", String::from_utf8_lossy(&out))); // alloc: Exec
                 break;
             }
             let next = next.unwrap();
@@ -7249,6 +7257,7 @@ pub extern "C-unwind" fn jsonb_delete_path(
                     ({
                         let out__: Box<types_error::PgError> = {
                             Box::new(
+                                // alloc: Cold
                                 types_error::PgError::error("wrong number of array subscripts")
                                     .with_sqlstate(types_error::ERRCODE_ARRAY_SUBSCRIPT_ERROR),
                             )
@@ -7264,6 +7273,7 @@ pub extern "C-unwind" fn jsonb_delete_path(
                     ({
                         let out__: Box<types_error::PgError> = {
                             Box::new(
+                                // alloc: Cold
                                 types_error::PgError::error("cannot delete path in scalar")
                                     .with_sqlstate(types_error::ERRCODE_INVALID_PARAMETER_VALUE),
                             )
@@ -7446,6 +7456,7 @@ pub extern "C-unwind" fn jsonb_set(
                     ({
                         let out__: Box<types_error::PgError> = {
                             Box::new(
+                                // alloc: Cold
                                 types_error::PgError::error("wrong number of array subscripts")
                                     .with_sqlstate(types_error::ERRCODE_ARRAY_SUBSCRIPT_ERROR),
                             )
@@ -7461,6 +7472,7 @@ pub extern "C-unwind" fn jsonb_set(
                     ({
                         let out__: Box<types_error::PgError> = {
                             Box::new(
+                                // alloc: Cold
                                 types_error::PgError::error("cannot set path in scalar")
                                     .with_sqlstate(types_error::ERRCODE_INVALID_PARAMETER_VALUE),
                             )
@@ -8022,6 +8034,7 @@ pub extern "C-unwind" fn array_to_tsvector(e__: *mut ErrSlot, r__: *mut Region, 
                 return fail(
                     e__,
                     (types_error::PgError::error(format!(
+                        // alloc: Cold
                         "word is too long ({toklen} bytes, max {} bytes)",
                         (adt_tsvector_core::layout::MAXSTRLEN - 1)
                     ))
@@ -8058,6 +8071,7 @@ pub extern "C-unwind" fn array_to_tsvector(e__: *mut ErrSlot, r__: *mut Region, 
             return fail(
                 e__,
                 (types_error::PgError::error(format!(
+                    // alloc: Cold
                     "string is too long for tsvector ({datalen} bytes, max {MAXSTRPOS} bytes)",
                     MAXSTRPOS = adt_tsvector_core::layout::MAXSTRPOS
                 ))
@@ -8139,6 +8153,7 @@ pub extern "C-unwind" fn jsonb_delete_array(
                 ({
                     let out__: Box<types_error::PgError> = {
                         Box::new(
+                            // alloc: Cold
                             types_error::PgError::error("wrong number of array subscripts")
                                 .with_sqlstate(types_error::ERRCODE_ARRAY_SUBSCRIPT_ERROR),
                         )
@@ -8154,6 +8169,7 @@ pub extern "C-unwind" fn jsonb_delete_array(
                 ({
                     let out__: Box<types_error::PgError> = {
                         Box::new(
+                            // alloc: Cold
                             types_error::PgError::error("cannot delete from scalar")
                                 .with_sqlstate(types_error::ERRCODE_INVALID_PARAMETER_VALUE),
                         )
@@ -8239,9 +8255,11 @@ pub extern "C-unwind" fn pg_ndistinct_in(e__: *mut ErrSlot, r__: *mut Region, a0
         ({
             let out__: Box<types_error::PgError> = {
                 Box::new(
+                    // alloc: Cold
                     types_error::PgError::new(
                         types_error::ERROR,
                         format!(
+                            // alloc: Cold
                             "cannot accept a value of type {typname}",
                             typname = "pg_ndistinct"
                         ),
@@ -8502,9 +8520,11 @@ pub extern "C-unwind" fn pg_dependencies_in(
         ({
             let out__: Box<types_error::PgError> = {
                 Box::new(
+                    // alloc: Cold
                     types_error::PgError::new(
                         types_error::ERROR,
                         format!(
+                            // alloc: Cold
                             "cannot accept a value of type {typname}",
                             typname = "pg_dependencies"
                         ),
@@ -8800,6 +8820,7 @@ pub extern "C-unwind" fn jsonb_insert(
                     ({
                         let out__: Box<types_error::PgError> = {
                             Box::new(
+                                // alloc: Cold
                                 types_error::PgError::error("wrong number of array subscripts")
                                     .with_sqlstate(types_error::ERRCODE_ARRAY_SUBSCRIPT_ERROR),
                             )
@@ -8815,6 +8836,7 @@ pub extern "C-unwind" fn jsonb_insert(
                     ({
                         let out__: Box<types_error::PgError> = {
                             Box::new(
+                                // alloc: Cold
                                 types_error::PgError::error("cannot set path in scalar")
                                     .with_sqlstate(types_error::ERRCODE_INVALID_PARAMETER_VALUE),
                             )
@@ -9204,10 +9226,10 @@ pub extern "C-unwind" fn gtsvectorout(e__: *mut ErrSlot, r__: *mut Region, a0__:
         };
         let key = adt_tsgistidx::GtsRef { image: img };
         let s = if key.is_arrkey() {
-            format!("{} unique words", key.arrnelem())
+            format!("{} unique words", key.arrnelem()) // alloc: Exec
         } else {
             if key.is_alltrue() {
-                "all true bits".to_string()
+                "all true bits".to_string() // alloc: Exec
             } else {
                 let siglen = key.siglen();
                 let cnttrue = {
@@ -9221,6 +9243,7 @@ pub extern "C-unwind" fn gtsvectorout(e__: *mut ErrSlot, r__: *mut Region, a0__:
                     out__
                 };
                 format!(
+                    // alloc: Exec
                     "{} true bits, {} false bits",
                     cnttrue,
                     (adt_tsgistidx::SIGLENBIT(siglen) - cnttrue)
@@ -10562,7 +10585,7 @@ pub extern "C-unwind" fn brin_bloom_summary_out(
         let nbits = u32::from_ne_bytes(b[4..8].try_into().unwrap());
         let nbits_set = u32::from_ne_bytes(b[8..12].try_into().unwrap());
         let s =
-            format!("{{mode: hashed  nhashes: {nhashes}  nbits: {nbits}  nbits_set: {nbits_set}}}");
+            format!("{{mode: hashed  nhashes: {nhashes}  nbits: {nbits}  nbits_set: {nbits_set}}}"); // alloc: Exec
         let mut v: mcx::PgVec<'_, u8> = match mcx::vec_with_capacity_in(mcx__, (s.len() + 1)) {
             Ok(v__) => v__,
             Err(err__) => return fail(e__, err__.into()),
@@ -10787,6 +10810,7 @@ pub extern "C-unwind" fn tsquery_phrase_distance(
         let distance = (a2__ as i32);
         if ((distance < 0) || (distance > (adt_tsvector_core::layout::MAXENTRYPOS as i32))) {
             return fail(e__, (types_error::PgError::error(format!("distance in phrase operator must be an integer value between zero and {MAXENTRYPOS} inclusive", MAXENTRYPOS = adt_tsvector_core::layout::MAXENTRYPOS)).with_sqlstate(types_error::ERRCODE_INVALID_PARAMETER_VALUE)).into());
+            // alloc: Cold
         }
         {
             let distance_1__ = (distance as u16);
@@ -10953,9 +10977,11 @@ pub extern "C-unwind" fn pg_mcv_list_in(e__: *mut ErrSlot, r__: *mut Region, a0_
         ({
             let out__: Box<types_error::PgError> = {
                 Box::new(
+                    // alloc: Cold
                     types_error::PgError::new(
                         types_error::ERROR,
                         format!(
+                            // alloc: Cold
                             "cannot accept a value of type {typname}",
                             typname = "pg_mcv_list"
                         ),
@@ -10989,7 +11015,7 @@ mod pg_mcv_list_out_m__ {
                     let out__: &'_ mut Vec<u8> = {
                         if !slot__.is_some() {
                             {
-                                let _ = slot__.replace(Vec::new());
+                                let _ = slot__.replace(Vec::new()); // alloc: Exec
                             };
                         }
                         &mut (*slot__.as_mut().unwrap())

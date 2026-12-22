@@ -151,15 +151,15 @@ mod tests {
         assert_eq!(of(|f| f == Form::IntOffset), sorted(pm));
         assert_eq!(
             of(|f| f == Form::IntScale),
-            sorted(vec![152, 141, 465, 170, 171, 1276, 1280, 839, 943])
+            sorted(vec![152, 141, 465, 170, 171, 1276, 1280, 839, 943]) // alloc: Cold
         ); // alloc: Cold
         assert_eq!(
             of(|f| matches!(f, Form::IntCast { .. })),
-            sorted(vec![313, 314, 480, 481, 714, 754])
+            sorted(vec![313, 314, 480, 481, 714, 754]) // alloc: Cold
         ); // alloc: Cold
         assert_eq!(
             of(|f| f == Form::IntCast { widening: true }),
-            sorted(vec![313, 481, 754])
+            sorted(vec![313, 481, 754]) // alloc: Cold
         ); // alloc: Cold
         assert_eq!(of(|f| f == Form::IntNegate), sorted(vec![212, 213, 462])); // alloc: Cold
         assert_eq!(of(|f| f == Form::DateOffset), sorted(vec![1141, 1142])); // alloc: Cold

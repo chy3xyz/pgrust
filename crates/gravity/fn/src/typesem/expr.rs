@@ -121,6 +121,7 @@ pub fn init_min_max(t: Oid) -> PgResult<()> {
     let name = format_type::format_type_be(t)?;
     Err(Box::new(
         types_error::PgError::error(format!(
+            // alloc: Cold
             "could not identify a comparison function for type {name}"
         ))
         .with_sqlstate(types_error::ERRCODE_UNDEFINED_FUNCTION),
