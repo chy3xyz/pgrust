@@ -567,6 +567,12 @@ as hosted release evidence.
   — offline fixture test covering deterministic assembly, `--verify-only`,
   and fail-closed rejection of tampered tarball/sidecar/BUILD_INFO/SBOM/
   MANIFEST, missing platform tarball, missing source SBOM, and usage errors.
+  W108 updated the fixtures for the new `BUILD_INFO.json` binaries/layout
+  contract (`postgres`, `initdb`, `psql`, `pg_controldata`). The aggregate
+  release subject list is unchanged (12 subjects: tarballs, `.sha256`
+  sidecars, `BUILD_INFO.json` per platform, source SBOM, `SHA256SUMS`,
+  `MANIFEST.txt`); `pg_controldata` ships inside each tarball rather than as
+  a separate release asset.
 
 ### 9.3 Local validation performed
 

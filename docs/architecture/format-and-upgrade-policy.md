@@ -151,8 +151,15 @@ suite checks the string/numeric agreement.
   its CRC and WAL segment size, prints the PG18 `pg_controldata` field output,
   and reports a present `PGDATA/PGRUST_FORMAT` marker read-only (an invalid
   marker warns; a missing marker is the legacy baseline and adds no output).
-  It does not write control or marker files and is not included in the
-  minimal release tarball (`bin/{postgres,initdb,psql}`).
+  It does not write control or marker files and is staged in the release
+  tarball as `bin/pg_controldata` (W108; `scripts/release/build_release.sh`,
+  `.github/workflows/release.yml`, `assemble_release_assets.sh`).
+  `scripts/ops/preflight_upgrade.sh` invokes it (or an explicitly supplied
+  `--pg-controldata`/`PG_CONTROLDATA` or a binary beside
+  `--pgrust-bin`/`--pg-bin`) and parses its CRC warning as FAIL; when no
+  binary is available it verifies the same CRC-32C over bytes 0..291 with a
+  built-in read-only probe and records an explicit WARN that the tool
+  cross-check was skipped.
 - **Data checksums are enabled by default in `initdb`.** pgrust `initdb`
   initializes `data_checksums: true` (`crates/bin/initdb/src/app.rs:139,256`),
   documents `-k, --data-checksums` as default and `--no-data-checksums` as the
@@ -297,16 +304,21 @@ auxiliary versions before relying on the freeze contract.
 
 ### 2.6 Upgrade tooling present and absent
 
-- Release tarballs document only `bin/postgres`, `bin/initdb`, `bin/psql`, and
-  `share/` (`README.md:56-59`). The repository Docker image retains official
+- Release tarballs ship `bin/postgres`, `bin/initdb`, `bin/psql`,
+  `bin/pg_controldata`, and `share/` (W108 packaging contract in
+  `docs/release/process.md`, `scripts/release/build_release.sh`, and
+  `RELEASE_CHECKLIST.md`; the root `README.md` tool list predates the
+  `pg_controldata` addition). The repository Docker image retains official
   PG18 client tools for operators (`README.md:148-156`), while the Docker Hub
   image description says only `psql` remains as a C component (verify the
   image; `docs/runbooks/backup-restore-pitr.md:70-81`).
 - There is **no pgrust `pg_upgrade`**, `pg_ctl`, `pg_checksums`,
-  `pg_controldata`, `pg_basebackup`, `pg_verifybackup`, `pg_rewind`,
-  `pg_dump`, or `pg_restore` in the release artifacts
-  (`README.md:56-59`; `docs/production/GOALS.md:40-45`;
-  `docs/runbooks/backup-restore-pitr.md:49-57`).
+  `pg_waldump`, `pg_basebackup`, `pg_verifybackup`, `pg_rewind`,
+  `pg_dump`, or `pg_restore` in the release artifacts. `pg_controldata` was
+  added to the release tarball (W108) and is integrated into
+  `preflight_upgrade.sh`; `docs/production/GOALS.md:40-45` and
+  `docs/runbooks/backup-restore-pitr.md:49-57` still list the pre-W108
+  tool set where they pin it by hand.
 - Binary-upgrade scaffolding exists in the server: postmaster/standalone `-b`
   sets `IsBinaryUpgrade` (`crates/backend/postmaster/postmaster/src/main_entry.rs:365`,
   `crates/backend/tcop/postgres/src/switches.rs:220-225`), a
@@ -482,7 +494,13 @@ The checklist below covers decisions the tool cannot make:
       `--json` report. Expected ranges: `PG_VERSION` 18,
       `pg_control_version = 1800`, `catalog_version_no = 202506291`,
       `data_checksum_version = 1` (WARN if 0), valid WAL segment size, UTF8
-      databases, target release compatibility 18.6. `datadir.pgrust_format`
+      databases, target release compatibility 18.6. `datadir.control_crc`
+      must be PASS (CRC32C verified via `pg_controldata` when supplied/found or
+      the built-in read-only probe; a CRC mismatch is FAIL).
+      `datadir.controldata_tool` is PASS with the tool, WARN if only the
+      built-in probe ran (review or supply `--pg-controldata`/`PG_CONTROLDATA`),
+      FAIL for an explicit missing/incompatible tool or tool warnings.
+      `datadir.pgrust_format`
       must be PASS (`PGRUST_FORMAT` present and matching the current tuple) or
       an explicitly reviewed WARN for the legacy/native/pre-marker absent-marker
       baseline; malformed, newer, older, or mismatched markers are FAIL.
@@ -593,17 +611,27 @@ General rules:
    extension `default_version`s (full vs minimal build feature gates), update
    paths, and downgrade stance; validate `pg_dump` restore when source and
    target default versions differ.
-10. **Offline verification tools (pg_controldata delivered; checksums/waldump remaining):**
-    pgrust provides the read-only `pg_controldata` workspace binary
-    (`crates/bin/pg_controldata`; package `pg_controldata_cli`, not in the
-    minimal release tarball), which validates control-file CRC and WAL
-    segment size, prints PG18 `pg_controldata` fields, and reports a present
-    `PGDATA/PGRUST_FORMAT` marker without modifying the data directory.
-    `pg_checksums` and `pg_waldump` are still not shipped, and
-    `scripts/ops/preflight_upgrade.sh` still parses `pg_control` read-only
-    without verifying its CRC (use `pg_controldata` or server startup for
-    offline CRC validation). Remaining: decide whether to ship
-    `pg_checksums`/`pg_waldump` or add CRC validation to preflight.
+10. **Offline verification tools (pg_controldata packaged + preflight CRC delivered; checksums/waldump remaining):**
+    pgrust provides the read-only `pg_controldata` CLI
+    (`crates/bin/pg_controldata`; package `pg_controldata_cli`), which
+    validates control-file CRC and WAL segment size, prints PG18
+    `pg_controldata` fields, and reports a present `PGDATA/PGRUST_FORMAT`
+    marker without modifying the data directory. W108 stages it as
+    `bin/pg_controldata` in release tarballs (build script, release workflow
+    build/verify/smoke steps, `assemble_release_assets.sh` manifest/validation,
+    checklist/process docs) and
+    `scripts/ops/preflight_upgrade.sh` now verifies the control-file CRC
+    read-only: it invokes `pg_controldata` when supplied
+    (`--pg-controldata`/`PG_CONTROLDATA`) or found beside
+    `--pgrust-bin`/`--current-pgrust-bin`/`--pg-bin`, treats its CRC warning
+    (exit code 0 in PG) as FAIL, and otherwise runs a built-in bash/od CRC-32C
+    probe (recording a WARN that the tool cross-check was skipped). This was
+    validated locally with synthetic fixtures, offline script tests, and a
+    fixture packaging run; a hosted release-tag run and a live preflight run
+    against a real pgrust data directory with the packaged binary have not
+    been executed here. `pg_checksums` and `pg_waldump` remain unshipped, and
+    offline data-page checksum/WAL-record verification is still unavailable.
+    Remaining: decide whether to ship `pg_checksums`/`pg_waldump`.
 11. **Cluster-wide logical upgrade:** per-database `pg_dump`/`pg_restore` does
     not restore roles/globals, tablespaces, database-level owners/ACLs/settings,
     replication slots/subscriptions, or cross-database snapshot consistency.
