@@ -3,7 +3,9 @@
 //! storm, and a fresh thread's faults on a warm allocator. MEASURED lines only, never judged.
 //! SMALL_BENCH_ARMS=pool,mi (default both, in that order) and SMALL_BENCH_CELLS=single,churn,storm,fresh pick the work;
 //! run one arm per process for the fresh cell. PAGEPOOL_BIG_TESTS=1 runs the full counts.
-#![cfg(all(feature = "global", not(target_family = "wasm")))]
+//! Not built under cfg(pagepool_tsan) (scripts/pagepool-tsan.sh): the mimalloc dev-dependency's override would take
+//! malloc from TSan.
+#![cfg(all(feature = "global", not(target_family = "wasm"), not(pagepool_tsan)))]
 
 use crate::common::*;
 use core::hint::black_box;
