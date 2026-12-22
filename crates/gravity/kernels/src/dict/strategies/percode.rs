@@ -108,8 +108,8 @@ const SAMPLE: usize = 3;
 
 /// The sample's words of a front whose records are `rec` bytes.
 #[inline(always)]
-unsafe fn sample(front: *mut u8, rec: usize) -> *mut u64 {
-    front.add(PC_RECORDS + PC_RECS * (rec + 8)) as *mut u64
+fn sample(front: *mut u8, rec: usize) -> *mut u64 {
+    front.wrapping_add(PC_RECORDS + PC_RECS * (rec + 8)) as *mut u64
 }
 
 crate::contract::host! {

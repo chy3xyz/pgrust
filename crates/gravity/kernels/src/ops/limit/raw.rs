@@ -8,7 +8,7 @@ use crate::contract::sqlstate;
 crate::contract::host! {
     /// `step.limit`'s negative bound (nodeLimit.c `recompute_limits`, OFFSET checked first): PG's error stashed, the raise
     /// block's `HOST` bit returned. `which` 0 = OFFSET, 1 = LIMIT.
-    pub unsafe fn limit_negative(which: u64) -> u64 {
+    pub fn limit_negative(which: u64) -> u64 {
         let (msg, code) = match which {
             0 => ("OFFSET must not be negative", sqlstate(*b"2201X")),
             _ => ("LIMIT must not be negative", sqlstate(*b"2201W")),

@@ -367,7 +367,7 @@ impl Host for SortHeapStep {
                 .reverse()
         };
         let pg = PgHeap { rc: &rc };
-        let heap = match take_heap(run, len, true) {
+        let heap = match take_heap(&*run, len, true) {
             Some(mut h) => {
                 pg.offer(&mut h, n, len as u32 - 1);
                 Some(h)
@@ -380,7 +380,7 @@ impl Host for SortHeapStep {
         };
         match heap {
             Some(h) if !CMP_ERR.with(|c| c.get()) => {
-                keep_heap(run, len, h);
+                keep_heap(&mut *run, len, h);
                 0
             }
             _ => {
@@ -400,25 +400,25 @@ impl Host for SortHeapStep {
 /// by an earlier run (one freed unsealed: its statement raised elsewhere) is dropped here too.
 /// # Safety
 /// `run` is a live sort run.
-unsafe fn take_heap(run: *mut SortRun, len: usize, grew: bool) -> Option<Vec<u32>> {
-    let key = run as usize;
+fn take_heap(run: &SortRun, len: usize, grew: bool) -> Option<Vec<u32>> {
+    let key = run as *const SortRun as usize;
     let h = HEAPS.with(|h| {
         let mut h = h.borrow_mut();
         h.iter().position(|e| e.0 == key).map(|i| h.swap_remove(i))
     })?;
     let at = h.1 as usize + grew as usize;
-    ((*run).pad[2] & RUN_HEAP != 0 && at == len).then_some(h.2)
+    (run.pad[2] & RUN_HEAP != 0 && at == len).then_some(h.2)
 }
 
 /// The run's heap kept for its next step (the session teardown empties `HEAPS`: `sweep_heaps`).
 /// # Safety
 /// `run` is a live sort run of `len` rows.
-unsafe fn keep_heap(run: *mut SortRun, len: usize, heap: Vec<u32>) {
-    (*run).pad[2] |= RUN_HEAP;
+fn keep_heap(run: &mut SortRun, len: usize, heap: Vec<u32>) {
+    run.pad[2] |= RUN_HEAP;
     if !HEAPS_SWEPT.with(|s| s.replace(true)) {
         gravity_fn::at_session_end(sweep_heaps);
     }
-    HEAPS.with(|h| h.borrow_mut().push((run as usize, len as u32, heap))); // alloc: Exec
+    HEAPS.with(|h| h.borrow_mut().push((run as *const SortRun as usize, len as u32, heap))); // alloc: Exec
 }
 
 /// The session teardown's sweep: every heap a run left (its statement raised before the seal took it) dropped.
@@ -448,7 +448,7 @@ pub(crate) unsafe fn heap_cut(
     (*run).pad[2] &= !(RUN_CUT | RUN_ORDERED);
     let n = n.min(u32::MAX as u64 / 4) as usize;
     let rc = |a: u32, b: u32| cmp(base.add(a as usize * rb), base.add(b as usize * rb)).reverse();
-    let h = match take_heap(run, len, false) {
+    let h = match take_heap(&*run, len, false) {
         Some(h) => h,
         None if n > 0 && len > n => PgHeap { rc: &rc }.make(len, n),
         None => return len as i64,
@@ -468,7 +468,7 @@ pub(crate) unsafe fn heap_cut(
     ) {
         return e;
     }
-    keep_heap(run, keep, (0..keep as u32).collect()); // alloc: Exec
+    keep_heap(&mut *run, keep, (0..keep as u32).collect()); // alloc: Exec
     keep as i64
 }
 
@@ -489,7 +489,7 @@ pub(crate) unsafe fn heap_order(
         (*run).row_bytes as usize,
         (*run).row(0) as *const u8,
     );
-    let h = take_heap(run, len, false)?;
+    let h = take_heap(&*run, len, false)?;
     (*run).pad[2] &= !RUN_HEAP;
     let rc = |a: u32, b: u32| cmp(base.add(a as usize * rb), base.add(b as usize * rb)).reverse();
     let top = PgHeap { rc: &rc }.sort(h);

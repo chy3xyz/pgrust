@@ -282,10 +282,10 @@ impl Fold {
 }
 
 #[inline(always)]
-unsafe fn words(o: &Op, dst: *mut u8, src: *const u8) -> (*mut u64, *const u64) {
+fn words(o: &Op, dst: *mut u8, src: *const u8) -> (*mut u64, *const u64) {
     (
-        dst.add(o.off as usize) as *mut u64,
-        src.add(o.off as usize) as *const u64,
+        dst.wrapping_add(o.off as usize) as *mut u64,
+        src.wrapping_add(o.off as usize) as *const u64,
     )
 }
 
@@ -347,17 +347,21 @@ unsafe fn route<const NW: usize>(h: KeyHash, src: *const u8, pw: usize) -> KeyHa
 }
 
 #[inline(always)]
-unsafe fn same<const NW: usize>(a: *const u8, b: *const u8) -> bool {
+fn same<const NW: usize>(a: &[u8], b: &[u8]) -> bool {
     same_from::<NW>(a, b, 0)
 }
 
 /// Words `from..NW` equal.
 #[inline(always)]
-unsafe fn same_from<const NW: usize>(a: *const u8, b: *const u8, from: usize) -> bool {
-    let (a, b) = (a as *const u64, b as *const u64);
+fn same_from<const NW: usize>(a: &[u8], b: &[u8], from: usize) -> bool {
+    let word = |s: &[u8], k: usize| {
+        let mut w = [0u8; 8];
+        w.copy_from_slice(&s[8 * k..8 * k + 8]);
+        u64::from_ne_bytes(w)
+    };
     let mut k = from;
     while k < NW {
-        if *a.add(k) != *b.add(k) {
+        if word(a, k) != word(b, k) {
             return false;
         }
         k += 1;
@@ -457,7 +461,11 @@ unsafe fn run_ident<const NW: usize, H: IdentHook>(
                 }
                 break;
             }
-            if w0 == id && same_from::<NW>(d as *const u8, src, 1) {
+            if w0 == id && same_from::<NW>(
+                core::slice::from_raw_parts(d as *const u8, NW * 8),
+                core::slice::from_raw_parts(src, NW * 8),
+                1,
+            ) {
                 if i >= quiet {
                     hook.note(ri, src, false, f);
                 }
@@ -548,7 +556,10 @@ unsafe fn run<const NW: usize>(
                 copy_rec(d, src, rec);
                 break;
             }
-            if same::<NW>(d, src) {
+            if same::<NW>(
+                core::slice::from_raw_parts(d, NW * 8),
+                core::slice::from_raw_parts(src, NW * 8),
+            ) {
                 if !f.fold(d, src) {
                     (*t).len = len;
                     return FOLD_OVERFLOW;
@@ -652,7 +663,7 @@ unsafe fn run_plain<const NW: usize, const FULL: bool>(
         if split.depth != 0 && !split.keeps(if FULL { h } else { route::<NW>(h, src, pw) }) {
             continue;
         }
-        if blank::<NW>(src) {
+        if blank::<NW>(core::slice::from_raw_parts(src, NW * 8)) {
             len += (*zero == 0) as u32;
             *zero = 1;
             folded += 1;
@@ -661,7 +672,7 @@ unsafe fn run_plain<const NW: usize, const FULL: bool>(
         let mut j = h.home(cb, at);
         loop {
             let d = base.add(j * 8 * NW);
-            if blank::<NW>(d) {
+            if blank::<NW>(core::slice::from_raw_parts(d, NW * 8)) {
                 if len >= full_at {
                     (*t).len = len;
                     return -1 - folded;
@@ -670,7 +681,10 @@ unsafe fn run_plain<const NW: usize, const FULL: bool>(
                 core::ptr::copy_nonoverlapping(src, d, 8 * NW);
                 break;
             }
-            if same::<NW>(d, src) {
+            if same::<NW>(
+                core::slice::from_raw_parts(d, NW * 8),
+                core::slice::from_raw_parts(src, NW * 8),
+            ) {
                 break;
             }
             j = (j + 1) & mask;
@@ -737,7 +751,7 @@ unsafe fn run_plain_iov<const NW: usize, const FULL: bool>(
             if split.depth != 0 && !split.keeps(if FULL { h } else { route::<NW>(h, src, pw) }) {
                 continue;
             }
-            if blank::<NW>(src) {
+            if blank::<NW>(core::slice::from_raw_parts(src, NW * 8)) {
                 len += (*zero == 0) as u32;
                 *zero = 1;
                 folded += 1;
@@ -746,7 +760,7 @@ unsafe fn run_plain_iov<const NW: usize, const FULL: bool>(
             let mut j = h.home(cb, at);
             loop {
                 let d = base.add(j * 8 * NW);
-                if blank::<NW>(d) {
+                if blank::<NW>(core::slice::from_raw_parts(d, NW * 8)) {
                     if len >= full_at {
                         (*t).len = len;
                         return -1 - folded;
@@ -755,7 +769,10 @@ unsafe fn run_plain_iov<const NW: usize, const FULL: bool>(
                     core::ptr::copy_nonoverlapping(src, d, 8 * NW);
                     break;
                 }
-                if same::<NW>(d, src) {
+                if same::<NW>(
+                core::slice::from_raw_parts(d, NW * 8),
+                core::slice::from_raw_parts(src, NW * 8),
+            ) {
                     break;
                 }
                 j = (j + 1) & mask;
@@ -768,13 +785,12 @@ unsafe fn run_plain_iov<const NW: usize, const FULL: bool>(
 }
 
 #[inline(always)]
-unsafe fn blank<const NW: usize>(p: *const u8) -> bool {
-    let p = p as *const u64;
-    let mut w = 0;
-    let mut k = 0;
-    while k < NW {
-        w |= *p.add(k);
-        k += 1;
+fn blank<const NW: usize>(p: &[u8]) -> bool {
+    let mut w = 0u64;
+    for k in 0..NW {
+        let mut b = [0u8; 8];
+        b.copy_from_slice(&p[8 * k..8 * k + 8]);
+        w |= u64::from_ne_bytes(b);
     }
     w == 0
 }

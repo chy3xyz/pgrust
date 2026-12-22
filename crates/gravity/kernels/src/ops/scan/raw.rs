@@ -19,7 +19,7 @@ crate::contract::host! {
     /// # Safety
     /// `ctx` is unused (the entry reads session state only); any word is accepted.
     #[guard(i64::MIN as u64)]
-    pub unsafe fn tz_fixed_offset(_ctx: u64) -> u64 {
+    pub fn tz_fixed_offset(_ctx: u64) -> u64 {
         gravity_fn::session_fixed_offset().unwrap_or(i64::MIN) as u64
     }
 
@@ -30,7 +30,7 @@ crate::contract::host! {
     /// # Safety
     /// `ctx` is unused (the entry reads session state only); any word is accepted.
     #[guard(i64::MIN as u64)]
-    pub unsafe fn tz_offset_at(_ctx: u64, ts: u64) -> u64 {
+    pub fn tz_offset_at(_ctx: u64, ts: u64) -> u64 {
         gravity_fn::session_offset_at(ts as i64).unwrap_or(i64::MIN) as u64
     }
 
@@ -80,7 +80,7 @@ crate::contract::host! {
     /// # Safety
     /// Reads session state only; any words are accepted.
     #[guard(CROSS_NONE)]
-    pub unsafe fn zone_cross_bound(kind: u64, op: u64, v: u64) -> u64 {
+    pub fn zone_cross_bound(kind: u64, op: u64, v: u64) -> u64 {
         cross_bound(kind as u8, op as u8, v)
     }
 }

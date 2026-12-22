@@ -72,12 +72,16 @@ pub(in crate::ops::sort::topn) unsafe fn owner_open(
 
 /// A key seen once's place in the top's tie order (smaller = kept first): twopass.rs `Single::of` over `key_of`'s words.
 /// Under an extreme top, the key's extreme's place on the top's order (lowerv4 raw.rs `ext_rank` of its witness).
-unsafe fn rank(sp: &TopExportSpec, r: *const u8) -> (u8, i64) {
+fn rank(sp: &TopExportSpec, r: &[u8]) -> (u8, i64) {
     if sp.ext {
         return ext_ranks(sp, r).0;
     }
-    let w = r as *const u64;
-    let (w0, w1) = (*w, if sp.img_words >= 2 { *w.add(1) } else { 0 });
+    let word = |i: usize| {
+        let mut b = [0u8; 8];
+        b.copy_from_slice(&r[8 * i..8 * i + 8]);
+        u64::from_ne_bytes(b)
+    };
+    let (w0, w1) = (word(0), if sp.img_words >= 2 { word(1) } else { 0 });
     match sp.nullable && w1 != 0 {
         true => (if sp.nulls_first { 0 } else { 2 }, 0),
         false => (1, if sp.desc { !(w0 as i64) } else { w0 as i64 }),
@@ -86,8 +90,13 @@ unsafe fn rank(sp: &TopExportSpec, r: *const u8) -> (u8, i64) {
 
 /// An extreme top's key `r`: its witness's place (the extreme, or NULL when no row has a value) and its best possible
 /// group's (NULL under NULLS FIRST when a row's value is NULL), as lowerv4 raw.rs `ext_admitted` reads them.
-unsafe fn ext_ranks(sp: &TopExportSpec, r: *const u8) -> ((u8, i64), (u8, i64)) {
-    let word = |j: usize| *(r.add(sp.layout.slot_off(j) as usize) as *const i64);
+fn ext_ranks(sp: &TopExportSpec, r: &[u8]) -> ((u8, i64), (u8, i64)) {
+    let word = |j: usize| {
+        let off = sp.layout.slot_off(j) as usize;
+        let mut b = [0u8; 8];
+        b.copy_from_slice(&r[off..off + 8]);
+        i64::from_ne_bytes(b)
+    };
     let cs = sp.count_slot as usize;
     let (c, e) = (word(cs), word(cs + 1));
     let nn = if sp.ext_nn { word(cs + 2) } else { c };
@@ -117,12 +126,18 @@ struct Singles<'a> {
 }
 
 impl Singles<'_> {
-    unsafe fn at(&self, i: usize) -> *mut u8 {
-        self.base.add(i * self.rec)
+    fn at(&self, i: usize) -> *mut u8 {
+        self.base.wrapping_add(i * self.rec)
     }
 
     unsafe fn worse(&self, a: usize, b: usize) -> bool {
-        rank(self.sp, self.at(a)) > rank(self.sp, self.at(b))
+        rank(
+            self.sp,
+            core::slice::from_raw_parts(self.at(a), self.rec),
+        ) > rank(
+            self.sp,
+            core::slice::from_raw_parts(self.at(b), self.rec),
+        )
     }
 
     unsafe fn swap(&self, a: usize, b: usize) {
@@ -141,7 +156,13 @@ impl Singles<'_> {
             }
             return;
         }
-        if n == 0 || rank(self.sp, r) >= rank(self.sp, self.at(0)) {
+        if n == 0
+            || rank(self.sp, core::slice::from_raw_parts(r, self.rec))
+                >= rank(
+                    self.sp,
+                    core::slice::from_raw_parts(self.at(0), self.rec),
+                )
+        {
             return;
         }
         core::ptr::copy_nonoverlapping(r, self.at(0), self.rec);
@@ -165,20 +186,23 @@ impl Singles<'_> {
 }
 
 /// The kept run's next record: `r` copied with its count word's `MOVING` mark cleared (`admitted` reads the word raw).
-unsafe fn keep(sp: &TopExportSpec, h: &mut OwnerTop, owner: *mut u8, r: *const u8) -> bool {
+fn keep(sp: &TopExportSpec, h: &mut OwnerTop, owner: &mut [u8], r: &[u8]) -> bool {
     let rec = sp.layout.size() as usize;
     let off = runs_off(sp) + h.total as usize;
     if off + rec > h.table_off as usize {
         return false;
     }
-    let d = owner.add(off);
-    core::ptr::copy_nonoverlapping(r, d, rec);
-    let c = d.add(sp.layout.slot_off(sp.count_slot as usize) as usize) as *mut u64;
-    *c &= !MOVING;
+    owner[off..off + rec].copy_from_slice(&r[..rec]);
+    let c_off = off + sp.layout.slot_off(sp.count_slot as usize) as usize;
+    let mut b = [0u8; 8];
+    b.copy_from_slice(&owner[c_off..c_off + 8]);
+    let c = u64::from_ne_bytes(b) & !MOVING;
+    owner[c_off..c_off + 8].copy_from_slice(&c.to_ne_bytes());
     h.total += rec as u64;
     h.len += 1;
-    let dir = owner.add(OWNERTOP_HDR) as *mut u32;
-    (*dir, *dir.add(1), h.worst) = (runs_off(sp) as u32, h.len, 1);
+    owner[OWNERTOP_HDR..OWNERTOP_HDR + 4].copy_from_slice(&(runs_off(sp) as u32).to_ne_bytes());
+    owner[OWNERTOP_HDR + 4..OWNERTOP_HDR + 8].copy_from_slice(&h.len.to_ne_bytes());
+    h.worst = 1;
     true
 }
 
@@ -217,8 +241,18 @@ pub(in crate::ops::sort::topn) unsafe fn owner_reduce(
             h.groups += 1;
             singles.offer(r.as_ptr());
             let full = sp.n > 0 && singles.len == sp.n as usize;
-            if (!full || ext_ranks(&sp, r.as_ptr()).1 <= rank(&sp, singles.at(0)))
-                && !keep(&sp, h, owner, r.as_ptr())
+            if (!full
+                || ext_ranks(&sp, r.bytes()).1
+                    <= rank(
+                        &sp,
+                        core::slice::from_raw_parts(singles.at(0), singles.rec),
+                    ))
+                && !keep(
+                    &sp,
+                    h,
+                    core::slice::from_raw_parts_mut(owner, h.table_off as usize),
+                    r.bytes(),
+                )
             {
                 return unsupported(UNSUPPORTED_SCRATCH);
             }
@@ -236,7 +270,12 @@ pub(in crate::ops::sort::topn) unsafe fn owner_reduce(
             h.groups += 1;
             match r.count(cs) {
                 c if c >= 2 => {
-                    if !keep(&sp, h, owner, r.as_ptr()) {
+                    if !keep(
+                        &sp,
+                        h,
+                        core::slice::from_raw_parts_mut(owner, h.table_off as usize),
+                        r.bytes(),
+                    ) {
                         return unsupported(UNSUPPORTED_SCRATCH);
                     }
                 }
@@ -260,7 +299,12 @@ pub(in crate::ops::sort::topn) unsafe fn owner_reduce(
             h.groups += 1;
             if c >= 2 {
                 for k in i..j {
-                    if !keep(&sp, h, owner, t.record(k).as_ptr()) {
+                    if !keep(
+                        &sp,
+                        h,
+                        core::slice::from_raw_parts_mut(owner, h.table_off as usize),
+                        t.record(k).bytes(),
+                    ) {
                         return unsupported(UNSUPPORTED_SCRATCH);
                     }
                 }

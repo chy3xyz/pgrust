@@ -887,7 +887,7 @@ crate::contract::host! {
         (*st).app = 0;
         (*st).shared = shared;
         (*st).floor = floor_keys as u64;
-        (*st).bound = tighter(st, empty_bound(st));
+        (*st).bound = tighter(st, empty_bound(&*st));
         0
     }
 }
@@ -911,7 +911,7 @@ unsafe fn shared_bound(st: *mut Pass1State) -> Option<i64> {
 /// `own` (the claim's bound) or the shared floor's, whichever ranks first: the claim offers fewer keys under it.
 unsafe fn tighter(st: *mut Pass1State, own: i64) -> i64 {
     match shared_bound(st) {
-        Some(b) if worse(st, own, b) => b,
+        Some(b) if worse(&*st, own, b) => b,
         _ => own,
     }
 }
@@ -929,7 +929,7 @@ unsafe fn shared_merge(st: *mut Pass1State) -> usize {
     }
     let f = floor_of(st);
     // the claim's best key does not rank before the shared bound: none of its keys enters, no lock taken
-    if shared_bound(st).is_some_and(|b| !worse(st, b, f[0])) {
+    if shared_bound(st).is_some_and(|b| !worse(&*st, b, f[0])) {
         return 0;
     }
     let lock = shared_word(st, PASS1_SHARED_LOCK);
@@ -943,7 +943,7 @@ unsafe fn shared_merge(st: *mut Pass1State) -> usize {
     let (mut i, mut j, mut o, mut kept) = (0, 0, 0, 0);
     while o < n && (i < slen || j < len) {
         // the claim's key next when the shared one ranks after it (or the shared ones ran out); an equal key once, as shared
-        if j < len && (i >= slen || worse(st, key(i), f[j])) {
+        if j < len && (i >= slen || worse(&*st, key(i), f[j])) {
             let k = f[j];
             f[kept] = k; // kept <= j: the keys not yet read stay where they are
             out(o, k);
@@ -980,8 +980,8 @@ unsafe fn floor_of<'a>(st: *mut Pass1State) -> &'a mut [i64] {
 
 /// The bound while the floor is not full: every key is at or under it (the IR offers `k <= bound`, `k >= bound` descending,
 /// compared as the key's words order: signed, or unsigned).
-unsafe fn empty_bound(st: *mut Pass1State) -> i64 {
-    match ((*st).desc != 0, (*st).unsigned != 0) {
+fn empty_bound(st: &Pass1State) -> i64 {
+    match (st.desc != 0, st.unsigned != 0) {
         (false, false) => i64::MAX,
         (true, false) => i64::MIN,
         (false, true) => u64::MAX as i64,
@@ -990,18 +990,18 @@ unsafe fn empty_bound(st: *mut Pass1State) -> i64 {
 }
 
 /// `a` ranks after `b` in the top's tie order on the key (its words compared as its type orders them).
-unsafe fn worse(st: *mut Pass1State, a: i64, b: i64) -> bool {
-    let after = if (*st).unsigned != 0 {
+fn worse(st: &Pass1State, a: i64, b: i64) -> bool {
+    let after = if st.unsigned != 0 {
         (a as u64) > (b as u64)
     } else {
         a > b
     };
-    let before = if (*st).unsigned != 0 {
+    let before = if st.unsigned != 0 {
         (a as u64) < (b as u64)
     } else {
         a < b
     };
-    if (*st).desc != 0 {
+    if st.desc != 0 {
         before
     } else {
         after
@@ -1021,7 +1021,7 @@ crate::contract::host! {
         // SAFETY: `floor` is the claim's `floor_n` words (`pass1_open` drew them from the arena)
         let floor = core::slice::from_raw_parts_mut((*st).floor as *mut i64, n);
         // the keys that rank before `k` (the floor is in the tie order, its keys distinct)
-        let at = floor[..len].partition_point(|&e| worse(st, k, e));
+        let at = floor[..len].partition_point(|&e| worse(&*st, k, e));
         if (at >= len || floor[at] != k) && at < n {
             let end = if len < n { len } else { n - 1 };
             floor.copy_within(at..end, at + 1);
@@ -1032,7 +1032,7 @@ crate::contract::host! {
             (*st).floor_worst = (*st).floor_len - 1;
         }
         // D3157: or the shared floor's bound, when it ranks first (`tighter`)
-        (*st).bound = tighter(st, if (*st).floor_len < (*st).floor_n { empty_bound(st) } else { floor[n - 1] });
+        (*st).bound = tighter(st, if (*st).floor_len < (*st).floor_n { empty_bound(&*st) } else { floor[n - 1] });
         0
     }
 }
@@ -1069,7 +1069,7 @@ crate::contract::host! {
         ap.finish();
         (*st).floor_len = 0;
         (*st).floor_worst = 0;
-        (*st).bound = empty_bound(st);
+        (*st).bound = empty_bound(&*st);
         while !T1::drain(t) {
             if let Err(e) = agg_flush(ctx, agg) {
                 return e;
@@ -1125,7 +1125,7 @@ mod pass1_floor_order_tests {
             (*st).desc = (order & PASS1_DESC != 0) as u64;
             (*st).unsigned = (order & PASS1_UNSIGNED != 0) as u64;
             (*st).floor_n = n as u64;
-            (*st).bound = empty_bound(st);
+            (*st).bound = empty_bound(&*st);
             for &k in keys {
                 let b = (*st).bound;
                 let under = match ((*st).desc != 0, (*st).unsigned != 0) {
@@ -1224,7 +1224,7 @@ mod d3157_shared_floor_tests {
             (*st).unsigned = (order & PASS1_UNSIGNED != 0) as u64;
             (*st).floor_n = n as u64;
             (*st).shared = shared;
-            (*st).bound = tighter(st, empty_bound(st));
+            (*st).bound = tighter(st, empty_bound(&*st));
             for &k in rows {
                 *sighted.entry(k).or_default() += 1;
                 let b = (*st).bound;

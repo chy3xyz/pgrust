@@ -83,7 +83,7 @@ crate::contract::host! {
     /// A subquery end's error raised in IR (its `l_raise` with `raise::bit(HOST)` after this call): PostgreSQL's error for `code`
     /// (`RAISE_*`) stashed; always a status below zero. Cold path only.
     #[guard(ERROR)]
-    pub unsafe fn m8_raise(_ctx: u64, code: u64) -> i64 {
+    pub fn m8_raise(_ctx: u64, code: u64) -> i64 {
         raise(code)
     }
 

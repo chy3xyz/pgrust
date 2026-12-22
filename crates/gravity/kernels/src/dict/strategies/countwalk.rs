@@ -221,7 +221,12 @@ pub(crate) unsafe fn settle(
         let f = if idx.is_null() {
             0
         } else {
-            len_of(idx, form, code) as i64
+            let bytes = if form == BIND_FORM_WORDS {
+                8 * (code as usize + 1)
+            } else {
+                12 * (code as usize + 1)
+            };
+            len_of(core::slice::from_raw_parts(idx, bytes), form, code) as i64
         };
         run = match run {
             Some((k, r, nf, lo, _)) if k == img => Some((k, r + rows, nf + rows * f, lo, code)),
@@ -273,11 +278,16 @@ pub(crate) fn image(layout: &RecordLayout, k: [u64; 2], part: u64) -> AlignedIma
 
 /// Code `c`'s length from a bind's length table `idx` of form `form` (m1_percode_const.rs `fold`'s reading).
 #[inline(always)]
-unsafe fn len_of(idx: *const u8, form: u64, c: u32) -> u64 {
+fn len_of(idx: &[u8], form: u64, c: u32) -> u64 {
+    let word = |off: usize| {
+        let mut b = [0u8; 8];
+        b.copy_from_slice(&idx[off..off + 8]);
+        u64::from_ne_bytes(b)
+    };
     match form {
-        BIND_FORM_WORDS => (idx.add(8 * c as usize) as *const u64).read_unaligned(),
+        BIND_FORM_WORDS => word(8 * c as usize),
         _ => {
-            let v = (idx.add(12 * c as usize) as *const u64).read_unaligned();
+            let v = word(12 * c as usize);
             let (lo, hi) = (v & 0xffff_ffff, v >> 32);
             match form {
                 BIND_FORM_IDX_BYTES => lo,

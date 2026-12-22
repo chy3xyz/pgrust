@@ -65,34 +65,31 @@ impl Fills {
     pub const DEPTHS: usize = gravity_abi::hash::Depth::LEVELS;
     pub const WORDS: usize = 1 + Self::DEPTHS;
 
-    /// The run's leading records noted already: the coarser depths' fills (this depth's on a re-read) past the position. # Safety — `WORDS` words.
+    /// The run's leading records noted already: the coarser depths' fills (this depth's on a re-read) past the position.
     #[inline(always)]
-    #[allow(clippy::missing_safety_doc)]
-    pub unsafe fn quiet(w: *const u64, split: SubSplit) -> usize {
+    pub fn quiet(w: &[u64], split: SubSplit) -> usize {
         let mut thr = 0u64;
         // `depth + reread` is at most `DEPTHS` (a same-depth re-read at the deepest depth); the clamp never binds
         for d in 0..(split.depth as usize + split.reread as usize).min(Self::DEPTHS) {
-            thr = thr.max(*w.add(1 + d));
+            thr = thr.max(w[1 + d]);
         }
-        thr.saturating_sub(*w) as usize
+        thr.saturating_sub(w[0]) as usize
     }
 
-    /// After a run of `nrecs`: `v` the fold's return, `fill` the delivered index it filled at (`v < 0`; recorded, the stream rewound). # Safety — `WORDS` words.
+    /// After a run of `nrecs`: `v` the fold's return, `fill` the delivered index it filled at (`v < 0`; recorded, the stream rewound).
     #[inline(always)]
-    #[allow(clippy::missing_safety_doc)]
-    pub unsafe fn advance(w: *mut u64, split: SubSplit, nrecs: usize, v: i64, fill: u64) {
+    pub fn advance(w: &mut [u64], split: SubSplit, nrecs: usize, v: i64, fill: u64) {
         if v < 0 {
             // `depth < DEPTHS` (`merge.rs` splits while `Depth::new` holds); the clamp never binds
-            *w.add(1 + (split.depth as usize).min(Self::DEPTHS - 1)) = *w + fill;
-            *w = 0;
+            w[1 + (split.depth as usize).min(Self::DEPTHS - 1)] = w[0] + fill;
+            w[0] = 0;
         } else {
-            *w += nrecs as u64;
+            w[0] += nrecs as u64;
         }
     }
 
-    /// The table's end (its reduce): the next table's stream starts at 0. # Safety — `w` the `WORDS` words.
-    #[allow(clippy::missing_safety_doc)]
-    pub unsafe fn reset(w: *mut u64) {
+    /// The table's end (its reduce): the next table's stream starts at 0.
+    pub fn reset(w: &mut u64) {
         *w = 0;
     }
 }
@@ -189,29 +186,35 @@ impl Dense {
     }
 
     #[inline(always)]
-    unsafe fn hdr(&self) -> *mut u32 {
+    fn hdr(&self) -> *mut u32 {
         self.base as *mut u32
     }
 
     #[inline(always)]
-    unsafe fn fills(&self) -> *mut u64 {
-        self.base.add(8) as *mut u64
+    fn fills(&self) -> *mut u64 {
+        self.base.wrapping_add(8) as *mut u64
     }
 
     /// Before a run under `split`: the leading records noted already are quiet, a fill lands in `fill` (writable through the run).
     pub(crate) unsafe fn stream(&mut self, split: SubSplit, fill: *mut u64) {
-        self.quiet = Fills::quiet(self.fills(), split);
+        self.quiet = Fills::quiet(core::slice::from_raw_parts(self.fills(), Fills::WORDS), split);
         self.fill = fill;
     }
 
     /// After the run (`Fills::advance`).
     pub(crate) unsafe fn advance(&self, split: SubSplit, nrecs: usize, v: i64, fill: u64) {
-        Fills::advance(self.fills(), split, nrecs, v, fill)
+        Fills::advance(
+            core::slice::from_raw_parts_mut(self.fills(), Fills::WORDS),
+            split,
+            nrecs,
+            v,
+            fill,
+        )
     }
 
     /// The table's end (`Fills::reset`).
     pub(crate) unsafe fn end_stream(&self) {
-        Fills::reset(self.fills())
+        Fills::reset(&mut *self.fills())
     }
 
     #[inline(always)]
@@ -227,9 +230,9 @@ impl Dense {
     }
 
     #[inline(always)]
-    unsafe fn rec(&self, j: u32) -> *mut u8 {
+    fn rec(&self, j: u32) -> *mut u8 {
         self.base
-            .add(idx_bytes(self.span) + j as usize * self.acc.size() as usize)
+            .wrapping_add(idx_bytes(self.span) + j as usize * self.acc.size() as usize)
     }
 
     pub(crate) unsafe fn len(&self) -> u32 {
@@ -335,7 +338,7 @@ impl Area {
     /// index words (the group's 1-based accumulator), `recs` room for `span` accumulators of `acc` bytes,
     /// `fill` a writable word.
     #[allow(clippy::missing_safety_doc, clippy::too_many_arguments)]
-    pub unsafe fn over(
+    pub fn over(
         groups: *mut u32,
         bad: *mut u32,
         slots: *mut u32,
@@ -656,31 +659,29 @@ mod tests {
             sub: 0,
         };
         // depth 0: two runs, the third fills at its 7th record → fill[0] = 27, the stream rewound
-        unsafe {
-            assert_eq!(Fills::quiet(w.as_ptr(), at(0, 0)), 0);
-            Fills::advance(w.as_mut_ptr(), at(0, 0), 10, 10, 0);
-            Fills::advance(w.as_mut_ptr(), at(0, 0), 10, 10, 0);
-            assert_eq!(Fills::quiet(w.as_ptr(), at(0, 0)), 0);
-            Fills::advance(w.as_mut_ptr(), at(0, 0), 10, -1 - 6, 7);
-            assert_eq!(w[..2], [0, 27]);
-            // the re-read at depth 0 keeps 27 quiet, run by run; a same-depth child without `reread` would not
-            assert_eq!(Fills::quiet(w.as_ptr(), at(0, 1)), 27);
-            assert_eq!(Fills::quiet(w.as_ptr(), at(0, 0)), 0);
-            Fills::advance(w.as_mut_ptr(), at(0, 1), 10, 10, 0);
-            assert_eq!(Fills::quiet(w.as_ptr(), at(0, 1)), 17);
-            Fills::advance(w.as_mut_ptr(), at(0, 1), 10, 10, 0);
-            Fills::advance(w.as_mut_ptr(), at(0, 1), 10, 10, 0);
-            assert_eq!(Fills::quiet(w.as_ptr(), at(0, 1)), 0);
-            // the re-read fills at 35: the children at depth 1 keep 35 quiet, a depth-1 fill before it changes nothing
-            Fills::advance(w.as_mut_ptr(), at(0, 1), 10, -1 - 4, 5);
-            assert_eq!(w[..3], [0, 35, 0]);
-            assert_eq!(Fills::quiet(w.as_ptr(), at(1, 0)), 35);
-            Fills::advance(w.as_mut_ptr(), at(1, 0), 10, -1 - 2, 3);
-            assert_eq!(w[..3], [0, 35, 3]);
-            assert_eq!(Fills::quiet(w.as_ptr(), at(2, 0)), 35);
-            Fills::reset(w.as_mut_ptr());
-            assert_eq!(Fills::quiet(w.as_ptr(), at(1, 0)), 35);
-        }
+        assert_eq!(Fills::quiet(&w, at(0, 0)), 0);
+        Fills::advance(&mut w, at(0, 0), 10, 10, 0);
+        Fills::advance(&mut w, at(0, 0), 10, 10, 0);
+        assert_eq!(Fills::quiet(&w, at(0, 0)), 0);
+        Fills::advance(&mut w, at(0, 0), 10, -1 - 6, 7);
+        assert_eq!(w[..2], [0, 27]);
+        // the re-read at depth 0 keeps 27 quiet, run by run; a same-depth child without `reread` would not
+        assert_eq!(Fills::quiet(&w, at(0, 1)), 27);
+        assert_eq!(Fills::quiet(&w, at(0, 0)), 0);
+        Fills::advance(&mut w, at(0, 1), 10, 10, 0);
+        assert_eq!(Fills::quiet(&w, at(0, 1)), 17);
+        Fills::advance(&mut w, at(0, 1), 10, 10, 0);
+        Fills::advance(&mut w, at(0, 1), 10, 10, 0);
+        assert_eq!(Fills::quiet(&w, at(0, 1)), 0);
+        // the re-read fills at 35: the children at depth 1 keep 35 quiet, a depth-1 fill before it changes nothing
+        Fills::advance(&mut w, at(0, 1), 10, -1 - 4, 5);
+        assert_eq!(w[..3], [0, 35, 0]);
+        assert_eq!(Fills::quiet(&w, at(1, 0)), 35);
+        Fills::advance(&mut w, at(1, 0), 10, -1 - 2, 3);
+        assert_eq!(w[..3], [0, 35, 3]);
+        assert_eq!(Fills::quiet(&w, at(2, 0)), 35);
+        Fills::reset(&mut w[0]);
+        assert_eq!(Fills::quiet(&w, at(1, 0)), 35);
     }
 
     #[test]

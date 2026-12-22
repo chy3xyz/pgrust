@@ -57,7 +57,7 @@ impl Plan {
     /// slot (`base` slots before it) — the rendered datum once the leader rendered it.
     #[inline(always)]
     #[allow(clippy::missing_safety_doc)]
-    pub unsafe fn key_out(&self, r: &Rec<'_>, k: usize, base: usize) -> u64 {
+    pub fn key_out(&self, r: &Rec<'_>, k: usize, base: usize) -> u64 {
         if is_text(self.key_kind[k]) {
             slot_word(r, base + self.rep_slot[k])
         } else {
@@ -215,13 +215,13 @@ pub(in crate::ops::sort::topn) unsafe fn export_open(
 
 /// The list's next record slot, or none when the quarter is full.
 #[inline(always)]
-unsafe fn export_slot(owner: *mut u8, h: &mut OwnerTop, rec: usize) -> Option<*mut u8> {
+fn export_slot(owner: *mut u8, h: &mut OwnerTop, rec: usize) -> Option<*mut u8> {
     let (list_off, _) = export_list(0);
     let cap = (h.table_off as usize - list_off) / rec;
     if h.total as usize >= cap {
         return None;
     }
-    let p = owner.add(list_off + h.total as usize * rec);
+    let p = owner.wrapping_add(list_off + h.total as usize * rec);
     h.total += 1;
     Some(p)
 }
@@ -394,7 +394,7 @@ pub(in crate::ops::sort::topn) fn distinct_min(params: *const u64, _owners: u32)
         + 64 * pl.layout().size() as u64
 }
 
-pub(in crate::ops::sort::topn) unsafe fn owner_noop(_params: *const u64, _owner: *mut u8) -> i64 {
+pub(in crate::ops::sort::topn) fn owner_noop(_params: *const u64, _owner: *mut u8) -> i64 {
     0
 }
 
@@ -515,10 +515,11 @@ pub(in crate::ops::sort::topn) unsafe fn distinct_reduce(
             return 0;
         }
         let f = PairFold::of(&pl, &acc, &t.layout, ng);
+        let dst_words = acc.size() as usize / 8;
         return if grouped(&pl, Loop::of(&pl)) {
-            reduce_grouped(h, t, r2, &f, nw)
+            reduce_grouped(h, t, r2, &f, nw, dst_words)
         } else {
-            reduce_pairs(h, t, r2, &f, nw)
+            reduce_pairs(h, t, r2, &f, nw, dst_words)
         };
     }
     let list_off = distinct_list_off(&pl);
@@ -564,30 +565,30 @@ pub(in crate::ops::sort::topn) unsafe fn distinct_reduce(
 }
 
 impl PairFold {
-    /// `src`'s pair folded into the accumulator record at `dst` (both word pointers).
+    /// `src`'s pair folded into the accumulator record at `dst` (both word slices of their record layouts).
     #[inline(always)]
-    pub(crate) unsafe fn fold(&self, dst: *mut u64, src: *const u64) {
+    pub(crate) fn fold(&self, dst: &mut [u64], src: &[u64]) {
         self.fold_from(0, dst, src)
     }
 
     #[inline(always)]
-    unsafe fn fold_from(&self, first: usize, dst: *mut u64, src: *const u64) {
+    fn fold_from(&self, first: usize, dst: &mut [u64], src: &[u64]) {
         for e in first..self.n {
-            let (d, s) = (dst.add(self.dst[e]), src.add(self.src[e]));
+            let (di, si) = (self.dst[e], self.src[e]);
             match self.kind[e] {
-                PF_ONE => *d += 1,
-                PF_COUNT => *d = (*d).wrapping_add(*s & !MOVING),
-                PF_SUM => *d = (*d).wrapping_add(*s),
+                PF_ONE => dst[di] += 1,
+                PF_COUNT => dst[di] = dst[di].wrapping_add(src[si] & !MOVING),
+                PF_SUM => dst[di] = dst[di].wrapping_add(src[si]),
                 PF_AVG => {
-                    let v = ((*d as u128) | (*d.add(1) as u128) << 64)
-                        .wrapping_add((*s as u128) | (*s.add(1) as u128) << 64);
-                    *d = v as u64;
-                    *d.add(1) = (v >> 64) as u64;
-                    *d.add(2) = (*d.add(2)).wrapping_add(*s.add(2));
+                    let v = ((dst[di] as u128) | (dst[di + 1] as u128) << 64)
+                        .wrapping_add((src[si] as u128) | (src[si + 1] as u128) << 64);
+                    dst[di] = v as u64;
+                    dst[di + 1] = (v >> 64) as u64;
+                    dst[di + 2] = dst[di + 2].wrapping_add(src[si + 2]);
                 }
                 _ => {
-                    if *s < *d {
-                        *d = *s;
+                    if src[si] < dst[di] {
+                        dst[di] = src[si];
                     }
                 }
             }
@@ -596,30 +597,33 @@ impl PairFold {
 
     /// The accumulator image of one pair (its group words, the count 1, its slots, its representatives) at `dst`.
     #[inline(always)]
-    unsafe fn image(&self, dst: *mut u64, src: *const u64, nw: usize) {
-        let mut w = 0;
-        while w < nw {
-            *dst.add(w) = *src.add(w);
-            w += 1;
-        }
+    fn image(&self, dst: &mut [u64], src: &[u64], nw: usize) {
+        dst[..nw].copy_from_slice(&src[..nw]);
         for e in 0..self.n {
-            let (d, s) = (dst.add(self.dst[e]), src.add(self.src[e]));
+            let (di, si) = (self.dst[e], self.src[e]);
             match self.kind[e] {
-                PF_ONE => *d = 1,
-                PF_COUNT => *d = *s & !MOVING,
+                PF_ONE => dst[di] = 1,
+                PF_COUNT => dst[di] = src[si] & !MOVING,
                 PF_AVG => {
-                    *d = *s;
-                    *d.add(1) = *s.add(1);
-                    *d.add(2) = *s.add(2);
+                    dst[di] = src[si];
+                    dst[di + 1] = src[si + 1];
+                    dst[di + 2] = src[si + 2];
                 }
-                _ => *d = *s,
+                _ => dst[di] = src[si],
             }
         }
     }
 }
 
 /// The pair mode: every deduped pair probed into the round-2 table (the hot groups; an evicted
-unsafe fn reduce_pairs(h: &mut OwnerTop, t: &HashAgg, r2: *mut T1, f: &PairFold, nw: usize) -> i64 {
+unsafe fn reduce_pairs(
+    h: &mut OwnerTop,
+    t: &HashAgg,
+    r2: *mut T1,
+    f: &PairFold,
+    nw: usize,
+    dst_words: usize,
+) -> i64 {
     let (rec, sent, base) = (
         t.layout.size as usize,
         t.layout.sentinel_off as usize,
@@ -643,7 +647,10 @@ unsafe fn reduce_pairs(h: &mut OwnerTop, t: &HashAgg, r2: *mut T1, f: &PairFold,
                 T1::open_at(r2, home, keys)
             }
         };
-        f.fold(d as *mut u64, p as *const u64);
+        f.fold(
+            core::slice::from_raw_parts_mut(d as *mut u64, dst_words),
+            core::slice::from_raw_parts(p as *const u64, rec / 8),
+        );
     }
     h.resume = 0;
     0
@@ -656,6 +663,7 @@ unsafe fn reduce_grouped(
     r2: *mut T1,
     f: &PairFold,
     nw: usize,
+    dst_words: usize,
 ) -> i64 {
     let (rec, sent, base) = (
         t.layout.size as usize,
@@ -676,7 +684,11 @@ unsafe fn reduce_grouped(
             h.resume = i as u32;
             return REDUCE_FLUSH;
         };
-        f.image(d as *mut u64, p as *const u64, nw);
+        f.image(
+            core::slice::from_raw_parts_mut(d as *mut u64, dst_words),
+            core::slice::from_raw_parts(p as *const u64, rec / 8),
+            nw,
+        );
     }
     ap.finish();
     h.resume = 0;
@@ -780,8 +792,8 @@ unsafe fn text_less(a: u64, b: u64) -> core::cmp::Ordering {
 }
 
 impl Top<'_> {
-    unsafe fn at(&self, i: usize) -> *const u8 {
-        self.base.add(i * self.rec)
+    fn at(&self, i: usize) -> *const u8 {
+        self.base.wrapping_add(i * self.rec)
     }
 
     /// Whether the record at `a` ranks before the one at `b` (the query's ORDER BY, ties by the keys).
@@ -1036,7 +1048,7 @@ impl Top<'_> {
 
 /// A pair record folded into its group's accumulator record: the pair counted, the plain slots
 #[allow(clippy::missing_safety_doc)]
-pub unsafe fn fold_pair(pl: &Plan, acc: &Rec<'_>, pair: &Rec<'_>, ng: usize) {
+pub fn fold_pair(pl: &Plan, acc: &Rec<'_>, pair: &Rec<'_>, ng: usize) {
     acc.add_count(0, 1);
     for j in 0..pl.nslots {
         if !pair.valid(j) {
@@ -1065,12 +1077,13 @@ pub unsafe fn fold_pair(pl: &Plan, acc: &Rec<'_>, pair: &Rec<'_>, ng: usize) {
 
 /// Slot `j`'s raw word (a `MinCode` representative, or the datum an owner rendered into it).
 #[inline(always)]
-#[allow(clippy::missing_safety_doc)]
-pub unsafe fn slot_word(r: &Rec<'_>, j: usize) -> u64 {
-    *(r.as_ptr().add(r.layout.slot_off[j] as usize) as *const u64)
+pub fn slot_word(r: &Rec<'_>, j: usize) -> u64 {
+    let off = r.layout.slot_off[j] as usize;
+    let mut b = [0u8; 8];
+    b.copy_from_slice(&r.bytes()[off..off + 8]);
+    u64::from_ne_bytes(b)
 }
 
 pub fn slot_word_of(r: &Rec<'_>, j: usize) -> u64 {
-    // SAFETY: a `Rec` is a live record of its layout; the slot offset is inside it.
-    unsafe { slot_word(r, j) }
+    slot_word(r, j)
 }

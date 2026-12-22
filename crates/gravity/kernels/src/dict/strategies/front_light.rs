@@ -131,13 +131,14 @@ crate::contract::host! {
 
 /// Key `k`'s entry after the words.
 #[inline(always)]
-unsafe fn key(w: *mut LightWords, k: usize) -> *mut LightKey {
-    (w.add(1) as *mut LightKey).add(k)
+fn key(w: *mut LightWords, k: usize) -> *mut LightKey {
+    let keys = w.cast::<u8>().wrapping_add(core::mem::size_of::<LightWords>()) as *mut LightKey;
+    keys.wrapping_add(k)
 }
 
 /// The declined word after `nkeys` keys' entries (`LK_DECLINED_BYTES`).
 #[inline(always)]
-unsafe fn declined(w: *mut LightWords, nkeys: usize) -> *mut u64 {
+fn declined(w: *mut LightWords, nkeys: usize) -> *mut u64 {
     key(w, nkeys) as *mut u64
 }
 
@@ -184,13 +185,13 @@ unsafe fn bind_keys(ctx: *mut Ctx, st: *mut u8, w: *mut LightWords, desc: u64, p
 /// the hashed table, the same records).
 #[inline(always)]
 unsafe fn convert_keys(ctx: *mut Ctx, st: *mut u8, w: *mut LightWords, desc: u64) -> i64 {
-    let (ix, latch) = (
-        Many {
-            keys: key(w, 0),
-            n: (desc >> 24 & 0xff) as usize,
-        },
-        declined(w, (desc >> 24 & 0xff) as usize),
-    );
+    let nkeys = (desc >> 24 & 0xff) as usize;
+    let keys = if nkeys == 0 {
+        &[][..]
+    } else {
+        core::slice::from_raw_parts(key(w, 0), nkeys)
+    };
+    let (ix, latch) = (Many { keys, n: nkeys }, declined(w, nkeys));
     let w = &mut *w;
     let (touched, mut rows) = (if w.cap != 0 { w.n } else { 0 }, 0u64);
     let r = walk_by::<_, 1>(
@@ -309,11 +310,12 @@ unsafe fn walk(ctx: *mut Ctx, st: *mut u8, w: &mut LightWords, desc: u64, dense:
     } else {
         0
     };
-    let ix = One {
-        fps: w.fps.ptr(),
-        rep,
-        rep_off,
+    let fps = if w.fps.ptr().is_null() || w.ncodes == 0 {
+        &[][..]
+    } else {
+        core::slice::from_raw_parts(w.fps.ptr(), w.ncodes as usize)
     };
+    let ix = One { fps, rep, rep_off };
     match w.ways {
         0 => walk_by::<_, 1>(ctx, st, w, desc, dense, ix, &mut 0),
         _ => walk_ways(ctx, st, w, desc, ix),
@@ -331,41 +333,42 @@ unsafe fn walk_ways(ctx: *mut Ctx, st: *mut u8, w: &mut LightWords, desc: u64, i
 trait CountIndex: Copy {
     type Img: AsRef<[u64]>;
     /// Index `i`'s image: each key's Fp128 entry in key order, then a clear flags word.
-    unsafe fn image(self, i: u32) -> Self::Img;
+    fn image(self, i: u32) -> Self::Img;
     /// Index `i`'s Fp128 entries prefetched.
-    unsafe fn prefetch(self, i: u32);
+    fn prefetch(self, i: u32);
     /// Index `i`'s representatives stored in a fresh record `d` (the bypass's record written once).
-    unsafe fn store_reps(self, d: *mut u8, layout: &RecordLayout, part: u32, i: u32);
+    fn store_reps(self, d: &mut [u8], layout: &RecordLayout, part: u32, i: u32);
     /// Index `i`'s representatives folded into `r`.
-    unsafe fn fold_reps(self, r: &Rec<'_>, part: u32, i: u32);
+    fn fold_reps(self, r: &Rec<'_>, part: u32, i: u32);
 }
 
 #[derive(Clone, Copy)]
-struct One {
-    fps: *const [u64; 2],
+struct One<'a> {
+    fps: &'a [[u64; 2]],
     rep: u64,
     rep_off: usize,
 }
 
-impl CountIndex for One {
+impl CountIndex for One<'_> {
     type Img = AlignedImage<3>;
     #[inline(always)]
-    unsafe fn image(self, i: u32) -> AlignedImage<3> {
-        let fp = *self.fps.add(i as usize);
+    fn image(self, i: u32) -> AlignedImage<3> {
+        let fp = self.fps[i as usize];
         AlignedImage([fp[0], fp[1], 0])
     }
     #[inline(always)]
-    unsafe fn prefetch(self, i: u32) {
-        prefetch_read(self.fps.add(i as usize) as *const u8);
+    fn prefetch(self, i: u32) {
+        prefetch_read(self.fps.as_ptr().wrapping_add(i as usize) as *const u8);
     }
     #[inline(always)]
-    unsafe fn store_reps(self, d: *mut u8, _: &RecordLayout, part: u32, i: u32) {
+    fn store_reps(self, d: &mut [u8], _: &RecordLayout, part: u32, i: u32) {
         if self.rep != LD_NONE {
-            *(d.add(self.rep_off) as *mut u64) = KeyCell::code_word(part, i);
+            d[self.rep_off..self.rep_off + 8]
+                .copy_from_slice(&KeyCell::code_word(part, i).to_ne_bytes());
         }
     }
     #[inline(always)]
-    unsafe fn fold_reps(self, r: &Rec<'_>, part: u32, i: u32) {
+    fn fold_reps(self, r: &Rec<'_>, part: u32, i: u32) {
         if self.rep != LD_NONE {
             r.min_code(self.rep as usize, part, i);
         }
@@ -373,55 +376,56 @@ impl CountIndex for One {
 }
 
 #[derive(Clone, Copy)]
-struct Many {
-    keys: *const LightKey,
+struct Many<'a> {
+    keys: &'a [LightKey],
     n: usize,
 }
 
-impl Many {
+impl<'a> Many<'a> {
     /// Key `k`'s entry and its code in index `i`.
     #[inline(always)]
-    unsafe fn code(self, k: usize, i: u32) -> (*const LightKey, u32) {
-        let e = self.keys.add(k);
-        (e, (i as u64 / (*e).stride % (*e).size) as u32)
+    fn code(self, k: usize, i: u32) -> (&'a LightKey, u32) {
+        let e = &self.keys[k];
+        (e, (i as u64 / e.stride % e.size) as u32)
     }
 }
 
-impl CountIndex for Many {
+impl CountIndex for Many<'_> {
     type Img = AlignedImage<IMG_MAX>;
     #[inline(always)]
-    unsafe fn image(self, i: u32) -> AlignedImage<IMG_MAX> {
+    fn image(self, i: u32) -> AlignedImage<IMG_MAX> {
         let mut img = AlignedImage([0u64; IMG_MAX]);
         for k in 0..self.n {
             let (e, c) = self.code(k, i);
-            let fp = *(*e).fps.ptr().add(c as usize);
+            // SAFETY: `e.fps` is the bound part's Fp128 table, `e.size` entries; `c < e.size`.
+            let fp = unsafe { *e.fps.ptr().wrapping_add(c as usize) };
             (img.0[2 * k], img.0[2 * k + 1]) = (fp[0], fp[1]);
         }
         img
     }
     #[inline(always)]
-    unsafe fn prefetch(self, i: u32) {
+    fn prefetch(self, i: u32) {
         for k in 0..self.n {
             let (e, c) = self.code(k, i);
-            prefetch_read((*e).fps.ptr().add(c as usize) as *const u8);
+            prefetch_read(e.fps.ptr().wrapping_add(c as usize) as *const u8);
         }
     }
     #[inline(always)]
-    unsafe fn store_reps(self, d: *mut u8, layout: &RecordLayout, part: u32, i: u32) {
+    fn store_reps(self, d: &mut [u8], layout: &RecordLayout, part: u32, i: u32) {
         for k in 0..self.n {
             let (e, c) = self.code(k, i);
-            if (*e).rep != LD_NONE {
-                *(d.add(layout.slot_off((*e).rep as usize) as usize) as *mut u64) =
-                    KeyCell::code_word(part, c);
+            if e.rep != LD_NONE {
+                let off = layout.slot_off(e.rep as usize) as usize;
+                d[off..off + 8].copy_from_slice(&KeyCell::code_word(part, c).to_ne_bytes());
             }
         }
     }
     #[inline(always)]
-    unsafe fn fold_reps(self, r: &Rec<'_>, part: u32, i: u32) {
+    fn fold_reps(self, r: &Rec<'_>, part: u32, i: u32) {
         for k in 0..self.n {
             let (e, c) = self.code(k, i);
-            if (*e).rep != LD_NONE {
-                r.min_code((*e).rep as usize, part, c);
+            if e.rep != LD_NONE {
+                r.min_code(e.rep as usize, part, c);
             }
         }
     }
@@ -505,7 +509,12 @@ unsafe fn walk_by<I: CountIndex, const WAYS: usize>(
                     // count-at-append (V4R-210): the fresh record's count and representative stored, never read back (a read
                     // of the just-reserved line waited on its fill); `Rec::open` left the representative at MINCODE_NONE
                     *(d.add(count_off) as *mut u64) = v;
-                    ix.store_reps(d, layout, part, code);
+                    ix.store_reps(
+                        core::slice::from_raw_parts_mut(d, layout.size() as usize),
+                        layout,
+                        part,
+                        code,
+                    );
                     clear(c);
                     continue;
                 }
@@ -529,6 +538,74 @@ unsafe fn walk_by<I: CountIndex, const WAYS: usize>(
     }
     w.n = 0;
     0
+}
+
+#[cfg(test)]
+mod count_index_tests {
+    use super::*;
+    use gravity_abi::breaker::SlotKind;
+
+    #[test]
+    fn one_and_many_indexes_read_their_fp128_tables_as_slices() {
+        let one_fps = [[10u64, 11], [20, 21]];
+        let one = One {
+            fps: &one_fps,
+            rep: LD_NONE,
+            rep_off: 0,
+        };
+        assert_eq!(one.image(1).0, [20, 21, 0]);
+
+        let fps0 = [[1u64, 2], [3, 4]];
+        let fps1 = [[5u64, 6], [7, 8]];
+        let keys = [
+            LightKey {
+                fps: word(fps0.as_ptr()),
+                next: word(core::ptr::null()),
+                size: 2,
+                stride: 1,
+                lane: 0,
+                rep: LD_NONE,
+            },
+            LightKey {
+                fps: word(fps1.as_ptr()),
+                next: word(core::ptr::null()),
+                size: 2,
+                stride: 2,
+                lane: 0,
+                rep: LD_NONE,
+            },
+        ];
+        let many = Many { keys: &keys, n: 2 };
+        assert_eq!(many.code(0, 1).1, 1);
+        assert_eq!(many.code(1, 3).1, 1);
+        assert_eq!(&many.image(3).0[..4], &[3, 4, 7, 8]);
+
+        let layout: RecordLayout = gravity_abi::breaker::RecordLayout::new(
+            &[gravity_abi::breaker::KeyKind::I64],
+            &[SlotKind::Count, SlotKind::MinCode],
+        );
+        let rep_off = layout.slot_off(1) as usize;
+        let mut record = [0u8; 32];
+        let one = One {
+            fps: &one_fps,
+            rep: 1,
+            rep_off,
+        };
+        one.store_reps(&mut record[..layout.size() as usize], &layout, 7, 0);
+        let mut b = [0u8; 8];
+        b.copy_from_slice(&record[rep_off..rep_off + 8]);
+        assert_eq!(
+            u64::from_ne_bytes(b),
+            KeyCell::code_word(7, 0),
+            "the representative slot holds the part/code word"
+        );
+        // SAFETY: `record` is a live 32-byte record of `layout` (its size is at most 32).
+        let r = unsafe { Rec::at(record.as_mut_ptr(), &layout) };
+        one.fold_reps(&r, 8, 1);
+        let mut b = [0u8; 8];
+        b.copy_from_slice(&record[rep_off..rep_off + 8]);
+        assert_eq!(u64::from_ne_bytes(b), KeyCell::code_word(8, 1));
+    }
 }
 
 #[cfg(test)]

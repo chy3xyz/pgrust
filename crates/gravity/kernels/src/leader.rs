@@ -93,13 +93,16 @@ unsafe fn text_before(pa: u64, pb: u64) -> Option<bool> {
 
 impl Merge<'_> {
     #[inline(always)]
-    unsafe fn at(&self, i: usize) -> *mut u8 {
-        self.base.add(i * self.rec)
+    fn at(&self, i: usize) -> *mut u8 {
+        self.base.wrapping_add(i * self.rec)
     }
 
     #[inline(always)]
-    unsafe fn count_of(&self, r: *const u8) -> i64 {
-        (*(r.add(self.off_count) as *const u64) & !MOVING) as i64
+    fn count_of(&self, r: &[u8]) -> i64 {
+        let off = self.off_count;
+        let mut b = [0u8; 8];
+        b.copy_from_slice(&r[off..off + 8]);
+        (u64::from_ne_bytes(b) & !MOVING) as i64
     }
 
     /// The candidate `r`'s text key `t` as a rendered datum (0: NULL), once into `tmp`; `kept`: `r` is in the run's form.
@@ -146,7 +149,10 @@ impl Merge<'_> {
     ) -> Result<bool, i64> {
         let l = &self.spec.layout;
         if self.spec.order_slot != ORDER_NONE {
-            let (ca, cb) = (self.count_of(r), self.count_of(w));
+            let (ca, cb) = (
+                self.count_of(core::slice::from_raw_parts(r, self.rec)),
+                self.count_of(core::slice::from_raw_parts(w, self.rec)),
+            );
             if ca != cb {
                 return Ok(ca > cb);
             }

@@ -508,7 +508,7 @@ const BIG_PENDING: u8 = 0x43;
 /// D1330: an empty run with no room for a row's copy of `alloc` bytes: armed and "no room" (1) the first time, the put
 /// grows a big run; `UNSUPPORTED_SCRATCH` when the run was armed already (its put grew none).
 #[cold]
-unsafe fn want_room(run: *mut u8, r: &SortRun, alloc: u32) -> i64 {
+fn want_room(run: *mut u8, r: &SortRun, alloc: u32) -> i64 {
     let generation = WANT_GEN.with(|g| g.get());
     let (w, g, _) = WANT.with(|c| c.get());
     if w == run as usize && g == generation {
@@ -710,8 +710,7 @@ pub(crate) unsafe fn put(ctx: *mut Ctx, run: *mut SortRun, nkey: usize, spec: So
     (*run).clear();
     0
 }
-unsafe fn sealed(own: *const u8, row_bytes: usize) -> bool {
-    let run = &*(own as *const SortRun);
+fn sealed(run: &SortRun, row_bytes: usize) -> bool {
     run.cap != 0
         && run.kind == TABLE_SORT
         && run.row_bytes as usize == row_bytes
@@ -1306,10 +1305,9 @@ unsafe fn var_payload(slot: *const u8) -> &'static [u8] {
 fn stash_bytes(row_bytes: usize) -> usize {
     8 + row_bytes.next_multiple_of(8)
 }
-pub(crate) unsafe fn stash_of(own: *mut u8) -> *mut u8 {
-    let m = &*(own as *const runmerge::RunMerge);
+pub(crate) fn stash_of(own: *mut u8, m: &runmerge::RunMerge) -> *mut u8 {
     let n = m.nruns as usize;
-    own.add(
+    own.wrapping_add(
         size_of::<runmerge::RunMerge>()
             + n * size_of::<runmerge::RunCur>()
             + ((n * 4 + 7) & !7)
@@ -1480,7 +1478,7 @@ unsafe fn begin_in(ctx: *mut Ctx, own: *mut u8, tbl: *const u32, stream: u64) ->
         }
         let (row_bytes, nkey, _, spec) = tbl_shape(tbl);
         let resumes_mem = word != RESUME_NONE && resume::position(word) & MERGING == 0;
-        if word == RESUME_NONE && sealed(own, row_bytes) || resumes_mem {
+        if word == RESUME_NONE && sealed(&*(own as *const SortRun), row_bytes) || resumes_mem {
             return SORT_MODE_MEM;
         }
         if word == RESUME_NONE {
@@ -1568,7 +1566,7 @@ unsafe fn begin_in(ctx: *mut Ctx, own: *mut u8, tbl: *const u32, stream: u64) ->
                 runmerge::EMIT_TAG,
                 reader,
             );
-            *(stash_of(own) as *mut u64) = 0;
+            *(stash_of(own, &*(own as *const runmerge::RunMerge)) as *mut u64) = 0;
         } else if resume::position(word) & MERGING == 0 {
             return bare("a sort resumed outside its merge");
         }
@@ -1794,7 +1792,7 @@ pub unsafe fn begin_slices(
         runmerge::EMIT_TAG,
         reader_of(ctx, tbl),
     );
-    *(stash_of(area) as *mut u64) = 0;
+    *(stash_of(area, &*(area as *const runmerge::RunMerge)) as *mut u64) = 0;
     SORT_MODE_MERGE
 }
 /// D3190: the bytes `begin_slices` lays a merge of `nruns` slices of `tbl`'s runs over: every run's buffer `SLICE_BUF`
@@ -1878,7 +1876,7 @@ pub(crate) unsafe fn next_in(
             }
             run.row(i as usize) as *mut u8
         } else {
-            let hold = stash_of(own) as *mut u64;
+            let hold = stash_of(own, &*(own as *const runmerge::RunMerge)) as *mut u64;
             let stash = (hold as *mut u8).add(8);
             let m = &*(own as *const runmerge::RunMerge);
             // D1301: a stop inside row `i` (a write's recheck, an expanding step's offset) re-reads row `i` on its resume,
@@ -1987,7 +1985,7 @@ unsafe fn stop_in(ctx: *mut Ctx, own: *mut u8, mode: u64, next: u64, hold: u64) 
             (*ctx).resume = resume::word(resume::EMIT, next - hold);
         } else {
             let emitted = (*(own as *const runmerge::RunMerge)).emitted;
-            *(stash_of(own) as *mut u64) = hold;
+            *(stash_of(own, &*(own as *const runmerge::RunMerge)) as *mut u64) = hold;
             (*ctx).resume = resume::word(resume::EMIT, MERGING | (emitted & (MERGING - 1)));
         }
         util::stopped(ctx)

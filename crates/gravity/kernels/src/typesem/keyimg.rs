@@ -4,13 +4,12 @@ use gravity_abi::PtrWord;
 // ---- the key-image hosts (M4-work §B.4 / §B.5): the bad-image fingerprint, the bpchar trim, the provider's sort key, the collation compare, the numeric mantissa, the process seed ----
 
 /// `[lo, hi]` of `bytes` under the process seed into `out`; `ERROR` before the seed is installed.
-unsafe fn fp_out(bytes: &[u8], out: *mut u64) -> i64 {
+fn fp_out(bytes: &[u8], out: &mut [u64]) -> i64 {
     let Some(k) = gravity_dict::fp::keys() else {
         return bare("a fingerprint before the process seed is installed");
     };
     let fp = k.fp_bytes(bytes);
-    out.write_unaligned(fp[0]);
-    out.add(1).write_unaligned(fp[1]);
+    (out[0], out[1]) = (fp[0], fp[1]);
     0
 }
 
@@ -20,7 +19,9 @@ crate::contract::host! {
         // the host ABI takes every pointer as a 64-bit word (gravity_abi::host; wasm32: the word, not an i32)
         let datum = datum as *const u8;
         let out = out as *mut u64;
-        match gravity_fn::with_payload(datum, |bytes| fp_out(bytes, out)) {
+        match gravity_fn::with_payload(datum, |bytes| {
+            fp_out(bytes, core::slice::from_raw_parts_mut(out, 2))
+        }) {
             Ok(st) => st,
             Err(e) => {
                 gravity_fn::stash_error(e);
@@ -77,7 +78,9 @@ crate::contract::host! {
             let src = core::slice::from_raw_parts(ptr, len as usize);
             let mut stack = [0u8; 2048];
             let n = match gravity_fn::typesem::collation::sort_key(coll as u32, src, &mut stack) {
-                Ok(Some(n)) if n < stack.len() => return fp_out(&stack[..n], out),
+                Ok(Some(n)) if n < stack.len() => {
+                    return fp_out(&stack[..n], core::slice::from_raw_parts_mut(out, 2))
+                }
                 Ok(Some(n)) => n,
                 Ok(None) => return bare("a collation sort key the collation cannot produce"),
                 Err(e) => {
@@ -91,7 +94,9 @@ crate::contract::host! {
             let mut big = gravity_fn::arena::ChargedVec::<u8>::new(o.map(|o| o.0), o.map_or(gravity_fn::arena::Kind::Region, |o| o.1));
             big.with_vec(|v| v.resize(n + 1, 0)); // alloc: Exec charged o
             match gravity_fn::typesem::collation::sort_key(coll as u32, src, &mut big[..]) {
-                Ok(Some(m)) => fp_out(&big[..m.min(n)], out),
+                Ok(Some(m)) => {
+                    fp_out(&big[..m.min(n)], core::slice::from_raw_parts_mut(out, 2))
+                }
                 Ok(None) => ERROR,
                 Err(e) => {
                     gravity_fn::stash_error(e);
@@ -251,18 +256,18 @@ mod key_image_tests {
     fn a_name_image_is_its_bytes_before_the_nul() {
         let mut n = [0u8; 64];
         n[..3].copy_from_slice(b"abc");
-        assert_eq!(unsafe { name_image(n.as_ptr()) }, b"abc");
-        assert_eq!(unsafe { name_image([0u8; 64].as_ptr()) }, b"");
+        assert_eq!(name_image(&n), b"abc");
+        assert_eq!(name_image(&[0u8; 64]), b"");
         let full = [b'z'; 64];
         assert_eq!(
-            unsafe { name_image(full.as_ptr()) }.len(),
+            name_image(&full).len(),
             64,
             "a 63-byte name's NUL, or none: never past 64"
         );
         // namecmp under C (strncmp over NAMEDATALEN): "ab" < "abc", as the trimmed images compare
         let mut ab = [0u8; 64];
         ab[..2].copy_from_slice(b"ab");
-        assert!(unsafe { name_image(ab.as_ptr()) } < unsafe { name_image(n.as_ptr()) });
+        assert!(name_image(&ab) < name_image(&n));
         assert_eq!(
             SK_NAME
                 & (SK_SLOT
@@ -326,16 +331,13 @@ mod key_image_tests {
         let _ = gravity_fn::take_error();
         let err = core::cell::Cell::new(0i64);
         assert_eq!(
-            unsafe { word_cmp(2, 4, 0xdead_beef, &err) },
+            word_cmp(2, 4, 0xdead_beef, &err),
             Ordering::Equal,
             "no raw order: the comparator decides"
         );
         assert_eq!(err.get(), ERROR);
         assert!(gravity_fn::take_error().is_some());
-        assert_eq!(
-            unsafe { word_cmp(4, 2, 0xdead_beef, &err) },
-            Ordering::Equal
-        );
+        assert_eq!(word_cmp(4, 2, 0xdead_beef, &err), Ordering::Equal);
         assert!(
             gravity_fn::take_error().is_none(),
             "no call after the first error"

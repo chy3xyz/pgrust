@@ -621,3 +621,37 @@ a low count in a crate as evidence of memory safety.
 - **Test and generated code are outside this count.** Test-only debt is not
   tracked here; macro expansions/generated files are only counted as source
   text where present.
+
+## W94 gravity/kernels unsafe reduction (2026-12-22)
+
+Focused audit/reduction on branch `swarm/w94-kernels-unsafe` inside
+`crates/gravity/kernels` only (doc and baseline changes scoped to this
+section). Full inventory, helpers, and validation details are in
+[`docs/production/unsafe-audit-pilot.md`](../production/unsafe-audit-pilot.md#w94-gravitykernels-unsafe-reduction-2026-12-22).
+
+| Crate | Metric | Before | After | Delta |
+| --- | --- | ---: | ---: | ---: |
+| `crates/gravity/kernels` | `unsafe_count` | 860 | 760 | -100 |
+| **Totals** | `unsafe_count` | 16319 | 16219 | -100 |
+| **Totals** | `unwrap_expect` | 14613 | 14613 | 0 |
+| **Totals** | `panic` | 1156 | 1156 | 0 |
+| **Totals** | `unimplemented_todo` | 0 | 0 | 0 |
+
+The reduction replaces leaf `unsafe fn` pointer dereference/arithmetic and
+raw pointer parameter contracts with safe slice/reference helpers (including
+`CountIndex::image/prefetch/store_reps/fold_reps` on slice-backed views,
+`Fills::{quiet,advance,reset}`, `copy_row`, `head` slot/tally helpers,
+`PairFold` record-word slices, `slot_word`/`Plan::key_out`, `Img::with`,
+and pure-safety `host!` entries), preserving ABI/function-pointer shapes and
+existing behavior. Remaining kernels unsafe is concentrated in ABI word/raw
+pointer entry points, `Host::run` implementations, manual record/lane/row
+boundaries, and `fold_jit`/`unsafe impl Sync` sites; Snowball (1,244),
+execexpr (463), and driver (453) remain the next large unsafe targets.
+
+Validation: `cargo check` and `cargo clippy --lib --no-deps -- -D warnings`
+passed with and without `--features hand-kernels`; `cargo test -p
+gravity_kernels` (157 lib, 123 suite; 4 ignored), hand-kernels lib (157) and
+`lab_kernels` (11) passed; `cargo metadata --locked --no-deps` and
+`git diff --check` passed; `security_ratchet.py --update` changed only
+`crates/gravity/kernels` `unsafe_count` and totals `unsafe_count`, with
+`--check` and `--self-test` (26 checks) passing.

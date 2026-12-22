@@ -98,7 +98,7 @@ pub(crate) unsafe fn grew(
     }
     let delta = (ncap - cap) * rb;
     if move_up(poll, base.add(top), end - top, delta, piece).is_err() {
-        return stopped(run, ncap);
+        return stopped(&mut *run, ncap);
     }
     (*run).cap = ncap as u32;
     let w = base.add(end + delta) as *mut u32;
@@ -107,7 +107,7 @@ pub(crate) unsafe fn grew(
     if let (Some(v), true) = (if tbl.is_null() { None } else { var_shape(tbl) }, top < end) {
         for i in 0..n {
             if poll.batch(i).is_err() {
-                return stopped(run, ncap);
+                return stopped(&mut *run, ncap);
             }
             let row = base.add(SORTRUN_HDR + i * rb);
             for c in 0..v.nvar {
@@ -126,9 +126,9 @@ pub(crate) unsafe fn grew(
 /// of `ncap` rows (no rows, no var copies: a valid run that nothing reads).
 /// # Safety
 /// `run` is the live run `grew` grows, its region holding `ncap` rows.
-unsafe fn stopped(run: *mut SortRun, ncap: usize) -> Result<bool, Stopped> {
-    (*run).cap = ncap as u32;
-    (*run).clear();
+fn stopped(run: &mut SortRun, ncap: usize) -> Result<bool, Stopped> {
+    run.cap = ncap as u32;
+    run.clear();
     Err(Stopped)
 }
 
