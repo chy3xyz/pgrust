@@ -10,10 +10,17 @@ fast-profile short runs (1k/5k idle and 5k idle + 64 active) are recorded in
 [`soak-linux-results.md`](soak-linux-results.md). Both are short holds, not a
 24–72h soak. W133 added `scripts/soak/soak_long.sh` (checkpoints/status/
 collect) and `scripts/soak/linux_container_soak.sh`, and started a detached
-24h 5k-idle Linux soak (`w133-soak-24h`) that is **still in progress** (early
-plateau ~0.98 MB/conn, one detected 960s host/VM suspend gap); see the W133
-section of [`soak-linux-results.md`](soak-linux-results.md) for status and
-collection commands. Do not quote it as a completed 24h/72h result.
+24h 5k-idle Linux soak (`w133-soak-24h`); that run was **gap-tainted**
+(960s host/VM suspend gap) and ended early at ~1h30m when the OrbStack VM
+slept and was restarted to recover Docker, so it is incomplete evidence only
+(preserved under `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w133-soak/out-24h/`
+and `out-24h-gap-tainted/`). W139 hardened the wrapper and added offline
+`--dry-run`/`--status`/`--collect` self-tests wired into
+`scripts/ci/verify-all.sh --lane script-dry-runs`, then started a clean
+wake-locked 24h run (`w139-soak-24h-clean`) under host `caffeinate`; it is
+**still in progress** (not a clean 24h PASS). See the W133/W139 sections of
+[`soak-linux-results.md`](soak-linux-results.md) for status and collection
+commands. Do not quote either run as a completed clean 24h/72h result.
 
 ## Why this exists
 
@@ -308,6 +315,18 @@ Outputs added under `--output-dir`:
   suspended VM counts wall time without continuous soak runtime: record the
   gap, and for clean 24h/72h evidence run on a wake-locked/dedicated host or
   rerun if `missed_intervals` is nonzero.
+- **W139 hardening:** `soak_long.sh` now refuses `--force` without `--collect`
+  and mixed modes (`--dry-run --status`, etc.), resolves an auto/omitted
+  `--output-dir` before building the child command (no empty `--output-dir`
+  argument), and falls back to `long-soak-meta.json` for thresholds/sample
+  interval when `run-meta.json` is absent (e.g. forced partial collection).
+  `linux_container_soak.sh` adds `--status` and `--collect` (plus
+  `--collect --force`) delegation to `soak_long.sh` for `RUN_DIR/soak`.
+  `scripts/soak/test_soak_long.sh` covers these modes offline (dry-run writes
+  nothing, status cadence/delta, collect PASS/honest FAIL/refusal/--force,
+  metadata fallback, launcher delegation); `soak_report.py --self-test` and
+  the new test are wired into `scripts/ci/verify-all.sh --lane
+  script-dry-runs`.
 
 `connection_soak.sh` server-process discovery filters out wrapper processes
 (`soak_long.sh`, `linux_container_soak.sh`) as well as `connection_soak.sh`/
@@ -448,6 +467,9 @@ docker ps --filter name=w133-soak-24h
 docker logs --tail 50 w133-soak-24h
 docker exec --user lab w133-soak-24h bash -c \
   'cd /repo && bash scripts/soak/soak_long.sh --status --output-dir /out/run/soak'
+# Or via the launcher's --status/--collect delegation (RUN_DIR/soak):
+docker exec --user lab w133-soak-24h bash /repo/scripts/soak/linux_container_soak.sh \
+  --run-dir /out/run --repo-dir /repo --status
 # Host-side read-only status also works on the bind mount:
 bash scripts/soak/soak_long.sh --status --output-dir "$OUT/run/soak"
 # Completion: /out/run/soak/long-soak-meta.json status=completed and
@@ -456,6 +478,35 @@ cat "$OUT/run/container-meta.json"
 tail -n 20 "$OUT/run/soak/checkpoints/checkpoints.log"
 bash scripts/soak/soak_long.sh --collect --output-dir "$OUT/run/soak"
 ```
+
+### Host wake-lock and OrbStack sleep guard (W139)
+
+On macOS/OrbStack, host idle sleep pauses the Docker VM: the soak sampler and
+container freeze, `soak_long.sh --status` later reports a `max_gap_s` gap /
+`missed_intervals>0`, and the Docker socket can hang on wake (W133 lost its
+run this way at ~1h30m, after an earlier 960s gap). Before starting any
+detached multi-hour soak from the macOS host, hold an explicit wake-lock that
+outlives the planned hold plus margin, and confirm it is asserting:
+
+```bash
+ART=/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w139-soak
+nohup caffeinate -dimsu -t 120000 > "$ART/caffeinate.log" 2>&1 &
+echo $! > "$ART/caffeinate.pid"
+ps -o pid,etime,command -p "$(cat "$ART/caffeinate.pid")"
+pmset -g assertions | grep -A2 caffeinate
+# Expect PreventUserIdleSystemSleep and PreventUserIdleDisplaySleep assertions.
+# -t is seconds: 120000s (~33h) covers a 24h hold; use e.g. 300000s for 72h.
+```
+
+Keep the `caffeinate` process alive for the whole run; do not stop/reboot
+OrbStack or Docker while the soak container is active. If the host/VM sleeps
+or the container restarts anyway, preserve the output as gap-tainted/
+incomplete (`--collect --force` writes `summary.json` from complete rows) and
+rerun cleanly on a fresh output directory. Confirm cadence early and at
+completion: `--status` should report `max_gap_s` ≈ sample interval and
+`missed_intervals~0`. W139's clean run (`w139-soak-24h-clean`) records the
+exact host `caffeinate` PID/command and artifact hashes in
+[`soak-linux-results.md`](soak-linux-results.md).
 
 Do not kill the detached container before the hold ends; if it dies early
 (`long-soak-meta.json` still `status=running` and samples stop advancing),

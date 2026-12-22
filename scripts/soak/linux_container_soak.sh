@@ -40,6 +40,8 @@ PORT=55432
 PG_BIN_OPT=""
 LOG_MIN_MESSAGES="debug1"
 DRY_RUN=0
+MODE="run"
+FORCE_COLLECT=0
 
 EXTRA_ARGS=()
 SERVER_PID=""
@@ -55,6 +57,8 @@ usage() {
 Usage:
   scripts/soak/linux_container_soak.sh [OPTIONS] [-- EXTRA_SOAK_LONG_OPTIONS]
   scripts/soak/linux_container_soak.sh --dry-run [OPTIONS]
+  scripts/soak/linux_container_soak.sh --status [--run-dir DIR] [--repo-dir DIR]
+  scripts/soak/linux_container_soak.sh --collect [--run-dir DIR] [--repo-dir DIR] [--force]
   scripts/soak/linux_container_soak.sh --help
 
 Disposable-cluster Linux soak launcher for use inside a container (run as an
@@ -82,6 +86,11 @@ Options:
   --log-min-messages LEVEL Server log_min_messages (default: debug1)
   --dry-run, --plan        Print resolved plan; delegate to
                            soak_long.sh --dry-run; do not initdb/start server
+  --status                 Delegate to soak_long.sh --status for
+                           RUN_DIR/soak (read-only; no server start)
+  --collect                Delegate to soak_long.sh --collect for
+                           RUN_DIR/soak (writes/snapshots summary.json)
+  --force                  With --collect only: forward --force to soak_long
   --help, -h               Show this help and exit
   --                       Remaining arguments are forwarded verbatim to
                            soak_long.sh/connection_soak.sh (e.g.
@@ -187,7 +196,22 @@ parse_args() {
                 [ "$#" -ge 2 ] || usage_error "--log-min-messages requires a value"
                 LOG_MIN_MESSAGES="$2"; shift 2 ;;
             --dry-run|--plan)
+                [ "$MODE" = "run" ] || usage_error "--dry-run cannot be combined with --status/--collect"
                 DRY_RUN=1; shift ;;
+            --status)
+                if [ "$DRY_RUN" = "1" ]; then
+                    usage_error "--dry-run cannot be combined with --status/--collect"
+                fi
+                [ "$MODE" = "run" ] || usage_error "--status cannot be combined with another mode"
+                MODE="status"; shift ;;
+            --collect)
+                if [ "$DRY_RUN" = "1" ]; then
+                    usage_error "--dry-run cannot be combined with --status/--collect"
+                fi
+                [ "$MODE" = "run" ] || usage_error "--collect cannot be combined with another mode"
+                MODE="collect"; shift ;;
+            --force)
+                FORCE_COLLECT=1; shift ;;
             --help|-h)
                 usage; exit 0 ;;
             --)
@@ -433,7 +457,18 @@ cleanup() {
 
 main() {
     parse_args "$@"
+    if [ "$FORCE_COLLECT" = "1" ] && [ "$MODE" != "collect" ]; then
+        usage_error "--force is only valid with --collect"
+    fi
     validate_config
+    if [ "$MODE" = "status" ] || [ "$MODE" = "collect" ]; then
+        [ -f "$REPO_DIR/scripts/soak/soak_long.sh" ] || fail_prereq "missing $REPO_DIR/scripts/soak/soak_long.sh"
+        local delegate_args=(--output-dir "$RUN_DIR/soak")
+        if [ "$MODE" = "collect" ] && [ "$FORCE_COLLECT" = "1" ]; then
+            delegate_args+=(--force)
+        fi
+        exec bash "$REPO_DIR/scripts/soak/soak_long.sh" "--$MODE" "${delegate_args[@]}"
+    fi
     PYTHON_BIN="$(command -v python3 2>/dev/null || true)"
     if [ "$DRY_RUN" = "1" ]; then
         dry_run_plan

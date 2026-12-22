@@ -43,8 +43,8 @@ Lanes:
                       deploy/**; workflow YAML parse + actionlint; py_compile
   script-dry-runs     --help/--dry-run/--plan/--check smoke checks for ops,
                       replication, soak, bench, release, healthcheck, supervisor,
-                      plus offline self-tests for pitr_drill.sh and replication
-                      drills
+                      plus offline self-tests for pitr_drill.sh, replication
+                      drills, soak_long/linux_container_soak, and soak_report.py
   security-ratchet    static unsafe/panic token ratchet vs committed baseline
                       scripts/ci/security-baseline.json (Python 3)
   doc-paths           markdown repo-relative path-citation gate vs
@@ -87,9 +87,13 @@ plus the local-only concurrency-models lane):
                                       python3 -m py_compile on all tracked *.py
   script-dry-runs    [gate]           --help on scripts/ops/*.sh and
                                       scripts/replication/*.sh; offline self-tests
-                                      scripts/ops/test_pitr_drill.sh (44 cases) and
+                                      scripts/ops/test_pitr_drill.sh (44 cases),
                                       scripts/replication/test_replication_drills.sh
-                                      (13 cases); --dry-run on soak; --plan on bench;
+                                      (13 cases), scripts/soak/test_soak_long.sh
+                                      (dry-run/status/collect), and
+                                      scripts/soak/soak_report.py --self-test;
+                                      --dry-run on soak (connection_soak, soak_long,
+                                      linux_container_soak); --plan on bench;
                                       --help on release/healthcheck/supervisor;
                                       supervisor temp --check (no server or
                                       PostgreSQL client needed)
@@ -329,6 +333,7 @@ for path in sys.argv[1:]:
 
 lane_script_dry_runs() {
     require_cmd bash script-dry-runs
+    require_cmd python3 script-dry-runs
 
     local f out
     for f in scripts/ops/*.sh scripts/replication/*.sh; do
@@ -370,6 +375,70 @@ lane_script_dry_runs() {
         exit 1
     fi
     echo "script-dry-runs: scripts/soak/connection_soak.sh --dry-run OK"
+
+    out="$(bash scripts/soak/soak_long.sh --dry-run \
+        --duration 24h --idle-conns 5000 --active-conns 0 \
+        --ramp-steps 5 --ramp-interval 15 --sample-interval 30 \
+        --checkpoint-interval 300 \
+        --output-dir "${TMPDIR:-/tmp}/pgrust-soak-long-dry-run-plan")"
+    if ! grep -q 'soak_long.sh plan (dry-run: no files written, no server contacted' <<< "$out" ||
+        ! grep -q 'connection_soak.sh plan (dry-run' <<< "$out"; then
+        echo "FAIL: soak_long.sh --dry-run did not print the expected plan/child dry-run" >&2
+        exit 1
+    fi
+    echo "script-dry-runs: scripts/soak/soak_long.sh --dry-run OK"
+
+    local soak_tmp
+    soak_tmp="$(mktemp -d "${TMPDIR:-/tmp}/pgrust-container-soak-dry.XXXXXX")"
+    if ! out="$(bash scripts/soak/linux_container_soak.sh --dry-run \
+        --run-dir "$soak_tmp/run" --artifact-dir "$soak_tmp/artifacts" --repo-dir "$ROOT" \
+        --duration 24h --idle-conns 5000 --active-conns 0 \
+        --ramp-steps 5 --ramp-interval 15 --sample-interval 30 \
+        --checkpoint-interval 300 2>&1)"; then
+        printf '%s\n' "$out" >&2
+        rm -rf "$soak_tmp"
+        echo "FAIL: linux_container_soak.sh --dry-run failed" >&2
+        exit 1
+    fi
+    if ! grep -q 'linux_container_soak.sh plan (dry-run: no initdb, no server started, no files written' <<< "$out" ||
+        ! grep -q 'soak_long.sh plan (dry-run: no files written, no server contacted' <<< "$out"; then
+        printf '%s\n' "$out" >&2
+        rm -rf "$soak_tmp"
+        echo "FAIL: linux_container_soak.sh --dry-run did not print the expected plan" >&2
+        exit 1
+    fi
+    if [ -e "$soak_tmp/run" ] || [ -e "$soak_tmp/artifacts" ]; then
+        ls -la "$soak_tmp" >&2 || true
+        rm -rf "$soak_tmp"
+        echo "FAIL: linux_container_soak.sh --dry-run created run/artifact directories" >&2
+        exit 1
+    fi
+    rm -rf "$soak_tmp"
+    echo "script-dry-runs: scripts/soak/linux_container_soak.sh --dry-run OK"
+
+    if ! out="$(python3 scripts/soak/soak_report.py --self-test 2>&1)"; then
+        printf '%s\n' "$out" >&2
+        echo "FAIL: scripts/soak/soak_report.py --self-test failed" >&2
+        exit 1
+    fi
+    if ! grep -q '^self-test OK: 6 cases passed$' <<< "$out"; then
+        printf '%s\n' "$out" >&2
+        echo "FAIL: scripts/soak/soak_report.py --self-test did not print its pass summary" >&2
+        exit 1
+    fi
+    echo "script-dry-runs: scripts/soak/soak_report.py --self-test OK"
+
+    if ! out="$(bash scripts/soak/test_soak_long.sh 2>&1)"; then
+        printf '%s\n' "$out" >&2
+        echo "FAIL: scripts/soak/test_soak_long.sh failed" >&2
+        exit 1
+    fi
+    if ! grep -Eq '^test_soak_long.sh: [0-9]+ passed, 0 failed$' <<< "$out"; then
+        printf '%s\n' "$out" >&2
+        echo "FAIL: scripts/soak/test_soak_long.sh did not print its pass summary" >&2
+        exit 1
+    fi
+    echo "script-dry-runs: scripts/soak/test_soak_long.sh offline tests OK"
 
     out="$(bash scripts/bench/reproducible_bench.sh --plan --database bench_test --schema w11_bench)"
     if ! grep -q 'no server contacted and no files written' <<< "$out"; then
