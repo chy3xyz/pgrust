@@ -1,0 +1,436 @@
+# Release artifact validation (Linux aarch64 local evidence)
+
+Status: local validation evidence for the release scaffold, 2026-12-22
+(W57). This records what was actually run on Linux **aarch64** against commit
+`40a2cf0bfdd15d945582c04df3beb1d235bc6f1d`: `scripts/release/build_release.sh`
+packaging, unpacked tarball live smoke, a `release`-profile build with
+`--features main_main/full`, and Dockerfile/runtime-image validation. It is
+local Docker/manual evidence, not a GitHub Actions run: the tag-triggered
+`.github/workflows/release.yml` is still unexecuted (it needs a pushed `v*`
+tag or a dispatch from a tag ref). Linux **x86_64**, macOS signing/notarization,
+SBOM/provenance, and Docker publish automation remain unvalidated/blocking as
+listed at the end.
+
+Related documents:
+
+- [`docs/release/process.md`](process.md) — release runbook, artifact matrix,
+  packaging/verification commands, blockers.
+- [`docs/release/supply-chain.md`](supply-chain.md) — supply-chain plan,
+  reproducibility, signing, SBOM/provenance.
+- [`scripts/release/build_release.sh`](../../scripts/release/build_release.sh)
+  — tarball/checksum/build-metadata packager.
+- [`Dockerfile`](../../Dockerfile), [`docker/entrypoint.sh`](../../docker/entrypoint.sh)
+  — fork image and pgrust entrypoint.
+- [`docs/production/full-feature-build-results.md`](../production/full-feature-build-results.md)
+  — W48 `fast-profile` `main_main/full` build and live drill results.
+- [`RELEASE_CHECKLIST.md`](../../RELEASE_CHECKLIST.md) — operator checklist.
+
+## 0. Environment
+
+| Item | Value |
+|---|---|
+| Host | macOS arm64, Docker 29.8.2 (OrbStack) |
+| Container image | `rust:1.96-bookworm` (`rust@sha256:a339861ae23e9abb272cea45dfafde21760d2ce6577a70f8a926153677902663`) |
+| Container OS / libc | Debian GNU/Linux 12 (bookworm), glibc 2.36 (`Debian GLIBC 2.36-9+deb12u14`), kernel `7.2.12-orbstack-00394-gbecdd6130068` aarch64 |
+| Container resources | 18 CPUs, 31 GiB RAM |
+| Rust | `rustc 1.96.0 (ac68faa20 2026-05-25)`, `cargo 1.96.0 (30a34c682 2026-05-25)` (installed via `rustup toolchain install 1.96.0 --profile minimal --component rustfmt,clippy` to match `rust-toolchain.toml`) |
+| C toolchain / tools | `gcc 12.2.0` (`12.2.0-14+deb12u1`), GNU `ld 2.40`, GNU `tar 1.34`, `gzip`, `perl 5.36.0`, `python3` |
+| apt build deps | `build-essential pkg-config libre2-dev libssl-dev python3 procps ca-certificates perl` |
+| Cargo cache | Host `~/.cargo/registry` and `~/.cargo/git` mounted **read-only** into `/usr/local/cargo/{registry,git}` (image's own `/usr/local/cargo/bin` kept; no host `~/.cargo/bin`); build used `--locked --offline` |
+| Artifact source (fast-profile) | Read-only W48 artifact `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/full-fast-profile/` (compiled 2026-12-22, `fast-profile`, `main_main/full`) |
+| Saved validation artifacts | `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/release-validation/` (outside the repo, not committed) |
+
+## 1. Packaging script validation (`build_release.sh`)
+
+### 1.1 Fast-profile full-feature artifact
+
+The W48 `fast-profile` `main_main/full` binaries and staged share tree were
+packaged from the clean worktree (dirty check enabled, no `--allow-dirty`):
+
+```sh
+docker run --rm \
+  -v /Users/nx3/ws_outrepo/pgrust-wt/w57-release-artifact:/repo \
+  -v /Users/nx3/ws_outrepo/pgrust/.git:/Users/nx3/ws_outrepo/pgrust/.git:ro \
+  -v /Users/nx3/ws_outrepo/pgrust-linux-artifacts/full-fast-profile:/artifact:ro \
+  -v /Users/nx3/ws_outrepo/pgrust-linux-artifacts/release-validation/tarball-fast-profile:/out \
+  -w /repo rust:1.96-bookworm bash -c "
+    scripts/release/build_release.sh --version 0.4-beta \
+      --commit 40a2cf0bfdd15d945582c04df3beb1d235bc6f1d \
+      --target aarch64-unknown-linux-gnu --platform linux-aarch64 \
+      --bin-dir /artifact --share-dir /artifact/share --out-dir /out \
+      --profile fast-profile --features main_main/full \
+      --rustc 'rustc 1.96.0 (ac68faa20 2026-05-25)' \
+      --cargo 'cargo 1.96.0 (30a34c682 2026-05-25)'
+  "
+```
+
+Result: **PASS**.
+
+| Output | Size / value |
+|---|---|
+| `pgrust-0.4-beta-linux-aarch64.tar.gz` | 44,562,486 bytes (~42.5 MiB) |
+| Tarball SHA-256 | `4bb124543f16e9ec52fd5684b3c84866c904cf076304c027bbf8999d1ff04d66` |
+| `.tar.gz.sha256` sidecar | `<sha256>  pgrust-0.4-beta-linux-aarch64.tar.gz`; verified with `sha256sum -c` |
+| `pgrust-0.4-beta-linux-aarch64.BUILD_INFO.json` | 575 bytes, copied out of the tarball; `dirty: false`, commit/target/platform/profile/features/rustc/cargo/source epoch complete |
+| Aggregate `SHA256SUMS` | 1 line for the tarball; verified |
+
+Tarball layout/checks:
+
+- Single top-level directory `pgrust-0.4-beta-linux-aarch64/`; 913 tar members
+  = 885 checksummed payload files + `SHA256SUMS` + 27 directories.
+- Top level: `README.md`, `LICENSE`, `NOTICE`, `ACKNOWLEDGEMENTS.md`,
+  `CHANGELOG.md`, `BUILD_INFO.json`, `SHA256SUMS`, `bin/{postgres,initdb,psql}`,
+  `bin/share/` (876 files, 48 staged extension `.control` files,
+  `postgres.bki`, `timezone/`, `extension/`, `tsearch_data/`).
+- Internal `SHA256SUMS` verified with `sha256sum -c`: 885 files OK.
+- Modes: 3 binaries `0755`; 883 files `0644` (882 non-binary payload files +
+  `SHA256SUMS`); directories `0755`. Owner/group normalized to `0/0` (`root/0`
+  in GNU tar headers).
+- No symlinks or special files; no junk/build/secret matches (`.log`,
+  `.DS_Store`, `target`, `.git*`, `*.o`, `*.rlib`, `*.so`, `*secret*`,
+  `*.pem`, `*.key` all zero hits).
+- Mtimes normalized to `SOURCE_DATE_EPOCH` `1797925754`
+  (`2026-12-22T07:49:14Z`); tarball built with GNU tar
+  `--format=ustar --sort=name --numeric-owner` and `gzip -n -9`.
+- Binary SHA-256 inside the tarball matched the W48 artifact:
+  `postgres` `d01825e0...c5851` (114,945,360 bytes), `initdb`
+  `fc48998e...17906` (4,632,512 bytes), `psql` `cba36f45...d6a26`
+  (5,229,016 bytes).
+- Extracted tree ~125 MB (`du -sh`).
+
+Determinism/portability checks:
+
+- Re-running the same packaging command into a second directory (also passing
+  `--version v0.4-beta` to exercise leading-`v` stripping) reproduced the same
+  `BUILD_INFO.json` and a **byte-identical** tarball (`cmp` OK, same SHA-256
+  `4bb124...`). This confirms the deterministic-packaging claim for same
+  inputs/epoch/tar.
+- Running the same script on the macOS host (bsdtar 3.5.3, BSD-tar branch)
+  also produced a valid tarball (44,490,172 bytes, SHA-256
+  `82c797e64b155a90fb6c136285b87352c5330572a2b9626e29dc2268b7a68c87`) with the
+  same member list, modes, `root/root` ownership, and a passing internal
+  `SHA256SUMS`. The archive bytes differ from the GNU-tar output, consistent
+  with the documented "cross-platform byte-identical is a goal, not a
+  guarantee".
+
+### 1.2 Unpacked tarball live smoke (fresh container)
+
+A fresh `rust:1.96-bookworm` container verified the sidecar, extracted the
+tarball as an unprivileged user (`pgrust`), and ran:
+
+- `sha256sum -c pgrust-...tar.gz.sha256` → `OK`; unpacked
+  `sha256sum -c SHA256SUMS` → 885 files OK.
+- `bin/share` checks: 876 share files, 48 extension controls; default share
+  resolution beside the binary (`PGRUST_PGSHAREDIR` unset) worked.
+- `bin/postgres --version` → `pgrust 0.4-beta (PostgreSQL 18.6 compatible)`;
+  `bin/initdb --version` → `initdb (pgrust) 18.6`;
+  `bin/psql --version` → `psql (PostgreSQL) 18.6 (pgrust)`.
+- `initdb -D ~/data --no-locale --encoding UTF8 -U postgres -A trust`, then
+  started the server with `ulimit -s 65520`, `RUST_MIN_STACK=33554432`,
+  `-c listen_addresses= -c io_method=sync -c max_stack_depth=60000
+  -c shared_buffers=16MB`.
+- Core SQL: `select version()` →
+  `PostgreSQL 18.6 (pgrust 0.4-beta) on aarch64-unknown-linux-gnu, 64-bit`;
+  table create/insert/select returned `2|3`.
+- Columnar: `CREATE ACCESS METHOD pgrcolumnar TYPE TABLE HANDLER
+  heap_tableam_handler`, `CREATE TABLE ... USING pgrcolumnar`, insert/select/
+  update/delete → final `2|8.5`.
+- Full-feature checks: `CREATE EXTENSION pgcrypto` +
+  `digest('abc','sha256')` = `ba7816bf...f20015ad`; EUC_KR conversion returned
+  `수학`; `CREATE EXTENSION hstore` → `'a=>1'::hstore -> 'a'` = `1`.
+- Clean shutdown with `SIGINT` (`SMOKE_OK`).
+
+Note: this W48 binary was built without `PGRUST_BUILD_ID`, so `select
+version()` here has no `, build <commit>` suffix. The release-profile tarball
+below (built with `PGRUST_BUILD_ID=40a2cf0`) includes it.
+
+Evidence logs: `release-validation/tarball-fast-profile/{verify.log,live-smoke.log,glibc-symbols.log}`.
+
+## 2. `release`-profile build (`main_main/full`)
+
+Build performed inside a persistent `rust:1.96-bookworm` container with the
+worktree mounted read-only at `/repo`, target dir at `/build/target`, and
+read-only host cargo registry/git mounts (`CARGO_TARGET_DIR=/build/target`,
+`CARGO_INCREMENTAL=0`, `TZ=UTC`, `LC_ALL=C`, `PGRUST_BUILD_ID=40a2cf0`):
+
+```sh
+cargo build --profile release --locked --offline \
+  -p main_main -p initdb -p psql --features main_main/full -j 12
+```
+
+Result: **PASS**.
+
+- Duration: **161 s** wall (`BUILD_RC=0`; Cargo reported `Finished release
+  profile [optimized] target(s) in 2m 40s`).
+- 11 compiler warnings, all pre-existing unused-import/unused-variable
+  warnings (`fd`, `varsup`, `bufmgr`, `snapmgr`, `parallel`); no errors, no
+  Linux/portability fixes needed, `Cargo.lock` unchanged.
+- Profile: `release` (`lto = "thin"`, `codegen-units = 1`, `strip =
+  "symbols"`, `debug = 0`), `--features main_main/full` (includes
+  `vendored-openssl`, `pgcrypto`, `cjk-encodings`, `contrib`,
+  `snowball-languages`, `parquet-codecs`).
+
+| Binary | Size | SHA-256 | ELF / deps |
+|---|---:|---|---|
+| `postgres` | 76,044,424 bytes | `02ede59f90372c04e481e61e4c5899a0488871ba3bf9ab38ef98d05d388e1ae2` | ELF 64-bit LSB PIE, ARM aarch64, stripped, Build ID `3a1d5a14dba4f425ecdcb14d871e8c457a830c9d`; `ldd`: `libstdc++.so.6`, `libgcc_s.so.1`, `libm.so.6`, `libc.so.6` (no `libssl`/`libcrypto`; vendored OpenSSL static) |
+| `initdb` | 529,144 bytes | `9ee9c79208311ea2b1598d962d9884b05c135a5fc78c1f84fae9c00587e642b2` | stripped, Build ID `80f31c5d9f8c5a6ca99485731bc3338b6fddbed9`; `libgcc_s.so.1`, `libc.so.6` |
+| `psql` | 858,024 bytes | `109b6dddbeb58de5e5d606087a6f8028583ddb882226172f3e2f3e7a3964527b` | stripped, Build ID `9577cff6c2fc0a67c30652832708a33ff0d0c054`; `libgcc_s.so.1`, `libc.so.6` |
+| `share/` | 5.0 MB, 876 files | — | `postgres.bki`, `timezone/`, `extension/` (48 controls), `tsearch_data/` |
+
+Versions: `bin/postgres --version` → `pgrust 0.4-beta (PostgreSQL 18.6
+compatible)`; `initdb` → `initdb (pgrust) 18.6`; `psql` → `psql (PostgreSQL)
+18.6 (pgrust)`. Live `select version()` includes the stamped build:
+`PostgreSQL 18.6 (pgrust 0.4-beta, build 40a2cf0) on
+aarch64-unknown-linux-gnu, 64-bit`.
+
+### 2.1 glibc floor
+
+`readelf --version-info` and `objdump -T` on all three release binaries report
+the highest required symbol version as **`GLIBC_2.34`** (versions seen:
+`GLIBC_2.0`, `2.17`, `2.18`, `2.25`, `2.27`–`2.30`, `2.32`–`2.34`). The
+`fast-profile` binaries also max out at `GLIBC_2.34`. This matches README's
+"glibc 2.34 or newer" claim for binaries built in Debian 12 (`rust:1.96-bookworm`,
+glibc 2.36). The `build.rs` note about Ubuntu 24.04 needing `GLIBC_2.38`
+still applies to the workflow's current `ubuntu-24.04` runners: the release
+workflow must move Linux builds into a pinned Debian 12 (or otherwise
+glibc<=2.34) container, or update the README contract. See
+[`process.md`](process.md) §1 blocker #6.
+
+### 2.2 Live smoke from the release binary
+
+`scripts/ci/live-pgrust-drills.sh --bin-dir /build/target/release --modes
+core,columnar,health,supervisor --timeout 180` (run as unprivileged user
+`pgrust`): **11 PASS, 0 FAIL, 0 SKIP** — `prerequisites`, `initdb`,
+`server_start`, `core_version` (with `build 40a2cf0`), `core_dml`,
+`core_transaction`, `core_types`, `core_encoding_gate`, `columnar`, `health`,
+`supervisor`. Same scope caveats as W42/W48 (supervisor is `--check` only; no
+replication/soak/crash-injection).
+
+### 2.3 Release-profile tarball validation
+
+`build_release.sh` was also run against the release binaries (clean worktree,
+`--profile release`), producing:
+
+- `pgrust-0.4-beta-linux-aarch64.tar.gz`: 34,417,428 bytes (~32.8 MiB),
+  SHA-256 `ec79763ac7bfbfe52d804e989776ec4f35af099c2244b17e073a96147d8733ef`.
+- Sidecar and internal `SHA256SUMS` verified (`885 files OK`); 913 members;
+  modes `883×0644` + `3×0755`; zero unexpected/junk matches; extracted tree
+  ~80 MB.
+- Fresh-container extraction + live smoke passed with the same SQL/full-feature
+  checks, `version()` showing `build 40a2cf0`, and clean shutdown.
+
+Evidence: `release-validation/release-build.log`,
+`release-binary-info.txt`, `release-live.log`, `release-live-report.{md,json}`,
+`release-tarball/{verify.log,live-smoke.log}`.
+
+## 3. `dist`-profile build (`main_main/full`)
+
+Also built in the same Debian 12 container with `--profile dist --locked
+--offline -p main_main -p initdb -p psql --features main_main/full -j 12`
+(fat LTO, `codegen-units = 1`, stripped, matching the published artifact /
+workflow / Dockerfile default):
+
+Result: **PASS**.
+
+- Duration: **358 s** wall (`Finished dist profile [optimized] target(s) in
+  5m 58s`; `BUILD_RC=0`); fat-LTO `postgres` link peaked around ~8 GB RSS
+  (observed via `ps`, 18 CPUs / 31 GiB container).
+- 11 compiler warnings, same pre-existing set as `release`; no errors, no
+  source changes.
+
+| Binary | Size | SHA-256 | Notes |
+|---|---:|---|---|
+| `postgres` | 67,459,016 bytes | `3f5dcbfa40549bdfb0a148ef334bf7f11c8a76464fe51ad531d90c16e789a133` | 8.6 MB smaller than `release`; stripped ELF PIE aarch64; Build ID `f648c4c8a6415bf1e3322b285147d0b6278da896`; same `ldd` deps (libstdc++/libgcc_s/libm/libc; no libssl) |
+| `initdb` | 529,048 bytes | `20768b7f8ff7a521a16999f33974dff608987635b6c8dbdd3181f4f801db218d` | stripped; Build ID `6433c26984250b9f04b2000df220d4d5792d2341` |
+| `psql` | 856,976 bytes | `c3ad242793ae920cb42717fc87eafebfffa9e6f844c1bd8cbfe9e6b0813de1cf` | stripped; Build ID `1c8f5ff3d2f47d3b78908b2e4a03115a8a8449b9` |
+| `share/` | 5.0 MB, 876 files | — | 48 extension controls |
+
+- `readelf --version-info` / `objdump -T` max symbol version: **`GLIBC_2.34`**
+  for all three binaries (same as `release`/fast-profile).
+- Live drill (`scripts/ci/live-pgrust-drills.sh --bin-dir
+  /build/target/dist --modes core,columnar,health,supervisor`): **11 PASS, 0
+  FAIL, 0 SKIP**, `version()` = `PostgreSQL 18.6 (pgrust 0.4-beta, build
+  40a2cf0) on aarch64-unknown-linux-gnu, 64-bit`.
+
+Evidence: `release-validation/dist-build.log`, `dist-binary-info.txt`,
+`dist-live.log`, `dist-live-report.{md,json}`. The dist binary was built from
+the same clean commit and tested live; it was not separately packaged into a
+tarball because the release tarball packaging path was already exercised with
+the release binaries.
+
+## 4. Docker image validation
+
+### 4.1 Static review and parse/check
+
+- `docker build --check -f Dockerfile --build-arg PGRUST_CARGO_PROFILE=release .`
+  → **PASS**, no warnings.
+- `Dockerfile` accepts `PGRUST_CARGO_PROFILE=release|dist` (default `dist`),
+  `CARGO_BUILD_JOBS`, `PGRUST_BUILD_ID`, `PGRUST_SOURCE_URL`, `RUST_IMAGE`
+  (tag-pinned `rust:1.96.0-bookworm`; digest pin still TODO), and
+  `POSTGRES_BASE` (pinned `postgres@sha256:f1ea...c294c5`; resolves and builds).
+- Build stage installs `build-essential ca-certificates git libre2-dev
+  pkg-config`, copies `.cargo`, `crates`, `third_party`, `scripts` (needed for
+  `openssl-src-perl.sh`), builds `-p main_main -p initdb --features
+  main_main/full` (`psql` comes from the PostgreSQL 18 base image by design),
+  stages `/out/bin/{postgres,initdb}` and `/out/share`.
+- Runtime stage removes stock PostgreSQL server-side binaries (`postgres`,
+  `initdb`, `pg_ctl`, `pg_rewind`, `pg_upgrade`, `pg_waldump`, ...), keeps
+  PostgreSQL 18 client tools (`psql`, `pg_dump`, `pg_restore`, `pg_isready`,
+  `pg_basebackup`, ...), installs pgrust `postgres`/`initdb`/`share` under
+  `/usr/local/bin` (with `pgrust-postgres` symlink), installs
+  `docker/entrypoint.sh`, sets `PGRUST_PGSHAREDIR=/usr/local/bin/share` and
+  `RUST_MIN_STACK=33554432`.
+
+### 4.2 Runtime/entrypoint overlay validation
+
+A temporary image (outside the repo) built from the pinned `POSTGRES_BASE`
+digest plus the fast-profile binaries/share and `docker/entrypoint.sh`,
+replicating the Dockerfile's final-stage removal/copy/chmod lines, was
+exercised end to end:
+
+- `docker run -e POSTGRES_PASSWORD=secret` initialized `PGDATA` through
+  pgrust's `initdb` and the custom entrypoint's temporary server start/stop
+  path; `psql -U postgres -c 'select 1'` succeeded.
+- `postgres --version` `pgrust 0.4-beta (PostgreSQL 18.6 compatible)`;
+  `initdb --version` `initdb (pgrust) 18.6`; C client `psql --version`
+  `psql (PostgreSQL) 18.6 (Debian 18.6-1.pgdg12+2)`.
+- Stock server binaries are gone from `/usr/lib/postgresql/18/bin/`; client
+  tools (`psql`, `pg_dump`, `pg_restore`, `pg_isready`, ...) remain.
+- SQL over the default socket worked (`version()`, `pgcrypto`,
+  `pgrcolumnar` table create/insert/select); `docker restart` detected the
+  existing `PGDATA` ("Skipping initialization") and preserved the table data.
+- Entry point assumptions (`PGRUST_BIN=/usr/local/bin/pgrust-postgres`,
+  `PGRUST_SERVER_OPTS`, `/var/run/postgresql`, `gosu` step-down) all worked.
+  Evidence: `release-validation/runtime-overlay-smoke.log`.
+
+### 4.3 Actual `docker build` (release profile) and image smoke
+
+`Dockerfile` supports `PGRUST_CARGO_PROFILE=release` (documented as the
+quicker local evaluation profile) and passed `docker build --check`. A real
+build was run from the worktree with BuildKit:
+
+```sh
+docker build --progress=plain --file Dockerfile --tag pgrust-fork:w57-release \
+  --build-arg PGRUST_CARGO_PROFILE=release \
+  --build-arg CARGO_BUILD_JOBS=12 \
+  --build-arg PGRUST_BUILD_ID=40a2cf0 \
+  --build-arg PGRUST_SOURCE_URL=https://github.com/malisper/pgrust .
+```
+
+Result: **PASS**, wall duration **176 s** (`DOCKER_BUILD_RC=0`), including
+pulling the pinned `postgres@sha256:f1ea...c294c5` base image.
+
+| Item | Value |
+|---|---|
+| Image | `pgrust-fork:w57-release` (local, not pushed) |
+| Image ID | `sha256:b63e2e4355999212b7ff0ecfb9b2edd5aac082ba43e3c1478dcdafca156d8c3d` |
+| Image size | 759,023,150 bytes (~724 MiB) |
+| Labels | `dev.pgrust.cargo-profile=release`, `org.opencontainers.image.revision=40a2cf0`, `org.opencontainers.image.source=https://github.com/malisper/pgrust`, title/description set |
+| Entrypoint/CMD | `["docker-entrypoint.sh"]` / `["postgres"]` (inherited contract preserved) |
+| Env | `PGRUST_PGSHAREDIR=/usr/local/bin/share`, `RUST_MIN_STACK=33554432`, plus PostgreSQL 18 base `PGDATA=/var/lib/postgresql/18/docker`, `PG_MAJOR=18`, `PG_VERSION=18.6-1.pgdg12+2` |
+| Binaries | `/usr/local/bin/postgres` 76,044,424 bytes (SHA-256 `fe231f4b...c6f9d76e`), `/usr/local/bin/initdb` 529,144 bytes (SHA-256 `9ee9c792...e642b2`, identical to the worktree release binary), `pgrust-postgres` symlink, `/usr/local/bin/share/postgres.bki` present |
+| Client tools | Stock server binaries removed from `/usr/lib/postgresql/18/bin/`; C `psql` `PostgreSQL 18.6 (Debian 18.6-1.pgdg12+2)` plus `pg_dump`, `pg_restore`, `pg_isready`, `pg_basebackup`, ... remain |
+
+Live smoke on the built image (as the container's `postgres` user via its
+entrypoint):
+
+- `docker run -e POSTGRES_PASSWORD=secret -v /tmp/w57-init.sql:/docker-entrypoint-initdb.d/init.sql:ro`
+  initialized `PGDATA` with pgrust `initdb`, ran the entrypoint temporary
+  server, executed the mounted `/docker-entrypoint-initdb.d/init.sql`
+  (`CREATE TABLE`/`INSERT`), and reached ready state.
+- `select 1` → `1`; `select id, note from init_script_check` →
+  `1|from-docker-entrypoint-initdb.d`; `select version()` →
+  `PostgreSQL 18.6 (pgrust 0.4-beta, build 40a2cf0) on
+  aarch64-unknown-linux-gnu, 64-bit`; `postgres --version` →
+  `pgrust 0.4-beta (PostgreSQL 18.6 compatible)`; `initdb --version` →
+  `initdb (pgrust) 18.6`.
+- `pgcrypto` digest and `pgrcolumnar` create/insert/select worked
+  (`2|11`); `docker restart` skipped initialization and preserved the row
+  data; logs show `starting pgrust 0.4-beta, build 40a2cf0 (PostgreSQL 18.6
+  compatible)`.
+
+Evidence: `release-validation/docker-build-release.log`,
+`docker-image-smoke.log` (the image was not pushed or published).
+The Dockerfile's default `dist` profile was not built a second time through
+Docker: the same `dist` profile binaries were built and live-smoked outside
+Docker (§3), and this Docker run validates the Dockerfile build stage,
+runtime base digest, entrypoint, and image contract. Expected cold-build time
+for a Docker `dist` build is ~6–8 min (measured `dist` cargo build 358 s +
+pull/layer time; fat-LTO link ~8 GB RSS).
+
+Notable finding: the built image's `postgres` binary differs from the
+worktree release binary (`fe231f4b...` vs `02ede5...`) at the same byte size
+while `initdb` is identical; the build directory path (`/src` vs `/repo`) is
+the likely cause. That is concrete evidence for the reproducibility gap
+(path remapping remains TODO, see `supply-chain.md` §7).
+
+Notable docs mismatch (not edited here: outside W57 file scope): the pinned
+`postgres:18`/`postgres@sha256:f1ea...` base sets
+`PGDATA=/var/lib/postgresql/18/docker` and `VOLUME /var/lib/postgresql`,
+but `README.md` ("same data volume at `/var/lib/postgresql/data`") and the
+comment at the end of `Dockerfile` still say `PGDATA=/var/lib/postgresql/data`.
+Operators mounting `/var/lib/postgresql/data` would not hit the actual
+`PGDATA`; README/Dockerfile comment should be corrected in a follow-up.
+
+## 5. Bugs found and fixes
+
+- **`scripts/release/build_release.sh`:** no functional bug found. `bash -n`
+  and `shellcheck` pass clean; dirty-tree refusal (rc=1, no tarball written,
+  re-checked after doc edits), validation, deterministic GNU-tar output,
+  `.sha256` sidecar, internal/aggregate `SHA256SUMS`, and `BUILD_INFO.json`
+  all behaved as documented for both `fast-profile` and `release` inputs and
+  leading-`v` version normalization. `dirty-refusal.log` saved.
+- **`.github/workflows/release.yml`:** not edited. YAML parses and
+  `actionlint` passes. No command/argument bug found in this validation; the
+  known gaps are runner glibc (Ubuntu 24.04 vs Debian 12 container), smoke
+  scope (`--version` only in workflow vs full live smoke verified here), and
+  the documented TODO signing/SBOM/provenance/Docker jobs.
+- **`Dockerfile` / `docker/entrypoint.sh`:** not edited; runtime assumptions
+  validated (see §4). Pre-existing shellcheck warnings in `entrypoint.sh`
+  are upstream-port style warnings, not functional failures. Follow-up:
+  README and the Dockerfile comment still document the pre-PG18
+  `/var/lib/postgresql/data` path while the pinned base actually uses
+  `PGDATA=/var/lib/postgresql/18/docker` (`VOLUME /var/lib/postgresql`).
+- **Docs:** added this evidence record and updated
+  [`process.md`](process.md) / [`supply-chain.md`](supply-chain.md) status
+  notes so the glibc-floor and reproducibility claims reflect measured
+  Debian 12 results while keeping the Ubuntu 24.04 runner caveat visible.
+
+## 6. Remaining release blockers
+
+1. **Hosted workflow not run:** `.github/workflows/release.yml` still has no
+   GitHub Actions execution evidence (requires pushed tag / dispatch from a
+   tag ref); the release draft job, artifact upload/download, and aggregate
+   `MANIFEST.txt` generation are untested on Actions.
+2. **Linux x86_64 not built/validated** locally (only aarch64); no x86_64
+   ELF/glibc check or live smoke.
+3. **glibc-floor/build-runner mismatch:** release workflow builds on
+   `ubuntu-24.04` (glibc 2.39; build.rs notes `GLIBC_2.38` symbols), while
+   README promises glibc 2.34+. Move Linux builds to a pinned Debian 12
+   container (validated here yields max `GLIBC_2.34`), or update README.
+   `dist` was built/live-smoked outside Docker; a cold Docker `dist` build
+   (~6–8 min estimate) and multi-arch buildx are not recorded here.
+4. **macOS signing/notarization** absent; current artifacts are ad-hoc signed
+   only. Apple Developer ID secrets/automation still TODO.
+5. **SBOM and signed provenance** absent (no validated attached SBOM, no
+   Sigstore/SLSA attestations); `cargo-deny`/`cargo-audit` are wired
+   fail-closed but have no hosted run evidence yet.
+6. **Docker publishing automation / digest recording** absent; `RUST_IMAGE`
+   (`rust:1.96.0-bookworm`) is still tag-pinned, not digest-pinned; image
+   lacks container SBOM/provenance and AGPL license/notice metadata; no
+   multi-arch build/push workflow. A local release-profile `docker build`
+   and image/entrypoint smoke passed (§4.3); the default `dist` profile build
+   inside Docker and multi-arch/hosted publishing remain unvalidated.
+   README/Dockerfile comment still name the wrong `PGDATA` path for the
+   pinned PostgreSQL 18 base image (§4.3).
+7. **Artifact matrix drift:** README lists PGO/tuned artifacts
+   (`linux-x86_64-znver3`, `linux-aarch64-neoverse-v2`) and macOS
+   x86_64/universal; the workflow only builds Linux x86_64/aarch64 and macOS
+   arm64, and the referenced PGO builder scripts are absent.
+8. **Workflow smoke scope:** workflow still runs only `--version` checks;
+   the full unpacked `initdb` → server → `psql` smoke validated here should
+   be added to the workflow for each target.
+9. **Preserved known gaps from `process.md` §1:** W1 proof ledger/release-gate
+   proofs, isolation-overlay runner, live crash-sim/fuzz drills, broader
+   test/sanitizer lanes, repository tag protection/protected release
+   environment/Action SHA pinning.
