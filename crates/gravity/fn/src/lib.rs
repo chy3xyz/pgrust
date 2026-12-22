@@ -13,7 +13,7 @@
 //! is 0/1, `u32` (oid, xid, cid) zero-extends, `u64` is the bits, floats are `to_bits`.
 #![allow(clippy::missing_safety_doc, clippy::not_unsafe_ptr_arg_deref)]
 
-use core::cell::Cell;
+use core::cell::{Cell, RefCell};
 use gravity_abi::{word, PtrWord, Word};
 
 use adt_datetime::Interval;
@@ -261,6 +261,36 @@ impl View {
         }
     }
 
+    /// A fixed `timetz` image (typlen 12: 8-byte `time`, 4-byte `zone`) read
+    /// field-wise without forming a `&TimeTzADT` over the 12 stored bytes.
+    #[inline(always)]
+    pub fn timetz(self) -> adt_date::TimeTzADT {
+        let b = self.bytes();
+        assert!(
+            b.len() >= 12,
+            "gravity_fn: a timetz view of {} bytes",
+            b.len()
+        );
+        adt_date::TimeTzADT {
+            time: i64::from_ne_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]),
+            zone: i32::from_ne_bytes([b[8], b[9], b[10], b[11]]),
+        }
+    }
+
+    /// Whether this image view's first byte is a plain 4-byte-header varlena
+    /// tag (the safe slice twin of `VARATT_IS_4B_U`).
+    #[inline(always)]
+    pub fn varlena_is_plain(self) -> bool {
+        crate::shims::raw::image_is_plain(self.bytes())
+    }
+
+    /// Whether this image view's first byte is a 1-byte-header varlena tag
+    /// (the safe slice twin of `VARATT_IS_1B`).
+    #[inline(always)]
+    pub fn varlena_is_short(self) -> bool {
+        crate::shims::raw::image_is_short(self.bytes())
+    }
+
     #[inline]
     pub fn name64(self) -> [u8; 64] {
         let b = self.bytes();
@@ -275,6 +305,35 @@ impl View {
         NameData {
             data: self.name64(),
         }
+    }
+}
+
+/// Per-shim thread-local `fn_extra` storage (the generated shims' safe replacement for a
+/// raw `UnsafeCell<Option<T>>` cell). A shim body runs inside [`ShimExtra::with_slot`], which
+/// holds the `RefCell` mutable borrow for the whole call, so the slot operations
+/// (`is_some`, `replace`, `as_mut`, `as_ref`) are ordinary safe accesses. A re-entrant call
+/// to the same shim on the same thread panics at the borrow instead of aliasing the slot.
+pub struct ShimExtra<T> {
+    cell: RefCell<Option<T>>,
+}
+
+impl<T> ShimExtra<T> {
+    pub const fn new() -> Self {
+        Self {
+            cell: RefCell::new(None),
+        }
+    }
+
+    #[inline]
+    pub fn with_slot<R>(&self, f: impl FnOnce(&mut Option<T>) -> R) -> R {
+        let mut slot = self.cell.borrow_mut();
+        f(&mut slot)
+    }
+}
+
+impl<T> Default for ShimExtra<T> {
+    fn default() -> Self {
+        Self::new()
     }
 }
 

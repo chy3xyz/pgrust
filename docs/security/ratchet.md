@@ -361,15 +361,81 @@ runtime crates remain the next unsafe audit targets. Fix the pre-existing
 `t_tiers::lints` allocation-tag drift (generator/rustfmt tag placement plus
 hand-written sites) as a separate reviewed change.
 
+## W86 localized shim unsafe reduction (2026-12-22)
+
+Follow-up to W80 on branch `swarm/w86-shim-unsafe2`: replaced the
+high-frequency localized raw shim idioms with safe `View`/slice/`ShimExtra`
+helpers and regenerated from the generator. Details and remaining categories
+are in
+[`docs/production/unsafe-audit-pilot.md`](../production/unsafe-audit-pilot.md#w86-localized-shim-unsafe-reduction-2026-12-22).
+
+| Crate | Metric | Before | After | Delta |
+| --- | --- | ---: | ---: | ---: |
+| `crates/gravity/fn` | `unsafe_count` | 2416 | 1787 | -629 |
+| **Totals** | `unsafe_count` | 18576 | 17947 | -629 |
+| **Totals** | `unwrap_expect` | 14613 | 14613 | 0 |
+| **Totals** | `panic` | 1156 | 1156 | 0 |
+| **Totals** | `unimplemented_todo` | 0 | 0 | 0 |
+
+What changed:
+
+- `crates/gravity/fn/src/lib.rs`: added `ShimExtra<T>` (`RefCell`-backed
+  per-shim `fn_extra` slot with `with_slot`; re-entrant use panics instead of
+  aliasing), `View::timetz` (field-wise 12-byte `timetz` read),
+  `View::varlena_is_plain`, and `View::varlena_is_short`; existing
+  `View::interval` now backs interval reads.
+- `crates/gravity/fn/src/shims/raw.rs`: added slice-bounded
+  `packed_image(&[u8])` (validates 1B/4B-U form, header bytes, and declared
+  size <= slice before the single audited `PackedVarlena::from_ptr`),
+  `image_is_plain`/`image_is_short`, and `oidvector_parts(View)` (alignment,
+  header, varsize, and `vector_dim1_fits` checked, returning in-slice
+  references via one audited cast), plus 4 unit tests.
+- `scripts/gen-gravity-function-tiers.py`: emits `ShimExtra` slots and safe
+  slot accesses, maps image `arg_varlena_packed`/scratch packed constructors to
+  `packed_image`, and applies exact safe-idiom rewrites after translation for
+  interval/timetz reads, image-slice `from_raw_parts`/`varsize_any`/
+  header-probe shapes, and oidvector blocks (`rewrite_safe`). Regenerated
+  `byref_val`, `byref_ref`, `view_val`, `val_view`; `byval`, `tier.rs`,
+  `function_tiers.tsv`, and `catalog.rs` unchanged.
+- Generated family bodies: 670 -> 38 localized unsafe blocks (`byref_val` 19,
+  `byref_ref` 19; `view_val`/`val_view`/`byval` 0). Hand-written `gravity/fn`
+  sites (including helpers): 125 -> 128 (+3 audited helper sites). `catalog.rs`
+  `Addr(transmute)` stays 1621 (W85 scope).
+
+Validation (offline, locked, crate-local):
+
+- `python3 scripts/gen-gravity-function-tiers.py --check` passed; regeneration
+  rerun produced no diff.
+- `cargo test --locked --offline -p gravity_fn --lib`: 75 passed (71 + 4 new
+  helper tests). `cargo clippy --locked --offline -p gravity_fn --lib
+  --no-deps -- -D warnings`: exit 0. `cargo metadata --locked --no-deps`: exit
+  0; `git diff --check`: clean.
+- `cargo test --locked --offline -p gravity_fn --test gravity_fn_suite --
+  t_tiers:: --skip lints`: 8 passed; full `t_tiers::`: 8 passed, 1 failed
+  (`t_tiers::lints`, pre-existing allocation-tag drift; per-file untagged
+  counts in generated files unchanged before/after). Extra targeted:
+  `t_differential::` 3 passed, `hostcall` 8 passed.
+- `python3 scripts/ci/security_ratchet.py --check` before/after, `--update`,
+  `--check` OK, `--self-test` 26 checks OK. Baseline diff changes only
+  `crates/gravity/fn` (`unsafe_count`) and totals `unsafe_count`.
+
+Remaining generated family unsafe (38): 10 datum-backed
+`PackedVarlena::from_ptr`, 10 expanded-array `expanded_array`/`&*eah`, 6
+`int8_avg` transarray raw blocks, 6 oidvector hash blocks (`hashoidvector` /
+`hashoidvectorextended`), 3 `int2vectorout` blocks, 1 `gtsvectorout` raw image
+block, and 2 `jsonpath_out`/`jsonpath_send` payload-header `sub(4)` slices.
+Next targets: the 1,621 `catalog.rs` `Addr(transmute)` casts (W85), then these
+remaining shim families or Snowball/kernels/driver unsafe boundaries.
+
 ## Current baseline snapshot (2026-12-22)
 
 Generated with `python3 scripts/ci/security_ratchet.py --update` on the
-worktree baseline commit (W82 masker fix + W80 generator unsafe cleanup). Scanned:
+worktree baseline commit (W82 masker fix + W80 generator cleanup + W86 safe shim helpers). Scanned:
 **4,440 files in 942 crate directories**.
 
 | Metric | Count |
 |---|---:|
-| `unsafe_count` | 18,576 |
+| `unsafe_count` | 17,947 |
 | `unwrap_expect` | 14,593 |
 | `panic` | 1,156 |
 | `unimplemented_todo` | 0 |
@@ -380,7 +446,7 @@ Top offenders by crate (current snapshot):
 
 | Crate | Count |
 | --- | ---: |
-| `crates/gravity/fn` | 2416 |
+| `crates/gravity/fn` | 1787 |
 | `crates/backend/snowball/dict_snowball` | 1244 |
 | `crates/gravity/kernels` | 860 |
 | `crates/backend/executor/execexpr` | 463 |
