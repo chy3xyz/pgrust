@@ -1,5 +1,6 @@
 use alloc::boxed::Box;
 use alloc::format;
+use core::ptr::NonNull;
 
 use ::datum::{Datum, NullableDatum};
 use ::mcx::Allocator;
@@ -7,8 +8,12 @@ use ::types_error::{PgError, PgResult, ERRCODE_DATATYPE_MISMATCH, ERRCODE_FEATUR
 use ::types_slot::SlotData;
 
 use crate::steps::{
-    agg_pergroup_null, fcinfo_mut, ExprState, FuncCall, Kernel, OutRef, SlotSrc, Step,
-    EEO_FLAG_STILL_VALID_CHECKED,
+    agg_pergroup_null, cell_at, cell_read, cell_write, cells_slice, cells_slice_mut,
+    cstring_with_nul_len, datum_image_bytes, datum_is_1b_e, datum_is_4b_u,
+    datum_is_external_expanded, datum_plain_payload, datum_size_any, dealloc_bytes, leaked_bytes,
+    raw_bytes, raw_copy, raw_mut, raw_ref, raw_slice, raw_write_at, raw_write_bytes, slice_ptr_at,
+    state_mut, state_ref, AggByRef, AggPerGroup, ExprState, FuncCall, Kernel, OutRef, SlotSrc,
+    Step, EEO_FLAG_STILL_VALID_CHECKED,
 };
 
 // C ExprContext's slot triple (execnodes/execUtils are the executor-state
@@ -494,8 +499,7 @@ fn eval_kernel<'mcx>(
                 });
             }
             let f = &mut state.frames[frame as usize];
-            // SAFETY: 'mcx-live frame fcinfo image + boxed FmgrInfo, sole refs.
-            let fcinfo = unsafe { fcinfo_mut(f.fcinfo, 1) };
+            let fcinfo = f.fcinfo_mut();
             fcinfo.set_arg(0, v);
             fcinfo.isnull = false;
             let flinfo = f.flinfo_mut();
@@ -510,22 +514,19 @@ fn eval_kernel<'mcx>(
             pergroup,
             strict,
         } => {
-            // SAFETY: once-allocated stable pergroup, sole access here (the
-            // interp AggPlainTrans[Strict]ByVal arms' contract verbatim).
-            unsafe {
-                let pg = pergroup.as_ptr();
-                if !strict || !(*pg).trans_value_is_null {
-                    call.set_arg(
-                        0,
-                        NullableDatum {
-                            value: (*pg).trans_value,
-                            isnull: (*pg).trans_value_is_null,
-                        },
-                    );
-                    let (value, isnull) = invoke(&call)?;
-                    (*pg).trans_value = value;
-                    (*pg).trans_value_is_null = isnull;
-                }
+            if !strict || !state_ref(pergroup).trans_value_is_null {
+                let cur = state_ref(pergroup);
+                call.set_arg(
+                    0,
+                    NullableDatum {
+                        value: cur.trans_value,
+                        isnull: cur.trans_value_is_null,
+                    },
+                );
+                let (value, isnull) = invoke(&call)?;
+                let pg = state_mut(pergroup);
+                pg.trans_value = value;
+                pg.trans_value_is_null = isnull;
             }
             Ok(NullableDatum::null())
         }
@@ -534,33 +535,30 @@ fn eval_kernel<'mcx>(
             pergroup,
             strict,
         } => {
-            // SAFETY: as AggTransByVal; thin callee never sets isnull.
-            unsafe {
-                let pg = pergroup.as_ptr();
-                if !strict || !(*pg).trans_value_is_null {
-                    call.set_arg(
-                        0,
-                        NullableDatum {
-                            value: (*pg).trans_value,
-                            isnull: (*pg).trans_value_is_null,
-                        },
-                    );
-                    (*pg).trans_value = invoke_thin(&call)?;
-                    (*pg).trans_value_is_null = false;
-                }
+            if !strict || !state_ref(pergroup).trans_value_is_null {
+                let cur = state_ref(pergroup);
+                call.set_arg(
+                    0,
+                    NullableDatum {
+                        value: cur.trans_value,
+                        isnull: cur.trans_value_is_null,
+                    },
+                );
+                let value = invoke_thin(&call)?;
+                let pg = state_mut(pergroup);
+                pg.trans_value = value;
+                pg.trans_value_is_null = false;
             }
             Ok(NullableDatum::null())
         }
         Kernel::JustFunc {
             fn_addr,
             frame,
-            nargs,
+            nargs: _,
             strict,
         } => {
             let f = &mut state.frames[frame as usize];
-            // SAFETY: the frame's fcinfo image and mcx-boxed FmgrInfo are
-            // live for 'mcx; no other references exist during this call.
-            let fcinfo = unsafe { fcinfo_mut(f.fcinfo, nargs) };
+            let fcinfo = f.fcinfo_mut();
             if strict && fcinfo.has_null_args() {
                 return Ok(NullableDatum::null());
             }
@@ -597,16 +595,63 @@ fn read_var(slot: &SlotData<'_>, attnum: u16) -> NullableDatum {
 
 #[inline(always)]
 fn write_out(out: OutRef, value: Datum, isnull: bool) {
-    // SAFETY: every OutRef is an 'mcx-live fcinfo arg slot or the state's
-    // result cell (compile-time invariant); branch-free by design.
-    unsafe { out.0.write(NullableDatum { value, isnull }) }
+    out.write_pair(value, isnull);
 }
 
 // Bool steps read-modify their own output (C's resv/resnull aliasing).
 #[inline(always)]
 fn read_out(out: OutRef) -> NullableDatum {
-    // SAFETY: as write_out.
-    unsafe { out.0.read() }
+    out.read()
+}
+
+/// Composite/row datum header at the start of a live detoasted image.
+#[inline(always)]
+fn heap_header(rec: &[u8]) -> &::types_tuple::HeapTupleHeaderData {
+    use ::types_tuple::HeapTupleHeaderData;
+    debug_assert!(rec.len() >= core::mem::size_of::<HeapTupleHeaderData>());
+    // caller contract — rec is a live, MAXALIGN'd composite datum image
+    // whose header prefix starts at offset 0.
+    raw_ref(rec.as_ptr() as *const HeapTupleHeaderData)
+}
+
+/// Mutable composite/row datum header at the start of a live image.
+#[inline(always)]
+fn heap_header_mut(rec: &mut [u8]) -> &mut ::types_tuple::HeapTupleHeaderData {
+    use ::types_tuple::HeapTupleHeaderData;
+    debug_assert!(rec.len() >= core::mem::size_of::<HeapTupleHeaderData>());
+    // caller contract — rec is a live exclusive composite datum image whose
+    // header prefix starts at offset 0.
+    raw_mut(rec.as_mut_ptr() as *mut HeapTupleHeaderData)
+}
+
+/// Borrow a `HeapTupleData` descriptor over a live detoasted image.
+#[inline(always)]
+fn heap_tuple<'tup>(
+    rec: &'tup [u8],
+    hdr: &::types_tuple::HeapTupleHeaderData,
+) -> ::types_tuple::HeapTupleData<'tup> {
+    use ::types_tuple::{HeapTupleData, ItemPointerData};
+    debug_assert!(rec.len() >= hdr.datum_length() as usize);
+    // SAFETY: caller contract — rec is a MAXALIGN'd detoasted composite image
+    // of datum_length() bytes starting at its HeapTupleHeaderData.
+    unsafe {
+        HeapTupleData::from_raw_parts(
+            rec.as_ptr(),
+            hdr.datum_length(),
+            ItemPointerData::invalid(),
+            ::types_core::InvalidOid,
+        )
+    }
+}
+
+/// Mark a non-null by-ref varlena datum read-only in place (expanded-object
+/// datum contract at the call sites: varlena-typed workspace/result cells).
+#[inline(always)]
+fn make_readonly_datum(value: Datum) -> Datum {
+    // SAFETY: every caller passes a non-null by-ref varlena datum from a
+    // compile-proved varlena-typed workspace/output cell (MakeReadonly,
+    // MakeReadonlyOut, AssignTmpMakeRo contracts).
+    unsafe { datum::expandeddatum::make_expanded_object_read_only_internal(value) }
 }
 
 // The interpreter: flat step array walked by a pointer cursor, loop { match }
@@ -629,7 +674,7 @@ fn run_program<'mcx>(
         cparam_arg,
         ..
     } = state;
-    let res = *resnd;
+    let res = OutRef(*resnd);
     let cparam_arg = *cparam_arg;
     let steps = steps.as_slice();
     let mut scan = slots.scan.as_deref_mut();
@@ -667,7 +712,7 @@ fn run_program<'mcx>(
     let mut step_ix: usize = 0;
     if let Some(r) = resume {
         // SAFETY: as above.
-        unsafe { res.write(r.regs) };
+        res.write(r.regs);
         step_ix = r.step as usize;
         match steps[step_ix] {
             Step::SubPlan { out, .. } => {
@@ -693,25 +738,22 @@ fn run_program<'mcx>(
         match step {
             Step::DoneReturn => {
                 // SAFETY: res is the state's live result cell.
-                return Ok(EvalOutcome::Done(unsafe { res.read() }));
+                return Ok(EvalOutcome::Done(res.read()));
             }
             Step::DoneNoReturn => return Ok(EvalOutcome::Done(NullableDatum::null())),
             Step::ParamSet { prm, out } => {
                 let r = read_out(*out);
-                // SAFETY: compile-resolved pointer into stable es_param_exec_vals.
-                unsafe {
-                    let p = prm.as_ptr();
-                    (*p).value = r.value;
-                    (*p).isnull = r.isnull;
-                    (*p).exec_plan = false;
-                }
+                let p = state_mut(*prm);
+                p.value = r.value;
+                p.isnull = r.isnull;
+                p.exec_plan = false;
             }
             Step::SubPlan { sstate, out: _ } => {
                 return Ok(EvalOutcome::Suspended(Suspension {
                     kind: SuspendKind::SubPlan(*sstate),
                     step: step_ix as u32,
                     // SAFETY: res is the state's live result cell.
-                    regs: unsafe { res.read() },
+                    regs: res.read(),
                 }));
             }
             Step::ScanFetchSome { last_var } => {
@@ -887,7 +929,7 @@ fn run_program<'mcx>(
                     .as_deref_mut()
                     .unwrap_or_else(|| no_result_slot());
                 // SAFETY: res is the state's live result cell.
-                let r = unsafe { res.read() };
+                let r = res.read();
                 assign_to_result(rslot, *resultnum, r.value, r.isnull);
             }
             Step::AssignTmpMakeRo { resultnum } => {
@@ -895,11 +937,9 @@ fn run_program<'mcx>(
                     .as_deref_mut()
                     .unwrap_or_else(|| no_result_slot());
                 // SAFETY: live result cell; non-null by-ref datum = live varlena.
-                let r = unsafe { res.read() };
+                let r = res.read();
                 let value = if !r.isnull {
-                    unsafe {
-                        datum::expandeddatum::make_expanded_object_read_only_internal(r.value)
-                    }
+                    make_readonly_datum(r.value)
                 } else {
                     r.value
                 };
@@ -909,8 +949,7 @@ fn run_program<'mcx>(
                 write_out(*out, *value, *isnull);
             }
             Step::ParamExtern { prm, out } => {
-                // SAFETY: compile-resolved pointer, portal-lived (steps.rs note).
-                let p = unsafe { prm.read() };
+                let p = cell_read(*prm);
                 write_out(*out, p.value, p.isnull);
             }
             Step::ParamExternMissing {
@@ -945,8 +984,7 @@ fn run_program<'mcx>(
                 write_out(*out, nd.value, nd.isnull);
             }
             Step::ParamExec { prm, out, paramid } => {
-                // SAFETY: compile-resolved pointer into stable es_param_exec_vals.
-                let p = unsafe { prm.read() };
+                let p = cell_read(*prm);
                 if p.exec_plan {
                     // C ExecEvalParamExec: parameter not evaluated yet — run
                     // the initplan on demand (lazy, first-fetch). The driver
@@ -955,7 +993,7 @@ fn run_program<'mcx>(
                         kind: SuspendKind::ParamExec(*paramid),
                         step: step_ix as u32,
                         // SAFETY: res is the state's live result cell.
-                        regs: unsafe { res.read() },
+                        regs: res.read(),
                     }));
                 }
                 write_out(*out, p.value, p.isnull);
@@ -1109,7 +1147,7 @@ fn run_program<'mcx>(
             }
             Step::XmlExprEval { state, out } => {
                 // SAFETY: compile-allocated state, live for the program.
-                let st = unsafe { state.as_ref() };
+                let st = state_ref(*state);
                 let (value, isnull) = crate::xmlops::eval_xml_expr(st)?;
                 write_out(*out, value, isnull);
             }
@@ -1166,27 +1204,24 @@ fn run_program<'mcx>(
                 }
             }
             Step::CaseTestVal { slot, out } => {
-                // SAFETY: compile-allocated workspace, live for 'mcx.
-                let nd = unsafe { slot.read() };
+                let nd = cell_read(*slot);
                 write_out(*out, nd.value, nd.isnull);
             }
             Step::MakeReadonly { slot } => {
-                // SAFETY: compile-allocated workspace holding a live datum.
-                unsafe {
-                    let nd = slot.read();
-                    if !nd.isnull {
-                        slot.write(NullableDatum {
-                            value: datum::expandeddatum::make_expanded_object_read_only_internal(
-                                nd.value,
-                            ),
-                            isnull: false,
-                        });
-                    }
+                let cell = state_mut(*slot);
+                let nd = *cell;
+                if !nd.isnull {
+                    // SAFETY: compile-allocated workspace holding a live by-ref
+                    // datum (the MakeReadonly step's compile contract).
+                    *cell = NullableDatum {
+                        value: make_readonly_datum(nd.value),
+                        isnull: false,
+                    };
                 }
             }
             Step::ArrayExprEval { state, out } => {
                 // SAFETY: compile-allocated state, live for 'mcx, sole access.
-                let st = unsafe { &mut *state.as_ptr() };
+                let st = state_mut(*state);
                 let r = crate::arrayops::eval_array_expr(st)?;
                 write_out(*out, r.value, r.isnull);
             }
@@ -1196,7 +1231,7 @@ fn run_program<'mcx>(
                 out,
             } => {
                 // SAFETY: as ArrayExprEval.
-                let st = unsafe { &mut *state.as_ptr() };
+                let st = state_mut(*state);
                 if !crate::arrayops::sbsref_check_subscripts(st)? {
                     write_out(*out, Datum::null(), true);
                     // SAFETY: jump targets validated < steps.len() at ready.
@@ -1206,7 +1241,7 @@ fn run_program<'mcx>(
             }
             Step::SbsrefFetch { state, slice, out } => {
                 // SAFETY: as ArrayExprEval.
-                let st = unsafe { &mut *state.as_ptr() };
+                let st = state_mut(*state);
                 let cur = read_out(*out);
                 let r = if *slice {
                     crate::arrayops::sbsref_fetch_slice(st, cur)?
@@ -1217,7 +1252,7 @@ fn run_program<'mcx>(
             }
             Step::SbsrefOld { state, out } => {
                 // SAFETY: as ArrayExprEval.
-                let st = unsafe { &mut *state.as_ptr() };
+                let st = state_mut(*state);
                 let cur = read_out(*out);
                 crate::arrayops::sbsref_fetch_old(st, cur)?;
             }
@@ -1227,7 +1262,7 @@ fn run_program<'mcx>(
                 out,
             } => {
                 // SAFETY: as ArrayExprEval.
-                let st = unsafe { &mut *state.as_ptr() };
+                let st = state_mut(*state);
                 if !crate::jsonbsubs::check_subscripts(st)? {
                     write_out(*out, Datum::null(), true);
                     // SAFETY: jump targets validated < steps.len() at ready.
@@ -1237,42 +1272,42 @@ fn run_program<'mcx>(
             }
             Step::JsonbSbsrefFetch { state, out } => {
                 // SAFETY: as ArrayExprEval.
-                let st = unsafe { &mut *state.as_ptr() };
+                let st = state_mut(*state);
                 let cur = read_out(*out);
                 let r = crate::jsonbsubs::fetch(st, cur)?;
                 write_out(*out, r.value, r.isnull);
             }
             Step::JsonbSbsrefOld { state, out } => {
                 // SAFETY: as ArrayExprEval.
-                let st = unsafe { &mut *state.as_ptr() };
+                let st = state_mut(*state);
                 let cur = read_out(*out);
                 crate::jsonbsubs::fetch_old(st, cur)?;
             }
             Step::CurrentOfExpr => return Err(current_of_unsupported()),
             Step::JsonbSbsrefAssign { state, out } => {
                 // SAFETY: as ArrayExprEval.
-                let st = unsafe { &mut *state.as_ptr() };
+                let st = state_mut(*state);
                 let cur = read_out(*out);
                 let r = crate::jsonbsubs::assign(st, cur)?;
                 write_out(*out, r.value, r.isnull);
             }
             Step::HstoreSbsrefFetch { state, out } => {
                 // SAFETY: as ArrayExprEval.
-                let st = unsafe { &mut *state.as_ptr() };
+                let st = state_mut(*state);
                 let cur = read_out(*out);
                 let r = crate::hstoresubs::fetch(st, cur)?;
                 write_out(*out, r.value, r.isnull);
             }
             Step::HstoreSbsrefAssign { state, out } => {
                 // SAFETY: as ArrayExprEval.
-                let st = unsafe { &mut *state.as_ptr() };
+                let st = state_mut(*state);
                 let cur = read_out(*out);
                 let r = crate::hstoresubs::assign(st, cur)?;
                 write_out(*out, r.value, r.isnull);
             }
             Step::SbsrefAssign { state, slice, out } => {
                 // SAFETY: as ArrayExprEval.
-                let st = unsafe { &mut *state.as_ptr() };
+                let st = state_mut(*state);
                 let cur = read_out(*out);
                 let r = if *slice {
                     crate::arrayops::sbsref_assign_slice(st, cur)?
@@ -1283,15 +1318,9 @@ fn run_program<'mcx>(
             }
             Step::Qual { jumpdone } => {
                 // SAFETY: res is the state's live result cell.
-                let r = unsafe { res.read() };
+                let r = res.read();
                 if r.isnull || !r.value.as_bool() {
-                    // SAFETY: as above.
-                    unsafe {
-                        res.write(NullableDatum {
-                            value: Datum::from_bool(false),
-                            isnull: false,
-                        })
-                    };
+                    res.write_pair(Datum::from_bool(false), false);
                     // SAFETY: jump targets validated < steps.len() at ready.
                     step_ix = *jumpdone as usize;
                     continue;
@@ -1308,13 +1337,11 @@ fn run_program<'mcx>(
                 out,
             } => {
                 if matches!(step, Step::BoolAndStepFirst { .. }) {
-                    // SAFETY: compile-allocated scratch, live for 'mcx.
-                    unsafe { anynull.write(false) };
+                    cell_write(*anynull, false);
                 }
                 let r = read_out(*out);
                 if r.isnull {
-                    // SAFETY: as above.
-                    unsafe { anynull.write(true) };
+                    cell_write(*anynull, true);
                 } else if !r.value.as_bool() {
                     // SAFETY: jump targets validated < steps.len() at ready.
                     step_ix = *jumpdone as usize;
@@ -1323,8 +1350,7 @@ fn run_program<'mcx>(
             }
             Step::BoolAndStepLast { anynull, out } => {
                 let r = read_out(*out);
-                // SAFETY: compile-allocated scratch, live for 'mcx.
-                if !r.isnull && r.value.as_bool() && unsafe { anynull.read() } {
+                if !r.isnull && r.value.as_bool() && cell_read(*anynull) {
                     write_out(*out, Datum::null(), true);
                 }
             }
@@ -1339,13 +1365,11 @@ fn run_program<'mcx>(
                 out,
             } => {
                 if matches!(step, Step::BoolOrStepFirst { .. }) {
-                    // SAFETY: compile-allocated scratch, live for 'mcx.
-                    unsafe { anynull.write(false) };
+                    cell_write(*anynull, false);
                 }
                 let r = read_out(*out);
                 if r.isnull {
-                    // SAFETY: as above.
-                    unsafe { anynull.write(true) };
+                    cell_write(*anynull, true);
                 } else if r.value.as_bool() {
                     // SAFETY: jump targets validated < steps.len() at ready.
                     step_ix = *jumpdone as usize;
@@ -1354,8 +1378,7 @@ fn run_program<'mcx>(
             }
             Step::BoolOrStepLast { anynull, out } => {
                 let r = read_out(*out);
-                // SAFETY: compile-allocated scratch, live for 'mcx.
-                if !r.isnull && !r.value.as_bool() && unsafe { anynull.read() } {
+                if !r.isnull && !r.value.as_bool() && cell_read(*anynull) {
                     write_out(*out, Datum::null(), true);
                 }
             }
@@ -1393,7 +1416,7 @@ fn run_program<'mcx>(
                 let r = read_out(*out);
                 if !r.isnull {
                     // SAFETY: compile-allocated state, sole live access.
-                    let st = unsafe { &mut *acs.as_ptr() };
+                    let st = state_mut(*acs);
                     let nd = crate::arrayops::eval_array_coerce(st, r.value)?;
                     write_out(*out, nd.value, nd.isnull);
                 }
@@ -1406,7 +1429,7 @@ fn run_program<'mcx>(
                 let r = read_out(*out);
                 if !r.isnull {
                     // SAFETY: compile-allocated state, sole live access.
-                    let st = unsafe { &mut *crs.as_ptr() };
+                    let st = state_mut(*crs);
                     let v = eval_convert_rowtype(frames, st, *frame, r.value)?;
                     write_out(*out, v, false);
                 }
@@ -1414,12 +1437,12 @@ fn run_program<'mcx>(
             Step::FieldStoreDeForm { fs, frame, out } => {
                 let r = read_out(*out);
                 // SAFETY: compile-allocated state, sole live access.
-                let st = unsafe { &mut *fs.as_ptr() };
+                let st = state_mut(*fs);
                 eval_field_store_deform(frames, st, *frame, r)?;
             }
             Step::FieldStoreForm { fs, frame, out } => {
                 // SAFETY: compile-allocated state, sole live access.
-                let st = unsafe { &mut *fs.as_ptr() };
+                let st = state_mut(*fs);
                 let v = eval_field_store_form(frames, st, *frame)?;
                 write_out(*out, v, false);
             }
@@ -1436,11 +1459,8 @@ fn run_program<'mcx>(
                 let v = if r.isnull {
                     r.value
                 } else {
-                    // SAFETY: non-null by-ref datum of a varlena-typed domain
-                    // input (compile emits this step only for typlen -1).
-                    unsafe {
-                        ::datum::expandeddatum::make_expanded_object_read_only_internal(r.value)
-                    }
+                    // compile emits MakeReadonlyOut only for typlen -1.
+                    make_readonly_datum(r.value)
                 };
                 write_out(*out, v, r.isnull);
             }
@@ -1465,13 +1485,12 @@ fn run_program<'mcx>(
                 check,
                 escontext,
             } => {
-                // SAFETY: compile-allocated scratch, live for 'mcx.
-                let r = unsafe { check.read() };
+                let r = cell_read(*check);
                 if !r.isnull && !r.value.as_bool() {
                     // SAFETY: name is a compile-copied &'mcx str; escontext as
                     // in DomainNotNull.
                     errsave(*escontext, || {
-                        domain_check_violation(*resulttype, unsafe { name.as_ref() })
+                        domain_check_violation(*resulttype, state_ref(*name))
                     })?;
                 }
             }
@@ -1480,39 +1499,35 @@ fn run_program<'mcx>(
                 nargs,
                 jumpnull,
             } => {
-                // SAFETY: args[0..nargs] live fcinfo slots; jumps ready-checked.
-                let anynull =
-                    (0..*nargs as usize).any(|i| unsafe { args.as_ptr().add(i).read().isnull });
+                let anynull = cells_slice(*args, *nargs as usize)
+                    .iter()
+                    .any(|nd| nd.isnull);
                 if anynull {
                     step_ix = *jumpnull as usize;
                     continue;
                 }
             }
             Step::AggStrictInputCheck1 { arg, jumpnull } => {
-                // SAFETY: as AggStrictInputCheck.
-                if unsafe { arg.read().isnull } {
+                if cell_read(*arg).isnull {
                     step_ix = *jumpnull as usize;
                     continue;
                 }
             }
             Step::AggPergroupNullcheck { cell, jumpnull } => {
-                // SAFETY: live once-allocated cell nodeAgg writes per row.
-                if unsafe { cell.read() } == agg_pergroup_null() {
+                if cell_read(*cell) == agg_pergroup_null() {
                     step_ix = *jumpnull as usize;
                     continue;
                 }
             }
             Step::AggOrderedMark { flag } => {
-                // SAFETY: nodeagg-owned once-allocated flag slot.
-                unsafe { flag.write(true) };
+                cell_write(*flag, true);
             }
             Step::AggPresortedTrans { hook } => {
                 // SAFETY: nodeagg-owned query-lifetime hook context.
                 unsafe { (hook.call)(hook.ctx)? };
             }
             Step::AggrefEval { value, null, out } => {
-                // SAFETY: pointers into once-allocated AggState arrays (steps.rs note).
-                let (v, n) = unsafe { (value.read(), null.read()) };
+                let (v, n) = (cell_read(*value), cell_read(*null));
                 write_out(*out, v, n);
             }
             Step::GroupingFuncEval {
@@ -1530,11 +1545,11 @@ fn run_program<'mcx>(
             } => {
                 // SAFETY: the caller's query-lifetime AggStateNode; no &mut
                 // is live across expression evaluation.
-                unsafe { agg.as_ref() }.set_current_agg(*aggref, *shared);
+                state_ref(*agg).set_current_agg(*aggref, *shared);
             }
             Step::AggSelectSet { agg, setno } => {
                 // SAFETY: as AggSetCurrent.
-                unsafe { agg.as_ref() }.select_set((*setno != u32::MAX).then_some(*setno as usize));
+                state_ref(*agg).select_set((*setno != u32::MAX).then_some(*setno as usize));
             }
             Step::AggDeserialize { call, out } => {
                 let (value, isnull) = invoke(call)?;
@@ -1554,60 +1569,45 @@ fn run_program<'mcx>(
                 write_out(*out, value, isnull);
             }
             Step::AggPlainTransByVal { call, pergroup } => {
-                // SAFETY: once-allocated stable pergroup; sole access here.
-                unsafe { agg_trans_byval(call, pergroup.as_ptr())? }
+                agg_trans_byval(call, *pergroup)?;
             }
             Step::AggPlainTransStrictByVal { call, pergroup } => {
-                // SAFETY: as AggPlainTransByVal.
-                unsafe { agg_trans_strict_byval(call, pergroup.as_ptr())? }
+                agg_trans_strict_byval(call, *pergroup)?;
             }
             Step::AggPlainTransInitStrictByVal { call, pergroup } => {
-                // SAFETY: as AggPlainTransByVal.
-                unsafe { agg_trans_init_strict_byval(call, pergroup.as_ptr())? }
+                agg_trans_init_strict_byval(call, *pergroup)?;
             }
             Step::AggTransInitStrictByValIndirect {
                 call,
                 base,
                 transno,
             } => {
-                // SAFETY: as AggTransByValIndirect.
-                unsafe {
-                    agg_trans_init_strict_byval(call, base.read().as_ptr().add(*transno as usize))?
-                }
+                agg_trans_init_strict_byval(call, pergroup_at(*base, *transno))?;
             }
             Step::AggTransByValIndirect {
                 call,
                 base,
                 transno,
             } => {
-                // SAFETY: base is a live cell nodeAgg repoints at the current
-                // group's once-allocated pergroup array before evaluation;
-                // transno < that array's length (build invariant).
-                unsafe { agg_trans_byval(call, base.read().as_ptr().add(*transno as usize))? }
+                agg_trans_byval(call, pergroup_at(*base, *transno))?;
             }
             Step::AggTransStrictByValIndirect {
                 call,
                 base,
                 transno,
             } => {
-                // SAFETY: as AggTransByValIndirect.
-                unsafe {
-                    agg_trans_strict_byval(call, base.read().as_ptr().add(*transno as usize))?
-                }
+                agg_trans_strict_byval(call, pergroup_at(*base, *transno))?;
             }
             Step::AggPlainTransInitStrictByRef {
                 call,
                 pergroup,
                 byref,
             } => {
-                // SAFETY: once-allocated stable pergroup, sole access here.
-                unsafe {
-                    let pg = pergroup.as_ptr();
-                    if (*pg).no_trans_value {
-                        agg_init_group(call, pg, *byref)?;
-                    } else if !(*pg).trans_value_is_null {
-                        agg_plain_trans_byref(call, pg, *byref)?;
-                    }
+                let pg = *pergroup;
+                if state_ref(pg).no_trans_value {
+                    agg_init_group(call, pg, *byref)?;
+                } else if !state_ref(pg).trans_value_is_null {
+                    agg_plain_trans_byref(call, pg, *byref)?;
                 }
             }
             Step::AggPlainTransStrictByRef {
@@ -1615,12 +1615,9 @@ fn run_program<'mcx>(
                 pergroup,
                 byref,
             } => {
-                // SAFETY: as AggPlainTransInitStrictByRef.
-                unsafe {
-                    let pg = pergroup.as_ptr();
-                    if !(*pg).trans_value_is_null {
-                        agg_plain_trans_byref(call, pg, *byref)?;
-                    }
+                let pg = *pergroup;
+                if !state_ref(pg).trans_value_is_null {
+                    agg_plain_trans_byref(call, pg, *byref)?;
                 }
             }
             Step::AggPlainTransByRef {
@@ -1628,8 +1625,7 @@ fn run_program<'mcx>(
                 pergroup,
                 byref,
             } => {
-                // SAFETY: as AggPlainTransInitStrictByRef.
-                unsafe { agg_plain_trans_byref(call, pergroup.as_ptr(), *byref)? }
+                agg_plain_trans_byref(call, *pergroup, *byref)?;
             }
             Step::AggTransInitStrictByRefIndirect {
                 call,
@@ -1637,14 +1633,11 @@ fn run_program<'mcx>(
                 transno,
                 byref,
             } => {
-                // SAFETY: as AggTransByValIndirect + AggPlainTransByRef.
-                unsafe {
-                    let pg = base.read().as_ptr().add(*transno as usize);
-                    if (*pg).no_trans_value {
-                        agg_init_group(call, pg, *byref)?;
-                    } else if !(*pg).trans_value_is_null {
-                        agg_plain_trans_byref(call, pg, *byref)?;
-                    }
+                let pg = pergroup_at(*base, *transno);
+                if state_ref(pg).no_trans_value {
+                    agg_init_group(call, pg, *byref)?;
+                } else if !state_ref(pg).trans_value_is_null {
+                    agg_plain_trans_byref(call, pg, *byref)?;
                 }
             }
             Step::AggTransStrictByRefIndirect {
@@ -1653,12 +1646,9 @@ fn run_program<'mcx>(
                 transno,
                 byref,
             } => {
-                // SAFETY: as AggTransInitStrictByRefIndirect.
-                unsafe {
-                    let pg = base.read().as_ptr().add(*transno as usize);
-                    if !(*pg).trans_value_is_null {
-                        agg_plain_trans_byref(call, pg, *byref)?;
-                    }
+                let pg = pergroup_at(*base, *transno);
+                if !state_ref(pg).trans_value_is_null {
+                    agg_plain_trans_byref(call, pg, *byref)?;
                 }
             }
             Step::AggTransByRefIndirect {
@@ -1667,11 +1657,8 @@ fn run_program<'mcx>(
                 transno,
                 byref,
             } => {
-                // SAFETY: as AggTransInitStrictByRefIndirect.
-                unsafe {
-                    let pg = base.read().as_ptr().add(*transno as usize);
-                    agg_plain_trans_byref(call, pg, *byref)?
-                }
+                let pg = pergroup_at(*base, *transno);
+                agg_plain_trans_byref(call, pg, *byref)?;
             }
             Step::HashDatumSetInitVal { init_value, out } => {
                 write_out(*out, *init_value, false);
@@ -1687,7 +1674,7 @@ fn run_program<'mcx>(
                 jumpdone,
                 out,
             } => {
-                if step_hash_datum_first_strict(call, *out, OutRef(res))? {
+                if step_hash_datum_first_strict(call, *out, res)? {
                     // SAFETY: jump targets validated < steps.len() at ready.
                     step_ix = *jumpdone as usize;
                     continue;
@@ -1699,7 +1686,7 @@ fn run_program<'mcx>(
                 jumpdone,
                 out,
             } => {
-                if step_hash_datum_next32_strict(call, *iresult, *out, OutRef(res))? {
+                if step_hash_datum_next32_strict(call, *iresult, *out, res)? {
                     // SAFETY: jump targets validated < steps.len() at ready.
                     step_ix = *jumpdone as usize;
                     continue;
@@ -1872,21 +1859,20 @@ fn run_program<'mcx>(
                 ..
             } => {
                 let nd = read_var(need_slot(&mut outer), *attnum);
-                // SAFETY: as ScanVarFuncStrict2 + AggTransByValIndirect.
-                unsafe {
-                    call.set_arg(*argno as usize, nd);
-                    let pg = pgbase.read().as_ptr().add(*transno as usize);
-                    call.set_arg(
-                        0,
-                        NullableDatum {
-                            value: (*pg).trans_value,
-                            isnull: (*pg).trans_value_is_null,
-                        },
-                    );
-                    let (value, isnull) = invoke2(call)?;
-                    (*pg).trans_value = value;
-                    (*pg).trans_value_is_null = isnull;
-                }
+                call.set_arg(*argno as usize, nd);
+                let pg = pergroup_at(*pgbase, *transno);
+                let cur = state_ref(pg);
+                call.set_arg(
+                    0,
+                    NullableDatum {
+                        value: cur.trans_value,
+                        isnull: cur.trans_value_is_null,
+                    },
+                );
+                let (value, isnull) = invoke2(call)?;
+                let pg = state_mut(pg);
+                pg.trans_value = value;
+                pg.trans_value_is_null = isnull;
             }
             Step::AssignScanVar2 {
                 attnum1,
@@ -2014,20 +2000,19 @@ fn run_program<'mcx>(
                 base,
                 transno,
             } => {
-                // SAFETY: as AggTransByValIndirect; thin callee never sets isnull.
-                unsafe {
-                    let pg = base.read().as_ptr().add(*transno as usize);
-                    if !(*pg).trans_value_is_null {
-                        call.set_arg(
-                            0,
-                            NullableDatum {
-                                value: (*pg).trans_value,
-                                isnull: false,
-                            },
-                        );
-                        (*pg).trans_value = invoke_thin(call)?;
-                        (*pg).trans_value_is_null = false;
-                    }
+                let pg = pergroup_at(*base, *transno);
+                if !state_ref(pg).trans_value_is_null {
+                    call.set_arg(
+                        0,
+                        NullableDatum {
+                            value: state_ref(pg).trans_value,
+                            isnull: false,
+                        },
+                    );
+                    let value = invoke_thin(call)?;
+                    let pg = state_mut(pg);
+                    pg.trans_value = value;
+                    pg.trans_value_is_null = false;
                 }
             }
             Step::NotDistinct { call, out } => {
@@ -2071,17 +2056,15 @@ fn eval_scalar_array_op(
     let p = arr.value.as_usize() as *const u8;
     // DatumGetArrayTypeP: borrow in place on an inline 4-byte header, else
     // detoast/unpack a copy into the armed per-eval result context (C's
-    // CurrentMemoryContext at eval).
-    // SAFETY: non-null array datum addresses a live varlena.
-    let img: &[u8] = unsafe {
-        if ::types_tuple::varatt::varatt_is_4b_u(p) {
-            core::slice::from_raw_parts(p, ::types_tuple::varatt::varsize_any(p))
-        } else {
-            let raw = core::slice::from_raw_parts(p, ::types_tuple::varatt::varsize_any(p));
-            let mcx = crate::steps::fcinfo_mut(call.fcinfo, call.nargs).result_mcx();
-            let flat = ::detoast_seams::detoast_attr::call(mcx, raw)?;
-            &*(flat.leak() as *const [u8])
-        }
+    // CurrentMemoryContext at eval). Datum-pointer contract: p is a live
+    // non-null array varlena.
+    let img: &[u8] = if datum_is_4b_u(p) {
+        datum_image_bytes(p)
+    } else {
+        let raw = datum_image_bytes(p);
+        let mcx = call.fcinfo_mut().result_mcx();
+        let flat = ::detoast_seams::detoast_attr::call(mcx, raw)?;
+        leaked_bytes(flat)
     };
     let (ndim, dims, _lbs) = ::arrayfuncs::foundation::read_dims_lbounds(img);
     let mut nitems = 1i64;
@@ -2118,8 +2101,7 @@ fn eval_scalar_array_op(
             (Datum::null(), true)
         } else {
             off = ::arrayfuncs::foundation::att_align_nominal(off, typalign);
-            // SAFETY: off stays within the VARSIZE image per the array layout.
-            let ep = unsafe { img.as_ptr().add(off) };
+            let ep = slice_ptr_at(img, off);
             let elt = ::arrayfuncs::foundation::fetch_att(ep, typbyval, typlen as i32);
             off = ::arrayfuncs::foundation::att_addlength_pointer(off, typlen as i32, ep);
             (elt, false)
@@ -2226,15 +2208,12 @@ fn eval_hashed_scalar_array_op(
         let p = arr.value.as_usize() as *const u8;
         // DatumGetArrayTypeP (as the non-hashed SAOP walk): borrow in place on
         // an inline 4-byte header, else detoast/unpack into the table's mcx.
-        // SAFETY: non-null array datum addresses a live varlena.
-        let img: &[u8] = unsafe {
-            if ::types_tuple::varatt::varatt_is_4b_u(p) {
-                core::slice::from_raw_parts(p, ::types_tuple::varatt::varsize_any(p))
-            } else {
-                let raw = core::slice::from_raw_parts(p, ::types_tuple::varatt::varsize_any(p));
-                let flat = ::detoast_seams::detoast_attr::call(*tab.map.allocator(), raw)?;
-                &*(flat.leak() as *const [u8])
-            }
+        let img: &[u8] = if datum_is_4b_u(p) {
+            datum_image_bytes(p)
+        } else {
+            let raw = datum_image_bytes(p);
+            let flat = ::detoast_seams::detoast_attr::call(*tab.map.allocator(), raw)?;
+            leaked_bytes(flat)
         };
         let (ndim, dims, _lbs) = ::arrayfuncs::foundation::read_dims_lbounds(img);
         let mut nitems = 1i64;
@@ -2258,8 +2237,7 @@ fn eval_hashed_scalar_array_op(
                 tab.has_nulls = true;
             } else {
                 off = ::arrayfuncs::foundation::att_align_nominal(off, typalign);
-                // SAFETY: off stays within the VARSIZE image per the array layout.
-                let ep = unsafe { img.as_ptr().add(off) };
+                let ep = slice_ptr_at(img, off);
                 let elt = ::arrayfuncs::foundation::fetch_att(ep, typbyval, typlen as i32);
                 off = ::arrayfuncs::foundation::att_addlength_pointer(off, typlen as i32, ep);
 
@@ -2306,8 +2284,7 @@ fn eval_hashed_scalar_array_op(
                     NullableDatum::null()
                 } else {
                     off = ::arrayfuncs::foundation::att_align_nominal(off, typalign);
-                    // SAFETY: off stays within the VARSIZE image per the array layout.
-                    let ep = unsafe { img.as_ptr().add(off) };
+                    let ep = slice_ptr_at(img, off);
                     let elt = ::arrayfuncs::foundation::fetch_att(ep, typbyval, typlen as i32);
                     off = ::arrayfuncs::foundation::att_addlength_pointer(off, typlen as i32, ep);
                     NullableDatum {
@@ -2410,8 +2387,7 @@ fn eval_row_expr(
     // SAFETY: the argless frame's fcinfo image is live; armed per eval.
     let mcx = f.result_mcx();
     let n = nelems as usize;
-    // SAFETY: n scratch slots written by the element steps just executed.
-    let src = unsafe { core::slice::from_raw_parts(elems.as_ptr(), n) };
+    let src = cells_slice(elems, n);
     let mut values: ::mcx::PgVec<'_, Datum> = ::mcx::vec_with_capacity_in(mcx, n)?;
     let mut nulls: ::mcx::PgVec<'_, bool> = ::mcx::vec_with_capacity_in(mcx, n)?;
     for nd in src {
@@ -2419,7 +2395,7 @@ fn eval_row_expr(
         nulls.push(nd.isnull);
     }
     // SAFETY: the compile-time blessed tupdesc is plan-mcx-lived.
-    let desc = unsafe { desc.as_ref() };
+    let desc = state_ref(desc);
     let tuple = ::heaptuple::heap_form_tuple(mcx, desc, &values, &nulls)?;
     // Composite Datums must not carry external toast pointers
     // (C HeapTupleHeaderGetDatum, execTuples.c:2413).
@@ -2444,7 +2420,7 @@ fn eval_json_constructor_step(
     out: crate::steps::OutRef,
 ) -> PgResult<()> {
     // SAFETY: plan-mcx state, exclusive during this step.
-    let jc = unsafe { jcstate.as_ref() };
+    let jc = state_ref(jcstate);
     let (value, isnull) = eval_json_constructor(frames, jc, frame)?;
     write_out(out, value, isnull);
     Ok(())
@@ -2479,26 +2455,19 @@ fn eval_json_constructor(
 ) -> PgResult<(Datum, bool)> {
     use ::types_nodes::JsonConstructorType as JC;
     let f = &mut frames[frame as usize];
-    // SAFETY: the argless frame's fcinfo image is live; armed per eval.
     let mcx = f.result_mcx();
     let n = jc.nargs as usize;
-    // SAFETY: n compile-allocated slots, written by the arg steps just run;
-    // values/nulls are same-size split scratch (exclusive during this step).
-    unsafe {
-        let src = core::slice::from_raw_parts(jc.slots.as_ptr(), n);
-        for (i, nd) in src.iter().enumerate() {
-            jc.values.as_ptr().add(i).write(nd.value);
-            jc.nulls.as_ptr().add(i).write(nd.isnull);
-        }
+    // n compile-allocated slots, written by the arg steps just run; values
+    // and nulls are same-size split scratch (exclusive during this step).
+    let src = cells_slice(jc.slots, n);
+    for (i, nd) in src.iter().enumerate() {
+        cell_write(cell_at(jc.values, i), nd.value);
+        cell_write(cell_at(jc.nulls, i), nd.isnull);
     }
-    // SAFETY: just initialized above / at compile.
-    let (values, nulls, types) = unsafe {
-        (
-            core::slice::from_raw_parts(jc.values.as_ptr(), n),
-            core::slice::from_raw_parts(jc.nulls.as_ptr(), n),
-            core::slice::from_raw_parts(jc.types.as_ptr(), n),
-        )
-    };
+    // Just initialized above / at compile.
+    let values = cells_slice(jc.values, n);
+    let nulls = cells_slice(jc.nulls, n);
+    let types = cells_slice(jc.types, n);
 
     match jc.ctor_type {
         JC::JSCTOR_JSON_ARRAY => {
@@ -2553,8 +2522,7 @@ fn eval_json_constructor(
                         "JSCTOR_JSON_SCALAR jsonb carrier missing at eval",
                     ));
                 };
-                // SAFETY: compile-resolved carrier, exclusive during this step.
-                let cat = unsafe { &mut *cat_ptr.as_ptr() };
+                let cat = state_mut(cat_ptr);
                 Ok((
                     image_datum(::adt_jsonb::tojsonb::datum_to_jsonb_cat(
                         mcx, values[0], cat,
@@ -2567,8 +2535,7 @@ fn eval_json_constructor(
                         "JSCTOR_JSON_SCALAR json carrier missing at eval",
                     ));
                 };
-                // SAFETY: compile-resolved carrier, exclusive during this step.
-                let cat = unsafe { &mut *cat_ptr.as_ptr() };
+                let cat = state_mut(cat_ptr);
                 Ok((
                     varlena_datum(::adt_json::tojson::datum_to_json_cat(mcx, values[0], cat)?),
                     false,
@@ -2582,7 +2549,7 @@ fn eval_json_constructor(
                 return Ok((Datum::null(), true));
             }
             // SAFETY: values[0] is a live text datum from the arg step.
-            let text = unsafe { ::types_fmgr::datum_varlena_packed(values[0], mcx)? };
+            let text = packed_varlena(values[0], mcx)?;
             let js = text.data();
             if jc.is_jsonb {
                 let image =
@@ -2606,33 +2573,40 @@ fn eval_json_constructor(
 
 /// C DatumGetJsonbP/DatumGetJsonPathP: detoast; short varlenas expand to an
 /// aligned 4B-header copy (containers hold int32 words).
-/// # Safety
-/// `d` is a live by-ref varlena datum readable through its header.
-unsafe fn varlena_image_4b<'m>(mcx: ::mcx::Mcx<'m>, d: Datum) -> PgResult<&'m [u8]> {
-    use ::types_tuple::varatt;
+///
+/// Audited boundary: the compile-emitted JsonExprPath sub-expression steps
+/// write live by-ref jsonb/jsonpath varlena datums into `formatted_expr` /
+/// `pathspec` (compile contract); `d` therefore addresses a live varlena.
+fn varlena_image_4b<'m>(mcx: ::mcx::Mcx<'m>, d: Datum) -> PgResult<&'m [u8]> {
     let p = d.as_usize() as *const u8;
-    // SAFETY: forwarded caller contract.
-    unsafe {
-        if varatt::varatt_is_1b_e(p) || (!varatt::varatt_is_1b(p) && !varatt::varatt_is_4b_u(p)) {
-            let image = core::slice::from_raw_parts(p, varatt::varsize_any(p));
-            Ok(detoast_seams::detoast_attr::call(mcx, image)?.leak())
-        } else if varatt::varatt_is_1b(p) {
-            let payload = core::slice::from_raw_parts(
-                p.add(varatt::VARHDRSZ_SHORT),
-                varatt::varsize_1b(p) - varatt::VARHDRSZ_SHORT,
-            );
+    if let Some(payload) = datum_plain_payload(p) {
+        if datum_is_4b_u(p) {
+            Ok(datum_image_bytes(p))
+        } else {
             let mut v: ::mcx::PgVec<'m, u8> =
-                ::mcx::vec_with_capacity_in(mcx, ::datum::varlena::VARHDRSZ + payload.len())?;
+                ::mcx::vec_with_capacity_in(mcx, ::datum::VARHDRSZ + payload.len())?;
             ::mcx::vec_append_bytes(
                 &mut v,
                 &::datum::varlena::set_varsize_4b(::datum::varlena::VARHDRSZ + payload.len()),
             )?;
             ::mcx::vec_append_bytes(&mut v, payload)?;
             Ok(v.leak())
-        } else {
-            Ok(core::slice::from_raw_parts(p, varatt::varsize_4b(p)))
         }
+    } else {
+        let image = datum_image_bytes(p);
+        Ok(detoast_seams::detoast_attr::call(mcx, image)?.leak())
     }
+}
+
+/// Audited boundary for `datum_varlena_packed` calls from JSON steps whose
+/// input cells hold live text/json datums written by the preceding arg steps.
+#[inline(always)]
+fn packed_varlena<'m>(
+    d: Datum,
+    mcx: ::mcx::Mcx<'m>,
+) -> PgResult<::types_fmgr::getarg::PackedVarlena<'m>> {
+    // SAFETY: caller contract — d is a live by-ref text/json varlena datum.
+    unsafe { ::types_fmgr::datum_varlena_packed(d, mcx) }
 }
 
 fn cstring_in<'m>(mcx: ::mcx::Mcx<'m>, bytes: &[u8]) -> PgResult<::mcx::PgVec<'m, u8>> {
@@ -2707,12 +2681,11 @@ fn eval_json_expr_path(
 
     // The input fn's fcinfo context points into this state: no reference may
     // live across invoke(); every access below is a short-scoped borrow.
-    let jsp = jsestate.as_ptr();
     let f = &mut frames[frame as usize];
     // SAFETY: the argless frame's fcinfo image is live; armed per eval.
     let mcx = f.result_mcx();
 
-    // SAFETY: compile-allocated state; shared borrow of Copy fields, ends here.
+    // Compile-allocated state; shared borrow of Copy fields, ends here.
     let (
         op,
         formatted,
@@ -2733,8 +2706,8 @@ fn eval_json_expr_path(
         jump_empty,
         jump_eval_coercion,
         jump_end,
-    ) = unsafe {
-        let js = &*jsp;
+    ) = {
+        let js = state_ref(jsestate);
         (
             js.op,
             js.formatted_expr,
@@ -2760,14 +2733,13 @@ fn eval_json_expr_path(
 
     debug_assert!(!formatted.isnull && !pathspec.isnull);
     // SAFETY: by-ref jsonb/jsonpath datums written by the sub-expr steps just run.
-    let doc_image = unsafe { varlena_image_4b(mcx, formatted.value) }?;
+    let doc_image = varlena_image_4b(mcx, formatted.value)?;
     // SAFETY: as above.
-    let path_image = unsafe { varlena_image_4b(mcx, pathspec.value) }?;
+    let path_image = varlena_image_4b(mcx, pathspec.value)?;
     let doc = &doc_image[::datum::varlena::VARHDRSZ..];
 
-    // SAFETY: short-scoped exclusive borrow of the live state.
-    unsafe {
-        let js = &mut *jsp;
+    {
+        let js = state_mut(jsestate);
         js.error = NullableDatum {
             value: Datum::null(),
             isnull: false,
@@ -2779,22 +2751,20 @@ fn eval_json_expr_path(
         js.escontext.ctx = ::types_error::SoftErrorContext::new(false);
     }
 
-    // SAFETY: parallel compile-allocated nvars-long arrays; cells were written
-    // by the PASSING arg steps just run.
-    let vars: &[::adt_jsonpath_exec::JsonPathVariable<'static>] = unsafe {
-        for i in 0..nvars {
-            let cell = var_cells.as_ptr().add(i).read();
-            let v = &mut *vars_p.as_ptr().add(i);
-            v.value = cell.value;
-            v.isnull = cell.isnull;
-        }
-        core::slice::from_raw_parts(vars_p.as_ptr(), nvars)
-    };
+    // Parallel compile-allocated nvars-long arrays; cells were written by the
+    // passing arg steps just run.
+    for i in 0..nvars {
+        let cell = cell_read(cell_at(var_cells, i));
+        let v = state_mut(cell_at(vars_p, i));
+        v.value = cell.value;
+        v.isnull = cell.isnull;
+    }
+    let vars: &[::adt_jsonpath_exec::JsonPathVariable<'static>] = cells_slice(vars_p, nvars);
 
     let soft = !throw_error;
     let column_name: Option<&str> = column_name_p.map(|p| {
         // SAFETY: node-arena str restamped at compile; outlives the program.
-        unsafe { p.as_ref() }
+        state_ref(p)
     });
     let mut error = false;
     let mut empty = false;
@@ -2914,8 +2884,7 @@ fn eval_json_expr_path(
         }
         let (v, _) = invoke(&call)?;
         write_out(out, v, false);
-        // SAFETY: short-scoped shared borrow after the call completed.
-        if unsafe { (*jsp).escontext.ctx.error_occurred() } {
+        if state_ref(jsestate).escontext.ctx.error_occurred() {
             error = true;
         }
     }
@@ -2926,8 +2895,8 @@ fn eval_json_expr_path(
         write_out(out, Datum::null(), true);
         if let Some(on_empty_btype) = on_empty_btype {
             if on_empty_btype != JBT::JSON_BEHAVIOR_ERROR {
-                unsafe {
-                    let js = &mut *jsp;
+                {
+                    let js = state_mut(jsestate);
                     js.empty.value = Datum::from_bool(true);
                     js.escontext.ctx = ::types_error::SoftErrorContext::new(true);
                 }
@@ -2938,8 +2907,8 @@ fn eval_json_expr_path(
                 } as u32);
             }
         } else if on_error_btype != JBT::JSON_BEHAVIOR_ERROR {
-            unsafe {
-                let js = &mut *jsp;
+            {
+                let js = state_mut(jsestate);
                 js.error.value = Datum::from_bool(true);
                 js.escontext.ctx = ::types_error::SoftErrorContext::new(true);
             }
@@ -2956,8 +2925,8 @@ fn eval_json_expr_path(
     if error {
         debug_assert!(soft);
         write_out(out, Datum::null(), true);
-        unsafe {
-            let js = &mut *jsp;
+        {
+            let js = state_mut(jsestate);
             js.error.value = Datum::from_bool(true);
             js.escontext.ctx = ::types_error::SoftErrorContext::new(true);
         }
@@ -2986,13 +2955,13 @@ fn eval_json_coercion(
 ) -> PgResult<()> {
     // SAFETY: compile-allocated state, exclusive during this step (the
     // json_populate_type cache fills on first eval).
-    let st = unsafe { &mut *jc.as_ptr() };
+    let st = state_mut(jc);
     let f = &mut frames[frame as usize];
     // SAFETY: the argless frame's fcinfo image is live; armed per eval.
     let mcx = f.result_mcx();
     // SAFETY: the owning JsonExprState's compile-armed ErrorSaveNode,
     // exclusive during this step.
-    let mut esc = st.escontext.map(|p| unsafe { &mut *p.as_ptr() });
+    let mut esc = st.escontext.map(state_mut);
 
     if st.exists_coerce {
         let cur = read_out(out);
@@ -3058,7 +3027,7 @@ fn eval_json_coercion_finish(
     out: crate::steps::OutRef,
 ) -> PgResult<()> {
     // SAFETY: compile-allocated state, exclusive during this step.
-    let js = unsafe { &mut *jsestate.as_ptr() };
+    let js = state_mut(jsestate);
     if !js.escontext.ctx.error_occurred() {
         return Ok(());
     }
@@ -3133,7 +3102,7 @@ fn eval_is_json(
 
     if exprtype == TEXTOID || exprtype == JSONOID {
         // SAFETY: js is a live text/json varlena from the arg step.
-        let text = unsafe { ::types_fmgr::datum_varlena_packed(js, mcx)? };
+        let text = packed_varlena(js, mcx)?;
         let json = text.data();
         let mut res = if item_type == JT::JS_TYPE_ANY {
             true
@@ -3204,13 +3173,11 @@ fn eval_field_select(
     frame: u32,
     value: Datum,
 ) -> PgResult<(Datum, bool)> {
-    use ::types_tuple::{HeapTupleData, HeapTupleHeaderData, ItemPointerData};
     let f = &mut frames[frame as usize];
     // SAFETY: the argless frame's fcinfo image is live; armed per eval.
     let mcx = f.result_mcx();
     let p = value.as_usize() as *const u8;
-    // SAFETY: non-null composite datum per the FieldSelect contract.
-    if unsafe { ::types_tuple::varatt::varatt_is_external_expanded(p) } {
+    if datum_is_external_expanded(p) {
         // Expanded-record fastpath: no flattening; seam because
         // adt_expandedrecord depends back on execexpr via adt_domains.
         return ::expandedrecord_seams::expanded_record_field_select::call(
@@ -3219,23 +3186,17 @@ fn eval_field_select(
             resulttype,
         );
     }
-    // SAFETY: a live varlena-headed composite image.
-    let total = unsafe { ::types_tuple::varatt::varsize_any(p) };
-    // SAFETY: `total` readable bytes at p, per the datum contract.
-    let raw = unsafe { core::slice::from_raw_parts(p, total) };
+    // A live varlena-headed composite image, per the datum contract.
+    let raw = datum_image_bytes(p);
     // C PG_DETOAST_DATUM: a plain 4B image is used in place; a detoasted copy
     // stays in the per-eval context because the returned field may borrow it.
-    // C PG_DETOAST_DATUM: a plain 4B image is used in place; a detoasted copy
-    // stays in the per-eval context because the returned field may borrow it.
-    let rec: &[u8] = if unsafe { ::types_tuple::varatt::varatt_is_4b_u(p) } {
+    let rec: &[u8] = if datum_is_4b_u(p) {
         raw
     } else {
         ::detoast_seams::detoast_attr::call(mcx, raw)?.leak()
     };
-    // SAFETY: detoasted composite image; header prefix is in bounds.
-    let hdr = unsafe { &*(rec.as_ptr() as *const HeapTupleHeaderData) };
-    // SAFETY: compile-allocated state, single-threaded interpreter.
-    let tupdesc = row_cache_desc(unsafe { &mut *rn.as_ptr() }, hdr.type_id(), hdr.typmod())?;
+    let hdr = heap_header(rec);
+    let tupdesc = row_cache_desc(state_mut(rn), hdr.type_id(), hdr.typmod())?;
     // C ExecEvalFieldSelect (execExprInterp.c:3770-3792), heap-composite leg.
     if fieldnum <= 0 {
         return Err(::types_error::PgError::error(format!(
@@ -3271,15 +3232,7 @@ fn eval_field_select(
                 .into(),
         );
     }
-    // SAFETY: MAXALIGN'd detoasted image of datum_length() bytes.
-    let tuple = unsafe {
-        HeapTupleData::from_raw_parts(
-            rec.as_ptr(),
-            hdr.datum_length(),
-            ItemPointerData::invalid(),
-            ::types_core::InvalidOid,
-        )
-    };
+    let tuple = heap_tuple(rec, hdr);
     let mut isnull = false;
     // SAFETY: fieldnum validated against the tuple's descriptor above.
     let v = unsafe { ::types_tuple::heap_getattr(&tuple, fieldnum as i32, tupdesc, &mut isnull) };
@@ -3298,25 +3251,15 @@ fn eval_convert_rowtype(
     frame: u32,
     value: Datum,
 ) -> PgResult<Datum> {
-    use ::types_tuple::{HeapTupleData, HeapTupleHeaderData, ItemPointerData};
     let f = &mut frames[frame as usize];
     // SAFETY: the argless frame's fcinfo image is live; armed per eval.
     let mcx = f.result_mcx();
     let p = value.as_usize() as *const u8;
-    // SAFETY: non-null composite datum; detoast covers short/compressed forms.
-    let raw = unsafe { core::slice::from_raw_parts(p, ::types_tuple::varatt::varsize_any(p)) };
+    // Non-null composite datum; detoast covers short/compressed forms.
+    let raw = datum_image_bytes(p);
     let rec = ::detoast_seams::detoast_attr::call(mcx, raw)?;
-    // SAFETY: detoasted composite image; header prefix is in bounds.
-    let hdr = unsafe { &*(rec.as_ptr() as *const HeapTupleHeaderData) };
-    // SAFETY: MAXALIGN'd detoasted image of datum_length() bytes.
-    let tuple = unsafe {
-        HeapTupleData::from_raw_parts(
-            rec.as_ptr(),
-            hdr.datum_length(),
-            ItemPointerData::invalid(),
-            ::types_core::InvalidOid,
-        )
-    };
+    let hdr = heap_header(&rec);
+    let tuple = heap_tuple(&rec, hdr);
     let (indesc, in_id) = convert_rowtype_tupdesc(st.inputtype)?;
     let (outdesc, out_id) = convert_rowtype_tupdesc(st.outputtype)?;
     if st.descriptor_ids != Some((in_id, out_id)) {
@@ -3326,7 +3269,7 @@ fn eval_convert_rowtype(
     let result = match st.map {
         Some(map) => {
             // SAFETY: plan-mcx map slice.
-            let map = unsafe { map.as_ref() };
+            let map = state_ref(map);
             let innatts = indesc.natts as usize;
             let mut invalues: ::mcx::PgVec<'_, Datum> = ::mcx::vec_with_capacity_in(mcx, innatts)?;
             let mut innulls: ::mcx::PgVec<'_, bool> = ::mcx::vec_with_capacity_in(mcx, innatts)?;
@@ -3417,10 +3360,8 @@ fn eval_field_store_deform(
     frame: u32,
     r: NullableDatum,
 ) -> PgResult<()> {
-    use ::types_tuple::{HeapTupleData, HeapTupleHeaderData, ItemPointerData};
     let n = st.ncolumns as usize;
-    // SAFETY: compile-allocated workspace of ncolumns slots, sole live access.
-    let columns = unsafe { core::slice::from_raw_parts_mut(st.columns.as_ptr(), n) };
+    let columns = cells_slice_mut(st.columns, n);
     if r.isnull {
         for c in columns {
             *c = NullableDatum {
@@ -3434,22 +3375,13 @@ fn eval_field_store_deform(
     // SAFETY: the argless frame's fcinfo image is live; armed per eval.
     let mcx = f.result_mcx();
     let p = r.value.as_usize() as *const u8;
-    // SAFETY: non-null composite datum; detoast covers short/compressed forms.
-    let raw = unsafe { core::slice::from_raw_parts(p, ::types_tuple::varatt::varsize_any(p)) };
+    // Non-null composite datum; detoast covers short/compressed forms.
+    let raw = datum_image_bytes(p);
     // Leaked into the per-eval mcx: the deformed column datums reference the
     // detoasted image until FIELDSTORE_FORM copies them out.
     let rec = ::detoast_seams::detoast_attr::call(mcx, raw)?.leak();
-    // SAFETY: detoasted composite image; header prefix is in bounds.
-    let hdr = unsafe { &*(rec.as_ptr() as *const HeapTupleHeaderData) };
-    // SAFETY: MAXALIGN'd detoasted image of datum_length() bytes.
-    let tuple = unsafe {
-        HeapTupleData::from_raw_parts(
-            rec.as_ptr(),
-            hdr.datum_length(),
-            ItemPointerData::invalid(),
-            ::types_core::InvalidOid,
-        )
-    };
+    let hdr = heap_header(rec);
+    let tuple = heap_tuple(rec, hdr);
     let desc = field_store_tupdesc(st)?;
     if desc.natts as usize > n {
         return Err(::types_error::PgError::error(format!(
@@ -3488,8 +3420,7 @@ fn eval_field_store_form(
     // SAFETY: the argless frame's fcinfo image is live; armed per eval.
     let mcx = f.result_mcx();
     let n = st.ncolumns as usize;
-    // SAFETY: workspace written by DEFORM + the per-field steps just executed.
-    let src = unsafe { core::slice::from_raw_parts(st.columns.as_ptr(), n) };
+    let src = cells_slice(st.columns, n);
     let mut values: ::mcx::PgVec<'_, Datum> = ::mcx::vec_with_capacity_in(mcx, n)?;
     let mut nulls: ::mcx::PgVec<'_, bool> = ::mcx::vec_with_capacity_in(mcx, n)?;
     for nd in src {
@@ -3523,8 +3454,7 @@ fn eval_array_expr(
     // SAFETY: the argless frame's fcinfo image is live; armed per eval.
     let mcx = f.result_mcx();
     let n = nelems as usize;
-    // SAFETY: n scratch slots written by the element steps just executed.
-    let src = unsafe { core::slice::from_raw_parts(elems.as_ptr(), n) };
+    let src = cells_slice(elems, n);
     let mut values: ::mcx::PgVec<'_, Datum> = ::mcx::vec_with_capacity_in(mcx, n)?;
     let mut nulls: ::mcx::PgVec<'_, bool> = ::mcx::vec_with_capacity_in(mcx, n)?;
     for nd in src {
@@ -3551,9 +3481,9 @@ fn eval_array_expr(
 #[inline(always)]
 fn invoke2(call: &crate::steps::Call2) -> PgResult<(Datum, bool)> {
     // SAFETY: 'mcx-live mcx-boxed FmgrInfo + fcinfo image; sole references.
-    let flinfo = unsafe { &mut *call.flinfo.as_ptr() };
+    let flinfo = call.flinfo_mut();
     let fn_addr = flinfo.fn_addr();
-    let fcinfo = unsafe { fcinfo_mut(call.fcinfo, 2) };
+    let fcinfo = call.fcinfo_mut();
     fcinfo.isnull = false;
     let d = fn_addr(Some(flinfo), fcinfo)?;
     Ok((d, fcinfo.isnull))
@@ -3612,70 +3542,81 @@ pub(crate) fn invoke_fusage(call: &FuncCall) -> PgResult<(Datum, bool)> {
 pub(crate) fn invoke(call: &FuncCall) -> PgResult<(Datum, bool)> {
     // SAFETY: 'mcx-live mcx-boxed FmgrInfo + fcinfo image; sole references
     // during the call.
-    let flinfo = unsafe { &mut *call.flinfo.as_ptr() };
+    let flinfo = call.flinfo_mut();
     let fn_addr = flinfo.fn_addr();
-    let fcinfo = unsafe { fcinfo_mut(call.fcinfo, call.nargs) };
+    let fcinfo = call.fcinfo_mut();
     fcinfo.isnull = false;
     let d = fn_addr(Some(flinfo), fcinfo)?;
     Ok((d, fcinfo.isnull))
 }
 
-// C ExecAggInitGroup. SAFETY contract: live >=2-arg fcinfo image, `pg` the
+/// Resolve an indirect `AggPerGroup` cell from its repointed base cell.
+///
+/// Audited boundary: `base` is nodeAgg's live repointed `AggStatePerGroup`
+/// array pointer, and `transno` is a compile-validated index into that array
+/// (steps.rs `AggTrans*Indirect` notes).
+#[inline(always)]
+fn pergroup_at(base: NonNull<NonNull<AggPerGroup>>, transno: u16) -> NonNull<AggPerGroup> {
+    cell_at(cell_read(base), transno as usize)
+}
+
+// C ExecAggInitGroup. Audited boundary: live >=2-arg fcinfo image, `pg` the
 // sole live pergroup pointer, `byref.agg` a live AggStateNode.
-unsafe fn agg_init_group(
-    call: &FuncCall,
-    pg: *mut crate::steps::AggPerGroup,
-    byref: crate::steps::AggByRef,
-) -> PgResult<()> {
-    // SAFETY: forwarded caller contract.
-    unsafe {
-        let v = call.arg(1);
-        debug_assert!(!v.isnull);
-        let copied = agg_datum_copy(byref.agg.as_ref().aggcontext(), v.value, byref.translen)?;
-        (*pg).trans_value = copied;
-        (*pg).trans_value_is_null = false;
-        (*pg).no_trans_value = false;
-    }
+fn agg_init_group(call: &FuncCall, pg: NonNull<AggPerGroup>, byref: AggByRef) -> PgResult<()> {
+    let v = call.arg(1);
+    debug_assert!(!v.isnull);
+    let agg = state_ref(byref.agg);
+    // SAFETY: public agg_datum_copy contract — v.value is a live by-ref datum
+    // per the agg transition function's input contract.
+    let copied = unsafe { agg_datum_copy(agg.aggcontext(), v.value, byref.translen) }?;
+    let pg = state_mut(pg);
+    pg.trans_value = copied;
+    pg.trans_value_is_null = false;
+    pg.no_trans_value = false;
     Ok(())
 }
 
 // C ExecAggPlainTransByRef + ExecAggCopyTransValue; C pfrees the replaced
 // transvalue, the bump aggcontext reclaims it at group reset instead.
-// SAFETY contract: as agg_init_group, with `frames` owning `call`'s frame.
-unsafe fn agg_plain_trans_byref(
+// Audited boundary: as agg_init_group, with `byref` valid while `pg` is live.
+fn agg_plain_trans_byref(
     call: &FuncCall,
-    pg: *mut crate::steps::AggPerGroup,
-    byref: crate::steps::AggByRef,
+    pg: NonNull<AggPerGroup>,
+    byref: AggByRef,
 ) -> PgResult<()> {
-    // SAFETY: forwarded caller contract.
-    unsafe {
-        call.set_arg(
-            0,
-            NullableDatum {
-                value: (*pg).trans_value,
-                isnull: (*pg).trans_value_is_null,
-            },
-        );
-        let (new_val, isnull) = invoke(call)?;
-        // NULL transvalues stay at word 0, so the raw compare is null-safe.
-        let old = (*pg).trans_value;
-        let new_val = if new_val.as_usize() != old.as_usize() {
-            let aggcontext = byref.agg.as_ref().aggcontext();
-            let copied = if !isnull {
-                agg_trans_value_copy(byref.agg.as_ref(), new_val, byref.translen)?
-            } else {
-                Datum::null()
-            };
-            if !(*pg).trans_value_is_null {
-                agg_datum_free(aggcontext, old, byref.translen);
-            }
-            copied
+    let cur = state_ref(pg);
+    call.set_arg(
+        0,
+        NullableDatum {
+            value: cur.trans_value,
+            isnull: cur.trans_value_is_null,
+        },
+    );
+    let (new_val, isnull) = invoke(call)?;
+    // NULL transvalues stay at word 0, so the raw compare is null-safe.
+    let old = state_ref(pg).trans_value;
+    let new_val = if new_val.as_usize() != old.as_usize() {
+        let agg = state_ref(byref.agg);
+        let aggcontext = agg.aggcontext();
+        // SAFETY: public agg_trans_value_copy contract — new_val is the live
+        // by-ref result returned by the transition function just invoked.
+        let copied = if !isnull {
+            unsafe { agg_trans_value_copy(agg, new_val, byref.translen) }?
         } else {
-            new_val
+            Datum::null()
         };
-        (*pg).trans_value = new_val;
-        (*pg).trans_value_is_null = isnull;
-    }
+        if !state_ref(pg).trans_value_is_null {
+            // SAFETY: public agg_datum_free contract — old was a stored copy
+            // owned by aggcontext and is being superseded here.
+            unsafe { agg_datum_free(aggcontext, old, byref.translen) };
+        }
+        copied
+    } else {
+        new_val
+    };
+    let pg = state_mut(pg);
+    pg.trans_value = new_val;
+    pg.trans_value_is_null = isnull;
     Ok(())
 }
 
@@ -3733,33 +3674,19 @@ pub unsafe fn agg_datum_free(mcx: ::mcx::Mcx<'_>, value: Datum, typlen: i16) {
         return;
     }
     let p = value.as_usize() as *const u8;
-    // SAFETY: forwarded caller contract (a live by-ref datum).
-    if typlen == -1 && unsafe { ::types_tuple::varatt::varatt_is_external_expanded(p) } {
+    // forwarded caller contract (a live by-ref datum).
+    if typlen == -1 && datum_is_external_expanded(p) {
         return;
     }
-    // SAFETY: forwarded caller contract; the image is a plain copy.
-    let size = unsafe {
-        match typlen {
-            -1 => ::types_tuple::varatt::varsize_any(p),
-            n if n > 0 => n as usize,
-            _ => {
-                let mut len = 0usize;
-                while *p.add(len) != 0 {
-                    len += 1;
-                }
-                len + 1
-            }
-        }
+    // forwarded caller contract; the image is a plain copy.
+    let size = match typlen {
+        -1 => datum_size_any(p),
+        n if n > 0 => n as usize,
+        _ => cstring_with_nul_len(p),
     };
     let layout = core::alloc::Layout::from_size_align(size, 8).expect("datumCopy layout");
-    // SAFETY: allocated by agg_datum_copy with exactly this layout.
-    unsafe {
-        ::mcx::Allocator::deallocate(
-            &mcx,
-            core::ptr::NonNull::new_unchecked(p.cast_mut()),
-            layout,
-        )
-    };
+    // allocated by agg_datum_copy with exactly this layout.
+    dealloc_bytes(mcx, p, layout);
 }
 
 /// # Safety
@@ -3788,39 +3715,30 @@ pub unsafe fn agg_trans_value_copy(
 #[allow(clippy::missing_safety_doc)]
 pub unsafe fn agg_datum_copy(mcx: ::mcx::Mcx<'_>, value: Datum, typlen: i16) -> PgResult<Datum> {
     let p = value.as_usize() as *const u8;
-    // SAFETY: forwarded caller contract.
-    let size = unsafe {
-        match typlen {
-            -1 => {
-                // C copies toast pointers verbatim; only expanded flattens.
-                if ::types_tuple::varatt::varatt_is_external_expanded(p) {
-                    return ::adt_scalar::datum_ops::datum_copy(mcx, value, false, -1);
-                }
-                ::types_tuple::varatt::varsize_any(p)
-            }
-            n if n > 0 => n as usize,
-            // cstring (datumGetSize's -2 arm): strlen + terminator.
-            -2 => {
-                let mut len = 0usize;
-                while *p.add(len) != 0 {
-                    len += 1;
-                }
-                len + 1
-            }
-            n => {
-                return Err(internal_error(format!(
-                    "datumCopy (datum.c): by-ref transtype with typlen {n} not ported"
-                )))
-            }
+    // forwarded caller contract.
+    let size = if typlen == -1 {
+        // C copies toast pointers verbatim; only expanded flattens.
+        if datum_is_external_expanded(p) {
+            return ::adt_scalar::datum_ops::datum_copy(mcx, value, false, -1);
         }
+        datum_size_any(p)
+    } else if typlen > 0 {
+        typlen as usize
+    } else if typlen == -2 {
+        // cstring (datumGetSize's -2 arm): strlen + terminator.
+        cstring_with_nul_len(p)
+    } else {
+        return Err(internal_error(format!(
+            "datumCopy (datum.c): by-ref transtype with typlen {typlen} not ported"
+        )));
     };
     let layout = core::alloc::Layout::from_size_align(size, 8)
         .map_err(|_| internal_error("datumCopy layout overflow"))?;
     let dst: core::ptr::NonNull<u8> = ::mcx::Allocator::allocate(&mcx, layout)
         .map_err(|_| mcx.oom(size))?
         .cast();
-    // SAFETY: fresh `size`-byte allocation; source readable per caller contract.
-    unsafe { core::ptr::copy_nonoverlapping(p, dst.as_ptr(), size) };
+    // fresh `size`-byte allocation; source readable per caller contract.
+    raw_copy(dst.as_ptr(), raw_bytes(p, size));
     Ok(Datum::from_usize(dst.as_ptr() as usize))
 }
 
@@ -3852,20 +3770,12 @@ pub unsafe fn agg_datum_replace(
     // SAFETY: forwarded caller contract.
     let copied = unsafe { agg_datum_copy(mcx, new, typlen) }?;
     let op = old.as_usize() as *const u8;
-    if !op.is_null() && typlen == -1 {
-        // SAFETY: `old` is a live varlena per the caller contract.
-        unsafe {
-            if !::types_tuple::varatt::varatt_is_1b_e(op) {
-                let size = ::types_tuple::varatt::varsize_any(op);
-                let layout = core::alloc::Layout::from_size_align(size, 8)
-                    .map_err(|_| internal_error("datumCopy layout overflow"))?;
-                ::mcx::Allocator::deallocate(
-                    &mcx,
-                    core::ptr::NonNull::new_unchecked(op as *mut u8),
-                    layout,
-                );
-            }
-        }
+    if !op.is_null() && typlen == -1 && !datum_is_1b_e(op) {
+        // `old` is a live varlena per the caller contract.
+        let size = datum_size_any(op);
+        let layout = core::alloc::Layout::from_size_align(size, 8)
+            .map_err(|_| internal_error("datumCopy layout overflow"))?;
+        dealloc_bytes(mcx, op, layout);
     }
     Ok(copied)
 }
@@ -4071,28 +3981,24 @@ fn eval_row_null(
         return Ok(checkisnull);
     }
     let p = r.value.as_usize() as *const u8;
-    // SAFETY: a live varlena-headed composite image, per the datum contract.
-    let total = unsafe { ::types_tuple::varatt::varsize_any(p) };
-    // SAFETY: `total` readable bytes at p, per the datum contract.
-    let raw = unsafe { core::slice::from_raw_parts(p, total) };
+    // A live varlena-headed composite image, per the datum contract.
+    let raw = datum_image_bytes(p);
     // C PG_DETOAST_DATUM returns the original pointer for a plain 4B image;
     // only the toasted leg touches the frame's per-eval mcx.
     let detoasted;
-    let rec: &[u8] = if unsafe { ::types_tuple::varatt::varatt_is_4b_u(p) } {
+    let rec: &[u8] = if datum_is_4b_u(p) {
         raw
     } else {
         let f = &mut frames[frame as usize];
-        // SAFETY: the argless frame's fcinfo image is live; armed per eval.
         let mcx = f.result_mcx();
         detoasted = ::detoast_seams::detoast_attr::call(mcx, raw)?;
         &detoasted
     };
-    // SAFETY: detoasted composite image; header prefix is in bounds.
-    let hdr = unsafe { &*(rec.as_ptr() as *const ::types_tuple::HeapTupleHeaderData) };
+    let hdr = heap_header(rec);
     let tup_type = hdr.type_id();
     let tup_typmod = hdr.typmod();
     // SAFETY: compile-allocated state, single-threaded interpreter.
-    let desc = row_cache_desc(unsafe { &mut *rn.as_ptr() }, tup_type, tup_typmod)?;
+    let desc = row_cache_desc(state_mut(rn), tup_type, tup_typmod)?;
     row_null_test_scan(rec, hdr, desc, checkisnull)
 }
 
@@ -4132,7 +4038,7 @@ fn row_cache_desc(
             rn.tup_type = tup_type;
             rn.tup_typmod = tup_typmod;
             // SAFETY: rn.mcx-allocated tupdesc, live for the plan.
-            return Ok(unsafe { cached.as_ref() });
+            return Ok(state_ref(cached));
         }
         let desc = typcache::lookup_rowtype_tupdesc_copy(rn.mcx, tup_type, tup_typmod)?;
         let desc_layout = core::alloc::Layout::new::<::types_tuple::TupleDescData<'static>>();
@@ -4162,7 +4068,7 @@ fn row_cache_desc(
         return Err(internal_error("row cache descriptor missing after refresh"));
     };
     // SAFETY: rn.mcx-allocated tupdesc, live for the plan.
-    Ok(unsafe { desc.as_ref() })
+    Ok(state_ref(desc))
 }
 
 fn row_null_test_scan(
@@ -4171,15 +4077,7 @@ fn row_null_test_scan(
     desc: &::types_tuple::TupleDescData<'_>,
     checkisnull: bool,
 ) -> PgResult<bool> {
-    // SAFETY: detoasted MAXALIGN'd image of datum_length() bytes.
-    let tuple = unsafe {
-        ::types_tuple::HeapTupleData::from_raw_parts(
-            rec.as_ptr(),
-            hdr.datum_length(),
-            ::types_tuple::ItemPointerData::invalid(),
-            ::types_core::InvalidOid,
-        )
-    };
+    let tuple = heap_tuple(rec, hdr);
     for att in 1..=desc.natts {
         if desc.compact_attrs[(att - 1) as usize].attisdropped {
             continue;
@@ -4205,27 +4103,26 @@ fn eval_whole_row(
     frame: u32,
 ) -> PgResult<(Datum, bool)> {
     // SAFETY: compile-allocated state, single-threaded interpreter.
-    let wr = unsafe { &mut *wr.as_ptr() };
+    let wr = state_mut(wr);
     // C applies the junkfilter before descriptor capture and flattening.
     let slot: &mut SlotData<'_> = match wr.junk {
-        // SAFETY: compile-allocated junk state and slot; the source slot is
-        // never the state-owned result slot.
-        Some(j) => unsafe {
-            let j = j.as_ref();
-            // The 'static restamp narrows back to the eval lifetime here.
-            #[allow(clippy::unnecessary_cast)]
-            let result = &mut *(j.slot.as_ptr() as *mut SlotData<'_>);
+        Some(j) => {
+            let j = state_ref(j);
+            // SAFETY: compile-allocated junk state's result slot is live and
+            // never aliases the source slot; the 'static restamp narrows back
+            // to this evaluation's lifetime.
+            let result: &mut SlotData<'_> = raw_mut(j.slot.as_ptr());
             exectuples::slot_getallattrs(slot);
             let old = slot.base();
             exectuples::exec_clear_tuple(result, wr.mcx);
             let rb = result.base_mut();
-            for (i, &attno) in j.clean_map.as_ref().iter().enumerate() {
+            for (i, &attno) in state_ref(j.clean_map).iter().enumerate() {
                 rb.tts_values[i] = old.tts_values[attno as usize - 1];
                 rb.tts_isnull[i] = old.tts_isnull[attno as usize - 1];
             }
             exectuples::exec_store_virtual_tuple(result);
             result
-        },
+        }
         None => slot,
     };
     if wr.first {
@@ -4243,7 +4140,7 @@ fn eval_whole_row(
                 ));
             };
             // SAFETY: compile-allocated plan-mcx tupdesc, live for the plan.
-            let var_desc = unsafe { var_desc_ptr.as_ref() };
+            let var_desc = state_ref(var_desc_ptr);
             if var_desc.natts != slot_desc.natts {
                 return Err(row_type_mismatch_natts(slot_desc.natts, var_desc.natts));
             }
@@ -4268,7 +4165,7 @@ fn eval_whole_row(
             desc.tdtypmod = -1;
             if let Some(cn) = wr.colnames {
                 // SAFETY: plan-lived eref colnames captured at compile.
-                exec_type_set_col_names(&mut desc, unsafe { cn.as_ref() })?;
+                exec_type_set_col_names(&mut desc, state_ref(cn))?;
             }
             ::typcache::assign_record_type_typmod(&mut desc)?;
             let layout = core::alloc::Layout::new::<types_tuple::TupleDescData<'static>>();
@@ -4277,9 +4174,9 @@ fn eval_whole_row(
                 .allocate(layout)
                 .map_err(|_| wr.mcx.oom(layout.size()))?
                 .cast();
-            // SAFETY: fresh exact-layout plan-mcx allocation; the desc is
-            // already 'static (wr.mcx is the restamped compile mcx).
-            unsafe { p.as_ptr().write(desc) };
+            // Fresh exact-layout plan-mcx allocation; the desc is already
+            // 'static (wr.mcx is the restamped compile mcx).
+            cell_write(p, desc);
             wr.tupdesc = Some(p);
         }
         wr.first = false;
@@ -4290,7 +4187,7 @@ fn eval_whole_row(
         ));
     };
     // SAFETY: compile- or first-eval-allocated plan-mcx tupdesc.
-    let var_desc = unsafe { var_desc_ptr.as_ref() };
+    let var_desc = state_ref(var_desc_ptr);
     exectuples::slot_getallattrs(slot);
     let base = slot.base();
     let Some(slot_desc) = base.tts_tupleDescriptor.as_ref() else {
@@ -4323,12 +4220,9 @@ fn eval_whole_row(
         &base.tts_isnull,
     )?;
     let img = tuple.image_mut();
-    // SAFETY: the header is at the image start (heap_form_tuple contract).
-    unsafe {
-        let td = &mut *(img.as_mut_ptr() as *mut ::types_tuple::HeapTupleHeaderData);
-        td.set_type_id(var_desc.tdtypeid);
-        td.set_typmod(var_desc.tdtypmod);
-    }
+    let td = heap_header_mut(img);
+    td.set_type_id(var_desc.tdtypeid);
+    td.set_typmod(var_desc.tdtypmod);
     let d = Datum::from_usize(tuple.image().as_ptr() as usize);
     core::mem::forget(tuple);
     Ok((d, false))
@@ -4366,9 +4260,8 @@ fn errsave(
     let Some(esc) = escontext else {
         return Err(err());
     };
-    // SAFETY: caller contract — the node outlives the program and no other
-    // reference is live during this step.
-    let ctx = unsafe { &mut (*esc.as_ptr()).ctx };
+    // The node outlives the program and no other reference is live here.
+    let ctx = &mut state_mut(esc).ctx;
     if ctx.details_wanted() {
         ctx.save(*err());
     } else {
@@ -4508,7 +4401,7 @@ fn step_io_coerce_safe(
     out: OutRef,
 ) -> PgResult<()> {
     // SAFETY: 'mcx-owned pair written once at compile.
-    let c = unsafe { calls.as_ref() };
+    let c = state_ref(calls);
     let nd = read_out(out);
     let strv = if nd.isnull {
         NullableDatum {
@@ -4539,7 +4432,9 @@ fn step_io_coerce_safe(
         let (v, _) = invoke(&c.incall)?;
         // SAFETY: context is the compile-armed ErrorSaveNode
         // (IoCoerceSafe invariant), no other reference live.
-        let soft = unsafe { fcinfo_mut(c.incall.fcinfo, 3).soft_error_context() }
+        // SAFETY: context is the compile-armed ErrorSaveNode
+        // (IoCoerceSafe invariant), no other reference live.
+        let soft = unsafe { c.incall.fcinfo_mut().soft_error_context() }
             .is_some_and(|ctx| ctx.error_occurred());
         if soft {
             write_out(out, Datum::null(), true);
@@ -4555,7 +4450,7 @@ fn step_io_coerce(
     out: OutRef,
 ) -> PgResult<()> {
     // SAFETY: 'mcx-owned pair written once at compile.
-    let c = unsafe { calls.as_ref() };
+    let c = state_ref(calls);
     let nd = read_out(out);
     if let (Some(e), false) = (c.text_into, nd.isnull) {
         if let Some(bound) = (e.bound)(nd.value) {
@@ -4599,7 +4494,7 @@ fn io_coerce_text_into(
     out: OutRef,
 ) -> PgResult<()> {
     // SAFETY: the incall's live 3-arg fcinfo image, armed by arm_result_mcx before evaluation.
-    let mcx = unsafe { crate::steps::fcinfo_mut(c.incall.fcinfo, 3) }.result_mcx();
+    let mcx = c.incall.fcinfo_mut().result_mcx();
     let p = mcx.alloc_bytes(::datum::VARHDRSZ + bound)?.as_ptr();
     // SAFETY: a fresh VARHDRSZ + bound allocation; render writes at most bound bytes after the header.
     unsafe {
@@ -4622,8 +4517,7 @@ fn step_min_max(
     let mut value = Datum::null();
     let mut isnull = true;
     for off in 0..nelems as usize {
-        // SAFETY: off < nelems of the compile-allocated slot array.
-        let nd = unsafe { slots.as_ptr().add(off).read() };
+        let nd = cell_read(cell_at(slots, off));
         if nd.isnull {
             continue;
         }
@@ -4671,9 +4565,9 @@ fn step_merge_support_func(
     out: OutRef,
 ) -> PgResult<()> {
     use ::types_nodes::nodes_enums::CmdType;
-    // SAFETY: compile-allocated cell owned by the state, armed by the owning
+    // compile-allocated cell owned by the state, armed by the owning
     // ModifyTable node before each RETURNING projection.
-    let word: &[u8; 6] = match unsafe { action.read() } {
+    let word: &[u8; 6] = match cell_read(action) {
         Some(CmdType::CMD_INSERT) => b"INSERT",
         Some(CmdType::CMD_UPDATE) => b"UPDATE",
         Some(CmdType::CMD_DELETE) => b"DELETE",
@@ -4688,13 +4582,11 @@ fn step_merge_support_func(
         }
         None => return Err(internal_error("no merge action in progress")),
     };
-    // SAFETY: compile-allocated 12-byte 8-aligned image slot owned by this
-    // step; a 10-byte 4-byte-header text varlena is written per eval.
-    unsafe {
-        let hdr = ::datum::varlena::set_varsize_4b(::datum::varlena::VARHDRSZ + 6);
-        core::ptr::copy_nonoverlapping(hdr.as_ptr(), scratch.as_ptr(), 4);
-        core::ptr::copy_nonoverlapping(word.as_ptr(), scratch.as_ptr().add(4), 6);
-    }
+    // compile-allocated 12-byte 8-aligned image slot owned by this step;
+    // a 10-byte 4-byte-header text varlena is written per eval.
+    let hdr = ::datum::varlena::set_varsize_4b(::datum::varlena::VARHDRSZ + 6);
+    raw_write_bytes(scratch.as_ptr(), 0, &hdr);
+    raw_write_bytes(scratch.as_ptr(), 4, word);
     write_out(out, Datum::from_usize(scratch.as_ptr() as usize), false);
     Ok(())
 }
@@ -4711,12 +4603,9 @@ fn step_sql_value_function(
         Op::SVFOP_CURRENT_DATE => Datum::from_i32(adt_date::GetSQLCurrentDate()?),
         Op::SVFOP_CURRENT_TIME | Op::SVFOP_CURRENT_TIME_N => {
             let t = adt_date::GetSQLCurrentTime(typmod)?;
-            // SAFETY: compile-allocated 12-byte 8-aligned image
-            // slot owned by this step (steps.rs note).
-            unsafe {
-                scratch.as_ptr().cast::<i64>().write(t.time);
-                scratch.as_ptr().add(8).cast::<i32>().write(t.zone);
-            }
+            // compile-allocated 12-byte 8-aligned image slot owned by this step.
+            raw_write_at(scratch.as_ptr(), 0, t.time);
+            raw_write_at(scratch.as_ptr(), 8, t.zone);
             Datum::from_usize(scratch.as_ptr() as usize)
         }
         Op::SVFOP_CURRENT_TIMESTAMP | Op::SVFOP_CURRENT_TIMESTAMP_N => {
@@ -4739,14 +4628,8 @@ fn step_sql_value_function(
             };
             let shape = syscache_seams::lookup_authid_session_by_oid::call(roleid)?
                 .ok_or_else(|| invalid_role_oid(roleid))?;
-            // SAFETY: compile-allocated NameData-sized image slot
-            // owned by this step (steps.rs note).
-            unsafe {
-                scratch
-                    .as_ptr()
-                    .cast::<::types_tuple::NameData>()
-                    .write(shape.rolname);
-            }
+            // compile-allocated NameData-sized image slot owned by this step.
+            raw_write_at(scratch.as_ptr(), 0, shape.rolname);
             Datum::from_usize(scratch.as_ptr() as usize)
         }
         Op::SVFOP_CURRENT_CATALOG => {
@@ -4755,14 +4638,8 @@ fn step_sql_value_function(
                     .ok_or_else(|| internal_error("current database has a pg_database row"))?;
             let mut name = ::types_tuple::NameData::default();
             name.namestrcpy(&dbname);
-            // SAFETY: compile-allocated NameData-sized image slot
-            // owned by this step (steps.rs note).
-            unsafe {
-                scratch
-                    .as_ptr()
-                    .cast::<::types_tuple::NameData>()
-                    .write(name);
-            }
+            // compile-allocated NameData-sized image slot owned by this step.
+            raw_write_at(scratch.as_ptr(), 0, name);
             Datum::from_usize(scratch.as_ptr() as usize)
         }
         Op::SVFOP_CURRENT_SCHEMA => {
@@ -4780,14 +4657,8 @@ fn step_sql_value_function(
             };
             let mut name = ::types_tuple::NameData::default();
             name.namestrcpy(&nspname);
-            // SAFETY: compile-allocated NameData-sized image slot
-            // owned by this step (steps.rs note).
-            unsafe {
-                scratch
-                    .as_ptr()
-                    .cast::<::types_tuple::NameData>()
-                    .write(name);
-            }
+            // compile-allocated NameData-sized image slot owned by this step.
+            raw_write_at(scratch.as_ptr(), 0, name);
             Datum::from_usize(scratch.as_ptr() as usize)
         }
     };
@@ -4804,15 +4675,10 @@ fn step_grouping_func(
 ) {
     let mut result: i64 = 0;
     if let Some(cell) = current {
-        // SAFETY: once-allocated AggState arrays, repointed
-        // before projection.
-        let (grouped, cols) = unsafe {
-            let c = cell.read();
-            (
-                core::slice::from_raw_parts(c.ptr, c.len),
-                core::slice::from_raw_parts(cols.as_ptr(), ncols as usize),
-            )
-        };
+        // once-allocated AggState arrays, repointed before projection.
+        let c = cell_read(cell);
+        let grouped = raw_slice(c.ptr, c.len);
+        let cols = cells_slice(cols, ncols as usize);
         for &attno in cols {
             result <<= 1;
             if !grouped.contains(&(attno as i16)) {
@@ -4875,7 +4741,7 @@ fn step_hash_datum_next32(
 ) -> PgResult<()> {
     // SAFETY: iresult is a build-owned once-allocated slot; arg 0
     // as HashDatumFirst.
-    let existing = unsafe { iresult.read() }.value.as_u32().rotate_left(1);
+    let existing = cell_read(iresult).value.as_u32().rotate_left(1);
     let a0 = call.arg(0);
     let combined = if a0.isnull {
         existing
@@ -4921,80 +4787,70 @@ fn step_hash_datum_next32_strict(
         return Ok(true);
     }
     // SAFETY: as above.
-    let existing = unsafe { iresult.read() }.value.as_u32().rotate_left(1);
+    let existing = cell_read(iresult).value.as_u32().rotate_left(1);
     let combined = existing ^ invoke(call)?.0.as_u32();
     write_out(out, Datum::from_u32(combined), false);
     Ok(false)
 }
 
-// SAFETY contract: live fcinfo image; `pg` the sole live pergroup pointer.
+// Audited boundary: live fcinfo image; `pg` the sole live pergroup pointer.
 #[inline(always)]
-unsafe fn agg_trans_byval(call: &FuncCall, pg: *mut crate::steps::AggPerGroup) -> PgResult<()> {
-    // SAFETY: forwarded caller contract.
-    unsafe {
+fn agg_trans_byval(call: &FuncCall, pg: NonNull<AggPerGroup>) -> PgResult<()> {
+    let cur = state_ref(pg);
+    call.set_arg(
+        0,
+        NullableDatum {
+            value: cur.trans_value,
+            isnull: cur.trans_value_is_null,
+        },
+    );
+    let (value, isnull) = invoke(call)?;
+    let pg = state_mut(pg);
+    pg.trans_value = value;
+    pg.trans_value_is_null = isnull;
+    Ok(())
+}
+
+// Audited boundary: as agg_trans_byval.
+#[inline(always)]
+fn agg_trans_strict_byval(call: &FuncCall, pg: NonNull<AggPerGroup>) -> PgResult<()> {
+    if !state_ref(pg).trans_value_is_null {
         call.set_arg(
             0,
             NullableDatum {
-                value: (*pg).trans_value,
-                isnull: (*pg).trans_value_is_null,
+                value: state_ref(pg).trans_value,
+                isnull: false,
             },
         );
         let (value, isnull) = invoke(call)?;
-        (*pg).trans_value = value;
-        (*pg).trans_value_is_null = isnull;
+        let pg = state_mut(pg);
+        pg.trans_value = value;
+        pg.trans_value_is_null = isnull;
     }
     Ok(())
 }
 
-// SAFETY contract: as agg_trans_byval.
+// Audited boundary: as agg_trans_byval.
 #[inline(always)]
-unsafe fn agg_trans_strict_byval(
-    call: &FuncCall,
-    pg: *mut crate::steps::AggPerGroup,
-) -> PgResult<()> {
-    // SAFETY: forwarded caller contract.
-    unsafe {
-        if !(*pg).trans_value_is_null {
-            call.set_arg(
-                0,
-                NullableDatum {
-                    value: (*pg).trans_value,
-                    isnull: false,
-                },
-            );
-            let (value, isnull) = invoke(call)?;
-            (*pg).trans_value = value;
-            (*pg).trans_value_is_null = isnull;
-        }
-    }
-    Ok(())
-}
-
-// SAFETY contract: as agg_trans_byval.
-#[inline(always)]
-unsafe fn agg_trans_init_strict_byval(
-    call: &FuncCall,
-    pg: *mut crate::steps::AggPerGroup,
-) -> PgResult<()> {
-    // SAFETY: forwarded caller contract.
-    unsafe {
-        if (*pg).no_trans_value {
-            let a1 = call.arg(1);
-            (*pg).trans_value = a1.value;
-            (*pg).trans_value_is_null = false;
-            (*pg).no_trans_value = false;
-        } else if !(*pg).trans_value_is_null {
-            call.set_arg(
-                0,
-                NullableDatum {
-                    value: (*pg).trans_value,
-                    isnull: false,
-                },
-            );
-            let (value, isnull) = invoke(call)?;
-            (*pg).trans_value = value;
-            (*pg).trans_value_is_null = isnull;
-        }
+fn agg_trans_init_strict_byval(call: &FuncCall, pg: NonNull<AggPerGroup>) -> PgResult<()> {
+    if state_ref(pg).no_trans_value {
+        let a1 = call.arg(1);
+        let pg = state_mut(pg);
+        pg.trans_value = a1.value;
+        pg.trans_value_is_null = false;
+        pg.no_trans_value = false;
+    } else if !state_ref(pg).trans_value_is_null {
+        call.set_arg(
+            0,
+            NullableDatum {
+                value: state_ref(pg).trans_value,
+                isnull: false,
+            },
+        );
+        let (value, isnull) = invoke(call)?;
+        let pg = state_mut(pg);
+        pg.trans_value = value;
+        pg.trans_value_is_null = isnull;
     }
     Ok(())
 }

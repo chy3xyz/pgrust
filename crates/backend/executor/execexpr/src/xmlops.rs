@@ -19,6 +19,10 @@ use ::types_nodes::primnodes::{XmlExpr, XmlExprOp};
 use alloc::boxed::Box;
 
 use crate::arrayops::{res_mcx, ResMcx};
+use crate::steps::{
+    cells_slice, datum_image_bytes, datum_is_4b_u, datum_plain_payload, leaked_bytes,
+    set_result_mcx, state_ref,
+};
 
 pub struct XmlExprState {
     // Plan-lived XmlExpr, lifetime-erased (WholeRowState tupdesc precedent).
@@ -34,16 +38,13 @@ impl XmlExprState {
     /// The plan-lived expression and its compile-allocated named/positional
     /// argument slots.
     fn parts(&self) -> (&XmlExpr<'static>, &[NullableDatum], &[NullableDatum]) {
-        // SAFETY: xexpr is a compile-resolved plan-lifetime node; both slot
-        // arrays are compile-allocated with n_named/n_args slots and stay
-        // live for the state's lifetime.
-        unsafe {
-            (
-                self.xexpr.as_ref(),
-                core::slice::from_raw_parts(self.named_slots.as_ptr(), self.n_named),
-                core::slice::from_raw_parts(self.arg_slots.as_ptr(), self.n_args),
-            )
-        }
+        // xexpr is a compile-resolved plan-lifetime node; both slot arrays are
+        // compile-allocated with n_named/n_args slots and live for the state.
+        (
+            state_ref(self.xexpr),
+            cells_slice(self.named_slots, self.n_named),
+            cells_slice(self.arg_slots, self.n_args),
+        )
     }
 }
 
@@ -65,26 +66,17 @@ fn xml_datum(mcx: Mcx<'_>, payload: &[u8]) -> PgResult<Datum> {
 
 // VARDATA_ANY over a possibly toasted/packed varlena datum.
 fn varlena_payload<'a>(d: Datum, slot: &ResMcx) -> PgResult<&'a [u8]> {
-    use ::types_tuple::varatt;
     let p = d.as_usize() as *const u8;
-    // SAFETY: non-null by-ref datum addresses a live varlena.
-    unsafe {
-        if varatt::varatt_is_4b_u(p) {
-            let total = varatt::varsize_any(p);
-            Ok(core::slice::from_raw_parts(
-                p.add(::datum::VARHDRSZ),
-                total - ::datum::VARHDRSZ,
-            ))
-        } else if varatt::varatt_is_1b(p) && !varatt::varatt_is_1b_e(p) {
-            let total = varatt::varsize_1b(p);
-            Ok(core::slice::from_raw_parts(p.add(1), total - 1))
-        } else {
-            let mcx = res_mcx(slot);
-            let raw = core::slice::from_raw_parts(p, varatt::varsize_any(p));
-            let img = ::detoast_seams::detoast_attr::call(mcx, raw)?;
-            let img: &'a [u8] = &*(img.leak() as *const [u8]);
-            Ok(&img[::datum::VARHDRSZ..])
-        }
+    if datum_is_4b_u(p) {
+        Ok(&datum_image_bytes(p)[::datum::VARHDRSZ..])
+    } else if let Some(payload) = datum_plain_payload(p) {
+        Ok(payload)
+    } else {
+        let mcx = res_mcx(slot);
+        let raw = datum_image_bytes(p);
+        let img = ::detoast_seams::detoast_attr::call(mcx, raw)?;
+        let img = leaked_bytes(img);
+        Ok(&img[::datum::VARHDRSZ..])
     }
 }
 
@@ -390,8 +382,8 @@ pub fn map_sql_value_to_xml_value(
     let (typeout, _isvarlena) = ::lsyscache::typ::getTypeOutputInfo(type_)?;
     let mut finfo = ::fmgr_core::fmgr_info(typeout)?;
     let mut fcinfo = ::types_fmgr::LocalFcinfo::<1>::fresh(InvalidOid);
-    // SAFETY: the armed per-eval context outlives this single output call.
-    unsafe { fcinfo.set_result_mcx(mcx) };
+    // the armed per-eval context outlives this single output call.
+    set_result_mcx(&mut fcinfo, mcx);
     fcinfo.set_arg(0, value);
     let out = finfo.invoke(&mut fcinfo)?;
     // SAFETY: output functions return a NUL-terminated cstring datum.
@@ -431,18 +423,14 @@ pub fn map_sql_value_to_xml_value_utf8(
 
 // DatumGetArrayTypeP: full flat image (arrayops::datum_array_image shape).
 fn array_image<'a>(d: Datum, slot: &ResMcx) -> PgResult<&'a [u8]> {
-    use ::types_tuple::varatt;
     let p = d.as_usize() as *const u8;
-    // SAFETY: non-null array datum addresses a live varlena.
-    unsafe {
-        if varatt::varatt_is_4b_u(p) {
-            Ok(core::slice::from_raw_parts(p, varatt::varsize_any(p)))
-        } else {
-            let mcx = res_mcx(slot);
-            let raw = core::slice::from_raw_parts(p, varatt::varsize_any(p));
-            let img = ::detoast_seams::detoast_attr::call(mcx, raw)?;
-            Ok(&*(img.leak() as *const [u8]))
-        }
+    if datum_is_4b_u(p) {
+        Ok(datum_image_bytes(p))
+    } else {
+        let mcx = res_mcx(slot);
+        let raw = datum_image_bytes(p);
+        let img = ::detoast_seams::detoast_attr::call(mcx, raw)?;
+        Ok(leaked_bytes(img))
     }
 }
 

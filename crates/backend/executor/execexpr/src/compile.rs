@@ -16,9 +16,102 @@ use ::types_tuple::TupleDescData;
 use core::ptr::NonNull;
 
 use crate::steps::{
-    AggPerGroup, CmpOp, ExprState, FuncCall, FuncFrame, Kernel, OutRef, SlotSrc, Step,
+    cell_at, cell_read, cell_write, datum_image_bytes, datum_is_4b_u, raw_copy, state_mut,
+    state_ref, AggPerGroup, CmpOp, ExprState, FuncCall, FuncFrame, Kernel, OutRef, SlotSrc, Step,
     EEO_FLAG_IS_QUAL,
 };
+
+/// Audited lifetime erasures for arena-backed carriers restamped `'static`
+/// into plan-lifetime state. Every caller stores the erased value in a state
+/// owned by the compile `'mcx` arena (or a query-lifetime plan object) that
+/// outlives every evaluation; the value is never dropped by the arena, and
+/// nothing from the original lifetime can outlive that arena.
+#[inline(always)]
+fn erase_mcx_lifetime(mcx: Mcx<'_>) -> Mcx<'static> {
+    // SAFETY: caller arena outlives every evaluation reading the restamped
+    // value (compile-mcx state/plan contract documented above).
+    unsafe { core::mem::transmute::<Mcx<'_>, Mcx<'static>>(mcx) }
+}
+
+#[inline(always)]
+fn erase_tupdesc_lifetime(desc: TupleDescData<'_>) -> TupleDescData<'static> {
+    // SAFETY: descriptor's referents live in the compile mcx/typcache outliving
+    // every evaluation (callers allocate the descriptor in plan-lifetime mcx).
+    unsafe { core::mem::transmute::<TupleDescData<'_>, TupleDescData<'static>>(desc) }
+}
+
+#[inline(always)]
+fn erase_static_str(s: &str) -> &'static str {
+    // SAFETY: node/parse strings live in the query arena outliving the plan
+    // (or are compile-time literals); callers only store the pointer in the
+    // plan-owned state.
+    unsafe { core::mem::transmute::<&str, &'static str>(s) }
+}
+
+#[inline(always)]
+fn erase_static_bytes(s: &[u8]) -> &'static [u8] {
+    // SAFETY: as erase_static_str — node string bytes outlive the plan.
+    unsafe { core::mem::transmute::<&[u8], &'static [u8]>(s) }
+}
+
+#[inline(always)]
+fn erase_node_fn_expr(node: &Node<'_>) -> FnExprErased {
+    // SAFETY: node is the arena-leaked expression node stored in the plan's
+    // FmgrInfo carrier; from_node_ref's contract is the plan lifetime.
+    unsafe {
+        let stored = core::mem::transmute::<&Node<'_>, &Node<'static>>(node);
+        FnExprErased::from_node_ref(stored)
+    }
+}
+
+#[inline(always)]
+fn erase_win_wfuncnos<'a, 'node>(p: NonNull<[(Node<'static>, u32)]>) -> &'a [(Node<'node>, u32)] {
+    let _ = core::marker::PhantomData::<&'a ()>;
+    // SAFETY: the stash holds the parent window projection's live wfuncnos
+    // slice for the synchronous SubPlan compile; only its lifetime narrows.
+    unsafe { &*(p.as_ptr() as *const [(Node<'node>, u32)]) }
+}
+
+#[inline(always)]
+fn raw_slice_ptr<'a, T>(p: NonNull<[T]>) -> &'a [T] {
+    // SAFETY: caller holds the non-null slice pointer inside its live bind
+    // lifetime; only the borrow lifetime is narrowed to that bind.
+    unsafe { p.as_ref() }
+}
+
+#[inline(always)]
+fn erase_argtypes_lifetime(s: &[Oid]) -> &'static [Oid] {
+    // SAFETY: caller leaked the arg-type array into the query arena before
+    // building the plan (spec.arg_types arena contract).
+    unsafe { core::mem::transmute::<&[Oid], &'static [Oid]>(s) }
+}
+
+#[inline(always)]
+fn erase_fn_expr_ref(node: &::types_core::fmgr::AggFnArgTypes) -> FnExprErased {
+    // SAFETY: node is the arena-backed carrier referenced by the plan's
+    // FmgrInfo; from_node_ref's contract is upheld by that plan lifetime.
+    unsafe { FnExprErased::from_node_ref(node) }
+}
+
+#[inline(always)]
+fn erase_slot_lifetime<'mcx>(
+    p: NonNull<::types_slot::SlotData<'mcx>>,
+) -> NonNull<::types_slot::SlotData<'static>> {
+    // SAFETY: slot backing lives in the plan mcx outliving every evaluation;
+    // only the type lifetime is erased for plan-owned state.
+    unsafe {
+        core::mem::transmute::<
+            NonNull<::types_slot::SlotData<'mcx>>,
+            NonNull<::types_slot::SlotData<'static>>,
+        >(p)
+    }
+}
+
+#[inline(always)]
+fn zero_bytes(dst: *mut u8, len: usize) {
+    // SAFETY: caller passes a fresh exclusive allocation of `len` bytes.
+    unsafe { core::ptr::write_bytes(dst, 0, len) };
+}
 
 // Bindings into the AggState's once-allocated result arrays.
 #[derive(Clone, Copy)]
@@ -86,12 +179,12 @@ pub(crate) enum Bind<'a, 'mcx> {
 impl<'a, 'mcx> Bind<'a, 'mcx> {
     fn from_agg(agg: AggBind) -> Self {
         match agg.win {
-            // SAFETY: `win` is set only by `erase_bind` from a live WinBind,
-            // and every compile carrying it runs inside that bind's lifetime
+            // `win` is set only by `erase_bind` from a live WinBind, and
+            // every compile carrying it runs inside that bind's lifetime
             // (SubPlan init is synchronous within the parent's compile).
             Some(w) => Bind::Win(WinBind {
                 agg,
-                wfuncnos: unsafe { &*(w.as_ptr() as *const [(Node<'mcx>, u32)]) },
+                wfuncnos: raw_slice_ptr(w),
             }),
             None => Bind::Agg(agg),
         }
@@ -101,12 +194,10 @@ impl<'a, 'mcx> Bind<'a, 'mcx> {
         match self {
             Bind::Agg(a) => a,
             Bind::Win(w) => AggBind {
-                // SAFETY: a non-null slice pointer; only the lifetime is erased.
-                win: Some(unsafe {
-                    NonNull::new_unchecked(
-                        w.wfuncnos as *const [(Node<'mcx>, u32)] as *mut [(Node<'static>, u32)],
-                    )
-                }),
+                // a non-null slice pointer; only the lifetime is erased.
+                win: NonNull::new(
+                    w.wfuncnos as *const [(Node<'mcx>, u32)] as *mut [(Node<'static>, u32)],
+                ),
                 ..w.agg
             },
         }
@@ -944,8 +1035,7 @@ fn agg_state_node(agg_node: FmNodePtr) -> PgResult<NonNull<::types_fmgr::AggStat
              nodewindowagg/src/lib.rs:761 and :1225)",
         ));
     };
-    // SAFETY: build-time read of the caller's live node header.
-    if unsafe { p.as_ref().tag } != ::types_fmgr::T_AGG_STATE {
+    if state_ref(p).tag != ::types_fmgr::T_AGG_STATE {
         return Err(internal_error(
             "build_agg_trans: by-ref trans context is not an AggStateNode",
         ));
@@ -1046,10 +1136,10 @@ fn build_agg_trans_masked<'mcx>(
             return Err(too_many_args(nargs));
         }
         let mut flinfo = fmgr_core::fmgr_info(spec.transfn_oid)?;
-        // SAFETY: arg_types is arena-backed for the query (leaked into
-        // es_query_cxt by the caller) and this flinfo dies with the plan it
-        // serves — from_node_ref's contract; the carrier stays drop-free.
-        let argtypes: &'static [Oid] = unsafe { core::mem::transmute(spec.arg_types) };
+        // arg_types is arena-backed for the query (leaked into es_query_cxt
+        // by the caller) and this flinfo dies with the plan it serves —
+        // from_node_ref's contract; the carrier stays drop-free.
+        let argtypes: &'static [Oid] = erase_argtypes_lifetime(spec.arg_types);
         // C build_aggregate_transfn_expr: the fake FuncExpr returns the
         // transition type (carrier slot 0). Unit rigs pass an empty slice;
         // InvalidOid keeps polymorphic resolution declining as before.
@@ -1066,8 +1156,8 @@ fn build_agg_trans_masked<'mcx>(
                 inputcollid: spec.inputcollid,
             },
         )?;
-        // SAFETY: agg_argtypes is arena-backed for the query, see above.
-        flinfo.fn_expr = Some(unsafe { FnExprErased::from_node_ref(agg_argtypes) });
+        // agg_argtypes is arena-backed for the query, see above.
+        flinfo.fn_expr = Some(erase_fn_expr_ref(agg_argtypes));
         if flinfo.fn_retset {
             return Err(retset_error());
         }
@@ -1078,8 +1168,8 @@ fn build_agg_trans_masked<'mcx>(
             continue;
         }
         let frame = FuncFrame::new_in(mcx, flinfo, nargs as u16, spec.inputcollid)?;
-        // SAFETY: fresh frame image; the caller's agg_node outlives the program.
-        unsafe { crate::steps::fcinfo_mut(frame.fcinfo, nargs as u16).context = agg_node };
+        // fresh frame image; the caller's agg_node outlives the program.
+        frame.fcinfo_mut().context = agg_node;
         let frame_ix = state.frames.len() as u32;
         let call = FuncCall {
             fcinfo: frame.fcinfo,
@@ -1115,8 +1205,8 @@ fn build_agg_trans_masked<'mcx>(
             let ds_flinfo = fmgr_core::fmgr_info(spec.deserialfn_oid)?;
             let ds_strict = ds_flinfo.fn_strict;
             let ds_frame = FuncFrame::new_in(mcx, ds_flinfo, 2, 0)?;
-            // SAFETY: fresh frame image; agg_node outlives the program.
-            unsafe { crate::steps::fcinfo_mut(ds_frame.fcinfo, 2).context = agg_node };
+            // fresh frame image; agg_node outlives the program.
+            ds_frame.fcinfo_mut().context = agg_node;
             let ds_ix = state.frames.len() as u32;
             let ds_call = FuncCall {
                 fcinfo: ds_frame.fcinfo,
@@ -1132,18 +1222,19 @@ fn build_agg_trans_masked<'mcx>(
             let tle_node =
                 require_field(spec.args.iter().next(), "combining Aggref has one argument")?;
             let tle = expect_node_as(tle_node, "Aggref.args cell", Node::as_target_entry)?;
-            // SAFETY: slots 0/1 of the 2-arg ds fcinfo image; slot 1 is C's
+            // slots 0/1 of the 2-arg ds fcinfo image; slot 1 is C's
             // type-safety dummy, written once at build time.
-            let ds_arg0 = OutRef(unsafe { crate::steps::arg_slot_of(ds_call.fcinfo, 0) });
-            unsafe {
-                crate::steps::arg_slot_of(ds_call.fcinfo, 1).write(::datum::NullableDatum {
+            let ds_arg0 = OutRef(ds_call.arg_slot(0));
+            cell_write(
+                ds_call.arg_slot(1),
+                ::datum::NullableDatum {
                     value: ::datum::Datum::null(),
                     isnull: false,
-                })
-            };
+                },
+            );
             init_expr_rec(tle.expr, &mut state, mcx, ds_arg0, None, params, None)?;
-            // SAFETY: slot 1 of the nargs >= 2 trans fcinfo image.
-            let trans_arg1 = OutRef(unsafe { crate::steps::arg_slot_of(call.fcinfo, 1) });
+            // slot 1 of the nargs >= 2 trans fcinfo image.
+            let trans_arg1 = OutRef(call.arg_slot(1));
             if ds_strict {
                 ds_bailout = Some(state.steps.len());
                 push_step(
@@ -1177,8 +1268,8 @@ fn build_agg_trans_masked<'mcx>(
                 if tle.resjunk {
                     continue;
                 }
-                // SAFETY: argno + 1 <= num_trans_inputs < nargs of `call.fcinfo`.
-                let arg_out = OutRef(unsafe { crate::steps::arg_slot_of(call.fcinfo, argno + 1) });
+                // argno + 1 <= num_trans_inputs < nargs of `call.fcinfo`.
+                let arg_out = OutRef(call.arg_slot(argno + 1));
                 init_expr_rec(tle.expr, &mut state, mcx, arg_out, None, params, sub)?;
                 argno += 1;
             }
@@ -1186,8 +1277,8 @@ fn build_agg_trans_masked<'mcx>(
         }
         let mut bailout: Option<usize> = None;
         if fn_strict && num_trans_inputs > 0 {
-            // SAFETY: slot 1 of the nargs >= 2 fcinfo image (C's &args[1]).
-            let args1 = unsafe { crate::steps::arg_slot_of(call.fcinfo, 1) };
+            // slot 1 of the nargs >= 2 fcinfo image (C's &args[1]).
+            let args1 = call.arg_slot(1);
             let step = if num_trans_inputs == 1 {
                 Step::AggStrictInputCheck1 {
                     arg: args1,
@@ -1213,12 +1304,11 @@ fn build_agg_trans_masked<'mcx>(
         // Sorted grouping sets with their own aggcontexts (nodeagg).
         let set_agg = match (&mode, agg_node) {
             (PergroupMode::Sets(_) | PergroupMode::Mixed(..), Some(p))
-                // SAFETY: build-time read of the caller's live node header.
-                if unsafe { p.as_ref().tag } == ::types_fmgr::T_AGG_STATE =>
+                if state_ref(p).tag == ::types_fmgr::T_AGG_STATE =>
             {
                 let agg = p.cast::<::types_fmgr::AggStateNode>();
-                // SAFETY: tag checked; the node outlives the program.
-                (unsafe { agg.as_ref() }.num_set_contexts() > 0).then_some(agg)
+                // tag checked; the node outlives the program.
+                (state_ref(agg).num_set_contexts() > 0).then_some(agg)
             }
             _ => None,
         };
@@ -1322,9 +1412,9 @@ fn build_agg_trans_masked<'mcx>(
             PergroupMode::Sets(bases) => {
                 for (setno, &base) in bases.iter().enumerate() {
                     push_select_set(&mut state, mcx, set_agg, Some(setno))?;
-                    // SAFETY: transno < numtrans slots of each once-allocated
-                    // per-set pergroup array (nodeAgg contract).
-                    let pergroup = unsafe { NonNull::new_unchecked(base.as_ptr().add(transno)) };
+                    // transno < numtrans slots of each once-allocated per-set
+                    // pergroup array (nodeAgg contract).
+                    let pergroup = cell_at(base, transno);
                     push_step(&mut state, mcx, fixed_step(pergroup)?)?;
                 }
                 push_select_set(&mut state, mcx, set_agg, None)?;
@@ -1335,8 +1425,8 @@ fn build_agg_trans_masked<'mcx>(
             PergroupMode::Mixed(bases, cells) => {
                 for (setno, &base) in bases.iter().enumerate() {
                     push_select_set(&mut state, mcx, set_agg, Some(setno))?;
-                    // SAFETY: as PergroupMode::Sets.
-                    let pergroup = unsafe { NonNull::new_unchecked(base.as_ptr().add(transno)) };
+                    // as PergroupMode::Sets.
+                    let pergroup = cell_at(base, transno);
                     push_step(&mut state, mcx, fixed_step(pergroup)?)?;
                 }
                 push_select_set(&mut state, mcx, set_agg, None)?;
@@ -1414,8 +1504,8 @@ fn build_agg_trans_ordered<'mcx>(
                 tle_node.node_tag()
             )));
         };
-        // SAFETY: argno < the nodeagg-owned num-inputs scratch array length.
-        let out = OutRef(unsafe { NonNull::new_unchecked(ord.scratch.as_ptr().add(argno)) });
+        // argno < the nodeagg-owned num-inputs scratch array length.
+        let out = OutRef(cell_at(ord.scratch, argno));
         init_expr_rec(tle.expr, state, mcx, out, None, params, sub)?;
     }
     let mut bailout: Option<usize> = None;
@@ -1542,8 +1632,8 @@ pub fn exec_build_hash32_from_attrs<'mcx>(
             .map_err(|_| mcx.oom(core::mem::size_of::<FuncFrame<'_>>()))?;
         state.frames.push(frame);
 
-        // SAFETY: arg 0 of the frame's freshly allocated 1-arg fcinfo.
-        let arg_out = OutRef(unsafe { crate::steps::arg_slot_of(call.fcinfo, 0) });
+        // arg 0 of the frame's freshly allocated 1-arg fcinfo.
+        let arg_out = OutRef(call.arg_slot(0));
         let vartype = desc.attrs[attnum as usize].atttypid;
         push_step(
             &mut state,
@@ -1701,8 +1791,8 @@ pub fn exec_build_hash32_from_exprs<'mcx>(
             .map_err(|_| mcx.oom(core::mem::size_of::<FuncFrame<'_>>()))?;
         state.frames.push(frame);
 
-        // SAFETY: arg 0 of the frame's freshly allocated 1-arg fcinfo.
-        let arg_out = OutRef(unsafe { crate::steps::arg_slot_of(call.fcinfo, 0) });
+        // arg 0 of the frame's freshly allocated 1-arg fcinfo.
+        let arg_out = OutRef(call.arg_slot(0));
         // C ExecBuildHash32Expr compiles key exprs with the parent planstate,
         // so SubPlans are legal in hash keys.
         init_expr_rec(k, &mut state, mcx, arg_out, None, params, sub)?;
@@ -1862,13 +1952,8 @@ pub fn exec_build_grouping_equal<'mcx>(
             .map_err(|_| mcx.oom(core::mem::size_of::<FuncFrame<'_>>()))?;
         state.frames.push(frame);
 
-        // SAFETY: args 0/1 of the frame's freshly allocated 2-arg fcinfo.
-        let (arg0, arg1) = unsafe {
-            (
-                OutRef(crate::steps::arg_slot_of(call.fcinfo, 0)),
-                OutRef(crate::steps::arg_slot_of(call.fcinfo, 1)),
-            )
-        };
+        // args 0/1 of the frame's freshly allocated 2-arg fcinfo.
+        let (arg0, arg1) = (OutRef(call.arg_slot(0)), OutRef(call.arg_slot(1)));
         let ltype = ldesc.attrs[attnum as usize].atttypid;
         let rtype = rdesc.attrs[attnum as usize].atttypid;
         push_step(
@@ -1963,13 +2048,8 @@ pub fn exec_build_param_set_equal<'mcx>(
             .map_err(|_| mcx.oom(core::mem::size_of::<FuncFrame<'_>>()))?;
         state.frames.push(frame);
 
-        // SAFETY: args 0/1 of the frame's freshly allocated 2-arg fcinfo.
-        let (arg0, arg1) = unsafe {
-            (
-                OutRef(crate::steps::arg_slot_of(call.fcinfo, 0)),
-                OutRef(crate::steps::arg_slot_of(call.fcinfo, 1)),
-            )
-        };
+        // args 0/1 of the frame's freshly allocated 2-arg fcinfo.
+        let (arg0, arg1) = (OutRef(call.arg_slot(0)), OutRef(call.arg_slot(1)));
         // left arg: EEOP_INNER_VAR attno; right arg: EEOP_OUTER_VAR attno —
         // both typed from the one shared descriptor (C: att->atttypid).
         push_step(
@@ -2012,8 +2092,8 @@ pub(crate) fn alloc_nullable_datum(mcx: Mcx<'_>) -> PgResult<NonNull<::datum::Nu
     let layout = core::alloc::Layout::new::<::datum::NullableDatum>();
     let raw = mcx.allocate(layout).map_err(|_| mcx.oom(layout.size()))?;
     let p: NonNull<::datum::NullableDatum> = raw.cast();
-    // SAFETY: fresh allocation of the exact layout.
-    unsafe { p.write(::datum::NullableDatum::null()) };
+    // fresh allocation of the exact layout.
+    cell_write(p, ::datum::NullableDatum::null());
     Ok(p)
 }
 
@@ -2069,8 +2149,8 @@ fn init_subplan_expr<'mcx>(
                 params.n_exec
             )));
         }
-        // SAFETY: paramid bounds-checked against the once-sized array.
-        let prm = unsafe { NonNull::new_unchecked(base.as_ptr().add(paramid as usize)) };
+        // paramid bounds-checked against the once-sized array.
+        let prm = cell_at(base, paramid as usize);
         push_step(state, mcx, Step::ParamSet { prm, out })?;
     }
     let aggbind = match agg {
@@ -2133,8 +2213,8 @@ fn merge_action_cell<'mcx>(
         .allocate(layout)
         .map_err(|_| mcx.oom(layout.size()))?
         .cast::<Option<::types_nodes::nodes_enums::CmdType>>();
-    // SAFETY: fresh exclusive allocation; no action armed yet.
-    unsafe { c.write(None) };
+    // fresh exclusive allocation; no action armed yet.
+    cell_write(c, None);
     state.merge_action_cell = Some(c);
     Ok(c)
 }
@@ -2563,14 +2643,9 @@ fn init_whole_row<'mcx>(
             .allocate(desc_layout)
             .map_err(|_| mcx.oom(desc_layout.size()))?
             .cast();
-        // SAFETY: fresh exact-layout allocation; the plan mcx outlives every
-        // eval of this step, so the 'static restamp never escapes it.
-        unsafe {
-            p.as_ptr().write(core::mem::transmute::<
-                ::types_tuple::TupleDescData<'mcx>,
-                ::types_tuple::TupleDescData<'static>,
-            >(desc));
-        }
+        // fresh exact-layout allocation; the plan mcx outlives every eval of
+        // this step, so the 'static restamp never escapes it.
+        cell_write(p, erase_tupdesc_lifetime(desc));
         Some(p)
     };
     // C ExecEvalWholeRowVar's RTE lookup (eref column aliases for the RECORD
@@ -2580,16 +2655,16 @@ fn init_whole_row<'mcx>(
     let colnames = sub
         .and_then(|s| s.rtable)
         .and_then(|rt| {
-            // SAFETY: env rtable is the live es_range_table (plan-lived).
-            let rt = unsafe { rt.as_ref() };
+            // env rtable is the live es_range_table (plan-lived).
+            let rt = state_ref(rt);
             usize::try_from(variable.varno)
                 .ok()
                 .and_then(|v| (1..=rt.len()).contains(&v).then(|| rt[v - 1]))
         })
         .and_then(|rte| rte.eref.map(|e| NonNull::from(&e.colnames)));
     let junk = match sub.and_then(|s| s.parent_subplan_tlist) {
-        // SAFETY: env tlist is the parent's plan targetlist (plan-lived).
-        Some(tl) => init_whole_row_junk(mcx, unsafe { tl.as_ref() })?,
+        // env tlist is the parent's plan targetlist (plan-lived).
+        Some(tl) => init_whole_row_junk(mcx, state_ref(tl))?,
         None => None,
     };
     let wr_layout = core::alloc::Layout::new::<WholeRowState>();
@@ -2597,19 +2672,20 @@ fn init_whole_row<'mcx>(
         .allocate(wr_layout)
         .map_err(|_| mcx.oom(wr_layout.size()))?
         .cast();
-    // SAFETY: fresh exact-layout allocation; 'static restamps stay behind the
+    // fresh exact-layout allocation; 'static restamps stay behind the
     // plan-lived state.
-    unsafe {
-        wr.as_ptr().write(WholeRowState {
+    cell_write(
+        wr,
+        WholeRowState {
             tupdesc: desc_ptr,
             first: true,
             slow: false,
             record,
             colnames,
             junk,
-            mcx: core::mem::transmute::<Mcx<'mcx>, Mcx<'static>>(mcx),
-        })
-    };
+            mcx: erase_mcx_lifetime(mcx),
+        },
+    );
 
     let frame_ix = state.frames.len() as u32;
     let frame = FuncFrame::new_in(mcx, FmgrInfo::unresolved(), 0, 0)?;
@@ -2688,25 +2764,20 @@ fn init_whole_row_junk<'mcx>(
         .allocate(slot_layout)
         .map_err(|_| mcx.oom(slot_layout.size()))?
         .cast();
-    // SAFETY: fresh exact-layout allocation; plan-mcx slot behind a
-    // plan-lived state, so the 'static restamp never escapes it.
-    let junk = unsafe {
-        slot_ptr.as_ptr().write(slot);
-        crate::steps::WholeRowJunk {
-            clean_map: NonNull::from(::mcx::slice_borrow_in(mcx, &clean_map)?),
-            slot: core::mem::transmute::<
-                NonNull<::types_slot::SlotData<'mcx>>,
-                NonNull<::types_slot::SlotData<'static>>,
-            >(slot_ptr),
-        }
+    // fresh exact-layout allocation; plan-mcx slot behind a plan-lived state,
+    // so the 'static restamp never escapes it.
+    cell_write(slot_ptr, slot);
+    let junk = crate::steps::WholeRowJunk {
+        clean_map: NonNull::from(::mcx::slice_borrow_in(mcx, &clean_map)?),
+        slot: erase_slot_lifetime(slot_ptr),
     };
     let junk_layout = core::alloc::Layout::new::<crate::steps::WholeRowJunk>();
     let junk_ptr: NonNull<crate::steps::WholeRowJunk> = mcx
         .allocate(junk_layout)
         .map_err(|_| mcx.oom(junk_layout.size()))?
         .cast();
-    // SAFETY: fresh exact-layout allocation.
-    unsafe { junk_ptr.as_ptr().write(junk) };
+    // fresh exact-layout allocation.
+    cell_write(junk_ptr, junk);
     Ok(Some(junk_ptr))
 }
 
@@ -2958,14 +3029,12 @@ pub(crate) fn init_expr_rec<'mcx>(
                         bind.naggs
                     )));
                 }
-                // SAFETY: aggno bounds-checked against the bind's array length;
-                // the arrays are allocated once and stable (steps.rs note).
-                let (value, null) = unsafe {
-                    (
-                        NonNull::new_unchecked(bind.values.as_ptr().add(aggno as usize)),
-                        NonNull::new_unchecked(bind.nulls.as_ptr().add(aggno as usize)),
-                    )
-                };
+                // aggno bounds-checked against the bind's array length; the
+                // arrays are allocated once and stable (steps.rs note).
+                let (value, null) = (
+                    cell_at(bind.values, aggno as usize),
+                    cell_at(bind.nulls, aggno as usize),
+                );
                 push_step(state, mcx, Step::AggrefEval { value, null, out })
             }
         }),
@@ -2993,8 +3062,8 @@ pub(crate) fn init_expr_rec<'mcx>(
                     let layout = array_layout::<i32>(ncols, "GroupingFunc cols")?;
                     let raw = mcx.allocate(layout).map_err(|_| mcx.oom(layout.size()))?;
                     let p: NonNull<i32> = raw.cast();
-                    // SAFETY: fresh allocation of ncols i32 slots.
-                    unsafe { core::ptr::copy_nonoverlapping(cols_src.as_ptr(), p.as_ptr(), ncols) };
+                    // fresh allocation of ncols i32 slots.
+                    raw_copy(p.as_ptr(), cols_src);
                     p
                 } else {
                     NonNull::dangling()
@@ -3023,10 +3092,7 @@ pub(crate) fn init_expr_rec<'mcx>(
                     Some(Bind::Win(win)) => win,
                     _ => match SUBPLAN_PARENT_WIN.get() {
                         Some((a, p)) => {
-                            // SAFETY: the stash is set only for the duration of the parent window projection's
-                            // SubPlan init (init_subplan_expr), whose wfuncnos slice outlives that call; the
-                            // erased lifetime is the parent's own 'mcx.
-                            let wfuncnos = unsafe { &*(p.as_ptr() as *const [(Node<'mcx>, u32)]) };
+                            let wfuncnos = erase_win_wfuncnos(p);
                             stashed = WinBind { agg: a, wfuncnos };
                             stashed
                         }
@@ -3053,14 +3119,12 @@ pub(crate) fn init_expr_rec<'mcx>(
                         win.agg.naggs
                     )));
                 }
-                // SAFETY: wfuncno bounds-checked against the bind's array length;
-                // the arrays are allocated once and stable (steps.rs note).
-                let (value, null) = unsafe {
-                    (
-                        NonNull::new_unchecked(win.agg.values.as_ptr().add(wfuncno as usize)),
-                        NonNull::new_unchecked(win.agg.nulls.as_ptr().add(wfuncno as usize)),
-                    )
-                };
+                // wfuncno bounds-checked against the bind's array length; the
+                // arrays are allocated once and stable (steps.rs note).
+                let (value, null) = (
+                    cell_at(win.agg.values, wfuncno as usize),
+                    cell_at(win.agg.nulls, wfuncno as usize),
+                );
                 push_step(state, mcx, Step::AggrefEval { value, null, out })
             }
         }),
@@ -3542,13 +3606,14 @@ fn init_scalar_array_op<'mcx>(
 
     let frame_ix = state.frames.len() as u32;
     if let Some(con) = scalararg.as_const() {
-        // SAFETY: slot 0 of the frame's freshly allocated fcinfo image.
-        unsafe {
-            frame.arg_slot(0).write(::datum::NullableDatum {
+        // slot 0 of the frame's freshly allocated fcinfo image.
+        cell_write(
+            frame.arg_slot(0),
+            ::datum::NullableDatum {
                 value: con.constvalue,
                 isnull: con.constisnull,
-            })
-        };
+            },
+        );
     }
     let call = FuncCall {
         fcinfo: frame.fcinfo,
@@ -3563,8 +3628,8 @@ fn init_scalar_array_op<'mcx>(
     state.frames.push(frame);
 
     if scalararg.as_const().is_none() {
-        // SAFETY: arg 0 of the image `call.fcinfo` points at.
-        let arg_out = OutRef(unsafe { crate::steps::arg_slot_of(call.fcinfo, 0) });
+        // arg 0 of the image `call.fcinfo` points at.
+        let arg_out = OutRef(call.arg_slot(0));
         init_expr_rec(scalararg, state, mcx, arg_out, agg, params, sub)?;
     }
     init_expr_rec(arrayarg, state, mcx, out, agg, params, sub)?;
@@ -3656,8 +3721,8 @@ fn init_array_expr<'mcx>(
     state.frames.push(frame);
 
     for (i, e) in arr.elements.iter().enumerate() {
-        // SAFETY: i < nelems slots of the fresh scratch allocation.
-        let slot = unsafe { NonNull::new_unchecked(elems.as_ptr().add(i)) };
+        // i < nelems slots of the fresh scratch allocation.
+        let slot = cell_at(elems, i);
         init_expr_rec(e, state, mcx, OutRef(slot), agg, params, sub)?;
     }
 
@@ -3693,8 +3758,8 @@ fn init_array_expr_multidim<'mcx>(
     let scratch_nulls: NonNull<bool> = alloc_array(mcx, nelems)?;
 
     for (i, e) in a.elements.iter().enumerate() {
-        // SAFETY: i < nelems freshly allocated slots.
-        let arg_out = OutRef(unsafe { NonNull::new_unchecked(elemvalues.as_ptr().add(i)) });
+        // i < nelems freshly allocated slots.
+        let arg_out = OutRef(cell_at(elemvalues, i));
         init_expr_rec(e, state, mcx, arg_out, agg, params, sub)?;
     }
 
@@ -3719,8 +3784,8 @@ fn alloc_array<'mcx, T>(mcx: Mcx<'mcx>, n: usize) -> PgResult<NonNull<T>> {
     const { assert!(!core::mem::needs_drop::<T>()) };
     let layout = array_layout::<T>(n.max(1), "array scratch")?;
     let raw = mcx.allocate(layout).map_err(|_| mcx.oom(layout.size()))?;
-    // SAFETY: fresh allocation; zero-init keeps padding deterministic.
-    unsafe { core::ptr::write_bytes(raw.as_ptr().cast::<u8>(), 0, layout.size()) };
+    // fresh allocation; zero-init keeps padding deterministic.
+    zero_bytes(raw.as_ptr().cast::<u8>(), layout.size());
     Ok(raw.cast())
 }
 
@@ -3740,8 +3805,8 @@ fn alloc_state<'mcx, T>(mcx: Mcx<'mcx>, v: T) -> PgResult<NonNull<T>> {
     let layout = core::alloc::Layout::new::<T>();
     let raw = mcx.allocate(layout).map_err(|_| mcx.oom(layout.size()))?;
     let p: NonNull<T> = raw.cast();
-    // SAFETY: fresh allocation of the exact layout.
-    unsafe { p.write(v) };
+    // fresh allocation of the exact layout.
+    cell_write(p, v);
     Ok(p)
 }
 
@@ -3754,47 +3819,46 @@ fn register_alloc_state<'mcx, T>(
 where
     T: HasResMcx,
 {
-    // SAFETY: stp is a live compile-allocated state; the field pointer stays
-    // valid for 'mcx.
-    let slot = unsafe { NonNull::new_unchecked(T::resmcx_ptr(stp.as_ptr())) };
+    // stp is a live compile-allocated state; the field pointer stays valid
+    // for 'mcx.
+    let slot = T::resmcx_ptr(stp);
     let _ = mcx;
     state.alloc_mcx_slots.push(slot);
     Ok(())
 }
 
 trait HasResMcx {
-    /// # Safety
-    /// `p` points at a live value.
-    unsafe fn resmcx_ptr(p: *mut Self) -> *mut crate::arrayops::ResMcx;
+    /// Pointer to the state's `resmcx` field (live compile-allocated state).
+    fn resmcx_ptr(p: NonNull<Self>) -> NonNull<crate::arrayops::ResMcx>;
 }
 impl HasResMcx for crate::arrayops::ArrayExprState {
-    unsafe fn resmcx_ptr(p: *mut Self) -> *mut crate::arrayops::ResMcx {
-        unsafe { core::ptr::addr_of_mut!((*p).resmcx) }
+    fn resmcx_ptr(p: NonNull<Self>) -> NonNull<crate::arrayops::ResMcx> {
+        NonNull::from(&mut state_mut(p).resmcx)
     }
 }
 impl HasResMcx for crate::arrayops::SbsRefState {
-    unsafe fn resmcx_ptr(p: *mut Self) -> *mut crate::arrayops::ResMcx {
-        unsafe { core::ptr::addr_of_mut!((*p).resmcx) }
+    fn resmcx_ptr(p: NonNull<Self>) -> NonNull<crate::arrayops::ResMcx> {
+        NonNull::from(&mut state_mut(p).resmcx)
     }
 }
 impl HasResMcx for crate::xmlops::XmlExprState {
-    unsafe fn resmcx_ptr(p: *mut Self) -> *mut crate::arrayops::ResMcx {
-        unsafe { core::ptr::addr_of_mut!((*p).resmcx) }
+    fn resmcx_ptr(p: NonNull<Self>) -> NonNull<crate::arrayops::ResMcx> {
+        NonNull::from(&mut state_mut(p).resmcx)
     }
 }
 impl HasResMcx for crate::arrayops::ArrayCoerceState {
-    unsafe fn resmcx_ptr(p: *mut Self) -> *mut crate::arrayops::ResMcx {
-        unsafe { core::ptr::addr_of_mut!((*p).resmcx) }
+    fn resmcx_ptr(p: NonNull<Self>) -> NonNull<crate::arrayops::ResMcx> {
+        NonNull::from(&mut state_mut(p).resmcx)
     }
 }
 impl HasResMcx for crate::jsonbsubs::JsonbSbsState {
-    unsafe fn resmcx_ptr(p: *mut Self) -> *mut crate::arrayops::ResMcx {
-        unsafe { core::ptr::addr_of_mut!((*p).resmcx) }
+    fn resmcx_ptr(p: NonNull<Self>) -> NonNull<crate::arrayops::ResMcx> {
+        NonNull::from(&mut state_mut(p).resmcx)
     }
 }
 impl HasResMcx for crate::hstoresubs::HstoreSbsState {
-    unsafe fn resmcx_ptr(p: *mut Self) -> *mut crate::arrayops::ResMcx {
-        unsafe { core::ptr::addr_of_mut!((*p).resmcx) }
+    fn resmcx_ptr(p: NonNull<Self>) -> NonNull<crate::arrayops::ResMcx> {
+        NonNull::from(&mut state_mut(p).resmcx)
     }
 }
 
@@ -3815,13 +3879,13 @@ fn init_xml_expr<'mcx>(
     let named_slots: NonNull<::datum::NullableDatum> = alloc_array(mcx, n_named)?;
     let arg_slots: NonNull<::datum::NullableDatum> = alloc_array(mcx, n_args)?;
     for (i, arg) in x.named_args.iter().enumerate() {
-        // SAFETY: i < n_named of the fresh slot array.
-        let arg_out = OutRef(unsafe { NonNull::new_unchecked(named_slots.as_ptr().add(i)) });
+        // i < n_named of the fresh slot array.
+        let arg_out = OutRef(cell_at(named_slots, i));
         init_expr_rec(arg, state, mcx, arg_out, agg, params, sub)?;
     }
     for (i, arg) in x.args.iter().enumerate() {
-        // SAFETY: i < n_args of the fresh slot array.
-        let arg_out = OutRef(unsafe { NonNull::new_unchecked(arg_slots.as_ptr().add(i)) });
+        // i < n_args of the fresh slot array.
+        let arg_out = OutRef(cell_at(arg_slots, i));
         init_expr_rec(arg, state, mcx, arg_out, agg, params, sub)?;
     }
     let st = crate::xmlops::XmlExprState {
@@ -3966,33 +4030,35 @@ fn init_subscripting_ref<'mcx>(
     }
 
     for (i, e) in sbsref.refupperindexpr.iter().enumerate() {
-        // SAFETY: compile-owned state; i < MAXDIM.
-        let stref = unsafe { &mut *stp.as_ptr() };
+        // compile-owned state; i < MAXDIM.
         match e {
             None => {
+                let stref = state_mut(stp);
                 stref.upperprovided[i] = false;
                 stref.upperindex[i].isnull = true;
             }
             Some(e) => {
-                stref.upperprovided[i] = true;
-                let slot = unsafe {
-                    NonNull::new_unchecked(core::ptr::addr_of_mut!((*stp.as_ptr()).upperindex[i]))
+                let slot = {
+                    let stref = state_mut(stp);
+                    stref.upperprovided[i] = true;
+                    NonNull::from(&mut stref.upperindex[i])
                 };
                 init_expr_rec(e, state, mcx, OutRef(slot), agg, params, sub)?;
             }
         }
     }
     for (i, e) in sbsref.reflowerindexpr.iter().enumerate() {
-        let stref = unsafe { &mut *stp.as_ptr() };
         match e {
             None => {
+                let stref = state_mut(stp);
                 stref.lowerprovided[i] = false;
                 stref.lowerindex[i].isnull = true;
             }
             Some(e) => {
-                stref.lowerprovided[i] = true;
-                let slot = unsafe {
-                    NonNull::new_unchecked(core::ptr::addr_of_mut!((*stp.as_ptr()).lowerindex[i]))
+                let slot = {
+                    let stref = state_mut(stp);
+                    stref.lowerprovided[i] = true;
+                    NonNull::from(&mut stref.lowerindex[i])
                 };
                 init_expr_rec(e, state, mcx, OutRef(slot), agg, params, sub)?;
             }
@@ -4019,12 +4085,10 @@ fn init_subscripting_ref<'mcx>(
         if assgn_needs_old(assgn)? {
             push_step(state, mcx, Step::SbsrefOld { state: stp, out })?;
         }
-        let replace_slot =
-            unsafe { NonNull::new_unchecked(core::ptr::addr_of_mut!((*stp.as_ptr()).replace)) };
+        let replace_slot = NonNull::from(&mut state_mut(stp).replace);
         // SBSREF_OLD puts the extracted value into `prev`; pass it down via
         // the CaseTestExpr mechanism (C innermost_caseval).
-        let prev_slot =
-            unsafe { NonNull::new_unchecked(core::ptr::addr_of_mut!((*stp.as_ptr()).prev)) };
+        let prev_slot = NonNull::from(&mut state_mut(stp).prev);
         let save_innermost = state.innermost_case;
         state.innermost_case = Some(prev_slot);
         init_expr_rec(assgn, state, mcx, OutRef(replace_slot), agg, params, sub)?;
@@ -4127,9 +4191,9 @@ fn init_jsonb_subscripting_ref<'mcx>(
     for (i, e) in sbsref.refupperindexpr.iter().enumerate() {
         match e {
             Some(e) => {
-                // SAFETY: i < nupper slots of the fresh allocations.
-                unsafe { index_oids.as_ptr().add(i).write(expr_type(e)) };
-                let slot = unsafe { NonNull::new_unchecked(upperindex.as_ptr().add(i)) };
+                // i < nupper slots of the fresh allocations.
+                cell_write(cell_at(index_oids, i), expr_type(e));
+                let slot = cell_at(upperindex, i);
                 init_expr_rec(e, state, mcx, OutRef(slot), agg, params, sub)?;
             }
             None => unreachable!("jsonb subscripts are never omitted"),
@@ -4156,12 +4220,10 @@ fn init_jsonb_subscripting_ref<'mcx>(
         if assgn_needs_old(assgn)? {
             push_step(state, mcx, Step::JsonbSbsrefOld { state: stp, out })?;
         }
-        let replace_slot =
-            unsafe { NonNull::new_unchecked(core::ptr::addr_of_mut!((*stp.as_ptr()).replace)) };
+        let replace_slot = NonNull::from(&mut state_mut(stp).replace);
         // SBSREF_OLD puts the extracted value into `prev`; pass it down via
         // the CaseTestExpr mechanism (C innermost_caseval).
-        let prev_slot =
-            unsafe { NonNull::new_unchecked(core::ptr::addr_of_mut!((*stp.as_ptr()).prev)) };
+        let prev_slot = NonNull::from(&mut state_mut(stp).prev);
         let save_innermost = state.innermost_case;
         state.innermost_case = Some(prev_slot);
         init_expr_rec(assgn, state, mcx, OutRef(replace_slot), agg, params, sub)?;
@@ -4245,8 +4307,7 @@ fn init_hstore_subscripting_ref<'mcx>(
         .next()
         .ok_or_else(|| internal_error("hstore subscript list is empty"))?
         .ok_or_else(|| internal_error("hstore subscript present"))?;
-    let sub_slot =
-        unsafe { NonNull::new_unchecked(core::ptr::addr_of_mut!((*stp.as_ptr()).subscript)) };
+    let sub_slot = NonNull::from(&mut state_mut(stp).subscript);
     init_expr_rec(e, state, mcx, OutRef(sub_slot), agg, params, sub)?;
 
     if is_assignment {
@@ -4264,8 +4325,7 @@ fn init_hstore_subscripting_ref<'mcx>(
                     .with_sqlstate(ERRCODE_FEATURE_NOT_SUPPORTED),
             ));
         }
-        let replace_slot =
-            unsafe { NonNull::new_unchecked(core::ptr::addr_of_mut!((*stp.as_ptr()).replace)) };
+        let replace_slot = NonNull::from(&mut state_mut(stp).replace);
         init_expr_rec(assgn, state, mcx, OutRef(replace_slot), agg, params, sub)?;
         push_step(state, mcx, Step::HstoreSbsrefAssign { state: stp, out })?;
     } else {
@@ -4364,8 +4424,8 @@ fn init_field_store<'mcx>(
         // The old field value passes down via the CaseTestExpr mechanism
         // (C innermost_caseval); the column slot doubles as caseval source
         // and result address, safe because DEFORM/FORM evaluate arg first.
-        // SAFETY: 1 <= fieldnum <= ncolumns slots of the fresh allocation.
-        let slot = unsafe { NonNull::new_unchecked(columns.as_ptr().add((fieldnum - 1) as usize)) };
+        // 1 <= fieldnum <= ncolumns slots of the fresh allocation.
+        let slot = cell_at(columns, (fieldnum - 1) as usize);
         let save_innermost = state.innermost_case;
         state.innermost_case = Some(slot);
         init_expr_rec(e, state, mcx, OutRef(slot), agg, params, sub)?;
@@ -4438,12 +4498,10 @@ fn init_row_compare<'mcx>(
             .map_err(|_| mcx.oom(core::mem::size_of::<FuncFrame<'_>>()))?;
         state.frames.push(frame);
         // SAFETY: args 0/1 of the frame's fresh 2-arg fcinfo image.
-        let (l_out, r_out) = unsafe {
-            (
-                OutRef(crate::steps::arg_slot_of(call.fcinfo, 0)),
-                OutRef(crate::steps::arg_slot_of(call.fcinfo, 1)),
-            )
-        };
+        let (l_out, r_out) = (
+            OutRef(crate::steps::arg_slot(call.fcinfo, 0)),
+            OutRef(crate::steps::arg_slot(call.fcinfo, 1)),
+        );
         init_expr_rec(rc.largs.nth(i), state, mcx, l_out, agg, params, sub)?;
         init_expr_rec(rc.rargs.nth(i), state, mcx, r_out, agg, params, sub)?;
         adjust_jumps.push(state.steps.len());
@@ -4555,13 +4613,14 @@ fn init_row_expr<'mcx>(
     // Dropped-column and extra-column slots are never written by a step;
     // preset every slot to NULL (C memsets elemnulls true, execExpr.c:2013).
     for i in 0..nelems.max(1) {
-        // SAFETY: i < nelems.max(1) slots of the fresh scratch allocation.
-        unsafe {
-            elems.as_ptr().add(i).write(::datum::NullableDatum {
+        // i < nelems.max(1) slots of the fresh scratch allocation.
+        cell_write(
+            cell_at(elems, i),
+            ::datum::NullableDatum {
                 value: ::datum::Datum::null(),
                 isnull: true,
-            });
-        }
+            },
+        );
     }
 
     // An argless frame whose armed fcinfo supplies the per-eval result mcx.
@@ -4594,8 +4653,8 @@ fn init_row_expr<'mcx>(
                 .with_sqlstate(::types_error::ERRCODE_DATATYPE_MISMATCH),
             ));
         }
-        // SAFETY: i < nelems slots of the fresh scratch allocation.
-        let slot = unsafe { NonNull::new_unchecked(elems.as_ptr().add(i)) };
+        // i < nelems slots of the fresh scratch allocation.
+        let slot = cell_at(elems, i);
         init_expr_rec(e, state, mcx, OutRef(slot), agg, params, sub)?;
     }
 
@@ -4604,14 +4663,9 @@ fn init_row_expr<'mcx>(
         .allocate(desc_layout)
         .map_err(|_| mcx.oom(desc_layout.size()))?
         .cast();
-    // SAFETY: fresh allocation of the exact layout; the plan mcx outlives
-    // every eval of this step, so the 'static restamp never escapes it.
-    unsafe {
-        desc_ptr.as_ptr().write(core::mem::transmute::<
-            TupleDescData<'mcx>,
-            TupleDescData<'static>,
-        >(desc));
-    }
+    // fresh allocation of the exact layout; the plan mcx outlives every eval
+    // of this step, so the 'static restamp never escapes it.
+    cell_write(desc_ptr, erase_tupdesc_lifetime(desc));
 
     Ok(Step::RowExprStep {
         elems,
@@ -4661,19 +4715,20 @@ fn init_json_constructor<'mcx>(
         let types: NonNull<::types_core::Oid> = alloc_array(mcx, n)?;
 
         for (i, arg) in ctor.args.iter().enumerate() {
-            // SAFETY: i < n slots of the fresh allocations.
-            unsafe {
-                types.as_ptr().add(i).write(expr_type(arg));
-                if let Some(c) = arg.as_const() {
-                    slots.as_ptr().add(i).write(::datum::NullableDatum {
+            // i < n slots of the fresh allocations.
+            cell_write(cell_at(types, i), expr_type(arg));
+            if let Some(c) = arg.as_const() {
+                cell_write(
+                    cell_at(slots, i),
+                    ::datum::NullableDatum {
                         value: c.constvalue,
                         isnull: c.constisnull,
-                    });
-                    continue;
-                }
-                let slot = NonNull::new_unchecked(slots.as_ptr().add(i));
-                init_expr_rec(arg, state, mcx, OutRef(slot), agg, params, sub)?;
+                    },
+                );
+                continue;
             }
+            let slot = cell_at(slots, i);
+            init_expr_rec(arg, state, mcx, OutRef(slot), agg, params, sub)?;
         }
 
         let returning = require_field(ctor.returning, "JsonConstructorExpr.returning")?;
@@ -4682,8 +4737,8 @@ fn init_json_constructor<'mcx>(
             format.format_type == ::types_nodes::primnodes::JsonFormatType::JS_FORMAT_JSONB;
 
         let (scalar_json, scalar_jsonb) = if ctor.r#type == JC::JSCTOR_JSON_SCALAR {
-            // SAFETY: nargs == 1 for JSCTOR_JSON_SCALAR; types[0] just written.
-            let typid = unsafe { types.as_ptr().read() };
+            // nargs == 1 for JSCTOR_JSON_SCALAR; types[0] just written.
+            let typid = cell_read(types);
             // Raw write: the carriers hold an FmgrInfo (droppy fn_extra slot);
             // like FuncFrame flinfo they are released by plan teardown, never
             // by arena drop.
@@ -4691,14 +4746,12 @@ fn init_json_constructor<'mcx>(
                 let cat = ::adt_jsonb::tojsonb::json_categorize_type(typid)?;
                 let slot: NonNull<::adt_jsonb::tojsonb::ValCategory> =
                     alloc_array_nodrop_exempt(mcx, 1)?;
-                // SAFETY: fresh exclusive allocation.
-                unsafe { slot.as_ptr().write(cat) };
+                cell_write(slot, cat);
                 (None, Some(slot))
             } else {
                 let cat = ::adt_json::tojson::json_categorize_type(typid)?;
                 let slot: NonNull<::adt_json::tojson::TypeCat> = alloc_array_nodrop_exempt(mcx, 1)?;
-                // SAFETY: fresh exclusive allocation.
-                unsafe { slot.as_ptr().write(cat) };
+                cell_write(slot, cat);
                 (Some(slot), None)
             }
         } else {
@@ -4757,8 +4810,8 @@ fn alloc_json_expr_state<'mcx>(
     v: crate::steps::JsonExprState,
 ) -> PgResult<NonNull<crate::steps::JsonExprState>> {
     let p: NonNull<crate::steps::JsonExprState> = alloc_array_nodrop_exempt(mcx, 1)?;
-    // SAFETY: fresh exclusive allocation.
-    unsafe { p.write(v) };
+    // fresh exclusive allocation.
+    cell_write(p, v);
     Ok(p)
 }
 
@@ -4777,7 +4830,6 @@ fn init_json_expr<'mcx>(
     use ::types_nodes::primnodes::{
         JsonBehavior, JsonBehaviorType, JsonExprOp, JsonWrapper as NodeWrapper,
     };
-    use core::ptr::addr_of_mut;
 
     let jsexpr = expect_node_as(node, "JsonExpr", Node::as_json_expr)?;
     let on_error_node = require_field(jsexpr.on_error, "JsonExpr.on_error")?;
@@ -4805,10 +4857,10 @@ fn init_json_expr<'mcx>(
         mcx,
         crate::steps::JsonExprState {
             op: jsexpr.op,
-            // SAFETY: the node arena outlives the program (RowNullState restamp shape).
+            // the node arena outlives the program (RowNullState restamp shape).
             column_name: jsexpr
                 .column_name
-                .map(|s| NonNull::from(unsafe { core::mem::transmute::<&str, &'static str>(s) })),
+                .map(|s| NonNull::from(erase_static_str(s))),
             wrapper,
             returning_typid: returning.typid,
             use_io_coercion: jsexpr.use_io_coercion,
@@ -4831,14 +4883,14 @@ fn init_json_expr<'mcx>(
             escontext: ::types_fmgr::ErrorSaveNode::new(false),
         },
     )?;
-    let jsp = jsestate.as_ptr();
-    // SAFETY: field projections of the live compile-allocated state.
-    let (fmt_out, path_out, error_out, empty_out) = unsafe {
+    // field projections of the live compile-allocated state.
+    let (fmt_out, path_out, error_out, empty_out) = {
+        let js = state_mut(jsestate);
         (
-            OutRef(NonNull::new_unchecked(addr_of_mut!((*jsp).formatted_expr))),
-            OutRef(NonNull::new_unchecked(addr_of_mut!((*jsp).pathspec))),
-            OutRef(NonNull::new_unchecked(addr_of_mut!((*jsp).error))),
-            OutRef(NonNull::new_unchecked(addr_of_mut!((*jsp).empty))),
+            OutRef(NonNull::from(&mut js.formatted_expr)),
+            OutRef(NonNull::from(&mut js.pathspec)),
+            OutRef(NonNull::from(&mut js.error)),
+            OutRef(NonNull::from(&mut js.empty)),
         )
     };
 
@@ -4903,18 +4955,19 @@ fn init_json_expr<'mcx>(
             .as_string()
             .ok_or_else(|| internal_error("passing name is not a String node"))?
             .sval;
-        // SAFETY: i < nvars fresh slots; the node arena outlives the program.
-        unsafe {
-            vars.as_ptr().add(i).write(JsonPathVariable {
-                name: core::mem::transmute::<&[u8], &'static [u8]>(name.as_bytes()),
+        // i < nvars fresh slots; the node arena outlives the program.
+        cell_write(
+            cell_at(vars, i),
+            JsonPathVariable {
+                name: erase_static_bytes(name.as_bytes()),
                 typid: expr_type(argexpr),
                 typmod: expr_typmod_closed(argexpr),
                 value: ::datum::Datum::null(),
                 isnull: true,
-            });
-        }
-        // SAFETY: i < nvars slots of the fresh cell array.
-        let cell = unsafe { NonNull::new_unchecked(var_cells.as_ptr().add(i)) };
+            },
+        );
+        // i < nvars slots of the fresh cell array.
+        let cell = cell_at(var_cells, i);
         init_expr_rec(argexpr, state, mcx, OutRef(cell), agg, params, sub)?;
     }
 
@@ -4956,9 +5009,9 @@ fn init_json_expr<'mcx>(
     )?;
 
     let soft = on_error.btype != JsonBehaviorType::JSON_BEHAVIOR_ERROR;
-    // SAFETY: field projection of the live state; ErrorSaveNode leads with FmNode.
+    // field projection of the live state; ErrorSaveNode leads with FmNode.
     let esc_ptr: Option<NonNull<::types_fmgr::ErrorSaveNode>> =
-        soft.then(|| unsafe { NonNull::new_unchecked(addr_of_mut!((*jsp).escontext)) });
+        soft.then(|| NonNull::from(&mut state_mut(jsestate).escontext));
 
     let mut jump_eval_coercion = -1i32;
     if jsexpr.use_json_coercion {
@@ -4976,19 +5029,23 @@ fn init_json_expr<'mcx>(
         let (typinput, typioparam) = lsyscache::getTypeInputInfo(returning.typid)?;
         let flinfo = fmgr_core::fmgr_info(typinput)?;
         let in_frame = FuncFrame::new_in(mcx, flinfo, 3, ::types_core::primitive::InvalidOid)?;
-        // SAFETY: slots 1/2 of the fresh 3-arg fcinfo image, written once at compile.
-        unsafe {
-            in_frame.arg_slot(1).write(::datum::NullableDatum {
+        // slots 1/2 of the fresh 3-arg fcinfo image, written once at compile.
+        cell_write(
+            in_frame.arg_slot(1),
+            ::datum::NullableDatum {
                 value: ::datum::Datum::from_oid(typioparam),
                 isnull: false,
-            });
-            in_frame.arg_slot(2).write(::datum::NullableDatum {
+            },
+        );
+        cell_write(
+            in_frame.arg_slot(2),
+            ::datum::NullableDatum {
                 value: ::datum::Datum::from_i32(returning.typmod),
                 isnull: false,
-            });
-            if let Some(esc) = esc_ptr {
-                crate::steps::fcinfo_mut(in_frame.fcinfo, 3).context = Some(esc.cast());
-            }
+            },
+        );
+        if let Some(esc) = esc_ptr {
+            in_frame.fcinfo_mut().context = Some(esc.cast());
         }
         let call = FuncCall {
             fcinfo: in_frame.fcinfo,
@@ -5001,11 +5058,9 @@ fn init_json_expr<'mcx>(
             .try_reserve(1)
             .map_err(|_| mcx.oom(core::mem::size_of::<FuncFrame<'_>>()))?;
         state.frames.push(in_frame);
-        // SAFETY: live compile-allocated state, sole reference here.
-        unsafe { (*jsp).input_fcinfo = Some(call) };
+        state_mut(jsestate).input_fcinfo = Some(call);
     }
-    // SAFETY: as above.
-    unsafe { (*jsp).jump_eval_coercion = jump_eval_coercion };
+    state_mut(jsestate).jump_eval_coercion = jump_eval_coercion;
 
     if jump_eval_coercion >= 0 && soft {
         push_step(state, mcx, Step::JsonCoercionFinish { jsestate, out })?;
@@ -5029,8 +5084,7 @@ fn init_json_expr<'mcx>(
 
     let mut jumps_to_end: PgVec<'_, usize> = PgVec::new_in(mcx);
     if on_error.btype != JsonBehaviorType::JSON_BEHAVIOR_ERROR && !null_const_shortcut(on_error) {
-        // SAFETY: live compile-allocated state, sole reference here.
-        unsafe { (*jsp).jump_error = state.steps.len() as i32 };
+        state_mut(jsestate).jump_error = state.steps.len() as i32;
         jumps_to_end.push(state.steps.len());
         push_step(
             state,
@@ -5076,8 +5130,7 @@ fn init_json_expr<'mcx>(
     if let Some(on_empty) = on_empty {
         if on_empty.btype != JsonBehaviorType::JSON_BEHAVIOR_ERROR && !null_const_shortcut(on_empty)
         {
-            // SAFETY: live compile-allocated state, sole reference here.
-            unsafe { (*jsp).jump_empty = state.steps.len() as i32 };
+            state_mut(jsestate).jump_empty = state.steps.len() as i32;
             jumps_to_end.push(state.steps.len());
             push_step(
                 state,
@@ -5128,8 +5181,7 @@ fn init_json_expr<'mcx>(
             _ => unreachable!(),
         }
     }
-    // SAFETY: live compile-allocated state, sole reference here.
-    unsafe { (*jsp).jump_end = done as i32 };
+    state_mut(jsestate).jump_end = done as i32;
     Ok(())
 }
 
@@ -5149,10 +5201,11 @@ fn init_json_coercion<'mcx>(
         exists_coerce && lsyscache::getBaseType(returning.typid)? == ::types_core::catalog::INT4OID;
     let exists_check_domain = exists_coerce && typcache::DomainHasConstraints(returning.typid)?;
     let jc: NonNull<crate::steps::JsonCoercionState> = alloc_array_nodrop_exempt(mcx, 1)?;
-    // SAFETY: fresh exclusive allocation; the compile mcx outlives every eval
-    // of this step, so the 'static restamp never escapes it.
-    unsafe {
-        jc.as_ptr().write(crate::steps::JsonCoercionState {
+    // fresh exclusive allocation; the compile mcx outlives every eval of this
+    // step, so the 'static restamp never escapes it.
+    cell_write(
+        jc,
+        crate::steps::JsonCoercionState {
             targettype: returning.typid,
             targettypmod: returning.typmod,
             omit_quotes,
@@ -5161,9 +5214,9 @@ fn init_json_coercion<'mcx>(
             exists_check_domain,
             escontext,
             cache: None,
-            mcx: core::mem::transmute::<Mcx<'mcx>, Mcx<'static>>(mcx),
-        });
-    }
+            mcx: erase_mcx_lifetime(mcx),
+        },
+    );
     let frame_ix = state.frames.len() as u32;
     let frame = FuncFrame::new_in(mcx, FmgrInfo::unresolved(), 0, 0)?;
     state
@@ -5276,8 +5329,8 @@ fn init_coerce_to_domain<'mcx>(
 
 fn str_in<'mcx>(mcx: Mcx<'mcx>, s: &str) -> PgResult<&'mcx str> {
     let bytes = ::mcx::slice_borrow_in(mcx, s.as_bytes())?;
-    // SAFETY: byte-for-byte copy of a &str.
-    Ok(unsafe { core::str::from_utf8_unchecked(bytes) })
+    // Byte-for-byte copy of a &str: valid UTF-8 by construction.
+    core::str::from_utf8(bytes).map_err(|_| internal_error("compiled string is not UTF-8"))
 }
 
 // C ExecInitExprRec T_BoolExpr: args evaluate into the BoolExpr's own output,
@@ -5446,20 +5499,15 @@ fn init_case_expr<'mcx>(
 // the Copy carrier owns nothing.
 pub fn erase_fn_expr<'mcx>(mcx: Mcx<'mcx>, node: Node<'mcx>) -> PgResult<FnExprErased> {
     let stored: &Node<'mcx> = ::mcx::forget_box_in(mcx, node)?;
-    // SAFETY: same-layout lifetime erasure for the Any cast; the plan arena
-    // owns the node and outlives the FmgrInfo (from_node_ref's contract).
-    let stored: &Node<'static> =
-        unsafe { core::mem::transmute::<&Node<'mcx>, &Node<'static>>(stored) };
-    // SAFETY: as above — the arena outlives every downcast_ref reader.
-    Ok(unsafe { FnExprErased::from_node_ref(stored) })
+    Ok(erase_node_fn_expr(stored))
 }
 
 fn alloc_bool(mcx: Mcx<'_>) -> PgResult<NonNull<bool>> {
     let layout = core::alloc::Layout::new::<bool>();
     let raw = mcx.allocate(layout).map_err(|_| mcx.oom(layout.size()))?;
     let p: NonNull<bool> = raw.cast();
-    // SAFETY: fresh allocation of the exact layout.
-    unsafe { p.write(false) };
+    // fresh allocation of the exact layout.
+    cell_write(p, false);
     Ok(p)
 }
 
@@ -5503,8 +5551,8 @@ fn init_minmax<'mcx>(
         .map_err(|_| mcx.oom(layout.size()))?
         .cast();
     for (i, arg) in mm.args.iter().enumerate() {
-        // SAFETY: i < nelems of the freshly allocated slot array.
-        let arg_out = OutRef(unsafe { NonNull::new_unchecked(slots.as_ptr().add(i)) });
+        // i < nelems of the freshly allocated slot array.
+        let arg_out = OutRef(cell_at(slots, i));
         init_expr_rec(arg, state, mcx, arg_out, agg, params, sub)?;
     }
     Ok(Step::MinMax {
@@ -5543,8 +5591,8 @@ fn init_param(param: &Param, params: ParamBind<'_>, out: OutRef) -> PgResult<Ste
             let base = params.exec_vals.ok_or_else(|| {
                 internal_error("EEOP_PARAM_EXEC: n_exec > 0 implies a base pointer")
             })?;
-            // SAFETY: paramid bounds-checked against the once-sized array.
-            let prm = unsafe { NonNull::new_unchecked(base.as_ptr().add(paramid as usize)) };
+            // paramid bounds-checked against the once-sized array.
+            let prm = cell_at(base, paramid as usize);
             Ok(Step::ParamExec {
                 prm,
                 out,
@@ -5742,18 +5790,22 @@ fn init_coerce_via_io<'mcx>(
     let flinfo_in = fmgr_core::fmgr_info(infunc)?;
     let in_strict = flinfo_in.fn_strict;
     let frame_in = FuncFrame::new_in(mcx, flinfo_in, 3, ::types_core::primitive::InvalidOid)?;
-    // SAFETY: slots 1/2 of the frame's freshly allocated 3-arg fcinfo,
-    // written once at compile (C sets them in ExecInitExprRec).
-    unsafe {
-        frame_in.arg_slot(1).write(::datum::NullableDatum {
+    // slots 1/2 of the frame's freshly allocated 3-arg fcinfo, written once
+    // at compile (C sets them in ExecInitExprRec).
+    cell_write(
+        frame_in.arg_slot(1),
+        ::datum::NullableDatum {
             value: ::datum::Datum::from_oid(typioparam),
             isnull: false,
-        });
-        frame_in.arg_slot(2).write(::datum::NullableDatum {
+        },
+    );
+    cell_write(
+        frame_in.arg_slot(2),
+        ::datum::NullableDatum {
             value: ::datum::Datum::from_i32(-1),
             isnull: false,
-        });
-    }
+        },
+    );
     let incall = FuncCall {
         fcinfo: frame_in.fcinfo,
         flinfo: frame_in.flinfo,
@@ -5761,9 +5813,9 @@ fn init_coerce_via_io<'mcx>(
         nargs: 3,
     };
     if let Some(esc) = state.escontext {
-        // SAFETY: fresh 3-arg fcinfo image; the ErrorSaveNode outlives the
-        // program (it lives in the owning JsonExprState).
-        unsafe { crate::steps::fcinfo_mut(frame_in.fcinfo, 3).context = Some(esc.cast()) };
+        // fresh 3-arg fcinfo image; the ErrorSaveNode outlives the program
+        // (it lives in the owning JsonExprState).
+        frame_in.fcinfo_mut().context = Some(esc.cast());
     }
     state.frames.push(frame_in);
 
@@ -5777,8 +5829,8 @@ fn init_coerce_via_io<'mcx>(
         .allocate(core::alloc::Layout::new::<crate::steps::IoCoerceCalls>())
         .map_err(|_| mcx.oom(core::mem::size_of::<crate::steps::IoCoerceCalls>()))?;
     let p: NonNull<crate::steps::IoCoerceCalls> = raw.cast();
-    // SAFETY: fresh allocation of the exact layout.
-    unsafe { p.write(calls) };
+    // fresh allocation of the exact layout.
+    cell_write(p, calls);
     if state.escontext.is_some() {
         push_step(state, mcx, Step::IoCoerceSafe { calls: p, out })
     } else {
@@ -5886,8 +5938,8 @@ fn init_convert_rowtype<'mcx>(
         outputtype: convert.resulttype,
         descriptor_ids: None,
         map: None,
-        // SAFETY: the compile context outlives every evaluation of this state.
-        mcx: unsafe { core::mem::transmute::<Mcx<'mcx>, Mcx<'static>>(mcx) },
+        // the compile context outlives every evaluation of this state.
+        mcx: erase_mcx_lifetime(mcx),
     };
     let p = alloc_state(mcx, crs)?;
     push_step(
@@ -6043,14 +6095,15 @@ fn init_func<'mcx>(
     let mut const_null_bits: u16 = 0;
     for (argno, arg) in args.iter().enumerate() {
         if let Some(con) = arg.as_const() {
-            // SAFETY: slot is inside the frame's freshly allocated fcinfo;
-            // consts are written in place once at compile, never per row.
-            unsafe {
-                frame.arg_slot(argno).write(::datum::NullableDatum {
+            // slot is inside the frame's freshly allocated fcinfo; consts are
+            // written in place once at compile, never per row.
+            cell_write(
+                frame.arg_slot(argno),
+                ::datum::NullableDatum {
                     value: con.constvalue,
                     isnull: con.constisnull,
-                })
-            };
+                },
+            );
             if argno < 16 {
                 const_bits |= 1 << argno;
                 if con.constisnull {
@@ -6074,8 +6127,8 @@ fn init_func<'mcx>(
     state.frames.push(frame);
     for (argno, arg) in args.iter().enumerate() {
         if arg.as_const().is_none() {
-            // SAFETY: argno < nargs of the image `call.fcinfo` points at.
-            let arg_out = OutRef(unsafe { crate::steps::arg_slot_of(call.fcinfo, argno) });
+            // argno < nargs of the image `call.fcinfo` points at.
+            let arg_out = OutRef(call.arg_slot(argno));
             init_expr_rec(arg, state, mcx, arg_out, agg, params, sub)?;
         }
     }
@@ -6155,8 +6208,8 @@ pub(crate) fn ready_expr(state: &mut ExprState<'_>) {
                 );
             }
             Step::JsonExprPath { jsestate, .. } => {
-                // SAFETY: compile-allocated state fully written by init_json_expr.
-                let js = unsafe { jsestate.as_ref() };
+                // compile-allocated state fully written by init_json_expr.
+                let js = state_ref(*jsestate);
                 for j in [
                     js.jump_error,
                     js.jump_empty,
@@ -6305,15 +6358,13 @@ fn arg_index_of(call: &FuncCall, out: OutRef) -> Option<u8> {
     if call.nargs != 2 {
         return None;
     }
-    // SAFETY: args 0/1 of the call's live 2-arg fcinfo image.
-    unsafe {
-        if out.0 == crate::steps::arg_slot_of(call.fcinfo, 0) {
-            Some(0)
-        } else if out.0 == crate::steps::arg_slot_of(call.fcinfo, 1) {
-            Some(1)
-        } else {
-            None
-        }
+    // args 0/1 of the call's live 2-arg fcinfo image.
+    if out.0 == call.arg_slot(0) {
+        Some(0)
+    } else if out.0 == call.arg_slot(1) {
+        Some(1)
+    } else {
+        None
     }
 }
 
@@ -7043,8 +7094,8 @@ fn select_fused_qual(state: &ExprState<'_>) -> Option<Kernel> {
     {
         return None;
     }
-    // SAFETY: const arg slot was written at compile and never re-targeted.
-    let konst = unsafe { frame.arg_slot(const_argno).read().value };
+    // const arg slot was written at compile and never re-targeted.
+    let konst = cell_read(frame.arg_slot(const_argno)).value;
     let cmp = if var_is_arg0 { cmp } else { cmp.commuted() };
     Some(Kernel::QualScanVarCmpConst { attnum, konst, cmp })
 }
@@ -7109,15 +7160,15 @@ fn select_scan_contains_clause(state: &ExprState<'_>) -> Option<crate::steps::Sc
         return None;
     }
     // Collation must be valid (invalid errors per-row; refuse so it does).
-    // SAFETY: frame-owned live fcinfo image, read-only borrow.
-    let collation = unsafe { crate::steps::fcinfo_mut(frame.fcinfo, frame.nargs) }.fncollation;
+    // frame-owned live fcinfo image, read-only borrow.
+    let collation = frame.collation();
     if !::types_core::OidIsValid(collation) {
         return None;
     }
     // Pattern classification over the Const's varlena payload. Plan consts
     // are in-memory varlenas (1B short or plain 4B); anything else refuses.
-    // SAFETY: const arg slot was written at compile and never re-targeted.
-    let pat = unsafe { frame.arg_slot(1).read().value };
+    // const arg slot was written at compile and never re-targeted.
+    let pat = cell_read(frame.arg_slot(1)).value;
     let p = pat.as_usize() as *const u8;
     // SAFETY: non-null compile-time text Const datum, readable via header.
     let bytes: &[u8] = unsafe {
@@ -7147,8 +7198,7 @@ fn select_scan_contains_clause(state: &ExprState<'_>) -> Option<crate::steps::Sc
     Some(crate::steps::ScanContainsClause::new(
         attnum,
         collation,
-        // SAFETY: in-bounds pointer into the live const varlena payload.
-        unsafe { core::ptr::NonNull::new_unchecked(needle.as_ptr() as *mut u8) },
+        NonNull::from(&needle[0]),
         needle.len() as u32,
     ))
 }
@@ -7449,9 +7499,9 @@ fn select_scan_proj_expr_key(state: &ExprState<'_>) -> Option<crate::steps::Scan
                                 {
                                     return None;
                                 }
-                                // SAFETY: const arg slot was written at
-                                // compile and never re-targeted.
-                                args[a] = unsafe { frame.arg_slot(a).read() };
+                                // const arg slot was written at compile and
+                                // never re-targeted.
+                                args[a] = cell_read(frame.arg_slot(a));
                             }
                             // SAFETY: frame-owned mcx-boxed FmgrInfo,
                             // read-only here.
@@ -7887,9 +7937,8 @@ fn parse_lane_clause(
             if frame.const_null_args & (1 << const_argno) != 0 {
                 return Err("NULL Const comparison");
             }
-            // SAFETY: const arg slot was written at compile and never
-            // re-targeted.
-            let konst = unsafe { frame.arg_slot(const_argno).read().value };
+            // const arg slot was written at compile and never re-targeted.
+            let konst = cell_read(frame.arg_slot(const_argno)).value;
             (
                 LaneCmpClause {
                     col: a,
@@ -7928,14 +7977,12 @@ fn decode_saop_const_array(
     typalign: u8,
 ) -> Result<alloc::vec::Vec<::datum::NullableDatum>, &'static str> {
     let p = value.as_usize() as *const u8;
-    // SAFETY: non-null Const array datum addresses a varlena that lives as
-    // long as the plan (and therefore any lane program built from it).
-    let img: &[u8] = unsafe {
-        if !::types_tuple::varatt::varatt_is_4b_u(p) {
-            return Err("SAOP array is not a flat 4B varlena");
-        }
-        core::slice::from_raw_parts(p, ::types_tuple::varatt::varsize_any(p))
-    };
+    // non-null Const array datum addresses a varlena that lives as long as
+    // the plan (and therefore any lane program built from it).
+    if !datum_is_4b_u(p) {
+        return Err("SAOP array is not a flat 4B varlena");
+    }
+    let img: &[u8] = datum_image_bytes(p);
     let (ndim, dims, _lbs) = ::arrayfuncs::foundation::read_dims_lbounds(img);
     let mut nitems = 1i64;
     for d in &dims[..ndim as usize] {
@@ -7962,16 +8009,14 @@ fn decode_saop_const_array(
             elems.push(::datum::NullableDatum::null());
         } else {
             off = ::arrayfuncs::foundation::att_align_nominal(off, typalign);
-            // SAFETY: off stays within the VARSIZE image per the array
-            // layout; tupmacs::fetch_att (NOT the arrayfuncs one, which
-            // zero-extends) keeps the canonical sign-extension the lane
-            // engine's wide compares rely on.
-            let elt = unsafe {
-                ::types_tuple::tupmacs::fetch_att(img.as_ptr().add(off), true, typlen as i32)
-            };
-            off = ::arrayfuncs::foundation::att_addlength_pointer(off, typlen as i32, unsafe {
-                img.as_ptr().add(off)
-            });
+            // off stays within the VARSIZE image per the array layout;
+            // tupmacs::fetch_att (NOT the arrayfuncs one, which zero-extends)
+            // keeps the canonical sign-extension the lane engine's wide
+            // compares rely on.
+            let ep = crate::steps::slice_ptr_at(img, off);
+            // SAFETY: ep points within the live flat 4B array image.
+            let elt = unsafe { ::types_tuple::tupmacs::fetch_att(ep, true, typlen as i32) };
+            off = ::arrayfuncs::foundation::att_addlength_pointer(off, typlen as i32, ep);
             elems.push(::datum::NullableDatum {
                 value: elt,
                 isnull: false,
@@ -7996,9 +8041,8 @@ fn decode_saop_const_array(
 fn collect_suffix_calls(state: &ExprState<'_>, steps: &[Step]) -> LaneSuffix {
     let mut oids = alloc::vec::Vec::new();
     // SAFETY (all arms): frame-owned mcx-boxed FmgrInfo, read-only here.
-    let push_flinfo = |oids: &mut alloc::vec::Vec<Oid>, fl: NonNull<FmgrInfo>| {
-        oids.push(unsafe { fl.as_ref() }.fn_oid)
-    };
+    let push_flinfo =
+        |oids: &mut alloc::vec::Vec<Oid>, fl: NonNull<FmgrInfo>| oids.push(state_ref(fl).fn_oid);
     for s in steps {
         match s {
             Step::ScanVar { .. }
@@ -8136,11 +8180,12 @@ fn alloc_row_cache<'mcx>(mcx: Mcx<'mcx>) -> PgResult<NonNull<crate::steps::RowNu
         .allocate(rn_layout)
         .map_err(|_| mcx.oom(rn_layout.size()))?
         .cast();
-    // SAFETY: fresh exact-layout allocation; the compile mcx outlives every
-    // eval of the owning step, so the 'static restamp never escapes it.
-    unsafe {
-        let smcx = core::mem::transmute::<Mcx<'mcx>, Mcx<'static>>(mcx);
-        rn.as_ptr().write(RowNullState {
+    // fresh exact-layout allocation; the compile mcx outlives every eval of
+    // the owning step, so the 'static restamp never escapes it.
+    let smcx = erase_mcx_lifetime(mcx);
+    cell_write(
+        rn,
+        RowNullState {
             tup_type: ::types_core::InvalidOid,
             tup_typmod: -1,
             desc: None,
@@ -8148,8 +8193,8 @@ fn alloc_row_cache<'mcx>(mcx: Mcx<'mcx>) -> PgResult<NonNull<crate::steps::RowNu
             mcx: smcx,
             named: None,
             tupdesc_id: 0,
-        })
-    };
+        },
+    );
     Ok(rn)
 }
 

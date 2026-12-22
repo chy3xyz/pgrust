@@ -6060,3 +6060,76 @@ fn agg_datum_copy_unsupported_typlen_returns_error() {
         assert_eq!(err.sqlstate, ::types_error::ERRCODE_INTERNAL_ERROR);
     });
 }
+
+#[test]
+fn audited_cell_and_slice_helpers_preserve_roundtrip_and_bounds() {
+    use crate::steps::{
+        cell_at, cell_read, cell_write, cells_slice, cells_slice_mut, datum_plain_payload,
+        raw_copy, raw_slice, slice_ptr_at, state_mut, state_ref, OutRef,
+    };
+    use core::ptr::NonNull;
+
+    let mut cell = ::datum::NullableDatum::null();
+    let out = OutRef(NonNull::from(&mut cell));
+    out.write_pair(Datum::from_i32(17), false);
+    assert_eq!(out.read().value.as_i32(), 17);
+    assert!(!out.read().isnull);
+    out.write(::datum::NullableDatum::null());
+    assert!(out.read().isnull);
+
+    let mut values = [1u32, 2, 3];
+    let base = NonNull::from(&mut values[0]);
+    assert_eq!(cell_read(cell_at(base, 1)), 2);
+    cell_write(cell_at(base, 2), 9);
+    assert_eq!(values, [1, 2, 9]);
+    assert_eq!(cells_slice(NonNull::from(&values[0]), 3), &[1, 2, 9]);
+    cells_slice_mut(NonNull::from(&mut values[0]), 3)[0] = 7;
+    assert_eq!(values[0], 7);
+    // Empty views never dereference the pointer.
+    let empty: &[u32] = raw_slice(core::ptr::null(), 0);
+    assert!(empty.is_empty());
+    assert!(cells_slice(NonNull::<u32>::dangling(), 0).is_empty());
+
+    let bytes = [10u8, 20, 30];
+    assert_eq!(raw_slice(bytes.as_ptr(), bytes.len()), &bytes);
+    let view = crate::steps::raw_bytes(bytes.as_ptr(), bytes.len());
+    assert_eq!(view, &bytes);
+    assert!(core::ptr::eq(
+        slice_ptr_at(view, view.len()),
+        view.as_ptr().wrapping_add(view.len())
+    ));
+    let mut dst = [0u8; 3];
+    raw_copy(dst.as_mut_ptr(), &bytes);
+    assert_eq!(dst, bytes);
+
+    let mut state = 5u64;
+    let ptr = NonNull::from(&mut state);
+    assert_eq!(*state_ref(ptr), 5);
+    *state_mut(ptr) = 8;
+    assert_eq!(state, 8);
+}
+
+#[test]
+fn datum_plain_payload_handles_short_and_4b_images() {
+    use crate::steps::{
+        cstring_with_nul_len, datum_image_bytes, datum_is_4b_u, datum_plain_payload, datum_size_any,
+    };
+
+    // 1B short-header varlena: total 3 bytes => header byte (3 << 1) | 1.
+    let short = [((3u8 << 1) | 1), b'a', b'b'];
+    assert!(!datum_is_4b_u(short.as_ptr()));
+    assert_eq!(datum_plain_payload(short.as_ptr()), Some(&b"ab"[..]));
+
+    // Plain 4B varlena image (4-byte header + 3 payload bytes).
+    let word = ::types_tuple::varatt::set_varsize_4b_word(7);
+    let mut plain = [0u8; 7];
+    plain[..4].copy_from_slice(&word.to_ne_bytes());
+    plain[4..].copy_from_slice(b"xyz");
+    assert!(datum_is_4b_u(plain.as_ptr()));
+    assert_eq!(datum_size_any(plain.as_ptr()), 7);
+    assert_eq!(datum_image_bytes(plain.as_ptr()), &plain);
+    assert_eq!(datum_plain_payload(plain.as_ptr()), Some(&b"xyz"[..]));
+
+    assert_eq!(cstring_with_nul_len(b"abc\0".as_ptr()), 4);
+    assert_eq!(cstring_with_nul_len(b"\0".as_ptr()), 1);
+}

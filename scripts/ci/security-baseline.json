@@ -2377,7 +2377,7 @@
       "files": 10,
       "panic": 6,
       "unimplemented_todo": 0,
-      "unsafe_count": 373,
+      "unsafe_count": 87,
       "unwrap_expect": 1
     },
     "crates/backend/executor/execgrouping": {
@@ -6610,7 +6610,7 @@
     "files": 4442,
     "panic": 1133,
     "unimplemented_todo": 0,
-    "unsafe_count": 16028,
+    "unsafe_count": 15742,
     "unwrap_expect": 14421
   }
 }

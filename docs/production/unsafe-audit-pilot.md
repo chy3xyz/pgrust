@@ -1203,3 +1203,126 @@ Validation (offline, locked, crate-local): `cargo test --locked --offline
 `crates/backend/storage/buffer/bufmgr` (`unsafe_count` 114 -> 61,
 `unwrap_expect` 26 -> 4, `panic` 7 -> 4) and totals (`16171 -> 16118`,
 `14608 -> 14586`, `1156 -> 1153`), with no increases elsewhere.
+
+## W105 execexpr phase-2 safe accessors (2026-12-23)
+
+Phase-2 follow-up to W98 on branch `swarm/w105-execexpr-phase2`, scoped to
+`crates/backend/executor/execexpr/**` plus its baseline entries and docs. The
+crate remains a top critical execution path. Before/after counts from
+`scripts/ci/security_ratchet.py` (branch baseline totals before W105):
+
+| Crate | Metric | Before | After | Delta |
+| --- | --- | ---: | ---: | ---: |
+| `crates/backend/executor/execexpr` | `unsafe_count` | 373 | 87 | -286 |
+| `crates/backend/executor/execexpr` | `unwrap_expect` | 1 | 1 | 0 |
+| `crates/backend/executor/execexpr` | `panic` | 6 | 6 | 0 |
+| **Totals** | `unsafe_count` | 16028 | 15742 | -286 |
+| **Totals** | `unwrap_expect` | 14421 | 14421 | 0 |
+| **Totals** | `panic` | 1133 | 1133 | 0 |
+| **Totals** | `unimplemented_todo` | 0 | 0 | 0 |
+
+The execexpr combined metric dropped from 380 to 94 (-286). The baseline
+diff contains only the execexpr `unsafe_count` (373 -> 87) and totals
+`unsafe_count` (16028 -> 15742); no `unwrap_expect`/`panic` changes and no
+other crate changed.
+
+### Changes and safety arguments
+
+- **Central audited cell/slice/view boundary (`steps.rs`, unsafe 35 -> 34):**
+  added the shared safe boundary helpers `cell_read`, `cell_write`, `cell_at`,
+  `state_ref`, `state_mut`, `cells_slice`, `cells_slice_mut`, `raw_slice`,
+  `raw_bytes`, `raw_ref`, `raw_mut`, `slice_ptr_at`, `raw_write_at`,
+  `raw_write_bytes`, `raw_copy`, `leaked_bytes`, `datum_image_bytes`,
+  `datum_size_any`, `datum_is_4b_u`, `datum_is_1b_e`,
+  `datum_is_external_expanded`, `datum_plain_payload`, `cstring_with_nul_len`,
+  `dealloc_bytes`, and `set_result_mcx`. `OutRef` now has safe
+  `read`/`write`/`write_pair` methods; `FuncCall`/`Call2`/`FuncFrame` expose
+  safe `fcinfo_mut`/`flinfo_mut` accessors; `arg_slot_of`/`fcinfo_mut` were
+  converted from `unsafe fn` boundary declarations to documented safe
+  boundary helpers. Each helper documents the compiled-step invariant it
+  relies on (live aligned compile/executor-owned cell or state, single-
+  threaded interpreter, sole mutable access for the operation), and the
+  unsafe operation exists once at that boundary instead of at every step
+  arm. No raw pointer arithmetic or cell deref was left duplicated at call
+  sites.
+- **`interp.rs` (unsafe 182 -> 27):** replaced register/output/scratch cell
+  reads/writes and state borrows in `run_program`, aggregate transitions and
+  JSON/XML/array/row/field-store/field-select/domain paths with the shared
+  cell/slice helpers; `pergroup_at`, `agg_trans_*`, `agg_init_group`, and
+  `agg_plain_trans_byref` take invariant-backed `NonNull<AggPerGroup>` cells
+  and no longer require unsafe blocks at their call sites; varlena/composite
+  image decoding now goes through `datum_*` views, `heap_header`/`heap_tuple`
+  helpers, and `varlena_image_4b` as a documented audited boundary. Public
+  `unsafe fn` agg copy/free contracts (`agg_datum_copy`, `agg_datum_free`,
+  `agg_datum_replace`, `agg_trans_value_copy`, `agg_copy_trans_value`) are
+  unchanged; their internals use `datum_*`/`dealloc_bytes`/`cstring` helpers
+  where the pointer contract is already asserted.
+- **`compile.rs` (unsafe 121 -> 18):** replaced raw state writes, array-element
+  `NonNull::new_unchecked(base.add(i))` projections, and cell mutations with
+  `cell_write`/`cell_at`/`state_mut`/`state_ref`; field-slot pointers are
+  formed from safe disjoint `&mut` field borrows; added explicit audited
+  lifetime-erasure helpers (`erase_mcx_lifetime`, `erase_tupdesc_lifetime`,
+  `erase_static_str`, `erase_static_bytes`, `erase_node_fn_expr`,
+  `erase_win_wfuncnos`, `erase_slot_lifetime`, `raw_slice_ptr`, `zero_bytes`)
+  for the remaining arena/plan restamps; `str_in` uses checked
+  `core::str::from_utf8` with a typed internal error instead of unchecked
+  UTF-8 construction.
+- **`arrayops.rs` (17 -> 3), `jsonbsubs.rs` (3 -> 0), `xmlops.rs` (5 -> 1),
+  `domain.rs` (8 -> 4), `lib.rs` (2 -> 0):** array/jsonb/xml workspace views
+  use `cells_slice`/`cells_slice_mut`/`datum_*` helpers; domain
+  scratch/check slots use `state_ref`/`state_mut`/`cell_write`; `lib.rs`
+  uses `datum_image_bytes`/`raw_bytes`/`cstring_with_nul_len`. The remaining
+  low counts are external unsafe FFI/seams or public unsafe contract methods
+  (`expanded_array`/`rw_expanded_array` call-backs, `CStr::from_ptr`,
+  `arm_result_mcx_raw`, expanded-datum read-only conversion).
+
+### Tests added
+
+- `tests::audited_cell_and_slice_helpers_preserve_roundtrip_and_bounds`:
+  `OutRef` read/write round-trip, `cell_read`/`cell_write`/`cell_at`,
+  `cells_slice`/`cells_slice_mut`, zero-length raw/cell views, pointer
+  one-past-end projection, `raw_copy`, and `state_ref`/`state_mut`.
+- `tests::datum_plain_payload_handles_short_and_4b_images`: short 1B and plain
+  4B varlena views, size/detoast byte helpers, and cstring length helper.
+- Miri/ASan interpreter coverage was **not run**: the pinned Rust toolchain
+  (`1.96.0-aarch64-apple-darwin`) has no `miri` component available in this
+  environment and no ASan harness was configured/run.
+
+### Remaining categories and next steps
+
+Remaining execexpr `unsafe_count=87` is concentrated in the centralized
+audited boundary helpers (`steps.rs` 34), public unsafe aggregate datum
+contracts in `interp.rs` (27, including external expanded-object helpers and
+`agg_datum_*` contracts whose public signatures are still cross-crate),
+compile-time arena lifetime erasures and node/param hooks in `compile.rs`
+(18), and small external FFI/seam call sites (`domain.rs` 4, `arrayops.rs` 3,
+`xmlops.rs` 1). Remaining `unwrap_expect=1` is still
+`agg_datum_free`'s `Layout::from_size_align(...).expect("datumCopy layout")`
+infallible public contract (callers include `gravity/expr` compat and
+`gravity/hosts` aggregate path); a fallible replacement requires a
+cross-crate caller migration and was left untouched per scope. Remaining
+`panic=6` are the deliberate invariant-loudness guards retained by W98:
+four interpreter missing-slot/no-result/driver-less-subplan panics, the
+compile `init_param` PARAM_SUBLINK invariant covered by
+`param_sublink_is_loud`, and `arrayops::res_mcx_unarmed`. Next high-leverage
+steps: move the remaining shared helpers into a dedicated audited view/port
+module if crate boundaries allow, migrate `gravity` callers to a fallible
+`agg_datum_free`, and add a dedicated Miri/ASan CI lane for these documented
+interpreter boundaries.
+
+### Validation (offline, locked, crate-local)
+
+- `cargo test --locked --offline -p execexpr`: 146 passed, 0 failed
+  (144 existing + 2 new helper tests; doc-tests 0).
+- `cargo clippy --locked --offline -p execexpr --lib --no-deps -- -D warnings`:
+  exit 0.
+- `cargo fmt -p execexpr -- --check`: clean; `cargo metadata --locked
+  --no-deps`: exit 0; `git diff --check`: clean.
+- `python3 scripts/ci/security_ratchet.py --check` before: OK at execexpr
+  373/1/6; `--update`; `--check` after: OK (crate 87/1/6, totals
+  15742/14421/1133); `--self-test`: 26 checks OK. Baseline diff touches only
+  `crates/backend/executor/execexpr` (`unsafe_count` 373 -> 87) and totals
+  (`16028 -> 15742`).
+- `python3 scripts/ci/check_doc_paths.py --paths
+  docs/production/unsafe-audit-pilot.md docs/security/ratchet.md`: 2 files,
+  229 citations checked, 0 missing.
