@@ -23,6 +23,12 @@
 //!   shared with the `waldesc` development oracle (`crates/bin/waldesc`).
 //! - Read-only: no lock/data-directory writes; error text for OS failures
 //!   strips Rust's ` (os error N)` suffix, matching C `%m`.
+//! - An all-zero trailing WAL range after the last decodable record (the
+//!   zeroed tail left by a clean shutdown) ends the scan cleanly with exit 0
+//!   instead of C's `invalid record length ... got 0` fatal error. Only an
+//!   entirely zero range from `EndRecPtr` to the requested end is accepted;
+//!   any nonzero trailing bytes, corrupt record header, or bad checksum
+//!   still produce the PostgreSQL 18 error and exit 1.
 
 #![allow(non_snake_case)]
 #![allow(non_upper_case_globals)]
@@ -274,6 +280,13 @@ fn main() {
             Ok(Some(_)) => {}
             Ok(None) => {
                 let msg = reader.errormsg().map(str::to_owned);
+                // A cleanly shut-down cluster leaves the rest of its active
+                // WAL segment zeroed. Treat only an all-zero trailing range
+                // as clean end-of-WAL; nonzero bytes or other decode errors
+                // keep the PostgreSQL error below. `--follow` still waits.
+                if msg.is_some() && !cfg.follow && src.is_zero_tail(reader.v.EndRecPtr) {
+                    break 'records None;
+                }
                 if !cfg.follow || src.endptr_reached {
                     break 'records msg;
                 }
@@ -1399,6 +1412,62 @@ struct WalDirSource {
 }
 
 impl WalDirSource {
+    /// True when every byte from `from` through the end of the requested scan
+    /// range is zero. The end is the explicit `--end`/positional segment
+    /// boundary, or the end of the segment containing `from` when the scan
+    /// had no explicit end. Missing/truncated files return false so the
+    /// reader's original error is preserved.
+    fn is_zero_tail(&self, from: XLogRecPtr) -> bool {
+        if from == 0 {
+            return false;
+        }
+        let seg_size = self.seg_size as u64;
+        let range_end = if self.endptr != 0 {
+            self.endptr
+        } else {
+            (from / seg_size + 1) * seg_size
+        };
+        if from >= range_end {
+            return false;
+        }
+        let mut buf = [0u8; 64 * 1024];
+        let mut pos = from;
+        while pos < range_end {
+            let segno = pos / seg_size;
+            let off = pos % seg_size;
+            let seg_end = range_end.min((segno + 1) * seg_size);
+            let fname = xlog_file_name(self.timeline, segno, self.seg_size);
+            let path = format!("{}/{}", self.dir, fname);
+            let mut file = match File::open(&path) {
+                Ok(f) => f,
+                Err(_) => return false,
+            };
+            if let Err(e) = file.seek(SeekFrom::Start(off)) {
+                if e.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return false;
+            }
+            let mut remaining = (seg_end - pos) as usize;
+            while remaining > 0 {
+                let want = remaining.min(buf.len());
+                match file.read(&mut buf[..want]) {
+                    Ok(0) => return false,
+                    Ok(n) => {
+                        if buf[..n].iter().any(|&b| b != 0) {
+                            return false;
+                        }
+                        remaining -= n;
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(_) => return false,
+                }
+            }
+            pos = seg_end;
+        }
+        true
+    }
+
     fn open_segment(&mut self, v: &mut ReaderView, segno: XLogSegNo) -> PgResult<()> {
         if self.file.is_some() {
             self.file = None;

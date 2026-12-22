@@ -564,6 +564,14 @@ fn stats_modes_match_pg18_layout() {
     );
     assert!(out.contains("Total "), "{out}");
 
+    // Unbounded --stats to end of the segment stops cleanly at the zero tail
+    // and prints the same final statistics as the explicit --end run.
+    let seg1 = s.tmp.path().join("pg_wal").join(seg_file_name(1, 1));
+    let seg1_s = string_arg(&seg1);
+    let (out, err, code) = run(&["--path", &wal, &seg1_s, "--stats"]);
+    assert_eq!((code, err.as_str()), (0, ""));
+    assert_eq!(out, full_stats);
+
     let mut args: Vec<&str> = base.to_vec();
     args.push("--stats");
     args.push("--quiet");
@@ -813,31 +821,54 @@ fn falling_off_wal_and_invalid_segment_errors() {
     let l1 = lsn_str(f.lsn1);
     let lines = expected_lines(f);
 
-    // No --end: after the last record the zero tail fails to decode; stdout
-    // is flushed before the fatal message.
+    // No --end: after the last record the all-zero tail is end-of-WAL and
+    // exits cleanly (pgrust extension).
     let (out, err, code) = run(&["--path", &wal, "--start", &l1]);
-    assert_eq!(code, 1);
+    assert_eq!((code, err.as_str()), (0, ""));
     assert_eq!(out, join_lines(&lines));
-    assert_eq!(
-        err,
-        format!(
-            "pg_waldump: error: error in WAL record at {}: invalid record length at {}: expected at least 24, got 0\n",
-            lsn_raw(f.lsn5),
-            lsn_raw(f.end1)
-        )
-    );
 
     let (out, err, code) = run(&["--path", &wal, "--quiet", "--start", &l1]);
-    assert_eq!(code, 1);
+    assert_eq!((code, err.as_str()), (0, ""));
     assert_eq!(out, "");
-    assert_eq!(
-        err,
-        format!(
-            "pg_waldump: error: error in WAL record at {}: invalid record length at {}: expected at least 24, got 0\n",
-            lsn_raw(f.lsn5),
-            lsn_raw(f.end1)
-        )
+
+    // Positional STARTSEG with no --end/--limit also stops at the zeroed
+    // tail of the implied segment range.
+    let seg1 = f.wal_dir.join(seg_file_name(1, 1));
+    let seg1_s = string_arg(&seg1);
+    let (out, err, code) = run(&[&seg1_s]);
+    assert_eq!((code, err.as_str()), (0, ""));
+    assert_eq!(out, join_lines(&lines));
+
+    // A nonzero byte anywhere after the last record means the trailing range
+    // is not a clean zero tail: keep the PG18 error (never mask corruption).
+    let seg_bytes = fs::read(&seg1).expect("read segment 1");
+    let end1_off = (f.end1 % common::SEG_SIZE_U64) as usize;
+    let mut corrupted = seg_bytes.clone();
+    corrupted[end1_off + 16] = 0x7f;
+    fs::write(&seg1, &corrupted).expect("write corrupted tail");
+    let expected_corrupt_err = format!(
+        "pg_waldump: error: error in WAL record at {}: invalid record length at {}: expected at least 24, got 0\n",
+        lsn_raw(f.lsn5),
+        lsn_raw(f.end1)
     );
+    for args in [
+        vec!["--path", &wal, "--start", &l1],
+        vec!["--path", &wal, "--quiet", "--start", &l1],
+    ] {
+        let (out, err, code) = run(&args);
+        assert_eq!(code, 1, "{args:?}");
+        assert_eq!(
+            out,
+            if args.contains(&"--quiet") {
+                String::new()
+            } else {
+                join_lines(&lines)
+            },
+            "{args:?}"
+        );
+        assert_eq!(err, expected_corrupt_err, "{args:?}");
+    }
+    fs::write(&seg1, &seg_bytes).expect("restore segment 1");
 
     // Start/end mismatch: no valid record at the end location.
     let (out, err, code) = run(&["--path", &wal, "--start", &l1, "--end", &l1]);

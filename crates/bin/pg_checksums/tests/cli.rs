@@ -581,6 +581,144 @@ fn check_skips_excluded_and_temp_files_and_counts_empty_files() {
     );
 }
 
+#[test]
+fn check_and_enable_skip_pgrcolumnar_table_directories() {
+    let dir = TempDir::new("pgrc-check");
+    write_control(dir.path(), 1);
+    write_file(&dir.path().join("base/5/12345"), &make_page(0, 1));
+    // pgrcolumnar table directories hold columnar manifests/parts/sidecars
+    // and row-ID counters, not fixed 8 KiB heap pages. Their short and
+    // arbitrarily sized files must not be read as relation blocks.
+    write_file(&dir.path().join("base/5/pgrc_16393/rowid"), &[0u8; 16]);
+    write_file(
+        &dir.path().join("base/5/pgrc_16393/part-0.pgrc"),
+        &vec![0x5Au8; BLCKSZ + 123],
+    );
+    write_file(&dir.path().join("base/5/pgrc_16393/CURRENT"), b"0\n");
+    write_file(&dir.path().join("base/5/pgrc_t7_16394/rowid"), &[0u8; 16]);
+    write_file(
+        &dir.path().join("base/5/pgrc_t7_16394/part-0.pgrc"),
+        b"small",
+    );
+
+    let before = snapshot_tree(dir.path());
+    let (stdout, stderr, code) = run(&["--check", dir.path_str()]);
+    assert_eq!(code, 0, "{stderr}");
+    assert_eq!(stderr, "");
+    assert_eq!(
+        stdout,
+        "Checksum operation completed\n\
+         Files scanned:   1\n\
+         Blocks scanned:  1\n\
+         Bad checksums:  0\n\
+         Data checksum version: 1\n"
+    );
+    assert_eq!(before, snapshot_tree(dir.path()));
+
+    // --enable must skip pgrcolumnar files too: it rewrites only the heap
+    // relation page and leaves the columnar directory byte-identical.
+    let enable = TempDir::new("pgrc-enable");
+    write_control(enable.path(), 0);
+    let mut page = make_page(0, 17);
+    page[8..10].copy_from_slice(&0u16.to_ne_bytes());
+    write_file(&enable.path().join("base/5/12345"), &page);
+    let pgrc_files = [
+        ("base/5/pgrc_16393/rowid", vec![0u8; 16]),
+        ("base/5/pgrc_16393/part-0.pgrc", vec![0x5Au8; BLCKSZ + 123]),
+        ("base/5/pgrc_16393/CURRENT", b"0\n".to_vec()),
+        ("base/5/pgrc_t7_16394/rowid", vec![0u8; 16]),
+        ("base/5/pgrc_t7_16394/part-0.pgrc", b"small".to_vec()),
+    ];
+    for (name, bytes) in &pgrc_files {
+        write_file(&enable.path().join(name), bytes);
+    }
+    let (stdout, stderr, code) = run(&["--enable", "--no-sync", "--verbose", enable.path_str()]);
+    assert_eq!(code, 0, "{stderr}");
+    let rel = enable.path().join("base/5/12345");
+    assert_eq!(
+        stdout,
+        "Checksum operation completed\n\
+         Files scanned:   1\n\
+         Blocks scanned:  1\n\
+         Files written:  1\n\
+         Blocks written: 1\n\
+         Data checksum version: 1\n\
+         Checksums enabled in cluster\n"
+    );
+    assert_eq!(
+        stderr,
+        format!(
+            "pg_checksums: checksums enabled in file \"{}\"\n\
+             pg_checksums: updating control file\n",
+            rel.display()
+        )
+    );
+    for (name, expected) in &pgrc_files {
+        assert_eq!(
+            &std::fs::read(enable.path().join(name)).expect("read pgrc file"),
+            expected,
+            "{name}"
+        );
+    }
+    assert_eq!(read_control(enable.path()).0.data_checksum_version, 1);
+    let (stdout, stderr, code) = run(&["--check", enable.path_str()]);
+    assert_eq!(code, 0, "{stderr}");
+    assert_eq!(stderr, "");
+    assert_eq!(
+        stdout,
+        "Checksum operation completed\n\
+         Files scanned:   1\n\
+         Blocks scanned:  1\n\
+         Bad checksums:  0\n\
+         Data checksum version: 1\n"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn check_skips_pgrcolumnar_dirs_in_tablespaces() {
+    let dir = TempDir::new("tablespace-pgrc");
+    write_control(dir.path(), 1);
+    write_file(&dir.path().join("base/5/12345"), &make_page(0, 1));
+    write_file(
+        &dir.path()
+            .join("tsdata")
+            .join(TABLESPACE_VERSION_DIRECTORY)
+            .join("5/67890"),
+        &make_page(0, 5),
+    );
+    write_file(
+        &dir.path()
+            .join("tsdata")
+            .join(TABLESPACE_VERSION_DIRECTORY)
+            .join("5/pgrc_67891/rowid"),
+        &[0u8; 16],
+    );
+    write_file(
+        &dir.path()
+            .join("tsdata")
+            .join(TABLESPACE_VERSION_DIRECTORY)
+            .join("5/pgrc_t3_67892/part-0.pgrc"),
+        b"not a heap page",
+    );
+    std::os::unix::fs::symlink(
+        dir.path().join("tsdata"),
+        dir.path().join("pg_tblspc/16385"),
+    )
+    .expect("symlink tablespace");
+    let (stdout, stderr, code) = run(&["--check", dir.path_str()]);
+    assert_eq!(code, 0, "{stderr}");
+    assert_eq!(stderr, "");
+    assert_eq!(
+        stdout,
+        "Checksum operation completed\n\
+         Files scanned:   2\n\
+         Blocks scanned:  2\n\
+         Bad checksums:  0\n\
+         Data checksum version: 1\n"
+    );
+}
+
 #[cfg(unix)]
 #[test]
 fn check_scans_tablespace_version_directory_only() {
