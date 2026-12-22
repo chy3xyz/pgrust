@@ -324,7 +324,9 @@ impl Cfg {
     };
 }
 
-static HOOKS: Mutex<[Option<Hooks>; CONSUMERS]> = Mutex::new([None; CONSUMERS]);
+pgsync::process_global! {
+    static HOOKS: Mutex<[Option<Hooks>; CONSUMERS]> = Mutex::new([None; CONSUMERS]);
+}
 static TARGETS: [AtomicU64; CONSUMERS] = [const { AtomicU64::new(u64::MAX) }; CONSUMERS];
 static LOSSES: [AtomicU64; CONSUMERS] = [const { AtomicU64::new(u64::MAX) }; CONSUMERS];
 static MODE: AtomicU8 = AtomicU8::new(Mode::Advise as u8);

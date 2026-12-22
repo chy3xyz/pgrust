@@ -76,3 +76,8 @@ pg_sema = { path = "../../../port/pg_sema" }
 s_lock_seams = { path = "../../lmgr/s_lock_seams" }
 waitevent_seams = { path = "../../../utils/activity/waitevent_seams" }
 waiteventset = { path = "../../ipc/waiteventset" }
+
+# pgsync::process_global! expands cfg(not(loom))/cfg(loom) here; inherit
+# the workspace check-cfg list so the expansion declares known cfgs.
+[lints]
+workspace = true

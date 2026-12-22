@@ -41,7 +41,9 @@ impl Default for PgStat_ArchiverStats {
     }
 }
 
-static SHARED_ARCHIVER: Mutex<PgStat_ArchiverStats> = Mutex::new(ARCHIVER_ZERO);
+pgsync::process_global! {
+    static SHARED_ARCHIVER: Mutex<PgStat_ArchiverStats> = Mutex::new(ARCHIVER_ZERO);
+}
 
 thread_local! {
     static SNAPSHOT_ARCHIVER: Cell<Option<PgStat_ArchiverStats>> = const { Cell::new(None) };
@@ -105,7 +107,7 @@ pub(crate) fn poison_shared_for_test() {
 
 pub(crate) fn pgstat_archiver_reset_all_cb(ts: TimestampTz) {
     // On the crash-recovery reset path; see shmem::clear_all_entries.
-    SHARED_ARCHIVER.clear_poison();
+    pgsync::clear_poison(&SHARED_ARCHIVER);
     let mut shared = pgsync::lock(&SHARED_ARCHIVER);
     *shared = ARCHIVER_ZERO;
     shared.stat_reset_timestamp = ts;

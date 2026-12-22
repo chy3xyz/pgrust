@@ -17,3 +17,8 @@ types_fmgr = { path = "../fmgr" }
 types_nbtree = { path = "../types_nbtree" }
 types_hash = { path = "../hash" }
 types_spgist = { path = "../types_spgist" }
+
+# pgsync::process_global! expands cfg(not(loom))/cfg(loom) here; inherit
+# the workspace check-cfg list so the expansion declares known cfgs.
+[lints]
+workspace = true

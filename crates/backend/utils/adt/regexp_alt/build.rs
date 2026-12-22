@@ -76,9 +76,25 @@ fn wasm_target() -> bool {
     std::env::var("CARGO_CFG_TARGET_ARCH").as_deref() == Ok("wasm32")
 }
 
-// Absent RE2: a hard error on release-family builds, a loud warning on dev.
+fn loom_build() -> bool {
+    // Loom model binaries are test-only (--cfg loom, never shipped); their
+    // cargo test --release build is not a release artifact, so the release-
+    // family RE2 requirement (a shipped-binary invariant) does not apply.
+    let encoded = std::env::var("CARGO_ENCODED_RUSTFLAGS").unwrap_or_default();
+    let plain = std::env::var("RUSTFLAGS").unwrap_or_default();
+    let toks: Vec<&str> = if !encoded.is_empty() {
+        encoded.split('\x1f').collect()
+    } else {
+        plain.split_whitespace().collect()
+    };
+    toks.windows(2).any(|w| w[0] == "--cfg" && w[1] == "loom")
+        || toks.iter().any(|t| *t == "--cfg=loom")
+}
+
+// Absent RE2: a hard error on release-family builds, a loud warning on dev
+// (and on test-only --cfg loom model builds, which are never shipped).
 fn re2_missing(reason: &str) {
-    if release_family() {
+    if release_family() && !loom_build() {
         panic!(
             "regexp_alt: libre2 not found ({reason}). Release-family profiles \
              (release/fast-profile/dist/dist-pgo/profiling) must not silently ship a \
@@ -114,7 +130,8 @@ fn main() {
     if std::env::var_os("PGRUST_FORCE_NO_RE2").is_some() {
         // Dev-only hatch. A release-family Spencer-only binary must never
         // exist, deliberate or not (coordinator ruling on the W2a evidence).
-        if release_family() {
+        // Test-only --cfg loom model builds are not shipped binaries.
+        if release_family() && !loom_build() {
             panic!(
                 "regexp_alt: PGRUST_FORCE_NO_RE2 is a dev-only hatch — release-family \
                  profiles (release/fast-profile/dist/dist-pgo/profiling) must carry RE2. \

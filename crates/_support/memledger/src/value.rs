@@ -406,8 +406,10 @@ pub fn ext_stats(c: Consumer) -> ExtStats {
 /// the bytes back): a fixed buffer, 64 KiB of zero pages until a refresh writes them.
 pub const TAIL_CAP: usize = 4096;
 
-/// [`coldest_tenth`]'s one buffer (each broker plan's tail refresh, on the memory watchdog's thread).
-static TAIL_BUF: pgsync::Mutex<[(u64, u64); TAIL_CAP]> = pgsync::Mutex::new([(0, 0); TAIL_CAP]);
+pgsync::process_global! {
+    /// [`coldest_tenth`]'s one buffer (each broker plan's tail refresh, on the memory watchdog's thread).
+    static TAIL_BUF: pgsync::Mutex<[(u64, u64); TAIL_CAP]> = pgsync::Mutex::new([(0, 0); TAIL_CAP]);
+}
 
 /// A cache's entries fed to [`coldest_tenth`]: [`TailFeed::push`] each one's `(order, bytes)`.
 pub struct TailFeed<'a> {
@@ -609,9 +611,11 @@ thread_local! {
     static RINGS: Ring = const { Ring { n: Cell::new(0), s: [NO_SAMPLE; RING] } };
 }
 
-/// The hand-over buffer: allocated once by [`track_start`] on the drain's thread (charged to its account), swapped out
-/// whole by [`track_take`]; never grows.
-static SHARED: pgsync::Mutex<Vec<Sample>> = pgsync::Mutex::new(Vec::new());
+pgsync::process_global! {
+    /// The hand-over buffer: allocated once by [`track_start`] on the drain's thread (charged to its account), swapped out
+    /// whole by [`track_take`]; never grows.
+    static SHARED: pgsync::Mutex<Vec<Sample>> = pgsync::Mutex::new(Vec::new());
+}
 
 #[inline]
 fn sat32(x: u64) -> u32 {

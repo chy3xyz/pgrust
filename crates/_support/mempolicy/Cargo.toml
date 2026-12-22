@@ -13,3 +13,8 @@ path = "src/lib.rs"
 [dependencies]
 memledger = { path = "../memledger" }
 pgsync = { path = "../pgsync" }
+
+# pgsync::process_global! expands cfg(not(loom))/cfg(loom) here; inherit
+# the workspace check-cfg list so the expansion declares known cfgs.
+[lints]
+workspace = true

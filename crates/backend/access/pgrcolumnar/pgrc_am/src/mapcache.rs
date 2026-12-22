@@ -57,7 +57,25 @@ pub struct Cache {
 }
 
 impl Cache {
+    #[cfg(not(loom))]
     const fn new() -> Cache {
+        Cache {
+            ring: pgsync::Mutex::new(Clock::new()),
+            cached: AtomicU64::new(0),
+            peak: AtomicU64::new(0),
+            loads: AtomicU64::new(0),
+            evictions: AtomicU64::new(0),
+            budget: AtomicU64::new(UNREAD),
+            rev_builds: AtomicU64::new(0),
+            rev_rows: AtomicU64::new(0),
+            rev_ns: AtomicU64::new(0),
+            run_pages: AtomicU64::new(0),
+            run_evictions: AtomicU64::new(0),
+        }
+    }
+
+    #[cfg(loom)]
+    fn new() -> Cache {
         Cache {
             ring: pgsync::Mutex::new(Clock::new()),
             cached: AtomicU64::new(0),

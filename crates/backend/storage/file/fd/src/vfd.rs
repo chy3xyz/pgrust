@@ -462,8 +462,10 @@ impl TempCharge {
     }
 }
 
-static NAMED_TEMP: pgsync::Mutex<BTreeMap<String, Arc<TempCharge>>> =
-    pgsync::Mutex::new(BTreeMap::new());
+pgsync::process_global! {
+    static NAMED_TEMP: pgsync::Mutex<BTreeMap<String, Arc<TempCharge>>> =
+        pgsync::Mutex::new(BTreeMap::new());
+}
 
 fn named_temp() -> pgsync::MutexGuard<'static, BTreeMap<String, Arc<TempCharge>>> {
     pgsync::lock(&NAMED_TEMP)

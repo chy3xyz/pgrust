@@ -2371,9 +2371,11 @@ struct LoadFailure {
     crc: bool,
 }
 
-/// The directories the load at server start refused ([`note_load_failed`]), by directory path.
-static LOAD_FAILED: pgsync::Mutex<BTreeMap<String, LoadFailure>> =
-    pgsync::Mutex::new(BTreeMap::new());
+pgsync::process_global! {
+    /// The directories the load at server start refused ([`note_load_failed`]), by directory path.
+    static LOAD_FAILED: pgsync::Mutex<BTreeMap<String, LoadFailure>> =
+        pgsync::Mutex::new(BTreeMap::new());
+}
 
 /// The load at server start refused `dir` with `e` (`crc`: a CRC mismatch refused it). A statement that reads the
 /// relation gets that error ([`not_loaded`]) instead of an internal one, and a CRC mismatch counts as a checksum failure

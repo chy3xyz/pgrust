@@ -59,20 +59,22 @@ pub fn pending_checkpointer_stats() -> PgStat_CheckpointerStats {
     PENDING_CHECKPOINTER_STATS.with(|s| *s.borrow())
 }
 
-static SHARED_CHECKPOINTER: Mutex<PgStat_CheckpointerStats> =
-    Mutex::new(PgStat_CheckpointerStats {
-        num_timed: 0,
-        num_requested: 0,
-        num_performed: 0,
-        restartpoints_timed: 0,
-        restartpoints_requested: 0,
-        restartpoints_performed: 0,
-        write_time: 0,
-        sync_time: 0,
-        buffers_written: 0,
-        slru_written: 0,
-        stat_reset_timestamp: 0,
-    });
+pgsync::process_global! {
+    static SHARED_CHECKPOINTER: Mutex<PgStat_CheckpointerStats> =
+        Mutex::new(PgStat_CheckpointerStats {
+            num_timed: 0,
+            num_requested: 0,
+            num_performed: 0,
+            restartpoints_timed: 0,
+            restartpoints_requested: 0,
+            restartpoints_performed: 0,
+            write_time: 0,
+            sync_time: 0,
+            buffers_written: 0,
+            slru_written: 0,
+            stat_reset_timestamp: 0,
+        });
+}
 
 thread_local! {
     static SNAPSHOT_CHECKPOINTER: Cell<Option<PgStat_CheckpointerStats>> =
@@ -138,7 +140,7 @@ pub(crate) fn poison_shared_for_test() {
 
 pub(crate) fn pgstat_checkpointer_reset_all_cb(ts: TimestampTz) {
     // On the crash-recovery reset path; see shmem::clear_all_entries.
-    SHARED_CHECKPOINTER.clear_poison();
+    pgsync::clear_poison(&SHARED_CHECKPOINTER);
     let mut shared = pgsync::lock(&SHARED_CHECKPOINTER);
     *shared = PgStat_CheckpointerStats::default();
     shared.stat_reset_timestamp = ts;

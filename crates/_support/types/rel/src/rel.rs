@@ -144,7 +144,9 @@ pub struct RdAmCacheGin {
 #[cold]
 #[inline(never)]
 fn lossy_relname(bytes: &[u8]) -> &'static str {
-    static INTERNED: Mutex<BTreeSet<&'static str>> = Mutex::new(BTreeSet::new());
+    ::pgsync::process_global! {
+        static INTERNED: Mutex<BTreeSet<&'static str>> = Mutex::new(BTreeSet::new());
+    }
     let lossy = String::from_utf8_lossy(bytes);
     let mut set = ::pgsync::lock(&INTERNED);
     if let Some(s) = set.get(lossy.as_ref()) {

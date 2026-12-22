@@ -162,9 +162,11 @@ fn warn(what: &str, e: &PgError) {
     );
 }
 
-/// The restartpoint sweep and the end-of-recovery cleanup never run at once, since the cleanup's unlinks expect no
-/// other remover; `true` once the cleanup began, after which no sweep runs.
-static RECOVERY_ENDED: Mutex<bool> = Mutex::new(false);
+pgsync::process_global! {
+    /// The restartpoint sweep and the end-of-recovery cleanup never run at once, since the cleanup's unlinks expect no
+    /// other remover; `true` once the cleanup began, after which no sweep runs.
+    static RECOVERY_ENDED: Mutex<bool> = Mutex::new(false);
+}
 
 pub fn pgrc_startup(_: mcx::Mcx<'_>) -> PgResult<()> {
     *pgsync::lock(&RECOVERY_ENDED) = false;

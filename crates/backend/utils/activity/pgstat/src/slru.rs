@@ -131,18 +131,20 @@ pub fn pgstat_get_slru_index(name: &str) -> i32 {
     (SLRU_NUM_ELEMENTS - 1) as i32
 }
 
-static SHARED_SLRU: Mutex<[PgStat_SLRUStats; SLRU_NUM_ELEMENTS]> = Mutex::new(
-    [PgStat_SLRUStats {
-        blocks_zeroed: 0,
-        blocks_hit: 0,
-        blocks_read: 0,
-        blocks_written: 0,
-        blocks_exists: 0,
-        flush: 0,
-        truncate: 0,
-        stat_reset_timestamp: 0,
-    }; SLRU_NUM_ELEMENTS],
-);
+pgsync::process_global! {
+    static SHARED_SLRU: Mutex<[PgStat_SLRUStats; SLRU_NUM_ELEMENTS]> = Mutex::new(
+        [PgStat_SLRUStats {
+            blocks_zeroed: 0,
+            blocks_hit: 0,
+            blocks_read: 0,
+            blocks_written: 0,
+            blocks_exists: 0,
+            flush: 0,
+            truncate: 0,
+            stat_reset_timestamp: 0,
+        }; SLRU_NUM_ELEMENTS],
+    );
+}
 
 thread_local! {
     static SNAPSHOT_SLRU: Cell<Option<[PgStat_SLRUStats; SLRU_NUM_ELEMENTS]>> =
@@ -216,7 +218,7 @@ pub(crate) fn poison_shared_for_test() {
 
 pub(crate) fn pgstat_slru_reset_all_cb(ts: TimestampTz) {
     // On the crash-recovery reset path; see shmem::clear_all_entries.
-    SHARED_SLRU.clear_poison();
+    pgsync::clear_poison(&SHARED_SLRU);
     let mut shared = pgsync::lock(&SHARED_SLRU);
     for e in shared.iter_mut() {
         *e = PgStat_SLRUStats::default();

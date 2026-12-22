@@ -439,7 +439,21 @@ pub struct Registry {
 }
 
 impl Registry {
+    #[cfg(not(loom))]
     pub const fn new() -> Registry {
+        Registry {
+            state: Mutex::new(InFlight {
+                next: 0,
+                open: std::collections::BTreeSet::new(),
+                lowlevel_backups: 0,
+            }),
+            done: Condvar::new(),
+            latest: AtomicU64::new(0),
+        }
+    }
+
+    #[cfg(loom)]
+    pub fn new() -> Registry {
         Registry {
             state: Mutex::new(InFlight {
                 next: 0,
@@ -588,7 +602,19 @@ pub struct Ledger {
 }
 
 impl Ledger {
+    #[cfg(not(loom))]
     pub const fn new() -> Ledger {
+        Ledger {
+            entries: std::collections::VecDeque::new(),
+            base: 0,
+            cut: 0,
+            removed_upto: 0,
+            seeded: false,
+        }
+    }
+
+    #[cfg(loom)]
+    pub fn new() -> Ledger {
         Ledger {
             entries: std::collections::VecDeque::new(),
             base: 0,

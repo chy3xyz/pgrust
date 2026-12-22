@@ -145,8 +145,10 @@ pub fn set_client_connection_info(authn_id: Option<&str>, auth_method: UserAuth)
 // out &'static str on process-lifetime worker threads that re-run the
 // initialization per task, so the storage is interned per distinct value
 // (bounded by the number of distinct identities) instead of leaked per call.
-static INTERNED: pgsync::Mutex<std::collections::BTreeSet<&'static str>> =
-    pgsync::Mutex::new(std::collections::BTreeSet::new());
+pgsync::process_global! {
+    static INTERNED: pgsync::Mutex<std::collections::BTreeSet<&'static str>> =
+        pgsync::Mutex::new(std::collections::BTreeSet::new());
+}
 
 pub(crate) fn intern_static(s: &str) -> &'static str {
     let mut set = INTERNED.lock().unwrap_or_else(|e| e.into_inner());

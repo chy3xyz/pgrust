@@ -164,7 +164,9 @@ struct State {
     published: [(u64, u64); TRACKED.len()],
 }
 
-static STATE: pgsync::Mutex<Option<State>> = pgsync::Mutex::new(None);
+pgsync::process_global! {
+    static STATE: pgsync::Mutex<Option<State>> = pgsync::Mutex::new(None);
+}
 
 fn index(c: u8) -> Option<usize> {
     TRACKED.iter().position(|t| *t as u8 == c)

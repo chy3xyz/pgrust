@@ -373,8 +373,10 @@ pub(crate) fn active_buffers() -> i32 {
     ACTIVE_BUFFERS.load(Ordering::Relaxed)
 }
 
-/// The block array's committed bytes on the buffer pool's owner; moved at `reserve` and under `RESIZING`.
-static ACTIVE_HELD: pgsync::Mutex<Option<memledger::Charge>> = pgsync::Mutex::new(None);
+pgsync::process_global! {
+    /// The block array's committed bytes on the buffer pool's owner; moved at `reserve` and under `RESIZING`.
+    static ACTIVE_HELD: pgsync::Mutex<Option<memledger::Charge>> = pgsync::Mutex::new(None);
+}
 
 pub(crate) fn set_active_buffers(n: i32) {
     ACTIVE_BUFFERS.store(n, Ordering::Relaxed);

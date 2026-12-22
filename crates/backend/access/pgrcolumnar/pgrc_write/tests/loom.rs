@@ -70,6 +70,26 @@ use pgrc_write::wvfs::{MemVfs, WriteVfs};
 const DIR: &str = "/tbl/pgrc_777";
 const FXID: u64 = 42;
 
+/// Loom's generator-backed threads default to a 32 KiB stack (generator's
+/// 0x1000 words); the real ParEngine run/seal call chain needs a normal
+/// thread stack even though the models only interleave a few loom
+/// operations. `generator::Stack::new` multiplies this by the word size, so
+/// 512 KiB here is a 4 MiB loom stack (fits an 8 MiB RLIMIT_STACK).
+/// This changes the test harness stack allocation only, never the modeled
+/// code or schedule.
+const LOOM_STACK: usize = 512 * 1024;
+
+fn loom_spawn<F, T>(f: F) -> thread::JoinHandle<T>
+where
+    F: FnOnce() -> T + Send + 'static,
+    T: Send + 'static,
+{
+    thread::Builder::new()
+        .stack_size(LOOM_STACK)
+        .spawn(f)
+        .expect("spawn loom thread")
+}
+
 fn int8_col(attno: u32) -> ColSchema {
     ColSchema {
         attno,
@@ -168,7 +188,7 @@ fn racing_workers_close_each_part_exactly_once() {
     loom::model(move || {
         // Single-threaded oracle bytes, fresh per iteration (loom sync
         // types only live inside the model).
-        let oracle: Vec<u8> = {
+        let oracle: Vec<u8> = loom_spawn(move || {
             let shared = shared_dir();
             let engine = engine_over(&shared);
             engine.publish_chunk(int_chunk(0), 0).expect("pub");
@@ -182,15 +202,17 @@ fn racing_workers_close_each_part_exactly_once() {
                 v.read_full(&format!("{DIR}/{}", sealed[0].0.tmp_name))
                     .expect("tmp")
             })
-        };
+        })
+        .join()
+        .expect("oracle");
         let shared = shared_dir();
         let engine = engine_over(&shared);
         engine.publish_chunk(int_chunk(0), 0).expect("pub");
         engine.publish_chunk(int_chunk(64), 1).expect("pub");
         let e1 = Arc::clone(&engine);
-        let t1 = thread::spawn(move || e1.run_chunk(0, 0));
+        let t1 = loom_spawn(move || e1.run_chunk(0, 0));
         let e2 = Arc::clone(&engine);
-        let t2 = thread::spawn(move || e2.run_chunk(1, 1));
+        let t2 = loom_spawn(move || e2.run_chunk(1, 1));
         t1.join().expect("t1");
         t2.join().expect("t2");
         engine.close_input(2);
@@ -221,9 +243,9 @@ fn first_error_wins_and_cleanup_is_total() {
         }
         engine.publish_chunk(bad, 1).expect("pub");
         let e1 = Arc::clone(&engine);
-        let t1 = thread::spawn(move || e1.run_chunk(0, 0));
+        let t1 = loom_spawn(move || e1.run_chunk(0, 0));
         let e2 = Arc::clone(&engine);
-        let t2 = thread::spawn(move || e2.run_chunk(1, 1));
+        let t2 = loom_spawn(move || e2.run_chunk(1, 1));
         t1.join().expect("t1");
         t2.join().expect("t2");
         engine.close_input(2);
@@ -250,7 +272,7 @@ fn first_error_wins_and_cleanup_is_total() {
 #[test]
 fn parked_claimer_always_wakes_on_publish_and_drain() {
     loom::model(move || {
-        let oracle: Vec<u8> = {
+        let oracle: Vec<u8> = loom_spawn(move || {
             let shared = shared_dir();
             let engine = engine_over(&shared);
             engine.publish_chunk(int_chunk(0), 0).expect("pub");
@@ -264,14 +286,16 @@ fn parked_claimer_always_wakes_on_publish_and_drain() {
                 v.read_full(&format!("{DIR}/{}", sealed[0].0.tmp_name))
                     .expect("tmp")
             })
-        };
+        })
+        .join()
+        .expect("oracle");
         let shared = shared_dir();
         let engine = engine_over(&shared);
         let e1 = Arc::clone(&engine);
         // The worker starts BEFORE anything is published: its first probe
         // may observe an empty space and park; every subsequent leader
         // step (two publishes, then close) must un-park it.
-        let t = thread::spawn(move || e1.run_worker(0));
+        let t = loom_spawn(move || e1.run_worker(0));
         engine.publish_chunk(int_chunk(0), 0).expect("pub");
         engine.publish_chunk(int_chunk(64), 1).expect("pub");
         engine.close_input(2);
@@ -295,7 +319,7 @@ fn parked_claimer_always_wakes_on_cancel() {
         let shared = shared_dir();
         let engine = engine_over(&shared);
         let e1 = Arc::clone(&engine);
-        let t = thread::spawn(move || e1.run_worker(0));
+        let t = loom_spawn(move || e1.run_worker(0));
         engine.publish_chunk(int_chunk(0), 0).expect("pub");
         engine.fail(pgrc_write::WriteError::Contract {
             detail: "seeded session failure",
@@ -328,11 +352,11 @@ fn parked_claimer_always_wakes_on_cancel() {
 fn seeded_lost_wake_is_caught_by_the_model() {
     let found = std::panic::catch_unwind(|| {
         loom::model(|| {
+            use loom::sync::atomic::{AtomicU64, Ordering};
             use loom::sync::{Condvar, Mutex};
-            use std::sync::atomic::{AtomicU64, Ordering};
             let gate = Arc::new((AtomicU64::new(0), Mutex::new(()), Condvar::new()));
             let g2 = Arc::clone(&gate);
-            let parker = thread::spawn(move || {
+            let parker = loom_spawn(move || {
                 let (seq, mu, cv) = &*g2;
                 // SEEDED DEFECT: check outside the mutex, then register.
                 if seq.load(Ordering::Acquire) == 0 {
@@ -368,7 +392,7 @@ fn gated_backpressure_never_strands_the_leader() {
         // max_rows = 64: every 64-row chunk closes a part; bounds 1/1.
         let engine = engine_with(&shared, 64, 1, 1);
         let e1 = Arc::clone(&engine);
-        let t = thread::spawn(move || e1.run_worker(0));
+        let t = loom_spawn(move || e1.run_worker(0));
         engine.publish_chunk(int_chunk(0), 0).expect("pub");
         // Blocks until the worker drains chunk 0 AND seals part 0.
         engine.publish_chunk(int_chunk(64), 1).expect("pub");

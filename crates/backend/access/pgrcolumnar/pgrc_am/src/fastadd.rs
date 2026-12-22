@@ -503,7 +503,23 @@ pgsync::process_global! {
 }
 
 impl StandIns {
+    #[cfg(not(loom))]
     const fn new(cap: usize) -> StandIns {
+        StandIns {
+            state: pgsync::Mutex::new(StandInState {
+                map: BTreeMap::new(),
+                bytes: 0,
+                tick: 0,
+            }),
+            cap,
+            sealed: AtomicU64::new(0),
+            reused: AtomicU64::new(0),
+            evicted: AtomicU64::new(0),
+        }
+    }
+
+    #[cfg(loom)]
+    fn new(cap: usize) -> StandIns {
         StandIns {
             state: pgsync::Mutex::new(StandInState {
                 map: BTreeMap::new(),

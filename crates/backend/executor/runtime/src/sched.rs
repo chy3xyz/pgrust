@@ -96,6 +96,8 @@ use crate::stats::{RuntimeStats, RuntimeStatsSnapshot};
 use crate::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use crate::sync::{lock, Mutex, ParkLot, Semaphore};
 use crate::taskset::{PinBoard, Slot, TaskSetRt, WorkerMailbox};
+#[allow(unused_imports)]
+use pgsync::AtomicTryUpdate;
 
 /// Umbra's slot-array bound: 128 concurrently-active resource groups; later
 /// arrivals wait in the FIFO queue.

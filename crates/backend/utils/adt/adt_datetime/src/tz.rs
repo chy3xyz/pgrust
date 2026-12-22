@@ -213,7 +213,9 @@ fn intern_abbrev(abbr: Option<&str>) -> Option<&'static str> {
 #[inline(never)]
 fn intern_locked(abbr: &str) -> &'static str {
     use std::collections::BTreeSet;
-    static INTERNED: Mutex<BTreeSet<&'static str>> = Mutex::new(BTreeSet::new());
+    ::pgsync::process_global! {
+        static INTERNED: Mutex<BTreeSet<&'static str>> = Mutex::new(BTreeSet::new());
+    }
     let mut set = ::pgsync::lock(&INTERNED);
     let s: &'static str = match set.get(abbr) {
         Some(&s) => s,

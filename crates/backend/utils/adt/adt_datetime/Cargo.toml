@@ -26,3 +26,8 @@ guc_tables = { path = "../../misc/guc_tables" }
 elog = { path = "../../error/elog" }
 fd = { path = "../../../storage/file/fd" }
 xact_seams = { path = "../../../access/transam/xact_seams" }
+
+# pgsync::process_global! expands cfg(not(loom))/cfg(loom) here; inherit
+# the workspace check-cfg list so the expansion declares known cfgs.
+[lints]
+workspace = true

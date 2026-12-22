@@ -294,11 +294,13 @@ mod zpool {
     /// the pool itself never allocates.
     const KEEP: usize = 64;
 
-    static DCTX: Mutex<[Option<zstd::bulk::Decompressor<'static>>; KEEP]> =
-        Mutex::new([const { None }; KEEP]);
-    #[allow(dead_code)]
-    static CCTX: Mutex<[Option<zstd::bulk::Compressor<'static>>; KEEP]> =
-        Mutex::new([const { None }; KEEP]);
+    pgsync::process_global! {
+        static DCTX: Mutex<[Option<zstd::bulk::Decompressor<'static>>; KEEP]> =
+            Mutex::new([const { None }; KEEP]);
+        #[allow(dead_code)]
+        static CCTX: Mutex<[Option<zstd::bulk::Compressor<'static>>; KEEP]> =
+            Mutex::new([const { None }; KEEP]);
+    }
 
     pub(super) fn on() -> bool {
         static ON: pgsync::OnceLock<bool> = pgsync::OnceLock::new();

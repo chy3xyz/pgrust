@@ -47,3 +47,8 @@ pg_strong_random = { path = "../../../../port/pg_strong_random" }
 sysv_shmem = { path = "../../../port/sysv_shmem" }
 pgstat_seams = { path = "../../activity/pgstat_seams" }
 init_small_seams = { path = "../init_small_seams" }
+
+# pgsync::process_global! expands cfg(not(loom))/cfg(loom) here; inherit
+# the workspace check-cfg list so the expansion declares known cfgs.
+[lints]
+workspace = true

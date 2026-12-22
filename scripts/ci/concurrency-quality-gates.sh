@@ -20,8 +20,9 @@
 #      lane is explicitly unsupported (ubsan); never a pass.
 #
 # Validated lanes (see docs/production/concurrency-quality-gates.md):
-#   loom        waiter, waiter/build loom_litmus, fdnb, pgrc_marks, and the
-#               fast pagepool loom subset (41 tests)
+#   loom        waiter, waiter/build loom_litmus, fdnb, pgrc_marks, the fast
+#               pagepool loom subset, latch, pg_barrier, pgrc_read, the fast
+#               runtime subset (43 of 53), and pgrc_write (104 tests total)
 #   shuttle     pagepool shuttle models: claim/dead/retag/shed/shelf/r1
 #               (6 tests; shuttle_r1 fixed in W73 and promoted into the gate)
 #   miri        types_error + pg_errno + pg_qsort + secure_zero lib tests
@@ -33,10 +34,14 @@
 #   ubsan       GAP (rustc has no -Zsanitizer=undefined on pinned 1.96.0)
 #   shuttle-r1  focused single-model lane for shuttle_r1 (also in shuttle gate)
 #
-# Known compile-blocked loom targets (recorded in the doc, not run here):
-#   latch, pg_barrier, pgrc_read, runtime -> E0015 pgsync::Mutex::new in
-#     statics in crate memledger under --cfg loom;
-#   pgrc_write -> same pgstat/memledger static cone (and needs libre2);
+# Excluded slow loom targets (recorded in the doc, not run here):
+#   runtime dag_abort_live_siblings_completes_once, dag_fanout_publish_exactly_once,
+#     finalization_protocol, ledger_starved_leave_wake_gate_no_lost_wakeup,
+#     mailbox_bounded_pipeline_delivers_and_closes,
+#     mailbox_mpmc_close_wakes_every_receiver,
+#     mailbox_try_send_feeder_never_loses_a_chunk,
+#     standing_predrive_death_reap_unparks_leader (>180 s locally),
+#     stream_source_handshake, stride_two_active_rgs_exactly_once (>60 s each);
 #   pagepool loom_central::three_threads_pop_and_push_back and loom_runs::*
 #     are too slow for a gate (>120 s; central exceeded 30 min locally).
 
@@ -100,7 +105,10 @@ Lanes (see docs/production/concurrency-quality-gates.md for pass evidence):
   loom        RUSTFLAGS="--cfg loom": waiter loom (25) + loom_litmus (1),
               fdnb loom (2), pgrc_marks loom (7), pagepool fast loom subset
               (loom_central push_pop_aba/take_all_races_pop, loom_abandoned 2,
-              loom_small 2 with --features global; 41 tests total).
+              loom_small 2 with --features global), latch loom (6),
+              pg_barrier loom (3), pgrc_read loom (5), runtime fast loom
+              subset (43; 10 slow models skipped), pgrc_write loom (6);
+              104 tests total.
   shuttle     RUSTFLAGS="--cfg shuttle": pagepool shuttle_claim, shuttle_dead,
               shuttle_retag, shuttle_shed, shuttle_shelf, shuttle_r1 (6 tests).
   miri        cargo +<toolchain> miri test -p types_error -p pg_errno
@@ -131,7 +139,10 @@ Lanes in scripts/ci/concurrency-quality-gates.sh:
   loom        [gate]  RUSTFLAGS="--cfg loom" cargo test --release --locked
                       waiter loom (25), waiter loom_litmus (1), fdnb loom (2),
                       pgrc_marks loom (7), pagepool fast subset (6; skip slow
-                      three_threads_pop_and_push_back)
+                      three_threads_pop_and_push_back), latch loom (6),
+                      pg_barrier loom (3), pgrc_read loom (5), runtime fast
+                      subset (43; --skip 10 slow >60 s models), pgrc_write
+                      loom (6) — 104 tests total
   shuttle     [gate]  RUSTFLAGS="--cfg shuttle" cargo test --release --locked
                       pagepool shuttle_claim/dead/retag/shed/shelf/r1 (6)
   miri        [gate]  cargo +nightly-2026-12-21 miri test -p types_error
@@ -153,9 +164,14 @@ Default/all gate set: loom,shuttle,miri,asan,tsan
 (ubsan is documented-only; shuttle-r1 is included in the shuttle gate.)
 
 Not wired (documented in docs/production/concurrency-quality-gates.md):
-  - latch, pg_barrier, pgrc_read, runtime loom tests fail to compile under
-    --cfg loom (E0015 pgsync::Mutex::new in statics in memledger/memstats cone)
-  - pgrc_write loom tests fail on the same static cone (and need libre2)
+  - runtime slow loom models skipped in the gate: dag_abort_live_siblings_completes_once,
+    dag_fanout_publish_exactly_once, finalization_protocol,
+    ledger_starved_leave_wake_gate_no_lost_wakeup,
+    mailbox_bounded_pipeline_delivers_and_closes,
+    mailbox_mpmc_close_wakes_every_receiver,
+    mailbox_try_send_feeder_never_loses_a_chunk,
+    standing_predrive_death_reap_unparks_leader (>180 s locally),
+    stream_source_handshake, stride_two_active_rgs_exactly_once (>60 s each)
   - pagepool loom_central::three_threads_pop_and_push_back and
     pagepool loom_runs::cross_class_takes_and_frees are too slow (>120 s;
     three_threads exceeded 30 min locally) and are excluded from the gate
@@ -257,6 +273,21 @@ lane_loom() {
     run_cargo "--cfg loom" test -p pagepool --features global \
         --test loom_central --test loom_abandoned --test loom_small \
         --release --locked -- --skip three_threads_pop_and_push_back
+    run_cargo "--cfg loom" test -p latch --test loom --release --locked
+    run_cargo "--cfg loom" test -p pg_barrier --test loom --release --locked
+    run_cargo "--cfg loom" test -p pgrc_read --test loom --release --locked
+    run_cargo "--cfg loom" test -p runtime --test loom --release --locked -- \
+        --skip dag_abort_live_siblings_completes_once \
+        --skip dag_fanout_publish_exactly_once \
+        --skip finalization_protocol \
+        --skip ledger_starved_leave_wake_gate_no_lost_wakeup \
+        --skip mailbox_bounded_pipeline_delivers_and_closes \
+        --skip mailbox_mpmc_close_wakes_every_receiver \
+        --skip mailbox_try_send_feeder_never_loses_a_chunk \
+        --skip standing_predrive_death_reap_unparks_leader \
+        --skip stream_source_handshake \
+        --skip stride_two_active_rgs_exactly_once
+    run_cargo "--cfg loom" test -p pgrc_write --test loom --release --locked
 }
 
 lane_shuttle() {
@@ -351,7 +382,7 @@ self_test() {
         echo "self-test FAIL: --list exited non-zero" >&2
         return 1
     fi
-    for token in loom shuttle miri asan tsan ubsan shuttle-r1; do
+    for token in loom shuttle miri asan tsan ubsan shuttle-r1 latch pg_barrier pgrc_read runtime pgrc_write; do
         case "$out" in *"$token"*) ;; *) echo "self-test FAIL: --list missing $token" >&2; return 1 ;; esac
     done
 
@@ -359,7 +390,7 @@ self_test() {
         echo "self-test FAIL: dry-run all exited non-zero" >&2
         return 1
     fi
-    for token in "DRY-RUN" "--cfg loom" "--cfg shuttle" "shuttle_r1" "miri test" "types_error" "pg_errno" "pg_qsort" "secure_zero" "-Zsanitizer=address" "-Zsanitizer=thread" "SANITIZER=address -e CRATE=pg_qsort" "SANITIZER=address -e CRATE=waiter" "waiter" "--offline"; do
+    for token in "DRY-RUN" "--cfg loom" "--cfg shuttle" "shuttle_r1" "miri test" "types_error" "pg_errno" "pg_qsort" "secure_zero" "-Zsanitizer=address" "-Zsanitizer=thread" "SANITIZER=address -e CRATE=pg_qsort" "SANITIZER=address -e CRATE=waiter" "waiter" "--offline" "latch --test loom" "pg_barrier --test loom" "pgrc_read --test loom" "runtime --test loom" "pgrc_write --test loom" "--skip stride_two_active_rgs_exactly_once"; do
         case "$out" in *"$token"*) ;; *) echo "self-test FAIL: dry-run output missing '$token'" >&2; return 1 ;; esac
     done
 
