@@ -2,7 +2,7 @@
 
 Status: local controlled measurement, 2026-12-22 (Phase 3 W64). Companion to
 [`soak-linux-results.md`](soak-linux-results.md) (W45) and
-[`connection-scaling.md`](../../design/connection-scaling.md). This is a
+[`connection-scaling.md`](../design/connection-scaling.md). This is a
 short-run container lab on a shared developer VM, **not** a 24–72h soak and not
 a production certification. It root-causes the W45 warmed Linux floor
 (~1.89–2.31 MB/conn) and measures concrete reduction options.
