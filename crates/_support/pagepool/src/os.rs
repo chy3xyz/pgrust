@@ -1,7 +1,10 @@
 //! Every syscall the pool makes (unix). wasm uses fallback.rs.
 
 use core::ffi::{c_int, c_void, CStr};
-use core::sync::atomic::{AtomicU8, AtomicUsize, Ordering::Relaxed};
+use core::sync::atomic::Ordering::Relaxed;
+#[cfg(target_os = "linux")]
+use core::sync::atomic::Ordering::{AcqRel, Acquire};
+use core::sync::atomic::{AtomicU8, AtomicUsize};
 
 #[cfg(target_os = "linux")]
 const MADV_POPULATE_WRITE: c_int = 23;
@@ -443,12 +446,13 @@ static PAGEMAP: core::sync::atomic::AtomicI32 = core::sync::atomic::AtomicI32::n
 /// `None` when the file is unreadable. The age passes' read with swap on; the purger's (a test's seam) only.
 #[cfg(target_os = "linux")]
 pub(crate) fn mapped_of(at: usize, len: usize) -> Option<(usize, bool)> {
-    let mut fd = PAGEMAP.load(Relaxed);
+    let mut fd = PAGEMAP.load(Acquire);
     if fd == -2 {
         let f = open_ro(c"/proc/self/pagemap").max(-1);
-        // a racing opener's descriptor stays open (one, once)
+        // a racing opener's descriptor stays open (one, once); AcqRel/Acquire pairs the
+        // winning open (and the fd it publishes) with every later `pread` on the descriptor
         fd = PAGEMAP
-            .compare_exchange(-2, f, Relaxed, Relaxed)
+            .compare_exchange(-2, f, AcqRel, Acquire)
             .unwrap_or_else(|cur| cur);
     }
     if fd < 0 {

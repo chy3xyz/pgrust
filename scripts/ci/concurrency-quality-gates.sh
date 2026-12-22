@@ -32,8 +32,9 @@
 #               (6 + 26 passed/1 ignored; leak detection enabled)
 #   tsan        waiter lib tests under ThreadSanitizer in Docker
 #   pagepool-tsan  pagepool tests under ThreadSanitizer with cfg(pagepool_tsan)
-#                  in Docker (scripts/pagepool-tsan.sh --docker; 32 default
-#                  targets; 2 known-finding targets excluded pending fixes)
+#                  in Docker (scripts/pagepool-tsan.sh --docker; 34 default
+#                  targets; W84 fixed W83-F1/F2 and promoted pagepool_suite_a
+#                  and global_alloc into the default passing set)
 #   ubsan       GAP (rustc has no -Zsanitizer=undefined on pinned 1.96.0)
 #   shuttle-r1  focused single-model lane for shuttle_r1 (also in shuttle gate)
 #
@@ -129,10 +130,11 @@ Lanes (see docs/production/concurrency-quality-gates.md for pass evidence):
   pagepool-tsan  Docker rust:1.96-bookworm via scripts/pagepool-tsan.sh
               --docker: RUSTC_BOOTSTRAP=1 RUSTFLAGS="--cfg pagepool_tsan
               -Zsanitizer=thread" cargo test -p pagepool --features global
-              (--lib + non-loom/shuttle [[test]] targets; 32 default targets,
-              ~130 s fresh container locally; excludes the two known-finding
-              targets pagepool_suite_a and global_alloc, realloc_guard, and
-              the two mimalloc benchmarks).
+              (--lib + all non-loom/shuttle [[test]] targets; 34 default
+              targets including W84-promoted pagepool_suite_a and
+              global_alloc, ~126 s fresh container locally; excludes
+              realloc_guard, the two mimalloc benchmarks, and the
+              fault-count/fork tests ignored under cfg(pagepool_tsan)).
   ubsan       Explicit GAP (exit 78): rustc 1.96.0 rejects
               -Zsanitizer=undefined; no fake passing lane is wired.
   shuttle-r1  Focused single-model lane for shuttle_r1 (cargo test -p pagepool
@@ -167,9 +169,10 @@ Lanes in scripts/ci/concurrency-quality-gates.sh:
                       -Zbuild-std cargo test -p waiter --lib (26 pass, 1 ignored)
   pagepool-tsan [gate] Docker rust:1.96-bookworm: scripts/pagepool-tsan.sh
                       --docker (cfg(pagepool_tsan) + -Zsanitizer=thread;
-                      --lib + non-loom/shuttle [[test]] targets, 32 default
-                      targets; excludes known-finding pagepool_suite_a and
-                      global_alloc, realloc_guard, and mimalloc benchmarks)
+                      --lib + all non-loom/shuttle [[test]] targets, 34
+                      default targets; W84 fixed W83-F1/F2 and promoted
+                      pagepool_suite_a/global_alloc; excludes realloc_guard,
+                      mimalloc benchmarks, and ignored fault/fork tests)
   ubsan       [GAP]   exits 78: -Zsanitizer=undefined is not supported by
                       rustc 1.96.0; documented-only gap
   shuttle-r1  [model, also in gate]  focused single-target run of
@@ -383,8 +386,7 @@ lane_tsan() {
 lane_pagepool_tsan() {
     echo "== lane: pagepool-tsan (scripts/pagepool-tsan.sh --docker, Docker $DOCKER_IMAGE) =="
     if [ "$DRY_RUN" -eq 1 ]; then
-        printf 'DRY-RUN: %q --docker --docker-image %q\n' "$ROOT/scripts/pagepool-tsan.sh" "$DOCKER_IMAGE"
-        printf 'DRY-RUN: pagepool-tsan container step: rustup component add rust-src; RUSTC_BOOTSTRAP=1 RUSTFLAGS="--cfg pagepool_tsan -Zsanitizer=thread" cargo test -p pagepool --features global --lib/--test <target> --locked -Zbuild-std --target <host triple> -- --test-threads=1\n'
+        "$ROOT/scripts/pagepool-tsan.sh" --dry-run --docker --docker-image "$DOCKER_IMAGE"
         return 0
     fi
     "$ROOT/scripts/pagepool-tsan.sh" --docker --docker-image "$DOCKER_IMAGE"
@@ -418,8 +420,22 @@ self_test() {
         echo "self-test FAIL: dry-run all exited non-zero" >&2
         return 1
     fi
-    for token in "DRY-RUN" "--cfg loom" "--cfg shuttle" "shuttle_r1" "miri test" "types_error" "pg_errno" "pg_qsort" "secure_zero" "-Zsanitizer=address" "-Zsanitizer=thread" "SANITIZER=address -e CRATE=pg_qsort" "SANITIZER=address -e CRATE=waiter" "waiter" "--offline" "latch --test loom" "pg_barrier --test loom" "pgrc_read --test loom" "runtime --test loom" "pgrc_write --test loom" "--skip stride_two_active_rgs_exactly_once" "pagepool-tsan" "scripts/pagepool-tsan.sh" "--cfg pagepool_tsan"; do
+    for token in "DRY-RUN" "--cfg loom" "--cfg shuttle" "shuttle_r1" "miri test" "types_error" "pg_errno" "pg_qsort" "secure_zero" "-Zsanitizer=address" "-Zsanitizer=thread" "SANITIZER=address -e CRATE=pg_qsort" "SANITIZER=address -e CRATE=waiter" "waiter" "--offline" "latch --test loom" "pg_barrier --test loom" "pgrc_read --test loom" "runtime --test loom" "pgrc_write --test loom" "--skip stride_two_active_rgs_exactly_once" "pagepool-tsan" "scripts/pagepool-tsan.sh" "--cfg pagepool_tsan" "--test pagepool_suite_a" "--test global_alloc"; do
         case "$out" in *"$token"*) ;; *) echo "self-test FAIL: dry-run output missing '$token'" >&2; return 1 ;; esac
+    done
+
+    if ! out=$(bash "$ROOT/scripts/pagepool-tsan.sh" --list-targets); then
+        echo "self-test FAIL: pagepool-tsan --list-targets exited non-zero" >&2
+        return 1
+    fi
+    local count
+    count=$(printf '%s\n' "$out" | grep -c . || true)
+    if [ "$count" -ne 34 ]; then
+        echo "self-test FAIL: pagepool-tsan default target count is $count, expected 34" >&2
+        return 1
+    fi
+    for token in pagepool_suite_a global_alloc; do
+        case "$out" in *"$token"*) ;; *) echo "self-test FAIL: pagepool-tsan default targets missing $token" >&2; return 1 ;; esac
     done
 
     if ! out=$(bash "$0" --dry-run --lanes ubsan); then

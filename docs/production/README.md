@@ -199,7 +199,7 @@ and the release/signing workflow still have no executed-run evidence here.
   and tested on x86_64 Ubuntu runners via Docker (in addition to local arm64
   evidence), so Linux x86_64 build/live/SQL/isolation are validated in CI;
   hosted `release.yml` tag flow remains unexecuted.
-- **Concurrency quality gates (W69/W72/W73/W79/W83):** `scripts/ci/concurrency-quality-gates.sh`,
+- **Concurrency quality gates (W69/W72/W73/W79/W83/W84):** `scripts/ci/concurrency-quality-gates.sh`,
   `scripts/pagepool-tsan.sh`, and weekly `.github/workflows/quality-gates.yml`
   wire 104 passing loom tests (W79 unblocked the `memledger`/`pgstat` static
   cone and promoted `latch`, `pg_barrier`, `pgrc_read`, the 43-model fast
@@ -207,16 +207,17 @@ and the release/signing workflow still have no executed-run evidence here.
   and promoted `shuttle_r1`), 27 passing Miri tests (`types_error` +
   `pg_errno` + `pg_qsort` + `secure_zero`, ~402 s dominated by `pg_qsort`),
   Docker ASan (`pg_qsort` 6 tests + `waiter` 26 pass / 1 ignored), TSan
-  (`waiter`, 26 pass / 1 ignored), and W83 Docker pagepool TSan
-  (`pagepool-tsan`, 32 default targets / 83 test executions passing in 106 s
-  fresh container, no TSan reports); local evidence is macOS arm64 host +
-  Linux arm64 Docker, and hosted W69 run 51038179057 was green with the
+  (`waiter`, 26 pass / 1 ignored), and W84 Docker pagepool TSan
+  (`pagepool-tsan`, all 34 default targets / 109 test executions passing in
+  126 s fresh container, no TSan reports; W84 fixed W83-F1/F2 and promoted
+  `pagepool_suite_a` and `global_alloc`); local evidence is macOS arm64 host
+  + Linux arm64 Docker, and hosted W69 run 51038179057 was green with the
   original lanes (W72-extended lanes, W73 six-model shuttle lane, W79
-  104-test loom lane, and W83 pagepool-tsan lane not yet dispatched).
-  Remaining exclusions/findings (10 slow `runtime` loom models, slow pagepool
-  loom tests, no Rust UBSan on 1.96.0, and W83-F1/F2 pagepool TSan findings
-  excluded from the default passing set pending production fixes) are
-  recorded in `docs/production/concurrency-quality-gates.md`.
+  104-test loom lane, and W84 pagepool-tsan lane not yet dispatched).
+  Remaining exclusions (10 slow `runtime` loom models, slow pagepool loom
+  tests, no Rust UBSan on 1.96.0, and pagepool TSan `realloc_guard`/ignored
+  fault tests/mimalloc benchmarks) are recorded in
+  `docs/production/concurrency-quality-gates.md`.
 
 ## Follow-up workstreams (W13–W37)
 
@@ -372,10 +373,11 @@ See `docs/production/verification-gaps.md` for current gap state.
   [`scripts/ci/linux-full-regress.sh`](../../scripts/ci/linux-full-regress.sh)
   (Linux/Docker full-regression orchestrator; SQL policy gate + isolation),
   [`scripts/ci/concurrency-quality-gates.sh`](../../scripts/ci/concurrency-quality-gates.sh)
-  (W69/W72/W73/W79/W83 loom/shuttle/Miri/ASan/TSan/pagepool-tsan gates; see
+  (W69/W72/W73/W79/W84 loom/shuttle/Miri/ASan/TSan/pagepool-tsan gates; see
   [`docs/production/concurrency-quality-gates.md`](concurrency-quality-gates.md)),
-  [`scripts/pagepool-tsan.sh`](../../scripts/pagepool-tsan.sh) (W83 pagepool
-  ThreadSanitizer wrapper with `cfg(pagepool_tsan)`; Docker/host modes)
+  [`scripts/pagepool-tsan.sh`](../../scripts/pagepool-tsan.sh) (W83 restored /
+  W84 34-target pagepool ThreadSanitizer wrapper with `cfg(pagepool_tsan)`;
+  Docker/host modes)
 - Backup/restore/PITR/upgrade:
   - [`scripts/ops/backup_logical.sh`](../../scripts/ops/backup_logical.sh)
   - [`scripts/ops/restore_drill.sh`](../../scripts/ops/restore_drill.sh)
@@ -408,11 +410,11 @@ See `docs/production/verification-gaps.md` for current gap state.
   — weekly Linux full-regression Docker lane (W53: build/smoke, 112-test SQL
   policy gate, 510-test isolation; **not yet executed on GitHub Actions**).
 - [`.github/workflows/quality-gates.yml`](../../.github/workflows/quality-gates.yml)
-  — weekly/manual concurrency-quality gates (W69/W72/W73/W79/W83:
-  loom/shuttle, Miri 27 tests, Docker ASan/TSan + W83 pagepool-tsan 32
+  — weekly/manual concurrency-quality gates (W69/W72/W73/W79/W83/W84:
+  loom/shuttle, Miri 27 tests, Docker ASan/TSan + W84 pagepool-tsan 34
   default targets; hosted W69 run 51038179057 green with original lanes,
   W72-extended lanes, W73 six-model shuttle lane, W79 104-test loom lane, and
-  W83 pagepool-tsan lane not yet dispatched).
+  W84 pagepool-tsan lane not yet dispatched).
 - [`.github/workflows/release.yml`](../../.github/workflows/release.yml) —
   release workflow scaffold (W12, draft/dry-run scoped; TODOs noted inline).
 - [`.github/workflows/wasm.yml`](../../.github/workflows/wasm.yml) — wasm build

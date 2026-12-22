@@ -17,9 +17,11 @@ name: Concurrency quality gates
 # cone and promoted latch, pg_barrier, pgrc_read, a 43-model runtime subset,
 # and pgrc_write into the loom gate (41 -> 104 loom tests). W83 restored
 # scripts/pagepool-tsan.sh and added the pagepool-tsan lane (cfg(pagepool_tsan)
-# + -Zsanitizer=thread, 32 default pagepool targets in a fresh container;
-# pagepool_suite_a and global_alloc are known TSan findings excluded pending
-# production fixes). No secrets
+# + -Zsanitizer=thread, 32 default pagepool targets in a fresh container).
+# W84 fixed the two TSan findings (W83-F1 os.rs::mapped_of PAGEMAP fd
+# publication ordering; W83-F2 central stack stale next_batch read vs reused
+# block writes) and promoted pagepool_suite_a and global_alloc, so all 34
+# non-loom/non-shuttle pagepool targets now pass by default. No secrets
 # are required; network access fetches cargo crates and the in-container
 # rust-src component.
 
@@ -178,7 +180,7 @@ jobs:
             echo "- Runner image: \`rust:1.96-bookworm\` Docker, pinned 1.96.0 via \`rust-toolchain.toml\`, \`RUSTC_BOOTSTRAP=1\`, \`-Zbuild-std\`; host packages are not modified."
             echo "- \`asan\`: \`-Zsanitizer=address cargo test -p pg_qsort --lib\` (6 tests) and \`-p waiter --lib\` (26 passed, 1 ignored), each in a fresh disposable container with leak detection enabled; W71 fixed the test-only \`waiter\` leak and both crates pass with no ASan/LSan report."
             echo "- \`tsan\`: \`-Zsanitizer=thread cargo test -p waiter --lib\` (26 passed, 1 ignored)."
-            echo "- \`pagepool-tsan\`: \`scripts/pagepool-tsan.sh --docker\` (\`RUSTC_BOOTSTRAP=1 RUSTFLAGS=\"--cfg pagepool_tsan -Zsanitizer=thread\" cargo test -p pagepool --features global ... -Zbuild-std\`; 32 default targets: lib + non-loom/shuttle integration targets, ~130 s fresh container locally; excludes known-finding targets \`pagepool_suite_a\` and \`global_alloc\` (W83-F1/F2, reproducible with \`--filter\`/\`--include-known-findings\`), \`realloc_guard\` (>120 s under TSan), and the two mimalloc benchmarks)."
+            echo "- \`pagepool-tsan\`: \`scripts/pagepool-tsan.sh --docker\` (\`RUSTC_BOOTSTRAP=1 RUSTFLAGS=\"--cfg pagepool_tsan -Zsanitizer=thread\" cargo test -p pagepool --features global ... -Zbuild-std\`; 34 default targets: lib + all non-loom/shuttle integration targets including W84-promoted \`pagepool_suite_a\` and \`global_alloc\`, ~126 s fresh container locally; W84 fixed W83-F1 \`os.rs::mapped_of\` PAGEMAP fd ordering and W83-F2 central stack stale \`next_batch\` reads; excludes \`realloc_guard\` (>120 s under TSan), the two mimalloc benchmarks, and the fault-count/fork tests ignored under \`cfg(pagepool_tsan)\`)."
             echo "- \`ubsan\`: documented-only GAP (rustc 1.96.0 rejects \`-Zsanitizer=undefined\`; no fake passing job)."
             echo "- Evidence/blockers: \`docs/production/concurrency-quality-gates.md\`."
           } >> "$GITHUB_STEP_SUMMARY"
