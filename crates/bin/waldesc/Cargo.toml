@@ -19,3 +19,4 @@ rmgr = { path = "../../backend/access/transam/rmgr" }
 rmgrdesc = { path = "../../backend/access/rmgrdesc" }
 xlogreader = { path = "../../backend/access/transam/xlogreader" }
 xlogreader_seams = { path = "../../backend/access/transam/xlogreader_seams" }
+xlogstats = { path = "../../backend/access/transam/xlogstats" }

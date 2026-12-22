@@ -42,9 +42,29 @@ verify. It is not a verification pass.
   `PGRUST_FORMAT` marker reporting; offline unit/integration tests cover
   synthetic fixtures, and stdout/stderr/help were diffed byte-for-byte against
   official PostgreSQL 18.7 on an `initdb` datadir and a zeroed control file.
-  It is not packaged in the release tarball, no live pgrust datadir run or
-  preflight rerun was performed, and `pg_checksums`/`pg_waldump` remain
-  absent; see `docs/architecture/format-and-upgrade-policy.md` §6 item 10.
+  It is not packaged in the release tarball (W108 later stages
+  `bin/pg_controldata`; the workspace `pg_checksums`/`pg_waldump` CLIs from
+  W112/W118 remain unpackaged), no live pgrust datadir run or preflight rerun
+  was performed at W103, and `pg_checksums`/`pg_waldump` were absent then;
+  see `docs/architecture/format-and-upgrade-policy.md` §6 item 10 for the
+  current delivered tool set and remaining packaging gaps.
+- W118 update: added the read-only workspace `pg_waldump` CLI
+  (`crates/bin/pg_waldump`, package `pg_waldump_cli`) and moved `waldesc`'s
+  record formatting/frontend timestamp rendering into a shared `waldesc`
+  library (the `waldesc` oracle binary is preserved). It implements PG18
+  options (`--path`, positional STARTSEG/ENDSEG, `--start`, `--end`,
+  `--limit`, `--rmgr` including `list`/`custom###`/pgrust `pgrc`, `--xid`,
+  `--relation`/`--block`/`--fork`, `--fullpage`, `--bkp-details`, `--quiet`,
+  `--timeline`, `--follow`, `--stats[=record|rmgr]`, `--save-fullpage`,
+  `--version`, `--help`) plus pgrust `-D/--pgdata` and `--stats-only`
+  aliases. Offline tests cover synthetic 1 MB-segment WAL fixtures and direct
+  output comparison against official PostgreSQL 18.7 `pg_waldump` on synthetic
+  and stock-cluster WAL matched record lines, statistics, and common help
+  except distinct version strings, Linux/GNU getopt quote style, the declared
+  pgrust options, and the `pgrc` entry in `--rmgr=list`. Not yet staged in
+  release tarballs, not run against a pgrust data directory/server WAL, and no
+  WAL consistency-verification/replay drill exists; see
+  `docs/architecture/format-and-upgrade-policy.md` §6 item 10.
 - W102 update: made postmaster.pid EROFS/EIO failures fail fast during
   startup/crash-restart/readiness (`AddToDataDirLockFileStrict` -> FATAL before
   announcing ready, so the supervisor exits 1 instead of staying

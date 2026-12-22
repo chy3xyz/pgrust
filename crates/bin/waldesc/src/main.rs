@@ -99,64 +99,6 @@ impl XLogReaderRoutine for WalDirSource {
     }
 }
 
-// pg_waldump/compat.c timestamptz_to_str: localtime + strftime, frontend
-// flavor (the backend flavor prints ISO +TZ offsets instead).
-const USECS_PER_SEC: i64 = 1_000_000;
-const PG_EPOCH_OFFSET: i64 = 946_684_800; // (POSTGRES_EPOCH_JDATE - UNIX_EPOCH_JDATE) * SECS_PER_DAY
-
-// pg_waldump/compat.c timestamptz_to_time_t: C integer division truncates
-// toward zero, so a pre-2000 timestamp keeps its (negative) fraction.
-fn timestamptz_to_time_t(t: i64) -> i64 {
-    t / USECS_PER_SEC + PG_EPOCH_OFFSET
-}
-
-fn frontend_timestamptz_to_str(t: i64, out: &mut [u8; rmgrdesc::MAXDATELEN + 1]) -> usize {
-    let time = timestamptz_to_time_t(t) as libc::time_t;
-    // SAFETY: localtime_r with valid out-param; strftime with NUL-terminated fmt.
-    unsafe {
-        let mut tm: libc::tm = std::mem::zeroed();
-        if libc::localtime_r(&time, &mut tm).is_null() {
-            return 0;
-        }
-        let mut ts = [0u8; rmgrdesc::MAXDATELEN + 1];
-        let mut zone = [0u8; rmgrdesc::MAXDATELEN + 1];
-        let n = libc::strftime(
-            ts.as_mut_ptr() as *mut libc::c_char,
-            ts.len(),
-            c"%Y-%m-%d %H:%M:%S".as_ptr(),
-            &tm,
-        );
-        let zn = libc::strftime(
-            zone.as_mut_ptr() as *mut libc::c_char,
-            zone.len(),
-            c"%Z".as_ptr(),
-            &tm,
-        );
-        // C: snprintf("%s.%06d %s", ts, (int)(t % USECS_PER_SEC), zone)
-        let s = format!(
-            "{}.{:06} {}",
-            std::str::from_utf8(&ts[..n]).unwrap_or(""),
-            t % USECS_PER_SEC,
-            std::str::from_utf8(&zone[..zn]).unwrap_or("")
-        );
-        let b = s.as_bytes();
-        let n = b.len().min(rmgrdesc::MAXDATELEN);
-        out[..n].copy_from_slice(&b[..n]);
-        n
-    }
-}
-
-// XLogRecGetLen (xlogstats.c).
-fn rec_lens(reader: &XLogReaderState<'_>) -> (u32, u32) {
-    let mut fpi_len = 0u32;
-    for block_id in 0..=reader.XLogRecMaxBlockId().max(-1) {
-        if reader.XLogRecHasBlockImage(block_id as u8) {
-            fpi_len += reader.v.block(block_id as u8).bimg_len as u32;
-        }
-    }
-    (reader.XLogRecGetTotalLen() - fpi_len, fpi_len)
-}
-
 fn save_fpws(reader: &mut XLogReaderState<'_>, savepath: &str) {
     const FORK_NAMES: [&str; 4] = ["main", "fsm", "vm", "init"];
     for block_id in 0..=reader.XLogRecMaxBlockId().max(-1) {
@@ -237,7 +179,7 @@ fn main() {
     let start_segno = log * per_id + seg;
 
     relpath::init_seams();
-    rmgrdesc::install_timestamptz_to_str(frontend_timestamptz_to_str);
+    waldesc::install_frontend_timestamptz();
 
     let ctx = Box::leak(Box::new(mcx::MemoryContext::new("waldesc")));
     let mcx = ctx.mcx();
@@ -280,63 +222,32 @@ fn main() {
             }
         }
 
-        let rmid = reader.XLogRecGetRmid();
-        let (rec_len, _fpi) = rec_lens(&reader);
-        let info = reader.XLogRecGetInfo();
-        let lsn = reader.v.ReadRecPtr;
-        let prev = reader.XLogRecGetPrev();
-
-        // C GetRmgrDesc: builtin table (plus the compiled-in pgrc slot), else custom### (no ereport). Backend GetRmgr
-        // RmgrNotFound is the redo path, not pg_waldump display.
-        let builtin = if rmgr::RmgrIdExists(rmid) {
-            Some(rmgr::GetRmgr(rmid).expect("registered rmgr"))
-        } else {
-            None
-        };
-        let custom_name = builtin.is_none().then(|| format!("custom{rmid:03}"));
-        let rm_name = builtin
-            .map(|d| d.rm_name)
-            .unwrap_or_else(|| custom_name.as_deref().unwrap());
-
-        let _ = write!(
-            out,
-            "rmgr: {:<11} len (rec/tot): {:>6}/{:>6}, tx: {:>10}, lsn: {:X}/{:08X}, prev {:X}/{:08X}, ",
-            rm_name,
-            rec_len,
-            reader.XLogRecGetTotalLen(),
-            reader.XLogRecGetXid(),
-            (lsn >> 32) as u32,
-            lsn as u32,
-            (prev >> 32) as u32,
-            prev as u32,
-        );
-
-        match builtin.and_then(|d| (d.rm_identify)(info)) {
-            Some(id) => {
-                let _ = write!(out, "desc: {id} ");
-            }
-            None => {
-                let _ = write!(out, "desc: UNKNOWN ({:x}) ", info & 0xF0);
-            }
-        }
-
         buf.reset();
-        if let Some(desc) = builtin {
-            if let Err(e) = (desc.rm_desc)(&mut buf, &reader.v) {
-                eprintln!(
-                    "waldesc: rm_desc failed at {:X}/{:X}: {e:?}",
-                    (lsn >> 32) as u32,
-                    lsn as u32
-                );
-            }
-        } else {
-            let _ = buf.append_str(&format!("rmid: {rmid}"));
+        let outcome = waldesc::format_record(&reader, &mut buf, false);
+        if let Some(e) = outcome.rm_desc_error {
+            let lsn = reader.v.ReadRecPtr;
+            eprintln!(
+                "waldesc: rm_desc failed at {:X}/{:X}: {e:?}",
+                (lsn >> 32) as u32,
+                lsn as u32
+            );
         }
-        let _ = out.write_all(buf.as_bytes());
-
-        buf.reset();
-        rmgrdesc::xlogdesc::XLogRecGetBlockRefInfo(&reader.v, true, false, &mut buf, None)
-            .expect("block ref info");
+        if let Some(e) = outcome.append_error {
+            let lsn = reader.v.ReadRecPtr;
+            eprintln!(
+                "waldesc: output formatting failed at {:X}/{:X}: {e:?}",
+                (lsn >> 32) as u32,
+                lsn as u32
+            );
+        }
+        if let Some(e) = outcome.block_ref_error {
+            let lsn = reader.v.ReadRecPtr;
+            eprintln!(
+                "waldesc: block ref info failed at {:X}/{:X}: {e:?}",
+                (lsn >> 32) as u32,
+                lsn as u32
+            );
+        }
         let _ = out.write_all(buf.as_bytes());
 
         if let Some(path) = &save_fullpage {
@@ -344,56 +255,4 @@ fn main() {
         }
     }
     let _ = out.flush();
-}
-
-#[cfg(test)]
-mod truncation_tests {
-    // compat.c:31 divides toward zero: -1 us is second 0 of the epoch, not
-    // second -1 (div_euclid printed one second early for every t < 0).
-    #[test]
-    fn pre_epoch_microseconds_truncate_toward_zero() {
-        assert_eq!(super::timestamptz_to_time_t(-1), super::PG_EPOCH_OFFSET);
-        assert_eq!(
-            super::timestamptz_to_time_t(-999_999),
-            super::PG_EPOCH_OFFSET
-        );
-        assert_eq!(
-            super::timestamptz_to_time_t(-1_000_000),
-            super::PG_EPOCH_OFFSET - 1
-        );
-        assert_eq!(
-            super::timestamptz_to_time_t(1_500_000),
-            super::PG_EPOCH_OFFSET + 1
-        );
-    }
-}
-
-// glibc accepts quoted POSIX TZ abbreviations of any length; tzcode
-// platforms (macOS) clip them at 16, so only glibc can fill the buffer.
-#[cfg(all(test, target_os = "linux"))]
-mod tests {
-    // The workspace's libc (0.2.189) does not bind tzset; declare it directly.
-    extern "C" {
-        fn tzset();
-    }
-
-    #[test]
-    fn zone_abbreviation_of_maxdatelen_fits_the_strftime_buffer() {
-        let abbr = "A".repeat(64);
-        let tz = std::ffi::CString::new(format!("<{abbr}>0")).unwrap();
-        // SAFETY: NUL-terminated name and value; tzset re-reads TZ.
-        unsafe {
-            libc::setenv(c"TZ".as_ptr(), tz.as_ptr(), 1);
-            tzset();
-        }
-        let mut out = [0u8; rmgrdesc::MAXDATELEN + 1];
-        let n = super::frontend_timestamptz_to_str(0, &mut out);
-        let s = std::str::from_utf8(&out[..n]).unwrap().to_string();
-        // SAFETY: as above.
-        unsafe {
-            libc::unsetenv(c"TZ".as_ptr());
-            tzset();
-        }
-        assert_eq!(s, format!("2000-01-01 00:00:00.000000 {abbr}"));
-    }
 }

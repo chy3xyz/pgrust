@@ -289,6 +289,7 @@ members = [
     "crates/backend/access/transam/rmgr",
     "crates/backend/access/rmgrdesc",
     "crates/bin/waldesc",
+    "crates/bin/pg_waldump",
     "crates/bin/pagemask",
     "crates/bin/pg_combinebackup",
     "crates/bin/pg_walsummary",

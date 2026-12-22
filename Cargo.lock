@@ -14586,6 +14586,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "pg_waldump_cli"
+version = "0.1.0"
+dependencies = [
+ "crc32c",
+ "mcx",
+ "relpath",
+ "rmgr",
+ "rmgrdesc",
+ "stringinfo",
+ "types_core",
+ "types_error",
+ "waldesc",
+ "xlogreader",
+ "xlogreader_seams",
+ "xlogstats",
+]
+
+[[package]]
 name = "pg_walinspect"
 version = "0.1.0"
 dependencies = [
@@ -23396,6 +23414,7 @@ dependencies = [
  "types_error",
  "xlogreader",
  "xlogreader_seams",
+ "xlogstats",
 ]
 
 [[package]]
