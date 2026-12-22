@@ -20,6 +20,10 @@
 //! `poll-gap:` lines) once the ask is settled, by the statement's next ask or by its end. Logging only: nothing in it
 //! changes what is asked, cut or served.
 
+// Many revoke reporting helpers are reached only from `std`/test callers; the no_std library
+// still compiles the module and cannot call them.
+#![cfg_attr(not(any(feature = "std", test)), allow(dead_code))]
+
 use core::sync::atomic::{
     AtomicBool, AtomicPtr, AtomicU32, AtomicU64, AtomicU8, Ordering::Relaxed,
 };

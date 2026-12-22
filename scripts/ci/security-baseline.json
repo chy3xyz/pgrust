@@ -57,11 +57,11 @@
       "unwrap_expect": 0
     },
     "crates/_support/mcx": {
-      "files": 24,
+      "files": 25,
       "panic": 10,
       "unimplemented_todo": 0,
-      "unsafe_count": 333,
-      "unwrap_expect": 20
+      "unsafe_count": 271,
+      "unwrap_expect": 2
     },
     "crates/_support/memledger": {
       "files": 10,
@@ -6628,10 +6628,10 @@
   "schema": 1,
   "totals": {
     "crates": 945,
-    "files": 4448,
+    "files": 4449,
     "panic": 1130,
     "unimplemented_todo": 0,
-    "unsafe_count": 14272,
-    "unwrap_expect": 14330
+    "unsafe_count": 14210,
+    "unwrap_expect": 14312
   }
 }

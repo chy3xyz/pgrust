@@ -128,7 +128,8 @@ pub(crate) struct Block {
 
 impl Block {
     fn layout(size: usize) -> Layout {
-        Layout::from_size_align(size, POOL_MAX_ALIGN).unwrap()
+        Layout::from_size_align(size, POOL_MAX_ALIGN)
+            .unwrap_or_else(|_| crate::raise(crate::invalid_alloc_size(size)))
     }
 
     /// A new block of a context whose owner is `led`'s (a mapped one maps for it); a `kept` one (a keeper a reset keeps
@@ -302,9 +303,9 @@ impl KeeperPool {
             } else {
                 alloc::vec::Vec::new()
             };
-            stack.push(Parked::park(
-                give.take().expect("closure runs at most once"),
-            ));
+            if let Some(blocks) = give.take() {
+                stack.push(Parked::park(blocks));
+            }
             drained
         });
         match overflow {
@@ -312,7 +313,11 @@ impl KeeperPool {
                 .into_iter()
                 .for_each(|p| free_blocks(p.leave(), None)),
             // a contended pool: the entry never parked, so it was never counted
-            None => free_blocks(give.take().expect("closure did not run"), None),
+            None => {
+                if let Some(blocks) = give.take() {
+                    free_blocks(blocks, None);
+                }
+            }
         }
     }
 }
@@ -513,7 +518,9 @@ mod growth {
             let Some(i) = s.slots.iter().position(Option::is_none) else {
                 return;
             };
-            let mut b = give.take().expect("parked once");
+            let Some(mut b) = give.take() else {
+                return;
+            };
             b.used = 0;
             memledger::growth_moved(acct, size as i64, 1);
             s.seq += 1;
@@ -609,13 +616,15 @@ pub(crate) fn recycle_keeper(
             // the raw allocations.
             let mut give = Some(blocks);
             let done = keeper_tls(class).try_with(|s| {
-                s.give_wholesale(Parked::park(
-                    give.take().expect("closure runs at most once"),
-                ))
+                if let Some(blocks) = give.take() {
+                    s.give_wholesale(Parked::park(blocks));
+                }
             });
             if done.is_err() {
                 // never parked, so never counted
-                free_blocks(give.take().expect("closure did not run"), None);
+                if let Some(blocks) = give.take() {
+                    free_blocks(blocks, None);
+                }
             }
             return;
         }

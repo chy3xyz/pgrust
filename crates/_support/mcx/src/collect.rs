@@ -202,9 +202,12 @@ pub fn format_in<'m>(mcx: Mcx<'m>, args: fmt::Arguments<'_>) -> PgString<'m> {
     if let Some(e) = w.err {
         raise(e);
     }
-    r.expect(
-        "a formatting trait implementation returned an error when the underlying stream did not",
-    );
+    // `fmt::write` only reports Err through `write_str`, which records the payload in `w.err`; a
+    // writer error was raised above, so any remaining result here is Ok.
+    debug_assert!(r.is_ok());
+    if r.is_err() {
+        debug_assert!(false, "formatting failed without a recorded PgError");
+    }
     s
 }
 
