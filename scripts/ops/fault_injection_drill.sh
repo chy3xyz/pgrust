@@ -1390,8 +1390,13 @@ mode_wal_truncate() {
         fail_mode "startup failed rc=$rc but log has no checkpoint/WAL recovery failure message"
     fi
     startup_err=$(grep -Ei 'PANIC:|could not locate a valid checkpoint record|invalid checkpoint record|could not read from WAL segment' "$WAL_DIR/startup.log" | tail -n 1 | sed 's/^.*: //')
-    if [ "$TARGET_FLAVOR" = pgrust ] && grep -Eq 'panicked at|startup process .* terminated by signal 6' "$WAL_DIR/startup.log"; then
-        pgrust_abort_note="; pgrust startup thread also panicked/aborted (Rust panic, signal 6) after reporting PANIC"
+    if [ "$TARGET_FLAVOR" = pgrust ]; then
+        if grep -Eq 'panicked at|panicked while processing panic|Box<dyn Any>' "$WAL_DIR/startup.log"; then
+            fail_mode "pgrust startup failure emitted Rust panic/double-panic diagnostics: $(grep -E 'panicked at|panicked while processing panic|Box<dyn Any>' "$WAL_DIR/startup.log" | head -n 1)"
+        fi
+        if grep -Eq 'startup process .* terminated by signal 6' "$WAL_DIR/startup.log"; then
+            pgrust_abort_note="; pgrust startup process terminated by signal 6 (controlled abort) after reporting PANIC"
+        fi
     fi
     pass_mode "checkpoint WAL segment $WAL_SEG truncated at offset $((WAL_OFF_CKPT + 8)) (through checkpoint record at $WAL_CKPT); restart exited rc=$rc as expected; log: $startup_err$pgrust_abort_note"
 }

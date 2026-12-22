@@ -36,6 +36,21 @@ verify. It is not a verification pass.
   `docs/production/fault-injection-pgrust-results.md` ("W96 follow-up") and
   `docs/production/fault-injection-matrix.md` §4/§6. Live pgrust
   `wal_truncate`/`eio` re-validation remains open.
+- W101 update: re-ran live Linux aarch64 validation on a fresh fast-profile
+  artifact of `4fc1e7f8a9`. Closed: W96 `wal_truncate`/`wal_corruption` replay
+  (no Rust panic/double-panic text; controlled signal 6 on PANIC; plus
+  `kill9`/`page_corruption`/`enospc` PASS), W97 live `initdb` marker +
+  `preflight_upgrade.sh` + malformed/newer marker startup refusal, and W100
+  live mTLS `GET /metrics` over TCP/aux socket (26 Prometheus families,
+  `/v1/status` unchanged, 405 POST, cert-failure negatives). Still open: W96
+  privileged `eio` restore/remount (failed at harness ext4 emergency-ro
+  restore on this Docker kernel; pgrust EIO PANIC path itself logged controlled
+  signal 6 with no Rust panic text), `fsync`/power-loss,
+  `checkpoint_interrupt` hook, native PG18 EIO rerun, and release/x86_64 live
+  runs. See the W101 sections in
+  `docs/production/fault-injection-pgrust-results.md`,
+  `docs/production/upgrade-live-results.md`, and
+  `docs/production/observability-live-results.md`.
 - W87 update: fixed three pre-existing code-level test failures: `gravity_fn`
   `t_tiers::lints` (rustfmt-moved allocation tags accepted within the
   allocation's balanced expression, generator tags after rustfmt, hand-written

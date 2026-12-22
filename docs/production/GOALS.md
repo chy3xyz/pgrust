@@ -556,6 +556,25 @@ soak/benchmark remain local Linux evidence only.
   **success** (all 5 jobs), Wasm gate 51115054689 **success** (after replacing
   `libc::SIGABRT` with `procsignal::signums::SIGABRT` for wasm32 portability),
   quality-gates 51112535476 **success** (loom+shuttle, Miri 27 tests, Docker
-  ASan/TSan + pagepool-tsan). W96-W100 live-only follow-ups (fault-injection
-  drill rerun, live PGRUST_FORMAT cluster/preflight, instaux `/metrics` built
-  server e2e) remain explicitly documented as not run.
+  ASan/TSan + pagepool-tsan).
+- **W101 live validation on a current Linux fast-profile artifact (4fc1e7f8a9):**
+  built `postgres`/`initdb`/`psql` + `share` in `rust:1.96-bookworm`
+  (`--locked --offline --profile fast-profile`, 98 s) outside the repo under
+  `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w101-current/`. Live results:
+  pgrust fault drill `kill9`, `page_corruption`, `wal_truncate`,
+  `wal_corruption`, `enospc` **PASS** (5 PASS/0 FAIL), with `wal_truncate`
+  showing `PANIC:` -> controlled startup-process `signal 6` and **no**
+  `panicked at ... Box<dyn Any>` / double-panic text; `eio` failed only at the
+  harness ext4 restore/remount stage on this Docker kernel (pgrust logged
+  expected fdatasync EIO PANIC + controlled signal 6, no Rust panic text) and
+  remains open. Live `initdb` wrote the full `PGRUST_FORMAT` tuple; real server
+  started, online/offline `preflight_upgrade.sh` reported marker PASS
+  (35/4/0 and 26/3/0), malformed/newer marker startup refused with typed FATAL
+  (exit 1), and restored marker restarted. Live mTLS `GET /metrics` over TCP
+  and aux Unix socket returned 200 Prometheus text (26 families), `/v1/status`
+  stayed 200 JSON, POST returned 405, missing/foreign client certs failed TLS,
+  and `promtool --extended --lint=none` passed (default lint reports existing
+  `_ms` naming warnings only). Details in
+  `docs/production/fault-injection-pgrust-results.md`,
+  `docs/production/upgrade-live-results.md`, and
+  `docs/production/observability-live-results.md`.
