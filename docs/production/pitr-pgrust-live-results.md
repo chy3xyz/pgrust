@@ -1,7 +1,8 @@
 # Experimental pgrust PITR/basebackup live results (W43)
 
-Status: W43 deliverable plus W111 self-restore, W116 repeatable-mode, and W119
-concurrent-writer/columnar addenda (2026-12-22). Live Linux **aarch64**
+Status: W43 deliverable plus W111 self-restore, W116 repeatable-mode, W119
+concurrent-writer/columnar, and W126 extra-database/DDL/by-reference addenda
+(2026-12-22). Live Linux **aarch64**
 container attempt of the gated experimental pgrust PITR/basebackup path in
 `scripts/ops/pitr_drill.sh --source-flavor pgrust --experimental-pgrust`,
 using the W42 fast-profile pgrust binaries
@@ -952,11 +953,192 @@ capturing evidence at
 were installed, host `~/.cargo` was never mounted, and the main repository was
 not touched.
 
+## W126 addendum — extra database/DDL/sequence and pgrcolumnar by-reference PITR (2026-12-22)
+
+Status: W126 extends the experimental `self-pitr` drill to (a) an **extra
+database with schema, sequence, concurrent DDL during basebackup, and
+post-backup DDL/data**, and (b) the **`pgrcolumnar` by-reference /
+`pgrc_archive_parts` path** with a missing-archive-part negative, adding
+experimental `--source-guc` to `scripts/ops/pitr_drill.sh`. Result: **PASS**
+for both new scenarios plus the existing scenarios/negatives on the W109
+Linux aarch64 artifact; **no pgrust Rust change was required and no pgrust
+blocker was found**. Still one small-scale experimental artifact/run, not
+production PITR evidence.
+
+### Harness additions
+
+- `scripts/ops/pitr_drill.sh` adds `--source-guc NAME=VALUE` (repeatable;
+  experimental, requires `--experimental-pgrust`; validated as
+  `NAME=VALUE` without whitespace). It is applied via `PGOPTIONS` only to
+  source `psql` sessions (metadata, post-backup/post-target SQL, target clock
+  and marker transaction), not to `pg_basebackup`. It lets drills enable
+  pgrust session options such as `pgrust.pgrc_parts_in_wal=reference`,
+  `pgrust.pgrc_archive_parts=on`, and `pgrust.pgrc_ref_min_bytes=1` for
+  by-reference columnar writes. `PITR_DRILL_OK` now reports `source_gucs=N`;
+  `--dry-run` prints each planned setting. Existing `--source-db` plus
+  `--verify-db` semantics allow verifying a database other than `postgres`
+  in the recovered whole-cluster copy.
+- `scripts/ci/live-pgrust-drills.sh --modes self-pitr --experimental-pgrust-pitr`
+  now also runs:
+  1. **Extra database/schema/sequence + DDL during and after backup
+     (`self_pitr_extra`):** creates a database, schema `app`, sequence
+     `app.item_seq`, and table `app.ddl_items` with seed rows; runs a fresh
+     `pg_basebackup` while a bounded concurrent writer repeatedly executes
+     `ALTER TABLE app.ddl_items ADD COLUMN IF NOT EXISTS during_col text ...;
+     INSERT ... 'during-basebackup' ...`; after the backup executes DDL
+     (`ALTER TABLE ... ADD COLUMN after_col ...`, `CREATE TABLE app.ddl_after`)
+     and post-backup inserts plus a control table recording pre-target row
+     count/sequence state; after the target runs post-target inserts into both
+     tables. Recovery asserts the pre-target row count matches (post-target
+     rows excluded), concurrent/after-backup rows and both added columns are
+     present, `app.ddl_after` has exactly its post-backup row, and the
+     recovered sequence is at least the pre-target value with nextval past it.
+  2. **`pgrcolumnar` by-reference/`pgrc_archive_parts` PITR:** seeds a
+     columnar table and takes a plain `pg_basebackup` before the post-backup
+     reference (its `pg_pgrc_spool` is empty and its manifest has no
+     `pg_pgrc_spool` entries); the positive drill passes `--source-guc` for
+     `pgrust.pgrc_parts_in_wal=reference`,
+     `pgrust.pgrc_archive_parts=on`, `pgrust.pgrc_ref_min_bytes=1` and
+     `--after-backup-sql`/`--after-target-sql` inserting rows plus
+     `pgrc_flush`. The archive contains 6 `<segment>.<8-hex-offset>.pgrc`
+     part files. Recovery to `--target-time now` recovers 3 rows
+     (`sum(val)=6.0`, post-target row excluded, `pgrcolumnar` AM present) from
+     the basebackup plus archived WAL/`.pgrc` parts via `restore_command`.
+     The negative copies the archive, removes all `*.pgrc` parts, reuses the
+     same basebackup and captured target time, and requires exit 1 with a
+     fail-loud missing-part error.
+- `scripts/ops/test_pitr_drill.sh` now runs **44 cases** (was 38): adds
+  post-backup DDL dry-run, extra-database/verify-db dry-run, `--source-guc`
+  experimental gating/validation/missing-value/dry-run cases.
+
+### Live validation (W109 artifact, Linux arm64 Docker)
+
+Environment:
+
+| Item | Value |
+|---|---|
+| Date (UTC) | 2026-12-22T19:27:46Z–19:28:37Z (harness duration 51s; `self-pitr` step 49s) |
+| Host / container | macOS arm64 Docker, `postgres:18` image `sha256:5bf055c7e002b432aea71501b03b09c53097f68e4456a87529efb48637fae579` (Debian 13 trixie), non-root `postgres`, aarch64 |
+| pgrust artifact | `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w109-current/bin` mounted read-only at `/art/bin` (`pgrust 0.4-beta (PostgreSQL 18.6 compatible)`, built from `7b966c5883`); `postgres` `5cf8d182a00befe1704ffe7abda41149ece188e28d50953873f2b104ad365370`, `initdb` `3466cc16ca00930acc2ceeb735a82e379f1f61ff1c0490405ccb58cabbdf18e6`, `psql` `24fb963ceb13d43aa4ea80cbcef4afb7f383531b71e1487d5f8a19a95f5dc876` |
+| Official PG18 tools | `/usr/lib/postgresql/18/bin` (`postgres`, `pg_basebackup`, `pg_verifybackup`, `psql` 18.7 Debian 18.7-1.pgdg13+5) |
+| Repository state | worktree `/Users/nx3/ws_outrepo/pgrust-wt/w126-pitr-hardening`, branch `swarm/w126-pitr-hardening` (base `5ddf424028`), including W126 harness/test/doc edits |
+| Evidence outside repo | `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w126-pitr/` (`env.txt`, reports/JSON, console/gate/dry-run logs, Linux 44-case test log, `self-pitr-rundir/` with all sub-drill logs and the kept WAL archive/`.pgrc` parts) |
+
+Command in the container (worktree and artifact mounted read-only, reports in
+`/out`):
+
+```bash
+bash /repo/scripts/ci/live-pgrust-drills.sh   --bin-dir /art/bin --pg-bin /usr/lib/postgresql/18/bin   --modes self-pitr --experimental-pgrust-pitr   --timeout 60 --keep   --report /out/self-pitr-report.md --json-report /out/self-pitr-report.json
+```
+
+Result: **exit 0**, JSON `status=PASS`, 4 PASS / 0 FAIL / 0 SKIP, 51s
+(`self-pitr` step 49s). Step detail includes extra
+database/schema/sequence + concurrent and post-backup DDL, pgrcolumnar
+by-reference `pgrc_archive_parts` PITR with archived `.pgrc` parts and
+missing-archive-part negative (NOT production evidence).
+
+Exact sub-log highlights (kept run directory copied to
+`/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w126-pitr/self-pitr-rundir/`):
+
+```text
+self-pitr-ddl.log:
+  starting concurrent writer loop on source (1 SQL statement(s), interval=0.02s, max=200)
+  concurrent writer committed 1 iteration(s) before pg_basebackup started
+  running pg_basebackup from .../source-socket:46719 (streaming WAL)
+  concurrent writer committed 88 iteration(s) during pg_basebackup (total=89)
+  pg_basebackup complete in 3s
+  pg_verifybackup OK
+  executed --after-backup-sql #1..#3 on source
+  captured --target-time now as 2026-12-22 19:28:12.723724+00 (source clock)
+  wrote post-target marker transaction on source so recovery can stop at captured time
+  executed --after-target-sql #1..#2 on source
+  archived WAL segment 00000001000000000000000F is present in .../wal-now
+  recovery promoted after 2s (pg_is_in_recovery=false)
+  table app.ddl_items: rows=92; table app.ddl_after: rows=1 (expected OK)
+  --verify-sql #1..#10: OK
+  PITR_DRILL_OK source_flavor=pgrust target_flavor=pgrust source=.../self_pitr_extra basebackup=fresh target=time:... verify_db=self_pitr_extra tables=2 verify_sql=10 concurrent_writer=1 after_target_sql=2 source_gucs=0 recovery_seconds=2 total_seconds=2
+  # 92 rows = 2 seed + 89 concurrent DDL/insert iterations (1 before + 88 during backup) + 1 after-backup; post-target rows excluded; both added columns and sequence safety assertions OK
+
+self-pitr-columnar-ref.log:
+  copying existing base backup into disposable work dir
+  pg_verifybackup OK
+  executed --after-backup-sql #1 on source
+  captured --target-time now as 2026-12-22 19:28:18.907999+00 (source clock)
+  wrote post-target marker transaction on source so recovery can stop at captured time
+  executed --after-target-sql #1 on source
+  archived WAL segment 000000010000000000000012 is present in .../wal-now
+  recovery promoted after 3s (pg_is_in_recovery=false)
+  table public.self_pitr_columnar_ref: rows=3 (expected OK)
+  --verify-sql #1..#4: OK
+  PITR_DRILL_OK ... basebackup=existing target=time:... verify_db=postgres tables=1 verify_sql=4 concurrent_writer=0 after_target_sql=1 source_gucs=3 recovery_seconds=3 total_seconds=4
+  # basebackup had empty pg_pgrc_spool/0 manifest references; wal-now held 6 archived .pgrc parts; recovered 3 rows/sum=6.0, post-target row excluded, pgrcolumnar AM present
+
+self-pitr-columnar-ref-missing-part.log:
+  copying existing base backup into disposable work dir
+  pg_verifybackup OK
+  starting disposable pgrust recovery target on port 25192 (unix socket only)
+  ... restored log file "000000010000000000000012" from archive
+  ... FATAL: pgrc: the file referenced at 0/1201D870 (base/5/pgrc_16492/tmp-915-0.pgrct, 1816 bytes) is not available
+  ... HINT: Its bytes are not in WAL. Restore it through restore_command with pgrust.pgrc_archive_parts=on, or run the primary with pgrust.pgrc_parts_in_wal=bytes.
+  ... CONTEXT: WAL redo at 0/1201D870 for pgrc/FILE_REF: dir 1663/5/16492 tmp-915-0.pgrct len 1816 crc F5715E1B masks 2 [0+64] [1704+96]
+  pitr_drill.sh: error: disposable recovery failed or did not reach target within 20s (see PostgreSQL log above)
+```
+
+Gating/dry-run/offline checks on the same container/artifact:
+
+- `--modes self-pitr` **without** `--experimental-pgrust-pitr`: exit 0, JSON
+  `PASS_WITH_SKIPS` (3 PASS / 0 FAIL / 1 SKIP); `self-pitr` SKIP detail records
+  `pitr_drill.sh (exit 3)` gate, never drill PASS.
+- `--modes self-pitr --experimental-pgrust-pitr --dry-run`: exit 0, JSON
+  `DRY_RUN`; planned `self-pitr` SKIP lists the new extra-database/DDL/sequence,
+  by-reference `pgrc_archive_parts`, and missing-archive-part scenarios.
+- `scripts/ops/test_pitr_drill.sh` passed **44/44** cases both on the macOS
+  host and inside the Linux container; `bash -n` and `shellcheck` clean.
+
+### Findings, non-blockers, and remaining gaps (W126)
+
+- **No pgrust blocker found; no Rust fix needed.** Stock PG18 `pg_basebackup`/
+  `pg_verifybackup` handled an extra database with schema/sequence and DDL
+  during/after backup, and pgrust self-restore recovered that database,
+  catalog columns, rows, and sequence state. For `pgrcolumnar`, per-session
+  `pgrust.pgrc_parts_in_wal=reference` + `pgrust.pgrc_archive_parts=on` +
+  `pgrust.pgrc_ref_min_bytes=1` produced `FILE_REF` records and archived
+  `.pgrc` parts; recovery fetched them through `restore_command` to restore
+  the post-backup row/part and failed loudly when the archive parts were
+  removed (the missing-part error is the documented fail-loud `FILE_REF`
+  check, distinct from a WALGEN-stamp/generation negative).
+- **Sequence PITR expectation corrected (not a pgrust bug):** an initial
+  assertion required recovered `last_value` to equal the pre-target captured
+  value exactly; PostgreSQL sequence WAL logs ahead by `SEQ_LOG_VALS`/cache,
+  so recovery may advance the sequence past the target while preserving
+  uniqueness. The drill now asserts `last_value >= pre_target_seq` and that
+  `nextval` is greater than the pre-target value, matching PostgreSQL
+  semantics. No source change was made.
+- **Not tested by W126:** extensions/tablespaces, large objects,
+  long-running transactions, high-volume/MVCC scale, multiple
+  promotions/timeline history, WALGEN-stamp missing-generation or corrupted
+  part bytes, large/concurrent columnar DML or compaction, Parquet,
+  replication consistency, archive retention/pruning/backlog monitoring,
+  ENOSPC/EIO/fsync/power loss, offsite/encryption, x86_64/release builds,
+  scheduled CI wiring, and RTO/RPO policy. Archive failure and missing
+  segment/part are covered negatively.
+- **Still not production PITR evidence.** Native PostgreSQL 18 remains the
+  supported PITR path; pgrust is `v0.4-beta` and this `self-pitr` mode remains
+  gated/experimental and not wired into `live-smoke` or PR gates.
+
+### W126 cleanup
+
+The `w126-pitr` container and all `/tmp` state inside it were removed after
+capturing evidence at
+`/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w126-pitr/`; no host packages
+were installed, host `~/.cargo` was never mounted, and the main repository was
+not touched.
+
 ## Related documents
 
-- `scripts/ops/pitr_drill.sh` (harness fix in W43, pgrust target in W111, concurrent-writer/after-target options in W119)
-- `scripts/ops/test_pitr_drill.sh` (W111 offline tests, extended by W116 and W119 to 38 cases)
-- `scripts/ci/live-pgrust-drills.sh` (live harness; W116 `self-pitr` mode, W119 concurrent-writer and pgrcolumnar scenarios)
+- `scripts/ops/pitr_drill.sh` (harness fix in W43, pgrust target in W111, concurrent-writer/after-target options in W119, experimental source-session GUC in W126)
+- `scripts/ops/test_pitr_drill.sh` (W111 offline tests, extended by W116, W119 and W126 to 44 cases)
+- `scripts/ci/live-pgrust-drills.sh` (live harness; W116 `self-pitr` mode, W119 concurrent-writer and pgrcolumnar scenarios, W126 extra-database/DDL/sequence and pgrcolumnar by-reference scenarios)
 - `docs/runbooks/backup-restore-pitr.md`
 - `docs/production/GOALS.md` (G1, G7)
 - `docs/production/linux-build-live-results.md`

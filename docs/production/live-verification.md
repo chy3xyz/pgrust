@@ -48,7 +48,7 @@ Modes are selected with `--modes` (comma-separated; default `all`):
 | `health` | `deploy/monitoring/healthcheck.sh --json` against the live cluster, asserting exit 0 and `"status": "healthy"` | FAILs on non-healthy exit/status; disk thresholds are relaxed to 99/100 to avoid disposable-host disk noise. |
 | `backup-restore` | `scripts/ops/backup_logical.sh` against the pgrust server, then `scripts/ops/restore_drill.sh --mode local` into a disposable native PostgreSQL 18 cluster with row-count, UTF-8 value, marker, and checksum assertions | SKIPs with the exact reason when official PostgreSQL 18 tools (`pg_dump`, `pg_restore`, `initdb`, `postgres`, `psql`) are unavailable via `--pg-bin`, `PG_BIN`, or `initdb` on `PATH`. Fails if the tools are present and any step fails. |
 | `pitr` | Default: invokes `scripts/ops/pitr_drill.sh --source-flavor pgrust` without the experimental flag, asserts the gate exits 3, then SKIPs the gated pgrust PITR path. With `--experimental-pgrust-pitr`: starts a second disposable pgrust cluster with `wal_level=logical` and local WAL archiving, then runs the gated `pitr_drill.sh --source-flavor pgrust --experimental-pgrust` cross-check into a native PG18 restore target. | Default SKIP is explicit and never reported as PASS. Experimental mode FAILs honestly if archiving, `pg_basebackup`, recovery, or verification fails; it is **not production evidence**. SKIPs if official PG18 tools are absent. |
-| `self-pitr` | Default: invokes `scripts/ops/pitr_drill.sh --source-flavor pgrust --target-flavor pgrust --target-pg-bin <bin-dir>` without the experimental flag, asserts the target gate exits 3 with the expected message, then SKIPs. With `--experimental-pgrust-pitr`: starts a disposable pgrust source (`wal_level=logical`, local archiving) using the built artifact's `initdb`/`postgres`/`psql`, requires official PG18 `pg_basebackup`/`pg_verifybackup`/`psql`, and runs pgrust-source -> pgrust-target `pitr_drill.sh --source-flavor pgrust --target-flavor pgrust --experimental-pgrust` for (1) fresh basebackup + `--target-time now`, (2) reused basebackup + `--target-lsn`, (3) concurrent writer during fresh `pg_basebackup` (bounded writer loop with committed rows plus post-backup/post-target inclusion/exclusion checks via `--concurrent-writer-sql`/`--after-target-sql`), (4) `pgrcolumnar` table with insert/update/delete, `pgrc_flush`, `pgrc_compact(..., 'concat')` and PITR row/AM assertions, plus (5) missing-segment, (6) target-before-backup (`2000-01-01`), and (7) failing `archive_command` (`false`, `--archive-wait 2`) negatives that must exit 1. | Default gate SKIP is explicit and never reported as PASS. If the narrower official PG18 tools (`pg_basebackup`, `pg_verifybackup`, official `psql`) are unavailable, the experimental mode SKIPs with the exact reason (overall `PASS_WITH_SKIPS`, not PASS for the drill). FAILs if any happy path or expected negative misbehaves. **Experimental, not production evidence**; never part of PR gates. |
+| `self-pitr` | Default: invokes `scripts/ops/pitr_drill.sh --source-flavor pgrust --target-flavor pgrust --target-pg-bin <bin-dir>` without the experimental flag, asserts the target gate exits 3 with the expected message, then SKIPs. With `--experimental-pgrust-pitr`: starts a disposable pgrust source (`wal_level=logical`, local archiving) using the built artifact's `initdb`/`postgres`/`psql`, requires official PG18 `pg_basebackup`/`pg_verifybackup`/`psql`, and runs pgrust-source -> pgrust-target `pitr_drill.sh --source-flavor pgrust --target-flavor pgrust --experimental-pgrust` for (1) fresh basebackup + `--target-time now`, (2) reused basebackup + `--target-lsn`, (3) concurrent writer during fresh `pg_basebackup` (bounded writer loop with committed rows plus post-backup/post-target inclusion/exclusion checks via `--concurrent-writer-sql`/`--after-target-sql`), (4) `pgrcolumnar` table with insert/update/delete, `pgrc_flush`, `pgrc_compact(..., 'concat')` and PITR row/AM assertions, (5) extra database with schema/sequence plus concurrent DDL during `pg_basebackup` and post-backup DDL/data with post-target exclusion, (6) `pgrcolumnar` by-reference `pgrc_archive_parts` PITR via `--source-guc` (`reference`/`on`/min-bytes) with archived `.pgrc` parts fetched by `restore_command`, plus (7) missing-segment, (8) target-before-backup (`2000-01-01`), (9) failing `archive_command` (`false`, `--archive-wait 2`), and (10) missing-archive-part (removed `.pgrc`) negatives that must exit 1. | Default gate SKIP is explicit and never reported as PASS. If the narrower official PG18 tools (`pg_basebackup`, `pg_verifybackup`, official `psql`) are unavailable, the experimental mode SKIPs with the exact reason (overall `PASS_WITH_SKIPS`, not PASS for the drill). FAILs if any happy path or expected negative misbehaves. **Experimental, not production evidence**; never part of PR gates. |
 | `supervisor` | `deploy/supervisor/pgrust-supervisor.sh --check` against the initialized disposable data directory | Cheap configuration/binary/share/stack check only; no server is started under the supervisor and no crash/restart drill is claimed. |
 | `soak` | Nothing | Always SKIPped with a documented reason: a sustained connection/RSS soak is not a cheap smoke check. Use `scripts/soak/connection_soak.sh` and `docs/production/soak-and-connection-testing.md` separately. |
 
@@ -279,6 +279,64 @@ This is one experimental artifact/small-table run plus documented negatives; it
 is not production PITR evidence. See
 `docs/production/pitr-pgrust-live-results.md` (W116 addendum) for full detail.
 
+### W126 live self-PITR extension validation (Linux arm64 Docker, 2026-12-22)
+
+`--modes self-pitr --experimental-pgrust-pitr` was re-run in a disposable
+`postgres:18` container against the same W109 Linux arm64 fast-profile artifact
+(`postgres` SHA-256 `5cf8d182a00befe1704ffe7abda41149ece188e28d50953873f2b104ad365370`,
+`initdb` `3466cc16...`, `psql` `24fb963c...`) and official PG18.7 tools. Commands:
+
+```bash
+docker exec w126-pitr bash -lc 'cd /repo && bash scripts/ci/live-pgrust-drills.sh \
+  --bin-dir /art/bin --pg-bin /usr/lib/postgresql/18/bin --modes self-pitr \
+  --experimental-pgrust-pitr --timeout 60 --keep \
+  --report /out/self-pitr-report.md --json-report /out/self-pitr-report.json'
+docker exec w126-pitr bash -lc 'cd /repo && bash scripts/ci/live-pgrust-drills.sh \
+  --bin-dir /art/bin --pg-bin /usr/lib/postgresql/18/bin --modes self-pitr \
+  --timeout 60 --report /out/self-pitr-gate.md --json-report /out/self-pitr-gate.json'
+docker exec w126-pitr bash -lc 'cd /repo && bash scripts/ci/live-pgrust-drills.sh \
+  --bin-dir /art/bin --pg-bin /usr/lib/postgresql/18/bin --modes self-pitr \
+  --experimental-pgrust-pitr --dry-run --report /out/self-pitr-dry-run.md \
+  --json-report /out/self-pitr-dry-run.json'
+```
+
+Results (exit 0 each; evidence outside the repo at
+`/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w126-pitr/`):
+
+- Experimental run: JSON `status=PASS`, 4 PASS / 0 FAIL / 0 SKIP, 51s total
+  (`self-pitr` step 49s). Existing time-now/LSN/concurrent/`pgrcolumnar`
+  scenarios and negatives still passed. New extra-database scenario
+  (`self_pitr_extra`, schema `app`, sequence `app.item_seq`, concurrent DDL +
+  insert during a fresh backup) had 88 writer iterations during
+  `pg_basebackup` and recovered 92 rows (pre-target count; post-target rows
+  excluded), both added columns, `app.ddl_after` row, and a sequence value at
+  least pre-target with `nextval` past it. New by-reference scenario took a
+  base backup with empty `pg_pgrc_spool`/0 manifest spool entries, configured
+  `pgrust.pgrc_parts_in_wal=reference` + `pgrust.pgrc_archive_parts=on` +
+  `pgrust.pgrc_ref_min_bytes=1` via `pitr_drill.sh --source-guc`, archived 6
+  `.pgrc` part files, and recovered 3 rows/sum 6.0 (post-target row excluded).
+- Missing-archive-part negative: removing all `*.pgrc` from a copied archive
+  made recovery exit 1 with
+  `FATAL: pgrc: the file referenced at 0/1201D870 (...tmp-915-0.pgrct, 1816 bytes) is not available`
+  and the documented hint/context.
+- Gate run (no `--experimental-pgrust-pitr`): JSON `status=PASS_WITH_SKIPS`,
+  3 PASS / 0 FAIL / 1 SKIP; `self-pitr` SKIP records the `pitr_drill.sh
+  (exit 3)` gate, never drill PASS.
+- Dry-run: JSON `status=DRY_RUN`, planned `self-pitr` SKIP lists the
+  extra-database/DDL/sequence, by-reference `pgrc_archive_parts`, and
+  missing-archive-part scenarios.
+- Offline `scripts/ops/test_pitr_drill.sh` passed **44/44** cases both on the
+  macOS host and in the container; `bash -n`/`shellcheck` clean.
+
+This is still one experimental small-scale artifact/run, not production PITR
+evidence. No pgrust Rust change was needed. Sequence PITR checks assert the
+PostgreSQL semantics (sequence may log ahead past the target while remaining
+monotonic/unique), not exact equality. Extensions/tablespaces, large objects,
+long transactions, WALGEN-stamp/corrupted-part negatives, multiple promotions/
+timeline history, larger/concurrent columnar workloads, fsync/power loss,
+archive retention/offsite/encryption, x86_64/release, and CI wiring remain
+open. See `docs/production/pitr-pgrust-live-results.md` (W126 addendum).
+
 ## Integration status
 
 - Workflow: `.github/workflows/live-smoke.yml` (W29; weekly Sunday 04:17 UTC +
@@ -363,13 +421,19 @@ does **not** close these gaps:
   and live-validated small-table time/LSN plus archive-failure/missing-segment/
   early-target negatives; W119 added experimental concurrent-writer-during-
   basebackup and small `pgrcolumnar` DML/flush/compaction PITR scenarios and
-  live-passed them on the W109 Linux arm64 artifact, but larger scale, multiple
-  databases/tablespaces/DDL/long transactions, columnar by-reference/
-  `archive_parts` paths, fsync/offsite and scheduled CI wiring remain open. No
-  upgrade drill from a prior pgrust release or native PG18 is run.
+  live-passed them on the W109 Linux arm64 artifact; W126 added
+  extra-database/schema/sequence + DDL during/after backup and `pgrcolumnar`
+  by-reference `pgrc_archive_parts` scenarios with a missing-archive-part
+  negative, also live-passed on the W109 artifact, but larger scale,
+  tablespaces/extensions/large objects/long transactions, WALGEN/corrupted-
+  part generation negatives, multiple promotions/timeline history, fsync/
+  offsite and scheduled CI wiring remain open. No upgrade drill from a prior
+  pgrust release or native PG18 is run.
 - **Columnar depth:** only a small `pgrcolumnar` access-method and
   insert/select/update/delete smoke is covered (W119 also covers one small
-  flush/concat-compaction table through PITR restore). Concurrent compaction,
+  flush/concat-compaction table through PITR restore; W126 covers a small
+  by-reference `pgrc_archive_parts` PITR table plus missing-archive-part
+  negative). Concurrent compaction,
   `ON CONFLICT`/`MERGE` refusal boundaries, Parquet codecs, larger columnar
   backup/PITR/replication consistency, and the `pgrc_qa` suites remain
   NEEDS-VERIFICATION.
