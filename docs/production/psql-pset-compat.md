@@ -1,6 +1,6 @@
 # psql `\pset` and output-format CLI compatibility
 
-Status: W36 deliverable (2026-12-22), extended by W59 (2026-12-22).
+Status: W36 deliverable (2026-12-22), extended by W59 (2026-12-22) and W61 (2026-12-22).
 This documents the `\pset` meta-command and the output-format CLI flags
 implemented in the pgrust `psql` port
 (`crates/bin/psql/src/{args.rs,commands.rs,print.rs,main.rs}`), what they
@@ -38,7 +38,7 @@ case-insensitive prefix/boolean parsing (`ParseVariableBool`: `true/false`,
 | Option | Behavior |
 | --- | --- |
 | `null STRING` | Stored and rendered in all formats (including CSV); no value leaves it unchanged. |
-| `format aligned\|unaligned\|csv` | Implemented; C-style prefix matching including ambiguity errors (`a` matches `aligned`/`asciidoc`). |
+| `format aligned\|unaligned\|csv\|wrapped` | Implemented; C-style prefix matching including ambiguity errors (`a` matches `aligned`/`asciidoc`). `wrapped` shrinks columns using C's max/average-ratio algorithm and wraps at `columns`. |
 | `tuples_only` / `t [BOOL]` | Implemented; no value toggles. Suppresses headers, titles, footers and command tags (CSV vertical output keeps headers, matching C `print_csv_vertical`). |
 | `expanded` / `x` / `vertical [on\|off\|auto]` | Implemented; no value toggles. `auto` switches aligned output to vertical when `columns` is smaller than the natural width (multi-column results); CSV treats only `on` as vertical. |
 | `border N` | Implemented for aligned and expanded output: 0 (no borders, space separator), 1 (ASCII rules, default), 2 (full `+-|` box). Other values clamp to 2 like print.c. |
@@ -47,16 +47,16 @@ case-insensitive prefix/boolean parsing (`ParseVariableBool`: `true/false`,
 | `recordsep STRING` | Implemented for unaligned output; final record terminator follows C (newline unless zero mode). |
 | `recordsep_zero` | Implemented: NUL byte record terminator, clearing the stored separator string like C. |
 | `footer [BOOL]` | Implemented; controls the default `(N rows)` footer. |
-| `columns N` | Stored/reported; used for `expanded auto` width decisions (wrapped format itself is unsupported). |
+| `columns N` | Stored/reported; target width for `format wrapped`, `expanded auto`, `xheader_width page`, and wrapped expanded output. (C's terminal `$COLUMNS`/ioctl path only applies to a tty/pager, which this port does not have.) |
 | `csv_fieldsep CHAR` | Stored/reported with C's one-byte and forbidden `"`/newline/CR validation, and used by the CSV renderer. |
-| `linestyle ascii` | Accepted/stored. |
+| `linestyle ascii\|old-ascii\|unicode` | Implemented for aligned and expanded output, including multiline-header/cell markers, wrap markers, and border 0/1/2 (`old-ascii` uses `+`/space header markers and `;`/`:` cell markers; `unicode` uses box-drawing characters, `↵` newline marks, and `…` wrap marks). |
 | `numericlocale [BOOL]` | Implemented: right-aligned numeric cells are grouped using `localeconv()` exactly like `print.c`'s `format_numeric_locale`/`setDecimalLocale`. Applied before rendering, including CSV, as C's `printQuery` does. |
 | `pager [on\|off\|always]` | Stored/reported and toggled like C; this port has no pager, so the setting has no rendering effect (safe for scripts that say `\pset pager off`). |
 | `pager_min_lines N` | Parsed with C `ParseVariableNum` base-0 rules and stored/reported. |
-| `tableattr` / `T [STRING]` | Stored/reported (HTML-only; no effect on text output). |
+| `tableattr` / `T [STRING]` | Stored/reported; no effect on text output (HTML-only; HTML output is unsupported). |
 | `title` / `C [STRING]` | Stored/reported; sets the query-result title line (no value unsets). Titles/footers are ignored by CSV like C. |
-| `unicode_border_linestyle`, `unicode_column_linestyle`, `unicode_header_linestyle` | Accepted/stored/reported (`single`/`double`); only meaningful for the unsupported `unicode` line style. |
-| `xheader_width full` | Accepted/stored/reported (the default full-width header line behavior). |
+| `unicode_border_linestyle`, `unicode_column_linestyle`, `unicode_header_linestyle` | Implemented (`single`/`double`), selecting the box-drawing joins used by `linestyle unicode` (all 8 combinations match C). |
+| `xheader_width full\|column\|page\|N` | Implemented: `full` (default), `column` (record header stops above the first column), `page` (truncates record header to `columns`), or a positive/negative exact width (stored/reported as the decimal number, like C; `0`/non-numeric is rejected with C's error). |
 
 Information messages (`Border style is N.`, `Null display is "...".`,
 `Output format is csv.`, etc.) and quiet-mode suppression match C psql; the
@@ -78,6 +78,42 @@ ported from `print_csv_text`/`print_csv_vertical`/`csv_print_field`:
 - `expanded on` (`-x`) emits one `header<sep>value` line per cell
   (`print_csv_vertical`); `expanded auto` stays horizontal, matching C.
 
+### Wrapped format and expanded wrapping (W61)
+
+`\pset format wrapped` and `-P format=wrapped` are rendered by the aligned
+printer with C `print_aligned_text`/`print_aligned_vertical` wrapping logic:
+
+- In horizontal mode, when `columns` is set and at least the header total
+  width fits, overflowing width is removed one column at a time from the
+  column with the largest `max_width/average_width + 0.01*max_width` ratio,
+  never shrinking a column below its header width. Wrapped lines use the
+  style's markers (`.` for ascii, `;` for old-ascii cell separators, `…` for
+  unicode, `+`/`↵` for newline continuation) on both ends of the wrapped
+  segment, matching C's `PRINT_LINE_WRAP_WRAP`/`NEWLINE` state machine.
+- With `expanded on/auto`, the data column is fitted to `columns` (keeping a
+  minimum width of 3 data columns or the record-header width), and wrapped
+  records repeat the record header per row. `xheader_width` controls how the
+  `[ RECORD N ]` header line is terminated/truncated.
+- Multiline headers and cells, wide UTF-8 characters, NULL replacement,
+  border 0/1/2, tuples-only, empty results, and titles follow C byte-for-byte
+  in the checked matrix below. `columns 0` means no target width (no wrap).
+- Titles are centered over the shrunk total width like C.
+
+### Line styles (W61)
+
+The three C `printTextFormat` styles are ported as data tables:
+
+- `ascii`: `-`/`+`/`|` borders, `+` newline marks, `.` wrap marks.
+- `old-ascii`: same rules, `:` continuation divider, `;` wrap divider, blank
+  divider for exhausted columns, `+` header newline left mark, and no cell
+  newline/wrap marks except in expanded mode where the old-ascii spacer rules
+  apply.
+- `unicode`: light/double box-drawing characters selected by
+  `unicode_border_linestyle`/`unicode_column_linestyle`/
+  `unicode_header_linestyle`, `↵` (U+21B5) newline marks and `…` (U+2026)
+  wrap marks. Both aligned and expanded rendering (including top/middle/bottom
+  joins for multiple records) use the configured style.
+
 ## Supported CLI options (W59)
 
 All of these are parsed in argv order like startup.c, so later options can
@@ -93,35 +129,44 @@ unaligned output).
 | `-0, --record-separator-zero` | Sets zero-byte record separator; later `-R` restores an explicit separator. |
 | `--csv` | Sets `format csv`. |
 | `-w, --no-password` | Accepted as a no-op: C sets `getPassword = TRI_NO`; this port never prompts for a password, so behavior is equivalent. |
+| `-T, --table-attr=TEXT` | Implemented in argv order (`popt.tableattr = TEXT`), stored/reported by `\pset tableattr`; text output is unchanged (HTML output is unsupported). |
+| `-H, --html` | Parsed as the HTML format request (like C, it can be overridden by a later `-P format=...`, `-A`, or `--csv`); if still active after argv parsing it exits 1 with `psql: error: HTML output format (-H/--html) is not supported by this psql port`. |
+| `-W, --password` | Parsed and evaluated after all options so a later `-w` overrides it like C; if still active it exits 1 with `psql: error: -W/--password prompting is not supported by this psql port (set PGPASSWORD instead)`. |
 
-`--help`/`-?` text now lists these output-format and connection options and
-the supported `\pset` formats (`aligned|csv|unaligned`).
+`--help`/`-?` text now lists these output-format and connection options
+(including `-T`, `-H` and `-W`) and the supported `\pset` formats
+(`aligned|csv|unaligned|wrapped`), line styles, and `xheader_width` values.
 
 ## Explicitly unsupported (clear errors, no silent wrong output)
 
-- `format` values other than `aligned`/`unaligned`/`csv`: `asciidoc`, `html`,
-  `latex`, `latex-longtable`, `troff-ms`, `wrapped` return
-  `\pset: format "<name>" is not supported by this psql port (supported formats: aligned, csv, unaligned)`.
+- `format` values other than `aligned`/`unaligned`/`csv`/`wrapped`:
+  `asciidoc`, `html`, `latex`, `latex-longtable`, `troff-ms` return
+  `\pset: format "<name>" is not supported by this psql port (supported formats: aligned, csv, unaligned, wrapped)`.
   Unknown values return C's allowed-formats error.
-- `linestyle old-ascii|unicode` returns
-  `\pset: line style "<value>" is not supported by this psql port (supported: ascii)`.
-- `xheader_width` values other than `full` (`column`, `page`, numeric exact
-  width) return a clear unsupported error.
+- `-H/--html` with no later format override returns the clear HTML-unsupported
+  error listed above (exit 1 before connecting); `-P format=html` rejects at
+  option-parse time with the same `not supported` message.
+- `-W/--password` without a later `-w` returns the clear prompting-unsupported
+  error above (exit 1 before connecting).
+- Pager options are parsed/stored only; this port has no pager (`pager`/`pager_min_lines` have no rendering effect).
 - Unknown options return `\pset: unknown option: <param>`; invalid
-  booleans/numbers/csv separators return the corresponding C-shaped error.
+  booleans/numbers/csv separators/xheader widths/line styles return the
+  corresponding C-shaped error.
 
 ## Tests
 
-Commands run in the worktree `/Users/nx3/ws_outrepo/pgrust-wt/w59-psql-compat2`:
+Commands run in the worktree `/Users/nx3/ws_outrepo/pgrust-wt/w61-psql-formats`:
 
 ```bash
 cargo test --locked --offline -p psql
 cargo build --locked --offline -p psql
 cargo xtask check test-registry
+cargo fmt -p psql -- --check
 ```
 
-Result: `68 passed` unit tests + `25 passed` integration tests, 0 failed;
-`cargo build --locked --offline -p psql` succeeds; test-registry guard passes.
+Result: `73 passed` unit tests + `35 passed` integration tests, 0 failed;
+`cargo build --locked --offline -p psql` succeeds; test-registry guard passes;
+`cargo fmt -p psql -- --check` passes.
 
 W36 added:
 
@@ -153,6 +198,25 @@ W59 added:
 - `tests/argv.rs` tests for exact C-shaped `-P/--pset` CLI error diagnostics
   and exit code 1 (before connecting), plus acceptance of all new flags up to
   the connect-failure path.
+
+W61 added:
+
+- `print.rs` unit tests: old-ascii/unicode/double-border aligned rendering,
+  wrapped horizontal with `.`/`;`/`…` markers and multiline headers, wrapped
+  expanded vertical with old-ascii/unicode, and `xheader_width
+  column`/`page`/exact-width against outputs captured from official PG18 psql
+  (UTF-8 wide chars, NULLs, right alignment, multiline headers).
+- `commands.rs` unit tests for `format wrapped`, `linestyle old-ascii`/
+  `unicode` (prefixes), `xheader_width column/page/N`, their `\pset` value
+  strings, and validation errors for invalid line style / xheader width.
+- `tests/pset.rs` fake-wire integration tests for wrapped horizontal,
+  old-ascii aligned, unicode double borders, expanded wrapped old-ascii,
+  unicode expanded `xheader_width column`, `\pset` listing/info of the new
+  options, invalid-value errors, CLI `-P` wrapped/old-ascii, and `-T`/
+  `--table-attr`/`-P tableattr` acceptance/no-effect on text output.
+- `tests/argv.rs` and `args.rs` tests for `-T/--table-attr`, `-H/--html`, and
+  `-W/--password` parsing, exact unsupported errors, and later-option
+  overrides (`-H -P format=aligned`, `-H --csv`, `-H -A`, `-W -w`).
 
 ## Live validation
 
@@ -203,25 +267,50 @@ Also compared CLI parsing failures locally with no server for `-P bogus`,
 `-P csv_fieldsep=xy`, and `-P format=a`: **stdout, stderr, and exit code 1
 byte-identical** to official psql 18.7.
 
+### 4. W61 side-by-side output vs official psql 18.7 on a fake PG wire server
+
+Using the installed official Homebrew `psql` 18.7 (`/Users/nx3/hb/bin/psql`)
+and the W61 built pgrust `psql` against the same disposable Python PG v3 fake
+wire server (authentication OK, ParameterStatus, simple-query `T`/`D`/`C`/`Z`,
+datasets covering numeric/NULL/basic rows, UTF-8 `β`/`gä`/`日本語` wide chars,
+multiline headers and cells, 10-row wrapping workload, single-column, empty
+result, and a compact mixed dataset), ran 1,086 scripts (`-X -q`,
+`PSQL_INTERACTIVE=0`, `PGCLIENTENCODING=UTF8`, `LC_ALL=C`):
+
+- **1,081 / 1,086 cases byte-identical on stdout, stderr, and exit code.**
+- Matrix covered `format aligned|wrapped`, `linestyle ascii|old-ascii|unicode`
+  (all 8 unicode border/column/header single/double combinations), border
+  0/1/2, `columns` 0/10/20/40 etc., `expanded off|on|auto`, tuples-only,
+  titles, NULL display, `xheader_width full|column|page|5|20|-3`, non-quiet
+  `\pset` info/listing messages, and CLI `-P`/`-T`/`--table-attr`/`--csv`
+  orderings.
+- The 5 remaining differences are deliberate unsupported-feature policy
+  cases, not rendering differences: `-P format=html`/`-H`/`--html` (official
+  emits HTML; this port exits 1 with an HTML-unsupported error) and
+  `-W`/`--password` (official prompts and connects; this port exits 1 with a
+  prompting-unsupported error). Override cases `-H -P format=aligned`,
+  `-H --csv`, `-H -A`, and `-W -w` were byte-identical.
+
 ## Remaining psql compatibility gaps
 
-- Output formats `asciidoc`, `html`, `latex`, `latex-longtable`, `troff-ms`,
-  `wrapped` and line styles `old-ascii`, `unicode` are not rendered.
-  `psql.sql` regression still needs these (plus `\g (format=...)` options,
-  extended-query meta commands, etc.).
-- CLI flags `-H/--html`, `-T/--table-attr`, and `-W/--password` remain
-  unwired (`-H` depends on HTML output; the port never prompts so `-W` would
-  need a clear policy). `-T` is trivial once `PrintOptions.tableattr` is
-  wired in main.
-- `xheader_width` other than `full` is not implemented; no pager is
-  implemented (pager options are stored only).
+- Output formats `asciidoc`, `html`, `latex`, `latex-longtable`, `troff-ms`
+  are not rendered (`format wrapped` and all line styles are now implemented).
+  `psql.sql` still needs HTML for `\pset format html`/`-H` and the remaining
+  formats, plus `\g (format=...)` options, extended-query meta commands, etc.
+- `-H/--html` and `-W/--password` are parsed with clear unsupported errors
+  (HTML rendering and interactive password prompting are not implemented);
+  `-T/--table-attr` is wired/stored but only affects HTML output. No pager is
+  implemented (pager options are stored only); terminal `$COLUMNS`/ioctl width
+  detection is not implemented (only `\pset columns` drives widths).
 - Other meta-commands remain unimplemented or deliberately unsupported:
   `\f`, `\C`, `\T`, `\H`, `\g`/`\gx` options, `\gset`, `\gexec`, `\gdesc`,
   `\copy`, `\watch`, `\if`/`\elif`/`\else`/`\endif`, `\bind` family, `\o`,
   `\qecho`, `\warn`, `\cd`, `\getenv`, `\setenv`, `\prompt`, `\!`, `\h`.
 - Non-interactive error prefix/locus formatting and psqlrc handling are not
   fully aligned with C psql; existing behavior was preserved.
-- Recommended next task: implement the `wrapped` format and `old-ascii`/
-  `unicode` line styles (and multi-line header/wrap markers) to move the
-  upstream `psql.sql` regression test forward; also wire `-T/--table-attr`
-  and add HTML/`-H` if HTML output is taken on.
+- Recommended next task: implement HTML output (`print_html_text`/
+  `print_html_vertical`, `html_escaped_print`, tableattr) and wire `-H`/`-T`
+  end-to-end; it is now the main blocker for the `psql.sql` output-format
+  section and `psql.sql` `tableattr` tests. Remaining meta-commands (`\g`
+  options, `\gset`, `\gexec`, `\copy`, `\watch`, `\if` family, etc.) are
+  the other large psql regression gap.

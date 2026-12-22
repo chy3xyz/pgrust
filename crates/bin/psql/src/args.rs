@@ -280,7 +280,14 @@ mod tests {
                 "--field-separator-zero",
                 "--record-separator-zero",
                 "-w",
-                "--no-password"
+                "--no-password",
+                "-T",
+                "class=x",
+                "--table-attr=lr",
+                "-H",
+                "--html",
+                "-W",
+                "--password"
             ]),
             Ok(vec![
                 o("-F", Some(",")),
@@ -292,7 +299,13 @@ mod tests {
                 o("--field-separator-zero", None),
                 o("--record-separator-zero", None),
                 o("-w", None),
-                o("--no-password", None)
+                o("--no-password", None),
+                o("-T", Some("class=x")),
+                o("--table-attr", Some("lr")),
+                o("-H", None),
+                o("--html", None),
+                o("-W", None),
+                o("--password", None)
             ])
         );
     }

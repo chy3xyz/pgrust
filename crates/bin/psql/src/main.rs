@@ -476,6 +476,7 @@ fn main() {
     let mut echo_all = false;
     let mut set_vars: Vec<(String, String)> = Vec::new();
     let mut popt = PrintOptions::default();
+    let mut password_prompt = false;
     let mut fd_transport: Option<(i32, i32)> = None;
     let mut positional: Vec<String> = Vec::new();
 
@@ -510,6 +511,12 @@ fn main() {
             "-A" | "--no-align" => popt.format = print::FORMAT_UNALIGNED,
             "-x" | "--expanded" => popt.expanded = 1,
             "--csv" => popt.format = print::FORMAT_CSV,
+            "-H" | "--html" => {
+                // HTML output is not implemented; record the requested format
+                // so later format options can still override it like C psql.
+                popt.format = print::FORMAT_HTML;
+            }
+            "-T" | "--table-attr" => popt.tableattr = Some(need()),
             "-F" | "--field-separator" => {
                 popt.fieldsep = need();
                 popt.fieldsep_zero = false;
@@ -534,6 +541,12 @@ fn main() {
             }
             "-w" | "--no-password" => {
                 // C sets getPassword = TRI_NO; this port never prompts.
+                password_prompt = false;
+            }
+            "-W" | "--password" => {
+                // C sets getPassword = TRI_YES and prompts before connecting;
+                // evaluated after all options so a later -w can override it.
+                password_prompt = true;
             }
             "-v" | "--set" | "--variable" => {
                 let kv = need();
@@ -568,6 +581,7 @@ Output format options:\n\
   -R, --record-separator=STRING\n\
                            record separator for unaligned output (default: newline)\n\
   -t, --tuples-only        print rows only\n\
+  -T, --table-attr=TEXT    set HTML table tag attributes (HTML output unsupported)\n\
   -x, --expanded           turn on expanded table output\n\
   -z, --field-separator-zero\n\
                            set field separator for unaligned output to zero byte\n\
@@ -577,12 +591,13 @@ Connection options:\n\
   -h, --host=HOSTNAME      database server host or socket directory\n\
   -p, --port=PORT          database server port\n\
   -U, --username=USERNAME  database user name\n\
-  -w, --no-password        never prompt for password\n\n\
+  -w, --no-password        never prompt for password\n\
+  -W, --password           force password prompt (unsupported; use PGPASSWORD)\n\n\
 \\pset supported options: border (0-2), columns, csv_fieldsep, expanded\n\
-(on|off|auto), fieldsep, fieldsep_zero, footer, format (aligned|csv|unaligned),\n\
-linestyle (ascii), null, numericlocale, pager, pager_min_lines, recordsep,\n\
-recordsep_zero, tableattr, title, tuples_only, unicode_*_linestyle,\n\
-xheader_width (full). Other formats/line styles report a clear error."
+(on|off|auto), fieldsep, fieldsep_zero, footer, format (aligned|csv|unaligned|wrapped),\n\
+linestyle (ascii|old-ascii|unicode), null, numericlocale, pager, pager_min_lines,\n\
+recordsep, recordsep_zero, tableattr, title, tuples_only, unicode_*_linestyle,\n\
+xheader_width (full|column|page|N). Other formats report a clear error."
                 );
                 return;
             }
@@ -601,6 +616,17 @@ xheader_width (full). Other formats/line styles report a clear error."
         user = p.clone();
     }
     let dbname = dbname.unwrap_or_else(|| user.clone());
+
+    if popt.format == print::FORMAT_HTML {
+        eprintln!("psql: error: HTML output format (-H/--html) is not supported by this psql port");
+        std::process::exit(1);
+    }
+    if password_prompt {
+        eprintln!(
+            "psql: error: -W/--password prompting is not supported by this psql port (set PGPASSWORD instead)"
+        );
+        std::process::exit(1);
+    }
 
     // wasm32-wasip1 has no sockets: default to the raw-fd transport on
     // fd 4 (read from server) / fd 5 (write to server); the host
