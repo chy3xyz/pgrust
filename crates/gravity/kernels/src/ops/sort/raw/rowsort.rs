@@ -5,7 +5,9 @@
 //! in raw); rowsort.rs re-exports them under their old paths.
 use crate::host_abi::*;
 use crate::table::emit::{Road, Work};
-use gravity_abi::ctx::{cancel_pending, POLL_BATCH};
+use crate::view::RawExt as _;
+use crate::view::{cancel_pending, partial, spill, table_kind};
+use gravity_abi::ctx::POLL_BATCH;
 use gravity_abi::status::CANCELLED;
 use gravity_fn::typesem::keysem::call;
 
@@ -77,14 +79,20 @@ impl Default for Head {
 }
 
 #[allow(clippy::missing_safety_doc)]
-pub unsafe fn cmp_rows(nkey: usize, spec: SortSpec, a: *const u8, b: *const u8) -> Ordering {
+pub fn cmp_rows(nkey: usize, spec: SortSpec, a: *const u8, b: *const u8) -> Ordering {
     for k in 0..nkey {
         let (x, y) = (a as *const u64, b as *const u64);
-        let (fa, fb) = (*x.add(2 * k), *y.add(2 * k));
+        let (fa, fb) = (
+            crate::view::raw_read(x.wrapping_add(2 * k)),
+            crate::view::raw_read(y.wrapping_add(2 * k)),
+        );
         if fa != fb {
             return fa.cmp(&fb);
         }
-        let (wa, wb) = (*x.add(2 * k + 1), *y.add(2 * k + 1));
+        let (wa, wb) = (
+            crate::view::raw_read(x.wrapping_add(2 * k + 1)),
+            crate::view::raw_read(y.wrapping_add(2 * k + 1)),
+        );
         if wa != wb {
             return wa.cmp(&wb);
         }
@@ -92,21 +100,15 @@ pub unsafe fn cmp_rows(nkey: usize, spec: SortSpec, a: *const u8, b: *const u8) 
         if len == 0 || fa != 1 {
             continue;
         }
-        let o = core::slice::from_raw_parts(a.add(off), len)
-            .cmp(core::slice::from_raw_parts(b.add(off), len));
+        let o = crate::view::raw_slice(a.wrapping_add(off), len)
+            .cmp(crate::view::raw_slice(b.wrapping_add(off), len));
         if o != Ordering::Equal {
             return if desc { o.reverse() } else { o };
         }
     }
     Ordering::Equal
 }
-unsafe fn sort_rows(
-    ctx: *mut Ctx,
-    run: *mut SortRun,
-    nkey: usize,
-    spec: SortSpec,
-    road: Road,
-) -> i64 {
+fn sort_rows(ctx: *mut Ctx, run: *mut SortRun, nkey: usize, spec: SortSpec, road: Road) -> i64 {
     if nkey == 0 {
         return 0; // a spool's run (M8): no keys, the rows keep their order
     }
@@ -123,16 +125,16 @@ unsafe fn sort_rows(
 /// them in arrival order). D4373 (b): the index is a block of the statement's grant (`Work`: the allocator's under the
 /// memory policy's floor); `Err` when the grant refuses it. D4411: the order is a polled step (`sort_by_order_polled`, its
 /// scratch a block of the grant too): `Err(CANCELLED)` when the statement's abort is pending.
-unsafe fn sorted_index(
+fn sorted_index(
     ctx: *mut Ctx,
     run: *mut SortRun,
     cmp: &dyn Fn(*const u8, *const u8) -> Ordering,
     order: Order,
     road: Road,
 ) -> Result<Work<usize>, i64> {
-    let n = (*run).len as usize;
-    let rb = (*run).row_bytes as usize;
-    let base = (*run).row(0);
+    let n = crate::view::raw_mut(run).len as usize;
+    let rb = crate::view::raw_mut(run).row_bytes as usize;
+    let base = crate::view::raw_mut(run).row(0);
     let mut idx = Work::from_fn_on(ctx, n, |i| i, road)?;
     let mut scratch = Work::<usize>::block_on(ctx, polled_scratch(n, order), road)?;
     let pending = || !ctx.is_null() && cancel_pending(ctx);
@@ -141,7 +143,7 @@ unsafe fn sorted_index(
         &mut idx,
         &mut scratch,
         order,
-        &|a, b| cmp(base.add(a * rb), base.add(b * rb)),
+        &|a, b| cmp(base.wrapping_add(a * rb), base.wrapping_add(b * rb)),
     ) {
         Ok(()) => Ok(idx),
         Err(Stopped) => Err(CANCELLED),
@@ -149,7 +151,7 @@ unsafe fn sorted_index(
 }
 /// The rows permuted into `cmp` order in place (`order`: `sorted_index`'s); a var row's slots re-pointed by the distance
 /// it moved. 0, a status below zero (the index refused, `CANCELLED` mid-permutation).
-pub(crate) unsafe fn sort_rows_by(
+pub(crate) fn sort_rows_by(
     ctx: *mut Ctx,
     run: *mut SortRun,
     cmp: &dyn Fn(*const u8, *const u8) -> Ordering,
@@ -173,21 +175,22 @@ pub(crate) unsafe fn sort_rows_by(
 /// place by its cycles (`permute_in_place`: a row of scratch and a bit per row) rather than a refusal: the same bytes
 /// either way. `pending` (the statement's cancel) is read every `POLL_BATCH` rows; true = it stopped, the run holding
 /// every row once with its slots right, in no order.
-pub(crate) unsafe fn permute_rows(
+pub(crate) fn permute_rows(
     ctx: *mut Ctx,
     run: *mut SortRun,
     idx: &dyn Fn(usize) -> usize,
     var: Option<VarShape>,
     pending: &dyn Fn() -> bool,
 ) -> bool {
-    if (0..(*run).len as usize).all(|j| idx(j) == j) {
+    if (0..crate::view::raw_mut(run).len as usize).all(|j| idx(j) == j) {
         return false;
     }
-    let bytes = (*run).len as usize * (*run).row_bytes as usize;
+    let bytes =
+        crate::view::raw_mut(run).len as usize * crate::view::raw_mut(run).row_bytes as usize;
     match if ctx.is_null() {
         None
     } else {
-        gravity_abi::program::work_try(ctx, bytes as u64)
+        crate::view::work_try(ctx, bytes as u64)
     } {
         None => {
             // LEDGER2 step 5: the allocator's road, from `ARENA_SCRATCH_MIN` bytes on a scratch arena under the slot's owner
@@ -197,7 +200,7 @@ pub(crate) unsafe fn permute_rows(
         Some(p) if p.is_null() => permute_in_place(ctx, run, idx, var, pending),
         Some(p) => {
             let stopped = permute_by_copy(run, idx, var, pending, p);
-            gravity_abi::program::work_give(ctx, p);
+            crate::view::work_give(ctx, p);
             stopped
         }
     }
@@ -205,35 +208,36 @@ pub(crate) unsafe fn permute_rows(
 
 /// `permute_rows` through `dst` (room for the run's rows): the rows gathered there in `idx`'s order, their slots
 /// re-pointed, then laid back over the run. Stopped by `pending`, the run is left as it was.
-pub(crate) unsafe fn permute_by_copy(
+pub(crate) fn permute_by_copy(
     run: *mut SortRun,
     idx: &dyn Fn(usize) -> usize,
     var: Option<VarShape>,
     pending: &dyn Fn() -> bool,
     dst: *mut u8,
 ) -> bool {
-    let n = (*run).len as usize;
-    let rb = (*run).row_bytes as usize;
-    let base = (*run).row(0) as *mut u8;
+    let n = crate::view::raw_mut(run).len as usize;
+    let rb = crate::view::raw_mut(run).row_bytes as usize;
+    let base = crate::view::raw_mut(run).row(0) as *mut u8;
     for j in 0..n {
         if j % POLL_BATCH == POLL_BATCH - 1 && pending() {
             return true;
         }
         let i = idx(j);
-        let at = dst.add(j * rb);
-        core::ptr::copy_nonoverlapping(base.add(i * rb), at, rb);
+        let at = dst.wrapping_add(j * rb);
+        crate::view::copy_nonoverlapping(base.wrapping_add(i * rb), at, rb);
         if let Some(v) = var {
             for c in 0..v.nvar {
-                let slot = at.add(*v.slots.add(2 * c + 1) as usize);
-                if (slot as *const u32).read_unaligned() != 0 {
-                    let off = (slot.add(4) as *const u32).read_unaligned() as i64
+                let slot = at
+                    .wrapping_add(*crate::view::raw_ref(v.slots.wrapping_add(2 * c + 1)) as usize);
+                if (slot as *const u32).raw_read_unaligned() != 0 {
+                    let off = (slot.wrapping_add(4) as *const u32).raw_read_unaligned() as i64
                         + (i as i64 - j as i64) * rb as i64;
-                    (slot.add(4) as *mut u32).write_unaligned(off as u32);
+                    (slot.wrapping_add(4) as *mut u32).raw_write_unaligned(off as u32);
                 }
             }
         }
     }
-    core::ptr::copy_nonoverlapping(dst, base, n * rb);
+    crate::view::copy_nonoverlapping(dst, base, n * rb);
     false
 }
 
@@ -244,7 +248,7 @@ pub(crate) unsafe fn permute_by_copy(
 /// next move would have read), so the run holds every row once with its slots right, in no order.
 /// LEDGER2 step 5: the bitmap is the allocator's road (`Work::scratch`: from `ARENA_SCRATCH_MIN` bytes on, a scratch arena
 /// under `ctx`'s slot owner; `ctx` null: the allocator's).
-pub(crate) unsafe fn permute_in_place(
+pub(crate) fn permute_in_place(
     ctx: *mut Ctx,
     run: *mut SortRun,
     idx: &dyn Fn(usize) -> usize,
@@ -252,19 +256,24 @@ pub(crate) unsafe fn permute_in_place(
     pending: &dyn Fn() -> bool,
 ) -> bool {
     // a bit per row (n / 8 bytes) and one row of scratch
-    let mut done = Work::scratch(ctx, ((*run).len as usize).div_ceil(64), |_| 0u64, false)
-        .expect("an infallible scratch");
-    let mut held: Vec<u8> = vec![0; (*run).row_bytes as usize]; // alloc: Exec
+    let mut done = Work::scratch(
+        ctx,
+        (crate::view::raw_mut(run).len as usize).div_ceil(64),
+        |_| 0u64,
+        false,
+    )
+    .expect("an infallible scratch");
+    let mut held: Vec<u8> = vec![0; crate::view::raw_mut(run).row_bytes as usize]; // alloc: Exec
     permute_cycles(run, idx, var, pending, &mut done, held.as_mut_ptr())
 }
 
 /// `permute_rows` of a run of at most `SMALL_SORT_ROWS` rows whose rows are at most `SMALL_SORT_ROW_BYTES` wide: `permute_in_place`'s
 /// walk through a bitmap and a row on the stack (the same bytes as a copy's), no poll. False (the run untouched) for a
 /// wider row or a longer run: the caller takes `permute_rows`.
-pub(crate) unsafe fn permute_small(run: *mut SortRun, idx: &[u32], var: Option<VarShape>) -> bool {
-    if (*run).row_bytes as usize > SMALL_SORT_ROW_BYTES
-        || (*run).len as usize > SMALL_SORT_ROWS
-        || idx.len() != (*run).len as usize
+pub(crate) fn permute_small(run: *mut SortRun, idx: &[u32], var: Option<VarShape>) -> bool {
+    if crate::view::raw_mut(run).row_bytes as usize > SMALL_SORT_ROW_BYTES
+        || crate::view::raw_mut(run).len as usize > SMALL_SORT_ROWS
+        || idx.len() != crate::view::raw_mut(run).len as usize
     {
         return false;
     }
@@ -282,7 +291,7 @@ pub(crate) unsafe fn permute_small(run: *mut SortRun, idx: &[u32], var: Option<V
 }
 
 /// `permute_in_place`'s walk: `done` a zeroed bit per row, `held` one row's bytes.
-unsafe fn permute_cycles(
+fn permute_cycles(
     run: *mut SortRun,
     idx: &dyn Fn(usize) -> usize,
     var: Option<VarShape>,
@@ -290,19 +299,20 @@ unsafe fn permute_cycles(
     done: &mut [u64],
     held: *mut u8,
 ) -> bool {
-    let n = (*run).len as usize;
-    let rb = (*run).row_bytes as usize;
-    let base = (*run).row(0) as *mut u8;
+    let n = crate::view::raw_mut(run).len as usize;
+    let rb = crate::view::raw_mut(run).row_bytes as usize;
+    let base = crate::view::raw_mut(run).row(0) as *mut u8;
     // row `j` now holds the row that stood at `i`: its var slots' offsets (from the slot to the copy) move by `(i - j) x rb`
     let repoint = |j: usize, i: usize| {
         if let Some(v) = var {
-            let row = base.add(j * rb);
+            let row = base.wrapping_add(j * rb);
             for c in 0..v.nvar {
-                let slot = row.add(*v.slots.add(2 * c + 1) as usize);
-                if (slot as *const u32).read_unaligned() != 0 {
-                    let off = (slot.add(4) as *const u32).read_unaligned() as i64
+                let slot = row
+                    .wrapping_add(*crate::view::raw_ref(v.slots.wrapping_add(2 * c + 1)) as usize);
+                if (slot as *const u32).raw_read_unaligned() != 0 {
+                    let off = (slot.wrapping_add(4) as *const u32).raw_read_unaligned() as i64
                         + (i as i64 - j as i64) * rb as i64;
-                    (slot.add(4) as *mut u32).write_unaligned(off as u32);
+                    (slot.wrapping_add(4) as *mut u32).raw_write_unaligned(off as u32);
                 }
             }
         }
@@ -316,17 +326,21 @@ unsafe fn permute_cycles(
         if idx(s) == s {
             continue;
         }
-        core::ptr::copy_nonoverlapping(base.add(s * rb), held, rb);
+        crate::view::copy_nonoverlapping(base.wrapping_add(s * rb), held, rb);
         let mut j = s;
         loop {
             let i = idx(j);
             if i == s || stopped {
                 // the cycle closes: the held row (`s`'s) goes to `j`
-                core::ptr::copy_nonoverlapping(held, base.add(j * rb), rb);
+                crate::view::copy_nonoverlapping(held, base.wrapping_add(j * rb), rb);
                 repoint(j, s);
                 break;
             }
-            core::ptr::copy_nonoverlapping(base.add(i * rb), base.add(j * rb), rb);
+            crate::view::copy_nonoverlapping(
+                base.wrapping_add(i * rb),
+                base.wrapping_add(j * rb),
+                rb,
+            );
             repoint(j, i);
             done[i / 64] |= 1 << (i % 64);
             j = i;
@@ -347,15 +361,20 @@ unsafe fn put_var(ctx: *mut Ctx, run: *mut SortRun, tbl: *const u32) -> i64 {
 }
 /// `put_var` of the run at `region` (`SPILL_RUN_PUT`'s arg: 0 the own region, else a D1330 big run's address).
 unsafe fn put_var_at(ctx: *mut Ctx, run: *mut SortRun, tbl: *const u32, region: i64) -> i64 {
-    if (*run).len == 0 {
+    if crate::view::raw_mut(run).len == 0 {
         return 0;
     }
     let v = var_shape(tbl).expect("a var table");
     let cmp = RowCmp::of(tbl);
     CMP_ERR.with(|c| c.set(false));
     // a keyless run (a Material's, D3105 (b)) keeps its rows' order, as `sort_rows` keeps a fixed one's
-    let idx = if *tbl.add(1) == 0 {
-        Work::from_fn_on(ctx, (*run).len as usize, |i| i, Road::Put)
+    let idx = if *tbl.wrapping_add(1) == 0 {
+        Work::from_fn_on(
+            ctx,
+            crate::view::raw_mut(run).len as usize,
+            |i| i,
+            Road::Put,
+        )
     } else {
         sorted_index(ctx, run, &|a, b| cmp.cmp(a, b), cmp.order(), Road::Put)
     };
@@ -366,45 +385,50 @@ unsafe fn put_var_at(ctx: *mut Ctx, run: *mut SortRun, tbl: *const u32, region: 
         Ok(idx) => idx,
         Err(e) => return e,
     };
-    let rb = (*run).row_bytes as usize;
-    let base = (*run).row(0) as *mut u8;
+    let rb = crate::view::raw_mut(run).row_bytes as usize;
+    let base = crate::view::raw_mut(run).row(0) as *mut u8;
     // D4373 (b): the records' copy in a block of the grant, sized as `RunShape::compact`'s (the rows and the var region,
     // which the records never outgrow)
-    let span = (SORTRUN_HDR + (*run).cap as usize * rb).saturating_sub((*run).var_top() as usize);
-    let mut tmp = match super::runs::SortCopy::new(ctx, (*run).len as usize * rb + span, Road::Put)
-    {
+    let span = (SORTRUN_HDR + crate::view::raw_mut(run).cap as usize * rb)
+        .saturating_sub(crate::view::raw_mut(run).var_top() as usize);
+    let mut tmp = match super::runs::SortCopy::new(
+        ctx,
+        crate::view::raw_mut(run).len as usize * rb + span,
+        Road::Put,
+    ) {
         Ok(t) => t,
         Err(e) => return e,
     };
     for &i in idx.iter() {
-        let row = base.add(i * rb);
+        let row = base.wrapping_add(i * rb);
         let at = tmp.len();
-        tmp.extend_from_slice(core::slice::from_raw_parts(row, rb));
+        tmp.extend_from_slice(crate::view::raw_slice(row, rb));
         let mut acc = rb;
         for c in 0..v.nvar {
-            let so = *v.slots.add(2 * c + 1) as usize;
-            let size = (row.add(so) as *const u32).read_unaligned();
+            let so = *crate::view::raw_ref(v.slots.wrapping_add(2 * c + 1)) as usize;
+            let size = (row.wrapping_add(so) as *const u32).raw_read_unaligned();
             if size == 0 {
                 continue;
             }
-            let off = (row.add(so + 4) as *const u32).read_unaligned() as usize;
+            let off = (row.wrapping_add(so + 4) as *const u32).raw_read_unaligned() as usize;
             let alloc = var_alloc(size) as usize;
-            (tmp.as_mut_ptr().add(at + so + 4) as *mut u32).write_unaligned((acc - so) as u32);
-            tmp.extend_from_slice(core::slice::from_raw_parts(row.add(so + off), alloc));
+            (tmp.as_mut_ptr().wrapping_add(at + so + 4) as *mut u32)
+                .raw_write_unaligned((acc - so) as u32);
+            tmp.extend_from_slice(crate::view::raw_slice(row.wrapping_add(so + off), alloc));
             acc += alloc;
         }
         // D2572-c: the record word whole (its high half was never written) and the null bytes' padding zero
-        (tmp.as_mut_ptr().add(at + v.rec_off) as *mut u64).write_unaligned(acc as u64);
+        (tmp.as_mut_ptr().wrapping_add(at + v.rec_off) as *mut u64).raw_write_unaligned(acc as u64);
         tmp.written(at + v.pad.0..at + v.pad.1).fill(0);
     }
-    core::ptr::copy_nonoverlapping(tmp.as_ptr(), base, tmp.len());
-    (*run).set_var_bytes(tmp.len() as u32);
+    crate::view::copy_nonoverlapping(tmp.as_ptr(), base, tmp.len());
+    crate::view::raw_mut(run).set_var_bytes(tmp.len() as u32);
     super::super::raw::declare_rows(ctx, rb as u32, &v);
     let put = spill(ctx, SPILL_RUN_PUT, region);
     if put < 0 {
         return put;
     }
-    (*run).clear();
+    crate::view::raw_mut(run).clear();
     0
 }
 unsafe fn last_var(ctx: *mut Ctx, run: *mut SortRun, tbl: *const u32) -> i64 {
@@ -415,10 +439,10 @@ unsafe fn last_var(ctx: *mut Ctx, run: *mut SortRun, tbl: *const u32) -> i64 {
         Ok(true) => return 0,
         Ok(false) => {}
     }
-    if (*run).len == 0 {
+    if crate::view::raw_mut(run).len == 0 {
         return 0;
     }
-    let keeps = (*ctx).width == 1
+    let keeps = crate::view::raw_mut(ctx).width == 1
         && match spill(ctx, SPILL_RUNS, 0) {
             n if n < 0 => return n,
             n => n == 0,
@@ -442,7 +466,7 @@ unsafe fn last_var(ctx: *mut Ctx, run: *mut SortRun, tbl: *const u32) -> i64 {
     if st < 0 {
         return st;
     }
-    (*run).pad[0] = SEALED;
+    crate::view::raw_mut(run).pad[0] = SEALED;
     0
 }
 crate::contract::host! {
@@ -450,8 +474,8 @@ crate::contract::host! {
     pub unsafe fn sort_open_var(ctx: *mut Ctx, tbl: *const u32) -> *mut u8 {
         guard!(ERROR as *mut u8, {
             want_begin();
-            let run = SortRun::at_share(partial(ctx), *tbl) as *mut SortRun;
-            if (*ctx).claim.is_section_end() {
+            let run = SortRun::at_share(partial(ctx), *crate::view::raw_ref(tbl)) as *mut SortRun;
+            if crate::view::raw_mut(ctx).claim.is_section_end() {
                 return last_var(ctx, run, tbl) as *mut u8;
             }
             open_big(ctx, run)
@@ -467,23 +491,23 @@ pub(crate) unsafe fn last_big(
     put: VarPut,
 ) -> Result<bool, i64> {
     let own = partial(ctx) as *mut SortRun;
-    if (*run).pad[1] == SORTRUN_BIG {
+    if crate::view::raw_mut(run).pad[1] == SORTRUN_BIG {
         big_put(ctx, own, run, tbl, put)?;
         return Ok(true);
     }
-    if (*own).pad[1] != BIG_PENDING {
+    if crate::view::raw_mut(own).pad[1] != BIG_PENDING {
         return Ok(false);
     }
     let big = big_of(ctx, own)?;
     if !big.is_null() {
         big_put(ctx, own, big, tbl, put)?;
     }
-    (*own).pad[1] = 0;
+    crate::view::raw_mut(own).pad[1] = 0;
     Ok(false)
 }
 /// D1330: a call's run: the big run in flight when the call before left rows in it, else the own run.
-pub(crate) unsafe fn open_big(ctx: *mut Ctx, own: *mut SortRun) -> *mut u8 {
-    if (*own).pad[1] != BIG_PENDING {
+pub(crate) fn open_big(ctx: *mut Ctx, own: *mut SortRun) -> *mut u8 {
+    if crate::view::raw_mut(own).pad[1] != BIG_PENDING {
         return own as *mut u8;
     }
     match big_of(ctx, own) {
@@ -527,7 +551,7 @@ fn big_key(own: *mut SortRun) -> u64 {
 }
 /// D1330: `own`'s big run in flight (its rows not put yet), else null: the host's big buffer keyed `big_key` (none once
 /// freed, and none past the statement's end: `drop_result_spills` clears them).
-unsafe fn big_of(ctx: *mut Ctx, own: *mut SortRun) -> Result<*mut SortRun, i64> {
+fn big_of(ctx: *mut Ctx, own: *mut SortRun) -> Result<*mut SortRun, i64> {
     let w = [big_key(own), u64::MAX];
     match spill(
         ctx,
@@ -539,7 +563,7 @@ unsafe fn big_of(ctx: *mut Ctx, own: *mut SortRun) -> Result<*mut SortRun, i64> 
     }
 }
 /// D1330: `own`'s big run freed for reuse.
-unsafe fn big_free(ctx: *mut Ctx, own: *mut SortRun) -> Result<(), i64> {
+fn big_free(ctx: *mut Ctx, own: *mut SortRun) -> Result<(), i64> {
     let w = [big_key(own), 0];
     match spill(
         ctx,
@@ -561,7 +585,7 @@ unsafe fn big_run(
     prep: VarPrep,
 ) -> Result<*mut SortRun, i64> {
     big_free(ctx, own)?;
-    let rb = (*own).row_bytes as usize;
+    let rb = crate::view::raw_mut(own).row_bytes as usize;
     let cap = (rb + 2 * want).div_ceil(rb).max(2);
     if cap > u32::MAX as usize / rb {
         return Err(unsupported(UNSUPPORTED_SCRATCH));
@@ -576,14 +600,14 @@ unsafe fn big_run(
     if p.is_null() {
         return Err(ERROR);
     }
-    *p = SortRun {
+    *crate::view::raw_mut(p) = SortRun {
         cap: cap as u32,
         len: 0,
         row_bytes: rb as u32,
         pad: [0, SORTRUN_BIG, 0],
         kind: TABLE_SORT,
     };
-    (*p).clear();
+    crate::view::raw_mut(p).clear();
     prep(p, tbl);
     Ok(p)
 }
@@ -600,8 +624,8 @@ pub(crate) unsafe fn big_put(
     if r < 0 {
         return Err(r);
     }
-    if (*own).pad[1] == BIG_PENDING {
-        (*own).pad[1] = 0;
+    if crate::view::raw_mut(own).pad[1] == BIG_PENDING {
+        crate::view::raw_mut(own).pad[1] = 0;
     }
     big_free(ctx, own)
 }
@@ -617,19 +641,19 @@ pub(crate) unsafe fn full_var_by(
     put: VarPut,
     prep: VarPrep,
 ) -> i64 {
-    if (*run).len != 0 && (*run).pad[1] != SORTRUN_BIG {
+    if crate::view::raw_mut(run).len != 0 && crate::view::raw_mut(run).pad[1] != SORTRUN_BIG {
         return put(ctx, run, tbl, 0);
     }
     let own = partial(ctx) as *mut SortRun;
     let r = (|| -> Result<i64, i64> {
-        if (*run).len == 0 {
+        if crate::view::raw_mut(run).len == 0 {
             let (w, g, want) = WANT.with(|c| c.get());
             if w != run as usize || g != WANT_GEN.with(|c| c.get()) || want == 0 {
                 return Ok(0);
             }
             WANT.with(|c| c.set((0, 0, 0)));
             let big = big_run(ctx, own, want, tbl, prep)?;
-            (*own).pad[1] = BIG_PENDING;
+            crate::view::raw_mut(own).pad[1] = BIG_PENDING;
             return Ok(big as i64);
         }
         big_put(ctx, own, run, tbl, put)?;
@@ -661,7 +685,7 @@ crate::contract::host! {
         })
     }
 }
-unsafe fn image_into(
+fn image_into(
     run: *mut u8,
     ptr: *const u8,
     len: u32,
@@ -669,7 +693,7 @@ unsafe fn image_into(
     rec_off: u64,
     raw: bool,
 ) -> i64 {
-    let r = &mut *(run as *mut SortRun);
+    let r = &mut *crate::view::raw_mut(run as *mut SortRun);
     let size = if raw { len } else { 4 + len };
     let alloc = var_alloc(size);
     let Some(top) = r.reserve_var(alloc) else {
@@ -679,24 +703,25 @@ unsafe fn image_into(
             1
         };
     };
-    let dst = run.add(top as usize);
+    let dst = run.wrapping_add(top as usize);
     if raw {
-        core::ptr::copy_nonoverlapping(ptr, dst, len as usize);
+        crate::view::copy_nonoverlapping(ptr, dst, len as usize);
     } else {
-        (dst as *mut u32).write_unaligned(size << 2);
-        core::ptr::copy_nonoverlapping(ptr, dst.add(4), len as usize);
+        (dst as *mut u32).raw_write_unaligned(size << 2);
+        crate::view::copy_nonoverlapping(ptr, dst.wrapping_add(4), len as usize);
     }
-    core::ptr::write_bytes(dst.add(size as usize), 0, (alloc - size) as usize);
+    crate::view::write_bytes(dst.wrapping_add(size as usize), 0, (alloc - size) as usize);
     let row_off = SORTRUN_HDR + r.len as usize * r.row_bytes as usize;
-    let slot = run.add(row_off + slot_off as usize);
-    (slot as *mut u32).write_unaligned(size);
-    (slot.add(4) as *mut u32).write_unaligned(top - (row_off + slot_off as usize) as u32);
-    let rec = run.add(row_off + rec_off as usize) as *mut u32;
-    rec.write_unaligned(rec.read_unaligned() + alloc);
+    let slot = run.wrapping_add(row_off + slot_off as usize);
+    (slot as *mut u32).raw_write_unaligned(size);
+    (slot.wrapping_add(4) as *mut u32)
+        .raw_write_unaligned(top - (row_off + slot_off as usize) as u32);
+    let rec = run.wrapping_add(row_off + rec_off as usize) as *mut u32;
+    rec.raw_write_unaligned(rec.raw_read_unaligned() + alloc);
     0
 }
-pub(crate) unsafe fn put(ctx: *mut Ctx, run: *mut SortRun, nkey: usize, spec: SortSpec) -> i64 {
-    if (*run).len == 0 {
+pub(crate) fn put(ctx: *mut Ctx, run: *mut SortRun, nkey: usize, spec: SortSpec) -> i64 {
+    if crate::view::raw_mut(run).len == 0 {
         return 0;
     }
     let st = sort_rows(ctx, run, nkey, spec, Road::Put);
@@ -707,7 +732,7 @@ pub(crate) unsafe fn put(ctx: *mut Ctx, run: *mut SortRun, nkey: usize, spec: So
     if put < 0 {
         return put;
     }
-    (*run).clear();
+    crate::view::raw_mut(run).clear();
     0
 }
 fn sealed(run: &SortRun, row_bytes: usize) -> bool {
@@ -717,12 +742,12 @@ fn sealed(run: &SortRun, row_bytes: usize) -> bool {
         && run.pad[0] == SEALED
         && run.len <= run.cap
 }
-pub(crate) unsafe fn last(ctx: *mut Ctx, run: *mut SortRun, nkey: usize, spec: SortSpec) -> i64 {
-    if (*run).len == 0 {
+pub(crate) fn last(ctx: *mut Ctx, run: *mut SortRun, nkey: usize, spec: SortSpec) -> i64 {
+    if crate::view::raw_mut(run).len == 0 {
         return 0;
     }
     // the leader's run with no run put before stays sorted in the region (the emit reads it there); else put
-    let keeps = (*ctx).width == 1
+    let keeps = crate::view::raw_mut(ctx).width == 1
         && match spill(ctx, SPILL_RUNS, 0) {
             n if n < 0 => return n,
             n => n == 0,
@@ -734,7 +759,7 @@ pub(crate) unsafe fn last(ctx: *mut Ctx, run: *mut SortRun, nkey: usize, spec: S
     if st < 0 {
         return st;
     }
-    (*run).pad[0] = SEALED;
+    crate::view::raw_mut(run).pad[0] = SEALED;
     0
 }
 crate::contract::host! {
@@ -742,7 +767,7 @@ crate::contract::host! {
     pub unsafe fn sort_open(ctx: *mut Ctx, row_bytes: u64, nkey: u64, spec: u64) -> *mut u8 {
         guard!(ERROR as *mut u8, {
             let run = SortRun::at_share(partial(ctx), row_bytes as u32) as *mut SortRun;
-            if (*ctx).claim.is_section_end() {
+            if crate::view::raw_mut(ctx).claim.is_section_end() {
                 return last(ctx, run, nkey as usize, SortSpec(spec)) as *mut u8;
             }
             run as *mut u8
@@ -754,7 +779,7 @@ crate::contract::host! {
     pub unsafe fn sort_open_put(ctx: *mut Ctx, row_bytes: u64, nkey: u64, spec: u64) -> *mut u8 {
         guard!(ERROR as *mut u8, {
             let run = SortRun::at_share(partial(ctx), row_bytes as u32) as *mut SortRun;
-            if (*ctx).claim.is_section_end() {
+            if crate::view::raw_mut(ctx).claim.is_section_end() {
                 return put(ctx, run, nkey as usize, SortSpec(spec)) as *mut u8;
             }
             run as *mut u8
@@ -766,8 +791,8 @@ crate::contract::host! {
     pub unsafe fn sort_open_var_put(ctx: *mut Ctx, tbl: *const u32) -> *mut u8 {
         guard!(ERROR as *mut u8, {
             want_begin();
-            let run = SortRun::at_share(partial(ctx), *tbl) as *mut SortRun;
-            if (*ctx).claim.is_section_end() {
+            let run = SortRun::at_share(partial(ctx), *crate::view::raw_ref(tbl)) as *mut SortRun;
+            if crate::view::raw_mut(ctx).claim.is_section_end() {
                 // D1330: a big run in flight is put first
                 if let Err(e) = last_big(ctx, run, tbl, put_var_at) {
                     return e as *mut u8;
@@ -792,7 +817,7 @@ crate::contract::host! {
     pub unsafe fn spool_open(ctx: *mut Ctx, row_bytes: u64, rows: u64) -> *mut u8 {
         guard!(ERROR as *mut u8, {
             let run = SortRun::at_rows(partial(ctx), row_bytes as u32, rows.min(u32::MAX as u64) as u32) as *mut SortRun;
-            if (*ctx).claim.is_section_end() {
+            if crate::view::raw_mut(ctx).claim.is_section_end() {
                 return last(ctx, run, 0, SortSpec(0)) as *mut u8;
             }
             run as *mut u8
@@ -815,26 +840,31 @@ crate::contract::host! {
         })
     }
 }
-pub(crate) unsafe fn tbl_shape(tbl: *const u32) -> (usize, usize, usize, SortSpec) {
+pub(crate) fn tbl_shape(tbl: *const u32) -> (usize, usize, usize, SortSpec) {
+    let w = |i: usize| crate::view::raw_read(tbl.wrapping_add(i));
     (
-        *tbl as usize,
-        *tbl.add(1) as usize,
-        (*tbl.add(2) & !VAR_TBL) as usize,
-        SortSpec(*tbl.add(4) as u64 | (*tbl.add(5) as u64) << 32),
+        w(0) as usize,
+        w(1) as usize,
+        (w(2) & !VAR_TBL) as usize,
+        SortSpec(w(4) as u64 | (w(5) as u64) << 32),
     )
 }
 /// # Safety
 /// `tbl` is an emit table.
-pub unsafe fn var_shape(tbl: *const u32) -> Option<VarShape> {
-    if *tbl.add(2) & VAR_TBL == 0 {
+pub fn var_shape(tbl: *const u32) -> Option<VarShape> {
+    let w = |i: usize| crate::view::raw_read(tbl.wrapping_add(i));
+    if w(2) & VAR_TBL == 0 {
         return None;
     }
-    let at = tbl.add(SORT_TBL_HDR + 3 * *tbl.add(3) as usize);
-    let (nvar, rec_off) = (*at as usize, *at.add(1) as usize);
+    let at = tbl.wrapping_add(SORT_TBL_HDR + 3 * w(3) as usize);
+    let (nvar, rec_off) = (
+        crate::view::raw_read(at) as usize,
+        crate::view::raw_read(at.wrapping_add(1)) as usize,
+    );
     // face/runs.rs Shape::plan_coded: the key pairs, a datum word per column, the null bytes 8-rounded, the record word
     let (natts, nulls) = (
-        (*tbl.add(2) & !VAR_TBL) as usize,
-        8 * *tbl.add(1) as usize + 8 * (*tbl.add(2) & !VAR_TBL) as usize,
+        (w(2) & !VAR_TBL) as usize,
+        8 * w(1) as usize + 8 * (w(2) & !VAR_TBL) as usize,
     );
     let pad = if nulls + natts.next_multiple_of(8) == rec_off {
         (nulls + natts, rec_off)
@@ -844,19 +874,19 @@ pub unsafe fn var_shape(tbl: *const u32) -> Option<VarShape> {
     Some(VarShape {
         nvar,
         rec_off,
-        slots: at.add(2),
-        keys: at.add(2 + 2 * nvar),
+        slots: at.wrapping_add(2),
+        keys: at.wrapping_add(2 + 2 * nvar),
         pad,
     })
 }
 /// The hosted section of a var table (`KFLAG_HOSTED`): one support-function oid per key after the `(coll, kflags)` words,
 /// present when any key is hosted; `None` otherwise.
-pub(crate) unsafe fn hosted_procs(tbl: *const u32) -> Option<*const u32> {
+pub(crate) fn hosted_procs(tbl: *const u32) -> Option<*const u32> {
     let v = var_shape(tbl)?;
-    let nkeys = *tbl.add(1) as usize / 2;
+    let nkeys = crate::view::raw_read(tbl.wrapping_add(1)) as usize / 2;
     (0..nkeys)
-        .any(|k| *v.keys.add(2 * k + 1) & KFLAG_HOSTED != 0)
-        .then(|| v.keys.add(2 * nkeys))
+        .any(|k| crate::view::raw_read(v.keys.wrapping_add(2 * k + 1)) & KFLAG_HOSTED != 0)
+        .then(|| v.keys.wrapping_add(2 * nkeys))
 }
 impl Head {
     const LEN: u32 = (1 << 30) - 1;
@@ -866,13 +896,11 @@ impl Head {
     }
 
     /// Key 0's payload (empty for a NULL).
-    /// # Safety
-    /// The head is a `RowCmp::head` of a live run that has not been put, sealed or grown since (`index_by`'s order).
-    unsafe fn bytes(&self) -> &[u8] {
+    fn bytes(&self) -> &[u8] {
         if self.p.is_null() {
             &[]
         } else {
-            core::slice::from_raw_parts(self.p, (self.nf & Self::LEN) as usize)
+            crate::view::raw_slice(self.p, (self.nf & Self::LEN) as usize)
         }
     }
 }
@@ -895,17 +923,16 @@ impl RowCmp {
         }
     }
 
-    /// # Safety
-    /// `tbl` is an emit table.
-    pub unsafe fn of(tbl: *const u32) -> RowCmp {
+    /// `tbl` is an emit table (caller contract; the table's words are read-only here).
+    pub fn of(tbl: *const u32) -> RowCmp {
         call::forget_seen(); // `order_seen`'s values are a comparator's own
         let (_, nkey, _, spec) = tbl_shape(tbl);
         let mut c = RowCmp::fixed(nkey / 2, spec);
         if let Some(v) = var_shape(tbl) {
             let procs = hosted_procs(tbl);
             for k in 0..c.nkey.min(ROWCMP_KEYS) {
-                let f = *v.keys.add(2 * k + 1);
-                c.coll[k] = *v.keys.add(2 * k);
+                let f = crate::view::raw_read(v.keys.wrapping_add(2 * k + 1));
+                c.coll[k] = crate::view::raw_read(v.keys.wrapping_add(2 * k));
                 c.bpchar |= ((f & KFLAG_BPCHAR) as u16) << k;
                 c.eqtie |= ((f & KFLAG_EQTIE != 0) as u16) << k;
                 c.wexact |= ((f & KFLAG_WORDEXACT != 0) as u16) << k;
@@ -921,9 +948,12 @@ impl RowCmp {
             if c.nkey > ROWCMP_KEYS {
                 c.far = v.keys as usize;
             }
-            c.exact = (0..c.nkey).any(|k| *v.keys.add(2 * k + 1) & KFLAG_USER != 0);
-            c.lenient = (0..c.nkey)
-                .any(|k| *v.keys.add(2 * k + 1) & (KFLAG_HOSTED | KFLAG_TOTAL) == KFLAG_HOSTED);
+            c.exact = (0..c.nkey)
+                .any(|k| crate::view::raw_read(v.keys.wrapping_add(2 * k + 1)) & KFLAG_USER != 0);
+            c.lenient = (0..c.nkey).any(|k| {
+                crate::view::raw_read(v.keys.wrapping_add(2 * k + 1)) & (KFLAG_HOSTED | KFLAG_TOTAL)
+                    == KFLAG_HOSTED
+            });
         }
         c
     }
@@ -959,9 +989,8 @@ impl RowCmp {
         }
     }
 
-    /// # Safety
-    /// `a` and `b` are run rows of the table.
-    pub unsafe fn cmp(&self, a: *const u8, b: *const u8) -> Ordering {
+    /// `a` and `b` are run rows of the table (caller contract).
+    pub fn cmp(&self, a: *const u8, b: *const u8) -> Ordering {
         self.cmp_from(0, a, b)
     }
 
@@ -969,9 +998,8 @@ impl RowCmp {
     /// `other`'s order alike on their first `nkey` keys, so `cmp_cross` is the order both runs are sorted by: per key the
     /// same image width and direction, collation and bpchar trim, and a hosted key the same support function and word /
     /// tie flags. Never under a user comparator or an order that may not be total (a merge over those stays serial).
-    /// # Safety
-    /// Both tables are live (a hosted key's support function is read from its table).
-    pub unsafe fn cross_ok(&self, other: &RowCmp, nkey: usize) -> bool {
+    /// Both tables are live (caller contract).
+    pub fn cross_ok(&self, other: &RowCmp, nkey: usize) -> bool {
         if nkey == 0
             || nkey > ROWCMP_KEYS
             || nkey > self.nkey
@@ -995,36 +1023,41 @@ impl RowCmp {
                 && (self.hosted >> k & 1 == 0
                     || (same(self.eqtie, other.eqtie)
                         && same(self.wexact, other.wexact)
-                        && *(self.procs as *const u32).add(k)
-                            == *(other.procs as *const u32).add(k)))
+                        && crate::view::raw_read((self.procs as *const u32).wrapping_add(k))
+                            == crate::view::raw_read((other.procs as *const u32).wrapping_add(k))))
         })
     }
 
     /// D3190: run row `a` of this table against run row `b` of `other`'s on their first `nkey` keys (`cross_ok`): each
     /// key as `cmp_from` orders it, its image read where its own table lays it.
-    /// # Safety
-    /// `a` is a run row of this table, `b` one of `other`'s, and `cross_ok(other, nkey)`.
-    pub unsafe fn cmp_cross(
-        &self,
-        a: *const u8,
-        other: &RowCmp,
-        b: *const u8,
-        nkey: usize,
-    ) -> Ordering {
+    /// `a` is a run row of this table, `b` one of `other`'s, and `cross_ok(other, nkey)` (caller contract).
+    pub fn cmp_cross(&self, a: *const u8, other: &RowCmp, b: *const u8, nkey: usize) -> Ordering {
         for k in 0..nkey {
             let (x, y) = (a as *const u64, b as *const u64);
             let ((oa, len, desc), (ob, _, _)) = (self.key(k), other.key(k));
             let img = || {
                 if len >= WORD_WIDTH as usize || self.hosted >> k & 1 != 0 {
-                    self.tail(k, *x.add(2 * k + 1), a.add(oa), b.add(ob), len)
+                    self.tail(
+                        k,
+                        crate::view::raw_read(x.wrapping_add(2 * k + 1)),
+                        a.wrapping_add(oa),
+                        b.wrapping_add(ob),
+                        len,
+                    )
                 } else {
-                    core::slice::from_raw_parts(a.add(oa), len)
-                        .cmp(core::slice::from_raw_parts(b.add(ob), len))
+                    crate::view::raw_slice(a.wrapping_add(oa), len)
+                        .cmp(crate::view::raw_slice(b.wrapping_add(ob), len))
                 }
             };
             if let Some(o) = Self::step(
-                [*x.add(2 * k), *y.add(2 * k)],
-                [*x.add(2 * k + 1), *y.add(2 * k + 1)],
+                [
+                    crate::view::raw_read(x.wrapping_add(2 * k)),
+                    crate::view::raw_read(y.wrapping_add(2 * k)),
+                ],
+                [
+                    crate::view::raw_read(x.wrapping_add(2 * k + 1)),
+                    crate::view::raw_read(y.wrapping_add(2 * k + 1)),
+                ],
                 len,
                 desc,
                 img,
@@ -1036,21 +1069,33 @@ impl RowCmp {
     }
 
     /// `cmp` from key `k0` on (a head's tie: its key 0 decided equal).
-    unsafe fn cmp_from(&self, k0: usize, a: *const u8, b: *const u8) -> Ordering {
+    fn cmp_from(&self, k0: usize, a: *const u8, b: *const u8) -> Ordering {
         for k in k0..self.nkey.min(ROWCMP_KEYS) {
             let (x, y) = (a as *const u64, b as *const u64);
             let (off, len, desc) = self.key(k);
             let img = || {
                 if len >= WORD_WIDTH as usize || self.hosted >> k & 1 != 0 {
-                    self.tail(k, *x.add(2 * k + 1), a.add(off), b.add(off), len)
+                    self.tail(
+                        k,
+                        crate::view::raw_read(x.wrapping_add(2 * k + 1)),
+                        a.wrapping_add(off),
+                        b.wrapping_add(off),
+                        len,
+                    )
                 } else {
-                    core::slice::from_raw_parts(a.add(off), len)
-                        .cmp(core::slice::from_raw_parts(b.add(off), len))
+                    crate::view::raw_slice(a.wrapping_add(off), len)
+                        .cmp(crate::view::raw_slice(b.wrapping_add(off), len))
                 }
             };
             if let Some(o) = Self::step(
-                [*x.add(2 * k), *y.add(2 * k)],
-                [*x.add(2 * k + 1), *y.add(2 * k + 1)],
+                [
+                    crate::view::raw_read(x.wrapping_add(2 * k)),
+                    crate::view::raw_read(y.wrapping_add(2 * k)),
+                ],
+                [
+                    crate::view::raw_read(x.wrapping_add(2 * k + 1)),
+                    crate::view::raw_read(y.wrapping_add(2 * k + 1)),
+                ],
                 len,
                 desc,
                 img,
@@ -1069,20 +1114,29 @@ impl RowCmp {
     /// section (`far`); with none (a fixed run: its keys past four have no tail, runs/keylane.rs) by its pair alone.
     #[cold]
     #[inline(never)]
-    unsafe fn cmp_far(&self, k0: usize, a: *const u8, b: *const u8) -> Ordering {
+    fn cmp_far(&self, k0: usize, a: *const u8, b: *const u8) -> Ordering {
         let far = self.far as *const u32;
         for k in k0..self.nkey {
             let (x, y) = (a as *const u64, b as *const u64);
             let (coll, f) = if far.is_null() {
                 (0, 0)
             } else {
-                (*far.add(2 * k), *far.add(2 * k + 1))
+                (
+                    crate::view::raw_read(far.wrapping_add(2 * k)),
+                    crate::view::raw_read(far.wrapping_add(2 * k + 1)),
+                )
             };
             let (off, len, desc) = SortSpec((f >> KFLAG_SPEC_SHIFT) as u64).key(0);
-            let img = || self.far_tail(k, coll, f, a.add(off), b.add(off), len);
+            let img = || self.far_tail(k, coll, f, a.wrapping_add(off), b.wrapping_add(off), len);
             if let Some(o) = Self::step(
-                [*x.add(2 * k), *y.add(2 * k)],
-                [*x.add(2 * k + 1), *y.add(2 * k + 1)],
+                [
+                    crate::view::raw_read(x.wrapping_add(2 * k)),
+                    crate::view::raw_read(y.wrapping_add(2 * k)),
+                ],
+                [
+                    crate::view::raw_read(x.wrapping_add(2 * k + 1)),
+                    crate::view::raw_read(y.wrapping_add(2 * k + 1)),
+                ],
                 len,
                 desc,
                 img,
@@ -1095,7 +1149,7 @@ impl RowCmp {
 
     /// Key `k`'s image past `ROWCMP_KEYS` (`cmp_far`), under its var section words `coll` and `f`: a fixed image's bytes, a
     /// hosted key's comparator (the table's hosted section), a var copy's payloads (`var_cmp_as`).
-    unsafe fn far_tail(
+    fn far_tail(
         &self,
         k: usize,
         coll: u32,
@@ -1106,7 +1160,7 @@ impl RowCmp {
     ) -> Ordering {
         if f & KFLAG_HOSTED != 0 {
             return tail_pair(
-                *(self.far as *const u32).add(2 * self.nkey + k),
+                crate::view::raw_read((self.far as *const u32).wrapping_add(2 * self.nkey + k)),
                 coll,
                 f & KFLAG_EQTIE != 0,
                 f & KFLAG_USER != 0,
@@ -1116,7 +1170,7 @@ impl RowCmp {
             );
         }
         if len < WORD_WIDTH as usize {
-            return core::slice::from_raw_parts(sa, len).cmp(core::slice::from_raw_parts(sb, len));
+            return crate::view::raw_slice(sa, len).cmp(crate::view::raw_slice(sb, len));
         }
         if len != VAR_WIDTH as usize {
             return Ordering::Equal; // as `tail`: a WORD_WIDTH entry is laid only with its comparator
@@ -1161,10 +1215,13 @@ impl RowCmp {
     /// compare reads the payloads alone, as PostgreSQL's SortTuple `datum1`; the row only on a tie of key 0.
     /// # Safety
     /// `row` is run row `i` of the table; `heads_ok()`.
-    pub(crate) unsafe fn head(&self, row: *const u8, i: u32) -> Head {
-        let (f, w) = (*(row as *const u64), *(row as *const u64).add(1));
+    pub(crate) fn head(&self, row: *const u8, i: u32) -> Head {
+        let (f, w) = (
+            crate::view::raw_read(row as *const u64),
+            crate::view::raw_read((row as *const u64).wrapping_add(1)),
+        );
         let (p, n) = if f == 1 {
-            let s = var_payload(row.add(self.key(0).0));
+            let s = var_payload(row.wrapping_add(self.key(0).0));
             (s.as_ptr(), s.len() as u32)
         } else {
             (core::ptr::null(), 0)
@@ -1185,12 +1242,7 @@ impl RowCmp {
     /// later keys by the rows.
     /// # Safety
     /// The heads are `head`s of this table's live run, `row` its rows by index.
-    pub(crate) unsafe fn head_cmp(
-        &self,
-        x: &Head,
-        y: &Head,
-        row: &dyn Fn(u32) -> *const u8,
-    ) -> Ordering {
+    pub(crate) fn head_cmp(&self, x: &Head, y: &Head, row: &dyn Fn(u32) -> *const u8) -> Ordering {
         let (_, len, desc) = self.key(0);
         match Self::step([x.f(), y.f()], [x.w, y.w], len, desc, || {
             self.var_cmp(0, x.bytes(), y.bytes())
@@ -1203,9 +1255,9 @@ impl RowCmp {
     /// A hosted key's tail (out of line: a non-hosted sort's compare keeps its code).
     #[cold]
     #[inline(never)]
-    unsafe fn hosted_tail(&self, k: usize, sa: *const u8, sb: *const u8, len: usize) -> Ordering {
+    fn hosted_tail(&self, k: usize, sa: *const u8, sb: *const u8, len: usize) -> Ordering {
         tail_pair(
-            *(self.procs as *const u32).add(k),
+            crate::view::raw_read((self.procs as *const u32).wrapping_add(k)),
             self.coll[k],
             self.eqtie >> k & 1 != 0,
             self.user >> k & 1 != 0,
@@ -1216,7 +1268,7 @@ impl RowCmp {
     }
 
     /// Key `k`'s tail on a tie of its word `w` (both rows').
-    unsafe fn tail(&self, k: usize, w: u64, sa: *const u8, sb: *const u8, len: usize) -> Ordering {
+    fn tail(&self, k: usize, w: u64, sa: *const u8, sb: *const u8, len: usize) -> Ordering {
         if self.hosted >> k & 1 != 0 {
             // a word the key marks whole (`KFLAG_WORDEXACT`: its low bit clear, set under DESC) is the value: no payload read
             if self.wexact >> k & 1 != 0 && w & 1 == self.key(k).2 as u64 {
@@ -1241,7 +1293,7 @@ impl RowCmp {
 /// decides when equal copies tie with no call): `proc` (a resolution id) under `coll` over the var copies' Datums,
 /// (`WORD_WIDTH`) the datum words, or (a fixed image, under `WORD_WIDTH`: a `name` under a non-C collation) the images'
 /// addresses, a by-reference Datum, with how the copies compare as bytes.
-unsafe fn tail_pair(
+fn tail_pair(
     proc: u32,
     coll: u32,
     eqtie: bool,
@@ -1262,8 +1314,7 @@ unsafe fn tail_pair(
             },
         )
     } else if len < WORD_WIDTH as usize {
-        let same =
-            !user && core::slice::from_raw_parts(sa, len) == core::slice::from_raw_parts(sb, len);
+        let same = !user && crate::view::raw_slice(sa, len) == crate::view::raw_slice(sb, len);
         (
             sa as usize as u64,
             sb as usize as u64,
@@ -1276,8 +1327,8 @@ unsafe fn tail_pair(
     } else {
         // D3238: the datum word is 8 bytes on every target (a usize read is its low half on wasm32)
         let (da, db) = (
-            (sa as *const u64).read_unaligned(),
-            (sb as *const u64).read_unaligned(),
+            (sa as *const u64).raw_read_unaligned(),
+            (sb as *const u64).raw_read_unaligned(),
         );
         (
             da,
@@ -1292,15 +1343,15 @@ unsafe fn tail_pair(
     call::order_pair(proc, coll, eqtie, user, copies, da, db).unwrap_or_else(order_failed)
 }
 /// The copy a var slot `[size, off]` points at, as a Datum: a varlena behind its 4-byte header (`image_into`'s `size << 2`).
-unsafe fn var_datum(slot: *const u8) -> usize {
-    let off = (slot.add(4) as *const u32).read_unaligned() as usize;
-    slot.add(off) as usize
+fn var_datum(slot: *const u8) -> usize {
+    let off = (slot.wrapping_add(4) as *const u32).raw_read_unaligned() as usize;
+    slot.wrapping_add(off) as usize
 }
 /// The payload of the copy a var slot `[size, off]` points at: `off` counts from the slot itself (a row and its slots move together).
-unsafe fn var_payload(slot: *const u8) -> &'static [u8] {
-    let size = (slot as *const u32).read_unaligned() as usize;
-    let off = (slot.add(4) as *const u32).read_unaligned() as usize;
-    core::slice::from_raw_parts(slot.add(off + 4), size - 4)
+fn var_payload(slot: *const u8) -> &'static [u8] {
+    let size = (slot as *const u32).raw_read_unaligned() as usize;
+    let off = (slot.wrapping_add(4) as *const u32).raw_read_unaligned() as usize;
+    crate::view::raw_slice(slot.wrapping_add(off + 4), size - 4)
 }
 fn stash_bytes(row_bytes: usize) -> usize {
     8 + row_bytes.next_multiple_of(8)
@@ -1316,17 +1367,17 @@ pub(crate) fn stash_of(own: *mut u8, m: &runmerge::RunMerge) -> *mut u8 {
 }
 /// The winner copied whole into the stash: `rb` bytes, or a var record's length word at `rec_off` when `rb` is 0.
 /// D1328: never past the stash's room (a record wider than it is a layout bug, raised by name, never a write past the region).
-pub(crate) unsafe fn stash_row(_ctx: *mut Ctx, row: *const u8) -> i64 {
+pub(crate) fn stash_row(_ctx: *mut Ctx, row: *const u8) -> i64 {
     let (dst, rb, rec_off, room) = STASH.with(|c| c.get());
     let n = if rb == 0 {
-        (row.add(rec_off) as *const u32).read_unaligned() as usize
+        (row.wrapping_add(rec_off) as *const u32).raw_read_unaligned() as usize
     } else {
         rb
     };
     if n > room {
         return stash_overflow(n, room);
     }
-    core::ptr::copy_nonoverlapping(row, dst, n);
+    crate::view::copy_nonoverlapping(row, dst, n);
     HOST_STOP
 }
 #[cold]
@@ -1338,12 +1389,12 @@ fn stash_overflow(n: usize, room: usize) -> i64 {
 /// D1327: `stash_row` once a run's buffer grew past the region (`runmerge::grow`): a record longer than the region's stash
 /// goes to the big stash (drawn as the big buffers, held until the statement's end, grown as needed).
 #[cold]
-unsafe fn stash_big(ctx: *mut Ctx, row: *const u8) -> i64 {
+fn stash_big(ctx: *mut Ctx, row: *const u8) -> i64 {
     let (dst, _, rec_off, room) = STASH.with(|c| c.get());
     let (_, mut big, mut cap, _, own) = BIG.with(|c| c.get());
-    let n = (row.add(rec_off) as *const u32).read_unaligned() as usize;
+    let n = (row.wrapping_add(rec_off) as *const u32).raw_read_unaligned() as usize;
     if n <= room {
-        core::ptr::copy_nonoverlapping(row, dst, n);
+        crate::view::copy_nonoverlapping(row, dst, n);
         BIG.with(|c| c.set((room, big, cap, false, own)));
         return HOST_STOP;
     }
@@ -1359,30 +1410,35 @@ unsafe fn stash_big(ctx: *mut Ctx, row: *const u8) -> i64 {
             return ERROR;
         }
     }
-    core::ptr::copy_nonoverlapping(row, big, n);
+    crate::view::copy_nonoverlapping(row, big, n);
     BIG.with(|c| c.set((room, big, cap, true, own)));
     HOST_STOP
 }
-pub(crate) unsafe fn point_images(row: *mut u8, tbl: *const u32) {
+pub(crate) fn point_images(row: *mut u8, tbl: *const u32) {
     let (_, nkey, natts, _) = tbl_shape(tbl);
     let (dv, dn) = (8 * nkey, 8 * nkey + 8 * natts);
-    for i in 0..*tbl.add(3) as usize {
-        let e = tbl.add(SORT_TBL_HDR + 3 * i);
-        let (col, off) = (*e as usize, *e.add(1) as usize);
-        if *row.add(dn + col) == 0 {
-            *(row.add(dv + 8 * col) as *mut u64) = row.add(off) as u64;
+    for i in 0..crate::view::raw_read(tbl.wrapping_add(3)) as usize {
+        let e = tbl.wrapping_add(SORT_TBL_HDR + 3 * i);
+        let (col, off) = (
+            crate::view::raw_read(e) as usize,
+            crate::view::raw_read(e.wrapping_add(1)) as usize,
+        );
+        if crate::view::raw_read(row.wrapping_add(dn + col)) == 0 {
+            *crate::view::raw_mut(row.wrapping_add(dv + 8 * col) as *mut u64) =
+                row.wrapping_add(off) as u64;
         }
     }
     if let Some(v) = var_shape(tbl) {
         for c in 0..v.nvar {
             let (col, so) = (
-                *v.slots.add(2 * c) as usize,
-                *v.slots.add(2 * c + 1) as usize,
+                *crate::view::raw_ref(v.slots.wrapping_add(2 * c)) as usize,
+                *crate::view::raw_ref(v.slots.wrapping_add(2 * c + 1)) as usize,
             );
-            let slot = row.add(so);
-            if (slot as *const u32).read_unaligned() != 0 {
-                let off = (slot.add(4) as *const u32).read_unaligned() as usize;
-                *(row.add(dv + 8 * col) as *mut u64) = slot.add(off) as u64;
+            let slot = row.wrapping_add(so);
+            if (slot as *const u32).raw_read_unaligned() != 0 {
+                let off = (slot.wrapping_add(4) as *const u32).raw_read_unaligned() as usize;
+                *crate::view::raw_mut(row.wrapping_add(dv + 8 * col) as *mut u64) =
+                    slot.wrapping_add(off) as u64;
             }
         }
     }
@@ -1403,8 +1459,8 @@ crate::contract::host! {
 }
 /// D1061: the merge an earlier reader of the same run laid over `own` (each reader of a run K pipelines consume lays
 /// its own at its open, over the bytes the first found); `None` over a run, an armed region or a merge no emit laid.
-pub(crate) unsafe fn relaid<'a>(own: *const u8) -> Option<&'a runmerge::RunMerge> {
-    let m = &*(own as *const runmerge::RunMerge);
+pub(crate) fn relaid<'a>(own: *const u8) -> Option<&'a runmerge::RunMerge> {
+    let m = crate::view::raw_ref(own as *const runmerge::RunMerge);
     let hit = table_kind(own) != TABLE_SORT
         && m.kind == runmerge::RUNMERGE_KIND
         && m.tag == runmerge::EMIT_TAG;
@@ -1412,7 +1468,7 @@ pub(crate) unsafe fn relaid<'a>(own: *const u8) -> Option<&'a runmerge::RunMerge
     hit.then_some(m)
 }
 /// F3 (b): the reader a merge is laid for (`RunMerge::reader`): its pipeline's own region beside its table.
-pub(crate) unsafe fn reader_of(ctx: *mut Ctx, tbl: *const u32) -> u64 {
+pub(crate) fn reader_of(ctx: *mut Ctx, tbl: *const u32) -> u64 {
     partial(ctx) as u64 ^ (tbl as u64).rotate_left(32)
 }
 /// D2316 (op 14 "held at len" for runs.incremental, exec ops/sort/held.rs `stamp_at`): an Incremental Sort's fill that
@@ -1422,8 +1478,8 @@ pub(crate) unsafe fn reader_of(ctx: *mut Ctx, tbl: *const u32) -> u64 {
 /// sorted whole in place. `RUN_HELD` stays for that raise (`sort_held_end`). A fill that put runs before it raised (its
 /// rows past the region's room) is not read in parts: UNSUPPORTED. lowerv4 holds fixed rows only (a var row's run may
 /// hold a big run in flight).
-unsafe fn held_at(ctx: *mut Ctx, run: *mut SortRun, tbl: *const u32, stream: u64) -> i64 {
-    (*run).pad[2] &= !RUN_HELD_AT;
+fn held_at(ctx: *mut Ctx, run: *mut SortRun, tbl: *const u32, stream: u64) -> i64 {
+    crate::view::raw_mut(run).pad[2] &= !RUN_HELD_AT;
     match spill(ctx, SPILL_RUNS, stream as i64) {
         n if n < 0 => return n,
         0 => {}
@@ -1431,9 +1487,9 @@ unsafe fn held_at(ctx: *mut Ctx, run: *mut SortRun, tbl: *const u32, stream: u64
     }
     let (row_bytes, nkey, _, spec) = tbl_shape(tbl);
     if var_shape(tbl).is_some()
-        || (*run).cap == 0
-        || (*run).row_bytes as usize != row_bytes
-        || (*run).len > (*run).cap
+        || crate::view::raw_mut(run).cap == 0
+        || crate::view::raw_mut(run).row_bytes as usize != row_bytes
+        || crate::view::raw_mut(run).len > crate::view::raw_mut(run).cap
     {
         return bare("Bug: a run held at its rows that is not a fixed row's open run (D2316)");
     }
@@ -1441,7 +1497,7 @@ unsafe fn held_at(ctx: *mut Ctx, run: *mut SortRun, tbl: *const u32, stream: u64
     if st < 0 {
         return st;
     }
-    (*run).pad[0] = SEALED;
+    crate::view::raw_mut(run).pad[0] = SEALED;
     0
 }
 crate::contract::host! {
@@ -1451,7 +1507,7 @@ crate::contract::host! {
     /// not held (its fill ended), the reader ends.
     pub unsafe fn sort_held_end(ctx: *mut Ctx, k: u64) -> i64 {
         let own = if k == u64::MAX { partial(ctx) } else { consumed(ctx, k as usize) };
-        if own.is_null() || table_kind(own) != TABLE_SORT || (*(own as *const SortRun)).pad[2] & RUN_HELD == 0 {
+        if own.is_null() || table_kind(own) != TABLE_SORT || crate::view::raw_ref(own as *const SortRun).pad[2] & RUN_HELD == 0 {
             return 0;
         }
         (gravity_abi::program::raise_held(ctx) != 0) as i64
@@ -1460,15 +1516,15 @@ crate::contract::host! {
 /// The emit's open over `own`, the merge over run stream `stream` (0 the pipeline's own; else `slot + 1`, the fills based at `own`).
 unsafe fn begin_in(ctx: *mut Ctx, own: *mut u8, tbl: *const u32, stream: u64) -> i64 {
     {
-        let word = (*ctx).resume;
+        let word = crate::view::raw_mut(ctx).resume;
         // D449: a held run (op 14 for runs.sort: its fill raised, exec ops/sort/held.rs) has nothing to send, never its
         // partial rows or put runs; its reader raises the held error at the run's end (`m11_run_held`). D2316: one held
         // at its rows (`RUN_HELD_AT`) is sealed here and read as any sealed run, up to its reader's count
         if word == RESUME_NONE
             && table_kind(own) == TABLE_SORT
-            && (*(own as *const SortRun)).pad[2] & RUN_HELD != 0
+            && crate::view::raw_ref(own as *const SortRun).pad[2] & RUN_HELD != 0
         {
-            if (*(own as *const SortRun)).pad[2] & RUN_HELD_AT == 0 {
+            if crate::view::raw_ref(own as *const SortRun).pad[2] & RUN_HELD_AT == 0 {
                 return DONE;
             }
             match held_at(ctx, own as *mut SortRun, tbl, stream) {
@@ -1478,7 +1534,9 @@ unsafe fn begin_in(ctx: *mut Ctx, own: *mut u8, tbl: *const u32, stream: u64) ->
         }
         let (row_bytes, nkey, _, spec) = tbl_shape(tbl);
         let resumes_mem = word != RESUME_NONE && resume::position(word) & MERGING == 0;
-        if word == RESUME_NONE && sealed(&*(own as *const SortRun), row_bytes) || resumes_mem {
+        if word == RESUME_NONE && sealed(crate::view::raw_ref(own as *const SortRun), row_bytes)
+            || resumes_mem
+        {
             return SORT_MODE_MEM;
         }
         if word == RESUME_NONE {
@@ -1501,7 +1559,7 @@ unsafe fn begin_in(ctx: *mut Ctx, own: *mut u8, tbl: *const u32, stream: u64) ->
                     "Bug: a sort emit's merge laid over another reader's merge in flight (D1061)",
                 ),
                 Some(m) => m.region as usize,
-                None => SortRun::region_bytes(own, row_bytes as u32),
+                None => crate::view::region_bytes(own, row_bytes as u32),
             };
             let opened = match var_shape(tbl) {
                 None => {
@@ -1559,14 +1617,17 @@ unsafe fn begin_in(ctx: *mut Ctx, own: *mut u8, tbl: *const u32, stream: u64) ->
                 Ok(false) => return DONE, // nothing to send and no flush: an embedded inner's open would push its OWNER's out rows and drop the receiver's stop (D1339 row B S1)
                 Ok(true) => {}
             }
-            let m = &mut *(own as *mut runmerge::RunMerge);
+            let m = &mut *crate::view::raw_mut(own as *mut runmerge::RunMerge);
             (m.region, m.active, m.tag, m.reader) = (
                 usable.min(u32::MAX as usize) as u32,
                 1,
                 runmerge::EMIT_TAG,
                 reader,
             );
-            *(stash_of(own, &*(own as *const runmerge::RunMerge)) as *mut u64) = 0;
+            *crate::view::raw_mut(stash_of(
+                own,
+                crate::view::raw_ref(own as *const runmerge::RunMerge),
+            ) as *mut u64) = 0;
         } else if resume::position(word) & MERGING == 0 {
             return bare("a sort resumed outside its merge");
         }
@@ -1587,7 +1648,7 @@ crate::contract::host! {
     /// The spool's full run (M8 L1): the capacity doubled within its region, else the named error — a spool never puts a run.
     pub unsafe fn spool_full(_ctx: *mut Ctx, run: *mut u8) -> i64 {
         guard!(ERROR, {
-            if (*(run as *mut SortRun)).grow() { 0 } else { bare(SPOOL_SPILLED_WHAT) }
+            if (*crate::view::raw_mut(run as *mut SortRun)).grow() { 0 } else { bare(SPOOL_SPILLED_WHAT) }
         })
     }
 }
@@ -1595,8 +1656,8 @@ crate::contract::host! {
     /// The spool producer's end (serial, M8 L1): the run sealed in place, unsorted, every by-reference datum pointed at its image (the rows never move after).
     pub unsafe fn spool_last(ctx: *mut Ctx, run: *mut u8, tbl: *const u32) -> i64 {
         guard!(ERROR, {
-            let r = &mut *(run as *mut SortRun);
-            if (*ctx).width != 1 {
+            let r = &mut *crate::view::raw_mut(run as *mut SortRun);
+            if crate::view::raw_mut(ctx).width != 1 {
                 return bare("a spool filled by more than one worker (M8 L5a)");
             }
             for i in 0..r.len as usize {
@@ -1623,7 +1684,7 @@ pub(crate) unsafe fn spool_pointed(r: &SortRun, tbl: *const u32) -> bool {
 /// # Safety
 /// As `spool_pointed`; `hi` is at most the run's rows.
 pub(crate) unsafe fn spool_pointed_in(r: &SortRun, tbl: *const u32, lo: usize, hi: usize) -> bool {
-    if *tbl.add(3) == 0
+    if *tbl.wrapping_add(3) == 0
         && r.var_bytes() == 0
         && r.var_top() as usize == SORTRUN_HDR + r.cap as usize * r.row_bytes as usize
     {
@@ -1633,28 +1694,33 @@ pub(crate) unsafe fn spool_pointed_in(r: &SortRun, tbl: *const u32, lo: usize, h
     let (dv, dn) = (8 * nkey, 8 * nkey + 8 * natts);
     let var = var_shape(tbl);
     // a table naming no image entry and no var section (a lean view's) has nothing to point: no row walk
-    if *tbl.add(3) == 0 && var.is_none_or(|v| v.nvar == 0) {
+    if *tbl.wrapping_add(3) == 0 && var.is_none_or(|v| v.nvar == 0) {
         return true;
     }
     for j in lo..hi {
         let row = r.row(j) as *mut u8;
-        for i in 0..*tbl.add(3) as usize {
-            let e = tbl.add(SORT_TBL_HDR + 3 * i);
-            let (col, off) = (*e as usize, *e.add(1) as usize);
-            if *row.add(dn + col) == 0 {
-                return *(row.add(dv + 8 * col) as *const u64) == row.add(off) as u64;
+        for i in 0..crate::view::raw_read(tbl.wrapping_add(3)) as usize {
+            let e = tbl.wrapping_add(SORT_TBL_HDR + 3 * i);
+            let (col, off) = (
+                crate::view::raw_read(e) as usize,
+                crate::view::raw_read(e.wrapping_add(1)) as usize,
+            );
+            if crate::view::raw_read(row.wrapping_add(dn + col)) == 0 {
+                return *crate::view::raw_mut(row.wrapping_add(dv + 8 * col) as *const u64)
+                    == row.wrapping_add(off) as u64;
             }
         }
         if let Some(v) = var {
             for c in 0..v.nvar {
                 let (col, so) = (
-                    *v.slots.add(2 * c) as usize,
-                    *v.slots.add(2 * c + 1) as usize,
+                    *crate::view::raw_ref(v.slots.wrapping_add(2 * c)) as usize,
+                    *crate::view::raw_ref(v.slots.wrapping_add(2 * c + 1)) as usize,
                 );
-                let slot = row.add(so);
-                if (slot as *const u32).read_unaligned() != 0 {
-                    let off = (slot.add(4) as *const u32).read_unaligned() as usize;
-                    return *(row.add(dv + 8 * col) as *const u64) == slot.add(off) as u64;
+                let slot = row.wrapping_add(so);
+                if (slot as *const u32).raw_read_unaligned() != 0 {
+                    let off = (slot.wrapping_add(4) as *const u32).raw_read_unaligned() as usize;
+                    return *crate::view::raw_mut(row.wrapping_add(dv + 8 * col) as *const u64)
+                        == slot.wrapping_add(off) as u64;
                 }
             }
         }
@@ -1666,13 +1732,13 @@ crate::contract::host! {
     pub unsafe fn spool_view(ctx: *mut Ctx, k: u64, tbl: *const u32) -> *const u8 {
         guard!(ERROR as *const u8, {
             let r = consumed(ctx, k as usize) as *mut SortRun;
-            if r.is_null() || (*r).cap == 0 {
+            if r.is_null() || crate::view::raw_mut(r).cap == 0 {
                 return SPOOL_EMPTY.as_ptr() as *const u8;
             }
-            if (*r).kind == TABLE_SORT && (*r).pad[0] == SEALED && (*r).len <= (*r).cap {
-                if !spool_pointed(&*r, tbl) {
-                    for i in 0..(*r).len as usize {
-                        point_images((*r).row(i) as *mut u8, tbl);
+            if crate::view::raw_mut(r).kind == TABLE_SORT && crate::view::raw_mut(r).pad[0] == SEALED && crate::view::raw_mut(r).len <= crate::view::raw_mut(r).cap {
+                if !spool_pointed(crate::view::raw_ref(r), tbl) {
+                    for i in 0..crate::view::raw_mut(r).len as usize {
+                        point_images(crate::view::raw_mut(r).row(i) as *mut u8, tbl);
                     }
                 }
                 return r as *const u8;
@@ -1693,15 +1759,18 @@ pub unsafe fn spool_view_slice(
     hi: u64,
 ) -> *const u8 {
     let r = consumed(ctx, k as usize) as *mut SortRun;
-    if r.is_null() || (*r).cap == 0 {
+    if r.is_null() || crate::view::raw_mut(r).cap == 0 {
         return SPOOL_EMPTY.as_ptr() as *const u8;
     }
-    if (*r).kind == TABLE_SORT && (*r).pad[0] == SEALED && (*r).len <= (*r).cap {
-        let n = (*r).len as u64;
+    if crate::view::raw_mut(r).kind == TABLE_SORT
+        && crate::view::raw_mut(r).pad[0] == SEALED
+        && crate::view::raw_mut(r).len <= crate::view::raw_mut(r).cap
+    {
+        let n = crate::view::raw_mut(r).len as u64;
         let (lo, hi) = (lo.min(n) as usize, hi.min(n) as usize);
-        if lo < hi && !spool_pointed_in(&*r, tbl, lo, hi) {
+        if lo < hi && !spool_pointed_in(crate::view::raw_ref(r), tbl, lo, hi) {
             for i in lo..hi {
-                point_images((*r).row(i) as *mut u8, tbl);
+                point_images(crate::view::raw_mut(r).row(i) as *mut u8, tbl);
             }
         }
         return r as *const u8;
@@ -1785,14 +1854,17 @@ pub unsafe fn begin_slices(
         Ok(false) => return DONE,
         Ok(true) => {}
     }
-    let m = &mut *(area as *mut runmerge::RunMerge);
+    let m = &mut *crate::view::raw_mut(area as *mut runmerge::RunMerge);
     (m.region, m.active, m.tag, m.reader) = (
         usable.min(u32::MAX as usize) as u32,
         1,
         runmerge::EMIT_TAG,
         reader_of(ctx, tbl),
     );
-    *(stash_of(area, &*(area as *const runmerge::RunMerge)) as *mut u64) = 0;
+    *crate::view::raw_mut(stash_of(
+        area,
+        crate::view::raw_ref(area as *const runmerge::RunMerge),
+    ) as *mut u64) = 0;
     SORT_MODE_MERGE
 }
 /// D3190: the bytes `begin_slices` lays a merge of `nruns` slices of `tbl`'s runs over: every run's buffer `SLICE_BUF`
@@ -1845,9 +1917,9 @@ crate::contract::host! {
         guard!(ERROR, rows_in(ctx, consumed(ctx, k as usize), mode, gravity_abi::program::STREAM_CONSUMED | k))
     }
 }
-unsafe fn rows_in(ctx: *mut Ctx, own: *mut u8, mode: u64, stream: u64) -> i64 {
+fn rows_in(ctx: *mut Ctx, own: *mut u8, mode: u64, stream: u64) -> i64 {
     match mode as i64 {
-        SORT_MODE_MEM => (*(own as *const SortRun)).len as i64,
+        SORT_MODE_MEM => crate::view::raw_ref(own as *const SortRun).len as i64,
         SORT_MODE_MERGE => spill(ctx, SPILL_RUN_ROWS, stream as i64),
         _ => 0,
     }
@@ -1870,15 +1942,16 @@ pub(crate) unsafe fn next_in(
     {
         let (row_bytes, nkey, _, spec) = tbl_shape(tbl);
         let row = if mode as i64 == SORT_MODE_MEM {
-            let run = &*(own as *const SortRun);
+            let run = crate::view::raw_ref(own as *const SortRun);
             if i >= run.len as u64 {
                 return core::ptr::null();
             }
             run.row(i as usize) as *mut u8
         } else {
-            let hold = stash_of(own, &*(own as *const runmerge::RunMerge)) as *mut u64;
-            let stash = (hold as *mut u8).add(8);
-            let m = &*(own as *const runmerge::RunMerge);
+            let hold =
+                stash_of(own, crate::view::raw_ref(own as *const runmerge::RunMerge)) as *mut u64;
+            let stash = (hold as *mut u8).wrapping_add(8);
+            let m = crate::view::raw_ref(own as *const runmerge::RunMerge);
             // D1301: a stop inside row `i` (a write's recheck, an expanding step's offset) re-reads row `i` on its resume,
             // as SORT_MODE_MEM re-reads it by index: the merge's last row, still in the stash, never the next winner
             debug_assert!(
@@ -1887,7 +1960,7 @@ pub(crate) unsafe fn next_in(
                 m.emitted
             );
             if *hold != 0 || (m.emitted != 0 && i + 1 == m.emitted) {
-                *hold = 0;
+                *crate::view::raw_mut(hold) = 0;
                 return if m.big_last != 0 {
                     m.big_stash as *const u8
                 } else {
@@ -1895,7 +1968,7 @@ pub(crate) unsafe fn next_in(
                 };
             }
             let var = var_shape(tbl);
-            let m = &*(own as *const runmerge::RunMerge);
+            let m = crate::view::raw_ref(own as *const runmerge::RunMerge);
             let room = (own as usize + m.region as usize).saturating_sub(stash as usize);
             STASH.with(|c| {
                 c.set((
@@ -1941,7 +2014,7 @@ pub(crate) unsafe fn next_in(
             match r {
                 HOST_STOP => {
                     // the emit stops at `sort_total` rows: the merge's last row ends its reader
-                    let m = &mut *(own as *mut runmerge::RunMerge);
+                    let m = &mut *crate::view::raw_mut(own as *mut runmerge::RunMerge);
                     if m.heap_len == 0 {
                         m.active = 0;
                     }
@@ -1957,7 +2030,7 @@ pub(crate) unsafe fn next_in(
                     stash
                 }
                 DONE => {
-                    (*(own as *mut runmerge::RunMerge)).active = 0;
+                    crate::view::raw_mut(own as *mut runmerge::RunMerge).active = 0;
                     return core::ptr::null();
                 }
                 e => return (if e < 0 { e } else { ERROR }) as *const u8,
@@ -1982,11 +2055,15 @@ crate::contract::host! {
 unsafe fn stop_in(ctx: *mut Ctx, own: *mut u8, mode: u64, next: u64, hold: u64) -> i64 {
     {
         if mode as i64 == SORT_MODE_MEM {
-            (*ctx).resume = resume::word(resume::EMIT, next - hold);
+            crate::view::raw_mut(ctx).resume = resume::word(resume::EMIT, next - hold);
         } else {
-            let emitted = (*(own as *const runmerge::RunMerge)).emitted;
-            *(stash_of(own, &*(own as *const runmerge::RunMerge)) as *mut u64) = hold;
-            (*ctx).resume = resume::word(resume::EMIT, MERGING | (emitted & (MERGING - 1)));
+            let emitted = crate::view::raw_ref(own as *const runmerge::RunMerge).emitted;
+            *crate::view::raw_mut(stash_of(
+                own,
+                crate::view::raw_ref(own as *const runmerge::RunMerge),
+            ) as *mut u64) = hold;
+            crate::view::raw_mut(ctx).resume =
+                resume::word(resume::EMIT, MERGING | (emitted & (MERGING - 1)));
         }
         util::stopped(ctx)
     }

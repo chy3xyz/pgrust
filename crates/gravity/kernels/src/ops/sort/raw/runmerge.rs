@@ -4,6 +4,7 @@
 //! entries under their old paths.
 use crate::util::flush;
 use crate::util::HOST_STOP;
+use crate::view::RawExt as _;
 use gravity_abi::ctx::resume;
 use gravity_abi::limits::MAXORDER;
 use gravity_abi::program::{
@@ -29,8 +30,8 @@ fn at(own: *mut u8, c: &RunCur, pos: u32) -> *mut u8 {
 pub type KeyOf = unsafe fn(*const u8) -> (u64, u64);
 /// Emit one row of a run; `HOST_STOP` when the sink said stop, `HOST_CONTINUE` else, `< 0` an error.
 pub type EmitRow = unsafe fn(*mut Ctx, *const u8) -> i64;
-unsafe fn spill(ctx: *mut Ctx, op: u32, arg: i64) -> i64 {
-    crate::util::spill(ctx, op, arg)
+fn spill(ctx: *mut Ctx, op: u32, arg: i64) -> i64 {
+    crate::view::spill(ctx, op, arg)
 }
 /// Lay the merge over `own` (`usable` bytes) and fill the buffers; `Ok(false)` without runs.
 /// # Safety
@@ -76,9 +77,12 @@ pub unsafe fn open_words_in(
         cmp_words(nkey as usize, a, b)
     })
 }
-unsafe fn cmp_words(n: usize, a: *const u8, b: *const u8) -> core::cmp::Ordering {
+fn cmp_words(n: usize, a: *const u8, b: *const u8) -> core::cmp::Ordering {
     for i in 0..n {
-        let (x, y) = (*(a as *const u64).add(i), *(b as *const u64).add(i));
+        let (x, y) = (
+            *crate::view::raw_ref((a as *const u64).wrapping_add(i)),
+            *crate::view::raw_ref((b as *const u64).wrapping_add(i)),
+        );
         if x != y {
             return x.cmp(&y);
         }
@@ -127,9 +131,9 @@ pub unsafe fn open_var_in(
 }
 /// The record at `row`'s length: the `rec_off` word for variable records, `rec` else.
 #[inline(always)]
-unsafe fn rec_len(m: &RunMerge, row: *const u8) -> usize {
+fn rec_len(m: &RunMerge, row: *const u8) -> usize {
     match var_off(m) {
-        Some(o) => (row.add(o) as *const u32).read_unaligned() as usize,
+        Some(o) => (row.wrapping_add(o) as *const u32).raw_read_unaligned() as usize,
         None => m.rec as usize,
     }
 }
@@ -325,7 +329,7 @@ pub(crate) unsafe fn merge_to_one(
 }
 /// Lay the merge of `nruns` runs, run `r`'s reader `open(r)` (D2572: `merge_passes`' final runs, the first token range's
 /// then the second's; D3190: a co-split claim's slices), over `own`'s `usable` bytes and fill the buffers.
-unsafe fn lay(
+fn lay(
     ctx: *mut Ctx,
     own: *mut u8,
     usable: usize,
@@ -348,10 +352,10 @@ unsafe fn lay(
     let fixed = fixed_bytes(nruns);
     let unit = if var.is_some() { 8 } else { rec };
     let buf = (usable.saturating_sub(fixed) / nruns) / unit * unit;
-    core::ptr::write_bytes(own, 0, fixed);
-    let m = &mut *(own as *mut RunMerge);
+    crate::view::write_bytes(own, 0, fixed);
+    let m = &mut *crate::view::raw_mut(own as *mut RunMerge);
     let vo = var.unwrap_or(0).to_le_bytes();
-    *m = RunMerge {
+    *crate::view::raw_mut(m) = RunMerge {
         nruns: nruns as u32,
         rec: rec as u32,
         buf: buf as u32,
@@ -378,14 +382,14 @@ unsafe fn lay(
         _pad3: [0; 2],
         reader: 0,
     };
-    let curs = own.add(hdr) as *mut RunCur;
-    let tree = own.add(hdr + nruns * core::mem::size_of::<RunCur>()) as *mut u32;
+    let curs = own.wrapping_add(hdr) as *mut RunCur;
+    let tree = own.wrapping_add(hdr + nruns * core::mem::size_of::<RunCur>()) as *mut u32;
     for r in 0..nruns {
         let h = open(r);
         if h < 0 {
             return Err(ERROR);
         }
-        *curs.add(r) = RunCur {
+        *crate::view::raw_mut(curs.wrapping_add(r)) = RunCur {
             handle: h as u32,
             len: 0,
             pos: 0,
@@ -393,9 +397,14 @@ unsafe fn lay(
             off: (fixed + r * buf) as i64,
             big: 0,
         };
-        let alive = fill(ctx, own, m, &mut *curs.add(r))?;
+        let alive = fill(
+            ctx,
+            own,
+            m,
+            &mut *crate::view::raw_mut(curs.wrapping_add(r)),
+        )?;
         m.heap_len += alive as u32;
-        *tree.add(r) = NONE;
+        *crate::view::raw_mut(tree.wrapping_add(r)) = NONE;
     }
     for r in 0..nruns {
         tree_insert(own, curs, tree, nruns, r as u32, cmp);
@@ -437,11 +446,11 @@ unsafe fn merge_pass(
     if !lay(ctx, own, fixed + k * buf, rec, 0, true, var, cmp, k, &open)? {
         return Ok(idx);
     }
-    let m = &mut *(own as *mut RunMerge);
+    let m = &mut *crate::view::raw_mut(own as *mut RunMerge);
     let hdr = core::mem::size_of::<RunMerge>();
-    let curs = own.add(hdr) as *mut RunCur;
-    let tree = own.add(hdr + k * core::mem::size_of::<RunCur>()) as *mut u32;
-    let out = own.add(fixed + k * buf);
+    let curs = own.wrapping_add(hdr) as *mut RunCur;
+    let tree = own.wrapping_add(hdr + k * core::mem::size_of::<RunCur>()) as *mut u32;
+    let out = own.wrapping_add(fixed + k * buf);
     let mut olen = 0usize;
     let write = |p: *const u8, len: usize| -> Result<(), i64> {
         let w = [stream, idx as u64, p as u64, len as u64];
@@ -451,8 +460,8 @@ unsafe fn merge_pass(
         Ok(())
     };
     while m.heap_len > 0 {
-        let r = *tree as usize;
-        let c = &mut *curs.add(r);
+        let r = *crate::view::raw_ref(tree) as usize;
+        let c = &mut *crate::view::raw_mut(curs.wrapping_add(r));
         let row = at(own, c, c.pos);
         let n = rec_len(m, row);
         // D2217: a variable record of length 0 never advances its run (a corrupt run read past its end): the merge ends
@@ -472,7 +481,7 @@ unsafe fn merge_pass(
         if n > buf {
             write(row, n)?;
         } else {
-            core::ptr::copy_nonoverlapping(row, out.add(olen), n);
+            crate::view::copy_nonoverlapping(row, out.wrapping_add(olen), n);
             olen += n;
         }
         c.pos += n as u32;
@@ -502,7 +511,7 @@ pub unsafe fn drain(ctx: *mut Ctx, own: *mut u8, key_of: KeyOf, emit_row: EmitRo
 /// run is spent, `HOST_STOP` when `emit_row` said stop (the row consumed). # Safety — as `drain`.
 #[allow(clippy::missing_safety_doc)]
 pub unsafe fn drain_words(ctx: *mut Ctx, own: *mut u8, emit_row: EmitRow) -> i64 {
-    let nkey = key_words(&*(own as *const RunMerge));
+    let nkey = key_words(crate::view::raw_ref(own as *const RunMerge));
     drain_rows(ctx, own, &|a, b| cmp_words(nkey, a, b), emit_row)
 }
 #[allow(clippy::missing_safety_doc)]
@@ -510,22 +519,22 @@ pub unsafe fn drain_by(ctx: *mut Ctx, own: *mut u8, cmp: Cmp<'_>, emit_row: Emit
     drain_rows(ctx, own, cmp, emit_row)
 }
 unsafe fn drain_rows(ctx: *mut Ctx, own: *mut u8, cmp: Cmp<'_>, emit_row: EmitRow) -> i64 {
-    let m = &mut *(own as *mut RunMerge);
+    let m = &mut *crate::view::raw_mut(own as *mut RunMerge);
     if m.kind != RUNMERGE_KIND {
         return unsupported(UNSUPPORTED_SCRATCH);
     }
     let nruns = m.nruns as usize;
     let hdr = core::mem::size_of::<RunMerge>();
-    let curs = own.add(hdr) as *mut RunCur;
-    let tree = own.add(hdr + nruns * core::mem::size_of::<RunCur>()) as *mut u32;
+    let curs = own.wrapping_add(hdr) as *mut RunCur;
+    let tree = own.wrapping_add(hdr + nruns * core::mem::size_of::<RunCur>()) as *mut u32;
     while m.heap_len > 0 {
         // D2217: the abort byte every 1024 rows (a cancel, a terminate or the postmaster's quit ends the drain); a consumer
         // that never checks (a count) otherwise reads a large spill to its end first
         if m.emitted & 1023 == 1023 && crate::util::interrupted(ctx) {
             return CANCELLED;
         }
-        let r = *tree as usize;
-        let c = &mut *curs.add(r);
+        let r = *crate::view::raw_ref(tree) as usize;
+        let c = &mut *crate::view::raw_mut(curs.wrapping_add(r));
         let n = rec_len(m, at(own, c, c.pos));
         if n == 0 && var_off(m).is_some() {
             return unsupported(UNSUPPORTED_SCRATCH); // D2217: a corrupt run that never advances (merge_pass's guard)
@@ -553,27 +562,28 @@ unsafe fn drain_rows(ctx: *mut Ctx, own: *mut u8, cmp: Cmp<'_>, emit_row: EmitRo
             if m._pad[1] != 0 {
                 return HOST_STOP;
             }
-            (*ctx).resume = resume::word(resume::EMIT, MERGING | (m.emitted & (MERGING - 1)));
+            crate::view::raw_mut(ctx).resume =
+                resume::word(resume::EMIT, MERGING | (m.emitted & (MERGING - 1)));
             return suspend(crate::util::out_count(ctx) == 0);
         }
     }
     if m._pad[1] == 0 {
-        (*ctx).resume = gravity_abi::ctx::RESUME_NONE;
+        crate::view::raw_mut(ctx).resume = gravity_abi::ctx::RESUME_NONE;
     }
     DONE
 }
 /// The head record is whole in the buffer (a variable record's length word first, then its bytes).
-unsafe fn head_ready(m: &RunMerge, own: *mut u8, c: &RunCur) -> bool {
+fn head_ready(m: &RunMerge, own: *mut u8, c: &RunCur) -> bool {
     let avail = (c.len - c.pos) as usize;
     avail >= m.rec as usize && avail >= rec_len(m, at(own, c, c.pos))
 }
 /// Refill a run's buffer (the unread tail first); false when the run is over. D1327: a record longer than the buffer
 /// grows the run's buffer past the region (`grow`), never `UNSUPPORTED_SCRATCH`.
-unsafe fn fill(ctx: *mut Ctx, own: *mut u8, m: &mut RunMerge, c: &mut RunCur) -> Result<bool, i64> {
+fn fill(ctx: *mut Ctx, own: *mut u8, m: &mut RunMerge, c: &mut RunCur) -> Result<bool, i64> {
     let rec = m.rec as usize;
     let tail = (c.len - c.pos) as usize;
     if tail > 0 {
-        core::ptr::copy(at(own, c, c.pos), at(own, c, 0), tail);
+        crate::view::copy(at(own, c, c.pos), at(own, c, 0), tail);
     }
     c.pos = 0;
     c.len = tail as u32;
@@ -616,7 +626,7 @@ unsafe fn fill(ctx: *mut Ctx, own: *mut u8, m: &mut RunMerge, c: &mut RunCur) ->
 /// D1327: a run's buffer grown to hold a record of `need` bytes (PG lets one tuple pass work_mem): a buffer drawn past
 /// the region (`SPILL_MERGE_BIG`, held until the statement's end), the unread bytes moved into it.
 #[cold]
-unsafe fn grow(
+fn grow(
     ctx: *mut Ctx,
     own: *mut u8,
     m: &mut RunMerge,
@@ -632,14 +642,14 @@ unsafe fn grow(
     if p.is_null() {
         return Err(ERROR);
     }
-    core::ptr::copy_nonoverlapping(at(own, c, 0), p, c.len as usize);
+    crate::view::copy_nonoverlapping(at(own, c, 0), p, c.len as usize);
     (c.big, c.off, c.cap) = (p as u64, p as i64 - own as i64, cap as u32);
     m.big_seen = 1;
     Ok(())
 }
 /// D1327: a fill into a big buffer: the fills based at it for the one read, then at the region again.
 #[cold]
-unsafe fn fill_big(ctx: *mut Ctx, own: *mut u8, c: &RunCur, cap: i64) -> i64 {
+fn fill_big(ctx: *mut Ctx, own: *mut u8, c: &RunCur, cap: i64) -> i64 {
     if spill(ctx, SPILL_RUN_BASE, c.big as i64) < 0 {
         return ERROR;
     }
@@ -657,8 +667,11 @@ const NONE: u32 = u32::MAX;
 /// Run `a`'s play beats run `b`'s: by the heads' keys, an exhausted run past every key, the run
 /// index last (a stable merge).
 #[inline(always)]
-unsafe fn less(own: *mut u8, curs: *mut RunCur, a: u32, b: u32, cmp: Cmp<'_>) -> bool {
-    let (ca, cb) = (&*curs.add(a as usize), &*curs.add(b as usize));
+fn less(own: *mut u8, curs: *mut RunCur, a: u32, b: u32, cmp: Cmp<'_>) -> bool {
+    let (ca, cb) = (
+        crate::view::raw_ref(curs.wrapping_add(a as usize)),
+        crate::view::raw_ref(curs.wrapping_add(b as usize)),
+    );
     match (ca.len == 0, cb.len == 0) {
         (true, true) => a < b,
         (true, false) => false,
@@ -671,7 +684,7 @@ unsafe fn less(own: *mut u8, curs: *mut RunCur, a: u32, b: u32, cmp: Cmp<'_>) ->
     }
 }
 /// The tree of losers over `nruns` leaves (`tree[0]` the winner, `tree[1..]` the internal nodes, leaf `r` under node `(r + nruns) / 2`): run `r`'s play walks up from its leaf, the loser of every match staying at the node and the winner going on; the first arrival at an empty node waits.
-unsafe fn tree_insert(
+fn tree_insert(
     own: *mut u8,
     curs: *mut RunCur,
     tree: *mut u32,
@@ -682,21 +695,21 @@ unsafe fn tree_insert(
     let mut cur = r;
     let mut node = (r as usize + nruns) / 2;
     while node > 0 {
-        let held = *tree.add(node);
+        let held = *crate::view::raw_ref(tree.wrapping_add(node));
         if held == NONE {
-            *tree.add(node) = cur;
+            *crate::view::raw_mut(tree.wrapping_add(node)) = cur;
             return;
         }
         if less(own, curs, held, cur, cmp) {
-            *tree.add(node) = cur;
+            *crate::view::raw_mut(tree.wrapping_add(node)) = cur;
             cur = held;
         }
         node /= 2;
     }
-    *tree = cur;
+    *crate::view::raw_mut(tree) = cur;
 }
 /// The winner's head moved (or its run ended): replay its leaf's path, four matches at 16 runs.
-unsafe fn tree_replay(
+fn tree_replay(
     own: *mut u8,
     curs: *mut RunCur,
     tree: *mut u32,
@@ -707,12 +720,12 @@ unsafe fn tree_replay(
     let mut cur = r;
     let mut node = (r as usize + nruns) / 2;
     while node > 0 {
-        let held = *tree.add(node);
+        let held = *crate::view::raw_ref(tree.wrapping_add(node));
         if less(own, curs, held, cur, cmp) {
-            *tree.add(node) = cur;
+            *crate::view::raw_mut(tree.wrapping_add(node)) = cur;
             cur = held;
         }
         node /= 2;
     }
-    *tree = cur;
+    *crate::view::raw_mut(tree) = cur;
 }

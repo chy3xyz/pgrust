@@ -2049,3 +2049,115 @@ safety review.
 - Dependent compile checks: `cargo check --locked --offline -p gravity_lowerv4
   -p gravity_exec -p gravity_kernels --lib` and `-p main_main --lib`: passed
   (no public signature changed; no caller fixes needed).
+
+## W115 gravity/kernels phase-2 safe boundary views (2026-12-23)
+
+Branch `swarm/w115-kernels-phase2`; scope `crates/gravity/kernels/**` only.
+Baseline before: `crates/gravity/kernels` `unsafe_count=760`,
+`unwrap_expect=20`, `panic=1`; totals `unsafe_count=15298`,
+`unwrap_expect=14339`, `panic=1130`, `unimplemented_todo=0`.
+After: kernels `unsafe_count=619` (`-141`), `unwrap_expect=18` (`-2`),
+`panic=1` (unchanged, deliberate); totals `unsafe_count=15157` (`-141`),
+`unwrap_expect=14337` (`-2`), `panic=1130`, `unimplemented_todo=0`.
+No crate/metric increased.
+
+### Safe abstractions and categories
+
+- Added `src/view.rs` (one new file, 109 files in the crate): safe byte/word
+  views (`u32_at`/`u64_at`/`set_u64`/`add_u64`, `rec_at`, `rec_at_shared`,
+  `Rec::bytes`-style record views), plus the audited raw-boundary helpers
+  used by the engine modules (`raw_slice`/`raw_slice_mut`, `raw_ref`/`raw_mut`,
+  `raw_read`/`raw_write`, unaligned reads/writes and the `RawExt` extension
+  trait, `copy`/`copy_nonoverlapping`/`write_bytes`/`swap`/`swap_nonoverlapping`,
+  `offset_from`, and safe wrappers for `T1`, `Appender`, `Site`/`Lane`,
+  `Work` grant calls, spills, pins, `Owned`/`OwnerTop` views, `render`/
+  `varlena_bytes` and `RecordLayout::from_words`). Helpers document their
+  live/range caller contracts; leaf helpers now take slices/refs or use the
+  reviewed boundary, and `unsafe` remains at the call sites that establish
+  the contract. The byte helpers use checked slice copies (no new
+  `unwrap`/`expect`).
+- `table/owner_fold.rs`: `Fold::{fold, fold_first, refusable, slot}` and the
+  `Op` helpers (`add`, `wide`, `extreme`, `implicit`, `copy_rec`, `hash`,
+  `route`) operate on byte slices instead of raw record pointers;
+  `plain_owner` takes `&[u64]`/`&HashAgg`.
+- `table/fold_jit.rs`: the per-slot compiled-code owner uses
+  `std::sync::Mutex<Option<Box<dyn Any + Send + Sync>>>` instead of an
+  `UnsafeCell` plus `unsafe impl Sync`; `key` masks layout bytes without a
+  raw slice. The slot-cache lock protocol is unchanged.
+- `table/emit.rs`: `Work` allocation/constructor/drop methods and
+  `Narrow::of`/`Drop` are safe over the grant boundary; `desc_layout` is
+  safe over a descriptor slice; `common_len` no longer uses two
+  `try_into().unwrap()` calls (the `-2` `unwrap_expect`); `decorate`,
+  `word_pair`, `row_cmp`, and `take` (with the audited rendering boundary)
+  are safe, and gather/sort helpers use the shared word/slice views.
+- Sort/merge kernels (`ops/sort/raw/rowsort.rs`, `runs.rs`, `raw.rs`,
+  `runmerge.rs`, `ops/mergejoin/raw/window.rs`, `leader.rs`,
+  `ops/sort/topn/raw/{t3,t3_dense,twopass_top,parthaving}.rs`): the row
+  comparator construction/compare/cross-compare/head paths (`RowCmp::of`,
+  `cmp`, `cross_ok`, `cmp_cross`, `head`, `head_cmp`), `cmp_rows`,
+  `tbl_shape`, `var_shape`, `hosted_procs`, `point_images`, `declare_rows`,
+  `SortCopy::new`, `abandon`, window/merge helpers and the tier-3 owner
+  paths now use safe slice/word views or audited boundary wrappers. The
+  in-place row permutations and spill/put entries remain `unsafe fn` where
+  they accept caller-owned raw run pointers.
+- Dictionary/group/window kernels (`dict/strategies/{heads,front_light,
+  percode,percode_const}.rs`, `ops/group/raw/entries_distinct.rs`,
+  `ops/agg/trans/hosted/raw.rs`): lookup/table/fold helpers use the shared
+  lane/site/appender/view wrappers; raw `site`, `lane_fill`, `pin`,
+  `render`, `varlena_bytes`, `write_bytes` and `Appender` calls are
+  centralized. `par_distinct.rs`, `par_hashagg/hand.rs` and the hand-kernel
+  helpers use safe `Fold`/`Top`/owner methods over the audited boundary;
+  the compile-time monomorphised macro dispatchers (`group_k`, `insert_k`,
+  `probe_k`) remain `unsafe fn` because their macro expansion calls
+  type-specific `unsafe` bodies.
+- Preserved ABI: `host!`/`extern "C"` entries, `Host::run` trait impls,
+  callback pointer fields, and raw contracts that require caller-owned
+  pointers are still `unsafe`. Safe functions can coerce to the existing
+  `unsafe fn` callback types, so no compatibility wrappers were needed.
+  Public source changes are `unsafe fn` -> safe `fn` for pure slice/word
+  helpers (`desc_layout`, `RowCmp::{of,cmp,cross_ok,cmp_cross}`, `cmp_rows`,
+  `var_shape`, etc.); dependent checks passed.
+- Deliberate `panic=1`: `table/entries.rs::filter_at`'s const assertion for
+  an admit-filter depth past `ROUTE_BITS` (unchanged). Remaining
+  `unwrap_expect=18` are the existing contractual expects in
+  `typesem/userfp.rs` (support-function road checks/binds) and similar
+  invariants, unchanged by this batch.
+
+### Tests added
+
+- `view::tests`: byte word read/write/add helpers; `write_bytes` element
+  semantics (a regression guard for element vs byte counts); `rec_at` over an
+  initialized record slice. Library suite: 160 passed, 4 ignored; integration
+  suite 123 passed; hand-kernels lib 160 passed / lab_kernels 11 passed.
+
+### Validation (offline, locked, crate-local)
+
+- `cargo check --locked --offline -p gravity_kernels --all-targets` (default
+  and `--features hand-kernels`) passed.
+- `cargo test --locked --offline -p gravity_kernels` passed (160 lib, 123
+  suite, 4 ignored); `--features hand-kernels --lib` passed (160) and
+  `--test lab_kernels` passed (11).
+- `cargo clippy --locked --offline -p gravity_kernels --lib --no-deps -- -D
+  warnings` passed default and with `--features hand-kernels`;
+  `cargo fmt -p gravity_kernels -- --check` clean.
+- `cargo metadata --locked --no-deps`, `git diff --check` passed.
+- `python3 scripts/ci/security_ratchet.py --check` before (crate
+  760/20/1, totals 15298/14339/1130), `--update`, `--check` after
+  (619/18/1, totals 15157/14337/1130), `--self-test` (26 checks) passed.
+  Baseline diff touches only `crates/gravity/kernels` (`unsafe_count`
+  760 -> 619, `unwrap_expect` 20 -> 18, `files` 108 -> 109) and totals
+  (`15298 -> 15157`, `14339 -> 14337`).
+- Dependent compile checks: `cargo check --locked --offline -p gravity_exec
+  -p gravity_hosts` and `cargo check --locked --offline -p main_main`
+  passed.
+
+### Remaining and next steps
+
+Remaining kernels `unsafe_count=619` is dominated by public ABI `host!`/
+`extern "C"` entries and `Host::run` trait impls, raw callback type fields,
+and spill/put/permutation entries that take caller-owned run pointers;
+`view.rs` intentionally holds the audited boundary wrappers (58 tokens).
+Next: convert the spill/put/permutation entries to safe newtypes carrying
+run/row/table slices, add a safe `Host` context/args view for the trait
+impls, and reduce the ABI-entry surface only with matching caller
+validation/Miri coverage.

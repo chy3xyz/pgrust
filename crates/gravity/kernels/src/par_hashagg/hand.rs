@@ -65,13 +65,8 @@ pub(crate) const T1_ACC: u8 = 2;
 /// one the plan let through (`DenseFront::acc_fits`) and the armed share holds both: `(cells, dn, the table's limit)` — laid out
 /// at the region's first touch (the armed `limit` is the share), found again by `T1_ACC`, which
 /// the caller sets once the table is laid out (`T1::at`'s first layout writes the whole header).
-pub(crate) unsafe fn acc_front(
-    own: *mut u8,
-    lo: i64,
-    hi: i64,
-    topk: bool,
-) -> (*mut AccCell, u32, u32) {
-    let t = &mut *(own as *mut T1);
+pub(crate) fn acc_front(own: *mut u8, lo: i64, hi: i64, topk: bool) -> (*mut AccCell, u32, u32) {
+    let t = &mut *crate::view::raw_mut(own as *mut T1);
     let none = (core::ptr::null_mut(), 0, SHARE);
     let Some(dn) = gravity_abi::breaker::DenseFront::domain(lo, hi) else {
         return none;
@@ -83,7 +78,11 @@ pub(crate) unsafe fn acc_front(
     let fb = ((dn as usize * ACC_CELL + 7) & !7) as u32;
     if t.cap != 0 {
         return if t.flags & T1_ACC != 0 {
-            (own.add(t.limit as usize) as *mut AccCell, dn, SHARE)
+            (
+                own.wrapping_add(t.limit as usize) as *mut AccCell,
+                dn,
+                SHARE,
+            )
         } else {
             none
         };
@@ -94,8 +93,8 @@ pub(crate) unsafe fn acc_front(
     }
     let limit = share - fb;
     // the region past the table may be dirty (a share zeroed over its prefix only)
-    core::ptr::write_bytes(own.add(limit as usize), 0, fb as usize);
-    (own.add(limit as usize) as *mut AccCell, dn, limit)
+    crate::view::write_bytes(own.wrapping_add(limit as usize), 0, fb as usize);
+    (own.wrapping_add(limit as usize) as *mut AccCell, dn, limit)
 }
 
 /// # Safety
@@ -105,28 +104,31 @@ pub unsafe extern "C-unwind" fn par_hashagg(ctx: *mut Ctx) -> i64 {
     if range_seek(ctx, 0) < 0 {
         return ERROR;
     }
-    let p = params_of(core::slice::from_raw_parts((*ctx).params.ptr(), NPARAMS));
+    let p = params_of(crate::view::raw_slice(
+        crate::view::raw_mut(ctx).params.ptr(),
+        NPARAMS,
+    ));
     let own = partial(ctx);
     let (acc, dn, limit) = acc_front(own, p.lo, p.hi, p.n > 0);
     if std::env::var_os("PGROUPDENSE_TRACE").is_some() {
-        let t = &*(own as *const T1);
-        eprintln!("pgroupdense: lo={} hi={} n={} bits={} ordered={} width={} acc={:?} dn={} limit={} t.cap={} t.flags={} t.limit={}", p.lo, p.hi, p.n, p.bits, p.ordered, (*ctx).width, acc, dn, limit, t.cap, t.flags, t.limit);
+        let t = crate::view::raw_ref(own as *const T1);
+        eprintln!("pgroupdense: lo={} hi={} n={} bits={} ordered={} width={} acc={:?} dn={} limit={} t.cap={} t.flags={} t.limit={}", p.lo, p.hi, p.n, p.bits, p.ordered, crate::view::raw_mut(ctx).width, acc, dn, limit, t.cap, t.flags, t.limit);
     }
     // the partition count: the plan's, floored at 64 for a section of width 8 or more (ruling 12)
-    let pbits = gravity_abi::breaker::opened_bits(p.bits, (*ctx).width, false);
+    let pbits = gravity_abi::breaker::opened_bits(p.bits, crate::view::raw_mut(ctx).width, false);
     // a raw pointer: the spill host rewrites the pool mid-fold
-    let table = T1::at(own, &LAYOUT, pbits, t1_default_bytes(), limit) as *mut T1;
+    let table = crate::view::t1_at(own, &LAYOUT, pbits, t1_default_bytes(), limit) as *mut T1;
     if !acc.is_null() {
-        (*table).flags |= T1_ACC;
+        crate::view::raw_mut(table).flags |= T1_ACC;
     }
     // append from row 0 when the group estimate behind the partition count is past `ADAPT_FACTOR` × the slots (a zone bound keeps the table)
     let est = (1u64 << p.bits) * (512 << 10) / REC as u64;
-    if p.n == 0 && est > ADAPT_FACTOR * (*table).cap as u64 {
-        (*table).flags |= T1_BYPASS;
+    if p.n == 0 && est > ADAPT_FACTOR * crate::view::raw_mut(table).cap as u64 {
+        crate::view::raw_mut(table).flags |= T1_BYPASS;
     }
-    let bypass = (*table).flags & T1_BYPASS != 0;
+    let bypass = crate::view::raw_mut(table).flags & T1_BYPASS != 0;
     let bound = if p.n > 0 {
-        (*table)
+        (*crate::view::raw_ref(table))
             .nth_smallest_key(0, p.n as usize)
             .unwrap_or(i64::MAX)
     } else {
@@ -155,7 +157,7 @@ pub unsafe extern "C-unwind" fn par_hashagg(ctx: *mut Ctx) -> i64 {
                     return e;
                 }
                 if p.n == 0 {
-                    while !T1::drain(table) {
+                    while !crate::view::t1_drain(table) {
                         if let Err(e) = st.flush() {
                             return e;
                         }
@@ -195,19 +197,19 @@ pub(crate) struct Fold {
 
 impl Fold {
     /// The buffers to the files (the table drained with them); the pool reset.
-    unsafe fn flush(&mut self) -> Result<(), i64> {
-        if crate::util::spill(self.ctx, SPILL_SCATTER, self.pbits as i64) < 0 {
+    fn flush(&mut self) -> Result<(), i64> {
+        if crate::view::spill(self.ctx, SPILL_SCATTER, self.pbits as i64) < 0 {
             return Err(ERROR);
         }
         self.last_rec = core::ptr::null_mut();
         Ok(())
     }
 
-    unsafe fn switch_to_append(&mut self) -> Result<(), i64> {
-        while !T1::drain(self.table) {
+    fn switch_to_append(&mut self) -> Result<(), i64> {
+        while !crate::view::t1_drain(self.table) {
             self.flush()?;
         }
-        (*self.table).flags |= T1_BYPASS;
+        crate::view::raw_mut(self.table).flags |= T1_BYPASS;
         self.bypass = true;
         Ok(())
     }
@@ -215,18 +217,18 @@ impl Fold {
     /// The record of `key`: found or opened at its home pair (the home's occupant evicted into its
     /// buffer on a miss), or appended behind a run collapse (the bypass); a full pool flushes first.
     #[inline(always)]
-    unsafe fn record(&mut self, key: i64) -> Result<*mut u8, i64> {
+    fn record(&mut self, key: i64) -> Result<*mut u8, i64> {
         let keys = [key as u64];
         if self.bypass {
             if !self.last_rec.is_null() && self.last == keys[0] {
                 return Ok(self.last_rec);
             }
             let part = KeyHash::of(&keys).part(self.pbits as u32);
-            let r = match T1::append_new(self.table, part, &keys) {
+            let r = match crate::view::t1_append_new(self.table, part, &keys) {
                 Some(r) => r,
                 None => {
                     self.flush()?;
-                    T1::append_new(self.table, part, &keys)
+                    crate::view::t1_append_new(self.table, part, &keys)
                         .ok_or(unsupported(UNSUPPORTED_SCRATCH))?
                 }
             };
@@ -235,66 +237,74 @@ impl Fold {
             return Ok(r);
         }
         let hash = KeyHash::of(&keys);
-        if let Some(p) = T1::probe(self.table, &keys, hash) {
+        if let Some(p) = crate::view::t1_probe(self.table, &keys, hash) {
             return Ok(p);
         }
-        let home = (*self.table).home(hash);
-        if !T1::evict(self.table, home) {
+        let home = crate::view::raw_mut(self.table).home(hash);
+        if !crate::view::t1_evict(self.table, home) {
             // the flush drained the table: the home is empty now
             self.flush()?;
-            return T1::probe(self.table, &keys, hash).ok_or(unsupported(UNSUPPORTED_SCRATCH));
+            return crate::view::t1_probe(self.table, &keys, hash)
+                .ok_or(unsupported(UNSUPPORTED_SCRATCH));
         }
-        let r = T1::open_at(self.table, home, &keys);
-        if (*self.table).observe() {
+        let r = crate::view::t1_open_at(self.table, home, &keys);
+        if crate::view::raw_mut(self.table).observe() {
             // the record just opened is drained with the rest; it reopens in its buffer
             let mut tmp = [0u8; REC];
-            core::ptr::copy_nonoverlapping(r, tmp.as_mut_ptr(), REC);
+            crate::view::copy_nonoverlapping(r, tmp.as_mut_ptr(), REC);
             self.switch_to_append()?;
             let part = hash.part(self.pbits as u32);
-            let dst = match T1::reserve_for(self.table, part) {
+            let dst = match crate::view::t1_reserve_for(self.table, part) {
                 Some(d) => d,
                 None => {
                     self.flush()?;
-                    T1::reserve_for(self.table, part).ok_or(unsupported(UNSUPPORTED_SCRATCH))?
+                    crate::view::t1_reserve_for(self.table, part)
+                        .ok_or(unsupported(UNSUPPORTED_SCRATCH))?
                 }
             };
-            core::ptr::copy_nonoverlapping(tmp.as_ptr(), dst, REC);
+            crate::view::copy_nonoverlapping(tmp.as_ptr(), dst, REC);
             return Ok(dst);
         }
         Ok(r)
     }
 
     /// Every pending accumulator cell into its record, the cell zeroed behind it.
-    unsafe fn flush_acc(&mut self) -> Result<(), i64> {
+    fn flush_acc(&mut self) -> Result<(), i64> {
         if self.acc.is_null() {
             return Ok(());
         }
         for d in 0..self.dn as usize {
-            let c = self.acc.add(d);
-            if (*c).cnt == 0 {
+            let c = self.acc.wrapping_add(d);
+            if crate::view::raw_mut(c).cnt == 0 {
                 continue;
             }
             let r = self.record(self.lo + d as i64)?;
-            *(r.add(OFF_SUM) as *mut i64) =
-                (*(r.add(OFF_SUM) as *const i64)).wrapping_add((*c).sum);
-            *(r.add(OFF_CNT) as *mut i64) =
-                (*(r.add(OFF_CNT) as *const i64)).wrapping_add((*c).cnt);
-            let nn = if self.nn_live { (*c).nn } else { (*c).cnt };
-            *r.add(OFF_VALID) |= ((nn > 0) as u8) | 2;
-            *c = AccCell::default();
+            *crate::view::raw_mut(r.wrapping_add(OFF_SUM) as *mut i64) =
+                (*crate::view::raw_ref(r.wrapping_add(OFF_SUM) as *const i64))
+                    .wrapping_add(crate::view::raw_mut(c).sum);
+            *crate::view::raw_mut(r.wrapping_add(OFF_CNT) as *mut i64) =
+                (*crate::view::raw_ref(r.wrapping_add(OFF_CNT) as *const i64))
+                    .wrapping_add(crate::view::raw_mut(c).cnt);
+            let nn = if self.nn_live {
+                crate::view::raw_mut(c).nn
+            } else {
+                crate::view::raw_mut(c).cnt
+            };
+            *crate::view::raw_mut(r.wrapping_add(OFF_VALID)) |= ((nn > 0) as u8) | 2;
+            *crate::view::raw_mut(c) = AccCell::default();
         }
         self.nn_live = false;
         Ok(())
     }
 
     /// The first window with a nullable value lane: `nn` becomes explicit (= `cnt` so far).
-    unsafe fn live_nn(&mut self) {
+    fn live_nn(&mut self) {
         if self.nn_live {
             return;
         }
         for d in 0..self.dn as usize {
-            let c = self.acc.add(d);
-            (*c).nn = (*c).cnt;
+            let c = self.acc.wrapping_add(d);
+            crate::view::raw_mut(c).nn = crate::view::raw_mut(c).cnt;
         }
         self.nn_live = true;
     }
@@ -326,17 +336,17 @@ pub(crate) unsafe fn group_dense<K: Cell, V: Cell>(
         // the open run `(rk, rs, rc)`: `rk` is in the domain while `rc > 0` (no int4 key is i64::MIN)
         let (mut rk, mut rs, mut rc) = (i64::MIN, 0i64, 0i64);
         for j in from..to {
-            let key = (*kp.add(j as usize)).i32() as i64;
-            let v = (*vp.add(j as usize)).i64();
+            let key = (*crate::view::raw_ref(kp.wrapping_add(j as usize))).i32() as i64;
+            let v = (*crate::view::raw_ref(vp.wrapping_add(j as usize))).i64();
             if key == rk {
                 rs = rs.wrapping_add(v);
                 rc += 1;
                 continue;
             }
             if rc != 0 {
-                let c = cells.add(rk.wrapping_sub(lo) as usize);
-                (*c).sum = (*c).sum.wrapping_add(rs);
-                (*c).cnt += rc;
+                let c = cells.wrapping_add(rk.wrapping_sub(lo) as usize);
+                crate::view::raw_mut(c).sum = crate::view::raw_mut(c).sum.wrapping_add(rs);
+                crate::view::raw_mut(c).cnt += rc;
             }
             let d = key.wrapping_sub(lo) as u64;
             if d < dn {
@@ -350,9 +360,9 @@ pub(crate) unsafe fn group_dense<K: Cell, V: Cell>(
             }
         }
         if rc != 0 {
-            let c = cells.add(rk.wrapping_sub(lo) as usize);
-            (*c).sum = (*c).sum.wrapping_add(rs);
-            (*c).cnt += rc;
+            let c = cells.wrapping_add(rk.wrapping_sub(lo) as usize);
+            crate::view::raw_mut(c).sum = crate::view::raw_mut(c).sum.wrapping_add(rs);
+            crate::view::raw_mut(c).cnt += rc;
         }
         s.rows_out += (to - from) as u64;
         return 0;
@@ -366,16 +376,20 @@ pub(crate) unsafe fn group_dense<K: Cell, V: Cell>(
         if !lk.is_valid(i) {
             continue;
         }
-        let key = (*kp.add(i)).i32() as i64;
+        let key = (*crate::view::raw_ref(kp.wrapping_add(i))).i32() as i64;
         let valid = lv.is_valid(i);
-        let v = if valid { (*vp.add(i)).i64() } else { 0 };
+        let v = if valid {
+            (*crate::view::raw_ref(vp.wrapping_add(i))).i64()
+        } else {
+            0
+        };
         out += 1;
         let d = key.wrapping_sub(lo) as u64;
         if d < dn {
-            let c = cells.add(d as usize);
-            (*c).sum = (*c).sum.wrapping_add(v);
-            (*c).cnt += 1;
-            (*c).nn += valid as i64;
+            let c = cells.wrapping_add(d as usize);
+            crate::view::raw_mut(c).sum = crate::view::raw_mut(c).sum.wrapping_add(v);
+            crate::view::raw_mut(c).cnt += 1;
+            crate::view::raw_mut(c).nn += valid as i64;
         } else if let Err(e) = add_outside(st, key, v, valid) {
             s.rows_out += out;
             return e;
@@ -387,13 +401,15 @@ pub(crate) unsafe fn group_dense<K: Cell, V: Cell>(
 
 /// A key outside the dense domain: its record through the hashed path.
 #[inline(never)]
-pub(crate) unsafe fn add_outside(st: &mut Fold, key: i64, v: i64, valid: bool) -> Result<(), i64> {
+pub(crate) fn add_outside(st: &mut Fold, key: i64, v: i64, valid: bool) -> Result<(), i64> {
     let r = st.record(key)?;
     if valid {
-        *(r.add(OFF_SUM) as *mut i64) = (*(r.add(OFF_SUM) as *const i64)).wrapping_add(v);
+        *crate::view::raw_mut(r.wrapping_add(OFF_SUM) as *mut i64) =
+            (*crate::view::raw_ref(r.wrapping_add(OFF_SUM) as *const i64)).wrapping_add(v);
     }
-    *(r.add(OFF_CNT) as *mut i64) = (*(r.add(OFF_CNT) as *const i64)).wrapping_add(1);
-    *r.add(OFF_VALID) |= (valid as u8) | 2;
+    *crate::view::raw_mut(r.wrapping_add(OFF_CNT) as *mut i64) =
+        (*crate::view::raw_ref(r.wrapping_add(OFF_CNT) as *const i64)).wrapping_add(1);
+    *crate::view::raw_mut(r.wrapping_add(OFF_VALID)) |= (valid as u8) | 2;
     Ok(())
 }
 
@@ -416,12 +432,16 @@ pub(crate) unsafe fn group<K: Cell, V: Cell>(
         if !lk.is_valid(i) {
             continue;
         }
-        let key = (*kp.add(i)).i32() as i64;
+        let key = (*crate::view::raw_ref(kp.wrapping_add(i))).i32() as i64;
         if key > st.bound {
             continue;
         }
         let valid = lv.is_valid(i);
-        let v = if valid { (*vp.add(i)).i64() } else { 0 };
+        let v = if valid {
+            (*crate::view::raw_ref(vp.wrapping_add(i))).i64()
+        } else {
+            0
+        };
         out += 1;
         let r = match st.record(key) {
             Ok(r) => r,
@@ -431,10 +451,12 @@ pub(crate) unsafe fn group<K: Cell, V: Cell>(
             }
         };
         if valid {
-            *(r.add(OFF_SUM) as *mut i64) = (*(r.add(OFF_SUM) as *const i64)).wrapping_add(v);
+            *crate::view::raw_mut(r.wrapping_add(OFF_SUM) as *mut i64) =
+                (*crate::view::raw_ref(r.wrapping_add(OFF_SUM) as *const i64)).wrapping_add(v);
         }
-        *(r.add(OFF_CNT) as *mut i64) = (*(r.add(OFF_CNT) as *const i64)).wrapping_add(1);
-        *r.add(OFF_VALID) |= (valid as u8) | 2;
+        *crate::view::raw_mut(r.wrapping_add(OFF_CNT) as *mut i64) =
+            (*crate::view::raw_ref(r.wrapping_add(OFF_CNT) as *const i64)).wrapping_add(1);
+        *crate::view::raw_mut(r.wrapping_add(OFF_VALID)) |= (valid as u8) | 2;
     }
     s.rows_out += out;
     0
@@ -478,7 +500,7 @@ pub(crate) fn owner_params(params: &[u64]) -> Params {
 
 pub(crate) fn owner_min(params: *const u64, _owners: u32) -> u64 {
     // SAFETY: `NPARAMS` plan words.
-    let p = unsafe { owner_params(core::slice::from_raw_parts(params, NPARAMS)) };
+    let p = owner_params(crate::view::raw_slice(params, NPARAMS));
     let table = HASHAGG_HDR + 64 * REC;
     if p.n > 0 {
         return (topk_table_off(p.n as usize) + table) as u64;
@@ -488,8 +510,8 @@ pub(crate) fn owner_min(params: *const u64, _owners: u32) -> u64 {
     RUN_OFF as u64 + (est * REC as u64).max(2 * table as u64)
 }
 
-pub(crate) unsafe fn owner_open(params: *const u64, owner: *mut u8, bytes: usize) -> i64 {
-    let p = owner_params(core::slice::from_raw_parts(params, NPARAMS));
+pub(crate) fn owner_open(params: *const u64, owner: *mut u8, bytes: usize) -> i64 {
+    let p = owner_params(crate::view::raw_slice(params, NPARAMS));
     let table_off = if p.n > 0 {
         topk_table_off(p.n as usize)
     } else {
@@ -498,7 +520,7 @@ pub(crate) unsafe fn owner_open(params: *const u64, owner: *mut u8, bytes: usize
     if table_off + HASHAGG_HDR + 2 * REC > bytes {
         return unsupported(UNSUPPORTED_SCRATCH);
     }
-    *(owner as *mut OwnerTop) = OwnerTop {
+    *crate::view::raw_mut(owner as *mut OwnerTop) = OwnerTop {
         len: 0,
         n: p.n,
         table_off: table_off as u32,
@@ -526,15 +548,15 @@ pub(crate) unsafe fn owner_reduce(
     _cand: *const u32,
     _ncand: i64,
 ) -> i64 {
-    let p = owner_params(core::slice::from_raw_parts(params, NPARAMS));
-    let h = &mut *(owner as *mut OwnerTop);
-    let t = &mut *(table as *mut HashAgg);
+    let p = owner_params(crate::view::raw_slice(params, NPARAMS));
+    let h = &mut *crate::view::raw_mut(owner as *mut OwnerTop);
+    let t = &mut *crate::view::raw_mut(table as *mut HashAgg);
     h.groups += t.len as u64;
     h.records += t.len as u64;
     if p.n > 0 {
         let mut top = Top {
-            base: owner.add(OWNERTOP_HDR),
-            heap: owner.add(OWNERTOP_HDR + p.n as usize * REC) as *mut u32,
+            base: owner.wrapping_add(OWNERTOP_HDR),
+            heap: owner.wrapping_add(OWNERTOP_HDR + p.n as usize * REC) as *mut u32,
             n: p.n as usize,
             len: h.len as usize,
         };
@@ -564,13 +586,13 @@ pub(crate) unsafe fn owner_reduce(
     for i in 0..t.cap as usize {
         let r = t.record(i);
         if r.used() {
-            core::ptr::copy_nonoverlapping(r.as_ptr(), owner.add(off + m * REC), REC);
+            crate::view::copy_nonoverlapping(r.as_ptr(), owner.wrapping_add(off + m * REC), REC);
             m += 1;
         }
     }
-    let dir = owner.add(DIR_OFF) as *mut u32;
-    *dir.add(2 * runs) = off as u32;
-    *dir.add(2 * runs + 1) = m as u32;
+    let dir = owner.wrapping_add(DIR_OFF) as *mut u32;
+    *crate::view::raw_mut(dir.wrapping_add(2 * runs)) = off as u32;
+    *crate::view::raw_mut(dir.wrapping_add(2 * runs + 1)) = m as u32;
     h.worst = runs as u32 + 1;
     h.total += (m * REC) as u64;
     h.len += m as u32;
@@ -579,14 +601,14 @@ pub(crate) unsafe fn owner_reduce(
 
 /// After the owner's last partition: a top-k owner's index heap sorted key-ascending.
 pub(crate) unsafe fn owner_end(params: *const u64, owner: *mut u8) -> i64 {
-    let p = owner_params(core::slice::from_raw_parts(params, NPARAMS));
+    let p = owner_params(crate::view::raw_slice(params, NPARAMS));
     if p.n == 0 {
         return 0;
     }
-    let h = &*(owner as *const OwnerTop);
+    let h = crate::view::raw_ref(owner as *const OwnerTop);
     Top {
-        base: owner.add(OWNERTOP_HDR),
-        heap: owner.add(OWNERTOP_HDR + p.n as usize * REC) as *mut u32,
+        base: owner.wrapping_add(OWNERTOP_HDR),
+        heap: owner.wrapping_add(OWNERTOP_HDR + p.n as usize * REC) as *mut u32,
         n: p.n as usize,
         len: h.len as usize,
     }
@@ -595,8 +617,8 @@ pub(crate) unsafe fn owner_end(params: *const u64, owner: *mut u8) -> i64 {
 }
 
 #[inline(always)]
-pub(crate) unsafe fn key_at(p: *const u8) -> i64 {
-    *(p as *const i64)
+pub(crate) fn key_at(p: *const u8) -> i64 {
+    *crate::view::raw_ref(p as *const i64)
 }
 
 /// The `n` smallest keys so far: kept copies over `base`, an index heap whose root is the largest kept key.
@@ -612,8 +634,8 @@ impl Top {
         self.base.wrapping_add(i * REC)
     }
 
-    unsafe fn key(&self, hi: usize) -> i64 {
-        key_at(self.at(*self.heap.add(hi) as usize))
+    fn key(&self, hi: usize) -> i64 {
+        key_at(self.at(*crate::view::raw_ref(self.heap.wrapping_add(hi)) as usize))
     }
 
     unsafe fn offer(&mut self, r: *const u8) {
@@ -623,11 +645,11 @@ impl Top {
             if key_at(r) >= self.key(0) {
                 return;
             }
-            *self.heap as usize
+            *crate::view::raw_ref(self.heap) as usize
         };
-        core::ptr::copy_nonoverlapping(r, self.at(slot), REC);
+        crate::view::copy_nonoverlapping(r, self.at(slot), REC);
         if slot == self.len {
-            *self.heap.add(self.len) = slot as u32;
+            *crate::view::raw_mut(self.heap.wrapping_add(self.len)) = slot as u32;
             self.len += 1;
             self.sift_up(self.len - 1);
         } else {
@@ -636,7 +658,7 @@ impl Top {
     }
 
     unsafe fn swap(&mut self, i: usize, j: usize) {
-        core::ptr::swap(self.heap.add(i), self.heap.add(j));
+        core::ptr::swap(self.heap.wrapping_add(i), self.heap.wrapping_add(j));
     }
 
     unsafe fn sift_up(&mut self, mut i: usize) {
@@ -683,8 +705,11 @@ impl Top {
 /// `ctx` is laid out per `programs::par_hashagg` with `partial` at the owners' results (`TABLE_OWNED`:
 /// the `W` owners' or the width-1 arm's one).
 pub unsafe extern "C-unwind" fn par_hashagg_emit(ctx: *mut Ctx) -> i64 {
-    let word = (*ctx).resume;
-    let p = params_of(core::slice::from_raw_parts((*ctx).params.ptr(), NPARAMS));
+    let word = crate::view::raw_mut(ctx).resume;
+    let p = params_of(crate::view::raw_slice(
+        crate::view::raw_mut(ctx).params.ptr(),
+        NPARAMS,
+    ));
     let own = partial(ctx);
     if table_kind(own) != TABLE_OWNED {
         return unsupported(UNSUPPORTED_SHAPE);
@@ -708,7 +733,7 @@ pub(crate) unsafe fn emit_record(ctx: *mut Ctx, r: &Rec<'_>) -> i64 {
 /// ordered form k-way merges every owner's runs (its heap and positions in owner 0's table space,
 /// so a stop resumes it); an unordered one drains the runs in order, resumable at `(run, record)`.
 pub(crate) unsafe fn emit_owned(ctx: *mut Ctx, own: *mut u8, p: &Params, word: i64) -> i64 {
-    let o = Owned::view(own);
+    let o = crate::view::owned_view(own);
     let w = o.nowners as usize;
     if w > MAX_OWNERS {
         return unsupported(UNSUPPORTED_SCRATCH);
@@ -718,12 +743,15 @@ pub(crate) unsafe fn emit_owned(ctx: *mut Ctx, own: *mut u8, p: &Params, word: i
         for _ in 0..p.n as usize {
             let (mut best, mut bk) = (usize::MAX, i64::MAX);
             for (j, pj) in pos.iter().enumerate().take(w) {
-                let h = OwnerTop::view(o.owner(j));
+                let h = crate::view::owner_top_view(o.owner(j));
                 if *pj >= h.len as usize {
                     continue;
                 }
-                let heap = h.records().add(p.n as usize * REC) as *const u32;
-                let k = key_at(h.records().add(*heap.add(*pj) as usize * REC));
+                let heap = h.records().wrapping_add(p.n as usize * REC) as *const u32;
+                let k = key_at(
+                    h.records()
+                        .wrapping_add(*crate::view::raw_ref(heap.wrapping_add(*pj)) as usize * REC),
+                );
                 if best == usize::MAX || k < bk {
                     best = j;
                     bk = k;
@@ -732,10 +760,12 @@ pub(crate) unsafe fn emit_owned(ctx: *mut Ctx, own: *mut u8, p: &Params, word: i
             if best == usize::MAX {
                 break;
             }
-            let h = OwnerTop::view(o.owner(best));
-            let heap = h.records().add(p.n as usize * REC) as *const u32;
-            let r = Rec::at(
-                h.records().add(*heap.add(pos[best]) as usize * REC),
+            let h = crate::view::owner_top_view(o.owner(best));
+            let heap = h.records().wrapping_add(p.n as usize * REC) as *const u32;
+            let r = crate::view::rec_at_ptr(
+                h.records().wrapping_add(
+                    *crate::view::raw_ref(heap.wrapping_add(pos[best])) as usize * REC,
+                ),
                 &LAYOUT,
             );
             pos[best] += 1;
@@ -743,23 +773,24 @@ pub(crate) unsafe fn emit_owned(ctx: *mut Ctx, own: *mut u8, p: &Params, word: i
                 return ERROR;
             }
         }
-        (*ctx).resume = RESUME_NONE;
+        crate::view::raw_mut(ctx).resume = RESUME_NONE;
         return if flush(ctx) < 0 { ERROR } else { DONE };
     }
     // the runs, numbered across the owners in owner order
     let mut nruns = 0usize;
     for j in 0..w {
-        nruns += OwnerTop::view(o.owner(j)).worst as usize;
+        nruns += crate::view::owner_top_view(o.owner(j)).worst as usize;
     }
     let run = |g: usize| -> (*mut u8, usize) {
         let mut g = g;
         for j in 0..w {
-            let h = OwnerTop::view(o.owner(j));
+            let h = crate::view::owner_top_view(o.owner(j));
             if g < h.worst as usize {
-                let dir = h.records().add(DIR_OFF - OWNERTOP_HDR) as *const u32;
+                let dir = h.records().wrapping_add(DIR_OFF - OWNERTOP_HDR) as *const u32;
                 return (
-                    o.owner(j).add(*dir.add(2 * g) as usize),
-                    *dir.add(2 * g + 1) as usize,
+                    o.owner(j)
+                        .wrapping_add(*crate::view::raw_ref(dir.wrapping_add(2 * g)) as usize),
+                    *crate::view::raw_ref(dir.wrapping_add(2 * g + 1)) as usize,
                 );
             }
             g -= h.worst as usize;
@@ -778,30 +809,31 @@ pub(crate) unsafe fn emit_owned(ctx: *mut Ctx, own: *mut u8, p: &Params, word: i
         while g < nruns {
             let (base, len) = run(g);
             while i < len {
-                let r = Rec::at(base.add(i * REC), &LAYOUT);
+                let r = crate::view::rec_at_ptr(base.wrapping_add(i * REC), &LAYOUT);
                 i += 1;
                 if emit_record(ctx, &r) == HOST_STOP {
-                    (*ctx).resume = resume::word(resume::EMIT, ((g as u64) << 24) | i as u64);
+                    crate::view::raw_mut(ctx).resume =
+                        resume::word(resume::EMIT, ((g as u64) << 24) | i as u64);
                     return suspend(crate::util::out_count(ctx) == 0);
                 }
             }
             g += 1;
             i = 0;
         }
-        (*ctx).resume = RESUME_NONE;
+        crate::view::raw_mut(ctx).resume = RESUME_NONE;
         return if flush(ctx) < 0 { ERROR } else { DONE };
     }
     // the k-way merge's state: `heap_len`, then `heap[nruns]` and `pos[nruns]` in owner 0's table space
-    let h0 = OwnerTop::view(o.owner(0));
-    let state = o.owner(0).add(h0.table_off as usize) as *mut u32;
+    let h0 = crate::view::owner_top_view(o.owner(0));
+    let state = o.owner(0).wrapping_add(h0.table_off as usize) as *mut u32;
     if h0.table_off as usize + 4 + 8 * nruns > o.owner_bytes as usize {
         return unsupported(UNSUPPORTED_SCRATCH);
     }
-    let heap = state.add(1);
-    let pos = heap.add(nruns);
+    let heap = state.wrapping_add(1);
+    let pos = heap.wrapping_add(nruns);
     let head = move |g: usize| -> i64 {
         let (base, _) = run(g);
-        key_at(base.add(*pos.add(g) as usize * REC))
+        key_at(base.wrapping_add(*crate::view::raw_ref(pos.wrapping_add(g)) as usize * REC))
     };
     let before = move |a: usize, b: usize| -> bool {
         let (ka, kb) = (head(a), head(b));
@@ -810,48 +842,67 @@ pub(crate) unsafe fn emit_owned(ctx: *mut Ctx, own: *mut u8, p: &Params, word: i
     let sift_down = move |n: usize, mut i: usize| loop {
         let (l, r) = (2 * i + 1, 2 * i + 2);
         let mut m = i;
-        if l < n && before(*heap.add(l) as usize, *heap.add(m) as usize) {
+        if l < n
+            && before(
+                *crate::view::raw_ref(heap.wrapping_add(l)) as usize,
+                *crate::view::raw_ref(heap.wrapping_add(m)) as usize,
+            )
+        {
             m = l;
         }
-        if r < n && before(*heap.add(r) as usize, *heap.add(m) as usize) {
+        if r < n
+            && before(
+                *crate::view::raw_ref(heap.wrapping_add(r)) as usize,
+                *crate::view::raw_ref(heap.wrapping_add(m)) as usize,
+            )
+        {
             m = r;
         }
         if m == i {
             break;
         }
-        core::ptr::swap(heap.add(i), heap.add(m));
+        core::ptr::swap(heap.wrapping_add(i), heap.wrapping_add(m));
         i = m;
     };
     if word == RESUME_NONE {
         let mut n = 0usize;
         for g in 0..nruns {
-            *pos.add(g) = 0;
+            *crate::view::raw_mut(pos.wrapping_add(g)) = 0;
             if run(g).1 > 0 {
-                *heap.add(n) = g as u32;
+                *crate::view::raw_mut(heap.wrapping_add(n)) = g as u32;
                 n += 1;
             }
         }
-        *state = n as u32;
+        *crate::view::raw_mut(state) = n as u32;
         for i in (0..n / 2).rev() {
             sift_down(n, i);
         }
     }
-    while *state > 0 {
-        let g = *heap as usize;
+    let mut state_n = crate::view::raw_read(state);
+    while state_n > 0 {
+        let g = crate::view::raw_read(heap) as usize;
         let (base, len) = run(g);
-        let r = Rec::at(base.add(*pos.add(g) as usize * REC), &LAYOUT);
-        *pos.add(g) += 1;
-        if *pos.add(g) as usize >= len {
-            *state -= 1;
-            *heap = *heap.add(*state as usize);
+        let r = crate::view::rec_at_ptr(
+            base.wrapping_add(crate::view::raw_read(pos.wrapping_add(g)) as usize * REC),
+            &LAYOUT,
+        );
+        let next = crate::view::raw_read(pos.wrapping_add(g)) + 1;
+        crate::view::raw_write(pos.wrapping_add(g), next);
+        if next as usize >= len {
+            state_n -= 1;
+            crate::view::raw_write(state, state_n);
+            crate::view::raw_write(
+                heap,
+                crate::view::raw_read(heap.wrapping_add(state_n as usize)),
+            );
         }
-        sift_down(*state as usize, 0);
+        sift_down(state_n as usize, 0);
         if emit_record(ctx, &r) == HOST_STOP {
-            (*ctx).resume = resume::word(resume::EMIT, MERGING);
+            crate::view::raw_mut(ctx).resume = resume::word(resume::EMIT, MERGING);
             return suspend(crate::util::out_count(ctx) == 0);
         }
     }
-    (*ctx).resume = RESUME_NONE;
+    crate::view::raw_mut(ctx).resume = RESUME_NONE;
     if flush(ctx) < 0 {
         return ERROR;
     }

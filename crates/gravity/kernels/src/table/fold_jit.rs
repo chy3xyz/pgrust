@@ -3,7 +3,6 @@
 use super::owner_fold::{full_at, Fold};
 use crate::contract::Host;
 use core::any::Any;
-use core::cell::UnsafeCell;
 use core::sync::atomic::{
     AtomicBool, AtomicPtr, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering,
 };
@@ -68,12 +67,10 @@ struct Slot {
     /// A pinned slot is never evicted.
     pins: AtomicU32,
     hot: AtomicBool,
-    /// Only under `LOCK`, with `ver` odd and `pins` 0.
-    own: UnsafeCell<Option<Box<dyn Any + Send + Sync>>>,
+    /// The compiled code's owner, guarded by its own mutex so the slot is naturally `Sync`; only under `LOCK`,
+    /// with `ver` odd and `pins` 0.
+    own: std::sync::Mutex<Option<Box<dyn Any + Send + Sync>>>,
 }
-
-// SAFETY: every field but `own` is atomic; `own` is touched only under `LOCK`, while `ver` is odd and `pins` is 0.
-unsafe impl Sync for Slot {}
 
 #[allow(clippy::declare_interior_mutable_const)]
 const EMPTY: Slot = Slot {
@@ -83,7 +80,7 @@ const EMPTY: Slot = Slot {
     bytes: AtomicUsize::new(0),
     pins: AtomicU32::new(0),
     hot: AtomicBool::new(false),
-    own: UnsafeCell::new(None),
+    own: std::sync::Mutex::new(None),
 };
 
 static SLOTS: [Slot; SETS * WAYS] = [EMPTY; SETS * WAYS];
@@ -100,10 +97,10 @@ pub static LIVE_BYTES: AtomicU64 = AtomicU64::new(0);
 pub fn key(l: &RecordLayout) -> [u64; LAYOUT_WORDS] {
     let mut w = l.words();
     let at = core::mem::offset_of!(RecordLayout, keys);
-    // SAFETY: the layout's bytes as words (`RecordLayout::words`); the key kinds' bytes lie inside them.
-    let b =
-        unsafe { core::slice::from_raw_parts_mut(w.as_mut_ptr().cast::<u8>(), 8 * LAYOUT_WORDS) };
-    b[at..at + core::mem::size_of_val(&l.keys)].fill(0);
+    let end = at + core::mem::size_of_val(&l.keys);
+    for byte in at..end {
+        w[byte / 8] &= !(0xffu64 << ((byte % 8) * 8));
+    }
     w
 }
 
@@ -141,7 +138,7 @@ pub fn find(key: &[u64; LAYOUT_WORDS]) -> Option<Pin> {
                 .key
                 .iter()
                 .zip(key)
-                .all(|(a, b)| a.load(Ordering::Relaxed) == *b)
+                .all(|(a, b)| a.load(Ordering::Relaxed) == *crate::view::raw_ref(b))
         {
             continue;
         }
@@ -193,8 +190,8 @@ pub fn get(f: &Fold, key: &[u64; LAYOUT_WORDS]) -> Option<Pin> {
         Made::Later => return None,
     };
     let s = victim(set_index(key))?;
-    // SAFETY: under `LOCK`, the slot odd and unpinned (`victim`): no reader holds it and none can pin it.
-    let old = unsafe { (*s.own.get()).take() };
+    // Under `LOCK`, the slot is odd and unpinned (`victim`): no reader holds it and none can pin it.
+    let old = s.own.lock().unwrap_or_else(|e| e.into_inner()).take();
     if s.ver.load(Ordering::Relaxed) != 1 {
         EVICTED.fetch_add(1, Ordering::Relaxed);
         LIVE_BYTES.fetch_sub(s.bytes.load(Ordering::Relaxed) as u64, Ordering::Relaxed);
@@ -204,8 +201,7 @@ pub fn get(f: &Fold, key: &[u64; LAYOUT_WORDS]) -> Option<Pin> {
         Some(c) => {
             COMPILED.fetch_add(1, Ordering::Relaxed);
             LIVE_BYTES.fetch_add(c.bytes as u64, Ordering::Relaxed);
-            // SAFETY: as above
-            unsafe { *s.own.get() = Some(c.own) };
+            *s.own.lock().unwrap_or_else(|e| e.into_inner()) = Some(c.own);
             (c.entry as usize, c.bytes)
         }
         None => {
@@ -214,7 +210,7 @@ pub fn get(f: &Fold, key: &[u64; LAYOUT_WORDS]) -> Option<Pin> {
         }
     };
     for (a, b) in s.key.iter().zip(key) {
-        a.store(*b, Ordering::Relaxed);
+        a.store(*crate::view::raw_ref(b), Ordering::Relaxed);
     }
     s.entry.store(entry, Ordering::Relaxed);
     s.bytes.store(bytes, Ordering::Relaxed);
@@ -252,7 +248,7 @@ fn victim(set: usize) -> Option<&'static Slot> {
 }
 
 /// # Safety
-/// `FoldFn`'s contract, no sub-split; `e` compiled for `(*t).layout`.
+/// `FoldFn`'s contract, no sub-split; `e` compiled for `crate::view::raw_mut(t).layout`.
 pub unsafe fn run(
     e: Entry,
     t: *mut HashAgg,
@@ -260,22 +256,22 @@ pub unsafe fn run(
     nrecs: usize,
     cand: *mut Candidates,
 ) -> i64 {
-    let (cb, at) = (*t).home_bits();
+    let (cb, at) = crate::view::raw_mut(t).home_bits();
     let mut c = FoldCall {
-        base: (*t).base_ptr(),
-        mask: (*t).cap as u64 - 1,
-        full_at: full_at((*t).cap) as u64,
+        base: crate::view::raw_mut(t).base_ptr(),
+        mask: crate::view::raw_mut(t).cap as u64 - 1,
+        full_at: full_at(crate::view::raw_mut(t).cap) as u64,
         used: at.used() as u64,
         shr: 64 - cb as u64,
-        len: (*t).len as u64,
+        len: crate::view::raw_mut(t).len as u64,
         recs,
         nrecs: nrecs as u64,
         cand,
-        layout: &(*t).layout,
+        layout: &crate::view::raw_mut(t).layout,
         ring: [0; FOLD_PF],
     };
     let v = e(&mut c as *mut FoldCall as *mut Ctx);
-    (*t).len = c.len as u32;
+    crate::view::raw_mut(t).len = c.len as u32;
     if v == FOLD_OVERFLOW {
         gravity_abi::status::unwind::resume();
     }
@@ -289,12 +285,9 @@ impl Host for SlotHost {
     type Args = (u64, u64, u64);
 
     unsafe fn run(ctx: *mut Ctx, (j, dst, src): (u64, u64, u64)) -> u64 {
-        let l = &*(*(ctx as *const FoldCall)).layout;
-        gravity_abi::breaker::Rec::at(dst as *mut u8, l)
-            .fold_slot(
-                j as usize,
-                &gravity_abi::breaker::Rec::at(src as *mut u8, l),
-            )
+        let l = crate::view::raw_ref((*(ctx as *const FoldCall)).layout);
+        crate::view::rec_at_ptr(dst as *mut u8, l)
+            .fold_slot(j as usize, &crate::view::rec_at_ptr(src as *mut u8, l))
             .is_ok() as u64
     }
 

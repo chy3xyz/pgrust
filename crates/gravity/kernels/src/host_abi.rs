@@ -24,7 +24,6 @@ pub(crate) use gravity_abi::Ctx;
 use crate::contract::Host;
 use gravity_abi::PtrWord;
 
-pub(crate) use crate::ops::sort::raw::runmerge::merge_to_one;
 pub(crate) use crate::ops::sort::runmerge;
 pub(crate) use crate::ops::sort::runmerge::MERGING;
 pub(crate) use crate::util::{self, spill, HOST_STOP};

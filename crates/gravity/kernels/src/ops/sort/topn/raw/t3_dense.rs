@@ -7,7 +7,7 @@
 
 use crate::ops::sort::topn::t3::{Plan, K_INT, NPARAMS, P_OUTVAL};
 use gravity_abi::breaker::{
-    HashAgg, Rec, RecordLayout, SubSplit, DENSE_TABLE_FLOOR as FLOOR, REDUCE_FLUSH, T1,
+    HashAgg, RecordLayout, SubSplit, DENSE_TABLE_FLOOR as FLOOR, REDUCE_FLUSH, T1,
 };
 use gravity_abi::hash::KeyHash;
 
@@ -90,7 +90,7 @@ impl Fills {
 
     /// The table's end (its reduce): the next table's stream starts at 0.
     pub fn reset(w: &mut u64) {
-        *w = 0;
+        *crate::view::raw_mut(w) = 0;
     }
 }
 
@@ -107,8 +107,8 @@ pub struct Dense {
 
 impl Dense {
     /// The plan's dense form: one int group key without marks, the pair fold's NOT NULL layouts, a domain word. # Safety — `NPARAMS` plan words.
-    unsafe fn form(params: *const u64) -> Option<(i64, u32, RecordLayout, usize)> {
-        let pl = Plan::from_words(core::slice::from_raw_parts(params, NPARAMS))?;
+    fn form(params: *const u64) -> Option<(i64, u32, RecordLayout, usize)> {
+        let pl = Plan::from_words(crate::view::raw_slice(params, NPARAMS))?;
         if pl.nkeys != 2 || pl.key_kind[0] != K_INT || pl.gmark || pl.two_pass {
             return None;
         }
@@ -120,12 +120,12 @@ impl Dense {
         if acc.slot_off[0] != 8 || (0..pl.nslots).any(|j| acc.slot_off[j + 1] != pair.slot_off[j]) {
             return None;
         }
-        let (lo, span) = domain(*params.add(P_OUTVAL))?;
+        let (lo, span) = domain(*crate::view::raw_ref(params.wrapping_add(P_OUTVAL)))?;
         Some((lo, span, acc, pl.nslots))
     }
 
     /// The plan's dense area at `start`, when the plan takes one and it fits `space` beside `FLOOR` of table space and its marker.
-    pub(crate) unsafe fn of(params: *const u64, start: *mut u8, space: usize) -> Option<Dense> {
+    pub(crate) fn of(params: *const u64, start: *mut u8, space: usize) -> Option<Dense> {
         let (lo, span, acc, nslots) = Dense::form(params)?;
         let b = bytes(span, acc.size());
         if b + MARKER + FLOOR > space {
@@ -143,7 +143,7 @@ impl Dense {
     }
 
     /// The table space at `start` laid: the area (opened) + its marker, or the marker alone (0: the form without the room); the bytes taken.
-    pub(crate) unsafe fn lay(params: *const u64, start: *mut u8, space: usize) -> usize {
+    pub(crate) fn lay(params: *const u64, start: *mut u8, space: usize) -> usize {
         if Dense::form(params).is_none() {
             return 0;
         }
@@ -151,22 +151,22 @@ impl Dense {
             Some(d) => {
                 d.open();
                 let b = d.bytes();
-                *(start.add(b) as *mut u64) = b as u64;
+                *crate::view::raw_mut(start.wrapping_add(b) as *mut u64) = b as u64;
                 b + MARKER
             }
             None => {
-                *(start as *mut u64) = 0;
+                *crate::view::raw_mut(start as *mut u64) = 0;
                 MARKER
             }
         }
     }
 
     /// From a partition table at `lay`'s end; `None` without the form or the room (the pair mode). # Safety — a live table.
-    pub(crate) unsafe fn at_table(params: *const u64, t: *const HashAgg) -> Option<Dense> {
+    pub(crate) fn at_table(params: *const u64, t: *const HashAgg) -> Option<Dense> {
         let (lo, span, acc, nslots) = Dense::form(params)?;
-        let b = *(t as *const u64).sub(1) as usize;
+        let b = *crate::view::raw_ref((t as *const u64).wrapping_sub(1)) as usize;
         (b != 0).then(|| Dense {
-            base: (t as *mut u8).sub(MARKER + b),
+            base: (t as *mut u8).wrapping_sub(MARKER + b),
             lo,
             span,
             acc,
@@ -181,8 +181,8 @@ impl Dense {
     }
 
     /// # Safety — `base` writable.
-    pub(crate) unsafe fn open(&self) {
-        core::ptr::write_bytes(self.base, 0, HDR + 4 * self.span as usize);
+    pub(crate) fn open(&self) {
+        crate::view::write_bytes(self.base, 0, HDR + 4 * self.span as usize);
     }
 
     #[inline(always)]
@@ -196,15 +196,15 @@ impl Dense {
     }
 
     /// Before a run under `split`: the leading records noted already are quiet, a fill lands in `fill` (writable through the run).
-    pub(crate) unsafe fn stream(&mut self, split: SubSplit, fill: *mut u64) {
-        self.quiet = Fills::quiet(core::slice::from_raw_parts(self.fills(), Fills::WORDS), split);
+    pub(crate) fn stream(&mut self, split: SubSplit, fill: *mut u64) {
+        self.quiet = Fills::quiet(crate::view::raw_slice(self.fills(), Fills::WORDS), split);
         self.fill = fill;
     }
 
     /// After the run (`Fills::advance`).
-    pub(crate) unsafe fn advance(&self, split: SubSplit, nrecs: usize, v: i64, fill: u64) {
+    pub(crate) fn advance(&self, split: SubSplit, nrecs: usize, v: i64, fill: u64) {
         Fills::advance(
-            core::slice::from_raw_parts_mut(self.fills(), Fills::WORDS),
+            crate::view::raw_slice_mut(self.fills(), Fills::WORDS),
             split,
             nrecs,
             v,
@@ -213,8 +213,8 @@ impl Dense {
     }
 
     /// The table's end (`Fills::reset`).
-    pub(crate) unsafe fn end_stream(&self) {
-        Fills::reset(&mut *self.fills())
+    pub(crate) fn end_stream(&self) {
+        Fills::reset(&mut *crate::view::raw_mut(self.fills()))
     }
 
     #[inline(always)]
@@ -223,9 +223,9 @@ impl Dense {
     }
 
     #[inline(always)]
-    pub(crate) unsafe fn filled(&self, i: usize) {
+    pub(crate) fn filled(&self, i: usize) {
         if !self.fill.is_null() {
-            *self.fill = i as u64;
+            *crate::view::raw_mut(self.fill) = i as u64;
         }
     }
 
@@ -235,8 +235,8 @@ impl Dense {
             .wrapping_add(idx_bytes(self.span) + j as usize * self.acc.size() as usize)
     }
 
-    pub(crate) unsafe fn len(&self) -> u32 {
-        *self.hdr()
+    pub(crate) fn len(&self) -> u32 {
+        *crate::view::raw_ref(self.hdr())
     }
 
     pub(crate) fn lo(&self) -> i64 {
@@ -248,17 +248,17 @@ impl Dense {
     }
 
     /// D597: the fold met a key outside the domain (it kept the record out of the table); the reduce refuses by name.
-    pub(crate) unsafe fn set_bad(&self) {
-        *(self.base.add(BAD) as *mut u64) = 1;
+    pub(crate) fn set_bad(&self) {
+        *crate::view::raw_mut(self.base.wrapping_add(BAD) as *mut u64) = 1;
     }
 
-    pub(crate) unsafe fn bad(&self) -> bool {
-        *(self.base.add(BAD) as *const u64) != 0
+    pub(crate) fn bad(&self) -> bool {
+        *crate::view::raw_ref(self.base.wrapping_add(BAD) as *const u64) != 0
     }
 
     /// `new`: the identity table opened the pair. The group's accumulator opens on first sight.
     #[inline(always)]
-    pub(crate) unsafe fn note(
+    pub(crate) fn note(
         &self,
         ri: u64,
         src: *const u8,
@@ -269,43 +269,49 @@ impl Dense {
             ri < self.span as u64,
             "a group key outside its zone extrema"
         );
-        let slot = (self.base.add(HDR) as *mut u32).add(ri as usize);
-        let mut j = *slot;
+        let slot = (self.base.wrapping_add(HDR) as *mut u32).wrapping_add(ri as usize);
+        let mut j = *crate::view::raw_ref(slot);
         if j == 0 {
-            j = *self.hdr() + 1;
-            *self.hdr() = j;
-            *slot = j;
+            j = *crate::view::raw_ref(self.hdr()) + 1;
+            *crate::view::raw_mut(self.hdr()) = j;
+            *crate::view::raw_mut(slot) = j;
             let d = self.rec(j - 1);
-            core::ptr::write_bytes(d, 0, self.acc.size() as usize);
-            Rec::at(d, &self.acc).open(core::slice::from_raw_parts(src as *const u64, 1));
+            crate::view::write_bytes(d, 0, self.acc.size() as usize);
+            crate::view::rec_at_ptr(d, &self.acc)
+                .open(crate::view::raw_slice(src as *const u64, 1));
         }
         let d = self.rec(j - 1);
         if new {
-            *(d.add(8) as *mut u64) += 1;
+            *crate::view::raw_mut(d.wrapping_add(8) as *mut u64) += 1;
         }
-        f.fold_first(d, src, self.nslots);
+        let rec = self.acc.size() as usize;
+        f.fold_first(
+            crate::view::raw_slice_mut(d, rec),
+            crate::view::raw_slice(src, rec.max(f.layout().size() as usize)),
+            self.nslots,
+        );
     }
 
     /// The round's end: every accumulator into `r2`'s buffer of its group-hash partition; `REDUCE_FLUSH` when the
     /// pool is exhausted (resumed after the flush), else 0. # Safety — `r2` the owner's round-2 table.
     pub(crate) unsafe fn append(&self, r2: *mut T1) -> i64 {
-        let n = *self.hdr();
-        let pbits = (*r2).pbits;
-        let mut ap = T1::appender(r2);
-        let mut i = *self.hdr().add(1);
+        let n = *crate::view::raw_ref(self.hdr());
+        let pbits = crate::view::raw_mut(r2).pbits;
+        let mut ap = crate::view::t1_appender(r2);
+        let mut i = *crate::view::raw_ref(self.hdr().wrapping_add(1));
         while i < n {
             let src = self.rec(i);
             let part =
-                (KeyHash::of(core::slice::from_raw_parts(src as *const u64, 1))).part(pbits as u32);
+                (KeyHash::of(crate::view::raw_slice(src as *const u64, 1))).part(pbits as u32);
             if !ap.append(part, src) {
                 ap.finish();
-                *self.hdr().add(1) = i;
+                *crate::view::raw_mut(self.hdr().wrapping_add(1)) = i;
                 return REDUCE_FLUSH;
             }
             i += 1;
         }
         ap.finish();
-        *self.hdr().add(1) = n;
+        *crate::view::raw_mut(self.hdr().wrapping_add(1)) = n;
         0
     }
 }
@@ -364,19 +370,19 @@ impl Area {
 
     /// The accumulator of group index `ri` (its key `lo + ri`), opened on first sight.
     #[inline(always)]
-    pub(crate) unsafe fn group(&self, ri: u64) -> *mut u64 {
-        let slot = self.slots.add(ri as usize);
-        let mut j = *slot;
+    pub(crate) fn group(&self, ri: u64) -> *mut u64 {
+        let slot = self.slots.wrapping_add(ri as usize);
+        let mut j = *crate::view::raw_ref(slot);
         if j == 0 {
-            j = *self.groups + 1;
-            *self.groups = j;
-            *slot = j;
-            let d = self.recs.add((j - 1) as usize * self.acc) as *mut u64;
-            core::ptr::write_bytes(d as *mut u8, 0, self.acc);
-            *d = self.lo.wrapping_add(ri as i64) as u64;
-            *d.add(AREA_SENTINEL) = 1;
+            j = *crate::view::raw_ref(self.groups) + 1;
+            *crate::view::raw_mut(self.groups) = j;
+            *crate::view::raw_mut(slot) = j;
+            let d = self.recs.wrapping_add((j - 1) as usize * self.acc) as *mut u64;
+            crate::view::write_bytes(d as *mut u8, 0, self.acc);
+            *crate::view::raw_mut(d) = self.lo.wrapping_add(ri as i64) as u64;
+            *crate::view::raw_mut(d.wrapping_add(AREA_SENTINEL)) = 1;
         }
-        self.recs.add((j - 1) as usize * self.acc) as *mut u64
+        self.recs.wrapping_add((j - 1) as usize * self.acc) as *mut u64
     }
 
     #[inline(always)]
@@ -395,13 +401,13 @@ impl Area {
     }
 
     #[inline(always)]
-    pub(crate) unsafe fn bad(&self) {
-        *self.bad = 1;
+    pub(crate) fn bad(&self) {
+        *crate::view::raw_mut(self.bad) = 1;
     }
 
     #[inline(always)]
-    pub(crate) unsafe fn filled(&self, i: usize) {
-        *self.fill = i as u64;
+    pub(crate) fn filled(&self, i: usize) {
+        *crate::view::raw_mut(self.fill) = i as u64;
     }
 }
 
@@ -414,6 +420,7 @@ mod tests {
         S_SUM,
     };
     use crate::table::owner_fold::Fold;
+    use gravity_abi::breaker::Rec;
     use gravity_abi::breaker::{KeyKind, SlotKind, HASHAGG_HDR, T1_HDR};
     use std::collections::BTreeMap;
 

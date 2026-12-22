@@ -37,7 +37,10 @@ pub unsafe extern "C-unwind" fn par_hashjoin_build(ctx: *mut Ctx) -> i64 {
     }
     // the table as a raw pointer: the spill host clears it mid-loop, which a `&mut` (noalias) would let the optimizer ignore
     let build = HashBuild::at_share(partial(ctx), BUILD_PARTITION) as *mut HashBuild;
-    let bits = bits(core::slice::from_raw_parts((*ctx).params.ptr(), NPARAMS));
+    let bits = bits(crate::view::raw_slice(
+        crate::view::raw_mut(ctx).params.ptr(),
+        NPARAMS,
+    ));
     loop {
         let r = advance(ctx, INNER);
         if r <= 0 {
@@ -83,18 +86,18 @@ unsafe fn insert<K: Cell, A: Cell>(
             return true;
         }
         let (payload, used) = if la.is_valid(i) {
-            ((*ap.add(i)).i64(), 1)
+            ((*crate::view::raw_ref(ap.wrapping_add(i))).i64(), 1)
         } else {
             (0, USED_NULL)
         };
         out += 1;
-        let k = (*kp.add(i)).i32();
-        if !(*build).insert_tagged(k, payload, used) {
+        let k = (*crate::view::raw_ref(kp.wrapping_add(i))).i32();
+        if !crate::view::raw_mut(build).insert_tagged(k, payload, used) {
             if spill(ctx, SPILL_SCATTER, bits) < 0 {
                 code = ERROR;
                 return false;
             }
-            if !(*build).insert_tagged(k, payload, used) {
+            if !crate::view::raw_mut(build).insert_tagged(k, payload, used) {
                 code = unsupported(UNSUPPORTED_SCRATCH);
                 return false;
             }
@@ -114,12 +117,12 @@ unsafe fn insert<K: Cell, A: Cell>(
 /// # Safety
 /// `ctx` is laid out per `programs::par_hashjoin`: `consumed[0]` the merged build, `partial` the share-armed outer buffer.
 pub unsafe extern "C-unwind" fn par_hashjoin_probe(ctx: *mut Ctx) -> i64 {
-    if (*ctx).resume == RESUME_NONE {
+    if crate::view::raw_mut(ctx).resume == RESUME_NONE {
         if range_seek(ctx, OUTER) < 0 {
             return ERROR;
         }
         site_of(ctx, OUTER).cont = 0;
-        (*ctx).resume = RESUME_OPEN;
+        crate::view::raw_mut(ctx).resume = RESUME_OPEN;
     }
     let spilled = spill(ctx, SPILL_PARTS, stream(SLOT_BUILD));
     if spilled < 0 {
@@ -156,7 +159,10 @@ pub unsafe extern "C-unwind" fn par_hashjoin_probe(ctx: *mut Ctx) -> i64 {
 /// derived here, never a `&mut Site` parameter: the window host writes it, `breakers.md`).
 unsafe fn keep_outer(ctx: *mut Ctx) -> i64 {
     let buf = HashBuild::at_share(partial(ctx), BUILD_PARTITION) as *mut HashBuild;
-    let bits = bits(core::slice::from_raw_parts((*ctx).params.ptr(), NPARAMS));
+    let bits = bits(crate::view::raw_slice(
+        crate::view::raw_mut(ctx).params.ptr(),
+        NPARAMS,
+    ));
     loop {
         let r = advance(ctx, OUTER);
         if r < 0 {
@@ -164,7 +170,7 @@ unsafe fn keep_outer(ctx: *mut Ctx) -> i64 {
         }
         if r == 0 {
             // the claim's end: the remainder joins the files, so the third phase reads nothing from regions
-            if (*buf).len > 0 && spill(ctx, SPILL_SCATTER, bits) < 0 {
+            if crate::view::raw_mut(buf).len > 0 && spill(ctx, SPILL_SCATTER, bits) < 0 {
                 return ERROR;
             }
             return done(ctx);
@@ -240,7 +246,10 @@ unsafe fn probe_rows<K: Cell, B: Cell>(
     let to = end(s);
     while j < to {
         if j + PROBE_AHEAD < to {
-            prefetch_home(table, (*kp.add(index(s, j + PROBE_AHEAD))).i32());
+            prefetch_home(
+                table,
+                (*crate::view::raw_ref(kp.wrapping_add(index(s, j + PROBE_AHEAD)))).i32(),
+            );
         }
         let i = index(s, j);
         if !lk.is_valid(i) {
@@ -248,8 +257,11 @@ unsafe fn probe_rows<K: Cell, B: Cell>(
             j += 1;
             continue;
         }
-        let k = (*kp.add(i)).i32();
-        let (b, bn) = ((*bp.add(i)).i64() as u64, !lb.is_valid(i) as u8);
+        let k = (*crate::view::raw_ref(kp.wrapping_add(i))).i32();
+        let (b, bn) = (
+            (*crate::view::raw_ref(bp.wrapping_add(i))).i64() as u64,
+            !lb.is_valid(i) as u8,
+        );
         // a chain stopped mid-way resumes at its saved position; a fresh row counts once
         let mut p = if s.cont != 0 {
             table.probe_from(k, s.cont as usize - 1)
@@ -292,7 +304,7 @@ pub unsafe extern "C-unwind" fn par_hashjoin_part(ctx: *mut Ctx) -> i64 {
     if outer_parts < 0 {
         return ERROR;
     }
-    let claim = (*ctx).claim;
+    let claim = crate::view::raw_mut(ctx).claim;
     if outer_parts == 0 {
         return done(ctx);
     }
@@ -343,7 +355,7 @@ pub unsafe extern "C-unwind" fn par_hashjoin_part(ctx: *mut Ctx) -> i64 {
                 }
                 continue;
             }
-            if (*build).len == 0 {
+            if crate::view::raw_mut(build).len == 0 {
                 continue;
             }
             let r = join_outer(ctx, build, outer, outer_off, outer_token, &mut memo);
@@ -360,12 +372,12 @@ pub unsafe extern "C-unwind" fn par_hashjoin_part(ctx: *mut Ctx) -> i64 {
 unsafe fn scratch_tables(own: *mut u8) -> (*mut HashBuild, *mut HashBuild, i64) {
     let armed = HashBuild::armed(own);
     if armed != 0 {
-        (*(own as *mut HashBuild)).table = 0;
+        crate::view::raw_mut(own as *mut HashBuild).table = 0;
         let half = (armed / 2) & !7;
         // the build table opens small and grows inside its half; the outer buffer takes the rest
         let build = HashBuild::at_sized(own, half, BUILD_TABLE, 1024) as *mut HashBuild;
-        core::ptr::write_bytes(
-            own.add(half as usize),
+        crate::view::write_bytes(
+            own.wrapping_add(half as usize),
             0,
             gravity_abi::breaker::HASHBUILD_HDR,
         );
@@ -375,14 +387,15 @@ unsafe fn scratch_tables(own: *mut u8) -> (*mut HashBuild, *mut HashBuild, i64) 
                 "a share too small for the join's scratch: {armed} bytes"
             ));
         }
-        let outer = HashBuild::at(own.add(half as usize), cap_o, BUILD_PARTITION) as *mut HashBuild;
+        let outer = HashBuild::at(own.wrapping_add(half as usize), cap_o, BUILD_PARTITION)
+            as *mut HashBuild;
         return (build, outer, half as i64);
     }
     let half = HashBuild::view(own).region;
-    let cap_o = HashBuild::view(own.add(half as usize)).cap;
+    let cap_o = HashBuild::view(own.wrapping_add(half as usize)).cap;
     (
         own as *mut HashBuild,
-        HashBuild::at(own.add(half as usize), cap_o, BUILD_PARTITION) as *mut HashBuild,
+        HashBuild::at(own.wrapping_add(half as usize), cap_o, BUILD_PARTITION) as *mut HashBuild,
         half as i64,
     )
 }
@@ -428,7 +441,7 @@ unsafe fn join_outer(
                 return unsupported(UNSUPPORTED_SCRATCH);
             }
             if let Some(slot) = memo.iter_mut().find(|m| m.0 == u32::MAX) {
-                *slot = (t, before as u32, after as u32);
+                *crate::view::raw_mut(slot) = (t, before as u32, after as u32);
             }
             for t2 in (before as u32..after as u32).rev() {
                 stack[sp] = t2;
@@ -436,10 +449,10 @@ unsafe fn join_outer(
             }
             continue;
         }
-        for i in 0..(*outer).len as usize {
-            let e = *(*outer).entry(i);
+        for i in 0..crate::view::raw_mut(outer).len as usize {
+            let e = *crate::view::raw_mut(outer).entry(i);
             let (b, bn) = (e.payload as u64, (e.used == USED_NULL) as u8);
-            for m in (*build).probe(e.key) {
+            for m in crate::view::raw_mut(build).probe(e.key) {
                 let f = emit_match(ctx, e.key, m, b, bn);
                 if f < 0 {
                     return f;

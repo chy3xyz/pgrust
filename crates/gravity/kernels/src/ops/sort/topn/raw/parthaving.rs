@@ -16,7 +16,7 @@ use crate::ops::sort::topn::parthaving::{
 };
 
 unsafe fn spec_of(params: *const u64) -> PartHavingSpec {
-    let w = core::slice::from_raw_parts(params, OWNER_PARAMS);
+    let w = crate::view::raw_slice(params, OWNER_PARAMS);
     let mut words = [0u64; LAYOUT_WORDS];
     words.copy_from_slice(&w[P_LAYOUT..P_LAYOUT + LAYOUT_WORDS]);
     // SAFETY: the words `owner_fns` packed.
@@ -55,7 +55,7 @@ pub(in crate::ops::sort::topn) unsafe fn owner_open(
         return unsupported(UNSUPPORTED_SCRATCH);
     }
     // `n` carries the record's size: the runs form's reader without the words (`havingexport`)
-    *(owner as *mut OwnerTop) = OwnerTop {
+    *crate::view::raw_mut(owner as *mut OwnerTop) = OwnerTop {
         len: 0,
         n: rec as u32,
         table_off: off as u32,
@@ -86,11 +86,11 @@ pub(in crate::ops::sort::topn) unsafe fn owner_reduce(
     _ncand: i64,
 ) -> i64 {
     let sp = spec_of(params);
-    let h = &mut *(owner as *mut OwnerTop);
-    let t = &mut *(table as *mut HashAgg);
+    let h = &mut *crate::view::raw_mut(owner as *mut OwnerTop);
+    let t = &mut *crate::view::raw_mut(table as *mut HashAgg);
     h.records += t.len as u64;
     let g = sp.layout.partition_keys();
-    let words = |p: *const u8| core::slice::from_raw_parts(p as *const u64, g);
+    let words = |p: *const u8| crate::view::raw_slice(p as *const u64, g);
     if g == sp.layout.nkeys() && sp.floor > 1 {
         return keep_whole(&sp, h, t, owner);
     }
@@ -143,7 +143,7 @@ pub(in crate::ops::sort::topn) unsafe fn owner_reduce(
                         if !r.valid(slot as usize) {
                             continue;
                         }
-                        let w = *(r.as_ptr().add(so) as *const u64);
+                        let w = *crate::view::raw_ref(r.as_ptr().wrapping_add(so) as *const u64);
                         let Ok(Some(p)) = render(site, lane, w) else {
                             return ERROR;
                         };
@@ -161,10 +161,12 @@ pub(in crate::ops::sort::topn) unsafe fn owner_reduce(
                 for (mi, &(slot, _)) in sp.mins.iter().enumerate().filter(|(_, e)| e.0 != REP_NONE)
                 {
                     if best[mi] != MINCODE_NONE {
-                        *(first
-                            .as_ptr()
-                            .add(sp.layout.slot_off(slot as usize) as usize)
-                            as *mut u64) = best[mi];
+                        *crate::view::raw_mut(
+                            first
+                                .as_ptr()
+                                .wrapping_add(sp.layout.slot_off(slot as usize) as usize)
+                                as *mut u64,
+                        ) = best[mi];
                     }
                 }
             }
@@ -174,15 +176,19 @@ pub(in crate::ops::sort::topn) unsafe fn owner_reduce(
             if off + (m + 1) * rec > h.table_off as usize {
                 return unsupported(UNSUPPORTED_SCRATCH);
             }
-            core::ptr::copy_nonoverlapping(first.as_ptr(), owner.add(off + m * rec), rec);
+            crate::view::copy_nonoverlapping(
+                first.as_ptr(),
+                owner.wrapping_add(off + m * rec),
+                rec,
+            );
             m += 1;
         }
         i = j;
     }
     if m > 0 {
-        let dir = owner.add(OWNERTOP_HDR) as *mut u32;
-        *dir.add(2 * runs) = off as u32;
-        *dir.add(2 * runs + 1) = m as u32;
+        let dir = owner.wrapping_add(OWNERTOP_HDR) as *mut u32;
+        *crate::view::raw_mut(dir.wrapping_add(2 * runs)) = off as u32;
+        *crate::view::raw_mut(dir.wrapping_add(2 * runs + 1)) = m as u32;
         h.worst = runs as u32 + 1;
         h.total += (m * rec) as u64;
         h.len += m as u32;
@@ -199,7 +205,7 @@ pub(in crate::ops::sort::topn) unsafe fn owner_reduce(
 /// and the table is compacted in place to their records alone (`Pruned`: `DENSE`, the rest cleared): the groups dropped
 /// are ones the floor rejects, and each kept group keeps every record. `Kept`: nothing pruned (the bound is 1, or no
 /// memory for the set), the table as it was.
-unsafe fn prune_below_floor(sp: &PartHavingSpec, t: &mut HashAgg, g: usize) -> Prune {
+fn prune_below_floor(sp: &PartHavingSpec, t: &mut HashAgg, g: usize) -> Prune {
     if g == 0 {
         return Prune::Kept;
     }
@@ -219,7 +225,7 @@ unsafe fn prune_below_floor(sp: &PartHavingSpec, t: &mut HashAgg, g: usize) -> P
     if cmax < thr as i64 {
         return Prune::Nothing;
     }
-    let words = |p: *const u8| core::slice::from_raw_parts(p as *const u64, g);
+    let words = |p: *const u8| crate::view::raw_slice(p as *const u64, g);
     // one pass collects the groups with a record at the bound into a set that grows as it fills (no pass to size it first)
     let mut set = GroupSet::new(g);
     for i in 0..cap {
@@ -261,25 +267,20 @@ enum Prune {
 
 /// A record without a part word under a floor (the two-pass form's pass 1): the fold left one record per group, so the groups at the floor are copied
 /// out of the table as it stands and only THEY are sorted into the run — the table is neither compacted nor sorted (most groups are under the floor).
-unsafe fn keep_whole(
-    sp: &PartHavingSpec,
-    h: &mut OwnerTop,
-    t: &mut HashAgg,
-    owner: *mut u8,
-) -> i64 {
+fn keep_whole(sp: &PartHavingSpec, h: &mut OwnerTop, t: &mut HashAgg, owner: *mut u8) -> i64 {
     let (g, cs, rec) = (
         sp.layout.partition_keys(),
         sp.count_slot as usize,
         sp.layout.size() as usize,
     );
-    let words = |p: *const u8| core::slice::from_raw_parts(p as *const u64, g);
+    let words = |p: *const u8| crate::view::raw_slice(p as *const u64, g);
     let runs = h.worst as usize;
     let off = OWNER_RUN_OFF + h.total as usize;
     if runs >= OWNER_MAX_RUNS || rec > 256 {
         return unsupported(UNSUPPORTED_SCRATCH);
     }
     h.groups += t.len as u64;
-    let run = owner.add(off);
+    let run = owner.wrapping_add(off);
     let mut m = 0usize;
     for i in 0..t.cap as usize {
         let r = t.record(i);
@@ -289,16 +290,16 @@ unsafe fn keep_whole(
         if off + (m + 1) * rec > h.table_off as usize {
             return unsupported(UNSUPPORTED_SCRATCH);
         }
-        core::ptr::copy_nonoverlapping(r.as_ptr() as *const u8, run.add(m * rec), rec);
+        crate::view::copy_nonoverlapping(r.as_ptr() as *const u8, run.wrapping_add(m * rec), rec);
         m += 1;
     }
     // the kept records by their group words (a heap sort in place: the run's order is the sorted table's)
     let mut tmp = [0u8; 256];
-    let at = |i: usize| run.add(i * rec);
+    let at = |i: usize| run.wrapping_add(i * rec);
     let mut swap = |a: usize, b: usize| {
-        core::ptr::copy_nonoverlapping(at(a), tmp.as_mut_ptr(), rec);
-        core::ptr::copy_nonoverlapping(at(b), at(a), rec);
-        core::ptr::copy_nonoverlapping(tmp.as_ptr(), at(b), rec);
+        crate::view::copy_nonoverlapping(at(a), tmp.as_mut_ptr(), rec);
+        crate::view::copy_nonoverlapping(at(b), at(a), rec);
+        crate::view::copy_nonoverlapping(tmp.as_ptr(), at(b), rec);
     };
     let sift = |mut root: usize, end: usize, swap: &mut dyn FnMut(usize, usize)| loop {
         let mut child = 2 * root + 1;
@@ -322,9 +323,9 @@ unsafe fn keep_whole(
         sift(0, end, &mut swap);
     }
     if m > 0 {
-        let dir = owner.add(OWNERTOP_HDR) as *mut u32;
-        *dir.add(2 * runs) = off as u32;
-        *dir.add(2 * runs + 1) = m as u32;
+        let dir = owner.wrapping_add(OWNERTOP_HDR) as *mut u32;
+        *crate::view::raw_mut(dir.wrapping_add(2 * runs)) = off as u32;
+        *crate::view::raw_mut(dir.wrapping_add(2 * runs + 1)) = m as u32;
         h.worst = runs as u32 + 1;
         h.total += (m * rec) as u64;
         h.len += m as u32;

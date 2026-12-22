@@ -3,7 +3,6 @@
 //! duplicates dropped and its keys upserted in one host loop) and the pair's insert-count owner `distinct_count_fns`
 //! (lowerv4 ops/group/distinct_total.rs). Raw-pointer work over the site's lanes and the owner's table, so it sits in the
 //! family's raw half; the family's mod.rs re-exports the module as `ops::group::entries_distinct`, the path its readers name.
-use gravity_abi::breaker::T1;
 use gravity_abi::hash::KeyHash;
 use gravity_abi::limits::DISTINCT_WINDOW_CHUNK;
 use gravity_abi::Ctx;
@@ -66,13 +65,17 @@ unsafe fn distinct_block_in(
     mask: u64,
     arg: u64,
 ) -> i64 {
-    let sel = (*gravity_abi::ctx::site_ptr(ctx, (at >> 8) as usize))
+    let sel = crate::view::raw_ref(crate::view::site_ptr(ctx, (at >> 8) as usize))
         .sel
         .ptr();
     let (mut rows, mut m, mut n) = ([0u32; 64], mask, 0usize);
     while m != 0 {
         let p = base as usize + m.trailing_zeros() as usize;
-        rows[n] = if sel.is_null() { p as u32 } else { *sel.add(p) };
+        rows[n] = if sel.is_null() {
+            p as u32
+        } else {
+            *crate::view::raw_ref(sel.wrapping_add(p))
+        };
         (n, m) = (n + 1, m & (m - 1));
     }
     distinct_window_in(ctx, st, at, Some(rows.as_ptr()), 0, n as u64, arg)
@@ -98,17 +101,24 @@ unsafe fn distinct_window_in(
         (arg >> 32) as usize,
     );
     let a = st as *mut AggState;
-    let (t, layout) = ((*a).t.ptr(), &*(*a).layout.ptr());
+    let (t, layout) = (
+        crate::view::raw_mut(a).t.ptr(),
+        &*crate::view::raw_mut(a).layout.ptr(),
+    );
     let pair = layout.nkeys() == 1
         && layout.size() == 16
         && layout.flags & LAYOUT_IMPLICIT_COUNT != 0
         && layout.sentinel_off() == 8;
-    if !pair || !matches!(typlen, 2 | 4 | 8) || (dense != 0 && *(st.add(dense) as *const u64) != 0)
+    if !pair
+        || !matches!(typlen, 2 | 4 | 8)
+        || (dense != 0 && *crate::view::raw_ref(st.wrapping_add(dense) as *const u64) != 0)
     {
         return DW_DECLINED;
     }
     let s = site_ptr(ctx, (at >> 8) as usize);
-    let l = &*((*s).lanes.ptr() as *const Lane).add((at & 0xff) as usize);
+    let l = crate::view::raw_ref(
+        (crate::view::raw_mut(s).lanes.ptr() as *const Lane).wrapping_add((at & 0xff) as usize),
+    );
     let w = l.width as usize;
     if l.kind != lane::KIND_BYVAL || l.ptr.ptr().is_null() || !matches!(w, 2 | 4 | 8) {
         return DW_DECLINED;
@@ -128,7 +138,7 @@ unsafe fn distinct_window_in(
     };
     let lanes = DwLane {
         base: l.ptr.ptr(),
-        sel: rows.unwrap_or((*s).sel.ptr()),
+        sel: rows.unwrap_or(crate::view::raw_mut(s).sel.ptr()),
         valid,
         shift,
         mask,
@@ -154,7 +164,7 @@ unsafe fn distinct_window_in(
         4 => pick!(4),
         _ => pick!(2),
     };
-    let pbits = (*a).pbits as u32;
+    let pbits = crate::view::raw_mut(a).pbits as u32;
     // never zeroed: the compact writes each candidate before the slice below reads it. A zeroed chunk cost every
     // `agg_distinct_block` call (one 64-row block) an 8 KiB memset, 31250 of them over a 2M-row filtered window
     let mut chunk = core::mem::MaybeUninit::<[u64; DISTINCT_WINDOW_CHUNK]>::uninit();
@@ -166,10 +176,10 @@ unsafe fn distinct_window_in(
         let k = compact(&lanes, j, n, cand, &mut prev, &mut first, &mut rows);
         kept += k as u64;
         // SAFETY: `compact` wrote `cand[..k]` (k <= n <= the chunk)
-        let keys = core::slice::from_raw_parts(cand as *const u64, k);
+        let keys = crate::view::raw_slice(cand as *const u64, k);
         let mut i = 0usize;
         // the table's form: each key located until the bypass is on
-        while i < k && (*t).flags & T1_BYPASS == 0 {
+        while i < k && crate::view::raw_mut(t).flags & T1_BYPASS == 0 {
             if let Err(e) = crate::host_abi::locate(ctx, a, &keys[i..i + 1]) {
                 return e;
             }
@@ -183,11 +193,12 @@ unsafe fn distinct_window_in(
         }
         j += n;
     }
-    if (*t).flags & T1_BYPASS != 0 {
-        *(st.add(crate::host_abi::AGG_BYPASS_WORD) as *mut u64) = T1_BYPASS as u64;
+    if crate::view::raw_mut(t).flags & T1_BYPASS != 0 {
+        *crate::view::raw_mut(st.wrapping_add(crate::host_abi::AGG_BYPASS_WORD) as *mut u64) =
+            T1_BYPASS as u64;
     }
     if runs_at != 0 && rows != 0 {
-        *(st.add(runs_at) as *mut u64) = runs_word(kept, rows);
+        *crate::view::raw_mut(st.wrapping_add(runs_at) as *mut u64) = runs_word(kept, rows);
     }
     0
 }
@@ -196,8 +207,8 @@ unsafe fn distinct_window_in(
 /// flush's status.
 #[inline(never)]
 unsafe fn dw_scatter(ctx: *mut Ctx, a: *mut AggState, keys: &[u64], pbits: u32) -> i64 {
-    let t = (*a).t.ptr();
-    let mut ap = T1::appender(t);
+    let t = crate::view::raw_mut(a).t.ptr();
+    let mut ap = crate::view::t1_appender(t);
     for &v in keys {
         let part = KeyHash::word(v).part(pbits);
         let dst = match ap.reserve(part) {
@@ -207,7 +218,7 @@ unsafe fn dw_scatter(ctx: *mut Ctx, a: *mut AggState, keys: &[u64], pbits: u32) 
                 if let Err(e) = crate::host_abi::agg_flush(ctx, a) {
                     return e;
                 }
-                ap = T1::appender(t);
+                ap = crate::view::t1_appender(t);
                 match ap.reserve(part) {
                     Some(d) => d,
                     None => {
@@ -219,7 +230,7 @@ unsafe fn dw_scatter(ctx: *mut Ctx, a: *mut AggState, keys: &[u64], pbits: u32) 
             }
         };
         (dst as *mut u64).write(v);
-        (dst as *mut u64).add(1).write(1);
+        (dst as *mut u64).wrapping_add(1).write(1);
     }
     ap.finish();
     0
@@ -240,7 +251,7 @@ struct DwLane {
 /// row's (`prev`, none before the window's first row); the kept count, the non-NULL rows added to `rows`. Branch-free: the
 /// write is unconditional, the count steps by the compare.
 #[inline(never)]
-unsafe fn dw_compact<const W: usize, const SEL: bool, const VALID: bool, const EXT: bool>(
+fn dw_compact<const W: usize, const SEL: bool, const VALID: bool, const EXT: bool>(
     l: &DwLane,
     j: usize,
     n: usize,
@@ -250,30 +261,42 @@ unsafe fn dw_compact<const W: usize, const SEL: bool, const VALID: bool, const E
     rows: &mut u64,
 ) -> usize {
     let key = |r: usize| -> u64 {
-        let v = match W {
-            8 => core::ptr::read_unaligned(l.base.add(8 * r) as *const u64),
-            4 => core::ptr::read_unaligned(l.base.add(4 * r) as *const i32) as i64 as u64,
-            _ => core::ptr::read_unaligned(l.base.add(2 * r) as *const i16) as i64 as u64,
-        };
+        let v =
+            match W {
+                8 => crate::view::unaligned_read(l.base.wrapping_add(8 * r) as *const u64),
+                4 => crate::view::unaligned_read(l.base.wrapping_add(4 * r) as *const i32) as i64
+                    as u64,
+                _ => crate::view::unaligned_read(l.base.wrapping_add(2 * r) as *const i16) as i64
+                    as u64,
+            };
         (if EXT {
             (((v << l.shift) as i64) >> l.shift) as u64
         } else {
             v
         }) & l.mask
     };
-    let (mut k, mut p, mut f, mut m) = (0usize, *prev, *first, 0u64);
+    let (mut k, mut p, mut f, mut m) = (
+        0usize,
+        *crate::view::raw_ref(prev),
+        *crate::view::raw_ref(first),
+        0u64,
+    );
     for i in j..j + n {
-        let r = if SEL { *l.sel.add(i) as usize } else { i };
-        if VALID && *l.valid.add(r >> 6) >> (r & 63) & 1 == 0 {
+        let r = if SEL {
+            *crate::view::raw_ref(l.sel.wrapping_add(i)) as usize
+        } else {
+            i
+        };
+        if VALID && *crate::view::raw_ref(l.valid.wrapping_add(r >> 6)) >> (r & 63) & 1 == 0 {
             continue;
         }
         let v = key(r);
-        *cand.add(k) = v;
+        *crate::view::raw_mut(cand.wrapping_add(k)) = v;
         k += (f | (v != p)) as usize;
         (f, p, m) = (false, v, m + 1);
     }
-    (*prev, *first) = (p, f);
-    *rows += m;
+    (*crate::view::raw_mut(prev), *crate::view::raw_mut(first)) = (p, f);
+    *crate::view::raw_mut(rows) += m;
     k
 }
 
@@ -306,12 +329,12 @@ fn dc_min(_params: *const u64, _owners: u32) -> u64 {
     (gravity_abi::breaker::OWNERTOP_HDR + gravity_abi::breaker::HASHAGG_HDR + 64 * 16) as u64
 }
 
-unsafe fn dc_open(_params: *const u64, owner: *mut u8, bytes: usize) -> i64 {
+fn dc_open(_params: *const u64, owner: *mut u8, bytes: usize) -> i64 {
     use gravity_abi::breaker::{OwnerTop, HASHAGG_HDR, OWNERTOP_HDR};
     if OWNERTOP_HDR + HASHAGG_HDR + 2 * 16 > bytes {
         return gravity_abi::status::unsupported(gravity_abi::status::UNSUPPORTED_SCRATCH);
     }
-    *(owner as *mut OwnerTop) = OwnerTop {
+    *crate::view::raw_mut(owner as *mut OwnerTop) = OwnerTop {
         len: 0,
         n: 0,
         table_off: OWNERTOP_HDR as u32,
@@ -329,7 +352,7 @@ unsafe fn dc_open(_params: *const u64, owner: *mut u8, bytes: usize) -> i64 {
     OWNERTOP_HDR as i64
 }
 
-unsafe fn dc_reduce(
+fn dc_reduce(
     _params: *const u64,
     owner: *mut u8,
     table: *const gravity_abi::breaker::HashAgg,
@@ -337,8 +360,8 @@ unsafe fn dc_reduce(
     _cand: *const u32,
     _ncand: i64,
 ) -> i64 {
-    let h = &mut *(owner as *mut gravity_abi::breaker::OwnerTop);
-    let n = (*table).len as u64;
+    let h = &mut *crate::view::raw_mut(owner as *mut gravity_abi::breaker::OwnerTop);
+    let n = crate::view::raw_mut(table).len as u64;
     h.records += n;
     h.total += n;
     0
@@ -350,7 +373,7 @@ fn dc_end(_params: *const u64, _owner: *mut u8) -> i64 {
 
 /// `FoldFn` over the pair records `[x, n]` (16 bytes): the records folded, or `-1 - folded` past 7/8 of the words (the driver
 /// refolds or splits the partition).
-unsafe fn dc_fold(
+fn dc_fold(
     _params: *const u64,
     t: *mut gravity_abi::breaker::HashAgg,
     recs: *const u8,
@@ -358,42 +381,47 @@ unsafe fn dc_fold(
     split: gravity_abi::breaker::SubSplit,
     _cand: *mut gravity_abi::breaker::Candidates,
 ) -> i64 {
-    let words = 2 * (*t).cap as usize;
-    let (cb, at) = (words.trailing_zeros(), (*t).home_bits().1);
-    let (slots, mask) = ((*t).base_ptr() as *mut u64, words - 1);
+    let words = 2 * crate::view::raw_mut(t).cap as usize;
+    let (cb, at) = (
+        words.trailing_zeros(),
+        crate::view::raw_mut(t).home_bits().1,
+    );
+    let (slots, mask) = (crate::view::raw_mut(t).base_ptr() as *mut u64, words - 1);
     // at least one word stays empty, so a probe ends (D1029: a cap-2 table's 7/8 of 4 words rounded to all 4)
     let full_at = (words - words / 8).min(words - 1) as u32;
-    let (mut len, mut folded) = ((*t).len, 0i64);
+    let (mut len, mut folded) = (crate::view::raw_mut(t).len, 0i64);
     for i in 0..nrecs {
-        let kh = KeyHash::word(*(recs.add(16 * i) as *const u64));
+        let kh = KeyHash::word(*crate::view::raw_ref(
+            recs.wrapping_add(16 * i) as *const u64
+        ));
         if split.depth != 0 && !split.keeps(kh) {
             continue;
         }
         folded += 1;
         let h = kh.to_abi();
         if h == 0 {
-            len += ((*t).flags & DC_ZERO == 0) as u32;
-            (*t).flags |= DC_ZERO;
+            len += (crate::view::raw_mut(t).flags & DC_ZERO == 0) as u32;
+            crate::view::raw_mut(t).flags |= DC_ZERO;
             continue;
         }
         let mut j = kh.home(cb, at);
         loop {
-            let s = *slots.add(j);
+            let s = *crate::view::raw_ref(slots.wrapping_add(j));
             if s == h {
                 break;
             }
             if s == 0 {
                 if len >= full_at {
-                    (*t).len = len;
+                    crate::view::raw_mut(t).len = len;
                     return -folded;
                 }
-                *slots.add(j) = h;
+                *crate::view::raw_mut(slots.wrapping_add(j)) = h;
                 len += 1;
                 break;
             }
             j = (j + 1) & mask;
         }
     }
-    (*t).len = len;
+    crate::view::raw_mut(t).len = len;
     folded
 }

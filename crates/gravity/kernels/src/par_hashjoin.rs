@@ -85,7 +85,7 @@ pub const fn breakers_bits(bits: u8) -> [Breaker; 3] {
 
 #[allow(dead_code)]
 pub(crate) unsafe fn spill(ctx: *mut Ctx, op: u32, arg: i64) -> i64 {
-    crate::util::spill(ctx, op, arg)
+    crate::view::spill(ctx, op, arg)
 }
 
 #[allow(dead_code)]

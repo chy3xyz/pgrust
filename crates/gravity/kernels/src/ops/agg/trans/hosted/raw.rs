@@ -1,6 +1,7 @@
 //! hosted.rs's unsafe half: the arena head's function table, the seven host entries the lowered IR calls (each a
 //! `contract::host` function; all but `m6_agg_final_direct` under the one landing pad, `#[guard(ERROR)]`: a panic is
 //! parked for the program's caller and the entry answers `ERROR`), the keyed owner fold's combine and the handle check.
+use crate::view::RawExt as _;
 use gravity_abi::breaker::Rec;
 use gravity_abi::status::ERROR;
 use gravity_abi::Ctx;
@@ -91,8 +92,8 @@ pub struct AggHead {
 /// # Safety — `s` is an `AGG_STATE_BYTES` state slot.
 #[allow(clippy::missing_safety_doc)]
 pub unsafe fn at_home(s: *mut u8) -> *mut u8 {
-    if s.add(STATE_HOME).read() == 1 {
-        (s as *const u64).read_unaligned() as *mut u8
+    if s.wrapping_add(STATE_HOME).read() == 1 {
+        (s as *const u64).raw_read_unaligned() as *mut u8
     } else {
         s
     }
@@ -103,11 +104,11 @@ pub unsafe fn at_home(s: *mut u8) -> *mut u8 {
 /// # Safety — as `at_home`; `head` is live.
 unsafe fn at_home_of(head: *const AggHead, s: *mut u8, ordinal: u16) -> *mut u8 {
     let home = at_home(s);
-    let w = (*head).wide;
+    let w = crate::view::raw_mut(head).wide;
     if home == s || w <= 1 || ordinal as u64 + 1 >= w {
         return home;
     }
-    home.add(ordinal as usize * AGG_STATE_BYTES as usize)
+    home.wrapping_add(ordinal as usize * AGG_STATE_BYTES as usize)
 }
 
 crate::contract::host! {
@@ -124,8 +125,8 @@ crate::contract::host! {
         let args = args as *const u64;
         let nulls = nulls as *const u8;
         let Some(head) = live(h) else { return stale() };
-        let o = (*ctx).worker_ordinal;
-        ((*head).trans)(head, o, aggno as u32, at_home_of(head, state, o), args, nulls).map_or(ERROR, |()| 0)
+        let o = crate::view::raw_mut(ctx).worker_ordinal;
+        (crate::view::raw_mut(head).trans)(head, o, aggno as u32, at_home_of(head, state, o), args, nulls).map_or(ERROR, |()| 0)
     }
 
     /// `m6_agg_final`: aggregate `aggno`'s final value (its finalfn, or the transition value) at `out[0..2]` (datum, 1 when
@@ -142,23 +143,23 @@ crate::contract::host! {
         let Some(head) = live(h) else { return stale() };
         let mut r = [0u64; 3];
         let home = at_home(state);
-        let state = if home != state && (*head).wide > 1 { ((*head).gather)(head, home) } else { home };
+        let state = if home != state && crate::view::raw_mut(head).wide > 1 { (crate::view::raw_mut(head).gather)(head, home) } else { home };
         if state.is_null() {
             return ERROR;
         }
-        if ((*head).final_)(head, (*ctx).worker_ordinal, aggno as u32, state, r.as_mut_ptr()).is_err() {
+        if (crate::view::raw_mut(head).final_)(head, crate::view::raw_mut(ctx).worker_ordinal, aggno as u32, state, r.as_mut_ptr()).is_err() {
             return ERROR;
         }
-        if r[1] == 0 && r[2] != 0 && (*head).stable == 0 {
-            let p = crate::util::scratch(ctx, r[2] as usize);
+        if r[1] == 0 && r[2] != 0 && crate::view::raw_mut(head).stable == 0 {
+            let p = crate::view::scratch(ctx, r[2] as usize);
             if p.is_null() {
                 return crate::ops::agg::trans::entries::failed(crate::ops::agg::trans::entries::out_of_memory(r[2] as usize));
             }
-            core::ptr::copy_nonoverlapping(r[0] as *const u8, p, r[2] as usize);
+            crate::view::copy_nonoverlapping(r[0] as *const u8, p, r[2] as usize);
             r[0] = p as u64;
         }
-        out.write_unaligned(r[0]);
-        out.add(1).write_unaligned(r[1]);
+        out.raw_write_unaligned(r[0]);
+        out.wrapping_add(1).raw_write_unaligned(r[1]);
         0
     }
 
@@ -174,11 +175,11 @@ crate::contract::host! {
         let state = state as *mut u8;
         let Some(head) = live(h) else { return stale() };
         let home = at_home(state);
-        let state = if home != state && (*head).wide > 1 { ((*head).gather)(head, home) } else { home };
+        let state = if home != state && crate::view::raw_mut(head).wide > 1 { (crate::view::raw_mut(head).gather)(head, home) } else { home };
         if state.is_null() {
             return ERROR;
         }
-        ((*head).fold)(head, (*ctx).worker_ordinal, aggno as u32, state).map_or(ERROR, |()| 0)
+        (crate::view::raw_mut(head).fold)(head, crate::view::raw_mut(ctx).worker_ordinal, aggno as u32, state).map_or(ERROR, |()| 0)
     }
 
     /// `m6_agg_final_direct` (D1520): `m6_agg_final` with an ordered-set aggregate's direct arguments given per group, as
@@ -193,9 +194,9 @@ crate::contract::host! {
         let direct = direct as *const u64;
         let given = given as *const u8;
         let Some(head) = live(h) else { return m6_agg_final(ctx as u64, h, aggno, state as u64, out as u64) };
-        ((*head).direct, (*head).given) = (direct as u64, given as u64);
+        (crate::view::raw_mut(head).direct, crate::view::raw_mut(head).given) = (direct as u64, given as u64);
         let r = m6_agg_final(ctx as u64, h, aggno, state as u64, out as u64);
-        ((*head).direct, (*head).given) = (0, 0);
+        (crate::view::raw_mut(head).direct, crate::view::raw_mut(head).given) = (0, 0);
         r
     }
 
@@ -207,7 +208,7 @@ crate::contract::host! {
     #[guard(ERROR)]
     pub unsafe fn m6_agg_combine(ctx: *mut Ctx, h: u64, aggno: u64, into: *mut u8, from: *mut u8) -> i64 {
         let Some(head) = live(h) else { return stale() };
-        ((*head).combine)(head, (*ctx).worker_ordinal, aggno as u32, into, from).map_or(ERROR, |()| 0)
+        (crate::view::raw_mut(head).combine)(head, crate::view::raw_mut(ctx).worker_ordinal, aggno as u32, into, from).map_or(ERROR, |()| 0)
     }
 
     /// `m6_agg_home` (D798's bound): a keyed record `rec` the table just opened (a new group, or a group's record again
@@ -223,17 +224,17 @@ crate::contract::host! {
         // the host ABI takes every pointer as a 64-bit word (gravity_abi::host; wasm32: the word, not an i32)
         let rec = rec as *mut u8;
         let Some(head) = live(h) else { return stale() };
-        let home = ((*head).home)(head, ctx as *mut Ctx, rec as *const u64, nkeys as usize, n as usize);
+        let home = (crate::view::raw_mut(head).home)(head, ctx as *mut Ctx, rec as *const u64, nkeys as usize, n as usize);
         if home.is_null() {
             return ERROR;
         }
-        let per = AGG_STATE_BYTES as usize * (*head).wide.max(1) as usize; // D3062-b: a wide home's states per aggregate
+        let per = AGG_STATE_BYTES as usize * crate::view::raw_mut(head).wide.max(1) as usize; // D3062-b: a wide home's states per aggregate
         for j in 0..n as usize {
-            let s = rec.add(first as usize + j * AGG_STATE_BYTES as usize);
-            core::ptr::write_bytes(s, 0, AGG_STATE_BYTES as usize);
-            (s as *mut u64).write_unaligned(home.add(j * per) as u64);
-            s.add(STATE_INIT).write(1); // held (abi AGGSTATE_HELD): every fold of the record takes the tag
-            s.add(STATE_HOME).write(1);
+            let s = rec.wrapping_add(first as usize + j * AGG_STATE_BYTES as usize);
+            crate::view::write_bytes(s, 0, AGG_STATE_BYTES as usize);
+            (s as *mut u64).raw_write_unaligned(home.wrapping_add(j * per) as u64);
+            s.wrapping_add(STATE_INIT).write(1); // held (abi AGGSTATE_HELD): every fold of the record takes the tag
+            s.wrapping_add(STATE_HOME).write(1);
         }
         0
     }
@@ -248,8 +249,8 @@ crate::contract::host! {
         // the host ABI takes every pointer as a 64-bit word (gravity_abi::host; wasm32: the word, not an i32)
         let ctx = ctx as *mut Ctx;
         let Some(head) = live(h) else { return stale() };
-        if (*(gravity_abi::program::partial(ctx) as *const gravity_abi::T1)).cap == 0 {
-            ((*head).homes_clear)(head);
+        if crate::view::raw_mut(crate::view::partial(ctx) as *const gravity_abi::T1).cap == 0 {
+            (crate::view::raw_mut(head).homes_clear)(head);
         }
         0
     }
@@ -263,24 +264,23 @@ crate::contract::host! {
 // Kept safe on purpose: a hosted aggregate's combine hook, called with the two state pointers the executor owns.
 #[allow(clippy::not_unsafe_ptr_arg_deref)]
 pub fn owner_combine(src: &Rec<'_>, _slot: usize, into: *mut u8, from: *const u8) -> bool {
-    let Some(head) = handle_slot(src.layout).and_then(|h| unsafe { live(src.i64(h) as u64) })
-    else {
+    let Some(head) = handle_slot(src.layout).and_then(|h| live(src.i64(h) as u64)) else {
         stale();
         return false;
     };
     // SAFETY: `into` / `from` are two `AGG_STATE_BYTES` slots of one aggregate (`StateCombine`'s contract), the head live.
     unsafe {
-        if from.add(STATE_HOME).read() == 1 {
+        if from.wrapping_add(STATE_HOME).read() == 1 {
             let (to, at) = (
-                (into as *const u64).read_unaligned(),
-                (from as *const u64).read_unaligned(),
+                (into as *const u64).raw_read_unaligned(),
+                (from as *const u64).raw_read_unaligned(),
             );
-            let empty = to == 0 && (into.add(8) as *const u64).read_unaligned() == 0;
+            let empty = to == 0 && (into.wrapping_add(8) as *const u64).raw_read_unaligned() == 0;
             if empty {
-                core::ptr::copy_nonoverlapping(from, into, AGG_STATE_BYTES as usize);
+                crate::view::copy_nonoverlapping(from, into, AGG_STATE_BYTES as usize);
                 return true;
             }
-            if into.add(STATE_HOME).read() == 1 && to == at {
+            if into.wrapping_add(STATE_HOME).read() == 1 && to == at {
                 return true;
             }
             crate::ops::agg::trans::entries::failed(Box::new(PgError::error(
@@ -289,10 +289,10 @@ pub fn owner_combine(src: &Rec<'_>, _slot: usize, into: *mut u8, from: *const u8
             return false;
         }
         debug_assert!(false, "V4R-427: a keyed hosted record's source partial off its home (hashagg open_rec homes every record)");
-        ((*head).combine_keep)(
+        (crate::view::raw_mut(head).combine_keep)(
             head,
             0,
-            (from.add(STATE_AGGNO) as *const u32).read_unaligned(),
+            (from.wrapping_add(STATE_AGGNO) as *const u32).raw_read_unaligned(),
             into,
             from,
         )
@@ -300,7 +300,7 @@ pub fn owner_combine(src: &Rec<'_>, _slot: usize, into: *mut u8, from: *const u8
     }
 }
 
-unsafe fn live(h: u64) -> Option<*mut AggHead> {
+fn live(h: u64) -> Option<*mut AggHead> {
     let head = h as *mut AggHead;
-    (!head.is_null() && (*head).magic == AGG_MAGIC).then_some(head)
+    (!head.is_null() && crate::view::raw_mut(head).magic == AGG_MAGIC).then_some(head)
 }
