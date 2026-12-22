@@ -152,6 +152,17 @@ fn common_options_are_present_with_postgres_defaults() {
         find("server_version").default_value(),
         GucDefaultValue::String(Some("18.6"))
     );
+    assert_eq!(
+        find("server_version_num").default_value(),
+        GucDefaultValue::Int(consts::PG_VERSION_NUM)
+    );
+    assert_eq!(consts::PG_VERSION_NUM, 180006);
+    let GucSetting::Int(server_version_num) = find("server_version_num") else {
+        panic!("server_version_num should be an int GUC");
+    };
+    assert_eq!(server_version_num.boot_val, GucDefaultValue::Int(180006));
+    assert_eq!(server_version_num.min, 180006);
+    assert_eq!(server_version_num.max, 180006);
 }
 
 #[test]

@@ -47,21 +47,23 @@ rollback. Related documents: `README.md`, `docs/production/GOALS.md`,
 
 | Fact | Value / behavior | Evidence |
 |---|---|---|
-| pgrust release version | `PGRUST_VERSION = "0.4-beta"` | `crates/backend/utils/misc/guc_tables/src/consts.rs:186` |
-| PostgreSQL compatibility version | `PG_COMPAT_VERSION = "18.6"` | `crates/backend/utils/misc/guc_tables/src/consts.rs:187` |
-| `server_version` / `server_version_num` | `"18.6"` / `180006` | `crates/backend/utils/misc/guc_tables/src/consts.rs:168`, `crates/backend/utils/misc/guc_tables/src/tables.rs:2126,2310` |
-| Stale second `PG_VERSION_NUM` constant | `types_core::fmgr::PG_VERSION_NUM = 180_003` (18.3) | `crates/_support/types/types_core/src/fmgr.rs:12`; used as `version = PG_VERSION_NUM / 100` (1800) at `:38` |
-| Build id | `PGRUST_BUILD_ID` at build, installed once at process start; `version()`/startup banner prints `build <id>` when present | `crates/backend/main/main_main/src/lib.rs:24,219`; `consts.rs:188-219` |
+| pgrust release version | `PGRUST_VERSION = "0.4-beta"` | `crates/backend/utils/misc/guc_tables/src/consts.rs:188` |
+| PostgreSQL compatibility version | `PG_COMPAT_VERSION = "18.6"` | `crates/backend/utils/misc/guc_tables/src/consts.rs:189` |
+| `server_version` / `server_version_num` | `"18.6"` / `180006` | `crates/backend/utils/misc/guc_tables/src/consts.rs:170`, `crates/backend/utils/misc/guc_tables/src/tables.rs:2126,2310` |
+| FMGR-side `PG_VERSION_NUM` | `types_core::fmgr::PG_VERSION_NUM = 180006` (18.6; matches the canonical constant) | `crates/_support/types/types_core/src/fmgr.rs:12,18`; used as `version = PG_VERSION_NUM / 100` (1800) at `:44`; compile-time drift guard in `crates/backend/utils/init/miscinit/src/lib.rs:54` |
+| Build id | `PGRUST_BUILD_ID` at build, installed once at process start; `version()`/startup banner prints `build <id>` when present | `crates/backend/main/main_main/src/lib.rs:24,219`; `consts.rs:190-221` |
 | `version()` banner | default `PostgreSQL 18.6 (pgrust 0.4-beta, build <id>) on <triple>, 64-bit`; GUC `pgrust.version_string_style` can switch to pgrust-first | `crates/backend/utils/adt/adt_misc/src/introspect.rs:9-48`; `crates/backend/utils/misc/guc_tables/src/tables.rs:2468` |
 | `postgres --version` | `pgrust 0.4-beta (PostgreSQL 18.6 compatible)` | `crates/backend/main/main_main/src/lib.rs:442-449` |
 | `postgres -V` | `postgres (PostgreSQL) 18.6` (kept for `initdb`/`pg_ctl`/`pg_upgrade` executable probing) | `crates/backend/main/main_main/src/lib.rs:320-323`; `README.md:350-352` |
 | `initdb --version` | `initdb (pgrust) 18.6` | `crates/bin/initdb/src/app.rs:28-29,275-277` |
 
-**Open question (constant drift):** `types_core::fmgr::PG_VERSION_NUM` is
-`180_003` while `guc_tables::consts::PG_VERSION_NUM` is `180006`. The FMGR ABI
-version `PG_VERSION_NUM / 100` is `1800` either way, but the stale value should
-be reconciled. `docs/production/verification-gaps.md:137-143,248` already
-records an open 18.3-vs-18.6 target decision.
+**Constant drift (resolved):** `types_core::fmgr::PG_VERSION_NUM` and
+`guc_tables::consts::PG_VERSION_NUM` are both `180006` (PostgreSQL 18.6), and
+`PG_COMPAT_VERSION` is `"18.6"` (upstream `configure.ac` computes
+`18 * 10000 + 6 = 180006`). The FMGR ABI version `PG_VERSION_NUM / 100` stays
+`1800`, and auth-oauth's validator `sversion` now receives `180006` as C does.
+`miscinit` compiles a const assertion between the two constants and its test
+suite checks the string/numeric agreement.
 
 ### 2.2 Data directory, `PG_VERSION`, and control file
 
@@ -457,9 +459,9 @@ General rules:
 1. **Explicit format marker:** add a single persisted pgrust format version
    field/file checked at startup, preflight, and restore; document bump rules in
    one place (see §3.1).
-2. **Constant drift:** reconcile `types_core::fmgr::PG_VERSION_NUM = 180_003`
-   with `guc_tables::consts::PG_VERSION_NUM = 180006` and close the 18.3 vs
-   18.6 target question (`docs/production/verification-gaps.md:137-143,248`).
+2. **Constant drift (resolved):** `types_core::fmgr::PG_VERSION_NUM` now equals
+   `guc_tables::consts::PG_VERSION_NUM = 180006` and `PG_COMPAT_VERSION = "18.6"`;
+   `miscinit`'s compile-time guard and test prevent recurrence.
 3. **Wired compatibility gates:** scripts referenced for native initdb/boot
    verification (`scripts/native-initdb-e2e.sh`, `scripts/native-boot-e2e.sh`)
    are absent from this checkout (`docs/production/verification-gaps.md:60-65`);

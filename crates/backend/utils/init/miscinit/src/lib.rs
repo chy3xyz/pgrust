@@ -45,6 +45,14 @@ pub(crate) const MISCINIT_C: &str = "src/backend/utils/init/miscinit.c";
 // truth (guc_tables::consts, the dl-verstring ruling 2026-08-06).
 pub(crate) const PG_VERSION: &str = guc_tables::consts::PG_COMPAT_VERSION;
 
+// Version drift guard: guc_tables::consts owns the SQL-visible server version
+// (`server_version` / `server_version_num`), while types_core::fmgr carries the
+// FMGR-side copy for PG_MODULE_MAGIC's ABI version (`PG_VERSION_NUM / 100`)
+// and auth-oauth's validator `sversion`. Both must name PostgreSQL 18.6
+// (180006); miscinit is the lowest common dependent of the two, so a mismatch
+// fails the build here.
+const _: () = assert!(guc_tables::consts::PG_VERSION_NUM == types_core::fmgr::PG_VERSION_NUM);
+
 thread_local! {
     static MODE: Cell<ProcessingMode> = const { Cell::new(ProcessingMode::InitProcessing) };
     static MY_BACKEND_TYPE: Cell<BackendType> = const { Cell::new(BackendType::Invalid) };

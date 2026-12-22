@@ -165,6 +165,8 @@ pub const PG_TLS1_2_VERSION: i32 = 3;
 pub const PG_TLS1_3_VERSION: i32 = 4;
 pub const PG_TLS1_VERSION: i32 = 1;
 pub const PG_TLS_ANY: i32 = 0;
+// PostgreSQL 18.6 server_version_num (PG_COMPAT_VERSION parsed as
+// major * 10000 + minor); the boot, min, and max of `server_version_num`.
 pub const PG_VERSION_NUM: i32 = 180006;
 pub const PLAN_CACHE_MODE_AUTO: i32 = 0;
 pub const PLAN_CACHE_MODE_FORCE_CUSTOM_PLAN: i32 = 2;
