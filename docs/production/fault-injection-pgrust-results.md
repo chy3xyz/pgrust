@@ -402,3 +402,127 @@ behavior on a fresh fast-profile artifact remains open.
 - **Concurrency/workload scope:** small single-table workloads only; no large
   dirty-page checkpoint load, concurrent writers, or `fsync=on` power-loss
   durability measurement.
+
+## W101 live replay on a current Linux fast-profile artifact (2026-12-23)
+
+Status: **live Linux aarch64 validation of the W96 PANIC-path hardening** on a
+fresh `fast-profile` build of checkout `4fc1e7f8a9` (branch
+`swarm/w101-live-validation`). This closes the W96 "fresh live rerun" gap for
+`wal_truncate` and `wal_corruption` (and re-confirms `kill9`,
+`page_corruption`, and `enospc`); it remains experimental pgrust evidence, not
+production evidence. The optional privileged `eio` restore/remount drill did
+not pass on this Docker host and remains open (see below).
+
+### Artifact and container environment
+
+| Item | Value |
+|---|---|
+| Date (UTC) | 2026-12-22T17:36Z (local 2026-12-23) |
+| Worktree / commit | `/Users/nx3/ws_outrepo/pgrust-wt/w101-live-validation` at `4fc1e7f8a9288100c29d8e8bda7f66c1e38a8ab8` |
+| Build container | `rust:1.96-bookworm` (`rust@sha256:a339861ae23e9abb272cea45dfafde21760d2ce6577a70f8a926153677902663`), Linux `7.2.12-orbstack-00394-gbecdd6130068` aarch64, Debian 12 bookworm, `rustc`/`cargo 1.96.0` |
+| Build deps | `build-essential pkg-config libre2-dev libssl-dev python3 procps ca-certificates curl openssl` installed inside the disposable container; host `~/.cargo` mounted read-only as `CARGO_HOME`, `CARGO_TARGET_DIR` outside the repo |
+| Build command | `cargo build --locked --offline --profile fast-profile -p main_main -p initdb -p psql -j 12` |
+| Build result | **PASS**, `BUILD_RC=0`, 98 s, 11 pre-existing warnings, no `Cargo.lock` change |
+| Artifacts (external) | `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w101-current/bin/` (`postgres` 96 MB, `initdb` 4.4 MB, `psql` 5.6 MB, `share/` 5.0 MB) |
+| Binaries SHA-256 | `postgres 6e307ae1eb382f15959433c2ea5e70856ebff8b9048d0b4c13a4a11e97074fdb`, `initdb 3466cc16ca00930acc2ceeb735a82e379f1f61ff1c0490405ccb58cabbdf18e6`, `psql 24fb963ceb13d43aa4ea80cbcef4afb7f383531b71e1487d5f8a19a95f5dc876` |
+| pgrust identity | `pgrust 0.4-beta (PostgreSQL 18.6 compatible)` on `aarch64-unknown-linux-gnu` |
+| Fault container | disposable `docker run --rm --init --privileged --tmpfs /tmp:rw,exec,nosuid,nodev,size=512m` with the artifact and worktree mounted read-only; `dmsetup`, `e2fsprogs`, `util-linux` installed in a temporary image layer for the EIO lab |
+
+Unprivileged modes used the same invocation as W28/W44:
+
+```bash
+scripts/ops/fault_injection_drill.sh \
+  --target-flavor pgrust --experimental-pgrust --pg-bin /pgrust-bin \
+  --modes kill9,page_corruption,wal_truncate,wal_corruption,enospc \
+  --work-dir /work-fault --port-base 55900 --timeout 120 \
+  --report /out/evidence/w96-fault-pgrust-main.md \
+  --json-report /out/evidence/w96-fault-pgrust-main.json --keep
+```
+
+Result: **exit 0**, overall **PASS** (5 PASS, 0 FAIL, 0 SKIP), 7 s, with logs
+kept under `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w101-current/fault-final-w96/fd.ntSUSw/`.
+
+| Mode | Result | Live result detail |
+|---|---|---|
+| `kill9` | **PASS** | whole pgrust process tree (`top-level crash supervisor + 1 server-generation child`) killed; active uncommitted session thread died with server; restart recovered committed rows 1-2 and excluded uncommitted row 3; crash-recovery log present |
+| `page_corruption` | **PASS** | zeroed 64 bytes in heap block 1 (`base/5/16384`); restart ready but `SELECT` failed rc=1 (`ERROR: invalid page in block 1 of relation "base/5/16384"`); log reported `page verification failed, calculated checksum 6239 but expected 7309` |
+| `wal_truncate` | **PASS** | checkpoint WAL segment `000000010000000000000001` truncated at offset 7956376 (checkpoint record at `0/1796790`); restart exited rc=1 as expected; log reported `PANIC: could not locate a valid checkpoint record at 0/1796790` |
+| `wal_corruption` | **PASS** | corrupted 64 bytes at offset 7958432 of `000000010000000000000001`; log reported `incorrect resource manager data checksum in record at 0/1796E80`; server started with pre-checkpoint seed only (`count=1`, post-checkpoint transaction invisible) |
+| `enospc` | **PASS** | real 64 MB tmpfs ENOSPC: fill hit ENOSPC at 26505216 bytes; large write tx failed rc=1; temp/sort failed rc=1; partial atomic tx rolled back; server stayed up; after freeing filler/restart recovered rows 1 and 3 only |
+
+### W96 live-delta confirmation (no Rust panic/abort lines)
+
+`wal_truncate` startup log on the current artifact (`wal_truncate/postgres.log`):
+
+```text
+LOG:  could not read from WAL segment 000000010000000000000001, LSN 0/1796000, offset 7954432: read 1944 of 8192
+LOG:  invalid checkpoint record
+PANIC:  could not locate a valid checkpoint record at 0/1796790
+LOG:  startup process (PID 1002) was terminated by signal 6: Aborted
+LOG:  terminating any other active server processes
+LOG:  shutting down due to startup process failure
+LOG:  database system is shut down
+```
+
+Recursive scan of ALL kept logs from the run
+(`grep -RniE 'panicked at|Box<dyn Any>|panicked while processing panic|thread .* panicked'`)
+found **no matches**. The old W28 `thread 'pg:...' panicked at ... Box<dyn Any>`
+and double-panic abort diagnostics are gone; the PANIC path now ends in the
+controlled startup-process `SIGABRT`/`signal 6` announcement and clean shutdown,
+with exit status 1. `wal_truncate` was also re-run in an earlier full pass in
+this worktree with the same outcome.
+
+Harness note: the W96 live fix also exposed a stale wording in
+`scripts/ops/fault_injection_drill.sh` that labeled any `startup process ...
+terminated by signal 6` as "Rust panic". W101 updated only the `wal_truncate`
+pgrust note logic to fail if `panicked at` / `Box<dyn Any>` /
+`panicked while processing panic` appear and otherwise report the controlled
+signal 6 abort (`bash -n` and `shellcheck` pass); no Rust source was changed.
+
+### Optional privileged `eio` drill: harness/kernel blocker
+
+A separate run of `--modes eio` against the same artifact **FAILED at the
+harness restore/remount stage** (pgrust itself reported the expected EIO
+PANIC):
+
+```text
+scripts/ops/fault_injection_drill.sh: [FAIL] eio (1s) - failed with exit status 1: failed to restore linear target/remount filesystem after EIO: err restore_linear failed: Command failed.
+```
+
+The pgrust side of that run was correct (`eio/postgres.log`):
+
+```text
+PANIC:  could not fdatasync file "000000010000000000000001": Input/output error
+LOG:  client backend (PID 1043) was terminated by signal 6: Aborted
+LOG:  terminating any other active server processes
+LOG:  could not write to file "postmaster.pid": Read-only file system
+LOG:  abnormal database system shutdown
+```
+
+No `panicked at` / `Box<dyn Any>` / double-panic lines appeared in the EIO log
+either. The blocker is environmental/harness: after the injected dm-error EIO
+aborts the ext4 journal, ext4 enters emergency read-only mode; the current
+harness restore path runs `umount` + `dmsetup suspend/reload/resume` and fails
+at the suspend/remount step (kept diagnostics showed `dmsetup suspend ...
+failed: Read-only file system`, and on this Docker kernel `umount` of the
+errored ext4 can leave the superblock pinned with `Open count 1` and
+`/sys/fs/ext4/dm-N` present, so an `e2fsck`-based recovery cannot open the
+device). A diagnostic alternative that skipped unmount/remount let dirty WAL
+pages survive in page cache and made the failed row 2 visible after restart, so
+it was rejected as invalid crash semantics. No experimental EIO harness change
+was committed. Native PG18 EIO behavior was not rerun in W101.
+
+### Artifacts (outside the repository)
+
+```text
+/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w101-current/
+  bin/{postgres,initdb,psql,share}  + bin/SHA256SUMS
+  logs/{build.log,apt.log,w96-fault-drill-main-final.txt,w96-eio-final.txt,...}
+  evidence/w96-fault-pgrust-main.{md,json}, w96-eio-final.{md,json}
+  fault-final-w96/fd.ntSUSw/          (kept per-mode logs)
+  fault-eio-final/fd.fQZRjH/          (kept EIO run logs)
+```
+
+Remaining W96 gaps: `eio` restore/remount on this host kernel, native PG18 EIO
+regression for any future harness fix, `fsync`/true power loss,
+`checkpoint_interrupt` product hook, and release/x86_64 builds remain open.

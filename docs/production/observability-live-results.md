@@ -430,3 +430,87 @@ the live `tests/e2e.rs` test is skipped unless `PGRUST_BIN`/`PGBIN` point at a
 built pgrust server and was not run here. W58 live results above remain for
 `/v1/status` + bridge; a live Prometheus scrape of the native `/metrics`
 endpoint remains to be recorded.
+
+## W101 live native `/metrics` validation over mTLS (2026-12-23)
+
+Status: **live Linux aarch64 validation** of the W100 native
+`pgrust.instance_aux` `GET /metrics` endpoint on a fresh `fast-profile` build
+of checkout `4fc1e7f8a9`. This closes the W100 "no live server binary" gap and
+records a live scrape/body check; it is not a long-running Prometheus server
+scrape.
+
+Artifact: `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w101-current/bin/`
+(`postgres` SHA-256 `6e307ae1eb382f15959433c2ea5e70856ebff8b9048d0b4c13a4a11e97074fdb`,
+`initdb` `3466cc16ca00930acc2ceeb735a82e379f1f61ff1c0490405ccb58cabbdf18e6`,
+`psql 24fb963ceb13d43aa4ea80cbcef4afb7f383531b71e1487d5f8a19a95f5dc876`),
+run in a disposable `rust:1.96-bookworm` container as unprivileged user
+`postgres`. Disposable PKI: CA + server cert (`CN=localhost`,
+`SAN=DNS:localhost,IP:127.0.0.1`, EKU serverAuth) + client cert `CN=pfgw`
+(EKU clientAuth, non-admin) + admin cert `CN=pfd` + foreign-CA client cert.
+
+Server config added to a fresh `initdb` cluster:
+
+```text
+pgrust.instance_aux = on
+pgrust.instance_aux_listen = '127.0.0.1:9432'
+pgrust.instance_aux_socket = '/work/aux.sock'
+pgrust.instance_aux_cert_file = '/work/certs/server.crt'
+pgrust.instance_aux_key_file = '/work/certs/server.key'
+pgrust.instance_aux_ca_file = '/work/certs/ca.crt'
+pgrust.instance_aux_admin_identities = 'pfd, pfa@*'
+pgrust.instance_aux_cluster = 'w101-e2e'
+pgrust.instance_aux_instance = 'w101-main-1'
+pgrust.instance_aux_incarnation = '1'
+```
+
+Server started with the standard runtime baseline (`ulimit -s 65520`,
+`RUST_MIN_STACK=67108864`, `-c io_method=sync -c max_stack_depth=60000
+-c autovacuum=off`); `SELECT 1` passed over the main unix socket.
+
+Live HTTP results with curl + mTLS (`reader` cert unless noted):
+
+| Request | Result |
+|---|---|
+| `GET https://127.0.0.1:9432/metrics` (TCP) | **200 OK**, `Content-Type: text/plain; version=0.0.4; charset=utf-8`, `Content-Length: 4923`, `Cache-Control: no-store`; 4923-byte Prometheus text saved |
+| `GET https://localhost/metrics` via `--unix-socket /work/aux.sock` | **200 OK**, same content type, 4923 bytes; all 26 metric families and 26 samples validated |
+| `GET /v1/status` via aux unix socket | **200 OK**, `Content-Type: application/json`, schema `pgrust.instance_aux.status/v1`, `probes.ready.ok=true` |
+| `POST /metrics` with admin cert + `{}` body | **405 Method Not Allowed**, `Content-Type: application/json`, `{"error":"method_not_allowed","message":"/metrics expects GET"}` |
+| `GET /metrics` with no client certificate | TLS failure, no HTTP response: curl rc 56, `tlsv13 alert certificate required` |
+| `GET /metrics` with foreign-CA client cert | TLS failure, no HTTP response: curl rc 56, `tlsv1 alert unknown ca` |
+| `GET /metrics` without trusting the test CA | curl rc 60, `self-signed certificate in certificate chain` |
+
+Body validation (same assertions as `metrics_endpoint_exposes_prometheus_text_read_only_over_mtls`
+in `crates/backend/postmaster/instaux/tests/e2e.rs`): body ends with newline;
+every `# TYPE` is `gauge` with unique names; every sample name has a preceding
+`# TYPE` and starts with `pgrust_instance_aux_`; 26 metric families / 26
+samples; exact expected values for `up=1`, `ready=1`, `fenced=0`,
+`crash_restart=0`, `probe_startup_ok=1`, `probe_live_ok=1`,
+`role_info{role="primary"}=1`, `server_state_info{server_state="run"}=1`, and
+`identity_info{cluster="w101-e2e",instance="w101-main-1",incarnation="1"}=1`;
+`timeline`, `sample_age_ms` (>=0), disk data/WAL total bytes, `wal_budget_bytes`,
+`connections_max`, and `tls_not_after_timestamp_seconds{cert="aux"}` are
+positive; no `cert="server"` sample with `ssl=off`. Full TCP and Unix bodies
+were both 4923 bytes and passed.
+
+`promtool` (`prom/prometheus:latest`, Prometheus 3.17.0) results on the live
+TCP body:
+
+- `promtool check metrics` (default lint) parsed all 26 metrics and exited
+  **3** with only the two known naming lints already recorded in W58:
+  `pgrust_instance_aux_liveness_commit_age_ms metric names should not contain
+  abbreviated units` and `pgrust_instance_aux_sample_age_ms metric names should
+  not contain abbreviated units` (metric contract names unchanged in W100).
+- `promtool check metrics --lint=none --extended` exited **0**, reporting 26
+  metrics each with cardinality 1 (total 26).
+
+Server logs contained no `panicked at` / error diagnostics during the endpoint
+requests; graceful `SIGINT` shutdown completed (`database system is shut down`).
+Evidence under `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w101-current/`:
+`evidence/w100-metrics-tcp.txt`, `evidence/w100-metrics-unix.txt`,
+`evidence/w100-status-unix.json`, `evidence/w100-metrics-post-admin.json`,
+`logs/w100-metrics-curl.txt`,
+`logs/w100-metrics-validation.txt`, `logs/w100-promtool-check-metrics*.txt`.
+No Rust or test changes were needed. Remaining open: a live Prometheus server
+scrape/rule evaluation of the native `/metrics` endpoint (W58 covered the
+bridge/exporter scrape path), and `_ms` naming contract lint cleanup if a
+future metric-name contract bump is planned.

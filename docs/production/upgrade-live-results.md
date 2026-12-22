@@ -378,3 +378,93 @@ test and a native PG18 source/target interoperability drill; add negative
 preflight fixtures (wrong catalog/control fields, non-UTF8 DB, synthetic v0.3
 magic file) and wire these live upgrade drills into CI when release artifacts
 are available.
+
+## W101 live `PGRUST_FORMAT` marker validation (2026-12-23)
+
+Status: **live Linux aarch64 validation** of the W97 format marker on a fresh
+Linux `fast-profile` build of checkout `4fc1e7f8a9` (worktree
+`/Users/nx3/ws_outrepo/pgrust-wt/w101-live-validation`). This closes the W26
+"preflight has not been re-run live against a freshly initialized cluster
+carrying the marker" gap and exercises malformed/newer marker refusal on the
+real server binary. It is not a cross-version marker-bump upgrade drill.
+
+Environment: artifact `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w101-current/bin/`
+(`postgres` SHA-256 `6e307ae1eb382f15959433c2ea5e70856ebff8b9048d0b4c13a4a11e97074fdb`,
+`initdb` `3466cc16ca00930acc2ceeb735a82e379f1f61ff1c0490405ccb58cabbdf18e6`,
+`psql 24fb963ceb13d43aa4ea80cbcef4afb7f383531b71e1487d5f8a19a95f5dc876`),
+run inside a disposable `postgres:18` container (Debian 13, official PostgreSQL
+18.7 client tools `/usr/lib/postgresql/18/bin`) as unprivileged user
+`postgres` with `ulimit -s 65520`, `RUST_MIN_STACK=33554432`,
+`PGRUST_PGSHAREDIR=/pgrust-bin/share`, `PGRUST_TZDIR=/pgrust-bin/share/timezone`.
+
+### `initdb` marker and real server startup
+
+```bash
+/pgrust-bin/initdb -D /work/data --no-locale --encoding=UTF8 \
+  -U postgres -A trust --data-checksums --no-instructions
+```
+
+`initdb` exited 0 and wrote `PGDATA/PGRUST_FORMAT` mode 0600 (162 bytes):
+
+```text
+marker_version=1
+pgrust_format_version=1
+pg_compat_version=18.6
+pg_control_version=1800
+catalog_version_no=202506291
+xlog_page_magic=0xD118
+pgrc_format_version=1
+```
+
+The real server started from that data directory with
+`-c listen_addresses= -c io_method=sync -c max_stack_depth=60000
+-c shared_buffers=16MB -c fsync=on`; `SELECT 1` returned `1`, `version()`
+reported `PostgreSQL 18.6 (pgrust 0.4-beta) on aarch64-unknown-linux-gnu, 64-bit`,
+and `SHOW data_directory` returned `/work/data`. Graceful `SIGINT` shutdown
+logged `received fast shutdown request` ... `database system is shut down`.
+
+### Online/offline preflight against the marker-bearing cluster
+
+```bash
+scripts/ops/preflight_upgrade.sh \
+  --data-dir /work/data --pgrust-bin /pgrust-bin --current-pgrust-bin /pgrust-bin \
+  --pg-bin /usr/lib/postgresql/18/bin --share-dir /pgrust-bin/share \
+  --host /work --port 55420 --user postgres --db postgres \
+  --target-dir /work --scan-v03-columnar --json
+```
+
+- Online: **exit 0**, JSON valid, `PASS 35 / WARN 4 / FAIL 0`, overall `WARN`.
+  `datadir.pgrust_format` **PASS**: `PGRUST_FORMAT marker valid:
+  marker_version=1 pgrust_format_version=1 pg_compat_version=18.6
+  pg_control_version=1800 catalog_version_no=202506291 xlog_page_magic=0xD118
+  pgrc_format_version=1`. Expected WARNs: same target/current version
+  `0.4-beta`, `datadir.permissions` checker root vs owner postgres,
+  `datadir.state` control state 6 (in production), `service.running` alive
+  `postmaster.pid`.
+- Offline after graceful shutdown: **exit 0**, `PASS 26 / WARN 3 / FAIL 0`,
+  `datadir.pgrust_format` **PASS**; remaining WARNs are same-version pair,
+  permissions checker mismatch, and `online.checks` skipped for `--offline`.
+  A SHA-256 manifest of all files under `/work/data` before and after the
+  offline preflight was identical (`diff` empty).
+
+### Malformed and newer marker refusal on the real binary
+
+Original marker restored between cases; each case then started the server in
+the foreground with `timeout 25` and captured exit status/log:
+
+| Marker case | `preflight_upgrade.sh --offline` | Real server startup |
+|---|---|---|
+| Malformed line 2 (`this-is-not-key-value`) | exit 1, `datadir.pgrust_format` FAIL: `malformed marker line (expected key=value): this-is-not-key-value` | exit 1; `FATAL: data directory format marker is invalid`; `DETAIL: File "/work/data/PGRUST_FORMAT": malformed marker line 2 (expected key=value)`; `HINT: Restore the data directory from backup or reinitialize it with initdb; do not edit PGRUST_FORMAT.` |
+| Newer `pgrust_format_version=2` | exit 1, `datadir.pgrust_format` FAIL: `data directory uses newer pgrust_format_version=2 (this release supports 1); dump/restore into a new cluster or use matching binaries` | exit 1; `FATAL: database files are incompatible with server`; `DETAIL: The data directory's pgrust format marker "/work/data/PGRUST_FORMAT" is not compatible with this server: data directory uses newer pgrust_format_version 2 (this server supports 1).` |
+
+Both refusal logs contain only the typed `FATAL`/`DETAIL`/`HINT` lines, with no
+Rust panic or abort diagnostics. After restoring the original marker byte-for-byte
+(`cmp` identical), the server restarted on `/work/data`, `SELECT 1` returned
+`1`, and graceful shutdown again logged `database system is shut down`.
+
+Evidence under `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w101-current/`:
+`evidence/w97-{initdb.log,preflight-online.json,preflight-offline.json,preflight-malformed.json,preflight-newer.json}`
+and `logs/w97-{initdb-marker.txt,server-start.txt,shutdown-offline.txt,marker-refusals.txt,restore-start.txt,restore-stop.txt}`.
+No script or Rust source changes were needed for W97. Remaining open:
+cross-version marker bump/downgrade with a second binary, `pg_combinebackup`
+live marker refusal, and native PostgreSQL 18 interoperability.
