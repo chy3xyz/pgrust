@@ -37,3 +37,8 @@ twophase_seams = { path = "../../../access/transam/twophase_seams" }
 elog = { path = "../../error/elog" }
 inval_seams = { path = "../../cache/inval_seams" }
 syscache_seams = { path = "../../cache/syscache_seams" }
+
+# pgsync::process_global! expands cfg(not(loom))/cfg(loom) here; inherit
+# the workspace check-cfg list so the expansion declares known cfgs.
+[lints]
+workspace = true

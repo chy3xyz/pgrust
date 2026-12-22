@@ -210,7 +210,9 @@ static BUILTIN_INDEX: pgsync::OnceLock<std::sync::Arc<crate::registry::BuiltinIn
     pgsync::OnceLock::new();
 // The one publish: a registry that finds the index unpublished takes this and looks again, so two first sessions racing
 // build it once (a lock and a second look rather than get_or_init: the determinism lint ratchets raw once sites).
-static PUBLISH_BUILTIN_INDEX: pgsync::Mutex<()> = pgsync::Mutex::new(());
+pgsync::process_global! {
+    static PUBLISH_BUILTIN_INDEX: pgsync::Mutex<()> = pgsync::Mutex::new(());
+}
 
 pub fn set_share_builtin_index(on: bool) {
     SHARE_BUILTIN_INDEX.store(on, std::sync::atomic::Ordering::Relaxed);

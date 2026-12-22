@@ -121,7 +121,7 @@ pub struct BufFile<'mcx> {
     // All files except the last have length exactly MAX_PHYSICAL_FILESIZE.
     files: PgVec<'mcx, File>,
     gens: PgVec<'mcx, u64>,
-    owner: Option<std::thread::ThreadId>,
+    owner: Option<pgsync::thread::ThreadId>,
     is_inter_xact: bool,
     resowner: types_resowner::ResourceOwner,
     dirty: bool,

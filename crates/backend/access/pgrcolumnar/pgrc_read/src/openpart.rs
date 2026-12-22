@@ -24,6 +24,8 @@ use pgrc_format::part::{
 use pgrc_format::wire::{crc32c, Cur};
 use pgrc_format::FormatError;
 use pgsync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+#[allow(unused_imports)]
+use pgsync::AtomicTryUpdate;
 use pgsync::Mutex;
 
 use crate::cursor::Residency;
@@ -1578,10 +1580,12 @@ impl Drop for OpenPart {
     }
 }
 
-/// D4607: how many open parts have closed in this process (an [`OpenPart`] dropped). A holder keyed by open parts (the
-/// condition cache: its entries name their part weakly) compares it with the count at its last sweep, so it walks its
-/// entries for closed parts' only when some part closed since.
-static CLOSED_PARTS: AtomicU64 = AtomicU64::new(0);
+pgsync::process_global! {
+    /// D4607: how many open parts have closed in this process (an [`OpenPart`] dropped). A holder keyed by open parts (the
+    /// condition cache: its entries name their part weakly) compares it with the count at its last sweep, so it walks its
+    /// entries for closed parts' only when some part closed since.
+    static CLOSED_PARTS: AtomicU64 = AtomicU64::new(0);
+}
 
 /// D4607: an open part closed (its drop; a test stands one in).
 pub fn note_part_closed() {

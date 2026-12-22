@@ -78,19 +78,22 @@ verify. It is not a verification pass.
   ASan 5 tests; `waiter` TSan 26 passed / 1 ignored) under a new weekly
   `.github/workflows/quality-gates.yml`; see
   `docs/production/concurrency-quality-gates.md`. W69's `shuttle_r1` finding
-  is fixed in W73 and promoted into the shuttle gate (now 6 models), so the
-  remaining tracked findings are: `latch`/`pg_barrier`/`pgrc_read`/`runtime`
-  loom models compile-blocked by `memledger` E0015 statics; `pgrc_write`
-  by the pgstat static cone + libre2; UBSan is unsupported by rustc 1.96.0.
-  W71 fixed the `pg_qsort`/`secure_zero` Miri UB findings and the `waiter`
-  ASan test leak; W72 wires Miri `pg_qsort`+`secure_zero` (27 tests, ~402 s
+  is fixed in W73 and promoted into the shuttle gate (now 6 models). W71
+  fixed the `pg_qsort`/`secure_zero` Miri UB findings and the `waiter` ASan
+  test leak; W72 wired Miri `pg_qsort`+`secure_zero` (27 tests, ~402 s
   dominated by `pg_qsort`, 60-minute job timeout) and ASan `waiter` into the
   script/workflow; W73 fixed the non-Linux `return_warm` inline fallback to
-  use counted `return_warm_now` and added `shuttle_r1` to the shuttle gate
-  (see `docs/production/concurrency-quality-gates.md`). Hosted W69 run
-  51038179057 was green with the original lanes; the W72-extended lanes and
-  W73 six-model shuttle lane have not yet been dispatched. Local evidence is
-  macOS arm64 host + Linux arm64 Docker.
+  use counted `return_warm_now` and added `shuttle_r1` to the shuttle gate.
+  W79 unblocked the `memledger`/`pgstat` static `pgsync::Mutex` loom cone via
+  `process_global!`/pgsync API papering and promoted `latch` (6),
+  `pg_barrier` (3), `pgrc_read` (5), the 43-model fast `runtime` subset, and
+  `pgrc_write` (6) into the loom gate (41 -> 104 tests); 10 slow runtime
+  models and slow pagepool models remain excluded by budget. UBSan is still
+  unsupported by rustc 1.96.0 (see
+  `docs/production/concurrency-quality-gates.md`). Hosted W69 run 51038179057
+  was green with the original lanes; the W72-extended lanes, W73 six-model
+  shuttle lane, and W79 104-test loom lane have not yet been dispatched.
+  Local evidence is macOS arm64 host + Linux arm64 Docker.
 - All counts below were collected from this checkout with read-only shell
   commands; no Rust workspace build or proof suite was run while writing this
   inventory.
@@ -107,7 +110,7 @@ verify. It is not a verification pass.
 | `crates/bin/fuzzgen/` | Yes — `cargo test -p fuzzgen --locked` and offline `sitediff smoke --dry-run`; live modes need servers | Gate: `fuzzgen` (offline modes only) |
 | `regress/isolation-overlay/` | Runner present since W30 (`scripts/regress/run-isolation-overlay.sh`; specs/expected/schedule data + vendored harness); `verify-all --lane isolation-overlay` still exits 78 as a documented lane-wiring GAP. W50 Linux full 510-test schedule passed 510/510; W53 wires the scheduled `linux-regress.yml` lane (not yet run on Actions). | Explicit GAP for the old `verify-all` lane (exits 78, nightly annotates a warning); new scheduled Linux lane is wired in `.github/workflows/linux-regress.yml` but unexecuted on GitHub Actions. |
 | Existing workspace PR lanes | `xtask` hygiene and the 8-crate `ci.yml` test subset | Re-run nightly; full workspace tests/sanitizers **not wired** |
-| Concurrency quality gates (W69/W72/W73) | `scripts/ci/concurrency-quality-gates.sh`: 41 loom + 6 shuttle tests (W73 adds `shuttle_r1`), Miri 27 tests (`types_error`+`pg_errno`+`pg_qsort`+`secure_zero`, ~402 s dominated by `pg_qsort`), Docker ASan 6 (`pg_qsort`) + 26 pass/1 ignored (`waiter`), TSan 26 pass/1 ignored (`waiter`) | W69 hosted run 51038179057 green with original lanes; W72-extended Miri/ASan lanes and W73 six-model shuttle lane not yet dispatched on GitHub Actions; blocked loom crates and no Rust UBSan remain tracked in `docs/production/concurrency-quality-gates.md` |
+| Concurrency quality gates (W69/W72/W73/W79) | `scripts/ci/concurrency-quality-gates.sh`: 104 loom + 6 shuttle tests (W79 unblocked latch/pg_barrier/pgrc_read/runtime fast subset/pgrc_write), Miri 27 tests (`types_error`+`pg_errno`+`pg_qsort`+`secure_zero`, ~402 s dominated by `pg_qsort`), Docker ASan 6 (`pg_qsort`) + 26 pass/1 ignored (`waiter`), TSan 26 pass/1 ignored (`waiter`) | W69 hosted run 51038179057 green with original lanes; W72-extended Miri/ASan lanes, W73 six-model shuttle lane, and W79 104-test loom lane not yet dispatched on GitHub Actions; 10 slow runtime loom models, slow pagepool loom tests, and no Rust UBSan remain tracked in `docs/production/concurrency-quality-gates.md` |
 | Operational scripts (`scripts/ops`, `scripts/replication`, `scripts/soak`, `scripts/bench`, `scripts/release`, `deploy/**`) | Static lint + offline help/dry-run/plan smoke; backup/restore/PITR and native-to-native replication drills run live in `native-pg18-drills` (Docker `postgres:18`); pgrust live modes need a built pgrust server | Gate: `script-lint` + `script-dry-runs` in nightly `script-gates`; native PG18 reference drills in `native-pg18-drills`; live pgrust drills partially wired in weekly `live-smoke` (`core,columnar,health,supervisor` only; backup-restore/replication/PITR/upgrade/soak not wired) |
 
 ## (a) Referenced-but-missing files, scripts, and docs
@@ -340,11 +343,13 @@ the lanes: Miri runs `types_error` + `pg_errno` + `pg_qsort` + `secure_zero`
 runs both `pg_qsort` (6 tests) and `waiter` (26 passed, 1 ignored); included
 in the workflow. W73 fixed the macOS non-Linux `return_warm` inline fallback
 to use counted `return_warm_now` and promoted `shuttle_r1` into the shuttle
-gate (6 models, all passing). W69 hosted run 51038179057 was green with the
-original lanes; the W72-extended lanes and W73 six-model shuttle lane are not
-yet dispatched. `latch`, `pg_barrier`, `pgrc_read`, and `runtime` loom models
-remain compile-blocked by `memledger` E0015 statics, `pgrc_write` by the
-pgstat static cone + libre2, and UBSan is unsupported by rustc 1.96.0.
+gate (6 models, all passing). W79 unblocked the `memledger`/`pgstat` static
+loom cone and promoted `latch`, `pg_barrier`, `pgrc_read`, the 43-model fast
+`runtime` subset, and `pgrc_write` into the loom gate (41 -> 104 tests); 10
+slow runtime models remain excluded by budget and UBSan is unsupported by
+rustc 1.96.0. W69 hosted run 51038179057 was green with the original lanes;
+the W72-extended lanes, W73 six-model shuttle lane, and W79 104-test loom
+lane are not yet dispatched.
 `scripts/pagepool-tsan.sh` and broader workspace sanitizer wrappers are still
 absent, so full-workspace sanitizer coverage is not wired.
 

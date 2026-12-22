@@ -492,7 +492,21 @@ impl Default for KeptPool {
 }
 
 impl KeptPool {
+    #[cfg(not(loom))]
     pub const fn new() -> KeptPool {
+        KeptPool {
+            inner: pgsync::Mutex::new(PoolCharge {
+                charge: memledger::Charge::NONE,
+                at: None,
+                bytes: 0,
+            }),
+        }
+    }
+
+    /// Under loom the pgsync `Mutex::new` is not const (loom primitives are
+    /// not const-constructible); same construction, runtime-evaluated.
+    #[cfg(loom)]
+    pub fn new() -> KeptPool {
         KeptPool {
             inner: pgsync::Mutex::new(PoolCharge {
                 charge: memledger::Charge::NONE,

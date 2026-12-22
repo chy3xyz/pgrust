@@ -26,7 +26,9 @@ struct Inbox {
     files: pgsync::Mutex<Vec<(File, u64)>>,
 }
 
-static OWNERS: pgsync::Mutex<Vec<(ThreadId, Arc<Inbox>)>> = pgsync::Mutex::new(Vec::new());
+pgsync::process_global! {
+    static OWNERS: pgsync::Mutex<Vec<(ThreadId, Arc<Inbox>)>> = pgsync::Mutex::new(Vec::new());
+}
 
 pub(crate) struct Registered {
     id: ThreadId,

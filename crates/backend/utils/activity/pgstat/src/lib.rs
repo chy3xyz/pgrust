@@ -153,8 +153,10 @@ thread_local! {
     static SHUT_DOWN: Cell<bool> = const { Cell::new(false) };
 }
 
-/// D4809: the pgstat states built after their session's shutdown hook ran (pending.rs `with_state`), since start.
-static STATES_AFTER_SHUTDOWN: pgsync::atomic::AtomicU64 = pgsync::atomic::AtomicU64::new(0);
+pgsync::process_global! {
+    /// D4809: the pgstat states built after their session's shutdown hook ran (pending.rs `with_state`), since start.
+    static STATES_AFTER_SHUTDOWN: pgsync::atomic::AtomicU64 = pgsync::atomic::AtomicU64::new(0);
+}
 
 /// D4809 (F4): whether this thread's session takes counts: pgstat initialized here and its shutdown hook not yet run (a
 /// thread with no session, or a scan dropped in a session's teardown, counts nothing).

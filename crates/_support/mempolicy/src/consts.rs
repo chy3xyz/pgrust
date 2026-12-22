@@ -220,8 +220,10 @@ pub fn apply(spec: &str) -> Result<Applied, Refusal<'_>> {
     Ok(applied)
 }
 
-#[doc(hidden)]
-pub static TEST_LOCK: pgsync::Mutex<()> = pgsync::Mutex::new(());
+pgsync::process_global! {
+    #[doc(hidden)]
+    pub static TEST_LOCK: pgsync::Mutex<()> = pgsync::Mutex::new(());
+}
 
 #[cfg(test)]
 mod tests {

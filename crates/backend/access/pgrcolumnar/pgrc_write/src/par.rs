@@ -1253,10 +1253,12 @@ pub(crate) fn seal_ahead_shrink(n: u64) {
 /// c3 COPYs at 2G). A blocked load's own ask keeps it.
 static WAITING_EXCL: AtomicU64 = AtomicU64::new(0);
 
-/// D4387: one gate's fit decision at a time ([`Seat::try_pass`]): the decision and the counters it moves together, so
-/// two blocked loads never both pass on each other's exclusion. Held for arithmetic and atomics only: the ladder's read
-/// is taken before it (`mcx::ladder::read_now`), and nothing under it allocates or reads a file.
-static GATE_MU: pgsync::Mutex<()> = pgsync::Mutex::new(());
+pgsync::process_global! {
+    /// D4387: one gate's fit decision at a time ([`Seat::try_pass`]): the decision and the counters it moves together, so
+    /// two blocked loads never both pass on each other's exclusion. Held for arithmetic and atomics only: the ladder's read
+    /// is taken before it (`mcx::ladder::read_now`), and nothing under it allocates or reads a file.
+    static GATE_MU: pgsync::Mutex<()> = pgsync::Mutex::new(());
+}
 
 /// D4387: bumped when a load passes its gate or a seal reserve leaves: a waiting gate's budget counts from the last
 /// progress it saw, as from the last free (`mcx::ladder::epoch`), so a load waiting its turn behind loads that move is

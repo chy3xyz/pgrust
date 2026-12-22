@@ -199,17 +199,19 @@ and the release/signing workflow still have no executed-run evidence here.
   and tested on x86_64 Ubuntu runners via Docker (in addition to local arm64
   evidence), so Linux x86_64 build/live/SQL/isolation are validated in CI;
   hosted `release.yml` tag flow remains unexecuted.
-- **Concurrency quality gates (W69/W72/W73):** `scripts/ci/concurrency-quality-gates.sh`
-  and weekly `.github/workflows/quality-gates.yml` wire 41 passing loom tests
-  + 6 passing shuttle models (W73 fixed and promoted `shuttle_r1`), 27 passing
-  Miri tests (`types_error` + `pg_errno` + `pg_qsort` + `secure_zero`, ~402 s
-  dominated by `pg_qsort`), Docker ASan (`pg_qsort` 6 tests + `waiter` 26
-  pass / 1 ignored) and TSan (`waiter`, 26 pass / 1 ignored); local evidence
-  is macOS arm64 host + Linux arm64 Docker, and hosted W69 run 51038179057 was
-  green with the original lanes (W72-extended lanes and W73 six-model shuttle
-  lane not yet dispatched). Remaining blockers (`memledger` E0015 blocking
-  `latch`/`pg_barrier`/`pgrc_read`/`runtime`/`pgrc_write` loom models, no Rust
-  UBSan on 1.96.0) are recorded in
+- **Concurrency quality gates (W69/W72/W73/W79):** `scripts/ci/concurrency-quality-gates.sh`
+  and weekly `.github/workflows/quality-gates.yml` wire 104 passing loom tests
+  (W79 unblocked the `memledger`/`pgstat` static cone and promoted `latch`,
+  `pg_barrier`, `pgrc_read`, the 43-model fast `runtime` subset, and
+  `pgrc_write`) + 6 passing shuttle models (W73 fixed and promoted
+  `shuttle_r1`), 27 passing Miri tests (`types_error` + `pg_errno` +
+  `pg_qsort` + `secure_zero`, ~402 s dominated by `pg_qsort`), Docker ASan
+  (`pg_qsort` 6 tests + `waiter` 26 pass / 1 ignored) and TSan (`waiter`, 26
+  pass / 1 ignored); local evidence is macOS arm64 host + Linux arm64 Docker,
+  and hosted W69 run 51038179057 was green with the original lanes
+  (W72-extended lanes, W73 six-model shuttle lane, and W79 104-test loom lane
+  not yet dispatched). Remaining exclusions (10 slow `runtime` loom models,
+  slow pagepool loom tests, no Rust UBSan on 1.96.0) are recorded in
   `docs/production/concurrency-quality-gates.md`.
 
 ## Follow-up workstreams (W13–W37)

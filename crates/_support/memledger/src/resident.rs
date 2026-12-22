@@ -52,11 +52,13 @@ struct Registry {
     gen: u64,
 }
 
-static REG: Mutex<Registry> = Mutex::new(Registry {
-    slots: Vec::new(),
-    free: Vec::new(),
-    gen: 0,
-}); // alloc: Cold
+pgsync::process_global! {
+    static REG: Mutex<Registry> = Mutex::new(Registry {
+        slots: Vec::new(),
+        free: Vec::new(),
+        gen: 0,
+    }); // alloc: Cold
+}
 
 struct Scratch {
     /// (slot, born, gen, lo, span, resident bytes; `usize::MAX` = not read)
@@ -67,12 +69,14 @@ struct Scratch {
     cursor: usize,
 }
 
-static PASS: Mutex<Scratch> = Mutex::new(Scratch {
-    snap: Vec::new(),
-    buf: Vec::new(),
-    passes: 0,
-    cursor: 0,
-}); // alloc: Cold
+pgsync::process_global! {
+    static PASS: Mutex<Scratch> = Mutex::new(Scratch {
+        snap: Vec::new(),
+        buf: Vec::new(),
+        passes: 0,
+        cursor: 0,
+    }); // alloc: Cold
+}
 
 /// A residency reader: `read(lo, hi, scratch)` is the bytes of [lo, hi) resident now (mincore in the server), `None` for a
 /// range unmapped meanwhile.

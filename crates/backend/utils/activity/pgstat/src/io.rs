@@ -97,7 +97,9 @@ pub const PENDING_IO_ZERO: PgStat_PendingIO = PgStat_PendingIO {
     pending_times_ns: IO_ZERO,
 };
 
-static SHARED_IO: Mutex<PgStat_IO> = Mutex::new(IO_STATS_ZERO);
+pgsync::process_global! {
+    static SHARED_IO: Mutex<PgStat_IO> = Mutex::new(IO_STATS_ZERO);
+}
 
 pub(crate) struct PendingIoBlock {
     pub(crate) io: PgStat_PendingIO,
@@ -450,7 +452,7 @@ pub(crate) fn poison_shared_for_test() {
 
 pub(crate) fn pgstat_io_reset_all_cb(ts: TimestampTz) {
     // On the crash-recovery reset path; see shmem::clear_all_entries.
-    SHARED_IO.clear_poison();
+    pgsync::clear_poison(&SHARED_IO);
     let mut shared = pgsync::lock(&SHARED_IO);
     *shared = IO_STATS_ZERO;
     shared.stat_reset_timestamp = ts;

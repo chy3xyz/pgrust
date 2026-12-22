@@ -91,7 +91,9 @@ pub enum SharedEntry {
 
 type Store = HashMap<PgStat_HashKey, SharedEntry, FxBuildHasher>;
 
-static SHARED_STATS: Mutex<Store> = Mutex::new(HashMap::with_hasher(FxBuildHasher));
+pgsync::process_global! {
+    static SHARED_STATS: Mutex<Store> = Mutex::new(HashMap::with_hasher(FxBuildHasher));
+}
 
 /// D4702: the shared stats holder's home (`Consumer::SharedStats`). The map's table and its entries' own heap (a backend
 /// entry's box) are made and freed there whichever session adds or drops an entry: a pooled standby made its backend
@@ -510,7 +512,7 @@ pub(crate) fn clear_all_entries() {
     // Crash-recovery reset (pgstat_reset_after_failure): restore the
     // fresh-world guarantee even if a plain lock().unwrap() site slips back
     // in later — pgsync::lock already tolerates poison, this clears the flag.
-    SHARED_STATS.clear_poison();
+    pgsync::clear_poison(&SHARED_STATS);
     let mut store = pgsync::lock(&SHARED_STATS);
     let _home = holder();
     store.clear();

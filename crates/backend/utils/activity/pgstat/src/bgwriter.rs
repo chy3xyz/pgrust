@@ -17,12 +17,14 @@ pub struct PgStat_BgWriterStats {
     pub stat_reset_timestamp: TimestampTz,
 }
 
-static SHARED_BGWRITER: Mutex<PgStat_BgWriterStats> = Mutex::new(PgStat_BgWriterStats {
-    buf_written_clean: 0,
-    maxwritten_clean: 0,
-    buf_alloc: 0,
-    stat_reset_timestamp: 0,
-});
+pgsync::process_global! {
+    static SHARED_BGWRITER: Mutex<PgStat_BgWriterStats> = Mutex::new(PgStat_BgWriterStats {
+        buf_written_clean: 0,
+        maxwritten_clean: 0,
+        buf_alloc: 0,
+        stat_reset_timestamp: 0,
+    });
+}
 
 thread_local! {
     static PENDING_BGWRITER_STATS: RefCell<PgStat_BgWriterStats> =
@@ -87,7 +89,7 @@ pub(crate) fn poison_shared_for_test() {
 
 pub(crate) fn pgstat_bgwriter_reset_all_cb(ts: TimestampTz) {
     // On the crash-recovery reset path; see shmem::clear_all_entries.
-    SHARED_BGWRITER.clear_poison();
+    pgsync::clear_poison(&SHARED_BGWRITER);
     let mut shared = pgsync::lock(&SHARED_BGWRITER);
     *shared = PgStat_BgWriterStats::default();
     shared.stat_reset_timestamp = ts;

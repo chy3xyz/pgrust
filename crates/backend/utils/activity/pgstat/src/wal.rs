@@ -25,15 +25,17 @@ pub struct PgStat_WalStats {
     pub stat_reset_timestamp: TimestampTz,
 }
 
-static SHARED_WAL: Mutex<PgStat_WalStats> = Mutex::new(PgStat_WalStats {
-    wal_counters: PgStat_WalCounters {
-        wal_records: 0,
-        wal_fpi: 0,
-        wal_bytes: 0,
-        wal_buffers_full: 0,
-    },
-    stat_reset_timestamp: 0,
-});
+pgsync::process_global! {
+    static SHARED_WAL: Mutex<PgStat_WalStats> = Mutex::new(PgStat_WalStats {
+        wal_counters: PgStat_WalCounters {
+            wal_records: 0,
+            wal_fpi: 0,
+            wal_bytes: 0,
+            wal_buffers_full: 0,
+        },
+        stat_reset_timestamp: 0,
+    });
+}
 
 thread_local! {
     static PREV_WAL_USAGE: Cell<WalUsage> = const { Cell::new(WalUsage {
@@ -123,7 +125,7 @@ pub(crate) fn poison_shared_for_test() {
 
 pub(crate) fn pgstat_wal_reset_all_cb(ts: TimestampTz) {
     // On the crash-recovery reset path; see shmem::clear_all_entries.
-    SHARED_WAL.clear_poison();
+    pgsync::clear_poison(&SHARED_WAL);
     let mut shared = pgsync::lock(&SHARED_WAL);
     *shared = PgStat_WalStats::default();
     shared.stat_reset_timestamp = ts;

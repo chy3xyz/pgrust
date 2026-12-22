@@ -1,7 +1,8 @@
 # Concurrency quality gates (loom / shuttle / Miri / sanitizers)
 
-Status: W69 Phase 3 wiring, W71 finding fixes, W72 wiring update, and W73
-`shuttle_r1` fix/promotion (2026-12-22).
+Status: W69 Phase 3 wiring, W71 finding fixes, W72 wiring update, W73
+`shuttle_r1` fix/promotion, and W79 loom static-cone unblock / lane
+promotion (2026-12-22).
 Local evidence was collected on this checkout with:
 
 - host: macOS arm64, Rust 1.96.0 (pinned) for loom/shuttle, and a temporary
@@ -14,11 +15,17 @@ Local evidence was collected on this checkout with:
 W69/W71/W72 changed no Rust source, `Cargo.toml`, `Cargo.lock`, or expected
 test output; W73 changed only the pagepool `return_warm` non-Linux fallback
 (and promoted `shuttle_r1` into the shuttle gate; see the W73 section below).
+W79 converted remaining static `pgsync` sync state in the `memledger`/`pgstat`
+cone to the sanctioned `process_global!` shim, added `pgsync` papering for
+loom's missing atomic/poison APIs, fixed the pgrc_write loom test harness
+stack/atomic issues, and promoted five previously blocked loom targets into
+the gate (see the W79 section below; `Cargo.lock` unchanged).
 The hosted workflow `.github/workflows/quality-gates.yml` was green in the
 W69 hosted run `51038179057` with the original lanes; the W72-extended
-Miri/ASan lanes and the W73 six-model shuttle lane have **not yet been
-dispatched** on GitHub Actions. Hosted x86_64 timings, runner limits, and
-image pulls for the extended lanes remain unvalidated until the next dispatch.
+Miri/ASan lanes, W73 six-model shuttle lane, and W79 104-test loom lane have
+**not yet been dispatched** on GitHub Actions. Hosted x86_64 timings, runner
+limits, and image pulls for the extended lanes remain unvalidated until the
+next dispatch.
 
 - Entry point: `scripts/ci/concurrency-quality-gates.sh` (`--help`, `--list`,
   `--lanes <csv>`, `--lane <name>`, `--dry-run`, `--offline`, `--self-test`);
@@ -40,7 +47,7 @@ the hosted workflow omits it so cargo can fetch crates normally. Sanitizer
 containers fetch `rust-src` and `-Zbuild-std` crates inside the disposable
 container over network; no host `~/.cargo` is mounted or modified.
 
-### `loom` gate — 41 passed, 0 failed
+### `loom` gate — 104 passed, 0 failed (W79: was 41)
 
 ```sh
 RUSTFLAGS="--cfg loom" cargo test -p waiter --test loom --release --locked --offline
@@ -50,30 +57,60 @@ RUSTFLAGS="--cfg loom" cargo test -p pgrc_marks --test loom --release --locked -
 RUSTFLAGS="--cfg loom" cargo test -p pagepool --features global \
   --test loom_central --test loom_abandoned --test loom_small \
   --release --locked --offline -- --skip three_threads_pop_and_push_back
+RUSTFLAGS="--cfg loom" cargo test -p latch --test loom --release --locked --offline
+RUSTFLAGS="--cfg loom" cargo test -p pg_barrier --test loom --release --locked --offline
+RUSTFLAGS="--cfg loom" cargo test -p pgrc_read --test loom --release --locked --offline
+RUSTFLAGS="--cfg loom" cargo test -p runtime --test loom --release --locked --offline -- \
+  --skip dag_abort_live_siblings_completes_once --skip dag_fanout_publish_exactly_once \
+  --skip finalization_protocol --skip ledger_starved_leave_wake_gate_no_lost_wakeup \
+  --skip mailbox_bounded_pipeline_delivers_and_closes --skip mailbox_mpmc_close_wakes_every_receiver \
+  --skip mailbox_try_send_feeder_never_loses_a_chunk --skip standing_predrive_death_reap_unparks_leader \
+  --skip stream_source_handshake --skip stride_two_active_rgs_exactly_once
+RUSTFLAGS="--cfg loom" cargo test -p pgrc_write --test loom --release --locked --offline
 ```
 
 | Target | Result | Test time | Notes |
 |---|---|---|---|
-| `waiter --test loom` | **25 passed, 0 failed** | 0.35–0.38 s | park/unpark, handle reuse/stale, poison, latch Dekker mirror, pg_sema, flushpipe, ticket, uring wait |
+| `waiter --test loom` | **25 passed, 0 failed** | 0.33 s | park/unpark, handle reuse/stale, poison, latch Dekker mirror, pg_sema, flushpipe, ticket, uring wait |
 | `waiter --test loom_litmus` | **1 passed, 0 failed** | 0.00 s | documents loom 0.7 SC store-buffer allowance |
-| `fdnb --test loom` | **2 passed, 0 failed** | 0.50–0.60 s | duplex capped flush / readiness wake |
-| `pgrc_marks --test loom` | **7 passed, 0 failed** | 0.46–0.49 s | single owner, writer vs refresh, stale handle, overflow, seeded missing mark |
-| `pagepool --features global` fast loom subset | **6 passed, 0 failed** | 8.4 s total | `loom_abandoned` 2 (0.02 s), `loom_central` 2 (8.32 s; slow test skipped), `loom_small` 2 (0.04 s) |
+| `fdnb --test loom` | **2 passed, 0 failed** | 0.50 s | duplex capped flush / readiness wake |
+| `pgrc_marks --test loom` | **7 passed, 0 failed** | 0.46 s | single owner, writer vs refresh, stale handle, overflow, seeded missing mark |
+| `pagepool --features global` fast loom subset | **6 passed, 0 failed** | 8.33 s total | `loom_abandoned` 2 (0.02 s), `loom_central` 2 (8.27 s; slow test skipped), `loom_small` 2 (0.04 s) |
+| `latch --test loom` (W79) | **6 passed, 0 failed** | 41.51 s | direct set-before-wait, set-vs-wait, reset-rewait, two-setters + dialect guards |
+| `pg_barrier --test loom` (W79) | **3 passed, 0 failed** | 0.00 s | static party single election, detach release, arrive-and-detach |
+| `pgrc_read --test loom` (W79) | **5 passed, 0 failed** | 0.13 s | write-once fault, racing opens, janitor pin, lazy dict region, cached-image pin |
+| `runtime --test loom` fast subset (W79) | **43 passed, 0 failed** | 15.64 s | `--skip` 10 slow models (see below) |
+| `pgrc_write --test loom` (W79) | **6 passed, 0 failed** | 2.40 s | coordinator mutex/cut/error/backpressure models + seeded lost-wake calibration |
 
-Combined `--lanes loom,shuttle,miri --offline` run on macOS arm64 after
-compilation: **30 s**, exit 0.
+Combined `scripts/ci/concurrency-quality-gates.sh --lane loom --offline` run
+on macOS arm64 with W79 changes: **104 passed, 0 failed**, exit 0, **151.38 s
+wall** (2:31; includes a rebuild of the touched cone in this run; test-time
+sum ~69 s dominated by `latch` 41.51 s + `runtime` 15.64 s + `pagepool`
+8.33 s + `pgrc_write` 2.40 s). W69's 41-test combined
+`--lanes loom,shuttle,miri --offline` run was 30 s after compilation; the
+hosted workflow has not yet been dispatched with the W79-expanded loom lane.
 
-Excluded/blocked loom targets (not in the gate):
+Excluded/slow loom targets (not in the gate; no compile blockers remain for
+these crates):
 
 | Target | Observed status under `RUSTFLAGS="--cfg loom"` |
 |---|---|
-| `latch --test loom` | **Compile failure, exit 101**: `error[E0015]: cannot call non-const associated function pgsync::Mutex::<...>::new in statics` in `crates/_support/memledger/src/resident.rs:55,70`, `value.rs:410,614`, `lib.rs:327` (5 errors). `latch` depends on `memledger`; its direct model is a tracked gap (waiter's latch-mirror models still run). |
-| `pg_barrier --test loom` | **Compile failure, exit 101**: same `memledger` E0015 static `pgsync::Mutex::new` errors. |
-| `pgrc_read --test loom` | **Compile failure, exit 101**: same `memledger` E0015 errors. |
-| `runtime --test loom` | **Compile failure, exit 101** (with `PGRUST_FORCE_NO_RE2=1` to pass the local missing-libre2 build script): same `memledger` E0015 errors. |
-| `pgrc_write --test loom` | Header (`crates/backend/access/pgrcolumnar/pgrc_write/tests/loom.rs`) documents a tree-wide block: `--cfg loom` reaches `pgstat` statics (E0015/E0599) through the columnar dep cone. Local probe first panicked at `crates/backend/utils/adt/regexp_alt/build.rs:82` (`libre2 not found`; host lacks libre2, `PGRUST_FORCE_NO_RE2=1` is the documented override). Not wired. |
+| `runtime` 8 models: `dag_abort_live_siblings_completes_once`, `dag_fanout_publish_exactly_once`, `finalization_protocol`, `ledger_starved_leave_wake_gate_no_lost_wakeup`, `mailbox_bounded_pipeline_delivers_and_closes`, `mailbox_mpmc_close_wakes_every_receiver`, `mailbox_try_send_feeder_never_loses_a_chunk`, `standing_predrive_death_reap_unparks_leader` | **Still running after 180 s** in the full-suite probe (CPU-bound, not deadlocked; killed at 180 s). Excluded by `--skip`; 43 other runtime models pass in 15.64 s. |
+| `runtime` 2 models: `stream_source_handshake`, `stride_two_active_rgs_exactly_once` | **Each >60 s** (the 45-test probe including both took 151.36 s vs 16.43 s for the 43-test subset). Excluded by `--skip` for gate runtime budget. |
 | `pagepool --test loom_central three_threads_pop_and_push_back` | **Too slow**: still running after 60 s, killed after 30 min. Excluded; the filter `--skip three_threads_pop_and_push_back` keeps the two fast central tests. |
 | `pagepool --test loom_runs` (`cross_class_takes_and_frees`) | **Too slow**: still running after 120 s, killed. Excluded from gate. |
+
+Previously blocked loom targets now fixed (W79; details in the W79 section):
+`latch`, `pg_barrier`, `pgrc_read`, `runtime`, and `pgrc_write` all compile
+and their fast models pass. The W79 fixes are `pgsync::process_global!` for
+static `pgsync::Mutex`/atomic state in `memledger`, `mempolicy`, `pgstat`,
+`fd`, `types_rel`, `adt_datetime`, `miscinit`, `guc`, `bufmgr`,
+`pgrc_codec`, `pgrc_spool`, `pgrc_am`, `pgrc_write`, and `pgrc_wal`;
+`pgsync::AtomicTryUpdate` (std `try_update` vs loom `fetch_update`) and
+`pgsync::clear_poison` (no-op under loom) papering; and a `--cfg loom`
+release-family carve-out in `regexp_alt/build.rs` for test-only Spencer-only
+loom model builds when libre2 is absent (productions release builds still
+panic without RE2).
 
 ### `shuttle` gate — 6 passed, 0 failed (W73 adds `shuttle_r1`)
 
@@ -241,14 +278,14 @@ and exits 78 (never a pass).
 
 | Area / crate | Concurrency models in tree | Wired gate coverage | Remaining gap |
 |---|---|---|---|
-| `waiter` (park/unpark, latch Dekker mirror, flushpipe, pg_sema, io tokens) | loom 25 + loom_litmus 1 | `loom`: 26 passed; `tsan`: 26 passed / 1 ignored; `asan`: 26 passed / 1 ignored (W72) | No Miri; no direct `latch` model |
-| `latch` direct lost-wakeup model | `crates/backend/storage/ipc/latch/tests/loom.rs` | None (compile blocked by `memledger` E0015) | Fix `memledger` under `--cfg loom` or a pgsync static shim; waiter's latch-mirror models cover protocol shape |
-| `pg_barrier` phase protocol | `crates/backend/storage/ipc/pg_barrier/tests/loom.rs` | None (compile blocked by `memledger` E0015) | Same static blocker |
+| `waiter` (park/unpark, latch Dekker mirror, flushpipe, pg_sema, io tokens) | loom 25 + loom_litmus 1 | `loom`: 26 passed; `tsan`: 26 passed / 1 ignored; `asan`: 26 passed / 1 ignored (W72) | No Miri (direct `latch` model now in the loom gate) |
+| `latch` direct lost-wakeup model | `crates/backend/storage/ipc/latch/tests/loom.rs` | `loom`: 6 passed (W79, 41.51 s) | Slow (~42 s); no sanitizer/Miri lane |
+| `pg_barrier` phase protocol | `crates/backend/storage/ipc/pg_barrier/tests/loom.rs` | `loom`: 3 passed (W79, 0.01 s) | Covered |
 | `fdnb` duplex protocol | `crates/backend/libpq/fdnb/tests/loom.rs` | `loom`: 2 passed | Mirror dialect; no real syscalls |
 | `pgrc_marks` | `crates/backend/access/pgrcolumnar/pgrc_marks/tests/loom.rs` | `loom`: 7 passed | No sanitizer/Miri |
-| `pgrc_read` | `crates/backend/access/pgrcolumnar/pgrc_read/tests/loom.rs` | None (compile blocked by `memledger` E0015) | Same static blocker |
-| `pgrc_write` | `crates/backend/access/pgrcolumnar/pgrc_write/tests/loom.rs` | None (documented pgstat static block; local libre2 build-script panic) | Fix pgstat static cone + provide libre2 or `PGRUST_FORCE_NO_RE2=1` in CI |
-| `runtime` scheduler/ledger models | `crates/backend/executor/runtime/tests/loom.rs` | None (compile blocked by `memledger` E0015 with `--cfg loom`) | Fix static cone; then select the fast preemption-bound models |
+| `pgrc_read` | `crates/backend/access/pgrcolumnar/pgrc_read/tests/loom.rs` | `loom`: 5 passed (W79, 0.13 s) | Covered |
+| `pgrc_write` | `crates/backend/access/pgrcolumnar/pgrc_write/tests/loom.rs` | `loom`: 6 passed (W79, 2.40 s) | Covered; test harness uses 4 MiB loom stacks for real seal call chains and loom atomics in the seeded calibration twin |
+| `runtime` scheduler/ledger models | `crates/backend/executor/runtime/tests/loom.rs` | `loom`: 43 fast models passed (W79, 15.64 s) | 10 slow models excluded (>180 s for 8; >60 s each for `stream_source_handshake`/`stride_two_active_rgs_exactly_once`); decide timeout/budget |
 | `pagepool` loom | `loom_central`, `loom_abandoned`, `loom_small`, `loom_runs` | Fast subset: 6 passed (`loom_abandoned` 2, `loom_central` 2, `loom_small` 2) | `three_threads_pop_and_push_back` (>30 min locally) and `loom_runs` (>120 s) excluded; not wired to a timeout gate |
 | `pagepool` shuttle | `shuttle_claim`, `shuttle_dead`, `shuttle_retag`, `shuttle_shed`, `shuttle_shelf`, `shuttle_r1` | 6 passing models (W73 fixed and promoted `shuttle_r1` into the shuttle gate) | None in the wired shuttle set; `--lane shuttle-r1` remains as a focused single-model lane |
 | `types_error` | unit tests | `miri`: 15 passed | No loom/sanitizer needed; pure logic |
@@ -266,11 +303,15 @@ and exits 78 (never a pass).
    the deferred landing/`serve_ask` path on every host. `shuttle_r1` passes
    and is part of the default shuttle gate (6 models); `--lane shuttle-r1`
    remains for a focused run.
-2. **Unblock loom compilation for `memledger`/`pgstat` static `pgsync::Mutex`**:
-   replace static `Mutex::new` sites with const/`process_global!`-style
-   initialization so `latch`, `pg_barrier`, `pgrc_read`, `runtime`, and
-   `pgrc_write` loom models can compile under `--cfg loom`. `pgrc_write` also
-   needs libre2 (or `PGRUST_FORCE_NO_RE2=1`) on Linux/macOS CI hosts.
+2. **Resolved (W79): loom static `pgsync::Mutex` cone** — static `Mutex::new`
+   sites across the `memledger`/`mempolicy`/`pgstat`/`fd`/`types_rel`/columnar
+   cone now use `pgsync::process_global!` (plain static native/sim,
+   per-iteration lazy state under loom), with `pgsync::AtomicTryUpdate` and
+   `pgsync::clear_poison` papering and a test-only `--cfg loom`
+   release-family RE2 carve-out in `regexp_alt/build.rs`. `latch`,
+   `pg_barrier`, `pgrc_read`, the 43 fast `runtime` models, and `pgrc_write`
+   are wired into the loom gate (104 tests). Remaining: 10 slow `runtime`
+   models and slow pagepool models are excluded by budget.
 3. **Miri findings — fixed and wired (W71/W72):** `pg_qsort` empty-slice
    pointer arithmetic UB (`crates/_support/pg_qsort/src/lib.rs:155`) and
    `secure_zero` test Stacked Borrows UB
@@ -289,7 +330,9 @@ and exits 78 (never a pass).
    `workflow_dispatch` on Ubuntu 24.04 x86_64 and record the run on the
    workflow/docs; local evidence is macOS arm64 host + Linux arm64 Docker only.
    The next dispatch will also be the first hosted run of the W73 `shuttle_r1`
-   model in the shuttle gate.
+   model in the shuttle gate, the W72-extended Miri/ASan lanes, and the W79
+   104-test loom lane (cold compile of the expanded cone/timings unvalidated
+   on hosted runners).
 
 ## W71 Miri/ASan fixes (2026-12-22)
 
@@ -538,3 +581,106 @@ shuttle_r1 and the W72-extended Miri/ASan lanes) is still pending; the
 pre-existing macOS `pagepool --lib` `pool_kernels` failure and absent
 `scripts/pagepool-tsan.sh` / full-workspace sanitizer coverage remain
 separate tracked gaps.
+
+## W79 loom static-cone unblock and lane promotion (2026-12-22)
+
+Unblocked the `memledger`/`pgstat` static synchronization cone under
+`RUSTFLAGS="--cfg loom"` without changing production build behavior, then
+promoted the newly passing fast models into the default `loom` lane
+(41 -> 104 tests). `Cargo.lock` is unchanged.
+
+### Root cause and fixes
+
+- **E0015 static `pgsync::Mutex::new` / `AtomicU64::new`**: `pgsync`'s loom
+  world uses loom's synchronization types, whose constructors are not const.
+  Static sync state in the affected dependency cone was converted to the
+  existing `pgsync::process_global!` shim (plain `static` native/sim,
+  per-iteration `lazy_static::Lazy` unit struct under `--cfg loom`), preserving
+  the exact native static initializer and call-site text:
+  - `memledger` (`REG`, `PASS`, `HOOKS`, `TAIL_BUF`, `SHARED`), `mempolicy`
+    (`TEST_LOCK`, `STATE`)
+  - `pgstat` (`SHARED_ARCHIVER`, `SHARED_BGWRITER`, `SHARED_CHECKPOINTER`,
+    `SHARED_IO`, `SHARED_STATS`, `SHARED_SLRU`, `SHARED_WAL`,
+    `STATES_AFTER_SHUTDOWN`)
+  - `types_rel` (`INTERNED`), `adt_datetime` (`INTERNED`), `miscinit`
+    (`INTERNED`), `fd` (`OWNERS`, `NAMED_TEMP`), `guc`
+    (`PUBLISH_BUILTIN_INDEX`), `bufmgr` (`ACTIVE_HELD`), `pgrc_read`
+    (`CLOSED_PARTS`), `pgrc_codec` (`DCTX`, `CCTX`), `pgrc_spool` statics
+    already used the shim; its const constructors and `pgrc_am`/`pgrc_read`/
+    `pgrc_spool` const constructors that built loom mutexes now have a
+    non-const `--cfg loom` arm (`KeptPool::new`, `StandIns::new`,
+    `Cache::new`, `Registry::new`, `Ledger::new`).
+  - `pgrc_write` (`SWEPT`, `GATE_MU`), `pgrc_am` (`LOAD_FAILED`), `pgrc_wal`
+    (`RECOVERY_ENDED`).
+- **loom API deltas papered in `pgsync`**:
+  - `pgsync::AtomicTryUpdate`: std renamed `fetch_update` to `try_update` on
+    Rust 1.96; loom 0.7.2 has only `fetch_update`. Native/sim call the
+    inherent std method; loom delegates to `fetch_update` with identical
+    compare-exchange-loop semantics. Imported by `pgrc_read::openpart` and
+    `runtime::sched`.
+  - `pgsync::clear_poison(&mutex)`: std/sim call `Mutex::clear_poison`;
+    loom's mutex never poisons, so the model-only arm is a no-op. `pgstat`'s
+    seven reset callbacks call the helper.
+  - `fd::buffile` uses `pgsync::thread::ThreadId` (std alias natively) so
+    loom's `ThreadId` agrees with `fd::orphan`.
+- **`regexp_alt/build.rs`**: release-family RE2 policy still panics for any
+  shipped release build without libre2 (including `PGRUST_FORCE_NO_RE2`).
+  Test-only `--cfg loom` model builds (detected from
+  `CARGO_ENCODED_RUSTFLAGS`/`RUSTFLAGS`) are carved out: missing libre2 or
+  `PGRUST_FORCE_NO_RE2=1` proceeds loudly with the Spencer-only engine. No
+  production build changes; local host lacks libre2, so this lets
+  `-p runtime`/`-p pgrc_write` `--release` loom builds run offline.
+- **Manifest check-cfg**: added `[lints] workspace = true` to the seven
+  crates whose new `process_global!` expansion first needed the workspace
+  `unexpected_cfgs` check-cfg list (`memledger`, `mempolicy`, `types_rel`,
+  `bufmgr`, `pgstat`, `adt_datetime`, `miscinit`), matching existing users.
+- **`pgrc_write/tests/loom.rs` harness fixes (no model weakening)**:
+  - loom's generator-backed threads default to a 32 KiB stack and its main
+    model closure also runs on that stack; the real `ParEngine` seal call
+    chain overflowed it. Tests now spawn workers/oracles through a helper
+    with a 4 MiB loom stack (512 KiB generator words; fits an 8 MiB
+    `RLIMIT_STACK`). The oracle runs in a spawned thread so its seal path
+    is not on the model closure's small stack; modeled interleavings are
+    unchanged.
+  - the seeded lost-wake calibration twin now uses
+    `loom::sync::atomic::AtomicU64` instead of `std::sync::atomic` (loom does
+    not intercept the std atomic, so the earlier test could not observe the
+    seeded lost wake). With loom's atomic, loom correctly reports the
+    seeded deadlock.
+
+### W79 local evidence (macOS arm64, pinned Rust 1.96.0, `--locked --offline`)
+
+| Command | Result | Test time |
+|---|---|---|
+| `RUSTFLAGS="--cfg loom" cargo test -p latch --test loom --release --locked --offline` | **6 passed, 0 failed**, exit 0 | 41.51 s (earlier runs 42.75 s / 43.35 s) |
+| `RUSTFLAGS="--cfg loom" cargo test -p pg_barrier --test loom --release --locked --offline` | **3 passed, 0 failed**, exit 0 | 0.00–0.01 s |
+| `RUSTFLAGS="--cfg loom" cargo test -p pgrc_read --test loom --release --locked --offline` | **5 passed, 0 failed**, exit 0 | 0.13 s |
+| `RUSTFLAGS="--cfg loom" cargo test -p runtime --test loom --release --locked --offline -- --skip <10 slow names>` | **43 passed, 0 failed, 10 filtered out**, exit 0 | 15.64 s (earlier 15.82 s) |
+| `RUSTFLAGS="--cfg loom" cargo test -p runtime --test loom --release --locked --offline` (full, probe) | 45 passed before kill; 8 models still running after 180 s (`stream_source_handshake`/`stride_two_active_rgs_exactly_once` >60 s each) | killed at ~180 s |
+| `RUSTFLAGS="--cfg loom" cargo test -p runtime --test loom --release --locked --offline -- --skip <the 8 still-running names>` | **45 passed, 0 failed** | 151.36 s |
+| `RUSTFLAGS="--cfg loom" cargo test -p pgrc_write --test loom --release --locked --offline` | **6 passed, 0 failed**, exit 0 | 2.40 s (final full lane) / 2.37 s / 4.49 s (4 MiB stack run) |
+| `scripts/ci/concurrency-quality-gates.sh --lane loom --offline` | **104 passed, 0 failed**, exit 0 | 151.38 s wall (2:31; includes compile of the touched cone + all 10 cargo invocations) |
+| `bash -n`, `/bin/bash -n`, `shellcheck`, `actionlint .github/workflows/quality-gates.yml`, `--self-test`, `--dry-run --lanes loom --offline`, `python3 scripts/ci/check_doc_paths.py` | pass; dry-run lists all 10 loom invocations including runtime `--skip` list | — |
+
+`runtime` fast gate excludes: `dag_abort_live_siblings_completes_once`,
+`dag_fanout_publish_exactly_once`, `finalization_protocol`,
+`ledger_starved_leave_wake_gate_no_lost_wakeup`,
+`mailbox_bounded_pipeline_delivers_and_closes`,
+`mailbox_mpmc_close_wakes_every_receiver`,
+`mailbox_try_send_feeder_never_loses_a_chunk`,
+`standing_predrive_death_reap_unparks_leader`,
+`stream_source_handshake`, `stride_two_active_rgs_exactly_once`.
+No compile blocker remains for those models; they are excluded only for the
+gate's runtime budget (recommended follow-up: per-model timeout/size budget
+or a slower scheduled lane).
+
+### W79 remaining gaps / next steps
+
+- Dispatch `.github/workflows/quality-gates.yml` on Ubuntu 24.04 x86_64 to
+  validate the expanded loom lane cold-compile/timings, Miri 60-minute job,
+  and Docker sanitizer lanes (all still unvalidated hosted runs).
+- Decide timeout/budget for the 10 slow `runtime` loom models and the slow
+  `pagepool` loom tests (`three_threads_pop_and_push_back`, `loom_runs`).
+- Full-workspace loom/shuttle/sanitizer/Miri coverage remains unwired;
+  `scripts/pagepool-tsan.sh` remains absent; UBSan is still unsupported on
+  Rust 1.96.0.

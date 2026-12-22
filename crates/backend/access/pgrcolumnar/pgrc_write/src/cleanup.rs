@@ -39,10 +39,12 @@ fn run_reverses(m: &Manifest) -> WriteResult<Vec<u64>> {
         .collect())
 }
 
-/// WR L5f: the temps a hot standby's restartpoints removed in this server's life (path -> writer fxid). Redo never
-/// skips one of them as missing ([`check_not_swept`]); after a restart it is empty, and replay from the last
-/// restartpoint may skip them as designed.
-static SWEPT: Mutex<BTreeMap<String, u64>> = Mutex::new(BTreeMap::new());
+pgsync::process_global! {
+    /// WR L5f: the temps a hot standby's restartpoints removed in this server's life (path -> writer fxid). Redo never
+    /// skips one of them as missing ([`check_not_swept`]); after a restart it is empty, and replay from the last
+    /// restartpoint may skip them as designed.
+    static SWEPT: Mutex<BTreeMap<String, u64>> = Mutex::new(BTreeMap::new());
+}
 
 fn swept() -> pgsync::MutexGuard<'static, BTreeMap<String, u64>> {
     pgsync::lock(&SWEPT)

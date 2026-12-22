@@ -108,6 +108,81 @@ pub use loom as __loom;
 pub mod mailbox;
 pub use mailbox::{mailbox, MailboxReceiver, MailboxSender, TryRecv, TrySend};
 
+/// Papering row L8: std renamed `Atomic*::fetch_update` to `try_update`
+/// in Rust 1.95; loom 0.7 exposes only the old `fetch_update` name. Import
+/// this trait where a `pgsync::atomic` type uses `try_update` so the call
+/// site text stays world-agnostic (std/native uses the inherent method;
+/// loom delegates to `fetch_update`, same compare-exchange-loop semantics).
+pub trait AtomicTryUpdate {
+    type Value;
+    fn try_update<F>(
+        &self,
+        set_order: core::sync::atomic::Ordering,
+        fetch_order: core::sync::atomic::Ordering,
+        f: F,
+    ) -> Result<Self::Value, Self::Value>
+    where
+        F: FnMut(Self::Value) -> Option<Self::Value>;
+}
+
+macro_rules! impl_atomic_try_update {
+    ($($ty:ident => $val:ty),* $(,)?) => {
+        $(
+            impl AtomicTryUpdate for $crate::atomic::$ty {
+                type Value = $val;
+                #[cfg(not(loom))]
+                fn try_update<F>(
+                    &self,
+                    set_order: core::sync::atomic::Ordering,
+                    fetch_order: core::sync::atomic::Ordering,
+                    f: F,
+                ) -> Result<$val, $val>
+                where
+                    F: FnMut($val) -> Option<$val>,
+                {
+                    <$crate::atomic::$ty>::try_update(self, set_order, fetch_order, f)
+                }
+                #[cfg(loom)]
+                fn try_update<F>(
+                    &self,
+                    set_order: core::sync::atomic::Ordering,
+                    fetch_order: core::sync::atomic::Ordering,
+                    f: F,
+                ) -> Result<$val, $val>
+                where
+                    F: FnMut($val) -> Option<$val>,
+                {
+                    self.fetch_update(set_order, fetch_order, f)
+                }
+            }
+        )*
+    };
+}
+
+impl_atomic_try_update! {
+    AtomicBool => bool,
+    AtomicI8 => i8,
+    AtomicI16 => i16,
+    AtomicI32 => i32,
+    AtomicI64 => i64,
+    AtomicIsize => isize,
+    AtomicU8 => u8,
+    AtomicU16 => u16,
+    AtomicU32 => u32,
+    AtomicU64 => u64,
+    AtomicUsize => usize,
+}
+
+/// Clear a mutex's poison flag (std/sim reset paths). Under loom a model
+/// mutex never poisons (loom's Mutex has no poison state); the model-only
+/// call is a no-op, matching std's post-clear behavior.
+pub fn clear_poison<T: ?Sized>(m: &Mutex<T>) {
+    #[cfg(not(loom))]
+    m.clear_poison();
+    #[cfg(loom)]
+    let _ = m;
+}
+
 /// Poison-tolerant lock (matches the repo's `unwrap_or_else(e.into_inner)`
 /// discipline; loom's Mutex never poisons in models but keeps the API; the
 /// sim wrapper propagates std poisoning).
