@@ -298,6 +298,8 @@ fn pset_value_string(param: &str, popt: &print::PrintOptions) -> String {
         "format" => match popt.format {
             print::FORMAT_UNALIGNED => "unaligned".to_string(),
             print::FORMAT_CSV => "csv".to_string(),
+            print::FORMAT_WRAPPED => "wrapped".to_string(),
+            print::FORMAT_HTML => "html".to_string(),
             _ => "aligned".to_string(),
         },
         "linestyle" => popt.linestyle.clone(),
@@ -377,7 +379,11 @@ fn print_pset_info(param: &str, popt: &print::PrintOptions) {
             }
         }
         "xheader_width" => {
-            println!("Expanded header width is \"{}\".", popt.xheader_width);
+            if matches!(popt.xheader_width.as_str(), "full" | "column" | "page") {
+                println!("Expanded header width is \"{}\".", popt.xheader_width);
+            } else {
+                println!("Expanded header width is {}.", popt.xheader_width);
+            }
         }
         "csv_fieldsep" => {
             println!("Field separator for CSV is \"{}\".", popt.csv_fieldsep);
@@ -401,6 +407,8 @@ fn print_pset_info(param: &str, popt: &print::PrintOptions) {
             let name = match popt.format {
                 print::FORMAT_UNALIGNED => "unaligned",
                 print::FORMAT_CSV => "csv",
+                print::FORMAT_WRAPPED => "wrapped",
+                print::FORMAT_HTML => "html",
                 _ => "aligned",
             };
             println!("Output format is {name}.");
@@ -557,16 +565,17 @@ fn do_pset_impl(
                         "aligned" => popt.format = print::FORMAT_ALIGNED,
                         "unaligned" => popt.format = print::FORMAT_UNALIGNED,
                         "csv" => popt.format = print::FORMAT_CSV,
+                        "wrapped" => popt.format = print::FORMAT_WRAPPED,
                         name => {
                             errors.push(format!(
-                                "\\pset: format \"{name}\" is not supported by this psql port (supported formats: aligned, csv, unaligned)"
+                                "\\pset: format \"{name}\" is not supported by this psql port (supported formats: aligned, csv, unaligned, wrapped)"
                             ));
                             return false;
                         }
                     }
                 } else if ci_prefix("latex-longtable", v) {
                     errors.push(
-                        "\\pset: format \"latex-longtable\" is not supported by this psql port (supported formats: aligned, csv, unaligned)"
+                        "\\pset: format \"latex-longtable\" is not supported by this psql port (supported formats: aligned, csv, unaligned, wrapped)"
                             .to_string(),
                     );
                     return false;
@@ -583,11 +592,10 @@ fn do_pset_impl(
             if let Some(v) = value {
                 if ci_prefix("ascii", v) {
                     popt.linestyle = "ascii".to_string();
-                } else if ci_prefix("old-ascii", v) || ci_prefix("unicode", v) {
-                    errors.push(format!(
-                        "\\pset: line style \"{v}\" is not supported by this psql port (supported: ascii)"
-                    ));
-                    return false;
+                } else if ci_prefix("old-ascii", v) {
+                    popt.linestyle = "old-ascii".to_string();
+                } else if ci_prefix("unicode", v) {
+                    popt.linestyle = "unicode".to_string();
                 } else {
                     errors.push(
                         "\\pset: allowed line styles are ascii, old-ascii, unicode".to_string(),
@@ -649,12 +657,20 @@ fn do_pset_impl(
             if let Some(v) = value {
                 if v.eq_ignore_ascii_case("full") {
                     popt.xheader_width = "full".to_string();
+                } else if v.eq_ignore_ascii_case("column") {
+                    popt.xheader_width = "column".to_string();
+                } else if v.eq_ignore_ascii_case("page") {
+                    popt.xheader_width = "page".to_string();
                 } else {
-                    errors.push(
-                        "\\pset: xheader_width values other than \"full\" are not supported by this psql port"
-                            .to_string(),
-                    );
-                    return false;
+                    let intval = atoi_c(v);
+                    if intval == 0 {
+                        errors.push(
+                            "\\pset: allowed xheader_width values are \"full\" (default), \"column\", \"page\", or a number specifying the exact width"
+                                .to_string(),
+                        );
+                        return false;
+                    }
+                    popt.xheader_width = intval.to_string();
                 }
             }
         }
@@ -1115,6 +1131,9 @@ mod tests {
         assert!(do_pset(&mut p, "format", Some("csv"), true));
         assert_eq!(p.format, print::FORMAT_CSV);
         assert_eq!(pset_value_string("format", &p), "csv");
+        assert!(do_pset(&mut p, "format", Some("wrap"), true));
+        assert_eq!(p.format, print::FORMAT_WRAPPED);
+        assert_eq!(pset_value_string("format", &p), "wrapped");
         assert!(do_pset(&mut p, "format", Some("AL"), true));
         assert_eq!(p.format, print::FORMAT_ALIGNED);
         assert!(do_pset(&mut p, "tuples_only", Some("on"), true));
@@ -1142,6 +1161,20 @@ mod tests {
         assert!(do_pset(&mut p, "columns", Some("40"), true));
         assert_eq!(p.columns, 40);
         assert!(do_pset(&mut p, "linestyle", Some("ascii"), true));
+        assert!(do_pset(&mut p, "linestyle", Some("old"), true));
+        assert_eq!(p.linestyle, "old-ascii");
+        assert_eq!(pset_value_string("linestyle", &p), "old-ascii");
+        assert!(do_pset(&mut p, "linestyle", Some("uni"), true));
+        assert_eq!(p.linestyle, "unicode");
+        assert!(do_pset(&mut p, "xheader_width", Some("column"), true));
+        assert_eq!(p.xheader_width, "column");
+        assert!(do_pset(&mut p, "xheader_width", Some("PAGE"), true));
+        assert_eq!(p.xheader_width, "page");
+        assert!(do_pset(&mut p, "xheader_width", Some("17"), true));
+        assert_eq!(p.xheader_width, "17");
+        assert_eq!(pset_value_string("xheader_width", &p), "17");
+        assert!(do_pset(&mut p, "xheader_width", Some("full"), true));
+        assert_eq!(p.xheader_width, "full");
         assert!(do_pset(&mut p, "csv_fieldsep", Some(";"), true));
         assert_eq!(p.csv_fieldsep, ";");
         assert!(do_pset(&mut p, "numericlocale", Some("off"), true));
@@ -1172,8 +1205,11 @@ mod tests {
         assert!(!do_pset(&mut p, "format", Some("asciidoc"), true));
         assert_eq!(p.format, print::FORMAT_ALIGNED);
         assert!(!do_pset(&mut p, "format", Some("a"), true));
-        assert!(!do_pset(&mut p, "linestyle", Some("unicode"), true));
-        assert!(!do_pset(&mut p, "xheader_width", Some("column"), true));
+        assert!(!do_pset(&mut p, "linestyle", Some("bogus"), true));
+        assert_eq!(p.linestyle, "ascii");
+        assert!(!do_pset(&mut p, "xheader_width", Some("0"), true));
+        assert!(!do_pset(&mut p, "xheader_width", Some("foo"), true));
+        assert_eq!(p.xheader_width, "full");
         assert!(!do_pset(&mut p, "csv_fieldsep", Some("::"), true));
         assert!(!do_pset(&mut p, "csv_fieldsep", Some("\""), true));
         assert!(!do_pset(&mut p, "bogus", None, true));
@@ -1210,6 +1246,21 @@ mod tests {
         assert!(!do_pset_cli(&mut p, "format=bogus"));
         assert_eq!(p.format, print::FORMAT_CSV);
         assert!(!do_pset_cli(&mut p, "bogus=1"));
+    }
+
+    #[test]
+    fn pset_value_strings_reflect_wrapped_linestyle_and_xheader_width() {
+        let mut p = PrintOptions::default();
+        assert!(do_pset(&mut p, "format", Some("wrapped"), true));
+        assert!(do_pset(&mut p, "linestyle", Some("old-ascii"), true));
+        assert!(do_pset(&mut p, "xheader_width", Some("column"), true));
+        assert_eq!(pset_value_string("format", &p), "wrapped");
+        assert_eq!(pset_value_string("linestyle", &p), "old-ascii");
+        assert_eq!(pset_value_string("xheader_width", &p), "column");
+        assert!(do_pset(&mut p, "xheader_width", Some("9"), true));
+        assert_eq!(pset_value_string("xheader_width", &p), "9");
+        assert!(do_pset(&mut p, "linestyle", Some("unicode"), true));
+        assert_eq!(pset_value_string("linestyle", &p), "unicode");
     }
 
     #[test]

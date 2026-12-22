@@ -316,6 +316,8 @@ fn output_format_and_password_flags_are_accepted_before_connect() {
         &["--csv"],
         &["-w"],
         &["--no-password"],
+        &["-T", "class=x"],
+        &["--table-attr=border=1"],
         &["-Pfieldsep=,", "--csv", "-w"],
     ];
     for case in cases {
@@ -325,6 +327,46 @@ fn output_format_and_password_flags_are_accepted_before_connect() {
         assert_eq!(rc, 2, "{case:?}: expected connect failure, stderr: {err}");
         assert!(
             !err.contains("option") && !err.contains("printing parameter"),
+            "{case:?}: {err}"
+        );
+    }
+}
+
+#[test]
+fn html_and_password_flags_report_clear_unsupported_errors() {
+    let html_err =
+        "psql: error: HTML output format (-H/--html) is not supported by this psql port\n";
+    for flag in ["-H", "--html"] {
+        let (rc, out, err) = psql(&["-X", flag, "-h", NOSOCK, "-p", "1"]);
+        assert_eq!(rc, 1, "{flag}");
+        assert_eq!(out, "", "{flag}");
+        assert_eq!(err, html_err, "{flag}");
+    }
+    let pw_err = "psql: error: -W/--password prompting is not supported by this psql port (set PGPASSWORD instead)\n";
+    for flag in ["-W", "--password"] {
+        let (rc, out, err) = psql(&["-X", flag, "-h", NOSOCK, "-p", "1"]);
+        assert_eq!(rc, 1, "{flag}");
+        assert_eq!(out, "", "{flag}");
+        assert_eq!(err, pw_err, "{flag}");
+    }
+}
+
+#[test]
+fn later_format_and_no_password_flags_override_html_and_password() {
+    // A later format option overrides -H like C psql's argv ordering.
+    for case in [
+        &["-H", "-P", "format=aligned"][..],
+        &["-H", "--csv"][..],
+        &["-H", "-A"][..],
+        &["-W", "-w"][..],
+        &["--password", "--no-password"][..],
+    ] {
+        let mut args = case.to_vec();
+        args.extend(["-h", NOSOCK, "-p", "1"]);
+        let (rc, _, err) = psql(&args);
+        assert_eq!(rc, 2, "{case:?}: expected connect failure, stderr: {err}");
+        assert!(
+            !err.contains("not supported") && !err.contains("printing parameter"),
             "{case:?}: {err}"
         );
     }

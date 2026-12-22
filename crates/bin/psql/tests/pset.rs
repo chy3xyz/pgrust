@@ -29,6 +29,25 @@ fn row_description() -> Vec<u8> {
     b
 }
 
+fn row_description_compact() -> Vec<u8> {
+    let mut b = 3u16.to_be_bytes().to_vec();
+    for (name, oid, typlen) in [
+        ("ab\nc", 25u32, -1i16),
+        ("a\nbc", 25u32, -1i16),
+        ("n", 23u32, 4i16),
+    ] {
+        b.extend_from_slice(name.as_bytes());
+        b.push(0);
+        b.extend_from_slice(&0i32.to_be_bytes());
+        b.extend_from_slice(&0i16.to_be_bytes());
+        b.extend_from_slice(&oid.to_be_bytes());
+        b.extend_from_slice(&typlen.to_be_bytes());
+        b.extend_from_slice(&(-1i32).to_be_bytes());
+        b.extend_from_slice(&0i16.to_be_bytes());
+    }
+    b
+}
+
 fn row_description_special() -> Vec<u8> {
     let mut b = 3u16.to_be_bytes().to_vec();
     for (name, oid, typlen) in [("a", 23u32, 4i16), ("b", 25u32, -1i16), ("c", 25u32, -1i16)] {
@@ -112,7 +131,24 @@ fn start_fake_pg() -> (String, std::thread::JoinHandle<std::io::Result<()>>) {
             stream.read_exact(&mut body)?;
             match t[0] {
                 b'Q' => {
-                    if body.starts_with(b"select special") {
+                    if body.starts_with(b"select compact") {
+                        send_msg(&mut stream, b'T', &row_description_compact())?;
+                        send_msg(
+                            &mut stream,
+                            b'D',
+                            &data_row(&[Some("xx"), Some("yyyyyyyy"), Some("1")]),
+                        )?;
+                        send_msg(
+                            &mut stream,
+                            b'D',
+                            &data_row(&[Some("日本"), None, Some("22")]),
+                        )?;
+                        send_msg(
+                            &mut stream,
+                            b'D',
+                            &data_row(&[Some("longtext"), Some("β"), Some("3")]),
+                        )?;
+                    } else if body.starts_with(b"select special") {
                         send_msg(&mut stream, b'T', &row_description_special())?;
                         send_msg(
                             &mut stream,
@@ -401,5 +437,116 @@ fn cli_no_password_flag_is_accepted() {
             out, " a | b \n---+---\n 1 | \n 2 | x\n(2 rows)\n\n",
             "{flag}"
         );
+    }
+}
+
+#[test]
+fn pset_wrapped_renders_newline_and_wrap_markers() {
+    let (rc, out, err) = run_pset_script(
+        "\\pset null (null)\n\\pset format wrapped\n\\pset columns 24\nselect compact;\n",
+    );
+    assert_eq!(rc, 0, "stderr: {err}");
+    assert_eq!(err, "", "stderr: {err}");
+    assert_eq!(out, "   ab   +|    a    +| n \n    c    |    bc    |   \n---------+----------+---\n xx      | yyyyyyyy | 1\n 日本    | (null)   | 2.\n         |          |.2\n longtex.| β        | 3\n.t       |          | \n(3 rows)\n\n");
+}
+
+#[test]
+fn pset_old_ascii_linestyle_renders_like_c() {
+    let (rc, out, err) = run_pset_script(
+        "\\pset null (null)\n\\pset linestyle old-ascii\n\\pset border 1\nselect compact;\n",
+    );
+    assert_eq!(rc, 0, "stderr: {err}");
+    assert_eq!(err, "", "stderr: {err}");
+    assert_eq!(out, "    ab    |    a     | n  \n+   c     |+   bc    |+   \n----------+----------+----\n xx       | yyyyyyyy |  1\n 日本     | (null)   | 22\n longtext | β        |  3\n(3 rows)\n\n");
+}
+
+#[test]
+fn pset_unicode_linestyle_double_borders_render_like_c() {
+    let (rc, out, err) = run_pset_script(
+        "\\pset null (null)\n\\pset linestyle unicode\n\\pset border 2\n\\pset unicode_border_linestyle double\n\\pset unicode_column_linestyle double\n\\pset unicode_header_linestyle double\nselect compact;\n",
+    );
+    assert_eq!(rc, 0, "stderr: {err}");
+    assert_eq!(err, "", "stderr: {err}");
+    assert_eq!(out, "╔══════════╦══════════╦════╗\n║    ab   ↵║    a    ↵║ n  ║\n║    c     ║    bc    ║    ║\n╠══════════╬══════════╬════╣\n║ xx       ║ yyyyyyyy ║  1 ║\n║ 日本     ║ (null)   ║ 22 ║\n║ longtext ║ β        ║  3 ║\n╚══════════╩══════════╩════╝\n(3 rows)\n\n");
+}
+
+#[test]
+fn pset_expanded_unicode_xheader_width_column_renders_like_c() {
+    let (rc, out, err) = run_pset_script(
+        "\\pset null (null)\n\\pset linestyle unicode\n\\pset border 2\n\\pset expanded on\n\\pset columns 12\n\\pset xheader_width column\nselect compact;\n",
+    );
+    assert_eq!(rc, 0, "stderr: {err}");
+    assert_eq!(err, "", "stderr: {err}");
+    assert_eq!(out, "┌─[ RECORD 1 ]\n│ ab↵│ xx       │\n│ c  │          │\n│ a ↵│ yyyyyyyy │\n│ bc │          │\n│ n  │ 1        │\n├─[ RECORD 2 ]\n│ ab↵│ 日本     │\n│ c  │          │\n│ a ↵│ (null)   │\n│ bc │          │\n│ n  │ 22       │\n├─[ RECORD 3 ]\n│ ab↵│ longtext │\n│ c  │          │\n│ a ↵│ β        │\n│ bc │          │\n│ n  │ 3        │\n└────┘\n\n");
+}
+
+#[test]
+fn pset_expanded_wrapped_old_ascii_renders_like_c() {
+    let (rc, out, err) = run_pset_script(
+        "\\pset null (null)\n\\pset linestyle old-ascii\n\\pset format wrapped\n\\pset expanded on\n\\pset border 2\n\\pset columns 14\nselect compact;\n",
+    );
+    assert_eq!(rc, 0, "stderr: {err}");
+    assert_eq!(err, "", "stderr: {err}");
+    assert_eq!(out, "+-[ RECORD 1 ]-+\n| ab | xx      |\n|+c  ;         |\n| a  | yyyyyyy |\n|+bc ; y       |\n| n  | 1       |\n+-[ RECORD 2 ]-+\n| ab | 日本    |\n|+c  ;         |\n| a  | (null)  |\n|+bc ;         |\n| n  | 22      |\n+-[ RECORD 3 ]-+\n| ab | longtex |\n|+c  ; t       |\n| a  | β       |\n|+bc ;         |\n| n  | 3       |\n+----+---------+\n\n");
+}
+
+#[test]
+fn pset_listing_reports_wrapped_linestyle_and_xheader_width() {
+    let (rc, out, err) = run_pset_script(
+        "\\pset format wrapped\n\\pset linestyle unicode\n\\pset xheader_width 12\n\\pset\n",
+    );
+    assert_eq!(rc, 0, "stderr: {err}");
+    assert_eq!(err, "", "stderr: {err}");
+    assert!(out.contains("format                   wrapped\n"), "{out}");
+    assert!(out.contains("linestyle                unicode\n"), "{out}");
+    assert!(out.contains("xheader_width            12\n"), "{out}");
+}
+
+#[test]
+fn pset_rejects_bad_linestyle_and_xheader_width() {
+    let (rc, out, err) = run_pset_script(
+        "\\pset linestyle bogus\n\\pset xheader_width 0\n\\pset xheader_width foo\n",
+    );
+    assert_eq!(rc, 0, "stderr: {err}");
+    assert_eq!(out, "");
+    assert!(
+        err.contains("\\pset: allowed line styles are ascii, old-ascii, unicode"),
+        "{err}"
+    );
+    assert!(
+        err.contains("allowed xheader_width values are \"full\" (default), \"column\", \"page\", or a number specifying the exact width"),
+        "{err}"
+    );
+}
+
+#[test]
+fn cli_pset_wrapped_old_ascii_and_table_attr_flags() {
+    let (rc, out, err) = run_pset_script_with_args(
+        "select compact;\n",
+        &[
+            "-P",
+            "null=(null)",
+            "-P",
+            "format=wrapped",
+            "-P",
+            "columns=24",
+            "-P",
+            "linestyle=old-ascii",
+        ],
+    );
+    assert_eq!(rc, 0, "stderr: {err}");
+    assert_eq!(err, "", "stderr: {err}");
+    assert_eq!(out, "   ab    |    a     | n \n+   c    |+   bc    |+  \n---------+----------+---\n xx      | yyyyyyyy | 1\n 日本    | (null)   | 2 \n                    ; 2\n longtex | β        | 3\n t                    \n(3 rows)\n\n");
+
+    let basic = " a | b \n---+---\n 1 | \n 2 | x\n(2 rows)\n\n";
+    for args in [
+        &["-T", "border=1"][..],
+        &["--table-attr=class=x"][..],
+        &["-P", "tableattr=lr"][..],
+    ] {
+        let (rc, out, err) = run_pset_script_with_args("select * from t;\n", args);
+        assert_eq!(rc, 0, "{args:?} stderr: {err}");
+        assert_eq!(err, "", "{args:?} stderr: {err}");
+        assert_eq!(out, basic, "{args:?}");
     }
 }

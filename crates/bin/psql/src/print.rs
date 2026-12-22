@@ -1,12 +1,16 @@
-//! Result rendering in psql's formats (print.c): aligned (border 0/1/2,
-//! linestyle ascii), unaligned, csv, and the expanded (\x) variants. Widths
-//! are display widths (PQdsplen semantics) computed via the ported wchar crate.
+//! Result rendering in psql's formats (print.c): aligned/wrapped (border
+//! 0/1/2, line styles ascii/old-ascii/unicode, newline/wrap markers),
+//! unaligned, csv, and the expanded (\x) variants. Widths are display widths
+//! (PQdsplen semantics) computed via the ported wchar crate.
 
 use std::io::Write;
 
 pub const FORMAT_ALIGNED: u8 = 0;
 pub const FORMAT_UNALIGNED: u8 = 1;
 pub const FORMAT_CSV: u8 = 2;
+pub const FORMAT_WRAPPED: u8 = 3;
+/// CLI -H/--html placeholder: rejected before connecting; never rendered.
+pub const FORMAT_HTML: u8 = 4;
 
 #[derive(Clone)]
 pub struct PrintOptions {
@@ -26,7 +30,7 @@ pub struct PrintOptions {
     pub csv_fieldsep: String,
     /// Target width for wrapped/auto-expanded output.
     pub columns: i32,
-    /// Only "ascii" is rendered; old-ascii/unicode are rejected by \pset.
+    /// "ascii", "old-ascii", or "unicode".
     pub linestyle: String,
     /// HTML-only attributes; stored and reported, no effect on text output.
     pub tableattr: Option<String>,
@@ -38,6 +42,8 @@ pub struct PrintOptions {
     pub unicode_border_linestyle: String,
     pub unicode_column_linestyle: String,
     pub unicode_header_linestyle: String,
+    /// "full", "column", "page", or a decimal exact width (C's
+    /// expanded_header_width_type + expanded_header_exact_width).
     pub xheader_width: String,
 }
 
@@ -113,12 +119,6 @@ pub fn dsplen(s: &str) -> usize {
         i += ml;
     }
     w
-}
-
-/// Split a cell into display lines (psql treats \n as line break; \r alone
-/// is kept as a (zero-width-ish) char — corpus avoids bare \r).
-fn cell_lines(s: &str) -> Vec<&str> {
-    s.split('\n').collect()
 }
 
 /// Neutralize control characters in a server-controlled string exactly as
@@ -321,8 +321,9 @@ pub fn print_table(t: &Table, opt: &PrintOptions, out: &mut dyn Write) -> std::i
     } else if opt.expanded == 1 {
         print_aligned_vertical(t, opt, out)
     } else {
+        // FORMAT_ALIGNED and FORMAT_WRAPPED both use the aligned renderer;
         // expanded == 2 (auto) is resolved inside print_aligned_text once the
-        // natural width is known.
+        // target width is known.
         print_aligned_text(t, opt, out)
     }
 }
@@ -353,53 +354,282 @@ fn clamp_border(b: i32) -> usize {
     }
 }
 
-/// print.c's _print_horizontal_line for the ascii line style.
+#[derive(Clone, Copy)]
+struct LineRule {
+    hrule: &'static str,
+    leftvrule: &'static str,
+    midvrule: &'static str,
+    rightvrule: &'static str,
+}
+
+#[derive(Clone, Copy)]
+enum Rule {
+    Top = 0,
+    Middle = 1,
+    Bottom = 2,
+    Data = 3,
+}
+
+/// printTextFormat (fe_utils/print.h + print.c): complete line-drawing style.
+#[derive(Clone)]
+struct TextFormat {
+    name: &'static str,
+    rules: [LineRule; 4],
+    midvrule_nl: &'static str,
+    midvrule_wrap: &'static str,
+    midvrule_blank: &'static str,
+    header_nl_left: &'static str,
+    header_nl_right: &'static str,
+    nl_left: &'static str,
+    nl_right: &'static str,
+    wrap_left: &'static str,
+    wrap_right: &'static str,
+    wrap_right_border: bool,
+}
+
+impl TextFormat {
+    fn rule(&self, r: Rule) -> LineRule {
+        self.rules[r as usize]
+    }
+
+    fn is_old_ascii(&self) -> bool {
+        self.name == "old-ascii"
+    }
+}
+
+fn ascii_format() -> TextFormat {
+    let ascii_rule = LineRule {
+        hrule: "-",
+        leftvrule: "+",
+        midvrule: "+",
+        rightvrule: "+",
+    };
+    let data_rule = LineRule {
+        hrule: "",
+        leftvrule: "|",
+        midvrule: "|",
+        rightvrule: "|",
+    };
+    TextFormat {
+        name: "ascii",
+        rules: [ascii_rule, ascii_rule, ascii_rule, data_rule],
+        midvrule_nl: "|",
+        midvrule_wrap: "|",
+        midvrule_blank: "|",
+        header_nl_left: " ",
+        header_nl_right: "+",
+        nl_left: " ",
+        nl_right: "+",
+        wrap_left: ".",
+        wrap_right: ".",
+        wrap_right_border: true,
+    }
+}
+
+fn old_ascii_format() -> TextFormat {
+    let ascii_rule = LineRule {
+        hrule: "-",
+        leftvrule: "+",
+        midvrule: "+",
+        rightvrule: "+",
+    };
+    let data_rule = LineRule {
+        hrule: "",
+        leftvrule: "|",
+        midvrule: "|",
+        rightvrule: "|",
+    };
+    TextFormat {
+        name: "old-ascii",
+        rules: [ascii_rule, ascii_rule, ascii_rule, data_rule],
+        midvrule_nl: ":",
+        midvrule_wrap: ";",
+        midvrule_blank: " ",
+        header_nl_left: "+",
+        header_nl_right: " ",
+        nl_left: " ",
+        nl_right: " ",
+        wrap_left: " ",
+        wrap_right: " ",
+        wrap_right_border: false,
+    }
+}
+
+/// refresh_utf8format (print.c): build the unicode style from the three
+/// unicode_*_linestyle settings (single=0, double=1).
+fn unicode_format(opt: &PrintOptions) -> TextFormat {
+    let b = usize::from(opt.unicode_border_linestyle == "double");
+    let c = usize::from(opt.unicode_column_linestyle == "double");
+    let h = usize::from(opt.unicode_header_linestyle == "double");
+
+    const ROW_HORIZONTAL: [&str; 2] = ["\u{2500}", "\u{2550}"];
+    const ROW_VERTICAL_AND_RIGHT: [[&str; 2]; 2] =
+        [["\u{251c}", "\u{255f}"], ["\u{255e}", "\u{2560}"]];
+    const ROW_VERTICAL_AND_LEFT: [[&str; 2]; 2] =
+        [["\u{2524}", "\u{2562}"], ["\u{2561}", "\u{2563}"]];
+    const COLUMN_VERTICAL: [&str; 2] = ["\u{2502}", "\u{2551}"];
+    const COLUMN_VERTICAL_AND_HORIZONTAL: [[&str; 2]; 2] =
+        [["\u{253c}", "\u{256a}"], ["\u{256b}", "\u{256c}"]];
+    const COLUMN_UP_AND_HORIZONTAL: [[&str; 2]; 2] =
+        [["\u{2534}", "\u{2567}"], ["\u{2568}", "\u{2569}"]];
+    const COLUMN_DOWN_AND_HORIZONTAL: [[&str; 2]; 2] =
+        [["\u{252c}", "\u{2564}"], ["\u{2565}", "\u{2566}"]];
+    const BORDER_UP_AND_RIGHT: [&str; 2] = ["\u{2514}", "\u{255a}"];
+    const BORDER_VERTICAL: [&str; 2] = ["\u{2502}", "\u{2551}"];
+    const BORDER_DOWN_AND_RIGHT: [&str; 2] = ["\u{250c}", "\u{2554}"];
+    const BORDER_HORIZONTAL: [&str; 2] = ["\u{2500}", "\u{2550}"];
+    const BORDER_DOWN_AND_LEFT: [&str; 2] = ["\u{2510}", "\u{2557}"];
+    const BORDER_LEFT_AND_RIGHT: [&str; 2] = ["\u{2518}", "\u{255d}"];
+
+    let top = LineRule {
+        hrule: BORDER_HORIZONTAL[b],
+        leftvrule: BORDER_DOWN_AND_RIGHT[b],
+        midvrule: COLUMN_DOWN_AND_HORIZONTAL[c][b],
+        rightvrule: BORDER_DOWN_AND_LEFT[b],
+    };
+    let middle = LineRule {
+        hrule: ROW_HORIZONTAL[h],
+        leftvrule: ROW_VERTICAL_AND_RIGHT[h][b],
+        midvrule: COLUMN_VERTICAL_AND_HORIZONTAL[c][h],
+        rightvrule: ROW_VERTICAL_AND_LEFT[h][b],
+    };
+    let bottom = LineRule {
+        hrule: BORDER_HORIZONTAL[b],
+        leftvrule: BORDER_UP_AND_RIGHT[b],
+        midvrule: COLUMN_UP_AND_HORIZONTAL[c][b],
+        rightvrule: BORDER_LEFT_AND_RIGHT[b],
+    };
+    let data = LineRule {
+        hrule: "",
+        leftvrule: BORDER_VERTICAL[b],
+        midvrule: COLUMN_VERTICAL[c],
+        rightvrule: BORDER_VERTICAL[b],
+    };
+    TextFormat {
+        name: "unicode",
+        rules: [top, middle, bottom, data],
+        midvrule_nl: COLUMN_VERTICAL[c],
+        midvrule_wrap: COLUMN_VERTICAL[c],
+        midvrule_blank: COLUMN_VERTICAL[c],
+        header_nl_left: " ",
+        header_nl_right: "\u{21b5}",
+        nl_left: " ",
+        nl_right: "\u{21b5}",
+        wrap_left: "\u{2026}",
+        wrap_right: "\u{2026}",
+        wrap_right_border: true,
+    }
+}
+
+fn get_line_style(opt: &PrintOptions) -> TextFormat {
+    match opt.linestyle.as_str() {
+        "old-ascii" => old_ascii_format(),
+        "unicode" => unicode_format(opt),
+        _ => ascii_format(),
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum XheaderWidth {
+    Full,
+    Column,
+    Page,
+    Exact(i32),
+}
+
+fn xheader_width(opt: &PrintOptions) -> XheaderWidth {
+    match opt.xheader_width.as_str() {
+        "column" => XheaderWidth::Column,
+        "page" => XheaderWidth::Page,
+        "full" => XheaderWidth::Full,
+        s => match s.parse::<i32>() {
+            Ok(n) => XheaderWidth::Exact(n),
+            Err(_) => XheaderWidth::Full,
+        },
+    }
+}
+
+#[derive(Clone)]
+struct FmtLine {
+    text: String,
+    width: usize,
+}
+
+/// pg_wcsformat: split a string into display lines (newlines) and neutralize
+/// control chars per line.
+fn fmt_cell(s: &str) -> Vec<FmtLine> {
+    let formatted = wcsformat(s);
+    formatted
+        .split('\n')
+        .map(|line| FmtLine {
+            text: line.to_string(),
+            width: dsplen(line),
+        })
+        .collect()
+}
+
+fn max_line_width(s: &str) -> usize {
+    let formatted = wcsformat(s);
+    formatted.split('\n').map(dsplen).max().unwrap_or(0)
+}
+
+/// strlen_max_width (print.c): byte distance up to target_width display
+/// columns, and the display width actually consumed. A first character wider
+/// than target_width is still consumed whole.
+fn strlen_max_width(s: &str, target_width: usize) -> (usize, usize) {
+    let b = s.as_bytes();
+    let mut i = 0usize;
+    let mut curr = 0usize;
+    while i < b.len() {
+        let ml = (wchar::pg_encoding_mblen(wchar::PG_UTF8, &b[i..]) as usize)
+            .min(b.len() - i)
+            .max(1);
+        let d = wchar::pg_encoding_dsplen(wchar::PG_UTF8, &b[i..]);
+        let cw = if d < 0 { 1usize } else { d as usize };
+        if target_width < curr + cw && curr != 0 {
+            break;
+        }
+        curr += cw;
+        i += ml;
+    }
+    (i, curr)
+}
+
+/// print.c's _print_horizontal_line.
 fn horizontal_line(
-    ncolumns: usize,
+    rule: LineRule,
     widths: &[usize],
     border: usize,
     out: &mut dyn Write,
 ) -> std::io::Result<()> {
-    match border {
-        0 => {
-            for (j, w) in widths.iter().enumerate().take(ncolumns) {
-                if j > 0 {
-                    out.write_all(b" ")?;
-                }
-                out.write_all("-".repeat(*w).as_bytes())?;
-            }
-            out.write_all(b"\n")?;
+    if border == 1 {
+        out.write_all(rule.hrule.as_bytes())?;
+    } else if border == 2 {
+        out.write_all(rule.leftvrule.as_bytes())?;
+        out.write_all(rule.hrule.as_bytes())?;
+    }
+    let ncolumns = widths.len();
+    for (i, w) in widths.iter().enumerate() {
+        for _ in 0..*w {
+            out.write_all(rule.hrule.as_bytes())?;
         }
-        1 => {
-            if ncolumns == 0 {
-                out.write_all(b"--\n")?;
-                return Ok(());
+        if i + 1 < ncolumns {
+            if border == 0 {
+                out.write_all(b" ")?;
+            } else {
+                out.write_all(rule.hrule.as_bytes())?;
+                out.write_all(rule.midvrule.as_bytes())?;
+                out.write_all(rule.hrule.as_bytes())?;
             }
-            out.write_all(b"-")?;
-            for j in 0..ncolumns {
-                if j > 0 {
-                    out.write_all(b"-+-")?;
-                }
-                out.write_all("-".repeat(widths[j]).as_bytes())?;
-            }
-            out.write_all(b"-\n")?;
-        }
-        _ => {
-            if ncolumns == 0 {
-                out.write_all(b"+--+\n")?;
-                return Ok(());
-            }
-            out.write_all(b"+-")?;
-            for j in 0..ncolumns {
-                if j > 0 {
-                    out.write_all(b"-+-")?;
-                }
-                out.write_all("-".repeat(widths[j]).as_bytes())?;
-            }
-            out.write_all(b"-+\n")?;
         }
     }
-    Ok(())
+    if border == 2 {
+        out.write_all(rule.hrule.as_bytes())?;
+        out.write_all(rule.rightvrule.as_bytes())?;
+    } else if border == 1 {
+        out.write_all(rule.hrule.as_bytes())?;
+    }
+    out.write_all(b"\n")
 }
 
 fn border_base_width(ncols: usize, border: usize) -> usize {
@@ -413,172 +643,284 @@ fn border_base_width(ncols: usize, border: usize) -> usize {
 fn print_aligned_text(t: &Table, opt: &PrintOptions, out: &mut dyn Write) -> std::io::Result<()> {
     let ncols = t.headers.len();
     let border = clamp_border(opt.border);
+    let format = get_line_style(opt);
+    let dformat = format.rule(Rule::Data);
+    let tuples_only = opt.tuples_only;
 
-    // Neutralize control chars in server-controlled headers exactly as
-    // upstream pg_wcsformat does (terminal escape-injection defense), before
-    // any width computation so widths reflect the displayed text.
-    let headers: Vec<String> = t.headers.iter().map(|h| wcsformat(h)).collect();
-    let header_lines: Vec<Vec<&str>> = headers.iter().map(|h| cell_lines(h)).collect();
-
-    // Resolve cell text (NULL replacement) once, then neutralize control chars
-    // the same way upstream pg_wcsformat does.
+    // Neutralize control chars in server-controlled headers and cells exactly
+    // as upstream pg_wcsformat does, before computing widths.
+    let header_lines: Vec<Vec<FmtLine>> = t.headers.iter().map(|h| fmt_cell(h)).collect();
     let resolved: Vec<Vec<String>> = t
         .cells
         .iter()
         .map(|row| {
-            row.iter()
-                .map(|c| wcsformat(c.as_deref().unwrap_or(&opt.null_string)))
+            (0..ncols)
+                .map(|j| {
+                    wcsformat(
+                        row.get(j)
+                            .and_then(|c| c.as_deref())
+                            .unwrap_or(&opt.null_string),
+                    )
+                })
                 .collect()
         })
         .collect();
+    let row_lines: Vec<Vec<Vec<FmtLine>>> = resolved
+        .iter()
+        .map(|row| row.iter().map(|c| fmt_cell(c)).collect())
+        .collect();
 
-    // Column widths: max over header lines and all cell lines (upstream
-    // includes the headers even in tuples-only mode).
-    let mut header_widths: Vec<usize> = vec![0; ncols];
-    let mut widths: Vec<usize> = vec![0; ncols];
+    let mut width_header: Vec<usize> = vec![0; ncols];
+    let mut max_width: Vec<usize> = vec![0; ncols];
+    let mut width_average: Vec<usize> = vec![0; ncols];
     for j in 0..ncols {
-        for line in &header_lines[j] {
-            let w = dsplen(line);
-            header_widths[j] = header_widths[j].max(w);
-            widths[j] = widths[j].max(w);
+        let hw = header_lines[j].iter().map(|l| l.width).max().unwrap_or(0);
+        width_header[j] = hw;
+        max_width[j] = hw;
+    }
+    for row in &row_lines {
+        for (j, cell) in row.iter().enumerate() {
+            let w = cell.iter().map(|l| l.width).max().unwrap_or(0);
+            max_width[j] = max_width[j].max(w);
+            width_average[j] += w;
         }
     }
-    for row in &resolved {
-        for (j, cell) in row.iter().enumerate() {
-            if j >= ncols {
-                continue;
-            }
-            for line in cell_lines(cell) {
-                widths[j] = widths[j].max(dsplen(line));
+    let nrows = row_lines.len();
+    if nrows != 0 {
+        for v in &mut width_average {
+            *v /= nrows;
+        }
+    }
+
+    let base = border_base_width(ncols, border);
+    let mut width_total = base + max_width.iter().sum::<usize>();
+    let total_header_width = base + width_header.iter().sum::<usize>();
+
+    // Default word wrap to the full width, i.e. no word wrap.
+    let mut width_wrap = max_width.clone();
+
+    // Target output width: \pset columns (env COLUMNS/ioctl only apply to a
+    // terminal; the port has no pager and tests are non-tty).
+    let output_columns: usize = if opt.columns > 0 {
+        opt.columns as usize
+    } else {
+        0
+    };
+
+    if opt.format == FORMAT_WRAPPED {
+        if output_columns > 0 && output_columns >= total_header_width {
+            while width_total > output_columns {
+                let mut max_ratio = 0.0f64;
+                let mut worst_col: Option<usize> = None;
+                for i in 0..ncols {
+                    if width_average[i] != 0 && width_wrap[i] > width_header[i] {
+                        let ratio = width_wrap[i] as f64 / width_average[i] as f64
+                            + max_width[i] as f64 * 0.01;
+                        if ratio > max_ratio {
+                            max_ratio = ratio;
+                            worst_col = Some(i);
+                        }
+                    }
+                }
+                let Some(worst) = worst_col else {
+                    break;
+                };
+                width_wrap[worst] -= 1;
+                width_total -= 1;
             }
         }
     }
 
     // expanded == 2 (auto): escape to vertical mode if the natural width
     // exceeds \pset columns (print.c print_aligned_text).
-    if opt.expanded == 2 && opt.columns > 0 && ncols > 1 {
-        let base = border_base_width(ncols, border);
-        let width_total = base + widths.iter().sum::<usize>();
-        let total_header_width = base + header_widths.iter().sum::<usize>();
-        let cols = opt.columns as usize;
-        if cols < total_header_width || cols < width_total {
-            return print_aligned_vertical(t, opt, out);
-        }
+    if opt.expanded == 2
+        && output_columns > 0
+        && ncols > 1
+        && (output_columns < total_header_width || output_columns < width_total)
+    {
+        return print_aligned_vertical(t, opt, out);
     }
 
-    let total_width: usize = if ncols > 0 {
-        border_base_width(ncols, border) + widths.iter().sum::<usize>()
-    } else {
-        0
-    };
-    if !opt.tuples_only {
-        if let Some(title) = &t.title {
-            // Centered over the total table width.
-            let tw = dsplen(title);
-            let lpad = if total_width > tw {
-                (total_width - tw) / 2
+    // Title.
+    if let Some(title) = &t.title {
+        if !tuples_only {
+            let tw = max_line_width(title);
+            if tw >= width_total {
+                writeln!(out, "{title}")?;
             } else {
-                0
-            };
-            writeln!(out, "{}{}", " ".repeat(lpad), title)?;
-        }
-        if border == 2 {
-            horizontal_line(ncols, &widths, border, out)?;
-        }
-        if ncols > 0 {
-            let max_h = header_lines.iter().map(|l| l.len()).max().unwrap_or(0);
-            for hl in 0..max_h {
-                if border == 2 {
-                    out.write_all(b"|")?;
-                }
-                for j in 0..ncols {
-                    if border != 0 {
-                        out.write_all(b" ")?;
-                    }
-                    let lines = &header_lines[j];
-                    if let Some(htext) = lines.get(hl).copied() {
-                        let hw = dsplen(htext);
-                        let nb = widths[j].saturating_sub(hw);
-                        let l = nb / 2;
-                        let r = nb - l;
-                        out.write_all(" ".repeat(l).as_bytes())?;
-                        out.write_all(htext.as_bytes())?;
-                        out.write_all(" ".repeat(r).as_bytes())?;
-                        let more = hl + 1 < lines.len();
-                        out.write_all(if more { b"+" } else { b" " })?;
-                    } else {
-                        out.write_all(" ".repeat(widths[j]).as_bytes())?;
-                        out.write_all(b" ")?;
-                    }
-                    if border != 0 && j + 1 < ncols {
-                        out.write_all(b"|")?;
-                    }
-                }
-                if border == 2 {
-                    out.write_all(b"|")?;
-                }
-                out.write_all(b"\n")?;
+                let lpad = (width_total - tw) / 2;
+                writeln!(out, "{}{}", " ".repeat(lpad), title)?;
             }
         }
-        horizontal_line(ncols, &widths, border, out)?;
     }
 
-    for row in &resolved {
-        if ncols == 0 {
-            continue;
+    if !tuples_only {
+        if border == 2 {
+            horizontal_line(format.rule(Rule::Top), &width_wrap, border, out)?;
         }
-        // Split every cell into lines; emit max-line-count physical lines.
-        let split: Vec<Vec<&str>> = row.iter().map(|c| cell_lines(c)).collect();
-        let nlines = split.iter().map(|l| l.len()).max().unwrap_or(1);
-        for ln in 0..nlines {
+
+        let mut more_col_wrapping = ncols;
+        let mut curr_nl_line = 0usize;
+        let mut header_done = vec![false; ncols];
+        while more_col_wrapping > 0 {
             if border == 2 {
-                out.write_all(b"|")?;
+                out.write_all(dformat.leftvrule.as_bytes())?;
             }
-            for j in 0..ncols {
-                let lines = &split[j];
-                let cell_line = lines.get(ln).copied();
-                let has_more = ln + 1 < lines.len();
-                let last = j + 1 == ncols;
-                let finalspaces = border == 2 || !last;
-                let right = t.aligns.get(j) == Some(&'r');
-                if border != 0 {
-                    out.write_all(b" ")?;
-                }
-                if let Some(line) = cell_line {
-                    let w = dsplen(line);
-                    let pad = widths[j].saturating_sub(w);
-                    if right {
-                        out.write_all(" ".repeat(pad).as_bytes())?;
-                        out.write_all(line.as_bytes())?;
+            for i in 0..ncols {
+                if border != 0 || (!format.wrap_right_border && i > 0) {
+                    out.write_all(if curr_nl_line != 0 {
+                        format.header_nl_left.as_bytes()
                     } else {
-                        out.write_all(line.as_bytes())?;
-                        if finalspaces || has_more {
-                            out.write_all(" ".repeat(pad).as_bytes())?;
-                        }
+                        b" "
+                    })?;
+                }
+                if !header_done[i] {
+                    let this_line = &header_lines[i][curr_nl_line];
+                    let nbspace = width_wrap[i].saturating_sub(this_line.width);
+                    out.write_all(" ".repeat(nbspace / 2).as_bytes())?;
+                    out.write_all(this_line.text.as_bytes())?;
+                    out.write_all(" ".repeat((nbspace + 1) / 2).as_bytes())?;
+                    if curr_nl_line + 1 >= header_lines[i].len() {
+                        more_col_wrapping -= 1;
+                        header_done[i] = true;
                     }
-                } else if finalspaces {
-                    out.write_all(" ".repeat(widths[j]).as_bytes())?;
+                } else {
+                    out.write_all(" ".repeat(width_wrap[i]).as_bytes())?;
                 }
-                if has_more {
-                    out.write_all(b"+")?;
-                } else if border == 2 || !last {
-                    out.write_all(b" ")?;
+                if border != 0 || format.wrap_right_border {
+                    out.write_all(if !header_done[i] {
+                        format.header_nl_right.as_bytes()
+                    } else {
+                        b" "
+                    })?;
                 }
-                if border != 0 && !last {
-                    out.write_all(b"|")?;
+                if border != 0 && i + 1 < ncols {
+                    out.write_all(dformat.midvrule.as_bytes())?;
                 }
             }
+            curr_nl_line += 1;
             if border == 2 {
-                out.write_all(b"|")?;
+                out.write_all(dformat.rightvrule.as_bytes())?;
             }
             out.write_all(b"\n")?;
+        }
+
+        horizontal_line(format.rule(Rule::Middle), &width_wrap, border, out)?;
+    }
+
+    // Data rows.
+    for row in &row_lines {
+        let mut curr_nl_line: Vec<usize> = vec![0; ncols];
+        let mut bytes_output: Vec<usize> = vec![0; ncols];
+        let mut wrap: Vec<Option<Wrap>> = vec![None; ncols];
+        loop {
+            let mut more_lines = false;
+            if border == 2 {
+                out.write_all(dformat.leftvrule.as_bytes())?;
+            }
+            for j in 0..ncols {
+                let right = t.aligns.get(j) == Some(&'r');
+                let finalspaces = border == 2 || (ncols > 0 && j + 1 < ncols);
+                let mut chars_to_output = width_wrap[j];
+
+                if border != 0 {
+                    match wrap[j] {
+                        Some(Wrap::Wrap) => out.write_all(format.wrap_left.as_bytes())?,
+                        Some(Wrap::Newline) => out.write_all(format.nl_left.as_bytes())?,
+                        None => out.write_all(b" ")?,
+                    }
+                }
+
+                let lines = &row[j];
+                if curr_nl_line[j] >= lines.len() {
+                    if finalspaces {
+                        out.write_all(" ".repeat(chars_to_output).as_bytes())?;
+                    }
+                } else {
+                    let line = &lines[curr_nl_line[j]];
+                    let offset = bytes_output[j];
+                    let remainder = &line.text[offset..];
+                    let (bytes_to_output, consumed) = strlen_max_width(remainder, chars_to_output);
+                    chars_to_output = if consumed > width_wrap[j] {
+                        width_wrap[j]
+                    } else {
+                        consumed
+                    };
+                    if right {
+                        out.write_all(
+                            " ".repeat(width_wrap[j].saturating_sub(chars_to_output))
+                                .as_bytes(),
+                        )?;
+                        out.write_all(&remainder.as_bytes()[..bytes_to_output])?;
+                    } else {
+                        out.write_all(&remainder.as_bytes()[..bytes_to_output])?;
+                    }
+                    bytes_output[j] += bytes_to_output;
+                    if bytes_output[j] < line.text.len() {
+                        more_lines = true;
+                    } else {
+                        curr_nl_line[j] += 1;
+                        if curr_nl_line[j] < lines.len() {
+                            more_lines = true;
+                        }
+                        bytes_output[j] = 0;
+                    }
+                }
+
+                // Determine next line's wrap status for this column.
+                wrap[j] = None;
+                if curr_nl_line[j] < lines.len() {
+                    if bytes_output[j] != 0 {
+                        wrap[j] = Some(Wrap::Wrap);
+                    } else if curr_nl_line[j] != 0 {
+                        wrap[j] = Some(Wrap::Newline);
+                    }
+                }
+
+                if !right && (finalspaces || wrap[j].is_some()) {
+                    out.write_all(
+                        " ".repeat(width_wrap[j].saturating_sub(chars_to_output))
+                            .as_bytes(),
+                    )?;
+                }
+
+                match wrap[j] {
+                    Some(Wrap::Wrap) => out.write_all(format.wrap_right.as_bytes())?,
+                    Some(Wrap::Newline) => out.write_all(format.nl_right.as_bytes())?,
+                    None => {
+                        if border == 2 || (ncols > 0 && j + 1 < ncols) {
+                            out.write_all(b" ")?;
+                        }
+                    }
+                }
+
+                if border != 0 && ncols > 0 && j + 1 < ncols {
+                    let next_wrap = wrap[j + 1];
+                    if next_wrap == Some(Wrap::Wrap) {
+                        out.write_all(format.midvrule_wrap.as_bytes())?;
+                    } else if next_wrap == Some(Wrap::Newline) {
+                        out.write_all(format.midvrule_nl.as_bytes())?;
+                    } else if curr_nl_line[j + 1] >= row_lines_first_len(row, j + 1) {
+                        out.write_all(format.midvrule_blank.as_bytes())?;
+                    } else {
+                        out.write_all(dformat.midvrule.as_bytes())?;
+                    }
+                }
+            }
+            if border == 2 {
+                out.write_all(dformat.rightvrule.as_bytes())?;
+            }
+            out.write_all(b"\n")?;
+            if !more_lines {
+                break;
+            }
         }
     }
 
     if border == 2 {
-        horizontal_line(ncols, &widths, border, out)?;
+        horizontal_line(format.rule(Rule::Bottom), &width_wrap, border, out)?;
     }
-    if !opt.tuples_only {
+    if !tuples_only {
         if let Some(fs) = footers_with_default(t, opt) {
             for f in fs {
                 writeln!(out, "{f}")?;
@@ -589,68 +931,121 @@ fn print_aligned_text(t: &Table, opt: &PrintOptions, out: &mut dyn Write) -> std
     Ok(())
 }
 
-/// print_aligned_vertical_line for the ascii line style (border 0/1/2).
+// Helper used by the divider blank check: whether the next column still has
+// a line at this index (the current row's formatted lines).
+fn row_lines_first_len(row: &[Vec<FmtLine>], j: usize) -> usize {
+    row.get(j).map(|l| l.len()).unwrap_or(0)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Wrap {
+    Wrap,
+    Newline,
+}
+
+/// print_aligned_vertical_line.
+#[allow(clippy::too_many_arguments)]
 fn aligned_vertical_record_line(
+    rule: LineRule,
+    border: usize,
+    xwidth: XheaderWidth,
+    output_columns: usize,
     record: Option<usize>,
     hwidth: usize,
-    dwidth: usize,
-    border: usize,
+    dwidth_in: usize,
     out: &mut dyn Write,
 ) -> std::io::Result<()> {
     let mut line = String::new();
+    let mut reclen: i64;
+    let mut dwidth = dwidth_in;
     if border == 2 {
-        line.push_str("+-");
+        line.push_str(rule.leftvrule);
+        line.push_str(rule.hrule);
     } else if border == 1 {
-        line.push('-');
+        line.push_str(rule.hrule);
     }
-    let text = match record {
-        Some(n) if border == 0 => format!("* Record {n}"),
-        Some(n) => format!("[ RECORD {n} ]"),
-        None => String::new(),
-    };
-    let mut reclen = text.chars().count() as i64;
-    line.push_str(&text);
+    match record {
+        Some(n) if border == 0 => {
+            let text = format!("* Record {n}");
+            reclen = text.len() as i64;
+            line.push_str(&text);
+        }
+        Some(n) => {
+            let text = format!("[ RECORD {n} ]");
+            reclen = text.len() as i64;
+            line.push_str(&text);
+        }
+        None => reclen = 0,
+    }
     if border != 2 {
         reclen += 1;
-    }
-    let mut i = reclen;
-    while i < hwidth as i64 {
-        line.push(if border > 0 { '-' } else { ' ' });
-        i += 1;
-    }
-    reclen -= hwidth as i64;
-    if border > 0 {
-        if reclen <= 0 {
-            line.push('-');
-        }
-        reclen -= 1;
-        if reclen <= 0 {
-            line.push('+');
-        }
-        reclen -= 1;
-        if reclen <= 0 {
-            line.push('-');
-        }
-        reclen -= 1;
-    } else if reclen <= 0 {
-        line.push(' ');
-    } else {
-        reclen -= 1;
     }
     if reclen < 0 {
         reclen = 0;
     }
-    let dw = (dwidth as i64).max(reclen);
     let mut i = reclen;
-    while i < dw {
-        line.push(if border > 0 { '-' } else { ' ' });
+    while i < hwidth as i64 {
+        line.push_str(if border > 0 { rule.hrule } else { " " });
         i += 1;
     }
-    if border == 2 {
-        line.push_str("-+");
+    reclen -= hwidth as i64;
+
+    if border > 0 {
+        if reclen <= 0 {
+            line.push_str(rule.hrule);
+        }
+        reclen -= 1;
+        if reclen <= 0 {
+            if xwidth == XheaderWidth::Column {
+                line.push_str(rule.rightvrule);
+            } else {
+                line.push_str(rule.midvrule);
+            }
+        }
+        reclen -= 1;
+        if reclen <= 0 && xwidth != XheaderWidth::Column {
+            line.push_str(rule.hrule);
+        }
+        reclen -= 1;
+    } else if reclen <= 0 {
+        line.push(' ');
+        reclen -= 1;
+    } else {
+        reclen -= 1;
     }
-    writeln!(out, "{line}")?;
-    Ok(())
+
+    if xwidth != XheaderWidth::Column {
+        if matches!(xwidth, XheaderWidth::Page | XheaderWidth::Exact(_)) {
+            let output_columns = match xwidth {
+                XheaderWidth::Exact(w) => w.max(0) as usize,
+                _ => output_columns,
+            };
+            if output_columns > 0 {
+                let avail = match border {
+                    0 => (output_columns as i64 - hwidth as i64).max(0),
+                    1 => (output_columns as i64 - hwidth as i64 - 3).max(0),
+                    _ => (output_columns as i64 - hwidth as i64 - 7).max(0),
+                };
+                dwidth = dwidth.min(avail as usize);
+            }
+        }
+        if reclen < 0 {
+            reclen = 0;
+        }
+        if (dwidth as i64) < reclen {
+            dwidth = reclen as usize;
+        }
+        let mut i = reclen;
+        while i < dwidth as i64 {
+            line.push_str(if border > 0 { rule.hrule } else { " " });
+            i += 1;
+        }
+        if border == 2 {
+            line.push_str(rule.hrule);
+            line.push_str(rule.rightvrule);
+        }
+    }
+    writeln!(out, "{line}")
 }
 
 fn print_aligned_vertical(
@@ -660,67 +1055,37 @@ fn print_aligned_vertical(
 ) -> std::io::Result<()> {
     let ncols = t.headers.len();
     let border = clamp_border(opt.border);
-    let headers: Vec<String> = t.headers.iter().map(|h| wcsformat(h)).collect();
-    let header_lines: Vec<Vec<&str>> = headers.iter().map(|h| cell_lines(h)).collect();
+    let format = get_line_style(opt);
+    let dformat = format.rule(Rule::Data);
+    let tuples_only = opt.tuples_only;
+    let xwidth = xheader_width(opt);
+
+    let header_lines: Vec<Vec<FmtLine>> = t.headers.iter().map(|h| fmt_cell(h)).collect();
     let resolved: Vec<Vec<String>> = t
         .cells
         .iter()
         .map(|row| {
-            row.iter()
-                .map(|c| wcsformat(c.as_deref().unwrap_or(&opt.null_string)))
+            (0..ncols)
+                .map(|j| {
+                    wcsformat(
+                        row.get(j)
+                            .and_then(|c| c.as_deref())
+                            .unwrap_or(&opt.null_string),
+                    )
+                })
                 .collect()
         })
         .collect();
+    let row_lines: Vec<Vec<Vec<FmtLine>>> = resolved
+        .iter()
+        .map(|row| row.iter().map(|c| fmt_cell(c)).collect())
+        .collect();
 
     let hmultiline = header_lines.iter().any(|l| l.len() > 1);
-    let dmultiline = resolved.iter().flatten().any(|c| cell_lines(c).len() > 1);
-    let hwidth = header_lines
-        .iter()
-        .flat_map(|l| l.iter())
-        .map(|l| dsplen(l))
-        .max()
-        .unwrap_or(0);
-    let dwidth_content = resolved
-        .iter()
-        .flatten()
-        .flat_map(|c| cell_lines(c))
-        .map(dsplen)
-        .max()
-        .unwrap_or(0);
+    let mut dmultiline = row_lines.iter().flat_map(|r| r.iter()).any(|l| l.len() > 1);
 
-    let mut swidth = match border {
-        0 => 1 + usize::from(hmultiline),
-        1 => 3,
-        _ => 7,
-    };
-    if dmultiline && border < 2 {
-        swidth += 1;
-    }
-    let rwidth = if opt.tuples_only {
-        0
-    } else {
-        let digits = if resolved.is_empty() {
-            1
-        } else {
-            resolved.len().to_string().len()
-        };
-        digits
-            + match border {
-                0 => 9,
-                1 => 12,
-                _ => 15,
-            }
-    };
-    let width = (hwidth + swidth + dwidth_content).max(rwidth);
-    let dwidth = width - hwidth - swidth;
-
-    if !opt.tuples_only {
-        if let Some(title) = &t.title {
-            writeln!(out, "{title}")?;
-        }
-    }
     if t.cells.is_empty() {
-        if !opt.tuples_only {
+        if !tuples_only {
             if let Some(fs) = footers_with_default(t, opt) {
                 for f in fs {
                     writeln!(out, "{f}")?;
@@ -731,101 +1096,265 @@ fn print_aligned_vertical(
         return Ok(());
     }
 
-    for (ri, row) in resolved.iter().enumerate() {
-        if !opt.tuples_only {
-            aligned_vertical_record_line(Some(ri + 1), hwidth, dwidth, border, out)?;
+    let hwidth = header_lines
+        .iter()
+        .flat_map(|l| l.iter())
+        .map(|l| l.width)
+        .max()
+        .unwrap_or(0);
+    let mut dwidth = row_lines
+        .iter()
+        .flat_map(|r| r.iter())
+        .flat_map(|l| l.iter())
+        .map(|l| l.width)
+        .max()
+        .unwrap_or(0);
+
+    if !tuples_only {
+        if let Some(title) = &t.title {
+            writeln!(out, "{title}")?;
+        }
+    }
+
+    let output_columns: usize = if opt.columns > 0 {
+        opt.columns as usize
+    } else {
+        0
+    };
+
+    if opt.format == FORMAT_WRAPPED || opt.format == FORMAT_ALIGNED {
+        let mut swidth: usize;
+        let mut rwidth: usize = 0;
+        if border == 0 {
+            swidth = 1;
+            if hmultiline {
+                swidth += 1;
+            }
+        } else if border == 1 {
+            swidth = 3;
+            if hmultiline && format.is_old_ascii() {
+                swidth += 1;
+            }
+        } else {
+            swidth = 7;
+        }
+        if dmultiline && border < 2 && !format.is_old_ascii() {
+            swidth += 1;
+        }
+        if !tuples_only {
+            if !resolved.is_empty() {
+                rwidth = resolved.len().to_string().len();
+            }
+            rwidth += match border {
+                0 => 9,
+                1 => 12,
+                _ => 15,
+            };
+        }
+        loop {
+            let mut width = hwidth + swidth + dwidth;
+            if width < rwidth {
+                width = rwidth;
+            }
+            let newdwidth: usize;
+            if opt.format == FORMAT_WRAPPED && output_columns > 0 {
+                let mut min_width = hwidth + swidth + 3;
+                if min_width < rwidth {
+                    min_width = rwidth;
+                }
+                if output_columns >= width {
+                    newdwidth = width - hwidth - swidth;
+                } else if output_columns < min_width {
+                    newdwidth = min_width - hwidth - swidth;
+                } else {
+                    newdwidth = output_columns - hwidth - swidth;
+                }
+            } else {
+                newdwidth = width - hwidth - swidth;
+            }
+            if newdwidth < dwidth && !dmultiline && border < 2 && !format.is_old_ascii() {
+                dmultiline = true;
+                swidth += 1;
+            } else {
+                dwidth = newdwidth;
+                break;
+            }
+        }
+    }
+
+    for (ri, row_lines_row) in row_lines.iter().enumerate() {
+        let pos = if ri == 0 { Rule::Top } else { Rule::Middle };
+        let rule = format.rule(pos);
+        let lhwidth = if border < 2 && hmultiline && format.is_old_ascii() {
+            hwidth + 1
+        } else {
+            hwidth
+        };
+        if !tuples_only {
+            aligned_vertical_record_line(
+                rule,
+                border,
+                xwidth,
+                output_columns,
+                Some(ri + 1),
+                lhwidth,
+                dwidth,
+                out,
+            )?;
         } else if ri != 0 || border == 2 {
-            aligned_vertical_record_line(None, hwidth, dwidth, border, out)?;
+            aligned_vertical_record_line(
+                rule,
+                border,
+                xwidth,
+                output_columns,
+                None,
+                lhwidth,
+                dwidth,
+                out,
+            )?;
         }
         for j in 0..ncols {
             let hlines = &header_lines[j];
-            let dlines = cell_lines(&row[j]);
-            let mut hline_idx = 0usize;
-            let mut dline_idx = 0usize;
+            let dlines = &row_lines_row[j];
+            let mut hline = 0usize;
+            let mut dline = 0usize;
             let mut hcomplete = false;
             let mut dcomplete = false;
+            let mut offset = 0usize;
+            let mut chars_to_output: i64 = if dlines.is_empty() {
+                0
+            } else {
+                dlines[0].width as i64
+            };
             while !dcomplete || !hcomplete {
                 if border == 2 {
-                    out.write_all(b"|")?;
+                    out.write_all(dformat.leftvrule.as_bytes())?;
                 }
-                // Header part.
+                // Header (never wrapped, only newlines).
                 if !hcomplete {
-                    if let Some(htext) = hlines.get(hline_idx).copied() {
-                        if border == 2 {
+                    let mut target_width = hwidth;
+                    if border == 2 || (hmultiline && format.is_old_ascii()) {
+                        out.write_all(if hline != 0 {
+                            format.header_nl_left.as_bytes()
+                        } else {
+                            b" "
+                        })?;
+                    }
+                    let htext = &hlines[hline].text;
+                    let (_hb, consumed) = strlen_max_width(htext, target_width);
+                    target_width = consumed;
+                    out.write_all(htext.as_bytes())?;
+                    let spacer = hwidth.saturating_sub(target_width);
+                    if spacer > 0 {
+                        out.write_all(" ".repeat(spacer).as_bytes())?;
+                    }
+                    if hline + 1 < hlines.len() {
+                        if border > 0 || (hmultiline && !format.is_old_ascii()) {
+                            out.write_all(format.header_nl_right.as_bytes())?;
+                        }
+                        hline += 1;
+                    } else {
+                        if border > 0 || (hmultiline && !format.is_old_ascii()) {
                             out.write_all(b" ")?;
                         }
-                        let hw = dsplen(htext);
-                        out.write_all(htext.as_bytes())?;
-                        out.write_all(" ".repeat(hwidth.saturating_sub(hw)).as_bytes())?;
-                        let more = hline_idx + 1 < hlines.len();
-                        if more {
-                            if border > 0 || hmultiline {
-                                out.write_all(b"+")?;
-                            }
-                            hline_idx += 1;
-                        } else {
-                            if border > 0 || hmultiline {
-                                out.write_all(b" ")?;
-                            }
-                            hcomplete = true;
-                        }
-                    } else {
                         hcomplete = true;
                     }
                 } else {
-                    let mut sw = hwidth + border;
-                    if border == 0 && hmultiline {
-                        sw += 1;
+                    let mut swidth = hwidth + border;
+                    if border < 2 && hmultiline && format.is_old_ascii() {
+                        swidth += 1;
                     }
-                    out.write_all(" ".repeat(sw).as_bytes())?;
+                    if border == 0 && !format.is_old_ascii() && hmultiline {
+                        swidth += 1;
+                    }
+                    out.write_all(" ".repeat(swidth).as_bytes())?;
                 }
+
                 // Separator.
                 if border > 0 {
-                    out.write_all(b"|")?;
-                }
-                // Data part.
-                if !dcomplete {
-                    if let Some(dtext) = dlines.get(dline_idx).copied() {
-                        out.write_all(b" ")?;
-                        let w = dsplen(dtext);
-                        let consumed = w.min(dwidth);
-                        out.write_all(dtext.as_bytes())?;
-                        let pad = dwidth.saturating_sub(consumed);
-                        let more = dline_idx + 1 < dlines.len();
-                        if more {
-                            if border > 1 || dmultiline {
-                                out.write_all(" ".repeat(pad).as_bytes())?;
-                                out.write_all(b"+")?;
-                            }
-                            dline_idx += 1;
-                        } else {
-                            if border > 1 {
-                                out.write_all(" ".repeat(pad).as_bytes())?;
-                                out.write_all(b" ")?;
-                            }
-                            dcomplete = true;
-                        }
-                        if border == 2 {
-                            out.write_all(b"|")?;
-                        }
-                        out.write_all(b"\n")?;
+                    if offset != 0 {
+                        out.write_all(format.midvrule_wrap.as_bytes())?;
+                    } else if dline == 0 {
+                        out.write_all(dformat.midvrule.as_bytes())?;
                     } else {
+                        out.write_all(format.midvrule_nl.as_bytes())?;
+                    }
+                }
+
+                // Data.
+                if !dcomplete {
+                    let mut target_width = dwidth;
+                    let mut swidth: i64 = dwidth as i64;
+                    out.write_all(if offset == 0 {
+                        b" "
+                    } else {
+                        format.wrap_left.as_bytes()
+                    })?;
+                    let line = &dlines[dline];
+                    let remainder = &line.text[offset..];
+                    let (bytes_to_output, consumed) = strlen_max_width(remainder, target_width);
+                    target_width = consumed;
+                    out.write_all(&remainder.as_bytes()[..bytes_to_output])?;
+                    chars_to_output -= target_width as i64;
+                    offset += bytes_to_output;
+                    swidth -= target_width as i64;
+
+                    if chars_to_output != 0 {
+                        if border > 1 || (dmultiline && !format.is_old_ascii()) {
+                            if swidth > 0 {
+                                out.write_all(" ".repeat(swidth as usize).as_bytes())?;
+                            }
+                            out.write_all(format.wrap_right.as_bytes())?;
+                        }
+                    } else if dline + 1 < dlines.len() {
+                        if border > 1 || (dmultiline && !format.is_old_ascii()) {
+                            if swidth > 0 {
+                                out.write_all(" ".repeat(swidth as usize).as_bytes())?;
+                            }
+                            out.write_all(format.nl_right.as_bytes())?;
+                        }
+                        dline += 1;
+                        offset = 0;
+                        chars_to_output = dlines[dline].width as i64;
+                    } else {
+                        if border > 1 {
+                            if swidth > 0 {
+                                out.write_all(" ".repeat(swidth as usize).as_bytes())?;
+                            }
+                            out.write_all(b" ")?;
+                        }
                         dcomplete = true;
                     }
+
+                    if border == 2 {
+                        out.write_all(dformat.rightvrule.as_bytes())?;
+                    }
+                    out.write_all(b"\n")?;
                 } else if border < 2 {
                     out.write_all(b"\n")?;
                 } else {
-                    out.write_all(" ".repeat(dwidth + 2).as_bytes())?;
-                    out.write_all(b"|\n")?;
+                    out.write_all(" ".repeat(dwidth).as_bytes())?;
+                    out.write_all(b"  ")?;
+                    out.write_all(dformat.rightvrule.as_bytes())?;
+                    out.write_all(b"\n")?;
                 }
             }
         }
     }
 
     if border == 2 {
-        aligned_vertical_record_line(None, hwidth, dwidth, border, out)?;
+        aligned_vertical_record_line(
+            format.rule(Rule::Bottom),
+            border,
+            xwidth,
+            output_columns,
+            None,
+            hwidth,
+            dwidth,
+            out,
+        )?;
     }
-    if !opt.tuples_only {
+    if !tuples_only {
         if let Some(fs) = &t.footers {
             if border < 2 {
                 writeln!(out)?;
@@ -1354,5 +1883,133 @@ mod tests {
         apply_numeric_locale(&mut t, &opt);
         assert_eq!(t.cells[0][0].as_deref(), Some("1,234.5"));
         assert!(t.cells[1][0].is_none());
+    }
+
+    fn compact_table() -> Table {
+        Table {
+            title: None,
+            headers: vec!["ab\nc".into(), "a\nbc".into(), "n".into()],
+            aligns: vec!['l', 'l', 'r'],
+            cells: vec![
+                vec![Some("xx".into()), Some("yyyyyyyy".into()), Some("1".into())],
+                vec![Some("日本".into()), None, Some("22".into())],
+                vec![Some("longtext".into()), Some("β".into()), Some("3".into())],
+            ],
+            footers: None,
+        }
+    }
+
+    #[test]
+    fn compact_old_ascii_and_unicode_styles_match_c() {
+        let t = compact_table();
+        let opt = PrintOptions {
+            null_string: "(null)".into(),
+            linestyle: "old-ascii".into(),
+            border: 1,
+            ..PrintOptions::default()
+        };
+        assert_eq!(render(&t, &opt), "    ab    |    a     | n  \n+   c     |+   bc    |+   \n----------+----------+----\n xx       | yyyyyyyy |  1\n 日本     | (null)   | 22\n longtext | β        |  3\n(3 rows)\n\n", "B");
+        let opt = PrintOptions {
+            null_string: "(null)".into(),
+            linestyle: "unicode".into(),
+            border: 1,
+            ..PrintOptions::default()
+        };
+        assert_eq!(render(&t, &opt), "    ab   ↵│    a    ↵│ n  \n    c     │    bc    │    \n──────────┼──────────┼────\n xx       │ yyyyyyyy │  1\n 日本     │ (null)   │ 22\n longtext │ β        │  3\n(3 rows)\n\n", "C");
+        let opt = PrintOptions {
+            null_string: "(null)".into(),
+            linestyle: "unicode".into(),
+            border: 2,
+            unicode_border_linestyle: "double".into(),
+            unicode_column_linestyle: "double".into(),
+            unicode_header_linestyle: "double".into(),
+            ..PrintOptions::default()
+        };
+        assert_eq!(render(&t, &opt), "╔══════════╦══════════╦════╗\n║    ab   ↵║    a    ↵║ n  ║\n║    c     ║    bc    ║    ║\n╠══════════╬══════════╬════╣\n║ xx       ║ yyyyyyyy ║  1 ║\n║ 日本     ║ (null)   ║ 22 ║\n║ longtext ║ β        ║  3 ║\n╚══════════╩══════════╩════╝\n(3 rows)\n\n", "D");
+    }
+
+    #[test]
+    fn compact_wrapped_format_matches_c() {
+        let t = compact_table();
+        let opt = PrintOptions {
+            null_string: "(null)".into(),
+            format: FORMAT_WRAPPED,
+            columns: 24,
+            ..PrintOptions::default()
+        };
+        assert_eq!(render(&t, &opt), "   ab   +|    a    +| n \n    c    |    bc    |   \n---------+----------+---\n xx      | yyyyyyyy | 1\n 日本    | (null)   | 2.\n         |          |.2\n longtex.| β        | 3\n.t       |          | \n(3 rows)\n\n", "E");
+        let opt = PrintOptions {
+            null_string: "(null)".into(),
+            linestyle: "old-ascii".into(),
+            format: FORMAT_WRAPPED,
+            columns: 24,
+            ..PrintOptions::default()
+        };
+        assert_eq!(render(&t, &opt), "   ab    |    a     | n \n+   c    |+   bc    |+  \n---------+----------+---\n xx      | yyyyyyyy | 1\n 日本    | (null)   | 2 \n                    ; 2\n longtex | β        | 3\n t                    \n(3 rows)\n\n", "F");
+        let opt = PrintOptions {
+            null_string: "(null)".into(),
+            linestyle: "unicode".into(),
+            border: 2,
+            format: FORMAT_WRAPPED,
+            columns: 24,
+            ..PrintOptions::default()
+        };
+        assert_eq!(render(&t, &opt), "┌────────┬─────────┬───┐\n│   ab  ↵│    a   ↵│ n │\n│   c    │   bc    │   │\n├────────┼─────────┼───┤\n│ xx     │ yyyyyyy…│ 1 │\n│        │…y       │   │\n│ 日本   │ (null)  │ 2…│\n│        │         │…2 │\n│ longte…│ β       │ 3 │\n│…xt     │         │   │\n└────────┴─────────┴───┘\n(3 rows)\n\n", "G");
+    }
+
+    #[test]
+    fn compact_expanded_wrapped_and_unicode_match_c() {
+        let t = compact_table();
+        let opt = PrintOptions {
+            null_string: "(null)".into(),
+            linestyle: "unicode".into(),
+            border: 2,
+            expanded: 1,
+            columns: 12,
+            xheader_width: "column".into(),
+            ..PrintOptions::default()
+        };
+        assert_eq!(render(&t, &opt), "┌─[ RECORD 1 ]\n│ ab↵│ xx       │\n│ c  │          │\n│ a ↵│ yyyyyyyy │\n│ bc │          │\n│ n  │ 1        │\n├─[ RECORD 2 ]\n│ ab↵│ 日本     │\n│ c  │          │\n│ a ↵│ (null)   │\n│ bc │          │\n│ n  │ 22       │\n├─[ RECORD 3 ]\n│ ab↵│ longtext │\n│ c  │          │\n│ a ↵│ β        │\n│ bc │          │\n│ n  │ 3        │\n└────┘\n\n", "H");
+        let opt = PrintOptions {
+            null_string: "(null)".into(),
+            format: FORMAT_WRAPPED,
+            expanded: 1,
+            columns: 12,
+            ..PrintOptions::default()
+        };
+        assert_eq!(render(&t, &opt), "-[ RECORD 1 ]\nab+| xx\nc  |\na +| yyyyyyyy\nbc |\nn  | 1\n-[ RECORD 2 ]\nab+| 日本\nc  |\na +| (null)\nbc |\nn  | 22\n-[ RECORD 3 ]\nab+| longtext\nc  |\na +| β\nbc |\nn  | 3\n\n", "I");
+        let opt = PrintOptions {
+            null_string: "(null)".into(),
+            linestyle: "old-ascii".into(),
+            format: FORMAT_WRAPPED,
+            expanded: 1,
+            border: 2,
+            columns: 14,
+            ..PrintOptions::default()
+        };
+        assert_eq!(render(&t, &opt), "+-[ RECORD 1 ]-+\n| ab | xx      |\n|+c  ;         |\n| a  | yyyyyyy |\n|+bc ; y       |\n| n  | 1       |\n+-[ RECORD 2 ]-+\n| ab | 日本    |\n|+c  ;         |\n| a  | (null)  |\n|+bc ;         |\n| n  | 22      |\n+-[ RECORD 3 ]-+\n| ab | longtex |\n|+c  ; t       |\n| a  | β       |\n|+bc ;         |\n| n  | 3       |\n+----+---------+\n\n", "J");
+    }
+
+    #[test]
+    fn compact_xheader_width_column_page_exact_match_c() {
+        let t = compact_table();
+        let opt = PrintOptions {
+            null_string: "(null)".into(),
+            linestyle: "old-ascii".into(),
+            border: 1,
+            expanded: 1,
+            xheader_width: "8".into(),
+            ..PrintOptions::default()
+        };
+        assert_eq!(render(&t, &opt), "-[ RECORD 1 ]\n ab | xx\n+c  ;\n a  | yyyyyyyy\n+bc ;\n n  | 1\n-[ RECORD 2 ]\n ab | 日本\n+c  ;\n a  | (null)\n+bc ;\n n  | 22\n-[ RECORD 3 ]\n ab | longtext\n+c  ;\n a  | β\n+bc ;\n n  | 3\n\n", "K");
+        let opt = PrintOptions {
+            null_string: "(null)".into(),
+            border: 0,
+            expanded: 1,
+            columns: 15,
+            xheader_width: "page".into(),
+            ..PrintOptions::default()
+        };
+        assert_eq!(render(&t, &opt), "* Record 1\nab+ xx\nc  \na + yyyyyyyy\nbc \nn   1\n* Record 2\nab+ 日本\nc  \na + (null)\nbc \nn   22\n* Record 3\nab+ longtext\nc  \na + β\nbc \nn   3\n\n", "L");
     }
 }
