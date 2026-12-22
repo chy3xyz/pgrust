@@ -5551,6 +5551,13 @@
       "unsafe_count": 0,
       "unwrap_expect": 5
     },
+    "crates/bin/pg_checksums": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 0
+    },
     "crates/bin/pg_combinebackup": {
       "files": 9,
       "panic": 0,
@@ -6276,7 +6283,7 @@
       "files": 66,
       "panic": 5,
       "unimplemented_todo": 0,
-      "unsafe_count": 415,
+      "unsafe_count": 119,
       "unwrap_expect": 2
     },
     "crates/gravity/exec": {
@@ -6613,11 +6620,11 @@
   ],
   "schema": 1,
   "totals": {
-    "crates": 943,
-    "files": 4444,
+    "crates": 944,
+    "files": 4445,
     "panic": 1130,
     "unimplemented_todo": 0,
-    "unsafe_count": 14785,
+    "unsafe_count": 14489,
     "unwrap_expect": 14338
   }
 }

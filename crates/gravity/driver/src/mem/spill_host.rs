@@ -8,21 +8,20 @@ use gravity_abi::program::{
 };
 use gravity_abi::status::OK;
 use gravity_abi::Ctx;
-use gravity_abi::PtrWord;
 
-use crate::hostimpl::{fail, guarded, inner_of};
+use crate::hostimpl::{fail, guarded, BoundCtx};
 use crate::mem::spill::{region_live, SpillTable};
 use crate::node::Inner;
 use crate::{Error, Result};
 
 impl Inner {
     /// The ctx owner's own produced table (`Partials.own`), live; `at` the refill target offset.
-    unsafe fn own_region(&self, at: usize) -> Result<*mut u8> {
-        let own = (*self.partials).own.ptr();
+    fn own_region(&self, at: usize) -> Result<*mut u8> {
+        let own = self.partials_own();
         if own.is_null() {
             return Err(Error::host("gravity: spill without a produced table"));
         }
-        let own = own.add(at);
+        let own = own.wrapping_add(at);
         if !region_live(own, usize::MAX) {
             return Err(Error::host("gravity: spill of an empty region"));
         }
@@ -30,16 +29,13 @@ impl Inner {
     }
 
     fn spill_table(&mut self) -> &mut SpillTable {
-        // SAFETY: the table is a heap box the Node owns for its whole life; workers write only
-        // their own slot, the leader reads every slot after the section.
-        unsafe { &mut *self.spill }
+        self.spill_mut()
     }
 
     /// The stream a host argument names: 0 the owner's own slot, `STREAM_CONSUMED | k` the running pipeline's consumed
     /// slot `k` (D1324), else `slot + 1`.
     fn stream_of(&self, arg: u64) -> Result<u8> {
-        // SAFETY: the table is a heap box the Node owns for its whole life.
-        let nslots = unsafe { (*self.spill).streams.len() };
+        let nslots = self.spill_ref().streams.len();
         let arg = match arg {
             a if a & STREAM_CONSUMED != 0 => {
                 match self.consumes.get((a & !STREAM_CONSUMED) as usize) {
@@ -68,9 +64,10 @@ impl Inner {
         match arg {
             0 => Ok(self.own_slot),
             // a consumed stream: only its live life's (S5: never one whose life ended or never began)
-            n if (n as usize) <= nslots => {
-                unsafe { (*self.spill).live_stream(n as u8 - 1) }.map(|_| n as u8 - 1)
-            }
+            n if (n as usize) <= nslots => self
+                .spill_ref()
+                .live_stream(n as u8 - 1)
+                .map(|_| n as u8 - 1),
             n => Err(Error::host(format!(
                 "gravity: spill: stream {n} of {nslots} slots"
             ))), // alloc: Cold
@@ -118,7 +115,7 @@ unsafe fn spill_op(n: &mut Inner, op: u32, arg: u64) -> Result<i64> {
             let revoked = crate::mem::grow::home_cut(n);
             let destage = !revoked
                 && destaging()
-                && gravity_abi::breaker::table_kind(region) == gravity_abi::breaker::TABLE_T1;
+                && crate::mem::region::table_kind_at(region) == gravity_abi::breaker::TABLE_T1;
             let r = if destage {
                 n.spill_table().scatter_own_destaging(slot, index, region)
             } else {
@@ -185,12 +182,12 @@ unsafe fn spill_op(n: &mut Inner, op: u32, arg: u64) -> Result<i64> {
         // D2572-c: a var sort's run rows' layout, before its puts (the words `[row bytes, rec_off, nvar, slot offsets]`)
         SPILL_RUN_SHAPE => {
             // advisory (the kernel ignores the answer): a shape the codec cannot take leaves the rows as they lie
-            let w = arg as usize as *const u32;
-            if w.is_null() || *w.add(2) > u16::MAX as u32 {
+            let h = crate::hostimpl::host_u32_slice(arg, 3);
+            if h.is_empty() || h[2] > u16::MAX as u32 {
                 return Ok(OK);
             }
-            let (head, rec_off, nvar) = (*w, *w.add(1), *w.add(2) as usize);
-            let slots = core::slice::from_raw_parts(w.add(3), nvar).to_vec(); // alloc: Exec
+            let (head, rec_off, nvar) = (h[0], h[1], h[2] as usize);
+            let slots = crate::hostimpl::host_u32_slice(arg, 3 + nvar)[3..].to_vec(); // alloc: Exec
             if let Some(shape) = crate::mem::runcodec::RowShape::new(
                 head,
                 Some(crate::mem::runcodec::VarRows { rec_off, slots }),
@@ -226,17 +223,11 @@ unsafe fn spill_op(n: &mut Inner, op: u32, arg: u64) -> Result<i64> {
                 .map(|i| i as i64)
         }
         SPILL_MERGE_WRITE => {
-            let w = arg as usize as *const u64;
-            let (stream, token, ptr, len) = (
-                *w,
-                *w.add(1) as u32,
-                *w.add(2) as usize as *const u8,
-                *w.add(3) as usize,
-            );
+            let [stream, token, ptr, len] = crate::hostimpl::read_words::<4>(arg);
+            let (token, len) = (token as u32, len as usize);
             let slot = n.stream_of(stream)?;
-            n.spill_table()
-                .merge_write(slot, token, core::slice::from_raw_parts(ptr, len))
-                .map(|()| OK)
+            let bytes = crate::mem::region::region_slice(ptr as *const u8, len);
+            n.spill_table().merge_write(slot, token, bytes).map(|()| OK)
         }
         SPILL_RUN_ROWS => {
             let slot = n.stream_of(arg)?;
@@ -260,10 +251,10 @@ unsafe fn spill_op(n: &mut Inner, op: u32, arg: u64) -> Result<i64> {
         // D3190: a co-split claim's slice of one put run (mem/fence.rs `slice_of`), a handle as `SPILL_RUN_OPEN`'s. The runs
         // are frozen past their producer and every worker reads them at once, so the table is borrowed shared.
         SPILL_RUN_SLICE => {
-            let w = arg as usize as *const u64;
-            let (stream, token, lo, hi) = (*w, *w.add(1) as u32, *w.add(2), *w.add(3));
+            let [stream, token, lo, hi] = crate::hostimpl::read_words::<4>(arg);
+            let (token, lo, hi) = (token as u32, lo, hi);
             let slot = n.stream_of(stream)?;
-            let t: &SpillTable = &*n.spill;
+            let t: &SpillTable = n.spill_ref();
             let Some(fences) = t.run_fences(slot, token) else {
                 return Err(Error::host(format!(
                     "gravity: spill: a slice of run {token:#x} of slot {slot}, put without fences"
@@ -291,7 +282,7 @@ unsafe fn spill_op(n: &mut Inner, op: u32, arg: u64) -> Result<i64> {
             let offset = ((arg >> 16) & 0xffff_ffff) as usize;
             let cap = ((arg >> 48) & 0xffff) as usize;
             let own = if n.fill_base.is_null() {
-                (*n.partials).own.ptr()
+                n.partials_own()
             } else {
                 n.fill_base
             };
@@ -302,7 +293,7 @@ unsafe fn spill_op(n: &mut Inner, op: u32, arg: u64) -> Result<i64> {
             let Some(r) = n.readers[handle].as_mut() else {
                 return Ok(0);
             };
-            let buf = core::slice::from_raw_parts_mut(own.add(offset), cap);
+            let buf = crate::mem::region::region_slice_mut(own.wrapping_add(offset), cap);
             let got = r.read(buf)?;
             if got == 0 {
                 n.readers[handle] = None;
@@ -348,8 +339,7 @@ unsafe fn spill_op(n: &mut Inner, op: u32, arg: u64) -> Result<i64> {
             Ok(OK)
         }
         SPILL_REGION_GROW => {
-            // SAFETY: `arg` is the address of the IR host's `[need, head, tail]` (`gravity_abi::program::region_grow`).
-            let [need, head, tail] = *(arg as usize as *const [u64; 3]);
+            let [need, head, tail] = crate::hostimpl::read_words::<3>(arg);
             // NR-6: a draw the debt lever refuses (`grow::debt_draw`) is the grow's error
             Ok(
                 match crate::mem::grow::uncapped_op(n, need, head, tail, None)
@@ -366,8 +356,7 @@ unsafe fn spill_op(n: &mut Inner, op: u32, arg: u64) -> Result<i64> {
         }
         // C10: `SPILL_REGION_GROW` on a spilling breaker's road that names its debt (`gravity_abi::program::region_grow_debt`)
         gravity_abi::program::SPILL_REGION_GROW_DEBT => {
-            // SAFETY: `arg` is the address of the host's `[need, head, tail, why]` (`gravity_abi::program::region_grow_debt`).
-            let [need, head, tail, why] = *(arg as usize as *const [u64; 4]);
+            let [need, head, tail, why] = crate::hostimpl::read_words::<4>(arg);
             // a code no row has is an unnamed road
             let why = u8::try_from(why)
                 .ok()
@@ -389,8 +378,7 @@ unsafe fn spill_op(n: &mut Inner, op: u32, arg: u64) -> Result<i64> {
         }
         // D3105 (b): `SPILL_REGION_GROW` within the owner's limit (`grow::region_grow_in`): 1 when the limit refuses it
         gravity_abi::program::SPILL_REGION_GROW_IN => {
-            // SAFETY: `arg` is the address of the IR host's `[need, head, tail]` (`gravity_abi::program::region_grow_in`).
-            let [need, head, tail] = *(arg as usize as *const [u64; 3]);
+            let [need, head, tail] = crate::hostimpl::read_words::<3>(arg);
             Ok(
                 match crate::mem::grow::region_grow_within(n, need, head, tail) {
                     Ok(Some(base)) => base as i64,
@@ -413,8 +401,7 @@ unsafe fn spill_op(n: &mut Inner, op: u32, arg: u64) -> Result<i64> {
         }
         // a sort run's started-small region grown in place (`grow::region_grow_place`): its new length, 0 refused; never an error
         gravity_abi::program::SPILL_REGION_PLACE => {
-            // SAFETY: `arg` is the address of the IR host's `[need, head]` (`gravity_abi::program::region_grow_place`).
-            let [need, head] = *(arg as usize as *const [u64; 2]);
+            let [need, head] = crate::hostimpl::read_words::<2>(arg);
             let r = crate::mem::grow::region_grow_place(n, need, head);
             crate::mem::grow::note_spillable(n);
             Ok(r as i64)
@@ -484,42 +471,43 @@ gravity_abi::host! {
     /// stream's token count; `DROP`.
     /// # Safety — `ctx` is a bound ctx.
     pub unsafe fn spill(ctx: *mut Ctx, op: u32, arg: u64) -> i64 {
-        guarded((*(*ctx).program.ptr()).env.ptr(), || {
+        let cx = BoundCtx::at_host(ctx);
+        guarded(cx.env_ptr(), || {
             // C9: the op's step labels the probe for its whole call (its own steps nest under it)
             let mut step = cancelpoll::step(OP_LABELS.get(op as usize).copied().unwrap_or("spill op"));
             // D3960: an op that reads, writes or sorts spilled rows ticks at its start: a kernel's run of short ones (a
             // merge's run opens and fills, ~150 ms each under reclaim) polled nowhere between them (11.9 s)
             if POLLS.contains(&op) && step.tick().is_err() {
-                return fail(inner_of(ctx), Error::Cancelled);
+                return fail(cx.inner(), Error::Cancelled);
             }
             if op == SPILL_OUT_GROW {
-                return out_grow(ctx, arg);
+                return out_grow(cx, arg);
             }
             if op == SPILL_MERGE_BIG {
-                return merge_big(ctx, arg);
+                return merge_big(cx, arg);
             }
             if op == gravity_abi::program::SPILL_WORK_TAKE {
-                return work_take(ctx, arg as usize);
+                return work_take(cx, arg as usize);
             }
             if op == gravity_abi::program::SPILL_WORK_TRY {
-                return work_within(ctx, arg as usize, false, false);
+                return work_within(cx, arg as usize, false, false);
             }
             if op == gravity_abi::program::SPILL_WORK_WITHIN {
-                return work_within(ctx, (arg & !gravity_abi::program::WORK_SEAL) as usize, true, arg & gravity_abi::program::WORK_SEAL != 0);
+                return work_within(cx, (arg & !gravity_abi::program::WORK_SEAL) as usize, true, arg & gravity_abi::program::WORK_SEAL != 0);
             }
             if op == gravity_abi::program::SPILL_WORK_GIVE {
-                return work_give(ctx, arg as usize);
+                return work_give(cx, arg as usize);
             }
             if op == gravity_abi::program::SPILL_OWNED_NEXT {
-                return owned_next(ctx, arg);
+                return owned_next(cx, arg);
             }
             if op == gravity_abi::program::SPILL_ARENA_CHUNK {
-                return arena_chunk(ctx, arg);
+                return arena_chunk(cx, arg);
             }
             if op == gravity_abi::program::SPILL_ARENA_GIVE {
-                return arena_give(ctx, arg as usize);
+                return arena_give(cx, arg as usize);
             }
-            let n = inner_of(ctx);
+            let n = cx.inner();
             match spill_op(n, op, arg) {
                 Ok(v) => v,
                 Err(e) => fail(n, e),
@@ -537,30 +525,39 @@ gravity_abi::host! {
 /// palloc. The new capacity, or 0 with OutOfMemory held when the session has no file road (the file's own error, 53400 past
 /// temp_file_limit, when it refuses; the error a refused draw stashed first stays).
 /// # Safety — `ctx` is a bound ctx; `spill_region` takes its owner (no borrow of it is live across the call).
-unsafe fn out_grow(ctx: *mut Ctx, bytes: u64) -> i64 {
-    let o = (*ctx).out.ptr();
-    let want = (bytes.max(2 * (*o).region_cap as u64) as usize).next_multiple_of(8);
-    let p = v4::take(ctx, want);
+fn out_grow(cx: BoundCtx, bytes: u64) -> i64 {
+    let want = {
+        let o = cx.out();
+        (bytes.max(2 * o.region_cap as u64) as usize).next_multiple_of(8)
+    };
+    let p = v4::take_bound(cx, want);
     if p.is_null() {
         return 0;
     }
-    (*o).region = gravity_abi::word(p);
-    (*o).region_cap = want as i64;
-    (*o).region_len = 0;
+    let o = cx.out();
+    o.region = gravity_abi::word(p);
+    o.region_cap = want as i64;
+    o.region_len = 0;
     want as i64
 }
 
 /// C10 2b (D3582, `SPILL_OWNED_NEXT`): the running emit's first consumed slot, batched, refilled (mem/batch.rs `refill`):
 /// its batch's emit state, 0 past the last batch, or the error's status with the error held.
-/// # Safety — `ctx` is a bound ctx; `refill` takes its owner (no borrow of it is live across the call).
-unsafe fn owned_next(ctx: *mut Ctx, arg: u64) -> i64 {
+/// Safe on a bound host ctx view; `refill` takes its owner (no borrow of it is live across the call).
+fn owned_next(cx: BoundCtx, arg: u64) -> i64 {
     let at = {
-        let n = inner_of(ctx);
+        let n = cx.inner();
         n.stream_of(STREAM_CONSUMED).map(|slot| (slot, n.spill))
     };
-    match at.and_then(|(slot, spill)| crate::mem::batch::refill(ctx, spill, slot, arg)) {
+    let raw = cx.raw();
+    // SAFETY: `raw` is `cx`'s bound ctx and `spill` its node's heap-stable spill table; no borrow of `Inner`
+    // is live across `refill` (the closure above ended its borrow).
+    match at.and_then(|(slot, spill)| {
+        let _ = raw;
+        crate::mem::batch::refill(cx.raw(), spill, slot, arg)
+    }) {
         Ok(v) => v,
-        Err(e) => fail(inner_of(ctx), e),
+        Err(e) => fail(cx.inner(), e),
     }
 }
 
@@ -569,11 +566,11 @@ unsafe fn owned_next(ctx: *mut Ctx, arg: u64) -> i64 {
 /// buffers are its own); else a free buffer of at least `bytes`, or one drawn as `out_grow` draws (F5: a mapped temp file
 /// past the grant pool), held until the statement's end, so a sort run again (a rescan) reuses what its first run drew.
 /// Its address, or 0 with OutOfMemory (or the file's own error) held.
-/// # Safety — `ctx` is a bound ctx; `arg` points at two words.
-unsafe fn merge_big(ctx: *mut Ctx, arg: u64) -> i64 {
-    let w = arg as usize as *const u64;
-    let (key, bytes) = (*w as usize, *w.add(1) as usize);
-    let n = inner_of(ctx);
+/// Safe on a bound host ctx view; `arg` points at two words (`[merge region, bytes]`).
+fn merge_big(cx: BoundCtx, arg: u64) -> i64 {
+    let [key, bytes] = crate::hostimpl::read_words::<2>(arg);
+    let (key, bytes) = (key as usize, bytes as usize);
+    let n = cx.inner();
     if bytes == 0 {
         n.bigs
             .iter_mut()
@@ -597,23 +594,23 @@ unsafe fn merge_big(ctx: *mut Ctx, arg: u64) -> i64 {
         return p as i64;
     }
     let want = bytes.next_multiple_of(8);
-    let p = v4::take(ctx, want);
+    let p = v4::take_bound(cx, want);
     if p.is_null() {
         return 0;
     }
-    let n = inner_of(ctx);
+    let n = cx.inner();
     n.bigs.push((key, p as usize, want)); // alloc: Exec
     p as i64
 }
 
 /// D3644 (b) (`SPILL_WORK_TAKE`): as `merge_big`, keyed by the block's own address; 1 where mempolicy leaves it to the
 /// allocator (`grow::work_from_grant`).
-/// # Safety — `ctx` is a bound ctx.
-unsafe fn work_take(ctx: *mut Ctx, bytes: usize) -> i64 {
+/// Safe on a bound host ctx view.
+fn work_take(cx: BoundCtx, bytes: usize) -> i64 {
     if !mempolicy::grow::work_from_grant(bytes as u64) {
         return 1;
     }
-    let n = inner_of(ctx);
+    let n = cx.inner();
     if let Some(b) = n
         .bigs
         .iter_mut()
@@ -626,11 +623,11 @@ unsafe fn work_take(ctx: *mut Ctx, bytes: usize) -> i64 {
         return p as i64;
     }
     let want = bytes.next_multiple_of(8);
-    let p = v4::take_unzeroed(ctx, want);
+    let p = v4::take_bound_unzeroed(cx, want);
     if p.is_null() {
         return 0;
     }
-    inner_of(ctx).bigs.push((p as usize, p as usize, want)); // alloc: Exec
+    cx.inner().bigs.push((p as usize, p as usize, want)); // alloc: Exec
     p as i64
 }
 
@@ -653,9 +650,9 @@ fn own_reused(n: &mut crate::node::Inner, p: usize) {
 /// then past G a mapped temp file) and held as its region until `arena_give` or the statement's end; its charge moves to
 /// the arena's owner (`arg`'s owner words) here, once per chunk, so every byte the arena carves from it is that owner's.
 /// Its address, 0 when refused (the refusal held for the raise) or the owner words are no owner's.
-/// # Safety — `ctx` is a bound ctx; `arg` points at three words.
-unsafe fn arena_chunk(ctx: *mut Ctx, arg: u64) -> i64 {
-    let [bytes, w0, w1] = *(arg as usize as *const [u64; 3]);
+/// Safe on a bound host ctx view; `arg` points at three words.
+fn arena_chunk(cx: BoundCtx, arg: u64) -> i64 {
+    let [bytes, w0, w1] = crate::hostimpl::read_words::<3>(arg);
     // LEDGER2 step 5 (`bytes` 0, `gravity_abi::program::arena_slot_owner`): the owner words of the breaker slot this
     // program block's pipeline runs for, written into the arg; 1, or 0 when it has none. CONVERT wave 2 (R3): the slot the
     // pipeline PRODUCES into (`Inner::feed_owner`), else the statement's (or the portal's) owner the Node took at its bind:
@@ -664,7 +661,7 @@ unsafe fn arena_chunk(ctx: *mut Ctx, arg: u64) -> i64 {
     // CONVERT wave 2 (commit 7): `w0` = `ARENA_ASK_OWN` asks the pipeline's OWN slot's owner and kind instead
     // (`arena_own_owner_kind`: `Inner::op_owner`, the owner its grant-road blocks charge; an emit's is the breaker it reads)
     if bytes == 0 {
-        let n = inner_of(ctx);
+        let n = cx.inner();
         let ans = match w0 {
             gravity_abi::program::ARENA_ASK_OWN => n.op_owner.zip(n.own_kind),
             _ => n
@@ -673,17 +670,17 @@ unsafe fn arena_chunk(ctx: *mut Ctx, arg: u64) -> i64 {
         };
         let Some((o, kind)) = ans else { return 0 };
         let w = o.words();
-        *(arg as usize as *mut [u64; 3]) = [kind as u64, w[0], w[1]];
+        crate::hostimpl::write_words::<3>(arg, [kind as u64, w[0], w[1]]);
         return 1;
     }
     let Some(owner) = memledger::Owner::from_words([w0, w1]) else {
         return 0;
     };
-    let p = v4::take_unzeroed(ctx, (bytes as usize).next_multiple_of(8));
+    let p = v4::take_bound_unzeroed(cx, (bytes as usize).next_multiple_of(8));
     if p.is_null() {
         return 0;
     }
-    let n = inner_of(ctx);
+    let n = cx.inner();
     if let Some(i) = n.spills.iter().rposition(|c| std::ptr::eq(c.as_ptr(), p)) {
         n.spills[i].own_by(owner);
     } else if let Some(i) = n.owner_maps.iter().rposition(|m| m.as_mut_ptr() == p) {
@@ -694,10 +691,10 @@ unsafe fn arena_chunk(ctx: *mut Ctx, arg: u64) -> i64 {
 
 /// LEDGER2 step 3 (`SPILL_ARENA_GIVE`): an arena chunk back now (`v4::give`: a pool region dropped, its charge with it; a
 /// mapped file unmapped); a pointer this owner never took (a chunk the statement's end already dropped): nothing.
-/// # Safety — `ctx` is a bound ctx; nothing reads the chunk at `p` after.
-unsafe fn arena_give(ctx: *mut Ctx, p: usize) -> i64 {
-    if p != 0 && v4::taken(ctx, p as *const u8) {
-        v4::give(ctx, p as *mut u8);
+/// Safe on a bound host ctx view; nothing reads the chunk at `p` after.
+fn arena_give(cx: BoundCtx, p: usize) -> i64 {
+    if p != 0 && v4::taken_bound(cx, p as *const u8) {
+        v4::give_bound(cx, p as *mut u8);
     }
     OK
 }
@@ -709,12 +706,12 @@ unsafe fn arena_give(ctx: *mut Ctx, p: usize) -> i64 {
 /// temp file (`map_owners`, the road `SPILL_WORK_TAKE` takes past the pool; with no temp-file road `SPILL_WORK_TAKE`'s own
 /// road), its refusal held for the emit's raise; `SPILL_WORK_TRY` (the permutation's copy) answers 0, nothing held: the
 /// rows are permuted in place.
-/// # Safety — `ctx` is a bound ctx.
-unsafe fn work_within(ctx: *mut Ctx, bytes: usize, keep: bool, seal: bool) -> i64 {
+/// Safe on a bound host ctx view.
+fn work_within(cx: BoundCtx, bytes: usize, keep: bool, seal: bool) -> i64 {
     if !mempolicy::grow::work_from_grant(bytes as u64) {
         return 1;
     }
-    let n = inner_of(ctx);
+    let n = cx.inner();
     if let Some(b) = n
         .bigs
         .iter_mut()
@@ -727,19 +724,19 @@ unsafe fn work_within(ctx: *mut Ctx, bytes: usize, keep: bool, seal: bool) -> i6
         return p as i64;
     }
     let want = bytes.next_multiple_of(8);
-    let mut p = crate::hostimpl::arena::spill_region_within(ctx, want, seal);
+    let mut p = crate::hostimpl::arena::spill_region_within(cx, want, seal);
     // the permutation's copy past W and G: none, the rows are permuted in place (a temp file of the run's bytes would
     // be a spill PostgreSQL's in-memory sort never makes)
     if p.is_null() && keep {
-        p = match crate::hostimpl::arena::map_owners(ctx, want) {
+        p = match crate::hostimpl::arena::map_owners(cx, want) {
             Ok(m) if !m.is_null() => {
                 v4::SPILL_MAPPED.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-                inner_of(ctx).work_maps.push(m as usize); // alloc: Exec
+                cx.inner().work_maps.push(m as usize); // alloc: Exec
                 m
             }
-            Ok(_) => v4::take_unzeroed(ctx, want),
+            Ok(_) => v4::take_bound_unzeroed(cx, want),
             Err(e) => {
-                inner_of(ctx).err.get_or_insert(e);
+                cx.inner().err.get_or_insert(e);
                 core::ptr::null_mut()
             }
         };
@@ -747,14 +744,14 @@ unsafe fn work_within(ctx: *mut Ctx, bytes: usize, keep: bool, seal: bool) -> i6
     if p.is_null() {
         return 0;
     }
-    inner_of(ctx).bigs.push((p as usize, p as usize, want)); // alloc: Exec
+    cx.inner().bigs.push((p as usize, p as usize, want)); // alloc: Exec
     p as i64
 }
 
 /// D3644 (b): a pool block back to the pool now; a mapped file held free to the statement's end (the report counts it).
-/// # Safety — `ctx` is a bound ctx; nothing reads the block at `p` after.
-unsafe fn work_give(ctx: *mut Ctx, p: usize) -> i64 {
-    let n = inner_of(ctx);
+/// Safe on a bound host ctx view; nothing reads the block at `p` after.
+fn work_give(cx: BoundCtx, p: usize) -> i64 {
+    let n = cx.inner();
     let Some(i) = n.bigs.iter().position(|b| b.1 == p) else {
         return OK;
     };
@@ -762,14 +759,14 @@ unsafe fn work_give(ctx: *mut Ctx, p: usize) -> i64 {
     if let Some(w) = n.work_maps.iter().position(|&m| m == p) {
         n.work_maps.swap_remove(w);
         n.bigs.swap_remove(i);
-        crate::hostimpl::arena::unmap_owners(ctx, p as *mut u8);
+        crate::hostimpl::arena::unmap_owners(cx, p as *mut u8);
         return OK;
     }
     if n.owner_maps.iter().any(|m| m.as_mut_ptr() as usize == p) {
         n.bigs[i].0 = 0;
     } else {
         n.bigs.swap_remove(i);
-        v4::give(ctx, p as *mut u8);
+        v4::give_bound(cx, p as *mut u8);
     }
     OK
 }
@@ -780,18 +777,19 @@ unsafe fn work_give(ctx: *mut Ctx, p: usize) -> i64 {
 /// partitions `0 .. 1 << bits`, kept probe rows past them). A failure returns `FAILED` with the error held on the owner for
 /// the IR's raise; a body that unwinds is caught (`guarded`).
 pub mod v4 {
-    use gravity_abi::{Ctx, PtrWord};
+    use gravity_abi::Ctx;
 
-    use super::{guarded, inner_of};
+    use super::guarded;
+    use crate::hostimpl::BoundCtx;
     use crate::{Error, Result};
 
     pub const FAILED: i64 = -1;
 
-    unsafe fn run(ctx: *mut Ctx, body: impl FnOnce(&mut crate::node::Inner) -> Result<i64>) -> i64 {
+    fn run(cx: BoundCtx, body: impl FnOnce(&mut crate::node::Inner) -> Result<i64>) -> i64 {
         guarded(
-            (*(*ctx).program.ptr()).env.ptr(),
+            cx.env_ptr(),
             || {
-                let n = inner_of(ctx);
+                let n = cx.inner();
                 match body(n) {
                     Ok(v) => v,
                     Err(e) => {
@@ -809,7 +807,7 @@ pub mod v4 {
     /// # Safety — `ctx` is bound, its running pipeline produces a region, head + tail <= its length.
     #[allow(clippy::missing_safety_doc)]
     pub unsafe fn grow_in(ctx: *mut Ctx, need: u64, head: u64, tail: u64) -> i64 {
-        run(ctx, |n| {
+        run(BoundCtx::at_host(ctx), |n| {
             let r = crate::mem::grow::region_grow_in(n, need, head, tail);
             crate::mem::grow::note_spillable(n);
             r.map(|b| b.map_or(1, |b| b as i64))
@@ -821,7 +819,10 @@ pub mod v4 {
     /// # Safety — `ctx` is bound, `region` the build its running pipeline fills.
     #[allow(clippy::missing_safety_doc)]
     pub unsafe fn cut_keep(ctx: *mut Ctx, region: *const u8) -> u64 {
-        run(ctx, |n| Ok(crate::mem::grow::build_keep(n, region) as i64)).max(0) as u64
+        run(BoundCtx::at_host(ctx), |n| {
+            Ok(crate::mem::grow::build_keep(n, region) as i64)
+        })
+        .max(0) as u64
     }
 
     /// D4265: a cut kind-7 build at `region`, every kept record and image within `keep` bytes when `fits`, gives back what
@@ -829,7 +830,7 @@ pub mod v4 {
     /// # Safety — `ctx` is bound, `region` the build its running pipeline fills, nothing of it read past `keep` from now.
     #[allow(clippy::missing_safety_doc)]
     pub unsafe fn give_back(ctx: *mut Ctx, region: *mut u8, keep: u64, fits: bool) -> u64 {
-        run(ctx, |n| {
+        run(BoundCtx::at_host(ctx), |n| {
             Ok(crate::mem::grow::give_back_build(n, region, keep, fits) as i64)
         })
         .max(0) as u64
@@ -839,7 +840,7 @@ pub mod v4 {
     /// # Safety — `ctx` is bound.
     #[allow(clippy::missing_safety_doc)]
     pub unsafe fn put(ctx: *mut Ctx, stream: u64, bits: u8, part: u32, bytes: &[u8]) -> i64 {
-        run(ctx, |n| {
+        run(BoundCtx::at_host(ctx), |n| {
             // D3967 / D3968 / D3972: a put, flush or read ticks at its start: a build's reload or stage loop of calls
             // that each fit one chunk polled nowhere between them (1.3 s on the stress run)
             cancelpoll::step("spill v4 put: a chunk staged").tick()?;
@@ -854,7 +855,7 @@ pub mod v4 {
     /// # Safety — `ctx` is bound.
     #[allow(clippy::missing_safety_doc)]
     pub unsafe fn flush(ctx: *mut Ctx, stream: u64, bits: u8) -> i64 {
-        run(ctx, |n| {
+        run(BoundCtx::at_host(ctx), |n| {
             cancelpoll::step("spill v4 flush: an owner's staged bytes written").tick()?;
             let (slot, index) = (n.stream_of(stream)?, n.spill_index);
             n.spill_table().stage_flush(slot, index, bits).map(|()| 0)
@@ -865,7 +866,7 @@ pub mod v4 {
     /// # Safety — `ctx` is bound.
     #[allow(clippy::missing_safety_doc)]
     pub unsafe fn owners(ctx: *mut Ctx, stream: u64) -> i64 {
-        run(ctx, |n| {
+        run(BoundCtx::at_host(ctx), |n| {
             let slot = n.stream_of(stream)?;
             Ok(n.spill_table().owners(slot) as i64)
         })
@@ -876,7 +877,7 @@ pub mod v4 {
     /// # Safety — `ctx` is bound.
     #[allow(clippy::missing_safety_doc)]
     pub unsafe fn open(ctx: *mut Ctx, stream: u64, owner: usize, part: u32) -> i64 {
-        run(ctx, |n| {
+        run(BoundCtx::at_host(ctx), |n| {
             let (slot, index) = (n.stream_of(stream)?, n.spill_index);
             if n.spill_table().staged(slot, index) {
                 return Err(Error::host(
@@ -903,7 +904,7 @@ pub mod v4 {
     /// # Safety — `ctx` is bound.
     #[allow(clippy::missing_safety_doc)]
     pub unsafe fn read(ctx: *mut Ctx, handle: usize, buf: &mut [u8]) -> i64 {
-        run(ctx, |n| {
+        run(BoundCtx::at_host(ctx), |n| {
             cancelpoll::step("spill v4 read: a reader's chunk").tick()?;
             let Some(Some(r)) = n.readers.get_mut(handle) else {
                 return Err(Error::host(format!(
@@ -922,7 +923,7 @@ pub mod v4 {
     /// # Safety — `ctx` is bound.
     #[allow(clippy::missing_safety_doc)]
     pub unsafe fn close(ctx: *mut Ctx, handle: usize) -> i64 {
-        run(ctx, |n| {
+        run(BoundCtx::at_host(ctx), |n| {
             if let Some(r) = n.readers.get_mut(handle) {
                 *r = None;
             }
@@ -939,14 +940,24 @@ pub mod v4 {
     /// # Safety — `ctx` is bound.
     #[allow(clippy::missing_safety_doc)]
     pub unsafe fn take(ctx: *mut Ctx, bytes: usize) -> *mut u8 {
-        take_road(ctx, bytes, true)
+        take_bound(BoundCtx::at_host(ctx), bytes)
+    }
+
+    /// `take` on an already-bound host ctx view (internal callers).
+    pub(super) fn take_bound(cx: BoundCtx, bytes: usize) -> *mut u8 {
+        take_road(cx, bytes, true)
     }
 
     /// D3644 (b): `take` whose pool region is not zeroed (`spill_region_unzeroed`; a mapped file is zero as made).
     /// # Safety — `ctx` is bound; the taker writes every byte it reads.
     #[allow(clippy::missing_safety_doc)]
     pub unsafe fn take_unzeroed(ctx: *mut Ctx, bytes: usize) -> *mut u8 {
-        take_road(ctx, bytes, false)
+        take_bound_unzeroed(BoundCtx::at_host(ctx), bytes)
+    }
+
+    /// `take_unzeroed` on an already-bound host ctx view (internal callers).
+    pub(super) fn take_bound_unzeroed(cx: BoundCtx, bytes: usize) -> *mut u8 {
+        take_road(cx, bytes, false)
     }
 
     /// D4425: a region of `bytes` for a spilled hash join's reload pass (lowerv4 hashjoin spill/raw/load.rs: a partition's
@@ -959,38 +970,38 @@ pub mod v4 {
     /// # Safety — `ctx` is bound.
     #[allow(clippy::missing_safety_doc)]
     pub unsafe fn take_reload(ctx: *mut Ctx, bytes: usize) -> *mut u8 {
+        let cx = BoundCtx::at_host(ctx);
         if !crate::mem::spill::file_road() {
-            return take(ctx, bytes);
+            return take_bound(cx, bytes);
         }
-        let p = crate::hostimpl::arena::spill_region_now(ctx, bytes);
+        let p = crate::hostimpl::arena::spill_region_now(cx, bytes);
         if !p.is_null() {
             return p;
         }
-        map_road(ctx, bytes)
+        map_road(cx, bytes)
     }
 
-    unsafe fn take_road(ctx: *mut Ctx, bytes: usize, zeroed: bool) -> *mut u8 {
+    fn take_road(cx: BoundCtx, bytes: usize, zeroed: bool) -> *mut u8 {
         // ladder step 1.1 (`gate_now`): with a temp-file road past the pool the draw is the gate's `Spills` asker (no wait
         // unless bytes are on their way, no refusal kept), then the mapped file
         let p = if mempolicy::admit::gate_now() && crate::mem::spill::file_road() {
-            crate::hostimpl::arena::spill_region_spills(ctx, bytes, zeroed)
+            crate::hostimpl::arena::spill_region_spills(cx, bytes, zeroed)
         } else if zeroed {
-            crate::hostimpl::arena::spill_region(ctx, bytes)
+            crate::hostimpl::arena::spill_region_bound(cx, bytes, true)
         } else {
-            crate::hostimpl::arena::spill_region_unzeroed(ctx, bytes)
+            crate::hostimpl::arena::spill_region_unzeroed(cx, bytes)
         };
         if !p.is_null() {
             return p;
         }
-        map_road(ctx, bytes)
+        map_road(cx, bytes)
     }
 
     /// D3021: `bytes` past the pool, the statement's temp file mapped shared (D491's `map_owners`); null with the error held
     /// (OutOfMemory when the session has no file road, the file's own error when it refuses).
-    /// # Safety — `ctx` is bound.
-    unsafe fn map_road(ctx: *mut Ctx, bytes: usize) -> *mut u8 {
-        let n = inner_of(ctx);
-        match crate::hostimpl::arena::map_owners(ctx, bytes) {
+    fn map_road(cx: BoundCtx, bytes: usize) -> *mut u8 {
+        let n = cx.inner();
+        match crate::hostimpl::arena::map_owners(cx, bytes) {
             Ok(m) if !m.is_null() => {
                 SPILL_MAPPED.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
                 return m;
@@ -1019,7 +1030,12 @@ pub mod v4 {
     /// # Safety — `ctx` is bound.
     #[allow(clippy::missing_safety_doc)]
     pub unsafe fn taken(ctx: *mut Ctx, p: *const u8) -> bool {
-        let n = inner_of(ctx);
+        taken_bound(BoundCtx::at_host(ctx), p)
+    }
+
+    /// `taken` on an already-bound host ctx view (internal callers).
+    pub(super) fn taken_bound(cx: BoundCtx, p: *const u8) -> bool {
+        let n = cx.inner();
         n.spills.iter().any(|c| c.as_ptr() == p)
             || n.owner_maps.iter().any(|m| std::ptr::eq(m.as_mut_ptr(), p))
     }
@@ -1029,7 +1045,7 @@ pub mod v4 {
     /// # Safety — `ctx` is bound.
     #[doc(hidden)]
     pub unsafe fn is_pool(ctx: *mut Ctx, p: *const u8) -> bool {
-        let n = inner_of(ctx);
+        let n = BoundCtx::at_host(ctx).inner();
         n.spills.iter().any(|c| c.as_ptr() == p && c.is_pool())
     }
 
@@ -1038,14 +1054,19 @@ pub mod v4 {
     /// # Safety — `ctx` is bound; `p` is a `take` of this owner no reader holds.
     #[allow(clippy::missing_safety_doc)]
     pub unsafe fn give(ctx: *mut Ctx, p: *mut u8) {
-        let n = inner_of(ctx);
+        give_bound(BoundCtx::at_host(ctx), p);
+    }
+
+    /// `give` on an already-bound host ctx view (internal callers).
+    pub(super) fn give_bound(cx: BoundCtx, p: *mut u8) {
+        let n = cx.inner();
         if let Some(i) = n.spills.iter_mut().position(|c| c.as_mut_ptr() == p) {
             let c = n.spills.swap_remove(i);
             n.unmapped(c.len() as u64);
             crate::mem::giveback::give(c);
         } else {
             // D3021: a mapped temp file `take` drew past the pool: unmapped, its blocks given back
-            crate::hostimpl::arena::unmap_owners(ctx, p);
+            crate::hostimpl::arena::unmap_owners(cx, p);
         }
     }
 
@@ -1053,7 +1074,7 @@ pub mod v4 {
     /// # Safety — `ctx` is bound.
     #[allow(clippy::missing_safety_doc)]
     pub unsafe fn fail(ctx: *mut Ctx, e: Error) -> i64 {
-        super::fail(inner_of(ctx), e);
+        super::fail(BoundCtx::at_host(ctx).inner(), e);
         FAILED
     }
 }

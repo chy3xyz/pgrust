@@ -1,4 +1,3 @@
-use gravity_abi::ctx::site_ptr;
 use gravity_abi::status::{
     WRITE_CONFLICT, WRITE_DONE, WRITE_NOT_MATCHED, WRITE_RECHECK, WRITE_SKIPPED, WRITE_SUBPLAN,
 };

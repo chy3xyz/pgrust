@@ -1814,3 +1814,131 @@ stemmer modules are regenerated.
   touches only `crates/backend/snowball/dict_snowball` (`unsafe_count`
   1244 -> 731, `unwrap_expect` 1 -> 0) and totals (`15298 -> 14785`,
   `14339 -> 14338`).
+
+## W106 gravity/driver phase-2 safe views and header helpers (2026-12-23)
+
+Phase-2 follow-up to W104 on branch `swarm/w106-driver-phase2`, scoped to
+`crates/gravity/driver/**` plus its ratchet baseline entries and docs. Before
+this work the crate was at `unsafe_count=415`, `unwrap_expect=2`, `panic=5`,
+`unimplemented_todo=0` (branch baseline totals: 15,705 / 14,378 / 1,132).
+After: `unsafe_count=119` (`-296`), `unwrap_expect=2` (`0`), `panic=5` (`0`);
+totals became 15,409 / 14,378 / 1,132. The baseline diff touches only
+`crates/gravity/driver` and totals.
+
+### Checked views, newtypes, and safe helpers
+
+- **`BoundCtx` host-context view (`hostimpl/raw.rs`):** a checked, non-null
+  host-bound `Ctx` view centralizes the host ABI's `ctx`/`program`/`env`/
+  `sites`/`out`/`cancel` invariants (documented against `build_image`,
+  `bind::program_block` and `bind::sites`). Safe accessors (`ctx`, `ctx_mut`,
+  `block`, `env_ptr`, `inner`, `out`, `cancel_ref`, `site`, `site_ref`) and
+  shared host-argument helpers (`read_words`, `write_words`,
+  `host_u32_slice`) replace repeated raw ctx/word dereferences. `inner_of`,
+  `env_of`, `guarded`, `unwound` and `unsupported_on_worker` are now safe
+  wrappers over this one boundary. `hostimpl/arena/raw.rs` internal pin/spill
+  roads and `mem/spill_host.rs` internal op/v4 helpers are safe functions on
+  `BoundCtx`; the public host entries and the cross-crate `v4`/arena API
+  signatures remain `unsafe` as before.
+- **Checked grow homes (`mem/grow.rs`, `slots/raw.rs`):** `Home::Slot`/
+  `Home::Worker` now hold `SlotHome`/`WorkerHome` `NonNull` newtypes with
+  owner/section lifetime invariants (constructors from `&mut` slots and the
+  claim's raw slot), and `Leader.region` is a `SlotHome`. Grow paths
+  (`reopen*`, `region_grow*`, `region_commit`, `grow_in_place`,
+  `commit_exact`, `uncapped_*`, `revoke_home`, `note_spillable`, etc.) and
+  worker partial growth (`share_buf`, `grow_partial*`, `adopt_partial`) are
+  safe functions/operations; `Inner`/`Leader` accessors use checked header
+  views rather than per-site raw derefs.
+- **Audited memory/header boundaries (`mem/region.rs`):** added
+  `slice_at`/`slice_at_mut`, `region_slice`/`region_slice_mut`,
+  `header_ref`/`header_mut` (with debug alignment assertions), `fill_bytes_at`,
+  `arm_region`, `table_kind_at`, `read_u32_at`, `read_i32_at4`,
+  `copy_region_bytes`, `copy_region_within`, `free_region_alloc` and
+  `pool_commit_to`. These validate null/zero/header-kind/alignment invariants
+  at one place and replace raw slice/cast/write sites across `region.rs`,
+  `spill.rs`, `spill_host.rs`, `node/raw.rs`, `section/raw.rs`, `batch.rs`,
+  `fence.rs`, `sink/raw.rs` and `slots`.
+- **Spill table safety (`mem/spill.rs`, `mem/spill_host.rs`):**
+  `SpillTable`'s `run_put`, `scatter_own`, `scatter_own_destaging`,
+  `hand_own`, `split_held`, `flush_round2` and `reset_round2` are safe
+  functions over validated table headers (the two round-2 methods keep one
+  documented interior-mutability block); `dense_rows`, `clear_region`,
+  `scatter_region`, `refill_region`, `scatter_t1`, `scatter_t1_destaging`,
+  `scatter_dense`, `sort_dense`, `write_sorted`, `scatter_stored` and
+  `epoch_fits` are safe helpers/operations. Shared row-store/key/record/entry/
+  stored-row/T1-drain/destage helpers centralize the remaining ABI reads.
+  `sort_dense` now sorts through checked byte slices (`swap_with_slice`)
+  rather than raw `swap_nonoverlapping`.
+- **Node / entry / section raw receivers:** `Node::call_claim_at_raw`,
+  `Node::call_pipeline_raw`, `Node::attach_raw`, `Inner::attach_raw` and
+  `Inner::settle_call` keep their documented raw-receiver/binding contracts but
+  are safe functions backed by `header_mut<Node>` / `BoundCtx` and the single
+  audited `call_program` code-call boundary. `call_push`, `attached_ref` and
+  `bind::sites` (now safe over `&mut Inner`) replace scattered raw derefs;
+  `section/raw.rs` owner header/save/restore, stmt lookup, site counters,
+  frame-word copy, worker ctx bind, `node/raw.rs` positions/identity/ctx/
+  partials/consumed helpers, and `entry/raw.rs` `publish_current`/published
+  call wrappers use checked helpers. `sink/raw.rs` trampolines and
+  `source/raw.rs` window/cursor accesses use typed slice/header helpers;
+  `dml/raw.rs` write/lock internals are safe on `BoundCtx`/slices;
+  `batch.rs` lay/refill/next/fold/gather/header/zero/lend helpers are safe.
+- **Preserved boundaries:** deliberate gate panics remain (3 in
+  `ahead_trace`, 1 in `grant_ledger`, 1 in `park/index`); the 2
+  `pull::with_open` generic closed-adapter expects remain; `SpillFn`/host
+  ABI entry types, `IovFn`, `TempMap` mmap/munmap FFI, `unsafe impl Send/Sync`
+  marker promises (`RegionBuf`, `GiveParts`, `ParkParts`, `Batched`,
+  `Open`, `WorkerSlot`, `WorkerCursor`, `Cursor`, `TempMap`) and cross-crate
+  unsafe signatures (`v4::*`, `arena::spill_region`, `object_*`,
+  `spill_epoch`, `pin_host`) are unchanged. Test call sites that wrapped now-
+  safe spill helpers in unnecessary `unsafe` blocks were updated without
+  changing assertions.
+
+### Tests added and validation (offline, locked, crate-local)
+
+- Added `mem::region::raw_helpers_tests::checked_slice_and_header_helpers_roundtrip_and_guard_null_or_empty`
+  (null/empty guards, fill/arm/table-kind/read helpers, forward/overlapping
+  copy, record i32 read, header mutable/read round-trip) and
+  `hostimpl::raw::host_arg_helpers_tests::host_word_helpers_read_write_and_guard_null`
+  (host word read/write and null/zero guards). Existing tests were preserved.
+- `cargo check --locked --offline -p gravity_driver --all-targets`: passed.
+- `cargo test --locked --offline -p gravity_driver --lib`: 140 passed, 1
+  failed, 1 ignored; the failure is the pre-existing macOS/platform test
+  `mem::region::reserved_tests::a_laid_region_grown_to_its_reservation_stays_a_reservation`
+  (`a plain take never gets the full laid region`), unchanged from W104. With
+  that pre-existing test skipped: 142 passed, 0 failed, 1 ignored, 1 filtered
+  out.
+- `cargo test --locked --offline -p gravity_driver --test gravity_driver_suite`:
+  353 passed, 2 failed, 0 ignored; the failures are the same pre-existing
+  unfiltered-parent `should_panic` artifacts recorded by W104
+  (`t_rerun::another_reader_of_a_never_run_set_is_a_bug_by_name_never_an_empty_table`,
+  `t_unadmitted_strict::a_program_that_opens_a_region_under_a_strict_reservation_fails_by_name`).
+  Targeted filtered run `-- t_pull:: t_rerun:: t_unadmitted_strict::`: 25
+  passed, 0 failed.
+- `cargo clippy --locked --offline -p gravity_driver --lib --no-deps -- -D warnings`:
+  passed. `cargo fmt -p gravity_driver -- --check`: clean.
+  `cargo metadata --locked --no-deps` and `git diff --check`: passed.
+- `python3 scripts/ci/security_ratchet.py --check` before (driver
+  415/2/5; totals 15,705/14,378/1,132), `--update`, `--check` after
+  (119/2/5; totals 15,409/14,378/1,132), `--self-test` (26 checks): passed.
+  Baseline diff touches only `crates/gravity/driver` and totals.
+- Miri/ASan were not run: the pinned Rust 1.96.0 toolchain has no miri
+  component installed in this environment and no ASan harness was configured.
+
+### Remaining and next steps
+
+Remaining `unsafe_count=119` is concentrated in `mem/region.rs` (23: FFI/mmap/
+madvise/mprotect/pagepool/dealloc and the audited slice/header/copy boundary
+helpers), `mem/spill_host.rs` (18: the `spill` host entry, `spill_op`, the 12
+cross-crate `v4::*` `unsafe fn` signatures, and `taken`/`is_pool`/`give`/`fail`),
+`mem/spill.rs` (12: `IovFn`, `TempMap` Send/mmap/munmap, `refill`'s reentrant
+self pointer, `Rec::at`/row-store/T1-drain/destage helpers, stored-row read),
+`node/raw.rs` (11: `StmtRef`/`Entry` lifetime-erasure/ArenaBox/`T1::at`/
+`SortRun::region_bytes`/attached fat-pointer boundaries), `hostimpl/arena/raw.rs`
+(7 public unsafe API/host entries), `section/raw.rs` (6: Send/Sync/allow
+wrappers, raw guard drops, `WorkerBinding` lifetime erase), and small FFI/
+marker/transmute boundaries in hostimpl/source (5), source (5), grant (4),
+order/batch/arena/sink-host/entry/slots/sink/root/grow/dml/pull/binding (1-3
+each). Next: migrate the cross-crate `v4::*` spill facade and `arena` public
+unsafe signatures to `BoundCtx`/typed newtypes in a coordinated caller change,
+replace the remaining FFI/`Send` marker wrappers with audited syscall
+modules, and add Miri/ASan coverage (or a CI lane with the miri component) for
+the region/header/spill helpers.

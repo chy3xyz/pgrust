@@ -3,6 +3,8 @@
 #![allow(unsafe_code)]
 
 use super::*;
+use crate::hostimpl::BoundCtx;
+use crate::mem::region::{slice_at, slice_at_mut};
 use gravity_abi::PtrWord;
 
 gravity_abi::host! {
@@ -10,7 +12,7 @@ gravity_abi::host! {
     /// # Safety — `ctx` is a bound ctx of a writing program.
     pub unsafe fn write(ctx: *mut Ctx, op: u32, site: u64) -> i64 {
         if op == gravity_abi::program::WRITE_SUB_ARGS {
-            return guarded((*(*ctx).program.ptr()).env.ptr(), || sub_in(ctx, site as usize), |status| status);
+            return guarded(BoundCtx::at_host(ctx).env_ptr(), || sub_in(ctx, site as usize), |status| status);
         }
         // C9: the row op is one labelled Step of the kernel's write call; the kernel's row loop polls between two calls
         let _step = cancelpoll::step(match op & 0xff {
@@ -19,13 +21,13 @@ gravity_abi::host! {
             gravity_abi::program::WRITE_DELETE => "dml delete",
             _ => "dml write",
         });
-        guarded((*(*ctx).program.ptr()).env.ptr(), || write_in(ctx, op, site), |status| status)
+        guarded(BoundCtx::at_host(ctx).env_ptr(), || write_in(ctx, op, site), |status| status)
     }
 }
 
 /// D1112: the parked check's SubPlan call, its words' address (nonnegative) for the IR.
-/// # Safety — As `write`.
-unsafe fn sub_in(ctx: *mut Ctx, site: usize) -> i64 {
+/// Safe on a bound host ctx view; caller is the `write` host entry.
+fn sub_in(ctx: *mut Ctx, site: usize) -> i64 {
     let n = inner_of(ctx);
     let Some(w) = writer_at!(n, site) else {
         return fail(n, Error::host("write host on a read-only program"));
@@ -36,26 +38,27 @@ unsafe fn sub_in(ctx: *mut Ctx, site: usize) -> i64 {
     }
 }
 
-/// # Safety — As `write`.
+/// Safe on a bound host ctx view; caller is the `write` host entry.
 #[inline(always)]
-unsafe fn write_in(ctx: *mut Ctx, op: u32, site: u64) -> i64 {
-    let n = inner_of(ctx);
+fn write_in(ctx: *mut Ctx, op: u32, site: u64) -> i64 {
+    let cx = BoundCtx::at_host(ctx);
+    let n = cx.inner();
     let i = site as usize;
     if i >= n.descs.len() {
         return fail(n, Error::BadReturn(site as i64));
     }
     let d = &n.descs[i];
-    let s = site_ptr(ctx, i);
+    let s = cx.site(i);
     if op == gravity_abi::program::WRITE_EPQ_ROW {
         // D655 Row C: the newest version the last `Recheck` locked, into the site's cells and position
         let Some(w) = writer_at!(n, i) else {
             return fail(n, Error::host("write host on a read-only program"));
         };
-        let values = core::slice::from_raw_parts_mut((*s).values.ptr() as *mut _, d.natts());
-        let isnull = core::slice::from_raw_parts_mut((*s).isnull.ptr() as *mut _, d.natts());
+        let values = slice_at_mut(s.values.ptr(), d.natts());
+        let isnull = slice_at_mut(s.isnull.ptr(), d.natts());
         return match w.epq_row(values, isnull) {
             Ok(p) => {
-                (*s).pos = p;
+                s.pos = p;
                 WRITE_DONE
             }
             Err(e) => fail(n, e),
@@ -75,15 +78,15 @@ unsafe fn write_in(ctx: *mut Ctx, op: u32, site: u64) -> i64 {
     let Some(op) = WriteOp::from_u32(op & !gravity_abi::program::WRITE_RESUME) else {
         return fail(n, Error::BadReturn(op as i64));
     };
-    let pos = (*s).pos;
+    let pos = s.pos;
     // D1687: only the program's own write counts its rows for the tag and stops for the runner's recheck
     let main = !n.writers.iter().any(|(s, _)| owns(*s, i));
     let Some(w) = writer_at!(n, i) else {
         return fail(n, Error::host("write host on a read-only program"));
     };
     let o = {
-        let values = core::slice::from_raw_parts((*s).values.ptr(), d.natts());
-        let isnull = core::slice::from_raw_parts((*s).isnull.ptr(), d.natts());
+        let values = slice_at(s.values.ptr(), d.natts());
+        let isnull = slice_at(s.isnull.ptr(), d.natts());
         match if resume {
             w.resume(op, pos, values, isnull)
         } else {
@@ -97,8 +100,8 @@ unsafe fn write_in(ctx: *mut Ctx, op: u32, site: u64) -> i64 {
         // the written row back into the site's cells when it is not the kernel's (a BEFORE ROW trigger's, the stored
         // generated values): RETURNING reads them; after a Conflict they are ON CONFLICT DO UPDATE's EXCLUDED, the row
         // ExecInsert formed before its arbiter check
-        let wv = core::slice::from_raw_parts_mut((*s).values.ptr() as *mut _, d.natts());
-        let wn = core::slice::from_raw_parts_mut((*s).isnull.ptr() as *mut _, d.natts());
+        let wv = slice_at_mut(s.values.ptr(), d.natts());
+        let wn = slice_at_mut(s.isnull.ptr(), d.natts());
         w.written(wv, wn);
     }
     let rpos = w.recheck_pos();
@@ -109,21 +112,21 @@ unsafe fn write_in(ctx: *mut Ctx, op: u32, site: u64) -> i64 {
             return fail(n, Error::BadReturn(j as i64));
         }
         let dj = &n.descs[j];
-        let c = site_ptr(ctx, j);
-        let cv = core::slice::from_raw_parts_mut((*c).values.ptr() as *mut _, dj.natts());
-        let cn = core::slice::from_raw_parts_mut((*c).isnull.ptr() as *mut _, dj.natts());
+        let c = cx.site(j);
+        let cv = slice_at_mut(c.values.ptr(), dj.natts());
+        let cn = slice_at_mut(c.isnull.ptr(), dj.natts());
         match w.existing(cv, cn) {
-            Ok(p) => (*c).pos = p,
+            Ok(p) => c.pos = p,
             Err(e) => return fail(n, e),
         }
     }
     if o == Outcome::Done && op == WriteOp::Update && i + 1 < n.descs.len() {
         // a plan that fetches the replaced version (WritePlan.old: RETURNING OLD, the host's flag) fills its
         // site, the write site's successor, which the lowerer declared; any other writer answers false and writes nothing
-        let (j, c) = (i + 1, site_ptr(ctx, i + 1));
+        let (j, c) = (i + 1, cx.site(i + 1));
         let nj = n.descs[j].natts();
-        let cv = core::slice::from_raw_parts_mut((*c).values.ptr() as *mut _, nj);
-        let cn = core::slice::from_raw_parts_mut((*c).isnull.ptr() as *mut _, nj);
+        let cv = slice_at_mut(c.values.ptr(), nj);
+        let cn = slice_at_mut(c.isnull.ptr(), nj);
         if let Err(e) = w.old(cv, cn) {
             return fail(n, e);
         }
@@ -132,10 +135,10 @@ unsafe fn write_in(ctx: *mut Ctx, op: u32, site: u64) -> i64 {
     if o == Outcome::Done && so > 0 && i + so < n.descs.len() {
         // D774: the written row's system columns (WritePlan.sys: RETURNING ctid / xmin / ..) into their site, which the
         // lowerer declared after the write site's others (write/rowop_step.rs)
-        let (j, c) = (i + so, site_ptr(ctx, i + so));
+        let (j, c) = (i + so, cx.site(i + so));
         let nj = n.descs[j].natts();
-        let cv = core::slice::from_raw_parts_mut((*c).values.ptr() as *mut _, nj);
-        let cn = core::slice::from_raw_parts_mut((*c).isnull.ptr() as *mut _, nj);
+        let cv = slice_at_mut(c.values.ptr(), nj);
+        let cn = slice_at_mut(c.isnull.ptr(), nj);
         if let Err(e) = w.sys(cv, cn) {
             return fail(n, e);
         }
@@ -157,14 +160,15 @@ gravity_abi::host! {
     /// the mark's lock, `LockSite::arg`).
     /// # Safety — `ctx` is a bound ctx of a locking program.
     pub unsafe fn lock(ctx: *mut Ctx, site: u64) -> i64 {
-        guarded((*(*ctx).program.ptr()).env.ptr(), || lock_in(ctx, site), |status| status)
+        guarded(BoundCtx::at_host(ctx).env_ptr(), || lock_in(ctx, site), |status| status)
     }
 }
 
-/// # Safety — As `lock`.
+/// Safe on a bound host ctx view; caller is the `lock` host entry.
 #[inline(always)]
-unsafe fn lock_in(ctx: *mut Ctx, arg: u64) -> i64 {
-    let n = inner_of(ctx);
+fn lock_in(ctx: *mut Ctx, arg: u64) -> i64 {
+    let cx = BoundCtx::at_host(ctx);
+    let n = cx.inner();
     // LockRows REFFETCH (`LockSite::FETCH`): the REFERENCE-marked row at the site's `pos`, fetched by the lock host
     // (EvalPlanQualFetchRowMark) into the site's cells, its position stored; nothing is locked
     let fetch = arg & gravity_program::program::LockSite::FETCH != 0;
@@ -178,8 +182,8 @@ unsafe fn lock_in(ctx: *mut Ctx, arg: u64) -> i64 {
     {
         return fail(n, Error::BadReturn(arg as i64));
     }
-    let s = site_ptr(ctx, i);
-    let pos = (*s).pos;
+    let s = cx.site(i);
+    let pos = s.pos;
     // only a write-kind lock site (write.lock's SiteDesc::write) takes the traversed version's cells; a lock over a
     // scan site keeps the scan's cells
     let natts = if matches!(n.descs[i].kind, gravity_program::SiteKind::Write { .. }) {
@@ -196,11 +200,11 @@ unsafe fn lock_in(ctx: *mut Ctx, arg: u64) -> i64 {
         return fail(n, Error::host("lock host on a program without that lock"));
     };
     if fetch {
-        let cv = core::slice::from_raw_parts_mut((*s).values.ptr() as *mut _, natts);
-        let cn = core::slice::from_raw_parts_mut((*s).isnull.ptr() as *mut _, natts);
+        let cv = slice_at_mut(s.values.ptr(), natts);
+        let cn = slice_at_mut(s.isnull.ptr(), natts);
         return match l.fetch(pos, cv, cn) {
             Ok(p) => {
-                (*s).pos = p;
+                s.pos = p;
                 WRITE_DONE
             }
             Err(e) => fail(n, e),
@@ -214,16 +218,16 @@ unsafe fn lock_in(ctx: *mut Ctx, arg: u64) -> i64 {
                 // a lock site with cells takes the traversed newest version (the EPQ test tuple), as write_in's
                 // Conflict fills the conflict site; the host never locks again for it (D604)
                 if natts > 0 {
-                    let cv = core::slice::from_raw_parts_mut((*s).values.ptr() as *mut _, natts);
-                    let cn = core::slice::from_raw_parts_mut((*s).isnull.ptr() as *mut _, natts);
+                    let cv = slice_at_mut(s.values.ptr(), natts);
+                    let cn = slice_at_mut(s.isnull.ptr(), natts);
                     match l.existing(cv, cn) {
-                        Ok(p) => (*s).pos = p,
+                        Ok(p) => s.pos = p,
                         Err(e) => return fail(n, e),
                     }
                 } else if mark > 0 {
                     // multilock: the site's position is the mark's EPQ test tuple (the newest version), which the stopped
                     // node's settle records for the runner's recheck (the one-lock form's is `recheck_pos`)
-                    (*s).pos = rpos;
+                    s.pos = rpos;
                 }
             }
             value(o)

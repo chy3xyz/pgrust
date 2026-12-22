@@ -8,6 +8,7 @@
 //! the run in its stream (`spill::Stream`), their copies at most about 1/256 of the run's bytes.
 #![allow(unsafe_code)]
 
+use crate::mem::region::slice_at;
 use crate::mem::runcodec::{self, RowShape, BLOCK};
 use crate::mem::spill::{RunReader, SpillFile};
 use crate::{Error, Result};
@@ -307,15 +308,11 @@ impl Records {
     }
 
     fn bytes(&self) -> &[u8] {
-        // SAFETY: the buffer's initialized words viewed as their bytes while `self` is borrowed.
-        unsafe { core::slice::from_raw_parts(self.buf.as_ptr() as *const u8, self.buf.len() * 8) }
+        slice_at(self.buf.as_ptr() as *const u8, self.buf.len() * 8)
     }
 
     fn bytes_mut(&mut self) -> &mut [u8] {
-        // SAFETY: as `bytes`, borrowed mutably.
-        unsafe {
-            core::slice::from_raw_parts_mut(self.buf.as_mut_ptr() as *mut u8, self.buf.len() * 8)
-        }
+        crate::mem::region::slice_at_mut(self.buf.as_mut_ptr() as *mut u8, self.buf.len() * 8)
     }
 
     /// A reader over this run's next `rows` records (fewer at its end), their bytes whole and in order (`SliceReader`).

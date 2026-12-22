@@ -88,14 +88,12 @@ fn a_stream_counts_its_runs_rows_across_owners_and_an_adoption_moves_them() {
     let mut t = gravity_driver::SpillTable::with_slots(2);
     t.begin_life(0);
     t.begin_life(1);
-    unsafe {
-        for (owner, n) in [(1usize, 5u32), (2, 7), (1, 3), (8, 0)] {
-            let mut r = run_of(n);
-            t.run_put(0, owner, r.as_mut_ptr() as *mut u8).unwrap();
-        }
-        let mut held = run_of(11);
-        t.run_put(0, 0, held.as_mut_ptr() as *mut u8).unwrap();
+    for (owner, n) in [(1usize, 5u32), (2, 7), (1, 3), (8, 0)] {
+        let mut r = run_of(n);
+        t.run_put(0, owner, r.as_mut_ptr() as *mut u8).unwrap();
     }
+    let mut held = run_of(11);
+    t.run_put(0, 0, held.as_mut_ptr() as *mut u8).unwrap();
     assert_eq!(
         (t.stream(0).total_runs(), t.stream(0).total_rows()),
         (5, 26)
@@ -120,11 +118,9 @@ fn a_reused_slots_second_sort_counts_only_its_own_runs() {
     install_spill_factory(&MEM_SPILL);
     let mut t = gravity_driver::SpillTable::with_slots(1);
     t.begin_life(0);
-    unsafe {
-        for (owner, n) in [(1usize, 4097u32), (2, 5000)] {
-            let mut r = run_of(n);
-            t.run_put(0, owner, r.as_mut_ptr() as *mut u8).unwrap();
-        }
+    for (owner, n) in [(1usize, 4097u32), (2, 5000)] {
+        let mut r = run_of(n);
+        t.run_put(0, owner, r.as_mut_ptr() as *mut u8).unwrap();
     }
     assert_eq!(
         (t.stream(0).total_runs(), t.stream(0).total_rows()),
@@ -137,10 +133,8 @@ fn a_reused_slots_second_sort_counts_only_its_own_runs() {
         (0, 0),
         "the second child: in memory, nothing put"
     );
-    unsafe {
-        let mut r = run_of(6000);
-        t.run_put(0, 3, r.as_mut_ptr() as *mut u8).unwrap();
-    }
+    let mut r = run_of(6000);
+    t.run_put(0, 3, r.as_mut_ptr() as *mut u8).unwrap();
     assert_eq!(
         (t.stream(0).total_runs(), t.stream(0).total_rows()),
         (1, 6000),
@@ -161,21 +155,17 @@ fn d2572d_put_raw_bytes_count_every_owners_runs_put_at_once() {
     let lens = |owner: usize| (0..20u32).map(move |i| owner as u32 * 10 + i);
     let mut serial = gravity_driver::SpillTable::with_slots(1);
     serial.begin_life(0);
-    unsafe {
-        for owner in 1..=8usize {
-            for n in lens(owner) {
-                let mut r = run_of(n);
-                serial.run_put(0, owner, r.as_mut_ptr() as *mut u8).unwrap();
-            }
+    for owner in 1..=8usize {
+        for n in lens(owner) {
+            let mut r = run_of(n);
+            serial.run_put(0, owner, r.as_mut_ptr() as *mut u8).unwrap();
         }
     }
     let mut t = gravity_driver::SpillTable::with_slots(2);
     t.begin_life(0);
     t.begin_life(1);
-    unsafe {
-        let mut r = run_of(0);
-        t.run_put(0, 8, r.as_mut_ptr() as *mut u8).unwrap(); // every owner's entries provisioned before the section
-    }
+    let mut r = run_of(0);
+    t.run_put(0, 8, r.as_mut_ptr() as *mut u8).unwrap(); // every owner's entries provisioned before the section
     assert_eq!(t.put_raw_bytes(), 0, "an empty run adds no bytes");
     let tp = &mut t as *mut gravity_driver::SpillTable as usize;
     std::thread::scope(|s| {

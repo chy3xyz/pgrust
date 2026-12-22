@@ -6,6 +6,8 @@ use core::marker::PhantomData;
 
 use gravity_abi::program::PushFn;
 
+use crate::mem::region::{header_mut, header_ref};
+
 use super::*;
 
 /// Monomorphised call targets for a sink erased behind `SinkRef::ptr`.
@@ -36,27 +38,27 @@ impl<S: Sink> Calls<S> {
 
     fn buffered(p: *mut u8) -> u64 {
         // SAFETY: `p` is the live `S` this table was built for (`SinkRef::of` invariant).
-        unsafe { &*(p as *const S) }.buffered()
+        header_ref::<S>(p).buffered()
     }
 
     fn ordered(p: *mut u8) -> bool {
         // SAFETY: as `buffered`.
-        unsafe { &*(p as *const S) }.ordered()
+        header_ref::<S>(p).ordered()
     }
 
     fn drain(p: *mut u8, los: &[u64]) -> Result<Flow> {
         // SAFETY: as `buffered`, and this table is only called through `&mut SinkRef`.
-        unsafe { &mut *(p as *mut S) }.drain_ready(los)
+        header_mut::<S>(p).drain_ready(los)
     }
 
     fn batch(p: *mut u8, b: BorrowedBatch<'_>) -> Result<Flow> {
         // SAFETY: as `drain`.
-        unsafe { &mut *(p as *mut S) }.push(b)
+        header_mut::<S>(p).push(b)
     }
 
     fn leg(p: *mut u8, k: u16) -> Option<LegRef<'static>> {
         // SAFETY: as `buffered`; the returned `LegRef` is tied to the same `S` by `SinkRef::leg`.
-        unsafe { &*(p as *const S) }.leg(k).map(|l| LegRef {
+        header_ref::<S>(p).leg(k).map(|l| LegRef {
             ptr: l.ptr,
             push: l.push,
             claims: l.claims,
@@ -155,12 +157,12 @@ impl<L: SinkLeg> ClaimCalls<L> {
 
     fn begin(p: *const u8, c: gravity_abi::MorselRange) {
         // SAFETY: `p` is the live `L` this table was built for (`LegRef::of` invariant).
-        unsafe { &*(p as *const L) }.claim_begin(c)
+        header_ref::<L>(p).claim_begin(c)
     }
 
     fn end(p: *const u8, ok: bool) {
         // SAFETY: as `begin`.
-        unsafe { &*(p as *const L) }.claim_end(ok)
+        header_ref::<L>(p).claim_end(ok)
     }
 }
 

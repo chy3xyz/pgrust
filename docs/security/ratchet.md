@@ -589,14 +589,14 @@ missing) all passed. Baseline diff touches only `crates/gravity/fn`
 ## Current baseline snapshot (2026-12-22)
 
 Generated with `python3 scripts/ci/security_ratchet.py --update` on the
-merged baseline after W107/W110 (adds W107 execexpr fallible agg contract
-and safe boundary reductions, W110 `types/nodes` sealed traits/checked
-bitmap-list views). Scanned: **4,444 files in 943 crate directories**.
+merged baseline after W106/W112/W113 (adds W106 driver phase-2 safe
+BoundCtx/newtypes, W112 `pg_checksums` CLI crate, W113 snowball safe
+utilities/stemmer cleanup). Scanned: **4,445 files in 944 crate directories**.
 
 | Metric | Count |
 |---|---:|
-| `unsafe_count` | 15,298 |
-| `unwrap_expect` | 14,339 |
+| `unsafe_count` | 14,489 |
+| `unwrap_expect` | 14,338 |
 | `panic` | 1,130 |
 | `unimplemented_todo` | 0 |
 
@@ -606,9 +606,8 @@ Top offenders by crate (current snapshot):
 
 | Crate | Count |
 | --- | ---: |
-| `crates/backend/snowball/dict_snowball` | 1244 |
 | `crates/gravity/kernels` | 760 |
-| `crates/gravity/driver` | 415 |
+| `crates/backend/snowball/dict_snowball` | 731 |
 | `crates/gravity/abi` | 344 |
 | `crates/_support/mcx` | 333 |
 | `crates/gravity/lowerv4` | 309 |
@@ -616,6 +615,7 @@ Top offenders by crate (current snapshot):
 | `crates/gravity/hosts` | 296 |
 | `crates/gravity/exec` | 291 |
 | `crates/backend/optimizer/plan/planner` | 260 |
+| `crates/backend/access/gin/gin` | 250 |
 
 ### `unwrap_expect`
 
@@ -1026,3 +1026,48 @@ dict_snowball` passed 15/15; `cargo check --locked --offline -p dict_snowball
 passed. Baseline diff touches only `crates/backend/snowball/dict_snowball`
 (`unsafe_count` 1244 -> 731, `unwrap_expect` 1 -> 0) and totals
 (`15298 -> 14785`, `14339 -> 14338`).
+
+## W106 gravity/driver phase-2 safe views and header helpers (2026-12-23)
+
+Phase-2 follow-up to W104 on branch `swarm/w106-driver-phase2` inside
+`crates/gravity/driver/**` only (doc and baseline changes scoped to this
+section). Full helper/category audit, safety arguments, test notes, remaining
+categories and validation are in
+[`docs/production/unsafe-audit-pilot.md`](../production/unsafe-audit-pilot.md#w106-gravitydriver-phase-2-safe-views-and-header-helpers-2026-12-23).
+
+| Crate | Metric | Before | After | Delta |
+| --- | --- | ---: | ---: | ---: |
+| `crates/gravity/driver` | `unsafe_count` | 415 | 119 | -296 |
+| `crates/gravity/driver` | `unwrap_expect` | 2 | 2 | 0 |
+| `crates/gravity/driver` | `panic` | 5 | 5 | 0 |
+| **Totals** | `unsafe_count` | 15705 | 15409 | -296 |
+| **Totals** | `unwrap_expect` | 14378 | 14378 | 0 |
+| **Totals** | `panic` | 1132 | 1132 | 0 |
+| **Totals** | `unimplemented_todo` | 0 | 0 | 0 |
+
+The change adds the audited `BoundCtx` host-context view (checked non-null
+bound ctx with safe ctx/program/env/site/out/cancel and host-word accessors),
+checked `SlotHome`/`WorkerHome` `NonNull` newtypes for `mem/grow.rs` `Home` and
+`Leader`, safe shared memory/header helpers (`slice_at`, `region_slice`,
+`header_ref`/`header_mut` with debug alignment checks, fill/arm/table-kind/
+header reads, copy/free/pool-commit helpers), and safe spill table/scatter/
+refill/helper operations. Host ABI entries and cross-crate `v4`/arena unsafe
+signatures were preserved; deliberate panic gates and the 2 `pull::with_open`
+expects remain. Tests added:
+`mem::region::raw_helpers_tests::checked_slice_and_header_helpers_roundtrip_and_guard_null_or_empty`
+and `hostimpl::raw::host_arg_helpers_tests::host_word_helpers_read_write_and_guard_null`.
+
+Validation (offline, locked, crate-local): `cargo check --locked --offline
+-p gravity_driver --all-targets` passed; `cargo test --locked --offline
+-p gravity_driver --lib` 140 passed / 1 pre-existing macOS failure / 1 ignored
+(with that pre-existing test skipped: 142 passed, 0 failed, 1 ignored);
+`cargo test --locked --offline -p gravity_driver --test gravity_driver_suite`
+353 passed / 2 pre-existing unfiltered-parent `should_panic` artifacts (same
+as W104; targeted `t_pull:: t_rerun:: t_unadmitted_strict::` 25 passed);
+`cargo clippy --locked --offline -p gravity_driver --lib --no-deps --
+-D warnings` clean; `cargo fmt -p gravity_driver -- --check`,
+`cargo metadata --locked --no-deps`, `git diff --check`, and
+`security_ratchet.py --check` / `--update` / `--check` / `--self-test` (26
+checks) passed. Baseline diff touches only `crates/gravity/driver`
+(`unsafe_count` 415 -> 119) and totals (`15705 -> 15409`). Miri/ASan were not
+run (no miri component available for the pinned toolchain; no ASan harness).

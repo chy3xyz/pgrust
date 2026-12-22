@@ -2,9 +2,7 @@ use std::mem::size_of;
 use std::ptr::NonNull;
 use std::sync::Arc;
 
-use gravity_abi::ctx::{
-    hdr, site_ptr, Out, Partials, FLAG_PENDING_SHIFT, LANE_SIZE, PARTIALS_SIZE,
-};
+use gravity_abi::ctx::{hdr, Out, Partials, FLAG_PENDING_SHIFT, LANE_SIZE, PARTIALS_SIZE};
 use gravity_abi::program::ProgramBlock;
 use gravity_abi::site::site;
 use gravity_abi::{Ctx, Datum, Identity, Lane, MorselRange, ScanPos, IDENTITY_SIZE};
@@ -25,7 +23,7 @@ pub use ends::{StmtEnds, STMT_ENDS};
 mod ownspill;
 mod pull;
 mod raw;
-pub(crate) use raw::StmtRef;
+pub(crate) use raw::{call_program_for_host, inner_ref_at, StmtRef};
 mod slotlife;
 pub use self::image::*;
 pub use self::locks::*;
@@ -1256,7 +1254,7 @@ impl Node {
         };
         partials.own = match self.program.pipelines[q].breaker() {
             Some(b) => {
-                self.inner.home = crate::mem::grow::Home::Slot(&mut self.slots[b.slot as usize]);
+                self.inner.home = crate::mem::grow::Home::slot(&mut self.slots[b.slot as usize]);
                 gravity_abi::word(self.slot_ptr(b.slot))
             }
             None => {
@@ -1329,16 +1327,6 @@ impl Node {
 
     pub fn accounting(&self) -> crate::mem::grant::Accounting {
         self.counters.snapshot()
-    }
-
-    /// Open `slot` for its producing pipeline: its region mapped at the first open (a
-    /// share-budgeted one grown to `share`, once per larger share, and armed with it); every
-    /// region zeroed over its header prefix.
-    pub(crate) fn stmt_ptr(&self) -> *const crate::mem::grant::Reservation {
-        self.inner
-            .stmt
-            .get()
-            .map_or(core::ptr::null(), |r| r as *const _)
     }
 
     pub(crate) fn stmt_ref(&self) -> StmtRef {
@@ -1859,7 +1847,7 @@ impl Node {
                     images,
                     1,
                 )?;
-                self.inner.home = crate::mem::grow::Home::Slot(&mut self.slots[b.slot as usize]);
+                self.inner.home = crate::mem::grow::Home::slot(&mut self.slots[b.slot as usize]);
                 gravity_abi::word(self.slot_ptr(b.slot))
             }
             None => {

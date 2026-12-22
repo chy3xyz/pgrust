@@ -87,14 +87,14 @@ fn a_resident_hand_off_carries_every_record_in_memory_out_of_the_census() {
     let ((pa, bytes), (pb, _)) = (filled(&mut a, &layout, 5000), filled(&mut b, &layout, 5000));
     let before = HANDED[HAND_MEMORY].load(Ordering::Relaxed);
     // SAFETY: `pa` / `pb` are live tables of `bytes` record bytes (`filled`)
-    let moved = unsafe { spill.hand_own(0, pa, bytes, true) }.unwrap();
+    let moved = spill.hand_own(0, pa, bytes, true).unwrap();
     assert_eq!(moved, 5000);
     assert!(
         HANDED[HAND_MEMORY].load(Ordering::Relaxed) >= before + 5000,
         "the census of handed records"
     );
     // the word form's scatter of the same records into a disk file of slot 1
-    unsafe { spill.scatter_own(1, 0, pb, 0) }.unwrap();
+    spill.scatter_own(1, 0, pb, 0).unwrap();
     let (mem, disk) = (spill.stream(0), spill.stream(1));
     assert!(
         mem.handed() && !mem.spilled(),
@@ -127,7 +127,7 @@ fn a_resident_hand_off_carries_every_record_in_memory_out_of_the_census() {
     }
     // a second arm's table joins the same memory file, at the same partition count
     let (pc, bytes_c) = filled(&mut c, &layout, 300);
-    unsafe { spill.hand_own(0, pc, bytes_c, true) }.unwrap();
+    spill.hand_own(0, pc, bytes_c, true).unwrap();
     let mf = spill.stream(0).files[HAND_MEMORY].as_deref().unwrap();
     assert_eq!(mf.spilled_bytes(), (bytes + bytes_c) as u64);
     assert_eq!(
@@ -158,8 +158,8 @@ fn a_refused_hand_off_goes_to_a_disk_file() {
         (filled(&mut a, &layout, 2000), filled(&mut b, &layout, 700));
     let before = HANDED[HAND_DISK].load(Ordering::Relaxed);
     // the first table in memory, the next one refused (the grant's room): both read by the owner phase, one partition count
-    unsafe { spill.hand_own(0, pa, bytes_a, true) }.unwrap();
-    unsafe { spill.hand_own(0, pb, bytes_b, false) }.unwrap();
+    spill.hand_own(0, pa, bytes_a, true).unwrap();
+    spill.hand_own(0, pb, bytes_b, false).unwrap();
     assert!(HANDED[HAND_DISK].load(Ordering::Relaxed) >= before + 700);
     let s = spill.stream(0);
     assert!(s.handed() && s.spilled(), "a refused hand-off spills");
@@ -204,7 +204,7 @@ fn wave2_a_memory_hand_off_is_charged_to_the_slot_owner_and_its_reader_shares_th
             let mut a = vec![0u64; REGION / 8];
             let (pa, bytes) = filled(&mut a, &layout, 5000);
             // SAFETY: `pa` is a live table of `bytes` record bytes (`filled`)
-            unsafe { spill.hand_own(0, pa, bytes, true) }.unwrap();
+            spill.hand_own(0, pa, bytes, true).unwrap();
             let charged = held();
             let mf = spill.stream(0).files[HAND_MEMORY]
                 .as_deref()
