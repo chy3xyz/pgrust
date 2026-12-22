@@ -24,7 +24,7 @@ verify. It is not a verification pass.
   official `postgres:18` Docker image; see §(d). It does not build or run
   pgrust, and live pgrust drills remain unwired.
 - W23 update: a separate macOS nightly static-gate workflow
-  `.github/workflows/macos.yml` runs on GitHub-hosted `macos-14` (Apple
+  `.github/workflows/macos.yml` runs on GitHub-hosted `macos-15` (Apple
   Silicon / arm64, nightly + `workflow_dispatch`, 25 min). It runs the fast
   Python/doc static lanes and `/bin/bash -n`/`py_compile` checks under the
   stock macOS bash 3.2 toolchain; see §(d).
@@ -404,7 +404,7 @@ W19; see the W29 `live-smoke` job below for the partial Linux smoke.
 ### W23 macOS (Apple Silicon/arm64) nightly static gates job
 
 `.github/workflows/macos.yml` (nightly at 03:47 UTC + `workflow_dispatch`;
-single `static-gates` job on `macos-14`, GitHub-hosted Apple Silicon/arm64,
+single `static-gates` job on `macos-15`, GitHub-hosted Apple Silicon/arm64,
 `timeout-minutes: 25`, `permissions: contents: read`) runs the fast static
 gates under the stock macOS `/bin/bash` 3.2 toolchain:
 

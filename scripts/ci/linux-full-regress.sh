@@ -253,19 +253,25 @@ while [ "$#" -gt 0 ]; do
             ;;
         --isolation-timeout)
             need_value "$1" "$#"
-            is_uint "$2" && [ "$2" -gt 0 ] || usage_error "--isolation-timeout must be a positive integer"
+            if ! is_uint "$2" || [ "$2" -le 0 ]; then
+                usage_error "--isolation-timeout must be a positive integer"
+            fi
             ISOLATION_TIMEOUT="$2"
             shift 2
             ;;
         --timeout)
             need_value "$1" "$#"
-            is_uint "$2" && [ "$2" -gt 0 ] || usage_error "--timeout must be a positive integer"
+            if ! is_uint "$2" || [ "$2" -le 0 ]; then
+                usage_error "--timeout must be a positive integer"
+            fi
             PHASE_TIMEOUT="$2"
             shift 2
             ;;
         --jobs)
             need_value "$1" "$#"
-            is_uint "$2" && [ "$2" -gt 0 ] || usage_error "--jobs must be a positive integer"
+            if ! is_uint "$2" || [ "$2" -le 0 ]; then
+                usage_error "--jobs must be a positive integer"
+            fi
             BUILD_JOBS="$2"
             shift 2
             ;;
@@ -438,6 +444,9 @@ fi
 # ---------------------------------------------------------------------------
 # Cleanup: remove only containers this script created
 # ---------------------------------------------------------------------------
+# Invoked through `trap cleanup EXIT`; ShellCheck < 0.10 flags the whole trap
+# body as unreachable (SC2317) even though the trap invokes it.
+# shellcheck disable=SC2317
 cleanup() {
     local rc=$?
     trap - EXIT INT TERM
