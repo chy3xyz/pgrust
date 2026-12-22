@@ -29,6 +29,12 @@
 #                                     Explicit disposable-only acknowledgement
 #                                     to exercise pgrust pg_promote and verify
 #                                     data/write acceptance after promotion.
+#        --tls-scram                   Disposable-only TLS + SCRAM option:
+#                                     generate a self-signed certificate in the
+#                                     run dir, require hostssl + scram-sha-256
+#                                     with a mode-0600 passfile, and use
+#                                     sslmode=verify-full for psql/basebackup/
+#                                     primary_conninfo. Non-SSL TCP is rejected.
 #
 # Safety:
 #   - Disposable primary/replica use private Unix sockets, listen on
@@ -67,6 +73,21 @@ REPORT_FILE=${REPL_REPORT_FILE:-}
 NO_PROMOTE=0
 EXPERIMENTAL_PGRUST_PROMOTE=0
 ALLOW_PRIMARY_WRITES=0
+TLS_SCRAM=0
+TLS_ROLE=pgrust_drill_repl
+TLS_CERT=""
+TLS_KEY=""
+TLS_PASSFILE=""
+TLS_MODE=disabled
+TLS_AUTH=trust
+TLS_SSLMODE=""
+TLS_CLIENT_VERSION=""
+TLS_REPLICA_CLIENT_VERSION=""
+TLS_WALSENDER_SSL=0
+TLS_WALSENDER_TLS_VERSION=""
+TLS_NONSSL_REJECTED=0
+TLS_POST_PROMOTE_VERSION=""
+OPENSSL_BIN=""
 
 PRIMARY_HOST=${REPL_PRIMARY_HOST:-}
 PRIMARY_PORT=${REPL_PRIMARY_PORT:-}
@@ -230,6 +251,15 @@ Options:
                           "experimental": true in the report; drill-only, not
                           production evidence. Without it, a pgrust run exits
                           3 after streaming verification with a gated report.
+  --tls-scram             Disposable-primary-only TLS + SCRAM drill: generate
+                          a self-signed certificate (SAN IP:127.0.0.1) in the
+                          disposable run dir (requires openssl), configure
+                          hostssl + scram-sha-256 with hostnossl TCP rejected,
+                          and use a mode-0600 passfile plus sslmode=verify-full
+                          for psql, pg_basebackup and primary_conninfo. The
+                          generated password is never printed, passed in argv,
+                          or written to the report/logs; the cert, key and
+                          passfile are removed with the run dir unless --keep.
 
 Tools:
   --pg-bin DIR            Official PostgreSQL 18 binaries (or PG_BIN):
@@ -446,6 +476,10 @@ while [ $# -gt 0 ]; do
             EXPERIMENTAL_PGRUST_PROMOTE=1
             shift
             ;;
+        --tls-scram)
+            TLS_SCRAM=1
+            shift
+            ;;
         --pg-bin)
             need_value "$1" "$#"
             PG_BIN=$2
@@ -554,6 +588,15 @@ case "$PRIMARY_MODE" in
     disposable|existing) ;;
     *) usage_error "--primary-mode must be auto, disposable or existing (got '$PRIMARY_MODE_INPUT')" ;;
 esac
+
+if [ "$TLS_SCRAM" -eq 1 ] && [ "$PRIMARY_MODE" != "disposable" ]; then
+    usage_error "--tls-scram requires a disposable primary (--primary-mode disposable); configure TLS/SCRAM on existing primary roles externally"
+fi
+if [ "$TLS_SCRAM" -eq 1 ]; then
+    TLS_MODE="self-signed-disposable"
+    TLS_AUTH="scram-sha-256"
+    TLS_SSLMODE="verify-full"
+fi
 
 RUN_ID=$(date -u +%Y%m%d%H%M%S)_$$
 if [ -z "$SCHEMA" ]; then
@@ -698,6 +741,14 @@ check_pgrust_postgres() {
     fi
 }
 
+if [ "$TLS_SCRAM" -eq 1 ]; then
+    if command -v openssl >/dev/null 2>&1; then
+        OPENSSL_BIN=$(command -v openssl)
+    else
+        die "--tls-scram requires openssl to generate a disposable self-signed certificate/key"
+    fi
+fi
+
 PG_PSQL=$(resolve_official_tool psql)
 PG_BASEBACKUP=$(resolve_official_tool pg_basebackup)
 PG_VERIFYBACKUP=$(resolve_official_tool pg_verifybackup)
@@ -756,7 +807,13 @@ fi
 psql_cmd() {
     local host=$1 port=$2 user=$3 db=$4 passfile=$5
     shift 5
-    if [ -n "$passfile" ]; then
+    if [ "$TLS_SCRAM" -eq 1 ]; then
+        if [ -n "$passfile" ]; then
+            PGPASSFILE="$passfile" PGSSLMODE=verify-full PGSSLROOTCERT="$TLS_CERT" PGCONNECT_TIMEOUT=10 "$PG_PSQL" -X -w -v ON_ERROR_STOP=1 -h "$host" -p "$port" -U "$user" -d "$db" "$@"
+        else
+            PGSSLMODE=verify-full PGSSLROOTCERT="$TLS_CERT" PGCONNECT_TIMEOUT=10 "$PG_PSQL" -X -w -v ON_ERROR_STOP=1 -h "$host" -p "$port" -U "$user" -d "$db" "$@"
+        fi
+    elif [ -n "$passfile" ]; then
         PGPASSFILE="$passfile" PGCONNECT_TIMEOUT=10 "$PG_PSQL" -X -w -v ON_ERROR_STOP=1 -h "$host" -p "$port" -U "$user" -d "$db" "$@"
     else
         PGCONNECT_TIMEOUT=10 "$PG_PSQL" -X -w -v ON_ERROR_STOP=1 -h "$host" -p "$port" -U "$user" -d "$db" "$@"
@@ -768,7 +825,11 @@ primary_psql() {
 }
 
 replica_psql() {
-    psql_cmd "127.0.0.1" "$REPLICA_PORT_USE" "postgres" "$PRIMARY_DB_USE" "" "$@"
+    if [ "$TLS_SCRAM" -eq 1 ]; then
+        psql_cmd "$REPLICA_SOCK" "$REPLICA_PORT_USE" "postgres" "$PRIMARY_DB_USE" "" "$@"
+    else
+        psql_cmd "127.0.0.1" "$REPLICA_PORT_USE" "postgres" "$PRIMARY_DB_USE" "" "$@"
+    fi
 }
 
 primary_sql() {
@@ -834,6 +895,11 @@ if [ "$DRY_RUN" -eq 1 ]; then
     info "check OK"
     info "replica_flavor=$REPLICA_FLAVOR primary_mode=$PRIMARY_MODE schema=$SCHEMA slot=${SLOT:-<none>}"
     info "primary=$PRIMARY_HOST_USE:$PRIMARY_PORT_USE/$PRIMARY_DB_USE replica=127.0.0.1:$REPLICA_PORT_USE"
+    if [ "$TLS_SCRAM" -eq 1 ]; then
+        info "tls: enabled mode=$TLS_MODE auth=$TLS_AUTH sslmode=$TLS_SSLMODE (self-signed cert + generated passfile in disposable run dir; secret not printed)"
+    else
+        info "tls: disabled (localhost trust)"
+    fi
     if [ "$NO_PROMOTE" -eq 1 ]; then
         info "promotion: skipped (--no-promote)"
     elif [ "$REPLICA_FLAVOR" = "pgrust" ] && [ "$EXPERIMENTAL_PGRUST_PROMOTE" -ne 1 ]; then
@@ -953,6 +1019,12 @@ write_report_to() {
             "$PROMOTION_PRODUCTION_SUPPORTED" "$(json_escape "$PRIMARY_TARGET_LSN")" \
             "$(json_escape "$REPLICA_REPLAY_LSN")" "$(json_escape "$LAG_BYTES")" "$READ_ONLY_ENFORCED" \
             "$TIMELINE_BUMPED" "$(json_escape "$PRIMARY_TIMELINE_HEX")" "$(json_escape "$PROMOTED_TIMELINE_HEX")"
+        printf '  "tls": {"enabled": %s, "mode": %s, "auth": %s, "sslmode": %s, "nonssl_rejected": %s, "client_ssl_version": %s, "replica_client_ssl_version": %s, "walsender_ssl": %s, "walsender_tls_version": %s, "post_promote_ssl_version": %s},\n' \
+            "$(json_bool "$TLS_SCRAM")" "$(json_escape "$TLS_MODE")" "$(json_escape "$TLS_AUTH")" \
+            "$(json_escape "$TLS_SSLMODE")" "$(json_bool "$TLS_NONSSL_REJECTED")" \
+            "$(json_escape "$TLS_CLIENT_VERSION")" "$(json_escape "$TLS_REPLICA_CLIENT_VERSION")" \
+            "$(json_bool "$TLS_WALSENDER_SSL")" "$(json_escape "$TLS_WALSENDER_TLS_VERSION")" \
+            "$(json_escape "$TLS_POST_PROMOTE_VERSION")"
         printf '  "steps": [%s],\n' "$steps_json"
         printf '  "checks": {"primary_seed_checksum": %s, "primary_post_dml_checksum": %s, "replica_post_dml_checksum": %s, "post_promote_checksum": %s, "primary_data_checksums": %s, "replica_data_checksums": %s},\n' \
             "$(json_escape "$PRIMARY_SEED_CHECKSUM")" "$(json_escape "$PRIMARY_POST_DML_CHECKSUM")" \
@@ -1124,12 +1196,25 @@ LAST_STARTED_PID=""
 
 start_primary_bg() {
     local bin=$1 data=$2 sock=$3 port=$4 log=$5
-    "$bin" -D "$data" -k "$sock" -p "$port" \
-        -c listen_addresses=127.0.0.1 \
-        -c wal_level=replica \
-        -c max_wal_senders=10 \
-        -c max_replication_slots=10 \
-        >>"$log" 2>&1 &
+    if [ "$TLS_SCRAM" -eq 1 ]; then
+        "$bin" -D "$data" -k "$sock" -p "$port" \
+            -c listen_addresses=127.0.0.1 \
+            -c wal_level=replica \
+            -c max_wal_senders=10 \
+            -c max_replication_slots=10 \
+            -c ssl=on \
+            -c "ssl_cert_file=$TLS_CERT" \
+            -c "ssl_key_file=$TLS_KEY" \
+            -c password_encryption=scram-sha-256 \
+            >>"$log" 2>&1 &
+    else
+        "$bin" -D "$data" -k "$sock" -p "$port" \
+            -c listen_addresses=127.0.0.1 \
+            -c wal_level=replica \
+            -c max_wal_senders=10 \
+            -c max_replication_slots=10 \
+            >>"$log" 2>&1 &
+    fi
     LAST_STARTED_PID=$!
 }
 
@@ -1168,14 +1253,67 @@ table_checksum_on() {
 
 if [ "$PRIMARY_MODE" = disposable ]; then
     info "initializing disposable native PostgreSQL 18 primary"
-    if ! "$PG_INITDB" -D "$PRIMARY_DATA" --no-locale --encoding=UTF8 -U postgres -A trust --data-checksums >"$RUN_DIR/primary-initdb.log" 2>&1; then
-        tail -n 40 "$RUN_DIR/primary-initdb.log" >&2 || true
-        die "native PostgreSQL 18 initdb failed for disposable primary"
+    if [ "$TLS_SCRAM" -eq 1 ]; then
+        mkdir -p "$RUN_DIR/tls" || die "cannot create TLS run subdirectory"
+        TLS_CERT="$RUN_DIR/tls/server.crt"
+        TLS_KEY="$RUN_DIR/tls/server.key"
+        TLS_PASSFILE="$RUN_DIR/tls/pgpass"
+        info "generating disposable self-signed TLS certificate (SAN IP:127.0.0.1)"
+        if ! "$OPENSSL_BIN" req -new -x509 -days 1 -nodes -newkey rsa:2048 \
+            -keyout "$TLS_KEY" -out "$TLS_CERT" -subj "/CN=127.0.0.1" \
+            -addext "subjectAltName=IP:127.0.0.1" \
+            -addext "basicConstraints=critical,CA:TRUE" \
+            >"$RUN_DIR/tls/openssl.log" 2>&1; then
+            tail -n 40 "$RUN_DIR/tls/openssl.log" >&2 || true
+            die "openssl failed to generate disposable TLS certificate"
+        fi
+        chmod 600 "$TLS_KEY"
+        chmod 644 "$TLS_CERT"
+        TLS_PASSWORD=$("$OPENSSL_BIN" rand -hex 16) || die "cannot generate disposable TLS/SCRAM password"
+        umask 077
+        printf '127.0.0.1:%s:*:%s:%s\n127.0.0.1:%s:*:%s:%s\n' \
+            "$PRIMARY_PORT_USE" "$TLS_ROLE" "$TLS_PASSWORD" \
+            "$REPLICA_PORT_USE" "$TLS_ROLE" "$TLS_PASSWORD" >"$TLS_PASSFILE" || die "cannot write disposable passfile"
+        chmod 600 "$TLS_PASSFILE"
+        PRIMARY_USER_USE=$TLS_ROLE
+        PRIMARY_PASSFILE_USE=$TLS_PASSFILE
+        if ! "$PG_INITDB" -D "$PRIMARY_DATA" --no-locale --encoding=UTF8 -U postgres \
+            --auth-local=trust --auth-host=scram-sha-256 --data-checksums >"$RUN_DIR/primary-initdb.log" 2>&1; then
+            tail -n 40 "$RUN_DIR/primary-initdb.log" >&2 || true
+            die "native PostgreSQL 18 initdb failed for disposable primary"
+        fi
+        cat >"$PRIMARY_DATA/pg_hba.conf" <<'EOF'
+local   all             all                                     trust
+hostssl replication     all             127.0.0.1/32            scram-sha-256
+hostssl all             all             127.0.0.1/32            scram-sha-256
+hostnossl all           all             127.0.0.1/32            reject
+hostnossl replication   all             127.0.0.1/32            reject
+EOF
+    else
+        if ! "$PG_INITDB" -D "$PRIMARY_DATA" --no-locale --encoding=UTF8 -U postgres -A trust --data-checksums >"$RUN_DIR/primary-initdb.log" 2>&1; then
+            tail -n 40 "$RUN_DIR/primary-initdb.log" >&2 || true
+            die "native PostgreSQL 18 initdb failed for disposable primary"
+        fi
     fi
     start_primary_bg "$PG_POSTGRES" "$PRIMARY_DATA" "$PRIMARY_SOCK" "$PRIMARY_PORT_USE" "$PRIMARY_LOG"
     STARTED_PRIMARY_PID=$LAST_STARTED_PID
-    if ! wait_for_psql_ready "primary" "$PRIMARY_HOST_USE" "$PRIMARY_PORT_USE" "$PRIMARY_USER_USE" "$PRIMARY_DB_USE" "" "$STARTED_PRIMARY_PID" "$PRIMARY_LOG"; then
+    PRIMARY_WAIT_HOST=$PRIMARY_HOST_USE
+    PRIMARY_WAIT_USER=$PRIMARY_USER_USE
+    if [ "$TLS_SCRAM" -eq 1 ]; then
+        PRIMARY_WAIT_HOST=$PRIMARY_SOCK
+        PRIMARY_WAIT_USER=postgres
+    fi
+    if ! wait_for_psql_ready "primary" "$PRIMARY_WAIT_HOST" "$PRIMARY_PORT_USE" "$PRIMARY_WAIT_USER" "$PRIMARY_DB_USE" "" "$STARTED_PRIMARY_PID" "$PRIMARY_LOG"; then
         die "disposable primary failed to become ready"
+    fi
+    if [ "$TLS_SCRAM" -eq 1 ]; then
+        info "creating disposable replication role $TLS_ROLE with scram-sha-256 password (not printed)"
+        if ! printf 'CREATE ROLE %s LOGIN REPLICATION PASSWORD %s;\nGRANT CREATE ON DATABASE postgres TO %s;\nGRANT pg_read_all_settings, pg_read_all_stats TO %s;\n' \
+            "$TLS_ROLE" "'$TLS_PASSWORD'" "$TLS_ROLE" "$TLS_ROLE" | \
+            psql_cmd "$PRIMARY_SOCK" "$PRIMARY_PORT_USE" "postgres" "$PRIMARY_DB_USE" "" -q >"$RUN_DIR/tls/role-setup.log" 2>&1; then
+            tail -n 40 "$RUN_DIR/tls/role-setup.log" >&2 || true
+            die "failed to create disposable TLS/SCRAM role on primary"
+        fi
     fi
     if ! PRIMARY_META=$(primary_psql -At -F '|' -c "SELECT current_setting('server_version_num'), current_setting('server_version'), current_setting('wal_level'), version()" 2>&1); then
         die "cannot query disposable primary metadata: $PRIMARY_META"
@@ -1225,7 +1363,12 @@ fi
 
 t0=$(date +%s)
 BASEBACKUP_LOG="$RUN_DIR/basebackup.log"
-if [ -n "$PRIMARY_PASSFILE_USE" ]; then
+if [ -n "$PRIMARY_PASSFILE_USE" ] && [ "$TLS_SCRAM" -eq 1 ]; then
+    if ! PGPASSFILE="$PRIMARY_PASSFILE_USE" PGSSLMODE=verify-full PGSSLROOTCERT="$TLS_CERT" "$PG_BASEBACKUP" -h "$PRIMARY_HOST_USE" -p "$PRIMARY_PORT_USE" -U "$PRIMARY_USER_USE" -D "$REPLICA_DATA" -X stream -c fast -w >"$BASEBACKUP_LOG" 2>&1; then
+        tail -n 40 "$BASEBACKUP_LOG" >&2 || true
+        die "pg_basebackup failed"
+    fi
+elif [ -n "$PRIMARY_PASSFILE_USE" ]; then
     if ! PGPASSFILE="$PRIMARY_PASSFILE_USE" "$PG_BASEBACKUP" -h "$PRIMARY_HOST_USE" -p "$PRIMARY_PORT_USE" -U "$PRIMARY_USER_USE" -D "$REPLICA_DATA" -X stream -c fast -w >"$BASEBACKUP_LOG" 2>&1; then
         tail -n 40 "$BASEBACKUP_LOG" >&2 || true
         die "pg_basebackup failed"
@@ -1265,60 +1408,50 @@ if [ -n "$PRIMARY_PASSFILE_USE" ]; then
     esac
     PRIMARY_CONNINFO="$PRIMARY_CONNINFO passfile=$(conninfo_value "$PASSFILE_ABS")"
 fi
-
-if [ "$REPLICA_FLAVOR" = "pgrust" ]; then
-    if [ -n "$SLOT" ]; then
-        (
-            ulimit -s 65520 2>/dev/null || true
-            export RUST_MIN_STACK=33554432
-            if [ -n "$PGRUST_SHARE_DIR" ]; then
-                export PGRUST_PGSHAREDIR="$PGRUST_SHARE_DIR"
-            fi
-            exec "$PGRUST_POSTGRES_PATH" -D "$REPLICA_DATA" -k "$REPLICA_SOCK" -p "$REPLICA_PORT_USE" \
-                -c listen_addresses=127.0.0.1 \
-                -c io_method=sync \
-                -c max_stack_depth=60000 \
-                -c hot_standby=on \
-                -c "primary_conninfo=$PRIMARY_CONNINFO" \
-                -c "primary_slot_name=$SLOT"
-        ) >>"$REPLICA_LOG" 2>&1 &
-        STARTED_REPLICA_PID=$!
-    else
-        (
-            ulimit -s 65520 2>/dev/null || true
-            export RUST_MIN_STACK=33554432
-            if [ -n "$PGRUST_SHARE_DIR" ]; then
-                export PGRUST_PGSHAREDIR="$PGRUST_SHARE_DIR"
-            fi
-            exec "$PGRUST_POSTGRES_PATH" -D "$REPLICA_DATA" -k "$REPLICA_SOCK" -p "$REPLICA_PORT_USE" \
-                -c listen_addresses=127.0.0.1 \
-                -c io_method=sync \
-                -c max_stack_depth=60000 \
-                -c hot_standby=on \
-                -c "primary_conninfo=$PRIMARY_CONNINFO"
-        ) >>"$REPLICA_LOG" 2>&1 &
-        STARTED_REPLICA_PID=$!
-    fi
-else
-    if [ -n "$SLOT" ]; then
-        "$PG_POSTGRES" -D "$REPLICA_DATA" -k "$REPLICA_SOCK" -p "$REPLICA_PORT_USE" \
-            -c listen_addresses=127.0.0.1 \
-            -c hot_standby=on \
-            -c "primary_conninfo=$PRIMARY_CONNINFO" \
-            -c "primary_slot_name=$SLOT" \
-            >>"$REPLICA_LOG" 2>&1 &
-        STARTED_REPLICA_PID=$!
-    else
-        "$PG_POSTGRES" -D "$REPLICA_DATA" -k "$REPLICA_SOCK" -p "$REPLICA_PORT_USE" \
-            -c listen_addresses=127.0.0.1 \
-            -c hot_standby=on \
-            -c "primary_conninfo=$PRIMARY_CONNINFO" \
-            >>"$REPLICA_LOG" 2>&1 &
-        STARTED_REPLICA_PID=$!
-    fi
+if [ "$TLS_SCRAM" -eq 1 ]; then
+    PRIMARY_CONNINFO="$PRIMARY_CONNINFO sslmode=verify-full sslrootcert=$(conninfo_value "$TLS_CERT")"
 fi
 
-if ! wait_for_psql_ready "replica" "127.0.0.1" "$REPLICA_PORT_USE" "postgres" "$PRIMARY_DB_USE" "" "$STARTED_REPLICA_PID" "$REPLICA_LOG"; then
+REPLICA_CMD=()
+if [ "$REPLICA_FLAVOR" = "pgrust" ]; then
+    REPLICA_CMD=("$PGRUST_POSTGRES_PATH" -D "$REPLICA_DATA" -k "$REPLICA_SOCK" -p "$REPLICA_PORT_USE" \
+        -c listen_addresses=127.0.0.1 \
+        -c io_method=sync \
+        -c max_stack_depth=60000 \
+        -c hot_standby=on \
+        -c "primary_conninfo=$PRIMARY_CONNINFO")
+else
+    REPLICA_CMD=("$PG_POSTGRES" -D "$REPLICA_DATA" -k "$REPLICA_SOCK" -p "$REPLICA_PORT_USE" \
+        -c listen_addresses=127.0.0.1 \
+        -c hot_standby=on \
+        -c "primary_conninfo=$PRIMARY_CONNINFO")
+fi
+if [ -n "$SLOT" ]; then
+    REPLICA_CMD+=(-c "primary_slot_name=$SLOT")
+fi
+if [ "$TLS_SCRAM" -eq 1 ]; then
+    REPLICA_CMD+=(-c ssl=on -c "ssl_cert_file=$TLS_CERT" -c "ssl_key_file=$TLS_KEY")
+fi
+if [ "$REPLICA_FLAVOR" = "pgrust" ]; then
+    (
+        ulimit -s 65520 2>/dev/null || true
+        export RUST_MIN_STACK=33554432
+        if [ -n "$PGRUST_SHARE_DIR" ]; then
+            export PGRUST_PGSHAREDIR="$PGRUST_SHARE_DIR"
+        fi
+        exec "${REPLICA_CMD[@]}"
+    ) >>"$REPLICA_LOG" 2>&1 &
+    STARTED_REPLICA_PID=$!
+else
+    "${REPLICA_CMD[@]}" >>"$REPLICA_LOG" 2>&1 &
+    STARTED_REPLICA_PID=$!
+fi
+
+REPLICA_WAIT_HOST=127.0.0.1
+if [ "$TLS_SCRAM" -eq 1 ]; then
+    REPLICA_WAIT_HOST=$REPLICA_SOCK
+fi
+if ! wait_for_psql_ready "replica" "$REPLICA_WAIT_HOST" "$REPLICA_PORT_USE" "postgres" "$PRIMARY_DB_USE" "" "$STARTED_REPLICA_PID" "$REPLICA_LOG"; then
     die "disposable replica failed to become ready"
 fi
 
@@ -1373,6 +1506,34 @@ else
     die "data checksums are not enabled on both primary and replica"
 fi
 
+# --- TLS / SCRAM verification -----------------------------------------------
+
+if [ "$TLS_SCRAM" -eq 1 ]; then
+    t0=$(date +%s)
+    if PGPASSFILE="$TLS_PASSFILE" PGSSLMODE=disable "$PG_PSQL" -X -w \
+        -h 127.0.0.1 -p "$PRIMARY_PORT_USE" -U "$TLS_ROLE" -d "$PRIMARY_DB_USE" \
+        -At -c "SELECT 1" >"$RUN_DIR/tls/nonssl-client.log" 2>&1; then
+        record_step "tls_scram_auth" "FAIL" "non-SSL TCP connection unexpectedly succeeded with --tls-scram" "$(( $(date +%s) - t0 ))"
+        die "hostnossl rule did not reject a non-SSL TCP connection"
+    fi
+    TLS_NONSSL_REJECTED=1
+    TLS_CLIENT_ROW=$(primary_psql -At -F '|' -c "SELECT ssl, version FROM pg_stat_ssl WHERE pid = pg_backend_pid()" 2>&1) || die "cannot inspect primary client TLS state: $TLS_CLIENT_ROW"
+    TLS_CLIENT_SSL=${TLS_CLIENT_ROW%%|*}
+    TLS_CLIENT_VERSION=${TLS_CLIENT_ROW#*|}
+    if [ "$TLS_CLIENT_SSL" != "t" ] || [ -z "$TLS_CLIENT_VERSION" ]; then
+        record_step "tls_scram_auth" "FAIL" "primary client TLS not active: $TLS_CLIENT_ROW" "$(( $(date +%s) - t0 ))"
+        die "primary client connection is not using TLS (got '$TLS_CLIENT_ROW')"
+    fi
+    TLS_REPLICA_ROW=$(psql_cmd "127.0.0.1" "$REPLICA_PORT_USE" "$TLS_ROLE" "$PRIMARY_DB_USE" "$TLS_PASSFILE" -At -F '|' -c "SELECT ssl, version FROM pg_stat_ssl WHERE pid = pg_backend_pid()" 2>&1) || die "cannot inspect replica client TLS state: $TLS_REPLICA_ROW"
+    TLS_REPLICA_SSL=${TLS_REPLICA_ROW%%|*}
+    TLS_REPLICA_CLIENT_VERSION=${TLS_REPLICA_ROW#*|}
+    if [ "$TLS_REPLICA_SSL" != "t" ] || [ -z "$TLS_REPLICA_CLIENT_VERSION" ]; then
+        record_step "tls_scram_auth" "FAIL" "replica client TLS not active: $TLS_REPLICA_ROW" "$(( $(date +%s) - t0 ))"
+        die "replica client connection is not using TLS (got '$TLS_REPLICA_ROW')"
+    fi
+    record_step "tls_scram_auth" "PASS" "non-SSL TCP rejected by hostnossl; scram-sha-256 + mode-0600 passfile; sslmode=verify-full; primary client ssl=t ($TLS_CLIENT_VERSION); replica client ssl=t ($TLS_REPLICA_CLIENT_VERSION); self-signed disposable cert SAN IP:127.0.0.1" "$(( $(date +%s) - t0 ))"
+fi
+
 # --- Post-basebackup workload and catch-up ----------------------------------
 
 t0=$(date +%s)
@@ -1410,6 +1571,27 @@ while :; do
 done
 record_step "streaming_catchup" "PASS" "primary LSN=$PRIMARY_TARGET_LSN replayed on replica (replica replay_lsn=$REPLICA_REPLAY_LSN); checksum=$REPLICA_POST_DML_CHECKSUM after INSERT/UPDATE/DELETE" "$(( $(date +%s) - t0 ))"
 info "streaming catch-up verified: primary LSN=$PRIMARY_TARGET_LSN replica replay=$REPLICA_REPLAY_LSN checksum=$REPLICA_POST_DML_CHECKSUM"
+
+if [ "$TLS_SCRAM" -eq 1 ]; then
+    t0=$(date +%s)
+    TLS_WALSENDER_ROW=$(primary_psql -At -F '|' -c "SELECT a.state, s.ssl, s.version FROM pg_stat_replication a JOIN pg_stat_ssl s ON s.pid = a.pid WHERE a.application_name = 'pgrust_drill_replica' LIMIT 1" 2>/dev/null || true)
+    TLS_WALSENDER_STATE=$(printf '%s' "$TLS_WALSENDER_ROW" | cut -d'|' -f1)
+    TLS_WALSENDER_SSL_RAW=$(printf '%s' "$TLS_WALSENDER_ROW" | cut -d'|' -f2)
+    TLS_WALSENDER_TLS_VERSION=$(printf '%s' "$TLS_WALSENDER_ROW" | cut -d'|' -f3)
+    if [ "$TLS_WALSENDER_SSL_RAW" = "t" ]; then
+        TLS_WALSENDER_SSL=1
+    fi
+    if [ "$TLS_WALSENDER_SSL" -ne 1 ] || [ -z "$TLS_WALSENDER_TLS_VERSION" ]; then
+        record_step "tls_replication_channel" "FAIL" "replication walsender is not TLS: row='$TLS_WALSENDER_ROW'" "$(( $(date +%s) - t0 ))"
+        die "replication walsender connection is not using TLS (pg_stat_replication/pg_stat_ssl row: '$TLS_WALSENDER_ROW')"
+    fi
+    case "$TLS_WALSENDER_TLS_VERSION" in
+        TLSv1.2*|TLSv1.3*) ;;
+        *) record_step "tls_replication_channel" "FAIL" "unexpected walsender TLS version '$TLS_WALSENDER_TLS_VERSION' (row='$TLS_WALSENDER_ROW')" "$(( $(date +%s) - t0 ))"
+           die "unexpected walsender TLS version '$TLS_WALSENDER_TLS_VERSION'" ;;
+    esac
+    record_step "tls_replication_channel" "PASS" "primary walsender state=$TLS_WALSENDER_STATE ssl=t version=$TLS_WALSENDER_TLS_VERSION over sslmode=verify-full + scram-sha-256 passfile" "$(( $(date +%s) - t0 ))"
+fi
 
 # Record the primary timeline before promotion; the promotion check below
 # requires the promoted node to start a new timeline (TLI + 1).
@@ -1542,6 +1724,18 @@ if [ "$PROBE_ROW" != "1" ]; then
     die "post-promote probe row missing"
 fi
 record_step "post_promote_write_probe" "PASS" "promoted replica accepted probe INSERT id=900 and read it back" "$(( $(date +%s) - t0 ))"
+
+if [ "$TLS_SCRAM" -eq 1 ]; then
+    t0=$(date +%s)
+    TLS_POST_PROMOTE_ROW=$(psql_cmd "127.0.0.1" "$REPLICA_PORT_USE" "$TLS_ROLE" "$PRIMARY_DB_USE" "$TLS_PASSFILE" -At -F '|' -c "SELECT ssl, version FROM pg_stat_ssl WHERE pid = pg_backend_pid()" 2>&1) || die "cannot inspect promoted replica client TLS state: $TLS_POST_PROMOTE_ROW"
+    TLS_POST_SSL=${TLS_POST_PROMOTE_ROW%%|*}
+    TLS_POST_PROMOTE_VERSION=${TLS_POST_PROMOTE_ROW#*|}
+    if [ "$TLS_POST_SSL" != "t" ] || [ -z "$TLS_POST_PROMOTE_VERSION" ]; then
+        record_step "tls_post_promote" "FAIL" "promoted replica TLS not active: $TLS_POST_PROMOTE_ROW" "$(( $(date +%s) - t0 ))"
+        die "promoted replica connection is not using TLS (got '$TLS_POST_PROMOTE_ROW')"
+    fi
+    record_step "tls_post_promote" "PASS" "promoted replica accepted TLS verify-full + SCRAM client connection ssl=t ($TLS_POST_PROMOTE_VERSION)" "$(( $(date +%s) - t0 ))"
+fi
 
 t0=$(date +%s)
 PROMOTED_WALFILE=$(replica_psql -At -c "SELECT pg_walfile_name(pg_current_wal_lsn())" 2>&1) || die "cannot read promoted WAL file name: $PROMOTED_WALFILE"

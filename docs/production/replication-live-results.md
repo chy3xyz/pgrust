@@ -1,14 +1,19 @@
 # Live pgrust replication drill results
 
-Status: W25 deliverable (2026-12-22), extended by W125 (2026-12-23). First
-recorded live pgrust-target runs of the replication harness in
-`scripts/replication/` were on macOS; W125 adds fresh Linux aarch64 evidence
+Status: W25 deliverable (2026-12-22), extended by W125 (2026-12-23) and W127
+(2026-12-23). First recorded live pgrust-target runs of the replication harness
+in `scripts/replication/` were on macOS; W125 adds fresh Linux aarch64 evidence
 for the experimental pgrust promotion path (disposable native PG18.7 primary
 + pgrust standby, `pg_promote`, timeline bump, post-promote writes/reads,
 data checksums), sustained/reconnect/crash stress, and manual TLS/SCRAM
-experiments. Results remain from disposable single-host runs on local
-development artifacts. They are **not** a production certification and do not
-close the gated promotion/failover or advanced logical-replication gaps.
+experiments. W127 adds automated `--tls-scram` drill options and a gated
+experimental HA split-brain/fencing characterization drill (unfenced old
+primary still writable, timeline divergence, naive rejoin failure, rebuild
+from the promoted pgrust node, cascading native standby, bounded RPO/RTO with
+an injected replication gap). Results remain from disposable single-host runs
+on local development artifacts. They are **not** a production certification
+and do not close the gated promotion/failover or advanced logical-replication
+gaps.
 
 **Production posture is unchanged:** native PostgreSQL 18 remains the source of
 truth and the failover path. pgrust is the read-only analytical replica /
@@ -277,6 +282,164 @@ credentials were never written to reports/logs/argv.
   artifact only; no x86_64, release/dist/full-feature, macOS/Windows, or CI
   wiring for experimental promotion/stress/TLS. Logical advanced features and
   pgrust-as-publisher remain unverified from W25.
+
+## W127 follow-up (2026-12-23): automated TLS/SCRAM and gated split-brain/fencing
+
+**Scope and artifact.** W127 extended `scripts/replication/physical_failover_drill.sh`
+with disposable TLS/SCRAM options and added `scripts/replication/ha_splitbrain_drill.sh`
+plus offline tests `scripts/replication/test_replication_drills.sh`. No Rust
+source was changed (no pgrust recovery/walsender/promotion bug was found). Live
+runs used the current Linux aarch64 artifact from W125 under
+`/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w125-repl/` (official PG18.7 tools
+from `postgres:18` image `sha256:5bf055c7e002b432aea71501b03b09c53097f68e4456a87529efb48637fae579`;
+pgrust `postgres` SHA-256 `215aa6876cd55054cb4cc1b3a10ec263992f0996b1a900807dfe70202fc06f09`,
+`initdb` `3466cc16...`, `psql` `6f227769...`; artifact base `5ddf424028`).
+Worktree HEAD `e1139df7bc` differs from that artifact base only in unrelated
+W123/W124 changes (`pg_checksums`, `pg_waldump`, `pagepool` idle-tail), with no
+replication/promotion Rust changes. Container `w127-ha-lab` (`postgres:18`,
+user `postgres`, unprivileged), Linux 7.2.12-orbstack aarch64, OpenSSL 3.5.10,
+bash 5.2.37; repo mounted read-only. Evidence outside the repo:
+`/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w127-ha/` (`README.md`,
+`evidence/*.json`, `logs/`, `run-logs/`).
+
+**New options / scenarios.**
+
+- `physical_failover_drill.sh --tls-scram`: disposable-primary-only TLS + SCRAM
+  failover option. Generates a self-signed certificate (SAN `IP:127.0.0.1`) in
+  the disposable run dir with `openssl`, requires `hostssl` +
+  `scram-sha-256` with `hostnossl` TCP rejected, uses a generated mode-0600
+  passfile and `sslmode=verify-full` for `psql`, `pg_basebackup`, and
+  `primary_conninfo`, and verifies client/replica/walsender/post-promote TLS in
+  the JSON report (`tls.*` fields, steps `tls_scram_auth`,
+  `tls_replication_channel`, `tls_post_promote`). The password is never passed
+  in argv or printed/reported; cert/key/passfile are removed with the run dir
+  unless `--keep`. Default behavior/gates are unchanged (no TLS flag keeps the
+  localhost trust path; pgrust promotion still exits 3 by default; native
+  version-tag comparison remains unchanged).
+- `ha_splitbrain_drill.sh` (gated, disposable-only; live requires
+  `--experimental-split-brain`, otherwise exit 3 without creating run dirs):
+  native PG18 old primary + pgrust standby, bounded insert load, simulated
+  replication gap (temporary old-primary `pg_hba.conf` replication-reject rule
+  + reload + walsender termination, then extra marker batch while the old
+  primary stays running/writable), promote pgrust standby with
+  `pg_promote(true, timeout)`, measure bounded RPO/RTO, record unfenced
+  split-brain/divergence/timeline history, stop old primary and attempt naive
+  standby rejoin, rebuild a fresh native standby via official `pg_basebackup`
+  from the promoted pgrust node, and add a cascading native standby from the
+  rebuilt standby. Supports `--check`/`--dry-run` and `--no-replication-gap`.
+- `test_replication_drills.sh`: 13 offline stub-binary tests covering help,
+  `--check` (trust/TLS/native/pgrust/gated), TLS existing-primary rejection,
+  split-brain gates/port/schema/load-batch validation, and no temp dirs on the
+  gated path. `bash -n`, ShellCheck 0.12.0, and the test script PASS.
+
+**Exact live commands (inside `w127-ha-lab`, user `postgres`, from read-only `/repo`).**
+
+```sh
+# 1. Automated TLS/SCRAM + experimental pgrust promotion
+scripts/replication/physical_failover_drill.sh \
+  --pg-bin /usr/lib/postgresql/18/bin \
+  --pgrust-bin /artifacts/bin --pgrust-share-dir /artifacts/bin/share \
+  --replica-flavor pgrust --experimental-pgrust-promote --tls-scram \
+  --primary-port 55462 --replica-port 55463 --timeout 90 \
+  --work-dir /evidence/work --report /evidence/evidence/pgrust-tls-scram.json --keep
+
+# 2. Gated pgrust default (no experimental flag) -> exit 3
+scripts/replication/physical_failover_drill.sh \
+  --pg-bin /usr/lib/postgresql/18/bin \
+  --pgrust-bin /artifacts/bin --pgrust-share-dir /artifacts/bin/share \
+  --replica-flavor pgrust --primary-port 55472 --replica-port 55473 \
+  --timeout 90 --work-dir /evidence/work --report /evidence/evidence/pgrust-gated.json
+
+# 3. Native PG18.7 reference promotion (trust path) -> exit 0
+scripts/replication/physical_failover_drill.sh \
+  --pg-bin /usr/lib/postgresql/18/bin --replica-flavor native \
+  --primary-port 55482 --replica-port 55483 --timeout 90 \
+  --work-dir /evidence/work --report /evidence/evidence/native-reference.json
+
+# 4. Gated split-brain/fencing scenario
+scripts/replication/ha_splitbrain_drill.sh --experimental-split-brain \
+  --pg-bin /usr/lib/postgresql/18/bin \
+  --pgrust-bin /artifacts/bin --pgrust-share-dir /artifacts/bin/share \
+  --old-primary-port 55452 --promoted-port 55453 --rebuilt-port 55454 --cascade-port 55455 \
+  --timeout 90 --work-dir /evidence/work \
+  --report /evidence/evidence/ha-splitbrain.json --keep
+```
+
+**Live results.**
+
+| Run | Result | Evidence |
+|---|---|---|
+| pgrust `--tls-scram --experimental-pgrust-promote` | PASS exit 0 | `evidence/pgrust-tls-scram.json`; `hostnossl` rejected; client/replica/walsender/post-promote TLS `TLSv1.3`; `sslmode=verify-full` + `scram-sha-256` passfile; catch-up LSN `0/30003F8` checksum `3:d8d21dd395e4bc0352270d7ab1ec5f28`; timeline `00000001` -> `00000002` WAL file `000000020000000000000003`; promoted write/read PASS; `data_checksums=on/on`; no secret in report/stdout/stderr |
+| pgrust gated default | PASS_WITH_GATED_PROMOTE exit 3 | `evidence/pgrust-gated.json`; streaming/read-only PASS then gate without `pg_promote` |
+| native PG18.7 reference | PASS exit 0 | `evidence/native-reference.json`; native promotion + timeline 1 -> 2 |
+| host macOS smoke: native `--tls-scram` | PASS exit 0 | `host-smoke/native-tls.json`; official Homebrew PG18.7 + OpenSSL 4.1.1, `TLSv1.3`, bash 3.2 syntax compatibility exercised |
+| HA split-brain/fencing (`--experimental-split-brain`) | PASS exit 0 (24 s) | `evidence/ha-splitbrain.json`, `run-logs/splitbrain-*` |
+
+Split-brain/fencing report highlights (experimental characterization only):
+
+- Old native PG18.7 primary remained **writable after pgrust promotion**
+  (`old_primary_writable_after_promote=true`: accepted diverged row id=1001;
+  `automatic_fencing=false`, `automatic_split_brain_resolution=false`).
+- Timeline divergence: old primary stayed on `00000001`; promoted pgrust moved
+  to `00000002` with `00000002.history` present; promoted accepted id=2001,
+  old primary did not have it, promoted did not have old id=1001; checksums
+  diverged (`old=4:99cd90...`, `promoted=4:3ae521...`).
+- Bounded async RPO/RTO under load (batch 20 rows, replication gap injected
+  via temporary `pg_hba` reject + walsender termination + 20 marker rows):
+  old primary rows at watermark 140 vs promoted rows `<= watermark` 120 ->
+  **20 rows lost**, LSN lag **3048 bytes** at promotion; RTO from promote
+  request to accepted write **126 ms** (promote call returned 114 ms,
+  `pg_is_in_recovery=false` 118 ms).
+- Naive old-primary rejoin as standby pointed at the promoted node failed to
+  catch up: standbys log `new timeline 2 forked off current database system
+  timeline 1 before current recovery point 0/300CBB8`, `End of WAL reached on
+  timeline 1 at 0/3009B70`, and retry `waiting for WAL to become available at
+  0/3002000`; a rebuild/fresh basebackup is required (pgrust has no
+  `pg_rewind`).
+- Rebuild: official `pg_basebackup -X stream -c fast` + `pg_verifybackup` from
+  the promoted pgrust node on timeline 2 succeeded; rebuilt native standby
+  caught up (checksum `4:3ae521f3a9238a35f857b553cf95764a`). Native PG18
+  initially aborted recovery with `max_worker_processes = 8 is a lower setting
+  than on the primary server, where its value was 16`; the drill now reads the
+  promoted node's `max_worker_processes` (pgrust default 16 vs native PG18
+  default 8) and starts rebuilt/cascade native standbys with the matching
+  value. This is a configuration/default compatibility requirement, not a
+  pgrust recovery bug.
+- Cascading standby: promoted pgrust -> rebuilt native standby -> second
+  native standby (`pg_basebackup` from the rebuilt standby) both applied a new
+  promoted write id=2002; checksums matched
+  `5:2035dcb8ee2aec2c8d53ea5ef204df11`.
+- Cleanup: disposable run dirs (including TLS cert/key/passfile) and socket
+  dirs removed inside the container; evidence reports/logs copied out.
+
+### Remaining gaps after W127
+
+- **Not production failover/fencing.** Nothing implements fencing, quorum,
+  STONITH, leader election, automatic failover, or split-brain prevention;
+  W127 demonstrated that an unfenced old primary stays writable and diverges.
+  pgrust promotion remains gated/experimental and native PG18 remains the
+  production reference.
+- **RPO/RTO scope.** The measured 20-row/3048-byte loss and ~126 ms RTO are
+  single-run localhost Docker results under a small synthetic load and a
+  simulated replication gap (`pg_hba` reject), not real network partition,
+  host/process failure, power loss, high load, multi-region latency, or
+  sustained soak; async replication still has RPO > 0 and synchronous
+  replication/`SyncRepWaitForLSN` remains unported (no RPO=0 claim).
+- **Timeline/rejoin/cascade scope.** One promo 1 -> 2 failover was exercised
+  (old-primary timeline 1 divergence + rebuild from promoted node on timeline
+  2 + two-level native cascade). Repeated promotions/multi-failover timeline
+  chains, `pg_rewind` (not shipped by pgrust), pgrust cascading standby
+  (replica feeding replica), and old-pgrust-primary -> native-promotion
+  variants remain unverified.
+- **TLS/SCRAM scope.** Automated `--tls-scram` covers disposable self-signed
+  cert + `verify-full` + SCRAM passfile and cleans up; no CA/rotation/expiry
+  drill, mTLS, CRL, hostname-mismatch negative, credential-store integration,
+  or existing-primary TLS option (callers still supply `PGSSLMODE` etc.).
+  Default (without `--tls-scram`) remains localhost trust.
+- **Environment/CI.** Still one Linux aarch64 `fast-profile` artifact reused
+  from W125 (no fresh W127 rebuild; no x86_64/release/full-feature/macOS/Windows
+  evidence) and no CI wiring for the experimental promotion/TLS/split-brain
+  drills (only offline script tests/dry-runs are suitable for static gates).
 
 ## Validation of harness scripts
 
