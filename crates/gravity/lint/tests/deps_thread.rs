@@ -107,12 +107,61 @@ fn enclosing_fn(lines: &[(usize, &str)], n: usize) -> String {
         .join("\n")
 }
 
+const CATALOG_FREE: &[u8] = b"gravity_deps::catalog_free(";
+
+/// Track the parentheses of `gravity_deps::catalog_free(..)` on a code line; `open` holds the
+/// nesting depths at which each live catalog-free call opened.
+fn scan_catalog_free(code: &str, depth: &mut i32, open: &mut Vec<i32>) {
+    let bytes = code.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i..].starts_with(CATALOG_FREE) {
+            open.push(*depth);
+            *depth += 1;
+            i += CATALOG_FREE.len();
+            continue;
+        }
+        match bytes[i] {
+            b'(' => *depth += 1,
+            b')' => {
+                *depth -= 1;
+                while open.last().is_some_and(|&d| d == *depth) {
+                    open.pop();
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+}
+
+/// Whether the code-generator call on line `n` is inside a multi-line
+/// `gravity_deps::catalog_free(..)` closure opened on an earlier line (rustfmt puts the closure
+/// argument on the next line).
+fn inside_catalog_free(lines: &[(usize, &str)], n: usize, code: &str) -> bool {
+    let (mut depth, mut open) = (0i32, Vec::new());
+    for &(ln, line) in lines {
+        if ln >= n {
+            break;
+        }
+        scan_catalog_free(line, &mut depth, &mut open);
+    }
+    let at = CODEGEN
+        .iter()
+        .filter_map(|c| code.find(c))
+        .min()
+        .unwrap_or(code.len());
+    scan_catalog_free(&code[..at], &mut depth, &mut open);
+    !open.is_empty()
+}
+
 #[test]
 fn the_code_generator_runs_catalog_free() {
     let mut failures = Vec::new();
     let mut calls = 0;
     for (path, text) in gravity_sources() {
-        let lines = production_lines(&text);
+        let masked = code_only(&text);
+        let lines = production_lines(&masked);
         for &(n, code) in &lines {
             if !CODEGEN.iter().any(|c| code.contains(c)) {
                 continue;
@@ -120,7 +169,9 @@ fn the_code_generator_runs_catalog_free() {
             calls += 1;
             let via_cache = rel(&path) == "crates/gravity/backend/src/lib.rs"
                 && enclosing_fn(&lines, n).contains("cache::get_or_compile_");
-            if !code.contains("gravity_deps::catalog_free(") && !via_cache {
+            let guarded = code.contains("gravity_deps::catalog_free(")
+                || inside_catalog_free(&lines, n, code);
+            if !guarded && !via_cache {
                 failures.push(format!("{}:{n}: a code generator call outside `gravity_deps::catalog_free` and the code cache's compile", rel(&path)));
             }
         }

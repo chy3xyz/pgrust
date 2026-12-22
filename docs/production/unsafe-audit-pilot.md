@@ -307,6 +307,37 @@ Next steps after W80:
   the W87 pthread-key removal; W85/W86 totals 16325 -> 16323), with
   `unwrap_expect=14613`, `panic=1156`, `unimplemented_todo=0`.
 
+## W92 remaining gravity_lint suite fixes (2026-12-22)
+
+- `t_alloc_sites::allocation_sites_carry_lifetime_tags`: the 729 reported
+  untagged sites in the eight `NO_ALLOC_CRATES` (`exec` 306, `hosts` 286,
+  `driver` 74, `kernels` 40, `dict` 11, `pool` 5, `parallel` 4, `wire` 3)
+  were not missing annotations. Commit `23ab29721c` (rustfmt) moved the
+  pre-existing `// alloc:` comments off single-line expressions onto closing
+  delimiters, struct/if-else `}` / `};` lines, method-chain tails, or the
+  standalone line after a `for ... {` header; W87 only recognized the next
+  standalone line and tags inside the call's own balanced expression.
+  `gravity_lint::alloc_sites` now associates a later valid tag with the
+  construct it closes, treating common enclosing delimiters (including `{}`)
+  as nesting and rejecting `;`/`,` boundaries at that common level and new
+  item/statement keywords so sibling arms/fields/statements stay isolated.
+  No source tags, generator, or other crates changed; `t_alloc_sites` passes
+  including new regression cases.
+- `t_deps_thread::the_code_generator_runs_catalog_free`: stale line-based
+  test expectation, not a generator dependency bug. `raw.rs:23`
+  (`gravity_tpde::compile_owned`) and `wasm.rs:114`
+  (`gravity_wasm::compile_entries`) are already inside
+  `gravity_deps::catalog_free(|| { ... })`, but rustfmt puts the closure
+  opener on the line above. The test now masks strings/comments and tracks
+  balanced `gravity_deps::catalog_free(..)` parentheses across lines.
+- Validation: `cargo test --locked --offline -p gravity_lint --all-targets`
+  passes 35/35; `cargo test --locked --offline -p gravity_fn --test
+  gravity_fn_suite -- t_tiers::` passes 10/10; `cargo clippy --locked
+  --offline -p gravity_lint --lib --no-deps -- -D warnings` clean; `cargo
+  metadata --locked --no-deps` and `git diff --check` clean; `python3
+  scripts/ci/security_ratchet.py --check` OK at unchanged baseline
+  (`unsafe_count=16323`, `--self-test` 26 checks OK).
+
 ## W85 catalog raw-ABI constructor (2026-12-22)
 
 W85 completed the raw-ABI follow-up from W80: the 1,621 generated
