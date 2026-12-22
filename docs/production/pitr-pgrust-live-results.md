@@ -1,12 +1,15 @@
 # Experimental pgrust PITR/basebackup live results (W43)
 
-Status: W43 deliverable (2026-12-22). Live Linux **aarch64** container attempt
-of the gated experimental pgrust PITR/basebackup path in
+Status: W43 deliverable plus W111 self-restore addendum (2026-12-22). Live
+Linux **aarch64** container attempt of the gated experimental pgrust
+PITR/basebackup path in
 `scripts/ops/pitr_drill.sh --source-flavor pgrust --experimental-pgrust`,
 using the W42 fast-profile pgrust binaries
 (`/Users/nx3/ws_outrepo/pgrust-linux-artifacts/fast-profile/`) as the source
 and official PostgreSQL 18.7 tools as backup/verify client and disposable
-restore target.
+restore target. W111 (below) extends the same script with an explicit pgrust
+restore target and records one experimental pgrust self-restore drill; it
+likewise is not production evidence.
 
 Result after one minimal harness-only fix to `scripts/ops/pitr_drill.sh`:
 **PASS** for the experimental cross-check on this single Linux build/host. This
@@ -16,6 +19,14 @@ still absent/unvalidated; native PostgreSQL 18 remains the source of truth and
 supported PITR path. No Rust source was changed, and the experimental gate
 default is unchanged (without `--experimental-pgrust`, `--source-flavor pgrust`
 still exits 3).
+
+**W111 addendum (2026-12-22):** extending `pitr_drill.sh` with
+`--target-flavor pgrust --target-pg-bin DIR` and running the live Linux
+aarch64 drill with pgrust as the restore target **PASSED** (fresh basebackup
+to `--target-time now`, reused basebackup to `--target-lsn`, small table; one
+corrupted-archive negative test failed as intended and one early-target
+assertion failed as intended). See the W111 section below. This is still a
+single experimental artifact/run, not production PITR readiness.
 
 ## Environment
 
@@ -379,23 +390,31 @@ pitr_drill.sh: PITR_DRILL_OK source_flavor=native source=127.0.0.1:55454/postgre
 
 ### Still NEEDS-VERIFICATION / not proven
 
-- **Production PITR on pgrust:** this was a single experimental cross-check.
-  pgrust is not a validated PITR primary and ships no
-  `pg_basebackup`/`pg_verifybackup`/`pg_ctl`/`pg_restore`; nothing here
-  validates restoring **into** pgrust, pgrust's own PITR tooling, or pgrust as
-  source of truth. Production PITR remains native PostgreSQL 18.
-- **PITR variants not exercised:** `--target-lsn` on pgrust, reuse of an
-  existing `--basebackup` directory (`--basebackup`), targets before/after
-  checkpoints, multiple target points, multiple promotions/timeline handling,
-  and `archive_timeout`-driven archiving.
+- **Production PITR on pgrust:** W43 was a single experimental cross-check
+  restoring into native PG18. W111 (below) validated a single small-table
+  experimental pgrust self-restore (`--target-flavor pgrust`) on one Linux
+  arm64 artifact, including `--target-time now`, `--target-lsn` with a reused
+  base backup, and a corrupted WAL segment negative test. This is still not
+  production PITR evidence: pgrust is not a validated PITR primary and ships
+  no `pg_basebackup`/`pg_verifybackup`/`pg_ctl`/`pg_restore`; scale,
+  concurrent writes, columnar, archive failure, offsite/encryption, and
+  scheduled drills remain open. Production PITR remains native PostgreSQL 18.
+- **PITR variants not exercised:** W111 exercised `--target-lsn` on pgrust,
+  reuse of an existing `--basebackup` directory, and a target before the
+  backup checkpoint (recovery promoted to base-backup state; assertions
+  caught the missing post-backup row). Still unexercised: multiple target
+  points, multiple promotions/timeline-history restores, and
+  `archive_timeout`-driven archiving.
 - **Scale/workload/edge data:** concurrent writes during basebackup, large
   databases, multiple tables/databases/tablespaces/extensions, large objects,
   `pgrcolumnar` tables, sequences, DDL during backup, and long-running
   transactions were not tested. Only a tiny heap table with a primary key was
   used.
-- **Archive failure and corruption:** failed `archive_command`, missing/partial
-  WAL segments, corrupted archive files, archive retention/pruning, disk full
-  (`ENOSPC`), I/O errors (`EIO`), fsync failure, and power loss were not tested.
+- **Archive failure and corruption:** W111 tested a corrupted archived WAL
+  segment (recovery failed with FATAL and nonzero exit). Still untested:
+  failed `archive_command`, missing/partial WAL segments, archive
+  retention/pruning, disk full (`ENOSPC`), I/O errors (`EIO`), fsync failure,
+  and power loss.
 - **Operational concerns:** offsite/encrypted archive copies, archive backlog
   monitoring, restore to production hardware, RTO/RPO policy sign-off, and
   repeatable scheduled drills remain open.
@@ -403,9 +422,217 @@ pitr_drill.sh: PITR_DRILL_OK source_flavor=native source=127.0.0.1:55454/postgre
   container; release/full-feature build, x86_64, CI wiring, and repeated runs
   remain unverified.
 
+## W111 addendum — pgrust self-restore target live results (2026-12-22)
+
+Status: W111 live Linux **aarch64** container drill of the extended
+`scripts/ops/pitr_drill.sh` with **pgrust as both source and restore target**
+(`--source-flavor pgrust --target-flavor pgrust --target-pg-bin /art`), using
+the W101 current fast-profile artifact (`w101-current/bin`, built from
+`4fc1e7f8a9`) and official PostgreSQL 18.7 tools for `pg_basebackup`,
+`pg_verifybackup`, `psql`, and source checks. Result: **PASS** for fresh
+basebackup to `--target-time now`, reused basebackup to `--target-lsn`, and a
+native PG18 default-target regression run; negative corrupted-archive and
+early-target runs failed as intended. **No pgrust Rust source change was
+required**; the blocker was harness capability, not pgrust recovery code. This
+is one experimental artifact/run on a tiny heap table, not production PITR
+evidence; pgrust remains `v0.4-beta` and is not recommended as a production
+primary.
+
+### Environment
+
+| Item | Value |
+|---|---|
+| Date (UTC) | 2026-12-22T18:00Z–18:02Z |
+| Docker host / container | Docker `postgres:18` image `sha256:5bf055c7e002b432aea71501b03b09c53097f68e4456a87529efb48637fae579` (Debian 13 trixie), non-root `postgres`; Linux `5b29c110e3b8 7.2.12-orbstack-00394-gbecdd6130068` aarch64 |
+| pgrust artifact | `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w101-current/bin` mounted read-only at `/art` (`pgrust 0.4-beta (PostgreSQL 18.6 compatible)`) |
+| Artifact hashes | `postgres` `6e307ae1eb382f15959433c2ea5e70856ebff8b9048d0b4c13a4a11e97074fdb`; `initdb` `3466cc16ca00930acc2ceeb735a82e379f1f61ff1c0490405ccb58cabbdf18e6`; `psql` `24fb963ceb13d43aa4ea80cbcef4afb7f383531b71e1487d5f8a19a95f5dc876` |
+| Official PG18 tools | `/usr/lib/postgresql/18/bin` (`pg_basebackup`, `pg_verifybackup`, `postgres`, `psql` all 18.7 Debian 18.7-1.pgdg13+5) |
+| Repository state | worktree `/Users/nx3/ws_outrepo/pgrust-wt/w111-pgrust-pitr`, branch `swarm/w111-pgrust-pitr` (base `7b966c5883`); live-tested `pitr_drill.sh` SHA-256 `b4825a84d007f6ed0112d806c69ceff0747ce106859a9ee7e9dacd9a94d6a634` |
+| pgrust source settings | `wal_level=logical`, `archive_mode=on`, `archive_command='cp %p /tmp/w111/wal/%f'`, `archive_timeout=0`, `max_wal_senders=10`, `shared_buffers=16MB`, port 55453, trust auth |
+| Target settings | disposable pgrust copy on port 55433/55435/55436/55437, `listen_addresses=''`, private unix socket dir, `restore_command` reading read-only archive, `recovery_target_time`/`recovery_target_lsn`, `recovery_target_action='promote'`, `archive_mode=off`, source parameter minimums pinned as W43 |
+| Runtime baseline | `PGRUST_PGSHAREDIR=/art/share`, `PGRUST_TZDIR=/art/share/timezone`, `RUST_MIN_STACK=33554432`, `ulimit -s 65520`, `-c io_method=sync -c max_stack_depth=60000` |
+
+### Script changes validated
+
+`scripts/ops/pitr_drill.sh` now supports an explicit restore target while
+defaulting to native:
+
+- `--target-flavor native|pgrust` (default `native`); pgrust target requires
+  `--experimental-pgrust` (exit 3 otherwise, like the pgrust source gate) and
+  `--target-pg-bin DIR`.
+- `--target-pg-bin DIR` resolves pgrust `postgres` (verified by `--version` to
+  report `pgrust` and PostgreSQL 18), optional pgrust `psql` (falls back to
+  `--pg-bin` `psql`), and share tree; `--target-pgrust-sharedir DIR` /
+  `PGRUST_PGSHAREDIR` / `PGRUST_TZDIR` override or provide it.
+- The pgrust target is started with the share/timezone environment, default
+  `RUST_MIN_STACK=33554432`, a 60 MB stack limit, and
+  `-c io_method=sync -c max_stack_depth=60000`; recovery config, promotion
+  wait, table/checksum/SQL verification, cleanup, and native default are
+  otherwise unchanged. `PITR_DRILL_OK` now includes `target_flavor=...`.
+- Added offline `scripts/ops/test_pitr_drill.sh` (stub binaries, 12 cases)
+  covering help, native dry-run, source/target gates, `--experimental-pgrust`
+  and `--target-pg-bin` validation, pgrust target dry-run (both flavors),
+  wrong target binary, missing share, and explicit sharedir. `bash -n` and
+  shellcheck 0.12.0 pass.
+
+Source setup and drill command (fresh basebackup, `--target-time now`):
+
+```bash
+docker run -d --name w111-pitr --user postgres:postgres -e HOME=/tmp \
+  -v /Users/nx3/ws_outrepo/pgrust-linux-artifacts/w101-current/bin:/art:ro \
+  -v /Users/nx3/ws_outrepo/pgrust-wt/w111-pgrust-pitr:/repo:ro \
+  -v /Users/nx3/ws_outrepo/pgrust-linux-artifacts/w111-pitr:/evidence \
+  -w /tmp postgres:18 sleep infinity
+# Source: pgrust initdb --no-locale --encoding UTF8 -U postgres -A trust,
+# append the settings above, start with the runtime baseline, then:
+#   CREATE TABLE w111_pitr(id int primary key, note text);
+#   INSERT INTO w111_pitr VALUES (1, 'seed-before-basebackup');
+#   SELECT pg_switch_wal(); -- segment 000000010000000000000001 archived
+docker exec w111-pitr bash -lc 'bash /repo/scripts/ops/pitr_drill.sh \
+  --source-flavor pgrust --experimental-pgrust \
+  --target-flavor pgrust --target-pg-bin /art \
+  --pg-bin /usr/lib/postgresql/18/bin \
+  --source-host 127.0.0.1 --source-port 55453 \
+  --source-user postgres --source-db postgres \
+  --wal-archive /tmp/w111/wal \
+  --after-backup-sql "INSERT INTO w111_pitr VALUES (2, '''after-basebackup''')" \
+  --switch-wal --archive-wait 20 --target-time now \
+  --table w111_pitr --expect-rows w111_pitr=2 \
+  --verify-sql "SELECT count(*) = 2 FROM w111_pitr" \
+  --verify-sql "SELECT count(*) = 0 FROM w111_pitr WHERE id = 2 AND note <> '''after-basebackup'''" \
+  --port 55433 --timeout 60 --keep'
+```
+
+Result (`--target-time now`, exit 0):
+
+```text
+pitr_drill.sh: pg_basebackup complete in 2s
+pitr_drill.sh: pg_verifybackup OK
+pitr_drill.sh: executed --after-backup-sql #1 on source
+pitr_drill.sh: captured --target-time now as 2026-12-22 18:00:34.561158+00 (source clock)
+pitr_drill.sh: wrote post-target marker transaction on source so recovery can stop at captured time
+pitr_drill.sh: archived WAL segment 000000010000000000000003 is present in /tmp/w111/wal
+pitr_drill.sh: starting disposable pgrust recovery target on port 55433 (unix socket only)
+pitr_drill.sh: recovery promoted after 2s (pg_is_in_recovery=false)
+pitr_drill.sh: table w111_pitr: rows=2 (expected OK)
+pitr_drill.sh: --verify-sql #1: OK
+pitr_drill.sh: --verify-sql #2: OK
+pitr_drill.sh: recovered_server=PostgreSQL 18.6 (pgrust 0.4-beta) on aarch64-unknown-linux-gnu, 64-bit
+pitr_drill.sh: PITR_DRILL_OK source_flavor=pgrust target_flavor=pgrust source=127.0.0.1:55453/postgres basebackup=fresh target=time:2026-12-22 18:00:34.561158+00 verify_db=postgres tables=1 verify_sql=2 recovery_seconds=2 total_seconds=2
+```
+
+The restored copy retained the `PGRUST_FORMAT` marker from pgrust initdb
+(`marker_version=1`, `pgrust_format_version=1`, `pg_compat_version=18.6`,
+`catalog_version_no=202506291`). pgrust target log excerpt:
+
+```text
+LOG:  starting backup recovery with redo LSN 0/2000028, checkpoint LSN 0/2000080, on timeline ID 1
+LOG:  restored log file "000000010000000000000002" from archive
+LOG:  starting point-in-time recovery to 2026-12-22 18:00:34.561158+00
+LOG:  redo starts at 0/2000028
+LOG:  restored log file "000000010000000000000003" from archive
+LOG:  completed backup recovery with redo LSN 0/2000028 and end LSN 0/2000120
+LOG:  consistent recovery state reached at 0/2000120
+LOG:  recovery stopping before commit of transaction 755, time 2026-12-22 18:00:34.566926+00
+LOG:  redo done at 0/3007180 ... elapsed: 0.03 s
+LOG:  selected new timeline ID: 2
+LOG:  archive recovery complete
+LOG:  database system is ready to accept connections
+LOG:  received fast shutdown request
+LOG:  database system is shut down
+```
+
+### `--target-lsn` with reused base backup
+
+Prepared on the same source: created table
+`w111_lsn(id int primary key, note text)` with seed row 1, took official
+`pg_basebackup -D /tmp/w111/basebackup-lsn -X stream -c fast` and verified it,
+inserted row 2 (`after-basebackup-lsn`), captured
+`SELECT pg_current_wal_lsn()` as `0/60065C0`, inserted row 3
+(`after-target-lsn`), called `pg_switch_wal()` and waited for segment
+`000000010000000000000006` in the archive. Then:
+
+```bash
+docker exec w111-pitr bash -lc 'bash /repo/scripts/ops/pitr_drill.sh \
+  --source-flavor pgrust --experimental-pgrust \
+  --target-flavor pgrust --target-pg-bin /art \
+  --pg-bin /usr/lib/postgresql/18/bin \
+  --source-host 127.0.0.1 --source-port 55453 \
+  --source-user postgres --source-db postgres \
+  --wal-archive /tmp/w111/wal \
+  --basebackup /tmp/w111/basebackup-lsn \
+  --target-lsn 0/60065C0 \
+  --table w111_lsn --expect-rows w111_lsn=2 \
+  --verify-sql "SELECT count(*) = 2 FROM w111_lsn" \
+  --verify-sql "SELECT count(*) = 0 FROM w111_lsn WHERE id = 3" \
+  --port 55435 --timeout 60 --keep'
+```
+
+Result (exit 0): `pg_verifybackup OK`; pgrust target restored segments
+`000000010000000000000005` and `000000010000000000000006` from the archive,
+logged `recovery stopping after WAL location (LSN) "0/60065C0"`, selected
+timeline ID 2, promoted in 2s, and returned `table w111_lsn: rows=2 (expected
+OK)` with both `--verify-sql` assertions OK; row 3 was not visible.
+`PITR_DRILL_OK source_flavor=pgrust target_flavor=pgrust ... basebackup=existing
+target=lsn:0/60065C0 ... recovery_seconds=2 total_seconds=2`.
+
+### Native default regression
+
+A disposable official PostgreSQL 18.7 source on port 55454 with the same
+archive setup ran the default native target drill (fresh basebackup,
+`--after-backup-sql`, `--switch-wal`, `--target-time now`, small table
+`w111_native`, port 55438) and exited 0 with
+`PITR_DRILL_OK source_flavor=native target_flavor=native ... basebackup=fresh
+target=time:2026-12-22 18:01:36.031523+00 verify_db=postgres tables=1
+verify_sql=1 recovery_seconds=2 total_seconds=2` and recovered server
+`PostgreSQL 18.7 (Debian 18.7-1.pgdg13+5)`.
+
+### Negative tests and caveats
+
+- **Corrupted archived WAL segment:** copied the archive and overwrote the
+  first 8 KiB of `000000010000000000000005` with random bytes; re-ran the
+  reused-basebackup `--target-lsn` drill on port 55436 with `--timeout 15`.
+  Result: **exit 1**; pgrust logged `invalid magic number D5B6 in WAL segment
+  000000010000000000000005`, `invalid checkpoint record`, `FATAL: could not
+  locate required checkpoint record at 0/5000080`, and shut down. The script
+  reported `disposable recovery failed or did not reach target`.
+- **Target before backup checkpoint:** re-ran the reused-basebackup drill with
+  `--target-time "2000-01-01 00:00:00+00"` (port 55437). Recovery did **not**
+  reject the early target; it promoted after 1s to the base-backup state
+  (row 1) and the drill failed with **exit 1** at `row count mismatch for table
+  'w111_lsn': expected 2, recovered 1`. Caveat: choose targets after the base
+  backup and keep verification assertions strict; promotion alone does not
+  prove the target was after the checkpoint.
+
+### W111 remaining gaps (not production PITR evidence)
+
+- One Linux arm64 fast-profile artifact (`4fc1e7f8a9`) and one tiny heap table
+  with a primary key; no x86_64/release builds, multiple databases/schemas/
+  tablespaces/extensions, large objects, sequences, DDL during backup,
+  long-running transactions, or `pgrcolumnar` tables.
+- No concurrent writes during basebackup, connection load, large database/
+  archive scale, or measured RTO/RPO beyond this toy run; promotion/timeline
+  handling only single promotion to timeline 2.
+- Archive failure modes remain unverified: failed `archive_command`, missing/
+  partial segments (only corrupted segment tested), retention/pruning, full
+  disk, EIO/fsync/power loss, offsite replication/encryption, archive backlog
+  monitoring, and scheduled repeatable drills.
+- No pgrust-native `pg_basebackup`/`pg_verifybackup`/`pg_ctl`/`pg_restore`
+  or upgrade tooling; production PITR remains native PostgreSQL 18 as source
+  of truth. CI wiring for this experimental self-restore path is not added.
+
+### W111 cleanup
+
+The `w111-pitr` container and `/tmp/w111` / `/tmp/pgrust-pitr-drill.*` state
+inside it were removed after capturing logs/evidence outside the repository at
+`/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w111-pitr/`; no host packages
+were installed, the host `~/.cargo` was not mounted writable, and the main
+repository was not touched.
+
 ## Related documents
 
-- `scripts/ops/pitr_drill.sh` (harness fix in this branch)
+- `scripts/ops/pitr_drill.sh` (harness fix in W43 and pgrust target in W111)
+- `scripts/ops/test_pitr_drill.sh` (W111 offline script tests)
 - `docs/runbooks/backup-restore-pitr.md`
 - `docs/production/GOALS.md` (G1, G7)
 - `docs/production/linux-build-live-results.md`
