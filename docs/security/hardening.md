@@ -156,15 +156,19 @@ It accompanies:
   The 38 unpublished workspace manifests that previously lacked
   `publish`/license metadata were fixed by adding `publish.workspace = true`
   (licenses/bans/sources checks are green; no guessed license
-  clarifications). Advisories still **fail** at baseline: 53 vulnerable
-  entries (`serde_json 1.0.151` and `zstd`/`zstd-safe`/`zstd-sys` in shipped
-  `main_main/full`; `wasmtime 48.0.2` in the optional oracle graph) plus 4
-  yanked crates, and cargo-audit reports 11 `unsound` warnings. Upgrade the
-  affected dependencies before publishing; do not add ignores to silence
-  them. Re-run with `scripts/release/supply_chain_audit.sh` (Docker default)
-  or `scripts/release/supply_chain_audit.sh --local` with local tools. See
-  `deny.toml` header and the baseline report for exact IDs and the
-  SBOM/signing/provenance plan.
+  clarifications). The baseline initially had 53 vulnerable entries (`serde_json
+  1.0.151` and `zstd`/`zstd-safe`/`zstd-sys` in shipped `main_main/full`;
+  `wasmtime 48.0.2` in the optional oracle graph), 4 yanked crates, and 11
+  `cargo-audit` `unsound` warnings. W52 resolved them by refreshing
+  `Cargo.lock` (2026-12-22) to `serde_json 1.0.157`, `zstd 0.13.6` /
+  `zstd-safe 7.4.2` / `zstd-sys 2.2.0`, `wasmtime 48.0.12`, `rustix 1.1.6`,
+  `serde` family `1.0.230`, and `pin-project-lite 0.2.19`, with no advisory
+  ignores added; the full online audit is green (0 vulnerabilities, 0
+  warnings, 0 yanked). Do not add ignores to silence future advisories.
+  Re-run with `scripts/release/supply_chain_audit.sh` (Docker default) or
+  `scripts/release/supply_chain_audit.sh --local` with local tools. See
+  `deny.toml` header and the baseline report for exact IDs, remediation
+  commands, and the SBOM/signing/provenance plan.
 - [ ] Do not use `cargo install`/unreviewed binaries in production images; build
   from a reviewed Dockerfile/tarball and record image digests and checksums.
 - [ ] Generate an SBOM per release (e.g. `cargo cyclonedx` or `syft`) and retain

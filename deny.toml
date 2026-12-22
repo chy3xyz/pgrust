@@ -25,9 +25,13 @@
 #     vulnerable entries in wasmtime 48.0.2 [optional wasmtime-oracle only],
 #     serde_json 1.0.151 [shipped], zstd/zstd-safe/zstd-sys [shipped], plus 4
 #     yanked lockfile entries), bans ok with 4 duplicate-version warnings,
-#     licenses ok after the 38 manifest metadata fixes, sources ok. No
-#     advisory ignore is added here: fix by updating the dependencies and
-#     keep `cargo deny check` red until then.
+#     licenses ok after the 38 manifest metadata fixes, sources ok.
+#   * W52 remediation (2026-12-22): Cargo.lock refreshed to fixed releases
+#     (serde_json 1.0.157; zstd 0.13.6 / zstd-safe 7.4.2 / zstd-sys 2.2.0;
+#     wasmtime 48.0.12; rustix 1.1.6; serde/serde_core/serde_derive 1.0.230;
+#     pin-project-lite 0.2.19). All 53 advisories, the yanked warnings, and
+#     the cargo-audit unsound warnings are cleared with `ignore = []`
+#     unchanged; cargo-deny and cargo-audit are green.
 #   * cargo-deny 0.22 removed the `vulnerability` and `notice` keys from
 #     `[advisories]`; vulnerabilities are always denied. Do not copy older
 #     `vulnerability = "deny"` examples into this file.
