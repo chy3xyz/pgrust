@@ -445,3 +445,89 @@ Server log at termination confirmed the active statement was
    suite selection docs, and re-run the 112-test expanded set after fixes to
    track 96/112 → higher pass count. The built-in C-extension exclusions and
    `psql -a` client limitation remain documented blockers.
+
+## W37 GIN hang fix (correction: host maintenance sleep, not a product hang)
+
+Status: W37 investigation (2026-12-22). **Outcome: no pgrust product hang or
+code defect was found, and no Rust source/test changes were required.** This
+section corrects the earlier W35 triage above that classified `gin` as a
+"critical real product hang"; the evidence below shows the >900s stall was the
+shared macOS host entering Maintenance Sleep mid-test, not a GIN or pgrust
+loop/deadlock.
+
+### Root cause
+
+The host running the regression harness suspends periodically for macOS
+`Maintenance Sleep` (observed durations 238s–1038s). During suspend all
+processes, including the pgrust postmaster/backends, the harness timeout loop,
+and the shell tool, stop making progress; on wake the harness observes the
+elapsed wall-clock time, fires its timeout, terminates the connection, and
+records the last SQL statement as if it had been stuck. `pmset -g log` confirms
+a 919s Maintenance Sleep from `2026-12-22 08:50:17` to `09:05:36` CST. A direct
+W37 rerun of `brin,gin` overlapped that exact sleep window: the server log's
+last SQL activity was at `08:50:11` (the `gin` test was executing
+`analyze t_gin_test_tbl;` when the host slept), there were no log lines during
+the sleep, and the server logged the timeout-driven
+`FATAL: terminating connection due to administrator command` /
+`STATEMENT: analyze t_gin_test_tbl;` and fast shutdown at `09:05:37`. The same
+binary and SQL passed in ~9s on the next fresh-cluster run. Repeated host
+sleeps also match the W35 report's 4m43s / 16m55s "startup stalls" in F2/F3,
+so the W35 `gin` timeout on `delete from t_gin_test_tbl where j @> array[2];`
+has the same environmental signature rather than a reproducible pgrust hang.
+
+### Attempted minimal reproducer
+
+The suspected statement was exercised with the exact upstream posting-tree
+section (`crates/postgres-18.6-reference/src/test/regress/sql/gin.sql`,
+insert 20000 rows into temp `t_gin_test_tbl`, `gin_clean_pending_list`,
+`analyze`, `@>` selects, `delete ... where j @> array[2]`, `vacuum`), both as
+full `gin` and after `brin` in the same fresh database. No SQL-only reduction
+hangs. W37 ran:
+
+- 130 fresh-cluster `gin`/`brin,gin` iterations via direct `psql` and cached
+  `pg_regress` harnesses (including 12 workers under host load up to ~75):
+  **130 passed, 0 hangs**.
+- 15 same-server fresh-database iterations of `brin,gin`: **15 passed, 0
+  hangs**.
+- Repeated official script runs: `gin` **PASS** in ~9s each time; `brin,gin`
+  gives `brin`'s pre-existing missing-`tenk1_unique1` diff and `gin` **PASS**.
+
+### Fix
+
+None needed in pgrust; no Rust files changed. (No targeted unit test was added
+because there is no product defect to guard; the existing `gin` SQL regression
+already covers the posting-tree delete/vacuum path and passes.)
+
+### Verification commands and results
+
+Using the read-only W32 debug binary:
+
+```bash
+T=/private/var/folders/8k/pjmkcq61475bb6m4hxkvqdhw0000gn/T/opencode
+bash scripts/regress/run-sql-regression.sh \
+  --bin-dir /Users/nx3/ws_outrepo/pgrust-wt/w32-fix-regression-diffs/target/debug \
+  --pg-bin /Users/nx3/hb/bin --tests gin --timeout 120 \
+  --work-dir "$T/w37-final-gin" --report "$T/w37-final-gin-report.md"
+# => ok 1 - gin 9238 ms; PASS: 1 passed, 0 failed, 0 skipped
+
+bash scripts/regress/run-sql-regression.sh \
+  --bin-dir /Users/nx3/ws_outrepo/pgrust-wt/w32-fix-regression-diffs/target/debug \
+  --pg-bin /Users/nx3/hb/bin --tests "brin,gin" --timeout 120 \
+  --work-dir "$T/w37-final-brin-gin" --report "$T/w37-final-brin-gin-report.md"
+# => not ok 1 - brin (pre-existing missing tenk1_unique1 diff)
+# => ok 2 - gin 9035 ms
+```
+
+### Remaining gin diffs
+
+None: the `gin` SQL regression output matches upstream `expected/gin.out`
+exactly in every W37 run. The only remaining `brin,gin` failure is the
+already-documented `brin` prerequisite/order artifact when `create_index` is
+not run first.
+
+### Recommendation
+
+Disable host sleep (`caffeinate -dimsu` or power settings) for long regression
+runs, or have the harness detect wall-clock gaps / suspend and mark affected
+timeouts as environmental rather than product failures. This is a harness/ops
+follow-up, not a pgrust code fix.
