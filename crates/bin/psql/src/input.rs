@@ -6,16 +6,34 @@
 use std::io::{BufRead, BufReader, Read, Write};
 
 enum Source {
-    Stdin(BufReader<std::io::Stdin>),
+    /// Process stdin. `as_file` is true for `-f -`, where C's process_file
+    /// sets pset.inputfile = "<stdin>" (so \prompt uses the file-script path).
+    Stdin {
+        reader: BufReader<std::io::Stdin>,
+        as_file: bool,
+    },
     File(BufReader<std::fs::File>),
+}
+
+fn src_read_line(reader: &mut BufReader<std::io::Stdin>) -> Option<String> {
+    let mut s = String::new();
+    match reader.read_line(&mut s) {
+        Ok(0) | Err(_) => None,
+        Ok(_) => {
+            while s.ends_with('\n') || s.ends_with('\r') {
+                s.pop();
+            }
+            Some(s)
+        }
+    }
 }
 
 impl Source {
     fn read_line(&mut self) -> Option<String> {
         let mut s = String::new();
         let n = match self {
-            Source::Stdin(r) => r.read_line(&mut s),
-            Source::File(r) => r.read_line(&mut s),
+            Source::Stdin { reader, .. } => return src_read_line(reader),
+            Source::File(reader) => reader.read_line(&mut s),
         };
         match n {
             Ok(0) | Err(_) => None,
@@ -44,7 +62,10 @@ impl InputStack {
 
     pub fn stdin() -> Self {
         InputStack {
-            sources: vec![Source::Stdin(BufReader::new(std::io::stdin()))],
+            sources: vec![Source::Stdin {
+                reader: BufReader::new(std::io::stdin()),
+                as_file: false,
+            }],
             history: Vec::new(),
         }
     }
@@ -54,7 +75,10 @@ impl InputStack {
         // Stack pops from the end: push in reverse order.
         for p in paths.iter().rev() {
             if p == "-" {
-                sources.push(Source::Stdin(BufReader::new(std::io::stdin())));
+                sources.push(Source::Stdin {
+                    reader: BufReader::new(std::io::stdin()),
+                    as_file: true,
+                });
             } else {
                 let p = pg_path::canonicalize_path(p);
                 let f = std::fs::File::open(&p).map_err(|e| format!("{p}: {}", io_errmsg(&e)))?;
@@ -89,7 +113,49 @@ impl InputStack {
 
     /// True when the current (top) source is the process's stdin.
     pub fn current_is_stdin(&self) -> bool {
-        matches!(self.sources.last(), Some(Source::Stdin(_)))
+        matches!(self.sources.last(), Some(Source::Stdin { .. }))
+    }
+
+    /// True when C's pset.inputfile would be non-NULL for the current source:
+    /// any `-f`/`\i` file, including `-f -` (whose inputfile is "<stdin>").
+    pub fn current_is_inputfile(&self) -> bool {
+        match self.sources.last() {
+            Some(Source::File(_)) => true,
+            Some(Source::Stdin { as_file, .. }) => *as_file,
+            None => false,
+        }
+    }
+
+    /// gets_fromFile(stdin) for \prompt: read a line from the process's stdin
+    /// source. If this InputStack already owns a buffered stdin source (a
+    /// script piped on stdin or `-f -`), read through that buffer so lines
+    /// aren't lost or reordered; otherwise read process stdin directly.
+    pub fn read_prompt_stdin_line(&mut self) -> Option<String> {
+        for src in self.sources.iter_mut() {
+            if let Source::Stdin { reader, .. } = src {
+                return src_read_line(reader);
+            }
+        }
+        let mut s = String::new();
+        match std::io::stdin().read_line(&mut s) {
+            Ok(0) | Err(_) => None,
+            Ok(_) => {
+                while s.ends_with('\n') || s.ends_with('\r') {
+                    s.pop();
+                }
+                Some(s)
+            }
+        }
+    }
+
+    /// Raw process-stdin bytes for `\copy ... from pstdin` (or a short read).
+    pub fn read_stdin_raw(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        for src in self.sources.iter_mut() {
+            if let Source::Stdin { reader, .. } = src {
+                return reader.read(buf);
+            }
+        }
+        std::io::stdin().read(buf)
     }
 
     /// Plain line read from the current (top) source; None at its EOF.

@@ -1,6 +1,6 @@
 # psql `\pset` and output-format CLI compatibility
 
-Status: W36 deliverable (2026-12-22), extended by W59 (2026-12-22), W61 (2026-12-22), W62 (2026-12-22), W65 (2026-12-22), and W67 (2026-12-22).
+Status: W36 deliverable (2026-12-22), extended by W59 (2026-12-22), W61 (2026-12-22), W62 (2026-12-22), W65 (2026-12-22), W67 (2026-12-22), and W75 (2026-12-22).
 This documents the `\pset` meta-command and the output-format CLI flags
 implemented in the pgrust `psql` port
 (`crates/bin/psql/src/{args.rs,commands.rs,print.rs,main.rs}`), what they
@@ -308,9 +308,112 @@ selected `command.c` handlers are ported:
   scanning supports `OT_FILEPIPE` whole-line options and quote flags; `\o`
   joins `\C`/`\t`/`\x` in trailing-unquoted-semicolon stripping.
 
+### Client-side `\copy`, bounded `\watch`, `\prompt`, `\h`, result variables, `-o` (W75)
+
+W75 ports `copy.c`'s client-side COPY, `command.c`'s watch/prompt/help
+handlers, 18.x result variables, and CLI `-o/--output`:
+
+- **`\copy`** (`parse_slash_copy`/`do_copy` plus `CopyTok` strtokx-style
+  tokenizer): supports `table [(columns)]` (including quoted/schema-qualified
+  names), `(query)`, `BINARY` prefix, `FROM`/`TO`, local files (single-quoted,
+  `~` expansion, lexical canonicalization), `STDIN`/`STDOUT` (current command
+  source / `queryFout`, so inline `\.` data and `\o` interact like C),
+  `PSTDIN`/`PSTDOUT` (process stdin/stdout), and `PROGRAM 'command'` (popen-like
+  `/bin/sh -c`, shell variables set on close). Trailing SQL options are sent
+  literally after `FROM STDIN` / `TO STDOUT`, and the generated `COPY  ...`
+  query text reproduces C's spacing. COPY framing uses `CopyInResponse`/
+  `CopyOutResponse` (text mode line/chunk streaming; file/program streams read
+  raw chunks), suppresses COPY OUT status only when the data sink equals
+  `queryFout` (so `\copy t to file`/`pstdout` under `\o` prints `COPY N` like
+  C, while `\copy t to stdout` suppresses it), drains inline data if the
+  server rejects the COPY before COPY_IN, and reports C's parse/open/directory/
+  program errors (including `child process exited with exit code N`). Result
+  variables for COPY follow C, including suppressed COPY OUT leaving
+  `ROW_COUNT=0`.
+- **`\watch`** (`exec_command_watch`/`do_watch`): accepts unlabeled seconds or
+  `i=`/`interval=`, `c=`/`count=`, `m=`/`min_rows=` (case-sensitive prefixes
+  like C), rejects duplicate/bad/negative/zero values with C's exact
+  diagnostics, defaults to `WATCH_INTERVAL` (initialized to `2`, range-checked
+  on `\set` and restored to `2` on `\unset`), recalls `previous_buf` when the
+  query buffer is empty, resets the query buffer as though for `\r` on both
+  success and error, prepends C's localtime `%c` timestamp title
+  (`[user_title\t]<timebuf> (every %gs)\n` with C `%g` formatting), executes
+  the query repeatedly with per-iteration output/errors/timing, stops on
+  `c=` count, `m=` fewer rows (after printing that result), or query error,
+  and prints do_watch's trailing newline to stdout. `\watch` queries do not
+  update `ERROR`/`SQLSTATE`/`ROW_COUNT` (matching C's `is_watch` guard).
+- **`\prompt`** (`exec_command_prompt`/`simple_prompt_extended`): parses
+  `[TEXT] NAME` with C option semantics, errors `\prompt: missing required
+  argument` / `could not read value for variable` / invalid variable names,
+  warns on extra arguments, and implements both input modes: with
+  `pset.inputfile` non-NULL (`-f file`, `-f -`, `\i`) the prompt text goes to
+  stdout and the value is read from process stdin (through the InputStack's
+  buffered stdin when shared); otherwise it tries `/dev/tty` and falls back to
+  prompt-on-stderr + stdin (empty string on EOF), matching C's piped-stdin
+  behavior.
+- **`\h` / `\help`**: full SQL help corpus captured from PG 18 psql (185
+  command entries in `src/sql_help.txt`, available-help listing in
+  `src/help_topics.txt`). No-arg lists `Available help:`; topics use C's
+  three-pass exact/prefix/first-two-words/first-word matching, multi-block
+  output, exact-match stop, and `No help available for "..."` message;
+  `OT_WHOLE_LINE` strips trailing whitespace/semicolons.
+- **Result variables**: `SetResultVariables` is applied on query result
+  outcomes in order (`ERROR`, `SQLSTATE`, `ROW_COUNT`, sticky
+  `LAST_ERROR_SQLSTATE`/`LAST_ERROR_MESSAGE`), initialized at startup
+  (`LAST_ERROR_*=00000/empty`); `PrintQueryStatus` updates `LASTOID` via
+  `PQoidValue` (INSERT oid field), while `ROW_COUNT` uses `PQcmdTuples`
+  (`INSERT oid count`, `SELECT/UPDATE/DELETE/MERGE/FETCH/MOVE/COPY count`).
+  Suppressed COPY OUT results set `ROW_COUNT=0`; `\gdesc` updates variables on
+  prepare/describe errors, no-column results, and its VALUES query; multi-result
+  last-outcome-wins and sticky last-error behavior follows C.
+- **CLI `-o/--output`**: opened during argv parsing before connecting (like
+  `startup.c setQFout`), supports files, `|pipe`, empty argument = stdout,
+  multiple `-o` order, and exact `psql: error: <path>: <strerror>` exit 1
+  diagnostics; later script `\o` overrides it and closing a replaced pipe
+  updates shell status. `--help` lists `-o, --output=FILENAME`.
+
 ## Tests
 
-Commands run in the worktree `/Users/nx3/ws_outrepo/pgrust-wt/w67-psql-meta`:
+Commands run in the worktree `/Users/nx3/ws_outrepo/pgrust-wt/w75-psql-copy-watch`:
+
+```bash
+cargo test --locked --offline -p psql
+cargo build --locked --offline -p psql
+cargo xtask check test-registry
+cargo fmt -p psql -- --check
+```
+
+Result (W75): `97 passed` unit tests + `65 passed` integration tests, 0
+failed; `cargo build --locked --offline -p psql` succeeds; `cargo xtask check
+test-registry` passes; `cargo fmt -p psql -- --check` passes; `git diff
+--check` passes.
+
+W75 added:
+
+- `commands.rs` unit tests: `\copy` parser tokenizer/`strip_quotes`/
+  `parse_slash_copy` query-shaping (query/schema/column list/binary/program/
+  trailing option whitespace), `\watch` number/title/`%g` format helpers and
+  `WATCH_INTERVAL` range validation, `\h` trailing semicolon stripping.
+- `main.rs` unit tests: `PQcmdTuples` (`cmd_tuples`) and `PQoidValue`
+  (`oid_value`) tag parsing.
+- `help.rs` unit tests: SQL help topic exact/prefix/fallback matching,
+  multi-block output, `*`, no-match message, and no-arg listing.
+- `tests/copy_watch.rs` fake-wire integration tests (registered in
+  `tests/psql_suite.rs`, server implements COPY IN/OUT framing): `\copy`
+  to stdout/file/pstdout/`-o` status suppression, from stdin/file/pstdin/
+  program/program-failure and shell vars, server-error-before-COPY_IN
+  cleanup, parse/open/directory errors, query text and copied bytes;
+  bounded `\watch` count/interval/min_rows/title/previous-query/after-watch
+  `\g`/errors/empty query/argument errors/result-variable isolation;
+  `\prompt` piped stdin with `-f`, `-f -`, EOF, invalid name, extra args,
+  missing arg; result variables across select/error/DML/empty/multi/COPY;
+  `\h` listing/topics/errors; CLI `-o` file/pipe/multiple/empty/override/
+  failure-before-connect.
+- `args.rs`/`tests/argv.rs`: `-o`/`--output` option parsing and acceptance
+  before connect.
+
+Historical commands run in the worktree
+`/Users/nx3/ws_outrepo/pgrust-wt/w67-psql-meta`:
 
 ```bash
 cargo test --locked --offline -p psql
@@ -604,35 +707,73 @@ variants), `PSQL_INTERACTIVE=0`, `PGCLIENTENCODING=UTF8`, `LC_ALL=C`:
   quoted `-n`, extra args), `\cd`/`\getenv`/`\setenv`/`\!` (env set/unset,
   missing args, `=` name error, home/cwd change, shell exit status vars).
 
+### 8. W75 side-by-side commands vs official psql 18.7 on a fake PG wire server
+
+Using official Homebrew `psql` 18.7 and the W75 built pgrust `psql` against
+the disposable Python PG v3 fake wire server (auth OK, ParameterStatus, simple
+queries, Parse/Describe/Sync, COPY IN/OUT framing; `LC_ALL=C`, `TZ=UTC`,
+`PSQL_INTERACTIVE=0`), ran 91 scripts covering `\copy` (stdout/pstdout/file/
+`-o`, stdin/file/pstdin/program, options/query shaping, parse/open/directory/
+program/server-error cleanup, result vars, SQL COPY + `\g`), bounded `\watch`
+(count/interval/min_rows/title/previous query/after-watch `\g`/error/empty/
+argument matrix/`WATCH_INTERVAL` hooks/result-variable isolation), result
+variables (select/error/DML/empty/multi/`\gset`/`\gdesc`/sticky last error),
+`\prompt` (`-f`/`-f -`/stdin script/EOF/invalid/extra/missing), `\h`
+(no-arg/topics/`*`/prefixes/unknown/`\help`), and CLI `-o`
+(file/`--output`/pipe/multiple/empty/bad path/`\o` override/copy):
+
+- **87 / 91 cases byte-identical on stdout, stderr, exit code, and output
+  files.**
+- The 4 remaining differences are all the pre-existing non-interactive
+  `psql:<file>:<line>: error:/warning:` locus prefix when a `-f` script emits
+  a diagnostic (`copy_missing_file_f`, `prompt_extra`, `prompt_invalid_name`,
+  `prompt_eof_f`); the message text itself matches. All `-q`/stdin-script
+  cases without that prefix matched byte-for-byte.
+- Separately verified generated `COPY ...` SQL text for query/schema/quoted/
+  column-list/options/binary forms matches official psql's query bytes sent
+  to the server.
+
 ## Remaining psql compatibility gaps
 
 - `-W/--password` is parsed with a clear unsupported error (interactive
   password prompting is not implemented). No pager is implemented (pager
   options are stored only); terminal `$COLUMNS`/ioctl width detection is not
-  implemented (only `\pset columns` drives widths). CLI `-o/--output` is not
-  wired (use `\o` in scripts); `-W` remains unsupported.
-- Still unimplemented/deliberately unsupported: `\copy`, `\watch`, `\bind` /
-  `\bind_named` / parse/prepared/pipeline extended-query family, `\h`/`\help`,
-  `\prompt` (non-interactive stdin prompt semantics were not ported; left
-  unsupported), `\d` families beyond the current `describe.c` subset,
-  `crosstabview`, large-object meta-commands, and `\getenv`/`\setenv` hook
-  interactions beyond basic env access.
-- W67's `\gdesc` uses the normal simple query path for its `VALUES` query;
-  its timing measures that query (not the combined prepare/describe/exec
-  timing of `DescribeQuery`), and `SetResultVariables`
-  (`ERROR`/`SQLSTATE`/`ROW_COUNT`/`LASTOID`) is not populated by the port
-  (pre-existing gap). `\gset` special-variable detection uses the startup hook
-  name list rather than actual variable hooks.
-- Non-interactive error prefix/locus formatting (the `psql:file:line:` prefix
-  some C diagnostics carry) and psqlrc handling are not fully aligned with C
-  psql; existing behavior was preserved. Extra-argument warnings are
-  implemented for `\pset`, `\H`/`\html`, `\C`, `\T`, `\f`, `\t`, `\x`, `\a`,
-  `\g`/`\gx`, `\gset`, `\gexec`, `\gdesc`, `\o`, `\cd`, `\getenv`, and
-  `\setenv`; other commands still ignore trailing arguments without C's
-  warning. `\if` diagnostics for invalid boolean expressions are reported but
-  do not set `last_error` like C's `pg_log_error` path.
-- Recommended next task: implement `\copy` (client-side COPY with FILE
-  read/write and `PROGRAM`/pipe handling) and a bounded `\watch`
-  (`i=`/`c=`/`m=` parsing plus timestamped repeated execution), then the
-  extended-query/pipeline `\bind` family; these are the remaining large psql
-  regression gaps after W67 closed the `\g`/`\if`/`\o` batch.
+  implemented (only `\pset columns` drives widths; `\h` no-arg listing uses
+  the captured 80-column layout).
+- Still unimplemented/deliberately unsupported: `\bind` / `\bind_named` /
+  parse/prepared/pipeline extended-query family, `\d` families beyond the
+  current `describe.c` subset, `crosstabview`, large-object meta-commands,
+  and `\getenv`/`\setenv` hook interactions beyond basic env access.
+- W75 `\copy` caveats: inline `\copy BINARY ... FROM STDIN` reads the current
+  command source line-by-line (text path) rather than raw binary chunks;
+  raw chunk streaming is used for local files/`PROGRAM`/`pstdin`. Output-file
+  `fclose` errors are not checked (flush errors are). Signal-terminated
+  `PROGRAM` children report the signal number without C's `strsignal` name.
+  `\copy` does not expand variables inside its `OT_WHOLE_LINE` argument
+  (matching C's whole-line scanner).
+- W75 `\watch` caveats: no SIGINT/timer cancellation or pager integration
+  (`PSQL_WATCH_PAGER`), and timestamps use the process C locale rather than
+  calling `setlocale(LC_ALL, "")`; with `LC_ALL=C` output matched official
+  psql byte-for-byte. Other special-variable assign hooks remain beyond
+  `WATCH_INTERVAL`.
+- W75 `\prompt` caveat: when `pset.inputfile` is set, lines read from stdin
+  strip CRLF through the port's line reader (C `gets_fromFile` strips only
+  `\n`); ordinary LF scripts matched.
+- `\gdesc` timing still measures only its `VALUES` query (not combined
+  prepare/describe/exec timing of `DescribeQuery`); result variables are now
+  populated for `\gdesc` outcomes. `\gset` special-variable detection uses the
+  startup hook name list rather than actual variable hooks.
+- Non-interactive error/warning prefix/locus formatting (the
+  `psql:file:line:` prefix some C diagnostics carry) and psqlrc handling are
+  not fully aligned with C psql; existing behavior was preserved. Extra-
+  argument warnings are implemented for `\pset`, `\H`/`\html`, `\C`, `\T`,
+  `\f`, `\t`, `\x`, `\a`, `\g`/`\gx`, `\gset`, `\gexec`, `\gdesc`, `\o`,
+  `\cd`, `\getenv`, `\setenv`, and `\prompt`; other commands still ignore
+  trailing arguments without C's warning. `\if` diagnostics for invalid
+  boolean expressions are reported but do not set `last_error` like C's
+  `pg_log_error` path.
+- Recommended next task: implement the extended-query/pipeline `\bind` /
+  `\bind_named` / `\parse` / `\close_prepared` / `\startpipeline` /
+  `\sendpipeline` / `\syncpipeline` / `\flush` / `\flushrequest` /
+  `\getresults` family; these are the remaining large psql regression gaps
+  after W75 closed `\copy`/`\watch`/`\prompt`/`\h`/`-o`/result variables.

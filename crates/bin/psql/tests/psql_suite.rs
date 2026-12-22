@@ -1,5 +1,7 @@
 #[path = "argv.rs"]
 mod t_argv;
+#[path = "copy_watch.rs"]
+mod t_copy_watch;
 #[path = "meta.rs"]
 mod t_meta;
 #[path = "pset.rs"]
