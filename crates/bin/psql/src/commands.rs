@@ -9,7 +9,7 @@
 //! formats/line styles/xheader widths fail with a clear error rather than
 //! silently rendering the wrong layout.
 
-use std::io::Write as _;
+use std::io::{BufRead as _, Write as _};
 use std::process::Command;
 
 use crate::input::InputStack;
@@ -325,15 +325,17 @@ pub fn exec_meta(st: &mut PsqlState, line: &str, input: &mut InputStack, scan: &
     let mut opt_rest = rest;
     // Pre-scan all options (commands consume what they need). C scans the
     // first argument of \C, \t, \x, and \o with trailing unquoted
-    // semicolons stripped. \o/\g/\gx use OT_FILEPIPE.
+    // semicolons stripped, and every \watch option likewise. \o/\g/\gx use
+    // OT_FILEPIPE. \copy, \h/\help, and \! take the whole rest of the line
+    // (OT_WHOLE_LINE), with no option splitting or chained command.
     let strip_first_semicolon = matches!(cmd, "C" | "t" | "x" | "o" | "out");
+    let strip_watch_semicolon = cmd == "watch";
     let filepipe = matches!(cmd, "o" | "out" | "g" | "gx");
-    // \! takes the whole rest of the line (OT_WHOLE_LINE); backslashes and
-    // spaces are part of the shell command, not further options.
-    if cmd != "!" {
+    let whole_line = cmd == "!" || matches!(cmd, "h" | "help") || cmd.eq_ignore_ascii_case("copy");
+    if !whole_line {
         loop {
             let before = opt_rest;
-            let strip = strip_first_semicolon && opts.is_empty();
+            let strip = (strip_first_semicolon && opts.is_empty()) || strip_watch_semicolon;
             match scan_option_q(&mut opt_rest, &vars, strip, filepipe) {
                 Some((o, q)) => {
                     opts.push(o);
@@ -346,7 +348,7 @@ pub fn exec_meta(st: &mut PsqlState, line: &str, input: &mut InputStack, scan: &
             }
         }
     }
-    let chained = if cmd == "!" {
+    let chained = if whole_line {
         None
     } else {
         opt_rest.strip_prefix('\\').map(|s| s.to_string())
@@ -1241,6 +1243,720 @@ fn cmd_g(
     }
 }
 
+// ------------------------------------------------------------------- \copy
+
+struct CopyOptions {
+    before_tofrom: String,
+    after_tofrom: Option<String>,
+    file: Option<String>,
+    program: bool,
+    psql_inout: bool,
+    from: bool,
+}
+
+/// strtokx() cursor over a mutable copy of the argument string. Mirrors
+/// C's token boundary/whitespace-consumption rules closely enough to
+/// reproduce parse_slash_copy's token stream and trailing option text.
+struct CopyTok {
+    chars: Vec<char>,
+    pos: usize,
+}
+
+impl CopyTok {
+    fn new(s: &str) -> Self {
+        CopyTok {
+            chars: s.chars().collect(),
+            pos: 0,
+        }
+    }
+
+    fn consume_one_ws(&mut self, whitespace: &str) {
+        if self.pos < self.chars.len() && whitespace.contains(self.chars[self.pos]) {
+            self.pos += 1;
+        }
+    }
+
+    fn next(
+        &mut self,
+        whitespace: &str,
+        delim: Option<&str>,
+        quote: Option<&str>,
+        escape: Option<char>,
+        e_strings: bool,
+        del_quotes: bool,
+    ) -> Option<String> {
+        while self.pos < self.chars.len() && whitespace.contains(self.chars[self.pos]) {
+            self.pos += 1;
+        }
+        if self.pos >= self.chars.len() {
+            return None;
+        }
+        let start = self.pos;
+        let c = self.chars[self.pos];
+        if let Some(d) = delim {
+            if d.contains(c) {
+                self.pos += 1;
+                self.consume_one_ws(whitespace);
+                return Some(c.to_string());
+            }
+        }
+        if let Some(qs) = quote {
+            let mut esc = escape;
+            let mut p = self.pos;
+            if e_strings && (c == 'e' || c == 'E') && self.chars.get(p + 1) == Some(&'\'') {
+                esc = Some('\\');
+                p += 1;
+            }
+            if let Some(&q) = self.chars.get(p).filter(|&&ch| qs.contains(ch)) {
+                p += 1;
+                while p < self.chars.len() {
+                    let ch = self.chars[p];
+                    if esc == Some(ch) && p + 1 < self.chars.len() {
+                        p += 2;
+                        continue;
+                    }
+                    if ch == q {
+                        if p + 1 < self.chars.len() && self.chars[p + 1] == q {
+                            p += 2;
+                            continue;
+                        }
+                        p += 1;
+                        break;
+                    }
+                    p += 1;
+                }
+                let raw: String = self.chars[start..p].iter().collect();
+                self.pos = p;
+                self.consume_one_ws(whitespace);
+                if del_quotes {
+                    return Some(strip_quotes(&raw, q, esc));
+                }
+                return Some(raw);
+            }
+        }
+        let mut p = self.pos;
+        while p < self.chars.len() {
+            let ch = self.chars[p];
+            if whitespace.contains(ch) {
+                break;
+            }
+            if let Some(d) = delim {
+                if d.contains(ch) {
+                    break;
+                }
+            }
+            if let Some(q) = quote {
+                if q.contains(ch) {
+                    break;
+                }
+            }
+            p += 1;
+        }
+        let tok: String = self.chars[start..p].iter().collect();
+        self.pos = p;
+        self.consume_one_ws(whitespace);
+        Some(tok)
+    }
+}
+
+/// strip_quotes (stringutils.c).
+fn strip_quotes(s: &str, quote: char, escape: Option<char>) -> String {
+    let mut it = s.chars().peekable();
+    if it.peek() == Some(&quote) {
+        it.next();
+    }
+    let mut out = String::new();
+    while let Some(c) = it.next() {
+        if c == quote {
+            if it.peek() == Some(&quote) {
+                it.next();
+                out.push(quote);
+            } else if it.peek().is_none() {
+                break;
+            } else {
+                out.push(c);
+            }
+        } else if escape == Some(c) {
+            if let Some(n) = it.next() {
+                out.push(n);
+            } else {
+                out.push(c);
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+fn copy_parse_error_at(tok: Option<&str>) -> Option<CopyOptions> {
+    match tok {
+        Some(t) => eprintln!("\\copy: parse error at \"{t}\""),
+        None => eprintln!("\\copy: parse error at end of line"),
+    }
+    None
+}
+
+/// parse_slash_copy (copy.c): parse `\copy ...` into the pieces used to
+/// build `COPY <before> FROM STDIN / TO STDOUT <after>`.
+fn parse_slash_copy(args: Option<&str>) -> Option<CopyOptions> {
+    let Some(args) = args else {
+        eprintln!("\\copy: arguments required");
+        return None;
+    };
+    let mut tk = CopyTok::new(args);
+    macro_rules! tok_or_end {
+        ($e:expr) => {
+            match $e {
+                Some(t) => t,
+                None => return copy_parse_error_at(None),
+            }
+        };
+    }
+    macro_rules! parse_err {
+        ($tok:expr) => {{
+            let t: &str = &$tok;
+            return copy_parse_error_at(Some(t));
+        }};
+    }
+    let mut before = String::new();
+    let mut token = tok_or_end!(tk.next(" \t\n\r", Some(".,()"), Some("\""), None, false, false));
+    if token.eq_ignore_ascii_case("binary") {
+        before.push_str(&token);
+        token = tok_or_end!(tk.next(" \t\n\r", Some(".,()"), Some("\""), None, false, false));
+    }
+    if token.starts_with('(') {
+        let mut parens = 1;
+        while parens > 0 {
+            before.push(' ');
+            before.push_str(&token);
+            token = tok_or_end!(tk.next(" \t\n\r", Some("()"), Some("\"'"), None, true, false));
+            if token.starts_with('(') {
+                parens += 1;
+            } else if token.starts_with(')') {
+                parens -= 1;
+            }
+        }
+    }
+    before.push(' ');
+    before.push_str(&token);
+    token = tok_or_end!(tk.next(" \t\n\r", Some(".,()"), Some("\""), None, false, false));
+    if token.starts_with('.') {
+        before.push_str(&token);
+        token = tok_or_end!(tk.next(" \t\n\r", Some(".,()"), Some("\""), None, false, false));
+        before.push_str(&token);
+        token = tok_or_end!(tk.next(" \t\n\r", Some(".,()"), Some("\""), None, false, false));
+    }
+    if token.starts_with('(') {
+        loop {
+            before.push(' ');
+            before.push_str(&token);
+            token = tok_or_end!(tk.next(" \t\n\r", Some("()"), Some("\""), None, false, false));
+            if token.starts_with(')') {
+                break;
+            }
+        }
+        before.push(' ');
+        before.push_str(&token);
+        token = tok_or_end!(tk.next(" \t\n\r", Some(".,()"), Some("\""), None, false, false));
+    }
+    let from = if token.eq_ignore_ascii_case("from") {
+        true
+    } else if token.eq_ignore_ascii_case("to") {
+        false
+    } else {
+        parse_err!(token);
+    };
+    token = tok_or_end!(tk.next(" \t\n\r", Some(";"), Some("'"), None, false, false));
+    let mut program = false;
+    let mut psql_inout = false;
+    let file: Option<String>;
+    if token.eq_ignore_ascii_case("program") {
+        token = tok_or_end!(tk.next(" \t\n\r", Some(";"), Some("'"), None, false, false));
+        let chars: Vec<char> = token.chars().collect();
+        if chars.len() < 2 || chars[0] != '\'' || chars[chars.len() - 1] != '\'' {
+            parse_err!(token);
+        }
+        let cmd = strip_quotes(&token, '\'', None);
+        program = true;
+        file = Some(cmd);
+    } else if token.eq_ignore_ascii_case("stdin") || token.eq_ignore_ascii_case("stdout") {
+        file = None;
+    } else if token.eq_ignore_ascii_case("pstdin") || token.eq_ignore_ascii_case("pstdout") {
+        psql_inout = true;
+        file = None;
+    } else {
+        let f = strip_quotes(&token, '\'', None);
+        file = Some(expand_tilde(&f));
+    }
+    let after_tofrom = tk.next("", None, None, None, false, false);
+    Some(CopyOptions {
+        before_tofrom: before,
+        after_tofrom,
+        file,
+        program,
+        psql_inout,
+        from,
+    })
+}
+
+fn do_copy(st: &mut PsqlState, args: Option<&str>, input: &mut InputStack) -> bool {
+    let Some(opts) = parse_slash_copy(args) else {
+        return false;
+    };
+    let file = opts.file.as_deref().map(|f| {
+        if opts.program {
+            f.to_string()
+        } else {
+            pg_path::canonicalize_path(f)
+        }
+    });
+    st.copy_in = None;
+    st.copy_out = None;
+    if opts.from {
+        if let Some(file) = file.as_deref() {
+            if opts.program {
+                let spawn = Command::new("/bin/sh")
+                    .arg("-c")
+                    .arg(file)
+                    .stdout(std::process::Stdio::piped())
+                    .spawn();
+                match spawn {
+                    Ok(mut child) => {
+                        let Some(stdout) = child.stdout.take() else {
+                            eprintln!("could not execute command \"{file}\": pipe unavailable");
+                            return false;
+                        };
+                        st.copy_in = Some(crate::CopyInSource::Program {
+                            child,
+                            stdout,
+                            cmd: file.to_string(),
+                        });
+                    }
+                    Err(e) => {
+                        eprintln!(
+                            "could not execute command \"{file}\": {}",
+                            crate::input::io_errmsg(&e)
+                        );
+                        return false;
+                    }
+                }
+            } else {
+                match std::fs::File::open(file) {
+                    Ok(f) => {
+                        if f.metadata().map(|m| m.is_dir()).unwrap_or(false) {
+                            eprintln!("{file}: cannot copy from/to a directory");
+                            return false;
+                        }
+                        st.copy_in = Some(crate::CopyInSource::File {
+                            file: f,
+                            path: file.to_string(),
+                        });
+                    }
+                    Err(e) => {
+                        eprintln!("{file}: {}", crate::input::io_errmsg(&e));
+                        return false;
+                    }
+                }
+            }
+        } else if opts.psql_inout {
+            st.copy_in = Some(crate::CopyInSource::Stdin);
+        }
+    } else if let Some(file) = file.as_deref() {
+        if opts.program {
+            let spawn = Command::new("/bin/sh")
+                .arg("-c")
+                .arg(file)
+                .stdin(std::process::Stdio::piped())
+                .spawn();
+            match spawn {
+                Ok(child) => {
+                    st.copy_out = Some(crate::CopyOutDest::Program {
+                        child,
+                        cmd: file.to_string(),
+                    });
+                }
+                Err(e) => {
+                    eprintln!(
+                        "could not execute command \"{file}\": {}",
+                        crate::input::io_errmsg(&e)
+                    );
+                    return false;
+                }
+            }
+        } else {
+            match std::fs::File::create(file) {
+                Ok(f) => {
+                    if f.metadata().map(|m| m.is_dir()).unwrap_or(false) {
+                        eprintln!("{file}: cannot copy from/to a directory");
+                        return false;
+                    }
+                    st.copy_out = Some(crate::CopyOutDest::File {
+                        file: f,
+                        path: file.to_string(),
+                    });
+                }
+                Err(e) => {
+                    eprintln!("{file}: {}", crate::input::io_errmsg(&e));
+                    return false;
+                }
+            }
+        }
+    } else if opts.psql_inout {
+        st.copy_out = Some(crate::CopyOutDest::Stdout);
+    } else {
+        st.copy_out = Some(crate::CopyOutDest::QueryOut);
+    }
+
+    let mut query = String::from("COPY ");
+    query.push_str(&opts.before_tofrom);
+    if opts.from {
+        query.push_str(" FROM STDIN ");
+    } else {
+        query.push_str(" TO STDOUT ");
+    }
+    if let Some(after) = &opts.after_tofrom {
+        query.push_str(after);
+    }
+    let sent = crate::send_query(st, &query, input, if opts.from { 1 } else { 0 });
+    let fin = crate::finalize_copy_streams(st);
+    sent && fin
+}
+
+// ------------------------------------------------------------------ \watch
+
+fn parse_watch_double(s: &str) -> Option<f64> {
+    if s.is_empty() {
+        return None;
+    }
+    s.parse::<f64>().ok()
+}
+
+fn parse_watch_int(s: &str) -> Option<i32> {
+    if s.is_empty() {
+        return None;
+    }
+    let v = s.parse::<i64>().ok()?;
+    if !(i32::MIN as i64..=i32::MAX as i64).contains(&v) {
+        return None;
+    }
+    Some(v as i32)
+}
+
+fn watch_default_interval(st: &PsqlState) -> f64 {
+    st.vars
+        .get("WATCH_INTERVAL")
+        .and_then(|s| parse_watch_double(s))
+        .filter(|v| *v >= 0.0 && *v <= 1_000_000.0)
+        .unwrap_or(2.0)
+}
+
+/// watch_interval_hook / ParseVariableDouble (variables.c) for
+/// WATCH_INTERVAL: range [0, 1000000].
+fn watch_interval_valid(value: &str) -> bool {
+    if value.is_empty() {
+        eprintln!("invalid input syntax for variable \"WATCH_INTERVAL\"");
+        return false;
+    }
+    match parse_watch_double(value) {
+        Some(v) if !v.is_finite() => {
+            eprintln!("value \"{value}\" is out of range for variable \"WATCH_INTERVAL\"");
+            false
+        }
+        Some(v) if v < 0.0 => {
+            eprintln!(
+                "invalid value \"{value}\" for variable \"WATCH_INTERVAL\": must be greater than 0.00"
+            );
+            false
+        }
+        Some(v) if v > 1_000_000.0 => {
+            eprintln!(
+                "invalid value \"{value}\" for variable \"WATCH_INTERVAL\": must be less than 1000000.00"
+            );
+            false
+        }
+        Some(_) => true,
+        None => {
+            eprintln!("invalid value \"{value}\" for variable \"WATCH_INTERVAL\"");
+            false
+        }
+    }
+}
+
+/// C printf("%g") for the `(every %gs)` watch title.
+#[cfg(unix)]
+fn c_format_g(v: f64) -> String {
+    let mut buf = [0u8; 64];
+    let n = unsafe {
+        libc::snprintf(
+            buf.as_mut_ptr().cast(),
+            buf.len(),
+            b"%g\0".as_ptr().cast(),
+            v,
+        )
+    };
+    if n > 0 {
+        let len = (n as usize).min(buf.len() - 1);
+        return String::from_utf8_lossy(&buf[..len]).into_owned();
+    }
+    format!("{v}")
+}
+
+#[cfg(not(unix))]
+fn c_format_g(v: f64) -> String {
+    format!("{v}")
+}
+
+/// `(every <g>)` timestamp title for one \watch iteration (do_watch).
+fn watch_title(user_title: Option<&str>, sleep_ms: i64) -> String {
+    let mut timebuf = String::new();
+    #[cfg(unix)]
+    unsafe {
+        let mut t: libc::time_t = 0;
+        libc::time(&mut t);
+        let mut tm: libc::tm = std::mem::zeroed();
+        if !libc::localtime_r(&t, &mut tm).is_null() {
+            let mut buf = [0u8; 128];
+            let n = libc::strftime(
+                buf.as_mut_ptr().cast(),
+                buf.len(),
+                b"%c\0".as_ptr().cast(),
+                &tm,
+            );
+            if n > 0 {
+                timebuf = String::from_utf8_lossy(&buf[..n]).into_owned();
+            }
+        }
+    }
+    let every = c_format_g(sleep_ms as f64 / 1000.0);
+    match user_title {
+        Some(t) => format!("{t}\t{timebuf} (every {every}s)\n"),
+        None => format!("{timebuf} (every {every}s)\n"),
+    }
+}
+
+fn cmd_watch(st: &mut PsqlState, opts: &[String], input: &mut InputStack, scan: &mut ScanState) {
+    let mut sleep = watch_default_interval(st);
+    let mut iter: i32 = 0;
+    let mut min_rows: i32 = 0;
+    let mut have_sleep = false;
+    let mut have_iter = false;
+    let mut have_min_rows = false;
+    let mut success = true;
+    for opt in opts {
+        let Some(eq) = opt.find('=') else {
+            if have_sleep {
+                eprintln!("\\watch: interval value is specified more than once");
+                success = false;
+                break;
+            }
+            have_sleep = true;
+            match parse_watch_double(opt) {
+                Some(v) if v >= 0.0 => sleep = v,
+                _ => {
+                    eprintln!("\\watch: incorrect interval value \"{opt}\"");
+                    success = false;
+                    break;
+                }
+            }
+            continue;
+        };
+        let name = &opt[..eq];
+        let val = &opt[eq + 1..];
+        match name {
+            "i" | "interval" => {
+                if have_sleep {
+                    eprintln!("\\watch: interval value is specified more than once");
+                    success = false;
+                    break;
+                }
+                have_sleep = true;
+                match parse_watch_double(val) {
+                    Some(v) if v >= 0.0 => sleep = v,
+                    _ => {
+                        eprintln!("\\watch: incorrect interval value \"{val}\"");
+                        success = false;
+                        break;
+                    }
+                }
+            }
+            "c" | "count" => {
+                if have_iter {
+                    eprintln!("\\watch: iteration count is specified more than once");
+                    success = false;
+                    break;
+                }
+                have_iter = true;
+                match parse_watch_int(val) {
+                    Some(v) if v > 0 => iter = v,
+                    _ => {
+                        eprintln!("\\watch: incorrect iteration count \"{val}\"");
+                        success = false;
+                        break;
+                    }
+                }
+            }
+            "m" | "min_rows" => {
+                if have_min_rows {
+                    eprintln!("\\watch: minimum row count specified more than once");
+                    success = false;
+                    break;
+                }
+                have_min_rows = true;
+                match parse_watch_int(val) {
+                    Some(v) if v > 0 => min_rows = v,
+                    _ => {
+                        eprintln!("\\watch: incorrect minimum row count \"{val}\"");
+                        success = false;
+                        break;
+                    }
+                }
+            }
+            _ => {
+                eprintln!("\\watch: unrecognized parameter \"{opt}\"");
+                success = false;
+                break;
+            }
+        }
+    }
+    if success {
+        let query = scan.query_for_g();
+        if query.is_empty() {
+            eprintln!("\\watch cannot be used with an empty query");
+            success = false;
+        } else {
+            let saved_popt = st.popt.clone();
+            let saved_title = saved_popt.title.clone();
+            let sleep_ms = (sleep * 1000.0) as i64;
+            let mut remaining = iter;
+            loop {
+                let title = watch_title(saved_title.as_deref(), sleep_ms);
+                st.popt.title = Some(title);
+                st.watch_mode = true;
+                let ok = crate::send_query(st, &query, input, -1);
+                st.watch_mode = false;
+                st.popt = saved_popt.clone();
+                if !ok {
+                    success = false;
+                    break;
+                }
+                if remaining != 0 {
+                    remaining -= 1;
+                    if remaining <= 0 {
+                        break;
+                    }
+                }
+                if min_rows > 0 && (st.last_query_rows as i32) < min_rows {
+                    break;
+                }
+                if sleep_ms > 0 {
+                    std::thread::sleep(std::time::Duration::from_millis(sleep_ms as u64));
+                }
+            }
+            st.popt = saved_popt;
+            // do_watch prints a final newline to stdout when no pager is used.
+            println!();
+            let _ = std::io::stdout().flush();
+        }
+    }
+    // exec_command_watch resets the query buffer as though for \r, even
+    // after argument errors or an empty query.
+    scan.reset_buffer();
+    if !success {
+        st.last_error = true;
+    }
+}
+
+// ----------------------------------------------------------------- \prompt
+
+/// simple_prompt_extended(prompt, echo=true): try /dev/tty (prompt to the
+/// tty, line from it); else fall back to stderr prompt + stdin line.
+fn simple_prompt_extended(prompt_text: Option<&str>, input: &mut InputStack) -> String {
+    #[cfg(unix)]
+    {
+        if let (Ok(fin), Ok(mut fout)) = (
+            std::fs::File::open("/dev/tty"),
+            std::fs::OpenOptions::new().write(true).open("/dev/tty"),
+        ) {
+            if let Some(p) = prompt_text {
+                let _ = fout.write_all(p.as_bytes());
+                let _ = fout.flush();
+            }
+            let mut reader = std::io::BufReader::new(fin);
+            let mut s = String::new();
+            return match reader.read_line(&mut s) {
+                Ok(0) | Err(_) => String::new(),
+                Ok(_) => {
+                    while s.ends_with('\n') || s.ends_with('\r') {
+                        s.pop();
+                    }
+                    s
+                }
+            };
+        }
+    }
+    if let Some(p) = prompt_text {
+        let mut err = std::io::stderr();
+        let _ = err.write_all(p.as_bytes());
+        let _ = err.flush();
+    }
+    input.read_prompt_stdin_line().unwrap_or_default()
+}
+
+fn cmd_prompt(st: &mut PsqlState, cmd: &str, opts: &[String], input: &mut InputStack) {
+    if opts.is_empty() {
+        eprintln!("\\{cmd}: missing required argument");
+        st.last_error = true;
+        return;
+    }
+    let (prompt_text, varname) = if opts.len() >= 2 {
+        (Some(opts[0].as_str()), opts[1].as_str())
+    } else {
+        (None, opts[0].as_str())
+    };
+    let value: Option<String>;
+    if input.current_is_inputfile() {
+        if let Some(p) = prompt_text {
+            print!("{p}");
+            let _ = std::io::stdout().flush();
+        }
+        match input.read_prompt_stdin_line() {
+            Some(line) => value = Some(line),
+            None => {
+                eprintln!("\\{cmd}: could not read value for variable");
+                st.last_error = true;
+                return;
+            }
+        }
+    } else {
+        value = Some(simple_prompt_extended(prompt_text, input));
+    }
+    if let Some(v) = value {
+        if !set_variable_checked(&mut st.vars, varname, Some(v)) {
+            st.last_error = true;
+            return;
+        }
+    }
+    warn_extra_args(cmd, opts, 2);
+}
+
+// --------------------------------------------------------------------- \h
+
+fn strip_help_trailing(rest: &str) -> &str {
+    let b = rest.as_bytes();
+    let mut end = b.len();
+    while end > 0 && (b[end - 1] == b';' || b[end - 1].is_ascii_whitespace()) {
+        end -= 1;
+    }
+    &rest[..end]
+}
+
+fn cmd_help(raw_rest: &str) {
+    let topic = strip_help_trailing(raw_rest.trim_start());
+    print!("{}", help::help_sql(topic));
+    let _ = std::io::stdout().flush();
+}
+
 fn dispatch(
     st: &mut PsqlState,
     cmd: &str,
@@ -1258,7 +1974,13 @@ fn dispatch(
         }
         return;
     }
-    match cmd {
+    // C's exec_command matches \copy case-insensitively (pg_strcasecmp).
+    let dcmd = if cmd.eq_ignore_ascii_case("copy") {
+        "copy"
+    } else {
+        cmd
+    };
+    match dcmd {
         "q" | "quit" => st.quit = true,
         "pset" => match opts.first() {
             None => print_pset_list(&st.popt),
@@ -1403,6 +2125,12 @@ fn dispatch(
             _ => {
                 let name = opts[0].clone();
                 let value = opts[1..].concat();
+                if name == "WATCH_INTERVAL" {
+                    if !watch_interval_valid(&value) {
+                        st.last_error = true;
+                        return;
+                    }
+                }
                 st.vars.insert(name, value);
             }
         },
@@ -1412,7 +2140,12 @@ fn dispatch(
                 st.last_error = true;
             }
             Some(n) => {
-                st.vars.remove(n.as_str());
+                if n == "WATCH_INTERVAL" {
+                    // watch_interval_substitute_hook restores "2".
+                    st.vars.insert(n.clone(), "2".to_string());
+                } else {
+                    st.vars.remove(n.as_str());
+                }
             }
         },
         "i" | "include" => match opts.first() {
@@ -1503,6 +2236,19 @@ fn dispatch(
                 st.last_error = true;
             }
         }
+        "copy" => {
+            let args = if raw_rest.trim().is_empty() {
+                None
+            } else {
+                Some(raw_rest)
+            };
+            if !do_copy(st, args, input) {
+                st.last_error = true;
+            }
+        }
+        "watch" => cmd_watch(st, opts, input, scan),
+        "prompt" => cmd_prompt(st, cmd, opts, input),
+        "h" | "help" => cmd_help(raw_rest),
         "o" | "out" => {
             let fname = opts.first().map(|f| expand_tilde(f));
             match crate::open_query_output(fname.as_deref()) {
@@ -1597,8 +2343,7 @@ fn dispatch(
         }
         // Deliberately-unsupported psql features (documented in README):
         // clean message, no half implementation.
-        "copy" | "crosstabview" | "h" | "help" | "lo_import" | "lo_export" | "lo_list"
-        | "lo_unlink" => {
+        "crosstabview" | "lo_import" | "lo_export" | "lo_list" | "lo_unlink" => {
             eprintln!("\\{cmd}: not supported by this psql port yet");
             st.last_error = true;
         }
@@ -2023,5 +2768,122 @@ mod tests {
         for (param, want) in cases {
             assert_eq!(pset_value_string(param, &p), want, "{param}");
         }
+    }
+
+    #[test]
+    fn parse_copy_builds_c_shaped_before_after_and_targets() {
+        let o = parse_slash_copy(Some("t from 'f'")).expect("parse");
+        assert_eq!(o.before_tofrom, " t");
+        assert_eq!(o.after_tofrom, None);
+        assert_eq!(o.file.as_deref(), Some("f"));
+        assert!(o.from && !o.program && !o.psql_inout);
+
+        let o = parse_slash_copy(Some("( select 1 ) to stdout with (format csv)")).unwrap();
+        assert_eq!(o.before_tofrom, " ( select 1 )");
+        assert_eq!(o.after_tofrom.as_deref(), Some("with (format csv)"));
+        assert_eq!(o.file, None);
+        assert!(!o.from && !o.psql_inout);
+
+        let o = parse_slash_copy(Some("public.t (a, \"B\") from stdin with (format csv)")).unwrap();
+        assert_eq!(o.before_tofrom, " public.t ( a, \"B\" )");
+        assert_eq!(o.after_tofrom.as_deref(), Some("with (format csv)"));
+        assert_eq!(o.file, None);
+        assert!(o.from);
+
+        let o = parse_slash_copy(Some("binary t from pstdin")).unwrap();
+        assert_eq!(o.before_tofrom, "binary t");
+        assert!(o.from && o.psql_inout);
+
+        let o = parse_slash_copy(Some("schema.t to program 'cat > f'")).unwrap();
+        assert_eq!(o.before_tofrom, " schema.t");
+        assert_eq!(o.file.as_deref(), Some("cat > f"));
+        assert!(o.program && !o.from);
+
+        let o = parse_slash_copy(Some("t from 'f'   with (format text)")).unwrap();
+        assert_eq!(o.before_tofrom, " t");
+        // Only one whitespace char is consumed after the filename token, so
+        // the extra spaces stay in the remainder like strtokx.
+        assert_eq!(o.after_tofrom.as_deref(), Some("  with (format text)"));
+    }
+
+    #[test]
+    fn parse_copy_tokenizer_and_strip_quotes_match_stringutils() {
+        let mut tk = CopyTok::new("a.b(c, \"D\")");
+        assert_eq!(
+            tk.next(" \t\n\r", Some(".,()"), Some("\""), None, false, false)
+                .as_deref(),
+            Some("a")
+        );
+        assert_eq!(
+            tk.next(" \t\n\r", Some(".,()"), Some("\""), None, false, false)
+                .as_deref(),
+            Some(".")
+        );
+        assert_eq!(
+            tk.next(" \t\n\r", Some(".,()"), Some("\""), None, false, false)
+                .as_deref(),
+            Some("b")
+        );
+        assert_eq!(
+            tk.next(" \t\n\r", Some(".,()"), Some("\""), None, false, false)
+                .as_deref(),
+            Some("(")
+        );
+        // Inside a column list C tokenizes with delim "()", so commas stay
+        // part of the token.
+        assert_eq!(
+            tk.next(" \t\n\r", Some("()"), Some("\""), None, false, false)
+                .as_deref(),
+            Some("c,")
+        );
+        assert_eq!(
+            tk.next(" \t\n\r", Some("()"), Some("\""), None, false, false)
+                .as_deref(),
+            Some("\"D\"")
+        );
+        assert_eq!(
+            tk.next(" \t\n\r", Some("()"), Some("\""), None, false, false)
+                .as_deref(),
+            Some(")")
+        );
+        assert_eq!(strip_quotes("'a''b'", '\'', None), "a'b");
+        assert_eq!(strip_quotes("'plain'", '\'', None), "plain");
+        assert_eq!(strip_quotes("unquoted", '\'', None), "unquoted");
+    }
+
+    #[test]
+    fn watch_number_and_title_helpers_match_c_parsing() {
+        assert_eq!(parse_watch_double("0.25"), Some(0.25));
+        assert_eq!(parse_watch_double("1e2"), Some(100.0));
+        assert_eq!(parse_watch_double("abc"), None);
+        assert_eq!(parse_watch_double(""), None);
+        assert_eq!(parse_watch_int("10"), Some(10));
+        assert_eq!(parse_watch_int("0"), Some(0));
+        assert_eq!(parse_watch_int("1x"), None);
+        assert_eq!(parse_watch_int(""), None);
+        assert_eq!(c_format_g(0.0), "0");
+        assert_eq!(c_format_g(2.0), "2");
+        assert_eq!(c_format_g(0.25), "0.25");
+        assert_eq!(c_format_g(1.234_567_89), "1.23457");
+        let t = watch_title(None, 250);
+        assert!(t.ends_with(" (every 0.25s)\n"), "{t}");
+        let t = watch_title(Some("My Title"), 0);
+        assert!(t.starts_with("My Title\t"), "{t}");
+        assert!(t.ends_with(" (every 0s)\n"), "{t}");
+        assert!(watch_interval_valid("2"));
+        assert!(watch_interval_valid("0"));
+        assert!(watch_interval_valid("1000000"));
+        assert!(!watch_interval_valid("-1"));
+        assert!(!watch_interval_valid("1000001"));
+        assert!(!watch_interval_valid("abc"));
+        assert!(!watch_interval_valid(""));
+        assert!(!watch_interval_valid("1e500"));
+    }
+
+    #[test]
+    fn help_topic_trailing_strip_matches_whole_line_semicolon_rule() {
+        assert_eq!(strip_help_trailing("copy;  "), "copy");
+        assert_eq!(strip_help_trailing("select ; ;"), "select");
+        assert_eq!(strip_help_trailing("create table"), "create table");
     }
 }

@@ -327,6 +327,8 @@ fn output_format_and_password_flags_are_accepted_before_connect() {
         &["-P", "format=latex-longtable"],
         &["-P", "format=troff-ms"],
         &["-H", "-T", "class=x"],
+        &["-o", "/dev/null"],
+        &["--output=/dev/null"],
     ];
     for case in cases {
         let mut args = case.to_vec();
