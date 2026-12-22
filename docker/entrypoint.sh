@@ -344,7 +344,7 @@ _pg_want_help() {
 		case "$arg" in
 			# postgres --help | grep 'then exit'
 			# leaving out -C on purpose since it always fails and is unhelpful:
-			# postgres: could not access the server configuration file "/var/lib/postgresql/data/postgresql.conf": No such file or directory
+			# postgres: could not access the server configuration file "$PGDATA/postgresql.conf": No such file or directory
 			-'?'|--help|--describe-config|-V|--version)
 				return 0
 				;;

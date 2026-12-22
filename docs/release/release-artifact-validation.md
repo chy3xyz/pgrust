@@ -191,10 +191,9 @@ the highest required symbol version as **`GLIBC_2.34`** (versions seen:
 `fast-profile` binaries also max out at `GLIBC_2.34`. This matches README's
 "glibc 2.34 or newer" claim for binaries built in Debian 12 (`rust:1.96-bookworm`,
 glibc 2.36). The `build.rs` note about Ubuntu 24.04 needing `GLIBC_2.38`
-still applies to the workflow's current `ubuntu-24.04` runners: the release
-workflow must move Linux builds into a pinned Debian 12 (or otherwise
-glibc<=2.34) container, or update the README contract. See
-[`process.md`](process.md) §1 blocker #6.
+applied to the workflow's old `ubuntu-24.04` runners; W60 moved the Linux
+release jobs into the pinned Debian 12 container and added a fail-closed
+`GLIBC_<=2.34` check (see §7). See [`process.md`](process.md) §1 blocker #6.
 
 ### 2.2 Live smoke from the release binary
 
@@ -364,13 +363,14 @@ while `initdb` is identical; the build directory path (`/src` vs `/repo`) is
 the likely cause. That is concrete evidence for the reproducibility gap
 (path remapping remains TODO, see `supply-chain.md` §7).
 
-Notable docs mismatch (not edited here: outside W57 file scope): the pinned
+Notable docs mismatch (resolved by W60; see §7): the pinned
 `postgres:18`/`postgres@sha256:f1ea...` base sets
 `PGDATA=/var/lib/postgresql/18/docker` and `VOLUME /var/lib/postgresql`,
 but `README.md` ("same data volume at `/var/lib/postgresql/data`") and the
-comment at the end of `Dockerfile` still say `PGDATA=/var/lib/postgresql/data`.
+comment at the end of `Dockerfile` still said `PGDATA=/var/lib/postgresql/data`.
 Operators mounting `/var/lib/postgresql/data` would not hit the actual
-`PGDATA`; README/Dockerfile comment should be corrected in a follow-up.
+`PGDATA`; W60 corrected README, `Dockerfile`, and the stale `docker/entrypoint.sh`
+comment to document the PostgreSQL 18 layout.
 
 ## 5. Bugs found and fixes
 
@@ -380,21 +380,20 @@ Operators mounting `/var/lib/postgresql/data` would not hit the actual
   `.sha256` sidecar, internal/aggregate `SHA256SUMS`, and `BUILD_INFO.json`
   all behaved as documented for both `fast-profile` and `release` inputs and
   leading-`v` version normalization. `dirty-refusal.log` saved.
-- **`.github/workflows/release.yml`:** not edited. YAML parses and
-  `actionlint` passes. No command/argument bug found in this validation; the
-  known gaps are runner glibc (Ubuntu 24.04 vs Debian 12 container), smoke
-  scope (`--version` only in workflow vs full live smoke verified here), and
-  the documented TODO signing/SBOM/provenance/Docker jobs.
-- **`Dockerfile` / `docker/entrypoint.sh`:** not edited; runtime assumptions
-  validated (see §4). Pre-existing shellcheck warnings in `entrypoint.sh`
-  are upstream-port style warnings, not functional failures. Follow-up:
-  README and the Dockerfile comment still document the pre-PG18
-  `/var/lib/postgresql/data` path while the pinned base actually uses
-  `PGDATA=/var/lib/postgresql/18/docker` (`VOLUME /var/lib/postgresql`).
+- **`.github/workflows/release.yml`:** not edited by W57 (validated as-is;
+  YAML and `actionlint` pass). W60 subsequently hardened it for the glibc
+  floor and live smoke scope; see §7.
+- **`Dockerfile` / `docker/entrypoint.sh`:** W57 validated runtime
+  assumptions without editing them. W60 corrected the PGDATA/volume docs
+  (README, `Dockerfile` comment, stale `docker/entrypoint.sh` comment) to
+  match the pinned PostgreSQL 18 base image; see §7. Pre-existing shellcheck
+  warnings in `entrypoint.sh` are upstream-port style warnings, not
+  functional failures.
 - **Docs:** added this evidence record and updated
   [`process.md`](process.md) / [`supply-chain.md`](supply-chain.md) status
   notes so the glibc-floor and reproducibility claims reflect measured
   Debian 12 results while keeping the Ubuntu 24.04 runner caveat visible.
+  W60 later hardened the workflow and corrected the PGDATA docs; see §7.
 
 ## 6. Remaining release blockers
 
@@ -404,33 +403,141 @@ Operators mounting `/var/lib/postgresql/data` would not hit the actual
    `MANIFEST.txt` generation are untested on Actions.
 2. **Linux x86_64 not built/validated** locally (only aarch64); no x86_64
    ELF/glibc check or live smoke.
-3. **glibc-floor/build-runner mismatch:** release workflow builds on
-   `ubuntu-24.04` (glibc 2.39; build.rs notes `GLIBC_2.38` symbols), while
-   README promises glibc 2.34+. Move Linux builds to a pinned Debian 12
-   container (validated here yields max `GLIBC_2.34`), or update README.
-   `dist` was built/live-smoked outside Docker; a cold Docker `dist` build
-   (~6–8 min estimate) and multi-arch buildx are not recorded here.
+3. **glibc-floor/build-runner mismatch (workflow fixed in W60):** W60 moved
+   release Linux builds from `ubuntu-24.04` (glibc 2.39; build.rs notes
+   `GLIBC_2.38` symbols) into the digest-pinned Debian 12 container used in
+   §1–§3 and added a fail-closed `GLIBC_<=2.34` symbol check. Local x86_64
+   validation and a hosted workflow run are still missing. `dist` was
+   built/live-smoked outside Docker; a cold Docker `dist` build (~6–8 min
+   estimate) and multi-arch buildx are not recorded here.
 4. **macOS signing/notarization** absent; current artifacts are ad-hoc signed
    only. Apple Developer ID secrets/automation still TODO.
 5. **SBOM and signed provenance** absent (no validated attached SBOM, no
    Sigstore/SLSA attestations); `cargo-deny`/`cargo-audit` are wired
    fail-closed but have no hosted run evidence yet.
 6. **Docker publishing automation / digest recording** absent; `RUST_IMAGE`
-   (`rust:1.96.0-bookworm`) is still tag-pinned, not digest-pinned; image
-   lacks container SBOM/provenance and AGPL license/notice metadata; no
-   multi-arch build/push workflow. A local release-profile `docker build`
-   and image/entrypoint smoke passed (§4.3); the default `dist` profile build
-   inside Docker and multi-arch/hosted publishing remain unvalidated.
-   README/Dockerfile comment still name the wrong `PGDATA` path for the
-   pinned PostgreSQL 18 base image (§4.3).
+   (`rust:1.96.0-bookworm`) in `Dockerfile` is still tag-pinned, not
+   digest-pinned (the release workflow's Linux build jobs do use the
+   digest-pinned Debian 12 image, W60); image lacks container SBOM/provenance
+   and AGPL license/notice metadata; no multi-arch build/push workflow. A
+   local release-profile `docker build` and image/entrypoint smoke passed
+   (§4.3); the default `dist` profile build inside Docker and multi-arch/hosted
+   publishing remain unvalidated. README/Dockerfile PGDATA/volume docs were
+   corrected to the PG18 layout (`PGDATA=/var/lib/postgresql/18/docker`,
+   `VOLUME /var/lib/postgresql`) in W60 (§7).
 7. **Artifact matrix drift:** README lists PGO/tuned artifacts
    (`linux-x86_64-znver3`, `linux-aarch64-neoverse-v2`) and macOS
    x86_64/universal; the workflow only builds Linux x86_64/aarch64 and macOS
    arm64, and the referenced PGO builder scripts are absent.
-8. **Workflow smoke scope:** workflow still runs only `--version` checks;
-   the full unpacked `initdb` → server → `psql` smoke validated here should
-   be added to the workflow for each target.
+8. **Workflow smoke scope (addressed in W60, unexecuted):** W60 added the
+   full unpacked `initdb` → server → `psql SELECT version()` plus SQL/columnar
+   smoke (with cleanup) to the release workflow's Linux and macOS build jobs;
+   the command was simulated locally against the W57 release tarball, but the
+   hosted workflow run is still pending.
 9. **Preserved known gaps from `process.md` §1:** W1 proof ledger/release-gate
    proofs, isolation-overlay runner, live crash-sim/fuzz drills, broader
    test/sanitizer lanes, repository tag protection/protected release
    environment/Action SHA pinning.
+
+## 7. W60 release workflow hardening and Docker PGDATA docs (2026-12-22)
+
+W60 updated `.github/workflows/release.yml`, Docker docs, and the release
+runbooks based on the W57 findings above. The hosted workflow is still
+**unexecuted**: no tag was created, no dispatch was sent, and these are local
+static/command-level validations only.
+
+### 7.1 Workflow changes
+
+- Split the single mixed matrix job into `build-linux` (matrix
+  `linux-x86_64` on `ubuntu-24.04`, `linux-aarch64` on `ubuntu-24.04-arm`)
+  and `build-macos` (`macos-arm64` on `macos-15`, unchanged Rust action).
+- `build-linux` runs inside the digest-pinned Debian 12 image
+  `rust@sha256:a339861ae23e9abb272cea45dfafde21760d2ce6577a70f8a926153677902663`
+  (same digest validated in §1–§3; multi-arch manifest list includes
+  amd64/arm64), installs build deps
+  (`build-essential ca-certificates git libre2-dev perl pkg-config`), and
+  installs the exact `rustc 1.96.0` toolchain via `rustup` (the image's
+  default toolchain reports 1.96.1, so a fail-closed `rustc --version` check
+  enforces 1.96.0 per `rust-toolchain.toml`). Builds remain
+  `--profile dist --locked -p main_main -p initdb -p psql --features
+  main_main/full` with `CARGO_INCREMENTAL=0 TZ=UTC LC_ALL=C`.
+- Added a Linux-only `objdump -T` glibc floor check rejecting any required
+  symbol newer than `GLIBC_2.34`; packaging, artifact names, aggregate
+  `SHA256SUMS`/`MANIFEST.txt`, draft release logic, and upload names
+  (`release-<platform>`) are unchanged.
+- Replaced the `--version`-only tarball smoke with a live check after
+  extraction: sidecar/internal `SHA256SUMS`, layout assertions,
+  `postgres`/`initdb`/`psql --version`, `initdb --no-locale --encoding UTF8
+  -U postgres -A trust`, server start with README runtime stack/baseline
+  (`ulimit -s 65520`, `RUST_MIN_STACK=33554432`, `io_method=sync`,
+  `max_stack_depth=60000`, `shared_buffers=16MB`, private socket dir), wait
+  for readiness, `SELECT version()` assertions (pgrust version + build id),
+  a table create/insert/select check, and in-place `pgrcolumnar` access method
+  create/insert/update/delete/select, followed by SIGINT shutdown and
+  `trap` cleanup. Linux runs the smoke as an unprivileged `pgrust` user via
+  `runuser` because pgrust refuses to start as root (GitHub container jobs
+  default to root); macOS runs it as the normal runner user.
+
+### 7.2 PGDATA/volume documentation fix
+
+Verified the pinned base image directly (local cached image, no rebuild):
+
+```sh
+docker image inspect postgres@sha256:f1ea2a1a4fb7b68d4836be1fdcb8a6466a89b072158bf9d97663600538c294c5 \
+  --format '{{json .Config.Env}} {{json .Config.Volumes}}'
+# ... "PGDATA=/var/lib/postgresql/18/docker", PG_MAJOR=18,
+# PG_VERSION=18.6-1.pgdg12+2; {"/var/lib/postgresql":{}}
+docker run --rm postgres@sha256:f1ea...c294c5 env | grep '^PG'
+# PGDATA=/var/lib/postgresql/18/docker, PG_MAJOR=18, PG_VERSION=18.6-1.pgdg12+2
+```
+
+Chose to match official PostgreSQL 18 behavior rather than override `ENV
+PGDATA` (no Dockerfile runtime ENV change). Updated `Dockerfile` comment,
+`README.md` Docker section, `docs/release/process.md`, and the stale
+`docker/entrypoint.sh` comment to state `VOLUME /var/lib/postgresql` and
+`PGDATA=/var/lib/postgresql/18/docker`, and to tell operators to mount
+`/var/lib/postgresql` (not the pre-PG18 `/var/lib/postgresql/data`).
+
+### 7.3 Local validation performed
+
+- YAML/actionlint: `ruby -ryaml` parse and `actionlint
+  .github/workflows/*.yml` pass. Extracted step scripts pass `bash -n`,
+  shellcheck (`-s bash`), and `/bin/bash -n` under macOS bash 3.2.
+- Doc paths: `python3 scripts/ci/check_doc_paths.py` passes.
+- PGDATA base-image inspection as above.
+- Exact workflow smoke step simulation: extracted the `build-linux` smoke
+  `run:` script from the YAML and executed it inside a fresh
+  `rust@sha256:a339861...` container mounted read-only with the W57 release
+  tarball (`pgrust-0.4-beta-linux-aarch64.tar.gz`, commit `40a2cf0`,
+  `PGRUST_BUILD_ID=40a2cf0`) as unprivileged `pgrust` (via `runuser`). Result:
+  **PASS** — `server version: PostgreSQL 18.6 (pgrust 0.4-beta, build
+  40a2cf0) on aarch64-unknown-linux-gnu, 64-bit`, two `t` assertions (SQL +
+  columnar), clean SIGINT wait status 0, `SMOKE_OK`.
+- This simulation caught two issues fixed in the workflow: the Rust `psql`
+  port rejects the PostgreSQL client's `-w` flag (removed), and running
+  `initdb`/the server as root fails (hence the `runuser -u pgrust` Linux
+  path).
+- Glibc check simulation: ran the extracted `objdump -T` check against the
+  extracted W57 release tarball in the pinned container; `postgres`, `initdb`,
+  and `psql` each reported max `GLIBC_2.34` (PASS).
+- Not performed locally: full GitHub Actions run, full cargo rebuild in the
+  workflow container (W57 already built release/dist there), Linux x86_64
+  build/smoke, or an actual macOS-arm64 smoke run (only macOS bash 3.2
+  syntax checks; W57/W60 tarballs are Linux aarch64).
+
+### 7.4 Remaining GA TODOs after W60
+
+- First hosted `.github/workflows/release.yml` execution from a tag ref
+  (draft release path, artifact upload/download, aggregate manifest).
+- Linux x86_64 build, glibc floor (`<= 2.34`), and unpacked live smoke
+  evidence on the oldest supported distro; macOS arm64 workflow smoke.
+- macOS Developer ID signing + notarization automation/secrets.
+- Validated SBOM attachment and signed provenance/SLSA attestations.
+- Docker multi-arch publish workflow, digest recording, container
+  SBOM/provenance, AGPL license/notice metadata, and `Dockerfile` `RUST_IMAGE`
+  digest pinning; default `dist` Docker build remains unrecorded.
+- Path-reproducibility gap: Docker-built `postgres` hash (`/src`) still
+  differs from worktree release binary (`/repo`); add `--remap-path-prefix`
+  (or equivalent) verification.
+- Pinned/versioned build package set inside the Linux container and broader
+  PGO/tuned/macOS-x86_64/universal artifact gaps (unchanged from §6).

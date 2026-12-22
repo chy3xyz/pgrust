@@ -107,7 +107,11 @@ RUN chmod 0755 /usr/local/bin/postgres /usr/local/bin/initdb /usr/local/bin/dock
 ENV PGRUST_PGSHAREDIR=/usr/local/bin/share \
     RUST_MIN_STACK=33554432
 
-# Inherited from the PostgreSQL base image:
+# Inherited from the PostgreSQL 18 base image:
 #   ENTRYPOINT ["docker-entrypoint.sh"]
 #   CMD ["postgres"]
-#   PGDATA=/var/lib/postgresql/data
+#   PGDATA=/var/lib/postgresql/18/docker
+#   VOLUME /var/lib/postgresql
+# The mount point is /var/lib/postgresql (the official PostgreSQL 18 layout,
+# with the cluster directory under /var/lib/postgresql/18/docker), not the
+# pre-PG18 /var/lib/postgresql/data path.
