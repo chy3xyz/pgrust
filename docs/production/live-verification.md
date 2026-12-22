@@ -48,12 +48,14 @@ Modes are selected with `--modes` (comma-separated; default `all`):
 | `health` | `deploy/monitoring/healthcheck.sh --json` against the live cluster, asserting exit 0 and `"status": "healthy"` | FAILs on non-healthy exit/status; disk thresholds are relaxed to 99/100 to avoid disposable-host disk noise. |
 | `backup-restore` | `scripts/ops/backup_logical.sh` against the pgrust server, then `scripts/ops/restore_drill.sh --mode local` into a disposable native PostgreSQL 18 cluster with row-count, UTF-8 value, marker, and checksum assertions | SKIPs with the exact reason when official PostgreSQL 18 tools (`pg_dump`, `pg_restore`, `initdb`, `postgres`, `psql`) are unavailable via `--pg-bin`, `PG_BIN`, or `initdb` on `PATH`. Fails if the tools are present and any step fails. |
 | `pitr` | Default: invokes `scripts/ops/pitr_drill.sh --source-flavor pgrust` without the experimental flag, asserts the gate exits 3, then SKIPs the gated pgrust PITR path. With `--experimental-pgrust-pitr`: starts a second disposable pgrust cluster with `wal_level=logical` and local WAL archiving, then runs the gated `pitr_drill.sh --source-flavor pgrust --experimental-pgrust` cross-check into a native PG18 restore target. | Default SKIP is explicit and never reported as PASS. Experimental mode FAILs honestly if archiving, `pg_basebackup`, recovery, or verification fails; it is **not production evidence**. SKIPs if official PG18 tools are absent. |
+| `self-pitr` | Default: invokes `scripts/ops/pitr_drill.sh --source-flavor pgrust --target-flavor pgrust --target-pg-bin <bin-dir>` without the experimental flag, asserts the target gate exits 3 with the expected message, then SKIPs. With `--experimental-pgrust-pitr`: starts a disposable pgrust source (`wal_level=logical`, local archiving) using the built artifact's `initdb`/`postgres`/`psql`, requires official PG18 `pg_basebackup`/`pg_verifybackup`/`psql`, and runs pgrust-source -> pgrust-target `pitr_drill.sh --source-flavor pgrust --target-flavor pgrust --experimental-pgrust` for (1) fresh basebackup + `--target-time now`, (2) reused basebackup + `--target-lsn`, plus (3) missing-segment, (4) target-before-backup (`2000-01-01`), and (5) failing `archive_command` (`false`, `--archive-wait 2`) negatives that must exit 1. | Default gate SKIP is explicit and never reported as PASS. If the narrower official PG18 tools (`pg_basebackup`, `pg_verifybackup`, official `psql`) are unavailable, the experimental mode SKIPs with the exact reason (overall `PASS_WITH_SKIPS`, not PASS for the drill). FAILs if any happy path or expected negative misbehaves. **Experimental, not production evidence**; never part of PR gates. |
 | `supervisor` | `deploy/supervisor/pgrust-supervisor.sh --check` against the initialized disposable data directory | Cheap configuration/binary/share/stack check only; no server is started under the supervisor and no crash/restart drill is claimed. |
 | `soak` | Nothing | Always SKIPped with a documented reason: a sustained connection/RSS soak is not a cheap smoke check. Use `scripts/soak/connection_soak.sh` and `docs/production/soak-and-connection-testing.md` separately. |
 
 The core, columnar, health, backup/restore, and supervisor steps all run
 against the same disposable cluster (with backup/restore and experimental PITR
-using their own disposable native PG18 targets). Typical runtime for the
+using their own disposable native PG18 targets; experimental `self-pitr` uses
+its own disposable pgrust source and target). Typical runtime for the
 default live set is expected to be well under 90 seconds when binaries and
 PG18 tools are available; the long soak, replication, and failover drills are
 deliberately out of scope.
@@ -132,6 +134,12 @@ scripts/ci/live-pgrust-drills.sh --bin-dir target/release --keep
 # Explicitly opt into the gated experimental pgrust PITR cross-check
 scripts/ci/live-pgrust-drills.sh \
   --bin-dir target/release --modes pitr --experimental-pgrust-pitr
+
+# Explicitly opt into the gated experimental pgrust source -> pgrust target
+# self-restore drill (needs official PG18 pg_basebackup/pg_verifybackup/psql)
+scripts/ci/live-pgrust-drills.sh \
+  --bin-dir target/release --pg-bin /usr/lib/postgresql/18/bin \
+  --modes self-pitr --experimental-pgrust-pitr
 ```
 
 Options: `--bin-dir DIR`, `--pg-bin DIR`, `--modes LIST`, `--timeout SECONDS`
@@ -220,6 +228,57 @@ failover, upgrade drill, and full columnar/compaction tests remain unexecuted;
 official PostgreSQL 18.7 tools were used for backup/restore into native PG18
 only and are not pgrust server evidence.
 
+### W116 live self-PITR harness validation (Linux arm64 Docker, 2026-12-22)
+
+`--modes self-pitr --experimental-pgrust-pitr` was executed in a disposable
+Docker `postgres:18` container (image `sha256:5bf055c7e002b432aea71501b03b09c53097f68e4456a87529efb48637fae579`)
+on the host, against the W109 Linux arm64 fast-profile artifact
+(`/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w109-current/bin`, built from
+`7b966c5883`) and official PG18.7 tools at `/usr/lib/postgresql/18/bin`.
+Commands:
+
+```bash
+docker exec w116-pitr bash -lc 'cd /repo && bash scripts/ci/live-pgrust-drills.sh \
+  --bin-dir /art --pg-bin /usr/lib/postgresql/18/bin --modes self-pitr \
+  --experimental-pgrust-pitr --timeout 60 --keep \
+  --report /out/self-pitr-report.md --json-report /out/self-pitr-report.json'
+docker exec w116-pitr bash -lc 'cd /repo && bash scripts/ci/live-pgrust-drills.sh \
+  --bin-dir /art --pg-bin /usr/lib/postgresql/18/bin --modes self-pitr \
+  --timeout 60 --report /out/self-pitr-gate.md --json-report /out/self-pitr-gate.json'
+docker exec w116-pitr bash -lc 'cd /repo && bash scripts/ci/live-pgrust-drills.sh \
+  --bin-dir /art --pg-bin /tmp/no-such-pg --modes self-pitr \
+  --experimental-pgrust-pitr --timeout 60 --report /out/self-pitr-notools.md \
+  --json-report /out/self-pitr-notools.json'
+```
+
+Results (all exit 0, reports/JSON/logs kept outside the repo at
+`/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w116-pitr-ci/`):
+
+- Experimental run: JSON `status=PASS`, 4 PASS / 0 FAIL / 0 SKIP, 20s total
+  (`self-pitr` step 18s). Fresh basebackup -> pgrust target `--target-time now`
+  passed (`PITR_DRILL_OK ... target_flavor=pgrust ... basebackup=fresh`,
+  rows=3); reused basebackup -> pgrust target `--target-lsn 0/6006850` passed
+  (`basebackup=existing`, rows=2). Negatives exited 1 as expected:
+  missing-segment recovery failure (`disposable recovery failed...`),
+  early-target row-count mismatch (`expected 2, recovered 1`), and failing
+  `archive_command=false` archive wait timeout (`timed out after 2s waiting for
+  000000010000000000000003`).
+- Gate run (no `--experimental-pgrust-pitr`): JSON `status=PASS_WITH_SKIPS`,
+  3 PASS / 0 FAIL / 1 SKIP; `self-pitr` SKIP detail records
+  `pitr_drill.sh (exit 3)` gate.
+- Missing PG18 tools run (`--pg-bin /tmp/no-such-pg`): JSON
+  `status=PASS_WITH_SKIPS`, 3 PASS / 0 FAIL / 1 SKIP; `self-pitr` SKIP detail
+  records the unavailable `pg_basebackup`/`pg_verifybackup`/`psql` directory;
+  the drill is not reported as PASS.
+- Offline `scripts/ops/test_pitr_drill.sh` now passes 29 cases on host and in
+  the Linux container (archive missing/not-dir/no-segment, bad
+  `--basebackup`, unsupported flags/combinations, stub `pg_basebackup`
+  failure). `bash -n` and `shellcheck` pass for both scripts.
+
+This is one experimental artifact/small-table run plus documented negatives; it
+is not production PITR evidence. See
+`docs/production/pitr-pgrust-live-results.md` (W116 addendum) for full detail.
+
 ## Integration status
 
 - Workflow: `.github/workflows/live-smoke.yml` (W29; weekly Sunday 04:17 UTC +
@@ -244,9 +303,13 @@ only and are not pgrust server evidence.
 - Covered: `core`, `columnar`, `health`, `supervisor` (`--check` configuration
   validation only).
 - Not CI-wired here: `backup-restore` (omitted from `--modes`; needs official
-  PostgreSQL 18 tools), `pitr` (gated/experimental), replication/failover,
-  upgrade, long soak, crash injection, the shipped `main_main/full`
-  dist-profile release build (release workflow), and Linux aarch64.
+  PostgreSQL 18 tools), `pitr` and `self-pitr` (gated/experimental;
+  `self-pitr` also needs official PG18 `pg_basebackup`/`pg_verifybackup`/`psql`,
+  which this job does not install), replication/failover, upgrade, long soak,
+  crash injection, the shipped `main_main/full` dist-profile release build
+  (release workflow), and Linux aarch64. The W116 `self-pitr` live run was
+  local Docker only; it was intentionally not added to the weekly workflow or
+  any PR mandatory gate.
 - Status: **workflow added, not yet executed on GitHub Actions.** No GitHub
   Actions run result or artifact is recorded in this checkout; the macOS live
   run below remains the only recorded live execution.
@@ -271,8 +334,10 @@ subset; the remaining follow-ups are:
    Markdown to `$GITHUB_STEP_SUMMARY` (the harness already supports
    `GITHUB_STEP_SUMMARY` append mode when `--report` is omitted).
 4. Start with `--modes core,columnar,health,supervisor` as the first live gate,
-   add `backup-restore` once PG18 tools are guaranteed, and keep `pitr` as an
-   explicit default SKIP unless a separate opt-in experimental job is created.
+   add `backup-restore` once PG18 tools are guaranteed, and keep `pitr` and
+   `self-pitr` as explicit default SKIPs unless a separate opt-in experimental
+   job is created (for example a non-blocking `postgres:18` container job with
+   the built artifact and `--experimental-pgrust-pitr`).
 5. Add a matching lane in `scripts/ci/verify-all.sh` and a job in
    `.github/workflows/nightly.yml` only after the build/artifact job exists;
    until then the harness remains runnable manually and by the dry-run checks
@@ -292,9 +357,13 @@ does **not** close these gaps:
 - **Backup/restore/PITR/upgrade:** backup/restore covers only one logical
   database via official PostgreSQL 18 `pg_dump`/`pg_restore` into a native PG18
   target. pgrust has no native `pg_dump`/`pg_restore`/`pg_basebackup`/
-  `pg_verifybackup`/`pg_checksums`/`pg_upgrade`; pgrust PITR/basebackup is
-  gated/experimental and the opt-in cross-check is not production evidence. No
-  upgrade drill from a prior pgrust release or native PG18 is run.
+  `pg_verifybackup`/`pg_checksums`/`pg_upgrade`; pgrust PITR/basebackup and
+  self-restore are gated/experimental and the opt-in cross-check/self-PITR
+  modes are not production evidence. W116 added a repeatable `self-pitr` mode
+  and live-validated small-table time/LSN plus archive-failure/missing-segment/
+  early-target negatives, but scale/concurrent writes/columnar/fsync/offsite
+  and scheduled CI wiring remain open. No upgrade drill from a prior pgrust
+  release or native PG18 is run.
 - **Columnar depth:** only a small `pgrcolumnar` access-method and
   insert/select/update/delete smoke is covered. Compaction, concurrency,
   `ON CONFLICT`/`MERGE` refusal boundaries, Parquet codecs, columnar

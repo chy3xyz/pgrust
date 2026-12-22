@@ -106,6 +106,23 @@ verify. It is not a verification pass.
   failure/offsite/encryption, follow-up cadence, and CI wiring remain open; see
   `docs/production/pitr-pgrust-live-results.md` and
   `docs/runbooks/backup-restore-pitr.md`.
+- W116 update: added gated `self-pitr` mode to
+  `scripts/ci/live-pgrust-drills.sh` (default gate exit 3 -> explicit SKIP;
+  `--experimental-pgrust-pitr` opt-in; SKIP with exact reason if official PG18
+  `pg_basebackup`/`pg_verifybackup`/`psql` are absent) and extended
+  `scripts/ops/test_pitr_drill.sh` to 29 offline cases (archive missing/not-dir/
+  no-segment, bad basebackup manifest, unsupported flags/combinations, stub
+  `pg_basebackup` failure). One live Linux arm64 Docker `postgres:18` run on
+  the W109 artifact (`7b966c5883`) passed the experimental
+  mode (fresh `--target-time now`, reused-basebackup `--target-lsn`) and
+  expected-exit-1 missing-segment, target-before-backup, and failing
+  `archive_command` negatives; gate and missing-tools runs reported
+  `PASS_WITH_SKIPS` (never drill PASS). Mode was intentionally not wired into
+  `.github/workflows/live-smoke.yml` or PR gates; still experimental tiny-table
+  evidence, not production PITR: scale, concurrent writes, columnar/PITR,
+  fsync/power loss, archive retention/backlog/offsite/encryption, x86_64/
+  release, and scheduled CI remain open; see
+  `docs/production/pitr-pgrust-live-results.md`.
 - W87 update: fixed three pre-existing code-level test failures: `gravity_fn`
   `t_tiers::lints` (rustfmt-moved allocation tags accepted within the
   allocation's balanced expression, generator tags after rustfmt, hand-written
@@ -145,8 +162,9 @@ verify. It is not a verification pass.
   `workflow_dispatch`, 60 min) builds pgrust with `--profile fast-profile`
   (default features) and runs `scripts/ci/live-pgrust-drills.sh` with
   `--modes core,columnar,health,supervisor`; see §(d). Live pgrust drills are
-  now partially CI-wired; backup-restore, replication, PITR, upgrade, and soak
-  remain unwired, and the workflow has not yet executed on GitHub Actions.
+  now partially CI-wired; backup-restore, replication, PITR/self-pitr, upgrade,
+  and soak remain unwired, and the workflow has not yet executed on GitHub
+  Actions.
 - W42 update: a local Linux arm64 (Debian 12 bookworm, glibc 2.36, Rust
   1.96.0) container build of `fast-profile` default features and live
   `scripts/ci/live-pgrust-drills.sh` run (`core,columnar,health,supervisor`)
@@ -230,7 +248,7 @@ verify. It is not a verification pass.
 | `regress/isolation-overlay/` | Runner present since W30 (`scripts/regress/run-isolation-overlay.sh`; specs/expected/schedule data + vendored harness); `verify-all --lane isolation-overlay` still exits 78 as a documented lane-wiring GAP. W50 Linux full 510-test schedule passed 510/510; W53 wires the scheduled `linux-regress.yml` lane (not yet run on Actions). | Explicit GAP for the old `verify-all` lane (exits 78, nightly annotates a warning); new scheduled Linux lane is wired in `.github/workflows/linux-regress.yml` but unexecuted on GitHub Actions. |
 | Existing workspace PR lanes | `xtask` hygiene and the 8-crate `ci.yml` test subset | Re-run nightly; full workspace tests/sanitizers **not wired** |
 | Concurrency quality gates (W69/W72/W73/W79/W83/W84) | `scripts/ci/concurrency-quality-gates.sh` + `scripts/pagepool-tsan.sh`: 104 loom + 6 shuttle tests (W79 unblocked latch/pg_barrier/pgrc_read/runtime fast subset/pgrc_write), Miri 27 tests (`types_error`+`pg_errno`+`pg_qsort`+`secure_zero`, ~402 s dominated by `pg_qsort`), Docker ASan 6 (`pg_qsort`) + 26 pass/1 ignored (`waiter`), TSan 26 pass/1 ignored (`waiter`), and W84 pagepool-tsan 34 default targets / 109 test executions passing (126 s fresh Docker container; W84 fixed W83-F1/F2 and promoted pagepool_suite_a/global_alloc) | W69 hosted run 51038179057 green with original lanes; W72-extended Miri/ASan lanes, W73 six-model shuttle lane, W79 104-test loom lane, and W84 pagepool-tsan lane not yet dispatched on GitHub Actions; 10 slow runtime loom models, slow pagepool loom tests, no Rust UBSan, and remaining pagepool TSan exclusions (`realloc_guard` >120 s; fault-count/fork tests ignored under `cfg(pagepool_tsan)`; mimalloc benchmarks gated) remain tracked in `docs/production/concurrency-quality-gates.md` |
-| Operational scripts (`scripts/ops`, `scripts/replication`, `scripts/soak`, `scripts/bench`, `scripts/release`, `deploy/**`) | Static lint + offline help/dry-run/plan smoke; backup/restore/PITR and native-to-native replication drills run live in `native-pg18-drills` (Docker `postgres:18`); W111 experimental pgrust self-restore PITR passed live once on a Linux artifact (not CI-wired); pgrust live modes need a built pgrust server | Gate: `script-lint` + `script-dry-runs` in nightly `script-gates`; native PG18 reference drills in `native-pg18-drills`; live pgrust drills partially wired in weekly `live-smoke` (`core,columnar,health,supervisor` only; backup-restore/replication/PITR/upgrade/soak not wired) |
+| Operational scripts (`scripts/ops`, `scripts/replication`, `scripts/soak`, `scripts/bench`, `scripts/release`, `deploy/**`) | Static lint + offline help/dry-run/plan smoke; backup/restore/PITR and native-to-native replication drills run live in `native-pg18-drills` (Docker `postgres:18`); W111 experimental pgrust self-restore PITR passed live once on a Linux artifact; W116 added the gated `self-pitr` live harness mode (passed live on W109 Linux artifact incl missing-segment/archive-failure/early-target negatives; 29 offline `test_pitr_drill.sh` cases) — still not CI-wired; pgrust live modes need a built pgrust server | Gate: `script-lint` + `script-dry-runs` in nightly `script-gates`; native PG18 reference drills in `native-pg18-drills`; live pgrust drills partially wired in weekly `live-smoke` (`core,columnar,health,supervisor` only; backup-restore/replication/pitr/self-pitr/upgrade/soak not wired) |
 
 ## (a) Referenced-but-missing files, scripts, and docs
 
@@ -619,13 +637,16 @@ against the freshly built binaries:
 Covered by this job: `core`, `columnar`, `health`, and `supervisor` (including
 `pgrust-supervisor.sh --check` configuration validation only). Not covered in
 CI: `backup-restore` (omitted from `--modes`; needs official PostgreSQL 18
-tools), `pitr` (gated/experimental), replication/failover, upgrade, long
-connection/RSS soak, crash injection, the shipped `main_main/full` release
-build (release workflow), and Linux aarch64. **No GitHub Actions run evidence
-is recorded in this checkout**; the workflow has not yet been executed, so the
-local macOS live result in `docs/production/live-verification.md` and the local
-Linux arm64 result in `docs/production/linux-build-live-results.md` remain the
-recorded live smoke runs (no GitHub Actions evidence).
+tools), `pitr` and W116's `self-pitr` (gated/experimental; `self-pitr` also
+needs official PG18 `pg_basebackup`/`pg_verifybackup`/`psql`, which this job
+does not install), replication/failover, upgrade, long connection/RSS soak,
+crash injection, the shipped `main_main/full` release build (release
+workflow), and Linux aarch64. **No GitHub Actions run evidence is recorded in
+this checkout**; the workflow has not yet been executed, so the local macOS
+live result in `docs/production/live-verification.md`, the local Linux arm64
+smoke in `docs/production/linux-build-live-results.md`, and the W116 local
+Docker `self-pitr` run in `docs/production/pitr-pgrust-live-results.md` remain
+the recorded live runs (no GitHub Actions evidence).
 
 ### W53 Linux full-regression CI wiring and divergence policy
 
@@ -700,5 +721,7 @@ not changed by W53.
    `core`/`columnar`/`health`/`supervisor`; next, extend scheduled live pgrust
    drills to logical subscriber, physical replica, backup/restore with PG18
    tools, upgrade, soak, and bench against a built pgrust server while keeping
-   native PG18 as the source-of-truth reference. The W15 script gates still
-   only lint and dry-run smoke-test these tools.
+   native PG18 as the source-of-truth reference. W116 provides the gated
+   `self-pitr` mode and offline tests but intentionally keeps it out of the
+   weekly gate until an opt-in `postgres:18` artifact lane exists. The W15
+   script gates still only lint and dry-run smoke-test these tools.

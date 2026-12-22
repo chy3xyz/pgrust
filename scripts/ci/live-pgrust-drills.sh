@@ -16,7 +16,12 @@
 #   pitr             pgrust PITR source path is gated by scripts/ops/pitr_drill.sh;
 #                    default is an explicit SKIP after checking the gate exits 3;
 #                    --experimental-pgrust-pitr opts into the experimental
-#                    cross-check (not production evidence)
+#                    cross-check into a native PG18 target (not production evidence)
+#   self-pitr        experimental pgrust source -> pgrust target self-restore PITR;
+#                    default is an explicit SKIP after checking the target gate
+#                    exits 3; --experimental-pgrust-pitr opts into the
+#                    experimental drill plus archive-failure/missing-segment/
+#                    early-target negatives (not production evidence)
 #   supervisor       deploy/supervisor/pgrust-supervisor.sh --check only
 #   soak             explicitly SKIPped: long connection/RSS soak is not a
 #                    cheap smoke check; use scripts/soak/connection_soak.sh
@@ -86,6 +91,12 @@ PG_TOOLS_OK=0
 PG_BIN_USE=""
 PG_TOOLS_REASON=""
 PG_VERSION_LINE=""
+# Narrower tool subset (pg_basebackup, pg_verifybackup, official psql) needed
+# for the experimental pgrust self-PITR mode; kept separate so a missing
+# pg_dump/pg_restore does not hide working basebackup tools.
+SELF_PITR_PG_TOOLS_OK=0
+SELF_PITR_PG_BIN=""
+SELF_PITR_PG_TOOLS_REASON=""
 
 # Runtime state.
 PORT=""
@@ -147,14 +158,17 @@ Options:
                           PATH. Missing tools make backup-restore SKIP.
   --modes LIST            Comma-separated modes (default: all):
                             all, core, columnar, health, backup-restore,
-                            pitr, supervisor, soak
+                            pitr, self-pitr, supervisor, soak
   --timeout SECONDS       Readiness/operation timeout in seconds (default 60).
   --keep                  Keep the disposable run directory, logs and socket
                           directory after shutdown for inspection.
   --experimental-pgrust-pitr
-                          Opt into the gated pgrust PITR cross-check
-                          (pitr_drill.sh --source-flavor pgrust
-                          --experimental-pgrust). Not production evidence.
+                          Opt into the gated experimental pgrust PITR modes:
+                          `pitr` runs a pgrust-source cross-check into a
+                          native PG18 target; `self-pitr` runs a pgrust
+                          source -> pgrust target self-restore drill plus
+                          archive-failure/missing-segment/early-target
+                          negatives. Not production evidence.
   --report FILE           Markdown report path (default:
                           $PGRUST_LIVE_REPORT, else $GITHUB_STEP_SUMMARY with
                           append mode when set, else
@@ -182,8 +196,10 @@ Safety and runtime:
   * Cleanup sends SIGINT/SIGTERM to the server started by this script and
     removes only its own temporary directories unless --keep.
   * Modes are independent checks; backup-restore is SKIPped when official
-    PostgreSQL 18 tools are unavailable; pgrust PITR is gated and SKIPped
-    unless --experimental-pgrust-pitr is passed; soak is always SKIPped here.
+    PostgreSQL 18 tools are unavailable; pgrust PITR and self-pitr are gated
+    and SKIPped unless --experimental-pgrust-pitr is passed (self-pitr also
+    SKIPs when pg_basebackup/pg_verifybackup/official psql are absent); soak
+    is always SKIPped here.
   * Writes a markdown + JSON summary (PASS/FAIL/SKIP counts, durations,
     versions, resolved bin dir, failure log tails). Exits nonzero on any FAIL.
 
@@ -326,7 +342,7 @@ fi
 # ---------------------------------------------------------------------------
 mode_known() {
     case "$1" in
-        core|columnar|health|backup-restore|pitr|supervisor|soak) return 0 ;;
+        core|columnar|health|backup-restore|pitr|self-pitr|supervisor|soak) return 0 ;;
         *) return 1 ;;
     esac
 }
@@ -334,7 +350,7 @@ mode_known() {
 add_mode() {
     local candidate="$1" i=0
     if ! mode_known "$candidate"; then
-        usage_error "unknown mode '$candidate' (allowed: all, core, columnar, health, backup-restore, pitr, supervisor, soak)"
+        usage_error "unknown mode '$candidate' (allowed: all, core, columnar, health, backup-restore, pitr, self-pitr, supervisor, soak)"
     fi
     while [ "$i" -lt "$MODE_COUNT" ]; do
         if [ "${MODES[$i]}" = "$candidate" ]; then
@@ -352,6 +368,7 @@ add_all_modes() {
     add_mode health
     add_mode backup-restore
     add_mode pitr
+    add_mode self-pitr
     add_mode supervisor
     add_mode soak
 }
@@ -517,21 +534,60 @@ resolve_pg_tools() {
 
     if [ -z "$candidate_dir" ]; then
         PG_TOOLS_REASON="official PostgreSQL 18 tools not found (set --pg-bin/PG_BIN or put PG18 initdb on PATH)"
+        SELF_PITR_PG_TOOLS_REASON="$PG_TOOLS_REASON"
         return 0
     fi
     if [ ! -d "$candidate_dir" ]; then
         PG_TOOLS_REASON="official PostgreSQL 18 tools directory does not exist: $candidate_dir"
+        SELF_PITR_PG_TOOLS_REASON="$PG_TOOLS_REASON"
         return 0
     fi
     PG_BIN_USE=$(cd "$candidate_dir" && pwd -P) || {
         PG_TOOLS_REASON="cannot resolve PostgreSQL tools directory: $candidate_dir"
+        SELF_PITR_PG_TOOLS_REASON="$PG_TOOLS_REASON"
         return 0
     }
 
+    # Narrow subset for experimental pgrust self-PITR: official PG18
+    # pg_basebackup/pg_verifybackup/psql only (no native server needed).
+    local self_tools_ok=1 self_reason="" self_path self_version self_major
+    for tool in pg_basebackup pg_verifybackup psql; do
+        self_path="$PG_BIN_USE/$tool"
+        if [ ! -f "$self_path" ] || [ ! -x "$self_path" ]; then
+            self_reason="missing official PostgreSQL 18 tool '$tool' in $PG_BIN_USE"
+            self_tools_ok=0
+            break
+        fi
+        self_version=$("$self_path" --version 2>&1 | head -n 1 || true)
+        case "$self_version" in
+            *pgrust*|*PGRUST*)
+                self_reason="$tool at $self_path reports pgrust, not official PostgreSQL 18: $self_version"
+                self_tools_ok=0
+                break
+                ;;
+        esac
+        self_major=$(printf '%s\n' "$self_version" | sed -n 's/.*PostgreSQL[^0-9]*\([0-9][0-9]*\).*/\1/p' | head -n 1)
+        if [ "$self_major" != "18" ]; then
+            self_reason="$tool at $self_path is not official PostgreSQL 18: $self_version"
+            self_tools_ok=0
+            break
+        fi
+    done
+    if [ "$self_tools_ok" -eq 1 ]; then
+        SELF_PITR_PG_TOOLS_OK=1
+        SELF_PITR_PG_BIN="$PG_BIN_USE"
+        SELF_PITR_PG_TOOLS_REASON=""
+    else
+        SELF_PITR_PG_TOOLS_OK=0
+        SELF_PITR_PG_BIN=""
+        SELF_PITR_PG_TOOLS_REASON="$self_reason"
+    fi
+
+    local full_bin_use="$PG_BIN_USE"
     for tool in pg_dump pg_restore initdb postgres psql; do
-        path="$PG_BIN_USE/$tool"
+        path="$full_bin_use/$tool"
         if [ ! -f "$path" ] || [ ! -x "$path" ]; then
-            PG_TOOLS_REASON="missing official PostgreSQL 18 tool '$tool' in $PG_BIN_USE"
+            PG_TOOLS_REASON="missing official PostgreSQL 18 tool '$tool' in $full_bin_use"
             PG_BIN_USE=""
             return 0
         fi
@@ -629,6 +685,38 @@ choose_free_port() {
     return 1
 }
 
+choose_other_port() {
+    local exclude1="$1" exclude2="$2" attempts=0 candidate=""
+    while [ "$attempts" -lt 8 ]; do
+        candidate=$(choose_free_port) || candidate=""
+        if [ -n "$candidate" ] && [ "$candidate" != "5432" ] && \
+                [ "$candidate" != "$PORT" ] && \
+                [ "$candidate" != "$exclude1" ] && [ "$candidate" != "$exclude2" ]; then
+            printf '%s\n' "$candidate"
+            return 0
+        fi
+        attempts=$((attempts + 1))
+    done
+    return 1
+}
+
+wait_self_pitr_archive_file() {
+    local archive="$1" segment="$2" pid="$3" log="$4" label="$5"
+    local deadline=$(( $(date +%s) + TIMEOUT ))
+    while [ "$(date +%s)" -lt "$deadline" ]; do
+        if [ -f "$archive/$segment" ]; then
+            return 0
+        fi
+        if [ -n "$pid" ] && ! kill -0 "$pid" 2>/dev/null; then
+            tail -n 40 "$log" >&2 || true
+            CURRENT_DETAIL="$label source exited before archiving WAL segment $segment"
+            return 1
+        fi
+        sleep 0.25
+    done
+    return 1
+}
+
 print_config() {
     local modes_display pg_display share_display data_display socket_display port_display
     modes_display=$(modes_csv)
@@ -660,6 +748,11 @@ print_config() {
     printf '  initdb_version=%s\n' "${INITDB_VERSION_LINE:-<unavailable>}"
     printf '  psql_version=%s\n' "${PSQL_VERSION_LINE:-<unavailable>}"
     printf '  official_pg18=%s\n' "${PG_VERSION_LINE:-<unavailable>}"
+    if [ "$SELF_PITR_PG_TOOLS_OK" -eq 1 ]; then
+        printf '  self_pitr_pg_tools=%s\n' "$SELF_PITR_PG_BIN"
+    else
+        printf '  self_pitr_pg_tools=unavailable (%s)\n' "${SELF_PITR_PG_TOOLS_REASON:-unavailable}"
+    fi
     if [ "$PREREQ_OK" -eq 1 ]; then
         printf '  prerequisites=OK\n'
     else
@@ -769,6 +862,8 @@ emit_markdown() {
     printf -- "- Resolved bin dir: \`%s\`\n" "$BIN_DIR"
     printf -- "- Binaries: postgres=\`%s\`; initdb=\`%s\`; psql=\`%s\`; share=\`%s\`\n" "$POSTGRES_BIN" "$INITDB_BIN" "$PSQL_BIN" "${SHARE_DIR:-<not found>}"
     printf -- "- Official PG18 tools: \`%s\`\n" "$pg_display"
+    printf -- "- Self-PITR PG18 tools (pg_basebackup/pg_verifybackup/psql): \`%s\`\n" \
+        "$(if [ "$SELF_PITR_PG_TOOLS_OK" -eq 1 ]; then printf '%s' "$SELF_PITR_PG_BIN"; else printf 'unavailable (%s)' "${SELF_PITR_PG_TOOLS_REASON:-unavailable}"; fi)"
     printf -- "- Modes: \`%s\`; timeout=%ss\n" "$modes_display" "$TIMEOUT"
     printf -- "- Versions: postgres=\`%s\`; initdb=\`%s\`; psql=\`%s\`; server=\`%s\`\n" \
         "${POSTGRES_VERSION_LINE:-<unavailable>}" "${INITDB_VERSION_LINE:-<unavailable>}" \
@@ -818,6 +913,9 @@ emit_json() {
     printf '    "pg_bin": %s,\n' "$(json_escape "$PG_BIN_USE")"
     printf '    "pg_tools_ok": %s,\n' "$(if [ "$PG_TOOLS_OK" -eq 1 ]; then printf true; else printf false; fi)"
     printf '    "pg_tools_reason": %s,\n' "$(json_escape "$PG_TOOLS_REASON")"
+    printf '    "self_pitr_pg_bin": %s,\n' "$(json_escape "$SELF_PITR_PG_BIN")"
+    printf '    "self_pitr_pg_tools_ok": %s,\n' "$(if [ "$SELF_PITR_PG_TOOLS_OK" -eq 1 ]; then printf true; else printf false; fi)"
+    printf '    "self_pitr_pg_tools_reason": %s,\n' "$(json_escape "$SELF_PITR_PG_TOOLS_REASON")"
     printf '    "port": %s,\n' "${PORT:-0}"
     printf '    "timeout_seconds": %s,\n' "$TIMEOUT"
     printf '    "modes": ['
@@ -1561,6 +1659,395 @@ step_pitr() {
     return 0
 }
 
+step_self_pitr() {
+    local gate_rc=0 gate_out=""
+    if [ "$EXPERIMENTAL_PGRUST_PITR" -ne 1 ]; then
+        gate_out=$(bash "$PITR_SCRIPT" \
+            --source-flavor pgrust --target-flavor pgrust \
+            --target-pg-bin "$BIN_DIR" \
+            --wal-archive "$RUN_DIR/self-pitr-no-archive" \
+            --target-time now --switch-wal --verify-sql "SELECT true" 2>&1) || gate_rc=$?
+        if [ "$gate_rc" -ne 3 ]; then
+            CURRENT_DETAIL="pitr_drill.sh pgrust self-PITR gate expected exit 3, got $gate_rc: $(one_line "$gate_out")"
+            return 1
+        fi
+        case "$gate_out" in
+            *"pgrust restore target is gated"*) ;;
+            *)
+                CURRENT_DETAIL="pitr_drill.sh pgrust self-PITR gate exited 3 without the expected target gate message: $(one_line "$gate_out")"
+                return 1
+                ;;
+        esac
+        CURRENT_DETAIL="pgrust self-PITR path gated by pitr_drill.sh (exit 3); not executed; pass --experimental-pgrust-pitr to attempt experimental pgrust self-restore (not production evidence)"
+        return 99
+    fi
+    if [ "$SELF_PITR_PG_TOOLS_OK" -ne 1 ]; then
+        CURRENT_DETAIL="experimental pgrust self-PITR skipped: official PostgreSQL 18 tools (pg_basebackup, pg_verifybackup, psql) unavailable: $SELF_PITR_PG_TOOLS_REASON"
+        return 99
+    fi
+
+    local sp_root="$RUN_DIR/self-pitr"
+    local src_data="$sp_root/source-data"
+    local src_sock="$sp_root/source-socket"
+    local src_log="$sp_root/source.log"
+    local wal_now="$sp_root/wal-now"
+    local lsn_base="$sp_root/lsn-basebackup"
+    local src_port="" target_port="" early_port="" fail_port="" fail_target_port=""
+    local rc=0 out="" old_wal="" target_wal="" target_lsn=""
+    local neg_timeout="$TIMEOUT"
+    if [ "$neg_timeout" -gt 20 ]; then
+        neg_timeout=20
+    fi
+
+    info "experimental pgrust self-PITR starting (NOT production evidence)"
+    mkdir -p "$src_data" "$src_sock" "$wal_now" "$sp_root" || {
+        CURRENT_DETAIL="cannot create experimental self-PITR work directories under $sp_root"
+        return 1
+    }
+    if ! run_pgrust_initdb "$src_data" "$sp_root/initdb.log"; then
+        tail -n 40 "$sp_root/initdb.log" >&2 || true
+        CURRENT_DETAIL="experimental self-PITR source initdb failed (log: $sp_root/initdb.log)"
+        return 1
+    fi
+    if ! src_port=$(choose_other_port "" "${RESTORE_PORT:-}"); then
+        CURRENT_DETAIL="could not choose a free port for experimental self-PITR source"
+        return 1
+    fi
+    (
+        ulimit -s 65520 2>/dev/null || true
+        export RUST_MIN_STACK=33554432
+        if [ -n "$SHARE_DIR" ]; then
+            export PGRUST_PGSHAREDIR="$SHARE_DIR"
+            if [ -d "$SHARE_DIR/timezone" ]; then
+                export PGRUST_TZDIR="$SHARE_DIR/timezone"
+            fi
+        fi
+        exec "$POSTGRES_BIN" -D "$src_data" -k "$src_sock" -p "$src_port" \
+            -c "listen_addresses=" \
+            -c "io_method=sync" \
+            -c "max_stack_depth=60000" \
+            -c "shared_buffers=16MB" \
+            -c "wal_level=logical" \
+            -c "archive_mode=on" \
+            -c "archive_command=cp %p '$wal_now/%f'" \
+            -c "max_wal_senders=10" \
+            -c "max_replication_slots=10"
+    ) >>"$src_log" 2>&1 &
+    PITR_SERVER_PID=$!
+    if ! wait_for_ready_on "$src_sock" "$src_port" "$PITR_SERVER_PID" "$src_log" "self-PITR source"; then
+        return 1
+    fi
+
+    # --- Scenario 1: fresh basebackup -> pgrust target, --target-time now ---
+    if ! out=$(PGCONNECT_TIMEOUT=5 "$PSQL_BIN" -X -q -v ON_ERROR_STOP=1 \
+            -h "$src_sock" -p "$src_port" -U postgres -d postgres \
+            -c "CREATE TABLE public.self_pitr_items (id bigint PRIMARY KEY, note text NOT NULL, val integer NOT NULL); INSERT INTO public.self_pitr_items (id, note, val) VALUES (1, 'alpha', 10), (2, 'beta', 20);" 2>&1); then
+        tail -n 40 "$src_log" >&2 || true
+        CURRENT_DETAIL="experimental self-PITR source seed failed: $(one_line "$out")"
+        return 1
+    fi
+    if ! old_wal=$(PGCONNECT_TIMEOUT=5 "$PSQL_BIN" -X -q -A -t \
+            -h "$src_sock" -p "$src_port" -U postgres -d postgres \
+            -c "SELECT pg_walfile_name(pg_current_wal_lsn())" 2>&1); then
+        CURRENT_DETAIL="experimental self-PITR source pg_walfile_name failed: $(one_line "$old_wal")"
+        return 1
+    fi
+    old_wal=$(printf '%s' "$old_wal" | tr -d '[:space:]')
+    if ! out=$(PGCONNECT_TIMEOUT=5 "$PSQL_BIN" -X -q -v ON_ERROR_STOP=1 \
+            -h "$src_sock" -p "$src_port" -U postgres -d postgres \
+            -c "SELECT pg_switch_wal()" 2>&1); then
+        tail -n 40 "$src_log" >&2 || true
+        CURRENT_DETAIL="experimental self-PITR source switch_wal failed: $(one_line "$out")"
+        return 1
+    fi
+    if ! wait_self_pitr_archive_file "$wal_now" "$old_wal" "$PITR_SERVER_PID" "$src_log" "self-PITR"; then
+        tail -n 40 "$src_log" >&2 || true
+        CURRENT_DETAIL="experimental self-PITR source did not archive WAL segment $old_wal within ${TIMEOUT}s"
+        return 1
+    fi
+    if ! target_port=$(choose_other_port "$src_port" "${RESTORE_PORT:-}"); then
+        CURRENT_DETAIL="could not choose a free port for experimental self-PITR target"
+        return 1
+    fi
+    rc=0
+    bash "$PITR_SCRIPT" --pg-bin "$SELF_PITR_PG_BIN" \
+        --source-host "$src_sock" --source-port "$src_port" \
+        --source-user postgres --source-db postgres \
+        --source-flavor pgrust --target-flavor pgrust --experimental-pgrust \
+        --target-pg-bin "$BIN_DIR" --target-pgrust-sharedir "$SHARE_DIR" \
+        --wal-archive "$wal_now" \
+        --after-backup-sql "INSERT INTO public.self_pitr_items (id, note, val) VALUES (3, 'after-backup', 30);" \
+        --switch-wal --archive-wait "$TIMEOUT" --target-time now \
+        --table public.self_pitr_items --expect-rows public.self_pitr_items=3 \
+        --verify-sql "SELECT count(*) = 3 FROM public.self_pitr_items" \
+        --verify-sql "SELECT count(*) = 1 FROM public.self_pitr_items WHERE id = 3 AND note = 'after-backup'" \
+        --port "$target_port" --timeout "$TIMEOUT" \
+        >"$sp_root/self-pitr-time.log" 2>&1 || rc=$?
+    if [ "$rc" -ne 0 ]; then
+        tail -n 60 "$sp_root/self-pitr-time.log" >&2 || true
+        CURRENT_DETAIL="experimental pgrust self-PITR (fresh basebackup, --target-time now) failed (rc=$rc; log: $sp_root/self-pitr-time.log)"
+        return 1
+    fi
+    if ! grep -q 'PITR_DRILL_OK source_flavor=pgrust target_flavor=pgrust' "$sp_root/self-pitr-time.log" || \
+            ! grep -q 'basebackup=fresh' "$sp_root/self-pitr-time.log" || \
+            ! grep -q 'pg_verifybackup OK' "$sp_root/self-pitr-time.log"; then
+        tail -n 60 "$sp_root/self-pitr-time.log" >&2 || true
+        CURRENT_DETAIL="experimental pgrust self-PITR time-now log missing expected target_flavor=pgrust/basebackup=fresh/PITR_DRILL_OK marker (log: $sp_root/self-pitr-time.log)"
+        return 1
+    fi
+
+    # --- Scenario 2: reused basebackup -> pgrust target, --target-lsn ---
+    if ! out=$(PGCONNECT_TIMEOUT=5 "$PSQL_BIN" -X -q -v ON_ERROR_STOP=1 \
+            -h "$src_sock" -p "$src_port" -U postgres -d postgres \
+            -c "CREATE TABLE public.self_pitr_lsn (id bigint PRIMARY KEY, note text NOT NULL); INSERT INTO public.self_pitr_lsn (id, note) VALUES (1, 'seed-before-basebackup');" 2>&1); then
+        CURRENT_DETAIL="experimental self-PITR LSN source seed failed: $(one_line "$out")"
+        return 1
+    fi
+    if ! "$SELF_PITR_PG_BIN/pg_basebackup" -h "$src_sock" -p "$src_port" -U postgres \
+            -w -D "$lsn_base" -X stream -c fast >"$sp_root/basebackup-lsn.log" 2>&1; then
+        tail -n 40 "$sp_root/basebackup-lsn.log" >&2 || true
+        CURRENT_DETAIL="experimental self-PITR LSN pg_basebackup failed (log: $sp_root/basebackup-lsn.log)"
+        return 1
+    fi
+    if ! "$SELF_PITR_PG_BIN/pg_verifybackup" "$lsn_base" >>"$sp_root/basebackup-lsn.log" 2>&1; then
+        tail -n 40 "$sp_root/basebackup-lsn.log" >&2 || true
+        CURRENT_DETAIL="experimental self-PITR LSN pg_verifybackup failed (log: $sp_root/basebackup-lsn.log)"
+        return 1
+    fi
+    if ! out=$(PGCONNECT_TIMEOUT=5 "$PSQL_BIN" -X -q -v ON_ERROR_STOP=1 \
+            -h "$src_sock" -p "$src_port" -U postgres -d postgres \
+            -c "INSERT INTO public.self_pitr_lsn (id, note) VALUES (2, 'after-basebackup');" 2>&1); then
+        CURRENT_DETAIL="experimental self-PITR LSN insert after basebackup failed: $(one_line "$out")"
+        return 1
+    fi
+    if ! target_lsn=$(PGCONNECT_TIMEOUT=5 "$PSQL_BIN" -X -q -A -t \
+            -h "$src_sock" -p "$src_port" -U postgres -d postgres \
+            -c "SELECT pg_current_wal_lsn()" 2>&1); then
+        CURRENT_DETAIL="experimental self-PITR LSN capture failed: $(one_line "$target_lsn")"
+        return 1
+    fi
+    target_lsn=$(printf '%s' "$target_lsn" | tr -d '[:space:]')
+    if ! target_wal=$(PGCONNECT_TIMEOUT=5 "$PSQL_BIN" -X -q -A -t \
+            -h "$src_sock" -p "$src_port" -U postgres -d postgres \
+            -c "SELECT pg_walfile_name('$target_lsn')" 2>&1); then
+        CURRENT_DETAIL="experimental self-PITR LSN pg_walfile_name failed: $(one_line "$target_wal")"
+        return 1
+    fi
+    target_wal=$(printf '%s' "$target_wal" | tr -d '[:space:]')
+    if ! out=$(PGCONNECT_TIMEOUT=5 "$PSQL_BIN" -X -q -v ON_ERROR_STOP=1 \
+            -h "$src_sock" -p "$src_port" -U postgres -d postgres \
+            -c "INSERT INTO public.self_pitr_lsn (id, note) VALUES (3, 'after-target-lsn');" 2>&1); then
+        CURRENT_DETAIL="experimental self-PITR LSN insert after target failed: $(one_line "$out")"
+        return 1
+    fi
+    if ! old_wal=$(PGCONNECT_TIMEOUT=5 "$PSQL_BIN" -X -q -A -t \
+            -h "$src_sock" -p "$src_port" -U postgres -d postgres \
+            -c "SELECT pg_walfile_name(pg_current_wal_lsn())" 2>&1); then
+        CURRENT_DETAIL="experimental self-PITR LSN pg_walfile_name failed: $(one_line "$old_wal")"
+        return 1
+    fi
+    old_wal=$(printf '%s' "$old_wal" | tr -d '[:space:]')
+    if ! out=$(PGCONNECT_TIMEOUT=5 "$PSQL_BIN" -X -q -v ON_ERROR_STOP=1 \
+            -h "$src_sock" -p "$src_port" -U postgres -d postgres \
+            -c "SELECT pg_switch_wal()" 2>&1); then
+        CURRENT_DETAIL="experimental self-PITR LSN switch_wal failed: $(one_line "$out")"
+        return 1
+    fi
+    if ! wait_self_pitr_archive_file "$wal_now" "$target_wal" "$PITR_SERVER_PID" "$src_log" "self-PITR LSN"; then
+        tail -n 40 "$src_log" >&2 || true
+        CURRENT_DETAIL="experimental self-PITR LSN source did not archive WAL segment $target_wal within ${TIMEOUT}s"
+        return 1
+    fi
+    if [ "$old_wal" != "$target_wal" ]; then
+        if ! wait_self_pitr_archive_file "$wal_now" "$old_wal" "$PITR_SERVER_PID" "$src_log" "self-PITR LSN"; then
+            tail -n 40 "$src_log" >&2 || true
+            CURRENT_DETAIL="experimental self-PITR LSN source did not archive WAL segment $old_wal within ${TIMEOUT}s"
+            return 1
+        fi
+    fi
+    if ! target_port=$(choose_other_port "$src_port" "${RESTORE_PORT:-}"); then
+        CURRENT_DETAIL="could not choose a free port for experimental self-PITR LSN target"
+        return 1
+    fi
+    rc=0
+    bash "$PITR_SCRIPT" --pg-bin "$SELF_PITR_PG_BIN" \
+        --source-host "$src_sock" --source-port "$src_port" \
+        --source-user postgres --source-db postgres \
+        --source-flavor pgrust --target-flavor pgrust --experimental-pgrust \
+        --target-pg-bin "$BIN_DIR" --target-pgrust-sharedir "$SHARE_DIR" \
+        --wal-archive "$wal_now" --basebackup "$lsn_base" \
+        --target-lsn "$target_lsn" \
+        --table public.self_pitr_lsn --expect-rows public.self_pitr_lsn=2 \
+        --verify-sql "SELECT count(*) = 2 FROM public.self_pitr_lsn" \
+        --verify-sql "SELECT count(*) = 0 FROM public.self_pitr_lsn WHERE id = 3" \
+        --port "$target_port" --timeout "$TIMEOUT" \
+        >"$sp_root/self-pitr-lsn.log" 2>&1 || rc=$?
+    if [ "$rc" -ne 0 ]; then
+        tail -n 60 "$sp_root/self-pitr-lsn.log" >&2 || true
+        CURRENT_DETAIL="experimental pgrust self-PITR (reused basebackup, --target-lsn $target_lsn) failed (rc=$rc; log: $sp_root/self-pitr-lsn.log)"
+        return 1
+    fi
+    if ! grep -q 'PITR_DRILL_OK source_flavor=pgrust target_flavor=pgrust' "$sp_root/self-pitr-lsn.log" || \
+            ! grep -q 'basebackup=existing' "$sp_root/self-pitr-lsn.log"; then
+        tail -n 60 "$sp_root/self-pitr-lsn.log" >&2 || true
+        CURRENT_DETAIL="experimental pgrust self-PITR LSN log missing expected target_flavor=pgrust/basebackup=existing/PITR_DRILL_OK marker (log: $sp_root/self-pitr-lsn.log)"
+        return 1
+    fi
+
+    # --- Negative: missing WAL segment fails recovery (exit 1) ---
+    local wal_missing="$sp_root/wal-missing"
+    rm -rf -- "$wal_missing"
+    if ! cp -a "$wal_now" "$wal_missing"; then
+        CURRENT_DETAIL="experimental self-PITR could not copy WAL archive for missing-segment negative"
+        return 1
+    fi
+    rm -f -- "$wal_missing/$target_wal"
+    if [ -z "$(find "$wal_missing" -maxdepth 1 -type f -name '0000000*' -print -quit 2>/dev/null)" ]; then
+        : > "$wal_missing/0000000100000000000000FE"
+    fi
+    if ! target_port=$(choose_other_port "$src_port" "${RESTORE_PORT:-}"); then
+        CURRENT_DETAIL="could not choose a free port for experimental self-PITR missing-segment negative"
+        return 1
+    fi
+    rc=0
+    bash "$PITR_SCRIPT" --pg-bin "$SELF_PITR_PG_BIN" \
+        --source-host "$src_sock" --source-port "$src_port" \
+        --source-user postgres --source-db postgres \
+        --source-flavor pgrust --target-flavor pgrust --experimental-pgrust \
+        --target-pg-bin "$BIN_DIR" --target-pgrust-sharedir "$SHARE_DIR" \
+        --wal-archive "$wal_missing" --basebackup "$lsn_base" \
+        --target-lsn "$target_lsn" \
+        --table public.self_pitr_lsn --expect-rows public.self_pitr_lsn=2 \
+        --verify-sql "SELECT count(*) = 2 FROM public.self_pitr_lsn" \
+        --port "$target_port" --timeout "$neg_timeout" \
+        >"$sp_root/self-pitr-missing-segment.log" 2>&1 || rc=$?
+    if [ "$rc" -ne 1 ]; then
+        tail -n 60 "$sp_root/self-pitr-missing-segment.log" >&2 || true
+        CURRENT_DETAIL="experimental pgrust self-PITR missing-segment negative expected exit 1, got $rc (log: $sp_root/self-pitr-missing-segment.log)"
+        return 1
+    fi
+    if ! grep -q 'disposable recovery failed or did not reach target within' "$sp_root/self-pitr-missing-segment.log"; then
+        tail -n 60 "$sp_root/self-pitr-missing-segment.log" >&2 || true
+        CURRENT_DETAIL="experimental pgrust self-PITR missing-segment negative did not fail during recovery (log: $sp_root/self-pitr-missing-segment.log)"
+        return 1
+    fi
+
+    # --- Negative: target before backup checkpoint fails verification (exit 1) ---
+    if ! early_port=$(choose_other_port "$src_port" "${RESTORE_PORT:-}"); then
+        CURRENT_DETAIL="could not choose a free port for experimental self-PITR early-target negative"
+        return 1
+    fi
+    rc=0
+    bash "$PITR_SCRIPT" --pg-bin "$SELF_PITR_PG_BIN" \
+        --source-host "$src_sock" --source-port "$src_port" \
+        --source-user postgres --source-db postgres \
+        --source-flavor pgrust --target-flavor pgrust --experimental-pgrust \
+        --target-pg-bin "$BIN_DIR" --target-pgrust-sharedir "$SHARE_DIR" \
+        --wal-archive "$wal_now" --basebackup "$lsn_base" \
+        --target-time "2000-01-01 00:00:00+00" \
+        --table public.self_pitr_lsn --expect-rows public.self_pitr_lsn=2 \
+        --verify-sql "SELECT count(*) = 2 FROM public.self_pitr_lsn" \
+        --port "$early_port" --timeout "$neg_timeout" \
+        >"$sp_root/self-pitr-early-target.log" 2>&1 || rc=$?
+    if [ "$rc" -ne 1 ]; then
+        tail -n 60 "$sp_root/self-pitr-early-target.log" >&2 || true
+        CURRENT_DETAIL="experimental pgrust self-PITR early-target negative expected exit 1, got $rc (log: $sp_root/self-pitr-early-target.log)"
+        return 1
+    fi
+    if ! grep -q 'row count mismatch' "$sp_root/self-pitr-early-target.log"; then
+        tail -n 60 "$sp_root/self-pitr-early-target.log" >&2 || true
+        CURRENT_DETAIL="experimental pgrust self-PITR early-target negative did not fail with row count mismatch (log: $sp_root/self-pitr-early-target.log)"
+        return 1
+    fi
+
+    stop_pitr_server
+
+    # --- Negative: failing archive_command times out archive wait (exit 1) ---
+    local fail_data="$sp_root/fail-data"
+    local fail_sock="$sp_root/fail-socket"
+    local fail_wal="$sp_root/fail-wal"
+    local fail_log="$sp_root/fail-source.log"
+    mkdir -p "$fail_data" "$fail_sock" "$fail_wal" "$sp_root" || {
+        CURRENT_DETAIL="cannot create experimental self-PITR archive-failure directories"
+        return 1
+    }
+    if ! cp "$wal_now/$target_wal" "$fail_wal/0000000100000000000000FE"; then
+        CURRENT_DETAIL="cannot seed validation fixture in archive-failure WAL directory"
+        return 1
+    fi
+    if ! run_pgrust_initdb "$fail_data" "$sp_root/fail-initdb.log"; then
+        tail -n 40 "$sp_root/fail-initdb.log" >&2 || true
+        CURRENT_DETAIL="experimental self-PITR archive-failure source initdb failed (log: $sp_root/fail-initdb.log)"
+        return 1
+    fi
+    if ! fail_port=$(choose_other_port "" "${RESTORE_PORT:-}"); then
+        CURRENT_DETAIL="could not choose a free port for experimental self-PITR archive-failure source"
+        return 1
+    fi
+    (
+        ulimit -s 65520 2>/dev/null || true
+        export RUST_MIN_STACK=33554432
+        if [ -n "$SHARE_DIR" ]; then
+            export PGRUST_PGSHAREDIR="$SHARE_DIR"
+            if [ -d "$SHARE_DIR/timezone" ]; then
+                export PGRUST_TZDIR="$SHARE_DIR/timezone"
+            fi
+        fi
+        exec "$POSTGRES_BIN" -D "$fail_data" -k "$fail_sock" -p "$fail_port" \
+            -c "listen_addresses=" \
+            -c "io_method=sync" \
+            -c "max_stack_depth=60000" \
+            -c "shared_buffers=16MB" \
+            -c "wal_level=logical" \
+            -c "archive_mode=on" \
+            -c "archive_command=false" \
+            -c "max_wal_senders=10" \
+            -c "max_replication_slots=10"
+    ) >>"$fail_log" 2>&1 &
+    PITR_SERVER_PID=$!
+    if ! wait_for_ready_on "$fail_sock" "$fail_port" "$PITR_SERVER_PID" "$fail_log" "self-PITR archive-failure"; then
+        return 1
+    fi
+    if ! out=$(PGCONNECT_TIMEOUT=5 "$PSQL_BIN" -X -q -v ON_ERROR_STOP=1 \
+            -h "$fail_sock" -p "$fail_port" -U postgres -d postgres \
+            -c "CREATE TABLE public.self_pitr_archive_fail (id bigint PRIMARY KEY); INSERT INTO public.self_pitr_archive_fail (id) VALUES (1);" 2>&1); then
+        tail -n 40 "$fail_log" >&2 || true
+        CURRENT_DETAIL="experimental self-PITR archive-failure source seed failed: $(one_line "$out")"
+        return 1
+    fi
+    if ! fail_target_port=$(choose_other_port "$fail_port" "${RESTORE_PORT:-}"); then
+        CURRENT_DETAIL="could not choose a free port for experimental self-PITR archive-failure target"
+        return 1
+    fi
+    rc=0
+    bash "$PITR_SCRIPT" --pg-bin "$SELF_PITR_PG_BIN" \
+        --source-host "$fail_sock" --source-port "$fail_port" \
+        --source-user postgres --source-db postgres \
+        --source-flavor pgrust --target-flavor pgrust --experimental-pgrust \
+        --target-pg-bin "$BIN_DIR" --target-pgrust-sharedir "$SHARE_DIR" \
+        --wal-archive "$fail_wal" \
+        --after-backup-sql "INSERT INTO public.self_pitr_archive_fail (id) VALUES (2);" \
+        --switch-wal --archive-wait 2 --target-time now \
+        --table public.self_pitr_archive_fail --expect-rows public.self_pitr_archive_fail=2 \
+        --verify-sql "SELECT count(*) = 2 FROM public.self_pitr_archive_fail" \
+        --port "$fail_target_port" --timeout "$neg_timeout" \
+        >"$sp_root/self-pitr-archive-fail.log" 2>&1 || rc=$?
+    stop_pitr_server
+    if [ "$rc" -ne 1 ]; then
+        tail -n 60 "$sp_root/self-pitr-archive-fail.log" >&2 || true
+        CURRENT_DETAIL="experimental pgrust self-PITR archive-failure negative expected exit 1, got $rc (log: $sp_root/self-pitr-archive-fail.log)"
+        return 1
+    fi
+    if ! grep -q 'timed out after 2s waiting for' "$sp_root/self-pitr-archive-fail.log"; then
+        tail -n 60 "$sp_root/self-pitr-archive-fail.log" >&2 || true
+        CURRENT_DETAIL="experimental pgrust self-PITR archive-failure negative did not fail with archive wait timeout (log: $sp_root/self-pitr-archive-fail.log)"
+        return 1
+    fi
+
+    CURRENT_DETAIL="experimental pgrust self-PITR passed: fresh time-now rows=3; reused-basebackup target-lsn rows=2; negatives exited 1 as expected (missing-segment recovery failure, early-target row-count mismatch, failing archive_command wait timeout) (NOT production evidence)"
+    return 0
+}
+
 step_soak() {
     CURRENT_DETAIL="not run by live smoke: long connection/RSS soak requires a sustained hold and pgbench; use scripts/soak/connection_soak.sh (see docs/production/soak-and-connection-testing.md)"
     return 99
@@ -1611,6 +2098,17 @@ run_dry_run() {
             fi
         else
             record_step "pitr" "SKIP" "dry-run: would verify pitr_drill.sh pgrust gate exits 3 and SKIP the gated experimental pgrust PITR path (pass --experimental-pgrust-pitr to opt in)" 0 ""
+        fi
+    fi
+    if mode_enabled self-pitr; then
+        if [ "$EXPERIMENTAL_PGRUST_PITR" -eq 1 ]; then
+            if [ "$SELF_PITR_PG_TOOLS_OK" -eq 1 ]; then
+                record_step "self-pitr" "SKIP" "dry-run: would attempt experimental pgrust self-PITR (pgrust source -> pgrust target, fresh --target-time now + reused-basebackup --target-lsn, plus missing-segment/early-target/archive-failure negatives) via pitr_drill.sh --source-flavor pgrust --target-flavor pgrust --experimental-pgrust using $SELF_PITR_PG_BIN (not production evidence)" 0 ""
+            else
+                record_step "self-pitr" "SKIP" "dry-run: would SKIP experimental self-PITR because official PostgreSQL 18 tools (pg_basebackup, pg_verifybackup, psql) are unavailable: $SELF_PITR_PG_TOOLS_REASON" 0 ""
+            fi
+        else
+            record_step "self-pitr" "SKIP" "dry-run: would verify pitr_drill.sh pgrust self-PITR target gate exits 3 and SKIP the gated path (pass --experimental-pgrust-pitr to opt in)" 0 ""
         fi
     fi
     if mode_enabled supervisor; then
@@ -1727,6 +2225,9 @@ if mode_enabled backup-restore; then
 fi
 if mode_enabled pitr; then
     run_step "pitr" step_pitr
+fi
+if mode_enabled self-pitr; then
+    run_step "self-pitr" step_self_pitr
 fi
 if mode_enabled supervisor; then
     run_step "supervisor" step_supervisor

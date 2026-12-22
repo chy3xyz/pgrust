@@ -1,8 +1,11 @@
 #!/usr/bin/env bash
 # Offline tests for scripts/ops/pitr_drill.sh option validation, pgrust
-# gating, and pgrust restore-target dry-run resolution.
-# Uses stub binaries and a temporary WAL archive; no server, connection, or
-# Docker image is required.
+# gating, pgrust restore-target dry-run resolution, archive validation
+# failures, and stub-tool runtime failure paths.
+# Uses stub binaries and temporary WAL archives; no server, connection, or
+# Docker image is required. (Archive-failure, missing-segment and
+# target-before-backup recovery behavior is also exercised live by the
+# experimental self-pitr mode in scripts/ci/live-pgrust-drills.sh.)
 set -euo pipefail
 
 SCRIPT_NAME=$(basename "$0")
@@ -45,9 +48,15 @@ PGRUST_BIN="$TMPROOT/pgrustbin"
 PGRUST_NOSHARE_BIN="$TMPROOT/pgrustbin-noshare"
 NATIVE_TARGET_BIN="$TMPROOT/nativebin"
 WAL="$TMPROOT/wal"
+WAL_EMPTY="$TMPROOT/wal-empty"
+WAL_FILE="$TMPROOT/wal-file"
+BASEBAD="$TMPROOT/basebackup-bad"
 mkdir -p "$PG_BIN" "$PGRUST_BIN/share/timezone" "$PGRUST_NOSHARE_BIN" \
-    "$NATIVE_TARGET_BIN" "$WAL"
+    "$NATIVE_TARGET_BIN" "$WAL" "$WAL_EMPTY" "$BASEBAD"
 : > "$WAL/000000010000000000000001"
+: > "$WAL_FILE"
+: > "$BASEBAD/PG_VERSION"
+: > "$BASEBAD/backup_label"
 : > "$PGRUST_BIN/share/postgres.bki"
 : > "$PGRUST_BIN/share/timezone/UTC"
 
@@ -210,5 +219,80 @@ run_case pgrust-target-explicit-sharedir 0 "dry-run: validation OK" \
     --target-pg-bin "$PGRUST_NOSHARE_BIN" \
     --target-pgrust-sharedir "$PGRUST_BIN/share" \
     --pg-bin "$PG_BIN" "${COMMON_ARGS[@]}" --dry-run
+
+# --- Unsupported/invalid flags and option combinations ---------------------
+run_case unknown-option 2 "unknown option: --bogus-flag" \
+    --bogus-flag --pg-bin "$PG_BIN" "${COMMON_ARGS[@]}" --dry-run
+run_case invalid-source-flavor 2 "--source-flavor must be native or pgrust" \
+    --source-flavor mysql --pg-bin "$PG_BIN" "${COMMON_ARGS[@]}" --dry-run
+run_case invalid-target-flavor 2 "--target-flavor must be native or pgrust" \
+    --target-flavor mysql --pg-bin "$PG_BIN" "${COMMON_ARGS[@]}" --dry-run
+run_case target-time-lsn-exclusive 2 "--target-time and --target-lsn are mutually exclusive" \
+    --pg-bin "$PG_BIN" --source-host 127.0.0.1 --source-port 55453 \
+    --source-user postgres --source-db postgres --wal-archive "$WAL" \
+    --target-time now --target-lsn 0/16B3748 --switch-wal \
+    --verify-sql "SELECT true" --dry-run
+run_case target-time-now-requires-switch 2 "--target-time now requires --switch-wal" \
+    --pg-bin "$PG_BIN" --source-host 127.0.0.1 --source-port 55453 \
+    --source-user postgres --source-db postgres --wal-archive "$WAL" \
+    --target-time now --verify-sql "SELECT true" --dry-run
+run_case invalid-target-lsn 2 "--target-lsn must look like X/Y" \
+    --pg-bin "$PG_BIN" --source-host 127.0.0.1 --source-port 55453 \
+    --source-user postgres --source-db postgres --wal-archive "$WAL" \
+    --target-lsn not-an-lsn --verify-sql "SELECT true" --dry-run
+run_case verify-required 2 "at least one --verify-sql or --table is required" \
+    --pg-bin "$PG_BIN" --source-host 127.0.0.1 --source-port 55453 \
+    --source-user postgres --source-db postgres --wal-archive "$WAL" \
+    --target-time now --switch-wal --dry-run
+run_case invalid-port-5432 2 "--port must not be the default PostgreSQL port 5432" \
+    --pg-bin "$PG_BIN" --source-host 127.0.0.1 --source-port 55453 \
+    --source-user postgres --source-db postgres --wal-archive "$WAL" \
+    --target-time now --switch-wal --verify-sql "SELECT true" \
+    --port 5432 --dry-run
+run_case invalid-archive-wait 2 "--archive-wait must be >= 1" \
+    --pg-bin "$PG_BIN" "${COMMON_ARGS[@]}" --archive-wait 0 --dry-run
+run_case pgrust-target-sharedir-native-rejected 2 "--target-pgrust-sharedir requires --target-flavor pgrust" \
+    --target-pgrust-sharedir "$PGRUST_BIN/share" --pg-bin "$PG_BIN" \
+    "${COMMON_ARGS[@]}" --dry-run
+run_case pgrust-target-missing-dir 1 "--target-pg-bin directory does not exist" \
+    --target-flavor pgrust --experimental-pgrust \
+    --target-pg-bin "$TMPROOT/no-such-bin" --pg-bin "$PG_BIN" \
+    "${COMMON_ARGS[@]}" --dry-run
+run_case pgrust-target-bad-sharedir 1 "--target-pgrust-sharedir directory does not exist" \
+    --target-flavor pgrust --experimental-pgrust \
+    --target-pg-bin "$PGRUST_NOSHARE_BIN" \
+    --target-pgrust-sharedir "$TMPROOT/no-such-share" \
+    --pg-bin "$PG_BIN" "${COMMON_ARGS[@]}" --dry-run
+
+# --- WAL archive validation ("archive failure" / missing archive) ----------
+run_case wal-archive-missing 1 "WAL archive directory does not exist" \
+    --pg-bin "$PG_BIN" --source-host 127.0.0.1 --source-port 55453 \
+    --source-user postgres --source-db postgres \
+    --wal-archive "$TMPROOT/no-such-wal" --target-time now --switch-wal \
+    --verify-sql "SELECT true" --dry-run
+run_case wal-archive-not-dir 1 "WAL archive directory does not exist" \
+    --pg-bin "$PG_BIN" --source-host 127.0.0.1 --source-port 55453 \
+    --source-user postgres --source-db postgres \
+    --wal-archive "$WAL_FILE" --target-time now --switch-wal \
+    --verify-sql "SELECT true" --dry-run
+run_case wal-archive-no-segments 1 "no archived WAL segment files" \
+    --pg-bin "$PG_BIN" --source-host 127.0.0.1 --source-port 55453 \
+    --source-user postgres --source-db postgres \
+    --wal-archive "$WAL_EMPTY" --target-time now --switch-wal \
+    --verify-sql "SELECT true" --dry-run
+run_case basebackup-missing-manifest 1 "--basebackup directory is missing backup_manifest" \
+    --pg-bin "$PG_BIN" --source-host 127.0.0.1 --source-port 55453 \
+    --source-user postgres --source-db postgres \
+    --wal-archive "$WAL" --basebackup "$BASEBAD" --target-time now \
+    --switch-wal --verify-sql "SELECT true" --dry-run
+
+# --- Stub-tool runtime failures (no real server) ---------------------------
+# The stub pg_basebackup always fails; schema/tool/archive validation passes
+# first, then the basebackup step must fail honestly with exit 1.
+run_case pg-basebackup-failure 1 "pg_basebackup failed" \
+    --pg-bin "$PG_BIN" --source-host 127.0.0.1 --source-port 55453 \
+    --source-user postgres --source-db postgres \
+    --wal-archive "$WAL" --target-time now --switch-wal \
+    --verify-sql "SELECT true"
 
 printf '%s: all pitr_drill tests passed (%s cases)\n' "$SCRIPT_NAME" "$PASS_COUNT"

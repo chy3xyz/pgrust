@@ -629,10 +629,175 @@ inside it were removed after capturing logs/evidence outside the repository at
 were installed, the host `~/.cargo` was not mounted writable, and the main
 repository was not touched.
 
+## W116 addendum — repeatable experimental self-PITR drill mode and negative coverage (2026-12-22)
+
+Status: W116 wires a repeatable experimental pgrust self-PITR drill mode into
+`scripts/ci/live-pgrust-drills.sh` (`--modes self-pitr`) and extends the
+offline `scripts/ops/test_pitr_drill.sh` suite. One live Linux **aarch64**
+Docker `postgres:18` run on the W109 current artifact (built from
+`7b966c5883`) passed the new mode including archive-failure,
+missing-segment, and target-before-backup negatives. This remains **gated
+experimental evidence, not production PITR**; pgrust is still `v0.4-beta`,
+native PostgreSQL 18 remains the supported PITR path, and the mode was
+intentionally **not** added to the weekly `live-smoke` workflow or any PR
+mandatory gate.
+
+### Harness mode and gating
+
+- `scripts/ci/live-pgrust-drills.sh` now accepts `--modes self-pitr` (and
+  includes it in `--modes all`). Without `--experimental-pgrust-pitr` it only
+  invokes `scripts/ops/pitr_drill.sh --source-flavor pgrust --target-flavor
+  pgrust --target-pg-bin <bin-dir>` without the experimental flag, asserts the
+  target gate exits `3` with the expected gate message, and records an explicit
+  `SKIP` (never PASS for the drill).
+- With `--experimental-pgrust-pitr`, the mode requires official PostgreSQL 18
+  `pg_basebackup`, `pg_verifybackup`, and `psql` (resolved from `--pg-bin`/
+  `PG_BIN` or `initdb` on `PATH`; a separate narrower tool check means a
+  missing `pg_dump`/`pg_restore` does not hide working basebackup tools). If
+  those are unavailable the step records `SKIP` with the exact reason instead
+  of PASS. The mode uses the built artifact's `postgres`/`initdb`/`psql` and
+  share tree for both the disposable source (`wal_level=logical`,
+  `archive_mode=on`, local `archive_command`, unix socket only) and the
+  `pitr_drill.sh --target-flavor pgrust` restore target.
+- When tools are available the single `self-pitr` step runs, in order:
+  1. fresh official `pg_basebackup` + `pg_verifybackup` -> pgrust target,
+     `--after-backup-sql` insert, `--switch-wal`, `--target-time now`, table
+     row-count and SQL assertions (`PITR_DRILL_OK ... target_flavor=pgrust
+     ... basebackup=fresh`);
+  2. reused plain basebackup -> pgrust target, `--target-lsn` captured after
+     the base backup, post-target insert excluded (`basebackup=existing`);
+  3. **missing segment negative:** copies the archive, removes the WAL segment
+     containing the target LSN, expects `pitr_drill.sh` exit `1` with
+     `disposable recovery failed or did not reach target within`;
+  4. **target-before-backup negative:** reuses the basebackup with
+     `--target-time '2000-01-01 00:00:00+00'`, expects exit `1` and
+     `row count mismatch` (promotion alone is not proof the target was reached);
+  5. **archive failure negative:** a second disposable source runs with
+     `archive_command=false` and `--archive-wait 2`; expects `pitr_drill.sh`
+     exit `1` with `timed out after 2s waiting for` the switched segment.
+- The mode reports `SKIP` (overall `PASS_WITH_SKIPS`, exit `0`) for the default
+  gate check and for missing PG18 tools; it reports `FAIL`/exit `1` if an
+  experimental sub-drill or expected negative does not behave as documented.
+
+### Live validation (W109 artifact, Linux arm64 Docker)
+
+Environment:
+
+| Item | Value |
+|---|---|
+| Date (UTC) | 2026-12-22T18:25Z–18:26Z (harness JSON 18:25:48Z–18:26:08Z) |
+| Host / container | macOS arm64 Docker 29.8.2, `postgres:18` image `sha256:5bf055c7e002b432aea71501b03b09c53097f68e4456a87529efb48637fae579` (Debian 13 trixie), non-root `postgres`, kernel `7.2.12-orbstack-00394-gbecdd6130068` aarch64 |
+| pgrust artifact | `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w109-current/bin` mounted read-only at `/art` (W109 current fast-profile artifact of `7b966c5883`); `postgres` `5cf8d182a00befe1704ffe7abda41149ece188e28d50953873f2b104ad365370`, `initdb` `3466cc16ca00930acc2ceeb735a82e379f1f61ff1c0490405ccb58cabbdf18e6`, `psql` `24fb963ceb13d43aa4ea80cbcef4afb7f383531b71e1487d5f8a19a95f5dc876` |
+| Official PG18 tools | `/usr/lib/postgresql/18/bin` (`pg_basebackup`, `pg_verifybackup`, `psql`/`postgres` 18.7 Debian 18.7-1.pgdg13+5) |
+| Repository state | worktree `/Users/nx3/ws_outrepo/pgrust-wt/w116-pitr-ci`, branch `swarm/w116-pitr-ci` (base `d1f635bc6a`), including the W116 harness/test/doc edits |
+| Evidence outside repo | `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w116-pitr-ci/` (reports, JSON, console logs, kept run directory with every `self-pitr` sub-log) |
+
+Command run in the container (repo and artifact mounted read-only, reports in
+`/out`):
+
+```bash
+bash /repo/scripts/ci/live-pgrust-drills.sh   --bin-dir /art --pg-bin /usr/lib/postgresql/18/bin   --modes self-pitr --experimental-pgrust-pitr   --timeout 60 --keep   --report /out/self-pitr-report.md --json-report /out/self-pitr-report.json
+```
+
+Result: **exit 0**, JSON `status=PASS`, 4 PASS / 0 FAIL / 0 SKIP, duration 20s
+(`self-pitr` step 18s). Step detail: `fresh time-now rows=3;
+reused-basebackup target-lsn rows=2; negatives exited 1 as expected
+(missing-segment recovery failure, early-target row-count mismatch, failing
+archive_command wait timeout) (NOT production evidence)`.
+
+Exact sub-log highlights from the kept run directory:
+
+```text
+self-pitr-time.log:
+  pg_verifybackup OK
+  recovery promoted after 1s (pg_is_in_recovery=false)
+  recovered_server=PostgreSQL 18.6 (pgrust 0.4-beta) on aarch64-unknown-linux-gnu, 64-bit
+  PITR_DRILL_OK source_flavor=pgrust target_flavor=pgrust ... basebackup=fresh target=time:2026-12-22 18:25:52.903632+00 verify_db=postgres tables=1 verify_sql=2 recovery_seconds=1 total_seconds=1
+
+self-pitr-lsn.log:
+  pg_verifybackup OK
+  recovery promoted after 2s (pg_is_in_recovery=false)
+  recovered_server=PostgreSQL 18.6 (pgrust 0.4-beta) on aarch64-unknown-linux-gnu, 64-bit
+  PITR_DRILL_OK source_flavor=pgrust target_flavor=pgrust ... basebackup=existing target=lsn:0/6006850 verify_db=postgres tables=1 verify_sql=2 recovery_seconds=2 total_seconds=2
+
+self-pitr-missing-segment.log:
+  pg_verifybackup OK
+  pitr_drill.sh: error: disposable recovery failed or did not reach target within 20s (see PostgreSQL log above)   # exit 1 as expected
+
+self-pitr-early-target.log:
+  pg_verifybackup OK
+  recovery promoted after 1s (pg_is_in_recovery=false)
+  pitr_drill.sh: error: row count mismatch for table 'public.self_pitr_lsn': expected 2, recovered 1   # exit 1 as expected
+
+self-pitr-archive-fail.log:
+  pg_verifybackup OK
+  pitr_drill.sh: error: timed out after 2s waiting for 000000010000000000000003 in .../self-pitr/fail-wal (check source archive_command/archive_mode)   # exit 1 as expected
+```
+
+Gating/SKIP live checks on the same artifact:
+
+- `--modes self-pitr` **without** `--experimental-pgrust-pitr`: JSON
+  `status=PASS_WITH_SKIPS`, 3 PASS / 0 FAIL / 1 SKIP, exit 0; `self-pitr`
+  detail is `pgrust self-PITR path gated by pitr_drill.sh (exit 3); not
+  executed; pass --experimental-pgrust-pitr ...`.
+- `--modes self-pitr --experimental-pgrust-pitr --pg-bin /tmp/no-such-pg`: JSON
+  `status=PASS_WITH_SKIPS`, 3 PASS / 0 FAIL / 1 SKIP, exit 0; `self-pitr`
+  detail is `experimental pgrust self-PITR skipped: official PostgreSQL 18
+  tools (pg_basebackup, pg_verifybackup, psql) unavailable: official
+  PostgreSQL 18 tools directory does not exist: /tmp/no-such-pg`; the drill
+  is not reported as PASS.
+- `--dry-run` on the same image: exit 0, JSON `DRY_RUN`, 1 PASS (prerequisites)
+  / 0 FAIL / 3 SKIP with the planned `self-pitr` gate plan;
+  `self_pitr_pg_tools_ok=true`.
+
+### Offline script tests (W116 `test_pitr_drill.sh`)
+
+`scripts/ops/test_pitr_drill.sh` now runs **29 cases** (was 12) on both host
+and inside the Linux container; all pass. Added coverage:
+archive directory missing/not-a-directory/no-segment (`WAL archive directory
+does not exist`, `no archived WAL segment files`), missing
+`backup_manifest` in `--basebackup`, unsupported/invalid flags and option
+combinations (unknown option, invalid source/target flavor, mutually exclusive
+`--target-time`/`--target-lsn`, `now` without `--switch-wal`, malformed LSN,
+missing verification assertion, port 5432, `--archive-wait 0`,
+`--target-pgrust-sharedir` with native target, missing target bin/sharedir
+dirs), and a stub `pg_basebackup` failure path (exit 1 with
+`pg_basebackup failed`). `bash -n`, `shellcheck`, and `verify-all.sh --lane
+script-lint` are clean.
+
+### W116 remaining gaps and wiring decision
+
+- **Not wired into `.github/workflows/live-smoke.yml` or PR gates.** The
+  weekly `ubuntu-24.04` job runs only `core,columnar,health,supervisor`: it
+  does not install official PG18 tools, and this path is explicitly
+  experimental. The workflow comment documents the opt-in command; an
+  opt-in container job or scheduled experimental lane remains future work.
+- Still **not production PITR evidence**: one Linux arm64 fast-profile artifact
+  and one tiny heap table per sub-drill; no concurrent writes during
+  basebackup, large databases/archives, multiple databases/schemas/
+  tablespaces/extensions, sequences/DDL during backup, `pgrcolumnar` tables,
+  multiple promotions/timeline-history restores, archive retention/pruning,
+  archive backlog monitoring, offsite/encryption, ENOSPC/EIO/fsync/power loss,
+  x86_64/release builds, or measured RTO/RPO policy. Columnar PITR, concurrent
+  writes, and fsync/power-loss crash consistency remain open/unverified.
+- pgrust still ships no native `pg_basebackup`/`pg_verifybackup`/`pg_ctl`/
+  `pg_restore`; the harness still depends on official PG18 tools for the
+  base backup/verify/verification client, and native PostgreSQL 18 remains the
+  supported production PITR path.
+
+### W116 cleanup
+
+The `w116-pitr` container and all `/tmp` state inside it were removed after
+capturing reports/logs/evidence outside the repository at
+`/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w116-pitr-ci/`; no host packages
+were installed, host `~/.cargo` was never mounted, and the main repository was
+not touched.
+
 ## Related documents
 
 - `scripts/ops/pitr_drill.sh` (harness fix in W43 and pgrust target in W111)
-- `scripts/ops/test_pitr_drill.sh` (W111 offline script tests)
+- `scripts/ops/test_pitr_drill.sh` (W111 offline tests, extended by W116)
+- `scripts/ci/live-pgrust-drills.sh` (live harness; W116 `self-pitr` mode)
 - `docs/runbooks/backup-restore-pitr.md`
 - `docs/production/GOALS.md` (G1, G7)
 - `docs/production/linux-build-live-results.md`
