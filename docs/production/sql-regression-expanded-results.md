@@ -445,3 +445,10 @@ Server log at termination confirmed the active statement was
    suite selection docs, and re-run the 112-test expanded set after fixes to
    track 96/112 → higher pass count. The built-in C-extension exclusions and
    `psql -a` client limitation remain documented blockers.
+
+
+> **Host-sleep note:** the multi-minute "host setup stall" windows seen in
+> batches F2/F3 (4m50s / 16m55s wall with tests executing in seconds) coincide
+> with macOS host sleep intervals recorded by `pmset -g log`; see
+> [`isolation-slow-tests.md`](isolation-slow-tests.md). Re-run on an awake
+> host/CI for clean wall timings.

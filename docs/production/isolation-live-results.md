@@ -297,3 +297,11 @@ completed in this run.
    `scripts/regress/run-isolation-overlay.sh` into a scheduled lane and replace
    the documented isolation-overlay gap tripwire (outside this workstream's
    file scope).
+
+
+> **Update (W33 follow-up):** the four 10–17 minute wall times reported above
+> (and the partial-schedule manual stop) were subsequently traced to repeated
+> macOS host sleep intervals (`pmset -g log`: `Entering Sleep ... 904/966/971
+> secs`) matching the checkpoint/test wall time, not to pgrust slowness. See
+> [`isolation-slow-tests.md`](isolation-slow-tests.md). Re-run the full schedule
+> on an awake host/CI to obtain true timings and full pass/fail counts.
