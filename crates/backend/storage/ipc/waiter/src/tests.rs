@@ -66,7 +66,8 @@ fn park_timeout_expires() {
 #[test]
 fn timed_park_lapped_by_cadence_returns_recheck() {
     static CLK: clock::virtual_time::VirtualClock = clock::virtual_time::VirtualClock::new();
-    let slot: &'static Slot = Box::leak(Box::new(Slot::new()));
+    // Stack-owned: leaking a test Slot trips LeakSanitizer under ASan.
+    let slot = Slot::new();
     slot.issue_token();
     let stop = Arc::new(AtomicBool::new(false));
     let stop2 = Arc::clone(&stop);
@@ -591,16 +592,16 @@ fn waiter_slab_scales_with_configured_backends() {
 /// Stale.
 #[test]
 fn owner_token_is_the_locked_token_through_a_slot_life() {
-    let slot: &'static Slot = Box::leak(Box::new(Slot::new()));
+    let slot = Slot::new(); // stack-owned; Box::leak leaked 40 bytes under LSan
     let locked = |s: &Slot| s.lock().token;
-    assert_eq!(slot.owner_token(), locked(slot));
+    assert_eq!(slot.owner_token(), locked(&slot));
     let t = slot.issue_token();
     assert_eq!(slot.owner_token(), t);
     let t2 = slot.reissue_token();
     assert_ne!(t2, t);
     assert_eq!(slot.owner_token(), t2);
     let _ = slot.retire_token();
-    assert_eq!(slot.owner_token(), locked(slot));
+    assert_eq!(slot.owner_token(), locked(&slot));
     let t3 = slot.issue_token();
     assert_eq!(slot.owner_token(), t3);
     assert_ne!(t3, t2);
