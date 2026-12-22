@@ -17,6 +17,7 @@ use allocator_api2::alloc::AllocError;
 
 mod arena_safe;
 mod aset;
+mod atomic_fn;
 mod bump;
 mod collect;
 mod external_allocation_guard;
@@ -40,6 +41,7 @@ pub mod stdvec;
 mod string;
 pub use arena_safe::{ArenaForget, ArenaSafe, ForgetSafe};
 pub use aset::{alloc_stats, parked_keeper_bytes};
+pub(crate) use atomic_fn::AtomicFn;
 pub use collect::{
     box_in, concat_in, format_in, raise, reserved_in, to_vec_in, vec_array_in, vec_elem_in,
     CollectIn, GrowIn, PartitionIn, TryCollectOptionIn, TryCollectResultIn,
@@ -750,19 +752,15 @@ impl RootWeak {
 }
 
 // mcxt.c's TopMemoryContext linkage has no ambient equivalent here.
-static ROOT_OBSERVER: core::sync::atomic::AtomicPtr<()> =
-    core::sync::atomic::AtomicPtr::new(core::ptr::null_mut());
+static ROOT_OBSERVER: AtomicFn<fn(RootWeak)> = AtomicFn::new();
 
 pub fn set_root_observer(f: fn(RootWeak)) {
-    ROOT_OBSERVER.store(f as *mut (), core::sync::atomic::Ordering::Release);
+    ROOT_OBSERVER.store(f, core::sync::atomic::Ordering::Release);
 }
 
 #[inline]
 fn notify_root_observer(acct: &AcctRc) {
-    let p = ROOT_OBSERVER.load(core::sync::atomic::Ordering::Acquire);
-    if !p.is_null() {
-        // SAFETY: only set_root_observer stores here, always from fn(RootWeak).
-        let f: fn(RootWeak) = unsafe { core::mem::transmute(p) };
+    if let Some(f) = ROOT_OBSERVER.load(core::sync::atomic::Ordering::Acquire) {
         f(RootWeak(acct.downgrade()));
     }
 }
@@ -969,53 +967,41 @@ pub enum SessionCleanupPhase {
     Roots,
 }
 
-static SESSION_CLEANUP_SINK: core::sync::atomic::AtomicPtr<()> =
-    core::sync::atomic::AtomicPtr::new(core::ptr::null_mut());
+static SESSION_CLEANUP_SINK: AtomicFn<fn(SessionCleanupPhase, SessionCleanup)> = AtomicFn::new();
 
 pub fn set_session_cleanup_sink(f: fn(SessionCleanupPhase, SessionCleanup)) {
-    SESSION_CLEANUP_SINK.store(f as *mut (), core::sync::atomic::Ordering::Release);
+    SESSION_CLEANUP_SINK.store(f, core::sync::atomic::Ordering::Release);
 }
 
 /// D4812: mcx's own server-log lines (ledger2's shadow line, revoke's settled-ask line) go to the server's stderr writer once
 /// it installs one (memruntime's start: elog's, which hands a memory safety thread's write off the thread, so the
 /// watchdog's victim pick never waits on the log); raw stderr before that (a crate test).
-static LINE_SINK: core::sync::atomic::AtomicPtr<()> =
-    core::sync::atomic::AtomicPtr::new(core::ptr::null_mut());
+static LINE_SINK: AtomicFn<fn(&str)> = AtomicFn::new();
 
 pub fn set_line_sink(f: fn(&str)) {
-    LINE_SINK.store(f as *mut (), core::sync::atomic::Ordering::Release);
+    LINE_SINK.store(f, core::sync::atomic::Ordering::Release);
 }
 
 /// D4812 (2): the block gate's scoped log defer (memruntime's: from `begin` to `end` this thread's server-log writes go
 /// through the memlog ring, the one drainer, as a canceled statement's error recovery does), so a line a rung writes
 /// inside an allocation never waits on the log's sink. None installed (a crate test): the lines go as
 /// `server_log_line` writes them.
-static GATE_LOG_BEGIN: core::sync::atomic::AtomicPtr<()> =
-    core::sync::atomic::AtomicPtr::new(core::ptr::null_mut());
-static GATE_LOG_END: core::sync::atomic::AtomicPtr<()> =
-    core::sync::atomic::AtomicPtr::new(core::ptr::null_mut());
+static GATE_LOG_BEGIN: AtomicFn<fn()> = AtomicFn::new();
+static GATE_LOG_END: AtomicFn<fn()> = AtomicFn::new();
 
 pub fn set_gate_log_defer(begin: fn(), end: fn()) {
-    GATE_LOG_END.store(end as *mut (), core::sync::atomic::Ordering::Release);
-    GATE_LOG_BEGIN.store(begin as *mut (), core::sync::atomic::Ordering::Release);
+    GATE_LOG_END.store(end, core::sync::atomic::Ordering::Release);
+    GATE_LOG_BEGIN.store(begin, core::sync::atomic::Ordering::Release);
 }
 
 /// `f` with this thread's server-log writes deferred (`set_gate_log_defer`), the writer it had put back after. No
 /// `Drop` (the no-drop rule): `f` never unwinds (the block gate's inline rungs neither allocate nor raise).
 pub(crate) fn with_gate_log_defer<T>(f: impl FnOnce() -> T) -> T {
-    let (b, e) = (
+    let (Some(begin), Some(end)) = (
         GATE_LOG_BEGIN.load(core::sync::atomic::Ordering::Acquire),
         GATE_LOG_END.load(core::sync::atomic::Ordering::Acquire),
-    );
-    if b.is_null() || e.is_null() {
+    ) else {
         return f();
-    }
-    // SAFETY: only set_gate_log_defer stores here, always from fn().
-    let (begin, end): (fn(), fn()) = unsafe {
-        (
-            core::mem::transmute::<*mut (), fn()>(b),
-            core::mem::transmute::<*mut (), fn()>(e),
-        )
     };
     begin();
     let out = f();
@@ -1026,13 +1012,10 @@ pub(crate) fn with_gate_log_defer<T>(f: impl FnOnce() -> T) -> T {
 /// One mcx line, its newline included, to the server log (`set_line_sink`).
 #[cfg(any(feature = "std", test))]
 pub(crate) fn server_log_line(b: &[u8]) {
-    let p = LINE_SINK.load(core::sync::atomic::Ordering::Acquire);
-    if p.is_null() {
+    let Some(sink) = LINE_SINK.load(core::sync::atomic::Ordering::Acquire) else {
         let _ = std::io::Write::write_all(&mut std::io::stderr(), b);
         return;
-    }
-    // SAFETY: `LINE_SINK` only ever holds a `fn(&str)` stored by `set_line_sink`.
-    let sink: fn(&str) = unsafe { core::mem::transmute::<*mut (), fn(&str)>(p) };
+    };
     match core::str::from_utf8(b) {
         Ok(s) => sink(s),
         Err(_) => sink(&alloc::string::String::from_utf8_lossy(b)), // alloc: Cold
@@ -1043,25 +1026,25 @@ pub(crate) fn server_log_line(b: &[u8]) {
 // backend thread must clear before its next session. A module registers its hook at first use (deduplicated); the
 // launcher runs them all between two sessions on the thread, after the teardown.
 const THREAD_REUSE_HOOKS_MAX: usize = 16;
-static THREAD_REUSE_HOOKS: [core::sync::atomic::AtomicPtr<()>; THREAD_REUSE_HOOKS_MAX] =
-    [const { core::sync::atomic::AtomicPtr::new(core::ptr::null_mut()) }; THREAD_REUSE_HOOKS_MAX];
+static THREAD_REUSE_HOOKS: [AtomicFn<fn()>; THREAD_REUSE_HOOKS_MAX] =
+    [const { AtomicFn::new() }; THREAD_REUSE_HOOKS_MAX];
 
 /// Registers `f` to run between two sessions on a reused client backend thread. Idempotent; panics past the fixed
 /// capacity (a new hook needs the constant raised).
 pub fn register_thread_reuse_hook(f: fn()) {
+    use crate::atomic_fn::FnPtr;
     use core::sync::atomic::Ordering::{AcqRel, Acquire};
-    let p = f as *mut ();
     for slot in &THREAD_REUSE_HOOKS {
-        let cur = slot.load(Acquire);
-        if cur == p {
-            return;
-        }
-        if cur.is_null() {
-            match slot.compare_exchange(core::ptr::null_mut(), p, AcqRel, Acquire) {
-                Ok(_) => return,
-                Err(now) if now == p => return,
-                Err(_) => continue,
+        if let Some(cur) = slot.load(Acquire) {
+            if cur.into_raw() == f.into_raw() {
+                return;
             }
+            continue;
+        }
+        match slot.compare_exchange(None, f, AcqRel, Acquire) {
+            Ok(()) => return,
+            Err(Some(now)) if now.into_raw() == f.into_raw() => return,
+            Err(_) => continue,
         }
     }
     panic!("mcx: more than {THREAD_REUSE_HOOKS_MAX} thread-reuse hooks");
@@ -1072,10 +1055,7 @@ pub fn register_thread_reuse_hook(f: fn()) {
 pub fn run_thread_reuse_hooks() {
     aset::empty_growth_shelf();
     for slot in &THREAD_REUSE_HOOKS {
-        let p = slot.load(core::sync::atomic::Ordering::Acquire);
-        if !p.is_null() {
-            // SAFETY: only register_thread_reuse_hook stores here, always from fn().
-            let f: fn() = unsafe { core::mem::transmute(p) };
+        if let Some(f) = slot.load(core::sync::atomic::Ordering::Acquire) {
             f();
         }
     }
@@ -1086,11 +1066,7 @@ pub fn register_session_cleanup(f: SessionCleanup) {
 }
 
 pub fn register_session_cleanup_phase(phase: SessionCleanupPhase, f: SessionCleanup) {
-    let p = SESSION_CLEANUP_SINK.load(core::sync::atomic::Ordering::Acquire);
-    if !p.is_null() {
-        // SAFETY: only set_session_cleanup_sink stores here, always from
-        // fn(SessionCleanupPhase, SessionCleanup).
-        let sink: fn(SessionCleanupPhase, SessionCleanup) = unsafe { core::mem::transmute(p) };
+    if let Some(sink) = SESSION_CLEANUP_SINK.load(core::sync::atomic::Ordering::Acquire) {
         sink(phase, f);
     }
 }
@@ -1163,22 +1139,18 @@ fn bury_retired_root(addr: usize) {
     let _ = addr;
 }
 
-static IDLE_RELEASE: core::sync::atomic::AtomicPtr<()> =
-    core::sync::atomic::AtomicPtr::new(core::ptr::null_mut());
+static IDLE_RELEASE: AtomicFn<fn()> = AtomicFn::new();
 
 pub fn set_idle_release(f: fn()) {
-    IDLE_RELEASE.store(f as *mut (), core::sync::atomic::Ordering::Release);
+    IDLE_RELEASE.store(f, core::sync::atomic::Ordering::Release);
 }
 
 #[cold]
 #[inline(never)]
 pub fn run_idle_release() -> bool {
-    let p = IDLE_RELEASE.load(core::sync::atomic::Ordering::Acquire);
-    if p.is_null() {
+    let Some(f) = IDLE_RELEASE.load(core::sync::atomic::Ordering::Acquire) else {
         return false;
-    }
-    // SAFETY: only set_idle_release stores here, always from fn().
-    let f: fn() = unsafe { core::mem::transmute(p) };
+    };
     f();
     true
 }
@@ -1194,28 +1166,23 @@ static COLLECT_ASK: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU6
 /// Answers so far (information).
 static COLLECT_ANSWERS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 /// The wake that reaches parked answering threads (the runtime pool's park lot), installed by the pool.
-static COLLECT_WAKE: core::sync::atomic::AtomicPtr<()> =
-    core::sync::atomic::AtomicPtr::new(core::ptr::null_mut());
+static COLLECT_WAKE: AtomicFn<fn()> = AtomicFn::new();
 /// The thread's own collect without the arena purge (mimalloc `mi_collect(false)`), installed by the binary.
-static OWN_COLLECT: core::sync::atomic::AtomicPtr<()> =
-    core::sync::atomic::AtomicPtr::new(core::ptr::null_mut());
+static OWN_COLLECT: AtomicFn<fn()> = AtomicFn::new();
 
 pub fn set_collect_wake(f: fn()) {
-    COLLECT_WAKE.store(f as *mut (), core::sync::atomic::Ordering::Release);
+    COLLECT_WAKE.store(f, core::sync::atomic::Ordering::Release);
 }
 
 pub fn set_own_collect(f: fn()) {
-    OWN_COLLECT.store(f as *mut (), core::sync::atomic::Ordering::Release);
+    OWN_COLLECT.store(f, core::sync::atomic::Ordering::Release);
 }
 
 /// Ask every answering thread to collect its own allocator pages at its next idle point, and wake the parked ones.
 /// Never waits. The new generation.
 pub fn ask_collect() -> u64 {
     let g = COLLECT_ASK.fetch_add(1, core::sync::atomic::Ordering::AcqRel) + 1;
-    let p = COLLECT_WAKE.load(core::sync::atomic::Ordering::Acquire);
-    if !p.is_null() {
-        // SAFETY: only set_collect_wake stores here, always from fn().
-        let f: fn() = unsafe { core::mem::transmute(p) };
+    if let Some(f) = COLLECT_WAKE.load(core::sync::atomic::Ordering::Acquire) {
         f();
     }
     g
@@ -1236,43 +1203,35 @@ pub fn answer_collect(seen: u64) -> u64 {
 #[cold]
 #[inline(never)]
 fn answer_collect_slow() {
-    let p = OWN_COLLECT.load(core::sync::atomic::Ordering::Acquire);
-    if !p.is_null() {
-        // SAFETY: only set_own_collect stores here, always from fn().
-        let f: fn() = unsafe { core::mem::transmute(p) };
+    if let Some(f) = OWN_COLLECT.load(core::sync::atomic::Ordering::Acquire) {
         f();
     }
     COLLECT_ANSWERS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
 }
 
 /// The cache give-back's allocator step on the calling thread (`allocarena::give_back`), installed by the binary.
-static CACHE_GIVE_BACK: core::sync::atomic::AtomicPtr<()> =
-    core::sync::atomic::AtomicPtr::new(core::ptr::null_mut());
+static CACHE_GIVE_BACK: AtomicFn<fn()> = AtomicFn::new();
 /// A give-back's purge after the owners answered: 1 = asked, 2 = one watchdog sample since (`purge_after_ask`).
 static PURGE_DUE: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
 
 pub fn set_cache_give_back(f: fn()) {
-    CACHE_GIVE_BACK.store(f as *mut (), core::sync::atomic::Ordering::Release);
+    CACHE_GIVE_BACK.store(f, core::sync::atomic::Ordering::Release);
 }
 
 /// REUSE (PGRUST_REUSE_BEFORE_RELEASE=1): a reclaim's freed images kept for the next allocation instead of returned: this
 /// thread's cache-heap pages back to the cache arena with no purge (installed by the binary under the switch:
 /// `allocarena::collect_cache_local`) and every owner asked to collect at its idle park. False (nothing done) when the
 /// switch is off: the caller gives back as before.
-static REUSE_KEEP: core::sync::atomic::AtomicPtr<()> =
-    core::sync::atomic::AtomicPtr::new(core::ptr::null_mut());
+static REUSE_KEEP: AtomicFn<fn()> = AtomicFn::new();
 
 pub fn set_reuse_keep(f: fn()) {
-    REUSE_KEEP.store(f as *mut (), core::sync::atomic::Ordering::Release);
+    REUSE_KEEP.store(f, core::sync::atomic::Ordering::Release);
 }
 
 pub fn keep_for_reuse() -> bool {
-    let p = REUSE_KEEP.load(core::sync::atomic::Ordering::Acquire);
-    if p.is_null() {
+    let Some(f) = REUSE_KEEP.load(core::sync::atomic::Ordering::Acquire) else {
         return false;
-    }
-    // SAFETY: only set_reuse_keep stores here, always from fn().
-    let f: fn() = unsafe { core::mem::transmute(p) };
+    };
     f();
     let _ = ask_collect();
     true
@@ -1282,10 +1241,7 @@ pub fn keep_for_reuse() -> bool {
 /// and this thread's cache-heap pages now; every pool worker's cache-heap and heap pages at its next idle park (the
 /// ladder's collect ask); the arenas purged now and again one watchdog sample later, after the answers. Never waits.
 pub fn give_back_caches() {
-    let p = CACHE_GIVE_BACK.load(core::sync::atomic::Ordering::Acquire);
-    if !p.is_null() {
-        // SAFETY: only set_cache_give_back stores here, always from fn().
-        let f: fn() = unsafe { core::mem::transmute(p) };
+    if let Some(f) = CACHE_GIVE_BACK.load(core::sync::atomic::Ordering::Acquire) {
         f();
     }
     let _ = ask_collect();
@@ -1332,237 +1288,186 @@ pub struct CacheCut {
 /// C3: the process caches' cut, applied off every query thread (installed by Gravity's hosts: each cache's cap re-read and
 /// its trim run when it is past it); the cache arena's purge (installed by the binary: `allocarena::purge_cache_now`); and
 /// the purger's wake (installed by memruntime's purger when it starts).
-static CACHE_CUT: core::sync::atomic::AtomicPtr<()> =
-    core::sync::atomic::AtomicPtr::new(core::ptr::null_mut());
-static CACHE_PURGE: core::sync::atomic::AtomicPtr<()> =
-    core::sync::atomic::AtomicPtr::new(core::ptr::null_mut());
-static PURGE_WAKE: core::sync::atomic::AtomicPtr<()> =
-    core::sync::atomic::AtomicPtr::new(core::ptr::null_mut());
+static CACHE_CUT: AtomicFn<fn() -> CacheCut> = AtomicFn::new();
+static CACHE_PURGE: AtomicFn<fn(bool) -> bool> = AtomicFn::new();
+static PURGE_WAKE: AtomicFn<fn()> = AtomicFn::new();
 
 pub fn set_cache_cut(f: fn() -> CacheCut) {
-    CACHE_CUT.store(f as *mut (), core::sync::atomic::Ordering::Release);
+    CACHE_CUT.store(f, core::sync::atomic::Ordering::Release);
 }
 
 pub fn set_cache_purge(f: fn(bool) -> bool) {
-    CACHE_PURGE.store(f as *mut (), core::sync::atomic::Ordering::Release);
+    CACHE_PURGE.store(f, core::sync::atomic::Ordering::Release);
 }
 
 pub fn set_purge_wake(f: fn()) {
-    PURGE_WAKE.store(f as *mut (), core::sync::atomic::Ordering::Release);
+    PURGE_WAKE.store(f, core::sync::atomic::Ordering::Release);
 }
 
 /// C3 (purge owned): the cache arena's purge made the purger's alone, and the dead-man fallback's purge count
 /// (both installed by the binary: `allocarena::set_cache_purge_owned` / `purge_owned_fallbacks`).
-static CACHE_PURGE_OWNER: core::sync::atomic::AtomicPtr<()> =
-    core::sync::atomic::AtomicPtr::new(core::ptr::null_mut());
-static CACHE_PURGE_FALLBACKS: core::sync::atomic::AtomicPtr<()> =
-    core::sync::atomic::AtomicPtr::new(core::ptr::null_mut());
+static CACHE_PURGE_OWNER: AtomicFn<fn(bool)> = AtomicFn::new();
+static CACHE_PURGE_FALLBACKS: AtomicFn<fn() -> u64> = AtomicFn::new();
 
 pub fn set_cache_purge_owner(f: fn(bool)) {
-    CACHE_PURGE_OWNER.store(f as *mut (), core::sync::atomic::Ordering::Release);
+    CACHE_PURGE_OWNER.store(f, core::sync::atomic::Ordering::Release);
 }
 
 /// REUSE BEFORE RELEASE: the allocator's reuse counters `(live bytes, claims, bytes claimed, misses)` (installed by the
 /// binary: `allocarena::reuse_stats`).
-static REUSE_STATS: core::sync::atomic::AtomicPtr<()> =
-    core::sync::atomic::AtomicPtr::new(core::ptr::null_mut());
+static REUSE_STATS: AtomicFn<fn() -> (u64, u64, u64, u64)> = AtomicFn::new();
 
 pub fn set_reuse_stats(f: fn() -> (u64, u64, u64, u64)) {
-    REUSE_STATS.store(f as *mut (), core::sync::atomic::Ordering::Release);
+    REUSE_STATS.store(f, core::sync::atomic::Ordering::Release);
 }
 
 /// REUSE BEFORE RELEASE: `(live bytes, claims, bytes claimed, misses)`, zeros when nothing is installed.
 pub fn reuse_stats() -> (u64, u64, u64, u64) {
-    let p = REUSE_STATS.load(core::sync::atomic::Ordering::Acquire);
-    if p.is_null() {
+    let Some(f) = REUSE_STATS.load(core::sync::atomic::Ordering::Acquire) else {
         return (0, 0, 0, 0);
-    }
-    // SAFETY: only set_reuse_stats stores here, always from fn() -> (u64, u64, u64, u64).
-    let f: fn() -> (u64, u64, u64, u64) = unsafe { core::mem::transmute(p) };
+    };
     f()
 }
 
 /// REUSE (the C4 gate): where new allocations' pages came from (installed by the binary: `allocarena::alloc_sources`).
-static ALLOC_SOURCES: core::sync::atomic::AtomicPtr<()> =
-    core::sync::atomic::AtomicPtr::new(core::ptr::null_mut());
+static ALLOC_SOURCES: AtomicFn<fn() -> (u64, u64, u64, u64, u64)> = AtomicFn::new();
 
 pub fn set_alloc_sources(f: fn() -> (u64, u64, u64, u64, u64)) {
-    ALLOC_SOURCES.store(f as *mut (), core::sync::atomic::Ordering::Release);
+    ALLOC_SOURCES.store(f, core::sync::atomic::Ordering::Release);
 }
 
 /// `(own committed-free, cache arena committed-free for general heaps, fresh general, fresh cache, cache arena
 /// committed-free for the cache heap)` bytes, zeros when nothing is installed.
 pub fn alloc_sources() -> (u64, u64, u64, u64, u64) {
-    let p = ALLOC_SOURCES.load(core::sync::atomic::Ordering::Acquire);
-    if p.is_null() {
+    let Some(f) = ALLOC_SOURCES.load(core::sync::atomic::Ordering::Acquire) else {
         return (0, 0, 0, 0, 0);
-    }
-    // SAFETY: only set_alloc_sources stores here, always from fn() -> (u64, u64, u64, u64, u64).
-    let f: fn() -> (u64, u64, u64, u64, u64) = unsafe { core::mem::transmute(p) };
+    };
     f()
 }
 
 /// REUSE BEFORE RELEASE sizing: the cache arena's free-run histogram `(committed, any)` in bytes per log2 bucket of slices
 /// (installed by the binary under `PGRUST_REUSE_RUNS=1`: `allocarena::cache_free_runs`).
-static CACHE_RUNS: core::sync::atomic::AtomicPtr<()> =
-    core::sync::atomic::AtomicPtr::new(core::ptr::null_mut());
+static CACHE_RUNS: AtomicFn<fn() -> FreeRuns> = AtomicFn::new();
 
 pub type FreeRuns = ([u64; 12], [u64; 12]);
 
 pub fn set_cache_runs(f: fn() -> FreeRuns) {
-    CACHE_RUNS.store(f as *mut (), core::sync::atomic::Ordering::Release);
+    CACHE_RUNS.store(f, core::sync::atomic::Ordering::Release);
 }
 
 /// The histogram, or `None` when nothing is installed (the diagnostic is off).
 pub fn cache_runs() -> Option<FreeRuns> {
-    let p = CACHE_RUNS.load(core::sync::atomic::Ordering::Acquire);
-    if p.is_null() {
-        return None;
-    }
-    // SAFETY: only set_cache_runs stores here, always from fn() -> FreeRuns.
-    let f: fn() -> FreeRuns = unsafe { core::mem::transmute(p) };
+    let f = CACHE_RUNS.load(core::sync::atomic::Ordering::Acquire)?;
     Some(f())
 }
 
 pub fn set_cache_purge_fallbacks(f: fn() -> u64) {
-    CACHE_PURGE_FALLBACKS.store(f as *mut (), core::sync::atomic::Ordering::Release);
+    CACHE_PURGE_FALLBACKS.store(f, core::sync::atomic::Ordering::Release);
 }
 
 /// C3: only the purger purges the cache arena from now (`on`; memruntime's purger once it runs), or everyone again.
 pub fn cache_purge_owner(on: bool) {
-    let p = CACHE_PURGE_OWNER.load(core::sync::atomic::Ordering::Acquire);
-    if !p.is_null() {
-        // SAFETY: only set_cache_purge_owner stores here, always from fn(bool).
-        let f: fn(bool) = unsafe { core::mem::transmute(p) };
+    if let Some(f) = CACHE_PURGE_OWNER.load(core::sync::atomic::Ordering::Acquire) {
         f(on);
     }
 }
 
 /// C4 (query_purge_bg): the general arenas' purge made the purger's alone, and their expired ranges purged now (both
 /// installed by the binary: `allocarena::set_general_purge_owned` / `purge_general_expired`).
-static GENERAL_PURGE_OWNER: core::sync::atomic::AtomicPtr<()> =
-    core::sync::atomic::AtomicPtr::new(core::ptr::null_mut());
-static GENERAL_PURGE: core::sync::atomic::AtomicPtr<()> =
-    core::sync::atomic::AtomicPtr::new(core::ptr::null_mut());
+static GENERAL_PURGE_OWNER: AtomicFn<fn(bool)> = AtomicFn::new();
+static GENERAL_PURGE: AtomicFn<fn() -> u32> = AtomicFn::new();
 
 pub fn set_general_purge_owner(f: fn(bool)) {
-    GENERAL_PURGE_OWNER.store(f as *mut (), core::sync::atomic::Ordering::Release);
+    GENERAL_PURGE_OWNER.store(f, core::sync::atomic::Ordering::Release);
 }
 
 pub fn set_general_purge(f: fn() -> u32) {
-    GENERAL_PURGE.store(f as *mut (), core::sync::atomic::Ordering::Release);
+    GENERAL_PURGE.store(f, core::sync::atomic::Ordering::Release);
 }
 
 /// C4: only the purger purges the general arenas from now (`on`), or everyone again.
 pub fn general_purge_owner(on: bool) {
-    let p = GENERAL_PURGE_OWNER.load(core::sync::atomic::Ordering::Acquire);
-    if !p.is_null() {
-        // SAFETY: only set_general_purge_owner stores here, always from fn(bool).
-        let f: fn(bool) = unsafe { core::mem::transmute(p) };
+    if let Some(f) = GENERAL_PURGE_OWNER.load(core::sync::atomic::Ordering::Acquire) {
         f(on);
     }
 }
 
 /// C4: the general arenas' expired ranges purged now; how many arenas purged something (0 when nothing is installed).
 pub fn general_purge() -> u32 {
-    let p = GENERAL_PURGE.load(core::sync::atomic::Ordering::Acquire);
-    if p.is_null() {
+    let Some(f) = GENERAL_PURGE.load(core::sync::atomic::Ordering::Acquire) else {
         return 0;
-    }
-    // SAFETY: only set_general_purge stores here, always from fn() -> u32.
-    let f: fn() -> u32 = unsafe { core::mem::transmute(p) };
+    };
     f()
 }
 
 /// Purge after idle (the purger's hold) and purged bytes by thread (both installed by the binary:
 /// `allocarena::purge_after_idle` / `purged_bytes`).
-static IDLE_PURGE: core::sync::atomic::AtomicPtr<()> =
-    core::sync::atomic::AtomicPtr::new(core::ptr::null_mut());
-static PURGED_BYTES: core::sync::atomic::AtomicPtr<()> =
-    core::sync::atomic::AtomicPtr::new(core::ptr::null_mut());
+static IDLE_PURGE: AtomicFn<fn(bool, bool, u64) -> u32> = AtomicFn::new();
+static PURGED_BYTES: AtomicFn<fn() -> (u64, u64)> = AtomicFn::new();
 
 pub fn set_idle_purge(f: fn(bool, bool, u64) -> u32) {
-    IDLE_PURGE.store(f as *mut (), core::sync::atomic::Ordering::Release);
+    IDLE_PURGE.store(f, core::sync::atomic::Ordering::Release);
 }
 
 pub fn set_purged_bytes(f: fn() -> (u64, u64)) {
-    PURGED_BYTES.store(f as *mut (), core::sync::atomic::Ordering::Release);
+    PURGED_BYTES.store(f, core::sync::atomic::Ordering::Release);
 }
 
 /// The owned arenas' expired ranges purged only where no allocation took a slice for `idle_ms` (`general`: the general
 /// arenas, `cache`: the cache arena); marks their owner alive. Arenas that purged; 0 when nothing is installed.
 pub fn idle_purge(general: bool, cache: bool, idle_ms: u64) -> u32 {
-    let p = IDLE_PURGE.load(core::sync::atomic::Ordering::Acquire);
-    if p.is_null() {
+    let Some(f) = IDLE_PURGE.load(core::sync::atomic::Ordering::Acquire) else {
         return 0;
-    }
-    // SAFETY: only set_idle_purge stores here, always from fn(bool, bool, u64) -> u32.
-    let f: fn(bool, bool, u64) -> u32 = unsafe { core::mem::transmute(p) };
+    };
     f(general, cache, idle_ms)
 }
 
 /// The purger's hold counters (installed by memruntime's purger when it starts: `purge::hold_counts`): `(ticks under
 /// ladder pressure, bytes purged on them, idle purges, bytes they purged)`.
-static PURGE_POLICY: core::sync::atomic::AtomicPtr<()> =
-    core::sync::atomic::AtomicPtr::new(core::ptr::null_mut());
+static PURGE_POLICY: AtomicFn<fn() -> (u64, u64, u64, u64)> = AtomicFn::new();
 
 pub fn set_purge_policy(f: fn() -> (u64, u64, u64, u64)) {
-    PURGE_POLICY.store(f as *mut (), core::sync::atomic::Ordering::Release);
+    PURGE_POLICY.store(f, core::sync::atomic::Ordering::Release);
 }
 
 /// The purger's hold counters; zeros when the purger does not run.
 pub fn purge_policy() -> (u64, u64, u64, u64) {
-    let p = PURGE_POLICY.load(core::sync::atomic::Ordering::Acquire);
-    if p.is_null() {
+    let Some(f) = PURGE_POLICY.load(core::sync::atomic::Ordering::Acquire) else {
         return (0, 0, 0, 0);
-    }
-    // SAFETY: only set_purge_policy stores here, always from fn() -> (u64, u64, u64, u64).
-    let f: fn() -> (u64, u64, u64, u64) = unsafe { core::mem::transmute(p) };
+    };
     f()
 }
 
 /// Bytes purged so far `(by the purger, by every other thread)`; zeros when nothing is installed.
 pub fn purged_bytes() -> (u64, u64) {
-    let p = PURGED_BYTES.load(core::sync::atomic::Ordering::Acquire);
-    if p.is_null() {
+    let Some(f) = PURGED_BYTES.load(core::sync::atomic::Ordering::Acquire) else {
         return (0, 0);
-    }
-    // SAFETY: only set_purged_bytes stores here, always from fn() -> (u64, u64).
-    let f: fn() -> (u64, u64) = unsafe { core::mem::transmute(p) };
+    };
     f()
 }
 
 /// C3: the purges the dead-man fallback ran on the cache arena (expected 0); 0 when nothing is installed.
 pub fn cache_purge_fallbacks() -> u64 {
-    let p = CACHE_PURGE_FALLBACKS.load(core::sync::atomic::Ordering::Acquire);
-    if p.is_null() {
+    let Some(f) = CACHE_PURGE_FALLBACKS.load(core::sync::atomic::Ordering::Acquire) else {
         return 0;
-    }
-    // SAFETY: only set_cache_purge_fallbacks stores here, always from fn() -> u64.
-    let f: fn() -> u64 = unsafe { core::mem::transmute(p) };
+    };
     f()
 }
 
 /// C3: the caches' cut now (the purger's tick and wake). Zero when nothing is installed.
 pub fn cache_cut() -> CacheCut {
-    let p = CACHE_CUT.load(core::sync::atomic::Ordering::Acquire);
-    if p.is_null() {
+    let Some(f) = CACHE_CUT.load(core::sync::atomic::Ordering::Acquire) else {
         return CacheCut::default();
-    }
-    // SAFETY: only set_cache_cut stores here, always from fn() -> CacheCut.
-    let f: fn() -> CacheCut = unsafe { core::mem::transmute(p) };
+    };
     f()
 }
 
 /// C3: the cache arena's freed ranges purged now (`force`: also those inside the purge delay). Whether any was; false when
 /// nothing is installed or another thread was purging.
 pub fn cache_purge(force: bool) -> bool {
-    let p = CACHE_PURGE.load(core::sync::atomic::Ordering::Acquire);
-    if p.is_null() {
+    let Some(f) = CACHE_PURGE.load(core::sync::atomic::Ordering::Acquire) else {
         return false;
-    }
-    // SAFETY: only set_cache_purge stores here, always from fn(bool) -> bool.
-    let f: fn(bool) -> bool = unsafe { core::mem::transmute(p) };
+    };
     f(force)
 }
 
@@ -1587,10 +1492,7 @@ pub fn memory_short_now() {
 /// C3: wake the purger (a cache's cap or the broker's target fell, a give-back): it applies the cut and purges at once.
 /// Never waits; a no-op until the purger runs.
 pub fn wake_purger() {
-    let p = PURGE_WAKE.load(core::sync::atomic::Ordering::Acquire);
-    if !p.is_null() {
-        // SAFETY: only set_purge_wake stores here, always from fn().
-        let f: fn() = unsafe { core::mem::transmute(p) };
+    if let Some(f) = PURGE_WAKE.load(core::sync::atomic::Ordering::Acquire) {
         f();
     }
 }
@@ -1703,20 +1605,16 @@ mod collect_ask_tests {
     }
 }
 
-static ALLOC_RELEASE: core::sync::atomic::AtomicPtr<()> =
-    core::sync::atomic::AtomicPtr::new(core::ptr::null_mut());
+static ALLOC_RELEASE: AtomicFn<fn()> = AtomicFn::new();
 
 pub fn set_allocator_release(f: fn()) {
-    ALLOC_RELEASE.store(f as *mut (), core::sync::atomic::Ordering::Release);
+    ALLOC_RELEASE.store(f, core::sync::atomic::Ordering::Release);
 }
 
 #[cold]
 #[inline(never)]
 pub fn release_retained() -> bool {
-    let p = ALLOC_RELEASE.load(core::sync::atomic::Ordering::Acquire);
-    if !p.is_null() {
-        // SAFETY: only set_allocator_release stores here, always from fn().
-        let f: fn() = unsafe { core::mem::transmute(p) };
+    if let Some(f) = ALLOC_RELEASE.load(core::sync::atomic::Ordering::Acquire) {
         f();
         // PRESSURE ONLY: the release's own purge does nothing (mimalloc's purge delay -1); under ladder pressure the
         // freed pages go back here, on this thread
@@ -1758,11 +1656,10 @@ pub fn release_retained_at_exit() -> bool {
 
 /// D4682 (Broker flip condition 4): the calling thread's retained heap: bytes its allocator keeps committed in the pages
 /// this thread owns beyond their live blocks. Set once at boot by the server binary (mimalloc's own-theap area visit).
-static THREAD_RETAINED: core::sync::atomic::AtomicPtr<()> =
-    core::sync::atomic::AtomicPtr::new(core::ptr::null_mut());
+static THREAD_RETAINED: AtomicFn<fn() -> usize> = AtomicFn::new();
 
 pub fn set_thread_retained(f: fn() -> usize) {
-    THREAD_RETAINED.store(f as *mut (), core::sync::atomic::Ordering::Release);
+    THREAD_RETAINED.store(f, core::sync::atomic::Ordering::Release);
 }
 
 /// The calling thread's retained heap in bytes; None without a hook (wasm, unit rigs). Walks the thread's pages: call
@@ -1770,12 +1667,7 @@ pub fn set_thread_retained(f: fn() -> usize) {
 #[cold]
 #[inline(never)]
 pub fn thread_retained() -> Option<usize> {
-    let p = THREAD_RETAINED.load(core::sync::atomic::Ordering::Acquire);
-    if p.is_null() {
-        return None;
-    }
-    // SAFETY: only set_thread_retained stores here, always from fn() -> usize.
-    let f: fn() -> usize = unsafe { core::mem::transmute(p) };
+    let f = THREAD_RETAINED.load(core::sync::atomic::Ordering::Acquire)?;
     Some(f())
 }
 
@@ -1795,23 +1687,19 @@ pub fn pressure_only() -> bool {
 
 /// Ladder pressure's purge (installed by the binary: `allocarena::purge_unused`): every free and committed run of
 /// every arena decommitted now. Its calls and bytes, `(calls, bytes)` (the accounts rows ladder_pressure_*).
-static PRESSURE_PURGE: core::sync::atomic::AtomicPtr<()> =
-    core::sync::atomic::AtomicPtr::new(core::ptr::null_mut());
+static PRESSURE_PURGE: AtomicFn<fn(bool) -> u64> = AtomicFn::new();
 static PRESSURE_CALLS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 static PRESSURE_BYTES: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
 pub fn set_pressure_purge(f: fn(bool) -> u64) {
-    PRESSURE_PURGE.store(f as *mut (), core::sync::atomic::Ordering::Release);
+    PRESSURE_PURGE.store(f, core::sync::atomic::Ordering::Release);
 }
 
 /// Ladder pressure's purge now on this thread (`by_purger`: the purger thread's call). The bytes; 0 with nothing installed.
 pub fn pressure_purge(by_purger: bool) -> u64 {
-    let p = PRESSURE_PURGE.load(core::sync::atomic::Ordering::Acquire);
-    if p.is_null() {
+    let Some(f) = PRESSURE_PURGE.load(core::sync::atomic::Ordering::Acquire) else {
         return 0;
-    }
-    // SAFETY: only set_pressure_purge stores here, always from fn(bool) -> u64.
-    let f: fn(bool) -> u64 = unsafe { core::mem::transmute(p) };
+    };
     let n = f(by_purger);
     PRESSURE_CALLS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
     PRESSURE_BYTES.fetch_add(n, core::sync::atomic::Ordering::Relaxed);
@@ -1872,8 +1760,7 @@ pub fn idle_trim_counts() -> (u64, u64) {
 static PURGE_BG: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 static BG_COUNTS: [core::sync::atomic::AtomicU64; 3] =
     [const { core::sync::atomic::AtomicU64::new(0) }; 3];
-static PRESSURE_TRIM: core::sync::atomic::AtomicPtr<()> =
-    core::sync::atomic::AtomicPtr::new(core::ptr::null_mut());
+static PRESSURE_TRIM: AtomicFn<fn()> = AtomicFn::new();
 
 pub fn set_purge_bg(on: bool) {
     PURGE_BG.store(on, core::sync::atomic::Ordering::Relaxed);
@@ -1886,15 +1773,12 @@ pub fn purge_bg() -> bool {
 
 /// The trim of the parked regions and slot sets the purger runs under pressure (installed by the layer that owns them).
 pub fn set_pressure_trim(f: fn()) {
-    PRESSURE_TRIM.store(f as *mut (), core::sync::atomic::Ordering::Release);
+    PRESSURE_TRIM.store(f, core::sync::atomic::Ordering::Release);
 }
 
 /// The purger's trim of the parked regions and slot sets under pressure; a no-op with nothing installed. Counted.
 pub fn pressure_trim() {
-    let p = PRESSURE_TRIM.load(core::sync::atomic::Ordering::Acquire);
-    if !p.is_null() {
-        // SAFETY: only set_pressure_trim stores here, always from fn().
-        let f: fn() = unsafe { core::mem::transmute(p) };
+    if let Some(f) = PRESSURE_TRIM.load(core::sync::atomic::Ordering::Acquire) {
         f();
         BG_COUNTS[2].fetch_add(1, core::sync::atomic::Ordering::Relaxed);
     }
@@ -1909,24 +1793,19 @@ pub fn purge_bg_counts() -> (u64, u64, u64) {
 /// Purge timing (installed by the binary: `allocarena::set_purge_phase` / `allocarena::purge_times`): the session loop
 /// marks its thread inside a statement (1) or after its ReadyForQuery was sent (2), so each purge event's time lands on
 /// the client's latency or off it; an executor worker marks itself (3).
-static PURGE_PHASE: core::sync::atomic::AtomicPtr<()> =
-    core::sync::atomic::AtomicPtr::new(core::ptr::null_mut());
-static PURGE_TIMES: core::sync::atomic::AtomicPtr<()> =
-    core::sync::atomic::AtomicPtr::new(core::ptr::null_mut());
+static PURGE_PHASE: AtomicFn<fn(u8)> = AtomicFn::new();
+static PURGE_TIMES: AtomicFn<fn() -> [[u64; 4]; 5]> = AtomicFn::new();
 
 pub fn set_purge_timing(phase: fn(u8), times: fn() -> [[u64; 4]; 5]) {
-    PURGE_PHASE.store(phase as *mut (), core::sync::atomic::Ordering::Release);
-    PURGE_TIMES.store(times as *mut (), core::sync::atomic::Ordering::Release);
+    PURGE_PHASE.store(phase, core::sync::atomic::Ordering::Release);
+    PURGE_TIMES.store(times, core::sync::atomic::Ordering::Release);
 }
 
 /// This thread's phase for the purge timing (1 = inside a statement, 2 = after its ReadyForQuery, 3 = an executor
 /// worker). A no-op with nothing installed.
 #[inline]
 pub fn purge_phase(phase: u8) {
-    let p = PURGE_PHASE.load(core::sync::atomic::Ordering::Acquire);
-    if !p.is_null() {
-        // SAFETY: only set_purge_timing stores here, always from fn(u8).
-        let f: fn(u8) = unsafe { core::mem::transmute(p) };
+    if let Some(f) = PURGE_PHASE.load(core::sync::atomic::Ordering::Acquire) {
         f(phase);
     }
 }
@@ -1934,12 +1813,9 @@ pub fn purge_phase(phase: u8) {
 /// The purge events by thread `[the purger, a session inside a statement, a session after its ReadyForQuery, any other
 /// thread, an executor worker]`, each `[events, summed ns, longest ns, bytes]`; zeros with nothing installed.
 pub fn purge_times() -> [[u64; 4]; 5] {
-    let p = PURGE_TIMES.load(core::sync::atomic::Ordering::Acquire);
-    if p.is_null() {
+    let Some(f) = PURGE_TIMES.load(core::sync::atomic::Ordering::Acquire) else {
         return [[0; 4]; 5];
-    }
-    // SAFETY: only set_purge_timing stores here, always from fn() -> [[u64; 4]; 5].
-    let f: fn() -> [[u64; 4]; 5] = unsafe { core::mem::transmute(p) };
+    };
     f()
 }
 
@@ -2875,18 +2751,14 @@ impl MemoryContext {
     }
 }
 
-static OOM_OBSERVER: core::sync::atomic::AtomicPtr<()> =
-    core::sync::atomic::AtomicPtr::new(core::ptr::null_mut());
+static OOM_OBSERVER: AtomicFn<fn(&str, usize)> = AtomicFn::new();
 
 pub fn set_oom_observer(f: fn(context_name: &str, request: usize)) {
-    OOM_OBSERVER.store(f as *mut (), core::sync::atomic::Ordering::Release);
+    OOM_OBSERVER.store(f, core::sync::atomic::Ordering::Release);
 }
 
 fn notify_oom_observer(context_name: &str, request: usize) {
-    let p = OOM_OBSERVER.load(core::sync::atomic::Ordering::Acquire);
-    if !p.is_null() {
-        // SAFETY: only set_oom_observer stores here, always from the fn type.
-        let f: fn(&str, usize) = unsafe { core::mem::transmute(p) };
+    if let Some(f) = OOM_OBSERVER.load(core::sync::atomic::Ordering::Acquire) {
         f(context_name, request);
     }
 }
@@ -3236,13 +3108,18 @@ fn tree_stats_node(acct: &Acct) -> TreeStats {
         push_live_children(&c, idx, &mut work);
     }
     while nodes.len() > 1 {
-        let (parent, child) = nodes.pop().unwrap();
+        let Some((parent, child)) = nodes.pop() else {
+            break;
+        };
         let p = &mut nodes[parent].1;
         p.subtree_used = p.subtree_used.saturating_add(child.subtree_used);
         p.subtree_peak = p.subtree_peak.saturating_add(child.subtree_peak);
         p.children.push(child);
     }
-    nodes.pop().unwrap().1
+    let Some((_, root)) = nodes.pop() else {
+        return tree_stats_leaf(acct);
+    };
+    root
 }
 
 #[doc = "An allocation cannot outlive its context:"]
@@ -3894,9 +3771,11 @@ where
     let layout = core::alloc::Layout::for_value(unsafe { &*raw });
     let value = unsafe { core::ptr::read(data) };
     if layout.size() != 0 {
-        let nn = core::ptr::NonNull::new(raw as *mut u8)
-            .expect("box_read_payload: box raw pointer was null");
-        unsafe { allocator_api2::alloc::Allocator::deallocate(&alloc, nn, layout) };
+        if let Some(nn) = core::ptr::NonNull::new(raw as *mut u8) {
+            // SAFETY: `raw` came from `Box::into_raw_with_allocator` above, so it is this box's live allocation for
+            // `alloc` with `layout`, and it is released exactly once here.
+            unsafe { allocator_api2::alloc::Allocator::deallocate(&alloc, nn, layout) };
+        }
     }
     value
 }
@@ -4003,10 +3882,10 @@ pub fn vec_reserve_huge<'mcx, T>(v: &mut PgVec<'mcx, T>, additional: usize) -> P
     );
     let new_layout = core::alloc::Layout::array::<T>(need).map_err(|_| mcx.oom_boxed(request))?;
     let old_cap = v.capacity();
+    let old_layout =
+        core::alloc::Layout::array::<T>(old_cap).map_err(|_| mcx.oom_boxed(request))?;
     if old_cap != 0 {
         // repalloc_huge reallocs (mremap when mapped): never both arrays resident.
-        let old_layout =
-            core::alloc::Layout::array::<T>(old_cap).expect("existing capacity has a valid layout");
         let old_ptr = v.as_mut_ptr() as *mut u8;
         // SAFETY: the buffer is live in `mcx` with `old_layout`; on success it moved to `p`.
         if let Ok(p) =
@@ -4031,8 +3910,6 @@ pub fn vec_reserve_huge<'mcx, T>(v: &mut PgVec<'mcx, T>, additional: usize) -> P
     unsafe {
         core::ptr::copy_nonoverlapping(old_ptr, p.cast::<T>().as_ptr(), len);
         if old_cap != 0 {
-            let old_layout = core::alloc::Layout::array::<T>(old_cap)
-                .expect("existing capacity has a valid layout");
             Allocator::deallocate(&mcx, NonNull::new_unchecked(old_ptr as *mut u8), old_layout);
         }
         *v = PgVec::from_raw_parts_in(p.cast::<T>().as_ptr(), len, need, mcx);

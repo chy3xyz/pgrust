@@ -2,7 +2,13 @@
 //! the armed statement with 53200, as C's malloc failure does, instead of the
 //! kernel OOM killer taking the whole single-process server.
 
+// Many governor helpers are reached only from `std`/test callers; the no_std library still
+// compiles the module and cannot call them.
+#![cfg_attr(not(any(feature = "std", test)), allow(dead_code))]
+
 use core::sync::atomic::{AtomicI32, AtomicUsize, Ordering::Relaxed};
+
+use crate::AtomicFn;
 
 static BAR: AtomicUsize = AtomicUsize::new(0);
 static RESIDENT: AtomicUsize = AtomicUsize::new(0);
@@ -16,13 +22,10 @@ static BAR_LIMIT: AtomicUsize = AtomicUsize::new(usize::MAX);
 static GATE_READ: AtomicUsize = AtomicUsize::new(0);
 static GATE_FOOTPRINT_AT: AtomicUsize = AtomicUsize::new(0);
 static GATE_LIMIT: AtomicUsize = AtomicUsize::new(usize::MAX);
-static RESIDENT_PROBE: core::sync::atomic::AtomicPtr<()> =
-    core::sync::atomic::AtomicPtr::new(core::ptr::null_mut());
+static RESIDENT_PROBE: AtomicFn<fn() -> Option<usize>> = AtomicFn::new();
 // D3808: the limiting cgroup's dirty + writeback page-cache bytes, read now (`set_dirty_probe`).
-static DIRTY_PROBE: core::sync::atomic::AtomicPtr<()> =
-    core::sync::atomic::AtomicPtr::new(core::ptr::null_mut());
-static EXEMPT_PROBE: core::sync::atomic::AtomicPtr<()> =
-    core::sync::atomic::AtomicPtr::new(core::ptr::null_mut());
+static DIRTY_PROBE: AtomicFn<fn() -> Option<usize>> = AtomicFn::new();
+static EXEMPT_PROBE: AtomicFn<fn() -> bool> = AtomicFn::new();
 
 #[cfg(any(feature = "std", test))]
 std::thread_local! {
@@ -31,6 +34,36 @@ std::thread_local! {
     static LEDGER: core::cell::Cell<*const StmtMem> = const { core::cell::Cell::new(core::ptr::null()) };
     static OWN: core::cell::RefCell<Option<alloc::sync::Arc<StmtMem>>> = const { core::cell::RefCell::new(None) };
     static PENDING: core::cell::Cell<isize> = const { core::cell::Cell::new(0) };
+}
+
+/// A same-thread borrow of the statement ledger stored in `LEDGER`.
+///
+/// `LEDGER` is set only while this thread's `OWN` Arc or an `Entered` guard's Arc keeps the
+/// `StmtMem` alive. A `LedgerRef` is constructed and consumed inside one governor call, never
+/// stored, so the shared reference it yields cannot outlive the owning Arc.
+#[cfg(any(feature = "std", test))]
+#[derive(Clone, Copy)]
+struct LedgerRef(*const StmtMem);
+
+#[cfg(any(feature = "std", test))]
+impl LedgerRef {
+    #[inline]
+    fn current() -> Option<Self> {
+        let p = LEDGER.try_with(|c| c.get()).unwrap_or(core::ptr::null());
+        (!p.is_null()).then_some(LedgerRef(p))
+    }
+
+    #[inline]
+    fn get(&self) -> &StmtMem {
+        // SAFETY: `current` only wraps a non-null `LEDGER` pointer, which is set only while an
+        // owning `Arc<StmtMem>` on this thread keeps the value live for the enclosing call.
+        unsafe { &*self.0 }
+    }
+
+    #[inline]
+    fn as_ptr(&self) -> *const StmtMem {
+        self.0
+    }
 }
 
 /// A thread adds its block charges to its statement ledger's shared total once they net this much either way, so a block
@@ -134,12 +167,8 @@ pub fn take_watchdog_cancel() -> Option<types_error::PgError> {
     }
     #[cfg(any(feature = "std", test))]
     {
-        let p = LEDGER.try_with(|c| c.get()).unwrap_or(core::ptr::null());
-        if p.is_null() {
-            return None;
-        }
-        // SAFETY: as in `current`.
-        let l = unsafe { &*p };
+        let ledger = LedgerRef::current()?;
+        let l = ledger.get();
         (l.on.load(Relaxed) && l.cancel.load(Relaxed) == word).then(|| l.error(0))
     }
     #[cfg(not(any(feature = "std", test)))]
@@ -152,9 +181,7 @@ pub fn take_watchdog_cancel() -> Option<types_error::PgError> {
 pub fn watchdog_cancel_pending() -> bool {
     #[cfg(any(feature = "std", test))]
     {
-        let p = LEDGER.try_with(|c| c.get()).unwrap_or(core::ptr::null());
-        // SAFETY: as in `current`.
-        !p.is_null() && unsafe { &*p }.on.load(Relaxed) && unsafe { &*p }.cancel_pct() != 0
+        LedgerRef::current().is_some_and(|l| l.get().on.load(Relaxed) && l.get().cancel_pct() != 0)
     }
     #[cfg(not(any(feature = "std", test)))]
     false
@@ -326,49 +353,39 @@ fn fits_raw_for(n: usize, admit: bool) -> bool {
 }
 
 pub fn set_resident_probe(f: fn() -> Option<usize>) {
-    RESIDENT_PROBE.store(f as *mut (), Relaxed);
+    RESIDENT_PROBE.store(f, Relaxed);
 }
 
 /// The process's resident bytes read now through the sampler's probe (`set_resident_probe`), whether or not the governor
 /// has a bar; None with no probe installed or an unreadable sample. Gravity's memory budget reads it while its broker is
 /// on: memory no consumer counts (allocator retention, backends' contexts) then comes out of the budget's free bytes.
 pub fn probe_resident() -> Option<usize> {
-    let p = RESIDENT_PROBE.load(Relaxed);
-    if p.is_null() {
-        return None;
-    }
-    // SAFETY: only set_resident_probe stores here, always from fn() -> Option<usize>.
-    let f: fn() -> Option<usize> = unsafe { core::mem::transmute(p) };
+    let f = RESIDENT_PROBE.load(Relaxed)?;
     f()
 }
 
 /// D3808: the dirty + writeback page-cache bytes of the cgroup whose memory.max is the limit, read now; installed by the
 /// sampler's owner next to the resident probe.
 pub fn set_dirty_probe(f: fn() -> Option<usize>) {
-    DIRTY_PROBE.store(f as *mut (), Relaxed);
+    DIRTY_PROBE.store(f, Relaxed);
 }
 
 /// D3808: the dirty + writeback page-cache bytes `probe_resident` counts (under a cgroup limit its resident is the
 /// cgroup's unreclaimable bytes, which hold them; 0 under any other limit); None with no probe installed or an
 /// unreadable sample. A bulk load's gate leaves them to the write governor's budget, out of the page-cache floor.
 pub fn probe_dirty() -> Option<usize> {
-    let p = DIRTY_PROBE.load(Relaxed);
-    if p.is_null() {
-        return None;
-    }
-    // SAFETY: only set_dirty_probe stores here, always from fn() -> Option<usize>.
-    let f: fn() -> Option<usize> = unsafe { core::mem::transmute(p) };
+    let f = DIRTY_PROBE.load(Relaxed)?;
     f()
 }
 
 pub fn resample() -> bool {
     let bar = BAR.load(Relaxed);
-    let p = RESIDENT_PROBE.load(Relaxed);
-    if bar == 0 || p.is_null() {
+    let Some(f) = RESIDENT_PROBE.load(Relaxed) else {
+        return false;
+    };
+    if bar == 0 {
         return false;
     }
-    // SAFETY: only set_resident_probe stores here, always from fn() -> Option<usize>.
-    let f: fn() -> Option<usize> = unsafe { core::mem::transmute(p) };
     let footprint = crate::global_footprint::bytes();
     match f() {
         Some(resident) => {
@@ -381,62 +398,44 @@ pub fn resample() -> bool {
 
 /// The limiting cgroup's resident bytes read now (memory.stat anon + shmem), for the memory ledger's views; installed by
 /// the sampler's owner. `None` with no probe, no cgroup limit or an unreadable file.
-static CGROUP_PROBE: core::sync::atomic::AtomicPtr<()> =
-    core::sync::atomic::AtomicPtr::new(core::ptr::null_mut());
+static CGROUP_PROBE: AtomicFn<fn() -> Option<usize>> = AtomicFn::new();
 
 pub fn set_cgroup_resident_probe(f: fn() -> Option<usize>) {
-    CGROUP_PROBE.store(f as *mut (), Relaxed);
+    CGROUP_PROBE.store(f, Relaxed);
 }
 
 /// The allocator's resident bytes read now (the present pages of its own mappings), for the memory ledger's views;
 /// installed by the sampler's owner, read only when a view asks. `None` with no probe or an unreadable file.
-static ALLOC_RESIDENT_PROBE: core::sync::atomic::AtomicPtr<()> =
-    core::sync::atomic::AtomicPtr::new(core::ptr::null_mut());
+static ALLOC_RESIDENT_PROBE: AtomicFn<fn() -> Option<usize>> = AtomicFn::new();
 
 pub fn set_allocator_resident_probe(f: fn() -> Option<usize>) {
-    ALLOC_RESIDENT_PROBE.store(f as *mut (), Relaxed);
+    ALLOC_RESIDENT_PROBE.store(f, Relaxed);
 }
 
 /// `set_allocator_resident_probe`'s reading now.
 pub fn probe_allocator_resident() -> Option<usize> {
-    let p = ALLOC_RESIDENT_PROBE.load(Relaxed);
-    if p.is_null() {
-        return None;
-    }
-    // SAFETY: only set_allocator_resident_probe stores here, always from fn() -> Option<usize>.
-    let f: fn() -> Option<usize> = unsafe { core::mem::transmute(p) };
+    let f = ALLOC_RESIDENT_PROBE.load(Relaxed)?;
     f()
 }
 
 /// The Gravity region mappings' resident bytes read now (the present pages of the mappings named `pgrust:region...`,
 /// named only while the memory policy's trace is on), for the memory ledger's views; installed by the sampler's owner,
 /// read only when a view asks. `None` with no probe or an unreadable file.
-static REGION_RESIDENT_PROBE: core::sync::atomic::AtomicPtr<()> =
-    core::sync::atomic::AtomicPtr::new(core::ptr::null_mut());
+static REGION_RESIDENT_PROBE: AtomicFn<fn() -> Option<usize>> = AtomicFn::new();
 
 pub fn set_region_resident_probe(f: fn() -> Option<usize>) {
-    REGION_RESIDENT_PROBE.store(f as *mut (), Relaxed);
+    REGION_RESIDENT_PROBE.store(f, Relaxed);
 }
 
 /// `set_region_resident_probe`'s reading now.
 pub fn probe_region_resident() -> Option<usize> {
-    let p = REGION_RESIDENT_PROBE.load(Relaxed);
-    if p.is_null() {
-        return None;
-    }
-    // SAFETY: only set_region_resident_probe stores here, always from fn() -> Option<usize>.
-    let f: fn() -> Option<usize> = unsafe { core::mem::transmute(p) };
+    let f = REGION_RESIDENT_PROBE.load(Relaxed)?;
     f()
 }
 
 /// `set_cgroup_resident_probe`'s reading now (`None`: no probe, no cgroup limit, unreadable).
 pub fn probe_cgroup_resident() -> Option<usize> {
-    let p = CGROUP_PROBE.load(Relaxed);
-    if p.is_null() {
-        return None;
-    }
-    // SAFETY: only set_cgroup_resident_probe stores here, always from fn() -> Option<usize>.
-    let f: fn() -> Option<usize> = unsafe { core::mem::transmute(p) };
+    let f = CGROUP_PROBE.load(Relaxed)?;
     f()
 }
 
@@ -456,52 +455,35 @@ pub mod reconcile {
     pub const TERMS: usize = 8;
 }
 
-static RECONCILE_PROBE: core::sync::atomic::AtomicPtr<()> =
-    core::sync::atomic::AtomicPtr::new(core::ptr::null_mut());
+static RECONCILE_PROBE: AtomicFn<fn() -> [Option<u64>; reconcile::TERMS]> = AtomicFn::new();
 
 pub fn set_reconcile_probe(f: fn() -> [Option<u64>; reconcile::TERMS]) {
-    RECONCILE_PROBE.store(f as *mut (), Relaxed);
+    RECONCILE_PROBE.store(f, Relaxed);
 }
 
 /// `set_reconcile_probe`'s readings now (all `None` with no probe).
 pub fn probe_reconcile() -> [Option<u64>; reconcile::TERMS] {
-    let p = RECONCILE_PROBE.load(Relaxed);
-    if p.is_null() {
+    let Some(f) = RECONCILE_PROBE.load(Relaxed) else {
         return [None; reconcile::TERMS];
-    }
-    // SAFETY: only set_reconcile_probe stores here, always from fn() -> [Option<u64>; reconcile::TERMS].
-    let f: fn() -> [Option<u64>; reconcile::TERMS] = unsafe { core::mem::transmute(p) };
+    };
     f()
 }
 
-static ALLOC_IN_USE: core::sync::atomic::AtomicPtr<()> =
-    core::sync::atomic::AtomicPtr::new(core::ptr::null_mut());
-static ALLOC_COMMITTED: core::sync::atomic::AtomicPtr<()> =
-    core::sync::atomic::AtomicPtr::new(core::ptr::null_mut());
+static ALLOC_IN_USE: AtomicFn<fn() -> Option<usize>> = AtomicFn::new();
+static ALLOC_COMMITTED: AtomicFn<fn() -> usize> = AtomicFn::new();
 
 pub fn set_allocator_probes(in_use: fn() -> Option<usize>, committed: fn() -> usize) {
-    ALLOC_IN_USE.store(in_use as *mut (), Relaxed);
-    ALLOC_COMMITTED.store(committed as *mut (), Relaxed);
+    ALLOC_IN_USE.store(in_use, Relaxed);
+    ALLOC_COMMITTED.store(committed, Relaxed);
 }
 
 pub fn allocator_in_use() -> Option<usize> {
-    let p = ALLOC_IN_USE.load(Relaxed);
-    if p.is_null() {
-        return None;
-    }
-    // SAFETY: only set_allocator_probes stores here, always from fn() -> Option<usize>.
-    let f: fn() -> Option<usize> = unsafe { core::mem::transmute(p) };
+    let f = ALLOC_IN_USE.load(Relaxed)?;
     f()
 }
 
 pub fn allocator_committed() -> Option<usize> {
-    let p = ALLOC_COMMITTED.load(Relaxed);
-    if p.is_null() {
-        return None;
-    }
-    // SAFETY: only set_allocator_probes stores here, always from fn() -> usize.
-    let f: fn() -> usize = unsafe { core::mem::transmute(p) };
-    Some(f())
+    Some(ALLOC_COMMITTED.load(Relaxed)?())
 }
 
 pub fn allocator_census(resident: usize) -> Option<alloc::string::String> {
@@ -585,7 +567,7 @@ fn note_trip(kind: usize, name: &'static str, n: usize) {
 
 /// A probe for "an ERROR here would be promoted to PANIC" (critical sections).
 pub fn set_exempt_probe(f: fn() -> bool) {
-    EXEMPT_PROBE.store(f as *mut (), Relaxed);
+    EXEMPT_PROBE.store(f, Relaxed);
 }
 
 pub fn arm(on: bool) {
@@ -656,33 +638,28 @@ pub fn block_gate_counts() -> BlockGateCounts {
     }
 }
 
-static SLEEP_PROBE: core::sync::atomic::AtomicPtr<()> =
-    core::sync::atomic::AtomicPtr::new(core::ptr::null_mut());
-static INTERRUPT_PROBE: core::sync::atomic::AtomicPtr<()> =
-    core::sync::atomic::AtomicPtr::new(core::ptr::null_mut());
+static SLEEP_PROBE: AtomicFn<fn() -> bool> = AtomicFn::new();
+static INTERRUPT_PROBE: AtomicFn<fn() -> bool> = AtomicFn::new();
 
 /// D4812 (2): a probe for "an interrupt is pending on this thread" (tcop's: InterruptPending, a query cancel or a die):
 /// the block gate stops waiting on it and takes the block, so the caller's next CHECK_FOR_INTERRUPTS answers a cancel or
 /// a statement_timeout at once, never after the gate's bound. None installed: never.
 pub fn set_interrupt_probe(f: fn() -> bool) {
-    INTERRUPT_PROBE.store(f as *mut (), Relaxed);
+    INTERRUPT_PROBE.store(f, Relaxed);
 }
 
 #[cfg(any(feature = "std", test))]
 fn interrupt_pending() -> bool {
-    let p = INTERRUPT_PROBE.load(Relaxed);
-    if p.is_null() {
+    let Some(f) = INTERRUPT_PROBE.load(Relaxed) else {
         return false;
-    }
-    // SAFETY: only set_interrupt_probe stores here, always from fn() -> bool.
-    let f: fn() -> bool = unsafe { core::mem::transmute(p) };
+    };
     f()
 }
 
 /// D4812 (2): a probe for "this thread may sleep inside an allocation" (tcop's: no critical section and no interrupts held
 /// off; every LWLock acquire holds them, as in C). None installed: any thread not unwinding and not exempt (`raise_ok`).
 pub fn set_sleep_probe(f: fn() -> bool) {
-    SLEEP_PROBE.store(f as *mut (), Relaxed);
+    SLEEP_PROBE.store(f, Relaxed);
 }
 
 #[cfg(any(feature = "std", test))]
@@ -690,12 +667,9 @@ fn may_sleep() -> bool {
     if !raise_ok() {
         return false;
     }
-    let p = SLEEP_PROBE.load(Relaxed);
-    if p.is_null() {
+    let Some(f) = SLEEP_PROBE.load(Relaxed) else {
         return true;
-    }
-    // SAFETY: only set_sleep_probe stores here, always from fn() -> bool.
-    let f: fn() -> bool = unsafe { core::mem::transmute(p) };
+    };
     f()
 }
 
@@ -759,10 +733,7 @@ fn bar_slow(bar: usize, n: usize, context_name: &'static str) {
         if std::thread::panicking() {
             return;
         }
-        let p = EXEMPT_PROBE.load(Relaxed);
-        if !p.is_null() {
-            // SAFETY: only set_exempt_probe stores here, always from fn() -> bool.
-            let f: fn() -> bool = unsafe { core::mem::transmute(p) };
+        if let Some(f) = EXEMPT_PROBE.load(Relaxed) {
             if f() {
                 return;
             }
@@ -790,12 +761,11 @@ fn bar_slow(bar: usize, n: usize, context_name: &'static str) {
 #[cold]
 #[inline(never)]
 fn block_gate(n: usize) {
-    let p = LEDGER.try_with(|c| c.get()).unwrap_or(core::ptr::null());
-    if p.is_null() {
+    let Some(ledger) = LedgerRef::current() else {
         return;
-    }
-    // SAFETY: as in `current`.
-    let l = unsafe { &*p };
+    };
+    let l = ledger.get();
+    let p = ledger.as_ptr();
     let line = crate::ladder::cancel_line() as usize;
     let over = || mempolicy::admit::past_cancel_line(gate_projected(), n, line);
     if line == 0 || !l.on.load(Relaxed) || l.cancel_pct() != 0 || !armed() || !gate_on() || !over()
@@ -950,10 +920,8 @@ pub fn charge_cache(n: usize, name: &'static str, rec: &mut CacheCharge) {
     CACHE.fetch_add(n, Relaxed);
     #[cfg(any(feature = "std", test))]
     {
-        let p = LEDGER.try_with(|c| c.get()).unwrap_or(core::ptr::null());
-        if !p.is_null() {
-            // SAFETY: LEDGER points at a live StmtMem while set (the backend's own, or an `enter` guard's Arc).
-            let l = unsafe { &*p };
+        if let Some(ledger) = LedgerRef::current() {
+            let l = ledger.get();
             if let Some(i) = l.slot_index().filter(|_| {
                 mempolicy::consts::get(mempolicy::consts::K::GovernorCacheGiveback) != 0
             }) {
@@ -1089,18 +1057,13 @@ pub fn refusal(consumer: &'static str) -> Option<types_error::PgError> {
     if !armed() || std::thread::panicking() {
         return None;
     }
-    let p = EXEMPT_PROBE.load(Relaxed);
-    if !p.is_null() {
-        // SAFETY: only set_exempt_probe stores here, always from fn() -> bool.
-        let f: fn() -> bool = unsafe { core::mem::transmute(p) };
+    if let Some(f) = EXEMPT_PROBE.load(Relaxed) {
         if f() {
             return None;
         }
     }
-    let l = LEDGER.try_with(|c| c.get()).unwrap_or(core::ptr::null());
-    if !l.is_null() {
-        // SAFETY: LEDGER points at a live StmtMem while set.
-        let l = unsafe { &*l };
+    if let Some(ledger) = LedgerRef::current() {
+        let l = ledger.get();
         if l.on.load(Relaxed) && !l.fits(0) {
             note_trip(TRIP_STATEMENT, consumer, 0);
             return Some(l.error(0));
@@ -1386,7 +1349,9 @@ pub fn statement_start(limit: usize, watch: bool) {
                 }
                 *own = Some(l);
             }
-            let l = own.as_ref().unwrap();
+            let Some(l) = own.as_ref() else {
+                return;
+            };
             l.bytes.store(0, Relaxed);
             l.room.store(0, Relaxed);
             l.peak.store(0, Relaxed);
@@ -1459,9 +1424,8 @@ pub fn take_ended_condemned() -> bool {
 pub(crate) fn with_current<T>(f: impl FnOnce(&StmtMem) -> T) -> Option<T> {
     #[cfg(any(feature = "std", test))]
     {
-        let p = LEDGER.try_with(|c| c.get()).unwrap_or(core::ptr::null());
-        // SAFETY: as in `current`.
-        let l = (!p.is_null()).then(|| unsafe { &*p })?;
+        let ledger = LedgerRef::current()?;
+        let l = ledger.get();
         l.on.load(Relaxed).then(|| f(l))
     }
     #[cfg(not(any(feature = "std", test)))]
@@ -1500,11 +1464,12 @@ fn live_walk(wait: bool, f: &mut dyn FnMut(&StmtMem)) -> Result<(), Busy> {
 pub fn current() -> Option<alloc::sync::Arc<StmtMem>> {
     #[cfg(any(feature = "std", test))]
     {
-        let p = LEDGER.try_with(|c| c.get()).unwrap_or(core::ptr::null());
-        // SAFETY: a non-null LEDGER points into an Arc that this thread's OWN or an `Entered` guard keeps alive.
-        if p.is_null() || !unsafe { &*p }.on.load(Relaxed) {
+        let ledger = LedgerRef::current()?;
+        if !ledger.get().on.load(Relaxed) {
             return None;
         }
+        let p = ledger.as_ptr();
+        // SAFETY: a non-null LEDGER points into an Arc that this thread's OWN or an `Entered` guard keeps alive.
         unsafe {
             alloc::sync::Arc::increment_strong_count(p);
             Some(alloc::sync::Arc::from_raw(p))
@@ -1557,10 +1522,8 @@ impl Drop for Entered {
 pub(crate) fn ledger_charge(delta: isize) {
     #[cfg(any(feature = "std", test))]
     {
-        let p = LEDGER.try_with(|c| c.get()).unwrap_or(core::ptr::null());
-        if !p.is_null() {
-            // SAFETY: as in `current`.
-            let l = unsafe { &*p };
+        if let Some(ledger) = LedgerRef::current() {
+            let l = ledger.get();
             if l.on.load(Relaxed) {
                 let batched = PENDING.try_with(|c| {
                     let v = c.get().wrapping_add(delta);
@@ -1584,12 +1547,12 @@ pub(crate) fn ledger_charge(delta: isize) {
 #[cfg(any(feature = "std", test))]
 fn flush_pending() {
     let v = PENDING.try_with(|c| c.replace(0)).unwrap_or(0);
-    let p = LEDGER.try_with(|c| c.get()).unwrap_or(core::ptr::null());
-    if v != 0 && !p.is_null() {
-        // SAFETY: as in `current`.
-        let l = unsafe { &*p };
-        if l.on.load(Relaxed) {
-            l.charge(v);
+    if v != 0 {
+        if let Some(ledger) = LedgerRef::current() {
+            let l = ledger.get();
+            if l.on.load(Relaxed) {
+                l.charge(v);
+            }
         }
     }
 }
@@ -1610,10 +1573,8 @@ fn own_pending(l: &StmtMem) -> isize {
 fn ledger_admit(n: usize, context_name: &'static str, context_bytes: usize) {
     #[cfg(any(feature = "std", test))]
     {
-        let p = LEDGER.try_with(|c| c.get()).unwrap_or(core::ptr::null());
-        if !p.is_null() {
-            // SAFETY: as in `current`.
-            let l = unsafe { &*p };
+        if let Some(ledger) = LedgerRef::current() {
+            let l = ledger.get();
             if l.on.load(Relaxed)
                 && (context_bytes.saturating_add(n) > l.top.load(Relaxed)
                     || l.cancel_pct() != 0
@@ -1635,10 +1596,7 @@ fn raise_ok() -> bool {
         if std::thread::panicking() {
             return false;
         }
-        let p = EXEMPT_PROBE.load(Relaxed);
-        if !p.is_null() {
-            // SAFETY: only set_exempt_probe stores here, always from fn() -> bool.
-            let f: fn() -> bool = unsafe { core::mem::transmute(p) };
+        if let Some(f) = EXEMPT_PROBE.load(Relaxed) {
             if f() {
                 return false;
             }
@@ -1651,6 +1609,7 @@ fn raise_ok() -> bool {
 
 #[cold]
 #[inline(never)]
+#[cfg_attr(not(any(feature = "std", test)), allow(clippy::needless_return))]
 fn ledger_admit_slow(l: &StmtMem, n: usize, context_name: &'static str, context_bytes: usize) {
     l.note_consumer(context_name, context_bytes.saturating_add(n));
     // C3: served at an armed block outside a critical section and any unwind; a self-cancel fails this block below
@@ -2537,11 +2496,10 @@ fn ledger_row(l: &StmtMem) -> Option<(u32, u64, i64, i64)> {
 }
 
 /// D3999: the in-use part bytes each memory ledger account pins alone (installed by Gravity's hosts).
-static PART_PINS: core::sync::atomic::AtomicPtr<()> =
-    core::sync::atomic::AtomicPtr::new(core::ptr::null_mut());
+static PART_PINS: AtomicFn<fn(&mut dyn FnMut(u32, u64))> = AtomicFn::new();
 
 pub fn set_part_pins_probe(f: fn(&mut dyn FnMut(u32, u64))) {
-    PART_PINS.store(f as *mut (), Relaxed);
+    PART_PINS.store(f, Relaxed);
 }
 
 /// D3999: the in-use part bytes each account pins alone, by account slot (`memledger::ACCOUNT_SLOTS`), refilled in place
@@ -2556,10 +2514,7 @@ static PINS: std::sync::Mutex<[u64; PIN_SLOTS]> = std::sync::Mutex::new([0; PIN_
 #[cfg(any(feature = "std", test))]
 fn part_pins(pins: &mut [u64; PIN_SLOTS]) {
     pins.fill(0);
-    let p = PART_PINS.load(Relaxed);
-    if !p.is_null() {
-        // SAFETY: only set_part_pins_probe stores here, always from fn(&mut dyn FnMut(u32, u64)).
-        let f: fn(&mut dyn FnMut(u32, u64)) = unsafe { core::mem::transmute(p) };
+    if let Some(f) = PART_PINS.load(Relaxed) {
         f(&mut |a, b| {
             if let Some(e) = pins.get_mut(a as usize) {
                 *e = e.saturating_add(b);
@@ -2602,8 +2557,7 @@ static DECIDING: AtomicBool = AtomicBool::new(false);
 const ASKED_SLOTS: usize = 16;
 static ASKED: [(AtomicU64, AtomicU64); ASKED_SLOTS] =
     [const { (AtomicU64::new(0), AtomicU64::new(0)) }; ASKED_SLOTS];
-static RAISE: core::sync::atomic::AtomicPtr<()> =
-    core::sync::atomic::AtomicPtr::new(core::ptr::null_mut());
+static RAISE: AtomicFn<fn(usize, i32)> = AtomicFn::new();
 
 static INLINE_DECIDES: AtomicU64 = AtomicU64::new(0);
 static INLINE_CANCELS: AtomicU64 = AtomicU64::new(0);
@@ -2757,14 +2711,11 @@ pub fn decide_inputs() -> Inputs {
 
 /// A victim backend's interrupt raise (procsignal's `RaiseAbortByProcNumber`), installed by memruntime.
 pub fn set_cancel_raise(f: fn(usize, i32)) {
-    RAISE.store(f as *mut (), Relaxed);
+    RAISE.store(f, Relaxed);
 }
 
 fn raise(slot: usize, pid: i32) {
-    let p = RAISE.load(Relaxed);
-    if !p.is_null() {
-        // SAFETY: only set_cancel_raise stores here, always from fn(usize, i32).
-        let f: fn(usize, i32) = unsafe { core::mem::transmute(p) };
+    if let Some(f) = RAISE.load(Relaxed) {
         f(slot, pid);
     }
 }

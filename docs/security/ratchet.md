@@ -1071,3 +1071,51 @@ as W104; targeted `t_pull:: t_rerun:: t_unadmitted_strict::` 25 passed);
 checks) passed. Baseline diff touches only `crates/gravity/driver`
 (`unsafe_count` 415 -> 119) and totals (`15705 -> 15409`). Miri/ASan were not
 run (no miri component available for the pinned toolchain; no ASan harness).
+
+## W121 mcx safety boundary and panic burndown (2026-12-23)
+
+Focused audit on branch `swarm/w121-mcx-safety` inside
+`crates/_support/mcx/**` only (docs and baseline scoped to this crate and
+totals). Full category inventory, helper notes, safety arguments, tests and
+validation are in
+[`docs/production/unsafe-audit-pilot.md`](../production/unsafe-audit-pilot.md#w121-mcx-safety-boundary-and-panic-burndown-2026-12-23).
+
+| Crate | Metric | Before | After | Delta |
+| --- | --- | ---: | ---: | ---: |
+| `crates/_support/mcx` | `unsafe_count` | 333 | 271 | -62 |
+| `crates/_support/mcx` | `unwrap_expect` | 20 | 2 | -18 |
+| `crates/_support/mcx` | `panic` | 10 | 10 | 0 |
+| **Totals** | `unsafe_count` | 14489 | 14427 | -62 |
+| **Totals** | `unwrap_expect` | 14338 | 14320 | -18 |
+| **Totals** | `panic` | 1130 | 1130 | 0 |
+| **Totals** | `unimplemented_todo` | 0 | 0 | 0 |
+
+The reduction adds the sealed typed `AtomicFn<F>` boundary (new
+`src/atomic_fn.rs`) to replace all function-hook `AtomicPtr<()>` statics and
+`transmute` loads across `lib.rs`/`governor.rs`/`ladder.rs`/`heap.rs`, and a
+private scoped `LedgerRef` TLS borrow helper in `governor.rs` replacing
+repeated `LEDGER` raw-pointer dereferences. Panic/unwrap cleanup removes
+`Vec::pop`/layout/format/CLI expects and `statement_start`'s unwrap, keeps
+the two deliberate aset dedicated-chunk expects and all 10 loud panic
+boundaries (thread-hook capacity, `SendRoot` refusals, debug moved/poisoned
+context guards, no_std OOM/alloc-ceiling/raise fallbacks, slab layout
+mismatch and debug double-free diagnostics). `governor.rs`/`revoke.rs` add a
+no_std-only dead-code allow so the no-default-feature clippy lane passes, and
+`tests/unobserved_root.rs` uses `catch_unwind` so the process-isolated
+`should_panic` test passes in the unfiltered parent while still asserting the
+message.
+
+Validation (offline, locked, crate-local): `cargo test --locked --offline -p
+mcx` passed 230 lib + 14 `mcx_suite` + 1 `oom_reserve` + 8 doctests;
+`cargo check --locked --offline -p mcx --all-targets` passed; `cargo clippy
+--locked --offline -p mcx --lib --no-deps -- -D warnings` passed (also with
+`--features std`); `cargo fmt -p mcx -- --check`, `cargo metadata --locked
+--no-deps`, `git diff --check`, `check_doc_paths.py` (2 changed docs, 295
+citations checked, 0 missing), and `security_ratchet.py --check/--update/
+--check/--self-test` (26 checks) passed. The scoped baseline diff touches
+only `crates/_support/mcx` (`files` 24 -> 25, `unsafe_count` 333 -> 271,
+`unwrap_expect` 20 -> 2) and totals (`unsafe_count` 14489 -> 14427,
+`unwrap_expect` 14338 -> 14320, `files` 4445 -> 4446); the concurrent
+pre-existing `crates/bin/waldesc` reduction and new `pg_waldump` entry were
+left out of this branch's baseline for coordinator merge, so raw scan totals
+are 14427 / 14317 / 1130 (4448 files / 945 crates).

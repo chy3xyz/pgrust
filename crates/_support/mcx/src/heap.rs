@@ -8,6 +8,8 @@ use core::sync::atomic::{AtomicPtr, AtomicUsize, Ordering::Relaxed};
 
 use allocator_api2::alloc::{AllocError, Allocator, Global};
 
+use crate::AtomicFn;
+
 pub const MMAP_THRESHOLD: usize = 32 << 20;
 
 /// Where a context's blocks of `min` bytes and more come from once the binary installs it (`set_block_source`); every
@@ -78,12 +80,12 @@ pub(crate) fn source_set() -> bool {
     !SOURCE.load(Relaxed).is_null()
 }
 
-static OWNER: AtomicPtr<()> = AtomicPtr::new(core::ptr::null_mut());
+static OWNER: AtomicFn<fn(*const u8) -> bool> = AtomicFn::new();
 
 /// Once, before `set_block_source`, when another allocator serves from the source's range too (the page pool's global
 /// allocator, D4720): a block in the range is the source's only when `owns` says so.
 pub fn set_block_owner(owns: fn(*const u8) -> bool) {
-    OWNER.store(owns as *mut (), Relaxed);
+    OWNER.store(owns, Relaxed);
 }
 
 #[inline(always)]
@@ -169,9 +171,10 @@ impl Served {
 
 #[inline(always)]
 fn owned(p: *const u8) -> bool {
-    let f = OWNER.load(Relaxed);
-    // SAFETY: only set_block_owner stores here, a `fn(*const u8) -> bool`.
-    f.is_null() || unsafe { core::mem::transmute::<*mut (), fn(*const u8) -> bool>(f) }(p)
+    let Some(f) = OWNER.load(Relaxed) else {
+        return true;
+    };
+    f(p)
 }
 
 /// Whether a dropped context's keeper parks for the next context (with no source: always).

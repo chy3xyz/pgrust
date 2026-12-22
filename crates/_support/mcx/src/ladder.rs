@@ -15,6 +15,7 @@
 //! D4404: the pass never waits for the reaper; the bytes it still owes are landing to the pass (`set_unmap_landing`).
 //! The rules are `mempolicy::ladder`'s; this module only runs them. No allocation, no lock of its own.
 
+use crate::AtomicFn;
 use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, AtomicU8, Ordering::*};
 
 use mempolicy::ladder::{self as rule, Rung, State, Who};
@@ -141,17 +142,14 @@ pub fn epoch_seq() -> u64 {
 }
 
 /// Ladder step 1.1: the driver's wake of its parked draws (`GrantPool`'s park table), installed by the first park.
-static FREE_WAKE: AtomicPtr<()> = AtomicPtr::new(core::ptr::null_mut());
+static FREE_WAKE: AtomicFn<fn()> = AtomicFn::new();
 
 pub fn set_free_wake(f: fn()) {
-    FREE_WAKE.store(f as *mut (), Release);
+    FREE_WAKE.store(f, Release);
 }
 
 fn free_wake() {
-    let p = FREE_WAKE.load(Acquire);
-    if !p.is_null() {
-        // SAFETY: only set_free_wake stores here, always from a fn().
-        let f: fn() = unsafe { core::mem::transmute(p) };
+    if let Some(f) = FREE_WAKE.load(Acquire) {
         f();
     }
 }
@@ -243,11 +241,11 @@ fn pool_return() -> Option<&'static PoolReturn> {
 /// D4404: the reaper's landing credit (the driver's `reap::landing_credit`, installed when its thread starts): the
 /// resident bytes of the reservations handed to it and not yet unmapped, each for at most `cancel_landing_ms` after its
 /// hand-off.
-static UNMAP_LANDING: AtomicPtr<()> = AtomicPtr::new(core::ptr::null_mut());
+static UNMAP_LANDING: AtomicFn<fn() -> u64> = AtomicFn::new();
 
 pub fn set_unmap_landing(f: fn() -> u64) {
     UNMAP_LANDING_POOL.store(false, Release);
-    UNMAP_LANDING.store(f as *mut (), Release);
+    UNMAP_LANDING.store(f, Release);
 }
 
 /// pppress card 15: whether the installed hook's bytes already hold the page pool's landing (`pagepool::landing`): the
@@ -257,13 +255,13 @@ static UNMAP_LANDING_POOL: AtomicBool = AtomicBool::new(false);
 
 /// pppress card 15: `set_unmap_landing` for a hook whose bytes hold the page pool's landing.
 pub fn set_unmap_landing_with_pool(f: fn() -> u64) {
-    UNMAP_LANDING.store(f as *mut (), Release);
+    UNMAP_LANDING.store(f, Release);
     UNMAP_LANDING_POOL.store(true, Release);
 }
 
 /// pppress card 15: the installed hook's bytes hold the page pool's landing.
 pub fn unmap_landing_has_pool() -> bool {
-    !UNMAP_LANDING.load(Acquire).is_null() && UNMAP_LANDING_POOL.load(Acquire)
+    UNMAP_LANDING.load(Acquire).is_some() && UNMAP_LANDING_POOL.load(Acquire)
 }
 
 /// pppress card 15: the page pool claimer's landing (memruntime's prefault room): the hook's bytes (`unmap_landing`),
@@ -276,13 +274,10 @@ pub fn claimer_landing(pending: u64, pool: u64) -> u64 {
 /// D4404: the bytes the reaper still owes the ladder's read now (0 with no reaper). P3: with the parked trim's jobs
 /// waiting for the give-back service (`post_parked_trim`), their bytes too.
 pub fn unmap_landing() -> u64 {
-    let p = UNMAP_LANDING.load(Acquire);
     let parked = parked_job_pending();
-    if p.is_null() {
+    let Some(f) = UNMAP_LANDING.load(Acquire) else {
         return parked;
-    }
-    // SAFETY: only set_unmap_landing stores here, always from fn() -> u64.
-    let f: fn() -> u64 = unsafe { core::mem::transmute(p) };
+    };
     f().saturating_add(parked)
 }
 
@@ -298,9 +293,9 @@ pub fn parked_rung_on() -> bool {
     mempolicy::consts::get(mempolicy::consts::K::ParkedTrimRung) != 0
 }
 
-static PARKED_BYTES: AtomicPtr<()> = AtomicPtr::new(core::ptr::null_mut());
-static PARKED_TRIM: AtomicPtr<()> = AtomicPtr::new(core::ptr::null_mut());
-static PARKED_WAKE: AtomicPtr<()> = AtomicPtr::new(core::ptr::null_mut());
+static PARKED_BYTES: AtomicFn<fn() -> u64> = AtomicFn::new();
+static PARKED_TRIM: AtomicFn<fn(u64, bool) -> u64> = AtomicFn::new();
+static PARKED_WAKE: AtomicFn<fn()> = AtomicFn::new();
 /// The bytes R2p asked the service for and it has not taken yet (the ladder's landing credit meanwhile).
 static PARKED_ASK: AtomicU64 = AtomicU64::new(0);
 /// Counted (`parked_trim_counts`): inline trims and their bytes, jobs posted and their bytes, jobs the service ran and
@@ -312,35 +307,32 @@ static PARKED_COUNTS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
 /// thread, which never waits there, neither for the reaper nor for the service's own lanes); installed by the layer that
 /// owns the depots.
 pub fn set_parked_trim(parked: fn() -> u64, trim: fn(u64, bool) -> u64) {
-    PARKED_BYTES.store(parked as *mut (), Release);
-    PARKED_TRIM.store(trim as *mut (), Release);
+    PARKED_BYTES.store(parked, Release);
+    PARKED_TRIM.store(trim, Release);
 }
 
 /// The give-back service's wake (installed at its start): R2p's trims become its jobs.
 pub fn set_parked_service(wake: fn()) {
-    PARKED_WAKE.store(wake as *mut (), Release);
+    PARKED_WAKE.store(wake, Release);
 }
 
 /// The parked bytes R2p may trim now (0 with nothing installed).
 pub fn parked_bytes() -> u64 {
-    let p = PARKED_BYTES.load(Acquire);
-    if p.is_null() {
+    let Some(f) = PARKED_BYTES.load(Acquire) else {
         return 0;
-    }
-    // SAFETY: only set_parked_trim stores here, always from fn() -> u64.
-    let f: fn() -> u64 = unsafe { core::mem::transmute(p) };
+    };
     f()
 }
 
 /// The depots' trim of up to `bytes` on this thread (`job`: as the give-back service's job); the bytes trimmed (0 with
 /// nothing installed).
 fn parked_trim_here(bytes: u64, job: bool) -> u64 {
-    let p = PARKED_TRIM.load(Acquire);
-    if p.is_null() || bytes == 0 {
+    if bytes == 0 {
         return 0;
     }
-    // SAFETY: only set_parked_trim stores here, always from fn(u64, bool) -> u64.
-    let f: fn(u64, bool) -> u64 = unsafe { core::mem::transmute(p) };
+    let Some(f) = PARKED_TRIM.load(Acquire) else {
+        return 0;
+    };
     f(bytes, job)
 }
 
@@ -362,19 +354,16 @@ pub fn trim_parked(bytes: u64) -> u64 {
 /// R2p's trim posted to the give-back service and its wake sent; false when no service runs. At most the parked bytes
 /// wait at once (a second climb before the service ran asks for what is still parked, no more).
 fn post_parked_trim(bytes: u64) -> bool {
-    let p = PARKED_WAKE.load(Acquire);
-    if p.is_null() {
+    let Some(wake) = PARKED_WAKE.load(Acquire) else {
         return false;
-    }
+    };
     let cap = parked_bytes();
     let _ = PARKED_ASK.try_update(Relaxed, Relaxed, |a| {
         Some(a.saturating_add(bytes).min(cap.max(a)))
     });
     PARKED_COUNTS[2].fetch_add(1, Relaxed);
     PARKED_COUNTS[3].fetch_add(bytes, Relaxed);
-    // SAFETY: only set_parked_service stores here, always from fn().
-    let f: fn() = unsafe { core::mem::transmute(p) };
-    f();
+    wake();
     true
 }
 
@@ -514,21 +503,17 @@ pub struct Climbed {
 /// (allocarena's probe, installed with the switch). They steer where a draw's pages come from, never a judgment: the
 /// climb, ladder pressure, the broker's admission and a cancel all read the whole memory, and these bytes are what R1's
 /// purge gives back under pressure. Read for the accounts view only.
-static REUSABLE: core::sync::atomic::AtomicPtr<()> =
-    core::sync::atomic::AtomicPtr::new(core::ptr::null_mut());
+static REUSABLE: AtomicFn<fn() -> u64> = AtomicFn::new();
 
 pub fn set_reusable_probe(f: fn() -> u64) {
-    REUSABLE.store(f as *mut (), core::sync::atomic::Ordering::Release);
+    REUSABLE.store(f, core::sync::atomic::Ordering::Release);
 }
 
 /// The bytes a new allocation takes with no fresh fault (0 with no probe installed); information only, never headroom.
 pub fn reusable_bytes() -> u64 {
-    let p = REUSABLE.load(core::sync::atomic::Ordering::Acquire);
-    if p.is_null() {
+    let Some(f) = REUSABLE.load(core::sync::atomic::Ordering::Acquire) else {
         return 0;
-    }
-    // SAFETY: only set_reusable_probe stores here, always from fn() -> u64.
-    let f: fn() -> u64 = unsafe { core::mem::transmute(p) };
+    };
     f()
 }
 
@@ -1232,7 +1217,7 @@ static ROOM: AtomicU64 = AtomicU64::new(u64::MAX);
 static ROOM_HELD: AtomicU64 = AtomicU64::new(0);
 static ROOM_LIMIT: AtomicU64 = AtomicU64::new(0);
 /// Ladder C1: the grant pool's held bytes (the driver's, installed at the pool's arming).
-static POOL_HELD: AtomicPtr<()> = AtomicPtr::new(core::ptr::null_mut());
+static POOL_HELD: AtomicFn<fn() -> u64> = AtomicFn::new();
 /// Ladder C1: the ladder's last reclaim that freed bytes (`decide_ms`; 0 = none yet), the refill guard's clock.
 static RECLAIM_AT_MS: AtomicU64 = AtomicU64::new(0);
 /// Ladder C1: the burst LOW is (the p99 rise of the read over `rule::low_window_ms`, the ladder thread's; `u64::MAX` =
@@ -1300,16 +1285,13 @@ pub fn c1_counts() -> C1Counts {
 }
 
 pub fn set_pool_held(f: fn() -> u64) {
-    POOL_HELD.store(f as *mut (), Release);
+    POOL_HELD.store(f, Release);
 }
 
 fn pool_held() -> u64 {
-    let p = POOL_HELD.load(Acquire);
-    if p.is_null() {
+    let Some(f) = POOL_HELD.load(Acquire) else {
         return 0;
-    }
-    // SAFETY: only set_pool_held stores here, always from fn() -> u64.
-    let f: fn() -> u64 = unsafe { core::mem::transmute(p) };
+    };
     f()
 }
 
@@ -1509,8 +1491,7 @@ fn note_taken_at(c: usize, held: u64, now: u64) {
 /// Ladder C1c: each sized cache's demand probe (its owner's, installed at start): (the bytes it holds, `u64::MAX` when
 /// that is not cheap to read; C1d: the bytes of the evictions and trims it made itself to stay under its budget, only
 /// growing). An insert evicts only at the budget, so a moved count says the cache was at its budget then.
-static SIZED_PROBE: [AtomicPtr<()>; SIZED_N] =
-    [const { AtomicPtr::new(core::ptr::null_mut()) }; SIZED_N];
+static SIZED_PROBE: [AtomicFn<fn() -> (u64, u64)>; SIZED_N] = [const { AtomicFn::new() }; SIZED_N];
 /// Ladder C1c, per sized cache: the probe's eviction count last seen and when it last moved (`decide_ms`; 0 = never),
 /// its last raise, its last reversal and the reversals since (the backoff), and its raises / raised bytes / reversals.
 static SIZED_EVICTS: [AtomicU64; SIZED_N] = [const { AtomicU64::new(0) }; SIZED_N];
@@ -1582,17 +1563,11 @@ pub fn claim_low() -> Option<u64> {
 }
 
 pub fn set_sized_probe(c: usize, f: fn() -> (u64, u64)) {
-    SIZED_PROBE[c].store(f as *mut (), Release);
+    SIZED_PROBE[c].store(f, Release);
 }
 
 fn sized_probe(c: usize) -> Option<(u64, u64)> {
-    let p = SIZED_PROBE[c].load(Acquire);
-    if p.is_null() {
-        return None;
-    }
-    // SAFETY: only set_sized_probe stores here, always from fn() -> (u64, u64).
-    let f: fn() -> (u64, u64) = unsafe { core::mem::transmute(p) };
-    Some(f())
+    Some(SIZED_PROBE[c].load(Acquire)?())
 }
 
 /// Ladder C1c: per sized cache (raises, bytes raised, reversals) since start (the view).
@@ -1940,10 +1915,10 @@ pub fn room_now() -> Option<(u64, u64)> {
 /// Ladder C1 (C0's finding 1): the cache bytes past their protected floors their trims cannot drop (the driver's
 /// `reclaim::c1_caches_stuck`, installed at the pool's arming), as of the ladder's last sample; the pool counts them held.
 static CACHES_STUCK: AtomicU64 = AtomicU64::new(0);
-static CACHES_STUCK_FN: AtomicPtr<()> = AtomicPtr::new(core::ptr::null_mut());
+static CACHES_STUCK_FN: AtomicFn<fn() -> u64> = AtomicFn::new();
 
 pub fn set_caches_stuck(f: fn() -> u64) {
-    CACHES_STUCK_FN.store(f as *mut (), Release);
+    CACHES_STUCK_FN.store(f, Release);
 }
 
 /// D4893: when the stuck cache bytes were last re-read (decide's clock; 0 = never).
@@ -1962,13 +1937,10 @@ fn stuck_due(headroom: u64, high: u64, now: u64) -> bool {
 /// Ladder C1: the stuck cache bytes re-read (the ladder's sample; 0 with C1 off); fewer is room, so the draws wake.
 pub fn refresh_stuck() {
     STUCK_AT_MS.store(crate::governor::decide_ms().max(1), Relaxed);
-    let p = CACHES_STUCK_FN.load(Acquire);
-    let now = if p.is_null() || !floors_on() {
-        0
+    let now = if floors_on() {
+        CACHES_STUCK_FN.load(Acquire).map_or(0, |f| f())
     } else {
-        // SAFETY: only set_caches_stuck stores here, always from fn() -> u64.
-        let f: fn() -> u64 = unsafe { core::mem::transmute(p) };
-        f()
+        0
     };
     if CACHES_STUCK.swap(now, Relaxed) > now {
         note_free();
@@ -2441,7 +2413,7 @@ mod tests {
         set_reusable_probe(lots);
         let s = state(&f, 1000 * MIB, 0, Who::Asker, false);
         let reusable = reusable_bytes();
-        REUSABLE.store(core::ptr::null_mut(), core::sync::atomic::Ordering::Release);
+        REUSABLE.clear(core::sync::atomic::Ordering::Release);
         assert_eq!(reusable, 1 << 40, "the probe is read");
         let s = s.expect("a read");
         assert_eq!(s.read, 1200 * MIB, "the whole read, nothing taken off");
@@ -3038,7 +3010,7 @@ mod tests {
         }
         let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
         set_parked_trim(parked, trim);
-        PARKED_WAKE.store(core::ptr::null_mut(), Release);
+        PARKED_WAKE.clear(Release);
         let c0 = parked_trim_counts();
         assert_eq!(
             trim_parked(8 * MIB),
@@ -3057,7 +3029,7 @@ mod tests {
         );
         let ran = run_parked_job();
         let after = (TRIMMED.load(Relaxed), parked_job_pending());
-        PARKED_WAKE.store(core::ptr::null_mut(), Release);
+        PARKED_WAKE.clear(Release);
         PARKED_ASK.store(0, Relaxed);
         let c1 = parked_trim_counts();
         assert_eq!(
@@ -3110,7 +3082,7 @@ mod tests {
         fn wake() {}
         let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
         set_parked_trim(parked, trim);
-        PARKED_WAKE.store(core::ptr::null_mut(), Release);
+        PARKED_WAKE.clear(Release);
         PARKED_ASK.store(0, Relaxed);
         assert_eq!(trim_parked(4 * MIB), 4 * MIB);
         let inline = (
@@ -3126,7 +3098,7 @@ mod tests {
             JOB[1].load(Relaxed),
             LAST.load(Relaxed),
         );
-        PARKED_WAKE.store(core::ptr::null_mut(), Release);
+        PARKED_WAKE.clear(Release);
         PARKED_ASK.store(0, Relaxed);
         assert_eq!(inline, (1, 0, false), "on the climbing thread: no job");
         assert_eq!(ran, 4 * MIB);
@@ -4126,7 +4098,7 @@ mod tests {
         ROOM.store(u64::MAX, Relaxed);
         DRAIN_TO.store(0, Relaxed);
         HOLD_REACH.store(0, Relaxed);
-        SIZED_PROBE[SIZED_PART].store(core::ptr::null_mut(), Release);
+        SIZED_PROBE[SIZED_PART].clear(Release);
         for c in 0..SIZED_N {
             SIZED_BUDGET[c].store(u64::MAX, Relaxed);
             SIZED_START[c].store(u64::MAX, Relaxed);
@@ -4212,7 +4184,7 @@ mod tests {
         publish(OFF, 0);
         ROOM.store(u64::MAX, Relaxed);
         DRAIN_TO.store(0, Relaxed);
-        SIZED_PROBE[SIZED_PART].store(core::ptr::null_mut(), Release);
+        SIZED_PROBE[SIZED_PART].clear(Release);
         for c in 0..SIZED_N {
             SIZED_BUDGET[c].store(u64::MAX, Relaxed);
             SIZED_START[c].store(u64::MAX, Relaxed);
@@ -4440,7 +4412,7 @@ mod tests {
         );
         set(K::CacheFloor, 0);
         publish(OFF, 0);
-        SIZED_PROBE[c].store(core::ptr::null_mut(), Release);
+        SIZED_PROBE[c].clear(Release);
         for c in 0..SIZED_N {
             SIZED_BUDGET[c].store(u64::MAX, Relaxed);
             SIZED_START[c].store(u64::MAX, Relaxed);
@@ -4514,7 +4486,7 @@ mod tests {
             (None, [7 * gib, 7 * gib]),
             "after a quiet spell: both halves forgotten"
         );
-        SIZED_PROBE[SIZED_PART].store(core::ptr::null_mut(), Release);
+        SIZED_PROBE[SIZED_PART].clear(Release);
         SIZED_EVICT_WIN
             .iter()
             .for_each(|w| w.iter().for_each(|x| x.store(0, Relaxed)));

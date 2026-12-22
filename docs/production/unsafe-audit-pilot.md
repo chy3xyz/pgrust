@@ -1942,3 +1942,134 @@ unsafe signatures to `BoundCtx`/typed newtypes in a coordinated caller change,
 replace the remaining FFI/`Send` marker wrappers with audited syscall
 modules, and add Miri/ASan coverage (or a CI lane with the miri component) for
 the region/header/spill helpers.
+
+## W121 mcx safety boundary and panic burndown (2026-12-23)
+
+Focused audit on branch `swarm/w121-mcx-safety` inside
+`crates/_support/mcx/**` only (docs and baseline scoped to this crate and
+totals). Before: `unsafe_count=333`, `unwrap_expect=20`, `panic=10`,
+`unimplemented_todo=0`, `files=24`. After: `unsafe_count=271` (`-62`),
+`unwrap_expect=2` (`-18`), `panic=10` (unchanged), `unimplemented_todo=0`,
+`files=25` (`src/atomic_fn.rs`). Scoped baseline totals moved
+`unsafe_count 14489 -> 14427`, `unwrap_expect 14338 -> 14320`,
+`panic 1130 -> 1130`, `files 4445 -> 4446`. The current tree also carries a
+pre-existing `crates/bin/waldesc` `unwrap_expect` reduction (13 -> 10) and a
+`crates/bin/pg_waldump` crate from concurrent branch state; those entries were
+deliberately not rewritten in this branch's baseline so the diff touches only
+`crates/_support/mcx` and `totals` (raw scan after W121: 14427 / 14317 / 1130
+over 4448 files / 945 crate directories).
+
+### Changes and audited boundaries
+
+- **Typed atomic hook pointers (`src/atomic_fn.rs`, new; `-52` net unsafe):**
+  replaced every `AtomicPtr<()>` function-hook static and per-load
+  `transmute::<*mut (), fn(...)>` in `lib.rs`, `governor.rs`, `ladder.rs` and
+  `heap.rs` with `AtomicFn<F>` (`F` a concrete `fn(...)` signature). `FnPtr`
+  is sealed to the explicit signature list in `atomic_fn.rs`; stores accept
+  only an `F` value and loads return `Option<F>`, so setter/load signature
+  mismatches are compile errors instead of comment-asserted transmutes.
+  The one audited conversion is `from_raw` (sealed `F`, compile-time
+  size/alignment assertions, `transmute_copy`); per-file `unsafe_count`:
+  `lib.rs` 123 -> 93, `governor.rs` 30 -> 14 (before the ledger helper below),
+  `ladder.rs` 12 -> 3, `heap.rs` 28 -> 27, new `atomic_fn.rs` 4.
+- **Scoped ledger TLS borrow (`governor.rs` `LedgerRef`, `-10` unsafe,
+  `governor.rs` 14 -> 4):** replaced the repeated `LEDGER` raw-pointer
+  `unsafe { &*p }` dereferences (watchdog cancel, block gate, cache charge,
+  refusal, `current`, `with_current`, `ledger_charge`, `flush_pending`,
+  `ledger_admit`, `charged_ledger`) with a private `LedgerRef` constructed
+  only from a non-null thread-local pointer and consumed inside one call; its
+  documented invariant is that `LEDGER` is non-null only while the thread's
+  `OWN` Arc or an `Entered` guard keeps the `StmtMem` alive. `current()` now
+  reuses the wrapper for its Arc increment/from_raw block instead of a
+  separate raw check.
+- **Panic/unwrap reductions (`20 -> 2` unwrap/expect):**
+  - `lib.rs` (5 -> 0): `tree_stats_node` replaces two `Vec::pop().unwrap()`
+    calls with `let ... else` + structural fallback; `box_read_payload`
+    replaces its null-`expect` with `if let Some` (skipping deallocation only
+    for an impossible null box pointer); `vec_reserve_huge` maps the old-cap
+    `Layout::array` failure to typed `PgError` instead of two `expect`s
+    (preserving the same layout validation), reusing one layout for both the
+    grow and fallback paths.
+  - `aset.rs` (8 -> 2): `Block::layout` now routes invalid
+    `Layout::from_size_align` through `crate::raise(crate::invalid_alloc_size)`
+    instead of `unwrap`; `KeeperPool::recycle`, `recycle_keeper` TLS closure
+    and `growth::park` replace `give.take().expect(...)` with explicit
+    `Option` flow (on contention or TLS-gone the unclaimed blocks follow the
+    existing free path). The remaining 2 expects are the deliberate
+    dedicated-chunk internal contract checks (`dealloc_dedicated` /
+    `realloc_dedicated` untracked chunk), left loud as allocator corruption
+    guardrails.
+  - `collect.rs` (1 -> 0): `format_in` checks the recorded `PgError` payload
+    and clears `result` with a `debug_assert!(is_ok())`/error check instead of
+    `expect`; the only Err source is `write_str`, which records the payload.
+  - `governor.rs` (1 -> 0): `statement_start` replaces `own.as_ref().unwrap()`
+    with `let Some(l) = ... else { return; }` after the one-time install
+    branch.
+  - `examples/bump_caps_probe.rs` (5 -> 0): CLI argument parsing, layout and
+    allocation errors now return from `main() -> Result<(), String>` with
+    messages; the two measurement `unsafe` blocks (write_volatile and asm
+    barrier) remain documented.
+- **Clippy/test hygiene within mcx:**
+  `governor.rs` and `revoke.rs` carry a scoped
+  `#![cfg_attr(not(any(feature = "std", test)), allow(dead_code))]` with a
+  comment because those helpers are only reachable from std/test callers, so
+  the no-default-feature `clippy -D warnings` lane is clean; `ledger_admit_slow`
+  uses a scoped cfg_attr for its no_std tail return. `tests/unobserved_root.rs`
+  converts the process-isolated `should_panic` test to `catch_unwind` with an
+  explicit panic-message assertion (keeping the `test_filter_present` guard),
+  so the unfiltered parent run passes while the child still validates the
+  `reset with 16 bytes still charged` diagnostic.
+- **Remaining `panic=10` (all deliberate loud boundaries, unchanged):**
+  `lib.rs` 6 (`register_thread_reuse_hook` capacity invariant, no_std
+  `raise_oom_named`, `SendRoot` child/reset-callback refusal, debug
+  moved-context and poisoned-access guards, no_std alloc-ceiling panic),
+  `collect.rs` 1 (`raise`'s no_std panic fallback), `slab.rs` 1 (allocator
+  layout-mismatch invariant, covered by the existing `should_panic` test),
+  `freed.rs` 2 (debug double-free/realloc diagnostics covered by
+  `should_panic` tests).
+
+### Tests added and validation (offline, locked, crate-local)
+
+- Added `atomic_fn::tests::typed_hook_is_empty_until_stored_and_round_trips`
+  and `atomic_fn::tests::compare_exchange_reports_current_and_preserves_value`
+  covering default-empty state, typed store/load round-trip, failed/successful
+  compare-exchange and clear.
+- `cargo test --locked --offline -p mcx`: passed — 230 lib tests, 14
+  `mcx_suite` tests (including process-isolated child modules), 1
+  `oom_reserve` test, 8 doctests; 0 failed.
+- `cargo check --locked --offline -p mcx --all-targets`: passed.
+- `cargo clippy --locked --offline -p mcx --lib --no-deps -- -D warnings`:
+  passed (also verified with `--features std`).
+- `cargo fmt -p mcx -- --check`, `cargo metadata --locked --no-deps`,
+  `git diff --check`: passed.
+- `python3 scripts/ci/security_ratchet.py --check` before (mcx
+  333/20/10; baseline totals 14489/14338/1130), `--update` then scoped the
+  baseline diff to mcx + totals (mcx 271/2/10, files 24 -> 25; totals
+  14427/14320/1130), `--check` after (ok, no violations; pre-existing
+  `crates/bin/waldesc` reduction reported separately), and `--self-test`:
+  26 checks passed.
+- `python3 scripts/ci/check_doc_paths.py --paths
+  docs/production/unsafe-audit-pilot.md docs/security/ratchet.md`: passed —
+  2 files, 295 citations checked, 0 missing.
+
+### Remaining and next steps
+
+Remaining `unsafe_count=271` is dominated by genuine allocator/ownership
+boundaries in `lib.rs` (93: `UnsafeCell` backend dispatch, `Acct` refcount raw
+drops, raw-box/vec constructors, drop glue and `Allocator` trait impl),
+`aset.rs` (29), `heap.rs` (27: `BlockSource`/mmap FFI and `Allocator` trait),
+`arena_safe.rs` (25: audited marker trait impls), `owned.rs` (22:
+`PinnedContext`/`McxOwned` raw context/shape ownership), `send_root.rs` (16:
+root ownership + `Allocator`), `bump.rs`/`generation.rs` (14 each: arena
+window/generation carving and `Allocator`), `slab.rs` (6), `rc.rs` (5:
+non-atomic refcounted box), `atomic_fn.rs` (4), `governor.rs` (4), `memo_map.rs`
+(4: `MaybeUninit` slots + `ForgetSafe` impl), `ladder.rs` (3: static `Acts`/
+`PoolReturn`/`Buffers` pointer loads), `collect.rs`/`revoke.rs`/`string.rs`
+(1 each), plus 2 measurement unsafe blocks in the example. Remaining
+`unwrap_expect=2` are the two aset dedicated-chunk contract checks noted
+above. Next high-leverage support-runtime target: `crates/_support/pagepool`
+(303 unsafe) or `crates/gravity/abi` (344, breaker.rs concentration) with the
+same typed-newtype/checked-slice boundary approach; for mcx, a follow-up would
+need to redesign the raw `Acct`/`PinnedContext` ownership surfaces with
+lifetime-carrying wrappers (and caller coordination for `Allocator` trait
+shapes), plus sanitizer/Miri coverage for the arena paths.

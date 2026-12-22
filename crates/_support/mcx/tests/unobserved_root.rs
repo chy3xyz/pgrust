@@ -108,12 +108,23 @@ fn an_unobserved_wholesale_root_resets_live_chunks() {
 
 #[test]
 #[cfg(debug_assertions)]
-#[should_panic(expected = "reset with 16 bytes still charged")]
 fn an_unobserved_exact_root_still_reports_a_live_chunk() {
     if !crate::test_filter_present() {
         return;
     }
-    let mut ctx = MemoryContext::new_unobserved("unobs-test exact");
-    core::mem::forget(mcx::vec_with_capacity_in::<u64>(ctx.mcx(), 2).unwrap());
-    ctx.reset();
+    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let mut ctx = MemoryContext::new_unobserved("unobs-test exact");
+        core::mem::forget(mcx::vec_with_capacity_in::<u64>(ctx.mcx(), 2).unwrap());
+        ctx.reset();
+    }));
+    let payload = r.expect_err("reset must report the live chunk");
+    let msg = payload
+        .downcast_ref::<String>()
+        .map(String::as_str)
+        .or_else(|| payload.downcast_ref::<&str>().copied())
+        .unwrap_or_default();
+    assert!(
+        msg.contains("reset with 16 bytes still charged"),
+        "unexpected panic payload: {msg}"
+    );
 }
