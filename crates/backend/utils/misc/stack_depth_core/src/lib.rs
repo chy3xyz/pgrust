@@ -420,22 +420,28 @@ fn reserved_ceiling(stack_size: usize) -> isize {
 /// RangeError. Engine bytes per shadow byte at death, per chain (984 / 4000 / 16000 KB): `SELECT 1+1+...+1` (100k terms)
 /// 0.26 / 0.26 / 0.26; 3000 nested scalar subqueries 0.35 / 0.35 / (shadow ran out first); SQL-function self-recursion
 /// 0.42 / 0.41 / 0.39; plpgsql self-recursion 0.56 / 0.51 / 0.49; `repeat('[', n)::json` 5.07 / 5.74 / 5.93;
-/// `repeat('{"a":', n)::jsonb` 5.05 / 5.74 / 5.93 (those charge `WASM_NATIVE_HEAVY_WEIGHT`). The ceiling assumes the
+/// `repeat('{"a":', n)::jsonb` 5.05 / 5.74 / 5.93 (those charge `NATIVE_HEAVY_WEIGHT`). The ceiling assumes the
 /// worst non-JSON chain rounded up: 0.6 = 3/5.
 pub const WASM_ENGINE_PER_SHADOW: (usize, usize) = (3, 5);
 
 /// V8's default stack (node main thread, browser workers) when the host declares none.
 pub const DEFAULT_WASM_ENGINE_STACK: usize = 984 * 1024;
 
-/// How many times its shadow bytes a native-heavy recursion charges on wasm32 (`check_stack_depth_weighted`): the JSON
-/// parsers spend 5.1-5.9 engine bytes per shadow byte (the MEASURED table above), about 10x the 0.6 the ceiling
-/// assumes. 1 on every other target, where `check_stack_depth_weighted` IS `check_stack_depth` (asserted below).
-pub const WASM_NATIVE_HEAVY_WEIGHT: usize = if cfg!(target_family = "wasm") { 10 } else { 1 };
-#[cfg(not(target_family = "wasm"))]
-const _: () = assert!(
-    WASM_NATIVE_HEAVY_WEIGHT == 1,
-    "native check_stack_depth_weighted must be the plain check"
-);
+/// How many times its stack bytes a native-heavy recursion charges in `check_stack_depth_weighted` (the JSON parsers).
+///
+/// wasm32: the JSON parsers spend 5.1-5.9 engine bytes per shadow byte (the MEASURED table above), about 10x the 0.6
+/// the ceiling assumes. Native: the JSON parser's frames are close to C's, so the global `STACK_DEPTH_SCALE` (32 at
+/// opt-level 0, 6 optimized) over-relaxes the guard and `repeat('[', 10000)::json` at `max_stack_depth=100kB` parsed
+/// to end of input (22P02) where C raises 54001. Measured bytes/level: opt-level 0 `[` 176 / `{"a":` 192 (C ~104 /
+/// ~130); optimized `[` 96 / `{"a":` 64. Charging opt-level 0 by 20 (160kB effective: ~909 / ~833 levels vs C ~985 /
+/// ~760) and optimized by 6 (100kB effective: ~1041 / ~1562 levels) restores near-C depth.
+pub const NATIVE_HEAVY_WEIGHT: usize = if cfg!(target_family = "wasm") {
+    10
+} else if cfg!(pgrust_opt_level = "0") {
+    20
+} else {
+    6
+};
 
 /// The shadow-byte size an engine stack of `engine_bytes` stands for.
 pub fn wasm_shadow_equivalent(engine_bytes: usize) -> usize {
@@ -478,16 +484,16 @@ pub fn stack_depth_default_source() -> isize {
     get_stack_depth_rlimit()
 }
 
-/// `check_stack_depth` for a recursion whose frames live almost wholly on the engine stack on wasm32 (the JSON
-/// parsers): the shadow depth counts `WASM_NATIVE_HEAVY_WEIGHT` times. Identical to `check_stack_depth` elsewhere.
+/// `check_stack_depth` for a recursion whose frames are native-heavy (the JSON parsers): the measured depth counts
+/// `NATIVE_HEAVY_WEIGHT` times (engine-vs-shadow on wasm32; near-C frame scaling off wasm32).
 #[inline]
 pub fn check_stack_depth_weighted() -> PgResult<()> {
-    if WASM_NATIVE_HEAVY_WEIGHT == 1 {
+    if NATIVE_HEAVY_WEIGHT == 1 {
         return check_stack_depth();
     }
     let stack_base_ptr = STACK_BASE_PTR.get();
     let depth = stack_base_ptr.abs_diff(current_stack_addr()) as isize;
-    if guarded_depth(depth.saturating_mul(WASM_NATIVE_HEAVY_WEIGHT as isize))
+    if guarded_depth(depth.saturating_mul(NATIVE_HEAVY_WEIGHT as isize))
         > MAX_STACK_DEPTH_BYTES.get()
         && stack_base_ptr != 0
     {

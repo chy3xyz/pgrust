@@ -145,11 +145,21 @@ fn unoptimized_without_assertions_build_enforces_the_unoptimized_budget() {
     );
 }
 
-// D3103: the weighted check is the plain one off wasm32 (weight 1), and the engine-to-shadow conversion is the
+// D3103 / native JSON stack parity: the weighted check charges NATIVE_HEAVY_WEIGHT (10 on wasm32 for engine-vs-shadow;
+// 20 at opt-level 0 and 6 optimized for the near-C JSON parser frames), and the engine-to-shadow conversion is the
 // calibrated 3/5 (0.6 engine bytes per shadow byte): V8's 984 KB stands for 1640 KB of shadow.
 #[test]
-fn weighted_check_is_plain_off_wasm_and_engine_ratio_is_calibrated() {
-    assert_eq!(WASM_NATIVE_HEAVY_WEIGHT, 1);
+fn weighted_check_charges_native_json_frames_and_engine_ratio_is_calibrated() {
+    assert_eq!(
+        NATIVE_HEAVY_WEIGHT,
+        if cfg!(target_family = "wasm") {
+            10
+        } else if cfg!(pgrust_opt_level = "0") {
+            20
+        } else {
+            6
+        }
+    );
     assert_eq!(
         wasm_shadow_equivalent(DEFAULT_WASM_ENGINE_STACK),
         984 * 1024 / 3 * 5
