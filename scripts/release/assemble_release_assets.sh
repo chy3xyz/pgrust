@@ -352,13 +352,21 @@ for platform in platforms:
         fail(f"{build_info_path.name}: commit {info_commit!r} does not match {commit!r}")
     if info.get("dirty") is not False:
         fail(f"{build_info_path.name}: dirty must be false (got {info.get('dirty')!r})")
-    expected_binaries = ["postgres", "initdb", "psql", "pg_controldata"]
+    expected_binaries = [
+        "postgres",
+        "initdb",
+        "psql",
+        "pg_controldata",
+        "pg_checksums",
+    ]
     if info.get("binaries") != expected_binaries:
         fail(
             f"{build_info_path.name}: binaries is {info.get('binaries')!r}, "
             f"expected {expected_binaries!r}"
         )
-    expected_layout = "bin/{postgres,initdb,psql,pg_controldata,share/}"
+    expected_layout = (
+        "bin/{postgres,initdb,psql,pg_controldata,pg_checksums,share/}"
+    )
     if info.get("layout") != expected_layout:
         fail(
             f"{build_info_path.name}: layout is {info.get('layout')!r}, "
@@ -490,7 +498,7 @@ manifest_lines.extend(
         "Source SBOM is attached as pgrust-<version>-source.cdx.json and listed in SHA256SUMS.",
         "Tarballs contain README.md, LICENSE, NOTICE, ACKNOWLEDGEMENTS.md,",
         "CHANGELOG.md, BUILD_INFO.json, SHA256SUMS and",
-        "bin/{postgres,initdb,psql,pg_controldata,share/}.",
+        "bin/{postgres,initdb,psql,pg_controldata,pg_checksums,share/}.",
     ]
 )
 manifest_text = "\n".join(manifest_lines) + "\n"

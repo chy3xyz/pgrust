@@ -40,6 +40,13 @@ before attaching the SBOM. Local validation only; hosted workflow still
 unexecuted, container SBOM/provenance and remaining Action SHA pinning are
 still open. See [`docs/release/sbom-validation.md`](sbom-validation.md) §9.
 
+**Packaged tool set update (W108/W117, 2026-12-23):** release tarballs now
+stage `bin/pg_controldata` (W108) and `bin/pg_checksums` (W117) alongside
+`postgres`, `initdb`, and `psql`, and `assemble_release_assets.sh` validates
+the five-binary `BUILD_INFO.json` contract. This changes no dependency,
+lockfile, SBOM generation, or provenance policy; `pg_waldump` remains
+unshipped. Hosted workflow execution is still pending.
+
 Read this together with:
 
 - [`docs/release/supply-chain.md`](supply-chain.md) — ongoing policy and
