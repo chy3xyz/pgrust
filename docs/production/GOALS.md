@@ -357,3 +357,13 @@ soak/benchmark remain local Linux evidence only.
   Remaining: hosted release workflow, x86_64 release smoke, signing/notarization/
   SBOM/provenance, 24-72h soak & memory floor, fsync/power-loss VM lab,
   owner rulings for divergence policy.
+
+- **Further Phase 3 evidence:** W63 real systemd lifecycle/hardening/core dump
+  PASS (unit `WorkingDirectory` fix); W62/W65 psql HTML/asciidoc/latex/troff
+  formats + meta-commands reaching 313/313 byte-identical comparison scripts;
+  W64/W66 connection memory breakdown and Linux 5k validation of
+  `PGRUST_POOL_IDLE_TAIL=1` (2.31 -> 1.238 MB/conn) and
+  `PGRUST_ALLOCATOR=mimalloc` (1.128 MB/conn), 0 errors and no measurable
+  reactivation regression, opt-in via env example; <=1 MB target, 24-72h soak,
+  fsync/power-loss lab, hosted release tag flow, signing/SBOM/provenance,
+  meta-command parity, and owner divergence rulings remain open.

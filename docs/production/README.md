@@ -177,6 +177,29 @@ and the release/signing workflow still have no executed-run evidence here.
   PG18 drills, workspace tests; all configured workflows now have green
   hosted-run evidence except the tag-triggered `release.yml`.
 
+- **Systemd/core dumps (W63):** real Ubuntu 24.04 + systemd 255 container
+  boot validated unit start/reload/restart/stop, journald logging, hardening
+  limits (`LimitSTACK`, `LimitNOFILE`, `ProtectSystem=strict`, caps 0,
+  `systemd-analyze security` 4.1 OK), SIGKILL restart/start-limit recovery,
+  and core dump capture after fixing unit `WorkingDirectory=/var/lib/pgrust`
+  (`docs/production/systemd-live-results.md`).
+- **Memory reduction (W64/W66):** Linux 5k connections with
+  `PGRUST_POOL_IDLE_TAIL=1` reduced steady memory from 2.31 to **1.238
+  MB/conn** (5k+64 active 1.246 MB/conn, 0 errors, reactivation latency
+  unchanged within noise); `PGRUST_ALLOCATOR=mimalloc` reached **1.128
+  MB/conn** (5k idle). ≤1 MB/conn target still not met; both are documented
+  opt-in tuning (`deploy/systemd/pgrust.env.example`),
+  `docs/production/connection-memory-analysis.md`,
+  `docs/production/idletail-5k-results.md`.
+- **psql format parity (W62/W65):** HTML, asciidoc, latex, latex-longtable,
+  troff-ms formats plus `\H`/`\html`, `\T`, `\C`, `\f` implemented;
+  84 unit + 46 integration tests pass and **313/313** comparison scripts are
+  byte-identical to PG18.7 psql; remaining gaps are meta-commands/`-W`/pager.
+- **Runtime matrix note:** GitHub-hosted `linux-regress` run 51001522995 built
+  and tested on x86_64 Ubuntu runners via Docker (in addition to local arm64
+  evidence), so Linux x86_64 build/live/SQL/isolation are validated in CI;
+  hosted `release.yml` tag flow remains unexecuted.
+
 ## Follow-up workstreams (W13–W37)
 
 | ID | Deliverable |
