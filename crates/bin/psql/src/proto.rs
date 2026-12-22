@@ -135,7 +135,7 @@ pub(crate) fn cstr_at(b: &[u8], pos: usize) -> (String, usize) {
 // --------------------------------------------------------------- error diag
 
 /// ErrorResponse / NoticeResponse fields (the PG_DIAG_* surface).
-#[derive(Default, Clone)]
+#[derive(Default, Clone, Debug)]
 pub struct ErrorFields {
     pub severity: String,
     pub sqlstate: String,
@@ -176,7 +176,7 @@ pub(crate) fn parse_diag(body: &[u8]) -> ErrorFields {
 
 // ------------------------------------------------------------------ results
 
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct Field {
     pub name: String,
     pub type_oid: u32,
@@ -194,6 +194,7 @@ pub enum ExecStatus {
     Error,
 }
 
+#[derive(Debug)]
 pub struct QueryResult {
     pub status: ExecStatus,
     pub fields: Vec<Field>,
@@ -608,6 +609,94 @@ impl Conn {
     }
 
     // ------------------------------------------------------ extended query
+
+    /// PQprepare + PQdescribePrepared for `\gdesc`: send Parse("") + Sync,
+    /// then Describe('S') + Sync and collect the RowDescription fields.
+    /// Errors are returned as an Error-status QueryResult carrying the
+    /// server diagnostic (the caller formats it like PQerrorMessage).
+    pub fn prepare_and_describe(&mut self, query: &str) -> Result<Vec<Field>, QueryResult> {
+        let mut pkt = msg(b'P', &parse_body("", query, 0));
+        pkt.extend_from_slice(&msg(b'S', &[]));
+        if let Err(e) = self.send_all(&pkt) {
+            return Err(QueryResult::conn_error(e));
+        }
+        self.busy = true;
+        let mut err_diag: Option<ErrorFields> = None;
+        loop {
+            match self.read_message() {
+                Ok((b'Z', body)) => {
+                    self.txn_status = body.first().copied().unwrap_or(b'I');
+                    self.busy = false;
+                    self.in_copy = false;
+                    break;
+                }
+                Ok((b'E', body)) => {
+                    if err_diag.is_none() {
+                        err_diag = Some(parse_diag(&body));
+                    }
+                }
+                Ok((t, body)) => match t {
+                    b'S' | b'N' | b'A' | b'K' => self.note_async(t, &body),
+                    _ => {}
+                },
+                Err(e) => {
+                    self.dead = true;
+                    return Err(QueryResult::conn_error(e));
+                }
+            }
+        }
+        if let Some(diag) = err_diag {
+            let mut r = QueryResult::status_only(ExecStatus::Error);
+            r.diag = Some(diag);
+            return Err(r);
+        }
+
+        let mut pkt = msg(b'D', b"S\0");
+        pkt.extend_from_slice(&msg(b'S', &[]));
+        if let Err(e) = self.send_all(&pkt) {
+            return Err(QueryResult::conn_error(e));
+        }
+        self.busy = true;
+        let mut fields: Vec<Field> = Vec::new();
+        let mut err_diag: Option<ErrorFields> = None;
+        loop {
+            match self.read_message() {
+                Ok((b'Z', body)) => {
+                    self.txn_status = body.first().copied().unwrap_or(b'I');
+                    self.busy = false;
+                    self.in_copy = false;
+                    break;
+                }
+                Ok((b'T', body)) => match parse_row_description(&body) {
+                    Ok(f) => fields = f,
+                    Err(e) => {
+                        self.dead = true;
+                        return Err(QueryResult::conn_error(e));
+                    }
+                },
+                Ok((b'n', _)) => fields.clear(),
+                Ok((b'E', body)) => {
+                    if err_diag.is_none() {
+                        err_diag = Some(parse_diag(&body));
+                    }
+                }
+                Ok((t, body)) => match t {
+                    b'S' | b'N' | b'A' | b'K' => self.note_async(t, &body),
+                    _ => {}
+                },
+                Err(e) => {
+                    self.dead = true;
+                    return Err(QueryResult::conn_error(e));
+                }
+            }
+        }
+        if let Some(diag) = err_diag {
+            let mut r = QueryResult::status_only(ExecStatus::Error);
+            r.diag = Some(diag);
+            return Err(r);
+        }
+        Ok(fields)
+    }
 
     /// PQsendQueryParams shape: Parse("") + Bind + Describe(portal) +
     /// Execute + Sync. Text params and text results.
@@ -1081,5 +1170,33 @@ mod tests {
         let f = parse_diag(b"Mboom");
         assert_eq!(f.primary, "boom");
         assert_eq!(f.severity, "ERROR");
+    }
+
+    #[test]
+    fn prepare_and_describe_reads_parse_complete_and_row_description() {
+        let mut stream = wire(b'1', b"");
+        stream.extend_from_slice(&wire(b'Z', b"I"));
+        stream.extend_from_slice(&wire(b't', &[0, 0]));
+        stream.extend_from_slice(&wire(b'T', &row_desc_body(1)));
+        stream.extend_from_slice(&wire(b'Z', b"I"));
+        let mut c = conn_with(stream);
+        let fields = c.prepare_and_describe("select 1").expect("describe ok");
+        assert_eq!(fields.len(), 1);
+        assert_eq!(fields[0].name, "c0");
+        assert!(!c.is_dead());
+    }
+
+    #[test]
+    fn prepare_and_describe_returns_parse_error_diag() {
+        let mut stream = wire(b'E', b"SERROR\0C42601\0Mparse failed\0\0");
+        stream.extend_from_slice(&wire(b'Z', b"I"));
+        let mut c = conn_with(stream);
+        let r = c.prepare_and_describe("bad").expect_err("parse error");
+        assert_eq!(r.status, ExecStatus::Error);
+        assert_eq!(
+            r.diag.as_ref().map(|d| d.primary.as_str()),
+            Some("parse failed")
+        );
+        assert!(!c.is_dead());
     }
 }

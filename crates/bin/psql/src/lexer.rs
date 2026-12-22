@@ -21,9 +21,24 @@ pub enum QuoteState {
     Comment,
 }
 
+#[derive(Clone)]
+pub struct ScanSnapshot {
+    buf: String,
+    state: QuoteState,
+    dollar_tag: String,
+    comment_depth: u32,
+    paren_depth: i32,
+    begin_depth: i32,
+    copy_stdin_count: i32,
+    init_idents_count: usize,
+    init_idents: [u8; 8],
+}
+
 pub struct ScanState {
     /// Accumulated (incomplete) statement text.
     pub buf: String,
+    /// Most recently sent query (previous_buf in psql mainloop.c).
+    pub previous_buf: String,
     state: QuoteState,
     dollar_tag: String,
     comment_depth: u32,
@@ -55,6 +70,7 @@ impl ScanState {
     pub fn new() -> Self {
         ScanState {
             buf: String::new(),
+            previous_buf: String::new(),
             state: QuoteState::None,
             dollar_tag: String::new(),
             comment_depth: 0,
@@ -81,6 +97,57 @@ impl ScanState {
     /// True when nothing (or only whitespace) is buffered.
     pub fn buffer_empty(&self) -> bool {
         self.buf.trim().is_empty()
+    }
+
+    /// Save query buffer + lexer state for \if branch bookkeeping.
+    pub fn snapshot(&self) -> ScanSnapshot {
+        ScanSnapshot {
+            buf: self.buf.clone(),
+            state: self.state,
+            dollar_tag: self.dollar_tag.clone(),
+            comment_depth: self.comment_depth,
+            paren_depth: self.paren_depth,
+            begin_depth: self.begin_depth,
+            copy_stdin_count: self.copy_stdin_count,
+            init_idents_count: self.init_idents_count,
+            init_idents: self.init_idents,
+        }
+    }
+
+    /// Restore a saved snapshot (discard_query_text / save_query_text_state).
+    pub fn restore(&mut self, snap: &ScanSnapshot) {
+        self.buf = snap.buf.clone();
+        self.state = snap.state;
+        self.dollar_tag = snap.dollar_tag.clone();
+        self.comment_depth = snap.comment_depth;
+        self.paren_depth = snap.paren_depth;
+        self.begin_depth = snap.begin_depth;
+        self.copy_stdin_count = snap.copy_stdin_count;
+        self.init_idents_count = snap.init_idents_count;
+        self.init_idents = snap.init_idents;
+    }
+
+    /// Query text \g/\gset/... would send: the current query buffer, or
+    /// previous_buf when the buffer is empty (copy_previous_query).
+    pub fn query_for_g(&self) -> String {
+        if self.buf.is_empty() {
+            self.previous_buf.clone()
+        } else {
+            self.buf.clone()
+        }
+    }
+
+    /// After a \g-style command sends its query: transfer it to
+    /// previous_buf and reset the buffer/lexer (mainloop pointer swap +
+    /// psql_scan_reset).
+    pub fn finish_g_query(&mut self, query: String) {
+        self.previous_buf = query;
+        self.reset_buffer();
+    }
+
+    /// Record the query just sent normally (mainloop previous_buf swap).
+    pub fn set_previous_query(&mut self, query: String) {
+        self.previous_buf = query;
     }
 
     /// psql_scan_reset: before a new query string starts.
@@ -820,6 +887,43 @@ mod tests {
         let (s, _, st) = scan_all(&["select (1;"]);
         assert!(s.is_empty());
         assert_eq!(st.prompt2_char(), '(');
+    }
+
+    #[test]
+    fn previous_query_and_g_query_buffers_match_mainloop() {
+        let mut st = ScanState::new();
+        let vars = HashMap::new();
+        assert_eq!(st.query_for_g(), "");
+        for _ in st.scan_line("select 1", &vars) {}
+        assert_eq!(st.query_for_g(), "select 1");
+        st.finish_g_query("select 1".to_string());
+        assert!(st.buf.is_empty());
+        assert_eq!(st.query_for_g(), "select 1");
+        st.set_previous_query("select 2;".to_string());
+        assert_eq!(st.query_for_g(), "select 2;");
+        for _ in st.scan_line("select 3", &vars) {}
+        assert_eq!(st.query_for_g(), "select 3");
+    }
+
+    #[test]
+    fn snapshot_restores_query_buffer_and_quote_state() {
+        let mut st = ScanState::new();
+        let vars = HashMap::new();
+        for _ in st.scan_line("select 'a", &vars) {}
+        assert_eq!(st.quote_state(), QuoteState::Single);
+        let snap = st.snapshot();
+        for _ in st.scan_line("b';", &vars) {}
+        assert_eq!(st.quote_state(), QuoteState::None);
+        assert!(st.buffer_empty());
+        st.restore(&snap);
+        assert_eq!(st.quote_state(), QuoteState::Single);
+        assert_eq!(st.buf, "select 'a");
+        // Completing the restored statement still yields the original query.
+        let items = st.scan_line("b';", &vars);
+        match &items[0] {
+            ScanItem::Statement(s, _) => assert_eq!(s, "select 'a\nb';"),
+            _ => panic!(),
+        }
     }
 
     #[test]
