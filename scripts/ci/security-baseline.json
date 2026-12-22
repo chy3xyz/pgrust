@@ -204,11 +204,11 @@
       "unwrap_expect": 0
     },
     "crates/_support/types/nodes": {
-      "files": 15,
+      "files": 16,
       "panic": 1,
       "unimplemented_todo": 0,
-      "unsafe_count": 425,
-      "unwrap_expect": 39
+      "unsafe_count": 42,
+      "unwrap_expect": 1
     },
     "crates/_support/types/pathnodes": {
       "files": 4,
@@ -6614,10 +6614,10 @@
   "schema": 1,
   "totals": {
     "crates": 943,
-    "files": 4443,
+    "files": 4444,
     "panic": 1132,
     "unimplemented_todo": 0,
-    "unsafe_count": 15705,
-    "unwrap_expect": 14378
+    "unsafe_count": 15322,
+    "unwrap_expect": 14340
   }
 }

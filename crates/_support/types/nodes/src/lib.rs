@@ -27,6 +27,7 @@ pub mod primnodes;
 pub mod rawnodes;
 pub mod supportnodes;
 mod tags;
+mod variants;
 
 pub use bitmapset::{bitmapword, Bitmapset, BmsComparison, BmsMembership, BITS_PER_BITMAPWORD};
 pub use equal::{equal, equal_as, equal_opt, NodeEqual};

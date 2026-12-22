@@ -7,10 +7,9 @@ use types_core::{Oid, ParseLoc};
 use types_error::PgResult;
 
 use crate::list::{NodeList, OidList};
-use crate::node_tree::{BitString, Boolean, Float, Integer, Node, NodeVariant, String};
+use crate::node_tree::{BitString, Boolean, Float, Integer, Node, String};
 use crate::nodes_enums::{LimitOption, LockClauseStrength, LockWaitPolicy};
 use crate::parsenodes::SetOperation;
-use crate::tags::NodeTag;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 #[repr(u32)]
@@ -255,12 +254,10 @@ pub struct A_Expr<'mcx> {
     pub location: ParseLoc,
 }
 
-#[derive(Default)]
-pub struct CollateClause<'mcx> {
-    pub arg: Option<Node<'mcx>>,
-    pub collname: NodeList<'mcx>,
-    pub location: ParseLoc,
-}
+// CollateClause is a primnodes.h expression node; re-export the canonical
+// definition so both `primnodes::CollateClause` and `rawnodes::CollateClause`
+// name the same type and only one `NodeVariant` impl claims `T_CollateClause`.
+pub use crate::primnodes::CollateClause;
 
 /// C `union ValUnion` — the embedded value-node union of `A_Const`.
 #[derive(Clone, Copy)]
@@ -858,194 +855,6 @@ pub struct CallStmt<'mcx> {
     pub outargs: NodeList<'mcx>,
 }
 
-// SAFETY (each): tag/type pairing mirrors parsenodes.h.
-unsafe impl<'mcx> NodeVariant<'mcx> for CallStmt<'mcx> {
-    const TAG: NodeTag = NodeTag::T_CallStmt;
-}
-unsafe impl<'mcx> NodeVariant<'mcx> for RawStmt<'mcx> {
-    const TAG: NodeTag = NodeTag::T_RawStmt;
-}
-unsafe impl<'mcx> NodeVariant<'mcx> for PLAssignStmt<'mcx> {
-    const TAG: NodeTag = NodeTag::T_PLAssignStmt;
-}
-unsafe impl<'mcx> NodeVariant<'mcx> for CompositeTypeStmt<'mcx> {
-    const TAG: NodeTag = NodeTag::T_CompositeTypeStmt;
-}
-unsafe impl<'mcx> NodeVariant<'mcx> for AlterTSDictionaryStmt<'mcx> {
-    const TAG: NodeTag = NodeTag::T_AlterTSDictionaryStmt;
-}
-unsafe impl<'mcx> NodeVariant<'mcx> for AlterTSConfigurationStmt<'mcx> {
-    const TAG: NodeTag = NodeTag::T_AlterTSConfigurationStmt;
-}
-unsafe impl<'mcx> NodeVariant<'mcx> for CreateDomainStmt<'mcx> {
-    const TAG: NodeTag = NodeTag::T_CreateDomainStmt;
-}
-unsafe impl<'mcx> NodeVariant<'mcx> for CreateEnumStmt<'mcx> {
-    const TAG: NodeTag = NodeTag::T_CreateEnumStmt;
-}
-unsafe impl<'mcx> NodeVariant<'mcx> for CreateRangeStmt<'mcx> {
-    const TAG: NodeTag = NodeTag::T_CreateRangeStmt;
-}
-unsafe impl<'mcx> NodeVariant<'mcx> for AlterTypeStmt<'mcx> {
-    const TAG: NodeTag = NodeTag::T_AlterTypeStmt;
-}
-unsafe impl<'mcx> NodeVariant<'mcx> for AlterEnumStmt<'mcx> {
-    const TAG: NodeTag = NodeTag::T_AlterEnumStmt;
-}
-unsafe impl<'mcx> NodeVariant<'mcx> for SelectStmt<'mcx> {
-    const TAG: NodeTag = NodeTag::T_SelectStmt;
-}
-unsafe impl<'mcx> NodeVariant<'mcx> for IntoClause<'mcx> {
-    const TAG: NodeTag = NodeTag::T_IntoClause;
-}
-unsafe impl<'mcx> NodeVariant<'mcx> for CreateTableAsStmt<'mcx> {
-    const TAG: NodeTag = NodeTag::T_CreateTableAsStmt;
-}
-unsafe impl<'mcx> NodeVariant<'mcx> for RefreshMatViewStmt<'mcx> {
-    const TAG: NodeTag = NodeTag::T_RefreshMatViewStmt;
-}
-unsafe impl<'mcx> NodeVariant<'mcx> for InsertStmt<'mcx> {
-    const TAG: NodeTag = NodeTag::T_InsertStmt;
-}
-unsafe impl<'mcx> NodeVariant<'mcx> for ReturningOption<'mcx> {
-    const TAG: NodeTag = NodeTag::T_ReturningOption;
-}
-unsafe impl<'mcx> NodeVariant<'mcx> for ReturningClause<'mcx> {
-    const TAG: NodeTag = NodeTag::T_ReturningClause;
-}
-unsafe impl<'mcx> NodeVariant<'mcx> for MergeStmt<'mcx> {
-    const TAG: NodeTag = NodeTag::T_MergeStmt;
-}
-unsafe impl<'mcx> NodeVariant<'mcx> for MergeWhenClause<'mcx> {
-    const TAG: NodeTag = NodeTag::T_MergeWhenClause;
-}
-unsafe impl<'mcx> NodeVariant<'mcx> for OnConflictClause<'mcx> {
-    const TAG: NodeTag = NodeTag::T_OnConflictClause;
-}
-unsafe impl<'mcx> NodeVariant<'mcx> for InferClause<'mcx> {
-    const TAG: NodeTag = NodeTag::T_InferClause;
-}
-unsafe impl<'mcx> NodeVariant<'mcx> for DeleteStmt<'mcx> {
-    const TAG: NodeTag = NodeTag::T_DeleteStmt;
-}
-unsafe impl<'mcx> NodeVariant<'mcx> for UpdateStmt<'mcx> {
-    const TAG: NodeTag = NodeTag::T_UpdateStmt;
-}
-unsafe impl<'mcx> NodeVariant<'mcx> for ResTarget<'mcx> {
-    const TAG: NodeTag = NodeTag::T_ResTarget;
-}
-unsafe impl<'mcx> NodeVariant<'mcx> for A_Expr<'mcx> {
-    const TAG: NodeTag = NodeTag::T_A_Expr;
-}
-unsafe impl<'mcx> NodeVariant<'mcx> for A_Const<'mcx> {
-    const TAG: NodeTag = NodeTag::T_A_Const;
-}
-unsafe impl<'mcx> NodeVariant<'mcx> for CollateClause<'mcx> {
-    const TAG: NodeTag = NodeTag::T_CollateClause;
-}
-unsafe impl<'mcx> NodeVariant<'mcx> for ColumnRef<'mcx> {
-    const TAG: NodeTag = NodeTag::T_ColumnRef;
-}
-unsafe impl NodeVariant<'_> for ParamRef {
-    const TAG: NodeTag = NodeTag::T_ParamRef;
-}
-unsafe impl NodeVariant<'_> for A_Star {
-    const TAG: NodeTag = NodeTag::T_A_Star;
-}
-unsafe impl<'mcx> NodeVariant<'mcx> for A_Indices<'mcx> {
-    const TAG: NodeTag = NodeTag::T_A_Indices;
-}
-unsafe impl<'mcx> NodeVariant<'mcx> for A_Indirection<'mcx> {
-    const TAG: NodeTag = NodeTag::T_A_Indirection;
-}
-unsafe impl<'mcx> NodeVariant<'mcx> for A_ArrayExpr<'mcx> {
-    const TAG: NodeTag = NodeTag::T_A_ArrayExpr;
-}
-unsafe impl<'mcx> NodeVariant<'mcx> for MultiAssignRef<'mcx> {
-    const TAG: NodeTag = NodeTag::T_MultiAssignRef;
-}
-unsafe impl<'mcx> NodeVariant<'mcx> for SortBy<'mcx> {
-    const TAG: NodeTag = NodeTag::T_SortBy;
-}
-unsafe impl<'mcx> NodeVariant<'mcx> for WindowDef<'mcx> {
-    const TAG: NodeTag = NodeTag::T_WindowDef;
-}
-unsafe impl<'mcx> NodeVariant<'mcx> for FuncCall<'mcx> {
-    const TAG: NodeTag = NodeTag::T_FuncCall;
-}
-unsafe impl<'mcx> NodeVariant<'mcx> for RangeSubselect<'mcx> {
-    const TAG: NodeTag = NodeTag::T_RangeSubselect;
-}
-unsafe impl<'mcx> NodeVariant<'mcx> for RangeFunction<'mcx> {
-    const TAG: NodeTag = NodeTag::T_RangeFunction;
-}
-unsafe impl<'mcx> NodeVariant<'mcx> for RangeTableSample<'mcx> {
-    const TAG: NodeTag = NodeTag::T_RangeTableSample;
-}
-unsafe impl<'mcx> NodeVariant<'mcx> for RangeTableFunc<'mcx> {
-    const TAG: NodeTag = NodeTag::T_RangeTableFunc;
-}
-unsafe impl<'mcx> NodeVariant<'mcx> for RangeTableFuncCol<'mcx> {
-    const TAG: NodeTag = NodeTag::T_RangeTableFuncCol;
-}
-unsafe impl<'mcx> NodeVariant<'mcx> for XmlSerialize<'mcx> {
-    const TAG: NodeTag = NodeTag::T_XmlSerialize;
-}
-unsafe impl<'mcx> NodeVariant<'mcx> for TypeName<'mcx> {
-    const TAG: NodeTag = NodeTag::T_TypeName;
-}
-unsafe impl<'mcx> NodeVariant<'mcx> for TypeCast<'mcx> {
-    const TAG: NodeTag = NodeTag::T_TypeCast;
-}
-unsafe impl<'mcx> NodeVariant<'mcx> for CreateStmt<'mcx> {
-    const TAG: NodeTag = NodeTag::T_CreateStmt;
-}
-unsafe impl<'mcx> NodeVariant<'mcx> for ViewStmt<'mcx> {
-    const TAG: NodeTag = NodeTag::T_ViewStmt;
-}
-unsafe impl<'mcx> NodeVariant<'mcx> for RuleStmt<'mcx> {
-    const TAG: NodeTag = NodeTag::T_RuleStmt;
-}
-unsafe impl<'mcx> NodeVariant<'mcx> for ColumnDef<'mcx> {
-    const TAG: NodeTag = NodeTag::T_ColumnDef;
-}
-unsafe impl<'mcx> NodeVariant<'mcx> for Constraint<'mcx> {
-    const TAG: NodeTag = NodeTag::T_Constraint;
-}
-unsafe impl<'mcx> NodeVariant<'mcx> for IndexElem<'mcx> {
-    const TAG: NodeTag = NodeTag::T_IndexElem;
-}
-unsafe impl<'mcx> NodeVariant<'mcx> for IndexStmt<'mcx> {
-    const TAG: NodeTag = NodeTag::T_IndexStmt;
-}
-unsafe impl<'mcx> NodeVariant<'mcx> for TableLikeClause<'mcx> {
-    const TAG: NodeTag = NodeTag::T_TableLikeClause;
-}
-unsafe impl<'mcx> NodeVariant<'mcx> for LockingClause<'mcx> {
-    const TAG: NodeTag = NodeTag::T_LockingClause;
-}
-unsafe impl<'mcx> NodeVariant<'mcx> for CreateSeqStmt<'mcx> {
-    const TAG: NodeTag = NodeTag::T_CreateSeqStmt;
-}
-unsafe impl<'mcx> NodeVariant<'mcx> for AlterSeqStmt<'mcx> {
-    const TAG: NodeTag = NodeTag::T_AlterSeqStmt;
-}
-unsafe impl<'mcx> NodeVariant<'mcx> for PartitionElem<'mcx> {
-    const TAG: NodeTag = NodeTag::T_PartitionElem;
-}
-unsafe impl<'mcx> NodeVariant<'mcx> for PartitionSpec<'mcx> {
-    const TAG: NodeTag = NodeTag::T_PartitionSpec;
-}
-unsafe impl<'mcx> NodeVariant<'mcx> for PartitionBoundSpec<'mcx> {
-    const TAG: NodeTag = NodeTag::T_PartitionBoundSpec;
-}
-unsafe impl<'mcx> NodeVariant<'mcx> for PartitionRangeDatum<'mcx> {
-    const TAG: NodeTag = NodeTag::T_PartitionRangeDatum;
-}
-unsafe impl<'mcx> NodeVariant<'mcx> for PartitionCmd<'mcx> {
-    const TAG: NodeTag = NodeTag::T_PartitionCmd;
-}
-
 #[derive(Default)]
 pub struct CreateStatsStmt<'mcx> {
     pub defnames: NodeList<'mcx>,
@@ -1066,22 +875,12 @@ pub struct StatsElem<'mcx> {
     pub expr: Option<Node<'mcx>>,
 }
 
-unsafe impl<'mcx> NodeVariant<'mcx> for CreateStatsStmt<'mcx> {
-    const TAG: NodeTag = NodeTag::T_CreateStatsStmt;
-}
-unsafe impl<'mcx> NodeVariant<'mcx> for StatsElem<'mcx> {
-    const TAG: NodeTag = NodeTag::T_StatsElem;
-}
-
 #[derive(Default)]
 pub struct AlterStatsStmt<'mcx> {
     pub defnames: NodeList<'mcx>,
     // Integer node; None = SET STATISTICS DEFAULT.
     pub stxstattarget: Option<Node<'mcx>>,
     pub missing_ok: bool,
-}
-unsafe impl<'mcx> NodeVariant<'mcx> for AlterStatsStmt<'mcx> {
-    const TAG: NodeTag = NodeTag::T_AlterStatsStmt;
 }
 
 // timing/events use the TRIGGER_TYPE bits of catalog/pg_trigger.h.
@@ -1117,16 +916,6 @@ pub struct ConstraintsSetStmt<'mcx> {
     pub deferred: bool,
 }
 
-unsafe impl<'mcx> NodeVariant<'mcx> for CreateTrigStmt<'mcx> {
-    const TAG: NodeTag = NodeTag::T_CreateTrigStmt;
-}
-unsafe impl<'mcx> NodeVariant<'mcx> for TriggerTransition<'mcx> {
-    const TAG: NodeTag = NodeTag::T_TriggerTransition;
-}
-unsafe impl<'mcx> NodeVariant<'mcx> for ConstraintsSetStmt<'mcx> {
-    const TAG: NodeTag = NodeTag::T_ConstraintsSetStmt;
-}
-
 #[derive(Default)]
 pub struct CreateExtensionStmt<'mcx> {
     pub extname: Option<&'mcx str>,
@@ -1140,13 +929,6 @@ pub struct AlterExtensionStmt<'mcx> {
     pub options: NodeList<'mcx>,
 }
 
-unsafe impl<'mcx> NodeVariant<'mcx> for CreateExtensionStmt<'mcx> {
-    const TAG: NodeTag = NodeTag::T_CreateExtensionStmt;
-}
-unsafe impl<'mcx> NodeVariant<'mcx> for AlterExtensionStmt<'mcx> {
-    const TAG: NodeTag = NodeTag::T_AlterExtensionStmt;
-}
-
 #[derive(Default)]
 pub struct AlterExtensionContentsStmt<'mcx> {
     pub extname: Option<&'mcx str>,
@@ -1154,10 +936,6 @@ pub struct AlterExtensionContentsStmt<'mcx> {
     pub action: i32,
     pub objtype: crate::parsenodes::ObjectType,
     pub object: Option<Node<'mcx>>,
-}
-
-unsafe impl<'mcx> NodeVariant<'mcx> for AlterExtensionContentsStmt<'mcx> {
-    const TAG: NodeTag = NodeTag::T_AlterExtensionContentsStmt;
 }
 
 impl<'mcx> Node<'mcx> {
@@ -1788,56 +1566,6 @@ pub struct JsonArrayAgg<'mcx> {
     pub absent_on_null: bool,
 }
 
-// SAFETY (each): tag/type pairing mirrors parsenodes.h.
-unsafe impl<'mcx> NodeVariant<'mcx> for JsonOutput<'mcx> {
-    const TAG: NodeTag = NodeTag::T_JsonOutput;
-}
-unsafe impl<'mcx> NodeVariant<'mcx> for JsonArgument<'mcx> {
-    const TAG: NodeTag = NodeTag::T_JsonArgument;
-}
-unsafe impl<'mcx> NodeVariant<'mcx> for JsonFuncExpr<'mcx> {
-    const TAG: NodeTag = NodeTag::T_JsonFuncExpr;
-}
-unsafe impl<'mcx> NodeVariant<'mcx> for JsonTablePathSpec<'mcx> {
-    const TAG: NodeTag = NodeTag::T_JsonTablePathSpec;
-}
-unsafe impl<'mcx> NodeVariant<'mcx> for JsonTable<'mcx> {
-    const TAG: NodeTag = NodeTag::T_JsonTable;
-}
-unsafe impl<'mcx> NodeVariant<'mcx> for JsonTableColumn<'mcx> {
-    const TAG: NodeTag = NodeTag::T_JsonTableColumn;
-}
-unsafe impl<'mcx> NodeVariant<'mcx> for JsonKeyValue<'mcx> {
-    const TAG: NodeTag = NodeTag::T_JsonKeyValue;
-}
-unsafe impl<'mcx> NodeVariant<'mcx> for JsonParseExpr<'mcx> {
-    const TAG: NodeTag = NodeTag::T_JsonParseExpr;
-}
-unsafe impl<'mcx> NodeVariant<'mcx> for JsonScalarExpr<'mcx> {
-    const TAG: NodeTag = NodeTag::T_JsonScalarExpr;
-}
-unsafe impl<'mcx> NodeVariant<'mcx> for JsonSerializeExpr<'mcx> {
-    const TAG: NodeTag = NodeTag::T_JsonSerializeExpr;
-}
-unsafe impl<'mcx> NodeVariant<'mcx> for JsonObjectConstructor<'mcx> {
-    const TAG: NodeTag = NodeTag::T_JsonObjectConstructor;
-}
-unsafe impl<'mcx> NodeVariant<'mcx> for JsonArrayConstructor<'mcx> {
-    const TAG: NodeTag = NodeTag::T_JsonArrayConstructor;
-}
-unsafe impl<'mcx> NodeVariant<'mcx> for JsonArrayQueryConstructor<'mcx> {
-    const TAG: NodeTag = NodeTag::T_JsonArrayQueryConstructor;
-}
-unsafe impl<'mcx> NodeVariant<'mcx> for JsonAggConstructor<'mcx> {
-    const TAG: NodeTag = NodeTag::T_JsonAggConstructor;
-}
-unsafe impl<'mcx> NodeVariant<'mcx> for JsonObjectAgg<'mcx> {
-    const TAG: NodeTag = NodeTag::T_JsonObjectAgg;
-}
-unsafe impl<'mcx> NodeVariant<'mcx> for JsonArrayAgg<'mcx> {
-    const TAG: NodeTag = NodeTag::T_JsonArrayAgg;
-}
-
 impl<'mcx> Node<'mcx> {
     #[inline]
     pub fn as_json_output(self) -> Option<&'mcx JsonOutput<'mcx>> {
@@ -1997,32 +1725,4 @@ pub struct ImportForeignSchemaStmt<'mcx> {
     pub list_type: ImportForeignSchemaType,
     pub table_list: NodeList<'mcx>,
     pub options: NodeList<'mcx>,
-}
-
-unsafe impl<'mcx> NodeVariant<'mcx> for CreateFdwStmt<'mcx> {
-    const TAG: NodeTag = NodeTag::T_CreateFdwStmt;
-}
-unsafe impl<'mcx> NodeVariant<'mcx> for AlterFdwStmt<'mcx> {
-    const TAG: NodeTag = NodeTag::T_AlterFdwStmt;
-}
-unsafe impl<'mcx> NodeVariant<'mcx> for CreateForeignServerStmt<'mcx> {
-    const TAG: NodeTag = NodeTag::T_CreateForeignServerStmt;
-}
-unsafe impl<'mcx> NodeVariant<'mcx> for AlterForeignServerStmt<'mcx> {
-    const TAG: NodeTag = NodeTag::T_AlterForeignServerStmt;
-}
-unsafe impl<'mcx> NodeVariant<'mcx> for CreateForeignTableStmt<'mcx> {
-    const TAG: NodeTag = NodeTag::T_CreateForeignTableStmt;
-}
-unsafe impl<'mcx> NodeVariant<'mcx> for CreateUserMappingStmt<'mcx> {
-    const TAG: NodeTag = NodeTag::T_CreateUserMappingStmt;
-}
-unsafe impl<'mcx> NodeVariant<'mcx> for AlterUserMappingStmt<'mcx> {
-    const TAG: NodeTag = NodeTag::T_AlterUserMappingStmt;
-}
-unsafe impl<'mcx> NodeVariant<'mcx> for DropUserMappingStmt<'mcx> {
-    const TAG: NodeTag = NodeTag::T_DropUserMappingStmt;
-}
-unsafe impl<'mcx> NodeVariant<'mcx> for ImportForeignSchemaStmt<'mcx> {
-    const TAG: NodeTag = NodeTag::T_ImportForeignSchemaStmt;
 }

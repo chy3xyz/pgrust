@@ -133,6 +133,24 @@ impl<'mcx, F: ListFlavor> List<'mcx, F> {
         unsafe { core::slice::from_raw_parts_mut(self.elements.as_ptr(), self.length as usize) }
     }
 
+    /// Mutable view over the full capacity as `MaybeUninit` cells: safe
+    /// writes/shifts never create references to uninitialized cells.
+    #[inline]
+    fn uninit_cells_mut(&mut self) -> &mut [core::mem::MaybeUninit<F::Cell<'mcx>>] {
+        // SAFETY: elements points at a live allocation of max_length cells
+        // (initialized prefix + spare capacity); `MaybeUninit<T>` accepts
+        // uninitialized bytes and `&mut self` is exclusive. Dangling+0 is
+        // valid when max_length == 0.
+        unsafe {
+            core::slice::from_raw_parts_mut(
+                self.elements
+                    .as_ptr()
+                    .cast::<core::mem::MaybeUninit<F::Cell<'mcx>>>(),
+                self.max_length as usize,
+            )
+        }
+    }
+
     #[inline]
     pub fn iter(&self) -> core::iter::Copied<core::slice::Iter<'_, F::Cell<'mcx>>> {
         self.as_slice().iter().copied()
@@ -167,7 +185,12 @@ impl<'mcx, F: ListFlavor> List<'mcx, F> {
     fn first_cell_alloc(&mut self, mcx: Mcx<'mcx>) -> PgResult<()> {
         const FIRST_CAP: usize = 5;
         debug_assert!(self.max_length == 0);
-        let layout = buf_layout::<F::Cell<'mcx>>(FIRST_CAP).expect("const layout");
+        let layout = buf_layout::<F::Cell<'mcx>>(FIRST_CAP).ok_or_else(|| {
+            crate::oom(
+                mcx,
+                CELL_PREFIX + core::mem::size_of::<F::Cell<'mcx>>() * FIRST_CAP,
+            )
+        })?;
         let ptr = Allocator::allocate(&mcx, layout).map_err(|_| crate::oom(mcx, layout.size()))?;
         // SAFETY: CELL_PREFIX bytes precede the cells in the fresh block.
         unsafe {
@@ -215,8 +238,8 @@ impl<'mcx, F: ListFlavor> List<'mcx, F> {
         let ptr = if self.max_length == 0 {
             Allocator::allocate(&mcx, new_layout)
         } else {
-            let old_layout =
-                buf_layout::<F::Cell<'mcx>>(self.max_length as usize).expect("valid old layout");
+            let old_layout = buf_layout::<F::Cell<'mcx>>(self.max_length as usize)
+                .ok_or_else(|| crate::oom(mcx, CELL_PREFIX + cell * self.max_length as usize))?;
             // SAFETY: the block starts CELL_PREFIX bytes before elements and
             // holds max_length cells (alloc-site invariant); new_layout is
             // strictly larger.
@@ -244,8 +267,9 @@ impl<'mcx, F: ListFlavor> List<'mcx, F> {
         if self.length >= self.max_length {
             self.grow_for_append(mcx)?;
         }
-        // SAFETY: capacity > length after the enlarge check.
-        unsafe { self.elements.as_ptr().add(self.length as usize).write(v) };
+        // capacity > length after the enlarge check.
+        let idx = self.length as usize;
+        self.uninit_cells_mut()[idx].write(v);
         self.length += 1;
         Ok(())
     }
@@ -254,12 +278,11 @@ impl<'mcx, F: ListFlavor> List<'mcx, F> {
         if self.length >= self.max_length {
             self.grow_for_append(mcx)?;
         }
-        // SAFETY: capacity > length; shifting the live prefix up one slot.
-        unsafe {
-            let base = self.elements.as_ptr();
-            core::ptr::copy(base, base.add(1), self.length as usize);
-            base.write(v);
-        }
+        // capacity > length; shift the live prefix up one slot.
+        let len = self.length as usize;
+        let slots = self.uninit_cells_mut();
+        slots.copy_within(0..len, 1);
+        slots[0].write(v);
         self.length += 1;
         Ok(())
     }
@@ -269,12 +292,13 @@ impl<'mcx, F: ListFlavor> List<'mcx, F> {
         if self.length >= self.max_length {
             self.grow_for_append(mcx)?;
         }
-        // SAFETY: capacity > length; shifting cells [pos, length) up one slot.
-        unsafe {
-            let base = self.elements.as_ptr().add(pos);
-            core::ptr::copy(base, base.add(1), self.length as usize - pos);
-            base.write(v);
+        // capacity > length; shift cells [pos, length) up one slot.
+        let len = self.length as usize;
+        let slots = self.uninit_cells_mut();
+        if pos < len {
+            slots.copy_within(pos..len, pos + 1);
         }
+        slots[pos].write(v);
         self.length += 1;
         Ok(())
     }
@@ -285,9 +309,10 @@ impl<'mcx, F: ListFlavor> List<'mcx, F> {
         }
         let mut list = Self::nil();
         list.enlarge(mcx, cells.len() as i32)?;
-        // SAFETY: capacity >= cells.len(); fresh disjoint buffer.
-        unsafe {
-            core::ptr::copy_nonoverlapping(cells.as_ptr(), list.elements.as_ptr(), cells.len());
+        // capacity >= cells.len(); fresh disjoint buffer.
+        let slots = list.uninit_cells_mut();
+        for (slot, &cell) in slots.iter_mut().zip(cells) {
+            slot.write(cell);
         }
         list.length = cells.len() as i32;
         Ok(list)
@@ -336,15 +361,11 @@ impl<'mcx, F: ListFlavor> List<'mcx, F> {
         if self.length + n > self.max_length {
             self.enlarge(mcx, self.length + n)?;
         }
-        // SAFETY: capacity >= length + n; `other` is a distinct borrow, and even
-        // self-concat (C allows list_concat(a, a)) copies from the live prefix
-        // into cells past it.
-        unsafe {
-            core::ptr::copy_nonoverlapping(
-                other.elements.as_ptr(),
-                self.elements.as_ptr().add(self.length as usize),
-                n as usize,
-            );
+        // capacity >= length + n; `other` is a distinct borrow.
+        let start = self.length as usize;
+        let slots = self.uninit_cells_mut();
+        for (slot, &cell) in slots[start..].iter_mut().zip(other.as_slice()) {
+            slot.write(cell);
         }
         self.length += n;
         Ok(())

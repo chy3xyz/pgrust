@@ -886,3 +886,48 @@ clean HEAD, with targeted filtered suite modules passing); `cargo clippy
 `crates/gravity/driver` (`unsafe_count` 453 -> 415, `unwrap_expect` 45 -> 2,
 `panic` 6 -> 5) and totals (`16028 -> 15990`, `14421 -> 14378`, `1133 ->
 1132`).
+
+## W110 types/nodes safe node-registry boundary (2026-12-23)
+
+Focused audit on branch `swarm/w110-nodes-safety` inside
+`crates/_support/types/nodes/**` only (doc and baseline changes scoped to
+this section). Full category inventory, safety arguments, helper notes, and
+validation are in
+[`docs/production/unsafe-audit-pilot.md`](../production/unsafe-audit-pilot.md#w110-typesnodes-safe-node-registry-boundary-2026-12-23).
+
+| Crate | Metric | Before | After | Delta |
+| --- | --- | ---: | ---: | ---: |
+| `crates/_support/types/nodes` | `unsafe_count` | 425 | 42 | -383 |
+| `crates/_support/types/nodes` | `unwrap_expect` | 39 | 1 | -38 |
+| `crates/_support/types/nodes` | `panic` | 1 | 1 | 0 |
+| **Totals** | `unsafe_count` | 15705 | 15322 | -383 |
+| **Totals** | `unwrap_expect` | 14378 | 14340 | -38 |
+| **Totals** | `panic` | 1132 | 1132 | 0 |
+| **Totals** | `unimplemented_todo` | 0 | 0 | 0 |
+
+The change makes `NodeVariant`/`PlanVariant` safe sealed traits and moves
+every node-struct tag pairing into one audited registry
+(`src/variants.rs`), removing 362 `unsafe impl`/`unsafe trait` tokens and
+fixing a latent duplicate `T_CollateClause` implementation
+(`rawnodes::CollateClause` now re-exports the canonical
+`primnodes::CollateClause`). `Bitmapset`/`List` pointer arithmetic now goes
+through checked slices and a `MaybeUninit` cell view (`-17`/`-4` unsafe),
+and `equal()`'s 34 arm `unwrap`s collapse into one documented
+`missing_comparator` error path (`-38` unwrap/expect overall including the
+two `List` layout expects and one `cte_target_list` invariant). Tests add
+registry tag/uniqueness and plan-tag agreement, the CollateClause alias
+round-trip, and list/bitmap multiword edge cases.
+
+Validation (offline, locked, crate-local): `cargo test --locked --offline
+-p types_nodes` passed 84/84; `cargo check --locked --offline -p types_nodes
+--all-targets` passed; `cargo clippy --locked --offline -p types_nodes --lib
+--no-deps -- -D warnings` clean; `cargo fmt -p types_nodes -- --check`,
+`cargo metadata --locked --no-deps`, `git diff --check`, and
+`security_ratchet.py --check/--update/--check/--self-test` (26 checks)
+passed. Dependent compile checks passed for `nodes_core`, `readfuncs`,
+`outfuncs`, `copyfuncs`, `execexpr`, `gram_core` (`--all-targets`) and
+`gravity_lowerv4` (`--lib`). Baseline diff touches only
+`crates/_support/types/nodes` (`unsafe_count` 425 -> 42, `unwrap_expect`
+39 -> 1, `files` 15 -> 16 for `src/variants.rs`) and totals
+(`15705 -> 15322`, `14378 -> 14340`); concurrent W106/W107 baseline updates
+may need totals rebased at merge.
