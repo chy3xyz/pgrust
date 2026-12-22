@@ -274,13 +274,13 @@ CI.
 
 | ID | Workstream | Priority | Depends on | Primary outputs |
 |---|---|---|---|---|
-| W41 | SQL regression failure triage + low-risk fixes/policy | P0 | — | `docs/production/sql-regression-triage.md`, targeted fixes/tests, accepted-divergence policy |
-| W42 | Linux clean-container build + live smoke + release tarball | P0 | — | `docs/production/linux-build-live-results.md`, Linux binaries/report, build fixes/workflow updates |
-| W43 | Supervisor/systemd live crash-restart drill + pgrust PITR experimental | P0 | W42 binary (or local rebuild) | `docs/production/supervisor-live-results.md`, `docs/production/pitr-pgrust-live-results.md`, fixes |
-| W44 | Fault-injection lab expansion (ENOSPC/EIO/fsync/power-loss) | P1 | W21/W28 | `docs/production/fault-injection-lab.md`, harness extension / explicit hardware-lab plan |
-| W45 | Linux connection soak (5k, 24–72h) + step-gap/ledger diagnostics | P1 | W42 binary | `docs/production/soak-linux-results.md`, diagnostics, fixes |
-| W46 | Reproducible benchmark baseline vs PG18 + CI gate | P1 | W42 binary | `docs/production/benchmark-baseline-results.md`, runner integration |
-| W47 | Supply chain/security baseline execution (cargo-deny/audit, SBOM/signing plan) | P1 | W4 | online audit report, `docs/release/supply-chain-baseline.md`, fixes |
+| W41 | SQL regression failure triage + low-risk fixes/policy | P0 | — | docs/production/sql-regression-triage.md, targeted fixes/tests, accepted-divergence policy |
+| W42 | Linux clean-container build + live smoke + release tarball | P0 | — | docs/production/linux-build-live-results.md, Linux binaries/report, build fixes/workflow updates |
+| W43 | Supervisor/systemd live crash-restart drill + pgrust PITR experimental | P0 | W42 binary (or local rebuild) | docs/production/supervisor-live-results.md, docs/production/pitr-pgrust-live-results.md, fixes |
+| W44 | Fault-injection lab expansion (ENOSPC/EIO/fsync/power-loss) | P1 | W21/W28 | docs/production/fault-injection-lab.md, harness extension / explicit hardware-lab plan |
+| W45 | Linux connection soak (5k, 24–72h) + step-gap/ledger diagnostics | P1 | W42 binary | docs/production/soak-linux-results.md, diagnostics, fixes |
+| W46 | Reproducible benchmark baseline vs PG18 + CI gate | P1 | W42 binary | docs/production/benchmark-baseline-results.md, runner integration |
+| W47 | Supply chain/security baseline execution (cargo-deny/audit, SBOM/signing plan) | P1 | W4 | online audit report, docs/release/supply-chain-baseline.md, fixes |
 | W48 | Build feature/extension parity (full features, injection_points, euc_kr, staging) | P1 | W42 | Linux full build report, staged share inventory, exclusion/feature policy |
 
 ### Phase 2 working rules
