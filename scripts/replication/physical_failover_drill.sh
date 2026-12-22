@@ -129,6 +129,12 @@ PRIMARY_TARGET_LSN=""
 REPLICA_REPLAY_LSN=""
 LAG_BYTES=""
 READ_ONLY_ENFORCED="false"
+PRIMARY_DATA_CHECKSUMS=""
+REPLICA_DATA_CHECKSUMS=""
+PRIMARY_TIMELINE_HEX=""
+PROMOTED_TIMELINE_HEX=""
+PROMOTED_WALFILE=""
+TIMELINE_BUMPED="false"
 PROMOTION_PERFORMED="false"
 PROMOTION_GATED="false"
 PROMOTION_EXPERIMENTAL="false"
@@ -942,14 +948,16 @@ write_report_to() {
         printf '  "replica": {"flavor": %s, "host": "127.0.0.1", "port": %s, "server_version_num": %s, "server_version": %s, "version": %s},\n' \
             "$(json_escape "$REPLICA_FLAVOR")" "$REPLICA_PORT_USE" "$(json_escape "$REPLICA_VERSION_NUM")" \
             "$(json_escape "$REPLICA_VERSION")" "$(json_escape "$REPLICA_VERSION_LINE")"
-        printf '  "promotion": {"performed": %s, "gated": %s, "experimental_pgrust_promote": %s, "production_supported": %s, "primary_lsn": %s, "replica_replay_lsn": %s, "lag_bytes": %s, "read_only_enforced": %s},\n' \
+        printf '  "promotion": {"performed": %s, "gated": %s, "experimental_pgrust_promote": %s, "production_supported": %s, "primary_lsn": %s, "replica_replay_lsn": %s, "lag_bytes": %s, "read_only_enforced": %s, "timeline_bumped": %s, "primary_timeline": %s, "promoted_timeline": %s},\n' \
             "$PROMOTION_PERFORMED" "$PROMOTION_GATED" "$(json_bool "$EXPERIMENTAL_PGRUST_PROMOTE")" \
             "$PROMOTION_PRODUCTION_SUPPORTED" "$(json_escape "$PRIMARY_TARGET_LSN")" \
-            "$(json_escape "$REPLICA_REPLAY_LSN")" "$(json_escape "$LAG_BYTES")" "$READ_ONLY_ENFORCED"
+            "$(json_escape "$REPLICA_REPLAY_LSN")" "$(json_escape "$LAG_BYTES")" "$READ_ONLY_ENFORCED" \
+            "$TIMELINE_BUMPED" "$(json_escape "$PRIMARY_TIMELINE_HEX")" "$(json_escape "$PROMOTED_TIMELINE_HEX")"
         printf '  "steps": [%s],\n' "$steps_json"
-        printf '  "checks": {"primary_seed_checksum": %s, "primary_post_dml_checksum": %s, "replica_post_dml_checksum": %s, "post_promote_checksum": %s},\n' \
+        printf '  "checks": {"primary_seed_checksum": %s, "primary_post_dml_checksum": %s, "replica_post_dml_checksum": %s, "post_promote_checksum": %s, "primary_data_checksums": %s, "replica_data_checksums": %s},\n' \
             "$(json_escape "$PRIMARY_SEED_CHECKSUM")" "$(json_escape "$PRIMARY_POST_DML_CHECKSUM")" \
-            "$(json_escape "$REPLICA_POST_DML_CHECKSUM")" "$(json_escape "$POST_PROMOTE_CHECKSUM")"
+            "$(json_escape "$REPLICA_POST_DML_CHECKSUM")" "$(json_escape "$POST_PROMOTE_CHECKSUM")" \
+            "$(json_escape "$PRIMARY_DATA_CHECKSUMS")" "$(json_escape "$REPLICA_DATA_CHECKSUMS")"
         printf '  "cleanup": {"run_dir_kept": %s, "run_dir_removed": %s, "existing_objects_cleaned": %s, "detail": %s}\n' \
             "$(json_bool "$RUN_DIR_KEPT")" "$(json_bool "$RUN_DIR_REMOVED")" \
             "$(json_bool "$EXISTING_OBJECTS_CLEANED")" "$(json_escape "$CLEANUP_DETAIL")"
@@ -1354,6 +1362,17 @@ fi
 record_step "start_replica" "PASS" "replica flavor=$REPLICA_FLAVOR in recovery (pg_is_in_recovery=true); $REPLICA_VERSION_LINE" "$(( $(date +%s) - t0 ))"
 info "replica: $REPLICA_VERSION_LINE (in recovery)"
 
+# Data checksums must be enabled on both sides and preserved by basebackup.
+t0=$(date +%s)
+PRIMARY_DATA_CHECKSUMS=$(primary_psql -At -c "SHOW data_checksums" 2>/dev/null | tr -d '\n' || true)
+REPLICA_DATA_CHECKSUMS=$(replica_psql -At -c "SHOW data_checksums" 2>/dev/null | tr -d '\n' || true)
+if [ "$PRIMARY_DATA_CHECKSUMS" = "on" ] && [ "$REPLICA_DATA_CHECKSUMS" = "on" ]; then
+    record_step "data_checksums" "PASS" "primary data_checksums=on replica data_checksums=on (data checksums preserved by pg_basebackup)" "$(( $(date +%s) - t0 ))"
+else
+    record_step "data_checksums" "FAIL" "primary data_checksums='${PRIMARY_DATA_CHECKSUMS:-?}' replica data_checksums='${REPLICA_DATA_CHECKSUMS:-?}' (both must be on)" "$(( $(date +%s) - t0 ))"
+    die "data checksums are not enabled on both primary and replica"
+fi
+
 # --- Post-basebackup workload and catch-up ----------------------------------
 
 t0=$(date +%s)
@@ -1392,6 +1411,15 @@ done
 record_step "streaming_catchup" "PASS" "primary LSN=$PRIMARY_TARGET_LSN replayed on replica (replica replay_lsn=$REPLICA_REPLAY_LSN); checksum=$REPLICA_POST_DML_CHECKSUM after INSERT/UPDATE/DELETE" "$(( $(date +%s) - t0 ))"
 info "streaming catch-up verified: primary LSN=$PRIMARY_TARGET_LSN replica replay=$REPLICA_REPLAY_LSN checksum=$REPLICA_POST_DML_CHECKSUM"
 
+# Record the primary timeline before promotion; the promotion check below
+# requires the promoted node to start a new timeline (TLI + 1).
+PRIMARY_TIMELINE_HEX=$(primary_psql -At -c "SELECT substr(pg_walfile_name(pg_current_wal_lsn()), 1, 8)" 2>&1) || die "cannot read primary timeline: $PRIMARY_TIMELINE_HEX"
+PRIMARY_TIMELINE_HEX=$(printf '%s' "$PRIMARY_TIMELINE_HEX" | tr 'a-f' 'A-F')
+case "$PRIMARY_TIMELINE_HEX" in
+    [0-9A-F][0-9A-F][0-9A-F][0-9A-F][0-9A-F][0-9A-F][0-9A-F][0-9A-F]) ;;
+    *) die "unexpected primary timeline value '$PRIMARY_TIMELINE_HEX'" ;;
+esac
+
 # Observe lag (informational; query can be unavailable on a given build).
 t0=$(date +%s)
 LAG_RAW=$(primary_psql -At -c "SELECT COALESCE(pg_wal_lsn_diff(pg_current_wal_lsn(), replay_lsn), -1)::text FROM pg_stat_replication WHERE application_name = 'pgrust_drill_replica' LIMIT 1" 2>/dev/null || true)
@@ -1404,10 +1432,11 @@ SLOT_RAW=""
 if [ -n "$SLOT" ]; then
     SLOT_RAW=$(primary_psql -At -F '|' -c "SELECT active, restart_lsn, confirmed_flush_lsn FROM pg_replication_slots WHERE slot_name = '$SLOT'" 2>/dev/null || true)
 fi
+WALRCV_RAW=$(replica_psql -At -F '|' -c "SELECT status, sender_host, sender_port, slot_name, receive_start_lsn, written_lsn, flushed_lsn, latest_end_lsn FROM pg_stat_wal_receiver LIMIT 1" 2>/dev/null || true)
 if [ -n "$LAG_BYTES" ]; then
-    record_step "lag_observation" "OBSERVED" "primary current_lsn=$PRIMARY_TARGET_LSN replica replay_lsn=$REPLICA_REPLAY_LSN pg_stat_replication replay lag=${LAG_BYTES}B slot=${SLOT_RAW:-<none>}" "$(( $(date +%s) - t0 ))"
+    record_step "lag_observation" "OBSERVED" "primary current_lsn=$PRIMARY_TARGET_LSN replica replay_lsn=$REPLICA_REPLAY_LSN pg_stat_replication replay lag=${LAG_BYTES}B slot=${SLOT_RAW:-<none>} replica wal_receiver=${WALRCV_RAW:-<unavailable>}" "$(( $(date +%s) - t0 ))"
 else
-    record_step "lag_observation" "OBSERVED" "catch-up verified by LSN+checksum; primary pg_stat_replication lag query unavailable/empty (replica replay_lsn=$REPLICA_REPLAY_LSN slot=${SLOT_RAW:-<none>})" "$(( $(date +%s) - t0 ))"
+    record_step "lag_observation" "OBSERVED" "catch-up verified by LSN+checksum; primary pg_stat_replication lag query unavailable/empty (replica replay_lsn=$REPLICA_REPLAY_LSN slot=${SLOT_RAW:-<none>} replica wal_receiver=${WALRCV_RAW:-<unavailable>})" "$(( $(date +%s) - t0 ))"
 fi
 
 # Read-only check: replica must reject writes while in recovery.
@@ -1513,6 +1542,22 @@ if [ "$PROBE_ROW" != "1" ]; then
     die "post-promote probe row missing"
 fi
 record_step "post_promote_write_probe" "PASS" "promoted replica accepted probe INSERT id=900 and read it back" "$(( $(date +%s) - t0 ))"
+
+t0=$(date +%s)
+PROMOTED_WALFILE=$(replica_psql -At -c "SELECT pg_walfile_name(pg_current_wal_lsn())" 2>&1) || die "cannot read promoted WAL file name: $PROMOTED_WALFILE"
+PROMOTED_TIMELINE_HEX=$(printf '%s' "$PROMOTED_WALFILE" | cut -c1-8 | tr 'a-f' 'A-F')
+TIMELINE_EXPECTED_HEX=$(printf '%08X' $((16#$PRIMARY_TIMELINE_HEX + 1)) 2>/dev/null || true)
+if [ -z "$PROMOTED_TIMELINE_HEX" ] || [ "$PROMOTED_TIMELINE_HEX" = "$PRIMARY_TIMELINE_HEX" ]; then
+    record_step "promotion_timeline_bump" "FAIL" "primary timeline=$PRIMARY_TIMELINE_HEX promoted timeline='${PROMOTED_TIMELINE_HEX:-?}' (WAL file=${PROMOTED_WALFILE:-?}; timeline did not advance)" "$(( $(date +%s) - t0 ))"
+    die "promoted replica did not switch to a new timeline"
+fi
+if [ -n "$TIMELINE_EXPECTED_HEX" ] && [ "$PROMOTED_TIMELINE_HEX" != "$TIMELINE_EXPECTED_HEX" ]; then
+    record_step "promotion_timeline_bump" "FAIL" "primary timeline=$PRIMARY_TIMELINE_HEX promoted timeline=$PROMOTED_TIMELINE_HEX expected=$TIMELINE_EXPECTED_HEX (WAL file=${PROMOTED_WALFILE:-?})" "$(( $(date +%s) - t0 ))"
+    die "promoted replica timeline mismatch: expected $TIMELINE_EXPECTED_HEX, got $PROMOTED_TIMELINE_HEX"
+fi
+TIMELINE_BUMPED="true"
+record_step "promotion_timeline_bump" "PASS" "primary timeline=$PRIMARY_TIMELINE_HEX -> promoted timeline=$PROMOTED_TIMELINE_HEX (post-promote WAL file=$PROMOTED_WALFILE)" "$(( $(date +%s) - t0 ))"
+info "promotion timeline bump verified: $PRIMARY_TIMELINE_HEX -> $PROMOTED_TIMELINE_HEX (WAL file=$PROMOTED_WALFILE)"
 
 FINAL_STATUS="PASS"
 FINAL_EXIT=0

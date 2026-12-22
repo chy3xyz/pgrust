@@ -1,15 +1,19 @@
 # Live pgrust replication drill results
 
-Status: W25 deliverable (2026-12-22). First recorded live pgrust-target runs of
-the replication harness in `scripts/replication/`. Results are from one
-disposable-cluster run on one macOS arm64 host against one dev-profile pgrust
-build. They are **not** a production certification and do not close the gated
-promotion/failover or advanced logical-replication gaps.
+Status: W25 deliverable (2026-12-22), extended by W125 (2026-12-23). First
+recorded live pgrust-target runs of the replication harness in
+`scripts/replication/` were on macOS; W125 adds fresh Linux aarch64 evidence
+for the experimental pgrust promotion path (disposable native PG18.7 primary
++ pgrust standby, `pg_promote`, timeline bump, post-promote writes/reads,
+data checksums), sustained/reconnect/crash stress, and manual TLS/SCRAM
+experiments. Results remain from disposable single-host runs on local
+development artifacts. They are **not** a production certification and do not
+close the gated promotion/failover or advanced logical-replication gaps.
 
 **Production posture is unchanged:** native PostgreSQL 18 remains the source of
 truth and the failover path. pgrust is the read-only analytical replica /
-subscriber; pgrust promotion/failover is still gated and not production
-supported.
+subscriber; pgrust promotion/failover remains gated/experimental and not
+production supported.
 
 ## Builds and host used
 
@@ -206,6 +210,74 @@ again; `promotion.performed=false`, `promotion.gated=true`,
 `pg_promote()` call was made. The `--experimental-pgrust-promote` path was
 deliberately not run.
 
+## W125 follow-up (2026-12-23): Linux promotion, sustained/reconnect, TLS/SCRAM
+
+Fresh Linux aarch64 artifact built from base HEAD
+`5ddf424028a781c7544e235689fdcece192e0ea4` (branch
+`swarm/w125-replication-failover`, no Rust changes) in Docker
+`rust:1.96-bookworm` with Rust/Cargo 1.96.0:
+`cargo build --locked --profile fast-profile -p main_main -p initdb -p psql -j 12`
+(`BUILD_RC=0`, 145 s). Artifact `postgres` SHA-256
+`215aa6876cd55054cb4cc1b3a10ec263992f0996b1a900807dfe70202fc06f09`
+(pgrust `0.4-beta`, PostgreSQL 18.6 compatible); official tools
+`PostgreSQL 18.7 (Debian 18.7-1.pgdg13+5)` from `postgres:18` image
+`5bf055c7e002`. Evidence/logs/scripts outside the repo under
+`/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w125-repl/`.
+
+### Script fix/enhancement
+
+`scripts/replication/physical_failover_drill.sh` now also verifies
+`data_checksums=on` on primary and replica, records replica
+`pg_stat_wal_receiver` fields on the success path, verifies the post-promotion
+timeline bump (`pg_walfile_name()` TLI `N` -> `N+1`), and emits
+`promotion.timeline_bumped`/`primary_timeline`/`promoted_timeline` plus
+`checks.primary_data_checksums`/`replica_data_checksums`. Native PG18
+reference behavior, gating (exit 3 by default for pgrust), cleanup and `--check`
+are preserved (`bash -n`, ShellCheck 0.12.0, both `--check` modes PASS). No
+Rust source bug was found; no Rust files changed.
+
+### Live results
+
+| Run | Result | Key evidence |
+|---|---|---|
+| pgrust `--experimental-pgrust-promote` | PASS exit 0 (3 s) | `pg_basebackup`/`pg_verifybackup` PASS; `data_checksums=on/on`; catch-up LSN `0/30002A8` checksum `3:d8d21dd395e4bc0352270d7ab1ec5f28`; read-only rejection PASS; `pg_promote(true, 90)`=`t`, `pg_is_in_recovery()=false`; data checksum + probe INSERT/read PASS; timeline `00000001` -> `00000002`, WAL file `000000020000000000000003`; `00000002.history` written |
+| native PG18.7 `--replica-flavor native` | PASS exit 0 | Same streaming/promotion/timeline-bump checks (TLI 1 -> 2), `production_supported=true` |
+| pgrust gated default | PASS_WITH_GATED_PROMOTE exit 3 | Streaming/read-only PASS; no `pg_promote()` called; `timeline_bumped=false` |
+| pgrust `--no-promote` | PASS exit 0 | Streaming/read-only PASS |
+| Sustained/reconnect stress (6 phases) | PASS | ~17 MB payload/write loop across WAL segments + checkpoints, replica clean restart catch-up, primary clean stop/restart while streaming (walreceiver reconnects ~5 s), replica `SIGKILL` + standby crash-recovery catch-up, fenced promotion + timeline 2 + probe write/read, official `pg_checksums --check` `Bad checksums: 0` (955 files/6639 blocks), promoted standalone restart keeps timeline 2/checksum |
+| TLS verify-full + SCRAM manual drill | PASS | Primary `hostnossl` rejected; client/streaming TLS `TLSv1.3`, passfile mode 0600; `pg_basebackup` + pgrust streaming/catch-up/read-only/promotion/timeline 1 -> 2/write/read PASS; primary walsender `pg_stat_ssl` `t|TLSv1.3` |
+| Existing-primary mode + TLS/SCRAM passfile through drill | PASS exit 0 | `--primary-mode existing --primary-passfile ... --allow-primary-writes --slot ...` with `PGSSLMODE=verify-full`; pgrust replica also served TLS verify-full; schema/slot cleanup verified `0|0`; password absent from report/output |
+
+pgrust replica log (baseline and enhanced run) shows the promotion sequence:
+`received promote request`, walreceiver terminated by administrator command,
+`selected new timeline ID: 2`, `archive recovery complete`,
+`checkpoint starting: force`, `database system is ready to accept connections`,
+clean shutdown checkpoint. The reconnect stress log shows replication
+termination on primary stop followed by `started streaming WAL from primary`
+after retry; the standby `SIGKILL` restart recovered standby state and caught
+up. Test scripts used self-signed certs/SCRAM in disposable containers only;
+credentials were never written to reports/logs/argv.
+
+### Remaining gaps after W125
+
+- **Promotion/failover stays gated/experimental**; pgrust is still not a
+  production failover target. No HA fencing/split-brain prevention, quorum,
+  leader election, automatic failover, or old-primary fencing was tested; only
+  one timeline bump per run and no timeline divergence/rejoin or multi-standby
+  cascade.
+- **Synchronous replication / RPO/RTO:** `SyncRepWaitForLSN` remains unported;
+  async streaming means RPO > 0. No measured RPO/RTO, power-loss fsync drill,
+  or long-duration/high-load test; stress was bounded (single schema/table,
+  one host, short runtime), not 24–72h soak or multi-database/tablespace/columnar.
+- **TLS/SCRAM:** proven in manual scripts and an existing-mode experiment, not
+  in the default drill workflow (default remains localhost trust and
+  `primary_conninfo` without explicit SSL parameters; no cert rotation,
+  mTLS, hostname-verification negatives, or credential-store integration).
+- **Environment/CI:** one Linux aarch64 `fast-profile` default-features
+  artifact only; no x86_64, release/dist/full-feature, macOS/Windows, or CI
+  wiring for experimental promotion/stress/TLS. Logical advanced features and
+  pgrust-as-publisher remain unverified from W25.
+
 ## Validation of harness scripts
 
 No replication scripts were edited by W25, but all three were validated:
@@ -248,12 +320,16 @@ directories were removed.
 
 - **Promotion/failover:** `pg_promote()` on pgrust, timeline bump/divergence
   handling, post-promotion writes, and any failover/RPO/RTO behavior. Not run
-  (`--experimental-pgrust-promote` skipped; no native PG18 reference promotion
-  run either in this W25 pass). Production failover remains native PG18 ->
-  native PG18.
+  in the W25 pass (`--experimental-pgrust-promote` skipped; no native PG18
+  reference promotion run either in this W25 pass). W125 later ran these on a
+  Linux disposable artifact (see W125 section above); production failover
+  remains native PG18 -> native PG18, and HA fencing/split-brain/RPO/RTO are
+  still unproven.
 - **Long-running/restart behavior:** streaming reconnect/resume after
   primary/replica/network interruption, WAL retention and slot behavior under
-  load, and multi-timeline/restart handling were not exercised.
+  load, and multi-timeline/restart handling were not exercised in W25 (W125
+  exercised bounded reconnect/crash stress on Linux; long-running/soak and
+  multi-timeline remain open).
 - **Monitoring view fields on pgrust:** the success paths did not query
   pgrust-side `pg_stat_wal_receiver`, `pg_stat_subscription`,
   `pg_stat_subscription_stats`, or `pg_stat_replication_slots`; only primary
@@ -269,8 +345,11 @@ directories were removed.
 - **Sequence behavior in snapshot fallback:** the drill never called
   `nextval()` in snapshot mode, so whether `pg_dump --data-only` emits and
   pgrust restores `setval` for a called sequence remains NEEDS-VERIFICATION.
-- **TLS/SCRAM/passfile auth:** drills used trust auth on `127.0.0.1` only.
-  TLS and password/passfile replication paths were not exercised.
+- **TLS/SCRAM/passfile auth:** W25 drills used trust auth on `127.0.0.1` only;
+  W125 characterized TLS verify-full + SCRAM passfile streaming/promotion and
+  existing-primary mode manually (see W125 section), but the default drill
+  path still uses trust auth and TLS/cert rotation/credential management are
+  not integrated.
 - **Existing-instance guarded mode:** only disposable clusters and localhost
   were exercised; existing guarded (`pgrust_drill_*`) paths, remote hosts,
   Linux, release/full-feature builds, and long-duration/soak runs are
@@ -280,9 +359,20 @@ directories were removed.
 
 ## Bugs and observations
 
-- No pgrust replication runtime bug or crash was observed in these drills.
-- No harness bug blocked execution; the existing flags and cleanup traps
+- W25 and W125 observed no pgrust replication runtime bug, panic, or crash in
+  the drills (including pgrust promotion, timeline bump, restart/reconnect,
+  standby crash recovery, and TLS/SCRAM manual runs).
+- No W25 harness bug blocked execution; the existing flags and cleanup traps
   worked as documented.
+- W125 enhanced `physical_failover_drill.sh` to check `data_checksums=on`,
+  record replica `pg_stat_wal_receiver`, and verify the post-promotion
+  timeline bump in the report/steps; this closes the W25 report gaps without
+  changing native behavior or the pgrust promotion gate. W125 also found that
+  `--primary-mode existing` against a TLS/SCRAM primary requires the drill's
+  replica psql connection to speak TLS/trust (or the replica to start with
+  `ssl=on`), and verified that copying primary `postgresql.conf` SSL settings
+  through basebackup makes pgrust serve TLS as well. Harness experiment only;
+  the default drill remains localhost trust auth.
 - Minor harness observation: `logical_drill.sh` computes a detailed
   `SEQ_NOTE` for the sequence caveat but `write_report_to` emits a generic
   `caveats.sequence.note`; the detailed observation is present in the
@@ -299,18 +389,20 @@ directories were removed.
 
 ## Recommended next steps
 
-1. Run the gated `--experimental-pgrust-promote` drill on disposable clusters
-   as characterization only, and record the result separately from production
-   evidence; keep production failover on native PG18.
-2. Add a follow-up harness check (after approval) to query pgrust replica views
-   (`pg_stat_wal_receiver`, `pg_stat_subscription`,
-   `pg_stat_subscription_stats`) on success and record them in the JSON report.
-3. Exercise larger/multi-table sync, restart/reconnect recovery, TLS/passfile
-   auth, and release-profile builds on a Linux host; then wire the replication
-   drills into the nightly/live harness workflow.
-4. Fix the two minor drill report gaps above (sequence note, snapshot-mode
-   `nextval()` coverage) in the W6 harness scope, with `bash -n`/ShellCheck
-   regression checks.
+1. Keep pgrust promotion gated while HA safety is reviewed: add fencing /
+   split-brain tests with the old primary still reachable, multi-timeline
+   divergence/rejoin and cascading standby tests, and measure RPO/RTO under
+   load/failure; production failover stays native PG18 until then.
+2. Run sustained/high-load (multi-GB WAL, 24h+), multi-database/tablespace/
+   columnar, release/x86_64 artifacts, and wire the promotion/stress/TLS
+   experiments into an explicit non-production nightly/opt-in lane with
+   archived JSON reports.
+3. Decide whether to add explicit TLS/cert options to
+   `physical_failover_drill.sh` (instead of relying on manual script/env) and
+   test cert rotation/hostname-verification negatives and credential stores.
+4. Keep the W25/W125 remaining gaps in runbooks honest; do not claim
+   production failover, synchronous RPO=0, or CI coverage without recorded
+   runs.
 
 ## Related documents
 
