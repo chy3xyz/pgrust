@@ -22,7 +22,7 @@ use std::process::{Child, ChildStdout, Command, Stdio};
 
 use lexer::{ScanItem, ScanSnapshot, ScanState};
 use print::PrintOptions;
-use proto::{Conn, ExecStatus, QueryResult};
+use proto::{Conn, ExecStatus, PipelineStatus, QueryResult};
 
 /// The psql version whose behavior this port tracks.
 pub const PSQL_VERSION: &str = "18.6";
@@ -127,6 +127,22 @@ pub fn open_query_output(fname: Option<&str>) -> Result<QueryOutput, String> {
         .map_err(|e| format!("{fname}: {}", input::io_errmsg(&e)))
 }
 
+/// pset.send_mode (settings.h PSQL_SEND_MODE).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum SendMode {
+    Query,
+    ExtendedClose,
+    ExtendedParse,
+    ExtendedQueryParams,
+    ExtendedQueryPrepared,
+    PipelineSync,
+    StartPipeline,
+    EndPipeline,
+    Flush,
+    FlushRequest,
+    GetResults,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum IfState {
     True,
@@ -196,6 +212,14 @@ pub struct PsqlState {
     pub gexec_flag: bool,
     pub gdesc_flag: bool,
     pub gfname: Option<String>,
+    /// Extended-query / pipeline state mirroring pset fields in psql.
+    pub send_mode: SendMode,
+    pub stmt_name: Option<String>,
+    pub bind_params: Vec<String>,
+    pub requested_results: i32,
+    pub piped_commands: i32,
+    pub piped_syncs: i32,
+    pub available_results: i32,
     /// \if / \elif / \else nesting stack.
     pub cond_stack: Vec<CondFrame>,
     pub timing: bool,
@@ -220,6 +244,21 @@ impl PsqlState {
             self.vars.get(name).map(|s| s.as_str()),
             Some("on") | Some("true") | Some("1") | Some("yes")
         )
+    }
+
+    /// clean_extended_state (common.c): drop pending \parse / \bind state
+    /// and reset the next-query send mode to a plain query.
+    pub fn clean_extended_state(&mut self) {
+        self.send_mode = SendMode::Query;
+        self.stmt_name = None;
+        self.bind_params.clear();
+    }
+
+    pub fn pipeline_active(&self) -> bool {
+        self.conn
+            .as_ref()
+            .map(|c| c.pipeline != PipelineStatus::Off)
+            .unwrap_or(false)
     }
 }
 
@@ -690,6 +729,27 @@ fn exec_query_tuples(st: &mut PsqlState, r: &QueryResult, input: &mut input::Inp
 /// DescribeQuery (common.c) for \gdesc: prepare/describe, then run the
 /// VALUES query that maps type OIDs/typmods to formatted type names.
 fn send_query_gdesc(st: &mut PsqlState, query: &str, input: &mut input::InputStack) -> bool {
+    if st.conn.is_none() {
+        eprintln!("You are currently not connected to a database.");
+        return false;
+    }
+    if st
+        .conn
+        .as_ref()
+        .map(|c| c.pipeline != PipelineStatus::Off)
+        .unwrap_or(false)
+    {
+        // PQprepare/PQdescribePrepared are synchronous libpq entry points:
+        // rejected in pipeline mode. PQerrorMessage accumulates until the
+        // queued commands drain.
+        let msg = st.conn.as_mut().unwrap().sync_exec_error();
+        eprint!("{msg}");
+        let _ = std::io::stderr().flush();
+        if !st.watch_mode {
+            set_result_variables_error(st, None);
+        }
+        return false;
+    }
     let Some(conn) = st.conn.as_mut() else {
         eprintln!("You are currently not connected to a database.");
         return false;
@@ -763,25 +823,50 @@ pub fn send_query(
     input: &mut input::InputStack,
     num_copy_from_stdin: i32,
 ) -> bool {
+    let ok = send_query_dispatch(st, query, input, num_copy_from_stdin);
+    // sendquery_cleanup: clean up after extended-protocol queries.
+    st.clean_extended_state();
+    st.last_error = !ok;
+    ok
+}
+
+fn send_query_dispatch(
+    st: &mut PsqlState,
+    query: &str,
+    input: &mut input::InputStack,
+    num_copy_from_stdin: i32,
+) -> bool {
     // One-shot \g-family triggers are consumed by this query (sendquery_cleanup).
     let gset_prefix = st.gset_prefix.take();
     let gexec_flag = std::mem::take(&mut st.gexec_flag);
     let gdesc_flag = std::mem::take(&mut st.gdesc_flag);
     let gfname = st.gfname.take();
     if gdesc_flag {
-        let ok = send_query_gdesc(st, query, input);
-        st.last_error = !ok;
-        return ok;
+        return send_query_gdesc(st, query, input);
     }
-    send_query_inner(
-        st,
-        query,
-        input,
-        num_copy_from_stdin,
-        gset_prefix,
-        gexec_flag,
-        gfname,
-    )
+    let mode = st.send_mode;
+    let pipeline_mode = matches!(
+        mode,
+        SendMode::StartPipeline
+            | SendMode::EndPipeline
+            | SendMode::PipelineSync
+            | SendMode::Flush
+            | SendMode::FlushRequest
+            | SendMode::GetResults
+    );
+    if st.pipeline_active() || pipeline_mode {
+        send_query_pipeline(st, query, input, gset_prefix, gexec_flag, gfname)
+    } else {
+        send_query_inner(
+            st,
+            query,
+            input,
+            num_copy_from_stdin,
+            gset_prefix,
+            gexec_flag,
+            gfname,
+        )
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -815,8 +900,23 @@ fn send_query_inner(
         eprintln!("You are currently not connected to a database.");
         return false;
     }
+    let send_mode = st.send_mode;
+    let stmt_name = st.stmt_name.clone().unwrap_or_default();
+    let bind_params = st.bind_params.clone();
     let send_res = match st.conn.as_mut() {
-        Some(conn) => conn.send_query(query),
+        Some(conn) => match send_mode {
+            SendMode::ExtendedParse => conn.send_prepare(&stmt_name, query),
+            SendMode::ExtendedClose => conn.send_close_prepared(&stmt_name),
+            SendMode::ExtendedQueryParams => {
+                let ps: Vec<Option<&str>> = bind_params.iter().map(|s| Some(s.as_str())).collect();
+                conn.send_query_params(query, &ps)
+            }
+            SendMode::ExtendedQueryPrepared => {
+                let ps: Vec<Option<&str>> = bind_params.iter().map(|s| Some(s.as_str())).collect();
+                conn.send_query_prepared(&stmt_name, &ps)
+            }
+            _ => conn.send_query(query),
+        },
         None => Ok(()),
     };
     if let Err(e) = send_res {
@@ -860,7 +960,11 @@ fn send_query_inner(
             }
             Ok(None) => break,
             Ok(Some(r)) => match r.status {
-                ExecStatus::TuplesOk | ExecStatus::CommandOk | ExecStatus::Empty => {
+                ExecStatus::TuplesOk
+                | ExecStatus::CommandOk
+                | ExecStatus::Empty
+                | ExecStatus::PipelineSync
+                | ExecStatus::PipelineAborted => {
                     let idx = results.len();
                     let suppressed = suppress_next_tag;
                     suppress_next_tag = false;
@@ -1059,10 +1163,13 @@ fn send_query_inner(
                 }
             }
             ExecStatus::CommandOk => {
-                if !suppressed && !r.cmd_tag.is_empty() {
+                let show_tag = r.force_status || !r.cmd_tag.is_empty();
+                if !suppressed && show_tag {
                     set_lastoid(st, &r.cmd_tag);
                 }
-                if !st.quiet && !st.popt.tuples_only && !r.cmd_tag.is_empty() && !suppressed {
+                // PrintQueryStatus prints the command tag even under
+                // tuples_only (including the empty Parse/Close result tag).
+                if !st.quiet && show_tag && !suppressed {
                     print_query_status(r, &st.popt, st.quiet, &mut st.query_out);
                 }
             }
@@ -1106,6 +1213,499 @@ fn send_query_inner(
     }
     st.last_error = !ok;
     ok
+}
+
+// ------------------------------------------------- extended/pipeline mode
+
+fn set_pipeline_variables(st: &mut PsqlState) {
+    st.vars.insert(
+        "PIPELINE_SYNC_COUNT".to_string(),
+        st.piped_syncs.to_string(),
+    );
+    st.vars.insert(
+        "PIPELINE_COMMAND_COUNT".to_string(),
+        st.piped_commands.to_string(),
+    );
+    st.vars.insert(
+        "PIPELINE_RESULT_COUNT".to_string(),
+        st.available_results.to_string(),
+    );
+}
+
+fn handle_conn_failure(st: &mut PsqlState, e: &str) {
+    eprintln!("{e}");
+    let _ = std::io::stderr().flush();
+    let dead = st.conn.as_ref().map(|c| c.is_dead()).unwrap_or(true);
+    if dead {
+        st.conn = None;
+        if !st.interactive {
+            st.quit = true;
+            st.exit_code = 2;
+        } else {
+            eprintln!("The connection to the server was lost. Attempting reset: Failed.");
+        }
+    }
+}
+
+fn pipeline_get_or_fail(st: &mut PsqlState) -> Result<Option<QueryResult>, ()> {
+    let res = match st.conn.as_mut() {
+        Some(conn) => conn.pipeline_get_result(),
+        None => Ok(None),
+    };
+    match res {
+        Ok(v) => Ok(v),
+        Err(e) => {
+            handle_conn_failure(st, &e);
+            Err(())
+        }
+    }
+}
+
+/// discardAbortedPipelineResults (common.c): drain an aborted pipeline until
+/// the next sync point (or until the known result budget is used up).
+fn discard_aborted_pipeline_results(st: &mut PsqlState) -> Result<Option<QueryResult>, ()> {
+    loop {
+        let res = pipeline_get_or_fail(st)?;
+        let status = res.as_ref().map(|r| r.status);
+        if status == Some(ExecStatus::PipelineSync) {
+            return Ok(res);
+        }
+        if let Some(r) = res.as_ref() {
+            if r.status == ExecStatus::Error {
+                // Fatal server error: consume the end-of-query NULL and let
+                // the caller's error path handle it.
+                let _ = pipeline_get_or_fail(st)?;
+                return Ok(res);
+            }
+        } else {
+            let up = st.conn.as_ref().map(|c| !c.is_dead()).unwrap_or(false);
+            if !up {
+                return Ok(None);
+            }
+            if st.available_results > 0 {
+                st.available_results -= 1;
+            }
+            if st.requested_results > 0 {
+                st.requested_results -= 1;
+            }
+        }
+        if st.requested_results == 0 {
+            return Ok(res);
+        }
+        if st.available_results == 0 && st.piped_syncs == 0 {
+            return Ok(res);
+        }
+    }
+}
+
+fn print_pipeline_result(st: &mut PsqlState, r: &QueryResult) -> bool {
+    match r.status {
+        ExecStatus::TuplesOk => {
+            if print_tuples(r, &st.popt, &mut st.query_out).is_err() {
+                return false;
+            }
+            if is_dml_returning(&r.cmd_tag) {
+                set_lastoid(st, &r.cmd_tag);
+                if !st.quiet {
+                    print_query_status(r, &st.popt, st.quiet, &mut st.query_out);
+                }
+            }
+            true
+        }
+        ExecStatus::CommandOk => {
+            let show_tag = r.force_status || !r.cmd_tag.is_empty();
+            if show_tag {
+                set_lastoid(st, &r.cmd_tag);
+            }
+            if !st.quiet && show_tag {
+                print_query_status(r, &st.popt, st.quiet, &mut st.query_out);
+            }
+            true
+        }
+        ExecStatus::Empty | ExecStatus::PipelineSync => true,
+        _ => false,
+    }
+}
+
+/// ExecQueryAndProcessResults (common.c) specialized for psql's extended
+/// query / pipeline meta-commands.
+fn send_query_pipeline(
+    st: &mut PsqlState,
+    query: &str,
+    _input: &mut input::InputStack,
+    _gset_prefix: Option<String>,
+    _gexec_flag: bool,
+    _gfname: Option<String>,
+) -> bool {
+    let start = std::time::Instant::now();
+    let ok = send_query_pipeline_body(st, query);
+    if st.timing {
+        print_timing(start.elapsed().as_secs_f64() * 1000.0);
+    }
+    if st.conn.is_some() {
+        print_notifications(st.conn.as_mut().unwrap(), &mut st.query_out);
+    }
+    ok
+}
+
+fn send_query_pipeline_body(st: &mut PsqlState, query: &str) -> bool {
+    let is_watch = st.watch_mode;
+    let mode = st.send_mode;
+    let stmt_name = st.stmt_name.clone().unwrap_or_default();
+    let bind_params = st.bind_params.clone();
+    let mut success = true;
+    let mut end_pipeline = false;
+    let mut send_err: Option<String> = None;
+
+    if st.conn.is_none() {
+        eprintln!("You are currently not connected to a database.");
+        return false;
+    }
+    match mode {
+        SendMode::Query => {
+            let ps: Vec<Option<&str>> = Vec::new();
+            let r = st.conn.as_mut().unwrap().send_query_params(query, &ps);
+            match r {
+                Ok(()) => st.piped_commands += 1,
+                Err(e) => send_err = Some(e),
+            }
+        }
+        SendMode::ExtendedClose => {
+            let r = st.conn.as_mut().unwrap().send_close_prepared(&stmt_name);
+            match r {
+                Ok(()) => {
+                    if st.conn.as_ref().unwrap().pipeline != PipelineStatus::Off {
+                        st.piped_commands += 1;
+                    }
+                }
+                Err(e) => send_err = Some(e),
+            }
+        }
+        SendMode::ExtendedParse => {
+            let r = st.conn.as_mut().unwrap().send_prepare(&stmt_name, query);
+            match r {
+                Ok(()) => {
+                    if st.conn.as_ref().unwrap().pipeline != PipelineStatus::Off {
+                        st.piped_commands += 1;
+                    }
+                }
+                Err(e) => send_err = Some(e),
+            }
+        }
+        SendMode::ExtendedQueryParams => {
+            let ps: Vec<Option<&str>> = bind_params.iter().map(|s| Some(s.as_str())).collect();
+            let r = st.conn.as_mut().unwrap().send_query_params(query, &ps);
+            match r {
+                Ok(()) => {
+                    if st.conn.as_ref().unwrap().pipeline != PipelineStatus::Off {
+                        st.piped_commands += 1;
+                    }
+                }
+                Err(e) => send_err = Some(e),
+            }
+        }
+        SendMode::ExtendedQueryPrepared => {
+            let ps: Vec<Option<&str>> = bind_params.iter().map(|s| Some(s.as_str())).collect();
+            let r = st
+                .conn
+                .as_mut()
+                .unwrap()
+                .send_query_prepared(&stmt_name, &ps);
+            match r {
+                Ok(()) => {
+                    if st.conn.as_ref().unwrap().pipeline != PipelineStatus::Off {
+                        st.piped_commands += 1;
+                    }
+                }
+                Err(e) => send_err = Some(e),
+            }
+        }
+        SendMode::StartPipeline => {
+            if let Err(e) = st.conn.as_mut().unwrap().enter_pipeline() {
+                send_err = Some(e);
+            }
+        }
+        SendMode::EndPipeline => {
+            let r = st.conn.as_mut().unwrap().send_pipeline_sync();
+            match r {
+                Ok(()) => {
+                    if st.conn.as_ref().unwrap().pipeline != PipelineStatus::Off {
+                        end_pipeline = true;
+                        st.piped_syncs += 1;
+                        st.available_results += st.piped_commands;
+                        st.piped_commands = 0;
+                        st.requested_results = st.available_results + st.piped_syncs;
+                    }
+                }
+                Err(e) => send_err = Some(e),
+            }
+        }
+        SendMode::PipelineSync => {
+            let r = st.conn.as_mut().unwrap().send_pipeline_sync();
+            match r {
+                Ok(()) => {
+                    if st.conn.as_ref().unwrap().pipeline != PipelineStatus::Off {
+                        st.piped_syncs += 1;
+                        st.available_results += st.piped_commands;
+                        st.piped_commands = 0;
+                    }
+                }
+                Err(e) => send_err = Some(e),
+            }
+        }
+        SendMode::Flush => {
+            // ExecQueryAndProcessResults does `success = PQflush(...)`, and
+            // PQflush returns 0 on success; psql's bool therefore becomes
+            // false and takes the error path (which prints the accumulated
+            // connection error, if any).
+            if let Err(e) = st.conn.as_mut().unwrap().flush_wire() {
+                send_err = Some(e);
+            } else {
+                success = false;
+            }
+        }
+        SendMode::FlushRequest => {
+            let r = st.conn.as_mut().unwrap().send_flush_request();
+            match r {
+                Ok(()) => {
+                    if st.conn.as_ref().unwrap().pipeline != PipelineStatus::Off {
+                        st.available_results += st.piped_commands;
+                        st.piped_commands = 0;
+                    }
+                }
+                Err(e) => send_err = Some(e),
+            }
+        }
+        SendMode::GetResults => {
+            if st.available_results == 0 && st.piped_syncs == 0 {
+                eprintln!("No pending results to get");
+                let _ = std::io::stderr().flush();
+                success = false;
+                st.requested_results = 0;
+            } else {
+                success = true;
+                let total = st.available_results + st.piped_syncs;
+                if st.requested_results == 0 || st.requested_results > total {
+                    st.requested_results = total;
+                }
+            }
+        }
+    }
+
+    if let Some(e) = send_err {
+        if !e.is_empty() {
+            eprintln!("{e}");
+            let _ = std::io::stderr().flush();
+        }
+        let dead = st.conn.as_ref().map(|c| c.is_dead()).unwrap_or(true);
+        if dead {
+            st.conn = None;
+            if !st.interactive {
+                st.quit = true;
+                st.exit_code = 2;
+            } else {
+                eprintln!("The connection to the server was lost. Attempting reset: Failed.");
+            }
+        }
+        set_pipeline_variables(st);
+        return false;
+    }
+    if !success {
+        let errmsg = st
+            .conn
+            .as_ref()
+            .map(|c| c.error_message().to_string())
+            .unwrap_or_default();
+        if !errmsg.is_empty() {
+            eprint!("{errmsg}");
+            let _ = std::io::stderr().flush();
+        }
+        let dead = st.conn.as_ref().map(|c| c.is_dead()).unwrap_or(true);
+        if dead {
+            st.conn = None;
+        }
+        set_pipeline_variables(st);
+        return false;
+    }
+    if st.requested_results == 0 && !end_pipeline {
+        set_pipeline_variables(st);
+        return true;
+    }
+
+    let mut result = match pipeline_get_or_fail(st) {
+        Ok(v) => v,
+        Err(()) => {
+            set_pipeline_variables(st);
+            return false;
+        }
+    };
+    loop {
+        let Some(res) = result else { break };
+        let status = res.status;
+        let acceptable = matches!(
+            status,
+            ExecStatus::TuplesOk
+                | ExecStatus::CommandOk
+                | ExecStatus::Empty
+                | ExecStatus::CopyIn
+                | ExecStatus::CopyOut
+                | ExecStatus::PipelineSync
+        );
+        if !acceptable {
+            // AcceptResult(result, false) + the Exec loop's error printing.
+            if status == ExecStatus::Error {
+                let msg = match res.diag.as_ref() {
+                    Some(f) => errmsg::build_message(f, Some(query), true),
+                    None => {
+                        if res.conn_err.is_empty() {
+                            String::new()
+                        } else {
+                            format!("{}\n", res.conn_err)
+                        }
+                    }
+                };
+                if !msg.is_empty() {
+                    eprint!("{msg}");
+                    let _ = std::io::stderr().flush();
+                }
+            }
+            if !is_watch {
+                set_result_variables_error(st, res.diag.as_ref());
+            }
+            success = false;
+            if status == ExecStatus::PipelineAborted {
+                eprintln!("Pipeline aborted, command did not run");
+            }
+            let pipe_on = st
+                .conn
+                .as_ref()
+                .map(|c| c.pipeline != PipelineStatus::Off)
+                .unwrap_or(false);
+            let next = if (end_pipeline || st.requested_results > 0) && pipe_on {
+                discard_aborted_pipeline_results(st)
+            } else {
+                pipeline_get_or_fail(st)
+            };
+            match next {
+                Ok(v) => {
+                    result = v;
+                    continue;
+                }
+                Err(()) => {
+                    set_pipeline_variables(st);
+                    return false;
+                }
+            }
+        }
+        match status {
+            ExecStatus::CopyIn | ExecStatus::CopyOut => {
+                eprintln!("COPY in a pipeline is not supported, aborting connection");
+                let _ = std::io::stderr().flush();
+                std::process::exit(2);
+            }
+            ExecStatus::PipelineSync => {
+                if st.piped_syncs > 0 {
+                    st.piped_syncs -= 1;
+                }
+                if st.requested_results > 0 {
+                    st.requested_results -= 1;
+                }
+                success = true;
+                if end_pipeline && st.piped_syncs == 0 {
+                    if let Some(c) = st.conn.as_mut() {
+                        c.exit_pipeline();
+                    }
+                }
+            }
+            _ => {
+                let pipe_on = st
+                    .conn
+                    .as_ref()
+                    .map(|c| c.pipeline != PipelineStatus::Off)
+                    .unwrap_or(false);
+                if pipe_on {
+                    if st.available_results > 0 {
+                        st.available_results -= 1;
+                    }
+                    if st.requested_results > 0 {
+                        st.requested_results -= 1;
+                    }
+                }
+            }
+        }
+        let pipe_on = st
+            .conn
+            .as_ref()
+            .map(|c| c.pipeline != PipelineStatus::Off)
+            .unwrap_or(false);
+        let mut next_result: Option<QueryResult> = None;
+        if pipe_on {
+            if status != ExecStatus::PipelineSync {
+                // Consume the NULL that terminates the current pipeline query.
+                match pipeline_get_or_fail(st) {
+                    Ok(_) => {}
+                    Err(()) => {
+                        set_pipeline_variables(st);
+                        return false;
+                    }
+                }
+            }
+            if st.requested_results > 0 {
+                match pipeline_get_or_fail(st) {
+                    Ok(v) => next_result = v,
+                    Err(()) => {
+                        set_pipeline_variables(st);
+                        return false;
+                    }
+                }
+            }
+        }
+        let last = next_result.is_none();
+        if status != ExecStatus::PipelineSync && !print_pipeline_result(st, &res) {
+            success = false;
+        }
+        if last && !is_watch {
+            if success {
+                set_result_variables_ok(st, &res, false);
+            } else {
+                set_result_variables_error(st, res.diag.as_ref());
+            }
+        }
+        result = next_result;
+    }
+
+    if end_pipeline {
+        while st.piped_syncs > 0 {
+            match pipeline_get_or_fail(st) {
+                Ok(Some(r)) => {
+                    if r.status == ExecStatus::PipelineSync {
+                        st.piped_syncs -= 1;
+                    }
+                }
+                Ok(None) => {
+                    let up = st.conn.as_ref().map(|c| !c.is_dead()).unwrap_or(false);
+                    if !up {
+                        break;
+                    }
+                }
+                Err(()) => {
+                    set_pipeline_variables(st);
+                    return false;
+                }
+            }
+        }
+        st.piped_syncs = 0;
+        st.piped_commands = 0;
+        st.available_results = 0;
+        st.requested_results = 0;
+        if let Some(c) = st.conn.as_mut() {
+            if c.pipeline != PipelineStatus::Off {
+                c.exit_pipeline();
+            }
+        }
+    }
+    set_pipeline_variables(st);
+    success
 }
 
 /// Pump COPY OUT data from the server to `out` (None = drain/discard).
@@ -1503,6 +2103,13 @@ title, tuples_only, unicode_*_linestyle, xheader_width (full|column|page|N)."
         gexec_flag: false,
         gdesc_flag: false,
         gfname: None,
+        send_mode: SendMode::Query,
+        stmt_name: None,
+        bind_params: Vec::new(),
+        requested_results: 0,
+        piped_commands: 0,
+        piped_syncs: 0,
+        available_results: 0,
         cond_stack: Vec::new(),
         timing: false,
         quiet,
@@ -1522,6 +2129,12 @@ title, tuples_only, unicode_*_linestyle, xheader_width (full|column|page|N)."
         .insert("LAST_ERROR_SQLSTATE".to_string(), "00000".to_string());
     st.vars
         .insert("WATCH_INTERVAL".to_string(), "2".to_string());
+    st.vars
+        .insert("PIPELINE_SYNC_COUNT".to_string(), "0".to_string());
+    st.vars
+        .insert("PIPELINE_COMMAND_COUNT".to_string(), "0".to_string());
+    st.vars
+        .insert("PIPELINE_RESULT_COUNT".to_string(), "0".to_string());
     for (k, v) in set_vars {
         st.vars.insert(k, v);
     }
