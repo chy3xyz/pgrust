@@ -353,7 +353,7 @@ jobs:
           rustup toolchain install 1.96.0 --profile minimal --component rustfmt,clippy
           rustup default 1.96.0
           cat /etc/os-release
-          ldd --version | head -n 1
+          ldd --version | sed -n '1p'
           rustc --version
           cargo --version
           case "$(rustc --version)" in
