@@ -781,6 +781,74 @@ def rewrite_safe(text, classes):
                r'types_array::oidvector\s*\)\s*;\s*let\s+v\s*=\s*\(unsafe\s*\{\s*&\s*\*\s*p\s*\}\)\s*;\s*'
                r'nbt_compare::check_valid_oidvector\(v\)\?;\s*.*?Ok\(\(v,\s*values\)\)')
     text = re.sub(oid_pat, lambda m: f'crate::shims::raw::oidvector_parts({m.group(1)}__)', text, flags=re.S)
+
+    # --- W95 safe boundaries for the remaining raw shim idioms -----------------
+    # `arg_array_dims`' external expanded-array branch: the view's tag/pointer
+    # extent is checked before the helper borrows the live expanded header.
+    exp_pat = (r'if\s+let\s+Some\(eah\)\s*=\s*\(unsafe\s*\{\s*'
+               r'arrayfuncs::expanded::expanded_array\(\s*::datum::Datum::from_usize\(\s*(a\d+)__\.ptr\s+as\s+usize\s*\)\s*\)\s*\}\s*\)\s*\{\s*'
+               r'let\s+eah\s*=\s*\(unsafe\s*\{\s*&\s*\*\s*eah\s*\}\);\s*'
+               r'return\s+Ok\(\(\s*eah\.ndims,\s*eah\.dims,\s*eah\.lbound\s*\)\);\s*\}')
+    text = re.sub(
+        exp_pat,
+        lambda m: f'if let Some(eah) = crate::shims::raw::expanded_array_image({m.group(1)}__) {{ return Ok((eah.ndims, eah.dims, eah.lbound)); }}',
+        text, flags=re.S)
+
+    # `hashoidvector` / `hashoidvectorextended`: the validated dim1*sizeof(Oid)
+    # values bytes, via the same checked oidvector parser as `oidvector_parts`.
+    hash_pat = (r'\(\s*\|\|\s*->\s*types_error::PgResult<\s*&\s*\[u8\]\s*>\s*\{\s*'
+                r'let\s+p\s*=\s*\(\(\s*(a\d+)__\.ptr\s+as\s+usize\s*\)\s+as\s+\*const\s+'
+                r'types_array::oidvector\s*\);\s*'
+                r'let\s+v\s*=\s*\(unsafe\s*\{.*?\}\);\s*'
+                r'nbt_compare::check_valid_oidvector\(v\)\?;\s*'
+                r'\{.*?\}\?;\s*'
+                r'Ok\(\(unsafe\s*\{.*?\}\)\)\s*\}\)\(\)')
+    text = re.sub(
+        hash_pat,
+        lambda m: f'(|| -> types_error::PgResult<&[u8]> {{ crate::shims::raw::oidvector_value_bytes({m.group(1)}__) }})()',
+        text, flags=re.S)
+
+    # `int2vectorout`: parse/validate/check-alloc/bound the vector image in one
+    # safe helper before the existing int2vectorout call.
+    int2_pat = (r'let\s+p\s*=\s*\(\(\s*a0__\.ptr\s+as\s+usize\s*\)\s+as\s+\*const\s+u8\s*\);'
+                r'.*?(?=let\s+mut\s+out\s*=\s*match\s+adt_int::int2vectorout)')
+    text = re.sub(
+        int2_pat,
+        'let (hdr, values) = match crate::shims::raw::int2vector_parts(a0__) { Ok(v__) => v__, Err(err__) => return fail(e__, err__.into()) }; ',
+        text, flags=re.S)
+
+    # `int8_avg` / `int2int4_sum`: the transarray copy/detoast/validate/read
+    # chain in one bounded slice helper.
+    trans_pat = r'let\s+\(count,\s*sum\)\s*=\s*match\s*\{.*?if\s*\(count\s*==\s*0\)'
+    text = re.sub(
+        trans_pat,
+        'let (count, sum) = match crate::shims::raw::int8_transdata(mcx__, a0__) { Ok(v__) => v__, Err(err__) => return fail(e__, err__.into()) }; if (count == 0)',
+        text, flags=re.S)
+
+    # Deconstructed array-element datums (text/tsvector/jsonpath element
+    # pointers): the same bounded `packed_image` contract as a view image.
+    pv_pat = (r'\(\s*unsafe\s*\{\s*(?:::)?fmgr::PackedVarlena::from_ptr\(\s*\(?\s*'
+              r'([A-Za-z_][A-Za-z0-9_]*)\.as_usize\(\)\s+as\s+\*const\s+u8\s*\)?\s*\)\s*\}\s*\)')
+    text = re.sub(
+        pv_pat,
+        lambda m: f'crate::shims::raw::datum_packed({m.group(1)}.as_usize() as i64)',
+        text)
+
+    # `gtsvectorout`: detoasted 4B-header image from the view's bounded slice.
+    det_pat = (r'let\s+img\s*=\s*match\s*\{\s*let\s+out__:\s*types_error::PgResult<\s*&\s*\'_\s*\[u8\]\s*>\s*=\s*\{\s*'
+               r'let\s+p\s*=\s*\(\(\s*a0__\.ptr\s+as\s+usize\s*\)\s+as\s+\*const\s+u8\s*\);.*?'
+               r'(?=let\s+key\s*=\s*adt_tsgistidx::GtsRef)')
+    text = re.sub(
+        det_pat,
+        'let img = match crate::shims::raw::detoasted_image(mcx__, a0__) { Ok(v__) => v__, Err(err__) => return fail(e__, err__.into()) }; ',
+        text, flags=re.S)
+
+    # `jsonpath_out` / `jsonpath_send`: full 4B image of the opened VarPayload.
+    jp_pat = (r'\{\s*let\s+jp_1__\s*=\s*&\s*jp;\s*'
+              r'let\s+out__:\s*&\s*\'_\s*\[u8\]\s*=\s*\{\s*'
+              r'let\s+payload\s*=\s*jp_1__\.as_bytes\(\);\s*'
+              r'\(unsafe\s*\{\s*core::slice::from_raw_parts\(\s*payload\.as_ptr\(\)\.sub\(4\),\s*\(payload\.len\(\)\s*\+\s*4\)\s*\)\s*\}\)\s*\};\s*out__\s*\}')
+    text = re.sub(jp_pat, 'crate::shims::raw::jsonpath_image(mcx__, &jp)', text)
     return text
 
 
@@ -2483,7 +2551,7 @@ class Translator:
                 if c == 'img':
                     return f'crate::shims::raw::packed_image(a{i}__.bytes())', 'noq'
                 if c == 'datum':
-                    return f'(unsafe {{ ::fmgr::PackedVarlena::from_ptr({self.arg_ptr(i)}) }})', 'noq'
+                    return f'crate::shims::raw::datum_packed(a{i}__)', 'noq'
                 raise Fail(f'arg_varlena_packed on {self.sqlargs[i]}')
             if mname == 'arg_varlena_raw':
                 i = self.arg_index(args)

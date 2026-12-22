@@ -527,18 +527,77 @@ are in
 
 `unwrap_expect=14613`, `panic=1156`, `unimplemented_todo=0` are unchanged.
 
+## W95 gravity/fn raw shim boundaries (2026-12-22)
+
+Follow-up to W85/W86 on branch `swarm/w95-gravity-fn-rest`: removed all 38
+remaining generated-family unsafe blocks and tightened hand-written raw-read
+boundaries in `crates/gravity/fn` without changing ABI, error messages or
+allocation tags. Details and helper SAFETY arguments are in
+[`docs/production/unsafe-audit-pilot.md`](../production/unsafe-audit-pilot.md#w95-remaining-gravityfn-raw-shim-boundaries-2026-12-22).
+
+- `crates/gravity/fn/src/shims/raw.rs`: added `datum_packed` (bounded
+  `packed_image` over a live datum image), `expanded_array_image` (validates
+  1B_E expanded tag, pointer extent/slice bounds, non-null and alignment
+  before the audited `expanded_array` borrow), `int2vector_parts` (checked
+  header/allocation/bounds/alignment), `int8_transdata` (bounded 4B/short/
+  detoast transarray read), `detoasted_image` and `jsonpath_image`; refactored
+  `oidvector_parts` into `oidvector_checked` with parsed header bytes and one
+  audited cast (also serves `hashoidvector`/`hashoidvectorextended` values
+  bytes). Helper unsafe count 4 -> 5 (3 audited new/rewritten boundaries plus
+  existing `varlena_image`/`packed_image`).
+- `scripts/gen-gravity-function-tiers.py`: `rewrite_safe` maps the expanded
+  array, oidvector hash, int2vectorout, int8 transarray, datum-backed packed
+  varlena, gtsvectorout and jsonpath image shapes to those helpers;
+  `arg_varlena_packed` on datum class emits `datum_packed`. Regenerated
+  `byref_val.rs`/`byref_ref.rs` deterministically; all 38 generated blocks are
+  gone (0 remaining).
+- Hand-written reductions: `lib.rs` region writers each use one bounded-reserve
+  unsafe block (region_datum/spill/payload_of also consolidated; 22 -> 15);
+  `srf.rs` `plain_image`/`payload` use safe bounded varlena-image helpers
+  (28 -> 26); `typesem/mod.rs` `by_id` memo stores `Option<&'static Form>`
+  (2 -> 1); `agg_final/raw.rs` `datum_num` reads a bounded image with an
+  aligned short-header copy (2 -> 1), shared by `datum_mantissa` and
+  `num_cmp_mantissa` (public raw-entry functions retain unsafe signatures).
+  Removal of the transarray `Layout::from_size_align(...).expect(...)` sites
+  also drops `unwrap_expect` by 4.
+
+| Crate | Metric | Before | After | Delta |
+| --- | --- | ---: | ---: | ---: |
+| `crates/gravity/fn` | `unsafe_count` | 165 | 117 | -48 |
+| `crates/gravity/fn` | `unwrap_expect` | 66 | 62 | -4 |
+| **Totals** | `unsafe_count` | 16319 | 16271 | -48 |
+| **Totals** | `unwrap_expect` | 14613 | 14609 | -4 |
+| **Totals** | `panic` | 1156 | 1156 | 0 |
+| **Totals** | `unimplemented_todo` | 0 | 0 | 0 |
+
+The 117 remaining `gravity/fn` unsafe sites are hand-written only:
+`arena/raw.rs` 27, `srf.rs` 26, `lib.rs` 15, `srf_fmgr.rs` 10,
+`typesem/keysem/call/raw.rs` 10, `fmgr_call.rs` 9, `shims/raw.rs` 5,
+`result_life.rs` 5, `agg_final.rs` 4, `pool_catalog/raw.rs` 2, `resolved.rs`
+2, `agg_final/raw.rs` 1 — host-ABI/ownership/allocator boundaries left
+documented rather than mechanically wrapped. Validation (offline, locked,
+crate-local): generator `--check` passed and regeneration idempotent; `cargo
+test --locked --offline -p gravity_fn --lib` 81 passed; `gravity_fn_suite --
+t_tiers::` 10 passed including `lints`; `t_differential::` 3 passed; clippy
+`--lib --no-deps -- -D warnings` clean; `cargo metadata --locked --no-deps`,
+`git diff --check`, `security_ratchet.py --check/--update/--check/--self-test`
+(26 checks), and `check_doc_paths.py` (2 changed docs, 181 citations, 0
+missing) all passed. Baseline diff touches only `crates/gravity/fn`
+(`unsafe_count` 165 -> 117, `unwrap_expect` 66 -> 62) and totals
+(`16319 -> 16271`, `14613 -> 14609`).
+
 ## Current baseline snapshot (2026-12-22)
 
 Generated with `python3 scripts/ci/security_ratchet.py --update` on the
-merged worktree baseline (W82 masker fix + W80 generator unsafe cleanup +
+worktree baseline after W95 (W82 masker fix + W80 generator unsafe cleanup +
 W85 catalog raw-ABI constructor + W86 safe shim helpers + W87 pagepool
-pthread-key removal). Scanned:
+pthread-key removal + W95 `gravity/fn` raw shim boundaries). Scanned:
 **4,440 files in 942 crate directories**.
 
 | Metric | Count |
 |---|---:|
-| `unsafe_count` | 16,323 |
-| `unwrap_expect` | 14,613 |
+| `unsafe_count` | 16,271 |
+| `unwrap_expect` | 14,609 |
 | `panic` | 1,156 |
 | `unimplemented_todo` | 0 |
 

@@ -252,23 +252,10 @@ gravity_abi::host! {
     /// # Safety — `datum` is a live varlena (1- or 4-byte header).
     #[unwind]
     pub unsafe fn num_cmp_mantissa(_e: *mut ErrSlot, m: i64, scale: i64, datum: *const u8) -> Ret {
-        let b0 = *datum;
-        let mut short = [0u16; 64];
-        let bytes = if b0 & 1 != 0 {
-            if b0 == 1 {
-                return ok(2);
-            }
-            let n = (b0 >> 1) as usize - 1;
-            core::ptr::copy_nonoverlapping(datum.add(1), short.as_mut_ptr().cast::<u8>(), n);
-            core::slice::from_raw_parts(short.as_ptr().cast::<u8>(), n)
-        } else {
-            let w = datum.cast::<u32>().read_unaligned();
-            if w & 3 != 0 {
-                return ok(2);
-            }
-            core::slice::from_raw_parts(datum.add(4), (w >> 2) as usize - 4)
-        };
-        ok(cmp_mantissa(m, scale as i32, Num::from_payload(bytes)))
+        match raw::datum_num(datum, |num| cmp_mantissa(m, scale as i32, num)) {
+            Some(v) => ok(v),
+            None => ok(2),
+        }
     }
 }
 

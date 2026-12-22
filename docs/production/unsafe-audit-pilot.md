@@ -550,6 +550,135 @@ Validation (offline, locked, crate-local, on the merged tree):
   `crates/gravity/fn` (`unsafe_count`) (794 -> 165) and totals `unsafe_count`
   (16954 -> 16325).
 
+## W95 remaining gravity/fn raw shim boundaries (2026-12-22)
+
+Follow-up to W85/W86 on branch `swarm/w95-gravity-fn-rest`: removed all 38
+remaining localized unsafe blocks from the generated shim families and
+tightened several hand-written raw-read boundaries, preserving ABI, error
+messages and allocation tags.
+
+Safe abstractions added in `crates/gravity/fn/src/shims/raw.rs`:
+
+- `datum_packed(d: i64)`: the datum-backed `PackedVarlena` lane now goes
+  through the same slice-bounded `packed_image(&[u8])` contract as image
+  arguments (`varlena_image` size comes from the live datum header; external
+  and compressed forms are rejected exactly as `PackedVarlena::from_ptr` did).
+  Replaces 10 `PackedVarlena::from_ptr` blocks in `byref_ref.rs` (jsonb
+  path/set/insert/delete and tsvector/json array-element loops).
+- `expanded_array_image(View) -> Option<&ExpandedArrayHeader>`: validates the
+  1B_E + expanded tag, minimum 1B_E pointer extent, pointer non-nullness and
+  alignment before calling `arrayfuncs::expanded::expanded_array` (which
+  re-checks the header and `EA_MAGIC`). Replaces 5 `expanded_array` blocks and
+  5 `&*eah` blocks in the five array dimension shims.
+- `oidvector_checked` / `oidvector_parts` / `oidvector_value_bytes`: parses the
+  header fields from bytes (no unaligned reference), runs
+  `check_valid_oidvector` + `vector_dim1_fits`, bounds/aligns the values tail
+  and makes one audited cast for the typed header/values; the hash shims use
+  the exact `dim1 * sizeof(Oid)` raw values bytes. Replaces the 6
+  `hashoidvector` / `hashoidvectorextended` blocks and shrinks the existing
+  helper from two unsafe casts to one.
+- `int2vector_parts(View)`: parses the header from bytes, keeps the exact
+  structural -> allocation-size -> `vector_dim1_fits` check order, then bounds
+  and aligns the i16 values tail. Replaces 3 `int2vectorout` blocks.
+- `int8_transdata(mcx, View)`: bounds the 4B image, expands short-header
+  images via `scratch_image`, detoasts compressed/external forms through the
+  seam, validates size 40 + no-nulls and reads the `{count,sum}` slots by
+  byte offset from the bounded slice (allocation-free except existing
+  short/toast copy). Replaces all 6 blocks in `int8_avg` / `int2int4_sum`
+  (also removing four `Layout::from_size_align(...).expect("transarray
+  layout")` panics).
+- `detoasted_image(mcx, View)`: full 4B image via `varlena::open_image`,
+  returning plain images in place and rebuilding short/inline images with
+  `scratch_image`. Replaces the `gtsvectorout` raw image block.
+- `jsonpath_image(mcx, jp)`: full 4B image of a `VarPayload` (detoasted
+  `PgVec` slice directly; inline payload rebuilt in scratch) instead of
+  `payload.as_ptr().sub(4)`. Replaces the `jsonpath_out` / `jsonpath_send`
+  header-subtraction slices.
+
+`scripts/gen-gravity-function-tiers.py`:
+
+- `rewrite_safe` now rewrites those exact translated shapes (expanded array
+  branch, oidvector hash closure, int2vectorout validation chain, int8
+  transarray match, datum-backed packed varlena, gtsvectorout image match,
+  jsonpath `full_image` shape) after token translation and before rustfmt.
+  `arg_varlena_packed` on the datum class emits `datum_packed(aN__)` directly.
+  Regenerated `byref_val.rs` / `byref_ref.rs` deterministically; all other
+  generated files are unchanged.
+
+Hand-written reductions (all in `crates/gravity/fn/src`):
+
+- `lib.rs`: `region_copy` / `region_payload` / `region_payload2` /
+  `region_cstring` / `region_datum` each write through one documented
+  bounded-reserve unsafe block instead of two; `Region::spill` combines the
+  hook transmute/call; `payload_of` is inlined into the existing unsafe
+  `with_payload` boundary (removes a redundant unsafe-fn item).
+- `srf.rs`: `plain_image` / `payload` now use the safe slice helpers
+  (`varlena_image`, `image_is_plain`, `image_4b_varsize`, `image_is_short_inline`,
+  `image_varsize_1b`) with bounds checks instead of raw pointer slices.
+- `typesem/mod.rs`: `by_id`'s thread-local `LAST` memo stores
+  `Option<&'static Form>` directly (no integer-to-reference cast).
+- `agg_final/raw.rs`: `datum_num` reads the numeric payload from a bounded
+  image slice, copying short-header digits into an aligned `#[repr(align(2))]`
+  buffer so `Num`'s 16-bit reads stay aligned; `datum_mantissa` and
+  `num_cmp_mantissa` share it without raw pointer arithmetic (public raw-entry
+  functions keep their unsafe signatures and contracts).
+
+Before/after counts (ratchet scanner; starting baseline on this branch
+`unsafe_count=16319`, `unwrap_expect=14613`, `panic=1156`,
+`unimplemented_todo=0`):
+
+| Crate | Metric | Before | After | Delta |
+| --- | --- | ---: | ---: | ---: |
+| `crates/gravity/fn` | `unsafe_count` | 165 | 117 | -48 |
+| `crates/gravity/fn` | `unwrap_expect` | 66 | 62 | -4 |
+| **Totals** | `unsafe_count` | 16319 | 16271 | -48 |
+| **Totals** | `unwrap_expect` | 14613 | 14609 | -4 |
+| **Totals** | `panic` | 1156 | 1156 | 0 |
+| **Totals** | `unimplemented_todo` | 0 | 0 | 0 |
+
+Per-area `unsafe_count` movement: generated family bodies 38 -> 0 (-38);
+`shims/raw.rs` 4 -> 5 (+1: audited expanded-array helper plus refactored
+oidvector helper); `lib.rs` 22 -> 15 (-7); `srf.rs` 28 -> 26 (-2);
+`agg_final/raw.rs` 2 -> 1 (-1); `typesem/mod.rs` 2 -> 1 (-1).
+
+Validation (offline, locked, crate-local):
+
+- `python3 scripts/gen-gravity-function-tiers.py --check`: passed
+  (`tier table and shims agree with the generator`), regeneration idempotent.
+- `cargo test --locked --offline -p gravity_fn --lib`: 81 passed (76 existing
+  + 5 new helper tests covering int2vector/transarray/detoasted-image/
+  jsonpath-image/expanded-array rejection paths and byte bounds).
+- `cargo test --locked --offline -p gravity_fn --test gravity_fn_suite --
+  t_tiers::`: 10 passed (including `lints` and `tsv_agrees_with_the_generator`).
+- `cargo test --locked --offline -p gravity_fn --test gravity_fn_suite --
+  t_differential::`: 3 passed (shims match the fmgr wrappers).
+- `cargo clippy --locked --offline -p gravity_fn --lib --no-deps -- -D
+  warnings`: exit 0. `cargo metadata --locked --no-deps`: exit 0. `git diff
+  --check`: clean.
+- `python3 scripts/ci/security_ratchet.py --check` before (crate 165 / total
+  16319), `--update`, `--check` after (crate 117 / total 16271, OK), and
+  `--self-test` (26 checks OK). Baseline diff touches only
+  `crates/gravity/fn` (`unsafe_count` 165 -> 117, `unwrap_expect` 66 -> 62)
+  and totals (`16319 -> 16271`, `14613 -> 14609`).
+- `python3 scripts/ci/check_doc_paths.py --paths
+  docs/production/unsafe-audit-pilot.md docs/security/ratchet.md`: 2 files,
+  181 citations checked, 0 missing.
+
+Remaining `gravity/fn` unsafe (117, hand-written only): `arena/raw.rs` 27
+(arena allocator/FFI layouts), `srf.rs` 26 (host ABI entry signatures and
+raw state/arg access), `lib.rs` 15 (`Addr::from_fn`/`RawFn`, raw `View`,
+`ErrSlot`, `Region` and `with_payload` boundaries), `srf_fmgr.rs` 10 (raw
+frame/FmgrInfo lifetimes), `typesem/keysem/call/raw.rs` 10 (raw boxed-bound
+ownership), `fmgr_call.rs` 9 (result-context arms and thin dispatch),
+`shims/raw.rs` 5 (the audited slice/varlena/image boundaries),
+`result_life.rs` 5 (result-life raw datum/scribble boundaries), `agg_final.rs`
+4 (numeric i256 host entries), `pool_catalog/raw.rs` 2 (catalog slice claim
+and raw name image), `resolved.rs` 2 (audited `Send`/`Sync` for cached
+FmgrInfo), `agg_final/raw.rs` 1 (`num_mantissa_within` raw-entry contract).
+These are host-ABI/ownership boundaries whose lifetimes or raw pointers are
+not expressible in the current public signatures without cross-crate API
+changes; the remaining generated-family unsafe is zero.
+
 ## Audit inventory of remaining top offenders
 
 From the refreshed baseline (2026-12-22, 942 crates; this inventory is the
@@ -693,16 +822,18 @@ Top panic files: `planner/src/createplan.rs` (24),
 
 ## Recommended next steps
 
-1. **Generated Gravity shims / raw ABI follow-ups (W80, W85 and W86 done):**
-   the blanket per-body `unsafe` wrapper is gone (W80, `-1,090`); the 1,621
-   `catalog.rs` `Addr(transmute)` entries plus 2 `text.rs` twins are behind
-   the single audited `Addr::from_fn` constructor (W85, net `-1,622`); and
+1. **Generated Gravity shims / raw ABI follow-ups (W80, W85, W86 and W95
+   done):** the blanket per-body `unsafe` wrapper is gone (W80, `-1,090`);
+   the 1,621 `catalog.rs` `Addr(transmute)` entries plus 2 `text.rs` twins are
+   behind the single audited `Addr::from_fn` constructor (W85, net `-1,622`);
    the localized shim bodies dropped from 670 to 38 unsafe blocks via safe
-   `View`/slice/`ShimExtra` helpers (W86, `-629` net after 3 helper sites;
-   `gravity/fn` is 165). Next, cover the remaining 38 localized blocks
-   (datum-backed packed varlena, expanded arrays, transarray/vector readers)
-   and review the 127 hand-written `gravity/fn` sites (see W80/W85/W86
-   sections).
+   `View`/slice/`ShimExtra` helpers (W86, `-629` net); and W95 removed the
+   remaining 38 generated blocks via datum-backed packed-image, expanded
+   array, oidvector/int2vector, transarray, gtsvectorout and jsonpath image
+   helpers (`gravity/fn` is now 117, total unsafe 16271; `unwrap_expect` also
+   fell by 4). Next, review the 117 remaining hand-written `gravity/fn` host
+   ABI/allocator/ownership boundaries listed in the W95 section, or move to
+   Snowball/kernels/driver boundaries.
 2. **Fix ratchet `#[cfg(test)]` masker** (completed in W82; see
    [`docs/security/ratchet.md`](../security/ratchet.md#w82-masker-fix-2026-12-22)):
    brace depth is tracked uniformly inside parentheses/brackets, with a
