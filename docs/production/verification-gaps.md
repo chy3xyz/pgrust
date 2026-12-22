@@ -42,6 +42,14 @@ verify. It is not a verification pass.
   `docs/production/linux-build-live-results.md`. The workflow command list
   worked unchanged, but GitHub Actions execution and Linux x86_64 remain
   unvalidated.
+- W48 update: a local Linux arm64 container build of `fast-profile` with the
+  shipped `main_main/full` feature set passed (108 s, 0 errors) and live
+  smoke passed 11 PASS / 0 FAIL / 0 SKIP; `euc_kr` conversion, `pgcrypto`,
+  the 41 contrib SQL extensions and Snowball now work, while
+  `injection_points` is still absent from full and requires a
+  `PGRUST_TEST_MODULES=1` test build; see
+  `docs/production/full-feature-build-results.md`. Release/dist, x86_64 and
+  GitHub Actions execution remain unvalidated.
 - All counts below were collected from this checkout with read-only shell
   commands; no Rust workspace build or proof suite was run while writing this
   inventory.

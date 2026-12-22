@@ -578,3 +578,25 @@ Status: W40 (2026-12-22), details in
   rerun still shows only that one `sysviews` hunk (0 rows vs expected 1);
   documented as an architectural/emulation divergence rather than faking a
   context row in the view.
+
+## W48 update: `euc_kr` resolved by full-feature build
+
+Status: W48 (2026-12-22), details in
+`docs/production/full-feature-build-results.md`.
+
+- `euc_kr`: **resolved on `main_main/full` builds**, not a product defect in
+  the conversion code. The W35 failure was a plain default build without
+  `cjk-encodings`; the CJK conversions are Rust built-ins in the `conv` crate
+  and resolve without any `utf8_and_euc_kr` shared file once that feature is
+  on. A local Linux aarch64 `fast-profile` build with
+  `--features main_main/full` passed the exact upstream query
+  (`POSITION(convert_from(...) IN convert_from(...))` = `5`), EUC_KR
+  round-trip, and BIG5/SJIS probe. The same probes against the W42 plain
+  artifact still fail with `could not access file "utf8_and_euc_kr"`.
+- The full 112-test expanded set was not rerun on the full binary; this
+  update verifies the specific failing `euc_kr` query plus extension,
+  pgcrypto and Snowball probes. Plain default builds remain without CJK
+  conversion modules.
+- `injection_points` remains unavailable on both plain and full builds by
+  default; see `docs/production/full-feature-build-results.md` for the
+  `PGRUST_TEST_MODULES=1` test-build gate.
