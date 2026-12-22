@@ -5569,8 +5569,8 @@
       "files": 11,
       "panic": 0,
       "unimplemented_todo": 0,
-      "unsafe_count": 15,
-      "unwrap_expect": 15
+      "unsafe_count": 18,
+      "unwrap_expect": 16
     },
     "crates/bin/waldesc": {
       "files": 1,
@@ -6610,7 +6610,7 @@
     "files": 4440,
     "panic": 1485,
     "unimplemented_todo": 0,
-    "unsafe_count": 20512,
-    "unwrap_expect": 19276
+    "unsafe_count": 20515,
+    "unwrap_expect": 19277
   }
 }
