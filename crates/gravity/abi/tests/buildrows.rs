@@ -122,6 +122,54 @@ fn a_laid_out_partition_over_its_whole_region_has_no_room() {
 }
 
 #[test]
+fn short_slice_images_are_noops_and_a_full_merge_fails_without_appending() {
+    let mut buf = region(RowStore::bytes(8, 32, 2));
+    let s =
+        unsafe { RowStore::open(buf.as_mut_ptr() as *mut u8, buf.len() * 8, 2, 32) }.expect("room");
+    let ranges = (s.part_range(0), s.part_range(1));
+    assert_eq!(s.append_slice(0, &[]), Some(0));
+    assert_eq!(s.append_slice(1, &[1, 2, 3, 4, 5, 6, 7]), Some(0));
+    assert_eq!(
+        (s.len, s.part_range(0), s.part_range(1)),
+        (0, ranges.0, ranges.1)
+    );
+
+    // A full leader slice refuses a partial with rows on top of it, changing neither store.
+    let mut leader_buf = region(RowStore::bytes(8, 32, 2));
+    let leader = unsafe {
+        RowStore::open(
+            leader_buf.as_mut_ptr() as *mut u8,
+            leader_buf.len() * 8,
+            2,
+            32,
+        )
+    }
+    .expect("room");
+    while leader.append(0, &row(&[1])).is_some() {}
+    let full = leader.part_range(0);
+    let mut partial_buf = region(RowStore::bytes(2, 32, 2));
+    let partial = unsafe {
+        RowStore::open(
+            partial_buf.as_mut_ptr() as *mut u8,
+            partial_buf.len() * 8,
+            2,
+            32,
+        )
+    }
+    .expect("room");
+    partial.append(0, &row(&[2])).expect("room");
+    partial.append(1, &row(&[3])).expect("room");
+    assert!(!leader.room_for(partial));
+    let (len, rebase) = (leader.len, [99u32; 2]);
+    let mut rebase = rebase;
+    assert!(!leader.merge_from(partial, &mut rebase));
+    assert_eq!(
+        (leader.len, leader.part_range(0), partial.len, rebase),
+        (len, full, 2, [99, 99])
+    );
+}
+
+#[test]
 fn three_partials_merge_with_their_offsets_rebased() {
     let mut leader = region(RowStore::bytes(96, 32, 4));
     let l =

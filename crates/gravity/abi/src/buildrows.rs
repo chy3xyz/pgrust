@@ -166,24 +166,24 @@ impl RowStore {
 
     #[inline(always)]
     fn dir(&self) -> *const Slice {
-        unsafe { (self as *const RowStore as *const u8).add(ROWSTORE_HDR) as *const Slice }
+        (self as *const RowStore as *const u8).wrapping_add(ROWSTORE_HDR) as *const Slice
     }
 
     #[inline(always)]
     fn rows(&self) -> *const u8 {
-        unsafe { (self as *const RowStore as *const u8).add(RowStore::dir_end(self.parts)) }
+        (self as *const RowStore as *const u8).wrapping_add(RowStore::dir_end(self.parts))
     }
 
     /// The directory and rows for a writer, from `&mut self` (D1358: a write through `dir` / `rows`' pointer, a shared
     /// borrow of the store, is undefined behaviour the optimizer may act on).
     #[inline(always)]
     fn dir_mut(&mut self) -> *mut Slice {
-        unsafe { (self as *mut RowStore as *mut u8).add(ROWSTORE_HDR) as *mut Slice }
+        (self as *mut RowStore as *mut u8).wrapping_add(ROWSTORE_HDR) as *mut Slice
     }
 
     #[inline(always)]
     fn rows_mut(&mut self) -> *mut u8 {
-        unsafe { (self as *mut RowStore as *mut u8).add(RowStore::dir_end(self.parts)) }
+        (self as *mut RowStore as *mut u8).wrapping_add(RowStore::dir_end(self.parts))
     }
 
     #[inline(always)]
@@ -194,7 +194,28 @@ impl RowStore {
     #[inline(always)]
     fn slice(&self, part: u16) -> Slice {
         debug_assert!(part < self.parts);
-        unsafe { *self.dir().add(part as usize) }
+        // SAFETY: `parts` slices lay out at `dir()` (`open`), and `part < parts`.
+        unsafe { *self.dir().wrapping_add(part as usize) }
+    }
+
+    #[inline(always)]
+    fn slice_mut(&mut self, part: u16) -> &mut Slice {
+        debug_assert!(part < self.parts);
+        // SAFETY: `parts` slices lay out at `dir_mut()` (`open`), and `part < parts`; the `&mut self` borrow is exclusive.
+        unsafe { &mut *self.dir_mut().wrapping_add(part as usize) }
+    }
+
+    /// Copy `bytes` to `off` in the rows area; the caller checked the slice has room.
+    #[inline(always)]
+    fn write_at(&mut self, off: u32, bytes: &[u8]) {
+        // SAFETY: `rows_mut()` addresses the store's rows area, and `off + bytes.len()` is inside the slice (checked).
+        unsafe {
+            core::ptr::copy_nonoverlapping(
+                bytes.as_ptr(),
+                self.rows_mut().wrapping_add(off as usize),
+                bytes.len(),
+            );
+        }
     }
 
     /// Append `row` (8-byte multiple) to slice `part`; the offset the entry's payload carries, `None` = the slice is full.
@@ -205,14 +226,8 @@ impl RowStore {
             return None;
         }
         let off = s.start + s.used;
-        unsafe {
-            core::ptr::copy_nonoverlapping(
-                row.as_ptr(),
-                self.rows_mut().add(off as usize),
-                row.len(),
-            );
-            (*self.dir_mut().add(part as usize)).used += row.len() as u32;
-        }
+        self.write_at(off, row);
+        self.slice_mut(part).used += row.len() as u32;
         self.len += 1;
         Some(off)
     }
@@ -220,15 +235,16 @@ impl RowStore {
     #[inline(always)]
     pub fn at(&self, off: u32) -> &[u8] {
         debug_assert!((off as usize) < self.cap as usize);
+        // SAFETY: `off` addresses a row whose first word is its length in words; the slice is that row's bytes.
         unsafe {
-            let p = self.rows().add(off as usize);
+            let p = self.rows().wrapping_add(off as usize);
             core::slice::from_raw_parts(p, (*(p as *const u64)) as usize * 8)
         }
     }
 
     #[inline(always)]
     pub fn at_ptr(&self, off: u32) -> *const u8 {
-        unsafe { self.rows().add(off as usize) }
+        self.rows().wrapping_add(off as usize)
     }
 
     /// Slice `part`'s bytes `(lo, hi)` as rows offsets, the slice header included (its first word is `lo`).
@@ -239,7 +255,10 @@ impl RowStore {
 
     pub fn part_bytes(&self, part: u16) -> &[u8] {
         let (lo, hi) = self.part_range(part);
-        unsafe { core::slice::from_raw_parts(self.rows().add(lo as usize), (hi - lo) as usize) }
+        // SAFETY: `lo..hi` is a slice's byte range within the store's rows area.
+        unsafe {
+            core::slice::from_raw_parts(self.rows().wrapping_add(lo as usize), (hi - lo) as usize)
+        }
     }
 
     /// Raw bytes onto slice `part` (a spilled image streamed in chunks); `None` = no room.
@@ -248,14 +267,8 @@ impl RowStore {
         if s.used as usize + bytes.len() > self.slice_bytes() {
             return None;
         }
-        unsafe {
-            core::ptr::copy_nonoverlapping(
-                bytes.as_ptr(),
-                self.rows_mut().add((s.start + s.used) as usize),
-                bytes.len(),
-            );
-            (*self.dir_mut().add(part as usize)).used += bytes.len() as u32;
-        }
+        self.write_at(s.start + s.used, bytes);
+        self.slice_mut(part).used += bytes.len() as u32;
         Some(())
     }
 
@@ -265,22 +278,17 @@ impl RowStore {
         if image.len() < SLICE_HDR {
             return Some(0);
         }
-        let origin =
-            u64::from_ne_bytes(image[..SLICE_HDR].try_into().expect("a slice origin word")) as u32;
+        let mut head = [0u8; SLICE_HDR];
+        head.copy_from_slice(&image[..SLICE_HDR]);
+        let origin = u64::from_ne_bytes(head) as u32;
         let rows = &image[SLICE_HDR..];
         let s = self.slice(part);
         if s.used as usize + rows.len() > self.slice_bytes() {
             return None;
         }
         let at = s.start + s.used;
-        unsafe {
-            core::ptr::copy_nonoverlapping(
-                rows.as_ptr(),
-                self.rows_mut().add(at as usize),
-                rows.len(),
-            );
-            (*self.dir_mut().add(part as usize)).used += rows.len() as u32;
-        }
+        self.write_at(at, rows);
+        self.slice_mut(part).used += rows.len() as u32;
         Some(at.wrapping_sub(origin + SLICE_HDR as u32))
     }
 
@@ -297,9 +305,11 @@ impl RowStore {
             }
         }
         for p in 0..self.parts {
-            rebase[p as usize] = self
-                .append_slice(p, partial.part_bytes(p))
-                .expect("room checked");
+            let Some(delta) = self.append_slice(p, partial.part_bytes(p)) else {
+                debug_assert!(false, "room was checked before appending");
+                return false;
+            };
+            rebase[p as usize] = delta;
         }
         self.len += partial.len;
         true
@@ -322,8 +332,8 @@ impl RowStore {
     }
 
     pub fn clear(&mut self) {
-        for p in 0..self.parts as usize {
-            unsafe { (*self.dir_mut().add(p)).used = SLICE_HDR as u32 };
+        for p in 0..self.parts {
+            self.slice_mut(p).used = SLICE_HDR as u32;
         }
         self.len = 0;
     }

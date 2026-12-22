@@ -1071,3 +1071,50 @@ as W104; targeted `t_pull:: t_rerun:: t_unadmitted_strict::` 25 passed);
 checks) passed. Baseline diff touches only `crates/gravity/driver`
 (`unsafe_count` 415 -> 119) and totals (`15705 -> 15409`). Miri/ASan were not
 run (no miri component available for the pinned toolchain; no ASan harness).
+
+## W122 gravity/abi raw-boundary helpers and safe accessors (2026-12-23)
+
+Focused audit on branch `swarm/w122-abi-safety` inside
+`crates/gravity/abi/**` only (doc and baseline changes scoped to this
+section). Full category inventory, safety arguments, helper notes, and
+validation are in
+[`docs/production/unsafe-audit-pilot.md`](../production/unsafe-audit-pilot.md#w122-gravityabi-raw-boundary-helpers-and-safe-accessors-2026-12-23).
+
+| Crate | Metric | Before | After | Delta |
+| --- | --- | ---: | ---: | ---: |
+| `crates/gravity/abi` | `unsafe_count` | 344 | 268 | -76 |
+| `crates/gravity/abi` | `unwrap_expect` | 4 | 1 | -3 |
+| `crates/gravity/abi` | `panic` | 2 | 2 | 0 |
+| **Totals** | `unsafe_count` | 14489 | 14413 | -76 |
+| **Totals** | `unwrap_expect` | 14338 | 14335 | -3 |
+| **Totals** | `panic` | 1130 | 1130 | 0 |
+| **Totals** | `unimplemented_todo` | 0 | 0 | 0 |
+
+The change separates safe pointer arithmetic (`.wrapping_add`) from the
+remaining documented dereference/copy/slice blocks across `RowStore`,
+`HashAgg`, `T1`, `Owned`/`OwnerTop`, `SortRun`, `DenseFront`, `HashBuild`,
+`TopK`, `Rec`, and `Block`; adds `Rec::swap_bytes`, `Block::record`,
+`HashAgg`/`T1::zero_at`, `SortRun::var_hdr`/`var_hdr_mut`, `Owned::finished`/
+`Owned::top`, `HashBuild::zero_entries`/`insert_table`, `TopK::place_cells`,
+and `RowStore::slice_mut`/`write_at` helpers; and removes the `buildrows`
+`expect` origin parse and merge failure (`merge_from` now returns `false`) plus
+the benchmark loop's `.unwrap()`. Public unsafe ABI constructors/views,
+`unsafe impl Sync` markers, host callback types/macros/dispatch, and the two
+shape-gate panics (`sentinel_slot`, wasm32 `call_typed`) are preserved; the
+one remaining `expect` is `WideLayout::compute`'s record-shape invariant.
+Tests added cover short slice images/full merge refusal, partitioned build
+sorting/ranges, `T1::of` region shape checks, and `TopK::insert_by` custom
+order placement.
+
+Validation (offline, locked, crate-local): `cargo test --locked --offline -p
+gravity_abi` passed 64/0/2 ignored (plus `breaker` and `unwind_pad` targets);
+`cargo check --locked --offline -p gravity_abi --all-targets` and `cargo
+clippy --locked --offline -p gravity_abi --lib --no-deps -- -D warnings` clean;
+`cargo fmt -p gravity_abi -- --check`, `cargo metadata --locked --no-deps`,
+`git diff --check`, and `security_ratchet.py --check/--update/--check/
+--self-test` (26 checks) passed. Baseline diff touches only
+`crates/gravity/abi` and totals (the pre-existing unscoped `waldesc`
+reduction was left for coordinator merge; current-tree scan totals are
+`14413 / 14332 / 1130 / 0`). Dependent compile checks passed for
+`gravity_lowerv4`, `gravity_exec`, `gravity_kernels`, and `main_main`
+(`--lib`).

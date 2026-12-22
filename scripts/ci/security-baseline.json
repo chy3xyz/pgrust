@@ -6220,8 +6220,8 @@
       "files": 16,
       "panic": 2,
       "unimplemented_todo": 0,
-      "unsafe_count": 344,
-      "unwrap_expect": 4
+      "unsafe_count": 268,
+      "unwrap_expect": 1
     },
     "crates/gravity/backend": {
       "files": 9,
@@ -6624,7 +6624,7 @@
     "files": 4445,
     "panic": 1130,
     "unimplemented_todo": 0,
-    "unsafe_count": 14489,
-    "unwrap_expect": 14338
+    "unsafe_count": 14413,
+    "unwrap_expect": 14335
   }
 }

@@ -1942,3 +1942,110 @@ unsafe signatures to `BoundCtx`/typed newtypes in a coordinated caller change,
 replace the remaining FFI/`Send` marker wrappers with audited syscall
 modules, and add Miri/ASan coverage (or a CI lane with the miri component) for
 the region/header/spill helpers.
+
+## W122 gravity/abi raw-boundary helpers and safe accessors (2026-12-23)
+
+Focused audit on branch `swarm/w122-abi-safety` inside `crates/gravity/abi/**`
+only (doc/baseline changes scoped to this section). Baseline before:
+`crates/gravity/abi` `unsafe_count=344`, `unwrap_expect=4`, `panic=2`;
+workspace totals `14489 / 14338 / 1130 / 0`. After:
+`unsafe_count=268`, `unwrap_expect=1`, `panic=2` (crate delta `-76` unsafe,
+`-3` unwrap/expect, `0` panic). Baseline totals updated by the crate delta
+only (`14489 -> 14413` unsafe, `14338 -> 14335` unwrap/expect); the
+pre-existing `crates/bin/waldesc` reduction in this worktree was intentionally
+left unscoped for coordinator conflict resolution, so a current-tree scan
+reports `14413 / 14332 / 1130 / 0`.
+
+### Categories and helpers
+
+The crate is an ABI boundary: its public raw-pointer constructors/views and
+function-pointer entry points remain `unsafe`, while repeated raw operations
+inside already-validated typed wrappers were centralized or expressed with
+safe pointer arithmetic:
+
+- **Pointer arithmetic separated from access (`.wrapping_add`):** address
+  computation for typed views and internal offsets is now safe arithmetic;
+  only the remaining dereference/copy/slice operation is `unsafe` (with a
+  `SAFETY` comment or an enclosing documented boundary). This removed repeated
+  blocks in `RowStore`, `HashAgg`, `T1`, `Owned`/`OwnerTop`, `SortRun`,
+  `DenseFront`, `HashBuild`, `TopK`, `Rec`, and `Block` helpers.
+- **`Rec` and `Block` accessors (`breaker.rs`):** added
+  `Rec::swap_bytes` (one documented swap boundary used by hash-table
+  resettling and both dense heap sorts), routed `Rec::set_key` through
+  `set_u64`, removed the raw pointer-pair `unsafe` in `combine_states`, and
+  added `Block::record` so held-buffer key scans use one field-view helper
+  instead of constructing `Rec` at each closure site. `Rec::at` remains the
+  unsafe layout/lifetime boundary.
+- **`HashAgg` / `T1` (`breaker.rs`):** `HashAgg` probes now use the safe
+  `record(i)`/`used()` accessors; dense heap sorts use `Rec` accessors and
+  `swap_bytes` instead of raw `key_rec`/`swap_rec`/`sift_rec` unsafe fns;
+  `zero_at` centralizes record/header zeroing for grow/clear (and `T1`'s
+  `reset_pool`/`clear`); `T1::of` performs its length/kind check and view in
+  one documented block; `SortRun::var_hdr`/`var_hdr_mut` centralize the three
+  trailer words for `var_top`/`var_bytes`/`set_var_bytes`/grow/clear/reserve.
+- **Owned region validation (`breaker.rs`):** `Owned::finished` and
+  `Owned::top` centralize the length/kind/non-batched checks and owner-header
+  view shared by `counts`, `totals`, and `key_range`; `Owned::owner` and
+  `OwnerTop::records` now use safe `wrapping_add` offsets (preserving their
+  D1358/D1458 interior-mutability contracts).
+- **`HashBuild` (`breaker.rs`):** entry pointers use safe
+  `wrapping_add`/`cast`; `zero_entries` centralizes grow/clear/hash-in-place
+  zeroing; `insert_table` performs the `&mut self` probe/probe-insert through
+  safe `entry_mut` while `insert_partitioned` keeps its raw receiver; and
+  `sort_by_partition` swaps entries through safe copies with one documented
+  directory-word write instead of three raw blocks.
+- **`TopK` (`breaker.rs`):** pointer offsets (`values`/`nulls`/`cells_mut`)
+  are safe arithmetic; `place_cells` centralizes the shift-and-insert copy for
+  `insert_ties` and `insert_by` in one documented block.
+- **`buildrows` (`buildrows.rs`):** added `slice_mut` and `write_at` helpers
+  used by `append`/`append_raw`/`append_slice`/`clear`; `append_slice` decodes
+  its origin word via a fixed `[u8; SLICE_HDR]` copy instead of
+  `try_into().expect(...)`, and `merge_from` returns `false` instead of
+  `.expect("room checked")` if a checked append unexpectedly has no room.
+- **Benchmark (`benches/hostcall.rs`):** the source-work loop matches
+  `Result` instead of calling `.unwrap()` on a source that cannot fail.
+
+### Preserved unsafe boundaries and remaining
+
+The remaining `unsafe_count=268` is dominated by deliberate ABI/raw boundaries:
+public `unsafe fn` constructors/views/raw receivers in `breaker.rs` (e.g.
+`Rec::at`, `HashAgg::at`/`arm`/`view`, `T1::at`/`at_sized`/`at_reserved`/
+`at_laid`/`view`/`probe`/`grow`/`evict`/`open_at`/`drain`/`compact`/`destage`/
+`prune_*`/`img_*`, `HashBuild::at*`/`view`/`insert_partitioned`/`zero_slice_at`,
+`SortRun::at*`/`region_bytes`, `Owned::view`/`OwnerTop::view`, `TopK::at*`/
+`view`, `Candidates::at`/`note`, `hash_at`, `numeric_image_cmp`,
+`varlena_cmp`, `img_bump`), `unsafe impl Sync` marker promises
+(`HashAgg`/`T1`), `ctx.rs`/`site.rs`/`program.rs` host ABI callback types and
+raw-context entry points, the `host!`/`host_words!` macro ABI definitions,
+`host::call`/`call_typed` transmuted host dispatch, and the wasm32 host call
+trampoline. `buildrows.rs` keeps its five `open`/`view`/`of`/`of_mut`/`carve`
+constructors plus `add_len`'s atomic raw receiver. Remaining panic/expect:
+`WideLayout::compute`'s record-shape `expect` (1) and the two documented shape
+gates `RecordLayout::sentinel_slot` and wasm32 `call_typed` (2 panics). Next
+steps: fold the remaining raw pointer offsets inside `HashAgg`/`T1` methods
+into checked range/view tokens shared with kernels if the public ABI can carry
+a typed region handle; keep the raw ABI signatures stable for cross-crate
+safety review.
+
+### Tests added and validation
+
+- Added `tests/buildrows.rs::short_slice_images_are_noops_and_a_full_merge_fails_without_appending`
+  (short slice images, full-room refusal leaves both stores/rebase unchanged),
+  `tests/breaker.rs::a_partitioned_build_sorts_by_partition_and_reports_contiguous_ranges`
+  (partition sort/range coverage and pbits mismatch),
+  `tests/breaker.rs::t1_of_accepts_only_a_full_t1_header_region` (short/wrong
+  kind rejection and valid T1 acceptance), and
+  `tests/breaker.rs::topk::insert_by_places_rows_under_a_custom_order_and_refuses_past_the_bound`.
+- `cargo test --locked --offline -p gravity_abi`: 64 passed, 0 failed,
+  2 ignored (plus `breaker`/`unwind_pad` standalone targets passed).
+- `cargo check --locked --offline -p gravity_abi --all-targets`: passed.
+- `cargo clippy --locked --offline -p gravity_abi --lib --no-deps -- -D warnings`:
+  passed. `cargo fmt -p gravity_abi -- --check`: clean.
+- `cargo metadata --locked --no-deps`, `git diff --check`: passed.
+- `python3 scripts/ci/security_ratchet.py --check` before/after, `--update`,
+  and `--self-test` (26 checks): passed. Baseline diff touches only
+  `crates/gravity/abi` (`unsafe_count` 344 -> 268, `unwrap_expect` 4 -> 1) and
+  totals (`14489 -> 14413`, `14338 -> 14335`); `files=16`, `panic=2` unchanged.
+- Dependent compile checks: `cargo check --locked --offline -p gravity_lowerv4
+  -p gravity_exec -p gravity_kernels --lib` and `-p main_main --lib`: passed
+  (no public signature changed; no caller fixes needed).
