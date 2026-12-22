@@ -9,7 +9,13 @@ pub enum IOFuncSelector {
     Send,
 }
 
-pub const PG_VERSION_NUM: i32 = 180_003;
+/// PostgreSQL server version number (`PG_VERSION_NUM` in pg_config.h):
+/// 18.6 => 180006. `PG_MODULE_MAGIC` carries `PG_VERSION_NUM / 100` (the
+/// 1800 ABI major version), while auth-oauth's validator `sversion` carries
+/// the full number. Must stay equal to `guc_tables::consts::PG_VERSION_NUM`
+/// and `PG_COMPAT_VERSION` ("18.6"); miscinit compiles a drift guard because
+/// this crate has no backend dependencies.
+pub const PG_VERSION_NUM: i32 = 180_006;
 
 pub const FLOAT8PASSBYVAL: i32 = 1;
 

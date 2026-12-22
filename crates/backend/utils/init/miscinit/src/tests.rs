@@ -40,6 +40,22 @@ fn setup() {
 }
 
 #[test]
+fn version_constants_agree_on_postgresql_18_6() {
+    let compat = guc_tables::consts::PG_COMPAT_VERSION;
+    let mut parts = compat.split('.');
+    let major: i32 = parts.next().unwrap().parse().unwrap();
+    let minor: i32 = parts.next().unwrap().parse().unwrap();
+    assert_eq!((major, minor), (18, 6));
+    let expected = major * 10000 + minor;
+    assert_eq!(expected, 180006);
+    assert_eq!(guc_tables::consts::PG_VERSION_NUM, expected);
+    assert_eq!(types_core::fmgr::PG_VERSION_NUM, expected);
+    // PG_MODULE_MAGIC's ABI version is PG_VERSION_NUM / 100 (fmgr.h).
+    assert_eq!(types_core::fmgr::PgAbiValues::server().version, 1800);
+    assert_eq!(crate::PG_VERSION, compat);
+}
+
+#[test]
 fn processing_mode_transitions() {
     setup();
     assert_eq!(GetProcessingMode(), ProcessingMode::InitProcessing);
