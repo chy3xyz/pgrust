@@ -14,7 +14,7 @@
 #
 # Exit codes:
 #   0  requested lane(s) passed, or --help/--list/--self-test/--dry-run
-#   1  a lane command failed (including the known shuttle-r1 reproducer)
+#   1  a lane command failed
 #   2  usage/configuration error
 #  78  GAP: required tool/toolchain is missing, Docker is unavailable, or the
 #      lane is explicitly unsupported (ubsan); never a pass.
@@ -22,8 +22,8 @@
 # Validated lanes (see docs/production/concurrency-quality-gates.md):
 #   loom        waiter, waiter/build loom_litmus, fdnb, pgrc_marks, and the
 #               fast pagepool loom subset (41 tests)
-#   shuttle     pagepool passing shuttle models: claim/dead/retag/shed/shelf
-#               (5 tests; shuttle_r1 is a separate known-failing reproducer)
+#   shuttle     pagepool shuttle models: claim/dead/retag/shed/shelf/r1
+#               (6 tests; shuttle_r1 fixed in W73 and promoted into the gate)
 #   miri        types_error + pg_errno + pg_qsort + secure_zero lib tests
 #               under Miri (15 + 1 + 6 + 5 = 27 tests; ~402 s locally,
 #               dominated by pg_qsort; allow a >=60 min hosted job timeout)
@@ -31,7 +31,7 @@
 #               (6 + 26 passed/1 ignored; leak detection enabled)
 #   tsan        waiter lib tests under ThreadSanitizer in Docker
 #   ubsan       GAP (rustc has no -Zsanitizer=undefined on pinned 1.96.0)
-#   shuttle-r1  known-failing deterministic reproducer; NOT in default set
+#   shuttle-r1  focused single-model lane for shuttle_r1 (also in shuttle gate)
 #
 # Known compile-blocked loom targets (recorded in the doc, not run here):
 #   latch, pg_barrier, pgrc_read, runtime -> E0015 pgsync::Mutex::new in
@@ -102,8 +102,7 @@ Lanes (see docs/production/concurrency-quality-gates.md for pass evidence):
               (loom_central push_pop_aba/take_all_races_pop, loom_abandoned 2,
               loom_small 2 with --features global; 41 tests total).
   shuttle     RUSTFLAGS="--cfg shuttle": pagepool shuttle_claim, shuttle_dead,
-              shuttle_retag, shuttle_shed, shuttle_shelf (5 tests).
-              shuttle_r1 is excluded: it fails deterministically (known finding).
+              shuttle_retag, shuttle_shed, shuttle_shelf, shuttle_r1 (6 tests).
   miri        cargo +<toolchain> miri test -p types_error -p pg_errno
               -p pg_qsort -p secure_zero --lib (15 + 1 + 6 + 5 = 27
               tests; pinned nightly with miri + rust-src). Slow: ~402 s
@@ -117,8 +116,8 @@ Lanes (see docs/production/concurrency-quality-gates.md for pass evidence):
               -Zbuild-std --target <host> (26 pass, 1 ignored).
   ubsan       Explicit GAP (exit 78): rustc 1.96.0 rejects
               -Zsanitizer=undefined; no fake passing lane is wired.
-  shuttle-r1  Known-failing deterministic reproducer
-              (cargo test -p pagepool --test shuttle_r1); exits non-zero.
+  shuttle-r1  Focused single-model lane for shuttle_r1 (cargo test -p pagepool
+              --test shuttle_r1); also included in the shuttle gate.
 
 Exit codes: 0 pass/help/list/self-test/dry-run, 1 lane failed, 2 usage error,
 78 GAP (missing tool/toolchain/Docker or documented-unsupported ubsan).
@@ -134,7 +133,7 @@ Lanes in scripts/ci/concurrency-quality-gates.sh:
                       pgrc_marks loom (7), pagepool fast subset (6; skip slow
                       three_threads_pop_and_push_back)
   shuttle     [gate]  RUSTFLAGS="--cfg shuttle" cargo test --release --locked
-                      pagepool shuttle_claim/dead/retag/shed/shelf (5)
+                      pagepool shuttle_claim/dead/retag/shed/shelf/r1 (6)
   miri        [gate]  cargo +nightly-2026-12-21 miri test -p types_error
                       -p pg_errno -p pg_qsort -p secure_zero --lib --locked
                       (27 tests; ~402 s dominated by pg_qsort; needs miri+rust-src)
@@ -146,12 +145,12 @@ Lanes in scripts/ci/concurrency-quality-gates.sh:
                       -Zbuild-std cargo test -p waiter --lib (26 pass, 1 ignored)
   ubsan       [GAP]   exits 78: -Zsanitizer=undefined is not supported by
                       rustc 1.96.0; documented-only gap
-  shuttle-r1  [finding, NOT a gate]  deterministic failure reproducer:
-                      pagepool tests/shuttle_r1.rs ("R1's ask was served by a
-                      plain purge, not return_warm_now")
+  shuttle-r1  [model, also in gate]  focused single-target run of
+                      pagepool tests/shuttle_r1.rs (R1 landing/return_warm_now;
+                      W73 fixed the non-Linux inline fallback accounting)
 
 Default/all gate set: loom,shuttle,miri,asan,tsan
-(ubsan is documented-only; shuttle-r1 is a known-failing reproducer.)
+(ubsan is documented-only; shuttle-r1 is included in the shuttle gate.)
 
 Not wired (documented in docs/production/concurrency-quality-gates.md):
   - latch, pg_barrier, pgrc_read, runtime loom tests fail to compile under
@@ -262,14 +261,14 @@ lane_loom() {
 
 lane_shuttle() {
     echo "== lane: shuttle =="
-    echo "note: shuttle_r1 is a known deterministic failure excluded from this gate; run --lane shuttle-r1 to reproduce."
     run_cargo "--cfg shuttle" test -p pagepool \
         --test shuttle_claim --test shuttle_dead --test shuttle_retag \
-        --test shuttle_shed --test shuttle_shelf --release --locked
+        --test shuttle_shed --test shuttle_shelf --test shuttle_r1 \
+        --release --locked
 }
 
 lane_shuttle_r1() {
-    echo "== lane: shuttle-r1 (known-failing reproducer; expected non-zero) =="
+    echo "== lane: shuttle-r1 (focused shuttle_r1 model; also in the shuttle gate) =="
     run_cargo "--cfg shuttle" test -p pagepool --test shuttle_r1 --release --locked
 }
 
@@ -360,7 +359,7 @@ self_test() {
         echo "self-test FAIL: dry-run all exited non-zero" >&2
         return 1
     fi
-    for token in "DRY-RUN" "--cfg loom" "--cfg shuttle" "miri test" "types_error" "pg_errno" "pg_qsort" "secure_zero" "-Zsanitizer=address" "-Zsanitizer=thread" "SANITIZER=address -e CRATE=pg_qsort" "SANITIZER=address -e CRATE=waiter" "waiter" "--offline"; do
+    for token in "DRY-RUN" "--cfg loom" "--cfg shuttle" "shuttle_r1" "miri test" "types_error" "pg_errno" "pg_qsort" "secure_zero" "-Zsanitizer=address" "-Zsanitizer=thread" "SANITIZER=address -e CRATE=pg_qsort" "SANITIZER=address -e CRATE=waiter" "waiter" "--offline"; do
         case "$out" in *"$token"*) ;; *) echo "self-test FAIL: dry-run output missing '$token'" >&2; return 1 ;; esac
     done
 

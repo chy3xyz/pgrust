@@ -608,10 +608,12 @@ pub fn return_warm() -> usize {
         if !t.is_null() {
             // SAFETY: published once by `start`, never freed.
             unsafe { (*t).unpark() };
-        } else if cfg!(not(target_os = "linux")) {
-            // macOS / others (no pool threads): the plain release inline, as set_pressure did; served, so no longer
-            // landing unless another ask came meanwhile. The bytes asked are still R1's answer.
-            let _ = purge_now(can as usize, None);
+        } else if cfg!(all(not(target_os = "linux"), not(shuttle))) {
+            // macOS / others (no pool threads): R1's own step inline, counted and in R1's order (`return_warm_now`,
+            // the ladder thread's own serve); served, so no longer landing unless another ask came meanwhile. The
+            // bytes asked are still R1's answer. Under `cfg(shuttle)` the model supplies the purger thread on every
+            // host, so it leaves LANDING for `serve_ask` as the Linux threaded path does.
+            let _ = return_warm_now(can as usize);
             let _ = LANDING.compare_exchange(bump(was), 0, AcqRel, Relaxed);
             return (bump(was) & ASK_BYTES) as usize;
         }

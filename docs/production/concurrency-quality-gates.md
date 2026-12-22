@@ -1,7 +1,7 @@
 # Concurrency quality gates (loom / shuttle / Miri / sanitizers)
 
-Status: W69 Phase 3 wiring, W71 finding fixes, and W72 wiring update
-(2026-12-22).
+Status: W69 Phase 3 wiring, W71 finding fixes, W72 wiring update, and W73
+`shuttle_r1` fix/promotion (2026-12-22).
 Local evidence was collected on this checkout with:
 
 - host: macOS arm64, Rust 1.96.0 (pinned) for loom/shuttle, and a temporary
@@ -11,12 +11,14 @@ Local evidence was collected on this checkout with:
   `rust-toolchain.toml` auto-installs pinned 1.96.0 inside the container) for
   ASan/TSan probes.
 
-No Rust source, `Cargo.toml`, `Cargo.lock`, or expected test output was
-modified. The hosted workflow `.github/workflows/quality-gates.yml` was green in the
+W69/W71/W72 changed no Rust source, `Cargo.toml`, `Cargo.lock`, or expected
+test output; W73 changed only the pagepool `return_warm` non-Linux fallback
+(and promoted `shuttle_r1` into the shuttle gate; see the W73 section below).
+The hosted workflow `.github/workflows/quality-gates.yml` was green in the
 W69 hosted run `51038179057` with the original lanes; the W72-extended
-Miri/ASan lanes have **not yet been dispatched** on GitHub Actions. Hosted
-x86_64 timings, runner limits, and image pulls for the extended lanes
-remain unvalidated until the next dispatch.
+Miri/ASan lanes and the W73 six-model shuttle lane have **not yet been
+dispatched** on GitHub Actions. Hosted x86_64 timings, runner limits, and
+image pulls for the extended lanes remain unvalidated until the next dispatch.
 
 - Entry point: `scripts/ci/concurrency-quality-gates.sh` (`--help`, `--list`,
   `--lanes <csv>`, `--lane <name>`, `--dry-run`, `--offline`, `--self-test`);
@@ -73,33 +75,38 @@ Excluded/blocked loom targets (not in the gate):
 | `pagepool --test loom_central three_threads_pop_and_push_back` | **Too slow**: still running after 60 s, killed after 30 min. Excluded; the filter `--skip three_threads_pop_and_push_back` keeps the two fast central tests. |
 | `pagepool --test loom_runs` (`cross_class_takes_and_frees`) | **Too slow**: still running after 120 s, killed. Excluded from gate. |
 
-### `shuttle` gate — 5 passed, 0 failed; `shuttle-r1` known failure
+### `shuttle` gate — 6 passed, 0 failed (W73 adds `shuttle_r1`)
 
 ```sh
 RUSTFLAGS="--cfg shuttle" cargo test -p pagepool \
   --test shuttle_claim --test shuttle_dead --test shuttle_retag \
-  --test shuttle_shed --test shuttle_shelf --release --locked --offline
+  --test shuttle_shed --test shuttle_shelf --test shuttle_r1 \
+  --release --locked --offline
 ```
 
 | Target | Result | Test time | Notes |
 |---|---|---|---|
-| `shuttle_claim` | **1 passed** | 0.01 s | default `SHUTTLE_ITERS=2000` |
-| `shuttle_dead` | **1 passed** | 1.86–1.92 s | check_random + check_pct |
-| `shuttle_retag` | **1 passed** | 5.72–5.78 s | check_random + check_pct |
-| `shuttle_shed` | **1 passed** | 2.33–2.35 s | check_pct |
-| `shuttle_shelf` | **1 passed** | 1.73 s | check_random + check_pct |
+| `shuttle_claim` | **1 passed** | 0.02 s | default `SHUTTLE_ITERS=2000` |
+| `shuttle_dead` | **1 passed** | 1.88 s | check_random + check_pct |
+| `shuttle_retag` | **1 passed** | 5.77 s | check_random + check_pct |
+| `shuttle_shed` | **1 passed** | 2.37 s | check_pct |
+| `shuttle_shelf` | **1 passed** | 1.74 s | check_random + check_pct |
+| `shuttle_r1` | **1 passed** | 0.76 s | W73 fix; default `SHUTTLE_ITERS=2000` (was deterministic failure) |
 
-Combined shuttle run (warm compile) took **13 s**, exit 0.
+Combined W73 shuttle lane run (cold compile 3.95 s, then 13.1 s of test
+targets) took **18.17 s** wall, exit 0; the earlier warm-compile five-model
+run took 13 s. W73 also added `shuttle_r1` to `lane_shuttle` and kept
+`--lane shuttle-r1` as a focused single-model lane (now passing).
 
-**Known failing finding: `shuttle_r1`** (not in the gate; runnable with
-`--lane shuttle-r1`, expected non-zero):
+**Resolved finding: `shuttle_r1`** (previously deterministic failure on
+macOS; not in the W69/W72 gate, expected non-zero via `--lane shuttle-r1`):
 
 ```sh
 RUSTFLAGS="--cfg shuttle" cargo test -p pagepool --test shuttle_r1 --release --locked --offline
 ```
 
-Result: **FAILED, exit 101** in 0.00 s at default iterations with pinned
-Rust 1.96.0 on this host:
+Before W73 this failed with **exit 101** in 0.00 s at default iterations with
+pinned Rust 1.96.0 on this host:
 
 ```text
 test r1_ask_races_the_purgers_pass ... FAILED
@@ -107,11 +114,18 @@ thread 'r1_ask_races_the_purgers_pass' panicked at crates/_support/pagepool/test
 R1's ask was served by a plain purge, not return_warm_now
 ```
 
-Shuttle serializes a failing schedule and prints a replay string. This is a
-deterministic failure of the model/implementation assertion at
-`crates/_support/pagepool/tests/shuttle_r1.rs`, recorded as a finding; it is
-not silently excluded from the inventory (the script exposes the `shuttle-r1`
-reproducer lane and `--list` documents it).
+W73 root cause/decision: `pagepool::return_warm()`'s non-Linux no-pool-thread
+fallback called the uncounted plain `purge_now(can, None)` and cleared
+`LANDING` without the R1 step/call accounting, contradicting the documented
+R1 contract (`r1_counts` counts every `return_warm_now`, "the purger's and
+the ladder thread's own", in R1 order). The fallback now calls counted,
+R1-ordered `return_warm_now(can)`, keeping the same inline-release,
+`LANDING` clear/CAS and return-value behavior on macOS/others while fixing
+the counter drift. Under `cfg(shuttle)`, the non-Linux inline fallback is
+gated off (`cfg!(all(not(target_os = "linux"), not(shuttle)))`) because the
+model supplies the purger thread on every host; that preserves the deferred
+LANDING/`serve_ask` race on macOS exactly as on Linux instead of weakening
+the model. Linux behavior is unchanged. See the W73 section below.
 
 ### `miri` gate — 27 passed, 0 failed (W72: adds `pg_qsort` + `secure_zero`)
 
@@ -236,7 +250,7 @@ and exits 78 (never a pass).
 | `pgrc_write` | `crates/backend/access/pgrcolumnar/pgrc_write/tests/loom.rs` | None (documented pgstat static block; local libre2 build-script panic) | Fix pgstat static cone + provide libre2 or `PGRUST_FORCE_NO_RE2=1` in CI |
 | `runtime` scheduler/ledger models | `crates/backend/executor/runtime/tests/loom.rs` | None (compile blocked by `memledger` E0015 with `--cfg loom`) | Fix static cone; then select the fast preemption-bound models |
 | `pagepool` loom | `loom_central`, `loom_abandoned`, `loom_small`, `loom_runs` | Fast subset: 6 passed (`loom_abandoned` 2, `loom_central` 2, `loom_small` 2) | `three_threads_pop_and_push_back` (>30 min locally) and `loom_runs` (>120 s) excluded; not wired to a timeout gate |
-| `pagepool` shuttle | `shuttle_claim`, `shuttle_dead`, `shuttle_retag`, `shuttle_shed`, `shuttle_shelf`, `shuttle_r1` | 5 passing models | `shuttle_r1` deterministic failure finding; model needs owner triage |
+| `pagepool` shuttle | `shuttle_claim`, `shuttle_dead`, `shuttle_retag`, `shuttle_shed`, `shuttle_shelf`, `shuttle_r1` | 6 passing models (W73 fixed and promoted `shuttle_r1` into the shuttle gate) | None in the wired shuttle set; `--lane shuttle-r1` remains as a focused single-model lane |
 | `types_error` | unit tests | `miri`: 15 passed | No loom/sanitizer needed; pure logic |
 | `pg_errno` | unit test | `miri`: 1 passed (Miri covers the errno FFI shim) | No sanitizer lane |
 | `pg_qsort` | unit tests | `asan`: 6 passed; `miri`: 6 passed (W72) | Covered (W71 fixed empty-slice pointer UB) |
@@ -246,10 +260,12 @@ and exits 78 (never a pass).
 
 ## Known gaps / recommended follow-ups
 
-1. **Fix or triage `shuttle_r1`** (`crates/_support/pagepool/tests/shuttle_r1.rs`):
-   deterministic model failure at line 55; decide whether the assertion/model
-   or `return_warm`/`serve_ask` implementation is wrong. Keep it out of the
-   passing gate until then, but keep the reproducer lane.
+1. **Resolved (W73): `shuttle_r1`** (`crates/_support/pagepool/tests/shuttle_r1.rs`):
+   the non-Linux inline `return_warm` fallback now uses counted R1-ordered
+   `return_warm_now` and is excluded under `cfg(shuttle)` so the model runs
+   the deferred landing/`serve_ask` path on every host. `shuttle_r1` passes
+   and is part of the default shuttle gate (6 models); `--lane shuttle-r1`
+   remains for a focused run.
 2. **Unblock loom compilation for `memledger`/`pgstat` static `pgsync::Mutex`**:
    replace static `Mutex::new` sites with const/`process_global!`-style
    initialization so `latch`, `pg_barrier`, `pgrc_read`, `runtime`, and
@@ -272,6 +288,8 @@ and exits 78 (never a pass).
 6. **Hosted execution:** run `.github/workflows/quality-gates.yml` via
    `workflow_dispatch` on Ubuntu 24.04 x86_64 and record the run on the
    workflow/docs; local evidence is macOS arm64 host + Linux arm64 Docker only.
+   The next dispatch will also be the first hosted run of the W73 `shuttle_r1`
+   model in the shuttle gate.
 
 ## W71 Miri/ASan fixes (2026-12-22)
 
@@ -363,7 +381,7 @@ recipe as W69 (Linux arm64, leak detection left enabled).
   LeakSanitizer report** (previously 40-byte leak / exit 1);
   `pg_qsort --lib` **6 passed, 0 failed**, exit 0, no ASan/LSan report.
 
-### Optional triage: `shuttle_r1` (not fixed; out of W71 edit scope)
+### Optional triage: `shuttle_r1` (not fixed in W71; superseded by W73 below)
 
 Re-ran `RUSTFLAGS="--cfg shuttle" cargo test -p pagepool --test shuttle_r1
 --release --locked --offline` on the macOS arm64 host: deterministic failure
@@ -423,7 +441,8 @@ Wired the W71 fixes into the gates; no Rust source, `Cargo.toml`/
   unchanged: UBSan GAP (`rustc 1.96.0` rejects `-Zsanitizer=undefined`),
   loom static blockers (`memledger` E0015 for
   `latch`/`pg_barrier`/`pgrc_read`/`runtime`, `pgstat` + libre2 for
-  `pgrc_write`), and the separate `shuttle-r1` deterministic reproducer.
+  `pgrc_write`), and the separate `shuttle-r1` deterministic reproducer
+  (fixed and promoted in W73 below).
 - Local W72 validation: `bash -n` and `/bin/bash -n` (stock 3.2.57) pass;
   `shellcheck scripts/ci/concurrency-quality-gates.sh` is clean; `--help`,
   `--list`, `--dry-run --lanes miri,asan,tsan --offline`, and `--self-test`
@@ -438,6 +457,84 @@ Wired the W71 fixes into the gates; no Rust source, `Cargo.toml`/
   validated its command via dry-run/self-test only.
 - Remaining gaps / next steps: dispatch the W72-extended hosted workflow to
   validate x86_64 timings (Miri 60-min job, sanitizers 45-min job) and image
-  pulls; `shuttle_r1` needs owner triage; `scripts/pagepool-tsan.sh`
-  (pagepool TSan) and full workspace Miri/sanitizer coverage (including
-  `mempolicy`) remain unwired; no Rust UBSan exists on pinned 1.96.0.
+  pulls; `shuttle_r1` was still triaged as a follow-up in W72 and is fixed
+  and promoted in W73 below; `scripts/pagepool-tsan.sh` (pagepool TSan) and
+  full workspace Miri/sanitizer coverage (including `mempolicy`) remain
+  unwired; no Rust UBSan exists on pinned 1.96.0.
+
+
+## W73 `shuttle_r1` fix and promotion (2026-12-22)
+
+Resolved the deterministic `shuttle_r1` failure on the macOS arm64 host and
+promoted it into the default shuttle gate; no model assertion or weakening
+was needed.
+
+### Decision / root cause
+
+`pagepool::return_warm()` asks the purger for an R1 release by setting
+`LANDING`; when `THREAD` is null on non-Linux hosts (no pool threads), its
+`cfg!(not(target_os = "linux"))` fallback released inline and cleared
+`LANDING` via `purge_now(can, None)`. That plain purge path did not call
+`return_warm_now`, so `r1_counts().calls` (and step counters) never moved on
+macOS even when an ask was served inline, and it used the plain-purge
+release order instead of R1's order. The documented R1 clock contract
+(`R1Counts`: "every `return_warm_now` (the purger's and the ladder thread's
+own), by step") and the model assertion both expect the counted R1 path.
+
+Changes in `crates/_support/pagepool/src/purger.rs`:
+
+- The non-Linux no-pool-thread fallback now calls `return_warm_now(can as
+  usize)` rather than `purge_now(can as usize, None)`. It still releases
+  inline on the ladder thread, clears `LANDING` with the same CAS, and returns
+  the same asked bytes; only the R1 order and accounting are corrected.
+  Linux's threaded path is untouched.
+- The fallback condition is now `cfg!(all(not(target_os = "linux"),
+  not(shuttle)))`. Under `cfg(shuttle)` the test supplies the purger thread
+  on every host, so macOS now models the same deferred `LANDING`/`serve_ask`
+  race as Linux rather than taking the inline branch. This strengthens model
+  portability without changing production mac/Linux behavior.
+
+Promotion/wiring:
+
+- `scripts/ci/concurrency-quality-gates.sh`: `lane_shuttle` now runs
+  `shuttle_claim`, `shuttle_dead`, `shuttle_retag`, `shuttle_shed`,
+  `shuttle_shelf`, and `shuttle_r1` (6 tests). `shuttle-r1` remains a valid
+  lane selecting only `shuttle_r1` (now passing, no longer a known-failing
+  reproducer). Help/list/top comments and self-test tokens were updated
+  (`shuttle_r1` now checked in `--dry-run --lanes all`).
+- `.github/workflows/quality-gates.yml`: model summary records the six-model
+  shuttle gate and that `shuttle-r1` is no longer a known failure (still
+  available as `--lane shuttle-r1`).
+
+### W73 validation (macOS arm64, pinned Rust 1.96.0, `--locked --offline`)
+
+| Command | Result | Time |
+|---|---|---|
+| `RUSTFLAGS="--cfg shuttle" cargo test -p pagepool --test shuttle_r1 --release --locked --offline` | **1 passed, 0 failed**, exit 0 | 0.78 s test (7.27 s cold compile+run) |
+| `scripts/ci/concurrency-quality-gates.sh --lane shuttle-r1 --offline` | **1 passed, 0 failed**, exit 0 | 1.70 s wall |
+| `scripts/ci/concurrency-quality-gates.sh --lane shuttle --offline` | **6 passed, 0 failed**, exit 0 (claim 0.02 s, dead 1.88 s, r1 0.76 s, retag 5.77 s, shed 2.37 s, shelf 1.74 s) | 18.17 s wall (cold compile 3.95 s) |
+| `scripts/ci/concurrency-quality-gates.sh --lane loom --offline` | **41 passed, 0 failed**, exit 0 (waiter 25 0.36 s, litmus 1 0.00 s, fdnb 2 0.51 s, pgrc_marks 7 0.50 s, pagepool fast subset 6: abandoned 2 0.03 s, central 2 8.42 s, small 2 0.07 s) | 40.77 s wall (cold compile) |
+| `cargo fmt --check -p pagepool` | clean, exit 0 | — |
+| `bash -n`, `/bin/bash -n`, `--self-test`, `--dry-run --lanes shuttle --offline` | pass (dry-run lists `--test shuttle_r1`); `shellcheck` clean; `actionlint .github/workflows/quality-gates.yml` clean | — |
+| `python3 scripts/ci/check_doc_paths.py` | pass (72 files, 3091 citations checked: 2930 exist, 161 allowlisted, 0 missing) | — |
+
+A temporary non-`cfg(shuttle)` macOS test (added and removed without touching
+committed files; `cargo test -p pagepool --test w73_tmp --locked --offline`)
+exercised the non-Linux inline fallback directly: `return_warm()` on one
+WarmDirty superpage returned `asked > 0`, incremented `r1_counts().calls` by
+exactly 1, left `landing(u32::MAX) == 0`, and passed `hooks::check()`.
+
+Existing default lib tests: `cargo test -p pagepool --lib --locked --offline
+-- --test-threads=1` gives **11 passed, 1 failed** because
+`tests::pool_kernels` fails its `s.claimed == 0` assertion on this macOS host
+(parked/stranded shelf bytes). Re-running with the unchanged pre-W73
+`purger.rs` reproduces the identical failure, so it is pre-existing and
+unrelated to this fallback change; the default lib lane is not part of the
+concurrency quality gate. All gated shuttle/loom models above pass.
+
+Remaining blockers/recommendation: no `shuttle_r1` blocker remains. Hosted
+x86_64 dispatch of `.github/workflows/quality-gates.yml` (now including W73
+shuttle_r1 and the W72-extended Miri/ASan lanes) is still pending; the
+pre-existing macOS `pagepool --lib` `pool_kernels` failure and absent
+`scripts/pagepool-tsan.sh` / full-workspace sanitizer coverage remain
+separate tracked gaps.
