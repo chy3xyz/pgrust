@@ -125,7 +125,8 @@ fn remember_absorbed_requests_escalates_failure_to_panic() {
 // Issue #57 catch-site guard: an Err reaching the recovery loop with the
 // crit-section count still nonzero bypassed errstart's ERROR->PANIC
 // promotion (into_error); abort_cleanup must escalate instead of laundering
-// the leaked section with SetCritSectionCount(0) and recovering.
+// the leaked section with SetCritSectionCount(0) and recovering — as the
+// elog PANIC exit payload (PanicExitThread), never a plain Rust panic.
 #[test]
 fn abort_cleanup_escalates_leaked_crit_section() {
     let err = PgError::new(ERROR, "out of memory allocating pendingOps");
@@ -134,11 +135,11 @@ fn abort_cleanup_escalates_leaked_crit_section() {
         abort_cleanup(&err);
     }));
     g::SetCritSectionCount(0);
-    let payload = result.unwrap_err();
-    let msg = payload
-        .downcast_ref::<&'static str>()
-        .expect("crash-and-restart string payload");
-    assert!(msg.contains("critical section"), "got: {msg}");
+    let payload = result.expect_err("escaped critical section must PANIC");
+    assert!(
+        payload.is::<types_error::PanicExitThread>(),
+        "must escalate as elog's PANIC exit payload, not a plain Rust panic"
+    );
 }
 
 #[test]

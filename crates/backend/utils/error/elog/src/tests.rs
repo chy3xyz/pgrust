@@ -1537,3 +1537,42 @@ fn borrowed_frames_past_the_slots_among_boxed_frames_keep_order() {
     }
     assert!(error_stack_clean());
 }
+
+// W96: designed exit payloads must not be demoted by a containment layer, and
+// the panic hook must classify exactly the control-flow payloads as silent.
+#[test]
+fn exit_payload_containment_rethrows_panic_exit_and_drops_plain_panics() {
+    use ::types_error::PanicExitThread;
+    use std::panic::{catch_unwind, panic_any, AssertUnwindSafe};
+
+    // Plain panic: helper returns and the outer containment keeps control.
+    let plain = catch_unwind(|| panic_any("ordinary bug")).expect_err("plain panic unwinds");
+    resume_if_exit_panic(plain);
+
+    // PANIC exit: helper re-raises the exact payload; it is never swallowed.
+    let panic_exit = catch_unwind(|| panic_any(PanicExitThread)).expect_err("PANIC exit unwinds");
+    let rethrown = catch_unwind(AssertUnwindSafe(|| resume_if_exit_panic(panic_exit)))
+        .expect_err("resume_if_exit_panic must rethrow PanicExitThread");
+    assert!(
+        rethrown.is::<PanicExitThread>(),
+        "PanicExitThread must stay the payload, got a demotion"
+    );
+
+    // Hook classification: structured errors and designed exits are quiet so
+    // elog's own PANIC/FATAL report is the only line; plain panics stay loud.
+    assert!(is_silent_panic_payload(&PanicExitThread));
+    assert!(is_silent_panic_payload(&PgError::new(ERROR, "structured")));
+    assert!(is_silent_panic_payload(&Box::new(PgError::new(
+        ERROR, "boxed"
+    ))));
+    assert!(!is_silent_panic_payload(&"plain panic"));
+    assert!(!is_silent_panic_payload(&String::from("plain panic")));
+}
+
+// W96: the panic hook's query reader must be panic-free even when called
+// outside any armed query (and during a panic); it returns None instead.
+#[test]
+fn with_debug_query_string_is_safe_when_unarmed() {
+    let seen = std::panic::catch_unwind(|| with_debug_query_string(|q| q.is_none()));
+    assert_eq!(seen.expect("query reader must not panic"), true);
+}

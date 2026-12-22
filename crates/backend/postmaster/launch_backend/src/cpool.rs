@@ -230,7 +230,8 @@ pub(super) fn decide_park(child_type: BackendType, child_pid: pid_t) -> bool {
         return false;
     }
     // unwind-ok: log-then-die (a reset that fails leaves the thread to exit as today)
-    if std::panic::catch_unwind(reset_session_state).is_err() {
+    if let Err(payload) = std::panic::catch_unwind(reset_session_state) {
+        elog::resume_if_exit_panic(payload);
         REFUSED.fetch_add(1, Relaxed);
         return false;
     }

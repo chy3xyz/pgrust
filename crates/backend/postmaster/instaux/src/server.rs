@@ -66,7 +66,14 @@ pub fn postmaster_start() -> PgResult<()> {
     std::thread::Builder::new()
         .name("pg:instaux".into())
         .stack_size(256 * 1024)
-        .spawn(pagegive::pinned(move || accept_loop(tcp, unix)))
+        .spawn(pagegive::pinned(move || {
+            // unwind-ok: log-then-die
+            if let Err(payload) =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| accept_loop(tcp, unix)))
+            {
+                elog::abort_on_exit_panic(payload);
+            }
+        }))
         .map_err(|e| start_error(format!("could not start the instance aux listener: {e}")))?;
     Ok(())
 }
@@ -137,7 +144,12 @@ fn spawn_conn<S: Read + Write + Send + std::fmt::Debug + 'static>(stream: S) {
         .name("pg:instaux-conn".into())
         .stack_size(512 * 1024)
         .spawn(pagegive::pinned(move || {
-            serve(stream);
+            // unwind-ok: log-then-die
+            if let Err(payload) =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| serve(stream)))
+            {
+                elog::abort_on_exit_panic(payload);
+            }
             INFLIGHT.fetch_sub(1, Relaxed);
         }));
     if spawned.is_err() {
@@ -154,7 +166,10 @@ fn serve<S: Read + Write + std::fmt::Debug>(stream: S) {
             // unwind-ok: worker-containment
             match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| crate::api::handle(&req, &identities))) {
                 Ok(r) => Some(r),
-                Err(_) => Some(crate::http::Response::error(500, "internal", "the control request failed")),
+                Err(payload) => {
+                    elog::resume_if_exit_panic(payload);
+                    Some(crate::http::Response::error(500, "internal", "the control request failed"))
+                }
             }
         }
         Err(e) => crate::http::error_response(&e),

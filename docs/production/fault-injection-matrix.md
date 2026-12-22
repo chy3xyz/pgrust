@@ -126,6 +126,23 @@ validation are in `docs/production/fault-injection-pgrust-results.md`.
 | `enospc` / `eio` / `fsync` | **SKIP** (W28 macOS) | Original macOS unprivileged run had no privileged block/filesystem fault injection; W44 later recorded Linux privileged `enospc` PASS and `eio` PASS experimentally (and `checkpoint_interrupt`/`fsync` SKIP) in `docs/production/fault-injection-lab.md`, running as `PASS_WITH_SKIPS` (6 PASS, 0 FAIL, 2 SKIP). Not counted as production evidence. |
 
 Overall pgrust run (W28 macOS): `PASS_WITH_SKIPS` (4 PASS, 0 FAIL, 4 SKIP), exit 0 in 12 s.
+
+W96 follow-up (2026-12-23, **static/unit only; no new live drill**): hardened
+the fatal/PANIC path observed in the W28/W44 pgrust logs. The panic hook now
+suppresses default Rust `panicked at ... Box<dyn Any>` output for designed
+exit payloads and never panics on failing stderr writes (previously EIO could
+trigger `thread panicked while processing panic. aborting`); the postmaster
+main boundary converts `PanicExitThread` to controlled SIGABRT/abort instead of
+uncaught-panic exit 101; runtime pool executors (including the default
+non-pooldb posture) catch and announce PANIC `SIGABRT` then respawn; and
+postmaster-lifetime threads (`memruntime`, `instaux`, `bgjobs`) rethrow
+`PanicExitThread` through containment and abort the server generation at the
+thread top so the supervisor restarts. Checkpointer/bgwriter/walwriter critical
+section escapes now use the elog PANIC path. Unit tests cover exit-payload
+rethrow/classification, clean child-boundary unwinding, and startup/
+checkpointer/executor `SIGABRT` announcements. Live `wal_truncate`/`eio`
+re-validation on a current Linux artifact remains pending; details in
+`docs/production/fault-injection-pgrust-results.md` ("W96 follow-up").
 Harness adaptations needed for pgrust: apply `ulimit -s 65520`,
 `RUST_MIN_STACK=33554432`, `io_method=sync`, `max_stack_depth=60000`, and
 staged share env; omit native psql `-w` and name the uncommitted session via
@@ -226,7 +243,12 @@ experimentally on one pgrust build; W44 also passed `enospc` and `eio`
 experimentally on the Linux fast-profile build (`docs/production/fault-injection-lab.md`).
 The startup Rust panic/abort after `PANIC` on truncated checkpoint WAL, an
 `initdb` abort on a too-small 32 MB tmpfs, and a backend Rust panic under EIO
-are noted for pgrust owners. pgrust production readiness for G1 remains open.
+are noted for pgrust owners. W96 addressed the PANIC/EIO panic-hook, child
+announcement, executor boundary, postmaster main-thread, and lifetime-thread
+paths in code with offline unit tests (see §4 W96 and
+`docs/production/fault-injection-pgrust-results.md`); live confirmation on a
+current artifact is still pending. pgrust production readiness for G1 remains
+open.
 
 ## 7. Open gaps and recommendations
 

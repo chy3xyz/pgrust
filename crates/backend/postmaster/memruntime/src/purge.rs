@@ -292,7 +292,9 @@ pub fn start() -> bool {
         .spawn(pagegive::pinned(|| {
             mcx::set_purge_wake(wake);
             // unwind-ok: log-then-die
-            let _ = std::panic::catch_unwind(run);
+            if let Err(payload) = std::panic::catch_unwind(run) {
+                elog::abort_on_exit_panic(payload);
+            }
         }));
     match spawned {
         Ok(h) => {

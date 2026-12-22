@@ -87,8 +87,11 @@ pub fn start() -> bool {
             }
             let body: fn() = if service { run_service } else { run };
             // unwind-ok: log-then-die
-            if std::panic::catch_unwind(body).is_err() && service {
-                crate::service::log_stopped();
+            if let Err(payload) = std::panic::catch_unwind(body) {
+                elog::abort_on_exit_panic(payload);
+                if service {
+                    crate::service::log_stopped();
+                }
             }
         }));
     match spawned {

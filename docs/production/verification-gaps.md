@@ -28,6 +28,14 @@ verify. It is not a verification pass.
   lines after `for ... {` headers, not unannotated allocations; the generator
   and other crates were unchanged. Details in
   `docs/production/unsafe-audit-pilot.md`.
+- W96 update: hardened the pgrust fatal/PANIC path (panic-hook silence for
+  designed exit payloads and panic-free query/stderr writes, postmaster main
+  top-boundary SIGABRT, runtime-executor / postmaster-lifetime thread
+  crash boundaries, and checkpointer/bgwriter/walwriter critical-section PANIC
+  escalation) with offline unit tests; no new live fault drill was run. See
+  `docs/production/fault-injection-pgrust-results.md` ("W96 follow-up") and
+  `docs/production/fault-injection-matrix.md` §4/§6. Live pgrust
+  `wal_truncate`/`eio` re-validation remains open.
 - W87 update: fixed three pre-existing code-level test failures: `gravity_fn`
   `t_tiers::lints` (rustfmt-moved allocation tags accepted within the
   allocation's balanced expression, generator tags after rustfmt, hand-written

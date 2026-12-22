@@ -141,6 +141,10 @@ pub fn bgwriter_error_recovery(state: &mut BgWriterState, err: &PgError) {
 }
 
 fn abort_cleanup(err: &PgError) {
+    // C parity: an error escaping a critical section must be PANIC (the
+    // durability law applies to the background writer too); never launder a
+    // leaked section by resetting the count.
+    elog::panic_on_crit_section_escape(err);
     g::SetInterruptHoldoffCount(0);
     g::SetCritSectionCount(0);
     g::HoldInterrupts();

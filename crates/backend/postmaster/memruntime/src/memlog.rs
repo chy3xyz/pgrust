@@ -194,7 +194,9 @@ pub fn start() -> bool {
             elog::config::set_log_line_prefix(prefix);
             localtime::globals::set_log_timezone(tz);
             // unwind-ok: log-then-die
-            let _ = std::panic::catch_unwind(run);
+            if let Err(payload) = std::panic::catch_unwind(run) {
+                elog::abort_on_exit_panic(payload);
+            }
             // the drainer is gone: every push from here on is written by its own thread
             pgsync::lock(&RING).closed = true;
             EMPTIED.notify_all();

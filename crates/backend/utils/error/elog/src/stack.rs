@@ -776,6 +776,65 @@ pub fn panic_on_crit_section_escape(error: &PgError) {
     std::panic::panic_any(types_error::PanicExitThread);
 }
 
+/// True for panic payloads that are control-flow rather than a bug: a
+/// structured PgError thrown through the ereport-through-infallible-code
+/// idiom, and every designed exit payload (`PanicExitThread`, `ProcExitThread`,
+/// `KilledBySignal`, `PoolRetireRaw` via `types_error::is_exit_payload`).
+///
+/// The process panic hook suppresses Rust's default `panicked at ...:
+/// Box<dyn Any>` line for these: elog already emitted the `PANIC:`/`FATAL:`
+/// report where there is one, and the payload must still unwind to the
+/// thread/postmaster crash boundary. This is diagnostic deduplication only;
+/// it changes no exit status, payload, or cleanup path.
+pub fn is_silent_panic_payload(payload: &(dyn std::any::Any + Send)) -> bool {
+    payload.is::<PgError>() || payload.is::<Box<PgError>>() || types_error::is_exit_payload(payload)
+}
+
+/// Containment guard for `catch_unwind` boundaries that may absorb a plain
+/// panic (best-effort cleanup, a log fallback, a periodic tick): re-raise a
+/// designed exit payload unchanged and drop only ordinary panics.
+///
+/// DURABILITY LAW (fsyncgate): swallowing `PanicExitThread` on a durability
+/// path would turn crash-and-WAL-replay back into retry-and-trust-the-kernel.
+/// Every containment layer between an elog PANIC/fsync failure and the
+/// thread top must route its caught payload through this helper (or the
+/// thread boundary) instead of discarding it.
+#[cold]
+#[inline(never)]
+pub fn resume_if_exit_panic(payload: Box<dyn std::any::Any + Send>) {
+    if types_error::is_exit_payload(payload.as_ref()) {
+        std::panic::resume_unwind(payload);
+    }
+}
+
+/// Top-of-thread boundary for a postmaster-lifetime thread that has no
+/// pmchild slot/pid to announce against (memory-service threads, the
+/// instance-aux listener/connections, the bgjobs dispatcher, ...). A designed
+/// exit payload arriving here (PANIC/FATAL/crash-injection) must end the
+/// server generation so the supervisor runs the ordinary crash/restart
+/// choreography; silently letting one service thread die would leave a
+/// half-dead server. C's `abort()` renders as a process SIGABRT, which the
+/// crash-signal handler reports to the supervisor. Plain panics return to the
+/// caller's existing containment policy.
+#[cold]
+#[inline(never)]
+pub fn abort_on_exit_panic(payload: Box<dyn std::any::Any + Send>) {
+    if types_error::is_exit_payload(payload.as_ref()) {
+        drop(payload);
+        abort_process_after_flush();
+    }
+}
+
+/// C `abort()` after flushing stdio/log buffers: process SIGABRT, no Rust
+/// panic runtime message and no double-panic hook. Used by the postmaster
+/// main-thread boundary and the postmaster-lifetime thread boundary above.
+#[cold]
+#[inline(never)]
+pub fn abort_process_after_flush() -> ! {
+    flush_all();
+    std::process::abort()
+}
+
 /// D2933 (user 2026-09-29: "when crashing, the whole system should abort like
 /// postgres does"): a plain Rust panic -- a payload that is neither a
 /// structured error (`PgError` / `Box<PgError>`) nor an exit payload

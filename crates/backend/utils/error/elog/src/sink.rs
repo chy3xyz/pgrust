@@ -335,9 +335,19 @@ pub(crate) fn retired_debug_query_string() -> Option<String> {
 }
 
 // current_query()'s read: the borrowed text is handed to `f` so the raw
-// parts never escape this module.
+// parts never escape this module. Panic-free by construction: the panic hook
+// calls this while a thread is already unwinding (and possibly during TLS
+// teardown), where a `with`/`borrow` panic would turn a controlled exit into
+// Rust's double-panic abort.
 pub fn with_debug_query_string<R>(f: impl FnOnce(Option<&str>) -> R) -> R {
-    let armed = DEBUG_QUERY_STACK.with(|s| s.borrow().last().map(|&(_, p, len)| (p, len)));
+    let armed = DEBUG_QUERY_STACK
+        .try_with(|s| {
+            s.try_borrow()
+                .ok()
+                .and_then(|st| st.last().map(|&(_, p, len)| (p, len)))
+        })
+        .ok()
+        .flatten();
     match armed {
         // SAFETY: the top entry belongs to a live guard (Drop removes an entry
         // the instant its guard dies), and that guard borrows its `&str` for
