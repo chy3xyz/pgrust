@@ -3776,7 +3776,7 @@ fn exec_type_set_col_names_skips_empty_and_dropped() {
             .lappend(mcx, Node::mk_string(mcx, "").unwrap())
             .unwrap();
         let before2 = desc.attrs[2].attname;
-        crate::interp::exec_type_set_col_names(&mut desc, &names);
+        crate::interp::exec_type_set_col_names(&mut desc, &names).unwrap();
         assert_eq!(desc.attrs[0].attname.name_str(), b"a");
         // Dropped column keeps its name; empty alias keeps the original.
         assert_ne!(desc.attrs[1].attname.name_str(), b"b");
@@ -5985,4 +5985,78 @@ mod agg_copy_expanded_trans_value {
             );
         }
     }
+}
+
+#[test]
+fn malformed_required_node_fields_return_typed_internal_errors() {
+    install_seams();
+    use ::types_nodes::primnodes::{
+        BoolTestType, BooleanTest, JsonIsPredicate, JsonValueExpr, NullTest, NullTestType,
+    };
+    with_mcx(|mcx| {
+        let malformed = [
+            Node::mk(
+                mcx,
+                NullTest {
+                    arg: None,
+                    nulltesttype: NullTestType::IS_NULL,
+                    argisrow: false,
+                    location: -1,
+                },
+            )
+            .unwrap(),
+            Node::mk(
+                mcx,
+                BooleanTest {
+                    arg: None,
+                    booltesttype: BoolTestType::IS_TRUE,
+                    location: -1,
+                },
+            )
+            .unwrap(),
+            Node::mk(
+                mcx,
+                JsonValueExpr {
+                    raw_expr: None,
+                    formatted_expr: None,
+                    format: None,
+                },
+            )
+            .unwrap(),
+            Node::mk(mcx, JsonIsPredicate::default()).unwrap(),
+        ];
+        for node in malformed {
+            let err = exec_init_expr(mcx, Some(node), ParamBind::NONE)
+                .err()
+                .expect("malformed node must return an error, not panic");
+            assert_eq!(err.sqlstate, ::types_error::ERRCODE_INTERNAL_ERROR);
+        }
+    });
+}
+
+#[test]
+fn non_string_colname_returns_typed_internal_error() {
+    install_seams();
+    with_mcx(|mcx| {
+        let rc = desc_int4(mcx, 2);
+        let mut desc = ::tupdesc::CreateTupleDescCopy(mcx, rc.as_ref()).unwrap();
+        let mut names = NodeList::nil();
+        names
+            .lappend(mcx, Node::mk_integer(mcx, 7).unwrap())
+            .unwrap();
+        let err = crate::interp::exec_type_set_col_names(&mut desc, &names)
+            .expect_err("non-string colname must return an error");
+        assert_eq!(err.sqlstate, ::types_error::ERRCODE_INTERNAL_ERROR);
+    });
+}
+
+#[test]
+fn agg_datum_copy_unsupported_typlen_returns_error() {
+    install_seams();
+    with_mcx(|mcx| {
+        // typlen 0 hits the unsupported by-ref branch before dereferencing p.
+        let err = unsafe { crate::interp::agg_datum_copy(mcx, Datum::from_i32(1), 0) }
+            .expect_err("unsupported by-ref typlen must return an error");
+        assert_eq!(err.sqlstate, ::types_error::ERRCODE_INTERNAL_ERROR);
+    });
 }

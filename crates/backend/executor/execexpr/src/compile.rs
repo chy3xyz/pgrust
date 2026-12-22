@@ -130,6 +130,60 @@ fn feature_unported(what: &str) -> Box<PgError> {
     )
 }
 
+/// A malformed plan/expression shape that the planner guarantees cannot
+/// occur. Return a typed internal error instead of panicking; the C twin
+/// raises elog(ERROR) for these invariant violations.
+#[track_caller]
+#[cold]
+#[inline(never)]
+fn internal_error(what: impl Into<String>) -> Box<PgError> {
+    Box::new(PgError::error(what.into()).with_sqlstate(::types_error::ERRCODE_INTERNAL_ERROR))
+}
+
+/// Fallible variant of `Node::as_*`: checks the tag and converts a mismatch
+/// into a typed internal error rather than a panic.
+#[inline]
+fn expect_node_as<'mcx, T>(
+    node: Node<'mcx>,
+    what: &str,
+    get: fn(Node<'mcx>) -> Option<&'mcx T>,
+) -> PgResult<&'mcx T> {
+    get(node).ok_or_else(|| {
+        internal_error(format!(
+            "{what}: expected node tag, got {:?}",
+            node.node_tag()
+        ))
+    })
+}
+
+/// Fallible generic node-variant cast (for node variants without an `as_*`).
+#[inline]
+fn expect_node_variant<'mcx, T: ::types_nodes::NodeVariant<'mcx>>(
+    node: Node<'mcx>,
+    what: &str,
+) -> PgResult<&'mcx T> {
+    node.as_variant::<T>()
+        .ok_or_else(|| internal_error(format!("{what}: unexpected node tag {:?}", node.node_tag())))
+}
+
+/// Require a field the planner/parser always fills on this node shape.
+#[inline]
+fn require_field<T>(field: Option<T>, what: &str) -> PgResult<T> {
+    field.ok_or_else(|| internal_error(format!("missing required node field: {what}")))
+}
+
+#[inline]
+fn array_layout<T>(n: usize, what: &str) -> PgResult<core::alloc::Layout> {
+    core::alloc::Layout::array::<T>(n)
+        .map_err(|_| internal_error(format!("{what}: layout size overflow")))
+}
+
+#[inline]
+fn sized_layout(size: usize, align: usize, what: &str) -> PgResult<core::alloc::Layout> {
+    core::alloc::Layout::from_size_align(size, align)
+        .map_err(|_| internal_error(format!("{what}: invalid layout")))
+}
+
 // C ExprEvalPushStep's growth shape: 16 steps up front (new_in), doubling.
 #[inline(always)]
 pub(crate) fn push_step(state: &mut ExprState<'_>, mcx: Mcx<'_>, step: Step) -> PgResult<()> {
@@ -550,9 +604,12 @@ fn build_projection_info_ext<'mcx>(
     create_expr_setup_steps(&mut state, mcx, target_list.as_slice(), agg, params, sub)?;
 
     for tle_node in target_list.iter() {
-        let tle = tle_node
-            .as_target_entry()
-            .unwrap_or_else(|| panic!("expected TargetEntry, got tag {:?}", tle_node.node_tag()));
+        let Some(tle) = tle_node.as_target_entry() else {
+            return Err(internal_error(format!(
+                "expected TargetEntry, got tag {:?}",
+                tle_node.node_tag()
+            )));
+        };
         let mut safe_var: Option<&Var<'_>> = None;
         if let Some(variable) = tle.expr.as_var() {
             if variable.varattno > 0 {
@@ -881,17 +938,18 @@ fn agg_state_node(agg_node: FmNodePtr) -> PgResult<NonNull<::types_fmgr::AggStat
         // Invariant tripwire: a by-ref transition type always comes with an
         // AggStateNode (nodeagg/src/lib.rs:1127; nodewindowagg/src/lib.rs:606-612,
         // passed at :761 and :1225).
-        panic!(
+        return Err(internal_error(
             "by-reference transition type without an AggStateNode: every production \
              caller supplies one (nodeagg/src/lib.rs:1127, \
-             nodewindowagg/src/lib.rs:761 and :1225)"
-        );
+             nodewindowagg/src/lib.rs:761 and :1225)",
+        ));
     };
     // SAFETY: build-time read of the caller's live node header.
-    assert!(
-        unsafe { p.as_ref().tag } == ::types_fmgr::T_AGG_STATE,
-        "build_agg_trans: by-ref trans context is not an AggStateNode"
-    );
+    if unsafe { p.as_ref().tag } != ::types_fmgr::T_AGG_STATE {
+        return Err(internal_error(
+            "build_agg_trans: by-ref trans context is not an AggStateNode",
+        ));
+    }
     Ok(p.cast())
 }
 
@@ -922,7 +980,7 @@ fn push_indirect_nullchecked(
     mcx: Mcx<'_>,
     nullcheck: bool,
     cell: NonNull<NonNull<AggPerGroup>>,
-    indirect_step: &dyn Fn(NonNull<NonNull<AggPerGroup>>) -> Step,
+    indirect_step: &dyn Fn(NonNull<NonNull<AggPerGroup>>) -> PgResult<Step>,
 ) -> PgResult<()> {
     let check_ix = state.steps.len();
     if nullcheck {
@@ -935,7 +993,7 @@ fn push_indirect_nullchecked(
             },
         )?;
     }
-    push_step(state, mcx, indirect_step(cell))?;
+    push_step(state, mcx, indirect_step(cell)?)?;
     if nullcheck {
         let after = state.steps.len() as u32;
         match &mut state.steps[check_ix] {
@@ -964,10 +1022,10 @@ fn build_agg_trans_masked<'mcx>(
             continue;
         }
         for tle in spec.args.iter() {
-            setup_walker(tle, &mut info);
+            setup_walker(tle, &mut info)?;
         }
         if let Some(f) = spec.aggfilter {
-            setup_walker(f, &mut info);
+            setup_walker(f, &mut info)?;
         }
     }
     push_expr_setup_steps(&mut state, mcx, &info, None, params, sub)?;
@@ -1071,13 +1129,9 @@ fn build_agg_trans_masked<'mcx>(
                 .try_reserve(1)
                 .map_err(|_| mcx.oom(core::mem::size_of::<FuncFrame<'_>>()))?;
             state.frames.push(ds_frame);
-            let tle = spec
-                .args
-                .iter()
-                .next()
-                .expect("combining Aggref has one argument")
-                .as_target_entry()
-                .expect("Aggref.args cell is a TargetEntry");
+            let tle_node =
+                require_field(spec.args.iter().next(), "combining Aggref has one argument")?;
+            let tle = expect_node_as(tle_node, "Aggref.args cell", Node::as_target_entry)?;
             // SAFETY: slots 0/1 of the 2-arg ds fcinfo image; slot 1 is C's
             // type-safety dummy, written once at build time.
             let ds_arg0 = OutRef(unsafe { crate::steps::arg_slot_of(ds_call.fcinfo, 0) });
@@ -1114,12 +1168,12 @@ fn build_agg_trans_masked<'mcx>(
         } else {
             let mut argno = 0usize;
             for tle_node in spec.args.iter() {
-                let tle = tle_node.as_target_entry().unwrap_or_else(|| {
-                    panic!(
+                let Some(tle) = tle_node.as_target_entry() else {
+                    return Err(internal_error(format!(
                         "Aggref.args cell: expected TargetEntry, got {:?}",
                         tle_node.node_tag()
-                    )
-                });
+                    )));
+                };
                 if tle.resjunk {
                     continue;
                 }
@@ -1169,19 +1223,24 @@ fn build_agg_trans_masked<'mcx>(
             _ => None,
         };
         // One fixed-pergroup step (byval or by-ref) — Fixed and per-set modes.
-        let fixed_step = |pergroup: NonNull<AggPerGroup>| -> Step {
+        let need_byref_agg = || -> PgResult<NonNull<::types_fmgr::AggStateNode>> {
+            byref_agg.ok_or_else(|| {
+                internal_error("by-ref transtype resolved no AggStateNode at compile")
+            })
+        };
+        let fixed_step = |pergroup: NonNull<AggPerGroup>| -> PgResult<Step> {
             if spec.transtype_byval {
-                match (fn_strict, init_strict) {
+                Ok(match (fn_strict, init_strict) {
                     (_, true) => Step::AggPlainTransInitStrictByVal { call, pergroup },
                     (true, false) => Step::AggPlainTransStrictByVal { call, pergroup },
                     (false, false) => Step::AggPlainTransByVal { call, pergroup },
-                }
+                })
             } else {
                 let byref = crate::steps::AggByRef {
-                    agg: byref_agg.expect("by-ref transtype resolved the AggState above"),
+                    agg: need_byref_agg()?,
                     translen: spec.transtype_len,
                 };
-                match (fn_strict, spec.init_value_is_null) {
+                Ok(match (fn_strict, spec.init_value_is_null) {
                     (true, true) => Step::AggPlainTransInitStrictByRef {
                         call,
                         pergroup,
@@ -1197,12 +1256,12 @@ fn build_agg_trans_masked<'mcx>(
                         pergroup,
                         byref,
                     },
-                }
+                })
             }
         };
-        let indirect_step = |base: NonNull<NonNull<AggPerGroup>>| -> Step {
+        let indirect_step = |base: NonNull<NonNull<AggPerGroup>>| -> PgResult<Step> {
             if spec.transtype_byval {
-                match (fn_strict, init_strict) {
+                Ok(match (fn_strict, init_strict) {
                     (_, true) => Step::AggTransInitStrictByValIndirect {
                         call,
                         base,
@@ -1218,14 +1277,14 @@ fn build_agg_trans_masked<'mcx>(
                         base,
                         transno: transno as u16,
                     },
-                }
+                })
             } else {
                 let byref = crate::steps::AggByRef {
-                    agg: byref_agg.expect("by-ref transtype resolved the AggState above"),
+                    agg: need_byref_agg()?,
                     translen: spec.transtype_len,
                 };
                 let transno = transno as u16;
-                match (fn_strict, spec.init_value_is_null) {
+                Ok(match (fn_strict, spec.init_value_is_null) {
                     (true, true) => Step::AggTransInitStrictByRefIndirect {
                         call,
                         base,
@@ -1244,7 +1303,7 @@ fn build_agg_trans_masked<'mcx>(
                         transno,
                         byref,
                     },
-                }
+                })
             }
         };
         if let Some((aggref, shared)) = spec.cur_agg {
@@ -1252,21 +1311,21 @@ fn build_agg_trans_masked<'mcx>(
                 &mut state,
                 mcx,
                 Step::AggSetCurrent {
-                    agg: byref_agg.expect("cur_agg resolved the AggState above"),
+                    agg: need_byref_agg()?,
                     aggref,
                     shared,
                 },
             )?;
         }
         match &mode {
-            PergroupMode::Fixed => push_step(&mut state, mcx, fixed_step(spec.pergroup))?,
+            PergroupMode::Fixed => push_step(&mut state, mcx, fixed_step(spec.pergroup)?)?,
             PergroupMode::Sets(bases) => {
                 for (setno, &base) in bases.iter().enumerate() {
                     push_select_set(&mut state, mcx, set_agg, Some(setno))?;
                     // SAFETY: transno < numtrans slots of each once-allocated
                     // per-set pergroup array (nodeAgg contract).
                     let pergroup = unsafe { NonNull::new_unchecked(base.as_ptr().add(transno)) };
-                    push_step(&mut state, mcx, fixed_step(pergroup))?;
+                    push_step(&mut state, mcx, fixed_step(pergroup)?)?;
                 }
                 push_select_set(&mut state, mcx, set_agg, None)?;
             }
@@ -1278,7 +1337,7 @@ fn build_agg_trans_masked<'mcx>(
                     push_select_set(&mut state, mcx, set_agg, Some(setno))?;
                     // SAFETY: as PergroupMode::Sets.
                     let pergroup = unsafe { NonNull::new_unchecked(base.as_ptr().add(transno)) };
-                    push_step(&mut state, mcx, fixed_step(pergroup))?;
+                    push_step(&mut state, mcx, fixed_step(pergroup)?)?;
                 }
                 push_select_set(&mut state, mcx, set_agg, None)?;
                 for &cell in cells.iter() {
@@ -1349,12 +1408,12 @@ fn build_agg_trans_ordered<'mcx>(
         )?;
     }
     for (argno, tle_node) in spec.args.iter().enumerate() {
-        let tle = tle_node.as_target_entry().unwrap_or_else(|| {
-            panic!(
+        let Some(tle) = tle_node.as_target_entry() else {
+            return Err(internal_error(format!(
                 "Aggref.args cell: expected TargetEntry, got {:?}",
                 tle_node.node_tag()
-            )
-        });
+            )));
+        };
         // SAFETY: argno < the nodeagg-owned num-inputs scratch array length.
         let out = OutRef(unsafe { NonNull::new_unchecked(ord.scratch.as_ptr().add(argno)) });
         init_expr_rec(tle.expr, state, mcx, out, None, params, sub)?;
@@ -1433,11 +1492,14 @@ pub fn exec_build_hash32_from_attrs<'mcx>(
 
     let mut first = true;
     if init_value != 0 {
-        let out = if num_cols > 0 {
-            OutRef(iresult.expect("multi-part hash requires an intermediate slot"))
-        } else {
-            state.result_out()
-        };
+        let out =
+            if num_cols > 0 {
+                OutRef(iresult.ok_or_else(|| {
+                    internal_error("multi-part hash requires an intermediate slot")
+                })?)
+            } else {
+                state.result_out()
+            };
         push_step(
             &mut state,
             mcx,
@@ -1493,17 +1555,21 @@ pub fn exec_build_hash32_from_attrs<'mcx>(
             },
         )?;
 
-        let out = if i == num_cols - 1 {
-            state.result_out()
-        } else {
-            OutRef(iresult.expect("multi-part hash requires an intermediate slot"))
-        };
+        let out =
+            if i == num_cols - 1 {
+                state.result_out()
+            } else {
+                OutRef(iresult.ok_or_else(|| {
+                    internal_error("multi-part hash requires an intermediate slot")
+                })?)
+            };
         let step = if first {
             Step::HashDatumFirst { call, out }
         } else {
             Step::HashDatumNext32 {
                 call,
-                iresult: iresult.expect("NEXT32 requires an intermediate slot"),
+                iresult: iresult
+                    .ok_or_else(|| internal_error("NEXT32 requires an intermediate slot"))?,
                 out,
             }
         };
@@ -1577,7 +1643,7 @@ pub fn exec_build_hash32_from_exprs<'mcx>(
 
     let mut info = SetupInfo::default();
     for k in hash_exprs.iter() {
-        setup_walker(k, &mut info);
+        setup_walker(k, &mut info)?;
     }
     assert!(
         info.last_scan == 0,
@@ -1600,11 +1666,14 @@ pub fn exec_build_hash32_from_exprs<'mcx>(
 
     let mut first = true;
     if init_value != 0 {
-        let out = if num_cols > 0 {
-            OutRef(iresult.expect("multi-part hash requires an intermediate slot"))
-        } else {
-            state.result_out()
-        };
+        let out =
+            if num_cols > 0 {
+                OutRef(iresult.ok_or_else(|| {
+                    internal_error("multi-part hash requires an intermediate slot")
+                })?)
+            } else {
+                state.result_out()
+            };
         push_step(
             &mut state,
             mcx,
@@ -1638,11 +1707,14 @@ pub fn exec_build_hash32_from_exprs<'mcx>(
         // so SubPlans are legal in hash keys.
         init_expr_rec(k, &mut state, mcx, arg_out, None, params, sub)?;
 
-        let out = if i == num_cols - 1 {
-            state.result_out()
-        } else {
-            OutRef(iresult.expect("multi-part hash requires an intermediate slot"))
-        };
+        let out =
+            if i == num_cols - 1 {
+                state.result_out()
+            } else {
+                OutRef(iresult.ok_or_else(|| {
+                    internal_error("multi-part hash requires an intermediate slot")
+                })?)
+            };
         // C: `opstrict[i] && !keep_nulls ? strict_opcode : opcode`; jumpdone
         // is fixed up to the DoneReturn index below (C's adjust_jumps).
         let strict_abort = hash_strict[i] && !keep_nulls;
@@ -1655,12 +1727,14 @@ pub fn exec_build_hash32_from_exprs<'mcx>(
             },
             (false, false) => Step::HashDatumNext32 {
                 call,
-                iresult: iresult.expect("NEXT32 requires an intermediate slot"),
+                iresult: iresult
+                    .ok_or_else(|| internal_error("NEXT32 requires an intermediate slot"))?,
                 out,
             },
             (false, true) => Step::HashDatumNext32Strict {
                 call,
-                iresult: iresult.expect("NEXT32 requires an intermediate slot"),
+                iresult: iresult
+                    .ok_or_else(|| internal_error("NEXT32 requires an intermediate slot"))?,
                 jumpdone: u32::MAX,
                 out,
             },
@@ -1749,7 +1823,9 @@ pub fn exec_build_grouping_equal<'mcx>(
         return Ok(state);
     }
 
-    let maxatt = key_col_idx.iter().copied().max().unwrap();
+    let Some(maxatt) = key_col_idx.iter().copied().max() else {
+        return Err(internal_error("grouping equal with no key columns"));
+    };
     push_step(
         &mut state,
         mcx,
@@ -1970,7 +2046,7 @@ fn init_subplan_expr<'mcx>(
     params: ParamBind<'mcx>,
     sub: Option<SubplanCompileEnv>,
 ) -> PgResult<()> {
-    let sp = node.as_sub_plan().expect("SubPlan node");
+    let sp = expect_node_as(node, "SubPlan", Node::as_sub_plan)?;
     let Some(env) = sub else {
         // C ExecInitSubPlanExpr (execExpr.c:2831): no parent plan is
         // elog(ERROR, "SubPlan found with no parent plan") — an ERROR, not
@@ -1981,14 +2057,18 @@ fn init_subplan_expr<'mcx>(
         ));
     };
     debug_assert_eq!(sp.parParam.len(), sp.args.len());
+    let base = require_field(
+        params.exec_vals,
+        "ExecInitSubPlanExpr: n_exec > 0 implies exec_vals",
+    )?;
     for (paramid, arg) in sp.parParam.iter().zip(sp.args.iter()) {
         init_expr_rec(arg, state, mcx, out, agg, params, sub)?;
-        assert!(
-            paramid >= 0 && (paramid as u32) < params.n_exec,
-            "EEOP_PARAM_SET: paramid {paramid} outside es_param_exec_vals[0..{}]",
-            params.n_exec
-        );
-        let base = params.exec_vals.expect("n_exec > 0 implies a base pointer");
+        if paramid < 0 || (paramid as u32) >= params.n_exec {
+            return Err(internal_error(format!(
+                "EEOP_PARAM_SET: paramid {paramid} outside es_param_exec_vals[0..{}]",
+                params.n_exec
+            )));
+        }
         // SAFETY: paramid bounds-checked against the once-sized array.
         let prm = unsafe { NonNull::new_unchecked(base.as_ptr().add(paramid as usize)) };
         push_step(state, mcx, Step::ParamSet { prm, out })?;
@@ -1997,15 +2077,13 @@ fn init_subplan_expr<'mcx>(
         Some(b) => Some(b.erase()),
         None => env.agg,
     };
-    // SAFETY: env.estate is the caller's live estate (SubplanCompileEnv
-    // contract: no aliasing borrows during compile).
-    let init = env.init.unwrap_or_else(|| {
-        panic!(
+    let Some(init) = env.init else {
+        return Err(internal_error(format!(
             "ExecInitSubPlanExpr (execExpr.c): SubPlan {:?} (plan_id {}) compiled in a \
              query whose PlannedStmt has no subplans",
             sp.plan_name, sp.plan_id
-        )
-    });
+        )));
+    };
     let merge = if state.allow_merge_support {
         Some(merge_action_cell(state, mcx)?)
     } else {
@@ -2013,9 +2091,11 @@ fn init_subplan_expr<'mcx>(
     };
     let stash = SubplanParentWinScope(SUBPLAN_PARENT_WIN.get());
     if let Some(Bind::Win(w)) = agg {
+        // SAFETY: w.wfuncnos is a live non-null slice pointer; only the
+        // lifetime is erased to the parent program's plan lifetime.
         let erased =
             NonNull::new(w.wfuncnos as *const [(Node<'_>, u32)] as *mut [(Node<'static>, u32)])
-                .expect("slice");
+                .ok_or_else(|| internal_error("WindowAgg wfuncnos slice pointer is null"))?;
         SUBPLAN_PARENT_WIN.set(Some((w.agg, erased)));
     }
     let sstate = unsafe { init(env.estate, node, aggbind, merge) };
@@ -2083,7 +2163,7 @@ pub(crate) fn create_expr_setup_steps<'mcx>(
 ) -> PgResult<()> {
     let mut info = SetupInfo::default();
     for &n in nodes {
-        setup_walker(n, &mut info);
+        setup_walker(n, &mut info)?;
     }
     push_expr_setup_steps(state, mcx, &info, agg, params, sub)
 }
@@ -2162,10 +2242,10 @@ fn push_fetch_steps<'mcx>(
     Ok(())
 }
 
-fn setup_walker<'mcx>(node: Node<'mcx>, info: &mut SetupInfo<'mcx>) {
+fn setup_walker<'mcx>(node: Node<'mcx>, info: &mut SetupInfo<'mcx>) -> PgResult<()> {
     match node.node_tag() {
         NodeTag::T_Var => {
-            let v = node.as_var().unwrap();
+            let v = expect_node_as(node, "Var", Node::as_var)?;
             match v.varno {
                 INNER_VAR => info.last_inner = info.last_inner.max(v.varattno),
                 OUTER_VAR => info.last_outer = info.last_outer.max(v.varattno),
@@ -2190,187 +2270,237 @@ fn setup_walker<'mcx>(node: Node<'mcx>, info: &mut SetupInfo<'mcx>) {
         // caller's econtext.
         NodeTag::T_Aggref | NodeTag::T_WindowFunc | NodeTag::T_GroupingFunc => {}
         NodeTag::T_FuncExpr => {
-            for a in node.as_func_expr().unwrap().args.iter() {
-                setup_walker(a, info);
+            for a in expect_node_as(node, "FuncExpr", Node::as_func_expr)?
+                .args
+                .iter()
+            {
+                setup_walker(a, info)?;
             }
         }
         NodeTag::T_OpExpr => {
-            for a in node.as_op_expr().unwrap().args.iter() {
-                setup_walker(a, info);
+            for a in expect_node_as(node, "OpExpr", Node::as_op_expr)?
+                .args
+                .iter()
+            {
+                setup_walker(a, info)?;
             }
         }
         NodeTag::T_NullIfExpr => {
-            for a in node.as_null_if_expr().unwrap().args.iter() {
-                setup_walker(a, info);
+            for a in expect_node_as(node, "NullIfExpr", Node::as_null_if_expr)?
+                .args
+                .iter()
+            {
+                setup_walker(a, info)?;
             }
         }
-        NodeTag::T_TargetEntry => setup_walker(node.as_target_entry().unwrap().expr, info),
+        NodeTag::T_TargetEntry => setup_walker(
+            expect_node_as(node, "TargetEntry", Node::as_target_entry)?.expr,
+            info,
+        )?,
         NodeTag::T_BoolExpr => {
-            for a in node.as_bool_expr().unwrap().args.iter() {
-                setup_walker(a, info);
+            for a in expect_node_as(node, "BoolExpr", Node::as_bool_expr)?
+                .args
+                .iter()
+            {
+                setup_walker(a, info)?;
             }
         }
         NodeTag::T_MinMaxExpr => {
-            for a in node.as_min_max_expr().unwrap().args.iter() {
-                setup_walker(a, info);
+            for a in expect_node_as(node, "MinMaxExpr", Node::as_min_max_expr)?
+                .args
+                .iter()
+            {
+                setup_walker(a, info)?;
             }
         }
         NodeTag::T_XmlExpr => {
-            let x = node.as_xml_expr().unwrap();
+            let x = expect_node_as(node, "XmlExpr", Node::as_xml_expr)?;
             for a in x.named_args.iter() {
-                setup_walker(a, info);
+                setup_walker(a, info)?;
             }
             for a in x.args.iter() {
-                setup_walker(a, info);
+                setup_walker(a, info)?;
             }
         }
         NodeTag::T_NullTest => {
-            if let Some(a) = node.as_null_test().unwrap().arg {
-                setup_walker(a, info);
+            if let Some(a) = expect_node_as(node, "NullTest", Node::as_null_test)?.arg {
+                setup_walker(a, info)?;
             }
         }
         NodeTag::T_BooleanTest => {
-            if let Some(a) = node.as_boolean_test().unwrap().arg {
-                setup_walker(a, info);
+            if let Some(a) = expect_node_as(node, "BooleanTest", Node::as_boolean_test)?.arg {
+                setup_walker(a, info)?;
             }
         }
         NodeTag::T_DistinctExpr => {
-            for a in node.as_distinct_expr().unwrap().args.iter() {
-                setup_walker(a, info);
+            for a in expect_node_as(node, "DistinctExpr", Node::as_distinct_expr)?
+                .args
+                .iter()
+            {
+                setup_walker(a, info)?;
             }
         }
         NodeTag::T_SubPlan => {
-            let sp = node.as_sub_plan().unwrap();
+            let sp = expect_node_as(node, "SubPlan", Node::as_sub_plan)?;
             // C expr_setup_walker: collect MULTIEXPR SubPlans for eager
             // execution in the setup steps.
             if sp.subLinkType == ::types_nodes::primnodes::SubLinkType::MULTIEXPR_SUBLINK {
                 info.multiexpr_subplans.push(node);
             }
             if let Some(t) = sp.testexpr {
-                setup_walker(t, info);
+                setup_walker(t, info)?;
             }
             for a in sp.args.iter() {
-                setup_walker(a, info);
+                setup_walker(a, info)?;
             }
         }
         NodeTag::T_CaseTestExpr => {}
         NodeTag::T_CaseExpr => {
-            let c = node.as_case_expr().unwrap();
+            let c = expect_node_as(node, "CaseExpr", Node::as_case_expr)?;
             if let Some(a) = c.arg {
-                setup_walker(a, info);
+                setup_walker(a, info)?;
             }
             for w in c.args.iter() {
-                let cw = w.as_case_when().expect("CaseWhen");
+                let cw = expect_node_as(w, "CaseWhen", Node::as_case_when)?;
                 if let Some(e) = cw.expr {
-                    setup_walker(e, info);
+                    setup_walker(e, info)?;
                 }
                 if let Some(r) = cw.result {
-                    setup_walker(r, info);
+                    setup_walker(r, info)?;
                 }
             }
             if let Some(d) = c.defresult {
-                setup_walker(d, info);
+                setup_walker(d, info)?;
             }
         }
-        NodeTag::T_ReturningExpr => setup_walker(node.as_returning_expr().unwrap().retexpr, info),
-        NodeTag::T_RelabelType => setup_walker(node.as_relabel_type().unwrap().arg, info),
-        NodeTag::T_CoerceViaIO => setup_walker(node.as_coerce_via_io().unwrap().arg, info),
+        NodeTag::T_ReturningExpr => setup_walker(
+            expect_node_as(node, "ReturningExpr", Node::as_returning_expr)?.retexpr,
+            info,
+        )?,
+        NodeTag::T_RelabelType => setup_walker(
+            expect_node_as(node, "RelabelType", Node::as_relabel_type)?.arg,
+            info,
+        )?,
+        NodeTag::T_CoerceViaIO => setup_walker(
+            expect_node_as(node, "CoerceViaIO", Node::as_coerce_via_io)?.arg,
+            info,
+        )?,
         NodeTag::T_ArrayCoerceExpr => {
-            let a = node.as_array_coerce_expr().unwrap();
-            setup_walker(a.arg, info);
+            let a = expect_node_as(node, "ArrayCoerceExpr", Node::as_array_coerce_expr)?;
+            setup_walker(a.arg, info)?;
             if let Some(e) = a.elemexpr {
-                setup_walker(e, info);
+                setup_walker(e, info)?;
             }
         }
-        NodeTag::T_ConvertRowtypeExpr => {
-            setup_walker(node.as_convert_rowtype_expr().unwrap().arg, info)
-        }
+        NodeTag::T_ConvertRowtypeExpr => setup_walker(
+            expect_node_as(node, "ConvertRowtypeExpr", Node::as_convert_rowtype_expr)?.arg,
+            info,
+        )?,
         NodeTag::T_ScalarArrayOpExpr => {
-            for a in node.as_scalar_array_op_expr().unwrap().args.iter() {
-                setup_walker(a, info);
+            for a in expect_node_as(node, "ScalarArrayOpExpr", Node::as_scalar_array_op_expr)?
+                .args
+                .iter()
+            {
+                setup_walker(a, info)?;
             }
         }
         NodeTag::T_ArrayExpr => {
-            for e in node.as_array_expr().unwrap().elements.iter() {
-                setup_walker(e, info);
+            for e in expect_node_as(node, "ArrayExpr", Node::as_array_expr)?
+                .elements
+                .iter()
+            {
+                setup_walker(e, info)?;
             }
         }
         NodeTag::T_SubscriptingRef => {
-            let sr = node.as_subscripting_ref().unwrap();
+            let sr = expect_node_as(node, "SubscriptingRef", Node::as_subscripting_ref)?;
             for a in sr.refupperindexpr.iter().flatten() {
-                setup_walker(a, info);
+                setup_walker(a, info)?;
             }
             for a in sr.reflowerindexpr.iter().flatten() {
-                setup_walker(a, info);
+                setup_walker(a, info)?;
             }
             if let Some(a) = sr.refexpr {
-                setup_walker(a, info);
+                setup_walker(a, info)?;
             }
             if let Some(a) = sr.refassgnexpr {
-                setup_walker(a, info);
+                setup_walker(a, info)?;
             }
         }
         NodeTag::T_RowExpr => {
-            for e in node.as_row_expr().unwrap().args.iter() {
-                setup_walker(e, info);
+            for e in expect_node_as(node, "RowExpr", Node::as_row_expr)?
+                .args
+                .iter()
+            {
+                setup_walker(e, info)?;
             }
         }
         NodeTag::T_RowCompareExpr => {
-            let rc = node.as_row_compare_expr().unwrap();
+            let rc = expect_node_as(node, "RowCompareExpr", Node::as_row_compare_expr)?;
             for e in rc.largs.iter().chain(rc.rargs.iter()) {
-                setup_walker(e, info);
+                setup_walker(e, info)?;
             }
         }
-        NodeTag::T_FieldSelect => setup_walker(node.as_field_select().unwrap().arg, info),
+        NodeTag::T_FieldSelect => setup_walker(
+            expect_node_as(node, "FieldSelect", Node::as_field_select)?.arg,
+            info,
+        )?,
         NodeTag::T_FieldStore => {
-            let f = node.as_field_store().unwrap();
-            setup_walker(f.arg, info);
+            let f = expect_node_as(node, "FieldStore", Node::as_field_store)?;
+            setup_walker(f.arg, info)?;
             for e in f.newvals.iter() {
-                setup_walker(e, info);
+                setup_walker(e, info)?;
             }
         }
-        NodeTag::T_CoerceToDomain => setup_walker(node.as_coerce_to_domain().unwrap().arg, info),
+        NodeTag::T_CoerceToDomain => setup_walker(
+            expect_node_as(node, "CoerceToDomain", Node::as_coerce_to_domain)?.arg,
+            info,
+        )?,
         NodeTag::T_CoerceToDomainValue => {}
         NodeTag::T_MergeSupportFunc => {}
         NodeTag::T_CoalesceExpr => {
-            for e in node.as_coalesce_expr().unwrap().args.iter() {
-                setup_walker(e, info);
+            for e in expect_node_as(node, "CoalesceExpr", Node::as_coalesce_expr)?
+                .args
+                .iter()
+            {
+                setup_walker(e, info)?;
             }
         }
         NodeTag::T_JsonValueExpr => {
-            let j = node.as_json_value_expr().unwrap();
+            let j = expect_node_as(node, "JsonValueExpr", Node::as_json_value_expr)?;
             for e in [j.raw_expr, j.formatted_expr].into_iter().flatten() {
-                setup_walker(e, info);
+                setup_walker(e, info)?;
             }
         }
         NodeTag::T_JsonConstructorExpr => {
-            let c = node.as_json_constructor_expr().unwrap();
+            let c = expect_node_as(node, "JsonConstructorExpr", Node::as_json_constructor_expr)?;
             for arg in &c.args {
-                setup_walker(arg, info);
+                setup_walker(arg, info)?;
             }
             for e in [c.func, c.coercion].into_iter().flatten() {
-                setup_walker(e, info);
+                setup_walker(e, info)?;
             }
         }
-        NodeTag::T_JsonIsPredicate => setup_walker(
-            node.as_json_is_predicate().unwrap().expr.expect("expr"),
-            info,
-        ),
+        NodeTag::T_JsonIsPredicate => {
+            let p = expect_node_as(node, "JsonIsPredicate", Node::as_json_is_predicate)?;
+            let expr = require_field(p.expr, "JsonIsPredicate.expr")?;
+            setup_walker(expr, info)?;
+        }
         NodeTag::T_JsonBehavior => {
-            if let Some(e) = node.as_json_behavior().unwrap().expr {
-                setup_walker(e, info);
+            if let Some(e) = expect_node_as(node, "JsonBehavior", Node::as_json_behavior)?.expr {
+                setup_walker(e, info)?;
             }
         }
         NodeTag::T_JsonExpr => {
-            let j = node.as_json_expr().unwrap();
+            let j = expect_node_as(node, "JsonExpr", Node::as_json_expr)?;
             for e in [j.formatted_expr, j.path_spec, j.on_empty, j.on_error]
                 .into_iter()
                 .flatten()
             {
-                setup_walker(e, info);
+                setup_walker(e, info)?;
             }
             for v in &j.passing_values {
-                setup_walker(v, info);
+                setup_walker(v, info)?;
             }
         }
         // C expr_setup_walker is total: everything without a special arm
@@ -2379,14 +2509,14 @@ fn setup_walker<'mcx>(node: Node<'mcx>, info: &mut SetupInfo<'mcx>) {
             struct Setup<'a, 'mcx>(&'a mut SetupInfo<'mcx>);
             impl<'mcx> ::nodes_core::NodeWalker<'mcx> for Setup<'_, 'mcx> {
                 fn visit(&mut self, child: Node<'mcx>) -> PgResult<bool> {
-                    setup_walker(child, self.0);
+                    setup_walker(child, self.0)?;
                     Ok(false)
                 }
             }
-            ::nodes_core::expression_tree_walker_dyn(node, &mut Setup(info))
-                .expect("infallible visitor: the generic walk cannot error");
+            ::nodes_core::expression_tree_walker_dyn(node, &mut Setup(info))?;
         }
     }
+    Ok(())
 }
 
 // C ExecInitWholeRowVar + ExecEvalWholeRowVar's first-eval split: the
@@ -2508,11 +2638,19 @@ fn init_whole_row_junk<'mcx>(
     mcx: Mcx<'mcx>,
     tlist: &NodeList<'static>,
 ) -> PgResult<Option<NonNull<crate::steps::WholeRowJunk>>> {
-    let tle = |n: Node<'static>| n.as_target_entry().expect("targetlist holds TargetEntries");
-    if !tlist.iter().any(|n| tle(n).resjunk) {
+    let mut any_junk = false;
+    let mut clean_len = 0usize;
+    for n in tlist.iter() {
+        let t = expect_node_as(n, "TargetEntry", Node::as_target_entry)?;
+        if t.resjunk {
+            any_junk = true;
+        } else {
+            clean_len += 1;
+        }
+    }
+    if !any_junk {
         return Ok(None);
     }
-    let clean_len = tlist.iter().filter(|&n| !tle(n).resjunk).count();
     let mut desc = ::tupdesc::CreateTemplateTupleDesc(mcx, clean_len as i32)?;
     let mut clean_map: PgVec<'mcx, i16> = PgVec::new_in(mcx);
     clean_map
@@ -2520,7 +2658,7 @@ fn init_whole_row_junk<'mcx>(
         .map_err(|_| mcx.oom(clean_len * 2))?;
     let mut resno: i16 = 1;
     for n in tlist.iter() {
-        let t = tle(n);
+        let t = expect_node_as(n, "TargetEntry", Node::as_target_entry)?;
         if t.resjunk {
             continue;
         }
@@ -2589,7 +2727,7 @@ pub(crate) fn init_expr_rec<'mcx>(
     match node.node_tag() {
         NodeTag::T_Var => stack_depth_core::with_own_frame(|| -> PgResult<()> {
             {
-                let variable = node.as_var().unwrap();
+                let variable = expect_node_as(node, "Var", Node::as_var)?;
                 if variable.varattno == 0 {
                     return init_whole_row(variable, state, mcx, out, sub);
                 }
@@ -2656,7 +2794,7 @@ pub(crate) fn init_expr_rec<'mcx>(
         }),
         NodeTag::T_Const => stack_depth_core::with_own_frame(|| -> PgResult<()> {
             {
-                let con = node.as_const().unwrap();
+                let con = expect_node_as(node, "Const", Node::as_const)?;
                 push_step(
                     state,
                     mcx,
@@ -2670,7 +2808,7 @@ pub(crate) fn init_expr_rec<'mcx>(
         }),
         NodeTag::T_Param => stack_depth_core::with_own_frame(|| -> PgResult<()> {
             {
-                let p = node.as_param().unwrap();
+                let p = expect_node_as(node, "Param", Node::as_param)?;
                 let step = init_param(p, params, out)?;
                 if p.paramkind == ParamKind::PARAM_EXEC {
                     state.param_exec_deps.push(p.paramid as u32);
@@ -2680,7 +2818,7 @@ pub(crate) fn init_expr_rec<'mcx>(
         }),
         NodeTag::T_FuncExpr => stack_depth_core::with_own_frame(|| -> PgResult<()> {
             {
-                let func = node.as_func_expr().unwrap();
+                let func = expect_node_as(node, "FuncExpr", Node::as_func_expr)?;
                 let step = init_func(
                     node,
                     &func.args,
@@ -2698,7 +2836,7 @@ pub(crate) fn init_expr_rec<'mcx>(
         }),
         NodeTag::T_OpExpr => stack_depth_core::with_own_frame(|| -> PgResult<()> {
             {
-                let op = node.as_op_expr().unwrap();
+                let op = expect_node_as(node, "OpExpr", Node::as_op_expr)?;
                 let step = init_func(
                     node,
                     &op.args,
@@ -2716,7 +2854,7 @@ pub(crate) fn init_expr_rec<'mcx>(
         }),
         NodeTag::T_DistinctExpr => stack_depth_core::with_own_frame(|| -> PgResult<()> {
             {
-                let op = node.as_distinct_expr().unwrap();
+                let op = expect_node_as(node, "DistinctExpr", Node::as_distinct_expr)?;
                 let step = init_func(
                     node,
                     &op.args,
@@ -2743,7 +2881,7 @@ pub(crate) fn init_expr_rec<'mcx>(
         }),
         NodeTag::T_NullIfExpr => stack_depth_core::with_own_frame(|| -> PgResult<()> {
             {
-                let op = node.as_null_if_expr().unwrap();
+                let op = expect_node_as(node, "NullIfExpr", Node::as_null_if_expr)?;
                 let step = init_func(
                     node,
                     &op.args,
@@ -2777,9 +2915,9 @@ pub(crate) fn init_expr_rec<'mcx>(
         NodeTag::T_BooleanTest => stack_depth_core::with_own_frame(|| -> PgResult<()> {
             {
                 use ::types_nodes::BoolTestType;
-                let bt = node.as_boolean_test().unwrap();
+                let bt = expect_node_as(node, "BooleanTest", Node::as_boolean_test)?;
                 init_expr_rec(
-                    bt.arg.expect("BooleanTest.arg"),
+                    require_field(bt.arg, "BooleanTest.arg")?,
                     state,
                     mcx,
                     out,
@@ -2800,25 +2938,26 @@ pub(crate) fn init_expr_rec<'mcx>(
         }),
         NodeTag::T_Aggref => stack_depth_core::with_own_frame(|| -> PgResult<()> {
             {
-                let aggref = node.as_aggref().unwrap();
+                let aggref = expect_node_as(node, "Aggref", Node::as_aggref)?;
                 // Invariant tripwire (C twin: execExpr.c:1096 "Aggref found in
                 // non-Agg plan node"): setrefs fixes Aggrefs only in Agg tlists
                 // (setrefs/src/lib.rs:1655), and only
                 // exec_build_agg_projection_info[_subplans] (compile.rs:331/342,
                 // sole caller nodeagg/src/lib.rs:1536) passes Bind::Agg.
                 let Some(Bind::Agg(bind)) = agg else {
-                    panic!(
+                    return Err(internal_error(
                         "Aggref found in non-Agg plan node: setrefs confines Aggrefs to Agg \
                      tlists (setrefs/src/lib.rs:1655) and only nodeagg's projection build \
-                     passes Bind::Agg (compile.rs:331/342); C twin execExpr.c:1096"
-                    );
+                     passes Bind::Agg (compile.rs:331/342); C twin execExpr.c:1096",
+                    ));
                 };
                 let aggno = aggref.aggno;
-                assert!(
-                    aggno >= 0 && (aggno as u32) < bind.naggs,
-                    "Aggref.aggno {aggno} outside the AggState's {} slots (planner must set it)",
-                    bind.naggs
-                );
+                if aggno < 0 || (aggno as u32) >= bind.naggs {
+                    return Err(internal_error(format!(
+                        "Aggref.aggno {aggno} outside the AggState's {} slots (planner must set it)",
+                        bind.naggs
+                    )));
+                }
                 // SAFETY: aggno bounds-checked against the bind's array length;
                 // the arrays are allocated once and stable (steps.rs note).
                 let (value, null) = unsafe {
@@ -2836,21 +2975,22 @@ pub(crate) fn init_expr_rec<'mcx>(
                 // GroupingFuncs only in Agg tlists (setrefs/src/lib.rs:1720), and
                 // only nodeagg's projection build passes Bind::Agg.
                 let Some(Bind::Agg(bind)) = agg else {
-                    panic!(
+                    return Err(internal_error(
                         "GroupingFunc found in non-Agg plan node: setrefs confines GroupingFuncs \
                      to Agg tlists (setrefs/src/lib.rs:1720) and only nodeagg's projection \
-                     build passes Bind::Agg (compile.rs:331/342); C twin execExpr.c:1110"
-                    );
+                     build passes Bind::Agg (compile.rs:331/342); C twin execExpr.c:1110",
+                    ));
                 };
-                let g = node.as_grouping_func().unwrap();
+                let g = expect_node_as(node, "GroupingFunc", Node::as_grouping_func)?;
                 let cols_src = g.cols.as_slice();
                 let ncols = cols_src.len();
                 let cols = if bind.grouping.is_some() {
-                    assert!(
-                        ncols > 0,
-                        "GroupingFunc.cols unset (setrefs must remap refs)"
-                    );
-                    let layout = core::alloc::Layout::array::<i32>(ncols).unwrap();
+                    if ncols == 0 {
+                        return Err(internal_error(
+                            "GroupingFunc.cols unset (setrefs must remap refs)",
+                        ));
+                    }
+                    let layout = array_layout::<i32>(ncols, "GroupingFunc cols")?;
                     let raw = mcx.allocate(layout).map_err(|_| mcx.oom(layout.size()))?;
                     let p: NonNull<i32> = raw.cast();
                     // SAFETY: fresh allocation of ncols i32 slots.
@@ -2902,10 +3042,17 @@ pub(crate) fn init_expr_rec<'mcx>(
                     .iter()
                     .find(|(n, _)| n.ptr_eq(node))
                     .map(|&(_, i)| i)
-                    .unwrap_or_else(|| {
-                        panic!("WindowFunc not registered with the WindowAggState (init order bug)")
-                    });
-                assert!(wfuncno < win.agg.naggs);
+                    .ok_or_else(|| {
+                        internal_error(
+                            "WindowFunc not registered with the WindowAggState (init order bug)",
+                        )
+                    })?;
+                if wfuncno >= win.agg.naggs {
+                    return Err(internal_error(format!(
+                        "WindowFunc wfuncno {wfuncno} outside the WindowAggState's {} slots",
+                        win.agg.naggs
+                    )));
+                }
                 // SAFETY: wfuncno bounds-checked against the bind's array length;
                 // the arrays are allocated once and stable (steps.rs note).
                 let (value, null) = unsafe {
@@ -2919,7 +3066,7 @@ pub(crate) fn init_expr_rec<'mcx>(
         }),
         NodeTag::T_MinMaxExpr => stack_depth_core::with_own_frame(|| -> PgResult<()> {
             {
-                let mm = node.as_min_max_expr().unwrap();
+                let mm = expect_node_as(node, "MinMaxExpr", Node::as_min_max_expr)?;
                 let step = init_minmax(node, mm, state, mcx, out, agg, params, sub)?;
                 push_step(state, mcx, step)
             }
@@ -2930,13 +3077,13 @@ pub(crate) fn init_expr_rec<'mcx>(
         NodeTag::T_SQLValueFunction => stack_depth_core::with_own_frame(|| -> PgResult<()> {
             {
                 use ::types_nodes::primnodes::SQLValueFunctionOp;
-                let svf = node.as_sql_value_function().unwrap();
+                let svf = expect_node_as(node, "SQLValueFunction", Node::as_sql_value_function)?;
                 let size = if (svf.op as u32) >= SQLValueFunctionOp::SVFOP_CURRENT_ROLE as u32 {
                     core::mem::size_of::<types_tuple::NameData>()
                 } else {
                     12
                 };
-                let layout = core::alloc::Layout::from_size_align(size, 8).expect("svf layout");
+                let layout = sized_layout(size, 8, "SQLValueFunction scratch")?;
                 let scratch = mcx
                     .allocate(layout)
                     .map_err(|_| mcx.oom(layout.size()))?
@@ -2957,11 +3104,13 @@ pub(crate) fn init_expr_rec<'mcx>(
             {
                 // C ExecInitExprRec: must be under a CMD_MERGE ModifyTableState.
                 if !state.allow_merge_support {
-                    panic!("MergeSupportFunc found in non-merge plan node");
+                    return Err(internal_error(
+                        "MergeSupportFunc found in non-merge plan node",
+                    ));
                 }
                 let cell = merge_action_cell(state, mcx)?;
                 // 10-byte text image ("INSERT"/"UPDATE"/"DELETE"), 8-aligned.
-                let layout = core::alloc::Layout::from_size_align(12, 8).expect("msf layout");
+                let layout = sized_layout(12, 8, "MergeSupportFunc scratch")?;
                 let scratch = mcx
                     .allocate(layout)
                     .map_err(|_| mcx.oom(layout.size()))?
@@ -2982,7 +3131,7 @@ pub(crate) fn init_expr_rec<'mcx>(
         }),
         NodeTag::T_SubPlan => stack_depth_core::with_own_frame(|| -> PgResult<()> {
             {
-                let sp = node.as_sub_plan().unwrap();
+                let sp = expect_node_as(node, "SubPlan", Node::as_sub_plan)?;
                 // C ExecInitExprRec T_SubPlan: a MULTIEXPR SubPlan was already
                 // executed by the expression's setup steps; in-tree it is only a
                 // dummy NULL::record in case the tlist element is assigned.
@@ -3026,9 +3175,9 @@ pub(crate) fn init_expr_rec<'mcx>(
         NodeTag::T_NullTest => stack_depth_core::with_own_frame(|| -> PgResult<()> {
             {
                 use ::types_nodes::primnodes::NullTestType;
-                let nt = node.as_null_test().unwrap();
+                let nt = expect_node_as(node, "NullTest", Node::as_null_test)?;
                 init_expr_rec(
-                    nt.arg.expect("NullTest.arg"),
+                    require_field(nt.arg, "NullTest.arg")?,
                     state,
                     mcx,
                     out,
@@ -3069,7 +3218,7 @@ pub(crate) fn init_expr_rec<'mcx>(
         NodeTag::T_RelabelType => stack_depth_core::with_own_frame(|| -> PgResult<()> {
             {
                 init_expr_rec(
-                    node.as_relabel_type().unwrap().arg,
+                    expect_node_as(node, "RelabelType", Node::as_relabel_type)?.arg,
                     state,
                     mcx,
                     out,
@@ -3081,7 +3230,7 @@ pub(crate) fn init_expr_rec<'mcx>(
         }),
         NodeTag::T_FieldSelect => stack_depth_core::with_own_frame(|| -> PgResult<()> {
             {
-                let f = node.as_field_select().unwrap();
+                let f = expect_node_as(node, "FieldSelect", Node::as_field_select)?;
                 init_expr_rec(f.arg, state, mcx, out, agg, params, sub)?;
                 let frame_ix = state.frames.len() as u32;
                 let frame = FuncFrame::new_in(mcx, FmgrInfo::unresolved(), 0, 0)?;
@@ -3109,9 +3258,10 @@ pub(crate) fn init_expr_rec<'mcx>(
         }),
         NodeTag::T_NextValueExpr => stack_depth_core::with_own_frame(|| -> PgResult<()> {
             {
-                let nve = node
-                    .as_variant::<::types_nodes::primnodes::NextValueExpr>()
-                    .unwrap();
+                let nve = expect_node_variant::<::types_nodes::primnodes::NextValueExpr>(
+                    node,
+                    "NextValueExpr",
+                )?;
                 push_step(
                     state,
                     mcx,
@@ -3125,7 +3275,7 @@ pub(crate) fn init_expr_rec<'mcx>(
         }),
         NodeTag::T_ReturningExpr => stack_depth_core::with_own_frame(|| -> PgResult<()> {
             {
-                let rexpr = node.as_returning_expr().unwrap();
+                let rexpr = expect_node_as(node, "ReturningExpr", Node::as_returning_expr)?;
                 let nullflag = if rexpr.retold {
                     crate::steps::EEO_FLAG_OLD_IS_NULL
                 } else {
@@ -3167,14 +3317,15 @@ pub(crate) fn init_expr_rec<'mcx>(
         }),
         NodeTag::T_ScalarArrayOpExpr => stack_depth_core::with_own_frame(|| -> PgResult<()> {
             {
-                let saop = node.as_scalar_array_op_expr().unwrap();
+                let saop =
+                    expect_node_as(node, "ScalarArrayOpExpr", Node::as_scalar_array_op_expr)?;
                 let step = init_scalar_array_op(node, saop, state, mcx, out, agg, params, sub)?;
                 push_step(state, mcx, step)
             }
         }),
         NodeTag::T_ArrayExpr => stack_depth_core::with_own_frame(|| -> PgResult<()> {
             {
-                let arr = node.as_array_expr().unwrap();
+                let arr = expect_node_as(node, "ArrayExpr", Node::as_array_expr)?;
                 if arr.multidims {
                     init_array_expr_multidim(node, state, mcx, out, agg, params, sub)
                 } else {
@@ -3188,16 +3339,16 @@ pub(crate) fn init_expr_rec<'mcx>(
         }),
         NodeTag::T_RowExpr => stack_depth_core::with_own_frame(|| -> PgResult<()> {
             {
-                let r = node.as_row_expr().unwrap();
+                let r = expect_node_as(node, "RowExpr", Node::as_row_expr)?;
                 let step = init_row_expr(r, state, mcx, out, agg, params, sub)?;
                 push_step(state, mcx, step)
             }
         }),
         NodeTag::T_JsonValueExpr => stack_depth_core::with_own_frame(|| -> PgResult<()> {
             {
-                let j = node.as_json_value_expr().unwrap();
+                let j = expect_node_as(node, "JsonValueExpr", Node::as_json_value_expr)?;
                 init_expr_rec(
-                    j.raw_expr.expect("raw_expr"),
+                    require_field(j.raw_expr, "JsonValueExpr.raw_expr")?,
                     state,
                     mcx,
                     out,
@@ -3206,7 +3357,7 @@ pub(crate) fn init_expr_rec<'mcx>(
                     sub,
                 )?;
                 init_expr_rec(
-                    j.formatted_expr.expect("formatted_expr"),
+                    require_field(j.formatted_expr, "JsonValueExpr.formatted_expr")?,
                     state,
                     mcx,
                     out,
@@ -3223,8 +3374,8 @@ pub(crate) fn init_expr_rec<'mcx>(
         }),
         NodeTag::T_JsonIsPredicate => stack_depth_core::with_own_frame(|| -> PgResult<()> {
             {
-                let p = node.as_json_is_predicate().unwrap();
-                let arg = p.expr.expect("expr");
+                let p = expect_node_as(node, "JsonIsPredicate", Node::as_json_is_predicate)?;
+                let arg = require_field(p.expr, "JsonIsPredicate.expr")?;
                 init_expr_rec(arg, state, mcx, out, agg, params, sub)?;
                 let frame_ix = state.frames.len() as u32;
                 let frame = FuncFrame::new_in(mcx, FmgrInfo::unresolved(), 0, 0)?;
@@ -3248,11 +3399,11 @@ pub(crate) fn init_expr_rec<'mcx>(
         }),
         NodeTag::T_JsonExpr => stack_depth_core::with_own_frame(|| -> PgResult<()> {
             {
-                let je = node.as_json_expr().unwrap();
+                let je = expect_node_as(node, "JsonExpr", Node::as_json_expr)?;
                 // JSON_TABLE docexpr: tfuncFetchRows only wants formatted_expr.
                 if je.op == ::types_nodes::primnodes::JsonExprOp::JSON_TABLE_OP {
                     init_expr_rec(
-                        je.formatted_expr.expect("JsonExpr.formatted_expr"),
+                        require_field(je.formatted_expr, "JsonExpr.formatted_expr")?,
                         state,
                         mcx,
                         out,
@@ -3298,7 +3449,7 @@ pub(crate) fn init_expr_rec<'mcx>(
         // Each arg evaluates into the result slot; a non-null short-circuits.
         NodeTag::T_CoalesceExpr => stack_depth_core::with_own_frame(|| -> PgResult<()> {
             {
-                let co = node.as_coalesce_expr().unwrap();
+                let co = expect_node_as(node, "CoalesceExpr", Node::as_coalesce_expr)?;
                 debug_assert!(!co.args.is_nil());
                 let mut adjust_jumps: PgVec<'_, usize> = PgVec::new_in(mcx);
                 for e in co.args.iter() {
@@ -3489,8 +3640,7 @@ fn init_array_expr<'mcx>(
     let nelems = arr.elements.len();
     let (elmlen, elmbyval, elmalign) = lsyscache::get_typlenbyvalalign(arr.element_typeid)?;
 
-    let layout = core::alloc::Layout::array::<::datum::NullableDatum>(nelems.max(1))
-        .expect("elem scratch layout");
+    let layout = array_layout::<::datum::NullableDatum>(nelems.max(1), "elem scratch")?;
     let elems: NonNull<::datum::NullableDatum> = mcx
         .allocate(layout)
         .map_err(|_| mcx.oom(layout.size()))?
@@ -3533,7 +3683,7 @@ fn init_array_expr_multidim<'mcx>(
     params: ParamBind<'mcx>,
     sub: Option<SubplanCompileEnv>,
 ) -> PgResult<()> {
-    let a = node.as_array_expr().unwrap();
+    let a = expect_node_as(node, "ArrayExpr", Node::as_array_expr)?;
     let nelems = a.elements.len();
     let (elemlength, elembyval, elemalign) = lsyscache::get_typlenbyvalalign(a.element_typeid)
         .map(|(l, b, al)| (l as i32, b, al as u8))?;
@@ -3567,7 +3717,7 @@ fn init_array_expr_multidim<'mcx>(
 
 fn alloc_array<'mcx, T>(mcx: Mcx<'mcx>, n: usize) -> PgResult<NonNull<T>> {
     const { assert!(!core::mem::needs_drop::<T>()) };
-    let layout = core::alloc::Layout::array::<T>(n.max(1)).expect("array layout");
+    let layout = array_layout::<T>(n.max(1), "array scratch")?;
     let raw = mcx.allocate(layout).map_err(|_| mcx.oom(layout.size()))?;
     // SAFETY: fresh allocation; zero-init keeps padding deterministic.
     unsafe { core::ptr::write_bytes(raw.as_ptr().cast::<u8>(), 0, layout.size()) };
@@ -3578,7 +3728,7 @@ fn alloc_array<'mcx, T>(mcx: Mcx<'mcx>, n: usize) -> PgResult<NonNull<T>> {
 // payloads; they live for the ExprState's life and are never dropped, matching
 // C's fn_extra arg_type_cache. No zero-init needed: callers write before read.
 fn alloc_array_nodrop_exempt<'mcx, T>(mcx: Mcx<'mcx>, n: usize) -> PgResult<NonNull<T>> {
-    let layout = core::alloc::Layout::array::<T>(n.max(1)).expect("scratch layout");
+    let layout = array_layout::<T>(n.max(1), "scratch")?;
     Ok(mcx
         .allocate(layout)
         .map_err(|_| mcx.oom(layout.size()))?
@@ -3659,7 +3809,7 @@ fn init_xml_expr<'mcx>(
     params: ParamBind<'mcx>,
     sub: Option<SubplanCompileEnv>,
 ) -> PgResult<()> {
-    let x = node.as_xml_expr().unwrap();
+    let x = expect_node_as(node, "XmlExpr", Node::as_xml_expr)?;
     let n_named = x.named_args.len();
     let n_args = x.args.len();
     let named_slots: NonNull<::datum::NullableDatum> = alloc_array(mcx, n_named)?;
@@ -3699,7 +3849,7 @@ fn init_subscripting_ref<'mcx>(
     sub: Option<SubplanCompileEnv>,
 ) -> PgResult<()> {
     use crate::arrayops::MAXDIM;
-    let sbsref = node.as_subscripting_ref().unwrap();
+    let sbsref = expect_node_as(node, "SubscriptingRef", Node::as_subscripting_ref)?;
     const F_JSONB_SUBSCRIPT_HANDLER: Oid = 6098;
     const F_ARRAY_SUBSCRIPT_HANDLER: Oid = 6179;
     const F_RAW_ARRAY_SUBSCRIPT_HANDLER: Oid = 6180;
@@ -3792,7 +3942,7 @@ fn init_subscripting_ref<'mcx>(
 
     // Container value evaluates into `out` (overwritten by the final step).
     init_expr_rec(
-        sbsref.refexpr.expect("SubscriptingRef.refexpr"),
+        require_field(sbsref.refexpr, "SubscriptingRef.refexpr")?,
         state,
         mcx,
         out,
@@ -3861,8 +4011,12 @@ fn init_subscripting_ref<'mcx>(
     )?;
 
     if is_assignment {
-        let assgn = sbsref.refassgnexpr.unwrap();
-        if assgn_needs_old(assgn) {
+        let Some(assgn) = sbsref.refassgnexpr else {
+            return Err(internal_error(
+                "SubscriptingRef assignment is missing refassgnexpr",
+            ));
+        };
+        if assgn_needs_old(assgn)? {
             push_step(state, mcx, Step::SbsrefOld { state: stp, out })?;
         }
         let replace_slot =
@@ -3920,7 +4074,7 @@ fn init_jsonb_subscripting_ref<'mcx>(
     params: ParamBind<'mcx>,
     sub: Option<SubplanCompileEnv>,
 ) -> PgResult<()> {
-    let sbsref = node.as_subscripting_ref().unwrap();
+    let sbsref = expect_node_as(node, "SubscriptingRef", Node::as_subscripting_ref)?;
     let is_assignment = sbsref.refassgnexpr.is_some();
     let nupper = sbsref.refupperindexpr.len();
     assert!(
@@ -3947,7 +4101,7 @@ fn init_jsonb_subscripting_ref<'mcx>(
     register_alloc_state(state, mcx, stp)?;
 
     init_expr_rec(
-        sbsref.refexpr.expect("SubscriptingRef.refexpr"),
+        require_field(sbsref.refexpr, "SubscriptingRef.refexpr")?,
         state,
         mcx,
         out,
@@ -3994,8 +4148,12 @@ fn init_jsonb_subscripting_ref<'mcx>(
     )?;
 
     if is_assignment {
-        let assgn = sbsref.refassgnexpr.unwrap();
-        if assgn_needs_old(assgn) {
+        let Some(assgn) = sbsref.refassgnexpr else {
+            return Err(internal_error(
+                "SubscriptingRef assignment is missing refassgnexpr",
+            ));
+        };
+        if assgn_needs_old(assgn)? {
             push_step(state, mcx, Step::JsonbSbsrefOld { state: stp, out })?;
         }
         let replace_slot =
@@ -4037,7 +4195,7 @@ fn init_hstore_subscripting_ref<'mcx>(
     params: ParamBind<'mcx>,
     sub: Option<SubplanCompileEnv>,
 ) -> PgResult<()> {
-    let sbsref = node.as_subscripting_ref().unwrap();
+    let sbsref = expect_node_as(node, "SubscriptingRef", Node::as_subscripting_ref)?;
     let is_assignment = sbsref.refassgnexpr.is_some();
     assert!(
         sbsref.refupperindexpr.len() == 1,
@@ -4058,7 +4216,7 @@ fn init_hstore_subscripting_ref<'mcx>(
     register_alloc_state(state, mcx, stp)?;
 
     init_expr_rec(
-        sbsref.refexpr.expect("SubscriptingRef.refexpr"),
+        require_field(sbsref.refexpr, "SubscriptingRef.refexpr")?,
         state,
         mcx,
         out,
@@ -4085,15 +4243,19 @@ fn init_hstore_subscripting_ref<'mcx>(
         .refupperindexpr
         .iter()
         .next()
-        .unwrap()
-        .expect("hstore subscript present");
+        .ok_or_else(|| internal_error("hstore subscript list is empty"))?
+        .ok_or_else(|| internal_error("hstore subscript present"))?;
     let sub_slot =
         unsafe { NonNull::new_unchecked(core::ptr::addr_of_mut!((*stp.as_ptr()).subscript)) };
     init_expr_rec(e, state, mcx, OutRef(sub_slot), agg, params, sub)?;
 
     if is_assignment {
-        let assgn = sbsref.refassgnexpr.unwrap();
-        if assgn_needs_old(assgn) {
+        let Some(assgn) = sbsref.refassgnexpr else {
+            return Err(internal_error(
+                "SubscriptingRef assignment is missing refassgnexpr",
+            ));
+        };
+        if assgn_needs_old(assgn)? {
             // hstore has no sbs_fetch_old (hstore_subs.c leaves it NULL); C's
             // ExecInitSubscriptingRef ereports exactly this.
             let tn = ::format_type::format_type_be(sbsref.refcontainertype)?;
@@ -4125,19 +4287,25 @@ fn init_hstore_subscripting_ref<'mcx>(
 
 // isAssignmentIndirectionExpr: does the replacement value reference the old
 // element (CaseTestExpr under FieldStore/SubscriptingRef)?
-fn assgn_needs_old(expr: Node<'_>) -> bool {
+fn assgn_needs_old(expr: Node<'_>) -> PgResult<bool> {
     match expr.node_tag() {
-        NodeTag::T_FieldStore => {
-            expr.as_field_store().unwrap().arg.node_tag() == NodeTag::T_CaseTestExpr
-        }
+        NodeTag::T_FieldStore => Ok(expect_node_as(expr, "FieldStore", Node::as_field_store)?
+            .arg
+            .node_tag()
+            == NodeTag::T_CaseTestExpr),
         NodeTag::T_SubscriptingRef => {
-            let sr = expr.as_subscripting_ref().unwrap();
-            sr.refexpr
-                .is_some_and(|e| e.node_tag() == NodeTag::T_CaseTestExpr)
+            let sr = expect_node_as(expr, "SubscriptingRef", Node::as_subscripting_ref)?;
+            Ok(sr
+                .refexpr
+                .is_some_and(|e| e.node_tag() == NodeTag::T_CaseTestExpr))
         }
-        NodeTag::T_CoerceToDomain => assgn_needs_old(expr.as_coerce_to_domain().unwrap().arg),
-        NodeTag::T_RelabelType => assgn_needs_old(expr.as_relabel_type().unwrap().arg),
-        _ => false,
+        NodeTag::T_CoerceToDomain => {
+            assgn_needs_old(expect_node_as(expr, "CoerceToDomain", Node::as_coerce_to_domain)?.arg)
+        }
+        NodeTag::T_RelabelType => {
+            assgn_needs_old(expect_node_as(expr, "RelabelType", Node::as_relabel_type)?.arg)
+        }
+        _ => Ok(false),
     }
 }
 
@@ -4153,7 +4321,7 @@ fn init_field_store<'mcx>(
     params: ParamBind<'mcx>,
     sub: Option<SubplanCompileEnv>,
 ) -> PgResult<()> {
-    let fstore = node.as_field_store().unwrap();
+    let fstore = expect_node_as(node, "FieldStore", Node::as_field_store)?;
     let desc = ::typcache::lookup_rowtype_tupdesc_copy(mcx, fstore.resulttype, -1)?;
     let ncolumns = desc.natts;
     let columns: NonNull<::datum::NullableDatum> = alloc_array(mcx, ncolumns as usize)?;
@@ -4232,7 +4400,7 @@ fn init_row_compare<'mcx>(
     sub: Option<SubplanCompileEnv>,
 ) -> PgResult<()> {
     const BTORDER_PROC: i16 = 1;
-    let rc = node.as_row_compare_expr().unwrap();
+    let rc = expect_node_as(node, "RowCompareExpr", Node::as_row_compare_expr)?;
     let nopers = rc.opnos.len();
     assert_eq!(rc.largs.len(), nopers);
     assert_eq!(rc.rargs.len(), nopers);
@@ -4346,7 +4514,7 @@ fn init_row_expr<'mcx>(
                 .colnames
                 .nth(i)
                 .as_string()
-                .expect("RowExpr colnames are String nodes")
+                .ok_or_else(|| internal_error("RowExpr colname is not a String node"))?
                 .sval;
             ::tupdesc::TupleDescInitEntry(
                 &mut desc,
@@ -4379,8 +4547,7 @@ fn init_row_expr<'mcx>(
         desc
     };
 
-    let layout = core::alloc::Layout::array::<::datum::NullableDatum>(nelems.max(1))
-        .expect("elem scratch layout");
+    let layout = array_layout::<::datum::NullableDatum>(nelems.max(1), "row elem scratch")?;
     let elems: NonNull<::datum::NullableDatum> = mcx
         .allocate(layout)
         .map_err(|_| mcx.oom(layout.size()))?
@@ -4469,7 +4636,7 @@ fn init_json_constructor<'mcx>(
     sub: Option<SubplanCompileEnv>,
 ) -> PgResult<()> {
     use ::types_nodes::JsonConstructorType as JC;
-    let ctor = node.as_json_constructor_expr().unwrap();
+    let ctor = expect_node_as(node, "JsonConstructorExpr", Node::as_json_constructor_expr)?;
 
     if let Some(func) = ctor.func {
         init_expr_rec(func, state, mcx, out, agg, params, sub)?;
@@ -4477,7 +4644,7 @@ fn init_json_constructor<'mcx>(
         || ctor.r#type == JC::JSCTOR_JSON_SERIALIZE
     {
         init_expr_rec(
-            ctor.args.first().expect("args"),
+            require_field(ctor.args.first(), "JsonConstructorExpr.args")?,
             state,
             mcx,
             out,
@@ -4509,13 +4676,10 @@ fn init_json_constructor<'mcx>(
             }
         }
 
-        let is_jsonb = ctor
-            .returning
-            .expect("returning")
-            .format
-            .expect("format")
-            .format_type
-            == ::types_nodes::primnodes::JsonFormatType::JS_FORMAT_JSONB;
+        let returning = require_field(ctor.returning, "JsonConstructorExpr.returning")?;
+        let format = require_field(returning.format, "JsonReturning.format")?;
+        let is_jsonb =
+            format.format_type == ::types_nodes::primnodes::JsonFormatType::JS_FORMAT_JSONB;
 
         let (scalar_json, scalar_jsonb) = if ctor.r#type == JC::JSCTOR_JSON_SCALAR {
             // SAFETY: nargs == 1 for JSCTOR_JSON_SCALAR; types[0] just written.
@@ -4615,15 +4779,15 @@ fn init_json_expr<'mcx>(
     };
     use core::ptr::addr_of_mut;
 
-    let jsexpr = node.as_json_expr().unwrap();
-    let on_error: &JsonBehavior<'_> = jsexpr
-        .on_error
-        .expect("JsonExpr.on_error")
-        .as_json_behavior()
-        .unwrap();
-    let on_empty: Option<&JsonBehavior<'_>> =
-        jsexpr.on_empty.map(|n| n.as_json_behavior().unwrap());
-    let returning = jsexpr.returning.expect("JsonExpr.returning");
+    let jsexpr = expect_node_as(node, "JsonExpr", Node::as_json_expr)?;
+    let on_error_node = require_field(jsexpr.on_error, "JsonExpr.on_error")?;
+    let on_error: &JsonBehavior<'_> =
+        expect_node_as(on_error_node, "JsonBehavior", Node::as_json_behavior)?;
+    let on_empty: Option<&JsonBehavior<'_>> = jsexpr
+        .on_empty
+        .map(|n| expect_node_as(n, "JsonBehavior", Node::as_json_behavior))
+        .transpose()?;
+    let returning = require_field(jsexpr.returning, "JsonExpr.returning")?;
     let returning_domain = lsyscache::get_typtype(returning.typid)? == lsyscache::TYPTYPE_DOMAIN;
 
     let nvars = jsexpr.passing_values.len();
@@ -4692,7 +4856,7 @@ fn init_json_expr<'mcx>(
 
     let mut jumps_return_null: PgVec<'_, usize> = PgVec::new_in(mcx);
     init_expr_rec(
-        jsexpr.formatted_expr.expect("JsonExpr.formatted_expr"),
+        require_field(jsexpr.formatted_expr, "JsonExpr.formatted_expr")?,
         state,
         mcx,
         fmt_out,
@@ -4711,7 +4875,7 @@ fn init_json_expr<'mcx>(
     )?;
 
     init_expr_rec(
-        jsexpr.path_spec.expect("JsonExpr.path_spec"),
+        require_field(jsexpr.path_spec, "JsonExpr.path_spec")?,
         state,
         mcx,
         path_out,
@@ -4737,7 +4901,7 @@ fn init_json_expr<'mcx>(
     {
         let name = argname
             .as_string()
-            .expect("passing name is a String node")
+            .ok_or_else(|| internal_error("passing name is not a String node"))?
             .sval;
         // SAFETY: i < nvars fresh slots; the node arena outlives the program.
         unsafe {
@@ -4880,7 +5044,7 @@ fn init_json_expr<'mcx>(
         let saved_escontext = state.escontext;
         state.escontext = esc_ptr;
         init_expr_rec(
-            on_error.expr.expect("JsonBehavior.expr"),
+            require_field(on_error.expr, "JsonBehavior.expr")?,
             state,
             mcx,
             out,
@@ -4927,7 +5091,7 @@ fn init_json_expr<'mcx>(
             let saved_escontext = state.escontext;
             state.escontext = esc_ptr;
             init_expr_rec(
-                on_empty.expr.expect("JsonBehavior.expr"),
+                require_field(on_empty.expr, "JsonBehavior.expr")?,
                 state,
                 mcx,
                 out,
@@ -5030,7 +5194,7 @@ fn init_coerce_to_domain<'mcx>(
     params: ParamBind<'mcx>,
     sub: Option<SubplanCompileEnv>,
 ) -> PgResult<()> {
-    let cd = node.as_coerce_to_domain().unwrap();
+    let cd = expect_node_as(node, "CoerceToDomain", Node::as_coerce_to_domain)?;
     init_expr_rec(cd.arg, state, mcx, out, agg, params, sub)?;
 
     let cref = typcache::DomainConstraintRef::init(cd.resulttype)?;
@@ -5077,8 +5241,10 @@ fn init_coerce_to_domain<'mcx>(
                 let save = state.innermost_domain;
                 state.innermost_domain = Some(dv);
                 init_expr_rec(
-                    con.check_expr
-                        .expect("CHECK DomainConstraintState carries check_expr"),
+                    require_field(
+                        con.check_expr,
+                        "CHECK DomainConstraintState carries check_expr",
+                    )?,
                     state,
                     mcx,
                     OutRef(check),
@@ -5126,7 +5292,7 @@ fn init_bool_expr<'mcx>(
     sub: Option<SubplanCompileEnv>,
 ) -> PgResult<()> {
     use ::types_nodes::primnodes::BoolExprType;
-    let b = node.as_bool_expr().unwrap();
+    let b = expect_node_as(node, "BoolExpr", Node::as_bool_expr)?;
     let nargs = b.args.len();
     if b.boolop == BoolExprType::NOT_EXPR {
         assert!(nargs == 1, "NOT with {nargs} args");
@@ -5196,7 +5362,7 @@ fn init_case_expr<'mcx>(
     params: ParamBind<'mcx>,
     sub: Option<SubplanCompileEnv>,
 ) -> PgResult<()> {
-    let c = node.as_case_expr().unwrap();
+    let c = expect_node_as(node, "CaseExpr", Node::as_case_expr)?;
     let caseval = match c.arg {
         Some(arg) => {
             let slot = alloc_nullable_datum(mcx)?;
@@ -5212,12 +5378,12 @@ fn init_case_expr<'mcx>(
 
     let mut adjust_jumps: PgVec<'_, usize> = PgVec::new_in(mcx);
     for w in c.args.iter() {
-        let cw = w.as_case_when().expect("CaseWhen");
+        let cw = expect_node_as(w, "CaseWhen", Node::as_case_when)?;
 
         let save_innermost = state.innermost_case;
         state.innermost_case = caseval;
         init_expr_rec(
-            cw.expr.expect("CaseWhen.expr"),
+            require_field(cw.expr, "CaseWhen.expr")?,
             state,
             mcx,
             out,
@@ -5238,7 +5404,7 @@ fn init_case_expr<'mcx>(
         )?;
 
         init_expr_rec(
-            cw.result.expect("CaseWhen.result"),
+            require_field(cw.result, "CaseWhen.result")?,
             state,
             mcx,
             out,
@@ -5260,9 +5426,7 @@ fn init_case_expr<'mcx>(
         }
     }
 
-    let defresult = c
-        .defresult
-        .expect("transformCaseExpr always adds a default");
+    let defresult = require_field(c.defresult, "CaseExpr default result")?;
     init_expr_rec(defresult, state, mcx, out, agg, params, sub)?;
 
     let done = state.steps.len() as u32;
@@ -5333,8 +5497,7 @@ fn init_minmax<'mcx>(
         .map_err(|_| mcx.oom(core::mem::size_of::<FuncFrame<'_>>()))?;
     state.frames.push(frame);
 
-    let layout =
-        core::alloc::Layout::array::<::datum::NullableDatum>(nelems).expect("minmax slots layout");
+    let layout = array_layout::<::datum::NullableDatum>(nelems, "minmax slots")?;
     let slots: NonNull<::datum::NullableDatum> = mcx
         .allocate(layout)
         .map_err(|_| mcx.oom(layout.size()))?
@@ -5371,12 +5534,15 @@ fn init_param(param: &Param, params: ParamBind<'_>, out: OutRef) -> PgResult<Ste
     let paramid = param.paramid;
     match param.paramkind {
         ParamKind::PARAM_EXEC => {
-            assert!(
-                paramid >= 0 && (paramid as u32) < params.n_exec,
-                "EEOP_PARAM_EXEC: paramid {paramid} outside es_param_exec_vals[0..{}]",
-                params.n_exec
-            );
-            let base = params.exec_vals.expect("n_exec > 0 implies a base pointer");
+            if paramid < 0 || (paramid as u32) >= params.n_exec {
+                return Err(internal_error(format!(
+                    "EEOP_PARAM_EXEC: paramid {paramid} outside es_param_exec_vals[0..{}]",
+                    params.n_exec
+                )));
+            }
+            let base = params.exec_vals.ok_or_else(|| {
+                internal_error("EEOP_PARAM_EXEC: n_exec > 0 implies a base pointer")
+            })?;
             // SAFETY: paramid bounds-checked against the once-sized array.
             let prm = unsafe { NonNull::new_unchecked(base.as_ptr().add(paramid as usize)) };
             Ok(Step::ParamExec {
@@ -5546,7 +5712,7 @@ fn init_coerce_via_io<'mcx>(
     params: ParamBind<'mcx>,
     sub: Option<SubplanCompileEnv>,
 ) -> PgResult<()> {
-    let cio = node.as_coerce_via_io().unwrap();
+    let cio = expect_node_as(node, "CoerceViaIO", Node::as_coerce_via_io)?;
     init_expr_rec(cio.arg, state, mcx, out, agg, params, sub)?;
 
     let argtype = expr_type(cio.arg);
@@ -5632,7 +5798,7 @@ fn init_array_coerce<'mcx>(
     params: ParamBind<'mcx>,
     sub: Option<SubplanCompileEnv>,
 ) -> PgResult<()> {
-    let ace = node.as_array_coerce_expr().unwrap();
+    let ace = expect_node_as(node, "ArrayCoerceExpr", Node::as_array_coerce_expr)?;
     init_expr_rec(ace.arg, state, mcx, out, agg, params, sub)?;
 
     let resultelemtype = ::lsyscache::get_element_type(ace.resulttype)?;
@@ -5646,7 +5812,7 @@ fn init_array_coerce<'mcx>(
     let (ret_typlen, ret_typbyval, ret_typalign) =
         ::lsyscache::get_typlenbyvalalign(resultelemtype)?;
 
-    let elemexpr = ace.elemexpr.expect("ArrayCoerceExpr has an elemexpr");
+    let elemexpr = require_field(ace.elemexpr, "ArrayCoerceExpr.elemexpr")?;
     let slot = alloc_nullable_datum(mcx)?;
     let mut substate = ExprState::new_boxed_in(mcx)?;
     create_expr_setup_steps(&mut substate, mcx, &[elemexpr], None, ParamBind::NONE, None)?;
@@ -5704,7 +5870,7 @@ fn init_convert_rowtype<'mcx>(
     params: ParamBind<'mcx>,
     sub: Option<SubplanCompileEnv>,
 ) -> PgResult<()> {
-    let convert = node.as_convert_rowtype_expr().unwrap();
+    let convert = expect_node_as(node, "ConvertRowtypeExpr", Node::as_convert_rowtype_expr)?;
     init_expr_rec(convert.arg, state, mcx, out, agg, params, sub)?;
 
     let frame_ix = state.frames.len() as u32;
@@ -6154,7 +6320,7 @@ fn arg_index_of(call: &FuncCall, out: OutRef) -> Option<u8> {
 // Thin-ABI carrier when the resolved fn has a referee'd thin twin.
 fn thin_call(call: &FuncCall) -> Option<crate::steps::CallThin> {
     // SAFETY: frame-owned mcx-boxed FmgrInfo, live for 'mcx.
-    let fl = unsafe { call.flinfo.as_ref() };
+    let fl = call.flinfo();
     let f = fmgr_core::fmgr_thin_builtin(fl, call.nargs as i16)?;
     Some(crate::steps::CallThin {
         fcinfo: call.fcinfo,
@@ -6817,7 +6983,7 @@ fn select_qual_var_cmp_var(state: &ExprState<'_>) -> Option<Kernel> {
     }
     let frame = &state.frames[call.frame as usize];
     // SAFETY: frame-owned mcx-boxed FmgrInfo, read-only here.
-    let cmp = CmpOp::for_fn_oid(unsafe { frame.flinfo.as_ref() }.fn_oid)?;
+    let cmp = CmpOp::for_fn_oid(frame.flinfo_ref().fn_oid)?;
     let (arg0, arg1) = (frame.arg_slot(0), frame.arg_slot(1));
     let (a, b) = if out0.0 == arg0 && out1.0 == arg1 {
         ((s0, a0), (s1, a1))
@@ -6867,7 +7033,7 @@ fn select_fused_qual(state: &ExprState<'_>) -> Option<Kernel> {
 
     let frame = &state.frames[call.frame as usize];
     // SAFETY: frame-owned mcx-boxed FmgrInfo, read-only here.
-    let cmp = CmpOp::for_fn_oid(unsafe { frame.flinfo.as_ref() }.fn_oid)?;
+    let cmp = CmpOp::for_fn_oid(frame.flinfo_ref().fn_oid)?;
     let var_is_arg0 = var_out.0 == frame.arg_slot(0);
     let const_argno = if var_is_arg0 { 1usize } else { 0 };
     if var_out.0 != frame.arg_slot(if var_is_arg0 { 0 } else { 1 }) {
@@ -6924,7 +7090,7 @@ fn select_scan_contains_clause(state: &ExprState<'_>) -> Option<crate::steps::Sc
     let frame = &state.frames[call.frame as usize];
     // textlike's pg_proc entries (like.c texticlike/nlike stay per-row).
     // SAFETY: frame-owned mcx-boxed FmgrInfo, read-only here.
-    let fn_oid = unsafe { frame.flinfo.as_ref() }.fn_oid;
+    let fn_oid = frame.flinfo_ref().fn_oid;
     if !matches!(fn_oid, 850 | 1569 | 1631) {
         return None;
     }
@@ -7037,7 +7203,7 @@ fn select_scan_cmp_clauses(state: &ExprState<'_>) -> Option<crate::steps::ScanCm
         }
         let frame = &state.frames[call.frame as usize];
         // SAFETY: frame-owned mcx-boxed FmgrInfo, read-only here.
-        let cmp = CmpOp::for_fn_oid(unsafe { frame.flinfo.as_ref() }.fn_oid)?;
+        let cmp = CmpOp::for_fn_oid(frame.flinfo_ref().fn_oid)?;
         let var_is_arg0 = var_out.0 == frame.arg_slot(0);
         let const_argno = if var_is_arg0 { 1usize } else { 0 };
         if var_out.0 != frame.arg_slot(if var_is_arg0 { 0 } else { 1 }) {
@@ -7089,7 +7255,7 @@ fn select_scan_proj_cols(state: &ExprState<'_>) -> Option<crate::steps::ScanProj
     // One strict-2 arith call's (op, frame) when its fn is in the census set.
     let arith_call = |call: &crate::steps::FuncCall| -> Option<ProjArithOp> {
         // SAFETY: frame-owned mcx-boxed FmgrInfo, read-only here.
-        let oid = unsafe { state.frames[call.frame as usize].flinfo.as_ref() }.fn_oid;
+        let oid = state.frames[call.frame as usize].flinfo_ref().fn_oid;
         ProjArithOp::for_fn_oid(oid)
     };
     while i < done {
@@ -7289,7 +7455,7 @@ fn select_scan_proj_expr_key(state: &ExprState<'_>) -> Option<crate::steps::Scan
                             }
                             // SAFETY: frame-owned mcx-boxed FmgrInfo,
                             // read-only here.
-                            let fn_oid = unsafe { frame.flinfo.as_ref() }.fn_oid;
+                            let fn_oid = frame.flinfo_ref().fn_oid;
                             out.calls[ncalls] = ProjKeyCall {
                                 fn_oid,
                                 collation: frame.collation(),
@@ -7606,7 +7772,7 @@ fn parse_lane_clause(
             return Err("SAOP scalar is not the Var");
         }
         // SAFETY: frame-owned mcx-boxed FmgrInfo, read-only here.
-        let fn_oid = unsafe { frame.flinfo.as_ref() }.fn_oid;
+        let fn_oid = frame.flinfo_ref().fn_oid;
         let elems = decode_saop_const_array(*value, *typlen, *typalign)?;
         ix += 2;
         let Some(Step::Qual { jumpdone }) = steps.get(ix).filter(|_| ix < done) else {
@@ -7673,7 +7839,7 @@ fn parse_lane_clause(
         return Err("comparator is not a strict 2-arg fn");
     }
     // SAFETY: frame-owned mcx-boxed FmgrInfo, read-only here.
-    let fn_oid = unsafe { frame.flinfo.as_ref() }.fn_oid;
+    let fn_oid = frame.flinfo_ref().fn_oid;
     let collation = frame.collation();
     // Resolve which arg each Var feeds: fused vars carry their argno,
     // plain vars are matched by out-slot address.
@@ -7945,7 +8111,7 @@ mod assgn_needs_old_tests {
             },
         )
         .unwrap();
-        assert!(assgn_needs_old(fs));
+        assert!(assgn_needs_old(fs).unwrap());
         let rl = Node::mk(
             mcx,
             RelabelType {
@@ -7958,8 +8124,8 @@ mod assgn_needs_old_tests {
             },
         )
         .unwrap();
-        assert!(assgn_needs_old(rl));
-        assert!(!assgn_needs_old(casetest(mcx)));
+        assert!(assgn_needs_old(rl).unwrap());
+        assert!(!assgn_needs_old(casetest(mcx)).unwrap());
     }
 }
 

@@ -12,6 +12,7 @@ use ::types_core::catalog::{BOOLOID, BYTEAOID, DATEOID, TIMESTAMPOID, TIMESTAMPT
 use ::types_core::{InvalidOid, Oid};
 use ::types_error::{
     PgError, PgResult, ERRCODE_DATETIME_VALUE_OUT_OF_RANGE, ERRCODE_FEATURE_NOT_SUPPORTED,
+    ERRCODE_INTERNAL_ERROR,
 };
 use ::types_nodes::primnodes::{XmlExpr, XmlExprOp};
 
@@ -27,6 +28,31 @@ pub struct XmlExprState {
     pub n_named: usize,
     pub n_args: usize,
     pub resmcx: ResMcx,
+}
+
+impl XmlExprState {
+    /// The plan-lived expression and its compile-allocated named/positional
+    /// argument slots.
+    fn parts(&self) -> (&XmlExpr<'static>, &[NullableDatum], &[NullableDatum]) {
+        // SAFETY: xexpr is a compile-resolved plan-lifetime node; both slot
+        // arrays are compile-allocated with n_named/n_args slots and stay
+        // live for the state's lifetime.
+        unsafe {
+            (
+                self.xexpr.as_ref(),
+                core::slice::from_raw_parts(self.named_slots.as_ptr(), self.n_named),
+                core::slice::from_raw_parts(self.arg_slots.as_ptr(), self.n_args),
+            )
+        }
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn malformed_xml_expr(what: &str) -> Box<PgError> {
+    Box::new(
+        PgError::error(format!("malformed XmlExpr: {what}")).with_sqlstate(ERRCODE_INTERNAL_ERROR),
+    )
 }
 
 fn xml_datum(mcx: Mcx<'_>, payload: &[u8]) -> PgResult<Datum> {
@@ -63,11 +89,7 @@ fn varlena_payload<'a>(d: Datum, slot: &ResMcx) -> PgResult<&'a [u8]> {
 }
 
 pub fn eval_xml_expr(st: &XmlExprState) -> PgResult<(Datum, bool)> {
-    // SAFETY: compile-time XmlExpr reference, plan-lived.
-    let x: &XmlExpr<'_> = unsafe { st.xexpr.as_ref() };
-    // SAFETY: compile-allocated slot arrays sized to the arg lists.
-    let named = unsafe { core::slice::from_raw_parts(st.named_slots.as_ptr(), st.n_named) };
-    let args = unsafe { core::slice::from_raw_parts(st.arg_slots.as_ptr(), st.n_args) };
+    let (x, named, args) = st.parts();
     let mcx = res_mcx(&st.resmcx);
 
     match x.op {
@@ -95,7 +117,7 @@ pub fn eval_xml_expr(st: &XmlExprState) -> PgResult<(Datum, bool)> {
                     .arg_names
                     .nth(i)
                     .as_string()
-                    .expect("arg_names cell is String")
+                    .ok_or_else(|| malformed_xml_expr("arg_names cell is not a String"))?
                     .sval;
                 let argtype = crate::compile::expr_type(x.named_args.nth(i));
                 let mapped = map_sql_value_to_xml_value(nd.value, argtype, true, &st.resmcx)?;
@@ -121,7 +143,7 @@ pub fn eval_xml_expr(st: &XmlExprState) -> PgResult<(Datum, bool)> {
                     .arg_names
                     .nth(i)
                     .as_string()
-                    .expect("arg_names cell is String")
+                    .ok_or_else(|| malformed_xml_expr("arg_names cell is not a String"))?
                     .sval
                     .to_string();
                 let v = if nd.isnull {
@@ -145,11 +167,10 @@ pub fn eval_xml_expr(st: &XmlExprState) -> PgResult<(Datum, bool)> {
                     nd.value, argtype, true, &st.resmcx,
                 )?);
             }
-            let out = adt_xml::xmlelement(
-                x.name.expect("XMLELEMENT carries a name"),
-                &named_strs,
-                &content,
-            )?;
+            let name = x
+                .name
+                .ok_or_else(|| malformed_xml_expr("XMLELEMENT carries no name"))?;
+            let out = adt_xml::xmlelement(name, &named_strs, &content)?;
             Ok((xml_datum(mcx, &out)?, false))
         }
         XmlExprOp::IS_XMLPARSE => {
@@ -163,7 +184,9 @@ pub fn eval_xml_expr(st: &XmlExprState) -> PgResult<(Datum, bool)> {
             Ok((xml_datum(mcx, &out)?, false))
         }
         XmlExprOp::IS_XMLPI => {
-            let name = x.name.expect("XMLPI carries a name");
+            let name = x
+                .name
+                .ok_or_else(|| malformed_xml_expr("XMLPI carries no name"))?;
             if args.is_empty() {
                 // No-argument form: adt_xml::xmlpi validates the target but
                 // conflates it with the NULL argument; build "<?name?>" here.

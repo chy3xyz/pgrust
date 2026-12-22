@@ -729,3 +729,39 @@ Verified: `cargo test --locked --offline -p gravity_fn --lib` (81 passed),
 `gravity_pool`, `gravity_driver`, `gravity_hosts_it`, `gravity_lowerv4_it`,
 and `main_main`; `gen-gravity-function-tiers.py --check` and
 `git diff --check` passed.
+
+## W98 execexpr safety burndown (2026-12-23)
+
+Follow-up to W95 on branch `swarm/w98-execexpr-safety` inside
+`crates/backend/executor/execexpr/**` (doc and baseline changes scoped to
+this section). Details, per-file categories, safety arguments, and
+validation are in
+[`docs/production/unsafe-audit-pilot.md`](../production/unsafe-audit-pilot.md#w98-execexpr-safety-burndown-2026-12-23).
+
+| Crate | Metric | Before | After | Delta |
+| --- | --- | ---: | ---: | ---: |
+| `crates/backend/executor/execexpr` | `unsafe_count` | 463 | 373 | -90 |
+| `crates/backend/executor/execexpr` | `unwrap_expect` | 166 | 1 | -165 |
+| `crates/backend/executor/execexpr` | `panic` | 25 | 6 | -19 |
+| **Totals** | `unsafe_count` | 16171 | 16081 | -90 |
+| **Totals** | `unwrap_expect` | 14608 | 14443 | -165 |
+| **Totals** | `panic` | 1156 | 1137 | -19 |
+| **Totals** | `unimplemented_todo` | 0 | 0 | 0 |
+
+The change converted compile-time node/field/layout casts and setup-walker
+failures to typed `PgResult` internal errors; replaced the interpreter's raw
+step-pointer cursor with a bounds-checked indexed loop; centralized
+`fcinfo`/`FmgrInfo` argument access behind documented `FuncCall`/`Call2`/
+`CallThin`/`FuncFrame` helpers; and converted malformed JSON/XML/row/domain/
+aggregate invariant paths to typed errors while retaining deliberate loud
+panics for missing slots, driver-less subplans, unarmed array result mcx, and
+the planner-rewritten PARAM_SUBLINK case tested by existing tests. Remaining
+`unwrap_expect=1` is `agg_datum_free`'s layout invariant; remaining panics
+are those invariant guards. Validation (offline, locked, crate-local):
+`cargo test --locked --offline -p execexpr` passed 144/144 (3 new regression
+tests), `cargo clippy --locked --offline -p execexpr --lib --no-deps -- -D
+warnings` passed, `cargo metadata --locked --no-deps` and `git diff --check`
+passed, and `security_ratchet.py --check` / `--update` / `--check` /
+`--self-test` (26 checks) passed. Baseline diff touches only
+`crates/backend/executor/execexpr` (`unsafe_count` 463 -> 373,
+`unwrap_expect` 166 -> 1, `panic` 25 -> 6) and the matching totals.
