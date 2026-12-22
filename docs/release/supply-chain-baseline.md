@@ -19,6 +19,16 @@ cargo-audit `0.23.0` are now wired fail-closed into
 SBOM step is gated on `vars.ENABLE_SBOM`. See §7. These workflows have **not
 yet run on GitHub Actions**, so there is still no hosted run evidence; SBOM
 attachment, provenance, and signing/notarization remain TODO/GA blocking.
+**SBOM validation (W76, 2026-12-22):** pinned `cargo-cyclonedx 0.5.10` and
+`syft 1.58.0` SBOM generation was validated locally in Docker for this
+checkout (1,046-component `main_main/full --target all` CycloneDX 1.5 source
+SBOM, all components in `Cargo.lock`; syft repo inventory 17,215 components
+with root lock 1,158/1,158; release tarball/extracted tree 0 components),
+`scripts/release/generate_sbom.sh` was added, and the optional
+`vars.ENABLE_SBOM` step's `.cdx.json.json` filename/output bug was fixed.
+SBOM attachment/signing, container SBOM, provenance, and hosted Actions run
+evidence remain TODO/GA blocking; see
+[`docs/release/sbom-validation.md`](sbom-validation.md).
 
 Read this together with:
 
@@ -843,20 +853,27 @@ validated SBOM attachment and signed provenance attestations (prerelease
 still warns and proceeds; non-prerelease still fails closed); the draft
 release job's SBOM/provenance warning/failure block is unchanged.
 
-An optional **experimental** CycloneDX source-SBOM step was added to the
-`supply-chain` job, gated on repository variable
-`vars.ENABLE_SBOM == 'true'`. It installs pinned `cargo-cyclonedx 0.5.10`,
-runs `cargo cyclonedx --manifest-path
-crates/backend/main/main_main/Cargo.toml --format json --spec-version 1.5
---features full --override-filename pgrust-<version>-source.cdx.json`,
-locates the generated JSON, sanity-checks `bomFormat == "CycloneDX"`,
-`specVersion == "1.5"`, and non-empty `components`, and uploads it only as a
-workflow artifact (`experimental-sbom`). The step and upload are
-`continue-on-error: true`, are **not** attached to the draft release, and
-do **not** satisfy the GA SBOM gate. The exact command/output location and
-metadata (commit, `Cargo.lock` sha256, license inventory, all-features
-inventory SBOM, container SBOM via syft) still need validation on GitHub
-Actions; leave `vars.ENABLE_SBOM` unset until tested.
+An optional CycloneDX source-SBOM step was added to the `supply-chain` job by
+W54, gated on repository variable `vars.ENABLE_SBOM == 'true'`. **W76
+validation (2026-12-22):** the original command used
+`--override-filename pgrust-<version>-source.cdx.json` (cargo-cyclonedx
+0.5.10 appends `.json`, yielding `.cdx.json.json`) and expected the file in
+`target/sbom/` although cargo-cyclonedx emits one SBOM per workspace member
+(944 files); that step would fail its `find`/copy. The updated step installs
+pinned `cargo-cyclonedx 0.5.10` and calls the validated
+`scripts/release/generate_sbom.sh --mode cargo-cyclonedx --local --repo
+"$GITHUB_WORKSPACE" --version "$VERSION" --source-date-epoch
+"$SOURCE_DATE_EPOCH" --output target/sbom/pgrust-<version>-source.cdx.json`,
+which runs cargo-cyclonedx in a throwaway copy, copies the main_main/full
+SBOM, validates JSON/metadata/components against `Cargo.lock`, and prints its
+SHA-256; the upload step uses the explicit named path as artifact
+`experimental-sbom`. The step and upload remain `continue-on-error: true`,
+are **not** attached to the draft release, and do **not** satisfy the GA SBOM
+gate. The optional step has not run on GitHub Actions yet; metadata
+(commit, `Cargo.lock` sha256, all-features inventory SBOM) and container SBOM
+via syft remain TODO; see
+[`docs/release/sbom-validation.md`](sbom-validation.md). Leave
+`vars.ENABLE_SBOM` unset until tested on a draft run.
 
 ### 7.3 Still TODO / not claimed
 

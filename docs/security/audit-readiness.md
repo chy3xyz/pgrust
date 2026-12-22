@@ -26,6 +26,9 @@ Read together with:
   and the SBOM/signing/provenance implementation plan.
 - [`docs/release/supply-chain.md`](../release/supply-chain.md) — ongoing
   supply-chain policy and target controls.
+- [`docs/release/sbom-validation.md`](../release/sbom-validation.md) — W76
+  local Docker validation of pinned cargo-cyclonedx 0.5.10 / syft 1.58.0
+  SBOM generation, `scripts/release/generate_sbom.sh`, counts, and gaps.
 - [`docs/release/release-artifact-validation.md`](../release/release-artifact-validation.md)
   — local Linux aarch64 tarball, release/dist profile, glibc-floor, and Docker
   image validation (W57/W60).
@@ -146,7 +149,7 @@ digests in the engagement record; do not substitute a moving branch or
 | Local release validation | W57/W60 validated Linux aarch64 `fast-profile`, `release`, and `dist` builds, packaging, `GLIBC_<=2.34` symbol ceiling, unpacked tarball live smoke, and a local release-profile Docker image. Hashes in `docs/release/release-artifact-validation.md` are for test commits (`40a2cf0...`), not a final audit target. |
 | Docker image | Published image `malisper/pgrust:v0.4-beta` (multi-arch amd64+arm64) per README; root `Dockerfile` builds fork images and uses digest-pinned `postgres@sha256:f1ea2a1a4fb7b68d4836be1fdcb8a6466a89b072158bf9d97663600538c294c5`, but `RUST_IMAGE=rust:1.96.0-bookworm` is still tag-pinned. No Docker publish/digest automation or recorded audit digest; local W57 image was not pushed. |
 | Linux build container | `rust@sha256:a339861ae23e9abb272cea45dfafde21760d2ce6577a70f8a926153677902663` (Debian 12 bookworm; multi-arch manifest includes amd64/arm64), with exact Rust 1.96.0 installed via rustup in the release workflow (W60) |
-| SBOM / provenance / signatures | **Absent.** No validated attached source/container SBOM, no signed provenance/SLSA attestations, no Sigstore/cosign artifact signatures; macOS binaries are ad-hoc signed only. See §6. |
+| SBOM / provenance / signatures | **Not attached/signed.** W76 validated local Docker source-SBOM generation (cargo-cyclonedx 0.5.10 CycloneDX 1.5, 1,046 `main_main/full --target all` components all in `Cargo.lock`; syft 1.58.0 inventory and `scripts/release/generate_sbom.sh`; see [`docs/release/sbom-validation.md`](../release/sbom-validation.md)), but no SBOM is attached to a release/signed, no container SBOM, no signed provenance/SLSA attestations, no Sigstore/cosign artifact signatures; macOS binaries are ad-hoc signed only. See §6/§10. |
 
 For the audit target, capture the `BUILD_INFO.json` inside each tarball
 (version, commit, target, platform, profile, features, rustc/cargo versions,
@@ -281,7 +284,7 @@ IDs below are as recorded in `docs/production/README.md` and
 | Backup / restore / PITR / upgrade | [`docs/production/pitr-pgrust-live-results.md`](../production/pitr-pgrust-live-results.md), [`docs/production/upgrade-live-results.md`](../production/upgrade-live-results.md), [`docs/runbooks/backup-restore-pitr.md`](../runbooks/backup-restore-pitr.md), [`docs/runbooks/upgrade.md`](../runbooks/upgrade.md), [`scripts/ops/backup_logical.sh`](../../scripts/ops/backup_logical.sh), [`scripts/ops/restore_drill.sh`](../../scripts/ops/restore_drill.sh), [`scripts/ops/pitr_drill.sh`](../../scripts/ops/pitr_drill.sh) | Native PG18 logical backup/restore and PITR reference drills pass in nightly native drills. W43 experimental pgrust-source PITR/basebackup cross-check PASS (restore target native PG18.7; still experimental, not production PITR). Native PG18 remains source of truth; pgrust promotion/PITR production claims remain NEEDS-VERIFICATION. |
 | Replication | [`docs/production/replication-live-results.md`](../production/replication-live-results.md), [`docs/runbooks/replication-failover.md`](../runbooks/replication-failover.md), [`scripts/replication/logical_drill.sh`](../../scripts/replication/logical_drill.sh), [`scripts/replication/physical_failover_drill.sh`](../../scripts/replication/physical_failover_drill.sh) | W25 live: native PG18→pgrust logical subscription PASS, snapshot fallback PASS, native PG18 primary→pgrust physical streaming replica read-only/catch-up PASS with `--no-promote`; pgrust promotion gated. Drills used localhost trust auth, not TLS/SCRAM; pgrust as publisher/promoted primary unverified. |
 | Supervisor / systemd / core dumps | [`docs/production/supervisor-live-results.md`](../production/supervisor-live-results.md), [`docs/production/systemd-live-results.md`](../production/systemd-live-results.md), [`docs/runbooks/operations.md`](../runbooks/operations.md), [`deploy/supervisor/pgrust-supervisor.sh`](../../deploy/supervisor/pgrust-supervisor.sh), [`deploy/systemd/pgrust.service`](../../deploy/systemd/pgrust.service), [`deploy/systemd/pgrust.env.example`](../../deploy/systemd/pgrust.env.example) | W43 supervisor graceful stop, `kill -9` restart/backoff/budget, crash JSON/JSONL, `systemd-analyze verify` PASS. W63 real systemd 255 container boot: unit start/reload/restart/stop, journald, hardening/limits, `systemd-analyze security` 4.1, SIGKILL restart/start-limit recovery, file core capture after fixing `WorkingDirectory=/var/lib/pgrust`; live PASS. `systemd-coredump`/`coredumpctl`, OOM-cgroup drill, real-host non-privileged systemd remain open. |
-| Supply chain / dependency audit | [`docs/release/supply-chain-baseline.md`](../release/supply-chain-baseline.md), [`docs/release/supply-chain.md`](../release/supply-chain.md), [`deny.toml`](../../deny.toml), [`scripts/release/supply_chain_audit.sh`](../../scripts/release/supply_chain_audit.sh), `.github/workflows/supply-chain.yml`, `.github/workflows/release.yml` | W47 online baseline found 53 advisories, 4 yanked, 11 unsound warnings; W52 lockfile refresh fixed all 37 affected packages and full online audit is green (cargo-deny 0.22.3 advisories/bans/licenses/sources ok, 0 yanked; cargo-audit 0.23.0 0 vulnerabilities/warnings/yanked; no ignores added). W54 wired pinned fail-closed release + weekly/manual workflows; hosted Supply chain audit run 50993268673 recorded successful. No cargo-vet store, SBOM, signing/provenance, or action SHA pinning. |
+| Supply chain / dependency audit | [`docs/release/supply-chain-baseline.md`](../release/supply-chain-baseline.md), [`docs/release/supply-chain.md`](../release/supply-chain.md), [`docs/release/sbom-validation.md`](../release/sbom-validation.md), [`deny.toml`](../../deny.toml), [`scripts/release/supply_chain_audit.sh`](../../scripts/release/supply_chain_audit.sh), [`scripts/release/generate_sbom.sh`](../../scripts/release/generate_sbom.sh), `.github/workflows/supply-chain.yml`, `.github/workflows/release.yml` | W47 online baseline found 53 advisories, 4 yanked, 11 unsound warnings; W52 lockfile refresh fixed all 37 affected packages and full online audit is green (cargo-deny 0.22.3 advisories/bans/licenses/sources ok, 0 yanked; cargo-audit 0.23.0 0 vulnerabilities/warnings/yanked; no ignores added). W54 wired pinned fail-closed release + weekly/manual workflows; hosted Supply chain audit run 50993268673 recorded successful. W76 validated pinned cargo-cyclonedx 0.5.10 / syft 1.58.0 SBOM generation locally in Docker and added `generate_sbom.sh`; optional `vars.ENABLE_SBOM` workflow step fixed but still artifact-only/unexecuted. No cargo-vet store, attached/signed SBOM, signing/provenance, or action SHA pinning. |
 | Cryptographic / formal proofs and generated tests | `proofs/README.md`, `proofs/USER_FACING_FUNCTIONS.tsv`, `proofs/SUITE.tsv`, `crash-simulator/`, `crates/bin/fuzzgen/`, `scripts/ci/verify-all.sh` | Proof ledger/SUITE lint and one Kani smoke (`islegal_len1`) wired nightly; proof coverage is partial and full `proofs/run-suite.sh` tiers are not wired (see `docs/production/verification-gaps.md`). `crash-simulator` and `fuzzgen` run offline tests/dry-run only; live crash/fuzz differential modes are not wired. |
 | Recent security-relevant fixes | [`docs/production/leader-tls-investigation.md`](../production/leader-tls-investigation.md) (W38), [`docs/production/join-d1018-investigation.md`](../production/join-d1018-investigation.md) (W39), [`docs/production/json-sysviews-fixes.md`](../production/json-sysviews-fixes.md) (W40), [`docs/production/fault-injection-lab.md`](../production/fault-injection-lab.md) (W44), [`docs/production/systemd-live-results.md`](../production/systemd-live-results.md) (W63) | W32 `atanh(NaN)`/EXPLAIN output fix; W38 debug `leader_tls` false-positive guard fix (release build unaffected); W39 D1018 join-lowerer refusal fix for a served-road shape; W40 JSON recursive stack-depth guard error class fix; W44 real ENOSPC/EIO drills; W63 core-dump writable cwd fix. Each fix has regression/live evidence cited in its report. |
 
@@ -296,7 +299,7 @@ and the linked reports; auditors should receive this list with the scope.
 | **No external security audit** | GA requirement (G4); this package is preparation only. No third-party review/fuzzing/sanitization campaign performed. | Maintainers: commission independent audit against a pinned immutable target; close findings before GA. |
 | **Security intake/contact** | `SECURITY.md` now names the public repo and GitHub private reporting URL, but repository setting enablement is not verifiable from the tree; no dedicated security mailbox or monitored GA contact published yet. | Maintainers: confirm private vulnerability reporting enabled/monitored, publish monitored GA contact before GA, test intake. |
 | **macOS signing/notarization** | Binaries ad-hoc signed only; README documents Gatekeeper caveat. Developer ID signing + notarization automation/secrets absent. | Release engineering/maintainers: implement and test on draft release; GA blocking. |
-| **SBOM, provenance, signing** | No validated/attached source SBOM or container SBOM; no signed provenance/SLSA attestations; `vars.ENABLE_SBOM` experimental job in `.github/workflows/release.yml` is unvalidated, non-blocking, and workflow-artifact-only. No Sigstore/cosign signatures or Docker publish/digest automation. `cargo-vet` not adopted. | Release engineering: follow `docs/release/supply-chain-baseline.md` §5; generate/validate/attach SBOM, attest tarballs/images, pin Actions by SHA; GA blocking. |
+| **SBOM, provenance, signing** | No attached/signed source SBOM or container SBOM; no signed provenance/SLSA attestations. W76 validated local source-SBOM generation (`scripts/release/generate_sbom.sh`, cargo-cyclonedx 0.5.10 / syft 1.58.0; see [`docs/release/sbom-validation.md`](../release/sbom-validation.md)); the optional `vars.ENABLE_SBOM` step in `.github/workflows/release.yml` was fixed to use it but remains non-blocking, workflow-artifact-only, and unexecuted on Actions. No Sigstore/cosign signatures or Docker publish/digest automation. `cargo-vet` not adopted. | Release engineering: follow `docs/release/supply-chain.md` §5 and `docs/release/sbom-validation.md` §8; attach/sign/attest SBOM, generate container SBOM from immutable image digest, attest tarballs/images, pin Actions by SHA; GA blocking. |
 | **Hosted release workflow** | `.github/workflows/release.yml` has never run from a tag; draft release/artifact upload/manifest path untested on GitHub Actions. Local Linux aarch64 validation only for release artifacts; x86_64 release smoke and Docker default `dist` build unrecorded. | Release engineering: run draft/tag flow, record run URL and digests; GA/beta release process gap. |
 | **`fsync` / power-loss / checkpoint interruption** | `fsync` and true power-loss SKIP; pgrust `checkpoint_interrupt` SKIP (thread model); EIO drill is static `dm-error` whole-device outage, not timed flaky/torn writes; real ext4 ENOSPC not covered. pgrust ENOSPC/EIO are one experimental fast-profile Linux arm64 build. | Data-safety owner: execute dedicated Linux VM/block-fault lab (`docs/production/fault-injection-lab.md` §6); address pgrust observations (initdb ENOSPC panic, EIO supervision) where required. |
 | **Sanitizers, Miri, live fuzzing** | No ASan/UBSan/TSan/Miri or live fuzz gate in this tree. Offline `crash-simulator`/`fuzzgen` tests exist; live differential/crash modes not wired. Parallel workstream W69 is adding concurrency/fuzzing/sanitizer/Miri gates but is **not merged/assumed complete** here. | CI/security owners: merge W69 gates only with live green evidence; add JIT/parser/storage/FFI targets; ratchet on findings. |
@@ -442,43 +445,42 @@ closes one required GA gate while the other tracked gaps remain disclosed.
       verify no GA gate was marked closed without evidence; retire stale
       placeholder text.
 
-## 10. SBOM tooling feasibility status (W70)
+## 10. SBOM tooling feasibility status (W70; validated in W76)
 
-- **Validated status:** not generated/validated in W70. On the worktree host,
-  `cargo-cyclonedx` and `syft` are not installed; Docker 29.8.2 is available
-  with the cached `rust:1.96-bookworm` image. No SBOM artifact exists in the
-  repository or is attached to a release. The existing
-  `.github/workflows/release.yml` optional SBOM step (`vars.ENABLE_SBOM`,
-  `cargo-cyclonedx 0.5.10`) is experimental, non-blocking, and workflow-
-  artifact-only per `docs/release/supply-chain-baseline.md` §5/§7.
-- **Exact next command shape** (Docker, pinned tool version, cache outside the
-  repo; adapt target/output paths; validate JSON metadata and component counts
-  against `Cargo.lock` before attaching):
+- **Validated status (W76, 2026-12-22):** local Docker validation generated
+  and validated real SBOMs without host installs. Pinned `cargo-cyclonedx
+  0.5.10` produced a CycloneDX 1.5 source SBOM for `main_main/full` with
+  1,046 components (`--target all`; 994 for host target), all present in
+  `Cargo.lock` (1,158 packages), 148 licensed components (all 130 crates.io
+  components licensed). Pinned `syft 1.58.0` produced a 17,215-component
+  CycloneDX 1.7 / SPDX 2.3 repo inventory covering all 1,158 root
+  `Cargo.lock` packages, but 0 components from the stripped release tarball
+  or extracted tree, and only 2 licensed components. Two fixed-path
+  cargo-cyclonedx runs with `SOURCE_DATE_EPOCH` were byte-identical; output
+  embeds the workspace path, and syft output has scan timestamp/UUID
+  differences. The old optional workflow command had a `.cdx.json.json`
+  filename/output-location bug; it now calls
+  [`scripts/release/generate_sbom.sh`](../../scripts/release/generate_sbom.sh)
+  (`--local --mode cargo-cyclonedx`), which validates JSON/metadata/components
+  against `Cargo.lock`. Full details/counts/commands are in
+  [`docs/release/sbom-validation.md`](../release/sbom-validation.md).
+- **Remaining:** no SBOM artifact is attached to a release, listed in
+  `MANIFEST.txt`, or signed/attested; no container SBOM (needs published
+  immutable image digest); optional `vars.ENABLE_SBOM` step remains
+  non-blocking, workflow-artifact-only, and unexecuted on GitHub Actions;
+  AGPL/legal license inventory review and full CycloneDX schema validation
+  remain TODO.
+- **Current command shape** (validated helper; Docker default, cache outside
+  the repo, repo mounted read-only):
 
   ```bash
-  CACHE="$PWD/.cache-sbom"   # outside the repo in practice, e.g. $TMPDIR
-  mkdir -p "$CACHE"
-  docker run --rm --network bridge \
-    -v "$PWD:/work" -v "$CACHE:/cache" -w /work \
-    -e CARGO_HOME=/cache/cargo-home -e PATH=/cache/install/bin:/usr/local/cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
-    rust@sha256:a339861ae23e9abb272cea45dfafde21760d2ce6577a70f8a926153677902663 \
-    bash -lc '
-      rustup toolchain install 1.96.0 --profile minimal &&
-      cargo +1.96.0 install --locked cargo-cyclonedx --version 0.5.10 --root /cache/install &&
-      cargo +1.96.0 cyclonedx \
-        --manifest-path crates/backend/main/main_main/Cargo.toml \
-        --format json --spec-version 1.5 \
-        --features full \
-        --target aarch64-unknown-linux-gnu \
-        --override-filename pgrust-0.4-beta-linux-aarch64.cdx.json
-    '
+  scripts/release/generate_sbom.sh --mode cargo-cyclonedx \
+    --version 0.4-beta --output target/sbom/pgrust-0.4-beta-source.cdx.json
+  scripts/release/generate_sbom.sh --mode syft \
+    --version 0.4-beta --output target/sbom/pgrust-0.4-beta-inventory.cdx.json
   ```
 
-  Then verify generator version, `bomFormat == "CycloneDX"`, `specVersion`,
-  non-empty `metadata.component`/`components`, commit/tag and `Cargo.lock`
-  SHA-256 metadata, and expected component coverage (`main_main/full` graph
-  plus workspace and `third_party/` entries). For the container SBOM, pin
-  `syft v1.58.0` and scan the immutable image digest
-  (`syft malisper/pgrust@sha256:<digest> -o cyclonedx-json=...`). Do not
-  attach a placeholder SBOM; generation, attachment, and signing/attestation
-  remain GA-blocking until implemented and validated.
+  For the container SBOM, pin `syft 1.58.0` and scan the immutable image
+  digest (`syft malisper/pgrust@sha256:<digest> -o cyclonedx-json=...`). Do
+  not attach a placeholder SBOM; attachment, signing/attestation, provenance,
+  and container SBOM remain GA-blocking until implemented and validated.
