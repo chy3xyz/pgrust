@@ -5,6 +5,15 @@ recorded in `docs/production/sql-regression-live-results.md` to **112 unique
 upstream tests**. It is a live run against the fixed W32 dev binary; it is not
 a pass claim and no expected outputs or test SQL were modified.
 
+> **Current baseline after W37-W40: 98 PASS / 14 FAIL** (W37 retracted `gin`
+> as host Maintenance Sleep; W38/W39 fixed internal errors in
+> `subselect`/`aggregates`/`join` without flipping those tests; W40 fixed
+> `json`). The per-test table and counts below preserve the original W35
+> 96/16 run and are superseded by
+> [`sql-regression-triage.md`](sql-regression-triage.md), which contains the
+> current 14-test triage, policy/dispositions, `euc_kr` build-profile finding,
+> `injection_points` staging note, and `sysviews`/parallel-aggregate status.
+
 ## Build and environment under test
 
 - Worktree for this report: `swarm/w35-sql-regress-expanded`

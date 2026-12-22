@@ -18,10 +18,11 @@
 #      optional Markdown report. Stops only the server it started and removes
 #      only its own temporary directories (unless --keep).
 #
-# Important client note: pg_regress invokes psql with "-X -a -q". pgrust's
-# bundled psql rejects "-a", so this harness uses the official PostgreSQL 18
-# psql from --pg-bin as the client driver while the server under test is
-# pgrust. Test SQL and expected outputs are used unmodified.
+# Important client note: pg_regress invokes psql with "-X -a -q". This
+# harness uses the official PostgreSQL 18 psql from --pg-bin as the client
+# driver while the server under test is pgrust. pgrust's bundled psql now
+# accepts -a (W34) and core \pset (W36) but still lacks parts of the full C
+# psql option/meta-command surface, so official psql remains the default.
 #
 # Bash 3.2+ compatible (macOS and Linux); no associative arrays.
 #
@@ -45,6 +46,13 @@ SMOKE_TESTS="boolean char name varchar text int2 int4 int8 oid float4 float8 sel
 # Default exclusions: tests whose SQL requires loading the C-language regress
 # extension (regress.so), which pgrust does not support. test_setup is applied
 # separately as fixture setup and never compared as a test.
+#
+# Known result divergences (tie/unordered row order, result-neutral
+# planner/EXPLAIN shape, sysviews Caller tuples, parallel-aggregate balk, and
+# build-profile-only euc_kr) are deliberately NOT built-in exclusions: they stay
+# visible failures until fixed, carved, or accepted with a documented reason
+# (docs/production/sql-regression-triage.md). Use --exclude-pattern only when
+# explicitly narrowing a run; every skipped test is reported with its reason.
 exclusion_reason() {
     case "$1" in
         test_setup)
@@ -77,7 +85,9 @@ Options:
                           Default: $PG_BIN if set, else the directory of
                           pg_config on PATH. pg_regress is compiled against
                           these PG18 headers/libs and uses this psql as the
-                          client because pgrust psql does not support "-a".
+                          client for full C pg_regress compatibility (pgrust
+                          psql supports -a and core \pset, not the whole
+                          option surface).
   --work-dir DIR          Use DIR as the run directory (created if absent;
                           retained on exit, including logs/results/diffs).
                           Default: fresh mktemp dir removed on exit unless
@@ -903,7 +913,7 @@ write_report() {
             "$PG_BIN_ABS" "${PG_CONFIG_VERSION:-?}" "${PG_VERSION_LINE:-?}"
         printf -- '- pg_regress: `%s` (compiled from vendored `crates/postgres-18.6-reference/src/test/regress`)\n' "$PGREGRESS_BIN"
         printf -- '- Regression corpus: `%s`\n' "$REGRESS_DIR"
-        printf -- '- Client note: official PG18 psql used because pgrust psql rejects `-a`; server under test is pgrust.\n'
+        printf -- '- Client note: official PG18 psql used as default client (pgrust psql supports `-a`/core `\\pset`, not the full C option surface); server under test is pgrust.\n'
         printf -- '- Fixture: `test_setup.sql` applied separately; essential tables OK=%s; logged errors=%s (expected unsupported C regress.so helper)\n' \
             "$SETUP_TABLES_OK" "$SETUP_ERROR_COUNT"
         printf -- '- Tests requested: `%s`\n' "$RUN_TESTS"
