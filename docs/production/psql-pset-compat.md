@@ -1,6 +1,6 @@
 # psql `\pset` and output-format CLI compatibility
 
-Status: W36 deliverable (2026-12-22), extended by W59 (2026-12-22), W61 (2026-12-22), W62 (2026-12-22), W65 (2026-12-22), W67 (2026-12-22), and W75 (2026-12-22).
+Status: W36 deliverable (2026-12-22), extended by W59 (2026-12-22), W61 (2026-12-22), W62 (2026-12-22), W65 (2026-12-22), W67 (2026-12-22), W75 (2026-12-22), and W81 (2026-12-22).
 This documents the `\pset` meta-command and the output-format CLI flags
 implemented in the pgrust `psql` port
 (`crates/bin/psql/src/{args.rs,commands.rs,print.rs,main.rs}`), what they
@@ -372,7 +372,150 @@ handlers, 18.x result variables, and CLI `-o/--output`:
   diagnostics; later script `\o` overrides it and closing a replaced pipe
   updates shell status. `--help` lists `-o, --output=FILENAME`.
 
+### Extended-query and pipeline meta-commands (W81)
+
+`command.c`'s extended-query / pipeline family is ported on top of a
+pipeline-aware `proto.rs`:
+
+- **`\bind [PARAM]...`** (`exec_command_bind`): clears prior extended state,
+  stores every `OT_NORMAL` argument as a text bind parameter (no arguments =
+  zero parameters; quoted empty string is an empty-string parameter; single
+  quotes/escapes, kept double quotes, variable interpolation, and trailing
+  unquoted-semicolon/whitespace scanning follow the same scanner as
+  `\echo`/`\bind_named`), sets `send_mode = EXTENDED_QUERY_PARAMS`, and leaves
+  the query buffer intact. Makes no wire traffic by itself.
+- **`\bind_named STMT_NAME [PARAM]...`** (`exec_command_bind_named`): clears
+  extended state first; missing `STMT_NAME` reports
+  `\bind_named: missing required argument` and leaves no send mode;
+  otherwise stores the statement name/parameters and selects
+  `EXTENDED_QUERY_PREPARED`. Multiple `\bind`/`\bind_named` calls on a line
+  follow C's last-one-wins rule; a following `\g` runs the latest state once.
+- **`\parse STMT_NAME`** (`exec_command_parse`): clears extended state,
+  requires a name (`\parse: missing required argument`), and sends
+  `Parse(stmt, query, 0 types)` plus `Sync` outside pipeline mode or just
+  `Parse` in pipeline mode (incrementing `piped_commands`). The query text is
+  the current query buffer/previous-query fallback used by every
+  `PSQL_CMD_SEND` command; extra arguments emit C's warning.
+- **`\close_prepared STMT_NAME`** (`exec_command_close_prepared`): sends
+  `Close('S', stmt)` plus `Sync` outside pipeline mode or just `Close` in
+  pipeline mode. Missing names report `\close_prepared: missing required
+  argument`; nonexistent statements surface the server's
+  `prepared statement "..." does not exist` ErrorResponse.
+- **Pipeline commands** (`\startpipeline`, `\sendpipeline`, `\syncpipeline`,
+  `\endpipeline`, `\flush`, `\flushrequest`, `\getresults [NUM_RES]`):
+  - `\startpipeline` (`PQenterPipelineMode`) sends nothing, enters pipeline
+    mode idempotently, and sets `PIPELINE_*` variables.
+  - `\sendpipeline` requires an active pipeline and a preceding `\bind` /
+    `\bind_named` (`\sendpipeline not allowed outside of pipeline mode`,
+    `\sendpipeline must be used after \bind or \bind_named`), then sends the
+    extended query (`Parse` only for `\bind`, `Bind` only for
+    `\bind_named`; both add `Describe('P', "")` + `Execute("", 0)`) without
+    `Sync` and consumes/resets the query buffer.
+  - `\syncpipeline` sends `Sync` without leaving pipeline mode and makes
+    queued commands available to `\getresults` (`piped_syncs++`,
+    `available_results += piped_commands`).
+  - `\endpipeline` sends `Sync`, makes all remaining commands available,
+    reads every result through the next sync point, prints results/errors,
+    drains any remaining syncs, exits pipeline mode, and resets counters.
+  - `\flush` calls the flush path (the transport writes directly; no
+    protocol bytes are sent); `\flushrequest` sends protocol `Flush` (`'H'`)
+    and makes queued command results available without a sync point.
+  - `\getresults [NUM_RES]` caps requested results to known available
+    command results plus syncs, reads exactly that many results (zero/absent
+    means all; negative reports `\getresults: invalid number of requested
+    results` and cleans extended state), prints
+    `No pending results to get` when nothing is available, and honors
+    `PIPELINE_COMMAND_COUNT` / `PIPELINE_SYNC_COUNT` /
+    `PIPELINE_RESULT_COUNT` at every step. `\getresults` counts sync results
+    as one result each.
+- **Wire shapes** match `PQsendPrepare` / `PQsendClosePrepared` /
+  `PQsendQueryParams` / `PQsendQueryPrepared` / `PQsendPipelineSync` /
+  `PQsendFlushRequest`: Parse always declares zero parameter types when
+  libpq passes `paramTypes = NULL`; Bind carries text parameters (length +
+  bytes; empty strings are length 0), zero parameter-format codes, one
+  text result-format code; Describe uses portal `'P'`/`""`; Execute uses
+  portal `"", maxrows 0`; outside pipeline every request appends `Sync`,
+  inside pipeline none do except `\syncpipeline`/`\endpipeline`; `\flushrequest`
+  sends `Flush` even outside pipeline.
+- **Pipeline result/state machine** (`proto.rs`): models libpq's
+  `cmd_queue`/`asyncStatus` for pipeline results (per-command result, the
+  NULL separator between commands, no NULL after a `PGRES_PIPELINE_SYNC`,
+  `PGRES_PIPELINE_ABORTED` synthesis for commands queued after an error until
+  the next `Sync`, sync restoring pipeline `On`, and error accumulation for
+  synchronous calls in pipeline mode). `\gdesc` in pipeline mode reports
+  `synchronous command execution functions are not allowed in pipeline mode`,
+  repeating the accumulated `PQerrorMessage` lines while the command queue
+  is non-empty (cleared when the queue drains), matching C's
+  `PQprepare`/`PQdescribePrepared` guard. `\g`/`\gx` report
+  `\g not allowed in pipeline mode` / `\gx not allowed in pipeline mode`,
+  `\gset`/`\gexec`/`\watch` report their corresponding
+  `not allowed in pipeline mode` messages, and each cleans extended state.
+  `\watch` also resets the query buffer like its C error path.
+- **Rendering/status**: `Parse`/`Close` completions produce
+  `PGRES_COMMAND_OK` with an empty command tag; `PrintQueryStatus` still
+  prints that status line when not quiet (including under `tuples_only`, so
+  `
+` per completion), and command tags print under `-t` for normal
+  commands too, matching C. Result variables (`ERROR`, `SQLSTATE`,
+  `ROW_COUNT`, sticky `LAST_ERROR_*`) update from the last result of a
+  `\getresults`/`\endpipeline` batch, with `success` reset after each sync
+  point and `Pipeline aborted, command did not run` printed for synthesized
+  aborted results. Pipeline COPY responses follow C's
+  `COPY in a pipeline is not supported, aborting connection` exit 2 policy.
+- **Quirks preserved**: `ExecQueryAndProcessResults`'s `success = PQflush(...)`
+  treats `PQflush`'s 0 (success) return as false, so `\flush` takes the error
+  path, reports any accumulated connection error text, and marks the command
+  failed (visible with `ON_ERROR_STOP`); `\flushrequest`/`\syncpipeline`/
+  `\endpipeline` outside pipeline mode report `cannot send pipeline when not
+  in pipeline mode`; extra arguments are warned for `\parse`,
+  `\close_prepared`, `\gdesc`, `\startpipeline`, `\syncpipeline`,
+  `\endpipeline`, `\flush`, `\flushrequest`, `\getresults` (beyond one) and
+  `\sendpipeline`, while `\bind`/`\bind_named` consume all arguments as
+  parameters. `PIPELINE_*` variables are initialized to `0` at startup.
+
 ## Tests
+
+### W81 extended-query/pipeline tests
+
+Commands run in the worktree `/Users/nx3/ws_outrepo/pgrust-wt/w81-psql-bind`:
+
+```bash
+cargo test --locked --offline -p psql
+cargo build --locked --offline -p psql
+cargo xtask check test-registry
+cargo fmt -p psql -- --check
+```
+
+Result (W81): `105 passed` unit tests + `85 passed` integration tests, 0
+failed; `cargo build --locked --offline -p psql` succeeds; `cargo xtask check
+test-registry` passes; `cargo fmt -p psql -- --check` passes; `git diff
+--check` passes.
+
+W81 added:
+
+- `proto.rs` unit tests: exact libpq wire encodings for `PQsendPrepare`,
+  `PQsendQueryParams` (Parse declares 0 param types; Bind text/empty/NULL
+  layout; Describe portal; Execute; Sync), `PQsendQueryPrepared`,
+  `PQsendClosePrepared`, pipeline sends omitting Sync and queueing commands,
+  `Sync`/`Flush` messages, pipeline result sequence (command result, NULL
+  separator, `PIPELINE_SYNC` with no following NULL), aborted pipeline
+  synthesis until `Sync` and recovery, Parse/Close `force_status`
+  completions, and synchronous-call error accumulation/clearing.
+- `commands.rs` unit tests: `\getresults` argument `atoi` parsing,
+  zero/absent/positive values and negative rejection.
+- `tests/extended_pipeline.rs` (registered in `tests/psql_suite.rs`; fake
+  wire server buffers responses until `Sync`/`Flush` and records every
+  client message): 20 end-to-end tests covering `\bind`/`\bind_named`/`\parse`/
+  `\close_prepared` wire sequences and parameter encoding, last-bind wins,
+  errors/cleanup, non-quiet/`-t` status lines, `\startpipeline`/
+  `\sendpipeline`/`\syncpipeline`/`\endpipeline` flows and `PIPELINE_*`
+  counters, `\flush`/`\flushrequest`/`\getresults` counts and no-pending
+  paths, aborted-pipeline discard/recovery, runtime execute errors after
+  sync, `\gdesc` error accumulation, disallowed pipeline commands, outside-
+  pipeline errors and `ON_ERROR_STOP`, `\sendpipeline` preconditions,
+  previous-query/semicolon termination, extra-argument warnings, negative
+  `\getresults` state cleanup, inactive `\if` branches, and tuples-only
+  command-status rendering.
 
 Commands run in the worktree `/Users/nx3/ws_outrepo/pgrust-wt/w75-psql-copy-watch`:
 
@@ -733,6 +876,37 @@ variables (select/error/DML/empty/multi/`\gset`/`\gdesc`/sticky last error),
   column-list/options/binary forms matches official psql's query bytes sent
   to the server.
 
+### 9. W81 side-by-side extended-query/pipeline commands vs official psql 18.7
+
+Using official Homebrew `psql` 18.7 (`/Users/nx3/hb/bin/psql`) and the W81
+pgrust `psql` against a disposable Python PG v3 fake wire server that
+buffers extended-protocol responses until `Sync`/`Flush` like the real
+backend, logs every client message (type + body bytes), and emulates
+prepared statements/portals, parameter-count bind errors, `Parse` errors,
+`Describe`, `Close`, `Execute`, `Sync`, `Flush`, and aborted-pipeline
+discard-until-`Sync`, ran 85 scripts (`-X -q`, plus non-quiet/`-t`/
+`ON_ERROR_STOP` variants, `PSQL_INTERACTIVE=0`, `LC_ALL=C`, `TZ=UTC`):
+
+- **85 / 85 cases byte-identical on stdout, stderr, exit code, and the full
+  sequence and bytes of client messages sent to the server.**
+- Matrix covered `\bind`/`\bind_named` parameters (empty, spaces, doubled
+  quotes, embedded semicolons, double-quoted text), last-`\bind` wins,
+  multiple `\g`/bind calls per line, `\parse` with empty/current/previous
+  queries, `\close_prepared` success/missing/error, missing required
+  arguments, bind/parse/bind_named errors and extended-state cleanup,
+  non-quiet and `-t` Parse/Close blank status lines, `\startpipeline`
+  idempotence and variable initialization/updates, `\sendpipeline` with
+  `\bind`/`\bind_named` and errors outside pipeline or without bind,
+  `\syncpipeline`/`\endpipeline` sync counts, `\flush`/`\flushrequest` (including
+  the `PQflush` quirk and `No pending results to get`), `\getresults`
+  zero/partial/exact/all counts and negative argument followed by SQL,
+  runtime execute and bind errors aborting queued commands, recovery after
+  `\syncpipeline`, `\gdesc` error accumulation while queued/clearing when
+  drained, disallowed `\g`/`\gx`/`\gset`/`\gexec`/`\watch` in pipeline mode,
+  extra-argument warnings, extra-argument suppression, inactive `\if`
+  branches, semicolon-terminated extended queries across lines, and
+  `ON_ERROR_STOP` after `\flush`.
+
 ## Remaining psql compatibility gaps
 
 - `-W/--password` is parsed with a clear unsupported error (interactive
@@ -740,8 +914,9 @@ variables (select/error/DML/empty/multi/`\gset`/`\gdesc`/sticky last error),
   options are stored only); terminal `$COLUMNS`/ioctl width detection is not
   implemented (only `\pset columns` drives widths; `\h` no-arg listing uses
   the captured 80-column layout).
-- Still unimplemented/deliberately unsupported: `\bind` / `\bind_named` /
-  parse/prepared/pipeline extended-query family, `\d` families beyond the
+- Still unimplemented/deliberately unsupported: `\r`/`\reset`, `\p`/`\print`
+  and other remaining small meta-commands not yet ported (the extended-query/
+  pipeline family is now implemented; see W81), `\d` families beyond the
   current `describe.c` subset, `crosstabview`, large-object meta-commands,
   and `\getenv`/`\setenv` hook interactions beyond basic env access.
 - W75 `\copy` caveats: inline `\copy BINARY ... FROM STDIN` reads the current
@@ -763,17 +938,30 @@ variables (select/error/DML/empty/multi/`\gset`/`\gdesc`/sticky last error),
   prepare/describe/exec timing of `DescribeQuery`); result variables are now
   populated for `\gdesc` outcomes. `\gset` special-variable detection uses the
   startup hook name list rather than actual variable hooks.
+- W81 extended-query/pipeline caveats: the port writes protocol bytes
+  immediately rather than libpq's thresholded output buffer, so `\flush` is a
+  liveness check with no protocol bytes and wire ordering (not timing) matches
+  official psql; `FETCH_COUNT`/chunked-result mode is not implemented in this
+  port (pipeline scripts that set `FETCH_COUNT` still fetch complete results);
+  pipeline status is not reflected in the interactive prompt (`%x`); COPY
+  inside a pipeline follows C's abort-connection exit 2 policy rather than
+  streaming; `\getresults` negative-argument cleanup matches observed official
+  psql 18.7 (the 18.6 reference source leaves `send_mode` set until the next
+  cleanup). Pipeline support is validated against the fake wire server only
+  (no runnable pgrust server binary on macOS), not a live backend.
 - Non-interactive error/warning prefix/locus formatting (the
   `psql:file:line:` prefix some C diagnostics carry) and psqlrc handling are
   not fully aligned with C psql; existing behavior was preserved. Extra-
   argument warnings are implemented for `\pset`, `\H`/`\html`, `\C`, `\T`,
   `\f`, `\t`, `\x`, `\a`, `\g`/`\gx`, `\gset`, `\gexec`, `\gdesc`, `\o`,
-  `\cd`, `\getenv`, `\setenv`, and `\prompt`; other commands still ignore
-  trailing arguments without C's warning. `\if` diagnostics for invalid
+  `\cd`, `\getenv`, `\setenv`, `\prompt`, `\parse`, `\close_prepared`,
+  `\startpipeline`, `\syncpipeline`, `\endpipeline`, `\flush`,
+  `\flushrequest`, `\getresults`, and `\sendpipeline`; other commands still
+  ignore trailing arguments without C's warning. `\if` diagnostics for invalid
   boolean expressions are reported but do not set `last_error` like C's
   `pg_log_error` path.
-- Recommended next task: implement the extended-query/pipeline `\bind` /
-  `\bind_named` / `\parse` / `\close_prepared` / `\startpipeline` /
-  `\sendpipeline` / `\syncpipeline` / `\flush` / `\flushrequest` /
-  `\getresults` family; these are the remaining large psql regression gaps
-  after W75 closed `\copy`/`\watch`/`\prompt`/`\h`/`-o`/result variables.
+- Recommended next task: close the small remaining `psql` meta-command gaps
+  needed to run the full upstream `psql.sql`/`psql_pipeline.sql` scripts
+  (`\r`/`\reset`, `\p`/`\print`, and other minor commands), then port the
+  remaining `describe.c` command families and `crosstabview`; the
+  extended-query/pipeline family is implemented and validated in W81.

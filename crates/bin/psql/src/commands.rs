@@ -14,7 +14,8 @@ use std::process::Command;
 
 use crate::input::InputStack;
 use crate::lexer::ScanState;
-use crate::{describe, do_connect, help, print, ConnParams, PsqlState};
+use crate::proto::PipelineStatus;
+use crate::{describe, do_connect, help, print, ConnParams, PsqlState, SendMode};
 
 /// One parsed option token, with psql's OT_NORMAL quoting: single quotes
 /// stripped (with escape processing), double quotes KEPT (patterns need
@@ -440,6 +441,23 @@ fn atoi_c(s: &str) -> i32 {
         val = -val;
     }
     val as i32
+}
+
+/// \getresults [NUM_RES]: C's exec_command_getresults parses the optional
+/// argument with atoi(), rejects negatives, and treats no argument as 0 (all
+/// currently available results).
+fn getresults_requested(opt: Option<&str>) -> Result<i32, ()> {
+    match opt {
+        None => Ok(0),
+        Some(o) => {
+            let n = atoi_c(o);
+            if n < 0 {
+                Err(())
+            } else {
+                Ok(n)
+            }
+        }
+    }
 }
 
 /// ParseVariableNum (variables.c): base-0 integer, no trailing garbage.
@@ -1032,6 +1050,23 @@ fn warn_extra_args(cmd: &str, opts: &[String], used: usize) {
     }
 }
 
+/// PSQL_CMD_SEND handling in mainloop.c: execute the current query buffer
+/// (recalling the previous query when the buffer is empty), then transfer it
+/// to previous_buf and reset the buffer/lexer state.
+fn send_slash_query(st: &mut PsqlState, input: &mut InputStack, scan: &mut ScanState) -> bool {
+    let q = scan.query_for_g();
+    let ok = crate::send_query(st, &q, input, -1);
+    scan.finish_g_query(q);
+    ok
+}
+
+fn pipeline_mode_active(st: &PsqlState) -> bool {
+    st.conn
+        .as_ref()
+        .map(|c| c.pipeline != PipelineStatus::Off)
+        .unwrap_or(false)
+}
+
 pub(crate) fn record_shell_status(st: &mut PsqlState, status: Option<std::process::ExitStatus>) {
     let code = match status {
         Some(s) => {
@@ -1215,6 +1250,13 @@ fn cmd_g(
     }
     if failed {
         st.popt = saved_popt;
+        st.last_error = true;
+        return;
+    }
+    if pipeline_mode_active(st) {
+        eprintln!("\\{cmd} not allowed in pipeline mode");
+        st.popt = saved_popt;
+        st.clean_extended_state();
         st.last_error = true;
         return;
     }
@@ -1736,6 +1778,13 @@ fn watch_title(user_title: Option<&str>, sleep_ms: i64) -> String {
 }
 
 fn cmd_watch(st: &mut PsqlState, opts: &[String], input: &mut InputStack, scan: &mut ScanState) {
+    if pipeline_mode_active(st) {
+        eprintln!("\\watch not allowed in pipeline mode");
+        st.clean_extended_state();
+        scan.reset_buffer();
+        st.last_error = true;
+        return;
+    }
     let mut sleep = watch_default_interval(st);
     let mut iter: i32 = 0;
     let mut min_rows: i32 = 0;
@@ -2207,6 +2256,12 @@ fn dispatch(
         "endif" => cmd_endif(st, scan),
         "g" | "gx" => cmd_g(st, cmd, opts, input, scan),
         "gset" => {
+            if pipeline_mode_active(st) {
+                eprintln!("\\gset not allowed in pipeline mode");
+                st.clean_extended_state();
+                st.last_error = true;
+                return;
+            }
             warn_extra_args(cmd, opts, 1);
             st.gset_prefix = Some(opts.first().cloned().unwrap_or_default());
             let q = scan.query_for_g();
@@ -2217,6 +2272,12 @@ fn dispatch(
             }
         }
         "gexec" => {
+            if pipeline_mode_active(st) {
+                eprintln!("\\gexec not allowed in pipeline mode");
+                st.clean_extended_state();
+                st.last_error = true;
+                return;
+            }
             warn_extra_args(cmd, opts, 0);
             st.gexec_flag = true;
             let q = scan.query_for_g();
@@ -2234,6 +2295,120 @@ fn dispatch(
             scan.finish_g_query(q);
             if !ok {
                 st.last_error = true;
+            }
+        }
+        "bind" => {
+            st.clean_extended_state();
+            st.bind_params = opts.to_vec();
+            st.send_mode = SendMode::ExtendedQueryParams;
+        }
+        "bind_named" => {
+            st.clean_extended_state();
+            if opts.is_empty() {
+                eprintln!("\\{cmd}: missing required argument");
+                st.last_error = true;
+            } else {
+                st.stmt_name = Some(opts[0].clone());
+                st.bind_params = opts[1..].to_vec();
+                st.send_mode = SendMode::ExtendedQueryPrepared;
+            }
+        }
+        "close_prepared" => {
+            st.clean_extended_state();
+            if opts.is_empty() {
+                eprintln!("\\{cmd}: missing required argument");
+                st.last_error = true;
+            } else {
+                st.stmt_name = Some(opts[0].clone());
+                st.send_mode = SendMode::ExtendedClose;
+                warn_extra_args(cmd, opts, 1);
+                if !send_slash_query(st, input, scan) {
+                    st.last_error = true;
+                }
+            }
+        }
+        "parse" => {
+            st.clean_extended_state();
+            if opts.is_empty() {
+                eprintln!("\\{cmd}: missing required argument");
+                st.last_error = true;
+            } else {
+                st.stmt_name = Some(opts[0].clone());
+                st.send_mode = SendMode::ExtendedParse;
+                warn_extra_args(cmd, opts, 1);
+                if !send_slash_query(st, input, scan) {
+                    st.last_error = true;
+                }
+            }
+        }
+        "startpipeline" => {
+            st.send_mode = SendMode::StartPipeline;
+            warn_extra_args(cmd, opts, 0);
+            if !send_slash_query(st, input, scan) {
+                st.last_error = true;
+            }
+        }
+        "syncpipeline" => {
+            st.send_mode = SendMode::PipelineSync;
+            warn_extra_args(cmd, opts, 0);
+            if !send_slash_query(st, input, scan) {
+                st.last_error = true;
+            }
+        }
+        "endpipeline" => {
+            st.send_mode = SendMode::EndPipeline;
+            warn_extra_args(cmd, opts, 0);
+            if !send_slash_query(st, input, scan) {
+                st.last_error = true;
+            }
+        }
+        "flush" => {
+            st.send_mode = SendMode::Flush;
+            warn_extra_args(cmd, opts, 0);
+            if !send_slash_query(st, input, scan) {
+                st.last_error = true;
+            }
+        }
+        "flushrequest" => {
+            st.send_mode = SendMode::FlushRequest;
+            warn_extra_args(cmd, opts, 0);
+            if !send_slash_query(st, input, scan) {
+                st.last_error = true;
+            }
+        }
+        "getresults" => {
+            st.send_mode = SendMode::GetResults;
+            match getresults_requested(opts.first().map(|s| s.as_str())) {
+                Ok(n) => st.requested_results = n,
+                Err(()) => {
+                    eprintln!("\\getresults: invalid number of requested results");
+                    st.clean_extended_state();
+                    st.last_error = true;
+                    return;
+                }
+            }
+            warn_extra_args(cmd, opts, 1);
+            if !send_slash_query(st, input, scan) {
+                st.last_error = true;
+            }
+        }
+        "sendpipeline" => {
+            if !pipeline_mode_active(st) {
+                eprintln!("\\sendpipeline not allowed outside of pipeline mode");
+                st.clean_extended_state();
+                st.last_error = true;
+            } else if !matches!(
+                st.send_mode,
+                SendMode::ExtendedQueryParams | SendMode::ExtendedQueryPrepared
+            ) {
+                eprintln!("\\sendpipeline must be used after \\bind or \\bind_named");
+                st.clean_extended_state();
+                st.last_error = true;
+            } else {
+                warn_extra_args(cmd, opts, 0);
+                if !send_slash_query(st, input, scan) {
+                    st.last_error = true;
+                }
             }
         }
         "copy" => {
@@ -2891,5 +3066,19 @@ mod tests {
         assert_eq!(strip_help_trailing("copy;  "), "copy");
         assert_eq!(strip_help_trailing("select ; ;"), "select");
         assert_eq!(strip_help_trailing("create table"), "create table");
+    }
+
+    #[test]
+    fn getresults_requested_count_uses_atoi_and_rejects_negative() {
+        assert_eq!(getresults_requested(None), Ok(0));
+        assert_eq!(getresults_requested(Some("")), Ok(0));
+        assert_eq!(getresults_requested(Some("0")), Ok(0));
+        assert_eq!(getresults_requested(Some("1")), Ok(1));
+        assert_eq!(getresults_requested(Some(" 12")), Ok(12));
+        assert_eq!(getresults_requested(Some("3junk")), Ok(3));
+        assert_eq!(getresults_requested(Some("+2")), Ok(2));
+        assert_eq!(getresults_requested(Some("-0")), Ok(0));
+        assert_eq!(getresults_requested(Some("-1")), Err(()));
+        assert_eq!(getresults_requested(Some("  -5")), Err(()));
     }
 }
