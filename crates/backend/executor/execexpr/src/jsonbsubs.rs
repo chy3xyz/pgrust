@@ -9,6 +9,7 @@ use types_core::{Oid, INT4OID};
 use types_error::{PgError, PgResult, ERRCODE_NULL_VALUE_NOT_ALLOWED};
 
 use crate::arrayops::{res_mcx, ResMcx};
+use crate::steps::{cells_slice, cells_slice_mut};
 
 pub struct JsonbSbsState {
     pub isassignment: bool,
@@ -26,35 +27,29 @@ impl JsonbSbsState {
     /// Compile-allocated per-subscript workspace, all `nupper` elements long.
     fn workspace(&self) -> (&[NullableDatum], &[Oid]) {
         let n = self.nupper as usize;
-        // SAFETY: compile initializes all three arrays with nupper slots; the
-        // state is exclusively owned and immutable for this borrow.
-        unsafe {
-            (
-                core::slice::from_raw_parts(self.upperindex.as_ptr(), n),
-                core::slice::from_raw_parts(self.index_oids.as_ptr(), n),
-            )
-        }
+        // compile initialized both arrays with nupper slots; exclusive &self.
+        (
+            cells_slice(self.upperindex, n),
+            cells_slice(self.index_oids, n),
+        )
     }
 
     /// Mutable workspace split: upper/oids immutable, converted index mutable.
     fn workspace_mut(&mut self) -> (&[NullableDatum], &[Oid], &mut [Datum]) {
         let n = self.nupper as usize;
-        // SAFETY: compile initializes all three arrays with nupper slots; the
-        // arrays are disjoint allocations owned exclusively by this state.
-        unsafe {
-            (
-                core::slice::from_raw_parts(self.upperindex.as_ptr(), n),
-                core::slice::from_raw_parts(self.index_oids.as_ptr(), n),
-                core::slice::from_raw_parts_mut(self.index.as_ptr(), n),
-            )
-        }
+        // compile initialized all three arrays with nupper slots; disjoint
+        // allocations owned exclusively by this state.
+        (
+            cells_slice(self.upperindex, n),
+            cells_slice(self.index_oids, n),
+            cells_slice_mut(self.index, n),
+        )
     }
 
     /// Converted subscript index array written by `check_subscripts`.
     fn index_image(&self) -> &[Datum] {
-        // SAFETY: compile initializes `index` with nupper slots; the state is
-        // exclusively owned and immutable for this borrow.
-        unsafe { core::slice::from_raw_parts(self.index.as_ptr(), self.nupper as usize) }
+        // compile initialized `index` with nupper slots; exclusive &self.
+        cells_slice(self.index, self.nupper as usize)
     }
 }
 

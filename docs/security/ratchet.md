@@ -589,14 +589,13 @@ missing) all passed. Baseline diff touches only `crates/gravity/fn`
 ## Current baseline snapshot (2026-12-22)
 
 Generated with `python3 scripts/ci/security_ratchet.py --update` on the
-merged baseline after W96-W100 (adds W97 `PGRUST_FORMAT` marker + W100
-instaux metrics files, W98 `execexpr` safety burndown, W99 `bufmgr` storage
-safety, W96 fatal/PANIC boundary hardening). Scanned:
-**4,442 files in 942 crate directories**.
+merged baseline after W102/W103/W105 (adds W103 `pg_controldata` CLI crate
+with 1 audited unsafe + W105 `execexpr` phase-2 safe boundary helpers).
+Scanned: **4,443 files in 943 crate directories**.
 
 | Metric | Count |
 |---|---:|
-| `unsafe_count` | 16,028 |
+| `unsafe_count` | 15,743 |
 | `unwrap_expect` | 14,421 |
 | `panic` | 1,133 |
 | `unimplemented_todo` | 0 |
@@ -611,12 +610,12 @@ Top offenders by crate (current snapshot):
 | `crates/gravity/kernels` | 760 |
 | `crates/gravity/driver` | 453 |
 | `crates/_support/types/nodes` | 425 |
-| `crates/backend/executor/execexpr` | 373 |
 | `crates/gravity/abi` | 344 |
 | `crates/_support/mcx` | 333 |
 | `crates/gravity/lowerv4` | 309 |
 | `crates/_support/pagepool` | 303 |
 | `crates/gravity/hosts` | 296 |
+| `crates/gravity/exec` | 291 |
 
 ### `unwrap_expect`
 
@@ -801,3 +800,39 @@ Validation (offline, locked, crate-local): `cargo test --locked --offline
 `crates/backend/storage/buffer/bufmgr` (`unsafe_count` 114 -> 61,
 `unwrap_expect` 26 -> 4, `panic` 7 -> 4) and totals (`16171 -> 16118`,
 `14608 -> 14586`, `1156 -> 1153`).
+
+## W105 execexpr phase-2 safe accessors (2026-12-23)
+
+Follow-up to W98 on branch `swarm/w105-execexpr-phase2` inside
+`crates/backend/executor/execexpr/**` (doc and baseline changes scoped to this
+section). Full helpers/categories, per-file safety arguments, remaining
+categories, and validation are in
+[`docs/production/unsafe-audit-pilot.md`](../production/unsafe-audit-pilot.md#w105-execexpr-phase-2-safe-accessors-2026-12-23).
+
+| Crate | Metric | Before | After | Delta |
+| --- | --- | ---: | ---: | ---: |
+| `crates/backend/executor/execexpr` | `unsafe_count` | 373 | 87 | -286 |
+| `crates/backend/executor/execexpr` | `unwrap_expect` | 1 | 1 | 0 |
+| `crates/backend/executor/execexpr` | `panic` | 6 | 6 | 0 |
+| **Totals** | `unsafe_count` | 16028 | 15742 | -286 |
+| **Totals** | `unwrap_expect` | 14421 | 14421 | 0 |
+| **Totals** | `panic` | 1133 | 1133 | 0 |
+| **Totals** | `unimplemented_todo` | 0 | 0 | 0 |
+
+Added shared audited cell/slice/state/datum boundary helpers in `steps.rs`
+(with safe `OutRef` accessors and safe `FuncCall`/`Call2`/`FuncFrame` fcinfo
+and FmgrInfo access), replaced raw register/output/state accesses in
+`interp.rs`, array/jsonb/xml/domain workspace and raw allocation/field-slot
+operations in `compile.rs`, while leaving the public infallible
+`agg_datum_*` contracts and deliberate invariant-loud panics unchanged. The
+one remaining `unwrap_expect` is `agg_datum_free`'s layout invariant; the
+remaining 6 panics are the documented invariant guards. Miri/ASan coverage was
+not run (no Miri component available for the pinned toolchain; no ASan
+harness run). Validation (offline, locked, crate-local): `cargo test --locked
+--offline -p execexpr` passed 146/146 (2 new helper tests), `cargo clippy
+--locked --offline -p execexpr --lib --no-deps -- -D warnings` passed,
+`cargo fmt -p execexpr -- --check`, `cargo metadata --locked --no-deps` and
+`git diff --check` passed, and `security_ratchet.py --check` / `--update` /
+`--check` / `--self-test` (26 checks) passed. Baseline diff touches only
+`crates/backend/executor/execexpr` (`unsafe_count` 373 -> 87) and totals
+(`16028 -> 15742`).

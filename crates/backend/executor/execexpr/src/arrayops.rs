@@ -13,6 +13,11 @@ use ::types_error::{
     ERRCODE_NULL_VALUE_NOT_ALLOWED, ERRCODE_PROGRAM_LIMIT_EXCEEDED,
 };
 
+use crate::steps::{
+    cell_write, cells_slice, cells_slice_mut, datum_image_bytes, datum_is_4b_u, leaked_bytes,
+    raw_bytes, raw_mut, state_mut, state_ref,
+};
+
 pub const MAXDIM: usize = 6;
 
 // Lifetime-erased armed result context (fcinfo.result_mcx precedent).
@@ -21,8 +26,8 @@ pub type ResMcx = Option<NonNull<MemoryContext>>;
 #[inline]
 pub(crate) fn res_mcx<'a>(slot: &ResMcx) -> Mcx<'a> {
     match slot {
-        // SAFETY: arm_result_mcx's contract — the context outlives evaluation.
-        Some(p) => unsafe { p.as_ref() }.mcx(),
+        // arm_result_mcx's contract — the context outlives evaluation.
+        Some(p) => state_ref(*p).mcx(),
         None => res_mcx_unarmed(),
     }
 }
@@ -37,18 +42,14 @@ fn res_mcx_unarmed() -> ! {
 // uncompressed 4-byte header, else detoast a copy into `slot`'s context.
 fn datum_array_image<'a>(d: Datum, slot: &ResMcx) -> PgResult<&'a [u8]> {
     let p = d.as_usize() as *const u8;
-    // SAFETY: non-null array datum addresses a live varlena.
-    unsafe {
-        if ::types_tuple::varatt::varatt_is_4b_u(p) {
-            let total = ::types_tuple::varatt::varsize_any(p);
-            Ok(core::slice::from_raw_parts(p, total))
-        } else {
-            let mcx = res_mcx(slot);
-            let total = ::types_tuple::varatt::varsize_any(p);
-            let raw = core::slice::from_raw_parts(p, total);
-            let img = ::detoast_seams::detoast_attr::call(mcx, raw)?;
-            Ok(&*(img.leak() as *const [u8]))
-        }
+    // A non-null array datum addresses a live varlena.
+    if datum_is_4b_u(p) {
+        Ok(datum_image_bytes(p))
+    } else {
+        let mcx = res_mcx(slot);
+        let raw = datum_image_bytes(p);
+        let img = ::detoast_seams::detoast_attr::call(mcx, raw)?;
+        Ok(leaked_bytes(img))
     }
 }
 
@@ -96,12 +97,12 @@ fn dims_mismatch_error() -> Box<PgError> {
 pub fn eval_array_expr(st: &mut ArrayExprState) -> PgResult<NullableDatum> {
     let mcx = res_mcx(&st.resmcx);
     let nelems = st.nelems as usize;
-    // SAFETY: compile allocated nelems slots in each array; single-threaded.
-    let elems = unsafe { core::slice::from_raw_parts(st.elemvalues.as_ptr(), nelems) };
+    // compile allocated nelems slots in each array; single-threaded.
+    let elems = cells_slice(st.elemvalues, nelems);
 
     if !st.multidims {
-        let values = unsafe { core::slice::from_raw_parts_mut(st.scratch_values.as_ptr(), nelems) };
-        let nulls = unsafe { core::slice::from_raw_parts_mut(st.scratch_nulls.as_ptr(), nelems) };
+        let values = cells_slice_mut(st.scratch_values, nelems);
+        let nulls = cells_slice_mut(st.scratch_nulls, nelems);
         for i in 0..nelems {
             values[i] = elems[i].value;
             nulls[i] = elems[i].isnull;
@@ -360,10 +361,11 @@ pub fn sbsref_fetch(st: &mut SbsRefState, cur: NullableDatum) -> PgResult<Nullab
     debug_assert!(!cur.isnull);
     if st.refattrlength == -1 {
         // SAFETY: a non-null varlena container datum.
+        // SAFETY: a non-null varlena container datum (expanded_array contract).
         if let Some(eah) = unsafe { arrayfuncs::expanded::expanded_array(cur.value) } {
-            // SAFETY: the object is live and not otherwise borrowed here.
+            // the object is live and not otherwise borrowed here.
             let (value, isnull) = arrayfuncs::array_get_element_expanded(
-                unsafe { &mut *eah },
+                raw_mut(eah),
                 &st.upperidx[..st.numupper as usize],
             )?;
             return Ok(NullableDatum { value, isnull });
@@ -372,8 +374,7 @@ pub fn sbsref_fetch(st: &mut SbsRefState, cur: NullableDatum) -> PgResult<Nullab
     let arr = if st.refattrlength > 0 {
         // Fixed-length container: raw bytes, no varlena header.
         let p = cur.value.as_usize() as *const u8;
-        // SAFETY: fixed-length by-ref datum addresses refattrlength bytes.
-        unsafe { core::slice::from_raw_parts(p, st.refattrlength as usize) }
+        raw_bytes(p, st.refattrlength as usize)
     } else {
         datum_array_image(cur.value, &st.resmcx)?
     };
@@ -393,8 +394,7 @@ pub fn sbsref_fetch_slice(st: &mut SbsRefState, cur: NullableDatum) -> PgResult<
     let mcx = res_mcx(&st.resmcx);
     let arr = if st.refattrlength > 0 {
         let p = cur.value.as_usize() as *const u8;
-        // SAFETY: fixed-length by-ref datum addresses refattrlength bytes.
-        unsafe { core::slice::from_raw_parts(p, st.refattrlength as usize) }
+        raw_bytes(p, st.refattrlength as usize)
     } else {
         datum_array_image(cur.value, &st.resmcx)?
     };
@@ -424,6 +424,7 @@ pub fn sbsref_assign(
     let mcx = res_mcx(&st.resmcx);
     if !cur.isnull && st.refattrlength == -1 {
         // SAFETY: a non-null varlena container datum.
+        // SAFETY: a non-null varlena container datum (rw_expanded_array contract).
         if let Some(eah) = unsafe { arrayfuncs::expanded::rw_expanded_array(cur.value) } {
             // C array_set_element detoasts a varlena replacement, then
             // array_set_element_expanded changes the object in place.
@@ -433,8 +434,8 @@ pub fn sbsref_assign(
                 replace.value = Datum::from_usize(img.as_ptr() as usize);
             }
             arrayfuncs::array_set_element_expanded(
-                // SAFETY: the object is live and not otherwise borrowed here.
-                unsafe { &mut *eah },
+                // the object is live and not otherwise borrowed here.
+                raw_mut(eah),
                 &st.upperidx[..st.numupper as usize],
                 replace.value,
                 replace.isnull,
@@ -459,8 +460,7 @@ pub fn sbsref_assign(
         &empty
     } else if st.refattrlength > 0 {
         let p = cur.value.as_usize() as *const u8;
-        // SAFETY: fixed-length by-ref datum addresses refattrlength bytes.
-        unsafe { core::slice::from_raw_parts(p, st.refattrlength as usize) }
+        raw_bytes(p, st.refattrlength as usize)
     } else {
         datum_array_image(cur.value, &st.resmcx)?
     };
@@ -502,8 +502,7 @@ pub fn sbsref_assign_slice(st: &mut SbsRefState, cur: NullableDatum) -> PgResult
         arrayfuncs::construct_empty_array(mcx, st.refelemtype)?.leak()
     } else if st.refattrlength > 0 {
         let p = cur.value.as_usize() as *const u8;
-        // SAFETY: fixed-length by-ref datum addresses refattrlength bytes.
-        unsafe { core::slice::from_raw_parts(p, st.refattrlength as usize) }
+        raw_bytes(p, st.refattrlength as usize)
     } else {
         datum_array_image(cur.value, &st.resmcx)?
     };
@@ -625,9 +624,9 @@ pub fn eval_array_coerce(st: &mut ArrayCoerceState, arrd: Datum) -> PgResult<Nul
         });
     }
 
-    // SAFETY: compile-allocated program + slot, sole live access (elemexpr
-    // cannot contain another reference to this step's state).
-    let sub = unsafe { &mut *elem.state.as_ptr() };
+    // compile-allocated program + slot, sole live access (elemexpr cannot
+    // contain another reference to this step's state).
+    let sub = state_mut(elem.state);
     sub.arm_result_mcx(mcx);
 
     let mut out_values: PgVec<'_, Datum> = vec_with_capacity_in(mcx, n)?;
@@ -635,13 +634,14 @@ pub fn eval_array_coerce(st: &mut ArrayCoerceState, arrd: Datum) -> PgResult<Nul
     let mut hasnulls = false;
     let mut nbytes = 0usize;
     for i in 0..n {
-        // SAFETY: slot is a live compile-mcx cell owned by this step.
-        unsafe {
-            elem.slot.write(NullableDatum {
+        // slot is a live compile-mcx cell owned by this step.
+        cell_write(
+            elem.slot,
+            NullableDatum {
                 value: values[i],
                 isnull: nulls[i],
-            });
-        }
+            },
+        );
         let mut slots = crate::interp::EvalSlots::default();
         let r = crate::interp::exec_eval_expr(sub, &mut slots)?;
         // By-ref results are copied out: builtin out/in scratch buffers
@@ -655,15 +655,12 @@ pub fn eval_array_coerce(st: &mut ArrayCoerceState, arrd: Datum) -> PgResult<Nul
         } else if st.ret_typlen == -1 {
             // PG_DETOAST_DATUM on the per-element result.
             let p = r.value.as_usize() as *const u8;
-            // SAFETY: non-null by-ref varlena result.
-            unsafe {
-                if ::types_tuple::varatt::varatt_is_4b_u(p) {
-                    ::adt_scalar::datum_copy(mcx, r.value, false, -1)?
-                } else {
-                    let raw = core::slice::from_raw_parts(p, ::types_tuple::varatt::varsize_any(p));
-                    let flat = ::detoast_seams::detoast_attr::call(mcx, raw)?;
-                    Datum::from_usize(flat.leak().as_ptr() as usize)
-                }
+            if datum_is_4b_u(p) {
+                ::adt_scalar::datum_copy(mcx, r.value, false, -1)?
+            } else {
+                let raw = datum_image_bytes(p);
+                let flat = ::detoast_seams::detoast_attr::call(mcx, raw)?;
+                Datum::from_usize(flat.leak().as_ptr() as usize)
             }
         } else {
             ::adt_scalar::datum_copy(mcx, r.value, false, st.ret_typlen)?
