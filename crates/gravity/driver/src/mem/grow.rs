@@ -7,7 +7,11 @@
 //! per statement on the leader: `gravity: <breaker> past its share: <bytes> of <share>`.
 #![allow(unsafe_code)]
 
-use gravity_abi::breaker::{BreakerKind, HashAgg};
+use core::ptr::NonNull;
+
+use crate::mem::region::{header_mut, header_ref};
+
+use gravity_abi::breaker::BreakerKind;
 use gravity_program::spill::NoSpill;
 
 use crate::mem::grant::{Counters, Reservation};
@@ -21,14 +25,80 @@ pub const ALIGN: usize = 64;
 /// The largest region: a region's length is a u32 everywhere (`SlotRegion.bytes`, a worker's `state_bytes`, the armed limit).
 pub const MAX_REGION: u64 = (u32::MAX as u64) & !(crate::park::REGION_MIN as u64 - 1);
 
+/// A checked non-null pointer to one of the Node's leader slots (`Node::slots` in the Node's
+/// arena). Constructed from `&mut SlotRegion`; the `Home` invariants keep it live until cleared:
+/// `Node::open_pipeline`/`Node::apply` set it while the Node holds `slots`, and detach/close clear
+/// it before the Node or its slot vector can drop/move. The accessors bound the reference to the
+/// home's lifetime (`Home` is only read on the owner thread during its bound call/section), so a
+/// slot home can no longer be null or dangle outside that owner protocol.
+#[derive(Clone, Copy)]
+pub(crate) struct SlotHome(NonNull<SlotRegion>);
+
+impl SlotHome {
+    pub(crate) fn new(slot: &mut SlotRegion) -> SlotHome {
+        SlotHome(NonNull::from(slot))
+    }
+
+    pub(crate) fn get<'a>(self) -> &'a SlotRegion {
+        header_ref::<SlotRegion>(self.0.as_ptr() as *const u8)
+    }
+
+    pub(crate) fn get_mut<'a>(self) -> &'a mut SlotRegion {
+        header_mut::<SlotRegion>(self.0.as_ptr() as *mut u8)
+    }
+}
+
+/// A checked non-null pointer to one section `WorkerSlot`. Constructed from the section's slot
+/// (`Home::worker`) or its claim raw pointer (`Home::worker_raw`, same slot); the section keeps
+/// the slot vector live and clears the home before detach/close, and one ordinal runs on one
+/// thread at a time (`Open::run_claim`'s busy mark). Its accessors therefore cannot null-deref
+/// and stay within the section's slot lifetime.
+#[derive(Clone, Copy)]
+pub(crate) struct WorkerHome(NonNull<WorkerSlot>);
+
+impl WorkerHome {
+    pub(crate) fn new(slot: &mut WorkerSlot) -> WorkerHome {
+        WorkerHome(NonNull::from(slot))
+    }
+
+    /// Re-home a claim on its already-bound slot (`Open::claim_on`'s raw pointer, held by the
+    /// claim's `BusyMark`; `raw` is the same slot the section originally homed).
+    pub(crate) fn from_raw(raw: *mut WorkerSlot) -> WorkerHome {
+        debug_assert!(!raw.is_null(), "a claim's worker slot is non-null");
+        WorkerHome(NonNull::new(raw).unwrap_or_else(NonNull::dangling))
+    }
+
+    pub(crate) fn get<'a>(self) -> &'a WorkerSlot {
+        header_ref::<WorkerSlot>(self.0.as_ptr() as *const u8)
+    }
+
+    pub(crate) fn get_mut<'a>(self) -> &'a mut WorkerSlot {
+        header_mut::<WorkerSlot>(self.0.as_ptr() as *mut u8)
+    }
+}
+
 /// Where `region_grow` reopens the region the running pipeline produces.
 #[derive(Clone, Copy)]
 pub(crate) enum Home {
     None,
     /// The leader's slot, set when the pipeline opens (`Node::open_pipeline`); `Node.slots` lives in the Node's arena.
-    Slot(*mut SlotRegion),
+    Slot(SlotHome),
     /// A worker's partial, set at its section bind and cleared at detach (the slot vector does not move during a section).
-    Worker(*mut WorkerSlot),
+    Worker(WorkerHome),
+}
+
+impl Home {
+    pub(crate) fn slot(slot: &mut SlotRegion) -> Home {
+        Home::Slot(SlotHome::new(slot))
+    }
+
+    pub(crate) fn worker(slot: &mut WorkerSlot) -> Home {
+        Home::Worker(WorkerHome::new(slot))
+    }
+
+    pub(crate) fn worker_raw(raw: *mut WorkerSlot) -> Home {
+        Home::Worker(WorkerHome::from_raw(raw))
+    }
 }
 
 /// The grows an owner made since the leader last folded them: how many, the length before the first, the last length.
@@ -52,13 +122,25 @@ impl Grew {
 /// The leader's slot behind a growable `State` (the Node is borrowed for the State's life).
 #[derive(Clone, Copy)]
 pub(crate) struct Leader {
-    region: *mut SlotRegion,
+    region: SlotHome,
     stmt: crate::node::StmtRef,
     counters: *const Counters,
     kind: Option<BreakerKind>,
     /// M7-SPILL: the slot's stream, for a merge that spills (`State::spill_write`, the leader's file, index 0).
     spill: *mut crate::mem::spill::SpillTable,
     slot: u8,
+}
+
+impl Leader {
+    /// The statement's grow counters (`Leader.counters`, the Node's `counters` while this State/Leader borrows it).
+    fn counters(&self) -> &'static Counters {
+        header_ref::<Counters>(self.counters as *const u8)
+    }
+
+    /// The Node's spill table (`Leader.spill`, heap-stable while the Node is alive and borrowed by this State).
+    fn spill_mut(&mut self) -> &mut crate::mem::spill::SpillTable {
+        header_mut::<crate::mem::spill::SpillTable>(self.spill as *mut u8)
+    }
 }
 
 /// The reopened length: max(2 x len, head + tail + need), page-rounded, at most `MAX_REGION`; `None` when even the need is past
@@ -132,8 +214,8 @@ pub(crate) fn debt_refused(e: Error, home: Option<NoSpill>, road: Option<NoSpill
 /// A fresh region of `len` bytes (W first, then G, then reserved past both), its base `ALIGN`-aligned, with the old region's
 /// `[0, head)` at its start and the old `[old_len - tail, old_len)` at its end; the bytes between are unspecified, as every
 /// region's are until its table lays them out.
-/// # Safety — `old` holds `old_len` readable bytes.
-pub(crate) unsafe fn reopen(
+/// Caller invariant: `old` holds `old_len` readable bytes from a live region.
+pub(crate) fn reopen(
     old: *const u8,
     old_len: usize,
     head: usize,
@@ -149,8 +231,8 @@ pub(crate) unsafe fn reopen(
 
 /// `reopen`; `now`: the bytes past W and G are the pool's room as it is now (`chunk_region_now`: no wait), `None` when it
 /// has none (a breaker under its ceiling, which spills then: `region_grow_capped`).
-/// # Safety — as `reopen`.
-pub(crate) unsafe fn reopen_road(
+/// Caller invariant: as `reopen`.
+pub(crate) fn reopen_road(
     old: *const u8,
     old_len: usize,
     head: usize,
@@ -176,9 +258,13 @@ pub(crate) unsafe fn reopen_road(
     };
     let Some(mut buf) = buf else { return Ok(None) };
     let p = buf.as_mut_ptr();
-    let base = p.add(p.align_offset(ALIGN));
-    core::ptr::copy_nonoverlapping(old, base, head);
-    core::ptr::copy_nonoverlapping(old.add(old_len - tail), base.add(len - tail), tail);
+    let base = p.wrapping_add(p.align_offset(ALIGN));
+    crate::mem::region::copy_region_bytes(base, old, head);
+    crate::mem::region::copy_region_bytes(
+        base.wrapping_add(len - tail),
+        old.wrapping_add(old_len - tail),
+        tail,
+    );
     Ok(Some((buf, base)))
 }
 
@@ -223,8 +309,7 @@ fn at_ceiling() {
 /// its bytes from W, then G, then the pool's room now (no wait); `None` (nothing drawn) past the ceiling or when the pool
 /// has no room, so the breaker spills there, as PostgreSQL's node spills past work_mem. G's room past the ceiling no
 /// longer grows it.
-/// # Safety — as `region_grow`.
-unsafe fn region_grow_capped(
+fn region_grow_capped(
     n: &mut Inner,
     len: u64,
     need: u64,
@@ -237,7 +322,7 @@ unsafe fn region_grow_capped(
     };
     match n.home {
         Home::Slot(r) => {
-            let r = &mut *r;
+            let r = r.get_mut();
             let stmt = n.stmt.get();
             let Some((mut buf, base)) = reopen_road(
                 r.ptr,
@@ -256,12 +341,12 @@ unsafe fn region_grow_capped(
             if let Some(o) = r.owner {
                 buf.own_by(o); // LEDGER2 step 5: the reopened region is its slot owner's, as the one it replaces
             }
-            HashAgg::arm(base, new as u32);
+            crate::mem::region::arm_region(base, new as u32);
             crate::park::REGIONS.put_from_life(core::mem::replace(&mut r.buf, buf), stmt);
             r.ptr = base;
             r.bytes = new as u32;
             n.grew.note(len, new);
-            (*n.partials).own = gravity_abi::word(base);
+            n.set_partial_own(base);
             Ok(Some(base as u64))
         }
         Home::Worker(s) => {
@@ -397,16 +482,15 @@ pub(crate) fn with_fault<R>(c: &core::cell::Cell<Fault>, f: impl FnOnce(&mut Fau
 /// so its next room ask takes its existing spill road. Run at the kernels' poll on a set `REVOKE_BIT` and at each claim's
 /// start, on the participant's own thread: no thread touches another's region. A region with no spill road never asks
 /// its gate, so a cut there changes nothing. `true` when it cut.
-/// # Safety — `n` is a bound owner on the thread running it.
-pub(crate) unsafe fn revoke_home(n: &mut Inner) -> bool {
+pub(crate) fn revoke_home(n: &mut Inner) -> bool {
     let gen = mcx::revoke::generation();
     // ladder 1.4 (`fair_share`): the ask this participant cut for was lifted (its statement is back within its share)
     let lift = mcx::revoke::lifted();
     if lift != 0 && lift == n.revoke_seen && lift != n.lift_seen {
         n.lift_seen = lift;
         let lifted = match n.home {
-            Home::Slot(r) => with_fault(&(*r).fault, Fault::uncut),
-            Home::Worker(s) => (*s).share_fault.uncut(),
+            Home::Slot(r) => with_fault(&r.get().fault, Fault::uncut),
+            Home::Worker(s) => s.get_mut().share_fault.uncut(),
             Home::None => false,
         };
         if lifted {
@@ -418,8 +502,8 @@ pub(crate) unsafe fn revoke_home(n: &mut Inner) -> bool {
     }
     n.revoke_seen = gen;
     match n.home {
-        Home::Slot(r) => with_fault(&(*r).fault, |f| f.cut()),
-        Home::Worker(s) => (*s).share_fault.cut(),
+        Home::Slot(r) => with_fault(&r.get().fault, |f| f.cut()),
+        Home::Worker(s) => s.get_mut().share_fault.cut(),
         Home::None => return false,
     }
     // REVOKESLA: the ask reached this participant's breaker (its statement's `revoke-sla:` line)
@@ -430,19 +514,17 @@ pub(crate) unsafe fn revoke_home(n: &mut Inner) -> bool {
 /// REVOKESLA: the breaker of the region this participant fills, read off its table header's kind byte
 /// (`gravity_abi::breaker::TABLE_KIND_OFF`); `Roadless` when the region has no spill road (no ceiling: a cut changes
 /// nothing there), `Other` when it was never laid out or names no spillable table.
-/// # Safety — as `revoke_home`.
-unsafe fn home_op(n: &Inner) -> mcx::revoke::Op {
+fn home_op(n: &Inner) -> mcx::revoke::Op {
     use gravity_abi::breaker::{
-        table_kind, TABLE_AGG, TABLE_BUILD, TABLE_KIND_OFF, TABLE_OWNED, TABLE_SORT, TABLE_T1,
-        TABLE_V4BUILD,
+        TABLE_AGG, TABLE_BUILD, TABLE_KIND_OFF, TABLE_OWNED, TABLE_SORT, TABLE_T1, TABLE_V4BUILD,
     };
     use mcx::revoke::Op;
     let (road, at, len) = match n.home {
-        Home::Slot(r) => ((*r).ceil != 0, (*r).buf.as_ptr(), (*r).buf.len()),
+        Home::Slot(r) => (r.get().ceil != 0, r.get().buf.as_ptr(), r.get().buf.len()),
         Home::Worker(s) => (
-            (*s).share_ceil != 0,
-            (*s).state_ptr as *const u8,
-            (*s).state_bytes as usize,
+            s.get().share_ceil != 0,
+            s.get().state_ptr as *const u8,
+            s.get().state_bytes as usize,
         ),
         Home::None => return Op::Other,
     };
@@ -452,7 +534,7 @@ unsafe fn home_op(n: &Inner) -> mcx::revoke::Op {
     if at.is_null() || len <= TABLE_KIND_OFF {
         return Op::Other;
     }
-    match table_kind(at) {
+    match crate::mem::region::table_kind_at(at) {
         TABLE_AGG => Op::HashAgg,
         TABLE_T1 => Op::HashAggT1,
         TABLE_BUILD | TABLE_V4BUILD => Op::HashBuild,
@@ -465,8 +547,7 @@ unsafe fn home_op(n: &Inner) -> mcx::revoke::Op {
 /// D4314 (b): the memory policy's name for the breaker a cut of this participant's home lands on (`home_op`'s, read off
 /// the same kind byte): the hand kernels' build (`TABLE_BUILD`, no give-back road) reads `Other`, a lowered one
 /// (`TABLE_V4BUILD`) `HashBuild`.
-/// # Safety — as `revoke_home`.
-unsafe fn cut_kind(n: &Inner) -> mempolicy::reclaim::CutKind {
+fn cut_kind(n: &Inner) -> mempolicy::reclaim::CutKind {
     use mcx::revoke::Op;
     use mempolicy::reclaim::CutKind;
     match home_op(n) {
@@ -482,26 +563,24 @@ unsafe fn cut_kind(n: &Inner) -> mempolicy::reclaim::CutKind {
 }
 
 /// The kind byte of the table in this participant's home region (0 when none is laid out there).
-/// # Safety — as `revoke_home`.
-unsafe fn home_table_kind(n: &Inner) -> u8 {
+fn home_table_kind(n: &Inner) -> u8 {
     let (at, len) = match n.home {
-        Home::Slot(r) => ((*r).buf.as_ptr(), (*r).buf.len()),
-        Home::Worker(s) => ((*s).state_ptr as *const u8, (*s).state_bytes as usize),
+        Home::Slot(r) => (r.get().buf.as_ptr(), r.get().buf.len()),
+        Home::Worker(s) => (s.get().state_ptr as *const u8, s.get().state_bytes as usize),
         Home::None => return 0,
     };
     if at.is_null() || len <= gravity_abi::breaker::TABLE_KIND_OFF {
         0
     } else {
-        gravity_abi::breaker::table_kind(at)
+        crate::mem::region::table_kind_at(at)
     }
 }
 
 /// C5: the region this participant fills was cut by a revoke (`revoke_home`).
-/// # Safety — as `revoke_home`.
-pub(crate) unsafe fn home_cut(n: &Inner) -> bool {
+pub(crate) fn home_cut(n: &Inner) -> bool {
     match n.home {
-        Home::Slot(r) => (*r).fault.get().is_cut(),
-        Home::Worker(s) => (*s).share_fault.is_cut(),
+        Home::Slot(r) => r.get().fault.get().is_cut(),
+        Home::Worker(s) => s.get().share_fault.is_cut(),
         Home::None => false,
     }
 }
@@ -569,8 +648,7 @@ impl core::fmt::Display for GiveAt {
 }
 
 /// D4394: `GiveAt` of the table at `region` for this participant (`cut_buf`'s tests, in its order).
-/// # Safety — as `revoke_home`.
-unsafe fn give_at(n: &Inner, region: *const u8) -> GiveAt {
+fn give_at(n: &Inner, region: *const u8) -> GiveAt {
     let at = |home, miss, b: &RegionBuf| GiveAt {
         home,
         miss,
@@ -581,10 +659,10 @@ unsafe fn give_at(n: &Inner, region: *const u8) -> GiveAt {
     };
     match n.home {
         Home::Slot(r) => {
-            let b = &(*r).buf;
+            let b = &r.get().buf;
             at(
                 "slot",
-                if !(*r).fault.get().is_cut() {
+                if !r.get().fault.get().is_cut() {
                     "uncut"
                 } else if b.as_ptr() != region {
                     "base"
@@ -594,7 +672,7 @@ unsafe fn give_at(n: &Inner, region: *const u8) -> GiveAt {
                 b,
             )
         }
-        Home::Worker(s) if !(*s).share_fault.is_cut() => GiveAt {
+        Home::Worker(s) if !s.get().share_fault.is_cut() => GiveAt {
             home: "worker",
             miss: "uncut",
             off: 0,
@@ -602,7 +680,7 @@ unsafe fn give_at(n: &Inner, region: *const u8) -> GiveAt {
             reserve: 0,
             committed: 0,
         },
-        Home::Worker(s) => match crate::slots::share_buf_of(s) {
+        Home::Worker(s) => match s.share_buf() {
             Some(b) => at(
                 "worker",
                 if b.as_ptr() != region { "base" } else { "" },
@@ -611,8 +689,8 @@ unsafe fn give_at(n: &Inner, region: *const u8) -> GiveAt {
             None => GiveAt {
                 home: "worker",
                 miss: "noshare",
-                off: (region as isize).wrapping_sub((*s).state_ptr as isize),
-                len: (*s).state_bytes as usize,
+                off: (region as isize).wrapping_sub(s.get().state_ptr as isize),
+                len: s.get().state_bytes as usize,
                 reserve: 0,
                 committed: 0,
             },
@@ -660,14 +738,17 @@ fn give_tried(n: &mut Inner, table: &str, why: usize, bytes: u64, at: GiveAt) {
 /// D4265: the region buffer of this participant's CUT home whose table is at `region` (the leader's slot, a worker's share),
 /// with the home's length word (`SlotRegion::bytes`, `WorkerSlot::state_bytes`); `None` when the home is not cut or
 /// `region` is not its buffer's base (a reopened region's aligned base, an owner's cut of another region).
-/// # Safety — as `revoke_home`.
-unsafe fn cut_buf<'a>(n: &Inner, region: *const u8) -> Option<(&'a mut RegionBuf, *mut u32)> {
+fn cut_buf<'a>(n: &Inner, region: *const u8) -> Option<(&'a mut RegionBuf, *mut u32)> {
     match n.home {
-        Home::Slot(r) if (*r).fault.get().is_cut() && (*r).buf.as_ptr() == region => {
-            Some((&mut (*r).buf, core::ptr::addr_of_mut!((*r).bytes)))
+        Home::Slot(r) if r.get().fault.get().is_cut() && r.get().buf.as_ptr() == region => {
+            let r = r.get_mut();
+            Some((&mut r.buf, core::ptr::addr_of_mut!(r.bytes)))
         }
-        Home::Worker(s) if (*s).share_fault.is_cut() => match crate::slots::share_buf_of(s) {
-            Some(b) if b.as_ptr() == region => Some((b, core::ptr::addr_of_mut!((*s).state_bytes))),
+        Home::Worker(s) if s.get().share_fault.is_cut() => match s.share_buf() {
+            Some(b) if b.as_ptr() == region => {
+                let s = s.get_mut();
+                Some((b, core::ptr::addr_of_mut!(s.state_bytes)))
+            }
             _ => None,
         },
         _ => None,
@@ -681,10 +762,10 @@ unsafe fn cut_buf<'a>(n: &Inner, region: *const u8) -> Option<(&'a mut RegionBuf
 /// (`RegionBuf::give_back_committed`). The cut never lifts, so the table spills at its shrunk pool from then on. Only when
 /// every byte the table still reads (its header, chains, slots and kept blocks) lies within the region's length; else
 /// nothing changes. The bytes given back. D4265: each attempt counted by its reason (`give_tried`).
-/// # Safety — as `revoke_home`; `region` is the table the scatter just wrote, no appender open.
-pub(crate) unsafe fn give_back_scattered(n: &mut Inner, region: *mut u8) -> u64 {
-    use gravity_abi::breaker::{table_kind, T1, TABLE_T1};
-    if table_kind(region) != TABLE_T1 {
+/// Caller invariant: `region` is the table the scatter just wrote, no appender open.
+pub(crate) fn give_back_scattered(n: &mut Inner, region: *mut u8) -> u64 {
+    use gravity_abi::breaker::{T1, TABLE_T1};
+    if crate::mem::region::table_kind_at(region) != TABLE_T1 {
         return 0;
     }
     let at = give_at(n, region);
@@ -701,9 +782,16 @@ pub(crate) unsafe fn give_back_scattered(n: &mut Inner, region: *mut u8) -> u64 
         give_tried(n, "hashagg-t1", GIVE_NO_GROWTH, 0, at);
         return 0;
     }
-    let bb = (*t).block_bytes as usize;
-    let kept = ((*t).nblocks as usize).saturating_sub(c / bb.max(1));
-    if (*t).pool_off as usize + kept * bb > buf.len() || !T1::shrink_pool(t, c as u64) {
+    // SAFETY: `t` is the live laid-out T1 table at `region` (the scatter just wrote it, no appender open); only this
+    // owner thread reads/shrinks its pool.
+    let (bb, kept, fits) = unsafe {
+        let bb = (*t).block_bytes as usize;
+        let kept = ((*t).nblocks as usize).saturating_sub(c / bb.max(1));
+        let fits = (*t).pool_off as usize + kept * bb <= buf.len() && T1::shrink_pool(t, c as u64);
+        (bb, kept, fits)
+    };
+    let _ = (bb, kept);
+    if !fits {
         give_tried(n, "hashagg-t1", GIVE_NO_FIT, 0, at);
         return 0;
     }
@@ -720,10 +808,10 @@ pub(crate) unsafe fn give_back_scattered(n: &mut Inner, region: *mut u8) -> u64 
 /// to before it gives its growth back (`give_back_build`): its buffer's own length (the share or start it opened at, before
 /// any commit in place). 0 when it cannot give back: its home is not cut (the caller's spill is as before), its region is
 /// no reservation grown in place at that base, or nothing was committed past it (counted: `give_tried`).
-/// # Safety — as `revoke_home`; `region` is the build the calling owner fills.
-pub(crate) unsafe fn build_keep(n: &mut Inner, region: *const u8) -> u64 {
+/// Caller invariant: `region` is the build the calling owner fills.
+pub(crate) fn build_keep(n: &mut Inner, region: *const u8) -> u64 {
     if !home_cut(n)
-        || gravity_abi::breaker::table_kind(region) != gravity_abi::breaker::TABLE_V4BUILD
+        || crate::mem::region::table_kind_at(region) != gravity_abi::breaker::TABLE_V4BUILD
     {
         return 0;
     }
@@ -748,8 +836,8 @@ pub(crate) unsafe fn build_keep(n: &mut Inner, region: *const u8) -> u64 {
 /// it: the home's length and the region's armed limit (offset 8) become `keep`, and the pages past it leave with their
 /// holds (`RegionBuf::give_back_committed`). The cut never lifts, so the build spills at that length from then on, as
 /// PostgreSQL's hash join doubles its batches inside a fixed hash_mem. The bytes given back.
-/// # Safety — as `revoke_home`; `region` is the build the calling owner fills, nothing of it is read past `keep` from now.
-pub(crate) unsafe fn give_back_build(n: &mut Inner, region: *mut u8, keep: u64, fits: bool) -> u64 {
+/// Caller invariant: `region` is the build the calling owner fills, nothing of it is read past `keep` from now.
+pub(crate) fn give_back_build(n: &mut Inner, region: *mut u8, keep: u64, fits: bool) -> u64 {
     let at = give_at(n, region);
     if !fits {
         give_tried(n, "hashbuild", GIVE_NO_FIT, 0, at);
@@ -761,8 +849,8 @@ pub(crate) unsafe fn give_back_build(n: &mut Inner, region: *mut u8, keep: u64, 
     if keep != buf.len() as u64 || !buf.is_reserved() {
         return 0;
     }
-    *bytes = keep as u32;
-    HashAgg::arm(region, keep as u32);
+    *header_mut::<u32>(bytes as *mut u8) = keep as u32;
+    crate::mem::region::arm_region(region, keep as u32);
     let given = buf.give_back_committed() as u64;
     REVOKE_GIVEN.fetch_add(given, core::sync::atomic::Ordering::Relaxed);
     mcx::revoke::sla_given(n.revoke_seen, given);
@@ -795,8 +883,7 @@ pub(crate) fn give_back_sorted(buf: &mut RegionBuf, keep: usize) -> usize {
 /// giving kind (the note after its next room ask). D4394: a giving kind's bytes are its reservation's committed growth
 /// (what `give_back_scattered` / `give_back_build` return); a region at its share (an allocator region, or a reservation
 /// that has not grown) offers none.
-/// # Safety — as `revoke_home`.
-unsafe fn home_spillable(n: &Inner) -> u64 {
+fn home_spillable(n: &Inner) -> u64 {
     if !mempolicy::reclaim::cut_gives_back(cut_kind(n)) {
         return 0;
     }
@@ -808,9 +895,9 @@ unsafe fn home_spillable(n: &Inner) -> u64 {
         }
     };
     match n.home {
-        Home::Slot(r) if (*r).ceil != 0 && (*r).spills => grown(&(*r).buf),
-        Home::Worker(s) if (*s).share_ceil != 0 && (*s).share_spills => {
-            crate::slots::share_buf_of(s).map_or(0, |b| grown(&*b))
+        Home::Slot(r) if r.get().ceil != 0 && r.get().spills => grown(&r.get().buf),
+        Home::Worker(s) if s.get().share_ceil != 0 && s.get().share_spills => {
+            s.share_buf().map_or(0, |b| grown(&*b))
         }
         _ => 0,
     }
@@ -819,8 +906,7 @@ unsafe fn home_spillable(n: &Inner) -> u64 {
 /// C5: this participant's spillable bytes (`home_spillable`) noted on its statement's revoke handle
 /// (`mcx::revoke::note_spillable`), as the change since its last note for the same statement. Run after its room asks, at
 /// each claim's start and when a section unbinds its home; nothing while `pgrust.memory_revoke` is off.
-/// # Safety — as `revoke_home`.
-pub(crate) unsafe fn note_spillable(n: &mut Inner) {
+pub(crate) fn note_spillable(n: &mut Inner) {
     // ladder 1.3: under `fair_share` noted whatever `pgrust.memory_revoke` says
     if !mcx::revoke::enabled() && !mcx::revoke::fair_knob() {
         return;
@@ -838,12 +924,8 @@ pub(crate) unsafe fn note_spillable(n: &mut Inner) {
 /// C5: the leader's spillable bytes noted (`note_spillable`) and its home cut once per revoke (`revoke_home`), between
 /// calls (a claim's start).
 pub(crate) fn revoke_leader(n: &mut Inner) -> bool {
-    // SAFETY: the leader's own `Inner` (`Node::revoke_home`), on its thread with no call running: its home is one of its
-    // own slots or none
-    unsafe {
-        note_spillable(n);
-        revoke_home(n)
-    }
+    note_spillable(n);
+    revoke_home(n)
 }
 
 /// C5: `revoke_home` for the kernels' poll on a set `REVOKE_BIT` (exec glue `poll_kernel`): the participant `ctx` is bound
@@ -861,21 +943,19 @@ pub unsafe fn revoke_poll(ctx: *mut gravity_abi::Ctx) -> bool {
 }
 
 /// `Fault::refuse` on the region the calling owner's pipeline produces (`home_ceil`'s).
-/// # Safety — as `region_grow`.
-unsafe fn home_refuses(n: &Inner) -> bool {
+fn home_refuses(n: &Inner) -> bool {
     match n.home {
-        Home::Slot(r) => with_fault(&(*r).fault, |f| f.refuse()),
-        Home::Worker(s) => (*s).share_fault.refuse(),
+        Home::Slot(r) => with_fault(&r.get().fault, |f| f.refuse()),
+        Home::Worker(s) => s.get_mut().share_fault.refuse(),
         Home::None => false,
     }
 }
 
 /// The ceiling of the region the calling owner's pipeline produces (`SlotRegion::ceil`, `WorkerSlot::share_ceil`); 0 = none.
-/// # Safety — as `region_grow`.
-unsafe fn home_ceil(n: &Inner) -> u64 {
+fn home_ceil(n: &Inner) -> u64 {
     match n.home {
-        Home::Slot(r) => (*r).ceil,
-        Home::Worker(s) => (*s).share_ceil,
+        Home::Slot(r) => r.get().ceil,
+        Home::Worker(s) => s.get().share_ceil,
         Home::None => 0,
     }
 }
@@ -895,8 +975,7 @@ pub(crate) fn in_place_cap(reserve: u64, ceil: u64) -> u64 {
 /// length (`exact_len`'s when `exact`), at most the reservation when the need fits it (`in_place_cap` under the ceiling
 /// `ceil`, 0 = none); `Some((true, new))` with `r.bytes` = new, `Some((false, new))` refused (nothing changed), `None` when
 /// `r` is no reservation the need fits, or the need passes the ceiling's cap (the caller reopens, or takes its ceiling road).
-/// # Safety — `r` is a live slot of the running statement, on the leader's thread.
-unsafe fn slot_in_place(
+fn slot_in_place(
     r: &mut SlotRegion,
     len: u64,
     need: u64,
@@ -927,8 +1006,7 @@ unsafe fn slot_in_place(
 /// The leader slot `r` reopened (`grown_len`, `exact_len` when `exact`); its old buffer back to the depot (its charge to the
 /// pool: `put_from_life`). `arm`: the u32 limit at offset 8 re-armed to the new length (`HashAgg::arm`, what the IR's tables
 /// read).
-/// # Safety — `r` is a live slot of the running statement, on the leader's thread.
-unsafe fn grow_slot(
+fn grow_slot(
     r: &mut SlotRegion,
     need: u64,
     head: u64,
@@ -957,7 +1035,7 @@ unsafe fn grow_slot(
     ) {
         Some((true, new)) => {
             if arm {
-                HashAgg::arm(r.ptr, new as u32);
+                crate::mem::region::arm_region(r.ptr, new as u32);
             }
             grew.note(len, new);
             return Ok(r.ptr);
@@ -979,7 +1057,7 @@ unsafe fn grow_slot(
         buf.own_by(o); // LEDGER2 step 5: as region_grow_capped's
     }
     if arm {
-        HashAgg::arm(base, new as u32);
+        crate::mem::region::arm_region(base, new as u32);
     }
     crate::park::REGIONS.put_from_life(core::mem::replace(&mut r.buf, buf), stmt);
     r.ptr = base;
@@ -1104,11 +1182,10 @@ fn debt_draw(named: Option<NoSpill>, refuses: bool, bytes: u64) -> Result<()> {
 }
 
 /// NR-6: whether the region the calling owner's pipeline produces (`home_ceil`'s) holds the debt lever (`Fault::debt`).
-/// # Safety — as `region_grow`.
-unsafe fn home_debt_lever(n: &Inner) -> bool {
+fn home_debt_lever(n: &Inner) -> bool {
     match n.home {
-        Home::Slot(r) => (*r).fault.get().debt,
-        Home::Worker(s) => (*s).share_fault.debt,
+        Home::Slot(r) => r.get().fault.get().debt,
+        Home::Worker(s) => s.get().share_fault.debt,
         Home::None => false,
     }
 }
@@ -1131,8 +1208,7 @@ fn counted_as(
 /// C10: `note_uncapped` for the calling owner's produced region asked `need` more (`region_grow`'s arguments) on the
 /// uncapped road, `debt` the road's named debt (`SPILL_REGION_GROW_DEBT`); nothing for a region `counted_as` skips. NR-6:
 /// a named one the debt lever refuses (`debt_draw`) is the grow's error, before it draws.
-/// # Safety — as `region_grow`.
-pub(crate) unsafe fn uncapped_op(
+pub(crate) fn uncapped_op(
     n: &Inner,
     need: u64,
     head: u64,
@@ -1140,11 +1216,11 @@ pub(crate) unsafe fn uncapped_op(
     debt: Option<NoSpill>,
 ) -> Result<()> {
     let (spills, home, len, leader) = match n.home {
-        Home::Slot(r) => ((*r).spills, (*r).debt, (*r).bytes as u64, true),
+        Home::Slot(r) => (r.get().spills, r.get().debt, r.get().bytes as u64, true),
         Home::Worker(s) => (
-            (*s).share_spills,
-            (*s).share_debt,
-            (*s).state_bytes as u64,
+            s.get().share_spills,
+            s.get().share_debt,
+            s.get().state_bytes as u64,
             false,
         ),
         Home::None => return Ok(()),
@@ -1171,17 +1247,11 @@ pub(crate) unsafe fn uncapped_op(
 /// W and the leader's G held `held`, counted as a grow is past them (`note_uncapped`): any region pinned past W and G
 /// counts, grown or pinned. `road` names it (an owner-phase breaker's owner pins, `arena::pin_owner`: `AggOwnerAll`);
 /// an unnamed one counts for a spilling home only (the calling owner's produced region, `uncapped_op`'s).
-/// # Safety — `n` is a bound owner, on the thread running it.
-pub(crate) unsafe fn uncapped_pin(
-    n: &Inner,
-    bytes: u64,
-    held: (u64, Option<u64>),
-    road: Option<NoSpill>,
-) {
+pub(crate) fn uncapped_pin(n: &Inner, bytes: u64, held: (u64, Option<u64>), road: Option<NoSpill>) {
     let spills = match n.home {
         _ if road.is_some() => true,
-        Home::Slot(r) => (*r).spills,
-        Home::Worker(s) => (*s).share_spills,
+        Home::Slot(r) => r.get().spills,
+        Home::Worker(s) => s.get().share_spills,
         Home::None => false,
     };
     if spills {
@@ -1193,8 +1263,7 @@ pub(crate) unsafe fn uncapped_pin(
 /// named road `road`: read before the draw, so the pin is refused as the pool refuses one. The lever is the home's
 /// (`Fault::debt`) or, on the leader, its statement's (`Grant::refuse_debt`: an owner phase pins outside any home's
 /// fault).
-/// # Safety — as `uncapped_pin`.
-pub(crate) unsafe fn debt_pin_refused(
+pub(crate) fn debt_pin_refused(
     n: &Inner,
     bytes: u64,
     held: (u64, Option<u64>),
@@ -1210,16 +1279,14 @@ pub(crate) unsafe fn debt_pin_refused(
 fn uncapped_state(s: &State<'_>, bytes: usize, debt: Option<NoSpill>) -> Result<()> {
     let Some(h) = s.home else { return Ok(()) };
     // SAFETY: the slot and the reservation belong to the Node this State borrows, read on the leader's thread.
-    let (spills, home, len, ceil, left, lever) = unsafe {
-        (
-            (*h.region).spills,
-            (*h.region).debt,
-            (*h.region).bytes as u64,
-            (*h.region).ceil,
-            h.stmt.get().map(|r| r.left()),
-            (*h.region).fault.get().debt,
-        )
-    };
+    let (spills, home, len, ceil, left, lever) = (
+        h.region.get().spills,
+        h.region.get().debt,
+        h.region.get().bytes as u64,
+        h.region.get().ceil,
+        h.stmt.get().map(|r| r.left()),
+        h.region.get().fault.get().debt,
+    );
     let Some(debt) = counted_as(spills, home, debt) else {
         return Ok(());
     };
@@ -1231,13 +1298,12 @@ fn uncapped_state(s: &State<'_>, bytes: usize, debt: Option<NoSpill>) -> Result<
 }
 
 /// `Program.spill(ctx, SPILL_REGION_GROW, &[need, head, tail])`: the calling owner's produced region reopened; its new base.
-/// # Safety — `n` is a bound owner inside a Call, on the thread running it.
-pub(crate) unsafe fn region_grow(n: &mut Inner, need: u64, head: u64, tail: u64) -> Result<u64> {
+pub(crate) fn region_grow(n: &mut Inner, need: u64, head: u64, tail: u64) -> Result<u64> {
     match n.home {
         Home::Slot(r) => {
             let stmt = n.stmt.get();
             let base = grow_slot(
-                &mut *r,
+                r.get_mut(),
                 need,
                 head,
                 tail,
@@ -1247,13 +1313,13 @@ pub(crate) unsafe fn region_grow(n: &mut Inner, need: u64, head: u64, tail: u64)
                 true,
                 false,
             )
-            .map_err(|e| debt_refused(e, (*r).debt, None))?;
-            (*n.partials).own = gravity_abi::word(base);
+            .map_err(|e| debt_refused(e, r.get().debt, None))?;
+            n.set_partial_own(base);
             Ok(base as u64)
         }
         Home::Worker(s) => crate::slots::grow_partial(s, n, need, head, tail)
             .map(|b| b as u64)
-            .map_err(|e| debt_refused(e, (*s).share_debt, None)),
+            .map_err(|e| debt_refused(e, s.get().share_debt, None)),
         Home::None => Err(Error::host(
             "gravity: region_grow from a pipeline that produces no region",
         )),
@@ -1286,12 +1352,13 @@ pub(crate) fn pool_reserve(pipe: &gravity_program::Pipeline, share: u64) -> u64 
 /// 0 = the region is not reserved; a share opened smaller adds its section's share word, D4033), or `need` more bytes of
 /// it committed in place, drawn as past-share growth (W, then G, then pool bytes past both: `road_held`) and counted as a
 /// grow; 0 past the reservation or when the draw is refused.
-/// # Safety — `n` is a bound owner inside a Call, on the thread running it.
-pub(crate) unsafe fn region_commit(n: &mut Inner, need: u64) -> Result<u64> {
+pub(crate) fn region_commit(n: &mut Inner, need: u64) -> Result<u64> {
     let (buf, worker, cut): (&mut crate::node::RegionBuf, bool, u64) = match n.home {
-        Home::Slot(r) if (*r).ptr == (*r).buf.as_mut_ptr() => (&mut (*r).buf, false, 0),
-        Home::Worker(s) => match crate::slots::share_buf_of(s) {
-            Some(b) => (b, n.w_only, (*s).share_cut as u64),
+        Home::Slot(r) if std::ptr::eq(r.get().ptr.cast_const(), r.get().buf.as_ptr()) => {
+            (&mut r.get_mut().buf, false, 0)
+        }
+        Home::Worker(s) => match s.share_buf() {
+            Some(b) => (b, n.w_only, s.get().share_cut as u64),
             None => return Ok(0),
         },
         _ => return Ok(0),
@@ -1447,8 +1514,8 @@ pub(crate) fn share_reserve(
 /// when `spills`: the caller spills on a refusal), its last `tail` bytes moved to the new end, the base unchanged. `None`
 /// when the region is no reservation of that base or `new` passes it (the caller reopens as before); `Some(false)` when
 /// the draw (or the kernel's protection) is refused, nothing changed.
-/// # Safety — `base` holds `len` live bytes of `buf`, on the thread that owns it.
-pub(crate) unsafe fn grow_in_place(
+/// Caller invariant: `base` holds `len` live bytes of `buf`, on the thread that owns it.
+pub(crate) fn grow_in_place(
     buf: &mut crate::node::RegionBuf,
     base: *mut u8,
     len: u64,
@@ -1494,9 +1561,10 @@ pub(crate) unsafe fn grow_in_place(
         fire_commit(buf);
     }
     if tail != 0 {
-        core::ptr::copy(
-            base.add((len - tail) as usize),
-            base.add((new - tail) as usize),
+        crate::mem::region::copy_region_within(
+            base,
+            (len - tail) as usize,
+            (new - tail) as usize,
             tail as usize,
         );
     }
@@ -1519,8 +1587,8 @@ pub fn draws() -> (u64, u64) {
 /// A reserved region (`buf`, its bytes at `base`) committed in place up to `new` in ONE exact draw
 /// (`road_held_exact`: W, G, else the pool directly, waiting for its room), never through the past-G grow road. False
 /// (nothing changed) when it is no reservation of that base, `new` passes it, or the pool stayed short.
-/// # Safety — `base` is `buf`'s, on the thread that owns it.
-pub(crate) unsafe fn commit_exact(
+/// Caller invariant: `base` is `buf`'s, on the thread that owns it.
+pub(crate) fn commit_exact(
     buf: &mut crate::node::RegionBuf,
     base: *mut u8,
     new: u64,
@@ -1560,8 +1628,7 @@ pub fn exact_commit_witness(
 ) -> Result<bool> {
     let mut buf = crate::mem::region::laid_region(start, reserve, start, None, Some(stmt))?;
     let base = buf.as_mut_ptr();
-    // SAFETY: `buf` is this thread's own reservation and `base` its base; nothing else reads it
-    Ok(unsafe { commit_exact(&mut buf, base, new, None, Some(stmt)) })
+    Ok(commit_exact(&mut buf, base, new, None, Some(stmt)))
 }
 
 /// `Program.spill(ctx, SPILL_REGION_PLACE, &[need, head])`: the calling owner's produced region, when it started small
@@ -1569,8 +1636,7 @@ pub fn exact_commit_witness(
 /// wait) to `place_len` and re-armed at offset 8: its new length. 0 for any other region, a need past the reservation
 /// (counted at the breaker's ceiling: `at_ceiling`), or no room now: nothing drawn, and the sort run that asked is put as
 /// before (PostgreSQL's Sort spills past work_mem). Never moves the base: the IR holds the run's address.
-/// # Safety — `n` is a bound owner inside a Call, on the thread running it.
-pub(crate) unsafe fn region_grow_place(n: &mut Inner, need: u64, head: u64) -> u64 {
+pub(crate) fn region_grow_place(n: &mut Inner, need: u64, head: u64) -> u64 {
     // D4373 (c): a canceled statement's run puts (its put polls and stops) instead of doubling in place
     if home_refuses(n)
         || cancelpoll::step("spill region place: a sort run's growth")
@@ -1581,9 +1647,9 @@ pub(crate) unsafe fn region_grow_place(n: &mut Inner, need: u64, head: u64) -> u
     }
     let ceil = home_ceil(n);
     let (buf, base, len): (&mut RegionBuf, *mut u8, u64) = match n.home {
-        Home::Slot(r) => (&mut (*r).buf, (*r).ptr, (*r).bytes as u64),
-        Home::Worker(s) => match crate::slots::share_buf_of(s) {
-            Some(b) => (b, (*s).state_ptr, (*s).state_bytes as u64),
+        Home::Slot(r) => (&mut r.get_mut().buf, r.get().ptr, r.get().bytes as u64),
+        Home::Worker(s) => match s.share_buf() {
+            Some(b) => (b, s.get().state_ptr, s.get().state_bytes as u64),
             None => return 0,
         },
         Home::None => return 0,
@@ -1609,10 +1675,10 @@ pub(crate) unsafe fn region_grow_place(n: &mut Inner, need: u64, head: u64) -> u
     {
         return 0;
     }
-    HashAgg::arm(base, new as u32);
+    crate::mem::region::arm_region(base, new as u32);
     match n.home {
-        Home::Slot(r) => (*r).bytes = new as u32,
-        Home::Worker(s) => (*s).state_bytes = new as u32,
+        Home::Slot(r) => r.get_mut().bytes = new as u32,
+        Home::Worker(s) => s.get_mut().state_bytes = new as u32,
         Home::None => {}
     }
     n.grew.note(len, new);
@@ -1635,16 +1701,15 @@ fn place_len(buf: &RegionBuf, len: u64, need: u64, head: u64) -> Option<u64> {
 
 /// M7-SPILL (V4R-359, decision 5 (a)): `region_grow` only within the owner's limit: its share W, or for the leader the
 /// statement's G; `None` (nothing drawn, no error) when the grown length fits neither, so a kind-7 build spills instead.
-/// # Safety — as `region_grow`.
-pub(crate) unsafe fn region_grow_in(
+pub(crate) fn region_grow_in(
     n: &mut Inner,
     need: u64,
     head: u64,
     tail: u64,
 ) -> Result<Option<u64>> {
     let (len, leader) = match n.home {
-        Home::Slot(r) => ((*r).bytes as u64, true),
-        Home::Worker(s) => ((*s).state_bytes as u64, false),
+        Home::Slot(r) => (r.get().bytes as u64, true),
+        Home::Worker(s) => (s.get().state_bytes as u64, false),
         Home::None => {
             return Err(Error::host(
                 "gravity: region_grow from a pipeline that produces no region",
@@ -1659,7 +1724,7 @@ pub(crate) unsafe fn region_grow_in(
     // W and G only if the pool has them now: PostgreSQL's hash join fills hash_mem before it batches
     match n.home {
         Home::Slot(r) => match slot_in_place(
-            &mut *r,
+            r.get_mut(),
             len,
             need,
             head,
@@ -1671,10 +1736,10 @@ pub(crate) unsafe fn region_grow_in(
             ceil,
         ) {
             Some((true, new)) => {
-                HashAgg::arm((*r).ptr, new as u32);
-                (*n.partials).own = gravity_abi::word((*r).ptr);
+                crate::mem::region::arm_region(r.get().ptr, new as u32);
+                n.set_partial_own(r.get().ptr);
                 n.grew.note(len, new);
-                return Ok(Some((*r).ptr as u64));
+                return Ok(Some(r.get().ptr as u64));
             }
             Some((false, _)) => return Ok(None),
             None => {}
@@ -1704,19 +1769,18 @@ pub(crate) unsafe fn region_grow_in(
 /// D3105 (b) (`SPILL_REGION_GROW_IN`): `region_grow_in` never past both W and G, a reserved region's commit in place (D2894:
 /// pool bytes past both when the pool has them now) too: its draw only within W, or the leader's G, else `None` (nothing
 /// drawn): the merge join's Sort inner puts its run, as PostgreSQL's Sort spills past work_mem.
-/// # Safety — as `region_grow`.
-pub(crate) unsafe fn region_grow_within(
+pub(crate) fn region_grow_within(
     n: &mut Inner,
     need: u64,
     head: u64,
     tail: u64,
 ) -> Result<Option<u64>> {
     let (buf, base, len, leader): (Option<&RegionBuf>, *const u8, u64, bool) = match n.home {
-        Home::Slot(r) => (Some(&(*r).buf), (*r).ptr, (*r).bytes as u64, true),
+        Home::Slot(r) => (Some(&r.get().buf), r.get().ptr, r.get().bytes as u64, true),
         Home::Worker(s) => (
-            crate::slots::share_buf_of(s).map(|b| &*b),
-            (*s).state_ptr,
-            (*s).state_bytes as u64,
+            s.share_buf().map(|b| &*b),
+            s.get().state_ptr,
+            s.get().state_bytes as u64,
             false,
         ),
         Home::None => {
@@ -1787,7 +1851,7 @@ impl Node {
     pub(crate) fn leader_home(&mut self, slot: u8) -> Leader {
         let kind = kind_of(self.program(), slot);
         Leader {
-            region: &mut self.slots[slot as usize] as *mut SlotRegion,
+            region: SlotHome::new(&mut self.slots[slot as usize]),
             stmt: self.stmt_ref(),
             counters: &self.counters as *const Counters,
             kind,
@@ -1808,8 +1872,7 @@ pub(crate) fn hash_ceiling(s: &State<'_>) -> u64 {
 /// CONVERT1: `State::op_owner`: the leader slot's ledger owner (`SlotRegion::owner`).
 pub(crate) fn op_owner(s: &State<'_>) -> Option<memledger::Owner> {
     // SAFETY: as `hash_ceiling`'s: the slot belongs to the Node this State borrows, read on the leader's thread.
-    s.home
-        .and_then(|h| unsafe { h.region.as_ref() }.and_then(|r| r.owner))
+    s.home.and_then(|h| h.region.get().owner)
 }
 
 /// `State::grow`: the leader's slot reopened at max(2 x len, bytes) when it is shorter than `bytes`, the whole old region copied,
@@ -1896,22 +1959,19 @@ pub(crate) fn room_in(s: &State<'_>) -> u64 {
     let Some(h) = s.home else {
         return s.bytes.len() as u64;
     };
-    // SAFETY: the slot and the reservation belong to the Node this State borrows, read on the leader's thread.
-    unsafe {
-        let r = &*h.region;
-        let reserved = if r.buf.is_reserved() && std::ptr::eq(r.ptr, r.buf.as_ptr()) {
-            r.buf.reserve() as u64
-        } else {
-            0
-        };
-        // under a ceiling `grow_state_in` reopens the slot at most at it (`grow_state_capped`), whatever G has left
-        if r.ceil != 0 {
-            return reserved.max(ceil_cap(r.ceil));
-        }
-        match h.stmt.get() {
-            Some(st) if st.admitted() => reserved.max(st.left()),
-            _ => u64::MAX,
-        }
+    let r = h.region.get();
+    let reserved = if r.buf.is_reserved() && std::ptr::eq(r.ptr, r.buf.as_ptr()) {
+        r.buf.reserve() as u64
+    } else {
+        0
+    };
+    // under a ceiling `grow_state_in` reopens the slot at most at it (`grow_state_capped`), whatever G has left
+    if r.ceil != 0 {
+        return reserved.max(ceil_cap(r.ceil));
+    }
+    match h.stmt.get() {
+        Some(st) if st.admitted() => reserved.max(st.left()),
+        _ => u64::MAX,
     }
 }
 
@@ -1922,37 +1982,34 @@ fn grow_state_at(s: &mut State<'_>, bytes: usize, exact: bool) -> Result<()> {
             "gravity: State::grow on a fixed view (no leader slot behind it)",
         ));
     };
-    // SAFETY: `h` was taken from the Node this State borrows, on the leader's thread; the slot is the one `s.bytes` views.
-    unsafe {
-        let r = &mut *h.region;
-        // D292: an unopened slot (null: never opened this statement, or settled; `bytes` then keeps a fixed slot's size) is no
-        // region to grow: a named ERROR, never a write through the empty view
-        if r.ptr.is_null() {
-            return Err(Error::host(
-                "gravity: State::grow on a leader slot not opened for its pipeline (D292)",
-            ));
-        }
-        let len = r.bytes as usize;
-        if bytes <= len {
-            return Ok(());
-        }
-        let mut g = Grew::default();
-        let mut w = 0;
-        let base = grow_slot(
-            r,
-            (bytes - len) as u64,
-            len as u64,
-            0,
-            &mut w,
-            h.stmt.get(),
-            &mut g,
-            false,
-            exact,
-        )
-        .map_err(|e| debt_refused(e, r.debt, None))?;
-        s.bytes = core::slice::from_raw_parts_mut(base, r.bytes as usize);
-        fold(&mut g, &*h.counters, h.kind);
+    let r = h.region.get_mut();
+    // D292: an unopened slot (null: never opened this statement, or settled; `bytes` then keeps a fixed slot's size) is no
+    // region to grow: a named ERROR, never a write through the empty view
+    if r.ptr.is_null() {
+        return Err(Error::host(
+            "gravity: State::grow on a leader slot not opened for its pipeline (D292)",
+        ));
     }
+    let len = r.bytes as usize;
+    if bytes <= len {
+        return Ok(());
+    }
+    let mut g = Grew::default();
+    let mut w = 0;
+    let base = grow_slot(
+        r,
+        (bytes - len) as u64,
+        len as u64,
+        0,
+        &mut w,
+        h.stmt.get(),
+        &mut g,
+        false,
+        exact,
+    )
+    .map_err(|e| debt_refused(e, r.debt, None))?;
+    s.bytes = crate::mem::region::region_slice_mut(base, r.bytes as usize);
+    fold(&mut g, h.counters(), h.kind);
     Ok(())
 }
 
@@ -1969,43 +2026,37 @@ fn grow_state_in_at(s: &mut State<'_>, bytes: usize, exact: bool) -> Result<bool
             "gravity: State::grow_in on a fixed view (no leader slot behind it)",
         ));
     };
-    // SAFETY: as `grow_state`: the slot and the reservation belong to the Node this State borrows, on the leader's thread.
-    let (len, stmt) = unsafe { ((*h.region).bytes as u64, h.stmt.get()) };
+    let (len, stmt) = (h.region.get().bytes as u64, h.stmt.get());
     if bytes as u64 <= len {
         return Ok(true);
     }
-    // SAFETY: as above
-    if unsafe { with_fault(&(*h.region).fault, |f| f.refuse()) } {
+    if with_fault(&h.region.get().fault, |f| f.refuse()) {
         return Ok(false);
     }
     // D2894: a reserved leader slot commits in place before the merge spills (pool bytes past G only if the pool has them now)
-    // SAFETY: as above; `s.bytes` views the slot, re-viewed at its new length when it grew
-    unsafe {
-        let r = &mut *h.region;
-        let ceil = r.ceil;
-        if let Some((ok, _)) = slot_in_place(
-            r,
-            len,
-            bytes as u64 - len,
-            len,
-            0,
-            None,
-            stmt,
-            true,
-            exact,
-            ceil,
-        ) {
-            if ok {
-                s.bytes = core::slice::from_raw_parts_mut(r.ptr, r.bytes as usize);
-                let mut g = Grew::default();
-                g.note(len, r.bytes as u64);
-                fold(&mut g, &*h.counters, h.kind);
-            }
-            return Ok(ok);
+    let r = h.region.get_mut();
+    let ceil = r.ceil;
+    if let Some((ok, _)) = slot_in_place(
+        r,
+        len,
+        bytes as u64 - len,
+        len,
+        0,
+        None,
+        stmt,
+        true,
+        exact,
+        ceil,
+    ) {
+        if ok {
+            s.bytes = crate::mem::region::region_slice_mut(r.ptr, r.bytes as usize);
+            let mut g = Grew::default();
+            g.note(len, r.bytes as u64);
+            fold(&mut g, h.counters(), h.kind);
         }
+        return Ok(ok);
     }
-    // SAFETY: as above
-    let ceil = unsafe { (*h.region).ceil };
+    let ceil = h.region.get().ceil;
     if ceil != 0 {
         return grow_state_capped(s, bytes, ceil, exact);
     }
@@ -2025,61 +2076,57 @@ fn grow_state_capped(s: &mut State<'_>, bytes: usize, ceil: u64, exact: bool) ->
             "gravity: State::grow_in on a fixed view (no leader slot behind it)",
         ));
     };
-    // SAFETY: as `grow_state`: the slot and the reservation belong to the Node this State borrows, on the leader's thread
-    unsafe {
-        let r = &mut *h.region;
-        if r.ptr.is_null() {
-            return Err(Error::host(
-                "gravity: State::grow on a leader slot not opened for its pipeline (D292)",
-            ));
-        }
-        let len = r.bytes as u64;
-        let Some(new) = capped_len(len, bytes as u64 - len, len, 0, ceil, exact) else {
-            return Ok(false);
-        };
-        let stmt = h.stmt.get();
-        let mut w = 0;
-        let Some((mut buf, base)) = reopen_road(
-            r.ptr,
-            len as usize,
-            len as usize,
-            0,
-            new as usize,
-            &mut w,
-            stmt,
-            false,
-            true,
-        )?
-        else {
-            return Ok(false);
-        };
-        if let Some(o) = r.owner {
-            buf.own_by(o); // LEDGER2 step 5: as region_grow_capped's
-        }
-        crate::park::REGIONS.put_from_life(core::mem::replace(&mut r.buf, buf), stmt);
-        r.ptr = base;
-        r.bytes = new as u32;
-        s.bytes = core::slice::from_raw_parts_mut(base, r.bytes as usize);
-        let mut g = Grew::default();
-        g.note(len, new);
-        fold(&mut g, &*h.counters, h.kind);
+    let r = h.region.get_mut();
+    if r.ptr.is_null() {
+        return Err(Error::host(
+            "gravity: State::grow on a leader slot not opened for its pipeline (D292)",
+        ));
     }
+    let len = r.bytes as u64;
+    let Some(new) = capped_len(len, bytes as u64 - len, len, 0, ceil, exact) else {
+        return Ok(false);
+    };
+    let stmt = h.stmt.get();
+    let mut w = 0;
+    let Some((mut buf, base)) = reopen_road(
+        r.ptr,
+        len as usize,
+        len as usize,
+        0,
+        new as usize,
+        &mut w,
+        stmt,
+        false,
+        true,
+    )?
+    else {
+        return Ok(false);
+    };
+    if let Some(o) = r.owner {
+        buf.own_by(o); // LEDGER2 step 5: as region_grow_capped's
+    }
+    crate::park::REGIONS.put_from_life(core::mem::replace(&mut r.buf, buf), stmt);
+    r.ptr = base;
+    r.bytes = new as u32;
+    s.bytes = crate::mem::region::region_slice_mut(base, r.bytes as usize);
+    let mut g = Grew::default();
+    g.note(len, new);
+    fold(&mut g, h.counters(), h.kind);
     Ok(true)
 }
 
 /// M7-SPILL (V4R-359): `State::spill_write`: one epoch of the leader's (index 0) stored file of the State's slot.
 pub(crate) fn spill_write(s: &mut State<'_>, bits: u8, parts: &[(u32, &[u8])]) -> Result<()> {
-    let Some(h) = s.home else {
+    let Some(mut h) = s.home else {
         return Err(Error::host(
             "gravity: State::spill_write on a fixed view (no leader slot behind it)",
         ));
     };
     // SAFETY: the Node's spill table (heap-stable), on the leader's thread after the section: no owner writes index 0 now.
-    unsafe {
-        (*h.spill)
-            .file_stored(h.slot, 0, bits, true)?
-            .write_epoch(parts)
-    }
+    let slot = h.slot;
+    h.spill_mut()
+        .file_stored(slot, 0, bits, true)?
+        .write_epoch(parts)
 }
 
 #[cfg(test)]

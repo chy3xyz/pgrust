@@ -2230,7 +2230,7 @@ impl Entry {
             slot.inner.home = if slot.state_ptr.is_null() {
                 crate::mem::grow::Home::None
             } else {
-                crate::mem::grow::Home::Worker(slot as *mut WorkerSlot)
+                crate::mem::grow::Home::worker(slot)
             };
             slot.inner.refill_off = 0;
             slot.inner.clear_mapped();

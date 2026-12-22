@@ -1,12 +1,12 @@
 use gravity_abi::Ctx;
 
-use super::{guarded, inner_of};
+use super::guarded;
 
 mod raw;
 #[allow(unused_imports)]
 pub(crate) use raw::{
     file_slot_pin, give_owner_pin, map_owners, owner_wall_of, pin, pin_batch, pin_owner, pin_room,
-    pin_room_one, spill_region_now, spill_region_spills, spill_region_unzeroed,
+    pin_room_one, spill_region_bound, spill_region_now, spill_region_spills, spill_region_unzeroed,
     spill_region_within, unmap_owners,
 };
 pub use raw::{

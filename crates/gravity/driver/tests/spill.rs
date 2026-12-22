@@ -578,7 +578,7 @@ fn a_build_with_a_row_store_spills_and_refills_its_rows_with_the_partition() {
                 "row {k} of partition {part}"
             );
         }
-        unsafe { gravity_driver::clear_region(p) };
+        gravity_driver::clear_region(p);
         assert_eq!(
             unsafe { RowStore::of(p) }
                 .unwrap()

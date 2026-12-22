@@ -46,7 +46,7 @@ fn read(t: &mut SpillTable, i: u32) -> Vec<u64> {
 
 fn put(t: &mut SpillTable, owner: usize, tag: u64) {
     let mut r = run_of(tag);
-    unsafe { t.run_put(0, owner, r.as_mut_ptr() as *mut u8).unwrap() };
+    t.run_put(0, owner, r.as_mut_ptr() as *mut u8).unwrap();
 }
 
 /// The tokens of slot 0 whose runs keep fences, and the bytes those fences hold.

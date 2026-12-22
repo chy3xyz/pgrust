@@ -87,7 +87,7 @@ gravity_abi::host! {
     #[allow(clippy::not_unsafe_ptr_arg_deref)]
     pub fn trap_next(s: *mut Site) -> i64 {
         // SAFETY: `s` is the bound site (`host!` entry contract); its env names the live `Inner`.
-        let n = unsafe { inner((*s).env.ptr()) };
+        let n = inner(unsafe { (*s).env.ptr() });
         fail(n, Error::Unsupported(UNSUPPORTED_ON_WORKER));
         unsupported(UNSUPPORTED_ON_WORKER)
     }

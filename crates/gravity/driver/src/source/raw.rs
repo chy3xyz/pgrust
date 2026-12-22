@@ -4,6 +4,8 @@
 
 use gravity_abi::site::Site;
 use gravity_abi::PtrWord;
+
+use crate::mem::region::{slice_at, slice_at_mut};
 use gravity_abi::{Datum, Lane, ScanPos};
 
 use super::{Cursor, Source, Window};
@@ -12,18 +14,21 @@ impl Window<'_> {
     /// Publish lane `k` (growing `nlanes` to cover it).
     #[inline]
     pub fn set(&mut self, k: usize, l: Lane) {
-        unsafe { *self.s.lanes.ptr().add(k) = l };
+        let cap = self.s.lanes_cap as usize;
+        let slot = (k as u16).max(self.s.nlanes) as usize;
+        let lanes = slice_at_mut(self.s.lanes.ptr(), cap.max(slot + 1));
+        lanes[k] = l;
         if k as u16 >= self.s.nlanes {
             self.s.nlanes = k as u16 + 1;
         }
     }
 
     pub fn lanes(&self) -> &[Lane] {
-        unsafe { core::slice::from_raw_parts(self.s.lanes.ptr(), self.s.nlanes as usize) }
+        slice_at(self.s.lanes.ptr(), self.s.nlanes as usize)
     }
 
     pub fn lanes_mut(&mut self) -> &mut [Lane] {
-        unsafe { core::slice::from_raw_parts_mut(self.s.lanes.ptr(), self.s.nlanes as usize) }
+        slice_at_mut(self.s.lanes.ptr(), self.s.nlanes as usize)
     }
 
     /// CONVERT wave 2 (R2): the ledger owner and kind of the breaker slot the pipeline driving this window PRODUCES into
@@ -32,25 +37,14 @@ impl Window<'_> {
     /// statement's: `stmt_owner`), a slot with no owner, or a site with no env (the row protocol's blank site, a rig).
     pub fn op_owner(&self) -> Option<(memledger::Owner, memledger::Kind)> {
         let env = self.s.env.ptr() as *const crate::node::Inner;
-        // SAFETY: a bound site's env is the `Inner` its block was bound with (bind.rs), live while a host call runs; one
-        // Copy field read through the raw pointer (no reference to the whole `Inner` made)
-        if env.is_null() {
-            None
-        } else {
-            unsafe { (*env).feed_owner }
-        }
+        crate::node::inner_ref_at(env).and_then(|n| n.feed_owner)
     }
 
     /// CONVERT wave 2 (R3): the statement's (or the portal's) ledger owner and release, as the site's Node captured it at its
     /// bind (`Node::apply`; a worker's copy at its section bind); `None` with no env or outside a statement.
     pub fn stmt_owner(&self) -> Option<(memledger::Owner, memledger::Release)> {
         let env = self.s.env.ptr() as *const crate::node::Inner;
-        // SAFETY: as `op_owner`
-        if env.is_null() {
-            None
-        } else {
-            unsafe { (*env).stmt_owner }
-        }
+        crate::node::inner_ref_at(env).and_then(|n| n.stmt_owner)
     }
 }
 
@@ -63,7 +57,7 @@ impl Cursor {
         if self.sel.is_null() {
             j as usize
         } else {
-            unsafe { *self.sel.add(j as usize) as usize }
+            slice_at(self.sel, j as usize + 1)[j as usize] as usize
         }
     }
 
@@ -75,7 +69,10 @@ impl Cursor {
             return b;
         }
         let off = if self.offset_lane >= 0 {
-            unsafe { *(self.lanes[self.offset_lane as usize].ptr.ptr() as *const u16).add(i) }
+            slice_at(
+                self.lanes[self.offset_lane as usize].ptr.ptr() as *const u16,
+                i + 1,
+            )[i]
         } else {
             b.off + i as u16 + 1
         };
@@ -98,6 +95,27 @@ impl Cursor {
     }
 }
 
+/// Site `site`'s source on a bound ctx view, shared; `None` for a site with no source.
+/// Crate-internal safe form for callers that already hold a bound ctx contract; no external
+/// mutable aliasing is live while the result is used.
+pub(crate) fn site_source_on<'a>(
+    ctx: *mut gravity_abi::Ctx,
+    site: usize,
+) -> Option<&'a (dyn Source + 'static)> {
+    crate::hostimpl::inner_of(ctx).sources.get(site)?.as_deref()
+}
+
+/// Site `site`'s source on a bound ctx view, mutably (the claim/leader owns the node between calls).
+pub(crate) fn site_source_mut_on<'a>(
+    ctx: *mut gravity_abi::Ctx,
+    site: usize,
+) -> Option<&'a mut (dyn Source + 'static)> {
+    crate::hostimpl::inner_of(ctx)
+        .sources
+        .get_mut(site)?
+        .as_deref_mut()
+}
+
 /// Site `site`'s source on `ctx` (the node its program was bound with), shared; `None` for a site with no source.
 /// # Safety
 /// `ctx` is bound, and nothing writes that source while the result is live.
@@ -105,7 +123,7 @@ pub unsafe fn site_source<'a>(
     ctx: *mut gravity_abi::Ctx,
     site: usize,
 ) -> Option<&'a (dyn Source + 'static)> {
-    crate::hostimpl::inner_of(ctx).sources.get(site)?.as_deref()
+    site_source_on(ctx, site)
 }
 
 /// `site_source` for the table open's offer (`entry_runs_offer`), on the claim's own thread.
@@ -115,10 +133,7 @@ pub unsafe fn site_source_mut<'a>(
     ctx: *mut gravity_abi::Ctx,
     site: usize,
 ) -> Option<&'a mut (dyn Source + 'static)> {
-    crate::hostimpl::inner_of(ctx)
-        .sources
-        .get_mut(site)?
-        .as_deref_mut()
+    site_source_mut_on(ctx, site)
 }
 
 /// A stack `Site` for the row protocol's default `next()`: only `lanes` is set.

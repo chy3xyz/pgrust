@@ -2838,7 +2838,7 @@ mod tests {
             }));
             let exec_now = || cell.get().map(|c| c.exec);
             assert_eq!(
-                unsafe { Entry::publish_current(this, inner, b, exec_now) },
+                Entry::publish_current(this, inner, b, exec_now),
                 Some(inner),
                 "the call's own"
             );
@@ -2847,7 +2847,7 @@ mod tests {
                 Some(outer),
                 "the one before, back after a return"
             );
-            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
+            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 Entry::publish_current(this, inner, b, || {
                     assert_eq!(exec_now(), Some(inner));
                     std::panic::resume_unwind(Box::new(())) // alloc: Cold

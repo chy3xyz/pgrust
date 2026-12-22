@@ -15,6 +15,7 @@ use gravity_abi::status::{UNSUPPORTED_DOMAIN, UNSUPPORTED_SCRATCH};
 use gravity_abi::{Ctx, PtrWord};
 use gravity_program::{LifeId, Program};
 
+use crate::mem::region::{fill_bytes_at, header_mut, header_ref, slice_at, slice_at_mut};
 use crate::mem::spill::{SpillFile, SpillTable, Stream};
 use crate::sink::{BatchFold, Merge, Partial, Region};
 use crate::{Error, Result};
@@ -44,6 +45,16 @@ pub struct Batched {
 // the slot's life, and the state is dropped with the life (`Stream::clear`).
 unsafe impl Send for Batched {}
 unsafe impl Sync for Batched {}
+
+/// The node's heap-stable `SpillTable` behind its owner pointer (built once in the image, live for
+/// the node): shared audited pointer boundary for `lay`/`refill`.
+#[inline]
+fn spill_at<'a>(spill: *mut SpillTable) -> &'a mut SpillTable {
+    debug_assert!(!spill.is_null(), "a node's spill table is non-null");
+    // SAFETY: `spill` is the Node's `ArenaBox<SpillTable>` pointer, live for the node; `lay` and
+    // `refill` run on the leader thread with no conflicting borrow of the table.
+    unsafe { &mut *spill }
+}
 
 /// Whether producer `p`'s slot `slot` is read by one refilling emit alone: the one pipeline that reads its life is a
 /// plain serial group emit (`Pipeline::refills`) that consumes the slot first (its refills name consumed region 0).
@@ -168,7 +179,7 @@ pub(crate) fn held_of(partials: &[Partial<'_>], stream: &Stream) -> (usize, usiz
 /// budget for the node whose spilled batches it refills), else W.
 pub(crate) fn budget(ctx: *mut Ctx, program: &Program, p: usize) -> u64 {
     // SAFETY: the callers pass the node's ctx, bound for the statement, on the leader thread.
-    let n = unsafe { crate::hostimpl::inner_of(ctx) };
+    let n = crate::hostimpl::inner_of(ctx);
     match n.stmt().map_or(0, |s| {
         crate::mem::grant::ceiling_of(s.grant, &program.pipelines[p])
     }) {
@@ -180,13 +191,11 @@ pub(crate) fn budget(ctx: *mut Ctx, program: &Program, p: usize) -> u64 {
 /// What a pin on the leader may take inside the statement's grant now (`arena::pin_room`: W and G's room), else (a pool
 /// unarmed, a statement not admitted) what W and the reservation hold.
 pub(crate) fn room(ctx: *mut Ctx) -> u64 {
-    // SAFETY: the callers pass the node's ctx, bound for the statement, on the leader thread.
-    unsafe {
-        crate::hostimpl::arena::pin_room(ctx).unwrap_or_else(|| {
-            let n = crate::hostimpl::inner_of(ctx);
-            n.w + n.stmt().map_or(0, |s| s.left())
-        })
-    }
+    let cx = crate::hostimpl::BoundCtx::at_host(ctx);
+    crate::hostimpl::arena::pin_room(cx).unwrap_or_else(|| {
+        let n = crate::hostimpl::inner_of(ctx);
+        n.w + n.stmt().map_or(0, |s| s.left())
+    })
 }
 
 /// The producer's end of a batched slot: every phase-1 table already scattered to `slot`'s files, the batches planned
@@ -204,27 +213,11 @@ pub(crate) fn lay(
     leader: &mut [u8],
     site: Option<usize>,
 ) -> Result<()> {
-    // SAFETY: the callers (`Entry::own_single_of`, `Open::own_batched`) pass the node's ctx, bound for the statement, its
-    // spill table and the produced slot's region, idle past its producer: no claim runs, and the leader alone reads them.
-    unsafe { lay_raw(ctx, spill, slot, fold, pbits, budget, leader, site) }
-}
-
-#[allow(clippy::too_many_arguments)]
-unsafe fn lay_raw(
-    ctx: *mut Ctx,
-    spill: *mut SpillTable,
-    slot: u8,
-    fold: Box<dyn BatchFold>,
-    pbits: u8,
-    budget: u64,
-    leader: &mut [u8],
-    site: Option<usize>,
-) -> Result<()> {
     if leader.len() < OWNED_HDR {
         return Err(Error::Unsupported(UNSUPPORTED_SCRATCH));
     }
     fires::fire_shared("owner.batched"); // shapecheck C10 2b (D3582): a spilled one-round group folded one batch of partitions at a time
-    let table = &mut *spill;
+    let table = spill_at(spill);
     let stream = &mut table.streams[slot as usize];
     let mut files: [&dyn SpillFile; FILES] = [&crate::section::NO_FILE; FILES];
     let nf = files_of(stream, &mut files);
@@ -273,14 +266,8 @@ unsafe fn lay_raw(
 /// as `lay` folded it when nothing read it yet, else folded again; otherwise the batch after the region's. The emit state
 /// of the first batch that gathers a record (a fresh gather's even when none does), or 0 past the last batch, or when the
 /// slot is not batched. Runs inside the emit's kernel call, whose abort byte it polls.
-/// # Safety — `ctx` is the emit's, bound on the leader; `spill` its node's spill table.
-pub(crate) unsafe fn refill(
-    ctx: *mut Ctx,
-    spill: *mut SpillTable,
-    slot: u8,
-    arg: u64,
-) -> Result<i64> {
-    let table = &mut *spill;
+pub(crate) fn refill(ctx: *mut Ctx, spill: *mut SpillTable, slot: u8, arg: u64) -> Result<i64> {
+    let table = spill_at(spill);
     let stream = &mut table.streams[slot as usize];
     let Some(mut b) = stream.batched.take() else {
         return Ok(0);
@@ -297,7 +284,7 @@ pub(crate) unsafe fn refill(
     r
 }
 
-unsafe fn next_state(
+fn next_state(
     ctx: *mut Ctx,
     b: &mut Batched,
     files: &[&dyn SpillFile],
@@ -315,7 +302,7 @@ unsafe fn next_state(
         step.tick().map_err(|_| Error::Cancelled)?;
         fold_next(ctx, b, files, rec)?;
         let st = gather(ctx, b, files, rec)?;
-        if (*(st as *const [u64; 3]))[1] != 0 {
+        if slice_at(st as *const u64, 3)[1] != 0 {
             return Ok(st as i64);
         }
     }
@@ -330,17 +317,13 @@ unsafe fn next_state(
 /// overflows (`UNSUPPORTED_SCRATCH`: a one-round form laid otherwise than the runs layout) is pinned twice the size, up
 /// to the wall, and the batch folded again (its files are only read); a dense form that met a key outside its domain
 /// (`UNSUPPORTED_DOMAIN`, D597) folds it again through its plain form.
-unsafe fn fold_next(
-    ctx: *mut Ctx,
-    b: &mut Batched,
-    files: &[&dyn SpillFile],
-    rec: usize,
-) -> Result<()> {
+fn fold_next(ctx: *mut Ctx, b: &mut Batched, files: &[&dyn SpillFile], rec: usize) -> Result<()> {
     let (lo, hi) = b.batches[b.next];
+    let cx = crate::hostimpl::BoundCtx::at_host(ctx);
     let site = b.site.map_or(core::ptr::null_mut(), |s| {
-        gravity_abi::ctx::site_ptr(ctx, s)
+        cx.site(s) as *mut gravity_abi::Site
     });
-    let cancel = (*ctx).cancel.ptr();
+    let cancel = cx.ctx().cancel.ptr();
     let wall = crate::section::owner_wall_at();
     let mut step = cancelpoll::step("batch fold: a batch's partitions");
     let mut missed = false;
@@ -382,21 +365,17 @@ unsafe fn fold_next(
 /// and the table (the runs form lays its table at the region's end, at most `OWNER_TABLE_CAP`). A region with room for
 /// neither is pinned at twice the runs and the array (its table at most half of it) and the batch folded again there
 /// (never past the wall).
-unsafe fn gather(
-    ctx: *mut Ctx,
-    b: &mut Batched,
-    files: &[&dyn SpillFile],
-    rec: usize,
-) -> Result<*mut u8> {
+fn gather(ctx: *mut Ctx, b: &mut Batched, files: &[&dyn SpillFile], rec: usize) -> Result<*mut u8> {
     let mut step = cancelpoll::step("batch gather: a batch's records");
     loop {
-        let (base, top) = (b.region.ptr, &*(b.region.ptr as *const OwnerTop));
+        let base = b.region.ptr;
+        let top = header_ref::<OwnerTop>(base);
         let (off, runs) = (top.table_off as usize, top.worst as usize);
-        let dir = base.add(OWNERTOP_HDR) as *const u32;
+        let dir = slice_at(base.wrapping_add(OWNERTOP_HDR) as *const u32, runs * 2);
         let (mut n, mut end) = (0usize, 0usize);
         for g in 0..runs {
             step.tick().map_err(|_| Error::Cancelled)?;
-            let (at, m) = (*dir.add(2 * g) as usize, *dir.add(2 * g + 1) as usize);
+            let (at, m) = (dir[2 * g] as usize, dir[2 * g + 1] as usize);
             n += m;
             end = end.max(at + m * rec);
         }
@@ -420,25 +399,26 @@ unsafe fn gather(
             fold_next(ctx, b, files, rec)?;
             continue;
         };
-        let st = base.add(off);
-        let ptrs = base.add(at) as *mut u64;
+        let st = base.wrapping_add(off);
+        let ptrs_addr = base.wrapping_add(at);
+        let ptrs = slice_at_mut(ptrs_addr as *mut u64, n);
         let mut i = 0usize;
         for g in 0..runs {
-            let (at, m) = (*dir.add(2 * g) as usize, *dir.add(2 * g + 1) as usize);
+            let (at, m) = (dir[2 * g] as usize, dir[2 * g + 1] as usize);
             for k in 0..m {
                 step.tick().map_err(|_| Error::Cancelled)?;
-                *ptrs.add(i + k) = base.add(at + k * rec) as u64;
+                ptrs[i + k] = base.wrapping_add(at + k * rec) as u64;
             }
             i += m;
         }
-        *(st as *mut [u64; 3]) = [ptrs as u64, n as u64, n as u64];
+        slice_at_mut(st as *mut u64, 3).copy_from_slice(&[ptrs_addr as u64, n as u64, n as u64]);
         return Ok(st);
     }
 }
 
 /// The slot's region laid as the one owner's header over `b.region`, marked batched.
-unsafe fn header(b: &Batched) {
-    *(b.leader as *mut Owned) = Owned {
+fn header(b: &Batched) {
+    *header_mut::<Owned>(b.leader) = Owned {
         nowners: 1,
         owner_bytes: b.region.len as u32,
         limit: b.leader_len,
@@ -454,17 +434,18 @@ unsafe fn header(b: &Batched) {
 /// frees), named `AggPartitionPastGrant` past W and G (a batch is planned within them, so only a partition past them
 /// alone, or a region regrown for one, is drawn there); else, as the one owner's (D2990), a temp file mapped shared.
 /// # Safety — `ctx` is the node's, bound.
-unsafe fn pin_region(ctx: *mut Ctx, slot: u8, bytes: usize) -> Result<Region> {
+fn pin_region(ctx: *mut Ctx, slot: u8, bytes: usize) -> Result<Region> {
+    let cx = crate::hostimpl::BoundCtx::at_host(ctx);
     let zeroed = crate::node::ZERO_PREFIX.min(bytes);
-    let p = crate::hostimpl::arena::pin_batch(ctx, bytes, zeroed);
+    let p = crate::hostimpl::arena::pin_batch(cx, bytes, zeroed);
     if !p.is_null() {
-        crate::hostimpl::arena::file_slot_pin(ctx, Some(slot), p);
+        crate::hostimpl::arena::file_slot_pin(cx, Some(slot), p);
         return Ok(Region { ptr: p, len: bytes });
     }
     if cancelpoll::seen() {
         return Err(Error::Cancelled);
     }
-    let m = crate::hostimpl::arena::map_owners(ctx, bytes)?;
+    let m = crate::hostimpl::arena::map_owners(cx, bytes)?;
     if m.is_null() {
         // NR-3: refused by the pool and by the temp-file road: `pin_batch`'s road, named
         let pool = &crate::mem::grant::POOL;
@@ -479,19 +460,17 @@ unsafe fn pin_region(ctx: *mut Ctx, slot: u8, bytes: usize) -> Result<Region> {
 }
 
 /// A reused region's prefix zeroed before its open, as a fresh cut's (section.rs `cut_zeroed`, a one-round owner's).
-unsafe fn zero_prefix(r: Region) {
-    core::ptr::write_bytes(r.ptr, 0, crate::node::ZERO_PREFIX.min(r.len));
+fn zero_prefix(r: Region) {
+    fill_bytes_at(r.ptr, crate::node::ZERO_PREFIX.min(r.len), 0);
 }
 
 /// `f` with the statement's abort byte lent to this thread (the producer's end runs between kernel calls), so the
 /// batch's steps poll it (`cancelpoll::step`).
-/// # Safety — `ctx` is bound.
-unsafe fn lend<R>(ctx: *mut Ctx, f: impl FnOnce() -> R) -> R {
-    let cancel = (*ctx).cancel.ptr() as *const core::sync::atomic::AtomicU8;
-    if cancel.is_null() {
-        return f();
+fn lend<R>(ctx: *mut Ctx, f: impl FnOnce() -> R) -> R {
+    match crate::hostimpl::BoundCtx::at_host(ctx).cancel_ref() {
+        Some(cancel) => cancelpoll::scoped(cancel, f),
+        None => f(),
     }
-    cancelpoll::scoped(&*cancel, f)
 }
 
 /// The most files a slot's stream holds (`section.rs own_with`'s array).

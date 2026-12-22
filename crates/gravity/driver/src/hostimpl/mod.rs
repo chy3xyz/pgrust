@@ -14,7 +14,10 @@ use crate::source::status_of;
 use crate::Error;
 
 mod raw;
-pub(crate) use raw::{env_of, guarded, inner, inner_of, unsupported_on_worker};
+pub(crate) use raw::{
+    env_of, guarded, host_u32_slice, inner, inner_of, read_words, unsupported_on_worker,
+    write_words, BoundCtx,
+};
 
 pub(crate) fn fail(n: &mut Inner, e: Error) -> i64 {
     let e = stopped(e);

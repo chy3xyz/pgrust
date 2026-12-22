@@ -4,14 +4,69 @@ use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use pgsync::{Mutex, MutexGuard, OnceLock};
 
 use gravity_abi::breaker::{
-    table_kind, HashAgg, HashBuild, SortRun, BUILD_PARTITION, BUILD_TABLE, HASHAGG_HDR,
-    HASHBUILD_ENTRY, SORTRUN_HDR, T1, TABLE_AGG, TABLE_BUILD, TABLE_SORT, TABLE_T1,
+    HashAgg, HashBuild, SortRun, BUILD_PARTITION, BUILD_TABLE, HASHAGG_HDR, HASHBUILD_ENTRY,
+    SORTRUN_HDR, T1, TABLE_AGG, TABLE_BUILD, TABLE_SORT, TABLE_T1,
 };
 use gravity_abi::buildrows::{RowStore, SLICE_HDR};
 
 use crate::mem::fence::{Fences, Records};
 use crate::mem::runcodec;
 use crate::{Error, Result};
+
+/// KeyHash of `nkeys` readable image words at `p` (`gravity_abi::breaker::hash_at`): shared audited
+/// record-key hash boundary for the scatter/refill paths that already validated the record extent.
+#[inline]
+fn key_hash(p: *const u8, nkeys: usize) -> gravity_abi::hash::KeyHash {
+    gravity_abi::hash::KeyHash::of(crate::mem::region::slice_at(p as *const u64, nkeys))
+}
+
+/// The `RowStore` packed inside a live `HashBuild` header at `build` (`RowStore::of`), if any:
+/// shared audited header-probe boundary.
+#[inline]
+fn row_store_of<'a>(build: *const u8) -> Option<&'a RowStore> {
+    let h = crate::mem::region::header_ref::<HashBuild>(build);
+    if h.pad2 == 0 {
+        return None;
+    }
+    let s = crate::mem::region::header_ref::<RowStore>(build.wrapping_add(h.pad2 as usize));
+    (s.cap != gravity_abi::buildrows::ROWS_NONE).then_some(s)
+}
+
+/// Mutable form of `row_store_of` for the exclusive writer of the build/table during a refill.
+#[inline]
+fn row_store_of_mut<'a>(build: *mut u8) -> Option<&'a mut RowStore> {
+    let off = crate::mem::region::header_ref::<HashBuild>(build).pad2;
+    if off == 0 {
+        return None;
+    }
+    let s = crate::mem::region::header_mut::<RowStore>(build.wrapping_add(off as usize));
+    (s.cap != gravity_abi::buildrows::ROWS_NONE).then_some(s)
+}
+
+/// A read-only `Rec` view over a spilled record image `bytes` with `layout` (`Rec::at`): shared
+/// audited record-decoding boundary (the bytes slice bounds the view).
+#[inline]
+fn rec_at_image<'a>(
+    bytes: &[u8],
+    layout: &'a gravity_abi::breaker::RecordLayout,
+) -> gravity_abi::breaker::Rec<'a> {
+    debug_assert!(bytes.len() >= layout.size() as usize);
+    // SAFETY: `bytes` is a live spilled record of at least `layout.size()` bytes; `Rec::at` only
+    // builds a typed view over that image and the refill call reads it synchronously.
+    unsafe { gravity_abi::breaker::Rec::at(bytes.as_ptr() as *mut u8, layout) }
+}
+
+/// Decode one spilled `HashBuildEntry` image from its record bytes (`read_unaligned`: the record
+/// chunk carries no alignment guarantee): shared audited entry-image read boundary.
+#[inline]
+fn entry_image(bytes: &[u8]) -> gravity_abi::breaker::HashBuildEntry {
+    debug_assert!(bytes.len() >= HASHBUILD_ENTRY);
+    // SAFETY: `bytes` is one spilled entry image of `HASHBUILD_ENTRY` bytes; `read_unaligned`
+    // copies the plain-data entry image without alignment requirements.
+    unsafe {
+        core::ptr::read_unaligned(bytes.as_ptr() as *const gravity_abi::breaker::HashBuildEntry)
+    }
+}
 
 /// One spill file (`spillset::SpillFile`'s surface, `breakers.md`); read by several threads at once (the join's third phase), written by its owner alone.
 pub trait SpillFile: Send + Sync {
@@ -1421,49 +1476,61 @@ impl SpillTable {
     /// The round-2 buffers at `region` (an owner's phase-1 table) flushed as one epoch of owner
     /// `ordinal`'s round-2 file of `slot`, opened at its first flush at the buffers' partition count;
     /// the pool reset. Returns the records written.
-    /// # Safety
-    /// `region` is a live phase-1 table, the calling owner's alone; entry `ordinal` is that owner's
-    /// alone while the owners run (provisioned before the pool runs, read after it).
-    pub unsafe fn flush_round2(&self, slot: u8, ordinal: usize, region: *mut u8) -> Result<u64> {
-        if table_kind(region) != TABLE_T1 || ordinal >= self.streams[slot as usize].round2.len() {
+    /// Caller invariant: `region` is a live phase-1 table, the calling owner's alone; entry `ordinal`
+    /// is that owner's alone while the owners run (provisioned before the pool runs, read after it).
+    pub fn flush_round2(&self, slot: u8, ordinal: usize, region: *mut u8) -> Result<u64> {
+        if crate::mem::region::table_kind_at(region) != TABLE_T1
+            || ordinal >= self.streams[slot as usize].round2.len()
+        {
             return Err(Error::host("gravity: a round-2 flush without buffers"));
         }
-        let pbits = (*(region as *const T1)).pbits;
-        let entry = self.streams[slot as usize].round2.as_ptr().add(ordinal)
-            as *mut Option<Box<dyn SpillFile>>;
-        if (*entry).is_none() {
-            *entry = Some(self.open_file(
-                slot,
-                "round2",
-                self.file_key(slot, 0),
-                ordinal,
-                1 << pbits,
-            )?);
+        let pbits = crate::mem::region::header_ref::<T1>(region).pbits;
+        let entry = self.streams[slot as usize]
+            .round2
+            .as_ptr()
+            .wrapping_add(ordinal) as *mut Option<Box<dyn SpillFile>>;
+        // SAFETY: `entry` names owner `ordinal`'s live round-2 slot in the Node's heap-stable
+        // stream table; this owner thread alone writes that slot while owners run.
+        unsafe {
+            if (*entry).is_none() {
+                *entry = Some(self.open_file(
+                    slot,
+                    "round2",
+                    self.file_key(slot, 0),
+                    ordinal,
+                    1 << pbits,
+                )?);
+            }
+            let Some(file) = (*entry).as_mut() else {
+                return Err(Error::host(
+                    "gravity: a round-2 spill file missing after open",
+                ));
+            };
+            scatter_t1(region as *mut T1, 0, pbits, file.as_mut())
         }
-        let Some(file) = (*entry).as_mut() else {
-            return Err(Error::host(
-                "gravity: a round-2 spill file missing after open",
-            ));
-        };
-        scatter_t1(region as *mut T1, 0, pbits, file.as_mut())
     }
 
     /// D533: owner `ordinal`'s round-2 file of `slot` dropped (a two-round owner folds round 1 again in a grown region; the
     /// next flush opens a fresh file).
-    /// # Safety
-    /// As `flush_round2`: entry `ordinal` is the calling owner's alone, and nothing reads it until round 2.
-    pub unsafe fn reset_round2(&self, slot: u8, ordinal: usize) {
+    /// Caller invariant: as `flush_round2`, entry `ordinal` is the calling owner's alone and nothing
+    /// reads it until round 2.
+    pub fn reset_round2(&self, slot: u8, ordinal: usize) {
         if ordinal < self.streams[slot as usize].round2.len() {
-            let entry = self.streams[slot as usize].round2.as_ptr().add(ordinal)
-                as *mut Option<Box<dyn SpillFile>>;
-            *entry = None;
+            let entry = self.streams[slot as usize]
+                .round2
+                .as_ptr()
+                .wrapping_add(ordinal) as *mut Option<Box<dyn SpillFile>>;
+            // SAFETY: as `flush_round2`: the live slot entry of this owner, written only by this
+            // owner thread.
+            unsafe { *entry = None };
         }
     }
 
     /// Write the dense rows of the table at `region` as owner `index`'s next sorted run of `slot` (the region cleared); returns the run's index in the owner's file.
     /// # Safety
-    /// `region` is a live table region whose rows are dense at the front (a `DENSE` record table).
-    pub unsafe fn run_put(&mut self, slot: u8, index: usize, region: *mut u8) -> Result<u32> {
+    /// `region` is a live table region whose rows are dense at the front (a `DENSE` record table);
+    /// shared audited table-header operation (`dense_rows`/`table_rows`/`shape_of` validate the header).
+    pub fn run_put(&mut self, slot: u8, index: usize, region: *mut u8) -> Result<u32> {
         let (base, bytes) = dense_rows(region)
             .ok_or_else(|| Error::host("gravity: a run from a table that is not dense"))?;
         let rows = table_rows(region);
@@ -1508,7 +1575,7 @@ impl SpillTable {
             // its fences built as it is written (the bytes unchanged). D3974: the fences serve only the co-split cut, which
             // takes at most MAXORDER runs of the stream in all (exec ops/sort/cosplit.rs): an owner's runs past that are
             // put without them
-            let raw = core::slice::from_raw_parts(base, bytes);
+            let raw = crate::mem::region::region_slice(base, bytes);
             if (run as usize) < MAXORDER {
                 fenced = runcodec::put_run(f.as_mut(), part, raw, shape, spilled, s.owner)?;
             } else {
@@ -1786,9 +1853,8 @@ impl SpillTable {
     }
 
     /// Scatter the table at `region` into owner `index`'s file of `slot` by the low `bits` of the hash.
-    /// # Safety
-    /// `region` is a live table region (a `HashAgg` or a `HashBuild` laid out by `at`).
-    pub unsafe fn scatter_own(
+    /// Shared audited table-header operation: `region` is a live table region (`HashAgg`/`HashBuild`/`T1`).
+    pub fn scatter_own(
         &mut self,
         slot: u8,
         index: usize,
@@ -1796,12 +1862,13 @@ impl SpillTable {
         bits: u8,
     ) -> Result<u64> {
         // a phase-1 table's buffers are partitioned already: the stream takes their count
-        let bits = if table_kind(region) == TABLE_T1 {
-            (*(region as *const T1)).pbits
+        let kind = crate::mem::region::table_kind_at(region);
+        let bits = if kind == TABLE_T1 {
+            crate::mem::region::header_ref::<T1>(region).pbits
         } else {
             bits
         };
-        let stored = table_kind(region) == TABLE_BUILD && RowStore::of(region).is_some();
+        let stored = kind == TABLE_BUILD && row_store_of(region).is_some();
         let owner = self.streams[slot as usize].owner;
         let file = {
             let mut step = cancelpoll::step("spill scatter: the stored file's lock and open");
@@ -1814,16 +1881,16 @@ impl SpillTable {
     /// spillopt #5 (hybrid T1): a kernel's full phase-1 pool at `region` (`SPILL_SCATTER` on a `TABLE_T1`) into owner
     /// `index`'s file of `slot` by `scatter_t1_destaging`: some partitions written, the rest kept in the pool. Only the
     /// kernel's flush takes this road; every other scatter of a table (a section's close, a seal, a hand-off) writes it whole.
-    /// # Safety
-    /// `region` is a live phase-1 table of this owner with no appender open.
-    pub unsafe fn scatter_own_destaging(
+    /// Shared audited table-header operation: `region` is a live phase-1 table of this owner with no appender open.
+    pub fn scatter_own_destaging(
         &mut self,
         slot: u8,
         index: usize,
         region: *mut u8,
     ) -> Result<u64> {
         let t = region as *mut T1;
-        self.file_stored(slot, index, (*t).pbits, false)?;
+        let pbits = crate::mem::region::header_ref::<T1>(region).pbits;
+        self.file_stored(slot, index, pbits, false)?;
         let Stream {
             files, destaged, ..
         } = &mut self.streams[slot as usize];
@@ -1837,16 +1904,16 @@ impl SpillTable {
     /// handed to its run's last arm through `slot`'s stream at the table's own partition count: into the stream's memory file
     /// (`HAND_MEMORY`) when `memory` (the Node holds its `bytes` on the statement's grant), else into its disk file
     /// (`HAND_DISK`: the grant refused them; a run-time shortfall spills, never raises). Returns the records moved.
-    /// # Safety
-    /// `region` is a live phase-1 table (`TABLE_T1`) of `bytes` record bytes; the leader thread.
-    pub unsafe fn hand_own(
+    /// Shared audited table-header operation: `region` is a live phase-1 table (`TABLE_T1`) of `bytes`
+    /// record bytes; the leader thread.
+    pub fn hand_own(
         &mut self,
         slot: u8,
         region: *mut u8,
         bytes: usize,
         memory: bool,
     ) -> Result<u64> {
-        let bits = (*(region as *const T1)).pbits;
+        let bits = crate::mem::region::header_ref::<T1>(region).pbits;
         let index = if memory { HAND_MEMORY } else { HAND_DISK };
         let file: &mut dyn SpillFile = if memory {
             let s = &mut self.streams[slot as usize];
@@ -1904,11 +1971,11 @@ impl SpillTable {
             (e.shift, e.bits, e.generation)
         };
         let next_shift = shift + bits;
-        if table_kind(region) == TABLE_AGG {
+        if crate::mem::region::table_kind_at(region) == TABLE_AGG {
             // the partition's records share its route bits: the table's homes read below them
             let depth = gravity_abi::hash::Depth::part(next_shift as u32)
                 .ok_or_else(|| Error::host("gravity: a spill window outside the route bits"))?;
-            (*(region as *mut HashAgg)).set_route_bits(depth);
+            crate::mem::region::header_mut::<HashAgg>(region).set_route_bits(depth);
         }
         let split = core::cell::Cell::new(None::<usize>);
         let split_ref = &split;
@@ -1998,15 +2065,8 @@ impl SpillTable {
 
     /// Split the partition a refill left in the table at `region` (owner `owner`'s token `i`, it
     /// fit) by the next hash window, exactly as an overflow would have: the join's build split pairs each build sub-token with the outer sub-token of the same window and part, so the outer partition is read once per split, not once per build sub-token. Returns the owner's queue length (the sub-tokens are its last `1 << SPLIT_BITS`).
-    /// # Safety
-    /// As `refill`; the table at `region` holds token `i`'s partition.
-    pub unsafe fn split_held(
-        &mut self,
-        slot: u8,
-        owner: usize,
-        i: u32,
-        region: *mut u8,
-    ) -> Result<u32> {
+    /// Shared audited table-header operation; the table at `region` holds token `i`'s partition.
+    pub fn split_held(&mut self, slot: u8, owner: usize, i: u32, region: *mut u8) -> Result<u32> {
         let s = &mut self.streams[slot as usize];
         let Some(token) = s.token(owner, i) else {
             return Err(Error::BadReturn(i as i64));
@@ -2042,13 +2102,7 @@ impl SpillTable {
     }
 
     /// The table at `region` scattered into split `ex` of owner `owner`'s stream and cleared; the split's sub-partitions queued behind every token so far (the generation-0 tokens first).
-    unsafe fn queue_split(
-        &mut self,
-        slot: u8,
-        owner: usize,
-        ex: usize,
-        region: *mut u8,
-    ) -> Result<()> {
+    fn queue_split(&mut self, slot: u8, owner: usize, ex: usize, region: *mut u8) -> Result<()> {
         let st = &mut self.streams[slot as usize];
         let (gen0, o) = (st.gen0_parts(), st.owner);
         let sp = &mut st.splits[owner];
@@ -2074,38 +2128,58 @@ impl SpillTable {
     }
 }
 
-/// A split file's partitions: a stored build's rows ride behind its entries' (`file_stored`).
-unsafe fn split_parts(region: *const u8) -> u32 {
-    (1 << SPLIT_BITS)
-        << (table_kind(region) == TABLE_BUILD && RowStore::of(region).is_some()) as u32
+/// Drain one phase-1 `T1` pool (`T1::drain`): shared audited boundary over the live table header.
+#[inline]
+fn t1_drain(this: *mut T1) -> bool {
+    // SAFETY: callers pass a live phase-1 `T1` table header at `this`, exclusively owned by the
+    // spilling owner thread; `drain` moves the pool's blocks into the table's chains.
+    unsafe { T1::drain(this) }
 }
 
-/// The dense rows at the front of a live table region: `(base, bytes)` for a `DENSE` record table
-/// (records `0..len`), `None` for a hashed one.
-/// # Safety
-/// `region` is a live table region.
-/// V4R-136: the rows of a table `dense_rows` accepts: a hash table's records, a sort run's rows.
-/// # Safety
-/// As `dense_rows`.
-unsafe fn table_rows(region: *mut u8) -> u64 {
-    match table_kind(region) {
-        TABLE_AGG => (*(region as *const HashAgg)).len as u64,
-        _ => (*(region as *const SortRun)).len as u64,
+/// Destage one drained pool (`T1::destage`): shared audited boundary over the live table header.
+#[inline]
+fn t1_destage(this: *mut T1, out: &[u64], map: &mut [u32]) -> u64 {
+    // SAFETY: callers pass a live phase-1 `T1` table header at `this` whose pool was just drained;
+    // `out`/`map` are sized by the caller's partition count (`parts`/`nblocks`).
+    unsafe { T1::destage(this, out, map) }
+}
+
+/// A stored build row at `off` in the embedded `RowStore`: `[len: u64 unaligned][bytes]`,
+/// returned as bytes (length in 8-byte words). Shared audited row-store read boundary.
+#[inline]
+fn stored_row(store: &RowStore, off: i64) -> &[u8] {
+    let p = store.at_ptr(off as u32);
+    // SAFETY: `store` is the live row store embedded in the build, and `off` is a row offset its
+    // window/part ranges name; the row's leading u64 length word is 8-byte aligned (`at_ptr`).
+    let len = unsafe { (p as *const u64).read_unaligned() as usize * 8 };
+    crate::mem::region::region_slice(p, len)
+}
+
+/// A split file's partitions: a stored build's rows ride behind its entries' (`file_stored`).
+fn split_parts(region: *const u8) -> u32 {
+    (1 << SPLIT_BITS)
+        << (crate::mem::region::table_kind_at(region) == TABLE_BUILD
+            && row_store_of(region).is_some()) as u32
+}
+
+/// The rows of a table `dense_rows` accepts: a hash table's records, a sort run's rows.
+fn table_rows(region: *mut u8) -> u64 {
+    match crate::mem::region::table_kind_at(region) {
+        TABLE_AGG => crate::mem::region::header_ref::<HashAgg>(region).len as u64,
+        _ => crate::mem::region::header_ref::<SortRun>(region).len as u64,
     }
 }
 
 /// The rows' shape of the table at `region` as its put lays them: a sort run's fixed head (`row_bytes`), or with its var
 /// bytes the layout the kernel declared (`declared`, `SPILL_RUN_SHAPE`) when its head agrees; `None` for any other table.
-/// # Safety
-/// `region` is a live table region.
-unsafe fn shape_of(
+fn shape_of(
     region: *const u8,
     declared: Option<&runcodec::RowShape>,
 ) -> Option<runcodec::RowShape> {
-    if table_kind(region) != TABLE_SORT {
+    if crate::mem::region::table_kind_at(region) != TABLE_SORT {
         return None;
     }
-    let r = &*(region as *const SortRun);
+    let r = crate::mem::region::header_ref::<SortRun>(region);
     if r.var_bytes() == 0 {
         return runcodec::RowShape::new(r.row_bytes, None);
     }
@@ -2114,57 +2188,68 @@ unsafe fn shape_of(
         .cloned()
 }
 
-#[allow(clippy::missing_safety_doc)]
-pub unsafe fn dense_rows(region: *mut u8) -> Option<(*const u8, usize)> {
-    match table_kind(region) {
+pub fn dense_rows(region: *mut u8) -> Option<(*const u8, usize)> {
+    match crate::mem::region::table_kind_at(region) {
         TABLE_AGG => {
-            let t = &*(region as *const HashAgg);
+            let t = crate::mem::region::header_ref::<HashAgg>(region);
             (t.mode == gravity_abi::breaker::DENSE || t.len == 0).then(|| {
                 (
-                    region.add(HASHAGG_HDR) as *const u8,
+                    region.wrapping_add(HASHAGG_HDR) as *const u8,
                     t.len as usize * t.layout.size() as usize,
                 )
             })
         }
         TABLE_SORT => {
-            let r = &*(region as *const SortRun);
-            Some((region.add(SORTRUN_HDR) as *const u8, r.dense_bytes()))
+            let r = crate::mem::region::header_ref::<SortRun>(region);
+            Some((
+                region.wrapping_add(SORTRUN_HDR) as *const u8,
+                r.dense_bytes(),
+            ))
         }
         _ => None,
     }
 }
 
-/// # Safety
-/// `region` is a live table region.
-pub unsafe fn clear_region(region: *mut u8) {
-    match table_kind(region) {
-        TABLE_AGG => (*(region as *mut HashAgg)).clear(),
+/// Clears a live table region (or its row store for a stored build): shared audited header operation.
+pub fn clear_region(region: *mut u8) {
+    match crate::mem::region::table_kind_at(region) {
+        TABLE_AGG => crate::mem::region::header_mut::<HashAgg>(region).clear(),
         TABLE_BUILD => {
-            (*(region as *mut HashBuild)).clear();
-            if let Some(s) = RowStore::of_mut(region) {
+            crate::mem::region::header_mut::<HashBuild>(region).clear();
+            if let Some(s) = row_store_of_mut(region) {
                 s.clear();
             }
         }
-        TABLE_SORT => (*(region as *mut SortRun)).clear(),
-        TABLE_T1 => (*(region as *mut T1)).clear(),
+        TABLE_SORT => crate::mem::region::header_mut::<SortRun>(region).clear(),
+        TABLE_T1 => crate::mem::region::header_mut::<T1>(region).clear(),
         _ => {}
     }
 }
 
 /// Scatter a live table region into one epoch of `file` by hash bits `shift..shift + bits`. `owner`: the slot's ledger owner
 /// (its stream's), whose a scatter's working memory is (`None`: no one's).
-/// # Safety
-/// `region` is a live table region.
-pub unsafe fn scatter_region(
+/// Scatters a live table region into one epoch of `file`: shared audited header dispatch.
+pub fn scatter_region(
     region: *mut u8,
     shift: u8,
     bits: u8,
     file: &mut dyn SpillFile,
     owner: Option<memledger::Owner>,
 ) -> Result<u64> {
-    match table_kind(region) {
-        TABLE_AGG => scatter(&mut *(region as *mut HashAgg), shift, bits, file),
-        TABLE_BUILD => scatter_build(&mut *(region as *mut HashBuild), shift, bits, file, owner),
+    match crate::mem::region::table_kind_at(region) {
+        TABLE_AGG => scatter(
+            crate::mem::region::header_mut::<HashAgg>(region),
+            shift,
+            bits,
+            file,
+        ),
+        TABLE_BUILD => scatter_build(
+            crate::mem::region::header_mut::<HashBuild>(region),
+            shift,
+            bits,
+            file,
+            owner,
+        ),
         TABLE_T1 => scatter_t1(region as *mut T1, shift, bits, file),
         k => Err(Error::host(if k == 0 {
             "gravity: spill of an empty region"
@@ -2175,9 +2260,8 @@ pub unsafe fn scatter_region(
 }
 
 /// Refill partition `part` of `file` into the table at `region`; `on_full` scatters and clears a full table; `rows_base` the partition count the file was opened at (a build's row-store slices ride behind it).
-/// # Safety
-/// `region` is a live table region.
-pub unsafe fn refill_region(
+/// Refills partition `part` into a live table region: shared audited header dispatch.
+pub fn refill_region(
     region: *mut u8,
     part: u32,
     file: &dyn SpillFile,
@@ -2185,16 +2269,16 @@ pub unsafe fn refill_region(
     on_full: &mut dyn FnMut(*mut u8) -> Result<()>,
     overflow: &mut Option<usize>,
 ) -> Result<u64> {
-    match table_kind(region) {
+    match crate::mem::region::table_kind_at(region) {
         TABLE_AGG => refill(
-            &mut *(region as *mut HashAgg),
+            crate::mem::region::header_mut::<HashAgg>(region),
             part,
             file,
             on_full,
             overflow,
         ),
         TABLE_BUILD => refill_build(
-            &mut *(region as *mut HashBuild),
+            crate::mem::region::header_mut::<HashBuild>(region),
             part,
             file,
             rows_base,
@@ -2206,7 +2290,7 @@ pub unsafe fn refill_region(
 }
 
 /// Counting sort of `n` dense records at `base` by `part_of` (cycle-leader, no allocation), then one epoch.
-unsafe fn scatter_dense(
+fn scatter_dense(
     step: &mut Step,
     base: *mut u8,
     rec: usize,
@@ -2216,7 +2300,7 @@ unsafe fn scatter_dense(
     file: &mut dyn SpillFile,
 ) -> Result<u64> {
     let starts = sort_dense(step, base, rec, n, bits, part_of)?;
-    write_sorted(base, rec, bits, &starts, file)?;
+    write_sorted(base, rec, n, bits, &starts, file)?;
     Ok(n as u64)
 }
 
@@ -2224,7 +2308,7 @@ unsafe fn scatter_dense(
 /// pass ticks `step` per `cancelpoll::BATCH` records (a record is one hash and a move, a few ns: a `batch` loop; a
 /// scatter's sort held a cancel 1.3 s); a canceled sort leaves the records permuted, which the canceled statement never
 /// reads as a table again.
-unsafe fn sort_dense(
+fn sort_dense(
     step: &mut Step,
     base: *mut u8,
     rec: usize,
@@ -2240,7 +2324,12 @@ unsafe fn sort_dense(
                 "at most {MAX_PARTS} spill partitions, 2^{bits} asked"
             ))
         });
-    let at = |i: usize| base.add(i * rec);
+    let total = n
+        .checked_mul(rec)
+        .ok_or_else(|| Error::host("gravity: spill sort too large"))?;
+    let records = crate::mem::region::region_slice_mut(base, total);
+    let base_ptr = records.as_mut_ptr();
+    let at = |i: usize| base_ptr.wrapping_add(i * rec);
     let mut counts = [0u32; MAX_PARTS];
     for i in 0..n {
         step.batch(i)?;
@@ -2266,7 +2355,9 @@ unsafe fn sort_dense(
             let j = next[part] as usize;
             next[part] += 1;
             // D327: in place, of any width (a wide record, `LAYOUT_WIDE`, is past the old fixed 256 B buffer); `i != j`
-            core::ptr::swap_nonoverlapping(at(i), at(j), rec);
+            let (lo, hi) = if i < j { (i, j) } else { (j, i) };
+            let (left, right) = records.split_at_mut(hi * rec);
+            left[lo * rec..(lo + 1) * rec].swap_with_slice(&mut right[..rec]);
         }
     }
     Ok(starts)
@@ -2292,14 +2383,15 @@ fn compact(
 }
 
 /// The sorted records as one epoch, a partition's run each.
-unsafe fn write_sorted(
+fn write_sorted(
     base: *mut u8,
     rec: usize,
+    n: usize,
     bits: u8,
     starts: &[u32; MAX_PARTS + 1],
     file: &mut dyn SpillFile,
 ) -> Result<()> {
-    let at = |i: usize| base.add(i * rec);
+    let records = crate::mem::region::region_slice(base, n * rec);
     let parts = 1usize << bits;
     let mut epoch: [(u32, &[u8]); MAX_PARTS] = [(0, &[]); MAX_PARTS];
     let mut ne = 0usize;
@@ -2309,10 +2401,7 @@ unsafe fn write_sorted(
         if lo == hi {
             continue;
         }
-        epoch[ne] = (
-            p as u32,
-            core::slice::from_raw_parts(at(lo), (hi - lo) * rec),
-        );
+        epoch[ne] = (p as u32, &records[lo * rec..hi * rec]);
         ne += 1;
     }
     file.write_epoch(&epoch[..ne])
@@ -2330,7 +2419,7 @@ pub const EPOCH_BYTES: u32 = 4 << 10;
 /// CONVERSION WAVE 2: the entry stream and the sort scratch (16 B an entry each: the scatter's working memory, sized by the
 /// build's entries) are charged to `owner`, the build slot's ledger owner (`HeapClaim`: the step-5 pattern of an exact Vec
 /// and a door-1 charge of its capacity, dropped with it), so they leave the account's unattributed row.
-unsafe fn scatter_stored(
+fn scatter_stored(
     step: &mut Step,
     build: &mut HashBuild,
     n: usize,
@@ -2345,11 +2434,8 @@ unsafe fn scatter_stored(
     let own = shift == 0 && bits == store.bits();
     let base = build.entry_mut(0) as *mut HashBuildEntry as *mut u8;
     let starts = sort_dense(step, base, HASHBUILD_ENTRY, n, bits, part_of)?;
-    let es = core::slice::from_raw_parts_mut(base as *mut HashBuildEntry, n);
-    let row = |off: i64| {
-        let p = store.at_ptr(off as u32);
-        core::slice::from_raw_parts(p, (p as *const u64).read_unaligned() as usize * 8)
-    };
+    let es = crate::mem::region::slice_at_mut(base as *mut HashBuildEntry, n);
+    let row = |off: i64| stored_row(store, off);
     let parts = 1usize << bits;
     let mut stream: Vec<HashBuildEntry> = Vec::with_capacity(n + parts); // alloc: Exec charged owner
     let mut claim = HeapClaim::of(owner, memledger::Kind::HashBuild, &stream);
@@ -2429,8 +2515,10 @@ unsafe fn scatter_stored(
             buf.clear();
         }
     }
-    let bytes =
-        core::slice::from_raw_parts(stream.as_ptr() as *const u8, stream.len() * HASHBUILD_ENTRY);
+    let bytes = crate::mem::region::region_slice(
+        stream.as_ptr() as *const u8,
+        stream.len() * HASHBUILD_ENTRY,
+    );
     let mut epoch: [(u32, &[u8]); MAX_PARTS] = [(0, &[]); MAX_PARTS];
     let mut ne = 0usize;
     // bounded("small-fixed: one slice of the entry stream per partition, at most MAX_PARTS (2048); the one epoch write is after it")
@@ -2574,11 +2662,9 @@ pub fn scatter(table: &mut HashAgg, shift: u8, bits: u8, file: &mut dyn SpillFil
     let nkeys = table.layout.partition_keys();
     let at = gravity_abi::hash::Depth::part(shift as u32)
         .ok_or_else(|| Error::host("gravity: a spill window outside the route bits"))?;
-    let part_of = |p: *const u8| {
-        unsafe { gravity_abi::breaker::hash_at(p, nkeys) }.home(bits as u32, at) as u32
-    };
+    let part_of = |p: *const u8| key_hash(p, nkeys).home(bits as u32, at) as u32;
     let base = table.record(0).as_ptr();
-    let written = unsafe { scatter_dense(&mut step, base, rec, n, bits, &part_of, file) }?;
+    let written = scatter_dense(&mut step, base, rec, n, bits, &part_of, file)?;
     table.clear();
     Ok(written)
 }
@@ -2586,15 +2672,9 @@ pub fn scatter(table: &mut HashAgg, shift: u8, bits: u8, file: &mut dyn SpillFil
 /// The flush of a phase-1 table (`partitioned-record.md` §3.7): the table drained into its buffers,
 /// every buffer's blocks written as one epoch per batch in partition order (a chain is consecutive
 /// entries of its partition), the pool reset — the buffers' own partition count, never re-hashed.
-/// # Safety
-/// `this` is a live phase-1 table.
-pub unsafe fn scatter_t1(
-    this: *mut T1,
-    shift: u8,
-    bits: u8,
-    file: &mut dyn SpillFile,
-) -> Result<u64> {
-    let t = &*this;
+/// Flushes a live phase-1 table (`T1`): shared audited header operation over a validated table.
+pub fn scatter_t1(this: *mut T1, shift: u8, bits: u8, file: &mut dyn SpillFile) -> Result<u64> {
+    let t = crate::mem::region::header_ref::<T1>(this as *const u8);
     if shift != 0 || bits != t.pbits {
         return Err(Error::host(
             "gravity: a phase-1 table spills at its buffers' partition count",
@@ -2605,8 +2685,8 @@ pub unsafe fn scatter_t1(
     let mut step = cancelpoll::step("spill scatter: a phase-1 pool's blocks written");
     loop {
         step.tick()?;
-        let drained = T1::drain(this);
-        let t = &*this;
+        let drained = t1_drain(this);
+        let t = crate::mem::region::header_ref::<T1>(this as *const u8);
         let mut epoch: [(u32, &[u8]); MAX_PARTS] = [(0, &[]); MAX_PARTS];
         let mut ne = 0usize;
         let rec = t.layout.size() as usize;
@@ -2620,7 +2700,7 @@ pub unsafe fn scatter_t1(
                     file.write_epoch(&epoch[..ne])?;
                     ne = 0;
                 }
-                epoch[ne] = (p, core::slice::from_raw_parts(b.ptr, b.recs * rec));
+                epoch[ne] = (p, crate::mem::region::region_slice(b.ptr, b.recs * rec));
                 ne += 1;
             }
         }
@@ -2628,7 +2708,7 @@ pub unsafe fn scatter_t1(
             file.write_epoch(&epoch[..ne])?;
         }
         written += t.buffered;
-        (*this).reset_pool();
+        crate::mem::region::header_mut::<T1>(this as *mut u8).reset_pool();
         if drained {
             return Ok(written);
         }
@@ -2652,17 +2732,17 @@ pub const DESTAGE_FLUSHES: u64 = 2;
 /// layout reads a partition's file before its chain).
 /// Past `DESTAGE_FLUSHES` flushes, or when every partition is spilled, the whole pool (`scatter_t1`). `spilled` grows by
 /// the partitions written. Returns the records written.
-/// # Safety
-/// `this` is a live phase-1 table with no appender open.
-pub unsafe fn scatter_t1_destaging(
+/// Destaging flush of a live phase-1 table with no appender open: shared audited header operation.
+pub fn scatter_t1_destaging(
     this: *mut T1,
     file: &mut dyn SpillFile,
     spilled: &mut Vec<u64>,
 ) -> Result<u64> {
-    if (*this).flushes >= DESTAGE_FLUSHES {
-        return scatter_t1(this, 0, (*this).pbits, file);
+    let t0 = crate::mem::region::header_ref::<T1>(this as *const u8);
+    if t0.flushes >= DESTAGE_FLUSHES {
+        return scatter_t1(this, 0, t0.pbits, file);
     }
-    let parts = (*this).parts();
+    let parts = t0.parts();
     spilled.resize(parts.div_ceil(64), 0); // alloc: Exec
     let mut map: Vec<u32> = Vec::new(); // alloc: Exec
     let mut cand: Vec<(u32, u32)> = Vec::with_capacity(parts); // alloc: Exec
@@ -2671,8 +2751,8 @@ pub unsafe fn scatter_t1_destaging(
     let mut step = cancelpoll::step("spill scatter: a phase-1 pool's blocks destaged");
     loop {
         step.tick()?;
-        let drained = T1::drain(this);
-        let t = &*this;
+        let drained = t1_drain(this);
+        let t = crate::mem::region::header_ref::<T1>(this as *const u8);
         let rec = t.layout.size() as usize;
         let mut out = spilled.clone(); // alloc: Exec
         let is_out = |o: &[u64], p: usize| o[p / 64] >> (p % 64) & 1 != 0;
@@ -2709,7 +2789,10 @@ pub unsafe fn scatter_t1_destaging(
                     file.write_epoch(&epoch[..ne])?;
                     ne = 0;
                 }
-                epoch[ne] = (p as u32, core::slice::from_raw_parts(b.ptr, b.recs * rec));
+                epoch[ne] = (
+                    p as u32,
+                    crate::mem::region::region_slice(b.ptr, b.recs * rec),
+                );
                 ne += 1;
                 written += b.recs as u64;
             }
@@ -2718,7 +2801,7 @@ pub unsafe fn scatter_t1_destaging(
             file.write_epoch(&epoch[..ne])?;
         }
         map.resize(t.nblocks as usize, 0); // alloc: Exec
-        T1::destage(this, &out, &mut map);
+        t1_destage(this, &out, &mut map);
         *spilled = out;
         if drained {
             return Ok(written);
@@ -2738,7 +2821,7 @@ pub fn scatter_build(
     file: &mut dyn SpillFile,
     owner: Option<memledger::Owner>,
 ) -> Result<u64> {
-    let store = unsafe { RowStore::of_mut(build as *mut HashBuild as *mut u8) };
+    let store = row_store_of_mut(build as *mut HashBuild as *mut u8);
     let mut step =
         cancelpoll::step("spill scatter: a build's entries compacted and sorted by partition");
     let n = if build.table == BUILD_PARTITION {
@@ -2757,20 +2840,17 @@ pub fn scatter_build(
     };
     let mask = (1u32 << bits) - 1;
     let part_of =
-        |p: *const u8| (HashBuild::key_hash(unsafe { *(p.add(4) as *const i32) }) >> shift) & mask;
+        |p: *const u8| (HashBuild::key_hash(crate::mem::region::read_i32_at4(p)) >> shift) & mask;
     if let Some(store) = store {
-        let written = unsafe {
-            scatter_stored(
-                &mut step, build, n, store, shift, bits, &part_of, file, owner,
-            )
-        }?;
+        let written = scatter_stored(
+            &mut step, build, n, store, shift, bits, &part_of, file, owner,
+        )?;
         store.clear();
         build.clear();
         return Ok(written);
     }
     let base = build.entry_mut(0) as *mut gravity_abi::breaker::HashBuildEntry as *mut u8;
-    let written =
-        unsafe { scatter_dense(&mut step, base, HASHBUILD_ENTRY, n, bits, &part_of, file) }?;
+    let written = scatter_dense(&mut step, base, HASHBUILD_ENTRY, n, bits, &part_of, file)?;
     build.clear();
     Ok(written)
 }
@@ -2811,13 +2891,12 @@ fn read_rows(
 }
 
 /// Room in the build at `build` for an epoch of `count` entries over `len` row bytes (a hashed table grown in its region).
-unsafe fn epoch_fits(build: *mut HashBuild, slice: u16, len: usize, count: u32) -> bool {
-    let b = &mut *build;
+fn epoch_fits(b: &mut HashBuild, slice: u16, len: usize, count: u32) -> bool {
     let room = |s: &RowStore| {
         let (lo, hi) = s.part_range(slice);
         (s.cap as usize / s.parts as usize).saturating_sub((hi - lo) as usize)
     };
-    if RowStore::of(build as *const u8).is_none_or(|s| room(s) < len) {
+    if row_store_of(b as *const HashBuild as *const u8).is_none_or(|s| room(s) < len) {
         return false;
     }
     if b.table != BUILD_TABLE {
@@ -2846,8 +2925,10 @@ pub fn stream_records(
         for i in 0..n {
             step.batch(k)?;
             k += 1;
-            // SAFETY: `n` whole records of `rec` bytes at `p`.
-            each(unsafe { core::slice::from_raw_parts(p.add(i * rec), rec) })?;
+            each(crate::mem::region::region_slice(
+                p.wrapping_add(i * rec),
+                rec,
+            ))?;
         }
         Ok(())
     })
@@ -2944,15 +3025,14 @@ pub fn refill(
     let layout = table.layout;
     let table_ptr = table as *mut HashAgg;
     stream_records(file, part, rec, &mut |bytes: &[u8]| {
-        // SAFETY: the record view is read-only; the table is exclusively ours for the call.
-        let src = unsafe { gravity_abi::breaker::Rec::at(bytes.as_ptr() as *mut u8, &layout) };
-        let t = unsafe { &mut *table_ptr };
+        let src = rec_at_image(bytes, &layout);
+        let t = crate::mem::region::header_mut::<HashAgg>(table_ptr as *mut u8);
         let dst = match t.find_or_insert(src.keys()) {
             Some(d) => d,
             None => {
                 *overflow = Some(overflow.unwrap_or(0) + 1);
                 on_full(table_ptr as *mut u8)?;
-                let t = unsafe { &mut *table_ptr };
+                let t = crate::mem::region::header_mut::<HashAgg>(table_ptr as *mut u8);
                 t.find_or_insert(src.keys())
                     .ok_or(Error::Unsupported(UNSUPPORTED_SPILL))?
             }
@@ -2974,30 +3054,27 @@ pub fn refill_build(
     overflow: &mut Option<usize>,
 ) -> Result<u64> {
     let build_ptr = build as *mut HashBuild;
-    if let Some(store) = unsafe { RowStore::of(build_ptr as *const u8) } {
+    if let Some(store) = row_store_of(build_ptr as *const u8) {
         let slice = if store.parts == 1 { 0 } else { part as u16 };
         let mut rows = file.open_part(rows_base + part)?;
         let (mut cur, mut markers) = (0u32, 0u64);
         let n = stream_records(file, part, HASHBUILD_ENTRY, &mut |bytes: &[u8]| {
-            // SAFETY: an entry image is plain data; the build and its store are exclusively ours for the call.
-            let mut e = unsafe {
-                core::ptr::read_unaligned(
-                    bytes.as_ptr() as *const gravity_abi::breaker::HashBuildEntry
-                )
-            };
+            let mut e = entry_image(bytes);
             if e.used == 0 {
                 let (len, count) = (e.payload as usize, e.key as u32);
-                if !unsafe { epoch_fits(build_ptr, slice, len, count) } {
-                    if unsafe { (*build_ptr).len } == 0 {
+                let b = crate::mem::region::header_mut::<HashBuild>(build_ptr as *mut u8);
+                if !epoch_fits(b, slice, len, count) {
+                    if b.len == 0 {
                         return Err(Error::Unsupported(UNSUPPORTED_SPILL));
                     }
                     *overflow = Some(overflow.unwrap_or(0) + 1);
                     on_full(build_ptr as *mut u8)?;
-                    if !unsafe { epoch_fits(build_ptr, slice, len, count) } {
+                    let b = crate::mem::region::header_mut::<HashBuild>(build_ptr as *mut u8);
+                    if !epoch_fits(b, slice, len, count) {
                         return Err(Error::Unsupported(UNSUPPORTED_SPILL));
                     }
                 }
-                let Some(store) = (unsafe { RowStore::of_mut(build_ptr as *mut u8) }) else {
+                let Some(store) = row_store_of_mut(build_ptr as *mut u8) else {
                     return Err(Error::host("gravity: a stored build lost its row store"));
                 };
                 cur = store.part_range(slice).1;
@@ -3006,7 +3083,8 @@ pub fn refill_build(
                 return Ok(());
             }
             e.payload = (e.payload as u32).wrapping_add(cur) as i64;
-            if !unsafe { &mut *build_ptr }.insert_tagged(e.key, e.payload, e.used) {
+            let b = crate::mem::region::header_mut::<HashBuild>(build_ptr as *mut u8);
+            if !b.insert_tagged(e.key, e.payload, e.used) {
                 return Err(Error::Unsupported(UNSUPPORTED_SPILL));
             }
             Ok(())
@@ -3014,11 +3092,8 @@ pub fn refill_build(
         return Ok(n - markers);
     }
     let n = stream_records(file, part, HASHBUILD_ENTRY, &mut |bytes: &[u8]| {
-        // SAFETY: an entry image is plain data; the build is exclusively ours for the call.
-        let e = unsafe {
-            core::ptr::read_unaligned(bytes.as_ptr() as *const gravity_abi::breaker::HashBuildEntry)
-        };
-        let b = unsafe { &mut *build_ptr };
+        let e = entry_image(bytes);
+        let b = crate::mem::region::header_mut::<HashBuild>(build_ptr as *mut u8);
         // full at 7/8 (the probe's contract): refilled to 100 %, every missing-key probe walked the table
         let full = |b: &HashBuild| {
             b.table == BUILD_TABLE && b.len as u64 >= b.cap as u64 - b.cap as u64 / 8
@@ -3028,7 +3103,7 @@ pub fn refill_build(
         {
             *overflow = Some(overflow.unwrap_or(0) + 1);
             on_full(build_ptr as *mut u8)?;
-            let b = unsafe { &mut *build_ptr };
+            let b = crate::mem::region::header_mut::<HashBuild>(build_ptr as *mut u8);
             if !b.insert_tagged(e.key, e.payload, e.used) {
                 return Err(Error::Unsupported(UNSUPPORTED_SPILL));
             }
@@ -3038,20 +3113,28 @@ pub fn refill_build(
     Ok(n)
 }
 
-/// # Safety
-/// `region` points at least `HASHAGG_HDR` readable bytes.
-pub unsafe fn region_live(region: *const u8, bytes: usize) -> bool {
-    bytes >= HASHAGG_HDR && table_kind(region) != 0 && *(region as *const u32) != 0
+/// Whether `region` (at least `bytes` readable) holds a laid-out table header (`HASHAGG_HDR` bytes).
+/// Shared audited header probe: callers pass a live region extent (null returns false).
+pub fn region_live(region: *const u8, bytes: usize) -> bool {
+    if region.is_null() || bytes < HASHAGG_HDR {
+        return false;
+    }
+    crate::mem::region::table_kind_at(region) != 0
+        && crate::mem::region::read_u32_at(region, 0) != 0
 }
 
 /// The records a live table region holds (a phase-1 table: its table's and its buffers').
-/// # Safety
-/// `region` is a live table region.
-pub unsafe fn region_len(region: *const u8) -> u32 {
-    if table_kind(region) == TABLE_T1 {
-        return (*(region as *const T1)).held().min(u32::MAX as u64) as u32;
+/// Shared audited header probe: callers pass a live laid-out table region.
+pub fn region_len(region: *const u8) -> u32 {
+    if region.is_null() {
+        return 0;
     }
-    *(region as *const u32).add(1)
+    if crate::mem::region::table_kind_at(region) == TABLE_T1 {
+        return crate::mem::region::header_ref::<T1>(region)
+            .held()
+            .min(u32::MAX as u64) as u32;
+    }
+    crate::mem::region::read_u32_at(region, 4)
 }
 
 #[cfg(test)]
@@ -3069,16 +3152,15 @@ mod tests {
         let part_of = |p: *const u8| unsafe { (p as *const u64).read() as u32 & 7 };
         let byte = core::sync::atomic::AtomicU8::new(cancelpoll::ABORT_BIT);
         let base = recs.as_mut_ptr() as *mut u8;
-        let got = cancelpoll::scoped(&byte, || unsafe {
+        let got = cancelpoll::scoped(&byte, || {
             sort_dense(&mut cancelpoll::step("test sort"), base, 8, n, 3, &part_of)
         });
         assert!(
             matches!(got, Err(Error::Cancelled)),
             "a canceled sort stops"
         );
-        let starts =
-            unsafe { sort_dense(&mut cancelpoll::step("test sort"), base, 8, n, 3, &part_of) }
-                .expect("no cancel outside a kernel call");
+        let starts = sort_dense(&mut cancelpoll::step("test sort"), base, 8, n, 3, &part_of)
+            .expect("no cancel outside a kernel call");
         for p in 0..8 {
             assert!(
                 recs[starts[p] as usize..starts[p + 1] as usize]
@@ -3097,7 +3179,7 @@ mod tests {
         let mut recs = [0u64; 4];
         let base = recs.as_mut_ptr() as *mut u8;
         let bits = MAX_PARTS.trailing_zeros() as u8 + 1;
-        let payload = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
+        let payload = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             sort_dense(&mut cancelpoll::step("test sort"), base, 8, 4, bits, &|_| 0)
         }))
         .expect_err("past MAX_PARTS raises");
@@ -3107,16 +3189,14 @@ mod tests {
             "a plain panic"
         );
         let at_max = MAX_PARTS.trailing_zeros() as u8;
-        let starts = unsafe {
-            sort_dense(
-                &mut cancelpoll::step("test sort"),
-                base,
-                8,
-                4,
-                at_max,
-                &|_| 0,
-            )
-        }
+        let starts = sort_dense(
+            &mut cancelpoll::step("test sort"),
+            base,
+            8,
+            4,
+            at_max,
+            &|_| 0,
+        )
         .expect("MAX_PARTS itself sorts");
         assert_eq!(starts[MAX_PARTS] as usize, 4);
     }

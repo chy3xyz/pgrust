@@ -77,19 +77,17 @@ fn runs_past_a_files_parts_chain_and_every_chained_file_goes_away() {
     let mut t = SpillTable::with_slots(1);
     t.begin_life(0);
     let n1 = 2 * MAX_RUNS + 3;
-    unsafe {
-        for i in 0..n1 {
-            let mut r = run_of(i as u64);
-            assert_eq!(
-                t.run_put(0, 1, r.as_mut_ptr() as *mut u8).unwrap(),
-                i,
-                "owner 1's run {i}"
-            );
-        }
-        for i in 0..2u64 {
-            let mut r = run_of(1_000_000 + i);
-            t.run_put(0, 2, r.as_mut_ptr() as *mut u8).unwrap();
-        }
+    for i in 0..n1 {
+        let mut r = run_of(i as u64);
+        assert_eq!(
+            t.run_put(0, 1, r.as_mut_ptr() as *mut u8).unwrap(),
+            i,
+            "owner 1's run {i}"
+        );
+    }
+    for i in 0..2u64 {
+        let mut r = run_of(1_000_000 + i);
+        t.run_put(0, 2, r.as_mut_ptr() as *mut u8).unwrap();
     }
     let s = t.stream(0);
     assert_eq!((s.total_runs(), s.total_rows()), (n1 + 2, n1 as u64 + 2));
@@ -165,11 +163,9 @@ fn runs_past_a_files_parts_chain_and_every_chained_file_goes_away() {
     // a table dropped mid-merge (an ERROR unwinding the statement, a cancel) drops them too
     let mut t = SpillTable::with_slots(1);
     t.begin_life(0);
-    unsafe {
-        for i in 0..MAX_RUNS + 1 {
-            let mut r = run_of(i as u64);
-            t.run_put(0, 0, r.as_mut_ptr() as *mut u8).unwrap();
-        }
+    for i in 0..MAX_RUNS + 1 {
+        let mut r = run_of(i as u64);
+        t.run_put(0, 0, r.as_mut_ptr() as *mut u8).unwrap();
     }
     let tok = t.merge_begin(0, 0, true).unwrap();
     t.merge_write(0, tok, &[0u8; 8]).unwrap();

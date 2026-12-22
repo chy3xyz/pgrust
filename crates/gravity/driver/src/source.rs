@@ -11,6 +11,7 @@ use crate::binding::BindingRef;
 use crate::{Error, Result};
 
 mod raw;
+pub(crate) use raw::site_source_on;
 pub use raw::{blank_site, site_source, site_source_mut};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

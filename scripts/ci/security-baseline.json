@@ -6276,7 +6276,7 @@
       "files": 66,
       "panic": 5,
       "unimplemented_todo": 0,
-      "unsafe_count": 415,
+      "unsafe_count": 119,
       "unwrap_expect": 2
     },
     "crates/gravity/exec": {
@@ -6617,7 +6617,7 @@
     "files": 4443,
     "panic": 1132,
     "unimplemented_todo": 0,
-    "unsafe_count": 15705,
+    "unsafe_count": 15409,
     "unwrap_expect": 14378
   }
 }

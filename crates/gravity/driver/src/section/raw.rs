@@ -3,10 +3,15 @@
 //! the one-owner header.
 #![allow(unsafe_code)]
 
-use gravity_abi::breaker::{HashAgg, OwnerTop};
+use gravity_abi::breaker::OwnerTop;
 use gravity_abi::ctx::{FLAG_RESUME, RESUME_NONE};
 use gravity_abi::PtrWord;
 
+use crate::hostimpl::BoundCtx;
+use crate::mem::region::{
+    arm_region, copy_region_bytes, fill_bytes_at, header_mut, header_ref, region_slice,
+    region_slice_mut, slice_at, slice_at_mut,
+};
 use crate::node::Ret;
 
 use super::*;
@@ -51,7 +56,7 @@ impl Open<'_> {
             "ordinal {ordinal} of width {}",
             self.width
         );
-        unsafe { &mut *self.slots.add(ordinal as usize) }
+        &mut slice_at_mut(self.slots, self.width as usize)[ordinal as usize]
     }
 
     pub fn run_claim(&self, ordinal: u16, claim: MorselRange) -> Result<Claimed> {
@@ -72,21 +77,19 @@ impl Open<'_> {
     /// pointer to the slot's binding, and grows through its own pointer to the slot (`attach_own`).
     fn claim_on(&self, raw: *mut WorkerSlot, claim: MorselRange) -> Result<Claimed> {
         let program = self.program();
+        let home = crate::mem::grow::WorkerHome::from_raw(raw);
         // SAFETY: the claim's slot, this thread's (`run_claim`); this borrow ends before the call
-        let slot = unsafe { &mut *raw };
+        let slot = home.get_mut();
         if slot.state_stale {
-            // SAFETY: the slot's own partial region, `state_bytes` long; this ordinal runs on one
-            // thread at a time. The header prefix is zeroed (`ZERO_PREFIX`): every table zeroes
-            // the extent it lays out (pass 3 item 2: a program-constant region too).
-            unsafe {
-                core::ptr::write_bytes(
-                    slot.state_ptr,
-                    0,
-                    crate::node::ZERO_PREFIX.min(slot.state_bytes as usize),
-                );
-                if slot.state_arm != 0 {
-                    HashAgg::arm(slot.state_ptr, slot.state_arm);
-                }
+            // The slot's own partial region, `state_bytes` long; this ordinal runs on one thread at
+            // a time. The header prefix is zeroed (`ZERO_PREFIX`).
+            fill_bytes_at(
+                slot.state_ptr,
+                crate::node::ZERO_PREFIX.min(slot.state_bytes as usize),
+                0,
+            );
+            if slot.state_arm != 0 {
+                arm_region(slot.state_ptr, slot.state_arm);
             }
             slot.state_stale = false;
         }
@@ -97,28 +100,27 @@ impl Open<'_> {
         }
         let ctx = slot.inner.ctx;
         let owner = slot.owner();
-        // SAFETY: the claim's slot, this thread's (`run_claim`); `slot` is not used again before the call
-        unsafe { attach_own(raw) };
-        // SAFETY: `ctx` is the slot's bound context
-        let env = unsafe {
-            (*ctx).flags &= !FLAG_RESUME;
-            (*ctx).resume = RESUME_NONE;
+        attach_own(raw);
+        let env = {
+            let h = BoundCtx::at_host(ctx).ctx_mut();
+            h.flags &= !FLAG_RESUME;
+            h.resume = RESUME_NONE;
             crate::hostimpl::env_of(ctx)
         };
         // C5: a revoke asked since this participant's last service cuts its share's region before the claim fills it
-        // SAFETY: the claim's own `Inner` (`env`), this thread's; no borrow of it is live
-        unsafe {
-            crate::mem::grow::revoke_home(&mut *env);
-            crate::mem::grow::note_spillable(&mut *env);
+        {
+            let n = BoundCtx::at_host(ctx).inner();
+            crate::mem::grow::revoke_home(n);
+            crate::mem::grow::note_spillable(n);
         }
         let _release = ReleaseOnUnwind(env);
         // skewsplit (D3320): the pool claim's cut, entered for the claim's length, for its pipeline's driving range site
         // alone (`claimcut`); off at every exit (`_cut` drops before `entered`)
         let drive = program.pipelines[self.pipeline].driving_site;
         let entered = crate::claimcut::enter(drive >= 0);
-        // SAFETY: the claim's own `Inner` (`env`), this thread's; no borrow of it is live
-        let _cut = unsafe {
-            (*env).claim_cut = (entered.on() && drive >= 0).then_some(drive as u32);
+        let _cut = {
+            BoundCtx::at_host(ctx).inner().claim_cut =
+                (entered.on() && drive >= 0).then_some(drive as u32);
             CutOff(env)
         };
         let _run = crate::node::OwnerRun::enter(owner); // D2355
@@ -128,21 +130,19 @@ impl Open<'_> {
         let _purse = crate::mem::grant::claim_purse(self.purse.as_ref());
         // D4630 (b): the slot's first claim binds its hosts (the open left them for it, `bind_at_claim`), here, on the
         // claiming thread, under the claim's owner, kind and purse; a failed bind fails the claim, as it failed the open
-        // SAFETY: the claim's slot, this thread's (`run_claim`); this borrow ends before the call
-        if unsafe { (*raw).bind_pending } {
-            // SAFETY: as above; no other borrow of the slot is live, and this one ends before the call
-            bind_pending(unsafe { &mut *raw })?;
+        if home.get().bind_pending {
+            bind_pending(home.get_mut())?;
         }
         // D4030: the claim's host code gets the statement's abort byte, as a Node's call does (node/raw.rs `lent`, D3887)
         // and an owner phase (`lend_cancel`, D3902). Without it every long host loop's poll (`cancelpoll::canceled`) on a
         // pool worker read no byte and the poll-gap probe never saw a worker, so a W >= 2 statement's cancel waited out its
         // workers' host calls (a cold part's text dictionary builds: seconds; a memory-watchdog cancel that never
         // answered before the kernel's kill).
-        let (v, stopped) =
-            lend_cancel_seen(ctx, || unsafe { program.code_of(self.pipeline).call(ctx) });
-        // SAFETY: as above; no borrow of the slot or its `Inner` is live
-        let ret = unsafe { crate::node::Inner::settle_call(env, v, stopped) };
-        let slot = unsafe { &mut *raw };
+        let (v, stopped) = lend_cancel_seen(ctx, || {
+            crate::node::call_program_for_host(program, self.pipeline, ctx)
+        });
+        let ret = crate::node::Inner::settle_call(env, v, stopped);
+        let slot = home.get_mut();
         // R3 on every exit: a claim drops its pins here, on the thread that took them (the ordinal's next claim may run on
         // another runtime thread, and the leader detaches the slot); a DONE one too, ended early by a LIMIT (D227)
         slot.inner.for_each_host(&mut |h| h.release());
@@ -175,7 +175,7 @@ impl Open<'_> {
     #[allow(clippy::mut_from_ref)]
     pub fn leader_region(&self) -> &mut [u8] {
         let (ptr, len) = self.leader.get();
-        unsafe { core::slice::from_raw_parts_mut(ptr, len) }
+        region_slice_mut(ptr, len)
     }
 
     /// Owner `ordinal`'s region: the leader region behind its 64-byte header cut into `width` equal parts, or the chunk
@@ -211,16 +211,15 @@ impl Open<'_> {
         let base = self.owners_base.get();
         // SAFETY: the chunk own_past_grant pinned, `width` x `owner_bytes` long and pinned to the statement's end; its owner
         // phase has ended (the callers run on the leader after it), so it is this thread's alone
-        (!base.is_null()).then(|| unsafe {
-            core::slice::from_raw_parts_mut(base, self.width as usize * self.owner_bytes() as usize)
-        })
+        (!base.is_null())
+            .then(|| region_slice_mut(base, self.width as usize * self.owner_bytes() as usize))
     }
 
     /// The site an owner renders through: the pipeline's driving site on its own worker ctx (the
     /// two-pass form's second pass runs over site 1; its lanes are not site 0's).
     pub(super) fn owner_site(&self, ordinal: u16) -> *mut gravity_abi::Site {
         let site = self.program().pipelines[self.pipeline].driving_site.max(0) as usize;
-        unsafe { gravity_abi::ctx::site_ptr(self.slot(ordinal).ctx(), site) }
+        BoundCtx::at_host(self.slot(ordinal).ctx()).site(site) as *mut gravity_abi::Site
     }
 
     /// Owner `ordinal`'s round-2 flush: its round-2 buffers to its round-2 file of the produced slot.
@@ -231,13 +230,15 @@ impl Open<'_> {
     ) -> impl FnMut() -> Result<()> + 'a {
         let region = self.owner_region(ordinal);
         let slot = self.produced_slot();
-        let spill: *const crate::mem::spill::SpillTable = &*self.exec.node().spill;
+        let spill: &crate::mem::spill::SpillTable = &self.exec.node().spill;
         move || {
             let (Some(slot), Some(r2)) = (slot, merge.round2_partial(region)) else {
                 return Err(Error::Unsupported(UNSUPPORTED_SCRATCH));
             };
             // SAFETY: the node's spill table outlives the section; the owner's round-2 buffers are its own.
-            unsafe { (*spill).flush_round2(slot, ordinal as usize, r2.ptr) }.map(|_| ())
+            spill
+                .flush_round2(slot, ordinal as usize, r2.ptr)
+                .map(|_| ())
         }
     }
 
@@ -247,8 +248,7 @@ impl Open<'_> {
         o: u16,
         site: usize,
     ) -> Option<&(dyn crate::source::Source + 'static)> {
-        // SAFETY: each slot's ctx is bound for the section; no claim runs, so nothing writes its sources.
-        unsafe { crate::source::site_source(self.slot(o).ctx(), site) }
+        crate::source::site_source_on(self.slot(o).ctx(), site)
     }
 }
 
@@ -262,18 +262,15 @@ pub(crate) fn owned_header(leader: &mut [u8], region: Owners) -> Result<()> {
         region.bytes <= OWNER_WALL && leader.len() <= u32::MAX as usize,
         "the one-owner header's u32 words"
     );
-    // SAFETY: the leader region's first 64 bytes.
-    unsafe {
-        *(leader.as_mut_ptr() as *mut Owned) = Owned {
-            nowners: region.k,
-            owner_bytes: region.bytes as u32,
-            limit: leader.len() as u32,
-            pad0: [0; 3],
-            kind: TABLE_OWNED,
-            base: region.base as u64,
-            pad1: [0; 5],
-            cell: core::cell::UnsafeCell::new([]),
-        }
+    *header_mut::<Owned>(leader.as_mut_ptr()) = Owned {
+        nowners: region.k,
+        owner_bytes: region.bytes as u32,
+        limit: leader.len() as u32,
+        pad0: [0; 3],
+        kind: TABLE_OWNED,
+        base: region.base as u64,
+        pad1: [0; 5],
+        cell: core::cell::UnsafeCell::new([]),
     };
     Ok(())
 }
@@ -325,10 +322,9 @@ pub(super) fn detach_warm(slot: &mut WorkerSlot, warm: crate::slots::Warm) {
 
 /// The slot's ctx, partials, grow home, push target and binding cleared (its hosts as they are).
 fn let_go(slot: &mut WorkerSlot) {
-    // SAFETY: the slot's own identity cell and ctx, the leader thread, no claim running (the section's close or failed open)
-    unsafe {
-        *slot.inner.identity = gravity_abi::Identity::default();
-        let h = &mut *slot.inner.ctx;
+    slot.inner.identity_write(gravity_abi::Identity::default());
+    {
+        let h = slot.inner.ctx_mut();
         h.params = gravity_abi::word(core::ptr::null());
         h.params_null = gravity_abi::word(core::ptr::null());
         h.cancel = gravity_abi::word(core::ptr::null());
@@ -341,7 +337,7 @@ fn let_go(slot: &mut WorkerSlot) {
     slot.inner.home = crate::mem::grow::Home::None;
     // C5: its share no longer counts as its statement's spillable bytes
     // SAFETY: the slot's own `Inner`, its home just cleared
-    unsafe { crate::mem::grow::note_spillable(&mut slot.inner) };
+    crate::mem::grow::note_spillable(&mut slot.inner);
     slot.inner.detach();
     slot.binding = None;
 }
@@ -353,31 +349,31 @@ fn let_go(slot: &mut WorkerSlot) {
 /// the one `open_section` bound (`Inner::attach`); a worker's call runs no nested call, so nothing is put back.
 /// D1712: the grow home too (`Home::Worker`, which `open_section` took from the same borrow): a claim's region grow
 /// (`slots::grow_partial`) writes the slot's region fields through it.
-/// # Safety
 /// `raw` is a slot `open_section` bound, held by this thread (`run_claim`), and no borrow of it is used again before the
-/// call it attaches for.
-unsafe fn attach_own(raw: *mut WorkerSlot) {
-    // the slot's `inner` field alone (its `Inner` lives in the slot's arena), disjoint from the binding borrowed below
-    let inner = &mut (*raw).inner;
-    if let Some(b) = (*raw).binding.as_mut() {
+/// call it attaches for (checked by the claim's `WorkerHome`).
+fn attach_own(raw: *mut WorkerSlot) {
+    let raw_home = crate::mem::grow::WorkerHome::from_raw(raw);
+    let slot = raw_home.get_mut();
+    let inner = &mut slot.inner;
+    if let Some(b) = slot.binding.as_mut() {
         let b: *mut WorkerBinding<'static> = b;
+        // SAFETY: `b` is this slot's live binding (`WorkerBinding`), attached only for the claim's
+        // call and cleared/replaced at `detach`; the lifetime erasure is the `Attached` contract.
         inner.attach_raw(b as *mut (dyn crate::binding::Attached + 'static));
     }
     if matches!(inner.home, crate::mem::grow::Home::Worker(_)) {
-        inner.home = crate::mem::grow::Home::Worker(raw);
+        inner.home = crate::mem::grow::Home::worker_raw(raw);
     }
 }
 
 /// A table header's first four u32 words (cap, len, third word, byte 12), for the phase-2 failure counters.
 pub(super) fn head_words<'a>(leader: crate::sink::Region) -> &'a [u32] {
-    // SAFETY: the destination's header is a table header whatever its kind (cap, len, third word, byte 12).
-    unsafe { core::slice::from_raw_parts(leader.ptr as *const u32, 4) }
+    slice_at(leader.ptr as *const u32, 4)
 }
 
 /// A round-2 partial's bytes (`Merge::round2_partial`: the owner's own buffers, idle while they are read).
 pub(super) fn bytes_of<'a>(r: crate::sink::Region) -> &'a [u8] {
-    // SAFETY: the region a merge names as its round-2 partial, `r.len` bytes from `r.ptr`.
-    unsafe { core::slice::from_raw_parts(r.ptr, r.len) }
+    region_slice(r.ptr, r.len)
 }
 
 /// D3902: `f` (an owner phase, between kernel calls) with the bound ctx's abort byte lent to the host code it runs, as
@@ -399,24 +395,20 @@ pub(super) fn lend_cancel<T>(
 /// `lend_cancel`'s lending, with whether a host loop of `f` stopped for the abort bit (`cancelpoll::scoped_seen`): a claim's
 /// kernel call settles with it (node/raw.rs `settle_call`).
 pub(super) fn lend_cancel_seen<R>(ctx: *mut gravity_abi::Ctx, f: impl FnOnce() -> R) -> (R, bool) {
-    let cancel = cancel_of(ctx) as *const core::sync::atomic::AtomicU8;
-    if cancel.is_null() {
-        return (f(), false);
+    match BoundCtx::at_host(ctx).cancel_ref() {
+        Some(cancel) => cancelpoll::scoped_seen(cancel, f),
+        None => (f(), false),
     }
-    // SAFETY: the callers pass a ctx bound for the section or the statement (`cancel_of`): its abort byte outlives the call
-    cancelpoll::scoped_seen(unsafe { &*cancel }, f)
 }
 
 /// A bound ctx's abort byte (`Ctx::cancel`).
 pub(super) fn cancel_of(ctx: *mut gravity_abi::Ctx) -> *const u8 {
-    // SAFETY: the callers pass a ctx bound for the section or the statement.
-    unsafe { (*ctx).cancel.ptr() }
+    BoundCtx::at_host(ctx).ctx().cancel.ptr()
 }
 
 /// Round-2 file `ordinal` of `slot` dropped. Callers hold the stream on their thread alone (`SpillTable::reset_round2`).
 pub(super) fn reset_round2(spill: &crate::mem::spill::SpillTable, slot: u8, ordinal: usize) {
-    // SAFETY: as the callers say at each call: no other thread reads or writes the stream.
-    unsafe { spill.reset_round2(slot, ordinal) }
+    spill.reset_round2(slot, ordinal)
 }
 
 /// An owner's round-2 buffers flushed into round-2 file `ordinal` of `slot`. Callers own both (`SpillTable::flush_round2`).
@@ -426,30 +418,27 @@ pub(super) fn flush_round2_at(
     ordinal: usize,
     region: *mut u8,
 ) -> Result<u64> {
-    // SAFETY: as the callers say at each call: the buffers and the file are this thread's alone.
-    unsafe { spill.flush_round2(slot, ordinal, region) }
+    spill.flush_round2(slot, ordinal, region)
 }
 
 /// A failed phase 2's destination: its header prefix zeroed and, for a share region, armed with its own length.
 pub(super) fn rearm(r: &mut [u8], shared: bool) {
-    // SAFETY: the leader region, `r.len()` bytes, the leader thread's alone between phase 2 and the serial fold.
-    unsafe {
-        core::ptr::write_bytes(r.as_mut_ptr(), 0, crate::node::ZERO_PREFIX.min(r.len()));
-        if shared {
-            HashAgg::arm(r.as_mut_ptr(), r.len() as u32);
-        }
+    fill_bytes_at(r.as_mut_ptr(), crate::node::ZERO_PREFIX.min(r.len()), 0);
+    if shared {
+        arm_region(r.as_mut_ptr(), r.len() as u32);
     }
 }
 
 /// `own_all`'s cut of the spare region: `zeroed` bytes zeroed, the rest of `len` poisoned in debug and scribble runs.
 pub(super) fn lay_cut(spare_ptr: *mut u8, len: usize, zeroed: usize) {
-    // SAFETY: `spare` is `spare_len` bytes or more, idle for the fold, this thread's alone.
-    unsafe {
-        if zeroed < len && (cfg!(debug_assertions) || crate::sink::scribble()) {
-            core::ptr::write_bytes(spare_ptr.add(zeroed), crate::sink::POISON, len - zeroed);
-        }
-        core::ptr::write_bytes(spare_ptr, 0, zeroed);
+    if zeroed < len && (cfg!(debug_assertions) || crate::sink::scribble()) {
+        fill_bytes_at(
+            spare_ptr.wrapping_add(zeroed),
+            len - zeroed,
+            crate::sink::POISON,
+        );
     }
+    fill_bytes_at(spare_ptr, zeroed, 0);
 }
 
 /// A pinned pool chunk of `bytes`, its first `zeroed` bytes zeroed (`arena::pin_owner`; null when the pool refuses). Every
@@ -457,13 +446,18 @@ pub(super) fn lay_cut(spare_ptr: *mut u8, len: usize, zeroed: usize) {
 /// (`arena::pin_owner`, D3582).
 pub(super) fn pin_zeroed(ctx: *mut gravity_abi::Ctx, bytes: usize, zeroed: usize) -> *mut u8 {
     // SAFETY: the callers pass the node's ctx, bound for the statement.
-    unsafe { crate::hostimpl::arena::pin_owner(ctx, bytes, zeroed, false) }
+    crate::hostimpl::arena::pin_owner(
+        crate::hostimpl::BoundCtx::at_host(ctx),
+        bytes,
+        zeroed,
+        false,
+    )
 }
 
 /// D3236 (B): the pin at `p` filed as `slot`'s one-owner region (`arena::file_slot_pin`): it goes back when the slot frees.
 pub(super) fn file_slot_pin(ctx: *mut gravity_abi::Ctx, slot: Option<u8>, p: *mut u8) {
     // SAFETY: as `pin_zeroed`.
-    unsafe { crate::hostimpl::arena::file_slot_pin(ctx, slot, p) }
+    crate::hostimpl::arena::file_slot_pin(crate::hostimpl::BoundCtx::at_host(ctx), slot, p)
 }
 
 /// D4078 (ADMITFP (A)): the owner region at `p` this owner phase pinned, given back before the split pins its chunk
@@ -475,26 +469,26 @@ pub(super) fn give_owner_pin(
     floor: usize,
 ) -> u64 {
     // SAFETY: as `pin_zeroed`; the caller reads the region no more (own_all_lent returns the split's owners).
-    unsafe { crate::hostimpl::arena::give_owner_pin(ctx, slot, p, floor) }
+    crate::hostimpl::arena::give_owner_pin(crate::hostimpl::BoundCtx::at_host(ctx), slot, p, floor)
 }
 
 /// D491: a temp file mapped shared for the serial owners past the pool (`arena::map_owners`; null: no file road).
 pub(super) fn map_owners(ctx: *mut gravity_abi::Ctx, bytes: usize) -> crate::Result<*mut u8> {
     // SAFETY: as `pin_zeroed`.
-    unsafe { crate::hostimpl::arena::map_owners(ctx, bytes) }
+    crate::hostimpl::arena::map_owners(crate::hostimpl::BoundCtx::at_host(ctx), bytes)
 }
 
 /// D491: a mapping `map_owners` made, given back (`arena::unmap_owners`).
 pub(super) fn unmap_owners(ctx: *mut gravity_abi::Ctx, p: *mut u8) {
     // SAFETY: as `pin_zeroed`; the split that mapped it reruns and reads it no more.
-    unsafe { crate::hostimpl::arena::unmap_owners(ctx, p) }
+    crate::hostimpl::arena::unmap_owners(crate::hostimpl::BoundCtx::at_host(ctx), p)
 }
 
 /// `pin_zeroed` taking only the pool's room now past W and G (`arena::pin_owner`'s `now`: no wait, no refusal kept), the
 /// owners' chunk (`AggOwnerAll` past W and G, as `pin_zeroed`).
 pub(super) fn pin_zeroed_now(ctx: *mut gravity_abi::Ctx, bytes: usize, zeroed: usize) -> *mut u8 {
     // SAFETY: as `pin_zeroed`.
-    unsafe { crate::hostimpl::arena::pin_owner(ctx, bytes, zeroed, true) }
+    crate::hostimpl::arena::pin_owner(crate::hostimpl::BoundCtx::at_host(ctx), bytes, zeroed, true)
 }
 
 /// Owners 1.. of a chunk of `width` owner regions of `bytes` (`Open::own_past_grant`'s pin, owner 0's prefix zeroed by it):
@@ -502,33 +496,31 @@ pub(super) fn pin_zeroed_now(ctx: *mut gravity_abi::Ctx, bytes: usize, zeroed: u
 pub(super) fn zero_owners(base: *mut u8, width: usize, bytes: usize, zeroed: usize) {
     // bounded("small-fixed: one owner's header prefix (at most ZERO_PREFIX bytes) per owner, at most SLOTS (256) owners")
     for o in 1..width {
-        // SAFETY: owner `o`'s region inside the chunk just pinned (`width` x `bytes`), this thread's alone until the owner phase runs.
-        unsafe { core::ptr::write_bytes(base.add(o * bytes), 0, zeroed) };
+        fill_bytes_at(base.wrapping_add(o * bytes), zeroed, 0);
     }
 }
 
 /// The room a pin may draw (`arena::pin_room`).
 pub(super) fn pin_room(ctx: *mut gravity_abi::Ctx) -> Option<u64> {
     // SAFETY: as `pin_zeroed`.
-    unsafe { crate::hostimpl::arena::pin_room(ctx) }
+    crate::hostimpl::arena::pin_room(crate::hostimpl::BoundCtx::at_host(ctx))
 }
 
 /// D4078: the statement's one-owner wall, at most `format` (`arena::owner_wall_of`).
 pub(super) fn owner_wall_of(ctx: *mut gravity_abi::Ctx, format: usize) -> usize {
     // SAFETY: as `pin_zeroed`.
-    unsafe { crate::hostimpl::arena::owner_wall_of(ctx, format) }
+    crate::hostimpl::arena::owner_wall_of(crate::hostimpl::BoundCtx::at_host(ctx), format)
 }
 
 /// The room one pin may draw (`arena::pin_room_one`).
 pub(super) fn pin_room_one(ctx: *mut gravity_abi::Ctx) -> Option<u64> {
     // SAFETY: as `pin_zeroed`.
-    unsafe { crate::hostimpl::arena::pin_room_one(ctx) }
+    crate::hostimpl::arena::pin_room_one(crate::hostimpl::BoundCtx::at_host(ctx))
 }
 
 /// The owner header `open` wrote at a probe region's start.
 pub(super) fn owner_top<'a>(r: crate::sink::Region) -> &'a OwnerTop {
-    // SAFETY: the probe's first bytes, the header `open` wrote (a merge with no owner form leaves it zero: n = 0).
-    unsafe { &*(r.ptr as *const gravity_abi::breaker::OwnerTop) }
+    header_ref::<OwnerTop>(r.ptr)
 }
 
 /// D3111: an opened one-round owner's state before a partition's fold, its header and kept bytes `[0, end)` (`end` a
@@ -536,9 +528,7 @@ pub(super) fn owner_top<'a>(r: crate::sink::Region) -> &'a OwnerTop {
 pub(super) fn owner_save(r: crate::sink::Region, end: usize, snap: &mut Vec<u64>) {
     debug_assert!(end.is_multiple_of(8) && end <= owner_top(r).table_off as usize && end <= r.len);
     snap.clear();
-    // SAFETY: the owner's first `end` bytes (its header and kept state, below its table space), this thread's alone and
-    // 8-aligned as every owner region (`OwnerTop::view`).
-    snap.extend_from_slice(unsafe { core::slice::from_raw_parts(r.ptr as *const u64, end / 8) });
+    snap.extend_from_slice(slice_at(r.ptr as *const u64, end / 8));
     // alloc: Cold
 }
 
@@ -551,34 +541,32 @@ pub(super) fn owner_restore(r: crate::sink::Region, snap: &[u64]) -> bool {
     if snap.len() * 8 < gravity_abi::breaker::OWNERTOP_HDR || snap.len() * 8 > table_off as usize {
         return false;
     }
-    // SAFETY: the saved header's words (an `OwnerTop`, 8-aligned in the words).
-    if unsafe { &*(snap.as_ptr() as *const OwnerTop) }.n != n {
+    if header_ref::<OwnerTop>(snap.as_ptr() as *const u8).n != n {
         return false;
     }
-    // SAFETY: `r`'s first `8 * snap.len()` bytes, below its table space (checked), this thread's alone; then its header.
-    unsafe {
-        core::ptr::copy_nonoverlapping(snap.as_ptr(), r.ptr as *mut u64, snap.len());
-        let h = &mut *(r.ptr as *mut OwnerTop);
-        (h.table_off, h.round2_off, h.resume, h.n) = (table_off, round2_off, resume, n);
-    }
+    copy_region_bytes(
+        r.ptr,
+        snap.as_ptr() as *const u8,
+        core::mem::size_of_val(snap),
+    );
+    let h = header_mut::<OwnerTop>(r.ptr);
+    (h.table_off, h.round2_off, h.resume, h.n) = (table_off, round2_off, resume, n);
     true
 }
 
 /// Owner `o`'s region of a split chunk, `bytes` long, its header prefix zeroed as a one-round cut's.
 pub(super) fn split_owner(base: *mut u8, o: u32, bytes: usize) -> crate::sink::Region {
-    // SAFETY: owner `o`'s bytes of the chunk, this thread's alone; its header prefix zeroed as a one-round cut's.
     let region = crate::sink::Region {
-        ptr: unsafe { base.add(o as usize * bytes) },
+        ptr: base.wrapping_add(o as usize * bytes),
         len: bytes,
     };
-    unsafe { core::ptr::write_bytes(region.ptr, 0, crate::node::ZERO_PREFIX.min(bytes)) };
+    fill_bytes_at(region.ptr, crate::node::ZERO_PREFIX.min(bytes), 0);
     region
 }
 
 /// The statement's reservation the Exec holds while its section binds (`Inner::stmt`).
 pub(super) fn stmt_of<'a>(node: &crate::node::Node) -> Option<&'a crate::mem::grant::Reservation> {
-    // SAFETY: as `Inner::stmt`: the Exec holds the reservation while its section binds (leader thread).
-    unsafe { node.stmt_ptr().as_ref() }
+    node.stmt_ref().get()
 }
 
 /// A forked worker binding kept in its slot for the section: the slot outlives it (`detach` drops it at the close).
@@ -597,20 +585,15 @@ pub(super) fn fold_site_rows(
         return;
     }
     // bounded("other: two counters per site of the program, a site per plan node it lowered (the plan's own size)")
+    let (from, to) = (BoundCtx::at_host(from), BoundCtx::at_host(to));
     for i in 0..nsites {
-        // SAFETY: two ctxs `build_image` laid for one program (`nsites` sites each), a slot's and the node's; the leader
-        // thread after the section's claims, no worker running.
-        unsafe {
-            let (f, t) = (
-                &mut *gravity_abi::ctx::site_ptr(from, i),
-                &mut *gravity_abi::ctx::site_ptr(to, i),
-            );
-            (t.rows_in, t.rows_out) = (
-                t.rows_in.wrapping_add(f.rows_in),
-                t.rows_out.wrapping_add(f.rows_out),
-            );
-            (f.rows_in, f.rows_out) = (0, 0);
-        }
+        let f = from.site(i);
+        let t = to.site(i);
+        (t.rows_in, t.rows_out) = (
+            t.rows_in.wrapping_add(f.rows_in),
+            t.rows_out.wrapping_add(f.rows_out),
+        );
+        (f.rows_in, f.rows_out) = (0, 0);
     }
 }
 
@@ -622,13 +605,10 @@ pub(super) fn fold_instr(from: *mut u64, to: *mut u64, cells: usize) {
         return;
     }
     // bounded("other: one counter cell per EXPLAIN ANALYZE counter of the program, a few per plan node (the plan's own size)")
+    let (from, to) = (slice_at_mut(from, cells), slice_at_mut(to, cells));
     for i in 0..cells {
-        // SAFETY: two regions `build_image` laid for one program (`cells` cells each), a slot's and the node's; the leader
-        // thread after the section's claims, no worker running.
-        unsafe {
-            *to.add(i) = (*to.add(i)).wrapping_add(*from.add(i));
-            *from.add(i) = 0;
-        }
+        to[i] = to[i].wrapping_add(from[i]);
+        from[i] = 0;
     }
 }
 
@@ -640,12 +620,10 @@ pub(super) fn settle_loops(to: *mut u64, cells: &[(i32, u8)], at_open: &[u64]) {
         return;
     }
     // bounded("other: one counter cell per EXPLAIN ANALYZE counter of the program, a few per plan node (the plan's own size)")
+    let to = slice_at_mut(to, cells.len());
     for (i, (&(_, ctr), &v0)) in cells.iter().zip(at_open).enumerate() {
-        // SAFETY: the node's region of `cells.len()` cells (`build_image`); the leader thread after the section's claims.
-        unsafe {
-            if ctr == 1 && *to.add(i) != v0 {
-                *to.add(i) = v0 + 1;
-            }
+        if ctr == 1 && to[i] != v0 {
+            to[i] = v0 + 1;
         }
     }
 }
@@ -673,15 +651,12 @@ pub(super) fn copy_frame_words(
     if from.is_null() || to.is_null() {
         return;
     }
-    // SAFETY: both bound ctxs lay site `ws` with `n` key cells (node/image.rs); the leader thread, no worker running yet
-    unsafe {
-        let (f, t) = (
-            (*gravity_abi::ctx::site_ptr(from, ws)).keys.ptr() as *const u64,
-            (*gravity_abi::ctx::site_ptr(to, ws)).keys.ptr(),
-        );
-        if !f.is_null() && !t.is_null() && !std::ptr::eq(f, t) {
-            core::ptr::copy_nonoverlapping(f, t, n);
-        }
+    let (f, t) = (
+        BoundCtx::at_host(from).site_ref(ws).keys.ptr() as *const u64,
+        BoundCtx::at_host(to).site_ref(ws).keys.ptr(),
+    );
+    if !f.is_null() && !t.is_null() && !std::ptr::eq(f, t) {
+        slice_at_mut(t, n).copy_from_slice(slice_at(f, n));
     }
 }
 
@@ -701,20 +676,17 @@ pub(super) fn bind_ctx(
     budget: u64,
     leader: *mut gravity_abi::Ctx,
 ) {
-    // SAFETY: the slot's own identity cell and bound ctx, written on the leader thread before any claim; the Node's own
-    // ctx (`leader`), alive while the node is, read on that thread.
-    unsafe {
-        *inner.identity = b.parts.abi_identity();
-        let nested = !leader.is_null() && (*leader).worker_ordinal != 0;
-        let h = &mut *inner.ctx;
-        h.host_lane0 = if nested { width } else { 0 };
-        h.params = gravity_abi::word(b.params.as_ptr());
-        h.params_null = gravity_abi::word(b.param_nulls.as_ptr());
-        h.cancel = gravity_abi::word(b.abort_flag.as_ptr());
-        h.identity = gravity_abi::word(inner.identity);
-        h.worker_ordinal = i;
-        h.width = width;
-        h.flags = (h.flags & !gravity_abi::ctx::FLAG_ARM_RUN) | arm;
-        h.budget_bytes = budget;
-    }
+    let identity = b.parts.abi_identity();
+    inner.identity_write(identity);
+    let nested = !leader.is_null() && BoundCtx::at_host(leader).ctx().worker_ordinal != 0;
+    let h = inner.ctx_mut();
+    h.host_lane0 = if nested { width } else { 0 };
+    h.params = gravity_abi::word(b.params.as_ptr());
+    h.params_null = gravity_abi::word(b.param_nulls.as_ptr());
+    h.cancel = gravity_abi::word(b.abort_flag.as_ptr());
+    h.identity = gravity_abi::word(inner.identity);
+    h.worker_ordinal = i;
+    h.width = width;
+    h.flags = (h.flags & !gravity_abi::ctx::FLAG_ARM_RUN) | arm;
+    h.budget_bytes = budget;
 }

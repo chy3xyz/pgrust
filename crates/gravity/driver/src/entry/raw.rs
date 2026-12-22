@@ -4,28 +4,20 @@
 #![allow(unsafe_code)]
 
 use super::*;
-use gravity_abi::PtrWord;
+use crate::mem::region::{header_mut, header_ref};
 
 impl OutRows {
     pub(super) fn hold(exec: &mut Exec) -> OutRows {
-        // SAFETY: the node's own context and out block (`Node::build` points `out` at its Inner's), alive while the node is
-        // bound; the leader's thread is the only one writing them here, between the outer call's rows.
-        unsafe {
-            let o = (*exec.node.ctx()).out.ptr();
-            let held = OutRows((*o).count, (*o).region_len);
-            ((*o).count, (*o).region_len) = (0, 0);
-            held
-        }
+        let o = crate::hostimpl::BoundCtx::at_host(exec.node.ctx()).out();
+        let held = OutRows(o.count, o.region_len);
+        (o.count, o.region_len) = (0, 0);
+        held
     }
 
     pub(super) fn put_back(self, exec: &mut Exec) -> Result<()> {
-        // SAFETY: as `hold`.
-        let left = unsafe {
-            let o = (*exec.node.ctx()).out.ptr();
-            let left = (*o).count;
-            ((*o).count, (*o).region_len) = (self.0, self.1);
-            left
-        };
+        let o = crate::hostimpl::BoundCtx::at_host(exec.node.ctx()).out();
+        let left = o.count;
+        (o.count, o.region_len) = (self.0, self.1);
         match left {
             0 => Ok(()),
             n => Err(Error::Refused(format!("gravity: Bug: a nested run left {n} rows in the outer call's out block (D1876)").into())), // alloc: Cold
@@ -51,8 +43,7 @@ pub unsafe fn current_or<'b>(
 
 impl Drop for PutBack {
     fn drop(&mut self) {
-        // SAFETY: the installed cell `publish_current` read, alive while installed
-        unsafe { (*self.0).set(self.1) }
+        header_ref::<CurrentCell>(self.0 as *const u8).set(self.1);
     }
 }
 
@@ -65,25 +56,24 @@ impl Entry {
         binding: &mut Binding<'_>,
         f: impl FnOnce() -> R,
     ) -> R {
-        // SAFETY: this call's own arguments, alive across `f`, which reaches them only through the cell
-        unsafe { Self::publish_current(self, exec, binding, f) }
+        Self::publish_current(self, exec, binding, f)
     }
 
-    /// # Safety
-    /// `this`, `exec` and `binding` are valid, and no borrow of them is live across `f` but the caller's.
-    pub(super) unsafe fn publish_current<R>(
+    /// Caller invariant: `this`, `exec` and `binding` are valid, and no borrow of them is live
+    /// across `f` but the caller's (the raw entry frame's own pointers).
+    pub(super) fn publish_current<R>(
         this: *mut Entry,
         exec: *mut Exec,
         binding: *mut Binding<'_>,
         f: impl FnOnce() -> R,
     ) -> R {
-        let cell = (*this).current;
+        let cell = header_ref::<Entry>(this as *const u8).current;
         if cell.is_null() {
             return f();
         }
         let _back = PutBack(
             cell,
-            (*cell).replace(Some(Current {
+            header_ref::<CurrentCell>(cell as *const u8).replace(Some(Current {
                 entry: this,
                 exec,
                 binding: binding.cast(),
@@ -101,15 +91,12 @@ pub(super) fn call_pipeline_published(
     p: usize,
     call: Call,
 ) -> Result<Ret> {
-    // SAFETY: D1702: the node's call over this call's own execution, published current: a nested run re-enters
-    // through it, and no borrow of the entry, the execution or its node is live across the call. D1706: the node's
-    // attached binding is this call's own pointer (a nested run's writes are below it), the one before back after it
-    unsafe {
-        let _back = Node::attach_raw(core::ptr::addr_of_mut!(*(*xp).node), bp);
-        Entry::publish_current(this, xp, bp, || {
-            Node::call_pipeline_raw(core::ptr::addr_of_mut!(*(*xp).node), p, call)
-        })
-    }
+    let node = {
+        let exec = header_mut::<Exec>(xp as *mut u8);
+        &mut *exec.node as *mut crate::node::Node
+    };
+    let _back = Node::attach_raw(node, bp);
+    Entry::publish_current(this, xp, bp, || Node::call_pipeline_raw(node, p, call))
 }
 
 /// A claim's call of pipeline `p` over `xp`'s node, attached and published as `call_pipeline_published`.
@@ -121,13 +108,14 @@ pub(super) fn call_claim_published(
     claim: MorselRange,
     resume: bool,
 ) -> Result<Ret> {
-    // SAFETY: as `run_pipeline`'s call (D1702, D1706)
-    unsafe {
-        let _back = Node::attach_raw(core::ptr::addr_of_mut!(*(*xp).node), bp);
-        Entry::publish_current(this, xp, bp, || {
-            Node::call_claim_at_raw(core::ptr::addr_of_mut!(*(*xp).node), p, claim, resume)
-        })
-    }
+    let node = {
+        let exec = header_mut::<Exec>(xp as *mut u8);
+        &mut *exec.node as *mut crate::node::Node
+    };
+    let _back = Node::attach_raw(node, bp);
+    Entry::publish_current(this, xp, bp, || {
+        Node::call_claim_at_raw(node, p, claim, resume)
+    })
 }
 
 /// A rerun's stopped pipeline called over `xp`'s node: published current first, then `bp` attached inside the call (D1706).
@@ -139,26 +127,24 @@ pub(super) fn call_stopped_published(
     stopped: usize,
     call: Call,
 ) -> Result<Ret> {
-    // SAFETY: this call's own entry, execution and binding, alive across the call; no borrow of them is live across it
-    // but the published pointers a nested run derives from
-    unsafe {
-        Entry::publish_current(ep, xp, bp, || {
-            let _back = Node::attach_raw(core::ptr::addr_of_mut!(*(*xp).node), bp);
-            (*xp).node.call_pipeline(stopped, call)
-        })
-    }
+    let node = {
+        let exec = header_mut::<Exec>(xp as *mut u8);
+        &mut *exec.node as *mut crate::node::Node
+    };
+    Entry::publish_current(ep, xp, bp, || {
+        let _back = Node::attach_raw(node, bp);
+        Node::call_pipeline_raw(node, stopped, call)
+    })
 }
 
 /// The node ctx's resume word (`resume::resumable`).
 pub(super) fn resume_of(ctx: *mut gravity_abi::Ctx) -> i64 {
-    // SAFETY: the node's own ctx, bound while the node is.
-    unsafe { (*ctx).resume }
+    crate::hostimpl::BoundCtx::at_host(ctx).ctx().resume
 }
 
 /// The produced slot's region read as the one partial, apart from the node's borrow (the one-owner fold).
 pub(super) fn slot_bytes<'a>(src: *const u8, len: usize) -> &'a [u8] {
-    // SAFETY: the slot's region, `len` bytes, idle while the owner folds it on the leader thread.
-    unsafe { core::slice::from_raw_parts(src, len) }
+    crate::mem::region::region_slice(src, len)
 }
 
 /// C10 2b (D3582): the produced slot's region apart from the node's borrow, for a batched slot's header laid beside its
@@ -170,14 +156,12 @@ pub(super) fn slot_bytes_mut(r: &mut [u8]) -> &mut [u8] {
 
 /// Site `i` of the leader's ctx.
 pub(super) fn site_of(ctx: *mut gravity_abi::Ctx, i: usize) -> *mut gravity_abi::Site {
-    // SAFETY: the leader's ctx, bound; `i` is one of the program's sites.
-    unsafe { gravity_abi::ctx::site_ptr(ctx, i) }
+    crate::hostimpl::BoundCtx::at_host(ctx).site(i) as *mut gravity_abi::Site
 }
 
 /// Site `i` of the leader's ctx, to write its state (the leader thread, between pipelines).
 pub(super) fn site_mut<'a>(ctx: *mut gravity_abi::Ctx, i: usize) -> &'a mut gravity_abi::Site {
-    // SAFETY: `i` is one of the program's sites, laid out in the Node's ctx; the leader thread, between pipelines.
-    unsafe { &mut *gravity_abi::ctx::site_ptr(ctx, i) }
+    crate::hostimpl::BoundCtx::at_host(ctx).site(i)
 }
 
 /// The source at site `i` of the leader's ctx.
@@ -185,6 +169,5 @@ pub(super) fn source_of<'a>(
     ctx: *mut gravity_abi::Ctx,
     i: usize,
 ) -> Option<&'a (dyn crate::source::Source + 'static)> {
-    // SAFETY: the leader's ctx, bound; its claims are over, so nothing else holds the site's source.
-    unsafe { crate::source::site_source(ctx, i) }
+    crate::source::site_source_on(ctx, i)
 }

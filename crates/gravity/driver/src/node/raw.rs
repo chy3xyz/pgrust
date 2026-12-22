@@ -3,11 +3,15 @@
 //! words, sites and partials, and the slot regions' views, lays and scatters.
 #![allow(unsafe_code)]
 
-use gravity_abi::breaker::HashAgg;
 use gravity_abi::ctx::{FLAG_LATER_CLAIM, FLAG_RESUME, RESUME_NONE};
 use gravity_abi::status::Status;
 use gravity_abi::PtrWord;
 
+use crate::hostimpl::BoundCtx;
+use crate::mem::region::{
+    arm_region, fill_bytes_at, header_mut, header_ref, region_slice_mut, slice_at, slice_at_mut,
+    table_kind_at,
+};
 use crate::mem::spill::region_live;
 
 use super::*;
@@ -31,10 +35,11 @@ impl StmtRef {
         StmtRef(r.map(NonNull::from))
     }
 
-    pub(crate) fn get(&self) -> Option<&crate::mem::grant::Reservation> {
-        // SAFETY: the constructor contract (`from_ref`) binds this pointer to the statement
-        // reservation that outlives the `Inner` holding it (`Entry::start` sets, `release` clears).
-        self.0.map(|p| unsafe { p.as_ref() })
+    pub(crate) fn get<'a>(&self) -> Option<&'a crate::mem::grant::Reservation> {
+        // The constructor contract (`from_ref`) binds this pointer to the statement reservation
+        // that outlives the `Inner` holding it (`Entry::start` sets, `release` clears).
+        self.0
+            .map(|p| header_ref::<crate::mem::grant::Reservation>(p.as_ptr() as *const u8))
     }
 }
 
@@ -48,8 +53,7 @@ impl Node {
 
 impl Drop for AttachBack {
     fn drop(&mut self) {
-        // SAFETY: the node `Node::attach_raw` was given, alive while this guard lives (its contract)
-        unsafe { (&mut *self.0).inner.attached = self.1 }
+        header_mut::<Node>(self.0 as *mut u8).inner.attached = self.1;
     }
 }
 
@@ -85,9 +89,7 @@ impl Node {
         // SAFETY: the leader's own slot region, on the leader's thread, no producer writing it (the section's jobs ended)
         // one exact draw of the owners' counted need (`grow::commit_exact`), never the past-G grow road
         if new > len
-            && unsafe {
-                crate::mem::grow::commit_exact(&mut r.buf, r.ptr, new, Some(&mut inner.w), stmt)
-            }
+            && crate::mem::grow::commit_exact(&mut r.buf, r.ptr, new, Some(&mut inner.w), stmt)
         {
             r.bytes = new as u32;
         }
@@ -132,9 +134,9 @@ impl Node {
     /// index.
     pub(crate) fn put_own_run(&mut self, slot: u8) -> Result<u32> {
         let ptr = self.slots[slot as usize].ptr;
-        // SAFETY: `sealed_fixed_run` held at the caller: the run's rows are its put form (dense, no var copies), and no
-        // reader has begun (each consumer of the slot is unopened); the leader thread between calls
-        unsafe { self.spill.run_put(slot, 0, ptr) }
+        // `sealed_fixed_run` held at the caller: the run's rows are its put form (dense, no var copies),
+        // and no reader has begun (each consumer of the slot is unopened); the leader thread between calls.
+        self.spill.run_put(slot, 0, ptr)
     }
 
     /// The node's counter region (`ProgramBlock.instr`), null for a plain program: a section's close sums each worker
@@ -150,7 +152,7 @@ impl Node {
             return &[];
         }
         // SAFETY: an exec region of `program.instr.len()` cells in the node's arena (`build_image`).
-        unsafe { core::slice::from_raw_parts(p, self.program.instr.len()) }
+        slice_at(p, self.program.instr.len())
     }
 
     /// D3500: this recheck node's counts the statement keeps, added into the stopped node's counter region `to` (its
@@ -166,17 +168,13 @@ impl Node {
         if to.is_null() || from.len() != cells.len() {
             return;
         }
-        let add = |i: usize, v: u64| {
-            // SAFETY: the stopped node's region of `cells.len()` cells (`build_image`, the same program), on the leader's
-            // thread: its run is stopped at the recheck, no section of it running.
-            unsafe { *to.add(i) = (*to.add(i)).wrapping_add(v) }
-        };
+        let dst = slice_at_mut(to, cells.len());
         for (i, (&(node, ctr), &v)) in cells.iter().zip(from).enumerate() {
             match ctr {
-                15..=17 => add(i, v),
+                15..=17 => dst[i] = dst[i].wrapping_add(v),
                 29 if v > 1 => {
                     if let Some(j) = cells.iter().position(|&c| c == (node, 30)) {
-                        add(j, v - 1);
+                        dst[j] = dst[j].wrapping_add(v - 1);
                     }
                 }
                 _ => {}
@@ -185,7 +183,7 @@ impl Node {
     }
 
     pub fn site_pos(&self, i: usize) -> ScanPos {
-        unsafe { (*site_ptr(self.inner.ctx, i)).pos }
+        BoundCtx::at_host(self.inner.ctx).site_ref(i).pos
     }
 
     /// D3580: the row the statement's emit pipeline last took from the source site it drives, as the last call left it:
@@ -227,8 +225,7 @@ impl Node {
             "site {i} of {}",
             self.program.sites.len()
         );
-        // SAFETY: one of the program's sites, laid out by `build` in the node's ctx; read on the leader thread.
-        unsafe { (*site_ptr(self.inner.ctx, i)).rows_out }
+        BoundCtx::at_host(self.inner.ctx).site_ref(i).rows_out
     }
 
     /// Breaker slot `slot`'s region: the leader's table (the merge target, what a
@@ -240,7 +237,7 @@ impl Node {
         if r.ptr.is_null() {
             return &mut [];
         }
-        unsafe { core::slice::from_raw_parts_mut(r.ptr, r.bytes as usize) }
+        region_slice_mut(r.ptr, r.bytes as usize)
     }
 
     /// After producer `p` ran: the seal (`seal_spill`), or for an arm that continues (D393b) its leader's records scattered
@@ -257,27 +254,25 @@ impl Node {
         let region = self.slot_region(slot);
         let (ptr, len) = (region.as_mut_ptr(), region.len());
         // SAFETY: the slot's own region, opened (its header prefix zeroed), `len` bytes; the leader thread between claims.
-        if len < gravity_abi::breaker::HASHAGG_HDR
-            || unsafe { crate::mem::spill::region_live(ptr, len) }
-        {
+        if len < gravity_abi::breaker::HASHAGG_HDR || region_live(ptr, len) {
             return;
         }
         let limit = len.min(u32::MAX as usize) as u32;
+        // SAFETY: the slot's own live zeroed region (`len >= HASHAGG_HDR`, not yet live) on the
+        // leader thread; `T1::at` lays its phase-1 header in place.
         unsafe { gravity_abi::breaker::T1::at(ptr, layout, pbits, bytes, limit) };
     }
 
     pub fn identity(&self) -> Identity {
-        unsafe { *self.inner.identity }
+        self.inner.identity_read()
     }
 
     /// D1706: `b`, a call's own pointer to the bound binding, attached for the call (`Inner::attach_raw`); the one before
-    /// back when the guard drops, every exit: a nested run's call (M8, through `Entry`'s current execution) attaches its
-    /// own over the outer call's, so the outer call's settle writes through its own pointer again, never an ended call's.
-    /// # Safety
-    /// `this` is a valid node and `b` the binding it is bound to, both alive while the guard lives, and no borrow of the
-    /// node is live across the guard but through `this`.
-    pub(crate) unsafe fn attach_raw(this: *mut Node, b: *mut Binding<'_>) -> AttachBack {
-        let n = &mut *this;
+    /// back when the guard drops, every exit. Caller invariant: `this` is a valid node and `b` the
+    /// binding it is bound to, both alive while the guard lives, and no borrow of the node is live
+    /// across the guard but through `this` (the raw entry-frame receiver).
+    pub(crate) fn attach_raw(this: *mut Node, b: *mut Binding<'_>) -> AttachBack {
+        let n = header_mut::<Node>(this as *mut u8);
         let before = n.inner.attached;
         n.inner.attach_raw(b as *mut (dyn Attached + '_));
         AttachBack(this, before)
@@ -293,12 +288,9 @@ impl Node {
             "repoint_params on a {:?} node",
             self.state
         );
-        // SAFETY: the node is bound, so `ctx` is its live context (as `apply` wrote it); only the pointers change
-        unsafe {
-            let h = &mut *self.inner.ctx;
-            h.params = gravity_abi::word(params.as_ptr());
-            h.params_null = gravity_abi::word(nulls.as_ptr());
-        }
+        let h = self.inner.ctx_mut();
+        h.params = gravity_abi::word(params.as_ptr());
+        h.params_null = gravity_abi::word(nulls.as_ptr());
     }
 
     /// `call_claim`, or (D824, `resume`) the same claim re-entered where its call stopped with `BuildWait`: the resume
@@ -309,23 +301,22 @@ impl Node {
         claim: MorselRange,
         resume: bool,
     ) -> Result<Ret> {
-        // SAFETY: this call's own node
-        unsafe { Self::call_claim_at_raw(self, pipeline, claim, resume) }
+        Self::call_claim_at_raw(self, pipeline, claim, resume)
     }
 
     /// `call_claim_at` over a raw receiver (D1702, D1744's form): the kernel's hosts may re-enter the runner (an M8 nested
     /// run, through `Entry`'s current execution) and write this node (its nest count, lanes, holds, slots): no `&mut Node`
     /// is live across the call.
-    /// # Safety
-    /// `this` is a valid node, and no borrow of it is live across the call but through `this`.
-    pub(crate) unsafe fn call_claim_at_raw(
+    /// Caller invariant: `this` is a valid node, and no borrow of it is live across the call but
+    /// through `this` (the raw entry-frame receiver; writes go through the checked ctx/Node views).
+    pub(crate) fn call_claim_at_raw(
         this: *mut Node,
         pipeline: usize,
         claim: MorselRange,
         resume: bool,
     ) -> Result<Ret> {
         let (ctx, program, owner) = {
-            let n = &mut *this;
+            let n = header_mut::<Node>(this as *mut u8);
             assert_eq!(n.state, NodeState::Bound, "call on a {:?} node", n.state);
             let ctx = n.inner.ctx;
             let arm = n.arm_flag(pipeline) | n.pending_flags(pipeline);
@@ -334,12 +325,13 @@ impl Node {
             } else {
                 0
             };
-            (*ctx).flags = arm | later | if resume { FLAG_RESUME } else { 0 };
-            (*ctx).claim = claim;
+            let h = BoundCtx::at_host(ctx).ctx_mut();
+            h.flags = arm | later | if resume { FLAG_RESUME } else { 0 };
+            h.claim = claim;
             if !resume {
-                (*ctx).resume = RESUME_NONE;
-                (*ctx).arena_cur = gravity_abi::word(n.inner.scratch);
-                (*ctx).arena_end = gravity_abi::word(n.inner.scratch_end);
+                h.resume = RESUME_NONE;
+                h.arena_cur = gravity_abi::word(n.inner.scratch);
+                h.arena_end = gravity_abi::word(n.inner.scratch_end);
                 // a fresh Call rewinds the chunk pool with the window (a kernel that grows the arena per
                 // claim would otherwise take a chunk per claim on the serial arm: tier 3's gather columns)
                 n.inner.chunk_next = n.inner.pinned;
@@ -348,20 +340,23 @@ impl Node {
         };
         let _run = OwnerRun::enter(owner); // D2355
                                            // G1-B: the regions the call draws count under its pipeline's breaker kind in the ledger's per-kind split
-        let _kind = memledger::with_kind(crate::mem::region::pipeline_kind(&*program, pipeline));
-        (*this).swept.set(false);
-        let (v, stopped) = lent(ctx, || (*program).code_of(pipeline).call(ctx));
+        let _kind = memledger::with_kind(crate::mem::region::pipeline_kind(
+            header_ref::<gravity_program::Program>(program as *const u8),
+            pipeline,
+        ));
+        header_mut::<Node>(this as *mut u8).swept.set(false);
+        let (v, stopped) = lent(ctx, || call_program(program, pipeline, ctx));
         // D3586: the call's (and a nested run's inside it) site words may be live again
-        (*this).swept.set(false);
+        header_mut::<Node>(this as *mut u8).swept.set(false);
         // `ctx` is bound (the call above ran on it)
         let r = Inner::settle_call(crate::hostimpl::env_of(ctx), v, stopped);
-        let n = &mut *this;
+        let n = header_mut::<Node>(this as *mut u8);
         n.fold_grows(pipeline);
         // D824: a BuildWait keeps the claim and the sources' pins: the same claim resumes after the build
         if matches!(r, Ok(Ret::BuildWait { .. })) {
             return r;
         }
-        (*ctx).claim = MorselRange::ALL;
+        BoundCtx::at_host(ctx).ctx_mut().claim = MorselRange::ALL;
         // M8 (RT-1): a nested member's stop keeps every pin: the outer call's row still reads its own (`Node::nest`)
         if !matches!(r, Ok(Ret::Done)) && n.nested == 0 {
             n.inner.for_each_host(&mut |h| h.release());
@@ -372,52 +367,50 @@ impl Node {
     /// D824: every host's hold released (a `BuildWait`'s kept pins, when the build it waited for failed or was cancelled).
     pub(crate) fn release_hosts(&mut self) {
         self.inner.for_each_host(&mut |h| h.release());
-        unsafe { (*self.inner.ctx).claim = MorselRange::ALL };
+        self.inner.ctx_mut().claim = MorselRange::ALL;
     }
 
     pub fn call_pipeline(&mut self, pipeline: usize, call: Call) -> Result<Ret> {
-        // SAFETY: this call's own node
-        unsafe { Self::call_pipeline_raw(self, pipeline, call) }
+        Self::call_pipeline_raw(self, pipeline, call)
     }
 
     /// `call_pipeline` over a raw receiver, as `call_claim_at_raw` (D1702).
-    /// # Safety
-    /// `this` is a valid node, and no borrow of it is live across the call but through `this`.
-    pub(crate) unsafe fn call_pipeline_raw(
-        this: *mut Node,
-        pipeline: usize,
-        call: Call,
-    ) -> Result<Ret> {
+    /// Caller invariant: `this` is a valid node, and no borrow of it is live across the call but
+    /// through `this`.
+    pub(crate) fn call_pipeline_raw(this: *mut Node, pipeline: usize, call: Call) -> Result<Ret> {
         let (ctx, program, owner) = {
-            let n = &mut *this;
+            let n = header_mut::<Node>(this as *mut u8);
             assert_eq!(n.state, NodeState::Bound, "call on a {:?} node", n.state);
             let ctx = n.inner.ctx;
             n.inner.out.cap = call.out_cap as i64;
             let arm = n.arm_flag(pipeline);
-            (*ctx).flags =
-                arm | n.pending_flags(pipeline) | if call.resume { FLAG_RESUME } else { 0 };
+            let h = BoundCtx::at_host(ctx).ctx_mut();
+            h.flags = arm | n.pending_flags(pipeline) | if call.resume { FLAG_RESUME } else { 0 };
             if !call.resume {
-                (*ctx).resume = RESUME_NONE;
-                (*ctx).arena_cur = gravity_abi::word(n.inner.scratch);
-                (*ctx).arena_end = gravity_abi::word(n.inner.scratch_end);
+                h.resume = RESUME_NONE;
+                h.arena_cur = gravity_abi::word(n.inner.scratch);
+                h.arena_end = gravity_abi::word(n.inner.scratch_end);
                 n.inner.chunk_next = n.inner.pinned;
                 // D2378: a pipeline call is no claim: its sources run whole. Run nested inside a claim's call (an eager
                 // Init's reader runs by claims, D1035 step 2; its members run at its first read), a member's range source
                 // read that claim at its open and scanned only the reader's blocks; `hold` keeps the claim, `reattach` puts it back
-                (*ctx).claim = MorselRange::ALL;
+                h.claim = MorselRange::ALL;
             }
             (ctx, Arc::as_ptr(&n.program), n.inner.block.owner.ptr())
         };
         let _run = OwnerRun::enter(owner); // D2355
                                            // G1-B: the regions the call draws count under its pipeline's breaker kind in the ledger's per-kind split
-        let _kind = memledger::with_kind(crate::mem::region::pipeline_kind(&*program, pipeline));
-        (*this).swept.set(false);
-        let (v, stopped) = lent(ctx, || (*program).code_of(pipeline).call(ctx));
+        let _kind = memledger::with_kind(crate::mem::region::pipeline_kind(
+            header_ref::<gravity_program::Program>(program as *const u8),
+            pipeline,
+        ));
+        header_mut::<Node>(this as *mut u8).swept.set(false);
+        let (v, stopped) = lent(ctx, || call_program(program, pipeline, ctx));
         // D3586: the call's (and a nested run's inside it) site words may be live again
-        (*this).swept.set(false);
+        header_mut::<Node>(this as *mut u8).swept.set(false);
         // `ctx` is bound (the call above ran on it)
         let r = Inner::settle_call(crate::hostimpl::env_of(ctx), v, stopped);
-        (*this).fold_grows(pipeline);
+        header_mut::<Node>(this as *mut u8).fold_grows(pipeline);
         r
     }
 }
@@ -425,15 +418,64 @@ impl Node {
 /// D3887: a kernel call with the statement's abort byte (the ctx's `cancel`) lent to the host code it runs: a long host
 /// loop (a dictionary build, the part cache's trim) polls it per frame / chunk / part (`cancelpoll::canceled`), as the
 /// kernel's back-edges poll it between host calls. C9: with whether such a loop stopped for the abort bit (`settle_call`).
-/// # Safety
-/// `ctx` is bound: its `cancel` is null or a live abort byte.
+/// Safe on a bound host ctx view: `cancel_ref` returns the live abort byte or none.
 #[inline(always)]
-unsafe fn lent<R>(ctx: *mut gravity_abi::Ctx, call: impl FnOnce() -> R) -> (R, bool) {
-    let cancel = (*ctx).cancel.ptr() as *const core::sync::atomic::AtomicU8;
-    if cancel.is_null() {
-        return (call(), false);
+fn lent<R>(ctx: *mut gravity_abi::Ctx, call: impl FnOnce() -> R) -> (R, bool) {
+    match BoundCtx::at_host(ctx).cancel_ref() {
+        Some(cancel) => cancelpoll::scoped_seen(cancel, call),
+        None => (call(), false),
     }
-    cancelpoll::scoped_seen(&*cancel, call)
+}
+
+/// Run the lowered program's pipeline `pipeline` over the bound `ctx`: the one audited code-call
+/// boundary (`Code::call`'s unsafe fn pointer). `program` is the Node's live `Arc<Program>` pointer.
+#[inline]
+pub(crate) fn call_program_for_host(
+    program: &gravity_program::Program,
+    pipeline: usize,
+    ctx: *mut gravity_abi::Ctx,
+) -> i64 {
+    call_program(program as *const _, pipeline, ctx)
+}
+
+#[inline]
+fn call_program(
+    program: *const gravity_program::Program,
+    pipeline: usize,
+    ctx: *mut gravity_abi::Ctx,
+) -> i64 {
+    // SAFETY: `program` is `Arc::as_ptr(&Node.program)` (the Node holds the Arc for the whole call,
+    // including reentry), and `ctx` is its bound context (`build_image`/bind).
+    unsafe { (*program).code_of(pipeline).call(ctx) }
+}
+
+/// Erase the borrow lifetime of a `*mut (dyn Attached + '_)` bound binding pointer for storage in
+/// `Inner.attached`: shared audited lifetime-erasure boundary (`Inner::attach`/`attach_raw`
+/// clear/replace it before the binding drops).
+#[inline]
+fn erase_attached<'a>(p: *mut (dyn Attached + 'a)) -> *mut (dyn Attached + 'static) {
+    // SAFETY: the caller holds `b` only during the bound call/section (`Entry` attaches it and
+    // `detach`/settle clears or replaces it before the binding's borrow ends).
+    unsafe { core::mem::transmute(p) }
+}
+
+/// The push host word (`ProgramBlock.push`) called for the pre-error rows of a stopped call:
+/// shared audited host-call boundary (`build_image`/bind installed a live `PushFn`; ctx was checked
+/// non-null by the caller).
+#[inline]
+fn call_push(push: gravity_abi::program::PushFn, ctx: *mut gravity_abi::Ctx) -> i64 {
+    // SAFETY: `push` is the live bound push host and `ctx` the node's live bound context (checked
+    // non-null before this call).
+    unsafe { push.map_or(-1, |f| f(ctx)) }
+}
+
+/// The attached binding behind a live `NonNull<dyn Attached>` (`Inner::attach`/`attach_raw`
+/// stored it for the current bound call and clears/replaces it at detach/settle).
+#[inline]
+fn attached_ref<'a>(mut p: NonNull<dyn Attached + 'static>) -> &'a mut (dyn Attached + 'static) {
+    // SAFETY: the pointer is the live binding attached for the call (`Inner::attach`/`attach_raw`);
+    // `Inner::detach` clears it before the binding drops, and the owner thread is the sole user.
+    unsafe { p.as_mut() }
 }
 
 impl Inner {
@@ -448,27 +490,28 @@ impl Inner {
         (self.block.push, self.block.sink) = (gravity_abi::word(push), gravity_abi::word(sink));
         self.pushed = 0;
         let p = b as *mut (dyn Attached + '_);
-        let p: *mut (dyn Attached + 'static) = unsafe { core::mem::transmute(p) };
-        self.attached = NonNull::new(p);
+        self.attached = NonNull::new(erase_attached(p));
     }
 
     /// D1706: the binding kept for settle re-pointed at `b`, a call's own pointer to the binding `attach` bound (the same
     /// push target): the pointer from `Node::apply`'s borrow lost its access to every later `&mut` borrow of the binding.
-    /// # Safety
-    /// `b` is the bound binding, alive while attached.
-    pub(crate) unsafe fn attach_raw(&mut self, b: *mut (dyn Attached + '_)) {
-        let p: *mut (dyn Attached + 'static) = core::mem::transmute(b);
-        self.attached = NonNull::new(p);
+    /// Caller invariant: `b` is the bound binding, alive while attached.
+    pub(crate) fn attach_raw(&mut self, b: *mut (dyn Attached + '_)) {
+        self.attached = NonNull::new(erase_attached(b));
     }
 
     #[cold]
     fn bare_error(&self) -> String {
-        let c = unsafe { &*self.ctx };
+        let c = self.ctx_ref();
+        let cx = BoundCtx::at_host(self.ctx);
         let pos: String = (0..self.descs.len())
             .map(|i| {
-                format!("{}{}:{:?}", if i > 0 { " " } else { "" }, i, unsafe {
-                    (*site_ptr(self.ctx, i)).pos
-                })
+                format!(
+                    "{}{}:{:?}",
+                    if i > 0 { " " } else { "" },
+                    i,
+                    cx.site_ref(i).pos
+                )
             })
             .collect(); // alloc: Cold
         format!(
@@ -490,13 +533,11 @@ impl Inner {
             (o.region.ptr(), o.region_cap as usize),
             (
                 self.scratch,
-                self.scratch_end as usize - self.scratch as usize,
+                (self.scratch_end as usize).saturating_sub(self.scratch as usize),
             ),
         ];
         for (p, n) in spans {
-            if !p.is_null() && n > 0 {
-                unsafe { core::ptr::write_bytes(p, crate::sink::POISON, n) };
-            }
+            fill_bytes_at(p, n, crate::sink::POISON);
         }
     }
 
@@ -507,12 +548,11 @@ impl Inner {
     /// C9: `stopped`, a host loop of the call stopped for the statement's abort bit (`lent`): its error or raise is the
     /// statement's cancel when the stop is still the statement's to raise (`crate::stopped_error`); D4306: so is its scratch
     /// refusal (kind 2).
-    /// # Safety
-    /// `this` is a bound `Inner`'s `env`, no borrow of it live.
-    pub(crate) unsafe fn settle_call(this: *mut Inner, v: i64, stopped: bool) -> Result<Ret> {
-        let mut stored = (*this).err.take();
+    /// Caller invariant: `this` is a bound `Inner`'s `env`, with no borrow of it live.
+    pub(crate) fn settle_call(this: *mut Inner, v: i64, stopped: bool) -> Result<Ret> {
+        let mut stored = header_mut::<Inner>(this as *mut u8).err.take();
         // NR-3: a kernel pin refused on a debt home in this call (`hostimpl::arena` pin_unserved)
-        let pin_debt = (*this).pin_debt.take();
+        let pin_debt = header_mut::<Inner>(this as *mut u8).pin_debt.take();
         let mut status = Status::decode(v);
         // PostgreSQL projects and sends row by row: the rows the program completed before the one that failed reach the
         // receiver first, and an error of theirs (an output function's, the client encoding's) is the statement's (ENTRY E3).
@@ -520,20 +560,29 @@ impl Inner {
         if matches!(
             status,
             Status::Error | Status::Raised { .. } | Status::Recheck { .. }
-        ) && (*this).out.count > 0
-            && (*this).attached.is_some()
-        {
-            if let (Some(push), false) = ((*this).block.push.ptr(), (*this).ctx.is_null()) {
-                if push((*this).ctx) < 0 {
-                    let failed = (*this).err.take();
-                    if failed.is_some() && matches!(status, Status::Recheck { .. }) {
-                        status = Status::Error;
+        ) {
+            let (has_rows, attached, push, ctx) = {
+                let n = header_ref::<Inner>(this as *const u8);
+                (
+                    n.out.count > 0,
+                    n.attached.is_some(),
+                    n.block.push.ptr(),
+                    n.ctx,
+                )
+            };
+            if has_rows && attached {
+                if let (Some(push), false) = (push, ctx.is_null()) {
+                    if call_push(Some(push), ctx) < 0 {
+                        let failed = header_mut::<Inner>(this as *mut u8).err.take();
+                        if failed.is_some() && matches!(status, Status::Recheck { .. }) {
+                            status = Status::Error;
+                        }
+                        stored = failed.or(stored);
                     }
-                    stored = failed.or(stored);
                 }
             }
         }
-        let n = &mut *this;
+        let n = header_mut::<Inner>(this as *mut u8);
         let r = match status {
             Status::Ok(0) => Ok(Ret::Done),
             Status::Suspend { out_full } => Ok(Ret::Suspended { out_full }),
@@ -548,7 +597,7 @@ impl Inner {
                     if n.ctx.is_null() {
                         core::ptr::null()
                     } else {
-                        (*n.ctx).cancel.ptr()
+                        BoundCtx::at_host(n.ctx).ctx().cancel.ptr()
                     },
                     e,
                 ))
@@ -576,7 +625,7 @@ impl Inner {
                     if n.ctx.is_null() {
                         core::ptr::null()
                     } else {
-                        (*n.ctx).cancel.ptr()
+                        BoundCtx::at_host(n.ctx).ctx().cancel.ptr()
                     },
                     stored.unwrap_or(Error::Unsupported(kind)),
                 );
@@ -620,8 +669,8 @@ impl Inner {
                 n.bare_error()
             ))), // alloc: Cold
         };
-        if let Some(mut p) = n.attached {
-            let b = p.as_mut();
+        if let Some(p) = n.attached {
+            let b = attached_ref(p);
             if n.counts_pushed {
                 b.add_rows(n.pushed);
             }
@@ -632,7 +681,7 @@ impl Inner {
         // next read (`positions`), not here: a call that walked every site cost a many-pipeline statement a pass over
         // all its sites per pipeline call
         for m in n.row_marks.iter_mut() {
-            let s = &mut *site_ptr(n.ctx, m.site as usize);
+            let s = BoundCtx::at_host(n.ctx).site(m.site as usize);
             m.taken = if s.pos.is_valid() {
                 core::mem::replace(&mut s.pos, ScanPos::NONE)
             } else {
@@ -648,7 +697,7 @@ impl Inner {
         if r.is_err() {
             n.out.count = 0;
             n.out.region_len = 0;
-            (*n.ctx).resume = RESUME_NONE;
+            n.ctx_mut().resume = RESUME_NONE;
         }
         r
     }
@@ -656,9 +705,7 @@ impl Inner {
     /// The sites' positions as the last call settled them (`lay_positions`).
     pub(crate) fn positions(&self) -> &[ScanPos] {
         self.lay_positions();
-        // SAFETY: the cell's vector, written only by `lay_positions`, `clear_positions` (`&mut self`) and a settle's
-        // non-positioned mark (a call, which no reader holds a slice across: each copies it at the stop it handles)
-        unsafe { &*self.positions.get() }
+        self.positions_cell_ref()
     }
 
     /// When a call settled since the last lay: each positioned site's own `pos` from the ctx, and over a positioned `of`
@@ -667,13 +714,11 @@ impl Inner {
     /// (`Node::set_copies`), so the lay finds the words the settle left.
     pub(crate) fn lay_positions(&self) {
         if self.positions_stale.replace(false) {
-            // SAFETY: as `positions`; no slice of the vector is live (the last one was copied before this settle's call)
-            let p = unsafe { &mut *self.positions.get() };
+            let p = self.positions_cell_mut();
             let mut marks = self.row_marks.iter();
             for i in 0..self.descs.len() {
                 if self.descs[i].is_positioned() {
-                    // SAFETY: the node's own ctx, a site slot per descriptor
-                    p[i] = unsafe { (*site_ptr(self.ctx, i)).pos };
+                    p[i] = BoundCtx::at_host(self.ctx).site_ref(i).pos;
                 } else if matches!(self.descs[i].kind, gravity_program::SiteKind::RowOf { .. }) {
                     let Some(m) = marks.next() else {
                         debug_assert!(false, "a RowMark per RowOf site");
@@ -687,8 +732,7 @@ impl Inner {
         }
         #[cfg(debug_assertions)]
         {
-            // SAFETY: as `positions`
-            let p = unsafe { &*self.positions.get() };
+            let p = self.positions_cell_ref();
             assert_eq!(
                 p,
                 &self.positions_eager[..],
@@ -704,8 +748,7 @@ impl Inner {
         let mut marks = self.row_marks.iter();
         for i in 0..self.descs.len() {
             if self.descs[i].is_positioned() {
-                // SAFETY: the node's own ctx, a site slot per descriptor
-                self.positions_eager[i] = unsafe { (*site_ptr(self.ctx, i)).pos };
+                self.positions_eager[i] = BoundCtx::at_host(self.ctx).site_ref(i).pos;
             } else if let gravity_program::SiteKind::RowOf { of } = self.descs[i].kind {
                 let Some(m) = marks.next() else {
                     debug_assert!(false, "a RowMark per RowOf site");
@@ -719,89 +762,143 @@ impl Inner {
     }
 
     pub(crate) fn binding(&mut self) -> Option<&mut (dyn Attached + 'static)> {
-        // SAFETY: `attached` is set only from a live binding `Inner::attach`/`attach_raw` recorded, and
-        // cleared by `Inner::detach` before that binding ends.
-        self.attached.map(|mut p| unsafe { p.as_mut() })
+        self.attached.map(attached_ref)
+    }
+
+    /// The node's identity cell (`Inner.identity`, laid by `build_image`/`build`).
+    pub(crate) fn identity_read(&self) -> Identity {
+        debug_assert!(
+            !self.identity.is_null(),
+            "a built node has its identity cell"
+        );
+        *header_ref::<Identity>(self.identity as *const u8)
+    }
+
+    /// Write the node's identity cell (`bind_words`/`unbind_words`).
+    pub(crate) fn identity_write(&self, id: Identity) {
+        debug_assert!(
+            !self.identity.is_null(),
+            "a built node has its identity cell"
+        );
+        *header_mut::<Identity>(self.identity as *mut u8) = id;
+    }
+
+    /// The positions cell, shared (written by `lay_positions`/`clear_positions` and a settle's
+    /// mark; readers copy it at the stop they handle).
+    pub(crate) fn positions_cell_ref(&self) -> &ArenaVec<ScanPos> {
+        header_ref::<ArenaVec<ScanPos>>(self.positions.get() as *const u8)
+    }
+
+    /// The positions cell, mutably for `lay_positions`/`clear_positions` on the owner thread.
+    pub(crate) fn positions_cell_mut(&self) -> &mut ArenaVec<ScanPos> {
+        header_mut::<ArenaVec<ScanPos>>(self.positions.get() as *mut u8)
+    }
+
+    /// The node's bound `Ctx`, shared.
+    pub(crate) fn ctx_ref(&self) -> &Ctx {
+        debug_assert!(!self.ctx.is_null(), "a bound node has its ctx");
+        header_ref::<Ctx>(self.ctx as *const u8)
+    }
+
+    /// The node's bound `Ctx`, mutably on the owner thread.
+    pub(crate) fn ctx_mut(&self) -> &mut Ctx {
+        debug_assert!(!self.ctx.is_null(), "a bound node has its ctx");
+        header_mut::<Ctx>(self.ctx as *mut u8)
+    }
+
+    /// The node's heap-stable `SpillTable`, shared.
+    pub(crate) fn spill_ref(&self) -> &SpillTable {
+        debug_assert!(!self.spill.is_null(), "a built node has its spill table");
+        header_ref::<SpillTable>(self.spill as *const u8)
+    }
+
+    /// The node's heap-stable `SpillTable`, mutably on the owner/leader thread.
+    pub(crate) fn spill_mut(&mut self) -> &mut SpillTable {
+        debug_assert!(!self.spill.is_null(), "a built node has its spill table");
+        header_mut::<SpillTable>(self.spill as *mut u8)
     }
 
     /// The node's partials block written (its own and the consumed slots' regions).
     pub(crate) fn set_partials(&self, p: Partials) {
-        // SAFETY: the node's own partials block, laid by `build`.
-        unsafe { *self.partials = p };
+        *header_mut::<Partials>(self.partials as *mut u8) = p;
+    }
+
+    /// The node's produced region pointer (`Partials.own`).
+    pub(crate) fn partials_own(&self) -> *mut u8 {
+        header_ref::<Partials>(self.partials as *const u8).own.ptr()
+    }
+
+    /// Set `Partials.own` to the pipeline's produced region base (`region_grow`).
+    pub(crate) fn set_partial_own(&self, base: *mut u8) {
+        header_mut::<Partials>(self.partials as *mut u8).own = gravity_abi::word(base);
     }
 
     /// Consumed slot `k`'s region in the partials block's overflow array.
     pub(super) fn set_consumed_more(&self, k: usize, ptr: *mut u8) {
-        // SAFETY: `consumed_more` holds `max_consumes` entries, `k` below it.
-        unsafe { *self.consumed_more.add(k) = gravity_abi::word(ptr) };
+        slice_at_mut(self.consumed_more, k + 1)[k] = gravity_abi::word(ptr);
     }
 
     /// The bound ctx's words from `b`: the identity cell, the params, their nulls and the abort byte (`Node::apply`).
     pub(super) fn bind_words(&self, b: &Binding<'_>) {
-        // SAFETY: the node's own identity cell and context, laid by `build`; the leader thread, before any call.
-        unsafe {
-            *self.identity = b.parts.abi_identity();
-            let h = &mut *self.ctx;
-            h.params = gravity_abi::word(b.params.as_ptr());
-            h.params_null = gravity_abi::word(b.param_nulls.as_ptr());
-            h.cancel = gravity_abi::word(b.abort_flag.as_ptr());
-            h.identity = gravity_abi::word(self.identity);
-        }
+        let identity = b.parts.abi_identity();
+        self.identity_write(identity);
+        let h = self.ctx_mut();
+        h.params = gravity_abi::word(b.params.as_ptr());
+        h.params_null = gravity_abi::word(b.param_nulls.as_ptr());
+        h.cancel = gravity_abi::word(b.abort_flag.as_ptr());
+        h.identity = gravity_abi::word(self.identity);
     }
 
     /// The bound ctx's words cleared (`Node::remove`).
     pub(super) fn unbind_words(&self) {
-        // SAFETY: as `bind_words`.
-        unsafe {
-            *self.identity = Identity::default();
-            let h = &mut *self.ctx;
-            h.params = gravity_abi::word(core::ptr::null());
-            h.params_null = gravity_abi::word(core::ptr::null());
-            h.cancel = gravity_abi::word(core::ptr::null());
-            h.identity = gravity_abi::word(core::ptr::null());
-        }
+        self.identity_write(Identity::default());
+        let h = self.ctx_mut();
+        h.params = gravity_abi::word(core::ptr::null());
+        h.params_null = gravity_abi::word(core::ptr::null());
+        h.cancel = gravity_abi::word(core::ptr::null());
+        h.identity = gravity_abi::word(core::ptr::null());
     }
 
     /// The leader's ordinal back in the ctx (an unwound nested run left its lane there, D1036).
     pub(super) fn lead_ordinal(&self) {
-        // SAFETY: the node's own context, alive while the node is.
-        unsafe { (*self.ctx).worker_ordinal = 0 };
+        self.ctx_mut().worker_ordinal = 0;
     }
 
     /// The ctx's arena window, width and claim back to a fresh statement's (`Node::reset`).
     pub(super) fn rewind_ctx(&self) {
-        // SAFETY: the node's own context, alive while the node is; the leader thread, between statements.
-        unsafe {
-            let h = &mut *self.ctx;
-            h.arena_cur = gravity_abi::word(self.scratch);
-            h.arena_end = gravity_abi::word(self.scratch_end);
-            h.width = 1;
-            h.claim = MorselRange::ALL;
-        }
+        let h = self.ctx_mut();
+        h.arena_cur = gravity_abi::word(self.scratch);
+        h.arena_end = gravity_abi::word(self.scratch_end);
+        h.width = 1;
+        h.claim = MorselRange::ALL;
     }
+}
+
+/// Shared reference to a live `Inner` behind an env/context raw pointer (`bind::program_block`'s
+/// env or a bound `Site::env`), `None` when null. Shared audited env cast boundary: callers
+/// pass a bound block/site env, live for the call.
+pub(crate) fn inner_ref_at<'a>(p: *const Inner) -> Option<&'a Inner> {
+    if p.is_null() {
+        return None;
+    }
+    Some(header_ref::<Inner>(p as *const u8))
 }
 
 /// A leader region the driver does not scatter: not live, empty, an owner header or a v4 build (`Node::spill_leader`).
 pub(super) fn leader_unscattered(region: &[u8]) -> bool {
-    // SAFETY: a `Partitioned` breaker's region is a record or build table (`breakers.md`), `region.len()` bytes.
-    unsafe {
-        !region_live(region.as_ptr(), region.len())
-            || region_len(region.as_ptr()) == 0
-            || matches!(
-                gravity_abi::breaker::table_kind(region.as_ptr()),
-                gravity_abi::breaker::TABLE_OWNED | gravity_abi::breaker::TABLE_V4BUILD
-            )
-    }
+    !region_live(region.as_ptr(), region.len())
+        || region_len(region.as_ptr()) == 0
+        || matches!(
+            table_kind_at(region.as_ptr()),
+            gravity_abi::breaker::TABLE_OWNED | gravity_abi::breaker::TABLE_V4BUILD
+        )
 }
 
 /// A worker partial the driver does not scatter: not live, empty or a v4 build (`Node::spill_partial`).
 pub(super) fn partial_unscattered(ptr: *mut u8) -> bool {
-    // SAFETY: a worker's live partial region (its header names its kind).
-    unsafe {
-        !region_live(ptr, usize::MAX)
-            || region_len(ptr) == 0
-            || gravity_abi::breaker::table_kind(ptr) == gravity_abi::breaker::TABLE_V4BUILD
-    }
+    !region_live(ptr, usize::MAX)
+        || region_len(ptr) == 0
+        || table_kind_at(ptr) == gravity_abi::breaker::TABLE_V4BUILD
 }
 
 /// NEW-53: the record bytes of the phase-1 table at `ptr` when it is a live one holding records (`Node::hand_off`), else 0.
@@ -809,15 +906,12 @@ pub(super) fn t1_record_bytes(ptr: *mut u8) -> usize {
     if partial_unscattered(ptr) {
         return 0;
     }
-    // SAFETY: a live table region (`partial_unscattered`); its header names its kind
-    unsafe {
-        match gravity_abi::breaker::table_kind(ptr) {
-            gravity_abi::breaker::TABLE_T1 => {
-                let t = &*(ptr as *const gravity_abi::breaker::T1);
-                (t.held() as usize).saturating_mul(t.layout.size() as usize)
-            }
-            _ => 0,
+    match table_kind_at(ptr) {
+        gravity_abi::breaker::TABLE_T1 => {
+            let t = header_ref::<gravity_abi::breaker::T1>(ptr);
+            (t.held() as usize).saturating_mul(t.layout.size() as usize)
         }
+        _ => 0,
     }
 }
 
@@ -829,8 +923,9 @@ pub(super) fn hand_own(
     bytes: usize,
     memory: bool,
 ) -> Result<u64> {
-    // SAFETY: the caller checked a live phase-1 table at `ptr` of `bytes` record bytes (`t1_record_bytes`); the leader thread.
-    unsafe { spill.hand_own(slot, ptr, bytes, memory) }
+    // the caller checked a live phase-1 table at `ptr` of `bytes` record bytes (`t1_record_bytes`);
+    // the leader thread.
+    spill.hand_own(slot, ptr, bytes, memory)
 }
 
 /// A live table at `ptr` scattered into file `index` of `slot`'s stream at `bits` (`SpillTable::scatter_own`).
@@ -841,14 +936,14 @@ pub(super) fn scatter_own(
     ptr: *mut u8,
     bits: u8,
 ) -> Result<u64> {
-    // SAFETY: the callers checked a live table at `ptr` (`leader_unscattered` / `partial_unscattered`); the leader thread.
-    unsafe { spill.scatter_own(slot, index, ptr, bits) }
+    // the callers checked a live table at `ptr` (`leader_unscattered` / `partial_unscattered`); the
+    // leader thread.
+    spill.scatter_own(slot, index, ptr, bits)
 }
 
 /// Site `i` of a bound ctx.
 pub(super) fn site_at<'a>(ctx: *mut Ctx, i: usize) -> &'a mut gravity_abi::Site {
-    // SAFETY: `i` is one of the program's sites, laid out by `build` in the node's ctx; the leader thread.
-    unsafe { &mut *site_ptr(ctx, i) }
+    BoundCtx::at_host(ctx).site(i)
 }
 
 /// D4291: the sort run at the base of a slot region (`ptr`, `extent` bytes readable: its length and what it committed in
@@ -865,8 +960,7 @@ pub(super) fn sealed_fixed_run(ptr: *const u8, extent: usize) -> bool {
     if ptr.is_null() || extent < SORTRUN_HDR {
         return false;
     }
-    // SAFETY: a live slot region of at least a run header, 8-aligned
-    let r = unsafe { &*(ptr as *const SortRun) };
+    let r = header_ref::<SortRun>(ptr);
     if r.kind != TABLE_SORT
         || r.pad[0] != super::ownspill::SORT_RUN_SEALED
         || r.cap == 0
@@ -895,12 +989,9 @@ pub(super) fn sealed_fixed_run(ptr: *const u8, extent: usize) -> bool {
 
 /// A slot region laid for a producer: its header prefix zeroed and, for a share region, armed (`arm`: the share's bytes).
 pub(super) fn lay_region(ptr: *mut u8, bytes: u32, arm: Option<u32>) {
-    // SAFETY: the slot's own region of `bytes` (arena or buffer), 8-aligned.
-    unsafe {
-        core::ptr::write_bytes(ptr, 0, ZERO_PREFIX.min(bytes as usize));
-        if let Some(a) = arm {
-            HashAgg::arm(ptr, a);
-        }
+    fill_bytes_at(ptr, ZERO_PREFIX.min(bytes as usize), 0);
+    if let Some(a) = arm {
+        arm_region(ptr, a);
     }
 }
 
@@ -942,18 +1033,13 @@ fn taken_row(st: &gravity_abi::Site) -> ScanPos {
 
 /// Site `i` of a bound ctx, read only.
 pub(super) fn site_ref<'a>(ctx: *mut Ctx, i: usize) -> &'a gravity_abi::Site {
-    // SAFETY: `i` is one of the program's sites, laid out by `build` in the Node's ctx.
-    unsafe { &*site_ptr(ctx, i) }
+    BoundCtx::at_host(ctx).site_ref(i)
 }
 
 /// The image's site array (`build_image`): the ctx's `sites` word points right past its header.
 pub(super) fn point_sites(ctx: *mut Ctx) {
-    // SAFETY: a fresh ctx of the layout's `ctx_size()` bytes in the image's arena, its sites right after the header.
-    unsafe {
-        (*ctx).sites = gravity_abi::word(
-            (ctx as *mut u8).add(gravity_abi::HEADER_SIZE) as *mut gravity_abi::Site
-        )
-    };
+    let sites = (ctx as *mut u8).wrapping_add(gravity_abi::HEADER_SIZE) as *mut gravity_abi::Site;
+    BoundCtx::at_host(ctx).ctx_mut().sites = gravity_abi::word(sites);
 }
 
 /// Site `i`'s windows laid in the image (`build_image`): its values, nulls, keys, key nulls and lanes (`w`, in that
@@ -964,23 +1050,19 @@ pub(super) fn lay_site(
     w: (*mut Datum, *mut u8, *mut Datum, *mut u8, *mut Lane),
     lanes_cap: u16,
 ) -> *mut gravity_abi::Site {
-    // SAFETY: `i` is one of the program's sites, in the ctx `point_sites` laid; the image is the building thread's own.
-    unsafe {
-        let s = site_ptr(ctx, i);
-        (*s).values = gravity_abi::word(w.0);
-        (*s).isnull = gravity_abi::word(w.1);
-        (*s).keys = gravity_abi::word(w.2);
-        (*s).keys_null = gravity_abi::word(w.3);
-        (*s).lanes = gravity_abi::word(w.4);
-        (*s).lanes_cap = lanes_cap;
-        s
-    }
+    let s = BoundCtx::at_host(ctx).site(i);
+    s.values = gravity_abi::word(w.0);
+    s.isnull = gravity_abi::word(w.1);
+    s.keys = gravity_abi::word(w.2);
+    s.keys_null = gravity_abi::word(w.3);
+    s.lanes = gravity_abi::word(w.4);
+    s.lanes_cap = lanes_cap;
+    s as *mut gravity_abi::Site
 }
 
 /// The end of the image region of `bytes` bytes at `p` (`build_image`'s scratch).
 pub(super) fn region_end(p: *mut u8, bytes: usize) -> *mut u8 {
-    // SAFETY: `p` starts an arena region of `bytes` bytes, so its end is in the same allocation, or one past it.
-    unsafe { p.add(bytes) }
+    p.wrapping_add(bytes)
 }
 
 /// The image's Inner Box taken back from its own pointer (`build_image`, D1706).
@@ -998,69 +1080,66 @@ pub(super) fn bind_image(
     arena: (*mut u8, *mut u8),
     nsites: u16,
 ) {
-    // SAFETY: `env` is the image's own Inner, its ctx's sites laid and its sources filled (`bind::sites`), and `ctx` its
-    // fresh ctx; the image is the building thread's own.
-    unsafe {
-        crate::bind::sites(env, role);
-        let h = &mut *ctx;
-        h.program = gravity_abi::word(core::ptr::addr_of_mut!((*env).block));
-        h.out = gravity_abi::word(core::ptr::addr_of_mut!((*env).out));
-        h.arena_cur = gravity_abi::word(arena.0);
-        h.arena_end = gravity_abi::word(arena.1);
-        h.claim = MorselRange::ALL;
-        h.width = 1;
-        h.nsites = nsites;
-    }
+    // `env` is the image's own Inner, its ctx's sites laid and its sources filled; the image is
+    // the building thread's own.
+    let inner = header_mut::<Inner>(env as *mut u8);
+    crate::bind::sites(inner, role);
+    let (block, out) = (
+        core::ptr::addr_of_mut!(inner.block),
+        core::ptr::addr_of_mut!(inner.out),
+    );
+    let h = BoundCtx::at_host(ctx).ctx_mut();
+    h.program = gravity_abi::word(block);
+    h.out = gravity_abi::word(out);
+    h.arena_cur = gravity_abi::word(arena.0);
+    h.arena_end = gravity_abi::word(arena.1);
+    h.claim = MorselRange::ALL;
+    h.width = 1;
+    h.nsites = nsites;
 }
 
 /// The bound ctx's resume word and claim (a parked or held call's).
 pub(super) fn resume_claim(ctx: *mut Ctx) -> (i64, MorselRange) {
-    // SAFETY: the node's own context, bound, on the leader's thread.
-    unsafe { ((*ctx).resume, (*ctx).claim) }
+    let h = BoundCtx::at_host(ctx).ctx();
+    (h.resume, h.claim)
 }
 
 /// The bound ctx's resume word and claim set back.
 pub(super) fn set_resume_claim(ctx: *mut Ctx, resume: i64, claim: MorselRange) {
-    // SAFETY: as `resume_claim`.
-    unsafe { ((*ctx).resume, (*ctx).claim) = (resume, claim) };
+    let h = BoundCtx::at_host(ctx).ctx_mut();
+    (h.resume, h.claim) = (resume, claim);
 }
 
 /// The bound ctx's arena window: its cursor and end.
 pub(super) fn arena_window(ctx: *mut Ctx) -> (*mut u8, *mut u8) {
-    // SAFETY: as `resume_claim`.
-    unsafe { ((*ctx).arena_cur.ptr(), (*ctx).arena_end.ptr()) }
+    let h = BoundCtx::at_host(ctx).ctx();
+    (h.arena_cur.ptr(), h.arena_end.ptr())
 }
 
 /// The bound ctx's arena window set: its cursor and end.
 pub(super) fn set_arena_window(ctx: *mut Ctx, cur: *mut u8, end: *mut u8) {
-    // SAFETY: as `resume_claim`.
-    unsafe {
-        ((*ctx).arena_cur, (*ctx).arena_end) = (gravity_abi::word(cur), gravity_abi::word(end))
-    };
+    let h = BoundCtx::at_host(ctx).ctx_mut();
+    (h.arena_cur, h.arena_end) = (gravity_abi::word(cur), gravity_abi::word(end));
 }
 
 /// The bound ctx's call flags.
 pub(super) fn ctx_flags(ctx: *mut Ctx) -> u32 {
-    // SAFETY: the context is this node's, alive while it is bound; the leader's thread is the only one writing it here.
-    unsafe { (*ctx).flags }
+    BoundCtx::at_host(ctx).ctx().flags
 }
 
 /// The bound ctx's call flags set.
 pub(super) fn set_ctx_flags(ctx: *mut Ctx, flags: u32) {
-    // SAFETY: as `ctx_flags`.
-    unsafe { (*ctx).flags = flags };
+    BoundCtx::at_host(ctx).ctx_mut().flags = flags;
 }
 
 /// The bound ctx's worker ordinal.
 pub(super) fn worker_ordinal(ctx: *mut Ctx) -> u16 {
-    // SAFETY: as `ctx_flags`.
-    unsafe { (*ctx).worker_ordinal }
+    BoundCtx::at_host(ctx).ctx().worker_ordinal
 }
 
 /// The bound ctx's worker ordinal set.
 pub(super) fn set_worker_ordinal(ctx: *mut Ctx, ordinal: u16) {
-    // SAFETY: as `ctx_flags`.
-    unsafe { (*ctx).worker_ordinal = ordinal };
+    BoundCtx::at_host(ctx).ctx_mut().worker_ordinal = ordinal;
 }
 
 #[cfg(test)]

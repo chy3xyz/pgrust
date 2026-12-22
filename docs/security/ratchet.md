@@ -886,3 +886,48 @@ clean HEAD, with targeted filtered suite modules passing); `cargo clippy
 `crates/gravity/driver` (`unsafe_count` 453 -> 415, `unwrap_expect` 45 -> 2,
 `panic` 6 -> 5) and totals (`16028 -> 15990`, `14421 -> 14378`, `1133 ->
 1132`).
+
+## W106 gravity/driver phase-2 safe views and header helpers (2026-12-23)
+
+Phase-2 follow-up to W104 on branch `swarm/w106-driver-phase2` inside
+`crates/gravity/driver/**` only (doc and baseline changes scoped to this
+section). Full helper/category audit, safety arguments, test notes, remaining
+categories and validation are in
+[`docs/production/unsafe-audit-pilot.md`](../production/unsafe-audit-pilot.md#w106-gravitydriver-phase-2-safe-views-and-header-helpers-2026-12-23).
+
+| Crate | Metric | Before | After | Delta |
+| --- | --- | ---: | ---: | ---: |
+| `crates/gravity/driver` | `unsafe_count` | 415 | 119 | -296 |
+| `crates/gravity/driver` | `unwrap_expect` | 2 | 2 | 0 |
+| `crates/gravity/driver` | `panic` | 5 | 5 | 0 |
+| **Totals** | `unsafe_count` | 15705 | 15409 | -296 |
+| **Totals** | `unwrap_expect` | 14378 | 14378 | 0 |
+| **Totals** | `panic` | 1132 | 1132 | 0 |
+| **Totals** | `unimplemented_todo` | 0 | 0 | 0 |
+
+The change adds the audited `BoundCtx` host-context view (checked non-null
+bound ctx with safe ctx/program/env/site/out/cancel and host-word accessors),
+checked `SlotHome`/`WorkerHome` `NonNull` newtypes for `mem/grow.rs` `Home` and
+`Leader`, safe shared memory/header helpers (`slice_at`, `region_slice`,
+`header_ref`/`header_mut` with debug alignment checks, fill/arm/table-kind/
+header reads, copy/free/pool-commit helpers), and safe spill table/scatter/
+refill/helper operations. Host ABI entries and cross-crate `v4`/arena unsafe
+signatures were preserved; deliberate panic gates and the 2 `pull::with_open`
+expects remain. Tests added:
+`mem::region::raw_helpers_tests::checked_slice_and_header_helpers_roundtrip_and_guard_null_or_empty`
+and `hostimpl::raw::host_arg_helpers_tests::host_word_helpers_read_write_and_guard_null`.
+
+Validation (offline, locked, crate-local): `cargo check --locked --offline
+-p gravity_driver --all-targets` passed; `cargo test --locked --offline
+-p gravity_driver --lib` 140 passed / 1 pre-existing macOS failure / 1 ignored
+(with that pre-existing test skipped: 142 passed, 0 failed, 1 ignored);
+`cargo test --locked --offline -p gravity_driver --test gravity_driver_suite`
+353 passed / 2 pre-existing unfiltered-parent `should_panic` artifacts (same
+as W104; targeted `t_pull:: t_rerun:: t_unadmitted_strict::` 25 passed);
+`cargo clippy --locked --offline -p gravity_driver --lib --no-deps --
+-D warnings` clean; `cargo fmt -p gravity_driver -- --check`,
+`cargo metadata --locked --no-deps`, `git diff --check`, and
+`security_ratchet.py --check` / `--update` / `--check` / `--self-test` (26
+checks) passed. Baseline diff touches only `crates/gravity/driver`
+(`unsafe_count` 415 -> 119) and totals (`15705 -> 15409`). Miri/ASan were not
+run (no miri component available for the pinned toolchain; no ASan harness).

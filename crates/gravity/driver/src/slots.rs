@@ -10,7 +10,7 @@ use crate::mem::arena::{Arena, ArenaBox, ArenaVec, Mark};
 use crate::node::{build_image, image_bytes, Derive, Image, Inner, Node, Role};
 
 mod raw;
-pub(crate) use raw::{grow_partial, grow_partial_in_place, grow_partial_to, share_buf_of};
+pub(crate) use raw::{grow_partial, grow_partial_in_place, grow_partial_to};
 
 /// D4631: a heap list kept across a park (emptied at the statement's end, kept at its capacity) joins `list_bytes`, so a
 /// parked set's depot charge (`Parked::held`) counts it.
