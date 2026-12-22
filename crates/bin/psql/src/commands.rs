@@ -14,7 +14,7 @@ use std::process::Command;
 
 use crate::input::InputStack;
 use crate::lexer::ScanState;
-use crate::proto::PipelineStatus;
+use crate::proto::{self, PipelineStatus};
 use crate::{describe, do_connect, help, print, ConnParams, PsqlState, SendMode};
 
 /// One parsed option token, with psql's OT_NORMAL quoting: single quotes
@@ -306,6 +306,14 @@ pub fn exec_meta(st: &mut PsqlState, line: &str, input: &mut InputStack, scan: &
         // "\\" alone: psql's separator; nothing to do.
         return;
     }
+    // Restricted mode (HandleSlashCmds): only \unrestrict is allowed, and
+    // the check happens before option scanning so no variable/command
+    // expansion can occur.
+    if st.restricted_key.is_some() && cmd != "unrestrict" {
+        eprintln!("backslash commands are restricted; only \\unrestrict is allowed");
+        st.last_error = true;
+        return;
+    }
     // In inactive \if branches, variable substitution is suppressed. \elif
     // in a false branch is about to evaluate its expression, so it gets
     // normal expansion.
@@ -329,10 +337,30 @@ pub fn exec_meta(st: &mut PsqlState, line: &str, input: &mut InputStack, scan: &
     // semicolons stripped, and every \watch option likewise. \o/\g/\gx use
     // OT_FILEPIPE. \copy, \h/\help, and \! take the whole rest of the line
     // (OT_WHOLE_LINE), with no option splitting or chained command.
-    let strip_first_semicolon = matches!(cmd, "C" | "t" | "x" | "o" | "out");
+    let strip_first_semicolon = matches!(
+        cmd,
+        "C" | "t"
+            | "x"
+            | "o"
+            | "out"
+            | "w"
+            | "write"
+            | "s"
+            | "i"
+            | "include"
+            | "ir"
+            | "include_relative"
+            | "restrict"
+            | "password"
+    );
     let strip_watch_semicolon = cmd == "watch";
-    let filepipe = matches!(cmd, "o" | "out" | "g" | "gx");
-    let whole_line = cmd == "!" || matches!(cmd, "h" | "help") || cmd.eq_ignore_ascii_case("copy");
+    let filepipe = matches!(cmd, "o" | "out" | "g" | "gx" | "w" | "write");
+    let whole_line = cmd == "!"
+        || matches!(
+            cmd,
+            "h" | "help" | "unrestrict" | "ef" | "ev" | "sf" | "sf+" | "sv" | "sv+"
+        )
+        || cmd.eq_ignore_ascii_case("copy");
     if !whole_line {
         loop {
             let before = opt_rest;
@@ -2006,6 +2034,557 @@ fn cmd_help(raw_rest: &str) {
     let _ = std::io::stdout().flush();
 }
 
+// ------------------------------------------------- small meta-commands (W88)
+
+const COPYRIGHT_TEXT: &str = "PostgreSQL Database Management System\n\
+(also known as Postgres, formerly known as Postgres95)\n\n\
+Portions Copyright (c) 1996-2025, PostgreSQL Global Development Group\n\n\
+Portions Copyright (c) 1994, The Regents of the University of California\n\n\
+Permission to use, copy, modify, and distribute this software and its\n\
+documentation for any purpose, without fee, and without a written agreement\n\
+is hereby granted, provided that the above copyright notice and this\n\
+paragraph and the following two paragraphs appear in all copies.\n\n\
+IN NO EVENT SHALL THE UNIVERSITY OF CALIFORNIA BE LIABLE TO ANY PARTY FOR\n\
+DIRECT, INDIRECT, SPECIAL, INCIDENTAL, OR CONSEQUENTIAL DAMAGES, INCLUDING\n\
+LOST PROFITS, ARISING OUT OF THE USE OF THIS SOFTWARE AND ITS\n\
+DOCUMENTATION, EVEN IF THE UNIVERSITY OF CALIFORNIA HAS BEEN ADVISED OF THE\n\
+POSSIBILITY OF SUCH DAMAGE.\n\n\
+THE UNIVERSITY OF CALIFORNIA SPECIFICALLY DISCLAIMS ANY WARRANTIES,\n\
+INCLUDING, BUT NOT LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY\n\
+AND FITNESS FOR A PARTICULAR PURPOSE.  THE SOFTWARE PROVIDED HEREUNDER IS\n\
+ON AN \"AS IS\" BASIS, AND THE UNIVERSITY OF CALIFORNIA HAS NO OBLIGATIONS TO\n\
+PROVIDE MAINTENANCE, SUPPORT, UPDATES, ENHANCEMENTS, OR MODIFICATIONS.\n";
+
+/// PQexec-alike with no output rendering, used by \encoding
+/// (PQsetClientEncoding). Returns true when the last result is CommandOk.
+fn pqexec_no_output(st: &mut PsqlState, sql: &str) -> bool {
+    let Some(conn) = st.conn.as_mut() else {
+        return false;
+    };
+    if conn.send_query(sql).is_err() {
+        return false;
+    }
+    let mut last_ok: Option<bool> = None;
+    loop {
+        match conn.get_result() {
+            Ok(Some(r)) => {
+                last_ok = Some(matches!(
+                    r.status,
+                    crate::proto::ExecStatus::CommandOk
+                        | crate::proto::ExecStatus::TuplesOk
+                        | crate::proto::ExecStatus::Empty
+                ));
+            }
+            Ok(None) => break,
+            Err(e) => {
+                eprintln!("{e}");
+                return false;
+            }
+        }
+    }
+    last_ok.unwrap_or(false)
+}
+
+fn cmd_encoding(st: &mut PsqlState, cmd: &str, opts: &[String]) {
+    if opts.is_empty() {
+        println!("{}", st.encoding);
+        let _ = std::io::stdout().flush();
+        return;
+    }
+    let encoding = &opts[0];
+    let sql = format!("set client_encoding to '{encoding}'");
+    if !pqexec_no_output(st, &sql) {
+        eprintln!("{encoding}: invalid encoding name or conversion procedure not found");
+    } else {
+        crate::sync_connection_encoding(st);
+    }
+    warn_extra_args(cmd, opts, 1);
+}
+
+fn cmd_errverbose(st: &mut PsqlState, cmd: &str, opts: &[String]) {
+    if let Some(diag) = st.last_error_diag.clone() {
+        let msg = crate::errmsg::build_verbose_message(&diag, st.last_error_query.as_deref());
+        eprint!("{msg}");
+        let _ = std::io::stderr().flush();
+    } else {
+        println!("There is no previous error.");
+        let _ = std::io::stdout().flush();
+    }
+    warn_extra_args(cmd, opts, 0);
+}
+
+fn cmd_write(st: &mut PsqlState, cmd: &str, opts: &[String], scan: &ScanState) {
+    let Some(raw) = opts.first() else {
+        eprintln!("\\{cmd}: missing required argument");
+        st.last_error = true;
+        return;
+    };
+    let fname = expand_tilde(raw);
+    let q = scan.query_for_g();
+    let content = if q.is_empty() {
+        String::new()
+    } else {
+        format!("{q}\n")
+    };
+    let mut success = true;
+    if let Some(shell_cmd) = fname.strip_prefix('|') {
+        let _ = std::io::stdout().flush();
+        let _ = std::io::stderr().flush();
+        match Command::new("/bin/sh")
+            .arg("-c")
+            .arg(shell_cmd)
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+        {
+            Ok(mut child) => {
+                if let Some(mut w) = child.stdin.take() {
+                    let _ = w.write_all(content.as_bytes());
+                    let _ = w.flush();
+                }
+                match child.wait() {
+                    Ok(status) => {
+                        record_shell_status(st, Some(status));
+                        if !status.success() {
+                            eprintln!("{fname}: {}", crate::wait_result_reason(&status));
+                            success = false;
+                        }
+                    }
+                    Err(e) => {
+                        eprintln!("{fname}: {}", crate::input::io_errmsg(&e));
+                        success = false;
+                    }
+                }
+            }
+            Err(e) => {
+                eprintln!("{fname}: {}", crate::input::io_errmsg(&e));
+                success = false;
+            }
+        }
+    } else {
+        let path = pg_path::canonicalize_path(&fname);
+        match std::fs::File::create(&path) {
+            Ok(mut f) => {
+                let res = f.write_all(content.as_bytes()).and_then(|_| f.flush());
+                if let Err(e) = res {
+                    eprintln!("{path}: {}", crate::input::io_errmsg(&e));
+                    success = false;
+                }
+            }
+            Err(e) => {
+                eprintln!("{path}: {}", crate::input::io_errmsg(&e));
+                success = false;
+            }
+        }
+    }
+    if success {
+        warn_extra_args(cmd, opts, 1);
+    } else {
+        st.last_error = true;
+    }
+}
+
+fn cmd_history(st: &mut PsqlState, cmd: &str, opts: &[String], input: &InputStack) {
+    let fname = opts.first().map(|f| expand_tilde(f));
+    if !st.interactive {
+        // C's printHistory: readline history is only initialized in the
+        // interactive main loop; in script mode it reports failure silently
+        // (while still emitting the trailing newline for the no-file form).
+        if fname.is_none() {
+            println!();
+            let _ = std::io::stdout().flush();
+        }
+        st.last_error = true;
+        return;
+    }
+    match fname {
+        None => {
+            for line in input.history() {
+                println!("{line}");
+            }
+            let _ = std::io::stdout().flush();
+        }
+        Some(f) => match std::fs::File::create(&f) {
+            Ok(mut file) => {
+                let mut ok = true;
+                for line in input.history() {
+                    if file.write_all(line.as_bytes()).is_err() || file.write_all(b"\n").is_err() {
+                        ok = false;
+                        break;
+                    }
+                }
+                if !ok {
+                    eprintln!("could not save history to file \"{f}\": Input/output error");
+                    st.last_error = true;
+                    return;
+                }
+                let _ = file.flush();
+                if !st.quiet {
+                    println!("Wrote history to file \"{f}\".");
+                }
+            }
+            Err(e) => {
+                eprintln!(
+                    "could not save history to file \"{f}\": {}",
+                    crate::input::io_errmsg(&e)
+                );
+                st.last_error = true;
+                return;
+            }
+        },
+    }
+    warn_extra_args(cmd, opts, 1);
+}
+
+fn cmd_restrict(st: &mut PsqlState, cmd: &str, opts: &[String]) {
+    let Some(key) = opts.first().filter(|k| !k.is_empty()) else {
+        eprintln!("\\{cmd}: missing required argument");
+        st.last_error = true;
+        return;
+    };
+    st.restricted_key = Some(key.clone());
+    warn_extra_args(cmd, opts, 1);
+}
+
+fn cmd_unrestrict(st: &mut PsqlState, raw_rest: &str) {
+    let key = strip_help_trailing(raw_rest.trim_start());
+    if key.is_empty() {
+        eprintln!("\\unrestrict: missing required argument");
+        st.last_error = true;
+    } else if st.restricted_key.is_none() {
+        eprintln!("\\unrestrict: not currently in restricted mode");
+        st.last_error = true;
+    } else if st.restricted_key.as_deref() != Some(key) {
+        eprintln!("\\unrestrict: wrong key");
+        st.last_error = true;
+    } else {
+        st.restricted_key = None;
+    }
+}
+
+/// appendStringLiteralConn: append a SQL string literal, inserting the E
+/// prefix (and a separating space when needed) for backslashes.
+fn append_sql_string_literal(out: &mut String, s: &str) {
+    if s.contains('\\') {
+        if out.chars().last().is_some_and(|c| c != ' ') {
+            out.push(' ');
+        }
+        out.push_str("E'");
+        for c in s.chars() {
+            if c == '\'' || c == '\\' {
+                out.push(c);
+            }
+            out.push(c);
+        }
+        out.push('\'');
+    } else {
+        out.push('\'');
+        for c in s.chars() {
+            if c == '\'' {
+                out.push('\'');
+            }
+            out.push(c);
+        }
+        out.push('\'');
+    }
+}
+
+const QUOTED_KEYWORDS: &str = include_str!("pg_keywords.txt");
+
+/// fmtId (string_utils.c): quote identifiers that aren't plain lower-case
+/// identifiers or that name a non-unreserved SQL keyword.
+fn fmt_id(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let plain = !bytes.is_empty()
+        && ((bytes[0] >= b'a' && bytes[0] <= b'z') || bytes[0] == b'_')
+        && bytes
+            .iter()
+            .all(|&c| (c >= b'a' && c <= b'z') || (c >= b'0' && c <= b'9') || c == b'_')
+        && !QUOTED_KEYWORDS.lines().any(|k| k == raw);
+    if plain {
+        raw.to_string()
+    } else {
+        format!("\"{}\"", raw.replace('"', "\"\""))
+    }
+}
+
+/// parsePGArray + appendReloptionsArray for CREATE VIEW ... WITH (...).
+fn reloptions_clause(reloptions: &str) -> Result<String, ()> {
+    if reloptions.is_empty() || reloptions == "{}" {
+        return Ok(String::new());
+    }
+    let inner = reloptions
+        .strip_prefix('{')
+        .and_then(|s| s.strip_suffix('}'))
+        .ok_or(())?;
+    let mut options: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    let chars: Vec<char> = inner.chars().collect();
+    let mut i = 0;
+    let mut in_quote = false;
+    while i < chars.len() {
+        let c = chars[i];
+        if in_quote {
+            if c == '\\' && i + 1 < chars.len() {
+                cur.push(chars[i + 1]);
+                i += 2;
+                continue;
+            }
+            if c == '"' {
+                if i + 1 < chars.len() && chars[i + 1] == '"' {
+                    cur.push('"');
+                    i += 2;
+                    continue;
+                }
+                in_quote = false;
+                i += 1;
+                continue;
+            }
+            cur.push(c);
+            i += 1;
+            continue;
+        }
+        match c {
+            '"' => {
+                in_quote = true;
+                i += 1;
+            }
+            ',' => {
+                options.push(std::mem::take(&mut cur));
+                i += 1;
+            }
+            _ => {
+                cur.push(c);
+                i += 1;
+            }
+        }
+    }
+    if in_quote {
+        return Err(());
+    }
+    options.push(cur);
+    let mut out = String::from("\n WITH (");
+    for (i, opt) in options.iter().enumerate() {
+        if i > 0 {
+            out.push_str(", ");
+        }
+        let (name, value) = opt.split_once('=').unwrap_or((opt.as_str(), ""));
+        out.push_str(&fmt_id(name));
+        out.push('=');
+        if fmt_id(value) == value {
+            out.push_str(value);
+        } else {
+            append_sql_string_literal(&mut out, value);
+        }
+    }
+    out.push(')');
+    Ok(out)
+}
+
+/// print_with_linenumbers (command.c): \sf+ / \sv+ output.
+fn print_with_linenumbers(lines: &str, is_func: bool) -> String {
+    let mut out = String::new();
+    let mut in_header = is_func;
+    let mut lineno = 0;
+    let bytes: Vec<char> = lines.chars().collect();
+    let mut pos = 0usize;
+    while pos < bytes.len() {
+        let line_start: String = {
+            let start = pos;
+            while pos < bytes.len() && bytes[pos] != '\n' {
+                pos += 1;
+            }
+            bytes[start..pos].iter().collect()
+        };
+        let has_nl = pos < bytes.len();
+        if in_header
+            && (line_start.starts_with("AS ")
+                || line_start.starts_with("BEGIN ")
+                || line_start.starts_with("RETURN "))
+        {
+            in_header = false;
+        }
+        if !in_header {
+            lineno += 1;
+        }
+        if in_header {
+            out.push_str(&format!("        {line_start}\n"));
+        } else {
+            out.push_str(&format!("{lineno:<7} {line_start}\n"));
+        }
+        if !has_nl {
+            break;
+        }
+        pos += 1;
+    }
+    out
+}
+
+/// Execute a simple query for \sf/\sv, returning the last non-error result
+/// or C's minimal_error_message text ("ERROR:  <primary>\n").
+fn pqexec_minimal(st: &mut PsqlState, sql: &str) -> Result<proto::QueryResult, String> {
+    let Some(conn) = st.conn.as_mut() else {
+        return Err("You are currently not connected to a database.".to_string());
+    };
+    if let Err(e) = conn.send_query(sql) {
+        return Err(format!("{e}\n"));
+    }
+    let mut last: Option<proto::QueryResult> = None;
+    let mut errmsg: Option<String> = None;
+    loop {
+        match conn.get_result() {
+            Err(e) => return Err(format!("{e}\n")),
+            Ok(None) => break,
+            Ok(Some(r)) => {
+                if r.status == proto::ExecStatus::Error {
+                    let (sev, primary) = match r.diag.as_ref() {
+                        Some(f) => (
+                            if f.severity.is_empty() {
+                                "ERROR"
+                            } else {
+                                f.severity.as_str()
+                            },
+                            if f.primary.is_empty() {
+                                "(not available)"
+                            } else {
+                                f.primary.as_str()
+                            },
+                        ),
+                        None => ("ERROR", "(not available)"),
+                    };
+                    errmsg = Some(format!("{sev}:  {primary}\n"));
+                } else {
+                    last = Some(r);
+                }
+            }
+        }
+    }
+    match errmsg {
+        Some(e) => Err(e),
+        None => last.ok_or_else(|| "ERROR:  (not available)\n".to_string()),
+    }
+}
+
+fn cell_string(r: &proto::QueryResult, i: usize, j: usize) -> String {
+    r.rows[i][j]
+        .as_ref()
+        .map(|b| String::from_utf8_lossy(b).into_owned())
+        .unwrap_or_default()
+}
+
+/// \sf, \sf+, \sv, \sv+ (command.c exec_command_sf_sv plus lookup_object_oid
+/// and get_create_object_cmd).
+fn cmd_show_definition(st: &mut PsqlState, cmd: &str, raw_rest: &str) {
+    let show_linenumbers = cmd.ends_with('+');
+    let is_func = cmd.starts_with("sf");
+    let desc = strip_help_trailing(raw_rest.trim_start());
+    if desc.is_empty() {
+        if is_func {
+            eprintln!("function name is required");
+        } else {
+            eprintln!("view name is required");
+        }
+        st.last_error = true;
+        return;
+    }
+    let mut oid_sql = String::from("SELECT ");
+    append_sql_string_literal(&mut oid_sql, desc);
+    if is_func {
+        let cast = if desc.contains('(') {
+            "regprocedure"
+        } else {
+            "regproc"
+        };
+        oid_sql.push_str(&format!("::pg_catalog.{cast}::pg_catalog.oid"));
+    } else {
+        oid_sql.push_str("::pg_catalog.regclass::pg_catalog.oid");
+    }
+    let r = match pqexec_minimal(st, &oid_sql) {
+        Ok(r) => r,
+        Err(e) => {
+            eprint!("{e}");
+            let _ = std::io::stderr().flush();
+            st.last_error = true;
+            return;
+        }
+    };
+    if r.rows.len() != 1 || r.fields.is_empty() {
+        eprintln!("ERROR:  (not available)");
+        st.last_error = true;
+        return;
+    }
+    let oid: u32 = cell_string(&r, 0, 0).trim().parse().unwrap_or(0);
+
+    let def_sql = if is_func {
+        format!("SELECT pg_catalog.pg_get_functiondef({oid})")
+    } else {
+        format!(
+            "SELECT nspname, relname, relkind, pg_catalog.pg_get_viewdef(c.oid, true), pg_catalog.array_remove(pg_catalog.array_remove(c.reloptions,'check_option=local'),'check_option=cascaded') AS reloptions, CASE WHEN 'check_option=local' = ANY (c.reloptions) THEN 'LOCAL'::text WHEN 'check_option=cascaded' = ANY (c.reloptions) THEN 'CASCADED'::text ELSE NULL END AS checkoption FROM pg_catalog.pg_class c LEFT JOIN pg_catalog.pg_namespace n ON c.relnamespace = n.oid WHERE c.oid = {oid}"
+        )
+    };
+    let def = match pqexec_minimal(st, &def_sql) {
+        Ok(r) => r,
+        Err(e) => {
+            eprint!("{e}");
+            let _ = std::io::stderr().flush();
+            st.last_error = true;
+            return;
+        }
+    };
+    if def.rows.len() != 1 {
+        eprintln!("ERROR:  (not available)");
+        st.last_error = true;
+        return;
+    }
+    let mut buf = if is_func {
+        cell_string(&def, 0, 0)
+    } else {
+        let nsp = cell_string(&def, 0, 0);
+        let rel = cell_string(&def, 0, 1);
+        let relkind = cell_string(&def, 0, 2);
+        let viewdef = cell_string(&def, 0, 3);
+        let reloptions = cell_string(&def, 0, 4);
+        let checkoption = cell_string(&def, 0, 5);
+        if relkind != "v" {
+            eprintln!("\"{nsp}.{rel}\" is not a view");
+            st.last_error = true;
+            return;
+        }
+        let mut b = String::from("CREATE OR REPLACE VIEW ");
+        b.push_str(&fmt_id(&nsp));
+        b.push('.');
+        b.push_str(&fmt_id(&rel));
+        if reloptions.len() > 2 {
+            match reloptions_clause(&reloptions) {
+                Ok(c) => b.push_str(&c),
+                Err(()) => {
+                    eprintln!("could not parse reloptions array");
+                    st.last_error = true;
+                    return;
+                }
+            }
+        }
+        b.push_str(" AS\n");
+        b.push_str(&viewdef);
+        if b.ends_with(';') {
+            b.pop();
+        }
+        if !checkoption.is_empty() {
+            b.push_str(&format!("\n WITH {checkoption} CHECK OPTION"));
+        }
+        b
+    };
+    if !buf.is_empty() && !buf.ends_with('\n') {
+        buf.push('\n');
+    }
+    let output = if show_linenumbers {
+        print_with_linenumbers(&buf, is_func)
+    } else {
+        buf
+    };
+    let _ = st.query_out.write_all(output.as_bytes());
+    let _ = st.query_out.flush();
+}
+
 fn dispatch(
     st: &mut PsqlState,
     cmd: &str,
@@ -2123,7 +2702,37 @@ fn dispatch(
             if !st.quiet {
                 println!("Timing is {}.", on_off(st.timing));
             }
+            warn_extra_args(cmd, opts, 1);
         }
+        "r" | "reset" => {
+            scan.reset_buffer();
+            if !st.quiet {
+                println!("Query buffer reset (cleared).");
+            }
+            warn_extra_args(cmd, opts, 0);
+        }
+        "p" | "print" => {
+            let q = scan.query_for_g();
+            if !q.is_empty() {
+                println!("{q}");
+            } else if !st.quiet {
+                println!("Query buffer is empty.");
+            }
+            let _ = std::io::stdout().flush();
+            warn_extra_args(cmd, opts, 0);
+        }
+        "w" | "write" => cmd_write(st, cmd, opts, scan),
+        "s" => cmd_history(st, cmd, opts, input),
+        "copyright" => {
+            print!("{COPYRIGHT_TEXT}\n");
+            let _ = std::io::stdout().flush();
+            warn_extra_args(cmd, opts, 0);
+        }
+        "encoding" => cmd_encoding(st, cmd, opts),
+        "errverbose" => cmd_errverbose(st, cmd, opts),
+        "restrict" => cmd_restrict(st, cmd, opts),
+        "unrestrict" => cmd_unrestrict(st, raw_rest),
+        "sf" | "sf+" | "sv" | "sv+" => cmd_show_definition(st, cmd, raw_rest),
         "echo" | "qecho" | "warn" => {
             // exec_command_echo (command.c): `-n` is only special when it is
             // the first unquoted option.
@@ -2197,15 +2806,19 @@ fn dispatch(
                 }
             }
         },
-        "i" | "include" => match opts.first() {
+        "i" | "include" | "ir" | "include_relative" => match opts.first() {
             None => {
-                eprintln!("\\i: missing required argument");
+                eprintln!("\\{cmd}: missing required argument");
                 st.last_error = true;
             }
             Some(f) => {
-                if let Err(e) = input.push_file(f) {
+                let f = expand_tilde(f);
+                let relative = matches!(cmd, "ir" | "include_relative");
+                if let Err(e) = input.push_include(&f, relative) {
                     eprintln!("{e}");
                     st.last_error = true;
+                } else {
+                    warn_extra_args(cmd, opts, 1);
                 }
             }
         },
@@ -2224,11 +2837,21 @@ fn dispatch(
         "c" | "connect" => {
             do_connect_meta(st, opts);
         }
-        "l" | "list" | "l+" | "list+" => {
-            let plus = cmd.ends_with('+');
-            if let Err(e) = describe::list_databases(st, opts.first().map(|s| s.as_str()), plus) {
-                eprintln!("{e}");
-                st.last_error = true;
+        "l" | "list" | "lx" | "listx" | "l+" | "list+" | "lx+" | "listx+" | "l+x" | "list+x" => {
+            let plus = cmd.contains('+');
+            let force_expanded = cmd.contains('x');
+            let save_expanded = st.popt.expanded;
+            if force_expanded {
+                st.popt.expanded = 1;
+            }
+            let res = describe::list_databases(st, opts.first().map(|s| s.as_str()), plus);
+            st.popt.expanded = save_expanded;
+            match res {
+                Ok(()) => warn_extra_args(cmd, opts, 1),
+                Err(e) => {
+                    eprintln!("{e}");
+                    st.last_error = true;
+                }
             }
         }
         "d" | "d+" | "dt" | "dt+" | "di" | "di+" | "dv" | "dv+" | "ds" | "ds+" | "dn" | "dn+"
@@ -2528,10 +3151,18 @@ fn dispatch(
             eprintln!("\\{cmd}: not supported by this psql port yet");
             st.last_error = true;
         }
+        "e" | "edit" | "ef" | "ev" | "password" | "z" | "zS" | "zx" | "zSx" | "zxS" => {
+            eprintln!("\\{cmd}: not supported by this psql port yet");
+            st.last_error = true;
+        }
         _ => {
-            eprintln!("invalid command \\{cmd}");
-            if st.interactive {
-                eprintln!("Try \\? for help.");
+            if cmd.starts_with("lo_") {
+                eprintln!("\\{cmd}: not supported by this psql port yet");
+            } else {
+                eprintln!("invalid command \\{cmd}");
+                if st.interactive {
+                    eprintln!("Try \\? for help.");
+                }
             }
             st.last_error = true;
         }
@@ -2574,6 +3205,7 @@ fn do_connect_meta(st: &mut PsqlState, opts: &[String]) {
             }
             st.conn = Some(conn);
             st.cparams = newp;
+            crate::sync_connection_encoding(st);
             if !st.quiet {
                 if host_changed {
                     if st.cparams.host.starts_with('/') {
@@ -3080,5 +3712,97 @@ mod tests {
         assert_eq!(getresults_requested(Some("-0")), Ok(0));
         assert_eq!(getresults_requested(Some("-1")), Err(()));
         assert_eq!(getresults_requested(Some("  -5")), Err(()));
+    }
+
+    #[test]
+    fn fmt_id_quotes_non_identifiers_and_keywords_like_c() {
+        assert_eq!(fmt_id("public"), "public");
+        assert_eq!(fmt_id("foo_1"), "foo_1");
+        assert_eq!(fmt_id("Weird"), "\"Weird\"");
+        assert_eq!(fmt_id("a b"), "\"a b\"");
+        assert_eq!(fmt_id("a\"b"), "\"a\"\"b\"");
+        // Keywords except unreserved ones are quoted (ScanKeywordCategories).
+        assert_eq!(fmt_id("select"), "\"select\"");
+        assert_eq!(fmt_id("true"), "\"true\"");
+        assert_eq!(fmt_id("name"), "name");
+    }
+
+    #[test]
+    fn append_sql_string_literal_matches_appendstringliteralconn() {
+        let mut q = String::from("SELECT ");
+        append_sql_string_literal(&mut q, "f(int)");
+        q.push_str("::x");
+        assert_eq!(q, "SELECT 'f(int)'::x");
+
+        let mut q = String::from("SELECT ");
+        append_sql_string_literal(&mut q, "a'b");
+        assert_eq!(q, "SELECT 'a''b'");
+
+        // Backslashes switch to E'' and insert a separator only when the
+        // buffer does not already end in a space.
+        let mut q = String::from("SELECT ");
+        append_sql_string_literal(&mut q, "a\\b'c");
+        assert_eq!(q, "SELECT E'a\\\\b''c'");
+
+        let mut q = String::from("key=");
+        append_sql_string_literal(&mut q, "a\\b");
+        assert_eq!(q, "key= E'a\\\\b'");
+    }
+
+    #[test]
+    fn reloptions_clause_formats_like_appendreloptionsarray() {
+        assert_eq!(reloptions_clause("").unwrap(), "");
+        assert_eq!(reloptions_clause("{}").unwrap(), "");
+        assert_eq!(
+            reloptions_clause("{security_invoker=true}").unwrap(),
+            "\n WITH (security_invoker='true')"
+        );
+        assert_eq!(
+            reloptions_clause("{a=1,\"b c\"=\"x y\"}").unwrap(),
+            "\n WITH (a='1', \"b c\"='x y')"
+        );
+        assert_eq!(
+            reloptions_clause("{security_barrier=on,fillfactor=70}").unwrap(),
+            "\n WITH (security_barrier='on', fillfactor='70')"
+        );
+        assert!(reloptions_clause("not-an-array").is_err());
+    }
+
+    #[test]
+    fn print_with_linenumbers_matches_c_header_and_body_rules() {
+        let func = "CREATE FUNCTION f() RETURNS int\n LANGUAGE sql\nAS $f$\nSELECT 1;\n$f$\n";
+        assert_eq!(
+            print_with_linenumbers(func, true),
+            concat!(
+                "        CREATE FUNCTION f() RETURNS int\n",
+                "         LANGUAGE sql\n",
+                "1       AS $f$\n",
+                "2       SELECT 1;\n",
+                "3       $f$\n"
+            )
+        );
+        let view = "CREATE VIEW v AS\n SELECT 1\n";
+        assert_eq!(
+            print_with_linenumbers(view, false),
+            concat!("1       CREATE VIEW v AS\n", "2        SELECT 1\n")
+        );
+        assert_eq!(print_with_linenumbers("", true), "");
+    }
+
+    #[test]
+    fn copyright_text_matches_psql_banner_shape() {
+        assert!(COPYRIGHT_TEXT.starts_with(
+            "PostgreSQL Database Management System\n(also known as Postgres, formerly known as Postgres95)\n\n"
+        ));
+        assert!(COPYRIGHT_TEXT
+            .ends_with("PROVIDE MAINTENANCE, SUPPORT, UPDATES, ENHANCEMENTS, OR MODIFICATIONS.\n"));
+        assert_eq!(COPYRIGHT_TEXT.matches("Portions Copyright").count(), 2);
+    }
+
+    #[test]
+    fn whole_line_strip_handles_restrict_and_sf_args() {
+        assert_eq!(strip_help_trailing("k;  "), "k");
+        assert_eq!(strip_help_trailing("f(int); ;"), "f(int)");
+        assert_eq!(strip_help_trailing(""), "");
     }
 }

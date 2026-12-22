@@ -12,3 +12,5 @@ mod t_pset;
 mod t_registered;
 #[path = "sigpipe.rs"]
 mod t_sigpipe;
+#[path = "small_meta.rs"]
+mod t_small_meta;
