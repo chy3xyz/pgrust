@@ -299,6 +299,20 @@ CI.
   `.github/workflows/linux-regress.yml` to make the W42/W48/W49/W50 lanes
   repeatable (weekly + dispatch), **not yet executed on GitHub Actions**, and
   release/dist profile, release tarball validation, and x86_64 remain open.
+- **G7 (partial, local evidence):** W43 Linux supervisor/systemd static drill
+  (graceful stop, kill -9 restart + crash artifacts + backoff) PASS and
+  experimental pgrust PITR PASS after a recovery-GUC harness fix; W44 real
+  ENOSPC + EIO fault drills PASS for native PG18 and experimental pgrust
+  (fsync/power-loss still SKIP pending dedicated VM/hardware lab); full
+  systemd boot/core-dump live drills and cross-version upgrades remain open.
+- **G8 (partial, local evidence):** W45 Linux 5k idle / 5k+64 active short soak
+  PASS with 0 errors, steady ~2.31 MB/conn (≤1 MB target not met, 24–72h
+  open); W46 benchmark baseline vs PG18 (geomean heap 3.38×, columnar 16.18×,
+  OLTP noisy ~0.81× median); W47 baseline 53 advisories fixed by W52
+  (cargo-deny + cargo-audit all green, 0 vulnerabilities/warnings/yanked);
+  W54 wires pinned weekly/release supply-chain audits + experimental SBOM
+  scaffold (GitHub Actions not yet executed); unsafe/panic ratchet burndown
+  and SBOM/signing/provenance remain open.
 
 ### Phase 2 working rules
 

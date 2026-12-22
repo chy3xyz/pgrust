@@ -112,6 +112,20 @@ NEEDS-VERIFICATION.
   Actions**; Linux x86_64, runner disk/time limits, and the moving
   `postgres:18` tag vs the exact PGDG `libpq` pin remain unvalidated.
 
+- **Operations/fault/scale evidence (local Linux arm64):** supervisor graceful
+  stop, `kill -9` auto-restart + crash JSON/backoff, and
+  `systemd-analyze verify` PASS; experimental pgrust PITR PASS; real ENOSPC
+  and EIO drills PASS for native PG18 and experimental pgrust (fsync/power-loss
+  still requires a dedicated Linux VM lab); 5k idle short soak passes with
+  ~2.31 MB/conn and 5k+64 active 0 errors/timeouts (≤1 MB target and 24–72h
+  remain open); benchmark baseline vs PG18 geomean 3.38× heap / 16.18×
+  columnar with noisy OLTP ~0.81× median.
+- **Supply chain/security baseline:** online `cargo-deny 0.22.3` +
+  `cargo-audit 0.23.0` now **all green** after W52 (53 advisories and yanked
+  crates fixed by 37 targeted package bumps; 0 vulnerabilities/warnings/yanked,
+  only 4 non-failing duplicate warnings); W54 wires weekly/release pinned
+  audits and an opt-in SBOM scaffold (GitHub Actions still unexecuted).
+
 ## Follow-up workstreams (W13–W37)
 
 | ID | Deliverable |
@@ -150,6 +164,13 @@ NEEDS-VERIFICATION.
 | W49 | Linux full-feature 112-test SQL regression: 99 PASS / 13 FAIL (`docs/production/sql-regression-linux-full-results.md`) |
 | W50 | Linux full 510-test isolation schedule: 510/510 on full + `PGRUST_TEST_MODULES=1` (`docs/production/isolation-linux-results.md`) |
 | W53 | `docs/production/regression-divergence-policy.md`, `scripts/ci/linux-full-regress.sh`, `.github/workflows/linux-regress.yml` (not yet executed on GitHub Actions) |
+| W43 | Linux supervisor kill-9/backoff/graceful drills + systemd-analyze verify; experimental pgrust PITR PASS after recovery-GUC fix (`docs/production/supervisor-live-results.md`, `pitr-pgrust-live-results.md`) |
+| W44 | Real ENOSPC + EIO fault injection in privileged Linux containers for native PG18 and pgrust (`docs/production/fault-injection-lab.md`); fsync still hardware-lab SKIP |
+| W45 | Linux arm64 5k-connection short soak: 5k idle 2.31 MB/conn, 5k+64 active 0 errors (`docs/production/soak-linux-results.md`); 24–72h still open |
+| W46 | Linux benchmark baseline vs PG18: geomean heap 3.38×, columnar 16.18×; noisy OLTP median 0.81× (`docs/production/benchmark-baseline-results.md`) |
+| W47 | Online supply-chain baseline: initial 53 advisories + metadata fixes; `cargo-deny`/`cargo-audit` tooling + SBOM/signing plan (`docs/release/supply-chain-baseline.md`) |
+| W52 | Dependency security remediation (37 packages bumped): cargo-deny + cargo-audit **all green**, 0 vulnerabilities/warnings/yanked |
+| W54 | `.github/workflows/supply-chain.yml` weekly pinned cargo-deny/cargo-audit jobs; release workflow cargo-audit + optional `ENABLE_SBOM` CycloneDX scaffold (not yet run on Actions) |
 
 ## Workstream status (W1–W12)
 
