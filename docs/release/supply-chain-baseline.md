@@ -4,6 +4,9 @@ Status: **online baseline recorded 2026-12-22** on branch
 `swarm/w47-supply-chain` (base commit
 `c87708b1e69df1a250437348bb58e266930d8186`, `Cargo.lock` SHA-256
 `c4a4798be66691319c616d8d79ba285618efcbee213cbaa9c3586603be722e7c`).
+**Dependency advisories remediated by W52 on 2026-12-22** (see §6): the
+lockfile refresh clears all 53 advisories, 4 yanked-crate warnings, and
+11 `unsound` warnings, and the full online audit is green.
 This report executes the online audit that `deny.toml` and
 `docs/release/supply-chain.md` previously only planned, records the real
 findings, fixes the safe metadata-only findings, and gives the concrete
@@ -671,3 +674,105 @@ or attest provenance; those TODOs are explicit fail-closed/warned gates.
    and artifact smoke test per `RELEASE_CHECKLIST.md` → publish manually
    (prerelease flag for `-beta`/`-rc`). Never claim an unimplemented gate
    or attach placeholder SBOM/provenance/signatures.
+
+## 6. W52 dependency remediation and final audit (2026-12-22)
+
+W52 resolved the baseline advisories by refreshing `Cargo.lock` to fixed
+releases. No Rust source, workspace `Cargo.toml` version requirement,
+workflow, or `deny.toml` policy was changed: the existing `"1"`/`"0.13"`/
+`"48"` workspace requirements already allow the patched versions, and
+`deny.toml` keeps `ignore = []` unchanged (no advisories were silenced).
+Only the `deny.toml` header comment was updated to record the green result.
+
+Branch `swarm/w52-deps-remediation` (base `77712b6853`).
+Baseline `Cargo.lock` SHA-256:
+`c4a4798be66691319c616d8d79ba285618efcbee213cbaa9c3586603be722e7c`.
+Remediated `Cargo.lock` SHA-256:
+`cc76620c89f8002ca088bbabde6b7f4b6a9155c262a858411c6bf2b2c3e786bd`.
+
+### Exact update commands
+
+Run in the `rust:1.96-bookworm` container (linux/arm64, Rust/Cargo 1.96.1)
+with the host Cargo registry cache mounted at `/cache/cargo-home`:
+
+```bash
+cargo update -p serde_json -p zstd -p zstd-safe -p zstd-sys \
+  -p wasmtime -p rustix -p serde -p serde_core -p serde_derive \
+  -p pin-project-lite
+# The first pass selected wasmtime 48.0.3; pin the patched 48.0.12 release
+# (loads the aligned cranelift/pulley/wasmparser patch set):
+cargo update -p wasmtime --precise 48.0.12
+```
+
+`Cargo.lock` still has 1,158 packages (946 workspace/path + 212 crates.io),
+with no packages added or removed; 37 packages were updated across the
+targeted dependency families:
+
+| Package | Baseline | Remediated | Fixes |
+| --- | --- | --- | --- |
+| `serde_json` | 1.0.151 | **1.0.157** | `RUSTSEC-2026-0649`, `-0650`, `-0659` |
+| `zstd` | 0.13.3 | **0.13.6** | `RUSTSEC-2026-0391` |
+| `zstd-safe` | 7.2.4 | **7.4.2** | `RUSTSEC-2026-0398`, `-0403` + 10 `unsound` warnings |
+| `zstd-sys` | 2.0.16+zstd.1.5.7 | **2.2.0+zstd.1.6.0** | `RUSTSEC-2026-0410` |
+| `wasmtime` (+ `wasmtime-environ`, `wasmtime-internal-*` 8 crates) | 48.0.2 | **48.0.12** | all 46 `wasmtime` advisories |
+| `pulley-interpreter`, `pulley-macros` | 48.0.2 | **48.0.12** | transitive wasmtime alignment |
+| `cranelift-*` (13 crates) | 0.135.2 | **0.135.12** | transitive wasmtime alignment |
+| `wasm-encoder`, `wasmparser`, `wasmprinter` | 0.254.0 | **0.254.2** | transitive wasmtime alignment |
+| `rustix` | 1.1.5 | **1.1.6** | `RUSTSEC-2026-0486` (`unsound`) |
+| `serde`, `serde_core`, `serde_derive` | 1.0.229 | **1.0.230** | yanked -> non-yanked family |
+| `pin-project-lite` | 0.2.17 | **0.2.19** | yanked -> non-yanked |
+
+### Compatibility validation
+
+All commands ran with `--locked`; check commands were `--offline` after
+`cargo fetch --locked`:
+
+- `cargo metadata --locked --no-deps` — success.
+- `cargo xtask check workspace-deps --enforce` — success.
+- `cargo check --locked --offline -p instaux -p basebackup_compress
+  -p compression -p parquet_read -p pgrc_codec -p xlogreader -p xloginsert`
+  — success (shipped `serde_json` and `zstd` users).
+- `cargo check --locked --offline -p gravity_expr -p gravity_wasm
+  --features gravity_expr/wasmtime-oracle,gravity_wasm/wasmtime-oracle`
+  — success (optional `wasmtime-oracle` feature and `rustix`).
+- `cargo check --locked --offline -p main_main --features main_main/full`
+  — success (full shipped dependency graph; 46s with warm target cache).
+
+No crate code compatibility changes were required.
+
+### Final online supply-chain audit
+
+Ran `scripts/release/supply_chain_audit.sh --full` in
+`rust:1.96-bookworm` with `cargo-deny 0.22.3` and `cargo-audit 0.23.0`
+(`rustc`/`cargo` 1.96.1, online network access; advisory DB 1,673
+advisories loaded):
+
+```text
+=== cargo deny check advisories bans licenses sources ===
+advisories ok, bans ok, licenses ok, sources ok
+EXIT: 0
+=== cargo deny check ===
+advisories ok, bans ok, licenses ok, sources ok
+EXIT: 0
+=== cargo audit ===
+Loaded 1673 security advisories
+Scanning Cargo.lock for vulnerabilities (1158 crate dependencies)
+EXIT: 0
+== supply-chain audit finished (status=0) ==
+```
+
+- `cargo-deny`: 0 vulnerabilities, 0 yanked warnings, 0 unmaintained
+  warnings, 0 license/source errors; `bans` retains only the 4 existing
+  duplicate-version warnings (`getrandom`, `hashbrown`, `syn`,
+  `windows-sys`), which are non-failing. No `deny.toml` ignore, license, or
+  bans-skip entries were added.
+- `cargo-audit`: 0 vulnerabilities and 0 allowed warnings (the 11 `unsound`
+  and 4 yanked warnings are gone).
+- The existing release workflow `supply-chain` job (cargo-deny 0.22.3
+  running `cargo deny check advisories bans licenses sources`) should now
+  pass against the committed lockfile.
+
+Remaining supply-chain items are non-advisory GA work already tracked in
+§4/§5: pin `cargo-audit 0.23.0` and a scheduled online audit job in CI,
+SBOM generation, signing/notarization, provenance attestations,
+reproducible builds, and optional `cargo-vet` evaluation.

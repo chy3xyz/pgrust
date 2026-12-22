@@ -1,7 +1,8 @@
 # pgrust Supply-Chain Security Plan
 
-Status: baseline supply-chain plan for `v0.4-beta` (W12, 2026-12-22).
-This document records the current state and the target controls for the
+Status: baseline supply-chain plan for `v0.4-beta` (W12, 2026-12-22);
+dependency advisories remediated by W52 (2026-12-22). This document records
+the current state and the target controls for the
 pgrust toolchain, dependency graph, build artifacts, SBOM, provenance,
 reproducibility, signing keys, vulnerability response, and AGPL/license
 distribution. It intentionally distinguishes what is wired today from
@@ -12,8 +13,9 @@ Related documents:
 - [`docs/release/process.md`](process.md) — release runbook, artifact matrix,
   signing/notarization flow, rollback/yank policy.
 - [`docs/release/supply-chain-baseline.md`](supply-chain-baseline.md) — W47
-  online cargo-deny/cargo-audit baseline results, fixes, remaining blockers,
-  and concrete SBOM/signing/provenance/CI implementation plan.
+  online cargo-deny/cargo-audit baseline results, W52 dependency remediation
+  and green re-run, remaining blockers, and concrete
+  SBOM/signing/provenance/CI implementation plan.
 - [`scripts/release/supply_chain_audit.sh`](../../scripts/release/supply_chain_audit.sh)
   — helper running the pinned online baseline in Docker or with local tools.
 - [`RELEASE_CHECKLIST.md`](../../RELEASE_CHECKLIST.md) — operator checklist.
@@ -184,11 +186,19 @@ dependencies.
   (46 `wasmtime 48.0.2` optional oracle-only, 3 `serde_json 1.0.151`
   shipped, 4 `zstd`/`zstd-safe`/`zstd-sys` shipped) and 4 yanked warnings**;
   bans ok with 4 duplicate warnings; licenses ok after the 38 manifest
-  metadata fixes; sources ok. No advisory exceptions were added. The release
-  supply-chain job therefore fails closed until dependency upgrades land.
-  See [`docs/release/supply-chain-baseline.md`](supply-chain-baseline.md)
-  for exact advisory IDs, severity, recommended version constraints, and
-  the SBOM/signing/provenance plan.
+  metadata fixes; sources ok. No advisory exceptions were added.
+- **Remediated (W52, 2026-12-22):** `Cargo.lock` was refreshed to fixed
+  releases (`serde_json 1.0.157`; `zstd 0.13.6` / `zstd-safe 7.4.2` /
+  `zstd-sys 2.2.0+zstd.1.6.0`; `wasmtime 48.0.12`; `rustix 1.1.6`;
+  `serde`/`serde_core`/`serde_derive 1.0.230`; `pin-project-lite 0.2.19`)
+  without changing workspace version requirements or `deny.toml` policy
+  (`ignore = []` unchanged). The full online
+  `scripts/release/supply_chain_audit.sh --full` re-run is green:
+  advisories/bans/licenses/sources all ok (bans reports only the 4 existing
+  duplicate-version warnings) and `cargo-audit` reports 0 vulnerabilities,
+  0 warnings, 0 yanked crates. The existing release supply-chain job should
+  now pass; see [`docs/release/supply-chain-baseline.md`](supply-chain-baseline.md)
+  for exact update commands, package diffs, and verification logs.
 - Run locally/in Docker:
   `scripts/release/supply_chain_audit.sh` (Docker default) or
   `cargo deny check` after `cargo install --locked cargo-deny --version
@@ -199,7 +209,9 @@ dependencies.
 - Baseline `cargo-audit 0.23.0` executed online by W47: **53
   vulnerabilities found, 15 allowed warnings** (11 `unsound` advisories + 4
   yanked crates; same vulnerability set as cargo-deny, plus unsound findings
-  cargo-deny 0.22.3 did not emit). Details in
+  cargo-deny 0.22.3 did not emit). W52 re-ran `cargo-audit 0.23.0` online
+  after the lockfile refresh: **0 vulnerabilities, 0 warnings, 0 yanked
+  crates**. Details in
   [`docs/release/supply-chain-baseline.md`](supply-chain-baseline.md).
 - Not yet wired in CI or the release workflow. **TODO:** pin `cargo-audit
   0.23.0` (or a newer reviewed version), add `cargo audit` to the release
@@ -497,10 +509,10 @@ Distribution requirements and controls:
 | Control | Owner | Status / next action |
 | --- | --- | --- |
 | Pinned Rust 1.96.0 (`rust-toolchain.toml`) + `--locked` | Maintainers | In place; record rustc/cargo in `BUILD_INFO.json` |
-| `deny.toml` (W4) + cargo-deny 0.22.3 release job | W4/W12 | On `main`; W47 online baseline executed — advisories FAILED (53 errors, 4 warnings) pending dependency upgrades; licenses/bans/sources green |
+| `deny.toml` (W4) + cargo-deny 0.22.3 release job | W4/W12 | On `main`; W47 baseline recorded 53 advisories + 4 yanked warnings; W52 lockfile remediation makes the full online audit green (advisories/bans/licenses/sources ok; 0 yanked; no ignores) |
 | Pin `RUST_IMAGE` and Linux build container/package set by digest | W12/release-eng | TODO |
 | Pin GitHub Actions by SHA; Dependabot/Renovate | W12/maintainers | TODO |
-| Pinned `cargo-audit` gate | W12 | W47 baseline run with 0.23.0 (53 vulns, 15 warnings); CI wiring TODO (blocking GA) |
+| Pinned `cargo-audit` gate | W12 | W47 baseline run with 0.23.0 (53 vulns, 15 warnings); W52 online re-run green (0 vulnerabilities, 0 warnings); CI wiring TODO (blocking GA) |
 | `cargo-vet` evaluation | W12/W4 | TODO (recommended for GA) |
 | SBOM via pinned cargo-cyclonedx 0.5.10 / syft v1.58.0 + container SBOM | W12/release-eng | TODO (blocking GA; concrete plan in `docs/release/supply-chain-baseline.md`) |
 | SLSA-style provenance/Sigstore attestations | W12/release-eng | TODO (blocking GA) |
