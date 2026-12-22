@@ -7,12 +7,12 @@
 //! Memory: the counts and the list are `u32` per code (8 bytes a code, at most the cost home's `LIGHT_MAX_CODES`: 8 MiB a
 //! worker, plus the list's spare entry), from the claim's arena, which draws on the statement's grant (a refused draw
 //! leaves the part on the hashed table) and is released with the claim's scratch; nothing outlives the statement.
+use crate::view::site_ptr;
 use gravity_abi::breaker::{
     light_claim_takes, light_dense, light_keeps, light_takes, light_ways, prefetch_read, Appender,
     KeyCell, Rec, RecordLayout, CODE_FRONT_MIN_CODES, LIGHT_KEYS_MAX_GROUPS, LIGHT_MAX_CODES,
-    LIGHT_WAYS, T1, T1_BYPASS,
+    LIGHT_WAYS, T1_BYPASS,
 };
-use gravity_abi::ctx::{lane, site_ptr};
 use gravity_abi::hash::KeyHash;
 use gravity_abi::Ctx;
 use gravity_abi::{word, PtrWord, Word};
@@ -99,14 +99,14 @@ crate::contract::host! {
     /// that is not codes, a claim of too few rows to fill the part's arrays (the cost home's `light_claim_takes`) or a
     /// refused draw leaves `cap` 0. 0, or the convert's negative status.
     pub unsafe fn front_light_bind(ctx: *mut Ctx, st: *mut u8, w: *mut u8, desc: u64, part: u64, fps: *const u8) -> i64 {
-        guard!(gravity_abi::status::ERROR, bind(ctx, st, &mut *(w as *mut LightWords), desc, part, fps as *const [u64; 2]))
+        guard!(gravity_abi::status::ERROR, bind(ctx, st, &mut *crate::view::raw_mut(w as *mut LightWords), desc, part, fps as *const [u64; 2]))
     }
 }
 
 crate::contract::host! {
     /// The bound part's counts into the claim's T1 at the claim's end. 0, or a negative status.
     pub unsafe fn front_light_flush(ctx: *mut Ctx, st: *mut u8, w: *mut u8, desc: u64) -> i64 {
-        guard!(gravity_abi::status::ERROR, convert(ctx, st, &mut *(w as *mut LightWords), desc))
+        guard!(gravity_abi::status::ERROR, convert(ctx, st, &mut *crate::view::raw_mut(w as *mut LightWords), desc))
     }
 }
 
@@ -132,7 +132,9 @@ crate::contract::host! {
 /// Key `k`'s entry after the words.
 #[inline(always)]
 fn key(w: *mut LightWords, k: usize) -> *mut LightKey {
-    let keys = w.cast::<u8>().wrapping_add(core::mem::size_of::<LightWords>()) as *mut LightKey;
+    let keys = w
+        .cast::<u8>()
+        .wrapping_add(core::mem::size_of::<LightWords>()) as *mut LightKey;
     keys.wrapping_add(k)
 }
 
@@ -144,14 +146,14 @@ fn declined(w: *mut LightWords, nkeys: usize) -> *mut u64 {
 
 #[inline(always)]
 unsafe fn bind_keys(ctx: *mut Ctx, st: *mut u8, w: *mut LightWords, desc: u64, part: u64) -> i64 {
-    if (*w).part != part {
+    if crate::view::raw_mut(w).part != part {
         let r = convert_keys(ctx, st, w, desc);
         if r < 0 {
             return r;
         }
-        (*w).part = part;
+        crate::view::raw_mut(w).part = part;
     }
-    (*w).cap = 0;
+    crate::view::raw_mut(w).cap = 0;
     let (site, nkeys) = (
         site_ptr(ctx, (desc >> 40 & 0xffff) as usize),
         (desc >> 24 & 0xff) as usize,
@@ -161,22 +163,22 @@ unsafe fn bind_keys(ctx: *mut Ctx, st: *mut u8, w: *mut LightWords, desc: u64, p
     }
     let mut product = 1u64;
     for k in 0..nkeys {
-        let e = &mut *key(w, k);
+        let e = &mut *crate::view::raw_mut(key(w, k));
         e.fps = word(e.next.ptr());
         let l = gravity_abi::site::lane(site, e.lane as usize);
         (e.size, e.stride) = (l.ncodes_or_scale as u64, product);
         product = product.saturating_mul(e.size);
-        if l.kind != lane::KIND_CODES || product > LIGHT_MAX_CODES {
+        if l.kind != gravity_abi::lane::KIND_CODES || product > LIGHT_MAX_CODES {
             return 0;
         }
     }
     // a product past half the bound window's rows (the part's first) counts too few rows a count: the hashed table
-    if !light_takes(product, (*site).rows as u64) {
+    if !light_takes(product, crate::view::raw_mut(site).rows as u64) {
         return 0;
     }
-    (*w).ncodes = product;
-    (*w).ways = 0;
-    grow(ctx, &mut *w)
+    crate::view::raw_mut(w).ncodes = product;
+    crate::view::raw_mut(w).ways = 0;
+    grow(ctx, &mut *crate::view::raw_mut(w))
 }
 
 /// The bound part's counts converted (`walk_by`); a part the front counted (`cap` not 0) at fewer rows a touched count
@@ -189,10 +191,10 @@ unsafe fn convert_keys(ctx: *mut Ctx, st: *mut u8, w: *mut LightWords, desc: u64
     let keys = if nkeys == 0 {
         &[][..]
     } else {
-        core::slice::from_raw_parts(key(w, 0), nkeys)
+        crate::view::raw_slice(key(w, 0), nkeys)
     };
     let (ix, latch) = (Many { keys, n: nkeys }, declined(w, nkeys));
-    let w = &mut *w;
+    let w = &mut *crate::view::raw_mut(w);
     let (touched, mut rows) = (if w.cap != 0 { w.n } else { 0 }, 0u64);
     let r = walk_by::<_, 1>(
         ctx,
@@ -204,7 +206,7 @@ unsafe fn convert_keys(ctx: *mut Ctx, st: *mut u8, w: *mut LightWords, desc: u64
         &mut rows,
     );
     if touched != 0 && !light_keeps(touched, rows) {
-        *latch = 1;
+        *crate::view::raw_mut(latch) = 1;
     }
     r
 }
@@ -232,8 +234,11 @@ unsafe fn bind(
     w.ncodes = l.ncodes_or_scale as u64;
     // the claim's rows: its granules' windows (the window's rows a granule); a claim of fewer rows than fill the part's
     // arrays counts each code it touches about once and walks its list at random (W8: 4 granules over 1 M codes)
-    let rows = (*ctx).claim.len().saturating_mul((*site).rows as u64);
-    if l.kind != lane::KIND_CODES
+    let rows = crate::view::raw_mut(ctx)
+        .claim
+        .len()
+        .saturating_mul(crate::view::raw_mut(site).rows as u64);
+    if l.kind != gravity_abi::lane::KIND_CODES
         || w.ncodes > LIGHT_MAX_CODES
         || !light_claim_takes(w.ncodes, rows)
     {
@@ -241,7 +246,7 @@ unsafe fn bind(
     }
     // D3159: a part of few codes a row counts in ways (the cost home's `light_ways` at the bound window's rows), when the
     // program tests the ways (`LD_WAYS`)
-    if desc & LD_WAYS != 0 && light_ways(w.ncodes, (*site).rows as u64) {
+    if desc & LD_WAYS != 0 && light_ways(w.ncodes, crate::view::raw_mut(site).rows as u64) {
         w.ways = w.ncodes;
     }
     grow(ctx, w)
@@ -253,21 +258,21 @@ unsafe fn bind(
 /// claim's scratch, and a claim never crosses a part's edge). A part in ways marks `n` (it keeps no list: the convert
 /// walks its codes in code order). 0.
 #[inline(always)]
-unsafe fn grow(ctx: *mut Ctx, w: &mut LightWords) -> i64 {
+fn grow(ctx: *mut Ctx, w: &mut LightWords) -> i64 {
     let ways = if w.ways != 0 { LIGHT_WAYS } else { 1 };
     if w.ncodes > w.alloc || ways > w.wcap {
         // the list holds one entry past the codes: the row loop writes `touched[n]` on every row, `n` counting fresh codes
         let cap = w.ncodes.next_power_of_two().max(CODE_FRONT_MIN_CODES) as usize;
         let wcap = ways as usize;
         let (c, t) = (
-            crate::util::scratch(ctx, cap * 4 * wcap),
-            crate::util::scratch(ctx, cap * 4 + 8),
+            crate::view::scratch(ctx, cap * 4 * wcap),
+            crate::view::scratch(ctx, cap * 4 + 8),
         );
         if c.is_null() || t.is_null() {
             (w.alloc, w.wcap, w.ways) = (0, 0, 0);
             return 0;
         }
-        core::ptr::write_bytes(c, 0, cap * 4 * wcap);
+        crate::view::write_bytes(c, 0, cap * 4 * wcap);
         (w.cnt, w.touched, w.alloc, w.wcap) = (
             word(c as *mut u32),
             word(t as *mut u32),
@@ -306,14 +311,14 @@ unsafe fn walk(ctx: *mut Ctx, st: *mut u8, w: &mut LightWords, desc: u64, dense:
     }
     let (a_st, rep) = (st as *mut AggState, desc >> 8 & 0xff);
     let rep_off = if rep != LD_NONE {
-        (*(*a_st).layout.ptr()).slot_off(rep as usize) as usize
+        (*crate::view::raw_mut(a_st).layout.ptr()).slot_off(rep as usize) as usize
     } else {
         0
     };
     let fps = if w.fps.ptr().is_null() || w.ncodes == 0 {
         &[][..]
     } else {
-        core::slice::from_raw_parts(w.fps.ptr(), w.ncodes as usize)
+        crate::view::raw_slice(w.fps.ptr(), w.ncodes as usize)
     };
     let ix = One { fps, rep, rep_off };
     match w.ways {
@@ -398,7 +403,7 @@ impl CountIndex for Many<'_> {
         for k in 0..self.n {
             let (e, c) = self.code(k, i);
             // SAFETY: `e.fps` is the bound part's Fp128 table, `e.size` entries; `c < e.size`.
-            let fp = unsafe { *e.fps.ptr().wrapping_add(c as usize) };
+            let fp = *crate::view::raw_ref(e.fps.ptr().wrapping_add(c as usize));
             (img.0[2 * k], img.0[2 * k + 1]) = (fp[0], fp[1]);
         }
         img
@@ -447,7 +452,10 @@ unsafe fn walk_by<I: CountIndex, const WAYS: usize>(
         return 0;
     }
     let (a_st, part) = (st as *mut AggState, w.part as u32);
-    let (layout, t) = (&*(*a_st).layout.ptr(), (*a_st).t.ptr());
+    let (layout, t) = (
+        &*crate::view::raw_mut(a_st).layout.ptr(),
+        crate::view::raw_mut(a_st).t.ptr(),
+    );
     let size = layout.size() as usize;
     let mut ap: Option<Appender> = None;
     let (count, nk) = ((desc & 0xff) as usize, (desc >> 16 & 0xff) as usize);
@@ -459,58 +467,65 @@ unsafe fn walk_by<I: CountIndex, const WAYS: usize>(
         if dense {
             i as u32
         } else {
-            *w.touched.ptr().add(i as usize)
+            *crate::view::raw_ref(w.touched.ptr().wrapping_add(i as usize))
         }
     };
     let stride = w.alloc as usize;
     // the code's count over the ways, and the ways cleared behind it
-    let count_of = |c: *mut u32| (0..WAYS).fold(0u64, |a, k| a + *c.add(k * stride) as u64);
-    let clear = |c: *mut u32| (0..WAYS).for_each(|k| *c.add(k * stride) = 0);
+    let count_of = |c: *mut u32| {
+        (0..WAYS).fold(0u64, |a, k| {
+            a + *crate::view::raw_ref(c.wrapping_add(k * stride)) as u64
+        })
+    };
+    let clear =
+        |c: *mut u32| (0..WAYS).for_each(|k| *crate::view::raw_mut(c.wrapping_add(k * stride)) = 0);
     for i in 0..n {
-        let held = (*t).flags & T1_BYPASS == 0;
+        let held = crate::view::raw_mut(t).flags & T1_BYPASS == 0;
         if i + 2 * LIGHT_PF < n {
             ix.prefetch(code_at(i + 2 * LIGHT_PF));
         }
         if held && i + LIGHT_PF < n {
-            (*t).prefetch_home(KeyHash::of(&ix.image(code_at(i + LIGHT_PF)).as_ref()[..nk]));
+            crate::view::raw_mut(t)
+                .prefetch_home(KeyHash::of(&ix.image(code_at(i + LIGHT_PF)).as_ref()[..nk]));
         }
         let code = code_at(i);
-        let c = w.cnt.ptr().add(code as usize);
+        let c = w.cnt.ptr().wrapping_add(code as usize);
         let v = count_of(c);
         if v == 0 {
             continue;
         }
-        *rows += v;
+        *crate::view::raw_mut(rows) += v;
         let img = ix.image(code);
         let keys = &img.as_ref()[..nk];
         let p = if held {
             if let Some(mut a) = ap.take() {
-                a.finish();
+                crate::view::appender_finish(&mut a);
             }
             // the probe finds or opens the record in its home pair as `locate`'s first step; a full pair, the estimate's
             // bypass and the bypass's append are M1's (a probe-opened record is folded into at once, before the next probe)
-            T1::probe(t, keys, KeyHash::of(keys))
+            crate::view::t1_probe(t, keys, KeyHash::of(keys))
         } else {
             // the bypass (V4R-200, the ladder's `Front::convert` form): the record opened in place in its partition's
             // buffer through one appender (`locate`'s route and `append_new`'s zeroed open), its head words held across
             // the walk; a full pool finishes the appender and takes M1's locate below (its flush), then a fresh one
-            let a = ap.get_or_insert_with(|| T1::appender(t));
+            let a = ap.get_or_insert_with(|| crate::view::t1_appender(t));
             let at = a.reserve(
-                (*t).route(keys, KeyHash::of(keys))
-                    .part((*a_st).pbits as u32),
+                crate::view::raw_mut(t)
+                    .route(keys, KeyHash::of(keys))
+                    .part(crate::view::raw_mut(a_st).pbits as u32),
             );
             if at.is_none() {
                 ap.take().unwrap().finish();
             }
             if let Some(d) = at {
-                core::ptr::write_bytes(d, 0, size);
-                Rec::at(d, layout).open(keys);
+                crate::view::write_bytes(d, 0, size);
+                crate::view::rec_at_ptr(d, layout).open(keys);
                 if once {
                     // count-at-append (V4R-210): the fresh record's count and representative stored, never read back (a read
                     // of the just-reserved line waited on its fill); `Rec::open` left the representative at MINCODE_NONE
-                    *(d.add(count_off) as *mut u64) = v;
+                    *crate::view::raw_mut(d.wrapping_add(count_off) as *mut u64) = v;
                     ix.store_reps(
-                        core::slice::from_raw_parts_mut(d, layout.size() as usize),
+                        crate::view::raw_slice_mut(d, layout.size() as usize),
                         layout,
                         part,
                         code,
@@ -528,13 +543,13 @@ unsafe fn walk_by<I: CountIndex, const WAYS: usize>(
                 p => p as *mut u8,
             },
         };
-        let r = Rec::at(p, layout);
+        let r = crate::view::rec_at_ptr(p, layout);
         r.add_count(count, v as i64);
         ix.fold_reps(&r, part, code);
         clear(c);
     }
     if let Some(mut a) = ap {
-        a.finish();
+        crate::view::appender_finish(&mut a);
     }
     w.n = 0;
     0
@@ -543,7 +558,7 @@ unsafe fn walk_by<I: CountIndex, const WAYS: usize>(
 #[cfg(test)]
 mod count_index_tests {
     use super::*;
-    use gravity_abi::breaker::SlotKind;
+    use gravity_abi::breaker::{SlotKind, T1};
 
     #[test]
     fn one_and_many_indexes_read_their_fp128_tables_as_slices() {
@@ -615,7 +630,7 @@ mod fit {
     //!   cargo test --profile fast-profile -p gravity_kernels --lib dict::strategies::front_light::fit -- --ignored --nocapture
     use super::*;
     use cost_profile::fit::{break_even_div, least_squares};
-    use gravity_abi::breaker::{HashAgg, KeyKind, RecordLayout, SlotKind};
+    use gravity_abi::breaker::{HashAgg, KeyKind, RecordLayout, SlotKind, T1};
     use gravity_abi::ctx::ctx_size;
     use gravity_abi::{Partials, ProgramBlock};
     use std::time::Instant;

@@ -15,6 +15,7 @@ use gravity_abi::Ctx;
 use gravity_abi::PtrWord;
 
 use crate::util;
+use crate::view::{advance, for_each_row, row_valid, seek, site};
 
 /// A mark's code for its part's NULL row (lowerv4 heads.rs): the part's rows whose key is NULL (no dictionary code: pgrc
 /// caps a part's codes below 2^24).
@@ -61,7 +62,7 @@ pub const PASS_NO_TABLE: u64 = NO_TABLE as u64;
 /// # Safety
 /// `t` points at `slots` (at least 1) readable words.
 pub unsafe fn pass_slot(t: *const u32, slots: usize, code: u32) -> i64 {
-    slot(core::slice::from_raw_parts(t, slots), slots, code)
+    slot(crate::view::raw_slice(t, slots), slots, code)
 }
 
 /// The rows of `mark`'s code from the count pass's table for its part, when the pass counted it.
@@ -69,8 +70,11 @@ unsafe fn counted(dir: *const u64, mark: u64) -> Option<i64> {
     if dir.is_null() {
         return None;
     }
-    let (start, n) = ((mark >> 32) & 0x7fff_ffff, *dir as usize);
-    let e = |i: usize| dir.add(PASS_DIR_HDR + i * PASS_DIR_ENTRY);
+    let (start, n) = (
+        (mark >> 32) & 0x7fff_ffff,
+        *crate::view::raw_ref(dir) as usize,
+    );
+    let e = |i: usize| dir.wrapping_add(PASS_DIR_HDR + i * PASS_DIR_ENTRY);
     let (mut lo, mut hi) = (0, n);
     while lo < hi {
         let m = (lo + hi) / 2;
@@ -80,21 +84,24 @@ unsafe fn counted(dir: *const u64, mark: u64) -> Option<i64> {
             hi = m
         }
     }
-    if lo == n || *e(lo) != start {
+    if lo == n || *crate::view::raw_ref(e(lo)) != start {
         return None;
     }
     let x = e(lo);
-    match *x.add(1) as usize {
+    match *x.wrapping_add(1) as usize {
         slots if slots != NO_TABLE && slots as u64 & PASS_SPARSE != 0 => sparse(
-            core::slice::from_raw_parts(
-                *x.add(2) as *const u64,
+            crate::view::raw_slice(
+                *crate::view::raw_ref(x.wrapping_add(2)) as *const u64,
                 (slots as u64 & !PASS_SPARSE) as usize,
             ),
             (slots as u64 & !PASS_SPARSE) as usize,
             mark as u32,
         ),
         slots if slots != SEEN && slots != NO_TABLE => Some(slot(
-            core::slice::from_raw_parts(*x.add(2) as *const u32, slots),
+            crate::view::raw_slice(
+                *crate::view::raw_ref(x.wrapping_add(2)) as *const u32,
+                slots,
+            ),
             slots,
             mark as u32,
         )),
@@ -118,63 +125,68 @@ fn sparse(t: &[u64], n: usize, code: u32) -> Option<i64> {
 
 /// `heads_tally`'s window: its rows from the site's cursor (its selection's, a NULL row into the table's last slot).
 unsafe fn tally_window(ctx: *mut Ctx, k: usize, dir: *mut u64) -> i64 {
-    let s = util::site(ctx, k);
+    let s = site(ctx, k);
     let part = s.part_id as usize;
-    if dir.is_null() || part >= *dir as usize {
+    if dir.is_null() || part >= *crate::view::raw_ref(dir) as usize {
         return 0;
     }
-    let e = dir.add(PASS_DIR_HDR + part * PASS_DIR_ENTRY);
+    let e = dir.wrapping_add(PASS_DIR_HDR + part * PASS_DIR_ENTRY);
     // D4554: a sparse entry is the protocol's (no claim counts its part)
-    if *e.add(1) as usize == NO_TABLE || *e.add(1) & PASS_SPARSE != 0 {
+    if *e.wrapping_add(1) as usize == NO_TABLE
+        || *crate::view::raw_ref(e.wrapping_add(1)) & PASS_SPARSE != 0
+    {
         return 0;
     }
-    if (*s.lanes.ptr()).ptr.ptr().is_null() && gravity_abi::site::lane_fill(s, 0) < 0 {
+    if crate::view::raw_ref(s.lanes.ptr()).ptr.ptr().is_null() && crate::view::lane_fill(s, 0) < 0 {
         return ERROR;
     }
-    let l = &*s.lanes.ptr();
-    let (t, slots) = match *e.add(2) as *mut u32 {
-        t if !t.is_null() => (t, *e.add(1) as usize),
+    let l = crate::view::raw_ref(s.lanes.ptr());
+    let (t, slots) = match *e.wrapping_add(2) as *mut u32 {
+        t if !t.is_null() => (t, *crate::view::raw_ref(e.wrapping_add(1)) as usize),
         _ => {
             let ncodes = l.ncodes_or_scale as usize;
             if ncodes == 0 {
-                *e.add(1) = NO_TABLE as u64;
+                *crate::view::raw_mut(e.wrapping_add(1)) = NO_TABLE as u64;
                 return 0;
             }
             let bytes = 4 * (ncodes + 1);
-            let t = gravity_abi::program::pin_statement(ctx, bytes as u64) as *mut u32;
+            let t = crate::view::pin_statement(ctx, bytes as u64) as *mut u32;
             if t.is_null() {
                 crate::host_abi::pin_refused(bytes);
                 return ERROR;
             }
-            (*e.add(1), *e.add(2)) = ((ncodes + 1) as u64, t as u64);
+            (
+                *crate::view::raw_mut(e.wrapping_add(1)),
+                *crate::view::raw_mut(e.wrapping_add(2)),
+            ) = ((ncodes + 1) as u64, t as u64);
             (t, ncodes + 1)
         }
     };
     let past = if s.sel.ptr().is_null() && l.valid.ptr().is_null() && l.width == 4 {
         let (from, to) = (s.cursor as usize, s.rows as usize);
         !tally_runs(
-            core::slice::from_raw_parts_mut(t, slots),
-            core::slice::from_raw_parts(
-                (l.ptr.ptr() as *const u32).add(from),
+            crate::view::raw_slice_mut(t, slots),
+            crate::view::raw_slice(
+                (l.ptr.ptr() as *const u32).wrapping_add(from),
                 to.saturating_sub(from),
             ),
         )
     } else {
         let at = |i: usize| match l.width {
-            2 => *(l.ptr.ptr() as *const u16).add(i) as u32,
-            8 => *(l.ptr.ptr() as *const u64).add(i) as u32,
-            _ => *(l.ptr.ptr() as *const u32).add(i),
+            2 => *crate::view::raw_ref((l.ptr.ptr() as *const u16).wrapping_add(i)) as u32,
+            8 => *crate::view::raw_ref((l.ptr.ptr() as *const u64).wrapping_add(i)) as u32,
+            _ => *crate::view::raw_ref((l.ptr.ptr() as *const u32).wrapping_add(i)),
         };
         let mut past = false;
-        let _ = util::for_each_row(s, |i| {
+        let _ = for_each_row(s, |i| {
             #[allow(clippy::unnecessary_cast)]
-            let x = if util::row_valid(l.valid.ptr() as *const u64, i) {
+            let x = if row_valid(l.valid.ptr() as *const u64, i) {
                 at(i) as usize
             } else {
                 slots - 1
             };
             match x < slots {
-                true => *t.add(x) += 1,
+                true => *crate::view::raw_mut(t.wrapping_add(x)) += 1,
                 false => past = true,
             }
             true
@@ -182,7 +194,7 @@ unsafe fn tally_window(ctx: *mut Ctx, k: usize, dir: *mut u64) -> i64 {
         past
     };
     if past {
-        *e.add(1) = NO_TABLE as u64;
+        *crate::view::raw_mut(e.wrapping_add(1)) = NO_TABLE as u64;
     }
     0
 }
@@ -227,10 +239,10 @@ const SIDE: u64 = u64::MAX;
 
 unsafe fn count(ctx: *mut Ctx, k: usize, mark: u64, memo: *mut u64) -> i64 {
     let start = (mark >> 32) & 0x7fff_ffff;
-    if memo.is_null() || (*ctx).program.ptr().is_null() {
+    if memo.is_null() || crate::view::raw_mut(ctx).program.ptr().is_null() {
         return walk(ctx, k, mark, None);
     }
-    match lookup(*memo as *const u64, start) {
+    match lookup(*crate::view::raw_ref(memo) as *const u64, start) {
         None => {
             if !file(ctx, memo, start, SEEN, core::ptr::null_mut()) {
                 return ERROR;
@@ -239,7 +251,7 @@ unsafe fn count(ctx: *mut Ctx, k: usize, mark: u64, memo: *mut u64) -> i64 {
         }
         Some((_, SEEN)) => walk(ctx, k, mark, Some(memo)),
         Some((_, NO_TABLE)) => walk(ctx, k, mark, None),
-        Some((t, slots)) => slot(core::slice::from_raw_parts(t, slots), slots, mark as u32),
+        Some((t, slots)) => slot(crate::view::raw_slice(t, slots), slots, mark as u32),
     }
 }
 
@@ -248,11 +260,16 @@ unsafe fn lookup(d: *const u64, start: u64) -> Option<(*const u32, usize)> {
     if d.is_null() {
         return None;
     }
-    let n = *d.add(1) as usize;
+    let n = *crate::view::raw_ref(d.wrapping_add(1)) as usize;
     (0..n)
-        .map(|i| d.add(DIR_HDR + i * DIR_ENTRY))
-        .find(|e| **e == start)
-        .map(|e| (*e.add(2) as *const u32, *e.add(1) as usize))
+        .map(|i| d.wrapping_add(DIR_HDR + i * DIR_ENTRY))
+        .find(|e| **crate::view::raw_mut(e) == start)
+        .map(|e| {
+            (
+                *crate::view::raw_ref(e.wrapping_add(2)) as *const u32,
+                *crate::view::raw_ref(e.wrapping_add(1)) as usize,
+            )
+        })
 }
 
 /// Code `code`'s rows in a table of `slots` (the last: the part's NULL rows); a code past the table holds none.
@@ -267,33 +284,51 @@ fn slot(t: &[u32], slots: usize, code: u32) -> i64 {
 /// Files part `start`'s entry (`SEEN`, `NO_TABLE` or its table) in the directory behind `memo`, over the part's entry
 /// when there is one, else appended, doubling the directory in a new statement pin when full; false: the pool refused.
 unsafe fn file(ctx: *mut Ctx, memo: *mut u64, start: u64, slots: usize, t: *mut u32) -> bool {
-    let mut d = *memo as *mut u64;
-    let n = if d.is_null() { 0 } else { *d.add(1) as usize };
+    let mut d = *crate::view::raw_ref(memo) as *mut u64;
+    let n = if d.is_null() {
+        0
+    } else {
+        *crate::view::raw_ref(d.wrapping_add(1)) as usize
+    };
     if let Some(e) = (0..n)
-        .map(|i| d.add(DIR_HDR + i * DIR_ENTRY))
-        .find(|e| **e == start)
+        .map(|i| d.wrapping_add(DIR_HDR + i * DIR_ENTRY))
+        .find(|e| **crate::view::raw_mut(e) == start)
     {
-        (*e.add(1), *e.add(2)) = (slots as u64, t as u64);
+        (
+            *crate::view::raw_mut(e.wrapping_add(1)),
+            *crate::view::raw_mut(e.wrapping_add(2)),
+        ) = (slots as u64, t as u64);
         return true;
     }
-    if d.is_null() || n == *d as usize {
+    if d.is_null() || n == *crate::view::raw_ref(d) as usize {
         let cap = if d.is_null() { 8 } else { 2 * n };
         let bytes = 8 * (DIR_HDR + cap * DIR_ENTRY);
-        let g = gravity_abi::program::pin_statement(ctx, bytes as u64) as *mut u64;
+        let g = crate::view::pin_statement(ctx, bytes as u64) as *mut u64;
         if g.is_null() {
             crate::host_abi::pin_refused(bytes);
             return false;
         }
         if !d.is_null() {
-            core::ptr::copy_nonoverlapping(d.add(DIR_HDR), g.add(DIR_HDR), n * DIR_ENTRY);
+            crate::view::copy_nonoverlapping(
+                d.wrapping_add(DIR_HDR),
+                g.wrapping_add(DIR_HDR),
+                n * DIR_ENTRY,
+            );
         }
-        (*g, *g.add(1)) = (cap as u64, n as u64);
+        (
+            *crate::view::raw_mut(g),
+            *crate::view::raw_mut(g.wrapping_add(1)),
+        ) = (cap as u64, n as u64);
         d = g;
-        *memo = d as u64;
+        *crate::view::raw_mut(memo) = d as u64;
     }
-    let e = d.add(DIR_HDR + n * DIR_ENTRY);
-    (*e, *e.add(1), *e.add(2)) = (start, slots as u64, t as u64);
-    *d.add(1) = n as u64 + 1;
+    let e = d.wrapping_add(DIR_HDR + n * DIR_ENTRY);
+    (
+        *crate::view::raw_mut(e),
+        *crate::view::raw_mut(e.wrapping_add(1)),
+        *crate::view::raw_mut(e.wrapping_add(2)),
+    ) = (start, slots as u64, t as u64);
+    *crate::view::raw_mut(d.wrapping_add(1)) = n as u64 + 1;
     true
 }
 
@@ -302,32 +337,34 @@ unsafe fn file(ctx: *mut Ctx, memo: *mut u64, start: u64, slots: usize, t: *mut 
 /// it), `mark`'s code alone.
 unsafe fn walk(ctx: *mut Ctx, k: usize, mark: u64, mut memo: Option<*mut u64>) -> i64 {
     let (start, code) = ((mark >> 32) & 0x7fff_ffff, mark as u32);
-    let s = util::site(ctx, k);
+    let s = site(ctx, k);
     (
-        *s.keys.ptr(),
-        *s.keys.ptr().add(1),
-        *s.keys_null.ptr(),
-        *s.keys_null.ptr().add(1),
+        *crate::view::raw_mut(s.keys.ptr()),
+        *crate::view::raw_mut(s.keys.ptr().wrapping_add(1)),
+        *crate::view::raw_mut(s.keys_null.ptr()),
+        *crate::view::raw_mut(s.keys_null.ptr().wrapping_add(1)),
     ) = (start, u64::MAX, 0, 0);
-    if util::seek(ctx, k) < 0 {
+    if seek(ctx, k) < 0 {
         return ERROR;
     }
     let (mut part, mut c, mut table, mut side) =
         (None, 0i64, None::<(*mut u32, usize)>, None::<*mut u32>);
     loop {
-        match util::advance(ctx, k) {
+        match advance(ctx, k) {
             r if r < 0 => return r,
             0 => break,
             _ => {}
         }
-        let s = util::site(ctx, k);
+        let s = site(ctx, k);
         if *part.get_or_insert(s.part_id) != s.part_id {
             break;
         }
-        if (*s.lanes.ptr()).ptr.ptr().is_null() && gravity_abi::site::lane_fill(s, 0) < 0 {
+        if crate::view::raw_ref(s.lanes.ptr()).ptr.ptr().is_null()
+            && crate::view::lane_fill(s, 0) < 0
+        {
             return ERROR;
         }
-        let l = &*s.lanes.ptr();
+        let l = crate::view::raw_ref(s.lanes.ptr());
         if let (Some(_), None) = (memo, table) {
             let ncodes = l.ncodes_or_scale as usize;
             if ncodes == 0 {
@@ -337,7 +374,7 @@ unsafe fn walk(ctx: *mut Ctx, k: usize, mark: u64, mut memo: Option<*mut u64>) -
                 memo = None;
             } else {
                 let bytes = 4 * (ncodes + 1);
-                let t = gravity_abi::program::pin_statement(ctx, bytes as u64) as *mut u32;
+                let t = crate::view::pin_statement(ctx, bytes as u64) as *mut u32;
                 if t.is_null() {
                     crate::host_abi::pin_refused(bytes);
                     return ERROR;
@@ -346,16 +383,16 @@ unsafe fn walk(ctx: *mut Ctx, k: usize, mark: u64, mut memo: Option<*mut u64>) -
             }
         }
         let at = |i: usize| match l.width {
-            2 => *(l.ptr.ptr() as *const u16).add(i) as u32,
-            8 => *(l.ptr.ptr() as *const u64).add(i) as u32,
-            _ => *(l.ptr.ptr() as *const u32).add(i),
+            2 => *crate::view::raw_ref((l.ptr.ptr() as *const u16).wrapping_add(i)) as u32,
+            8 => *crate::view::raw_ref((l.ptr.ptr() as *const u64).wrapping_add(i)) as u32,
+            _ => *crate::view::raw_ref((l.ptr.ptr() as *const u32).wrapping_add(i)),
         };
         match table {
             Some((t, slots)) => {
                 let past = if s.sel.ptr().is_null() && l.valid.ptr().is_null() && l.width == 4 {
                     let (from, to) = (s.cursor as usize, s.rows as usize);
-                    let codes = core::slice::from_raw_parts(
-                        (l.ptr.ptr() as *const u32).add(from),
+                    let codes = crate::view::raw_slice(
+                        (l.ptr.ptr() as *const u32).wrapping_add(from),
                         to.saturating_sub(from),
                     );
                     let sides = match side {
@@ -369,28 +406,26 @@ unsafe fn walk(ctx: *mut Ctx, k: usize, mark: u64, mut memo: Option<*mut u64>) -
                             if x == ERROR_TABLES {
                                 return ERROR;
                             }
-                            *side.insert(x)
+                            *crate::view::raw_ref(side.insert(x))
                         }
                     };
                     !tally(
-                        core::slice::from_raw_parts_mut(t, slots),
-                        (!sides.is_null()).then(|| {
-                            core::slice::from_raw_parts_mut(sides, 3 * slots)
-                        }),
+                        crate::view::raw_slice_mut(t, slots),
+                        (!sides.is_null()).then(|| crate::view::raw_slice_mut(sides, 3 * slots)),
                         slots,
                         codes,
                     )
                 } else {
                     let mut past = false;
-                    let _ = util::for_each_row(s, |i| {
+                    let _ = for_each_row(s, |i| {
                         #[allow(clippy::unnecessary_cast)]
-                        let x = if util::row_valid(l.valid.ptr() as *const u64, i) {
+                        let x = if row_valid(l.valid.ptr() as *const u64, i) {
                             at(i) as usize
                         } else {
                             slots - 1
                         };
                         if x < slots {
-                            *t.add(x) += 1;
+                            *crate::view::raw_mut(t.wrapping_add(x)) += 1;
                         } else {
                             past = true;
                         }
@@ -415,16 +450,16 @@ unsafe fn walk(ctx: *mut Ctx, k: usize, mark: u64, mut memo: Option<*mut u64>) -
                 && code != NULL_CODE =>
             {
                 let (from, to) = (s.cursor as usize, s.rows as usize);
-                let codes = core::slice::from_raw_parts(
-                    (l.ptr.ptr() as *const u32).add(from),
+                let codes = crate::view::raw_slice(
+                    (l.ptr.ptr() as *const u32).wrapping_add(from),
                     to.saturating_sub(from),
                 );
                 c += codes.iter().filter(|&&x| x == code).count() as i64;
             }
             None => {
-                util::for_each_row(s, |i| {
+                for_each_row(s, |i| {
                     #[allow(clippy::unnecessary_cast)]
-                    let valid = util::row_valid(l.valid.ptr() as *const u64, i);
+                    let valid = row_valid(l.valid.ptr() as *const u64, i);
                     c += if code == NULL_CODE {
                         !valid
                     } else {
@@ -440,13 +475,16 @@ unsafe fn walk(ctx: *mut Ctx, k: usize, mark: u64, mut memo: Option<*mut u64>) -
         (Some(m), Some((t, slots))) => {
             if let Some(x) = side.filter(|x| !x.is_null()) {
                 for i in 0..slots {
-                    *t.add(i) += *x.add(i) + *x.add(slots + i) + *x.add(2 * slots + i);
+                    *crate::view::raw_mut(t.wrapping_add(i)) +=
+                        *crate::view::raw_ref(x.wrapping_add(i))
+                            + *crate::view::raw_ref(x.wrapping_add(slots + i))
+                            + *crate::view::raw_ref(x.wrapping_add(2 * slots + i));
                 }
             }
             if !file(ctx, m, start, slots, t) {
                 return ERROR;
             }
-            slot(core::slice::from_raw_parts(t, slots), slots, code)
+            slot(crate::view::raw_slice(t, slots), slots, code)
         }
         _ => c,
     }
@@ -466,10 +504,10 @@ fn skewed(codes: &[u32]) -> bool {
 /// `ERROR_TABLES`: the pool refused.
 unsafe fn side_tables(ctx: *mut Ctx, memo: *mut u64, slots: usize) -> *mut u32 {
     let words = 3 * slots;
-    let x = match lookup(*memo as *const u64, SIDE) {
+    let x = match lookup(*crate::view::raw_ref(memo) as *const u64, SIDE) {
         Some((x, have)) if have >= words => x as *mut u32,
         _ => {
-            let x = gravity_abi::program::pin_statement(ctx, 4 * words as u64) as *mut u32;
+            let x = crate::view::pin_statement(ctx, 4 * words as u64) as *mut u32;
             if x.is_null() {
                 crate::host_abi::pin_refused(4 * words);
                 return ERROR_TABLES;
@@ -480,7 +518,7 @@ unsafe fn side_tables(ctx: *mut Ctx, memo: *mut u64, slots: usize) -> *mut u32 {
             x
         }
     };
-    core::ptr::write_bytes(x, 0, words);
+    crate::view::write_bytes(x, 0, words);
     x
 }
 
@@ -571,9 +609,16 @@ mod tests {
         assert_eq!(slot(&table, table.len(), 2), 33);
         assert_eq!(slot(&table, table.len(), NULL_CODE), 55);
         assert_eq!(slot(&table, table.len(), NULL_CODE - 1), 0);
-        let sparse_words = [(3u64 << 32) | 10, (7u64 << 32) | 20, ((NULL_CODE as u64) << 32) | 30];
+        let sparse_words = [
+            (3u64 << 32) | 10,
+            (7u64 << 32) | 20,
+            ((NULL_CODE as u64) << 32) | 30,
+        ];
         assert_eq!(sparse(&sparse_words, sparse_words.len(), 3), Some(10));
-        assert_eq!(sparse(&sparse_words, sparse_words.len(), NULL_CODE), Some(30));
+        assert_eq!(
+            sparse(&sparse_words, sparse_words.len(), NULL_CODE),
+            Some(30)
+        );
         assert_eq!(sparse(&sparse_words, sparse_words.len(), 4), None);
 
         let mut counts = [0u32; 4];

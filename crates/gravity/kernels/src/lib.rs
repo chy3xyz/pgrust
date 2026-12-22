@@ -13,6 +13,8 @@ pub mod par_scan_count;
 pub mod par_sort;
 pub mod par_topk;
 pub mod util;
+#[allow(dead_code)]
+pub(crate) mod view;
 #[macro_use]
 pub mod host_abi;
 pub mod dict;

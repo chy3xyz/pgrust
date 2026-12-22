@@ -158,14 +158,15 @@ const _: () = assert!(
 struct Narrow(*mut Word<*const u8>, usize);
 
 impl Narrow {
-    unsafe fn of<'a>(p: *mut Word<*const u8>, n: usize) -> (&'a mut [*const u8], Narrow) {
+    fn of<'a>(p: *mut Word<*const u8>, n: usize) -> (&'a mut [*const u8], Narrow) {
         #[cfg(not(target_pointer_width = "64"))]
         for i in 0..n {
-            *(p as *mut *const u8).add(i) = (*p.add(i)).ptr();
+            let w = crate::view::raw_read(p.wrapping_add(i));
+            crate::view::raw_write((p as *mut *const u8).wrapping_add(i), w.ptr());
         }
         #[allow(clippy::unnecessary_cast)]
         (
-            core::slice::from_raw_parts_mut(p as *mut *const u8, n),
+            crate::view::raw_slice_mut(p as *mut *const u8, n),
             Narrow(p, n),
         )
     }
@@ -175,8 +176,9 @@ impl Drop for Narrow {
     fn drop(&mut self) {
         #[cfg(not(target_pointer_width = "64"))]
         for i in (0..self.1).rev() {
-            // SAFETY: `of`'s array, its first `4n` bytes the narrowed pointers.
-            unsafe { *self.0.add(i) = word(*(self.0 as *const *const u8).add(i)) };
+            // `of`'s array, its first `4n` bytes the narrowed pointers.
+            let v = crate::view::raw_read((self.0 as *const *const u8).wrapping_add(i));
+            crate::view::raw_write(self.0.wrapping_add(i), word(v));
         }
     }
 }
@@ -214,19 +216,19 @@ impl<T> Work<T> {
     /// The block for `len` values; null for the allocator's road; `Err(ERROR)` when the block is refused (the refusal held by
     /// the driver for the emit's raise).
     #[allow(dead_code)]
-    pub(crate) unsafe fn take(ctx: *mut Ctx, len: usize) -> Result<*mut T, i64> {
+    pub(crate) fn take(ctx: *mut Ctx, len: usize) -> Result<*mut T, i64> {
         Work::<T>::take_on(ctx, len, Road::Take)
     }
 
     /// `take` on `road` (D4373: a sort's index, cut scratch and copies take `Road::Put` / `Road::Seal`).
-    unsafe fn take_on(ctx: *mut Ctx, len: usize, road: Road) -> Result<*mut T, i64> {
+    fn take_on(ctx: *mut Ctx, len: usize, road: Road) -> Result<*mut T, i64> {
         debug_assert!(!core::mem::needs_drop::<T>() && core::mem::align_of::<T>() <= 8);
         let bytes = len.saturating_mul(core::mem::size_of::<T>());
         let taken = match road {
             _ if bytes == 0 => None,
-            Road::Take => gravity_abi::program::work_take(ctx, bytes as u64),
-            Road::Put => gravity_abi::program::work_within(ctx, bytes as u64, false),
-            Road::Seal => gravity_abi::program::work_within(ctx, bytes as u64, true),
+            Road::Take => crate::view::work_take(ctx, bytes as u64),
+            Road::Put => crate::view::work_within(ctx, bytes as u64, false),
+            Road::Seal => crate::view::work_within(ctx, bytes as u64, true),
         };
         match taken {
             None => Ok(core::ptr::null_mut()),
@@ -236,7 +238,7 @@ impl<T> Work<T> {
     }
 
     /// Value `i` is `f(i)`.
-    pub(crate) unsafe fn from_fn(
+    pub(crate) fn from_fn(
         ctx: *mut Ctx,
         len: usize,
         f: impl FnMut(usize) -> T,
@@ -245,7 +247,7 @@ impl<T> Work<T> {
     }
 
     /// D4373: `from_fn` on a sort's `road` (`Road::Put` / `Road::Seal`).
-    pub(crate) unsafe fn from_fn_on(
+    pub(crate) fn from_fn_on(
         ctx: *mut Ctx,
         len: usize,
         mut f: impl FnMut(usize) -> T,
@@ -263,8 +265,9 @@ impl<T> Work<T> {
                 scratch: None,
             });
         }
-        for i in 0..len {
-            taken.add(i).write(f(i));
+        let out = crate::view::raw_slice_mut(taken, len);
+        for (i, slot) in out.iter_mut().enumerate() {
+            *crate::view::raw_mut(slot) = f(i);
         }
         Ok(Work {
             ctx,
@@ -277,7 +280,7 @@ impl<T> Work<T> {
     }
 
     /// `len` values the caller writes before it reads any: the allocator's zeroed, or the block as it lies.
-    pub(crate) unsafe fn block(ctx: *mut Ctx, len: usize) -> Result<Work<T>, i64>
+    pub(crate) fn block(ctx: *mut Ctx, len: usize) -> Result<Work<T>, i64>
     where
         T: Copy + Default,
     {
@@ -285,7 +288,7 @@ impl<T> Work<T> {
     }
 
     /// D4373: `block` on a sort's `road`.
-    pub(crate) unsafe fn block_on(ctx: *mut Ctx, len: usize, road: Road) -> Result<Work<T>, i64>
+    pub(crate) fn block_on(ctx: *mut Ctx, len: usize, road: Road) -> Result<Work<T>, i64>
     where
         T: Copy + Default,
     {
@@ -314,11 +317,7 @@ impl<T> Work<T> {
 impl<T> Work<T> {
     /// D4373: a block for `len` values the caller writes before it reads any (`take_on` on a sort's `road`), or `None` on
     /// the allocator's road (the caller keeps its own `Vec`); `Err(ERROR)` when the block is refused.
-    pub(crate) unsafe fn granted(
-        ctx: *mut Ctx,
-        len: usize,
-        road: Road,
-    ) -> Result<Option<Work<T>>, i64> {
+    pub(crate) fn granted(ctx: *mut Ctx, len: usize, road: Road) -> Result<Option<Work<T>>, i64> {
         let taken = Work::<T>::take_on(ctx, len, road)?;
         Ok((!taken.is_null()).then(|| Work {
             ctx,
@@ -352,7 +351,7 @@ impl<T> Work<T> {
     /// caller's own road did); else allocated as `Vec`s are (an abort on the allocator's refusal, as before): never `None`.
     /// # Safety
     /// `ctx` is null or bound.
-    pub(crate) unsafe fn scratch(
+    pub(crate) fn scratch(
         ctx: *mut Ctx,
         len: usize,
         mut f: impl FnMut(usize) -> T,
@@ -367,8 +366,9 @@ impl<T> Work<T> {
                 let a = gravity_fn::arena::OpArena::scratch_of(Some(o), k);
                 if let Ok(p) = a.alloc(layout) {
                     let ptr = p.as_ptr() as *mut T;
-                    for i in 0..len {
-                        ptr.add(i).write(f(i));
+                    let out = crate::view::raw_slice_mut(ptr, len);
+                    for (i, slot) in out.iter_mut().enumerate() {
+                        *crate::view::raw_mut(slot) = f(i);
                     }
                     return Some(Work {
                         ctx: core::ptr::null_mut(),
@@ -398,36 +398,36 @@ impl<T> core::ops::Deref for Work<T> {
     fn deref(&self) -> &[T] {
         // SAFETY: `ptr` is `heap`'s buffer (never grown) or the taken block, `len` values (`from_fn` wrote them, or `block`'s
         // caller does before reading)
-        unsafe { core::slice::from_raw_parts(self.ptr, self.len) }
+        crate::view::raw_slice(self.ptr, self.len)
     }
 }
 
 impl<T> core::ops::DerefMut for Work<T> {
     fn deref_mut(&mut self) -> &mut [T] {
         // SAFETY: as `deref`; the values are this array's alone until the drop
-        unsafe { core::slice::from_raw_parts_mut(self.ptr, self.len) }
+        crate::view::raw_slice_mut(self.ptr, self.len)
     }
 }
 
 impl<T> Drop for Work<T> {
     fn drop(&mut self) {
         if !self.taken.is_null() {
-            // SAFETY: `work_take`'s block of this owner, read by nothing past this drop
-            unsafe { gravity_abi::program::work_give(self.ctx, self.taken as *mut u8) };
+            // `work_take`'s block of this owner, read by nothing past this drop.
+            crate::view::work_give(self.ctx, self.taken as *mut u8);
         }
     }
 }
 
 #[allow(clippy::missing_safety_doc)]
-pub unsafe fn desc_layout(desc: &[u8]) -> RecordLayout {
+pub fn desc_layout(desc: &[u8]) -> RecordLayout {
     let mut w = [0u64; LAYOUT_WORDS];
     for (i, x) in w.iter_mut().enumerate() {
         let off = DESC_LAYOUT + 8 * i;
         let mut b = [0u8; 8];
         b.copy_from_slice(&desc[off..off + 8]);
-        *x = u64::from_ne_bytes(b);
+        *crate::view::raw_mut(x) = u64::from_ne_bytes(b);
     }
-    RecordLayout::from_words(w)
+    crate::view::record_layout_from_words(w)
 }
 
 crate::contract::host! {
@@ -444,18 +444,22 @@ pub const GATHER_FRESH: u64 = 1 << 63;
 /// D1339 row C (the review's S1): `agg_gather_at`'s array, kept across the inner's re-opens behind its cache word (a frame
 /// word no re-open resets; `[cap, ptrs..]` in a pinned chunk, which outlives the owner's call): grown by doubling, so an
 /// inner holds O(its most groups) for the statement, never a new array per re-open; null: the pool refused.
-unsafe fn kept_array(ctx: *mut Ctx, cache: *mut u64, n: usize) -> *mut Word<*const u8> {
-    let mut a = *cache as *mut u64;
-    if a.is_null() || (*a as usize) < n {
-        let cap = n.max(if a.is_null() { 1 } else { 2 * *a as usize });
+fn kept_array(ctx: *mut Ctx, cache: *mut u64, n: usize) -> *mut Word<*const u8> {
+    let mut a = *crate::view::raw_ref(cache) as *mut u64;
+    if a.is_null() || (*crate::view::raw_ref(a) as usize) < n {
+        let cap = n.max(if a.is_null() {
+            1
+        } else {
+            2 * *crate::view::raw_ref(a) as usize
+        });
         // the statement's pin, never a rerun set's: the cache word outlives every run of a set that re-runs the owner
-        a = gravity_abi::program::pin_statement(ctx, 8 * (cap as u64 + 1)) as *mut u64;
+        a = crate::view::pin_statement(ctx, 8 * (cap as u64 + 1)) as *mut u64;
         if a.is_null() {
             return core::ptr::null_mut();
         }
-        (*a, *cache) = (cap as u64, a as u64);
+        (*crate::view::raw_mut(a), *crate::view::raw_mut(cache)) = (cap as u64, a as u64);
     }
-    a.add(1) as *mut Word<*const u8>
+    a.wrapping_add(1) as *mut Word<*const u8>
 }
 
 #[inline(always)]
@@ -480,10 +484,10 @@ unsafe fn extra_regions<'a>(
     }
     for (i, &k) in extras.iter().enumerate() {
         let r = consumed(ctx, k as usize);
-        if r.is_null() || table_kind(r) != TABLE_OWNED || Owned::view(r).batched() {
+        if r.is_null() || table_kind(r) != TABLE_OWNED || crate::view::owned_view(r).batched() {
             return None;
         }
-        out[i] = Some(Owned::view(r));
+        out[i] = Some(crate::view::owned_view(r));
     }
     Some(&out[..extras.len()])
 }
@@ -492,14 +496,17 @@ unsafe fn extra_regions<'a>(
 pub const EMIT_EXTRAS_MAX: usize = gravity_abi::limits::CASCADE_SETS_MAX;
 
 /// The records of owner region `o` in the runs form: `f(record)` for each, owner by owner, run by run.
-unsafe fn each_run_record(o: &Owned, rec: usize, f: &mut dyn FnMut(*const u8)) {
+fn each_run_record(o: &Owned, rec: usize, f: &mut dyn FnMut(*const u8)) {
     for j in 0..o.nowners as usize {
-        let h = OwnerTop::view(o.owner(j));
-        let dir = o.owner(j).add(OWNERTOP_HDR) as *const u32;
+        let h = crate::view::owner_top_view(o.owner(j));
+        let dir = o.owner(j).wrapping_add(OWNERTOP_HDR) as *const u32;
         for g in 0..h.worst as usize {
-            let (off, m) = (*dir.add(2 * g) as usize, *dir.add(2 * g + 1) as usize);
+            let (off, m) = (
+                *crate::view::raw_ref(dir.wrapping_add(2 * g)) as usize,
+                *crate::view::raw_ref(dir.wrapping_add(2 * g + 1)) as usize,
+            );
             for i in 0..m {
-                f(o.owner(j).add(off + i * rec) as *const u8);
+                f(o.owner(j).wrapping_add(off + i * rec) as *const u8);
             }
         }
     }
@@ -507,26 +514,26 @@ unsafe fn each_run_record(o: &Owned, rec: usize, f: &mut dyn FnMut(*const u8)) {
 
 /// `f(owner, run offset, records)` for each run of owner region `o` the running claim's slices take (`Owned::slice_runs`
 /// over the runs the region holds), in run order: a serial run's one claim takes every run.
-pub(crate) unsafe fn claim_runs(
-    ctx: *const Ctx,
-    o: &Owned,
-    f: &mut dyn FnMut(*mut u8, usize, usize),
-) {
+pub(crate) fn claim_runs(ctx: *const Ctx, o: &Owned, f: &mut dyn FnMut(*mut u8, usize, usize)) {
     let runs: u64 = (0..o.nowners as usize)
-        .map(|j| OwnerTop::view(o.owner(j)).worst as u64)
+        .map(|j| crate::view::owner_top_view(o.owner(j)).worst as u64)
         .sum();
-    let (a, b) = Owned::slice_runs((*ctx).claim.lo, (*ctx).claim.hi, runs);
+    let (a, b) = Owned::slice_runs(
+        crate::view::raw_mut(ctx).claim.lo,
+        crate::view::raw_mut(ctx).claim.hi,
+        runs,
+    );
     let mut r = 0u64;
     for j in 0..o.nowners as usize {
-        let w = OwnerTop::view(o.owner(j)).worst as u64;
+        let w = crate::view::owner_top_view(o.owner(j)).worst as u64;
         if r + w > a && r < b {
-            let dir = o.owner(j).add(OWNERTOP_HDR) as *const u32;
+            let dir = o.owner(j).wrapping_add(OWNERTOP_HDR) as *const u32;
             for g in a.max(r)..b.min(r + w) {
                 let g = (g - r) as usize;
                 f(
                     o.owner(j),
-                    *dir.add(2 * g) as usize,
-                    *dir.add(2 * g + 1) as usize,
+                    *crate::view::raw_ref(dir.wrapping_add(2 * g)) as usize,
+                    *crate::view::raw_ref(dir.wrapping_add(2 * g + 1)) as usize,
                 );
             }
         }
@@ -537,23 +544,30 @@ pub(crate) unsafe fn claim_runs(
 /// D4620: `f(owner, record offset, records)` for the records of owner region `o` (`rec` bytes each, the runs form) the
 /// running claim's slices take, cut by record over the flat record index (owner 0's runs' records, then owner 1's, ..):
 /// a region of one run (an owner phase folded on one thread) still splits evenly over the claims.
-pub(crate) unsafe fn claim_records(
+pub(crate) fn claim_records(
     ctx: *const Ctx,
     o: &Owned,
     rec: usize,
     f: &mut dyn FnMut(*mut u8, usize, usize),
 ) {
     let total = run_records(o) as u64;
-    let (a, b) = Owned::slice_runs((*ctx).claim.lo, (*ctx).claim.hi, total);
+    let (a, b) = Owned::slice_runs(
+        crate::view::raw_mut(ctx).claim.lo,
+        crate::view::raw_mut(ctx).claim.hi,
+        total,
+    );
     let mut r = 0u64;
     for j in 0..o.nowners as usize {
-        let h = OwnerTop::view(o.owner(j));
-        let dir = o.owner(j).add(OWNERTOP_HDR) as *const u32;
+        let h = crate::view::owner_top_view(o.owner(j));
+        let dir = o.owner(j).wrapping_add(OWNERTOP_HDR) as *const u32;
         for g in 0..h.worst as usize {
             if r >= b {
                 return;
             }
-            let (off, m) = (*dir.add(2 * g) as usize, *dir.add(2 * g + 1) as u64);
+            let (off, m) = (
+                *crate::view::raw_ref(dir.wrapping_add(2 * g)) as usize,
+                *crate::view::raw_ref(dir.wrapping_add(2 * g + 1)) as u64,
+            );
             let (s, e) = (a.max(r), b.min(r + m));
             if s < e {
                 f(o.owner(j), off + (s - r) as usize * rec, (e - s) as usize);
@@ -564,12 +578,17 @@ pub(crate) unsafe fn claim_records(
 }
 
 /// The records of owner region `o` in the runs form.
-pub(crate) unsafe fn run_records(o: &Owned) -> usize {
+pub(crate) fn run_records(o: &Owned) -> usize {
     (0..o.nowners as usize)
         .map(|j| {
-            let h = OwnerTop::view(o.owner(j));
+            let h = crate::view::owner_top_view(o.owner(j));
             (0..h.worst as usize)
-                .map(|g| *(o.owner(j).add(OWNERTOP_HDR) as *const u32).add(2 * g + 1) as usize)
+                .map(|g| {
+                    crate::view::raw_read(
+                        (o.owner(j).wrapping_add(OWNERTOP_HDR) as *const u32)
+                            .wrapping_add(2 * g + 1),
+                    ) as usize
+                })
                 .sum::<usize>()
         })
         .sum()
@@ -594,20 +613,20 @@ pub(crate) unsafe fn gather_in_x(
         let Some(more) = extra_regions(ctx, extras, &mut more) else {
             return core::ptr::null_mut();
         };
-        let o = Owned::view(own);
-        let h0 = OwnerTop::view(o.owner(0));
-        let st = o.owner(0).add(h0.table_off as usize) as *mut EmitState;
+        let o = crate::view::owned_view(own);
+        let h0 = crate::view::owner_top_view(o.owner(0));
+        let st = o.owner(0).wrapping_add(h0.table_off as usize) as *mut EmitState;
         if h0.table_off as usize + size_of::<EmitState>() > o.owner_bytes as usize {
             return core::ptr::null_mut();
         }
-        if !fresh.map_or_else(|| (*ctx).resume == RESUME_NONE, |f| f.0) {
+        if !fresh.map_or_else(|| crate::view::raw_mut(ctx).resume == RESUME_NONE, |f| f.0) {
             // D1132: the array the fresh call gathered lives in call scratch; a resumed call's allocations must not
             // reach it (a kernel that rewound the arena window below it would hand its words out again).
-            let a = (*st).ptrs.ptr() as usize;
-            let live = (a, a + 8 * ((*st).len as usize).max(1));
+            let a = crate::view::raw_mut(st).ptrs.ptr() as usize;
+            let live = (a, a + 8 * (crate::view::raw_mut(st).len as usize).max(1));
             let window = (
-                (*ctx).arena_cur.ptr() as usize,
-                (*ctx).arena_end.ptr() as usize,
+                crate::view::raw_mut(ctx).arena_cur.ptr() as usize,
+                crate::view::raw_mut(ctx).arena_end.ptr() as usize,
             );
             debug_assert!(
                 window_clear(window, live),
@@ -621,30 +640,42 @@ pub(crate) unsafe fn gather_in_x(
             // emit's runs form only, over its first consumed slot (D4620: and no extra region)
             if k != 0
                 || !more.is_empty()
-                || *(desc.add(DESC_FORM) as *const u64) & FORM_KIND_MASK != FORM_RUNS
+                || *crate::view::raw_ref(desc.wrapping_add(DESC_FORM) as *const u64)
+                    & FORM_KIND_MASK
+                    != FORM_RUNS
             {
                 return core::ptr::null_mut();
             }
-            let r = gravity_abi::program::owned_next(ctx, desc_layout(core::slice::from_raw_parts(desc, DESC_NSORT + 8)).size() as u64, true);
+            let r = crate::view::owned_next(
+                ctx,
+                desc_layout(crate::view::raw_slice(desc, DESC_NSORT + 8)).size() as u64,
+                true,
+            );
             return if r > 0 {
                 r as usize as *mut u8
             } else {
                 core::ptr::null_mut()
             };
         }
-        let rec = desc_layout(core::slice::from_raw_parts(desc, DESC_NSORT + 8)).size() as usize;
-        let form = *(desc.add(DESC_FORM) as *const u64) & FORM_KIND_MASK;
+        let rec = desc_layout(crate::view::raw_slice(desc, DESC_NSORT + 8)).size() as usize;
+        let form =
+            *crate::view::raw_ref(desc.wrapping_add(DESC_FORM) as *const u64) & FORM_KIND_MASK;
         if form == FORM_COUNT_TOPK && !more.is_empty() {
             return core::ptr::null_mut(); // D4620: a cascaded set's group is in the runs form alone
         }
         let mut n = 0usize;
         for j in 0..o.nowners as usize {
-            let h = OwnerTop::view(o.owner(j));
+            let h = crate::view::owner_top_view(o.owner(j));
             n += if form == FORM_COUNT_TOPK {
                 h.len as usize
             } else {
                 (0..h.worst as usize)
-                    .map(|g| *(o.owner(j).add(OWNERTOP_HDR) as *const u32).add(2 * g + 1) as usize)
+                    .map(|g| {
+                        crate::view::raw_read(
+                            (o.owner(j).wrapping_add(OWNERTOP_HDR) as *const u32)
+                                .wrapping_add(2 * g + 1),
+                        ) as usize
+                    })
                     .sum()
             };
         }
@@ -653,25 +684,30 @@ pub(crate) unsafe fn gather_in_x(
         }
         let ptrs = match fresh {
             Some((_, cache)) if !cache.is_null() => kept_array(ctx, cache, n),
-            _ => util::scratch(ctx, 8 * n.max(1)) as *mut Word<*const u8>,
+            _ => crate::view::scratch(ctx, 8 * n.max(1)) as *mut Word<*const u8>,
         };
         if ptrs.is_null() {
             return core::ptr::null_mut();
         }
         let mut i = 0usize;
         for j in 0..o.nowners as usize {
-            let h = OwnerTop::view(o.owner(j));
+            let h = crate::view::owner_top_view(o.owner(j));
             if form == FORM_COUNT_TOPK {
                 for k in 0..h.len as usize {
-                    *ptrs.add(i) = word(h.records().add(k * rec));
+                    *crate::view::raw_mut(ptrs.wrapping_add(i)) =
+                        word(h.records().wrapping_add(k * rec));
                     i += 1;
                 }
             } else {
-                let dir = o.owner(j).add(OWNERTOP_HDR) as *const u32;
+                let dir = o.owner(j).wrapping_add(OWNERTOP_HDR) as *const u32;
                 for g in 0..h.worst as usize {
-                    let (off, m) = (*dir.add(2 * g) as usize, *dir.add(2 * g + 1) as usize);
+                    let (off, m) = (
+                        *crate::view::raw_ref(dir.wrapping_add(2 * g)) as usize,
+                        *crate::view::raw_ref(dir.wrapping_add(2 * g + 1)) as usize,
+                    );
                     for k in 0..m {
-                        *ptrs.add(i) = word(o.owner(j).add(off + k * rec) as *const u8);
+                        *crate::view::raw_mut(ptrs.wrapping_add(i)) =
+                            word(o.owner(j).wrapping_add(off + k * rec) as *const u8);
                         i += 1;
                     }
                 }
@@ -679,11 +715,11 @@ pub(crate) unsafe fn gather_in_x(
         }
         for x in more.iter().flatten() {
             each_run_record(x, rec, &mut |r| {
-                *ptrs.add(i) = word(r);
+                *crate::view::raw_mut(ptrs.wrapping_add(i)) = word(r);
                 i += 1;
             });
         }
-        *st = EmitState {
+        *crate::view::raw_mut(st) = EmitState {
             ptrs: word(ptrs),
             len: n as u64,
             kept: n as u64,
@@ -694,13 +730,13 @@ pub(crate) unsafe fn gather_in_x(
 
 /// D4620: an emit's extra regions `[n, k1 .. kn]` (lowerv4 table/emit_group.rs `extras`) as a slice of their consumed
 /// indices; a count past `EMIT_EXTRAS_MAX` reads as more than the gather takes (refused there).
-unsafe fn extras_of<'a>(extras: u64) -> &'a [u64] {
+fn extras_of<'a>(extras: u64) -> &'a [u64] {
     let p = extras as usize as *const u64;
     if p.is_null() {
         return &[];
     }
-    let n = (*p as usize).min(EMIT_EXTRAS_MAX + 1);
-    core::slice::from_raw_parts(p.add(1), n)
+    let n = (crate::view::raw_read(p) as usize).min(EMIT_EXTRAS_MAX + 1);
+    crate::view::raw_slice(p.wrapping_add(1), n)
 }
 
 crate::contract::host! {
@@ -780,14 +816,17 @@ crate::contract::host! {
 /// The non-empty runs of run table `table` (`RUNS_*`) in entry order, each its records' pointers, and how many there are.
 /// # Safety
 /// `table` is a run table whose filed entries name live arrays.
-unsafe fn table_runs<'a>(table: *const u8) -> ([&'a [*const u8]; RUNS_MAX], usize) {
+fn table_runs<'a>(table: *const u8) -> ([&'a [*const u8]; RUNS_MAX], usize) {
     let mut out: [&[*const u8]; RUNS_MAX] = [&[]; RUNS_MAX];
     let mut len = 0;
     for i in 0..RUNS_MAX {
-        let e = table.add(i * RUNS_ENTRY_BYTES) as *const u64;
-        let (p, n) = (*e as usize as *const *const u8, *e.add(1) as usize);
+        let e = table.wrapping_add(i * RUNS_ENTRY_BYTES) as *const u64;
+        let (p, n) = (
+            *crate::view::raw_ref(e) as usize as *const *const u8,
+            *crate::view::raw_ref(e.wrapping_add(1)) as usize,
+        );
         if n > 0 && !p.is_null() {
-            out[len] = core::slice::from_raw_parts(p, n);
+            out[len] = crate::view::raw_slice(p, n);
             len += 1;
         }
     }
@@ -797,9 +836,9 @@ unsafe fn table_runs<'a>(table: *const u8) -> ([&'a [*const u8]; RUNS_MAX], usiz
 #[inline(always)]
 unsafe fn merge_runs(ctx: *mut Ctx, desc: *const u8, table: *mut u8, n: u64) -> i64 {
     guard!(ERROR, {
-        let st = table.add(RUNS_STATE_OFF) as *mut EmitState;
+        let st = table.wrapping_add(RUNS_STATE_OFF) as *mut EmitState;
         // merged once per execution (the table is laid zeroed): a resumed drain's open (a cursor's next FETCH) finds it
-        if !(*st).ptrs.ptr().is_null() {
+        if !crate::view::raw_mut(st).ptrs.ptr().is_null() {
             return st as usize as i64;
         }
         let (runs, len) = table_runs(table);
@@ -811,15 +850,14 @@ unsafe fn merge_runs(ctx: *mut Ctx, desc: *const u8, table: *mut u8, n: u64) -> 
             let p = runs.first().map_or(table as *mut Word<*const u8>, |r| {
                 r.as_ptr() as *mut Word<*const u8>
             });
-            *st = EmitState {
+            *crate::view::raw_mut(st) = EmitState {
                 ptrs: word(p),
                 len: n as u64,
                 kept: n as u64,
             };
             return st as usize as i64;
         }
-        let out =
-            gravity_abi::program::pin_statement(ctx, 8 * n.max(1) as u64) as *mut Word<*const u8>;
+        let out = crate::view::pin_statement(ctx, 8 * n.max(1) as u64) as *mut Word<*const u8>;
         if out.is_null() {
             return 0;
         }
@@ -828,12 +866,12 @@ unsafe fn merge_runs(ctx: *mut Ctx, desc: *const u8, table: *mut u8, n: u64) -> 
             ctx,
             desc,
             runs,
-            core::slice::from_raw_parts_mut(out as *mut *const u8, n),
+            crate::view::raw_slice_mut(out as *mut *const u8, n),
         );
         if r != 0 {
             return r;
         }
-        *st = EmitState {
+        *crate::view::raw_mut(st) = EmitState {
             ptrs: word(out),
             len: n as u64,
             kept: n as u64,
@@ -856,11 +894,13 @@ pub unsafe fn merge_runs_into(
     runs: &[&[*const u8]],
     out: &mut [*const u8],
 ) -> i64 {
-    let layout = desc_layout(core::slice::from_raw_parts(desc, DESC_NSORT + 8));
-    let nsort = nsort_of(core::slice::from_raw_parts(desc, DESC_NSORT + 8));
-    let keys = core::slice::from_raw_parts(desc.add(DESC_SORT) as *const u64, nsort);
+    let layout = desc_layout(crate::view::raw_slice(desc, DESC_NSORT + 8));
+    let nsort = nsort_of(crate::view::raw_slice(desc, DESC_NSORT + 8));
+    let keys = crate::view::raw_slice(desc.wrapping_add(DESC_SORT) as *const u64, nsort);
     let procs = procs(desc, nsort);
-    let nkw = nullkey_of(*(desc.add(DESC_FORM) as *const u64));
+    let nkw = nullkey_of(*crate::view::raw_ref(
+        desc.wrapping_add(DESC_FORM) as *const u64
+    ));
     let nk = (nkw != 0).then(|| nkw as usize - 1);
     let err = core::cell::Cell::new(0i64);
     // the heap holds the runs not yet drained, by index; `at[r]` is run r's next record; the top is the least head
@@ -909,7 +949,7 @@ pub unsafe fn merge_runs_into(
             break;
         }
         let r = heap[0] as usize;
-        *slot = runs[r][at[r]];
+        *crate::view::raw_mut(slot) = runs[r][at[r]];
         at[r] += 1;
         if at[r] == runs[r].len() {
             len -= 1;
@@ -1018,24 +1058,36 @@ crate::contract::host! {
 /// `ctx` is the running claim's context, `table` a live run table, `wtbl` the window's object table, `out` three words.
 unsafe fn runs_claim(ctx: *const Ctx, table: *const u8, wtbl: *const u64, out: *mut u64) -> i64 {
     use core::sync::atomic::Ordering::Acquire;
-    let (lo, hi) = ((*ctx).claim.lo, (*ctx).claim.hi);
+    let (lo, hi) = (
+        crate::view::raw_mut(ctx).claim.lo,
+        crate::view::raw_mut(ctx).claim.hi,
+    );
     let set = |a: u64, b: u64, h: u64| {
         out.write(a);
-        out.add(1).write(b);
-        out.add(2).write(h);
+        out.wrapping_add(1).write(b);
+        out.wrapping_add(2).write(h);
     };
     if lo >= hi {
         set(u64::MAX, u64::MAX, 0);
         return RUNS_CLAIM_NONE;
     }
-    let n = if wtbl.is_null() { 0 } else { *wtbl };
+    let n = if wtbl.is_null() {
+        0
+    } else {
+        *crate::view::raw_ref(wtbl)
+    };
     if n == 0 || hi > n || hi - lo != 1 {
         set(0, u64::MAX, 0);
         return RUNS_CLAIM_ALL;
     }
-    let par = table.add(RUNS_PAR_OFF) as *mut ParState;
-    let cut = par_word(&*(core::ptr::addr_of_mut!((*par).phase) as *const core::sync::atomic::AtomicU64)).load(Acquire) == PAR_READY
-        && (*par).kcut > 0;
+    let par = table.wrapping_add(RUNS_PAR_OFF) as *mut ParState;
+    let cut = par_word(crate::view::raw_ref(
+        core::ptr::addr_of_mut!(crate::view::raw_mut(par).phase)
+            as *const core::sync::atomic::AtomicU64,
+    ))
+    .load(Acquire)
+        == PAR_READY
+        && crate::view::raw_mut(par).kcut > 0;
     if !cut {
         return match lo {
             0 => {
@@ -1048,16 +1100,20 @@ unsafe fn runs_claim(ctx: *const Ctx, table: *const u8, wtbl: *const u64, out: *
             }
         };
     }
-    let parts = (*par).nparts;
+    let parts = crate::view::raw_mut(par).nparts;
     let start = |p: u64| {
         if p == 0 {
             0
         } else {
-            (*par).ends[p as usize - 1]
+            crate::view::raw_mut(par).ends[p as usize - 1]
         }
     };
     let (a, b) = (lo * parts / n, hi * parts / n);
-    set(start(a), start(b), *wtbl.add(1 + lo as usize));
+    set(
+        start(a),
+        start(b),
+        *crate::view::raw_ref(wtbl.wrapping_add(1 + lo as usize)),
+    );
     RUNS_CLAIM_PARTS
 }
 
@@ -1068,8 +1124,10 @@ struct Decline(*mut u64);
 impl Drop for Decline {
     fn drop(&mut self) {
         if !self.0.is_null() {
-            // SAFETY: the table's phase word, live for the execution.
-            unsafe { par_word(&*(self.0 as *const core::sync::atomic::AtomicU64)) }.store(PAR_DECLINED, core::sync::atomic::Ordering::Release);
+            par_word(crate::view::raw_ref(
+                self.0 as *const core::sync::atomic::AtomicU64,
+            ))
+            .store(PAR_DECLINED, core::sync::atomic::Ordering::Release);
         }
     }
 }
@@ -1078,15 +1136,17 @@ impl Drop for Decline {
 unsafe fn merge_runs_part(ctx: *mut Ctx, desc: *const u8, table: *mut u8, kcut: usize) -> i64 {
     use core::sync::atomic::Ordering::{AcqRel, Acquire, Release};
     guard!(ERROR, {
-        let st = table.add(RUNS_STATE_OFF) as *mut EmitState;
-        let par = table.add(RUNS_PAR_OFF) as *mut ParState;
+        let st = table.wrapping_add(RUNS_STATE_OFF) as *mut EmitState;
+        let par = table.wrapping_add(RUNS_PAR_OFF) as *mut ParState;
         let (runs, len) = table_runs(table);
         let runs = &runs[..len];
-        let layout = desc_layout(core::slice::from_raw_parts(desc, DESC_NSORT + 8));
-        let nsort = nsort_of(core::slice::from_raw_parts(desc, DESC_NSORT + 8));
-        let keys = core::slice::from_raw_parts(desc.add(DESC_SORT) as *const u64, nsort);
+        let layout = desc_layout(crate::view::raw_slice(desc, DESC_NSORT + 8));
+        let nsort = nsort_of(crate::view::raw_slice(desc, DESC_NSORT + 8));
+        let keys = crate::view::raw_slice(desc.wrapping_add(DESC_SORT) as *const u64, nsort);
         let procs = procs(desc, nsort);
-        let nkw = nullkey_of(*(desc.add(DESC_FORM) as *const u64));
+        let nkw = nullkey_of(*crate::view::raw_ref(
+            desc.wrapping_add(DESC_FORM) as *const u64
+        ));
         let nk = (nkw != 0).then(|| nkw as usize - 1);
         let err = core::cell::Cell::new(0i64);
         let less = |a: *const u8, b: *const u8| {
@@ -1100,7 +1160,10 @@ unsafe fn merge_runs_part(ctx: *mut Ctx, desc: *const u8, table: *mut u8, kcut: 
             0 => less(a, b),
             _ => prefix_cmp(ctx, a, b, &layout, kkeys, kprocs, nk, &err) == Ordering::Less,
         };
-        let phase = par_word(&*(core::ptr::addr_of_mut!((*par).phase) as *const core::sync::atomic::AtomicU64));
+        let phase = par_word(crate::view::raw_ref(core::ptr::addr_of_mut!(
+            crate::view::raw_mut(par).phase
+        )
+            as *const core::sync::atomic::AtomicU64));
         loop {
             match phase.load(Acquire) {
                 PAR_READY => break,
@@ -1113,7 +1176,8 @@ unsafe fn merge_runs_part(ctx: *mut Ctx, desc: *const u8, table: *mut u8, kcut: 
                     {
                         continue;
                     }
-                    let mut decline = Decline(core::ptr::addr_of_mut!((*par).phase));
+                    let mut decline =
+                        Decline(core::ptr::addr_of_mut!(crate::view::raw_mut(par).phase));
                     let total: usize = runs.iter().map(|r| r.len()).sum();
                     if runs.len() < 2 || total < PAR_MIN_RECORDS {
                         return 0;
@@ -1141,27 +1205,40 @@ unsafe fn merge_runs_part(ctx: *mut Ctx, desc: *const u8, table: *mut u8, kcut: 
                     if rc != 0 {
                         return rc;
                     }
-                    let out = gravity_abi::program::pin_statement(ctx, 8 * total as u64);
+                    let out = crate::view::pin_statement(ctx, 8 * total as u64);
                     if out.is_null() {
                         return 0;
                     }
                     for p in 1..nparts {
-                        (*par).split[p - 1] = sorted[p * at / nparts] as usize as u64;
+                        crate::view::raw_mut(par).split[p - 1] =
+                            sorted[p * at / nparts] as usize as u64;
                     }
-                    ((*par).nparts, (*par).out, (*par).total) =
-                        (nparts as u64, out as usize as u64, total as u64);
-                    (*par).kcut = if kn > 0 { kn as u64 + 1 } else { 0 };
+                    (
+                        crate::view::raw_mut(par).nparts,
+                        crate::view::raw_mut(par).out,
+                        crate::view::raw_mut(par).total,
+                    ) = (nparts as u64, out as usize as u64, total as u64);
+                    crate::view::raw_mut(par).kcut = if kn > 0 { kn as u64 + 1 } else { 0 };
                     decline.0 = core::ptr::null_mut();
                     phase.store(PAR_READY, Release);
                     break;
                 }
             }
         }
-        let (nparts, total) = ((*par).nparts as usize, (*par).total);
-        let out = (*par).out as usize as *mut *const u8;
+        let (nparts, total) = (
+            crate::view::raw_mut(par).nparts as usize,
+            crate::view::raw_mut(par).total,
+        );
+        let out = crate::view::raw_mut(par).out as usize as *mut *const u8;
         let (next, done) = (
-            par_word(&*(core::ptr::addr_of_mut!((*par).next) as *const core::sync::atomic::AtomicU64)),
-            par_word(&*(core::ptr::addr_of_mut!((*par).done) as *const core::sync::atomic::AtomicU64)),
+            par_word(crate::view::raw_ref(
+                core::ptr::addr_of_mut!(crate::view::raw_mut(par).next)
+                    as *const core::sync::atomic::AtomicU64,
+            )),
+            par_word(crate::view::raw_ref(
+                core::ptr::addr_of_mut!(crate::view::raw_mut(par).done)
+                    as *const core::sync::atomic::AtomicU64,
+            )),
         );
         // the first record at or past `s` in run `r` (its length when none): the run's cut at a splitter
         let cut = |r: &[*const u8], s: *const u8| {
@@ -1187,12 +1264,15 @@ unsafe fn merge_runs_part(ctx: *mut Ctx, desc: *const u8, table: *mut u8, kcut: 
                 let lo = if p == 0 {
                     0
                 } else {
-                    cut(r, (*par).split[p - 1] as usize as *const u8)
+                    cut(
+                        r,
+                        crate::view::raw_mut(par).split[p - 1] as usize as *const u8,
+                    )
                 };
                 let hi = if p + 1 == nparts {
                     r.len()
                 } else {
-                    cut(r, (*par).split[p] as usize as *const u8)
+                    cut(r, crate::view::raw_mut(par).split[p] as usize as *const u8)
                 };
                 off += lo;
                 n += hi.max(lo) - lo;
@@ -1205,14 +1285,14 @@ unsafe fn merge_runs_part(ctx: *mut Ctx, desc: *const u8, table: *mut u8, kcut: 
                 ctx,
                 desc,
                 &subs[..runs.len()],
-                core::slice::from_raw_parts_mut(out.add(off), n),
+                crate::view::raw_slice_mut(out.wrapping_add(off), n),
             );
             if rc != 0 {
                 return rc;
             }
-            (*par).ends[p] = (off + n) as u64;
+            crate::view::raw_mut(par).ends[p] = (off + n) as u64;
             if done.fetch_add(1, AcqRel) as usize + 1 == nparts {
-                *st = EmitState {
+                *crate::view::raw_mut(st) = EmitState {
                     ptrs: word(out as *mut Word<*const u8>),
                     len: total,
                     kept: total,
@@ -1236,11 +1316,12 @@ unsafe fn gather_claim_x(ctx: *mut Ctx, desc: *const u8, pinned: bool, extras: &
         let own = consumed(ctx, 0);
         if own.is_null()
             || table_kind(own) != TABLE_OWNED
-            || *(desc.add(DESC_FORM) as *const u64) & FORM_KIND_MASK != FORM_RUNS
+            || *crate::view::raw_ref(desc.wrapping_add(DESC_FORM) as *const u64) & FORM_KIND_MASK
+                != FORM_RUNS
         {
             return core::ptr::null_mut();
         }
-        let o = Owned::view(own);
+        let o = crate::view::owned_view(own);
         // C10 2b (D3582): a batched slot is its refilling serial emit's alone (driver mem/batch.rs `read_by_refill`)
         if o.batched() {
             return core::ptr::null_mut();
@@ -1249,18 +1330,18 @@ unsafe fn gather_claim_x(ctx: *mut Ctx, desc: *const u8, pinned: bool, extras: &
         let Some(more) = extra_regions(ctx, extras, &mut more) else {
             return core::ptr::null_mut();
         };
-        let rec = desc_layout(core::slice::from_raw_parts(desc, DESC_NSORT + 8)).size() as usize;
+        let rec = desc_layout(crate::view::raw_slice(desc, DESC_NSORT + 8)).size() as usize;
         let each = |o: &Owned, f: &mut dyn FnMut(*mut u8, usize, usize)| claim_runs(ctx, o, f);
         let regions = || core::iter::once(o).chain(more.iter().flatten().copied());
         let mut n = 0usize;
         for x in regions() {
             each(x, &mut |_, _, m| n += m);
         }
-        let st = util::scratch(ctx, size_of::<EmitState>()) as *mut EmitState;
+        let st = crate::view::scratch(ctx, size_of::<EmitState>()) as *mut EmitState;
         let ptrs = if pinned {
-            gravity_abi::program::pin_statement(ctx, 8 * n.max(1) as u64)
+            crate::view::pin_statement(ctx, 8 * n.max(1) as u64)
         } else {
-            util::scratch(ctx, 8 * n.max(1))
+            crate::view::scratch(ctx, 8 * n.max(1))
         } as *mut Word<*const u8>;
         if st.is_null() || ptrs.is_null() {
             return core::ptr::null_mut();
@@ -1269,12 +1350,13 @@ unsafe fn gather_claim_x(ctx: *mut Ctx, desc: *const u8, pinned: bool, extras: &
         for x in regions() {
             each(x, &mut |base, off, m| {
                 for k in 0..m {
-                    *ptrs.add(i) = word(base.add(off + k * rec) as *const u8);
+                    *crate::view::raw_mut(ptrs.wrapping_add(i)) =
+                        word(base.wrapping_add(off + k * rec) as *const u8);
                     i += 1;
                 }
             });
         }
-        *st = EmitState {
+        *crate::view::raw_mut(st) = EmitState {
             ptrs: word(ptrs),
             len: n as u64,
             kept: n as u64,
@@ -1317,13 +1399,20 @@ unsafe fn gather_next(ctx: *mut Ctx, desc: *const u8) -> i64 {
         gravity_abi::status::unsupported(gravity_abi::status::UNSUPPORTED_SCRATCH),
         {
             let own = consumed(ctx, 0);
-            if own.is_null() || table_kind(own) != TABLE_OWNED || !Owned::view(own).batched() {
+            if own.is_null()
+                || table_kind(own) != TABLE_OWNED
+                || !crate::view::owned_view(own).batched()
+            {
                 return 0;
             }
-            if *(desc.add(DESC_FORM) as *const u64) & FORM_KIND_MASK != FORM_RUNS {
+            if *(desc.wrapping_add(DESC_FORM) as *const u64) & FORM_KIND_MASK != FORM_RUNS {
                 return gravity_abi::status::unsupported(gravity_abi::status::UNSUPPORTED_SCRATCH);
             }
-            gravity_abi::program::owned_next(ctx, desc_layout(core::slice::from_raw_parts(desc, DESC_NSORT + 8)).size() as u64, false)
+            crate::view::owned_next(
+                ctx,
+                desc_layout(crate::view::raw_slice(desc, DESC_NSORT + 8)).size() as u64,
+                false,
+            )
         }
     )
 }
@@ -1356,30 +1445,32 @@ pub(crate) unsafe fn pairs_total_in(
         if own.is_null() || table_kind(own) != TABLE_OWNED {
             return core::ptr::null_mut();
         }
-        let o = Owned::view(own);
-        let h0 = OwnerTop::view(o.owner(0));
-        let st = o.owner(0).add(h0.table_off as usize) as *mut EmitState;
+        let o = crate::view::owned_view(own);
+        let h0 = crate::view::owner_top_view(o.owner(0));
+        let st = o.owner(0).wrapping_add(h0.table_off as usize) as *mut EmitState;
         if h0.table_off as usize + size_of::<EmitState>() > o.owner_bytes as usize {
             return core::ptr::null_mut();
         }
-        if !fresh.unwrap_or((*ctx).resume == RESUME_NONE) {
+        if !fresh.unwrap_or(crate::view::raw_mut(ctx).resume == RESUME_NONE) {
             return st as *mut u8;
         }
-        let acc = desc_layout(core::slice::from_raw_parts(desc, DESC_NSORT + 8));
+        let acc = desc_layout(crate::view::raw_slice(desc, DESC_NSORT + 8));
         let total: u64 = (0..o.nowners as usize)
-            .map(|i| OwnerTop::view(o.owner(i)).total)
+            .map(|i| crate::view::owner_top_view(o.owner(i)).total)
             .sum();
         let bytes = (acc.size() as usize + 7) & !7;
-        let mem = util::scratch(ctx, 8 + bytes);
+        let mem = crate::view::scratch(ctx, 8 + bytes);
         if mem.is_null() {
             return core::ptr::null_mut();
         }
-        let rec = mem.add(8);
-        core::ptr::write_bytes(rec, 0, bytes);
-        *(rec.add(acc.slot_off(0) as usize) as *mut u64) = 1;
-        *(rec.add(acc.slot_off(ACC_PAIRS as usize) as usize) as *mut u64) = total;
-        *(mem as *mut Word<*const u8>) = word(rec);
-        *st = EmitState {
+        let rec = mem.wrapping_add(8);
+        crate::view::write_bytes(rec, 0, bytes);
+        *crate::view::raw_mut(rec.wrapping_add(acc.slot_off(0) as usize) as *mut u64) = 1;
+        *crate::view::raw_mut(
+            rec.wrapping_add(acc.slot_off(ACC_PAIRS as usize) as usize) as *mut u64
+        ) = total;
+        *crate::view::raw_mut(mem as *mut Word<*const u8>) = word(rec);
+        *crate::view::raw_mut(st) = EmitState {
             ptrs: word(mem as *mut Word<*const u8>),
             len: 1,
             kept: 1,
@@ -1497,7 +1588,7 @@ fn row_word(w: u64, kinds: &[SlotKind]) -> bool {
 /// record's sum fits one word; `None` otherwise. E-kern: up to `DESC_MAX_SORT` sort words (every descriptor but a wide
 /// sorted group's, W8-SETOP-WIDEKEYS) the marked words are a fixed array, no allocation; past it a `ChargedVec` on the
 /// breaker slot `ctx`'s pipeline owns (`OpArena::own_owner_kind`, `Work`'s owner), asked only then.
-unsafe fn num_words(
+fn num_words(
     ctx: *mut Ctx,
     ptrs: &[*const u8],
     layout: &RecordLayout,
@@ -1510,7 +1601,7 @@ unsafe fn num_words(
         return None;
     }
     for &p in ptrs {
-        let r = Rec::at(p as *mut u8, layout);
+        let r = crate::view::rec_at_ptr(p as *mut u8, layout);
         for &w in keys.iter().filter(|&&w| num(w)) {
             let j = (w & 0xff) as usize;
             if r.valid(j) && num_order(&r, j, kinds[j]).is_some_and(|o| num_fit(o).is_none()) {
@@ -1521,7 +1612,9 @@ unsafe fn num_words(
     let mark = |w: u64| if num(w) { w | SK_NUM_WORD } else { w };
     if keys.len() <= DESC_MAX_SORT {
         let mut few = [0u64; DESC_MAX_SORT];
-        few.iter_mut().zip(keys).for_each(|(m, &w)| *m = mark(w));
+        few.iter_mut()
+            .zip(keys)
+            .for_each(|(m, &w)| *crate::view::raw_mut(m) = mark(w));
         return Some(Marked::Few(few, keys.len()));
     }
     let o = gravity_fn::arena::OpArena::own_owner_kind(ctx);
@@ -1628,7 +1721,7 @@ unsafe fn text_image<'a>(
             return None;
         }
         if w & SK_NAME != 0 {
-            return Some(Img::Bytes(name_image(core::slice::from_raw_parts(
+            return Some(Img::Bytes(name_image(crate::view::raw_slice(
                 word as *const u8,
                 NAME_BYTES,
             ))));
@@ -1641,8 +1734,8 @@ unsafe fn text_image<'a>(
         }
         word as *const u8
     } else {
-        match crate::dict::reps::render(
-            gravity_abi::ctx::site_ptr(ctx, (w >> SK_TEXT_SITE_SHIFT & 0xff) as usize),
+        match crate::view::render(
+            crate::view::site_ptr(ctx, (w >> SK_TEXT_SITE_SHIFT & 0xff) as usize),
             (w >> SK_TEXT_LANE_SHIFT & 0xff) as u8,
             word,
         ) {
@@ -1655,7 +1748,7 @@ unsafe fn text_image<'a>(
             }
         }
     };
-    Some(Img::Bytes(crate::dict::reps::varlena_bytes(p)))
+    Some(Img::Bytes(crate::view::varlena_bytes(p)))
 }
 
 /// A text key's compared image: its bytes, or a kept compressed copy (D2239) detoasted only while it is compared.
@@ -1685,13 +1778,7 @@ pub(crate) fn name_image(p: &[u8]) -> &[u8] {
 /// Two kept copies (`SK_CMP`) ordered by their key's btree support function `proc` under the word's collation. After a
 /// failed compare (this one's or an earlier render's / collation's: `err` set) every pair is `Equal` with no call: the
 /// first error stays the stash's and `agg_sort` returns it (D1293), so the sort's order is never used.
-fn copy_cmp(
-    a: &Rec<'_>,
-    b: &Rec<'_>,
-    w: u64,
-    proc: u64,
-    err: &core::cell::Cell<i64>,
-) -> Ordering {
+fn copy_cmp(a: &Rec<'_>, b: &Rec<'_>, w: u64, proc: u64, err: &core::cell::Cell<i64>) -> Ordering {
     if err.get() != 0 {
         return Ordering::Equal;
     }
@@ -1745,7 +1832,7 @@ struct Memo<'a> {
 
 impl Memo<'_> {
     /// # Safety — `ctx` as `Work::from_fn`'s.
-    unsafe fn new(ctx: *mut Ctx, keys: &[u64], m: usize, skip: usize) -> Result<Self, i64> {
+    fn new(ctx: *mut Ctx, keys: &[u64], m: usize, skip: usize) -> Result<Self, i64> {
         let t = keys.iter().filter(|&&w| w & SK_TEXT != 0).count();
         Ok(Memo {
             t,
@@ -1773,7 +1860,7 @@ unsafe fn shared_prefix(
     }
     let mut first: Option<&[u8]> = None;
     for &p in ptrs {
-        let r = Rec::at(p as *mut u8, layout);
+        let r = crate::view::rec_at_ptr(p as *mut u8, layout);
         if !sort_cell(&r, layout, w, nk).1 {
             continue;
         }
@@ -1815,7 +1902,7 @@ unsafe fn prefix_spread(
     let (mut imgs, mut ni): ([&[u8]; SAMPLE_MAX], usize) = ([&[]; SAMPLE_MAX], 0);
     let mut first: Option<&[u8]> = None;
     for i in (0..ptrs.len()).step_by((ptrs.len() / HEAD_SAMPLE).max(1)) {
-        let r = Rec::at(ptrs[i] as *mut u8, layout);
+        let r = crate::view::rec_at_ptr(ptrs[i] as *mut u8, layout);
         if !sort_cell(&r, layout, w, nk).1 {
             continue;
         }
@@ -1828,7 +1915,7 @@ unsafe fn prefix_spread(
                     Some(f) => &f[..common_len(f, b)],
                 });
                 if let Some(slot) = imgs.get_mut(ni) {
-                    (*slot, ni) = (b, ni + 1);
+                    (*crate::view::raw_mut(slot), ni) = (b, ni + 1);
                 }
             }
         }
@@ -1843,7 +1930,7 @@ unsafe fn prefix_spread(
         let mut w = [0u8; 8];
         let k = b.len().min(8);
         w[..k].copy_from_slice(&b[..k]);
-        *h = u64::from_be_bytes(w);
+        *crate::view::raw_mut(h) = u64::from_be_bytes(w);
     }
     let heads = &mut heads[..ni];
     heads.sort_unstable();
@@ -1860,8 +1947,12 @@ fn common_len(a: &[u8], b: &[u8]) -> usize {
     let n = a.len().min(b.len());
     let mut i = 0;
     while i + 8 <= n {
-        let x = u64::from_le_bytes(a[i..i + 8].try_into().unwrap());
-        let y = u64::from_le_bytes(b[i..i + 8].try_into().unwrap());
+        let mut xa = [0u8; 8];
+        xa.copy_from_slice(&a[i..i + 8]);
+        let mut ya = [0u8; 8];
+        ya.copy_from_slice(&b[i..i + 8]);
+        let x = u64::from_le_bytes(xa);
+        let y = u64::from_le_bytes(ya);
         if x != y {
             return i + ((x ^ y).trailing_zeros() / 8) as usize;
         }
@@ -1979,14 +2070,14 @@ crate::contract::host! {
         let desc = desc as *const u8;
         guard!(ERROR, {
             let st = st as *mut EmitState;
-            let layout = desc_layout(core::slice::from_raw_parts(desc, DESC_NSORT + 8));
-            let nsort = nsort_of(core::slice::from_raw_parts(desc, DESC_NSORT + 8));
-            let keys = core::slice::from_raw_parts(desc.add(DESC_SORT) as *const u64, nsort);
-            let form = *(desc.add(DESC_FORM) as *const u64);
+            let layout = desc_layout(crate::view::raw_slice(desc, DESC_NSORT + 8));
+            let nsort = nsort_of(crate::view::raw_slice(desc, DESC_NSORT + 8));
+            let keys = crate::view::raw_slice(desc.wrapping_add(DESC_SORT) as *const u64, nsort);
+            let form = *crate::view::raw_ref(desc.wrapping_add(DESC_FORM) as *const u64 );
             let nkw = nullkey_of(form);
             let nk = (nkw != 0).then(|| nkw as usize - 1);
             let bound = ((form & 0xffff_ffff) >> FORM_BOUND_SHIFT) as usize;
-            let (ptrs, _wide) = Narrow::of((*st).ptrs.ptr(), (*st).kept as usize);
+            let (ptrs, _wide) = Narrow::of(crate::view::raw_mut(st).ptrs.ptr(), crate::view::raw_mut(st).kept as usize);
             let n = if bound == 0 { ptrs.len() } else { (bound - 1).min(ptrs.len()) };
             let ties = form & FORM_TIES != 0;
             let marked = if ptrs.len() > 1 { num_words(_ctx, ptrs, &layout, keys) } else { None };
@@ -2007,10 +2098,11 @@ crate::contract::host! {
 }
 
 /// The descriptor's comparator words (`DESC_PROCS`, or where `DESC_PROCS_AT_SHIFT` places them), one per sort word.
-unsafe fn procs<'a>(desc: *const u8, nsort: usize) -> &'a [u64] {
-    let at = (*(desc.add(DESC_NSORT) as *const u64) >> DESC_PROCS_AT_SHIFT) as usize;
-    core::slice::from_raw_parts(
-        desc.add(if at == 0 { DESC_PROCS } else { at }) as *const u64,
+fn procs<'a>(desc: *const u8, nsort: usize) -> &'a [u64] {
+    let at = (*crate::view::raw_ref(desc.wrapping_add(DESC_NSORT) as *const u64)
+        >> DESC_PROCS_AT_SHIFT) as usize;
+    crate::view::raw_slice(
+        desc.wrapping_add(if at == 0 { DESC_PROCS } else { at }) as *const u64,
         nsort,
     )
 }
@@ -2095,13 +2187,31 @@ unsafe fn generic_by(
     };
     let (Some(first), Some(memo)) = (road, memo) else {
         top_sort(ptrs, n, stop, top, |a, b| {
-            generic_cmp(ctx, *a, *b, layout, keys, procs, nk, &err)
+            generic_cmp(
+                ctx,
+                *crate::view::raw_ref(a),
+                *crate::view::raw_ref(b),
+                layout,
+                keys,
+                procs,
+                nk,
+                &err,
+            )
         });
         return err.get();
     };
     if !heads_order(ctx, ptrs, layout, first, nk, &memo, &err) {
         top_sort(ptrs, n, stop, top, |a, b| {
-            generic_cmp(ctx, *a, *b, layout, keys, procs, nk, &err)
+            generic_cmp(
+                ctx,
+                *crate::view::raw_ref(a),
+                *crate::view::raw_ref(b),
+                layout,
+                keys,
+                procs,
+                nk,
+                &err,
+            )
         });
         return err.get();
     }
@@ -2111,7 +2221,7 @@ unsafe fn generic_by(
         let slot = (first >> SK_TEXT_SLOT_SHIFT & 0xff) as usize;
         let mut order = match Work::from_fn(ctx, ptrs.len(), |i| {
             (
-                Rec::at(ptrs[i] as *mut u8, layout).i64(slot) as u64,
+                crate::view::rec_at_ptr(ptrs[i] as *mut u8, layout).i64(slot) as u64,
                 i as u32,
             )
         }) {
@@ -2120,7 +2230,7 @@ unsafe fn generic_by(
         };
         order.sort_unstable();
         for &(_, i) in order.iter() {
-            let r = Rec::at(ptrs[i as usize] as *mut u8, layout);
+            let r = crate::view::rec_at_ptr(ptrs[i as usize] as *mut u8, layout);
             if sort_cell(&r, layout, first, nk).1 {
                 take(ctx, &r, first, (&memo, i as usize), 0, &err);
             }
@@ -2131,25 +2241,29 @@ unsafe fn generic_by(
         Err(status) => return status,
     };
     {
-        let ptrs = &*ptrs;
+        let ptrs = crate::view::raw_ref(ptrs);
         let full = |a: &u32, b: &u32| {
             generic_taken_cmp(
                 ctx,
-                ptrs[*a as usize],
-                ptrs[*b as usize],
+                ptrs[*crate::view::raw_ref(a) as usize],
+                ptrs[*crate::view::raw_ref(b) as usize],
                 layout,
                 keys,
                 procs,
                 nk,
-                (&memo, *a as usize, *b as usize),
+                (
+                    &memo,
+                    *crate::view::raw_ref(a) as usize,
+                    *crate::view::raw_ref(b) as usize,
+                ),
                 &err,
             )
         };
         // the first word's (NULL rank, head) words order two records wherever they differ, the full comparator the rest
         match heads(ctx, ptrs, layout, first, nk, &memo, &err) {
             Ok(Some(dec)) => top_sort(&mut idx, n, stop, top, |a, b| {
-                dec[*a as usize]
-                    .cmp(&dec[*b as usize])
+                dec[*crate::view::raw_ref(a) as usize]
+                    .cmp(&dec[*crate::view::raw_ref(b) as usize])
                     .then_with(|| full(a, b))
             }),
             Ok(None) => top_sort(&mut idx, n, stop, top, full),
@@ -2162,7 +2276,7 @@ unsafe fn generic_by(
         Err(status) => return status,
     };
     for (d, &i) in ptrs.iter_mut().zip(idx.iter()) {
-        *d = old[i as usize];
+        *crate::view::raw_mut(d) = old[i as usize];
     }
     err.get()
 }
@@ -2184,7 +2298,7 @@ unsafe fn small_generic(
     nk: Option<usize>,
     err: &core::cell::Cell<i64>,
 ) -> Option<i64> {
-    let (n, w) = (ptrs.len(), *keys.first()?);
+    let (n, w) = (ptrs.len(), *crate::view::raw_ref(keys.first()?));
     if !(2..=SMALL_SORT_ROWS).contains(&n)
         || w & (SK_TEXT | SK_SLOT) != SK_TEXT
         || (w >> SK_TEXT_COLL_SHIFT) as u32 != 0
@@ -2194,13 +2308,13 @@ unsafe fn small_generic(
     }
     let mut dec = [(0u8, 0u64, 0u32); SMALL_SORT_ROWS];
     for (i, d) in dec[..n].iter_mut().enumerate() {
-        let r = Rec::at(ptrs[i] as *mut u8, layout);
+        let r = crate::view::rec_at_ptr(ptrs[i] as *mut u8, layout);
         let img = if sort_cell(&r, layout, w, nk).1 {
             text_image(ctx, &r, w, err)
         } else {
             None
         };
-        *d = match img {
+        *crate::view::raw_mut(d) = match img {
             Some(Img::Bytes(b)) => {
                 let b = if w & SK_BPCHAR != 0 { bc_truelen(b) } else { b };
                 let mut h = [0u8; 8];
@@ -2230,7 +2344,7 @@ unsafe fn small_generic(
     let mut old = [core::ptr::null::<u8>(); SMALL_SORT_ROWS];
     old[..n].copy_from_slice(ptrs);
     for (p, d) in ptrs.iter_mut().zip(dec.iter()) {
-        *p = old[d.2 as usize];
+        *crate::view::raw_mut(p) = old[d.2 as usize];
     }
     Some(err.get())
 }
@@ -2258,7 +2372,7 @@ unsafe fn heads(
         if !whole {
             return (0, 0);
         }
-        let r = Rec::at(ptrs[i] as *mut u8, layout);
+        let r = crate::view::rec_at_ptr(ptrs[i] as *mut u8, layout);
         let t = if sort_cell(&r, layout, w, nk).1 {
             Some(take(ctx, &r, w, (memo, i), 0, err))
         } else {
@@ -2296,7 +2410,7 @@ unsafe fn heads_order(
     // E-kern: the sample (at most `SAMPLE_MAX` records) on the stack, no allocation
     let (mut seen, mut ns) = ([(0u8, 0u64); SAMPLE_MAX], 0usize);
     for i in (0..ptrs.len()).step_by((ptrs.len() / HEAD_SAMPLE).max(1)) {
-        let r = Rec::at(ptrs[i] as *mut u8, layout);
+        let r = crate::view::rec_at_ptr(ptrs[i] as *mut u8, layout);
         let t = if sort_cell(&r, layout, w, nk).1 {
             Some(take(ctx, &r, w, (memo, i), 0, err))
         } else {
@@ -2314,7 +2428,7 @@ unsafe fn heads_order(
         prev = Some(word);
         if memo.skip > 0 {
             if let Some(slot) = seen.get_mut(ns) {
-                (*slot, ns) = (word, ns + 1);
+                (*crate::view::raw_mut(slot), ns) = (word, ns + 1);
             }
         }
     }
@@ -2507,7 +2621,10 @@ unsafe fn generic_cmp(
         Ordering::Equal => {}
         o => return o,
     }
-    let (ra, rb) = (Rec::at(a as *mut u8, layout), Rec::at(b as *mut u8, layout));
+    let (ra, rb) = (
+        crate::view::rec_at_ptr(a as *mut u8, layout),
+        crate::view::rec_at_ptr(b as *mut u8, layout),
+    );
     for k in 0..layout.nkeys() {
         let ord = (ra.key(k) as i64).cmp(&(rb.key(k) as i64));
         if ord != Ordering::Equal {
@@ -2530,7 +2647,10 @@ unsafe fn prefix_cmp(
     nk: Option<usize>,
     err: &core::cell::Cell<i64>,
 ) -> Ordering {
-    let (ra, rb) = (Rec::at(a as *mut u8, layout), Rec::at(b as *mut u8, layout));
+    let (ra, rb) = (
+        crate::view::rec_at_ptr(a as *mut u8, layout),
+        crate::view::rec_at_ptr(b as *mut u8, layout),
+    );
     for (i, &w) in keys.iter().enumerate() {
         if w & (SK_SLOT | SK_TEXT | SK_CMP) == SK_SLOT {
             let ord = slot_order(&ra, &rb, layout, w);
@@ -2640,7 +2760,10 @@ unsafe fn generic_taken_cmp(
     memo: (&Memo<'_>, usize, usize),
     err: &core::cell::Cell<i64>,
 ) -> Ordering {
-    let (ra, rb) = (Rec::at(a as *mut u8, layout), Rec::at(b as *mut u8, layout));
+    let (ra, rb) = (
+        crate::view::rec_at_ptr(a as *mut u8, layout),
+        crate::view::rec_at_ptr(b as *mut u8, layout),
+    );
     let mut col = 0usize;
     for (i, &w) in keys.iter().enumerate() {
         let j = if w & SK_SLOT != 0 {
@@ -2740,13 +2863,7 @@ unsafe fn generic_taken_cmp(
 
 /// V4R-190: record `r`'s order as words: per sort word its NULL rank (0 a NULL first, 1 a value, 2 a NULL last) and its
 /// value (`!v` under DESC: the reverse order, no overflow; 0 for a NULL, NULLs tie), then the key words.
-unsafe fn decorate(
-    out: &mut [i64],
-    r: &Rec<'_>,
-    layout: &RecordLayout,
-    keys: &[u64],
-    nk: Option<usize>,
-) {
+fn decorate(out: &mut [i64], r: &Rec<'_>, layout: &RecordLayout, keys: &[u64], nk: Option<usize>) {
     for (i, &w) in keys.iter().enumerate() {
         (out[2 * i], out[2 * i + 1]) = word_pair(r, layout, w, nk);
     }
@@ -2757,7 +2874,7 @@ unsafe fn decorate(
 
 /// Sort word `w`'s two words of record `r`'s row (`decorate`).
 #[inline(always)]
-unsafe fn word_pair(r: &Rec<'_>, layout: &RecordLayout, w: u64, nk: Option<usize>) -> (i64, i64) {
+fn word_pair(r: &Rec<'_>, layout: &RecordLayout, w: u64, nk: Option<usize>) -> (i64, i64) {
     if num_marked(w) {
         return num_pair(r, layout, w);
     }
@@ -2793,7 +2910,7 @@ fn num_pair(r: &Rec<'_>, layout: &RecordLayout, w: u64) -> (i64, i64) {
 /// NEW-35: record `r`'s row against row `t` in the rows' order, each word taken only until one differs (where the
 /// leading sort word decides, one cell per record); `sort_only`: the sort words alone.
 #[inline(always)]
-unsafe fn row_cmp(
+fn row_cmp(
     r: &Rec<'_>,
     layout: &RecordLayout,
     keys: &[u64],
@@ -2828,7 +2945,9 @@ fn keep_least(
     n: usize,
 ) -> u32 {
     let row = |s: u32| &rows[s as usize * stride..(s as usize + 1) * stride];
-    live.select_nth_unstable_by(n - 1, |a, b| row(*a).cmp(row(*b)));
+    live.select_nth_unstable_by(n - 1, |a, b| {
+        row(*crate::view::raw_ref(a)).cmp(row(*crate::view::raw_ref(b)))
+    });
     free.extend(live.drain(n..)); // alloc: Node charged lo (select_decorated's guards: within their reserved cap)
     live[n - 1]
 }
@@ -2840,7 +2959,7 @@ fn keep_least(
 /// records that arrive in the sort's order cost about today's decorate and select. WITH TIES (`tie_block`'s lead): one
 /// more pass over the rest takes the records whose sort words equal the `n`-th's and the least record past them. The
 /// lead first, in order, the rest after it in any order; returns the lead's length.
-unsafe fn select_decorated(
+fn select_decorated(
     ctx: *mut Ctx,
     ptrs: &mut [*const u8],
     layout: &RecordLayout,
@@ -2873,7 +2992,7 @@ unsafe fn select_decorated(
     free.extend((0..cap as u32).rev()); // alloc: Node charged lo
     let mut cut: Option<u32> = None;
     for (i, &p) in ptrs.iter().enumerate() {
-        let r = Rec::at(p as *mut u8, layout);
+        let r = crate::view::rec_at_ptr(p as *mut u8, layout);
         if let Some(t) = cut {
             if row_cmp(
                 &r,
@@ -2905,7 +3024,7 @@ unsafe fn select_decorated(
         keep_least(&mut live, &mut free, &rows, stride, n);
     }
     let row = |s: u32| &rows[s as usize * stride..(s as usize + 1) * stride];
-    live.sort_unstable_by(|a, b| row(*a).cmp(row(*b)));
+    live.sort_unstable_by(|a, b| row(*crate::view::raw_ref(a)).cmp(row(*crate::view::raw_ref(b))));
     // the per-record bitmaps and the tied records' lists: one scratch arena of this call under the breaker the emit's
     // pipeline feeds (the allocator's road, charged to it); a refused carve is the statement's out of memory. As LEDGER2
     // step 5's `Work::scratch`, a cut whose lists stay under `ARENA_SCRATCH_MIN` asks no owner (uncharged: where a `Vec` was)
@@ -2944,7 +3063,7 @@ unsafe fn select_decorated(
             if bits[i / 64] >> (i % 64) & 1 != 0 {
                 continue;
             }
-            let r = Rec::at(p as *mut u8, layout);
+            let r = crate::view::rec_at_ptr(p as *mut u8, layout);
             match row_cmp(&r, layout, keys, nk, last, true) {
                 Ordering::Equal => tied.push(&a, i as u32).map_err(refused)?,
                 Ordering::Greater
@@ -2974,7 +3093,7 @@ unsafe fn select_decorated(
         for (j, &i) in tied.iter().enumerate() {
             decorate(
                 &mut trows[j * stride..(j + 1) * stride],
-                &Rec::at(ptrs[i as usize] as *mut u8, layout),
+                &crate::view::rec_at_ptr(ptrs[i as usize] as *mut u8, layout),
                 layout,
                 keys,
                 nk,
@@ -2985,9 +3104,9 @@ unsafe fn select_decorated(
             order.push(&a, j).map_err(refused)?;
         }
         let trow = |j: u32| &trows[j as usize * stride..(j as usize + 1) * stride];
-        order
-            .as_mut_slice(&a)
-            .sort_unstable_by(|x, y| trow(*x).cmp(trow(*y)));
+        order.as_mut_slice(&a).sort_unstable_by(|x, y| {
+            trow(*crate::view::raw_ref(x)).cmp(trow(*crate::view::raw_ref(y)))
+        });
     }
     // the lead: the first n in order, then (WITH TIES) the tied records in order and the least record past them
     let (tied, order) = (tied.as_slice(&a), order.as_slice(&a));
@@ -3039,7 +3158,7 @@ unsafe fn select_decorated(
 }
 
 /// The records ordered through their word rows; the first `n` in order, the rest after them in any order.
-unsafe fn sort_decorated(
+fn sort_decorated(
     ctx: *mut Ctx,
     ptrs: &mut [*const u8],
     layout: &RecordLayout,
@@ -3063,14 +3182,15 @@ unsafe fn sort_decorated(
         for (i, &p) in ptrs.iter().enumerate() {
             decorate(
                 &mut words[i * stride..(i + 1) * stride],
-                &Rec::at(p as *mut u8, layout),
+                &crate::view::rec_at_ptr(p as *mut u8, layout),
                 layout,
                 keys,
                 nk,
             );
         }
         let row = |i: u32| &words[i as usize * stride..(i as usize + 1) * stride];
-        let cmp = |a: &u32, b: &u32| row(*a).cmp(row(*b));
+        let cmp =
+            |a: &u32, b: &u32| row(*crate::view::raw_ref(a)).cmp(row(*crate::view::raw_ref(b)));
         if n < m {
             if n > 0 {
                 idx.select_nth_unstable_by(n - 1, cmp);
@@ -3085,7 +3205,7 @@ unsafe fn sort_decorated(
     }
     let old = Work::from_fn(ctx, m, |i| ptrs[i])?;
     for (d, &i) in ptrs.iter_mut().zip(idx.iter()) {
-        *d = old[i as usize];
+        *crate::view::raw_mut(d) = old[i as usize];
     }
     Ok(n.min(m))
 }
@@ -3120,11 +3240,16 @@ fn tie_block<'r>(
 #[doc(hidden)]
 pub unsafe fn agg_sort_generic(ctx: *mut Ctx, st: *mut u8, desc: *const u8) -> i64 {
     let st = st as *mut EmitState;
-    let layout = desc_layout(core::slice::from_raw_parts(desc, DESC_NSORT + 8));
-    let nsort = nsort_of(core::slice::from_raw_parts(desc, DESC_NSORT + 8));
-    let keys = core::slice::from_raw_parts(desc.add(DESC_SORT) as *const u64, nsort);
-    let nkw = nullkey_of(*(desc.add(DESC_FORM) as *const u64));
-    let (ptrs, _wide) = Narrow::of((*st).ptrs.ptr(), (*st).kept as usize);
+    let layout = desc_layout(crate::view::raw_slice(desc, DESC_NSORT + 8));
+    let nsort = nsort_of(crate::view::raw_slice(desc, DESC_NSORT + 8));
+    let keys = crate::view::raw_slice(desc.wrapping_add(DESC_SORT) as *const u64, nsort);
+    let nkw = nullkey_of(*crate::view::raw_ref(
+        desc.wrapping_add(DESC_FORM) as *const u64
+    ));
+    let (ptrs, _wide) = Narrow::of(
+        crate::view::raw_mut(st).ptrs.ptr(),
+        crate::view::raw_mut(st).kept as usize,
+    );
     let n = ptrs.len();
     generic(
         ctx,

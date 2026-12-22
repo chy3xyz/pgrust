@@ -25,8 +25,17 @@ pub unsafe extern "C-unwind" fn par_scan_count(ctx: *mut Ctx) -> i64 {
     if range_seek(ctx, 0) < 0 {
         return ERROR;
     }
-    let thr = int4_of(*(*ctx).params.ptr().add(THR_PARAM));
-    let thr_null = *(*ctx).params_null.ptr().add(THR_PARAM) != 0;
+    let thr = int4_of(
+        *crate::view::raw_mut(ctx)
+            .params
+            .ptr()
+            .wrapping_add(THR_PARAM),
+    );
+    let thr_null = *crate::view::raw_mut(ctx)
+        .params_null
+        .ptr()
+        .wrapping_add(THR_PARAM)
+        != 0;
     let agg = HashAgg::at(partial(ctx), &LAYOUT, 1, BYTES).single();
     loop {
         let r = advance(ctx, 0);
@@ -59,7 +68,7 @@ unsafe fn count_lt<T: Cell>(s: &Site, l: &Lane, thr: i32) -> i64 {
     let v = l.ptr.ptr() as *const T;
     let from = s.cursor as usize;
     if s.sel.ptr().is_null() {
-        let vals = core::slice::from_raw_parts(v.add(from), s.rows as usize - from);
+        let vals = crate::view::raw_slice(v.wrapping_add(from), s.rows as usize - from);
         if l.valid.ptr().is_null() {
             return vals.iter().filter(|x| x.i32() < thr).count() as i64;
         }
@@ -71,8 +80,9 @@ unsafe fn count_lt<T: Cell>(s: &Site, l: &Lane, thr: i32) -> i64 {
     }
     let mut c = 0i64;
     for j in s.cursor..s.sel_n {
-        let i = *s.sel.ptr().add(j as usize) as usize;
-        c += (row_valid(l.valid.ptr(), i) && (*v.add(i)).i32() < thr) as i64;
+        let i = *crate::view::raw_ref(s.sel.ptr().wrapping_add(j as usize)) as usize;
+        c += (row_valid(l.valid.ptr(), i) && (*crate::view::raw_ref(v.wrapping_add(i))).i32() < thr)
+            as i64;
     }
     c
 }

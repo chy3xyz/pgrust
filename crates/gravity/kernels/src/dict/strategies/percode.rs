@@ -12,7 +12,7 @@
 //! Only the header, the counts, the slots and the sample are zeroed at the open; a record is cleared as it opens. A min /
 //! max slot holds its best code + 1 until the map folds: the fold renders it once through the map's part's dictionary
 //! (resident for the statement, as a kept code word's render at the emit), so a window's end reads no dictionary at all.
-use gravity_abi::breaker::Rec;
+use crate::view::RawExt as _;
 use gravity_abi::ctx::site_ptr;
 use gravity_abi::hash::{Depth, KeyHash};
 use gravity_abi::status::{self, raise};
@@ -116,10 +116,10 @@ crate::contract::host! {
     /// `code.front_percode`'s open: the front from the claim's arena, its header, counts and slots zeroed; null when the arena
     /// refuses (every row of the claim takes the per-row path).
     pub unsafe fn agg_percode_open(ctx: *mut Ctx, rec: u64) -> *mut u8 {
-        let p = crate::util::scratch(ctx, pc_bytes(rec) as usize);
+        let p = crate::view::scratch(ctx, pc_bytes(rec) as usize);
         if !p.is_null() {
-            core::ptr::write_bytes(p, 0, PC_LIST);
-            core::ptr::write_bytes(sample(p, rec as usize), 0, SAMPLE);
+            crate::view::write_bytes(p, 0, PC_LIST);
+            crate::view::write_bytes(sample(p, rec as usize), 0, SAMPLE);
         }
         p
     }
@@ -150,31 +150,31 @@ unsafe fn agg_percode_window_in(
     decline: u64,
 ) -> i64 {
     let a = st as *mut AggState;
-    let layout = &*(*a).layout.ptr();
-    let part = (*site_ptr(ctx, (at >> 8) as usize)).part_id as u64;
+    let layout = &*crate::view::raw_mut(a).layout.ptr();
+    let part = crate::view::raw_ref(crate::view::site_ptr(ctx, (at >> 8) as usize)).part_id as u64;
     let hdr = front as *mut u64;
     // a count-walk front's counted part walks first (m1_countwalk.rs; its counts are these)
-    if *hdr.add(2) != part + 1 {
+    if *hdr.wrapping_add(2) != part + 1 {
         if let Err(s) = crate::dict::strategies::countwalk::settle(ctx, a, front, ops, at) {
             return s;
         }
     }
-    if *hdr.add(1) != part {
+    if *hdr.wrapping_add(1) != part {
         if let Err(s) = flush(ctx, a, front, ops, at) {
             return s;
         }
-        *hdr.add(1) = part;
+        *crate::view::raw_mut(hdr.wrapping_add(1)) = part;
     }
-    let counts = front.add(PC_COUNTS) as *mut u32;
-    let list = core::slice::from_raw_parts(front.add(PC_LIST) as *const [u64; 3], n as usize);
+    let counts = front.wrapping_add(PC_COUNTS) as *mut u32;
+    let list = crate::view::raw_slice(front.wrapping_add(PC_LIST) as *const [u64; 3], n as usize);
     let (mut total, mut opened) = (0u64, 0u64);
     for e in list {
         let (code, f) = (e[2] as u32, (e[2] >> 32) as u32);
         let (low, bit) = (i64::from(f & PC_F_LOW), i64::from(f >> PC_F_VERDICT));
-        let c = counts.add(code as usize);
-        let rows = *c as i64;
+        let c = counts.wrapping_add(code as usize);
+        let rows = *crate::view::raw_ref(c) as i64;
         total += rows as u64;
-        *c = 0;
+        *crate::view::raw_mut(c) = 0;
         let keys = crate::dict::strategies::countwalk::image(layout, [e[0], e[1]], part);
         match fold_code(
             ctx,
@@ -194,13 +194,31 @@ unsafe fn agg_percode_window_in(
     // a full sample judges: folds of fewer rows than a full list (a part's tail, a window's rest after a full list, a
     // filtered window) add up until they hold as many
     let s = sample(front, layout.size() as usize);
-    let (n, total, opened) = (*s + n, *s.add(1) + total, *s.add(2) + opened);
+    let (n, total, opened) = (
+        *crate::view::raw_ref(s) + n,
+        *crate::view::raw_ref(s.wrapping_add(1)) + total,
+        *crate::view::raw_ref(s.wrapping_add(2)) + opened,
+    );
     if total < PC_TOUCH as u64 {
-        (*s, *s.add(1), *s.add(2)) = (n, total, opened);
+        (
+            *crate::view::raw_mut(s),
+            *crate::view::raw_mut(s.wrapping_add(1)),
+            *crate::view::raw_mut(s.wrapping_add(2)),
+        ) = (n, total, opened);
         return 0;
     }
-    (*s, *s.add(1), *s.add(2)) = (0, 0, 0);
-    i64::from(declines((*ctx).width, n, total, opened, decline))
+    (
+        *crate::view::raw_mut(s),
+        *crate::view::raw_mut(s.wrapping_add(1)),
+        *crate::view::raw_mut(s.wrapping_add(2)),
+    ) = (0, 0, 0);
+    i64::from(declines(
+        crate::view::raw_mut(ctx).width,
+        n,
+        total,
+        opened,
+        decline,
+    ))
 }
 
 /// D2804: whether a claim of `width` participants turns its front off after a sample of `n` listed codes over `total` rows
@@ -234,9 +252,9 @@ pub(crate) unsafe fn fold_code(
     part: u32,
     (lo, hi): (u32, u32),
 ) -> Result<bool, i64> {
-    let layout = &*(*a).layout.ptr();
+    let layout = &*crate::view::raw_mut(a).layout.ptr();
     let (r, opened) = record(ctx, a, front, keys, ops, at)?;
-    let rec = Rec::at(r, layout);
+    let rec = crate::view::rec_at_ptr(r, layout);
     for j in 0..layout.nslots() {
         match Fold::of(ops >> (4 * j) & 15) {
             Some(Fold::Count) => rec.add_count(j, rows),
@@ -249,12 +267,12 @@ pub(crate) unsafe fn fold_code(
             Some(op @ (Fold::Min | Fold::Max)) => {
                 // one part's codes order as their bytes (a byte-order collation: the plan's gate)
                 let (s, v) = (
-                    r.add(layout.slot_off(j) as usize) as *mut u64,
+                    r.wrapping_add(layout.slot_off(j) as usize) as *mut u64,
                     u64::from(if op == Fold::Min { lo } else { hi }) + 1,
                 );
-                let cur = s.read_unaligned();
+                let cur = s.raw_read_unaligned();
                 if cur == 0 || if op == Fold::Min { v < cur } else { v > cur } {
-                    s.write_unaligned(v);
+                    s.raw_write_unaligned(v);
                 }
             }
             None => {}
@@ -300,18 +318,23 @@ unsafe fn record(
     ops: u64,
     at: u64,
 ) -> Result<(*mut u8, bool), i64> {
-    let layout = &*(*a).layout.ptr();
+    let layout = &*crate::view::raw_mut(a).layout.ptr();
     let (size, slots, recs) = (
         layout.size() as usize,
-        front.add(PC_SLOTS) as *mut u32,
-        front.add(PC_RECORDS),
+        front.wrapping_add(PC_SLOTS) as *mut u32,
+        front.wrapping_add(PC_RECORDS),
     );
     let home = KeyHash::of(keys).home(SLOTS.trailing_zeros(), Depth::TOP);
     let mut i = home;
-    while *slots.add(i) != 0 {
-        let r = recs.add((*slots.add(i) as usize - 1) * size);
+    while *slots.wrapping_add(i) != 0 {
+        let r =
+            recs.wrapping_add((*crate::view::raw_ref(slots.wrapping_add(i)) as usize - 1) * size);
         let w = r as *const u64;
-        if keys.iter().enumerate().all(|(k, &x)| *w.add(k) == x) {
+        if keys
+            .iter()
+            .enumerate()
+            .all(|(k, &x)| *crate::view::raw_mut(w.wrapping_add(k)) == x)
+        {
             return Ok((r, false));
         }
         i = (i + 1) & (SLOTS - 1);
@@ -321,10 +344,10 @@ unsafe fn record(
         flush(ctx, a, front, ops, at)?;
         i = home;
     }
-    let r = recs.add(*used as usize * size);
-    *used += 1;
-    *slots.add(i) = *used as u32;
-    let rec = Rec::at(r, layout);
+    let r = recs.wrapping_add(*crate::view::raw_ref(used) as usize * size);
+    *crate::view::raw_mut(used) += 1;
+    *crate::view::raw_mut(slots.wrapping_add(i)) = *crate::view::raw_ref(used) as u32;
+    let rec = crate::view::rec_at_ptr(r, layout);
     rec.clear();
     rec.open(keys);
     Ok((r, true))
@@ -340,41 +363,54 @@ pub(crate) unsafe fn flush(
     ops: u64,
     at: u64,
 ) -> Result<(), i64> {
-    let (n, part) = (*(front as *const u64), *(front as *const u64).add(1));
+    let (n, part) = (
+        *crate::view::raw_ref(front as *const u64),
+        *crate::view::raw_ref((front as *const u64).wrapping_add(1)),
+    );
     if n == 0 {
         return Ok(());
     }
-    let (layout, recs) = (&*(*a).layout.ptr(), front.add(PC_RECORDS));
+    let (layout, recs) = (
+        &*crate::view::raw_mut(a).layout.ptr(),
+        front.wrapping_add(PC_RECORDS),
+    );
     let size = layout.size() as usize;
-    let ids = recs.add(PC_RECS * size) as *mut u64;
+    let ids = recs.wrapping_add(PC_RECS * size) as *mut u64;
     for k in 0..n as usize {
-        *ids.add(k) = k as u64;
+        *crate::view::raw_mut(ids.wrapping_add(k)) = k as u64;
     }
     // each min / max slot's best codes rendered in code order, the part's dictionary read forward, not at random; the
     // order is sorted in the map's slots, which the fold no longer reads (they are cleared below)
-    let order = core::slice::from_raw_parts_mut(front.add(PC_SLOTS) as *mut u64, PC_RECS);
+    let order = crate::view::raw_slice_mut(front.wrapping_add(PC_SLOTS) as *mut u64, PC_RECS);
     for j in (0..layout.nslots())
         .filter(|&j| matches!(Fold::of(ops >> (4 * j) & 15), Some(Fold::Min | Fold::Max)))
     {
         let mut m = 0;
         for k in 0..n as usize {
-            let v =
-                (recs.add(k * size + layout.slot_off(j) as usize) as *const u64).read_unaligned();
+            let v = (recs.wrapping_add(k * size + layout.slot_off(j) as usize) as *const u64)
+                .raw_read_unaligned();
             if v != 0 {
                 (order[m], m) = ((v - 1) << 32 | k as u64, m + 1);
             }
         }
         order[..m].sort_unstable();
         for &e in &order[..m] {
-            extreme(ctx, a, recs.add((e as u32) as usize * size), j, at, part)?;
+            extreme(
+                ctx,
+                a,
+                recs.wrapping_add((e as u32) as usize * size),
+                j,
+                at,
+                part,
+            )?;
         }
     }
     match agg_front_flush(ctx, a as *mut u8, recs, ids, n) {
         0 => {}
         s => return Err(s),
     }
-    core::ptr::write_bytes(front.add(PC_SLOTS), 0, 4 * SLOTS);
-    *(front as *mut u64) = 0;
+    crate::view::write_bytes(front.wrapping_add(PC_SLOTS), 0, 4 * SLOTS);
+    *crate::view::raw_mut(front as *mut u64) = 0;
     Ok(())
 }
 
@@ -388,15 +424,15 @@ unsafe fn extreme(
     at: u64,
     part: u64,
 ) -> Result<(), i64> {
-    let layout = &*(*a).layout.ptr();
-    let slot = r.add(layout.slot_off(j) as usize) as *mut u64;
-    let v = slot.read_unaligned();
+    let layout = &*crate::view::raw_mut(a).layout.ptr();
+    let slot = r.wrapping_add(layout.slot_off(j) as usize) as *mut u64;
+    let v = slot.raw_read_unaligned();
     if v == 0 {
         return Ok(());
     }
-    slot.write_unaligned(0);
+    slot.raw_write_unaligned(0);
     let word = part << 32 | (v - 1);
-    let img = match crate::dict::reps::render(site_ptr(ctx, (at >> 8) as usize), at as u8, word) {
+    let img = match crate::view::render(site_ptr(ctx, (at >> 8) as usize), at as u8, word) {
         Ok(Some(img)) => img,
         Ok(None) => {
             // a listed code is never a NULL row's: a code the dictionary has no image for disagrees with the lane (M1-FOLD)
@@ -407,11 +443,11 @@ unsafe fn extreme(
         }
         Err(_) => return Err(HOST_RAISE),
     };
-    let new = crate::dict::reps::varlena_bytes(img);
+    let new = crate::view::varlena_bytes(img);
     if copy(
         ctx,
         slot,
-        core::ptr::addr_of_mut!((*a).arena_cur) as *mut u64,
+        core::ptr::addr_of_mut!(crate::view::raw_mut(a).arena_cur) as *mut u64,
         new,
         new.len() + 4,
         word,
@@ -422,7 +458,7 @@ unsafe fn extreme(
     }
     if layout.has_validity() {
         let (o, sh) = layout.valid_bit(j);
-        *r.add(o) |= 1 << sh;
+        *crate::view::raw_mut(r.wrapping_add(o)) |= 1 << sh;
     }
     Ok(())
 }
@@ -452,24 +488,24 @@ unsafe fn copy(
     }
     let h = d as *mut u64;
     h.write(cap as u64);
-    h.add(1).write(win);
-    h.add(2).write(thr);
-    write_image(d.add(HDR), new);
-    slot.write_unaligned(d.add(HDR) as u64);
+    h.wrapping_add(1).write(win);
+    h.wrapping_add(2).write(thr);
+    write_image(d.wrapping_add(HDR), new);
+    slot.raw_write_unaligned(d.wrapping_add(HDR) as u64);
     1
 }
 
 /// `new` as a 4-byte-header varlena at `d`.
-unsafe fn write_image(d: *mut u8, new: &[u8]) {
-    core::ptr::write_unaligned(d as *mut u32, ((new.len() as u32 + 4) << 2).to_le());
-    core::ptr::copy_nonoverlapping(new.as_ptr(), d.add(4), new.len());
+fn write_image(d: *mut u8, new: &[u8]) {
+    crate::view::unaligned_write(d as *mut u32, ((new.len() as u32 + 4) << 2).to_le());
+    crate::view::copy_nonoverlapping(new.as_ptr(), d.wrapping_add(4), new.len());
 }
 
 /// code_copy.rs `alloc`: `need` bytes bumped from the end's cursor (`cur, end, chunk`: `AggState`'s image arena, chunks
 /// from 64 KiB doubling to 32 MiB, pinned to the statement's end).
 unsafe fn alloc(ctx: *mut Ctx, images: *mut u64, need: usize) -> *mut u8 {
     let images = gravity_abi::breaker::T1::img_resolve(images); // D1392 (a): a state's words name its table's
-    gravity_abi::breaker::img_bump(images, need, |bytes| gravity_abi::program::pin(ctx, bytes))
+    gravity_abi::breaker::img_bump(images, need, |bytes| crate::view::pin(ctx, bytes))
     // D3312: the arena's one bump
 }
 

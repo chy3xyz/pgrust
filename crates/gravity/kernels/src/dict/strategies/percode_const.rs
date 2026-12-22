@@ -7,6 +7,7 @@
 //! mask on the same pass, the code's bit read per row. A condition-cache miss is folded too when the verdicts are every
 //! covered qual (`PK_COVERED`), its survivor words set by the same pass (CACHE-MISS lever a). Budget 150 lines
 //! (files-extra.tsv, +25 % gate). Written by M1-STEP; owner M1-HOSTS.
+use crate::view::RawExt as _;
 use core::sync::atomic::{AtomicU64, Ordering};
 use gravity_abi::PtrWord;
 
@@ -69,7 +70,11 @@ impl Verdicts {
     /// # Safety
     /// `vs` is null or `[n, d_1 .. d_n]`; `base` and every `base + d_i` tables are bound out words of one array.
     pub unsafe fn of(base: *const u64, vs: *const i64) -> Option<Option<Self>> {
-        let n = if vs.is_null() { 0 } else { *vs as usize };
+        let n = if vs.is_null() {
+            0
+        } else {
+            *crate::view::raw_ref(vs) as usize
+        };
         if n == 0 {
             return Some(None);
         }
@@ -86,14 +91,18 @@ impl Verdicts {
         let mut clean = true;
         for i in 0..n {
             let t = v.out(i);
-            if *t == 0 || *t.add(1) == 0 {
+            if *t == 0 || *crate::view::raw_mut(t.wrapping_add(1)) == 0 {
                 return None;
             }
-            clean &= *t.add(1) as *const u64 == crate::dict::codes::zero_faults();
+            clean &= *crate::view::raw_ref(t.wrapping_add(1)) as *const u64
+                == crate::dict::codes::zero_faults();
         }
         let t = v.out(0);
         Some(Some(Verdicts {
-            one: (*t as *const u64, *t.add(1) as *const u64),
+            one: (
+                *crate::view::raw_ref(t) as *const u64,
+                *crate::view::raw_ref(t.wrapping_add(1)) as *const u64,
+            ),
             clean,
             ..v
         }))
@@ -101,8 +110,9 @@ impl Verdicts {
 
     #[inline(always)]
     unsafe fn out(&self, i: usize) -> *const u64 {
-        self.base
-            .offset(*self.vs.add(1 + i) as isize * BIND_OUT_WORDS as isize)
+        self.base.offset(
+            *crate::view::raw_ref(self.vs.wrapping_add(1 + i)) as isize * BIND_OUT_WORDS as isize,
+        )
     }
 
     #[inline(always)]
@@ -117,11 +127,14 @@ impl Verdicts {
     #[inline(always)]
     pub unsafe fn faulted(&self, c: u32) -> bool {
         if self.n == 1 {
-            return Self::bit(core::slice::from_raw_parts(self.one.1, (c >> 6) as usize + 1), c);
+            return Self::bit(crate::view::raw_slice(self.one.1, (c >> 6) as usize + 1), c);
         }
         (0..self.n).any(|i| {
             Self::bit(
-                core::slice::from_raw_parts(*self.out(i).add(1) as *const u64, (c >> 6) as usize + 1),
+                crate::view::raw_slice(
+                    *crate::view::raw_ref(self.out(i).wrapping_add(1)) as *const u64,
+                    (c >> 6) as usize + 1,
+                ),
                 c,
             )
         })
@@ -134,11 +147,14 @@ impl Verdicts {
     #[inline(always)]
     pub unsafe fn keeps(&self, c: u32) -> bool {
         if self.n == 1 {
-            return Self::bit(core::slice::from_raw_parts(self.one.0, (c >> 6) as usize + 1), c);
+            return Self::bit(crate::view::raw_slice(self.one.0, (c >> 6) as usize + 1), c);
         }
         (0..self.n).all(|i| {
             Self::bit(
-                core::slice::from_raw_parts(*self.out(i) as *const u64, (c >> 6) as usize + 1),
+                crate::view::raw_slice(
+                    *crate::view::raw_ref(self.out(i)) as *const u64,
+                    (c >> 6) as usize + 1,
+                ),
                 c,
             )
         })
@@ -260,7 +276,10 @@ unsafe fn window<const MM: bool, const LM: bool>(
     out: *mut u8,
 ) -> i64 {
     let s = site_ptr(ctx, (at >> 8) as usize);
-    let lanes = core::slice::from_raw_parts((*s).lanes.ptr() as *const Lane, (*s).nlanes as usize);
+    let lanes = crate::view::raw_slice(
+        crate::view::raw_mut(s).lanes.ptr() as *const Lane,
+        crate::view::raw_mut(s).nlanes as usize,
+    );
     let words = miss_words(lanes);
     if !words.is_null() && flags & PK_COVERED == 0 {
         CENSUS[C_MISS].fetch_add(1, Ordering::Relaxed);
@@ -269,7 +288,11 @@ unsafe fn window<const MM: bool, const LM: bool>(
     // the selection is read as it is: a selective verdict's few entries, not the window's every row; with no condition
     // cache it can be the sparse stage's (code.sparse), which writes the codes of the rows it selects alone, so the other
     // rows hold a previous window's codes (D3179)
-    let (sel, from, to) = ((*s).sel.ptr(), cursor as usize, end as usize);
+    let (sel, from, to) = (
+        crate::view::raw_mut(s).sel.ptr(),
+        cursor as usize,
+        end as usize,
+    );
     let (n, sum, hi, mm, lm) = match flags & PK_CODES {
         0 if LM => {
             CENSUS[C_OTHER].fetch_add(1, Ordering::Relaxed);
@@ -295,16 +318,16 @@ unsafe fn window<const MM: bool, const LM: bool>(
             let (codes, idx) = (
                 c.ptr.ptr() as *const u32,
                 if flags & (PK_LEN | PK_SIGNED) != 0 {
-                    *tab as *const u8
+                    *crate::view::raw_ref(tab) as *const u8
                 } else {
                     core::ptr::null()
                 },
             );
             let form = match flags & (PK_LEN | PK_SIGNED) {
                 0 => u64::MAX,
-                PK_LEN => *tab.add(2),
+                PK_LEN => *crate::view::raw_ref(tab.wrapping_add(2)),
                 // the signed word form, its fault words and its datum width read as a shift
-                _ if *tab.add(2) == BIND_FORM_WORDS
+                _ if *tab.wrapping_add(2) == BIND_FORM_WORDS
                     && matches!(flags >> PK_SIGNED_SHIFT & 0xf, 2 | 4 | 8) =>
                 {
                     SIGNED_WORDS
@@ -313,7 +336,7 @@ unsafe fn window<const MM: bool, const LM: bool>(
             };
             let lf = (form == SIGNED_WORDS).then(|| {
                 (
-                    *tab.add(1) as *const u64,
+                    *crate::view::raw_ref(tab.wrapping_add(1)) as *const u64,
                     64 - 8 * (flags >> PK_SIGNED_SHIFT & 0xf) as u32,
                 )
             });
@@ -399,20 +422,20 @@ unsafe fn window<const MM: bool, const LM: bool>(
     };
     CENSUS[if words.is_null() { C_FOLDED } else { C_FILLED }].fetch_add(1, Ordering::Relaxed);
     let o = out as *mut u64;
-    o.add(answer::NONNULL / 8).write(n);
-    o.add(answer::SUM_LO / 8).write(sum);
-    o.add(answer::SUM_HI / 8).write(hi);
+    o.wrapping_add(answer::NONNULL / 8).write(n);
+    o.wrapping_add(answer::SUM_LO / 8).write(sum);
+    o.wrapping_add(answer::SUM_HI / 8).write(hi);
     if MM {
-        o.add(answer::MIN / 8).write(u64::from(mm.0));
-        o.add(answer::MAX / 8).write(u64::from(mm.1));
-        o.add(answer::FLAGS / 8)
+        o.wrapping_add(answer::MIN / 8).write(u64::from(mm.0));
+        o.wrapping_add(answer::MAX / 8).write(u64::from(mm.1));
+        o.wrapping_add(answer::FLAGS / 8)
             .write(gravity_abi::ctx::ANSWER_MINMAX);
     }
     if LM {
         // D3154: the kept values' extremes (the identities when no row is kept: `nonnull` 0 folds neither)
-        o.add(answer::MIN / 8).write(lm.0 as u64);
-        o.add(answer::MAX / 8).write(lm.1 as u64);
-        o.add(answer::FLAGS / 8).write(0);
+        o.wrapping_add(answer::MIN / 8).write(lm.0 as u64);
+        o.wrapping_add(answer::MAX / 8).write(lm.1 as u64);
+        o.wrapping_add(answer::FLAGS / 8).write(0);
     }
     0
 }
@@ -472,22 +495,29 @@ unsafe fn fold<
         };
         let mut m = 0u64;
         for j in at..stop {
-            let i = if PLAIN { j } else { *sel.add(j) as usize };
-            let c = *codes.add(i);
+            let i = if PLAIN {
+                j
+            } else {
+                *crate::view::raw_ref(sel.wrapping_add(j)) as usize
+            };
+            let c = *crate::view::raw_ref(codes.wrapping_add(i));
             if V == FAULT_V && v.faulted(c) {
                 return None;
             }
             let keep = (V == NO_V || v.keeps(c)) as u64;
             if F == SIGNED_WORDS
                 && keep != 0
-                && (*lfaults.add((c >> 6) as usize) >> (c & 63)) & 1 != 0
+                && (*crate::view::raw_ref(lfaults.wrapping_add((c >> 6) as usize)) >> (c & 63)) & 1
+                    != 0
             {
                 return None;
             }
             let len = match F {
-                BIND_FORM_WORDS => (idx.add(8 * c as usize) as *const u64).read_unaligned(),
+                BIND_FORM_WORDS => {
+                    (idx.wrapping_add(8 * c as usize) as *const u64).raw_read_unaligned()
+                }
                 SIGNED_WORDS => {
-                    let w = (idx.add(8 * c as usize) as *const u64).read_unaligned();
+                    let w = (idx.wrapping_add(8 * c as usize) as *const u64).raw_read_unaligned();
                     let x = ((w << shift) as i64) >> shift;
                     ssum += i128::from(x) & -i128::from(keep);
                     if LM && keep != 0 {
@@ -496,7 +526,7 @@ unsafe fn fold<
                     0
                 }
                 BIND_FORM_IDX_BYTES | BIND_FORM_IDX_DELTA | BIND_FORM_IDX_CHARS => {
-                    let v = (idx.add(12 * c as usize) as *const u64).read_unaligned();
+                    let v = (idx.wrapping_add(12 * c as usize) as *const u64).raw_read_unaligned();
                     let (lo, hi) = (v & 0xffff_ffff, v >> 32);
                     match F {
                         BIND_FORM_IDX_BYTES => lo,
@@ -520,11 +550,11 @@ unsafe fn fold<
             if FILL && PLAIN {
                 m |= keep << (i & 63);
             } else if FILL {
-                *words.add(i >> 6) |= keep << (i & 63);
+                *crate::view::raw_mut(words.wrapping_add(i >> 6)) |= keep << (i & 63);
             }
         }
         if FILL && PLAIN {
-            *words.add(at >> 6) |= m;
+            *crate::view::raw_mut(words.wrapping_add(at >> 6)) |= m;
         }
         at = stop;
     }

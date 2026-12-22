@@ -63,11 +63,14 @@ fn params_of(p: &[u64]) -> Params {
 /// # Safety
 /// `ctx` is laid out per `programs::par_sort`: `partial` at a share-armed region, `NPARAMS` words.
 pub unsafe extern "C-unwind" fn par_sort(ctx: *mut Ctx) -> i64 {
-    let p = params_of(core::slice::from_raw_parts((*ctx).params.ptr(), NPARAMS));
+    let p = params_of(crate::view::raw_slice(
+        crate::view::raw_mut(ctx).params.ptr(),
+        NPARAMS,
+    ));
     let rb = row_bytes(p.natts);
     // the run buffer as a raw pointer: the put host clears it mid-claim
     let run = SortRun::at_share(partial(ctx), rb as u32) as *mut SortRun;
-    if (*ctx).claim.is_section_end() {
+    if crate::view::raw_mut(ctx).claim.is_section_end() {
         return put_run(ctx, run);
     }
     if range_seek(ctx, 0) < 0 {
@@ -98,18 +101,23 @@ pub unsafe extern "C-unwind" fn par_sort(ctx: *mut Ctx) -> i64 {
             } else {
                 (if p.nulls_first { 0 } else { 2 }, 0)
             };
-            if (*run).len == (*run).cap && put_run(ctx, run) < 0 {
+            if crate::view::raw_mut(run).len == crate::view::raw_mut(run).cap
+                && put_run(ctx, run) < 0
+            {
                 code = ERROR;
                 return false;
             }
-            let row = (*run).push();
-            *(row as *mut u64) = flags;
-            *(row.add(8) as *mut u64) = k;
-            let (dv, dn) = (row.add(16) as *mut u64, row.add(16 + p.natts * 8));
+            let row = crate::view::raw_mut(run).push();
+            *crate::view::raw_mut(row as *mut u64) = flags;
+            *crate::view::raw_mut(row.wrapping_add(8) as *mut u64) = k;
+            let (dv, dn) = (
+                row.wrapping_add(16) as *mut u64,
+                row.wrapping_add(16 + p.natts * 8),
+            );
             for c in 0..p.natts {
                 let l = lane(s, c);
-                *dv.add(c) = l.datum(i);
-                *dn.add(c) = !l.is_valid(i) as u8;
+                *crate::view::raw_mut(dv.wrapping_add(c)) = l.datum(i);
+                *crate::view::raw_mut(dn.wrapping_add(c)) = !l.is_valid(i) as u8;
             }
             out += 1;
             true
@@ -125,11 +133,11 @@ pub unsafe extern "C-unwind" fn par_sort(ctx: *mut Ctx) -> i64 {
 /// The buffer sorted and put as the worker's next run (the host clears it); nothing for an empty one.
 #[allow(clippy::missing_safety_doc)]
 pub unsafe fn put_run(ctx: *mut Ctx, run: *mut SortRun) -> i64 {
-    if (*run).len == 0 {
+    if crate::view::raw_mut(run).len == 0 {
         return DONE;
     }
     sort_rows(run);
-    if crate::util::spill(ctx, SPILL_RUN_PUT, 0) < 0 {
+    if crate::view::spill(ctx, SPILL_RUN_PUT, 0) < 0 {
         return ERROR;
     }
     DONE
@@ -137,30 +145,44 @@ pub unsafe fn put_run(ctx: *mut Ctx, run: *mut SortRun) -> i64 {
 
 /// The rows ordered by their two key words: `sort_unstable` over `[u64; N]` views at the served
 /// widths (16 B to 96 B, 8-aligned), the abi's heap sort past them.
-unsafe fn sort_rows(run: *mut SortRun) {
-    let (n, rb) = ((*run).len as usize, (*run).row_bytes as usize);
-    let base = (*run).row(0) as *mut u64;
+fn sort_rows(run: *mut SortRun) {
+    let (n, rb) = (
+        crate::view::raw_mut(run).len as usize,
+        crate::view::raw_mut(run).row_bytes as usize,
+    );
+    let base = crate::view::raw_mut(run).row(0) as *mut u64;
     macro_rules! fixed {
         ($($w:literal),*) => {
             match rb / 8 {
-                $($w => core::slice::from_raw_parts_mut(base as *mut [u64; $w], n).sort_unstable_by_key(|r| (r[0], r[1])),)*
-                _ => (*run).sort(),
+                $($w => crate::view::raw_slice_mut(base as *mut [u64; $w], n).sort_unstable_by_key(|r| (r[0], r[1])),)*
+                _ => crate::view::raw_mut(run).sort(),
             }
         };
     }
     fixed!(2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12)
 }
 
-unsafe fn key_of(row: *const u8) -> (u64, u64) {
-    (*(row as *const u64), *(row.add(8) as *const u64))
+fn key_of(row: *const u8) -> (u64, u64) {
+    (
+        *crate::view::raw_ref(row as *const u64),
+        *crate::view::raw_ref(row.wrapping_add(8) as *const u64),
+    )
 }
 
 unsafe fn emit_row(ctx: *mut Ctx, row: *const u8) -> i64 {
-    let natts = params_of(core::slice::from_raw_parts((*ctx).params.ptr(), NPARAMS)).natts;
+    let natts = params_of(crate::view::raw_slice(
+        crate::view::raw_mut(ctx).params.ptr(),
+        NPARAMS,
+    ))
+    .natts;
     let f = emit(
         ctx,
         natts,
-        &[(row.add(16) as *const Datum, row.add(16 + natts * 8), natts)],
+        &[(
+            row.wrapping_add(16) as *const Datum,
+            row.wrapping_add(16 + natts * 8),
+            natts,
+        )],
     );
     if f < 0 {
         return ERROR;
@@ -172,14 +194,20 @@ unsafe fn emit_row(ctx: *mut Ctx, row: *const u8) -> i64 {
 /// `ctx` is laid out per `programs::par_sort` with `partial` at the sort slot's leader region.
 pub unsafe extern "C-unwind" fn par_sort_emit(ctx: *mut Ctx) -> i64 {
     let own = partial(ctx);
-    let word = (*ctx).resume;
+    let word = crate::view::raw_mut(ctx).resume;
     if word == RESUME_NONE {
-        let rb = row_bytes(params_of(core::slice::from_raw_parts((*ctx).params.ptr(), NPARAMS)).natts);
+        let rb = row_bytes(
+            params_of(crate::view::raw_slice(
+                crate::view::raw_mut(ctx).params.ptr(),
+                NPARAMS,
+            ))
+            .natts,
+        );
         let usable = SortRun::region_bytes(own, rb as u32);
         match runmerge::open(ctx, own, usable, rb, key_of) {
             Err(e) => return e,
             Ok(false) => {
-                (*ctx).resume = RESUME_NONE;
+                crate::view::raw_mut(ctx).resume = RESUME_NONE;
                 return if flush(ctx) < 0 { ERROR } else { DONE };
             }
             Ok(true) => {}

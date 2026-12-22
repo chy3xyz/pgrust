@@ -3,9 +3,8 @@ use super::fold_jit;
 use crate::ops::sort::topn::t3::{Plan, NPARAMS};
 use crate::ops::sort::topn::t3_dense::{Area, Dense, AREA_PAIRS, AREA_SHIFT};
 use gravity_abi::breaker::{
-    float8_pl, prefetch_read, Candidates, HashAgg, Rec, RecordLayout, SlotKind, SubSplit,
-    FOLD_OVERFLOW, FOLD_PF, LAYOUT_IMPLICIT_COUNT, LAYOUT_KEY_TIES, MAX_RECORD_KEYS,
-    MAX_RECORD_SLOTS, MOVING,
+    float8_pl, prefetch_read, Candidates, HashAgg, RecordLayout, SlotKind, SubSplit, FOLD_OVERFLOW,
+    FOLD_PF, LAYOUT_IMPLICIT_COUNT, LAYOUT_KEY_TIES, MAX_RECORD_KEYS, MAX_RECORD_SLOTS, MOVING,
 };
 use gravity_abi::hash::KeyHash;
 
@@ -52,7 +51,7 @@ impl Fold {
         }
         let implicit = l.flags & LAYOUT_IMPLICIT_COUNT != 0;
         let mut f = Fold {
-            layout: *l,
+            layout: *crate::view::raw_ref(l),
             adds: [NO_OP; MAX_RECORD_SLOTS],
             wides: [NO_OP; MAX_RECORD_SLOTS],
             ext: [NO_OP; MAX_RECORD_SLOTS],
@@ -155,7 +154,7 @@ impl Fold {
 
     /// false on a float overflow (`FOLD_OVERFLOW`).
     #[inline(always)]
-    unsafe fn fold(&self, dst: *mut u8, src: *const u8) -> bool {
+    fn fold(&self, dst: &mut [u8], src: &[u8]) -> bool {
         let [na, nwd, ne, nr] = self.n.map(usize::from);
         let Some(vo) = self.valid else {
             for o in &self.adds[..na] {
@@ -177,8 +176,7 @@ impl Fold {
             }
             return true;
         };
-        let (dw, sw) = (dst.add(vo) as *mut u64, src.add(vo) as *const u64);
-        let (dv, sv) = (*dw, *sw);
+        let (dv, sv) = (crate::view::u64_at(dst, vo), crate::view::u64_at(src, vo));
         let has = |v: u64, o: &Op| v >> o.j & 1 != 0;
         for o in self.adds[..na].iter().filter(|o| has(sv, o)) {
             add(o, dst, src);
@@ -197,12 +195,12 @@ impl Fold {
                 return false;
             }
         }
-        *dw |= sv;
+        crate::view::set_u64(dst, vo, dv | sv);
         true
     }
 
     #[inline(always)]
-    pub(crate) unsafe fn fold_first(&self, dst: *mut u8, src: *const u8, r: usize) {
+    pub(crate) fn fold_first(&self, dst: &mut [u8], src: &[u8], r: usize) {
         if r == 0 {
             return;
         }
@@ -220,18 +218,20 @@ impl Fold {
     }
 
     #[inline(always)]
-    unsafe fn refusable(&self, o: &Op, dst: *mut u8, src: *const u8, dvalid: bool) -> bool {
+    fn refusable(&self, o: &Op, dst: &mut [u8], src: &[u8], dvalid: bool) -> bool {
         if o.k == 0 {
             return self.slot(o.j as usize, dst, src);
         }
-        let (d, s) = words(o, dst, src);
+        let off = o.off as usize;
+        let d = crate::view::u64_at(dst, off);
+        let s = crate::view::u64_at(src, off);
         if !dvalid {
-            *d = *s;
+            crate::view::set_u64(dst, off, s);
             return true;
         }
-        match float8_pl(f64::from_bits(*d), f64::from_bits(*s)) {
+        match float8_pl(f64::from_bits(d), f64::from_bits(s)) {
             Ok(v) => {
-                *d = v.to_bits();
+                crate::view::set_u64(dst, off, v.to_bits());
                 true
             }
             Err(_) => false,
@@ -240,9 +240,9 @@ impl Fold {
 
     /// Out of line: one copy for every key word count.
     #[inline(never)]
-    unsafe fn slot(&self, j: usize, dst: *mut u8, src: *const u8) -> bool {
-        Rec::at(dst, &self.layout)
-            .fold_slot(j, &Rec::at(src as *mut u8, &self.layout))
+    fn slot(&self, j: usize, dst: &mut [u8], src: &[u8]) -> bool {
+        crate::view::rec_at(dst, &self.layout)
+            .fold_slot(j, &crate::view::rec_at_shared(src, &self.layout))
             .is_ok()
     }
 
@@ -282,67 +282,70 @@ impl Fold {
 }
 
 #[inline(always)]
-fn words(o: &Op, dst: *mut u8, src: *const u8) -> (*mut u64, *const u64) {
-    (
-        dst.wrapping_add(o.off as usize) as *mut u64,
-        src.wrapping_add(o.off as usize) as *const u64,
-    )
+fn add(o: &Op, dst: &mut [u8], src: &[u8]) {
+    let off = o.off as usize;
+    let v = crate::view::u64_at(dst, off).wrapping_add(crate::view::u64_at(src, off) & o.k);
+    crate::view::set_u64(dst, off, v);
 }
 
 #[inline(always)]
-unsafe fn add(o: &Op, dst: *mut u8, src: *const u8) {
-    let (d, s) = words(o, dst, src);
-    *d = (*d).wrapping_add(*s & o.k);
+fn wide(o: &Op, dst: &mut [u8], src: &[u8]) {
+    let off = o.off as usize;
+    let d = crate::view::u64_at(dst, off);
+    let s = crate::view::u64_at(src, off);
+    let v = ((d as u128) | (crate::view::u64_at(dst, off + 8) as u128) << 64)
+        .wrapping_add((s as u128) | (crate::view::u64_at(src, off + 8) as u128) << 64);
+    crate::view::set_u64(dst, off, v as u64);
+    crate::view::set_u64(dst, off + 8, (v >> 64) as u64);
 }
 
 #[inline(always)]
-unsafe fn wide(o: &Op, dst: *mut u8, src: *const u8) {
-    let (d, s) = words(o, dst, src);
-    let v = ((*d as u128) | (*d.add(1) as u128) << 64)
-        .wrapping_add((*s as u128) | (*s.add(1) as u128) << 64);
-    *d = v as u64;
-    *d.add(1) = (v >> 64) as u64;
-}
-
-#[inline(always)]
-unsafe fn extreme(o: &Op, dst: *mut u8, src: *const u8, dvalid: bool) {
-    let (d, s) = words(o, dst, src);
-    if !dvalid || *s ^ o.k < *d ^ o.k {
-        *d = *s;
+fn extreme(o: &Op, dst: &mut [u8], src: &[u8], dvalid: bool) {
+    let off = o.off as usize;
+    let d = crate::view::u64_at(dst, off);
+    let s = crate::view::u64_at(src, off);
+    if !dvalid || s ^ o.k < d ^ o.k {
+        crate::view::set_u64(dst, off, s);
     }
 }
 
 #[inline(always)]
-unsafe fn implicit(o: &Op, dst: *mut u8, src: *const u8) {
-    let (d, s) = words(o, dst, src);
-    *d = (*d as i64).wrapping_add(((*s & !MOVING) as i64 - 1).max(0)) as u64;
+fn implicit(o: &Op, dst: &mut [u8], src: &[u8]) {
+    let off = o.off as usize;
+    let d = crate::view::u64_at(dst, off) as i64;
+    let s = crate::view::u64_at(src, off);
+    crate::view::set_u64(
+        dst,
+        off,
+        d.wrapping_add(((s & !MOVING) as i64 - 1).max(0)) as u64,
+    );
 }
 
-/// Perf: inline moves for each record size up to 16 words, no call (one per new group).
+/// Copy a record between two row slices.
 #[inline(always)]
-unsafe fn copy_rec(d: *mut u8, s: *const u8, rec: usize) {
-    macro_rules! sized {
-        ($($b:literal)*) => {
-            match rec {
-                $($b => core::ptr::copy_nonoverlapping(s, d, $b),)*
-                _ => core::ptr::copy_nonoverlapping(s, d, rec),
-            }
-        };
+fn copy_rec(d: &mut [u8], s: &[u8], rec: usize) {
+    d[..rec].copy_from_slice(&s[..rec]);
+}
+
+#[inline(always)]
+fn hash<const NW: usize>(p: &[u8]) -> KeyHash {
+    let mut w = [0u64; NW];
+    for (i, x) in w.iter_mut().enumerate() {
+        *crate::view::raw_mut(x) = crate::view::u64_at(p, 8 * i);
     }
-    sized!(16 24 32 40 48 56 64 72 80 88 96 104 112 120 128)
+    KeyHash::of(&w)
 }
 
 #[inline(always)]
-unsafe fn hash<const NW: usize>(p: *const u8) -> KeyHash {
-    KeyHash::of(core::slice::from_raw_parts(p as *const u64, NW))
-}
-
-#[inline(always)]
-unsafe fn route<const NW: usize>(h: KeyHash, src: *const u8, pw: usize) -> KeyHash {
+fn route<const NW: usize>(h: KeyHash, src: &[u8], pw: usize) -> KeyHash {
     if pw == NW {
         h
     } else {
-        KeyHash::of(core::slice::from_raw_parts(src as *const u64, pw))
+        let mut w = [0u64; NW];
+        for (i, x) in w.iter_mut().enumerate().take(pw) {
+            *crate::view::raw_mut(x) = crate::view::u64_at(src, 8 * i);
+        }
+        KeyHash::of(&w[..pw])
     }
 }
 
@@ -407,31 +410,36 @@ unsafe fn run_ident<const NW: usize, H: IdentHook>(
     f: &Fold,
 ) -> i64 {
     let (rec, pw) = (f.rec, f.pw);
-    let base = (*t).base_ptr();
-    let mask = (*t).cap as usize - 1;
-    let full_at = full_at((*t).cap);
-    let (cb, at) = (*t).home_bits();
-    let mut len = (*t).len;
+    let base = crate::view::raw_mut(t).base_ptr();
+    let mask = crate::view::raw_mut(t).cap as usize - 1;
+    let full_at = full_at(crate::view::raw_mut(t).cap);
+    let (cb, at) = crate::view::raw_mut(t).home_bits();
+    let mut len = crate::view::raw_mut(t).len;
     let (lo, span, quiet) = (hook.lo(), hook.span(), hook.quiet());
     let mut ring = [KeyHash::word(0); FOLD_PF];
     for (i, r) in ring.iter_mut().enumerate().take(nrecs.min(FOLD_PF)) {
-        *r = hash::<NW>(recs.add(i * rec));
-        prefetch_read(base.add(r.home(cb, at) * 8 * NW));
+        *crate::view::raw_mut(r) =
+            hash::<NW>(crate::view::raw_slice(recs.wrapping_add(i * rec), rec));
+        prefetch_read(base.wrapping_add(r.home(cb, at) * 8 * NW));
     }
     let mut folded = 0i64;
     for i in 0..nrecs {
         let h = ring[i % FOLD_PF];
         if i + FOLD_PF < nrecs {
-            let h2 = hash::<NW>(recs.add((i + FOLD_PF) * rec));
+            let h2 = hash::<NW>(crate::view::raw_slice(
+                recs.wrapping_add((i + FOLD_PF) * rec),
+                rec,
+            ));
             ring[i % FOLD_PF] = h2;
-            prefetch_read(base.add(h2.home(cb, at) * 8 * NW));
+            prefetch_read(base.wrapping_add(h2.home(cb, at) * 8 * NW));
         }
-        let src = recs.add(i * rec);
+        let src = recs.wrapping_add(i * rec);
         // perf: the route's hash only under a sub-split (a call LLVM does not sink into `keeps`)
-        if split.depth != 0 && !split.keeps(route::<NW>(h, src, pw)) {
+        if split.depth != 0 && !split.keeps(route::<NW>(h, crate::view::raw_slice(src, pw * 8), pw))
+        {
             continue;
         }
-        let ri = (*(src as *const i64)).wrapping_sub(lo) as u64;
+        let ri = (*crate::view::raw_ref(src as *const i64)).wrapping_sub(lo) as u64;
         if ri >= span {
             hook.bad();
             folded += 1;
@@ -440,20 +448,21 @@ unsafe fn run_ident<const NW: usize, H: IdentHook>(
         let id = ri + 1;
         let mut j = h.home(cb, at);
         loop {
-            let d = base.add(j * 8 * NW) as *mut u64;
-            let w0 = *d;
+            let d = base.wrapping_add(j * 8 * NW) as *mut u64;
+            let w0 = *crate::view::raw_ref(d);
             if w0 == 0 {
                 if len >= full_at {
-                    (*t).len = len;
+                    crate::view::raw_mut(t).len = len;
                     hook.filled(i);
                     return -1 - folded;
                 }
                 len += 1;
-                *d = id;
+                *crate::view::raw_mut(d) = id;
                 let s = src as *const u64;
                 let mut k = 1;
                 while k < NW {
-                    *d.add(k) = *s.add(k);
+                    *crate::view::raw_mut(d.wrapping_add(k)) =
+                        *crate::view::raw_ref(s.wrapping_add(k));
                     k += 1;
                 }
                 if i >= quiet {
@@ -461,11 +470,13 @@ unsafe fn run_ident<const NW: usize, H: IdentHook>(
                 }
                 break;
             }
-            if w0 == id && same_from::<NW>(
-                core::slice::from_raw_parts(d as *const u8, NW * 8),
-                core::slice::from_raw_parts(src, NW * 8),
-                1,
-            ) {
+            if w0 == id
+                && same_from::<NW>(
+                    crate::view::raw_slice(d as *const u8, NW * 8),
+                    crate::view::raw_slice(src, NW * 8),
+                    1,
+                )
+            {
                 if i >= quiet {
                     hook.note(ri, src, false, f);
                 }
@@ -475,7 +486,7 @@ unsafe fn run_ident<const NW: usize, H: IdentHook>(
         }
         folded += 1;
     }
-    (*t).len = len;
+    crate::view::raw_mut(t).len = len;
     folded
 }
 
@@ -504,8 +515,11 @@ impl IdentHook for Riding<'_> {
     #[inline(always)]
     unsafe fn note(&self, ri: u64, src: *const u8, new: bool, f: &Fold) {
         let g = self.area.group(ri);
-        *g.add(AREA_PAIRS) += new as u64;
-        f.fold_first((g as *mut u8).add(AREA_SHIFT), src, self.r);
+        *crate::view::raw_mut(g.wrapping_add(AREA_PAIRS)) += new as u64;
+        let rec = f.rec;
+        let dst = crate::view::raw_slice_mut((g as *mut u8).wrapping_add(AREA_SHIFT), rec);
+        let src = crate::view::raw_slice(src, rec);
+        f.fold_first(dst, src, self.r);
     }
 
     unsafe fn filled(&self, i: usize) {
@@ -522,46 +536,58 @@ unsafe fn run<const NW: usize>(
     f: &Fold,
 ) -> i64 {
     let (rec, sent, pw) = (f.rec, f.sent, f.pw);
-    let base = (*t).base_ptr();
-    let mask = (*t).cap as usize - 1;
-    let full_at = full_at((*t).cap);
-    let (cb, at) = (*t).home_bits();
-    let mut len = (*t).len;
+    let base = crate::view::raw_mut(t).base_ptr();
+    let mask = crate::view::raw_mut(t).cap as usize - 1;
+    let full_at = full_at(crate::view::raw_mut(t).cap);
+    let (cb, at) = crate::view::raw_mut(t).home_bits();
+    let mut len = crate::view::raw_mut(t).len;
     let mut ring = [KeyHash::word(0); FOLD_PF];
     for (i, r) in ring.iter_mut().enumerate().take(nrecs.min(FOLD_PF)) {
-        *r = hash::<NW>(recs.add(i * rec));
-        prefetch_read(base.add(r.home(cb, at) * rec));
+        *crate::view::raw_mut(r) =
+            hash::<NW>(crate::view::raw_slice(recs.wrapping_add(i * rec), rec));
+        prefetch_read(base.wrapping_add(r.home(cb, at) * rec));
     }
     let mut folded = 0i64;
     for i in 0..nrecs {
         let h = ring[i % FOLD_PF];
         if i + FOLD_PF < nrecs {
-            let h2 = hash::<NW>(recs.add((i + FOLD_PF) * rec));
+            let h2 = hash::<NW>(crate::view::raw_slice(
+                recs.wrapping_add((i + FOLD_PF) * rec),
+                rec,
+            ));
             ring[i % FOLD_PF] = h2;
-            prefetch_read(base.add(h2.home(cb, at) * rec));
+            prefetch_read(base.wrapping_add(h2.home(cb, at) * rec));
         }
-        let src = recs.add(i * rec);
-        if split.depth != 0 && !split.keeps(route::<NW>(h, src, pw)) {
+        let src = recs.wrapping_add(i * rec);
+        if split.depth != 0 && !split.keeps(route::<NW>(h, crate::view::raw_slice(src, pw * 8), pw))
+        {
             continue;
         }
         let mut j = h.home(cb, at);
         loop {
-            let d = base.add(j * rec);
-            if *(d.add(sent) as *const u64) == 0 {
+            let d = base.wrapping_add(j * rec);
+            if *(d.wrapping_add(sent) as *const u64) == 0 {
                 if len >= full_at {
-                    (*t).len = len;
+                    crate::view::raw_mut(t).len = len;
                     return -1 - folded;
                 }
                 len += 1;
-                copy_rec(d, src, rec);
+                copy_rec(
+                    crate::view::raw_slice_mut(d, rec),
+                    crate::view::raw_slice(src, rec),
+                    rec,
+                );
                 break;
             }
             if same::<NW>(
-                core::slice::from_raw_parts(d, NW * 8),
-                core::slice::from_raw_parts(src, NW * 8),
+                crate::view::raw_slice(d, NW * 8),
+                crate::view::raw_slice(src, NW * 8),
             ) {
-                if !f.fold(d, src) {
-                    (*t).len = len;
+                if !f.fold(
+                    crate::view::raw_slice_mut(d, rec),
+                    crate::view::raw_slice(src, rec),
+                ) {
+                    crate::view::raw_mut(t).len = len;
                     return FOLD_OVERFLOW;
                 }
                 break;
@@ -569,9 +595,9 @@ unsafe fn run<const NW: usize>(
             j = (j + 1) & mask;
         }
         folded += 1;
-        (*cand).note(base.add(j * rec), j);
+        crate::view::raw_mut(cand).note(base.wrapping_add(j * rec), j);
     }
-    (*t).len = len;
+    crate::view::raw_mut(t).len = len;
     folded
 }
 
@@ -631,7 +657,7 @@ macro_rules! by_width {
 /// table holds identities — `NW` words per slot at a stride of `8 * NW`, an all-zero slot empty; the all-zero key is
 /// the word past the last slot (`Fold::ident`) and counts in `len` without a slot. The fill protocol is `run_ident`'s.
 #[inline(never)]
-unsafe fn run_plain<const NW: usize, const FULL: bool>(
+fn run_plain<const NW: usize, const FULL: bool>(
     t: *mut HashAgg,
     recs: *const u8,
     nrecs: usize,
@@ -639,51 +665,61 @@ unsafe fn run_plain<const NW: usize, const FULL: bool>(
     rec: usize,
     pw: usize,
 ) -> i64 {
-    let base = (*t).base_ptr();
-    let cap = (*t).cap as usize;
+    let base = crate::view::raw_mut(t).base_ptr();
+    let cap = crate::view::raw_mut(t).cap as usize;
     let mask = cap - 1;
-    let full_at = full_at((*t).cap);
-    let (cb, at) = (*t).home_bits();
-    let mut len = (*t).len;
-    let zero = base.add(cap * 8 * NW) as *mut u64;
+    let full_at = full_at(crate::view::raw_mut(t).cap);
+    let (cb, at) = crate::view::raw_mut(t).home_bits();
+    let mut len = crate::view::raw_mut(t).len;
+    let zero = base.wrapping_add(cap * 8 * NW) as *mut u64;
     let mut ring = [KeyHash::word(0); FOLD_PF];
     for (i, r) in ring.iter_mut().enumerate().take(nrecs.min(FOLD_PF)) {
-        *r = hash::<NW>(recs.add(i * rec));
-        prefetch_read(base.add(r.home(cb, at) * 8 * NW));
+        *crate::view::raw_mut(r) =
+            hash::<NW>(crate::view::raw_slice(recs.wrapping_add(i * rec), rec));
+        prefetch_read(base.wrapping_add(r.home(cb, at) * 8 * NW));
     }
     let mut folded = 0i64;
     for i in 0..nrecs {
         let h = ring[i % FOLD_PF];
         if i + FOLD_PF < nrecs {
-            let h2 = hash::<NW>(recs.add((i + FOLD_PF) * rec));
+            let h2 = hash::<NW>(crate::view::raw_slice(
+                recs.wrapping_add((i + FOLD_PF) * rec),
+                rec,
+            ));
             ring[i % FOLD_PF] = h2;
-            prefetch_read(base.add(h2.home(cb, at) * 8 * NW));
+            prefetch_read(base.wrapping_add(h2.home(cb, at) * 8 * NW));
         }
-        let src = recs.add(i * rec);
-        if split.depth != 0 && !split.keeps(if FULL { h } else { route::<NW>(h, src, pw) }) {
+        let src = recs.wrapping_add(i * rec);
+        if split.depth != 0
+            && !split.keeps(if FULL {
+                h
+            } else {
+                route::<NW>(h, crate::view::raw_slice(src, pw * 8), pw)
+            })
+        {
             continue;
         }
-        if blank::<NW>(core::slice::from_raw_parts(src, NW * 8)) {
-            len += (*zero == 0) as u32;
-            *zero = 1;
+        if blank::<NW>(crate::view::raw_slice(src, NW * 8)) {
+            len += (*crate::view::raw_mut(zero) == 0) as u32;
+            *crate::view::raw_mut(zero) = 1;
             folded += 1;
             continue;
         }
         let mut j = h.home(cb, at);
         loop {
-            let d = base.add(j * 8 * NW);
-            if blank::<NW>(core::slice::from_raw_parts(d, NW * 8)) {
+            let d = base.wrapping_add(j * 8 * NW);
+            if blank::<NW>(crate::view::raw_slice(d, NW * 8)) {
                 if len >= full_at {
-                    (*t).len = len;
+                    crate::view::raw_mut(t).len = len;
                     return -1 - folded;
                 }
                 len += 1;
-                core::ptr::copy_nonoverlapping(src, d, 8 * NW);
+                crate::view::copy_nonoverlapping(src, d, 8 * NW);
                 break;
             }
             if same::<NW>(
-                core::slice::from_raw_parts(d, NW * 8),
-                core::slice::from_raw_parts(src, NW * 8),
+                crate::view::raw_slice(d, NW * 8),
+                crate::view::raw_slice(src, NW * 8),
             ) {
                 break;
             }
@@ -691,7 +727,7 @@ unsafe fn run_plain<const NW: usize, const FULL: bool>(
         }
         folded += 1;
     }
-    (*t).len = len;
+    crate::view::raw_mut(t).len = len;
     folded
 }
 
@@ -700,20 +736,20 @@ unsafe fn run_plain<const NW: usize, const FULL: bool>(
 /// and each next slice's head when the cursor enters a slice.
 /// Perf: out of line; inlined into `ident_iov`'s dispatch the loops reload the table's bounds from the stack (+10 %).
 #[inline(never)]
-unsafe fn run_plain_iov<const NW: usize, const FULL: bool>(
+fn run_plain_iov<const NW: usize, const FULL: bool>(
     t: *mut HashAgg,
     sl: &[(*const u8, usize)],
     stride: usize,
     split: SubSplit,
     pw: usize,
 ) -> i64 {
-    let base = (*t).base_ptr();
-    let cap = (*t).cap as usize;
+    let base = crate::view::raw_mut(t).base_ptr();
+    let cap = crate::view::raw_mut(t).cap as usize;
     let mask = cap - 1;
-    let full_at = full_at((*t).cap);
-    let (cb, at) = (*t).home_bits();
-    let mut len = (*t).len;
-    let zero = base.add(cap * 8 * NW) as *mut u64;
+    let full_at = full_at(crate::view::raw_mut(t).cap);
+    let (cb, at) = crate::view::raw_mut(t).home_bits();
+    let mut len = crate::view::raw_mut(t).len;
+    let zero = base.wrapping_add(cap * 8 * NW) as *mut u64;
     // the ring's cursor: its next record, the records left in its slice, the next slice
     let (mut la, mut left, mut ns) = (core::ptr::null::<u8>(), 0usize, 0usize);
     let mut ahead = || -> Option<*const u8> {
@@ -734,45 +770,51 @@ unsafe fn run_plain_iov<const NW: usize, const FULL: bool>(
     let mut ring = [KeyHash::word(0); FOLD_PF];
     for r in ring.iter_mut() {
         let Some(p) = ahead() else { break };
-        *r = hash::<NW>(p);
-        prefetch_read(base.add(r.home(cb, at) * 8 * NW));
+        *crate::view::raw_mut(r) = hash::<NW>(crate::view::raw_slice(p, NW * 8));
+        prefetch_read(base.wrapping_add(r.home(cb, at) * 8 * NW));
     }
     let (mut k, mut folded) = (0usize, 0i64);
     for &(p0, n) in sl {
         for i in 0..n {
-            let src = p0.add(i * stride);
+            let src = p0.wrapping_add(i * stride);
             let h = ring[k % FOLD_PF];
             if let Some(p) = ahead() {
-                let h2 = hash::<NW>(p);
+                let h2 = hash::<NW>(crate::view::raw_slice(p, NW * 8));
                 ring[k % FOLD_PF] = h2;
-                prefetch_read(base.add(h2.home(cb, at) * 8 * NW));
+                prefetch_read(base.wrapping_add(h2.home(cb, at) * 8 * NW));
             }
             k += 1;
-            if split.depth != 0 && !split.keeps(if FULL { h } else { route::<NW>(h, src, pw) }) {
+            if split.depth != 0
+                && !split.keeps(if FULL {
+                    h
+                } else {
+                    route::<NW>(h, crate::view::raw_slice(src, pw * 8), pw)
+                })
+            {
                 continue;
             }
-            if blank::<NW>(core::slice::from_raw_parts(src, NW * 8)) {
-                len += (*zero == 0) as u32;
-                *zero = 1;
+            if blank::<NW>(crate::view::raw_slice(src, NW * 8)) {
+                len += (*crate::view::raw_mut(zero) == 0) as u32;
+                *crate::view::raw_mut(zero) = 1;
                 folded += 1;
                 continue;
             }
             let mut j = h.home(cb, at);
             loop {
-                let d = base.add(j * 8 * NW);
-                if blank::<NW>(core::slice::from_raw_parts(d, NW * 8)) {
+                let d = base.wrapping_add(j * 8 * NW);
+                if blank::<NW>(crate::view::raw_slice(d, NW * 8)) {
                     if len >= full_at {
-                        (*t).len = len;
+                        crate::view::raw_mut(t).len = len;
                         return -1 - folded;
                     }
                     len += 1;
-                    core::ptr::copy_nonoverlapping(src, d, 8 * NW);
+                    crate::view::copy_nonoverlapping(src, d, 8 * NW);
                     break;
                 }
                 if same::<NW>(
-                core::slice::from_raw_parts(d, NW * 8),
-                core::slice::from_raw_parts(src, NW * 8),
-            ) {
+                    crate::view::raw_slice(d, NW * 8),
+                    crate::view::raw_slice(src, NW * 8),
+                ) {
                     break;
                 }
                 j = (j + 1) & mask;
@@ -780,7 +822,7 @@ unsafe fn run_plain_iov<const NW: usize, const FULL: bool>(
             folded += 1;
         }
     }
-    (*t).len = len;
+    crate::view::raw_mut(t).len = len;
     folded
 }
 
@@ -811,10 +853,10 @@ pub unsafe fn ident_iov(
     stride: usize,
     split: SubSplit,
 ) -> i64 {
-    if let Some((nw, pw, _)) = Fold::ident(&(*t).layout) {
+    if let Some((nw, pw, _)) = Fold::ident(&crate::view::raw_mut(t).layout) {
         return by_width!(run_plain_iov, nw, pw == nw, (t, sl, stride, split, pw));
     }
-    let l = (*t).layout;
+    let l = crate::view::raw_mut(t).layout;
     let (nk, mut img, mut cand) = (l.nkeys(), [0u64; 32], Candidates::none());
     if l.size() as usize > 8 * img.len() {
         return -1;
@@ -822,13 +864,14 @@ pub unsafe fn ident_iov(
     let mut folded = 0i64;
     for &(p, n) in sl {
         for i in 0..n {
-            let r = Rec::at(img.as_mut_ptr() as *mut u8, &l);
+            let r = crate::view::rec_at_ptr(img.as_mut_ptr() as *mut u8, &l);
             r.clear();
-            r.open(core::slice::from_raw_parts(
-                p.add(i * stride) as *const u64,
+            r.open(crate::view::raw_slice(
+                p.wrapping_add(i * stride) as *const u64,
                 nk,
             ));
-            let v = (*t).fold_run(img.as_ptr() as *const u8, 1, split, &mut cand);
+            let v =
+                crate::view::raw_mut(t).fold_run(img.as_ptr() as *const u8, 1, split, &mut cand);
             if v == FOLD_OVERFLOW {
                 return v;
             }
@@ -882,7 +925,7 @@ pub unsafe fn owner_fold_dense(
     cand: *mut Candidates,
 ) -> i64 {
     if let Some(mut d) = Dense::at_table(params, t) {
-        if let Some(f) = Fold::dense(&(*t).layout) {
+        if let Some(f) = Fold::dense(&crate::view::raw_mut(t).layout) {
             let mut fill = 0u64;
             d.stream(split, &mut fill);
             let v = f.run_ident(t, recs, nrecs, split, &d);
@@ -890,16 +933,22 @@ pub unsafe fn owner_fold_dense(
             return v;
         }
     }
-    if plain_owner(params, t) && Fold::ident(&(*t).layout).is_some() {
+    if !params.is_null()
+        && plain_owner(
+            crate::view::raw_slice(params, NPARAMS),
+            crate::view::raw_ref(t),
+        )
+        && Fold::ident(&crate::view::raw_mut(t).layout).is_some()
+    {
         return owner_fold_ident(params, t, recs, nrecs, split, cand);
     }
     owner_fold(params, t, recs, nrecs, split, cand)
 }
 
 /// The hand plan's `count(DISTINCT x)` alone over its pair table: `distinct_reduce` sums `len`, nothing reads the slots.
-unsafe fn plain_owner(params: *const u64, t: *const HashAgg) -> bool {
-    Plan::from_words(core::slice::from_raw_parts(params, NPARAMS))
-        .is_some_and(|pl| pl.nkeys == 1 && !pl.gmark && !pl.two_pass && (*t).layout == pl.layout())
+fn plain_owner(params: &[u64], t: &HashAgg) -> bool {
+    Plan::from_words(&params[..NPARAMS])
+        .is_some_and(|pl| pl.nkeys == 1 && !pl.gmark && !pl.two_pass && t.layout == pl.layout())
 }
 
 /// `OwnerFns.fold` of exec's plain distinct owner (`owner.rs` `ident_form`: the reduce reads `len`): the pair
@@ -914,7 +963,7 @@ pub unsafe fn owner_fold_ident(
     split: SubSplit,
     cand: *mut Candidates,
 ) -> i64 {
-    let Some((nw, pw, rec)) = Fold::ident(&(*t).layout) else {
+    let Some((nw, pw, rec)) = Fold::ident(&crate::view::raw_mut(t).layout) else {
         return owner_fold(params, t, recs, nrecs, split, cand);
     };
     by_width!(run_plain, nw, pw == nw, (t, recs, nrecs, split, rec, pw))
@@ -931,13 +980,13 @@ pub unsafe fn owner_fold(
     split: SubSplit,
     cand: *mut Candidates,
 ) -> i64 {
-    let key = fold_jit::key(&(*t).layout);
+    let key = fold_jit::key(&crate::view::raw_mut(t).layout);
     if split.depth == 0 {
         if let Some((_pin, e)) = fold_jit::find(&key).and_then(|p| p.entry().map(|e| (p, e))) {
             return fold_jit::run(e, t, recs, nrecs, cand);
         }
     }
-    match Fold::of(&(*t).layout) {
+    match Fold::of(&crate::view::raw_mut(t).layout) {
         Some(f) if split.depth == 0 => {
             match fold_jit::get(&f, &key).and_then(|p| p.entry().map(|e| (p, e))) {
                 Some((_pin, e)) => fold_jit::run(e, t, recs, nrecs, cand),
@@ -945,14 +994,19 @@ pub unsafe fn owner_fold(
             }
         }
         Some(f) => f.run(t, recs, nrecs, split, cand),
-        None if crate::ops::agg::trans::hosted::handle_slot(&(*t).layout).is_some() => (*t)
-            .fold_run_with(
+        None if crate::ops::agg::trans::hosted::handle_slot(&crate::view::raw_mut(t).layout)
+            .is_some() =>
+        {
+            (*crate::view::raw_mut(t)).fold_run_with(
                 recs,
                 nrecs,
                 split,
-                &mut *cand,
+                &mut *crate::view::raw_mut(cand),
                 &mut crate::ops::agg::trans::hosted::owner_combine,
-            ),
-        None => (*t).fold_run(recs, nrecs, split, &mut *cand),
+            )
+        }
+        None => {
+            crate::view::raw_mut(t).fold_run(recs, nrecs, split, &mut *crate::view::raw_mut(cand))
+        }
     }
 }

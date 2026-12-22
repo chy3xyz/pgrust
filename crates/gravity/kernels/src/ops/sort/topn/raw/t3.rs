@@ -3,7 +3,7 @@
 //! pass 1, the export and distinct owner phases with their pair folds, and the round-2 top. Moved unchanged from t3.rs
 //! (rule R6: the family's unsafe code lives in raw); t3.rs re-exports the public functions under their old paths.
 use gravity_abi::breaker::{
-    HashAgg, Owned, OwnerTop, Rec, RecordLayout, SubSplit, HASHAGG_HDR, MOVING, OWNERTOP_HDR,
+    HashAgg, OwnerTop, Rec, RecordLayout, SubSplit, HASHAGG_HDR, MOVING, OWNERTOP_HDR,
     REDUCE_FLUSH, T1,
 };
 use gravity_abi::hash::KeyHash;
@@ -30,14 +30,14 @@ impl Plan {
     /// # Safety — `ctx` carries `NPARAMS` parameter words.
     #[allow(clippy::missing_safety_doc)]
     pub unsafe fn read(ctx: *mut Ctx) -> Option<Plan> {
-        let p = core::slice::from_raw_parts((*ctx).params.ptr(), NPARAMS);
+        let p = crate::view::raw_slice(crate::view::raw_mut(ctx).params.ptr(), NPARAMS);
         if p[P_SHAPE] >> 24 & MODE_TWO_PASS as u64 == 0 {
             return Plan::from_words(p);
         }
         // the two-pass form: pass 1 (no consumed slot) reads its own block; pass 2 and the emit this one
         if consumed(ctx, 0).is_null() {
-            return Plan::from_words(core::slice::from_raw_parts(
-                (*ctx).params.ptr().add(P1_BASE),
+            return Plan::from_words(crate::view::raw_slice(
+                crate::view::raw_mut(ctx).params.ptr().wrapping_add(P1_BASE),
                 NPARAMS,
             ))
             .map(|mut pl| {
@@ -67,19 +67,19 @@ impl Plan {
 }
 
 /// The bare owner table's dup area behind its slots: `(zeros, ndups, dups, dup capacity)` — initialised once per table.
-unsafe fn bare_area(t: &mut HashAgg) -> (*mut u64, *mut u64, *mut u64, usize) {
+fn bare_area(t: &mut HashAgg) -> (*mut u64, *mut u64, *mut u64, usize) {
     let words = (t.limit as usize).saturating_sub(HASHAGG_HDR) / 8;
     let base = t.base_ptr() as *mut u64;
-    let area = base.add(t.cap as usize);
+    let area = base.wrapping_add(t.cap as usize);
     if t.flags & BARE_INIT == 0 {
-        *area = 0;
-        *area.add(1) = 0;
+        *crate::view::raw_mut(area) = 0;
+        *crate::view::raw_mut(area.wrapping_add(1)) = 0;
         t.flags |= BARE_INIT;
     }
     (
         area,
-        area.add(1),
-        area.add(2),
+        area.wrapping_add(1),
+        area.wrapping_add(2),
         words.saturating_sub(t.cap as usize + 2),
     )
 }
@@ -93,7 +93,7 @@ pub(in crate::ops::sort::topn) unsafe fn bare_fold(
     split: SubSplit,
     _cand: *mut gravity_abi::breaker::Candidates,
 ) -> i64 {
-    let t = &mut *t;
+    let t = &mut *crate::view::raw_mut(t);
     let m = if t.cap.is_power_of_two() {
         t.cap as usize
     } else {
@@ -108,22 +108,22 @@ pub(in crate::ops::sort::topn) unsafe fn bare_fold(
     let (zeros, ndups, dups, dcap) = bare_area(t);
     let words = recs as *const u64;
     for r in 0..nrecs {
-        let k = *words.add(r);
+        let k = *crate::view::raw_ref(words.wrapping_add(r));
         if split.depth != 0 && !split.keeps(KeyHash::of(&[k])) {
             continue;
         }
         let again = if k == 0 {
-            *zeros += 1;
-            *zeros == 2
+            *crate::view::raw_mut(zeros) += 1;
+            *crate::view::raw_mut(zeros) == 2
         } else {
             if t.len as usize >= m - m / 8 {
                 return -1 - r as i64;
             }
             let mut pos = KeyHash::word(k).home(cap_bits, at);
             loop {
-                let v = *slots.add(pos);
+                let v = *crate::view::raw_ref(slots.wrapping_add(pos));
                 if v == 0 {
-                    *slots.add(pos) = k;
+                    *crate::view::raw_mut(slots.wrapping_add(pos)) = k;
                     t.len += 1;
                     break false;
                 }
@@ -137,8 +137,8 @@ pub(in crate::ops::sort::topn) unsafe fn bare_fold(
             if *ndups as usize >= dcap {
                 return -1 - r as i64;
             }
-            *dups.add(*ndups as usize) = k;
-            *ndups += 1;
+            *crate::view::raw_mut(dups.wrapping_add(*crate::view::raw_ref(ndups) as usize)) = k;
+            *crate::view::raw_mut(ndups) += 1;
         }
     }
     nrecs as i64
@@ -153,8 +153,8 @@ pub(in crate::ops::sort::topn) unsafe fn bare_reduce(
     _cand: *const u32,
     _ncand: i64,
 ) -> i64 {
-    let t = &mut *(table as *mut HashAgg);
-    let h = &mut *(owner as *mut OwnerTop);
+    let t = &mut *crate::view::raw_mut(table as *mut HashAgg);
+    let h = &mut *crate::view::raw_mut(owner as *mut OwnerTop);
     h.groups += t.len as u64;
     h.records += t.len as u64;
     let (_, ndups, dups, _) = bare_area(t);
@@ -162,26 +162,26 @@ pub(in crate::ops::sort::topn) unsafe fn bare_reduce(
         let Some(d) = export_slot(owner, h, 8) else {
             return unsupported(UNSUPPORTED_SCRATCH);
         };
-        *(d as *mut u64) = *dups.add(i);
+        *crate::view::raw_mut(d as *mut u64) = *crate::view::raw_ref(dups.wrapping_add(i));
     }
     0
 }
 
 pub(in crate::ops::sort::topn) fn export_min(params: *const u64, _owners: u32) -> u64 {
     // SAFETY: `NPARAMS` plan words.
-    let Some(pl) = Plan::from_words(unsafe { core::slice::from_raw_parts(params, NPARAMS) }) else {
+    let Some(pl) = Plan::from_words(crate::view::raw_slice(params, NPARAMS)) else {
         return u64::MAX;
     };
     let rec = export_rec(&pl) as u64;
     8 * (OWNERTOP_HDR as u64 + HASHAGG_HDR as u64 + 64 * rec)
 }
 
-pub(in crate::ops::sort::topn) unsafe fn export_open(
+pub(in crate::ops::sort::topn) fn export_open(
     params: *const u64,
     owner: *mut u8,
     bytes: usize,
 ) -> i64 {
-    let Some(pl) = Plan::from_words(core::slice::from_raw_parts(params, NPARAMS)) else {
+    let Some(pl) = Plan::from_words(crate::view::raw_slice(params, NPARAMS)) else {
         return unsupported(UNSUPPORTED_SHAPE);
     };
     let rec = export_rec(&pl);
@@ -195,7 +195,7 @@ pub(in crate::ops::sort::topn) unsafe fn export_open(
     } else {
         0
     };
-    *(owner as *mut OwnerTop) = OwnerTop {
+    *crate::view::raw_mut(owner as *mut OwnerTop) = OwnerTop {
         len: 0,
         n: 0,
         table_off: table_off as u32,
@@ -235,44 +235,46 @@ pub(in crate::ops::sort::topn) unsafe fn export_reduce(
     cand: *const u32,
     ncand: i64,
 ) -> i64 {
-    let Some(pl) = Plan::from_words(core::slice::from_raw_parts(params, NPARAMS)) else {
+    let Some(pl) = Plan::from_words(crate::view::raw_slice(params, NPARAMS)) else {
         return unsupported(UNSUPPORTED_SHAPE);
     };
     let layout = pl.layout();
-    let h = &mut *(owner as *mut OwnerTop);
-    h.groups += (*table).len as u64;
-    h.records += (*table).len as u64;
+    let h = &mut *crate::view::raw_mut(owner as *mut OwnerTop);
+    h.groups += crate::view::raw_mut(table).len as u64;
+    h.records += crate::view::raw_mut(table).len as u64;
     let rec = layout.size() as usize;
     let (rule, thr) = (pl.export & 0xff, (pl.export >> 8) as i64);
-    let t = &*table;
+    let t = crate::view::raw_ref(table);
     let (off_used, off_count) = (
         t.layout.sentinel_off as usize,
         t.layout.slot_off[0] as usize,
     );
     let base = t.base_ptr();
     let mut keep = |p: *mut u8| -> Result<(), i64> {
-        let w = p.add(off_count) as *mut u64;
-        *w &= !MOVING;
-        let c = *w as i64;
+        let w = p.wrapping_add(off_count) as *mut u64;
+        *crate::view::raw_mut(w) &= !MOVING;
+        let c = *crate::view::raw_ref(w) as i64;
         if if rule == EXPORT_DUPS { c >= 2 } else { c > thr } {
             let Some(d) = export_slot(owner, h, rec) else {
                 return Err(unsupported(UNSUPPORTED_SCRATCH));
             };
-            core::ptr::copy_nonoverlapping(p, d, rec);
+            crate::view::copy_nonoverlapping(p, d, rec);
         }
         Ok(())
     };
     if ncand >= 0 {
         for k in 0..ncand as usize {
-            if let Err(e) = keep(base.add(*cand.add(k) as usize * rec)) {
+            if let Err(e) =
+                keep(base.wrapping_add(*crate::view::raw_ref(cand.wrapping_add(k)) as usize * rec))
+            {
                 return e;
             }
         }
         return 0;
     }
     for i in 0..t.cap as usize {
-        let p = base.add(i * rec);
-        if *(p.add(off_used) as *const u64) == 0 {
+        let p = base.wrapping_add(i * rec);
+        if *(p.wrapping_add(off_used) as *const u64) == 0 {
             continue;
         }
         if let Err(e) = keep(p) {
@@ -286,15 +288,15 @@ pub(in crate::ops::sort::topn) unsafe fn export_reduce(
 #[allow(clippy::missing_safety_doc)]
 pub unsafe fn render_reps(pl: &Plan, layout: &RecordLayout, site: *mut Site, r: *mut u8) -> i64 {
     let one = |slot: usize, lane: usize| -> i64 {
-        let off = r.add(layout.slot_off[slot] as usize) as *mut u64;
-        let raw = *off;
+        let off = r.wrapping_add(layout.slot_off[slot] as usize) as *mut u64;
+        let raw = *crate::view::raw_ref(off);
         let mut v = 0u64;
         if raw == u64::MAX
             || dict_value(site, (raw >> 32) as u32, lane as u32, raw as u32, &mut v) < 0
         {
             return ERROR;
         }
-        *off = v;
+        *crate::view::raw_mut(off) = v;
         0
     };
     for k in 0..pl.nkeys {
@@ -318,15 +320,15 @@ pub unsafe fn export_records(
     f: &mut dyn FnMut(*const u8),
 ) -> Option<usize> {
     let pl = Plan::from_words(p)?;
-    let o = Owned::view(owned);
+    let o = crate::view::owned_view(owned);
     let mut n = 0usize;
     if pl.export & 0xff == EXPORT_TOP {
         // the distinct family's tops (the accumulator layout, the text keys rendered by the owners)
         let rec = pl.layout_of(pl.nkeys - 1, 1).size() as usize;
         for i in 0..o.nowners as usize {
-            let h = OwnerTop::view(o.owner(i));
+            let h = crate::view::owner_top_view(o.owner(i));
             for j in 0..h.len as usize {
-                f(h.records().add(j * rec));
+                f(h.records().wrapping_add(j * rec));
             }
             n += h.len as usize;
         }
@@ -334,10 +336,10 @@ pub unsafe fn export_records(
     }
     let rec = export_rec(&pl);
     for i in 0..o.nowners as usize {
-        let h = OwnerTop::view(o.owner(i));
-        let list = o.owner(i).add(export_list(0).0);
+        let h = crate::view::owner_top_view(o.owner(i));
+        let list = o.owner(i).wrapping_add(export_list(0).0);
         for j in 0..h.total as usize {
-            f(list.add(j * rec));
+            f(list.wrapping_add(j * rec));
         }
         n += h.total as usize;
     }
@@ -355,18 +357,22 @@ pub unsafe fn gmark_lists(
     if !pl.gmark || pl.export & 0xff != EXPORT_TOP {
         return None;
     }
-    let o = Owned::view(owned);
+    let o = crate::view::owned_view(owned);
     let list_off = distinct_list_off(&pl);
     let mut n = 0usize;
     for i in 0..o.nowners as usize {
-        let h = OwnerTop::view(o.owner(i));
+        let h = crate::view::owner_top_view(o.owner(i));
         if h.total == u64::MAX {
             return None;
         }
-        let list = o.owner(i).add(list_off);
+        let list = o.owner(i).wrapping_add(list_off);
         for j in 0..h.total as usize {
-            let e = list.add(j * GMARK_ENTRY) as *const u64;
-            f(*e, *e.add(1), *e.add(2));
+            let e = list.wrapping_add(j * GMARK_ENTRY) as *const u64;
+            f(
+                *crate::view::raw_ref(e),
+                *crate::view::raw_ref(e.wrapping_add(1)),
+                *crate::view::raw_ref(e.wrapping_add(2)),
+            );
         }
         n += h.total as usize;
     }
@@ -377,12 +383,14 @@ pub unsafe fn gmark_lists(
 #[allow(clippy::missing_safety_doc)]
 pub unsafe fn export_keys(owned: *const u8, p1: &[u64], f: &mut dyn FnMut(u64)) -> Option<usize> {
     let key_off = Plan::from_words(p1)?.layout().key_off(0);
-    export_records(owned, p1, &mut |r| f(*(r.add(key_off) as *const u64)))
+    export_records(owned, p1, &mut |r| {
+        f(*crate::view::raw_ref(r.wrapping_add(key_off) as *const u64))
+    })
 }
 
 pub(in crate::ops::sort::topn) fn distinct_min(params: *const u64, _owners: u32) -> u64 {
     // SAFETY: `NPARAMS` plan words.
-    let Some(pl) = Plan::from_words(unsafe { core::slice::from_raw_parts(params, NPARAMS) }) else {
+    let Some(pl) = Plan::from_words(crate::view::raw_slice(params, NPARAMS)) else {
         return u64::MAX;
     };
     let acc = pl.layout_of(pl.nkeys - 1, 1).size() as u64;
@@ -403,7 +411,7 @@ pub(in crate::ops::sort::topn) unsafe fn distinct_open(
     owner: *mut u8,
     bytes: usize,
 ) -> i64 {
-    let Some(pl) = Plan::from_words(core::slice::from_raw_parts(params, NPARAMS)) else {
+    let Some(pl) = Plan::from_words(crate::view::raw_slice(params, NPARAMS)) else {
         return unsupported(UNSUPPORTED_SHAPE);
     };
     let ng = pl.nkeys - 1;
@@ -419,7 +427,7 @@ pub(in crate::ops::sort::topn) unsafe fn distinct_open(
             return unsupported(UNSUPPORTED_SCRATCH);
         }
         // the plain count: no round-2 buffers, the table space is the rest
-        *(owner as *mut OwnerTop) = OwnerTop {
+        *crate::view::raw_mut(owner as *mut OwnerTop) = OwnerTop {
             len: 0,
             n: 0,
             table_off: list_off as u32,
@@ -437,8 +445,8 @@ pub(in crate::ops::sort::topn) unsafe fn distinct_open(
         return list_off as i64;
     }
     let pbits2 = crate::table::params::spill_bits(pl.groups, acc.size()).max(3);
-    let r2 = owner.add(round2_off);
-    core::ptr::write_bytes(r2, 0, 64);
+    let r2 = owner.wrapping_add(round2_off);
+    crate::view::write_bytes(r2, 0, 64);
     // the hot table: two slots per expected group in the pair mode (every partition touches most groups),
     let want = if grouped(&pl, Loop::of(&pl)) {
         4096
@@ -447,7 +455,7 @@ pub(in crate::ops::sort::topn) unsafe fn distinct_open(
             .clamp(ROUND2_T1_BYTES as u64, ROUND2_T1_MAX as u64)
             .next_power_of_two() as u32
     };
-    T1::at(
+    crate::view::t1_at(
         r2,
         &acc,
         pbits2,
@@ -456,11 +464,11 @@ pub(in crate::ops::sort::topn) unsafe fn distinct_open(
     );
     // the dense area before the partition table: the owner fold counts at insert (`fold::owner_fold_dense`) when it fits the table space
     let table_off =
-        table_off + t3_dense::Dense::lay(params, owner.add(table_off), bytes - table_off);
+        table_off + t3_dense::Dense::lay(params, owner.wrapping_add(table_off), bytes - table_off);
     if table_off + HASHAGG_HDR + 2 * pl.layout().size() as usize > bytes {
         return unsupported(UNSUPPORTED_SCRATCH);
     }
-    *(owner as *mut OwnerTop) = OwnerTop {
+    *crate::view::raw_mut(owner as *mut OwnerTop) = OwnerTop {
         len: 0,
         n: n as u32,
         table_off: table_off as u32,
@@ -487,12 +495,12 @@ pub(in crate::ops::sort::topn) unsafe fn distinct_reduce(
     _cand: *const u32,
     _ncand: i64,
 ) -> i64 {
-    let Some(pl) = Plan::from_words(core::slice::from_raw_parts(params, NPARAMS)) else {
+    let Some(pl) = Plan::from_words(crate::view::raw_slice(params, NPARAMS)) else {
         return unsupported(UNSUPPORTED_SHAPE);
     };
     let ng = pl.nkeys - 1;
-    let h = &mut *(owner as *mut OwnerTop);
-    let t = &*table;
+    let h = &mut *crate::view::raw_mut(owner as *mut OwnerTop);
+    let t = crate::view::raw_ref(table);
     if h.resume == 0 {
         h.records += t.len as u64;
     }
@@ -501,7 +509,7 @@ pub(in crate::ops::sort::topn) unsafe fn distinct_reduce(
         return 0;
     }
     let acc = pl.layout_of(ng, 1);
-    let r2 = owner.add(h.round2_off as usize) as *mut T1;
+    let r2 = owner.wrapping_add(h.round2_off as usize) as *mut T1;
     let nw = pl.key_word[ng];
     if !pl.gmark && !acc.has_validity() && !t.layout.has_validity() {
         if let Some(d) = t3_dense::Dense::at_table(params, t) {
@@ -531,34 +539,34 @@ pub(in crate::ops::sort::topn) unsafe fn distinct_reduce(
         }
         if pl.gmark && r.key(mark) != 0 {
             // a phantom: listed for the leader, never a pair
-            let list = owner.add(list_off);
+            let list = owner.wrapping_add(list_off);
             let room = (h.round2_off as usize - list_off) / GMARK_ENTRY;
             if h.total as usize >= room {
                 h.total = u64::MAX;
             }
             if h.total != u64::MAX {
-                let e = list.add(h.total as usize * GMARK_ENTRY) as *mut u64;
-                *e = r.key(0);
-                *e.add(1) = r.key(nw);
-                *e.add(2) = r.count(0) as u64 & !MOVING;
+                let e = list.wrapping_add(h.total as usize * GMARK_ENTRY) as *mut u64;
+                *crate::view::raw_mut(e) = r.key(0);
+                *crate::view::raw_mut(e.wrapping_add(1)) = r.key(nw);
+                *crate::view::raw_mut(e.wrapping_add(2)) = r.count(0) as u64 & !MOVING;
                 h.total += 1;
             }
             continue;
         }
         let keys = &r.keys()[..nw];
         let hash = KeyHash::of(keys);
-        let p = match T1::probe(r2, keys, hash) {
+        let p = match crate::view::t1_probe(r2, keys, hash) {
             Some(p) => p,
             None => {
-                let home = (*r2).home(hash);
-                if !T1::evict(r2, home) {
+                let home = crate::view::raw_mut(r2).home(hash);
+                if !crate::view::t1_evict(r2, home) {
                     h.resume = i as u32;
                     return REDUCE_FLUSH;
                 }
-                T1::open_at(r2, home, keys)
+                crate::view::t1_open_at(r2, home, keys)
             }
         };
-        fold_pair(&pl, &Rec::at(p, &acc), &r, ng);
+        fold_pair(&pl, &crate::view::rec_at_ptr(p, &acc), &r, ng);
     }
     h.resume = 0;
     0
@@ -630,26 +638,26 @@ unsafe fn reduce_pairs(
         t.base_ptr(),
     );
     for i in h.resume as usize..t.cap as usize {
-        let p = base.add(i * rec);
-        if *(p.add(sent) as *const u64) == 0 {
+        let p = base.wrapping_add(i * rec);
+        if *(p.wrapping_add(sent) as *const u64) == 0 {
             continue;
         }
-        let keys = core::slice::from_raw_parts(p as *const u64, nw);
+        let keys = crate::view::raw_slice(p as *const u64, nw);
         let hash = KeyHash::of(keys);
-        let d = match T1::probe(r2, keys, hash) {
+        let d = match crate::view::t1_probe(r2, keys, hash) {
             Some(d) => d,
             None => {
-                let home = (*r2).home(hash);
-                if !T1::evict(r2, home) {
+                let home = crate::view::raw_mut(r2).home(hash);
+                if !crate::view::t1_evict(r2, home) {
                     h.resume = i as u32;
                     return REDUCE_FLUSH;
                 }
-                T1::open_at(r2, home, keys)
+                crate::view::t1_open_at(r2, home, keys)
             }
         };
         f.fold(
-            core::slice::from_raw_parts_mut(d as *mut u64, dst_words),
-            core::slice::from_raw_parts(p as *const u64, rec / 8),
+            crate::view::raw_slice_mut(d as *mut u64, dst_words),
+            crate::view::raw_slice(p as *const u64, rec / 8),
         );
     }
     h.resume = 0;
@@ -670,14 +678,14 @@ unsafe fn reduce_grouped(
         t.layout.sentinel_off as usize,
         t.base_ptr(),
     );
-    let pbits = (*r2).pbits;
-    let mut ap = T1::appender(r2);
+    let pbits = crate::view::raw_mut(r2).pbits;
+    let mut ap = crate::view::t1_appender(r2);
     for i in h.resume as usize..t.cap as usize {
-        let p = base.add(i * rec);
-        if *(p.add(sent) as *const u64) == 0 {
+        let p = base.wrapping_add(i * rec);
+        if *(p.wrapping_add(sent) as *const u64) == 0 {
             continue;
         }
-        let keys = core::slice::from_raw_parts(p as *const u64, nw);
+        let keys = crate::view::raw_slice(p as *const u64, nw);
         let part = KeyHash::of(keys).part(pbits as u32);
         let Some(d) = ap.reserve(part) else {
             ap.finish();
@@ -685,8 +693,8 @@ unsafe fn reduce_grouped(
             return REDUCE_FLUSH;
         };
         f.image(
-            core::slice::from_raw_parts_mut(d as *mut u64, dst_words),
-            core::slice::from_raw_parts(p as *const u64, rec / 8),
+            crate::view::raw_slice_mut(d as *mut u64, dst_words),
+            crate::view::raw_slice(p as *const u64, rec / 8),
             nw,
         );
     }
@@ -699,14 +707,14 @@ pub(in crate::ops::sort::topn) unsafe fn distinct_end_round(
     params: *const u64,
     owner: *mut u8,
 ) -> i64 {
-    let h = &*(owner as *const OwnerTop);
+    let h = crate::view::raw_ref(owner as *const OwnerTop);
     if h.round2_off == 0 {
         return 0;
     }
-    let r2 = owner.add(h.round2_off as usize) as *mut T1;
+    let r2 = owner.wrapping_add(h.round2_off as usize) as *mut T1;
     let mut dense = 0;
     if h.records != 0 {
-        let t = owner.add(h.table_off as usize) as *const HashAgg;
+        let t = owner.wrapping_add(h.table_off as usize) as *const HashAgg;
         if let Some(d) = t3_dense::Dense::at_table(params, t) {
             let rc = d.append(r2);
             if rc != 0 {
@@ -716,13 +724,13 @@ pub(in crate::ops::sort::topn) unsafe fn distinct_end_round(
         }
     }
     if CENSUS_ON.load(Ordering::Relaxed) {
-        let t = &*r2;
-        let groups = Plan::from_words(core::slice::from_raw_parts(params, NPARAMS))
-            .map_or(0, |pl| pl.groups);
+        let t = crate::view::raw_ref(r2);
+        let groups =
+            Plan::from_words(crate::view::raw_slice(params, NPARAMS)).map_or(0, |pl| pl.groups);
         eprintln!("DISTINCT owner round 1: pairs={} r2 cap={} len={} inserts={} evictions={} buffered={} groups_est={} dense={dense}", h.records, t.cap, t.len, t.inserts, t.evictions, t.buffered, groups);
         // alloc: Cold
     }
-    if !T1::drain(r2) {
+    if !crate::view::t1_drain(r2) {
         return REDUCE_FLUSH;
     }
     0
@@ -737,14 +745,14 @@ pub(in crate::ops::sort::topn) unsafe fn distinct_reduce2(
     cand: *const u32,
     ncand: i64,
 ) -> i64 {
-    let Some(pl) = Plan::from_words(core::slice::from_raw_parts(params, NPARAMS)) else {
+    let Some(pl) = Plan::from_words(crate::view::raw_slice(params, NPARAMS)) else {
         return unsupported(UNSUPPORTED_SHAPE);
     };
     let ng = pl.nkeys - 1;
     let acc = pl.layout_of(ng, 1);
     let text = pl.key_kind[..ng].contains(&K_TEXT);
-    let h = &mut *(owner as *mut OwnerTop);
-    h.groups += (*table).len as u64;
+    let h = &mut *crate::view::raw_mut(owner as *mut OwnerTop);
+    h.groups += crate::view::raw_mut(table).len as u64;
     let mut top = Top {
         base: h.records(),
         rec: acc.size() as usize,
@@ -757,7 +765,7 @@ pub(in crate::ops::sort::topn) unsafe fn distinct_reduce2(
         slot_base: 1,
         rendered: text,
     };
-    if let Err(e) = top.offer_folded(site, text, &*table, ng, cand, ncand) {
+    if let Err(e) = top.offer_folded(site, text, crate::view::raw_ref(table), ng, cand, ncand) {
         return e;
     }
     h.len = top.len as u32;
@@ -781,11 +789,11 @@ struct Top<'a> {
     rendered: bool,
 }
 
-unsafe fn text_less(a: u64, b: u64) -> core::cmp::Ordering {
+fn text_less(a: u64, b: u64) -> core::cmp::Ordering {
     let bytes = |d: u64| {
-        core::slice::from_raw_parts(
-            (d as *const u8).add(4),
-            (*(d as *const u32) >> 2) as usize - 4,
+        crate::view::raw_slice(
+            (d as *const u8).wrapping_add(4),
+            (*crate::view::raw_ref(d as *const u32) >> 2) as usize - 4,
         )
     };
     bytes(a).cmp(bytes(b))
@@ -797,10 +805,10 @@ impl Top<'_> {
     }
 
     /// Whether the record at `a` ranks before the one at `b` (the query's ORDER BY, ties by the keys).
-    unsafe fn better(&self, a: *const u8, b: *const u8) -> bool {
+    fn better(&self, a: *const u8, b: *const u8) -> bool {
         let (ra, rb) = (
-            Rec::at(a as *mut u8, self.layout),
-            Rec::at(b as *mut u8, self.layout),
+            crate::view::rec_at_ptr(a as *mut u8, self.layout),
+            crate::view::rec_at_ptr(b as *mut u8, self.layout),
         );
         if self.pl.order == ORDER_COUNT_DESC {
             let (ca, cb) = (ra.count(self.pl.order_slot), rb.count(self.pl.order_slot));
@@ -827,7 +835,7 @@ impl Top<'_> {
         false
     }
 
-    unsafe fn find_worst(&mut self) {
+    fn find_worst(&mut self) {
         let mut w = 0;
         for i in 1..self.len {
             if self.better(self.at(w), self.at(i)) {
@@ -837,9 +845,13 @@ impl Top<'_> {
         self.worst = w;
     }
 
-    unsafe fn offer(&mut self, r: *const u8) {
+    fn offer(&mut self, r: *const u8) {
         if self.len < self.n {
-            core::ptr::copy_nonoverlapping(r, self.base.add(self.len * self.rec), self.rec);
+            crate::view::copy_nonoverlapping(
+                r,
+                self.base.wrapping_add(self.len * self.rec),
+                self.rec,
+            );
             self.len += 1;
             if self.len == self.n {
                 self.find_worst();
@@ -847,18 +859,23 @@ impl Top<'_> {
             return;
         }
         if self.better(r, self.at(self.worst)) {
-            core::ptr::copy_nonoverlapping(r, self.base.add(self.worst * self.rec), self.rec);
+            crate::view::copy_nonoverlapping(
+                r,
+                self.base.wrapping_add(self.worst * self.rec),
+                self.rec,
+            );
             self.find_worst();
         }
     }
 
     /// The count a candidate must reach to enter (the worst kept's once `n` are kept; 0 under a key order).
     #[inline(always)]
-    unsafe fn threshold(&self) -> i64 {
+    fn threshold(&self) -> i64 {
         if self.pl.order != ORDER_COUNT_DESC || self.len < self.n {
             return 0;
         }
-        Rec::at(self.at(self.worst) as *mut u8, self.layout).count(self.pl.order_slot)
+        crate::view::rec_at_ptr(self.at(self.worst) as *mut u8, self.layout)
+            .count(self.pl.order_slot)
     }
 
     /// A folded partition's records to the top: the driver's candidates (their `MOVING` mark
@@ -885,10 +902,10 @@ impl Top<'_> {
         );
         let base = t.base_ptr();
         for k in 0..ncand as usize {
-            let p = base.add(*cand.add(k) as usize * rec);
-            let w = p.add(off_count) as *mut u64;
-            *w &= !MOVING;
-            if ((*w) as i64) < self.threshold() {
+            let p = base.wrapping_add(*crate::view::raw_ref(cand.wrapping_add(k)) as usize * rec);
+            let w = p.wrapping_add(off_count) as *mut u64;
+            *crate::view::raw_mut(w) &= !MOVING;
+            if ((*crate::view::raw_ref(w)) as i64) < self.threshold() {
                 continue;
             }
             if text {
@@ -909,13 +926,13 @@ impl Top<'_> {
         let base = t.base_ptr();
         let mut thr = self.threshold();
         for i in 0..t.cap as usize {
-            let p = base.add(i * rec);
-            if *(p.add(off_used) as *const u64) == 0 {
+            let p = base.wrapping_add(i * rec);
+            if *(p.wrapping_add(off_used) as *const u64) == 0 {
                 continue;
             }
-            let w = p.add(off_count) as *mut u64;
-            *w &= !MOVING;
-            if ((*w) as i64) < thr {
+            let w = p.wrapping_add(off_count) as *mut u64;
+            *crate::view::raw_mut(w) &= !MOVING;
+            if ((*crate::view::raw_ref(w)) as i64) < thr {
                 continue;
             }
             self.offer(p);
@@ -934,8 +951,8 @@ impl Top<'_> {
         done: &mut u32,
     ) -> Result<bool, i64> {
         let (ra, rb) = (
-            Rec::at(r as *mut u8, self.layout),
-            Rec::at(w as *mut u8, self.layout),
+            crate::view::rec_at_ptr(r as *mut u8, self.layout),
+            crate::view::rec_at_ptr(w as *mut u8, self.layout),
         );
         if self.pl.order == ORDER_COUNT_DESC {
             let (ca, cb) = (ra.count(self.pl.order_slot), rb.count(self.pl.order_slot));
@@ -959,7 +976,7 @@ impl Top<'_> {
                     {
                         return Err(ERROR);
                     }
-                    *done |= 1 << k;
+                    *crate::view::raw_mut(done) |= 1 << k;
                 }
                 tmp[k]
             } else {
@@ -992,8 +1009,8 @@ impl Top<'_> {
             }
             self.worst
         };
-        core::ptr::copy_nonoverlapping(r, self.base.add(slot * self.rec), self.rec);
-        let kept = Rec::at(self.base.add(slot * self.rec), self.layout);
+        crate::view::copy_nonoverlapping(r, self.base.wrapping_add(slot * self.rec), self.rec);
+        let kept = crate::view::rec_at_ptr(self.base.wrapping_add(slot * self.rec), self.layout);
         #[allow(clippy::needless_range_loop)]
         for k in 0..ng {
             if self.pl.key_kind[k] != K_TEXT {
@@ -1001,7 +1018,7 @@ impl Top<'_> {
             }
             let off = self.layout.slot_off[self.slot_base + self.pl.rep_slot[k]] as usize;
             if done >> k & 1 == 0 {
-                let raw = *(kept.as_ptr().add(off) as *const u64);
+                let raw = *crate::view::raw_ref(kept.as_ptr().wrapping_add(off) as *const u64);
                 if dict_value(
                     s,
                     (raw >> 32) as u32,
@@ -1013,7 +1030,7 @@ impl Top<'_> {
                     return Err(ERROR);
                 }
             }
-            *(kept.as_ptr().add(off) as *mut u64) = tmp[k];
+            *crate::view::raw_mut(kept.as_ptr().wrapping_add(off) as *mut u64) = tmp[k];
         }
         if self.len == self.n {
             self.find_worst();
@@ -1030,13 +1047,13 @@ impl Top<'_> {
         let base = t.base_ptr();
         let mut thr = self.threshold();
         for i in 0..t.cap as usize {
-            let p = base.add(i * rec);
-            if *(p.add(off_used) as *const u64) == 0 {
+            let p = base.wrapping_add(i * rec);
+            if *(p.wrapping_add(off_used) as *const u64) == 0 {
                 continue;
             }
-            let w = p.add(off_count) as *mut u64;
-            *w &= !MOVING;
-            if ((*w) as i64) < thr {
+            let w = p.wrapping_add(off_count) as *mut u64;
+            *crate::view::raw_mut(w) &= !MOVING;
+            if ((*crate::view::raw_ref(w)) as i64) < thr {
                 continue;
             }
             self.offer_lazy(s, p, ng)?;

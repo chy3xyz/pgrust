@@ -26,6 +26,7 @@
 //! (`UserCollideProbe`) whether it holds this row with a colliding class in the key's place (every other key column
 //! equal), and raises the kept 42804 only then, as PostgreSQL does; any other pair is one PostgreSQL never compares.
 use crate::host_abi::*;
+use crate::view::RawExt as _;
 use gravity_fn::arena::{Charge, Door, Kind, OpArena, Owner, Release};
 use gravity_fn::typesem::keysem::user::UserKey;
 use gravity_fn::{Datum, FmgrCall, PgError};
@@ -122,7 +123,7 @@ impl RunKeys {
     /// its maker, exec user_keys.rs, once the driver's stmt_context is in reach there); unset, the first call with a ctx sets it.
     pub fn own(&self, owner: Option<(Owner, Kind)>) {
         // SAFETY: the object this owner made, alive until its drop; set on the run's thread between its calls
-        let run = unsafe { &mut *self.0.as_ptr() };
+        let run = unsafe { &mut *crate::view::raw_mut(self).0.as_ptr() };
         if !run.owned {
             run.own(owner);
         }
@@ -189,10 +190,10 @@ impl Run {
 /// none, the hashed ScalarArrayOp's `class_number`, leaves it as it is).
 /// # Safety
 /// As `run_of`; `ctx` is null or the caller's bound ctx.
-unsafe fn own_from(h: u64, ctx: *mut Ctx) {
+fn own_from(h: u64, ctx: *mut Ctx) {
     if let Ok(run) = run_of(h) {
-        if !(*run).owned && !ctx.is_null() {
-            (*run).own(OpArena::slot_owner_kind(ctx));
+        if !crate::view::raw_mut(run).owned && !ctx.is_null() {
+            crate::view::raw_mut(run).own(OpArena::slot_owner_kind(ctx));
         }
     }
 }
@@ -201,7 +202,7 @@ impl Drop for RunKeys {
     fn drop(&mut self) {
         // SAFETY: the object `new` leaked, freed once here; no call of the run is on the stack (its execution ended)
         unsafe {
-            (*self.0.as_ptr()).magic = 0;
+            (*crate::view::raw_ref(self).0.as_ptr()).magic = 0;
             drop(Box::from_raw(self.0.as_ptr()));
         }
     }
@@ -210,13 +211,13 @@ impl Drop for RunKeys {
 /// The run behind handle `h`, made on this thread; an error by name otherwise.
 /// # Safety
 /// `h` is 0, a live `RunKeys`'s handle, or the address of another object of at least one readable word.
-unsafe fn run_of(h: u64) -> Result<*mut Run, Box<PgError>> {
+fn run_of(h: u64) -> Result<*mut Run, Box<PgError>> {
     let run = h as usize as *mut Run;
-    if run.is_null() || (*run).magic != KEYS_MAGIC {
+    if run.is_null() || crate::view::raw_mut(run).magic != KEYS_MAGIC {
         return Err(err(&format!("a stale or foreign keys.user handle {h:#x}")));
         // alloc: Cold
     }
-    if (*run).here != here() {
+    if crate::view::raw_mut(run).here != here() {
         return Err(err(
             "a run's classes reached from another thread than the run's",
         ));
@@ -350,11 +351,11 @@ impl Classes {
                 b
             })?
         } else {
-            core::slice::from_raw_parts(v as *const u8, self.key.len as usize).to_vec()
+            crate::view::raw_slice(v as *const u8, self.key.len as usize).to_vec()
             // alloc: Exec
         };
         let mut w = vec![0u64; bytes.len().div_ceil(8).max(1)].into_boxed_slice(); // alloc: Exec
-        core::ptr::copy_nonoverlapping(bytes.as_ptr(), w.as_mut_ptr() as *mut u8, bytes.len());
+        crate::view::copy_nonoverlapping(bytes.as_ptr(), w.as_mut_ptr() as *mut u8, bytes.len());
         Ok(w)
     }
 
@@ -451,7 +452,7 @@ pub unsafe fn class_number(h: u64, v: usize, spec: u64) -> Result<u32, Box<PgErr
 /// # Safety
 /// As `run_of`.
 pub unsafe fn run_serial(h: u64) -> Result<u64, Box<PgError>> {
-    run_of(h).map(|run| (*run).serial)
+    run_of(h).map(|run| crate::view::raw_mut(run).serial)
 }
 
 /// The class of `v` under user key `spec` in run `h`, and its representative's first word (a by-value key's datum: its
@@ -463,8 +464,12 @@ pub unsafe fn run_serial(h: u64) -> Result<u64, Box<PgError>> {
 unsafe fn class(h: u64, v: usize, spec: u64) -> Result<(u32, u64), Box<PgError>> {
     let run = run_of(h)?;
     let (mut cl, armed) = {
-        let r = &mut *run;
-        let cl = match r.specs.iter().position(|(s, _)| *s == spec) {
+        let r = &mut *crate::view::raw_mut(run);
+        let cl = match r
+            .specs
+            .iter()
+            .position(|(s, _)| *crate::view::raw_mut(s) == spec)
+        {
             Some(i) => r.specs[i].1.take().ok_or_else(|| {
                 err("a run's classes re-entered from inside one of their support functions")
             })?,
@@ -480,8 +485,12 @@ unsafe fn class(h: u64, v: usize, spec: u64) -> Result<(u32, u64), Box<PgError>>
     let found = cl
         .class_of(v, armed, &mut kept)
         .map(|class| (class, cl.reps[class as usize][0]));
-    let r = &mut *run;
-    if let Some(slot) = r.specs.iter_mut().find(|(s, _)| *s == spec) {
+    let r = &mut *crate::view::raw_mut(run);
+    if let Some(slot) = r
+        .specs
+        .iter_mut()
+        .find(|(s, _)| *crate::view::raw_mut(s) == spec)
+    {
         slot.1 = Some(cl);
     }
     r.sync(SYNC_SLACK);
@@ -511,8 +520,8 @@ impl crate::contract::Host for UserFp {
         own_from(h, ctx);
         match class(h, datum as usize, spec).and_then(|(class, _)| fp_of(spec, class)) {
             Ok(fp) => {
-                out.write_unaligned(fp[0]);
-                out.add(1).write_unaligned(fp[1]);
+                out.raw_write_unaligned(fp[0]);
+                out.wrapping_add(1).raw_write_unaligned(fp[1]);
                 0
             }
             Err(e) => {
@@ -539,7 +548,7 @@ impl crate::contract::Host for UserClass {
         own_from(h, ctx);
         match class(h, datum as usize, spec) {
             Ok((_, word)) => {
-                (out as usize as *mut u64).write_unaligned(word);
+                (out as usize as *mut u64).raw_write_unaligned(word);
                 0
             }
             Err(e) => {
@@ -572,8 +581,8 @@ impl crate::contract::Host for UserCollideClear {
     unsafe fn run(_ctx: *mut Ctx, (h,): (u64,)) -> u64 {
         match run_of(h) {
             Ok(run) => {
-                (*run).collided.clear();
-                (*run).armed = true;
+                crate::view::raw_mut(run).collided.clear();
+                crate::view::raw_mut(run).armed = true;
                 0
             }
             Err(e) => {
@@ -617,8 +626,8 @@ impl crate::contract::Host for UserCollideProbe {
                 return ERROR as u64;
             }
         };
-        (*run).armed = false;
-        let mut kept = core::mem::take(&mut (*run).collided);
+        crate::view::raw_mut(run).armed = false;
+        let mut kept = core::mem::take(&mut crate::view::raw_mut(run).collided);
         if kept.is_empty() {
             return 0;
         }
@@ -627,24 +636,24 @@ impl crate::contract::Host for UserCollideProbe {
             (0, 0)
         } else {
             (
-                *(desc as usize as *const u64) as usize,
-                *(desc as usize as *const u64).add(1) as usize,
+                *crate::view::raw_ref(desc as usize as *const u64) as usize,
+                *crate::view::raw_ref((desc as usize as *const u64).wrapping_add(1)) as usize,
             )
         };
         let offs = if desc == 0 {
             &[][..]
         } else {
-            core::slice::from_raw_parts((desc as usize as *const u64).add(2), k)
+            crate::view::raw_slice((desc as usize as *const u64).wrapping_add(2), k)
         };
         if cell.is_null()
-            || (*cell).head.magic != GEN_MAGIC
+            || crate::view::raw_mut(cell).head.magic != GEN_MAGIC
             || img == 0
             || offs.iter().any(|&o| o as usize + 2 > n)
         {
             gravity_fn::stash_error(err(&format!("m6_user_probe: a stale handle {h:#x} or an image of {n} words with keys at {offs:?}"))); // alloc: Cold
             return ERROR as u64;
         }
-        let row: &[u64] = core::slice::from_raw_parts(img as usize as *const u64, 1 + n);
+        let row: &[u64] = crate::view::raw_slice(img as usize as *const u64, 1 + n);
         // each per-row key's choices: its own words, then each class its own class collided with (and that error). One flat
         // list with the start of each key's run, on the breaker slot `ctx`'s pipeline produces into, else the statement's
         // (`OpArena::slot_owner_kind`), asked only here (S6-body: no escape, no live raw pointer into these buffers, checked)
@@ -687,7 +696,9 @@ impl crate::contract::Host for UserCollideProbe {
                 return 0;
             };
             at[j] += 1;
-            at[j + 1..].iter_mut().for_each(|a| *a = 0);
+            at[j + 1..]
+                .iter_mut()
+                .for_each(|a| *crate::view::raw_mut(a) = 0);
             let mut last = None;
             for (j, &o) in offs.iter().enumerate() {
                 let (w, e) = flat[starts[j] + at[j]];
@@ -696,8 +707,14 @@ impl crate::contract::Host for UserCollideProbe {
                 last = e.or(last);
             }
             alt[0] = gravity_abi::hash::KeyHash::of(&alt[1..]).to_abi();
-            let head = core::ptr::addr_of_mut!((*cell).head);
-            match ((*cell).head.op)(head, ctx, OP_GEN_HAS, alt.as_ptr() as u64, n as u64) {
+            let head = core::ptr::addr_of_mut!(crate::view::raw_mut(cell).head);
+            match (crate::view::raw_mut(cell).head.op)(
+                head,
+                ctx,
+                OP_GEN_HAS,
+                alt.as_ptr() as u64,
+                n as u64,
+            ) {
                 0 => {}
                 1 => {
                     let Some(i) = last else { return 0 };

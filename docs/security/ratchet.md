@@ -981,3 +981,43 @@ passed. Dependent compile checks passed for `nodes_core`, `readfuncs`,
 39 -> 1, `files` 15 -> 16 for `src/variants.rs`) and totals
 (`15705 -> 15322`, `14378 -> 14340`); concurrent W106/W107 baseline updates
 may need totals rebased at merge.
+
+## W115 gravity/kernels phase-2 safe boundary views (2026-12-23)
+
+Follow-up to W94 on branch `swarm/w115-kernels-phase2` inside
+`crates/gravity/kernels/**` (doc and baseline changes scoped to this
+section). Details, helper safety contracts, categories and validation are in
+[`docs/production/unsafe-audit-pilot.md`](../production/unsafe-audit-pilot.md#w115-gravitykernels-phase-2-safe-boundary-views-2026-12-23).
+
+| Crate | Metric | Before | After | Delta |
+| --- | --- | ---: | ---: | ---: |
+| `crates/gravity/kernels` | `unsafe_count` | 760 | 619 | -141 |
+| `crates/gravity/kernels` | `unwrap_expect` | 20 | 18 | -2 |
+| `crates/gravity/kernels` | `panic` | 1 | 1 | 0 |
+| **Totals** | `unsafe_count` | 15298 | 15157 | -141 |
+| **Totals** | `unwrap_expect` | 14339 | 14337 | -2 |
+| **Totals** | `panic` | 1130 | 1130 | 0 |
+| **Totals** | `unimplemented_todo` | 0 | 0 | 0 |
+
+The change adds `src/view.rs` with checked byte/word and record views plus
+audited raw-boundary wrappers (row/lane/site/record/table/appender/work
+operations), converts `owner_fold`'s word helpers to byte slices,
+replaces `fold_jit`'s `UnsafeCell`/`unsafe impl Sync` slot storage with a
+mutex-guarded owner, makes `table/emit` `Work`/`Narrow`/`desc_layout` and
+`common_len` safe (dropping two `try_into().unwrap()`), and converts the
+row/table/merge/window/leader/dict/tier-3 helpers to the shared views
+(including `RowCmp` comparison/head paths, `cmp_rows`, `var_shape`,
+`point_images`, `SortCopy::new`, `declare_rows` and `abandon`). Public
+`host!`/`extern "C"` entries, `Host::run` impls and raw callback fields stay
+`unsafe`; the remaining deliberate `panic=1` is
+`table/entries.rs::filter_at`'s const depth assertion. Validation (offline,
+locked, crate-local): `cargo check --all-targets` (default and
+`--features hand-kernels`), `cargo test` (160 lib, 123 suite, 4 ignored;
+hand-kernels lib 160 / lab_kernels 11), clippy `--lib --no-deps -- -D
+warnings` (both feature sets), `cargo fmt -- --check`, `cargo metadata
+--locked --no-deps`, `git diff --check`, and `security_ratchet.py
+--check/--update/--check/--self-test` (26 checks) all passed; dependent
+`gravity_exec`, `gravity_hosts` and `main_main` checks passed. Baseline
+diff touches only `crates/gravity/kernels` (`unsafe_count` 760 -> 619,
+`unwrap_expect` 20 -> 18, `files` 108 -> 109) and totals
+(`15298 -> 15157`, `14339 -> 14337`).

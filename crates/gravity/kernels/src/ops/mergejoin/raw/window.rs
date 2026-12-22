@@ -6,6 +6,7 @@
 //! fetch of row `j` stays an index: one load while `j` is in the window (the IR's fast path), `m11_window` else. Each row
 //! in the window has its by-reference cells pointed at the images inside it (`point_images`), so a row's cells hold until
 //! the next `m11_window`: a row's life, as runs.sort's emit's cells (`Until::Row`).
+use crate::view::RawExt as _;
 use gravity_abi::breaker::SortRun;
 use gravity_abi::program::{
     SPILL_MERGE_BIG, SPILL_RUN_BASE, SPILL_RUN_CLOSE, SPILL_RUN_FILL, SPILL_RUN_OPEN,
@@ -13,11 +14,9 @@ use gravity_abi::program::{
 use gravity_abi::status::{unsupported, ERROR, UNSUPPORTED_SCRATCH};
 use gravity_abi::Ctx;
 
-use crate::host_abi::{
-    cmp_rows, merge_to_one, point_images, tbl_shape, var_shape, RowCmp, CMP_ERR,
-};
+use crate::host_abi::{cmp_rows, tbl_shape, var_shape, RowCmp, CMP_ERR};
 use crate::table::fold_entries::bare;
-use crate::util::spill;
+use crate::view::{point_images, region_bytes, spill};
 
 /// The window's kind byte (a SortRun's `kind`, byte 15): neither a sort run's (`TABLE_SORT`) nor a merge's.
 pub const MJ_WINDOW_KIND: u8 = 0x4d;
@@ -93,7 +92,7 @@ pub(crate) fn live(w: &Window) -> bool {
 /// The window laid over `own` (the inner's region, its run put empty): the stream's `rows` rows merged into one run over
 /// the region (`full` the run's table: its record form and order), then the window over the region with no row in it
 /// (the first fetch fills it). `point`: the rows' images pointed (the merge reads a by-reference cell).
-pub(crate) unsafe fn lay(
+pub(crate) fn lay(
     ctx: *mut Ctx,
     own: *mut u8,
     full: *const u32,
@@ -101,7 +100,7 @@ pub(crate) unsafe fn lay(
     rows: u64,
     point: bool,
 ) -> *const u8 {
-    let r = &*(own as *const SortRun);
+    let r = crate::view::raw_ref(own as *const SortRun);
     if r.len != 0 {
         return bare("Bug: a merge join's inner run both put and held") as *const u8;
     }
@@ -109,7 +108,7 @@ pub(crate) unsafe fn lay(
         return unsupported(UNSUPPORTED_SCRATCH) as *const u8;
     };
     let (rec, nkey, _, spec) = tbl_shape(full);
-    let usable = SortRun::region_bytes(own, rec as u32);
+    let usable = region_bytes(own, rec as u32);
     let var = var_shape(full);
     if spill(ctx, SPILL_RUN_BASE, own as i64) < 0 {
         return ERROR as *const u8;
@@ -118,7 +117,7 @@ pub(crate) unsafe fn lay(
         Some(v) => {
             let rc = RowCmp::of(full);
             CMP_ERR.with(|c| c.set(false));
-            let m = merge_to_one(
+            let m = crate::view::merge_to_one(
                 ctx,
                 own,
                 usable,
@@ -133,7 +132,7 @@ pub(crate) unsafe fn lay(
             }
             m
         }
-        None => merge_to_one(ctx, own, usable, rec, stream, None, &|a, b| {
+        None => crate::view::merge_to_one(ctx, own, usable, rec, stream, None, &|a, b| {
             cmp_rows(nkey / 2, spec, a, b)
         }),
     };
@@ -148,10 +147,10 @@ pub(crate) unsafe fn lay(
     if n < 2 {
         return unsupported(UNSUPPORTED_SCRATCH) as *const u8;
     }
-    let buf = own.add(hdr + 8 * n);
+    let buf = own.wrapping_add(hdr + 8 * n);
     let bcap = (usable - hdr - 8 * n) & !7;
     let rec_off = var.map_or(u32::MAX, |v| v.rec_off as u32);
-    *(own as *mut Window) = Window {
+    *crate::view::raw_mut(own as *mut Window) = Window {
         zero: 0,
         len,
         _r: 0,
@@ -159,7 +158,7 @@ pub(crate) unsafe fn lay(
         kind: MJ_WINDOW_KIND,
         j0: 0,
         cnt: 0,
-        idx: own.add(hdr) as u64,
+        idx: own.wrapping_add(hdr) as u64,
         mark_j: -1,
         magic: MAGIC,
         rows,
@@ -191,8 +190,8 @@ pub(crate) unsafe fn lay(
 /// Row `j`'s address in window `w`, the window moved to it: forward, the bytes from the mark (or the next row) kept and the
 /// buffer filled behind them; back (a restore past the window, a rescan), the run reopened at the mark (or its start)
 /// and read forward. A status below zero on an error.
-pub(crate) unsafe fn row(ctx: *mut Ctx, w: *mut u8, j: u64, full: *const u32) -> i64 {
-    let w = &mut *(w as *mut Window);
+pub(crate) fn row(ctx: *mut Ctx, w: *mut u8, j: u64, full: *const u32) -> i64 {
+    let w = &mut *crate::view::raw_mut(w as *mut Window);
     if w.kind != MJ_WINDOW_KIND || w.magic != MAGIC {
         return bare("Bug: m11_window over a region that holds no window");
     }
@@ -201,7 +200,8 @@ pub(crate) unsafe fn row(ctx: *mut Ctx, w: *mut u8, j: u64, full: *const u32) ->
     }
     loop {
         if j >= w.j0 && j < w.j0 + w.cnt {
-            return *(w.idx as *const u64).add((j - w.j0) as usize) as i64;
+            return crate::view::raw_read((w.idx as *const u64).wrapping_add((j - w.j0) as usize))
+                as i64;
         }
         note_mark(w);
         let r = if j < w.j0 {
@@ -228,9 +228,7 @@ fn note_mark(w: &mut Window) {
     if let Ok(m) = u64::try_from(w.mark_j) {
         if m >= w.j0 && m < w.j0 + w.cnt {
             // SAFETY: the window's `idx` holds its `cnt` row indexes from `j0`.
-            let idx = unsafe {
-                core::slice::from_raw_parts(w.idx as *const u64, (m - w.j0) as usize + 1)
-            };
+            let idx = crate::view::raw_slice(w.idx as *const u64, (m - w.j0) as usize + 1);
             (w.mark_at, w.mark_off) = (w.mark_j, offset_of_row(w, idx, m));
         }
     }
@@ -238,7 +236,7 @@ fn note_mark(w: &mut Window) {
 
 /// Back before the window: the reader closed and the run reopened (when filled) at the noted mark when it is at or before
 /// `j`, else at the run's start; the window empty at that row.
-unsafe fn rewind(ctx: *mut Ctx, w: &mut Window, j: u64) -> Result<(), i64> {
+fn rewind(ctx: *mut Ctx, w: &mut Window, j: u64) -> Result<(), i64> {
     let (sj, so) = match u64::try_from(w.mark_at) {
         Ok(m) if m <= j => (m, w.mark_off),
         _ => (0, 0),
@@ -248,7 +246,7 @@ unsafe fn rewind(ctx: *mut Ctx, w: &mut Window, j: u64) -> Result<(), i64> {
     Ok(())
 }
 
-unsafe fn close(ctx: *mut Ctx, w: &mut Window) -> Result<(), i64> {
+fn close(ctx: *mut Ctx, w: &mut Window) -> Result<(), i64> {
     if w.handle >= 0 && spill(ctx, SPILL_RUN_CLOSE, w.handle as i64) < 0 {
         return Err(ERROR);
     }
@@ -259,7 +257,7 @@ unsafe fn close(ctx: *mut Ctx, w: &mut Window) -> Result<(), i64> {
 /// Forward past the window: the rows before the kept one dropped (the mark's while its bytes leave a quarter of the
 /// buffer, else every whole row), the buffer filled from the run and its whole rows indexed and pointed. A record longer
 /// than the buffer is read whole into the big buffer as a window of its own.
-unsafe fn advance(ctx: *mut Ctx, w: &mut Window, full: *const u32) -> Result<(), i64> {
+fn advance(ctx: *mut Ctx, w: &mut Window, full: *const u32) -> Result<(), i64> {
     let buf = w.buf as *mut u8;
     let tail = w.j0 + w.cnt;
     if w.big_on != 0 {
@@ -268,12 +266,17 @@ unsafe fn advance(ctx: *mut Ctx, w: &mut Window, full: *const u32) -> Result<(),
         let mark = u64::try_from(w.mark_j)
             .ok()
             .filter(|&m| m >= w.j0 && m < tail);
-        let (keep, at) =
-            match mark.map(|m| (m, *(w.idx as *const u64).add((m - w.j0) as usize) - w.buf)) {
-                Some((m, a)) if 4 * (w.blen - a) <= 3 * w.bcap => (m, a),
-                _ => (tail, w.parsed),
-            };
-        core::ptr::copy(buf.add(at as usize), buf, (w.blen - at) as usize);
+        let (keep, at) = match mark.map(|m| {
+            (
+                m,
+                crate::view::raw_read((w.idx as *const u64).wrapping_add((m - w.j0) as usize))
+                    - w.buf,
+            )
+        }) {
+            Some((m, a)) if 4 * (w.blen - a) <= 3 * w.bcap => (m, a),
+            _ => (tail, w.parsed),
+        };
+        crate::view::copy(buf.wrapping_add(at as usize), buf, (w.blen - at) as usize);
         (w.blen, w.boff, w.j0, w.cnt, w.parsed) = (w.blen - at, w.boff + at, keep, 0, 0);
     }
     let cap = w.bcap;
@@ -296,19 +299,19 @@ unsafe fn advance(ctx: *mut Ctx, w: &mut Window, full: *const u32) -> Result<(),
 }
 
 /// The whole rows in `buf[parsed..blen]` indexed (and pointed), `parsed` past them.
-unsafe fn parse(w: &mut Window, full: *const u32) {
+fn parse(w: &mut Window, full: *const u32) {
     let buf = w.buf as *mut u8;
     let (mut at, rec, blen) = (w.parsed as usize, w.rec as usize, w.blen as usize);
     while (w.cnt as usize) < w.idx_cap as usize && at < blen {
-        let n = match record_len(w, buf.add(at), blen - at) {
+        let n = match record_len(w, buf.wrapping_add(at), blen - at) {
             Some(n) if at + n <= blen => n,
             _ => break,
         };
-        let row = buf.add(at);
+        let row = buf.wrapping_add(at);
         if w.point != 0 {
             point_images(row, full);
         }
-        *(w.idx as *mut u64).add(w.cnt as usize) = row as u64;
+        *crate::view::raw_mut((w.idx as *mut u64).wrapping_add(w.cnt as usize)) = row as u64;
         (w.cnt, at) = (w.cnt + 1, at + n.max(rec));
     }
     w.parsed = at as u64;
@@ -316,7 +319,7 @@ unsafe fn parse(w: &mut Window, full: *const u32) {
 
 /// The record at `p` (`have` bytes of it in hand): its length, `None` while its head is not in hand. A variable record
 /// shorter than its fixed head or not 8-aligned reads as unknown (a corrupt run stops there: the caller raises).
-unsafe fn record_len(w: &Window, p: *const u8, have: usize) -> Option<usize> {
+fn record_len(w: &Window, p: *const u8, have: usize) -> Option<usize> {
     if w.rec_off == u32::MAX {
         return Some(w.rec as usize);
     }
@@ -324,13 +327,13 @@ unsafe fn record_len(w: &Window, p: *const u8, have: usize) -> Option<usize> {
     if have < o + 4 {
         return None;
     }
-    let n = (p.add(o) as *const u32).read_unaligned() as usize;
+    let n = (p.wrapping_add(o) as *const u32).raw_read_unaligned() as usize;
     (n >= w.rec as usize && n.is_multiple_of(8)).then_some(n)
 }
 
 /// Bytes from the run appended to `dst[blen..cap]` until it is full or the run ends (the reader opened at `boff` first
 /// when none is open: the window's first fill, a rewind's).
-unsafe fn fill(ctx: *mut Ctx, w: &mut Window, dst: *mut u8, cap: u64) -> Result<(), i64> {
+fn fill(ctx: *mut Ctx, w: &mut Window, dst: *mut u8, cap: u64) -> Result<(), i64> {
     if w.handle < 0 && w.eof == 0 {
         if w.blen != 0 {
             return Err(bare(
@@ -349,7 +352,7 @@ unsafe fn fill(ctx: *mut Ctx, w: &mut Window, dst: *mut u8, cap: u64) -> Result<
 }
 
 /// The run reopened and read forward to run offset `off` (`dst` its scratch).
-unsafe fn open_at(ctx: *mut Ctx, w: &mut Window, dst: *mut u8, off: u64) -> Result<(), i64> {
+fn open_at(ctx: *mut Ctx, w: &mut Window, dst: *mut u8, off: u64) -> Result<(), i64> {
     let h = spill(
         ctx,
         SPILL_RUN_OPEN,
@@ -372,13 +375,7 @@ unsafe fn open_at(ctx: *mut Ctx, w: &mut Window, dst: *mut u8, off: u64) -> Resu
 
 /// One fill of at most `want` bytes into `dst[at..]` (several `SPILL_RUN_FILL`s of 16-bit counts): the bytes read, 0 at the
 /// run's end (`eof`: the driver dropped the reader).
-unsafe fn read(
-    ctx: *mut Ctx,
-    w: &mut Window,
-    dst: *mut u8,
-    at: usize,
-    want: usize,
-) -> Result<usize, i64> {
+fn read(ctx: *mut Ctx, w: &mut Window, dst: *mut u8, at: usize, want: usize) -> Result<usize, i64> {
     if spill(ctx, SPILL_RUN_BASE, dst as i64) < 0 {
         return Err(ERROR);
     }
@@ -407,7 +404,7 @@ unsafe fn read(
 /// A record longer than the buffer (PG lets one tuple pass work_mem): read whole into the big buffer (`SPILL_MERGE_BIG`,
 /// the window's own key: one held at a time, the last freed for reuse first), the window that one row.
 #[cold]
-unsafe fn big(ctx: *mut Ctx, w: &mut Window, full: *const u32) -> Result<(), i64> {
+fn big(ctx: *mut Ctx, w: &mut Window, full: *const u32) -> Result<(), i64> {
     let buf = w.buf as *mut u8;
     let Some(n) = record_len(w, buf, w.blen as usize) else {
         return Err(unsupported(UNSUPPORTED_SCRATCH));
@@ -426,7 +423,7 @@ unsafe fn big(ctx: *mut Ctx, w: &mut Window, full: *const u32) -> Result<(), i64
         (w.big, w.big_cap) = (p as u64, n as u64);
     }
     let big = w.big as *mut u8;
-    core::ptr::copy_nonoverlapping(buf, big, w.blen as usize);
+    crate::view::copy_nonoverlapping(buf, big, w.blen as usize);
     fill(ctx, w, big, n as u64)?;
     if w.blen < n as u64 {
         return Err(unsupported(UNSUPPORTED_SCRATCH)); // a truncated record at the run's end
@@ -434,7 +431,7 @@ unsafe fn big(ctx: *mut Ctx, w: &mut Window, full: *const u32) -> Result<(), i64
     if w.point != 0 {
         point_images(big, full);
     }
-    *(w.idx as *mut u64) = big as u64;
+    *crate::view::raw_mut(w.idx as *mut u64) = big as u64;
     (w.big_off, w.boff, w.blen, w.parsed, w.cnt, w.big_on) =
         (w.boff, w.boff + n as u64, 0, 0, 1, 1);
     Ok(())

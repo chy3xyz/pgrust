@@ -73,18 +73,18 @@ pub unsafe extern "C-unwind" fn par_hashagg_codes(ctx: *mut Ctx) -> i64 {
 }
 
 #[inline(always)]
-unsafe fn code_at<T: Cell>(p: *const u8, i: usize) -> u32 {
-    (*(p as *const T).add(i)).i64() as u32
+fn code_at<T: Cell>(p: *const u8, i: usize) -> u32 {
+    (*crate::view::raw_ref((p as *const T).wrapping_add(i))).i64() as u32
 }
 
 /// # Safety
 /// `ctx` is laid out per `programs::par_hashagg_codes` with `partial` at the value-folded table.
 pub unsafe extern "C-unwind" fn par_hashagg_codes_emit(ctx: *mut Ctx) -> i64 {
     let table = HashAgg::at(partial(ctx), &LAYOUT, INIT, BYTES);
-    let mut i = if (*ctx).resume == RESUME_NONE {
+    let mut i = if crate::view::raw_mut(ctx).resume == RESUME_NONE {
         0
     } else {
-        (*ctx).resume as usize
+        crate::view::raw_mut(ctx).resume as usize
     };
     while i < table.cap as usize {
         let r = table.record(i);
@@ -99,7 +99,7 @@ pub unsafe extern "C-unwind" fn par_hashagg_codes_emit(ctx: *mut Ctx) -> i64 {
             return ERROR;
         }
         if f == HOST_STOP {
-            (*ctx).resume = i as i64;
+            crate::view::raw_mut(ctx).resume = i as i64;
             return stopped(ctx);
         }
     }

@@ -10,7 +10,7 @@ use gravity_abi::Site;
 use crate::ops::sort::topn::twopass_top::{TopExportSpec, LAYOUT_WORDS, P_HEAD, P_LAYOUT, P_N};
 
 unsafe fn spec_of(params: *const u64) -> TopExportSpec {
-    let w = core::slice::from_raw_parts(params, OWNER_PARAMS);
+    let w = crate::view::raw_slice(params, OWNER_PARAMS);
     let mut words = [0u64; LAYOUT_WORDS];
     words.copy_from_slice(&w[P_LAYOUT..P_LAYOUT + LAYOUT_WORDS]);
     // SAFETY: the words `owner_fns` packed.
@@ -52,7 +52,7 @@ pub(in crate::ops::sort::topn) unsafe fn owner_open(
     if rec % 8 != 0 || off + HASHAGG_HDR + 2 * rec > bytes {
         return unsupported(UNSUPPORTED_SCRATCH);
     }
-    *(owner as *mut OwnerTop) = OwnerTop {
+    *crate::view::raw_mut(owner as *mut OwnerTop) = OwnerTop {
         len: 0,
         n: 0,
         table_off: off as u32,
@@ -130,25 +130,20 @@ impl Singles<'_> {
         self.base.wrapping_add(i * self.rec)
     }
 
-    unsafe fn worse(&self, a: usize, b: usize) -> bool {
-        rank(
-            self.sp,
-            core::slice::from_raw_parts(self.at(a), self.rec),
-        ) > rank(
-            self.sp,
-            core::slice::from_raw_parts(self.at(b), self.rec),
-        )
+    fn worse(&self, a: usize, b: usize) -> bool {
+        rank(self.sp, crate::view::raw_slice(self.at(a), self.rec))
+            > rank(self.sp, crate::view::raw_slice(self.at(b), self.rec))
     }
 
-    unsafe fn swap(&self, a: usize, b: usize) {
-        core::ptr::swap_nonoverlapping(self.at(a), self.at(b), self.rec);
+    fn swap(&self, a: usize, b: usize) {
+        crate::view::swap_nonoverlapping(self.at(a), self.at(b), self.rec);
     }
 
-    unsafe fn offer(&mut self, r: *const u8) {
+    fn offer(&mut self, r: *const u8) {
         let n = self.sp.n as usize;
         if self.len < n {
             let mut i = self.len;
-            core::ptr::copy_nonoverlapping(r, self.at(i), self.rec);
+            crate::view::copy_nonoverlapping(r, self.at(i), self.rec);
             self.len += 1;
             while i > 0 && self.worse(i, (i - 1) / 2) {
                 self.swap(i, (i - 1) / 2);
@@ -157,15 +152,12 @@ impl Singles<'_> {
             return;
         }
         if n == 0
-            || rank(self.sp, core::slice::from_raw_parts(r, self.rec))
-                >= rank(
-                    self.sp,
-                    core::slice::from_raw_parts(self.at(0), self.rec),
-                )
+            || rank(self.sp, crate::view::raw_slice(r, self.rec))
+                >= rank(self.sp, crate::view::raw_slice(self.at(0), self.rec))
         {
             return;
         }
-        core::ptr::copy_nonoverlapping(r, self.at(0), self.rec);
+        crate::view::copy_nonoverlapping(r, self.at(0), self.rec);
         let mut i = 0;
         loop {
             let (l, rr) = (2 * i + 1, 2 * i + 2);
@@ -215,8 +207,8 @@ pub(in crate::ops::sort::topn) unsafe fn owner_reduce(
     _ncand: i64,
 ) -> i64 {
     let sp = spec_of(params);
-    let h = &mut *(owner as *mut OwnerTop);
-    let t = &mut *(table as *mut HashAgg);
+    let h = &mut *crate::view::raw_mut(owner as *mut OwnerTop);
+    let t = &mut *crate::view::raw_mut(table as *mut HashAgg);
     h.records += t.len as u64;
     let (g, cs, rec) = (
         sp.layout.partition_keys(),
@@ -225,7 +217,7 @@ pub(in crate::ops::sort::topn) unsafe fn owner_reduce(
     );
     let mut singles = Singles {
         sp: &sp,
-        base: owner.add(OWNER_RUN_OFF),
+        base: owner.wrapping_add(OWNER_RUN_OFF),
         rec,
         len: h.resume as usize,
     };
@@ -243,14 +235,11 @@ pub(in crate::ops::sort::topn) unsafe fn owner_reduce(
             let full = sp.n > 0 && singles.len == sp.n as usize;
             if (!full
                 || ext_ranks(&sp, r.bytes()).1
-                    <= rank(
-                        &sp,
-                        core::slice::from_raw_parts(singles.at(0), singles.rec),
-                    ))
+                    <= rank(&sp, crate::view::raw_slice(singles.at(0), singles.rec)))
                 && !keep(
                     &sp,
                     h,
-                    core::slice::from_raw_parts_mut(owner, h.table_off as usize),
+                    crate::view::raw_slice_mut(owner, h.table_off as usize),
                     r.bytes(),
                 )
             {
@@ -273,7 +262,7 @@ pub(in crate::ops::sort::topn) unsafe fn owner_reduce(
                     if !keep(
                         &sp,
                         h,
-                        core::slice::from_raw_parts_mut(owner, h.table_off as usize),
+                        crate::view::raw_slice_mut(owner, h.table_off as usize),
                         r.bytes(),
                     ) {
                         return unsupported(UNSUPPORTED_SCRATCH);
@@ -286,7 +275,7 @@ pub(in crate::ops::sort::topn) unsafe fn owner_reduce(
     } else {
         // a marked record: the key's part records side by side, summed
         t.sort_dense_by_words(g);
-        let words = |p: *const u8| core::slice::from_raw_parts(p as *const u64, g);
+        let words = |p: *const u8| crate::view::raw_slice(p as *const u64, g);
         let n = t.len as usize;
         let mut i = 0;
         while i < n {
@@ -302,7 +291,7 @@ pub(in crate::ops::sort::topn) unsafe fn owner_reduce(
                     if !keep(
                         &sp,
                         h,
-                        core::slice::from_raw_parts_mut(owner, h.table_off as usize),
+                        crate::view::raw_slice_mut(owner, h.table_off as usize),
                         t.record(k).bytes(),
                     ) {
                         return unsupported(UNSUPPORTED_SCRATCH);
@@ -321,13 +310,20 @@ pub(in crate::ops::sort::topn) unsafe fn owner_reduce(
 /// The round's end: the singles' heap is run 1 (after the kept run, empty or not).
 pub(in crate::ops::sort::topn) unsafe fn owner_end(params: *const u64, owner: *mut u8) -> i64 {
     let sp = spec_of(params);
-    let h = &mut *(owner as *mut OwnerTop);
-    let dir = owner.add(OWNERTOP_HDR) as *mut u32;
+    let h = &mut *crate::view::raw_mut(owner as *mut OwnerTop);
+    let dir = owner.wrapping_add(OWNERTOP_HDR) as *mut u32;
     if h.worst == 0 {
-        (*dir, *dir.add(1)) = (runs_off(&sp) as u32, 0);
+        (
+            *crate::view::raw_mut(dir),
+            *crate::view::raw_mut(dir.wrapping_add(1)),
+        ) = (runs_off(&sp) as u32, 0);
     }
     let singles = if sp.ext { 0 } else { h.resume };
-    (*dir.add(2), *dir.add(3), h.worst) = (OWNER_RUN_OFF as u32, singles, 2);
+    (
+        *crate::view::raw_mut(dir.wrapping_add(2)),
+        *crate::view::raw_mut(dir.wrapping_add(3)),
+        h.worst,
+    ) = (OWNER_RUN_OFF as u32, singles, 2);
     h.len += singles;
     h.resume = 0;
     0
