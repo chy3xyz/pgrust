@@ -511,3 +511,43 @@ soak/benchmark remain local Linux evidence only.
   (all 5 jobs incl. lint-fast/check-dev/check-fast/core tests/xtask); Wasm
   gate 51094296081 **success**; quality-gates 51094650580 **success** (loom+
   shuttle, Miri 27 tests, Docker ASan/TSan + W89-fixed 34-target pagepool-tsan).
+
+### Item 6 follow-up W96–W100 (2026-12-23)
+
+- **W96 fatal/PANIC path hardening:** moved panic hook to `elog`,
+  suppressed Rust panic noise for designed exit payloads while keeping plain
+  panics loud, added panic-free query lookup, controlled `SIGABRT` handling at
+  postmaster/supervisor main boundary and runtime-pool worker boundaries,
+  rethrew designed exit payloads in postmaster-lifetime threads (memruntime,
+  instaux, bgjobs, cpool), converted checkpointer/bgwriter/walwriter
+  critical-section escapes to PANIC/PanicExitThread, and added
+  startup/checkpointer boundary tests. Workspace panic baseline 1156 -> 1133
+  across W96-W99; live fault-injection rerun still pending.
+- **W97 explicit `PGRUST_FORMAT` marker:** persistent format tuple
+  (`marker_version=1`, `pgrust_format_version=1`, `pg_compat_version=18.6`,
+  `pg_control_version=1800`, `catalog_version_no=202506291`,
+  `xlog_page_magic=0xD118`, `pgrc_format_version=1`) written by `initdb`,
+  validated by server startup (`--boot`/`--single`/`--check`), `preflight_upgrade.sh`,
+  and `pg_combinebackup`; malformed/incompatible markers fail closed with typed
+  FATAL, absent marker explicitly accepted as legacy/native PG18 baseline and
+  reported WARN by preflight. 7 preflight fixtures, 13 initdb/13+7
+  combinebackup/32 miscinit tests passed; bump rules in
+  `docs/architecture/format-and-upgrade-policy.md`.
+- **W98 `execexpr` safety burndown:** unsafe 463 -> 373, unwrap_expect
+  166 -> 1, panic 25 -> 6; typed internal errors for node/field/layout and
+  malformed JSON/XML/domain/aggregate paths, bounds-checked interpreter
+  step loop and centralized fcinfo/FmgrInfo accessors; 144 tests passed.
+- **W99 `bufmgr` storage-safety audit:** unsafe 114 -> 61, unwrap_expect
+  26 -> 4, panic 7 -> 4; lock-protected BufferDesc/strategy fields moved to
+  atomics, buffer table RAII/fallible partitions, localbuf RefCell, pin/owner/
+  checkpoint/IO-wait typed errors with rollback; 121 tests passed; fsync/PANIC
+  durability semantics unchanged.
+- **W100 built-in metrics:** opt-in `pgrust.instance_aux` now serves read-only
+  `GET /metrics` Prometheus text (matching `pgrust_instance_aux_*` contract,
+  mTLS policy preserved, non-GET 405, label escaping, status/probe/disk/role/
+  TLS metrics); 19 instaux lib tests + 10 monitoring tests passed; live e2e
+  with built server artifact and live Prometheus scrape still pending.
+- **Merged baseline (W96-W100):** scanned 4,442 files in 942 crates;
+  `unsafe=16,028`, `unwrap_expect=14,421`, `panic=1,133`,
+  `unimplemented_todo=0`; combined crate tests for execexpr/bufmgr/instaux/
+  elog/initdb/miscinit/pg_combinebackup and `main_main` postgres check passed.
