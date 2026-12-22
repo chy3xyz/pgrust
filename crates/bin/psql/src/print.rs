@@ -1,7 +1,7 @@
 //! Result rendering in psql's formats (print.c): aligned/wrapped (border
 //! 0/1/2, line styles ascii/old-ascii/unicode, newline/wrap markers),
-//! unaligned, csv, and the expanded (\x) variants. Widths are display widths
-//! (PQdsplen semantics) computed via the ported wchar crate.
+//! unaligned, csv, html, and the expanded (\x) variants. Widths are display
+//! widths (PQdsplen semantics) computed via the ported wchar crate.
 
 use std::io::Write;
 
@@ -9,7 +9,7 @@ pub const FORMAT_ALIGNED: u8 = 0;
 pub const FORMAT_UNALIGNED: u8 = 1;
 pub const FORMAT_CSV: u8 = 2;
 pub const FORMAT_WRAPPED: u8 = 3;
-/// CLI -H/--html placeholder: rejected before connecting; never rendered.
+/// HTML output format (-H/--html, \pset format html).
 pub const FORMAT_HTML: u8 = 4;
 
 #[derive(Clone)]
@@ -32,7 +32,7 @@ pub struct PrintOptions {
     pub columns: i32,
     /// "ascii", "old-ascii", or "unicode".
     pub linestyle: String,
-    /// HTML-only attributes; stored and reported, no effect on text output.
+    /// HTML table tag attributes (printed raw after `<table border="N"`).
     pub tableattr: Option<String>,
     pub numericlocale: bool,
     /// 0 = off, 1 = on (long output), 2 = always. No pager is implemented.
@@ -317,6 +317,12 @@ pub fn print_table(t: &Table, opt: &PrintOptions, out: &mut dyn Write) -> std::i
             print_csv_vertical(t, opt, out)
         } else {
             print_csv_text(t, opt, out)
+        }
+    } else if opt.format == FORMAT_HTML {
+        if opt.expanded == 1 {
+            print_html_vertical(t, opt, out)
+        } else {
+            print_html_text(t, opt, out)
         }
     } else if opt.expanded == 1 {
         print_aligned_vertical(t, opt, out)
@@ -1555,6 +1561,169 @@ fn print_csv_vertical(t: &Table, opt: &PrintOptions, out: &mut dyn Write) -> std
     Ok(())
 }
 
+/// html_escaped_print (fe_utils/print.c): escape HTML metacharacters,
+/// render newlines as `<br />\n`, and protect leading spaces (for EXPLAIN
+/// indentation) as `&nbsp;`. All other bytes, including UTF-8 and control
+/// bytes, are copied verbatim like C's `fputc` default branch.
+fn html_escaped_print(s: &str, out: &mut dyn Write) -> std::io::Result<()> {
+    let mut leading_space = true;
+    for &b in s.as_bytes() {
+        match b {
+            b'&' => out.write_all(b"&amp;")?,
+            b'<' => out.write_all(b"&lt;")?,
+            b'>' => out.write_all(b"&gt;")?,
+            b'\n' => out.write_all(b"<br />\n")?,
+            b'"' => out.write_all(b"&quot;")?,
+            b' ' => {
+                // Protect leading space, for EXPLAIN output.
+                if leading_space {
+                    out.write_all(b"&nbsp;")?;
+                } else {
+                    out.write_all(b" ")?;
+                }
+            }
+            _ => out.write_all(&[b])?,
+        }
+        if b != b' ' {
+            leading_space = false;
+        }
+    }
+    Ok(())
+}
+
+/// C print_html_*'s "is string only whitespace?" test: strspn(s, " \t") ==
+/// strlen(s), i.e. the string is empty or consists only of ASCII spaces/tabs.
+fn html_is_blank(s: &str) -> bool {
+    s.bytes().all(|b| b == b' ' || b == b'\t')
+}
+
+fn html_print_cell(s: &str, out: &mut dyn Write) -> std::io::Result<()> {
+    if html_is_blank(s) {
+        out.write_all(b"&nbsp; ")
+    } else {
+        html_escaped_print(s, out)
+    }
+}
+
+fn html_start_table(opt: &PrintOptions, out: &mut dyn Write) -> std::io::Result<()> {
+    // C stores border in an unsigned short and prints it with %d.
+    let border = opt.border as u16;
+    match &opt.tableattr {
+        Some(attr) => writeln!(out, "<table border=\"{border}\" {attr}>"),
+        None => writeln!(out, "<table border=\"{border}\">"),
+    }
+}
+
+fn html_title_and_caption(
+    t: &Table,
+    opt: &PrintOptions,
+    out: &mut dyn Write,
+) -> std::io::Result<()> {
+    if !opt.tuples_only {
+        if let Some(title) = &t.title {
+            out.write_all(b"  <caption>")?;
+            html_escaped_print(title, out)?;
+            out.write_all(b"</caption>\n")?;
+        }
+    }
+    Ok(())
+}
+
+fn html_footer_block(footers: &[String], out: &mut dyn Write) -> std::io::Result<()> {
+    out.write_all(b"<p>")?;
+    for f in footers {
+        html_escaped_print(f, out)?;
+        out.write_all(b"<br />\n")?;
+    }
+    out.write_all(b"</p>")
+}
+
+/// print_html_text (fe_utils/print.c).
+fn print_html_text(t: &Table, opt: &PrintOptions, out: &mut dyn Write) -> std::io::Result<()> {
+    let ncols = t.headers.len();
+    html_start_table(opt, out)?;
+    html_title_and_caption(t, opt, out)?;
+    if !opt.tuples_only {
+        out.write_all(b"  <tr>\n")?;
+        for h in &t.headers {
+            out.write_all(b"    <th align=\"center\">")?;
+            html_escaped_print(h, out)?;
+            out.write_all(b"</th>\n")?;
+        }
+        out.write_all(b"  </tr>\n")?;
+    }
+    for row in &t.cells {
+        out.write_all(b"  <tr valign=\"top\">\n")?;
+        for j in 0..ncols {
+            let align = if t.aligns.get(j) == Some(&'r') {
+                "right"
+            } else {
+                "left"
+            };
+            write!(out, "    <td align=\"{align}\">")?;
+            let v = row
+                .get(j)
+                .and_then(|c| c.as_deref())
+                .unwrap_or(&opt.null_string);
+            html_print_cell(v, out)?;
+            out.write_all(b"</td>\n")?;
+        }
+        out.write_all(b"  </tr>\n")?;
+    }
+    out.write_all(b"</table>\n")?;
+    if !opt.tuples_only {
+        if let Some(fs) = footers_with_default(t, opt) {
+            html_footer_block(&fs, out)?;
+        }
+    }
+    out.write_all(b"\n")
+}
+
+/// print_html_vertical (fe_utils/print.c). Note that unlike the horizontal
+/// HTML renderer it prints only explicitly-supplied footers (never the
+/// default "(N rows)" footer), matching C.
+fn print_html_vertical(t: &Table, opt: &PrintOptions, out: &mut dyn Write) -> std::io::Result<()> {
+    let ncols = t.headers.len();
+    html_start_table(opt, out)?;
+    html_title_and_caption(t, opt, out)?;
+    for (ri, row) in t.cells.iter().enumerate() {
+        if !opt.tuples_only {
+            write!(
+                out,
+                "\n  <tr><td colspan=\"2\" align=\"center\">Record {}</td></tr>\n",
+                ri + 1
+            )?;
+        } else {
+            out.write_all(b"\n  <tr><td colspan=\"2\">&nbsp;</td></tr>\n")?;
+        }
+        for j in 0..ncols {
+            out.write_all(b"  <tr valign=\"top\">\n    <th>")?;
+            let h = t.headers.get(j).map(String::as_str).unwrap_or("");
+            html_escaped_print(h, out)?;
+            out.write_all(b"</th>\n")?;
+            let align = if t.aligns.get(j) == Some(&'r') {
+                "right"
+            } else {
+                "left"
+            };
+            write!(out, "    <td align=\"{align}\">")?;
+            let v = row
+                .get(j)
+                .and_then(|c| c.as_deref())
+                .unwrap_or(&opt.null_string);
+            html_print_cell(v, out)?;
+            out.write_all(b"</td>\n  </tr>\n")?;
+        }
+    }
+    out.write_all(b"</table>\n")?;
+    if !opt.tuples_only {
+        if let Some(fs) = &t.footers {
+            html_footer_block(fs, out)?;
+        }
+    }
+    out.write_all(b"\n")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2011,5 +2180,211 @@ mod tests {
             ..PrintOptions::default()
         };
         assert_eq!(render(&t, &opt), "* Record 1\nab+ xx\nc  \na + yyyyyyyy\nbc \nn   1\n* Record 2\nab+ 日本\nc  \na + (null)\nbc \nn   22\n* Record 3\nab+ longtext\nc  \na + β\nbc \nn   3\n\n", "L");
+    }
+
+    #[test]
+    fn html_escaped_print_matches_c_rules() {
+        let mut out = Vec::new();
+        html_escaped_print("a&<>\"b", &mut out).unwrap();
+        assert_eq!(out, b"a&amp;&lt;&gt;&quot;b");
+        out.clear();
+        html_escaped_print("  <foo>\n<bar>", &mut out).unwrap();
+        assert_eq!(out, b"&nbsp;&nbsp;&lt;foo&gt;<br />\n&lt;bar&gt;");
+        out.clear();
+        // Only leading ASCII spaces become &nbsp;; interior/trailing stay.
+        html_escaped_print("a  b ", &mut out).unwrap();
+        assert_eq!(out, b"a  b ");
+        out.clear();
+        // A tab stops leading-space protection and is emitted raw like C.
+        html_escaped_print(" \tX", &mut out).unwrap();
+        assert_eq!(out, b"&nbsp;\tX");
+        out.clear();
+        // UTF-8 bytes and control bytes pass through unchanged.
+        html_escaped_print("日本 β\x01\r", &mut out).unwrap();
+        assert_eq!(out, "日本 β\x01\r".as_bytes());
+    }
+
+    #[test]
+    fn html_text_renders_table_title_tableattr_null_and_footer() {
+        let mut t = two_by_two();
+        t.title = Some("T & <t>".into());
+        t.aligns = vec!['r', 'l'];
+        let opt = PrintOptions {
+            format: FORMAT_HTML,
+            tableattr: Some("class=\"x\" id=y".into()),
+            ..PrintOptions::default()
+        };
+        assert_eq!(
+            render(&t, &opt),
+            "<table border=\"1\" class=\"x\" id=y>\n  <caption>T &amp; &lt;t&gt;</caption>\n  <tr>\n    <th align=\"center\">a</th>\n    <th align=\"center\">b</th>\n  </tr>\n  <tr valign=\"top\">\n    <td align=\"right\">1</td>\n    <td align=\"left\">&nbsp; </td>\n  </tr>\n  <tr valign=\"top\">\n    <td align=\"right\">2</td>\n    <td align=\"left\">x</td>\n  </tr>\n</table>\n<p>(2 rows)<br />\n</p>\n"
+        );
+        // Border is emitted as C's unsigned short value, not clamped to 2.
+        let opt = PrintOptions {
+            format: FORMAT_HTML,
+            border: 3,
+            null_string: "(null)".into(),
+            ..PrintOptions::default()
+        };
+        let s = render(&t, &opt);
+        assert!(s.starts_with("<table border=\"3\">\n"), "{s}");
+        assert!(s.contains("<td align=\"left\">(null)</td>\n"), "{s}");
+        let opt = PrintOptions {
+            format: FORMAT_HTML,
+            border: -1,
+            ..PrintOptions::default()
+        };
+        assert!(render(&t, &opt).starts_with("<table border=\"65535\">\n"));
+    }
+
+    #[test]
+    fn html_text_escapes_cells_whitespace_and_utf8() {
+        let t = Table {
+            title: None,
+            headers: vec!["h&<>\"".into(), "sp".into()],
+            aligns: vec!['l', 'l'],
+            cells: vec![
+                vec![Some("  <foo>\n<bar>".into()), Some("   ".into())],
+                vec![Some("日本 β".into()), Some("\t".into())],
+                vec![Some(" lead".into()), Some("a  b".into())],
+            ],
+            footers: None,
+        };
+        let opt = PrintOptions {
+            format: FORMAT_HTML,
+            ..PrintOptions::default()
+        };
+        assert_eq!(
+            render(&t, &opt),
+            "<table border=\"1\">\n  <tr>\n    <th align=\"center\">h&amp;&lt;&gt;&quot;</th>\n    <th align=\"center\">sp</th>\n  </tr>\n  <tr valign=\"top\">\n    <td align=\"left\">&nbsp;&nbsp;&lt;foo&gt;<br />\n&lt;bar&gt;</td>\n    <td align=\"left\">&nbsp; </td>\n  </tr>\n  <tr valign=\"top\">\n    <td align=\"left\">日本 β</td>\n    <td align=\"left\">&nbsp; </td>\n  </tr>\n  <tr valign=\"top\">\n    <td align=\"left\">&nbsp;lead</td>\n    <td align=\"left\">a  b</td>\n  </tr>\n</table>\n<p>(3 rows)<br />\n</p>\n"
+        );
+    }
+
+    #[test]
+    fn html_text_tuples_only_footer_off_footers_and_empty_result() {
+        let mut t = two_by_two();
+        t.title = Some("Title".into());
+        let opt = PrintOptions {
+            format: FORMAT_HTML,
+            tuples_only: true,
+            ..PrintOptions::default()
+        };
+        assert_eq!(
+            render(&t, &opt),
+            "<table border=\"1\">\n  <tr valign=\"top\">\n    <td align=\"left\">1</td>\n    <td align=\"left\">&nbsp; </td>\n  </tr>\n  <tr valign=\"top\">\n    <td align=\"left\">2</td>\n    <td align=\"left\">x</td>\n  </tr>\n</table>\n\n"
+        );
+        let opt = PrintOptions {
+            format: FORMAT_HTML,
+            default_footer: false,
+            ..PrintOptions::default()
+        };
+        let s = render(&t, &opt);
+        assert!(s.contains("  <caption>Title</caption>\n"), "{s}");
+        assert!(s.ends_with("</table>\n\n"), "{s}");
+        assert!(!s.contains("<p>"), "{s}");
+
+        t.footers = Some(vec!["F & <f>".into(), "G".into()]);
+        let s = render(&t, &opt);
+        assert!(
+            s.ends_with("</table>\n<p>F &amp; &lt;f&gt;<br />\nG<br />\n</p>\n"),
+            "{s}"
+        );
+
+        let empty = Table {
+            title: None,
+            headers: vec!["a".into(), "b".into()],
+            aligns: vec!['l', 'l'],
+            cells: vec![],
+            footers: None,
+        };
+        let opt = PrintOptions {
+            format: FORMAT_HTML,
+            ..PrintOptions::default()
+        };
+        assert_eq!(
+            render(&empty, &opt),
+            "<table border=\"1\">\n  <tr>\n    <th align=\"center\">a</th>\n    <th align=\"center\">b</th>\n  </tr>\n</table>\n<p>(0 rows)<br />\n</p>\n"
+        );
+        let opt = PrintOptions {
+            format: FORMAT_HTML,
+            tuples_only: true,
+            ..PrintOptions::default()
+        };
+        assert_eq!(render(&empty, &opt), "<table border=\"1\">\n</table>\n\n");
+    }
+
+    #[test]
+    fn html_vertical_renders_records_tuples_only_and_explicit_footers() {
+        let mut t = two_by_two();
+        t.title = Some("T&".into());
+        let opt = PrintOptions {
+            format: FORMAT_HTML,
+            expanded: 1,
+            null_string: "(null)".into(),
+            tableattr: Some("id=\"t\"".into()),
+            ..PrintOptions::default()
+        };
+        assert_eq!(
+            render(&t, &opt),
+            "<table border=\"1\" id=\"t\">\n  <caption>T&amp;</caption>\n\n  <tr><td colspan=\"2\" align=\"center\">Record 1</td></tr>\n  <tr valign=\"top\">\n    <th>a</th>\n    <td align=\"left\">1</td>\n  </tr>\n  <tr valign=\"top\">\n    <th>b</th>\n    <td align=\"left\">(null)</td>\n  </tr>\n\n  <tr><td colspan=\"2\" align=\"center\">Record 2</td></tr>\n  <tr valign=\"top\">\n    <th>a</th>\n    <td align=\"left\">2</td>\n  </tr>\n  <tr valign=\"top\">\n    <th>b</th>\n    <td align=\"left\">x</td>\n  </tr>\n</table>\n\n"
+        );
+        let opt = PrintOptions {
+            format: FORMAT_HTML,
+            expanded: 1,
+            tuples_only: true,
+            ..PrintOptions::default()
+        };
+        let s = render(&t, &opt);
+        assert!(!s.contains("<caption>"), "{s}");
+        assert!(!s.contains("Record 1"), "{s}");
+        assert!(
+            s.contains("<tr><td colspan=\"2\">&nbsp;</td></tr>\n"),
+            "{s}"
+        );
+        assert!(s.contains("    <th>a</th>\n"), "{s}");
+
+        // Vertical HTML ignores the default footer, prints explicit footers.
+        t.footers = Some(vec!["Owned by: x & y".into()]);
+        let opt = PrintOptions {
+            format: FORMAT_HTML,
+            expanded: 1,
+            ..PrintOptions::default()
+        };
+        let s = render(&t, &opt);
+        assert!(
+            s.ends_with("</table>\n<p>Owned by: x &amp; y<br />\n</p>\n"),
+            "{s}"
+        );
+        t.footers = None;
+        let s = render(&t, &opt);
+        assert!(s.ends_with("</table>\n\n"), "{s}");
+        assert!(!s.contains("(2 rows)"), "{s}");
+
+        // expanded auto stays horizontal for HTML (C dispatch only checks == 1).
+        let opt = PrintOptions {
+            format: FORMAT_HTML,
+            expanded: 2,
+            columns: 1,
+            ..PrintOptions::default()
+        };
+        let s = render(&t, &opt);
+        assert!(
+            s.starts_with("<table border=\"1\">\n  <caption>T&amp;</caption>\n  <tr>\n"),
+            "{s}"
+        );
+        assert!(!s.contains("Record 1"), "{s}");
+
+        let empty = Table {
+            title: None,
+            headers: vec!["a".into()],
+            aligns: vec!['l'],
+            cells: vec![],
+            footers: None,
+        };
+        let opt = PrintOptions {
+            format: FORMAT_HTML,
+            expanded: 1,
+            ..PrintOptions::default()
+        };
+        assert_eq!(render(&empty, &opt), "<table border=\"1\">\n</table>\n\n");
     }
 }

@@ -566,16 +566,17 @@ fn do_pset_impl(
                         "unaligned" => popt.format = print::FORMAT_UNALIGNED,
                         "csv" => popt.format = print::FORMAT_CSV,
                         "wrapped" => popt.format = print::FORMAT_WRAPPED,
+                        "html" => popt.format = print::FORMAT_HTML,
                         name => {
                             errors.push(format!(
-                                "\\pset: format \"{name}\" is not supported by this psql port (supported formats: aligned, csv, unaligned, wrapped)"
+                                "\\pset: format \"{name}\" is not supported by this psql port (supported formats: aligned, csv, html, unaligned, wrapped)"
                             ));
                             return false;
                         }
                     }
                 } else if ci_prefix("latex-longtable", v) {
                     errors.push(
-                        "\\pset: format \"latex-longtable\" is not supported by this psql port (supported formats: aligned, csv, unaligned, wrapped)"
+                        "\\pset: format \"latex-longtable\" is not supported by this psql port (supported formats: aligned, csv, html, unaligned, wrapped)"
                             .to_string(),
                     );
                     return false;
@@ -1200,10 +1201,12 @@ mod tests {
     #[test]
     fn do_pset_rejects_unsupported_or_invalid_values() {
         let mut p = PrintOptions::default();
-        assert!(!do_pset(&mut p, "format", Some("html"), true));
-        assert_eq!(p.format, print::FORMAT_ALIGNED);
+        assert!(do_pset(&mut p, "format", Some("html"), true));
+        assert_eq!(p.format, print::FORMAT_HTML);
+        assert_eq!(pset_value_string("format", &p), "html");
         assert!(!do_pset(&mut p, "format", Some("asciidoc"), true));
-        assert_eq!(p.format, print::FORMAT_ALIGNED);
+        assert_eq!(p.format, print::FORMAT_HTML);
+        assert!(do_pset(&mut p, "format", Some("aligned"), true));
         assert!(!do_pset(&mut p, "format", Some("a"), true));
         assert!(!do_pset(&mut p, "linestyle", Some("bogus"), true));
         assert_eq!(p.linestyle, "ascii");
