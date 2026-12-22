@@ -143,6 +143,7 @@ fn reservation_layout(geo: &Geometry) -> Option<ReservationLayout> {
 }
 
 /// SAFETY boundary for sysconf(3): reads a process/system constant.
+#[allow(clippy::useless_conversion)] // c_long is i32 on wasm32, i64 on Linux/macOS
 fn sysconf(name: libc::c_int) -> i64 {
     // SAFETY: sysconf has no pointer arguments; `name` is one of libc's
     // _SC_* constants.
