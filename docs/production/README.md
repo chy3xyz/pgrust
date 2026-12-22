@@ -251,7 +251,7 @@ and the release/signing workflow still have no executed-run evidence here.
   (`pagepool-tsan`, all 34 default targets / 109 test executions passing in
   126 s fresh container, no TSan reports; W84 fixed W83-F1/F2 and promoted
   `pagepool_suite_a` and `global_alloc`); local evidence is macOS arm64 host
-  + Linux arm64 Docker, and hosted quality-gates run **51167866738** is green
+  + Linux arm64 Docker, and hosted quality-gates run **51167866738** is green (later runs recorded in GOALS)
   with all extended lanes (104-test loom, 6-model shuttle, 27-test Miri,
   Docker ASan `pg_qsort`+`waiter`, TSan `waiter`+34-target pagepool; W89
   fixed the Linux x86_64 TSan TLS teardown failure after run 51079563893).

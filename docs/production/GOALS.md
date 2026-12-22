@@ -1006,3 +1006,53 @@ documented suspend gap and should be rerun on a wake-locked host for G3.
   after `long-soak-meta.json` says `status=completed`. Details:
   `docs/production/soak-linux-results.md` (“W133 24h Linux soak (in progress)”)
   and `docs/production/soak-and-connection-testing.md`.
+
+### Item 6 follow-up W133–W138 (2026-12-23)
+
+- **W133 long soak + memory stabilization:** added `scripts/soak/soak_long.sh`
+  (24-72h wrapper, checkpoints/status/collect/dry-run) and
+  `linux_container_soak.sh`; started detached 24h 5k-idle Linux soak
+  `w133-soak-24h` from a fresh fast-profile artifact on 4631bbd4d7. At ~1h23m
+  wall (latest checkpoint elapsed 4800s, 130 samples): 5,000/5,000 conns,
+  5,049 threads, 0 errors/timeouts/cancels/sampler/server errors, hold-median
+  **0.9788 MB/conn** RSS/PSS (peak 1.0165), slope -38.3 MB/h R² 0.03,
+  checkpoint PASS; detected 960s host/VM suspend gap (`max_gap_s=960`,
+  `missed_intervals~31`), so final 24h result pending and a clean wake-locked
+  host rerun is still required. Container remains running; output at
+  `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w133-soak/out-24h/`.
+- **W134 experimental live-drill CI:** added
+  `.github/workflows/experimental-live-drills.yml` (weekly + dispatch inputs
+  self_pitr/replication/split_brain; fast-profile artifact build; `postgres:18`
+  non-root network-off containers; experimental_report.py fail-closed JSON/SKIP
+  checks) and wired `test_pitr_drill.sh` + `test_replication_drills.sh` into
+  `script-dry-runs`. Hosted run **51173102611** on c6ab4aca7a **success**:
+  build artifact + gated self-PITR + gated replication TLS/SCRAM promotion +
+  split-brain jobs all green (still explicitly experimental, not production
+  evidence).
+- **W135 columnar checksum verification:** `pg_checksums --check` now validates
+  pgrcolumnar table dir CRC/structure through `pgrc_format`
+  (CURRENT/manifest/parts/sidecars/sections/run files/runrev/rowid/segext/
+  bankstats), skips staging/aux, refuses v0.3 `V1_MAGIC`, never mutates
+  columnar files in enable/disable; 9 unit + 24 CLI tests; live PASS on fresh
+  and heap+index+`pgrcolumnar`+by-reference archive clusters (982 files/2903
+  blocks/34 columnar files/0 bad) with corrupt part/manifest/v0.3 negatives
+  exiting 1.
+- **W136/W138 test health:** fixed documented pre-existing failures in
+  gravity_lowerv4 (641 passed), gravity_exec (299 lib + 3 standalone + 150
+  suite), gravity_hosts (141 lib + suites), gravity_expr (30 lib + suite),
+  gravity_driver (142 lib + 355 suite; spill 14/14) and nodes/abi breaker
+  (`gravity_abi` dense partition `max_cap`, `WindowAgg`/`TidScan`/
+  `TidRangeScan` plan variants registered, exec workarounds removed);
+  `gravity_decompose` generator now rustfmt-formats `procfacts.rs` and
+  `procfacts_is_the_generators_output` passes.
+- **W137 release dry-run hosted:** added `.github/workflows/release-dry-run.yml`
+  + shared `scripts/release/smoke_release_tarball.sh`; fixed hosted workflow
+  bugs (container default shell -> bash, `ldd|head` SIGPIPE under pipefail,
+  git safe.directory in container packaging step) in both release workflows.
+  Hosted **Release dry-run run 51184393648** on 4dc442e2ae **success**:
+  preflight, pinned supply-chain audit + source SBOM, Linux x86_64 dist build of
+  all six binaries with <=GLIBC_2.34 check, packaging, unpacked smoke, and
+  deterministic assemble/verify bundle all passed; no release/signing/
+  attestation was performed.
+- **Hosted CI/Wasm (ef330eda20):** CI 51185730195 **success**, Wasm 51185730173
+  **success** (W133-W138 merged tree).
