@@ -981,3 +981,48 @@ passed. Dependent compile checks passed for `nodes_core`, `readfuncs`,
 39 -> 1, `files` 15 -> 16 for `src/variants.rs`) and totals
 (`15705 -> 15322`, `14378 -> 14340`); concurrent W106/W107 baseline updates
 may need totals rebased at merge.
+
+## W113 dict_snowball transpiled stemmer safety (2026-12-23)
+
+Focused audit on branch `swarm/w113-snowball-safety` inside
+`crates/backend/snowball/dict_snowball/**` only (doc and baseline changes
+scoped to this section). Full category inventory, safety arguments, helper
+notes, and validation are in
+[`docs/production/unsafe-audit-pilot.md`](../production/unsafe-audit-pilot.md#w113-dict_snowball-transpiled-stemmer-safety-2026-12-23).
+
+| Crate | Metric | Before | After | Delta |
+| --- | --- | ---: | ---: | ---: |
+| `crates/backend/snowball/dict_snowball` | `unsafe_count` | 1244 | 731 | -513 |
+| `crates/backend/snowball/dict_snowball` | `unwrap_expect` | 1 | 0 | -1 |
+| **Totals** | `unsafe_count` | 15298 | 14785 | -513 |
+| **Totals** | `unwrap_expect` | 14339 | 14338 | -1 |
+| **Totals** | `panic` | 1130 | 1130 | 0 |
+| **Totals** | `unimplemented_todo` | 0 | 0 | 0 |
+
+The reduction removes 405 unnecessary `unsafe { ... }` wrappers around
+generated `static mut a_N: [among; N]` array initializers (plain literals of
+static symbol arrays and `&raw const` pointers; no unsafe operation), so all
+48 generated stemmer files have zero unsafe blocks and only their C-translated
+`unsafe fn` declarations remain (671). In `utilities.rs` (135 -> 30) it adds
+safe slice-based `sym_cmp` and UTF-8 decoders `get_utf8`/`get_b_utf8`, a
+shared grouping-bit mask helper, a safe `create_s`, negative-size/zero-length
+guards in `eq_s`/`eq_s_b`, callback-safe `find_among`/`find_among_b`
+(`Option` match instead of `unwrap_unchecked`), and `# Safety` docs with one
+boundary per remaining unsafe fn. `api.rs` (8 -> 6) rejects negative env sizes
+and documents one block per C entry point; `mem.rs` (6 -> 5) shares the
+allocation helper and replaces `layout_for(...).expect(...)` with checked
+`Option<Layout>` returning null on overflow (removing the crate's last
+`unwrap_expect`). Seven targeted tests cover UTF-8 forward/backward edge
+cases, grouping masks, byte compare, env buffer round-trips, negative sizes,
+layout overflow, and `find_among`/`find_among_b` cursor updates; all 8 existing
+language/reference oracle tests stay green.
+
+Validation (offline, locked, crate-local): `cargo test --locked --offline -p
+dict_snowball` passed 15/15; `cargo check --locked --offline -p dict_snowball
+--all-targets` and `cargo clippy --locked --offline -p dict_snowball --lib
+--no-deps -- -D warnings` clean; `cargo fmt -p dict_snowball -- --check`,
+`cargo metadata --locked --no-deps`, `git diff --check`, and
+`security_ratchet.py --check/--update/--check/--self-test` (26 checks)
+passed. Baseline diff touches only `crates/backend/snowball/dict_snowball`
+(`unsafe_count` 1244 -> 731, `unwrap_expect` 1 -> 0) and totals
+(`15298 -> 14785`, `14339 -> 14338`).

@@ -47,142 +47,136 @@ static mut s_0_10: [symbol; 2] = [
     0xc3 as ::core::ffi::c_int as symbol,
     0xbc as ::core::ffi::c_int as symbol,
 ];
-static mut a_0: [among; 11] = unsafe {
-    [
-        among {
-            s_size: 0 as ::core::ffi::c_int,
-            s: ::core::ptr::null::<symbol>(),
-            substring_i: -(1 as ::core::ffi::c_int),
-            result: 6 as ::core::ffi::c_int,
-            function: None,
-        },
-        among {
-            s_size: 2 as ::core::ffi::c_int,
-            s: &raw const s_0_1 as *const symbol,
-            substring_i: 0 as ::core::ffi::c_int,
-            result: 1 as ::core::ffi::c_int,
-            function: None,
-        },
-        among {
-            s_size: 2 as ::core::ffi::c_int,
-            s: &raw const s_0_2 as *const symbol,
-            substring_i: 0 as ::core::ffi::c_int,
-            result: 1 as ::core::ffi::c_int,
-            function: None,
-        },
-        among {
-            s_size: 2 as ::core::ffi::c_int,
-            s: &raw const s_0_3 as *const symbol,
-            substring_i: 0 as ::core::ffi::c_int,
-            result: 2 as ::core::ffi::c_int,
-            function: None,
-        },
-        among {
-            s_size: 2 as ::core::ffi::c_int,
-            s: &raw const s_0_4 as *const symbol,
-            substring_i: 0 as ::core::ffi::c_int,
-            result: 2 as ::core::ffi::c_int,
-            function: None,
-        },
-        among {
-            s_size: 2 as ::core::ffi::c_int,
-            s: &raw const s_0_5 as *const symbol,
-            substring_i: 0 as ::core::ffi::c_int,
-            result: 3 as ::core::ffi::c_int,
-            function: None,
-        },
-        among {
-            s_size: 2 as ::core::ffi::c_int,
-            s: &raw const s_0_6 as *const symbol,
-            substring_i: 0 as ::core::ffi::c_int,
-            result: 3 as ::core::ffi::c_int,
-            function: None,
-        },
-        among {
-            s_size: 2 as ::core::ffi::c_int,
-            s: &raw const s_0_7 as *const symbol,
-            substring_i: 0 as ::core::ffi::c_int,
-            result: 4 as ::core::ffi::c_int,
-            function: None,
-        },
-        among {
-            s_size: 2 as ::core::ffi::c_int,
-            s: &raw const s_0_8 as *const symbol,
-            substring_i: 0 as ::core::ffi::c_int,
-            result: 4 as ::core::ffi::c_int,
-            function: None,
-        },
-        among {
-            s_size: 2 as ::core::ffi::c_int,
-            s: &raw const s_0_9 as *const symbol,
-            substring_i: 0 as ::core::ffi::c_int,
-            result: 5 as ::core::ffi::c_int,
-            function: None,
-        },
-        among {
-            s_size: 2 as ::core::ffi::c_int,
-            s: &raw const s_0_10 as *const symbol,
-            substring_i: 0 as ::core::ffi::c_int,
-            result: 5 as ::core::ffi::c_int,
-            function: None,
-        },
-    ]
-};
+static mut a_0: [among; 11] = [
+    among {
+        s_size: 0 as ::core::ffi::c_int,
+        s: ::core::ptr::null::<symbol>(),
+        substring_i: -(1 as ::core::ffi::c_int),
+        result: 6 as ::core::ffi::c_int,
+        function: None,
+    },
+    among {
+        s_size: 2 as ::core::ffi::c_int,
+        s: &raw const s_0_1 as *const symbol,
+        substring_i: 0 as ::core::ffi::c_int,
+        result: 1 as ::core::ffi::c_int,
+        function: None,
+    },
+    among {
+        s_size: 2 as ::core::ffi::c_int,
+        s: &raw const s_0_2 as *const symbol,
+        substring_i: 0 as ::core::ffi::c_int,
+        result: 1 as ::core::ffi::c_int,
+        function: None,
+    },
+    among {
+        s_size: 2 as ::core::ffi::c_int,
+        s: &raw const s_0_3 as *const symbol,
+        substring_i: 0 as ::core::ffi::c_int,
+        result: 2 as ::core::ffi::c_int,
+        function: None,
+    },
+    among {
+        s_size: 2 as ::core::ffi::c_int,
+        s: &raw const s_0_4 as *const symbol,
+        substring_i: 0 as ::core::ffi::c_int,
+        result: 2 as ::core::ffi::c_int,
+        function: None,
+    },
+    among {
+        s_size: 2 as ::core::ffi::c_int,
+        s: &raw const s_0_5 as *const symbol,
+        substring_i: 0 as ::core::ffi::c_int,
+        result: 3 as ::core::ffi::c_int,
+        function: None,
+    },
+    among {
+        s_size: 2 as ::core::ffi::c_int,
+        s: &raw const s_0_6 as *const symbol,
+        substring_i: 0 as ::core::ffi::c_int,
+        result: 3 as ::core::ffi::c_int,
+        function: None,
+    },
+    among {
+        s_size: 2 as ::core::ffi::c_int,
+        s: &raw const s_0_7 as *const symbol,
+        substring_i: 0 as ::core::ffi::c_int,
+        result: 4 as ::core::ffi::c_int,
+        function: None,
+    },
+    among {
+        s_size: 2 as ::core::ffi::c_int,
+        s: &raw const s_0_8 as *const symbol,
+        substring_i: 0 as ::core::ffi::c_int,
+        result: 4 as ::core::ffi::c_int,
+        function: None,
+    },
+    among {
+        s_size: 2 as ::core::ffi::c_int,
+        s: &raw const s_0_9 as *const symbol,
+        substring_i: 0 as ::core::ffi::c_int,
+        result: 5 as ::core::ffi::c_int,
+        function: None,
+    },
+    among {
+        s_size: 2 as ::core::ffi::c_int,
+        s: &raw const s_0_10 as *const symbol,
+        substring_i: 0 as ::core::ffi::c_int,
+        result: 5 as ::core::ffi::c_int,
+        function: None,
+    },
+];
 static mut s_1_1: [symbol; 1] = ['I' as i32 as symbol];
 static mut s_1_2: [symbol; 1] = ['Y' as i32 as symbol];
-static mut a_1: [among; 3] = unsafe {
-    [
-        among {
-            s_size: 0 as ::core::ffi::c_int,
-            s: ::core::ptr::null::<symbol>(),
-            substring_i: -(1 as ::core::ffi::c_int),
-            result: 3 as ::core::ffi::c_int,
-            function: None,
-        },
-        among {
-            s_size: 1 as ::core::ffi::c_int,
-            s: &raw const s_1_1 as *const symbol,
-            substring_i: 0 as ::core::ffi::c_int,
-            result: 2 as ::core::ffi::c_int,
-            function: None,
-        },
-        among {
-            s_size: 1 as ::core::ffi::c_int,
-            s: &raw const s_1_2 as *const symbol,
-            substring_i: 0 as ::core::ffi::c_int,
-            result: 1 as ::core::ffi::c_int,
-            function: None,
-        },
-    ]
-};
+static mut a_1: [among; 3] = [
+    among {
+        s_size: 0 as ::core::ffi::c_int,
+        s: ::core::ptr::null::<symbol>(),
+        substring_i: -(1 as ::core::ffi::c_int),
+        result: 3 as ::core::ffi::c_int,
+        function: None,
+    },
+    among {
+        s_size: 1 as ::core::ffi::c_int,
+        s: &raw const s_1_1 as *const symbol,
+        substring_i: 0 as ::core::ffi::c_int,
+        result: 2 as ::core::ffi::c_int,
+        function: None,
+    },
+    among {
+        s_size: 1 as ::core::ffi::c_int,
+        s: &raw const s_1_2 as *const symbol,
+        substring_i: 0 as ::core::ffi::c_int,
+        result: 1 as ::core::ffi::c_int,
+        function: None,
+    },
+];
 static mut s_2_0: [symbol; 2] = ['d' as i32 as symbol, 'd' as i32 as symbol];
 static mut s_2_1: [symbol; 2] = ['k' as i32 as symbol, 'k' as i32 as symbol];
 static mut s_2_2: [symbol; 2] = ['t' as i32 as symbol, 't' as i32 as symbol];
-static mut a_2: [among; 3] = unsafe {
-    [
-        among {
-            s_size: 2 as ::core::ffi::c_int,
-            s: &raw const s_2_0 as *const symbol,
-            substring_i: -(1 as ::core::ffi::c_int),
-            result: -(1 as ::core::ffi::c_int),
-            function: None,
-        },
-        among {
-            s_size: 2 as ::core::ffi::c_int,
-            s: &raw const s_2_1 as *const symbol,
-            substring_i: -(1 as ::core::ffi::c_int),
-            result: -(1 as ::core::ffi::c_int),
-            function: None,
-        },
-        among {
-            s_size: 2 as ::core::ffi::c_int,
-            s: &raw const s_2_2 as *const symbol,
-            substring_i: -(1 as ::core::ffi::c_int),
-            result: -(1 as ::core::ffi::c_int),
-            function: None,
-        },
-    ]
-};
+static mut a_2: [among; 3] = [
+    among {
+        s_size: 2 as ::core::ffi::c_int,
+        s: &raw const s_2_0 as *const symbol,
+        substring_i: -(1 as ::core::ffi::c_int),
+        result: -(1 as ::core::ffi::c_int),
+        function: None,
+    },
+    among {
+        s_size: 2 as ::core::ffi::c_int,
+        s: &raw const s_2_1 as *const symbol,
+        substring_i: -(1 as ::core::ffi::c_int),
+        result: -(1 as ::core::ffi::c_int),
+        function: None,
+    },
+    among {
+        s_size: 2 as ::core::ffi::c_int,
+        s: &raw const s_2_2 as *const symbol,
+        substring_i: -(1 as ::core::ffi::c_int),
+        result: -(1 as ::core::ffi::c_int),
+        function: None,
+    },
+];
 static mut s_3_0: [symbol; 3] = [
     'e' as i32 as symbol,
     'n' as i32 as symbol,
@@ -198,45 +192,43 @@ static mut s_3_3: [symbol; 5] = [
     'n' as i32 as symbol,
 ];
 static mut s_3_4: [symbol; 1] = ['s' as i32 as symbol];
-static mut a_3: [among; 5] = unsafe {
-    [
-        among {
-            s_size: 3 as ::core::ffi::c_int,
-            s: &raw const s_3_0 as *const symbol,
-            substring_i: -(1 as ::core::ffi::c_int),
-            result: 2 as ::core::ffi::c_int,
-            function: None,
-        },
-        among {
-            s_size: 2 as ::core::ffi::c_int,
-            s: &raw const s_3_1 as *const symbol,
-            substring_i: -(1 as ::core::ffi::c_int),
-            result: 3 as ::core::ffi::c_int,
-            function: None,
-        },
-        among {
-            s_size: 2 as ::core::ffi::c_int,
-            s: &raw const s_3_2 as *const symbol,
-            substring_i: -(1 as ::core::ffi::c_int),
-            result: 2 as ::core::ffi::c_int,
-            function: None,
-        },
-        among {
-            s_size: 5 as ::core::ffi::c_int,
-            s: &raw const s_3_3 as *const symbol,
-            substring_i: 2 as ::core::ffi::c_int,
-            result: 1 as ::core::ffi::c_int,
-            function: None,
-        },
-        among {
-            s_size: 1 as ::core::ffi::c_int,
-            s: &raw const s_3_4 as *const symbol,
-            substring_i: -(1 as ::core::ffi::c_int),
-            result: 3 as ::core::ffi::c_int,
-            function: None,
-        },
-    ]
-};
+static mut a_3: [among; 5] = [
+    among {
+        s_size: 3 as ::core::ffi::c_int,
+        s: &raw const s_3_0 as *const symbol,
+        substring_i: -(1 as ::core::ffi::c_int),
+        result: 2 as ::core::ffi::c_int,
+        function: None,
+    },
+    among {
+        s_size: 2 as ::core::ffi::c_int,
+        s: &raw const s_3_1 as *const symbol,
+        substring_i: -(1 as ::core::ffi::c_int),
+        result: 3 as ::core::ffi::c_int,
+        function: None,
+    },
+    among {
+        s_size: 2 as ::core::ffi::c_int,
+        s: &raw const s_3_2 as *const symbol,
+        substring_i: -(1 as ::core::ffi::c_int),
+        result: 2 as ::core::ffi::c_int,
+        function: None,
+    },
+    among {
+        s_size: 5 as ::core::ffi::c_int,
+        s: &raw const s_3_3 as *const symbol,
+        substring_i: 2 as ::core::ffi::c_int,
+        result: 1 as ::core::ffi::c_int,
+        function: None,
+    },
+    among {
+        s_size: 1 as ::core::ffi::c_int,
+        s: &raw const s_3_4 as *const symbol,
+        substring_i: -(1 as ::core::ffi::c_int),
+        result: 3 as ::core::ffi::c_int,
+        function: None,
+    },
+];
 static mut s_4_0: [symbol; 3] = [
     'e' as i32 as symbol,
     'n' as i32 as symbol,
@@ -265,88 +257,84 @@ static mut s_4_5: [symbol; 3] = [
     'a' as i32 as symbol,
     'r' as i32 as symbol,
 ];
-static mut a_4: [among; 6] = unsafe {
-    [
-        among {
-            s_size: 3 as ::core::ffi::c_int,
-            s: &raw const s_4_0 as *const symbol,
-            substring_i: -(1 as ::core::ffi::c_int),
-            result: 1 as ::core::ffi::c_int,
-            function: None,
-        },
-        among {
-            s_size: 2 as ::core::ffi::c_int,
-            s: &raw const s_4_1 as *const symbol,
-            substring_i: -(1 as ::core::ffi::c_int),
-            result: 2 as ::core::ffi::c_int,
-            function: None,
-        },
-        among {
-            s_size: 3 as ::core::ffi::c_int,
-            s: &raw const s_4_2 as *const symbol,
-            substring_i: -(1 as ::core::ffi::c_int),
-            result: 1 as ::core::ffi::c_int,
-            function: None,
-        },
-        among {
-            s_size: 4 as ::core::ffi::c_int,
-            s: &raw const s_4_3 as *const symbol,
-            substring_i: -(1 as ::core::ffi::c_int),
-            result: 3 as ::core::ffi::c_int,
-            function: None,
-        },
-        among {
-            s_size: 4 as ::core::ffi::c_int,
-            s: &raw const s_4_4 as *const symbol,
-            substring_i: -(1 as ::core::ffi::c_int),
-            result: 4 as ::core::ffi::c_int,
-            function: None,
-        },
-        among {
-            s_size: 3 as ::core::ffi::c_int,
-            s: &raw const s_4_5 as *const symbol,
-            substring_i: -(1 as ::core::ffi::c_int),
-            result: 5 as ::core::ffi::c_int,
-            function: None,
-        },
-    ]
-};
+static mut a_4: [among; 6] = [
+    among {
+        s_size: 3 as ::core::ffi::c_int,
+        s: &raw const s_4_0 as *const symbol,
+        substring_i: -(1 as ::core::ffi::c_int),
+        result: 1 as ::core::ffi::c_int,
+        function: None,
+    },
+    among {
+        s_size: 2 as ::core::ffi::c_int,
+        s: &raw const s_4_1 as *const symbol,
+        substring_i: -(1 as ::core::ffi::c_int),
+        result: 2 as ::core::ffi::c_int,
+        function: None,
+    },
+    among {
+        s_size: 3 as ::core::ffi::c_int,
+        s: &raw const s_4_2 as *const symbol,
+        substring_i: -(1 as ::core::ffi::c_int),
+        result: 1 as ::core::ffi::c_int,
+        function: None,
+    },
+    among {
+        s_size: 4 as ::core::ffi::c_int,
+        s: &raw const s_4_3 as *const symbol,
+        substring_i: -(1 as ::core::ffi::c_int),
+        result: 3 as ::core::ffi::c_int,
+        function: None,
+    },
+    among {
+        s_size: 4 as ::core::ffi::c_int,
+        s: &raw const s_4_4 as *const symbol,
+        substring_i: -(1 as ::core::ffi::c_int),
+        result: 4 as ::core::ffi::c_int,
+        function: None,
+    },
+    among {
+        s_size: 3 as ::core::ffi::c_int,
+        s: &raw const s_4_5 as *const symbol,
+        substring_i: -(1 as ::core::ffi::c_int),
+        result: 5 as ::core::ffi::c_int,
+        function: None,
+    },
+];
 static mut s_5_0: [symbol; 2] = ['a' as i32 as symbol, 'a' as i32 as symbol];
 static mut s_5_1: [symbol; 2] = ['e' as i32 as symbol, 'e' as i32 as symbol];
 static mut s_5_2: [symbol; 2] = ['o' as i32 as symbol, 'o' as i32 as symbol];
 static mut s_5_3: [symbol; 2] = ['u' as i32 as symbol, 'u' as i32 as symbol];
-static mut a_5: [among; 4] = unsafe {
-    [
-        among {
-            s_size: 2 as ::core::ffi::c_int,
-            s: &raw const s_5_0 as *const symbol,
-            substring_i: -(1 as ::core::ffi::c_int),
-            result: -(1 as ::core::ffi::c_int),
-            function: None,
-        },
-        among {
-            s_size: 2 as ::core::ffi::c_int,
-            s: &raw const s_5_1 as *const symbol,
-            substring_i: -(1 as ::core::ffi::c_int),
-            result: -(1 as ::core::ffi::c_int),
-            function: None,
-        },
-        among {
-            s_size: 2 as ::core::ffi::c_int,
-            s: &raw const s_5_2 as *const symbol,
-            substring_i: -(1 as ::core::ffi::c_int),
-            result: -(1 as ::core::ffi::c_int),
-            function: None,
-        },
-        among {
-            s_size: 2 as ::core::ffi::c_int,
-            s: &raw const s_5_3 as *const symbol,
-            substring_i: -(1 as ::core::ffi::c_int),
-            result: -(1 as ::core::ffi::c_int),
-            function: None,
-        },
-    ]
-};
+static mut a_5: [among; 4] = [
+    among {
+        s_size: 2 as ::core::ffi::c_int,
+        s: &raw const s_5_0 as *const symbol,
+        substring_i: -(1 as ::core::ffi::c_int),
+        result: -(1 as ::core::ffi::c_int),
+        function: None,
+    },
+    among {
+        s_size: 2 as ::core::ffi::c_int,
+        s: &raw const s_5_1 as *const symbol,
+        substring_i: -(1 as ::core::ffi::c_int),
+        result: -(1 as ::core::ffi::c_int),
+        function: None,
+    },
+    among {
+        s_size: 2 as ::core::ffi::c_int,
+        s: &raw const s_5_2 as *const symbol,
+        substring_i: -(1 as ::core::ffi::c_int),
+        result: -(1 as ::core::ffi::c_int),
+        function: None,
+    },
+    among {
+        s_size: 2 as ::core::ffi::c_int,
+        s: &raw const s_5_3 as *const symbol,
+        substring_i: -(1 as ::core::ffi::c_int),
+        result: -(1 as ::core::ffi::c_int),
+        function: None,
+    },
+];
 static mut g_v: [::core::ffi::c_uchar; 17] = [
     17 as ::core::ffi::c_int as ::core::ffi::c_uchar,
     65 as ::core::ffi::c_int as ::core::ffi::c_uchar,

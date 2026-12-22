@@ -1707,3 +1707,110 @@ Totals changed by the same amounts (`15705 -> 15322`, `14378 -> 14340`,
   --all-targets` passed (only pre-existing unused-import/dead-code/`libre2`
   warnings in other crates); `cargo check --locked --offline -p
   gravity_lowerv4 --lib` passed.
+
+## W113 dict_snowball transpiled stemmer safety (2026-12-23)
+
+Focused audit on branch `swarm/w113-snowball-safety` inside
+`crates/backend/snowball/dict_snowball/**` only (baseline diff touches only
+this crate and totals; doc changes scoped to this section). The crate is a
+c2rust translation of PostgreSQL 18.3's Snowball runtime plus 48 generated
+`stem_*.rs` modules (~214k lines).
+
+### Audit categories and changes
+
+Before the change, the 1,244 `unsafe_count` sites split into 717 `unsafe fn`
+items and 527 `unsafe { ... }` blocks. The reduction removes 513 sites
+(`-41%`) without changing stemming behavior or C ABI entry points:
+
+- **Generated stemmer static initializers (`-405` unsafe blocks):** 405
+  `static mut a_N: [among; N] = unsafe { [...] }` initializers across 46
+  generated stemmer files were wrapped by c2rust even though the body is a
+  plain array literal of static symbol arrays, `&raw const` pointers, and
+  `function: Some(r_... as unsafe fn)` item casts. None performs an unsafe
+  operation, so the `unsafe { ... }` wrappers were removed (and rustfmt
+  dedented the arrays). All 48 stemmer files now have zero `unsafe` blocks;
+  their remaining `unsafe fn` declarations are the C-translated function
+  boundaries themselves.
+- **`src/utilities.rs` (`135 -> 30`, `-105`):**
+  - `sym_cmp` is now a safe helper over two `&[symbol]` slices instead of
+    raw `from_raw_parts` inside an unsafe fn.
+  - `get_utf8` / `get_b_utf8` are safe decoders over a bounded `&[symbol]`
+    slice returning `(width, codepoint)`; the forward/backward grouping
+    helpers build that slice from `z.p` bounded by `z.l` (after guarding
+    `l <= 0`) instead of unchecked raw reads.
+  - The eight `in_grouping*`/`out_grouping*` helpers share one
+    `in_grouping_mask` bit-table test for the `min..=max` bounds and
+    short-circuit on out-of-range characters.
+  - `create_s` is now a safe allocator (documented internal unsafe block
+    only); `eq_s`/`eq_s_b` reject negative `s_size` and skip slice creation
+    for zero-length matches (avoiding null-pointer `from_raw_parts` UB).
+  - `find_among`/`find_among_b` copy `among` fields before invoking the
+    optional callback and match `Option<unsafe fn>` directly instead of
+    `unwrap_unchecked`, preserving cursor save/restore order.
+  - Inner `unsafe { ... }` blocks inside the remaining `unsafe fn` bodies
+    were replaced by a single documented `# Safety` contract per function
+    (edition 2021 still confines the raw operations to those unsafe fn
+    boundaries; no unchecked access became safe or unchecked).
+- **`src/api.rs` (`8 -> 6`):** `SN_create_env` rejects negative `S_size`/
+  `I_size`, closes partially initialized environments through one
+  `SN_close_env` cleanup path, and the three C runtime entry points have
+  one documented unsafe block each plus `# Safety` docs.
+- **`src/mem.rs` (`6 -> 5`, `unwrap_expect 1 -> 0`):** `palloc`/`palloc0`
+  share `alloc_with_header`; `layout_for` now uses `checked_add` and returns
+  `Option<Layout>` instead of `expect("snowball layout")`, so layout
+  overflow returns null (matching allocation failure) rather than
+  panicking. `repalloc`/`pfree` validate the recovered header layout.
+- **Tests added:** 3 unit tests in `utilities.rs` (`utf8_decode_forward_and_
+  backward`, `grouping_mask_edges`, `sym_cmp_orders_bytes`) and 4 integration
+  tests in `tests.rs` (`env_buffer_helpers_roundtrip_and_bounds`,
+  `env_create_rejects_negative_sizes_and_closes`,
+  `mem_layout_overflow_returns_null`,
+  `find_among_matches_and_updates_cursor`). Existing English/29-language
+  UTF-8/LATIN1/LATIN2/KOI8R oracle tests remain green.
+
+### Measured result
+
+| Crate | Metric | Before | After | Delta |
+| --- | --- | ---: | ---: | ---: |
+| `crates/backend/snowball/dict_snowball` | `unsafe_count` | 1244 | 731 | -513 |
+| `crates/backend/snowball/dict_snowball` | `unwrap_expect` | 1 | 0 | -1 |
+| **Totals** | `unsafe_count` | 15298 | 14785 | -513 |
+| **Totals** | `unwrap_expect` | 14339 | 14338 | -1 |
+| **Totals** | `panic` | 1130 | 1130 | 0 |
+| **Totals** | `unimplemented_todo` | 0 | 0 | 0 |
+
+Per-file `unsafe_count` after: stemmers 671 (all `unsafe fn` declarations),
+`utilities.rs` 30 (29 `unsafe fn` + 1 `create_s` block), `dict.rs` 14,
+`api.rs` 6, `mem.rs` 5, `builtins.rs` 4, `types.rs` 1.
+
+### Remaining and next steps
+
+Remaining `unsafe_count=731` is 714 `unsafe fn` declarations plus 17
+localized blocks: the 671 generated stemmer functions still take
+`*mut SN_env` and directly read/write `SN_env` fields and the raw symbol
+buffer, and the runtime helpers expose raw-pointer contracts consumed by
+that generated code. Converting those would require either a generator-level
+safe `Env`/buffer API and regenerating all stemmer modules (no Snowball
+generator script is checked in here; files are c2rust output) or mechanical
+rewrites across ~214k lines; wrapping whole stem bodies would merely trade
+`unsafe fn` tokens for `unsafe` blocks. The remaining blocks are the C ABI
+entry points in `dict.rs`/`builtins.rs`/`api.rs`/`mem.rs` and the
+`create_s` allocator header write, each with a local SAFETY comment. Next
+steps: add sanitizer/Miri fuzz coverage for the Snowball runtime and
+generated stemmers, and consider a checked `Env` accessor layer if the
+stemmer modules are regenerated.
+
+### Validation (offline, locked, crate-local)
+
+- `cargo test --locked --offline -p dict_snowball`: 15 passed, 0 failed
+  (8 existing + 7 new).
+- `cargo clippy --locked --offline -p dict_snowball --lib --no-deps -- -D
+  warnings`: passed. `cargo check --locked --offline -p dict_snowball
+  --all-targets`: passed. `cargo fmt -p dict_snowball -- --check`: clean.
+- `cargo metadata --locked --no-deps`, `git diff --check`: passed.
+- `python3 scripts/ci/security_ratchet.py --check` before (crate
+  1244/1/0), `--update`, `--check` after (731/0/0; totals
+  14785/14338/1130), `--self-test` (26 checks): passed. Baseline diff
+  touches only `crates/backend/snowball/dict_snowball` (`unsafe_count`
+  1244 -> 731, `unwrap_expect` 1 -> 0) and totals (`15298 -> 14785`,
+  `14339 -> 14338`).
