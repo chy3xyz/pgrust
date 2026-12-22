@@ -22,12 +22,19 @@ pub fn eligible(dest: CommandDest, eflags: i32) -> bool {
 // D3620: out of line, so run.rs `executor_run`'s frame (on every nested statement's stack path) does not hold its locals
 #[inline(never)]
 pub fn run(qd: &mut QueryDesc, count: u64, dest: &mut DestReceiver<'_>) -> PgResult<()> {
-    let snap_ptr: *const std::rc::Rc<types_snapshot::SnapshotData<'static>> = qd
-        .snapshot
-        .as_ref()
-        .expect("a served statement has a snapshot");
+    let Some(snapshot) = qd.snapshot.as_ref() else {
+        return Err(crate::glue::internal(
+            "gravity_entry: a served statement has no snapshot",
+        ));
+    };
+    let snap_ptr: *const std::rc::Rc<types_snapshot::SnapshotData<'static>> = snapshot;
     let params = qd.params;
-    let serve: &mut Serve = qd.serve.as_mut().expect("serving");
+    let Some(serve) = qd.serve.as_mut() else {
+        return Err(crate::glue::internal(
+            "gravity_entry: a completion run without a served statement",
+        ));
+    };
+    let serve: &mut Serve = serve;
     if count != 0 {
         return Err(crate::runner::refused(
             "entry: a bounded run of a parallel program (completion runs only)",

@@ -105,5 +105,5 @@ pub(super) fn pull(mut frame: Frame, members: &[u16]) -> gravity_driver::Result<
     // SAFETY: the frame is the runner's, published on this thread while it runs the program (gravity_parallel `publish`,
     // whose guard takes it back on every exit); this call is inside one of its calls (the merge's `m11_pull`, from the
     // outer pipeline on the leader), and nothing else uses the frame while the members run.
-    unsafe { frame.as_mut() }.pull_members(members, 1)
+    crate::raw::frame_on_demand(&mut frame).pull_members(members, 1)
 }

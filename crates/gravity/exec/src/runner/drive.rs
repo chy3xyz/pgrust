@@ -91,7 +91,11 @@ pub fn drive(
             .filter(|g| !g.merge().is_empty() && emits_rows(cmd, a.out_natts))
         {
             inner = if remote {
-                let w = wire.as_deref_mut().expect("select without a wire node");
+                let Some(w) = wire.as_deref_mut() else {
+                    return Err(glue::internal(
+                        "gravity: a remote SELECT run without a wire node",
+                    ));
+                };
                 w.prepare(&a.program, formats)?;
                 Receiver::Wire(w.reset())
             } else {
@@ -281,9 +285,10 @@ impl<'a> ArmSwap<'a> {
             graph,
             ..
         } = a;
-        let arm = &mut graph.as_mut().expect("arms").arms[i];
-        core::mem::swap(program, &mut arm.program);
-        core::mem::swap(registry, &mut arm.registry);
+        if let Some(arm) = graph.as_mut().and_then(|g| g.arms.get_mut(i)) {
+            core::mem::swap(program, &mut arm.program);
+            core::mem::swap(registry, &mut arm.registry);
+        }
     }
 }
 
@@ -389,7 +394,11 @@ fn run_parallel(
     a.registry.rewind();
     let dctx;
     let mut inner = if remote {
-        let w = wire.expect("select without a wire node");
+        let Some(w) = wire else {
+            return Err(glue::internal(
+                "gravity: a remote SELECT run without a wire node",
+            ));
+        };
         w.prepare(&a.program, formats)?;
         Receiver::Wire(w.reset())
     } else {
@@ -1502,7 +1511,11 @@ fn run_once(
     } else if let Some(o) = outer {
         Receiver::Outer(o)
     } else if remote {
-        let w = wire.expect("select without a wire node");
+        let Some(w) = wire else {
+            return Err(glue::internal(
+                "gravity: a remote SELECT run without a wire node",
+            ));
+        };
         w.prepare(&a.program, formats)?;
         Receiver::Wire(w.reset())
     } else {

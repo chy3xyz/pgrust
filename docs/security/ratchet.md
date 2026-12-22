@@ -1207,3 +1207,52 @@ only `crates/_support/mcx` (`files` 24 -> 25, `unsafe_count` 333 -> 271,
 pre-existing `crates/bin/waldesc` reduction and new `pg_waldump` entry were
 left out of this branch's baseline for coordinator merge, so raw scan totals
 are 14427 / 14317 / 1130 (4448 files / 945 crates).
+
+## W132 gravity/exec safety burndown (2026-12-23)
+
+Focused panic/unwrap/unsafe reduction on branch `swarm/w132-exec-safety`
+inside `crates/gravity/exec/**` only (docs and baseline scoped to this crate
+and totals). Full category inventory, helper contracts, tests, and validation
+are in
+[`docs/production/unsafe-audit-pilot.md`](../production/unsafe-audit-pilot.md#w132-gravityexec-safety-burndown-2026-12-23).
+
+| Crate | Metric | Before | After | Delta |
+| --- | --- | ---: | ---: | ---: |
+| `crates/gravity/exec` | `unsafe_count` | 291 | 204 | -87 |
+| `crates/gravity/exec` | `unwrap_expect` | 144 | 8 | -136 |
+| `crates/gravity/exec` | `panic` | 3 | 3 | 0 |
+| **Totals** | `unsafe_count` | 14210 | 14123 | -87 |
+| **Totals** | `unwrap_expect` | 14312 | 14176 | -136 |
+| **Totals** | `panic` | 1130 | 1130 | 0 |
+| **Totals** | `unimplemented_todo` | 0 | 0 | 0 |
+
+The reduction converts 136 invariant `unwrap`/`expect` sites in node-dispatch,
+admission/entry, portal/runner, point-plan, sort/merge/memoize, and
+legs/message-framing paths into typed `PgResult` error propagation, checked
+optional branches, or explicit planner/refusal fallbacks; the 3 loud
+QueryDesc-handle contract panics stay intentional. It adds safe byte/word
+slice views in `crates/gravity/exec/src/bytes.rs` (with bounds/round-trip
+tests) and documented audited raw-boundary helpers in
+`crates/gravity/exec/src/raw.rs`, then uses them to replace repeated raw
+pointer reads/writes, context-param/magic/object lookups, runner-frame
+borrows, and region walks across rerun/ctescan/subplan/initplan/window/
+mergejoin/append/material/setop/sort/legs raw homes. ABI `Head::op` callbacks
+and owner-fold raw tables stay as explicit unsafe boundaries; no ABI layout or
+public executor API changed. Added/updated tests: `bytes` word/slice/bounds,
+`raw` word/copy/slice bounds, and `legs::message_end` truncated-header edge.
+
+Validation (offline, locked, crate-local): `cargo test --locked --offline -p
+gravity_exec --no-fail-fast` passed 298 lib + 148 suite + 3 standalone
+integration targets + 0 doctests, with 3 pre-existing failures reproduced on
+clean `HEAD` (`admit::tests::first_gates_follow_c_init_order`,
+`t_rearm_e2_lives_answers::every_declared_live_answers_exactly_the_questions_it_writes`,
+`t_inputs_front_census::every_refusal_is_named_and_counted`); `cargo check
+--locked --offline -p gravity_exec --all-targets`, `cargo clippy --locked
+--offline -p gravity_exec --lib --no-deps -- -D warnings`, `cargo fmt -p
+gravity_exec -- --check`, `cargo metadata --locked --no-deps`, `git diff
+--check`, `check_doc_paths.py`, and `security_ratchet.py --check/--update/
+--check/--self-test` (26 checks) passed; dependent compile checks passed for
+`gravity_hosts`, `gravity_driver`, `gravity_lowerv4`, and `main_main` (`--lib`).
+Scoped baseline diff touches only `crates/gravity/exec` (`files` 176 -> 177,
+`unsafe_count` 291 -> 204, `unwrap_expect` 144 -> 8) and totals (`files` 4449
+-> 4450, `unsafe_count` 14210 -> 14123, `unwrap_expect` 14312 -> 14176).

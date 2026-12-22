@@ -100,7 +100,9 @@ impl MemoRt {
             null: key(i, 1) != 0,
             len: key(i, 2),
         })); // alloc: Exec (grows at the first lookup only)
-        let t = self.table.as_mut().expect("made above");
+        let Some(t) = self.table.as_mut() else {
+            return Err(bad("m8_memo: a lookup without its table"));
+        };
         Ok(match t.lookup(&self.probe)? {
             Lookup::Hit(at) => at as i64,
             Lookup::Miss { .. } => 0,

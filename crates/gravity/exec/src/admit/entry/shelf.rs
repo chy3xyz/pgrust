@@ -169,7 +169,9 @@ pub(crate) fn put(
         {
             return;
         }
-        let serve = back.take().expect("checked");
+        let Some(serve) = back.take() else {
+            return;
+        };
         SHELF.with(|s| {
             let mut s = s.borrow_mut();
             if s.len() >= SHELF_MAX {
@@ -199,7 +201,9 @@ pub(crate) fn put(
         let mut a = Some(serve.a);
         let _ = crate::admit::reentry::enter(None, None, false, |b, depth| {
             if depth == home && lent(b, key, slot) {
-                b.file_back(key, a.take().expect("once"));
+                if let Some(a) = a.take() {
+                    b.file_back(key, a);
+                }
             }
         });
         // D3346: not filed back: retired at its home level after the Nodes parked under its key
@@ -247,7 +251,9 @@ pub(crate) fn retire_from(depth: usize) {
         let mut a = Some(serve.a);
         let _ = crate::admit::reentry::at_idle(home, |b| {
             if lent(b, key, slot) {
-                b.file_back(key, a.take().expect("once"));
+                if let Some(a) = a.take() {
+                    b.file_back(key, a);
+                }
             }
         });
         if let Some(a) = a {

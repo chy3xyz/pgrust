@@ -1652,7 +1652,8 @@ fn claims_of(
         };
         rel.close(types_storage::lock::NoLock)?;
         let list = list?;
-        let ((surviving, dead), dense) = census.expect("a resolved list")?;
+        let ((surviving, dead), dense) = census
+            .ok_or_else(|| crate::glue::internal("gravity: a run without its resolved list"))??;
         let rows = Some(
             list.rows()
                 .min(surviving.saturating_mul(granule_source::ROWS as u64)),

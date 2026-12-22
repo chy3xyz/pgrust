@@ -139,7 +139,11 @@ impl SinkLeg for Leg {
             g.open = Some(self.fresh(u64::MAX));
         }
         self.done_room(&mut g)?;
-        let c = g.open.as_mut().expect("an open claim");
+        let Some(c) = g.open.as_mut() else {
+            return Err(Error::host(
+                "gravity: a sink leg push without an open claim",
+            ));
+        };
         c.rows += b.rows as u64;
         if let Some(fmt) = &self.wire {
             let room = b.rows * gravity_wire::datarow::frame_row_max(fmt);
@@ -293,7 +297,13 @@ pub const SEND_ROWS: u64 = 1024;
 fn message_end(framed: &[u8], mut at: usize, n: u64) -> usize {
     // bounded("small-fixed: one header read per message of one push, at most SEND_ROWS (1024); `emit` ticks between pushes")
     for _ in 0..n {
-        let len = u32::from_be_bytes(framed[at + 1..at + 5].try_into().expect("a message header"));
+        let Some(header) = framed
+            .get(at + 1..at + 5)
+            .and_then(|b| <[u8; 4]>::try_from(b).ok())
+        else {
+            return at;
+        };
+        let len = u32::from_be_bytes(header);
         at += 1 + len as usize;
     }
     at
@@ -577,7 +587,10 @@ impl<'a, S: Sink> LegSink<'a, S> {
 impl<S: Sink> Sink for LegSink<'_, S> {
     fn push(&mut self, b: BorrowedBatch<'_>) -> Result<Flow> {
         if self.hold {
-            return self.legs.last().expect("the leader's leg").push(b);
+            let Some(leg) = self.legs.last() else {
+                return Err(Error::host("gravity: a held sink without its leader leg"));
+            };
+            return leg.push(b);
         }
         self.forward(b)
     }
@@ -661,6 +674,14 @@ mod tests {
         assert_eq!(message_end(&framed, 0, 2), one.len());
         assert_eq!(message_end(&framed, one.len(), 3), framed.len());
         assert_eq!(message_end(&framed, 0, 0), 0);
+    }
+
+    #[test]
+    fn message_end_stops_on_a_truncated_header() {
+        assert_eq!(message_end(&[], 0, 1), 0);
+        assert_eq!(message_end(b"D\0\0", 0, 1), 0);
+        // one well-formed 5-byte message, then a truncated second header stops at the boundary.
+        assert_eq!(message_end(b"D\0\0\0\x04\0\0", 0, 2), 5);
     }
 
     /// lower.md §15.13: a worker's leg keeps the block's region bytes with its rows (the block is reused
@@ -1015,13 +1036,11 @@ mod tests {
         let short = [(5u8 << 1) | 1, b'a', b'b', b'c', b'd', 0xee];
         let long = [(8u32 << 2).to_le_bytes(), *b"wxyz"].concat();
         let cstr = *b"hi\0zz";
-        unsafe {
-            assert_eq!(raw::image_len(short.as_ptr(), -1), 5);
-            assert_eq!(raw::image_len(long.as_ptr(), -1), 8);
-            assert_eq!(raw::image_len([1u8, 18].as_ptr(), -1), 18);
-            assert_eq!(raw::image_len(cstr.as_ptr(), -2), 3);
-            assert_eq!(raw::image_len(short.as_ptr(), 16), 16);
-        }
+        assert_eq!(raw::image_len(short.as_ptr(), -1), 5);
+        assert_eq!(raw::image_len(long.as_ptr(), -1), 8);
+        assert_eq!(raw::image_len([1u8, 18].as_ptr(), -1), 18);
+        assert_eq!(raw::image_len(cstr.as_ptr(), -2), 3);
+        assert_eq!(raw::image_len(short.as_ptr(), 16), 16);
         let mut bytes = ChargedVec::none();
         bytes.extend_from_slice(&[7u8; 3]).unwrap();
         let mut v = [short.as_ptr() as u64, 42];

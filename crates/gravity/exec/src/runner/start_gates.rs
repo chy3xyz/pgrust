@@ -14,7 +14,7 @@ use types_error::PgResult;
 use types_nodes::list::NodeList;
 use types_nodes::nodes_enums::CmdType;
 use types_nodes::plannodes::PlannedStmt;
-use types_nodes::{Node, NodeTag};
+use types_nodes::Node;
 
 use crate::ops::append::prune::Initial;
 use crate::shapes::AclObject;
@@ -166,39 +166,41 @@ impl Gates {
     fn expr(&mut self, e: Node<'_>) {
         gravity_decompose::expr::walk(e, &mut |n| {
             let gate = |f: Oid| Check::Gate(f, AclObject::Function);
-            match n.node_tag() {
-                NodeTag::T_OpExpr => self.push(gate(n.as_op_expr().unwrap().opfuncid)),
-                NodeTag::T_DistinctExpr => self.push(gate(n.as_distinct_expr().unwrap().opfuncid)),
-                NodeTag::T_NullIfExpr => self.push(gate(n.as_null_if_expr().unwrap().opfuncid)),
-                NodeTag::T_FuncExpr => self.push(gate(n.as_func_expr().unwrap().funcid)),
-                NodeTag::T_ScalarArrayOpExpr => {
-                    let s = n.as_scalar_array_op_expr().unwrap();
-                    self.push(gate(s.opfuncid));
-                    self.push(gate(s.hashfuncid));
+            if let Some(e) = n.as_op_expr() {
+                self.push(gate(e.opfuncid));
+            }
+            if let Some(e) = n.as_distinct_expr() {
+                self.push(gate(e.opfuncid));
+            }
+            if let Some(e) = n.as_null_if_expr() {
+                self.push(gate(e.opfuncid));
+            }
+            if let Some(e) = n.as_func_expr() {
+                self.push(gate(e.funcid));
+            }
+            if let Some(s) = n.as_scalar_array_op_expr() {
+                self.push(gate(s.opfuncid));
+                self.push(gate(s.hashfuncid));
+            }
+            if let Some(a) = n.as_aggref() {
+                self.push(Check::Gate(a.aggfnoid, AclObject::Aggregate));
+                gravity_decompose::admit::distinct_eq_ops(n, &mut self.eq_ops);
+            }
+            if let Some(w) = n.as_window_func() {
+                self.push(gate(w.winfnoid));
+            }
+            if let Some(r) = n.as_row_compare_expr() {
+                for c in r
+                    .opnos
+                    .iter()
+                    .zip(r.opfamilies.iter())
+                    .map(|(op, family)| Check::RowCompare(op, family))
+                {
+                    self.push(c);
                 }
-                NodeTag::T_Aggref => {
-                    self.push(Check::Gate(
-                        n.as_aggref().unwrap().aggfnoid,
-                        AclObject::Aggregate,
-                    ));
-                    gravity_decompose::admit::distinct_eq_ops(n, &mut self.eq_ops);
-                }
-                NodeTag::T_WindowFunc => self.push(gate(n.as_window_func().unwrap().winfnoid)),
-                NodeTag::T_RowCompareExpr => {
-                    let r = n.as_row_compare_expr().unwrap();
-                    for c in r
-                        .opnos
-                        .iter()
-                        .zip(r.opfamilies.iter())
-                        .map(|(op, family)| Check::RowCompare(op, family))
-                    {
-                        self.push(c);
-                    }
-                }
-                NodeTag::T_MinMaxExpr => {
-                    self.push(Check::MinMax(n.as_min_max_expr().unwrap().minmaxtype))
-                }
-                _ => {}
+            }
+            if let Some(m) = n.as_min_max_expr() {
+                self.push(Check::MinMax(m.minmaxtype));
             }
             true
         });
@@ -252,129 +254,116 @@ impl Gates {
         self.exprs(&p.targetlist);
         self.exprs(&p.qual);
         self.exprs(&p.initPlan);
-        match n.node_tag() {
-            NodeTag::T_Result => self.opt(n.as_result().unwrap().resconstantqual),
-            NodeTag::T_SampleScan => {
-                if let Some(t) = n
-                    .as_sample_scan()
-                    .unwrap()
-                    .tablesample
-                    .and_then(|t| t.as_table_sample_clause())
-                {
-                    self.exprs(&t.args);
-                    self.opt(t.repeatable);
-                }
+        if let Some(r) = n.as_result() {
+            self.opt(r.resconstantqual);
+        }
+        if let Some(s) = n.as_sample_scan() {
+            if let Some(t) = s.tablesample.and_then(|t| t.as_table_sample_clause()) {
+                self.exprs(&t.args);
+                self.opt(t.repeatable);
             }
-            NodeTag::T_TidScan => self.args_of(&n.as_tid_scan().unwrap().tidquals),
-            NodeTag::T_TidRangeScan => self.args_of(&n.as_tid_range_scan().unwrap().tidrangequals),
-            NodeTag::T_IndexScan => {
-                let s = n.as_index_scan().unwrap();
-                self.exprs(&s.indexqualorig);
-                self.exprs(&s.indexorderbyorig);
+        }
+        if let Some(s) = n.as_tid_scan() {
+            self.args_of(&s.tidquals);
+        }
+        if let Some(s) = n.as_tid_range_scan() {
+            self.args_of(&s.tidrangequals);
+        }
+        if let Some(s) = n.as_index_scan() {
+            self.exprs(&s.indexqualorig);
+            self.exprs(&s.indexorderbyorig);
+        }
+        if let Some(s) = n.as_index_only_scan() {
+            self.exprs(&s.recheckqual);
+        }
+        if let Some(s) = n.as_bitmap_heap_scan() {
+            self.exprs(&s.bitmapqualorig);
+        }
+        if let Some(s) = n.as_function_scan() {
+            for f in s.functions.iter().filter_map(|f| f.as_range_tbl_function()) {
+                self.opt(f.funcexpr);
             }
-            NodeTag::T_IndexOnlyScan => self.exprs(&n.as_index_only_scan().unwrap().recheckqual),
-            NodeTag::T_BitmapHeapScan => {
-                self.exprs(&n.as_bitmap_heap_scan().unwrap().bitmapqualorig)
-            }
-            NodeTag::T_FunctionScan => {
-                for f in n
-                    .as_function_scan()
-                    .unwrap()
-                    .functions
+        }
+        if let Some(s) = n.as_table_func_scan() {
+            if let Some(t) = s.tablefunc.and_then(|t| t.as_table_func()) {
+                self.exprs(&t.ns_uris);
+                self.opt(t.docexpr);
+                self.opt(t.rowexpr);
+                for e in t
+                    .colexprs
                     .iter()
-                    .filter_map(|f| f.as_range_tbl_function())
+                    .chain(t.coldefexprs.iter())
+                    .chain(t.colvalexprs.iter())
+                    .flatten()
                 {
-                    self.opt(f.funcexpr);
+                    self.expr(e);
+                }
+                self.exprs(&t.passingvalexprs);
+            }
+        }
+        if let Some(s) = n.as_values_scan() {
+            for row in s.values_lists.iter().filter_map(|r| r.as_list()) {
+                if row.iter().any(gravity_decompose::expr::has_subplan) {
+                    self.exprs(row);
                 }
             }
-            NodeTag::T_TableFuncScan => {
-                if let Some(t) = n
-                    .as_table_func_scan()
-                    .unwrap()
-                    .tablefunc
-                    .and_then(|t| t.as_table_func())
-                {
-                    self.exprs(&t.ns_uris);
-                    self.opt(t.docexpr);
-                    self.opt(t.rowexpr);
-                    for e in t
-                        .colexprs
-                        .iter()
-                        .chain(t.coldefexprs.iter())
-                        .chain(t.colvalexprs.iter())
-                        .flatten()
-                    {
-                        self.expr(e);
-                    }
-                    self.exprs(&t.passingvalexprs);
+        }
+        if let Some(j) = n.as_nest_loop() {
+            self.exprs(&j.join.joinqual);
+        }
+        if let Some(j) = n.as_merge_join() {
+            self.exprs(&j.join.joinqual);
+            self.args_of(&j.mergeclauses);
+            for (c, &family) in j.mergeclauses.iter().zip(j.mergeFamilies) {
+                if let Some(o) = c.as_op_expr() {
+                    self.push(Check::MergeClause(o.opno, family));
                 }
             }
-            NodeTag::T_ValuesScan => {
-                for row in n
-                    .as_values_scan()
-                    .unwrap()
-                    .values_lists
-                    .iter()
-                    .filter_map(|r| r.as_list())
-                {
-                    if row.iter().any(gravity_decompose::expr::has_subplan) {
-                        self.exprs(row);
-                    }
+        }
+        if let Some(m) = n.as_merge_append() {
+            self.sort_keys(m.sortOperators);
+        }
+        if let Some(m) = n.as_gather_merge() {
+            self.sort_keys(m.sortOperators);
+        }
+        if let Some(j) = n.as_hash_join() {
+            // its hash functions are looked up before its hash keys and clauses compile
+            for op in j.hashoperators.iter() {
+                self.push(Check::HashOp(op));
+            }
+            self.exprs(&j.hashkeys);
+            self.exprs(&j.join.joinqual);
+            self.exprs(&j.hashclauses);
+        }
+        if let Some(h) = n.as_hash() {
+            self.exprs(&h.hashkeys);
+        }
+        if let Some(m) = n.as_memoize() {
+            self.exprs(&m.param_exprs);
+        }
+        if let Some(w) = n.as_window_agg() {
+            self.exprs(&w.runCondition);
+            self.opt(w.startOffset);
+            self.opt(w.endOffset);
+        }
+        if let Some(l) = n.as_limit() {
+            self.opt(l.limitOffset);
+            self.opt(l.limitCount);
+        }
+        if let Some(m) = n.as_modify_table() {
+            self.lists(&m.mergeJoinConditions, |g, e| g.expr(e));
+            self.lists(&m.mergeActionLists, |g, e| {
+                if let Some(a) = e.as_merge_action() {
+                    g.opt(a.qual);
+                    g.exprs(&a.targetList);
                 }
-            }
-            NodeTag::T_NestLoop => self.exprs(&n.as_nest_loop().unwrap().join.joinqual),
-            NodeTag::T_MergeJoin => {
-                let j = n.as_merge_join().unwrap();
-                self.exprs(&j.join.joinqual);
-                self.args_of(&j.mergeclauses);
-                for (c, &family) in j.mergeclauses.iter().zip(j.mergeFamilies) {
-                    if let Some(o) = c.as_op_expr() {
-                        self.push(Check::MergeClause(o.opno, family));
-                    }
-                }
-            }
-            NodeTag::T_MergeAppend => self.sort_keys(n.as_merge_append().unwrap().sortOperators),
-            NodeTag::T_GatherMerge => self.sort_keys(n.as_gather_merge().unwrap().sortOperators),
-            NodeTag::T_HashJoin => {
-                let j = n.as_hash_join().unwrap();
-                // its hash functions are looked up before its hash keys and clauses compile
-                for op in j.hashoperators.iter() {
-                    self.push(Check::HashOp(op));
-                }
-                self.exprs(&j.hashkeys);
-                self.exprs(&j.join.joinqual);
-                self.exprs(&j.hashclauses);
-            }
-            NodeTag::T_Hash => self.exprs(&n.as_hash().unwrap().hashkeys),
-            NodeTag::T_Memoize => self.exprs(&n.as_memoize().unwrap().param_exprs),
-            NodeTag::T_WindowAgg => {
-                let w = n.as_window_agg().unwrap();
-                self.exprs(&w.runCondition);
-                self.opt(w.startOffset);
-                self.opt(w.endOffset);
-            }
-            NodeTag::T_Limit => {
-                let l = n.as_limit().unwrap();
-                self.opt(l.limitOffset);
-                self.opt(l.limitCount);
-            }
-            NodeTag::T_ModifyTable => {
-                let m = n.as_modify_table().unwrap();
-                self.lists(&m.mergeJoinConditions, |g, e| g.expr(e));
-                self.lists(&m.mergeActionLists, |g, e| {
-                    if let Some(a) = e.as_merge_action() {
-                        g.opt(a.qual);
-                        g.exprs(&a.targetList);
-                    }
-                });
-                self.lists(&m.withCheckOptionLists, |g, e| {
-                    g.opt(e.as_with_check_option().and_then(|w| w.qual))
-                });
-                self.lists(&m.returningLists, |g, e| g.expr(e));
-                self.exprs(&m.onConflictSet);
-                self.opt(m.onConflictWhere);
-            }
-            _ => {}
+            });
+            self.lists(&m.withCheckOptionLists, |g, e| {
+                g.opt(e.as_with_check_option().and_then(|w| w.qual))
+            });
+            self.lists(&m.returningLists, |g, e| g.expr(e));
+            self.exprs(&m.onConflictSet);
+            self.opt(m.onConflictWhere);
         }
     }
 }

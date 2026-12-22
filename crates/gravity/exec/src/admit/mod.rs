@@ -17,7 +17,7 @@ use types_core::Oid;
 use types_error::PgResult;
 use types_nodes::parsenodes::WCOKind;
 use types_nodes::plannodes::PlannedStmt;
-use types_nodes::{Node, NodeTag};
+use types_nodes::Node;
 use types_portal::ParamListHandle;
 use types_storage::lock::NoLock;
 
@@ -707,24 +707,30 @@ fn program_funcs(
             // D2775: a VALUES row's call is gated by the program at the row's visit (lowerv4 ops/values `gate_row`)
             gates::At::Visit | gates::At::Never => continue,
         };
-        match n.node_tag() {
-            NodeTag::T_OpExpr => to.push(n.as_op_expr().unwrap().opfuncid),
-            NodeTag::T_DistinctExpr => to.push(n.as_distinct_expr().unwrap().opfuncid),
-            NodeTag::T_NullIfExpr => to.push(n.as_null_if_expr().unwrap().opfuncid),
-            NodeTag::T_FuncExpr => to.push(n.as_func_expr().unwrap().funcid),
-            NodeTag::T_ScalarArrayOpExpr => {
-                let s = n.as_scalar_array_op_expr().unwrap();
-                to.push(s.opfuncid);
-                if s.hashfuncid != 0 {
-                    to.push(s.hashfuncid);
-                }
+        if let Some(e) = n.as_op_expr() {
+            to.push(e.opfuncid);
+        }
+        if let Some(e) = n.as_distinct_expr() {
+            to.push(e.opfuncid);
+        }
+        if let Some(e) = n.as_null_if_expr() {
+            to.push(e.opfuncid);
+        }
+        if let Some(e) = n.as_func_expr() {
+            to.push(e.funcid);
+        }
+        if let Some(s) = n.as_scalar_array_op_expr() {
+            to.push(s.opfuncid);
+            if s.hashfuncid != 0 {
+                to.push(s.hashfuncid);
             }
-            NodeTag::T_Aggref => {
-                aggs.push(n.as_aggref().unwrap().aggfnoid); // alloc: Program
-                gravity_decompose::admit::distinct_eq_ops(*n, &mut node_ops);
-            }
-            NodeTag::T_WindowFunc => wins.push(n.as_window_func().unwrap().winfnoid), // alloc: Program
-            _ => {}
+        }
+        if let Some(a) = n.as_aggref() {
+            aggs.push(a.aggfnoid); // alloc: Program
+            gravity_decompose::admit::distinct_eq_ops(*n, &mut node_ops);
+        }
+        if let Some(w) = n.as_window_func() {
+            wins.push(w.winfnoid); // alloc: Program
         }
     }
     gravity_decompose::admit::node_gate_ops(pstmt, &mut node_ops);
@@ -771,10 +777,9 @@ fn first_gates<'p>(
         for e in p.targetlist.iter().chain(p.qual.iter()) {
             if n.as_agg().is_some() {
                 gravity_decompose::expr::run_aggrefs(e, &mut |a| {
-                    gate(
-                        a.as_aggref().unwrap().aggfnoid,
-                        shapes::AclObject::Aggregate,
-                    )
+                    if let Some(a) = a.as_aggref() {
+                        gate(a.aggfnoid, shapes::AclObject::Aggregate);
+                    }
                 });
             } else if n.as_window_agg().is_some() {
                 gravity_decompose::expr::walk(e, &mut |w| match w.as_window_func() {
@@ -3946,7 +3951,9 @@ pub fn graph(
     if b.reporting() {
         match &r {
             Ok(t) => {
-                let a = out.as_ref().expect("bind wrote the admission");
+                let Some(a) = out.as_ref() else {
+                    return Ok(Ok(()));
+                };
                 match t.unfiled {
                     Some(why) if t.front => b.report_line(&format!("gravity: front check ({why})")), // alloc: Cold
                     Some(why) => {

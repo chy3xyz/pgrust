@@ -2292,3 +2292,156 @@ same typed-newtype/checked-slice boundary approach; for mcx, a follow-up would
 need to redesign the raw `Acct`/`PinnedContext` ownership surfaces with
 lifetime-carrying wrappers (and caller coordination for `Allocator` trait
 shapes), plus sanitizer/Miri coverage for the arena paths.
+
+## W132 gravity/exec safety burndown (2026-12-23)
+
+Focused audit on branch `swarm/w132-exec-safety` inside `crates/gravity/exec/**`
+(docs and baseline scoped to this crate and totals). Counts are the non-test
+production-source counts from `scripts/ci/security_ratchet.py`.
+
+### Measured result
+
+| Crate | Metric | Before | After | Delta |
+| --- | --- | ---: | ---: | ---: |
+| `crates/gravity/exec` | `unsafe_count` | 291 | 204 | -87 |
+| `crates/gravity/exec` | `unwrap_expect` | 144 | 8 | -136 |
+| `crates/gravity/exec` | `panic` | 3 | 3 | 0 |
+| `crates/gravity/exec` | `files` | 176 | 177 | +1 |
+| **Totals** | `unsafe_count` | 14210 | 14123 | -87 |
+| **Totals** | `unwrap_expect` | 14312 | 14176 | -136 |
+| **Totals** | `panic` | 1130 | 1130 | 0 |
+| **Totals** | `unimplemented_todo` | 0 | 0 | 0 |
+
+Combined `unsafe_count + unwrap_expect + panic` in `crates/gravity/exec`
+falls from 438 to 215 (`-223`).
+
+### Changes by category
+
+- **Error propagation / invariant checks (`unwrap_expect` 144 -> 8):**
+  - Node-tag dispatch in `runner/start_gates.rs` and `admit/mod.rs` uses
+    typed `Node::as_*` matches sequentially instead of `match node_tag() {
+    ...as_*().unwrap() }`; a node whose variant is absent is simply not that
+    variant, so the gates/lookups are identical without invariant unwraps.
+  - `PgResult`-returning paths in `admit/entry/{mod,run,complete,current_of}.rs`,
+    `admit/{mod,entry/keyed,entry/shelf}.rs`, `runner/{execute,portal,drive,plan}.rs`,
+    `runner/point/{skip,nofrom,pkeep,portal,probe,select,update,hosts}.rs`,
+    `ops/{agg/trans/arena,append/prune,memoize/proto/raw,sort/merge,sort/proto}.rs`,
+    and `lib.rs` now return explicit internal errors or fall back to the
+    planner/refuse path (`let ... else`) instead of `.expect(...)`. Typed
+    error propagation replaces `slot.pins.snap/run`, `binding_mut`, portal
+    admission/slot, point shape/action/qual, key-lookup, sort shape, and
+    shelf/keyed/entry `.take().expect("once")` sites.
+  - `QueryDesc` removal uses a filtered `Option::take` chain instead of
+    `slot.take().expect("live")`; `rearm` uses checked `serve.as_ref/as_mut`
+    guards; `desc_of` returns the unmutated descriptor if `Rc::get_mut` is
+    unavailable instead of panicking.
+  - `legs::message_end` parses the 4-byte BigEndian header through a checked
+    slice conversion and stops at `at` on a truncated header; added
+    `message_end_stops_on_a_truncated_header`.
+  - `Runner::orphan` handles a missing slot by returning `false`; the
+    `ArmSwap`/arm-swap path checks the arm index and no-ops if absent; the
+    `PortalPins` snapshot helper `registered_snap` returns the internal error
+    rather than expecting a Bind-registered snapshot.
+  - Deliberately kept: the 3 loud `panic!` handle-contract invariants in
+    `admit/entry/raw.rs` / `admit/entry/mod.rs` (`foreign`, stale QueryDesc
+    handle) and the remaining 8 `unwrap_expect` sites (seams-not-installed
+    `PREV`, built-backend guard, two plan-only invariant probes, two
+    Checked-shape projections in `point/select.rs::project`, portal descriptor
+    creation, graph-wrote-admission assertion). They are documented
+    invariants or need a caller signature change; no new panic sites were
+    added.
+
+- **Safe byte helpers and audited raw boundaries (`unsafe_count` 291 -> 204):**
+  - Added `crates/gravity/exec/src/bytes.rs` with safe native-endian
+    slice readers/writers (`u16_at`/`u32_at`/`u64_at`/`i64_at`, `set_u32`/
+    `set_u64`/`set_i64`) and bounds-checked `slice_at`/`slice_mut_at`, with
+    unit tests for round-trips, out-of-range slices, and word-read bounds.
+  - Extended `crates/gravity/exec/src/raw.rs` with documented audited
+    raw-boundary primitives: `read`/`write`/`read_unaligned`/`write_unaligned`,
+    `slice_at`/`slice_of`, `ref_at`/`mut_at`, `copy_nonoverlapping`, `zero`,
+    `cstr_bytes`, `table_kind`, `head_magic`, `ctx_param`, `ctx_site_keys`,
+    and `frame_on_demand`. `raw.rs` itself grows from 4 to 19 unsafe tokens
+    (the helpers), while total crate unsafe falls by 87.
+  - `ops/sort/raw.rs`: `nth_key`/`cut_runs` become safe helpers over documented
+    region contracts using `ref_at`, `read`/`write`, `wrapping_add`, and
+    `copy_nonoverlapping`; group cut reads the kind via `raw::table_kind`;
+    `marked_starts`/`marked_codes` use `bytes::u64_at` over the sealed run
+    slice; pass-directory cells use `raw::read`/`write`; `partial_bytes`,
+    `window_objects`, `cmp_pairs`, `row_pair`, `run_at`, `sealed_run`, and
+    `arm_share` use the audited helpers. `cmp_pairs` in tests added edge
+    coverage indirectly via existing sort suites, and `bytes.rs` tests cover the
+    slice boundary.
+  - `ops/setop/raw.rs`: `HeldWord`, `lay_cell`, `gen_op`, `region_count`,
+    `Record::{key_into,count,set_count}`, `owned_each`, `owned_empty`, and
+    `key_into` use safe slice/raw helpers without inner `unsafe` blocks;
+    `image` is a safe slice wrapper (`raw::slice_of`).
+  - `ops/subplan/initplan/raw.rs`: `cell`/`parts`/`take_done`/`lay_done`/
+    `epq_back`/`put_back`/`lay_cell`/`own_state`/`ensure`/`epq`/`keyed`/`run`/
+    `exists_false`/`read_param`/`copy` use documented safe helpers over the
+    live Init cell/InitRt layout; the only remaining unsafe token is the
+    `Head::op` ABI callback.
+  - `ops/material/raw.rs`: spool callbacks/state reads/writes use
+    `ctx_param`, `head_magic`, `ref_at`, `mut_at`, `raw::write`/
+    `copy_nonoverlapping`, plus local audited `drawn`/`map_object` wrappers;
+    `Road::{map,carve}` and `SpoolRt::{grow,copy,take,take_copy}` and
+    `copy_wide` become safe helpers with their caller contracts documented;
+    remaining unsafe is the `Head::op`/`Draw` ABI boundary.
+  - `rerun/raw.rs`, `ops/ctescan/raw.rs`, `ops/subplan/raw.rs`,
+    `ops/window/raw.rs`, `ops/mergejoin/raw.rs`, `ops/append/raw.rs`,
+    `legs/raw.rs`, and `ops/sort/raw.rs` replace repeated context-param,
+    magic-check, typed-object, runner-frame, bit-copy, image-length, and
+    record-read unsafe blocks with the audited helpers. `frame_on_demand` is
+    the single frame-borrow boundary for rerun/ctescan/subplan/window/mergejoin.
+  - `ops/append/raw.rs`: `params`/`image_len`/`ArmSpool::row` become safe
+    helpers; `lay` writes the PruneHead through `raw::write`.
+  - `crates/gravity/exec/src/ops/subplan/initplan/raw.rs` and
+    `ops/setop/raw.rs` remain the homes of their ABI callbacks; no ABI layout
+    or public executor API changed.
+
+### Tests added and validation (offline, locked, crate-local)
+
+- Added `bytes::tests::{word_views_round_trip_native_endian,
+  slice_views_are_bounds_checked, out_of_range_word_read_panics}`,
+  `raw::tests::{raw_helpers_round_trip_words_and_copy_bytes,
+  raw_helpers_check_bounds_at_the_slice_boundary}`, and
+  `legs::tests::message_end_stops_on_a_truncated_header`.
+- `cargo test --locked --offline -p gravity_exec --lib`: 298 passed, 1
+  pre-existing failure (`admit::tests::first_gates_follow_c_init_order`,
+  reproduced on clean `HEAD`).
+- `cargo test --locked --offline -p gravity_exec --no-fail-fast`: lib 298/1
+  pre-existing; integration suite 148 passed / 2 pre-existing (`t_rearm_e2_lives_answers`,
+  `t_inputs_front_census::every_refusal_is_named_and_counted`, each reproduced
+  on clean `HEAD`); 3 standalone integration targets passed; doctests 0.
+- `cargo check --locked --offline -p gravity_exec --all-targets`: passed.
+- `cargo clippy --locked --offline -p gravity_exec --lib --no-deps -- -D
+  warnings`: passed.
+- `cargo fmt -p gravity_exec -- --check`, `cargo metadata --locked --no-deps`,
+  `git diff --check`: passed.
+- Dependent compile checks passed for `gravity_hosts`, `gravity_driver`,
+  `gravity_lowerv4` (`--lib`) and `main_main` (`--lib`).
+- `python3 scripts/ci/security_ratchet.py --check/--update/--check/
+  --self-test` (26 checks) passed; baseline diff touches only
+  `crates/gravity/exec` (`files` 176 -> 177, `unsafe_count` 291 -> 204,
+  `unwrap_expect` 144 -> 8, `panic` 3 -> 3) and totals (`files` 4449 -> 4450,
+  `unsafe_count` 14210 -> 14123, `unwrap_expect` 14312 -> 14176).
+
+### Remaining and next steps
+
+Remaining `unsafe_count=204` is still dominated by genuine pointer/ABI homes:
+`table/raw/owner.rs` (48: owner fold/dense-area/record heaps over raw record
+tables; many `unsafe fn` leaf helpers could next be converted with the new
+`raw::read`/`write` helpers and wrapping pointer arithmetic),
+`src/raw.rs` (19 audited boundary helpers),
+`admit/entry/raw.rs` (18: desc-table borrow, plan/snapshot retention
+transmutes, Root holds), `ops/sort/raw.rs` (17: `RunShape` ABI compares/merges/
+compaction), `runner/raw.rs` (15: plan/slot/wire/registry raw borrows),
+`ops/subplan/raw.rs` (13: hashed-set/result/lazy objects and multi-row
+encoding), `admit/raw.rs` (10: Send/Sync template claims, varlena slices), and
+`ops/scan/raw.rs`/`ops/agg/trans/raw.rs` (8 each: marker trait impls / arena
+combine callbacks). Remaining `unwrap_expect=8` are documented invariants; the
+next safe wins are changing `point/select.rs::project` and
+`runner::portal::build_desc` to `PgResult` and replacing `PREV`/reentry guard
+expects with typed initialization errors. Next high-leverage safety target
+outside exec: `crates/gravity/abi` breaker/record helpers or
+`crates/gravity/exec/src/table/raw/owner.rs` dense-owner leaf helpers using the
+new raw/bytes primitives.

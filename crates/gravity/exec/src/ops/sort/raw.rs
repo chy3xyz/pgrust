@@ -3,8 +3,8 @@
 //! keeps, in place and in order, the records at or under it.
 #![allow(unsafe_code)]
 use gravity_abi::breaker::{
-    table_kind, HashAgg, Owned, OwnerTop, RecordLayout, SortRun, OWNED_HDR, OWNERTOP_HDR,
-    SORTRUN_HDR, TABLE_OWNED, TABLE_SORT,
+    HashAgg, Owned, OwnerTop, RecordLayout, SortRun, OWNED_HDR, OWNERTOP_HDR, SORTRUN_HDR,
+    TABLE_OWNED, TABLE_SORT,
 };
 use gravity_driver::{Error, Exec, RegionBuf, Result};
 use gravity_fn::arena::Owner;
@@ -25,44 +25,44 @@ pub(super) fn group_cut(
     owner: Option<Owner>,
 ) -> bool {
     // SAFETY: the kind byte is read only past a whole `Owned` header; an owned region's owners hold the pipeline's runs.
-    if region.len() < OWNED_HDR || unsafe { table_kind(region.as_ptr()) } != TABLE_OWNED {
+    if region.len() < OWNED_HDR || crate::raw::table_kind(region.as_ptr()) != TABLE_OWNED {
         return false;
     }
-    if let Some(bound) = unsafe { nth_key(region.as_ptr(), layout, n, flip, owner) } {
-        unsafe { cut_runs(region.as_mut_ptr(), layout, bound, flip) };
+    if let Some(bound) = nth_key(region.as_ptr(), layout, n, flip, owner) {
+        cut_runs(region.as_mut_ptr(), layout, bound, flip);
     }
     true
 }
 
 /// The `n`-th smallest distinct first key the owners' runs hold; `None` under `n` distinct keys (no worker proved a bound:
 /// the walk ran whole). The `n + 1` keys' list is charged to `owner` (the walk's slot owner); it never grows past that.
-/// # Safety
-/// As `cut_runs`.
-unsafe fn nth_key(
+/// Caller contract: `own` is a `TABLE_OWNED` region whose owners' runs hold records of `layout`.
+fn nth_key(
     own: *const u8,
     layout: &RecordLayout,
     n: usize,
     flip: i64,
     owner: Option<Owner>,
 ) -> Option<i64> {
-    let o = Owned::view(own);
+    let o = crate::raw::ref_at(own.cast::<Owned>());
     let (rec, koff) = (layout.size() as usize, layout.key_off(0));
     let mut keys: ChargedVec<i64> = ChargedVec::new(owner, Kind::Region); // alloc: Exec charged owner
     keys.with_vec(|keys| {
         keys.reserve_exact(n + 1); // alloc: Exec charged owner
         for j in 0..o.nowners as usize {
             let base = o.owner(j);
-            let dir = base.add(OWNERTOP_HDR) as *const u32;
-            for g in 0..OwnerTop::view(base).worst as usize {
+            let dir = base.wrapping_add(OWNERTOP_HDR).cast::<u32>();
+            for g in 0..crate::raw::ref_at(base.cast::<OwnerTop>()).worst as usize {
                 let (run, m) = (
-                    base.add(*dir.add(2 * g) as usize),
-                    *dir.add(2 * g + 1) as usize,
+                    base.wrapping_add(crate::raw::read(dir.wrapping_add(2 * g)) as usize),
+                    crate::raw::read(dir.wrapping_add(2 * g + 1)) as usize,
                 );
                 (0..m).for_each(|r| {
                     super::walk::smallest_insert(
                         keys,
                         n,
-                        (run.add(r * rec + koff) as *const i64).read_unaligned() ^ flip,
+                        crate::raw::read_unaligned(run.wrapping_add(r * rec + koff).cast::<i64>())
+                            ^ flip,
                     )
                 });
             }
@@ -73,30 +73,35 @@ unsafe fn nth_key(
 
 /// The group walk's cut (`WALK_GROUP`): each owner's runs keep, in place and in order, the records whose first key (an
 /// integer image, the zone minima's order) is at most `bound`; the gather reads each run's new length.
-/// # Safety
-/// `own` is a `TABLE_OWNED` region whose owners' runs hold records of `layout`.
-unsafe fn cut_runs(own: *mut u8, layout: &RecordLayout, bound: i64, flip: i64) -> u64 {
-    let o = Owned::view(own);
+/// Caller contract: `own` is a `TABLE_OWNED` region whose owners' runs hold records of `layout`.
+fn cut_runs(own: *mut u8, layout: &RecordLayout, bound: i64, flip: i64) -> u64 {
+    let o = crate::raw::ref_at(own.cast::<Owned>());
     let (rec, koff) = (layout.size() as usize, layout.key_off(0));
     let mut kept = 0u64;
     for j in 0..o.nowners as usize {
         let base = o.owner(j);
-        let dir = base.add(OWNERTOP_HDR) as *mut u32;
-        for g in 0..OwnerTop::view(base).worst as usize {
+        let dir = base.wrapping_add(OWNERTOP_HDR).cast::<u32>();
+        for g in 0..crate::raw::ref_at(base.cast::<OwnerTop>()).worst as usize {
             let (run, m) = (
-                base.add(*dir.add(2 * g) as usize),
-                *dir.add(2 * g + 1) as usize,
+                base.wrapping_add(crate::raw::read(dir.wrapping_add(2 * g)) as usize),
+                crate::raw::read(dir.wrapping_add(2 * g + 1)) as usize,
             );
             let mut w = 0usize;
             for r in 0..m {
-                if (run.add(r * rec + koff) as *const i64).read_unaligned() ^ flip <= bound {
+                if crate::raw::read_unaligned(run.wrapping_add(r * rec + koff).cast::<i64>()) ^ flip
+                    <= bound
+                {
                     if w != r {
-                        core::ptr::copy_nonoverlapping(run.add(r * rec), run.add(w * rec), rec);
+                        crate::raw::copy_nonoverlapping(
+                            run.wrapping_add(r * rec),
+                            run.wrapping_add(w * rec),
+                            rec,
+                        );
                     }
                     w += 1;
                 }
             }
-            *dir.add(2 * g + 1) = w as u32;
+            crate::raw::write(dir.wrapping_add(2 * g + 1), w as u32);
             kept += w as u64;
         }
     }
@@ -112,13 +117,13 @@ pub(super) fn run_at(p: &[u8]) -> &SortRun {
     debug_assert!(p.len() >= SORTRUN_HDR);
     // SAFETY: a worker region at least a run header long; its kind byte names the layout before the header's other
     // fields are read, and its rows are read only inside the region.
-    unsafe { &*(p.as_ptr() as *const SortRun) }
+    crate::raw::ref_at(p.as_ptr().cast::<SortRun>())
 }
 
 /// Row `i`'s first two words (flags, image) of run `r`: a row the caller found inside its region, of at least 16 bytes.
 pub(super) fn row_pair(r: &SortRun, i: usize) -> [u64; 2] {
     // SAFETY: row `i` lies inside the region the caller checked, and a row holds at least 16 bytes.
-    unsafe { (r.row(i) as *const [u64; 2]).read_unaligned() }
+    crate::raw::read_unaligned(r.row(i).cast::<[u64; 2]>())
 }
 
 /// D3027 (B): the part first granules the marks of the sealed run at the base of `region` name (heads.rs), sorted and
@@ -148,7 +153,7 @@ pub(super) fn marked_starts(
     starts.with_vec(|v| {
         v.extend(
             (0..n)
-                .map(|i| unsafe { (r.row(i).add(mark_off) as *const u64).read_unaligned() })
+                .map(|i| crate::bytes::u64_at(region, SORTRUN_HDR + i * rb + mark_off))
                 .filter(|m| m >> 63 != 0)
                 .map(|m| m >> 32 & 0x7fff_ffff),
         ); // alloc: Exec charged owner
@@ -182,7 +187,7 @@ pub(super) fn marked_codes(
     pairs.with_vec(|v| {
         v.extend(
             (0..n)
-                .map(|i| unsafe { (r.row(i).add(mark_off) as *const u64).read_unaligned() })
+                .map(|i| crate::bytes::u64_at(region, SORTRUN_HDR + i * rb + mark_off))
                 .filter(|m| m >> 63 != 0)
                 .map(|m| (m >> 32 & 0x7fff_ffff, m as u32)),
         ); // alloc: Exec charged owner
@@ -198,7 +203,10 @@ pub(super) fn pass_entry(dir: &[core::cell::UnsafeCell<u64>], p: usize) -> (u64,
     let e = gravity_kernels::dict::strategies::heads::PASS_DIR_HDR
         + p * gravity_kernels::dict::strategies::heads::PASS_DIR_ENTRY;
     // SAFETY: the words are the protocol's own, and no worker writes them now (the caller's invariant above).
-    unsafe { (*dir[e + 1].get(), *dir[e + 2].get()) }
+    (
+        crate::raw::read(dir[e + 1].get()),
+        crate::raw::read(dir[e + 2].get()),
+    )
 }
 
 /// D4554: sets entry `p`'s `(slots, table)` words in code.heads' count-pass directory `dir`, on the leader before the pass
@@ -212,7 +220,8 @@ pub(super) fn set_pass_entry(
     let e = gravity_kernels::dict::strategies::heads::PASS_DIR_HDR
         + p * gravity_kernels::dict::strategies::heads::PASS_DIR_ENTRY;
     // SAFETY: as `pass_entry`: no worker reads or writes the entry until the pass, which never claims its part.
-    unsafe { (*dir[e + 1].get(), *dir[e + 2].get()) = (slots, table) };
+    crate::raw::write(dir[e + 1].get(), slots);
+    crate::raw::write(dir[e + 2].get(), table);
 }
 
 /// D4554: `code`'s rows in the dense count table `table` of `slots` words a count-pass claim filled (`pass_entry`'s, its
@@ -231,7 +240,7 @@ pub(super) fn pass_rows(table: u64, slots: u64, code: u32) -> u32 {
 /// The `n` bytes at `p`: a worker partial's region, idle after the section until its detach.
 pub(super) fn partial_bytes<'a>(p: usize, n: usize) -> &'a [u8] {
     // SAFETY: a worker partial's region, idle after the section until its detach.
-    unsafe { core::slice::from_raw_parts(p as *const u8, n) }
+    crate::raw::slice_at(p as *const u8, n)
 }
 
 /// The shape of the sealed var run whose rows start at `base` (`None`: no table copy).
@@ -390,8 +399,9 @@ unsafe fn charged_compact(s: &RunShape, run: *mut SortRun, owner: Option<Owner>)
 pub(super) fn arm_share(leader: &mut [u8]) {
     debug_assert!(leader.len() >= SORTRUN_HDR);
     // SAFETY: the slot's own region, at least a run header long, idle between the arms.
+    crate::raw::zero(leader.as_mut_ptr(), SORTRUN_HDR);
+    // SAFETY: `arm` initializes the share header over this live region.
     unsafe {
-        core::ptr::write_bytes(leader.as_mut_ptr(), 0, SORTRUN_HDR);
         HashAgg::arm(
             leader.as_mut_ptr(),
             leader.len().min(u32::MAX as usize) as u32,
@@ -510,7 +520,7 @@ pub(super) fn sealed_run(region: &[u8], nkey: usize) -> Option<(usize, u64, usiz
         return None;
     }
     // SAFETY: the slot's region holds a whole run header (a region's base is 8-aligned); its fields are read, never written.
-    let r = unsafe { &*(region.as_ptr() as *const SortRun) };
+    let r = crate::raw::ref_at(region.as_ptr().cast::<SortRun>());
     let (n, rb) = (r.len as usize, r.row_bytes as usize);
     let ok = r.kind == TABLE_SORT && r.pad[0] == RUN_SEALED && r.len <= r.cap && rb >= 16 * nkey;
     (ok && n
@@ -524,7 +534,9 @@ pub(super) fn sealed_run(region: &[u8], nkey: usize) -> Option<(usize, u64, usiz
 pub(super) fn window_objects(table: u64) -> u64 {
     // SAFETY: `table` is the address the Window proto's prepare laid in its handle word (its table, live for the
     // execution, never moved once laid); word 0 is read, never written.
-    unsafe { *(table as usize as *const u64).add(gravity_program::protos::WINDOW_PARTS_COUNT) }
+    crate::raw::read(
+        (table as usize as *const u64).wrapping_add(gravity_program::protos::WINDOW_PARTS_COUNT),
+    )
 }
 
 /// D3190: rows `a` and `b` of two sorted runs on their first `nkey` keys' `[flags, word]` pairs, as a run orders a key with
@@ -532,12 +544,10 @@ pub(super) fn window_objects(table: u64) -> u64 {
 pub(super) fn cmp_pairs(a: usize, b: usize, nkey: usize) -> core::cmp::Ordering {
     for w in 0..2 * nkey {
         // SAFETY: `a` and `b` are rows of sealed runs whose rows hold `nkey` pairs (`sealed_run`), read in place.
-        let (x, y) = unsafe {
-            (
-                (a as *const u64).add(w).read_unaligned(),
-                (b as *const u64).add(w).read_unaligned(),
-            )
-        };
+        let (x, y) = (
+            crate::raw::read_unaligned((a as *const u64).wrapping_add(w)),
+            crate::raw::read_unaligned((b as *const u64).wrapping_add(w)),
+        );
         if x != y {
             return x.cmp(&y);
         }

@@ -503,7 +503,7 @@ mod tests {
         assert_eq!(
             seen(
                 &rt,
-                unsafe { super::super::raw::image(core::ptr::null(), 1) },
+                super::super::raw::image(core::ptr::null(), 1),
                 1,
                 &mut |_| None,
                 &|| None

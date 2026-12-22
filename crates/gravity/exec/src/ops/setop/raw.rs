@@ -4,8 +4,8 @@
 //! record's key and count words.
 #![allow(unsafe_code)]
 use gravity_abi::breaker::{
-    table_kind, HashAgg, Owned, OwnerTop, RecordLayout, HASHAGG_HDR, LAYOUT_IMPLICIT_COUNT,
-    OWNERTOP_HDR, TABLE_AGG, TABLE_OWNED,
+    HashAgg, Owned, OwnerTop, RecordLayout, HASHAGG_HDR, LAYOUT_IMPLICIT_COUNT, OWNERTOP_HDR,
+    TABLE_AGG, TABLE_OWNED,
 };
 use gravity_abi::Ctx;
 use gravity_kernels::ops::setop::entries as abi;
@@ -17,12 +17,12 @@ use super::proto::MIN_REGION;
 /// no image word.
 /// # Safety
 /// `img`, when not null, addresses `1 + n` readable words for the call (kernels ops/setop/raw.rs `GenSeen`).
-pub(crate) unsafe fn image<'a>(img: *const u64, n: u64) -> Option<&'a [u64]> {
+pub(crate) fn image<'a>(img: *const u64, n: u64) -> Option<&'a [u64]> {
     if img.is_null() || n == 0 {
         return None;
     }
     // SAFETY: the caller's: `1 + n` readable words at `img`.
-    Some(unsafe { core::slice::from_raw_parts(img, 1 + n as usize) })
+    Some(crate::raw::slice_of(img, 1 + n as usize))
 }
 
 /// setop_rec-0043: a generation cell's held word (`GEN_HELD`), which the union's IR reads at its end (ops/setop/generation.rs
@@ -41,7 +41,7 @@ impl HeldWord {
     /// The word zeroed, outside every call of the object (the caller holds the object's state borrowed).
     pub(crate) fn clear(&self) {
         // SAFETY: `of`'s: the word is in a cell block alive to the execution's end; no call of the object reads it now
-        unsafe { self.0.write(0) };
+        crate::raw::write(self.0, 0);
     }
 }
 
@@ -49,7 +49,7 @@ impl HeldWord {
     /// The word set to `v`, inside the object's own call (`gen_op`: the IR reads it after the call returns).
     pub(crate) fn set(&self, v: u64) {
         // SAFETY: `of`'s / `gen_op`'s: the word is in a cell block alive to the execution's end
-        unsafe { self.0.write(v) };
+        crate::raw::write(self.0, v);
     }
 }
 
@@ -59,17 +59,18 @@ pub(crate) fn lay_cell(rt: u64) -> Box<[u64]> {
     use super::generation::WORDS;
     let mut cell = vec![0u64; WORDS].into_boxed_slice(); // alloc: Exec
                                                          // SAFETY: `cell` is WORDS words: the cell (its head written here, the held word zero), then the state's address.
-    unsafe {
-        let c = cell.as_mut_ptr();
-        c.cast::<abi::GenCell>().write(abi::GenCell {
+    let c = cell.as_mut_ptr();
+    crate::raw::write(
+        c.cast::<abi::GenCell>(),
+        abi::GenCell {
             head: abi8::Head {
                 magic: abi::GEN_MAGIC,
                 op: gen_op,
             },
             held: 0,
-        });
-        c.add(WORDS - 1).write(rt);
-    }
+        },
+    );
+    crate::raw::write(c.wrapping_add(WORDS - 1), rt);
     cell
 }
 
@@ -81,16 +82,16 @@ pub(crate) fn lay_cell(rt: u64) -> Box<[u64]> {
 unsafe fn gen_op(h: *mut abi8::Head, ctx: *mut Ctx, code: u64, a: u64, b: u64) -> i64 {
     use super::generation::{op, GenRt, WORDS};
     // SAFETY: the caller's: the cell's held word, then its state's address, laid by `lay_cell` for this execution.
-    let (held_word, rt) = unsafe {
-        (
-            HeldWord(h.cast::<u8>().add(abi::GEN_HELD).cast::<u64>()),
-            &*(*h.cast::<u64>().add(WORDS - 1) as *const GenRt),
-        )
-    };
+    let (held_word, rt) = (
+        HeldWord(h.cast::<u8>().wrapping_add(abi::GEN_HELD).cast::<u64>()),
+        crate::raw::ref_at(
+            crate::raw::read(h.cast::<u64>().wrapping_add(WORDS - 1)) as *const GenRt
+        ),
+    );
     // SAFETY: the IR's `1 + b` words at `a` (kernels raw.rs `GenSeen`, typesem userfp.rs `UserCollideProbe`): the KeyHash,
     // then the image.
     let img = if code == abi::OP_GEN_SEEN || code == abi::OP_GEN_HAS {
-        unsafe { image(a as *const u64, b) }
+        image(a as *const u64, b)
     } else {
         None
     };
@@ -113,23 +114,22 @@ pub(crate) fn region_count(r: &[u8], sent: usize) -> Option<i64> {
         return Some(0);
     }
     // SAFETY: a finished plain breaker region (a record table of one): its kind byte, then its header and record
-    unsafe {
-        let t = HashAgg::view(r.as_ptr());
-        if table_kind(r.as_ptr()) != TABLE_AGG {
-            // a region no row reached: zeroed, never laid out (the record host lays it out at the side's first row)
-            return (t.cap == 0 && r.iter().all(|&b| b == 0)).then_some(0);
-        }
-        if t.len == 0 {
-            return Some(0);
-        }
-        let n = *(t.record(0).as_ptr().add(sent) as *const i64);
-        // an implicit sentinel is the rows + 1 (`Rec::open` marks the record used with 1; abi's merge takes the 1 off too)
-        Some(if t.layout.flags & LAYOUT_IMPLICIT_COUNT != 0 {
-            (n - 1).max(0)
-        } else {
-            n
-        })
+    if crate::raw::table_kind(r.as_ptr()) != TABLE_AGG {
+        let t = crate::raw::ref_at(r.as_ptr().cast::<HashAgg>());
+        // a region no row reached: zeroed, never laid out (the record host lays it out at the side's first row)
+        return (t.cap == 0 && r.iter().all(|&b| b == 0)).then_some(0);
     }
+    let t = crate::raw::ref_at(r.as_ptr().cast::<HashAgg>());
+    if t.len == 0 {
+        return Some(0);
+    }
+    let n = crate::raw::read_unaligned(t.record(0).as_ptr().wrapping_add(sent).cast::<i64>());
+    // an implicit sentinel is the rows + 1 (`Rec::open` marks the record used with 1; abi's merge takes the 1 off too)
+    Some(if t.layout.flags & LAYOUT_IMPLICIT_COUNT != 0 {
+        (n - 1).max(0)
+    } else {
+        n
+    })
 }
 
 /// A record of a finished owned table (`owned_each`): its address, live while its slot's region stays laid out (the
@@ -142,19 +142,19 @@ impl Record {
     pub(crate) fn key_into(self, lay: &RecordLayout, n: usize, w: usize, out: &mut [u64]) {
         // SAFETY: `owned_each`'s record of the side's layout, which holds at least `w` key words (proto.rs checks
         // `nkeys() >= w` before it reads one)
-        unsafe { key_into(self.0, lay, n, w, out) }
+        key_into(self.0, lay, n, w, out);
     }
 
     /// The i64 count at byte `off` (a `Count` slot's offset in the record's layout).
     pub(crate) fn count(self, off: usize) -> i64 {
         // SAFETY: as `key`: a live record; `off` is a Count slot of its layout
-        unsafe { *(self.0.add(off) as *const i64) }
+        crate::raw::read_unaligned(self.0.wrapping_add(off).cast::<i64>())
     }
 
     /// The i64 count at byte `off` set to `v` (only the copy protocol writes its copy slot, before the emit reads it).
     pub(crate) fn set_count(self, off: usize, v: i64) {
         // SAFETY: as `count`
-        unsafe { *(self.0.add(off) as *mut i64) = v };
+        crate::raw::write_unaligned(self.0.wrapping_add(off).cast::<i64>(), v);
     }
 }
 
@@ -165,24 +165,26 @@ impl Record {
 pub(crate) fn owned_each(r: &mut [u8], size: usize, mut f: impl FnMut(Record)) -> Option<usize> {
     let own = r.as_mut_ptr();
     // SAFETY: a finished breaker region of at least `MIN_REGION` bytes; its kind byte says whether it is an owned table.
-    if unsafe { table_kind(own) } != TABLE_OWNED {
+    if crate::raw::table_kind(own) != TABLE_OWNED {
         return None;
     }
     // SAFETY: an owned table the owner phase finished: each owner's directory of (offset, count) runs of `size` records.
-    unsafe {
-        let o = Owned::view(own);
-        let mut n = 0;
-        for j in 0..o.nowners as usize {
-            let h = OwnerTop::view(o.owner(j));
-            let dir = o.owner(j).add(OWNERTOP_HDR) as *const u32;
-            for g in 0..h.worst as usize {
-                let (off, m) = (*dir.add(2 * g) as usize, *dir.add(2 * g + 1) as usize);
-                (0..m).for_each(|k| f(Record(o.owner(j).add(off + k * size))));
-                n += m;
-            }
+    let o = crate::raw::ref_at(own.cast::<Owned>());
+    let mut n = 0;
+    for j in 0..o.nowners as usize {
+        let owner_base = o.owner(j);
+        let h = crate::raw::ref_at(owner_base.cast::<OwnerTop>());
+        let dir = owner_base.wrapping_add(OWNERTOP_HDR).cast::<u32>();
+        for g in 0..h.worst as usize {
+            let (off, m) = (
+                crate::raw::read(dir.wrapping_add(2 * g)) as usize,
+                crate::raw::read(dir.wrapping_add(2 * g + 1)) as usize,
+            );
+            (0..m).for_each(|k| f(Record(owner_base.wrapping_add(off + k * size))));
+            n += m;
         }
-        Some(n)
     }
+    Some(n)
 }
 
 /// Whether finished region `r` (at least `MIN_REGION` bytes) is an owned table none of whose owners' directories counts a
@@ -190,16 +192,16 @@ pub(crate) fn owned_each(r: &mut [u8], size: usize, mut f: impl FnMut(Record)) -
 pub(crate) fn owned_empty(r: &mut [u8]) -> bool {
     let own = r.as_mut_ptr();
     // SAFETY: as `owned_each`: a finished region's kind byte, then an owned table's directories
-    unsafe {
-        table_kind(own) == TABLE_OWNED && {
-            let o = Owned::view(own);
-            (0..o.nowners as usize).all(|j| {
-                let h = OwnerTop::view(o.owner(j));
-                let dir = o.owner(j).add(OWNERTOP_HDR) as *const u32;
-                (0..h.worst as usize).all(|g| *dir.add(2 * g + 1) == 0)
-            })
-        }
+    if crate::raw::table_kind(own) != TABLE_OWNED {
+        return false;
     }
+    let o = crate::raw::ref_at(own.cast::<Owned>());
+    (0..o.nowners as usize).all(|j| {
+        let owner_base = o.owner(j);
+        let h = crate::raw::ref_at(owner_base.cast::<OwnerTop>());
+        let dir = owner_base.wrapping_add(OWNERTOP_HDR).cast::<u32>();
+        (0..h.worst as usize).all(|g| crate::raw::read(dir.wrapping_add(2 * g + 1)) == 0)
+    })
 }
 
 /// A record's key: its image words (`w` of them; a NULL key's words are zero, as `emit_image` writes them) and the NULL
@@ -209,19 +211,13 @@ pub(crate) fn owned_empty(r: &mut [u8]) -> bool {
 ///
 /// # Safety
 /// `rec` is a record of layout `lay` with at least `w` key words; `out` holds `key_len(n, w)` words.
-pub(crate) unsafe fn key_into(
-    rec: *const u8,
-    lay: &RecordLayout,
-    n: usize,
-    w: usize,
-    out: &mut [u64],
-) {
+pub(crate) fn key_into(rec: *const u8, lay: &RecordLayout, n: usize, w: usize, out: &mut [u64]) {
     for (i, o) in out[..w].iter_mut().enumerate() {
-        *o = *(rec.add(lay.key_off(i)) as *const u64);
+        *o = crate::raw::read_unaligned(rec.wrapping_add(lay.key_off(i)).cast::<u64>());
     }
     for (f, o) in out[w..key_len(n, w)].iter_mut().enumerate() {
         let flags = if lay.nkeys() > w + f {
-            *(rec.add(lay.key_off(w + f)) as *const u64)
+            crate::raw::read_unaligned(rec.wrapping_add(lay.key_off(w + f)).cast::<u64>())
         } else {
             0
         };
@@ -247,7 +243,6 @@ pub(crate) fn key_len(n: usize, w: usize) -> usize {
 #[cfg(test)]
 pub(crate) unsafe fn key(rec: *const u8, lay: &RecordLayout, n: usize, w: usize) -> Vec<u64> {
     let mut k = vec![0u64; key_len(n, w)]; // alloc: Cold
-                                           // SAFETY: the caller's
-    unsafe { key_into(rec, lay, n, w, &mut k) };
+    key_into(rec, lay, n, w, &mut k);
     k
 }

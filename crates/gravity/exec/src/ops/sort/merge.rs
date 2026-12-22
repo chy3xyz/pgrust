@@ -694,7 +694,11 @@ impl Merge for Resident {
         } else {
             // a held run is a sealed worker run, idle until the section's detach, after `finish`
             let (mut runs, rb, shape) = self.runs(held.iter().copied())?;
-            let s = shape.expect("a held run");
+            let Some(s) = shape else {
+                return Err(Error::host(
+                    "gravity: runs.sort: a held run without its shape",
+                ));
+            };
             // D3027 (b): past the cap the runs stay sealed where they lie for `after_pipeline`'s put; the leader lays none.
             // D3259: under `ArmSort` (no `over`) they go back to `held`, which its `after` merges or puts.
             if self.past_cap(&runs, rb, &s) {

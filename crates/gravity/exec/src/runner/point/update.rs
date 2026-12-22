@@ -262,11 +262,17 @@ fn run_in(
     mcx: Mcx<'_>,
     h: skip::Hit,
 ) -> PgResult<Result<QueryCompletion, &'static str>> {
-    let mt = pstmt
-        .planTree
-        .and_then(|n| n.as_modify_table())
-        .expect("checked by shape");
-    let n = set_cols(mt).expect("checked by shape").len();
+    let Some(mt) = pstmt.planTree.and_then(|n| n.as_modify_table()) else {
+        return Err(crate::glue::internal(
+            "gravity: point UPDATE without its ModifyTable",
+        ));
+    };
+    let Some(cols) = set_cols(mt) else {
+        return Err(crate::glue::internal(
+            "gravity: point UPDATE without its SET columns",
+        ));
+    };
+    let n = cols.len();
     let tl = &s.scan.scan.plan.targetlist;
     if !tl
         .iter()
@@ -291,11 +297,16 @@ fn run_in(
 
 /// The SET columns' attnos, in the target list's order.
 fn targets_of<'m>(mcx: Mcx<'m>, pstmt: &PlannedStmt<'_>) -> PgResult<PgVec<'m, i16>> {
-    let mt = pstmt
-        .planTree
-        .and_then(|n| n.as_modify_table())
-        .expect("checked by shape");
-    let cols = set_cols(mt).expect("checked by shape");
+    let Some(mt) = pstmt.planTree.and_then(|n| n.as_modify_table()) else {
+        return Err(crate::glue::internal(
+            "gravity: point UPDATE without its ModifyTable",
+        ));
+    };
+    let Some(cols) = set_cols(mt) else {
+        return Err(crate::glue::internal(
+            "gravity: point UPDATE without its SET columns",
+        ));
+    };
     let mut targets: PgVec<'m, i16> = PgVec::new_in(mcx);
     targets
         .try_reserve_exact(cols.len())
