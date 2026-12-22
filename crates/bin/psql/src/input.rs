@@ -131,7 +131,7 @@ impl InputStack {
     }
 }
 
-fn io_errmsg(e: &std::io::Error) -> String {
+pub(crate) fn io_errmsg(e: &std::io::Error) -> String {
     // strerror-style text, matching what psql shows ("No such file or
     // directory").
     #[cfg(unix)]

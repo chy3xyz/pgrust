@@ -9,28 +9,52 @@
 //! formats/line styles/xheader widths fail with a clear error rather than
 //! silently rendering the wrong layout.
 
+use std::io::Write as _;
+use std::process::Command;
+
 use crate::input::InputStack;
 use crate::lexer::ScanState;
 use crate::{describe, do_connect, help, print, ConnParams, PsqlState};
 
 /// One parsed option token, with psql's OT_NORMAL quoting: single quotes
 /// stripped (with escape processing), double quotes KEPT (patterns need
-/// them), :var expanded outside quotes.
-fn scan_option(
+/// them), :var expanded outside quotes. Returns (value, quoted) where
+/// quoted records whether a real quote led to the value (for \echo -n).
+fn scan_option_q(
     rest: &mut &str,
     vars: &std::collections::HashMap<String, String>,
     strip_semicolon: bool,
-) -> Option<String> {
+    filepipe: bool,
+) -> Option<(String, bool)> {
     let s = rest.trim_start();
     if s.is_empty() || s.starts_with('\\') {
         *rest = s;
         return None;
+    }
+    // OT_FILEPIPE: an argument beginning with '|' consumes the whole rest
+    // of the line (xslashwholeline), with no variable/quote processing.
+    if filepipe && s.starts_with('|') {
+        let mut out = s.to_string();
+        if strip_semicolon {
+            while out.ends_with(';')
+                || out
+                    .chars()
+                    .last()
+                    .map(|c| c.is_ascii_whitespace())
+                    .unwrap_or(false)
+            {
+                out.pop();
+            }
+        }
+        *rest = "";
+        return Some((out, false));
     }
     let chars: Vec<char> = s.chars().collect();
     let mut i = 0usize;
     let n = chars.len();
     let mut out = String::new();
     let mut had_quote = false;
+    let mut was_quoted = false;
     // Counts trailing output bytes that came from unquoted text, mirroring
     // psqlscanslash.l's unquoted_option_chars for trailing-';' stripping.
     let mut unquoted_tail = 0usize;
@@ -41,6 +65,7 @@ fn scan_option(
             '\\' => break, // next backslash command starts here
             '\'' => {
                 had_quote = true;
+                was_quoted = true;
                 unquoted_tail = 0;
                 i += 1;
                 while i < n {
@@ -74,6 +99,7 @@ fn scan_option(
             '"' => {
                 // Copied verbatim INCLUDING the quotes.
                 had_quote = true;
+                was_quoted = true;
                 unquoted_tail = 0;
                 out.push('"');
                 i += 1;
@@ -120,8 +146,147 @@ fn scan_option(
     if out.is_empty() && !had_quote {
         None
     } else {
-        Some(out)
+        Some((out, was_quoted))
     }
+}
+
+#[allow(dead_code)]
+fn scan_option(
+    rest: &mut &str,
+    vars: &std::collections::HashMap<String, String>,
+    strip_semicolon: bool,
+) -> Option<String> {
+    scan_option_q(rest, vars, strip_semicolon, false).map(|(s, _)| s)
+}
+
+/// Valid psql variable name (variables.c valid_variable_name).
+pub fn valid_variable_name(name: &str) -> bool {
+    !name.is_empty()
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || (c as u32) >= 0x80)
+}
+
+/// SetVariable (variables.c): validate the name, unsets when value is None,
+/// reports invalid names like C.
+pub fn set_variable_checked(
+    vars: &mut std::collections::HashMap<String, String>,
+    name: &str,
+    value: Option<String>,
+) -> bool {
+    if !valid_variable_name(name) {
+        if value.is_none() {
+            return true;
+        }
+        eprintln!("invalid variable name: \"{name}\"");
+        return false;
+    }
+    match value {
+        Some(v) => {
+            vars.insert(name.to_string(), v);
+        }
+        None => {
+            vars.remove(name);
+        }
+    }
+    true
+}
+
+/// Variables with assign hooks in C psql; \gset warns and skips them.
+pub fn is_special_variable(name: &str) -> bool {
+    matches!(
+        name,
+        "AUTOCOMMIT"
+            | "ON_ERROR_STOP"
+            | "QUIET"
+            | "SINGLELINE"
+            | "SINGLESTEP"
+            | "FETCH_COUNT"
+            | "HISTFILE"
+            | "HISTSIZE"
+            | "IGNOREEOF"
+            | "ECHO"
+            | "ECHO_HIDDEN"
+            | "ON_ERROR_ROLLBACK"
+            | "COMP_KEYWORD_CASE"
+            | "HISTCONTROL"
+            | "PROMPT1"
+            | "PROMPT2"
+            | "PROMPT3"
+            | "VERBOSITY"
+            | "SHOW_ALL_RESULTS"
+            | "SHOW_CONTEXT"
+            | "HIDE_TOAST_COMPRESSION"
+            | "HIDE_TABLEAM"
+            | "WATCH_INTERVAL"
+    )
+}
+
+/// conditional_active (fe_utils/conditional.c).
+pub fn conditional_active(st: &PsqlState) -> bool {
+    match st.cond_stack.last().map(|f| f.state) {
+        None | Some(crate::IfState::True) | Some(crate::IfState::ElseTrue) => true,
+        _ => false,
+    }
+}
+
+/// expand_tilde (common.c): ~ and ~/ use HOME; ~user uses getpwnam.
+fn expand_tilde(filename: &str) -> String {
+    if !filename.starts_with('~') {
+        return filename.to_string();
+    }
+    let (user, rest) = match filename.find('/') {
+        Some(i) => (&filename[1..i], &filename[i..]),
+        None => (&filename[1..], ""),
+    };
+    let home = if user.is_empty() {
+        std::env::var("HOME").ok().filter(|v| !v.is_empty())
+    } else {
+        #[cfg(unix)]
+        {
+            let cuser = std::ffi::CString::new(user).ok();
+            cuser.and_then(|cu| unsafe {
+                let pw = libc::getpwnam(cu.as_ptr());
+                if pw.is_null() || (*pw).pw_dir.is_null() {
+                    None
+                } else {
+                    Some(
+                        std::ffi::CStr::from_ptr((*pw).pw_dir)
+                            .to_string_lossy()
+                            .into_owned(),
+                    )
+                }
+            })
+        }
+        #[cfg(not(unix))]
+        {
+            None
+        }
+    };
+    match home {
+        Some(h) if !h.is_empty() => format!("{h}{rest}"),
+        _ => filename.to_string(),
+    }
+}
+
+fn home_dir() -> Option<String> {
+    if let Ok(h) = std::env::var("HOME") {
+        if !h.is_empty() {
+            return Some(h);
+        }
+    }
+    #[cfg(unix)]
+    unsafe {
+        let pw = libc::getpwuid(libc::geteuid());
+        if !pw.is_null() && !(*pw).pw_dir.is_null() {
+            return Some(
+                std::ffi::CStr::from_ptr((*pw).pw_dir)
+                    .to_string_lossy()
+                    .into_owned(),
+            );
+        }
+    }
+    None
 }
 
 /// Execute one backslash line (without the leading '\'). May contain a
@@ -140,27 +305,54 @@ pub fn exec_meta(st: &mut PsqlState, line: &str, input: &mut InputStack, scan: &
         // "\\" alone: psql's separator; nothing to do.
         return;
     }
-    let vars = st.vars.clone();
+    // In inactive \if branches, variable substitution is suppressed. \elif
+    // in a false branch is about to evaluate its expression, so it gets
+    // normal expansion.
+    let active = conditional_active(st);
+    let expand = active
+        || (cmd == "elif"
+            && matches!(
+                st.cond_stack.last().map(|f| f.state),
+                Some(crate::IfState::False)
+            ));
+    let vars = if expand {
+        st.vars.clone()
+    } else {
+        std::collections::HashMap::new()
+    };
     let mut opts: Vec<String> = Vec::new();
+    let mut opt_quoted: Vec<bool> = Vec::new();
     let mut opt_rest = rest;
     // Pre-scan all options (commands consume what they need). C scans the
-    // first argument of \C, \t, and \x with trailing unquoted semicolons
-    // stripped.
-    let strip_first_semicolon = matches!(cmd, "C" | "t" | "x");
-    loop {
-        let before = opt_rest;
-        let strip = strip_first_semicolon && opts.is_empty();
-        match scan_option(&mut opt_rest, &vars, strip) {
-            Some(o) => opts.push(o),
-            None => {
-                opt_rest = before.trim_start();
-                break;
+    // first argument of \C, \t, \x, and \o with trailing unquoted
+    // semicolons stripped. \o/\g/\gx use OT_FILEPIPE.
+    let strip_first_semicolon = matches!(cmd, "C" | "t" | "x" | "o" | "out");
+    let filepipe = matches!(cmd, "o" | "out" | "g" | "gx");
+    // \! takes the whole rest of the line (OT_WHOLE_LINE); backslashes and
+    // spaces are part of the shell command, not further options.
+    if cmd != "!" {
+        loop {
+            let before = opt_rest;
+            let strip = strip_first_semicolon && opts.is_empty();
+            match scan_option_q(&mut opt_rest, &vars, strip, filepipe) {
+                Some((o, q)) => {
+                    opts.push(o);
+                    opt_quoted.push(q);
+                }
+                None => {
+                    opt_rest = before.trim_start();
+                    break;
+                }
             }
         }
     }
-    let chained = opt_rest.strip_prefix('\\').map(|s| s.to_string());
+    let chained = if cmd == "!" {
+        None
+    } else {
+        opt_rest.strip_prefix('\\').map(|s| s.to_string())
+    };
 
-    dispatch(st, cmd, &opts, rest.trim_start(), input, scan);
+    dispatch(st, cmd, &opts, &opt_quoted, rest.trim_start(), input, scan);
 
     if let Some(next) = chained {
         if !next.is_empty() {
@@ -838,14 +1030,234 @@ fn warn_extra_args(cmd: &str, opts: &[String], used: usize) {
     }
 }
 
+pub(crate) fn record_shell_status(st: &mut PsqlState, status: Option<std::process::ExitStatus>) {
+    let code = match status {
+        Some(s) => {
+            if let Some(c) = s.code() {
+                c
+            } else {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::process::ExitStatusExt;
+                    s.signal().map(|sig| 128 + sig).unwrap_or(1)
+                }
+                #[cfg(not(unix))]
+                {
+                    1
+                }
+            }
+        }
+        None => 0,
+    };
+    st.vars.insert(
+        "SHELL_ERROR".to_string(),
+        if code == 0 { "false" } else { "true" }.to_string(),
+    );
+    st.vars
+        .insert("SHELL_EXIT_CODE".to_string(), code.to_string());
+}
+
+fn save_cond_snapshot(st: &mut PsqlState, scan: &ScanState) {
+    if let Some(f) = st.cond_stack.last_mut() {
+        f.saved = Some(scan.snapshot());
+    }
+}
+
+fn restore_cond_snapshot(st: &PsqlState, scan: &mut ScanState) {
+    let snap = st.cond_stack.last().and_then(|f| f.saved.clone());
+    if let Some(s) = snap {
+        scan.restore(&s);
+    }
+}
+
+fn set_cond_state(st: &mut PsqlState, state: crate::IfState) {
+    if let Some(f) = st.cond_stack.last_mut() {
+        f.state = state;
+    }
+}
+
+fn cmd_if(st: &mut PsqlState, opts: &[String], scan: &ScanState) {
+    let expr = opts.join(" ");
+    if conditional_active(st) {
+        st.cond_stack.push(crate::CondFrame {
+            state: crate::IfState::True,
+            saved: Some(scan.snapshot()),
+        });
+        let truth = parse_bool(&expr, Some("\\if expression")) == Some(true);
+        if !truth {
+            set_cond_state(st, crate::IfState::False);
+        }
+    } else {
+        st.cond_stack.push(crate::CondFrame {
+            state: crate::IfState::Ignored,
+            saved: Some(scan.snapshot()),
+        });
+    }
+}
+
+fn cmd_elif(st: &mut PsqlState, opts: &[String], scan: &mut ScanState) {
+    let Some(state) = st.cond_stack.last().map(|f| f.state) else {
+        eprintln!("\\elif: no matching \\if");
+        st.last_error = true;
+        return;
+    };
+    match state {
+        crate::IfState::True => {
+            save_cond_snapshot(st, scan);
+            set_cond_state(st, crate::IfState::Ignored);
+        }
+        crate::IfState::False => {
+            restore_cond_snapshot(st, scan);
+            set_cond_state(st, crate::IfState::True);
+            let expr = opts.join(" ");
+            let truth = parse_bool(&expr, Some("\\elif expression")) == Some(true);
+            if !truth {
+                set_cond_state(st, crate::IfState::False);
+            }
+        }
+        crate::IfState::Ignored => {
+            restore_cond_snapshot(st, scan);
+        }
+        crate::IfState::ElseTrue | crate::IfState::ElseFalse => {
+            eprintln!("\\elif: cannot occur after \\else");
+            st.last_error = true;
+        }
+    }
+}
+
+fn cmd_else(st: &mut PsqlState, scan: &mut ScanState) {
+    let Some(state) = st.cond_stack.last().map(|f| f.state) else {
+        eprintln!("\\else: no matching \\if");
+        st.last_error = true;
+        return;
+    };
+    match state {
+        crate::IfState::True => {
+            save_cond_snapshot(st, scan);
+            set_cond_state(st, crate::IfState::ElseFalse);
+        }
+        crate::IfState::False => {
+            restore_cond_snapshot(st, scan);
+            set_cond_state(st, crate::IfState::ElseTrue);
+        }
+        crate::IfState::Ignored => {
+            restore_cond_snapshot(st, scan);
+            set_cond_state(st, crate::IfState::ElseFalse);
+        }
+        crate::IfState::ElseTrue | crate::IfState::ElseFalse => {
+            eprintln!("\\else: cannot occur after \\else");
+            st.last_error = true;
+        }
+    }
+}
+
+fn cmd_endif(st: &mut PsqlState, scan: &mut ScanState) {
+    let Some(state) = st.cond_stack.last().map(|f| f.state) else {
+        eprintln!("\\endif: no matching \\if");
+        st.last_error = true;
+        return;
+    };
+    match state {
+        crate::IfState::True | crate::IfState::ElseTrue => {
+            st.cond_stack.pop();
+        }
+        crate::IfState::False | crate::IfState::Ignored | crate::IfState::ElseFalse => {
+            restore_cond_snapshot(st, scan);
+            st.cond_stack.pop();
+        }
+    }
+}
+
+fn cmd_g(
+    st: &mut PsqlState,
+    cmd: &str,
+    opts: &[String],
+    input: &mut InputStack,
+    scan: &mut ScanState,
+) {
+    let saved_popt = st.popt.clone();
+    let mut idx = 0usize;
+    let mut failed = false;
+    if let Some(first) = opts.first() {
+        if first.starts_with('(') {
+            let mut first_opt = true;
+            let mut found_rparen = false;
+            while idx < opts.len() && !found_rparen {
+                let token = opts[idx].clone();
+                idx += 1;
+                let mut option = if first_opt {
+                    token[1..].to_string()
+                } else {
+                    token
+                };
+                first_opt = false;
+                if option.ends_with(')') {
+                    option.pop();
+                    found_rparen = true;
+                }
+                if !option.is_empty() {
+                    let (name, value) = match option.split_once('=') {
+                        Some((n, v)) => (n, Some(v)),
+                        None => (option.as_str(), None),
+                    };
+                    if !do_pset(&mut st.popt, name, value, true) {
+                        failed = true;
+                    }
+                }
+            }
+            if !found_rparen {
+                eprintln!("\\{cmd}: missing right parenthesis");
+                failed = true;
+            }
+        }
+    }
+    if failed {
+        st.popt = saved_popt;
+        st.last_error = true;
+        return;
+    }
+    let fname = if idx < opts.len() {
+        let f = opts[idx].clone();
+        idx += 1;
+        Some(f)
+    } else {
+        None
+    };
+    warn_extra_args(cmd, opts, idx);
+    if cmd == "gx" {
+        st.popt.expanded = 1;
+    }
+    if let Some(f) = fname {
+        let expanded = expand_tilde(&f);
+        // An empty quoted filename opens stdout, like openQueryOutputFile.
+        st.gfname = Some(expanded);
+    }
+    let q = scan.query_for_g();
+    let ok = crate::send_query(st, &q, input, -1);
+    scan.finish_g_query(q);
+    st.popt = saved_popt;
+    if !ok {
+        st.last_error = true;
+    }
+}
+
 fn dispatch(
     st: &mut PsqlState,
     cmd: &str,
     opts: &[String],
+    opt_quoted: &[bool],
     raw_rest: &str,
     input: &mut InputStack,
     scan: &mut ScanState,
 ) {
+    st.last_error = false;
+    let active = conditional_active(st);
+    if !active && !matches!(cmd, "if" | "elif" | "else" | "endif") {
+        if st.interactive {
+            eprintln!("\\{cmd} command ignored; use \\endif or Ctrl+C to exit current \\if block");
+        }
+        return;
+    }
     match cmd {
         "q" | "quit" => st.quit = true,
         "pset" => match opts.first() {
@@ -941,23 +1353,44 @@ fn dispatch(
                 println!("Timing is {}.", on_off(st.timing));
             }
         }
-        "echo" => {
-            // \echo [-n] args...  Note: uses the RAW remainder split into
-            // the already-scanned options.
-            let mut items: Vec<&str> = opts.iter().map(|s| s.as_str()).collect();
-            let mut newline = true;
-            if items.first() == Some(&"-n") {
-                newline = false;
-                items.remove(0);
+        "echo" | "qecho" | "warn" => {
+            // exec_command_echo (command.c): `-n` is only special when it is
+            // the first unquoted option.
+            let mut no_newline = false;
+            let mut first = true;
+            let mut text = String::new();
+            for (i, value) in opts.iter().enumerate() {
+                let quoted = opt_quoted.get(i).copied().unwrap_or(false);
+                if first && !no_newline && !quoted && value == "-n" {
+                    no_newline = true;
+                } else {
+                    if first {
+                        first = false;
+                    } else {
+                        text.push(' ');
+                    }
+                    text.push_str(value);
+                }
             }
-            let text = items.join(" ");
-            if newline {
-                println!("{text}");
-            } else {
-                print!("{text}");
+            if !no_newline {
+                text.push('\n');
             }
-            let _ = std::io::Write::flush(&mut std::io::stdout());
-            let _ = raw_rest;
+            match cmd {
+                "warn" => {
+                    let mut err = std::io::stderr();
+                    let _ = err.write_all(text.as_bytes());
+                    let _ = err.flush();
+                }
+                "qecho" => {
+                    let _ = st.query_out.write_bytes(text.as_bytes());
+                    st.query_out.flush_out();
+                }
+                _ => {
+                    let mut out = std::io::stdout();
+                    let _ = out.write_all(text.as_bytes());
+                    let _ = out.flush();
+                }
+            }
         }
         "set" => match opts.len() {
             0 => {
@@ -1035,10 +1468,137 @@ fn dispatch(
                 st.last_error = true;
             }
         }
+        "if" => cmd_if(st, opts, scan),
+        "elif" => cmd_elif(st, opts, scan),
+        "else" => cmd_else(st, scan),
+        "endif" => cmd_endif(st, scan),
+        "g" | "gx" => cmd_g(st, cmd, opts, input, scan),
+        "gset" => {
+            warn_extra_args(cmd, opts, 1);
+            st.gset_prefix = Some(opts.first().cloned().unwrap_or_default());
+            let q = scan.query_for_g();
+            let ok = crate::send_query(st, &q, input, -1);
+            scan.finish_g_query(q);
+            if !ok {
+                st.last_error = true;
+            }
+        }
+        "gexec" => {
+            warn_extra_args(cmd, opts, 0);
+            st.gexec_flag = true;
+            let q = scan.query_for_g();
+            let ok = crate::send_query(st, &q, input, -1);
+            scan.finish_g_query(q);
+            if !ok {
+                st.last_error = true;
+            }
+        }
+        "gdesc" => {
+            warn_extra_args(cmd, opts, 0);
+            st.gdesc_flag = true;
+            let q = scan.query_for_g();
+            let ok = crate::send_query(st, &q, input, -1);
+            scan.finish_g_query(q);
+            if !ok {
+                st.last_error = true;
+            }
+        }
+        "o" | "out" => {
+            let fname = opts.first().map(|f| expand_tilde(f));
+            match crate::open_query_output(fname.as_deref()) {
+                Ok(new_out) => {
+                    let mut old = std::mem::replace(&mut st.query_out, new_out);
+                    if let Some(status) = old.close() {
+                        record_shell_status(st, Some(status));
+                    }
+                    warn_extra_args(cmd, opts, 1);
+                }
+                Err(e) => {
+                    eprintln!("{e}");
+                    st.last_error = true;
+                }
+            }
+        }
+        "cd" => {
+            let dir = match opts.first() {
+                Some(d) => Some(d.clone()),
+                None => home_dir(),
+            };
+            let Some(dir) = dir else {
+                let uid = unsafe { libc::geteuid() };
+                eprintln!("could not get home directory for user ID {uid}");
+                st.last_error = true;
+                return;
+            };
+            match std::env::set_current_dir(&dir) {
+                Ok(()) => warn_extra_args(cmd, opts, 1),
+                Err(e) => {
+                    eprintln!(
+                        "\\{cmd}: could not change directory to \"{dir}\": {}",
+                        crate::input::io_errmsg(&e)
+                    );
+                    st.last_error = true;
+                }
+            }
+        }
+        "getenv" => {
+            let myvar = opts.first();
+            let envvar = opts.get(1);
+            match (myvar, envvar) {
+                (Some(myvar), Some(envvar)) => {
+                    if let Ok(val) = std::env::var(envvar) {
+                        if !set_variable_checked(&mut st.vars, myvar, Some(val)) {
+                            st.last_error = true;
+                        }
+                    }
+                    warn_extra_args(cmd, opts, 2);
+                }
+                _ => {
+                    eprintln!("\\{cmd}: missing required argument");
+                    st.last_error = true;
+                }
+            }
+        }
+        "setenv" => match opts.first() {
+            None => {
+                eprintln!("\\{cmd}: missing required argument");
+                st.last_error = true;
+            }
+            Some(name) if name.contains('=') => {
+                eprintln!("\\{cmd}: environment variable name must not contain \"=\"");
+                st.last_error = true;
+            }
+            Some(name) => {
+                match opts.get(1) {
+                    Some(val) => std::env::set_var(name, val),
+                    None => std::env::remove_var(name),
+                }
+                warn_extra_args(cmd, opts, 2);
+            }
+        },
+        "!" => {
+            let command = raw_rest.trim_start();
+            let _ = std::io::stdout().flush();
+            let _ = std::io::stderr().flush();
+            let status = if command.is_empty() {
+                let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".to_string());
+                Command::new(shell).status()
+            } else {
+                Command::new("/bin/sh").arg("-c").arg(command).status()
+            };
+            match status {
+                Ok(s) => record_shell_status(st, Some(s)),
+                Err(e) => {
+                    let _ = e;
+                    eprintln!("\\!: failed");
+                    st.last_error = true;
+                }
+            }
+        }
         // Deliberately-unsupported psql features (documented in README):
         // clean message, no half implementation.
-        "copy" | "crosstabview" | "gexec" | "gx" | "h" | "help" | "lo_import" | "lo_export"
-        | "lo_list" | "lo_unlink" => {
+        "copy" | "crosstabview" | "h" | "help" | "lo_import" | "lo_export" | "lo_list"
+        | "lo_unlink" => {
             eprintln!("\\{cmd}: not supported by this psql port yet");
             st.last_error = true;
         }
@@ -1373,6 +1933,64 @@ mod tests {
         assert_eq!(pset_value_string("xheader_width", &p), "9");
         assert!(do_pset(&mut p, "linestyle", Some("unicode"), true));
         assert_eq!(pset_value_string("linestyle", &p), "unicode");
+    }
+
+    #[test]
+    fn scan_option_quote_flag_and_filepipe_match_lexer_rules() {
+        let vars = std::collections::HashMap::new();
+        let mut rest = "'-n' plain";
+        assert_eq!(
+            scan_option_q(&mut rest, &vars, false, false),
+            Some(("-n".to_string(), true))
+        );
+        assert_eq!(
+            scan_option_q(&mut rest, &vars, false, false),
+            Some(("plain".to_string(), false))
+        );
+        // OT_FILEPIPE consumes the whole rest of line, including spaces and
+        // backslashes, without quote/variable processing.
+        let mut rest = "|cat > out file \\x";
+        assert_eq!(
+            scan_option_q(&mut rest, &vars, false, true),
+            Some(("|cat > out file \\x".to_string(), false))
+        );
+        assert_eq!(rest, "");
+        // Trailing semicolons/whitespace are stripped for \o-style wholeline.
+        let mut rest = "|cat > out;  ";
+        assert_eq!(
+            scan_option_q(&mut rest, &vars, true, true),
+            Some(("|cat > out".to_string(), false))
+        );
+        // Quoted semicolons are not part of the unquoted tail.
+        let mut rest = "'foo;';";
+        assert_eq!(
+            scan_option_q(&mut rest, &vars, true, false),
+            Some(("foo;".to_string(), true))
+        );
+    }
+
+    #[test]
+    fn variable_name_validation_and_special_variables_match_c() {
+        assert!(valid_variable_name("abc_123"));
+        assert!(valid_variable_name("é"));
+        assert!(!valid_variable_name(""));
+        assert!(!valid_variable_name("-a"));
+        assert!(!valid_variable_name("a b"));
+        let mut vars = std::collections::HashMap::new();
+        assert!(set_variable_checked(&mut vars, "x", Some("1".to_string())));
+        assert_eq!(vars.get("x").map(String::as_str), Some("1"));
+        assert!(set_variable_checked(&mut vars, "x", None));
+        assert!(!vars.contains_key("x"));
+        assert!(!set_variable_checked(
+            &mut vars,
+            "-bad",
+            Some("v".to_string())
+        ));
+        // Deleting an invalid name is a silent no-op like C.
+        assert!(set_variable_checked(&mut vars, "-bad", None));
+        assert!(is_special_variable("ON_ERROR_STOP"));
+        assert!(is_special_variable("PROMPT1"));
+        assert!(!is_special_variable("foo"));
     }
 
     #[test]

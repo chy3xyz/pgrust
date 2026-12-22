@@ -1,6 +1,6 @@
 # psql `\pset` and output-format CLI compatibility
 
-Status: W36 deliverable (2026-12-22), extended by W59 (2026-12-22), W61 (2026-12-22), W62 (2026-12-22), and W65 (2026-12-22).
+Status: W36 deliverable (2026-12-22), extended by W59 (2026-12-22), W61 (2026-12-22), W62 (2026-12-22), W65 (2026-12-22), and W67 (2026-12-22).
 This documents the `\pset` meta-command and the output-format CLI flags
 implemented in the pgrust `psql` port
 (`crates/bin/psql/src/{args.rs,commands.rs,print.rs,main.rs}`), what they
@@ -242,9 +242,109 @@ line styles, and `xheader_width` values.
   special case after `latex` so `l` resolves to `latex` and `latex-*` to
   `latex-longtable`, matching C.
 
+### Query buffer `\g` family, `\if` conditionals, output and OS commands (W67)
+
+`mainloop.c` query-buffer transfer (`previous_buf`, reset after `\g`),
+`fe_utils/conditional.c` conditional stack + query-buffer snapshots, and the
+selected `command.c` handlers are ported:
+
+- **`\g` / `\gx`** (`cmd_g`, `exec_command_g`/`process_command_g_options`):
+  executes the current query buffer, or the previous query when the buffer
+  is empty (`copy_previous_query`). `\gx` forces `expanded=on` for that one
+  query. Parenthesized pset options `(name[=value] ...)` are parsed in
+  `OT_NORMAL` token order (including quoted values, multiple tokens, missing
+  `)` error `\g: missing right parenthesis`), applied quietly, and restored
+  after the query; an invalid option restores all settings, reports C's
+  diagnostics, and leaves the query buffer intact for later execution.
+  Optional `FILE` / `|pipe` output (with `OT_FILEPIPE` whole-line pipes, `~`
+  expansion, and `\g: extra argument ... ignored` warnings) redirects result
+  tuples for that query only. `\g`/`\gx` share the normal query result
+  renderer, including command statuses and timing.
+- **`\gset [PREFIX]`** (`exec_command_gset`, `StoreQueryTuple`): stores the
+  single row of the last `TUPLES_OK` result into `PREFIX<column>` variables;
+  NULL unsets the variable; special variables with hooks (the `startup.c`
+  list: `AUTOCOMMIT`, `ON_ERROR_STOP`, `PROMPT1-3`, etc.) warn and are
+  skipped; invalid variable names and `no rows`/`more than one row` errors
+  match C's text.
+- **`\gexec`** (`exec_command_gexec`, `ExecQueryTuples`): executes each
+  non-NULL field of the last result as a SQL query (with `-a` echoing), keeps
+  going after errors unless `ON_ERROR_STOP` is set, and honors
+  `ON_ERROR_STOP` (abandons remaining fields, exit 3 at top level).
+- **`\gdesc`** (`exec_command_gdesc`, `DescribeQuery`): sends extended-protocol
+  `Parse("") + Sync` and `Describe('S', "") + Sync` (`proto.rs`
+  `prepare_and_describe`), builds C's `SELECT name AS "Column", ... FROM
+  (VALUES (...))` query using `PQescapeLiteral` quoting/backslash escaping,
+  prints the result table through the normal renderer, or
+  `The command has no result, or the result has no columns.` when the
+  statement has no result columns. Parse/describe errors print like
+  `PQerrorMessage`.
+- **`\if EXPR` / `\elif` / `\else` / `\endif`** (`exec_command_if` family,
+  `conditional_stack_*`): gathers all expression tokens joined by spaces and
+  evaluates with `ParseVariableBool` (`\if expression` / `\elif expression`
+  diagnostics); maintains the five C branch states, saves/restores query
+  buffer + lexer quote/paren state at branch boundaries (inactive SQL/meta
+  commands and `:var` expansion are suppressed), handles nesting, unmatched
+  branch/block errors, `cannot occur after \else`, and EOF
+  `reached EOF without finding closing \endif(s)`.
+- **`\o [FILE]`** (`exec_command_out`, `setQFout`/`openQueryOutputFile`):
+  redirects query results, command statuses, notifications, `COPY TO`
+  output, and `\qecho` to a file or `|shell` pipe; no argument resets to
+  stdout; open failures keep the previous stream and print
+  `<file>: <strerror>`; closing a pipe updates `SHELL_ERROR` /
+  `SHELL_EXIT_CODE`. `\o` filenames use `OT_FILEPIPE` (whole-line pipes,
+  trailing unquoted semicolon/space stripping like C).
+- **`\qecho` / `\warn` / `\echo`** (`exec_command_echo`): shared option
+  scanner with quote tracking so only a first *unquoted* `-n` suppresses the
+  newline; `\qecho` writes to the `\o` stream, `\warn` to stderr.
+- **`\cd [DIR]`**, **`\getenv PSQLVAR ENVVAR`**, **`\setenv NAME [VALUE]`**:
+  implement C's chdir/home lookup, environment read/write/unset, missing
+  argument / `=` name diagnostics, extra-argument warnings, and variable name
+  validation.
+- **`\! [COMMAND]`**: runs `/bin/sh -c COMMAND` (or `$SHELL` with no
+  command), inherits stdio, sets `SHELL_ERROR`/`SHELL_EXIT_CODE`, and reports
+  `\!: failed` on spawn failure.
+- **Lexer/parser support:** `ScanState` now tracks `previous_buf`,
+  snapshots/restores query+lexer state for conditionals, and slash option
+  scanning supports `OT_FILEPIPE` whole-line options and quote flags; `\o`
+  joins `\C`/`\t`/`\x` in trailing-unquoted-semicolon stripping.
+
 ## Tests
 
-Commands run in the worktree `/Users/nx3/ws_outrepo/pgrust-wt/w65-psql-formats2`:
+Commands run in the worktree `/Users/nx3/ws_outrepo/pgrust-wt/w67-psql-meta`:
+
+```bash
+cargo test --locked --offline -p psql
+cargo build --locked --offline -p psql
+cargo xtask check test-registry
+cargo fmt -p psql -- --check
+```
+
+Result (W67): `90 passed` unit tests + `55 passed` integration tests, 0
+failed; `cargo build --locked --offline -p psql` succeeds; `cargo xtask check
+test-registry` passes; `cargo fmt -p psql -- --check` passes; `git diff
+--check` passes.
+
+W67 added:
+
+- `commands.rs` unit tests: quote flag / `OT_FILEPIPE` / trailing-semicolon
+  option scanning, variable-name validation (`valid_variable_name` /
+  `set_variable_checked`), and the special-variable hook list.
+- `lexer.rs` unit tests: `previous_buf` transfer and `\g` query selection,
+  conditional snapshot/restore of query buffer and quote state.
+- `proto.rs` unit tests: `prepare_and_describe` success and parse-error
+  diagnostic handling.
+- `tests/meta.rs` fake-wire integration tests (registered in
+  `tests/psql_suite.rs`): `\g`/`\gx` options/restoration/previous query/errors,
+  `\g` file output and extra args, `\gset` assignment/NULL unset/prefix/special
+  variable/error cases, `\gexec` execution ordering/NULL skip/`ON_ERROR_STOP`,
+  `\gdesc` extended protocol request, column table, no-columns message, parse
+  error and extra args, nested `\if`/`\elif`/`\else`/`\endif` with variables,
+  inactive-branch suppression, partial query text restore, mutation/error
+  cases, `\o` file/pipe/qecho/semicolon stripping/errors, `\qecho`/`\warn`
+  newline/quote rules, and `\getenv`/`\setenv`/`\cd`/`\!` behavior.
+
+Historical commands run in the worktree
+`/Users/nx3/ws_outrepo/pgrust-wt/w65-psql-formats2`:
 
 ```bash
 cargo test --locked --offline -p psql
@@ -478,23 +578,61 @@ where testing info output, `PGCLIENTENCODING=UTF8`, `LC_ALL=C`):
   the format-policy diffs they recorded are now implemented and covered by the
   W65 matrix).
 
+### 7. W67 side-by-side meta-commands vs official psql 18.7 on a fake PG wire server
+
+Using official Homebrew `psql` 18.7 and the W67 built pgrust `psql` against
+the disposable Python PG v3 fake wire server (SSLRequest-refusal disabled for
+official via `PGSSLMODE=disable`, auth OK, ParameterStatus, simple queries and
+Parse/Describe/Sync extended responses; datasets covering rows/NULLs, gset
+single/two/none/error/special-column results, gexec cells including NULL and
+error, gdesc columns incl. no-columns/parse-error/quoted+backslash names, and
+file/pipe output), ran 107 scripts with `-X -q` (plus non-quiet/echo/ON_ERROR_STOP
+variants), `PSQL_INTERACTIVE=0`, `PGCLIENTENCODING=UTF8`, `LC_ALL=C`:
+
+- **107 / 107 cases byte-identical on stdout, stderr, exit code, output
+  files, and the sequence of SQL/Parse/Describe messages sent to the server.**
+- Matrix covered `\g`/`\gx` (plain, previous-query, options incl. format,
+  tuples_only, null quoting, border, expanded toggling/restoration, empty
+  parens, bad/unknown/missing-parenthesis options, extra args, file/pipe
+  targets), `\gset` (prefix, NULL unset, no rows, >1 rows, query error,
+  special variable skip, invalid variable name), `\gexec` (NULL skip, error
+  continuation, `ON_ERROR_STOP`), `\gdesc` (normal, no columns, parse error,
+  extra args, quoted/backslash column names), `\if`/`\elif`/`\else`/`\endif`
+  (true/false/invalid/empty/quoted/case/variables, nesting, inactive branches,
+  partial query text restore, unmatched/misordered/unclosed errors),
+  `\o`/`\qecho`/`\warn` (file, reset, bad path, semicolon stripping, pipes,
+  quoted `-n`, extra args), `\cd`/`\getenv`/`\setenv`/`\!` (env set/unset,
+  missing args, `=` name error, home/cwd change, shell exit status vars).
+
 ## Remaining psql compatibility gaps
 
 - `-W/--password` is parsed with a clear unsupported error (interactive
   password prompting is not implemented). No pager is implemented (pager
   options are stored only); terminal `$COLUMNS`/ioctl width detection is not
-  implemented (only `\pset columns` drives widths).
-- `\g`/`\gx` `(pset-option=...)` options, `\gset`, `\gexec`, `\gdesc`,
-  `\copy`, `\watch`, `\if`/`\elif`/`\else`/`\endif`, `\bind` family, `\o`,
-  `\qecho`, `\warn`, `\cd`, `\getenv`, `\setenv`, `\prompt`, `\!`, `\h`,
-  extended-query/pipeline meta commands, and `\d` families beyond the
-  current implementation remain unimplemented or deliberately unsupported.
+  implemented (only `\pset columns` drives widths). CLI `-o/--output` is not
+  wired (use `\o` in scripts); `-W` remains unsupported.
+- Still unimplemented/deliberately unsupported: `\copy`, `\watch`, `\bind` /
+  `\bind_named` / parse/prepared/pipeline extended-query family, `\h`/`\help`,
+  `\prompt` (non-interactive stdin prompt semantics were not ported; left
+  unsupported), `\d` families beyond the current `describe.c` subset,
+  `crosstabview`, large-object meta-commands, and `\getenv`/`\setenv` hook
+  interactions beyond basic env access.
+- W67's `\gdesc` uses the normal simple query path for its `VALUES` query;
+  its timing measures that query (not the combined prepare/describe/exec
+  timing of `DescribeQuery`), and `SetResultVariables`
+  (`ERROR`/`SQLSTATE`/`ROW_COUNT`/`LASTOID`) is not populated by the port
+  (pre-existing gap). `\gset` special-variable detection uses the startup hook
+  name list rather than actual variable hooks.
 - Non-interactive error prefix/locus formatting (the `psql:file:line:` prefix
   some C diagnostics carry) and psqlrc handling are not fully aligned with C
   psql; existing behavior was preserved. Extra-argument warnings are
-  implemented for `\pset`, `\H`/`\html`, `\C`, `\T`, `\f`, `\t`, `\x`, and
-  `\a`; other commands still ignore trailing arguments without C's warning.
-- Recommended next task: implement `\g`/`\gx` options and
-  `\gset`/`\gexec`/`\copy`/`\watch`/`\if` family, the next large psql
-  regression gap now that all output formats and formatting meta-commands are
-  in place.
+  implemented for `\pset`, `\H`/`\html`, `\C`, `\T`, `\f`, `\t`, `\x`, `\a`,
+  `\g`/`\gx`, `\gset`, `\gexec`, `\gdesc`, `\o`, `\cd`, `\getenv`, and
+  `\setenv`; other commands still ignore trailing arguments without C's
+  warning. `\if` diagnostics for invalid boolean expressions are reported but
+  do not set `last_error` like C's `pg_log_error` path.
+- Recommended next task: implement `\copy` (client-side COPY with FILE
+  read/write and `PROGRAM`/pipe handling) and a bounded `\watch`
+  (`i=`/`c=`/`m=` parsing plus timestamped repeated execution), then the
+  extended-query/pipeline `\bind` family; these are the remaining large psql
+  regression gaps after W67 closed the `\g`/`\if`/`\o` batch.

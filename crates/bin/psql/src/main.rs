@@ -18,8 +18,9 @@ mod proto;
 
 use std::collections::HashMap;
 use std::io::{IsTerminal, Write};
+use std::process::{Child, Command, Stdio};
 
-use lexer::{ScanItem, ScanState};
+use lexer::{ScanItem, ScanSnapshot, ScanState};
 use print::PrintOptions;
 use proto::{Conn, ExecStatus, QueryResult};
 
@@ -36,11 +37,126 @@ pub struct ConnParams {
     pub progname: String,
 }
 
+/// Query result output stream selected by \o (and closed/swapped on each \o).
+pub enum QueryOutput {
+    Stdout,
+    File(std::fs::File),
+    Pipe(Child),
+}
+
+impl QueryOutput {
+    fn write_bytes(&mut self, data: &[u8]) -> std::io::Result<()> {
+        match self {
+            QueryOutput::Stdout => std::io::stdout().write_all(data),
+            QueryOutput::File(f) => f.write_all(data),
+            QueryOutput::Pipe(c) => match c.stdin.as_mut() {
+                Some(w) => w.write_all(data),
+                None => Ok(()),
+            },
+        }
+    }
+
+    fn flush_out(&mut self) {
+        let _ = match self {
+            QueryOutput::Stdout => std::io::stdout().flush(),
+            QueryOutput::File(f) => f.flush(),
+            QueryOutput::Pipe(c) => match c.stdin.as_mut() {
+                Some(w) => w.flush(),
+                None => Ok(()),
+            },
+        };
+    }
+
+    /// Close the current stream (wait for a pipe if any); returns its exit
+    /// status when it was a pipe.
+    pub fn close(&mut self) -> Option<std::process::ExitStatus> {
+        self.flush_out();
+        if let QueryOutput::Pipe(c) = self {
+            drop(c.stdin.take());
+            return c.wait().ok();
+        }
+        None
+    }
+}
+
+impl Write for QueryOutput {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        match self {
+            QueryOutput::Stdout => std::io::stdout().write(buf),
+            QueryOutput::File(f) => f.write(buf),
+            QueryOutput::Pipe(c) => match c.stdin.as_mut() {
+                Some(w) => w.write(buf),
+                None => Ok(buf.len()),
+            },
+        }
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        match self {
+            QueryOutput::Stdout => std::io::stdout().flush(),
+            QueryOutput::File(f) => f.flush(),
+            QueryOutput::Pipe(c) => match c.stdin.as_mut() {
+                Some(w) => w.flush(),
+                None => Ok(()),
+            },
+        }
+    }
+}
+
+/// Open a \o / \g target exactly like openQueryOutputFile: None or empty is
+/// stdout, a leading '|' is a shell pipe, anything else is a created file.
+pub fn open_query_output(fname: Option<&str>) -> Result<QueryOutput, String> {
+    let Some(fname) = fname else {
+        return Ok(QueryOutput::Stdout);
+    };
+    if fname.is_empty() {
+        return Ok(QueryOutput::Stdout);
+    }
+    if let Some(cmd) = fname.strip_prefix('|') {
+        let _ = std::io::stdout().flush();
+        let child = Command::new("/bin/sh")
+            .arg("-c")
+            .arg(cmd)
+            .stdin(Stdio::piped())
+            .spawn()
+            .map_err(|e| format!("{fname}: {}", input::io_errmsg(&e)))?;
+        return Ok(QueryOutput::Pipe(child));
+    }
+    std::fs::File::create(fname)
+        .map(QueryOutput::File)
+        .map_err(|e| format!("{fname}: {}", input::io_errmsg(&e)))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum IfState {
+    True,
+    False,
+    Ignored,
+    ElseTrue,
+    ElseFalse,
+}
+
+pub struct CondFrame {
+    pub state: IfState,
+    /// Query buffer + lexer state at the start of this branch, restored
+    /// when an inactive branch's text is discarded.
+    pub saved: Option<ScanSnapshot>,
+}
+
 pub struct PsqlState {
     pub conn: Option<Conn>,
     pub cparams: ConnParams,
     pub vars: HashMap<String, String>,
     pub popt: PrintOptions,
+    /// \o query output stream (queryFout).
+    pub query_out: QueryOutput,
+    /// \g / \gset / \gexec / \gdesc one-shot triggers (reset by send_query).
+    pub gset_prefix: Option<String>,
+    pub gexec_flag: bool,
+    pub gdesc_flag: bool,
+    pub gfname: Option<String>,
+    /// \if / \elif / \else nesting stack.
+    pub cond_stack: Vec<CondFrame>,
     pub timing: bool,
     pub quiet: bool,
     /// -a / --echo-all: echo every non-interactive input line (and -c action)
@@ -220,21 +336,180 @@ fn print_timing(elapsed_ms: f64) {
     }
 }
 
-fn print_notifications(conn: &mut Conn) {
+fn print_notifications(conn: &mut Conn, out: &mut QueryOutput) {
     while let Some(n) = conn.notifies.pop_front() {
         if n.extra.is_empty() {
-            println!(
+            let _ = writeln!(
+                out,
                 "Asynchronous notification \"{}\" received from server process with PID {}.",
                 n.channel, n.be_pid
             );
         } else {
-            println!(
+            let _ = writeln!(
+                out,
                 "Asynchronous notification \"{}\" with payload \"{}\" received from server process with PID {}.",
                 n.channel, n.extra, n.be_pid
             );
         }
     }
-    let _ = std::io::stdout().flush();
+    out.flush_out();
+}
+
+fn print_tuples(r: &QueryResult, opt: &PrintOptions, out: &mut dyn Write) -> std::io::Result<()> {
+    let mut t = result_to_table(r);
+    print::apply_numeric_locale(&mut t, opt);
+    if let Some(title) = &opt.title {
+        t.title = Some(title.clone());
+    }
+    print::print_table(&t, opt, out)?;
+    out.flush()
+}
+
+fn print_query_status(r: &QueryResult, opt: &PrintOptions, quiet: bool, out: &mut dyn Write) {
+    if opt.format == print::FORMAT_HTML {
+        let _ = write!(out, "<p>");
+        for c in r.cmd_tag.chars() {
+            match c {
+                '&' => {
+                    let _ = out.write_all(b"&amp;");
+                }
+                '<' => {
+                    let _ = out.write_all(b"&lt;");
+                }
+                '>' => {
+                    let _ = out.write_all(b"&gt;");
+                }
+                '"' => {
+                    let _ = out.write_all(b"&quot;");
+                }
+                _ => {
+                    let _ = write!(out, "{c}");
+                }
+            }
+        }
+        let _ = writeln!(out, "</p>");
+    } else {
+        let _ = writeln!(out, "{}", r.cmd_tag);
+    }
+    let _ = out.flush();
+    let _ = quiet;
+}
+
+/// StoreQueryTuple (common.c): \gset on the last result.
+fn store_query_tuple(st: &mut PsqlState, r: &QueryResult, prefix: &str) -> bool {
+    if r.rows.is_empty() {
+        eprintln!("no rows returned for \\gset");
+        return false;
+    }
+    if r.rows.len() > 1 {
+        eprintln!("more than one row returned for \\gset");
+        return false;
+    }
+    let mut ok = true;
+    for (i, field) in r.fields.iter().enumerate() {
+        let varname = format!("{prefix}{}", field.name);
+        if commands::is_special_variable(&varname) {
+            eprintln!("attempt to \\gset into specially treated variable \"{varname}\" ignored");
+            continue;
+        }
+        match r.rows[0].get(i).and_then(|c| c.as_ref()) {
+            Some(bytes) => {
+                let value = String::from_utf8_lossy(bytes).into_owned();
+                if !commands::set_variable_checked(&mut st.vars, &varname, Some(value)) {
+                    ok = false;
+                    break;
+                }
+            }
+            None => {
+                if !commands::set_variable_checked(&mut st.vars, &varname, None) {
+                    ok = false;
+                    break;
+                }
+            }
+        }
+    }
+    ok
+}
+
+/// ExecQueryTuples (common.c): \gexec runs each non-NULL field as a query.
+fn exec_query_tuples(st: &mut PsqlState, r: &QueryResult, input: &mut input::InputStack) -> bool {
+    let mut ok = true;
+    for row in &r.rows {
+        for cell in row {
+            let Some(bytes) = cell else { continue };
+            let query = String::from_utf8_lossy(bytes).into_owned();
+            if st.echo_all {
+                println!("{query}");
+                let _ = std::io::stdout().flush();
+            }
+            if !send_query(st, &query, input, -1) {
+                ok = false;
+                if st.var_bool("ON_ERROR_STOP") {
+                    return false;
+                }
+            }
+        }
+    }
+    ok
+}
+
+/// DescribeQuery (common.c) for \gdesc: prepare/describe, then run the
+/// VALUES query that maps type OIDs/typmods to formatted type names.
+fn send_query_gdesc(st: &mut PsqlState, query: &str, input: &mut input::InputStack) -> bool {
+    let Some(conn) = st.conn.as_mut() else {
+        eprintln!("You are currently not connected to a database.");
+        return false;
+    };
+    let fields = match conn.prepare_and_describe(query) {
+        Ok(f) => f,
+        Err(r) => {
+            let msg = match r.diag.as_ref() {
+                Some(f) => errmsg::build_message(f, Some(query), true),
+                None => format!("{}\n", r.conn_err),
+            };
+            eprint!("{msg}");
+            let _ = std::io::stderr().flush();
+            return false;
+        }
+    };
+    if fields.is_empty() {
+        let _ = writeln!(
+            st.query_out,
+            "The command has no result, or the result has no columns."
+        );
+        st.query_out.flush_out();
+        return true;
+    }
+    let mut sql = String::from(
+        "SELECT name AS \"Column\", pg_catalog.format_type(tp, tpm) AS \"Type\"\nFROM (VALUES ",
+    );
+    for (i, f) in fields.iter().enumerate() {
+        if i > 0 {
+            sql.push(',');
+        }
+        // PQescapeLiteral: quote a literal; if it contains backslashes use
+        // " E'...'" (leading space guards against identifier adjacency) with
+        // both quote and backslash doubled.
+        let has_backslash = f.name.contains('\\');
+        let mut escaped = String::new();
+        if has_backslash {
+            escaped.push_str(" E");
+        }
+        escaped.push('\'');
+        for c in f.name.chars() {
+            if c == '\'' || c == '\\' {
+                escaped.push(c);
+            }
+            escaped.push(c);
+        }
+        escaped.push('\'');
+        sql.push_str(&format!(
+            "({}, '{}'::pg_catalog.oid, {})",
+            escaped, f.type_oid, f.typmod
+        ));
+    }
+    sql.push_str(") s(name, tp, tpm)");
+    send_query_inner(st, &sql, input, -1, None, false, None)
 }
 
 /// Send one SQL statement (simple protocol) and render every result, as
@@ -246,34 +521,79 @@ pub fn send_query(
     input: &mut input::InputStack,
     num_copy_from_stdin: i32,
 ) -> bool {
-    let Some(conn) = st.conn.as_mut() else {
-        eprintln!("You are currently not connected to a database.");
-        return false;
-    };
+    // One-shot \g-family triggers are consumed by this query (sendquery_cleanup).
+    let gset_prefix = st.gset_prefix.take();
+    let gexec_flag = std::mem::take(&mut st.gexec_flag);
+    let gdesc_flag = std::mem::take(&mut st.gdesc_flag);
+    let gfname = st.gfname.take();
+    if gdesc_flag {
+        let ok = send_query_gdesc(st, query, input);
+        st.last_error = !ok;
+        return ok;
+    }
+    send_query_inner(
+        st,
+        query,
+        input,
+        num_copy_from_stdin,
+        gset_prefix,
+        gexec_flag,
+        gfname,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn send_query_inner(
+    st: &mut PsqlState,
+    query: &str,
+    input: &mut input::InputStack,
+    num_copy_from_stdin: i32,
+    gset_prefix: Option<String>,
+    gexec_flag: bool,
+    gfname: Option<String>,
+) -> bool {
+    let standard_strings = st
+        .conn
+        .as_ref()
+        .map(|c| {
+            c.parameter_status("standard_conforming_strings")
+                .map(|v| v == "on")
+                .unwrap_or(true)
+        })
+        .unwrap_or(true);
     // upstream 29921259e83b (18.6): Teach psql to skip in-line COPY ... FROM STDIN data after a failure.
     let mut num_copy_from_stdin = if num_copy_from_stdin < 0 {
-        let standard_strings = conn
-            .parameter_status("standard_conforming_strings")
-            .map(|v| v == "on")
-            .unwrap_or(true);
         ScanState::count_copy_from_stdin_in_string(query, standard_strings)
     } else {
         num_copy_from_stdin
     };
     let start = std::time::Instant::now();
-    if let Err(e) = conn.send_query(query) {
+    if st.conn.is_none() {
+        eprintln!("You are currently not connected to a database.");
+        return false;
+    }
+    let send_res = match st.conn.as_mut() {
+        Some(conn) => conn.send_query(query),
+        None => Ok(()),
+    };
+    if let Err(e) = send_res {
         eprintln!("{e}");
         st.conn = None;
         return false;
     }
     let mut ok = true;
     let mut suppress_next_tag = false;
+    let mut results: Vec<QueryResult> = Vec::new();
     loop {
-        match conn.get_result() {
+        let res = match st.conn.as_mut() {
+            Some(conn) => conn.get_result(),
+            None => Ok(None),
+        };
+        match res {
             Err(e) => {
                 // Connection-level failure.
                 eprintln!("{e}");
-                let dead = conn.is_dead();
+                let dead = st.conn.as_ref().map(|c| c.is_dead()).unwrap_or(true);
                 if dead {
                     st.conn = None;
                     if !st.interactive {
@@ -290,38 +610,9 @@ pub fn send_query(
             }
             Ok(None) => break,
             Ok(Some(r)) => match r.status {
-                ExecStatus::TuplesOk => {
-                    let mut t = result_to_table(&r);
-                    print::apply_numeric_locale(&mut t, &st.popt);
-                    if let Some(title) = &st.popt.title {
-                        t.title = Some(title.clone());
-                    }
-                    let mut out = std::io::stdout();
-                    let _ = print::print_table(&t, &st.popt, &mut out);
-                    let _ = out.flush();
-                    // psql also prints the command tag after RETURNING
-                    // result sets (PrintQueryResult, common.c).
-                    if !st.quiet
-                        && ["INSERT ", "UPDATE ", "DELETE ", "MERGE "]
-                            .iter()
-                            .any(|p| r.cmd_tag.starts_with(p))
-                    {
-                        println!("{}", r.cmd_tag);
-                        let _ = std::io::stdout().flush();
-                    }
+                ExecStatus::TuplesOk | ExecStatus::CommandOk | ExecStatus::Empty => {
+                    results.push(r);
                 }
-                ExecStatus::CommandOk => {
-                    if !st.quiet
-                        && !st.popt.tuples_only
-                        && !r.cmd_tag.is_empty()
-                        && !suppress_next_tag
-                    {
-                        println!("{}", r.cmd_tag);
-                        let _ = std::io::stdout().flush();
-                    }
-                    suppress_next_tag = false;
-                }
-                ExecStatus::Empty => {}
                 ExecStatus::Error => {
                     let diag = r.diag.as_ref();
                     let msg = match diag {
@@ -341,13 +632,95 @@ pub fn send_query(
                         std::process::exit(2);
                     }
                     num_copy_from_stdin -= 1;
-                    handle_copy_in(Some(conn), input);
+                    handle_copy_in(st, input, true);
                 }
                 ExecStatus::CopyOut => {
-                    handle_copy_out(conn);
+                    if let Some(conn) = st.conn.as_mut() {
+                        handle_copy_out(conn, &mut st.query_out);
+                    }
                     suppress_next_tag = true;
                 }
             },
+        }
+    }
+    // Process collected results now that we know which one is last.
+    let last_idx = results.len().saturating_sub(1);
+    let mut gfile: Option<QueryOutput> = None;
+    let mut gfile_failed = false;
+    for (i, r) in results.iter().enumerate() {
+        let last = i == last_idx;
+        match r.status {
+            ExecStatus::TuplesOk => {
+                if last && gset_prefix.is_some() {
+                    if !store_query_tuple(st, r, gset_prefix.as_deref().unwrap_or("")) {
+                        ok = false;
+                    }
+                    if !st.quiet
+                        && ["INSERT ", "UPDATE ", "DELETE ", "MERGE "]
+                            .iter()
+                            .any(|p| r.cmd_tag.starts_with(p))
+                    {
+                        print_query_status(r, &st.popt, st.quiet, &mut st.query_out);
+                    }
+                    continue;
+                }
+                if last && gexec_flag {
+                    if !exec_query_tuples(st, r, input) {
+                        ok = false;
+                    }
+                    if !st.quiet
+                        && ["INSERT ", "UPDATE ", "DELETE ", "MERGE "]
+                            .iter()
+                            .any(|p| r.cmd_tag.starts_with(p))
+                    {
+                        print_query_status(r, &st.popt, st.quiet, &mut st.query_out);
+                    }
+                    continue;
+                }
+                if let Some(fname) = gfname.as_deref() {
+                    if gfile.is_none() && !gfile_failed {
+                        match open_query_output(Some(fname)) {
+                            Ok(f) => gfile = Some(f),
+                            Err(e) => {
+                                eprintln!("{e}");
+                                gfile_failed = true;
+                                ok = false;
+                            }
+                        }
+                    }
+                    if let Some(f) = gfile.as_mut() {
+                        if print_tuples(r, &st.popt, f).is_err() {
+                            ok = false;
+                        }
+                    }
+                } else if print_tuples(r, &st.popt, &mut st.query_out).is_err() {
+                    ok = false;
+                }
+                // psql also prints the command tag after RETURNING
+                // result sets (PrintQueryResult, common.c).
+                if !st.quiet
+                    && ["INSERT ", "UPDATE ", "DELETE ", "MERGE "]
+                        .iter()
+                        .any(|p| r.cmd_tag.starts_with(p))
+                {
+                    print_query_status(r, &st.popt, st.quiet, &mut st.query_out);
+                }
+            }
+            ExecStatus::CommandOk => {
+                if !st.quiet && !st.popt.tuples_only && !r.cmd_tag.is_empty() && !suppress_next_tag
+                {
+                    print_query_status(r, &st.popt, st.quiet, &mut st.query_out);
+                }
+                suppress_next_tag = false;
+            }
+            ExecStatus::Empty => {}
+            _ => {}
+        }
+    }
+    if let Some(mut f) = gfile {
+        let status = f.close();
+        if status.is_some() {
+            commands::record_shell_status(st, status);
         }
     }
     // upstream 29921259e83b (18.6): eat the in-line data of COPY FROM STDIN
@@ -355,55 +728,61 @@ pub fn send_query(
     let discard_from_tty = input.current_is_stdin() && st.stdin_is_tty;
     while num_copy_from_stdin > 0 {
         if !discard_from_tty {
-            handle_copy_in(None, input);
+            handle_copy_in(st, input, false);
         }
         num_copy_from_stdin -= 1;
     }
     if st.timing {
         print_timing(start.elapsed().as_secs_f64() * 1000.0);
     }
-    if let Some(conn) = st.conn.as_mut() {
-        print_notifications(conn);
+    match st.conn.as_mut() {
+        Some(conn) => print_notifications(conn, &mut st.query_out),
+        None => {}
     }
     st.last_error = !ok;
     ok
 }
 
 /// handleCopyIn: lines of the current input source up to "\." or its EOF
-/// go to the server; with `conn` None they are read and discarded
+/// go to the server; with `active` false they are read and discarded
 /// (upstream 29921259e83b, 18.6: the COPY failed before COPY_IN).
-fn handle_copy_in(mut conn: Option<&mut Conn>, input: &mut input::InputStack) {
+fn handle_copy_in(st: &mut PsqlState, input: &mut input::InputStack, active: bool) {
     loop {
         match input.read_line_current() {
             None => {
-                if let Some(c) = conn.as_deref_mut() {
-                    let _ = c.copy_put_done();
+                if active {
+                    if let Some(c) = st.conn.as_mut() {
+                        let _ = c.copy_put_done();
+                    }
                 }
                 break;
             }
             Some(line) => {
                 if line == "\\." {
-                    if let Some(c) = conn.as_deref_mut() {
-                        let _ = c.copy_put_done();
+                    if active {
+                        if let Some(c) = st.conn.as_mut() {
+                            let _ = c.copy_put_done();
+                        }
                     }
                     break;
                 }
-                if let Some(c) = conn.as_deref_mut() {
+                if active {
                     let mut data = line.into_bytes();
                     data.push(b'\n');
-                    let _ = c.copy_put_data(&data);
+                    if let Some(c) = st.conn.as_mut() {
+                        let _ = c.copy_put_data(&data);
+                    }
                 }
             }
         }
     }
 }
 
-fn handle_copy_out(conn: &mut Conn) {
-    let mut out = std::io::stdout();
+fn handle_copy_out(conn: &mut Conn, out: &mut QueryOutput) {
     loop {
         match conn.copy_get_data() {
             Ok(proto::CopyMsg::Data(d)) => {
-                let _ = out.write_all(&d);
+                let _ = out.write_bytes(&d);
             }
             Ok(proto::CopyMsg::Done) => break,
             Ok(proto::CopyMsg::Error(f)) => {
@@ -417,7 +796,7 @@ fn handle_copy_out(conn: &mut Conn) {
             }
         }
     }
-    let _ = out.flush();
+    out.flush_out();
 }
 
 // ------------------------------------------------------------------ prompts
@@ -652,6 +1031,12 @@ title, tuples_only, unicode_*_linestyle, xheader_width (full|column|page|N)."
         cparams,
         vars: HashMap::new(),
         popt,
+        query_out: QueryOutput::Stdout,
+        gset_prefix: None,
+        gexec_flag: false,
+        gdesc_flag: false,
+        gfname: None,
+        cond_stack: Vec::new(),
         timing: false,
         quiet,
         echo_all,
@@ -708,6 +1093,7 @@ title, tuples_only, unicode_*_linestyle, xheader_width (full|column|page|N)."
                 break;
             }
         }
+        let _ = st.query_out.close();
         if let Some(mut c) = st.conn.take() {
             c.terminate();
         }
@@ -728,6 +1114,7 @@ title, tuples_only, unicode_*_linestyle, xheader_width (full|column|page|N)."
     };
 
     main_loop(&mut st, &mut input);
+    let _ = st.query_out.close();
 
     if let Some(mut c) = st.conn.take() {
         c.terminate();
@@ -771,16 +1158,25 @@ fn main_loop(st: &mut PsqlState, input: &mut input::InputStack) {
         };
         let Some(line) = line else {
             // EOF: a non-empty query buffer is executed even without its
-            // terminating semicolon (psql MainLoop's EOF arm).
+            // terminating semicolon (psql MainLoop's EOF arm), unless the
+            // text accumulated inside an inactive \if branch.
             if !scan.buffer_empty() {
                 let q = std::mem::take(&mut scan.buf);
-                // upstream 29921259e83b (18.6): a trailing COPY counts too.
-                let ncopy = scan.count_copy_from_stdin();
-                send_query(st, &q, input, ncopy);
+                if commands::conditional_active(st) {
+                    // upstream 29921259e83b (18.6): a trailing COPY counts too.
+                    let ncopy = scan.count_copy_from_stdin();
+                    send_query(st, &q, input, ncopy);
+                }
             }
             scan.reset_buffer();
             if input.pop() {
                 continue;
+            }
+            if !st.cond_stack.is_empty() && !st.quit {
+                eprintln!("reached EOF without finding closing \\endif(s)");
+                if st.var_bool("ON_ERROR_STOP") {
+                    st.exit_code = 3;
+                }
             }
             break;
         };
@@ -816,18 +1212,31 @@ fn main_loop(st: &mut PsqlState, input: &mut input::InputStack) {
             let _ = std::io::stdout().flush();
         }
 
-        let vars = st.vars.clone();
+        // Variable substitution is suppressed in inactive \if branches
+        // (psql_get_variable returns NULL when conditional_active is false).
+        let vars = if commands::conditional_active(st) {
+            st.vars.clone()
+        } else {
+            HashMap::new()
+        };
         for item in scan.scan_line(&line, &vars) {
             match item {
                 ScanItem::Statement(s, ncopy) => {
-                    send_query(st, &s, input, ncopy);
-                    if st.var_bool("ON_ERROR_STOP") && st.last_error {
-                        st.quit = true;
-                        st.exit_code = 3;
+                    if commands::conditional_active(st) {
+                        send_query(st, &s, input, ncopy);
+                        scan.set_previous_query(s);
+                        if st.var_bool("ON_ERROR_STOP") && st.last_error {
+                            st.quit = true;
+                            st.exit_code = 3;
+                        }
                     }
                 }
                 ScanItem::Backslash(rest) => {
                     commands::exec_meta(st, &rest, input, &mut scan);
+                    if st.var_bool("ON_ERROR_STOP") && st.last_error {
+                        st.quit = true;
+                        st.exit_code = 3;
+                    }
                 }
             }
             if st.quit {
