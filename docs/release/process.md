@@ -3,10 +3,14 @@
 Status: baseline release-engineering runbook for `v0.4-beta` (W12, 2026-12-22).
 This document describes how releases are versioned, gated, packaged, verified,
 signed, published, and rolled back. It is a **scaffold plus plan**: several
-steps (macOS Developer ID signing/notarization, SBOM, provenance attestations,
+steps (macOS Developer ID signing/notarization, container SBOM/provenance,
 Docker publish automation, full release-gate proofs, tuned/PGO artifacts) are
 explicitly **TODO / blocking** and are called out below. Do not treat a
-planned step as done.
+planned step as done. W93 (2026-12-22) wired source-SBOM attachment and
+keyless provenance attestation/verification into `.github/workflows/release.yml`
+and added `scripts/release/assemble_release_assets.sh`; these are **locally
+validated only** and the hosted release workflow still has no GitHub Actions
+run evidence.
 
 Related documents:
 
@@ -63,23 +67,32 @@ What exists in this checkout:
   layout, and unpacked `initdb` → server → `psql` live smoke; see
   [`release-artifact-validation.md`](release-artifact-validation.md).
 - `.github/workflows/release.yml` (new in W12; supply-chain updates in W54;
-  build/smoke hardening in W60) is a draft workflow scaffold: it validates
-  the tag and clean tree, runs pinned fail-closed `cargo-deny 0.22.3`
-  (requires W4's `deny.toml`) and `cargo-audit 0.23.0`, builds the Linux
-  x86_64/aarch64 tarballs inside the digest-pinned Debian 12 container
+  build/smoke hardening in W60; SBOM attachment + provenance wired in W93) is
+  a draft workflow scaffold: it validates the tag and clean tree, runs pinned
+  fail-closed `cargo-deny 0.22.3` (requires W4's `deny.toml`),
+  `cargo-audit 0.23.0`, and a required pinned `cargo-cyclonedx 0.5.10` source
+  SBOM step (uploaded as artifact `source-sbom`; `vars.ENABLE_SBOM` is
+  retired), builds the Linux x86_64/aarch64 tarballs inside the digest-pinned
+  Debian 12 container
   `rust@sha256:a339861ae23e9abb272cea45dfafde21760d2ce6577a70f8a926153677902663`
   (exact Rust 1.96.0 installed via rustup per `rust-toolchain.toml`, with a
   fail-closed check rejecting GLIBC symbols newer than 2.34) and macOS arm64
   on `macos-15`, smoke-tests the unpacked tarball (layout, checksums,
   `--version`, then a disposable `initdb` -> server -> `psql`
   `SELECT version()` plus SQL/columnar checks; Linux runs as unprivileged
-  `pgrust` because the server refuses root), and creates a **draft** GitHub
-  Release. `.github/workflows/supply-chain.yml` (W54) runs the same pinned
-  audits weekly and on `workflow_dispatch`; neither workflow has GitHub
-  Actions run evidence yet. The release workflow does **not** sign/notarize
-  macOS artifacts, attach a validated SBOM (an optional experimental
-  `vars.ENABLE_SBOM` source-SBOM step is non-blocking and workflow-artifact
-  only), create provenance attestations, or publish a Docker image yet.
+  `pgrust` because the server refuses root), assembles/validates release
+  assets + SBOM with `scripts/release/assemble_release_assets.sh`, attests
+  the exact release subjects with pinned `actions/attest-build-provenance`
+  in a least-privilege `attest` job (`id-token: write`, `attestations:
+  write`), verifies every attestation with `gh attestation verify` in the
+  `release` job, and creates a **draft** GitHub Release including the source
+  SBOM (`pgrust-<version>-source.cdx.json`) and its hash in
+  `SHA256SUMS`/`MANIFEST.txt`. `.github/workflows/supply-chain.yml` (W54) runs
+  the same pinned audits weekly and on `workflow_dispatch`; neither workflow
+  has GitHub Actions run evidence yet. The release workflow still does
+  **not** sign/notarize macOS artifacts, generate a container SBOM/provenance,
+  or publish a Docker image, and the existing Actions remain pinned by major
+  tags (only the new attestation action is SHA-pinned).
 - CI (`ci.yml`) runs Ubuntu checks/lint/test subset; nightly (`nightly.yml`)
   runs offline verification lanes and records known gaps. See
   [`docs/production/verification-gaps.md`](../production/verification-gaps.md).
@@ -99,11 +112,13 @@ see §4):
    or signing automation exist in the repository. The workflow gates on
    secrets and fails closed for non-prerelease tags once secrets are present
    but automation is still a TODO.
-3. **SBOM and provenance.** No validated/attached SBOM (only an optional
-   experimental `vars.ENABLE_SBOM` workflow artifact), no signed
-   provenance/attestations; pinned `cargo-deny` + `cargo-audit` gates are
-   wired in `release.yml`/`supply-chain.yml` (W54) but have no GitHub
-   Actions execution evidence yet (cargo-deny config comes from W4).
+3. **SBOM and provenance.** W93 wired required source-SBOM attachment and
+   keyless provenance attestations/verification into `release.yml` config
+   (locally validated only; no hosted GitHub Actions run yet). Remaining GA
+   blockers: first hosted draft tag run evidence, container SBOM/provenance,
+   pinning remaining Actions by commit SHA, and all-features/reproducibility
+   SBOM gaps; pinned `cargo-deny` + `cargo-audit` gates (W54) also still lack
+   hosted execution evidence (cargo-deny config comes from W4).
 4. **Docker publishing.** No automated multi-arch build/push, digest
    recording, or container SBOM/provenance.
 5. **Artifact matrix drift.** `README.md` lists tuned/PGO artifacts
@@ -223,7 +238,7 @@ and must be listed in the release notes/checklist as waivers for a beta.
 | Fuzzgen (W1) | `scripts/ci/verify-all.sh --lane fuzzgen` | `cargo test -p fuzzgen --locked` + offline `sitediff smoke --dry-run` | Required green (offline) | **Blocking**: live differential/cell runs (missing `sitediff-cell.sh`, `covloop.sh`) |
 | Regression/isolation (W1) | `scripts/ci/verify-all.sh --lane isolation-overlay` | Data-only overlay (444 specs, 407 expected, schedule.extra); no runner; exits 78 (GAP) | Waiver required; not verified | **Blocking**: real executable driver + DUT + expected-output pass |
 | Workspace tests / sanitizers (W1) | `ci.yml` tests, nightly `workspace-tests` | 8-crate core lib subset; full 943-member suite and sanitizer wrappers are **not wired** | Core subset required green; note gap | **Blocking**: broader test shards + sanitizer lane |
-| Supply-chain audit (W4/W12/W54) | `release.yml` `supply-chain` job: `cargo deny check advisories bans licenses sources` (cargo-deny 0.22.3) + `cargo audit` (cargo-audit 0.23.0), both fail closed using `deny.toml`/`Cargo.lock`; weekly/manual `.github/workflows/supply-chain.yml` | Wired in workflow config only (no GitHub Actions run evidence yet); validated SBOM attachment and provenance are TODO; W52 online baseline run was green (see `docs/release/supply-chain-baseline.md`) | Required green; SBOM/provenance waiver recorded (experimental `vars.ENABLE_SBOM` artifact is not the GA SBOM) | **Blocking**: validated SBOM attachment, signed provenance/attestations, first hosted workflow run evidence |
+| Supply-chain audit (W4/W12/W54/W93) | `release.yml` `supply-chain` job: `cargo deny check advisories bans licenses sources` (cargo-deny 0.22.3) + `cargo audit` (cargo-audit 0.23.0) + required source SBOM (`source-sbom` artifact, cargo-cyclonedx 0.5.10), all fail closed using `deny.toml`/`Cargo.lock`; `attest` job with pinned `actions/attest-build-provenance`; `release` job with `assemble_release_assets.sh --verify-only` + `gh attestation verify`; weekly/manual `.github/workflows/supply-chain.yml` | Wired in workflow config only (no GitHub Actions run evidence yet); W52 online baseline run was green (see `docs/release/supply-chain-baseline.md`); W93 SBOM/attestation code locally tested only | Required green for all tags (SBOM + provenance no longer waived for prerelease); hosted draft run pending | **Blocking**: first hosted workflow run evidence, container SBOM/provenance, remaining Action SHA pinning, macOS signing/notarization |
 | Packaging + smoke | `scripts/release/build_release.sh`, release workflow smoke step | Staging, tarball layout, SHA256SUMS, BUILD_INFO.json, `--version` checks, unpacked `initdb` + server start + `psql` `SELECT version()` + SQL/columnar smoke with cleanup (W60); Linux glibc `<= 2.34` symbol check in build container | Required green | Required green on all targets, including hosted execution and x86_64 validation |
 | macOS signing/notarization | release workflow gated TODO step | Currently ad-hoc signed only | Waiver (README Gatekeeper note); warning emitted | **Blocking**: Developer ID + hardened runtime + notarization verified |
 | Docker image | manual `scripts/build-image.sh` (no publish automation yet) | Root `Dockerfile` builds fork image. W57 validated a local release-profile `docker build` (176 s) and full image/entrypoint smoke (init scripts, pgcrypto, columnar, restart) plus runtime overlay; dist-profile Docker build/publish, digest recording, container SBOM/provenance, AGPL labels still TODO | Build/verify manually; record digest in notes | **Blocking**: automated multi-arch build/publish, digest recording, SBOM/provenance, AGPL source/labels |
@@ -387,9 +402,14 @@ Script behavior:
     `shasum -a 256 -c`)
   - `pgrust-<version>-<platform>.BUILD_INFO.json`
   - `SHA256SUMS` — aggregate tarball checksums, updated/sorted per run.
-- The release workflow's release job downloads all platform artifacts,
-  regenerates aggregate `SHA256SUMS`, and generates `MANIFEST.txt` from the
-  `BUILD_INFO.json` files before attaching them to the draft release.
+- The release workflow's `attest` job downloads all platform artifacts plus
+  the `source-sbom` artifact, validates tarballs/sidecars/`BUILD_INFO.json`/
+  SBOM, writes aggregate `SHA256SUMS` (tarballs + SBOM) and `MANIFEST.txt`
+  (including the SBOM SHA-256/metadata and `Cargo.lock` SHA-256) with
+  `scripts/release/assemble_release_assets.sh`, and attests the exact release
+  subjects; the `release` job re-verifies the bundle byte-for-byte and the
+  attestations before attaching the files to the draft release. These W93
+  steps are locally validated only; the hosted workflow has not run.
 
 Verification commands (Linux / macOS):
 
@@ -409,8 +429,20 @@ cat BUILD_INFO.json
 
 Checksums protect against accidental corruption and mirror tampering, not a
 compromised release channel. Authenticity requires signed checksums/tags or
-provenance attestations (TODO; see `docs/release/supply-chain.md`). Never
-publish a release whose `.sha256` does not match the uploaded tarball.
+provenance attestations. W93 wired keyless GitHub artifact-attestation
+provenance into the release workflow config (locally validated only, not yet
+run on Actions); verify a downloaded release artifact with:
+
+```bash
+gh attestation verify pgrust-<version>-<platform>.tar.gz \
+  --repo <owner>/<repo> \
+  --signer-workflow <owner>/<repo>/.github/workflows/release.yml
+gh attestation verify pgrust-<version>-source.cdx.json \
+  --repo <owner>/<repo> \
+  --signer-workflow <owner>/<repo>/.github/workflows/release.yml
+```
+
+Never publish a release whose `.sha256` does not match the uploaded tarball.
 
 Local validation evidence (Linux aarch64, 2026-12-22, W57): both a
 `fast-profile` and a `release` `main_main/full` tarball packaged cleanly from
@@ -473,10 +505,13 @@ and custody".
   baseline. Publish the public key/fingerprint in the repository/security
   docs.
 - Artifact signing/attestations: prefer Sigstore keyless (GitHub OIDC
-  `id-token: write`, `attestations: write`) for checksums/artifacts, or a
-  detached GPG/minisign signature over `SHA256SUMS`; no signing is wired in
-  the scaffold yet (TODO/blocking for GA). Verification commands must be
-  documented next to the signatures.
+  `id-token: write`, `attestations: write`). W93 wired keyless provenance via
+  pinned `actions/attest-build-provenance` for tarballs, `.sha256` sidecars,
+  `BUILD_INFO.json`, source SBOM, `SHA256SUMS`, and `MANIFEST.txt` in the
+  `attest` job, plus fail-closed `gh attestation verify` in the `release` job;
+  hosted execution is unvalidated and container provenance remains TODO.
+  Detached GPG/minisign signatures over `SHA256SUMS` are optional and not
+  wired; verification commands must be documented next to any signatures.
 
 ## 8. Docker image digest publishing
 
@@ -547,11 +582,15 @@ Release procedure (TODO to automate; manual until then):
 1. Complete [`RELEASE_CHECKLIST.md`](../../RELEASE_CHECKLIST.md) and collect
    CI/nightly/gate evidence URLs for the commit.
 2. Tag and push (or dispatch the workflow from the tag). Wait for preflight,
-   supply-chain, all platform builds, smoke tests, and the draft release.
+   supply-chain (including required source SBOM), all platform builds, smoke
+   tests, `attest` (assembly + provenance), and the draft release.
 3. Review the draft release assets: one tarball per platform, `.sha256`
-   sidecar, `BUILD_INFO.json`, aggregate `SHA256SUMS`, `MANIFEST.txt`;
-   verify checksums locally; confirm `dirty: false` and the expected commit
-   in every `BUILD_INFO.json`.
+   sidecar, `BUILD_INFO.json`, `pgrust-<version>-source.cdx.json`, aggregate
+   `SHA256SUMS`, `MANIFEST.txt`; verify checksums locally (`sha256sum -c
+   SHA256SUMS` / `shasum -a 256 -c SHA256SUMS`), verify SBOM SHA-256 against
+   `SHA256SUMS`/`MANIFEST.txt`, confirm `dirty: false` and the expected
+   commit in every `BUILD_INFO.json`, and verify provenance attestations with
+   `gh attestation verify` (see §6).
 4. Perform the full unpacked smoke test per target (at minimum Linux
    x86_64/aarch64 and macOS arm64 where available): `initdb`, start server
    with README runtime settings (`ulimit -s 65520`, `RUST_MIN_STACK=33554432`,
@@ -612,8 +651,8 @@ Release procedure (TODO to automate; manual until then):
 | Fix proof ledger; wire full release-gate proofs; regression/isolation runner; live crash-sim/fuzz; sanitizer lane | W1 | Open; beta waivers recorded, GA blocking |
 | Security policy, threat model, hardening baseline, `deny.toml` | W4 | On `main`; merge prerequisite for release workflow supply-chain job |
 | macOS Developer ID signing + notarization automation + Apple secrets | W12/release-eng | TODO, blocking for GA (and for removing README Gatekeeper caveat) |
-| SBOM (CycloneDX via pinned cargo-cyclonedx/syft) + attachment | W12/release-eng | TODO, blocking for GA |
-| SLSA-style provenance / Sigstore attestations | W12/release-eng | TODO, blocking for GA |
+| SBOM (CycloneDX via pinned cargo-cyclonedx/syft) + attachment | W12/release-eng | W93 wired required source SBOM (`source-sbom`), deterministic `assemble_release_assets.sh`, SBOM in `SHA256SUMS`/`MANIFEST.txt`, and draft-release attachment (locally validated only; hosted draft run pending); container SBOM/all-features SBOM/reproducibility path remain TODO, blocking GA |
+| SLSA-style provenance / Sigstore attestations | W12/release-eng | W93 wired least-privilege `attest` job (pinned `actions/attest-build-provenance`, exact 12 subjects) + fail-closed `gh attestation verify` in `release` job (locally validated only; hosted draft verification pending); existing Actions still major-tag pinned; container provenance TODO, blocking GA |
 | Pinned `cargo-audit` gate and scheduled online audit workflow | W12/W4/W54 | Online baseline green (W47/W52); fail-closed workflow config wired (W54); GitHub Actions run evidence pending |
 | Docker multi-arch build/publish workflow, digest recording, container SBOM/provenance | W12/release-eng | TODO; local release-profile image build/smoke PASS (W57), PG18 PGDATA/volume docs corrected (W60) |
 | PGO/tuned/universal/x86_64-macOS artifacts and missing PGO builder scripts | W11/W12 | Gap vs README v0.4-beta claims |

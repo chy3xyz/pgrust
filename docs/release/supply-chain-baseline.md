@@ -30,6 +30,16 @@ SBOM attachment/signing, container SBOM, provenance, and hosted Actions run
 evidence remain TODO/GA blocking; see
 [`docs/release/sbom-validation.md`](sbom-validation.md).
 
+**SBOM attachment/provenance wiring (W93, 2026-12-22):** W93 made source
+SBOM generation/validation required (`source-sbom` artifact; `vars.ENABLE_SBOM`
+retired), added `scripts/release/assemble_release_assets.sh` (+ offline test)
+for deterministic `SHA256SUMS`/`MANIFEST.txt` including the SBOM hash, wired
+pinned `actions/attest-build-provenance` attestation for the exact release
+subjects, and made the draft-release job verify the bundle and attestations
+before attaching the SBOM. Local validation only; hosted workflow still
+unexecuted, container SBOM/provenance and remaining Action SHA pinning are
+still open. See [`docs/release/sbom-validation.md`](sbom-validation.md) §9.
+
 Read this together with:
 
 - [`docs/release/supply-chain.md`](supply-chain.md) — ongoing policy and
