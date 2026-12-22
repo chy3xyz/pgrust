@@ -8,8 +8,10 @@
 #![allow(clippy::result_large_err, non_snake_case, non_upper_case_globals)]
 
 use std::cell::Cell;
-use std::sync::atomic::{AtomicBool, AtomicI32, Ordering::Relaxed};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering::Relaxed};
 use std::sync::OnceLock;
+use std::time::{Duration, Instant};
 
 use condition_variable_seams::CheckpointerCv;
 use elog::{elog, ereport};
@@ -279,6 +281,161 @@ fn time_now() -> i64 {
     pg_clock::wall_secs()
 }
 
+// --- Test-only deterministic checkpoint hold ---------------------------------
+//
+// PGRUST_TEST_CHECKPOINT_HOLD=<existing-directory> (test-only, env set on the
+// server process at startup) makes the checkpointer park at a safe point just
+// before a normal checkpoint starts: no lock or critical section is held, the
+// request flags in shared memory are not consumed, ckpt_started/ckpt_done are
+// not touched, and no checkpoint write/progress has begun. At the hold point
+// the checkpointer writes <dir>/checkpointer.held (pid/seq/flags) and polls
+// for <dir>/checkpointer.release. Releasing it consumes the release file and
+// resumes the normal checkpoint path; a bounded timeout
+// (PGRUST_TEST_CHECKPOINT_HOLD_TIMEOUT_MS, default 60000 ms, clamped to
+// 1..=600000) or a shutdown request also ends the wait and cleans up the
+// marker. Any marker I/O failure disables the hook (fail-open) rather than
+// affecting checkpoint correctness. With the env var unset (production
+// default) the hook is a single OnceLock check and does nothing.
+const CHECKPOINT_HOLD_ENV: &str = "PGRUST_TEST_CHECKPOINT_HOLD";
+const CHECKPOINT_HOLD_TIMEOUT_ENV: &str = "PGRUST_TEST_CHECKPOINT_HOLD_TIMEOUT_MS";
+const CHECKPOINT_HOLD_DEFAULT_TIMEOUT_MS: u64 = 60_000;
+const CHECKPOINT_HOLD_MAX_TIMEOUT_MS: u64 = 600_000;
+const CHECKPOINT_HOLD_POLL_MS: u64 = 20;
+const CHECKPOINT_HOLD_MARKER: &str = "checkpointer.held";
+const CHECKPOINT_HOLD_RELEASE: &str = "checkpointer.release";
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct CheckpointHoldConfig {
+    dir: PathBuf,
+    timeout: Duration,
+}
+
+impl CheckpointHoldConfig {
+    fn parse(
+        dir: Option<std::ffi::OsString>,
+        timeout_ms: Option<std::ffi::OsString>,
+    ) -> Option<Self> {
+        let dir = dir?;
+        if dir.is_empty() {
+            return None;
+        }
+        let timeout_ms = timeout_ms
+            .and_then(|v| v.to_str().and_then(|s| s.trim().parse::<u64>().ok()))
+            .map(|ms| ms.clamp(1, CHECKPOINT_HOLD_MAX_TIMEOUT_MS))
+            .unwrap_or(CHECKPOINT_HOLD_DEFAULT_TIMEOUT_MS);
+        Some(Self {
+            dir: PathBuf::from(dir),
+            timeout: Duration::from_millis(timeout_ms),
+        })
+    }
+
+    fn from_env() -> Option<Self> {
+        Self::parse(
+            std::env::var_os(CHECKPOINT_HOLD_ENV),
+            std::env::var_os(CHECKPOINT_HOLD_TIMEOUT_ENV),
+        )
+    }
+
+    fn marker_path(&self) -> PathBuf {
+        self.dir.join(CHECKPOINT_HOLD_MARKER)
+    }
+
+    fn release_path(&self) -> PathBuf {
+        self.dir.join(CHECKPOINT_HOLD_RELEASE)
+    }
+}
+
+static CHECKPOINT_HOLD_CONFIG: OnceLock<Option<CheckpointHoldConfig>> = OnceLock::new();
+static CHECKPOINT_HOLD_DISABLED: AtomicBool = AtomicBool::new(false);
+static CHECKPOINT_HOLD_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn checkpoint_test_hold(flags: i32) -> PgResult<bool> {
+    let cfg = CHECKPOINT_HOLD_CONFIG.get_or_init(CheckpointHoldConfig::from_env);
+    checkpoint_hold_with(cfg.as_ref(), flags)
+}
+
+fn checkpoint_hold_with(cfg: Option<&CheckpointHoldConfig>, flags: i32) -> PgResult<bool> {
+    let Some(cfg) = cfg else {
+        return Ok(true);
+    };
+    if CHECKPOINT_HOLD_DISABLED.load(Relaxed) {
+        return Ok(true);
+    }
+    checkpoint_hold_at(cfg, flags, &CHECKPOINT_HOLD_DISABLED, &CHECKPOINT_HOLD_SEQ)
+}
+
+fn checkpoint_hold_at(
+    cfg: &CheckpointHoldConfig,
+    flags: i32,
+    disabled: &AtomicBool,
+    seq_counter: &AtomicU64,
+) -> PgResult<bool> {
+    let seq = seq_counter.fetch_add(1, Relaxed).wrapping_add(1);
+    let marker = cfg.marker_path();
+    let release = cfg.release_path();
+    let tmp = cfg.dir.join(format!(
+        "{CHECKPOINT_HOLD_MARKER}.tmp.{}.{seq}",
+        g::MyProcPid()
+    ));
+    // A stale release file must not satisfy a new hold before the marker is
+    // visible to the test.
+    let _ = std::fs::remove_file(&release);
+    let content = format!("pid={}\nseq={seq}\nflags={flags}\n", g::MyProcPid());
+    let written =
+        std::fs::write(&tmp, content.as_bytes()).and_then(|()| std::fs::rename(&tmp, &marker));
+    if let Err(err) = written {
+        let _ = std::fs::remove_file(&tmp);
+        disabled.store(true, Relaxed);
+        let _ = elog(
+            LOG,
+            format!(
+                "checkpoint hold hook disabled: could not write marker {}: {err}",
+                marker.display()
+            ),
+        );
+        return Ok(true);
+    }
+
+    let deadline = Instant::now() + cfg.timeout;
+    let mut released = false;
+    let mut timed_out = false;
+    loop {
+        if release.exists() {
+            released = true;
+            break;
+        }
+        if SHUTDOWN_XLOG_PENDING.load(Relaxed) || interrupt::ShutdownRequestPending() {
+            break;
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            timed_out = true;
+            break;
+        }
+        std::thread::sleep(remaining.min(Duration::from_millis(CHECKPOINT_HOLD_POLL_MS)));
+    }
+
+    let _ = std::fs::remove_file(&release);
+    let _ = std::fs::remove_file(&marker);
+    if timed_out {
+        let _ = elog(
+            LOG,
+            format!(
+                "checkpoint hold timed out after {} ms (marker {}); continuing checkpoint",
+                cfg.timeout.as_millis(),
+                marker.display()
+            ),
+        );
+        return Ok(true);
+    }
+    if !released {
+        // Shutdown requested while held: let the caller return to the
+        // checkpointer shutdown path without starting a checkpoint.
+        return Ok(false);
+    }
+    Ok(true)
+}
+
 fn am_checkpointer() -> bool {
     miscinit::GetMyBackendType() == types_core::BackendType::Checkpointer
 }
@@ -487,6 +644,16 @@ fn checkpointer_main_loop() -> PgResult<()> {
 
         if do_checkpoint {
             let mut do_restartpoint = RecoveryInProgress();
+
+            // Test-only deterministic pending-checkpoint freeze: park at a
+            // safe point (no locks, no critical section, flags not consumed
+            // and ckpt_started not incremented) until the test creates the
+            // release file, the bounded timeout expires, or shutdown starts.
+            // Inert unless PGRUST_TEST_CHECKPOINT_HOLD is set in the server
+            // environment at startup; restartpoints/recovery are never held.
+            if !do_restartpoint && !checkpoint_test_hold(flags)? {
+                return Ok(());
+            }
 
             with_ckpt_lck(|cp| {
                 flags |= cp.ckpt_flags.load(Relaxed);

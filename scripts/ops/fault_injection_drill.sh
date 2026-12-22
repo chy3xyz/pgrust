@@ -38,7 +38,9 @@
 # RUST_MIN_STACK=33554432, -c io_method=sync -c max_stack_depth=60000),
 # adapts psql/session naming for pgrust's psql, treats kill -9 as killing the
 # whole process tree (crash-supervisor parent + server-generation child), and
-# explicitly SKIPs checkpoint_interrupt (in-process checkpointer thread).
+# drives checkpoint_interrupt through the test-only checkpointer hold hook
+# (PGRUST_TEST_CHECKPOINT_HOLD marker/release handshake, since the checkpointer
+# is an in-process thread); explicit SKIP when the binary lacks that hook.
 # pgrust results remain experimental and are never production evidence.
 #
 # Exit codes: 0 success (including explicit SKIPs; overall PASS_WITH_SKIPS),
@@ -526,8 +528,9 @@ Modes (comma-separated, repeatable --modes; default: all):
                        kill -9 the postmaster and all children before the
                        checkpoint completes, restart and verify committed rows
                        survive and the uncommitted row is absent. On pgrust
-                       this is an explicit SKIP: the checkpointer is an
-                       in-process thread, not a freezeable child process.
+                       the checkpointer is an in-process thread, so the mode
+                       uses the test-only PGRUST_TEST_CHECKPOINT_HOLD marker/
+                       release hook (explicit SKIP if the binary lacks it).
   enospc               Fill a small dedicated tmpfs with real data until
                        ENOSPC, then verify failed writes/temp sort error cleanly,
                        partial transactions roll back, server remains usable or
@@ -1040,7 +1043,7 @@ mode_description() {
         page_corruption) printf '%s' "corrupt heap block 1; verify checksum page failure detected" ;;
         wal_truncate) printf '%s' "truncate WAL through checkpoint record; verify startup recovery failure reported" ;;
         wal_corruption) printf '%s' "corrupt post-checkpoint WAL record; verify corruption reported and not silently served" ;;
-        checkpoint_interrupt) printf '%s' "freeze checkpointer, queue CHECKPOINT, crash; verify recovery invariants" ;;
+        checkpoint_interrupt) printf '%s' "freeze checkpointer (native SIGSTOP; pgrust test hold hook), queue CHECKPOINT, crash; verify recovery invariants" ;;
         enospc) printf '%s' "fill small tmpfs to ENOSPC, verify failed write/rollback/temp error and clean restart after freeing space (SKIP when no small mount available)" ;;
         eio) printf '%s' "dm-error EIO on loop-backed ext4; verify failed tx not committed, recovery after restoring linear (SKIP when privileged dm/loop unavailable)" ;;
         fsync) printf '%s' "one-shot LD_PRELOAD WAL fdatasync/fsync EIO during COMMIT; verify PANIC/failed tx, crash recovery, committed-row survival and failed-row absence (SKIP when unsupported or failed WAL record is replayed after the sync error; error-return only, not power loss)" ;;
@@ -1665,6 +1668,183 @@ mode_wal_corruption() {
 
 # --- Mode: checkpoint_interrupt --------------------------------------------
 
+wait_for_checkpoint_hold() {
+    local marker=$1 pid=$2 timeout=$3 deadline
+    deadline=$(( $(date +%s) + timeout ))
+    while [ "$(date +%s)" -lt "$deadline" ]; do
+        if [ -f "$marker" ]; then
+            return 0
+        fi
+        if ! kill -0 "$pid" 2>/dev/null; then
+            return 1
+        fi
+        sleep 0.05
+    done
+    return 1
+}
+
+wait_for_marker_removed() {
+    local marker=$1 timeout=$2 deadline
+    deadline=$(( $(date +%s) + timeout ))
+    while [ "$(date +%s)" -lt "$deadline" ]; do
+        if [ ! -e "$marker" ]; then
+            return 0
+        fi
+        sleep 0.05
+    done
+    return 1
+}
+
+mode_checkpoint_interrupt_pgrust() {
+    local dir="$RUN_DIR/checkpoint_interrupt"
+    local data="$dir/data"
+    local log="$dir/postgres.log"
+    local hold="$dir/checkpoint-hold"
+    local marker="$hold/checkpointer.held"
+    local release="$hold/checkpointer.release"
+    local port sock upid active cpid deadline
+    local ck_starts_before ck_completes_before ck_starts_after ck_completes_after
+    local out expected hold_timeout_ms baseline_marker pending_marker
+
+    if ! grep -aq 'PGRUST_TEST_CHECKPOINT_HOLD' "$POSTGRES_BIN" 2>/dev/null; then
+        printf '%s\n' "SKIP: pgrust binary $POSTGRES_BIN does not contain the PGRUST_TEST_CHECKPOINT_HOLD checkpointer test hook (older artifact); rebuild pgrust and rerun; not counted as PASS" >"$MODE_DETAIL_FILE"
+        exit 99
+    fi
+
+    port=$(port_for_mode checkpoint_interrupt)
+    sock="$RUN_DIR/s-$port"
+    mkdir -p -- "$sock" "$dir" "$hold"
+    init_cluster "$data" "$dir/initdb.log"
+
+    hold_timeout_ms=$(( TIMEOUT * 1000 ))
+    if [ "$hold_timeout_ms" -lt 5000 ]; then
+        hold_timeout_ms=5000
+    fi
+    if [ "$hold_timeout_ms" -gt 600000 ]; then
+        hold_timeout_ms=600000
+    fi
+    export PGRUST_TEST_CHECKPOINT_HOLD="$hold"
+    export PGRUST_TEST_CHECKPOINT_HOLD_TIMEOUT_MS="$hold_timeout_ms"
+    start_pg_server "$data" "$sock" "$port" "$log"
+    unset PGRUST_TEST_CHECKPOINT_HOLD PGRUST_TEST_CHECKPOINT_HOLD_TIMEOUT_MS
+    if ! wait_pg_ready "$sock" "$port" "$log"; then
+        fail_mode "disposable cluster did not become ready"
+    fi
+    if ! psql_at "$sock" "$port" "CREATE TABLE public.fault_ckpt (id bigint PRIMARY KEY, note text NOT NULL, val integer NOT NULL); INSERT INTO public.fault_ckpt VALUES (1, 'seed-committed', 10);" >"$dir/seed.log" 2>&1; then
+        fail_mode "failed to seed checkpoint table: $(tail -n 1 "$dir/seed.log")"
+    fi
+
+    # Baseline checkpoint: the hold hook must park the checkpointer at the
+    # marker; release it and verify the checkpoint completes normally.
+    psql_at "$sock" "$port" "CHECKPOINT;" >"$dir/baseline_checkpoint.log" 2>&1 &
+    cpid=$!
+    if ! wait_for_checkpoint_hold "$marker" "$cpid" "$TIMEOUT"; then
+        wait_bg_exit "$cpid"
+        fail_mode "pgrust checkpointer did not park at PGRUST_TEST_CHECKPOINT_HOLD for the baseline checkpoint (hook missing, checkpointer stalled, or marker write failed; see $log)"
+    fi
+    sleep 0.2
+    if ! kill -0 "$cpid" 2>/dev/null; then
+        fail_mode "baseline CHECKPOINT completed while checkpointer was held at $marker"
+    fi
+    baseline_marker=$(tr '\n' ' ' <"$marker" 2>/dev/null | sed 's/[[:space:]]*$//' || true)
+    : >"$release"
+    if ! wait "$cpid"; then
+        fail_mode "baseline CHECKPOINT failed after releasing checkpoint hold: $(tail -n 1 "$dir/baseline_checkpoint.log" 2>/dev/null || true)"
+    fi
+    if ! wait_for_marker_removed "$marker" 5; then
+        fail_mode "checkpointer hold marker $marker was not cleaned after release"
+    fi
+
+    if ! psql_at "$sock" "$port" "INSERT INTO public.fault_ckpt VALUES (2, 'post-checkpoint-committed', 20); INSERT INTO public.fault_ckpt SELECT g, repeat('c', 100), g FROM generate_series(3, 500) g;" >"$dir/committed.log" 2>&1; then
+        fail_mode "failed to insert post-checkpoint workload: $(tail -n 1 "$dir/committed.log")"
+    fi
+
+    PGAPPNAME=fault-drill-uncommitted psql_run \
+        -h "$sock" -p "$port" -U postgres -d postgres -At \
+        -c "${UNCOMMITTED_SETUP_SQL}BEGIN; INSERT INTO public.fault_ckpt (id, note, val) VALUES (9999, 'uncommitted-hidden', 99); SELECT pg_sleep(120); COMMIT;" \
+        >"$dir/uncommitted.log" 2>&1 &
+    upid=$!
+    active=0
+    deadline=$(( $(date +%s) + TIMEOUT ))
+    while [ "$(date +%s)" -lt "$deadline" ]; do
+        active=$(PGCONNECT_TIMEOUT=5 psql_run -h "$sock" -p "$port" \
+            -U postgres -d postgres -At \
+            -c "SELECT count(*) FROM pg_stat_activity WHERE application_name = 'fault-drill-uncommitted' AND state = 'active'" \
+            2>/dev/null || true)
+        active=$(printf '%s' "$active" | tr -d '[:space:]')
+        if [ "$active" = "1" ]; then
+            break
+        fi
+        sleep 0.1
+    done
+    if [ "$active" != "1" ]; then
+        wait_bg_exit "$upid"
+        fail_mode "uncommitted transaction backend did not become active in pg_stat_activity"
+    fi
+
+    ck_starts_before=$(grep -c 'checkpoint starting' "$log" || true)
+    ck_completes_before=$(grep -c 'checkpoint complete' "$log" || true)
+
+    psql_at "$sock" "$port" "CHECKPOINT" >"$dir/checkpoint.log" 2>&1 &
+    cpid=$!
+    if ! wait_for_checkpoint_hold "$marker" "$cpid" "$TIMEOUT"; then
+        wait_bg_exit "$cpid"
+        wait_bg_exit "$upid"
+        fail_mode "pgrust checkpointer did not park at PGRUST_TEST_CHECKPOINT_HOLD for the pending CHECKPOINT (see $log)"
+    fi
+    sleep 0.3
+    if ! kill -0 "$cpid" 2>/dev/null; then
+        fail_mode "CHECKPOINT did not remain pending while checkpointer was held at $marker: $(tail -n 1 "$dir/checkpoint.log" 2>/dev/null || true)"
+    fi
+    if [ ! -f "$marker" ]; then
+        fail_mode "checkpoint hold marker disappeared while CHECKPOINT was expected pending"
+    fi
+    pending_marker=$(tr '\n' ' ' <"$marker" 2>/dev/null | sed 's/[[:space:]]*$//' || true)
+    if [ "$pending_marker" = "$baseline_marker" ]; then
+        fail_mode "checkpoint hold marker did not advance between baseline and pending checkpoints (marker: $pending_marker)"
+    fi
+    ck_starts_after=$(grep -c 'checkpoint starting' "$log" || true)
+    ck_completes_after=$(grep -c 'checkpoint complete' "$log" || true)
+    if [ "$ck_starts_after" != "$ck_starts_before" ] || [ "$ck_completes_after" != "$ck_completes_before" ]; then
+        wait_bg_exit "$cpid"
+        wait_bg_exit "$upid"
+        fail_mode "checkpoint advanced while checkpointer was held (starts $ck_starts_before->$ck_starts_after, completes $ck_completes_before->$ck_completes_after)"
+    fi
+
+    crash_postmaster
+    wait_bg_exit "$cpid"
+    wait_bg_exit "$upid"
+    if [ "$CRASH_CHILDREN_SURVIVED" -ne 0 ]; then
+        fail_mode "child process(es) survived SIGKILL during checkpoint interruption (count=$CRASH_CHILDREN_SURVIVED)"
+    fi
+    if [ ! -f "$marker" ]; then
+        fail_mode "checkpoint hold marker disappeared before crash (checkpoint was not held at kill time)"
+    fi
+    ck_completes_after=$(grep -c 'checkpoint complete' "$log" || true)
+    if [ "$ck_completes_after" != "$ck_completes_before" ]; then
+        fail_mode "pending checkpoint completed before crash (completes $ck_completes_before->$ck_completes_after)"
+    fi
+
+    unset PGRUST_TEST_CHECKPOINT_HOLD PGRUST_TEST_CHECKPOINT_HOLD_TIMEOUT_MS
+    start_pg_server "$data" "$sock" "$port" "$log"
+    if ! wait_pg_ready "$sock" "$port" "$log"; then
+        fail_mode "restart after checkpoint interruption did not become ready"
+    fi
+    if ! out=$(psql_at "$sock" "$port" "SELECT count(*) || '|' || coalesce(sum(CASE WHEN id = 9999 THEN 1 ELSE 0 END), 0) || '|' || min(id) || '|' || max(id) FROM public.fault_ckpt" 2>"$dir/verify.err"); then
+        fail_mode "query after checkpoint interruption restart failed: $(tail -n 1 "$dir/verify.err")"
+    fi
+    out=$(printf '%s' "$out" | tr -d '[:space:]')
+    expected="500|0|1|500"
+    if [ "$out" != "$expected" ]; then
+        fail_mode "checkpoint-interruption invariant failed: got [$out], expected [$expected] (count|uncommitted-9999|min|max)"
+    fi
+    if ! grep -Eq 'database system was interrupted|redo starts at' "$log"; then
+        fail_mode "restart log has no crash-recovery evidence after interrupted checkpoint"
+    fi
+    stop_server
+    pass_mode "pgrust checkpointer thread parked at PGRUST_TEST_CHECKPOINT_HOLD marker (baseline: $baseline_marker; pending: $pending_marker); pending CHECKPOINT queued uncompleted (starts=$ck_starts_before, completes=$ck_completes_before); crashed postmaster + $CRASH_CHILD_COUNT children; restart recovered 500 committed rows, 0 uncommitted (row 9999 absent)"
+}
+
 mode_checkpoint_interrupt() {
     local dir="$RUN_DIR/checkpoint_interrupt"
     local data="$dir/data"
@@ -1674,8 +1854,8 @@ mode_checkpoint_interrupt() {
     local out expected
 
     if [ "$TARGET_FLAVOR" = pgrust ]; then
-        printf '%s\n' "SKIP: pgrust runs the checkpointer as an in-process thread, not a separate child process; there is no checkpointer child to SIGSTOP, so the deterministic pending-checkpoint freeze cannot be injected without product fault hooks (observed process tree: top-level crash-supervisor parent + one server-generation child). Whole-process crash recovery is covered by kill9; pgrust pending/mid-checkpoint interruption remains NEEDS-VERIFICATION; not counted as PASS" >"$MODE_DETAIL_FILE"
-        exit 99
+        mode_checkpoint_interrupt_pgrust
+        return
     fi
 
     port=$(port_for_mode checkpoint_interrupt)

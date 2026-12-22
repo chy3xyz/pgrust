@@ -311,3 +311,232 @@ fn checkpoint_write_delay_drains_pended_thread_signals() {
     miscinit::SetMyBackendType(prev_type);
     procsignal::PreIdentitySignalRelease();
 }
+
+// --- Test-only deterministic checkpoint hold (PGRUST_TEST_CHECKPOINT_HOLD) ---
+
+fn hold_temp_dir(tag: &str) -> std::path::PathBuf {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let dir = std::env::temp_dir().join(format!(
+        "pgrust-ckpt-hold-{tag}-{}-{nanos}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&dir).expect("create hold temp dir");
+    dir
+}
+
+fn wait_for_file(path: &std::path::Path, timeout: std::time::Duration) -> bool {
+    let deadline = std::time::Instant::now() + timeout;
+    while std::time::Instant::now() < deadline {
+        if path.exists() {
+            return true;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    false
+}
+
+#[test]
+fn checkpoint_hold_parse_default_off_and_timeout_bounds() {
+    use std::ffi::OsString;
+    assert_eq!(CheckpointHoldConfig::parse(None, None), None);
+    assert_eq!(
+        CheckpointHoldConfig::parse(Some(OsString::from("")), None),
+        None
+    );
+    assert_eq!(
+        CheckpointHoldConfig::parse(
+            Some(OsString::from("/tmp/ckpt-hold")),
+            Some(OsString::from("not-a-number")),
+        ),
+        Some(CheckpointHoldConfig {
+            dir: PathBuf::from("/tmp/ckpt-hold"),
+            timeout: Duration::from_millis(CHECKPOINT_HOLD_DEFAULT_TIMEOUT_MS),
+        })
+    );
+    let cfg = CheckpointHoldConfig::parse(
+        Some(OsString::from("/tmp/ckpt-hold")),
+        Some(OsString::from("250")),
+    )
+    .expect("valid config");
+    assert_eq!(cfg.timeout, Duration::from_millis(250));
+    // Zero clamps up to the 1 ms floor; huge values clamp to the 10 min cap;
+    // values that overflow u64 fall back to the default timeout.
+    let zero = CheckpointHoldConfig::parse(
+        Some(OsString::from("/tmp/ckpt-hold")),
+        Some(OsString::from("0")),
+    )
+    .expect("zero timeout config");
+    assert_eq!(zero.timeout, Duration::from_millis(1));
+    let huge = CheckpointHoldConfig::parse(
+        Some(OsString::from("/tmp/ckpt-hold")),
+        Some(OsString::from("999999999999")),
+    )
+    .expect("huge timeout config");
+    assert_eq!(
+        huge.timeout,
+        Duration::from_millis(CHECKPOINT_HOLD_MAX_TIMEOUT_MS)
+    );
+    let overflow = CheckpointHoldConfig::parse(
+        Some(OsString::from("/tmp/ckpt-hold")),
+        Some(OsString::from("99999999999999999999999999999999999999")),
+    )
+    .expect("overflow timeout config");
+    assert_eq!(
+        overflow.timeout,
+        Duration::from_millis(CHECKPOINT_HOLD_DEFAULT_TIMEOUT_MS)
+    );
+}
+
+#[test]
+fn checkpoint_hold_default_off_is_noop() {
+    let _g = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    assert!(checkpoint_hold_with(None, CHECKPOINT_REQUESTED).unwrap());
+    assert!(checkpoint_hold_with(None, 0).unwrap());
+    assert!(!CHECKPOINT_HOLD_DISABLED.load(Relaxed));
+}
+
+#[test]
+fn checkpoint_hold_release_handshake_cleans_up_and_advances_seq() {
+    let _g = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = hold_temp_dir("release");
+    let cfg = CheckpointHoldConfig {
+        dir: dir.clone(),
+        timeout: Duration::from_secs(5),
+    };
+    let disabled = AtomicBool::new(false);
+    let seq = AtomicU64::new(0);
+    let marker = cfg.marker_path();
+    let release = cfg.release_path();
+
+    for expected_seq in 1..=2 {
+        let marker_waiter = marker.clone();
+        let release_writer = release.clone();
+        let waiter = std::thread::spawn(move || {
+            assert!(wait_for_file(&marker_waiter, Duration::from_secs(2)));
+            let content = std::fs::read_to_string(&marker_waiter).expect("read marker");
+            assert!(
+                content.contains(&format!("seq={expected_seq}")),
+                "{content}"
+            );
+            assert!(content.contains("flags="), "{content}");
+            std::fs::write(&release_writer, b"release\n").expect("write release");
+        });
+        assert!(checkpoint_hold_at(&cfg, CHECKPOINT_REQUESTED, &disabled, &seq).unwrap());
+        waiter.join().expect("release thread");
+        assert!(
+            !marker.exists(),
+            "held marker must be cleaned after release"
+        );
+        assert!(!release.exists(), "release file must be consumed");
+    }
+    assert_eq!(seq.load(Relaxed), 2);
+    assert!(!disabled.load(Relaxed));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn checkpoint_hold_seq_overflow_wraps_without_panic() {
+    let _g = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = hold_temp_dir("seq-overflow");
+    let cfg = CheckpointHoldConfig {
+        dir: dir.clone(),
+        timeout: Duration::from_secs(5),
+    };
+    let disabled = AtomicBool::new(false);
+    let seq = AtomicU64::new(u64::MAX);
+    let marker = cfg.marker_path();
+    let release = cfg.release_path();
+    let marker_waiter = marker.clone();
+    let release_writer = release.clone();
+    let waiter = std::thread::spawn(move || {
+        assert!(wait_for_file(&marker_waiter, Duration::from_secs(2)));
+        let content = std::fs::read_to_string(&marker_waiter).expect("read marker");
+        assert!(content.contains("seq=0"), "{content}");
+        std::fs::write(&release_writer, b"release\n").expect("write release");
+    });
+    assert!(checkpoint_hold_at(&cfg, 0, &disabled, &seq).unwrap());
+    waiter.join().expect("release thread");
+    assert_eq!(
+        seq.load(Relaxed),
+        0,
+        "fetch_add wraps counter after u64::MAX"
+    );
+    assert!(!marker.exists());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn checkpoint_hold_timeout_is_bounded_and_cleans_up() {
+    let _g = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = hold_temp_dir("timeout");
+    let cfg = CheckpointHoldConfig {
+        dir: dir.clone(),
+        timeout: Duration::from_millis(40),
+    };
+    let disabled = AtomicBool::new(false);
+    let seq = AtomicU64::new(0);
+    let start = std::time::Instant::now();
+    assert!(checkpoint_hold_at(&cfg, 0, &disabled, &seq).unwrap());
+    let elapsed = start.elapsed();
+    assert!(
+        elapsed >= Duration::from_millis(30) && elapsed < Duration::from_secs(2),
+        "timeout wait was not bounded: {elapsed:?}"
+    );
+    assert!(
+        !cfg.marker_path().exists(),
+        "marker must be cleaned on timeout"
+    );
+    assert!(!cfg.release_path().exists());
+    assert!(!disabled.load(Relaxed));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn checkpoint_hold_shutdown_aborts_and_cleans_up() {
+    let _g = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = hold_temp_dir("shutdown");
+    let cfg = CheckpointHoldConfig {
+        dir: dir.clone(),
+        timeout: Duration::from_secs(5),
+    };
+    let disabled = AtomicBool::new(false);
+    let seq = AtomicU64::new(0);
+    SHUTDOWN_XLOG_PENDING.store(true, Relaxed);
+    let result = checkpoint_hold_at(&cfg, 0, &disabled, &seq);
+    SHUTDOWN_XLOG_PENDING.store(false, Relaxed);
+    assert!(
+        !result.unwrap(),
+        "shutdown while held must not start checkpoint"
+    );
+    assert!(!cfg.marker_path().exists());
+    assert!(!cfg.release_path().exists());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn checkpoint_hold_marker_failure_disables_hook_fail_open() {
+    let _g = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let base = hold_temp_dir("missing");
+    let dir = base.join("does-not-exist");
+    let cfg = CheckpointHoldConfig {
+        dir,
+        timeout: Duration::from_secs(5),
+    };
+    let disabled = AtomicBool::new(false);
+    let seq = AtomicU64::new(0);
+    let start = std::time::Instant::now();
+    assert!(checkpoint_hold_at(&cfg, 0, &disabled, &seq).unwrap());
+    assert!(
+        disabled.load(Relaxed),
+        "marker failure must disable the hook"
+    );
+    assert!(
+        start.elapsed() < Duration::from_secs(1),
+        "fail-open path must not wait for the timeout"
+    );
+    assert_eq!(seq.load(Relaxed), 1);
+    let _ = std::fs::remove_dir_all(&base);
+}
