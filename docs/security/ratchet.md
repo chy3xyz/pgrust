@@ -37,14 +37,19 @@ JSON keys, no timestamps). It reads UTF-8 `.rs` files under `crates/` and:
      `br#"..."#`/`cr#"..."#`, and complete char literals.
    - Offsets and newlines are preserved, so reported line numbers refer to
      the original file.
-2. **Masks whole `#[cfg(test)]` items** using brace/semicolon/macro-delimiter
-   matching (after comment/string masking): `mod`, `fn`, `impl`, `struct`,
-   `enum`, `union`, `trait`, `extern`, `static`, `const`, `type`, `use`,
-   `pub...`, `unsafe`/`async`/`default`/`auto`, `macro_rules!`, and macro item
-   invocations such as `thread_local! { ... }`. Only the exact `#[cfg(test)]`
-   attribute is recognized; statement/expression-level attributes that are not
-   an item and other `cfg` forms (for example `#[cfg(all(test, ...))]`) remain
-   counted conservatively.
+2. **Masks whole test-only `#[cfg(...)]` items** using balanced
+   parenthesis/bracket/brace tracking (after comment/string masking): `mod`,
+   `fn`, `impl`, `struct`, `enum`, `union`, `trait`, `extern`, `static`,
+   `const`, `type`, `use`, `pub...`, `unsafe`/`async`/`default`/`auto`,
+   `macro_rules!`, and macro item invocations such as `thread_local! { ... }`
+   (including path-qualified macro items). Recognized test-only predicates are
+   `#[cfg(test)]` and `all(...)` conjunctions containing a test-only predicate
+   (for example `#[cfg(all(test, feature = "x"))]`), as well as nested
+   `all`/`any` combinations that are exclusively active under test. Other
+   forms are left counted conservatively: `#[cfg(not(test))]`,
+   `#[cfg(any(test, feature = "..."))]`, `#[cfg_attr(test, ...)]` (which only
+   applies an attribute under test, not the item itself), and statement/
+   expression-level `#[cfg(test)]` on non-item forms such as `let` bindings.
 3. **Counts these metrics** (text occurrences, not semantic AST nodes):
 
 | Metric | Counted forms |
@@ -61,7 +66,7 @@ Excluded from scanning:
 - **Reference snapshot:** everything under `crates/postgres-18.6-reference/`.
 - **Test paths:** any path with a directory component named `tests` or
   `testdata`; files named `tests.rs`; files ending in `_tests.rs`.
-- **Inline `#[cfg(test)]` items:** masked as described above.
+- **Inline test-only `#[cfg(...)]` items:** masked as described above.
 - **Non-source lint ledger data:** `crates/gravity/lint/THREAD-STATE/` and
   `crates/gravity/lint/SCOPE-DEBT/`. These directories contain prose/TSV ledger
   files whose filenames happen to end in `.rs` (flattened source paths); they
@@ -201,7 +206,7 @@ and `JsonbBuildState::push_value` are fallible with callers updated across
 `jsonb_shred`, `jsonpath_exec`, and `hstore`. `pg_qsort`'s baseline stayed 0;
 a post-baseline test-only `.unwrap()` set that the lexical masker
 mis-counted was rewritten to equivalent `assert!(...is_ok())` checks rather
-than raising the baseline.
+than raising the baseline (the masker itself was fixed in W82 below).
 
 Audit highlights and next steps:
 
@@ -211,11 +216,11 @@ Audit highlights and next steps:
   `byval`, `view_val`, `val_view`), plus 1,621 `Addr(transmute)` entries in
   `catalog.rs`. Generated files are guarded by `tests/tiers.rs`; fix the
   generator, regenerate, and review rather than hand-editing.
-- **Scanner lexical limitation:** `#[cfg(test)]` item masking can end early
-  when a test module contains a block/closure inside call parentheses
-  (`{` inside parentheses is not counted, `}` is), so some test-only sites are
-  conservatively counted. Fixing this belongs in a reviewed scanner change
-  with a fresh baseline review.
+- **Scanner lexical limitation (fixed in W82):** `#[cfg(test)]` item masking
+  previously ended early when a test module contained a block/closure inside
+  call parentheses (braces were only counted at top level but every `}` was
+  decremented), so some test-only sites were conservatively counted. W82 fixed
+  the delimiter tracking and refreshed the baseline below.
 - **Remaining top offenders:** `planner` still has 2,427 `unwrap_expect` and
   114 `panic`; `jsonb` has 9 remaining non-Result shape panics; `plpgsql` has
   9; `tablecmds` has 12 (mostly `ScanKeyData` helpers that need fallible
@@ -227,17 +232,77 @@ Audit highlights and next steps:
   `rider_order_matches_pg_proc_and_lowerv4` path pin), and prioritized next
   tasks.
 
+## W82 masker fix (2026-12-22)
+
+The W74 pilot exposed a scanner bug in `_find_item_end` (reproduced by
+`crates/_support/pg_qsort`): `{` was only counted when `paren == 0 &&
+bracket == 0`, while every `}` decremented brace depth. A test module
+containing a closure/block inside call parentheses therefore ended at the
+first closure `}`, leaving the rest of the test module counted as production
+code. The change is scanner-only; no Rust source was edited to change counts.
+
+### Fix and recognized scope
+
+- `_find_item_end` now uses a single delimiter stack for `()`, `[]`, and `{}`,
+  so nested closures/blocks inside calls, arrays, attributes, and const
+  expressions stay inside the item. An item ends at a top-level `}` or `;`
+  only; interior `)`/`]` closes cannot terminate it.
+- `_find_macro_end` uses the same balanced-delimiter stack for macro bodies
+  (`macro_rules!`, item macros such as `thread_local!`, and path-qualified
+  macros). Character offsets and newlines are preserved by existing
+  space-masking.
+- Attributes are parsed rather than regex-matched. `#[cfg(test)]` and
+  test-only `all(...)` predicates are masked; `not(test)`, non-test-only
+  `any(...)`, `cfg_attr(...)`, and statement/expression-level cfg attributes
+  remain conservatively counted. See "What is counted (and how)" above.
+- `--self-test` now includes a hermetic masked fixture crate (26 checks
+  total) covering closures/blocks inside call parentheses, nested delimiters,
+  strings/comments with braces, extra attributes, `impl`/`fn`/`const`/`static`/
+  `mod`/`macro_rules!`/item-macro forms, `cfg(all(test, ...))`, line-offset
+  preservation, and non-test-only `cfg`/`cfg_attr`/statement cases that must
+  stay counted.
+
+### Before/after baseline
+
+Refreshed with `python3 scripts/ci/security_ratchet.py --update` on
+4,440 files / 942 crates. No crate/metric increased; 256 crate/metric pairs
+and 656 file/metric entries decreased (all expected test-module masking
+corrections). The scanner-only delta is:
+
+| Metric | Before (HEAD baseline) | After (W82) | Delta |
+| --- | ---: | ---: | ---: |
+| `unsafe_count` | 20,516 | 19,666 | -850 |
+| `unwrap_expect` | 19,185 | 14,593 | -4,592 |
+| `panic` | 1,333 | 1,156 | -177 |
+| `unimplemented_todo` | 0 | 0 | 0 |
+
+Largest per-crate reductions (all `unwrap_expect` unless noted):
+`gravity/lowerv4` 763→224 (-539), `backend/optimizer/plan/planner`
+2,427→1,999 (-428), `backend/access/pgrcolumnar/pgrc_am` 379→35 (-344),
+`gravity/exec` 478→144 (-334), `bin/fuzzgen` 319→85 (-234),
+`gravity/kernels` `unsafe_count` 1,057→860 (-197), `gravity/exec`
+`unsafe_count` 466→291 (-175), `gravity/lowerv4` `unsafe_count` 455→309
+(-146), `gravity/hosts` 521→393 (-128), `interfaces/pgclient` 135→8 (-127).
+The W74 `pg_qsort` crate remains at 0 for `unwrap_expect`, `panic`, and
+`unimplemented_todo` (10 `unsafe_count`).
+
+Remaining limitations are unchanged in kind: this is a lexical ratchet with
+no reachability/semantic analysis, does not mask `cfg_attr`, inner
+`#![cfg(test)]` attributes, or non-test-only cfg forms, ignores macro
+expansions/generated code as separate sites, and still relies on the existing
+path exclusions for external test files/helpers.
+
 ## Current baseline snapshot (2026-12-22)
 
 Generated with `python3 scripts/ci/security_ratchet.py --update` on the
-worktree baseline commit (refreshed by W74). Scanned: **4,440 files in 942
-crate directories**.
+worktree baseline commit (refreshed by W82 after the masker fix). Scanned:
+**4,440 files in 942 crate directories**.
 
 | Metric | Count |
 |---|---:|
-| `unsafe_count` | 20,514 |
-| `unwrap_expect` | 19,185 |
-| `panic` | 1,333 |
+| `unsafe_count` | 19,666 |
+| `unwrap_expect` | 14,593 |
+| `panic` | 1,156 |
 | `unimplemented_todo` | 0 |
 
 Top offenders by crate (current snapshot):
@@ -246,46 +311,46 @@ Top offenders by crate (current snapshot):
 
 | Crate | Count |
 | --- | ---: |
-| `crates/gravity/fn` | 3507 |
+| `crates/gravity/fn` | 3506 |
 | `crates/backend/snowball/dict_snowball` | 1244 |
-| `crates/gravity/kernels` | 1057 |
-| `crates/gravity/driver` | 475 |
-| `crates/gravity/exec` | 466 |
-| `crates/backend/executor/execexpr` | 464 |
-| `crates/gravity/lowerv4` | 455 |
+| `crates/gravity/kernels` | 860 |
+| `crates/backend/executor/execexpr` | 463 |
+| `crates/gravity/driver` | 453 |
 | `crates/_support/types/nodes` | 425 |
-| `crates/_support/mcx` | 358 |
 | `crates/gravity/abi` | 344 |
+| `crates/_support/mcx` | 333 |
+| `crates/_support/pagepool` | 309 |
+| `crates/gravity/lowerv4` | 309 |
 
 ### `unwrap_expect`
 
 | Crate | Count |
 | --- | ---: |
-| `crates/backend/optimizer/plan/planner` | 2427 |
-| `crates/gravity/lowerv4` | 763 |
+| `crates/backend/optimizer/plan/planner` | 1999 |
 | `crates/backend/nodes/nodes_core` | 537 |
-| `crates/gravity/hosts` | 521 |
 | `crates/backend/parser/gram_core` | 504 |
-| `crates/gravity/exec` | 478 |
-| `crates/gravity/decompose` | 416 |
-| `crates/backend/access/pgrcolumnar/pgrc_am` | 379 |
+| `crates/gravity/hosts` | 393 |
 | `crates/backend/utils/adt/ruleutils` | 342 |
 | `crates/backend/commands/tablecmds` | 340 |
+| `crates/backend/nodes/copyfuncs` | 324 |
+| `crates/gravity/decompose` | 309 |
+| `crates/backend/parser/parser_analyze` | 239 |
+| `crates/backend/tcop/utility` | 232 |
 
 ### `panic`
 
 | Crate | Count |
 | --- | ---: |
-| `crates/backend/optimizer/plan/planner` | 114 |
+| `crates/backend/optimizer/plan/planner` | 113 |
 | `crates/backend/utils/adt/ruleutils` | 33 |
-| `crates/gravity/lowerv4` | 26 |
 | `crates/backend/utils/adt/jsonpath_exec` | 26 |
-| `crates/backend/executor/execexpr` | 26 |
-| `crates/gravity/hosts` | 18 |
-| `crates/bin/fuzzgen` | 17 |
+| `crates/backend/executor/execexpr` | 25 |
 | `crates/backend/utils/sort/tuplesort` | 15 |
+| `crates/backend/access/common/reloptions` | 14 |
+| `crates/backend/catalog/aclchk` | 14 |
+| `crates/backend/parser/gram_core` | 14 |
 | `crates/backend/tcop/postgres` | 14 |
-| `crates/backend/replication/walreceiver` | 14 |
+| `crates/_support/pgsync` | 12 |
 
 `unimplemented_todo` is zero across all crates at this snapshot.
 
@@ -301,10 +366,13 @@ a low count in a crate as evidence of memory safety.
   whether a panic is reachable from untrusted input. It only prevents the
   coarse debt from growing under the defined heuristic.
 - **Lexical heuristics, not a Rust parser.** Comment/string masking and
-  `#[cfg(test)]` item masking are best-effort lexical matching. Path-based test
-  exclusions leave some test helpers counted, and unusual attribute/item forms
-  may be under- or over-masked. Changes to the counting rules must be reviewed
-  and documented here and in the script.
+  test-only `#[cfg(...)]` item masking are best-effort lexical matching.
+  `cfg_attr`, non-test-only `any(...)`/`not(test)`, inner `#![cfg(test)]`
+  attributes, statement/expression-level cfg attributes, unusual
+  macro/attribute/item forms, and generated code may be under- or
+  over-masked; path-based test exclusions leave some test helpers counted.
+  Changes to the counting rules must be reviewed and documented here and in
+  the script.
 - **Not a replacement for deeper gates.** Use this alongside:
   - `cargo-geiger`-style dependency/unsafe reporting and manual unsafe
     inventory/ownership review (planned, not wired here);
