@@ -305,6 +305,9 @@ jobs:
     # installs the exact pinned 1.96.0 toolchain from rust-toolchain.toml.
     container:
       image: rust@sha256:a339861ae23e9abb272cea45dfafde21760d2ce6577a70f8a926153677902663
+    defaults:
+      run:
+        shell: bash
     timeout-minutes: 360
     needs: preflight
     strategy:
