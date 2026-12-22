@@ -58,7 +58,31 @@ NEEDS-VERIFICATION.
 | Connection/soak | Short macOS dev soak (100/300 idle, 100+16 active): 0 errors/timeouts, child ~1.82 MB/conn, ~107k tps mixed; harness child-flush bug fixed | Not 24–72h, not 5k Linux, release/Linux memory floor differs; short-run slope non-zero and not extrapolated as leak |
 | Security / macOS CI | W20/W23/W24/W29 follow-ups; macOS nightly static gates workflow added; security ratchet baseline committed | GitHub Actions runs not observed here; external audit, signing/SBOM/provenance, online cargo-deny/audit baseline still TODO |
 
-## Follow-up workstreams (W13–W29)
+## SQL regression and isolation live results (W30–W37)
+
+- **Upstream SQL regression** (`scripts/regress/run-sql-regression.sh`, PG18.7 `pg_regress` against pgrust):
+  112 upstream tests attempted → **97 PASS / 15 FAIL** after W32 fixes (`atanh(NaN)`,
+  `EXPLAIN ANALYZE never executed`) and W37 retraction of the spurious `gin` timeout.
+  Real remaining failures include debug-build `leader_tls ... FREE touched in a pool
+  claim` (`subselect`/`aggregates`), D1018 join lowerer refusal (`join`),
+  `json` stack-depth error mismatch, aggregate parallel-combine semantics
+  (`aggregates`), `sysviews` memory-context row, `euc_kr` conversion module, and
+  several planner/EXPLAIN/order-output diffs; see
+  `docs/production/sql-regression-expanded-results.md`.
+- **Isolation overlay** (`scripts/regress/run-isolation-overlay.sh`, vendored
+  PG18.6 isolation harness): vendor 5/5 subset PASS, overlay 4/4 PASS with
+  `pgrcolumnar` prelude, manual overlay schedule reached 86 ok / 0 not ok before
+  stop. Apparent 10–17 minute tests were traced to macOS host sleep, not pgrust;
+  the full 510-test schedule still needs an awake host/CI run
+  (`docs/production/isolation-live-results.md`,
+  `docs/production/isolation-slow-tests.md`).
+- **psql compatibility** (`crates/bin/psql`): `-a/--echo-all` and core `\pset`
+  options implemented with 50+ unit/integration tests and byte-identical output
+  vs official PG18 psql for supported options; `pg_regress` `boolean` passes using
+  pgrust psql. Unsupported formats (`csv`/`html`/`wrapped`/`latex*`), line styles,
+  and remaining meta-commands documented in `docs/production/psql-pset-compat.md`.
+
+## Follow-up workstreams (W13–W37)
 
 | ID | Deliverable |
 |---|---|
@@ -79,6 +103,14 @@ NEEDS-VERIFICATION.
 | W27 | Live short connection soak validation + child log-flush fix (`docs/production/soak-live-results.md`) |
 | W28 | Experimental pgrust fault-injection results (`docs/production/fault-injection-pgrust-results.md`) |
 | W29 | Linux live-smoke workflow (`.github/workflows/live-smoke.yml`) pending merge/execution |
+| W30 | Isolation overlay runner (`scripts/regress/run-isolation-overlay.sh`) + live results (`docs/production/isolation-live-results.md`) |
+| W31 | Live upstream SQL regression runner (`scripts/regress/run-sql-regression.sh`) + baseline (`docs/production/sql-regression-live-results.md`) |
+| W32 | Fix `atanh(NaN)` and `EXPLAIN ANALYZE (never executed)`; live SQL subset 24/24 PASS |
+| W33 | Retracted slow-isolation hypothesis (macOS host sleep, `docs/production/isolation-slow-tests.md`) |
+| W34 | pgrust `psql -a/--echo-all` compatibility (`docs/production/sql-regression-live-results.md`) |
+| W35 | Expanded SQL regression 112 tests: 97 PASS / 15 FAIL after `gin` retraction (`docs/production/sql-regression-expanded-results.md`) |
+| W36 | pgrust `psql` core `\pset` support (null/format/border/expanded/tuples_only/separators; `boolean` passes with pgrust psql) |
+| W37 | GIN "hang" confirmed host-maintenance-sleep false positive; `gin` passes ~9s with 0 diffs |
 
 ## Workstream status (W1–W12)
 

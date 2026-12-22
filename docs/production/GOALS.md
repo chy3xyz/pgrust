@@ -187,6 +187,16 @@ release/full-feature builds, GitHub Actions execution, promotion/failover,
 PITR, 5k Linux soak, cross-version upgrades, and privileged fault injection
 remain open; see `docs/production/README.md` for the detailed live table.
 
+**Further live verification (W30–W37):** restored upstream SQL regression
+(`pg_regress`, 112 tests: 97 PASS / 15 FAIL after fixes and host-sleep
+retraction) and isolation overlay runners; fixed `atanh(NaN)` and EXPLAIN
+ANALYZE `(never executed)`; implemented pgrust psql `-a` and core `\pset`
+(boolean regression passes with bundled psql). Real bugs remaining include
+debug-build `leader_tls` FREE-touch ERROR, D1018 join lowerer refusal, JSON
+stack-depth error mismatch, aggregate parallel-combine semantics, and catalog
+memory-view rows. Apparent GIN/isolation "hangs" were traced to macOS host
+maintenance sleep, not pgrust.
+
 
 | Goal | Delivered artifacts/evidence | Remaining exit-gate gaps (not green) |
 |---|---|---|
