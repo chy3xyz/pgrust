@@ -139,6 +139,12 @@ jobs:
           fi
           if [ -d "$src/full-fast-profile" ] || [ -d "$src/test-modules-fast-profile" ]; then
             cp -R "$src/." "$dest/"
+            # GitHub artifact zip extraction does not preserve Unix executable bits.
+            for d in "$dest/full-fast-profile" "$dest/test-modules-fast-profile"; do
+              if [ -d "$d" ]; then
+                chmod +x "$d/postgres" "$d/initdb" "$d/psql"
+              fi
+            done
           else
             echo "::error title=Artifact layout::full-fast-profile/test-modules-fast-profile not found under $src"
             find "$RUNNER_TEMP/downloaded" -maxdepth 4 2>&1 | sort | head -n 80 || true
@@ -201,6 +207,12 @@ jobs:
           fi
           if [ -d "$src/full-fast-profile" ] || [ -d "$src/test-modules-fast-profile" ]; then
             cp -R "$src/." "$dest/"
+            # GitHub artifact zip extraction does not preserve Unix executable bits.
+            for d in "$dest/full-fast-profile" "$dest/test-modules-fast-profile"; do
+              if [ -d "$d" ]; then
+                chmod +x "$d/postgres" "$d/initdb" "$d/psql"
+              fi
+            done
           else
             echo "::error title=Artifact layout::full-fast-profile/test-modules-fast-profile not found under $src"
             find "$RUNNER_TEMP/downloaded" -maxdepth 4 2>&1 | sort | head -n 80 || true
