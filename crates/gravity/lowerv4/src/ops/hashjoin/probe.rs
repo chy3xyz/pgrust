@@ -1003,11 +1003,27 @@ fn fed_held_side(gx: &crate::graph::Gx<'_, '_>, b: usize) -> bool {
         Source::Breaker { slot } => emit(slot),
         _ => false,
     };
+    let feeder = |x: usize| {
+        crate::ops::hashjoin::build_class::own_side(gx, x) != Side::UserFn || held_feeder(gx, x)
+    };
     !p.desc.consumes.is_empty()
         && src
         && rest.iter().all(step)
         && keys.iter().all(held)
-        && crate::ops::hashjoin::strategies::rtfilter::held_feeders(gx, b)
+        && crate::ops::hashjoin::strategies::rtfilter::held_feeders_by(gx, b, &feeder)
+}
+
+/// A fed build's feeder `x` that is itself an unfed all-builtin build side (`held_side`): `held_node` accepts a builtin
+/// VOLATILE call like `random` (its count is free) and an error op 14 holds through its consumer; the build's side then
+/// runs lazily at its consumer's first probe row or, on PG's build-first path, where the eager build runs. `own_side` reads
+/// such a side as `UserFn` because it calls a VOLATILE builtin, though `held_side` proves there is no user code.
+fn held_feeder(gx: &crate::graph::Gx<'_, '_>, x: usize) -> bool {
+    held_side(gx, x)
+        && !gx
+            .graph
+            .reruns
+            .iter()
+            .any(|r| r.pipelines.iter().any(|&p| p as usize == x))
 }
 
 /// `nest_held`'s build side: unfed (no breaker source, nothing consumed: its every error is the Hash's, which op 14

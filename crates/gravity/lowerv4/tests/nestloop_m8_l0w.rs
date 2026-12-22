@@ -479,3 +479,22 @@ fn a_gated_union_arm_in_a_nest_inner_serves_beside_a_hash_or_merge_join() {
         l.lines
     );
 }
+
+/// D1018 (regress join, upstream `join.sql` outer-join/lateral shape without tenk1's index): a nest inner's hash probe
+/// over a kept build whose build chain feeds through a nested hash probe over a kept build whose side is a NestLoop over a
+/// lateral Result with a builtin VOLATILE call (`random()`). Every node of both builds is builtin code, so the kept-held
+/// road serves it; its feeder is an all-builtin build side too (extra `random()` calls are count-free). The fixture is
+/// captured from `debug_print_plan` with `information_schema.cardinal_number` (unknown to the crate's rig catalog)
+/// unwrapped to its int4 base so the lowering reaches the hash-probe shape.
+#[test]
+fn a_kept_build_whose_feeder_nests_a_volatile_result_serves() {
+    let p = common::milestone_dir(8)
+        .join("d1018")
+        .join("join-kept-probe.plan");
+    let text = std::fs::read_to_string(&p).unwrap_or_else(|e| panic!("{}: {e}", p.display()));
+    match common::lower_fixture(&text) {
+        Some(Ok(_)) => {}
+        Some(Err(e)) => panic!("join-kept-probe refused: {e}"),
+        None => panic!("join-kept-probe does not decompose"),
+    }
+}
