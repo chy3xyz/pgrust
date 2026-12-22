@@ -12,37 +12,28 @@ pub(crate) const SEEN: usize = 8;
 
 /// Records `i` and `j` of `t` hold the same bytes the probe reads: the image words, the payload NULL bits (the link word's
 /// high half) and the payload words (a by-reference payload's offset, so equal values in two images differ).
-///
-/// # Safety
-/// `t` is a build region with records `i` and `j` in, laid in the full record form.
-unsafe fn same(t: &Rt, i: usize, j: usize) -> bool {
-    let (a, b) = (t.rec(i), t.rec(j));
-    (0..t.words).all(|w| rd::<u64>(a, 8 * w) == rd::<u64>(b, 8 * w))
-        && *t.link(i) >> 32 == *t.link(j) >> 32
-        && tail_eq(
-            a.add(8 * (t.words + 1)),
-            b.add(8 * (t.words + 1)),
-            t.rec - 8 * (t.words + 1),
-        )
+fn same(t: &Rt, i: usize, j: usize) -> bool {
+    let (a, b) = (t.record(i), t.record(j));
+    let tail = 8 * (t.words + 1);
+    (0..t.words).all(|w| crate::bytes::u64_at(a, 8 * w) == crate::bytes::u64_at(b, 8 * w))
+        && t.link_word(i) >> 32 == t.link_word(j) >> 32
+        && tail_eq(&a[tail..], &b[tail..], t.rec - tail)
 }
 
-unsafe fn tail_eq(a: *const u8, b: *const u8, len: usize) -> bool {
-    core::slice::from_raw_parts(a, len) == core::slice::from_raw_parts(b, len)
+fn tail_eq(a: &[u8], b: &[u8], len: usize) -> bool {
+    a[..len] == b[..len]
 }
 
 /// Record `i` equals one of the first `SEEN` records of the chain from `head` (record index + 1, 0: none; the next in each
 /// record's link word's low half): it is a copy the lay-out leaves unchained.
-///
-/// # Safety
-/// `t` is a build region whose chains below `head` are laid; record `i` is in, not yet chained.
-pub(crate) unsafe fn seen(t: &Rt, head: u64, i: usize) -> bool {
+pub(crate) fn seen(t: &Rt, head: u64, i: usize) -> bool {
     let (mut j1, mut k) = (head, 0);
     while j1 != 0 && k < SEEN {
         let j = j1 as usize - 1;
         if same(t, i, j) {
             return true;
         }
-        j1 = *t.link(j) & LOW;
+        j1 = t.link_word(j) & LOW;
         k += 1;
     }
     false
@@ -50,16 +41,11 @@ pub(crate) unsafe fn seen(t: &Rt, head: u64, i: usize) -> bool {
 
 /// Record `i` equals the dense slot `s` (a copy of a record from its link word on, its link's low half cleared) past the
 /// key the slot stands for: the NULL bits and the payload words.
-///
-/// # Safety
-/// `s` is a DENSE slot of `t` holding a record of record `i`'s key.
-pub(crate) unsafe fn same_slot(t: &Rt, s: *const u8, i: usize) -> bool {
-    rd::<u64>(s, 0) >> 32 == *t.link(i) >> 32
-        && tail_eq(
-            s.add(8),
-            t.rec(i).add(8 * (t.words + 1)),
-            t.rec - 8 * (t.words + 1),
-        )
+pub(crate) fn same_slot(t: &Rt, s: &[u8], i: usize) -> bool {
+    let tail = 8 * (t.words + 1);
+    let len = t.rec - tail;
+    crate::bytes::u64_at(s, 0) >> 32 == t.link_word(i) >> 32
+        && tail_eq(&s[8..8 + len], &t.record(i)[tail..], len)
 }
 
 /// D4904: build `d` (`len` bytes, its `n` records in, `F_KEYS`: no payload) with each image held by one record, the first of

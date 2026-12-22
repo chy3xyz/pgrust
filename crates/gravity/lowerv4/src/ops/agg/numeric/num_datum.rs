@@ -75,9 +75,14 @@ impl FoldClass for DatumDs {
                 }
             )
         };
-        let tf = gravity_decompose::catalog::typefacts::row_of(1700)
-            .copied()
-            .expect("numeric's type facts");
+        let Some(tf) = gravity_decompose::catalog::typefacts::row_of(1700).copied() else {
+            crate::refuse!(
+                env.node,
+                Reason::Bug {
+                    payload: "numeric's type facts are missing"
+                }
+            )
+        };
         let mut cx = env.lx(b, env.node);
         let (ptr, null) = crate::rep::datum(&mut cx, *c, &tf);
         env.memo = cx.memo;
@@ -99,7 +104,7 @@ impl FoldClass for DatumDs {
         let (out, sc) = (b.stack_addr(out), b.iconst(Type::I64, a.scale as i64));
         let code = b
             .call_host(h, &[ptr, sc, out], Some(Type::I64))
-            .expect("returns the term's code");
+            .unwrap_or_else(crate::host_value_missing);
         let v: PgVec<'_, Value> = core::iter::once(code)
             .chain((0..3).map(|i| b.load(Type::I64, out, 8 * i)))
             .collect_in(env.mcx);

@@ -644,7 +644,7 @@ pub(crate) fn grow(
     let recc = b.iconst(Type::I64, rec as i64);
     let base = b
         .call_host(h, &[env.ctx, r, n, recc, top0, out], Some(Type::I64))
-        .expect("m7_spill_grow returns the base");
+        .unwrap_or_else(crate::host_value_missing);
     let failed = b.icmp(IntCond::Eq, base, env.zero);
     let (e, l_ok) = (
         b.iconst(Type::I64, raise::bit(raise::HOST) as i64),
@@ -677,7 +677,7 @@ pub(crate) fn route_row(
     );
     let kept = b
         .call_host(h, &[env.ctx, r, n, top0], Some(Type::I64))
-        .expect("m7_spill_route returns its verdict");
+        .unwrap_or_else(crate::host_value_missing);
     raise_neg(b, env, kept);
     b.br(l_join, &[kept]);
     b.switch_to(l_join);
@@ -701,7 +701,7 @@ pub(crate) fn flush(b: &mut FunctionBuilder<'_>, env: &Env, r: Value, stream: u6
     let s = b.iconst(Type::I64, stream as i64);
     let st = b
         .call_host(h, &[env.ctx, s, sp], Some(Type::I64))
-        .expect("m7_spill_flush returns its status");
+        .unwrap_or_else(crate::host_value_missing);
     raise_neg(b, env, st);
     b.br(l_go, &[]);
     b.switch_to(l_go);
@@ -778,8 +778,8 @@ mod tests {
     }
 
     /// Each record's key and text (read through its distance from `END`).
-    unsafe fn records(d: *mut u8) -> Vec<(i64, String)> {
-        let t = Rt::of(d, usize::MAX);
+    unsafe fn records(d: *mut u8, len: usize) -> Vec<(i64, String)> {
+        let t = Rt::of(d, len);
         (0..t.n)
             .map(|i| {
                 let (off, len) = image(&t, i, 0).expect("a text image");
@@ -804,7 +804,7 @@ mod tests {
         let d = r.as_mut_ptr() as *mut u8;
         // SAFETY: `d` is `region`'s region of `len` bytes; the second region below is laid the same way.
         unsafe {
-            let before = records(d);
+            let before = records(d, len);
             let mask = wider(0, BITS) & 0x5555_5555_5555_5554;
             let mut out: Vec<(u32, Vec<u8>)> = Vec::new();
             let a =
@@ -821,7 +821,7 @@ mod tests {
                     && (0..t.n).all(|i| mask >> routed(t.key(i)) & 1 == 0)
             );
             assert_eq!(kept + out.len(), keys.len());
-            let after = records(d);
+            let after = records(d, len);
             let expect: Vec<_> = before
                 .iter()
                 .filter(|(k, _)| mask >> routed(*k) & 1 == 0)
@@ -836,11 +836,11 @@ mod tests {
             let d2 = r2.as_mut_ptr() as *mut u8;
             for (_, b) in out.iter() {
                 assert_eq!(
-                    (put_record(d2, b), serialized_len(d2, b.as_ptr())),
+                    (put_record(d2, b, len), serialized_len(d2, b.as_ptr())),
                     (b.len(), b.len())
                 );
             }
-            let mut back = records(d2);
+            let mut back = records(d2, len);
             let mut gone: Vec<_> = before
                 .iter()
                 .filter(|(k, _)| mask >> routed(*k) & 1 == 1)
@@ -897,7 +897,7 @@ mod tests {
                 "every NULL-key record went with its partition, NULLKEY intact"
             );
             for b in &out {
-                put_record(d2, b);
+                put_record(d2, b, len);
             }
             let split = |d: *mut u8| {
                 crate::ops::hashjoin::rt::lay_out(d, len).unwrap();

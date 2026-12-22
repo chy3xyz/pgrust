@@ -288,7 +288,7 @@ pub(crate) fn object(b: &mut FunctionBuilder<'_>, env: &Env, p: &Parted) -> Valu
     );
     let h = b
         .call_host(f, &[env.ctx, tbl], Some(Type::I64))
-        .expect("m10_win_part returns the object");
+        .unwrap_or_else(crate::host_value_missing);
     crate::ops::window::lower::raise_below_zero(b, env, None, h);
     h
 }
@@ -316,5 +316,5 @@ pub(crate) fn put(b: &mut FunctionBuilder<'_>, env: &Env, p: &Parted, rec: Value
         )),
     );
     b.call_host(f, &[env.ctx, tbl, rec], Some(Type::I64))
-        .expect("m10_win_put_part returns its status")
+        .unwrap_or_else(crate::host_value_missing)
 }

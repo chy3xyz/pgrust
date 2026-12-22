@@ -429,14 +429,14 @@ impl<'g, 'p> GroupRec<'g, 'p> {
             .ext::<crate::ops::sort::topn::strategies::twopass::KeyedExt>(Face::Keyed)
             .and_then(|e| e.home(g))
             .unwrap_or(g.producer);
-        let handle = hosted.map(|_| {
-            (layout
-                .slot_kinds()
-                .iter()
-                .rposition(|&k| k == SlotKind::AggState)
-                .expect("a hosted slot")
-                + 1) as u8
-        });
+        let handle = hosted
+            .and_then(|_| {
+                layout
+                    .slot_kinds()
+                    .iter()
+                    .rposition(|&k| k == SlotKind::AggState)
+            })
+            .map(|slot| (slot + 1) as u8);
         let direct = crate::ops::group::stream::direct_exprs(px, g, node);
         let ahead = crate::effects::visible::group::folds_ahead(gx, g)
             .into_iter()

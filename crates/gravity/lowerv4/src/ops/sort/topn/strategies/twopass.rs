@@ -502,10 +502,15 @@ fn extreme_pass2<'g, 'p>(
     e1: Class,
     n: u32,
 ) -> Admit {
-    let (node, tp) = (
-        g.node_id,
-        g.two_pass.expect("an extreme pass 2 has a pass 1"),
-    );
+    let node = g.node_id;
+    let Some(tp) = g.two_pass else {
+        crate::refuse!(
+            node,
+            crate::admit::refusal::Reason::Bug {
+                payload: "an extreme pass 2 has no pass 1"
+            }
+        )
+    };
     // gtopn GT-1: the top's first word orders an aggregate whose bounds are pass 1's (`Class::two_pass_bounds`: its
     // witness extreme `e1`, its best when spread), in the hint's direction
     let desc = tp.floor_desc;

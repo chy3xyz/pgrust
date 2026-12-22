@@ -361,6 +361,21 @@ pub struct BatchRow {
 }
 
 impl<'e, 'p> Env<'e, 'p> {
+    /// The end's per-claim state slot, reported as a typed lowering bug if read before the open
+    /// laid it (instead of panicking at each end/step site).
+    #[inline]
+    pub(crate) fn state_word(&self) -> Value {
+        match self.state {
+            Some(state) => state,
+            None => crate::admit::refusal::raise(
+                self.node,
+                crate::admit::refusal::Reason::Bug {
+                    payload: "an end state slot was read before its open",
+                },
+            ),
+        }
+    }
+
     /// `f` emitting into a branch of the row: a datum read there does not dominate the join (nor a sibling branch), so
     /// the row's memo is set aside around it and restored after (fold/filter.rs `step_if`'s rule).
     pub(crate) fn aside<R>(&mut self, f: impl FnOnce(&mut Self) -> R) -> R {

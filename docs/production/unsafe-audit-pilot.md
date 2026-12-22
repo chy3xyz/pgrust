@@ -2292,3 +2292,113 @@ same typed-newtype/checked-slice boundary approach; for mcx, a follow-up would
 need to redesign the raw `Acct`/`PinnedContext` ownership surfaces with
 lifetime-carrying wrappers (and caller coordination for `Allocator` trait
 shapes), plus sanitizer/Miri coverage for the arena paths.
+
+## W130 gravity/lowerv4 safety and invariant burndown (2026-12-23)
+
+Focused audit on branch `swarm/w130-lowerv4-safety` inside
+`crates/gravity/lowerv4/**` only (docs and baseline scoped to this crate and
+totals). Before: `unsafe_count=309`, `unwrap_expect=224`, `panic=0`,
+`files=679`. After: `unsafe_count=286`, `unwrap_expect=16`, `panic=0`,
+`files=680` (`-23` unsafe, `-208` unwrap/expect, combined `-231`). Totals:
+`unsafe_count` 14210 -> 14187, `unwrap_expect` 14312 -> 14104, `panic`
+1130 -> 1130, `unimplemented_todo` 0 -> 0, `files` 4449 -> 4450.
+
+### Safe slice/byte views and audited region boundaries
+
+- Added `src/bytes.rs` with bounds-checked fixed-width native/little-endian
+  slice accessors (`u8/u16/u32/u64/i64`, setters, `le_u32_at`, `le_u64_at`,
+  `slice_at`), `varlena_len_bytes` and `cstr_len_nul`. The helpers contain no
+  `unsafe`; short/overlapping/endian edge cases are covered by three unit
+  tests in the module.
+- `step/raw/saop_bytes.rs`: `head_tail`/`full_tag` now read payload bytes
+  through the safe little-endian helpers; removed `word8` and its unsafe
+  read blocks (13 -> 8 unsafe tokens in the file).
+- `ops/hashjoin/raw.rs`: `Rt` now keeps its `d`/`len` fields private behind
+  the `Rt::of` unsafe boundary, with a checked length assertion and safe
+  `ptr`/`bytes`/`record`/`link_word`/`image_word`/`rec`/`key`/`hash`/`link`/
+  `room` accessors. `append` is a safe function over `&mut [u8]`/`&[u8]`
+  using `bytes::*` (no raw pointer writes), `pay_of_slice` is its safe
+  header reader, and `dir_need`/`rf_need` are safe functions over `Rt` reads.
+  `head`, `grow_to*`, `lay_out`, `settle`, `split`, `place_marks`, `forms`,
+  `head` and the ABI entries remain documented raw boundaries. Updated the
+  few `Rt::of(.., usize::MAX)` callers to supply the real region length
+  (computed from the header for the two `RegionFn` readers; `partial.len()`
+  and the region length for merge/put_record paths).
+- `ops/hashjoin/spill/raw.rs` and `spill/raw/region.rs`: `file_len`,
+  `serialize_over`, `serialize_each`, `part_of` and `image` are safe slice
+  functions (`image` uses `Rt::bytes`/`Rt::record` and safe varlena/C-string
+  length helpers); `put_record` now receives the region length explicitly.
+- `ops/hashjoin/strategies/dense/raw.rs`: `span_of` is a safe slice function;
+  `rowfilter/raw.rs`: `need` is a safe `Rt` read; `dedup/raw.rs`:
+  `same`/`tail_eq`/`seen`/`same_slot` are safe slice comparisons using
+  `Rt::record`/`link_word`.
+- Removed the 186 non-void `call_host(..).expect(..)` panic sites through
+  one cold `host_value_missing` helper that reports a builder invariant
+  violation as a typed `Reason::Bug` refusal (via the lowering's structured
+  refusal path) rather than a panic; this covers the host-call expects in
+  sort/window/agg/dict/face/table/rep lowering code. Added
+  `Env::state_word` for end state-slot reads (replacing five expects with a
+  typed refusal).
+- Converted real `Option`/shape expects to checked handling or typed
+  refusals: `dict/premise.rs` node-tag arms, `frame/twin.rs` address-op and
+  twin-pointer lookups, `frame/frame.rs` filtered-probe guard, `scan/pgrc/raw.rs`
+  array element iteration, numeric type-facts lookups (`class_num_wide.rs`,
+  `num_datum.rs`), hosted-slot lookup (`table/rec.rs`), `distinct_plain.rs`
+  gather state, `twopass.rs`/`twopass_bare.rs` pass records, `append/merge.rs`
+  arms, `walk_skip.rs` integer key image, and `memo_num.rs` column leaf word.
+
+### Remaining categories
+
+Remaining `unsafe_count=286` is dominated by ABI/raw-host boundaries that must
+stay `unsafe`: `host!` entries and `Host::run` impls in `ops/hashjoin/**`
+(raw/load/region/drain/strategy raw files), `ops/agg/numeric/raw.rs`,
+`ops/agg/raw.rs`, `ops/sort/**` raw entries, `rep/varlena/raw.rs`,
+`step/raw/saop_{host,set,extreme,bytes}.rs`, `table/raw.rs`,
+`ops/scan/pgrc/raw.rs`, `rerun/**/raw.rs`, plus the `Send`/`Sync`/lifetime
+boundaries in `hir/raw.rs`, `hir.rs` and `frame/raw.rs`. Remaining
+`unwrap_expect=16` is 6 in the test-only `ops/agg/raw/testkit.rs` module
+(counted by the lexical scanner) and 10 lowering-invariant guards
+(`codefront_light.rs` key-offset select, `num_share.rs` present-term word,
+`dense_range.rs` table-small mechanism, `class_word.rs` last word twice,
+`hosted.rs` state-index twice, `finals_cse.rs` member literal,
+`rep/varlena/datum.rs` checked `space`, `table/emit_group.rs` inner frame
+words). No new `panic!`/`unimplemented!`/`todo!` was introduced.
+
+### Tests and validation (offline, locked, crate-local)
+
+- Added `bytes::tests::{fixed_width_round_trips_and_preserves_bounds,
+  short_slice_reads_are_checked_not_unbounded}` and extended
+  `hashjoin::raw::pay_tests` with `pay_of_slice` round-trip checks and
+  `append_ignores_short_or_empty_sources`.
+- `cargo test --locked --offline -p gravity_lowerv4`: **639 passed, 2 failed**
+  (0 ignored). Both failures are pre-existing at HEAD and reproduced with the
+  branch changes stashed: `ops::hashjoin::drain::lower::tests::a2a_names_are_drain_spool_own`
+  (the test expects a one-line `pub(crate) const A2END` declaration while
+  `spool_admit.rs` has rustfmt's two-line form) and
+  `rep::varlena::key_canon::tests::key_canon_is_asked_before_the_other_text_key_images`
+  (the test scans `for form in [` lines while `varkey.rs` is rustfmt-split
+  across lines). Neither file was modified by W130.
+- `cargo check --locked --offline -p gravity_lowerv4 --all-targets`: passed.
+- `cargo clippy --locked --offline -p gravity_lowerv4 --lib --no-deps -- -D
+  warnings`: passed.
+- `cargo fmt -p gravity_lowerv4 -- --check`: passed.
+- `cargo metadata --locked --no-deps`, `git diff --check`: passed.
+- `python3 scripts/ci/security_ratchet.py --check` before, `--update`,
+  `--check` after, `--self-test`: passed (26 checks); baseline diff touches
+  only `crates/gravity/lowerv4` (`files` 679 -> 680, `unsafe_count` 309 ->
+  286, `unwrap_expect` 224 -> 16) and totals (`files` 4449 -> 4450,
+  `unsafe_count` 14210 -> 14187, `unwrap_expect` 14312 -> 14104).
+- `python3 scripts/ci/check_doc_paths.py --paths
+  docs/production/unsafe-audit-pilot.md docs/security/ratchet.md`: passed
+  after this section (2 files, 322 citations checked, 0 missing).
+
+### Next steps
+
+Continue with `lowerv4`'s remaining `unsafe` boundaries by moving more
+`host!`/`Host::run` bodies behind typed slice views where the ABI already
+guarantees lengths (notably `ops/hashjoin/spill/raw/load.rs`, `drain/raw.rs`,
+`ops/sort/topn/raw.rs` and `ops/agg/numeric/raw.rs`), and add a small
+region-view helper for atomic headers in the hashjoin strategies so
+`lay`/`put`/`expand` can stop taking raw `Rt` pointers. Fix the two
+pre-existing source-text tests (`spool_admit.rs`/`varkey.rs`) separately so
+the `gravity_lowerv4` package test lane is green.

@@ -372,7 +372,7 @@ pub(crate) fn view_cold(
     let (st, n) = sub.map_or((z, z), |(st, n)| (st, n.unwrap_or(z)));
     let r = b
         .call_host(h, &[env.ctx, pd, set, fw, st, n], Some(Type::I64))
-        .expect("returns");
+        .unwrap_or_else(crate::host_value_missing);
     // -1 (the error stashed) is the site's FAILED
     let bad = b.icmp(IntCond::Slt, r, z);
     let failed = b.iconst(Type::I64, crate::step::raw::saop_host::FAILED as i64);

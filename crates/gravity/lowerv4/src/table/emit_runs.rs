@@ -115,7 +115,7 @@ pub(crate) fn part(b: &mut FunctionBuilder<'_>, env: &Env, r: &SortedRuns<'_>) {
                 },
             );
             b.call_host(h, &[env.ctx, desc, table], Some(Type::I64))
-                .expect("agg_merge_runs_part returns its status")
+                .unwrap_or_else(crate::host_value_missing)
         }
         // D3336 (A1a): the parts cut on the window's K (face/partfill.rs)
         n => {
@@ -131,7 +131,7 @@ pub(crate) fn part(b: &mut FunctionBuilder<'_>, env: &Env, r: &SortedRuns<'_>) {
             );
             let nk = b.iconst(Type::I64, n as i64);
             b.call_host(h, &[env.ctx, desc, table, nk], Some(Type::I64))
-                .expect("agg_merge_runs_part_k returns its status")
+                .unwrap_or_else(crate::host_value_missing)
         }
     };
     let failed = b.icmp(IntCond::Slt, rc, env.zero);
@@ -194,7 +194,7 @@ pub(crate) fn merge(
         },
     );
     b.call_host(h, &[env.ctx, desc, table, n], Some(Type::I64))
-        .expect("agg_merge_runs returns its state")
+        .unwrap_or_else(crate::host_value_missing)
 }
 
 /// D3336 (A1a, face/partfill.rs): a K-cut drain's claim (`agg_runs_claim` over run table `r` and the window's object table,
@@ -226,7 +226,7 @@ pub(crate) fn claim(
     );
     let mode = b
         .call_host(h, &[env.ctx, table, wtbl, out], Some(Type::I64))
-        .expect("agg_runs_claim returns its answer");
+        .unwrap_or_else(crate::host_value_missing);
     let (lo, hi, o) = (
         b.load(Type::I64, out, 0),
         b.load(Type::I64, out, 8),

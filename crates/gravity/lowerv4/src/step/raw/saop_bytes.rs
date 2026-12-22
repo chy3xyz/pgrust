@@ -50,36 +50,32 @@ fn bc_true(b: &[u8], trim: bool) -> &[u8] {
     }
 }
 
-/// The 8 bytes at `p + i`.
-/// # Safety
-/// `p + i .. p + i + 8` is readable.
-unsafe fn word8(p: *const u8, i: usize) -> u64 {
-    u64::from_le(core::ptr::read_unaligned(p.add(i) as *const u64))
-}
-
 /// Payload `b`'s bytes as at most three words: its head 16 and tail 8 bytes past 16, all of them below (overlapping reads).
 fn head_tail(b: &[u8]) -> [u64; 3] {
-    let (n, p) = (b.len(), b.as_ptr());
-    // SAFETY: every read lies inside `b`.
-    unsafe {
-        match n {
-            16.. => [word8(p, 0), word8(p, 8), word8(p, n - 8)],
-            8.. => [word8(p, 0), word8(p, n - 8), 0],
-            4.. => [
-                u32::from_le(core::ptr::read_unaligned(p as *const u32)) as u64
-                    | (u32::from_le(core::ptr::read_unaligned(p.add(n - 4) as *const u32)) as u64)
-                        << 32,
-                0,
-                0,
-            ],
-            _ => [
-                b.iter()
-                    .enumerate()
-                    .fold(0u64, |x, (i, &c)| x | (c as u64) << (8 * i)),
-                0,
-                0,
-            ],
-        }
+    let n = b.len();
+    match n {
+        16.. => [
+            crate::bytes::le_u64_at(b, 0),
+            crate::bytes::le_u64_at(b, 8),
+            crate::bytes::le_u64_at(b, n - 8),
+        ],
+        8.. => [
+            crate::bytes::le_u64_at(b, 0),
+            crate::bytes::le_u64_at(b, n - 8),
+            0,
+        ],
+        4.. => [
+            crate::bytes::le_u32_at(b, 0) as u64 | (crate::bytes::le_u32_at(b, n - 4) as u64) << 32,
+            0,
+            0,
+        ],
+        _ => [
+            b.iter()
+                .enumerate()
+                .fold(0u64, |x, (i, &c)| x | (c as u64) << (8 * i)),
+            0,
+            0,
+        ],
     }
 }
 
@@ -99,32 +95,27 @@ fn bytes_tag(b: &[u8]) -> u64 {
 /// A `FULL` byte set's tag for payload `b`: its length and the key hash of every byte, 32 at a time (the running hash and
 /// four words through KeyHash), then the words left, the last one ending at the payload's end (overlapping).
 fn full_tag(b: &[u8]) -> u64 {
-    let (n, p) = (b.len(), b.as_ptr());
+    let n = b.len();
     if n < 16 {
         return bytes_tag(b);
     }
     let (mut h, mut i) = (n as u64, 0);
     while i + 32 <= n {
-        // SAFETY: `i + 32 <= n`: the four words lie inside `b`.
-        h = mix(unsafe {
-            &[
-                h,
-                word8(p, i),
-                word8(p, i + 8),
-                word8(p, i + 16),
-                word8(p, i + 24),
-            ]
-        }) as u64;
+        h = mix(&[
+            h,
+            crate::bytes::le_u64_at(b, i),
+            crate::bytes::le_u64_at(b, i + 8),
+            crate::bytes::le_u64_at(b, i + 16),
+            crate::bytes::le_u64_at(b, i + 24),
+        ]) as u64;
         i += 32;
     }
     let (mut w, mut k) = ([h, 0, 0, 0, 0], 1);
     while i + 8 <= n {
-        // SAFETY: `i + 8 <= n`.
-        w[k] = unsafe { word8(p, i) };
+        w[k] = crate::bytes::le_u64_at(b, i);
         (k, i) = (k + 1, i + 8);
     }
-    // SAFETY: n >= 16, so `n - 8` lies inside `b`.
-    w[k] = unsafe { word8(p, n - 8) };
+    w[k] = crate::bytes::le_u64_at(b, n - 8);
     tag_of(n, mix(&w[..k + 1]))
 }
 

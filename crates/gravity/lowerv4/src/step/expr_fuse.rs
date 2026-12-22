@@ -433,7 +433,7 @@ fn extract_word(b: &mut FunctionBuilder<'_>, [v, ok, err]: [Value; 3]) -> [Value
     );
     let st = b
         .call_host(h, &[p, out], Some(Type::I64))
-        .expect("m6_extract_word returns its status");
+        .unwrap_or_else(crate::host_value_missing);
     let w = b.load(Type::I64, out, 0);
     let bad = b.icmp(IntCond::Ne, st, zero);
     let host_bit = b.iconst(

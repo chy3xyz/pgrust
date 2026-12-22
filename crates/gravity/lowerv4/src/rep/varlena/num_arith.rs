@@ -419,7 +419,7 @@ fn arith(
     let r = {
         let (sl, op) = (b.conv(ConvOp::PtrToInt, Type::I64, slot), c(b, s.op as i64));
         b.call_host(h, &[sl, pa, pb, op], Some(Type::I64))
-            .expect("returns")
+            .unwrap_or_else(crate::host_value_missing)
     };
     let (bad, raise) = (
         b.icmp(IntCond::Eq, r, env.zero),
@@ -671,7 +671,7 @@ mod tests {
                 bl.iconst(Type::I64, outp),
             );
             bl.call_host(h, &[v, sl, o], Some(Type::I64))
-                .expect("returns")
+                .unwrap_or_else(crate::host_value_missing)
         });
         (out, at)
     }

@@ -135,7 +135,7 @@ fn datum(cx: &mut Lx<'_, '_, '_>, c: CellRef<'_>, _tf: &TypeFacts) -> (Value, Va
     );
     let p =
         cx.b.call_host(f.hosts.render, &[f.ctx, kv, lv, w], Some(Type::Ptr))
-            .expect("render returns a pointer");
+            .unwrap_or_else(crate::host_value_missing);
     let pi = cx.b.conv(ConvOp::PtrToInt, Type::I64, p);
     raise_failed(cx, pi, zero);
     cx.b.br(l_out, &[pi]);

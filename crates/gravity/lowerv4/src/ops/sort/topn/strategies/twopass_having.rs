@@ -276,7 +276,7 @@ fn numeric_bound(b: &mut FunctionBuilder<'_>, env: &Env, f: &Floor) -> Value {
         flags,
     );
     b.call_host(h, &[p, gt], Some(Type::I64))
-        .expect("returns the floor")
+        .unwrap_or_else(crate::host_value_missing)
 }
 
 /// Whether the final `n` passes the bound: over / at least K, or under / at most K `below`, this execution (`params` its

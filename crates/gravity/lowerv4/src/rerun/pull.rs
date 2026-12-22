@@ -24,5 +24,5 @@ pub(crate) fn pull(b: &mut FunctionBuilder<'_>, env: &Env, h: u16, want: Value) 
     );
     let hv = b.load(Type::I64, env.params, h as i32 * 8);
     b.call_host(f, &[env.ctx, hv, want], Some(Type::I64))
-        .expect("m8_cte_pull returns its status")
+        .unwrap_or_else(crate::host_value_missing)
 }

@@ -375,7 +375,7 @@ impl<'g> Rec<'g> {
                 let len = b.iconst(Type::I64, tf.typlen as i64);
                 let at = b
                     .call_host(f, &[env.ctx, hv, word, len], Some(Type::I64))
-                    .expect("spool_keep returns the copy");
+                    .unwrap_or_else(crate::host_value_missing);
                 raise_below_zero(b, env, at);
                 b.br(l_join, &[at]);
                 b.switch_to(l_join);
@@ -405,7 +405,7 @@ impl<'g> Rec<'g> {
         );
         let r = b
             .call_host(f, &[env.ctx, hv], Some(Type::I64))
-            .expect("m8_spool_grow returns the capacity");
+            .unwrap_or_else(crate::host_value_missing);
         raise_below_zero(b, env, r);
         b.br(l_store, &[]);
         b.switch_to(l_store);

@@ -144,7 +144,7 @@ impl Front {
         );
         let p = b
             .call_host(f, &[env.ctx, bytes], Some(Type::I64))
-            .expect("agg_front_open returns an address or 0");
+            .unwrap_or_else(crate::host_value_missing);
         let refused = b.icmp(IntCond::Eq, p, env.zero);
         let full = b.iconst(Type::I64, n as i64);
         let capv = b.select(refused, env.zero, full);
@@ -195,7 +195,7 @@ impl Front {
         );
         let r = b
             .call_host(f, &[env.ctx, st, base, list, n], Some(Type::I64))
-            .expect("agg_front_flush returns a status");
+            .unwrap_or_else(crate::host_value_missing);
         fail_on(b, env, x, r);
         b.store(st, fr + FR_N, env.zero);
         b.br(l_done, &[]);

@@ -440,7 +440,7 @@ impl<'g> EndMech for Spool<'g> {
                 );
                 let nb = b
                     .call_host(h, &[env.ctx, run, tbl], Some(Type::I64))
-                    .expect("m11_run_grow returns the base");
+                    .unwrap_or_else(crate::host_value_missing);
                 let (l_ok, l_bad, l_oom) = (
                     b.create_block(&[]),
                     b.create_block(&[]),
@@ -578,7 +578,7 @@ impl SlotRun for Reader {
         );
         let run = b
             .call_host(h, &[env.ctx, i, tbl, slot], Some(Type::Ptr))
-            .expect("m11_run_view returns the run");
+            .unwrap_or_else(crate::host_value_missing);
         let ri = b.conv(ConvOp::PtrToInt, Type::I64, run);
         let (bad, l_ok) = (b.icmp(IntCond::Slt, ri, env.zero), b.create_block(&[]));
         b.cond_br(bad, (x.l_exit, &[ri]), (l_ok, &[]));
@@ -688,7 +688,7 @@ impl SlotRun for Pulled {
         let i = b.iconst(Type::I64, self.i as i64);
         let run = b
             .call_host(h, &[env.ctx, i, tbl], Some(Type::Ptr))
-            .expect("spool_live returns the run");
+            .unwrap_or_else(crate::host_value_missing);
         let ri = b.conv(ConvOp::PtrToInt, Type::I64, run);
         let (bad, l_ok) = (b.icmp(IntCond::Slt, ri, env.zero), b.create_block(&[]));
         b.cond_br(bad, (x.l_exit, &[ri]), (l_ok, &[]));

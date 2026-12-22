@@ -437,7 +437,7 @@ impl SourceMech for Emit<'_> {
         };
         let c = b
             .call_host(h, &[env.ctx, k, mark, memo, dir], Some(Type::I64))
-            .expect("heads_count returns the rows");
+            .unwrap_or_else(crate::host_value_missing);
         let bad = b.icmp(IntCond::Slt, c, env.zero);
         b.cond_br(bad, (l_eof, &[c]), (l_set, &[c]));
         b.switch_to(l_set);

@@ -6357,11 +6357,11 @@
       "unwrap_expect": 46
     },
     "crates/gravity/lowerv4": {
-      "files": 679,
+      "files": 680,
       "panic": 0,
       "unimplemented_todo": 0,
-      "unsafe_count": 309,
-      "unwrap_expect": 224
+      "unsafe_count": 286,
+      "unwrap_expect": 16
     },
     "crates/gravity/lowerv4_kinds": {
       "files": 1,
@@ -6628,10 +6628,10 @@
   "schema": 1,
   "totals": {
     "crates": 945,
-    "files": 4449,
+    "files": 4450,
     "panic": 1130,
     "unimplemented_todo": 0,
-    "unsafe_count": 14210,
-    "unwrap_expect": 14312
+    "unsafe_count": 14187,
+    "unwrap_expect": 14104
   }
 }

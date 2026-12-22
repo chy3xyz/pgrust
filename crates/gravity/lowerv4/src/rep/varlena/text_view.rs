@@ -181,7 +181,7 @@ pub(super) fn compare(
         let r = {
             let a = c(b, align as i64);
             b.call_host(h, &[env.ctx, data, len, k, a], Some(Type::I64))
-                .expect("returns")
+                .unwrap_or_else(crate::host_value_missing)
         };
         let out = decode(b, env, s, r);
         b.br(l_out, &out);
@@ -239,7 +239,7 @@ pub(super) fn compare(
     let pd = b.select(null, z, p);
     let r = b
         .call_host(h, &[env.ctx, pd, k, form, st, n], Some(Type::I64))
-        .expect("returns");
+        .unwrap_or_else(crate::host_value_missing);
     let out = decode(b, env, s, r);
     b.br(l_out, &out);
     b.switch_to(l_out);

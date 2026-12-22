@@ -91,7 +91,10 @@ impl<'p> CodeWalk<'_, 'p> {
                 .for_each(|x| self.walk(x, cond)),
             NodeTag::T_SortGroupClause => {}
             NodeTag::T_CaseExpr => {
-                let c = n.as_case_expr().expect("a CaseExpr");
+                let Some(c) = n.as_case_expr() else {
+                    self.ok = false;
+                    return;
+                };
                 if let Some(a) = c.arg {
                     self.walk(a, true);
                 }
@@ -101,7 +104,10 @@ impl<'p> CodeWalk<'_, 'p> {
                 }
             }
             NodeTag::T_CaseWhen => {
-                let w = n.as_case_when().expect("a CaseWhen");
+                let Some(w) = n.as_case_when() else {
+                    self.ok = false;
+                    return;
+                };
                 if let Some(t) = w.expr {
                     self.walk(t, true);
                 }
@@ -110,7 +116,10 @@ impl<'p> CodeWalk<'_, 'p> {
                 }
             }
             NodeTag::T_Var => {
-                let v = n.as_var().expect("a Var");
+                let Some(v) = n.as_var() else {
+                    self.ok = false;
+                    return;
+                };
                 if v.varno == OUTER_VAR && v.varlevelsup == 0 && self.level > 0 {
                     match entry(self.projs[self.level - 1], v.varattno) {
                         Some(x) => {

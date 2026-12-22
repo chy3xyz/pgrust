@@ -278,7 +278,7 @@ unsafe fn fill_part(orig: *const u8, raw: &[u8], n: usize, d: *mut u8, len: usiz
     );
     let mut o = 0;
     for k in 0..n {
-        o += put_record(d, &raw[o..]);
+        o += put_record(d, &raw[o..], len);
         // the build's range leaves a NULL-key record out (build.rs: a NULL row keeps lo / hi), and so does the partition's
         if range
             && rd::<u64>(d, base + k * rec + 8 * rd::<u8>(orig, WORDS) as usize) & LOW != NULLKEY

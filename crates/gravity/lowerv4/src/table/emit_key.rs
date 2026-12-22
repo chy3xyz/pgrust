@@ -623,7 +623,7 @@ pub(crate) fn keep_datums_in<'e>(
             b.switch_to(l_call);
             let w = b
                 .call_host(h, &[env.ctx, images, p], Some(Type::I64))
-                .expect("returns the copy");
+                .unwrap_or_else(crate::host_value_missing);
             let failed = b.icmp(IntCond::Slt, w, env.zero);
             let e = b.iconst(
                 Type::I64,
@@ -655,7 +655,7 @@ pub(crate) fn keep_datums_in<'e>(
             }
             None => b.call_host(h, &[env.ctx, images, p], Some(Type::I64)),
         }
-        .expect("returns the copy");
+        .unwrap_or_else(crate::host_value_missing);
         let (failed, l_ok) = (b.icmp(IntCond::Slt, w, env.zero), b.create_block(&[]));
         let e = b.iconst(
             Type::I64,

@@ -903,7 +903,7 @@ pub(crate) fn eq_call(
     b.switch_to(l_call);
     let r = b
         .call_host(h, args, Some(Type::I64))
-        .expect("returns the equality");
+        .unwrap_or_else(crate::host_value_missing);
     let two = b.iconst(Type::I64, 2);
     let (raised, l_ok) = (b.icmp(IntCond::Eq, r, two), b.create_block(&[]));
     let e = b.iconst(

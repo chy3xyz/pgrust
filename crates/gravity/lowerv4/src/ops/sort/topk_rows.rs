@@ -818,7 +818,7 @@ impl<'g> TopEnd<'g> {
         let tbl = self.run.shape.table(b);
         let r = b
             .call_host(h, &[env.ctx, run, tbl, n], Some(Type::I64))
-            .expect("the heap step returns a status");
+            .unwrap_or_else(crate::host_value_missing);
         let (bad, l_ok) = (b.icmp(IntCond::Slt, r, env.zero), b.create_block(&[]));
         b.cond_br(bad, (env.x.l_exit, &[r]), (l_ok, &[]));
         b.switch_to(l_ok);
@@ -877,7 +877,7 @@ impl<'g> TopEnd<'g> {
                 Some(Type::I64),
             )
         }
-        .expect("the cut returns the rows kept");
+        .unwrap_or_else(crate::host_value_missing);
         let (bad, l_ok) = (b.icmp(IntCond::Slt, r, env.zero), b.create_block(&[]));
         b.cond_br(bad, (env.x.l_exit, &[r]), (l_ok, &[]));
         b.switch_to(l_ok);

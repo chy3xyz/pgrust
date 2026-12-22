@@ -211,7 +211,7 @@ unsafe fn raw_hash(orig: *const u8, one: *const u8) -> u64 {
 // ---- the spill rows' byte layout (the hosts' unsafe halves: spill/build.rs `spill_route`, load.rs `kept_put`) ----
 
 /// The bytes record `i` takes in a file (`serialize_over`).
-pub(crate) unsafe fn file_len(t: &Rt, i: usize) -> usize {
+pub(crate) fn file_len(t: &Rt, i: usize) -> usize {
     t.rec
         + (0..t.pay)
             .filter_map(|c| image(t, i, c))
@@ -220,15 +220,16 @@ pub(crate) unsafe fn file_len(t: &Rt, i: usize) -> usize {
 }
 
 /// Record `i` as a file holds it (spill/build.rs's module doc), written over `out` (`file_len` bytes).
-pub(crate) unsafe fn serialize_over(t: &Rt, i: usize, out: &mut [u8]) {
-    out[..t.rec].copy_from_slice(core::slice::from_raw_parts(t.rec(i), t.rec));
+pub(crate) fn serialize_over(t: &Rt, i: usize, out: &mut [u8]) {
+    out[..t.rec].copy_from_slice(t.record(i));
+    let region = t.bytes();
     let mut at = t.rec;
     for c in 0..t.pay {
         let Some((off, len)) = image(t, i, c) else {
             continue;
         };
-        wr::<u64>(out.as_mut_ptr(), 8 * (t.words + 1 + c), len as u64);
-        out[at..at + len].copy_from_slice(core::slice::from_raw_parts(t.d.add(off), len));
+        crate::bytes::set_u64(out, 8 * (t.words + 1 + c), len as u64);
+        out[at..at + len].copy_from_slice(&region[off..off + len]);
         let end = (at + len).next_multiple_of(8);
         out[at + len..end].fill(0);
         at = end;
@@ -237,12 +238,13 @@ pub(crate) unsafe fn serialize_over(t: &Rt, i: usize, out: &mut [u8]) {
 
 /// Record `i` as a file holds it (`serialize_over`'s bytes), handed to `emit` in pieces read in place: the record's words
 /// up to each image word, that image's length, the words after the last; then each image and its pad. No buffer.
-pub(crate) unsafe fn serialize_each<E>(
+pub(crate) fn serialize_each<E>(
     t: &Rt,
     i: usize,
     emit: &mut dyn FnMut(&[u8]) -> Result<(), E>,
 ) -> Result<(), E> {
-    let rec = core::slice::from_raw_parts(t.rec(i), t.rec);
+    let rec = t.record(i);
+    let region = t.bytes();
     let mut at = 0;
     for c in 0..t.pay {
         let Some((_, len)) = image(t, i, c) else {
@@ -259,7 +261,7 @@ pub(crate) unsafe fn serialize_each<E>(
         let Some((off, len)) = image(t, i, c) else {
             continue;
         };
-        emit(core::slice::from_raw_parts(t.d.add(off), len))?;
+        emit(&region[off..off + len])?;
         let end = (at + len).next_multiple_of(8);
         emit(&[0u8; 8][..end - at - len])?;
         at = end;

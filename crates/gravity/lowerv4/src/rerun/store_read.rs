@@ -469,7 +469,7 @@ impl<'g> StoreRead<'g> {
             let idv = b.iconst(Type::I64, id as i64);
             let r = b
                 .call_host(f, &[env.ctx, h, idv, v, flags, changed], Some(Type::I64))
-                .expect("store_param returns its status");
+                .unwrap_or_else(crate::host_value_missing);
             let failed = b.icmp(IntCond::Ne, r, env.zero);
             self.raise_if(b, env, failed);
         }
@@ -525,7 +525,7 @@ impl<'g> StoreRead<'g> {
             let flags = b.select(null, set_null, set);
             let r = b
                 .call_host(f, &[env.ctx, h, id, v, flags, env.one], Some(Type::I64))
-                .expect("store_param returns its status");
+                .unwrap_or_else(crate::host_value_missing);
             let failed = b.icmp(IntCond::Ne, r, env.zero);
             self.raise_if(b, env, failed);
         }
@@ -599,7 +599,7 @@ impl StoreSource for StoreRead<'_> {
             [self.max as i64, self.natts as i64, self.need as i64].map(|v| b.iconst(Type::I64, v));
         let w = b
             .call_host(f, &[env.ctx, h, ptr, max, natts, need], Some(Type::I64))
-            .expect("store_batch returns the window");
+            .unwrap_or_else(crate::host_value_missing);
         let [end, failed] = [host::STORE_END, host::STORE_FAILED].map(|c| {
             let c = b.iconst(Type::I64, c as i64);
             b.icmp(IntCond::Eq, w, c)
@@ -711,7 +711,7 @@ impl StoreSource for StoreRead<'_> {
         let (h, ptr) = (env.load_word(b, self.w[H]), env.load_word(b, self.w[PTR]));
         let r = b
             .call_host(f, &[env.ctx, h, ptr], Some(Type::I64))
-            .expect("store_rewind returns its status");
+            .unwrap_or_else(crate::host_value_missing);
         let failed = b.icmp(IntCond::Ne, r, env.zero);
         self.raise_if(b, env, failed);
         self.clear(b, env);

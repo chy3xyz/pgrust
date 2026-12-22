@@ -1589,7 +1589,7 @@ impl<'g> SourceMech for CteRows<'g> {
         let hv = word(b, env, self.h);
         let r = b
             .call_host(f, &[env.ctx, hv, budget], Some(Type::I64))
-            .expect("m8_cte_pull returns its status");
+            .unwrap_or_else(crate::host_value_missing);
         set_word(b, env, self.x + W_BUDGET, env.zero); // the statement-end drain of a data-modifying CTE runs unbudgeted
                                                        // below zero: the pull's error (the host stashed it), raised where PG raises it, inside the reader's read
         let (bad, l_bad, l_ok) = (
@@ -1624,7 +1624,7 @@ impl<'g> SourceMech for CteRows<'g> {
         b.switch_to(l_again);
         let r2 = b
             .call_host(f, &[env.ctx, hv, budget], Some(Type::I64))
-            .expect("m8_cte_pull returns its status");
+            .unwrap_or_else(crate::host_value_missing);
         let bad2 = b.icmp(IntCond::Slt, r2, env.zero);
         b.cond_br(bad2, (l_bad, &[]), (l_eof, &[env.zero]));
         self.window(b, l_win, cur)

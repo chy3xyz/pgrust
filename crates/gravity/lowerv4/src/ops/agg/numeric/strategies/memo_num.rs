@@ -162,7 +162,14 @@ pub(crate) fn code(b: &mut FunctionBuilder<'_>, env: &Env, t: &Tree, v: &Val) ->
     let (_, _, _, kids) = v.parts();
     let (x, y, sub) = match t {
         Tree::Col { .. } => {
-            let (m, on) = v.raw.expect("a column leaf carries its word");
+            let Some((m, on)) = v.raw else {
+                crate::refuse!(
+                    env.node,
+                    crate::admit::refusal::Reason::Bug {
+                        payload: "a column leaf carries no word"
+                    }
+                )
+            };
             return crate::ops::agg::numeric::num_word::specials(b, env, m, on).1;
         }
         Tree::Const { .. } | Tree::Int { .. } | Tree::PastWord { .. } => return env.zero,

@@ -485,7 +485,7 @@ impl<'g> Values<'g> {
             let oid = b.iconst(Type::I64, i64::from(f));
             let ok = b
                 .call_host(h, &[oid], Some(Type::I64))
-                .expect("returns its status");
+                .unwrap_or_else(crate::host_value_missing);
             let denied = b.icmp(IntCond::Eq, ok, env.zero);
             let l_ok = b.create_block(&[]);
             let e = b.iconst(

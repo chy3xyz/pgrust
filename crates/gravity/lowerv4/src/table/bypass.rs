@@ -71,9 +71,7 @@ pub(crate) fn host(
 
 /// The table's words: `AggState`, the append count, the bypass word.
 pub(crate) fn state(b: &mut FunctionBuilder<'_>, env: &Env, t: &TableDecl) -> Value {
-    let st = env
-        .state
-        .expect("the end's state slot is laid before its open");
+    let st = env.state_word();
     b.ptr_add(st, env.zero, 1, t.state_off as i32)
 }
 
@@ -142,7 +140,7 @@ impl Hashed {
         );
         let r = b
             .call_host(locate, &[ctx, st, kp], Some(Type::I64))
-            .expect("agg_locate returns a record or a status");
+            .unwrap_or_else(crate::host_value_missing);
         fail_on(b, env, &x, r);
         // the observation may have switched T1 to the bypass inside `locate`: the row loop follows it from the next row
         sync_bypass(b, st);
@@ -280,7 +278,7 @@ impl TableMech for Hashed {
         );
         let r = b
             .call_host(fin, &[env.ctx, st], Some(Type::I64))
-            .expect("agg_finish returns a status");
+            .unwrap_or_else(crate::host_value_missing);
         fail_on(b, env, x, r);
     }
 }

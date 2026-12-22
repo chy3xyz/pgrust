@@ -40,7 +40,7 @@ pub fn check(b: &mut FunctionBuilder<'_>, ctx: Value, l_cancel: Block) {
     );
     let stop = b
         .call_host(poll, &[ctx], Some(Type::I64))
-        .expect("poll returns a word");
+        .unwrap_or_else(crate::host_value_missing);
     let zero = b.iconst(Type::I64, 0);
     let go = b.icmp(IntCond::Eq, stop, zero);
     b.cond_br(go, (l_on, &[]), (l_cancel, &[]));

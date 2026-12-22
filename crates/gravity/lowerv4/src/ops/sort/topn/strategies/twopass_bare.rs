@@ -116,8 +116,23 @@ fn floor_desc(px: &Px<'_, '_>, k: usize) -> bool {
 /// Pass 1's end in the bare form (`bare_n`'s `n`).
 pub(crate) fn make<'g, 'p>(px: &mut Px<'g, 'p>, k: usize, n: u32) -> PgBox<'g, dyn EndMech + 'g> {
     fires::fire("twopass.bare"); // shapecheck fire signal (REGISTRY NEW-kernels-exec-114)
-    let g = px.gx.group_at(k).expect("bare_n found the group");
-    let rec = GroupRec::counts(px, g).expect("bare_n built the record");
+    let node = px.gx.pipelines()[k].node_id;
+    let Some(g) = px.gx.group_at(k) else {
+        crate::refuse!(
+            node,
+            crate::admit::refusal::Reason::Bug {
+                payload: "bare_n found no group"
+            }
+        )
+    };
+    let Some(rec) = GroupRec::counts(px, g) else {
+        crate::refuse!(
+            node,
+            crate::admit::refusal::Reason::Bug {
+                payload: "bare_n built no record"
+            }
+        )
+    };
     let rows = px.gx.pipelines()[k].desc.predicted_rows;
     let null_at = rec.flags_word();
     // KEY-PREDICTED-ROWS road (b): the partition bits decided on pass 1's estimate are a guard of the program
@@ -199,8 +214,7 @@ fn fail_on(b: &mut FunctionBuilder<'_>, env: &Env, l_exit: gravity_ir::Block, r:
 
 impl BareEnd<'_, '_> {
     fn st(&self, env: &Env) -> Value {
-        env.state
-            .expect("the end's state slot is laid before its open")
+        env.state_word()
     }
 
     /// Key word `k` appended at partition `part`'s head (a full or absent block through `agg_block`, the appends so far
@@ -232,7 +246,7 @@ impl BareEnd<'_, '_> {
         );
         let r = b
             .call_host(block, &[env.ctx, st, part, app], Some(Type::I64))
-            .expect("agg_block returns a head or a status");
+            .unwrap_or_else(crate::host_value_missing);
         b.store(st, PASS1_APP, env.zero);
         let bad = b.icmp(IntCond::Sle, r, env.zero);
         b.cond_br(bad, (env.x.l_exit, &[r]), (l_st, &[r]));
@@ -319,7 +333,7 @@ impl<'p> EndMech for BareEnd<'_, 'p> {
                 &[env.ctx, st, bits, n, order, shared],
                 Some(Type::I64),
             )
-            .expect("pass1_open returns a status");
+            .unwrap_or_else(crate::host_value_missing);
         fail_on(b, env, env.x.l_exit, r);
     }
 
@@ -431,7 +445,7 @@ impl<'p> EndMech for BareEnd<'_, 'p> {
         );
         let r = b
             .call_host(close, &[env.ctx, st], Some(Type::I64))
-            .expect("pass1_close returns a status");
+            .unwrap_or_else(crate::host_value_missing);
         fail_on(b, env, x.l_exit, r);
     }
 

@@ -499,9 +499,7 @@ impl<'g> Partial<'g> {
     }
 
     fn front(&self, b: &mut FunctionBuilder<'_>, env: &Env) -> Value {
-        let st = env
-            .state
-            .expect("the end's state slot is laid before its open");
+        let st = env.state_word();
         b.ptr_add(st, env.zero, 1, self.off as i32)
     }
 

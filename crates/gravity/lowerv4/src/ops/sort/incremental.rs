@@ -382,7 +382,7 @@ impl IncEnd {
                 &[env.ctx, run, from, to, nkey, spec, tbl],
                 Some(Type::I64),
             )
-            .expect("incsort_span returns its status");
+            .unwrap_or_else(crate::host_value_missing);
         let bad = b.icmp(IntCond::Slt, r, env.zero);
         let got = [r];
         b.cond_br(
@@ -460,7 +460,7 @@ impl IncEnd {
         let [w, tbl] = self.top_args(b, t, start, k);
         let r = b
             .call_host(h, &[env.ctx, run, w, tbl], Some(Type::I64))
-            .expect("sort_cut_span returns its rows");
+            .unwrap_or_else(crate::host_value_missing);
         let (bad, l_ok) = (b.icmp(IntCond::Slt, r, env.zero), b.create_block(&[]));
         b.cond_br(bad, (env.x.l_exit, &[r]), (l_ok, &[]));
         b.switch_to(l_ok);
@@ -499,7 +499,7 @@ impl IncEnd {
         let [hw, tbl] = self.top_args(b, t, start, w);
         let r = b
             .call_host(h, &[env.ctx, run, hw, tbl], Some(Type::I64))
-            .expect("sort_span_seen returns its status");
+            .unwrap_or_else(crate::host_value_missing);
         let (bad, l_ok) = (b.icmp(IntCond::Slt, r, env.zero), b.create_block(&[]));
         b.cond_br(bad, (env.x.l_exit, &[r]), (l_ok, &[]));
         b.switch_to(l_ok);
@@ -557,7 +557,7 @@ impl IncEnd {
             let [_, nkey, spec] = s.args(b);
             b.call_host(h, &[env.ctx, run, nkey, spec], Some(Type::I64))
         }
-        .expect("a sort put returns its status");
+        .unwrap_or_else(crate::host_value_missing);
         let (bad, l_ok) = (b.icmp(IntCond::Slt, r, env.zero), b.create_block(&[]));
         b.cond_br(bad, (env.x.l_exit, &[r]), (l_ok, &[]));
         b.switch_to(l_ok);

@@ -81,7 +81,9 @@ gravity_abi::host! {
         }
         let mut st = 1;
         for i in 0..n as usize {
-            let e = w.next().expect("n elements");
+            let Some(e) = w.next() else {
+                return;
+            };
             let (p, l) = match e.isnull {
                 true => (0, -1),
                 false => match varlena_inline(e.value.as_usize() as *const u8) {

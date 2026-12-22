@@ -386,7 +386,7 @@ impl SourceMech for CountsEmit<'_, '_> {
             );
             let st = b
                 .call_host(f, &[env.ctx, desc, at, scratch], Some(Type::Ptr))
-                .expect("the gather returns its state");
+                .unwrap_or_else(crate::host_value_missing);
             return self.filed(b, env, st);
         }
         let gather = b.declare_host_once(
@@ -400,7 +400,7 @@ impl SourceMech for CountsEmit<'_, '_> {
         b.store(env.ctx, hdr::RESUME as i32, none);
         let st = b
             .call_host(gather, &[env.ctx, desc], Some(Type::Ptr))
-            .expect("the gather returns its state");
+            .unwrap_or_else(crate::host_value_missing);
         let open = b.iconst(Type::I64, RESUME_OPEN);
         b.store(env.ctx, hdr::RESUME as i32, open);
         self.filed(b, env, st)

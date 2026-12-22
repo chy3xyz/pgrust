@@ -174,7 +174,7 @@ pub(crate) fn fold_image(
     let mv = b.iconst(Type::I64, i64::from(min));
     let r = b
         .call_host(h, &[env.ctx, w[0], w[1], w[2], p, mv], Some(Type::I64))
-        .expect("returns an address");
+        .unwrap_or_else(crate::host_value_missing);
     let failed = b.icmp(IntCond::Eq, r, env.zero);
     let e = b.iconst(
         Type::I64,
@@ -233,7 +233,7 @@ fn call(
         .chain([mv])
         .collect_in(env.mcx);
     b.call_host(h, &args[..], Some(Type::I64))
-        .expect("returns its status")
+        .unwrap_or_else(crate::host_value_missing)
 }
 
 /// After a fold host's status `r`: 0 raises the stashed error, 1 marks the slot valid (it holds an image), 2 (nothing

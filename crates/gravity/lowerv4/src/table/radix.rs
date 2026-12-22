@@ -180,7 +180,7 @@ impl Hashed {
         );
         let r = b
             .call_host(block, &[ctx, st, part, app], Some(Type::I64))
-            .expect("agg_block returns a head or a status");
+            .unwrap_or_else(crate::host_value_missing);
         b.store(st, ST_APP, zero);
         let bad = b.icmp(IntCond::Sle, r, zero);
         b.cond_br(bad, (x.l_exit, &[r]), (l_st, &[r]));

@@ -13,6 +13,7 @@ use gravity_abi::status::UNSUPPORTED_SHAPE;
 use gravity_driver::{Error, Partial, PartitionPlan, Region, State};
 use gravity_kernels::table::image::AlignedImage;
 
+use crate::bytes;
 use crate::ops::hashjoin::build::{
     ALLOW, A_DENSE, A_KEEP, A_MARKS, BITS, DENSE, DIR, D_CSTR, D_VARLENA, EMPTY, END, FAILED,
     FLAGS, FORM, F_COMPACT, F_DUP, F_FP128, F_RANGE, F_RANGE0, F_SPLIT, GUARD, GUARD_BUCKETS, HASH,
@@ -24,9 +25,13 @@ use crate::ops::hashjoin::strategies::dense_bits as bits;
 use crate::ops::hashjoin::strategies::rowfilter;
 
 /// The runtime view of a region (records laid by the build end).
+///
+/// `d` and `len` are private so the view's invariant (a live region of `len` bytes) cannot be
+/// changed by safe code after the unsafe `Rt::of` boundary; reads go through the checked slice
+/// methods below.
 pub(crate) struct Rt {
-    pub d: *mut u8,
-    pub len: usize,
+    d: *mut u8,
+    len: usize,
     pub n: usize,
     pub rec: usize,
     pub words: usize,
@@ -49,7 +54,13 @@ pub(crate) unsafe fn wr<T>(d: *mut u8, off: usize, v: T) {
 }
 
 impl Rt {
+    /// # Safety
+    /// `d` is a live region of `len` initialized bytes for the returned view's lifetime.
     pub unsafe fn of(d: *mut u8, len: usize) -> Rt {
+        assert!(
+            len <= isize::MAX as usize,
+            "hash build region length exceeds a valid slice"
+        );
         let (n, rec, words, compact) = (
             rd::<u64>(d, N) as usize,
             rd::<u32>(d, REC) as usize,
@@ -71,8 +82,40 @@ impl Rt {
         }
     }
 
-    pub unsafe fn rec(&self, i: usize) -> *mut u8 {
-        self.d.add(self.base + i * self.rec)
+    /// The region's raw base pointer (the audited raw helpers and ABI entries use it).
+    pub(crate) fn ptr(&self) -> *mut u8 {
+        self.d
+    }
+
+    /// The region's bytes, bounded by the length the `Rt::of` boundary established.
+    pub(crate) fn bytes(&self) -> &[u8] {
+        // SAFETY: `Rt::of`'s contract guarantees `d` is a live region of `len` bytes, and `d`/`len`
+        // are private fields never mutated after construction.
+        unsafe { core::slice::from_raw_parts(self.d, self.len) }
+    }
+
+    /// Record `i`'s bytes (bounds-checked by slice indexing).
+    pub(crate) fn record(&self, i: usize) -> &[u8] {
+        let off = self.base + i * self.rec;
+        bytes::slice_at(self.bytes(), off, self.rec)
+    }
+
+    /// Record `i`'s link word (the low half chains, the high half NULL bits / multiplicity).
+    pub(crate) fn link_word(&self, i: usize) -> u64 {
+        bytes::u64_at(self.record(i), 8 * self.words)
+    }
+
+    /// Record `i`'s first image word.
+    pub(crate) fn image_word(&self, i: usize, word: usize) -> u64 {
+        bytes::u64_at(self.record(i), 8 * word)
+    }
+
+    pub(crate) fn rec(&self, i: usize) -> *mut u8 {
+        let off = self.base + i * self.rec;
+        assert!(off <= self.len, "hash build record past the region");
+        // SAFETY-free: `wrapping_add` is a safe pointer offset; the assert keeps it inside the region
+        // (one-past-end is allowed for callers that reserve room before writing).
+        self.d.wrapping_add(off)
     }
 
     /// Payload column `c`'s NULL bit in a record: (byte offset, bit) (layout.rs `null_at`).
@@ -80,24 +123,26 @@ impl Rt {
         layout::null_at(self.words, self.pay, c)
     }
 
-    pub unsafe fn key(&self, i: usize) -> i64 {
+    pub(crate) fn key(&self, i: usize) -> i64 {
         if self.compact {
-            rd::<u32>(self.rec(i), 0) as i32 as i64
+            bytes::u32_at(self.record(i), 0) as i32 as i64
         } else {
-            rd::<i64>(self.rec(i), 0)
+            bytes::i64_at(self.record(i), 0)
         }
     }
 
-    pub unsafe fn hash(&self, i: usize) -> KeyHash {
+    pub(crate) fn hash(&self, i: usize) -> KeyHash {
         let mut w = AlignedImage([0u64; JOIN_KEY_IMAGE_WORDS]);
         for (j, x) in w.0.iter_mut().enumerate().take(self.words) {
-            *x = rd::<u64>(self.rec(i), 8 * j);
+            *x = self.image_word(i, j);
         }
         KeyHash::of(&w.0[..self.words])
     }
 
-    pub unsafe fn link(&self, i: usize) -> *mut u64 {
-        self.rec(i).add(8 * self.words) as *mut u64
+    pub(crate) fn link(&self, i: usize) -> *mut u64 {
+        let off = 8 * self.words;
+        assert!(off + 8 <= self.rec, "hash build link word past the record");
+        self.rec(i).wrapping_add(off) as *mut u64
     }
 
     /// The directory's first byte: past the records (and their marks), a cache line up.
@@ -114,10 +159,11 @@ impl Rt {
     }
 
     /// `[at, at + bytes)` below the images, else the named wall.
-    pub unsafe fn room(&self, at: usize, bytes: usize) -> gravity_driver::Result<()> {
+    pub fn room(&self, at: usize, bytes: usize) -> gravity_driver::Result<()> {
+        let top = bytes::u64_at(self.bytes(), TOP) as usize;
         if at
             .checked_add(bytes)
-            .is_some_and(|e| e <= (rd::<u64>(self.d, TOP) as usize).min(self.len))
+            .is_some_and(|e| e <= top.min(self.len))
         {
             Ok(())
         } else {
@@ -327,7 +373,7 @@ unsafe fn grow_to_at(
 unsafe fn dense_within(leader: &mut State<'_>) -> gravity_driver::Result<()> {
     let d = leader.bytes.as_mut_ptr();
     let t = Rt::of(d, leader.bytes.len());
-    if crate::ops::hashjoin::strategies::dense::span_of(d, t.n).is_some()
+    if crate::ops::hashjoin::strategies::dense::span_of(leader.bytes, t.n).is_some()
         && !crate::ops::hashjoin::spill::build::grow_leader(
             leader,
             t.dir() + dir_need(&t) + tail(d),
@@ -342,16 +388,19 @@ unsafe fn dense_within(leader: &mut State<'_>) -> gravity_driver::Result<()> {
 }
 
 /// The directory's bytes for the form the lay-out will choose (dense slots or the KeyHash heads).
-pub(crate) unsafe fn dir_need(t: &Rt) -> usize {
-    let (flags, allow) = (rd::<u8>(t.d, FLAGS), rd::<u8>(t.d, ALLOW));
+pub(crate) fn dir_need(t: &Rt) -> usize {
+    let (flags, allow) = (
+        crate::bytes::u8_at(t.bytes(), FLAGS),
+        crate::bytes::u8_at(t.bytes(), ALLOW),
+    );
     if t.n == 0 {
         // a build whose every record spilled lays an empty directory (`forms`)
-        if rd::<u64>(t.d, crate::ops::hashjoin::spill::build::SPILLED) != 0 {
+        if crate::bytes::u64_at(t.bytes(), crate::ops::hashjoin::spill::build::SPILLED) != 0 {
             8 << dir_bits(0)
         } else {
             0
         }
-    } else if let Some(span) = crate::ops::hashjoin::strategies::dense::span_of(t.d, t.n) {
+    } else if let Some(span) = crate::ops::hashjoin::strategies::dense::span_of(t.bytes(), t.n) {
         match t.marks {
             true => 4 * span, // DCHAIN's heads: a marking build lays no DENSE slots (dense raw.rs `lay`)
             false => {
@@ -362,7 +411,9 @@ pub(crate) unsafe fn dir_need(t: &Rt) -> usize {
         // the lay-out's split leaves a keeping build's keyed records alone at N: few enough, they sit at the sparse
         // load and may want more heads than all N records (dir_bits is not monotonic there), so both counts are sized
         let keyed = match allow & A_KEEP != 0 && flags & F_SPLIT == 0 {
-            true => (0..t.n).filter(|&i| *t.link(i) & LOW != NULLKEY).count(),
+            true => (0..t.n)
+                .filter(|&i| t.link_word(i) & LOW != NULLKEY)
+                .count(),
             false => t.n,
         };
         8 << dir_bits(t.n as u64).max(dir_bits(keyed as u64))
@@ -372,8 +423,9 @@ pub(crate) unsafe fn dir_need(t: &Rt) -> usize {
 /// D3194: the bytes the KeyHash form's Bloom words take past its heads (rowfilter.rs `need`), when the lay-out will choose
 /// that form (`dir_need`'s last arm); 0 for the other forms. A spilling build's room is `dir_need`'s alone: its words
 /// are laid only where the room is left (`rowfilter::open`).
-pub(crate) unsafe fn rf_need(t: &Rt) -> usize {
-    let keyhash = t.n > 0 && crate::ops::hashjoin::strategies::dense::span_of(t.d, t.n).is_none();
+pub(crate) fn rf_need(t: &Rt) -> usize {
+    let keyhash =
+        t.n > 0 && crate::ops::hashjoin::strategies::dense::span_of(t.bytes(), t.n).is_none();
     if keyhash {
         rowfilter::need(t)
     } else {
@@ -424,49 +476,72 @@ pub(crate) unsafe fn headed(st: &mut State<'_>) -> gravity_driver::Result<()> {
 }
 
 /// A worker's records appended to the leader's: its images copied below the leader's, their offsets moved.
-pub(crate) unsafe fn append(dst: &mut [u8], src: &[u8]) -> gravity_driver::Result<()> {
-    let (d, s) = (dst.as_mut_ptr(), src.as_ptr() as *mut u8);
-    if rd::<u8>(s, PHASE) == 0 || rd::<u64>(s, N) == 0 {
+pub(crate) fn append(dst: &mut [u8], src: &[u8]) -> gravity_driver::Result<()> {
+    if src.len() < HDR {
         return Ok(());
     }
-    if rd::<u8>(d, PHASE) == 0 {
-        head(d, s, dst.len());
+    if crate::bytes::u8_at(src, PHASE) == 0 || crate::bytes::u64_at(src, N) == 0 {
+        return Ok(());
     }
-    let (t, ns) = (Rt::of(d, dst.len()), rd::<u64>(s, N) as usize);
-    let end = t.base + (t.n + ns) * t.rec;
-    t.room(t.base, end - t.base)?;
-    core::ptr::copy_nonoverlapping(s.add(t.base), t.rec(t.n), ns * t.rec);
-    for c in 0..t.pay {
-        let kind = rd::<u16>(d, layout::desc_at(c));
+    if crate::bytes::u8_at(dst, PHASE) == 0 {
+        let n = layout::base(pay_of_slice(src));
+        dst[..n].copy_from_slice(&src[..n]);
+        crate::bytes::set_u64(dst, N, 0);
+        crate::bytes::set_u64(dst, TOP, dst.len() as u64);
+        crate::bytes::set_u64(dst, END, dst.len() as u64);
+        crate::bytes::set_i64(dst, LO, i64::MAX);
+        crate::bytes::set_i64(dst, HI, i64::MIN);
+        crate::bytes::set_u32(dst, LIMIT, dst.len().min(u32::MAX as usize) as u32);
+    }
+    let rec = crate::bytes::u32_at(dst, REC) as usize;
+    let words = crate::bytes::u8_at(dst, WORDS) as usize;
+    let pay = pay_of_slice(dst);
+    let base = layout::base(pay);
+    let n = crate::bytes::u64_at(dst, N) as usize;
+    let ns = crate::bytes::u64_at(src, N) as usize;
+    let end = base + (n + ns) * rec;
+    let top = crate::bytes::u64_at(dst, TOP) as usize;
+    if end > top.min(dst.len()) {
+        return Err(past_share());
+    }
+    dst[base + n * rec..base + n * rec + ns * rec].copy_from_slice(&src[base..base + ns * rec]);
+    for c in 0..pay {
+        let kind = crate::bytes::u16_at(dst, layout::desc_at(c));
         if kind == 0 {
             continue;
         }
-        for i in t.n..t.n + ns {
-            let (o, bit) = t.null_at(c);
-            if rd::<u64>(t.rec(i), o) >> bit & 1 != 0 {
+        let (o, bit) = layout::null_at(words, pay, c);
+        for i in n..n + ns {
+            let rec_off = base + i * rec;
+            if crate::bytes::u64_at(dst, rec_off + o) >> bit & 1 != 0 {
                 continue;
             }
-            let at = t.rec(i).add(8 * (t.words + 1 + c));
-            let from = s.add(rd::<u64>(s, END) as usize - rd::<u64>(at, 0) as usize) as *const u8;
+            let at = rec_off + 8 * (words + 1 + c);
+            let from_off =
+                crate::bytes::u64_at(src, END) as usize - crate::bytes::u64_at(dst, at) as usize;
+            let from = &src[from_off..];
             let len = match kind {
-                D_VARLENA => varlena_len(from),
-                D_CSTR => core::ffi::CStr::from_ptr(from as *const core::ffi::c_char)
-                    .to_bytes_with_nul()
-                    .len(),
+                D_VARLENA => crate::bytes::varlena_len_bytes(from),
+                D_CSTR => crate::bytes::cstr_len_nul(from),
                 l => l as usize,
             };
-            let top = (rd::<u64>(d, TOP) as usize)
+            let top = (crate::bytes::u64_at(dst, TOP) as usize)
                 .checked_sub(len.next_multiple_of(8))
                 .filter(|&v| v >= end)
                 .ok_or_else(past_share)?;
-            core::ptr::copy_nonoverlapping(from, d.add(top), len);
-            wr::<u64>(d, TOP, top as u64);
-            wr::<u64>(at, 0, (rd::<u64>(d, END) as usize - top) as u64);
+            dst[top..top + len].copy_from_slice(&from[..len]);
+            let end_now = crate::bytes::u64_at(dst, END) as usize;
+            crate::bytes::set_u64(dst, TOP, top as u64);
+            crate::bytes::set_u64(dst, at, (end_now - top) as u64);
         }
     }
-    wr::<u64>(d, N, (t.n + ns) as u64);
-    wr::<i64>(d, LO, rd::<i64>(d, LO).min(rd::<i64>(s, LO)));
-    wr::<i64>(d, HI, rd::<i64>(d, HI).max(rd::<i64>(s, HI)));
+    let (lo, hi) = (
+        crate::bytes::i64_at(dst, LO).min(crate::bytes::i64_at(src, LO)),
+        crate::bytes::i64_at(dst, HI).max(crate::bytes::i64_at(src, HI)),
+    );
+    crate::bytes::set_u64(dst, N, (n + ns) as u64);
+    crate::bytes::set_i64(dst, LO, lo);
+    crate::bytes::set_i64(dst, HI, hi);
     Ok(())
 }
 
@@ -527,7 +602,7 @@ unsafe fn forms(t: &Rt) -> gravity_driver::Result<u8> {
     Ok(
         if t.n == 0
             && t.kept == 0
-            && rd::<u64>(t.d, crate::ops::hashjoin::spill::build::SPILLED) == 0
+            && rd::<u64>(t.ptr(), crate::ops::hashjoin::spill::build::SPILLED) == 0
         {
             EMPTY
         } else if t.n == 0 {
@@ -543,7 +618,7 @@ unsafe fn forms(t: &Rt) -> gravity_driver::Result<u8> {
 /// Records `range`'s copied images' references from their distance to `end` (where their images end) to their offset
 /// from the region's base (the region no longer moves; the probe adds its base).
 pub(crate) unsafe fn settle(t: &Rt, range: core::ops::Range<usize>, end: usize) {
-    for c in (0..t.pay).filter(|&c| rd::<u16>(t.d, layout::desc_at(c)) != 0) {
+    for c in (0..t.pay).filter(|&c| rd::<u16>(t.ptr(), layout::desc_at(c)) != 0) {
         for i in range.clone() {
             let at = t.rec(i).add(8 * (t.words + 1 + c));
             wr::<u64>(at, 0, (end as u64).wrapping_sub(rd::<u64>(at, 0)));
@@ -576,9 +651,9 @@ unsafe fn split(t: &Rt) {
         }
     }
     (i..t.n).for_each(|k| *t.link(k) &= !LOW);
-    wr::<u64>(t.d, N, i as u64);
-    wr::<u64>(t.d, KEPT, (t.n - i) as u64);
-    wr::<u8>(t.d, FLAGS, rd::<u8>(t.d, FLAGS) | F_SPLIT);
+    wr::<u64>(t.ptr(), N, i as u64);
+    wr::<u64>(t.ptr(), KEPT, (t.n - i) as u64);
+    wr::<u8>(t.ptr(), FLAGS, rd::<u8>(t.ptr(), FLAGS) | F_SPLIT);
 }
 
 /// The marks array placed past the records, its offset in `MARKS` (the directory follows it, `Rt::dir`); its bytes
@@ -586,10 +661,10 @@ unsafe fn split(t: &Rt) {
 pub(crate) unsafe fn place_marks(t: &Rt) -> gravity_driver::Result<()> {
     t.room(t.marks_at(), t.n + t.kept)?;
     crate::lifetime::hashjoin::built(core::slice::from_raw_parts_mut(
-        t.d.add(t.marks_at()),
+        t.ptr().add(t.marks_at()),
         t.n + t.kept,
     ));
-    wr::<u64>(t.d, MARKS, t.marks_at() as u64);
+    wr::<u64>(t.ptr(), MARKS, t.marks_at() as u64);
     Ok(())
 }
 
@@ -709,7 +784,8 @@ pub(crate) fn prepare_parts(
         // the jobs chain into DENSE slots or KeyHash heads; a marking build takes no DENSE slots (dense raw.rs `lay`)
         let (at, span) = (
             t.dir(),
-            crate::ops::hashjoin::strategies::dense::span_of(d, t.n).filter(|_| !t.marks),
+            crate::ops::hashjoin::strategies::dense::span_of(leader.bytes, t.n)
+                .filter(|_| !t.marks),
         );
         let bits = dir_bits(t.n as u64);
         let need = span.map_or(8 << bits, |sp| {
@@ -802,9 +878,10 @@ pub(crate) fn merge_part(
                 let ns = rd::<u64>(s, N) as usize;
                 if lo.max(base) < hi.min(base + ns) {
                     // a worker's view for its records only (never `room`)
+                    let len = layout::base(layout::pay_of(s)) + ns * rd::<u32>(s, REC) as usize;
                     bits::put(
                         &t,
-                        &Rt::of(s, 0),
+                        &Rt::of(s, len),
                         lo.max(base) - base..hi.min(base + ns) - base,
                     );
                 }
@@ -890,6 +967,12 @@ pub(crate) unsafe fn pay_of(d: *const u8) -> usize {
         | (rd::<u8>(d, layout::PAY_HI) as usize) << 8
 }
 
+/// The payload columns of the build whose header bytes are `d` (the safe slice counterpart of `pay_of`).
+pub(crate) fn pay_of_slice(d: &[u8]) -> usize {
+    crate::bytes::u8_at(d, crate::ops::hashjoin::build::PAY) as usize
+        | (crate::bytes::u8_at(d, layout::PAY_HI) as usize) << 8
+}
+
 /// Stamp `pay` payload columns into the header at `d` (both bytes, so a header not zeroed past 64 bytes reads right).
 #[allow(dead_code)]
 pub(crate) unsafe fn set_pay(d: *mut u8, pay: usize) {
@@ -911,11 +994,20 @@ mod pay_tests {
                 set_pay(h.as_mut_ptr(), pay);
                 assert_eq!(pay_of(h.as_ptr()), pay);
             }
+            assert_eq!(pay_of_slice(&h), pay);
         }
         assert!(
             layout::PAY_HI < 64
                 && layout::PAY_HI != crate::ops::hashjoin::build::PAY
                 && layout::PAY_HI != crate::ops::hashjoin::build::GUARD_BUCKETS
         );
+    }
+
+    #[test]
+    fn append_ignores_short_or_empty_sources() {
+        let mut dst = [0u8; 64];
+        assert!(append(&mut dst, &[]).is_ok());
+        assert!(append(&mut dst, &[0u8; 8]).is_ok());
+        assert_eq!(dst, [0u8; 64]);
     }
 }

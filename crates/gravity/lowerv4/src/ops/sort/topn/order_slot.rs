@@ -1088,7 +1088,7 @@ pub(crate) fn copy_word(
             flags,
         );
         b.call_host(h, &[env.ctx, cur, d], Some(Type::I64))
-            .expect("returns the copy")
+            .unwrap_or_else(crate::host_value_missing)
     } else {
         let h = b.declare_host_once(
             "key_copy_fixed",
@@ -1099,7 +1099,7 @@ pub(crate) fn copy_word(
         );
         let n = b.iconst(Type::I64, len as i64);
         b.call_host(h, &[env.ctx, cur, d, n], Some(Type::I64))
-            .expect("returns the copy")
+            .unwrap_or_else(crate::host_value_missing)
     }
 }
 

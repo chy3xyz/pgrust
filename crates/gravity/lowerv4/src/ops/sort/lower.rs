@@ -331,7 +331,7 @@ impl RunEnd {
         let h = res::grow(b);
         let r = b
             .call_host(h, &[env.ctx, run, tbl], Some(Type::I64))
-            .expect("sort_grow returns its answer");
+            .unwrap_or_else(crate::host_value_missing);
         let (bad, l_ok) = (b.icmp(IntCond::Slt, r, env.zero), b.create_block(&[]));
         b.cond_br(bad, (env.x.l_exit, &[r]), (l_ok, &[]));
         b.switch_to(l_ok);
@@ -349,7 +349,7 @@ impl RunEnd {
             let [_, nkey, spec] = self.shape.args(b);
             b.call_host(h, &[env.ctx, run, nkey, spec], Some(Type::I64))
         }
-        .expect("a sort put returns its status");
+        .unwrap_or_else(crate::host_value_missing);
         let (bad, l_ok) = (b.icmp(IntCond::Slt, r, env.zero), b.create_block(&[]));
         b.cond_br(bad, (env.x.l_exit, &[r]), (l_ok, &[]));
         b.switch_to(l_ok);
@@ -394,7 +394,7 @@ impl RunEnd {
                 None => b.call_host(h, &[env.ctx, rb, nkey, spec], Some(Type::Ptr)),
             }
         }
-        .expect("the sort open returns the run");
+        .unwrap_or_else(crate::host_value_missing);
         let ri = b.conv(ConvOp::PtrToInt, Type::I64, run);
         let (l_end, l_go, l_bad) = (
             b.create_block(&[]),
@@ -938,7 +938,7 @@ impl RunEmit {
                 &mcx::concat_in(&[&[env.ctx, tbl][..], &at[..]], env.mcx),
                 Some(Type::I64),
             )
-            .expect("sort_begin returns the mode");
+            .unwrap_or_else(crate::host_value_missing);
         let open = saved.unwrap_or_else(|| b.iconst(Type::I64, RESUME_OPEN));
         b.store(env.ctx, hdr::RESUME as i32, open);
         let bad = b.icmp(IntCond::Slt, mode, env.zero);
@@ -958,7 +958,7 @@ impl RunEmit {
                     &mcx::concat_in(&[&[env.ctx, tbl, kept][..], &at[..]], env.mcx),
                     Some(Type::I64),
                 )
-                .expect("sort_cosplit_total returns the rows")
+                .unwrap_or_else(crate::host_value_missing)
             }
             None => res::total(
                 b,
@@ -1030,7 +1030,7 @@ impl RunEmit {
                 b.call_host(h, &[env.ctx, tbl, mode, j, i, s], Some(Type::Ptr))
             }
         }
-        .expect("sort_next returns the row");
+        .unwrap_or_else(crate::host_value_missing);
         let pi = b.conv(ConvOp::PtrToInt, Type::I64, p);
         let has = b.icmp(IntCond::Sgt, pi, env.zero);
         let j1 = b.int_bin(IntBinOp::Add, j, env.one);
@@ -1061,7 +1061,7 @@ impl RunEmit {
         let at = b.iconst(Type::I64, self.at.map_or(-1, |(i, ..)| i as i64));
         let r = b
             .call_host(h, &[env.ctx, at, tbl], Some(Type::I64))
-            .expect("sort_stream_rearm returns its status");
+            .unwrap_or_else(crate::host_value_missing);
         let (bad, l_ok) = (b.icmp(IntCond::Slt, r, env.zero), b.create_block(&[]));
         b.cond_br(bad, (l_eof, &[r]), (l_ok, &[]));
         b.switch_to(l_ok);
@@ -1090,7 +1090,7 @@ impl RunEmit {
         let at = b.iconst(Type::I64, self.at.map_or(-1, |(i, ..)| i as i64));
         let r = b
             .call_host(h, &[env.ctx, at, tbl, closed], Some(Type::I64))
-            .expect("sort_stream_recycle returns its answer");
+            .unwrap_or_else(crate::host_value_missing);
         let (bad, l_ok) = (b.icmp(IntCond::Slt, r, env.zero), b.create_block(&[]));
         b.cond_br(bad, (l_eof, &[r]), (l_ok, &[]));
         b.switch_to(l_ok);
@@ -1149,7 +1149,7 @@ impl crate::face::runs::RunReader for RunEmit {
             let (i, ctab) = (b.iconst(Type::I64, i as i64), cosplit_table(b, env, c));
             return b
                 .call_host(h, &[env.ctx, r.tbl, r.mode, j, i, ctab], Some(Type::Ptr))
-                .expect("sort_cosplit_next returns the row");
+                .unwrap_or_else(crate::host_value_missing);
         }
         match self.at {
             None => {
@@ -1181,7 +1181,7 @@ impl crate::face::runs::RunReader for RunEmit {
                 b.call_host(h, &[env.ctx, r.tbl, r.mode, j, i, s], Some(Type::Ptr))
             }
         }
-        .expect("sort_next returns the row")
+        .unwrap_or_else(crate::host_value_missing)
     }
 
     fn vals<'e>(
@@ -1386,7 +1386,7 @@ impl SourceMech for RunEmit {
         let at = b.iconst(Type::I64, self.at.map_or(-1, |(i, ..)| i as i64));
         let r = b
             .call_host(h, &[env.ctx, at, tbl], Some(Type::I64))
-            .expect("sort_finish returns its status");
+            .unwrap_or_else(crate::host_value_missing);
         let st = {
             let bad = b.icmp(IntCond::Slt, r, env.zero);
             b.select(bad, r, env.zero)

@@ -114,7 +114,7 @@ pub(crate) fn fp_words(
     let form = lx.b.iconst(Type::I64, form as i64);
     let st =
         lx.b.call_host(f, &[p, form, out], Some(Type::I64))
-            .expect("m6_hosted_fp returns its status");
+            .unwrap_or_else(crate::host_value_missing);
     crate::rep::varlena::hash::raise_on(lx, st);
     let (lo, hi) = (lx.b.load(Type::I64, out, 0), lx.b.load(Type::I64, out, 8));
     lx.b.br(l_out, &[lo, hi]);
@@ -168,7 +168,7 @@ fn user_words(lx: &mut Lx<'_, '_, '_>, c: CellRef<'_>, tf: &TypeFacts, spec: u64
     let spec = lx.b.iconst(Type::I64, spec as i64);
     let st =
         lx.b.call_host(f, &[ctx, keys, p, spec, out], Some(Type::I64))
-            .expect("m6_user_fp returns its status");
+            .unwrap_or_else(crate::host_value_missing);
     crate::rep::varlena::hash::raise_on(lx, st);
     let (lo, hi) = (lx.b.load(Type::I64, out, 0), lx.b.load(Type::I64, out, 8));
     lx.b.br(l_out, &[lo, hi]);
@@ -291,7 +291,7 @@ fn extract_word(lx: &mut Lx<'_, '_, '_>, c: CellRef<'_>) -> Words {
     );
     let st =
         lx.b.call_host(f, &[p, out], Some(Type::I64))
-            .expect("m6_extract_word returns its status");
+            .unwrap_or_else(crate::host_value_missing);
     crate::rep::varlena::hash::raise_on(lx, st);
     let w = lx.b.load(Type::I64, out, 0);
     lx.b.br(l_out, &[w]);

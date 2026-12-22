@@ -76,7 +76,7 @@ pub(crate) fn fp_image(lx: &mut Lx<'_, '_, '_>, c: CellRef<'_>, tf: &TypeFacts) 
         );
         let st =
             lx.b.call_host(f, &[ctx, p, out], Some(Type::I64))
-                .expect("m6_num_fp returns its status");
+                .unwrap_or_else(crate::host_value_missing);
         raise_on(lx, st);
         [lx.b.load(Type::I64, out, 0), lx.b.load(Type::I64, out, 8)]
     } else {
@@ -129,7 +129,7 @@ pub(crate) fn payload(lx: &mut Lx<'_, '_, '_>, p: Value, tf: &TypeFacts) -> (Val
     );
     let st =
         lx.b.call_host(f, &[ctx, p, out], Some(Type::I64))
-            .expect("m6_detoast returns its status");
+            .unwrap_or_else(crate::host_value_missing);
     raise_on(lx, st);
     let (dp, dl) = (lx.b.load(Type::Ptr, out, 0), lx.b.load(Type::I64, out, 8));
     lx.b.br(l_out, &[dp, dl, cur, end]);
@@ -208,7 +208,7 @@ pub(crate) fn fp(lx: &mut Lx<'_, '_, '_>, bytes: Value, len: Value) -> [Value; 2
     );
     let st =
         lx.b.call_host(f, &[out], Some(Type::I64))
-            .expect("m6_fp_seed returns its status");
+            .unwrap_or_else(crate::host_value_missing);
     raise_on(lx, st);
     let (k0, k1) = (lx.b.load(Type::I64, out, 0), lx.b.load(Type::I64, out, 8));
     let n0 = lx.b.num_blocks();

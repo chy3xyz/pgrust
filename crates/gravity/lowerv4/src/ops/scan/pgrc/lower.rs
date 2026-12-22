@@ -1870,7 +1870,7 @@ fn stable_key(
         );
         v = b
             .call_host(h, &[kind, op, l.value], Some(Type::I64))
-            .expect("zone_cross_bound returns a word");
+            .unwrap_or_else(crate::host_value_missing);
         let unbound = b.iconst(Type::I64, CROSS_NONE as i64);
         let unbound = b.icmp(IntCond::Eq, v, unbound);
         none = b.int_bin(IntBinOp::Or, none, unbound);

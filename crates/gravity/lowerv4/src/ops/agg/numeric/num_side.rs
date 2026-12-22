@@ -180,7 +180,7 @@ pub(crate) fn step(
             );
             let k = b
                 .call_host(h, &[w, s], Some(Type::I64))
-                .expect("returns the order key");
+                .unwrap_or_else(crate::host_value_missing);
             let past = b.icmp(IntCond::Eq, k, no);
             b.cond_br(past, (l_img, &[]), (l_key, &[k]));
             b.switch_to(l_img);
@@ -199,7 +199,7 @@ pub(crate) fn step(
             );
             let pi = b
                 .call_host(h, &[w, s, out], Some(Type::I64))
-                .expect("returns the image");
+                .unwrap_or_else(crate::host_value_missing);
             let failed = b.icmp(IntCond::Eq, pi, env.zero);
             let e = b.iconst(
                 Type::I64,
@@ -226,7 +226,7 @@ pub(crate) fn step(
     );
     let k = b
         .call_host(h, &[p], Some(Type::I64))
-        .expect("returns the order key");
+        .unwrap_or_else(crate::host_value_missing);
     let toast = b.iconst(Type::I64, KEY_TOAST);
     let cold = b.icmp(IntCond::Sle, k, toast);
     b.cond_br(cold, (l_cold, &[p]), (l_key, &[k]));
@@ -249,7 +249,7 @@ pub(crate) fn step(
     );
     let k = b
         .call_host(h, &[p], Some(Type::I64))
-        .expect("returns the order key");
+        .unwrap_or_else(crate::host_value_missing);
     let past = b.icmp(IntCond::Eq, k, no);
     b.cond_br(past, (l_side, &[p]), (l_key, &[k]));
     b.switch_to(l_side);
@@ -274,7 +274,7 @@ pub(crate) fn step(
         let mv = b.iconst(Type::I64, i64::from(min));
         let s = b
             .call_host(h, &[env.ctx, st[1], cur, p, mv], Some(Type::I64))
-            .expect("returns the side word");
+            .unwrap_or_else(crate::host_value_missing);
         let failed = b.icmp(IntCond::Eq, s, env.zero);
         let l_ok = b.create_block(&[]);
         let e = b.iconst(
@@ -434,7 +434,7 @@ pub(crate) fn merge(
     );
     let s = b
         .call_host(h, &[x[1], y[1], kt, mv], Some(Type::I64))
-        .expect("returns the side word");
+        .unwrap_or_else(crate::host_value_missing);
     b.br(l_join, &[s]);
     b.switch_to(l_join);
     let s = b.block_params(l_join)[0];

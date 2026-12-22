@@ -1207,3 +1207,48 @@ only `crates/_support/mcx` (`files` 24 -> 25, `unsafe_count` 333 -> 271,
 pre-existing `crates/bin/waldesc` reduction and new `pg_waldump` entry were
 left out of this branch's baseline for coordinator merge, so raw scan totals
 are 14427 / 14317 / 1130 (4448 files / 945 crates).
+
+## W130 gravity/lowerv4 safety and invariant burndown (2026-12-23)
+
+Focused audit on branch `swarm/w130-lowerv4-safety` inside
+`crates/gravity/lowerv4/**` only (docs and baseline scoped to this crate and
+totals). Full helper/category notes, tests, remaining inventory and
+validation are in
+[`docs/production/unsafe-audit-pilot.md`](../production/unsafe-audit-pilot.md#w130-gravitylowerv4-safety-and-invariant-burndown-2026-12-23).
+
+| Crate | Metric | Before | After | Delta |
+| --- | --- | ---: | ---: | ---: |
+| `crates/gravity/lowerv4` | `unsafe_count` | 309 | 286 | -23 |
+| `crates/gravity/lowerv4` | `unwrap_expect` | 224 | 16 | -208 |
+| `crates/gravity/lowerv4` | `panic` | 0 | 0 | 0 |
+| **Totals** | `unsafe_count` | 14210 | 14187 | -23 |
+| **Totals** | `unwrap_expect` | 14312 | 14104 | -208 |
+| **Totals** | `panic` | 1130 | 1130 | 0 |
+| **Totals** | `unimplemented_todo` | 0 | 0 | 0 |
+
+The change adds safe slice byte accessors (`src/bytes.rs`), makes `Rt`'s
+region view private with safe checked record/key/hash/link/room reads, and
+converts the hashjoin append/serialize/image/dense/dedup/rowfilter helpers
+and `saop_bytes` tag reads to safe slice operations. It also replaces 186
+non-void `call_host(..).expect(..)` sites with one typed-refusal helper and
+turns real `Option`/shape expects (state slots, node-tag arms, twin/merge
+lookups, numeric facts, pass records, gather state, etc.) into checked
+handling or `Reason::Bug` refusals. Remaining `unsafe_count=286` is dominated
+by `host!`/`Host::run` ABI entries and raw region files; remaining
+`unwrap_expect=16` is 6 in the test-only `ops/agg/raw/testkit.rs` module and
+10 lowering-invariant guards.
+
+Validation (offline, locked, crate-local): `cargo test --locked --offline -p
+gravity_lowerv4` passed 639/641 with the two pre-existing HEAD source-text
+failures (`ops::hashjoin::drain::lower::tests::a2a_names_are_drain_spool_own`
+and `rep::varlena::key_canon::tests::key_canon_is_asked_before_the_other_text_key_images`,
+reproduced unchanged with W130 changes stashed); `cargo check --locked
+--offline -p gravity_lowerv4 --all-targets`, clippy `--lib --no-deps -- -D
+warnings`, `cargo fmt -p gravity_lowerv4 -- --check`, `cargo metadata
+--locked --no-deps`, `git diff --check`, and `security_ratchet.py
+--check/--update/--check/--self-test` (26 checks) passed. Baseline diff
+touches only `crates/gravity/lowerv4` (`files` 679 -> 680, `unsafe_count`
+309 -> 286, `unwrap_expect` 224 -> 16) and totals (`files` 4449 -> 4450,
+`unsafe_count` 14210 -> 14187, `unwrap_expect` 14312 -> 14104).
+`check_doc_paths.py` passed on both changed docs (2 files, 314 citations
+checked, 0 missing).

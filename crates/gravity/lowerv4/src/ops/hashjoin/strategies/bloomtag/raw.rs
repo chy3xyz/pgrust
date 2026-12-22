@@ -14,18 +14,19 @@ pub(crate) unsafe fn lay(t: &Rt) -> gravity_driver::Result<(u8, usize)> {
     let bits = crate::ops::hashjoin::rt::dir_bits(t.n as u64);
     let dir = t.dir();
     t.room(dir, 8 << bits)?;
-    let heads = t.d.add(dir) as *mut u64;
+    let heads = t.ptr().add(dir) as *mut u64;
     core::ptr::write_bytes(heads, 0, 1 << bits);
     // D3194: the probe's Bloom words past the heads, each record's bits set below (rowfilter.rs)
     let rf = crate::ops::hashjoin::strategies::rowfilter::open(t, dir + (8 << bits));
     let (tags, mult) = (
-        rd::<u8>(t.d, ALLOW) & A_TAGS != 0,
-        rd::<u8>(t.d, ALLOW) & A_MULT != 0,
+        rd::<u8>(t.ptr(), ALLOW) & A_TAGS != 0,
+        rd::<u8>(t.ptr(), ALLOW) & A_MULT != 0,
     );
-    let fifo = rd::<u8>(t.d, ALLOW) & crate::ops::hashjoin::build::A_FIFO != 0; // pushed last to first: chains in record order
-                                                                                // join.dedup: a copy of a record its chain holds stays unchained (dedup.rs)
+    let fifo = rd::<u8>(t.ptr(), ALLOW) & crate::ops::hashjoin::build::A_FIFO != 0; // pushed last to first: chains in record order
+                                                                                    // join.dedup: a copy of a record its chain holds stays unchained (dedup.rs)
     let (dedup, mut dropped) = (
-        rd::<u8>(t.d, crate::ops::hashjoin::build::FLAGS) & crate::ops::hashjoin::build::F_DEDUP
+        rd::<u8>(t.ptr(), crate::ops::hashjoin::build::FLAGS)
+            & crate::ops::hashjoin::build::F_DEDUP
             != 0
             && !t.compact
             && !mult,
@@ -54,8 +55,8 @@ pub(crate) unsafe fn lay(t: &Rt) -> gravity_driver::Result<(u8, usize)> {
     if dropped > 0 {
         fires::fire_shared("exec.join.dedup"); // shapecheck fire signal: a lay-out left copies unchained
     }
-    wr::<u64>(t.d, DIR, dir as u64);
-    wr::<u32>(t.d, BITS, bits);
+    wr::<u64>(t.ptr(), DIR, dir as u64);
+    wr::<u32>(t.ptr(), BITS, bits);
     Ok((HASH, dir + (8 << bits) + rf.map_or(0, |w| w.len())))
 }
 
@@ -73,15 +74,15 @@ pub(crate) unsafe fn put(
 ) {
     let (h, bits, tags) = (
         t.hash(i),
-        rd::<u32>(t.d, BITS),
-        rd::<u8>(t.d, ALLOW) & A_TAGS != 0,
+        rd::<u32>(t.ptr(), BITS),
+        rd::<u8>(t.ptr(), ALLOW) & A_TAGS != 0,
     );
     if let Some(w) = rf {
         w.put(h);
     }
     let s = &*(t
-        .d
-        .add(rd::<u64>(t.d, DIR) as usize + 8 * h.home(bits, Depth::TOP))
+        .ptr()
+        .add(rd::<u64>(t.ptr(), DIR) as usize + 8 * h.home(bits, Depth::TOP))
         as *const AtomicU64);
     let (l, tag) = (t.link(i), if tags { bit(h) } else { 0 });
     let mut old = s.load(Relaxed);

@@ -299,7 +299,7 @@ fn open_object(b: &mut FunctionBuilder<'_>, env: &mut Env, h: u16, open: u64) {
     let fill = b.iconst(Type::I64, open as i64);
     let st = b
         .call_host(f, &[env.ctx, h, fill], Some(Type::I64))
-        .expect("m10_win_open returns its status");
+        .unwrap_or_else(crate::host_value_missing);
     raise_below_zero(b, env, None, st);
 }
 
@@ -410,7 +410,7 @@ impl<'g> EndMech for WinEnd<'g> {
             let col = b.iconst(Type::I64, c as i64);
             let st = b
                 .call_host(f, &[env.ctx, h, col, err], Some(Type::I64))
-                .expect("m10_win_argerr returns its status");
+                .unwrap_or_else(crate::host_value_missing);
             raise_below_zero(b, env, Some(row), st);
             let t = b.bconst(true);
             b.br(l_join, &[env.zero, t]);
@@ -430,7 +430,7 @@ impl<'g> EndMech for WinEnd<'g> {
                 gravity_abi::host_words!(abi::m10_win_put(ctx, h, rec)),
             );
             b.call_host(f, &[env.ctx, h, rec], Some(Type::I64))
-                .expect("m10_win_put returns its status")
+                .unwrap_or_else(crate::host_value_missing)
         };
         let st = match (&self.part, own) {
             // D3336 (A1a): the claim's object takes the row as a serial fill's one object does; else the objects in turn
@@ -683,7 +683,7 @@ impl<'g> SourceMech for WinRows<'g> {
             let n = b.iconst(Type::I64, self.params.len() as i64);
             let st = b
                 .call_host(f, &[env.ctx, h, vals, n], Some(Type::I64))
-                .expect("m10_win_params returns its status");
+                .unwrap_or_else(crate::host_value_missing);
             raise_below_zero(b, env, None, st);
         }
         if self.offsets.iter().any(Option::is_some) {
@@ -706,7 +706,7 @@ impl<'g> SourceMech for WinRows<'g> {
             );
             let st = b
                 .call_host(f, &[env.ctx, h, vals], Some(Type::I64))
-                .expect("m10_win_offsets returns its status");
+                .unwrap_or_else(crate::host_value_missing);
             raise_below_zero(b, env, None, st);
         }
         if self.pulled {
@@ -722,7 +722,7 @@ impl<'g> SourceMech for WinRows<'g> {
         );
         let total = b
             .call_host(f, &[env.ctx, h], Some(Type::I64))
-            .expect("m10_win_rows returns its status");
+            .unwrap_or_else(crate::host_value_missing);
         let bad = b.icmp(IntCond::Slt, total, env.zero);
         let kept = b.select(bad, env.zero, total);
         env.store_word(b, self.w_total, kept);
@@ -785,7 +785,7 @@ impl<'g> SourceMech for WinRows<'g> {
         );
         let r = b
             .call_host(f, &[env.ctx, h, j], Some(Type::I64))
-            .expect("m10_win_rec returns the row");
+            .unwrap_or_else(crate::host_value_missing);
         let (bad, l_bad, l_row) = (
             b.icmp(IntCond::Slt, r, env.zero),
             b.create_block(&[]),
@@ -898,7 +898,7 @@ impl<'g> WinRows<'g> {
         let reader = b.iconst(Type::I64, abi::OPEN_READER as i64);
         let st = b
             .call_host(f, &[env.ctx, h, reader], Some(Type::I64))
-            .expect("m10_win_open returns its status");
+            .unwrap_or_else(crate::host_value_missing);
         raise_below_zero(b, env, None, st);
         let f = host(
             b,
@@ -908,7 +908,7 @@ impl<'g> WinRows<'g> {
         );
         let total = b
             .call_host(f, &[env.ctx, h], Some(Type::I64))
-            .expect("m10_win_rows returns its status");
+            .unwrap_or_else(crate::host_value_missing);
         b.br(l_out, &[total]);
         b.switch_to(l_out);
         let total = b.block_params(l_out)[0];
@@ -942,7 +942,7 @@ impl<'g> WinRows<'g> {
         );
         let n = b
             .call_host(f, &[env.ctx, h, cursor], Some(Type::I64))
-            .expect("m10_win_ask returns its status");
+            .unwrap_or_else(crate::host_value_missing);
         raise_below_zero(b, env, None, n);
         let (ended, l_got) = (b.icmp(IntCond::Eq, n, env.zero), b.create_block(&[]));
         b.cond_br(ended, (l_eof, &[env.zero]), (l_got, &[]));

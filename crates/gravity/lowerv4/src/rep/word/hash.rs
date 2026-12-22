@@ -127,7 +127,7 @@ fn user_class(cx: &mut Lx<'_, '_, '_>, c: CellRef<'_>, tf: &TypeFacts, spec: u64
     let spec = cx.b.iconst(Type::I64, spec as i64);
     let st =
         cx.b.call_host(f, &[ctx, keys, v, spec, out], Some(Type::I64))
-            .expect("m6_user_class returns its status");
+            .unwrap_or_else(crate::host_value_missing);
     crate::rep::varlena::hash::raise_on(cx, st);
     let w = cx.b.load(Type::I64, out, 0);
     cx.b.br(l_out, &[w]);

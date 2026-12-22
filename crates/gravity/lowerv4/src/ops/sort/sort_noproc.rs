@@ -340,7 +340,7 @@ impl SlotRun for Raise<'_> {
         );
         let st = b
             .call_host(h, &[env.ctx, t, f], Some(Type::I64))
-            .expect("m11_raise_no_proc returns its status");
+            .unwrap_or_else(crate::host_value_missing);
         let (bad, l_on) = (b.icmp(IntCond::Slt, st, env.zero), b.create_block(&[]));
         b.cond_br(bad, (env.x.l_exit, &[st]), (l_on, &[]));
         b.switch_to(l_on);
