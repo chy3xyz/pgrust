@@ -2,9 +2,12 @@
 #
 # HONESTY / SOURCE CONTRACT
 # -------------------------
-# pgrust ships NO built-in Prometheus exporter, NO /metrics endpoint, and NO
-# bundled Grafana dashboards. The deploy/monitoring/ files configure external
-# components that an operator must run:
+# pgrust ships NO always-on built-in Prometheus exporter for SQL metrics, NO
+# SQL-backed /metrics endpoint, and NO bundled Grafana dashboards. The opt-in
+# pgrust.instance_aux mTLS listener serves a native read-only /metrics endpoint
+# for pgrust_instance_aux_* gauges (off by default, trusted client cert
+# required); the deploy/monitoring/ files configure external components that an
+# operator must run:
 #
 #   1. Prometheus (up{job="pgrust"}) scraping postgres_exporter as job pgrust.
 #   2. node_exporter for node_* (filesystem/inodes/systemd/host memory) and the
@@ -21,6 +24,9 @@
 #   5. pgrust_aux_bridge.sh (or .py) performing a read-only mTLS GET of
 #      pgrust.instance_aux /v1/status and writing pgrust_instance_aux_*
 #      metrics atomically; pgrust-aux-bridge.service/.timer are an example.
+#      Alternatively scrape the opt-in aux listener's native read-only mTLS
+#      GET /metrics endpoint directly with Prometheus tls_config; it emits the
+#      same pgrust_instance_aux_* alert gauges.
 #
 # Metric names beginning with "pgrust_" are contract metrics and have concrete
 # configured sources in the configs/wrappers shipped in deploy/monitoring/.
@@ -37,10 +43,10 @@
 #       from pgrust_metrics_watcher.sh running healthcheck.sh --json.
 #   pgrust_instance_aux_ready, pgrust_instance_aux_fenced,
 #   pgrust_instance_aux_crash_restart
-#       Gauges from pgrust_aux_bridge.sh/.py scraping the opt-in mTLS
-#       pgrust.instance_aux /v1/status (probes.ready.ok, fenced, crash_restart).
-#       Requires the operator to enable pgrust.instance_aux=on and deploy the
-#       bridge with client certs; on scrape failure the bridge writes
+#       Gauges from the opt-in mTLS pgrust.instance_aux native GET /metrics or
+#       from pgrust_aux_bridge.sh/.py scraping /v1/status (probes.ready.ok,
+#       fenced, crash_restart). Requires pgrust.instance_aux=on and a trusted
+#       monitoring client cert; on bridge scrape failure the bridge writes
 #       pgrust_instance_aux_up 0 and pgrust_instance_aux_ready 0.
 #   pgrust_crash_log_events_total{source="crashes_jsonl|supervisor_log|server_log|journal"}
 #       Counter from pgrust_metrics_watcher.sh reading supervisor crashes.jsonl
@@ -182,10 +188,12 @@ groups:
             exhaustion (StartLimitBurst=10 in 300s) or an operator stop/failure.
             Fix the root cause, then reset-failed before starting.
 
-      # Source: pgrust_aux_bridge.sh GET /v1/status probes.ready.ok (or ready
-      # probe HTTP 503 / bridge scrape failure -> pgrust_instance_aux_up 0 and
-      # ready 0). Requires opt-in pgrust.instance_aux=on, mTLS client certs,
-      # and the bridge timer/service from deploy/monitoring/README.md.
+      # Source: native aux GET /metrics or pgrust_aux_bridge.sh GET /v1/status
+      # probes.ready.ok (or ready probe HTTP 503 / bridge scrape failure ->
+      # pgrust_instance_aux_up 0 and ready 0). Requires opt-in
+      # pgrust.instance_aux=on, mTLS client certs, and either a direct
+      # Prometheus scrape or the bridge timer/service from
+      # deploy/monitoring/README.md.
       - alert: PgrustInstanceAuxNotReady
         expr: pgrust_instance_aux_ready == 0
         for: 2m
@@ -199,8 +207,8 @@ groups:
             probe returns HTTP 503) for 2 minutes. Check fenced state, liveness
             commits, write wedge, hot standby, and WAL receiver lag.
 
-      # Source: pgrust_aux_bridge.sh GET /v1/status field "fenced".
-      # Requires the opt-in mTLS aux bridge.
+      # Source: native aux GET /metrics or pgrust_aux_bridge.sh GET /v1/status
+      # field "fenced". Requires opt-in mTLS instance_aux metrics.
       - alert: PgrustInstanceFenced
         expr: pgrust_instance_aux_fenced == 1
         for: 1m
@@ -233,8 +241,8 @@ groups:
             or a new supervisor crash artifact. Capture the newest crash JSON,
             last log, core, and dmesg before restart loops overwrite context.
 
-      # Source: pgrust_aux_bridge.sh GET /v1/status "crash_restart" (fatal_error
-      # flag). Requires the opt-in mTLS aux bridge.
+      # Source: native aux GET /metrics or pgrust_aux_bridge.sh GET /v1/status
+      # "crash_restart" (fatal_error flag). Requires opt-in mTLS aux metrics.
       - alert: PgrustAuxReportsCrashRestart
         expr: pgrust_instance_aux_crash_restart == 1
         for: 1m
@@ -686,9 +694,10 @@ groups:
     rules:
       # Source: pgrust_metrics_watcher.sh --tls-cert NAME=PATH running
       # openssl x509 -enddate into pgrust_tls_cert_expiry_timestamp_seconds{cert}.
-      # Also available from instance_aux /v1/status tls.*.not_after via
-      # pgrust_aux_bridge (pgrust_instance_aux_tls_not_after_timestamp_seconds)
-      # or healthcheck --ssl-cert; pg_stat_ssl has ciphers only.
+      # Also available from instance_aux /metrics or /v1/status tls.*.not_after
+      # via native scrape or pgrust_aux_bridge
+      # (pgrust_instance_aux_tls_not_after_timestamp_seconds) or healthcheck
+      # --ssl-cert; pg_stat_ssl has ciphers only.
       - alert: PgrustTLSCertExpiringSoon
         expr: >-
           pgrust_tls_cert_expiry_timestamp_seconds - time() < 14 * 86400

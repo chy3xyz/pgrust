@@ -18,19 +18,26 @@ pub(crate) enum HttpError {
     Unsupported(&'static str),
 }
 
+pub(crate) const JSON_CONTENT_TYPE: &str = "application/json";
+
 #[derive(Debug)]
 pub(crate) struct Response {
     pub status: u16,
+    pub content_type: &'static str,
     pub body: String,
 }
 
 impl Response {
     pub(crate) fn json(status: u16, body: String) -> Self {
-        Response { status, body }
+        Response { status, content_type: JSON_CONTENT_TYPE, body }
+    }
+
+    pub(crate) fn metrics(status: u16, body: String) -> Self {
+        Response { status, content_type: crate::metrics::CONTENT_TYPE, body }
     }
 
     pub(crate) fn error(status: u16, code: &str, message: &str) -> Self {
-        Response { status, body: crate::json::error_body(code, message) }
+        Response { status, content_type: JSON_CONTENT_TYPE, body: crate::json::error_body(code, message) }
     }
 }
 
@@ -117,9 +124,10 @@ fn reason(status: u16) -> &'static str {
 
 pub(crate) fn write_response(w: &mut impl Write, resp: &Response) -> std::io::Result<()> {
     let head = format!(
-        "HTTP/1.1 {} {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
         resp.status,
         reason(resp.status),
+        resp.content_type,
         resp.body.len()
     );
     w.write_all(head.as_bytes())?;

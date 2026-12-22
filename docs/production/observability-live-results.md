@@ -411,3 +411,22 @@ Containers `w58-pgrust`, `w58-exporter`, `w58-prom`, Docker network
 `w58-obs`, and temporary host files/logs were removed after validation. The
 host pgrust checkout/worktree was only mounted read-only in containers and no
 host cargo cache was mounted.
+
+## W100 native `/metrics` addendum (not a live validation)
+
+W100 subsequently added a native read-only Prometheus text `GET /metrics`
+endpoint to the opt-in `pgrust.instance_aux` mTLS listener
+(`crates/backend/postmaster/instaux/src/metrics.rs`). It exports the same
+`pgrust_instance_aux_*` alert/diagnostic gauge names as `pgrust_aux_bridge`
+plus `pgrust_instance_aux_identity_info{cluster,instance,incarnation}`,
+`_liveness_seq`, and `_liveness_source_info{source}`, with
+`Content-Type: text/plain; version=0.0.4; charset=utf-8`, the same trusted
+client-certificate policy as `/v1/status`, read-only GET (non-GET returns HTTP
+405 JSON), and `/v1/status` JSON unchanged. No live server binary or
+Prometheus scrape was available for this change: validation in the W100
+worktree is local Rust unit tests (`cargo test --locked --offline -p instaux
+--lib`: 19 passed), compiled e2e tests (`--no-run`), clippy, and static checks;
+the live `tests/e2e.rs` test is skipped unless `PGRUST_BIN`/`PGBIN` point at a
+built pgrust server and was not run here. W58 live results above remain for
+`/v1/status` + bridge; a live Prometheus scrape of the native `/metrics`
+endpoint remains to be recorded.

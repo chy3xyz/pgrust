@@ -23,6 +23,7 @@ native! {
     mod json;
     mod liveness;
     mod main_loop;
+    mod metrics;
     mod probes;
     mod promote;
     mod roles;
