@@ -19,6 +19,15 @@ verify. It is not a verification pass.
   markdown path citations; intentional documented-absent and pre-existing
   stale references are tracked with reasons in
   `scripts/ci/doc_path_allowlist.txt`. See §(d).
+- W92 update: fixed the remaining `gravity_lint` suite failures
+  (`t_alloc_sites::allocation_sites_carry_lifetime_tags` and
+  `t_deps_thread::the_code_generator_runs_catalog_free`) by correcting the
+  test scanner expectations: the 729 flagged sites across the eight
+  `NO_ALLOC_CRATES` were pre-existing `// alloc:` tags moved by rustfmt onto
+  enclosing closing delimiters, method-chain/statement tails, or standalone
+  lines after `for ... {` headers, not unannotated allocations; the generator
+  and other crates were unchanged. Details in
+  `docs/production/unsafe-audit-pilot.md`.
 - W87 update: fixed three pre-existing code-level test failures: `gravity_fn`
   `t_tiers::lints` (rustfmt-moved allocation tags accepted within the
   allocation's balanced expression, generator tags after rustfmt, hand-written

@@ -153,3 +153,83 @@ fn bad() {
     assert_eq!(sites[0].line, "let b = Box::new(crate::y());");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn expression_tags_and_sibling_boundaries() {
+    let dir = std::env::temp_dir().join(format!(
+        "gravity_lint_alloc_scope_{}_{}",
+        std::process::id(),
+        std::thread::current()
+            .name()
+            .unwrap_or("test")
+            .replace("::", "_")
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("src")).unwrap();
+    std::fs::write(
+        dir.join("src/lib.rs"),
+        r#"
+fn ok(flag: bool) {
+    let a = if flag {
+        vec![1]
+    } else {
+        Vec::new()
+    }; // alloc: Cold
+    let b = Foo {
+        values: Vec::new(),
+        nulls: vec![false],
+    }
+    .with_plan_mover(); // alloc: Exec
+    assert_eq!(
+        function(&format!("x")),
+        "x"
+    ); // alloc: Cold
+    let mapped = (0..4)
+        .map(|i| format!("{i}"))
+        .collect::<Vec<_>>(); // alloc: Cold
+    let mut out = Vec::new(); // alloc: Exec
+    for payload in [
+        vec![1],
+        vec![2],
+    ] {
+        // alloc: Cold
+        out.extend(payload);
+    }
+}
+fn bad_sibling_arm(x: X) {
+    match x {
+        A => vec![1],
+        B => vec![2], // alloc: Cold
+    }
+}
+fn bad_later_statement() {
+    let a = vec![1];
+    let b = Vec::new(); // alloc: Cold
+}
+fn bad_across_items() {
+    let a = Box::new(x);
+}
+fn next_item() {
+    let b = Vec::new(); // alloc: Cold
+}
+"#,
+    )
+    .unwrap();
+    let sites = alloc_sites(&dir);
+    let got: Vec<_> = sites
+        .iter()
+        .map(|s| (s.line_no, s.line.trim().to_owned()))
+        .collect();
+    let expected = vec![
+        (31, "A => vec![1],".to_owned()),
+        (36, "let a = vec![1];".to_owned()),
+        (40, "let a = Box::new(x);".to_owned()),
+    ];
+    assert_eq!(
+        got,
+        expected,
+        "{:?}",
+        sites.iter().map(|s| &s.line).collect::<Vec<_>>()
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -152,6 +152,7 @@ pub fn alloc_sites(crate_dir: &Path) -> Vec<AllocSite> {
         let code_lines: Vec<&str> = code.lines().collect();
         let starts = line_starts(&code);
         let pairs = delimiter_pairs(&code);
+        let tags = tag_anchors(&raw_lines, &code_lines, &starts);
         for (i, (line, code_line)) in raw_lines.iter().zip(code_lines.iter()).enumerate() {
             let Some((pattern, col)) = alloc_pattern_at(code_line) else {
                 continue;
@@ -181,6 +182,17 @@ pub fn alloc_sites(crate_dir: &Path) -> Vec<AllocSite> {
                     continue;
                 }
             }
+            // rustfmt also moves a tag past the allocation's call to the end of the enclosing
+            // expression or statement (a struct literal's closing `}`, an if/else `};`, a method
+            // chain's tail, or the line below a `for` header's `{`). It labels that construct, not
+            // a sibling arm, field, or statement separated by `,` or `;` at the same nesting level.
+            let later = tags.partition_point(|t| t.line <= i);
+            if tags
+                .get(later)
+                .is_some_and(|tag| tag_covers(&code, &starts, &pairs, pat_end, tag))
+            {
+                continue;
+            }
             out.push(AllocSite {
                 path: path.clone(),
                 line_no: i + 1,
@@ -190,6 +202,181 @@ pub fn alloc_sites(crate_dir: &Path) -> Vec<AllocSite> {
         }
     }
     out
+}
+
+/// A valid `// alloc:` tag line: its line, and the code line and byte offset it closes.
+struct TagAnchor {
+    line: usize,
+    anchor_line: usize,
+    anchor: usize,
+}
+
+/// Every valid `// alloc:` tag in the file. A standalone tag line (rustfmt moves a trailing comment
+/// after an opening `{` onto its own line) closes the preceding code line.
+fn tag_anchors(raw_lines: &[&str], code_lines: &[&str], starts: &[usize]) -> Vec<TagAnchor> {
+    let mut tags = Vec::new();
+    for (i, line) in raw_lines.iter().enumerate() {
+        if !alloc_tag_ok(line) {
+            continue;
+        }
+        let Some(comment) = line.rfind("// alloc:") else {
+            continue;
+        };
+        if line[..comment].trim().is_empty() {
+            if let Some(k) = (0..i).rev().find(|&k| !code_lines[k].trim().is_empty()) {
+                tags.push(TagAnchor {
+                    line: i,
+                    anchor_line: k,
+                    anchor: starts[k] + raw_lines[k].len(),
+                });
+            }
+        } else {
+            tags.push(TagAnchor {
+                line: i,
+                anchor_line: i,
+                anchor: starts[i] + comment,
+            });
+        }
+    }
+    tags
+}
+
+/// Whether `site_end` lies in the construct closed by `tag`. The common enclosing delimiters are
+/// ignored as nesting; between the site and the tag's anchor, a `;` or `,` at that common level on
+/// an earlier line separates a sibling statement/field/arm (and a new item/statement keyword does the
+/// same without a separator, e.g. an adjacent `fn` item).
+fn tag_covers(
+    code: &str,
+    starts: &[usize],
+    pairs: &[(usize, usize)],
+    site_end: usize,
+    tag: &TagAnchor,
+) -> bool {
+    let site_inside = pairs
+        .iter()
+        .filter(|&&(o, c)| o < site_end && site_end <= c)
+        .count();
+    let common = pairs
+        .iter()
+        .filter(|&&(o, c)| o < site_end && site_end <= c && o < tag.anchor && tag.anchor <= c)
+        .count();
+    let mut depth = site_inside - common;
+    let bytes = code.as_bytes();
+    let mut prev = Prev::Start;
+    let mut i = site_end;
+    while i < tag.anchor {
+        let b = bytes[i];
+        if depth > 0 {
+            match b {
+                b'(' | b'[' | b'{' => depth += 1,
+                b')' | b']' | b'}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        prev = Prev::Group;
+                    }
+                }
+                _ => {}
+            }
+            i += 1;
+            continue;
+        }
+        if b.is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+        if matches!(b, b'(' | b'[' | b'{') {
+            depth += 1;
+            i += 1;
+            continue;
+        }
+        if matches!(b, b')' | b']' | b'}') {
+            prev = Prev::Group;
+            i += 1;
+            continue;
+        }
+        if b.is_ascii_alphabetic() || b == b'_' {
+            let start = i;
+            i += 1;
+            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            let tok = &code[start..i];
+            if is_statement_keyword(tok) {
+                let allowed = matches!(prev, Prev::Dot | Prev::ColonColon | Prev::As)
+                    || (tok == "if" && prev == Prev::Else)
+                    || (tok == "let" && matches!(prev, Prev::If | Prev::Else));
+                if !allowed {
+                    return false;
+                }
+            }
+            prev = match tok {
+                "else" => Prev::Else,
+                "if" => Prev::If,
+                "as" => Prev::As,
+                _ => Prev::Word,
+            };
+            continue;
+        }
+        if bytes.get(i..i + 2) == Some(b"::") {
+            prev = Prev::ColonColon;
+            i += 2;
+            continue;
+        }
+        if matches!(bytes.get(i..i + 2), Some(b"=>") | Some(b"->")) {
+            prev = Prev::Punct;
+            i += 2;
+            continue;
+        }
+        if (b == b';' || b == b',') && line_of(starts, i) < tag.anchor_line {
+            return false;
+        }
+        prev = if b == b'.' { Prev::Dot } else { Prev::Punct };
+        i += code[i..].chars().next().map_or(1, char::len_utf8);
+    }
+    true
+}
+
+fn is_statement_keyword(tok: &str) -> bool {
+    matches!(
+        tok,
+        "fn" | "struct"
+            | "enum"
+            | "union"
+            | "trait"
+            | "impl"
+            | "mod"
+            | "use"
+            | "extern"
+            | "static"
+            | "const"
+            | "type"
+            | "let"
+            | "if"
+            | "for"
+            | "while"
+            | "loop"
+            | "match"
+            | "return"
+            | "break"
+            | "continue"
+            | "pub"
+            | "macro_rules"
+            | "unsafe"
+            | "async"
+    )
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Prev {
+    Start,
+    Else,
+    If,
+    As,
+    Dot,
+    ColonColon,
+    Group,
+    Word,
+    Punct,
 }
 
 fn line_starts(text: &str) -> Vec<usize> {
@@ -206,15 +393,19 @@ fn line_of(starts: &[usize], off: usize) -> usize {
     starts.partition_point(|&s| s <= off).saturating_sub(1)
 }
 
-/// Every balanced `(`..`)` and `[`..`]` pair in code-only text, as byte offsets.
+/// Every balanced `(`..`)`, `[`..`]`, and `{`..`}` pair in code-only text, as byte offsets.
 fn delimiter_pairs(code: &str) -> Vec<(usize, usize)> {
     let mut stack: Vec<(u8, usize)> = Vec::new();
     let mut pairs = Vec::new();
     for (i, &b) in code.as_bytes().iter().enumerate() {
         match b {
-            b'(' | b'[' => stack.push((b, i)),
-            b')' | b']' => {
-                let want = if b == b')' { b'(' } else { b'[' };
+            b'(' | b'[' | b'{' => stack.push((b, i)),
+            b')' | b']' | b'}' => {
+                let want = match b {
+                    b')' => b'(',
+                    b']' => b'[',
+                    _ => b'{',
+                };
                 if let Some(pos) = stack.iter().rposition(|&(o, _)| o == want) {
                     let (_, open) = stack[pos];
                     stack.truncate(pos);
