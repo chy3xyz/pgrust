@@ -531,3 +531,21 @@ Disable host sleep (`caffeinate -dimsu` or power settings) for long regression
 runs, or have the harness detect wall-clock gaps / suspend and mark affected
 timeouts as environmental rather than product failures. This is a harness/ops
 follow-up, not a pgrust code fix.
+
+## W40 follow-up: `json` and `sysviews` diffs
+
+Status: W40 (2026-12-22), details in
+`docs/production/json-sysviews-fixes.md`.
+
+- `json`: **fixed**. Deep JSON nesting under `max_stack_depth=100kB` now
+  raises SQLSTATE 54001 `stack depth limit exceeded` with the standard HINT
+  (`crates/backend/utils/misc/stack_depth_core` native JSON stack-weight
+  calibration; unit tests in `adt_json`/`stack_depth_core`). Live rerun on the
+  W40 dev build: `json` PASS.
+- `sysviews`: **investigated, left unchanged**. The missing `Caller tuples`
+  row is because pgrust's named cursor `ORDER BY` runs through the Gravity
+  sort engine (slot regions), not the PostgreSQL-compatible pgrust
+  `tuplesort` path that creates a `Bump` context named `Caller tuples`. Live
+  rerun still shows only that one `sysviews` hunk (0 rows vs expected 1);
+  documented as an architectural/emulation divergence rather than faking a
+  context row in the view.
