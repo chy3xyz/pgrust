@@ -261,7 +261,7 @@ Validation (all crate-local, offline, locked; no workspace `--all-targets`):
 - `cargo metadata --locked --no-deps`: exit 0; `git diff --check`: exit 0.
 - `python3 scripts/ci/security_ratchet.py --check` (before: 3507/20516),
   `--update`, `--check` after (2417/19426, OK), `--self-test` (20 checks OK).
-  Only `crates/gravity/fn.unsafe_count` and totals changed in the baseline.
+  Only `crates/gravity/fn` (`unsafe_count`) and totals changed in the baseline.
 
 Next steps after W80:
 

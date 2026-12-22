@@ -349,7 +349,7 @@ Validation (offline, locked, crate-local):
   identical before/after). `--skip lints` passes all 8.
 - `cargo metadata --locked --no-deps`, `git diff --check`, and
   `security_ratchet.py --check` / `--update` / `--self-test` (20 checks)
-  passed; baseline diff touches only `crates/gravity/fn.unsafe_count` and
+  passed; baseline diff touches only `crates/gravity/fn` (`unsafe_count`) and
   totals `unsafe_count`.
 
 Remaining unsafe categories and next steps: `catalog.rs` `Addr(transmute)`
