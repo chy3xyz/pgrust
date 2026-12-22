@@ -65,6 +65,8 @@ const SLOT0: Slot = Slot {
     shelved: AtomicIsize::new(0),
 };
 const NSLOTS: usize = 1024;
+/// The shared slot's index for callers without a thread slot (see `slot_at`).
+pub(crate) const SHARED_SLOT: usize = NSLOTS;
 static SLOTS: [Slot; NSLOTS] = [SLOT0; NSLOTS];
 /// Threads past NSLOTS share this one (read-modify-write) and the exited threads' residue folds here.
 static SHARED: Slot = SLOT0;
@@ -276,9 +278,20 @@ fn bump(c: &AtomicIsize, d: isize, shared: bool) {
 
 #[inline]
 pub(crate) fn in_use(tag: Tag, d: isize) {
-    let i = crate::shelf::slot_index();
+    in_use_at(crate::shelf::slot_index(), tag, d);
+}
+
+#[inline]
+pub(crate) fn in_use_at(i: usize, tag: Tag, d: isize) {
     let s = SLOTS.get(i).unwrap_or(&SHARED);
     bump(&s.in_use[tag.idx()], d, i >= NSLOTS);
+}
+
+/// Bytes for a thread whose shelf/stats slot is gone (an exiting thread's `HeapExit::drop`, or a late
+/// pthread-key destructor after Rust TLS teardown): the shared slot needs no thread-local access.
+#[inline]
+pub(crate) fn in_use_shared(tag: Tag, d: isize) {
+    in_use_at(NSLOTS, tag, d);
 }
 
 #[inline]

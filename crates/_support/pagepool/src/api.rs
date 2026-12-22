@@ -413,13 +413,37 @@ pub unsafe fn give(p: NonNull<u8>, bytes: usize) {
 /// An emptied small-tier run (a run-bucket block) straight back to its superpage, for any class's next take.
 #[cfg_attr(not(feature = "global"), allow(dead_code))]
 pub(crate) fn give_run_home(a: usize, hint: Hint) {
+    give_run_home_to(a, hint, false);
+}
+
+/// As `give_run_home`, for a run leaving an exiting thread's heap (`HeapExit::drop`): its stats and homing
+/// never touch this thread's shelf or stats slot (Rust TLS may have destroyed them before the destructor).
+#[cfg_attr(not(feature = "global"), allow(dead_code))]
+pub(crate) fn give_run_home_exiting(a: usize, hint: Hint) {
+    give_run_home_to(a, hint, true);
+}
+
+fn give_run_home_to(a: usize, hint: Hint, exiting: bool) {
     let b = run::bucket_of(RUN, RUN).expect("the run bucket");
     if debug() || DEAD_RUNS.load(Relaxed) > 0 {
-        // SAFETY: the caller's: a live block of the run bucket taken with `hint`.
-        unsafe { give_hinted(NonNull::new_unchecked(a as *mut u8), RUN, RUN, hint) };
-        return;
+        if !exiting {
+            // SAFETY: the caller's: a live block of the run bucket taken with `hint`.
+            unsafe { give_hinted(NonNull::new_unchecked(a as *mut u8), RUN, RUN, hint) };
+            return;
+        }
+        // exiting: no shelf; revive dead runs and poison in debug, then home directly like the fast path
+        if DEAD_RUNS.load(Relaxed) > 0 {
+            undead(a, RUN, hint.tag);
+        }
+        if debug() {
+            poison(a, RUN);
+        }
     }
-    stats::in_use(hint.tag, -(RUN as isize));
+    if exiting {
+        stats::in_use_shared(hint.tag, -(RUN as isize));
+    } else {
+        stats::in_use(hint.tag, -(RUN as isize));
+    }
     central::set_link_next(a, central::NONE);
     central::home(
         Key::new(hint.class, central::bucket_slot(b)),
