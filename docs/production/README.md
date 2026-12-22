@@ -260,18 +260,27 @@ and the release/signing workflow still have no executed-run evidence here.
   fault tests/mimalloc benchmarks) are recorded in
   `docs/production/concurrency-quality-gates.md`.
 
-- **Code-level test health (W130/W132/W136):** W136 resolved the documented
+- **Code-level test health (W130/W132/W136/W138):** W136 resolved the documented
   pre-existing failures across `gravity_lowerv4` (641/641),
   `gravity_exec` (299 lib + 3 standalone + 150 suite), `gravity_hosts`
   (141 lib + all suites, including macOS physical-RAM caps and pool/reuse
   checks), `gravity_expr` (30 lib + 1 alloc + 76 suite) and
   `gravity_driver` (142 lib, 355/355 suite, listed standalone tests; macOS
   `mincore` resident checks and Linux-only reservation/`/proc`/std-Mutex
-  gates). One out-of-scope blocker remains: 5 `gravity_driver` `spill`
-  stored-build tests hit the W122 debug assertion in
-  `crates/gravity/abi/src/breaker.rs` `zero_entries` via `max_cap()` for
-  `BUILD_PARTITION` (needs a `crates/gravity/abi` fix). Ratchet baseline
-  unchanged and green.
+  gates). W138 then fixed the two remaining root causes: `gravity_abi`
+  `HashBuild::max_cap()` now returns a dense `BUILD_PARTITION`'s own `cap`
+  instead of the power-of-two table ceiling, making `gravity_driver --test
+  spill` 14/14 green; `types_nodes` registers all 41 plan variants including
+  omitted `WindowAgg`, `TidScan` and `TidRangeScan` with `as_plan()`/
+  `with_plan_mut()` regression coverage, and W136's `raw::plan_of` helper and
+  HashJoin cost mirror are removed from `gravity_exec` (exec 299 lib + 3
+  standalone + 150 suite, `gravity_abi` 5 lib + 54 breaker + 65 suite + 3
+  unwind, `types_nodes` 84, `gravity_lowerv4` 641, `gravity_hosts` 141 lib +
+  suites, `gravity_decompose` 81 lib + 2 census + 7 histogram + 9 zero-alloc
+  green). One unrelated pre-existing failure remains in
+  `gravity_decompose_suite` (`procfacts_is_the_generators_output`: stale
+  rustfmt-expanded generated `src/effects/procfacts.rs` vs generator chunking);
+  ratchet baseline unchanged and green.
 
 ## Follow-up workstreams (W13–W37)
 

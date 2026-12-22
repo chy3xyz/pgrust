@@ -1793,7 +1793,7 @@ fn plannedstmt_plan_result_field_order_match_c() {
 
 #[test]
 fn plan_node_tag_round_trips() {
-    use crate::plannodes::{PlannedStmt, Result};
+    use crate::plannodes::{PlannedStmt, Result, TidRangeScan, TidScan, WindowAgg};
     let ctx = MemoryContext::new_bump("t");
     let mcx = ctx.mcx();
 
@@ -1809,6 +1809,39 @@ fn plan_node_tag_round_trips() {
     assert!(result.as_result().is_some());
     assert!(result.as_plan().is_some());
     assert!(result.as_planned_stmt().is_none());
+
+    let mut window = Node::build::<WindowAgg>(mcx).unwrap();
+    window.plan.plan_node_id = 11;
+    window.topWindow = true;
+    let window = window.seal();
+    assert_eq!(window.node_tag(), NodeTag::T_WindowAgg);
+    assert!(window.as_window_agg().is_some());
+    assert!(window.as_plan().is_some());
+    assert_eq!(window.as_plan().unwrap().plan_node_id, 11);
+    let mut mutated = false;
+    // SAFETY: the test uniquely owns this sealed node and derives no aliases.
+    unsafe {
+        window
+            .with_plan_mut(|p| {
+                mutated = true;
+                p.plan_node_id = 12;
+            })
+            .unwrap();
+    }
+    assert!(mutated);
+    assert_eq!(window.as_plan().unwrap().plan_node_id, 12);
+
+    let mut tid = Node::build::<TidScan>(mcx).unwrap();
+    tid.scan.plan.plan_node_id = 21;
+    let tid = tid.seal();
+    assert_eq!(tid.node_tag(), NodeTag::T_TidScan);
+    assert_eq!(tid.as_plan().map(|p| p.plan_node_id), Some(21));
+
+    let mut tid_range = Node::build::<TidRangeScan>(mcx).unwrap();
+    tid_range.scan.plan.plan_node_id = 22;
+    let tid_range = tid_range.seal();
+    assert_eq!(tid_range.node_tag(), NodeTag::T_TidRangeScan);
+    assert_eq!(tid_range.as_plan().map(|p| p.plan_node_id), Some(22));
 
     let q = Node::build::<crate::parsenodes::Query>(mcx).unwrap().seal();
     assert!(q.as_plan().is_none());
@@ -4219,7 +4252,7 @@ fn node_variant_registry_is_unique_and_matches_plan_tags() {
         assert_eq!(node_tag, Some(tag), "{ty} plan tag must match NodeVariant");
         assert!(is_plan_tag(tag), "{ty} must be accepted by is_plan_tag");
     }
-    assert_eq!(PLAN_VARIANTS.len(), 38);
+    assert_eq!(PLAN_VARIANTS.len(), 41);
     for tag in [
         NodeTag::T_Query,
         NodeTag::T_PlannedStmt,

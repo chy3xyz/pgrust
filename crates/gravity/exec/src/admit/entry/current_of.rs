@@ -124,7 +124,7 @@ fn scanrelid(n: Node<'_>) -> Option<u32> {
 
 /// The outer input of a plan node (`outerPlan`).
 fn lefttree<'a>(n: Node<'a>) -> Option<Node<'a>> {
-    crate::raw::plan_of(n).and_then(|p| p.lefttree)
+    n.as_plan().and_then(|p| p.lefttree)
 }
 
 /// Every row of the plan comes from a scan that can emit its heap identity (an Append: every arm).
@@ -255,7 +255,7 @@ fn var<'m>(mcx: Mcx<'m>, varno: i32, varattno: i16, vartype: Oid) -> PgResult<No
 /// decompose subplan.rs `record_row`), so the row keeps the statement's own columns; the scan above reads the two by resno.
 fn add(mcx: Mcx<'static>, n: Node<'static>, junk: bool) -> PgResult<Option<i16>> {
     stack_depth_core::check_stack_depth()?;
-    let Some(plan) = crate::raw::plan_of(n) else {
+    let Some(plan) = n.as_plan() else {
         return Ok(None);
     };
     let (varno, at) = match n.node_tag() {
@@ -344,7 +344,7 @@ fn add(mcx: Mcx<'static>, n: Node<'static>, junk: bool) -> PgResult<Option<i16>>
 /// through the Sort / Material / Limit / Unique above it as their input's columns; the resno of the `ctid` column.
 fn no_identity<'m>(mcx: Mcx<'m>, n: Node<'m>) -> PgResult<Option<i16>> {
     stack_depth_core::check_stack_depth()?;
-    let Some(plan) = crate::raw::plan_of(n) else {
+    let Some(plan) = n.as_plan() else {
         return Ok(None);
     };
     let (ctid, toid) = if projects(n) {
