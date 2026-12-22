@@ -45,6 +45,26 @@ errors/timeouts/cancels; 5k opt-out `PGRUST_POOL_IDLE_TAIL=0` measured
 show no consistent regression, 24–72h soak remains open. Details in the W128
 section of [`idletail-5k-results.md`](idletail-5k-results.md).
 
+**W133 long-soak follow-up (2026-12-23):** added `scripts/soak/soak_long.sh`
+(24–72h orchestrator with checkpoints/status/collect) and
+`scripts/soak/linux_container_soak.sh` (disposable-cluster in-container
+launcher), fixed wrapper process self-matching in
+`connection_soak.sh` server discovery, validated them with smoke/dry-run/
+analyzer self-tests, and started a **detached 24h 5k-idle Linux soak** on a
+current `fast-profile` artifact (`postgres` SHA-256
+`8da3a44d20e5f30ab34f155e6a2a32145d39d37e1d0822df828f76927d8892ac`) in
+container `w133-soak-24h` output under
+`/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w133-soak/out-24h/`. At 37 min
+wall (~21 min active runtime; see suspension gap below) it was alive with
+5,000/5,000 connections, 5,049 threads, 0 errors/timeouts/cancels and a
+plateau of ~5,324–5,345 MB RSS / ~5,305–5,326 MB PSS = **~0.978–0.982
+MB/conn**; the 900s and 2101s checkpoints report `pass=true` at **0.9819**
+and **0.9807 MB/conn** (thin ~0.018–0.019 MB/conn margin, diagnostic slope
+−154 to −184 MB/h). A host/VM suspension gap of 960s (1140→2100s, ~31 missed
+30s samples) was detected in the wall clock — **still in progress, not a
+clean 24h PASS**; see “W133 24h Linux soak (in progress)” below for the exact
+run/collection commands and samples.
+
 All three clean legs kept the server alive with zero client errors, zero
 admission-queue timeouts, zero server errors and zero query cancels, reached
 their full connection targets (1,000 / 5,000 / 5,064) on Linux, and produced
@@ -349,6 +369,189 @@ historical Linux D4 note in `connection-scaling.md` (~6 MB/conn, measurement
 notes absent from this checkout) is not directly reproduced here; this
 fast-profile/defaults/`max_connections=6000`/`shared_buffers=16MB` short run
 measures ~2.3 MB/conn warmed at 5k, still far above target.
+
+## W133 24h Linux soak (in progress)
+
+Status: **IN PROGRESS** as of 2026-12-22T21:52Z (launched 21:15:11Z), not
+complete and not a 24h PASS. This section records the current artifact build,
+the detached container/run identity, early ramp/plateau evidence, a detected
+host/VM suspension gap, and the exact monitoring/collection path. Completion
+is scheduled ~2026-12-23T21:16Z wall (expected `long-soak-meta.json`
+`status=completed`, `container-meta.json` `soak_rc` 0 or 1); wall elapsed
+includes any VM suspend time, so check `--status` cadence/missed intervals.
+Do not quote it as stable 24h/72h evidence until that metadata and
+`summary.json` exist.
+
+### Harness additions and validation (W133)
+
+- `scripts/soak/soak_long.sh` — long-soak wrapper around
+  `connection_soak.sh` (`--duration 24h/72h`, `--checkpoint-interval`,
+  periodic stable snapshots analyzed into `checkpoints/`, `--status`,
+  `--collect`, `long-soak-meta.json`, signal forwarding). Bash 3.2-safe,
+  shellcheck clean, `--dry-run` delegates to `connection_soak.sh --dry-run`.
+- `scripts/soak/linux_container_soak.sh` — in-container disposable-cluster
+  launcher (fresh `initdb`/server, W123/W128 profile, runs `soak_long.sh`,
+  stops its own server, writes `container-meta.json`); dry-run/shellcheck
+  clean.
+- `scripts/soak/connection_soak.sh`: `collect_server_pids` now also skips
+  `soak_long.sh`/`linux_container_soak.sh` command lines so a wrapper's
+  `--pgrep-pattern` argument cannot be mistaken for a server process.
+- Validation before the long run: `soak_report.py --self-test` 6/6;
+  `shellcheck` clean on all three scripts; 12s smoke leg inside the same
+  container (108 target = 100 idle + 8 active, 1s samples, 3s checkpoints)
+  completed with `server_processes=2`, `threads=49+108=157`, PSS populated,
+  0 errors/timeouts/cancels, 7 checkpoints written, `--status` and
+  `--collect` both verified (honest FAIL at 1.459 MB/conn with exit 1;
+  collect re-ran analyzer to the same result). Smoke data lived in
+  `/tmp/w133-smoke` inside the container, not in the long-run output.
+
+### Artifact and environment
+
+- Build: Docker `rust:1.96-bookworm` (`sha256:a339861ae23e9abb272cea45dfafde21760d2ce6577a70f8a926153677902663`),
+  `cargo build --locked --profile fast-profile -p main_main -p initdb -p psql -j 12`
+  on worktree base commit `4631bbd4d71e` (fresh target, 1m33s), Rust 1.96.0;
+  staged under `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w133-soak/bin/`.
+- SHA-256: `postgres`
+  `8da3a44d20e5f30ab34f155e6a2a32145d39d37e1d0822df828f76927d8892ac`,
+  `initdb`
+  `3466cc16ca00930acc2ceeb735a82e379f1f61ff1c0490405ccb58cabbdf18e6`,
+  `psql`
+  `6f227769604a157a556ad1a96635f1ff5d9214c077d3a57abd42d8c552848f6a`
+  (`SHA256SUMS` in the same dir).
+- Container: `w133-soak-24h` (id
+  `0e5737c11bd9569ae1a161a39d7aade50d22feeb3292057c020893341f4c3465`),
+  same 18-CPU/31.36 GiB/33 GiB-swap OrbStack VM and kernel as W45/W123/W128
+  (`7.2.12-orbstack-00394-gbecdd6130068`, aarch64), `--ulimit
+  nofile=1048576:1048576`, sysctls `somaxconn=8192`,
+  `tcp_max_syn_backlog=8192`, `ip_local_port_range=10000 65000`; PG18.7
+  client tools at `/usr/lib/postgresql/18/bin`; unprivileged user `lab`.
+- Server config: fresh `initdb --no-locale --encoding UTF8 -U postgres -A
+  trust` under `/out/run/data`; `port=55432`, `listen_addresses=127.0.0.1`,
+  `max_connections=6000`, `shared_buffers=16MB`, `io_method=sync`,
+  `max_stack_depth=60000`, `log_connections=off`, `log_disconnections=off`,
+  `log_min_messages=debug1`, server `ulimit -n 1048576`, `ulimit -s 65520`,
+  `RUST_MIN_STACK=33554432`; default-on Linux Hearth idle-tail (no
+  `PGRUST_POOL_IDLE_TAIL` override), default allocator; client `ulimit -n
+  65536`.
+- Run: 5,000 idle connections, 0 active, ramp 5×15s (1k per step), hold 24h,
+  sample 30s, checkpoint 300s, thresholds `max-mb-per-conn=1.0`,
+  `max-slope-mb-per-hour=1.0`, `max-errors=0`, `max-timeouts=0`.
+- Outputs (host bind mount, writable): `/out` ->
+  `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w133-soak/out-24h/`:
+  `container.log`, `setup.log`, `run/{server.log,server.pid,initdb.log,
+  container-meta.json,soak-driver.stdout.log,soak/{samples.csv,summary.json,
+  run-meta.json,long-soak-meta.json,checkpoints/...}}`.
+
+### Early ramp/plateau samples (UTC 2026-12-22; 30s sample interval)
+
+| Elapsed | Phase | Conns / threads | RSS MB | PSS MB | Delta RSS MB/conn | Delta PSS MB/conn |
+|---|---|---|---|---|---|---|
+| 0s (baseline) | baseline | 0 / 49 | 435.90 | 407.31 | — | — |
+| 0s | ramp | 127 / 125 | 605.79 | 650.76 | 0.0340 | 0.0487 |
+| 30s | ramp | 2,118 / 2,125 | 2,581.18 | 2,593.98 | 0.4291 | 0.4373 |
+| 60s | hold | 4,108 / 4,109 | 4,526.36 | 4,516.21 | 0.8181 | 0.8218 |
+| 90s | hold | 5,000 / 5,049 | 5,518.32 | 5,488.25 | 1.0165 | 1.0162 |
+| 120s | hold | 5,000 / 5,049 | 5,504.21 | 5,474.14 | 1.0137 | 1.0134 |
+| 180s | hold | 5,000 / 5,049 | 5,511.82 | 5,481.75 | 1.0152 | 1.0149 |
+| 270s | hold | 5,000 / 5,049 | 5,477.32 | 5,455.53 | 1.0083 | 1.0096 |
+| 300s | hold | 5,000 / 5,049 | 5,481.13 | 5,459.42 | 1.0090 | 1.0104 |
+| 330s | hold | 5,000 / 5,049 | 5,469.90 | 5,448.19 | 1.0068 | 1.0082 |
+| 390s | hold | 5,000 / 5,049 | 5,343.04 | 5,324.01 | 0.9814 | 0.9833 |
+| 600s | hold | 5,000 / 5,049 | 5,348.82 | 5,330.05 | 0.9826 | 0.9845 |
+| 660s | hold | 5,000 / 5,049 | 5,321.90 | 5,303.13 | 0.9772 | 0.9792 |
+| 900s | hold | 5,000 / 5,049 | 5,335.12 | 5,317.05 | 0.9798 | 0.9820 |
+| 1140s | hold | 5,000 / 5,049 | 5,332.48 | 5,313.71 | 0.9793 | 0.9813 |
+| 2100s (after 960s gap) | hold | 5,000 / 5,049 | 5,324.17 | 5,305.40 | 0.9777 | 0.9796 |
+| 2190s | hold | 5,000 / 5,049 | 5,331.22 | 5,312.45 | 0.9791 | 0.9810 |
+
+Checkpoints (300s interval, `checkpoints/checkpoints.log`):
+
+| Checkpoint | Rows | Steady RSS MB | MB/conn | Slope MB/h (R²) | `pass` | Errors/timeouts/sampler/server/cancels |
+|---|---|---|---|---|---|---|
+| 300s | 12 | 5,511.82 | 1.0152 | 7,447.6 (0.2703) | false (memory) | 0/0/0/0/0 |
+| 600s | 21 | 5,473.33 | 1.0075 | 456.0 (0.0079) | false (memory) | 0/0/0/0/0 |
+| 900s | 32 | 5,345.43 | **0.9819** | −184.1 (0.0053) | **true** (thin margin) | 0/0/0/0/0 |
+| 2101s | 41 | 5,339.40 | **0.9807** | −153.7 (0.0120) | **true** (thin margin) | 0/0/0/0/0 |
+
+The 300s/600s slopes are dominated by the connection ramp and an early
+~130 MB step-down at ~390s (from ~5,470 MB to ~5,343 MB) inside the
+5-minute windows; they are diagnostic only. Over the loaded plateau
+(elapsed ≥300s, 33 points through 2190s), OLS RSS slope is **−116 MB/h,
+R²=0.17** — no positive creep signal in the first ~37 min wall (~21 min
+active), but this window cannot bound a 24h slope and is not leak evidence
+either way. The 900s/2101s checkpoints are `pass=true` because the
+hold-median plateau settled below the 1.0 MB/conn target, but the margin is
+only **~0.018–0.019 MB/conn (~90–95 MB RSS)**; slow creep above ~5,436 MB RSS
+for most of the run could flip `per_connection_memory` back to FAIL, and the
+final whole-hold slope/median at 24h is the gate. Observed plateau is
+~1.007–1.017 MB/conn in the first 5–6 minutes and ~0.977–0.982 MB/conn after
+~390s, lower than W128's single-burst 5k-idle 1.2031 MB/conn measured over a
+75s hold (W128's short hold captured the higher post-burst transient and/or
+ramp/artifact differences; the current run's ramp is staggered 5×15s vs
+W128's one-shot 5k burst, and the artifact also includes W129–W132). Cause is
+not isolated here and the ≤1 MB/conn target is not proven until the 24h
+summary completes.
+
+#### Host/VM suspension gap (detected, ongoing run)
+
+The 30s CSV cadence has a **960s gap from elapsed 1140s to 2100s**
+(2026-12-22T21:34:13Z → 21:50:13Z, ~15.5 min, 31 missed 30s intervals and 3
+missed 300s checkpoints). The container's monotonic process age (`ps etime`
+~20m50s at wall 21:51) was ~15 min behind wall since start, consistent with
+the OrbStack VM/host being suspended while wall time (`date +%s`) jumped.
+`soak_long.sh --status` now reports `cadence: expected_interval_s=30
+max_gap_s=960 missed_intervals~31` plus a warning, so suspension is not
+silently read as continuous runtime. The soak processes resumed cleanly
+(server alive, 5,000 connections, same 5,049 threads, memory flat ~5.33 GB,
+0 errors); the wall timer still ends ~21:16Z next day but the run will have
+~23h44m actual active runtime. Keep the run running, but treat it as
+**24h wall with a documented suspend gap**, not a clean continuous 24h/72h
+leg; for G3 exit evidence rerun on a wake-locked/dedicated Linux host or
+record `missed_intervals~0` alongside the final summary (this is the same
+host-maintenance-sleep caveat recorded for W45).
+
+Supplementary early checks (through 37 min wall / 2190s elapsed):
+`server_processes=2` (supervisor + server child), `server_alive=1`,
+`activity_ok=1`, `admission_stats_ok=1`, `conns_admission_waiting=0`; data
+dir ~39,620–39,780 kB (fresh cluster, ~160 kB growth, stable after ramp);
+server log has zero `ERROR`/`FATAL`/`PANIC`/OOM/cancel lines (only expected
+debug1 `idle memory release: allocator release done` lines, ~107 MB by 37 min
+wall / ~4 GB/day projected — host has >1.2 TiB free; monitor disk use).
+`docker logs w133-soak-24h` shows container progress lines; detailed
+driver/checkpoint lines are in `out-24h/run/soak-driver.stdout.log` and
+`checkpoints/checkpoints.log` (the current run was launched before the
+launcher switched to `tee`; future runs stream them into container stdout
+too).
+
+### Monitor and collect (exact commands)
+
+```bash
+OUT=/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w133-soak/out-24h
+docker ps --filter name=w133-soak-24h
+docker logs --tail 50 w133-soak-24h
+docker exec --user lab w133-soak-24h bash -c \
+  'cd /repo && bash scripts/soak/soak_long.sh --status --output-dir /out/run/soak'
+bash scripts/soak/soak_long.sh --status --output-dir "$OUT/run/soak"
+cat "$OUT/run/container-meta.json"        # after completion: status/soak_rc
+cat "$OUT/run/soak/long-soak-meta.json"   # status=completed, summary_file
+tail -n 20 "$OUT/run/soak/checkpoints/checkpoints.log"
+# Final/partial analysis with run-meta thresholds (after completion, or --force):
+bash scripts/soak/soak_long.sh --collect --output-dir "$OUT/run/soak"
+# Equivalent direct analyzer command:
+python3 scripts/soak/soak_report.py \
+  --csv "$OUT/run/soak/samples.csv" \
+  --summary-json "$OUT/run/soak/summary.json" \
+  --metadata "$OUT/run/soak/run-meta.json" \
+  --target-conns 5000 --max-mb-per-conn 1.0 \
+  --max-slope-mb-per-hour 1.0 --max-errors 0 --max-timeouts 0
+```
+
+If the container is still up after completion its main process is just
+tailing `/out/container.log`; inspect/archive the output, then remove it
+only when no longer needed (`docker rm -f w133-soak-24h`). A 72h G3 rerun
+uses a fresh `OUT`/run dir and `--duration 72h` (plus `--active-conns 64
+--active-query 'SELECT 1;'` for S6) per
+[`soak-and-connection-testing.md`](soak-and-connection-testing.md).
 
 ## Limitations
 

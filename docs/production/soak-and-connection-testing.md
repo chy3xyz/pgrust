@@ -8,7 +8,12 @@ harness validation on macOS arm64 (dev build) is recorded in
 [`soak-live-results.md`](soak-live-results.md); first Linux aarch64
 fast-profile short runs (1k/5k idle and 5k idle + 64 active) are recorded in
 [`soak-linux-results.md`](soak-linux-results.md). Both are short holds, not a
-24–72h soak.
+24–72h soak. W133 added `scripts/soak/soak_long.sh` (checkpoints/status/
+collect) and `scripts/soak/linux_container_soak.sh`, and started a detached
+24h 5k-idle Linux soak (`w133-soak-24h`) that is **still in progress** (early
+plateau ~0.98 MB/conn, one detected 960s host/VM suspend gap); see the W133
+section of [`soak-linux-results.md`](soak-linux-results.md) for status and
+collection commands. Do not quote it as a completed 24h/72h result.
 
 ## Why this exists
 
@@ -52,6 +57,13 @@ Files:
 - `scripts/soak/soak_report.py` — stdlib-only analyzer (linear RSS slope,
   per-connection memory estimate, threshold checks, summary JSON,
   `--self-test` with synthetic CSVs).
+- `scripts/soak/soak_long.sh` — 24–72h orchestrator around
+  `connection_soak.sh`: `--duration`, periodic stable checkpoints,
+  `--status`, `--collect`, wrapper metadata/exit propagation, `--dry-run`
+  (W133).
+- `scripts/soak/linux_container_soak.sh` — in-container disposable-cluster
+  launcher that runs `soak_long.sh` against a fresh `initdb`/server and
+  records `container-meta.json`/`server.log` (W133).
 
 The driver assumes the server is already running. It never starts/stops the
 server, never edits `postgresql.conf`/GUCs/sysctls, never writes tables, and
@@ -211,6 +223,249 @@ The analyzer skips rows without valid `rss_kb`; missing optional columns are
 reported in `notes` and do not crash it. PSS and admission/queue counters are
 optional because macOS lacks PSS and C PostgreSQL lacks the pgrust debug
 command.
+
+## Long-soak orchestration and Linux container procedure (W133)
+
+`soak_long.sh` wraps `connection_soak.sh` for multi-hour runs. It does not
+start/stop a server and does not change workload/config semantics: it passes
+the same read-only workload and thresholds through to `connection_soak.sh`,
+then adds duration handling, checkpoints, status, collection, and run
+metadata.
+
+### Orchestrator quick commands
+
+```bash
+# Dry-run only: prints wrapper plan + connection_soak prerequisite/tuning checks.
+scripts/soak/soak_long.sh --dry-run \
+  --duration 24h --idle-conns 5000 --active-conns 0 \
+  --ramp-steps 5 --ramp-interval 15 --sample-interval 30 \
+  --checkpoint-interval 300 --output-dir /var/tmp/soak-5k-24h
+
+# 24h 5k-idle run against an already-running server (fresh empty output dir).
+scripts/soak/soak_long.sh \
+  --host 127.0.0.1 --port 55432 --user postgres --db postgres \
+  --duration 24h --idle-conns 5000 --active-conns 0 \
+  --ramp-steps 5 --ramp-interval 15 --sample-interval 30 \
+  --checkpoint-interval 300 \
+  --pgrep-pattern 'postgres -D /var/lib/pgrust/soak/data' \
+  --data-dir /var/lib/pgrust/soak/data \
+  --server-log /var/lib/pgrust/soak/server.log \
+  --pg-bin /usr/lib/postgresql/18/bin \
+  --output-dir /var/tmp/soak-5k-24h
+
+# 72h G3 release-gate profile: 5k idle + 64 active read-only clients.
+scripts/soak/soak_long.sh --host 127.0.0.1 --port 55432 \
+  --user postgres --db postgres --duration 72h \
+  --idle-conns 5000 --active-conns 64 --active-query 'SELECT 1;' \
+  --ramp-steps 5 --ramp-interval 15 --sample-interval 30 \
+  --checkpoint-interval 300 \
+  --pgrep-pattern 'postgres -D /var/lib/pgrust/soak/data' \
+  --pg-bin /usr/lib/postgresql/18/bin \
+  --output-dir /var/tmp/soak-5k-64a-72h
+
+# Live progress (read-only; works from host on bind-mounted run dir too).
+scripts/soak/soak_long.sh --status --output-dir /var/tmp/soak-5k-24h
+
+# Final/partial analysis with thresholds recorded in run-meta.json.
+scripts/soak/soak_long.sh --collect --output-dir /var/tmp/soak-5k-24h
+```
+
+`--duration` and `--checkpoint-interval` accept integer seconds or `s`/`m`/
+`h`/`d` suffixes. `--output-dir` must be absent/empty in run mode (refused
+otherwise, same policy as `connection_soak.sh`); `--dry-run` writes nothing.
+
+Outputs added under `--output-dir`:
+
+- `checkpoints/latest.csv` — stable snapshot of complete rows from
+  `samples.csv` (partial trailing line dropped).
+- `checkpoints/latest.json`, `checkpoints/latest.txt` — last checkpoint
+  analysis (same `soak_report.py` thresholds as the run).
+- `checkpoints/checkpoint-NNNN.json` — retained numbered checkpoint summaries;
+  `checkpoints/checkpoints.log` — one progress line per checkpoint (elapsed,
+  rows, pass flag, steady RSS MB, peak PSS MB, MB/conn, slope/R², errors,
+  timeouts, analyzer rc).
+- `soak-long.pid`, `long-soak-command.txt`, `soak-long.driver.log` — driver
+  PID, shell-quoted invocation, and a copy of the driver log.
+- `long-soak-meta.json` — `schema=pgrust-long-soak-meta/1`, wrapper config,
+  `status` (`running`/`completed`/`aborted`/`interrupted`), `driver_pid`,
+  timestamps, `elapsed_s`, `driver_rc`, `checkpoints_written`,
+  `summary_file`.
+- `summary.json` is written by `connection_soak.sh` at completion (exit 0/1)
+  exactly as before. If the driver is killed/interrupted before that, the
+  wrapper writes `summary.partial.json` instead of overwriting a final
+  summary. `--collect` refuses while `long-soak-meta.json` says `running`
+  or the driver PID is alive unless `--force` is passed, then snapshots
+  `samples.csv` and writes/refreshes `summary.json` using the thresholds from
+  `run-meta.json`.
+- Signal handling forwards TERM/INT to the driver (which stops only its own
+  children), records `status=interrupted`/`interrupted_signal`, and exits
+  143/130. A run whose driver is not visible in the caller's PID namespace
+  (e.g. container host) is still recognized via `long-soak-meta.json`
+  `status=running`; use `docker exec` for the live PID check.
+- `--status` also reports CSV cadence (`max_gap_s`, `missed_intervals~N`) and
+  warns on gaps larger than the expected `sample_interval_s`, catching
+  host/VM suspension or sampler stalls. `elapsed_s` is wall clock, so a
+  suspended VM counts wall time without continuous soak runtime: record the
+  gap, and for clean 24h/72h evidence run on a wake-locked/dedicated host or
+  rerun if `missed_intervals` is nonzero.
+
+`connection_soak.sh` server-process discovery filters out wrapper processes
+(`soak_long.sh`, `linux_container_soak.sh`) as well as `connection_soak.sh`/
+`psql`/`pgbench`/`pgrep` so that the `--pgrep-pattern` argument passed to a
+wrapper is not mistaken for a server process (verified in a short smoke:
+`server_processes=2`, `threads=49+108=157` for 100 idle + 8 active).
+
+### Honest long-soak pass/fail criteria
+
+The analyzer thresholds and checks are unchanged by the wrapper:
+`--max-mb-per-conn 1.0` (`(hold-median RSS − baseline RSS)/1024/target_conns`),
+`--max-slope-mb-per-hour 1.0` (OLS over hold-phase samples; `R²` reported),
+`--max-errors 0`, `--max-timeouts 0`, `>=2` RSS samples, server alive in every
+sample. Supplementary manual checks remain: `server_errors_total=0`,
+`query_cancels_total=0`, `sampler_errors_total=0`, achieved connections equal
+target, stable thread count (`baseline workers + connections`), bounded disk.
+
+- **Checkpoint slopes are diagnostic, not the gate.** Early checkpoints
+  include the connection ramp/burst inside the short window; slopes can be
+  huge positive or negative and `pass=false` because `per_connection_memory`
+  already exceeds 1.0 (known floor ~1.08–1.21 MB/conn). Only the final
+  whole-run `summary.json` is the run result; a checkpoint is not leak
+  evidence either way.
+- **Do not adjust thresholds to make a run green.** With W123 default-on +
+  W128 reductions the measured floor is ~1.08 (1k) / 1.20 (5k) / 1.21
+  (5k+64) MB/conn, so `per_connection_memory` is expected to FAIL against
+  the 1.0 threshold until floor work lands (or the target is formally
+  revised and documented). A 24h/72h run passes only if ALL analyzer checks
+  pass and manual supplementary checks are clean; a long run with zero
+  errors and near-zero slope but 1.20 MB/conn is **memory gate FAIL, stability
+  evidence PASS** and must be reported that way.
+- **Slope interpretation over 24–72h:** the gate remains `slope_mb_per_hour
+  <= 1.0` (default); the unresolved RSS-creep marker historically calls for
+  tightening once a baseline exists (e.g. `<=0.5` MB/h or near-zero within
+  noise, plus `R²`/residual inspection for step changes). Report baseline,
+  steady/peak/end RSS and PSS, MB/conn, slope MB/h and MB/day, `R²`, sample
+  count, duration, and errors/timeouts/cancels. A single 24h run is one
+  sample of evidence, not 72h G3 exit; repeat 72h rows on separate boots.
+- **Collect after completion:** wait until `long-soak-meta.json` has
+  `status=completed` (or the container has exited with rc 0/1), inspect
+  `summary.json`/`checkpoints/checkpoints.log`/`server.log`, then run
+  `soak_long.sh --collect --output-dir DIR` to re-analyze with the same
+  thresholds if needed. Treat exit 1 as an honest threshold/check FAIL.
+
+### Linux container follow-up (detached 24–72h run)
+
+Build a current Linux `fast-profile` artifact outside the repo (Docker
+`rust:1.96-bookworm`, Rust 1.96.0; W128 took 77 s incremental, W133 fresh
+target 1m33s):
+
+```bash
+ART=/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w133-soak
+WT=/Users/nx3/ws_outrepo/pgrust-wt/w133-long-soak
+docker run -d --name w133-build --hostname w133-build \
+  --ulimit nofile=1048576:1048576 \
+  -v "$WT:/repo:ro" -v "$ART:/artifacts" -e CARGO_TARGET_DIR=/artifacts/target \
+  -w /repo rust:1.96-bookworm sleep infinity
+docker exec w133-build bash -c '
+  set -e; export DEBIAN_FRONTEND=noninteractive
+  apt-get update -qq && apt-get install -y --no-install-recommends \
+    build-essential pkg-config libre2-dev libssl-dev python3 procps ca-certificates
+  cd /repo && cargo build --locked --profile fast-profile \
+    -p main_main -p initdb -p psql -j 12'
+mkdir -p "$ART/bin"
+cp "$ART"/target/fast-profile/{postgres,initdb,psql} "$ART/bin/"
+cp -R "$ART"/target/fast-profile/share "$ART/bin/share"
+(cd "$ART/bin" && sha256sum postgres initdb psql > SHA256SUMS)
+```
+
+Prepare a lab container with the W123/W128 client tools and unprivileged
+user, mount the artifact read-only at `/artifacts`, the repo read-only at
+`/repo`, and the output directory writable at `/out`. The container main
+process tails `/out/container.log` so `docker logs` shows the live run:
+
+```bash
+OUT=/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w133-soak/out-24h
+mkdir -p "$OUT" && chmod 777 "$OUT"
+docker run -d --name w133-soak-24h --hostname w133-soak-24h \
+  --ulimit nofile=1048576:1048576 \
+  --sysctl net.core.somaxconn=8192 \
+  --sysctl net.ipv4.tcp_max_syn_backlog=8192 \
+  --sysctl "net.ipv4.ip_local_port_range=10000 65000" \
+  -v "$ART:/artifacts:ro" -v "$WT:/repo:ro" -v "$OUT:/out" \
+  -w /repo rust:1.96-bookworm \
+  bash -c 'while [ ! -f /out/container.log ]; do sleep 1; done; exec tail -n +1 -f /out/container.log'
+
+# Once (as root inside container): PG18.7 client + pgbench + procps/python3 + user lab.
+docker exec w133-soak-24h bash -c '
+  set -e; export DEBIAN_FRONTEND=noninteractive
+  apt-get update -qq
+  apt-get install -y --no-install-recommends ca-certificates curl gnupg procps python3 util-linux
+  install -d /usr/share/postgresql-common/pgdg
+  curl -fsSL -o /usr/share/postgresql-common/pgdg/apt.postgresql.org.asc \
+    https://www.postgresql.org/media/keys/ACCC4CF8.asc
+  echo "deb [signed-by=/usr/share/postgresql-common/pgdg/apt.postgresql.org.asc] https://apt.postgresql.org/pub/repos/apt bookworm-pgdg main" \
+    > /etc/apt/sources.list.d/pgdg.list
+  apt-get update -qq && apt-get install -y --no-install-recommends postgresql-client-18
+  cd /tmp && apt-get download postgresql-18
+  mkdir -p pgextract && dpkg-deb -x postgresql-18_*.deb pgextract
+  install -m 0755 pgextract/usr/lib/postgresql/18/bin/pgbench /usr/lib/postgresql/18/bin/pgbench
+  rm -rf pgextract postgresql-18_*.deb
+  useradd -m -s /bin/bash lab 2>/dev/null || true
+  chown -R lab:lab /out'
+
+# Dry-run first (no files written). Then start detached 24h run (or 72h).
+docker exec --user lab w133-soak-24h bash /repo/scripts/soak/linux_container_soak.sh \
+  --run-dir /out/run --artifact-dir /artifacts --repo-dir /repo \
+  --duration 24h --idle-conns 5000 --active-conns 0 \
+  --ramp-steps 5 --ramp-interval 15 --sample-interval 30 \
+  --checkpoint-interval 300 --dry-run
+docker exec -d --user lab -e SOAK_COMMIT="$(git rev-parse --short=12 HEAD)" w133-soak-24h \
+  bash -c 'bash /repo/scripts/soak/linux_container_soak.sh \
+    --run-dir /out/run --artifact-dir /artifacts --repo-dir /repo \
+    --duration 24h --idle-conns 5000 --active-conns 0 \
+    --ramp-steps 5 --ramp-interval 15 --sample-interval 30 \
+    --checkpoint-interval 300 > /out/container.log 2>&1'
+```
+
+`linux_container_soak.sh` creates a fresh cluster under `/out/run/data`
+(`initdb --no-locale --encoding UTF8 -U postgres -A trust`), starts pgrust
+with the pinned profile (`port=55432`, `listen_addresses=127.0.0.1`,
+`max_connections=6000`, `shared_buffers=16MB`, `io_method=sync`,
+`max_stack_depth=60000`, `log_connections=off`, `log_disconnections=off`,
+`log_min_messages=debug1`, server `ulimit -n 1048576`, `ulimit -s 65520`,
+`RUST_MIN_STACK=33554432`, default-on Linux Hearth `PGRUST_POOL_IDLE_TAIL`),
+runs `soak_long.sh` with client `ulimit -n 65536` and PG18.7
+`psql`/`pgbench`, then stops only its own server and writes
+`/out/run/container-meta.json` (artifact SHA-256s, config, rc, timings,
+uname/CPU/RAM, `pool_idle_tail_env=unset`, `allocator_env=unset`). For 72h
+use `--duration 72h` and a fresh `--run-dir`/host `OUT`; for the mixed D4/G3
+leg add `--active-conns 64 --active-query 'SELECT 1;'` (or pass extra
+`soak_long.sh` flags after `--`).
+
+Inspect/monitor/collect:
+
+```bash
+docker ps --filter name=w133-soak-24h
+docker logs --tail 50 w133-soak-24h
+docker exec --user lab w133-soak-24h bash -c \
+  'cd /repo && bash scripts/soak/soak_long.sh --status --output-dir /out/run/soak'
+# Host-side read-only status also works on the bind mount:
+bash scripts/soak/soak_long.sh --status --output-dir "$OUT/run/soak"
+# Completion: /out/run/soak/long-soak-meta.json status=completed and
+# /out/run/soak/summary.json exist; container-meta.json has soak_rc.
+cat "$OUT/run/container-meta.json"
+tail -n 20 "$OUT/run/soak/checkpoints/checkpoints.log"
+bash scripts/soak/soak_long.sh --collect --output-dir "$OUT/run/soak"
+```
+
+Do not kill the detached container before the hold ends; if it dies early
+(`long-soak-meta.json` still `status=running` and samples stop advancing),
+inspect `/out/run/server.log` and `/out/container.log`, then collect the
+partial CSV with `--collect --force` (writes `summary.json` from complete
+rows) and record it as an aborted/incomplete run, not a 24h pass. Container
+CPU/RAM is the shared Docker VM (no cgroup limit); 5k idle uses ~2.4k threads
+at plateau and ~6–7 GB RSS in W128, so check host free RAM before starting
+and keep the server/proxy loopback tuning above. Leave the container running
+until collection is complete; remove it only after archiving `/out`.
 
 ## Methodology
 

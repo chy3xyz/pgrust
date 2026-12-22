@@ -539,6 +539,8 @@ collect_server_pids() {
         [ -n "$cmd" ] || continue
         case "$cmd" in
             *connection_soak.sh*) continue ;;
+            *soak_long.sh*) continue ;;
+            *linux_container_soak.sh*) continue ;;
             *"/pgbench "*|"pgbench "*|*"/psql "*|"psql "*) continue ;;
             pgrep[[:space:]]*|*/pgrep[[:space:]]*|ps[[:space:]]*|*/ps[[:space:]]*) continue ;;
         esac
