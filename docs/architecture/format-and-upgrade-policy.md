@@ -179,7 +179,13 @@ suite checks the string/numeric agreement.
   `bin/pg_checksums` in release tarballs (W117; see §6 item 10). Live W120
   validation on a Linux pgrust `initdb` cluster passed `--check`, but on a
   cluster containing a `pgrcolumnar` table it failed on non-8 KiB
-  `base/.../pgrc_<oid>/*` files (`read 16 of 8192`); see §6 item 10.
+  `base/.../pgrc_<oid>/*` files (`read 16 of 8192`). W124 fixed this by
+  skipping pgrcolumnar per-table directories (`pgrc_<relfilenumber>` and
+  temporary `pgrc_t<procno>_<relfilenumber>`) while retaining heap/index page
+  validation; W124 live validation on the same Linux artifact passed both the
+  fresh cluster (950 files/2875 blocks/0 bad) and a heap + index +
+  `pgrcolumnar` DML/`pgrc_flush` clean-shutdown cluster (960 files/2884
+  blocks/0 bad); see §6 item 10.
 - UTF8 is the only accepted server encoding in v0.4; non-UTF8 databases are
   refused at `CREATE DATABASE` and connect time
   (`docs/design/carve-ratifications.md:362-393`). A stock PG 18 data directory
@@ -671,10 +677,30 @@ General rules:
     containing a `pgrcolumnar` table failed with `could not read block 0 in
     file ".../base/5/pgrc_<oid>/rowid": read 16 of 8192` because `base/`
     contains non-8 KiB pgrcolumnar part/sidecar files that the PG heap-page
-    scanner treats as relation blocks. Treat `pg_checksums` as validated for
-    heap-only pgrust clusters only; columnar-aware skipping/scanning remains
-    open. The release workflow includes a fresh-cluster `pg_checksums --check`
-    smoke on the packaged binary, but the hosted workflow has not run yet.
+    scanner treated as relation blocks. W124 fixed that by skipping
+    pgrcolumnar per-table directories (`pgrc_<relfilenumber>` and temporary
+    `pgrc_t<procno>_<relfilenumber>`, matching
+    `pgrc_format::dirlayout::parse_table_dir_name`) during `global/`, `base/`,
+    and `pg_tblspc/` traversal: `--check` no longer reads columnar manifests/
+    parts/sidecars as heap pages, `--enable` never rewrites them, and heap/
+    index relation files retain the exact 8 KiB block-size and checksum
+    validation. Columnar data integrity uses the columnar format's own CRC
+    chain and is **not** verified by `pg_checksums`; v0.3 columnar segment
+    main-fork files are not specially detected (v0.3 requires dump/restore).
+    New synthetic tests cover short/garbage columnar files, temporary and
+    tablespace directories, and `--enable` leaving columnar bytes untouched.
+    W124 live validation on the W109 Linux arm64 artifact with rebuilt tools:
+    fresh `initdb` `pg_checksums --check` PASS (950 files, 2875 blocks, 0 bad,
+    checksum version 1); after starting the server, creating heap table/index
+    and a `pgrcolumnar` table, inserting rows, running `pgrc_flush`, and clean
+    shutdown, `pg_checksums --check` PASS (960 files, 2884 blocks, 0 bad;
+    verbose output mentions no `pgrc_` path); on a copy, `--disable` then
+    `--enable --no-sync --verbose` rewrote 0 blocks, left all 10 `pgrc_*` files
+    SHA-256-identical, and a follow-up `--check` PASSed. Treat `pg_checksums`
+    as validated for heap/index page checksums with columnar directories
+    skipped, not as a columnar data checker. The release workflow includes a
+    fresh-cluster `pg_checksums --check` smoke on the packaged binary, but the
+    hosted workflow has not run yet.
     The packaged `pg_waldump` CLI (`crates/bin/pg_waldump`; package
     `pg_waldump_cli`, built with `cargo build --locked -p pg_waldump_cli`)
     provides PG18-compatible WAL decoding/display over the landed
@@ -705,10 +731,27 @@ General rules:
     directory: `--limit 1` listed the first `CHECKPOINT_SHUTDOWN` record and
     `--stats --limit 25` succeeded (records include pgrust `pgrc`), but the
     unbounded to-end `--stats` read reported `invalid record length ... got 0`
-    at the zeroed WAL tail and exited 1 (release smoke therefore uses bounded
-    `--limit` reads). Remaining: resolve end-of-WAL/zero-tail handling (or
-    always bound reads), add a pgrust/native WAL cross-verification drill, and
-    fix `pg_checksums` handling of `pgrcolumnar` files.
+    at the zeroed WAL tail and exited 1. W124 added an explicit pgrust
+    end-of-WAL extension: when a decode stops after the last record because
+    every remaining byte from `EndRecPtr` through the requested range end
+    (explicit `--end`/positional segment end, or end of the current segment)
+    is zero, the scan ends cleanly with exit 0 after printing all records/
+    statistics. Nonzero trailing bytes, missing/truncated segments, corrupt
+    headers/CRCs, and other decode errors still produce the PostgreSQL 18
+    error and exit 1; `--follow` still waits. Official PostgreSQL 18.7
+    `pg_waldump` instead reports `invalid record length ... got 0` and exits 1
+    on a stock cluster's zeroed tail, so this is a declared pgrust difference
+    (and `--end`/`--limit` bounded runs remain byte-compatible). Synthetic
+    tests cover clean zero-tail listing/stats/positional/unbounded runs and
+    reject a nonzero byte after the tail. W124 live validation on the W109
+    Linux arm64 artifact with rebuilt tools: fresh cluster `--limit 1`, `--stats
+    --limit 10`, unbounded `--stats`, and unbounded record listing all exited 0
+    with empty stderr (fresh unbounded 24,833 records; after heap/index +
+    `pgrcolumnar` DML/`pgrc_flush`/clean shutdown, 25,235 records including 13
+    `pgrc` records); `--rmgr=list` still includes `pgrc`; preflight reported
+    packaged `pg_checksums`/`pg_waldump` availability/version PASS. Remaining:
+    add a pgrust/native WAL cross-verification or replay drill and columnar
+    data-integrity verification beyond the format CRCs.
 11. **Cluster-wide logical upgrade:** per-database `pg_dump`/`pg_restore` does
     not restore roles/globals, tablespaces, database-level owners/ACLs/settings,
     replication slots/subscriptions, or cross-database snapshot consistency.

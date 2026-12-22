@@ -190,6 +190,32 @@ verify. It is not a verification pass.
   compaction, fsync/power loss, archive retention/backlog/offsite/encryption,
   x86_64/release, and scheduled CI remain open; see
   `docs/production/pitr-pgrust-live-results.md`.
+- W124 update: fixed two offline-tool correctness gaps and re-ran the W120 live
+  Linux validation with rebuilt workspace binaries on the W109 arm64 artifact:
+  `pg_checksums` now skips pgrust `pgrcolumnar` per-table directories
+  (`pgrc_<relfilenumber>`, temporary `pgrc_t<procno>_<relfilenumber>`) instead
+  of treating their manifests/parts/sidecars/rowid files as 8 KiB heap pages,
+  preserving heap/index block validation and never rewriting columnar files in
+  `--enable`; live results: fresh cluster `--check` PASS (950 files/2875
+  blocks/0 bad), heap + index + `pgrcolumnar` DML/`pgrc_flush` clean-shutdown
+  cluster `--check` PASS (960 files/2884 blocks/0 bad, verbose mentions no
+  `pgrc_` path), and a copy disable/enable round-trip rewrote 0 blocks while
+  all 10 `pgrc_*` files stayed SHA-256-identical and rechecked PASS. Synthetic
+  tests cover short/garbage columnar files, temporary/tablespace directories,
+  and `--enable` byte preservation. `pg_waldump` now treats an all-zero
+  trailing WAL range after the last record as clean end-of-WAL (exit 0) while
+  retaining PG18 errors (exit 1) for nonzero trailing bytes, missing/truncated
+  segments, and corrupt records; official PG18.7 exits 1 with `invalid record
+  length ... got 0` on a stock zeroed tail, so the clean tail is a declared
+  pgrust difference. Live results: fresh cluster bounded `--limit 1`/`--stats
+  --limit 10` and unbounded `--stats`/record listing all exit 0 with empty
+  stderr (24,833 records); after heap+columnar DML/`pgrc_flush`/clean shutdown
+  bounded and unbounded reads exit 0 with empty stderr (25,235 records, 13
+  `pgrc`); synthetic tests cover clean tail plus a nonzero trailing byte that
+  must still fail. Remaining: `pg_checksums` does not verify columnar format
+  CRCs and does not detect v0.3 columnar segment files (v0.3 requires
+  dump/restore); no pgrust/native WAL cross-verification/replay drill; hosted
+  release workflow/preflight with packaged binaries still unexecuted.
 - W87 update: fixed three pre-existing code-level test failures: `gravity_fn`
   `t_tiers::lints` (rustfmt-moved allocation tags accepted within the
   allocation's balanced expression, generator tags after rustfmt, hand-written

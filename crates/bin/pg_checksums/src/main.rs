@@ -20,6 +20,13 @@
 //! - `--sync-method=syncfs` is rejected with the same message as a
 //!   PostgreSQL build without `HAVE_SYNCFS`; `fsync` (the default) walks and
 //!   fsyncs the data directory like `sync_pgdata(..., true)`.
+//! - pgrust `pgrcolumnar` per-table directories (`pgrc_<relfilenumber>` and
+//!   temporary `pgrc_t<procno>_<relfilenumber>`) store columnar manifests,
+//!   parts, sidecars, and row-ID state, not fixed-size heap pages (they use
+//!   the columnar format's own CRCs). They are skipped during directory
+//!   traversal so `--check` does not interpret them as relation blocks and
+//!   `--enable` never rewrites them; heap/index relation files retain the
+//!   exact PostgreSQL page-size and checksum validation below.
 //! - No unsafe code or libc calls are used; OS error text is derived from
 //!   `std::io::Error` with Rust's ` (os error N)` suffix removed.
 
@@ -172,6 +179,39 @@ fn skipfile(name: &str) -> bool {
         }
     }
     false
+}
+
+/// True if `name` is a pgrcolumnar per-table directory: `pgrc_<n>` for a
+/// permanent relation or `pgrc_t<procno>_<n>` for a temporary relation.
+/// Mirrors `pgrc_format::dirlayout::parse_table_dir_name` (strict canonical
+/// decimal numbers, no leading zeroes) without pulling the backend format
+/// crate into this frontend tool. These flat directories hold columnar
+/// manifests, parts, sidecars, and row-ID counters rather than 8 KiB heap
+/// pages.
+fn is_pgrcolumnar_table_dir(name: &str) -> bool {
+    fn decimal_u64(s: &str) -> Option<u64> {
+        if s.is_empty() || (s.len() > 1 && s.starts_with('0')) {
+            return None;
+        }
+        if !s.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        s.parse().ok()
+    }
+    let Some(rest) = name.strip_prefix("pgrc_") else {
+        return false;
+    };
+    if let Some(temp) = rest.strip_prefix('t') {
+        let Some((procno, relfilenumber)) = temp.split_once('_') else {
+            return false;
+        };
+        decimal_u64(procno)
+            .and_then(|v| u32::try_from(v).ok())
+            .is_some()
+            && decimal_u64(relfilenumber).is_some()
+    } else {
+        decimal_u64(rest).is_some()
+    }
 }
 
 /// C atoi() enough for relation segment suffixes (leading whitespace, optional
@@ -746,6 +786,12 @@ fn scan_directory(ctx: &mut Context, basedir: &str, subdir: &str, sizeonly: bool
                 scan_file(ctx, &fn_path, segmentno);
             }
         } else if ft.is_dir() || ft.is_symlink() {
+            // pgrcolumnar table directories are siblings of the relation's
+            // (empty) main fork: columnar parts/metadata live inside and do
+            // not use heap page headers or pg_checksums page checksums.
+            if is_pgrcolumnar_table_dir(&name) {
+                continue;
+            }
             if subdir.starts_with(PG_TBLSPC_DIR) {
                 let version_path = format!("{fn_path}/{TABLESPACE_VERSION_DIRECTORY}");
                 if let Err(e) = std::fs::symlink_metadata(&version_path) {
@@ -1094,6 +1140,40 @@ mod tests {
         assert!(!skipfile("pg_control.1"));
         assert!(!skipfile("12345"));
         assert!(!skipfile("12345_fsm"));
+    }
+
+    #[test]
+    fn pgrcolumnar_table_dir_names_match_format_crate() {
+        for good in [
+            "pgrc_0",
+            "pgrc_16393",
+            "pgrc_18446744073709551615",
+            "pgrc_t0_16393",
+            "pgrc_t7_1",
+            "pgrc_t4294967295_42",
+        ] {
+            assert!(is_pgrcolumnar_table_dir(good), "{good}");
+        }
+        for bad in [
+            "",
+            "pgrc_",
+            "pgrc_016393",
+            "pgrc_16393_fsm",
+            "pgrc_abc",
+            "pgrc_t",
+            "pgrc_t3",
+            "pgrc_t3_",
+            "pgrc_t03_1",
+            "pgrc_t_1",
+            "pgrc_t4294967296_1",
+            "pgrc_t1_016393",
+            "pgrc_t1_1_2",
+            "16393",
+            "12345",
+            "pgrc_notatable",
+        ] {
+            assert!(!is_pgrcolumnar_table_dir(bad), "{bad}");
+        }
     }
 
     #[test]
