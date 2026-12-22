@@ -12,8 +12,9 @@ name: Concurrency quality gates
 # shellcheck / actionlint; the W72-extended lanes have not yet been
 # dispatched on GitHub Actions. Hosted x86_64 Linux timings, Docker image
 # pulls, and runner time limits for the extended lanes remain unvalidated
-# until dispatch. No secrets are required; network access fetches cargo
-# crates and the in-container rust-src component.
+# until dispatch. W73 fixed shuttle_r1 and promoted it into the shuttle gate
+# (5 -> 6 pagepool models). No secrets are required; network access fetches
+# cargo crates and the in-container rust-src component.
 
 on:
   schedule:
@@ -74,8 +75,8 @@ jobs:
           {
             echo "### Concurrency quality gates: loom + shuttle (${OUTCOME:-unknown})"
             echo ""
-            echo "- Lanes: \`loom\` (waiter 25 + loom_litmus 1, fdnb 2, pgrc_marks 7, pagepool fast subset 6 = 41 tests) and \`shuttle\` (pagepool claim/dead/retag/shed/shelf = 5 tests)."
-            echo "- Excluded: \`shuttle-r1\` is a separate known deterministic failure reproducer (run \`--lane shuttle-r1\` to reproduce); slow pagepool loom tests and static-blocked loom crates (\`latch\`, \`pg_barrier\`, \`pgrc_read\`, \`runtime\`, \`pgrc_write\`) are documented gaps."
+            echo "- Lanes: \`loom\` (waiter 25 + loom_litmus 1, fdnb 2, pgrc_marks 7, pagepool fast subset 6 = 41 tests) and \`shuttle\` (pagepool claim/dead/retag/shed/shelf/r1 = 6 tests)."
+            echo "- \`shuttle-r1\` is no longer a known failure (W73 fixed the non-Linux inline fallback to use counted \`return_warm_now\`); it is included in the shuttle gate, and \`--lane shuttle-r1\` runs that model alone. Slow pagepool loom tests and static-blocked loom crates (\`latch\`, \`pg_barrier\`, \`pgrc_read\`, \`runtime\`, \`pgrc_write\`) are documented gaps."
             echo "- Not run here: Miri (\`miri\` job), ASan/TSan (\`sanitizers\` job), UBSan (documented-only GAP: rustc 1.96.0 has no \`-Zsanitizer=undefined\`)."
             echo "- Evidence/blockers: \`docs/production/concurrency-quality-gates.md\`."
           } >> "$GITHUB_STEP_SUMMARY"
