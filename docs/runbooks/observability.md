@@ -62,11 +62,15 @@ Owned elsewhere (handoff pointers, not duplicated here):
 > `pgrust: admission stats` NOTICE lines for `pgrust_connection_queue_depth`).
 > Metrics stay absent (alerts silent) until the corresponding source is
 > enabled/configured; see §8 and `deploy/monitoring/README.md`. Queries and
-> scripts were verified against source/catalog, synthetic artifacts, and a
-> local temporary mTLS mock server; **no live pgrust server, exporter, or
-> Prometheus was run** as part of W5/W13/W20. Run
-> `deploy/monitoring/queries.sql`/`metrics_queries.sql` on a scratch server
-> before depending on optional views/extensions.
+> scripts were originally verified against source/catalog, synthetic
+> artifacts, and a local temporary mTLS mock server (W5/W13/W20). A live
+> Linux aarch64 validation (W58, 2026-12-22) then exercised a pgrust 0.4-beta
+> server with `postgres_exporter` 0.21.1, Prometheus/promtool 3.17.0,
+> `healthcheck.sh`, the watcher, and the opt-in `instance_aux` mTLS bridge;
+> results and exact commands are in
+> `docs/production/observability-live-results.md`. Still run
+> `deploy/monitoring/queries.sql`/`metrics_queries.sql` on your own scratch
+> server before depending on optional views/extensions or replication.
 
 ---
 
@@ -981,7 +985,8 @@ config, report-wrapper examples, and the per-alert source table live in
 
 `deploy/monitoring/postgres_exporter.yml` is a `postgres_exporter` custom-query
 file passed with `--extend.query-path` (legacy/deprecated upstream option but
-still supported in v0.11.x/v0.15+; it is **not** the `--config.file` auth YAML).
+still supported in v0.11.x and live-tested in v0.21.1 on 2026-12-22; it is
+**not** the `--config.file` auth YAML).
 Metric names are `<query_key>_<column>` with the first `pg` in the key replaced
 by `--metric-prefix` (keep the default `pg`); every key starts with `pgrust_`,
 so exposed names match `alerts.yml` exactly. `metrics_queries.sql` contains the
@@ -999,8 +1004,13 @@ same read-only SQL for manual verification.
 | `pgrust_wal_archiver_failing` | `pg_stat_archiver` vs `archive_mode` → `PgrustWalArchiverFailing` |
 
 Grant the exporter role `pg_read_all_stats` (or connect as `postgres` over the
-local socket). `pg_stat_wal_receiver.conninfo` is never selected. Use
-`--datasource.pass-file`/peer auth, not credentials in argv. Keep the
+local socket). `pg_stat_wal_receiver.conninfo` is never selected. In
+`postgres_exporter` 0.21.1 select the role with `--datasource.user-file`
+(alone, the URI defaults to the exporter OS user, e.g. `nobody` in the
+container image) and use `--datasource.pass-file`/peer auth, not credentials
+in argv; `--datasource.uri` is `host:port/dbname` (no `postgresql://` scheme).
+Confirm the custom query file loaded via
+`pg_exporter_user_queries_load_error{filename="..."} == 0`. Keep the
 Prometheus scrape job named `pgrust` so `PgrustInstanceDown`'s
 `up{job="pgrust"}` matches.
 
@@ -1142,7 +1152,11 @@ or standard `node_exporter`/`up` metrics; see `deploy/monitoring/README.md` §4.
   dashboards/recording rules. `postgres_exporter.yml` and the watcher must be
   run alongside externally installed `postgres_exporter` and `node_exporter`
   (textfile collector). `postgres_exporter --extend.query-path` is deprecated
-  upstream; confirm the pinned exporter version still supports it.
+  upstream (tested with 0.21.1 on 2026-12-22; live results in
+  `docs/production/observability-live-results.md`); confirm the pinned exporter
+  version still supports it. Live validation covered one primary; real
+  standby replication metrics, external node_exporter scrape, alert
+  notification and dashboards remain to verify in deployment.
 - **No default HTTP health endpoint.** Cross-reference:
   `docs/runbooks/operations.md` §9 states there is no built-in HTTP health
   endpoint; that is true for default config. `pgrust.instance_aux` is opt-in,

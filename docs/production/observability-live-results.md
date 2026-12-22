@@ -1,0 +1,413 @@
+# Observability stack live validation results (W58)
+
+Status: local Linux **aarch64** Docker validation, 2026-12-22. This records the
+first live run of the `deploy/monitoring/` observability stack against a real
+pgrust server: `healthcheck.sh --json`, `promtool` rule/config validation,
+`postgres_exporter` custom SQL metrics, a Prometheus scrape/query/rule-load,
+the Python watcher (live healthcheck/log/admission-stats plus synthetic
+crash/report/TLS fixtures), and the opt-in `pgrust.instance_aux` mTLS bridge
+against a live `/v1/status` endpoint. pgrust remains `v0.4-beta` and is not
+recommended for production use.
+
+No Rust source, SQL query, alert expression, watcher/bridge script, or test was
+changed by this validation. Only documentation/comment fixes were needed
+(see [Fixes](#fixes-applied)).
+
+## Environment
+
+| Item | Value |
+|---|---|
+| Host | macOS arm64 (`Darwin 27.2.0`, Docker 29.8.2) |
+| Server container | `postgres:18` (`sha256:5bf055c7e002b432aea71501b03b09c53097f68e4456a87529efb48637fae579`), Debian GNU/Linux 13 (trixie), glibc 2.41, arm64 |
+| pgrust artifact | `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/full-fast-profile/` (`postgres` sha256 `d01825e02a94eba50b59794a1061f39333311f84fd3892c8ccb3c10a683c5851`, `initdb` `fc48998e...`, `psql` `cba36f45...`), copied read-only into `/opt/pgrust/{bin,share}` |
+| pgrust version | `pgrust 0.4-beta (PostgreSQL 18.6 compatible)` on `aarch64-unknown-linux-gnu`; `initdb (pgrust) 18.6`; `psql (PostgreSQL) 18.6 (pgrust)` |
+| Prometheus / promtool | `prom/prometheus:latest` (`sha256:a6f2ddb4d32d78318cb4b13444db5bc15121785be19b74599ae1067a9a20761c`), Prometheus/promtool **3.17.0** (go1.27.4, linux/arm64) |
+| postgres_exporter | `prometheuscommunity/postgres-exporter:latest` (`sha256:3b8e05a84282cd1199ad2fb6c66f362738bf4c68c1547d8f4226a34a7dd6d8d7`), **0.21.1** (go1.27.4, linux/arm64) |
+| Container tools | Python 3.13.5, OpenSSL 3.5.10, curl, bash/coreutils |
+| Repo mount | `/Users/nx3/ws_outrepo/pgrust-wt/w58-observability-live` mounted read-only at `/repo` |
+| Cargo/Rust | Not used; no build performed |
+
+Runtime setup in the disposable container:
+
+```sh
+# as root in w58-pgrust
+apt-get update && apt-get install -y --no-install-recommends python3 curl ca-certificates
+su -s /bin/bash postgres -c \
+  "PGRUST_PGSHAREDIR=/opt/pgrust/share /opt/pgrust/bin/initdb \
+   -D /tmp/pgrust-data --no-locale --encoding UTF8 -U postgres -A trust"
+
+# as postgres
+export PGRUST_PGSHAREDIR=/opt/pgrust/share
+export RUST_MIN_STACK=33554432
+ulimit -s 65520
+/opt/pgrust/bin/postgres -D /tmp/pgrust-data \
+  -c listen_addresses='*' -c port=5432 \
+  -c unix_socket_directories=/tmp/pgrust-run \
+  -c io_method=sync -c max_stack_depth=60000 -c shared_buffers=16MB \
+  -c logging_collector=off -c log_min_duration_statement=0 \
+  -c log_line_prefix='%m [%p] ' \
+  -c pgrust.instance_aux=on \
+  -c pgrust.instance_aux_listen=127.0.0.1:9432 \
+  -c pgrust.instance_aux_cert_file=/tmp/pgrust-aux-tls/aux-server.crt \
+  -c pgrust.instance_aux_key_file=/tmp/pgrust-aux-tls/aux-server.key \
+  -c pgrust.instance_aux_ca_file=/tmp/pgrust-aux-tls/ca.crt \
+  -c pgrust.instance_aux_admin_identities=pgrust-controller \
+  -c pgrust.instance_aux_cluster=w58-main \
+  -c pgrust.instance_aux_instance=w58-main-1 \
+  -c pgrust.instance_aux_incarnation=1
+```
+
+`initdb` produced `data_checksums=on`, `archive_mode=off`. A disposable
+`host all all 0.0.0.0/0 trust` line was appended to `pg_hba.conf` (reloaded via
+`SELECT pg_reload_conf()`) so the exporter container could reach pgrust over
+the Docker network. The mTLS test PKI was generated with OpenSSL: CA +
+`localhost`/`127.0.0.1` server cert (EKU serverAuth) + `pgrust-monitor` client
+cert with DNS SAN (EKU clientAuth). These are disposable test settings, not
+deployment recommendations.
+
+## Results summary
+
+| Check | Result | Evidence |
+|---|---|---|
+| Live pgrust server + `healthcheck.sh --json` (process/socket/SQL/data-dir/disk + `--check-replication --check-archiver --ssl-cert`) | **PASS** | exit 0, `"status": "healthy"`, 0 critical / 0 warning; replication ok (primary, no standbys), archiver skip (`archive_mode=off`), disk_inodes skip not reported, ssl_cert ok |
+| `promtool check rules deploy/monitoring/alerts.yml` | **PASS** | `SUCCESS: 39 rules found` (promtool 3.17.0) |
+| `promtool check config` on example config with alerts rule file | **PASS** | config valid; 1 rule file, 39 rules |
+| `postgres_exporter` 0.21.1 with `--extend.query-path=.../postgres_exporter.yml` | **PASS** | `pg_up 1`; `pg_exporter_user_queries_load_error{filename=".../postgres_exporter.yml"} 0`; 10 `pgrust_*` samples / 8 distinct names; no SQL errors |
+| Least-privilege role `pgrust_monitor` + `GRANT pg_read_all_stats` running `metrics_queries.sql` and exporter | **PASS** | psql `ON_ERROR_STOP=1` exit 0; exporter same series with `pg_up 1` |
+| Live Prometheus 3.17.0 scrape/query/rule load | **PASS** | target `job=pgrust` `up`; `up{job="pgrust"} == 1`; API queries return the exporter series; `/api/v1/rules` shows 39 rules in 7 groups |
+| Watcher `--once` (live healthcheck + live server log + live admission-stats NOTICE + synthetic crash/report/TLS fixtures) | **PASS** (1 promtool style lint) | exit 0; 42 samples / 24 names, all parsed; `pgrust_healthcheck_exit_code 0`, `pgrust_connection_queue_depth 0`, counters backfilled then deduped on rerun |
+| Aux bridge `--once` mTLS live `/v1/status` | **PASS** (2 promtool style lints) | `curl` 200 JSON; bridge exit 0; 25 samples / 25 names, all parsed; `up 1`, `ready 1`, `fenced 0`, `crash_restart 0`, TLS expiry present |
+| `promtool check metrics` on exporter `/metrics` | **PASS for `pgrust_*`** | custom `pgrust_*` series have no lint errors; default `pg_*` emulated collectors emit upstream naming lint warnings (exit 3 overall, not caused by this config) |
+| `queries.sql` (broader optional SQL) | **SKIP** | Contains optional `pg_stat_statements`/memory-broker-view sections requiring preload/on-demand setup; not required for the alert metrics |
+| External `node_exporter` scrape/textfile collection, systemd units, dashboards, alert notification | **SKIP** | Not deployed in this validation |
+| Real standby replication metrics (`pgrust_replication_lag_seconds`, `pgrust_wal_receiver_connected`) | **SKIP** | Disposable server is a primary with no standbys; expected absence confirmed |
+
+## Exact validation commands and outputs
+
+### 1. Healthcheck live
+
+```sh
+docker exec -u postgres w58-pgrust bash -c '
+  export PGRUST_PGSHAREDIR=/opt/pgrust/share
+  /repo/deploy/monitoring/healthcheck.sh --json \
+    --data-dir /tmp/pgrust-data --socket-dir /tmp/pgrust-run --port 5432 \
+    --user postgres --database postgres --psql /opt/pgrust/bin/psql \
+    --check-replication --check-archiver --ssl-cert /tmp/pgrust-certs/server.crt \
+    --cert-warn-days 10 --cert-crit-days 3'
+```
+
+Output excerpt (exit 0):
+
+```json
+{
+  "status": "healthy",
+  "exit_code": 0,
+  "critical": 0,
+  "warning": 0,
+  "checks": [
+    {"name": "process", "status": "ok", "detail": "pid 3538 alive (postgres)"},
+    {"name": "transport", "status": "ok", "detail": "unix socket /tmp/pgrust-run/.s.PGSQL.5432 exists"},
+    {"name": "sql", "status": "ok", "detail": "SELECT 1 succeeded via unix socket /tmp/pgrust-run as postgres/postgres"},
+    {"name": "data_dir", "status": "ok", "detail": "data directory /tmp/pgrust-data writable"},
+    {"name": "disk_used", "status": "ok", "detail": "filesystem 4% used; thresholds 80%/90%"},
+    {"name": "disk_inodes", "status": "skip", "detail": "inode usage not reported for /tmp/pgrust-data"},
+    {"name": "replication", "status": "ok", "detail": "primary: no standbys connected (pg_stat_replication empty)"},
+    {"name": "archiver", "status": "skip", "detail": "archive_mode=off; archiver not configured"},
+    {"name": "ssl_cert", "status": "ok", "detail": "certificate /tmp/pgrust-certs/server.crt valid for at least 10 days"}
+  ]
+}
+```
+
+### 2. promtool rules/config
+
+```sh
+docker run --rm -v "$REPO":/repo:ro --entrypoint /bin/promtool \
+  prom/prometheus:latest check rules /repo/deploy/monitoring/alerts.yml
+# Checking /repo/deploy/monitoring/alerts.yml
+#   SUCCESS: 39 rules found
+
+docker run --rm -v "$REPO":/repo:ro -v "$tmp":/cfg:ro --entrypoint /bin/promtool \
+  prom/prometheus:latest check config /cfg/prometheus.yml
+# Checking /cfg/prometheus.yml
+#   SUCCESS: 1 rule files found
+#  SUCCESS: /cfg/prometheus.yml is valid prometheus config file syntax
+# Checking /repo/deploy/monitoring/alerts.yml
+#   SUCCESS: 39 rules found
+```
+
+### 3. postgres_exporter live against pgrust
+
+```sh
+printf 'pgrust_monitor\n' > "$tmp/user"
+docker run -d --name w58-exporter --network w58-obs \
+  -v "$REPO":/repo:ro -v "$tmp":/auth:ro -p 127.0.0.1:19187:9187 \
+  prometheuscommunity/postgres-exporter:latest \
+  --extend.query-path=/repo/deploy/monitoring/postgres_exporter.yml \
+  --datasource.uri=w58-pgrust:5432/postgres?sslmode=disable \
+  --datasource.user-file=/auth/user \
+  --web.listen-address=:9187
+```
+
+Exporter log notes: `The extended queries.yaml config is DEPRECATED`
+(expected for `--extend.query-path`), and a benign WARN about the default
+`postgres_exporter.yml` `--config.file` not existing. It reported
+`Semantic version changed ... from=0.0.0 to=18.6.0`.
+
+Exported `pgrust_*` samples (final scrape, 10 samples / 8 names; label
+`server="w58-pgrust:5432"` on all):
+
+```text
+pg_up 1
+pg_exporter_user_queries_load_error{filename="/repo/deploy/monitoring/postgres_exporter.yml",hashsum="51c37f8db562f86d2f537123d2f89b909c4b57c1f6ee17b17abc8c398fcce28d"} 0
+pgrust_active_queries_over_60s{server="w58-pgrust:5432"} 0
+pgrust_admission_gate_waiters{server="w58-pgrust:5432"} 0
+pgrust_checksum_failures_total{datname="postgres",server="w58-pgrust:5432"} 0
+pgrust_checksum_failures_total{datname="template0",server="w58-pgrust:5432"} 0
+pgrust_checksum_failures_total{datname="template1",server="w58-pgrust:5432"} 0
+pgrust_connections_current{server="w58-pgrust:5432"} 2
+pgrust_connections_max{server="w58-pgrust:5432"} 100
+pgrust_replication_expected_standbys{server="w58-pgrust:5432"} 0
+pgrust_replication_streaming_standbys{server="w58-pgrust:5432"} 0
+pgrust_wal_archiver_failing{server="w58-pgrust:5432"} 0
+```
+
+`pgrust_wal_receiver_connected` (primary-only) and
+`pgrust_replication_lag_seconds` (no rows in empty `pg_stat_replication`) were
+absent by design. `pgrust_admission_gate_waiters` and
+`pgrust_active_queries_over_60s` returned rows with 0.
+
+Manual SQL verification (`metrics_queries.sql`) succeeded with
+`ON_ERROR_STOP=1` as both `postgres` and the least-privilege role:
+
+```sql
+CREATE ROLE pgrust_monitor LOGIN;
+GRANT pg_read_all_stats TO pgrust_monitor;
+```
+
+```sh
+/opt/pgrust/bin/psql -X -v ON_ERROR_STOP=1 -h /tmp/pgrust-run -p 5432 \
+  -U pgrust_monitor -d postgres -f /repo/deploy/monitoring/metrics_queries.sql
+```
+
+All 8 queries returned expected result sets (connections `2 | 100`, waiters 0,
+over_60s 0, checksum failures 3 databases with 0, replication lag empty,
+streaming/expected `0 | 0`, wal receiver empty, archiver failing 0). No SQL
+errors and no query/config changes were required.
+
+### 4. Prometheus live scrape/query/rule load
+
+Prometheus 3.17.0 started with the example scrape config (`rule_files:
+/repo/deploy/monitoring/alerts.yml`, `job_name: pgrust` targeting
+`w58-exporter:9187`). API checks:
+
+```text
+/api/v1/targets -> pgrust pgrust-main up http://w58-exporter:9187/metrics (no lastError)
+/api/v1/query?query=up{job="pgrust"} -> up{job="pgrust",instance="pgrust-main"} 1
+pgrust_connections_current 1 ['2']
+pgrust_connections_max 1 ['100']
+pgrust_admission_gate_waiters 1 ['0']
+pgrust_active_queries_over_60s 1 ['0']
+pgrust_checksum_failures_total 3 ['0', '0', '0']
+pgrust_wal_archiver_failing 1 ['0']
+pgrust_replication_streaming_standbys 1 ['0']
+pgrust_replication_expected_standbys 1 ['0']
+/api/v1/rules -> 39 rules in 7 groups
+```
+
+### 5. Watcher live run
+
+The watcher was run as `postgres` with live healthcheck execution, the live
+server log (`log_min_duration_statement=0`), a live admission-stats NOTICE
+captured from `psql -c 'pgrust: admission stats'`, synthetic crash artifacts,
+report files (one failed PITR report), and a temporary self-signed cert for
+`--tls-cert`:
+
+```sh
+docker exec -u postgres w58-pgrust bash -c '
+  cd /repo
+  export PGRUST_PGSHAREDIR=/opt/pgrust/share
+  deploy/monitoring/pgrust_metrics_watcher.sh --once \
+    --output /tmp/pgrust-monitor/pgrust_watcher.prom \
+    --state-file /tmp/pgrust-monitor/state.json \
+    --data-dir /tmp/pgrust-data --log-dir /tmp/pgrust-logs \
+    --artifact-dir /tmp/pgrust-artifacts --report-dir /tmp/pgrust-reports \
+    --healthcheck-script /repo/deploy/monitoring/healthcheck.sh \
+    --healthcheck-arg=--data-dir=/tmp/pgrust-data \
+    --healthcheck-arg=--socket-dir=/tmp/pgrust-run \
+    --healthcheck-arg=--port=5432 \
+    --healthcheck-arg=--user=postgres \
+    --healthcheck-arg=--database=postgres \
+    --healthcheck-arg=--psql=/opt/pgrust/bin/psql \
+    --tls-cert server=/tmp/pgrust-certs/server.crt'
+```
+
+Live admission-stats command output:
+
+```text
+NOTICE:  admission stats: max_active_queries active=0 waiters=0 total_waits=0 total_wait_ms=0 | connection_queue queued=0 total_queued=0 served=0 timeouts=0 hangups=0
+```
+
+Result: exit 0, 42 samples / 24 distinct metric names, all lines parseable
+(0 bad lines), including representative samples:
+
+```text
+pgrust_healthcheck_exit_code 0
+pgrust_connection_queue_depth 0
+pgrust_admission_stats_observed_timestamp_seconds 1797927897
+pgrust_crash_log_events_total{source="crashes_jsonl"} 1
+pgrust_crash_log_events_total{source="supervisor_log"} 1
+pgrust_memory_watchdog_tier_events_total{source="supervisor_log",tier="90"} 1
+pgrust_memory_governor_refused_total{source="supervisor_log"} 1
+pgrust_memory_cancel_events_total{kind="cancel",source="supervisor_log"} 1
+pgrust_memory_cancel_events_total{kind="session_terminate",source="supervisor_log"} 1
+pgrust_connection_queue_timeouts_total{source="supervisor_log"} 1
+pgrust_slow_query_log_events_total{source="server_log"} 1678
+pgrust_backup_last_exit_code 0
+pgrust_backup_last_success_timestamp_seconds 1797927897.607111
+pgrust_restore_drill_last_exit_code 0
+pgrust_pitr_drill_last_exit_code 1
+pgrust_tls_cert_expiry_timestamp_seconds{cert="server"} 1800519897
+pgrust_watcher_last_run_timestamp_seconds 1797927897
+```
+
+Re-running with the same state file left crash/memory/queue counters unchanged
+(offset dedupe verified); the live slow-query counter continued incrementing
+as new server log lines were appended. Synthetic `supervisor.log` lines placed
+in `--log-dir` are required for log counters; `crashes.jsonl` lives in
+`--artifact-dir` (confirmed).
+
+### 6. Aux bridge live mTLS
+
+pgrust was restarted with opt-in `pgrust.instance_aux=on` and the test PKI
+above. `curl --cacert --cert --key https://127.0.0.1:9432/v1/status` returned
+HTTP 200 JSON (`schema: pgrust.instance_aux.status/v1`, `role: primary`,
+`server_state: run`, `fenced: false`, `crash_restart: false`,
+`probes.{startup,ready,live}.ok: true`, `tls.aux.not_after` present,
+`tls.server: null` because `ssl=off`). The bridge was then run live:
+
+```sh
+docker exec -u postgres w58-pgrust bash -c '
+  cd /repo
+  deploy/monitoring/pgrust_aux_bridge.sh --once \
+    --url https://127.0.0.1:9432/v1/status \
+    --ca-file /tmp/pgrust-aux-tls/ca.crt \
+    --cert-file /tmp/pgrust-aux-tls/aux-client.crt \
+    --key-file /tmp/pgrust-aux-tls/aux-client.key \
+    --timeout 5 \
+    --output /tmp/pgrust-monitor/pgrust_aux_bridge.prom \
+    --state-file /tmp/pgrust-monitor/aux-state.json'
+```
+
+Result: exit 0, 25 samples / 25 distinct names, all parseable; key samples:
+
+```text
+pgrust_instance_aux_up 1
+pgrust_instance_aux_ready 1
+pgrust_instance_aux_fenced 0
+pgrust_instance_aux_crash_restart 0
+pgrust_instance_aux_role_info{role="primary"} 1
+pgrust_instance_aux_server_state_info{server_state="run"} 1
+pgrust_instance_aux_probe_startup_ok 1
+pgrust_instance_aux_probe_live_ok 1
+pgrust_instance_aux_tls_not_after_timestamp_seconds{cert="aux"} 1800519981
+pgrust_instance_aux_last_success_timestamp_seconds 1797927994
+pgrust_instance_aux_scrape_timestamp_seconds 1797927994
+```
+
+`server_state` is emitted verbatim from `/v1/status` (`run` on live pgrust;
+unit-test fixtures use `running`/`stopping` merely to exercise label changes).
+No alert depends on that label value.
+
+### 7. promtool lint notes
+
+`promtool check metrics` on the watcher/aux textfiles exits 3 only for
+Prometheus metric-naming style guidance on abbreviated units:
+
+- watcher: `pgrust_admission_stats_total_wait_ms`
+- aux bridge: `pgrust_instance_aux_liveness_commit_age_ms`,
+  `pgrust_instance_aux_sample_age_ms`
+
+Prometheus itself scrapes/parses these names, and all three wrappers' outputs
+were parseable by the unit-test parser and `promtool` (promtool checks style
+before exiting). Renaming to `_seconds` (with value conversion) would be a
+metric-contract change and is left as a follow-up rather than changing
+unrelated shipped metric names in this validation pass. For the exporter
+`/metrics`, `promtool check metrics` reports naming warnings only for the
+upstream default `pg_*` collector metrics; the custom `pgrust_*` metrics have
+no lint findings.
+
+## Fixes applied
+
+Only documentation/comments were changed; no SQL query, alert expression,
+script logic, or test needed a bug fix.
+
+- `deploy/monitoring/README.md`:
+  - corrected the exporter load-error metric name from the non-existent
+    `pgrust_user_queries_load_error` to the actual v0.21.1 name
+    `pg_exporter_user_queries_load_error{filename,hashsum}` (0 = loaded);
+  - updated the deployment example to pass `--datasource.user-file` (in
+    v0.21.1 `--datasource.uri` is `host:port/dbname`/socket path without the
+    `postgresql://` scheme; without a user file it defaults to the exporter
+    OS user, e.g. `nobody` in the container image) and documented the benign
+    default `--config.file` WARN;
+  - updated `--extend.query-path` compatibility note to live-tested 0.21.1
+    (still logs upstream DEPRECATED warning);
+  - updated the validation-scope note and Known gaps to reference this live
+    validation and state the remaining gaps;
+  - clarified `promtool check metrics` output includes default `pg_*`
+    collector lint warnings, and documented the watcher `_ms` lint.
+- `deploy/monitoring/postgres_exporter.yml`: comment-only update for tested
+  exporter version and `--datasource.user-file` usage.
+- `docs/runbooks/observability.md`: honesty note and §8.1/§9 updated from
+  "no live validation" to reference this live run, tested exporter version,
+  role selection via `--datasource.user-file`, and
+  `pg_exporter_user_queries_load_error`.
+
+Test harness issues encountered (not repo bugs): initial exporter attempts
+used a `postgresql://` scheme inside `--datasource.uri` (double-prefixed DSN)
+and no user file (role `nobody`), and the first pgrust start bound only
+`127.0.0.1` so the separate exporter container could not connect; all were
+corrected in the disposable test environment.
+
+## Repository validation checks
+
+Run on the worktree after the doc/comment fixes (using macOS host tools):
+
+- `python3 -m unittest discover -s deploy/monitoring/tests -p 'test_*.py' -v`
+  — **11 tests OK** (bridge fixture/mTLS mock, watcher admission-stats).
+- `python3 -m py_compile deploy/monitoring/pgrust_metrics_watcher.py
+  deploy/monitoring/pgrust_aux_bridge.py deploy/monitoring/tests/test_monitoring.py`
+  — OK.
+- `bash -n deploy/monitoring/healthcheck.sh
+  deploy/monitoring/pgrust_metrics_watcher.sh deploy/monitoring/pgrust_aux_bridge.sh`
+  — OK.
+- `shellcheck deploy/monitoring/healthcheck.sh
+  deploy/monitoring/pgrust_metrics_watcher.sh deploy/monitoring/pgrust_aux_bridge.sh`
+  — exit 0 (ShellCheck 0.12.0).
+- `ruby -ryaml -e 'YAML.load_file("deploy/monitoring/alerts.yml");
+  YAML.load_file("deploy/monitoring/postgres_exporter.yml")'` — `YAML OK`.
+- After restarting the exporter against the final (comment-only updated)
+  `postgres_exporter.yml`, `/metrics` again showed `pg_up 1`,
+  `pg_exporter_user_queries_load_error{...} 0`, and all 10 `pgrust_*` samples.
+
+## Remaining gaps
+
+- Only one disposable Linux aarch64 primary was exercised; no real standby,
+  replication lag/WAL receiver positive samples, or archiver failure values.
+- No alert-firing/notification end-to-end test (`for:` timers, Alertmanager),
+  no dashboards/recording rules (none are shipped), and no external
+  `node_exporter`/textfile-collector scrape or systemd unit runtime check.
+- `queries.sql` optional sections (`pg_stat_statements`, memory broker views)
+  were not run because they require preload/on-demand view setup.
+- Watcher/aux textfiles have three `_ms` metric-name lint findings noted above;
+  a future contract bump could convert them to seconds.
+- `instance_aux` failure path against the live server (e.g. untrusted client
+  cert) was not separately run live; it is covered by unit/mTLS mock tests.
+- Validation was local Docker, not CI; no GitHub Actions run evidence.
+
+## Cleanup
+
+Containers `w58-pgrust`, `w58-exporter`, `w58-prom`, Docker network
+`w58-obs`, and temporary host files/logs were removed after validation. The
+host pgrust checkout/worktree was only mounted read-only in containers and no
+host cargo cache was mounted.
