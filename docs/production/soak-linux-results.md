@@ -8,6 +8,12 @@ using the prebuilt `fast-profile` artifacts from
 dedicated-host benchmark, and **not** a release/full-feature Linux
 distribution measurement.
 
+**Follow-up (W64):** [`connection-memory-analysis.md`](connection-memory-analysis.md)
+breaks down the ~2.3 MB/conn floor measured here (90% Hearth warm-pool
+retained pages, 9% thread stacks) and measures `PGRUST_POOL_IDLE_TAIL=1` /
+mimalloc reductions on the same artifact/config; read it before quoting or
+tuning these numbers.
+
 All three clean legs kept the server alive with zero client errors, zero
 admission-queue timeouts, zero server errors and zero query cancels, reached
 their full connection targets (1,000 / 5,000 / 5,064) on Linux, and produced

@@ -364,6 +364,12 @@ Gate: `scripts/release/connqueue-bypass-e2e.sh` (and the earlier
 
 ## D4 — Many-connections scaling verification (PENDING — fleet)
 
+**W64 follow-up:** short-run Linux per-connection breakdown
+([`connection-memory-analysis.md`](../production/connection-memory-analysis.md))
+attributes the ~2.3 MB/conn floor mainly to Linux Hearth warm-pool retention
+and measures `PGRUST_POOL_IDLE_TAIL=1` / `PGRUST_ALLOCATOR=mimalloc`
+reductions; the D4 fleet gates below remain open.
+
 **Final status: pending fleet.** Phase 0 verified flat tps at 400 idle on
 the Mac; the dedicated 2k/5k-idle legs need the Linux fleet (macOS thread
 ceiling is ~2,048/process) and remain the one open campaign item.
