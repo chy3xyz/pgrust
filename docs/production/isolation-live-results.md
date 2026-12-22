@@ -305,3 +305,10 @@ completed in this run.
 > secs`) matching the checkpoint/test wall time, not to pgrust slowness. See
 > [`isolation-slow-tests.md`](isolation-slow-tests.md). Re-run the full schedule
 > on an awake host/CI to obtain true timings and full pass/fail counts.
+
+> **Update (W50 follow-up):** Linux arm64 runs using a
+> `main_main/full` + `PGRUST_TEST_MODULES=1` test build completed the full
+> 510-test schedule (510/510 PASS) and the 16 runnable explicit `pgrc-*`
+> tests (including the 6 previously blocked `injection_points` specs) in about
+> 146 s of per-test runtime; the 2 variant-only specs remain skipped. See
+> [`isolation-linux-results.md`](isolation-linux-results.md).

@@ -76,3 +76,10 @@ diagnostics, but they are not a 10+ minute hang.
 - Keep the `step-gap` and `gravity: ledger` diagnostics on the watch list as
   potential slow-query/lock-stall observability signals, independent of this
   retraction.
+
+> **Update (W50 follow-up):** the Linux arm64 full 510-test isolation run
+> confirmed the retraction: all 510 tests passed with a 146.4 s sum of
+> per-test runtimes (max 9.0 s); `w5-ml-flip`, `d839-pgrc-rr-view`,
+> `lockrows-d3818-left-fills`, and `lockrows-d3611-joined-lock` ran in
+> 148–843 ms. A 2354 s wall gap in that run was again a macOS host sleep
+> artifact, recorded in [`isolation-linux-results.md`](isolation-linux-results.md).

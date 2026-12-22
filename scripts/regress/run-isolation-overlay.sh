@@ -46,6 +46,7 @@ PG_MAJOR=""
 PG_INCLUDEDIR=""
 PG_INCLUDEDIR_SERVER=""
 PG_LIBDIR=""
+PG_PKGLIBDIR=""
 WORK_DIR_OPT=""
 WORK_DIR=""
 WORK_DIR_PREEXISTED=0
@@ -409,6 +410,7 @@ resolve_pg_config() {
         PG_INCLUDEDIR=$("$PG_CONFIG" --includedir 2>/dev/null || true)
         PG_INCLUDEDIR_SERVER=$("$PG_CONFIG" --includedir-server 2>/dev/null || true)
         PG_LIBDIR=$("$PG_CONFIG" --libdir 2>/dev/null || true)
+        PG_PKGLIBDIR=$("$PG_CONFIG" --pkglibdir 2>/dev/null || true)
     fi
 }
 
@@ -853,6 +855,15 @@ compile_tools() {
     fi
     CFLAGS+=(-I"$PG_INCLUDEDIR")
     LDFLAGS=(-g)
+    # Debian/Ubuntu packages install libpq in --libdir but the static
+    # libpgcommon/libpgport archives in --pkglibdir; search both when they
+    # differ (same directory or unset on Homebrew/macOS).
+    LIBDIR_FLAGS=(-L"$PG_LIBDIR")
+    if [ -n "$PG_PKGLIBDIR" ] && [ "$PG_PKGLIBDIR" != "$PG_LIBDIR" ]; then
+        if [ -d "$PG_PKGLIBDIR" ]; then
+            LIBDIR_FLAGS+=(-L"$PG_PKGLIBDIR")
+        fi
+    fi
     sanitize_pg_flags "$("$PG_CONFIG" --cppflags 2>/dev/null || true)" cpp
     sanitize_pg_flags "$("$PG_CONFIG" --ldflags 2>/dev/null || true)" ld
 
@@ -873,18 +884,18 @@ compile_tools() {
     done
 
     link_both_minimal() {
-        "$CC_BIN" "${LDFLAGS[@]}" -L"$PG_LIBDIR" \
+        "$CC_BIN" "${LDFLAGS[@]}" "${LIBDIR_FLAGS[@]}" \
             "$BUILD_DIR/isolationtester.o" "$BUILD_DIR/specparse.o" "$BUILD_DIR/specscanner.o" \
             -lpgcommon -lpgport -lpq -lm -o "$TOOLS_DIR/isolationtester" &&
-        "$CC_BIN" "${LDFLAGS[@]}" -L"$PG_LIBDIR" \
+        "$CC_BIN" "${LDFLAGS[@]}" "${LIBDIR_FLAGS[@]}" \
             "$BUILD_DIR/isolation_main.o" "$BUILD_DIR/pg_regress.o" \
             -lpgcommon -lpgport -lpq -lm -o "$TOOLS_DIR/pg_isolation_regress"
     }
     link_both_intl() {
-        "$CC_BIN" "${LDFLAGS[@]}" -L"$PG_LIBDIR" \
+        "$CC_BIN" "${LDFLAGS[@]}" "${LIBDIR_FLAGS[@]}" \
             "$BUILD_DIR/isolationtester.o" "$BUILD_DIR/specparse.o" "$BUILD_DIR/specscanner.o" \
             -lpgcommon -lpgport -lpq -lintl -lm -o "$TOOLS_DIR/isolationtester" &&
-        "$CC_BIN" "${LDFLAGS[@]}" -L"$PG_LIBDIR" \
+        "$CC_BIN" "${LDFLAGS[@]}" "${LIBDIR_FLAGS[@]}" \
             "$BUILD_DIR/isolation_main.o" "$BUILD_DIR/pg_regress.o" \
             -lpgcommon -lpgport -lpq -lintl -lm -o "$TOOLS_DIR/pg_isolation_regress"
     }
@@ -893,10 +904,10 @@ compile_tools() {
         raw=$("$PG_CONFIG" --libs 2>/dev/null || true)
         # shellcheck disable=SC2086
         set -- $raw
-        "$CC_BIN" "${LDFLAGS[@]}" -L"$PG_LIBDIR" \
+        "$CC_BIN" "${LDFLAGS[@]}" "${LIBDIR_FLAGS[@]}" \
             "$BUILD_DIR/isolationtester.o" "$BUILD_DIR/specparse.o" "$BUILD_DIR/specscanner.o" \
             -lpq "$@" -o "$TOOLS_DIR/isolationtester" &&
-        "$CC_BIN" "${LDFLAGS[@]}" -L"$PG_LIBDIR" \
+        "$CC_BIN" "${LDFLAGS[@]}" "${LIBDIR_FLAGS[@]}" \
             "$BUILD_DIR/isolation_main.o" "$BUILD_DIR/pg_regress.o" \
             -lpq "$@" -o "$TOOLS_DIR/pg_isolation_regress"
     }
@@ -926,11 +937,15 @@ compile_tools() {
         return 1
     fi
 
+    local libdir_desc="$PG_LIBDIR"
+    if [ -n "$PG_PKGLIBDIR" ] && [ "$PG_PKGLIBDIR" != "$PG_LIBDIR" ]; then
+        libdir_desc="$PG_LIBDIR, $PG_PKGLIBDIR"
+    fi
     TOOL_BUILD_METHOD=$(printf '%s\n' \
         "- Sources (read-only): \`$ISO_DIR/{isolationtester.c,isolation_main.c,specparse.y,specscanner.l}\` and \`$REGRESS_DIR/pg_regress.c\`" \
         "- Generated in temp: \`bison -d specparse.y\`, \`flex specscanner.l\`, minimal \`pg_config_paths.h\`" \
         "- Compiler: \`$CC_BIN\` with PG18 headers from \`$PG_INCLUDEDIR_SERVER\` / \`$PG_INCLUDEDIR/internal\`" \
-        "- Link libs: \`$LINK_LIBS_USED\` from \`$PG_LIBDIR\`" \
+        "- Link libs: \`$LINK_LIBS_USED\` from \`$libdir_desc\`" \
         "- Version output: \`$(tr '\n' ';' < "$LOG_DIR/versions.log" | sed 's/;$//')\`")
     return 0
 }
