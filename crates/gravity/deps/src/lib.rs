@@ -419,8 +419,24 @@ leader_tls::leader_tls! {
 thread_local! {
     /// `Checking`.
     static CHECKING: Cell<bool> = const { Cell::new(false) };
-    /// Recording armed and not suppressed: the one test a cache makes on its hot path.
-    static ARMED: Cell<bool> = const { Cell::new(false) };
+    /// The armed test a cache makes on its hot path, as the bits below. Maintained at each boundary (Recording /
+    /// Suppress / Free), so a boundary never reads a leader-class static: a pool claim runs `catalog_free` (the code
+    /// generator), and its ARMED answers true for its own FREE without touching `STACK` or `SUPPRESS`.
+    static ARMED: Cell<u8> = const { Cell::new(0) };
+}
+
+/// A recording is in progress (`STACK` nonempty).
+const RECORDING_BIT: u8 = 1 << 0;
+/// This thread is inside `catalog_free`.
+const CATALOG_FREE_BIT: u8 = 1 << 1;
+/// Recording is suppressed (`SUPPRESS` nonzero).
+const SUPPRESSED_BIT: u8 = 1 << 2;
+
+fn set_armed_flag(bit: u8, on: bool) {
+    ARMED.with(|a| {
+        let v = a.get();
+        a.set(if on { v | bit } else { v & !bit });
+    });
 }
 
 leader_tls::leader_tls! {
@@ -428,24 +444,26 @@ leader_tls::leader_tls! {
         static SUPPRESS: Cell<u32> = const { Cell::new(0) };
         /// The recordings in progress on this thread, innermost last.
         static STACK: RefCell<Vec<Deps>> = const { RefCell::new(Vec::new()) };
-        /// Inside a catalog-free region (`catalog_free`).
-        static FREE: Cell<u32> = const { Cell::new(0) };
     }
+}
+
+thread_local! {
+    /// Inside a catalog-free region (`catalog_free`). C7 (b): this is the running thread's own machinery, not state
+    /// carried from a leader: code generation runs on any thread, a pool claim included (C3: the generator's output is
+    /// a function of the program alone), so a claim's touch of its own FREE is expected and must not raise.
+    static FREE: Cell<u32> = const { Cell::new(0) };
 }
 
 /// Catalog reads inside a catalog-free region, process-wide, and the first one (`encode`): `take_free_read`.
 static FREE_READS: AtomicU64 = AtomicU64::new(0);
 static FREE_FIRST: AtomicU64 = AtomicU64::new(0);
 
-fn rearm() {
-    let open =
-        STACK.with(|s| s.try_borrow().map_or(true, |s| !s.is_empty())) || FREE.with(Cell::get) > 0;
-    ARMED.with(|a| a.set(open && SUPPRESS.with(Cell::get) == 0));
-}
-
 #[inline]
 pub fn armed() -> bool {
-    ARMED.with(Cell::get)
+    ARMED.with(|a| {
+        let v = a.get();
+        v & (RECORDING_BIT | CATALOG_FREE_BIT) != 0 && v & SUPPRESSED_BIT == 0
+    })
 }
 
 /// One lowering's recording. An inner recording's reads are its outer's too; one dropped unfinished (an early return,
@@ -462,7 +480,7 @@ impl Recording {
             s.push(Deps::default()); // alloc: Cold
             s.len()
         });
-        rearm();
+        set_armed_flag(RECORDING_BIT, true);
         Recording { depth, done: false }
     }
 
@@ -481,7 +499,7 @@ impl Drop for Recording {
 }
 
 fn pop(depth: usize) -> Deps {
-    let mine = STACK.with(|s| {
+    let (mine, more) = STACK.with(|s| {
         let mut s = s.borrow_mut();
         debug_assert_eq!(
             s.len(),
@@ -492,9 +510,9 @@ fn pop(depth: usize) -> Deps {
         if let Some(outer) = s.last_mut() {
             outer.merge(&mine);
         }
-        mine
+        (mine, !s.is_empty())
     });
-    rearm();
+    set_armed_flag(RECORDING_BIT, more);
     mine
 }
 
@@ -661,15 +679,19 @@ struct Suppress;
 
 impl Drop for Suppress {
     fn drop(&mut self) {
-        SUPPRESS.with(|n| n.set(n.get() - 1));
-        rearm();
+        let remaining = SUPPRESS.with(|n| {
+            let v = n.get() - 1;
+            n.set(v);
+            v
+        });
+        set_armed_flag(SUPPRESSED_BIT, remaining > 0);
     }
 }
 
 /// `f` with recording suppressed: a cache filling an entry whose own note covers what the fill reads.
 pub fn suppressed<T>(f: impl FnOnce() -> T) -> T {
     SUPPRESS.with(|n| n.set(n.get() + 1));
-    ARMED.with(|a| a.set(false));
+    set_armed_flag(SUPPRESSED_BIT, true);
     let _g = Suppress;
     f()
 }
@@ -701,8 +723,14 @@ struct Free;
 
 impl Drop for Free {
     fn drop(&mut self) {
-        FREE.with(|n| n.set(n.get() - 1));
-        rearm();
+        let remaining = FREE.with(|n| {
+            let v = n.get() - 1;
+            n.set(v);
+            v
+        });
+        if remaining == 0 {
+            set_armed_flag(CATALOG_FREE_BIT, false);
+        }
     }
 }
 
@@ -710,7 +738,7 @@ impl Drop for Free {
 /// on another thread than the lowering's recording. A catalog read inside one is counted, never recorded.
 pub fn catalog_free<T>(f: impl FnOnce() -> T) -> T {
     FREE.with(|n| n.set(n.get() + 1));
-    rearm();
+    set_armed_flag(CATALOG_FREE_BIT, true);
     let _g = Free;
     f()
 }
@@ -1011,6 +1039,29 @@ mod tests {
         ] {
             assert_eq!(decode(encode(d)), d);
         }
+    }
+
+    /// C7 runtime half: `FREE` is per-thread machinery, not leader state. Code generation runs `catalog_free` on pool
+    /// claim threads too (the tier-0 compile pool and a claim's lazy compile); a probe that classifies the thread as a
+    /// claim must not raise for the region begin/end or its armed rearm.
+    #[cfg(debug_assertions)]
+    #[test]
+    fn a_catalog_free_region_on_a_claim_thread_is_its_own_marker() {
+        const CLAIM: &str = "gravity-deps-claim";
+        leader_tls::install_pool_probe(|| std::thread::current().name() == Some(CLAIM));
+        std::thread::Builder::new()
+            .name(CLAIM.into())
+            .spawn(|| {
+                catalog_free(|| {
+                    assert!(armed());
+                    catalog_free(|| assert!(armed(), "nested region keeps the thread armed"));
+                    assert!(armed(), "nested region's end keeps the outer one");
+                });
+                assert!(!armed(), "the claim thread's region ended");
+            })
+            .unwrap()
+            .join()
+            .unwrap();
     }
 
     #[test]
