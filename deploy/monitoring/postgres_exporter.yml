@@ -1,11 +1,13 @@
 # pgrust postgres_exporter custom-queries configuration.
 #
 # Usage (postgres_exporter v0.11+; --extend.query-path is deprecated upstream
-# but still supported in v0.11.x/v0.15+; see deploy/monitoring/README.md):
+# but still supported in v0.11.x and live-tested in v0.21.1 on 2026-12-22;
+# see deploy/monitoring/README.md and docs/production/observability-live-results.md):
 #
 #   postgres_exporter \
 #     --extend.query-path=deploy/monitoring/postgres_exporter.yml \
-#     --datasource.uri=/run/pgrust:5432/postgres?sslmode=disable
+#     --datasource.uri=/run/pgrust:5432/postgres?sslmode=disable \
+#     --datasource.user-file=/etc/pgrust/exporter-user
 #
 # NOTE: This file is the legacy custom-query YAML (--extend.query-path), NOT
 # postgres_exporter's auth_modules `--config.file`. Keep `--metric-prefix` at

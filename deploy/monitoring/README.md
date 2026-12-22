@@ -25,13 +25,16 @@ External components still required: **Prometheus**, **`postgres_exporter`**
 `--collector.textfile.directory` (for the watcher textfile and for `node_*`
 filesystem/memory/systemd alert rules).
 
-> Validation scope: the SQL was verified against the shipped catalog
-> (`crates/bin/initdb/share/system_views.sql`) and `queries.sql`; the YAML,
-> watcher, and aux bridge were validated with syntax/parse checks, a local
-> temporary mTLS mock HTTPS server and synthetic-artifact smoke tests (see
-> §5). No live pgrust server, `postgres_exporter`, or Prometheus was run in
-> this worktree. Run `metrics_queries.sql` on a scratch server before
-> depending on it.
+> Validation scope: the SQL was originally verified against the shipped
+> catalog (`crates/bin/initdb/share/system_views.sql`) and `queries.sql`; the
+> YAML, watcher, and aux bridge were validated with syntax/parse checks, a
+> local temporary mTLS mock HTTPS server and synthetic-artifact smoke tests
+> (see §5). A live Linux aarch64 validation (pgrust 0.4-beta full-fast-profile,
+> `postgres_exporter` 0.21.1, Prometheus/promtool 3.17.0, live watcher /
+> healthcheck, and live opt-in `instance_aux` mTLS bridge) was then recorded
+> in `docs/production/observability-live-results.md`; no SQL or config fixes
+> were needed. Run the same checks on your scratch server before depending on
+> deployment-specific privileges, replication, or optional views.
 
 ---
 
@@ -59,9 +62,10 @@ Notes:
 
 - The config uses the legacy custom-query syntax (`--extend.query-path`),
   which is deprecated upstream but still supported in `postgres_exporter`
-  v0.11.x and documented v0.15+ releases. It is **not** the `--config.file`
-  auth-module YAML; do not pass it to `--config.file`. Check your pinned
-  exporter version's flags before upgrading.
+  0.21.1 (live-tested 2026-12-22; logs a deprecation WARN) and v0.11.x. It is
+  **not** the `--config.file` auth-module YAML; do not pass it to
+  `--config.file`. Check your pinned exporter version's flags before
+  upgrading.
 - Keep `--metric-prefix` at its default (`pg`). A different prefix rewrites the
   `pg` at the start of every `pgrust_` key and breaks metric names.
 - Grant the exporter role `pg_read_all_stats` (or connect as `postgres` over
@@ -189,13 +193,21 @@ secrets). There are no remaining `CONTRACT-UNAVAILABLE` alert rules in
 3. Run with the custom query file and a least-privilege DSN, for example:
 
    ```bash
+   printf 'pgrust_monitor\n' | sudo tee /etc/pgrust/exporter-user >/dev/null
    postgres_exporter \
      --extend.query-path=/etc/pgrust/postgres_exporter.yml \
      --datasource.uri=/run/pgrust:5432/postgres?sslmode=disable \
+     --datasource.user-file=/etc/pgrust/exporter-user \
      --web.listen-address=127.0.0.1:9187
    ```
 
-   Use `--datasource.user-file`/`--datasource.pass-file` or peer auth
+   In `postgres_exporter` 0.21.1 `--datasource.uri` takes `host:port/dbname`
+   /socket path plus query params (do not prepend `postgresql://`, and select
+   the role with `--datasource.user-file`/`--datasource.pass-file` or peer auth
+   — without a user file it defaults to the exporter process OS user, e.g.
+   `nobody` in the container image). A WARN about the missing default
+   `--config.file=postgres_exporter.yml` is benign when only
+   `--extend.query-path` is used. Use `--datasource.pass-file` or peer auth
    (`pg_hba.conf` local peer/trust for `pgrust_monitor` on the socket); do not
    put credentials in a world-readable unit file or shell history.
 4. Check it locally (read-only):
@@ -210,7 +222,12 @@ secrets). There are no remaining `CONTRACT-UNAVAILABLE` alert rules in
    `pgrust_admission_gate_waiters`, `pgrust_active_queries_over_60s`,
    `pgrust_checksum_failures_total`, `pgrust_replication_*`,
    `pgrust_wal_receiver_connected`, `pgrust_wal_archiver_failing` (subject to
-   privileges/standby/checksum availability).
+   privileges/standby/checksum availability). To confirm the custom query file
+   loaded without errors, check
+   `pg_exporter_user_queries_load_error{filename="..."} 0` (v0.21.1 name; 1
+   means parse/load error). `promtool check metrics` lints all emulated `pg_*`
+   collector metrics too and may report upstream naming warnings for those;
+   the `pgrust_*` custom metrics have no lint errors.
 
 ### Example Prometheus scrape config
 
@@ -601,17 +618,26 @@ psql -X -v ON_ERROR_STOP=1 -h /run/pgrust -p 5432 -U postgres -d postgres \
 
 If `postgres_exporter` is available: run it with
 `--extend.query-path=deploy/monitoring/postgres_exporter.yml` and check
-`pgrust_user_queries_load_error == 0` and the expected `pgrust_*` samples.
+`pg_exporter_user_queries_load_error{filename="..."} == 0` (v0.21.1 metric
+name) and the expected `pgrust_*` samples. Live validation results and exact
+commands are in `docs/production/observability-live-results.md`.
 
 ---
 
 ## 6. Known gaps and limitations
 
-- **No live validation event:** SQL was checked against catalog definitions;
-  actual view population/privileges should be confirmed on a scratch server.
+- **Live validation is a single disposable Linux server:** all 39 rules pass
+  `promtool check rules` and load in Prometheus 3.17.0, the exporter custom
+  SQL and least-privilege `pgrust_monitor` role work against pgrust 0.4-beta,
+  the watcher/healthcheck and opt-in `instance_aux` mTLS bridge work live
+  (see `docs/production/observability-live-results.md`), but replication
+  metrics on a real standby, alert firing/notification end-to-end, external
+  `node_exporter` scrape, and dashboards remain unvalidated here. Confirm
+  view population/privileges on your own scratch server.
   `postgres_exporter` custom-query support is version-dependent; pin a version
-  that still honors `--extend.query-path` (or convert to an equivalent SQL
-  exporter/recording rules if upstream removes it).
+  that still honors `--extend.query-path` (tested 0.21.1; deprecated upstream —
+  or convert to an equivalent SQL exporter/recording rules if upstream removes
+  it).
 - **`pgrust_connection_queue_depth` is log-bridged, not SQL-backed.** No SQL
   view exists; only `pgrust: admission stats` NOTICE output has `queued=`. The
   watcher parses that exact line from `--log-dir`/journal; if you do not
@@ -654,9 +680,15 @@ If `postgres_exporter` is available: run it with
   Linux); the watcher does not scrape host memory or unit state.
 - **`pgrust_replication_expected_standbys` is a literal in YAML** (default 0
   disables `PgrustReplicationBroken`); edit it per deployment/standby count.
-- **No `promtool`/live Prometheus validation** was run in this workspace; run
-  `promtool check rules deploy/monitoring/alerts.yml` where available.
+- **`promtool`/live Prometheus validation was run on 2026-12-22** (promtool
+  3.17.0: `check rules` 39 rules, `check config`, live scrape/query/rule load;
+  see `docs/production/observability-live-results.md`). The watcher textfile
+  has one Prometheus naming-style lint (`pgrust_admission_stats_total_wait_ms`
+  abbreviated unit; Prometheus scrapes it fine) and the exporter's default
+  `pg_*` collectors have upstream naming lint warnings; re-run promtool with
+  your pinned version.
 - **`postgres_exporter` default collectors** may emit overlapping `pg_*`
   metrics; this config only guarantees the `pgrust_*` custom metrics. Use
   `--no-collector.*` or `--disable-default-metrics` if you want only custom
-  queries (note `pg_user_queries_load_error` then still reports load errors).
+  queries (note `pg_exporter_user_queries_load_error` then still reports load
+  errors).
