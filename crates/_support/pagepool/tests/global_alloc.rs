@@ -526,13 +526,18 @@ fn parked_builders_cache_runs_come_home_without_them() {
 }
 
 static LATE: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+static LATE_BIG: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
 
 extern "C" fn late_destructor(_: *mut libc::c_void) {
-    // runs after the tier's exit destructor (a later key): takes and frees through the dead heap, and leaves one block
+    // runs after the tier's exit destructor (a later key): takes and frees through the dead heap, and leaves blocks.
+    // The warm 100-byte block is class 10; the late 512-byte box is a class the dead heap has no abandoned run for, so
+    // it must fresh a run after Rust TLS teardown (the shelf fallback when Shelf::drop already ran), and the 4 KiB box
+    // takes the big road through the same fallback.
     let v: Vec<u64> = (0..50).collect();
     assert_eq!(v.iter().sum::<u64>(), 1225);
     drop(v);
-    LATE.store(Box::into_raw(Box::new([7u64; 3])) as usize, Relaxed);
+    LATE.store(Box::into_raw(Box::new([7u64; 64])) as usize, Relaxed);
+    LATE_BIG.store(Box::into_raw(Box::new([9u8; 4096])) as usize, Relaxed);
 }
 
 #[test]
@@ -553,12 +558,18 @@ fn allocation_after_the_exit_destructor() {
     })
     .join()
     .unwrap();
-    let p = LATE.load(Relaxed) as *mut [u64; 3];
+    let p = LATE.load(Relaxed) as *mut [u64; 64];
     assert!(!p.is_null(), "the late destructor ran");
     // SAFETY: the dead thread's block, handed over.
     let b = unsafe { Box::from_raw(p) };
-    assert_eq!(*b, [7, 7, 7]);
+    assert!(b.iter().all(|&x| x == 7));
     drop(b);
+    let p = LATE_BIG.load(Relaxed) as *mut [u8; 4096];
+    assert!(!p.is_null(), "the late destructor's big block was taken");
+    // SAFETY: the dead thread's block, handed over.
+    let big = unsafe { Box::from_raw(p) };
+    assert!(big.iter().all(|&x| x == 9));
+    drop(big);
     assert!(
         pagepool::small_counts().abandoned > before.abandoned,
         "the dead heap kept no run (its take's run went to the abandoned list)"

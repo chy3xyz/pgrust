@@ -143,6 +143,22 @@ thread_local! {
             rprev: Cell::new(core::ptr::null()),
         }
     };
+    /// Armed by `start` (after `HEAP`): its Rust TLS `Drop` releases the thread's runs while `HEAP` (no `Drop`)
+    /// is still readable. `HEAP` stays readable after the destructor so a later pthread-key destructor can
+    /// allocate through the dead heap (`dead_alloc`); on macOS Rust TLS may reset it, and `start` re-arms this.
+    static HEAP_EXIT: HeapExit = const { HeapExit };
+}
+
+struct HeapExit;
+
+impl Drop for HeapExit {
+    fn drop(&mut self) {
+        abandon(heap());
+    }
+}
+
+fn arm_exit() {
+    HEAP_EXIT.with(|_| {});
 }
 
 #[inline(always)]
@@ -405,7 +421,7 @@ fn cache_slow(h: &Heap, c: usize) -> *mut u8 {
                 count(h, (*r).size as isize);
                 return pop(r);
             }
-            release(r, c);
+            release(r, c, false);
         }
         let r = find_cache(c);
         if r.is_null() {
@@ -507,7 +523,7 @@ fn start(h: &Heap) -> bool {
     if !crate::GLOBAL_ON.load(Relaxed) {
         crate::GLOBAL_ON.store(true, Relaxed);
     }
-    exit::arm();
+    arm_exit();
     true
 }
 
@@ -545,7 +561,7 @@ fn dead_alloc(c: usize, kind: u8) -> *mut u8 {
         }
         DEAD_LIVE.0.fetch_add((*r).size as isize, Relaxed);
         let b = pop(r);
-        release(r, c);
+        release(r, c, false);
         b
     }
 }
@@ -592,7 +608,7 @@ unsafe fn find(h: &Heap, c: usize) -> *mut Run {
             if (*s).free != 0 || extend(s) {
                 return s;
             }
-            give_run(s);
+            give_run(s, false);
         }
         let _ = h;
         fresh(c, tid(), GENERAL)
@@ -774,11 +790,13 @@ unsafe fn retire(h: &Heap, r: *mut Run) {
     let old = h.spare.replace(r);
     if !old.is_null() {
         // SAFETY: the old spare: ours, nothing out.
-        unsafe { give_run(old) };
+        unsafe { give_run(old, false) };
     }
 }
 
-unsafe fn give_run(r: *mut Run) {
+/// A run with no block out given back. `exiting`: from `abandon` (the exiting thread's `HeapExit::drop`), whose
+/// stats and homing must not touch this thread's shelf or stats slot (Rust TLS may already have destroyed them).
+unsafe fn give_run(r: *mut Run, exiting: bool) {
     // SAFETY: the caller's: a run we hold with no block out.
     unsafe {
         debug_assert_eq!((*r).used, 0);
@@ -789,7 +807,11 @@ unsafe fn give_run(r: *mut Run) {
             if (*r).kind == CACHE {
                 CACHE_RUNS.fetch_sub(1, Relaxed);
             }
-            api::give_run_home(r as usize, hint((*r).kind));
+            if exiting {
+                api::give_run_home_exiting(r as usize, hint((*r).kind));
+            } else {
+                api::give_run_home(r as usize, hint((*r).kind));
+            }
         } else {
             System.dealloc(r as *mut u8, RUN_LAYOUT);
         }
@@ -1043,12 +1065,12 @@ fn index(r: *mut Run) -> u32 {
 }
 
 /// A run leaving this heap: to the pool when every block is home, else (and a cache run always) onto an abandoned list.
-unsafe fn release(r: *mut Run, c: usize) {
+unsafe fn release(r: *mut Run, c: usize, exiting: bool) {
     // SAFETY: the caller's: a run of ours, off every list.
     unsafe {
         collect(r);
         if (*r).used == 0 && (*r).kind != CACHE {
-            give_run(r);
+            give_run(r, exiting);
         } else {
             (*r).state = FLOAT;
             (*r).watch = NEVER;
@@ -1059,9 +1081,9 @@ unsafe fn release(r: *mut Run, c: usize) {
     }
 }
 
-/// Thread exit: every run leaves (to the pool, or abandoned for adoption); the heap owns none after.
-fn abandon() {
-    let h = heap();
+/// Thread exit (the `HeapExit` Rust TLS destructor): every run leaves (to the pool, or abandoned for adoption); the
+/// heap owns none after. `Shelf::drop` flushes the shelf independently, so this never touches shelf TLS.
+fn abandon(h: &Heap) {
     if h.state.get() != LIVE {
         return;
     }
@@ -1071,24 +1093,23 @@ fn abandon() {
         for c in 0..NCLS {
             for r in [h.cur[c].replace(empty()), h.ccur[c].replace(empty())] {
                 if r != empty() {
-                    release(r, c);
+                    release(r, c, true);
                 }
             }
             while let Some(r) = list_pop(&h.partial[c]) {
-                release(r, c);
+                release(r, c, true);
             }
             while let Some(r) = list_pop(&h.full[c]) {
-                release(r, c);
+                release(r, c, true);
             }
         }
         let s = h.spare.replace(null_mut());
         if !s.is_null() {
-            give_run(s);
+            give_run(s, true);
         }
     }
     h.state.set(DEAD);
     unregister(h);
-    crate::shelf::flush_shelf();
 }
 
 /// This thread's idle runs (every block home, remote frees taken) and its spare back to the pool; how many.
@@ -1104,21 +1125,21 @@ pub(crate) fn trim() -> usize {
         for c in 0..NCLS {
             let r = h.ccur[c].replace(empty());
             if r != empty() {
-                release(r, c);
+                release(r, c, false);
             }
             let r = h.cur[c].get();
             if r != empty() {
                 collect(r);
                 if (*r).used == 0 {
                     h.cur[c].set(empty());
-                    give_run(r);
+                    give_run(r, false);
                 }
             }
             let mut keep = Cell::new(null_mut());
             while let Some(r) = list_pop(&h.partial[c]) {
                 collect(r);
                 if (*r).used == 0 {
-                    give_run(r);
+                    give_run(r, false);
                 } else {
                     list_push(&keep, r);
                 }
@@ -1128,7 +1149,7 @@ pub(crate) fn trim() -> usize {
             while let Some(r) = list_pop(&h.full[c]) {
                 collect(r);
                 if (*r).used == 0 {
-                    give_run(r);
+                    give_run(r, false);
                 } else if (*r).free != 0 {
                     (*r).state = PARTIAL;
                     (*r).watch = 0;
@@ -1141,7 +1162,7 @@ pub(crate) fn trim() -> usize {
         }
         let s = h.spare.replace(null_mut());
         if !s.is_null() {
-            give_run(s);
+            give_run(s, false);
         }
     }
     (COUNTS.retired.load(Relaxed) - before) as usize
@@ -1418,7 +1439,7 @@ pub(crate) fn idle_point() {
         if r != empty() {
             h.ccur[c].set(empty());
             // SAFETY: this heap's current cache run.
-            unsafe { release(r, c) };
+            unsafe { release(r, c, false) };
         }
     }
 }
@@ -1448,7 +1469,7 @@ pub(crate) fn sweep_abandoned() -> usize {
             unsafe {
                 collect(r);
                 if (*r).used == 0 {
-                    give_run(r);
+                    give_run(r, false);
                     n += 1;
                 } else {
                     stack.push(&Abandoned, cur);
@@ -1494,55 +1515,6 @@ pub(crate) fn counts() -> SmallCounts {
         retired: COUNTS.retired.load(Relaxed),
         abandoned: COUNTS.abandoned.load(Relaxed),
     }
-}
-
-#[cfg(unix)]
-mod exit {
-    use core::sync::atomic::{AtomicU64, Ordering::*};
-
-    static KEY: AtomicU64 = AtomicU64::new(0);
-
-    extern "C" fn at_exit(_: *mut libc::c_void) {
-        super::abandon();
-    }
-
-    fn key() -> u64 {
-        let k = KEY.load(Acquire);
-        if k != 0 {
-            return k;
-        }
-        let mut key: libc::pthread_key_t = 0;
-        // SAFETY: `key` is a valid out pointer; `at_exit` stays valid for the process's life.
-        if unsafe { libc::pthread_key_create(&mut key, Some(at_exit)) } != 0 {
-            return 0;
-        }
-        match KEY.compare_exchange(0, key as u64 + 1, AcqRel, Acquire) {
-            Ok(_) => key as u64 + 1,
-            Err(won) => {
-                // SAFETY: our own key, never set.
-                unsafe { libc::pthread_key_delete(key) };
-                won
-            }
-        }
-    }
-
-    pub(super) fn arm() {
-        let k = key();
-        if k != 0 {
-            // SAFETY: a live key; any non-null value arms its destructor for this thread.
-            unsafe {
-                libc::pthread_setspecific(
-                    (k - 1) as libc::pthread_key_t,
-                    core::ptr::NonNull::<u8>::dangling().as_ptr().cast(),
-                )
-            };
-        }
-    }
-}
-
-#[cfg(not(unix))]
-mod exit {
-    pub(super) fn arm() {}
 }
 
 #[cfg(test)]

@@ -31,6 +31,19 @@ verify. It is not a verification pass.
   W85/W86 (`Addr::from_fn` 1,621 catalog entries and W86 safe shim helpers
   preserved); merged security baseline `unsafe_count=16323`. Details in
   `docs/production/unsafe-audit-pilot.md`.
+- W89 update: fixed the pagepool small-tier thread-exit TLS ordering failure
+  exposed by hosted quality-gates run `51079563893` (`pagepool-tsan` lib
+  `--features global`: `small.rs` pthread-key `at_exit -> abandon ->
+  shelf::flush_shelf -> SHELF.with` after `Shelf` TLS destruction). The
+  pthread-key hook is replaced by Rust TLS `HeapExit::drop`, `abandon` no
+  longer touches shelf TLS, exiting run homing uses the shared stats slot, and
+  shelf operations fall back to central lists after `Shelf::drop`; adjusted
+  `global_alloc::allocation_after_the_exit_destructor` covers late pthread-key
+  allocations. macOS `--lib --features global` (14 tests, 5 runs),
+  `global_alloc` (10 tests), Docker Linux arm64 TSan `lib` (14) and
+  `global_alloc` (10), and the full Docker TSan 34-target lane (59 passed,
+  0 failed, 55 ignored) pass; unsafe baseline 16323 -> 16319 (pagepool 307 ->
+  303). Details in `docs/production/concurrency-quality-gates.md`.
 - W19 update: nightly also runs a `native-pg18-drills` job (Ubuntu 24.04,
   45 min) that executes the native PostgreSQL 18 reference drills in the
   official `postgres:18` Docker image; see §(d). It does not build or run

@@ -95,7 +95,7 @@
       "files": 22,
       "panic": 3,
       "unimplemented_todo": 0,
-      "unsafe_count": 307,
+      "unsafe_count": 303,
       "unwrap_expect": 7
     },
     "crates/_support/pg_qsort": {
@@ -6610,7 +6610,7 @@
     "files": 4440,
     "panic": 1156,
     "unimplemented_todo": 0,
-    "unsafe_count": 16323,
+    "unsafe_count": 16319,
     "unwrap_expect": 14613
   }
 }

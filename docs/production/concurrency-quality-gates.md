@@ -2,8 +2,9 @@
 
 Status: W69 Phase 3 wiring, W71 finding fixes, W72 wiring update, W73
 `shuttle_r1` fix/promotion, W79 loom static-cone unblock / lane promotion,
-W83 pagepool TSan wrapper / lane restoration, and W84 pagepool TSan finding
-fixes / target promotion (2026-12-22).
+W83 pagepool TSan wrapper / lane restoration, W84 pagepool TSan finding
+fixes / target promotion, and W89 pagepool small-tier TLS exit fix
+(2026-12-22).
 Local evidence was collected on this checkout with:
 
 - host: macOS arm64, Rust 1.96.0 (pinned) for loom/shuttle, and a temporary
@@ -30,12 +31,13 @@ see the W83 section below). W84 fixed the two W83 TSan findings in
 (34 default targets / 109 TSan test executions; no `Cargo.toml` or
 `Cargo.lock` change; see the W84 section below).
 The hosted workflow `.github/workflows/quality-gates.yml` was green in the
-W69 hosted run `51038179057` with the original lanes; the W72-extended
-Miri/ASan lanes, W73 six-model shuttle lane, W79 104-test loom lane, and
-W83/W84 34-target `pagepool-tsan` lane have **not yet been dispatched** on
-GitHub Actions. Hosted x86_64 timings, runner
-limits, and image pulls for the extended lanes remain unvalidated until the
-next dispatch.
+W69 hosted run `51038179057` with the original lanes; hosted Ubuntu x86_64
+run `51079563893` then failed the `pagepool-tsan` lib `--features global`
+test on the small-tier pthread-key/TLS ordering bug fixed by W89 below (see
+W89). The W72-extended Miri/ASan lanes, W73 six-model shuttle lane, W79
+104-test loom lane, and the post-W89 34-target `pagepool-tsan` lane still
+need a hosted re-dispatch; hosted x86_64 timings, runner limits, and image
+pulls for the extended lanes remain unvalidated until then.
 
 - Entry point: `scripts/ci/concurrency-quality-gates.sh` (`--help`, `--list`,
   `--lanes <csv>`, `--lane <name>`, `--dry-run`, `--offline`, `--self-test`);
@@ -1092,3 +1094,68 @@ disposable container, no host cargo state):
   targets belong to their own lanes. Hosted x86_64 dispatch of the updated
   workflow (34-target pagepool TSan ~126 s locally) remains unvalidated until
   the next GitHub Actions dispatch.
+
+
+## W89 pagepool small-tier Rust TLS exit fix (2026-12-22)
+
+### Hosted finding and root cause
+
+The hosted Ubuntu x86_64 quality-gates run `51079563893` failed the
+`sanitizers` job in the `pagepool-tsan` lane. The failing command was
+`cargo test -p pagepool --lib --features global` under TSan; `tests::pool_kernels`
+panicked during thread exit with
+`cannot access a Thread Local Storage value during or after destruction:
+AccessError` (`std/src/thread/local.rs:428`), then
+`thread panicked while processing panic. aborting` (SIGABRT). The path was
+`small.rs::exit::at_exit -> super::abandon() -> crate::shelf::flush_shelf() ->
+SHELF.with(...)`: W87 moved `Shelf` cleanup to its Rust TLS `Drop`, but the
+small tier still used a `pthread_key_create` destructor for `abandon()` and
+called `flush_shelf()` after glibc had already run `Shelf`'s TLS destructor on
+Linux. The same ordering leaked runs on macOS (`--lib --features global`
+failed `small_kernels` with `class 14 kept a run`), and
+`global_alloc::allocation_after_the_exit_destructor` failed its abandoned-run
+assertion because the pthread-key exit path ran after Rust TLS teardown.
+
+### Fix
+
+- Removed the `small.rs` `exit` pthread-key module and `exit::arm` (three
+  unsafe blocks). `start()` now arms a Rust TLS `HEAP_EXIT: HeapExit`, whose
+  `Drop` calls `abandon(heap())`. `HEAP` itself stays a non-`Drop` TLS so a
+  later pthread-key destructor can still allocate through the `DEAD` heap
+  (`dead_alloc`) after Rust TLS teardown.
+- `abandon(&Heap)` no longer calls `shelf::flush_shelf()`; `Shelf::drop`
+  flushes the shelf and releases its stats slot independently, so heap and
+  shelf teardown order no longer matters.
+- Added the exiting path through `release(..., true)` / `give_run(..., true)`
+  to `api::give_run_home_exiting`: it uses `stats::in_use_shared` and never
+  touches the thread's shelf/stats slot (including the debug/dead-run branch,
+  which revives dead runs, poisons in debug, and homes directly to central).
+- `shelf.rs` now uses `try_with` fallbacks for `slot_index`, `pop_use`,
+  `push_free`, `refill`, `flush_where`, and `mine`: a late allocation after
+  `Shelf::drop` falls back to the central lists and the shared stats slot
+  instead of panicking. This also removes the old `here()` raw-pointer unsafe
+  block.
+- Adjusted `global_alloc::allocation_after_the_exit_destructor` to allocate a
+  fresh 512 B class and a 4 KiB big block in the late pthread-key destructor,
+  exercising the dead-heap fresh path and the post-teardown shelf fallback.
+- Unsafe ratchet refreshed for a real reduction: `crates/_support/pagepool`
+  `unsafe_count` 307 -> 303 (three removed pthread-key unsafe blocks + the
+  removed `here()` block); workspace total 16323 -> 16319.
+
+### W89 validation (macOS arm64 host + Docker Linux arm64 TSan)
+
+| Command | Result |
+|---|---|
+| `cargo test --locked --offline -p pagepool --lib -- --test-threads=1` | **12 passed, 0 failed** |
+| `cargo test --locked --offline -p pagepool --lib --features global -- --test-threads=1` | **14 passed, 0 failed** (5 consecutive runs) |
+| `cargo test --locked --offline -p pagepool --test pagepool_suite_a -- --test-threads=1` | **1 passed, 0 failed, 2 ignored** (process-isolated modules run) |
+| `cargo test --locked --offline -p pagepool --features global --test global_alloc -- --test-threads=1` | **10 passed, 0 failed** |
+| `cargo test --locked --offline -p pagepool --features global --test global_cap/global_policy/hatch/tenants_default` | **1/1/4/1 passed**, 0 failed (global_policy 1 ignored child) |
+| `scripts/pagepool-tsan.sh --docker --filter lib` (Linux arm64 TSan) | **14 passed, 0 failed**, 0 TSan reports |
+| `scripts/pagepool-tsan.sh --docker --filter lib,global_alloc` (Linux arm64 TSan) | **lib 14 passed; global_alloc 10 passed**, 0 TSan reports |
+| `scripts/pagepool-tsan.sh --docker` full default 34-target lane | **exit 0**, 34 targets: 59 passed, 0 failed, 55 ignored (process-isolated child modules run), 0 TSan reports |
+| `cargo clippy --locked --offline -p pagepool --no-deps --features global`; `cargo fmt -p pagepool -- --check`; `cargo metadata --locked --no-deps`; `cargo xtask check test-registry`; `python3 scripts/ci/security_ratchet.py --check/--self-test`; `python3 scripts/ci/check_doc_paths.py --root .`; `git diff --check` | all pass |
+
+Note: on macOS `dead_runs_sweep` cannot run its purger-thread assertion
+(`purger::spawn` is a no-op off Linux); that platform limitation predates W89
+and the target runs in the Linux Docker TSan lane.
