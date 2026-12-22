@@ -1,6 +1,7 @@
 //! The central lists: per (class, size) a tagged Treiber stack of batches. A batch is a chain of free blocks (or runs)
-//! linked through a `Link` written into each; offsets are 512 B grains from the pool's start. A pop's read of the head's
-//! `next_batch` may be stale: the pool zone is never unmapped or PROT_NONE'd, so the read is safe and the tag fails the CAS.
+//! linked through a `Link` written into each; offsets are 512 B grains from the pool's start. `push` stays lock-free;
+//! removers (`pop`/`take_all`) take the key's remover spin bit, so a pop never reads `next_batch` from a batch another
+//! remover already popped and handed back as a user block (whose first bytes are then user-written, not link storage).
 
 use crate::reserve::{zones, GRAIN_SHIFT};
 use crate::run::{self, LIST_RUNS, NB, RUN};
@@ -56,6 +57,8 @@ impl Atom64 for AtomicU64 {
 }
 
 pub trait Nodes {
+    /// Read node `i`'s next link. A remover may call this only while no other remover can pop and reuse `i`:
+    /// `Stack::push` stays lock-free, but `Stack::pop`/`take_all` callers serialize removers when link storage is reused.
     fn next_batch(&self, i: u32) -> u32;
     fn set_next_batch(&self, i: u32, v: u32);
 }
@@ -103,7 +106,7 @@ impl<A: Atom64> Stack<A> {
                 return None;
             }
             let next = nodes.next_batch(i);
-            match self.head.cas(h, Self::next(h, next), Acquire, Acquire) {
+            match self.head.cas(h, Self::next(h, next), AcqRel, Acquire) {
                 Ok(_) => return Some(i),
                 Err(now) => h = now,
             }
@@ -242,6 +245,9 @@ struct Head {
     parked: AtomicU32,
     /// Pops so far (wrapping; a racy count is enough: the purger asks only whether it moved).
     pops: AtomicU32,
+    /// Removers of `stack` (`pop`/`take_all`) one at a time, so `next_batch` is never read from a popped/reused
+    /// block; `push` remains lock-free. Fits in the head's existing cache line.
+    removers: AtomicU32,
 }
 
 static HEADS: [Head; KEYS] = [const {
@@ -250,6 +256,7 @@ static HEADS: [Head; KEYS] = [const {
         bytes: AtomicUsize::new(0),
         parked: AtomicU32::new(0),
         pops: AtomicU32::new(0),
+        removers: AtomicU32::new(0),
     }
 }; KEYS];
 
@@ -282,7 +289,10 @@ pub(crate) fn push(k: Key, b: Batch) {
 
 pub(crate) fn pop(k: Key) -> Option<Batch> {
     let h = &HEADS[k.index()];
-    let i = h.stack.pop(&Pool)?;
+    crate::superpage::spin(&h.removers);
+    let got = h.stack.pop(&Pool);
+    crate::superpage::unspin(&h.removers);
+    let i = got?;
     h.pops.store(h.pops.load(Relaxed).wrapping_add(1), Relaxed);
     let l = link(addr_of_idx(i));
     let b = Batch {
@@ -299,7 +309,10 @@ pub(crate) fn pop(k: Key) -> Option<Batch> {
 pub(crate) fn take_all(k: Key, mut f: impl FnMut(Batch)) {
     let h = &HEADS[k.index()];
     let s = slot_bytes(k.size) as u32;
-    let mut cur = h.stack.take_all().unwrap_or(NONE);
+    crate::superpage::spin(&h.removers);
+    let top = h.stack.take_all();
+    crate::superpage::unspin(&h.removers);
+    let mut cur = top.unwrap_or(NONE);
     while cur != NONE {
         let l = link(addr_of_idx(cur));
         let (next, n) = (l.next_batch.load(Relaxed), l.n.load(Relaxed));

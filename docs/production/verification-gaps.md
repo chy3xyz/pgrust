@@ -92,16 +92,15 @@ verify. It is not a verification pass.
   unsupported by rustc 1.96.0 (see
   `docs/production/concurrency-quality-gates.md`). W83 restored
   `scripts/pagepool-tsan.sh` and added the Docker `pagepool-tsan` lane
-  (`cfg(pagepool_tsan)` + `-Zsanitizer=thread`, 32 default targets / 83 test
-  executions passing in 106 s fresh container); two TSan findings (W83-F1
-  `os.rs::mapped_of` Relaxed fd publication and W83-F2 central stale
-  `next_batch` reads) are excluded from the default passing set pending
-  production fixes and documented in
-  `docs/production/concurrency-quality-gates.md`. Hosted W69 run 51038179057
-  was green with the original lanes; the W72-extended lanes, W73 six-model
-  shuttle lane, W79 104-test loom lane, and W83 pagepool-tsan lane have not
-  yet been dispatched. Local evidence is macOS arm64 host + Linux arm64
-  Docker.
+  (`cfg(pagepool_tsan)` + `-Zsanitizer=thread`); W84 fixed the two TSan
+  findings (W83-F1 `os.rs::mapped_of` PAGEMAP fd publication ordering and
+  W83-F2 central stack stale `next_batch` reads vs reused-block writes) and
+  promoted `pagepool_suite_a` and `global_alloc`, so all 34 default targets /
+  109 TSan test executions pass in 126 s fresh container with no TSan
+  reports. Hosted W69 run 51038179057 was green with the original lanes; the
+  W72-extended lanes, W73 six-model shuttle lane, W79 104-test loom lane,
+  and W84 34-target pagepool-tsan lane have not yet been dispatched. Local
+  evidence is macOS arm64 host + Linux arm64 Docker.
 - All counts below were collected from this checkout with read-only shell
   commands; no Rust workspace build or proof suite was run while writing this
   inventory.
@@ -118,7 +117,7 @@ verify. It is not a verification pass.
 | `crates/bin/fuzzgen/` | Yes — `cargo test -p fuzzgen --locked` and offline `sitediff smoke --dry-run`; live modes need servers | Gate: `fuzzgen` (offline modes only) |
 | `regress/isolation-overlay/` | Runner present since W30 (`scripts/regress/run-isolation-overlay.sh`; specs/expected/schedule data + vendored harness); `verify-all --lane isolation-overlay` still exits 78 as a documented lane-wiring GAP. W50 Linux full 510-test schedule passed 510/510; W53 wires the scheduled `linux-regress.yml` lane (not yet run on Actions). | Explicit GAP for the old `verify-all` lane (exits 78, nightly annotates a warning); new scheduled Linux lane is wired in `.github/workflows/linux-regress.yml` but unexecuted on GitHub Actions. |
 | Existing workspace PR lanes | `xtask` hygiene and the 8-crate `ci.yml` test subset | Re-run nightly; full workspace tests/sanitizers **not wired** |
-| Concurrency quality gates (W69/W72/W73/W79/W83) | `scripts/ci/concurrency-quality-gates.sh` + `scripts/pagepool-tsan.sh`: 104 loom + 6 shuttle tests (W79 unblocked latch/pg_barrier/pgrc_read/runtime fast subset/pgrc_write), Miri 27 tests (`types_error`+`pg_errno`+`pg_qsort`+`secure_zero`, ~402 s dominated by `pg_qsort`), Docker ASan 6 (`pg_qsort`) + 26 pass/1 ignored (`waiter`), TSan 26 pass/1 ignored (`waiter`), and W83 pagepool-tsan 32 default targets / 83 test executions passing (106 s fresh Docker container) | W69 hosted run 51038179057 green with original lanes; W72-extended Miri/ASan lanes, W73 six-model shuttle lane, W79 104-test loom lane, and W83 pagepool-tsan lane not yet dispatched on GitHub Actions; 10 slow runtime loom models, slow pagepool loom tests, no Rust UBSan, and W83-F1/F2 TSan findings (pagepool `os.rs::mapped_of`, central stale `next_batch` reads) remain tracked in `docs/production/concurrency-quality-gates.md` |
+| Concurrency quality gates (W69/W72/W73/W79/W83/W84) | `scripts/ci/concurrency-quality-gates.sh` + `scripts/pagepool-tsan.sh`: 104 loom + 6 shuttle tests (W79 unblocked latch/pg_barrier/pgrc_read/runtime fast subset/pgrc_write), Miri 27 tests (`types_error`+`pg_errno`+`pg_qsort`+`secure_zero`, ~402 s dominated by `pg_qsort`), Docker ASan 6 (`pg_qsort`) + 26 pass/1 ignored (`waiter`), TSan 26 pass/1 ignored (`waiter`), and W84 pagepool-tsan 34 default targets / 109 test executions passing (126 s fresh Docker container; W84 fixed W83-F1/F2 and promoted pagepool_suite_a/global_alloc) | W69 hosted run 51038179057 green with original lanes; W72-extended Miri/ASan lanes, W73 six-model shuttle lane, W79 104-test loom lane, and W84 pagepool-tsan lane not yet dispatched on GitHub Actions; 10 slow runtime loom models, slow pagepool loom tests, no Rust UBSan, and remaining pagepool TSan exclusions (`realloc_guard` >120 s; fault-count/fork tests ignored under `cfg(pagepool_tsan)`; mimalloc benchmarks gated) remain tracked in `docs/production/concurrency-quality-gates.md` |
 | Operational scripts (`scripts/ops`, `scripts/replication`, `scripts/soak`, `scripts/bench`, `scripts/release`, `deploy/**`) | Static lint + offline help/dry-run/plan smoke; backup/restore/PITR and native-to-native replication drills run live in `native-pg18-drills` (Docker `postgres:18`); pgrust live modes need a built pgrust server | Gate: `script-lint` + `script-dry-runs` in nightly `script-gates`; native PG18 reference drills in `native-pg18-drills`; live pgrust drills partially wired in weekly `live-smoke` (`core,columnar,health,supervisor` only; backup-restore/replication/PITR/upgrade/soak not wired) |
 
 ## (a) Referenced-but-missing files, scripts, and docs
@@ -358,11 +357,12 @@ rustc 1.96.0. W69 hosted run 51038179057 was green with the original lanes;
 the W72-extended lanes, W73 six-model shuttle lane, W79 104-test loom lane,
 and W83 pagepool-tsan lane are not yet dispatched.
 W83 restored `scripts/pagepool-tsan.sh` and wired the Docker `pagepool-tsan`
-lane (32 default targets / 83 test executions passing, 106 s fresh
-container; W83-F1/F2 TSan findings excluded pending production fixes, see
-`docs/production/concurrency-quality-gates.md`); broader workspace sanitizer
-wrappers are still absent, so full-workspace sanitizer coverage is not
-wired.
+lane; W84 fixed W83-F1/F2 (PAGEMAP fd ordering, central stack stale
+`next_batch` reads) and promoted `pagepool_suite_a` and `global_alloc`, so
+all 34 default targets / 109 TSan test executions pass in 126 s fresh
+container (see `docs/production/concurrency-quality-gates.md`); broader
+workspace sanitizer wrappers are still absent, so full-workspace sanitizer
+coverage is not wired.
 
 ## (d) Script gates wired by W15 (and remaining live-drill gaps)
 
@@ -571,9 +571,9 @@ not changed by W53.
 5. **P1 — expand workspace test/sanitizer coverage.** Grow the nightly test
    subset beyond 8 crates in shard-friendly batches and restore sanitizer
    wrappers (`scripts/pagepool-tsan.sh` restored in W83; broader wrappers
-   remain absent) with explicit timeouts; fix W83-F1/F2 so
-   `pagepool_suite_a` and `global_alloc` can join the default pagepool TSan
-   set.
+   remain absent) with explicit timeouts; W84 fixed W83-F1/F2 and promoted
+   `pagepool_suite_a` and `global_alloc` into the default 34-target pagepool
+   TSan set.
 6. **P2 — clean up documentation/reference drift.** `scripts/check.sh` is
    restored as a shim over `scripts/ci/verify-all.sh` and the `doc-paths` lane
    now gates markdown path citations against `scripts/ci/doc_path_allowlist.txt`;

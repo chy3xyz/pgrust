@@ -9,6 +9,8 @@
 #   - tests/{faults,frames,spans,global_fit_fence}.rs mark minor-fault/SEGV
 #     tests ignored (TSan shadow faults inflate ru_minflt and its SEGV handler
 #     exits 66).
+# All 34 non-loom/non-shuttle pagepool targets run by default (W84 promoted
+# pagepool_suite_a and global_alloc after fixing W83-F1/W83-F2).
 #
 # Validated recipe (same as scripts/ci/concurrency-quality-gates.sh sanitizer
 # lanes): pinned Rust 1.96.0 with RUSTC_BOOTSTRAP=1, RUSTFLAGS containing
@@ -39,7 +41,6 @@ EX_GAP=78
 USE_DOCKER=0
 OFFLINE=0
 DRY_RUN=0
-INCLUDE_KNOWN_FINDINGS=0
 JOBS=""
 TIMEOUT=300
 FILTER=""
@@ -55,10 +56,10 @@ TIMEOUT_MARKER="${TMPDIR:-/tmp}/pagepool-tsan-timeout.$$"
 # All non-loom/non-shuttle pagepool test targets (autotests = false in
 # Cargo.toml, so these are the explicit [[test]] targets). pagepool_suite_a..e
 # run their ignored process-isolated modules in fresh child processes.
-# Known TSan findings (W83-F1 in os.rs::mapped_of via pagepool_suite_a's
-# cross_thread; W83-F2 stale central next_batch reads via global_alloc) are
-# excluded from the default passing gate but remain selectable with --filter
-# or --include-known-findings for reproduction/follow-up.
+# W84 fixed the two former known TSan findings (W83-F1 in os.rs::mapped_of via
+# pagepool_suite_a's cross_thread; W83-F2 stale central next_batch reads via
+# global_alloc), so every target below is in the default passing set.
+# --include-known-findings remains accepted as a compatibility no-op.
 TARGETS=(
     lib
     pagepool_suite_a
@@ -119,39 +120,36 @@ Options:
   --timeout SECS          Per-target cargo test timeout in seconds (default
                           300; 0 disables the timeout).
   --include-known-findings
-                          Add the two targets with known W83 TSan findings
-                          (pagepool_suite_a and global_alloc) to the default
-                          set; these reproduce findings and are not expected
-                          to be green until the production issues are fixed.
+                          Compatibility no-op: the former W83 known-finding
+                          targets (pagepool_suite_a and global_alloc) are
+                          fixed in W84 and are now in the default set.
   --filter PATTERN        Comma-separated substring filter over ALL curated
-                          targets (including known-finding targets). If
-                          PATTERN matches target names, only those targets
-                          run. If it matches no target name, PATTERN is
-                          passed to libtest as a test-name filter for every
-                          default target.
+                          targets. If PATTERN matches target names, only
+                          those targets run. If it matches no target name,
+                          PATTERN is passed to libtest as a test-name filter
+                          for every default target.
   --dry-run               Print the exact planned commands without running
                           cargo, Docker, or tests.
   --list-targets          Print the default curated target list and exit 0.
   -h, --help              Show this help and exit 0.
 
-Test selection (default: 32 targets; all non-loom/non-shuttle [[test]]
-targets + --lib except the two known-finding targets):
-  lib, pagepool_suite_b..e, age_claimer, base_pages, by_arch_order,
-  dead_runs_sweep, faults, frames, global_cap, global_fit_fence,
-  global_fit_tail (skips realloc_guard), global_live, global_policy,
-  global_realloc_moves, global_va_full, hatch, host_press_age,
-  host_pressure, idle_home, idle_tails, idle_tails_held,
+Test selection (default: 34 targets; all non-loom/non-shuttle [[test]]
+targets + --lib):
+  lib, pagepool_suite_a..e, age_claimer, base_pages, by_arch_order,
+  dead_runs_sweep, faults, frames, global_alloc, global_cap,
+  global_fit_fence, global_fit_tail (skips realloc_guard), global_live,
+  global_policy, global_realloc_moves, global_va_full, hatch,
+  host_press_age, host_pressure, idle_home, idle_tails, idle_tails_held,
   idle_tails_held_budgeted, no_alloc, peak_warmzero, present, reclaim,
   scatter, spans, tenants_default.
 
-Known TSan findings excluded from the default passing set (selectable with
---filter pagepool_suite_a / --filter global_alloc or
---include-known-findings; see docs/production/concurrency-quality-gates.md
-W83-F1/W83-F2):
-  - pagepool_suite_a (its cross_thread module races in os.rs::mapped_of on
-    the Relaxed PAGEMAP fd publication; intermittent ~10% locally).
-  - global_alloc (central::Stack::pop stale next_batch reads race with user
-    writes to reused blocks; observed 3/5 local runs).
+Former W83 known-finding targets (now fixed in W84 and in the default set,
+see docs/production/concurrency-quality-gates.md W84):
+  - pagepool_suite_a: W83-F1 fixed in os.rs::mapped_of with Acquire load and
+    AcqRel/Acquire compare_exchange (mirrors present.rs PAGEMAP_SCAN opener).
+  - global_alloc: W83-F2 fixed by serializing central stack removers
+    (pop/take_all) under the key's remover spin bit, so a pop never reads
+    next_batch from a popped/reused user block; push stays lock-free.
 
 Excluded from all runs:
   - global_fit_tail::realloc_guard: >120 s under TSan locally (the other
@@ -181,13 +179,7 @@ gap() {
     exit "$EX_GAP"
 }
 
-DEFAULT_TARGETS=()
-for t in "${TARGETS[@]}"; do
-    case "$t" in
-        pagepool_suite_a|global_alloc) ;;
-        *) DEFAULT_TARGETS+=("$t") ;;
-    esac
-done
+DEFAULT_TARGETS=("${TARGETS[@]}")
 
 list_targets() {
     local t
@@ -358,7 +350,7 @@ while [ "$#" -gt 0 ]; do
             shift 2
             ;;
         --include-known-findings)
-            INCLUDE_KNOWN_FINDINGS=1
+            # W84: former known-finding targets are in the default set; accept as a no-op.
             shift
             ;;
         --filter)
@@ -382,11 +374,7 @@ cd "$ROOT"
 SELECTED_TARGETS=()
 TEST_NAME_FILTER=""
 if [ -z "$FILTER" ]; then
-    if [ "$INCLUDE_KNOWN_FINDINGS" -eq 1 ]; then
-        SELECTED_TARGETS=("${TARGETS[@]}")
-    else
-        SELECTED_TARGETS=("${DEFAULT_TARGETS[@]}")
-    fi
+    SELECTED_TARGETS=("${DEFAULT_TARGETS[@]}")
 else
     filter_found=0
     for t in "${TARGETS[@]}"; do
