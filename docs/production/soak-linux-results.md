@@ -14,6 +14,14 @@ retained pages, 9% thread stacks) and measures `PGRUST_POOL_IDLE_TAIL=1` /
 mimalloc reductions on the same artifact/config; read it before quoting or
 tuning these numbers.
 
+**5k mitigation follow-up (W66):** [`idletail-5k-results.md`](idletail-5k-results.md)
+validates `PGRUST_POOL_IDLE_TAIL=1` at 5k on the full fast-profile artifact:
+**1.238 MB/conn** at 5k idle and **1.246 MB/conn** at 5k idle + 64 active
+(W45 defaults 2.308/2.331 MB/conn), zero errors/timeouts/cancels, and
+`PGRUST_ALLOCATOR=mimalloc` at **1.128 MB/conn** 5k idle; a new
+`scripts/soak/reactivation_latency.py` probe found no measurable reactivation
+latency regression under idletail. Target ≤1 MB/conn still not met.
+
 All three clean legs kept the server alive with zero client errors, zero
 admission-queue timeouts, zero server errors and zero query cancels, reached
 their full connection targets (1,000 / 5,000 / 5,064) on Linux, and produced
