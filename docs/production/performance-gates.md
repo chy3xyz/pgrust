@@ -2,9 +2,12 @@
 
 Status: **procedure + scaffolding** (2026-12-22). No performance gate is wired
 into CI yet: `.github/workflows/ci.yml`, `.github/workflows/nightly.yml`, and
-`scripts/ci/verify-all.sh` have no benchmark lane, and no benchmark results or
-baseline artifacts are checked in. The executable pieces added for this work
-are:
+`scripts/ci/verify-all.sh` have no benchmark lane, and no benchmark baselines
+or raw artifacts are checked in. A first local Linux arm64 container baseline
+against native PG18 is recorded in
+[`benchmark-baseline-results.md`](benchmark-baseline-results.md); it ran on a
+shared host with noisy OLTP/analytical samples and is advisory only (no gate
+enabled). The executable pieces added for this work are:
 
 - `scripts/bench/reproducible_bench.sh` — local/CI-runnable driver with
   environment metadata, warmup/timed repetitions, JSON/CSV artifacts, and
