@@ -11,7 +11,13 @@ fast-profile 6 PASS / 0 FAIL / 2 SKIP — still experimental); see
 restore/settle path and live-reran `eio` on a current pgrust fast-profile
 artifact and native PG18.7 (both PASS; pgrust crash supervisor now observed
 exiting rc=1 with typed `postmaster.pid` EROFS FATAL, recovering rows 1,3).
-pgrust results are **not production evidence**; `fsync`/true power-loss, pgrust
+W114 added a deterministic one-shot LD_PRELOAD `fsync`/`fdatasync` EIO
+error-return lane (`fsync` mode) and live-exercised it on native PG18.7 and the
+`w109-current` pgrust artifact. The injection fired (client rc=2/PANIC, crash
+recovery, committed row 1 survived) but the failed row 2's already-written WAL
+record was replayed/visible after restart, so the mode returns explicit
+**SKIP** (not PASS) and does not close fsync/power-loss. pgrust results are
+**not production evidence**; true power-loss/silent-loss, torn writes, pgrust
 pending-checkpoint interruption, release/x86_64 builds, and crash artifacts
 remain **NEEDS-VERIFICATION**.
 
@@ -53,7 +59,7 @@ When run as root (the default `postgres:18` container user), it re-execs as the
 | `checkpoint_interrupt` | Seed/checkpoint, commit 499 more rows, open an uncommitted row `9999`, `SIGSTOP` the checkpointer child, issue `CHECKPOINT` asynchronously, verify the request is pending and no new checkpoint starts/completes while frozen, then `SIGKILL` the postmaster and all children (including the stopped checkpointer). Restart. | Checkpointer observed in stopped state `T`; pending `CHECKPOINT` does not complete before the crash; all children die; restart recovers exactly 500 committed rows and zero uncommitted rows (`9999` absent); crash-recovery log present. Invariant: committed not lost, uncommitted not visible across an interrupted pending checkpoint. | Deterministic pending-checkpoint interruption (freeze checkpointer before the checkpoint runs), not a mid-write crash or fsync failure. |
 | `enospc` | Fill a dedicated 64 MB (48–1024 MB) tmpfs to real ENOSPC: seed committed row + CHECKPOINT, fill with `dd` until ENOSPC, large write tx, temp/sort query, partially-fitting atomic tx with 256 KB headroom, free filler, restart and verify+commit. Auto-mounts tmpfs when run as root in a privileged container (or `--enospc-dir` pre-mounted); explicit SKIP when no small mount is available. | Fill hits ENOSPC; failed tx reports space error and is not committed/visible; temp sort fails cleanly; small row in an atomic tx rolls back when the following insert hits ENOSPC; server stays up or is recovered on restart; committed rows survive with no corruption/WAL errors; post-free commit survives. See `fault-injection-lab.md` for real native PG18 and pgrust PASS evidence. | Privileged/root or pre-mounted small tmpfs needed; unprivileged `postgres:18 --network none` stays explicit SKIP. |
 | `eio` | Privileged loop-backed ext4 over dm-linear; switch dm target to `error` while running, fail `BEGIN; INSERT; COMMIT` with EIO/PANIC, stop/restore linear+remount, restart and verify. Auto-provisioned as root with `dmsetup`/`losetup`/`mkfs.ext4`; explicit SKIP otherwise. W109 restore retries/lazily unmounts after holder drain, uses `dmsetup suspend --nolockfs --noflush`, and keeps `helper.log`; mode waits a bounded settle window for crash-restart before declaring a server alive. | Injected EIO fails the transaction nonzero with EIO/read-only/PANIC evidence; failed row not committed; server abort/crash-restart must settle (PG18 postmaster rc=134; pgrust W109 current artifact: backend signal 6, supervisor crash-restart, typed `FATAL: could not remove old lock file "postmaster.pid": Read-only file system`, supervisor rc=1; harness asserts nonzero exit + typed postmaster.pid EROFS/EIO FATAL for pgrust). W102 also adds strict readiness/write FATAL + Recheck EROFS/EIO invalid (unit-tested; live EIO hits the pre-existing stale-lock removal FATAL first, so strict write path is not separately live-distinguished). After restore/remount restart recovers only committed row 1, failed row 2 absent, post-recovery row 3 committed (final rows 1,3). Live PASS for native PG18.7 and pgrust `7b966c5883` in `fault-injection-lab.md` / `fault-injection-pgrust-results.md`. | Static whole-device dm-error, not timed/flaky/torn writes; ext4 remounts read-only; dm-flakey/dm-flonum unavailable in Docker Desktop container. Never run concurrently against one Docker VM. |
-| `fsync` | Explicit SKIP. | No PASS recorded. | Requires dm-flakey `drop_writes`/`error_writes`, dm-flonum/torn-write injection, syscall fsync error injection, or a dedicated VM/hardware power-cut harness; lab plan and probe results in `fault-injection-lab.md`. |
+| `fsync` | One-shot LD_PRELOAD `fsync_fault_shim.c` interposes `fdatasync`/`fsync` on descriptors under `pg_wal/`; after seeding row 1 + `CHECKPOINT`, arms one trigger and runs `BEGIN; INSERT row 2; COMMIT;`. Returns `-1/EIO` on the WAL flush without calling the real sync; later syncs recover normally. Explicit SKIP when not Linux, `/proc/self/fd` missing, no C compiler, or server not dynamically linked. | COMMIT must fail nonzero with no `COMMIT` success line and sync-error/PANIC evidence (`PANIC: could not fdatasync ... Input/output error`); server must PANIC and crash-restart/recover (or controlled nonzero exit then manual restart) with crash-recovery log; committed row 1 must survive; failed row 2 must be **absent** for PASS; post-recovery row 3 + `CHECKPOINT` commits and final rows exact. Live runs on native PG18.7 and experimental pgrust `w109-current` (`7b966c5883`) injected EIO/fired/panicked/recovered but **row 2 was replayed/visible** (WAL record written before failed sync; ambiguous commit outcome, not silent success), so mode returned explicit **SKIP** with full evidence in `fault-injection-lab.md` §4.1, not PASS; unprivileged `postgres:18` no-compiler also explicit SKIP. | Error-return injection only: does NOT model lost unsynced pages, torn/partial writes, reordered writes, or a true power cut; those need dm-flakey/dm-flonum or a dedicated VM/hardware power-cut runner. Does not prove failed transaction absent after restart on a live kernel (WAL replay observed). |
 
 ## 3. Validated local results (native PostgreSQL 18)
 
@@ -127,7 +133,7 @@ validation are in `docs/production/fault-injection-pgrust-results.md`.
 | `wal_truncate` | **PASS** | Truncated checkpoint WAL segment; startup exited rc=1 with `PANIC: could not locate a valid checkpoint record...` (pgrust additionally panicked/aborted the startup thread with signal 6). |
 | `wal_corruption` | **PASS** | Corrupt WAL bytes detected (`incorrect resource manager data checksum...`; a repeat hit `invalid magic number...`), redo stopped, only pre-checkpoint seed served (count=1). |
 | `checkpoint_interrupt` | **SKIP** | pgrust checkpointer is an in-process thread with no checkpointer child to `SIGSTOP`; deterministic pending-checkpoint freeze not injectable without product hooks; not counted as PASS. |
-| `enospc` / `eio` / `fsync` | **SKIP** (W28 macOS) | Original macOS unprivileged run had no privileged block/filesystem fault injection; W44 later recorded Linux privileged `enospc` PASS and `eio` PASS experimentally (and `checkpoint_interrupt`/`fsync` SKIP) in `docs/production/fault-injection-lab.md`, running as `PASS_WITH_SKIPS` (6 PASS, 0 FAIL, 2 SKIP). Not counted as production evidence. |
+| `enospc` / `eio` / `fsync` | **SKIP** (W28 macOS) | Original macOS unprivileged run had no privileged block/filesystem fault injection; W44 later recorded Linux privileged `enospc` PASS and `eio` PASS experimentally (and `checkpoint_interrupt`/`fsync` SKIP) in `docs/production/fault-injection-lab.md`, running as `PASS_WITH_SKIPS` (6 PASS, 0 FAIL, 2 SKIP). W114 later added a Linux `fsync` syscall error-return lane and live-exercised it on native PG18.7 and the `w109-current` pgrust artifact; injection fired but failed row 2 replayed after restart, so result remains **SKIP** (not PASS, not a power-loss result). Not counted as production evidence. |
 
 Overall pgrust run (W28 macOS): `PASS_WITH_SKIPS` (4 PASS, 0 FAIL, 4 SKIP), exit 0 in 12 s.
 
@@ -200,6 +206,31 @@ SIGINT race. W102 `AddToDataDirLockFileStrict` remains unit-tested rather than
 separately live-hit. Details in
 `docs/production/fault-injection-pgrust-results.md` ("W109 follow-up") and
 `docs/production/fault-injection-lab.md` §3.3.
+
+W114 follow-up (2026-12-23, **live harness addition + live rerun**): added
+`scripts/ops/fsync_fault_shim.c` and `scripts/ops/test_fsync_fault_shim.sh`
+plus `mode_fsync` in `scripts/ops/fault_injection_drill.sh`: a deterministic
+one-shot LD_PRELOAD `fdatasync`/`fsync` EIO error return on a WAL descriptor
+under `pg_wal/`, armed after row 1 + `CHECKPOINT` and injected into the next
+COMMIT's WAL flush; explicit SKIP when Linux `/proc/self/fd`, C compiler, or
+dynamic-link prerequisites are missing. Live injection on native PG18.7 and the
+experimental pgrust `w109-current` fast-profile artifact (`7b966c5883`,
+`postgres` SHA-256 `5cf8d182...`) fired and produced client COMMIT rc=2 with
+`PANIC: could not fdatasync file "000000010000000000000001": Input/output
+error`, backend signal 6, crash restart/recovery (pgrust supervisor
+reinitialized; no Rust panic text), and committed row 1 survived; however the
+failed row 2's already-written WAL record was replayed/visible, and row 3
+committed after recovery (final rows 1,2,3). Because the required
+failed-row-not-committed/unsynced-loss invariant was not met, both live modes
+returned explicit **SKIP** (0 PASS, 0 FAIL, 1 SKIP; not a fake PASS).
+Unprivileged `postgres:18 --modes fsync` also explicit SKIP (no C compiler).
+Caveat: this is an error-return drill only; WAL write preceded the failed sync,
+so failed transaction replay shows commit outcome is ambiguous after an fsync
+error, and lost unsynced pages/torn writes/true power cut remain
+NEEDS-VERIFICATION hardware/VM lab work. Evidence outside repo under
+`/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w114-fsync/`; details in
+`docs/production/fault-injection-lab.md` §4.1 and
+`docs/production/fault-injection-pgrust-results.md` ("W114 follow-up").
 
 ## 5. How to run
 
@@ -284,7 +315,8 @@ PostgreSQL 18 reference drills or the single experimental pgrust run:
   (see `docs/production/verification-gaps.md` and `docs/production/live-verification.md`);
 - `fsync` silent-loss/torn-write behavior and true power loss for both native
   PostgreSQL 18 and pgrust (W44 covers tmpfs ENOSPC and static dm-error EIO in
-  a privileged container; see `docs/production/fault-injection-lab.md`).
+  a privileged container; W114 adds only a syscall `fsync`/`fdatasync` EIO
+  error-return lane with WAL replay caveat; see `docs/production/fault-injection-lab.md`).
 
 Live `kill9`, `page_corruption`, `wal_truncate`, and `wal_corruption` passed
 experimentally on one pgrust build; W44 also passed `enospc` and `eio`
@@ -306,13 +338,19 @@ for G1 remains open.
 
 ## 7. Open gaps and recommendations
 
-- **ENOSPC and static EIO are now covered in a privileged container; fsync
-  failure and power loss are not.** W44 implements real tmpfs ENOSPC and
-  loop+dm-error EIO modes with native PG18 and experimental pgrust PASS
-  evidence in `docs/production/fault-injection-lab.md`. Timed write drops/torn
-  writes (dm-flakey/dm-flonum), real-ext4 ENOSPC, and VM/hardware power-cut
-  tests still need a dedicated Linux runner; the lab plan is in that document.
-  The unprivileged nightly container keeps explicit SKIPs for these modes.
+- **ENOSPC and static EIO are covered in a container; W114 implemented and
+  live-exercised the fsync syscall error-return lane but it returned SKIP, and
+  true fsync silent failure/torn writes/power loss are not covered.** W44
+  implements real tmpfs ENOSPC and loop+dm-error EIO modes with native PG18 and
+  experimental pgrust PASS evidence; W114 adds the one-shot LD_PRELOAD
+  `fsync`/`fdatasync` EIO error-return lane (`fault-injection-lab.md` §4.1),
+  live-exercised on native PG18.7 and pgrust `w109-current`; the failed row's
+  already-written WAL record was replayed after restart, so the mode returns
+  explicit SKIP (not PASS). Timed write drops/torn writes (dm-flakey/dm-flonum),
+  real-ext4 ENOSPC, and VM/hardware power-cut tests still need a dedicated
+  Linux runner; the lab plan is in that document. The unprivileged nightly
+  container keeps explicit SKIPs for these modes when prerequisites are
+  unavailable.
 - **Page corruption is post-shutdown block corruption**, not a mid-write torn
   page; it proves checksum detection on read/restart, not repair or crash-time
   write ordering.

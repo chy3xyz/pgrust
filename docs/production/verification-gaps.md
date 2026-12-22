@@ -74,10 +74,37 @@ verify. It is not a verification pass.
   (fires before W102's strict readiness/status writes; old W101 artifact gives
   the same result with the settle harness), so W102
   `AddToDataDirLockFileStrict` remains unit-tested rather than separately
-  live-hit. Still open: `fsync`/power loss, pgrust `checkpoint_interrupt` hook,
-  release/x86_64 live runs, crash artifacts. See the W109 sections in
+  live-hit. Still open at W109: `fsync`/power loss, pgrust
+  `checkpoint_interrupt` hook, release/x86_64 live runs, crash artifacts
+  (W114 later added a syscall fsync error-return lane whose live result was
+  explicit SKIP after failed-row WAL replay; true power loss/torn writes remain
+  open). See the W109 sections in
   `docs/production/fault-injection-pgrust-results.md` and
   `docs/production/fault-injection-lab.md`.
+- W114 update: added a deterministic one-shot LD_PRELOAD WAL
+  `fsync`/`fdatasync` EIO error-return lane (`scripts/ops/fsync_fault_shim.c`,
+  `scripts/ops/test_fsync_fault_shim.sh`, `mode_fsync` in
+  `scripts/ops/fault_injection_drill.sh`) with explicit SKIP on unsupported
+  environments and no fake PASS. Offline shim self-test PASS; live Linux
+  aarch64 execution on native PG18.7 and the experimental pgrust `w109-current`
+  artifact (`7b966c5883`, `postgres` SHA-256 `5cf8d182...`) returned explicit
+  **SKIP** (0 PASS, 0 FAIL, 1 SKIP each; not counted as PASS): injected WAL
+  `fdatasync` EIO fired, COMMIT rc=2 `PANIC: could not fdatasync file
+  "000000010000000000000001": Input/output error`, backend signal 6, crash
+  restart/recovery (pgrust no Rust panic text), committed row 1 survived, but
+  already-written failed row 2 was replayed/visible after restart and
+  post-recovery row 3 committed (final rows 1,2,3); unprivileged `postgres:18
+  --user postgres --network none` also explicit SKIP (no C compiler). Honest
+  caveat: row 2 replay is real fsync-error-return ambiguity after the WAL
+  write, not silent success and not a power-cut test; because the required
+  failed-transaction-not-committed invariant is not met, `fsync` remains
+  explicit SKIP. True power loss/lost unsynced pages/torn writes remain open
+  hardware/VM lab work, as do pgrust `checkpoint_interrupt`, release/x86_64
+  live runs, and crash artifacts. Evidence outside repo under
+  `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w114-fsync/`; details in
+  `docs/production/fault-injection-lab.md` §4.1,
+  `docs/production/fault-injection-pgrust-results.md` ("W114 follow-up"), and
+  `docs/production/fault-injection-matrix.md` §4/§7.
 - W101 update: re-ran live Linux aarch64 validation on a fresh fast-profile
   artifact of `4fc1e7f8a9`. Closed: W96 `wal_truncate`/`wal_corruption` replay
   (no Rust panic/double-panic text; controlled signal 6 on PANIC; plus
