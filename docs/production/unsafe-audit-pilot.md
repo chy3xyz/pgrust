@@ -159,11 +159,13 @@ production baseline without raising it.
   contract/comment and existing test; now NaN passes and finite values are
   range-checked. This made `audit_w2_planner::nan_selectivity_is_accepted`
   pass.
-- Pre-existing failure note: `plan_shapes::rider_order_matches_pg_proc_and_lowerv4`
-  still fails because it reads the old path
-  `gravity/lowerv4/src/effects/fold.rs` (now a shim re-exporting
-  `gravity/lowerv4_vocab/src/fold.rs`); this predates W74 and was not changed
-  here. All other 403 planner tests pass.
+- Pre-existing failure note (fixed by W87): `plan_shapes::rider_order_matches_pg_proc_and_lowerv4`
+  read the old path `gravity/lowerv4/src/effects/fold.rs` (now a shim re-exporting
+  `gravity/lowerv4_vocab/src/fold.rs`). W87 points it at the vocab source, updates
+  the rustfmt-shaped source pins, and parses the current multi-line
+  `AggRow { fnoid: ..., class: ... }` rows in
+  `gravity/decompose/src/ops/agg/trans/table.rs`; the test passes and still
+  checks the planner/lowerer parity for all 161 aggregate rows.
 
 ### `gravity/fn`
 
@@ -273,9 +275,32 @@ Next steps after W80:
   `View` varlena payload access (316 `PackedVarlena::from_ptr`), shared
   interval/timetz/array raw readers, and a safe per-shim `EXTRA__` cell
   accessor (55 blocks);
-- `t_tiers::lints`: fix `gravity_lint` allocation tagging or generator tag
-  placement after rustfmt (and tag/allow the hand-written sites) as a
-  separate reviewed change; W80 did not introduce the failure.
+- `t_tiers::lints`: resolved by W87 (below); W80 did not introduce the failure.
+
+## W87 pre-existing test fixes (2026-12-22)
+
+- `gravity_lint::alloc_sites` now accepts a valid `// alloc:` tag that rustfmt
+  moved to the next standalone comment line or anywhere within the allocation's
+  own balanced `()`/`[]` expression (e.g. the closing `) // alloc: Cold` of a
+  multi-line `Box::new(`); a tag on an unrelated sibling still does not count.
+  The generator tags every allocation line after rustfmt and formats once more
+  so the generated shim families stay rustfmt-clean and `--check` deterministic.
+  Hand-written `gravity/fn` sites whose tags were outside their own expression
+  (or absent) were tagged. `cargo test --locked --offline -p gravity_fn --test
+  gravity_fn_suite -- t_tiers::` passes all 9 tests.
+- `planner` `plan_shapes::rider_order_matches_pg_proc_and_lowerv4` now reads
+  `gravity/lowerv4_vocab/src/fold.rs`, pins its current rustfmt-normalized
+  `order_free`/`walk_free` source, and parses the multi-line aggregate table;
+  `cargo test --locked --offline -p planner --lib
+  plan_shapes::rider_order_matches_pg_proc_and_lowerv4` passes.
+- `pagepool` macOS `tests::pool_kernels` failed because macOS tears down Rust
+  `thread_local!` storage before a `pthread_key_create` destructor runs: the old
+  `shelf::exit::at_exit` saw an empty `Shelf`, so an exited thread's shelved
+  blocks and stats slot leaked. `Shelf` now implements `Drop` to flush its
+  blocks to the central lists and release its stats slot while TLS is alive
+  (`stats::shelved_at` updates the slot directly), and the pthread key hook is
+  removed. `cargo test --locked --offline -p pagepool --lib -- --test-threads=1`
+  passes all 12 tests.
 
 ## Audit inventory of remaining top offenders
 

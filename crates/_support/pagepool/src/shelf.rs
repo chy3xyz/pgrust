@@ -4,7 +4,7 @@
 
 use crate::central::{self, Batch, Key, NONE, SIZES};
 use crate::reserve::zones;
-use crate::sync::{tls as thread_local, AtomicU32, AtomicU64, Ordering::*};
+use crate::sync::{tls as thread_local, AtomicU32, Ordering::*};
 use crate::{stats, CLASSES};
 use core::cell::Cell;
 
@@ -41,7 +41,6 @@ pub(crate) fn init() {
         let n = max / 8 / central::slot_bytes(s as u8);
         cap.store(n.clamp(2, 512) as u32, Relaxed);
     }
-    exit::make_key();
 }
 
 /// This thread's stats slot (taken, and the exit destructor armed, at the first call).
@@ -54,7 +53,6 @@ pub(crate) fn slot_index() -> usize {
         }
         let i = stats::take_slot();
         s.slot.set(i as u32 + 1);
-        exit::arm();
         i
     })
 }
@@ -169,16 +167,33 @@ pub fn flush_shelf() {
     flush_where(None);
 }
 
-pub(crate) fn flush_where(class: Option<crate::Class>) {
+fn flush_where_in(s: &Shelf, class: Option<crate::Class>, slot: u32) {
+    let slot_idx = slot.checked_sub(1).map(|i| i as usize);
     for i in 0..SK {
         let k = Key::from_index(i);
         if class.is_some_and(|c| k.class != c) {
             continue;
         }
-        let b = SHELF.with(|s| detach(s, k, s.counts[i].get()));
+        let b = detach(s, k, s.counts[i].get());
         if let Some(b) = b {
-            stats::shelved(-((b.n as usize * b.bytes as usize) as isize));
+            if let Some(slot) = slot_idx {
+                stats::shelved_at(slot, -((b.n as usize * b.bytes as usize) as isize));
+            }
             central::push_capped(k, b);
+        }
+    }
+}
+
+pub(crate) fn flush_where(class: Option<crate::Class>) {
+    SHELF.with(|s| flush_where_in(s, class, s.slot.get()));
+}
+
+impl Drop for Shelf {
+    fn drop(&mut self) {
+        let slot = self.slot.replace(0);
+        flush_where_in(self, None, slot);
+        if slot != 0 {
+            stats::give_slot(slot as usize - 1);
         }
     }
 }
@@ -192,49 +207,4 @@ pub fn low_warm() -> bool {
 #[cfg_attr(any(target_family = "wasm", miri), allow(dead_code))]
 pub(crate) fn mine() -> usize {
     SHELF.with(|s| s.bytes.get())
-}
-
-#[cfg(all(unix, not(shuttle)))]
-mod exit {
-    use super::*;
-
-    static KEY: AtomicU64 = AtomicU64::new(0);
-
-    extern "C" fn at_exit(_: *mut libc::c_void) {
-        super::flush_shelf();
-        let i = SHELF.with(|s| s.slot.replace(0));
-        if i != 0 {
-            stats::give_slot(i as usize - 1);
-        }
-    }
-
-    pub(super) fn make_key() {
-        if KEY.load(Acquire) != 0 {
-            return;
-        }
-        let mut key: libc::pthread_key_t = 0;
-        // SAFETY: `key` is a valid out pointer; `at_exit` stays valid for the process's life.
-        if unsafe { libc::pthread_key_create(&mut key, Some(at_exit)) } == 0 {
-            KEY.store(key as u64 + 1, Release);
-        }
-    }
-
-    pub(super) fn arm() {
-        let k = KEY.load(Acquire);
-        if k != 0 {
-            // SAFETY: a live key; any non-null value arms its destructor for this thread.
-            unsafe {
-                libc::pthread_setspecific(
-                    (k - 1) as libc::pthread_key_t,
-                    core::ptr::NonNull::<u8>::dangling().as_ptr().cast(),
-                )
-            };
-        }
-    }
-}
-
-#[cfg(any(not(unix), shuttle))]
-mod exit {
-    pub(super) fn make_key() {}
-    pub(super) fn arm() {}
 }

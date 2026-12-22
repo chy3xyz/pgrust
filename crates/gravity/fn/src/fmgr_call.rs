@@ -66,7 +66,7 @@ impl FmgrCall {
             proc_oid,
             nargs,
             collation,
-            Box::new(MemoryContext::new_bump("gravity_fn fmgr window")),
+            Box::new(MemoryContext::new_bump("gravity_fn fmgr window")), // alloc: Node
             RET_UNKNOWN,
         ) // alloc: Node
     }
@@ -83,7 +83,7 @@ impl FmgrCall {
             proc_oid,
             nargs,
             collation,
-            Box::new(parent.new_child_bump("gravity_fn fmgr result")),
+            Box::new(parent.new_child_bump("gravity_fn fmgr result")), // alloc: Node
             ret_typlen,
         ) // alloc: Node
     }

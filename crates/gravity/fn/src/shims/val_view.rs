@@ -357,7 +357,7 @@ pub extern "C-unwind" fn pg_size_pretty(e__: *mut ErrSlot, r__: *mut Region, a0_
                         out__
                     });
                 }
-                (buf = format!("{size} {name}"));
+                (buf = format!("{size} {name}")); // alloc: Exec
                 break;
             }
             let next = next.unwrap();
@@ -761,6 +761,7 @@ mod bpchartypmodout_m__ {
                         {
                             unsafe {
                                 *EXTRA__.with(|c__| c__.get()) = Some(Vec::new());
+                                // alloc: Node
                             }
                         };
                     }
@@ -798,6 +799,7 @@ mod varchartypmodout_m__ {
                         {
                             unsafe {
                                 *EXTRA__.with(|c__| c__.get()) = Some(Vec::new());
+                                // alloc: Node
                             }
                         };
                     }
@@ -818,6 +820,7 @@ pub extern "C-unwind" fn numerictypmodout(e__: *mut ErrSlot, r__: *mut Region, a
         let typmod = (a0__ as i32);
         let out = if adt_numeric::ops::is_valid_numeric_typmod(typmod) {
             format!(
+                // alloc: Exec
                 "({},{})",
                 adt_numeric::ops::numeric_typmod_precision(typmod),
                 adt_numeric::ops::numeric_typmod_scale(typmod)
@@ -853,6 +856,7 @@ pub extern "C-unwind" fn bittypmodout(e__: *mut ErrSlot, r__: *mut Region, a0__:
             };
             if (typmod >= 0) {
                 match mcx::vec_append_bytes(&mut out, format!("({typmod})").as_bytes()) {
+                    // alloc: Exec
                     Ok(v__) => v__,
                     Err(err__) => return fail(e__, err__.into()),
                 };
@@ -876,6 +880,7 @@ pub extern "C-unwind" fn varbittypmodout(e__: *mut ErrSlot, r__: *mut Region, a0
             };
             if (typmod >= 0) {
                 match mcx::vec_append_bytes(&mut out, format!("({typmod})").as_bytes()) {
+                    // alloc: Exec
                     Ok(v__) => v__,
                     Err(err__) => return fail(e__, err__.into()),
                 };
@@ -1066,12 +1071,12 @@ pub extern "C-unwind" fn acldefault_sql(
             b'S' => adt_acl::AclObjectType::ForeignServer,
             b'T' => adt_acl::AclObjectType::Type,
             other => {
-                let mut msg = Vec::new();
+                let mut msg = Vec::new(); // alloc: Exec
                 msg.extend_from_slice(b"unrecognized object type abbreviation: ");
                 msg.push(other);
                 return fail(
                     e__,
-                    (Box::new(types_error::PgError::error_raw_message(msg))).into(),
+                    (Box::new(types_error::PgError::error_raw_message(msg))).into(), // alloc: Cold
                 );
             }
         };

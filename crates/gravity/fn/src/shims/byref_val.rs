@@ -6362,6 +6362,7 @@ pub extern "C-unwind" fn intervaltypmodin(e__: *mut ErrSlot, a0__: View) -> Ret 
                     return fail(
                         e__,
                         (Box::new(
+                            // alloc: Cold
                             types_error::PgError::error("typmod array must be type cstring[]")
                                 .with_sqlstate(types_error::ERRCODE_ARRAY_ELEMENT_ERROR),
                         ))
@@ -6372,6 +6373,7 @@ pub extern "C-unwind" fn intervaltypmodin(e__: *mut ErrSlot, a0__: View) -> Ret 
                     return fail(
                         e__,
                         (Box::new(
+                            // alloc: Cold
                             types_error::PgError::error("typmod array must be one-dimensional")
                                 .with_sqlstate(types_error::ERRCODE_ARRAY_SUBSCRIPT_ERROR),
                         ))
@@ -6386,6 +6388,7 @@ pub extern "C-unwind" fn intervaltypmodin(e__: *mut ErrSlot, a0__: View) -> Ret 
                     return fail(
                         e__,
                         (Box::new(
+                            // alloc: Cold
                             types_error::PgError::error("typmod array must not contain nulls")
                                 .with_sqlstate(types_error::ERRCODE_NULL_VALUE_NOT_ALLOWED),
                         ))
@@ -6412,6 +6415,7 @@ pub extern "C-unwind" fn intervaltypmodin(e__: *mut ErrSlot, a0__: View) -> Ret 
                     return fail(
                         e__,
                         (Box::new(
+                            // alloc: Cold
                             types_error::PgError::error("invalid INTERVAL type modifier")
                                 .with_sqlstate(types_error::ERRCODE_INVALID_PARAMETER_VALUE),
                         ))
@@ -6457,6 +6461,7 @@ pub extern "C-unwind" fn timestamptypmodin(e__: *mut ErrSlot, a0__: View) -> Ret
                         return fail(
                             e__,
                             (Box::new(
+                                // alloc: Cold
                                 types_error::PgError::error("typmod array must be type cstring[]")
                                     .with_sqlstate(types_error::ERRCODE_ARRAY_ELEMENT_ERROR),
                             ))
@@ -6467,6 +6472,7 @@ pub extern "C-unwind" fn timestamptypmodin(e__: *mut ErrSlot, a0__: View) -> Ret
                         return fail(
                             e__,
                             (Box::new(
+                                // alloc: Cold
                                 types_error::PgError::error("typmod array must be one-dimensional")
                                     .with_sqlstate(types_error::ERRCODE_ARRAY_SUBSCRIPT_ERROR),
                             ))
@@ -6481,6 +6487,7 @@ pub extern "C-unwind" fn timestamptypmodin(e__: *mut ErrSlot, a0__: View) -> Ret
                         return fail(
                             e__,
                             (Box::new(
+                                // alloc: Cold
                                 types_error::PgError::error("typmod array must not contain nulls")
                                     .with_sqlstate(types_error::ERRCODE_NULL_VALUE_NOT_ALLOWED),
                             ))
@@ -6507,6 +6514,7 @@ pub extern "C-unwind" fn timestamptypmodin(e__: *mut ErrSlot, a0__: View) -> Ret
                         return fail(
                             e__,
                             (Box::new(
+                                // alloc: Cold
                                 types_error::PgError::error("invalid type modifier")
                                     .with_sqlstate(types_error::ERRCODE_INVALID_PARAMETER_VALUE),
                             ))
@@ -6524,6 +6532,7 @@ pub extern "C-unwind" fn timestamptypmodin(e__: *mut ErrSlot, a0__: View) -> Ret
                 return fail(
                     e__,
                     (Box::new(
+                        // alloc: Cold
                         types_error::PgError::error("invalid type modifier")
                             .with_sqlstate(types_error::ERRCODE_INVALID_PARAMETER_VALUE),
                     ))
@@ -6565,6 +6574,7 @@ pub extern "C-unwind" fn timestamptztypmodin(e__: *mut ErrSlot, a0__: View) -> R
                         return fail(
                             e__,
                             (Box::new(
+                                // alloc: Cold
                                 types_error::PgError::error("typmod array must be type cstring[]")
                                     .with_sqlstate(types_error::ERRCODE_ARRAY_ELEMENT_ERROR),
                             ))
@@ -6575,6 +6585,7 @@ pub extern "C-unwind" fn timestamptztypmodin(e__: *mut ErrSlot, a0__: View) -> R
                         return fail(
                             e__,
                             (Box::new(
+                                // alloc: Cold
                                 types_error::PgError::error("typmod array must be one-dimensional")
                                     .with_sqlstate(types_error::ERRCODE_ARRAY_SUBSCRIPT_ERROR),
                             ))
@@ -6589,6 +6600,7 @@ pub extern "C-unwind" fn timestamptztypmodin(e__: *mut ErrSlot, a0__: View) -> R
                         return fail(
                             e__,
                             (Box::new(
+                                // alloc: Cold
                                 types_error::PgError::error("typmod array must not contain nulls")
                                     .with_sqlstate(types_error::ERRCODE_NULL_VALUE_NOT_ALLOWED),
                             ))
@@ -6615,6 +6627,7 @@ pub extern "C-unwind" fn timestamptztypmodin(e__: *mut ErrSlot, a0__: View) -> R
                         return fail(
                             e__,
                             (Box::new(
+                                // alloc: Cold
                                 types_error::PgError::error("invalid type modifier")
                                     .with_sqlstate(types_error::ERRCODE_INVALID_PARAMETER_VALUE),
                             ))
@@ -6632,6 +6645,7 @@ pub extern "C-unwind" fn timestamptztypmodin(e__: *mut ErrSlot, a0__: View) -> R
                 return fail(
                     e__,
                     (Box::new(
+                        // alloc: Cold
                         types_error::PgError::error("invalid type modifier")
                             .with_sqlstate(types_error::ERRCODE_INVALID_PARAMETER_VALUE),
                     ))
@@ -6673,6 +6687,7 @@ pub extern "C-unwind" fn timetypmodin(e__: *mut ErrSlot, a0__: View) -> Ret {
                         return fail(
                             e__,
                             (Box::new(
+                                // alloc: Cold
                                 types_error::PgError::error("typmod array must be type cstring[]")
                                     .with_sqlstate(types_error::ERRCODE_ARRAY_ELEMENT_ERROR),
                             ))
@@ -6683,6 +6698,7 @@ pub extern "C-unwind" fn timetypmodin(e__: *mut ErrSlot, a0__: View) -> Ret {
                         return fail(
                             e__,
                             (Box::new(
+                                // alloc: Cold
                                 types_error::PgError::error("typmod array must be one-dimensional")
                                     .with_sqlstate(types_error::ERRCODE_ARRAY_SUBSCRIPT_ERROR),
                             ))
@@ -6697,6 +6713,7 @@ pub extern "C-unwind" fn timetypmodin(e__: *mut ErrSlot, a0__: View) -> Ret {
                         return fail(
                             e__,
                             (Box::new(
+                                // alloc: Cold
                                 types_error::PgError::error("typmod array must not contain nulls")
                                     .with_sqlstate(types_error::ERRCODE_NULL_VALUE_NOT_ALLOWED),
                             ))
@@ -6723,6 +6740,7 @@ pub extern "C-unwind" fn timetypmodin(e__: *mut ErrSlot, a0__: View) -> Ret {
                         return fail(
                             e__,
                             (Box::new(
+                                // alloc: Cold
                                 types_error::PgError::error("invalid type modifier")
                                     .with_sqlstate(types_error::ERRCODE_INVALID_PARAMETER_VALUE),
                             ))
@@ -6740,6 +6758,7 @@ pub extern "C-unwind" fn timetypmodin(e__: *mut ErrSlot, a0__: View) -> Ret {
                 return fail(
                     e__,
                     (Box::new(
+                        // alloc: Cold
                         types_error::PgError::error("invalid type modifier")
                             .with_sqlstate(types_error::ERRCODE_INVALID_PARAMETER_VALUE),
                     ))
@@ -6779,6 +6798,7 @@ pub extern "C-unwind" fn timetztypmodin(e__: *mut ErrSlot, a0__: View) -> Ret {
                         return fail(
                             e__,
                             (Box::new(
+                                // alloc: Cold
                                 types_error::PgError::error("typmod array must be type cstring[]")
                                     .with_sqlstate(types_error::ERRCODE_ARRAY_ELEMENT_ERROR),
                             ))
@@ -6789,6 +6809,7 @@ pub extern "C-unwind" fn timetztypmodin(e__: *mut ErrSlot, a0__: View) -> Ret {
                         return fail(
                             e__,
                             (Box::new(
+                                // alloc: Cold
                                 types_error::PgError::error("typmod array must be one-dimensional")
                                     .with_sqlstate(types_error::ERRCODE_ARRAY_SUBSCRIPT_ERROR),
                             ))
@@ -6803,6 +6824,7 @@ pub extern "C-unwind" fn timetztypmodin(e__: *mut ErrSlot, a0__: View) -> Ret {
                         return fail(
                             e__,
                             (Box::new(
+                                // alloc: Cold
                                 types_error::PgError::error("typmod array must not contain nulls")
                                     .with_sqlstate(types_error::ERRCODE_NULL_VALUE_NOT_ALLOWED),
                             ))
@@ -6829,6 +6851,7 @@ pub extern "C-unwind" fn timetztypmodin(e__: *mut ErrSlot, a0__: View) -> Ret {
                         return fail(
                             e__,
                             (Box::new(
+                                // alloc: Cold
                                 types_error::PgError::error("invalid type modifier")
                                     .with_sqlstate(types_error::ERRCODE_INVALID_PARAMETER_VALUE),
                             ))
@@ -6846,6 +6869,7 @@ pub extern "C-unwind" fn timetztypmodin(e__: *mut ErrSlot, a0__: View) -> Ret {
                 return fail(
                     e__,
                     (Box::new(
+                        // alloc: Cold
                         types_error::PgError::error("invalid type modifier")
                             .with_sqlstate(types_error::ERRCODE_INVALID_PARAMETER_VALUE),
                     ))
@@ -7096,6 +7120,7 @@ pub extern "C-unwind" fn jsonb_array_length(e__: *mut ErrSlot, a0__: View) -> Re
             (match adt_jsonb::container::array_length(jb.as_bytes()).map_err(
                 (|p_1__| {
                     Box::new(
+                        // alloc: Cold
                         types_error::PgError::error(p_1__)
                             .with_sqlstate(types_error::ERRCODE_INVALID_PARAMETER_VALUE),
                     )
@@ -7539,7 +7564,9 @@ pub extern "C-unwind" fn jsonb_bool(e__: *mut ErrSlot, a0__: View) -> Ret {
                             };
                             let out__: Box<types_error::PgError> = {
                                 Box::new(
+                                    // alloc: Cold
                                     types_error::PgError::error(std::format!(
+                                        // alloc: Cold
                                         "cannot cast jsonb {kind} to type {sqltype}",
                                         kind = kind_2__,
                                         sqltype = "boolean"
@@ -7550,7 +7577,7 @@ pub extern "C-unwind" fn jsonb_bool(e__: *mut ErrSlot, a0__: View) -> Ret {
                             out__
                         })
                         .into(),
-                    )
+                    );
                 }
             }
         };
@@ -7635,6 +7662,7 @@ pub extern "C-unwind" fn int2int4_sum(e__: *mut ErrSlot, a0__: View) -> Ret {
                                         return Err({
                                             let out__: Box<types_error::PgError> = {
                                                 Box::new(types_error::PgError::error(
+                                                    // alloc: Cold
                                                     "expected 2-element int8 array",
                                                 ))
                                             };
@@ -10506,6 +10534,7 @@ pub extern "C-unwind" fn in_range_time_interval(
             ({
                 let out__: Box<types_error::PgError> = {
                     Box::new(
+                        // alloc: Cold
                         types_error::PgError::error(
                             "invalid preceding or following size in window function",
                         )
@@ -10581,6 +10610,7 @@ pub extern "C-unwind" fn in_range_timetz_interval(
             ({
                 let out__: Box<types_error::PgError> = {
                     Box::new(
+                        // alloc: Cold
                         types_error::PgError::error(
                             "invalid preceding or following size in window function",
                         )

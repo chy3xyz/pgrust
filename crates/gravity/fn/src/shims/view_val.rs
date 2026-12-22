@@ -952,7 +952,8 @@ pub extern "C-unwind" fn length_in_encoding(
         return fail(
             e__,
             (Box::new(
-                types_error::PgError::error(format!("invalid encoding name \"{src_name}\""))
+                // alloc: Cold
+                types_error::PgError::error(format!("invalid encoding name \"{src_name}\"")) // alloc: Cold
                     .with_sqlstate(types_error::ERRCODE_INVALID_PARAMETER_VALUE),
             ))
             .into(),

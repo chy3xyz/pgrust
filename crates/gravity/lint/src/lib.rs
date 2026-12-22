@@ -148,20 +148,92 @@ pub fn alloc_sites(crate_dir: &Path) -> Vec<AllocSite> {
     for path in rust_files(&crate_dir.join("src")) {
         let text = fs::read_to_string(&path).unwrap();
         let code = code_only(&text);
-        for (i, (line, code_line)) in text.lines().zip(code.lines()).enumerate() {
-            if let Some(pattern) = alloc_pattern(code_line) {
-                if !alloc_tag_ok(line) {
-                    out.push(AllocSite {
-                        path: path.clone(),
-                        line_no: i + 1,
-                        pattern,
-                        line: line.trim().to_owned(),
-                    });
+        let raw_lines: Vec<&str> = text.lines().collect();
+        let code_lines: Vec<&str> = code.lines().collect();
+        let starts = line_starts(&code);
+        let pairs = delimiter_pairs(&code);
+        for (i, (line, code_line)) in raw_lines.iter().zip(code_lines.iter()).enumerate() {
+            let Some((pattern, col)) = alloc_pattern_at(code_line) else {
+                continue;
+            };
+            if alloc_tag_ok(line) {
+                continue;
+            }
+            // rustfmt moves a trailing tag to its own next line when the code line is long or opens a
+            // multi-line call; the tag still names the allocation on the line above.
+            if raw_lines.get(i + 1).is_some_and(|next| {
+                next.trim_start().starts_with("// alloc:") && alloc_tag_ok(next)
+            }) {
+                continue;
+            }
+            // A tag on any line of the allocation's own balanced expression (its call/macro/bracket,
+            // e.g. the closing `) // alloc: Cold` rustfmt leaves after a multi-line `Box::new(`) is
+            // the same tag moved off the allocation line.
+            let pat_start = starts[i] + col;
+            let pat_end = pat_start + pattern.len();
+            if let Some((open, close)) = smallest_pair(&pairs, pat_start, pat_end) {
+                let lo = line_of(&starts, open);
+                let hi = line_of(&starts, close);
+                if raw_lines
+                    .get(lo..=hi)
+                    .is_some_and(|ls| ls.iter().any(|l| alloc_tag_ok(l)))
+                {
+                    continue;
                 }
             }
+            out.push(AllocSite {
+                path: path.clone(),
+                line_no: i + 1,
+                pattern,
+                line: line.trim().to_owned(),
+            });
         }
     }
     out
+}
+
+fn line_starts(text: &str) -> Vec<usize> {
+    let mut starts = vec![0];
+    starts.extend(
+        text.bytes()
+            .enumerate()
+            .filter_map(|(i, b)| (b == b'\n').then_some(i + 1)),
+    );
+    starts
+}
+
+fn line_of(starts: &[usize], off: usize) -> usize {
+    starts.partition_point(|&s| s <= off).saturating_sub(1)
+}
+
+/// Every balanced `(`..`)` and `[`..`]` pair in code-only text, as byte offsets.
+fn delimiter_pairs(code: &str) -> Vec<(usize, usize)> {
+    let mut stack: Vec<(u8, usize)> = Vec::new();
+    let mut pairs = Vec::new();
+    for (i, &b) in code.as_bytes().iter().enumerate() {
+        match b {
+            b'(' | b'[' => stack.push((b, i)),
+            b')' | b']' => {
+                let want = if b == b')' { b'(' } else { b'[' };
+                if let Some(pos) = stack.iter().rposition(|&(o, _)| o == want) {
+                    let (_, open) = stack[pos];
+                    stack.truncate(pos);
+                    pairs.push((open, i));
+                }
+            }
+            _ => {}
+        }
+    }
+    pairs
+}
+
+/// The smallest pair overlapping the pattern's byte span `start..end`.
+fn smallest_pair(pairs: &[(usize, usize)], start: usize, end: usize) -> Option<(usize, usize)> {
+    pairs
+        .iter()
+        .copied()
+        .filter(|&(open, close)| open < end && close >= start)
+        .min_by_key(|&(open, close)| close - open)
 }
 
 /// The first [`ALLOC_PATTERNS`] entry a line of CODE names (comments and literals already blanked by [`code_only`]): a pattern
@@ -169,12 +241,18 @@ pub fn alloc_sites(crate_dir: &Path) -> Vec<AllocSite> {
 /// `std::vec::Vec::new(` but not `ChargedVec::new(` / `PgVec::new(` / `ArenaVec::new(` (a charged or context-allocated
 /// constructor is no std allocation; TD-197 LINT-FP, memacct 2026-10-15T20:4xZ).
 pub fn alloc_pattern(code_line: &str) -> Option<&'static str> {
+    alloc_pattern_at(code_line).map(|(p, _)| p)
+}
+
+/// The first pattern (in [`ALLOC_PATTERNS`] order) a code line names and its byte column.
+fn alloc_pattern_at(code_line: &str) -> Option<(&'static str, usize)> {
     let ident = |c: char| c.is_alphanumeric() || c == '_';
-    ALLOC_PATTERNS.iter().copied().find(|p| {
+    ALLOC_PATTERNS.iter().copied().find_map(|p| {
         let anchored = p.starts_with(ident);
         code_line
             .match_indices(p)
-            .any(|(i, _)| !anchored || !code_line[..i].ends_with(ident))
+            .find(|(i, _)| !anchored || !code_line[..*i].ends_with(ident))
+            .map(|(i, _)| (p, i))
     })
 }
 

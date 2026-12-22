@@ -657,6 +657,7 @@ unsafe fn payload_of<R>(datum: *const u8, f: impl FnOnce(&[u8]) -> R) -> Result<
     out.map_err(|e| {
         e.unwrap_or_else(|| {
             Box::new(PgError::error(
+                // alloc: Cold
                 "gravity_fn: detoast failed without an error",
             ))
         })
