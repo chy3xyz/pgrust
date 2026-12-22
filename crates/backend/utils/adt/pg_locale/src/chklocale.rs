@@ -201,7 +201,7 @@ pub fn pg_get_encoding_from_locale(ctype: Option<&str>, write_message: bool) -> 
     // actually use UTF-8 (chklocale.c __darwin__ kluge).
     #[cfg(target_os = "macos")]
     if sys.is_empty() {
-        return Ok(PG_UTF8 as i32);
+        return Ok(PG_UTF8);
     }
 
     if write_message {

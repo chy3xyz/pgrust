@@ -577,14 +577,17 @@ fn file_info_from_stat(st: &libc::stat) -> FileInfo {
     let (mtime_sec, mtime_nsec) = (st.st_mtim.tv_sec as i64, st.st_mtim.tv_nsec as i64);
     FileInfo {
         size: st.st_size,
-        mode: st.st_mode as u32,
-        nlink: st.st_nlink.into(),
+        // `as _` with the field type as target: these are real conversions on
+        // macOS (u16 mode/nlink, i32 dev/blksize) and no-ops on Linux, without
+        // triggering clippy::unnecessary_cast / useless_conversion there.
+        mode: st.st_mode as _,
+        nlink: st.st_nlink as _,
         mtime_sec,
         mtime_nsec,
-        dev: st.st_dev as u64,
+        dev: st.st_dev as _,
         ino: st.st_ino,
         uid: st.st_uid,
         gid: st.st_gid,
-        blksize: st.st_blksize.into(),
+        blksize: st.st_blksize as _,
     }
 }

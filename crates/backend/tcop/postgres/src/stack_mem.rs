@@ -315,7 +315,7 @@ pub fn release_idle_stack() -> usize {
             });
             return len;
         }
-        return 0;
+        0
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {

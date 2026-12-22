@@ -32,12 +32,14 @@ pub fn pg_rusage_init() -> PgRUsage {
         libc::getrusage(RUSAGE_WHO, &mut ru);
     }
     PgRUsage {
-        tv_sec: tv.tv_sec as i64,
-        tv_usec: tv.tv_usec as i64,
-        ru_utime_sec: ru.ru_utime.tv_sec as i64,
-        ru_utime_usec: ru.ru_utime.tv_usec as i64,
-        ru_stime_sec: ru.ru_stime.tv_sec as i64,
-        ru_stime_usec: ru.ru_stime.tv_usec as i64,
+        // tv_usec is i32 on macOS and i64 on Linux; target types come from
+        // the struct fields, and `as _` avoids same-type cast lints on Linux.
+        tv_sec: tv.tv_sec as _,
+        tv_usec: tv.tv_usec as _,
+        ru_utime_sec: ru.ru_utime.tv_sec as _,
+        ru_utime_usec: ru.ru_utime.tv_usec as _,
+        ru_stime_sec: ru.ru_stime.tv_sec as _,
+        ru_stime_usec: ru.ru_stime.tv_usec as _,
     }
 }
 

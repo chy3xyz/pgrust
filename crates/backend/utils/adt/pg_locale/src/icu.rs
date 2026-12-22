@@ -691,7 +691,7 @@ pub fn icu_validate_locale(loc_str: &str) -> PgResult<()> {
     let lang_bytes: Vec<u8> = lang
         .iter()
         .take_while(|&&b| b != 0)
-        .map(|&b| b as u8)
+        .map(|&b| -> u8 { b as _ })
         .collect();
     let lang_str = String::from_utf8_lossy(&lang_bytes).into_owned();
     let mut found = lang_str.is_empty() || lang_str == "root" || lang_str == "und";
@@ -714,7 +714,7 @@ pub fn icu_validate_locale(loc_str: &str) -> PgResult<()> {
                 }
                 if otherlang[..lang_bytes.len()]
                     .iter()
-                    .map(|&b| b as u8)
+                    .map(|&b| -> u8 { b as _ })
                     .eq(lang_bytes.iter().copied())
                     && otherlang[lang_bytes.len()] == 0
                 {

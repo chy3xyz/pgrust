@@ -90,8 +90,11 @@ pub fn checkDataDir() -> PgResult<()> {
             .finish(loc(361, "checkDataDir"))?;
     }
 
-    let mode = st.st_mode as u32;
-    if mode & (libc::S_IFMT as u32) != libc::S_IFDIR as u32 {
+    // Test the file-type bits in libc's native mode_t (u16 on macOS, u32 on
+    // Linux), then widen once for the shared u32 permission masks below.
+    let st_mode = st.st_mode;
+    let mode: u32 = st_mode as _;
+    if st_mode & libc::S_IFMT != libc::S_IFDIR {
         ereport(FATAL)
             .errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE)
             .errmsg(format!(
