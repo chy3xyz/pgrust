@@ -2862,16 +2862,20 @@ fn promote(st: &mut SimState, fd: c_int) -> c_int {
 // mtime stays zeroed: no wall clock in sim, ever. dev/ino/uid/gid synthetic
 // population is the ratified P4-backlog rider (Ruling 2) — untouched here.
 fn info_of(node: &Node) -> FileInfo {
+    // libc::mode_t is u16 on macOS and u32 on Linux; pin the widened type with
+    // `as _` so Linux clippy does not flag a same-type cast.
+    let ifreg: u32 = libc::S_IFREG as _;
+    let ifdir: u32 = libc::S_IFDIR as _;
     match node {
         Node::File(f) => FileInfo {
             size: f.volatile.len() as i64,
-            mode: libc::S_IFREG as u32 | f.mode,
+            mode: ifreg | f.mode,
             nlink: f.nlink as u64,
             ..FileInfo::zeroed()
         },
         Node::Dir(d) => FileInfo {
             size: 0,
-            mode: libc::S_IFDIR as u32 | d.mode,
+            mode: ifdir | d.mode,
             nlink: 2,
             ..FileInfo::zeroed()
         },

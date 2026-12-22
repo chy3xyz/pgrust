@@ -25,8 +25,6 @@ fn one_table_tiles_every_block() {
                 "{block}.{name} at {off} overlaps the previous field ending at {at}"
             );
             assert_eq!(off, at, "{block}.{name} leaves a gap at {at}..{off}");
-            #[allow(clippy::manual_isolate_lowest_one)]
-            // isolate_lowest_one is unstable in the pinned 1.96 std
             let align = (sz & sz.wrapping_neg()).min(8);
             assert_eq!(off % align, 0, "{block}.{name} misaligned");
             at = off + sz;

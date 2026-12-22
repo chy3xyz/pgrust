@@ -38,7 +38,7 @@ mod tests {
         let short = [(4u8 << 1) | 1, b'a', b'b', b'c'];
         let off = unsafe { copy_image(&mut bytes, short.as_ptr(), -1) } as usize;
         assert_eq!((off, &bytes[off..]), (8, &short[..]));
-        let off = unsafe { copy_image(&mut bytes, c"name".as_ptr(), -2) } as usize;
+        let off = unsafe { copy_image(&mut bytes, c"name".as_ptr().cast::<u8>(), -2) } as usize;
         assert_eq!((off, &bytes[off..]), (16, &b"name\0"[..]));
         let fixed = 0x0102_0304_0506_0708u64.to_ne_bytes();
         let off = unsafe { copy_image(&mut bytes, fixed.as_ptr(), 8) } as usize;

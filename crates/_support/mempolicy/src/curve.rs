@@ -872,7 +872,6 @@ impl Tracker {
         }
     }
 
-    #[allow(clippy::manual_isolate_lowest_one)] // isolate_lowest_one is unstable in the pinned 1.96 std
     fn fw_add(&mut self, i: u32, d: u64) {
         let mut i = i as usize;
         while i < self.fw.len() {
@@ -919,7 +918,6 @@ impl Tracker {
     }
 
     /// Renumbers the live keys' times from 1 and re-weighs them at the current door, in one linear pass.
-    #[allow(clippy::manual_isolate_lowest_one)] // isolate_lowest_one is unstable in the pinned 1.96 std
     fn rebuild(&mut self) {
         let mut j = 0;
         for t in 1..=self.now as usize {
@@ -1508,7 +1506,6 @@ mod tests {
 
     /// Exact byte-LRU miss ratios: a reference misses at s iff the distinct bytes since its last use, plus its own,
     /// exceed s. Independent of the tracker: every reference, a plain Fenwick over all times.
-    #[allow(clippy::manual_isolate_lowest_one)] // isolate_lowest_one is unstable in the pinned 1.96 std
     fn exact(trace: &[(u64, u64)], grid: &[u64]) -> Vec<f64> {
         let n = trace.len();
         let mut fw = vec![0i64; n + 1];

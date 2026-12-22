@@ -479,8 +479,9 @@ pub fn be_lo_export<'mcx>(mcx: Mcx<'mcx>, lobjId: Oid, filename: &[u8]) -> PgRes
         &fnamebuf,
         libc::O_CREAT | libc::O_WRONLY | libc::O_TRUNC,
         // 0600: no umask can widen it, so the file is never momentarily
-        // group/other-accessible before the fchmod below.
-        (libc::S_IRUSR | libc::S_IWUSR) as u32,
+        // group/other-accessible before the fchmod below. mode_t is u16 on
+        // macOS, u32 on Linux; `as _` widens without a Linux clippy cast lint.
+        (libc::S_IRUSR | libc::S_IWUSR) as _,
     )?;
     if fd < 0 {
         return Err(ereport(ERROR)
