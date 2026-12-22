@@ -361,16 +361,82 @@ runtime crates remain the next unsafe audit targets. Fix the pre-existing
 `t_tiers::lints` allocation-tag drift (generator/rustfmt tag placement plus
 hand-written sites) as a separate reviewed change.
 
+## W85 catalog raw-ABI constructor (2026-12-22)
+
+Follow-up to W80 on branch `swarm/w85-catalog-addr`: centralized all 1,621
+generated `catalog.rs` `Addr(unsafe { transmute::<extern "C-unwind" fn(...)
+-> Ret, RawFn>(...) })` entries behind one audited constructor in
+hand-written `gravity/fn` code, and converted the two hand-written
+`shims/text.rs` twins to it too, then regenerated and refreshed the baseline.
+Details and the SAFETY/representation argument are in
+[`docs/production/unsafe-audit-pilot.md`](../production/unsafe-audit-pilot.md#w85-catalog-raw-abi-constructor-2026-12-22).
+
+`gravity_fn::Addr::from_fn(code: *const ()) -> Addr` is a `const fn`
+(required by the `static SHIMS` initializer) with `#[inline(always)]`; it
+contains the single `unsafe { core::mem::transmute::<*const (), RawFn>(code)
+}`. The generator now emits `Addr::from_fn(shim_fn as extern "C-unwind"
+fn(...) -> Ret as *const ())` for every entry, so rustc checks each function
+item against its exact shim signature before erasing the code pointer. A
+const `size_of::<RawFn>() == size_of::<*const ()>` assertion pins pointer
+representation; the erased `RawFn` is only read as an integer address by
+`Shim::addr()` (hosts cast it back to the typed signature before calling).
+Unit and tier tests check address round-trips/invocation and spot-check all
+five generated families plus the `text.rs` twins.
+
+| Crate | Metric | Before | After | Delta |
+| --- | --- | ---: | ---: | ---: |
+| `crates/gravity/fn` | `unsafe_count` | 2416 | 794 | -1622 |
+| **Totals** | `unsafe_count` | 18576 | 16954 | -1622 |
+| **Totals** | `unwrap_expect` | 14613 | 14613 | 0 |
+| **Totals** | `panic` | 1156 | 1156 | 0 |
+| **Totals** | `unimplemented_todo` | 0 | 0 | 0 |
+
+Sub-counts: `catalog.rs` 1621 -> 0, `text.rs` twins 2 -> 0, `lib.rs` helper
+0 -> 1, generated family localized blocks 670 -> 670, other hand-written
+`gravity/fn` 123 -> 123. Baseline diff touches only
+`crates/gravity/fn.unsafe_count` and totals `unsafe_count`.
+
+Validation (offline, locked, crate-local):
+
+- `python3 scripts/gen-gravity-function-tiers.py --check`: exit 0;
+  regeneration idempotent.
+- `cargo test --locked --offline -p gravity_fn --lib`: 72 passed, 0 failed.
+- `cargo test --locked --offline -p gravity_fn --test gravity_fn_suite --
+  t_tiers:: --skip lints`: 9 passed, 0 failed. `t_tiers::lints` still fails
+  with the pre-existing untagged-allocation list (unchanged by W85).
+- `cargo clippy --locked --offline -p gravity_fn --lib --no-deps -- -D
+  warnings`: exit 0.
+- `cargo metadata --locked --no-deps`, `git diff --check`,
+  `security_ratchet.py --check` / `--update` / `--check` / `--self-test`
+  (26 checks): passed. Baseline before/after: `gravity/fn` 2416 -> 794,
+  totals 18576 -> 16954.
+
+Remaining unsafe in `gravity/fn` (794): 670 localized generated body blocks
+in `byref_val.rs` 380, `byref_ref.rs` 272, `view_val.rs` 12,
+`val_view.rs` 6 (`byval.rs` 0) — 316 `PackedVarlena::from_ptr`, 123 raw
+pointer ops, 121 `from_raw_parts`, 108 varatt probes, 55 `EXTRA__`
+`UnsafeCell`, 18 `VarlenaRef::from_ptr`, 5 `expanded_array`, 2
+`copy_nonoverlapping`, 27 other — plus 124 hand-written sites including the
+one audited `Addr::from_fn` helper (`lib.rs` 22, `srf.rs` 28,
+`arena/raw.rs` 27, `keysem/call/raw.rs` 10, `srf_fmgr.rs` 10,
+`fmgr_call.rs` 9, `result_life.rs` 5, `agg_final.rs` 4, and smaller raw
+boundary/alias modules). Next: safe `View`/payload/`EXTRA__` helpers for the
+670 generated blocks and an SRF/arena boundary review; fix the pre-existing
+`t_tiers::lints` allocation-tag drift separately; then Snowball (1,244),
+kernels (860), and execexpr/driver/support crates remain the next large
+unsafe targets.
+
 ## Current baseline snapshot (2026-12-22)
 
 Generated with `python3 scripts/ci/security_ratchet.py --update` on the
-worktree baseline commit (W82 masker fix + W80 generator unsafe cleanup). Scanned:
+worktree baseline commit (W82 masker fix + W80 generator unsafe cleanup +
+W85 catalog raw-ABI constructor). Scanned:
 **4,440 files in 942 crate directories**.
 
 | Metric | Count |
 |---|---:|
-| `unsafe_count` | 18,576 |
-| `unwrap_expect` | 14,593 |
+| `unsafe_count` | 16,954 |
+| `unwrap_expect` | 14,613 |
 | `panic` | 1,156 |
 | `unimplemented_todo` | 0 |
 
@@ -380,16 +446,16 @@ Top offenders by crate (current snapshot):
 
 | Crate | Count |
 | --- | ---: |
-| `crates/gravity/fn` | 2416 |
 | `crates/backend/snowball/dict_snowball` | 1244 |
 | `crates/gravity/kernels` | 860 |
+| `crates/gravity/fn` | 794 |
 | `crates/backend/executor/execexpr` | 463 |
 | `crates/gravity/driver` | 453 |
 | `crates/_support/types/nodes` | 425 |
 | `crates/gravity/abi` | 344 |
 | `crates/_support/mcx` | 333 |
-| `crates/_support/pagepool` | 309 |
 | `crates/gravity/lowerv4` | 309 |
+| `crates/_support/pagepool` | 309 |
 
 ### `unwrap_expect`
 
