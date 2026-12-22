@@ -428,15 +428,17 @@ fn intern(f: Form) -> (u64, &'static Form) {
 
 thread_local! {
     /// The last id this thread resolved (a group's rows repeat one key type): no lock per row.
-    static LAST: core::cell::Cell<(u64, usize)> = const { core::cell::Cell::new((0, 0)) };
+    static LAST: core::cell::Cell<(u64, Option<&'static Form>)> =
+        const { core::cell::Cell::new((0, None)) };
 }
 
 /// The interned form of id `id` (any thread, no catalog); an error when no lowering in this process built it.
 pub fn by_id(id: u64) -> R<&'static Form> {
-    let (lid, lp) = LAST.with(core::cell::Cell::get);
-    if lid == id && lp != 0 {
-        // SAFETY: `lp` is an interned form's address: leaked, never freed or mutated
-        return Ok(unsafe { &*(lp as *const Form) });
+    let (lid, lf) = LAST.with(core::cell::Cell::get);
+    if lid == id {
+        if let Some(f) = lf {
+            return Ok(f);
+        }
     }
     let t = INTERNED.read().unwrap_or_else(|e| e.into_inner());
     let f = t.iter().find(|e| e.0 == id).map(|e| e.1).ok_or_else(|| {
@@ -445,7 +447,7 @@ pub fn by_id(id: u64) -> R<&'static Form> {
             "gravity: rep.hosted.hash: canonical form {id:#x} was not built in this process"
         )))
     })?; // alloc: Cold
-    LAST.with(|c| c.set((id, f as *const Form as usize)));
+    LAST.with(|c| c.set((id, Some(f))));
     Ok(f)
 }
 

@@ -25,7 +25,6 @@ use gravity_abi::Ctx;
 use mcx::{Mcx, MemoryContext, PgVec};
 use types_core::catalog::TEXTOID;
 use types_error::{PgError, PgResult, ERRCODE_INVALID_PARAMETER_VALUE};
-use types_tuple::varatt;
 
 use crate::{fail, ErrSlot, View, ERROR, OK};
 
@@ -185,27 +184,34 @@ fn invalid(msg: &str) -> Box<PgError> {
 }
 
 /// A varlena datum as a plain 4-byte-header image in `mcx` (M5 H-a: always a copy, rebuilt when short or toasted: an
-/// open keeps pieces of its arguments, and a stop resumes the set after the caller's row memory is gone).
-unsafe fn plain_image<'m>(mcx: Mcx<'m>, d: i64) -> PgResult<&'m [u8]> {
-    let p = d as usize as *const u8;
-    if varatt::varatt_is_4b_u(p) {
-        return Ok(
-            mcx::slice_in(mcx, core::slice::from_raw_parts(p, varatt::varsize_4b(p)))?.leak(),
+/// open keeps pieces of its arguments, and a stop resumes the set after the caller's row memory is gone). The datum
+/// image is read through the shim boundary's bounded `varlena_image` helper.
+fn plain_image<'m>(mcx: Mcx<'m>, d: i64) -> PgResult<&'m [u8]> {
+    let image: &'m [u8] = crate::shims::raw::varlena_image(d);
+    if crate::shims::raw::image_is_plain(image) {
+        let size = crate::shims::raw::image_4b_varsize(image).unwrap_or(0);
+        assert!(
+            size >= 4 && size <= image.len(),
+            "gravity_fn: a 4-byte-header image within its datum"
         );
+        return Ok(mcx::slice_in(mcx, &image[..size])?.leak());
     }
-    if varatt::varatt_is_1b(p) && !varatt::varatt_is_1b_e(p) {
-        let total = varatt::varsize_1b(p);
+    if crate::shims::raw::image_is_short_inline(image) {
+        let total = crate::shims::raw::image_varsize_1b(image).unwrap_or(0);
+        assert!(
+            total >= 1 && total <= image.len(),
+            "gravity_fn: a short-header image within its datum"
+        );
         let n = total - 1 + 4;
         let mut img: PgVec<'m, u8> = mcx::vec_with_capacity_in(mcx, n)?;
         mcx::vec_append_bytes(&mut img, &datum::set_varsize_4b(n))?;
-        mcx::vec_append_bytes(&mut img, core::slice::from_raw_parts(p.add(1), total - 1))?;
+        mcx::vec_append_bytes(&mut img, &image[1..total])?;
         return Ok(img.leak());
     }
-    let raw = core::slice::from_raw_parts(p, varatt::varsize_any(p));
-    Ok(detoast_seams::detoast_attr::call(mcx, raw)?.leak())
+    Ok(detoast_seams::detoast_attr::call(mcx, image)?.leak())
 }
 
-unsafe fn payload<'m>(mcx: Mcx<'m>, d: i64) -> PgResult<&'m [u8]> {
+fn payload<'m>(mcx: Mcx<'m>, d: i64) -> PgResult<&'m [u8]> {
     Ok(&plain_image(mcx, d)?[4..])
 }
 

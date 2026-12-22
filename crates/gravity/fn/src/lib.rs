@@ -450,10 +450,14 @@ impl Region {
         if h.is_null() {
             return None;
         }
-        // SAFETY: only `set_spill_hook` stores the pointer, from a `SpillHook`.
-        let hook = unsafe { core::mem::transmute::<*mut (), SpillHook>(h) };
-        // SAFETY: `self` is a live region; the hook moves it only when it is one it registered.
-        if unsafe { hook(self, n) } {
+        // SAFETY: only `set_spill_hook` stores the pointer, from a `SpillHook`;
+        // `self` is a live region and the hook moves it only when it is one it
+        // registered.
+        let moved = unsafe {
+            let hook = core::mem::transmute::<*mut (), SpillHook>(h);
+            hook(self, n)
+        };
+        if moved {
             self.bump(n)
         } else {
             None
@@ -557,71 +561,73 @@ fn no_space() -> Ret {
 /// into the region; `val` is its address.
 #[inline]
 pub fn region_copy(r: *mut Region, image: &[u8]) -> Ret {
-    // SAFETY: the region is the caller's, live for the call.
-    let region = unsafe { &mut *r };
-    match region.reserve(image.len()) {
-        Some(p) => {
-            // SAFETY: `p` has `image.len()` bytes reserved.
-            unsafe { core::ptr::copy_nonoverlapping(image.as_ptr(), p, image.len()) };
-            ok(p as i64)
+    // SAFETY: the region is the caller's, live for the call; `reserve` returns
+    // `image.len()` bytes of it, and `image` is a live slice copied into them.
+    unsafe {
+        let region = &mut *r;
+        match region.reserve(image.len()) {
+            Some(p) => {
+                core::ptr::copy_nonoverlapping(image.as_ptr(), p, image.len());
+                ok(p as i64)
+            }
+            None => no_space(),
         }
-        None => no_space(),
     }
 }
 
 #[inline]
 pub fn region_payload(r: *mut Region, payload: &[u8]) -> Ret {
-    // SAFETY: as `region_copy`.
-    let region = unsafe { &mut *r };
-    let n = payload.len() + 4;
-    match region.reserve(n) {
-        Some(p) => {
-            // SAFETY: `p` has `n` bytes reserved.
-            unsafe {
+    // SAFETY: as `region_copy`; `reserve` returns `payload.len() + 4` bytes,
+    // written as a 4B varlena header and its live payload slice.
+    unsafe {
+        let region = &mut *r;
+        let n = payload.len() + 4;
+        match region.reserve(n) {
+            Some(p) => {
                 p.cast::<[u8; 4]>()
                     .write_unaligned(datum::set_varsize_4b(n));
                 core::ptr::copy_nonoverlapping(payload.as_ptr(), p.add(4), payload.len());
+                ok(p as i64)
             }
-            ok(p as i64)
+            None => no_space(),
         }
-        None => no_space(),
     }
 }
 
 #[inline]
 pub fn region_payload2(r: *mut Region, a: &[u8], b: &[u8]) -> Ret {
-    // SAFETY: as `region_copy`.
-    let region = unsafe { &mut *r };
-    let n = a.len() + b.len() + 4;
-    match region.reserve(n) {
-        Some(p) => {
-            // SAFETY: `p` has `n` bytes reserved.
-            unsafe {
+    // SAFETY: as `region_copy`; `reserve` returns `a.len() + b.len() + 4`
+    // bytes, written as a 4B varlena header followed by both live slices.
+    unsafe {
+        let region = &mut *r;
+        let n = a.len() + b.len() + 4;
+        match region.reserve(n) {
+            Some(p) => {
                 p.cast::<[u8; 4]>()
                     .write_unaligned(datum::set_varsize_4b(n));
                 core::ptr::copy_nonoverlapping(a.as_ptr(), p.add(4), a.len());
                 core::ptr::copy_nonoverlapping(b.as_ptr(), p.add(4 + a.len()), b.len());
+                ok(p as i64)
             }
-            ok(p as i64)
+            None => no_space(),
         }
-        None => no_space(),
     }
 }
 
 #[inline]
 pub fn region_cstring(r: *mut Region, bytes: &[u8]) -> Ret {
-    // SAFETY: as `region_copy`.
-    let region = unsafe { &mut *r };
-    match region.reserve(bytes.len() + 1) {
-        Some(p) => {
-            // SAFETY: `p` has `len + 1` bytes reserved.
-            unsafe {
+    // SAFETY: as `region_copy`; `reserve` returns `bytes.len() + 1` bytes,
+    // written with the live slice plus its NUL terminator.
+    unsafe {
+        let region = &mut *r;
+        match region.reserve(bytes.len() + 1) {
+            Some(p) => {
                 core::ptr::copy_nonoverlapping(bytes.as_ptr(), p, bytes.len());
                 p.add(bytes.len()).write(0);
+                ok(p as i64)
             }
-            ok(p as i64)
+            None => no_space(),
         }
-        None => no_space(),
     }
 }
 
@@ -629,16 +635,17 @@ pub fn region_cstring(r: *mut Region, bytes: &[u8]) -> Ret {
 /// any header form), -2 a NUL-terminated cstring, n a fixed-size type; copied into the region.
 #[inline]
 pub fn region_datum(r: *mut Region, p: *const u8, typlen: i32) -> Ret {
-    // SAFETY: the pointer is the typed body's result, live for the call.
-    let n = unsafe {
-        match typlen {
+    // SAFETY: `p` is the typed body's result, live for the call, and readable
+    // for the `typlen`-derived `n` bytes; `region_copy` copies that bounded slice.
+    let image = unsafe {
+        let n = match typlen {
             -1 => types_tuple::varatt::varsize_any(p),
             -2 => core::ffi::CStr::from_ptr(p.cast()).to_bytes().len() + 1,
             n => n as usize,
-        }
+        };
+        core::slice::from_raw_parts(p, n)
     };
-    // SAFETY: `n` bytes are readable at `p` per the typlen contract.
-    region_copy(r, unsafe { core::slice::from_raw_parts(p, n) })
+    region_copy(r, image)
 }
 
 /// A payload view rebuilt as a 4-byte-header image in the scratch context — for the few bodies
@@ -743,45 +750,42 @@ fn caught(payload: Box<dyn core::any::Any + Send>) -> Box<PgError> {
 }
 
 /// The payload of the varlena at `datum` in any header form handed to `f`: a short or plain image in place, a compressed inline or external one detoasted into the scratch context for the call. # Safety — `datum` is a live varlena.
+#[inline(always)]
 pub unsafe fn with_payload<R>(
     datum: *const u8,
     f: impl FnOnce(&[u8]) -> R,
 ) -> Result<R, Box<PgError>> {
-    guarded(|| payload_of(datum, f))
-}
-
-/// # Safety — As `with_payload`.
-#[inline(always)]
-unsafe fn payload_of<R>(datum: *const u8, f: impl FnOnce(&[u8]) -> R) -> Result<R, Box<PgError>> {
-    let b0 = *datum;
-    if b0 & 1 != 0 && b0 != 1 {
-        return Ok(f(core::slice::from_raw_parts(
-            datum.add(1),
-            (b0 >> 1) as usize - 1,
-        )));
-    }
-    if b0 & 3 == 0 {
-        let w = datum.cast::<u32>().read_unaligned();
-        return Ok(f(core::slice::from_raw_parts(
-            datum.add(4),
-            (w >> 2) as usize - 4,
-        )));
-    }
-    let raw = core::slice::from_raw_parts(datum, types_tuple::varatt::varsize_any(datum));
-    let mut out = Err(None);
-    with_scratch(|mcx| {
-        out = match detoast::detoast_attr(mcx, raw) {
-            Ok(flat) => Ok(f(&flat[4..])),
-            Err(e) => Err(Some(e)),
-        };
-        ok(0)
-    });
-    out.map_err(|e| {
-        e.unwrap_or_else(|| {
-            Box::new(PgError::error(
-                // alloc: Cold
-                "gravity_fn: detoast failed without an error",
-            ))
+    guarded(|| {
+        let b0 = *datum;
+        if b0 & 1 != 0 && b0 != 1 {
+            return Ok(f(core::slice::from_raw_parts(
+                datum.add(1),
+                (b0 >> 1) as usize - 1,
+            )));
+        }
+        if b0 & 3 == 0 {
+            let w = datum.cast::<u32>().read_unaligned();
+            return Ok(f(core::slice::from_raw_parts(
+                datum.add(4),
+                (w >> 2) as usize - 4,
+            )));
+        }
+        let raw = core::slice::from_raw_parts(datum, types_tuple::varatt::varsize_any(datum));
+        let mut out = Err(None);
+        with_scratch(|mcx| {
+            out = match detoast::detoast_attr(mcx, raw) {
+                Ok(flat) => Ok(f(&flat[4..])),
+                Err(e) => Err(Some(e)),
+            };
+            ok(0)
+        });
+        out.map_err(|e| {
+            e.unwrap_or_else(|| {
+                Box::new(PgError::error(
+                    // alloc: Cold
+                    "gravity_fn: detoast failed without an error",
+                ))
+            })
         })
     })
 }

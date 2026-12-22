@@ -1263,33 +1263,7 @@ pub extern "C-unwind" fn hash_numeric(e__: *mut ErrSlot, a0__: View) -> Ret {
 
 pub extern "C-unwind" fn hashoidvector(e__: *mut ErrSlot, a0__: View) -> Ret {
     let b = match {
-        (|| -> types_error::PgResult<&[u8]> {
-            let p = ((a0__.ptr as usize) as *const types_array::oidvector);
-            let v = (unsafe { &*p });
-            nbt_compare::check_valid_oidvector(v)?;
-            {
-                let out__: types_error::PgResult<()> = {
-                    let varsize = (unsafe {
-                        datum::varlena::VarlenaRef::from_ptr((p as *const u8)).varsize()
-                    });
-                    if !types_array::vector_dim1_fits(
-                        varsize,
-                        v.dim1,
-                        core::mem::size_of::<types_core::Oid>(),
-                    ) {
-                        return Err(nbt_compare::not_valid_oidvector());
-                    }
-                    Ok(())
-                };
-                out__
-            }?;
-            Ok((unsafe {
-                core::slice::from_raw_parts(
-                    (p.add(1) as *const u8),
-                    ((v.dim1.max(0) as usize) * core::mem::size_of::<types_core::Oid>()),
-                )
-            }))
-        })()
+        (|| -> types_error::PgResult<&[u8]> { crate::shims::raw::oidvector_value_bytes(a0__) })()
     } {
         Ok(v__) => v__,
         Err(err__) => return fail(e__, err__.into()),
@@ -1614,7 +1588,7 @@ pub extern "C-unwind" fn poly_distance(e__: *mut ErrSlot, a0__: View, a1__: View
 pub extern "C-unwind" fn array_ndims(e__: *mut ErrSlot, a0__: View) -> Ret {
     with_scratch(|mcx__| {
         let (ndim, _, _) = match {
-            (|| -> types_error::PgResult< (i32, [i32; arrayfuncs::foundation::MAXDIM], [i32; arrayfuncs::foundation::MAXDIM], )> { if let Some(eah) = (unsafe { arrayfuncs::expanded::expanded_array(::datum::Datum::from_usize(a0__.ptr as usize)) }) { let eah = (unsafe { &*eah }); return Ok((eah.ndims, eah.dims, eah.lbound)); } if let Some(img) = {  (|| -> Option<& [u8]> { let p = a0__.ptr; if !a0__.varlena_is_plain() { return None; } Some(a0__.bytes()) })() } { return Ok(arrayfuncs::foundation::read_dims_lbounds(img)); } let img = {  let out__: types_error::PgResult< mcx::PgVec< '_, u8>> = { let p = a0__.ptr; let total = arrayfuncs::foundation::varsize_any(p); let raw = a0__.bytes(); detoast_seams::detoast_attr::call(mcx__, raw) }; out__ }?; Ok(arrayfuncs::foundation::read_dims_lbounds(&img)) })()
+            (|| -> types_error::PgResult< (i32, [i32; arrayfuncs::foundation::MAXDIM], [i32; arrayfuncs::foundation::MAXDIM], )> { if let Some(eah) = crate::shims::raw::expanded_array_image(a0__) { return Ok((eah.ndims, eah.dims, eah.lbound)); } if let Some(img) = {  (|| -> Option<& [u8]> { let p = a0__.ptr; if !a0__.varlena_is_plain() { return None; } Some(a0__.bytes()) })() } { return Ok(arrayfuncs::foundation::read_dims_lbounds(img)); } let img = {  let out__: types_error::PgResult< mcx::PgVec< '_, u8>> = { let p = a0__.ptr; let total = arrayfuncs::foundation::varsize_any(p); let raw = a0__.bytes(); detoast_seams::detoast_attr::call(mcx__, raw) }; out__ }?; Ok(arrayfuncs::foundation::read_dims_lbounds(&img)) })()
         } {
             Ok(v__) => v__,
             Err(err__) => return fail(e__, err__.into()),
@@ -1628,33 +1602,7 @@ pub extern "C-unwind" fn array_ndims(e__: *mut ErrSlot, a0__: View) -> Ret {
 
 pub extern "C-unwind" fn hashoidvectorextended(e__: *mut ErrSlot, a0__: View, a1__: i64) -> Ret {
     let b = match {
-        (|| -> types_error::PgResult<&[u8]> {
-            let p = ((a0__.ptr as usize) as *const types_array::oidvector);
-            let v = (unsafe { &*p });
-            nbt_compare::check_valid_oidvector(v)?;
-            {
-                let out__: types_error::PgResult<()> = {
-                    let varsize = (unsafe {
-                        datum::varlena::VarlenaRef::from_ptr((p as *const u8)).varsize()
-                    });
-                    if !types_array::vector_dim1_fits(
-                        varsize,
-                        v.dim1,
-                        core::mem::size_of::<types_core::Oid>(),
-                    ) {
-                        return Err(nbt_compare::not_valid_oidvector());
-                    }
-                    Ok(())
-                };
-                out__
-            }?;
-            Ok((unsafe {
-                core::slice::from_raw_parts(
-                    (p.add(1) as *const u8),
-                    ((v.dim1.max(0) as usize) * core::mem::size_of::<types_core::Oid>()),
-                )
-            }))
-        })()
+        (|| -> types_error::PgResult<&[u8]> { crate::shims::raw::oidvector_value_bytes(a0__) })()
     } {
         Ok(v__) => v__,
         Err(err__) => return fail(e__, err__.into()),
@@ -4712,7 +4660,7 @@ pub extern "C-unwind" fn bittoint8(e__: *mut ErrSlot, a0__: View) -> Ret {
 pub extern "C-unwind" fn array_lower(e__: *mut ErrSlot, a0__: View, a1__: i64) -> Ret {
     with_scratch(|mcx__| {
         let (ndim, _dims, lbs) = match {
-            (|| -> types_error::PgResult< (i32, [i32; arrayfuncs::foundation::MAXDIM], [i32; arrayfuncs::foundation::MAXDIM], )> { if let Some(eah) = (unsafe { arrayfuncs::expanded::expanded_array(::datum::Datum::from_usize(a0__.ptr as usize)) }) { let eah = (unsafe { &*eah }); return Ok((eah.ndims, eah.dims, eah.lbound)); } if let Some(img) = {  (|| -> Option<& [u8]> { let p = a0__.ptr; if !a0__.varlena_is_plain() { return None; } Some(a0__.bytes()) })() } { return Ok(arrayfuncs::foundation::read_dims_lbounds(img)); } let img = {  let out__: types_error::PgResult< mcx::PgVec< '_, u8>> = { let p = a0__.ptr; let total = arrayfuncs::foundation::varsize_any(p); let raw = a0__.bytes(); detoast_seams::detoast_attr::call(mcx__, raw) }; out__ }?; Ok(arrayfuncs::foundation::read_dims_lbounds(&img)) })()
+            (|| -> types_error::PgResult< (i32, [i32; arrayfuncs::foundation::MAXDIM], [i32; arrayfuncs::foundation::MAXDIM], )> { if let Some(eah) = crate::shims::raw::expanded_array_image(a0__) { return Ok((eah.ndims, eah.dims, eah.lbound)); } if let Some(img) = {  (|| -> Option<& [u8]> { let p = a0__.ptr; if !a0__.varlena_is_plain() { return None; } Some(a0__.bytes()) })() } { return Ok(arrayfuncs::foundation::read_dims_lbounds(img)); } let img = {  let out__: types_error::PgResult< mcx::PgVec< '_, u8>> = { let p = a0__.ptr; let total = arrayfuncs::foundation::varsize_any(p); let raw = a0__.bytes(); detoast_seams::detoast_attr::call(mcx__, raw) }; out__ }?; Ok(arrayfuncs::foundation::read_dims_lbounds(&img)) })()
         } {
             Ok(v__) => v__,
             Err(err__) => return fail(e__, err__.into()),
@@ -4730,7 +4678,7 @@ pub extern "C-unwind" fn array_lower(e__: *mut ErrSlot, a0__: View, a1__: i64) -
 pub extern "C-unwind" fn array_upper(e__: *mut ErrSlot, a0__: View, a1__: i64) -> Ret {
     with_scratch(|mcx__| {
         let (ndim, dims, lbs) = match {
-            (|| -> types_error::PgResult< (i32, [i32; arrayfuncs::foundation::MAXDIM], [i32; arrayfuncs::foundation::MAXDIM], )> { if let Some(eah) = (unsafe { arrayfuncs::expanded::expanded_array(::datum::Datum::from_usize(a0__.ptr as usize)) }) { let eah = (unsafe { &*eah }); return Ok((eah.ndims, eah.dims, eah.lbound)); } if let Some(img) = {  (|| -> Option<& [u8]> { let p = a0__.ptr; if !a0__.varlena_is_plain() { return None; } Some(a0__.bytes()) })() } { return Ok(arrayfuncs::foundation::read_dims_lbounds(img)); } let img = {  let out__: types_error::PgResult< mcx::PgVec< '_, u8>> = { let p = a0__.ptr; let total = arrayfuncs::foundation::varsize_any(p); let raw = a0__.bytes(); detoast_seams::detoast_attr::call(mcx__, raw) }; out__ }?; Ok(arrayfuncs::foundation::read_dims_lbounds(&img)) })()
+            (|| -> types_error::PgResult< (i32, [i32; arrayfuncs::foundation::MAXDIM], [i32; arrayfuncs::foundation::MAXDIM], )> { if let Some(eah) = crate::shims::raw::expanded_array_image(a0__) { return Ok((eah.ndims, eah.dims, eah.lbound)); } if let Some(img) = {  (|| -> Option<& [u8]> { let p = a0__.ptr; if !a0__.varlena_is_plain() { return None; } Some(a0__.bytes()) })() } { return Ok(arrayfuncs::foundation::read_dims_lbounds(img)); } let img = {  let out__: types_error::PgResult< mcx::PgVec< '_, u8>> = { let p = a0__.ptr; let total = arrayfuncs::foundation::varsize_any(p); let raw = a0__.bytes(); detoast_seams::detoast_attr::call(mcx__, raw) }; out__ }?; Ok(arrayfuncs::foundation::read_dims_lbounds(&img)) })()
         } {
             Ok(v__) => v__,
             Err(err__) => return fail(e__, err__.into()),
@@ -4795,7 +4743,7 @@ pub extern "C-unwind" fn width_bucket_numeric(
 pub extern "C-unwind" fn array_length(e__: *mut ErrSlot, a0__: View, a1__: i64) -> Ret {
     with_scratch(|mcx__| {
         let (ndim, dims, _lb) = match {
-            (|| -> types_error::PgResult< (i32, [i32; arrayfuncs::foundation::MAXDIM], [i32; arrayfuncs::foundation::MAXDIM], )> { if let Some(eah) = (unsafe { arrayfuncs::expanded::expanded_array(::datum::Datum::from_usize(a0__.ptr as usize)) }) { let eah = (unsafe { &*eah }); return Ok((eah.ndims, eah.dims, eah.lbound)); } if let Some(img) = {  (|| -> Option<& [u8]> { let p = a0__.ptr; if !a0__.varlena_is_plain() { return None; } Some(a0__.bytes()) })() } { return Ok(arrayfuncs::foundation::read_dims_lbounds(img)); } let img = {  let out__: types_error::PgResult< mcx::PgVec< '_, u8>> = { let p = a0__.ptr; let total = arrayfuncs::foundation::varsize_any(p); let raw = a0__.bytes(); detoast_seams::detoast_attr::call(mcx__, raw) }; out__ }?; Ok(arrayfuncs::foundation::read_dims_lbounds(&img)) })()
+            (|| -> types_error::PgResult< (i32, [i32; arrayfuncs::foundation::MAXDIM], [i32; arrayfuncs::foundation::MAXDIM], )> { if let Some(eah) = crate::shims::raw::expanded_array_image(a0__) { return Ok((eah.ndims, eah.dims, eah.lbound)); } if let Some(img) = {  (|| -> Option<& [u8]> { let p = a0__.ptr; if !a0__.varlena_is_plain() { return None; } Some(a0__.bytes()) })() } { return Ok(arrayfuncs::foundation::read_dims_lbounds(img)); } let img = {  let out__: types_error::PgResult< mcx::PgVec< '_, u8>> = { let p = a0__.ptr; let total = arrayfuncs::foundation::varsize_any(p); let raw = a0__.bytes(); detoast_seams::detoast_attr::call(mcx__, raw) }; out__ }?; Ok(arrayfuncs::foundation::read_dims_lbounds(&img)) })()
         } {
             Ok(v__) => v__,
             Err(err__) => return fail(e__, err__.into()),
@@ -6362,7 +6310,7 @@ pub extern "C-unwind" fn bitgetbit(e__: *mut ErrSlot, a0__: View, a1__: i64) -> 
 pub extern "C-unwind" fn array_cardinality(e__: *mut ErrSlot, a0__: View) -> Ret {
     with_scratch(|mcx__| {
         let (ndim, dims, _lbs) = match {
-            (|| -> types_error::PgResult< (i32, [i32; arrayfuncs::foundation::MAXDIM], [i32; arrayfuncs::foundation::MAXDIM], )> { if let Some(eah) = (unsafe { arrayfuncs::expanded::expanded_array(::datum::Datum::from_usize(a0__.ptr as usize)) }) { let eah = (unsafe { &*eah }); return Ok((eah.ndims, eah.dims, eah.lbound)); } if let Some(img) = {  (|| -> Option<& [u8]> { let p = a0__.ptr; if !a0__.varlena_is_plain() { return None; } Some(a0__.bytes()) })() } { return Ok(arrayfuncs::foundation::read_dims_lbounds(img)); } let img = {  let out__: types_error::PgResult< mcx::PgVec< '_, u8>> = { let p = a0__.ptr; let total = arrayfuncs::foundation::varsize_any(p); let raw = a0__.bytes(); detoast_seams::detoast_attr::call(mcx__, raw) }; out__ }?; Ok(arrayfuncs::foundation::read_dims_lbounds(&img)) })()
+            (|| -> types_error::PgResult< (i32, [i32; arrayfuncs::foundation::MAXDIM], [i32; arrayfuncs::foundation::MAXDIM], )> { if let Some(eah) = crate::shims::raw::expanded_array_image(a0__) { return Ok((eah.ndims, eah.dims, eah.lbound)); } if let Some(img) = {  (|| -> Option<& [u8]> { let p = a0__.ptr; if !a0__.varlena_is_plain() { return None; } Some(a0__.bytes()) })() } { return Ok(arrayfuncs::foundation::read_dims_lbounds(img)); } let img = {  let out__: types_error::PgResult< mcx::PgVec< '_, u8>> = { let p = a0__.ptr; let total = arrayfuncs::foundation::varsize_any(p); let raw = a0__.bytes(); detoast_seams::detoast_attr::call(mcx__, raw) }; out__ }?; Ok(arrayfuncs::foundation::read_dims_lbounds(&img)) })()
         } {
             Ok(v__) => v__,
             Err(err__) => return fail(e__, err__.into()),
@@ -6842,115 +6790,14 @@ pub extern "C-unwind" fn jsonb_bool(e__: *mut ErrSlot, a0__: View) -> Ret {
 
 pub extern "C-unwind" fn int2int4_sum(e__: *mut ErrSlot, a0__: View) -> Ret {
     with_scratch(|mcx__| {
-        let (count, sum) = match {
-            let out__: types_error::PgResult<(i64, i64)> = {
-                let td = match {
-                    let out__: types_error::PgResult<*mut i64> = {
-                        {
-                            (|| -> types_error::PgResult<*mut i64> {
-                                let arr = (unsafe {
-                                    let p = a0__.ptr;
-                                    if (types_tuple::varatt::varatt_is_1b(p)
-                                        && !types_tuple::varatt::varatt_is_1b_e(p))
-                                    {
-                                        let payload_len = (types_tuple::varatt::varsize_1b(p) - 1);
-                                        let layout = core::alloc::Layout::from_size_align(
-                                            (payload_len + 4),
-                                            8,
-                                        )
-                                        .expect("transarray layout");
-                                        let raw: core::ptr::NonNull<u8> =
-                                            mcx::Allocator::allocate(&mcx__, layout)
-                                                .map_err(|_| mcx__.oom(layout.size()))?
-                                                .cast();
-                                        let dst = raw.as_ptr();
-                                        dst.cast::<u32>().write(
-                                            types_tuple::varatt::set_varsize_4b_word(
-                                                ((payload_len + 4) as u32),
-                                            ),
-                                        );
-                                        core::ptr::copy_nonoverlapping(
-                                            p.add(1),
-                                            dst.add(4),
-                                            payload_len,
-                                        );
-                                        dst
-                                    } else {
-                                        if !types_tuple::varatt::varatt_is_4b_u(p) {
-                                            let raw = a0__.bytes();
-                                            let flat =
-                                                detoast_seams::detoast_attr::call(mcx__, raw)?;
-                                            let layout =
-                                                core::alloc::Layout::from_size_align(flat.len(), 8)
-                                                    .expect("transarray layout");
-                                            let dst: core::ptr::NonNull<u8> =
-                                                mcx::Allocator::allocate(&mcx__, layout)
-                                                    .map_err(|_| mcx__.oom(layout.size()))?
-                                                    .cast();
-                                            core::ptr::copy_nonoverlapping(
-                                                flat.as_ptr(),
-                                                dst.as_ptr(),
-                                                flat.len(),
-                                            );
-                                            dst.as_ptr()
-                                        } else {
-                                            {
-                                                p.cast_mut()
-                                            }
-                                        }
-                                    }
-                                });
-                                debug_assert!(
-                                    (arr as usize).is_multiple_of(8),
-                                    "transarray must be MAXALIGNed"
-                                );
-                                (unsafe {
-                                    let size = types_tuple::varatt::varsize_4b(arr);
-                                    let hasnull = (arr.add(8).cast::<i32>().read() != 0);
-                                    if (hasnull || (size != ((24) + 16))) {
-                                        return Err({
-                                            let out__: Box<types_error::PgError> = {
-                                                Box::new(types_error::PgError::error(
-                                                    // alloc: Cold
-                                                    "expected 2-element int8 array",
-                                                ))
-                                            };
-                                            out__
-                                        });
-                                    }
-                                    Ok(arr.add((24)).cast::<i64>())
-                                })
-                            })()
-                        }
-                    };
-                    out__
-                } {
-                    Ok(v__) => v__,
-                    Err(err__) => return fail(e__, err__.into()),
-                };
-                (unsafe {
-                    let arr = td.cast::<u8>().sub((24));
-                    let ndim = arr.add(4).cast::<i32>().read();
-                    let off = (16 + (8 * (ndim.clamp(0, 4) as usize)));
-                    let slot = |k: usize| {
-                        if ((off + (8 * (k + 1))) <= ((24) + 16)) {
-                            arr.add((off + (8 * k))).cast::<i64>().read_unaligned()
-                        } else {
-                            0
-                        }
-                    };
-                    Ok(((slot)(0), (slot)(1)))
-                })
-            };
-            out__
-        } {
+        let (count, sum) = match crate::shims::raw::int8_transdata(mcx__, a0__) {
             Ok(v__) => v__,
             Err(err__) => return fail(e__, err__.into()),
         };
         if (count == 0) {
             return null_ret();
         }
-        ok((sum)) // alloc: Cold
+        ok((sum))
     })
 }
 

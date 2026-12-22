@@ -6,33 +6,53 @@ use super::{mantissa_digits, mantissa_of, NO_MANTISSA};
 
 /// D4567: a numeric varlena's mantissa at `scale` when its display scale is past `scale` but no digit lies below it (a
 /// quotient exact at a sum's scale, shown at its larger select_div_scale scale); `NO_MANTISSA` where one does, and as
-/// `num_mantissa` otherwise. # Safety — `datum` is a live varlena (1- or 4-byte header).
+/// `num_mantissa` otherwise. # Safety — `datum` is a live numeric varlena (1- or 4-byte header).
 pub unsafe fn num_mantissa_within(datum: *const u8, scale: i64) -> i64 {
     datum_mantissa(datum, scale, true)
 }
 
-/// `num_mantissa`'s read; `within`: a display scale past `scale` too. # Safety — as `num_mantissa`.
-pub(super) unsafe fn datum_mantissa(datum: *const u8, scale: i64, within: bool) -> i64 {
-    let b0 = *datum;
-    // a 1-byte header's payload is odd-aligned: `Num` reads 2-byte digits, so it is copied out (at most 126 bytes)
-    let mut short = [0u16; 64];
-    let bytes = if b0 & 1 != 0 {
-        if b0 == 1 {
-            return NO_MANTISSA;
+/// `num_mantissa`'s read; `within`: a display scale past `scale` too.
+pub(super) fn datum_mantissa(datum: *const u8, scale: i64, within: bool) -> i64 {
+    match datum_num(datum, |num| {
+        match within && !num.is_special() && num.dscale() > scale as i32 {
+            true => mantissa_digits(num, scale as i32),
+            false => mantissa_of(num, scale as i32),
         }
-        let n = (b0 >> 1) as usize - 1;
-        core::ptr::copy_nonoverlapping(datum.add(1), short.as_mut_ptr().cast::<u8>(), n);
-        core::slice::from_raw_parts(short.as_ptr().cast::<u8>(), n)
-    } else {
-        let w = datum.cast::<u32>().read_unaligned();
-        if w & 3 != 0 {
-            return NO_MANTISSA;
-        }
-        core::slice::from_raw_parts(datum.add(4), (w >> 2) as usize - 4)
-    };
-    let num = Num::from_payload(bytes);
-    match within && !num.is_special() && num.dscale() > scale as i32 {
-        true => mantissa_digits(num, scale as i32),
-        false => mantissa_of(num, scale as i32),
+    }) {
+        Some(m) => m,
+        None => NO_MANTISSA,
     }
+}
+
+/// The numeric image payload of the live varlena at `datum` in any inline form (`1B`
+/// short or `4B` uncompressed), handed to `f`; external/compressed forms return `None`
+/// (the existing "unreadable image" path). A short-header payload is copied into an
+/// aligned buffer so `Num`'s 16-bit digit reads stay aligned; all slicing is bounded
+/// by the datum's header extent.
+pub(super) fn datum_num<R>(datum: *const u8, f: impl FnOnce(Num<'_>) -> R) -> Option<R> {
+    let image = crate::shims::raw::varlena_image(datum as usize as i64);
+    #[repr(align(2))]
+    struct Aligned([u8; 128]);
+    let mut short = Aligned([0u8; 128]);
+    let bytes = if crate::shims::raw::image_is_short_inline(image) {
+        let total = crate::shims::raw::image_varsize_1b(image)?;
+        if total < 1 || total > image.len() {
+            return None;
+        }
+        let n = total - 1;
+        if n > short.0.len() {
+            return None;
+        }
+        short.0[..n].copy_from_slice(&image[1..total]);
+        &short.0[..n]
+    } else if crate::shims::raw::image_is_plain(image) {
+        let total = crate::shims::raw::image_4b_varsize(image)?;
+        if total < 4 || total > image.len() {
+            return None;
+        }
+        &image[4..total]
+    } else {
+        return None;
+    };
+    Some(f(Num::from_payload(bytes)))
 }

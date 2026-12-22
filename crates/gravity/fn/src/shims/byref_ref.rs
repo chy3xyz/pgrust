@@ -91,24 +91,10 @@ pub extern "C-unwind" fn nameout(
 
 pub extern "C-unwind" fn int2vectorout(e__: *mut ErrSlot, r__: *mut Region, a0__: View) -> Ret {
     with_scratch(|mcx__| {
-        let p = ((a0__.ptr as usize) as *const u8);
-        let hdr = (unsafe { core::ptr::read_unaligned(p.cast::<types_array::int2vector>()) });
-        match adt_int::check_valid_int2vector(hdr.ndim, hdr.dataoffset, hdr.elemtype) {
+        let (hdr, values) = match crate::shims::raw::int2vector_parts(a0__) {
             Ok(v__) => v__,
             Err(err__) => return fail(e__, err__.into()),
         };
-        match mcx::check_alloc_size(((hdr.dim1.wrapping_mul(7).wrapping_add(1) as i64) as usize)) {
-            Ok(v__) => v__,
-            Err(err__) => return fail(e__, err__.into()),
-        };
-        let varsize = (unsafe { datum::varlena::VarlenaRef::from_ptr(p).varsize() });
-        if !types_array::vector_dim1_fits(varsize, hdr.dim1, core::mem::size_of::<i16>()) {
-            return fail(e__, (adt_int::not_valid_int2vector()).into());
-        }
-        let values = (unsafe {
-            let n = (hdr.dim1.max(0) as usize);
-            core::slice::from_raw_parts(p.add(adt_int::INT2VECTOR_HDRSZ).cast::<i16>(), n)
-        });
         let mut out =
             match adt_int::int2vectorout(mcx__, hdr.ndim, hdr.dataoffset, hdr.elemtype, values) {
                 Ok(v__) => v__,
@@ -4615,108 +4601,7 @@ pub extern "C-unwind" fn binary_decode(
 
 pub extern "C-unwind" fn int8_avg(e__: *mut ErrSlot, r__: *mut Region, a0__: View) -> Ret {
     with_scratch(|mcx__| {
-        let (count, sum) = match {
-            let out__: types_error::PgResult<(i64, i64)> = {
-                let td = match {
-                    let out__: types_error::PgResult<*mut i64> = {
-                        {
-                            (|| -> types_error::PgResult<*mut i64> {
-                                let arr = (unsafe {
-                                    let p = a0__.ptr;
-                                    if (types_tuple::varatt::varatt_is_1b(p)
-                                        && !types_tuple::varatt::varatt_is_1b_e(p))
-                                    {
-                                        let payload_len = (types_tuple::varatt::varsize_1b(p) - 1);
-                                        let layout = core::alloc::Layout::from_size_align(
-                                            (payload_len + 4),
-                                            8,
-                                        )
-                                        .expect("transarray layout");
-                                        let raw: core::ptr::NonNull<u8> =
-                                            mcx::Allocator::allocate(&mcx__, layout)
-                                                .map_err(|_| mcx__.oom(layout.size()))?
-                                                .cast();
-                                        let dst = raw.as_ptr();
-                                        dst.cast::<u32>().write(
-                                            types_tuple::varatt::set_varsize_4b_word(
-                                                ((payload_len + 4) as u32),
-                                            ),
-                                        );
-                                        core::ptr::copy_nonoverlapping(
-                                            p.add(1),
-                                            dst.add(4),
-                                            payload_len,
-                                        );
-                                        dst
-                                    } else {
-                                        if !types_tuple::varatt::varatt_is_4b_u(p) {
-                                            let raw = a0__.bytes();
-                                            let flat =
-                                                detoast_seams::detoast_attr::call(mcx__, raw)?;
-                                            let layout =
-                                                core::alloc::Layout::from_size_align(flat.len(), 8)
-                                                    .expect("transarray layout");
-                                            let dst: core::ptr::NonNull<u8> =
-                                                mcx::Allocator::allocate(&mcx__, layout)
-                                                    .map_err(|_| mcx__.oom(layout.size()))?
-                                                    .cast();
-                                            core::ptr::copy_nonoverlapping(
-                                                flat.as_ptr(),
-                                                dst.as_ptr(),
-                                                flat.len(),
-                                            );
-                                            dst.as_ptr()
-                                        } else {
-                                            {
-                                                p.cast_mut()
-                                            }
-                                        }
-                                    }
-                                });
-                                debug_assert!(
-                                    (arr as usize).is_multiple_of(8),
-                                    "transarray must be MAXALIGNed"
-                                );
-                                (unsafe {
-                                    let size = types_tuple::varatt::varsize_4b(arr);
-                                    let hasnull = (arr.add(8).cast::<i32>().read() != 0);
-                                    if (hasnull || (size != ((24) + 16))) {
-                                        return Err({
-                                            let out__: Box<types_error::PgError> = {
-                                                Box::new(types_error::PgError::error(
-                                                    // alloc: Cold
-                                                    "expected 2-element int8 array",
-                                                ))
-                                            };
-                                            out__
-                                        });
-                                    }
-                                    Ok(arr.add((24)).cast::<i64>())
-                                })
-                            })()
-                        }
-                    };
-                    out__
-                } {
-                    Ok(v__) => v__,
-                    Err(err__) => return fail(e__, err__.into()),
-                };
-                (unsafe {
-                    let arr = td.cast::<u8>().sub((24));
-                    let ndim = arr.add(4).cast::<i32>().read();
-                    let off = (16 + (8 * (ndim.clamp(0, 4) as usize)));
-                    let slot = |k: usize| {
-                        if ((off + (8 * (k + 1))) <= ((24) + 16)) {
-                            arr.add((off + (8 * k))).cast::<i64>().read_unaligned()
-                        } else {
-                            0
-                        }
-                    };
-                    Ok(((slot)(0), (slot)(1)))
-                })
-            };
-            out__
-        } {
+        let (count, sum) = match crate::shims::raw::int8_transdata(mcx__, a0__) {
             Ok(v__) => v__,
             Err(err__) => return fail(e__, err__.into()),
         };
@@ -4727,7 +4612,7 @@ pub extern "C-unwind" fn int8_avg(e__: *mut ErrSlot, r__: *mut Region, a0__: Vie
             Ok(v__) => v__,
             Err(err__) => return fail(e__, err__.into()),
         };
-        region_copy(r__, img.as_bytes()) // alloc: Cold
+        region_copy(r__, img.as_bytes())
     })
 }
 
@@ -7318,9 +7203,7 @@ pub extern "C-unwind" fn jsonb_delete_path(
                         if *isnull {
                             out.push(None);
                         } else {
-                            let pv = (unsafe {
-                                fmgr::PackedVarlena::from_ptr((d.as_usize() as *const u8))
-                            });
+                            let pv = crate::shims::raw::datum_packed(d.as_usize() as i64);
                             out.push(Some(pv.data()));
                         }
                     }
@@ -7517,9 +7400,7 @@ pub extern "C-unwind" fn jsonb_set(
                         if *isnull {
                             out.push(None);
                         } else {
-                            let pv = (unsafe {
-                                fmgr::PackedVarlena::from_ptr((d.as_usize() as *const u8))
-                            });
+                            let pv = crate::shims::raw::datum_packed(d.as_usize() as i64);
                             out.push(Some(pv.data()));
                         }
                     }
@@ -7759,9 +7640,7 @@ pub extern "C-unwind" fn tsvector_setweight_by_filter(
                 lexemes.push({
                     let d_1__ = *d;
                     let out__: &'_ [u8] = {
-                        let pv = (unsafe {
-                            fmgr::PackedVarlena::from_ptr((d_1__.as_usize() as *const u8))
-                        });
+                        let pv = crate::shims::raw::datum_packed(d_1__.as_usize() as i64);
                         pv.data()
                     };
                     out__
@@ -7900,8 +7779,7 @@ pub extern "C-unwind" fn tsvector_delete_arr(
             if let Some(i) = adt_tsvector_core::op::tsvector_bsearch(v, {
                 let d_1__ = *d;
                 let out__: &'_ [u8] = {
-                    let pv =
-                        (unsafe { fmgr::PackedVarlena::from_ptr((d_1__.as_usize() as *const u8)) });
+                    let pv = crate::shims::raw::datum_packed(d_1__.as_usize() as i64);
                     pv.data()
                 };
                 out__
@@ -8015,8 +7893,7 @@ pub extern "C-unwind" fn array_to_tsvector(e__: *mut ErrSlot, r__: *mut Region, 
             let toklen = {
                 let d_1__ = *d;
                 let out__: &'_ [u8] = {
-                    let pv =
-                        (unsafe { fmgr::PackedVarlena::from_ptr((d_1__.as_usize() as *const u8)) });
+                    let pv = crate::shims::raw::datum_packed(d_1__.as_usize() as i64);
                     pv.data()
                 };
                 out__
@@ -8051,8 +7928,7 @@ pub extern "C-unwind" fn array_to_tsvector(e__: *mut ErrSlot, r__: *mut Region, 
             lexemes.push({
                 let d_2__ = *d;
                 let out__: &'_ [u8] = {
-                    let pv =
-                        (unsafe { fmgr::PackedVarlena::from_ptr((d_2__.as_usize() as *const u8)) });
+                    let pv = crate::shims::raw::datum_packed(d_2__.as_usize() as i64);
                     pv.data()
                 };
                 out__
@@ -8214,8 +8090,7 @@ pub extern "C-unwind" fn jsonb_delete_array(
                     if *isnull {
                         out.push(None);
                     } else {
-                        let pv =
-                            (unsafe { fmgr::PackedVarlena::from_ptr((d.as_usize() as *const u8)) });
+                        let pv = crate::shims::raw::datum_packed(d.as_usize() as i64);
                         out.push(Some(pv.data()));
                     }
                 }
@@ -8866,9 +8741,7 @@ pub extern "C-unwind" fn jsonb_insert(
                         if *isnull {
                             out.push(None);
                         } else {
-                            let pv = (unsafe {
-                                fmgr::PackedVarlena::from_ptr((d.as_usize() as *const u8))
-                            });
+                            let pv = crate::shims::raw::datum_packed(d.as_usize() as i64);
                             out.push(Some(pv.data()));
                         }
                     }
@@ -9166,61 +9039,7 @@ pub extern "C-unwind" fn gtsvectorin(e__: *mut ErrSlot, r__: *mut Region, a0__: 
 
 pub extern "C-unwind" fn gtsvectorout(e__: *mut ErrSlot, r__: *mut Region, a0__: View) -> Ret {
     with_scratch(|mcx__| {
-        let img = match {
-            let out__: types_error::PgResult<&'_ [u8]> = {
-                let p = ((a0__.ptr as usize) as *const u8);
-                (unsafe {
-                    if types_tuple::varatt::varatt_is_4b_u(p) {
-                        Ok(core::slice::from_raw_parts(
-                            p,
-                            types_tuple::varatt::varsize_4b(p),
-                        ))
-                    } else {
-                        if (types_tuple::varatt::varatt_is_1b(p)
-                            && !types_tuple::varatt::varatt_is_1b_e(p))
-                        {
-                            let src = core::slice::from_raw_parts(
-                                p.add(types_tuple::varatt::VARHDRSZ_SHORT),
-                                (types_tuple::varatt::varsize_1b(p)
-                                    - types_tuple::varatt::VARHDRSZ_SHORT),
-                            );
-                            let total = (4 + src.len());
-                            let mut buf: mcx::PgVec<'_, u8> =
-                                match mcx::vec_with_capacity_in(mcx__, total) {
-                                    Ok(v__) => v__,
-                                    Err(err__) => return fail(e__, err__.into()),
-                                };
-                            match mcx::vec_append_bytes(
-                                &mut buf,
-                                &types_tuple::varatt::set_varsize_4b_word((total as u32))
-                                    .to_ne_bytes(),
-                            ) {
-                                Ok(v__) => v__,
-                                Err(err__) => return fail(e__, err__.into()),
-                            };
-                            match mcx::vec_append_bytes(&mut buf, src) {
-                                Ok(v__) => v__,
-                                Err(err__) => return fail(e__, err__.into()),
-                            };
-                            let out = core::slice::from_raw_parts(buf.as_ptr(), buf.len());
-                            core::mem::forget(buf);
-                            Ok(out)
-                        } else {
-                            let raw =
-                                core::slice::from_raw_parts(p, types_tuple::varatt::varsize_any(p));
-                            let flat = match detoast::detoast_attr(mcx__, raw) {
-                                Ok(v__) => v__,
-                                Err(err__) => return fail(e__, err__.into()),
-                            };
-                            let out = core::slice::from_raw_parts(flat.as_ptr(), flat.len());
-                            core::mem::forget(flat);
-                            Ok(out)
-                        }
-                    }
-                })
-            };
-            out__
-        } {
+        let img = match crate::shims::raw::detoasted_image(mcx__, a0__) {
             Ok(v__) => v__,
             Err(err__) => return fail(e__, err__.into()),
         };
@@ -10048,8 +9867,7 @@ pub extern "C-unwind" fn json_extract_path(
                     Err(err__) => return fail(e__, err__.into()),
                 };
                 for d in elems.iter() {
-                    let pv =
-                        (unsafe { fmgr::PackedVarlena::from_ptr((d.as_usize() as *const u8)) });
+                    let pv = crate::shims::raw::datum_packed(d.as_usize() as i64);
                     let payload = {
                         let b_1__ = pv.data();
                         let out__: &[u8] = {
@@ -10132,8 +9950,7 @@ pub extern "C-unwind" fn json_extract_path_text(
                     Err(err__) => return fail(e__, err__.into()),
                 };
                 for d in elems.iter() {
-                    let pv =
-                        (unsafe { fmgr::PackedVarlena::from_ptr((d.as_usize() as *const u8)) });
+                    let pv = crate::shims::raw::datum_packed(d.as_usize() as i64);
                     let payload = {
                         let b_1__ = pv.data();
                         let out__: &[u8] = {
@@ -10207,16 +10024,10 @@ pub extern "C-unwind" fn jsonpath_out(e__: *mut ErrSlot, r__: *mut Region, a0__:
         };
         region_copy(
             r__,
-            &match adt_jsonpath::path::jsonpath_out(mcx__, {
-                let jp_1__ = &jp;
-                let out__: &'_ [u8] = {
-                    let payload = jp_1__.as_bytes();
-                    (unsafe {
-                        core::slice::from_raw_parts(payload.as_ptr().sub(4), (payload.len() + 4))
-                    })
-                };
-                out__
-            }) {
+            &match adt_jsonpath::path::jsonpath_out(
+                mcx__,
+                crate::shims::raw::jsonpath_image(mcx__, &jp),
+            ) {
                 Ok(v__) => v__,
                 Err(err__) => return fail(e__, err__.into()),
             },
@@ -10249,16 +10060,10 @@ pub extern "C-unwind" fn jsonpath_send(e__: *mut ErrSlot, r__: *mut Region, a0__
         };
         region_varlena(
             r__,
-            match adt_jsonpath::path::jsonpath_send(mcx__, {
-                let jp_1__ = &jp;
-                let out__: &'_ [u8] = {
-                    let payload = jp_1__.as_bytes();
-                    (unsafe {
-                        core::slice::from_raw_parts(payload.as_ptr().sub(4), (payload.len() + 4))
-                    })
-                };
-                out__
-            }) {
+            match adt_jsonpath::path::jsonpath_send(
+                mcx__,
+                crate::shims::raw::jsonpath_image(mcx__, &jp),
+            ) {
                 Ok(v__) => v__,
                 Err(err__) => return fail(e__, err__.into()),
             },
