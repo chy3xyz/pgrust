@@ -11,6 +11,10 @@ pub const FORMAT_CSV: u8 = 2;
 pub const FORMAT_WRAPPED: u8 = 3;
 /// HTML output format (-H/--html, \pset format html).
 pub const FORMAT_HTML: u8 = 4;
+pub const FORMAT_ASCIIDOC: u8 = 5;
+pub const FORMAT_LATEX: u8 = 6;
+pub const FORMAT_LATEX_LONGTABLE: u8 = 7;
+pub const FORMAT_TROFF_MS: u8 = 8;
 
 #[derive(Clone)]
 pub struct PrintOptions {
@@ -324,6 +328,30 @@ pub fn print_table(t: &Table, opt: &PrintOptions, out: &mut dyn Write) -> std::i
         } else {
             print_html_text(t, opt, out)
         }
+    } else if opt.format == FORMAT_ASCIIDOC {
+        if opt.expanded == 1 {
+            print_asciidoc_vertical(t, opt, out)
+        } else {
+            print_asciidoc_text(t, opt, out)
+        }
+    } else if opt.format == FORMAT_LATEX {
+        if opt.expanded == 1 {
+            print_latex_vertical(t, opt, out)
+        } else {
+            print_latex_text(t, opt, out)
+        }
+    } else if opt.format == FORMAT_LATEX_LONGTABLE {
+        if opt.expanded == 1 {
+            print_latex_vertical(t, opt, out)
+        } else {
+            print_latex_longtable_text(t, opt, out)
+        }
+    } else if opt.format == FORMAT_TROFF_MS {
+        if opt.expanded == 1 {
+            print_troff_ms_vertical(t, opt, out)
+        } else {
+            print_troff_ms_text(t, opt, out)
+        }
     } else if opt.expanded == 1 {
         print_aligned_vertical(t, opt, out)
     } else {
@@ -331,6 +359,21 @@ pub fn print_table(t: &Table, opt: &PrintOptions, out: &mut dyn Write) -> std::i
         // expanded == 2 (auto) is resolved inside print_aligned_text once the
         // target width is known.
         print_aligned_text(t, opt, out)
+    }
+}
+
+/// _align2string (command.c): canonical name of a print format.
+pub fn format_name(format: u8) -> &'static str {
+    match format {
+        FORMAT_UNALIGNED => "unaligned",
+        FORMAT_CSV => "csv",
+        FORMAT_WRAPPED => "wrapped",
+        FORMAT_HTML => "html",
+        FORMAT_ASCIIDOC => "asciidoc",
+        FORMAT_LATEX => "latex",
+        FORMAT_LATEX_LONGTABLE => "latex-longtable",
+        FORMAT_TROFF_MS => "troff-ms",
+        _ => "aligned",
     }
 }
 
@@ -1593,12 +1636,12 @@ fn html_escaped_print(s: &str, out: &mut dyn Write) -> std::io::Result<()> {
 
 /// C print_html_*'s "is string only whitespace?" test: strspn(s, " \t") ==
 /// strlen(s), i.e. the string is empty or consists only of ASCII spaces/tabs.
-fn html_is_blank(s: &str) -> bool {
+fn is_blank_ascii_ws(s: &str) -> bool {
     s.bytes().all(|b| b == b' ' || b == b'\t')
 }
 
 fn html_print_cell(s: &str, out: &mut dyn Write) -> std::io::Result<()> {
-    if html_is_blank(s) {
+    if is_blank_ascii_ws(s) {
         out.write_all(b"&nbsp; ")
     } else {
         html_escaped_print(s, out)
@@ -1722,6 +1765,645 @@ fn print_html_vertical(t: &Table, opt: &PrintOptions, out: &mut dyn Write) -> st
         }
     }
     out.write_all(b"\n")
+}
+
+fn cell_text<'a>(row: &'a [Option<String>], j: usize, opt: &'a PrintOptions) -> &'a str {
+    row.get(j)
+        .and_then(|c| c.as_deref())
+        .unwrap_or(&opt.null_string)
+}
+
+/*************************/
+/* ASCIIDOC              */
+/*************************/
+
+/// asciidoc_escaped_print (fe_utils/print.c).
+fn asciidoc_escaped_print(s: &str, out: &mut dyn Write) -> std::io::Result<()> {
+    for &b in s.as_bytes() {
+        if b == b'|' {
+            out.write_all(b"\\|")?;
+        } else {
+            out.write_all(&[b])?;
+        }
+    }
+    Ok(())
+}
+
+fn asciidoc_footer_block(footers: &[String], out: &mut dyn Write) -> std::io::Result<()> {
+    out.write_all(b"\n....\n")?;
+    for f in footers {
+        out.write_all(f.as_bytes())?;
+        out.write_all(b"\n")?;
+    }
+    out.write_all(b"....\n")
+}
+
+/// print_asciidoc_text (fe_utils/print.c).
+fn print_asciidoc_text(t: &Table, opt: &PrintOptions, out: &mut dyn Write) -> std::io::Result<()> {
+    let ncols = t.headers.len();
+    let tuples_only = opt.tuples_only;
+    let border = opt.border as u16;
+
+    // Enforce a preliminary new line so the table becomes a new paragraph.
+    out.write_all(b"\n")?;
+    if !tuples_only {
+        if let Some(title) = &t.title {
+            out.write_all(b".")?;
+            out.write_all(title.as_bytes())?;
+            out.write_all(b"\n")?;
+        }
+    }
+
+    if tuples_only {
+        out.write_all(b"[cols=\"")?;
+    } else {
+        out.write_all(b"[options=\"header\",cols=\"")?;
+    }
+    for i in 0..ncols {
+        if i != 0 {
+            out.write_all(b",")?;
+        }
+        let align = t.aligns.get(i).copied().unwrap_or('l');
+        out.write_all(if align == 'r' { b">l" } else { b"<l" })?;
+    }
+    out.write_all(b"\"")?;
+    match border {
+        0 => out.write_all(b",frame=\"none\",grid=\"none\"")?,
+        1 => out.write_all(b",frame=\"none\"")?,
+        2 => out.write_all(b",frame=\"all\",grid=\"all\"")?,
+        _ => {}
+    }
+    out.write_all(b"]\n|====\n")?;
+
+    if !tuples_only {
+        for (i, h) in t.headers.iter().enumerate() {
+            if i != 0 {
+                out.write_all(b" ")?;
+            }
+            out.write_all(b"^l|")?;
+            asciidoc_escaped_print(h, out)?;
+        }
+        out.write_all(b"\n")?;
+    }
+
+    for row in &t.cells {
+        for j in 0..ncols {
+            if j != 0 {
+                out.write_all(b" ")?;
+            }
+            out.write_all(b"|")?;
+            let v = cell_text(row, j, opt);
+            if is_blank_ascii_ws(v) {
+                if j + 1 < ncols {
+                    out.write_all(b" ")?;
+                }
+            } else {
+                asciidoc_escaped_print(v, out)?;
+            }
+            if j + 1 == ncols {
+                out.write_all(b"\n")?;
+            }
+        }
+    }
+
+    out.write_all(b"|====\n")?;
+    if !tuples_only {
+        if let Some(fs) = footers_with_default(t, opt) {
+            asciidoc_footer_block(&fs, out)?;
+        }
+    }
+    Ok(())
+}
+
+/// print_asciidoc_vertical (fe_utils/print.c).
+fn print_asciidoc_vertical(
+    t: &Table,
+    opt: &PrintOptions,
+    out: &mut dyn Write,
+) -> std::io::Result<()> {
+    let ncols = t.headers.len();
+    let tuples_only = opt.tuples_only;
+    let border = opt.border as u16;
+
+    out.write_all(b"\n")?;
+    if !tuples_only {
+        if let Some(title) = &t.title {
+            out.write_all(b".")?;
+            out.write_all(title.as_bytes())?;
+            out.write_all(b"\n")?;
+        }
+    }
+
+    out.write_all(b"[cols=\"h,l\"")?;
+    match border {
+        0 => out.write_all(b",frame=\"none\",grid=\"none\"")?,
+        1 => out.write_all(b",frame=\"none\"")?,
+        2 => out.write_all(b",frame=\"all\",grid=\"all\"")?,
+        _ => {}
+    }
+    out.write_all(b"]\n|====\n")?;
+
+    for (ri, row) in t.cells.iter().enumerate() {
+        let record = ri + 1;
+        if !tuples_only {
+            write!(out, "2+^|Record {record}\n")?;
+        } else {
+            out.write_all(b"2+|\n")?;
+        }
+        for j in 0..ncols {
+            out.write_all(b"<l|")?;
+            let h = t.headers.get(j).map(String::as_str).unwrap_or("");
+            asciidoc_escaped_print(h, out)?;
+            let align = t.aligns.get(j).copied().unwrap_or('l');
+            out.write_all(if align == 'r' { b" >l|" } else { b" <l|" })?;
+            let v = cell_text(row, j, opt);
+            if is_blank_ascii_ws(v) {
+                out.write_all(b" ")?;
+            } else {
+                asciidoc_escaped_print(v, out)?;
+            }
+            out.write_all(b"\n")?;
+        }
+    }
+
+    out.write_all(b"|====\n")?;
+    if !tuples_only {
+        if let Some(fs) = &t.footers {
+            asciidoc_footer_block(fs, out)?;
+        }
+    }
+    Ok(())
+}
+
+/*************************/
+/* LaTeX                 */
+/*************************/
+
+/// latex_escaped_print (fe_utils/print.c).
+fn latex_escaped_print(s: &str, out: &mut dyn Write) -> std::io::Result<()> {
+    for &b in s.as_bytes() {
+        match b {
+            b'#' => out.write_all(b"\\#")?,
+            b'$' => out.write_all(b"\\$")?,
+            b'%' => out.write_all(b"\\%")?,
+            b'&' => out.write_all(b"\\&")?,
+            b'<' => out.write_all(b"\\textless{}")?,
+            b'>' => out.write_all(b"\\textgreater{}")?,
+            b'\\' => out.write_all(b"\\textbackslash{}")?,
+            b'^' => out.write_all(b"\\^{}")?,
+            b'_' => out.write_all(b"\\_")?,
+            b'{' => out.write_all(b"\\{")?,
+            b'|' => out.write_all(b"\\textbar{}")?,
+            b'}' => out.write_all(b"\\}")?,
+            b'~' => out.write_all(b"\\~{}")?,
+            b'\n' => out.write_all(b"\\\\")?,
+            _ => out.write_all(&[b])?,
+        }
+    }
+    Ok(())
+}
+
+fn latex_title_lines(t: &Table, opt: &PrintOptions, out: &mut dyn Write) -> std::io::Result<()> {
+    if !opt.tuples_only {
+        if let Some(title) = &t.title {
+            out.write_all(b"\\begin{center}\n")?;
+            latex_escaped_print(title, out)?;
+            out.write_all(b"\n\\end{center}\n\n")?;
+        }
+    }
+    Ok(())
+}
+
+/// print_latex_text (fe_utils/print.c).
+fn print_latex_text(t: &Table, opt: &PrintOptions, out: &mut dyn Write) -> std::io::Result<()> {
+    let ncols = t.headers.len();
+    let tuples_only = opt.tuples_only;
+    let mut border = opt.border as u16;
+    if border > 3 {
+        border = 3;
+    }
+
+    latex_title_lines(t, opt, out)?;
+
+    out.write_all(b"\\begin{tabular}{")?;
+    if border >= 2 {
+        out.write_all(b"| ")?;
+    }
+    for i in 0..ncols {
+        let align = t.aligns.get(i).copied().unwrap_or('l');
+        write!(out, "{align}")?;
+        if border != 0 && i + 1 < ncols {
+            out.write_all(b" | ")?;
+        }
+    }
+    if border >= 2 {
+        out.write_all(b" |")?;
+    }
+    out.write_all(b"}\n")?;
+
+    if !tuples_only {
+        if border >= 2 {
+            out.write_all(b"\\hline\n")?;
+        }
+        for i in 0..ncols {
+            if i != 0 {
+                out.write_all(b" & ")?;
+            }
+            out.write_all(b"\\textit{")?;
+            let h = t.headers.get(i).map(String::as_str).unwrap_or("");
+            latex_escaped_print(h, out)?;
+            out.write_all(b"}")?;
+        }
+        out.write_all(b" \\\\\n")?;
+        out.write_all(b"\\hline\n")?;
+    }
+
+    for row in &t.cells {
+        for j in 0..ncols {
+            latex_escaped_print(cell_text(row, j, opt), out)?;
+            if j + 1 == ncols {
+                out.write_all(b" \\\\\n")?;
+                if border == 3 {
+                    out.write_all(b"\\hline\n")?;
+                }
+            } else {
+                out.write_all(b" & ")?;
+            }
+        }
+    }
+
+    if border == 2 {
+        out.write_all(b"\\hline\n")?;
+    }
+    out.write_all(b"\\end{tabular}\n\n\\noindent ")?;
+    if !tuples_only {
+        if let Some(fs) = footers_with_default(t, opt) {
+            for f in fs {
+                latex_escaped_print(&f, out)?;
+                out.write_all(b" \\\\\n")?;
+            }
+        }
+    }
+    out.write_all(b"\n")
+}
+
+/// print_latex_longtable_text (fe_utils/print.c).
+fn print_latex_longtable_text(
+    t: &Table,
+    opt: &PrintOptions,
+    out: &mut dyn Write,
+) -> std::io::Result<()> {
+    let ncols = t.headers.len();
+    let tuples_only = opt.tuples_only;
+    let mut border = opt.border as u16;
+    if border > 3 {
+        border = 3;
+    }
+
+    out.write_all(b"\\begin{longtable}{")?;
+    if border >= 2 {
+        out.write_all(b"| ")?;
+    }
+
+    let attr = opt.tableattr.as_deref();
+    let attr_bytes = attr.map(str::as_bytes).unwrap_or(&[]);
+    let mut pos = 0usize;
+    let mut last: Option<(usize, usize)> = None;
+    for i in 0..ncols {
+        let align = t.aligns.get(i).copied().unwrap_or('l');
+        if align == 'l' && attr.is_some() {
+            // LONGTABLE_WHITESPACE = " \t\n"
+            while pos < attr_bytes.len() && matches!(attr_bytes[pos], b' ' | b'\t' | b'\n') {
+                pos += 1;
+            }
+            if pos < attr_bytes.len() {
+                let start = pos;
+                while pos < attr_bytes.len() && !matches!(attr_bytes[pos], b' ' | b'\t' | b'\n') {
+                    pos += 1;
+                }
+                last = Some((start, pos));
+                out.write_all(b"p{")?;
+                out.write_all(&attr_bytes[start..pos])?;
+                out.write_all(b"\\textwidth}")?;
+            } else if let Some((s, e)) = last {
+                out.write_all(b"p{")?;
+                out.write_all(&attr_bytes[s..e])?;
+                out.write_all(b"\\textwidth}")?;
+            } else {
+                out.write_all(b"l")?;
+            }
+        } else {
+            write!(out, "{align}")?;
+        }
+        if border != 0 && i + 1 < ncols {
+            out.write_all(b" | ")?;
+        }
+    }
+    if border >= 2 {
+        out.write_all(b" |")?;
+    }
+    out.write_all(b"}\n")?;
+
+    if !tuples_only {
+        if border >= 2 {
+            out.write_all(b"\\toprule\n")?;
+        }
+        for i in 0..ncols {
+            if i != 0 {
+                out.write_all(b" & ")?;
+            }
+            out.write_all(b"\\small\\textbf{\\textit{")?;
+            let h = t.headers.get(i).map(String::as_str).unwrap_or("");
+            latex_escaped_print(h, out)?;
+            out.write_all(b"}}")?;
+        }
+        out.write_all(b" \\\\\n")?;
+        out.write_all(b"\\midrule\n\\endfirsthead\n")?;
+
+        if border >= 2 {
+            out.write_all(b"\\toprule\n")?;
+        }
+        for i in 0..ncols {
+            if i != 0 {
+                out.write_all(b" & ")?;
+            }
+            out.write_all(b"\\small\\textbf{\\textit{")?;
+            let h = t.headers.get(i).map(String::as_str).unwrap_or("");
+            latex_escaped_print(h, out)?;
+            out.write_all(b"}}")?;
+        }
+        out.write_all(b" \\\\\n")?;
+        if border != 3 {
+            out.write_all(b"\\midrule\n")?;
+        }
+        out.write_all(b"\\endhead\n")?;
+
+        if let Some(title) = &t.title {
+            if border == 2 {
+                out.write_all(b"\\bottomrule\n")?;
+            }
+            out.write_all(b"\\caption[")?;
+            latex_escaped_print(title, out)?;
+            out.write_all(b" (Continued)]{")?;
+            latex_escaped_print(title, out)?;
+            out.write_all(b"}\n\\endfoot\n")?;
+            if border == 2 {
+                out.write_all(b"\\bottomrule\n")?;
+            }
+            out.write_all(b"\\caption[")?;
+            latex_escaped_print(title, out)?;
+            out.write_all(b"]{")?;
+            latex_escaped_print(title, out)?;
+            out.write_all(b"}\n\\endlastfoot\n")?;
+        } else if border >= 2 {
+            out.write_all(b"\\bottomrule\n\\endfoot\n")?;
+            out.write_all(b"\\bottomrule\n\\endlastfoot\n")?;
+        }
+    }
+
+    for (ri, row) in t.cells.iter().enumerate() {
+        for j in 0..ncols {
+            let i = ri * ncols + j;
+            if i != 0 && j != 0 {
+                out.write_all(b"\n&\n")?;
+            }
+            out.write_all(b"\\raggedright{")?;
+            latex_escaped_print(cell_text(row, j, opt), out)?;
+            out.write_all(b"}")?;
+            if j + 1 == ncols {
+                out.write_all(b" \\tabularnewline\n")?;
+                if border == 3 {
+                    out.write_all(b" \\hline\n")?;
+                }
+            }
+        }
+    }
+
+    out.write_all(b"\\end{longtable}\n")
+}
+
+/// print_latex_vertical (fe_utils/print.c).
+fn print_latex_vertical(t: &Table, opt: &PrintOptions, out: &mut dyn Write) -> std::io::Result<()> {
+    let ncols = t.headers.len();
+    let tuples_only = opt.tuples_only;
+    let mut border = opt.border as u16;
+    if border > 2 {
+        border = 2;
+    }
+
+    latex_title_lines(t, opt, out)?;
+
+    out.write_all(b"\\begin{tabular}{")?;
+    match border {
+        0 => out.write_all(b"cl")?,
+        1 => out.write_all(b"c|l")?,
+        _ => out.write_all(b"|c|l|")?,
+    }
+    out.write_all(b"}\n")?;
+
+    for (ri, row) in t.cells.iter().enumerate() {
+        let record = ri + 1;
+        if !tuples_only {
+            if border == 2 {
+                out.write_all(b"\\hline\n")?;
+                write!(
+                    out,
+                    "\\multicolumn{{2}}{{|c|}}{{\\textit{{Record {record}}}}} \\\\\n"
+                )?;
+            } else {
+                write!(
+                    out,
+                    "\\multicolumn{{2}}{{c}}{{\\textit{{Record {record}}}}} \\\\\n"
+                )?;
+            }
+        }
+        if border >= 1 {
+            out.write_all(b"\\hline\n")?;
+        }
+        for j in 0..ncols {
+            let h = t.headers.get(j).map(String::as_str).unwrap_or("");
+            latex_escaped_print(h, out)?;
+            out.write_all(b" & ")?;
+            latex_escaped_print(cell_text(row, j, opt), out)?;
+            out.write_all(b" \\\\\n")?;
+        }
+    }
+
+    if border == 2 {
+        out.write_all(b"\\hline\n")?;
+    }
+    out.write_all(b"\\end{tabular}\n\n\\noindent ")?;
+    if !tuples_only {
+        if let Some(fs) = &t.footers {
+            for f in fs {
+                latex_escaped_print(f, out)?;
+                out.write_all(b" \\\\\n")?;
+            }
+        }
+    }
+    out.write_all(b"\n")
+}
+
+/*************************/
+/* Troff -ms             */
+/*************************/
+
+/// troff_ms_escaped_print (fe_utils/print.c).
+fn troff_ms_escaped_print(s: &str, out: &mut dyn Write) -> std::io::Result<()> {
+    for &b in s.as_bytes() {
+        if b == b'\\' {
+            out.write_all(b"\\(rs")?;
+        } else {
+            out.write_all(&[b])?;
+        }
+    }
+    Ok(())
+}
+
+fn troff_title_lines(t: &Table, opt: &PrintOptions, out: &mut dyn Write) -> std::io::Result<()> {
+    if !opt.tuples_only {
+        if let Some(title) = &t.title {
+            out.write_all(b".LP\n.DS C\n")?;
+            troff_ms_escaped_print(title, out)?;
+            out.write_all(b"\n.DE\n")?;
+        }
+    }
+    Ok(())
+}
+
+/// print_troff_ms_text (fe_utils/print.c).
+fn print_troff_ms_text(t: &Table, opt: &PrintOptions, out: &mut dyn Write) -> std::io::Result<()> {
+    let ncols = t.headers.len();
+    let tuples_only = opt.tuples_only;
+    let mut border = opt.border as u16;
+    if border > 2 {
+        border = 2;
+    }
+
+    troff_title_lines(t, opt, out)?;
+    out.write_all(b".LP\n.TS\n")?;
+    if border == 2 {
+        out.write_all(b"center box;\n")?;
+    } else {
+        out.write_all(b"center;\n")?;
+    }
+    for i in 0..ncols {
+        let align = t.aligns.get(i).copied().unwrap_or('l');
+        write!(out, "{align}")?;
+        if border > 0 && i + 1 < ncols {
+            out.write_all(b" | ")?;
+        }
+    }
+    out.write_all(b".\n")?;
+
+    if !tuples_only {
+        for (i, h) in t.headers.iter().enumerate() {
+            if i != 0 {
+                out.write_all(b"\t")?;
+            }
+            out.write_all(b"\\fI")?;
+            troff_ms_escaped_print(h, out)?;
+            out.write_all(b"\\fP")?;
+        }
+        out.write_all(b"\n_\n")?;
+    }
+
+    for row in &t.cells {
+        for j in 0..ncols {
+            troff_ms_escaped_print(cell_text(row, j, opt), out)?;
+            if j + 1 == ncols {
+                out.write_all(b"\n")?;
+            } else {
+                out.write_all(b"\t")?;
+            }
+        }
+    }
+
+    out.write_all(b".TE\n.DS L\n")?;
+    if !tuples_only {
+        if let Some(fs) = footers_with_default(t, opt) {
+            for f in fs {
+                troff_ms_escaped_print(&f, out)?;
+                out.write_all(b"\n")?;
+            }
+        }
+    }
+    out.write_all(b".DE\n")
+}
+
+/// print_troff_ms_vertical (fe_utils/print.c).
+fn print_troff_ms_vertical(
+    t: &Table,
+    opt: &PrintOptions,
+    out: &mut dyn Write,
+) -> std::io::Result<()> {
+    let ncols = t.headers.len();
+    let tuples_only = opt.tuples_only;
+    let mut border = opt.border as u16;
+    if border > 2 {
+        border = 2;
+    }
+    let mut current_format = 0u8; // 0=none, 1=header, 2=body
+
+    troff_title_lines(t, opt, out)?;
+    out.write_all(b".LP\n.TS\n")?;
+    if border == 2 {
+        out.write_all(b"center box;\n")?;
+    } else {
+        out.write_all(b"center;\n")?;
+    }
+    if tuples_only {
+        out.write_all(b"c l;\n")?;
+    }
+
+    for (ri, row) in t.cells.iter().enumerate() {
+        let record = ri + 1;
+        if !tuples_only {
+            if current_format != 1 {
+                if border == 2 && record > 1 {
+                    out.write_all(b"_\n")?;
+                }
+                if current_format != 0 {
+                    out.write_all(b".T&\n")?;
+                }
+                out.write_all(b"c s.\n")?;
+                current_format = 1;
+            }
+            write!(out, "\\fIRecord {record}\\fP\n")?;
+        }
+        if border >= 1 {
+            out.write_all(b"_\n")?;
+        }
+        if !tuples_only && current_format != 2 {
+            if current_format != 0 {
+                out.write_all(b".T&\n")?;
+            }
+            if border != 1 {
+                out.write_all(b"c l.\n")?;
+            } else {
+                out.write_all(b"c | l.\n")?;
+            }
+            current_format = 2;
+        }
+        for j in 0..ncols {
+            let h = t.headers.get(j).map(String::as_str).unwrap_or("");
+            troff_ms_escaped_print(h, out)?;
+            out.write_all(b"\t")?;
+            troff_ms_escaped_print(cell_text(row, j, opt), out)?;
+            out.write_all(b"\n")?;
+        }
+    }
+
+    out.write_all(b".TE\n.DS L\n")?;
+    if !tuples_only {
+        if let Some(fs) = &t.footers {
+            for f in fs {
+                troff_ms_escaped_print(f, out)?;
+                out.write_all(b"\n")?;
+            }
+        }
+    }
+    out.write_all(b".DE\n")
 }
 
 #[cfg(test)]
@@ -2386,5 +3068,730 @@ mod tests {
             ..PrintOptions::default()
         };
         assert_eq!(render(&empty, &opt), "<table border=\"1\">\n</table>\n\n");
+    }
+    fn numbered_table() -> Table {
+        Table {
+            title: None,
+            headers: vec!["a".into(), "b".into()],
+            aligns: vec!['r', 'l'],
+            cells: vec![
+                vec![Some("1".into()), None],
+                vec![Some("2".into()), Some("x".into())],
+            ],
+            footers: None,
+        }
+    }
+
+    fn special_table() -> Table {
+        Table {
+            title: None,
+            headers: vec!["a|b".into(), "c&d".into(), "n".into()],
+            aligns: vec!['l', 'l', 'r'],
+            cells: vec![
+                vec![
+                    Some("x|y".into()),
+                    Some("a&b<tag> %_#${}\\^~{}".into()),
+                    Some("1".into()),
+                ],
+                vec![Some("line1\nline2".into()), Some("  leading".into()), None],
+                vec![Some(String::new()), Some("   ".into()), Some("3".into())],
+            ],
+            footers: None,
+        }
+    }
+
+    #[test]
+    fn asciidoc_text_matches_c() {
+        let t = numbered_table();
+        let opt = PrintOptions {
+            format: FORMAT_ASCIIDOC,
+            ..PrintOptions::default()
+        };
+        assert_eq!(
+            render(&t, &opt),
+            r#"
+[options="header",cols=">l,<l",frame="none"]
+|====
+^l|a ^l|b
+|1 |
+|2 |x
+|====
+
+....
+(2 rows)
+....
+"#
+        );
+
+        let opt = PrintOptions {
+            format: FORMAT_ASCIIDOC,
+            border: 2,
+            ..PrintOptions::default()
+        };
+        assert_eq!(
+            render(&t, &opt),
+            r#"
+[options="header",cols=">l,<l",frame="all",grid="all"]
+|====
+^l|a ^l|b
+|1 |
+|2 |x
+|====
+
+....
+(2 rows)
+....
+"#
+        );
+
+        let opt = PrintOptions {
+            format: FORMAT_ASCIIDOC,
+            tuples_only: true,
+            ..PrintOptions::default()
+        };
+        assert_eq!(
+            render(&t, &opt),
+            r#"
+[cols=">l,<l",frame="none"]
+|====
+|1 |
+|2 |x
+|====
+"#
+        );
+
+        let mut titled = numbered_table();
+        titled.title = Some("T".into());
+        let opt = PrintOptions {
+            format: FORMAT_ASCIIDOC,
+            ..PrintOptions::default()
+        };
+        assert_eq!(
+            render(&titled, &opt),
+            r#"
+.T
+[options="header",cols=">l,<l",frame="none"]
+|====
+^l|a ^l|b
+|1 |
+|2 |x
+|====
+
+....
+(2 rows)
+....
+"#
+        );
+
+        // Pipes are escaped in headers/cells; whitespace-only cells protect
+        // against needless spaces exactly like C.
+        let opt = PrintOptions {
+            format: FORMAT_ASCIIDOC,
+            ..PrintOptions::default()
+        };
+        assert_eq!(
+            render(&special_table(), &opt),
+            r#"
+[options="header",cols="<l,<l,>l",frame="none"]
+|====
+^l|a\|b ^l|c&d ^l|n
+|x\|y |a&b<tag> %_#${}\^~{} |1
+|line1
+line2 |  leading |
+|  |  |3
+|====
+
+....
+(3 rows)
+....
+"#
+        );
+
+        let empty = Table {
+            title: None,
+            headers: vec!["a".into(), "b".into()],
+            aligns: vec!['r', 'l'],
+            cells: vec![],
+            footers: None,
+        };
+        assert_eq!(
+            render(&empty, &opt),
+            r#"
+[options="header",cols=">l,<l",frame="none"]
+|====
+^l|a ^l|b
+|====
+
+....
+(0 rows)
+....
+"#
+        );
+    }
+
+    #[test]
+    fn asciidoc_vertical_and_footers_match_c() {
+        let t = numbered_table();
+        let opt = PrintOptions {
+            format: FORMAT_ASCIIDOC,
+            expanded: 1,
+            ..PrintOptions::default()
+        };
+        assert_eq!(
+            render(&t, &opt),
+            concat!(
+                r#"
+[cols="h,l",frame="none"]
+|====
+2+^|Record 1
+<l|a >l|1
+<l|b <l|"#,
+                " \n",
+                r#"2+^|Record 2
+<l|a >l|2
+<l|b <l|x
+|====
+"#
+            )
+        );
+
+        let mut t = numbered_table();
+        t.footers = Some(vec!["F1".into(), "F2".into()]);
+        let opt = PrintOptions {
+            format: FORMAT_ASCIIDOC,
+            expanded: 1,
+            ..PrintOptions::default()
+        };
+        assert_eq!(
+            render(&t, &opt),
+            concat!(
+                r#"
+[cols="h,l",frame="none"]
+|====
+2+^|Record 1
+<l|a >l|1
+<l|b <l|"#,
+                " \n",
+                r#"2+^|Record 2
+<l|a >l|2
+<l|b <l|x
+|====
+
+....
+F1
+F2
+....
+"#
+            )
+        );
+        // Horizontal asciidoc uses explicit footers instead of the default.
+        let opt = PrintOptions {
+            format: FORMAT_ASCIIDOC,
+            ..PrintOptions::default()
+        };
+        let s = render(&t, &opt);
+        assert!(
+            s.ends_with("|====\n\n....\nF1\nF2\n....\n") && !s.contains("(2 rows)"),
+            "{s}"
+        );
+
+        // Vertical asciidoc ignores the default footer and prints explicit
+        // footers for tuples-only as well.
+        t.footers = None;
+        let opt = PrintOptions {
+            format: FORMAT_ASCIIDOC,
+            expanded: 1,
+            tuples_only: true,
+            ..PrintOptions::default()
+        };
+        let s = render(&t, &opt);
+        assert!(!s.contains("Record 1"), "{s}");
+        assert!(s.contains("2+|\n"), "{s}");
+        assert!(!s.contains("(2 rows)"), "{s}");
+    }
+
+    #[test]
+    fn latex_text_vertical_and_escaping_match_c() {
+        let t = numbered_table();
+        for (border, expected) in [
+            (
+                0,
+                r#"\begin{tabular}{rl}
+\textit{a} & \textit{b} \\
+\hline
+1 &  \\
+2 & x \\
+\end{tabular}
+
+\noindent (2 rows) \\
+
+"#,
+            ),
+            (
+                1,
+                r#"\begin{tabular}{r | l}
+\textit{a} & \textit{b} \\
+\hline
+1 &  \\
+2 & x \\
+\end{tabular}
+
+\noindent (2 rows) \\
+
+"#,
+            ),
+            (
+                2,
+                r#"\begin{tabular}{| r | l |}
+\hline
+\textit{a} & \textit{b} \\
+\hline
+1 &  \\
+2 & x \\
+\hline
+\end{tabular}
+
+\noindent (2 rows) \\
+
+"#,
+            ),
+            (
+                3,
+                r#"\begin{tabular}{| r | l |}
+\hline
+\textit{a} & \textit{b} \\
+\hline
+1 &  \\
+\hline
+2 & x \\
+\hline
+\end{tabular}
+
+\noindent (2 rows) \\
+
+"#,
+            ),
+        ] {
+            let opt = PrintOptions {
+                format: FORMAT_LATEX,
+                border,
+                ..PrintOptions::default()
+            };
+            assert_eq!(render(&t, &opt), expected, "border={border}");
+        }
+
+        let mut titled = numbered_table();
+        titled.title = Some("T & <t>".into());
+        let opt = PrintOptions {
+            format: FORMAT_LATEX,
+            ..PrintOptions::default()
+        };
+        assert_eq!(
+            render(&titled, &opt),
+            r#"\begin{center}
+T \& \textless{}t\textgreater{}
+\end{center}
+
+\begin{tabular}{r | l}
+\textit{a} & \textit{b} \\
+\hline
+1 &  \\
+2 & x \\
+\end{tabular}
+
+\noindent (2 rows) \\
+
+"#
+        );
+
+        let opt = PrintOptions {
+            format: FORMAT_LATEX,
+            ..PrintOptions::default()
+        };
+        assert_eq!(
+            render(&special_table(), &opt),
+            r#"\begin{tabular}{l | l | r}
+\textit{a\textbar{}b} & \textit{c\&d} & \textit{n} \\
+\hline
+x\textbar{}y & a\&b\textless{}tag\textgreater{} \%\_\#\$\{\}\textbackslash{}\^{}\~{}\{\} & 1 \\
+line1\\line2 &   leading &  \\
+ &     & 3 \\
+\end{tabular}
+
+\noindent (3 rows) \\
+
+"#
+        );
+
+        let opt = PrintOptions {
+            format: FORMAT_LATEX,
+            expanded: 1,
+            ..PrintOptions::default()
+        };
+        assert_eq!(
+            render(&t, &opt),
+            concat!(
+                r#"\begin{tabular}{c|l}
+\multicolumn{2}{c}{\textit{Record 1}} \\
+\hline
+a & 1 \\
+b &  \\
+\multicolumn{2}{c}{\textit{Record 2}} \\
+\hline
+a & 2 \\
+b & x \\
+\end{tabular}
+
+\noindent"#,
+                " \n"
+            )
+        );
+
+        let opt = PrintOptions {
+            format: FORMAT_LATEX,
+            expanded: 1,
+            border: 0,
+            ..PrintOptions::default()
+        };
+        assert_eq!(
+            render(&t, &opt),
+            concat!(
+                r#"\begin{tabular}{cl}
+\multicolumn{2}{c}{\textit{Record 1}} \\
+a & 1 \\
+b &  \\
+\multicolumn{2}{c}{\textit{Record 2}} \\
+a & 2 \\
+b & x \\
+\end{tabular}
+
+\noindent"#,
+                " \n"
+            )
+        );
+
+        let opt = PrintOptions {
+            format: FORMAT_LATEX,
+            expanded: 1,
+            border: 2,
+            ..PrintOptions::default()
+        };
+        assert_eq!(
+            render(&t, &opt),
+            concat!(
+                r#"\begin{tabular}{|c|l|}
+\hline
+\multicolumn{2}{|c|}{\textit{Record 1}} \\
+\hline
+a & 1 \\
+b &  \\
+\hline
+\multicolumn{2}{|c|}{\textit{Record 2}} \\
+\hline
+a & 2 \\
+b & x \\
+\hline
+\end{tabular}
+
+\noindent"#,
+                " \n"
+            )
+        );
+
+        // Vertical latex prints explicit footers only, never the default.
+        let mut t = t;
+        t.footers = Some(vec!["F1".into()]);
+        let s = render(&t, &opt);
+        assert!(s.ends_with("\\noindent F1 \\\\\n\n"), "{s}");
+        assert!(!s.contains("(2 rows)"), "{s}");
+    }
+
+    #[test]
+    fn latex_longtable_matches_c() {
+        let t = numbered_table();
+        let opt = PrintOptions {
+            format: FORMAT_LATEX_LONGTABLE,
+            ..PrintOptions::default()
+        };
+        assert_eq!(
+            render(&t, &opt),
+            r#"\begin{longtable}{r | l}
+\small\textbf{\textit{a}} & \small\textbf{\textit{b}} \\
+\midrule
+\endfirsthead
+\small\textbf{\textit{a}} & \small\textbf{\textit{b}} \\
+\midrule
+\endhead
+\raggedright{1}
+&
+\raggedright{} \tabularnewline
+\raggedright{2}
+&
+\raggedright{x} \tabularnewline
+\end{longtable}
+"#
+        );
+
+        let opt = PrintOptions {
+            format: FORMAT_LATEX_LONGTABLE,
+            tableattr: Some("0.3 0.7".into()),
+            ..PrintOptions::default()
+        };
+        assert_eq!(
+            render(&t, &opt),
+            r#"\begin{longtable}{r | p{0.3\textwidth}}
+\small\textbf{\textit{a}} & \small\textbf{\textit{b}} \\
+\midrule
+\endfirsthead
+\small\textbf{\textit{a}} & \small\textbf{\textit{b}} \\
+\midrule
+\endhead
+\raggedright{1}
+&
+\raggedright{} \tabularnewline
+\raggedright{2}
+&
+\raggedright{x} \tabularnewline
+\end{longtable}
+"#
+        );
+
+        let mut t = numbered_table();
+        t.headers = vec!["a".into(), "b".into(), "c".into()];
+        t.aligns = vec!['r', 'l', 'l'];
+        t.cells = vec![vec![Some("1".into()), Some("x".into()), Some("y".into())]];
+        // A single token is repeated for later left-aligned columns.
+        let opt = PrintOptions {
+            format: FORMAT_LATEX_LONGTABLE,
+            tableattr: Some("0.3".into()),
+            ..PrintOptions::default()
+        };
+        let s = render(&t, &opt);
+        assert!(
+            s.starts_with("\\begin{longtable}{r | p{0.3\\textwidth} | p{0.3\\textwidth}}\n"),
+            "{s}"
+        );
+
+        let opt = PrintOptions {
+            format: FORMAT_LATEX_LONGTABLE,
+            border: 3,
+            ..PrintOptions::default()
+        };
+        assert_eq!(
+            render(&numbered_table(), &opt),
+            r#"\begin{longtable}{| r | l |}
+\toprule
+\small\textbf{\textit{a}} & \small\textbf{\textit{b}} \\
+\midrule
+\endfirsthead
+\toprule
+\small\textbf{\textit{a}} & \small\textbf{\textit{b}} \\
+\endhead
+\bottomrule
+\endfoot
+\bottomrule
+\endlastfoot
+\raggedright{1}
+&
+\raggedright{} \tabularnewline
+ \hline
+\raggedright{2}
+&
+\raggedright{x} \tabularnewline
+ \hline
+\end{longtable}
+"#
+        );
+
+        let mut titled = numbered_table();
+        titled.title = Some("T & <t>".into());
+        let opt = PrintOptions {
+            format: FORMAT_LATEX_LONGTABLE,
+            ..PrintOptions::default()
+        };
+        let s = render(&titled, &opt);
+        assert!(
+            s.contains(
+                "\\caption[T \\& \\textless{}t\\textgreater{} (Continued)]{T \\& \\textless{}t\\textgreater{}}\n\\endfoot\n\\caption[T \\& \\textless{}t\\textgreater{}]{T \\& \\textless{}t\\textgreater{}}\n\\endlastfoot\n"
+            ),
+            "{s}"
+        );
+
+        let empty = Table {
+            title: None,
+            headers: vec!["a".into(), "b".into()],
+            aligns: vec!['r', 'l'],
+            cells: vec![],
+            footers: None,
+        };
+        let opt = PrintOptions {
+            format: FORMAT_LATEX_LONGTABLE,
+            ..PrintOptions::default()
+        };
+        assert_eq!(
+            render(&empty, &opt),
+            r#"\begin{longtable}{r | l}
+\small\textbf{\textit{a}} & \small\textbf{\textit{b}} \\
+\midrule
+\endfirsthead
+\small\textbf{\textit{a}} & \small\textbf{\textit{b}} \\
+\midrule
+\endhead
+\end{longtable}
+"#
+        );
+
+        // expanded latex-longtable uses the vertical latex renderer.
+        let opt = PrintOptions {
+            format: FORMAT_LATEX_LONGTABLE,
+            expanded: 1,
+            ..PrintOptions::default()
+        };
+        assert_eq!(
+            render(&numbered_table(), &opt),
+            render(
+                &numbered_table(),
+                &PrintOptions {
+                    format: FORMAT_LATEX,
+                    expanded: 1,
+                    ..PrintOptions::default()
+                }
+            )
+        );
+    }
+
+    #[test]
+    fn troff_ms_text_vertical_and_escaping_match_c() {
+        let t = numbered_table();
+        let opt = PrintOptions {
+            format: FORMAT_TROFF_MS,
+            ..PrintOptions::default()
+        };
+        assert_eq!(
+            render(&t, &opt),
+            ".LP\n.TS\ncenter;\nr | l.\n\\fIa\\fP\t\\fIb\\fP\n_\n1\t\n2\tx\n.TE\n.DS L\n(2 rows)\n.DE\n"
+        );
+
+        let opt = PrintOptions {
+            format: FORMAT_TROFF_MS,
+            border: 0,
+            ..PrintOptions::default()
+        };
+        assert_eq!(
+            render(&t, &opt),
+            ".LP\n.TS\ncenter;\nrl.\n\\fIa\\fP\t\\fIb\\fP\n_\n1\t\n2\tx\n.TE\n.DS L\n(2 rows)\n.DE\n"
+        );
+
+        let opt = PrintOptions {
+            format: FORMAT_TROFF_MS,
+            border: 2,
+            ..PrintOptions::default()
+        };
+        assert_eq!(
+            render(&t, &opt),
+            ".LP\n.TS\ncenter box;\nr | l.\n\\fIa\\fP\t\\fIb\\fP\n_\n1\t\n2\tx\n.TE\n.DS L\n(2 rows)\n.DE\n"
+        );
+
+        let mut titled = numbered_table();
+        titled.title = Some("T \\ x".into());
+        let opt = PrintOptions {
+            format: FORMAT_TROFF_MS,
+            ..PrintOptions::default()
+        };
+        let s = render(&titled, &opt);
+        assert!(
+            s.starts_with(".LP\n.DS C\nT \\(rs x\n.DE\n.LP\n.TS\n"),
+            "{s}"
+        );
+
+        let opt = PrintOptions {
+            format: FORMAT_TROFF_MS,
+            ..PrintOptions::default()
+        };
+        assert_eq!(
+            render(&special_table(), &opt),
+            ".LP\n.TS\ncenter;\nl | l | r.\n\\fIa|b\\fP\t\\fIc&d\\fP\t\\fIn\\fP\n_\nx|y\ta&b<tag> %_#${}\\(rs^~{}\t1\nline1\nline2\t  leading\t\n\t   \t3\n.TE\n.DS L\n(3 rows)\n.DE\n"
+        );
+
+        let opt = PrintOptions {
+            format: FORMAT_TROFF_MS,
+            expanded: 1,
+            ..PrintOptions::default()
+        };
+        assert_eq!(
+            render(&t, &opt),
+            ".LP\n.TS\ncenter;\nc s.\n\\fIRecord 1\\fP\n_\n.T&\nc | l.\na\t1\nb\t\n.T&\nc s.\n\\fIRecord 2\\fP\n_\n.T&\nc | l.\na\t2\nb\tx\n.TE\n.DS L\n.DE\n"
+        );
+
+        for (border, expected_body) in [
+            (
+                0,
+                "c s.\n\\fIRecord 1\\fP\n.T&\nc l.\na\t1\nb\t\n.T&\nc s.\n\\fIRecord 2\\fP\n.T&\nc l.\na\t2\nb\tx\n",
+            ),
+            (
+                1,
+                "c s.\n\\fIRecord 1\\fP\n_\n.T&\nc | l.\na\t1\nb\t\n.T&\nc s.\n\\fIRecord 2\\fP\n_\n.T&\nc | l.\na\t2\nb\tx\n",
+            ),
+            (
+                2,
+                "c s.\n\\fIRecord 1\\fP\n_\n.T&\nc l.\na\t1\nb\t\n_\n.T&\nc s.\n\\fIRecord 2\\fP\n_\n.T&\nc l.\na\t2\nb\tx\n",
+            ),
+        ] {
+            let opt = PrintOptions {
+                format: FORMAT_TROFF_MS,
+                expanded: 1,
+                border,
+                ..PrintOptions::default()
+            };
+            let expected = if border == 2 {
+                format!(".LP\n.TS\ncenter box;\n{expected_body}.TE\n.DS L\n.DE\n")
+            } else {
+                format!(".LP\n.TS\ncenter;\n{expected_body}.TE\n.DS L\n.DE\n")
+            };
+            assert_eq!(render(&t, &opt), expected, "border={border}");
+        }
+
+        let opt = PrintOptions {
+            format: FORMAT_TROFF_MS,
+            expanded: 1,
+            tuples_only: true,
+            ..PrintOptions::default()
+        };
+        assert_eq!(
+            render(&t, &opt),
+            ".LP\n.TS\ncenter;\nc l;\n_\na\t1\nb\t\n_\na\t2\nb\tx\n.TE\n.DS L\n.DE\n"
+        );
+
+        let mut t = t;
+        t.footers = Some(vec!["F1".into(), "F2".into()]);
+        let opt = PrintOptions {
+            format: FORMAT_TROFF_MS,
+            ..PrintOptions::default()
+        };
+        let s = render(&t, &opt);
+        assert!(s.ends_with(".TE\n.DS L\nF1\nF2\n.DE\n"), "{s}");
+        let opt = PrintOptions {
+            format: FORMAT_TROFF_MS,
+            expanded: 1,
+            ..PrintOptions::default()
+        };
+        let s = render(&t, &opt);
+        assert!(s.ends_with(".TE\n.DS L\nF1\nF2\n.DE\n"), "{s}");
+
+        let empty = Table {
+            title: None,
+            headers: vec!["a".into(), "b".into()],
+            aligns: vec!['r', 'l'],
+            cells: vec![],
+            footers: None,
+        };
+        let opt = PrintOptions {
+            format: FORMAT_TROFF_MS,
+            ..PrintOptions::default()
+        };
+        assert_eq!(
+            render(&empty, &opt),
+            ".LP\n.TS\ncenter;\nr | l.\n\\fIa\\fP\t\\fIb\\fP\n_\n.TE\n.DS L\n(0 rows)\n.DE\n"
+        );
     }
 }

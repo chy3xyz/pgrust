@@ -322,6 +322,10 @@ fn output_format_and_password_flags_are_accepted_before_connect() {
         &["-H"],
         &["--html"],
         &["-P", "format=html"],
+        &["-P", "format=asciidoc"],
+        &["-P", "format=latex"],
+        &["-P", "format=latex-longtable"],
+        &["-P", "format=troff-ms"],
         &["-H", "-T", "class=x"],
     ];
     for case in cases {
