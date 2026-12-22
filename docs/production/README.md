@@ -214,9 +214,10 @@ and the release/signing workflow still have no executed-run evidence here.
   (`pagepool-tsan`, all 34 default targets / 109 test executions passing in
   126 s fresh container, no TSan reports; W84 fixed W83-F1/F2 and promoted
   `pagepool_suite_a` and `global_alloc`); local evidence is macOS arm64 host
-  + Linux arm64 Docker, and hosted W69 run 51038179057 was green with the
-  original lanes (W72-extended lanes, W73 six-model shuttle lane, W79
-  104-test loom lane, and W84 pagepool-tsan lane not yet dispatched).
+  + Linux arm64 Docker, and hosted quality-gates run **51094650580** is green
+  with all extended lanes (104-test loom, 6-model shuttle, 27-test Miri,
+  Docker ASan `pg_qsort`+`waiter`, TSan `waiter`+34-target pagepool; W89
+  fixed the Linux x86_64 TSan TLS teardown failure after run 51079563893).
   Remaining exclusions (10 slow `runtime` loom models, slow pagepool loom
   tests, no Rust UBSan on 1.96.0, and pagepool TSan `realloc_guard`/ignored
   fault tests/mimalloc benchmarks) are recorded in
@@ -416,9 +417,9 @@ See `docs/production/verification-gaps.md` for current gap state.
 - [`.github/workflows/quality-gates.yml`](../../.github/workflows/quality-gates.yml)
   — weekly/manual concurrency-quality gates (W69/W72/W73/W79/W83/W84:
   loom/shuttle, Miri 27 tests, Docker ASan/TSan + W84 pagepool-tsan 34
-  default targets; hosted W69 run 51038179057 green with original lanes,
-  W72-extended lanes, W73 six-model shuttle lane, W79 104-test loom lane, and
-  W84 pagepool-tsan lane not yet dispatched).
+  default targets; hosted runs 51065620093 and **51094650580** green with
+  W79 104-test loom, W84/W89 pagepool-tsan, Miri 27 tests and Docker
+  ASan/TSan).
 - [`.github/workflows/release.yml`](../../.github/workflows/release.yml) —
   release workflow scaffold (W12; W60 build/smoke hardening; W93 required
   source SBOM + provenance attestation/verification, locally validated only;

@@ -506,3 +506,8 @@ soak/benchmark remain local Linux evidence only.
   Validation: `gravity_fn` 81 lib + 10 `t_tiers::`, `gravity_exec` 293 lib,
   dependent `cargo check` across gravity crates + `main_main`, generator
   `--check`, ratchet OK.
+
+- **Final hosted evidence (996deda814):** CI run 51094295941 **success**
+  (all 5 jobs incl. lint-fast/check-dev/check-fast/core tests/xtask); Wasm
+  gate 51094296081 **success**; quality-gates 51094650580 **success** (loom+
+  shuttle, Miri 27 tests, Docker ASan/TSan + W89-fixed 34-target pagepool-tsan).
