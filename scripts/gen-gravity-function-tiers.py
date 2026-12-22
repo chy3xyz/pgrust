@@ -13,6 +13,11 @@ catalog}.rs and prints the coverage report (counts per tier / family /
 status, the typed bodies private to their crate, the wrappers the
 translator could not read) on stderr; GRAVITY_TIERS_PENDING=1 lists every
 pending row with its reason, GRAVITY_TIERS_CONTEXT=1 every context row.
+Generated `.rs` files are formatted with the toolchain's `rustfmt` (pinned
+by rust-toolchain.toml) so regeneration is deterministic and `--check`
+compares like-for-like. Translated shim bodies carry only the `unsafe`
+blocks genuinely required by raw pointer/varlena operations; there is no
+blanket `unsafe { .. }` wrapper around the body.
 
 How a shim is derived. The builtin's registry row (`b(oid, "name", nargs,
 fc_x)` in the crate's `*_BUILTINS` table) names its fmgr wrapper; the
@@ -72,6 +77,7 @@ image, a varlena image, a NUL-terminated cstring).
 import io
 import os
 import re
+import subprocess
 import sys
 from collections import Counter, defaultdict
 
@@ -81,23 +87,44 @@ CHECK = '--check' in sys.argv
 CHECK_STALE = []
 
 
+def format_rust(text, path):
+    """The generated `.rs` files are rustfmt-formatted in the tree; format each generated file
+    through the toolchain's pinned rustfmt so `--check` compares like-for-like and regeneration is
+    deterministic."""
+    if not path.endswith('.rs'):
+        return text
+    proc = subprocess.run(
+        ['rustfmt', '--edition', '2021', '--emit', 'stdout'],
+        input=text, text=True, capture_output=True,
+    )
+    if proc.returncode != 0:
+        sys.stderr.write(f'rustfmt failed for {path}:\n{proc.stderr}')
+        raise SystemExit(1)
+    return proc.stdout
+
+
 class _Out(io.StringIO):
     def __init__(self, path):
         super().__init__()
         self.path = path
 
     def __exit__(self, *a):
-        try:
-            on_disk = open(self.path).read()
-        except FileNotFoundError:
-            on_disk = None
-        if self.getvalue() != on_disk:
-            CHECK_STALE.append(os.path.relpath(self.path, ROOT))
+        generated = format_rust(self.getvalue(), self.path)
+        if CHECK:
+            try:
+                on_disk = open(self.path).read()
+            except FileNotFoundError:
+                on_disk = None
+            if generated != on_disk:
+                CHECK_STALE.append(os.path.relpath(self.path, ROOT))
+        else:
+            with open(self.path, 'w') as f:
+                f.write(generated)
         return super().__exit__(*a)
 
 
 def out_file(path):
-    return _Out(path) if CHECK else open(path, 'w')
+    return _Out(path)
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 REF = os.path.join(ROOT, 'crates/postgres-18.6-reference/src/include/catalog')
@@ -144,7 +171,8 @@ def parse_dat(path):
 TYPES = {t['typname']: t for t in parse_dat(os.path.join(REF, 'pg_type.dat')) if 'typname' in t}
 PROCS = {int(p['oid']): p for p in parse_dat(os.path.join(REF, 'pg_proc.dat')) if 'oid' in p and 'proname' in p}
 CANONICAL = [(int(o), n, int(a), s == 'true', r == 'true') for o, n, a, s, r in re.findall(
-    r'\(\s*(\d+),\s*"([^"]+)",\s*(\d+),\s*(true|false),\s*(true|false)\)', open(CANON).read())]
+    r'\(\s*(\d+),\s*"([^"]+)",\s*(\d+),\s*(true|false),\s*(true|false),?\s*\),?',
+    open(CANON).read())]
 
 BYVAL = {
     'bool': 'bool', 'char': 'i8', 'int2': 'i16', 'int4': 'i32', 'int8': 'i64', 'oid': 'u32', 'xid': 'u32', 'cid': 'u32',
@@ -444,6 +472,55 @@ def group_end(toks, i):
                 return j + 1
         j += 1
     return len(toks)
+
+
+# Operations that are unsafe in Rust and that translated bodies can inherit from the wrapper's
+# typed body (raw pointer reads/writes/offset arithmetic, varlena header probes, raw-slice
+# constructors, unchecked casts). Used only to decide whether a source `unsafe { .. }` block
+# still needs an `unsafe` after translation: blocks whose operations the translator rewrote to
+# safe `View`/typed calls (for example `arg_varlena_packed` on a view argument) are dropped.
+UNSAFE_CALLS = {
+    'add', 'sub', 'offset', 'read_unaligned', 'write_unaligned', 'read', 'write',
+    'copy_nonoverlapping', 'transmute', 'from_raw_parts', 'from_ptr', 'varsize_any',
+    'varatt_is_4b_u', 'varatt_is_1b', 'varatt_is_1b_e', 'varsize_1b', 'varsize_4b',
+    'expanded_array',
+}
+
+
+def needs_unsafe(text):
+    """Whether translated text still contains a raw/unsafe operation outside an explicit
+    `unsafe { .. }` block."""
+    try:
+        toks = tokenize(text)
+    except Exception:
+        return True
+    i = 0
+    while i < len(toks):
+        t = toks[i]
+        if t == 'unsafe' and i + 1 < len(toks) and toks[i + 1] == '{':
+            i = group_end(toks, i + 1)
+            continue
+        if t == '&' and i + 1 < len(toks) and toks[i + 1] == '*':
+            return True
+        if t == '&' and i + 2 < len(toks) and toks[i + 1] == 'mut' and toks[i + 2] == '*':
+            return True
+        if t == '*' and not (i + 1 < len(toks) and toks[i + 1] in ('const', 'mut')):
+            prev = toks[i - 1] if i else ''
+            if prev in ('', '(', '[', '{', ';', '=', ',', ':', '=>', 'return', 'if', 'while',
+                        '&&', '||', '+', '-', '!', 'mut'):
+                return True
+        if t in UNSAFE_CALLS and i + 1 < len(toks) and toks[i + 1] in ('(', '::'):
+            return True
+        i += 1
+    return False
+
+
+def wrap_unsafe_if_needed(text):
+    if needs_unsafe(text):
+        if text.startswith('{ ') and text.endswith(' }'):
+            return '(unsafe ' + text + ')'
+        return '(unsafe { ' + text + ' })'
+    return text
 
 
 def split_toks(toks, sep):
@@ -1252,10 +1329,12 @@ class Translator:
         self.closure += 1
         try:
             text = self.expr(body)[0]
+            # closure parameters shadow `use` aliases (e.g. `use .. as b`) while resolving their
+            # own parameter types (a pattern such as `|&b|` names `b`, not the imported alias)
+            ps = ', '.join(self.resolve_types(p) for p in params)
         finally:
             self.closure -= 1
             self.env = saved
-        ps = ', '.join(self.resolve_types(p) for p in params)
         return f'{"move " if toks[0] == "move" else ""}|{ps}|{ret} {text}'
 
     def pattern_names(self, toks):
@@ -1274,11 +1353,13 @@ class Translator:
         if t == 'unsafe' and toks[1] == '{':
             ge = group_end(toks, 1)
             if ge < len(toks) and toks[ge] in ('&', '|', '^', '&&', '||', '==', '!=', '<', '>', '<=', '>=', '+', '-', '*', '/', '%', '<<', '>>') and ';' not in toks[2:ge - 1] and not self.has_let(toks[2:ge - 1]):
-                return self.expr(['('] + toks[2:ge - 1] + [')'] + toks[ge:])
+                out = self.expr(['('] + toks[2:ge - 1] + [')'] + toks[ge:])
+                return wrap_unsafe_if_needed(out[0]), out[1]
             inner = self.expr(toks[2:ge - 1]) if ';' not in toks[2:ge - 1] and not self.has_let(toks[2:ge - 1]) else ('{ ' + self.block_value(toks[2:ge - 1]) + ' }', 'val')
             if ge == len(toks):
-                return inner
-            return self.postfix_on(inner[0], inner[1], toks[ge:])
+                return wrap_unsafe_if_needed(inner[0]), inner[1]
+            out = self.postfix_on(inner[0], inner[1], toks[ge:])
+            return wrap_unsafe_if_needed(out[0]), out[1]
         if t == '{':
             return '{ ' + self.block_value(toks[1:-1]) + ' }', 'val'
         if t == 'if':
@@ -2204,7 +2285,7 @@ class Translator:
             if mname in FLINFO_PASS:
                 return base, 'flinfo'
             if mname == 'has_fn_extra':
-                return f'(*{self.extra_ptr()}).is_some()', 'val'
+                return f'(unsafe {{ (*{self.extra_ptr()}).is_some() }})', 'val'
             if mname == 'set_fn_extra':
                 if len(args) != 1:
                     raise Fail('set_fn_extra arity')
@@ -2213,14 +2294,14 @@ class Translator:
                     self.extra_type(a0[0])
                     a0 = a0[2:-1]
                 v = self.expr(a0)[0]
-                return f'{{ *{self.extra_ptr()} = Some({v}); }}', 'val'
+                return f'{{ unsafe {{ *{self.extra_ptr()} = Some({v}); }} }}', 'val'
             if mname in ('fn_extra_mut', 'fn_extra_ref'):
                 tn = m.split('::<', 1)[1].rstrip('>').strip() if '::<' in m else None
                 if tn is None:
                     raise Fail(mname + ' without a type')
                 self.extra_type(tn)
                 acc = 'as_mut' if mname == 'fn_extra_mut' else 'as_ref'
-                return f'(*{self.extra_ptr()}).{acc}()', ('extraopt', tn)
+                return f'(unsafe {{ (*{self.extra_ptr()}).{acc}() }})', ('extraopt', tn)
             raise Ctx('FmgrInfo state across calls (flinfo.' + mname + ')')
         if isinstance(kind, tuple) and kind[0] == 'extraopt':
             if mname in ('unwrap', 'expect'):
@@ -2562,7 +2643,8 @@ class Translator:
                 if nm != '_':
                     self.env[nm] = (f'a{i}__', ('nd', i))
             return ''
-        r = rhs[2:group_end(rhs, 1) - 1] if rhs[0] == 'unsafe' and group_end(rhs, 1) == len(rhs) else rhs
+        was_unsafe = rhs[0] == 'unsafe' and group_end(rhs, 1) == len(rhs)
+        r = rhs[2:-1] if was_unsafe else rhs
         for _ in range(4):
             if r and r[0] == 'if':
                 folded = self.fold_if(r)
@@ -2596,6 +2678,8 @@ class Translator:
                 for nm_, p_ in zip(names, parts):
                     pv, pk = self.expr(p_)
                     nm_ = nm_[0]
+                    if was_unsafe and pk in ('val', 'noq'):
+                        pv = wrap_unsafe_if_needed(pv)
                     if pk in ('val', 'noq'):
                         o = nm_ + '_v__' if nm_.endswith('__') or nm_ in ('e', 'r', 'coll', 'mcx', 'args') else nm_
                         out.append(f'let {mut}{o} = {pv};')
@@ -2630,6 +2714,8 @@ class Translator:
         if k in ('val', 'noq'):
             out = nm + '_v__' if nm.endswith('__') or nm in ('e', 'r', 'coll', 'mcx', 'args') else nm
             self.env[nm] = (out, 'val')
+            if was_unsafe:
+                v = wrap_unsafe_if_needed(v)
             return f'let {mut}{out}{ty} = {v}{els};'
         self.env[nm] = (v, k)
         return ''
@@ -2644,7 +2730,7 @@ class Translator:
             raise Fail('empty result')
         t = toks[0]
         if t == 'unsafe' and toks[1] == '{' and group_end(toks, 1) == len(toks):
-            return self.ret_text(toks[2:-1])
+            return wrap_unsafe_if_needed(self.ret_text(toks[2:-1]))
         if t == '{' and group_end(toks, 0) == len(toks):
             return self.block_ret(toks[1:-1])
         if t == 'if':
@@ -2744,7 +2830,7 @@ class Translator:
         if not inner:
             raise Fail('Ok(())')
         if inner[0] == 'unsafe' and inner[1] == '{' and group_end(inner, 1) == len(inner):
-            return self.ret_ok(inner[2:-1])
+            return wrap_unsafe_if_needed(self.ret_ok(inner[2:-1]))
         if inner[0] == '{' and group_end(inner, 0) == len(inner):
             return self.block_ret(inner[1:-1], ok=True)
         if inner[0] == 'if':
@@ -3395,7 +3481,9 @@ def emit_family(fam, path):
             b = bodies[key]
             if b['fam'] != fam:
                 continue
-            lines = list(b['prelude']) + ['unsafe { ' + b['text'] + ' }']
+            lines = list(b['prelude']) + [b['text']]
+            # `b['text']` already carries only the `unsafe { .. }` blocks the translated body
+            # genuinely needs (raw pointer ops, unsafe `from_ptr` constructors, the fn_extra cell).
             tagged = []
             for l in lines:
                 if any(pt in l for pt in ALLOC_PATTERNS):

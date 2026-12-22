@@ -205,12 +205,13 @@ than raising the baseline.
 
 Audit highlights and next steps:
 
-- **Generated `gravity/fn` shims are the top unsafe opportunity.**
-  `scripts/gen-gravity-function-tiers.py` wraps every translated shim body in
-  a blanket `unsafe { ... }` (1,760 blocks across `byref_val`, `byref_ref`,
-  `byval`, `view_val`, `val_view`), plus 1,621 `Addr(transmute)` entries in
-  `catalog.rs`. Generated files are guarded by `tests/tiers.rs`; fix the
-  generator, regenerate, and review rather than hand-editing.
+- **Generated `gravity/fn` shims were the top unsafe opportunity**
+  (addressed by W80 below). `scripts/gen-gravity-function-tiers.py` wrapped
+  every translated shim body in a blanket `unsafe { ... }` (1,760 `unsafe`
+  occurrences across `byref_val`, `byref_ref`, `byval`, `view_val`,
+  `val_view` — 1,454 per-body wrappers plus 306 inner blocks), plus 1,621
+  `Addr(transmute)` entries in `catalog.rs`. W80 fixed the generator and
+  regenerated rather than hand-editing.
 - **Scanner lexical limitation:** `#[cfg(test)]` item masking can end early
   when a test module contains a block/closure inside call parentheses
   (`{` inside parentheses is not counted, `}` is), so some test-only sites are
@@ -227,15 +228,80 @@ Audit highlights and next steps:
   `rider_order_matches_pg_proc_and_lowerv4` path pin), and prioritized next
   tasks.
 
+## W80 generator unsafe cleanup (2026-12-22)
+
+Follow-up to W74 on branch `swarm/w80-gravity-fn-unsafe`: fixed the
+`gravity/fn` shim generator so translated bodies no longer carry a blanket
+`unsafe { ... }` wrapper, then regenerated all affected family files and
+locked the reduction into the baseline. Details are in
+[`docs/production/unsafe-audit-pilot.md`](../production/unsafe-audit-pilot.md#w80-generator-unsafe-cleanup-2026-12-22).
+
+| Crate | Metric | Before | After | Delta |
+| --- | --- | ---: | ---: | ---: |
+| `crates/gravity/fn` | `unsafe_count` | 3507 | 2417 | -1090 |
+| **Totals** | `unsafe_count` | 20516 | 19426 | -1090 |
+| **Totals** | `unwrap_expect` | 19185 | 19185 | 0 |
+| **Totals** | `panic` | 1333 | 1333 | 0 |
+| **Totals** | `unimplemented_todo` | 0 | 0 | 0 |
+
+What changed:
+
+- `scripts/gen-gravity-function-tiers.py` emits `b['text']` directly (no
+  outer `unsafe { .. }`); a source `unsafe { .. }` block is re-emitted only
+  when the translated text still contains a raw/unsafe operation (raw
+  pointer deref, pointer arithmetic/`read_unaligned`/`write_unaligned`,
+  `from_raw_parts`, varlena header probes, `from_ptr`, `expanded_array`,
+  `copy_nonoverlapping`, `transmute`). Generated `EXTRA__` cell accesses and
+  `PackedVarlena::from_ptr` are wrapped locally. The generator also gained
+  rustfmt-aware multi-line `CANONICAL` parsing, in-memory `rustfmt`
+  formatting for deterministic `--check`, and correct closure parameter
+  shadowing of `use ... as b` aliases; `--check` was stale at baseline and
+  now passes.
+- Generated family `unsafe` occurrences: 1,760 -> 670 (removed 1,454
+  blanket wrappers, kept/re-emitted 364 localized blocks; 306 pre-existing
+  inner `PackedVarlena`/pointer blocks remain). `catalog.rs` keeps its
+  1,621 `Addr(transmute)` raw-ABI casts; hand-written `gravity/fn` is
+  unchanged (~126 sites). Remaining generated blocks: 316
+  `PackedVarlena::from_ptr`, 123 raw pointer deref/arithmetic/read/write,
+  121 `from_raw_parts`, 108 varatt probes, 55 `EXTRA__` `UnsafeCell`, 18
+  `VarlenaRef::from_ptr`, 5 `expanded_array`, 2 `copy_nonoverlapping`, 27
+  other raw derefs (blocks can overlap categories).
+
+Validation (offline, locked, crate-local):
+
+- `python3 scripts/gen-gravity-function-tiers.py --check` passed and a
+  regeneration rerun produced no diff.
+- `cargo check --locked --offline -p gravity_fn`, `cargo test --locked
+  --offline -p gravity_fn --lib` (71 passed), and `cargo clippy --locked
+  --offline -p gravity_fn --lib --no-deps -- -D warnings` passed.
+- `cargo test --locked --offline -p gravity_fn --test gravity_fn_suite --
+  t_tiers::`: 8 passed, 1 failed (`t_tiers::lints`, pre-existing: untagged
+  allocation sites in untouched hand-written files and rustfmt-moved
+  `// alloc:` tags; per-file untagged counts in generated files are
+  identical before/after). `--skip lints` passes all 8.
+- `cargo metadata --locked --no-deps`, `git diff --check`, and
+  `security_ratchet.py --check` / `--update` / `--self-test` (20 checks)
+  passed; baseline diff touches only `crates/gravity/fn.unsafe_count` and
+  totals `unsafe_count`.
+
+Remaining unsafe categories and next steps: `catalog.rs` `Addr(transmute)`
+(1,621) can be centralized behind one audited raw-fn constructor; the 670
+localized body blocks can shrink via safe `View` payload/interval helpers
+and an `EXTRA__` cell accessor; Snowball (1,244), kernels (1,057),
+driver/exec/execexpr (~1,405), lowering raw modules (455), and support
+runtime crates remain the next unsafe audit targets. Fix the pre-existing
+`t_tiers::lints` allocation-tag drift (generator/rustfmt tag placement plus
+hand-written sites) as a separate reviewed change.
+
 ## Current baseline snapshot (2026-12-22)
 
 Generated with `python3 scripts/ci/security_ratchet.py --update` on the
-worktree baseline commit (refreshed by W74). Scanned: **4,440 files in 942
-crate directories**.
+worktree baseline commit (refreshed by W74, then ratcheted down by W80).
+Scanned: **4,440 files in 942 crate directories**.
 
 | Metric | Count |
 |---|---:|
-| `unsafe_count` | 20,514 |
+| `unsafe_count` | 19,426 |
 | `unwrap_expect` | 19,185 |
 | `panic` | 1,333 |
 | `unimplemented_todo` | 0 |
@@ -246,7 +312,7 @@ Top offenders by crate (current snapshot):
 
 | Crate | Count |
 | --- | ---: |
-| `crates/gravity/fn` | 3507 |
+| `crates/gravity/fn` | 2417 |
 | `crates/backend/snowball/dict_snowball` | 1244 |
 | `crates/gravity/kernels` | 1057 |
 | `crates/gravity/driver` | 475 |
