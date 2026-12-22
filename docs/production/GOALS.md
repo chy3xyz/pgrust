@@ -326,3 +326,16 @@ CI.
   owner sign-off.
 - All production claims must be replayable from a documented command on a
   specified target (Linux x86_64/aarch64, release/full, pinned toolchain).
+
+
+### GitHub Actions execution evidence (2026-12-22)
+
+GitHub-hosted runs are now green for the pushed main commit family:
+`CI` (51001524686; lint-fast/clippy + check-dev + check-fast + tests + xtask),
+`Linux full regression` (51001522995; Docker full/test-module build + live
+smoke + 112-test SQL policy gate 99 PASS/13 known + 510/510 isolation),
+`Linux live pgrust smoke` (50993280544), `Supply chain audit` (50993268673;
+cargo-deny + cargo-audit), `macOS static gates` (50996223753, `macos-15`), and
+`Wasm gate` (50997429387). Remaining CI gaps: `nightly.yml` and the
+release/signing/SBOM workflow have not been executed yet; x86_64 performance
+soak/benchmark remain local Linux evidence only.

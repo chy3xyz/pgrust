@@ -126,6 +126,28 @@ NEEDS-VERIFICATION.
   only 4 non-failing duplicate warnings); W54 wires weekly/release pinned
   audits and an opt-in SBOM scaffold (GitHub Actions still unexecuted).
 
+## GitHub Actions execution evidence (2026-12-22)
+
+After pushing the preserved commit history to `origin/main`, the GitHub-hosted
+workflows were actually executed (not just linted locally):
+
+| Workflow | Run | Result |
+|---|---|---|
+| `CI` (push, commit `3a5d8e8065`) | 51001524686 | **success** — xtask, lint-fast/clippy, check-fast, check-dev, core tests all green |
+| `Linux full regression (SQL + isolation)` | 51001522995 | **success** — Docker build full + test-module artifacts + live smoke, 112-test SQL policy gate (99 PASS / 13 known divergences, 0 unexpected), full 510-test isolation schedule |
+| `Linux live pgrust smoke` | 50993280544 | **success** — Linux fast-profile build + core/columnar/health/supervisor live smoke |
+| `Supply chain audit` | 50993268673 | **success** — pinned `cargo-deny 0.22.3` + `cargo-audit 0.23.0` both green |
+| `macOS nightly static gates` | 50996223753 | **success** on `macos-15` (macOS 14 retired by GitHub) |
+| `Wasm gate` | 50997429387 | **success** — pinned `nightly-2026-07-17` + `wasm32-wasip1` check/link |
+
+CI fixes included in that push: retired `macos-14` -> `macos-15`; wasm
+toolchain action `@master` + `toolchain: nightly-2026-07-17`; Linux clippy /
+`c"..."` / wasm32 `c_long` portability fixes; ShellCheck 0.9 compatibility
+for `linux-full-regress.sh` and `verify-all.sh`; restoring executable bits on
+downloaded Linux artifacts; ignoring the documented `test_setup.sql`
+`no-extension/regress.so` fixture marker in the SQL policy gate. `nightly.yml`
+and the release/signing workflow still have no executed-run evidence here.
+
 ## Follow-up workstreams (W13–W37)
 
 | ID | Deliverable |
