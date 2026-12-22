@@ -165,6 +165,19 @@ and the release/signing workflow still have no executed-run evidence here.
   columnar live smoke (unprivileged user); macOS stays `macos-15`; PGDATA docs
   corrected to pinned PG18 base (`/var/lib/postgresql/18/docker`, VOLUME
   `/var/lib/postgresql`); hosted release workflow still not executed.
+- **Release dry-run workflow (W137):** `.github/workflows/release-dry-run.yml`
+  adds an opt-in branch `workflow_dispatch` validation path that runs the
+  release dist build/package (six binaries), Linux x86_64 glibc `<= GLIBC_2.34`
+  check, an optional ad-hoc-only macOS arm64 build, the pinned cargo-deny/
+  cargo-audit/source-SBOM path, unpacked-tarball smoke via new
+  `scripts/release/smoke_release_tarball.sh`, and deterministic
+  `assemble_release_assets.sh` + `--verify-only` bundle assembly. It requires no
+  tag, has `contents: read` only, creates no GitHub Release, references no
+  secrets, and performs no signing/notarization or provenance attestation;
+  output is dry-run evidence only and does not replace tag-triggered
+  `release.yml`/attestation verification. Locally validated (YAML/actionlint,
+  extracted `bash -n`, shellcheck, offline tests, fixture packaging/assembly);
+  hosted dry-run dispatch pending.
 - **Live observability (W58):** live pgrust healthcheck healthy; PromQL rules
   `promtool 3.17.0` 39 rules valid; postgres_exporter 0.21.1 exposes
   `pgrust_*` metrics with `pg_up 1` and zero user-query load errors; Prometheus
@@ -177,7 +190,9 @@ and the release/signing workflow still have no executed-run evidence here.
 - **GitHub Actions:** Nightly run 51011190408 **all 8 jobs success** including
   `proofs smoke` (`proofs::islegal_len1`), fuzzgen, crash-simulator, native
   PG18 drills, workspace tests; all configured workflows now have green
-  hosted-run evidence except the tag-triggered `release.yml`.
+  hosted-run evidence except the tag-triggered `release.yml` and the new
+  branch-dispatched `release-dry-run.yml` (locally validated only; first hosted
+  dry-run pending).
 
 - **Systemd/core dumps (W63):** real Ubuntu 24.04 + systemd 255 container
   boot validated unit start/reload/restart/stop, journald logging, hardening
@@ -213,7 +228,9 @@ and the release/signing workflow still have no executed-run evidence here.
 - **Runtime matrix note:** GitHub-hosted `linux-regress` run 51001522995 built
   and tested on x86_64 Ubuntu runners via Docker (in addition to local arm64
   evidence), so Linux x86_64 build/live/SQL/isolation are validated in CI;
-  hosted `release.yml` tag flow remains unexecuted.
+  hosted `release.yml` tag flow remains unexecuted (the W137
+  `release-dry-run.yml` branch dispatch path is also locally validated only
+  until first hosted run).
 - **Concurrency quality gates (W69/W72/W73/W79/W83/W84):** `scripts/ci/concurrency-quality-gates.sh`,
   `scripts/pagepool-tsan.sh`, and weekly `.github/workflows/quality-gates.yml`
   wire 104 passing loom tests (W79 unblocked the `memledger`/`pgstat` static
@@ -414,6 +431,9 @@ See `docs/production/verification-gaps.md` for current gap state.
   [`scripts/soak/soak_report.py`](../../scripts/soak/soak_report.py)
 - Benchmark: [`scripts/bench/reproducible_bench.sh`](../../scripts/bench/reproducible_bench.sh)
 - Release/packaging: [`scripts/release/build_release.sh`](../../scripts/release/build_release.sh),
+  [`scripts/release/generate_sbom.sh`](../../scripts/release/generate_sbom.sh),
+  [`scripts/release/assemble_release_assets.sh`](../../scripts/release/assemble_release_assets.sh),
+  [`scripts/release/smoke_release_tarball.sh`](../../scripts/release/smoke_release_tarball.sh),
   [`scripts/build-image.sh`](../../scripts/build-image.sh)
 - Observability helper: [`scripts/memory-broker-views.sql`](../../scripts/memory-broker-views.sql)
 - Reference-tree helpers: [`scripts/pg-reference.sh`](../../scripts/pg-reference.sh),
@@ -441,6 +461,11 @@ See `docs/production/verification-gaps.md` for current gap state.
   release workflow scaffold (W12; W60 build/smoke hardening; W93 required
   source SBOM + provenance attestation/verification, locally validated only;
   hosted tag flow unexecuted; TODOs noted inline).
+- [`.github/workflows/release-dry-run.yml`](../../.github/workflows/release-dry-run.yml)
+  — opt-in branch `workflow_dispatch` release **dry-run** (W137: no tag
+  required/created, no GitHub Release, no signing/notarization, no provenance
+  attestation; dist build/package/SBOM/assemble/smoke/glibc validation; hosted
+  run unexecuted).
 - [`.github/workflows/wasm.yml`](../../.github/workflows/wasm.yml) — wasm build
   gate.
 
@@ -483,9 +508,11 @@ any production claim:
    replication/failover drills, W8 24–72h Linux soak/5k validation, W9
    columnar build/tests/e2e checks, and W11 reproducible benchmark baselines on
    pinned hardware.
-3. Validate the W93-wired release gates on a hosted draft tag run (required
-   source SBOM + `SHA256SUMS`/`MANIFEST.txt` attachment + pinned provenance
-   attestation/verification), then wire remaining security/dependency checks
+3. Dispatch `.github/workflows/release-dry-run.yml` from a branch as dry-run
+   evidence (no tag/release/signing/attestation), then validate the W93-wired
+   release gates on a hosted draft tag run (required source SBOM +
+   `SHA256SUMS`/`MANIFEST.txt` attachment + pinned provenance
+   attestation/verification), wire remaining security/dependency checks
    (`cargo deny`, pinned `cargo audit`, container SBOM/provenance,
    signing/notarization, remaining Action SHA pinning) and close W4/W12
    placeholders before any GA claim.

@@ -10,7 +10,12 @@ planned step as done. W93 (2026-12-22) wired source-SBOM attachment and
 keyless provenance attestation/verification into `.github/workflows/release.yml`
 and added `scripts/release/assemble_release_assets.sh`; these are **locally
 validated only** and the hosted release workflow still has no GitHub Actions
-run evidence.
+run evidence. W137 (2026-12-23) adds an opt-in hosted release **dry-run**
+workflow (`.github/workflows/release-dry-run.yml`) on branch
+`workflow_dispatch` to exercise the real dist build/package/SBOM/assemble/
+smoke/glibc flow without a tag, without creating a release, and without
+signing or faking attestations; it too has only local validation evidence
+until a hosted run is recorded.
 
 Related documents:
 
@@ -34,6 +39,10 @@ Related documents:
   symbol check, and Docker runtime/entrypoint validation.
 - `.github/workflows/release.yml` — release workflow scaffold (preflight,
   supply-chain, Linux/macOS build matrix, packaging, draft GitHub Release).
+- `.github/workflows/release-dry-run.yml` — opt-in branch
+  `workflow_dispatch` release **dry-run** validation path (W137; no tag,
+  no release creation, no signing/attestation). `scripts/release/smoke_release_tarball.sh`
+  is the shared unpacked-tarball smoke runner used by the dry-run workflow.
 - W4 (on `main`, merge prerequisite for this worktree):
   `SECURITY.md`, `deny.toml`, `docs/security/hardening.md`,
   `docs/security/threat-model.md`. W12 does not edit those files.
@@ -119,6 +128,13 @@ What exists in this checkout:
   **not** sign/notarize macOS artifacts, generate a container SBOM/provenance,
   or publish a Docker image, and the existing Actions remain pinned by major
   tags (only the new attestation action is SHA-pinned).
+- `.github/workflows/release-dry-run.yml` (W137) is an opt-in branch
+  `workflow_dispatch` dry-run of the release build/package/SBOM/assemble/smoke/
+  glibc flow: no tag is required/created, no GitHub Release is created, no
+  secrets are referenced, and no signing/notarization or provenance attestation
+  is performed/faked. It is locally validated (YAML/actionlint, extracted
+  `bash -n`, shellcheck, offline assembler tests, fixture packaging/assembly)
+  but has not yet been dispatched on GitHub Actions.
 - CI (`ci.yml`) runs Ubuntu checks/lint/test subset; nightly (`nightly.yml`)
   runs offline verification lanes and records known gaps. See
   [`docs/production/verification-gaps.md`](../production/verification-gaps.md).
@@ -291,6 +307,76 @@ Notes:
   have not yet run on GitHub Actions (see `docs/release/supply-chain.md` and
   `docs/release/supply-chain-baseline.md`). A failure is a release blocker
   unless triaged and documented.
+
+### 4.1 Release dry-run workflow (hosted `workflow_dispatch`, no tag)
+
+`.github/workflows/release-dry-run.yml` (W137) is an **opt-in, safe hosted
+dry-run** for validating release changes on a branch before tagging. Dispatch
+it manually from a branch in Actions (`Release dry-run` → "Run workflow"),
+optionally setting `include_macos: true`, or locally with:
+
+```bash
+gh workflow run release-dry-run.yml --ref <branch> [-f include_macos=true]
+```
+
+What it does (mirrors the real release build/package/assembly/smoke path):
+
+1. `preflight` (`ubuntu-24.04`): requires `workflow_dispatch`, checks a clean
+   checkout, derives `version` from the compiled `PGRUST_VERSION` in
+   `crates/backend/utils/misc/guc_tables/src/consts.rs` (no tag lookup/creation;
+   metadata tag `v<version>` is a placeholder only), runs `bash -n`/`--help`
+   checks for the release scripts plus `test_assemble_release_assets.sh`, and
+   runs the `proofs-manifest` lane.
+2. `supply-chain` (`ubuntu-24.04`): same pinned fail-closed cargo-deny 0.22.3
+   + cargo-audit 0.23.0 checks and required `cargo-cyclonedx 0.5.10` source SBOM
+   generation/validation (`scripts/release/generate_sbom.sh`) as `release.yml`;
+   uploads `source-sbom`.
+3. `build-linux` (`ubuntu-24.04` + digest-pinned Debian 12 container
+   `rust@sha256:a339861ae23e9abb272cea45dfafde21760d2ce6577a70f8a926153677902663`):
+   exact Rust 1.96.0, dist-profile `main_main/full` build of
+   `postgres`/`initdb`/`psql`/`pg_controldata`/`pg_checksums`/`pg_waldump`,
+   fail-closed `<= GLIBC_2.34` symbol check on all six, packaging with
+   `scripts/release/build_release.sh`, and unpacked-tarball smoke via
+   `scripts/release/smoke_release_tarball.sh` (layout, sidecar/in-tarball
+   checksums, `--version`/`--help`, fresh-cluster `pg_controldata`/
+   `pg_checksums`, live `initdb` → server → `psql` SQL/columnar, bounded
+   `pg_waldump` checks). Uploads `release-linux-x86_64`.
+4. `build-macos` (optional via `include_macos`, `macos-15`): same dist build,
+   verify, package, and smoke for `macos-arm64`; **explicitly ad-hoc signed
+   only** — the Developer ID signing/notarization TODO is skipped, not faked
+   (no Apple secrets referenced). Uploads `release-macos-arm64`.
+5. `dry-run-bundle` (`ubuntu-24.04`, `contents: read` only): downloads
+   platform artifacts + `source-sbom`, runs
+   `scripts/release/assemble_release_assets.sh` then `--verify-only`, verifies
+   aggregate `SHA256SUMS` with `sha256sum -c`/`shasum -a 256 -c`, rejects any
+   invented signature/attestation files, writes an explicit dry-run report
+   (`release-dry-run-report`), and uploads `release-dry-run-bundle`
+   (`release-dry-run-*` artifacts, 14-day retention).
+
+Safety boundary (what it deliberately does **not** do): no `contents: write`,
+no `id-token: write`/`attestations: write`, no `gh release create`, no
+`gh attestation verify`, no `actions/attest-build-provenance`, no Developer ID
+signing/notarization, no Docker publish, and no tag ref requirement. Dry-run
+artifacts/reports are **evidence only** and do **not** replace the
+tag-triggered `release.yml` draft-release run, signed/notarized macOS
+artifacts, or provenance attestation verification. Record the hosted run
+URL/report in the release record; first hosted dry-run and tag release runs
+remain TODO until executed.
+
+Local validation evidence (2026-12-23, W137, macOS host, no hosted dispatch):
+`ruby -ryaml` parse and `actionlint` on all workflows (clean); extracted `run:`
+blocks from `release-dry-run.yml` (28 blocks) and `release.yml` (31 blocks)
+`bash -n` clean; `shellcheck 0.12.0` clean on `scripts/release/**`; offline
+`test_assemble_release_assets.sh` PASS; `test_preflight_upgrade.sh` PASS;
+`verify-all.sh --lane script-lint` PASS (107 scripts `bash -n`, 31 scripts
+shellcheck, 10 workflow YAML + actionlint, 116 Python py_compile);
+`verify-all.sh --lane doc-paths` PASS (3841 citations, 0 missing);
+`verify-all.sh --lane security-ratchet` PASS (no increase; 4451 files / 945
+crates); a clean temporary git fixture exercised `build_release.sh`
+(byte-identical rerun, six-binary layout, `dirty: false`) followed by
+`assemble_release_assets.sh` + `--verify-only` + aggregate checksum
+verification (PASS, fixture-only binaries; no full dist build or live smoke
+run). Hosted dry-run execution and full dist build remain pending.
 
 ## 5. Artifact matrix
 
@@ -719,5 +805,6 @@ Release procedure (TODO to automate; manual until then):
 | Docker multi-arch build/publish workflow, digest recording, container SBOM/provenance | W12/release-eng | TODO; local release-profile image build/smoke PASS (W57), PG18 PGDATA/volume docs corrected (W60) |
 | PGO/tuned/universal/x86_64-macOS artifacts and missing PGO builder scripts | W11/W12 | Gap vs README v0.4-beta claims |
 | Resolve glibc 2.34 vs GLIBC_2.38 discrepancy; pin build container/toolchain digests | W12/release-eng | W60 workflow now builds Linux in digest-pinned Debian 12 `rust@sha256:a339861...` container with Rust 1.96.0 and fail-closed `<= GLIBC_2.34` check; x86_64 validation and hosted run remain |
-| Full unpacked initdb/start/psql smoke in release workflow | W12/release-eng | W60 added live SQL/columnar smoke to both workflow build jobs; local simulation PASS against W57 aarch64 release tarball; hosted execution pending |
+| Full unpacked initdb/start/psql smoke in release workflow | W12/release-eng | W60 added live SQL/columnar smoke to both workflow build jobs; local simulation PASS against W57 aarch64 release tarball; W137 added shared `scripts/release/smoke_release_tarball.sh` and dry-run workflow; hosted execution pending |
+| Hosted release dry-run workflow execution (`release-dry-run.yml`) | W137/release-eng | Workflow configured + locally validated only (actionlint, extracted bash -n, shellcheck, offline/fixture packaging+assembly); first hosted dry-run run/evidence pending — does not replace tag-triggered release.yml |
 | Repository tag protection, protected `release` environment, action SHA pinning | Maintainers | TODO |

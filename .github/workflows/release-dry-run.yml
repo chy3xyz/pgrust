@@ -1,0 +1,739 @@
+name: Release dry-run
+
+# Opt-in hosted release **dry-run** validation path (W137).
+#
+# Purpose: exercise the real release build/package/SBOM/assemble/smoke/checksum/
+# glibc paths on a branch via workflow_dispatch WITHOUT requiring a release tag
+# and WITHOUT creating a GitHub Release, signing/notarizing, or creating/verifying
+# provenance attestations. It never fakes signing/notarization or attestations.
+#
+# What this workflow does:
+#   - preflight: workflow_dispatch only, clean checkout, derives VERSION from
+#     the compiled PGRUST_VERSION in
+#     crates/backend/utils/misc/guc_tables/src/consts.rs (no tag lookup/check),
+#     validates release scripts and runs the offline assember fixture test +
+#     proofs manifest lint
+#   - supply-chain: same pinned fail-closed cargo-deny 0.22.3 + cargo-audit
+#     0.23.0 + required CycloneDX source SBOM (cargo-cyclonedx 0.5.10 via
+#     scripts/release/generate_sbom.sh) as release.yml, uploaded as `source-sbom`
+#   - build-linux (x86_64): builds the dist-profile main_main/full binaries
+#     (postgres/initdb/psql/pg_controldata/pg_checksums/pg_waldump) in the same
+#     digest-pinned Debian 12 rust container as release.yml, enforces the
+#     <= GLIBC_2.34 symbol floor on all six binaries, packages with
+#     scripts/release/build_release.sh, and smoke-tests the unpacked tarball via
+#     scripts/release/smoke_release_tarball.sh
+#   - build-macos (arm64, optional via inputs.include_macos): same dist build,
+#     package, and unpacked smoke; explicitly ad-hoc signed only (no Apple
+#     Developer ID signing/notarization, no secrets)
+#   - dry-run-bundle: downloads platform artifacts + `source-sbom`, runs
+#     scripts/release/assemble_release_assets.sh, re-verifies deterministically
+#     with --verify-only, checks aggregate SHA256SUMS, writes an explicit
+#     dry-run report, and uploads `release-dry-run-bundle` +
+#     `release-dry-run-report` workflow artifacts
+#
+# What this workflow deliberately does NOT do (and must not be described as):
+#   - create/replace/publish a GitHub Release (no `gh release create`, no
+#     contents: write, no attestations: write, no id-token: write)
+#   - create a git tag or validate a tag ref; metadata tag is only the
+#     conventional `v<version>` string used in BUILD_INFO.json/MANIFEST.txt
+#   - sign/notarize macOS artifacts or run the TODO Apple signing step
+#   - generate or verify SLSA provenance attestations (`actions/attest-build-provenance`
+#     / `gh attestation verify` remain only in release.yml)
+#   - build Docker images, publish packages, or replace the tag-triggered
+#     release.yml draft-release validation
+#
+# Evidence from this workflow is dry-run evidence only. A real draft tag run of
+# release.yml (including attestation verification) is still required before GA.
+# No repository secrets are referenced or required.
+
+on:
+  workflow_dispatch:
+    inputs:
+      include_macos:
+        description: "Also build/package/smoke macOS arm64 (ad-hoc signed only; no signing/notarization)"
+        required: false
+        default: false
+        type: boolean
+
+concurrency:
+  group: release-dry-run-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  RELEASE_OUT_DIR: target/release-artifacts
+
+jobs:
+  preflight:
+    name: release dry-run preflight (clean tree, metadata)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      tag: ${{ steps.meta.outputs.tag }}
+      commit: ${{ steps.meta.outputs.commit }}
+      short_commit: ${{ steps.meta.outputs.short_commit }}
+      prerelease: ${{ steps.meta.outputs.prerelease }}
+      source_date_epoch: ${{ steps.meta.outputs.source_date_epoch }}
+      include_macos: ${{ steps.meta.outputs.include_macos }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Validate clean tree and dry-run metadata
+        id: meta
+        env:
+          INPUT_INCLUDE_MACOS: ${{ inputs.include_macos }}
+        run: |
+          set -euo pipefail
+          if [ "${GITHUB_EVENT_NAME:-}" != "workflow_dispatch" ]; then
+            echo "::error title=Release dry-run trigger::Only workflow_dispatch is allowed (got '${GITHUB_EVENT_NAME:-}')." >&2
+            exit 1
+          fi
+          if [ -n "$(git status --porcelain --untracked-files=all)" ]; then
+            echo "::error title=Dirty checkout::Release dry-run must start from a clean checkout." >&2
+            git status --short >&2
+            exit 1
+          fi
+          VERSION="$(sed -n 's/^pub const PGRUST_VERSION: &str = "\([^"]*\)";$/\1/p' \
+            crates/backend/utils/misc/guc_tables/src/consts.rs | head -n 1)"
+          if [ -z "$VERSION" ]; then
+            echo "::error title=Version not found::could not read PGRUST_VERSION from crates/backend/utils/misc/guc_tables/src/consts.rs" >&2
+            exit 1
+          fi
+          case "$VERSION" in
+            ''|-*|.*|*[!0-9A-Za-z._+-]*)
+              echo "::error title=Invalid compiled version::PGRUST_VERSION '$VERSION' is not a safe release version token." >&2
+              exit 1
+              ;;
+          esac
+          INCLUDE_MACOS="${INPUT_INCLUDE_MACOS:-false}"
+          case "$INCLUDE_MACOS" in
+            true|false) ;;
+            *)
+              echo "::error title=Invalid include_macos input::Expected true or false, got '$INCLUDE_MACOS'." >&2
+              exit 1
+              ;;
+          esac
+          # Metadata only: no git tag is required or created. `tag` records the
+          # conventional v<version> string in BUILD_INFO.json/MANIFEST.txt.
+          TAG="v$VERSION"
+          PRERELEASE=false
+          case "$VERSION" in
+            *-*) PRERELEASE=true ;;
+          esac
+          HEAD_SHA="$(git rev-parse HEAD)"
+          SOURCE_DATE_EPOCH="$(git show -s --format=%ct HEAD)"
+          SHORT_COMMIT="$(git rev-parse --short=7 HEAD)"
+          {
+            echo "version=$VERSION"
+            echo "tag=$TAG"
+            echo "commit=$HEAD_SHA"
+            echo "short_commit=$SHORT_COMMIT"
+            echo "prerelease=$PRERELEASE"
+            echo "source_date_epoch=$SOURCE_DATE_EPOCH"
+            echo "include_macos=$INCLUDE_MACOS"
+          } >> "$GITHUB_OUTPUT"
+          echo "Release dry-run: version $VERSION (metadata tag $TAG only), commit $HEAD_SHA, include_macos=$INCLUDE_MACOS"
+          {
+            echo "### Release dry-run preflight (evidence only)"
+            echo ""
+            echo "- **DRY-RUN EVIDENCE ONLY:** no tag was created or required, no GitHub Release is created, no signing/notarization is performed, and no provenance attestations are generated or verified."
+            echo "- version: \`$VERSION\` (metadata tag placeholder \`$TAG\`)"
+            echo "- commit: \`$HEAD_SHA\`"
+            echo "- ref: \`${GITHUB_REF}\`"
+            echo "- include_macos: \`$INCLUDE_MACOS\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Validate release packaging/SBOM/assembly/smoke scripts
+        run: |
+          set -euo pipefail
+          bash -n \
+            scripts/release/build_release.sh \
+            scripts/release/generate_sbom.sh \
+            scripts/release/assemble_release_assets.sh \
+            scripts/release/smoke_release_tarball.sh \
+            scripts/release/test_assemble_release_assets.sh
+          scripts/release/build_release.sh --help >/dev/null
+          scripts/release/generate_sbom.sh --help >/dev/null
+          scripts/release/assemble_release_assets.sh --help >/dev/null
+          scripts/release/smoke_release_tarball.sh --help >/dev/null
+          scripts/release/test_assemble_release_assets.sh
+      - name: Proofs manifest lint (offline, fast W1 gate)
+        run: scripts/ci/verify-all.sh --lane proofs-manifest
+
+  supply-chain:
+    name: dry-run supply-chain audit (cargo-deny + cargo-audit + source SBOM)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    needs: preflight
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.96.0
+      - name: Ensure C toolchain/OpenSSL headers for cargo install
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y pkg-config libssl-dev
+      - name: Verify deny.toml is present (W4)
+        run: |
+          if [ ! -f deny.toml ]; then
+            echo "::error title=deny.toml missing::W4 adds deny.toml; merge W4 before running release validation." >&2
+            exit 1
+          fi
+      - name: Install pinned cargo-deny (0.22.3, per deny.toml)
+        run: cargo install --locked cargo-deny --version 0.22.3
+      - name: Verify cargo-deny version (fail closed)
+        run: |
+          set -euo pipefail
+          version="$(cargo deny --version)"
+          echo "$version"
+          case "$version" in
+            *0.22.3*) ;;
+            *)
+              echo "::error title=cargo-deny version mismatch::expected 0.22.3, got: $version" >&2
+              exit 1
+              ;;
+          esac
+      - name: cargo-deny check (advisories, bans, licenses, sources)
+        run: cargo deny check advisories bans licenses sources
+      - name: Install pinned cargo-audit (0.23.0, RustSec)
+        run: cargo install --locked cargo-audit --version 0.23.0
+      - name: Verify cargo-audit version (fail closed)
+        run: |
+          set -euo pipefail
+          version="$(cargo audit --version)"
+          echo "$version"
+          case "$version" in
+            *0.23.0*) ;;
+            *)
+              echo "::error title=cargo-audit version mismatch::expected 0.23.0, got: $version" >&2
+              exit 1
+              ;;
+          esac
+      - name: cargo-audit (Cargo.lock vs RustSec advisory DB)
+        run: cargo audit
+      - name: "Required: CycloneDX source SBOM (fail closed; dry-run evidence only)"
+        env:
+          VERSION: ${{ needs.preflight.outputs.version }}
+          SOURCE_DATE_EPOCH: ${{ needs.preflight.outputs.source_date_epoch }}
+        run: |
+          set -euo pipefail
+          # Same validated generation path as release.yml (W76/W93):
+          # cargo-cyclonedx 0.5.10 emits one SBOM per workspace member; the
+          # script runs it in a throwaway copy, copies the main_main/full SBOM
+          # with the expected filename, and validates JSON/metadata/components
+          # against Cargo.lock.
+          cargo install --locked cargo-cyclonedx --version 0.5.10
+          version_out="$(cargo cyclonedx --version)"
+          echo "$version_out"
+          case "$version_out" in
+            *0.5.10*) ;;
+            *)
+              echo "::error title=cargo-cyclonedx version mismatch::expected 0.5.10, got: $version_out" >&2
+              exit 1
+              ;;
+          esac
+          sbom="target/sbom/pgrust-${VERSION}-source.cdx.json"
+          scripts/release/generate_sbom.sh \
+            --mode cargo-cyclonedx \
+            --local \
+            --repo "$GITHUB_WORKSPACE" \
+            --version "$VERSION" \
+            --source-date-epoch "$SOURCE_DATE_EPOCH" \
+            --output "$sbom"
+          test -s "$sbom"
+          hash="$(sha256sum "$sbom" | awk '{print $1}')"
+          echo "source SBOM: $sbom"
+          echo "SHA256: $hash"
+          {
+            echo "### Dry-run source SBOM (evidence only; no attestation)"
+            echo "- artifact: \`source-sbom\`"
+            echo "- file: \`pgrust-${VERSION}-source.cdx.json\`"
+            echo "- sha256: \`$hash\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Upload source SBOM workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: source-sbom
+          path: target/sbom/pgrust-${{ needs.preflight.outputs.version }}-source.cdx.json
+          if-no-files-found: error
+          retention-days: 14
+
+  build-linux:
+    name: dry-run build + package + smoke (Linux x86_64)
+    runs-on: ubuntu-24.04
+    # Digest-pinned Debian 12 image validated by W57 / used by release.yml
+    # (glibc 2.36; fail-closed <= GLIBC_2.34 symbol check below).
+    container:
+      image: rust@sha256:a339861ae23e9abb272cea45dfafde21760d2ce6577a70f8a926153677902663
+    timeout-minutes: 360
+    needs: preflight
+    env:
+      TARGET: x86_64-unknown-linux-gnu
+      PLATFORM: linux-x86_64
+      VERSION: ${{ needs.preflight.outputs.version }}
+      COMMIT: ${{ needs.preflight.outputs.commit }}
+      SOURCE_DATE_EPOCH: ${{ needs.preflight.outputs.source_date_epoch }}
+      PGRUST_BUILD_ID: ${{ needs.preflight.outputs.short_commit }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Install system dependencies (Debian 12 container)
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            build-essential \
+            ca-certificates \
+            git \
+            libre2-dev \
+            perl \
+            pkg-config
+          rm -rf /var/lib/apt/lists/*
+      - name: Install pinned Rust 1.96.0 toolchain
+        run: |
+          set -euo pipefail
+          rustup toolchain install 1.96.0 --profile minimal --component rustfmt,clippy
+          rustup default 1.96.0
+          cat /etc/os-release
+          ldd --version | head -n 1
+          rustc --version
+          cargo --version
+          case "$(rustc --version)" in
+            "rustc 1.96.0 "*) ;;
+            *)
+              echo "::error title=Rust toolchain mismatch::expected rustc 1.96.0, got $(rustc --version)" >&2
+              exit 1
+              ;;
+          esac
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: release-dry-run-linux-x86_64
+      - name: Build release binaries (dist profile, main_main/full)
+        run: |
+          # Same dist build as release.yml: packages postgres, initdb, psql,
+          # pg_controldata, pg_checksums, pg_waldump and stages share/.
+          CARGO_INCREMENTAL=0 TZ=UTC LC_ALL=C cargo build \
+            --profile dist \
+            --locked \
+            --target "$TARGET" \
+            -p main_main -p initdb -p psql -p pg_controldata_cli \
+            -p pg_checksums_cli -p pg_waldump_cli \
+            --features main_main/full
+      - name: Verify built binaries and staged share tree
+        run: |
+          set -euo pipefail
+          BIN_DIR="target/$TARGET/dist"
+          test -x "$BIN_DIR/postgres"
+          test -x "$BIN_DIR/initdb"
+          test -x "$BIN_DIR/psql"
+          test -x "$BIN_DIR/pg_controldata"
+          test -x "$BIN_DIR/pg_checksums"
+          test -x "$BIN_DIR/pg_waldump"
+          test -f "$BIN_DIR/share/postgres.bki"
+          test -d "$BIN_DIR/share/timezone"
+          test -d "$BIN_DIR/share/extension"
+          "$BIN_DIR/postgres" --version
+          "$BIN_DIR/initdb" --version
+          "$BIN_DIR/psql" --version
+          "$BIN_DIR/pg_controldata" --version
+          "$BIN_DIR/pg_controldata" --help >/dev/null
+          "$BIN_DIR/pg_checksums" --version
+          "$BIN_DIR/pg_checksums" --help >/dev/null
+          "$BIN_DIR/pg_waldump" --version
+          "$BIN_DIR/pg_waldump" --help >/dev/null
+      - name: Verify Linux glibc symbol floor (max GLIBC_2.34)
+        run: |
+          set -euo pipefail
+          BIN_DIR="target/$TARGET/dist"
+          for bin in postgres initdb psql pg_controldata pg_checksums pg_waldump; do
+            versions="$(objdump -T "$BIN_DIR/$bin" \
+              | grep -oE 'GLIBC_[0-9]+(\.[0-9]+)+' \
+              | sed 's/^GLIBC_//' \
+              | sort -Vu || true)"
+            max="$(printf '%s\n' "$versions" | tail -n 1)"
+            if [ -z "$max" ]; then
+              echo "::error title=glibc symbol check failed::no GLIBC symbol versions found in $bin" >&2
+              exit 1
+            fi
+            highest="$(printf '%s\n%s\n' "$max" "2.34" | sort -V | tail -n 1)"
+            echo "$bin max GLIBC_$max"
+            if [ "$highest" != "2.34" ]; then
+              echo "::error title=glibc floor exceeded::$bin requires GLIBC_$max (README promises glibc 2.34+)" >&2
+              exit 1
+            fi
+          done
+      - name: Package release tarball, checksums, and build metadata
+        run: |
+          set -euo pipefail
+          RUSTC_VERSION="$(rustc --version)"
+          CARGO_VERSION="$(cargo --version)"
+          scripts/release/build_release.sh \
+            --version "$VERSION" \
+            --commit "$COMMIT" \
+            --target "$TARGET" \
+            --platform "$PLATFORM" \
+            --bin-dir "target/$TARGET/dist" \
+            --share-dir "target/$TARGET/dist/share" \
+            --out-dir "$RELEASE_OUT_DIR" \
+            --profile dist \
+            --features main_main/full \
+            --source-date-epoch "$SOURCE_DATE_EPOCH" \
+            --rustc "$RUSTC_VERSION" \
+            --cargo "$CARGO_VERSION"
+      - name: Smoke-test packaged tarball (layout + checksums + live SQL/columnar)
+        shell: bash
+        env:
+          VERSION: ${{ needs.preflight.outputs.version }}
+          PLATFORM: linux-x86_64
+        run: |
+          set -euo pipefail
+          scripts/release/smoke_release_tarball.sh \
+            --tarball "$PWD/$RELEASE_OUT_DIR/pgrust-${VERSION}-${PLATFORM}.tar.gz" \
+            --version "$VERSION" \
+            --platform "$PLATFORM" \
+            --build-id "${PGRUST_BUILD_ID:-}"
+      - name: Upload platform dry-run artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-linux-x86_64
+          path: |
+            target/release-artifacts/pgrust-${{ needs.preflight.outputs.version }}-linux-x86_64.tar.gz
+            target/release-artifacts/pgrust-${{ needs.preflight.outputs.version }}-linux-x86_64.tar.gz.sha256
+            target/release-artifacts/pgrust-${{ needs.preflight.outputs.version }}-linux-x86_64.BUILD_INFO.json
+          if-no-files-found: error
+          retention-days: 14
+
+  build-macos:
+    name: dry-run build + package + smoke (macOS arm64, ad-hoc only)
+    runs-on: macos-15
+    timeout-minutes: 360
+    needs: preflight
+    if: needs.preflight.outputs.include_macos == 'true'
+    env:
+      TARGET: aarch64-apple-darwin
+      PLATFORM: macos-arm64
+      VERSION: ${{ needs.preflight.outputs.version }}
+      COMMIT: ${{ needs.preflight.outputs.commit }}
+      SOURCE_DATE_EPOCH: ${{ needs.preflight.outputs.source_date_epoch }}
+      PGRUST_BUILD_ID: ${{ needs.preflight.outputs.short_commit }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Install Rust 1.96.0 (pinned)
+        uses: dtolnay/rust-toolchain@1.96.0
+        with:
+          targets: ${{ env.TARGET }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: release-dry-run-macos-arm64
+      - name: Install system dependencies (macOS)
+        run: |
+          brew install re2 pkg-config
+      - name: Build release binaries (dist profile, main_main/full)
+        run: |
+          # Same dist build as release.yml. psql, pg_controldata, pg_checksums,
+          # and pg_waldump are separate crates in crates/bin; tarball contract is
+          # bin/{postgres,initdb,psql,pg_controldata,pg_checksums,pg_waldump}
+          # + bin/share/.
+          CARGO_INCREMENTAL=0 TZ=UTC LC_ALL=C cargo build \
+            --profile dist \
+            --locked \
+            --target "$TARGET" \
+            -p main_main -p initdb -p psql -p pg_controldata_cli \
+            -p pg_checksums_cli -p pg_waldump_cli \
+            --features main_main/full
+      - name: Verify built binaries and staged share tree
+        run: |
+          set -euo pipefail
+          BIN_DIR="target/$TARGET/dist"
+          test -x "$BIN_DIR/postgres"
+          test -x "$BIN_DIR/initdb"
+          test -x "$BIN_DIR/psql"
+          test -x "$BIN_DIR/pg_controldata"
+          test -x "$BIN_DIR/pg_checksums"
+          test -x "$BIN_DIR/pg_waldump"
+          test -f "$BIN_DIR/share/postgres.bki"
+          test -d "$BIN_DIR/share/timezone"
+          test -d "$BIN_DIR/share/extension"
+          "$BIN_DIR/postgres" --version
+          "$BIN_DIR/initdb" --version
+          "$BIN_DIR/psql" --version
+          "$BIN_DIR/pg_controldata" --version
+          "$BIN_DIR/pg_controldata" --help >/dev/null
+          "$BIN_DIR/pg_checksums" --version
+          "$BIN_DIR/pg_checksums" --help >/dev/null
+          "$BIN_DIR/pg_waldump" --version
+          "$BIN_DIR/pg_waldump" --help >/dev/null
+      - name: "Dry-run notice: macOS signing/notarization intentionally skipped (ad-hoc only)"
+        run: |
+          echo "::warning title=macOS dry-run is ad-hoc signed only::No Apple Developer ID signing or notarization is requested or faked. These macOS artifacts are dry-run evidence only and are NOT releasable/publishable assets."
+          {
+            echo "### macOS dry-run artifacts are ad-hoc signed only"
+            echo ""
+            echo "No Apple Developer ID signing, notarization, or secrets are used. Do not publish these artifacts."
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Package release tarball, checksums, and build metadata
+        run: |
+          set -euo pipefail
+          RUSTC_VERSION="$(rustc --version)"
+          CARGO_VERSION="$(cargo --version)"
+          scripts/release/build_release.sh \
+            --version "$VERSION" \
+            --commit "$COMMIT" \
+            --target "$TARGET" \
+            --platform "$PLATFORM" \
+            --bin-dir "target/$TARGET/dist" \
+            --share-dir "target/$TARGET/dist/share" \
+            --out-dir "$RELEASE_OUT_DIR" \
+            --profile dist \
+            --features main_main/full \
+            --source-date-epoch "$SOURCE_DATE_EPOCH" \
+            --rustc "$RUSTC_VERSION" \
+            --cargo "$CARGO_VERSION"
+      - name: Smoke-test packaged tarball (layout + checksums + live SQL/columnar)
+        shell: bash
+        env:
+          VERSION: ${{ needs.preflight.outputs.version }}
+          PLATFORM: macos-arm64
+        run: |
+          set -euo pipefail
+          scripts/release/smoke_release_tarball.sh \
+            --tarball "$PWD/$RELEASE_OUT_DIR/pgrust-${VERSION}-${PLATFORM}.tar.gz" \
+            --version "$VERSION" \
+            --platform "$PLATFORM" \
+            --build-id "${PGRUST_BUILD_ID:-}"
+      - name: Upload platform dry-run artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-macos-arm64
+          path: |
+            target/release-artifacts/pgrust-${{ needs.preflight.outputs.version }}-macos-arm64.tar.gz
+            target/release-artifacts/pgrust-${{ needs.preflight.outputs.version }}-macos-arm64.tar.gz.sha256
+            target/release-artifacts/pgrust-${{ needs.preflight.outputs.version }}-macos-arm64.BUILD_INFO.json
+          if-no-files-found: error
+          retention-days: 14
+
+  dry-run-bundle:
+    name: dry-run assemble + verify bundle (no release, no attestation)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    needs: [preflight, supply-chain, build-linux, build-macos]
+    if: >-
+      !cancelled() &&
+      needs.preflight.result == 'success' &&
+      needs.supply-chain.result == 'success' &&
+      needs.build-linux.result == 'success' &&
+      (needs.build-macos.result == 'success' || needs.build-macos.result == 'skipped')
+    # Least privilege: read-only, no id-token/attestations/contents write.
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - name: Download platform dry-run artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist/release
+          pattern: release-*
+          merge-multiple: true
+      - name: Download validated source SBOM
+        uses: actions/download-artifact@v4
+        with:
+          name: source-sbom
+          path: dist/sbom
+      - name: Assemble aggregate SHA256SUMS + MANIFEST.txt (SBOM validated)
+        env:
+          VERSION: ${{ needs.preflight.outputs.version }}
+          TAG: ${{ needs.preflight.outputs.tag }}
+          COMMIT: ${{ needs.preflight.outputs.commit }}
+          INCLUDE_MACOS: ${{ needs.preflight.outputs.include_macos }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist/release dist/sbom
+          sbom="$(find dist/sbom -type f -name "pgrust-${VERSION}-source.cdx.json" -print -quit)"
+          if [ -z "$sbom" ]; then
+            echo "::error title=Source SBOM artifact missing::source-sbom artifact did not contain pgrust-${VERSION}-source.cdx.json." >&2
+            find dist/sbom -maxdepth 4 -type f -print >&2 || true
+            exit 1
+          fi
+          platforms=(--platform linux-x86_64)
+          if [ "$INCLUDE_MACOS" = "true" ]; then
+            platforms+=(--platform macos-arm64)
+          fi
+          scripts/release/assemble_release_assets.sh \
+            --version "$VERSION" \
+            --tag "$TAG" \
+            --commit "$COMMIT" \
+            --dist-dir dist/release \
+            --sbom "$sbom" \
+            --lockfile Cargo.lock \
+            "${platforms[@]}"
+          ls -la dist/release
+          cat dist/release/SHA256SUMS
+          cat dist/release/MANIFEST.txt
+      - name: Verify deterministic assembly, aggregate checksums, and no signing/attestation assets
+        env:
+          VERSION: ${{ needs.preflight.outputs.version }}
+          TAG: ${{ needs.preflight.outputs.tag }}
+          COMMIT: ${{ needs.preflight.outputs.commit }}
+          INCLUDE_MACOS: ${{ needs.preflight.outputs.include_macos }}
+        run: |
+          set -euo pipefail
+          platforms=(--platform linux-x86_64)
+          expected_platforms=(linux-x86_64)
+          if [ "$INCLUDE_MACOS" = "true" ]; then
+            platforms+=(--platform macos-arm64)
+            expected_platforms+=(macos-arm64)
+          fi
+          scripts/release/assemble_release_assets.sh \
+            --verify-only \
+            --version "$VERSION" \
+            --tag "$TAG" \
+            --commit "$COMMIT" \
+            --dist-dir dist/release \
+            --sbom "dist/release/pgrust-${VERSION}-source.cdx.json" \
+            --lockfile Cargo.lock \
+            "${platforms[@]}"
+          (
+            cd dist/release
+            if command -v sha256sum >/dev/null 2>&1; then
+              sha256sum -c SHA256SUMS
+            else
+              shasum -a 256 -c SHA256SUMS
+            fi
+          )
+          test -f "dist/release/pgrust-${VERSION}-source.cdx.json"
+          test -f dist/release/SHA256SUMS
+          test -f dist/release/MANIFEST.txt
+          for platform in "${expected_platforms[@]}"; do
+            test -f "dist/release/pgrust-${VERSION}-${platform}.tar.gz"
+            test -f "dist/release/pgrust-${VERSION}-${platform}.tar.gz.sha256"
+            test -f "dist/release/pgrust-${VERSION}-${platform}.BUILD_INFO.json"
+          done
+          unexpected="$(find dist/release -maxdepth 1 -type f \( \
+              -name '*.sig' -o -name '*.sigstore*' -o -name '*.intoto.jsonl' \
+              -o -name '*.att.json' -o -name '*.bundle' \) -print)"
+          if [ -n "$unexpected" ]; then
+            echo "::error title=Unexpected signature/attestation asset::dry-run must not create or fake signing/attestation artifacts." >&2
+            printf '%s\n' "$unexpected" >&2
+            exit 1
+          fi
+          echo "dry-run assembly + aggregate checksum verification OK"
+      - name: Write dry-run report (evidence only; not a release)
+        env:
+          VERSION: ${{ needs.preflight.outputs.version }}
+          TAG: ${{ needs.preflight.outputs.tag }}
+          COMMIT: ${{ needs.preflight.outputs.commit }}
+          INCLUDE_MACOS: ${{ needs.preflight.outputs.include_macos }}
+        run: |
+          set -euo pipefail
+          report_dir="$RUNNER_TEMP/release-dry-run"
+          mkdir -p "$report_dir"
+          platforms="linux-x86_64"
+          if [ "$INCLUDE_MACOS" = "true" ]; then
+            platforms="linux-x86_64, macos-arm64"
+          fi
+          sbom_hash="$(sha256sum "dist/release/pgrust-${VERSION}-source.cdx.json" | awk '{print $1}')"
+          sums_hash="$(sha256sum dist/release/SHA256SUMS | awk '{print $1}')"
+          manifest_hash="$(sha256sum dist/release/MANIFEST.txt | awk '{print $1}')"
+          cat > "$report_dir/release-dry-run-report.md" <<EOF
+          # pgrust release dry-run validation report
+
+          > **DRY-RUN EVIDENCE ONLY.** No git tag was created or required, no GitHub Release was created, nothing was signed or notarized, and no provenance attestations were generated or verified. This report does **not** replace the tag-triggered \`.github/workflows/release.yml\` draft release run or \`gh attestation verify\`.
+
+          ## Run identity
+
+          - workflow: \`.github/workflows/release-dry-run.yml\`
+          - run: ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}
+          - ref: \`${GITHUB_REF}\`
+          - commit: \`${COMMIT}\`
+          - version: \`${VERSION}\` (metadata tag placeholder \`${TAG}\`; not created)
+          - platforms validated: ${platforms}
+          - include_macos input: \`${INCLUDE_MACOS}\`
+
+          ## Validated release-flow evidence produced by this run
+
+          - dist-profile \`main_main/full\` build of postgres, initdb, psql, pg_controldata, pg_checksums, pg_waldump
+          - Linux x86_64 glibc symbol floor check (\`<= GLIBC_2.34\`) inside digest-pinned Debian 12 container
+          - packaged tarball layout, sidecar/in-tarball checksums, \`--version\`/\`--help\`, fresh-cluster \`pg_controldata\`/\`pg_checksums\`, live \`initdb\` -> server -> \`psql\` SQL/columnar smoke, bounded \`pg_waldump\` checks
+          - pinned cargo-deny 0.22.3 + cargo-audit 0.23.0 audits and cargo-cyclonedx 0.5.10 source SBOM validation
+          - deterministic \`assemble_release_assets.sh\` assembly + \`--verify-only\` + aggregate \`SHA256SUMS\` verification
+
+          ## Not performed (remaining release gates)
+
+          - GitHub Release creation/publishing (none; requires tag-triggered release.yml)
+          - tag creation or tag/HEAD preflight (metadata tag is a placeholder only)
+          - macOS Developer ID signing/notarization (macOS input is ad-hoc signed only)
+          - SLSA build provenance attestations (\`actions/attest-build-provenance\`) or \`gh attestation verify\`
+          - Docker image build/publish or container SBOM/provenance
+
+          ## Bundle checksums
+
+          - source SBOM \`pgrust-${VERSION}-source.cdx.json\` sha256: \`${sbom_hash}\`
+          - aggregate \`SHA256SUMS\` sha256: \`${sums_hash}\`
+          - aggregate \`MANIFEST.txt\` sha256: \`${manifest_hash}\`
+
+          ### SHA256SUMS
+
+          \`\`\`text
+          $(cat dist/release/SHA256SUMS)
+          \`\`\`
+
+          ### MANIFEST.txt
+
+          \`\`\`text
+          $(cat dist/release/MANIFEST.txt)
+          \`\`\`
+          EOF
+          cat > "$report_dir/release-dry-run-metadata.json" <<EOF
+          {
+            "schema_version": 1,
+            "mode": "release-dry-run",
+            "evidence_only": true,
+            "tag_created": false,
+            "release_created": false,
+            "signed_or_notarized": false,
+            "attestations_created_or_verified": false,
+            "workflow": "release-dry-run.yml",
+            "run_url": "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}",
+            "ref": "${GITHUB_REF}",
+            "commit": "${COMMIT}",
+            "version": "${VERSION}",
+            "metadata_tag_placeholder": "${TAG}",
+            "platforms": "${platforms}",
+            "source_sbom_sha256": "${sbom_hash}",
+            "sha256sums_sha256": "${sums_hash}",
+            "manifest_sha256": "${manifest_hash}"
+          }
+          EOF
+          {
+            echo "### Release dry-run bundle assembled (evidence only; NOT a release)"
+            echo ""
+            echo "- **No tag required/created, no GitHub Release created, no signing/notarization, no provenance attestations.**"
+            echo "- version: \`${VERSION}\` (metadata tag placeholder \`${TAG}\`)"
+            echo "- commit: \`${COMMIT}\`; ref: \`${GITHUB_REF}\`"
+            echo "- platforms: ${platforms}"
+            echo "- source SBOM sha256: \`${sbom_hash}\`"
+            echo "- aggregate SHA256SUMS sha256: \`${sums_hash}\`"
+            echo "- aggregate MANIFEST.txt sha256: \`${manifest_hash}\`"
+            echo "- artifacts: \`release-dry-run-bundle\` (assembled files), \`release-dry-run-report\` (this report/metadata)"
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Upload assembled dry-run bundle (workflow artifact, NOT a GitHub Release)
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-dry-run-bundle
+          path: dist/release
+          if-no-files-found: error
+          retention-days: 14
+      - name: Upload dry-run report (workflow artifact)
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-dry-run-report
+          path: ${{ runner.temp }}/release-dry-run
+          if-no-files-found: error
+          retention-days: 14

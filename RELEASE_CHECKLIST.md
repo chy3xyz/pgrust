@@ -45,6 +45,15 @@ release notes and checklist record.
         release-gate tier (not wired) — **GA blocking**, beta waiver only.
   - [ ] `isolation-overlay` known GAP (exit 78, no runner) recorded —
         **GA blocking**, beta waiver only.
+- [ ] (Recommended before tagging) Hosted **release dry-run** passed on the release
+      commit/branch: dispatch `.github/workflows/release-dry-run.yml`
+      (`gh workflow run release-dry-run.yml --ref <branch> [-f include_macos=true]`),
+      record the run URL and `release-dry-run-report` / `release-dry-run-bundle`
+      artifacts (six-binary dist packaging, glibc floor, source SBOM,
+      assemble + `--verify-only`, aggregate checksums). Dry-run requires no tag,
+      creates no GitHub Release, and does no signing/notarization or provenance
+      attestation; it is **dry-run evidence only** and does not replace the
+      tag-triggered `release.yml` draft run or `gh attestation verify` gate.
 - [ ] Supply-chain audit: release workflow `supply-chain` job green with
       pinned **fail-closed** gates: `cargo deny check advisories bans
       licenses sources` (cargo-deny `0.22.3`), `cargo audit` (cargo-audit
@@ -220,6 +229,7 @@ build job; still independently verify the downloaded draft assets below.
 - Date/time (UTC):
 - CI run URL:
 - Nightly run URL:
+- Release dry-run run URL/report (`release-dry-run.yml`; evidence only, not a tag/release):
 - Supply-chain audit run URL/versions (cargo-deny / cargo-audit):
 - Gate waivers/known gaps:
 - Artifact checksums (SHA-256):

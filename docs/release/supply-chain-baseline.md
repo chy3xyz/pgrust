@@ -905,3 +905,26 @@ via syft remain TODO; see
   provenance/Sigstore attestations, macOS Developer ID signing +
   notarization, reproducible builds, and optional `cargo-vet` evaluation
   are unchanged TODOs/GA blockers (see §5 and `docs/release/supply-chain.md`).
+
+## 8. Release dry-run workflow SBOM/audit path (W137, 2026-12-23)
+
+W137 added `.github/workflows/release-dry-run.yml`, an opt-in branch
+`workflow_dispatch` dry-run of the release flow. Its `supply-chain` job runs
+the same pinned fail-closed gates as `release.yml` (`cargo-deny 0.22.3`
+advisories/bans/licenses/sources, `cargo-audit 0.23.0`, required
+`cargo-cyclonedx 0.5.10` source SBOM generated/validated by
+`scripts/release/generate_sbom.sh`, uploaded as `source-sbom`) plus dist
+packaging/smoke and deterministic `assemble_release_assets.sh` +
+`--verify-only` bundle assembly. It does **not** run
+`actions/attest-build-provenance`, `gh attestation verify`, release creation,
+or macOS signing/notarization (no `id-token: write`/`attestations: write`/
+`contents: write`); output is dry-run evidence only and does not replace the
+tag-triggered `release.yml` draft/attestation gate.
+
+Validated locally only (W137): workflow YAML parse/`actionlint`, extracted
+`run:` `bash -n`, `shellcheck`, offline assembly fixture tests, and fixture
+packaging/assembly. Hosted execution of both `release-dry-run.yml` and the
+attestation-bearing `release.yml`/`supply-chain.yml` workflows remains
+unexecuted; first hosted dry-run run URL and SBOM SHA-256 must be recorded in
+the release record. Container SBOM/provenance, macOS signing/notarization,
+remaining Action SHA pinning, and reproducible/container builds remain GA TODO.
