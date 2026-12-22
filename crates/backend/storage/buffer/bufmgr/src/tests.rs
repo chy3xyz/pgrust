@@ -663,7 +663,8 @@ fn privref_new_pin_entry_is_independently_droppable() {
     // track_unpin returns true exactly when the caller must release one shared
     // refcount. Two shared bumps therefore have to produce two of them; the
     // merged-counter shape produced only one and leaked the other forever.
-    let drops = i32::from(privref::track_unpin(B)) + i32::from(privref::track_unpin(B));
+    let drops =
+        i32::from(privref::track_unpin(B).unwrap()) + i32::from(privref::track_unpin(B).unwrap());
     assert_eq!(
         drops, 2,
         "two shared bumps produced {drops} shared drop(s): the buffer keeps a \
@@ -704,7 +705,7 @@ fn pin_buffer_locked_pairs_each_shared_bump_with_its_own_drop() {
     privref::ReservePrivateRefCountEntry();
     pin::resowner_enlarge_for_pin().unwrap();
     LockBufHdr(desc);
-    pin::PinBuffer_Locked(desc);
+    pin::PinBuffer_Locked(desc).unwrap();
     assert_eq!(
         shared(desc),
         2,
@@ -1791,7 +1792,7 @@ fn unlock_buffers_clears_abandoned_waiter_flag() {
 
     let mut state = LockBufHdr(desc);
     // SAFETY: header lock held.
-    unsafe { desc.set_wait_backend_pgprocno(globals::MyProcNumber()) };
+    desc.set_wait_backend_pgprocno(globals::MyProcNumber());
     crate::pin::set_pin_count_wait_buf(desc.buf_id);
     state |= types_storage::buf::BM_PIN_COUNT_WAITER;
     UnlockBufHdr(desc, state);
@@ -2430,7 +2431,7 @@ fn b039_init_buffer_manager_access_registers_at_proc_exit_buffers() {
     let desc = GetBufferDescriptor(b - 1);
     let mut state = LockBufHdr(desc);
     // SAFETY: header lock held.
-    unsafe { desc.set_wait_backend_pgprocno(globals::MyProcNumber()) };
+    desc.set_wait_backend_pgprocno(globals::MyProcNumber());
     crate::pin::set_pin_count_wait_buf(desc.buf_id);
     state |= types_storage::buf::BM_PIN_COUNT_WAITER;
     UnlockBufHdr(desc, state);
@@ -2782,6 +2783,7 @@ fn b039_flush_relation_local_buffers_error_carries_write_context() {
 #[test]
 fn b039_stream_read_caps_at_the_strategy_pin_limit() {
     let _g = setup();
+    setup_uring_prefetch_seams(); // read_stream's sequential advice calls smgr_prefetch
     let smgr = RelFileLocatorBackend {
         locator: rloc(9911),
         backend: INVALID_PROC_NUMBER,
@@ -4051,6 +4053,191 @@ fn temp_relation_reads_combine_into_one_readv() {
         assert_eq!(crate::localbuf::local_ref_count(b), 0);
     }
     AtEOXact_Buffers(true);
+}
+
+// ---- W99 storage-safety error-path tests ----
+
+// Releasing an unpinned shared or local buffer is a caller bug: C hits
+// Assert(ref != NULL). The public PgResult entry point now returns a typed
+// ERROR and leaves the header/local counts untouched instead of panicking.
+#[test]
+fn release_unpinned_shared_and_local_buffers_returns_typed_error() {
+    let _g = setup();
+    let rel = 9961u32;
+    let b = read_blk(rel, 0);
+    ReleaseBuffer(b).unwrap();
+    let err = ReleaseBuffer(b).unwrap_err();
+    assert!(err.message().contains("is not pinned"), "{}", err.message());
+    assert_eq!(crate::privref::GetPrivateRefCount(b), 0);
+    let desc = GetBufferDescriptor(b - 1);
+    assert_eq!(
+        desc.state.load(Ordering::Acquire) & BUF_REFCOUNT_MASK,
+        0,
+        "unpinned release must not decrement the shared header refcount"
+    );
+
+    let lb = read_local_blk(9962, 0);
+    ReleaseBuffer(lb).unwrap();
+    let err = ReleaseBuffer(lb).unwrap_err();
+    assert!(err.message().contains("is not pinned"), "{}", err.message());
+    assert_eq!(crate::localbuf::local_ref_count(lb), 0);
+}
+
+// ExtendBufferedRelShared without EB_SKIP_EXTENSION_LOCK requires a Relation
+// for the extension lock. A missing Relation is now a typed ERROR before any
+// victim pin is taken, not an expect/unwrap panic.
+#[test]
+fn extend_extension_lock_without_relation_is_typed_error() {
+    let _g = setup();
+    let smgr = types_storage::RelFileLocatorBackend {
+        locator: rloc(9963),
+        backend: INVALID_PROC_NUMBER,
+    };
+    let strategy = None;
+    let mut buffers = [InvalidBuffer; 1];
+    let err = crate::extend::ExtendBufferedRelCommon(
+        None,
+        smgr,
+        RELPERSISTENCE_PERMANENT,
+        ForkNumber::MAIN_FORKNUM,
+        &strategy,
+        0,
+        1,
+        types_core::InvalidBlockNumber,
+        &mut buffers,
+    )
+    .expect_err("missing relation with extension lock must be an ERROR");
+    assert_eq!(err.sqlstate(), types_error::ERRCODE_INTERNAL_ERROR);
+    assert!(
+        err.message()
+            .contains("relation extension lock requires a Relation"),
+        "{}",
+        err.message()
+    );
+    assert_eq!(buffers[0], InvalidBuffer, "no victim pin may be taken");
+}
+
+// ResourceOwnerRemember failure (simulated by filling a fresh owner's array)
+// must propagate as a typed error from PinBuffer/PinBuffer_Locked and roll
+// back the private refcount reservation and header lock instead of panicking
+// or half-pinning the buffer.
+#[test]
+fn pin_buffer_resowner_failure_rolls_back_pin_state() {
+    use types_resowner::{
+        ResourceOwner, ResourceOwnerDesc, RELEASE_PRIO_FIRST, RESOURCE_RELEASE_BEFORE_LOCKS,
+    };
+    let _g = setup();
+    fn noop_release(_: datum::Datum) {}
+    static DUMMY_DESC: ResourceOwnerDesc = ResourceOwnerDesc {
+        name: "w99 dummy",
+        release_phase: RESOURCE_RELEASE_BEFORE_LOCKS,
+        release_priority: RELEASE_PRIO_FIRST,
+        ReleaseResource: noop_release,
+        DebugPrint: None,
+    };
+
+    let rel = 9964u32;
+    let b = read_blk(rel, 0);
+    let desc = GetBufferDescriptor(b - 1);
+    ReleaseBuffer(b).unwrap();
+    assert_eq!(crate::privref::GetPrivateRefCount(b), 0);
+
+    let saved_owner = resowner::CurrentResourceOwner();
+    let full_owner = ResourceOwner::NULL;
+    let full_owner = resowner::ResourceOwnerCreate(full_owner, "w99-full-owner").unwrap();
+    for i in 0..resowner::RESOWNER_ARRAY_SIZE {
+        resowner::ResourceOwnerRemember(
+            full_owner,
+            datum::Datum::from_i32(20_000 + i as i32),
+            &DUMMY_DESC,
+        )
+        .unwrap();
+    }
+    resowner::SetCurrentResourceOwner(full_owner);
+
+    let shared_before = desc.state.load(Ordering::Acquire) & BUF_REFCOUNT_MASK;
+    crate::privref::ReservePrivateRefCountEntry();
+    let err = crate::pin::PinBuffer(desc, &None).unwrap_err();
+    assert!(
+        err.message().contains("array was full"),
+        "unexpected resowner error: {}",
+        err.message()
+    );
+    assert_eq!(crate::privref::GetPrivateRefCount(b), 0);
+    assert_eq!(
+        desc.state.load(Ordering::Acquire) & BUF_REFCOUNT_MASK,
+        shared_before
+    );
+
+    let st = LockBufHdr(desc);
+    let locked = desc.state.load(Ordering::Relaxed);
+    assert_eq!(locked, st);
+    let err = crate::pin::PinBuffer_Locked(desc).unwrap_err();
+    assert!(
+        err.message().contains("array was full"),
+        "unexpected resowner error: {}",
+        err.message()
+    );
+    assert_eq!(crate::privref::GetPrivateRefCount(b), 0);
+    assert_eq!(
+        desc.state.load(Ordering::Acquire) & types_storage::buf::BM_LOCKED,
+        0,
+        "failed PinBuffer_Locked must not leak the header lock"
+    );
+    assert_eq!(
+        desc.state.load(Ordering::Acquire) & BUF_REFCOUNT_MASK,
+        shared_before
+    );
+
+    resowner::SetCurrentResourceOwner(saved_owner);
+    resowner::ResourceOwnerRelease(full_owner, RESOURCE_RELEASE_BEFORE_LOCKS, false, true).unwrap();
+    resowner::ResourceOwnerDelete(full_owner);
+
+    // The failed attempt restored the reserved private-entry slot: a normal
+    // pin succeeds and releases cleanly on the caller's owner.
+    crate::privref::ReservePrivateRefCountEntry();
+    crate::pin::resowner_enlarge_for_pin().unwrap();
+    assert!(crate::pin::PinBuffer(desc, &None).unwrap());
+    ReleaseBuffer(b).unwrap();
+    assert_eq!(crate::privref::GetPrivateRefCount(b), 0);
+}
+
+// An armed io_wref with no uring wait seam is an invariant violation in
+// WaitIO; it now returns a typed ERROR (and de-lists the thread from the IO
+// CV) instead of panicking and leaving a stale condition-variable sleep target.
+#[test]
+fn waitio_missing_uring_seam_is_error_and_cancels_sleep() {
+    use types_storage::buf::{PgAioWaitRef, BM_IO_IN_PROGRESS};
+    let _g = setup();
+    let rel = 9965u32;
+    let b = read_blk(rel, 0);
+    let desc = GetBufferDescriptor(b - 1);
+    let saved_state = desc.state.load(Ordering::Acquire);
+    let saved_wref = desc.io_wref();
+    let st = LockBufHdr(desc);
+    desc.set_io_wref(PgAioWaitRef {
+        aio_index: 7,
+        generation_upper: 1,
+        generation_lower: 2,
+    });
+    UnlockBufHdr(desc, st | BM_IO_IN_PROGRESS);
+
+    let err = crate::read::WaitIO(desc).unwrap_err();
+    assert!(
+        err.message().contains("uring wait seam is absent"),
+        "unexpected error: {}",
+        err.message()
+    );
+    assert!(
+        !condition_variable::ConditionVariableCancelSleep(),
+        "WaitIO error path left this thread registered on the IO condition variable"
+    );
+
+    LockBufHdr(desc);
+    desc.set_io_wref(saved_wref);
+    UnlockBufHdr(desc, saved_state);
+    assert_eq!(desc.state.load(Ordering::Acquire), saved_state);
+    ReleaseBuffer(b).unwrap();
 }
 
 #[path = "resize_tests.rs"]

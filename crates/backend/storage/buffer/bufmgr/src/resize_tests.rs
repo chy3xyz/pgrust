@@ -113,7 +113,7 @@ fn page_block_stamp(b: Buffer) -> u32 {
 fn pin_id(id: i32) {
     crate::privref::ReservePrivateRefCountEntry();
     crate::pin::resowner_enlarge_for_pin().unwrap();
-    crate::pin::PinBuffer(GetBufferDescriptor(id), &None);
+    crate::pin::PinBuffer(GetBufferDescriptor(id), &None).unwrap();
 }
 
 fn unpin_id(id: i32) {

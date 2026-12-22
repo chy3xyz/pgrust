@@ -610,7 +610,7 @@ fn drain_buffer(d: &mut Drain<'_>, buf_id: i32) -> PgResult<Drained> {
         UnlockBufHdr(desc, st);
         return Ok(Drained::Done);
     }
-    PinBuffer_Locked(desc);
+    PinBuffer_Locked(desc)?;
     let r = evacuate(d, desc, st);
     UnpinBuffer(desc);
     r
@@ -740,9 +740,9 @@ fn relocate_buffer(src: &BufferDesc, clean_victim: bool) -> PgResult<Relocated> 
             BufferGetBlockPtr(dst_buffer),
             BLCKSZ,
         );
-        dst.set_tag(tag);
-        src.set_tag(cleared_buftag());
     }
+    dst.set_tag(tag);
+    src.set_tag(cleared_buftag());
     let moved = sst & (BM_TAG_VALID | BM_VALID | BM_PERMANENT | BUF_USAGECOUNT_MASK);
     UnlockBufHdr(
         dst,

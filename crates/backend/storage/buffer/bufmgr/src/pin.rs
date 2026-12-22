@@ -77,13 +77,12 @@ pub fn DebugPrintBufferRefcount(buffer: Buffer) -> String {
 }
 
 #[inline]
-pub(crate) fn RememberBufferPin(b: Buffer) {
+pub(crate) fn RememberBufferPin(b: Buffer) -> PgResult<()> {
     resowner::ResourceOwnerRemember(
         resowner::CurrentResourceOwner(),
         Datum::from_i32(b),
         &BUFFER_PIN_DESC,
     )
-    .expect("ResourceOwnerRememberBuffer");
 }
 
 #[cfg(test)]
@@ -114,12 +113,19 @@ pub(crate) fn buffer_refcount(state: u32) -> u32 {
 // pin becomes a version-validated read with zero atomics; this CAS (and the
 // UnpinBuffer decrement) is what that replaces (docs/beat-postgres.md §7).
 #[inline]
-pub(crate) fn PinBuffer(desc: &BufferDesc, strategy: &BufferAccessStrategy) -> bool {
+pub(crate) fn PinBuffer(desc: &BufferDesc, strategy: &BufferAccessStrategy) -> PgResult<bool> {
     let b = BufferDescriptorGetBuffer(desc);
     let already = privref::track_pin(b);
+    // Remember on the resource owner before bumping the shared header word.
+    // ResourceOwnerEnlarge has already guaranteed space; if a resowner error
+    // still surfaces, roll back the private-count bookkeeping and propagate it
+    // instead of panicking or leaking a pin.
+    if let Err(e) = RememberBufferPin(b) {
+        let _ = privref::track_unpin(b);
+        return Err(e);
+    }
     if already > 0 {
-        RememberBufferPin(b);
-        return desc.state.load(Ordering::Acquire) & BM_VALID != 0;
+        return Ok(desc.state.load(Ordering::Acquire) & BM_VALID != 0);
     }
 
     let result;
@@ -152,8 +158,7 @@ pub(crate) fn PinBuffer(desc: &BufferDesc, strategy: &BufferAccessStrategy) -> b
             Err(v) => old = v,
         }
     }
-    RememberBufferPin(b);
-    result
+    Ok(result)
 }
 
 /// PinBuffer_Locked (bufmgr.c): pin while holding the header lock; the
@@ -170,14 +175,21 @@ pub(crate) fn PinBuffer(desc: &BufferDesc, strategy: &BufferAccessStrategy) -> b
 /// two shared bumps produce two shared drops even in a build where the
 /// assertion does not exist. See `new_pin_entry`'s note.
 #[inline]
-pub(crate) fn PinBuffer_Locked(desc: &BufferDesc) {
+pub(crate) fn PinBuffer_Locked(desc: &BufferDesc) -> PgResult<()> {
     let b = BufferDescriptorGetBuffer(desc);
     debug_assert!(GetPrivateRefCount(b) == 0);
     let old_state = desc.state.load(Ordering::Relaxed);
     debug_assert!(old_state & BM_LOCKED != 0);
+    // Remember before publishing the new refcount. On a resowner error, drop
+    // the header lock with the original state and leave no private entry, so
+    // the caller never observes a half-pinned buffer.
+    if let Err(e) = RememberBufferPin(b) {
+        UnlockBufHdr(desc, old_state);
+        return Err(e);
+    }
     UnlockBufHdr(desc, old_state + BUF_REFCOUNT_ONE);
     privref::new_pin_entry(b);
-    RememberBufferPin(b);
+    Ok(())
 }
 
 // ResourceOwnerForgetBuffer failure (entry missing, or owner already
@@ -207,7 +219,17 @@ pub(crate) fn UnpinBuffer(desc: &BufferDesc) {
 #[inline]
 pub(crate) fn UnpinBufferNoOwner(desc: &BufferDesc) {
     let b = BufferDescriptorGetBuffer(desc);
-    if !privref::track_unpin(b) {
+    // C Assert(ref != NULL): a missing private pin is an accounting bug, not
+    // a reason to decrement the shared header refcount (which would corrupt
+    // it) or to panic during abort/unwind. Report and leave the header alone.
+    let Some(release_shared) = privref::track_unpin(b) else {
+        let _ = elog::elog(
+            types_error::WARNING,
+            format!("UnpinBufferNoOwner: buffer {b} is not pinned"),
+        );
+        return;
+    };
+    if !release_shared {
         return;
     }
     let mut old = desc.state.load(Ordering::Acquire);
@@ -260,6 +282,17 @@ pub fn ReleaseBuffer(buffer: Buffer) -> PgResult<()> {
     if !BufferIsValid(buffer) {
         return Err(bad_buffer_id(buffer, "ReleaseBuffer"));
     }
+    let pins = if buffer < 0 {
+        crate::localbuf::local_ref_count(buffer)
+    } else {
+        GetPrivateRefCount(buffer)
+    };
+    if pins <= 0 {
+        return Err(Box::new(
+            types_error::PgError::new(ERROR, format!("buffer {buffer} is not pinned"))
+                .with_error_location(ErrorLocation::new(file!(), line!() as i32, "ReleaseBuffer")),
+        ));
+    }
     if buffer < 0 {
         crate::localbuf::UnpinLocalBuffer(buffer);
         return Ok(());
@@ -270,14 +303,17 @@ pub fn ReleaseBuffer(buffer: Buffer) -> PgResult<()> {
 
 pub fn IncrBufferRefCount(buffer: Buffer) {
     assert!(BufferIsPinned(buffer), "buffer {buffer} is not pinned");
+    // The bufmgr seam type is infallible (`fn(Buffer)`), so these resource-
+    // owner failures cannot propagate across it; keep them loud with the
+    // existing messages. Normal pin paths (PinBuffer/PinBuffer_Locked)
+    // propagate the same errors as typed PgResult values.
     resowner_enlarge_for_pin().expect("ResourceOwnerEnlarge");
     if buffer < 0 {
         crate::localbuf::incr_local_ref_count(buffer);
-        RememberBufferPin(buffer);
-        return;
+    } else {
+        privref::track_incr(buffer);
     }
-    privref::track_incr(buffer);
-    RememberBufferPin(buffer);
+    RememberBufferPin(buffer).expect("ResourceOwnerRememberBuffer");
 }
 
 pub fn BufferIsPinned(buffer: Buffer) -> bool {

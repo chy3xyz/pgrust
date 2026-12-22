@@ -56,13 +56,20 @@ fn ResOwnerReleaseBufferIO(res: Datum) {
 }
 
 // ResourceOwnerForgetBufferIO for the AIO stage callback (pin handover).
+// Same never-panic contract as pin::ForgetBufferPin: this runs on completion/
+// abort paths where a panic would abort the process; log and continue with
+// the shared refcount release still performed.
 pub(crate) fn forget_buffer_io_resowner(buffer: Buffer) {
-    resowner::ResourceOwnerForget(
+    if let Err(e) = resowner::ResourceOwnerForget(
         resowner::CurrentResourceOwner(),
         Datum::from_i32(buffer),
         &BUFFER_IO_DESC,
-    )
-    .expect("ResourceOwnerForgetBufferIO");
+    ) {
+        let _ = elog::elog(
+            WARNING,
+            format!("ResourceOwnerForgetBufferIO: buffer {buffer}: {e}"),
+        );
+    }
 }
 
 fn ResOwnerPrintBufferIO<'a>(mcx: mcx::Mcx<'a>, res: Datum) -> PgResult<mcx::PgString<'a>> {
@@ -418,7 +425,7 @@ pub(crate) fn BufferAlloc(
         let desc = GetBufferDescriptor(existing_id);
         // !valid: in-progress or failed read. No StartBufferIO here —
         // complete_read_sync owns it; claiming both self-deadlocks WaitIO.
-        let valid = PinBuffer(desc, strategy);
+        let valid = PinBuffer(desc, strategy)?;
         LWLockRelease(partition_lock)?;
         return Ok((BufferDescriptorGetBuffer(desc), valid));
     }
@@ -439,7 +446,7 @@ pub(crate) fn BufferAlloc(
         // ref refills the reserved privref entry PinBuffer consumes (as in C).
         UnpinBuffer(victim_desc);
         StrategyFreeBuffer(victim_desc.buf_id);
-        let valid = PinBuffer(existing_desc, strategy);
+        let valid = PinBuffer(existing_desc, strategy)?;
         LWLockRelease(partition_lock)?;
         return Ok((BufferDescriptorGetBuffer(existing_desc), valid));
     }
@@ -447,8 +454,8 @@ pub(crate) fn BufferAlloc(
     let mut victim_state = LockBufHdr(victim_desc);
     debug_assert!(buffer_refcount(victim_state) == 1);
     debug_assert!(victim_state & (BM_TAG_VALID | BM_VALID | BM_DIRTY | BM_IO_IN_PROGRESS) == 0);
-    // SAFETY: header lock held, our pin is the only reference (asserted).
-    unsafe { victim_desc.set_tag(new_tag) };
+    // Header lock held, our pin is the only reference (asserted).
+    victim_desc.set_tag(new_tag);
     victim_state |= BM_TAG_VALID | BUF_USAGECOUNT_ONE;
     if relpersistence == RELPERSISTENCE_PERMANENT || forknum == INIT_FORKNUM {
         victim_state |= BM_PERMANENT;
@@ -470,7 +477,7 @@ pub(crate) fn GetVictimBuffer(
         let (buf_id, buf_state) = victim.into_parts();
         let desc = GetBufferDescriptor(buf_id);
         debug_assert!(buffer_refcount(buf_state) == 0);
-        PinBuffer_Locked(desc);
+        PinBuffer_Locked(desc)?;
         debug_assert!(GetPrivateRefCount(BufferDescriptorGetBuffer(desc)) == 1);
 
         if buf_state & BM_DIRTY != 0 {
@@ -529,7 +536,7 @@ pub(crate) fn GetCleanVictimBuffer(tries: u32) -> PgResult<Option<Buffer>> {
         let (buf_id, buf_state) = victim.into_parts();
         let desc = GetBufferDescriptor(buf_id);
         debug_assert!(buffer_refcount(buf_state) == 0);
-        PinBuffer_Locked(desc);
+        PinBuffer_Locked(desc)?;
         if buf_state & BM_DIRTY != 0 {
             UnpinBuffer(desc);
             continue;
@@ -571,8 +578,8 @@ pub(crate) fn InvalidateVictimBuffer(desc: &BufferDesc) -> PgResult<bool> {
         LWLockRelease(partition_lock)?;
         return Ok(false);
     }
-    // SAFETY: header lock held, refcount==1 is our own pin (checked above).
-    unsafe { desc.set_tag(cleared_buftag()) };
+    // Header lock held, refcount==1 is our own pin (checked above).
+    desc.set_tag(cleared_buftag());
     buf_state &= !(BUF_FLAG_MASK | BUF_USAGECOUNT_MASK);
     UnlockBufHdr(desc, buf_state);
     BufTableDelete(&tag, hash)?;
@@ -585,50 +592,59 @@ pub(crate) fn InvalidateVictimBuffer(desc: &BufferDesc) -> PgResult<bool> {
 pub(crate) fn WaitIO(desc: &BufferDesc) -> PgResult<()> {
     let cv = BufferDescriptorGetIOCV(desc);
     ConditionVariablePrepareToSleep(cv);
-    loop {
-        let buf_state = LockBufHdr(desc);
-        let wref = desc.io_wref();
-        UnlockBufHdr(desc, buf_state);
-        if buf_state & BM_IO_IN_PROGRESS == 0 {
-            break;
-        }
-        if wref.aio_index != 0 || wref.generation_upper != 0 || wref.generation_lower != 0 {
-            if wref.aio_index & types_storage::aio::PGAIO_WREF_TAG != 0 {
-                // pgaio-armed wref (buffer_stage_common tags it so this arm
-                // Tagged = pgaio-armed wref (untagged = uring prefetch lane).
-                let untagged = types_storage::buf::PgAioWaitRef {
-                    aio_index: wref.aio_index & !types_storage::aio::PGAIO_WREF_TAG,
-                    generation_upper: wref.generation_upper,
-                    generation_lower: wref.generation_lower,
-                };
-                aio_core::pgaio_wref_wait(&untagged)?;
-                // pgaio may have removed us from this CV; re-arm before the
-                // recheck (C 18 WaitIO does the same).
-                ConditionVariablePrepareToSleep(cv);
+    // Always de-list on every path (including pgaio_wref_wait errors and the
+    // missing-uring-seam diagnostic): leaving this thread registered on the
+    // buffer's IO CV after a propagated error would wedge later waits.
+    let result = (|| -> PgResult<()> {
+        loop {
+            let buf_state = LockBufHdr(desc);
+            let wref = desc.io_wref();
+            UnlockBufHdr(desc, buf_state);
+            if buf_state & BM_IO_IN_PROGRESS == 0 {
+                break;
+            }
+            if wref.aio_index != 0 || wref.generation_upper != 0 || wref.generation_lower != 0 {
+                if wref.aio_index & types_storage::aio::PGAIO_WREF_TAG != 0 {
+                    // Tagged = pgaio-armed wref (untagged = uring prefetch lane).
+                    let untagged = types_storage::buf::PgAioWaitRef {
+                        aio_index: wref.aio_index & !types_storage::aio::PGAIO_WREF_TAG,
+                        generation_upper: wref.generation_upper,
+                        generation_lower: wref.generation_lower,
+                    };
+                    aio_core::pgaio_wref_wait(&untagged)?;
+                    // pgaio may have removed us from this CV; re-arm before the
+                    // recheck (C 18 WaitIO does the same).
+                    ConditionVariablePrepareToSleep(cv);
+                    continue;
+                }
+                if !aio_seams::uring_buf_read_wait::is_installed() {
+                    // INVARIANT: the only writer of an untagged wref is
+                    // uring_set_io_wref (uring.rs), reachable only through the
+                    // uring_buf_read seam — and uring_buf_read and
+                    // uring_buf_read_wait are installed together by
+                    // aio_uring::init_seams(), which _support/seams_init calls
+                    // unconditionally at boot. An armed wref with no wait seam
+                    // means the process skipped seams_init: report it as a typed
+                    // ERROR instead of aborting inside WaitIO.
+                    return Err(Box::new(
+                        types_error::PgError::new(
+                            ERROR,
+                            "io_wref armed but the uring wait seam is absent: \
+                             uring_buf_read and uring_buf_read_wait install together in aio_uring::init_seams()",
+                        )
+                        .with_error_location(loc("WaitIO")),
+                    ));
+                }
+                let gen = ((wref.generation_upper as u64) << 32) | wref.generation_lower as u64;
+                aio_seams::uring_buf_read_wait::call(wref.aio_index, gen);
                 continue;
             }
-            if !aio_seams::uring_buf_read_wait::is_installed() {
-                // INVARIANT: the only writer of an untagged wref is
-                // uring_set_io_wref (uring.rs), reachable only through the
-                // uring_buf_read seam — and uring_buf_read and
-                // uring_buf_read_wait are installed together by
-                // aio_uring::init_seams(), which _support/seams_init calls
-                // unconditionally at boot. An armed wref with no wait seam
-                // means the process skipped seams_init.
-                panic!("io_wref armed but the uring wait seam is absent: uring_buf_read and uring_buf_read_wait install together in aio_uring::init_seams()");
-            }
-            let gen = ((wref.generation_upper as u64) << 32) | wref.generation_lower as u64;
-            aio_seams::uring_buf_read_wait::call(wref.aio_index, gen);
-            continue;
+            ConditionVariableSleep(cv, WAIT_EVENT_BUFFER_IO)?;
         }
-        if let Err(e) = ConditionVariableSleep(cv, WAIT_EVENT_BUFFER_IO) {
-            // C divergence: C cancels at abort; PgResult must de-list here.
-            ConditionVariableCancelSleep();
-            return Err(e);
-        }
-    }
+        Ok(())
+    })();
     ConditionVariableCancelSleep();
-    Ok(())
+    result
 }
 
 pub(crate) fn StartBufferIO(
@@ -666,8 +682,7 @@ pub(crate) fn StartBufferIO(
             resowner::CurrentResourceOwner(),
             Datum::from_i32(BufferDescriptorGetBuffer(desc)),
             &BUFFER_IO_DESC,
-        )
-        .expect("ResourceOwnerRememberBufferIO");
+        )?;
     }
     Ok(true)
 }
@@ -690,18 +705,25 @@ pub(crate) fn TerminateBufferIO(
     if release_aio {
         debug_assert!(buffer_refcount(buf_state) > 0);
         buf_state -= types_storage::buf::BUF_REFCOUNT_ONE;
-        // SAFETY: header lock held.
-        unsafe { desc.set_io_wref(types_storage::buf::PgAioWaitRef::default()) };
+        // Header lock held; io_wref is atomic.
+        desc.set_io_wref(types_storage::buf::PgAioWaitRef::default());
     }
     buf_state |= set_flag_bits;
     UnlockBufHdr(desc, buf_state);
     if forget_owner {
-        resowner::ResourceOwnerForget(
+        if let Err(e) = resowner::ResourceOwnerForget(
             resowner::CurrentResourceOwner(),
             Datum::from_i32(BufferDescriptorGetBuffer(desc)),
             &BUFFER_IO_DESC,
-        )
-        .expect("ResourceOwnerForgetBufferIO");
+        ) {
+            let _ = elog::elog(
+                WARNING,
+                format!(
+                    "ResourceOwnerForgetBufferIO: buffer {}: {e}",
+                    BufferDescriptorGetBuffer(desc)
+                ),
+            );
+        }
     }
     ConditionVariableBroadcast(BufferDescriptorGetIOCV(desc));
 
@@ -767,11 +789,10 @@ fn complete_read_local(
         );
         return Ok(true);
     }
-    let blk = crate::localbuf::local_block_ptr(buffer);
-    // SAFETY: pinned local block, single thread; image not yet valid.
-    let page = unsafe { core::slice::from_raw_parts_mut(blk, BLCKSZ) };
     let io_start = pgstat_prepare_io_time(crate::gucs::track_io_timing());
-    smgr_seams::smgr_read::call(smgr, forknum, blkno, page)?;
+    crate::localbuf::with_local_block_mut(buffer, |page| {
+        smgr_seams::smgr_read::call(smgr, forknum, blkno, page)
+    })?;
     pgstat_count_io_op_time(
         IOObject::TempRelation,
         IOContext::IOCONTEXT_NORMAL,
@@ -794,7 +815,6 @@ fn finish_local_read(
     buffer: Buffer,
     flags: u32,
 ) -> PgResult<()> {
-    let blk = crate::localbuf::local_block_ptr(buffer);
     // C 18 routes temp reads through the shared completion path
     // (buffer_readv_complete_one, is_temp); this direct path renders the same
     // observable ladder: server-log LOG for the checksum detail + per-buffer
@@ -804,13 +824,16 @@ fn finish_local_read(
         piv_flags |= PIV_IGNORE_CHECKSUM_FAILURE;
     }
     let mut failed_checksum = false;
-    let verified = page_is_verified(blk, blkno, piv_flags, Some(&mut failed_checksum));
     let mut zeroed = false;
-    if !verified && flags & READ_BUFFERS_ZERO_ON_ERROR != 0 {
-        // SAFETY: as above; zeroed page is the C zero_damaged_pages result.
-        unsafe { core::ptr::write_bytes(blk, 0, BLCKSZ) };
-        zeroed = true;
-    }
+    let verified = crate::localbuf::with_local_block_mut(buffer, |page| {
+        let verified =
+            page_is_verified(page.as_ptr(), blkno, piv_flags, Some(&mut failed_checksum));
+        if !verified && flags & READ_BUFFERS_ZERO_ON_ERROR != 0 {
+            page.fill(0);
+            zeroed = true;
+        }
+        verified
+    });
     if !verified || failed_checksum {
         let rpath = relpath_backend_desc(smgr.locator, smgr.backend, forknum);
         let msg = if zeroed {
@@ -1529,9 +1552,7 @@ pub fn relpath_backend_desc(
 fn ZeroAndLockBuffer(buffer: Buffer, mode: ReadBufferMode, already_valid: bool) -> PgResult<()> {
     if buffer < 0 {
         if !already_valid && crate::localbuf::StartLocalBufferIO(buffer, true) {
-            let blk = crate::localbuf::local_block_ptr(buffer);
-            // SAFETY: pinned local block, single thread; we own the image.
-            unsafe { core::ptr::write_bytes(blk, 0, BLCKSZ) };
+            crate::ops::zero_buffer_page(buffer);
             crate::localbuf::TerminateLocalBufferIO(buffer, false, BM_VALID);
         }
         return Ok(());
@@ -1542,9 +1563,8 @@ fn ZeroAndLockBuffer(buffer: Buffer, mode: ReadBufferMode, already_valid: bool) 
         need_to_zero = StartBufferIO(desc, true, false, true)?;
     }
     if need_to_zero {
-        let blk = BufferGetBlockPtr(buffer);
-        // SAFETY: pinned + we won the IO: sole writer of the invalid image.
-        unsafe { core::ptr::write_bytes(blk, 0, BLCKSZ) };
+        // Pinned + we won the IO: sole writer of the invalid image.
+        crate::ops::zero_buffer_page(buffer);
         LWLockAcquire(
             &desc.content_lock,
             LW_EXCLUSIVE,
@@ -1574,7 +1594,7 @@ pub fn ReadRecentBuffer(
         let desc = crate::localbuf::local_desc(recent_buffer);
         let state = desc.state.load(Ordering::Relaxed);
         if state & BM_VALID != 0 && desc.tag() == tag {
-            crate::localbuf::PinLocalBuffer(recent_buffer, true);
+            crate::localbuf::PinLocalBuffer(recent_buffer, true)?;
             counters::local_hit();
             return Ok(true);
         }
@@ -1585,14 +1605,14 @@ pub fn ReadRecentBuffer(
     if have_private_ref {
         let buf_state = desc.state.load(Ordering::Acquire);
         if buf_state & BM_VALID != 0 && desc.tag() == tag {
-            PinBuffer(desc, &None);
+            PinBuffer(desc, &None)?;
             counters::hit();
             return Ok(true);
         }
     } else {
         let buf_state = LockBufHdr(desc);
         if buf_state & BM_VALID != 0 && desc.tag() == tag {
-            PinBuffer_Locked(desc);
+            PinBuffer_Locked(desc)?;
             counters::hit();
             return Ok(true);
         }

@@ -169,9 +169,14 @@ pub(crate) fn track_pin(buffer: Buffer) -> i32 {
 }
 
 /// refcount--; at zero, ForgetPrivateRefCountEntry (the array slot becomes the
-/// reserved entry so pin→unpin→pin never searches); true = drop the shared ref.
+/// reserved entry so pin→unpin→pin never searches).
+///
+/// `None` means there was no private pin for `buffer` (C's `Assert(ref !=
+/// NULL)`). Callers must not decrement the shared header refcount in that
+/// case; they report the accounting mismatch without panicking.
+/// `Some(true)` = drop the shared ref, `Some(false)` = still pinned privately.
 #[inline(always)]
-pub(crate) fn track_unpin(buffer: Buffer) -> bool {
+pub(crate) fn track_unpin(buffer: Buffer) -> Option<bool> {
     with(|p| {
         for (i, e) in p.entries.iter_mut().enumerate() {
             if e.buffer == buffer {
@@ -182,21 +187,21 @@ pub(crate) fn track_unpin(buffer: Buffer) -> bool {
                     if p.reserved < 0 {
                         p.reserved = i as i32;
                     }
-                    return true;
+                    return Some(true);
                 }
-                return false;
+                return Some(false);
             }
         }
-        let map = p.overflow.as_mut().expect("buffer is not pinned");
-        let rc = map.get_mut(&buffer).expect("buffer is not pinned");
+        let map = p.overflow.as_mut()?;
+        let rc = map.get_mut(&buffer)?;
         debug_assert!(*rc > 0);
         *rc -= 1;
         if *rc == 0 {
             map.remove(&buffer);
             p.overflowed -= 1;
-            true
+            Some(true)
         } else {
-            false
+            Some(false)
         }
     })
 }

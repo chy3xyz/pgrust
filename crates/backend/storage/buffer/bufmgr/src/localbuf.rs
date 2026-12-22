@@ -3,7 +3,7 @@
 //! load/store (C's pg_atomic_unlocked_write_u32 contract); the header lock is
 //! never taken on a local descriptor.
 
-use core::cell::{Cell, UnsafeCell};
+use core::cell::{Cell, RefCell};
 use core::mem::ManuallyDrop;
 use core::sync::atomic::Ordering;
 
@@ -53,27 +53,26 @@ struct LocalBufs {
 }
 
 thread_local! {
-    static LOCAL: UnsafeCell<Option<LocalBufs>> = const { UnsafeCell::new(None) };
+    static LOCAL: RefCell<Option<LocalBufs>> = const { RefCell::new(None) };
 }
 
 #[inline]
 fn with<R>(f: impl FnOnce(&mut LocalBufs) -> R) -> R {
     LOCAL.with(|l| {
-        // SAFETY: one backend = one thread; no callee below re-enters this
-        // module through the same TLS slot (internal helpers take &mut in).
-        let slot = unsafe { &mut *l.get() };
+        // RefCell replaces the raw UnsafeCell borrow: one backend = one thread
+        // and no callee below re-enters this module, so the borrow cannot
+        // conflict; a future accidental re-entry becomes a checked failure
+        // rather than aliased &mut UB.
+        let mut slot = l.borrow_mut();
         f(slot.as_mut().expect("local buffers initialized"))
     })
 }
 
 #[inline]
 fn with_inited<R>(default: R, f: impl FnOnce(&mut LocalBufs) -> R) -> R {
-    LOCAL.with(|l| {
-        // SAFETY: as in `with`.
-        match unsafe { &mut *l.get() } {
-            Some(lb) => f(lb),
-            None => default,
-        }
+    LOCAL.with(|l| match l.borrow_mut().as_mut() {
+        Some(lb) => f(lb),
+        None => default,
     })
 }
 
@@ -178,10 +177,9 @@ fn init_local_buffers(slot: &mut Option<LocalBufs>) -> PgResult<()> {
 
 pub(crate) fn ensure_local_buffers() -> PgResult<()> {
     LOCAL.with(|l| {
-        // SAFETY: one backend = one thread; no callee re-enters this TLS slot.
-        let slot = unsafe { &mut *l.get() };
+        let mut slot = l.borrow_mut();
         if slot.is_none() {
-            init_local_buffers(slot)?;
+            init_local_buffers(&mut slot)?;
         }
         Ok(())
     })
@@ -216,6 +214,20 @@ pub(crate) fn local_block_ptr(buffer: Buffer) -> *mut u8 {
     with(|lb| lb.blocks[local_bufid(buffer)].get())
 }
 
+/// Runs `f` over the exclusive page image of a pinned local buffer. Local
+/// buffers are single-threaded TLS and the pin keeps the block from being
+/// evicted/reallocated, so this is the one audited raw-page borrow for the
+/// local-buffer lane.
+pub(crate) fn with_local_block_mut<R>(buffer: Buffer, f: impl FnOnce(&mut [u8; BLCKSZ]) -> R) -> R {
+    let block = local_block_ptr(buffer);
+    debug_assert!(!block.is_null());
+    // SAFETY: a pinned local buffer owns a live, `BLCKSZ`-sized, 4096-aligned
+    // block for the session and no other thread touches it; the borrow does
+    // not escape the closure.
+    let page = unsafe { &mut *(block as *mut [u8; BLCKSZ]) };
+    f(page)
+}
+
 fn init_buffer_tag(rlocator: RelFileLocator, forknum: ForkNumber, blkno: BlockNumber) -> buftag {
     buftag {
         spcOid: rlocator.spcOid,
@@ -236,8 +248,11 @@ fn set_state(desc: &BufferDesc, v: u32) {
     desc.state.store(v, Ordering::Relaxed);
 }
 
-fn pin_local(lb: &mut LocalBufs, id: usize, adjust_usagecount: bool) -> bool {
+fn pin_local(lb: &mut LocalBufs, id: usize, adjust_usagecount: bool) -> PgResult<bool> {
     let desc = &lb.descs[id];
+    // Remember on the resource owner before mutating the pin counts so a
+    // resource-owner error leaves the local buffer state untouched.
+    crate::pin::RememberBufferPin(BufferDescriptorGetBuffer(desc))?;
     let mut state = state_of(desc);
     if lb.ref_counts[id].get() == 0 {
         lb.pinned += 1;
@@ -248,11 +263,10 @@ fn pin_local(lb: &mut LocalBufs, id: usize, adjust_usagecount: bool) -> bool {
         set_state(desc, state);
     }
     lb.ref_counts[id].set(lb.ref_counts[id].get() + 1);
-    crate::pin::RememberBufferPin(BufferDescriptorGetBuffer(desc));
-    state & BM_VALID != 0
+    Ok(state & BM_VALID != 0)
 }
 
-pub(crate) fn PinLocalBuffer(buffer: Buffer, adjust_usagecount: bool) -> bool {
+pub(crate) fn PinLocalBuffer(buffer: Buffer, adjust_usagecount: bool) -> PgResult<bool> {
     with(|lb| pin_local(lb, local_bufid(buffer), adjust_usagecount))
 }
 
@@ -295,7 +309,7 @@ pub(crate) fn LocalBufferAlloc(
             BufferDescriptorGetBuffer(&lb.descs[id as usize])
         })
     }) {
-        let valid = PinLocalBuffer(buffer, true);
+        let valid = PinLocalBuffer(buffer, true)?;
         return Ok((buffer, valid));
     }
 
@@ -305,8 +319,8 @@ pub(crate) fn LocalBufferAlloc(
         let prev = lb.hash.insert(new_tag, id as i32);
         assert!(prev.is_none(), "local buffer hash table corrupted");
         let desc = &lb.descs[id];
-        // SAFETY: single-threaded local descriptor; only reference is our pin.
-        unsafe { desc.set_tag(new_tag) };
+        // Single-threaded local descriptor; only reference is our pin.
+        desc.set_tag(new_tag);
         let mut state = state_of(desc);
         state &= !(BUF_FLAG_MASK | BUF_USAGECOUNT_MASK);
         state |= BM_TAG_VALID | BUF_USAGECOUNT_ONE;
@@ -362,13 +376,7 @@ pub(crate) fn FlushLocalBuffer(buffer: Buffer) -> PgResult<()> {
                 )),
         ));
     }
-    let (tag, block) = with(|lb| {
-        let id = local_bufid(buffer);
-        (lb.descs[id].tag(), lb.blocks[id].get())
-    });
-    // SAFETY: pinned local block; sole thread of access.
-    let page = unsafe { &mut *(block as *mut [u8; BLCKSZ]) };
-    crate::write::PageSetChecksumInplace(page, tag.blockNum);
+    let tag = with(|lb| lb.descs[local_bufid(buffer)].tag());
     let reln = RelFileLocatorBackend {
         locator: RelFileLocator::new(tag.spcOid, tag.dbOid, tag.relNumber),
         backend: init_small::globals::MyProcNumber(),
@@ -376,13 +384,16 @@ pub(crate) fn FlushLocalBuffer(buffer: Buffer) -> PgResult<()> {
     let io_start = pgstat_prepare_io_time(crate::gucs::track_io_timing());
     // Local buffers are this thread's private blocks (the debug_assert above
     // is the pin), so an exclusive-image chunk is exactly right here.
-    smgr_seams::smgr_write::call(
-        reln,
-        tag.forkNum,
-        tag.blockNum,
-        types_storage::WriteChunk::from_slice(&page[..]),
-        false,
-    )?;
+    with_local_block_mut(buffer, |page| {
+        crate::write::PageSetChecksumInplace(page, tag.blockNum);
+        smgr_seams::smgr_write::call(
+            reln,
+            tag.forkNum,
+            tag.blockNum,
+            types_storage::WriteChunk::from_slice(&page[..]),
+            false,
+        )
+    })?;
     pgstat_count_io_op_time(
         IOObject::TempRelation,
         IOContext::IOCONTEXT_NORMAL,
@@ -398,7 +409,7 @@ pub(crate) fn FlushLocalBuffer(buffer: Buffer) -> PgResult<()> {
 
 pub(crate) fn GetLocalVictimBuffer() -> PgResult<Buffer> {
     resowner::ResourceOwnerEnlarge(resowner::CurrentResourceOwner())?;
-    let buffer = with(|lb| {
+    let found = with(|lb| -> PgResult<Option<Buffer>> {
         let n = lb.descs.len() as i32;
         let mut trycounter = n;
         loop {
@@ -414,30 +425,27 @@ pub(crate) fn GetLocalVictimBuffer() -> PgResult<Buffer> {
                     set_state(desc, state - BUF_USAGECOUNT_ONE);
                     trycounter = n;
                 } else {
-                    pin_local(lb, victim as usize, false);
-                    break Ok(BufferDescriptorGetBuffer(desc));
+                    pin_local(lb, victim as usize, false)?;
+                    break Ok(Some(BufferDescriptorGetBuffer(desc)));
                 }
             } else {
                 trycounter -= 1;
                 if trycounter == 0 {
-                    break Err(());
+                    break Ok(None);
                 }
             }
         }
-    });
-    let buffer = match buffer {
-        Ok(b) => b,
-        Err(()) => {
-            ereport(ERROR)
-                .errcode(ERRCODE_INSUFFICIENT_RESOURCES)
-                .errmsg("no empty local buffer available")
-                .finish(ErrorLocation::new(
-                    file!(),
-                    line!() as i32,
-                    "GetLocalVictimBuffer",
-                ))?;
-            unreachable!("ERROR reported");
-        }
+    })?;
+    let Some(buffer) = found else {
+        ereport(ERROR)
+            .errcode(ERRCODE_INSUFFICIENT_RESOURCES)
+            .errmsg("no empty local buffer available")
+            .finish(ErrorLocation::new(
+                file!(),
+                line!() as i32,
+                "GetLocalVictimBuffer",
+            ))?;
+        unreachable!("ERROR reported");
     };
 
     let id = local_bufid(buffer);
@@ -496,8 +504,8 @@ fn InvalidateLocalBuffer(buffer: Buffer, check_unreferenced: bool) -> PgResult<(
         }
         let removed = lb.hash.remove(&tag);
         assert!(removed.is_some(), "local buffer hash table corrupted");
-        // SAFETY: single-threaded local descriptor.
-        unsafe { desc.set_tag(cleared_buftag()) };
+        // Single-threaded local descriptor.
+        desc.set_tag(cleared_buftag());
         let mut state = state_of(desc);
         state &= !(BUF_FLAG_MASK | BUF_USAGECOUNT_MASK);
         set_state(desc, state);
@@ -616,7 +624,7 @@ pub(crate) fn FlushRelationLocalBuffers(rlocator: RelFileLocator) -> PgResult<()
             && state & (BM_VALID | BM_DIRTY) == (BM_VALID | BM_DIRTY)
         {
             resowner::ResourceOwnerEnlarge(resowner::CurrentResourceOwner())?;
-            PinLocalBuffer(buffer, false);
+            PinLocalBuffer(buffer, false)?;
             // local_buffer_write_error_callback (bufmgr.c:4979, :6232) for
             // the duration of the flush, applied on propagation.
             let flushed = FlushLocalBuffer(buffer);
@@ -661,8 +669,8 @@ pub(crate) fn ExtendBufferedRelLocal(
 
     for slot in buffers.iter_mut().take(extend_by as usize) {
         *slot = GetLocalVictimBuffer()?;
-        // SAFETY: pinned, tag-invalid victim block owned by this thread.
-        unsafe { core::ptr::write_bytes(local_block_ptr(*slot), 0, BLCKSZ) };
+        // Pinned, tag-invalid victim block owned by this thread.
+        crate::ops::zero_buffer_page(*slot);
     }
 
     let first_block = smgr_seams::smgr_nblocks::call(smgr, fork)?;
@@ -705,7 +713,7 @@ pub(crate) fn ExtendBufferedRelLocal(
                 set_state(desc, state & !BM_VALID);
                 BufferDescriptorGetBuffer(desc)
             });
-            PinLocalBuffer(existing_buf, false);
+            PinLocalBuffer(existing_buf, false)?;
             buffers[i] = existing_buf;
         } else {
             with(|lb| {
@@ -713,8 +721,8 @@ pub(crate) fn ExtendBufferedRelLocal(
                 let desc = &lb.descs[id];
                 let state = state_of(desc);
                 debug_assert!(state & (BM_VALID | BM_TAG_VALID | BM_DIRTY | BM_JUST_DIRTIED) == 0);
-                // SAFETY: single-threaded local descriptor; only our pin.
-                unsafe { desc.set_tag(tag) };
+                // Single-threaded local descriptor; only our pin.
+                desc.set_tag(tag);
                 set_state(desc, state | BM_TAG_VALID | BUF_USAGECOUNT_ONE);
                 lb.hash.insert(tag, id as i32);
             });
@@ -777,7 +785,7 @@ fn get_local_buffer_storage(lb: &mut LocalBufs) -> PgResult<*mut u8> {
         num_bufs = num_bufs.min(MAX_ALLOC_SIZE / BLCKSZ);
         let size = num_bufs * BLCKSZ;
         let layout = core::alloc::Layout::from_size_align(size, PG_IO_ALIGN_SIZE)
-            .expect("local buffer chunk layout");
+            .map_err(|_| Box::new(cx.mcx().oom(size + PALLOC_ALIGNED_EXTRA_BYTES)))?;
         // The chunk lives for the session (C never frees it): the context's
         // teardown reclaims it wholesale.
         // A refusal reports C's request size: MemoryContextAllocAligned asks
@@ -794,8 +802,12 @@ fn get_local_buffer_storage(lb: &mut LocalBufs) -> PgResult<*mut u8> {
         lb.next_buf_in_block = 0;
         lb.num_bufs_in_block = num_bufs;
     }
-    // SAFETY: in-bounds offset within the chunk sized above.
-    let this_buf = unsafe { lb.cur_block.add(lb.next_buf_in_block * BLCKSZ) };
+    let offset = lb.next_buf_in_block * BLCKSZ;
+    debug_assert!(offset < lb.num_bufs_in_block * BLCKSZ);
+    // In-bounds offset within the chunk sized above; wrapping_add performs the
+    // same address arithmetic as `add` without an unsafe block (the debug
+    // assert pins the in-bounds invariant).
+    let this_buf = lb.cur_block.wrapping_add(offset);
     lb.next_buf_in_block += 1;
     lb.total_bufs_allocated += 1;
     Ok(this_buf)
@@ -835,7 +847,8 @@ pub fn AtProcExit_LocalBuffers() {
     LOCAL.with(|l| {
         // SAFETY: one backend = one thread, at its exit; the slices were made
         // by Box::leak in init_local_buffers and are unreachable after take().
-        if let Some(lb) = unsafe { (*l.get()).take() } {
+        let lb = l.borrow_mut().take();
+        if let Some(lb) = lb {
             unsafe {
                 drop(Box::from_raw(core::ptr::from_ref(lb.descs).cast_mut()));
                 drop(Box::from_raw(core::ptr::from_ref(lb.blocks).cast_mut()));

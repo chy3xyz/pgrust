@@ -49,7 +49,7 @@ fn evict_unpinned_buffer_internal(desc: &BufferDesc, buf_state: u32) -> PgResult
         return Ok((false, buffer_flushed));
     }
 
-    PinBuffer_Locked(desc); // releases the header lock
+    PinBuffer_Locked(desc)?; // releases the header lock
 
     let result = (|| -> PgResult<bool> {
         // If it was dirty, try to clean it once.

@@ -3684,10 +3684,10 @@
     },
     "crates/backend/storage/buffer/bufmgr": {
       "files": 24,
-      "panic": 7,
+      "panic": 4,
       "unimplemented_todo": 0,
-      "unsafe_count": 114,
-      "unwrap_expect": 26
+      "unsafe_count": 61,
+      "unwrap_expect": 4
     },
     "crates/backend/storage/buffer/bufmgr_seams": {
       "files": 2,
@@ -6608,9 +6608,9 @@
   "totals": {
     "crates": 942,
     "files": 4440,
-    "panic": 1156,
+    "panic": 1153,
     "unimplemented_todo": 0,
-    "unsafe_count": 16171,
-    "unwrap_expect": 14608
+    "unsafe_count": 16118,
+    "unwrap_expect": 14586
   }
 }

@@ -131,22 +131,20 @@ pub fn drain_own() {
 pub fn uring_set_io_wref(buffer: Buffer, aio_index: u32, generation: u64) {
     let desc = GetBufferDescriptor(buffer - 1);
     let st = LockBufHdr(desc);
-    // SAFETY: header lock held.
-    unsafe {
-        desc.set_io_wref(PgAioWaitRef {
-            aio_index,
-            generation_upper: (generation >> 32) as u32,
-            generation_lower: generation as u32,
-        })
-    };
+    // Header lock held; io_wref is atomic.
+    desc.set_io_wref(PgAioWaitRef {
+        aio_index,
+        generation_upper: (generation >> 32) as u32,
+        generation_lower: generation as u32,
+    });
     UnlockBufHdr(desc, st);
 }
 
 pub fn uring_clear_io_wref(buffer: Buffer) {
     let desc = GetBufferDescriptor(buffer - 1);
     let st = LockBufHdr(desc);
-    // SAFETY: header lock held.
-    unsafe { desc.set_io_wref(PgAioWaitRef::default()) };
+    // Header lock held; io_wref is atomic.
+    desc.set_io_wref(PgAioWaitRef::default());
     UnlockBufHdr(desc, st);
 }
 

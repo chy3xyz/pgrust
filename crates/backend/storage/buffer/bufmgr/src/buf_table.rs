@@ -1,3 +1,7 @@
+use core::alloc::Layout;
+use core::cell::UnsafeCell;
+use std::sync::OnceLock;
+
 use lwlock::{main_lock, LWLock, BUFFER_MAPPING_LWLOCK_OFFSET, NUM_BUFFER_PARTITIONS};
 use types_error::{ErrorLocation, PgResult, ERROR};
 use types_hash::hsearch::{HASHCTL, HASH_DIRSIZE};
@@ -10,6 +14,7 @@ use types_storage::buf::buftag;
 // under the exclusive partition lock. External behavior (tag equality, insert
 // collision return, delete error surface, partition-lock contract) is C-exact.
 #[repr(C)]
+#[derive(Clone, Copy)]
 struct BufferLookupEnt {
     key: buftag,
     id: i32,
@@ -21,33 +26,142 @@ const _: () = assert!(core::mem::size_of::<BufferLookupEnt>() == 24);
 // blockNum assert is load-bearing for this sentinel (C asserts it too).
 const EMPTY_BLOCK: u32 = types_core::InvalidBlockNumber;
 
+/// Owns one partition's 24-byte entry array. Its allocation is 64-byte
+/// aligned (preserving the original cache-line alignment), sized for `cap`
+/// slots, and freed on drop; a failed allocation leaves no partial state
+/// behind.
+struct EntryArray {
+    ptr: *mut BufferLookupEnt,
+    cap: usize,
+    layout: Layout,
+}
+
+/// Fallible layout for an aligned entry array. `Layout::array` can fail for
+/// an absurd capacity; callers surface it as the same OOM error C reports for
+/// a refused allocator request rather than panicking.
+fn entries_layout(cap: usize) -> Option<Layout> {
+    Layout::array::<BufferLookupEnt>(cap)
+        .ok()?
+        .align_to(64)
+        .ok()
+}
+
+impl EntryArray {
+    /// Allocates an empty partition array of `cap` slots, or `None` if the
+    /// layout is invalid or the allocator refuses (C: NULL from the table's
+    /// allocator; callers raise dynahash's ERRCODE_OUT_OF_MEMORY surfaces).
+    fn alloc_empty(cap: usize) -> Option<EntryArray> {
+        let layout = entries_layout(cap)?;
+        // SAFETY: layout is non-zero; entries are plain-old-data and every
+        // slot is initialized to the EMPTY_BLOCK sentinel below before the
+        // array is published.
+        unsafe {
+            let ptr = std::alloc::alloc(layout) as *mut BufferLookupEnt;
+            if ptr.is_null() {
+                return None;
+            }
+            for ent in core::slice::from_raw_parts_mut(ptr, cap) {
+                ent.key.blockNum = EMPTY_BLOCK;
+            }
+            Some(EntryArray { ptr, cap, layout })
+        }
+    }
+
+    fn as_slice(&self) -> &[BufferLookupEnt] {
+        // SAFETY: ptr was allocated for `cap` initialized entries and lives
+        // as long as `self`; shared access is serialized by the partition lock
+        // (or postmaster-only crash reset with all children dead).
+        unsafe { core::slice::from_raw_parts(self.ptr, self.cap) }
+    }
+
+    fn as_mut_slice(&mut self) -> &mut [BufferLookupEnt] {
+        // SAFETY: ptr was allocated for `cap` initialized entries and is
+        // borrowed mutably through &mut self.
+        unsafe { core::slice::from_raw_parts_mut(self.ptr, self.cap) }
+    }
+}
+
+impl Drop for EntryArray {
+    fn drop(&mut self) {
+        // SAFETY: ptr came from `std::alloc::alloc(self.layout)` and is
+        // deallocated exactly once by this owning Drop.
+        unsafe { std::alloc::dealloc(self.ptr as *mut u8, self.layout) };
+    }
+}
+
 struct Partition {
-    entries: *mut BufferLookupEnt,
+    entries: EntryArray,
     mask: u32,
     count: u32,
     grow_at: u32,
 }
 
-// SAFETY(Sync): partition contents are read under the shared partition LWLock
-// and mutated (including grow/realloc) only under the exclusive partition
-// LWLock — the same serialization contract the dynahash table relied on.
-// Published once at startup, then plain loads (C global).
-static PARTITIONS: core::sync::atomic::AtomicPtr<Partition> =
-    core::sync::atomic::AtomicPtr::new(core::ptr::null_mut());
+impl Partition {
+    fn entries(&self) -> &[BufferLookupEnt] {
+        self.entries.as_slice()
+    }
+
+    /// Exclusive partition lock (or postmaster-only crash reset) required.
+    fn entries_mut(&mut self) -> &mut [BufferLookupEnt] {
+        self.entries.as_mut_slice()
+    }
+}
+
+/// The partition table is published once at startup; per-partition LWLocks
+/// serialize all post-publication access. Each cell is only borrowed as `&mut`
+/// while its partition's exclusive lock is held (or during the single-threaded
+/// crash reset), so distinct partitions never alias exclusive borrows.
+struct PartitionTable {
+    parts: Box<[UnsafeCell<Partition>]>,
+}
+
+// SAFETY(Send+Sync): every access to a Partition after publication happens
+// under that index's partition LWLock (shared read / exclusive mutate), or in
+// the postmaster-only crash reset after all children are dead. The raw entry
+// allocation has no thread affinity; the lock protocol is the exclusion.
+unsafe impl Send for PartitionTable {}
+unsafe impl Sync for PartitionTable {}
+
+static PARTITIONS: OnceLock<PartitionTable> = OnceLock::new();
 
 #[inline]
-fn partitions() -> *mut Partition {
-    let p = PARTITIONS.load(core::sync::atomic::Ordering::Relaxed);
-    if p.is_null() {
-        table_uninit();
+fn partitions() -> &'static PartitionTable {
+    match PARTITIONS.get() {
+        Some(p) => p,
+        None => table_uninit(),
     }
-    p
 }
 
 #[cold]
 #[inline(never)]
 fn table_uninit() -> ! {
     panic!("bufmgr: InitBufTable (buf_table.c) not called")
+}
+
+#[inline]
+fn partition_index(hashcode: u32) -> usize {
+    (hashcode % NUM_BUFFER_PARTITIONS as u32) as usize
+}
+
+/// Shared view of the partition selected by `hashcode`; caller holds that
+/// partition's LWLock (shared or exclusive).
+#[inline]
+fn partition_shared(hashcode: u32) -> &'static Partition {
+    let cell = &partitions().parts[partition_index(hashcode)];
+    // SAFETY: caller holds at least the shared partition LWLock, excluding the
+    // exclusive-lock mutation/grow path; the table is process-lifetime.
+    unsafe { &*cell.get() }
+}
+
+/// Exclusive view of the partition selected by `hashcode`; caller holds that
+/// partition's LWLock exclusively (or is the postmaster-only crash reset).
+#[inline]
+fn partition_exclusive(hashcode: u32) -> &'static mut Partition {
+    let cell = &partitions().parts[partition_index(hashcode)];
+    // SAFETY: caller holds the exclusive partition LWLock, so no other
+    // reference to this partition exists; distinct indices have distinct
+    // cells/locks.
+    unsafe { &mut *cell.get() }
 }
 
 #[cold]
@@ -71,20 +185,13 @@ pub(crate) static ENTRIES_ALLOC_FAIL: core::sync::atomic::AtomicBool =
 /// caller holds that partition's lock.
 #[cfg(test)]
 pub(crate) fn partition_fill(hashcode: u32) -> (u32, u32) {
-    // SAFETY: partition lock held by the caller; index in range.
-    unsafe {
-        let part = &*partition_for(hashcode);
-        (part.count, part.grow_at)
-    }
+    let part = partition_shared(hashcode);
+    (part.count, part.grow_at)
 }
 
 /// `None` when the allocator refuses (C: a NULL from the table's allocator;
 /// the callers raise dynahash's ERRCODE_OUT_OF_MEMORY surfaces, never panic).
-fn alloc_entries(cap: usize) -> Option<*mut BufferLookupEnt> {
-    let layout = core::alloc::Layout::array::<BufferLookupEnt>(cap)
-        .unwrap()
-        .align_to(64)
-        .unwrap();
+fn alloc_entries(cap: usize) -> Option<EntryArray> {
     let refused = {
         #[cfg(test)]
         {
@@ -95,29 +202,10 @@ fn alloc_entries(cap: usize) -> Option<*mut BufferLookupEnt> {
             false
         }
     };
-    let p = if refused {
-        core::ptr::null_mut()
-    } else {
-        // SAFETY: layout is non-zero; entries are plain-old-data.
-        unsafe { std::alloc::alloc(layout) as *mut BufferLookupEnt }
-    };
-    if p.is_null() {
+    if refused {
         return None;
     }
-    for i in 0..cap {
-        // SAFETY: i < cap, freshly allocated.
-        unsafe { (*p.add(i)).key.blockNum = EMPTY_BLOCK };
-    }
-    Some(p)
-}
-
-fn free_entries(p: *mut BufferLookupEnt, cap: usize) {
-    let layout = core::alloc::Layout::array::<BufferLookupEnt>(cap)
-        .unwrap()
-        .align_to(64)
-        .unwrap();
-    // SAFETY: p came from alloc_entries(cap) with this exact layout.
-    unsafe { std::alloc::dealloc(p as *mut u8, layout) };
+    EntryArray::alloc_empty(cap)
 }
 
 // C sizeof(BufferLookupEnt) (buf_table.c:27): BufferTag (5 * 4) + int id.
@@ -146,48 +234,40 @@ pub fn InitBufTable(size: i32) -> PgResult<()> {
 
     let cap = partition_cap_for(size);
     let nparts = NUM_BUFFER_PARTITIONS as usize;
-    let layout = core::alloc::Layout::array::<Partition>(nparts).unwrap();
-    // SAFETY: non-zero layout; fields initialized below before publication.
-    let parts = unsafe { std::alloc::alloc(layout) } as *mut Partition;
-    if parts.is_null() {
-        // shmem.c:466-471 ShmemInitStruct: the table's directory block.
-        return Err(oom_error(
+    let layout = Layout::array::<Partition>(nparts)
+        .map_err(|_| oom_error("out of memory".to_string(), "InitBufTable"))?;
+    let mut parts: Vec<UnsafeCell<Partition>> = Vec::new();
+    parts.try_reserve_exact(nparts).map_err(|_| {
+        oom_error(
             format!(
                 "not enough shared memory for data structure \"Shared Buffer Lookup Table\" ({} bytes requested)",
                 layout.size()
             ),
             "InitBufTable",
-        ));
-    }
-    for i in 0..nparts {
-        // dynahash.c:610-617 hash_create: the preallocated element pool.
+        )
+    })?;
+    for _ in 0..nparts {
+        // dynahash.c:610-617 hash_create: the preallocated element pool. A
+        // failure drops the `parts` built so far (freeing every EntryArray).
         let Some(entries) = alloc_entries(cap) else {
             return Err(oom_error("out of memory".to_string(), "InitBufTable"));
         };
-        // SAFETY: i < nparts, freshly allocated.
-        unsafe {
-            core::ptr::write(
-                parts.add(i),
-                Partition {
-                    entries,
-                    mask: (cap - 1) as u32,
-                    count: 0,
-                    grow_at: (cap - cap / 4) as u32,
-                },
-            );
-        }
+        parts.push(UnsafeCell::new(Partition {
+            entries,
+            mask: (cap - 1) as u32,
+            count: 0,
+            grow_at: (cap - cap / 4) as u32,
+        }));
     }
-    assert!(
-        PARTITIONS
-            .compare_exchange(
-                core::ptr::null_mut(),
-                parts,
-                core::sync::atomic::Ordering::Release,
-                core::sync::atomic::Ordering::Relaxed
-            )
-            .is_ok(),
-        "bufmgr: buffer lookup table initialized twice"
-    );
+    let table = PartitionTable {
+        parts: parts.into_boxed_slice(),
+    };
+    if PARTITIONS.set(table).is_err() {
+        return Err(Box::new(
+            types_error::PgError::new(ERROR, "bufmgr: buffer lookup table initialized twice")
+                .with_error_location(ErrorLocation::new(file!(), line!() as i32, "InitBufTable")),
+        ));
+    }
     Ok(())
 }
 
@@ -205,16 +285,22 @@ const FX_K: u64 = 0x517c_c1b7_2722_0a95;
 
 #[inline]
 pub fn BufTableHashCode(tag: &buftag) -> u32 {
-    // SAFETY: buftag is repr(C), 20 bytes, no padding (size-asserted in
-    // types_storage); reads are within the object.
-    let (a, b, c) = unsafe {
-        let p = tag as *const buftag as *const u8;
-        (
-            core::ptr::read_unaligned(p as *const u64),
-            core::ptr::read_unaligned(p.add(8) as *const u64),
-            core::ptr::read_unaligned(p.add(16) as *const u32) as u64,
-        )
-    };
+    // Serialize the repr(C) tag fields in memory order (five native-endian
+    // u32s, size-asserted in types_storage) without raw-pointer reads; this
+    // is byte-identical to reading the 20 bytes unaligned on every target.
+    let mut raw = [0u8; 20];
+    raw[0..4].copy_from_slice(&tag.spcOid.to_ne_bytes());
+    raw[4..8].copy_from_slice(&tag.dbOid.to_ne_bytes());
+    raw[8..12].copy_from_slice(&tag.relNumber.to_ne_bytes());
+    raw[12..16].copy_from_slice(&(tag.forkNum as i32).to_ne_bytes());
+    raw[16..20].copy_from_slice(&tag.blockNum.to_ne_bytes());
+    let a = u64::from_ne_bytes([
+        raw[0], raw[1], raw[2], raw[3], raw[4], raw[5], raw[6], raw[7],
+    ]);
+    let b = u64::from_ne_bytes([
+        raw[8], raw[9], raw[10], raw[11], raw[12], raw[13], raw[14], raw[15],
+    ]);
+    let c = u32::from_ne_bytes([raw[16], raw[17], raw[18], raw[19]]) as u64;
     let mut h = a.wrapping_mul(FX_K);
     h = (h.rotate_left(5) ^ b).wrapping_mul(FX_K);
     h = (h.rotate_left(5) ^ c).wrapping_mul(FX_K);
@@ -237,15 +323,7 @@ pub fn BufMappingPartitionLock(hashcode: u32) -> &'static LWLock {
     }
     // SAFETY: base points at MainLWLockArray[BUFFER_MAPPING_LWLOCK_OFFSET..],
     // NUM_BUFFER_PARTITIONS entries, process lifetime; index is in range.
-    unsafe { &(*base.add((hashcode % NUM_BUFFER_PARTITIONS as u32) as usize)).lock }
-}
-
-#[inline]
-fn partition_for(hashcode: u32) -> *mut Partition {
-    // Same partition selection as the lock above — the lock covers exactly
-    // this partition's slots.
-    // SAFETY: index < NUM_BUFFER_PARTITIONS, table published at init.
-    unsafe { partitions().add((hashcode % NUM_BUFFER_PARTITIONS as u32) as usize) }
+    unsafe { &(*base.add(partition_index(hashcode))).lock }
 }
 
 // Slot placement uses the hash bits above the 7 partition bits so a
@@ -259,36 +337,30 @@ fn ideal_slot(hashcode: u32, mask: u32) -> u32 {
 /// locks are taken — and unlike dynahash there are no freelist spinlocks a
 /// crashed backend could have died holding.
 pub(crate) fn BufTableResetAfterCrash() {
-    let parts = partitions();
-    for i in 0..NUM_BUFFER_PARTITIONS as usize {
-        // SAFETY: single-threaded crash choreography; i in range.
-        unsafe {
-            let part = &mut *parts.add(i);
-            for s in 0..=part.mask as usize {
-                (*part.entries.add(s)).key.blockNum = EMPTY_BLOCK;
-            }
-            part.count = 0;
+    for i in 0..NUM_BUFFER_PARTITIONS as u32 {
+        let part = partition_exclusive(i);
+        for ent in part.entries_mut() {
+            ent.key.blockNum = EMPTY_BLOCK;
         }
+        part.count = 0;
     }
 }
 
 /// Caller holds the partition lock (shared or better).
 pub fn BufTableLookup(tag: &buftag, hashcode: u32) -> PgResult<i32> {
-    // SAFETY: shared partition lock excludes writers to this partition.
-    unsafe {
-        let part = &*partition_for(hashcode);
-        let mask = part.mask;
-        let mut slot = ideal_slot(hashcode, mask);
-        loop {
-            let ent = &*part.entries.add(slot as usize);
-            if ent.key.blockNum == EMPTY_BLOCK {
-                return Ok(-1);
-            }
-            if ent.key == *tag {
-                return Ok(ent.id);
-            }
-            slot = (slot + 1) & mask;
+    let part = partition_shared(hashcode);
+    let entries = part.entries();
+    let mask = part.mask;
+    let mut slot = ideal_slot(hashcode, mask);
+    loop {
+        let ent = &entries[slot as usize];
+        if ent.key.blockNum == EMPTY_BLOCK {
+            return Ok(-1);
         }
+        if ent.key == *tag {
+            return Ok(ent.id);
+        }
+        slot = (slot + 1) & mask;
     }
 }
 
@@ -296,21 +368,20 @@ pub fn BufTableLookup(tag: &buftag, hashcode: u32) -> PgResult<i32> {
 pub fn BufTableInsert(tag: &buftag, hashcode: u32, buf_id: i32) -> PgResult<i32> {
     debug_assert!(buf_id >= 0);
     debug_assert!(tag.blockNum != types_core::InvalidBlockNumber);
-    // SAFETY: exclusive partition lock — sole accessor of this partition.
-    unsafe {
-        let part = &mut *partition_for(hashcode);
-        if part.count + 1 > part.grow_at {
-            grow(part)?;
-        }
-        let mask = part.mask;
-        let mut slot = ideal_slot(hashcode, mask);
+    let part = partition_exclusive(hashcode);
+    if part.count + 1 > part.grow_at {
+        grow(part)?;
+    }
+    let mask = part.mask;
+    let mut slot = ideal_slot(hashcode, mask);
+    {
+        let entries = part.entries_mut();
         loop {
-            let ent = &mut *part.entries.add(slot as usize);
+            let ent = &mut entries[slot as usize];
             if ent.key.blockNum == EMPTY_BLOCK {
                 ent.key = *tag;
                 ent.id = buf_id;
-                part.count += 1;
-                return Ok(-1);
+                break;
             }
             if ent.key == *tag {
                 return Ok(ent.id);
@@ -318,6 +389,8 @@ pub fn BufTableInsert(tag: &buftag, hashcode: u32, buf_id: i32) -> PgResult<i32>
             slot = (slot + 1) & mask;
         }
     }
+    part.count += 1;
+    Ok(-1)
 }
 
 /// Doubles the partition. A refused allocation leaves the partition exactly
@@ -327,32 +400,33 @@ pub fn BufTableInsert(tag: &buftag, hashcode: u32, buf_id: i32) -> PgResult<i32>
 /// abort path (LWLockReleaseAll), as after C's longjmp.
 #[cold]
 #[inline(never)]
-unsafe fn grow(part: &mut Partition) -> PgResult<()> {
+fn grow(part: &mut Partition) -> PgResult<()> {
     let new_cap = (part.mask as usize + 1) * 2;
-    let Some(new_entries) = alloc_entries(new_cap) else {
+    let Some(mut new_entries) = alloc_entries(new_cap) else {
         return Err(oom_error(
             "out of shared memory".to_string(),
             "BufTableInsert",
         ));
     };
-    // SAFETY: caller holds the exclusive partition lock.
-    unsafe { rehash_into(part, new_entries, new_cap) };
+    rehash_into(part, new_entries.as_mut_slice(), new_cap);
+    let old = core::mem::replace(&mut part.entries, new_entries);
+    drop(old);
     Ok(())
 }
 
 /// Moves every entry of `part` into `new_entries` (`new_cap` slots, empty)
-/// and frees the old array. Exclusive partition lock held.
-unsafe fn rehash_into(part: &mut Partition, new_entries: *mut BufferLookupEnt, new_cap: usize) {
-    let old_cap = part.mask as usize + 1;
+/// and updates the partition metadata; the old array is freed by dropping the
+/// EntryArray returned from `core::mem::replace`. Exclusive partition lock
+/// held.
+fn rehash_into(part: &mut Partition, new_entries: &mut [BufferLookupEnt], new_cap: usize) {
     let new_mask = (new_cap - 1) as u32;
-    for s in 0..old_cap {
-        let ent = &*part.entries.add(s);
+    for ent in part.entries() {
         if ent.key.blockNum == EMPTY_BLOCK {
             continue;
         }
         let mut slot = ideal_slot(BufTableHashCode(&ent.key), new_mask);
         loop {
-            let dst = &mut *new_entries.add(slot as usize);
+            let dst = &mut new_entries[slot as usize];
             if dst.key.blockNum == EMPTY_BLOCK {
                 dst.key = ent.key;
                 dst.id = ent.id;
@@ -361,8 +435,6 @@ unsafe fn rehash_into(part: &mut Partition, new_entries: *mut BufferLookupEnt, n
             slot = (slot + 1) & new_mask;
         }
     }
-    free_entries(part.entries, old_cap);
-    part.entries = new_entries;
     part.mask = new_mask;
     part.grow_at = (new_cap - new_cap / 4) as u32;
 }
@@ -371,25 +443,23 @@ unsafe fn rehash_into(part: &mut Partition, new_entries: *mut BufferLookupEnt, n
 /// `old_id`; it names `new_id` afterwards. False when no such entry exists
 /// (the caller reports hash table corruption). Exclusive partition lock held.
 pub(crate) fn BufTableSetId(tag: &buftag, hashcode: u32, old_id: i32, new_id: i32) -> bool {
-    // SAFETY: exclusive partition lock — sole accessor of this partition.
-    unsafe {
-        let part = &mut *partition_for(hashcode);
-        let mask = part.mask;
-        let mut slot = ideal_slot(hashcode, mask);
-        loop {
-            let ent = &mut *part.entries.add(slot as usize);
-            if ent.key.blockNum == EMPTY_BLOCK {
+    let part = partition_exclusive(hashcode);
+    let mask = part.mask;
+    let entries = part.entries_mut();
+    let mut slot = ideal_slot(hashcode, mask);
+    loop {
+        let ent = &mut entries[slot as usize];
+        if ent.key.blockNum == EMPTY_BLOCK {
+            return false;
+        }
+        if ent.key == *tag {
+            if ent.id != old_id {
                 return false;
             }
-            if ent.key == *tag {
-                if ent.id != old_id {
-                    return false;
-                }
-                ent.id = new_id;
-                return true;
-            }
-            slot = (slot + 1) & mask;
+            ent.id = new_id;
+            return true;
         }
+        slot = (slot + 1) & mask;
     }
 }
 
@@ -407,21 +477,20 @@ pub(crate) fn BufTableShrinkToFit(size: i32) -> PgResult<u32> {
             lwlock::LW_EXCLUSIVE,
             init_small::globals::MyProcNumber(),
         )?;
-        // SAFETY: exclusive lock on partition i (hashcode i selects it).
-        unsafe {
-            let part = &mut *partition_for(i);
-            loop {
-                let cap = part.mask as usize + 1;
-                let half = cap / 2;
-                if half < floor || part.count as usize * 4 >= cap {
-                    break;
-                }
-                let Some(new_entries) = alloc_entries(half) else {
-                    break;
-                };
-                rehash_into(part, new_entries, half);
-                halvings += 1;
+        let part = partition_exclusive(i);
+        loop {
+            let cap = part.mask as usize + 1;
+            let half = cap / 2;
+            if half < floor || part.count as usize * 4 >= cap {
+                break;
             }
+            let Some(mut new_entries) = alloc_entries(half) else {
+                break;
+            };
+            rehash_into(part, new_entries.as_mut_slice(), half);
+            let old = core::mem::replace(&mut part.entries, new_entries);
+            drop(old);
+            halvings += 1;
         }
         lwlock::LWLockRelease(lock)?;
     }
@@ -431,23 +500,20 @@ pub(crate) fn BufTableShrinkToFit(size: i32) -> PgResult<u32> {
 /// Test probe: total slots across all partitions.
 #[cfg(test)]
 pub(crate) fn total_capacity() -> usize {
-    // SAFETY: racy read of partition masks is fine for a quiescent test.
-    unsafe {
-        (0..NUM_BUFFER_PARTITIONS as usize)
-            .map(|i| (*partitions().add(i)).mask as usize + 1)
-            .sum()
-    }
+    (0..NUM_BUFFER_PARTITIONS as u32)
+        .map(|i| partition_shared(i).mask as usize + 1)
+        .sum()
 }
 
 /// Caller holds the partition lock exclusively.
 pub fn BufTableDelete(tag: &buftag, hashcode: u32) -> PgResult<()> {
-    // SAFETY: exclusive partition lock — sole accessor of this partition.
-    unsafe {
-        let part = &mut *partition_for(hashcode);
-        let mask = part.mask;
-        let mut slot = ideal_slot(hashcode, mask);
+    let part = partition_exclusive(hashcode);
+    let mask = part.mask;
+    let mut slot = ideal_slot(hashcode, mask);
+    {
+        let entries = part.entries_mut();
         loop {
-            let ent = &*part.entries.add(slot as usize);
+            let ent = &entries[slot as usize];
             if ent.key.blockNum == EMPTY_BLOCK {
                 return Err(Box::new(
                     types_error::PgError::new(ERROR, "shared buffer hash table corrupted")
@@ -470,18 +536,70 @@ pub fn BufTableDelete(tag: &buftag, hashcode: u32) -> PgResult<()> {
         let mut j = slot;
         loop {
             j = (j + 1) & mask;
-            let ent = &*part.entries.add(j as usize);
+            let ent = &entries[j as usize];
             if ent.key.blockNum == EMPTY_BLOCK {
                 break;
             }
             let ideal = ideal_slot(BufTableHashCode(&ent.key), mask);
             if (j.wrapping_sub(ideal) & mask) >= (j.wrapping_sub(hole) & mask) {
-                *part.entries.add(hole as usize) = core::ptr::read(part.entries.add(j as usize));
+                let moved = entries[j as usize];
+                entries[hole as usize] = moved;
                 hole = j;
             }
         }
-        (*part.entries.add(hole as usize)).key.blockNum = EMPTY_BLOCK;
-        part.count -= 1;
-        Ok(())
+        entries[hole as usize].key.blockNum = EMPTY_BLOCK;
+    }
+    part.count -= 1;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The safe field-serialized hash must equal the original C-layout raw
+    /// byte reads (five native-endian u32s, no padding) for every tag shape.
+    #[test]
+    fn hash_matches_c_layout_raw_reads() {
+        let tags = [
+            buftag {
+                spcOid: 1663,
+                dbOid: 5,
+                relNumber: 16_384,
+                forkNum: types_core::ForkNumber::MAIN_FORKNUM,
+                blockNum: 42,
+            },
+            buftag {
+                spcOid: 0xDEAD_BEEF,
+                dbOid: 0,
+                relNumber: 0xFFFF_FFFF,
+                forkNum: types_core::ForkNumber::INIT_FORKNUM,
+                blockNum: 0xFFFF_FFFE,
+            },
+            buftag {
+                spcOid: 1664,
+                dbOid: 1,
+                relNumber: 12_345,
+                forkNum: types_core::ForkNumber::InvalidForkNumber,
+                blockNum: types_core::InvalidBlockNumber,
+            },
+        ];
+        for tag in tags {
+            // SAFETY: buftag is repr(C), 20 bytes with no padding
+            // (types_storage size-asserts it); reads stay inside the object.
+            let (a, b, c) = unsafe {
+                let p = &tag as *const buftag as *const u8;
+                (
+                    core::ptr::read_unaligned(p as *const u64),
+                    core::ptr::read_unaligned(p.add(8) as *const u64),
+                    core::ptr::read_unaligned(p.add(16) as *const u32) as u64,
+                )
+            };
+            let mut expected = a.wrapping_mul(FX_K);
+            expected = (expected.rotate_left(5) ^ b).wrapping_mul(FX_K);
+            expected = (expected.rotate_left(5) ^ c).wrapping_mul(FX_K);
+            let expected = (expected ^ (expected >> 32)) as u32;
+            assert_eq!(BufTableHashCode(&tag), expected, "tag={tag:?}");
+        }
     }
 }

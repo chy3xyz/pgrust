@@ -34,7 +34,11 @@ fn composite_result(
     values: &[Datum],
     nulls: &[bool],
 ) -> PgResult<Datum> {
-    let flinfo = flinfo.unwrap_or_else(|| panic!("{what}: resolved FmgrInfo required"));
+    let Some(flinfo) = flinfo else {
+        return Err(Box::new(PgError::error(format!(
+            "{what}: resolved FmgrInfo required"
+        ))));
+    };
     let expected_desc = fcinfo.rsinfo_mut().and_then(|rsi| rsi.expectedDesc);
     // SAFETY: the executor's expectedDesc remains live for this call.
     let expected = expected_desc.map(|p| unsafe { p.cast().as_ref() });
@@ -43,9 +47,11 @@ fn composite_result(
     if resolved.class != funcapi::TypeFuncClass::Composite {
         return Err(Box::new(PgError::error("return type must be a row type")));
     }
-    let tupdesc = resolved
-        .result_tuple_desc
-        .expect("composite result carries a tupdesc");
+    let Some(tupdesc) = resolved.result_tuple_desc else {
+        return Err(Box::new(PgError::error(format!(
+            "{what}: composite result carries a tupdesc"
+        ))));
+    };
     if tupdesc.natts as usize != values.len() {
         return Err(Box::new(
             PgError::error(format!("{what}: expected {} result columns", values.len()))

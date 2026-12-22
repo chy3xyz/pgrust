@@ -1,6 +1,5 @@
 use types_core::{
-    ForkNumber, BLCKSZ, INVALID_PROC_NUMBER, MAX_FORKNUM, RELPERSISTENCE_PERMANENT,
-    RELPERSISTENCE_UNLOGGED,
+    ForkNumber, BLCKSZ, INVALID_PROC_NUMBER, RELPERSISTENCE_PERMANENT, RELPERSISTENCE_UNLOGGED,
 };
 use types_error::PgResult;
 use types_storage::buf::BufferAccessStrategyType;
@@ -143,8 +142,11 @@ pub fn CreateAndCopyRelationData(
         permanent,
     )?;
 
-    for fork_i in (ForkNumber::MAIN_FORKNUM as i32 + 1)..=(MAX_FORKNUM as i32) {
-        let fork_num = ForkNumber::from_i32(fork_i).expect("fork range");
+    for fork_num in [
+        ForkNumber::FSM_FORKNUM,
+        ForkNumber::VISIBILITYMAP_FORKNUM,
+        ForkNumber::INIT_FORKNUM,
+    ] {
         if smgr_seams::smgr_exists::call(src_key, fork_num)? {
             smgr_seams::smgr_create::call(dst_key, fork_num, false)?;
 

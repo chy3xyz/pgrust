@@ -729,3 +729,40 @@ Verified: `cargo test --locked --offline -p gravity_fn --lib` (81 passed),
 `gravity_pool`, `gravity_driver`, `gravity_hosts_it`, `gravity_lowerv4_it`,
 and `main_main`; `gen-gravity-function-tiers.py --check` and
 `git diff --check` passed.
+
+## W99 bufmgr storage-safety audit (2026-12-23)
+
+Focused audit on branch `swarm/w99-bufmgr-safety` inside
+`crates/backend/storage/buffer/bufmgr` only (doc and baseline changes
+scoped to this section). Full categories, safety arguments, and validation
+are in
+[`docs/production/unsafe-audit-pilot.md`](../production/unsafe-audit-pilot.md).
+
+| Crate | Metric | Before | After | Delta |
+| --- | --- | ---: | ---: | ---: |
+| `crates/backend/storage/buffer/bufmgr` | `unsafe_count` | 114 | 61 | -53 |
+| `crates/backend/storage/buffer/bufmgr` | `unwrap_expect` | 26 | 4 | -22 |
+| `crates/backend/storage/buffer/bufmgr` | `panic` | 7 | 4 | -3 |
+| **Totals** | `unsafe_count` | 16171 | 16118 | -53 |
+| **Totals** | `unwrap_expect` | 14608 | 14586 | -22 |
+| **Totals** | `panic` | 1156 | 1153 | -3 |
+| **Totals** | `unimplemented_todo` | 0 | 0 | 0 |
+
+The reduction converts lock-protected buffer-header/strategy control fields
+to atomics (removing the `UnsafeCell` race hazard and both `unsafe impl
+Sync/Send`), rebuilds the dense buffer lookup table around RAII fallible
+entry arrays with lock-scoped checked slices, replaces local-buffer TLS
+`UnsafeCell` borrowing with `RefCell` and one audited page-borrow closure,
+and propagates pin/owner/checkpoint/IO-wait invariant failures as typed
+`PgResult` errors (with rollback/lock restore and condition-variable cleanup)
+instead of panicking. fsync/WAL-flush error escalation and `PANIC`
+durability semantics are unchanged.
+
+Validation (offline, locked, crate-local): `cargo test --locked --offline
+-p bufmgr` (121 passed), `cargo clippy --locked --offline -p bufmgr --lib
+--no-deps -- -D warnings` (clean), `cargo metadata --locked --no-deps`,
+`git diff --check`, and `security_ratchet.py --check/--update/--check/
+--self-test` (26 checks OK). Baseline diff touches only
+`crates/backend/storage/buffer/bufmgr` (`unsafe_count` 114 -> 61,
+`unwrap_expect` 26 -> 4, `panic` 7 -> 4) and totals (`16171 -> 16118`,
+`14608 -> 14586`, `1156 -> 1153`).
