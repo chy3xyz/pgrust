@@ -2772,6 +2772,11 @@ fn regexp_fmgr_setup() {
 #[test]
 fn table_lanes_publish_like_length_and_fingerprint_tables_per_part() {
     use gravity_hosts::dict::text_hosts::{TableFn, TableSpec};
+    // Forced RE2: a build without libre2 takes the Spencer path, which needs the backend `regexp` seams this
+    // integration binary does not link (all other lanes below are covered by the tests without regexp specs).
+    if !regexp_alt::re2_available() {
+        return;
+    }
     regexp_fmgr_setup();
     for (name, bf, rel) in [
         ("dict", text_fixture(), REL_TEXT + 3),

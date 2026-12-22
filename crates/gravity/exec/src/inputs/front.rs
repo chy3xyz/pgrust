@@ -665,7 +665,7 @@ impl<'p> W<'_, 'p> {
     fn plan(&mut self, n: Node<'p>) -> R {
         stack_depth_core::check_stack_depth_or_panic();
         use NodeTag::*;
-        let (tag, p) = (n.node_tag(), n.as_plan()?);
+        let (tag, p) = (n.node_tag(), crate::raw::plan_of(n)?);
         // no startup_cost / total_cost / plan_rows: the arms below key what decompose derives from them (D359)
         self.put((
             tag as u16,
@@ -964,7 +964,7 @@ impl<'p> W<'_, 'p> {
             T_SetOp => {
                 let o = n.as_set_op()?;
                 let rows =
-                    |c: Option<Node<'p>>| c.and_then(|c| c.as_plan()).map_or(0, Builder::rows);
+                    |c: Option<Node<'p>>| c.and_then(crate::raw::plan_of).map_or(0, Builder::rows);
                 self.put((
                     o.cmd,
                     o.strategy,
@@ -1160,7 +1160,7 @@ impl<'p> W<'_, 'p> {
                 // a catalog lookup's build rows (join.rs `map_catalog`: its inner's, V4R-481)
                 let inner = p
                     .righttree
-                    .and_then(|c| c.as_plan())
+                    .and_then(crate::raw::plan_of)
                     .map_or(0, Builder::rows);
                 self.put((
                     j.join.jointype as u32,
@@ -1186,10 +1186,13 @@ impl<'p> W<'_, 'p> {
             }
             T_HashJoin => {
                 let j = n.as_hash_join()?;
-                // JoinDesc::Probe outer_first (join.rs), from the outer's startup and the Hash's total cost
+                // JoinDesc::Probe outer_first (join.rs), from the outer's startup and the Hash's total cost.
+                // Decompose's join.rs still reads the outer with `as_plan` (WindowAgg is absent from that node
+                // registry's plan-tag table), so a WindowAgg outer contributes 0.0 there; mirror that here so a
+                // front hit can never skip decompose's outer_first change.
                 let cost =
                     |c: Option<Node<'p>>, f: fn(&types_nodes::plannodes::Plan<'p>) -> f64| {
-                        c.and_then(|c| c.as_plan()).map_or(0.0, f)
+                        c.and_then(Node::as_plan).map_or(0.0, f)
                     };
                 let first = outer_first(
                     j.join.jointype,
@@ -1284,12 +1287,12 @@ impl<'p> W<'_, 'p> {
                     NodeTag::T_IndexScan | NodeTag::T_IndexOnlyScan
                 )
             })
-            .and_then(|n| n.as_plan())
+            .and_then(crate::raw::plan_of)
             .map(|p| p as *const Plan<'p> as usize)
         };
         let child = a.plan.lefttree.and_then(|c| match c.node_tag() {
-            NodeTag::T_HashJoin => c.as_plan().map(|p| p as *const Plan<'p> as usize),
-            NodeTag::T_NestLoop => leaf(c.as_plan()?.righttree),
+            NodeTag::T_HashJoin => crate::raw::plan_of(c).map(|p| p as *const Plan<'p> as usize),
+            NodeTag::T_NestLoop => leaf(crate::raw::plan_of(c)?.righttree),
             _ => None,
         });
         self.pins
@@ -1827,7 +1830,7 @@ impl<'p> W<'_, 'p> {
                             .then(|| self.stmt.subplans.nth(i))
                             .flatten()
                     });
-                    self.put(root.and_then(|r| r.as_plan()).map_or(0, Builder::rows));
+                    self.put(root.and_then(crate::raw::plan_of).map_or(0, Builder::rows));
                 }
                 self.arg(x.testexpr, c, tag)?;
                 self.args(&x.args, c, tag)?;

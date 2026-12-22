@@ -451,7 +451,7 @@ fn builtin_row_qual(n: Node<'_>) -> bool {
 fn plan_node<'p>(root: Option<Node<'p>>, id: i32) -> Option<Node<'p>> {
     stack_depth_core::check_stack_depth_or_panic();
     let n = root?;
-    let p = n.as_plan()?;
+    let p = crate::raw::plan_of(n)?;
     if p.plan_node_id == id {
         return Some(n);
     }

@@ -58,7 +58,9 @@ pub(crate) fn rows_read(pstmt: &PlannedStmt<'_>, mcx: Mcx<'_>) -> (u64, u64) {
 pub(crate) fn site_rows(pstmt: &PlannedStmt<'_>, tagged: &[(i32, u32)]) -> Vec<(u32, u64)> {
     fn once(n: Node<'_>, again: bool, tagged: &[(i32, u32)], out: &mut Vec<(u32, u64)>) {
         gravity_decompose::walk::stack_check();
-        let Some(p) = n.as_plan() else { return };
+        let Some(p) = crate::raw::plan_of(n) else {
+            return;
+        };
         if let Some(&(_, lines)) = tagged.iter().find(|t| t.0 == p.plan_node_id) {
             let planned = if p.plan_rows.is_finite() && p.plan_rows >= 0.0 {
                 p.plan_rows.ceil() as u64
@@ -135,7 +137,7 @@ impl Walk<'_, '_, '_> {
                 all: 0,
             };
         };
-        let Some(p) = n.as_plan() else {
+        let Some(p) = crate::raw::plan_of(n) else {
             return Rows {
                 most: 0,
                 emits: u64::MAX,

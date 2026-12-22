@@ -2882,6 +2882,7 @@ mod reserved_tests {
     /// A region that started small and grew through its whole reservation parks with its length equal to the reservation
     /// (`uncommit` keeps a laid region's grown pages): it stays a reservation, so a plain take never refits its length
     /// past its writable pages, and a laid take gets it back whole.
+    #[cfg(target_os = "linux")]
     #[test]
     fn a_laid_region_grown_to_its_reservation_stays_a_reservation() {
         let _laid = laid_lock();

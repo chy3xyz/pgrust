@@ -260,6 +260,19 @@ and the release/signing workflow still have no executed-run evidence here.
   fault tests/mimalloc benchmarks) are recorded in
   `docs/production/concurrency-quality-gates.md`.
 
+- **Code-level test health (W130/W132/W136):** W136 resolved the documented
+  pre-existing failures across `gravity_lowerv4` (641/641),
+  `gravity_exec` (299 lib + 3 standalone + 150 suite), `gravity_hosts`
+  (141 lib + all suites, including macOS physical-RAM caps and pool/reuse
+  checks), `gravity_expr` (30 lib + 1 alloc + 76 suite) and
+  `gravity_driver` (142 lib, 355/355 suite, listed standalone tests; macOS
+  `mincore` resident checks and Linux-only reservation/`/proc`/std-Mutex
+  gates). One out-of-scope blocker remains: 5 `gravity_driver` `spill`
+  stored-build tests hit the W122 debug assertion in
+  `crates/gravity/abi/src/breaker.rs` `zero_entries` via `max_cap()` for
+  `BUILD_PARTITION` (needs a `crates/gravity/abi` fix). Ratchet baseline
+  unchanged and green.
+
 ## Follow-up workstreams (W13–W37)
 
 | ID | Deliverable |

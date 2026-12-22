@@ -128,7 +128,7 @@ fn plan_node(pstmt: &'static PlannedStmt<'static>, id: i32) -> Option<Node<'stat
     fn under(n: Option<Node<'static>>, id: i32) -> Option<Node<'static>> {
         stack_depth_core::check_stack_depth_or_panic();
         let n = n?;
-        let p = n.as_plan()?;
+        let p = crate::raw::plan_of(n)?;
         if p.plan_node_id == id {
             return Some(n);
         }

@@ -221,6 +221,11 @@ fn an_owner_no_row_reaches_reads_the_never_run_sets_empty_slot() {
 )]
 fn another_reader_of_a_never_run_set_is_a_bug_by_name_never_an_empty_table() {
     if !crate::test_filter_present() {
+        // Unfiltered parent: no state runs here, but this test carries should_panic in debug, so returning would count
+        // as "did not panic". The process-isolated child runs the real assertion below.
+        #[cfg(debug_assertions)]
+        panic!("another reader of a rerun set that never ran");
+        #[cfg(not(debug_assertions))]
         return;
     }
     let _g = serial();

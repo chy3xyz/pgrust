@@ -70,7 +70,7 @@ fn walk<'m>(
     m: mcx::Mcx<'m>,
 ) -> mcx::PgVec<'m, usize> {
     stack_depth_core::check_stack_depth_or_panic();
-    let Some(p) = n.as_plan() else {
+    let Some(p) = crate::raw::plan_of(n) else {
         return mcx::PgVec::new_in(m);
     };
     let mut below = mcx::PgVec::new_in(m);

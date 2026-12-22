@@ -381,20 +381,32 @@ pub(super) fn result_bytes<'a>(p: *const u8) -> &'a [u8] {
 }
 
 /// Physical memory in bytes (`sysconf`); 0 when unknown.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(super) fn phys_bytes() -> u64 {
     extern "C" {
         fn sysconf(name: core::ffi::c_int) -> core::ffi::c_long;
     }
-    const SC_PAGESIZE: core::ffi::c_int = 30;
-    const SC_PHYS_PAGES: core::ffi::c_int = 85;
-    // SAFETY: sysconf reads two process-independent constants.
+    #[cfg(target_os = "macos")]
+    const SC_PAGESIZE: core::ffi::c_int = 29; // Darwin unistd.h
+    #[cfg(target_os = "macos")]
+    const SC_PHYS_PAGES: core::ffi::c_int = 200; // Darwin unistd.h
+    #[cfg(not(target_os = "macos"))]
+    const SC_PAGESIZE: core::ffi::c_int = 30; // Linux (glibc and musl, every arch)
+    #[cfg(not(target_os = "macos"))]
+    const SC_PHYS_PAGES: core::ffi::c_int = 85; // Linux (glibc and musl, every arch)
+                                                // SAFETY: sysconf reads two process-independent constants.
     let (pages, page) = unsafe { (sysconf(SC_PHYS_PAGES), sysconf(SC_PAGESIZE)) };
     if pages > 0 && page > 0 {
         pages as u64 * page as u64
     } else {
         0
     }
+}
+
+/// Targets with no physical-memory sysconf seam answer unknown.
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+pub(super) fn phys_bytes() -> u64 {
+    0
 }
 
 /// A table buffer's pages advised huge and pre-faulted at the build, so no statement's loop takes the faults (pagepool P3:

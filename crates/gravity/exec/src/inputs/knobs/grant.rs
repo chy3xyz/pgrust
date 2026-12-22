@@ -928,7 +928,7 @@ fn prefix_group(
         return None;
     }
     let child = s.sort.plan.lefttree?;
-    let plan = child.as_plan()?;
+    let plan = crate::raw::plan_of(child)?;
     let rows = plan.plan_rows;
     if !(rows.is_finite() && rows >= 1.0) {
         return None;

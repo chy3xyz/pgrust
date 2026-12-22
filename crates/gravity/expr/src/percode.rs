@@ -3050,11 +3050,16 @@ mod d1832 {
         // a statement runs armed with its database's encoding, UTF8 (D3521): a test thread boots as SQL_ASCII
         gravity_fn::typesem::collation::arm_database_encoding(6).expect("UTF8");
         catalog();
-        assert_eq!(
-            Facts::of(ND).map(|f| (f.provider, f.deterministic)).ok(),
-            Some((COLLPROVIDER_ICU, false)),
-            "ND builds nondeterministic"
-        );
+        match Facts::of(ND).map(|f| (f.provider, f.deterministic)) {
+            Ok(f) => assert_eq!(f, (COLLPROVIDER_ICU, false), "ND builds nondeterministic"),
+            // A build without loadable libicu (macOS without Homebrew icu4c, for example) answers the C
+            // `#ifdef USE_ICU` error: ND then takes the same unbuildable-collation path as GONE below.
+            Err(e) => assert_eq!(
+                e.sqlstate(),
+                types_error::ERRCODE_FEATURE_NOT_SUPPORTED,
+                "ND fails only when this build has no ICU: {e}"
+            ),
+        }
         assert!(Facts::of(GONE).is_err(), "GONE cannot be built");
         let cols = [CodeCol { attno: 1 }];
         for (funcid, not, negated) in [

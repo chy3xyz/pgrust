@@ -6,6 +6,30 @@ use gravity_hosts::dict::text_hosts::{build_owned, reuse};
 /// The pool is process-wide: the tests take turns.
 static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+/// The machine's RAM as `text_hosts` sizes its automatic caps: Linux `/proc/meminfo` MemTotal, else macOS
+/// `hw.memsize` (0 where neither is readable, as on targets with no memory query).
+fn machine_ram() -> u64 {
+    let proc = std::fs::read_to_string("/proc/meminfo")
+        .ok()
+        .and_then(|t| {
+            t.lines()
+                .find_map(|l| l.strip_prefix("MemTotal:"))
+                .and_then(|r| r.split_whitespace().next())
+                .and_then(|n| n.parse::<u64>().ok())
+        })
+        .map(|kb| kb << 10);
+    proc.or_else(|| {
+        std::process::Command::new("sysctl")
+            .args(["-n", "hw.memsize"])
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .and_then(|o| String::from_utf8(o.stdout).ok())
+            .and_then(|s| s.trim().parse::<u64>().ok())
+    })
+    .unwrap_or(0)
+}
+
 struct Words(Vec<Vec<u8>>);
 
 impl gravity_dict::Dict for Words {
@@ -118,15 +142,7 @@ fn the_pool_cap_is_the_ram_and_grant_pool_fraction_with_no_floor() {
         ),
         (64 << 20, 1 << 30)
     );
-    let ram: u64 = std::fs::read_to_string("/proc/meminfo")
-        .ok()
-        .and_then(|t| {
-            t.lines()
-                .find_map(|l| l.strip_prefix("MemTotal:"))
-                .and_then(|r| r.split_whitespace().next())
-                .and_then(|n| n.parse::<u64>().ok())
-        })
-        .map_or(0, |kb| kb << 10);
+    let ram = machine_ram();
     for pool in [0u64, 64 << 20, 3 << 30] {
         gravity_driver::POOL.arm(pool);
         assert_eq!(
@@ -162,15 +178,7 @@ fn the_resident_tables_cap_is_an_eighth_of_the_machine_under_any_grant_pool() {
         (1 << 30, 1 << 30)
     );
     // no pgrust.gravity_fp_cache_mb here (no GUC seam): the cap is the rule over this machine and the pool as armed
-    let ram: u64 = std::fs::read_to_string("/proc/meminfo")
-        .ok()
-        .and_then(|t| {
-            t.lines()
-                .find_map(|l| l.strip_prefix("MemTotal:"))
-                .and_then(|r| r.split_whitespace().next())
-                .and_then(|n| n.parse::<u64>().ok())
-        })
-        .map_or(0, |kb| kb << 10);
+    let ram = machine_ram();
     for pool in [0u64, 64 << 20, 3 << 30] {
         gravity_driver::POOL.arm(pool);
         assert_eq!(

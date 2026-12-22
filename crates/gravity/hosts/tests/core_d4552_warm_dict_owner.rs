@@ -5,6 +5,12 @@
 //! fold under `ledger_floor`). Its own binary: the global allocator here is door 1 and, inside a cache scope, the cache
 //! road, as the server's wrapper is.
 
+// Linux only: exact account invariance across backends counts door-1 allocations. On macOS Rust's std Mutex boxes its
+// pthread mutex lazily on first lock, and those 64-byte std blocks are allocated on the backend that first locks a
+// dictionary's internal mutex and freed on the last holder backend outside the dictionary's Home drop guard, so the
+// last holder's account ends negative by a platform std bookkeeping amount (Linux's futex Mutex allocates nothing).
+#![cfg(target_os = "linux")]
+
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::Arc;
 

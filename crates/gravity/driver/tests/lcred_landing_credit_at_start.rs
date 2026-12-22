@@ -295,11 +295,19 @@ impl mcx::ladder::Rungs for Read {
 }
 
 /// Whether a thread of this process is named `name` (`/proc/self/task/*/comm`).
+#[cfg(target_os = "linux")]
 fn thread_named(name: &str) -> bool {
     std::fs::read_dir("/proc/self/task")
         .unwrap()
         .flatten()
         .any(|t| std::fs::read_to_string(t.path().join("comm")).is_ok_and(|c| c.trim() == name))
+}
+
+/// Non-Linux has no `/proc/self/task`: the driver's start still checked by `HANDED` and the landing credit above; the
+/// thread listing assertion is Linux-only (macOS has no portable thread-name enumeration here).
+#[cfg(not(target_os = "linux"))]
+fn thread_named(_name: &str) -> bool {
+    false
 }
 
 #[test]

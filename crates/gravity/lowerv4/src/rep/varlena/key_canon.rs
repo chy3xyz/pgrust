@@ -240,16 +240,24 @@ mod tests {
     fn key_canon_is_asked_before_the_other_text_key_images() {
         let src = include_str!("../varkey.rs");
         let loops: Vec<&str> = src
-            .lines()
-            .filter(|l| l.contains("for form in ["))
+            .split("for form in [")
+            .skip(1)
+            .map(|r| {
+                let end = r.find(']').expect("the form list closes");
+                &r[..end]
+            })
             .collect();
         assert_eq!(loops.len(), 2, "varkey.rs asks the forms in two loops");
-        for l in loops {
-            let at = |f: &str| l.find(f).unwrap_or_else(|| panic!("{f} asked in {l:?}"));
+        for forms in loops {
+            let at = |f: &str| {
+                forms
+                    .find(f)
+                    .unwrap_or_else(|| panic!("{f} asked in {forms:?}"))
+            };
             assert!(
                 at("ImageForm::Canon") < at("ImageForm::Tagged")
                     && at("ImageForm::Canon") < at("ImageForm::Coll"),
-                "{l:?}"
+                "{forms:?}"
             );
         }
     }

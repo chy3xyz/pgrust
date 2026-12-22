@@ -78,7 +78,7 @@ pub fn root_rows(
 fn root_id(pstmt: &PlannedStmt<'_>) -> Option<i32> {
     pstmt
         .planTree
-        .and_then(|n| n.as_plan())
+        .and_then(crate::raw::plan_of)
         .map(|p| p.plan_node_id)
 }
 
