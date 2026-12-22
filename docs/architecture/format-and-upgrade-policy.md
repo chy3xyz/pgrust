@@ -172,9 +172,11 @@ suite checks the string/numeric agreement.
   The runtime-computed SQL GUC is `data_checksums`
   (`crates/backend/utils/misc/guc_tables/src/tables.rs:1843`). Native
   PostgreSQL 18 `initdb` also defaults checksums on
-  (`crates/postgres-18.6-reference/src/bin/initdb/initdb.c:167`). pgrust does
-  not ship `pg_checksums`, so checksums cannot be toggled or verified offline
-  with a native tool (`docs/production/GOALS.md:40-45`).
+  (`crates/postgres-18.6-reference/src/bin/initdb/initdb.c:167`). pgrust
+  provides a workspace `pg_checksums` CLI (`crates/bin/pg_checksums`; package
+  `pg_checksums_cli`, built with `cargo build --locked -p pg_checksums_cli`)
+  for offline `--check`/`--enable`/`--disable`; it is not yet staged in
+  release tarballs (see §6 item 10).
 - UTF8 is the only accepted server encoding in v0.4; non-UTF8 databases are
   refused at `CREATE DATABASE` and connect time
   (`docs/design/carve-ratifications.md:362-393`). A stock PG 18 data directory
@@ -312,11 +314,13 @@ auxiliary versions before relying on the freeze contract.
   PG18 client tools for operators (`README.md:148-156`), while the Docker Hub
   image description says only `psql` remains as a C component (verify the
   image; `docs/runbooks/backup-restore-pitr.md:70-81`).
-- There is **no pgrust `pg_upgrade`**, `pg_ctl`, `pg_checksums`,
-  `pg_waldump`, `pg_basebackup`, `pg_verifybackup`, `pg_rewind`,
-  `pg_dump`, or `pg_restore` in the release artifacts. `pg_controldata` was
-  added to the release tarball (W108) and is integrated into
-  `preflight_upgrade.sh`; `docs/production/GOALS.md:40-45` and
+- There is **no pgrust `pg_upgrade`**, `pg_ctl`, `pg_waldump`,
+  `pg_basebackup`, `pg_verifybackup`, `pg_rewind`, `pg_dump`, or
+  `pg_restore` in the release artifacts. `pg_checksums` exists as a workspace
+  CLI (`crates/bin/pg_checksums`; package `pg_checksums_cli`) but is not yet
+  staged in release tarballs. `pg_controldata` was added to the release
+  tarball (W108) and is integrated into `preflight_upgrade.sh`;
+  `docs/production/GOALS.md:40-45` and
   `docs/runbooks/backup-restore-pitr.md:49-57` still list the pre-W108
   tool set where they pin it by hand.
 - Binary-upgrade scaffolding exists in the server: postmaster/standalone `-b`
@@ -611,7 +615,7 @@ General rules:
    extension `default_version`s (full vs minimal build feature gates), update
    paths, and downgrade stance; validate `pg_dump` restore when source and
    target default versions differ.
-10. **Offline verification tools (pg_controldata packaged + preflight CRC delivered; checksums/waldump remaining):**
+10. **Offline verification tools (pg_controldata packaged + preflight CRC; workspace pg_checksums delivered; waldump/packaging remaining):**
     pgrust provides the read-only `pg_controldata` CLI
     (`crates/bin/pg_controldata`; package `pg_controldata_cli`), which
     validates control-file CRC and WAL segment size, prints PG18
@@ -629,9 +633,32 @@ General rules:
     validated locally with synthetic fixtures, offline script tests, and a
     fixture packaging run; a hosted release-tag run and a live preflight run
     against a real pgrust data directory with the packaged binary have not
-    been executed here. `pg_checksums` and `pg_waldump` remain unshipped, and
-    offline data-page checksum/WAL-record verification is still unavailable.
-    Remaining: decide whether to ship `pg_checksums`/`pg_waldump`.
+    been executed here.
+    The workspace `pg_checksums` CLI (`crates/bin/pg_checksums`; package
+    `pg_checksums_cli`, built with `cargo build --locked -p pg_checksums_cli`)
+    implements PG18-compatible offline `--check` (default, read-only),
+    `--enable`, `--disable`, `-D/--pgdata` or positional DATADIR/`PGDATA`,
+    `-f/--filenode`, `-N/--no-sync`, `-P/--progress`, `-v/--verbose`,
+    `--sync-method` (`fsync` only; `syncfs` is rejected explicitly), `-V/--version`,
+    and `-?/--help`. It validates `global/pg_control` through
+    `controldata_utils::get_controlfile` (CRC, version, block size, shutdown
+    state, checksum-version rules), scans `global/`, `base/` and `pg_tblspc/`
+    with PG18 skip/segment/segment-boundary rules, verifies or rewrites pages
+    with the PG18 checksum algorithm, reports corrupt blocks/files with
+    nonzero exit, and for `--enable`/`--disable` fsyncs the data directory and
+    updates the control file through `controldata_utils::update_controlfile`.
+    It is pure safe Rust (no unsafe/libc FFI) and, like C `pg_checksums`, does
+    not create a lock file: it requires the shut-down cluster state recorded in
+    `pg_control`. It was validated with synthetic fixtures
+    (`crates/bin/pg_checksums/tests/cli.rs`), a fresh stock PostgreSQL 18.7
+    cluster, and direct output/page/control comparison against PG18.7
+    `pg_checksums` (help text follows the 18.6 reference; 18.7 adds a
+    `--sync-method` help line). It has not been run against a pgrust
+    `initdb`/server data directory here and is not yet staged in release
+    tarballs. `pg_waldump` remains unshipped, and WAL-record verification is
+    still unavailable. Remaining: package/stage `bin/pg_checksums` in release
+    artifacts, validate `pg_checksums` on a pgrust data directory, and decide
+    whether to ship `pg_waldump`.
 11. **Cluster-wide logical upgrade:** per-database `pg_dump`/`pg_restore` does
     not restore roles/globals, tablespaces, database-level owners/ACLs/settings,
     replication slots/subscriptions, or cross-database snapshot consistency.

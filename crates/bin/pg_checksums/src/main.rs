@@ -1,0 +1,1104 @@
+//! C: src/bin/pg_checksums/pg_checksums.c (PostgreSQL 18.6) — checks, enables
+//! or disables page-level checksums for an offline cluster.
+//!
+//! Ported frontend behavior: getopt_long-compatible option handling
+//! (`-c/--check`, `-d/--disable`, `-e/--enable`, `-D/--pgdata`,
+//! `-f/--filenode`, `-N/--no-sync`, `-P/--progress`, `--sync-method`,
+//! `-v/--verbose`, plus the early `-V/--version` and `-?/--help` forms),
+//! control-file validation through `controldata_utils::get_controlfile`,
+//! the "cluster must be shut down" state check (no lock file is created,
+//! matching C), recursive scan of `global/`, `base/` and `pg_tblspc/`, page
+//! checksum verification/rewrite, progress/verbose logging, control-file
+//! update for `--enable`/`--disable`, and the PG18 summary output and exit
+//! codes.
+//!
+//! pgrust implementation notes:
+//! - `--check` is strictly read-only. `--enable` rewrites only page headers
+//!   whose `pd_checksum` differs from the computed checksum; `--disable`
+//!   updates only the control file (the C tool also leaves page checksums
+//!   intact, since the checksum version field disables their use).
+//! - `--sync-method=syncfs` is rejected with the same message as a
+//!   PostgreSQL build without `HAVE_SYNCFS`; `fsync` (the default) walks and
+//!   fsyncs the data directory like `sync_pgdata(..., true)`.
+//! - No unsafe code or libc calls are used; OS error text is derived from
+//!   `std::io::Error` with Rust's ` (os error N)` suffix removed.
+
+use std::fs::{File, OpenOptions};
+use std::io::{self, IsTerminal, Read, Seek, SeekFrom, Write};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use controldata_utils::{DB_SHUTDOWNED, DB_SHUTDOWNED_IN_RECOVERY, PG_CONTROL_VERSION};
+use types_core::BLCKSZ;
+
+/// The pg_checksums version whose behavior this port tracks.
+pub const PG_CHECKSUMS_VERSION: &str = "18.6";
+
+const PROGNAME: &str = "pg_checksums";
+const PG_DATA_CHECKSUM_VERSION: u32 = 1;
+// types_storage::RELSEG_SIZE = 1 GiB / BLCKSZ (with --with-segsize=1 default).
+const RELSEG_SIZE: u32 = (1024 * 1024 * 1024) / BLCKSZ as u32;
+
+// common/relpath.h / common/file_utils.h constants for PostgreSQL 18.6.
+const PG_TBLSPC_DIR: &str = "pg_tblspc";
+const TABLESPACE_VERSION_DIRECTORY: &str = "PG_18_202506291";
+const PG_TEMP_FILE_PREFIX: &str = "pgsql_tmp";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Mode {
+    Check,
+    Disable,
+    Enable,
+}
+
+#[derive(Default)]
+struct Stats {
+    files_scanned: i64,
+    files_written: i64,
+    blocks_scanned: i64,
+    blocks_written: i64,
+    badblocks: i64,
+    total_size: i64,
+    current_size: i64,
+    last_progress_report: i64,
+}
+
+struct Context {
+    mode: Mode,
+    only_filenode: Option<String>,
+    showprogress: bool,
+    verbose: bool,
+    data_checksum_version: u32,
+    stats: Stats,
+}
+
+struct ParsedOptions {
+    pgdata: Option<String>,
+    mode: Mode,
+    only_filenode: Option<String>,
+    do_sync: bool,
+    showprogress: bool,
+    verbose: bool,
+    operands: Vec<String>,
+}
+
+fn flush_stdout() {
+    let _ = io::stdout().flush();
+}
+
+fn log_error(msg: &str) {
+    flush_stdout();
+    eprintln!("{PROGNAME}: error: {msg}");
+}
+
+fn log_error_detail(msg: &str) {
+    flush_stdout();
+    eprintln!("{PROGNAME}: detail: {msg}");
+}
+
+fn log_error_hint(msg: &str) {
+    flush_stdout();
+    eprintln!("{PROGNAME}: hint: {msg}");
+}
+
+fn log_info(msg: &str) {
+    flush_stdout();
+    eprintln!("{PROGNAME}: {msg}");
+}
+
+fn usage_hint() {
+    log_error_hint(&format!("Try \"{PROGNAME} --help\" for more information."));
+}
+
+/// C: pg_fatal — log the error and exit(1).
+fn pg_fatal(msg: &str) -> ! {
+    log_error(msg);
+    std::process::exit(1);
+}
+
+/// C: %m — strerror(errno) without Rust's " (os error N)" suffix.
+fn os_error(e: &io::Error) -> String {
+    let s = e.to_string();
+    if let Some(idx) = s.rfind(" (os error ") {
+        if s.ends_with(')') {
+            return s[..idx].to_string();
+        }
+    }
+    s
+}
+
+fn usage() {
+    print!(
+        r#"{PROGNAME} enables, disables, or verifies data checksums in a PostgreSQL database cluster.
+
+Usage:
+  {PROGNAME} [OPTION]... [DATADIR]
+
+Options:
+ [-D, --pgdata=]DATADIR    data directory
+  -c, --check              check data checksums (default)
+  -d, --disable            disable data checksums
+  -e, --enable             enable data checksums
+  -f, --filenode=FILENODE  check only relation with specified filenode
+  -N, --no-sync            do not wait for changes to be written safely to disk
+  -P, --progress           show progress information
+  -v, --verbose            output verbose messages
+  -V, --version            output version information, then exit
+  -?, --help               show this help, then exit
+
+If no data directory (DATADIR) is specified, the environment variable PGDATA
+is used.
+
+Report bugs to <pgsql-bugs@lists.postgresql.org>.
+PostgreSQL home page: <https://www.postgresql.org/>
+"#
+    );
+}
+
+/// C: skipfile (the list is kept in sync with basebackup.c includes).
+fn skipfile(name: &str) -> bool {
+    const SKIP: [(&str, bool); 4] = [
+        ("pg_control", false),
+        ("pg_filenode.map", false),
+        ("pg_internal.init", true),
+        ("PG_VERSION", false),
+    ];
+    for (skip, match_prefix) in SKIP {
+        if match_prefix {
+            if name.starts_with(skip) {
+                return true;
+            }
+        } else if name == skip {
+            return true;
+        }
+    }
+    false
+}
+
+/// C atoi() enough for relation segment suffixes (leading whitespace, optional
+/// sign, digits, int truncation).
+fn c_atoi(s: &str) -> i32 {
+    let b = s.as_bytes();
+    let mut i = 0usize;
+    while i < b.len() && b[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    let mut neg = false;
+    if i < b.len() && (b[i] == b'+' || b[i] == b'-') {
+        neg = b[i] == b'-';
+        i += 1;
+    }
+    let mut val: i64 = 0;
+    while i < b.len() && b[i].is_ascii_digit() {
+        val = val.wrapping_mul(10).wrapping_add(i64::from(b[i] - b'0'));
+        i += 1;
+    }
+    let signed = if neg { -val } else { val };
+    signed as i32
+}
+
+enum IntParse {
+    Ok,
+    Invalid,
+    OutOfRange,
+}
+
+/// C: option_parse_int(str, ..., 0, INT_MAX) with strtoint (strtol) semantics.
+fn parse_option_int(s: &str) -> IntParse {
+    let trimmed = s.trim_start_matches(|c: char| c.is_ascii_whitespace());
+    if trimmed.is_empty() {
+        // strtol("") -> 0 with endptr at the terminator; trailing whitespace
+        // was already skipped by trim_start_matches.
+        return IntParse::Ok;
+    }
+    let b = trimmed.as_bytes();
+    let mut i = 0usize;
+    let mut neg = false;
+    if b[i] == b'+' || b[i] == b'-' {
+        neg = b[i] == b'-';
+        i += 1;
+    }
+    let digits_start = i;
+    let mut val: i128 = 0;
+    let mut overflow = false;
+    while i < b.len() && b[i].is_ascii_digit() {
+        let d = i128::from(b[i] - b'0');
+        val = match val.checked_mul(10).and_then(|v| v.checked_add(d)) {
+            Some(v) => v,
+            None => {
+                overflow = true;
+                0
+            }
+        };
+        i += 1;
+    }
+    if i == digits_start {
+        return IntParse::Invalid;
+    }
+    let mut j = i;
+    while j < b.len() && b[j].is_ascii_whitespace() {
+        j += 1;
+    }
+    if j != b.len() {
+        return IntParse::Invalid;
+    }
+    if overflow {
+        return IntParse::OutOfRange;
+    }
+    let signed = if neg { -val } else { val };
+    if signed < 0 || signed > i128::from(i32::MAX) {
+        IntParse::OutOfRange
+    } else if i32::try_from(signed).is_ok() {
+        IntParse::Ok
+    } else {
+        IntParse::OutOfRange
+    }
+}
+
+/// C: option_parse_int(optarg, "-f/--filenode", 0, INT_MAX, NULL).
+fn parse_filenode(optarg: &str) -> String {
+    match parse_option_int(optarg) {
+        IntParse::Ok => optarg.to_string(),
+        IntParse::Invalid => {
+            log_error(&format!(
+                "invalid value \"{optarg}\" for option -f/--filenode"
+            ));
+            std::process::exit(1);
+        }
+        IntParse::OutOfRange => {
+            log_error(&format!("-f/--filenode must be in range 0..{}", i32::MAX));
+            std::process::exit(1);
+        }
+    }
+}
+
+/// C: parse_sync_method. This build has no syncfs implementation, matching a
+/// PostgreSQL build configured without HAVE_SYNCFS.
+fn parse_sync_method(optarg: &str) -> bool {
+    if optarg == "fsync" {
+        true
+    } else if optarg == "syncfs" {
+        log_error("this build does not support sync method \"syncfs\"");
+        false
+    } else {
+        log_error(&format!("unrecognized sync method: {optarg}"));
+        false
+    }
+}
+
+fn option_requires_argument(long: &str) -> ! {
+    eprintln!("{PROGNAME}: option '--{long}' requires an argument");
+    usage_hint();
+    std::process::exit(1);
+}
+
+fn reject_inline_value(name: &str, inline: &Option<String>) {
+    if inline.is_some() {
+        eprintln!("{PROGNAME}: option '--{name}' doesn't allow an argument");
+        usage_hint();
+        std::process::exit(1);
+    }
+}
+
+/// C: getopt_long(argc, argv, "cdD:ef:NPv", long_options) with GNU
+/// permutation. Early `--help`/`--version` is handled by the caller using
+/// argv[1] only, matching C (they are not in long_options).
+fn parse_options(args: &[String]) -> ParsedOptions {
+    let mut opt = ParsedOptions {
+        pgdata: None,
+        mode: Mode::Check,
+        only_filenode: None,
+        do_sync: true,
+        showprogress: false,
+        verbose: false,
+        operands: Vec::new(),
+    };
+    let mut i = 1usize;
+    let mut no_more_options = false;
+
+    while i < args.len() {
+        let arg = &args[i];
+        if no_more_options || arg == "-" || !arg.starts_with('-') {
+            opt.operands.push(arg.clone());
+            i += 1;
+            continue;
+        }
+        if arg == "--" {
+            no_more_options = true;
+            i += 1;
+            continue;
+        }
+
+        if let Some(long_arg) = arg.strip_prefix("--") {
+            let (name, inline_val) = match long_arg.split_once('=') {
+                Some((n, v)) => (n, Some(v.to_string())),
+                None => (long_arg, None),
+            };
+            match name {
+                "check" => {
+                    reject_inline_value(name, &inline_val);
+                    opt.mode = Mode::Check;
+                }
+                "disable" => {
+                    reject_inline_value(name, &inline_val);
+                    opt.mode = Mode::Disable;
+                }
+                "enable" => {
+                    reject_inline_value(name, &inline_val);
+                    opt.mode = Mode::Enable;
+                }
+                "no-sync" => {
+                    reject_inline_value(name, &inline_val);
+                    opt.do_sync = false;
+                }
+                "progress" => {
+                    reject_inline_value(name, &inline_val);
+                    opt.showprogress = true;
+                }
+                "verbose" => {
+                    reject_inline_value(name, &inline_val);
+                    opt.verbose = true;
+                }
+                "pgdata" => {
+                    let value = if let Some(v) = inline_val {
+                        v
+                    } else {
+                        i += 1;
+                        if i >= args.len() {
+                            option_requires_argument(name);
+                        }
+                        args[i].clone()
+                    };
+                    opt.pgdata = Some(value);
+                }
+                "filenode" => {
+                    let value = if let Some(v) = inline_val {
+                        v
+                    } else {
+                        i += 1;
+                        if i >= args.len() {
+                            option_requires_argument(name);
+                        }
+                        args[i].clone()
+                    };
+                    opt.only_filenode = Some(parse_filenode(&value));
+                }
+                "sync-method" => {
+                    let value = if let Some(v) = inline_val {
+                        v
+                    } else {
+                        i += 1;
+                        if i >= args.len() {
+                            option_requires_argument(name);
+                        }
+                        args[i].clone()
+                    };
+                    if !parse_sync_method(&value) {
+                        std::process::exit(1);
+                    }
+                }
+                _ => {
+                    eprintln!("{PROGNAME}: unrecognized option '--{long_arg}'");
+                    usage_hint();
+                    std::process::exit(1);
+                }
+            }
+            i += 1;
+            continue;
+        }
+
+        /* Short options, possibly bundled; D and f consume the rest of the
+         * argument or the next argv element. */
+        let bytes = arg.as_bytes();
+        let mut pos = 1usize;
+        while pos < bytes.len() {
+            let c = bytes[pos] as char;
+            match bytes[pos] {
+                b'c' => opt.mode = Mode::Check,
+                b'd' => opt.mode = Mode::Disable,
+                b'e' => opt.mode = Mode::Enable,
+                b'N' => opt.do_sync = false,
+                b'P' => opt.showprogress = true,
+                b'v' => opt.verbose = true,
+                b'D' | b'f' => {
+                    let rest = &arg[pos + 1..];
+                    let value = if !rest.is_empty() {
+                        rest.to_string()
+                    } else {
+                        i += 1;
+                        if i >= args.len() {
+                            eprintln!("{PROGNAME}: option requires an argument -- '{c}'");
+                            usage_hint();
+                            std::process::exit(1);
+                        }
+                        args[i].clone()
+                    };
+                    if bytes[pos] == b'D' {
+                        opt.pgdata = Some(value);
+                    } else {
+                        opt.only_filenode = Some(parse_filenode(&value));
+                    }
+                    break;
+                }
+                _ => {
+                    eprintln!("{PROGNAME}: invalid option -- '{c}'");
+                    usage_hint();
+                    std::process::exit(1);
+                }
+            }
+            pos += 1;
+        }
+        i += 1;
+    }
+
+    opt
+}
+
+// pg_checksum_page (storage/checksum_impl.h via pageinspect's rawpage.rs):
+// FNV-1a-derived block checksum with pd_checksum treated as zero.
+fn pg_checksum_page(page: &[u8], blkno: u32) -> u16 {
+    const N_SUMS: usize = 32;
+    const FNV_PRIME: u32 = 16777619;
+    const CHECKSUM_BASE_OFFSETS: [u32; N_SUMS] = [
+        0x5B1F36E9, 0xB8525960, 0x02AB50AA, 0x1DE66D2A, 0x79FF467A, 0x9BB9F8A3, 0x217E7CD2,
+        0x83E13D2C, 0xF8D4474F, 0xE39EB970, 0x42C6AE16, 0x993216FA, 0x7B093B5D, 0x98DAFF3C,
+        0xF718902A, 0x0B1C9CDB, 0xE58F764B, 0x187636BC, 0x5D7B3BB1, 0xE73DE7DE, 0x92BEC979,
+        0xCCA6C0B2, 0x304A0979, 0x85AA43D4, 0x783125BB, 0x6CA8EAA2, 0xE407EAC6, 0x4B5CFC3E,
+        0x9FBF8C76, 0x15CA20BE, 0xF2CA9FD3, 0x959BD756,
+    ];
+    #[inline(always)]
+    fn comp(sum: &mut u32, value: u32) {
+        let tmp = *sum ^ value;
+        *sum = tmp.wrapping_mul(FNV_PRIME) ^ (tmp >> 17);
+    }
+    debug_assert_eq!(page.len(), BLCKSZ);
+    let mut sums = CHECKSUM_BASE_OFFSETS;
+    let rows = BLCKSZ / (4 * N_SUMS);
+    for row in 0..rows {
+        for (lane, sum) in sums.iter_mut().enumerate() {
+            let off = (row * N_SUMS + lane) * 4;
+            // pd_checksum (bytes 8..10) is computed as zero.
+            let v = if off == 8 {
+                u32::from_ne_bytes([0, 0, page[10], page[11]])
+            } else {
+                u32::from_ne_bytes(page[off..off + 4].try_into().unwrap_or([0; 4]))
+            };
+            comp(sum, v);
+        }
+    }
+    for _ in 0..2 {
+        for sum in sums.iter_mut() {
+            comp(sum, 0);
+        }
+    }
+    let mut checksum: u32 = sums.into_iter().fold(0, |a, s| a ^ s);
+    checksum ^= blkno;
+    (checksum % 65535 + 1) as u16
+}
+
+/// C: PageIsNew — pd_upper == 0 (offset 14..16 in PageHeaderData).
+fn page_is_new(page: &[u8]) -> bool {
+    u16::from_ne_bytes([page[14], page[15]]) == 0
+}
+
+/// C: header->pd_checksum (offset 8..10 in PageHeaderData).
+fn page_checksum(page: &[u8]) -> u16 {
+    u16::from_ne_bytes([page[8], page[9]])
+}
+
+fn set_page_checksum(page: &mut [u8], csum: u16) {
+    page[8..10].copy_from_slice(&csum.to_ne_bytes());
+}
+
+/// C: progress_report — at most once per second, final report always prints.
+fn progress_report(stats: &mut Stats, finished: bool) {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    if now == stats.last_progress_report && !finished {
+        return;
+    }
+    stats.last_progress_report = now;
+    if stats.current_size > stats.total_size {
+        stats.total_size = stats.current_size;
+    }
+    let percent = if stats.total_size != 0 {
+        (stats.current_size * 100 / stats.total_size) as i32
+    } else {
+        0
+    };
+    let terminal = io::stderr().is_terminal();
+    let term = if !finished && terminal { '\r' } else { '\n' };
+    let mut err = io::stderr();
+    let _ = write!(
+        err,
+        "{}/{} MB ({}%) computed{}",
+        stats.current_size / (1024 * 1024),
+        stats.total_size / (1024 * 1024),
+        percent,
+        term
+    );
+}
+
+/// Fill one block from `file`; returns bytes read (0 at EOF, < BLCKSZ for a
+/// partial tail). Read errors are fatal with C's message.
+fn read_block(file: &mut File, buf: &mut [u8; BLCKSZ], fn_path: &str, blockno: u32) -> usize {
+    let mut total = 0usize;
+    while total < BLCKSZ {
+        match file.read(&mut buf[total..]) {
+            Ok(0) => break,
+            Ok(n) => total += n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => pg_fatal(&format!(
+                "could not read block {blockno} in file \"{fn_path}\": {}",
+                os_error(&e)
+            )),
+        }
+    }
+    total
+}
+
+fn write_block(file: &mut File, buf: &[u8; BLCKSZ], fn_path: &str, blockno: u32) {
+    let mut written = 0usize;
+    while written < BLCKSZ {
+        match file.write(&buf[written..]) {
+            Ok(0) => pg_fatal(&format!(
+                "could not write block {blockno} in file \"{fn_path}\": wrote {written} of {BLCKSZ}"
+            )),
+            Ok(n) => written += n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => pg_fatal(&format!(
+                "could not write block {blockno} in file \"{fn_path}\": {}",
+                os_error(&e)
+            )),
+        }
+    }
+}
+
+/// C: scan_file — verify (and for --enable rewrite) checksums in one relation
+/// file, with checksum block number mixed with segmentno * RELSEG_SIZE.
+fn scan_file(ctx: &mut Context, fn_path: &str, segmentno: i32) {
+    let mut file = if ctx.mode == Mode::Enable {
+        match OpenOptions::new().read(true).write(true).open(fn_path) {
+            Ok(f) => f,
+            Err(e) => pg_fatal(&format!(
+                "could not open file \"{fn_path}\": {}",
+                os_error(&e)
+            )),
+        }
+    } else {
+        match File::open(fn_path) {
+            Ok(f) => f,
+            Err(e) => pg_fatal(&format!(
+                "could not open file \"{fn_path}\": {}",
+                os_error(&e)
+            )),
+        }
+    };
+
+    ctx.stats.files_scanned += 1;
+    let mut buf = [0u8; BLCKSZ];
+    let mut blockno: u32 = 0;
+    let mut blocks_written_in_file: i64 = 0;
+
+    loop {
+        let r = read_block(&mut file, &mut buf, fn_path, blockno);
+        if r == 0 {
+            break;
+        }
+        if r != BLCKSZ {
+            pg_fatal(&format!(
+                "could not read block {blockno} in file \"{fn_path}\": read {r} of {BLCKSZ}"
+            ));
+        }
+        ctx.stats.blocks_scanned += 1;
+        ctx.stats.current_size += r as i64;
+
+        let mut skip_progress = false;
+        if page_is_new(&buf) {
+            skip_progress = true;
+        } else {
+            let blkno = blockno.wrapping_add((segmentno as u32).wrapping_mul(RELSEG_SIZE));
+            let csum = pg_checksum_page(&buf, blkno);
+            match ctx.mode {
+                Mode::Check => {
+                    let stored = page_checksum(&buf);
+                    if csum != stored {
+                        if ctx.data_checksum_version == PG_DATA_CHECKSUM_VERSION {
+                            log_error(&format!(
+                                "checksum verification failed in file \"{fn_path}\", block {blockno}: calculated checksum {csum:X} but block contains {stored:X}"
+                            ));
+                        }
+                        ctx.stats.badblocks += 1;
+                    }
+                }
+                Mode::Enable => {
+                    if page_checksum(&buf) == csum {
+                        skip_progress = true;
+                    } else {
+                        blocks_written_in_file += 1;
+                        set_page_checksum(&mut buf, csum);
+                        if let Err(e) = file.seek(SeekFrom::Current(-(BLCKSZ as i64))) {
+                            pg_fatal(&format!(
+                                "seek failed for block {blockno} in file \"{fn_path}\": {}",
+                                os_error(&e)
+                            ));
+                        }
+                        write_block(&mut file, &buf, fn_path, blockno);
+                    }
+                }
+                Mode::Disable => {}
+            }
+        }
+
+        if ctx.showprogress && !skip_progress {
+            progress_report(&mut ctx.stats, false);
+        }
+        blockno = blockno.wrapping_add(1);
+    }
+
+    if ctx.verbose {
+        match ctx.mode {
+            Mode::Check => log_info(&format!("checksums verified in file \"{fn_path}\"")),
+            Mode::Enable => log_info(&format!("checksums enabled in file \"{fn_path}\"")),
+            Mode::Disable => {}
+        }
+    }
+
+    if blocks_written_in_file > 0 {
+        ctx.stats.files_written += 1;
+        ctx.stats.blocks_written += blocks_written_in_file;
+    }
+}
+
+/// C: scan_directory — recursively walk a cluster directory, returning the
+/// total size of files that would be scanned (for --progress).
+fn scan_directory(ctx: &mut Context, basedir: &str, subdir: &str, sizeonly: bool) -> i64 {
+    let mut dirsize: i64 = 0;
+    let path = format!("{basedir}/{subdir}");
+    let entries = match std::fs::read_dir(&path) {
+        Ok(d) => d,
+        Err(e) => pg_fatal(&format!(
+            "could not open directory \"{path}\": {}",
+            os_error(&e)
+        )),
+    };
+
+    for entry_res in entries {
+        let entry = match entry_res {
+            Ok(e) => e,
+            Err(e) => pg_fatal(&format!(
+                "could not read directory \"{path}\": {}",
+                os_error(&e)
+            )),
+        };
+        let os_name = entry.file_name();
+        let name = os_name.to_string_lossy().into_owned();
+        if name == "." || name == ".." {
+            continue;
+        }
+        // C skips both PG_TEMP_FILE_PREFIX and PG_TEMP_FILES_DIR ("pgsql_tmp").
+        if name.starts_with(PG_TEMP_FILE_PREFIX) {
+            continue;
+        }
+        if name == ".DS_Store" {
+            continue;
+        }
+
+        let fn_path = format!("{path}/{name}");
+        let meta = match std::fs::symlink_metadata(&fn_path) {
+            Ok(m) => m,
+            Err(e) => pg_fatal(&format!(
+                "could not stat file \"{fn_path}\": {}",
+                os_error(&e)
+            )),
+        };
+        let ft = meta.file_type();
+        if ft.is_file() {
+            if skipfile(&name) {
+                continue;
+            }
+
+            let mut fnonly = name.clone();
+            let mut segmentno: i32 = 0;
+            if let Some(pos) = fnonly.find('.') {
+                let seg = fnonly[pos + 1..].to_string();
+                fnonly.truncate(pos);
+                segmentno = c_atoi(&seg);
+                if segmentno == 0 {
+                    pg_fatal(&format!(
+                        "invalid segment number {segmentno} in file name \"{fn_path}\""
+                    ));
+                }
+            }
+            if let Some(pos) = fnonly.find('_') {
+                fnonly.truncate(pos);
+            }
+
+            if let Some(only) = &ctx.only_filenode {
+                if only != &fnonly {
+                    continue;
+                }
+            }
+
+            dirsize += meta.len() as i64;
+            if !sizeonly {
+                scan_file(ctx, &fn_path, segmentno);
+            }
+        } else if ft.is_dir() || ft.is_symlink() {
+            if subdir.starts_with(PG_TBLSPC_DIR) {
+                let version_path = format!("{fn_path}/{TABLESPACE_VERSION_DIRECTORY}");
+                if let Err(e) = std::fs::symlink_metadata(&version_path) {
+                    pg_fatal(&format!(
+                        "could not stat file \"{version_path}\": {}",
+                        os_error(&e)
+                    ));
+                }
+                dirsize += scan_directory(ctx, &fn_path, TABLESPACE_VERSION_DIRECTORY, sizeonly);
+            } else {
+                dirsize += scan_directory(ctx, &path, &name, sizeonly);
+            }
+        }
+    }
+    dirsize
+}
+
+/// C: fsync_fname — fsync a file or directory; unreadable files and
+/// unsupported directory fsyncs are ignored, other fsync failures are fatal.
+fn fsync_fname(fname: &str, isdir: bool) {
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    if !isdir {
+        opts.write(true);
+    }
+    let file = match opts.open(fname) {
+        Ok(f) => f,
+        Err(e) => {
+            if e.kind() == io::ErrorKind::PermissionDenied {
+                return;
+            }
+            // EISDIR (21) when a directory was opened for write.
+            if isdir && e.raw_os_error() == Some(21) {
+                return;
+            }
+            log_error(&format!(
+                "could not open file \"{fname}\": {}",
+                os_error(&e)
+            ));
+            return;
+        }
+    };
+    if let Err(e) = file.sync_all() {
+        let code = e.raw_os_error();
+        // EBADF (9) / EINVAL (22): some platforms/filesystems do not allow
+        // fsync on directories; C ignores those for directories.
+        if isdir && (code == Some(9) || code == Some(22)) {
+            return;
+        }
+        log_error(&format!(
+            "could not fsync file \"{fname}\": {}",
+            os_error(&e)
+        ));
+        std::process::exit(1);
+    }
+}
+
+/// C: walkdir (file_utils.c), errors reported but non-fatal except fsync.
+fn walkdir_sync(path: &str, process_symlinks: bool, exclude_dir: Option<&str>) {
+    if exclude_dir == Some(path) {
+        return;
+    }
+    let entries = match std::fs::read_dir(path) {
+        Ok(d) => d,
+        Err(e) => {
+            log_error(&format!(
+                "could not open directory \"{path}\": {}",
+                os_error(&e)
+            ));
+            return;
+        }
+    };
+    for entry_res in entries {
+        let entry = match entry_res {
+            Ok(e) => e,
+            Err(e) => {
+                log_error(&format!(
+                    "could not read directory \"{path}\": {}",
+                    os_error(&e)
+                ));
+                break;
+            }
+        };
+        let os_name = entry.file_name();
+        let name = os_name.to_string_lossy();
+        if name == "." || name == ".." {
+            continue;
+        }
+        let subpath = format!("{path}/{name}");
+        let meta = if process_symlinks {
+            std::fs::metadata(&subpath)
+        } else {
+            std::fs::symlink_metadata(&subpath)
+        };
+        let meta = match meta {
+            Ok(m) => m,
+            Err(e) => {
+                log_error(&format!(
+                    "could not stat file \"{subpath}\": {}",
+                    os_error(&e)
+                ));
+                continue;
+            }
+        };
+        if meta.is_file() {
+            fsync_fname(&subpath, false);
+        } else if meta.is_dir() {
+            walkdir_sync(&subpath, false, exclude_dir);
+        }
+    }
+    fsync_fname(path, true);
+}
+
+/// C: sync_pgdata(DataDir, PG_VERSION_NUM, sync_method, true) for fsync:
+/// sync regular files and directories, following symlinks only for pg_wal
+/// and the immediate entries under pg_tblspc.
+fn sync_pgdata(datadir: &str) {
+    let pg_wal = format!("{datadir}/pg_wal");
+    let mut xlog_is_symlink = false;
+    match std::fs::symlink_metadata(&pg_wal) {
+        Ok(m) => xlog_is_symlink = m.file_type().is_symlink(),
+        Err(e) => log_error(&format!(
+            "could not stat file \"{pg_wal}\": {}",
+            os_error(&e)
+        )),
+    }
+    walkdir_sync(datadir, false, None);
+    if xlog_is_symlink {
+        walkdir_sync(&pg_wal, false, None);
+    }
+    let pg_tblspc = format!("{datadir}/{PG_TBLSPC_DIR}");
+    walkdir_sync(&pg_tblspc, true, None);
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+
+    /* C: handle_help_version_opts — only looks at argv[1]. */
+    if args.len() > 1 {
+        if args[1] == "--help" || args[1] == "-?" {
+            usage();
+            std::process::exit(0);
+        }
+        if args[1] == "--version" || args[1] == "-V" {
+            println!("{PROGNAME} (PostgreSQL) {PG_CHECKSUMS_VERSION} (pgrust)");
+            std::process::exit(0);
+        }
+    }
+
+    let mut opt = parse_options(&args);
+
+    let datadir = match opt.pgdata.take() {
+        Some(d) => d,
+        None if !opt.operands.is_empty() => opt.operands.remove(0),
+        None => match std::env::var("PGDATA") {
+            Ok(d) => d,
+            Err(_) => {
+                log_error("no data directory specified");
+                usage_hint();
+                std::process::exit(1);
+            }
+        },
+    };
+
+    if !opt.operands.is_empty() {
+        log_error(&format!(
+            "too many command-line arguments (first is \"{}\")",
+            opt.operands[0]
+        ));
+        usage_hint();
+        std::process::exit(1);
+    }
+
+    if opt.mode != Mode::Check && opt.only_filenode.is_some() {
+        log_error("option -f/--filenode can only be used with --check");
+        usage_hint();
+        std::process::exit(1);
+    }
+
+    /* Read the control file and check compatibility. */
+    let (mut cf, crc_ok) = match controldata_utils::get_controlfile(&datadir) {
+        Ok(v) => v,
+        Err(e) => {
+            log_error(e.message());
+            std::process::exit(1);
+        }
+    };
+    if !crc_ok {
+        pg_fatal("pg_control CRC value is incorrect");
+    }
+    if cf.pg_control_version != PG_CONTROL_VERSION {
+        pg_fatal("cluster is not compatible with this version of pg_checksums");
+    }
+    if cf.blcksz != BLCKSZ as u32 {
+        log_error("database cluster is not compatible");
+        log_error_detail(&format!(
+            "The database cluster was initialized with block size {}, but pg_checksums was compiled with block size {}.",
+            cf.blcksz, BLCKSZ
+        ));
+        std::process::exit(1);
+    }
+    if cf.state != DB_SHUTDOWNED && cf.state != DB_SHUTDOWNED_IN_RECOVERY {
+        pg_fatal("cluster must be shut down");
+    }
+    if cf.data_checksum_version == 0 && opt.mode == Mode::Check {
+        pg_fatal("data checksums are not enabled in cluster");
+    }
+    if cf.data_checksum_version == 0 && opt.mode == Mode::Disable {
+        pg_fatal("data checksums are already disabled in cluster");
+    }
+    if cf.data_checksum_version > 0 && opt.mode == Mode::Enable {
+        pg_fatal("data checksums are already enabled in cluster");
+    }
+
+    let mut ctx = Context {
+        mode: opt.mode,
+        only_filenode: opt.only_filenode.take(),
+        showprogress: opt.showprogress,
+        verbose: opt.verbose,
+        data_checksum_version: cf.data_checksum_version,
+        stats: Stats::default(),
+    };
+
+    /* Operate on all files if checking or enabling checksums. */
+    if ctx.mode == Mode::Check || ctx.mode == Mode::Enable {
+        if ctx.showprogress {
+            let global = scan_directory(&mut ctx, &datadir, "global", true);
+            let base = scan_directory(&mut ctx, &datadir, "base", true);
+            let tblspc = scan_directory(&mut ctx, &datadir, PG_TBLSPC_DIR, true);
+            ctx.stats.total_size = global + base + tblspc;
+        }
+
+        scan_directory(&mut ctx, &datadir, "global", false);
+        scan_directory(&mut ctx, &datadir, "base", false);
+        scan_directory(&mut ctx, &datadir, PG_TBLSPC_DIR, false);
+
+        if ctx.showprogress {
+            progress_report(&mut ctx.stats, true);
+        }
+
+        println!("Checksum operation completed");
+        println!("Files scanned:   {}", ctx.stats.files_scanned);
+        println!("Blocks scanned:  {}", ctx.stats.blocks_scanned);
+        if ctx.mode == Mode::Check {
+            println!("Bad checksums:  {}", ctx.stats.badblocks);
+            println!("Data checksum version: {}", cf.data_checksum_version);
+            if ctx.stats.badblocks > 0 {
+                std::process::exit(1);
+            }
+        } else if ctx.mode == Mode::Enable {
+            println!("Files written:  {}", ctx.stats.files_written);
+            println!("Blocks written: {}", ctx.stats.blocks_written);
+        }
+    }
+
+    /* Make the data durable, then update the control file so the switch is
+     * consistent on disk. */
+    if opt.mode == Mode::Enable || opt.mode == Mode::Disable {
+        cf.data_checksum_version = if opt.mode == Mode::Enable {
+            PG_DATA_CHECKSUM_VERSION
+        } else {
+            0
+        };
+        if opt.do_sync {
+            log_info("syncing data directory");
+            sync_pgdata(&datadir);
+        }
+        log_info("updating control file");
+        if let Err(e) = controldata_utils::update_controlfile(&datadir, &mut cf, opt.do_sync) {
+            pg_fatal(e.message());
+        }
+        if opt.verbose {
+            println!("Data checksum version: {}", cf.data_checksum_version);
+        }
+        if opt.mode == Mode::Enable {
+            println!("Checksums enabled in cluster");
+        } else {
+            println!("Checksums disabled in cluster");
+        }
+    }
+
+    std::process::exit(0);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn checksum_c_corpus_golden() {
+        // Same goldens as contrib/pageinspect expected/checksum.out (BLCKSZ 8K).
+        let p01 = [0x01u8; BLCKSZ];
+        assert_eq!(pg_checksum_page(&p01, 0) as i16, 1175);
+        assert_eq!(pg_checksum_page(&p01, 50) as i16, 1225);
+        assert_eq!(pg_checksum_page(&p01, 100) as i16, 1139);
+        let mut pabcd = [0u8; BLCKSZ];
+        for (i, x) in pabcd.iter_mut().enumerate() {
+            *x = if i % 2 == 0 { 0xab } else { 0xcd };
+        }
+        assert_eq!(pg_checksum_page(&pabcd, 0) as i16, -30781);
+        assert_eq!(RELSEG_SIZE, 131072);
+    }
+
+    #[test]
+    fn page_header_field_offsets_match_c() {
+        let mut page = [0u8; BLCKSZ];
+        assert!(page_is_new(&page));
+        page[14..16].copy_from_slice(&64u16.to_ne_bytes());
+        assert!(!page_is_new(&page));
+        set_page_checksum(&mut page, 0xABCD);
+        assert_eq!(&page[8..10], &0xABCDu16.to_ne_bytes());
+        assert_eq!(page_checksum(&page), 0xABCD);
+    }
+
+    #[test]
+    fn c_atoi_matches_segment_suffix_parsing() {
+        assert_eq!(c_atoi(""), 0);
+        assert_eq!(c_atoi("42"), 42);
+        assert_eq!(c_atoi("  42xyz"), 42);
+        assert_eq!(c_atoi("-7"), -7);
+        assert_eq!(c_atoi("foo"), 0);
+    }
+
+    #[test]
+    fn option_int_matches_option_parse_int() {
+        assert!(matches!(parse_option_int(""), IntParse::Ok));
+        assert!(matches!(parse_option_int("   "), IntParse::Ok));
+        assert!(matches!(parse_option_int(" 12 "), IntParse::Ok));
+        assert!(matches!(parse_option_int("2147483647"), IntParse::Ok));
+        assert!(matches!(
+            parse_option_int("2147483648"),
+            IntParse::OutOfRange
+        ));
+        assert!(matches!(parse_option_int("-1"), IntParse::OutOfRange));
+        assert!(matches!(parse_option_int("12x"), IntParse::Invalid));
+        assert!(matches!(parse_option_int("+"), IntParse::Invalid));
+    }
+
+    #[test]
+    fn skipfile_matches_c_exclusions() {
+        assert!(skipfile("pg_control"));
+        assert!(skipfile("pg_filenode.map"));
+        assert!(skipfile("PG_VERSION"));
+        assert!(skipfile("pg_internal.init"));
+        assert!(skipfile("pg_internal.init.123"));
+        assert!(!skipfile("pg_control.1"));
+        assert!(!skipfile("12345"));
+        assert!(!skipfile("12345_fsm"));
+    }
+
+    #[test]
+    fn os_error_strips_rust_suffix() {
+        let e = io::Error::from_raw_os_error(2);
+        assert_eq!(os_error(&e), "No such file or directory");
+    }
+}

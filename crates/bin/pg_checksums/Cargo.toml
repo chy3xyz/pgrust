@@ -1,0 +1,13 @@
+[package]
+name = "pg_checksums_cli"
+version = "0.1.0"
+edition.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "pg_checksums"
+path = "src/main.rs"
+
+[dependencies]
+controldata_utils = { path = "../../common/controldata_utils" }
+types_core = { path = "../../_support/types/types_core" }

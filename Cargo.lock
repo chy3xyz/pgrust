@@ -13461,6 +13461,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "pg_checksums_cli"
+version = "0.1.0"
+dependencies = [
+ "controldata_utils",
+ "types_core",
+]
+
+[[package]]
 name = "pg_class"
 version = "0.1.0"
 dependencies = [
