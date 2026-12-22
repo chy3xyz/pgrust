@@ -3686,7 +3686,7 @@
       "files": 24,
       "panic": 4,
       "unimplemented_todo": 0,
-      "unsafe_count": 61,
+      "unsafe_count": 37,
       "unwrap_expect": 4
     },
     "crates/backend/storage/buffer/bufmgr_seams": {
@@ -6631,7 +6631,7 @@
     "files": 4449,
     "panic": 1130,
     "unimplemented_todo": 0,
-    "unsafe_count": 14210,
+    "unsafe_count": 14186,
     "unwrap_expect": 14312
   }
 }

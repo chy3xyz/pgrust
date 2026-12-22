@@ -73,7 +73,7 @@ fn RelationCopyStorageUsingBuffer(
 
         init_small::globals::StartCriticalSection();
 
-        // SAFETY: both pages are pinned buffer-pool slots, BLCKSZ each; dst is
+        // Both pages are pinned buffer-pool slots, BLCKSZ each; dst is
         // exclusively locked (RBM_ZERO_AND_LOCK) so nothing else writes it.
         // src is only SHARE-locked, which does NOT make it stable: hint-bit
         // setters mutate t_infomask under a share lock, and MarkBufferDirtyHint
@@ -84,13 +84,11 @@ fn RelationCopyStorageUsingBuffer(
         // definition. Raw pointers, not slices: an &[u8] here would additionally
         // promise the optimizer that the source cannot change, which is false
         // (see types_storage::writechunk for the same argument on the write path).
-        unsafe {
-            core::ptr::copy_nonoverlapping(
-                BufferGetPagePtr(src_buf).as_ptr(),
-                BufferGetPagePtr(dst_buf).as_ptr(),
-                BLCKSZ,
-            );
-        }
+        crate::ops::copy_page_bytes(
+            BufferGetPagePtr(dst_buf).as_ptr(),
+            BufferGetPagePtr(src_buf).as_ptr(),
+            BLCKSZ,
+        );
         MarkBufferDirty(dst_buf)?;
 
         if use_wal {

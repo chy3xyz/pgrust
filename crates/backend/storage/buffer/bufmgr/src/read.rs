@@ -1441,17 +1441,13 @@ pub fn page_is_verified(
         *p = false;
     }
 
-    // SAFETY: caller owns a pinned BLCKSZ page image; u16 fields are 2-aligned
-    // (page images are MAXALIGNed).
-    let (pd_checksum, pd_flags, pd_lower, pd_upper, pd_special) = unsafe {
-        (
-            page.add(8).cast::<u16>().read(),
-            page.add(10).cast::<u16>().read(),
-            page.add(12).cast::<u16>().read(),
-            page.add(14).cast::<u16>().read(),
-            page.add(16).cast::<u16>().read(),
-        )
-    };
+    // Caller owns a pinned BLCKSZ page image; header fields are native-endian
+    // u16s at fixed offsets (checked/unaligned by read_page_u16).
+    let pd_checksum = crate::ops::read_page_u16(page, 8);
+    let pd_flags = crate::ops::read_page_u16(page, 10);
+    let pd_lower = crate::ops::read_page_u16(page, 12);
+    let pd_upper = crate::ops::read_page_u16(page, 14);
+    let pd_special = crate::ops::read_page_u16(page, 16);
 
     // Don't verify page data unless the page passes basic non-zero test
     // (PageIsNew: pd_upper == 0).
@@ -1459,8 +1455,7 @@ pub fn page_is_verified(
         if transam_xlog_seams::data_checksums_enabled::is_installed()
             && transam_xlog_seams::data_checksums_enabled::call()
         {
-            // SAFETY: as above; page images are 4-aligned.
-            checksum = unsafe { crate::write::checksum::page_checksum_raw(page, blkno) };
+            checksum = crate::write::checksum::page_checksum_raw(page, blkno);
             if checksum != pd_checksum {
                 checksum_failure = true;
                 if let Some(p) = checksum_failure_p {

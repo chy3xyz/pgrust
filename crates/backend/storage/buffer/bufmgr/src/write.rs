@@ -202,16 +202,19 @@ pub(crate) mod checksum {
     // the verify side here may not own the image exclusively (uring lane),
     // so mask the word instead of mutating.
     //
-    // # Safety
-    // `page` must be readable for BLCKSZ bytes.
-    pub(crate) unsafe fn page_checksum_raw(page: *const u8, blkno: u32) -> u16 {
+    // Caller contract: `page` must be readable for BLCKSZ bytes.
+    // Kept safe on purpose like PageIsVerified: callers hold a pin/lock for
+    // the image, and the bytes are read through raw unaligned loads (no &[u8]
+    // aliasing promise over a shared page).
+    #[allow(clippy::not_unsafe_ptr_arg_deref)]
+    pub(crate) fn page_checksum_raw(page: *const u8, blkno: u32) -> u16 {
         let mut sums = CHECKSUM_BASE_OFFSETS;
         let rows = BLCKSZ / (4 * N_SUMS);
         for row in 0..rows {
             for (lane, sum) in sums.iter_mut().enumerate() {
                 let off = (row * N_SUMS + lane) * 4;
-                // SAFETY: off < BLCKSZ, caller contract (unaligned read:
-                // page images are aligned in practice, fixtures may not be).
+                // SAFETY: off + 4 <= BLCKSZ (rows/lane bounds), caller keeps
+                // the page image readable for BLCKSZ bytes.
                 let mut v = unsafe { page.add(off).cast::<u32>().read_unaligned() };
                 if off == 8 {
                     v &= u32::from_ne_bytes([0, 0, 0xff, 0xff]);
@@ -270,9 +273,8 @@ pub(crate) fn with_checksummed_page<R>(
     // content lock touch t_infomask (SetHintBits) and pd_lsn bytes 0..8
     // (MarkBufferDirtyHint, under the buffer header lock), never pd_upper,
     // and every writer of pd_upper holds the content lock EXCLUSIVE, which
-    // our SHARE lock excludes.
-    // SAFETY: caller holds a pin; the page image is BLCKSZ bytes.
-    let is_new = unsafe { u16::from_ne_bytes([*src.add(14), *src.add(15)]) == 0 };
+    // our SHARE lock excludes. Caller holds a pin; the image is BLCKSZ bytes.
+    let is_new = crate::ops::read_page_u16(src, 14) == 0;
     if is_new || !transam_xlog_seams::data_checksums_enabled::call() {
         // Straight write of the live shared image, as C does: no copy, no
         // checksum to invalidate, and a hint bit landing mid-write is
@@ -285,15 +287,15 @@ pub(crate) fn with_checksummed_page<R>(
     PAGE_COPY.with(|c| {
         let mut slot = c.borrow_mut();
         let copy = slot.get_or_insert_with(|| Box::new(PageCopy([0; BLCKSZ])));
-        // SAFETY: distinct buffers; src stays valid under the caller's pin.
-        // This copy IS C's memcpy in PageSetChecksumCopy, including its
-        // tolerance of a hint bit changing mid-copy: the checksum is computed
-        // over whatever snapshot lands, and the shared page is left alone so
-        // no torn value is ever published. (This one racing read is the
-        // residual the type cannot remove — a formally race-free copy needs
-        // the hint-bit *writer* to be atomic too, which is a page-memory
-        // typing change well outside this seam.)
-        unsafe { core::ptr::copy_nonoverlapping(src, copy.0.as_mut_ptr(), BLCKSZ) };
+        // Distinct buffers; src stays valid under the caller's pin. This copy
+        // IS C's memcpy in PageSetChecksumCopy, including its tolerance of a
+        // hint bit changing mid-copy: the checksum is computed over whatever
+        // snapshot lands, and the shared page is left alone so no torn value
+        // is ever published. (This one racing read is the residual the type
+        // cannot remove — a formally race-free copy needs the hint-bit
+        // *writer* to be atomic too, which is a page-memory typing change well
+        // outside this seam.)
+        crate::ops::copy_page_bytes(copy.0.as_mut_ptr(), src, BLCKSZ);
         copy.0[8..10].copy_from_slice(&0u16.to_ne_bytes());
         let sum = checksum::page_checksum(&copy.0, blkno);
         copy.0[8..10].copy_from_slice(&sum.to_ne_bytes());

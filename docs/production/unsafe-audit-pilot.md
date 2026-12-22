@@ -2292,3 +2292,112 @@ same typed-newtype/checked-slice boundary approach; for mcx, a follow-up would
 need to redesign the raw `Acct`/`PinnedContext` ownership surfaces with
 lifetime-carrying wrappers (and caller coordination for `Allocator` trait
 shapes), plus sanitizer/Miri coverage for the arena paths.
+
+## W131 bufmgr phase-2 safe hardening (2026-12-23)
+
+Follow-up to W99 on branch `swarm/w131-bufmgr-phase2`, scoped to
+`crates/backend/storage/buffer/bufmgr/**` plus its baseline entry and docs.
+Before: `unsafe_count=61`, `unwrap_expect=4`, `panic=4`,
+`unimplemented_todo=0`; after: `unsafe_count=37` (`-24`),
+`unwrap_expect=4` (`0`), `panic=4` (`0`), `unimplemented_todo=0`. Totals
+deltas are recorded in [`docs/security/ratchet.md`](../security/ratchet.md).
+
+### Changes and safety arguments
+
+- **Extent geometry, layout and syscall boundaries (`extent.rs`, unsafe
+  19 -> 9).** `extents_for`/`round_up_extent` now use widened/saturating
+  arithmetic; `plan_geometry` rejects non-positive `shared_buffers` and
+  validates the complete geometry through a checked `reservation_layout`
+  (`checked_mul`/`checked_add`/`round_up_page`, `isize::MAX` mmap limit,
+  extent-count consistency) before any mapping or pointer arithmetic.
+  `reserve`/`release_blocks`/`blocks_span`/`set_active_buffers`/
+  `resident_block_bytes` use those checked or saturating lengths and validate
+  the released extent range against the mapped reservation. `state_cell` now
+  indexes a bounds-checked `[AtomicU8]` slice (invalid extent ids panic
+  instead of raw-pointer UB), shared with the init loop via one
+  `states_slice` boundary. The repeated FFI calls are wrapped in documented
+  helpers: `sysconf` (physical bytes/page size), `mmap_anon` (fresh and
+  `MAP_FIXED` release), `madvise_range` (core exclusion and THP advice),
+  `mincore_raw` (one `unsafe` block using per-OS pointer type aliases), and
+  `pagegive::give_back`/trim/`prctl` remain single audited calls. wasm
+  release zeroing reuses the shared page-zero helper.
+- **Shared page boundary helpers (`ops.rs`, `write.rs`, `read.rs`,
+  `dbcopy.rs`, `resize.rs`; combined unsafe 19 -> 12).** Added documented
+  safe-boundary helpers in `ops.rs`: `read_page_u16` (bounds-asserted
+  unaligned header read), `copy_page_bytes` (length-asserted non-overlapping
+  page copy), `zero_page_bytes` (writable range zero), and
+  `non_null_page`. `page_is_verified` reads header fields through
+  `read_page_u16` and calls the now-safe `page_checksum_raw` (which keeps
+  raw unaligned reads to avoid `&[u8]` aliasing over shared pages);
+  `with_checksummed_page` uses the shared header/copy helpers; `dbcopy` and
+  `resize` relocation use `copy_page_bytes`; `buffer_page_get_lsn` uses
+  `PageRef::lsn`, `buffer_page_set_lsn` uses `PageMut::set_lsn`, and
+  `BufferGetPagePtr` uses the checked non-null helper. `PageSetChecksum*`,
+  `FlushBuffer`, `IssuePendingWritebacks` and all fsync/WAL-flush/PANIC
+  durability paths are unchanged.
+- **Pool bootstrap and private-ref TLS (`buf_hdr.rs` 9 -> 4,
+  `privref.rs` 1 -> 0).** `write_descriptors` is now a documented safe
+  boundary with one internal exclusive-write block; `BufferGetBlockPtr`
+  uses `wrapping_add`; crash reset combines the exclusive `waiters` cell and
+  IO-CV reset in one audited block. `privref` replaces the thread-local
+  `UnsafeCell<PrivRef>` with `RefCell<PrivRef>` (checked borrow like W99's
+  localbuf change, so accidental re-entry fails closed instead of aliased
+  `&mut` UB).
+- **Unchanged deliberate boundaries.** `unwrap_expect=4` remains the four
+  boot-order/infallible-seam expects (`freelist::ctl`, `localbuf::with`, and
+  the two `pin::IncrBufferRefCount` void-seam expects) and `panic=4`
+  remains the loud boot-order `InitBufTable`/`BufferManagerShmemInit`
+  panics, the impossible local-buffer AIO completion, and `privref`'s
+  `IncrBufferRefCount` invariant. `buf_table.rs` raw aligned entry allocation
+  and `unsafe impl Send/Sync`, `pool_sql.rs` executor/FmgrInfo casts,
+  `localbuf.rs` local block borrow/leak release, and `lib.rs` pgstat cached
+  count pointer remain audited boundaries.
+
+### Tests added
+
+- `extent::tests::extent_count_and_rounding_do_not_overflow` (including
+  `i32::MAX` saturation and negative inputs).
+- `extent::tests::reservation_layout_checks_sizes_and_consistency` (page
+  rounding, overflow `round_up_page(usize::MAX)`, inconsistent/negative
+  geometry rejection).
+- `extent::tests::plan_geometry_and_reserve_reject_invalid_sizes` (typed
+  config errors for non-positive `shared_buffers`, negative max, bad
+  reservation geometry; no mapping on invalid layout).
+- `extent::tests::release_blocks_rejects_out_of_range_extent`.
+- `ops::tests::read_page_u16_reads_native_fields_unaligned`,
+  `read_page_u16_rejects_out_of_bounds`,
+  `copy_and_zero_page_bytes_cover_full_and_partial_pages`,
+  `copy_page_bytes_rejects_oversized_len`.
+- `tests::raw_checksum_matches_slice_on_unaligned_fixture`.
+
+### Remaining and next steps
+
+Remaining `unsafe_count=37` is `buf_table.rs` 9 (aligned raw `EntryArray`
+alloc/slices/dealloc, `Send/Sync` partition table, lock-indexed partition
+cells), `extent.rs` 9 (sysconf/mmap/munmap/alloc/madvise/prctl/pagegive/
+mincore/states slice single FFI blocks), `ops.rs` 6 (page boundary helpers +
+`PageRef`/`PageMut` constructors), `buf_hdr.rs` 4 (pool pointer views and
+descriptor bootstrap write), `read.rs` 2 (local readv slice and zero-check
+slice), `write.rs` 2 (`WriteChunk::from_shared` and raw checksum load),
+`localbuf.rs` 2 (local block borrow and leak release), `pool_sql.rs` 2
+(executor expectedDesc / `Fcinfo::call_context`), `lib.rs` 1 (cached pgstat
+count pointer). Miri/ASan coverage was **not** run locally: the pinned
+1.96.0 toolchain has no Miri component, the installed nightly has no
+`cargo-miri`/`rust-src`, and no network installs are allowed; recommend a
+CI job with `cargo +nightly miri test -p bufmgr` on the pure unit tests
+(extent/ops/buf_table) plus an ASan `-Zbuild-std` lane for the raw page/pool
+paths. Next high-leverage targets: give `EntryArray` a safe aligned storage
+wrapper (or document/retain the raw allocation), add a typed page view shared
+by `page_is_verified`/checksum with a safe shared-page read API in
+`types_storage`, and replace the remaining raw pool descriptor/CV pointer
+views with lifetime-bound slices if the hot-path cost is acceptable.
+
+Validation (offline, locked, crate-local): `cargo test --locked --offline
+-p bufmgr` (130 lib tests passed, 0 failed; doc-tests 0), `cargo check
+--locked --offline -p bufmgr --all-targets` (clean), `cargo clippy --locked
+--offline -p bufmgr --lib --no-deps -- -D warnings` (clean), `cargo fmt -p
+bufmgr -- --check` (clean), `cargo metadata --locked --no-deps` (exit 0),
+`git diff --check` (clean), `python3 scripts/ci/security_ratchet.py --check`
+before/after and `--update`/`--check`/`--self-test` (26 checks OK); baseline
+diff is only `crates/backend/storage/buffer/bufmgr` (`unsafe_count` 61 -> 37)
+and totals (`unsafe_count` 14210 -> 14186), with no increases elsewhere.

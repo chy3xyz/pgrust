@@ -1207,3 +1207,40 @@ only `crates/_support/mcx` (`files` 24 -> 25, `unsafe_count` 333 -> 271,
 pre-existing `crates/bin/waldesc` reduction and new `pg_waldump` entry were
 left out of this branch's baseline for coordinator merge, so raw scan totals
 are 14427 / 14317 / 1130 (4448 files / 945 crates).
+
+## W131 bufmgr phase-2 safe hardening (2026-12-23)
+
+Follow-up to W99 on branch `swarm/w131-bufmgr-phase2` inside
+`crates/backend/storage/buffer/bufmgr/**` (doc and baseline changes scoped
+to this crate and totals). Full categories, checked helpers, tests and
+validation are in
+[`docs/production/unsafe-audit-pilot.md`](../production/unsafe-audit-pilot.md#w131-bufmgr-phase-2-safe-hardening-2026-12-23).
+
+| Crate | Metric | Before | After | Delta |
+| --- | --- | ---: | ---: | ---: |
+| `crates/backend/storage/buffer/bufmgr` | `unsafe_count` | 61 | 37 | -24 |
+| `crates/backend/storage/buffer/bufmgr` | `unwrap_expect` | 4 | 4 | 0 |
+| `crates/backend/storage/buffer/bufmgr` | `panic` | 4 | 4 | 0 |
+| **Totals** | `unsafe_count` | 14210 | 14186 | -24 |
+| **Totals** | `unwrap_expect` | 14312 | 14312 | 0 |
+| **Totals** | `panic` | 1130 | 1130 | 0 |
+| **Totals** | `unimplemented_todo` | 0 | 0 | 0 |
+
+Added checked extent geometry/reservation layout arithmetic and release-range
+validation, bounds-checked extent state slices, documented safe syscall
+wrappers (`sysconf`, `mmap`, `madvise`, `mincore`), shared page
+read/copy/zero boundary helpers reused by read/write/checksum/dbcopy/resize,
+`PageRef`/`PageMut` LSN views, a safe `write_descriptors` boundary and
+`RefCell` private-ref TLS. Remaining `unsafe_count=37` is centralized raw
+allocation/pool/page/syscall boundaries; `unwrap_expect=4` and `panic=4` are
+the documented deliberate boot-order/void-seam/invariant boundaries
+unchanged. Miri/ASan were not run locally (missing components and no network
+installs; recommend CI Miri/ASan lanes). Validation (offline, locked,
+crate-local): `cargo test --locked --offline -p bufmgr` (130 passed),
+`cargo check --locked --offline -p bufmgr --all-targets` (clean), `cargo
+clippy --locked --offline -p bufmgr --lib --no-deps -- -D warnings` (clean),
+`cargo fmt -p bufmgr -- --check`, `cargo metadata --locked --no-deps`,
+`git diff --check`, `check_doc_paths.py`, and `security_ratchet.py --check/
+--update/--check/--self-test` (26 checks) passed. Baseline diff touches only
+`crates/backend/storage/buffer/bufmgr` (`unsafe_count` 61 -> 37) and totals
+(`14210 -> 14186`).

@@ -72,13 +72,15 @@ static BLOCKS_THP: AtomicBool = AtomicBool::new(false);
 static BLOCKS_NODUMP: AtomicBool = AtomicBool::new(false);
 static ACTIVE_BUFFERS: AtomicI32 = AtomicI32::new(0);
 
-/// Number of extents covering `n` buffers.
+/// Number of extents covering `n` buffers (saturating/clamped so extreme
+/// config values cannot overflow the old `n + 255` i32 arithmetic).
 pub(crate) fn extents_for(n: i32) -> i32 {
-    (n + EXTENT_BUFFERS - 1) >> EXTENT_SHIFT
+    let n = n.max(0) as i64;
+    ((n + (EXTENT_BUFFERS as i64 - 1)) >> EXTENT_SHIFT) as i32
 }
 
 pub(crate) fn round_up_extent(n: i32) -> i32 {
-    (n + EXTENT_BUFFERS - 1) & !(EXTENT_BUFFERS - 1)
+    n.max(0).saturating_add(EXTENT_BUFFERS - 1) & !(EXTENT_BUFFERS - 1)
 }
 
 #[cold]
@@ -90,6 +92,72 @@ fn config_error(msg: String, detail: Option<String>) -> Box<PgError> {
     Box::new(e)
 }
 
+/// Layout of the two reservations in bytes, computed with checked arithmetic
+/// so an extreme or inconsistent geometry returns an error instead of
+/// overflowing `usize`/`isize` or producing out-of-range pointer offsets.
+struct ReservationLayout {
+    blocks_len: usize,
+    raw_len: usize,
+    states_len: usize,
+    descs_padded: usize,
+    cvs_len: usize,
+    meta_len: usize,
+}
+
+fn round_up_page(len: usize) -> Option<usize> {
+    len.checked_add(PAGE - 1).map(|v| v & !(PAGE - 1))
+}
+
+fn reservation_layout(geo: &Geometry) -> Option<ReservationLayout> {
+    if geo.nbuffers_guc <= 0
+        || geo.max_buffers <= 0
+        || geo.boot_buffers <= 0
+        || geo.boot_buffers > geo.max_buffers
+        || geo.nbuffers_guc > geo.max_buffers
+        || geo.n_extents <= 0
+        || geo.n_extents != extents_for(geo.max_buffers)
+    {
+        return None;
+    }
+    let n_extents = usize::try_from(geo.n_extents).ok()?;
+    let max = usize::try_from(geo.max_buffers).ok()?;
+    let blocks_len = n_extents.checked_mul(EXTENT_BYTES)?;
+    let raw_len = blocks_len.checked_add(EXTENT_BYTES)?;
+    let states_len = round_up_page(n_extents)?;
+    let descs_len = max.checked_mul(DESC_BYTES)?;
+    let descs_padded = round_up_page(descs_len)?;
+    let cvs_len = round_up_page(max.checked_mul(CV_BYTES)?)?;
+    let meta_len = states_len.checked_add(descs_padded)?.checked_add(cvs_len)?;
+    // mmap lengths must fit the signed address-space limit.
+    if raw_len > isize::MAX as usize || meta_len > isize::MAX as usize {
+        return None;
+    }
+    Some(ReservationLayout {
+        blocks_len,
+        raw_len,
+        states_len,
+        descs_padded,
+        cvs_len,
+        meta_len,
+    })
+}
+
+/// SAFETY boundary for sysconf(3): reads a process/system constant.
+fn sysconf(name: libc::c_int) -> i64 {
+    // SAFETY: sysconf has no pointer arguments; `name` is one of libc's
+    // _SC_* constants.
+    unsafe { libc::sysconf(name) }
+}
+
+fn os_page_size() -> usize {
+    let size = sysconf(libc::_SC_PAGESIZE);
+    if size > 0 {
+        size as usize
+    } else {
+        PAGE
+    }
+}
+
 /// buf_grow: whether pgrust.memory_ladder is on as the pool is reserved (it acts only then; a later change needs a
 /// restart to widen the reservation).
 fn ladder_on_at_start() -> bool {
@@ -99,13 +167,8 @@ fn ladder_on_at_start() -> bool {
 
 /// This machine's physical memory (bytes; 0 unknown).
 fn physical_bytes() -> u64 {
-    // SAFETY: sysconf reads a constant, no pointers.
-    let (pages, size) = unsafe {
-        (
-            libc::sysconf(libc::_SC_PHYS_PAGES),
-            libc::sysconf(libc::_SC_PAGESIZE),
-        )
-    };
+    let pages = sysconf(libc::_SC_PHYS_PAGES);
+    let size = sysconf(libc::_SC_PAGESIZE);
     if pages <= 0 || size <= 0 {
         0
     } else {
@@ -134,6 +197,12 @@ pub(crate) fn grow_max_buffers(nbuffers: i32, ladder_on: bool, phys: u64) -> i32
 /// boot pool unchanged, last extent may be partial). Above it the boot pool
 /// rounds up to whole extents.
 pub(crate) fn plan_geometry(nbuffers: i32, max_guc: i32, thp: bool) -> PgResult<Geometry> {
+    if nbuffers <= 0 {
+        return Err(config_error(
+            format!("\"shared_buffers\" ({nbuffers} buffers) must be positive"),
+            None,
+        ));
+    }
     if max_guc != 0 && max_guc < nbuffers {
         return Err(config_error(
             format!(
@@ -154,13 +223,22 @@ pub(crate) fn plan_geometry(nbuffers: i32, max_guc: i32, thp: bool) -> PgResult<
     } else {
         round_up_extent(nbuffers).min(max_buffers)
     };
-    Ok(Geometry {
+    let geo = Geometry {
         nbuffers_guc: nbuffers,
         max_buffers,
         boot_buffers,
         n_extents: extents_for(max_buffers),
         thp,
-    })
+    };
+    if reservation_layout(&geo).is_none() {
+        return Err(config_error(
+            format!(
+                "\"shared_buffers\" ({nbuffers} buffers) and \"pgrust.buffer_pool_max\" ({max_buffers} buffers) exceed the maximum buffer pool reservation size"
+            ),
+            None,
+        ));
+    }
+    Ok(geo)
 }
 
 pub(crate) fn geometry_from_gucs(nbuffers: i32) -> PgResult<Geometry> {
@@ -187,19 +265,25 @@ const MAP_FLAGS: libc::c_int = libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::M
 const MAP_FLAGS: libc::c_int = libc::MAP_PRIVATE | libc::MAP_ANON;
 
 #[cfg(not(target_family = "wasm"))]
-fn map_anon(len: usize) -> Option<*mut u8> {
-    // SAFETY: fresh anonymous mapping; the kernel picks the address.
+fn mmap_anon(addr: *mut u8, len: usize, flags: libc::c_int) -> Option<*mut u8> {
+    // SAFETY: fresh private anonymous mapping; null `addr` lets the kernel pick
+    // the address, while MAP_FIXED callers own the exact mapped range.
     let p = unsafe {
         libc::mmap(
-            core::ptr::null_mut(),
+            addr.cast(),
             len,
             libc::PROT_READ | libc::PROT_WRITE,
-            MAP_FLAGS,
+            flags,
             -1,
             0,
         )
     };
     (p != libc::MAP_FAILED).then_some(p as *mut u8)
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn map_anon(len: usize) -> Option<*mut u8> {
+    mmap_anon(core::ptr::null_mut(), len, MAP_FLAGS)
 }
 
 /// wasm32 has no mmap: a reservation is one zeroed allocation of the linear
@@ -245,17 +329,39 @@ fn reserve_error(what: &str, len: usize) -> Box<PgError> {
     )
 }
 
+/// States array view for `n` extents from the metadata mapping's `states`
+/// pointer. The metadata mapping lives for the process and the first
+/// `n_extents` cells are initialized before publication.
+fn states_slice(ptr: *mut AtomicU8, n: usize) -> &'static [AtomicU8] {
+    assert!(!ptr.is_null(), "bufmgr: extent states not mapped");
+    // SAFETY: ptr is the page-aligned metadata mapping's states array; n cells
+    // are valid AtomicU8 slots for the process lifetime (initialized before
+    // MAP.states is published).
+    unsafe { core::slice::from_raw_parts(ptr, n) }
+}
+
 /// Maps the reservation for `geo`: blocks 2 MiB-aligned; states, descriptors
 /// and CVs in one metadata mapping. Nothing is touched, so none of it is
 /// resident until used.
 pub(crate) fn reserve(geo: &Geometry) -> PgResult<Reservation> {
-    let blocks_len = geo.n_extents as usize * EXTENT_BYTES;
-    let raw_len = blocks_len + EXTENT_BYTES;
+    let layout = reservation_layout(geo).ok_or_else(|| {
+        config_error(
+            "buffer pool geometry is invalid or exceeds the addressable reservation size"
+                .to_string(),
+            None,
+        )
+    })?;
+    let blocks_len = layout.blocks_len;
+    let raw_len = layout.raw_len;
     let raw = map_anon(raw_len).ok_or_else(|| reserve_error("blocks", blocks_len))?;
     mempolicy::maps::name(raw, raw_len, c"pgrust:shared_buffers");
     let head = raw.align_offset(EXTENT_BYTES);
+    assert!(
+        head < EXTENT_BYTES,
+        "buffer blocks mapping is not 2 MiB-alignable"
+    );
     let blocks = raw.wrapping_add(head);
-    let tail = raw_len - head - blocks_len;
+    let tail = EXTENT_BYTES - head;
     trim_slack(raw, head, blocks.wrapping_add(blocks_len), tail);
     if geo.thp {
         advise_huge(blocks, blocks_len)?;
@@ -263,26 +369,24 @@ pub(crate) fn reserve(geo: &Geometry) -> PgResult<Reservation> {
     BLOCKS_THP.store(geo.thp, Ordering::Relaxed);
     exclude_from_core(blocks, blocks_len);
 
-    let max = geo.max_buffers as usize;
-    let states_len = (geo.n_extents as usize).next_multiple_of(PAGE);
-    let descs_len = max * DESC_BYTES;
-    let cvs_len = (max * CV_BYTES).next_multiple_of(PAGE);
-    let meta_len = states_len + descs_len.next_multiple_of(PAGE) + cvs_len;
+    let n_extents = geo.n_extents as usize;
+    let meta_len = layout.meta_len;
+    debug_assert_eq!(
+        layout.states_len + layout.descs_padded + layout.cvs_len,
+        meta_len
+    );
     let meta = map_anon(meta_len).ok_or_else(|| reserve_error("metadata", meta_len))?;
     mempolicy::maps::name(meta, meta_len, c"pgrust:shared_buffers_meta");
-    let states = meta as *mut AtomicU8;
-    let descs = meta.wrapping_add(states_len);
-    let cvs = descs.wrapping_add(descs_len.next_multiple_of(PAGE));
-    for e in 0..geo.n_extents as usize {
-        let st = if (e as i32) < extents_for(geo.boot_buffers) {
-            ACTIVE
-        } else {
-            UNBORN
-        };
-        // SAFETY: e < n_extents <= states_len bytes of the fresh mapping.
-        unsafe { (*states.add(e)).store(st, Ordering::Relaxed) };
+    let states = states_slice(meta.cast::<AtomicU8>(), n_extents);
+    let descs = meta.wrapping_add(layout.states_len);
+    let cvs = descs.wrapping_add(layout.descs_padded);
+    let active_extents = extents_for(geo.boot_buffers).max(0) as usize;
+    for (e, cell) in states.iter().enumerate() {
+        let st = if e < active_extents { ACTIVE } else { UNBORN };
+        cell.store(st, Ordering::Relaxed);
     }
-    MAP.states.store(states, Ordering::Relaxed);
+    MAP.states
+        .store(states.as_ptr() as *mut AtomicU8, Ordering::Relaxed);
     MAP.blocks.store(blocks, Ordering::Relaxed);
     MAP.max_buffers.store(geo.max_buffers, Ordering::Relaxed);
     MAP.boot_buffers.store(geo.boot_buffers, Ordering::Relaxed);
@@ -301,14 +405,25 @@ pub(crate) fn reserve(geo: &Geometry) -> PgResult<Reservation> {
 /// keeps the whole array in the core. A refused advice only leaves the core
 /// as large as before.
 #[cfg(target_os = "linux")]
+fn madvise_range(p: *mut u8, len: usize, advice: libc::c_int) -> std::io::Result<()> {
+    // SAFETY: caller contract: p..p+len is a live mapping owned by this
+    // module; the advice only changes VM policy (no memory access).
+    let rc = unsafe { libc::madvise(p.cast(), len, advice) };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+#[cfg(target_os = "linux")]
 fn exclude_from_core(p: *mut u8, len: usize) {
     if std::env::var_os("PGRUST_CORE_DUMP_BUFFERS").is_some_and(|v| v == "1") {
         return;
     }
     BLOCKS_NODUMP.store(true, Ordering::Relaxed);
-    // SAFETY: the blocks reservation just mapped; the advice only changes
-    // what a core dump writes.
-    unsafe { libc::madvise(p as *mut libc::c_void, len, libc::MADV_DONTDUMP) };
+    // A refused advice only leaves the core as large as before.
+    let _ = madvise_range(p, len, libc::MADV_DONTDUMP);
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -323,7 +438,7 @@ pub fn blocks_span() -> (usize, usize) {
     }
     (
         base,
-        MAP.n_extents.load(Ordering::Relaxed).max(0) as usize * EXTENT_BYTES,
+        (MAP.n_extents.load(Ordering::Relaxed).max(0) as usize).saturating_mul(EXTENT_BYTES),
     )
 }
 
@@ -343,9 +458,8 @@ fn advise_huge(p: *mut u8, len: usize) -> PgResult<()> {
             ),
         ));
     }
-    // SAFETY: range lies inside the reservation just mapped.
-    if unsafe { libc::madvise(p as *mut libc::c_void, len, libc::MADV_HUGEPAGE) } != 0 {
-        let errno = std::io::Error::last_os_error();
+    // Range lies inside the reservation just mapped.
+    if let Err(errno) = madvise_range(p, len, libc::MADV_HUGEPAGE) {
         return Err(config_error(
             format!("could not enable transparent huge pages for the buffer pool: {errno}"),
             Some("\"pgrust.buffer_pool_thp\" is on but madvise(MADV_HUGEPAGE) failed.".to_string()),
@@ -383,7 +497,7 @@ pub(crate) fn set_active_buffers(n: i32) {
     bufmgr_seams::publish_active_buffers(n);
     // G1-A door 2: the block array is a NORESERVE reservation; its active extents are what it commits
     let shared = memledger::Acct::of(memledger::Consumer::SharedBuffers);
-    let bytes = n.max(0) as usize * BLCKSZ;
+    let bytes = (n.max(0) as usize).saturating_mul(BLCKSZ);
     {
         let owner =
             memledger::Owner::Cache(memledger::Holder::Of(memledger::Consumer::SharedBuffers));
@@ -416,7 +530,7 @@ static BLOCKS_RES: AtomicU32 = AtomicU32::new(memledger::resident::NONE);
 /// into, or a retired extent's released block, is not resident. Runs at `reserve` and under `RESIZING`.
 fn list_resident(shared: memledger::Acct, bytes: usize) {
     let lo = MAP.blocks.load(Ordering::Relaxed) as usize;
-    let span = computed_span().max(0) as usize * BLCKSZ;
+    let span = (computed_span().max(0) as usize).saturating_mul(BLCKSZ);
     let id = BLOCKS_RES.load(Ordering::Relaxed);
     if id != memledger::resident::NONE {
         memledger::resident::update(id, lo, span, bytes, shared);
@@ -447,16 +561,22 @@ pub(crate) fn n_extents() -> i32 {
 /// Buffer id range `[lo, hi)` of extent `e`; the last extent may be short.
 #[inline]
 pub(crate) fn extent_range(e: i32) -> (i32, i32) {
-    let lo = e << EXTENT_SHIFT;
-    (lo, (lo + EXTENT_BUFFERS).min(max_buffers()))
+    let max = max_buffers().max(0) as i64;
+    let lo = (e as i64) << EXTENT_SHIFT;
+    let hi = (lo + EXTENT_BUFFERS as i64).min(max);
+    (lo as i32, hi as i32)
 }
 
 #[inline]
 fn state_cell(e: i32) -> &'static AtomicU8 {
-    let states = MAP.states.load(Ordering::Relaxed);
-    debug_assert!(!states.is_null() && (0..n_extents()).contains(&e));
-    // SAFETY: e < n_extents; the metadata mapping lives for the process.
-    unsafe { &*states.add(e as usize) }
+    let states = states_slice(
+        MAP.states.load(Ordering::Relaxed),
+        n_extents().max(0) as usize,
+    );
+    debug_assert!((0..n_extents()).contains(&e));
+    // Slice indexing release-checks the extent id (out-of-range becomes a
+    // deterministic panic instead of raw-pointer UB).
+    &states[e as usize]
 }
 
 #[inline]
@@ -482,11 +602,41 @@ pub(crate) fn buffer_active(buf_id: i32) -> bool {
 /// through `pagegive` (D4685, CVE-2026-74674: never one MADV_DONTNEED over a
 /// whole 2 MiB-aligned range, which an extent always is) and gives the fresh
 /// mapping the reservation's name, core exclusion and huge-page advice again.
+#[cold]
+fn invalid_extent_error(e: i32) -> Box<PgError> {
+    Box::new(PgError::error(format!(
+        "invalid buffer extent {e} for block release"
+    )))
+}
+
 pub(crate) fn release_blocks(e: i32) -> PgResult<()> {
-    let (lo, hi) = extent_range(e);
+    let n = n_extents();
     let base = MAP.blocks.load(Ordering::Relaxed);
-    let p = base.wrapping_add(lo as usize * BLCKSZ);
-    let len = (hi - lo) as usize * BLCKSZ;
+    if base.is_null() || e < 0 || e >= n {
+        return Err(invalid_extent_error(e));
+    }
+    let (lo, hi) = extent_range(e);
+    if lo < 0 || hi <= lo {
+        return Err(invalid_extent_error(e));
+    }
+    let lo_u = lo as usize;
+    let hi_u = hi as usize;
+    let offset = lo_u
+        .checked_mul(BLCKSZ)
+        .ok_or_else(|| invalid_extent_error(e))?;
+    let len = (hi_u - lo_u)
+        .checked_mul(BLCKSZ)
+        .ok_or_else(|| invalid_extent_error(e))?;
+    let mapped = (n as usize)
+        .checked_mul(EXTENT_BYTES)
+        .ok_or_else(|| invalid_extent_error(e))?;
+    let end = offset
+        .checked_add(len)
+        .ok_or_else(|| invalid_extent_error(e))?;
+    if len == 0 || end > mapped {
+        return Err(invalid_extent_error(e));
+    }
+    let p = base.wrapping_add(offset);
     release_range(p, len)
 }
 
@@ -501,27 +651,17 @@ fn release_range(p: *mut u8, len: usize) -> PgResult<()> {
     }
     mempolicy::maps::name(p, len, c"pgrust:shared_buffers");
     if BLOCKS_NODUMP.load(Ordering::Relaxed) {
-        // SAFETY: the range just released; the advice only changes what a core dump writes.
-        unsafe { libc::madvise(p as *mut libc::c_void, len, libc::MADV_DONTDUMP) };
+        let _ = madvise_range(p, len, libc::MADV_DONTDUMP);
     }
     Ok(())
 }
 
 #[cfg(all(not(target_os = "linux"), not(target_family = "wasm")))]
 fn release_range(p: *mut u8, len: usize) -> PgResult<()> {
-    // SAFETY: MAP_FIXED over a range this module owns (inside the blocks
+    // MAP_FIXED over a range this module owns (inside the blocks
     // reservation, extent RETIRED): atomically replaces it with zero pages.
-    let q = unsafe {
-        libc::mmap(
-            p as *mut libc::c_void,
-            len,
-            libc::PROT_READ | libc::PROT_WRITE,
-            MAP_FLAGS | libc::MAP_FIXED,
-            -1,
-            0,
-        )
-    };
-    if q == libc::MAP_FAILED || q as *mut u8 != p {
+    let q = mmap_anon(p, len, MAP_FLAGS | libc::MAP_FIXED).ok_or_else(|| release_error(len))?;
+    if q != p {
         return Err(release_error(len));
     }
     Ok(())
@@ -531,9 +671,9 @@ fn release_range(p: *mut u8, len: usize) -> PgResult<()> {
 /// memory stays with the instance.
 #[cfg(target_family = "wasm")]
 fn release_range(p: *mut u8, len: usize) -> PgResult<()> {
-    // SAFETY: a range inside the blocks reservation; no pinned or valid buffer
-    // maps into it (the extent is RETIRED).
-    unsafe { core::ptr::write_bytes(p, 0, len) };
+    // A range inside the blocks reservation; no pinned or valid buffer maps
+    // into it (the extent is RETIRED).
+    crate::ops::zero_page_bytes(p, len);
     Ok(())
 }
 
@@ -543,6 +683,35 @@ fn release_error(len: usize) -> Box<PgError> {
     Box::new(PgError::error(format!(
         "could not release {len} bytes of buffer pool memory: {errno}"
     )))
+}
+
+/// mincore(2) pointer types differ between Linux/Android and the BSDs.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+type MincoreAddr = *mut libc::c_void;
+#[cfg(any(target_os = "linux", target_os = "android"))]
+type MincoreVec = *mut u8;
+#[cfg(all(
+    not(target_os = "linux"),
+    not(target_os = "android"),
+    not(target_family = "wasm")
+))]
+type MincoreAddr = *const libc::c_void;
+#[cfg(all(
+    not(target_os = "linux"),
+    not(target_os = "android"),
+    not(target_family = "wasm")
+))]
+type MincoreVec = *mut libc::c_char;
+
+/// One mincore(2) call. Caller contract: `p..p+len` lies inside the blocks
+/// reservation and `vec` holds at least ceil(len/page) entries.
+#[cfg(not(target_family = "wasm"))]
+fn mincore_raw(p: *mut u8, len: usize, vec: &mut [u8]) -> libc::c_int {
+    let addr = p as MincoreAddr;
+    let vec = vec.as_mut_ptr() as MincoreVec;
+    // SAFETY: caller contract: the range is mapped and the vector is large
+    // enough for the page count mincore reports into.
+    unsafe { libc::mincore(addr, len, vec) }
 }
 
 /// Resident bytes of the blocks reservation below `limit` buffers, from
@@ -555,42 +724,32 @@ pub(crate) fn resident_block_bytes(limit: i32) -> u64 {
     if base.is_null() {
         return 0;
     }
-    // SAFETY: sysconf has no preconditions.
-    let page = match unsafe { libc::sysconf(libc::_SC_PAGESIZE) } {
-        p if p > 0 => p as usize,
-        _ => PAGE,
+    let page = os_page_size();
+    let Some(total) = (limit.max(0) as usize).checked_mul(BLCKSZ) else {
+        return 0;
     };
-    let total = limit.max(0) as usize * BLCKSZ;
+    let mapped = (MAP.n_extents.load(Ordering::Relaxed).max(0) as usize)
+        .checked_mul(EXTENT_BYTES)
+        .unwrap_or(0);
+    let total = total.min(mapped);
+    let chunk_bytes = CHUNK_PAGES.saturating_mul(page);
     let mut vec = [0u8; CHUNK_PAGES];
     let mut resident = 0u64;
     let mut off = 0usize;
     while off < total {
-        let len = (total - off).min(CHUNK_PAGES * page);
+        let len = (total - off).min(chunk_bytes);
+        if len == 0 {
+            break;
+        }
         let pages = len.div_ceil(page);
-        // SAFETY: range inside the reservation; vec holds `pages` entries.
-        let rc = unsafe { mincore_raw(base.add(off), len, vec.as_mut_ptr()) };
+        debug_assert!(pages <= CHUNK_PAGES);
+        let rc = mincore_raw(base.wrapping_add(off), len, &mut vec[..pages]);
         if rc == 0 {
             resident += vec[..pages].iter().filter(|&&v| v & 1 != 0).count() as u64 * page as u64;
         }
         off += len;
     }
     resident
-}
-
-#[cfg(any(target_os = "linux", target_os = "android"))]
-unsafe fn mincore_raw(p: *mut u8, len: usize, vec: *mut u8) -> libc::c_int {
-    // SAFETY: caller contract.
-    unsafe { libc::mincore(p as *mut libc::c_void, len, vec) }
-}
-
-#[cfg(all(
-    not(target_os = "linux"),
-    not(target_os = "android"),
-    not(target_family = "wasm")
-))]
-unsafe fn mincore_raw(p: *mut u8, len: usize, vec: *mut u8) -> libc::c_int {
-    // SAFETY: caller contract.
-    unsafe { libc::mincore(p as *const libc::c_void, len, vec as *mut libc::c_char) }
 }
 
 /// wasm32: all of the linear memory is resident, so the blocks below `limit`
@@ -623,5 +782,116 @@ pub(crate) fn computed_span() -> i32 {
 pub(crate) const PIN_FLOOR_PER_PROC: i32 = 16;
 
 pub(crate) fn pin_floor_buffers() -> i32 {
-    (globals::MaxBackends() + types_storage::NUM_AUXILIARY_PROCS).max(1) * PIN_FLOOR_PER_PROC
+    let procs = globals::MaxBackends()
+        .saturating_add(types_storage::NUM_AUXILIARY_PROCS)
+        .max(1);
+    procs.saturating_mul(PIN_FLOOR_PER_PROC)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extent_count_and_rounding_do_not_overflow() {
+        assert_eq!(extents_for(0), 0);
+        assert_eq!(extents_for(-1), 0);
+        assert_eq!(extents_for(1), 1);
+        assert_eq!(extents_for(EXTENT_BUFFERS), 1);
+        assert_eq!(extents_for(EXTENT_BUFFERS + 1), 2);
+        assert_eq!(extents_for(i32::MAX), 8_388_608);
+        assert_eq!(round_up_extent(0), 0);
+        assert_eq!(round_up_extent(-1), 0);
+        assert_eq!(round_up_extent(1), EXTENT_BUFFERS);
+        assert_eq!(round_up_extent(EXTENT_BUFFERS), EXTENT_BUFFERS);
+        assert_eq!(round_up_extent(EXTENT_BUFFERS + 1), 2 * EXTENT_BUFFERS);
+        assert_eq!(round_up_extent(i32::MAX), i32::MAX - (EXTENT_BUFFERS - 1));
+        assert_eq!(round_up_extent(i32::MAX) % EXTENT_BUFFERS, 0);
+    }
+
+    #[test]
+    fn reservation_layout_checks_sizes_and_consistency() {
+        let geo = plan_geometry(1000, 4096, false).unwrap();
+        let layout = reservation_layout(&geo).unwrap();
+        assert_eq!(layout.blocks_len, geo.n_extents as usize * EXTENT_BYTES);
+        assert_eq!(layout.raw_len, layout.blocks_len + EXTENT_BYTES);
+        assert_eq!(
+            layout.meta_len,
+            layout.states_len + layout.descs_padded + layout.cvs_len
+        );
+        assert!(layout.states_len % PAGE == 0);
+        assert!(layout.descs_padded % PAGE == 0);
+        assert!(layout.cvs_len % PAGE == 0);
+
+        assert!(reservation_layout(&Geometry {
+            nbuffers_guc: 0,
+            ..geo
+        })
+        .is_none());
+        assert!(reservation_layout(&Geometry {
+            max_buffers: -1,
+            ..geo
+        })
+        .is_none());
+        assert!(reservation_layout(&Geometry {
+            boot_buffers: geo.max_buffers + 1,
+            ..geo
+        })
+        .is_none());
+        assert!(reservation_layout(&Geometry {
+            n_extents: geo.n_extents + 1,
+            ..geo
+        })
+        .is_none());
+        assert!(round_up_page(usize::MAX).is_none());
+        assert_eq!(round_up_page(0), Some(0));
+        assert_eq!(round_up_page(1), Some(PAGE));
+    }
+
+    #[test]
+    fn plan_geometry_and_reserve_reject_invalid_sizes() {
+        let zero = plan_geometry(0, 0, false).unwrap_err();
+        assert!(
+            zero.message.contains("must be positive"),
+            "{}",
+            zero.message
+        );
+        assert_eq!(zero.sqlstate, ERRCODE_CONFIG_FILE_ERROR);
+        let neg = plan_geometry(-8, 0, false).unwrap_err();
+        assert_eq!(neg.sqlstate, ERRCODE_CONFIG_FILE_ERROR);
+        let neg_max = plan_geometry(100, -1, false).unwrap_err();
+        assert_eq!(neg_max.sqlstate, ERRCODE_CONFIG_FILE_ERROR);
+
+        let bad = Geometry {
+            nbuffers_guc: 0,
+            max_buffers: 0,
+            boot_buffers: 0,
+            n_extents: 0,
+            thp: false,
+        };
+        let err = reserve(&bad)
+            .err()
+            .expect("invalid geometry must be refused");
+        assert_eq!(err.sqlstate, ERRCODE_CONFIG_FILE_ERROR);
+        let mismatched = Geometry {
+            nbuffers_guc: 100,
+            max_buffers: 100,
+            boot_buffers: 100,
+            n_extents: 2,
+            thp: false,
+        };
+        assert!(reserve(&mismatched).is_err());
+    }
+
+    #[test]
+    fn release_blocks_rejects_out_of_range_extent() {
+        for e in [-1, i32::MAX] {
+            let err = release_blocks(e).unwrap_err();
+            assert!(
+                err.message.contains("invalid buffer extent"),
+                "{}",
+                err.message
+            );
+        }
+    }
 }

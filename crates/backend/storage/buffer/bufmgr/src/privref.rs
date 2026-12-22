@@ -1,4 +1,4 @@
-use core::cell::UnsafeCell;
+use core::cell::RefCell;
 use core::mem::ManuallyDrop;
 
 use mcx::{MemoryContext, PgHashMap};
@@ -26,8 +26,8 @@ const EMPTY: PrivateRefCountEntry = PrivateRefCountEntry {
 };
 
 thread_local! {
-    static PRIV: UnsafeCell<PrivRef> = const {
-        UnsafeCell::new(PrivRef {
+    static PRIV: RefCell<PrivRef> = const {
+        RefCell::new(PrivRef {
             entries: [EMPTY; REFCOUNT_ARRAY_ENTRIES],
             reserved: -1,
             clock: 0,
@@ -40,9 +40,11 @@ thread_local! {
 #[inline(always)]
 fn with<R>(f: impl FnOnce(&mut PrivRef) -> R) -> R {
     PRIV.with(|p| {
-        // SAFETY: one backend = one thread and no callee below re-enters this
-        // module, so the &mut is unique for the closure's extent.
-        f(unsafe { &mut *p.get() })
+        // RefCell replaces the raw UnsafeCell borrow: one backend = one thread
+        // and no callee below re-enters this module, so the borrow is unique
+        // for the closure's extent; a future accidental re-entry becomes a
+        // checked failure rather than aliased &mut UB.
+        f(&mut p.borrow_mut())
     })
 }
 

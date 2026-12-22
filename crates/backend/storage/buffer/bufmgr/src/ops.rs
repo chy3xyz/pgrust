@@ -8,7 +8,7 @@ use lwlock::{
 use types_core::{BlockNumber, Buffer, BufferIsValid, XLogRecPtr, BLCKSZ};
 use types_error::{ErrorLocation, PgResult, ERROR};
 use types_storage::buf::{buftag, BM_DIRTY, BM_JUST_DIRTIED, BM_LOCKED, BM_PIN_COUNT_WAITER};
-use types_storage::bufpage::PageRef;
+use types_storage::bufpage::{PageMut, PageRef};
 use types_storage::storage::ProcSignalReason;
 
 use crate::buf_hdr::{
@@ -26,6 +26,53 @@ const PG_WAIT_BUFFERPIN: u32 = 0x0400_0000;
 pub const BUFFER_LOCK_UNLOCK: i32 = 0;
 pub const BUFFER_LOCK_SHARE: i32 = 1;
 pub const BUFFER_LOCK_EXCLUSIVE: i32 = 2;
+
+/// Reads a native-endian u16 header field from a pinned BLCKSZ page image.
+///
+/// Caller contract: `page` is readable for `BLCKSZ` bytes for the call (buffer
+/// pin/content lock or a local-buffer borrow). Bounds are release-checked and
+/// the read is unaligned so test/fixture images need no alignment promise.
+#[inline]
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
+pub(crate) fn read_page_u16(page: *const u8, off: usize) -> u16 {
+    assert!(
+        off <= BLCKSZ - 2,
+        "page u16 read out of bounds: offset {off}"
+    );
+    // SAFETY: bounds checked above; caller keeps the BLCKSZ image readable.
+    unsafe { page.add(off).cast::<u16>().read_unaligned() }
+}
+
+/// Copies `len` bytes between two distinct page images (`len <= BLCKSZ`).
+///
+/// Caller contract: `src` and `dst` are valid for `len` bytes and do not
+/// overlap (page images are either distinct buffer slots or a private copy).
+#[inline]
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
+pub(crate) fn copy_page_bytes(dst: *mut u8, src: *const u8, len: usize) {
+    assert!(len <= BLCKSZ, "page copy length {len} exceeds BLCKSZ");
+    // SAFETY: caller contract: non-overlapping valid ranges of `len` bytes.
+    unsafe { core::ptr::copy_nonoverlapping(src, dst, len) };
+}
+
+/// Zero-fills a writable range (a page image or an extent's block range).
+///
+/// Caller contract: `dst` is writable for `len` bytes and owned exclusively
+/// for the call (caller pin/exclusive lock or a retired extent range).
+#[inline]
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
+pub(crate) fn zero_page_bytes(dst: *mut u8, len: usize) {
+    assert!(!dst.is_null(), "null page destination");
+    // SAFETY: caller contract: `dst` is writable for `len` bytes.
+    unsafe { core::ptr::write_bytes(dst, 0, len) };
+}
+
+#[inline]
+fn non_null_page(p: *mut u8) -> core::ptr::NonNull<u8> {
+    assert!(!p.is_null(), "buffer page pointer is null");
+    // SAFETY: null checked above.
+    unsafe { core::ptr::NonNull::new_unchecked(p) }
+}
 
 #[inline]
 fn shared_desc(buffer: Buffer) -> &'static BufferDesc {
@@ -317,9 +364,8 @@ pub(crate) fn zero_buffer_page(buffer: Buffer) {
         BufferGetBlockPtr(buffer)
     };
     debug_assert!(!p.is_null());
-    // SAFETY: pinned page image of BLCKSZ bytes; caller owns the image
-    // exclusively as documented above.
-    unsafe { core::ptr::write_bytes(p, 0, BLCKSZ) };
+    // Caller owns the image exclusively as documented above.
+    zero_page_bytes(p, BLCKSZ);
 }
 
 /// BufferGetPage: raw page pointer, valid while the caller's pin is held.
@@ -328,11 +374,11 @@ pub fn BufferGetPagePtr(buffer: Buffer) -> core::ptr::NonNull<u8> {
     if buffer < 0 {
         let p = crate::localbuf::local_block_ptr(buffer);
         debug_assert!(!p.is_null());
-        // SAFETY: pinned local buffers have their block storage allocated.
-        return unsafe { core::ptr::NonNull::new_unchecked(p) };
+        // Pinned local buffers have their block storage allocated.
+        return non_null_page(p);
     }
-    // SAFETY: pool pointer is non-null for a valid buffer id.
-    unsafe { core::ptr::NonNull::new_unchecked(BufferGetBlockPtr(buffer)) }
+    // Pool pointer is non-null for a valid buffer id.
+    non_null_page(BufferGetBlockPtr(buffer))
 }
 
 /// Pin-scoped read view (types_storage PageRef is the vocabulary heapam
@@ -348,30 +394,66 @@ pub fn buffer_page_is_new(buffer: Buffer) -> bool {
 }
 
 // pd_lsn is two u32 halves (PageXLogRecPtr); written only under the content
-// lock, read under pin — raw-ptr access, never a &mut over the page.
+// lock, read under pin — raw-ptr PageRef view, never a &mut over the page.
 pub fn buffer_page_get_lsn(buffer: Buffer) -> XLogRecPtr {
-    let p = BufferGetPagePtr(buffer).as_ptr();
-    // SAFETY: pinned page image; 4-aligned reads at offsets 0 and 4.
-    unsafe {
-        let xlogid = p.cast::<u32>().read();
-        let xrecoff = p.add(4).cast::<u32>().read();
-        ((xlogid as u64) << 32) | xrecoff as u64
-    }
+    buffer_page_ref(buffer).lsn()
 }
 
 pub fn buffer_page_set_lsn(buffer: Buffer, lsn: XLogRecPtr) {
-    let p = BufferGetPagePtr(buffer).as_ptr();
-    // SAFETY: caller holds the exclusive content lock (C PageSetLSN contract).
-    unsafe {
-        p.cast::<u32>().write((lsn >> 32) as u32);
-        p.add(4).cast::<u32>().write(lsn as u32);
-    }
+    // SAFETY: caller holds the exclusive content lock (C PageSetLSN contract);
+    // PageMut is a raw-pointer view, not a whole-page &mut.
+    let mut page = unsafe { PageMut::from_raw(BufferGetPagePtr(buffer)) };
+    page.set_lsn(lsn);
 }
 
 /// RestoreBlockImage's memcpy onto BufferGetPage (seam surface for xlogutils).
 pub fn overwrite_buffer_page(buffer: Buffer, page: &[u8]) {
     assert!(page.len() <= BLCKSZ);
     let p = BufferGetPagePtr(buffer).as_ptr();
-    // SAFETY: pinned + caller holds the exclusive content lock during redo.
-    unsafe { core::ptr::copy_nonoverlapping(page.as_ptr(), p, page.len()) };
+    // Pinned + caller holds the exclusive content lock during redo.
+    copy_page_bytes(p, page.as_ptr(), page.len());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn read_page_u16_reads_native_fields_unaligned() {
+        let mut buf = [0u8; BLCKSZ + 1];
+        buf[1 + 8..1 + 10].copy_from_slice(&0x1234u16.to_ne_bytes());
+        buf[1 + 14..1 + 16].copy_from_slice(&0xBEEFu16.to_ne_bytes());
+        let base = buf.as_ptr().wrapping_add(1);
+        assert_eq!(read_page_u16(base, 8), 0x1234);
+        assert_eq!(read_page_u16(base, 14), 0xBEEF);
+        assert_eq!(read_page_u16(base, 0), 0);
+    }
+
+    #[test]
+    #[should_panic(expected = "out of bounds")]
+    fn read_page_u16_rejects_out_of_bounds() {
+        let buf = [0u8; BLCKSZ];
+        let _ = read_page_u16(buf.as_ptr(), BLCKSZ - 1);
+    }
+
+    #[test]
+    fn copy_and_zero_page_bytes_cover_full_and_partial_pages() {
+        let src = [0xABu8; BLCKSZ];
+        let mut dst = [0u8; BLCKSZ];
+        copy_page_bytes(dst.as_mut_ptr(), src.as_ptr(), BLCKSZ);
+        assert_eq!(dst, src);
+        zero_page_bytes(dst.as_mut_ptr(), BLCKSZ);
+        assert!(dst.iter().all(|&b| b == 0));
+        copy_page_bytes(dst.as_mut_ptr(), src.as_ptr(), 16);
+        assert!(dst[..16].iter().all(|&b| b == 0xAB));
+        assert!(dst[16..].iter().all(|&b| b == 0));
+    }
+
+    #[test]
+    #[should_panic(expected = "exceeds BLCKSZ")]
+    fn copy_page_bytes_rejects_oversized_len() {
+        let src = [0u8; BLCKSZ];
+        let mut dst = [0u8; BLCKSZ];
+        copy_page_bytes(dst.as_mut_ptr(), src.as_ptr(), BLCKSZ + 1);
+    }
 }
