@@ -1,14 +1,14 @@
 #!/usr/bin/env bash
 # PITR drill: take (or reuse) a pg_basebackup, restore it with archived WAL to
-# a target time or LSN on a disposable PostgreSQL 18 instance, validate, then
-# shut down and clean up.
+# a target time or LSN on a disposable PostgreSQL 18 or pgrust instance,
+# validate, then shut down and clean up.
 #
 # Supported reference path: native PostgreSQL 18 primary -> official PG18
 # pg_basebackup/pg_verifybackup -> disposable native PostgreSQL 18 restore
 # target. pgrust does not ship pg_basebackup/pg_verifybackup/pg_ctl, and
 # pgrust-specific basebackup/PITR is NOT production-validated yet; the pgrust
-# source path is therefore explicitly gated behind --source-flavor pgrust
-# --experimental-pgrust.
+# source path and the pgrust restore target (pgrust self-restore) are
+# explicitly gated behind --experimental-pgrust.
 #
 # Exit codes: 0 success, 1 runtime/validation error, 2 usage error, 3 gated.
 set -euo pipefail
@@ -24,6 +24,9 @@ SOURCE_PORT=${PITR_SOURCE_PORT:-${PGPORT:-5432}}
 SOURCE_USER=${PITR_SOURCE_USER:-${PGUSER:-postgres}}
 SOURCE_DB=${PITR_SOURCE_DB:-postgres}
 SOURCE_FLAVOR=native
+TARGET_FLAVOR=native
+TARGET_PG_BIN=""
+TARGET_PGRUST_SHAREDIR=""
 EXPERIMENTAL_PGRUST=0
 PASSWORD_FILE=""
 WAL_ARCHIVE=""
@@ -103,15 +106,16 @@ Source connection:
                           basebackup/PITR path is not production-validated;
                           use the native PG18 reference drill instead.
   --experimental-pgrust   Explicit acknowledgement required together with
-                          --source-flavor pgrust. Uses official PG18
-                          pg_basebackup against the source and restores into a
-                          native PG18 disposable target; still not evidence
-                          for production readiness.
+                          --source-flavor pgrust and/or --target-flavor pgrust.
+                          Uses official PG18 pg_basebackup against the source
+                          and restores into the selected disposable target
+                          flavor; still not evidence for production readiness.
 
 Base backup / WAL:
   --pg-bin DIR            Directory with official PostgreSQL 18 binaries (or
-                          PG_BIN): pg_basebackup, pg_verifybackup, postgres,
-                          psql. pgrust tarballs lack all but postgres/psql.
+                          PG_BIN): pg_basebackup, pg_verifybackup, psql, and
+                          postgres for the native restore target. pgrust
+                          tarballs lack all but postgres/psql.
   --basebackup DIR        Optional existing plain-format pg_basebackup directory
                           to copy into the disposable work dir and verify
                           instead of running a fresh pg_basebackup.
@@ -128,6 +132,22 @@ Base backup / WAL:
                           same as --source-db).
 
 Target:
+  --target-flavor native|pgrust
+                          Restore target server flavor (default native).
+                          pgrust is experimental and gated: requires
+                          --experimental-pgrust and --target-pg-bin DIR. The
+                          disposable copy is recovered by pgrust's own
+                          postgres (pgrust self-restore); still not production
+                          evidence.
+  --target-pg-bin DIR     Directory with pgrust target binaries for
+                          --target-flavor pgrust: postgres, psql (optional;
+                          falls back to --pg-bin psql), and share/ (unless
+                          --target-pgrust-sharedir or PGRUST_PGSHAREDIR is
+                          given). Invalid with --target-flavor native.
+  --target-pgrust-sharedir DIR
+                          pgrust share tree (postgres.bki, timezone/) for the
+                          pgrust restore target. Default: DIR/share beside
+                          --target-pg-bin, then PGRUST_PGSHAREDIR.
   --port PORT             Disposable server port (default 55433; not 5432).
   --timeout SECONDS       Recovery/promotion timeout (default 300).
   --keep                  Keep the disposable run directory/logs after
@@ -147,6 +167,10 @@ Notes:
     requires pg_is_in_recovery() = false.
   - Table checksums sort md5(t::text) for the whole table; prefer small tables
     or --verify-sql for very large databases.
+  - A pgrust restore target is started with PGRUST_PGSHAREDIR/PGRUST_TZDIR,
+    RUST_MIN_STACK=33554432 (unless already set), a 60 MB stack limit, and
+    -c io_method=sync -c max_stack_depth=60000; it still uses official PG18
+    pg_basebackup/pg_verifybackup and the normal recovery.signal settings.
 EOF
 }
 
@@ -320,6 +344,33 @@ while [ $# -gt 0 ]; do
             SOURCE_FLAVOR=${1#*=}
             shift
             ;;
+        --target-flavor)
+            need_value "$1" "$#"
+            TARGET_FLAVOR=$2
+            shift 2
+            ;;
+        --target-flavor=*)
+            TARGET_FLAVOR=${1#*=}
+            shift
+            ;;
+        --target-pg-bin)
+            need_value "$1" "$#"
+            TARGET_PG_BIN=$2
+            shift 2
+            ;;
+        --target-pg-bin=*)
+            TARGET_PG_BIN=${1#*=}
+            shift
+            ;;
+        --target-pgrust-sharedir)
+            need_value "$1" "$#"
+            TARGET_PGRUST_SHAREDIR=$2
+            shift 2
+            ;;
+        --target-pgrust-sharedir=*)
+            TARGET_PGRUST_SHAREDIR=${1#*=}
+            shift
+            ;;
         --experimental-pgrust)
             EXPERIMENTAL_PGRUST=1
             shift
@@ -489,14 +540,34 @@ case "$SOURCE_FLAVOR" in
     native|pgrust) ;;
     *) usage_error "--source-flavor must be native or pgrust" ;;
 esac
-if [ "$SOURCE_FLAVOR" = pgrust ] && [ "$EXPERIMENTAL_PGRUST" -ne 1 ]; then
-    printf '%s: error: pgrust-specific basebackup/PITR is gated: pgrust release tarballs do not ship pg_basebackup/pg_verifybackup/pg_ctl, and pgrust basebackup/recovery is not production-validated yet.\n' "$SCRIPT_NAME" >&2
-    printf '%s:        Use the native PostgreSQL 18 reference drill (--source-flavor native, default), or pass --source-flavor pgrust --experimental-pgrust to run the experimental cross-check against a native PG18 disposable target.\n' "$SCRIPT_NAME" >&2
-    printf '%s:        See docs/runbooks/backup-restore-pitr.md.\n' "$SCRIPT_NAME" >&2
-    exit 3
+case "$TARGET_FLAVOR" in
+    native|pgrust) ;;
+    *) usage_error "--target-flavor must be native or pgrust" ;;
+esac
+if [ "$TARGET_FLAVOR" = pgrust ] && [ -z "$TARGET_PG_BIN" ]; then
+    usage_error "--target-flavor pgrust requires --target-pg-bin DIR"
 fi
-if [ "$SOURCE_FLAVOR" = native ] && [ "$EXPERIMENTAL_PGRUST" -eq 1 ]; then
-    usage_error "--experimental-pgrust requires --source-flavor pgrust"
+if [ "$TARGET_FLAVOR" = native ] && [ -n "$TARGET_PG_BIN" ]; then
+    usage_error "--target-pg-bin requires --target-flavor pgrust (native uses --pg-bin)"
+fi
+if [ "$TARGET_FLAVOR" = native ] && [ -n "$TARGET_PGRUST_SHAREDIR" ]; then
+    usage_error "--target-pgrust-sharedir requires --target-flavor pgrust"
+fi
+if [ "$SOURCE_FLAVOR" = pgrust ] || [ "$TARGET_FLAVOR" = pgrust ]; then
+    if [ "$EXPERIMENTAL_PGRUST" -ne 1 ]; then
+        if [ "$TARGET_FLAVOR" = pgrust ]; then
+            printf '%s: error: pgrust restore target is gated: pgrust self-restore PITR is experimental, pgrust release tarballs do not ship pg_basebackup/pg_verifybackup/pg_ctl, and pgrust basebackup/recovery is not production-validated yet.\n' "$SCRIPT_NAME" >&2
+            printf '%s:        Use the native PostgreSQL 18 reference drill (--target-flavor native, default), or pass --target-flavor pgrust --target-pg-bin DIR --experimental-pgrust to run the experimental pgrust self-restore drill.\n' "$SCRIPT_NAME" >&2
+            printf '%s:        See docs/runbooks/backup-restore-pitr.md.\n' "$SCRIPT_NAME" >&2
+        else
+            printf '%s: error: pgrust-specific basebackup/PITR is gated: pgrust release tarballs do not ship pg_basebackup/pg_verifybackup/pg_ctl, and pgrust basebackup/recovery is not production-validated yet.\n' "$SCRIPT_NAME" >&2
+            printf '%s:        Use the native PostgreSQL 18 reference drill (--source-flavor native, default), or pass --source-flavor pgrust --experimental-pgrust to run the experimental cross-check against a native PG18 disposable target.\n' "$SCRIPT_NAME" >&2
+            printf '%s:        See docs/runbooks/backup-restore-pitr.md.\n' "$SCRIPT_NAME" >&2
+        fi
+        exit 3
+    fi
+elif [ "$EXPERIMENTAL_PGRUST" -eq 1 ]; then
+    usage_error "--experimental-pgrust requires --source-flavor pgrust and/or --target-flavor pgrust"
 fi
 
 case "$SOURCE_PORT" in
@@ -648,12 +719,73 @@ check_pg_major() {
 
 PG_BASEBACKUP_BIN=$(resolve_tool pg_basebackup)
 PG_VERIFYBACKUP_BIN=$(resolve_tool pg_verifybackup)
-POSTGRES_BIN=$(resolve_tool postgres)
 PSQL_BIN=$(resolve_tool psql)
 check_pg_major pg_basebackup "$PG_BASEBACKUP_BIN"
 check_pg_major pg_verifybackup "$PG_VERIFYBACKUP_BIN"
-check_pg_major postgres "$POSTGRES_BIN"
 check_pg_major psql "$PSQL_BIN"
+
+TARGET_POSTGRES_BIN=""
+TARGET_PSQL_BIN=""
+TARGET_PGRUST_TZDIR=""
+if [ "$TARGET_FLAVOR" = native ]; then
+    POSTGRES_BIN=$(resolve_tool postgres)
+    check_pg_major postgres "$POSTGRES_BIN"
+    TARGET_POSTGRES_BIN=$POSTGRES_BIN
+    TARGET_PSQL_BIN=$PSQL_BIN
+else
+    if [ ! -d "$TARGET_PG_BIN" ]; then
+        die "--target-pg-bin directory does not exist: $TARGET_PG_BIN"
+    fi
+    TARGET_PG_BIN=$(cd "$TARGET_PG_BIN" && pwd -P) || die "cannot resolve --target-pg-bin directory"
+    TARGET_POSTGRES_BIN="${TARGET_PG_BIN%/}/postgres"
+    if [ ! -x "$TARGET_POSTGRES_BIN" ]; then
+        die "--target-flavor pgrust requires an executable postgres binary at: $TARGET_POSTGRES_BIN"
+    fi
+    check_pg_major "pgrust target postgres" "$TARGET_POSTGRES_BIN"
+    if ! TARGET_VERSION_LINE=$("$TARGET_POSTGRES_BIN" --version 2>/dev/null); then
+        die "failed to run '$TARGET_POSTGRES_BIN --version' for pgrust target postgres"
+    fi
+    case "$TARGET_VERSION_LINE" in
+        *pgrust*|*PGRUST*) ;;
+        *)
+            die "--target-flavor pgrust requires the target postgres binary to report pgrust, got: $TARGET_VERSION_LINE"
+            ;;
+    esac
+    if [ -x "${TARGET_PG_BIN%/}/psql" ]; then
+        TARGET_PSQL_BIN="${TARGET_PG_BIN%/}/psql"
+        check_pg_major "pgrust target psql" "$TARGET_PSQL_BIN"
+    else
+        TARGET_PSQL_BIN=$PSQL_BIN
+    fi
+    if [ -n "$TARGET_PGRUST_SHAREDIR" ]; then
+        if [ ! -d "$TARGET_PGRUST_SHAREDIR" ]; then
+            die "--target-pgrust-sharedir directory does not exist: $TARGET_PGRUST_SHAREDIR"
+        fi
+        TARGET_PGRUST_SHAREDIR=$(cd "$TARGET_PGRUST_SHAREDIR" && pwd -P) || die "cannot resolve --target-pgrust-sharedir directory"
+    elif [ -n "${PGRUST_PGSHAREDIR:-}" ]; then
+        if [ ! -d "$PGRUST_PGSHAREDIR" ]; then
+            die "PGRUST_PGSHAREDIR directory does not exist: $PGRUST_PGSHAREDIR"
+        fi
+        TARGET_PGRUST_SHAREDIR=$(cd "$PGRUST_PGSHAREDIR" && pwd -P) || die "cannot resolve PGRUST_PGSHAREDIR directory"
+    elif [ -f "${TARGET_PG_BIN%/}/share/postgres.bki" ]; then
+        TARGET_PGRUST_SHAREDIR=$(cd "${TARGET_PG_BIN%/}/share" && pwd -P) || die "cannot resolve pgrust target share directory"
+    else
+        die "--target-flavor pgrust requires a pgrust share tree: pass --target-pgrust-sharedir DIR, set PGRUST_PGSHAREDIR, or place share/postgres.bki beside --target-pg-bin"
+    fi
+    if [ ! -f "$TARGET_PGRUST_SHAREDIR/postgres.bki" ]; then
+        die "pgrust target share directory is missing postgres.bki: $TARGET_PGRUST_SHAREDIR"
+    fi
+    if [ -n "${PGRUST_TZDIR:-}" ]; then
+        if [ ! -d "$PGRUST_TZDIR" ]; then
+            die "PGRUST_TZDIR directory does not exist: $PGRUST_TZDIR"
+        fi
+        TARGET_PGRUST_TZDIR=$(cd "$PGRUST_TZDIR" && pwd -P) || die "cannot resolve PGRUST_TZDIR directory"
+    elif [ -d "$TARGET_PGRUST_SHAREDIR/timezone" ]; then
+        TARGET_PGRUST_TZDIR="$TARGET_PGRUST_SHAREDIR/timezone"
+    else
+        die "pgrust target share directory is missing timezone/ (set PGRUST_TZDIR to a timezone data directory): $TARGET_PGRUST_SHAREDIR"
+    fi
+fi
 
 # --- Validate source connection --------------------------------------------
 
@@ -726,12 +858,22 @@ case "$SOURCE_VERSION" in
         ;;
 esac
 if [ "$SOURCE_FLAVOR" = pgrust ]; then
-    warn "experimental pgrust source path enabled: pgrust basebackup/PITR is not production-validated; restore target is a native PostgreSQL 18 disposable cluster"
+    if [ "$TARGET_FLAVOR" = pgrust ]; then
+        warn "experimental pgrust source and target path enabled: pgrust basebackup/PITR and pgrust self-restore are not production-validated"
+    else
+        warn "experimental pgrust source path enabled: pgrust basebackup/PITR is not production-validated; restore target is a native PostgreSQL 18 disposable cluster"
+    fi
+fi
+if [ "$TARGET_FLAVOR" = pgrust ]; then
+    warn "experimental pgrust restore target enabled: pgrust self-restore PITR with '$TARGET_POSTGRES_BIN' is not production-validated and is not evidence of production PITR readiness"
 fi
 
 if [ "$DRY_RUN" -eq 1 ]; then
     info "dry-run: validation OK"
     info "dry-run: source=$SOURCE_FLAVOR $SOURCE_HOST:$SOURCE_PORT/$SOURCE_DB user=$SOURCE_USER wal_level=$SOURCE_WAL_LEVEL archive_mode=$SOURCE_ARCHIVE_MODE"
+    if [ "$TARGET_FLAVOR" = pgrust ]; then
+        info "dry-run: target_flavor=pgrust target_bin=$TARGET_POSTGRES_BIN target_psql=$TARGET_PSQL_BIN target_sharedir=$TARGET_PGRUST_SHAREDIR target_tzdir=$TARGET_PGRUST_TZDIR"
+    fi
     if [ -n "$BASEBACKUP_DIR" ]; then
         info "dry-run: would reuse and pg_verifybackup existing basebackup: $BASEBACKUP_DIR"
     else
@@ -749,7 +891,11 @@ if [ "$DRY_RUN" -eq 1 ]; then
     if [ "$SWITCH_WAL" -eq 1 ]; then
         info "dry-run: would call pg_switch_wal() and wait up to ${ARCHIVE_WAIT}s for archiving"
     fi
-    info "dry-run: would start disposable PostgreSQL 18 on port $PORT, recover, verify in database '$VERIFY_DB', then clean up"
+    if [ "$TARGET_FLAVOR" = pgrust ]; then
+        info "dry-run: would start disposable pgrust recovery target on port $PORT, recover, verify in database '$VERIFY_DB', then clean up"
+    else
+        info "dry-run: would start disposable PostgreSQL 18 on port $PORT, recover, verify in database '$VERIFY_DB', then clean up"
+    fi
     exit 0
 fi
 
@@ -938,7 +1084,7 @@ rm -f -- "$DATA_DIR/standby.signal" "$DATA_DIR/postmaster.pid"
 # --- Start recovery and wait for promotion ---------------------------------
 
 psql_recovered() {
-    "$PSQL_BIN" -X -w -v ON_ERROR_STOP=1 -h "$SOCKET_DIR" -p "$PORT" \
+    "$TARGET_PSQL_BIN" -X -w -v ON_ERROR_STOP=1 -h "$SOCKET_DIR" -p "$PORT" \
         -U postgres -d "$VERIFY_DB" "$@"
 }
 
@@ -950,7 +1096,7 @@ wait_recovery_complete() {
             SERVER_PID=""
             return 1
         fi
-        if out=$("$PSQL_BIN" -X -w -h "$SOCKET_DIR" -p "$PORT" \
+        if out=$("$TARGET_PSQL_BIN" -X -w -h "$SOCKET_DIR" -p "$PORT" \
                 -U postgres -d postgres -At -c "SELECT pg_is_in_recovery()" 2>/dev/null); then
             out=$(printf '%s' "$out" | tr -d '[:space:]')
             if [ "$out" = "f" ]; then
@@ -970,8 +1116,20 @@ wait_recovery_complete() {
 }
 
 RECOVERY_START=$(date +%s)
-info "starting disposable PostgreSQL 18 recovery on port $PORT (unix socket only)"
-"$POSTGRES_BIN" -D "$DATA_DIR" >"$SERVER_LOG" 2>&1 &
+if [ "$TARGET_FLAVOR" = pgrust ]; then
+    info "starting disposable pgrust recovery target on port $PORT (unix socket only)"
+    (
+        ulimit -s 65520 2>/dev/null || true
+        export RUST_MIN_STACK="${RUST_MIN_STACK:-33554432}"
+        export PGRUST_PGSHAREDIR="$TARGET_PGRUST_SHAREDIR"
+        export PGRUST_TZDIR="$TARGET_PGRUST_TZDIR"
+        exec "$TARGET_POSTGRES_BIN" -D "$DATA_DIR" \
+            -c io_method=sync -c max_stack_depth=60000
+    ) >"$SERVER_LOG" 2>&1 &
+else
+    info "starting disposable PostgreSQL 18 recovery on port $PORT (unix socket only)"
+    "$TARGET_POSTGRES_BIN" -D "$DATA_DIR" >"$SERVER_LOG" 2>&1 &
+fi
 SERVER_PID=$!
 
 if ! wait_recovery_complete; then
@@ -1074,6 +1232,6 @@ else
     TARGET_DESC="time:$TARGET_TIME"
 fi
 info "recovered_server=$RECOVERED_VERSION"
-info "PITR_DRILL_OK source_flavor=$SOURCE_FLAVOR source=$SOURCE_HOST:$SOURCE_PORT/$SOURCE_DB basebackup=$(if [ -n "$BASEBACKUP_DIR" ]; then printf existing; else printf fresh; fi) target=$TARGET_DESC verify_db=$VERIFY_DB tables=$TABLE_COUNT verify_sql=$VERIFY_SQL_COUNT recovery_seconds=$RECOVERY_SECONDS total_seconds=$DRILL_SECONDS"
+info "PITR_DRILL_OK source_flavor=$SOURCE_FLAVOR target_flavor=$TARGET_FLAVOR source=$SOURCE_HOST:$SOURCE_PORT/$SOURCE_DB basebackup=$(if [ -n "$BASEBACKUP_DIR" ]; then printf existing; else printf fresh; fi) target=$TARGET_DESC verify_db=$VERIFY_DB tables=$TABLE_COUNT verify_sql=$VERIFY_SQL_COUNT recovery_seconds=$RECOVERY_SECONDS total_seconds=$DRILL_SECONDS"
 
 exit 0

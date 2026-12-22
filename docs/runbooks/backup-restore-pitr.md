@@ -87,7 +87,7 @@ Details and caveats:
 | `scripts/ops/backup_logical.sh` | `pg_dump`, `psql` | Official PostgreSQL 18 client tools via `PG_BIN`/`--pg-bin` or `PATH`; major 18 is enforced |
 | `scripts/ops/restore_drill.sh` (`--mode local`) | `initdb`, `postgres`, `pg_restore`, `psql` | Official PostgreSQL 18 server+client tools via `PG_BIN`/`--pg-bin` or `PATH`; major 18 is enforced |
 | `scripts/ops/restore_drill.sh` (`--mode docker`) | Docker CLI and a locally present `postgres:18` image | The image must be pre-pulled/preloaded; the script never pulls images |
-| `scripts/ops/pitr_drill.sh` | `pg_basebackup`, `pg_verifybackup`, `postgres`, `psql` | Official PostgreSQL 18 tools via `PG_BIN`/`--pg-bin` or `PATH`; major 18 is enforced |
+| `scripts/ops/pitr_drill.sh` | `pg_basebackup`, `pg_verifybackup`, `psql`; native target also `postgres`; pgrust target uses pgrust `postgres` (optional `psql`) and share tree via `--target-pg-bin`/`--target-pgrust-sharedir` | Official PostgreSQL 18 tools via `PG_BIN`/`--pg-bin` or `PATH` for backup/verify/client; major 18 is enforced for native and pgrust target binaries |
 
 Common prerequisites: bash (the scripts are compatible with bash 3.2+), standard
 POSIX utilities (`find`, `awk`, `sed`, `mktemp`, `date`, `cp`, `rm`), and either
@@ -99,7 +99,7 @@ POSIX utilities (`find`, `awk`, `sed`, `mktemp`, `date`, `cp`, `rm`), and either
 |---|---|---|---|
 | `backup_logical.sh` | Consistent custom-format logical dump of one database, plus `.sha256` and `.meta`, optional compression and retention pruning | `--dry-run` / `--check`: validates arguments, tools, connection, server version, and output directory; no dump or prune | `0` success, `1` runtime/validation error, `2` usage error |
 | `restore_drill.sh` | Restore a custom-format dump into a brand-new disposable PostgreSQL 18 cluster (local or Docker), verify integrity/counts/checksums/SQL, then clean up | `--dry-run` / `--check`: validates arguments, tools, dump/checksum, and target safety; no server start | `0` success, `1` runtime/validation error, `2` usage error |
-| `pitr_drill.sh` | Native PostgreSQL 18 reference PITR drill: base backup plus archived WAL recovered to a target time or LSN in a disposable cluster, verify, then clean up | `--dry-run` / `--check`: validates arguments, tools, source connection, WAL archive, basebackup directory, and target settings; no base backup, source SQL, recovery, or temp dirs | `0` success, `1` runtime/validation error, `2` usage error, `3` pgrust path gated |
+| `pitr_drill.sh` | PITR drill: base backup plus archived WAL recovered to a target time or LSN in a disposable cluster, verify, then clean up. Default target is native PostgreSQL 18; experimental `--target-flavor pgrust --target-pg-bin DIR` recovers into pgrust itself | `--dry-run` / `--check`: validates arguments, tools, source connection, WAL archive, basebackup directory, target flavor/binaries/share, and target settings; no base backup, source SQL, recovery, or temp dirs | `0` success, `1` runtime/validation error, `2` usage error, `3` pgrust source/target path gated |
 
 Run `scripts/ops/<script>.sh --help` for the complete option list.
 
@@ -526,7 +526,24 @@ honoring `PITR_SOURCE_HOST`, `PITR_SOURCE_PORT`, `PITR_SOURCE_USER`,
 is never printed. `--verify-db NAME` selects the database verified in the
 recovered cluster (default: same as `--source-db`). `--pg-bin DIR` / `PG_BIN`
 must point at official PostgreSQL 18 tools (`pg_basebackup`, `pg_verifybackup`,
-`postgres`, `psql`).
+`psql`, and `postgres` for the native target).
+
+Target flavor options:
+
+- `--target-flavor native` (default) recovers into the official PostgreSQL 18
+  disposable cluster; `postgres` and `psql` come from `--pg-bin`/`PG_BIN`.
+- `--target-flavor pgrust --target-pg-bin DIR` is the experimental pgrust
+  self-restore path. `DIR` must contain a pgrust `postgres` (its `--version`
+  must report `pgrust` and PostgreSQL 18), optionally pgrust `psql` (otherwise
+  `--pg-bin`'s `psql` is used), and a pgrust share tree at `DIR/share`
+  (`postgres.bki` and `timezone/`) or via `--target-pgrust-sharedir DIR`,
+  `PGRUST_PGSHAREDIR`, and `PGRUST_TZDIR`. This path requires
+  `--experimental-pgrust` (otherwise exit 3) and prints a warning that it is
+  not production evidence. The harness starts pgrust with
+  `PGRUST_PGSHAREDIR`/`PGRUST_TZDIR`, `RUST_MIN_STACK=33554432` (unless already
+  set), a 60 MB stack limit, and `-c io_method=sync -c max_stack_depth=60000`;
+  it still uses official PostgreSQL 18 `pg_basebackup`/`pg_verifybackup` and
+  the same `recovery.signal`/`restore_command`/target settings.
 
 Dry-run and explicit-target drill examples:
 
@@ -568,6 +585,22 @@ scripts/ops/pitr_drill.sh \
   --basebackup /srv/basebackups/pg18-20261222T020000Z \
   --target-lsn 0/16B3748 \
   --verify-sql "SELECT count(*) = 42 FROM public.my_table"
+
+# Experimental pgrust self-restore (pgrust source -> disposable pgrust target;
+# official PG18 tools for pg_basebackup/pg_verifybackup, pgrust postgres for
+# recovery). Not production evidence; requires --experimental-pgrust.
+scripts/ops/pitr_drill.sh \
+  --pg-bin "$PG_BIN" \
+  --source-flavor pgrust --target-flavor pgrust --experimental-pgrust \
+  --target-pg-bin /opt/pgrust/bin \
+  --source-host 127.0.0.1 --source-port 55453 \
+  --source-user postgres --source-db postgres \
+  --wal-archive /tmp/pgrust-pitr/wal \
+  --after-backup-sql "INSERT INTO public.my_table VALUES (2, 'after-backup')" \
+  --switch-wal --target-time now \
+  --table public.my_table --expect-rows public.my_table=2 \
+  --verify-sql "SELECT count(*) = 2 FROM public.my_table" \
+  --port 55433
 ```
 
 Target-time/target-LSN semantics and source mutations:
@@ -621,15 +654,26 @@ only read; the script never modifies it.
 ### 5.3 pgrust-specific PITR path is gated
 
 pgrust does not ship `pg_basebackup`, `pg_verifybackup`, or `pg_ctl`, and
-pgrust-specific basebackup/PITR is **not production-validated**. The pgrust
-source path is therefore gated:
+pgrust-specific basebackup/PITR/self-restore is **not production-validated**.
+Both the pgrust source and pgrust target paths are gated:
 
 - `--source-flavor pgrust` without `--experimental-pgrust` exits with status
   `3` and explains the gate.
+- `--target-flavor pgrust` without `--experimental-pgrust` also exits with
+  status `3`; it additionally requires `--target-pg-bin DIR`.
 - `--source-flavor pgrust --experimental-pgrust` is an explicit experimental
-  acknowledgement. It still uses official PostgreSQL 18 `pg_basebackup` and
-  `psql` against the source, restores into a disposable **native PostgreSQL 18**
-  target, and warns that the path is not production evidence.
+  acknowledgement. It uses official PostgreSQL 18 `pg_basebackup`,
+  `pg_verifybackup`, and `psql` against the source; unless
+  `--target-flavor pgrust` is also selected, it restores into a disposable
+  **native PostgreSQL 18** target and warns that the path is not production
+  evidence.
+- `--target-flavor pgrust --experimental-pgrust --target-pg-bin DIR` runs the
+  experimental pgrust self-restore: pgrust's own `postgres` recovers the
+  disposable copy using the archived WAL. W111 passed one Linux arm64
+  fast-profile artifact drill with a small table to `--target-time now` and
+  `--target-lsn` (fresh and reused base backup), plus a corrupted-archive
+  negative test; see `docs/production/pitr-pgrust-live-results.md`. This is a
+  single experimental result, not production PITR evidence.
 - If the source reports a pgrust server version while `--source-flavor native`
   is selected, the script refuses to proceed. Point at a native PostgreSQL 18
   source for the reference drill, or use the explicitly gated experimental
@@ -641,9 +685,10 @@ source path is therefore gated:
 
 For the current wedge (pgrust as read-only analytical replica/query engine with
 native PostgreSQL 18 as source of truth), run PITR drills against the native
-PostgreSQL 18 primary. Do not claim pgrust PITR recovery capability based on the
-experimental cross-check; pgrust basebackup/recovery remains a gap until native
-or officially supported tooling and validation exist.
+PostgreSQL 18 primary. Do not claim production pgrust PITR or self-restore
+capability based on the experimental cross-check/self-restore drills; scale,
+concurrent writes, columnar/PITR, archive-failure coverage, supported tooling,
+and scheduled drills remain open.
 
 ### 5.4 Production PITR recovery outline
 
@@ -897,13 +942,17 @@ Rules for every branch:
   prebuilt Docker Hub image says only `psql` remains as a C PostgreSQL
   component. Verify the image you use before depending on `pg_dump`,
   `pg_restore`, `pg_basebackup`, or `pg_verifybackup` inside it.
-- **pgrust basebackup/PITR is experimental and gated.** `pitr_drill.sh` uses
-  native PostgreSQL 18 as the reference source and restore target.
-  `--source-flavor pgrust` requires `--experimental-pgrust` (otherwise exit 3)
-  and still restores into a native PG18 disposable target; it is not evidence
-  of pgrust production PITR readiness. pgrust v0.4-beta is not recommended as a
-  production primary; keep native PostgreSQL 18 as source of truth for data you
-  cannot afford to lose.
+- **pgrust basebackup/PITR and self-restore are experimental and gated.**
+  `pitr_drill.sh` defaults to a native PostgreSQL 18 source and restore
+  target. `--source-flavor pgrust` and/or `--target-flavor pgrust` require
+  `--experimental-pgrust` (otherwise exit 3); the pgrust target additionally
+  requires `--target-pg-bin DIR` and a pgrust share tree. W111 passed a
+  small-table Linux arm64 pgrust-source -> pgrust-target `--target-time now`
+  and `--target-lsn` drill (`docs/production/pitr-pgrust-live-results.md`), but
+  that is one experimental artifact/run, not production PITR readiness or
+  scale/concurrent-write/columnar/archive-failure validation. pgrust v0.4-beta
+  is not recommended as a production primary; keep native PostgreSQL 18 as
+  source of truth for data you cannot afford to lose.
 - **Logical dump/restore compatibility caveats.** `restore_drill.sh` targets a
   fresh official PostgreSQL 18 cluster and runs `pg_restore --exit-on-error
   --no-owner --no-privileges --no-tablespaces`. Source roles, ownership, and
