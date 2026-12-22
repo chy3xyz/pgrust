@@ -146,6 +146,14 @@ pub struct ErrorFields {
     pub internal_position: String,
     pub internal_query: String,
     pub context: String,
+    pub schema_name: String,
+    pub table_name: String,
+    pub column_name: String,
+    pub datatype_name: String,
+    pub constraint_name: String,
+    pub source_file: String,
+    pub source_line: String,
+    pub source_function: String,
 }
 
 pub(crate) fn parse_diag(body: &[u8]) -> ErrorFields {
@@ -167,6 +175,14 @@ pub(crate) fn parse_diag(body: &[u8]) -> ErrorFields {
             b'p' => f.internal_position = val,
             b'q' => f.internal_query = val,
             b'W' => f.context = val,
+            b's' => f.schema_name = val,
+            b't' => f.table_name = val,
+            b'c' => f.column_name = val,
+            b'd' => f.datatype_name = val,
+            b'n' => f.constraint_name = val,
+            b'F' => f.source_file = val,
+            b'L' => f.source_line = val,
+            b'R' => f.source_function = val,
             _ => {}
         }
         i = next;

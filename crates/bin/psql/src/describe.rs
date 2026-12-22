@@ -17,6 +17,7 @@ fn run(st: &mut PsqlState, sql: &str) -> Result<QueryResult, String> {
     conn.send_query(sql)?;
     let mut last: Option<QueryResult> = None;
     let mut err: Option<String> = None;
+    let mut err_diag = None;
     loop {
         match conn.get_result() {
             Err(e) => return Err(e),
@@ -27,6 +28,7 @@ fn run(st: &mut PsqlState, sql: &str) -> Result<QueryResult, String> {
                         Some(f) => crate::errmsg::build_message(f, Some(sql), true),
                         None => format!("{}\n", r.conn_err),
                     };
+                    err_diag = r.diag.clone();
                     err = Some(msg);
                 } else {
                     last = Some(r);
@@ -35,6 +37,7 @@ fn run(st: &mut PsqlState, sql: &str) -> Result<QueryResult, String> {
         }
     }
     if let Some(e) = err {
+        crate::save_last_error(st, err_diag.as_ref(), Some(sql));
         return Err(e.trim_end().to_string());
     }
     last.ok_or_else(|| "no result".to_string())
