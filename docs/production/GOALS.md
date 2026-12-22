@@ -551,3 +551,11 @@ soak/benchmark remain local Linux evidence only.
   `unsafe=16,028`, `unwrap_expect=14,421`, `panic=1,133`,
   `unimplemented_todo=0`; combined crate tests for execexpr/bufmgr/instaux/
   elog/initdb/miscinit/pg_combinebackup and `main_main` postgres check passed.
+
+- **Hosted verification after W96-W100 (6ec7df5c34):** CI run 51115055083
+  **success** (all 5 jobs), Wasm gate 51115054689 **success** (after replacing
+  `libc::SIGABRT` with `procsignal::signums::SIGABRT` for wasm32 portability),
+  quality-gates 51112535476 **success** (loom+shuttle, Miri 27 tests, Docker
+  ASan/TSan + pagepool-tsan). W96-W100 live-only follow-ups (fault-injection
+  drill rerun, live PGRUST_FORMAT cluster/preflight, instaux `/metrics` built
+  server e2e) remain explicitly documented as not run.
