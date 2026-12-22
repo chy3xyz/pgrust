@@ -5572,6 +5572,13 @@
       "unsafe_count": 1,
       "unwrap_expect": 0
     },
+    "crates/bin/pg_waldump": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 0,
+      "unwrap_expect": 0
+    },
     "crates/bin/pg_walsummary": {
       "files": 1,
       "panic": 0,
@@ -5587,11 +5594,11 @@
       "unwrap_expect": 20
     },
     "crates/bin/waldesc": {
-      "files": 1,
+      "files": 2,
       "panic": 0,
       "unimplemented_todo": 0,
       "unsafe_count": 4,
-      "unwrap_expect": 13
+      "unwrap_expect": 10
     },
     "crates/bin/xtask": {
       "files": 4,
@@ -6620,11 +6627,11 @@
   ],
   "schema": 1,
   "totals": {
-    "crates": 944,
-    "files": 4445,
+    "crates": 945,
+    "files": 4447,
     "panic": 1130,
     "unimplemented_todo": 0,
     "unsafe_count": 14413,
-    "unwrap_expect": 14335
+    "unwrap_expect": 14332
   }
 }
