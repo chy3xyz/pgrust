@@ -759,7 +759,11 @@ pub fn DefineRelation<'mcx>(
                 let attnum = (0..parent.rd_att.natts as usize)
                     .find(|&i| parent.rd_att.attr(i).attname.name_str() == colname.as_bytes())
                     .map(|i| newattmap[i])
-                    .unwrap_or_else(|| panic!("not-null column {colname:?} not found"));
+                    .ok_or_else(|| {
+                        Box::new(PgError::error(format!(
+                            "not-null column {colname:?} not found"
+                        )))
+                    })?;
                 partition_notnulls.push(inheritance::InheritedNotNull {
                     name: c.conname.expect("catalogued nn constraint has a name"),
                     attnum,
@@ -781,9 +785,12 @@ pub fn DefineRelation<'mcx>(
                 if parent_att.atthasdef {
                     let adbin =
                         pg_attrdef::GetAttrDefaultBin(mcx, parent_oid, (i + 1) as AttrNumber)?
-                            .unwrap_or_else(|| {
-                                panic!("default expression not found for attribute {}", i + 1)
-                            });
+                            .ok_or_else(|| {
+                                Box::new(PgError::error(format!(
+                                    "default expression not found for attribute {}",
+                                    i + 1
+                                )))
+                            })?;
                     let raw = readfuncs::stringToNode(mcx, &adbin)?;
                     let (expr, found_whole_row) = rewrite_manip::map_variable_attnos(
                         mcx,

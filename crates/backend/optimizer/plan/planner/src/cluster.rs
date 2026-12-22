@@ -130,7 +130,11 @@ pub fn plan_cluster_use_sort<'mcx>(
     )?;
     let index_total = match run.root.path(index_path_id) {
         PathNode::IndexPath(ip) => ip.path.total_cost,
-        other => panic!("create_index_path returned {other:?}"),
+        other => {
+            return Err(crate::internal_error(format!(
+                "create_index_path returned {other:?}"
+            )));
+        }
     };
 
     Ok(sort_total < index_total)

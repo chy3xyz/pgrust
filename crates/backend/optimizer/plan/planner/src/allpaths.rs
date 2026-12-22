@@ -146,7 +146,11 @@ fn set_rel_size(run: &mut PlannerRun<'_>, rel: RelId, rti: usize) -> PgResult<()
         RTEKind::RTE_RESULT => {
             crate::costsize::set_result_size_estimates(run, rel)?;
         }
-        other => panic!("set_rel_size (allpaths.c): {other:?}; M2 scan lane"),
+        other => {
+            return Err(crate::internal_error(format!(
+                "set_rel_size (allpaths.c): {other:?}; M2 scan lane"
+            )));
+        }
     }
     debug_assert!(run.root.rel(rel).rows > 0.0 || crate::joinrels::is_dummy_rel(&run.root, rel));
     Ok(())
@@ -500,7 +504,11 @@ fn set_rel_pathlist(run: &mut PlannerRun<'_>, rel: RelId, rti: usize) -> PgResul
             RTEKind::RTE_CTE => {}      // fully handled during set_rel_size
             RTEKind::RTE_NAMEDTUPLESTORE => set_namedtuplestore_pathlist(run, rel)?,
             RTEKind::RTE_RESULT => set_result_pathlist(run, rel)?,
-            other => panic!("set_rel_pathlist (allpaths.c): {other:?}; M2 scan lane"),
+            other => {
+                return Err(crate::internal_error(format!(
+                    "set_rel_pathlist (allpaths.c): {other:?}; M2 scan lane"
+                )));
+            }
         }
     }
 
@@ -1559,7 +1567,11 @@ fn set_rel_consider_parallel(run: &mut PlannerRun<'_>, rel: RelId, rti: usize) -
         RTEKind::RTE_RESULT => {
             // RESULT RTEs, in themselves, are no problem.
         }
-        other => panic!("set_rel_consider_parallel (allpaths.c): {other:?}; M2 lane"),
+        other => {
+            return Err(crate::internal_error(format!(
+                "set_rel_consider_parallel (allpaths.c): {other:?}; M2 lane"
+            )));
+        }
     }
 
     // is_parallel_safe over baserestrictinfo and the reltarget exprs.

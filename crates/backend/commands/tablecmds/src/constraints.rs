@@ -921,7 +921,9 @@ fn merge_with_existing_constraint<'mcx>(
             )
         };
         if isnull {
-            panic!("null conbin for rel {relname}");
+            return Err(Box::new(PgError::error(format!(
+                "null conbin for rel {relname}"
+            ))));
         }
         let p = val.as_usize() as *const u8;
         // SAFETY: live varlena text image through its extent.

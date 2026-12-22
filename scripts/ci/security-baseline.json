@@ -2263,7 +2263,7 @@
     },
     "crates/backend/commands/tablecmds": {
       "files": 14,
-      "panic": 31,
+      "panic": 12,
       "unimplemented_todo": 0,
       "unsafe_count": 113,
       "unwrap_expect": 340
@@ -2837,10 +2837,10 @@
     },
     "crates/backend/nodes/readfuncs": {
       "files": 1,
-      "panic": 28,
+      "panic": 1,
       "unimplemented_todo": 0,
       "unsafe_count": 0,
-      "unwrap_expect": 27
+      "unwrap_expect": 1
     },
     "crates/backend/nodes/tidbitmap": {
       "files": 1,
@@ -2879,7 +2879,7 @@
     },
     "crates/backend/optimizer/plan/planner": {
       "files": 78,
-      "panic": 150,
+      "panic": 114,
       "unimplemented_todo": 0,
       "unsafe_count": 264,
       "unwrap_expect": 2427
@@ -4510,10 +4510,10 @@
     },
     "crates/backend/utils/adt/jsonb": {
       "files": 16,
-      "panic": 50,
+      "panic": 9,
       "unimplemented_todo": 0,
       "unsafe_count": 65,
-      "unwrap_expect": 63
+      "unwrap_expect": 21
     },
     "crates/backend/utils/adt/jsonb_pathstats": {
       "files": 1,
@@ -6290,8 +6290,8 @@
       "files": 58,
       "panic": 5,
       "unimplemented_todo": 0,
-      "unsafe_count": 3508,
-      "unwrap_expect": 136
+      "unsafe_count": 3507,
+      "unwrap_expect": 113
     },
     "crates/gravity/hosts": {
       "files": 161,
@@ -6407,10 +6407,10 @@
     },
     "crates/pl/plpgsql": {
       "files": 10,
-      "panic": 38,
+      "panic": 9,
       "unimplemented_todo": 0,
       "unsafe_count": 76,
-      "unwrap_expect": 211
+      "unwrap_expect": 210
     },
     "crates/port/crc32c": {
       "files": 5,
@@ -6608,9 +6608,9 @@
   "totals": {
     "crates": 942,
     "files": 4440,
-    "panic": 1485,
+    "panic": 1333,
     "unimplemented_todo": 0,
-    "unsafe_count": 20515,
-    "unwrap_expect": 19277
+    "unsafe_count": 20514,
+    "unwrap_expect": 19185
   }
 }

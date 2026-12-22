@@ -28,7 +28,9 @@ pub fn intalign(n: u32) -> u32 {
 
 #[inline]
 fn u32_at(b: &[u8], off: usize) -> u32 {
-    u32::from_ne_bytes(b[off..off + 4].try_into().unwrap())
+    let mut raw = [0u8; 4];
+    raw.copy_from_slice(&b[off..off + 4]);
+    u32::from_ne_bytes(raw)
 }
 
 #[inline]

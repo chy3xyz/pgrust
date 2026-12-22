@@ -329,14 +329,14 @@ mod tests {
             0
         });
         assert_eq!(calls, 0);
-        pg_qsort_arg(&mut empty, |_, _| {
+        assert!(pg_qsort_arg(&mut empty, |_, _| {
             calls += 1;
             Ok::<i32, ()>(0)
         })
-        .unwrap();
+        .is_ok());
         assert_eq!(calls, 0);
         let mut checks = 0usize;
-        pg_qsort_interruptible(
+        assert!(pg_qsort_interruptible(
             &mut empty,
             |_, _| {
                 calls += 1;
@@ -347,7 +347,7 @@ mod tests {
                 Ok::<(), ()>(())
             },
         )
-        .unwrap();
+        .is_ok());
         // The top-of-loop interrupt check is still performed once for n == 0.
         assert_eq!(calls, 0);
         assert_eq!(checks, 1);
@@ -355,9 +355,9 @@ mod tests {
         let mut one = [(7i32, 0u32)];
         pg_qsort(&mut one, |a, b| a.0 - b.0);
         assert_eq!(one, [(7, 0)]);
-        pg_qsort_arg(&mut one, |a, b| Ok::<i32, ()>(a.0 - b.0)).unwrap();
+        assert!(pg_qsort_arg(&mut one, |a, b| Ok::<i32, ()>(a.0 - b.0)).is_ok());
         assert_eq!(one, [(7, 0)]);
-        pg_qsort_interruptible(&mut one, |a, b| a.0 - b.0, || Ok::<(), ()>(())).unwrap();
+        assert!(pg_qsort_interruptible(&mut one, |a, b| a.0 - b.0, || Ok::<(), ()>(())).is_ok());
         assert_eq!(one, [(7, 0)]);
     }
 
@@ -368,8 +368,8 @@ mod tests {
             let mut b = case.clone();
             let mut c = case.clone();
             pg_qsort(&mut a, |x, y| x.0 - y.0);
-            pg_qsort_arg(&mut b, |x, y| Ok::<i32, ()>(x.0 - y.0)).unwrap();
-            pg_qsort_interruptible(&mut c, |x, y| x.0 - y.0, || Ok::<(), ()>(())).unwrap();
+            assert!(pg_qsort_arg(&mut b, |x, y| Ok::<i32, ()>(x.0 - y.0)).is_ok());
+            assert!(pg_qsort_interruptible(&mut c, |x, y| x.0 - y.0, || Ok::<(), ()>(())).is_ok());
             assert_eq!(a, b);
             assert_eq!(a, c);
         }

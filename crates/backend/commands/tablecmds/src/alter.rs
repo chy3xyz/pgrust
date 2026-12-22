@@ -1390,12 +1390,12 @@ fn ATRewriteCatalogs<'mcx>(
                                         mcx,
                                         rel.rd_rel.relnamespace,
                                     )?
-                                    .unwrap_or_else(|| {
-                                        panic!(
+                                    .ok_or_else(|| {
+                                        Box::new(PgError::error(format!(
                                             "cache lookup failed for namespace {}",
                                             rel.rd_rel.relnamespace
-                                        )
-                                    });
+                                        )))
+                                    })?;
                                     let rv = types_nodes::RangeVar {
                                         catalogname: None,
                                         schemaname: Some(str_in_mcx(mcx, nsp.as_str())?),
@@ -3175,7 +3175,11 @@ fn add_column_phase3_fill<'mcx>(
                 types_nodes::CoercionForm::COERCE_IMPLICIT_CAST,
                 -1,
             )?
-            .unwrap_or_else(|| panic!("failed to coerce base type to domain")),
+            .ok_or_else(|| {
+                Box::new(PgError::error(
+                    "failed to coerce base type to domain".to_string(),
+                ))
+            })?,
         );
     }
     if let Some(defval) = defval {
@@ -4081,7 +4085,12 @@ fn set_identity_internal<'mcx>(
                     }
                     generated_el = Some(defel);
                 }
-                other => panic!("option \"{other}\" not recognized"),
+                other => {
+                    return Err(Box::new(
+                        PgError::error(format!("option \"{other}\" not recognized"))
+                            .with_sqlstate(types_error::ERRCODE_SYNTAX_ERROR),
+                    ));
+                }
             }
         }
     }
@@ -6535,10 +6544,10 @@ fn ATExecAlterColumnType<'mcx>(
         if att.attgenerated != 0 {
             let attrdefoid = pg_attrdef::GetAttrDefaultOid(mcx, rel.rd_id, attnum)?;
             if attrdefoid == InvalidOid {
-                panic!(
+                return Err(Box::new(PgError::error(format!(
                     "could not find attrdef tuple for relation {} attnum {attnum}",
                     rel.rd_id
-                );
+                ))));
             }
             pg_depend::deleteDependencyRecordsFor(
                 mcx,
@@ -6874,7 +6883,9 @@ fn ATPostAlterTypeCleanup<'mcx>(
             // must be a domain constraint
             let relid = lsyscache::get_typ_typrelid(lsyscache::getBaseType(contypid)?)?;
             if relid == InvalidOid {
-                panic!("could not identify relation associated with constraint {conoid}");
+                return Err(Box::new(PgError::error(format!(
+                    "could not identify relation associated with constraint {conoid}"
+                ))));
             }
             relid
         };
@@ -7019,7 +7030,10 @@ fn ATPostAlterTypeParse<'mcx>(
             for cnode in atstmt.cmds.iter() {
                 let cmd = cnode.as_variant::<AlterTableCmd>().expect("AlterTableCmd");
                 if cmd.subtype != AlterTableType::AT_AddConstraint {
-                    panic!("unexpected statement subtype: {:?}", cmd.subtype);
+                    return Err(Box::new(PgError::error(format!(
+                        "unexpected statement subtype: {:?}",
+                        cmd.subtype
+                    ))));
                 }
                 let connode = cmd.def.expect("AT_AddConstraint Constraint");
                 let con = connode.as_variant::<Constraint>().expect("Constraint");
@@ -7125,12 +7139,19 @@ fn ATPostAlterTypeParse<'mcx>(
                             debug_assert!(contype == ConstrType::CONSTR_NOTNULL);
                         }
                     }
-                    other => panic!("unexpected constraint type: {other:?}"),
+                    other => {
+                        return Err(Box::new(PgError::error(format!(
+                            "unexpected constraint type: {other:?}"
+                        ))));
+                    }
                 }
             }
         } else if let Some(adstmt) = stmt.as_variant::<types_nodes::parsenodes::AlterDomainStmt>() {
             if adstmt.subtype != b'C' {
-                panic!("unexpected statement subtype: {}", adstmt.subtype);
+                return Err(Box::new(PgError::error(format!(
+                    "unexpected statement subtype: {}",
+                    adstmt.subtype
+                ))));
             }
             let con = adstmt
                 .def
@@ -7180,7 +7201,9 @@ fn ATPostAlterTypeParse<'mcx>(
             newcmd.def = Some(stmt);
             tab.subcmds[AT_PASS_MISC].lappend(mcx, newcmd.seal())?;
         } else {
-            panic!("unexpected statement type in ATPostAlterTypeParse");
+            return Err(Box::new(PgError::error(
+                "unexpected statement type in ATPostAlterTypeParse".to_string(),
+            )));
         }
     }
     rel.close(NoLock)
@@ -8015,7 +8038,9 @@ fn ATExecAddIndexConstraint<'mcx>(
     let index_name = index_rel.name().to_string();
     let index_info = execindexing::BuildIndexInfo(mcx, &index_rel)?;
     if !index_info.ii_Unique {
-        panic!("index \"{index_name}\" is not unique");
+        return Err(Box::new(PgError::error(format!(
+            "index \"{index_name}\" is not unique"
+        ))));
     }
 
     let constraint_name = match stmt.idxname {

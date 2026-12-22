@@ -63,7 +63,8 @@ impl<'mcx, T: CElem> ArenaVec<'mcx, T> {
         #[allow(clippy::let_unit_value)]
         let _ = Self::NO_DROP;
         c_buffer_admitted::<T>(cap)?;
-        let layout = Layout::array::<T>(cap).expect("ArenaVec layout");
+        let layout = Layout::array::<T>(cap)
+            .map_err(|_| Box::new(PgError::error("ArenaVec layout overflow")))?;
         let ptr = mcx
             .allocate(layout)
             .map_err(|_| mcx.oom(layout.size()))?
@@ -82,7 +83,8 @@ impl<'mcx, T: CElem> ArenaVec<'mcx, T> {
             // C: repalloc doubling.
             let new_cap = (self.cap as usize).max(1) * 2;
             c_buffer_admitted::<T>(new_cap)?;
-            let layout = Layout::array::<T>(new_cap).expect("ArenaVec layout");
+            let layout = Layout::array::<T>(new_cap)
+                .map_err(|_| Box::new(PgError::error("ArenaVec layout overflow")))?;
             let new_ptr = mcx
                 .allocate(layout)
                 .map_err(|_| mcx.oom(layout.size()))?
@@ -167,14 +169,18 @@ impl<'mcx> JsonbValue<'mcx> {
         )
     }
 
-    pub fn from_item(item: JsonbItem<'mcx>) -> JsonbValue<'mcx> {
-        match item {
+    pub fn from_item(item: JsonbItem<'mcx>) -> PgResult<JsonbValue<'mcx>> {
+        Ok(match item {
             JsonbItem::Null => JsonbValue::Null,
             JsonbItem::String(s) => JsonbValue::String(s),
             JsonbItem::Numeric(n) => JsonbValue::Numeric(n),
             JsonbItem::Bool(b) => JsonbValue::Bool(b),
-            _ => panic!("from_item: not a scalar jsonb item"),
-        }
+            _ => {
+                return Err(Box::new(PgError::error(
+                    "from_item: not a scalar jsonb item",
+                )))
+            }
+        })
     }
 }
 
@@ -261,9 +267,11 @@ impl<'mcx> JsonbBuildState<'mcx> {
     /// C: appendKey.
     pub fn push_key(&mut self, key: &'mcx [u8]) -> PgResult<()> {
         let mcx = self.mcx;
-        let frame = self.stack.last_mut().expect("key outside object");
+        let Some(frame) = self.stack.last_mut() else {
+            return Err(Box::new(PgError::error("jsonb: key outside object")));
+        };
         let JsonbValue::Object { pairs } = &mut frame.val else {
-            panic!("key outside object");
+            return Err(Box::new(PgError::error("jsonb: key outside object")));
         };
         if pairs.len() >= JSONB_MAX_PAIRS {
             return Err(limit_error(alloc::format!(
@@ -282,24 +290,28 @@ impl<'mcx> JsonbBuildState<'mcx> {
     }
 
     /// C: appendValue.
-    pub fn push_value(&mut self, value: JsonbValue<'mcx>) {
-        let frame = self.stack.last_mut().expect("value outside object");
-        let JsonbValue::Object { pairs } = &mut frame.val else {
-            panic!("value outside object");
+    pub fn push_value(&mut self, value: JsonbValue<'mcx>) -> PgResult<()> {
+        let Some(frame) = self.stack.last_mut() else {
+            return Err(Box::new(PgError::error("jsonb: value outside object")));
         };
-        pairs
-            .as_mut_slice()
-            .last_mut()
-            .expect("value without key")
-            .value = value;
+        let JsonbValue::Object { pairs } = &mut frame.val else {
+            return Err(Box::new(PgError::error("jsonb: value outside object")));
+        };
+        let Some(pair) = pairs.as_mut_slice().last_mut() else {
+            return Err(Box::new(PgError::error("jsonb: value without key")));
+        };
+        pair.value = value;
+        Ok(())
     }
 
     /// C: appendElement.
     pub fn push_elem(&mut self, value: JsonbValue<'mcx>) -> PgResult<()> {
         let mcx = self.mcx;
-        let frame = self.stack.last_mut().expect("element outside array");
+        let Some(frame) = self.stack.last_mut() else {
+            return Err(Box::new(PgError::error("jsonb: element outside array")));
+        };
         let JsonbValue::Array { elems, .. } = &mut frame.val else {
-            panic!("element outside array");
+            return Err(Box::new(PgError::error("jsonb: element outside array")));
         };
         if elems.len() >= JSONB_MAX_ELEMS {
             return Err(limit_error(alloc::format!(
@@ -311,17 +323,21 @@ impl<'mcx> JsonbBuildState<'mcx> {
 
     /// C: WJB_END_OBJECT arm — uniqueify + pop; Some = finished tree.
     pub fn end_object(&mut self) -> PgResult<Option<JsonbValue<'mcx>>> {
-        let mut frame = self.stack.pop().expect("end_object without begin");
+        let Some(mut frame) = self.stack.pop() else {
+            return Err(Box::new(PgError::error("jsonb: end_object without begin")));
+        };
         if let JsonbValue::Object { pairs } = &mut frame.val {
             uniqueify_object(pairs, frame.unique_keys, frame.skip_nulls)?;
         } else {
-            panic!("end_object on non-object");
+            return Err(Box::new(PgError::error("jsonb: end_object on non-object")));
         }
         self.append_to_parent(frame.val)
     }
 
     pub fn end_array(&mut self) -> PgResult<Option<JsonbValue<'mcx>>> {
-        let frame = self.stack.pop().expect("end_array without begin");
+        let Some(frame) = self.stack.pop() else {
+            return Err(Box::new(PgError::error("jsonb: end_array without begin")));
+        };
         debug_assert!(matches!(frame.val, JsonbValue::Array { .. }));
         self.append_to_parent(frame.val)
     }
@@ -332,8 +348,8 @@ impl<'mcx> JsonbBuildState<'mcx> {
             Some(parent) => {
                 match &parent.val {
                     JsonbValue::Array { .. } => self.push_elem(val)?,
-                    JsonbValue::Object { .. } => self.push_value(val),
-                    _ => panic!("invalid jsonb container type"),
+                    JsonbValue::Object { .. } => self.push_value(val)?,
+                    _ => return Err(Box::new(PgError::error("invalid jsonb container type"))),
                 }
                 Ok(None)
             }
@@ -578,7 +594,7 @@ fn convert_scalar(
         }
         JsonbValue::Bool(true) => *header = JENTRY_ISBOOL_TRUE,
         JsonbValue::Bool(false) => *header = JENTRY_ISBOOL_FALSE,
-        _ => panic!("invalid jsonb scalar type"),
+        _ => return Err(Box::new(PgError::error("invalid jsonb scalar type"))),
     }
     Ok(())
 }
@@ -593,12 +609,12 @@ pub fn item_to_jsonb_image<'mcx>(mcx: Mcx<'mcx>, item: JsonbItem<'_>) -> PgResul
             mcx::vec_append_bytes(&mut out, data)?;
             Ok(out)
         }
-        JsonbItem::Array { .. } | JsonbItem::Object { .. } => {
-            panic!("item_to_jsonb_image: begin-token item is not a value")
-        }
+        JsonbItem::Array { .. } | JsonbItem::Object { .. } => Err(Box::new(PgError::error(
+            "item_to_jsonb_image: begin-token item is not a value",
+        ))),
         scalar => {
             let mut elems = ArenaVec::with_capacity(mcx, 1)?;
-            elems.push(mcx, JsonbValue::from_item(scalar))?;
+            elems.push(mcx, JsonbValue::from_item(scalar)?)?;
             let val = JsonbValue::Array {
                 elems,
                 raw_scalar: true,

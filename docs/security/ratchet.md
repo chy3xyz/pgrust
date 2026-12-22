@@ -168,16 +168,76 @@ versus pre-existing debt. The committed baseline stays small and reviewable.
    are outside this production-code ratchet; they still need normal review and
    the narrower test/ownership checks.
 
+## W74 burndown pilot (2026-12-22)
+
+Phase 3 item 6 ran a focused, honest burndown pilot across top panic/unwrap
+crates and the hand-written `gravity/fn` safety boundary. Details and the
+remaining-offender audit inventory are in
+[`docs/production/unsafe-audit-pilot.md`](../production/unsafe-audit-pilot.md).
+Baseline before/after (all crate-local tests/clippy passed unless noted):
+
+| Crate | Metric | Before | After | Delta |
+| --- | --- | ---: | ---: | ---: |
+| `crates/backend/nodes/readfuncs` | `panic` | 28 | 1 | -27 |
+| `crates/backend/nodes/readfuncs` | `unwrap_expect` | 27 | 1 | -26 |
+| `crates/backend/utils/adt/jsonb` | `panic` | 50 | 9 | -41 |
+| `crates/backend/utils/adt/jsonb` | `unwrap_expect` | 63 | 21 | -42 |
+| `crates/pl/plpgsql` | `panic` | 38 | 9 | -29 |
+| `crates/pl/plpgsql` | `unwrap_expect` | 211 | 210 | -1 |
+| `crates/backend/commands/tablecmds` | `panic` | 31 | 12 | -19 |
+| `crates/backend/optimizer/plan/planner` | `panic` | 150 | 114 | -36 |
+| `crates/gravity/fn` | `unsafe_count` | 3508 | 3507 | -1 |
+| `crates/gravity/fn` | `unwrap_expect` | 136 | 113 | -23 |
+| **Totals** | `unsafe_count` | 20515 | 20514 | -1 |
+| **Totals** | `unwrap_expect` | 19277 | 19185 | -92 |
+| **Totals** | `panic` | 1485 | 1333 | -152 |
+| **Totals** | `unimplemented_todo` | 0 | 0 | 0 |
+
+Changes were real error-path/safety improvements: panics and `expect`s in
+`PgResult`-returning code now propagate `Box<PgError>`; fixed-width byte
+reads and interval views use checked slices/arrays; `gravity_fn::Region`
+uses safe `wrapping_add` instead of raw pointer `add`; and `JsonbPush::finish`
+and `JsonbBuildState::push_value` are fallible with callers updated across
+`jsonb_shred`, `jsonpath_exec`, and `hstore`. `pg_qsort`'s baseline stayed 0;
+a post-baseline test-only `.unwrap()` set that the lexical masker
+mis-counted was rewritten to equivalent `assert!(...is_ok())` checks rather
+than raising the baseline.
+
+Audit highlights and next steps:
+
+- **Generated `gravity/fn` shims are the top unsafe opportunity.**
+  `scripts/gen-gravity-function-tiers.py` wraps every translated shim body in
+  a blanket `unsafe { ... }` (1,760 blocks across `byref_val`, `byref_ref`,
+  `byval`, `view_val`, `val_view`), plus 1,621 `Addr(transmute)` entries in
+  `catalog.rs`. Generated files are guarded by `tests/tiers.rs`; fix the
+  generator, regenerate, and review rather than hand-editing.
+- **Scanner lexical limitation:** `#[cfg(test)]` item masking can end early
+  when a test module contains a block/closure inside call parentheses
+  (`{` inside parentheses is not counted, `}` is), so some test-only sites are
+  conservatively counted. Fixing this belongs in a reviewed scanner change
+  with a fresh baseline review.
+- **Remaining top offenders:** `planner` still has 2,427 `unwrap_expect` and
+  114 `panic`; `jsonb` has 9 remaining non-Result shape panics; `plpgsql` has
+  9; `tablecmds` has 12 (mostly `ScanKeyData` helpers that need fallible
+  `fmgr_info`); `gravity/fn` hand-written code has ~126 unsafe sites and the
+  generated families above; Snowball (1,244), kernels (1,057),
+  driver/exec/execexpr (~1,405), and raw lowering modules remain the main
+  unsafe audit categories. See the pilot audit doc for the full inventory,
+  test notes (including the pre-existing stale `planner`
+  `rider_order_matches_pg_proc_and_lowerv4` path pin), and prioritized next
+  tasks.
+
 ## Current baseline snapshot (2026-12-22)
 
 Generated with `python3 scripts/ci/security_ratchet.py --update` on the
-worktree baseline commit. Scanned: **4,440 files in 942 crate directories**.
+worktree baseline commit (refreshed by W74). Scanned: **4,440 files in 942
+crate directories**.
 
 | Metric | Count |
 |---|---:|
-| `unsafe_count` | 20,510 |
-| `unwrap_expect` | 19,274 |
-| `panic` | 1,485 |
+| `unsafe_count` | 20,514 |
+| `unwrap_expect` | 19,185 |
+| `panic` | 1,333 |
 | `unimplemented_todo` | 0 |
 
 Top offenders by crate (current snapshot):
@@ -186,7 +246,7 @@ Top offenders by crate (current snapshot):
 
 | Crate | Count |
 | --- | ---: |
-| `crates/gravity/fn` | 3508 |
+| `crates/gravity/fn` | 3507 |
 | `crates/backend/snowball/dict_snowball` | 1244 |
 | `crates/gravity/kernels` | 1057 |
 | `crates/gravity/driver` | 475 |
@@ -216,16 +276,16 @@ Top offenders by crate (current snapshot):
 
 | Crate | Count |
 | --- | ---: |
-| `crates/backend/optimizer/plan/planner` | 150 |
-| `crates/backend/utils/adt/jsonb` | 50 |
-| `crates/pl/plpgsql` | 38 |
+| `crates/backend/optimizer/plan/planner` | 114 |
 | `crates/backend/utils/adt/ruleutils` | 33 |
-| `crates/backend/commands/tablecmds` | 31 |
-| `crates/backend/nodes/readfuncs` | 28 |
-| `crates/backend/executor/execexpr` | 26 |
-| `crates/backend/utils/adt/jsonpath_exec` | 26 |
 | `crates/gravity/lowerv4` | 26 |
+| `crates/backend/utils/adt/jsonpath_exec` | 26 |
+| `crates/backend/executor/execexpr` | 26 |
 | `crates/gravity/hosts` | 18 |
+| `crates/bin/fuzzgen` | 17 |
+| `crates/backend/utils/sort/tuplesort` | 15 |
+| `crates/backend/tcop/postgres` | 14 |
+| `crates/backend/replication/walreceiver` | 14 |
 
 `unimplemented_todo` is zero across all crates at this snapshot.
 

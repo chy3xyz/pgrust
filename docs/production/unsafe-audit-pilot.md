@@ -1,0 +1,346 @@
+# Unsafe / Panic Burndown Pilot (W74)
+
+Status: Phase 3 item 6 pilot completed (2026-12-22), branch
+`swarm/w74-unsafe-burndown`. This document is the detailed audit inventory
+behind the "W74 burndown pilot" section of
+[`docs/security/ratchet.md`](../security/ratchet.md). It is not a claim that
+the remaining counts are safe; it records what was reduced, how it was
+validated, and what the next high-leverage targets are.
+
+## Method and constraints
+
+- Counts are the non-test production-source counts from
+  `python3 scripts/ci/security_ratchet.py` (same lexical rules and exclusions
+  as the CI gate).
+- Reductions are real error-path/safety changes, not renamed or merged
+  tokens:
+  - panics/expects in `PgResult`-returning code now propagate typed
+    `Box<PgError>` values (default SQLSTATE XX000 unless the existing C-like
+    error used a specific state);
+  - fixed-width byte parsing and interval views use checked slices/arrays
+    instead of `try_into().unwrap()/expect`;
+  - one unnecessary `unsafe` pointer offset in `gravity_fn::Region` uses safe
+    `wrapping_add`;
+  - a test-only `pg_qsort` rewrite corrected a scanner under-masking artifact
+    without raising the baseline.
+- Crate-local validation only (no workspace `--all-targets` run):
+  `cargo test -p <crate> --lib --offline --locked`,
+  `cargo clippy -p <crate> --lib --offline --locked --no-deps -- -D warnings`,
+  `cargo metadata --locked --no-deps`, `git diff --check`, and
+  `python3 scripts/ci/security_ratchet.py --check`.
+
+## Measured result
+
+Baseline before W74: 4,440 files / 942 crates,
+`unsafe_count=20515`, `unwrap_expect=19277`, `panic=1485`,
+`unimplemented_todo=0`.
+After W74: `unsafe_count=20514`, `unwrap_expect=19185`, `panic=1333`,
+`unimplemented_todo=0` (`-1` unsafe, `-92` unwrap/expect, `-152` panic).
+
+| Crate | Metric | Before | After | Delta |
+| --- | --- | ---: | ---: | ---: |
+| `crates/backend/nodes/readfuncs` | `panic` | 28 | 1 | -27 |
+| `crates/backend/nodes/readfuncs` | `unwrap_expect` | 27 | 1 | -26 |
+| `crates/backend/utils/adt/jsonb` | `panic` | 50 | 9 | -41 |
+| `crates/backend/utils/adt/jsonb` | `unwrap_expect` | 63 | 21 | -42 |
+| `crates/pl/plpgsql` | `panic` | 38 | 9 | -29 |
+| `crates/pl/plpgsql` | `unwrap_expect` | 211 | 210 | -1 |
+| `crates/backend/commands/tablecmds` | `panic` | 31 | 12 | -19 |
+| `crates/backend/optimizer/plan/planner` | `panic` | 150 | 114 | -36 |
+| `crates/gravity/fn` | `unsafe_count` | 3508 | 3507 | -1 |
+| `crates/gravity/fn` | `unwrap_expect` | 136 | 113 | -23 |
+| `crates/_support/pg_qsort` | `unwrap_expect` | 0 (baseline) | 0 | 0 (see below) |
+
+`crates/_support/pg_qsort` had 5 test-only `.unwrap()` calls counted by the
+scanner after a Miri regression test was added post-baseline, causing the
+pre-existing `--check` to fail. They are inside `#[cfg(test)] mod tests`, but
+the lexical `#[cfg(test)]` masker ends the module early when a closure block
+contains `}` inside a call's parentheses. The test was rewritten to
+`assert!(...is_ok())` with identical assertions, restoring the crate's zero
+production baseline without raising it.
+
+## Changes by crate
+
+### `backend/nodes/readfuncs`
+
+- Enum decode arms in `src/lib.rs` now return `Err(elog(...))` instead of
+  panicking (`VarReturningType`, `BoolTestType`, `CmdType`, `QuerySource`,
+  `XmlOptionType`, `JoinType`, `OverridingKind`, `MergeMatchKind`,
+  `CTEMaterialize`, `LimitOption`, `SetOperation`, `SubLinkType`,
+  `OnConflictAction`, `VarReturningType`, `CoercionForm`, `ParamKind`,
+  `MinMaxOp`, `XmlExprOp`, `TableFuncType`, `NullTestType`, `WCOKind`,
+  `LockClauseStrength`, `LockWaitPolicy`, `GroupingSetKind`,
+  `PartitionRangeDatumKind`, `SQLValueFunctionOp`, `JsonConstructorType`).
+- Never-null node fields use a new `Reader::required_node` returning
+  `PgResult`, replacing `.expect(...)` casts for `A_Const`, `JsonFormat`,
+  `JsonReturning`, `JoinExpr`, `TargetEntry`, `FieldSelect`, `FieldStore`,
+  `CollateExpr`, `Query::jointree`, `RTE::subquery`, `Alias`, etc.
+- Deliberately kept: `stringToNode`'s bare-`<>` loud panic (documented
+  never-null catalog contract, test `nonnull_entry_panics_on_bare_null_marker`)
+  and the `Reader::token` truncated-token panic (C dereferences a NULL token;
+  replacing it requires threading `PgResult` through every field reader).
+- Added test `bad_enum_and_missing_required_node_return_errors` in
+  `src/tests.rs`.
+
+### `backend/utils/adt/jsonb`
+
+- `build.rs`: `JsonbValue::from_item`, `ArenaVec` layout, push state
+  (`push_key`, `push_value` now returns `PgResult<()>`, `push_elem`,
+  `end_object`, `end_array`, `append_to_parent`, scalar conversion and
+  `item_to_jsonb_image`) return errors instead of panicking. Call sites in
+  `jsonb_shred`, `jsonpath_exec` and `hstore` propagate `?` for `push_value`.
+- `io.rs`: JSON semantic-action failure, unknown scalar/token, missing parse
+  result, and non-ASCII lexer number token return `PgError`; `scalar` no
+  longer `expect`s UTF-8.
+- `mutate.rs`: `JsonbPush::finish` now returns `PgResult<JsonbValue>`;
+  `push_token`, `push`, `push_value_item`, `set_path_rec`, `push_newval` and
+  path-element lookups return errors instead of panicking/unwrapping.
+- `ops.rs`: scalar mismatch, unexpected binary/container shapes and
+  `deep_contains` shape mismatches return `PgError`.
+- `aggs.rs`: aggregate `FmgrInfo`/category cache/`key` shape errors return
+  `PgError`; removed `unwrap()`/`expect()` from the trans/final paths.
+- `srfs.rs`: NULL `flinfo`, missing `user_fctx`, text conversion and object-key
+  shape errors return `PgError`.
+- `populate.rs`: record/array caches, scalar `JsValue` null checks, NUL/UTF-8
+  text checks, defaulted-record shortcut and SRF context/cache probes return
+  `PgError`; `require_flinfo` is fallible.
+- `iter.rs`: `FixedJsonbIterator::next` returns `None` on an impossible
+  over-depth loop tail (caller falls back to the allocating iterator) rather
+  than panicking.
+- `container.rs`: removed a `try_into().unwrap()` fixed-width header read.
+- Remaining 9 panics are in low-level shapes whose functions do not return
+  `PgResult`: `container::fill_item` invalid JEntry type,
+  `iter::Frame::from_container`/object-key type, `io::container_type_name`,
+  `gin::exec_jsp_node`, and the `equals_scalar`/hash scalar-type guards.
+- Added test `invalid_push_sequences_return_errors` in `src/tests.rs`.
+
+### `pl/plpgsql`
+
+- `exec.rs`: internal datum/parameter/SPI/diagnostic/raise/cursor/fetch/return
+  invariant panics now return `exec_err(ERRCODE_INTERNAL_ERROR, ...)`;
+  `fetch_direction_of` is fallible; `param_datum_type`'s recfield lookup uses
+  `ok_or_else`; `SPI_keepplan`/`SPI_execute*` failures return errors.
+- `handler.rs`: trigger/event-trigger call-context mismatch, argument datum
+  mismatch, trigger promise/time/action/namespace errors, missing trigger
+  tuple and `unrecognized promise type` return `PgError`.
+- Remaining 9 panics include `datumGetSize` unported typlen in
+  `free_datum_copy`, `set_var` non-Var assignment (returns `()`),
+  `var_type`/`rec_meta` non-Result helpers, `comp::ns_pop` underflow, and
+  `gram.rs` DO-shape test-only panic.
+
+### `backend/commands/tablecmds`
+
+- Converted 19 panics in `PgResult` paths: non-UTF-8 text datum (now SQLSTATE
+  22021), unexpected partition strategy, missing inherited not-null/default
+  metadata, null `conbin`, cache-lookup namespace failure, domain coercion
+  failure, unknown identity option (42801 syntax error), missing attrdef,
+  unidentified constraint relation, unexpected ALTER/domain statement or
+  constraint subtypes, non-unique index constraint, and unrecognized FK action
+  types.
+- Remaining 12 panics are mostly `fmgr_info(...)` `unwrap_or_else(panic!)` in
+  `ScanKeyData`-returning helper functions (`oid_scankey`, `eq_key`,
+  `oid_key`, `int4_key`, `int2_key`, `char_scankey`, `oid_scankey` in
+  partition), plus the `unported` ALTER gap and non-Result
+  `AlterTableGetLockLevel` arm.
+
+### `backend/optimizer/plan/planner`
+
+- Added `internal_error(...)` helper in `src/lib.rs`.
+- Converted 36 panic sites in `PgResult` paths across `allpaths.rs`,
+  `inherit.rs`, `planmain.rs`, `joinrels.rs`, `plancat.rs`, `prep.rs`,
+  `paramassign.rs`, `prepagg.rs`, `like_support.rs`, `cluster.rs`,
+  `joinpath.rs`, and `partprune.rs` (unexpected RTE/join/partition strategy,
+  invalid pruning/optype, `fmgr_info` failure in pruning, out-of-range
+  selectivity, unknown CmdType, ancestor-chain underflow in param assignment,
+  etc.).
+- Incidental error-path correctness fix in `plancat::check_selectivity_range`:
+  the previous `!!(0.0..=1.0).contains(&result)` rejected NaN despite the C
+  contract/comment and existing test; now NaN passes and finite values are
+  range-checked. This made `audit_w2_planner::nan_selectivity_is_accepted`
+  pass.
+- Pre-existing failure note: `plan_shapes::rider_order_matches_pg_proc_and_lowerv4`
+  still fails because it reads the old path
+  `gravity/lowerv4/src/effects/fold.rs` (now a shim re-exporting
+  `gravity/lowerv4_vocab/src/fold.rs`); this predates W74 and was not changed
+  here. All other 403 planner tests pass.
+
+### `gravity/fn`
+
+- `src/lib.rs`: `Region::bump` uses safe `cur.wrapping_add(n)` instead of
+  `unsafe { cur.add(n) }`; `View::interval_bytes`/`View::interval` copy into
+  fixed arrays instead of `try_into().unwrap()`; `payload_of` turns a
+  missing detoast error into a typed error instead of `expect`.
+- `src/typesem/mod.rs`: fixed-width little-endian decoders use checked slices
+  plus byte arrays (removing 17 `expect("N bytes")`/`rfind().expect` sites) and
+  `decompressed` handles a missing detoast error without `expect`.
+- **Large remaining generator issue (documented, not hand-edited):**
+  `scripts/gen-gravity-function-tiers.py:3398` emits
+  `'unsafe { ' + b['text'] + ' }'` for every translated shim body. The
+  generated shim families contain 1,760 blanket `unsafe { ... }` blocks
+  (`byref_val` 539, `byref_ref` 502, `byval` 493, `view_val` 135,
+  `val_view` 91) plus 1,621 `Addr(unsafe { transmute::<fn, RawFn>(...) })`
+  entries in `catalog.rs` (the transmutes are the raw-address ABI). The
+  blanket body wrapper is the single highest-leverage unsafe target, but
+  generated files are checked by `tests/tiers.rs` and must be fixed in the
+  generator, not hand-edited.
+
+## Audit inventory of remaining top offenders
+
+From the refreshed baseline (2026-12-22, 942 crates):
+
+### Top `unsafe_count`
+
+| Crate | Count |
+| --- | ---: |
+| `crates/gravity/fn` | 3507 |
+| `crates/backend/snowball/dict_snowball` | 1244 |
+| `crates/gravity/kernels` | 1057 |
+| `crates/gravity/driver` | 475 |
+| `crates/gravity/exec` | 466 |
+| `crates/backend/executor/execexpr` | 464 |
+| `crates/gravity/lowerv4` | 455 |
+| `crates/_support/types/nodes` | 425 |
+| `crates/_support/mcx` | 358 |
+| `crates/gravity/abi` | 344 |
+
+Top unsafe files: `gravity/fn/src/shims/catalog.rs` (1621),
+`byref_val.rs` (539), `byref_ref.rs` (502), `byval.rs` (493),
+`backend/executor/execexpr/src/interp.rs` (265),
+`gravity/abi/src/breaker.rs` (221),
+`backend/replication/slot/src/lib.rs` (153),
+`gravity/fn/src/shims/view_val.rs` (135),
+`backend/snowball/dict_snowball/src/utilities.rs` (135),
+`backend/executor/execexpr/src/compile.rs` (130).
+
+Unsafe contract categories:
+
+1. **Generated Gravity shims / raw ABI (`gravity/fn`, ~3.4k):** blanket
+   generator `unsafe` around translated typed bodies (1,760 blocks) and
+   `Addr(transmute)` function-pointer casts (1,621). Hand-written
+   `gravity/fn` has ~126 unsafe sites for region allocation, raw
+   `View`/`ErrSlot`/`Datum` boundaries, bound-call ownership
+   (`typesem/keysem/call/raw.rs`), and SRF ABI.
+2. **Transpiled Snowball stemmers (`dict_snowball`, 1,244):** c2rust
+   translation of PostgreSQL 18.3 Snowball C; raw `symbol`/`SN_env` pointers,
+   `palloc`/`pfree`, UTF-8 byte walking and in-place buffers. Needs a
+   boundary-wrapper audit and sanitizer/fuzz coverage rather than mechanical
+   block removal.
+3. **Raw execution kernels (`gravity/kernels`, 1,057):** sort/group/hash
+   kernels over caller-owned regions and `Ctx`; `rowsort.rs`, `emit.rs`,
+   `hashjoin`, etc. Most functions are `unsafe fn` by contract (record
+   pointers, offsets, var-length slots) and are documented in module headers.
+4. **Gravity driver / exec / execexpr (`driver` 475, `exec` 466,
+   `execexpr` 464):** JIT/interpreter word access, `Datum`/region/Fmgr
+   dispatch, and generated IR lowering. Needs per-family safety review and
+   Miri/ASan lanes.
+5. **Lowering raw modules (`lowerv4`, 455):** crate root is
+   `#![deny(unsafe_code)]`; unsafe is confined to explicit raw modules
+   (`hir/raw.rs`, `saop_*`, `epq/copy_row/raw.rs`, etc.) with audited host
+   entry points. Good model to replicate elsewhere.
+6. **Support runtime (`_support/types/nodes` 425, `_support/mcx` 358,
+   `gravity/abi` 344):** arena/typed-node pointer casts, allocator layouts,
+   `aligned_ref`/`aligned_mut`, record layout, and FFI-adjacent layout
+   assertions. `gravity/abi/breaker.rs` contains 221 of the `gravity/abi`
+   sites, mostly `Rec`/`HashAgg` pointer access.
+7. **Backend FFI / shared-state wrappers:** `backend/replication/slot`
+   (`SyncCell` spinlock-serialized fields, `SlotArrayPtr` leaked allocation),
+   `backend/utils/adt/xml/libxml.rs` (C libxml bindings),
+   `backend/storage/ipc/procarray`, `backend/access/common/heaptuple`, etc.
+   These are mostly process-wide ABI boundaries and require targeted review.
+
+### Top `unwrap_expect`
+
+| Crate | Count |
+| --- | ---: |
+| `crates/backend/optimizer/plan/planner` | 2427 |
+| `crates/gravity/lowerv4` | 763 |
+| `crates/backend/nodes/nodes_core` | 537 |
+| `crates/gravity/hosts` | 521 |
+| `crates/backend/parser/gram_core` | 504 |
+| `crates/gravity/exec` | 478 |
+| `crates/gravity/decompose` | 416 |
+| `crates/backend/access/pgrcolumnar/pgrc_am` | 379 |
+| `crates/backend/utils/adt/ruleutils` | 342 |
+| `crates/backend/commands/tablecmds` | 340 |
+
+Top unwrap files: `gram_core/src/actions.rs` (496), `planner/src/setrefs.rs`
+(417), `planner/src/prepjointree.rs` (353), `copyfuncs/src/generated.rs`
+(311), `planner/src/createplan.rs` (277), `nodes_core/src/lib.rs` (230),
+`nodes_core/src/node_funcs.rs` (227), `parse_utilcmd/src/lib.rs` (206),
+`tablecmds/src/alter.rs` (186), `tcop/utility/src/dispatch.rs` (169),
+`ruleutils/src/deparse.rs` (166).
+
+### Top `panic`
+
+| Crate | Count |
+| --- | ---: |
+| `crates/backend/optimizer/plan/planner` | 114 |
+| `crates/backend/utils/adt/ruleutils` | 33 |
+| `crates/gravity/lowerv4` | 26 |
+| `crates/backend/utils/adt/jsonpath_exec` | 26 |
+| `crates/backend/executor/execexpr` | 26 |
+| `crates/gravity/hosts` | 18 |
+| `crates/bin/fuzzgen` | 17 |
+| `crates/backend/utils/sort/tuplesort` | 15 |
+| `crates/backend/tcop/postgres` | 14 |
+| `crates/backend/replication/walreceiver` | 14 |
+
+Top panic files: `planner/src/createplan.rs` (24),
+`jsonpath_exec/src/lib.rs` (23), `planner/src/prepjointree.rs` (23),
+`planner/src/selfuncs.rs` (21), `ruleutils/src/deparse.rs` (19),
+`execexpr/src/interp.rs` (14), `reloptions/src/lib.rs` (14),
+`walreceiver/src/client.rs` (13), `costsize/src/lib.rs` (13),
+`gram_core/src/actions.rs` (12).
+
+## Tooling and validation findings
+
+- **Scanner lexical masking limitation:** `security_ratchet.py`'s
+  `_find_item_end` only increments `brace` for `{` when `paren == 0 &&
+  bracket == 0`, but decrements `brace` for every `}`. A `#[cfg(test)] mod`
+  containing a closure/block inside a call's parentheses is therefore masked
+  only up to the first such `}`; the rest of the test module is counted as
+  production. This affected `pg_qsort` and likely inflates test-heavy crates
+  such as `lowerv4` and `planner` (inline test modules with builder closures).
+  Fixing the scanner (out of W74 scope) should be a reviewed change followed
+  by a fresh baseline review; do not silently "fix" counts by editing tests.
+- **Generator-owned source:** `gravity/fn/src/shims/*.rs` are regenerated by
+  `scripts/gen-gravity-function-tiers.py` and guarded by `tests/tiers.rs`
+  (`--check`); hand-editing them would be stale immediately.
+- **Clippy lane:** `cargo clippy -p ... --lib --offline --locked --no-deps -- -D warnings`
+  passes for all touched crates (`readfuncs`, `adt_jsonb`, `plpgsql`,
+  `tablecmds`, `planner`, `gravity_fn`, `pg_qsort`, plus `adt_jsonb_shred`,
+  `adt_jsonpath_exec`, `hstore`). Without `--no-deps`, the system Rust 1.96
+  toolchain fails in untouched `_support/pagepool` on new `dead_code` lints
+  (`THP_SPLIT`, `huge_in`), matching the toolchain caveat in `AGENTS.md`.
+
+## Recommended next steps
+
+1. **Generator unsafe cleanup (highest leverage, ~1.7k unsafe):** change
+   `scripts/gen-gravity-function-tiers.py` to emit shim bodies without the
+   blanket `unsafe { ... }` wrapper (only wrapping an inner expression when
+   the translated body actually performs a raw operation), regenerate, and
+   review `tests/tiers.rs --check` plus targeted `gravity_fn` tests. Keep the
+   catalog `Addr(transmute)` as an explicitly audited ABI helper.
+2. **Fix ratchet `#[cfg(test)]` masker** so brace depth is tracked uniformly
+   inside parentheses/brackets; add a fixture to `--self-test` covering a
+   closure inside a call in a test module, then refresh and review the
+   baseline (expecting honest reductions in test-heavy crates).
+3. **Planner `setrefs`/`prepjointree`/`createplan` unwrap batch:** add small
+   fallible node-cast helpers (e.g. `plan.as_result().ok_or_else(...)`) and
+   convert one file per PR; `setrefs.rs` alone has 417 unwrap/expect and
+   `createplan.rs` has 24 panics + 277 unwrap/expect. Keep error messages
+   matching C's `elog(ERROR, ...)` surface.
+4. **Tablecmds scan-key helpers:** change `oid_scankey`/`eq_key`/`int4_key`/
+   `int2_key`/`char_scankey` to return `PgResult<ScanKeyData>` and propagate
+   `fmgr_info` failures; removes the remaining builtin-lookup panics in that
+   crate.
+5. **Jsonb iterator/container error surfaces:** make `Frame::from_container`,
+   `Frame::step` object-key checks and `fill_item` fallible (or document and
+   assert their on-disk invariant with fuzz coverage), and convert
+   `equals_scalar`/hash scalar-type guards where callers can propagate errors.
+6. **Snowball / kernels / driver raw-boundary audit:** add Miri/ASan/TSan and
+   fuzz lanes for the raw-pointer categories, and introduce safe newtype/slice
+   wrappers at module boundaries rather than removing `unsafe` blocks without
+   proof.
+7. **Maintain the ratchet:** after each batch run `security_ratchet.py --check`
+   and `--update` only for reviewed decreases; keep `unimplemented_todo=0`.

@@ -28,7 +28,11 @@ pub fn add_other_rels_to_query(run: &mut PlannerRun<'_>) -> PgResult<()> {
         match rte.rtekind {
             RTEKind::RTE_RELATION => expand_inherited_rtentry(run, rel, rti)?,
             RTEKind::RTE_SUBQUERY => expand_appendrel_subquery(run, rel, rti)?,
-            other => panic!("add_other_rels_to_query (initsplan.c): inh {other:?}"),
+            other => {
+                return Err(crate::internal_error(format!(
+                    "add_other_rels_to_query (initsplan.c): inh {other:?}"
+                )));
+            }
         }
     }
     Ok(())
@@ -56,7 +60,11 @@ fn expand_appendrel_subquery(run: &mut PlannerRun<'_>, rel: RelId, rti: usize) -
                 RTEKind::RTE_SUBQUERY => {
                     expand_appendrel_subquery(run, childrel, child_rti as usize)?
                 }
-                other => panic!("expand_appendrel_subquery (inherit.c): inh {other:?}"),
+                other => {
+                    return Err(crate::internal_error(format!(
+                        "expand_appendrel_subquery (inherit.c): inh {other:?}"
+                    )));
+                }
             }
         }
     }

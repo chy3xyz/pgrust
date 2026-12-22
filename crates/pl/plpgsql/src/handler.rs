@@ -7,7 +7,7 @@ use datum::Datum;
 use fmgr::{FmgrInfo, FunctionCallInfoBaseData};
 use mcx::{Mcx, PgString, PgVec};
 use types_core::{Oid, OidIsValid};
-use types_error::{PgResult, ERROR};
+use types_error::{PgError, PgResult, ERROR};
 
 use cache_syscache::{ReleaseSysCache, SearchSysCache1, SysCacheGetAttr, SysCacheKey, PROCOID};
 
@@ -1312,10 +1312,9 @@ fn plpgsql_call_handler(
             (FnTrigger::NotTrigger, None, None) => {
                 plpgsql_exec_function(&entry.func, flinfo.as_deref(), fcinfo, !nonatomic)
             }
-            _ => panic!(
-                "plpgsql_call_handler: call context does not match the compiled \
-                 trigger-ness (function {fn_oid})"
-            ),
+            _ => Err(Box::new(PgError::error(format!(
+                "plpgsql_call_handler: call context does not match the compiled trigger-ness (function {fn_oid})"
+            )))),
         };
         entry.use_count.set(entry.use_count.get() - 1);
         r
@@ -1578,7 +1577,11 @@ fn plpgsql_exec_function(
                     }
                 }
             }
-            _ => panic!("plpgsql: argument datum is not a Var or Rec"),
+            _ => {
+                return Err(Box::new(PgError::error(
+                    "plpgsql: argument datum is not a Var or Rec".to_string(),
+                )));
+            }
         }
     }
 
@@ -1716,7 +1719,9 @@ fn plpgsql_exec_event_trigger(
         tg_tag_varno,
     } = func.fn_is_trigger
     else {
-        panic!("plpgsql_exec_event_trigger: function is not an event trigger");
+        return Err(Box::new(PgError::error(
+            "plpgsql_exec_event_trigger: function is not an event trigger".to_string(),
+        )));
     };
     let mut estate = Estate::new(func, func.fn_readonly, true)?;
 
@@ -1967,7 +1972,10 @@ pub(crate) fn compute_trigger_promise(
             } else if ev & TRIGGER_EVENT_TIMINGMASK == TRIGGER_EVENT_INSTEAD {
                 "INSTEAD OF"
             } else {
-                panic!("unrecognized trigger execution time: not BEFORE, AFTER, or INSTEAD OF")
+                return Err(Box::new(PgError::error(
+                    "unrecognized trigger execution time: not BEFORE, AFTER, or INSTEAD OF"
+                        .to_string(),
+                )));
             };
             (text_datum(mcx, s.as_bytes())?, false)
         }
@@ -1989,7 +1997,10 @@ pub(crate) fn compute_trigger_promise(
             } else if ev & TRIGGER_EVENT_OPMASK == TRIGGER_EVENT_TRUNCATE {
                 "TRUNCATE"
             } else {
-                panic!("unrecognized trigger action: not INSERT, DELETE, UPDATE, or TRUNCATE")
+                return Err(Box::new(PgError::error(
+                    "unrecognized trigger action: not INSERT, DELETE, UPDATE, or TRUNCATE"
+                        .to_string(),
+                )));
             };
             (text_datum(mcx, s.as_bytes())?, false)
         }
@@ -1997,9 +2008,12 @@ pub(crate) fn compute_trigger_promise(
         PROMISE_TG_TABLE_NAME => (name_datum(mcx, &src.relname)?, false),
         PROMISE_TG_TABLE_SCHEMA => {
             let nsp =
-                lsyscache::misc::get_namespace_name(mcx, src.relnamespace)?.unwrap_or_else(|| {
-                    panic!("cache lookup failed for namespace {}", src.relnamespace)
-                });
+                lsyscache::misc::get_namespace_name(mcx, src.relnamespace)?.ok_or_else(|| {
+                    Box::new(PgError::error(format!(
+                        "cache lookup failed for namespace {}",
+                        src.relnamespace
+                    )))
+                })?;
             (name_datum(mcx, nsp.as_str())?, false)
         }
         PROMISE_TG_NARGS => (Datum::from_i16(src.tgnargs), false),
@@ -2029,7 +2043,11 @@ pub(crate) fn compute_trigger_promise(
                 (Datum::null(), true)
             }
         }
-        other => panic!("unrecognized promise type: {other}"),
+        other => {
+            return Err(Box::new(PgError::error(format!(
+                "unrecognized promise type: {other}"
+            ))));
+        }
     })
 }
 
@@ -2040,7 +2058,9 @@ fn bind_trigger_tuple(
     tupdesc: &types_tuple::TupleDescData<'_>,
 ) -> PgResult<()> {
     let Some(t) = tuple else {
-        panic!("plpgsql_exec_trigger: expected trigger tuple is missing");
+        return Err(Box::new(PgError::error(
+            "plpgsql_exec_trigger: expected trigger tuple is missing".to_string(),
+        )));
     };
     // SAFETY: the executor's TriggerData tuples are live for the call.
     let t = unsafe { t.as_ref() };
@@ -2194,7 +2214,9 @@ fn plpgsql_exec_trigger(
         bind_trigger_tuple(&estate, &mut old_rv, trigdata.tg_trigtuple, &tupdesc)?;
         old_rv.empty = false;
     } else {
-        panic!("unrecognized trigger action: not INSERT, DELETE, or UPDATE");
+        return Err(Box::new(PgError::error(
+            "unrecognized trigger action: not INSERT, DELETE, or UPDATE".to_string(),
+        )));
     }
     estate.datums[func.new_varno as usize] = crate::exec::DatumVal::Rec(Some(new_rv));
     estate.datums[func.old_varno as usize] = crate::exec::DatumVal::Rec(Some(old_rv));

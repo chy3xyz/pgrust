@@ -1003,6 +1003,24 @@ fn extensible_node_read_arm_matches_c() {
     assert_elog("{EXTENSIBLENODE", "extnodename has to be supplied");
 }
 
+// Enum decode failures and missing never-null node fields are catchable
+// elog(ERROR) results, not panics (readfuncs.c READ_ENUM_FIELD / nodeRead).
+#[test]
+fn bad_enum_and_missing_required_node_return_errors() {
+    assert_elog(
+        "{VAR :varno 1 :varattno 1 :vartype 23 :vartypmod -1 :varcollid 0 :varnullingrels (b) :varlevelsup 0 :varreturningtype 99 :varnosyn 1 :varattnosyn 1 :location -1}",
+        "readfuncs.c: bad VarReturningType 99",
+    );
+    assert_elog(
+        "{NULLTEST :arg <> :nulltesttype 9 :argisrow false :location -1}",
+        "readfuncs.c: bad NullTestType 9",
+    );
+    assert_elog(
+        "{JOINEXPR :jointype 0 :isNatural false :larg <> :rarg <> :usingClause <> :join_using_alias <> :quals <> :alias <> :rtindex 1}",
+        "nodeRead: <> in never-null field :larg",
+    );
+}
+
 // pg_strtok (read.c) over the byte-class table: the same token stream as the per-byte compare form it replaced, on
 // generated text over the separators, the specials, backslash escapes (a lone one at the end too), "<>" and UTF-8.
 #[test]

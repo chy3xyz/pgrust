@@ -2235,11 +2235,11 @@ impl<'a, 'x, 'mcx: 'a> ExecCtx<'a, 'x, 'mcx> {
             let mut ps = adt_jsonb::build::JsonbBuildState::new(self.mcx)?;
             ps.begin_object(false)?;
             ps.push_key(b"key")?;
-            ps.push_value(build_value_from_item(self.mcx, key)?);
+            ps.push_value(build_value_from_item(self.mcx, key)?)?;
             ps.push_key(b"value")?;
-            ps.push_value(build_value_from_item(self.mcx, val)?);
+            ps.push_value(build_value_from_item(self.mcx, val)?)?;
             ps.push_key(b"id")?;
-            ps.push_value(BuildValue::Numeric(idval));
+            ps.push_value(BuildValue::Numeric(idval))?;
             let obj = ps.end_object()?.expect("root object");
 
             let image = convert_to_jsonb(self.mcx, &obj)?;

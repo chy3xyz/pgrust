@@ -273,7 +273,9 @@ impl<'a, const N: usize> FixedJsonbIterator<'a, N> {
             }
         }
         // Unreachable: <= N - 1 recursions are possible before a step must
-        // emit or abort (see the loop-bound note above).
-        panic!("FixedJsonbIterator::next: more than N recursions")
+        // emit or abort (see the loop-bound note above). Report "deeper than
+        // N" so the caller falls back to the allocating iterator rather than
+        // panicking if that invariant is ever violated.
+        None
     }
 }
