@@ -83,23 +83,26 @@ gravity_abi::host! {
 }
 
 gravity_abi::host! {
-    /// # Safety — `s` is a bound site.
-    pub unsafe fn trap_next(s: *mut Site) -> i64 {
-        fail(inner((*s).env.ptr()), Error::Unsupported(UNSUPPORTED_ON_WORKER));
+    /// A worker-side source trap: the host ABI passes a bound site.
+    #[allow(clippy::not_unsafe_ptr_arg_deref)]
+    pub fn trap_next(s: *mut Site) -> i64 {
+        // SAFETY: `s` is the bound site (`host!` entry contract); its env names the live `Inner`.
+        let n = unsafe { inner((*s).env.ptr()) };
+        fail(n, Error::Unsupported(UNSUPPORTED_ON_WORKER));
         unsupported(UNSUPPORTED_ON_WORKER)
     }
 }
 
 gravity_abi::host! {
-    /// # Safety — `s` is a bound site.
-    pub unsafe fn trap_lane(s: *mut Site, _k: u32) -> i64 {
+    /// A worker-side source trap: the host ABI passes a bound site.
+    pub fn trap_lane(s: *mut Site, _k: u32) -> i64 {
         trap_next(s)
     }
 }
 
 gravity_abi::host! {
-    /// # Safety — As `trap_next`.
-    pub unsafe fn trap_dict(s: *mut Site, _part: u32, _lane: u32, _code: u32, _out: *mut u64) -> i64 {
+    /// A worker-side source trap: the host ABI passes a bound site.
+    pub fn trap_dict(s: *mut Site, _part: u32, _lane: u32, _code: u32, _out: *mut u64) -> i64 {
         trap_next(s)
     }
 }

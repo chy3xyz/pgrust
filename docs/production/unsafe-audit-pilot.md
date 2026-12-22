@@ -1203,3 +1203,128 @@ Validation (offline, locked, crate-local): `cargo test --locked --offline
 `crates/backend/storage/buffer/bufmgr` (`unsafe_count` 114 -> 61,
 `unwrap_expect` 26 -> 4, `panic` 7 -> 4) and totals (`16171 -> 16118`,
 `14608 -> 14586`, `1156 -> 1153`), with no increases elsewhere.
+
+## W104 gravity/driver safety burndown (2026-12-23)
+
+Focused audit on branch `swarm/w104-driver-safety`, scope
+`crates/gravity/driver/**` only (baseline and docs changes scoped to this
+section). Before: `unsafe_count=453`, `unwrap_expect=45`, `panic=6`,
+`unimplemented_todo=0`; after: `unsafe_count=415` (`-38`),
+`unwrap_expect=2` (`-43`), `panic=5` (`-1`). Totals changed by the same
+amounts (`16028 -> 15990`, `14421 -> 14378`, `1133 -> 1132`); baseline diff
+touches only `crates/gravity/driver` and totals.
+
+### Unwrap / panic reductions
+
+- **`pull.rs` (6 -> 2 expects):** `open` uses `Option::insert` to borrow the
+  freshly stored binding (no invariant `expect`); `fetch` and `rewind` return
+  typed `Error::Host` errors for a closed adapter instead of panicking; the
+  two `with_open` expects remain because its generic error `E` cannot be
+  constructed at a closed adapter (kept documented; added
+  `closed_adapter_fetch_and_rewind_report_typed_errors`).
+- **`section.rs` / `section/raw.rs` (9 -> 0):** binding stores use
+  `Option::insert`/scoped field borrows (clearing a slot whose binding was
+  missing as a typed error), and missing partials in `close_section` /
+  `continue_fold` and `bind_pending` now return typed `Error::Host` errors
+  instead of `expect`/`unwrap`.
+- **`park.rs` / `park/index.rs` (8 -> 0 expects):** LRU eviction loops use
+  `let Some(...) else { break }`; `lru_victim` returns `Option<usize>`;
+  indexed `at`/`at_mut`/`ix_find` use checked `get` access and skip corrupt
+  index links instead of panicking. The deliberate debug-only
+  `park::index::index_mismatch` panic remains (the checker's abort signal).
+- **`slots.rs` (5 -> 0):** depot eviction loops use fallible victim selection
+  (`let Some(...) else { break }`), preserving the same eviction order on
+  valid state.
+- **`mem/spill.rs` (10 -> 0):** missing spill set/file/stream/split/chained
+  run, an out-of-route spill window, and a stored build without its
+  `RowStore` now return typed `Error::Host` / `Unsupported` errors instead of
+  `expect`. `mem::runcodec` 4/8-byte read helpers return 0 for a short
+  malformed slice instead of panicking (callers validate lengths; added
+  `short_slices_read_zero_without_panicking`).
+- **`node/raw.rs` (2 expects + 1 panic -> 0):** a missing `RowMark` for a
+  `RowOf` site keeps a debug-only `debug_assert!` and skips in release;
+  `Inner::binding` returns `Option` and the write host reports an unbound
+  node as a typed host error instead of panicking.
+- **`mem/region.rs` / `mem/grow.rs` witness helpers:** `park_witness_region`
+  and `exact_commit_witness` return `Result` instead of `expect`ing;
+  integration tests were updated to `.expect(...)` at the test call sites.
+- **Remaining panics (5) are deliberate mode-gated abort/check guards:**
+  `ahead_trace.rs` 3 (`PGRUST_GRAVITY_AHEAD_TRACE=abort`), `grant_ledger.rs`
+  1 (`PGRUST_GRAVITY_LEDGER=abort`), `park/index.rs` 1 (debug index-check
+  mismatch); the remaining 2 `unwrap_expect` are `pull::with_open`'s generic
+  closed-adapter guard.
+
+### Safe abstractions and unsafe reductions
+
+- **`StmtRef` audited newtype (`node/raw.rs`, `-~10` blocks):** stores the
+  statement reservation pointer with an `unsafe fn from_ref` constructor
+  (contract: reservation outlives the bound node) and a safe `get()`
+  accessor tied to `&self`; `Node::set_stmt` is now unsafe with three
+  documented `SAFETY` call sites in `entry.rs` (`#[allow(unsafe_code)]` on
+  those three entry functions only). Replaced repeated
+  `unsafe { n.stmt.as_ref() }` blocks in `hostimpl/arena/raw.rs` (8),
+  `node/raw.rs` (2), and the raw `Leader.stmt` field in `mem/grow.rs` (2)
+  with the safe field borrow, preserving disjoint field borrows alongside
+  `n.w`. Added `stmt_ref_round_trips_a_reservation_or_none`.
+- **`sink/raw.rs` monomorphised call tables (`-14`):** `SinkCalls` and
+  `LegClaims` fields are private, function-pointer fields are safe
+  `fn`/`unsafe`-free trampolines (except the ABI `PushFn`), and each
+  trampoline keeps one documented `SAFETY` block converting the opaque
+  pointer back to the concrete `S`/`L` whose table built it. Removed the
+  caller `unsafe` blocks in `SinkRef`/`LegRef` while preserving the existing
+  ABI and dispatch layout.
+- **`hostimpl/raw.rs` shared `unsupported_on_worker` helper (`-4`):** the
+  four worker-side trap hosts (`dml::{trap_write,trap_lock}`,
+  `sink::unbound`, `source::{trap_next,trap_lane,trap_dict}`) share one
+  audited `inner_of` boundary; trap entries that do no raw access are now
+  safe `host!` functions, with `clippy::not_unsafe_ptr_arg_deref` allowed and
+  documented on the two host-ABI entries that still take a raw pointer.
+- **`mem/region.rs` (`-7`):** added `RegionBuf::{poison_debug,
+  protect_none_range, protect_rw_range}` safe methods (range
+  `debug_assert!` inside the mapping, one audited unsafe each) and replaced
+  duplicate poison writes and raw protection calls; `dontneed` pointer
+  offsets use safe `wrapping_add` (plus `ParkParts::give`), removing raw
+  `add` unsafe blocks. `mem/fence.rs` stores fence record copies as
+  `Vec<u8>` rather than `Vec<u64>`, removing the byte-view cast in
+  `Fences::rec` and keeping word copies explicit in `Records::at`.
+- **`section/raw.rs`:** `Open` no longer stores a raw `*const Program`;
+  `Open::program()` reads `self.exec.node().program()` through the exec
+  reference. `run_claim` reads/claims `slot.busy` through the
+  `&mut WorkerSlot` field (raw pointer only for the `BusyMark` guard),
+  owner-region offsets use `wrapping_add`, and `let_go` uses
+  `Inner::set_partials`. `entry/raw.rs`'s `slot_bytes_mut` is now a safe
+  slice reborrow (caller reorders the raw spill pointer before the slot
+  borrow).
+- **Remaining `unsafe_count=415`** is concentrated in raw host/region ABI
+  boundaries: `node/raw.rs` 65, `section/raw.rs` 57, `mem/spill.rs` 49,
+  `mem/grow.rs` 43, `mem/region.rs` 37, `mem/spill_host.rs` 33,
+  `hostimpl/arena/raw.rs` 31, `mem/batch.rs` 14, `entry/raw.rs` 14,
+  `source/raw.rs` 12, `slots/raw.rs` 10, `sink/raw.rs` 9,
+  `hostimpl/{raw,dml,sink,source}/*` 20, plus small boundary modules.
+  Next steps: replace `Home`'s raw `SlotRegion`/`WorkerSlot` pointers with
+  checked newtypes so the `mem/grow.rs` helpers can become safe functions,
+  introduce a `BoundCtx` view for the `hostimpl/arena`/`spill_host` wrappers,
+  and add Miri/ASan coverage for the remaining host ABI and region views.
+
+### Validation (offline, locked, crate-local)
+
+- `cargo check --locked --offline -p gravity_driver --all-targets`: passed.
+- `cargo test --locked --offline -p gravity_driver --lib -- --skip
+  mem::region::reserved_tests::a_laid_region_grown_to_its_reservation_stays_a_reservation`:
+  140 passed, 0 failed, 1 ignored. The skipped test and the full-package
+  integration failures (`d4709_parked_set_regions`, `h3s4_spill_give_service`,
+  `h3s4c_park_give_service`, `lcred_landing_credit_at_start`,
+  `tb1_spill_take_back`, plus the unfiltered-parent `should_panic` artifacts
+  in `t_rerun`/`t_unadmitted_strict`) were reproduced unchanged on clean HEAD
+  (macOS platform/parent-process behavior); targeted filtered modules
+  `t_pull::` (11), `t_exact_draw_statement_cap::` (1), `t_rerun::` (12) and
+  `t_unadmitted_strict::` (2) pass. Full `gravity_driver_suite` unfiltered:
+  353 passed, 2 pre-existing parent-artifact `should_panic` failures;
+  `process_isolated_modules` passed.
+- `cargo clippy --locked --offline -p gravity_driver --lib --no-deps --
+  -D warnings`: passed. `cargo fmt -p gravity_driver -- --check`: clean.
+- `cargo metadata --locked --no-deps`, `git diff --check`: passed.
+- `python3 scripts/ci/security_ratchet.py --check` before (driver
+  453/45/6), `--update`, `--check` after (415/2/5; totals 15990/14378/1132),
+  `--self-test` (26 checks): passed. Baseline diff touches only
+  `crates/gravity/driver` and totals.

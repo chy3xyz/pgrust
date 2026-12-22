@@ -35,7 +35,8 @@ fn an_exact_draw_past_the_statements_part_of_the_pool_is_refused() {
     assert_eq!(r.grown(), 0);
     // a 2 MiB start from G, then 63 MiB past G's 62 MiB left: within the bound
     assert!(
-        exact_commit_witness(2 * MIB as usize, 512 * MIB as usize, 65 * MIB, &r),
+        exact_commit_witness(2 * MIB as usize, 512 * MIB as usize, 65 * MIB, &r)
+            .expect("exact draw witness"),
         "an exact draw within the statement's part"
     );
     reap::drain();
@@ -43,7 +44,8 @@ fn an_exact_draw_past_the_statements_part_of_the_pool_is_refused() {
     assert_eq!(grown, 63 * MIB);
     let held = POOL.held();
     assert!(
-        !exact_commit_witness(2 * MIB as usize, 512 * MIB as usize, 400 * MIB, &r),
+        !exact_commit_witness(2 * MIB as usize, 512 * MIB as usize, 400 * MIB, &r)
+            .expect("exact draw witness"),
         "past it: refused"
     );
     reap::drain();

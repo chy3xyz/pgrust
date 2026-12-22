@@ -25,6 +25,7 @@ pub use ends::{StmtEnds, STMT_ENDS};
 mod ownspill;
 mod pull;
 mod raw;
+pub(crate) use raw::StmtRef;
 mod slotlife;
 pub use self::image::*;
 pub use self::locks::*;
@@ -209,7 +210,7 @@ pub(crate) struct Inner {
     /// A worker of an admitted statement: its arena draws take W, then reserve at their size (S4, D225); set at each bind.
     pub(crate) w_only: bool,
     /// The statement's reservation while an `Exec` holds the Node (leader only; a worker's draws take capacity, D187).
-    pub(crate) stmt: *const crate::mem::grant::Reservation,
+    pub(crate) stmt: StmtRef,
     /// The `Partials` table `Header.partial` points at: own / consumed regions per pipeline.
     pub(crate) partials: *mut Partials,
     /// `Partials.more`: the open pipeline's consumed regions, every one (`max_consumes` entries).
@@ -1334,11 +1335,14 @@ impl Node {
     /// share-budgeted one grown to `share`, once per larger share, and armed with it); every
     /// region zeroed over its header prefix.
     pub(crate) fn stmt_ptr(&self) -> *const crate::mem::grant::Reservation {
-        self.inner.stmt
+        self.inner
+            .stmt
+            .get()
+            .map_or(core::ptr::null(), |r| r as *const _)
     }
 
-    pub(crate) fn set_stmt(&mut self, stmt: *const crate::mem::grant::Reservation) {
-        self.inner.stmt = stmt;
+    pub(crate) fn stmt_ref(&self) -> StmtRef {
+        self.inner.stmt
     }
 
     /// RULE 7: the bound statement's reservation it has not drawn (G's room; 0 unbound or unadmitted).

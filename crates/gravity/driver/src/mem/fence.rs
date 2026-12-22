@@ -37,7 +37,7 @@ const BUF_WORDS: usize = BLOCK / 8;
 pub struct Fence {
     /// The fenced record's row index in the run.
     pub row: u64,
-    /// Its copy: the word offset in `Fences::recs`, its bytes.
+    /// Its copy: the byte offset in `Fences::recs`, its bytes.
     word: usize,
     len: usize,
     /// The part offset of the codec block holding the run's first byte after the record (the part's length when none
@@ -52,7 +52,7 @@ pub struct Fences {
     /// LEDGER2 step 5: the fences' heap bytes (copies and entries) claimed for the run's slot owner (`put_run`'s), released
     /// with them (`Charge::NONE` without an owner). Declared FIRST (D4633): the charge goes before the heap it counts.
     _claim: memledger::Charge,
-    recs: Vec<u64>,
+    recs: Vec<u8>,
     at: Vec<Fence>,
     shape: RowShape,
     compact: bool,
@@ -119,18 +119,12 @@ impl Fences {
         compact: bool,
         owner: Option<memledger::Owner>,
     ) -> Fences {
-        let copied: usize = picks.at.iter().map(|p| p.2 / 8).sum();
+        let copied: usize = picks.at.iter().map(|p| p.2).sum();
         let mut recs = Vec::with_capacity(copied); // alloc: Exec charged owner
         let mut at = Vec::with_capacity(picks.at.len()); // alloc: Exec charged owner
         for (&(row, off, len), &end) in picks.at.iter().zip(ends) {
             let word = recs.len();
-            recs.extend(
-                raw[off..off + len]
-                    .as_chunks::<8>()
-                    .0
-                    .iter()
-                    .map(|c| u64::from_ne_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]])),
-            ); // alloc: Exec charged owner
+            recs.extend_from_slice(&raw[off..off + len]); // alloc: Exec charged owner
             let b = end / BLOCK;
             at.push(Fence {
                 row,
@@ -140,7 +134,7 @@ impl Fences {
                 skip: (end % BLOCK) as u32,
             }); // alloc: Exec charged owner
         }
-        let bytes = recs.capacity() * 8 + at.capacity() * core::mem::size_of::<Fence>();
+        let bytes = recs.capacity() + at.capacity() * core::mem::size_of::<Fence>();
         let claim = owner.map_or(memledger::Charge::NONE, |o| {
             memledger::Charge::open(
                 o,
@@ -181,9 +175,7 @@ impl Fences {
     /// Fence `i`'s record, 8-aligned.
     pub fn rec(&self, i: usize) -> &[u8] {
         let f = &self.at[i];
-        let words = &self.recs[f.word..f.word + f.len / 8];
-        // SAFETY: `len / 8` initialized words of `recs`, viewed as their bytes for as long as `self` is borrowed.
-        unsafe { core::slice::from_raw_parts(words.as_ptr() as *const u8, f.len) }
+        &self.recs[f.word..f.word + f.len]
     }
 
     /// The last fence at or before row `row` (fence 0 is row 0).
@@ -193,7 +185,7 @@ impl Fences {
 
     /// The bytes the fences hold resident.
     pub fn bytes(&self) -> usize {
-        self.recs.len() * 8 + self.at.len() * core::mem::size_of::<Fence>()
+        self.recs.len() + self.at.len() * core::mem::size_of::<Fence>()
     }
 
     pub fn shape(&self) -> &RowShape {
@@ -267,7 +259,9 @@ impl Records {
             }
         };
         let mut buf = vec![0u64; BUF_WORDS.max(x.len / 8 * 2)]; // alloc: Exec
-        buf[..x.len / 8].copy_from_slice(&f.recs[x.word..x.word + x.len / 8]);
+        for (word, bytes) in buf[..x.len / 8].iter_mut().zip(rec.as_chunks::<8>().0) {
+            *word = u64::from_ne_bytes(*bytes);
+        }
         Ok(Records {
             r,
             shape: f.shape.clone(),

@@ -276,8 +276,7 @@ impl<'a> PullAdapter<'a> {
     ) -> Result<()> {
         assert!(self.exec.is_none(), "adapter already open");
         let sink: &'a mut PullBuffer = raw::lend_buffer(&mut self.buf);
-        *self.binding = Some(Binding::new(parts, sink));
-        let b = self.binding.as_mut().as_mut().expect("binding");
+        let b = self.binding.insert(Binding::new(parts, sink));
         match entry.start(key, program, derive, b, lease) {
             Ok(exec) => {
                 self.exec = Some(exec);
@@ -305,8 +304,14 @@ impl<'a> PullAdapter<'a> {
         n: usize,
         consume: &mut Consume<'_>,
     ) -> Result<usize> {
-        let exec = self.exec.as_mut().expect("fetch on a closed adapter");
-        let binding = self.binding.as_mut().as_mut().expect("binding");
+        let Some(exec) = self.exec.as_mut() else {
+            return Err(Error::host("gravity: fetch on a closed pull adapter"));
+        };
+        let Some(binding) = self.binding.as_mut().as_mut() else {
+            return Err(Error::host(
+                "gravity: fetch on a pull adapter without a binding",
+            ));
+        };
         let buf = &mut *self.buf;
         let mut served = 0;
         while served < n {
@@ -476,7 +481,9 @@ impl<'a> PullAdapter<'a> {
     /// D2701: the open execution's emit runs again from its first row (`Entry::rewind_emit`); the rows buffered and the
     /// error held are the old run's and go.
     pub fn rewind(&mut self, entry: &mut Entry) -> Result<()> {
-        let exec = self.exec.as_mut().expect("rewind on a closed adapter");
+        let Some(exec) = self.exec.as_mut() else {
+            return Err(Error::host("gravity: rewind on a closed pull adapter"));
+        };
         entry.rewind_emit(exec)?;
         self.buf.reset();
         self.started = false;

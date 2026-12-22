@@ -761,12 +761,14 @@ impl Entry {
         })
     }
 
+    #[allow(unsafe_code)]
     fn release(&mut self, key: Option<PlanKey>, mut node: Box<Node>) {
         node.cool_workers();
         node.arena_census();
         // RULE 7: the statement's unspent reservation stays out of the depot's park budget while its regions park
         let room = node.stmt_room();
-        node.set_stmt(core::ptr::null());
+        // SAFETY: clearing the statement binding before the Exec's reservation is dropped.
+        unsafe { node.set_stmt(None) };
         let mut t = TIMED.load(Ordering::Relaxed).then(pg_clock::mono_ns);
         crate::park::REGIONS.parking_beside(room, || node.settle_regions(&mut t));
         if node.state() == NodeState::Bound {
@@ -802,6 +804,7 @@ impl Entry {
     }
 
     /// `start` with the execution's pipeline widths (`Widths`), which tier 0's settle reads.
+    #[allow(unsafe_code)]
     pub fn start_at(
         &mut self,
         key: Option<PlanKey>,
@@ -813,7 +816,8 @@ impl Entry {
     ) -> Result<Exec> {
         settle_tier(program, widths);
         let mut node = self.acquire(key, program, derive)?;
-        node.set_stmt(&*lease);
+        // SAFETY: `lease` is this execution's reservation, kept alive by the returned `Exec`.
+        unsafe { node.set_stmt(Some(&lease)) };
         let t0 = TIMED.load(Ordering::Relaxed).then(std::time::Instant::now);
         let applied = node.apply(binding);
         if let Some(t0) = t0 {
@@ -1844,9 +1848,9 @@ impl Entry {
             b => b,
         };
         let site = (!node.program().sites.is_empty()).then_some(driving.max(0) as usize);
-        let leader = raw::slot_bytes_mut(node.slot_region(slot));
-        let budget = crate::mem::batch::budget(ctx, node.program(), p);
         let spill: *mut crate::mem::spill::SpillTable = &mut *node.spill;
+        let budget = crate::mem::batch::budget(ctx, node.program(), p);
+        let leader = raw::slot_bytes_mut(node.slot_region(slot));
         crate::mem::batch::lay(ctx, spill, slot, fold, pbits, budget, leader, site)?;
         Ok(true)
     }
@@ -2288,6 +2292,7 @@ impl Entry {
     /// runner's width-1 arm), then one call of the stopped pipeline; an emit before it (a sibling Append arm) is stepped
     /// over. Without `rerun` (a caller with no runner plan) the recheck refuses: the stopped pipeline would probe an
     /// empty product.
+    #[allow(unsafe_code)]
     fn rerun(
         &mut self,
         key: Option<PlanKey>,
@@ -2318,7 +2323,8 @@ impl Entry {
         let lease = std::rc::Rc::downgrade(&r.lease);
         // its breakers draw from the statement's admission (released with the node: `release` clears it)
         let mut node = node;
-        node.set_stmt(&*r.lease);
+        // SAFETY: `r.lease` is the statement's reservation, kept alive by the returned `Exec`.
+        unsafe { node.set_stmt(Some(&r.lease)) };
         // D732: a COPY mark's scan emits the stopped row's stored datum alone
         node.set_copies(Some(r.positions));
         let empty_past = past_words(node.program().pipelines.len());

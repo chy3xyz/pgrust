@@ -28,7 +28,7 @@ gravity_abi::host! {
 pub unsafe fn object_region(ctx: *mut Ctx, bytes: usize) -> Option<crate::RegionBuf> {
     let n = inner_of(ctx);
     // SAFETY: as `Inner::stmt` (null on a worker slot).
-    let stmt = unsafe { n.stmt.as_ref() };
+    let stmt = n.stmt.get();
     let mut r = if crate::mem::spill::file_road() {
         crate::node::chunk_region_within(bytes, Some(&mut n.w), stmt, n.w_only)
     } else {
@@ -64,7 +64,7 @@ pub unsafe fn object_map(
             m.own_by(o);
         }
         // SAFETY: as `Inner::stmt` (null on a worker slot).
-        if let Some(s) = unsafe { n.stmt.as_ref() } {
+        if let Some(s) = n.stmt.get() {
             s.note_refused(0);
         }
     }
@@ -80,7 +80,7 @@ pub unsafe fn object_map(
 pub unsafe fn object_overdraw(ctx: *mut Ctx, bytes: u64) -> crate::mem::grant::Held {
     let n = inner_of(ctx);
     // SAFETY: as `Inner::stmt` (null on a worker slot).
-    let stmt = unsafe { n.stmt.as_ref() };
+    let stmt = n.stmt.get();
     crate::mem::grant::POOL.overdraw(bytes, stmt, crate::mem::grant::Overdraw::Seen)
 }
 
@@ -93,7 +93,7 @@ pub(super) unsafe fn grow_in(ctx: *mut Ctx, bytes: u64) -> i64 {
         Some(i) => i,
         None => {
             // SAFETY: as `Inner::stmt` (null on a worker slot).
-            let stmt = unsafe { n.stmt.as_ref() };
+            let stmt = n.stmt.get();
             let Some(chunk) = crate::node::chunk_region(want, Some(&mut n.w), stmt, n.w_only)
             else {
                 return grow_mapped(ctx, want);
@@ -224,7 +224,7 @@ pub(crate) unsafe fn spill_region_within(ctx: *mut Ctx, bytes: usize, pool_now: 
         || {
             let n = inner_of(ctx);
             // SAFETY: as `Inner::stmt` (null on a worker slot).
-            let stmt = unsafe { n.stmt.as_ref() };
+            let stmt = n.stmt.get();
             let chunk = match crate::mem::region::chunk_region_within(
                 bytes,
                 Some(&mut n.w),
@@ -287,7 +287,7 @@ unsafe fn spill_in_as(
 ) -> *mut u8 {
     let n = inner_of(ctx);
     // SAFETY: as `Inner::stmt` (null on a worker slot).
-    let stmt = unsafe { n.stmt.as_ref() };
+    let stmt = n.stmt.get();
     let chunk = match (zeroed, now) {
         _ if spills && !now => {
             crate::node::chunk_region_spills(bytes, Some(&mut n.w), stmt, n.w_only, zeroed)
@@ -458,7 +458,7 @@ unsafe fn pin_road(
         Some(i) => i,
         None => {
             // SAFETY: as `Inner::stmt` (null on a worker slot).
-            let stmt = unsafe { n.stmt.as_ref() };
+            let stmt = n.stmt.get();
             // C10: what W and G held before the draw, for its uncapped check below (a pin past them counts as a grow does)
             let held = (n.w, stmt.map(|s| s.left()));
             // NR-6: a named pin past them the debt lever refuses (`grow::debt_pin_refused`) asks the pool nothing, as a refusal
@@ -548,7 +548,7 @@ pub(crate) unsafe fn pin_room_one(ctx: *mut Ctx) -> Option<u64> {
 unsafe fn pin_unserved(ctx: *mut Ctx) {
     let n = inner_of(ctx);
     // SAFETY: as `Inner::stmt` (null on a worker slot).
-    if n.err.is_some() || unsafe { n.stmt.as_ref() }.is_none_or(|s| s.refused() == 0) {
+    if n.err.is_some() || n.stmt.get().is_none_or(|s| s.refused() == 0) {
         return;
     }
     if let crate::mem::grow::Home::Slot(r) = n.home {

@@ -140,7 +140,7 @@ fn put_on_session(procno: u32) -> Put {
         memledger::bind_backend(procno, 9000 + procno);
         let acct = Acct::backend(procno);
         let s0 = account(acct);
-        let r = park_witness_region(SHARE, RESERVE, MORE);
+        let r = park_witness_region(SHARE, RESERVE, MORE).expect("witness region");
         let (p, len, rw) = (r.as_ptr() as usize, r.len(), r.writable());
         let (c0, r0) = (giveback::counts(), reaping());
         REGIONS.put(r);

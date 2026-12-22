@@ -375,7 +375,7 @@ pub(crate) fn build_image(
             mapped_live: 0,
             mapped_peak: 0,
             w_only: false,
-            stmt: core::ptr::null(),
+            stmt: super::StmtRef::NONE,
             partials,
             consumed_more,
             identity,

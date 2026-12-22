@@ -66,7 +66,6 @@ pub struct Open<'e> {
     /// loop of each node the section started, however many claims opened it (`settle_loops`).
     cells0: ChargedVec<u64>,
     slots: *mut WorkerSlot,
-    program: *const Program,
     width: u16,
     pipeline: usize,
     /// The produced slot's leader region (the merge target), for phase 2's jobs; phase 2's layout may reopen it larger (D254,
@@ -2094,7 +2093,7 @@ impl Entry {
             self.stats.zero_us += tz.elapsed().as_micros() as u64;
             let wb: WorkerBinding<'_> = binding.fork(i as u16, MorselRange::ALL);
             let wb: WorkerBinding<'static> = raw::erase(wb);
-            slot.binding = Some(wb);
+            let _ = slot.binding.insert(wb);
             // D4630 (b): under `bind_at_claim` a slot not warm for this binding binds at its first claim, on the claiming
             // thread (`Open::claim_on`), so the open binds none of the width's slots one after another on the leader
             slot.skip = skip;
@@ -2107,7 +2106,10 @@ impl Entry {
                 }
                 slot.bind_pending = true;
             } else {
-                let b = slot.binding.as_mut().unwrap();
+                let Some(b) = slot.binding.as_mut() else {
+                    failed = Some(Error::host("gravity: section slot lost its binding"));
+                    break;
+                };
                 let bref = b.as_ref();
                 match bind_hosts(&mut slot.warm, &mut slot.inner, &bref, key, skip) {
                     Ok(warm) => kept += warm as u16,
@@ -2117,16 +2119,21 @@ impl Entry {
                     }
                 }
             }
-            let b = slot.binding.as_mut().unwrap();
-            raw::bind_ctx(
-                &slot.inner,
-                b,
-                i as u16,
-                width,
-                arm,
-                split.worker.bytes as u64,
-                leader_ctx,
-            );
+            {
+                let Some(b) = slot.binding.as_mut() else {
+                    failed = Some(Error::host("gravity: section slot lost its binding"));
+                    break;
+                };
+                raw::bind_ctx(
+                    &slot.inner,
+                    b,
+                    i as u16,
+                    width,
+                    arm,
+                    split.worker.bytes as u64,
+                    leader_ctx,
+                );
+            }
             if nested {
                 raw::copy_frame_words(&program, leader_ctx, slot.inner.ctx);
             }
@@ -2241,8 +2248,13 @@ impl Entry {
                 own: gravity_abi::word(own),
                 ..consumed
             });
-            let attached: &mut WorkerBinding<'static> = slot.binding.as_mut().unwrap();
-            slot.inner.attach(attached);
+            {
+                let Some(b) = slot.binding.as_mut() else {
+                    failed = Some(Error::host("gravity: section slot lost its binding"));
+                    break;
+                };
+                slot.inner.attach(b);
+            }
             bound += 1;
         }
         self.stats.bind_us += t0.elapsed().as_micros() as u64;
@@ -2262,7 +2274,6 @@ impl Entry {
             }
         }
         let slots = node.workers.as_mut_ptr();
-        let program_ptr: *const Program = &**node.program();
         let leader = match breaker {
             Some(b) => {
                 let r = node.slot_region(b.slot);
@@ -2294,7 +2305,6 @@ impl Entry {
             exec,
             cells0,
             slots,
-            program: program_ptr,
             width,
             pipeline,
             leader: core::cell::Cell::new(leader),
@@ -2396,12 +2406,17 @@ impl Entry {
                 // second grow of the leader in one close wrote through it.
                 let home = produced.map(|s| node.leader_home(s));
                 let (state, slots) = node.slot_and_workers(produced);
-                let slot = slots
+                let Some(slot) = slots
                     .iter()
                     .take(width as usize)
                     .filter(|s| !s.state_stale)
                     .nth(i)
-                    .expect("a partial");
+                else {
+                    r = Err(Error::host(
+                        "gravity: close_section: missing partial for a fold",
+                    ));
+                    break;
+                };
                 let ordinal = slot.binding.as_ref().map_or(0, |b| b.ordinal);
                 let partial = Partial {
                     ordinal,
@@ -2450,12 +2465,17 @@ impl Entry {
                             break;
                         }
                         let (state, slots) = node.slot_and_workers(produced);
-                        let slot = slots
+                        let Some(slot) = slots
                             .iter()
                             .take(width as usize)
                             .filter(|s| !s.state_stale)
                             .nth(i)
-                            .expect("a partial");
+                        else {
+                            r = Err(Error::host(
+                                "gravity: close_section: missing partial after a spill",
+                            ));
+                            break;
+                        };
                         let partial = Partial {
                             ordinal,
                             bytes: slot.state(),
@@ -2624,15 +2644,28 @@ impl Entry {
         }; // D4725
            // bounded("small-fixed: one per worker slot of the section's width, at most SLOTS (256)")
         for (i, slot) in node.workers.iter_mut().take(width as usize).enumerate() {
-            slot.binding = Some(raw::erase(binding.fork(i as u16, MorselRange::ALL)));
-            let b = slot.binding.as_mut().unwrap();
-            let bref = b.as_ref();
+            let _ = slot
+                .binding
+                .insert(raw::erase(binding.fork(i as u16, MorselRange::ALL)));
             slot.skip = skip;
-            if let Err(e) = bind_hosts(&mut slot.warm, &mut slot.inner, &bref, key, skip) {
-                failed = Some(e);
-                break;
+            {
+                let Some(b) = slot.binding.as_mut() else {
+                    failed = Some(Error::host("gravity: section slot lost its binding"));
+                    break;
+                };
+                let bref = b.as_ref();
+                if let Err(e) = bind_hosts(&mut slot.warm, &mut slot.inner, &bref, key, skip) {
+                    failed = Some(e);
+                    break;
+                }
             }
-            raw::bind_ctx(&slot.inner, b, i as u16, width, arm, 0, leader_ctx);
+            {
+                let Some(b) = slot.binding.as_mut() else {
+                    failed = Some(Error::host("gravity: section slot lost its binding"));
+                    break;
+                };
+                raw::bind_ctx(&slot.inner, b, i as u16, width, arm, 0, leader_ctx);
+            }
             if nested {
                 raw::copy_frame_words(&program, leader_ctx, slot.inner.ctx);
             }
@@ -2647,8 +2680,13 @@ impl Entry {
                 own: gravity_abi::word(core::ptr::null_mut()),
                 ..consumed
             });
-            let attached: &mut WorkerBinding<'static> = slot.binding.as_mut().unwrap();
-            slot.inner.attach(attached);
+            {
+                let Some(b) = slot.binding.as_mut() else {
+                    failed = Some(Error::host("gravity: section slot lost its binding"));
+                    break;
+                };
+                slot.inner.attach(b);
+            }
             bound += 1;
         }
         self.stats.bind_us += t0.elapsed_ns() / 1000;
@@ -2662,7 +2700,6 @@ impl Entry {
         }
         fires::fire("owner.run_end");
         let slots = node.workers.as_mut_ptr();
-        let program_ptr: *const Program = &**node.program();
         let r = node.slot_region(slot_of);
         let leader = (r.as_mut_ptr(), r.len());
         // D4043: as `open_section`'s
@@ -2671,7 +2708,6 @@ impl Entry {
             exec,
             cells0: ChargedVec::none(),
             slots,
-            program: program_ptr,
             width,
             pipeline,
             leader: core::cell::Cell::new(leader),
@@ -2803,12 +2839,17 @@ fn continue_fold(
     let lead = node.ctx();
     let home = produced.map(|s| node.leader_home(s));
     let (state, slots) = node.slot_and_workers(produced);
-    let slot = slots
+    let Some(slot) = slots
         .iter()
         .take(width as usize)
         .filter(|s| !s.state_stale)
         .nth(i)
-        .expect("a partial");
+    else {
+        *r = Err(Error::host(
+            "gravity: close_section: missing partial for a continuation fold",
+        ));
+        return;
+    };
     let partial = Partial {
         ordinal,
         bytes: slot.state(),

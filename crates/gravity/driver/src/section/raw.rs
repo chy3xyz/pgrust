@@ -40,7 +40,7 @@ impl ReleaseOnUnwind {
 
 impl Open<'_> {
     pub(super) fn program(&self) -> &Program {
-        unsafe { &*self.program }
+        self.exec.node().program()
     }
 
     // Kept as-is on purpose: a slot of the shared section, mutated through its raw window by its owning worker.
@@ -55,17 +55,16 @@ impl Open<'_> {
     }
 
     pub fn run_claim(&self, ordinal: u16, claim: MorselRange) -> Result<Claimed> {
-        let slot: *mut WorkerSlot = self.slot(ordinal);
-        // SAFETY: the section's slot `ordinal`, this thread's until `_busy` drops
-        let busy = unsafe { core::ptr::addr_of!((*slot).busy) };
+        let slot = self.slot(ordinal);
+        let busy: *const AtomicBool = core::ptr::addr_of!(slot.busy);
         assert!(
-            !unsafe { &*busy }.swap(true, Ordering::AcqRel),
+            !slot.busy.swap(true, Ordering::AcqRel),
             "ordinal {ordinal} claimed from two threads"
         );
         // cleared on every exit, a contained panic's unwind included: the pool catches the
         // panic and fails the statement, and the Node (its slots) serves the next execution
         let _busy = BusyMark(busy);
-        self.claim_on(slot, claim)
+        self.claim_on(slot as *mut WorkerSlot, claim)
     }
 
     /// D1744: `slot` stays raw across the program's call, whose hosts write the slot's partial (`Home::Worker`, a region
@@ -192,12 +191,15 @@ impl Open<'_> {
                     "owner {ordinal}'s cut of {bytes} B passes the {} B leader region",
                     self.leader.get().1
                 );
-                unsafe { self.leader.get().0.add(gravity_abi::breaker::OWNED_HDR) }
+                self.leader
+                    .get()
+                    .0
+                    .wrapping_add(gravity_abi::breaker::OWNED_HDR)
             }
             b => b,
         };
         crate::sink::Region {
-            ptr: unsafe { base.add(ordinal as usize * bytes) },
+            ptr: base.wrapping_add(ordinal as usize * bytes),
             len: bytes,
         }
     }
@@ -283,11 +285,12 @@ pub(super) fn bind_pending(slot: &mut WorkerSlot) -> Result<()> {
     if !core::mem::take(&mut slot.bind_pending) {
         return Ok(());
     }
-    let b = slot
-        .binding
-        .as_ref()
-        .expect("a slot bound at its claim has its binding")
-        .as_ref();
+    let Some(binding) = slot.binding.as_ref() else {
+        return Err(Error::host(
+            "gravity: a slot bound at its claim has its binding",
+        ));
+    };
+    let b = binding.as_ref();
     let mut err = None;
     slot.inner.for_each_host_but(slot.skip, &mut |h| {
         if err.is_none() {
@@ -334,7 +337,7 @@ fn let_go(slot: &mut WorkerSlot) {
         h.host_lane0 = 0;
         h.width = 1;
     }
-    unsafe { *slot.inner.partials = Partials::NONE };
+    slot.inner.set_partials(Partials::NONE);
     slot.inner.home = crate::mem::grow::Home::None;
     // C5: its share no longer counts as its statement's spillable bytes
     // SAFETY: the slot's own `Inner`, its home just cleared

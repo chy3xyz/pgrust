@@ -53,3 +53,16 @@ pub(super) unsafe fn unwound(env: *mut u8) -> i64 {
         Error::host("gravity: a host call unwound (resumed past the program)"),
     )
 }
+
+/// The worker-side trap host shared by `dml`, `sink` and `source`: a bound ctx's failure answer.
+/// Callers are `host!` entries bound with a live ctx; the safe helper centralizes the one
+/// `inner_of` dereference for the four trap entries instead of each host spelling an unsafe fn.
+pub(crate) fn unsupported_on_worker(ctx: *mut Ctx) -> i64 {
+    // SAFETY: every caller passes the bound host `Ctx` (`host!` entry contract), whose block
+    // names the live `Inner` this host fails through.
+    let n = unsafe { inner_of(ctx) };
+    super::fail(
+        n,
+        Error::Unsupported(gravity_abi::status::UNSUPPORTED_ON_WORKER),
+    )
+}
