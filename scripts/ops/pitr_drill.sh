@@ -33,6 +33,9 @@ WAL_ARCHIVE=""
 BASEBACKUP_DIR=""
 TARGET_TIME=""
 TARGET_LSN=""
+TARGET_TIMELINE=""
+EXPECT_TIMELINE=""
+PROMOTE_ARCHIVE=""
 PORT=$DEFAULT_PORT
 TIMEOUT=300
 ARCHIVE_WAIT=60
@@ -44,6 +47,8 @@ AFTER_BACKUP_SQLS=()
 AFTER_BACKUP_SQL_COUNT=0
 AFTER_TARGET_SQLS=()
 AFTER_TARGET_SQL_COUNT=0
+AFTER_PROMOTE_SQLS=()
+AFTER_PROMOTE_SQL_COUNT=0
 SOURCE_GUCS=()
 SOURCE_GUC_COUNT=0
 SOURCE_GUC_RE='^[A-Za-z_][A-Za-z0-9_.]*=[A-Za-z0-9_.,:+-]+$'
@@ -96,6 +101,14 @@ Required:
                           target and stops exactly at it.
   --target-lsn LSN        Recovery target LSN (e.g. '0/16B3748'). Mutually
                           exclusive with --target-time.
+  --target-timeline TIMELINE
+                          Recovery target timeline (default PostgreSQL
+                          `latest`): `latest` or a positive numeric timeline
+                          ID. History files on the selected timeline are
+                          fetched through restore_command from --wal-archive.
+  --expect-timeline N     Assert the promoted target runs on numeric timeline N
+                          (requires N >= 1). Also checks the recovered target's
+                          timeline history file(s) in its pg_wal directory.
   --verify-sql SQL        Repeatable. SQL returning a single truthy scalar
                           (t/true/1/ok/yes) run against the recovered cluster.
   --table TABLE           Repeatable. Table to verify in the recovered cluster
@@ -165,6 +178,20 @@ Base backup / WAL:
                           clock and marker transaction) to generate rows that
                           must be excluded from recovery. Mutates the source:
                           use only on a disposable drill source.
+  --after-promote-sql SQL Experimental (requires --experimental-pgrust).
+                          Repeatable. Run SQL against the recovered disposable
+                          target after promotion and before verification (for
+                          example to write new-timeline rows).
+  --promote-archive DIR   Experimental (requires --experimental-pgrust).
+                          Existing writable directory; the promoted disposable
+                          target runs with archive_mode=on and archives its
+                          new timeline's history file and WAL there. After
+                          --after-promote-sql, a post-promotion marker
+                          transaction is written and the promoted target
+                          switches/waits for WAL archiving; `promoted_lsn` is
+                          reported in PITR_DRILL_OK for a chained restore.
+                          This writes only to DIR (never to --wal-archive
+                          unless the caller passes the same directory).
   --switch-wal            Run pg_switch_wal() on the source after post-backup
                           SQL and wait for the completed segment to appear in
                           --wal-archive.
@@ -213,8 +240,9 @@ Notes:
     RUST_MIN_STACK=33554432 (unless already set), a 60 MB stack limit, and
     -c io_method=sync -c max_stack_depth=60000; it still uses official PG18
     pg_basebackup/pg_verifybackup and the normal recovery.signal settings.
-  - --concurrent-writer-sql, --after-target-sql, and --source-guc are
-    experimental and require --experimental-pgrust. The concurrent writer runs
+  - --concurrent-writer-sql, --after-target-sql, --after-promote-sql,
+    --promote-archive, and --source-guc are experimental and require
+    --experimental-pgrust. The concurrent writer runs
     in the background while a fresh pg_basebackup runs, stops before
     --after-backup-sql, and the drill fails unless at least one iteration
     commits during pg_basebackup. --after-target-sql runs after the target
@@ -337,6 +365,14 @@ add_after_target_sql() {
     fi
     AFTER_TARGET_SQLS[AFTER_TARGET_SQL_COUNT]=$1
     AFTER_TARGET_SQL_COUNT=$((AFTER_TARGET_SQL_COUNT + 1))
+}
+
+add_after_promote_sql() {
+    if [ -z "$1" ]; then
+        usage_error "--after-promote-sql requires a non-empty SQL statement"
+    fi
+    AFTER_PROMOTE_SQLS[AFTER_PROMOTE_SQL_COUNT]=$1
+    AFTER_PROMOTE_SQL_COUNT=$((AFTER_PROMOTE_SQL_COUNT + 1))
 }
 
 add_concurrent_writer_sql() {
@@ -494,6 +530,42 @@ while [ $# -gt 0 ]; do
             ;;
         --target-lsn=*)
             TARGET_LSN=${1#*=}
+            shift
+            ;;
+        --target-timeline)
+            need_value "$1" "$#"
+            TARGET_TIMELINE=$2
+            shift 2
+            ;;
+        --target-timeline=*)
+            TARGET_TIMELINE=${1#*=}
+            shift
+            ;;
+        --expect-timeline)
+            need_value "$1" "$#"
+            EXPECT_TIMELINE=$2
+            shift 2
+            ;;
+        --expect-timeline=*)
+            EXPECT_TIMELINE=${1#*=}
+            shift
+            ;;
+        --after-promote-sql)
+            need_value "$1" "$#"
+            add_after_promote_sql "$2"
+            shift 2
+            ;;
+        --after-promote-sql=*)
+            add_after_promote_sql "${1#*=}"
+            shift
+            ;;
+        --promote-archive)
+            need_value "$1" "$#"
+            PROMOTE_ARCHIVE=$2
+            shift 2
+            ;;
+        --promote-archive=*)
+            PROMOTE_ARCHIVE=${1#*=}
             shift
             ;;
         --port)
@@ -691,9 +763,9 @@ elif [ "$EXPERIMENTAL_PGRUST" -eq 1 ]; then
     usage_error "--experimental-pgrust requires --source-flavor pgrust and/or --target-flavor pgrust"
 fi
 
-if [ "$CONCURRENT_WRITER_SQL_COUNT" -gt 0 ] || [ "$AFTER_TARGET_SQL_COUNT" -gt 0 ] || [ "$SOURCE_GUC_COUNT" -gt 0 ]; then
+if [ "$CONCURRENT_WRITER_SQL_COUNT" -gt 0 ] || [ "$AFTER_TARGET_SQL_COUNT" -gt 0 ] || [ "$AFTER_PROMOTE_SQL_COUNT" -gt 0 ] || [ -n "$PROMOTE_ARCHIVE" ] || [ "$SOURCE_GUC_COUNT" -gt 0 ]; then
     if [ "$EXPERIMENTAL_PGRUST" -ne 1 ]; then
-        usage_error "--concurrent-writer-sql/--after-target-sql/--source-guc are experimental and require --experimental-pgrust with a pgrust source/target"
+        usage_error "--concurrent-writer-sql/--after-target-sql/--after-promote-sql/--promote-archive/--source-guc are experimental and require --experimental-pgrust with a pgrust source/target"
     fi
 fi
 if [ "$CONCURRENT_WRITER_SQL_COUNT" -gt 0 ] && [ -n "$BASEBACKUP_DIR" ]; then
@@ -742,6 +814,27 @@ if [ -n "$TARGET_LSN" ]; then
     lsn_re='^[0-9A-Fa-f]+/[0-9A-Fa-f]+$'
     if [[ ! "$TARGET_LSN" =~ $lsn_re ]]; then
         usage_error "--target-lsn must look like X/Y (hex LSN), got '$TARGET_LSN'"
+    fi
+fi
+if [ -n "$TARGET_TIMELINE" ]; then
+    case "$TARGET_TIMELINE" in
+        latest) ;;
+        *)
+            case "$TARGET_TIMELINE" in
+                ''|*[!0-9]*) usage_error "--target-timeline must be latest or a positive integer, got '$TARGET_TIMELINE'" ;;
+            esac
+            if [ "$TARGET_TIMELINE" -lt 1 ]; then
+                usage_error "--target-timeline must be latest or a positive integer, got '$TARGET_TIMELINE'"
+            fi
+            ;;
+    esac
+fi
+if [ -n "$EXPECT_TIMELINE" ]; then
+    case "$EXPECT_TIMELINE" in
+        ''|*[!0-9]*) usage_error "--expect-timeline must be a positive integer, got '$EXPECT_TIMELINE'" ;;
+    esac
+    if [ "$EXPECT_TIMELINE" -lt 1 ]; then
+        usage_error "--expect-timeline must be a positive integer, got '$EXPECT_TIMELINE'"
     fi
 fi
 if [ -n "$TARGET_TIME" ] && [ "$TARGET_TIME" != now ]; then
@@ -805,6 +898,17 @@ if [ -z "$(find "$WAL_ARCHIVE" -maxdepth 1 -type f -name '0000000*' -print -quit
 fi
 WAL_ARCHIVE_CANON=$(cd "$WAL_ARCHIVE" && pwd -P) || die "cannot resolve WAL archive directory"
 WAL_ARCHIVE=$WAL_ARCHIVE_CANON
+
+if [ -n "$PROMOTE_ARCHIVE" ]; then
+    if [ ! -d "$PROMOTE_ARCHIVE" ]; then
+        die "--promote-archive directory does not exist: $PROMOTE_ARCHIVE"
+    fi
+    if [ ! -w "$PROMOTE_ARCHIVE" ]; then
+        die "--promote-archive directory is not writable: $PROMOTE_ARCHIVE"
+    fi
+    PROMOTE_ARCHIVE_CANON=$(cd "$PROMOTE_ARCHIVE" && pwd -P) || die "cannot resolve --promote-archive directory"
+    PROMOTE_ARCHIVE=$PROMOTE_ARCHIVE_CANON
+fi
 
 if [ -n "$BASEBACKUP_DIR" ]; then
     if [ ! -d "$BASEBACKUP_DIR" ]; then
@@ -1038,6 +1142,12 @@ if [ "$DRY_RUN" -eq 1 ]; then
     else
         info "dry-run: target_lsn=$TARGET_LSN"
     fi
+    if [ -n "$TARGET_TIMELINE" ]; then
+        info "dry-run: target_timeline=$TARGET_TIMELINE"
+    fi
+    if [ -n "$EXPECT_TIMELINE" ]; then
+        info "dry-run: would expect promoted timeline=$EXPECT_TIMELINE"
+    fi
     if [ "$SOURCE_GUC_COUNT" -gt 0 ]; then
         i=0
         while [ "$i" -lt "$SOURCE_GUC_COUNT" ]; do
@@ -1053,6 +1163,12 @@ if [ "$DRY_RUN" -eq 1 ]; then
     fi
     if [ "$AFTER_TARGET_SQL_COUNT" -gt 0 ]; then
         info "dry-run: would run $AFTER_TARGET_SQL_COUNT --after-target-sql statement(s) on source after target capture (not run in dry-run)"
+    fi
+    if [ "$AFTER_PROMOTE_SQL_COUNT" -gt 0 ]; then
+        info "dry-run: would run $AFTER_PROMOTE_SQL_COUNT --after-promote-sql statement(s) on the recovered target after promotion (not run in dry-run)"
+    fi
+    if [ -n "$PROMOTE_ARCHIVE" ]; then
+        info "dry-run: would archive promoted target timeline history/WAL into $PROMOTE_ARCHIVE and report promoted_lsn"
     fi
     if [ "$SWITCH_WAL" -eq 1 ]; then
         info "dry-run: would call pg_switch_wal() and wait up to ${ARCHIVE_WAIT}s for archiving"
@@ -1330,6 +1446,24 @@ RESTORE_CMD_SHELL="$(shell_squote "$RESTORE_CMD_SCRIPT") %f %p"
 RESTORE_CMD_CONF=$(escape_conf_squote "$RESTORE_CMD_SHELL")
 SOCKET_CONF=$(escape_conf_squote "$SOCKET_DIR")
 
+PROMOTE_ARCHIVE_CMD_CONF=""
+if [ -n "$PROMOTE_ARCHIVE" ]; then
+    PROMOTE_ARCHIVE_SCRIPT="$RUN_DIR/archive_wal.sh"
+    PROMOTE_ARCHIVE_SH_QUOTED=$(shell_squote "$PROMOTE_ARCHIVE")
+    {
+        printf '#!/bin/sh\n'
+        cat <<EOF
+dest=${PROMOTE_ARCHIVE_SH_QUOTED}/"\$2"
+if [ -f "\$dest" ]; then exit 0; fi
+tmp="\$dest.tmp.\$\$"
+cp -- "\$1" "\$tmp" && mv -- "\$tmp" "\$dest"
+EOF
+    } > "$PROMOTE_ARCHIVE_SCRIPT"
+    chmod 700 "$PROMOTE_ARCHIVE_SCRIPT"
+    PROMOTE_ARCHIVE_CMD_SHELL="$(shell_squote "$PROMOTE_ARCHIVE_SCRIPT") %p %f"
+    PROMOTE_ARCHIVE_CMD_CONF=$(escape_conf_squote "$PROMOTE_ARCHIVE_CMD_SHELL")
+fi
+
 rm -f -- "$DATA_DIR/standby.signal" "$DATA_DIR/postmaster.pid"
 : > "$DATA_DIR/recovery.signal"
 
@@ -1344,9 +1478,17 @@ rm -f -- "$DATA_DIR/standby.signal" "$DATA_DIR/postmaster.pid"
     else
         printf "recovery_target_time = '%s'\n" "$(escape_conf_squote "$TARGET_TIME")"
     fi
+    if [ -n "$TARGET_TIMELINE" ]; then
+        printf "recovery_target_timeline = '%s'\n" "$TARGET_TIMELINE"
+    fi
     printf "recovery_target_action = 'promote'\n"
     printf 'recovery_target_inclusive = on\n'
-    printf 'archive_mode = off\n'
+    if [ -n "$PROMOTE_ARCHIVE" ]; then
+        printf 'archive_mode = on\n'
+        printf "archive_command = '%s'\n" "$PROMOTE_ARCHIVE_CMD_CONF"
+    else
+        printf 'archive_mode = off\n'
+    fi
     # PostgreSQL recovery aborts if the target's max_connections,
     # max_worker_processes, max_wal_senders, max_prepared_transactions, or
     # max_locks_per_transaction is below the value recorded by the primary.
@@ -1424,6 +1566,109 @@ if ! RECOVERED_VERSION=$(psql_recovered -At -c "SELECT version()" 2>/dev/null); 
     die "recovered server is not accepting connections to verify database '$VERIFY_DB'"
 fi
 RECOVERED_VERSION=$(printf '%s' "$RECOVERED_VERSION" | tr '\n' ' ')
+
+if ! ACTUAL_WALFILE=$(psql_recovered -At -c "SELECT pg_walfile_name(pg_current_wal_lsn())" 2>/dev/null); then
+    die "recovered server did not report pg_walfile_name(pg_current_wal_lsn())"
+fi
+ACTUAL_WALFILE=$(printf '%s' "$ACTUAL_WALFILE" | tr -d '[:space:]')
+ACTUAL_TIMELINE_HEX=${ACTUAL_WALFILE:0:8}
+if ! [[ "$ACTUAL_TIMELINE_HEX" =~ ^[0-9A-Fa-f]{8}$ ]]; then
+    die "unexpected pg_walfile_name output on recovered target: '$ACTUAL_WALFILE'"
+fi
+ACTUAL_TIMELINE=$((16#$ACTUAL_TIMELINE_HEX))
+info "recovered target timeline: $ACTUAL_TIMELINE (wal file $ACTUAL_WALFILE)"
+if [ -n "$EXPECT_TIMELINE" ] && [ "$ACTUAL_TIMELINE" -ne "$EXPECT_TIMELINE" ]; then
+    die "recovered target timeline mismatch: expected $EXPECT_TIMELINE, got $ACTUAL_TIMELINE"
+fi
+if [ -n "$EXPECT_TIMELINE" ]; then
+    if [ "$ACTUAL_TIMELINE" -gt 1 ]; then
+        HIST_NAME=$(printf '%08X.history' "$ACTUAL_TIMELINE")
+        if [ ! -f "$DATA_DIR/pg_wal/$HIST_NAME" ]; then
+            die "recovered target is missing timeline history file pg_wal/$HIST_NAME"
+        fi
+        info "timeline history file $HIST_NAME present in recovered pg_wal"
+        if [ "$ACTUAL_TIMELINE" -gt 2 ]; then
+            PREV_HIST_NAME=$(printf '%08X.history' "$((ACTUAL_TIMELINE - 1))")
+            if [ ! -f "$DATA_DIR/pg_wal/$PREV_HIST_NAME" ]; then
+                die "recovered target is missing parent timeline history file pg_wal/$PREV_HIST_NAME"
+            fi
+            info "parent timeline history file $PREV_HIST_NAME present in recovered pg_wal"
+        fi
+    fi
+    info "timeline $ACTUAL_TIMELINE matches --expect-timeline"
+fi
+
+PROMOTED_LSN=""
+i=0
+while [ "$i" -lt "$AFTER_PROMOTE_SQL_COUNT" ]; do
+    sql=${AFTER_PROMOTE_SQLS[$i]}
+    if ! psql_recovered -At -c "$sql" >/dev/null; then
+        tail -n 40 "$SERVER_LOG" >&2 || true
+        die "--after-promote-sql #$((i + 1)) failed on recovered target"
+    fi
+    info "executed --after-promote-sql #$((i + 1)) on recovered target"
+    i=$((i + 1))
+done
+
+if [ -n "$PROMOTE_ARCHIVE" ]; then
+    if ! PROMOTED_LSN=$(psql_recovered -At -c "SELECT pg_current_wal_lsn()" 2>/dev/null); then
+        die "failed to capture promoted target WAL LSN"
+    fi
+    PROMOTED_LSN=$(printf '%s' "$PROMOTED_LSN" | tr -d '[:space:]')
+    if [ -z "$PROMOTED_LSN" ]; then
+        die "promoted target returned empty WAL LSN"
+    fi
+    if ! PROMOTE_LSN_WAL=$(psql_recovered -At -c "SELECT pg_walfile_name('$PROMOTED_LSN')" 2>/dev/null); then
+        die "failed to determine promoted target WAL segment for $PROMOTED_LSN"
+    fi
+    PROMOTE_LSN_WAL=$(printf '%s' "$PROMOTE_LSN_WAL" | tr -d '[:space:]')
+    if ! psql_recovered -At -c "BEGIN; SELECT txid_current(); COMMIT;" >/dev/null; then
+        die "failed to write post-promotion marker transaction on recovered target"
+    fi
+    info "wrote post-promotion marker transaction on recovered target for promoted_lsn=$PROMOTED_LSN"
+    if ! PROMOTE_MARKER_WAL=$(psql_recovered -At -c "SELECT pg_walfile_name(pg_current_wal_lsn())" 2>/dev/null); then
+        die "failed to determine promoted target WAL segment after marker transaction"
+    fi
+    PROMOTE_MARKER_WAL=$(printf '%s' "$PROMOTE_MARKER_WAL" | tr -d '[:space:]')
+    if ! psql_recovered -At -c "SELECT pg_switch_wal()" >/dev/null; then
+        die "pg_switch_wal() failed on recovered target"
+    fi
+    HIST_NAME=$(printf '%08X.history' "$ACTUAL_TIMELINE")
+    HIST_WAIT=0
+    while [ "$HIST_WAIT" -lt "$ARCHIVE_WAIT" ]; do
+        if [ -f "$PROMOTE_ARCHIVE/$HIST_NAME" ]; then
+            break
+        fi
+        sleep 1
+        HIST_WAIT=$((HIST_WAIT + 1))
+    done
+    if [ "$HIST_WAIT" -ge "$ARCHIVE_WAIT" ]; then
+        tail -n 60 "$SERVER_LOG" >&2 || true
+        die "timed out after ${ARCHIVE_WAIT}s waiting for promoted timeline history file $HIST_NAME in $PROMOTE_ARCHIVE"
+    fi
+    info "promoted timeline history file $HIST_NAME is present in $PROMOTE_ARCHIVE"
+    PROMOTE_SEEN=""
+    for PROMOTE_SEG in "$PROMOTE_LSN_WAL" "$PROMOTE_MARKER_WAL"; do
+        if [ "$PROMOTE_SEG" = "$PROMOTE_SEEN" ]; then
+            continue
+        fi
+        PROMOTE_SEEN=$PROMOTE_SEG
+        SEG_WAIT=0
+        while [ "$SEG_WAIT" -lt "$ARCHIVE_WAIT" ]; do
+            if [ -f "$PROMOTE_ARCHIVE/$PROMOTE_SEG" ]; then
+                break
+            fi
+            sleep 1
+            SEG_WAIT=$((SEG_WAIT + 1))
+        done
+        if [ "$SEG_WAIT" -ge "$ARCHIVE_WAIT" ]; then
+            tail -n 60 "$SERVER_LOG" >&2 || true
+            die "timed out after ${ARCHIVE_WAIT}s waiting for promoted WAL segment $PROMOTE_SEG in $PROMOTE_ARCHIVE"
+        fi
+        info "promoted WAL segment $PROMOTE_SEG is present in $PROMOTE_ARCHIVE"
+    done
+    info "captured promote target lsn as $PROMOTED_LSN (promoted timeline $ACTUAL_TIMELINE)"
+fi
 
 # --- Verification -----------------------------------------------------------
 
@@ -1512,6 +1757,13 @@ else
     TARGET_DESC="time:$TARGET_TIME"
 fi
 info "recovered_server=$RECOVERED_VERSION"
-info "PITR_DRILL_OK source_flavor=$SOURCE_FLAVOR target_flavor=$TARGET_FLAVOR source=$SOURCE_HOST:$SOURCE_PORT/$SOURCE_DB basebackup=$(if [ -n "$BASEBACKUP_DIR" ]; then printf existing; else printf fresh; fi) target=$TARGET_DESC verify_db=$VERIFY_DB tables=$TABLE_COUNT verify_sql=$VERIFY_SQL_COUNT concurrent_writer=$CONCURRENT_WRITER_SQL_COUNT after_target_sql=$AFTER_TARGET_SQL_COUNT source_gucs=$SOURCE_GUC_COUNT recovery_seconds=$RECOVERY_SECONDS total_seconds=$DRILL_SECONDS"
+PITR_EXTRA="timeline=$ACTUAL_TIMELINE after_promote_sql=$AFTER_PROMOTE_SQL_COUNT"
+if [ -n "$TARGET_TIMELINE" ]; then
+    PITR_EXTRA="$PITR_EXTRA target_timeline=$TARGET_TIMELINE"
+fi
+if [ -n "$PROMOTE_ARCHIVE" ]; then
+    PITR_EXTRA="$PITR_EXTRA promoted_lsn=$PROMOTED_LSN"
+fi
+info "PITR_DRILL_OK source_flavor=$SOURCE_FLAVOR target_flavor=$TARGET_FLAVOR source=$SOURCE_HOST:$SOURCE_PORT/$SOURCE_DB basebackup=$(if [ -n "$BASEBACKUP_DIR" ]; then printf existing; else printf fresh; fi) target=$TARGET_DESC verify_db=$VERIFY_DB tables=$TABLE_COUNT verify_sql=$VERIFY_SQL_COUNT concurrent_writer=$CONCURRENT_WRITER_SQL_COUNT after_target_sql=$AFTER_TARGET_SQL_COUNT source_gucs=$SOURCE_GUC_COUNT $PITR_EXTRA recovery_seconds=$RECOVERY_SECONDS total_seconds=$DRILL_SECONDS"
 
 exit 0

@@ -1701,6 +1701,11 @@ step_self_pitr() {
     local byref_base="$sp_root/byref-basebackup"
     local src_port="" target_port="" early_port="" fail_port="" fail_target_port=""
     local conc_port="" col_port="" ddl_port="" byref_port="" byref_fail_port=""
+    local timeline_base="$sp_root/timeline-base" timeline_arch="$sp_root/timeline-promote-archive"
+    local timeline_merged="$sp_root/timeline-merged-archive" timeline_no_history="$sp_root/timeline-no-history"
+    local timeline_port1="" timeline_port2="" timeline_neg_port=""
+    local timeline_lsn="" timeline_corrupt_port="" byref_corrupt_port=""
+    local wal_corrupt_trunc="" wal_corrupt_garbage=""
     local rc=0 out="" old_wal="" target_wal="" target_lsn="" byref_target=""
     local neg_timeout="$TIMEOUT"
     if [ "$neg_timeout" -gt 20 ]; then
@@ -2166,6 +2171,53 @@ step_self_pitr() {
         return 1
     fi
 
+    # --- Negative: corrupted archived .pgrc part bytes fail recovery (exit 1) ---
+    local byref_wal_corrupt="$sp_root/wal-byref-corrupt-parts"
+    rm -rf -- "$byref_wal_corrupt"
+    if ! cp -a "$wal_now" "$byref_wal_corrupt"; then
+        CURRENT_DETAIL="experimental self-PITR could not copy WAL archive for corrupted-archive-part negative"
+        return 1
+    fi
+    local pgrc_part="" pgrc_part_count=0
+    for pgrc_part in "$byref_wal_corrupt"/*.pgrc; do
+        [ -f "$pgrc_part" ] || continue
+        if ! printf 'corrupted-pgrc-archive-part-bytes' | dd of="$pgrc_part" bs=1 count=32 conv=notrunc >/dev/null 2>&1; then
+            CURRENT_DETAIL="experimental self-PITR could not corrupt .pgrc archive part $pgrc_part"
+            return 1
+        fi
+        pgrc_part_count=$((pgrc_part_count + 1))
+    done
+    if [ "$pgrc_part_count" -lt 1 ]; then
+        CURRENT_DETAIL="experimental self-PITR corrupted-archive-part negative found no .pgrc parts to corrupt"
+        return 1
+    fi
+    if ! byref_corrupt_port=$(choose_other_port "$src_port" "${RESTORE_PORT:-}"); then
+        CURRENT_DETAIL="could not choose a free port for experimental self-PITR corrupted-archive-part negative"
+        return 1
+    fi
+    rc=0
+    bash "$PITR_SCRIPT" --pg-bin "$SELF_PITR_PG_BIN" \
+        --source-host "$src_sock" --source-port "$src_port" \
+        --source-user postgres --source-db postgres \
+        --source-flavor pgrust --target-flavor pgrust --experimental-pgrust \
+        --target-pg-bin "$BIN_DIR" --target-pgrust-sharedir "$SHARE_DIR" \
+        --wal-archive "$byref_wal_corrupt" --basebackup "$byref_base" \
+        --target-time "$byref_target" \
+        --table public.self_pitr_columnar_ref --expect-rows public.self_pitr_columnar_ref=3 \
+        --verify-sql "SELECT count(*) = 3 FROM public.self_pitr_columnar_ref" \
+        --port "$byref_corrupt_port" --timeout "$neg_timeout" \
+        >"$sp_root/self-pitr-columnar-ref-corrupt-part.log" 2>&1 || rc=$?
+    if [ "$rc" -ne 1 ]; then
+        tail -n 80 "$sp_root/self-pitr-columnar-ref-corrupt-part.log" >&2 || true
+        CURRENT_DETAIL="experimental pgrust self-PITR corrupted-archive-part negative expected exit 1, got $rc (log: $sp_root/self-pitr-columnar-ref-corrupt-part.log)"
+        return 1
+    fi
+    if ! grep -q 'does not hold the referenced bytes' "$sp_root/self-pitr-columnar-ref-corrupt-part.log"; then
+        tail -n 80 "$sp_root/self-pitr-columnar-ref-corrupt-part.log" >&2 || true
+        CURRENT_DETAIL="experimental pgrust self-PITR corrupted-archive-part negative did not fail with corrupt referenced part (log: $sp_root/self-pitr-columnar-ref-corrupt-part.log)"
+        return 1
+    fi
+
     # --- Negative: missing WAL segment fails recovery (exit 1) ---
     local wal_missing="$sp_root/wal-missing"
     rm -rf -- "$wal_missing"
@@ -2229,6 +2281,248 @@ step_self_pitr() {
     if ! grep -q 'row count mismatch' "$sp_root/self-pitr-early-target.log"; then
         tail -n 60 "$sp_root/self-pitr-early-target.log" >&2 || true
         CURRENT_DETAIL="experimental pgrust self-PITR early-target negative did not fail with row count mismatch (log: $sp_root/self-pitr-early-target.log)"
+        return 1
+    fi
+
+    # --- Negatives: truncated and garbage archived WAL segments fail recovery (exit 1) ---
+    wal_corrupt_trunc="$sp_root/wal-corrupt-truncated"
+    rm -rf -- "$wal_corrupt_trunc"
+    if ! cp -a "$wal_now" "$wal_corrupt_trunc"; then
+        CURRENT_DETAIL="experimental self-PITR could not copy WAL archive for truncated-segment negative"
+        return 1
+    fi
+    if ! printf 'truncated-wal-segment' > "$wal_corrupt_trunc/$target_wal"; then
+        CURRENT_DETAIL="experimental self-PITR could not truncate archived WAL segment for negative"
+        return 1
+    fi
+    if ! timeline_corrupt_port=$(choose_other_port "$src_port" "${RESTORE_PORT:-}"); then
+        CURRENT_DETAIL="could not choose a free port for experimental self-PITR truncated-segment negative"
+        return 1
+    fi
+    rc=0
+    bash "$PITR_SCRIPT" --pg-bin "$SELF_PITR_PG_BIN" \
+        --source-host "$src_sock" --source-port "$src_port" \
+        --source-user postgres --source-db postgres \
+        --source-flavor pgrust --target-flavor pgrust --experimental-pgrust \
+        --target-pg-bin "$BIN_DIR" --target-pgrust-sharedir "$SHARE_DIR" \
+        --wal-archive "$wal_corrupt_trunc" --basebackup "$lsn_base" \
+        --target-lsn "$target_lsn" \
+        --table public.self_pitr_lsn --expect-rows public.self_pitr_lsn=2 \
+        --verify-sql "SELECT count(*) = 2 FROM public.self_pitr_lsn" \
+        --port "$timeline_corrupt_port" --timeout "$neg_timeout" \
+        >"$sp_root/self-pitr-truncated-segment.log" 2>&1 || rc=$?
+    if [ "$rc" -ne 1 ]; then
+        tail -n 80 "$sp_root/self-pitr-truncated-segment.log" >&2 || true
+        CURRENT_DETAIL="experimental pgrust self-PITR truncated-segment negative expected exit 1, got $rc (log: $sp_root/self-pitr-truncated-segment.log)"
+        return 1
+    fi
+    if ! grep -q "archive file \"$target_wal\" has wrong size" "$sp_root/self-pitr-truncated-segment.log"; then
+        tail -n 80 "$sp_root/self-pitr-truncated-segment.log" >&2 || true
+        CURRENT_DETAIL="experimental pgrust self-PITR truncated-segment negative did not fail with wrong-size archive segment (log: $sp_root/self-pitr-truncated-segment.log)"
+        return 1
+    fi
+
+    wal_corrupt_garbage="$sp_root/wal-corrupt-garbage"
+    rm -rf -- "$wal_corrupt_garbage"
+    if ! cp -a "$wal_now" "$wal_corrupt_garbage"; then
+        CURRENT_DETAIL="experimental self-PITR could not copy WAL archive for garbage-segment negative"
+        return 1
+    fi
+    if ! dd if=/dev/zero of="$wal_corrupt_garbage/$target_wal" bs=8192 count=1 conv=notrunc >/dev/null 2>&1; then
+        CURRENT_DETAIL="experimental self-PITR could not overwrite archived WAL segment with garbage for negative"
+        return 1
+    fi
+    if ! timeline_corrupt_port=$(choose_other_port "$src_port" "${RESTORE_PORT:-}"); then
+        CURRENT_DETAIL="could not choose a free port for experimental self-PITR garbage-segment negative"
+        return 1
+    fi
+    rc=0
+    bash "$PITR_SCRIPT" --pg-bin "$SELF_PITR_PG_BIN" \
+        --source-host "$src_sock" --source-port "$src_port" \
+        --source-user postgres --source-db postgres \
+        --source-flavor pgrust --target-flavor pgrust --experimental-pgrust \
+        --target-pg-bin "$BIN_DIR" --target-pgrust-sharedir "$SHARE_DIR" \
+        --wal-archive "$wal_corrupt_garbage" --basebackup "$lsn_base" \
+        --target-lsn "$target_lsn" \
+        --table public.self_pitr_lsn --expect-rows public.self_pitr_lsn=2 \
+        --verify-sql "SELECT count(*) = 2 FROM public.self_pitr_lsn" \
+        --port "$timeline_corrupt_port" --timeout "$neg_timeout" \
+        >"$sp_root/self-pitr-garbage-segment.log" 2>&1 || rc=$?
+    if [ "$rc" -ne 1 ]; then
+        tail -n 80 "$sp_root/self-pitr-garbage-segment.log" >&2 || true
+        CURRENT_DETAIL="experimental pgrust self-PITR garbage-segment negative expected exit 1, got $rc (log: $sp_root/self-pitr-garbage-segment.log)"
+        return 1
+    fi
+    if ! grep -Eq 'FATAL:|PANIC:' "$sp_root/self-pitr-garbage-segment.log" || \
+            ! grep -q 'disposable recovery failed or did not reach target within' "$sp_root/self-pitr-garbage-segment.log"; then
+        tail -n 80 "$sp_root/self-pitr-garbage-segment.log" >&2 || true
+        CURRENT_DETAIL="experimental pgrust self-PITR garbage-segment negative did not fail during recovery with FATAL/PANIC (log: $sp_root/self-pitr-garbage-segment.log)"
+        return 1
+    fi
+
+    # --- Scenario 7: multi-promotion timeline history (timeline 1 -> 2 -> 3) ---
+    if ! out=$(PGCONNECT_TIMEOUT=5 "$PSQL_BIN" -X -q -v ON_ERROR_STOP=1 \
+            -h "$src_sock" -p "$src_port" -U postgres -d postgres \
+            -c "CREATE TABLE public.self_pitr_timeline (id bigint PRIMARY KEY, note text NOT NULL); INSERT INTO public.self_pitr_timeline (id, note) VALUES (1, 'seed-1'), (2, 'seed-2');" 2>&1); then
+        tail -n 40 "$src_log" >&2 || true
+        CURRENT_DETAIL="experimental self-PITR timeline source seed failed: $(one_line "$out")"
+        return 1
+    fi
+    rm -rf -- "$timeline_base" "$timeline_arch" "$timeline_merged" "$timeline_no_history"
+    mkdir -p "$timeline_arch" || {
+        CURRENT_DETAIL="experimental self-PITR timeline could not create promote archive directory"
+        return 1
+    }
+    if ! "$SELF_PITR_PG_BIN/pg_basebackup" -h "$src_sock" -p "$src_port" -U postgres \
+            -w -D "$timeline_base" -X stream -c fast >"$sp_root/timeline-basebackup.log" 2>&1; then
+        tail -n 40 "$sp_root/timeline-basebackup.log" >&2 || true
+        CURRENT_DETAIL="experimental self-PITR timeline pg_basebackup failed (log: $sp_root/timeline-basebackup.log)"
+        return 1
+    fi
+    if ! "$SELF_PITR_PG_BIN/pg_verifybackup" "$timeline_base" >>"$sp_root/timeline-basebackup.log" 2>&1; then
+        tail -n 40 "$sp_root/timeline-basebackup.log" >&2 || true
+        CURRENT_DETAIL="experimental self-PITR timeline pg_verifybackup failed (log: $sp_root/timeline-basebackup.log)"
+        return 1
+    fi
+    if ! timeline_port1=$(choose_other_port "$src_port" "${RESTORE_PORT:-}"); then
+        CURRENT_DETAIL="could not choose a free port for experimental self-PITR timeline promotion 1"
+        return 1
+    fi
+    rc=0
+    bash "$PITR_SCRIPT" --pg-bin "$SELF_PITR_PG_BIN" \
+        --source-host "$src_sock" --source-port "$src_port" \
+        --source-user postgres --source-db postgres \
+        --source-flavor pgrust --target-flavor pgrust --experimental-pgrust \
+        --target-pg-bin "$BIN_DIR" --target-pgrust-sharedir "$SHARE_DIR" \
+        --wal-archive "$wal_now" --basebackup "$timeline_base" \
+        --after-backup-sql "INSERT INTO public.self_pitr_timeline (id, note) VALUES (3, 'after-backup-tli1');" \
+        --switch-wal --archive-wait "$TIMEOUT" --target-time now \
+        --target-timeline latest --expect-timeline 2 \
+        --promote-archive "$timeline_arch" \
+        --after-promote-sql "INSERT INTO public.self_pitr_timeline (id, note) VALUES (4, 'promoted-tli2');" \
+        --table public.self_pitr_timeline --expect-rows public.self_pitr_timeline=4 \
+        --verify-sql "SELECT count(*) = 4 FROM public.self_pitr_timeline" \
+        --verify-sql "SELECT count(*) = 1 FROM public.self_pitr_timeline WHERE id = 3 AND note = 'after-backup-tli1'" \
+        --verify-sql "SELECT count(*) = 1 FROM public.self_pitr_timeline WHERE id = 4 AND note = 'promoted-tli2'" \
+        --verify-sql "SELECT substring(pg_walfile_name(pg_current_wal_lsn()), 1, 8) = '00000002'" \
+        --port "$timeline_port1" --timeout "$TIMEOUT" \
+        >"$sp_root/self-pitr-timeline-promote1.log" 2>&1 || rc=$?
+    if [ "$rc" -ne 0 ]; then
+        tail -n 100 "$sp_root/self-pitr-timeline-promote1.log" >&2 || true
+        CURRENT_DETAIL="experimental pgrust self-PITR timeline promotion 1 (timeline 2 + archived history) failed (rc=$rc; log: $sp_root/self-pitr-timeline-promote1.log)"
+        return 1
+    fi
+    if ! grep -q 'PITR_DRILL_OK source_flavor=pgrust target_flavor=pgrust' "$sp_root/self-pitr-timeline-promote1.log" || \
+            ! grep -q 'basebackup=existing' "$sp_root/self-pitr-timeline-promote1.log" || \
+            ! grep -q 'timeline=2' "$sp_root/self-pitr-timeline-promote1.log" || \
+            ! grep -q 'target_timeline=latest' "$sp_root/self-pitr-timeline-promote1.log" || \
+            ! grep -q 'after_promote_sql=1' "$sp_root/self-pitr-timeline-promote1.log" || \
+            ! grep -q 'promoted_lsn=' "$sp_root/self-pitr-timeline-promote1.log" || \
+            ! grep -q 'timeline history file 00000002.history present in recovered pg_wal' "$sp_root/self-pitr-timeline-promote1.log" || \
+            ! grep -q 'promoted timeline history file 00000002.history is present' "$sp_root/self-pitr-timeline-promote1.log" || \
+            ! grep -q 'promoted WAL segment 00000002' "$sp_root/self-pitr-timeline-promote1.log" || \
+            ! grep -q 'pg_verifybackup OK' "$sp_root/self-pitr-timeline-promote1.log"; then
+        tail -n 100 "$sp_root/self-pitr-timeline-promote1.log" >&2 || true
+        CURRENT_DETAIL="experimental pgrust self-PITR timeline promotion 1 log missing expected timeline=2/history/promoted_lsn markers (log: $sp_root/self-pitr-timeline-promote1.log)"
+        return 1
+    fi
+    timeline_lsn=$(sed -n 's/.*captured promote target lsn as \([0-9A-Fa-f]*\/[0-9A-Fa-f]*\) (promoted timeline 2).*/\1/p' "$sp_root/self-pitr-timeline-promote1.log" | tail -n 1)
+    if ! [[ "$timeline_lsn" =~ ^[0-9A-Fa-f]+/[0-9A-Fa-f]+$ ]]; then
+        tail -n 100 "$sp_root/self-pitr-timeline-promote1.log" >&2 || true
+        CURRENT_DETAIL="experimental self-PITR timeline promotion 1 could not parse promoted LSN (log: $sp_root/self-pitr-timeline-promote1.log)"
+        return 1
+    fi
+    if [ ! -f "$timeline_arch/00000002.history" ]; then
+        CURRENT_DETAIL="experimental self-PITR timeline promotion 1 did not archive 00000002.history into $timeline_arch"
+        return 1
+    fi
+    if ! grep -Eq '^1[[:space:]]+[0-9A-Fa-f]+/[0-9A-Fa-f]+[[:space:]]+' "$timeline_arch/00000002.history"; then
+        CURRENT_DETAIL="experimental self-PITR timeline promotion 1 archived 00000002.history has unexpected content: $(one_line "$(cat "$timeline_arch/00000002.history" 2>/dev/null || true)")"
+        return 1
+    fi
+    if [ -z "$(find "$timeline_arch" -maxdepth 1 -type f -name '00000002*' ! -name '*.history' -print -quit 2>/dev/null)" ]; then
+        CURRENT_DETAIL="experimental self-PITR timeline promotion 1 archived no timeline-2 WAL segment in $timeline_arch"
+        return 1
+    fi
+    mkdir -p "$timeline_merged" || {
+        CURRENT_DETAIL="experimental self-PITR timeline could not create merged archive directory"
+        return 1
+    }
+    if ! cp -a "$wal_now/." "$timeline_merged/" || ! cp -a "$timeline_arch/." "$timeline_merged/"; then
+        CURRENT_DETAIL="experimental self-PITR timeline could not merge timeline 1 and 2 WAL archives"
+        return 1
+    fi
+    if ! timeline_port2=$(choose_other_port "$src_port" "${RESTORE_PORT:-}"); then
+        CURRENT_DETAIL="could not choose a free port for experimental self-PITR timeline promotion 2"
+        return 1
+    fi
+    rc=0
+    bash "$PITR_SCRIPT" --pg-bin "$SELF_PITR_PG_BIN" \
+        --source-host "$src_sock" --source-port "$src_port" \
+        --source-user postgres --source-db postgres \
+        --source-flavor pgrust --target-flavor pgrust --experimental-pgrust \
+        --target-pg-bin "$BIN_DIR" --target-pgrust-sharedir "$SHARE_DIR" \
+        --wal-archive "$timeline_merged" --basebackup "$timeline_base" \
+        --target-lsn "$timeline_lsn" --target-timeline latest --expect-timeline 3 \
+        --table public.self_pitr_timeline --expect-rows public.self_pitr_timeline=4 \
+        --verify-sql "SELECT count(*) = 4 FROM public.self_pitr_timeline" \
+        --verify-sql "SELECT count(*) = 1 FROM public.self_pitr_timeline WHERE id = 3 AND note = 'after-backup-tli1'" \
+        --verify-sql "SELECT count(*) = 1 FROM public.self_pitr_timeline WHERE id = 4 AND note = 'promoted-tli2'" \
+        --verify-sql "SELECT substring(pg_walfile_name(pg_current_wal_lsn()), 1, 8) = '00000003'" \
+        --port "$timeline_port2" --timeout "$TIMEOUT" \
+        >"$sp_root/self-pitr-timeline-promote2.log" 2>&1 || rc=$?
+    if [ "$rc" -ne 0 ]; then
+        tail -n 120 "$sp_root/self-pitr-timeline-promote2.log" >&2 || true
+        CURRENT_DETAIL="experimental pgrust self-PITR timeline promotion 2 (timeline history 1->2, promote to 3) failed (rc=$rc; log: $sp_root/self-pitr-timeline-promote2.log)"
+        return 1
+    fi
+    if ! grep -q 'PITR_DRILL_OK source_flavor=pgrust target_flavor=pgrust' "$sp_root/self-pitr-timeline-promote2.log" || \
+            ! grep -q 'basebackup=existing' "$sp_root/self-pitr-timeline-promote2.log" || \
+            ! grep -q 'timeline=3' "$sp_root/self-pitr-timeline-promote2.log" || \
+            ! grep -q 'target_timeline=latest' "$sp_root/self-pitr-timeline-promote2.log" || \
+            ! grep -q 'timeline history file 00000003.history present in recovered pg_wal' "$sp_root/self-pitr-timeline-promote2.log" || \
+            ! grep -q 'parent timeline history file 00000002.history present in recovered pg_wal' "$sp_root/self-pitr-timeline-promote2.log" || \
+            ! grep -q 'pg_verifybackup OK' "$sp_root/self-pitr-timeline-promote2.log"; then
+        tail -n 120 "$sp_root/self-pitr-timeline-promote2.log" >&2 || true
+        CURRENT_DETAIL="experimental pgrust self-PITR timeline promotion 2 log missing expected timeline=3/parent-history markers (log: $sp_root/self-pitr-timeline-promote2.log)"
+        return 1
+    fi
+
+    # --- Negative: explicit timeline target without its history file fails (exit 1) ---
+    rm -rf -- "$timeline_no_history"
+    if ! cp -a "$timeline_merged" "$timeline_no_history"; then
+        CURRENT_DETAIL="experimental self-PITR could not copy merged archive for missing-history negative"
+        return 1
+    fi
+    rm -f -- "$timeline_no_history"/*.history
+    if [ -n "$(find "$timeline_no_history" -maxdepth 1 -type f -name '*.history' -print -quit 2>/dev/null)" ]; then
+        CURRENT_DETAIL="experimental self-PITR could not remove .history files for missing-history negative"
+        return 1
+    fi
+    if ! timeline_neg_port=$(choose_other_port "$src_port" "${RESTORE_PORT:-}"); then
+        CURRENT_DETAIL="could not choose a free port for experimental self-PITR missing-timeline-history negative"
+        return 1
+    fi
+    rc=0
+    bash "$PITR_SCRIPT" --pg-bin "$SELF_PITR_PG_BIN" \
+        --source-host "$src_sock" --source-port "$src_port" \
+        --source-user postgres --source-db postgres \
+        --source-flavor pgrust --target-flavor pgrust --experimental-pgrust \
+        --target-pg-bin "$BIN_DIR" --target-pgrust-sharedir "$SHARE_DIR" \
+        --wal-archive "$timeline_no_history" --basebackup "$timeline_base" \
+        --target-lsn "$timeline_lsn" --target-timeline 2 --expect-timeline 3 \
+        --table public.self_pitr_timeline --expect-rows public.self_pitr_timeline=4 \
+        --verify-sql "SELECT count(*) = 4 FROM public.self_pitr_timeline" \
+        --port "$timeline_neg_port" --timeout "$neg_timeout" \
+        >"$sp_root/self-pitr-missing-timeline-history.log" 2>&1 || rc=$?
+    if [ "$rc" -ne 1 ]; then
+        tail -n 80 "$sp_root/self-pitr-missing-timeline-history.log" >&2 || true
+        CURRENT_DETAIL="experimental pgrust self-PITR missing-timeline-history negative expected exit 1, got $rc (log: $sp_root/self-pitr-missing-timeline-history.log)"
+        return 1
+    fi
+    if ! grep -q 'recovery target timeline 2 does not exist' "$sp_root/self-pitr-missing-timeline-history.log"; then
+        tail -n 80 "$sp_root/self-pitr-missing-timeline-history.log" >&2 || true
+        CURRENT_DETAIL="experimental pgrust self-PITR missing-timeline-history negative did not fail with missing target timeline (log: $sp_root/self-pitr-missing-timeline-history.log)"
         return 1
     fi
 
@@ -2316,7 +2610,7 @@ step_self_pitr() {
         return 1
     fi
 
-    CURRENT_DETAIL="experimental pgrust self-PITR passed: fresh time-now rows=3; reused-basebackup target-lsn rows=2; concurrent-writer-during-basebackup fresh time-now with post-target row excluded; pgrcolumnar table DML/flush/concat-compaction time-now rows=5 with post-target row excluded; extra database/schema/sequence + concurrent and post-backup DDL with post-target exclusion; pgrcolumnar by-reference pgrc_archive_parts PITR with archived .pgrc parts and missing-archive-part negative; other negatives exited 1 as expected (missing-segment recovery failure, early-target row-count mismatch, failing archive_command wait timeout) (NOT production evidence)"
+    CURRENT_DETAIL="experimental pgrust self-PITR passed: fresh time-now rows=3; reused-basebackup target-lsn rows=2; concurrent-writer-during-basebackup fresh time-now with post-target row excluded; pgrcolumnar table DML/flush/concat-compaction time-now rows=5 with post-target row excluded; extra database/schema/sequence + concurrent and post-backup DDL with post-target exclusion; pgrcolumnar by-reference pgrc_archive_parts PITR with archived .pgrc parts; multi-promotion timeline history 1->2->3 (promote 1 archived 00000002.history + timeline-2 WAL and promoted_lsn=$timeline_lsn, second restore via merged archive promoted to timeline 3 with parent/current history files); negatives exited 1 as expected (missing-segment recovery failure, early-target row-count mismatch, failing archive_command wait timeout, missing-archive-part, corrupted-archive-part bytes, truncated WAL segment wrong-size, garbage WAL segment FATAL/PANIC, missing timeline history for explicit --target-timeline 2) (NOT production evidence)"
     return 0
 }
 
@@ -2375,7 +2669,7 @@ run_dry_run() {
     if mode_enabled self-pitr; then
         if [ "$EXPERIMENTAL_PGRUST_PITR" -eq 1 ]; then
             if [ "$SELF_PITR_PG_TOOLS_OK" -eq 1 ]; then
-                record_step "self-pitr" "SKIP" "dry-run: would attempt experimental pgrust self-PITR (pgrust source -> pgrust target, fresh --target-time now + reused-basebackup --target-lsn + concurrent-writer-during-basebackup + pgrcolumnar DML/compaction + extra-database/DDL-during-backup/sequence + pgrcolumnar by-reference pgrc_archive_parts, plus missing-segment/early-target/archive-failure/missing-archive-part negatives) via pitr_drill.sh --source-flavor pgrust --target-flavor pgrust --experimental-pgrust using $SELF_PITR_PG_BIN (not production evidence)" 0 ""
+                record_step "self-pitr" "SKIP" "dry-run: would attempt experimental pgrust self-PITR (pgrust source -> pgrust target, fresh --target-time now + reused-basebackup --target-lsn + concurrent-writer-during-basebackup + pgrcolumnar DML/compaction + extra-database/DDL-during-backup/sequence + pgrcolumnar by-reference pgrc_archive_parts + multi-promotion timeline history 1->2->3 via --promote-archive/--expect-timeline, plus missing-segment/early-target/archive-failure/missing-archive-part/corrupted-archive-part/truncated-segment/garbage-segment/missing-timeline-history negatives) via pitr_drill.sh --source-flavor pgrust --target-flavor pgrust --experimental-pgrust using $SELF_PITR_PG_BIN (not production evidence)" 0 ""
             else
                 record_step "self-pitr" "SKIP" "dry-run: would SKIP experimental self-PITR because official PostgreSQL 18 tools (pg_basebackup, pg_verifybackup, psql) are unavailable: $SELF_PITR_PG_TOOLS_REASON" 0 ""
             fi

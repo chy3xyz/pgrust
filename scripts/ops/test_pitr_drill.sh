@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Offline tests for scripts/ops/pitr_drill.sh option validation, pgrust
 # gating, pgrust restore-target dry-run resolution, source-session GUC and
-# extra-database/DDL options, archive validation failures, and stub-tool
-# runtime failure paths.
+# extra-database/DDL options, timeline/promotion options, archive validation
+# failures, and stub-tool runtime failure paths.
 # Uses stub binaries and temporary WAL archives; no server, connection, or
 # Docker image is required. (Archive-failure, missing-segment,
 # target-before-backup and pgrcolumnar by-reference/missing-archive-part
@@ -52,9 +52,10 @@ NATIVE_TARGET_BIN="$TMPROOT/nativebin"
 WAL="$TMPROOT/wal"
 WAL_EMPTY="$TMPROOT/wal-empty"
 WAL_FILE="$TMPROOT/wal-file"
+PROMOTE_ARCH="$TMPROOT/promote-archive"
 BASEBAD="$TMPROOT/basebackup-bad"
 mkdir -p "$PG_BIN" "$PGRUST_BIN/share/timezone" "$PGRUST_NOSHARE_BIN" \
-    "$NATIVE_TARGET_BIN" "$WAL" "$WAL_EMPTY" "$BASEBAD"
+    "$NATIVE_TARGET_BIN" "$WAL" "$WAL_EMPTY" "$PROMOTE_ARCH" "$BASEBAD"
 : > "$WAL/000000010000000000000001"
 : > "$WAL_FILE"
 : > "$BASEBAD/PG_VERSION"
@@ -355,6 +356,52 @@ run_case source-guc-dry-run 0 "would set source session GUC pgrust.pgrc_parts_in
     --source-guc "pgrust.pgrc_parts_in_wal=reference" \
     --source-guc=pgrust.pgrc_archive_parts=on \
     --source-guc "pgrust.pgrc_ref_min_bytes=1" --dry-run
+
+# --- Multi-promotion timeline history / promoted archive options -----------
+run_case help-promote-timeline 0 "--promote-archive" --help
+run_case target-timeline-invalid 2 "--target-timeline must be latest or a positive integer" \
+    --pg-bin "$PG_BIN" "${COMMON_ARGS[@]}" --target-timeline bogus --dry-run
+run_case target-timeline-zero 2 "--target-timeline must be latest or a positive integer" \
+    --pg-bin "$PG_BIN" "${COMMON_ARGS[@]}" --target-timeline 0 --dry-run
+run_case expect-timeline-invalid 2 "--expect-timeline must be a positive integer" \
+    --pg-bin "$PG_BIN" "${COMMON_ARGS[@]}" --expect-timeline 0 --dry-run
+run_case expect-timeline-missing-value 2 "--expect-timeline requires a value" \
+    --pg-bin "$PG_BIN" "${COMMON_ARGS[@]}" --expect-timeline
+run_case after-promote-requires-experimental 2 "experimental and require --experimental-pgrust" \
+    --pg-bin "$PG_BIN" "${COMMON_ARGS[@]}" \
+    --after-promote-sql "SELECT 1" --dry-run
+run_case promote-archive-requires-experimental 2 "experimental and require --experimental-pgrust" \
+    --pg-bin "$PG_BIN" "${COMMON_ARGS[@]}" \
+    --promote-archive "$PROMOTE_ARCH" --dry-run
+run_case promote-archive-missing-dir 1 "--promote-archive directory does not exist" \
+    --target-flavor pgrust --experimental-pgrust \
+    --target-pg-bin "$PGRUST_BIN" --pg-bin "$PG_BIN" \
+    "${COMMON_ARGS[@]}" --promote-archive "$TMPROOT/no-such-promote-archive" --dry-run
+run_case promote-archive-file-rejected 1 "--promote-archive directory does not exist" \
+    --target-flavor pgrust --experimental-pgrust \
+    --target-pg-bin "$PGRUST_BIN" --pg-bin "$PG_BIN" \
+    "${COMMON_ARGS[@]}" --promote-archive "$WAL_FILE" --dry-run
+run_case after-promote-empty 2 "--after-promote-sql requires a non-empty SQL statement" \
+    --target-flavor pgrust --experimental-pgrust \
+    --target-pg-bin "$PGRUST_BIN" --pg-bin "$PG_BIN" \
+    "${COMMON_ARGS[@]}" --after-promote-sql "" --dry-run
+run_case timeline-dry-run 0 "dry-run: target_timeline=latest" \
+    --target-flavor pgrust --experimental-pgrust \
+    --target-pg-bin "$PGRUST_BIN" --pg-bin "$PG_BIN" \
+    "${COMMON_ARGS[@]}" --target-timeline latest --dry-run
+run_case expect-timeline-dry-run 0 "would expect promoted timeline=2" \
+    --target-flavor pgrust --experimental-pgrust \
+    --target-pg-bin "$PGRUST_BIN" --pg-bin "$PG_BIN" \
+    "${COMMON_ARGS[@]}" --expect-timeline 2 --dry-run
+run_case after-promote-dry-run 0 "would run 1 --after-promote-sql statement(s)" \
+    --target-flavor pgrust --experimental-pgrust \
+    --target-pg-bin "$PGRUST_BIN" --pg-bin "$PG_BIN" \
+    "${COMMON_ARGS[@]}" --after-promote-sql "SELECT 1" --dry-run
+run_case promote-archive-dry-run 0 "would archive promoted target timeline history/WAL into" \
+    --target-flavor pgrust --experimental-pgrust \
+    --target-pg-bin "$PGRUST_BIN" --pg-bin "$PG_BIN" \
+    "${COMMON_ARGS[@]}" --promote-archive "$PROMOTE_ARCH" \
+    --after-promote-sql "SELECT 1" --target-timeline 2 --expect-timeline 3 --dry-run
 
 # --- Stub-tool runtime failures (no real server) ---------------------------
 # The stub pg_basebackup always fails; schema/tool/archive validation passes
