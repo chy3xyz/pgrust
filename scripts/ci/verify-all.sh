@@ -47,6 +47,8 @@ Lanes:
                       scripts/ci/security-baseline.json (Python 3)
   doc-paths           markdown repo-relative path-citation gate vs
                       scripts/ci/doc_path_allowlist.txt (Python 3)
+  concurrency-models  scripts/ci/concurrency-quality-gates.sh self-test +
+                      loom/shuttle lanes (41 + 5 tests; no Miri/Docker)
 
 Exit 78 means GAP (not a pass), including when a required tool for a lane
 (shellcheck, python3, a YAML parser, cargo, Kani, ...) is missing. See
@@ -56,7 +58,8 @@ EOF
 
 list_lanes() {
     cat <<'EOF'
-Lanes in scripts/ci/verify-all.sh (mirrored by .github/workflows/nightly.yml):
+Lanes in scripts/ci/verify-all.sh (mirrored by .github/workflows/nightly.yml,
+plus the local-only concurrency-models lane):
 
   proofs-manifest    [gate]           python3 proofs/lint-suite-rows.py
   proofs-ledger      [gate]           python3 proofs/check-ledger-completeness.py
@@ -93,6 +96,12 @@ Lanes in scripts/ci/verify-all.sh (mirrored by .github/workflows/nightly.yml):
                                       checks repo-relative markdown path citations
                                       (backticks/links) exist; documented-absent
                                       paths are listed in doc_path_allowlist.txt
+  concurrency-models [gate]           bash scripts/ci/concurrency-quality-gates.sh
+                                      --self-test, then --lanes loom,shuttle
+                                      (41 loom + 5 shuttle tests; Miri/sanitizer
+                                      lanes live in the script and
+                                      .github/workflows/quality-gates.yml, not
+                                      in this nightly lane)
 
 Exit codes: 0 lane passed, 1 lane failed, 2 usage error, 78 (EX_GAP) missing
 required tool or documented verification gap (never a pass).
@@ -104,6 +113,8 @@ Not wired here (see docs/production/verification-gaps.md):
   - live operational drills (ops backup/restore/PITR/upgrade, replication
     logical/physical drills, soak/bench run modes, healthcheck/supervisor run)
   - full 943-member workspace test suite and sanitizer runs
+  - Miri/sanitizer lanes (available via scripts/ci/concurrency-quality-gates.sh
+    and .github/workflows/quality-gates.yml, not in the nightly script)
 EOF
 }
 
@@ -380,6 +391,14 @@ lane_doc_paths() {
     python3 scripts/ci/check_doc_paths.py --root "$ROOT"
 }
 
+lane_concurrency_models() {
+    require_cmd cargo concurrency-models
+    require_cmd bash concurrency-models
+    [ -f scripts/ci/concurrency-quality-gates.sh ] || gap "scripts/ci/concurrency-quality-gates.sh is missing"
+    bash scripts/ci/concurrency-quality-gates.sh --self-test
+    bash scripts/ci/concurrency-quality-gates.sh --lanes loom,shuttle
+}
+
 lane_isolation_overlay() {
     [ -d regress/isolation-overlay/specs ] || gap "regress/isolation-overlay/specs is missing"
     [ -d regress/isolation-overlay/expected ] || gap "regress/isolation-overlay/expected is missing"
@@ -459,6 +478,7 @@ case "$1" in
             script-dry-runs)   lane_script_dry_runs ;;
             security-ratchet)  lane_security_ratchet ;;
             doc-paths)         lane_doc_paths ;;
+            concurrency-models) lane_concurrency_models ;;
             *)
                 echo "verify-all: unknown lane '$2'" >&2
                 usage >&2
