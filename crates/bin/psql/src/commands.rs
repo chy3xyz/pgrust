@@ -2271,7 +2271,13 @@ fn dispatch(
                 None => home_dir(),
             };
             let Some(dir) = dir else {
+                #[cfg(not(target_family = "wasm"))]
                 let uid = unsafe { libc::geteuid() };
+                #[cfg(target_family = "wasm")]
+                let uid = std::env::var("UID")
+                    .ok()
+                    .and_then(|v| v.parse::<u32>().ok())
+                    .unwrap_or(0);
                 eprintln!("could not get home directory for user ID {uid}");
                 st.last_error = true;
                 return;
