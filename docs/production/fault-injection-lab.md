@@ -249,7 +249,15 @@ the root branch of the script:
 2. Starts a root-side helper loop servicing two requests from the dropped
    `postgres`-user drill over a request/response directory:
    `inject_eio` (`dmsetup suspend`/`reload ... error`/`resume`) and
-   `restore_linear` (`umount`, reload `linear`, remount, restore ownership).
+   `restore_linear`. W109 hardened `restore_linear`: it retries `umount`, falls
+   back to `umount -l` only after waiting for all `/proc` holders of the mount
+   to drain, suspends the error target with `--nolockfs --noflush` (default
+   lockfs/`freeze_bdev` on an emergency-ro ext4 returns EROFS), reloads/resumes
+   `linear`, retries `mount -t ext4` (with an offline `e2fsck -fy` last resort),
+   restores ownership, and copies the helper command log to
+   `$RUN_DIR/eio/helper.log` (even on failure). It never skips the unmount or
+   reloads linear while a stale superblock/page cache or holder is pinned,
+   which would leak failed-row pages after recovery.
 3. Runs the drill as `postgres` on that filesystem: seed row 1 (committed) +
    `CHECKPOINT`; request `inject_eio`; run `BEGIN; INSERT row 2; COMMIT;`
    (bounded by `timeout`); assert nonzero failure with EIO/read-only/PANIC
@@ -367,6 +375,61 @@ file system` (or the open/read equivalent) with the top-level supervisor
 process exiting nonzero rather than remaining alive, and that a writable
 restart still recovers rows 1,3. Do not treat this static fix as live EIO
 evidence.
+
+W109 follow-up (2026-12-23, **live eio rerun on current artifact**): fixed two
+harness timing/recovery issues that had hidden the crash-restart outcome, then
+re-ran `eio` for native PG18 (reference) and a fresh Linux arm64 fast-profile
+pgrust artifact of `7b966c5883` (includes W102). Artifact/digests and full
+commands are recorded in `docs/production/fault-injection-pgrust-results.md`
+("W109 follow-up"); external artifacts live under
+`/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w109-current/`.
+
+- **Restore/remount harness fix:** after dm-error makes ext4 `emergency_ro`,
+  the old helper stopped at the first failed step (e.g. busy `umount` left the
+  read-only superblock mounted, so `dmsetup suspend` lockfs failed with EROFS).
+  The helper now retries `umount`, falls back to lazy unmount only after
+  verifying no `/proc` holders remain, uses `dmsetup suspend --nolockfs
+  --noflush`, reloads/resumes linear, retries mount (offline `e2fsck -fy` last
+  resort), and preserves `helper.log` in the kept run directory.
+- **Settle window before declaring "stayed alive":** the old mode queried and
+  SIGINT-stopped the server immediately after the EIO transaction failure. On
+  pgrust that raced the crash supervisor: the SIGINT produced a graceful
+  `LOG: received fast shutdown request` / best-effort `LOG: could not write to
+  file "postmaster.pid": Read-only file system`, masking the crash-restart
+  path. The mode now waits a bounded settle window (`FAULT_DRILL_EIO_SETTLE_SECS`,
+  default 10 s) for a crash-restarting server to exit before treating it as
+  alive, and on pgrust asserts nonzero supervisor exit plus a typed FATAL on
+  `postmaster.pid` EROFS/EIO.
+- **Live results:** native PG18.7 `eio` **PASS** (transaction rc=2 `PANIC:
+  could not fdatasync ... Input/output error`, postmaster exit rc=134, restore
+  ok, restart recovered only row 1, post-recovery row 3 committed, final rows
+  1,3). Current pgrust `eio` **PASS** (transaction rc=2 same PANIC plus signal
+  6 backend abort, crash supervisor logged `all server processes terminated;
+  reinitializing`, new generation failed fast with `FATAL: could not remove old
+  lock file "postmaster.pid": Read-only file system`, supervisor exited rc=1;
+  restore ok, restart log shows crash recovery, recovered only row 1, failed
+  row 2 absent, post-recovery row 3 committed, final rows 1,3). Current pgrust
+  `wal_truncate` also **PASS** (PANIC + controlled startup signal 6, no Rust
+  panic text, restart rc=1).
+- **W102 live-confirmation nuance:** the live EIO FATAL arrives in the
+  pre-existing `CreateDataDirLockFile` stale-lock-removal path
+  (`could not remove old lock file "postmaster.pid": Read-only file system`),
+  because on a read-only crash restart the old pid file cannot be unlinked
+  before the new strict `AddToDataDirLockFileStrict` startup/readiness writes
+  run. Replaying the old W101 artifact with the settle-window harness produces
+  the same typed FATAL and supervisor rc=1, so W101's
+  "supervisor stayed alive/live-but-unqueryable" observation was a harness
+  SIGINT race, not a W102-only delta. The strict readiness/status write path
+  remains unit-tested rather than separately live-exercised; the live contract
+  confirmed here is typed FATAL on `postmaster.pid` EROFS with supervisor exit
+  nonzero and committed-only recovery after device restore.
+- **Harness fallback self-test:** a focused privileged-container test kept a
+  process cwd at the mount root while requesting `restore_linear`; the helper
+  retried `umount`, logged the lazy-unmount fallback, waited for the holder to
+  exit, remounted linear, preserved data, and cleaned up dm/loop state
+  (`restore_response=ok`, `FALLBACK_TEST_PASS`, `CLEANUP_OK`). Shell validation:
+  `bash -n`, `shellcheck` (exit 0), `--dry-run --modes eio` + JSON validation
+  all passed.
 
 Caveats: this is a static whole-device `dm-error` outage (all reads/writes
 fail, ext4 goes read-only), not a timed/flaky outage, not a partial/torn write,
@@ -487,8 +550,10 @@ unavailable):
   reason.
 - `eio`: privileged loop+device-mapper error drill as §3; explicit SKIP with
   setup reason when root/privileged dm/loop tooling is unavailable. Root in a
-  privileged container auto-provisions 128 MB loop-backed ext4 over dm-linear
-  and cleans up dm/loop/mount on exit.
+  privileged container auto-provisions 128 MB loop-backed ext4 over dm-linear,
+  uses the W109 robust restore/lazy-unmount fallback, keeps `helper.log` in
+  `$RUN_DIR/eio/`, and cleans up dm/loop/mount on exit. `FAULT_DRILL_EIO_SETTLE_SECS`
+  (default 10) bounds the post-EIO crash-restart settle wait.
 - `fsync`: unchanged explicit SKIP; `--help` and `--dry-run` list the new
   behavior without starting servers.
 

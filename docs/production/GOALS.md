@@ -584,8 +584,30 @@ soak/benchmark remain local Linux evidence only.
   (`miscinit`, postmaster main_entry/lib), `RecheckDataDirLockFile` treats
   open/read EROFS/EIO as invalid (immediate shutdown), shutdown `stopping`
   updates remain best-effort; 35 miscinit + 52 postmaster lib + integration
-  tests passed; live privileged EIO rerun still open (harness ext4 restore
-  limitation from W101).
+  tests passed; live privileged EIO rerun completed in W109 below (typed
+  EROFS FATAL from the pre-existing stale-lock removal path; strict
+  readiness-write path still unit-only).
+- **W109 EIO harness fix + live current-artifact replay:** fixed
+  `scripts/ops/fault_injection_drill.sh` EIO restore/remount (retry/lazy
+  unmount after `/proc` holder drain, `dmsetup suspend --nolockfs --noflush`,
+  mount retry + offline `e2fsck` last resort, preserved `helper.log`, bounded
+  post-EIO settle window, pgrust assertion for nonzero supervisor exit +
+  typed `postmaster.pid` EROFS/EIO FATAL). Built Linux arm64 fast-profile
+  artifact of `7b966c5883` outside repo (`pgrust postgres` SHA-256
+  `5cf8d182a00befe1704ffe7abda41149ece188e28d50953873f2b104ad365370`, 118 s,
+  `BUILD_RC=0`) and live-ran privileged Docker `eio`: native PG18.7 **PASS**
+  (rc=134, rows 1,3); pgrust **PASS** (PANIC fdatasync EIO + signal 6,
+  supervisor crash-restart `FATAL: could not remove old lock file
+  "postmaster.pid": Read-only file system`, rc=1, restored + crash recovery
+  recovered rows 1,3); pgrust `wal_truncate` **PASS** (controlled signal 6, no
+  Rust panic text, rc=1); lazy-unmount fallback self-test PASS. Caveat: live
+  FATAL is `CreateDataDirLockFile` stale-lock removal (old W101 artifact shows
+  the same once the SIGINT race is removed), so W102 strict readiness writes
+  remain unit-tested only. Artifacts under
+  `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w109-current/`; details in
+  `docs/production/fault-injection-pgrust-results.md` ("W109 follow-up") and
+  `docs/production/fault-injection-lab.md` §3.3. Remaining: `fsync`/power loss,
+  `checkpoint_interrupt` hook, release/x86_64 live runs, crash artifacts.
 - **W103 read-only `pg_controldata` CLI:** new `crates/bin/pg_controldata`
   (package `pg_controldata_cli`) with full PG18 field output, CRC/WAL-segment
   warnings, read-only `PGRUST_FORMAT` marker reporting; 23 tests passed and
