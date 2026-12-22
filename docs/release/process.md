@@ -235,7 +235,7 @@ Baseline workflow matrix (`.github/workflows/release.yml`):
 | --- | --- | --- | --- | --- |
 | Linux x86_64 | `x86_64-unknown-linux-gnu` | `ubuntu-24.04` | `pgrust-<version>-linux-x86_64.tar.gz` | README claims glibc 2.34+; see §1 blocker #6 (Ubuntu 24.04 build yields newer GLIBC symbols). |
 | Linux aarch64 | `aarch64-unknown-linux-gnu` | `ubuntu-24.04-arm` | `pgrust-<version>-linux-aarch64.tar.gz` | Same glibc-floor caveat; requires arm64 runner (public-repo hosted label or self-hosted). |
-| macOS arm64 | `aarch64-apple-darwin` | `macos-14` | `pgrust-<version>-macos-arm64.tar.gz` | README claims macOS 11+; currently ad-hoc signed, not notarized. |
+| macOS arm64 | `aarch64-apple-darwin` | `macos-15` | `pgrust-<version>-macos-arm64.tar.gz` | README claims macOS 11+; currently ad-hoc signed, not notarized. |
 
 Each tarball contains:
 

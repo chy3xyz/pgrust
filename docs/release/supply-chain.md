@@ -125,7 +125,7 @@ Target controls:
   (current release workflow top level is `contents: read`; only the release
   job has `contents: write`).
 - **Runner images:** GitHub-hosted runner images (`ubuntu-24.04`,
-  `ubuntu-24.04-arm`, `macos-14`) are mutable over time. For reproducibility
+  `ubuntu-24.04-arm`, `macos-15`) are mutable over time. For reproducibility
   and glibc-floor control, build Linux artifacts in a pinned container
   image (e.g., pinned Debian/Ubuntu base by digest) or record the runner
   image version in `BUILD_INFO.json` (**TODO**; see process.md §1 blocker

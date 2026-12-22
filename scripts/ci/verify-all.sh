@@ -235,7 +235,20 @@ lane_script_lint() {
         done < <(find "$dir" -type f -name '*.sh' | sort)
     done
     [ "${#sc_files[@]}" -gt 0 ] || gap "no scoped shell scripts found for shellcheck"
-    shellcheck "${sc_files[@]}"
+    # ShellCheck < 0.10 lacks SC2329 (unused function reported for scripts
+    # invoked via traps/hooks) and reports those bodies as informational
+    # SC2317/SC2030/SC2031/SC2016 findings. Keep warnings and errors enforced
+    # on older runners (Ubuntu 24.04 ships 0.9.0); use full severity on newer.
+    local sc_version sc_major sc_minor
+    sc_version=$(shellcheck --version | awk '/^version:/ {print $2}')
+    sc_major=${sc_version%%.*}
+    sc_minor=${sc_version#*.}
+    sc_minor=${sc_minor%%.*}
+    if [ "${sc_major:-0}" -lt 1 ] && [ "${sc_minor:-0}" -lt 10 ]; then
+        shellcheck -S warning "${sc_files[@]}"
+    else
+        shellcheck "${sc_files[@]}"
+    fi
     echo "script-lint: shellcheck OK (${#sc_files[@]} scripts; scripts/{ci,ops,replication,soak,bench,release} + deploy)"
 
     # 3. Workflow YAML parse + actionlint (if available).
