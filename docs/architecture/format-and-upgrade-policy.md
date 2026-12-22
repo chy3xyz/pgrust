@@ -18,7 +18,15 @@ rollback. Related documents: `README.md`, `docs/production/GOALS.md`,
   PostgreSQL compatibility identity is `PG_COMPAT_VERSION = "18.6"`. The
   on-disk format is identified by the PostgreSQL-18-compatible layout plus
   pgrust-specific format identifiers (control file, catalog version, WAL magic,
-  pgrcolumnar format version, extension versions).
+  pgrcolumnar format version, extension versions) and the persisted
+  `PGDATA/PGRUST_FORMAT` marker described in §3.1.
+- **The persisted pgrust format marker fails closed.** pgrust `initdb` writes
+  `PGDATA/PGRUST_FORMAT` with the current format tuple. Server startup,
+  `scripts/ops/preflight_upgrade.sh`, and `pg_combinebackup` validate a present
+  marker and refuse malformed, unknown, newer, older, or tuple-mismatched
+  markers with typed errors. A missing marker is accepted explicitly as the
+  legacy PostgreSQL 18.6/native/pre-marker pgrust baseline; the server never
+  writes or upgrades the marker implicitly.
 - **Same-format binary replacement is allowed in place.** A patch (and a minor
   release that leaves every format identifier unchanged) may replace the
   binary/share tree on a gracefully stopped data directory. This is the only
@@ -75,7 +83,32 @@ suite checks the string/numeric agreement.
   incompatible with server" (`crates/backend/utils/init/miscinit/src/process.rs:258-326`).
   Because only major 18 is compared here, `PG_VERSION` alone does **not**
   detect pgrust-specific format changes; the control file and columnar headers
-  carry the finer checks.
+  carry the finer checks, and the explicit `PGRUST_FORMAT` marker below pins
+  the pgrust tuple.
+- pgrust `initdb` writes `PGDATA/PGRUST_FORMAT` (mode 0600/0640 with the data
+  directory permissions) before running `postgres --check`/bootstrap. Its exact
+  current content is:
+  ```text
+  marker_version=1
+  pgrust_format_version=1
+  pg_compat_version=18.6
+  pg_control_version=1800
+  catalog_version_no=202506291
+  xlog_page_magic=0xD118
+  pgrc_format_version=1
+  ```
+  The authoritative constants, renderer, strict parser, and bump rules live in
+  `crates/backend/utils/init/miscinit/src/pgrust_format.rs`
+  (`FORMAT_FILE_NAME`, `MARKER_VERSION`, `PGRUST_FORMAT_VERSION`,
+  `PG_COMPAT_VERSION`, `PG_CONTROL_VERSION`, `CATALOG_VERSION_NO`,
+  `XLOG_PAGE_MAGIC`, `PGRC_FORMAT_VERSION`); initdb and pg_combinebackup include
+  that same dependency-free source file. A missing marker is the legacy
+  PG18.6/native/pre-marker pgrust baseline (accepted by the server; reported as
+  a WARN by preflight); a present marker is parsed strictly with comments/blank
+  lines allowed, required fields enforced, unknown/duplicate fields rejected,
+  and the tuple compared exactly. Startup validation runs in `checkDataDir()`
+  via `ValidatePgrustFormat()` after `ValidatePgVersion()`, covering postmaster,
+  bootstrap/`--boot`, `--single`, and `--check` startup paths.
 - Stock PostgreSQL 18 `initdb` data directories are documented as compatible:
   "A data directory made by stock PostgreSQL 18 `initdb` still works too (same
   on-disk format)" (`README.md:371-372`; also
@@ -303,20 +336,63 @@ auxiliary versions before relying on the freeze contract.
      info values),
    - `pgrcolumnar` `FORMAT_VERSION` (`1`) plus auxiliary persistent format
      versions,
+   - the explicit persisted `PGRUST_FORMAT` marker tuple
+     (`marker_version=1`, `pgrust_format_version=1`, `pg_compat_version=18.6`,
+     `pg_control_version=1800`, `catalog_version_no=202506291`,
+     `xlog_page_magic=0xD118`, `pgrc_format_version=1`),
    - installed extension default versions (separate extension lifecycle; not
      part of the pgrust binary format tuple but part of a release's logical
      compatibility).
 4. **Build id:** commit/build provenance only; never a format identifier.
 
-**Open question / TODO (format marker):** there is no single pgrust-specific
-"data format version" field or file in the control file today. Compatibility
-is inferred from PostgreSQL's control/catalog/PG_VERSION checks plus
-columnar headers. Proposal: add an explicit persisted pgrust format tuple/field
-(for example in a pgrust control extension or a documented `PGRUST_FORMAT`
-file) written by `initdb`/first start and checked by every server, preflight,
-and backup/restore tool. Until then, any pgrust change that alters on-disk
-state must bump `CATALOG_VERSION_NO` and/or `pgrc_format::FORMAT_VERSION` so
-old binaries refuse the new data.
+**Explicit persisted format marker (implemented):** `PGDATA/PGRUST_FORMAT` is
+written by pgrust `initdb` and checked by the server, preflight, and
+`pg_combinebackup`:
+
+- **Current tuple:** the seven LF-terminated `key=value` fields shown in §2.2.
+  `marker_version` versions the marker file schema itself;
+  `pgrust_format_version` is the pgrust-specific persisted data format version;
+  the remaining fields pin PostgreSQL compatibility, control/catalog/WAL magic,
+  and the pgrcolumnar format version. All are defined once in
+  `crates/backend/utils/init/miscinit/src/pgrust_format.rs`; `miscinit` tests
+  assert `pg_compat_version` matches `guc_tables::consts::PG_COMPAT_VERSION`.
+- **Check paths:** `initdb` writes the marker before `test_config_settings`
+  (`postgres --check`) and bootstrap, so a freshly initialized directory passes
+  its own startup checks. `ValidatePgrustFormat()` is called from
+  `checkDataDir()` for postmaster, bootstrap/`--boot`, `--single`, and
+  `--check`. `preflight_upgrade.sh` reports `datadir.pgrust_format` and JSON
+  metadata `pgrust_format_status`/`pgrust_format_detail` without mutating the
+  directory. `pg_combinebackup` validates every input backup directory before
+  combining (the marker file is copied with the rest of the data directory).
+  Logical dump/restore tools copy user databases, not the source data
+  directory; `logical_upgrade.sh` creates a fresh target directory with the
+  target `initdb`, which writes the target marker.
+- **Compatibility/rejection semantics:** a missing marker is accepted as the
+  legacy PostgreSQL 18.6/native/pre-marker pgrust baseline (preflight emits a
+  WARN so the weaker guarantee is explicit; server startup stays silent and
+  never writes the marker). A present marker with invalid UTF-8, oversize
+  content, malformed lines, unknown/duplicate/missing fields, or invalid values
+  is refused with a typed non-panicking "data directory format marker is
+  invalid" FATAL (preflight FAIL). A well-formed marker with an unsupported
+  `marker_version`, newer/older `pgrust_format_version`, or mismatched tuple
+  field is refused with "database files are incompatible with server" and a
+  dump/restore/matching-binary hint (preflight FAIL). Unknown keys are rejected
+  fail-closed.
+- **Bump rules:** bump `MARKER_VERSION` only for a marker-file schema/syntax
+  change; bump `PGRUST_FORMAT_VERSION` (monotonic, never reused) for any
+  pgrust-specific persisted format change not captured by the PostgreSQL tuple;
+  when an authoritative server constant changes (`PG_COMPAT_VERSION`,
+  `PG_CONTROL_VERSION`, `CATALOG_VERSION_NO`, `XLOG_PAGE_MAGIC`, or
+  `pgrc_format::FORMAT_VERSION`), update and release-note the marker tuple in
+  the same change. Because pre-marker pgrust binaries do not read
+  `PGRUST_FORMAT`, any release that bumps the marker for an incompatible
+  on-disk change must ALSO bump a legacy-checked member (for example
+  `CATALOG_VERSION_NO` or `pgrc_format::FORMAT_VERSION`) so pre-marker binaries
+  also fail cleanly; marker-aware binaries reject new/unknown markers directly.
+- **Remaining marker limits:** the marker is not exposed through SQL
+  `pg_control_*` functions and no cross-version marker-bump drill has been run
+  yet; the logical upgrade runbook still relies on preflight as the source
+  compatibility gate.
 
 ### 3.2 What patch / minor / major may change
 
@@ -331,7 +407,13 @@ Additional rules:
 
 - **Format version numbers are monotonic and never reused.** Readers must
   continue to reject unknown values with typed, non-panicking errors (current
-  `pgrc_format` behavior and control-file FATAL checks).
+  `pgrc_format` behavior, `PGRUST_FORMAT` validation, and control-file FATAL
+  checks).
+- **Every format change updates the `PGRUST_FORMAT` tuple** (see §3.1 bump
+  rules): `PGRUST_FORMAT_VERSION`/`MARKER_VERSION` as appropriate plus any
+  changed PostgreSQL/pgrc tuple field, and a legacy-checked member
+  (`CATALOG_VERSION_NO` or `pgrc_format::FORMAT_VERSION`) when pre-marker
+  binaries must also refuse the new data.
 - **Derived/rebuildable files** (e.g. relcache init file, planner/statistics
   caches, logical snapbuild spill files) are not part of the stable user-data
   format guarantee; they may change in any release and are rebuilt, but if a
@@ -393,7 +475,10 @@ The checklist below covers decisions the tool cannot make:
       `--json` report. Expected ranges: `PG_VERSION` 18,
       `pg_control_version = 1800`, `catalog_version_no = 202506291`,
       `data_checksum_version = 1` (WARN if 0), valid WAL segment size, UTF8
-      databases, target release compatibility 18.6.
+      databases, target release compatibility 18.6. `datadir.pgrust_format`
+      must be PASS (`PGRUST_FORMAT` present and matching the current tuple) or
+      an explicitly reviewed WARN for the legacy/native/pre-marker absent-marker
+      baseline; malformed, newer, older, or mismatched markers are FAIL.
 - [ ] Determine whether the release changes any format identifier. If yes,
       plan logical dump/restore; do not perform an in-place binary swap.
 - [ ] Take a fresh verified backup: logical dump of **every** database
@@ -456,9 +541,18 @@ General rules:
 
 ## 6. Explicit TODO / open questions
 
-1. **Explicit format marker:** add a single persisted pgrust format version
-   field/file checked at startup, preflight, and restore; document bump rules in
-   one place (see §3.1).
+1. **Explicit format marker (implemented; remaining follow-ups):**
+   `PGDATA/PGRUST_FORMAT` is written by `initdb`, validated by server
+   `checkDataDir()` (`miscinit`) at startup, reported by
+   `preflight_upgrade.sh`, and validated by `pg_combinebackup`; the
+   authoritative tuple/parser/bump rules live in
+   `crates/backend/utils/init/miscinit/src/pgrust_format.rs` and §3.1.
+   Unit tests cover initdb rendering/writing, strict parsing, newer/older/
+   malformed/mismatched rejection, valid/legacy acceptance, and combinebackup
+   validation; `scripts/ops/test_preflight_upgrade.sh` covers offline
+   preflight PASS/WARN/FAIL cases. Remaining: live re-run of preflight on a
+   newly initialized pgrust cluster plus a two-version marker-bump/old-binary
+   refusal drill; marker is not exposed in SQL `pg_control_*` output.
 2. **Constant drift (resolved):** `types_core::fmgr::PG_VERSION_NUM` now equals
    `guc_tables::consts::PG_VERSION_NUM = 180006` and `PG_COMPAT_VERSION = "18.6"`;
    `miscinit`'s compile-time guard and test prevent recurrence.
@@ -522,8 +616,13 @@ General rules:
 - Source constants cited inline above, especially:
   `crates/backend/utils/misc/guc_tables/src/consts.rs`,
   `crates/common/controldata_utils/src/lib.rs`,
+  `crates/backend/utils/init/miscinit/src/pgrust_format.rs`,
+  `crates/backend/utils/init/miscinit/src/{process.rs,datadir.rs}`,
   `crates/backend/access/transam/transam_xlog/src/{lib.rs,control_file.rs,bootstrap.rs}`,
   `crates/bin/initdb/src/app.rs`,
+  `crates/bin/pg_combinebackup/src/app.rs`,
+  `scripts/ops/preflight_upgrade.sh`,
+  `scripts/ops/test_preflight_upgrade.sh`,
   `crates/backend/access/pgrcolumnar/pgrc_format/src/lib.rs`,
   `crates/backend/access/pgrcolumnar/pgrc_am/src/{lib.rs,dirpath.rs}`,
   `crates/_support/types/types_core/src/{primitive.rs,fmgr.rs}`.
