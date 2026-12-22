@@ -18,2069 +18,1939 @@ use crate::{
 use adt_geo::Pts;
 
 pub extern "C-unwind" fn box_above_eq(e__: *mut ErrSlot, a0__: View, a1__: View) -> Ret {
-    unsafe {
-        let a = {
-            let out__: types_core::geo::BOX =
-                { types_core::geo::BOX::from_datum_bytes(a0__.bytes()) };
-            out__
+    let a = {
+        let out__: types_core::geo::BOX = { types_core::geo::BOX::from_datum_bytes(a0__.bytes()) };
+        out__
+    };
+    let b = {
+        let out__: types_core::geo::BOX = { types_core::geo::BOX::from_datum_bytes(a1__.bytes()) };
+        out__
+    };
+    match {
+        let out__: types_error::PgResult<datum::Datum> = {
+            Ok(datum::Datum::from_bool(adt_geo::boxes::box_above_eq(
+                &a, &b,
+            )))
         };
-        let b = {
-            let out__: types_core::geo::BOX =
-                { types_core::geo::BOX::from_datum_bytes(a1__.bytes()) };
-            out__
-        };
-        match {
-            let out__: types_error::PgResult<datum::Datum> = {
-                Ok(datum::Datum::from_bool(adt_geo::boxes::box_above_eq(
-                    &a, &b,
-                )))
-            };
-            out__
-        } {
-            Ok(d__) => ok((d__.as_bool() as i64)),
-            Err(err__) => fail(e__, err__.into()),
-        }
+        out__
+    } {
+        Ok(d__) => ok((d__.as_bool() as i64)),
+        Err(err__) => fail(e__, err__.into()),
     }
 }
 
 pub extern "C-unwind" fn box_below_eq(e__: *mut ErrSlot, a0__: View, a1__: View) -> Ret {
-    unsafe {
-        let a = {
-            let out__: types_core::geo::BOX =
-                { types_core::geo::BOX::from_datum_bytes(a0__.bytes()) };
-            out__
+    let a = {
+        let out__: types_core::geo::BOX = { types_core::geo::BOX::from_datum_bytes(a0__.bytes()) };
+        out__
+    };
+    let b = {
+        let out__: types_core::geo::BOX = { types_core::geo::BOX::from_datum_bytes(a1__.bytes()) };
+        out__
+    };
+    match {
+        let out__: types_error::PgResult<datum::Datum> = {
+            Ok(datum::Datum::from_bool(adt_geo::boxes::box_below_eq(
+                &a, &b,
+            )))
         };
-        let b = {
-            let out__: types_core::geo::BOX =
-                { types_core::geo::BOX::from_datum_bytes(a1__.bytes()) };
-            out__
-        };
-        match {
-            let out__: types_error::PgResult<datum::Datum> = {
-                Ok(datum::Datum::from_bool(adt_geo::boxes::box_below_eq(
-                    &a, &b,
-                )))
-            };
-            out__
-        } {
-            Ok(d__) => ok((d__.as_bool() as i64)),
-            Err(err__) => fail(e__, err__.into()),
-        }
+        out__
+    } {
+        Ok(d__) => ok((d__.as_bool() as i64)),
+        Err(err__) => fail(e__, err__.into()),
     }
 }
 
 pub extern "C-unwind" fn box_overlap(e__: *mut ErrSlot, a0__: View, a1__: View) -> Ret {
-    unsafe {
-        let a = {
-            let out__: types_core::geo::BOX =
-                { types_core::geo::BOX::from_datum_bytes(a0__.bytes()) };
-            out__
-        };
-        let b = {
-            let out__: types_core::geo::BOX =
-                { types_core::geo::BOX::from_datum_bytes(a1__.bytes()) };
-            out__
-        };
-        match {
-            let out__: types_error::PgResult<datum::Datum> =
-                { Ok(datum::Datum::from_bool(adt_geo::boxes::box_overlap(&a, &b))) };
-            out__
-        } {
-            Ok(d__) => ok((d__.as_bool() as i64)),
-            Err(err__) => fail(e__, err__.into()),
-        }
+    let a = {
+        let out__: types_core::geo::BOX = { types_core::geo::BOX::from_datum_bytes(a0__.bytes()) };
+        out__
+    };
+    let b = {
+        let out__: types_core::geo::BOX = { types_core::geo::BOX::from_datum_bytes(a1__.bytes()) };
+        out__
+    };
+    match {
+        let out__: types_error::PgResult<datum::Datum> =
+            { Ok(datum::Datum::from_bool(adt_geo::boxes::box_overlap(&a, &b))) };
+        out__
+    } {
+        Ok(d__) => ok((d__.as_bool() as i64)),
+        Err(err__) => fail(e__, err__.into()),
     }
 }
 
 pub extern "C-unwind" fn box_ge(e__: *mut ErrSlot, a0__: View, a1__: View) -> Ret {
-    unsafe {
-        let a = {
-            let out__: types_core::geo::BOX =
-                { types_core::geo::BOX::from_datum_bytes(a0__.bytes()) };
-            out__
+    let a = {
+        let out__: types_core::geo::BOX = { types_core::geo::BOX::from_datum_bytes(a0__.bytes()) };
+        out__
+    };
+    let b = {
+        let out__: types_core::geo::BOX = { types_core::geo::BOX::from_datum_bytes(a1__.bytes()) };
+        out__
+    };
+    match {
+        let out__: types_error::PgResult<datum::Datum> = {
+            Ok(datum::Datum::from_bool(
+                match adt_geo::boxes::box_ge(&a, &b) {
+                    Ok(v__) => v__,
+                    Err(err__) => return fail(e__, err__.into()),
+                },
+            ))
         };
-        let b = {
-            let out__: types_core::geo::BOX =
-                { types_core::geo::BOX::from_datum_bytes(a1__.bytes()) };
-            out__
-        };
-        match {
-            let out__: types_error::PgResult<datum::Datum> = {
-                Ok(datum::Datum::from_bool(
-                    match adt_geo::boxes::box_ge(&a, &b) {
-                        Ok(v__) => v__,
-                        Err(err__) => return fail(e__, err__.into()),
-                    },
-                ))
-            };
-            out__
-        } {
-            Ok(d__) => ok((d__.as_bool() as i64)),
-            Err(err__) => fail(e__, err__.into()),
-        }
+        out__
+    } {
+        Ok(d__) => ok((d__.as_bool() as i64)),
+        Err(err__) => fail(e__, err__.into()),
     }
 }
 
 pub extern "C-unwind" fn box_gt(e__: *mut ErrSlot, a0__: View, a1__: View) -> Ret {
-    unsafe {
-        let a = {
-            let out__: types_core::geo::BOX =
-                { types_core::geo::BOX::from_datum_bytes(a0__.bytes()) };
-            out__
+    let a = {
+        let out__: types_core::geo::BOX = { types_core::geo::BOX::from_datum_bytes(a0__.bytes()) };
+        out__
+    };
+    let b = {
+        let out__: types_core::geo::BOX = { types_core::geo::BOX::from_datum_bytes(a1__.bytes()) };
+        out__
+    };
+    match {
+        let out__: types_error::PgResult<datum::Datum> = {
+            Ok(datum::Datum::from_bool(
+                match adt_geo::boxes::box_gt(&a, &b) {
+                    Ok(v__) => v__,
+                    Err(err__) => return fail(e__, err__.into()),
+                },
+            ))
         };
-        let b = {
-            let out__: types_core::geo::BOX =
-                { types_core::geo::BOX::from_datum_bytes(a1__.bytes()) };
-            out__
-        };
-        match {
-            let out__: types_error::PgResult<datum::Datum> = {
-                Ok(datum::Datum::from_bool(
-                    match adt_geo::boxes::box_gt(&a, &b) {
-                        Ok(v__) => v__,
-                        Err(err__) => return fail(e__, err__.into()),
-                    },
-                ))
-            };
-            out__
-        } {
-            Ok(d__) => ok((d__.as_bool() as i64)),
-            Err(err__) => fail(e__, err__.into()),
-        }
+        out__
+    } {
+        Ok(d__) => ok((d__.as_bool() as i64)),
+        Err(err__) => fail(e__, err__.into()),
     }
 }
 
 pub extern "C-unwind" fn box_eq(e__: *mut ErrSlot, a0__: View, a1__: View) -> Ret {
-    unsafe {
-        let a = {
-            let out__: types_core::geo::BOX =
-                { types_core::geo::BOX::from_datum_bytes(a0__.bytes()) };
-            out__
+    let a = {
+        let out__: types_core::geo::BOX = { types_core::geo::BOX::from_datum_bytes(a0__.bytes()) };
+        out__
+    };
+    let b = {
+        let out__: types_core::geo::BOX = { types_core::geo::BOX::from_datum_bytes(a1__.bytes()) };
+        out__
+    };
+    match {
+        let out__: types_error::PgResult<datum::Datum> = {
+            Ok(datum::Datum::from_bool(
+                match adt_geo::boxes::box_eq(&a, &b) {
+                    Ok(v__) => v__,
+                    Err(err__) => return fail(e__, err__.into()),
+                },
+            ))
         };
-        let b = {
-            let out__: types_core::geo::BOX =
-                { types_core::geo::BOX::from_datum_bytes(a1__.bytes()) };
-            out__
-        };
-        match {
-            let out__: types_error::PgResult<datum::Datum> = {
-                Ok(datum::Datum::from_bool(
-                    match adt_geo::boxes::box_eq(&a, &b) {
-                        Ok(v__) => v__,
-                        Err(err__) => return fail(e__, err__.into()),
-                    },
-                ))
-            };
-            out__
-        } {
-            Ok(d__) => ok((d__.as_bool() as i64)),
-            Err(err__) => fail(e__, err__.into()),
-        }
+        out__
+    } {
+        Ok(d__) => ok((d__.as_bool() as i64)),
+        Err(err__) => fail(e__, err__.into()),
     }
 }
 
 pub extern "C-unwind" fn box_lt(e__: *mut ErrSlot, a0__: View, a1__: View) -> Ret {
-    unsafe {
-        let a = {
-            let out__: types_core::geo::BOX =
-                { types_core::geo::BOX::from_datum_bytes(a0__.bytes()) };
-            out__
+    let a = {
+        let out__: types_core::geo::BOX = { types_core::geo::BOX::from_datum_bytes(a0__.bytes()) };
+        out__
+    };
+    let b = {
+        let out__: types_core::geo::BOX = { types_core::geo::BOX::from_datum_bytes(a1__.bytes()) };
+        out__
+    };
+    match {
+        let out__: types_error::PgResult<datum::Datum> = {
+            Ok(datum::Datum::from_bool(
+                match adt_geo::boxes::box_lt(&a, &b) {
+                    Ok(v__) => v__,
+                    Err(err__) => return fail(e__, err__.into()),
+                },
+            ))
         };
-        let b = {
-            let out__: types_core::geo::BOX =
-                { types_core::geo::BOX::from_datum_bytes(a1__.bytes()) };
-            out__
-        };
-        match {
-            let out__: types_error::PgResult<datum::Datum> = {
-                Ok(datum::Datum::from_bool(
-                    match adt_geo::boxes::box_lt(&a, &b) {
-                        Ok(v__) => v__,
-                        Err(err__) => return fail(e__, err__.into()),
-                    },
-                ))
-            };
-            out__
-        } {
-            Ok(d__) => ok((d__.as_bool() as i64)),
-            Err(err__) => fail(e__, err__.into()),
-        }
+        out__
+    } {
+        Ok(d__) => ok((d__.as_bool() as i64)),
+        Err(err__) => fail(e__, err__.into()),
     }
 }
 
 pub extern "C-unwind" fn box_le(e__: *mut ErrSlot, a0__: View, a1__: View) -> Ret {
-    unsafe {
-        let a = {
-            let out__: types_core::geo::BOX =
-                { types_core::geo::BOX::from_datum_bytes(a0__.bytes()) };
-            out__
+    let a = {
+        let out__: types_core::geo::BOX = { types_core::geo::BOX::from_datum_bytes(a0__.bytes()) };
+        out__
+    };
+    let b = {
+        let out__: types_core::geo::BOX = { types_core::geo::BOX::from_datum_bytes(a1__.bytes()) };
+        out__
+    };
+    match {
+        let out__: types_error::PgResult<datum::Datum> = {
+            Ok(datum::Datum::from_bool(
+                match adt_geo::boxes::box_le(&a, &b) {
+                    Ok(v__) => v__,
+                    Err(err__) => return fail(e__, err__.into()),
+                },
+            ))
         };
-        let b = {
-            let out__: types_core::geo::BOX =
-                { types_core::geo::BOX::from_datum_bytes(a1__.bytes()) };
-            out__
-        };
-        match {
-            let out__: types_error::PgResult<datum::Datum> = {
-                Ok(datum::Datum::from_bool(
-                    match adt_geo::boxes::box_le(&a, &b) {
-                        Ok(v__) => v__,
-                        Err(err__) => return fail(e__, err__.into()),
-                    },
-                ))
-            };
-            out__
-        } {
-            Ok(d__) => ok((d__.as_bool() as i64)),
-            Err(err__) => fail(e__, err__.into()),
-        }
+        out__
+    } {
+        Ok(d__) => ok((d__.as_bool() as i64)),
+        Err(err__) => fail(e__, err__.into()),
     }
 }
 
 pub extern "C-unwind" fn point_above(e__: *mut ErrSlot, a0__: View, a1__: View) -> Ret {
-    unsafe {
-        let a = {
-            let out__: types_core::geo::Point =
-                { types_core::geo::Point::from_datum_bytes(a0__.bytes()) };
-            out__
-        };
-        let b = {
-            let out__: types_core::geo::Point =
-                { types_core::geo::Point::from_datum_bytes(a1__.bytes()) };
-            out__
-        };
-        match {
-            let out__: types_error::PgResult<datum::Datum> =
-                { Ok(datum::Datum::from_bool(adt_geo::point::point_above(&a, &b))) };
-            out__
-        } {
-            Ok(d__) => ok((d__.as_bool() as i64)),
-            Err(err__) => fail(e__, err__.into()),
-        }
+    let a = {
+        let out__: types_core::geo::Point =
+            { types_core::geo::Point::from_datum_bytes(a0__.bytes()) };
+        out__
+    };
+    let b = {
+        let out__: types_core::geo::Point =
+            { types_core::geo::Point::from_datum_bytes(a1__.bytes()) };
+        out__
+    };
+    match {
+        let out__: types_error::PgResult<datum::Datum> =
+            { Ok(datum::Datum::from_bool(adt_geo::point::point_above(&a, &b))) };
+        out__
+    } {
+        Ok(d__) => ok((d__.as_bool() as i64)),
+        Err(err__) => fail(e__, err__.into()),
     }
 }
 
 pub extern "C-unwind" fn point_left(e__: *mut ErrSlot, a0__: View, a1__: View) -> Ret {
-    unsafe {
-        let a = {
-            let out__: types_core::geo::Point =
-                { types_core::geo::Point::from_datum_bytes(a0__.bytes()) };
-            out__
-        };
-        let b = {
-            let out__: types_core::geo::Point =
-                { types_core::geo::Point::from_datum_bytes(a1__.bytes()) };
-            out__
-        };
-        match {
-            let out__: types_error::PgResult<datum::Datum> =
-                { Ok(datum::Datum::from_bool(adt_geo::point::point_left(&a, &b))) };
-            out__
-        } {
-            Ok(d__) => ok((d__.as_bool() as i64)),
-            Err(err__) => fail(e__, err__.into()),
-        }
+    let a = {
+        let out__: types_core::geo::Point =
+            { types_core::geo::Point::from_datum_bytes(a0__.bytes()) };
+        out__
+    };
+    let b = {
+        let out__: types_core::geo::Point =
+            { types_core::geo::Point::from_datum_bytes(a1__.bytes()) };
+        out__
+    };
+    match {
+        let out__: types_error::PgResult<datum::Datum> =
+            { Ok(datum::Datum::from_bool(adt_geo::point::point_left(&a, &b))) };
+        out__
+    } {
+        Ok(d__) => ok((d__.as_bool() as i64)),
+        Err(err__) => fail(e__, err__.into()),
     }
 }
 
 pub extern "C-unwind" fn point_right(e__: *mut ErrSlot, a0__: View, a1__: View) -> Ret {
-    unsafe {
-        let a = {
-            let out__: types_core::geo::Point =
-                { types_core::geo::Point::from_datum_bytes(a0__.bytes()) };
-            out__
-        };
-        let b = {
-            let out__: types_core::geo::Point =
-                { types_core::geo::Point::from_datum_bytes(a1__.bytes()) };
-            out__
-        };
-        match {
-            let out__: types_error::PgResult<datum::Datum> =
-                { Ok(datum::Datum::from_bool(adt_geo::point::point_right(&a, &b))) };
-            out__
-        } {
-            Ok(d__) => ok((d__.as_bool() as i64)),
-            Err(err__) => fail(e__, err__.into()),
-        }
+    let a = {
+        let out__: types_core::geo::Point =
+            { types_core::geo::Point::from_datum_bytes(a0__.bytes()) };
+        out__
+    };
+    let b = {
+        let out__: types_core::geo::Point =
+            { types_core::geo::Point::from_datum_bytes(a1__.bytes()) };
+        out__
+    };
+    match {
+        let out__: types_error::PgResult<datum::Datum> =
+            { Ok(datum::Datum::from_bool(adt_geo::point::point_right(&a, &b))) };
+        out__
+    } {
+        Ok(d__) => ok((d__.as_bool() as i64)),
+        Err(err__) => fail(e__, err__.into()),
     }
 }
 
 pub extern "C-unwind" fn point_below(e__: *mut ErrSlot, a0__: View, a1__: View) -> Ret {
-    unsafe {
-        let a = {
-            let out__: types_core::geo::Point =
-                { types_core::geo::Point::from_datum_bytes(a0__.bytes()) };
-            out__
-        };
-        let b = {
-            let out__: types_core::geo::Point =
-                { types_core::geo::Point::from_datum_bytes(a1__.bytes()) };
-            out__
-        };
-        match {
-            let out__: types_error::PgResult<datum::Datum> =
-                { Ok(datum::Datum::from_bool(adt_geo::point::point_below(&a, &b))) };
-            out__
-        } {
-            Ok(d__) => ok((d__.as_bool() as i64)),
-            Err(err__) => fail(e__, err__.into()),
-        }
+    let a = {
+        let out__: types_core::geo::Point =
+            { types_core::geo::Point::from_datum_bytes(a0__.bytes()) };
+        out__
+    };
+    let b = {
+        let out__: types_core::geo::Point =
+            { types_core::geo::Point::from_datum_bytes(a1__.bytes()) };
+        out__
+    };
+    match {
+        let out__: types_error::PgResult<datum::Datum> =
+            { Ok(datum::Datum::from_bool(adt_geo::point::point_below(&a, &b))) };
+        out__
+    } {
+        Ok(d__) => ok((d__.as_bool() as i64)),
+        Err(err__) => fail(e__, err__.into()),
     }
 }
 
 pub extern "C-unwind" fn point_eq(e__: *mut ErrSlot, a0__: View, a1__: View) -> Ret {
-    unsafe {
-        let a = {
-            let out__: types_core::geo::Point =
-                { types_core::geo::Point::from_datum_bytes(a0__.bytes()) };
-            out__
-        };
-        let b = {
-            let out__: types_core::geo::Point =
-                { types_core::geo::Point::from_datum_bytes(a1__.bytes()) };
-            out__
-        };
-        match {
-            let out__: types_error::PgResult<datum::Datum> =
-                { Ok(datum::Datum::from_bool(adt_geo::point::point_eq(&a, &b))) };
-            out__
-        } {
-            Ok(d__) => ok((d__.as_bool() as i64)),
-            Err(err__) => fail(e__, err__.into()),
-        }
+    let a = {
+        let out__: types_core::geo::Point =
+            { types_core::geo::Point::from_datum_bytes(a0__.bytes()) };
+        out__
+    };
+    let b = {
+        let out__: types_core::geo::Point =
+            { types_core::geo::Point::from_datum_bytes(a1__.bytes()) };
+        out__
+    };
+    match {
+        let out__: types_error::PgResult<datum::Datum> =
+            { Ok(datum::Datum::from_bool(adt_geo::point::point_eq(&a, &b))) };
+        out__
+    } {
+        Ok(d__) => ok((d__.as_bool() as i64)),
+        Err(err__) => fail(e__, err__.into()),
     }
 }
 
 pub extern "C-unwind" fn on_pb(e__: *mut ErrSlot, a0__: View, a1__: View) -> Ret {
-    unsafe {
-        let a = {
-            let out__: types_core::geo::Point =
-                { types_core::geo::Point::from_datum_bytes(a0__.bytes()) };
-            out__
-        };
-        let b = {
-            let out__: types_core::geo::BOX =
-                { types_core::geo::BOX::from_datum_bytes(a1__.bytes()) };
-            out__
-        };
-        match {
-            let out__: types_error::PgResult<datum::Datum> =
-                { Ok(datum::Datum::from_bool(adt_geo::proximity::on_pb(&a, &b))) };
-            out__
-        } {
-            Ok(d__) => ok((d__.as_bool() as i64)),
-            Err(err__) => fail(e__, err__.into()),
-        }
+    let a = {
+        let out__: types_core::geo::Point =
+            { types_core::geo::Point::from_datum_bytes(a0__.bytes()) };
+        out__
+    };
+    let b = {
+        let out__: types_core::geo::BOX = { types_core::geo::BOX::from_datum_bytes(a1__.bytes()) };
+        out__
+    };
+    match {
+        let out__: types_error::PgResult<datum::Datum> =
+            { Ok(datum::Datum::from_bool(adt_geo::proximity::on_pb(&a, &b))) };
+        out__
+    } {
+        Ok(d__) => ok((d__.as_bool() as i64)),
+        Err(err__) => fail(e__, err__.into()),
     }
 }
 
 pub extern "C-unwind" fn on_ppath(e__: *mut ErrSlot, a0__: View, a1__: View) -> Ret {
-    unsafe {
-        let pt = {
-            let out__: types_core::geo::Point =
-                { types_core::geo::Point::from_datum_bytes(a0__.bytes()) };
-            out__
-        };
-        let path = match {
-            (|| -> types_error::PgResult<adt_geo::PathRef<'_>> {
-                Ok(adt_geo::PathRef::from_payload({
-                    let out__: types_error::PgResult<&'_ [u8]> =
-                        { Ok((unsafe { ::fmgr::PackedVarlena::from_ptr(a1__.ptr) }).data()) };
-                    out__
-                }?))
-            })()
-        } {
-            Ok(v__) => v__,
-            Err(err__) => return fail(e__, err__.into()),
-        };
-        ok((match adt_geo::proximity::on_ppath(&pt, &path) {
-            Ok(v__) => v__,
-            Err(err__) => return fail(e__, err__.into()),
-        } as i64))
-    }
+    let pt = {
+        let out__: types_core::geo::Point =
+            { types_core::geo::Point::from_datum_bytes(a0__.bytes()) };
+        out__
+    };
+    let path = match {
+        (|| -> types_error::PgResult<adt_geo::PathRef<'_>> {
+            Ok(adt_geo::PathRef::from_payload({
+                let out__: types_error::PgResult<&[u8]> =
+                    { Ok((unsafe { ::fmgr::PackedVarlena::from_ptr(a1__.ptr) }).data()) };
+                out__
+            }?))
+        })()
+    } {
+        Ok(v__) => v__,
+        Err(err__) => return fail(e__, err__.into()),
+    };
+    ok((match adt_geo::proximity::on_ppath(&pt, &path) {
+        Ok(v__) => v__,
+        Err(err__) => return fail(e__, err__.into()),
+    } as i64))
 }
 
 pub extern "C-unwind" fn box_same(e__: *mut ErrSlot, a0__: View, a1__: View) -> Ret {
-    unsafe {
-        let a = {
-            let out__: types_core::geo::BOX =
-                { types_core::geo::BOX::from_datum_bytes(a0__.bytes()) };
-            out__
-        };
-        let b = {
-            let out__: types_core::geo::BOX =
-                { types_core::geo::BOX::from_datum_bytes(a1__.bytes()) };
-            out__
-        };
-        match {
-            let out__: types_error::PgResult<datum::Datum> =
-                { Ok(datum::Datum::from_bool(adt_geo::boxes::box_same(&a, &b))) };
-            out__
-        } {
-            Ok(d__) => ok((d__.as_bool() as i64)),
-            Err(err__) => fail(e__, err__.into()),
-        }
+    let a = {
+        let out__: types_core::geo::BOX = { types_core::geo::BOX::from_datum_bytes(a0__.bytes()) };
+        out__
+    };
+    let b = {
+        let out__: types_core::geo::BOX = { types_core::geo::BOX::from_datum_bytes(a1__.bytes()) };
+        out__
+    };
+    match {
+        let out__: types_error::PgResult<datum::Datum> =
+            { Ok(datum::Datum::from_bool(adt_geo::boxes::box_same(&a, &b))) };
+        out__
+    } {
+        Ok(d__) => ok((d__.as_bool() as i64)),
+        Err(err__) => fail(e__, err__.into()),
     }
 }
 
 pub extern "C-unwind" fn box_contain(e__: *mut ErrSlot, a0__: View, a1__: View) -> Ret {
-    unsafe {
-        let a = {
-            let out__: types_core::geo::BOX =
-                { types_core::geo::BOX::from_datum_bytes(a0__.bytes()) };
-            out__
-        };
-        let b = {
-            let out__: types_core::geo::BOX =
-                { types_core::geo::BOX::from_datum_bytes(a1__.bytes()) };
-            out__
-        };
-        match {
-            let out__: types_error::PgResult<datum::Datum> =
-                { Ok(datum::Datum::from_bool(adt_geo::boxes::box_contain(&a, &b))) };
-            out__
-        } {
-            Ok(d__) => ok((d__.as_bool() as i64)),
-            Err(err__) => fail(e__, err__.into()),
-        }
+    let a = {
+        let out__: types_core::geo::BOX = { types_core::geo::BOX::from_datum_bytes(a0__.bytes()) };
+        out__
+    };
+    let b = {
+        let out__: types_core::geo::BOX = { types_core::geo::BOX::from_datum_bytes(a1__.bytes()) };
+        out__
+    };
+    match {
+        let out__: types_error::PgResult<datum::Datum> =
+            { Ok(datum::Datum::from_bool(adt_geo::boxes::box_contain(&a, &b))) };
+        out__
+    } {
+        Ok(d__) => ok((d__.as_bool() as i64)),
+        Err(err__) => fail(e__, err__.into()),
     }
 }
 
 pub extern "C-unwind" fn box_left(e__: *mut ErrSlot, a0__: View, a1__: View) -> Ret {
-    unsafe {
-        let a = {
-            let out__: types_core::geo::BOX =
-                { types_core::geo::BOX::from_datum_bytes(a0__.bytes()) };
-            out__
-        };
-        let b = {
-            let out__: types_core::geo::BOX =
-                { types_core::geo::BOX::from_datum_bytes(a1__.bytes()) };
-            out__
-        };
-        match {
-            let out__: types_error::PgResult<datum::Datum> =
-                { Ok(datum::Datum::from_bool(adt_geo::boxes::box_left(&a, &b))) };
-            out__
-        } {
-            Ok(d__) => ok((d__.as_bool() as i64)),
-            Err(err__) => fail(e__, err__.into()),
-        }
+    let a = {
+        let out__: types_core::geo::BOX = { types_core::geo::BOX::from_datum_bytes(a0__.bytes()) };
+        out__
+    };
+    let b = {
+        let out__: types_core::geo::BOX = { types_core::geo::BOX::from_datum_bytes(a1__.bytes()) };
+        out__
+    };
+    match {
+        let out__: types_error::PgResult<datum::Datum> =
+            { Ok(datum::Datum::from_bool(adt_geo::boxes::box_left(&a, &b))) };
+        out__
+    } {
+        Ok(d__) => ok((d__.as_bool() as i64)),
+        Err(err__) => fail(e__, err__.into()),
     }
 }
 
 pub extern "C-unwind" fn box_overleft(e__: *mut ErrSlot, a0__: View, a1__: View) -> Ret {
-    unsafe {
-        let a = {
-            let out__: types_core::geo::BOX =
-                { types_core::geo::BOX::from_datum_bytes(a0__.bytes()) };
-            out__
+    let a = {
+        let out__: types_core::geo::BOX = { types_core::geo::BOX::from_datum_bytes(a0__.bytes()) };
+        out__
+    };
+    let b = {
+        let out__: types_core::geo::BOX = { types_core::geo::BOX::from_datum_bytes(a1__.bytes()) };
+        out__
+    };
+    match {
+        let out__: types_error::PgResult<datum::Datum> = {
+            Ok(datum::Datum::from_bool(adt_geo::boxes::box_overleft(
+                &a, &b,
+            )))
         };
-        let b = {
-            let out__: types_core::geo::BOX =
-                { types_core::geo::BOX::from_datum_bytes(a1__.bytes()) };
-            out__
-        };
-        match {
-            let out__: types_error::PgResult<datum::Datum> = {
-                Ok(datum::Datum::from_bool(adt_geo::boxes::box_overleft(
-                    &a, &b,
-                )))
-            };
-            out__
-        } {
-            Ok(d__) => ok((d__.as_bool() as i64)),
-            Err(err__) => fail(e__, err__.into()),
-        }
+        out__
+    } {
+        Ok(d__) => ok((d__.as_bool() as i64)),
+        Err(err__) => fail(e__, err__.into()),
     }
 }
 
 pub extern "C-unwind" fn box_overright(e__: *mut ErrSlot, a0__: View, a1__: View) -> Ret {
-    unsafe {
-        let a = {
-            let out__: types_core::geo::BOX =
-                { types_core::geo::BOX::from_datum_bytes(a0__.bytes()) };
-            out__
+    let a = {
+        let out__: types_core::geo::BOX = { types_core::geo::BOX::from_datum_bytes(a0__.bytes()) };
+        out__
+    };
+    let b = {
+        let out__: types_core::geo::BOX = { types_core::geo::BOX::from_datum_bytes(a1__.bytes()) };
+        out__
+    };
+    match {
+        let out__: types_error::PgResult<datum::Datum> = {
+            Ok(datum::Datum::from_bool(adt_geo::boxes::box_overright(
+                &a, &b,
+            )))
         };
-        let b = {
-            let out__: types_core::geo::BOX =
-                { types_core::geo::BOX::from_datum_bytes(a1__.bytes()) };
-            out__
-        };
-        match {
-            let out__: types_error::PgResult<datum::Datum> = {
-                Ok(datum::Datum::from_bool(adt_geo::boxes::box_overright(
-                    &a, &b,
-                )))
-            };
-            out__
-        } {
-            Ok(d__) => ok((d__.as_bool() as i64)),
-            Err(err__) => fail(e__, err__.into()),
-        }
+        out__
+    } {
+        Ok(d__) => ok((d__.as_bool() as i64)),
+        Err(err__) => fail(e__, err__.into()),
     }
 }
 
 pub extern "C-unwind" fn box_right(e__: *mut ErrSlot, a0__: View, a1__: View) -> Ret {
-    unsafe {
-        let a = {
-            let out__: types_core::geo::BOX =
-                { types_core::geo::BOX::from_datum_bytes(a0__.bytes()) };
-            out__
-        };
-        let b = {
-            let out__: types_core::geo::BOX =
-                { types_core::geo::BOX::from_datum_bytes(a1__.bytes()) };
-            out__
-        };
-        match {
-            let out__: types_error::PgResult<datum::Datum> =
-                { Ok(datum::Datum::from_bool(adt_geo::boxes::box_right(&a, &b))) };
-            out__
-        } {
-            Ok(d__) => ok((d__.as_bool() as i64)),
-            Err(err__) => fail(e__, err__.into()),
-        }
+    let a = {
+        let out__: types_core::geo::BOX = { types_core::geo::BOX::from_datum_bytes(a0__.bytes()) };
+        out__
+    };
+    let b = {
+        let out__: types_core::geo::BOX = { types_core::geo::BOX::from_datum_bytes(a1__.bytes()) };
+        out__
+    };
+    match {
+        let out__: types_error::PgResult<datum::Datum> =
+            { Ok(datum::Datum::from_bool(adt_geo::boxes::box_right(&a, &b))) };
+        out__
+    } {
+        Ok(d__) => ok((d__.as_bool() as i64)),
+        Err(err__) => fail(e__, err__.into()),
     }
 }
 
 pub extern "C-unwind" fn box_contained(e__: *mut ErrSlot, a0__: View, a1__: View) -> Ret {
-    unsafe {
-        let a = {
-            let out__: types_core::geo::BOX =
-                { types_core::geo::BOX::from_datum_bytes(a0__.bytes()) };
-            out__
+    let a = {
+        let out__: types_core::geo::BOX = { types_core::geo::BOX::from_datum_bytes(a0__.bytes()) };
+        out__
+    };
+    let b = {
+        let out__: types_core::geo::BOX = { types_core::geo::BOX::from_datum_bytes(a1__.bytes()) };
+        out__
+    };
+    match {
+        let out__: types_error::PgResult<datum::Datum> = {
+            Ok(datum::Datum::from_bool(adt_geo::boxes::box_contained(
+                &a, &b,
+            )))
         };
-        let b = {
-            let out__: types_core::geo::BOX =
-                { types_core::geo::BOX::from_datum_bytes(a1__.bytes()) };
-            out__
-        };
-        match {
-            let out__: types_error::PgResult<datum::Datum> = {
-                Ok(datum::Datum::from_bool(adt_geo::boxes::box_contained(
-                    &a, &b,
-                )))
-            };
-            out__
-        } {
-            Ok(d__) => ok((d__.as_bool() as i64)),
-            Err(err__) => fail(e__, err__.into()),
-        }
+        out__
+    } {
+        Ok(d__) => ok((d__.as_bool() as i64)),
+        Err(err__) => fail(e__, err__.into()),
     }
 }
 
 pub extern "C-unwind" fn box_contain_pt(e__: *mut ErrSlot, a0__: View, a1__: View) -> Ret {
-    unsafe {
-        let a = {
-            let out__: types_core::geo::BOX =
-                { types_core::geo::BOX::from_datum_bytes(a0__.bytes()) };
-            out__
+    let a = {
+        let out__: types_core::geo::BOX = { types_core::geo::BOX::from_datum_bytes(a0__.bytes()) };
+        out__
+    };
+    let b = {
+        let out__: types_core::geo::Point =
+            { types_core::geo::Point::from_datum_bytes(a1__.bytes()) };
+        out__
+    };
+    match {
+        let out__: types_error::PgResult<datum::Datum> = {
+            Ok(datum::Datum::from_bool(adt_geo::proximity::box_contain_pt(
+                &a, &b,
+            )))
         };
-        let b = {
-            let out__: types_core::geo::Point =
-                { types_core::geo::Point::from_datum_bytes(a1__.bytes()) };
-            out__
-        };
-        match {
-            let out__: types_error::PgResult<datum::Datum> = {
-                Ok(datum::Datum::from_bool(adt_geo::proximity::box_contain_pt(
-                    &a, &b,
-                )))
-            };
-            out__
-        } {
-            Ok(d__) => ok((d__.as_bool() as i64)),
-            Err(err__) => fail(e__, err__.into()),
-        }
+        out__
+    } {
+        Ok(d__) => ok((d__.as_bool() as i64)),
+        Err(err__) => fail(e__, err__.into()),
     }
 }
 
 pub extern "C-unwind" fn line_distance(e__: *mut ErrSlot, a0__: View, a1__: View) -> Ret {
-    unsafe {
-        let a = {
-            let out__: types_core::geo::LINE =
-                { types_core::geo::LINE::from_datum_bytes(a0__.bytes()) };
-            out__
+    let a = {
+        let out__: types_core::geo::LINE =
+            { types_core::geo::LINE::from_datum_bytes(a0__.bytes()) };
+        out__
+    };
+    let b = {
+        let out__: types_core::geo::LINE =
+            { types_core::geo::LINE::from_datum_bytes(a1__.bytes()) };
+        out__
+    };
+    match {
+        let out__: types_error::PgResult<datum::Datum> = {
+            Ok(datum::Datum::from_f64(
+                match adt_geo::line::line_distance(&a, &b) {
+                    Ok(v__) => v__,
+                    Err(err__) => return fail(e__, err__.into()),
+                },
+            ))
         };
-        let b = {
-            let out__: types_core::geo::LINE =
-                { types_core::geo::LINE::from_datum_bytes(a1__.bytes()) };
-            out__
-        };
-        match {
-            let out__: types_error::PgResult<datum::Datum> = {
-                Ok(datum::Datum::from_f64(
-                    match adt_geo::line::line_distance(&a, &b) {
-                        Ok(v__) => v__,
-                        Err(err__) => return fail(e__, err__.into()),
-                    },
-                ))
-            };
-            out__
-        } {
-            Ok(d__) => ok((d__.as_f64().to_bits() as i64)),
-            Err(err__) => fail(e__, err__.into()),
-        }
+        out__
+    } {
+        Ok(d__) => ok((d__.as_f64().to_bits() as i64)),
+        Err(err__) => fail(e__, err__.into()),
     }
 }
 
 pub extern "C-unwind" fn inter_sl(e__: *mut ErrSlot, a0__: View, a1__: View) -> Ret {
-    unsafe {
-        let a = {
-            let out__: types_core::geo::LSEG =
-                { types_core::geo::LSEG::from_datum_bytes(a0__.bytes()) };
-            out__
+    let a = {
+        let out__: types_core::geo::LSEG =
+            { types_core::geo::LSEG::from_datum_bytes(a0__.bytes()) };
+        out__
+    };
+    let b = {
+        let out__: types_core::geo::LINE =
+            { types_core::geo::LINE::from_datum_bytes(a1__.bytes()) };
+        out__
+    };
+    match {
+        let out__: types_error::PgResult<datum::Datum> = {
+            Ok(datum::Datum::from_bool(
+                match adt_geo::proximity::inter_sl(&a, &b) {
+                    Ok(v__) => v__,
+                    Err(err__) => return fail(e__, err__.into()),
+                },
+            ))
         };
-        let b = {
-            let out__: types_core::geo::LINE =
-                { types_core::geo::LINE::from_datum_bytes(a1__.bytes()) };
-            out__
-        };
-        match {
-            let out__: types_error::PgResult<datum::Datum> = {
-                Ok(datum::Datum::from_bool(
-                    match adt_geo::proximity::inter_sl(&a, &b) {
-                        Ok(v__) => v__,
-                        Err(err__) => return fail(e__, err__.into()),
-                    },
-                ))
-            };
-            out__
-        } {
-            Ok(d__) => ok((d__.as_bool() as i64)),
-            Err(err__) => fail(e__, err__.into()),
-        }
+        out__
+    } {
+        Ok(d__) => ok((d__.as_bool() as i64)),
+        Err(err__) => fail(e__, err__.into()),
     }
 }
 
 pub extern "C-unwind" fn inter_lb(e__: *mut ErrSlot, a0__: View, a1__: View) -> Ret {
-    unsafe {
-        let a = {
-            let out__: types_core::geo::LINE =
-                { types_core::geo::LINE::from_datum_bytes(a0__.bytes()) };
-            out__
+    let a = {
+        let out__: types_core::geo::LINE =
+            { types_core::geo::LINE::from_datum_bytes(a0__.bytes()) };
+        out__
+    };
+    let b = {
+        let out__: types_core::geo::BOX = { types_core::geo::BOX::from_datum_bytes(a1__.bytes()) };
+        out__
+    };
+    match {
+        let out__: types_error::PgResult<datum::Datum> = {
+            Ok(datum::Datum::from_bool(
+                match adt_geo::proximity::inter_lb(&a, &b) {
+                    Ok(v__) => v__,
+                    Err(err__) => return fail(e__, err__.into()),
+                },
+            ))
         };
-        let b = {
-            let out__: types_core::geo::BOX =
-                { types_core::geo::BOX::from_datum_bytes(a1__.bytes()) };
-            out__
-        };
-        match {
-            let out__: types_error::PgResult<datum::Datum> = {
-                Ok(datum::Datum::from_bool(
-                    match adt_geo::proximity::inter_lb(&a, &b) {
-                        Ok(v__) => v__,
-                        Err(err__) => return fail(e__, err__.into()),
-                    },
-                ))
-            };
-            out__
-        } {
-            Ok(d__) => ok((d__.as_bool() as i64)),
-            Err(err__) => fail(e__, err__.into()),
-        }
+        out__
+    } {
+        Ok(d__) => ok((d__.as_bool() as i64)),
+        Err(err__) => fail(e__, err__.into()),
     }
 }
 
 pub extern "C-unwind" fn hashmacaddr8(e__: *mut ErrSlot, a0__: View) -> Ret {
-    unsafe {
-        ok((adt_mac8::hashmacaddr8(&{
-            let out__: adt_mac8::MacAddr8 = {
-                let b = a0__.bytes();
-                adt_mac8::MacAddr8::from_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]])
-            };
-            out__
-        }) as i32 as i64))
-    }
+    ok((adt_mac8::hashmacaddr8(&{
+        let out__: adt_mac8::MacAddr8 = {
+            let b = a0__.bytes();
+            adt_mac8::MacAddr8::from_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]])
+        };
+        out__
+    }) as i32 as i64))
 }
 
 pub extern "C-unwind" fn hash_aclitem(e__: *mut ErrSlot, a0__: View) -> Ret {
-    unsafe {
-        let a = {
-            let out__: adt_acl::AclItem = {
-                let b = a0__.bytes();
-                let mut g = [0u8; 4];
-                let mut r_v__ = [0u8; 4];
-                let mut p = [0u8; 8];
-                g.copy_from_slice(&b[0..4]);
-                r_v__.copy_from_slice(&b[4..8]);
-                p.copy_from_slice(&b[8..16]);
-                adt_acl::AclItem {
-                    ai_grantee: u32::from_le_bytes(g),
-                    ai_grantor: u32::from_le_bytes(r_v__),
-                    ai_privs: u64::from_le_bytes(p),
-                }
-            };
-            out__
+    let a = {
+        let out__: adt_acl::AclItem = {
+            let b = a0__.bytes();
+            let mut g = [0u8; 4];
+            let mut r_v__ = [0u8; 4];
+            let mut p = [0u8; 8];
+            g.copy_from_slice(&b[0..4]);
+            r_v__.copy_from_slice(&b[4..8]);
+            p.copy_from_slice(&b[8..16]);
+            adt_acl::AclItem {
+                ai_grantee: u32::from_le_bytes(g),
+                ai_grantor: u32::from_le_bytes(r_v__),
+                ai_privs: u64::from_le_bytes(p),
+            }
         };
-        let sum = (a.ai_privs as u32)
-            .wrapping_add(a.ai_grantee)
-            .wrapping_add(a.ai_grantor);
-        ok(((sum as i32) as i64))
-    }
+        out__
+    };
+    let sum = (a.ai_privs as u32)
+        .wrapping_add(a.ai_grantee)
+        .wrapping_add(a.ai_grantor);
+    ok(((sum as i32) as i64))
 }
 
 pub extern "C-unwind" fn poly_same(e__: *mut ErrSlot, a0__: View, a1__: View) -> Ret {
-    unsafe {
-        let a = match {
-            (|| -> types_error::PgResult<adt_geo::PolyRef<'_>> {
-                Ok(adt_geo::PolyRef::from_payload({
-                    let out__: types_error::PgResult<&'_ [u8]> =
-                        { Ok((unsafe { ::fmgr::PackedVarlena::from_ptr(a0__.ptr) }).data()) };
-                    out__
-                }?))
-            })()
-        } {
-            Ok(v__) => v__,
-            Err(err__) => return fail(e__, err__.into()),
-        };
-        let b = match {
-            (|| -> types_error::PgResult<adt_geo::PolyRef<'_>> {
-                Ok(adt_geo::PolyRef::from_payload({
-                    let out__: types_error::PgResult<&'_ [u8]> =
-                        { Ok((unsafe { ::fmgr::PackedVarlena::from_ptr(a1__.ptr) }).data()) };
-                    out__
-                }?))
-            })()
-        } {
-            Ok(v__) => v__,
-            Err(err__) => return fail(e__, err__.into()),
-        };
-        ok((adt_geo::poly::poly_same(&a, &b) as i64))
-    }
+    let a = match {
+        (|| -> types_error::PgResult<adt_geo::PolyRef<'_>> {
+            Ok(adt_geo::PolyRef::from_payload({
+                let out__: types_error::PgResult<&[u8]> =
+                    { Ok((unsafe { ::fmgr::PackedVarlena::from_ptr(a0__.ptr) }).data()) };
+                out__
+            }?))
+        })()
+    } {
+        Ok(v__) => v__,
+        Err(err__) => return fail(e__, err__.into()),
+    };
+    let b = match {
+        (|| -> types_error::PgResult<adt_geo::PolyRef<'_>> {
+            Ok(adt_geo::PolyRef::from_payload({
+                let out__: types_error::PgResult<&[u8]> =
+                    { Ok((unsafe { ::fmgr::PackedVarlena::from_ptr(a1__.ptr) }).data()) };
+                out__
+            }?))
+        })()
+    } {
+        Ok(v__) => v__,
+        Err(err__) => return fail(e__, err__.into()),
+    };
+    ok((adt_geo::poly::poly_same(&a, &b) as i64))
 }
 
 pub extern "C-unwind" fn poly_contain(e__: *mut ErrSlot, a0__: View, a1__: View) -> Ret {
-    unsafe {
-        let a = match {
-            (|| -> types_error::PgResult<adt_geo::PolyRef<'_>> {
-                Ok(adt_geo::PolyRef::from_payload({
-                    let out__: types_error::PgResult<&'_ [u8]> =
-                        { Ok((unsafe { ::fmgr::PackedVarlena::from_ptr(a0__.ptr) }).data()) };
-                    out__
-                }?))
-            })()
-        } {
-            Ok(v__) => v__,
-            Err(err__) => return fail(e__, err__.into()),
-        };
-        let b = match {
-            (|| -> types_error::PgResult<adt_geo::PolyRef<'_>> {
-                Ok(adt_geo::PolyRef::from_payload({
-                    let out__: types_error::PgResult<&'_ [u8]> =
-                        { Ok((unsafe { ::fmgr::PackedVarlena::from_ptr(a1__.ptr) }).data()) };
-                    out__
-                }?))
-            })()
-        } {
-            Ok(v__) => v__,
-            Err(err__) => return fail(e__, err__.into()),
-        };
-        ok((match adt_geo::poly::poly_contain(&a, &b) {
-            Ok(v__) => v__,
-            Err(err__) => return fail(e__, err__.into()),
-        } as i64))
-    }
+    let a = match {
+        (|| -> types_error::PgResult<adt_geo::PolyRef<'_>> {
+            Ok(adt_geo::PolyRef::from_payload({
+                let out__: types_error::PgResult<&[u8]> =
+                    { Ok((unsafe { ::fmgr::PackedVarlena::from_ptr(a0__.ptr) }).data()) };
+                out__
+            }?))
+        })()
+    } {
+        Ok(v__) => v__,
+        Err(err__) => return fail(e__, err__.into()),
+    };
+    let b = match {
+        (|| -> types_error::PgResult<adt_geo::PolyRef<'_>> {
+            Ok(adt_geo::PolyRef::from_payload({
+                let out__: types_error::PgResult<&[u8]> =
+                    { Ok((unsafe { ::fmgr::PackedVarlena::from_ptr(a1__.ptr) }).data()) };
+                out__
+            }?))
+        })()
+    } {
+        Ok(v__) => v__,
+        Err(err__) => return fail(e__, err__.into()),
+    };
+    ok((match adt_geo::poly::poly_contain(&a, &b) {
+        Ok(v__) => v__,
+        Err(err__) => return fail(e__, err__.into()),
+    } as i64))
 }
 
 pub extern "C-unwind" fn poly_left(e__: *mut ErrSlot, a0__: View, a1__: View) -> Ret {
-    unsafe {
-        let a = match {
-            (|| -> types_error::PgResult<adt_geo::PolyRef<'_>> {
-                Ok(adt_geo::PolyRef::from_payload({
-                    let out__: types_error::PgResult<&'_ [u8]> =
-                        { Ok((unsafe { ::fmgr::PackedVarlena::from_ptr(a0__.ptr) }).data()) };
-                    out__
-                }?))
-            })()
-        } {
-            Ok(v__) => v__,
-            Err(err__) => return fail(e__, err__.into()),
-        };
-        let b = match {
-            (|| -> types_error::PgResult<adt_geo::PolyRef<'_>> {
-                Ok(adt_geo::PolyRef::from_payload({
-                    let out__: types_error::PgResult<&'_ [u8]> =
-                        { Ok((unsafe { ::fmgr::PackedVarlena::from_ptr(a1__.ptr) }).data()) };
-                    out__
-                }?))
-            })()
-        } {
-            Ok(v__) => v__,
-            Err(err__) => return fail(e__, err__.into()),
-        };
-        ok((adt_geo::poly::poly_left(&a, &b) as i64))
-    }
+    let a = match {
+        (|| -> types_error::PgResult<adt_geo::PolyRef<'_>> {
+            Ok(adt_geo::PolyRef::from_payload({
+                let out__: types_error::PgResult<&[u8]> =
+                    { Ok((unsafe { ::fmgr::PackedVarlena::from_ptr(a0__.ptr) }).data()) };
+                out__
+            }?))
+        })()
+    } {
+        Ok(v__) => v__,
+        Err(err__) => return fail(e__, err__.into()),
+    };
+    let b = match {
+        (|| -> types_error::PgResult<adt_geo::PolyRef<'_>> {
+            Ok(adt_geo::PolyRef::from_payload({
+                let out__: types_error::PgResult<&[u8]> =
+                    { Ok((unsafe { ::fmgr::PackedVarlena::from_ptr(a1__.ptr) }).data()) };
+                out__
+            }?))
+        })()
+    } {
+        Ok(v__) => v__,
+        Err(err__) => return fail(e__, err__.into()),
+    };
+    ok((adt_geo::poly::poly_left(&a, &b) as i64))
 }
 
 pub extern "C-unwind" fn poly_overleft(e__: *mut ErrSlot, a0__: View, a1__: View) -> Ret {
-    unsafe {
-        let a = match {
-            (|| -> types_error::PgResult<adt_geo::PolyRef<'_>> {
-                Ok(adt_geo::PolyRef::from_payload({
-                    let out__: types_error::PgResult<&'_ [u8]> =
-                        { Ok((unsafe { ::fmgr::PackedVarlena::from_ptr(a0__.ptr) }).data()) };
-                    out__
-                }?))
-            })()
-        } {
-            Ok(v__) => v__,
-            Err(err__) => return fail(e__, err__.into()),
-        };
-        let b = match {
-            (|| -> types_error::PgResult<adt_geo::PolyRef<'_>> {
-                Ok(adt_geo::PolyRef::from_payload({
-                    let out__: types_error::PgResult<&'_ [u8]> =
-                        { Ok((unsafe { ::fmgr::PackedVarlena::from_ptr(a1__.ptr) }).data()) };
-                    out__
-                }?))
-            })()
-        } {
-            Ok(v__) => v__,
-            Err(err__) => return fail(e__, err__.into()),
-        };
-        ok((adt_geo::poly::poly_overleft(&a, &b) as i64))
-    }
+    let a = match {
+        (|| -> types_error::PgResult<adt_geo::PolyRef<'_>> {
+            Ok(adt_geo::PolyRef::from_payload({
+                let out__: types_error::PgResult<&[u8]> =
+                    { Ok((unsafe { ::fmgr::PackedVarlena::from_ptr(a0__.ptr) }).data()) };
+                out__
+            }?))
+        })()
+    } {
+        Ok(v__) => v__,
+        Err(err__) => return fail(e__, err__.into()),
+    };
+    let b = match {
+        (|| -> types_error::PgResult<adt_geo::PolyRef<'_>> {
+            Ok(adt_geo::PolyRef::from_payload({
+                let out__: types_error::PgResult<&[u8]> =
+                    { Ok((unsafe { ::fmgr::PackedVarlena::from_ptr(a1__.ptr) }).data()) };
+                out__
+            }?))
+        })()
+    } {
+        Ok(v__) => v__,
+        Err(err__) => return fail(e__, err__.into()),
+    };
+    ok((adt_geo::poly::poly_overleft(&a, &b) as i64))
 }
 
 pub extern "C-unwind" fn poly_overright(e__: *mut ErrSlot, a0__: View, a1__: View) -> Ret {
-    unsafe {
-        let a = match {
-            (|| -> types_error::PgResult<adt_geo::PolyRef<'_>> {
-                Ok(adt_geo::PolyRef::from_payload({
-                    let out__: types_error::PgResult<&'_ [u8]> =
-                        { Ok((unsafe { ::fmgr::PackedVarlena::from_ptr(a0__.ptr) }).data()) };
-                    out__
-                }?))
-            })()
-        } {
-            Ok(v__) => v__,
-            Err(err__) => return fail(e__, err__.into()),
-        };
-        let b = match {
-            (|| -> types_error::PgResult<adt_geo::PolyRef<'_>> {
-                Ok(adt_geo::PolyRef::from_payload({
-                    let out__: types_error::PgResult<&'_ [u8]> =
-                        { Ok((unsafe { ::fmgr::PackedVarlena::from_ptr(a1__.ptr) }).data()) };
-                    out__
-                }?))
-            })()
-        } {
-            Ok(v__) => v__,
-            Err(err__) => return fail(e__, err__.into()),
-        };
-        ok((adt_geo::poly::poly_overright(&a, &b) as i64))
-    }
+    let a = match {
+        (|| -> types_error::PgResult<adt_geo::PolyRef<'_>> {
+            Ok(adt_geo::PolyRef::from_payload({
+                let out__: types_error::PgResult<&[u8]> =
+                    { Ok((unsafe { ::fmgr::PackedVarlena::from_ptr(a0__.ptr) }).data()) };
+                out__
+            }?))
+        })()
+    } {
+        Ok(v__) => v__,
+        Err(err__) => return fail(e__, err__.into()),
+    };
+    let b = match {
+        (|| -> types_error::PgResult<adt_geo::PolyRef<'_>> {
+            Ok(adt_geo::PolyRef::from_payload({
+                let out__: types_error::PgResult<&[u8]> =
+                    { Ok((unsafe { ::fmgr::PackedVarlena::from_ptr(a1__.ptr) }).data()) };
+                out__
+            }?))
+        })()
+    } {
+        Ok(v__) => v__,
+        Err(err__) => return fail(e__, err__.into()),
+    };
+    ok((adt_geo::poly::poly_overright(&a, &b) as i64))
 }
 
 pub extern "C-unwind" fn poly_right(e__: *mut ErrSlot, a0__: View, a1__: View) -> Ret {
-    unsafe {
-        let a = match {
-            (|| -> types_error::PgResult<adt_geo::PolyRef<'_>> {
-                Ok(adt_geo::PolyRef::from_payload({
-                    let out__: types_error::PgResult<&'_ [u8]> =
-                        { Ok((unsafe { ::fmgr::PackedVarlena::from_ptr(a0__.ptr) }).data()) };
-                    out__
-                }?))
-            })()
-        } {
-            Ok(v__) => v__,
-            Err(err__) => return fail(e__, err__.into()),
-        };
-        let b = match {
-            (|| -> types_error::PgResult<adt_geo::PolyRef<'_>> {
-                Ok(adt_geo::PolyRef::from_payload({
-                    let out__: types_error::PgResult<&'_ [u8]> =
-                        { Ok((unsafe { ::fmgr::PackedVarlena::from_ptr(a1__.ptr) }).data()) };
-                    out__
-                }?))
-            })()
-        } {
-            Ok(v__) => v__,
-            Err(err__) => return fail(e__, err__.into()),
-        };
-        ok((adt_geo::poly::poly_right(&a, &b) as i64))
-    }
+    let a = match {
+        (|| -> types_error::PgResult<adt_geo::PolyRef<'_>> {
+            Ok(adt_geo::PolyRef::from_payload({
+                let out__: types_error::PgResult<&[u8]> =
+                    { Ok((unsafe { ::fmgr::PackedVarlena::from_ptr(a0__.ptr) }).data()) };
+                out__
+            }?))
+        })()
+    } {
+        Ok(v__) => v__,
+        Err(err__) => return fail(e__, err__.into()),
+    };
+    let b = match {
+        (|| -> types_error::PgResult<adt_geo::PolyRef<'_>> {
+            Ok(adt_geo::PolyRef::from_payload({
+                let out__: types_error::PgResult<&[u8]> =
+                    { Ok((unsafe { ::fmgr::PackedVarlena::from_ptr(a1__.ptr) }).data()) };
+                out__
+            }?))
+        })()
+    } {
+        Ok(v__) => v__,
+        Err(err__) => return fail(e__, err__.into()),
+    };
+    ok((adt_geo::poly::poly_right(&a, &b) as i64))
 }
 
 pub extern "C-unwind" fn poly_contained(e__: *mut ErrSlot, a0__: View, a1__: View) -> Ret {
-    unsafe {
-        let a = match {
-            (|| -> types_error::PgResult<adt_geo::PolyRef<'_>> {
-                Ok(adt_geo::PolyRef::from_payload({
-                    let out__: types_error::PgResult<&'_ [u8]> =
-                        { Ok((unsafe { ::fmgr::PackedVarlena::from_ptr(a0__.ptr) }).data()) };
-                    out__
-                }?))
-            })()
-        } {
-            Ok(v__) => v__,
-            Err(err__) => return fail(e__, err__.into()),
-        };
-        let b = match {
-            (|| -> types_error::PgResult<adt_geo::PolyRef<'_>> {
-                Ok(adt_geo::PolyRef::from_payload({
-                    let out__: types_error::PgResult<&'_ [u8]> =
-                        { Ok((unsafe { ::fmgr::PackedVarlena::from_ptr(a1__.ptr) }).data()) };
-                    out__
-                }?))
-            })()
-        } {
-            Ok(v__) => v__,
-            Err(err__) => return fail(e__, err__.into()),
-        };
-        ok((match adt_geo::poly::poly_contained(&a, &b) {
-            Ok(v__) => v__,
-            Err(err__) => return fail(e__, err__.into()),
-        } as i64))
-    }
+    let a = match {
+        (|| -> types_error::PgResult<adt_geo::PolyRef<'_>> {
+            Ok(adt_geo::PolyRef::from_payload({
+                let out__: types_error::PgResult<&[u8]> =
+                    { Ok((unsafe { ::fmgr::PackedVarlena::from_ptr(a0__.ptr) }).data()) };
+                out__
+            }?))
+        })()
+    } {
+        Ok(v__) => v__,
+        Err(err__) => return fail(e__, err__.into()),
+    };
+    let b = match {
+        (|| -> types_error::PgResult<adt_geo::PolyRef<'_>> {
+            Ok(adt_geo::PolyRef::from_payload({
+                let out__: types_error::PgResult<&[u8]> =
+                    { Ok((unsafe { ::fmgr::PackedVarlena::from_ptr(a1__.ptr) }).data()) };
+                out__
+            }?))
+        })()
+    } {
+        Ok(v__) => v__,
+        Err(err__) => return fail(e__, err__.into()),
+    };
+    ok((match adt_geo::poly::poly_contained(&a, &b) {
+        Ok(v__) => v__,
+        Err(err__) => return fail(e__, err__.into()),
+    } as i64))
 }
 
 pub extern "C-unwind" fn poly_overlap(e__: *mut ErrSlot, a0__: View, a1__: View) -> Ret {
-    unsafe {
-        let a = match {
-            (|| -> types_error::PgResult<adt_geo::PolyRef<'_>> {
-                Ok(adt_geo::PolyRef::from_payload({
-                    let out__: types_error::PgResult<&'_ [u8]> =
-                        { Ok((unsafe { ::fmgr::PackedVarlena::from_ptr(a0__.ptr) }).data()) };
-                    out__
-                }?))
-            })()
-        } {
-            Ok(v__) => v__,
-            Err(err__) => return fail(e__, err__.into()),
-        };
-        let b = match {
-            (|| -> types_error::PgResult<adt_geo::PolyRef<'_>> {
-                Ok(adt_geo::PolyRef::from_payload({
-                    let out__: types_error::PgResult<&'_ [u8]> =
-                        { Ok((unsafe { ::fmgr::PackedVarlena::from_ptr(a1__.ptr) }).data()) };
-                    out__
-                }?))
-            })()
-        } {
-            Ok(v__) => v__,
-            Err(err__) => return fail(e__, err__.into()),
-        };
-        ok((match adt_geo::poly::poly_overlap(&a, &b) {
-            Ok(v__) => v__,
-            Err(err__) => return fail(e__, err__.into()),
-        } as i64))
-    }
+    let a = match {
+        (|| -> types_error::PgResult<adt_geo::PolyRef<'_>> {
+            Ok(adt_geo::PolyRef::from_payload({
+                let out__: types_error::PgResult<&[u8]> =
+                    { Ok((unsafe { ::fmgr::PackedVarlena::from_ptr(a0__.ptr) }).data()) };
+                out__
+            }?))
+        })()
+    } {
+        Ok(v__) => v__,
+        Err(err__) => return fail(e__, err__.into()),
+    };
+    let b = match {
+        (|| -> types_error::PgResult<adt_geo::PolyRef<'_>> {
+            Ok(adt_geo::PolyRef::from_payload({
+                let out__: types_error::PgResult<&[u8]> =
+                    { Ok((unsafe { ::fmgr::PackedVarlena::from_ptr(a1__.ptr) }).data()) };
+                out__
+            }?))
+        })()
+    } {
+        Ok(v__) => v__,
+        Err(err__) => return fail(e__, err__.into()),
+    };
+    ok((match adt_geo::poly::poly_overlap(&a, &b) {
+        Ok(v__) => v__,
+        Err(err__) => return fail(e__, err__.into()),
+    } as i64))
 }
 
 pub extern "C-unwind" fn dist_bp(e__: *mut ErrSlot, a0__: View, a1__: View) -> Ret {
-    unsafe {
-        let a = {
-            let out__: types_core::geo::BOX =
-                { types_core::geo::BOX::from_datum_bytes(a0__.bytes()) };
-            out__
+    let a = {
+        let out__: types_core::geo::BOX = { types_core::geo::BOX::from_datum_bytes(a0__.bytes()) };
+        out__
+    };
+    let b = {
+        let out__: types_core::geo::Point =
+            { types_core::geo::Point::from_datum_bytes(a1__.bytes()) };
+        out__
+    };
+    match {
+        let out__: types_error::PgResult<datum::Datum> = {
+            Ok(datum::Datum::from_f64(
+                match adt_geo::proximity::dist_bp(&a, &b) {
+                    Ok(v__) => v__,
+                    Err(err__) => return fail(e__, err__.into()),
+                },
+            ))
         };
-        let b = {
-            let out__: types_core::geo::Point =
-                { types_core::geo::Point::from_datum_bytes(a1__.bytes()) };
-            out__
-        };
-        match {
-            let out__: types_error::PgResult<datum::Datum> = {
-                Ok(datum::Datum::from_f64(
-                    match adt_geo::proximity::dist_bp(&a, &b) {
-                        Ok(v__) => v__,
-                        Err(err__) => return fail(e__, err__.into()),
-                    },
-                ))
-            };
-            out__
-        } {
-            Ok(d__) => ok((d__.as_f64().to_bits() as i64)),
-            Err(err__) => fail(e__, err__.into()),
-        }
+        out__
+    } {
+        Ok(d__) => ok((d__.as_f64().to_bits() as i64)),
+        Err(err__) => fail(e__, err__.into()),
     }
 }
 
 pub extern "C-unwind" fn lseg_distance(e__: *mut ErrSlot, a0__: View, a1__: View) -> Ret {
-    unsafe {
-        let a = {
-            let out__: types_core::geo::LSEG =
-                { types_core::geo::LSEG::from_datum_bytes(a0__.bytes()) };
-            out__
+    let a = {
+        let out__: types_core::geo::LSEG =
+            { types_core::geo::LSEG::from_datum_bytes(a0__.bytes()) };
+        out__
+    };
+    let b = {
+        let out__: types_core::geo::LSEG =
+            { types_core::geo::LSEG::from_datum_bytes(a1__.bytes()) };
+        out__
+    };
+    match {
+        let out__: types_error::PgResult<datum::Datum> = {
+            Ok(datum::Datum::from_f64(
+                match adt_geo::proximity::lseg_distance(&a, &b) {
+                    Ok(v__) => v__,
+                    Err(err__) => return fail(e__, err__.into()),
+                },
+            ))
         };
-        let b = {
-            let out__: types_core::geo::LSEG =
-                { types_core::geo::LSEG::from_datum_bytes(a1__.bytes()) };
-            out__
-        };
-        match {
-            let out__: types_error::PgResult<datum::Datum> = {
-                Ok(datum::Datum::from_f64(
-                    match adt_geo::proximity::lseg_distance(&a, &b) {
-                        Ok(v__) => v__,
-                        Err(err__) => return fail(e__, err__.into()),
-                    },
-                ))
-            };
-            out__
-        } {
-            Ok(d__) => ok((d__.as_f64().to_bits() as i64)),
-            Err(err__) => fail(e__, err__.into()),
-        }
+        out__
+    } {
+        Ok(d__) => ok((d__.as_f64().to_bits() as i64)),
+        Err(err__) => fail(e__, err__.into()),
     }
 }
 
 pub extern "C-unwind" fn dist_ps(e__: *mut ErrSlot, a0__: View, a1__: View) -> Ret {
-    unsafe {
-        let a = {
-            let out__: types_core::geo::Point =
-                { types_core::geo::Point::from_datum_bytes(a0__.bytes()) };
-            out__
+    let a = {
+        let out__: types_core::geo::Point =
+            { types_core::geo::Point::from_datum_bytes(a0__.bytes()) };
+        out__
+    };
+    let b = {
+        let out__: types_core::geo::LSEG =
+            { types_core::geo::LSEG::from_datum_bytes(a1__.bytes()) };
+        out__
+    };
+    match {
+        let out__: types_error::PgResult<datum::Datum> = {
+            Ok(datum::Datum::from_f64(
+                match adt_geo::proximity::dist_ps(&a, &b) {
+                    Ok(v__) => v__,
+                    Err(err__) => return fail(e__, err__.into()),
+                },
+            ))
         };
-        let b = {
-            let out__: types_core::geo::LSEG =
-                { types_core::geo::LSEG::from_datum_bytes(a1__.bytes()) };
-            out__
-        };
-        match {
-            let out__: types_error::PgResult<datum::Datum> = {
-                Ok(datum::Datum::from_f64(
-                    match adt_geo::proximity::dist_ps(&a, &b) {
-                        Ok(v__) => v__,
-                        Err(err__) => return fail(e__, err__.into()),
-                    },
-                ))
-            };
-            out__
-        } {
-            Ok(d__) => ok((d__.as_f64().to_bits() as i64)),
-            Err(err__) => fail(e__, err__.into()),
-        }
+        out__
+    } {
+        Ok(d__) => ok((d__.as_f64().to_bits() as i64)),
+        Err(err__) => fail(e__, err__.into()),
     }
 }
 
 pub extern "C-unwind" fn dist_pb(e__: *mut ErrSlot, a0__: View, a1__: View) -> Ret {
-    unsafe {
-        let a = {
-            let out__: types_core::geo::Point =
-                { types_core::geo::Point::from_datum_bytes(a0__.bytes()) };
-            out__
+    let a = {
+        let out__: types_core::geo::Point =
+            { types_core::geo::Point::from_datum_bytes(a0__.bytes()) };
+        out__
+    };
+    let b = {
+        let out__: types_core::geo::BOX = { types_core::geo::BOX::from_datum_bytes(a1__.bytes()) };
+        out__
+    };
+    match {
+        let out__: types_error::PgResult<datum::Datum> = {
+            Ok(datum::Datum::from_f64(
+                match adt_geo::proximity::dist_pb(&a, &b) {
+                    Ok(v__) => v__,
+                    Err(err__) => return fail(e__, err__.into()),
+                },
+            ))
         };
-        let b = {
-            let out__: types_core::geo::BOX =
-                { types_core::geo::BOX::from_datum_bytes(a1__.bytes()) };
-            out__
-        };
-        match {
-            let out__: types_error::PgResult<datum::Datum> = {
-                Ok(datum::Datum::from_f64(
-                    match adt_geo::proximity::dist_pb(&a, &b) {
-                        Ok(v__) => v__,
-                        Err(err__) => return fail(e__, err__.into()),
-                    },
-                ))
-            };
-            out__
-        } {
-            Ok(d__) => ok((d__.as_f64().to_bits() as i64)),
-            Err(err__) => fail(e__, err__.into()),
-        }
+        out__
+    } {
+        Ok(d__) => ok((d__.as_f64().to_bits() as i64)),
+        Err(err__) => fail(e__, err__.into()),
     }
 }
 
 pub extern "C-unwind" fn dist_sb(e__: *mut ErrSlot, a0__: View, a1__: View) -> Ret {
-    unsafe {
-        let a = {
-            let out__: types_core::geo::LSEG =
-                { types_core::geo::LSEG::from_datum_bytes(a0__.bytes()) };
-            out__
+    let a = {
+        let out__: types_core::geo::LSEG =
+            { types_core::geo::LSEG::from_datum_bytes(a0__.bytes()) };
+        out__
+    };
+    let b = {
+        let out__: types_core::geo::BOX = { types_core::geo::BOX::from_datum_bytes(a1__.bytes()) };
+        out__
+    };
+    match {
+        let out__: types_error::PgResult<datum::Datum> = {
+            Ok(datum::Datum::from_f64(
+                match adt_geo::proximity::dist_sb(&a, &b) {
+                    Ok(v__) => v__,
+                    Err(err__) => return fail(e__, err__.into()),
+                },
+            ))
         };
-        let b = {
-            let out__: types_core::geo::BOX =
-                { types_core::geo::BOX::from_datum_bytes(a1__.bytes()) };
-            out__
-        };
-        match {
-            let out__: types_error::PgResult<datum::Datum> = {
-                Ok(datum::Datum::from_f64(
-                    match adt_geo::proximity::dist_sb(&a, &b) {
-                        Ok(v__) => v__,
-                        Err(err__) => return fail(e__, err__.into()),
-                    },
-                ))
-            };
-            out__
-        } {
-            Ok(d__) => ok((d__.as_f64().to_bits() as i64)),
-            Err(err__) => fail(e__, err__.into()),
-        }
+        out__
+    } {
+        Ok(d__) => ok((d__.as_f64().to_bits() as i64)),
+        Err(err__) => fail(e__, err__.into()),
     }
 }
 
 pub extern "C-unwind" fn on_ps(e__: *mut ErrSlot, a0__: View, a1__: View) -> Ret {
-    unsafe {
-        let a = {
-            let out__: types_core::geo::Point =
-                { types_core::geo::Point::from_datum_bytes(a0__.bytes()) };
-            out__
+    let a = {
+        let out__: types_core::geo::Point =
+            { types_core::geo::Point::from_datum_bytes(a0__.bytes()) };
+        out__
+    };
+    let b = {
+        let out__: types_core::geo::LSEG =
+            { types_core::geo::LSEG::from_datum_bytes(a1__.bytes()) };
+        out__
+    };
+    match {
+        let out__: types_error::PgResult<datum::Datum> = {
+            Ok(datum::Datum::from_bool(
+                match adt_geo::proximity::on_ps(&a, &b) {
+                    Ok(v__) => v__,
+                    Err(err__) => return fail(e__, err__.into()),
+                },
+            ))
         };
-        let b = {
-            let out__: types_core::geo::LSEG =
-                { types_core::geo::LSEG::from_datum_bytes(a1__.bytes()) };
-            out__
-        };
-        match {
-            let out__: types_error::PgResult<datum::Datum> = {
-                Ok(datum::Datum::from_bool(
-                    match adt_geo::proximity::on_ps(&a, &b) {
-                        Ok(v__) => v__,
-                        Err(err__) => return fail(e__, err__.into()),
-                    },
-                ))
-            };
-            out__
-        } {
-            Ok(d__) => ok((d__.as_bool() as i64)),
-            Err(err__) => fail(e__, err__.into()),
-        }
+        out__
+    } {
+        Ok(d__) => ok((d__.as_bool() as i64)),
+        Err(err__) => fail(e__, err__.into()),
     }
 }
 
 pub extern "C-unwind" fn path_distance(e__: *mut ErrSlot, a0__: View, a1__: View) -> Ret {
-    unsafe {
-        let a = match {
-            (|| -> types_error::PgResult<adt_geo::PathRef<'_>> {
-                Ok(adt_geo::PathRef::from_payload({
-                    let out__: types_error::PgResult<&'_ [u8]> =
-                        { Ok((unsafe { ::fmgr::PackedVarlena::from_ptr(a0__.ptr) }).data()) };
-                    out__
-                }?))
-            })()
-        } {
-            Ok(v__) => v__,
-            Err(err__) => return fail(e__, err__.into()),
-        };
-        let b = match {
-            (|| -> types_error::PgResult<adt_geo::PathRef<'_>> {
-                Ok(adt_geo::PathRef::from_payload({
-                    let out__: types_error::PgResult<&'_ [u8]> =
-                        { Ok((unsafe { ::fmgr::PackedVarlena::from_ptr(a1__.ptr) }).data()) };
-                    out__
-                }?))
-            })()
-        } {
-            Ok(v__) => v__,
-            Err(err__) => return fail(e__, err__.into()),
-        };
-        match match adt_geo::path::path_distance(&a, &b) {
-            Ok(v__) => v__,
-            Err(err__) => return fail(e__, err__.into()),
-        } {
-            Some(v) => ok((v.to_bits() as i64)),
-            None => null_ret(),
-        }
+    let a = match {
+        (|| -> types_error::PgResult<adt_geo::PathRef<'_>> {
+            Ok(adt_geo::PathRef::from_payload({
+                let out__: types_error::PgResult<&[u8]> =
+                    { Ok((unsafe { ::fmgr::PackedVarlena::from_ptr(a0__.ptr) }).data()) };
+                out__
+            }?))
+        })()
+    } {
+        Ok(v__) => v__,
+        Err(err__) => return fail(e__, err__.into()),
+    };
+    let b = match {
+        (|| -> types_error::PgResult<adt_geo::PathRef<'_>> {
+            Ok(adt_geo::PathRef::from_payload({
+                let out__: types_error::PgResult<&[u8]> =
+                    { Ok((unsafe { ::fmgr::PackedVarlena::from_ptr(a1__.ptr) }).data()) };
+                out__
+            }?))
+        })()
+    } {
+        Ok(v__) => v__,
+        Err(err__) => return fail(e__, err__.into()),
+    };
+    match match adt_geo::path::path_distance(&a, &b) {
+        Ok(v__) => v__,
+        Err(err__) => return fail(e__, err__.into()),
+    } {
+        Some(v) => ok((v.to_bits() as i64)),
+        None => null_ret(),
     }
 }
 
 pub extern "C-unwind" fn dist_ppath(e__: *mut ErrSlot, a0__: View, a1__: View) -> Ret {
-    unsafe {
-        let pt = {
-            let out__: types_core::geo::Point =
-                { types_core::geo::Point::from_datum_bytes(a0__.bytes()) };
-            out__
-        };
-        let path = match {
-            (|| -> types_error::PgResult<adt_geo::PathRef<'_>> {
-                Ok(adt_geo::PathRef::from_payload({
-                    let out__: types_error::PgResult<&'_ [u8]> =
-                        { Ok((unsafe { ::fmgr::PackedVarlena::from_ptr(a1__.ptr) }).data()) };
-                    out__
-                }?))
-            })()
-        } {
-            Ok(v__) => v__,
-            Err(err__) => return fail(e__, err__.into()),
-        };
-        ok((match adt_geo::proximity::dist_ppath(&pt, &path) {
-            Ok(v__) => v__,
-            Err(err__) => return fail(e__, err__.into()),
-        }
-        .to_bits() as i64))
+    let pt = {
+        let out__: types_core::geo::Point =
+            { types_core::geo::Point::from_datum_bytes(a0__.bytes()) };
+        out__
+    };
+    let path = match {
+        (|| -> types_error::PgResult<adt_geo::PathRef<'_>> {
+            Ok(adt_geo::PathRef::from_payload({
+                let out__: types_error::PgResult<&[u8]> =
+                    { Ok((unsafe { ::fmgr::PackedVarlena::from_ptr(a1__.ptr) }).data()) };
+                out__
+            }?))
+        })()
+    } {
+        Ok(v__) => v__,
+        Err(err__) => return fail(e__, err__.into()),
+    };
+    ok((match adt_geo::proximity::dist_ppath(&pt, &path) {
+        Ok(v__) => v__,
+        Err(err__) => return fail(e__, err__.into()),
     }
+    .to_bits() as i64))
 }
 
 pub extern "C-unwind" fn on_sb(e__: *mut ErrSlot, a0__: View, a1__: View) -> Ret {
-    unsafe {
-        let a = {
-            let out__: types_core::geo::LSEG =
-                { types_core::geo::LSEG::from_datum_bytes(a0__.bytes()) };
-            out__
-        };
-        let b = {
-            let out__: types_core::geo::BOX =
-                { types_core::geo::BOX::from_datum_bytes(a1__.bytes()) };
-            out__
-        };
-        match {
-            let out__: types_error::PgResult<datum::Datum> =
-                { Ok(datum::Datum::from_bool(adt_geo::proximity::on_sb(&a, &b))) };
-            out__
-        } {
-            Ok(d__) => ok((d__.as_bool() as i64)),
-            Err(err__) => fail(e__, err__.into()),
-        }
+    let a = {
+        let out__: types_core::geo::LSEG =
+            { types_core::geo::LSEG::from_datum_bytes(a0__.bytes()) };
+        out__
+    };
+    let b = {
+        let out__: types_core::geo::BOX = { types_core::geo::BOX::from_datum_bytes(a1__.bytes()) };
+        out__
+    };
+    match {
+        let out__: types_error::PgResult<datum::Datum> =
+            { Ok(datum::Datum::from_bool(adt_geo::proximity::on_sb(&a, &b))) };
+        out__
+    } {
+        Ok(d__) => ok((d__.as_bool() as i64)),
+        Err(err__) => fail(e__, err__.into()),
     }
 }
 
 pub extern "C-unwind" fn inter_sb(e__: *mut ErrSlot, a0__: View, a1__: View) -> Ret {
-    unsafe {
-        let a = {
-            let out__: types_core::geo::LSEG =
-                { types_core::geo::LSEG::from_datum_bytes(a0__.bytes()) };
-            out__
+    let a = {
+        let out__: types_core::geo::LSEG =
+            { types_core::geo::LSEG::from_datum_bytes(a0__.bytes()) };
+        out__
+    };
+    let b = {
+        let out__: types_core::geo::BOX = { types_core::geo::BOX::from_datum_bytes(a1__.bytes()) };
+        out__
+    };
+    match {
+        let out__: types_error::PgResult<datum::Datum> = {
+            Ok(datum::Datum::from_bool(
+                match adt_geo::proximity::inter_sb(&a, &b) {
+                    Ok(v__) => v__,
+                    Err(err__) => return fail(e__, err__.into()),
+                },
+            ))
         };
-        let b = {
-            let out__: types_core::geo::BOX =
-                { types_core::geo::BOX::from_datum_bytes(a1__.bytes()) };
-            out__
-        };
-        match {
-            let out__: types_error::PgResult<datum::Datum> = {
-                Ok(datum::Datum::from_bool(
-                    match adt_geo::proximity::inter_sb(&a, &b) {
-                        Ok(v__) => v__,
-                        Err(err__) => return fail(e__, err__.into()),
-                    },
-                ))
-            };
-            out__
-        } {
-            Ok(d__) => ok((d__.as_bool() as i64)),
-            Err(err__) => fail(e__, err__.into()),
-        }
+        out__
+    } {
+        Ok(d__) => ok((d__.as_bool() as i64)),
+        Err(err__) => fail(e__, err__.into()),
     }
 }
 
 pub extern "C-unwind" fn dist_sp(e__: *mut ErrSlot, a0__: View, a1__: View) -> Ret {
-    unsafe {
-        let a = {
-            let out__: types_core::geo::LSEG =
-                { types_core::geo::LSEG::from_datum_bytes(a0__.bytes()) };
-            out__
+    let a = {
+        let out__: types_core::geo::LSEG =
+            { types_core::geo::LSEG::from_datum_bytes(a0__.bytes()) };
+        out__
+    };
+    let b = {
+        let out__: types_core::geo::Point =
+            { types_core::geo::Point::from_datum_bytes(a1__.bytes()) };
+        out__
+    };
+    match {
+        let out__: types_error::PgResult<datum::Datum> = {
+            Ok(datum::Datum::from_f64(
+                match adt_geo::proximity::dist_sp(&a, &b) {
+                    Ok(v__) => v__,
+                    Err(err__) => return fail(e__, err__.into()),
+                },
+            ))
         };
-        let b = {
-            let out__: types_core::geo::Point =
-                { types_core::geo::Point::from_datum_bytes(a1__.bytes()) };
-            out__
-        };
-        match {
-            let out__: types_error::PgResult<datum::Datum> = {
-                Ok(datum::Datum::from_f64(
-                    match adt_geo::proximity::dist_sp(&a, &b) {
-                        Ok(v__) => v__,
-                        Err(err__) => return fail(e__, err__.into()),
-                    },
-                ))
-            };
-            out__
-        } {
-            Ok(d__) => ok((d__.as_f64().to_bits() as i64)),
-            Err(err__) => fail(e__, err__.into()),
-        }
+        out__
+    } {
+        Ok(d__) => ok((d__.as_f64().to_bits() as i64)),
+        Err(err__) => fail(e__, err__.into()),
     }
 }
 
 pub extern "C-unwind" fn dist_bs(e__: *mut ErrSlot, a0__: View, a1__: View) -> Ret {
-    unsafe {
-        let a = {
-            let out__: types_core::geo::BOX =
-                { types_core::geo::BOX::from_datum_bytes(a0__.bytes()) };
-            out__
+    let a = {
+        let out__: types_core::geo::BOX = { types_core::geo::BOX::from_datum_bytes(a0__.bytes()) };
+        out__
+    };
+    let b = {
+        let out__: types_core::geo::LSEG =
+            { types_core::geo::LSEG::from_datum_bytes(a1__.bytes()) };
+        out__
+    };
+    match {
+        let out__: types_error::PgResult<datum::Datum> = {
+            Ok(datum::Datum::from_f64(
+                match adt_geo::proximity::dist_bs(&a, &b) {
+                    Ok(v__) => v__,
+                    Err(err__) => return fail(e__, err__.into()),
+                },
+            ))
         };
-        let b = {
-            let out__: types_core::geo::LSEG =
-                { types_core::geo::LSEG::from_datum_bytes(a1__.bytes()) };
-            out__
-        };
-        match {
-            let out__: types_error::PgResult<datum::Datum> = {
-                Ok(datum::Datum::from_f64(
-                    match adt_geo::proximity::dist_bs(&a, &b) {
-                        Ok(v__) => v__,
-                        Err(err__) => return fail(e__, err__.into()),
-                    },
-                ))
-            };
-            out__
-        } {
-            Ok(d__) => ok((d__.as_f64().to_bits() as i64)),
-            Err(err__) => fail(e__, err__.into()),
-        }
+        out__
+    } {
+        Ok(d__) => ok((d__.as_f64().to_bits() as i64)),
+        Err(err__) => fail(e__, err__.into()),
     }
 }
 
 pub extern "C-unwind" fn hashmacaddr(e__: *mut ErrSlot, a0__: View) -> Ret {
-    unsafe {
-        ok((adt_mac::hashmacaddr(&{
-            let out__: adt_mac::MacAddr = {
-                let b = a0__.bytes();
-                adt_mac::MacAddr::from_bytes([b[0], b[1], b[2], b[3], b[4], b[5]])
-            };
-            out__
-        }) as i32 as i64))
-    }
+    ok((adt_mac::hashmacaddr(&{
+        let out__: adt_mac::MacAddr = {
+            let b = a0__.bytes();
+            adt_mac::MacAddr::from_bytes([b[0], b[1], b[2], b[3], b[4], b[5]])
+        };
+        out__
+    }) as i32 as i64))
 }
 
 pub extern "C-unwind" fn btoidvectorcmp(e__: *mut ErrSlot, a0__: View, a1__: View) -> Ret {
-    unsafe {
-        let (a, a_values) = match {
-            (|| -> types_error::PgResult<(&'_ types_array::oidvector, &'_ [types_core::Oid])> {
-                let p = ((a0__.ptr as usize) as *const types_array::oidvector);
-                let v = &*p;
-                nbt_compare::check_valid_oidvector(v)?;
-                let varsize = datum::varlena::VarlenaRef::from_ptr((p as *const u8)).varsize();
-                if !types_array::vector_dim1_fits(
-                    varsize,
-                    v.dim1,
-                    core::mem::size_of::<types_core::Oid>(),
-                ) {
-                    return Err(nbt_compare::not_valid_oidvector());
-                }
-                let values = core::slice::from_raw_parts(
+    let (a, a_values) = match {
+        (|| -> types_error::PgResult<(&'_ types_array::oidvector, &'_ [types_core::Oid])> {
+            let p = ((a0__.ptr as usize) as *const types_array::oidvector);
+            let v = (unsafe { &*p });
+            nbt_compare::check_valid_oidvector(v)?;
+            let varsize =
+                (unsafe { datum::varlena::VarlenaRef::from_ptr((p as *const u8)).varsize() });
+            if !types_array::vector_dim1_fits(
+                varsize,
+                v.dim1,
+                core::mem::size_of::<types_core::Oid>(),
+            ) {
+                return Err(nbt_compare::not_valid_oidvector());
+            }
+            let values = (unsafe {
+                core::slice::from_raw_parts(
                     (p.add(1) as *const types_core::Oid),
                     (v.dim1.max(0) as usize),
-                );
-                Ok((v, values))
-            })()
-        } {
-            Ok(v__) => v__,
-            Err(err__) => return fail(e__, err__.into()),
-        };
-        let (b, b_values) = match {
-            (|| -> types_error::PgResult<(&'_ types_array::oidvector, &'_ [types_core::Oid])> {
-                let p = ((a1__.ptr as usize) as *const types_array::oidvector);
-                let v = &*p;
-                nbt_compare::check_valid_oidvector(v)?;
-                let varsize = datum::varlena::VarlenaRef::from_ptr((p as *const u8)).varsize();
-                if !types_array::vector_dim1_fits(
-                    varsize,
-                    v.dim1,
-                    core::mem::size_of::<types_core::Oid>(),
-                ) {
-                    return Err(nbt_compare::not_valid_oidvector());
-                }
-                let values = core::slice::from_raw_parts(
+                )
+            });
+            Ok((v, values))
+        })()
+    } {
+        Ok(v__) => v__,
+        Err(err__) => return fail(e__, err__.into()),
+    };
+    let (b, b_values) = match {
+        (|| -> types_error::PgResult<(&'_ types_array::oidvector, &'_ [types_core::Oid])> {
+            let p = ((a1__.ptr as usize) as *const types_array::oidvector);
+            let v = (unsafe { &*p });
+            nbt_compare::check_valid_oidvector(v)?;
+            let varsize =
+                (unsafe { datum::varlena::VarlenaRef::from_ptr((p as *const u8)).varsize() });
+            if !types_array::vector_dim1_fits(
+                varsize,
+                v.dim1,
+                core::mem::size_of::<types_core::Oid>(),
+            ) {
+                return Err(nbt_compare::not_valid_oidvector());
+            }
+            let values = (unsafe {
+                core::slice::from_raw_parts(
                     (p.add(1) as *const types_core::Oid),
                     (v.dim1.max(0) as usize),
-                );
-                Ok((v, values))
-            })()
-        } {
-            Ok(v__) => v__,
-            Err(err__) => return fail(e__, err__.into()),
-        };
-        ok((nbt_compare::btoidvectorcmp(a, a_values, b, b_values) as i64))
-    }
+                )
+            });
+            Ok((v, values))
+        })()
+    } {
+        Ok(v__) => v__,
+        Err(err__) => return fail(e__, err__.into()),
+    };
+    ok((nbt_compare::btoidvectorcmp(a, a_values, b, b_values) as i64))
 }
 
 pub extern "C-unwind" fn dist_pathp(e__: *mut ErrSlot, a0__: View, a1__: View) -> Ret {
-    unsafe {
-        let path = match {
-            (|| -> types_error::PgResult<adt_geo::PathRef<'_>> {
-                Ok(adt_geo::PathRef::from_payload({
-                    let out__: types_error::PgResult<&'_ [u8]> =
-                        { Ok((unsafe { ::fmgr::PackedVarlena::from_ptr(a0__.ptr) }).data()) };
-                    out__
-                }?))
-            })()
-        } {
-            Ok(v__) => v__,
-            Err(err__) => return fail(e__, err__.into()),
-        };
-        let pt = {
-            let out__: types_core::geo::Point =
-                { types_core::geo::Point::from_datum_bytes(a1__.bytes()) };
-            out__
-        };
-        ok((match adt_geo::proximity::dist_pathp(&path, &pt) {
-            Ok(v__) => v__,
-            Err(err__) => return fail(e__, err__.into()),
-        }
-        .to_bits() as i64))
+    let path = match {
+        (|| -> types_error::PgResult<adt_geo::PathRef<'_>> {
+            Ok(adt_geo::PathRef::from_payload({
+                let out__: types_error::PgResult<&[u8]> =
+                    { Ok((unsafe { ::fmgr::PackedVarlena::from_ptr(a0__.ptr) }).data()) };
+                out__
+            }?))
+        })()
+    } {
+        Ok(v__) => v__,
+        Err(err__) => return fail(e__, err__.into()),
+    };
+    let pt = {
+        let out__: types_core::geo::Point =
+            { types_core::geo::Point::from_datum_bytes(a1__.bytes()) };
+        out__
+    };
+    ok((match adt_geo::proximity::dist_pathp(&path, &pt) {
+        Ok(v__) => v__,
+        Err(err__) => return fail(e__, err__.into()),
     }
+    .to_bits() as i64))
 }
 
 pub extern "C-unwind" fn hashinet(e__: *mut ErrSlot, a0__: View) -> Ret {
-    unsafe {
-        ok((adt_network::hashinet_bytes({
-            let out__: adt_network::InetRef<'_> = {
-                let pv = (unsafe { ::fmgr::PackedVarlena::from_ptr(a0__.ptr) });
-                adt_network::InetRef::from_payload(pv.data())
-            };
-            out__
-        }) as i32 as i64))
-    }
+    ok((adt_network::hashinet_bytes({
+        let out__: adt_network::InetRef<'_> = {
+            let pv = (unsafe { ::fmgr::PackedVarlena::from_ptr(a0__.ptr) });
+            adt_network::InetRef::from_payload(pv.data())
+        };
+        out__
+    }) as i32 as i64))
 }
 
 pub extern "C-unwind" fn hash_numeric(e__: *mut ErrSlot, a0__: View) -> Ret {
-    unsafe {
-        let num = match {
-            (|| -> types_error::PgResult<adt_numeric::Num<'_>> {
-                let payload = { a0__.bytes() };
-                Ok(adt_numeric::Num::from_payload(payload))
-            })()
-        } {
-            Ok(v__) => v__,
-            Err(err__) => return fail(e__, err__.into()),
-        };
-        ok((adt_numeric::hash_numeric(num) as i32 as i64))
-    }
+    let num = match {
+        (|| -> types_error::PgResult<adt_numeric::Num<'_>> {
+            let payload = { a0__.bytes() };
+            Ok(adt_numeric::Num::from_payload(payload))
+        })()
+    } {
+        Ok(v__) => v__,
+        Err(err__) => return fail(e__, err__.into()),
+    };
+    ok((adt_numeric::hash_numeric(num) as i32 as i64))
 }
 
 pub extern "C-unwind" fn hashoidvector(e__: *mut ErrSlot, a0__: View) -> Ret {
-    unsafe {
-        let b = match {
-            (|| -> types_error::PgResult<&[u8]> {
-                let p = ((a0__.ptr as usize) as *const types_array::oidvector);
-                let v = &*p;
-                nbt_compare::check_valid_oidvector(v)?;
-                {
-                    let out__: types_error::PgResult<()> = {
-                        let varsize =
-                            datum::varlena::VarlenaRef::from_ptr((p as *const u8)).varsize();
-                        if !types_array::vector_dim1_fits(
-                            varsize,
-                            v.dim1,
-                            core::mem::size_of::<types_core::Oid>(),
-                        ) {
-                            return Err(nbt_compare::not_valid_oidvector());
-                        }
-                        Ok(())
-                    };
-                    out__
-                }?;
-                Ok(core::slice::from_raw_parts(
+    let b = match {
+        (|| -> types_error::PgResult<&[u8]> {
+            let p = ((a0__.ptr as usize) as *const types_array::oidvector);
+            let v = (unsafe { &*p });
+            nbt_compare::check_valid_oidvector(v)?;
+            {
+                let out__: types_error::PgResult<()> = {
+                    let varsize = (unsafe {
+                        datum::varlena::VarlenaRef::from_ptr((p as *const u8)).varsize()
+                    });
+                    if !types_array::vector_dim1_fits(
+                        varsize,
+                        v.dim1,
+                        core::mem::size_of::<types_core::Oid>(),
+                    ) {
+                        return Err(nbt_compare::not_valid_oidvector());
+                    }
+                    Ok(())
+                };
+                out__
+            }?;
+            Ok((unsafe {
+                core::slice::from_raw_parts(
                     (p.add(1) as *const u8),
                     ((v.dim1.max(0) as usize) * core::mem::size_of::<types_core::Oid>()),
-                ))
-            })()
-        } {
-            Ok(v__) => v__,
-            Err(err__) => return fail(e__, err__.into()),
-        };
-        ok((hashfn::hash_bytes(b) as i32 as i64))
-    }
+                )
+            }))
+        })()
+    } {
+        Ok(v__) => v__,
+        Err(err__) => return fail(e__, err__.into()),
+    };
+    ok((hashfn::hash_bytes(b) as i32 as i64))
 }
 
 pub extern "C-unwind" fn oidvectorne(e__: *mut ErrSlot, a0__: View, a1__: View) -> Ret {
-    unsafe {
-        let (a, a_values) = match {
-            (|| -> types_error::PgResult<(&'_ types_array::oidvector, &'_ [types_core::Oid])> {
-                let p = ((a0__.ptr as usize) as *const types_array::oidvector);
-                let v = &*p;
-                nbt_compare::check_valid_oidvector(v)?;
-                {
-                    let out__: types_error::PgResult<()> = {
-                        let varsize =
-                            datum::varlena::VarlenaRef::from_ptr((p as *const u8)).varsize();
-                        if !types_array::vector_dim1_fits(
-                            varsize,
-                            v.dim1,
-                            core::mem::size_of::<types_core::Oid>(),
-                        ) {
-                            return Err(nbt_compare::not_valid_oidvector());
-                        }
-                        Ok(())
-                    };
-                    out__
-                }?;
-                let values = core::slice::from_raw_parts(
+    let (a, a_values) = match {
+        (|| -> types_error::PgResult<(&'_ types_array::oidvector, &'_ [types_core::Oid])> {
+            let p = ((a0__.ptr as usize) as *const types_array::oidvector);
+            let v = (unsafe { &*p });
+            nbt_compare::check_valid_oidvector(v)?;
+            {
+                let out__: types_error::PgResult<()> = {
+                    let varsize = (unsafe {
+                        datum::varlena::VarlenaRef::from_ptr((p as *const u8)).varsize()
+                    });
+                    if !types_array::vector_dim1_fits(
+                        varsize,
+                        v.dim1,
+                        core::mem::size_of::<types_core::Oid>(),
+                    ) {
+                        return Err(nbt_compare::not_valid_oidvector());
+                    }
+                    Ok(())
+                };
+                out__
+            }?;
+            let values = (unsafe {
+                core::slice::from_raw_parts(
                     (p.add(1) as *const types_core::Oid),
                     (v.dim1.max(0) as usize),
-                );
-                Ok((v, values))
-            })()
-        } {
-            Ok(v__) => v__,
-            Err(err__) => return fail(e__, err__.into()),
-        };
-        let (b, b_values) = match {
-            (|| -> types_error::PgResult<(&'_ types_array::oidvector, &'_ [types_core::Oid])> {
-                let p = ((a1__.ptr as usize) as *const types_array::oidvector);
-                let v = &*p;
-                nbt_compare::check_valid_oidvector(v)?;
-                {
-                    let out__: types_error::PgResult<()> = {
-                        let varsize =
-                            datum::varlena::VarlenaRef::from_ptr((p as *const u8)).varsize();
-                        if !types_array::vector_dim1_fits(
-                            varsize,
-                            v.dim1,
-                            core::mem::size_of::<types_core::Oid>(),
-                        ) {
-                            return Err(nbt_compare::not_valid_oidvector());
-                        }
-                        Ok(())
-                    };
-                    out__
-                }?;
-                let values = core::slice::from_raw_parts(
+                )
+            });
+            Ok((v, values))
+        })()
+    } {
+        Ok(v__) => v__,
+        Err(err__) => return fail(e__, err__.into()),
+    };
+    let (b, b_values) = match {
+        (|| -> types_error::PgResult<(&'_ types_array::oidvector, &'_ [types_core::Oid])> {
+            let p = ((a1__.ptr as usize) as *const types_array::oidvector);
+            let v = (unsafe { &*p });
+            nbt_compare::check_valid_oidvector(v)?;
+            {
+                let out__: types_error::PgResult<()> = {
+                    let varsize = (unsafe {
+                        datum::varlena::VarlenaRef::from_ptr((p as *const u8)).varsize()
+                    });
+                    if !types_array::vector_dim1_fits(
+                        varsize,
+                        v.dim1,
+                        core::mem::size_of::<types_core::Oid>(),
+                    ) {
+                        return Err(nbt_compare::not_valid_oidvector());
+                    }
+                    Ok(())
+                };
+                out__
+            }?;
+            let values = (unsafe {
+                core::slice::from_raw_parts(
                     (p.add(1) as *const types_core::Oid),
                     (v.dim1.max(0) as usize),
-                );
-                Ok((v, values))
-            })()
-        } {
-            Ok(v__) => v__,
-            Err(err__) => return fail(e__, err__.into()),
-        };
-        let cmp = nbt_compare::btoidvectorcmp(a, a_values, b, b_values);
-        ok(((cmp != 0) as i64))
-    }
+                )
+            });
+            Ok((v, values))
+        })()
+    } {
+        Ok(v__) => v__,
+        Err(err__) => return fail(e__, err__.into()),
+    };
+    let cmp = nbt_compare::btoidvectorcmp(a, a_values, b, b_values);
+    ok(((cmp != 0) as i64))
 }
 
 pub extern "C-unwind" fn oidvectorlt(e__: *mut ErrSlot, a0__: View, a1__: View) -> Ret {
-    unsafe {
-        let (a, a_values) = match {
-            (|| -> types_error::PgResult<(&'_ types_array::oidvector, &'_ [types_core::Oid])> {
-                let p = ((a0__.ptr as usize) as *const types_array::oidvector);
-                let v = &*p;
-                nbt_compare::check_valid_oidvector(v)?;
-                {
-                    let out__: types_error::PgResult<()> = {
-                        let varsize =
-                            datum::varlena::VarlenaRef::from_ptr((p as *const u8)).varsize();
-                        if !types_array::vector_dim1_fits(
-                            varsize,
-                            v.dim1,
-                            core::mem::size_of::<types_core::Oid>(),
-                        ) {
-                            return Err(nbt_compare::not_valid_oidvector());
-                        }
-                        Ok(())
-                    };
-                    out__
-                }?;
-                let values = core::slice::from_raw_parts(
+    let (a, a_values) = match {
+        (|| -> types_error::PgResult<(&'_ types_array::oidvector, &'_ [types_core::Oid])> {
+            let p = ((a0__.ptr as usize) as *const types_array::oidvector);
+            let v = (unsafe { &*p });
+            nbt_compare::check_valid_oidvector(v)?;
+            {
+                let out__: types_error::PgResult<()> = {
+                    let varsize = (unsafe {
+                        datum::varlena::VarlenaRef::from_ptr((p as *const u8)).varsize()
+                    });
+                    if !types_array::vector_dim1_fits(
+                        varsize,
+                        v.dim1,
+                        core::mem::size_of::<types_core::Oid>(),
+                    ) {
+                        return Err(nbt_compare::not_valid_oidvector());
+                    }
+                    Ok(())
+                };
+                out__
+            }?;
+            let values = (unsafe {
+                core::slice::from_raw_parts(
                     (p.add(1) as *const types_core::Oid),
                     (v.dim1.max(0) as usize),
-                );
-                Ok((v, values))
-            })()
-        } {
-            Ok(v__) => v__,
-            Err(err__) => return fail(e__, err__.into()),
-        };
-        let (b, b_values) = match {
-            (|| -> types_error::PgResult<(&'_ types_array::oidvector, &'_ [types_core::Oid])> {
-                let p = ((a1__.ptr as usize) as *const types_array::oidvector);
-                let v = &*p;
-                nbt_compare::check_valid_oidvector(v)?;
-                {
-                    let out__: types_error::PgResult<()> = {
-                        let varsize =
-                            datum::varlena::VarlenaRef::from_ptr((p as *const u8)).varsize();
-                        if !types_array::vector_dim1_fits(
-                            varsize,
-                            v.dim1,
-                            core::mem::size_of::<types_core::Oid>(),
-                        ) {
-                            return Err(nbt_compare::not_valid_oidvector());
-                        }
-                        Ok(())
-                    };
-                    out__
-                }?;
-                let values = core::slice::from_raw_parts(
+                )
+            });
+            Ok((v, values))
+        })()
+    } {
+        Ok(v__) => v__,
+        Err(err__) => return fail(e__, err__.into()),
+    };
+    let (b, b_values) = match {
+        (|| -> types_error::PgResult<(&'_ types_array::oidvector, &'_ [types_core::Oid])> {
+            let p = ((a1__.ptr as usize) as *const types_array::oidvector);
+            let v = (unsafe { &*p });
+            nbt_compare::check_valid_oidvector(v)?;
+            {
+                let out__: types_error::PgResult<()> = {
+                    let varsize = (unsafe {
+                        datum::varlena::VarlenaRef::from_ptr((p as *const u8)).varsize()
+                    });
+                    if !types_array::vector_dim1_fits(
+                        varsize,
+                        v.dim1,
+                        core::mem::size_of::<types_core::Oid>(),
+                    ) {
+                        return Err(nbt_compare::not_valid_oidvector());
+                    }
+                    Ok(())
+                };
+                out__
+            }?;
+            let values = (unsafe {
+                core::slice::from_raw_parts(
                     (p.add(1) as *const types_core::Oid),
                     (v.dim1.max(0) as usize),
-                );
-                Ok((v, values))
-            })()
-        } {
-            Ok(v__) => v__,
-            Err(err__) => return fail(e__, err__.into()),
-        };
-        let cmp = nbt_compare::btoidvectorcmp(a, a_values, b, b_values);
-        ok(((cmp < 0) as i64))
-    }
+                )
+            });
+            Ok((v, values))
+        })()
+    } {
+        Ok(v__) => v__,
+        Err(err__) => return fail(e__, err__.into()),
+    };
+    let cmp = nbt_compare::btoidvectorcmp(a, a_values, b, b_values);
+    ok(((cmp < 0) as i64))
 }
 
 pub extern "C-unwind" fn oidvectorle(e__: *mut ErrSlot, a0__: View, a1__: View) -> Ret {
-    unsafe {
-        let (a, a_values) = match {
-            (|| -> types_error::PgResult<(&'_ types_array::oidvector, &'_ [types_core::Oid])> {
-                let p = ((a0__.ptr as usize) as *const types_array::oidvector);
-                let v = &*p;
-                nbt_compare::check_valid_oidvector(v)?;
-                {
-                    let out__: types_error::PgResult<()> = {
-                        let varsize =
-                            datum::varlena::VarlenaRef::from_ptr((p as *const u8)).varsize();
-                        if !types_array::vector_dim1_fits(
-                            varsize,
-                            v.dim1,
-                            core::mem::size_of::<types_core::Oid>(),
-                        ) {
-                            return Err(nbt_compare::not_valid_oidvector());
-                        }
-                        Ok(())
-                    };
-                    out__
-                }?;
-                let values = core::slice::from_raw_parts(
+    let (a, a_values) = match {
+        (|| -> types_error::PgResult<(&'_ types_array::oidvector, &'_ [types_core::Oid])> {
+            let p = ((a0__.ptr as usize) as *const types_array::oidvector);
+            let v = (unsafe { &*p });
+            nbt_compare::check_valid_oidvector(v)?;
+            {
+                let out__: types_error::PgResult<()> = {
+                    let varsize = (unsafe {
+                        datum::varlena::VarlenaRef::from_ptr((p as *const u8)).varsize()
+                    });
+                    if !types_array::vector_dim1_fits(
+                        varsize,
+                        v.dim1,
+                        core::mem::size_of::<types_core::Oid>(),
+                    ) {
+                        return Err(nbt_compare::not_valid_oidvector());
+                    }
+                    Ok(())
+                };
+                out__
+            }?;
+            let values = (unsafe {
+                core::slice::from_raw_parts(
                     (p.add(1) as *const types_core::Oid),
                     (v.dim1.max(0) as usize),
-                );
-                Ok((v, values))
-            })()
-        } {
-            Ok(v__) => v__,
-            Err(err__) => return fail(e__, err__.into()),
-        };
-        let (b, b_values) = match {
-            (|| -> types_error::PgResult<(&'_ types_array::oidvector, &'_ [types_core::Oid])> {
-                let p = ((a1__.ptr as usize) as *const types_array::oidvector);
-                let v = &*p;
-                nbt_compare::check_valid_oidvector(v)?;
-                {
-                    let out__: types_error::PgResult<()> = {
-                        let varsize =
-                            datum::varlena::VarlenaRef::from_ptr((p as *const u8)).varsize();
-                        if !types_array::vector_dim1_fits(
-                            varsize,
-                            v.dim1,
-                            core::mem::size_of::<types_core::Oid>(),
-                        ) {
-                            return Err(nbt_compare::not_valid_oidvector());
-                        }
-                        Ok(())
-                    };
-                    out__
-                }?;
-                let values = core::slice::from_raw_parts(
+                )
+            });
+            Ok((v, values))
+        })()
+    } {
+        Ok(v__) => v__,
+        Err(err__) => return fail(e__, err__.into()),
+    };
+    let (b, b_values) = match {
+        (|| -> types_error::PgResult<(&'_ types_array::oidvector, &'_ [types_core::Oid])> {
+            let p = ((a1__.ptr as usize) as *const types_array::oidvector);
+            let v = (unsafe { &*p });
+            nbt_compare::check_valid_oidvector(v)?;
+            {
+                let out__: types_error::PgResult<()> = {
+                    let varsize = (unsafe {
+                        datum::varlena::VarlenaRef::from_ptr((p as *const u8)).varsize()
+                    });
+                    if !types_array::vector_dim1_fits(
+                        varsize,
+                        v.dim1,
+                        core::mem::size_of::<types_core::Oid>(),
+                    ) {
+                        return Err(nbt_compare::not_valid_oidvector());
+                    }
+                    Ok(())
+                };
+                out__
+            }?;
+            let values = (unsafe {
+                core::slice::from_raw_parts(
                     (p.add(1) as *const types_core::Oid),
                     (v.dim1.max(0) as usize),
-                );
-                Ok((v, values))
-            })()
-        } {
-            Ok(v__) => v__,
-            Err(err__) => return fail(e__, err__.into()),
-        };
-        let cmp = nbt_compare::btoidvectorcmp(a, a_values, b, b_values);
-        ok(((cmp <= 0) as i64))
-    }
+                )
+            });
+            Ok((v, values))
+        })()
+    } {
+        Ok(v__) => v__,
+        Err(err__) => return fail(e__, err__.into()),
+    };
+    let cmp = nbt_compare::btoidvectorcmp(a, a_values, b, b_values);
+    ok(((cmp <= 0) as i64))
 }
 
 pub extern "C-unwind" fn oidvectoreq(e__: *mut ErrSlot, a0__: View, a1__: View) -> Ret {
-    unsafe {
-        let (_, av) = match {
-            (|| -> types_error::PgResult<(&'_ types_array::oidvector, &'_ [types_core::Oid])> {
-                let p = ((a0__.ptr as usize) as *const types_array::oidvector);
-                let v = &*p;
-                nbt_compare::check_valid_oidvector(v)?;
-                {
-                    let out__: types_error::PgResult<()> = {
-                        let varsize =
-                            datum::varlena::VarlenaRef::from_ptr((p as *const u8)).varsize();
-                        if !types_array::vector_dim1_fits(
-                            varsize,
-                            v.dim1,
-                            core::mem::size_of::<types_core::Oid>(),
-                        ) {
-                            return Err(nbt_compare::not_valid_oidvector());
-                        }
-                        Ok(())
-                    };
-                    out__
-                }?;
-                let values = core::slice::from_raw_parts(
+    let (_, av) = match {
+        (|| -> types_error::PgResult<(&'_ types_array::oidvector, &'_ [types_core::Oid])> {
+            let p = ((a0__.ptr as usize) as *const types_array::oidvector);
+            let v = (unsafe { &*p });
+            nbt_compare::check_valid_oidvector(v)?;
+            {
+                let out__: types_error::PgResult<()> = {
+                    let varsize = (unsafe {
+                        datum::varlena::VarlenaRef::from_ptr((p as *const u8)).varsize()
+                    });
+                    if !types_array::vector_dim1_fits(
+                        varsize,
+                        v.dim1,
+                        core::mem::size_of::<types_core::Oid>(),
+                    ) {
+                        return Err(nbt_compare::not_valid_oidvector());
+                    }
+                    Ok(())
+                };
+                out__
+            }?;
+            let values = (unsafe {
+                core::slice::from_raw_parts(
                     (p.add(1) as *const types_core::Oid),
                     (v.dim1.max(0) as usize),
-                );
-                Ok((v, values))
-            })()
-        } {
-            Ok(v__) => v__,
-            Err(err__) => return fail(e__, err__.into()),
-        };
-        let (_, bv) = match {
-            (|| -> types_error::PgResult<(&'_ types_array::oidvector, &'_ [types_core::Oid])> {
-                let p = ((a1__.ptr as usize) as *const types_array::oidvector);
-                let v = &*p;
-                nbt_compare::check_valid_oidvector(v)?;
-                {
-                    let out__: types_error::PgResult<()> = {
-                        let varsize =
-                            datum::varlena::VarlenaRef::from_ptr((p as *const u8)).varsize();
-                        if !types_array::vector_dim1_fits(
-                            varsize,
-                            v.dim1,
-                            core::mem::size_of::<types_core::Oid>(),
-                        ) {
-                            return Err(nbt_compare::not_valid_oidvector());
-                        }
-                        Ok(())
-                    };
-                    out__
-                }?;
-                let values = core::slice::from_raw_parts(
+                )
+            });
+            Ok((v, values))
+        })()
+    } {
+        Ok(v__) => v__,
+        Err(err__) => return fail(e__, err__.into()),
+    };
+    let (_, bv) = match {
+        (|| -> types_error::PgResult<(&'_ types_array::oidvector, &'_ [types_core::Oid])> {
+            let p = ((a1__.ptr as usize) as *const types_array::oidvector);
+            let v = (unsafe { &*p });
+            nbt_compare::check_valid_oidvector(v)?;
+            {
+                let out__: types_error::PgResult<()> = {
+                    let varsize = (unsafe {
+                        datum::varlena::VarlenaRef::from_ptr((p as *const u8)).varsize()
+                    });
+                    if !types_array::vector_dim1_fits(
+                        varsize,
+                        v.dim1,
+                        core::mem::size_of::<types_core::Oid>(),
+                    ) {
+                        return Err(nbt_compare::not_valid_oidvector());
+                    }
+                    Ok(())
+                };
+                out__
+            }?;
+            let values = (unsafe {
+                core::slice::from_raw_parts(
                     (p.add(1) as *const types_core::Oid),
                     (v.dim1.max(0) as usize),
-                );
-                Ok((v, values))
-            })()
-        } {
-            Ok(v__) => v__,
-            Err(err__) => return fail(e__, err__.into()),
-        };
-        let _ = (a0__, a1__);
-        ok(((av == bv) as i64))
-    }
+                )
+            });
+            Ok((v, values))
+        })()
+    } {
+        Ok(v__) => v__,
+        Err(err__) => return fail(e__, err__.into()),
+    };
+    let _ = (a0__, a1__);
+    ok(((av == bv) as i64))
 }
 
 pub extern "C-unwind" fn oidvectorge(e__: *mut ErrSlot, a0__: View, a1__: View) -> Ret {
-    unsafe {
-        let (a, a_values) = match {
-            (|| -> types_error::PgResult<(&'_ types_array::oidvector, &'_ [types_core::Oid])> {
-                let p = ((a0__.ptr as usize) as *const types_array::oidvector);
-                let v = &*p;
-                nbt_compare::check_valid_oidvector(v)?;
-                {
-                    let out__: types_error::PgResult<()> = {
-                        let varsize =
-                            datum::varlena::VarlenaRef::from_ptr((p as *const u8)).varsize();
-                        if !types_array::vector_dim1_fits(
-                            varsize,
-                            v.dim1,
-                            core::mem::size_of::<types_core::Oid>(),
-                        ) {
-                            return Err(nbt_compare::not_valid_oidvector());
-                        }
-                        Ok(())
-                    };
-                    out__
-                }?;
-                let values = core::slice::from_raw_parts(
+    let (a, a_values) = match {
+        (|| -> types_error::PgResult<(&'_ types_array::oidvector, &'_ [types_core::Oid])> {
+            let p = ((a0__.ptr as usize) as *const types_array::oidvector);
+            let v = (unsafe { &*p });
+            nbt_compare::check_valid_oidvector(v)?;
+            {
+                let out__: types_error::PgResult<()> = {
+                    let varsize = (unsafe {
+                        datum::varlena::VarlenaRef::from_ptr((p as *const u8)).varsize()
+                    });
+                    if !types_array::vector_dim1_fits(
+                        varsize,
+                        v.dim1,
+                        core::mem::size_of::<types_core::Oid>(),
+                    ) {
+                        return Err(nbt_compare::not_valid_oidvector());
+                    }
+                    Ok(())
+                };
+                out__
+            }?;
+            let values = (unsafe {
+                core::slice::from_raw_parts(
                     (p.add(1) as *const types_core::Oid),
                     (v.dim1.max(0) as usize),
-                );
-                Ok((v, values))
-            })()
-        } {
-            Ok(v__) => v__,
-            Err(err__) => return fail(e__, err__.into()),
-        };
-        let (b, b_values) = match {
-            (|| -> types_error::PgResult<(&'_ types_array::oidvector, &'_ [types_core::Oid])> {
-                let p = ((a1__.ptr as usize) as *const types_array::oidvector);
-                let v = &*p;
-                nbt_compare::check_valid_oidvector(v)?;
-                {
-                    let out__: types_error::PgResult<()> = {
-                        let varsize =
-                            datum::varlena::VarlenaRef::from_ptr((p as *const u8)).varsize();
-                        if !types_array::vector_dim1_fits(
-                            varsize,
-                            v.dim1,
-                            core::mem::size_of::<types_core::Oid>(),
-                        ) {
-                            return Err(nbt_compare::not_valid_oidvector());
-                        }
-                        Ok(())
-                    };
-                    out__
-                }?;
-                let values = core::slice::from_raw_parts(
+                )
+            });
+            Ok((v, values))
+        })()
+    } {
+        Ok(v__) => v__,
+        Err(err__) => return fail(e__, err__.into()),
+    };
+    let (b, b_values) = match {
+        (|| -> types_error::PgResult<(&'_ types_array::oidvector, &'_ [types_core::Oid])> {
+            let p = ((a1__.ptr as usize) as *const types_array::oidvector);
+            let v = (unsafe { &*p });
+            nbt_compare::check_valid_oidvector(v)?;
+            {
+                let out__: types_error::PgResult<()> = {
+                    let varsize = (unsafe {
+                        datum::varlena::VarlenaRef::from_ptr((p as *const u8)).varsize()
+                    });
+                    if !types_array::vector_dim1_fits(
+                        varsize,
+                        v.dim1,
+                        core::mem::size_of::<types_core::Oid>(),
+                    ) {
+                        return Err(nbt_compare::not_valid_oidvector());
+                    }
+                    Ok(())
+                };
+                out__
+            }?;
+            let values = (unsafe {
+                core::slice::from_raw_parts(
                     (p.add(1) as *const types_core::Oid),
                     (v.dim1.max(0) as usize),
-                );
-                Ok((v, values))
-            })()
-        } {
-            Ok(v__) => v__,
-            Err(err__) => return fail(e__, err__.into()),
-        };
-        let cmp = nbt_compare::btoidvectorcmp(a, a_values, b, b_values);
-        ok(((cmp >= 0) as i64))
-    }
+                )
+            });
+            Ok((v, values))
+        })()
+    } {
+        Ok(v__) => v__,
+        Err(err__) => return fail(e__, err__.into()),
+    };
+    let cmp = nbt_compare::btoidvectorcmp(a, a_values, b, b_values);
+    ok(((cmp >= 0) as i64))
 }
 
 pub extern "C-unwind" fn oidvectorgt(e__: *mut ErrSlot, a0__: View, a1__: View) -> Ret {
-    unsafe {
-        let (a, a_values) = match {
-            (|| -> types_error::PgResult<(&'_ types_array::oidvector, &'_ [types_core::Oid])> {
-                let p = ((a0__.ptr as usize) as *const types_array::oidvector);
-                let v = &*p;
-                nbt_compare::check_valid_oidvector(v)?;
-                {
-                    let out__: types_error::PgResult<()> = {
-                        let varsize =
-                            datum::varlena::VarlenaRef::from_ptr((p as *const u8)).varsize();
-                        if !types_array::vector_dim1_fits(
-                            varsize,
-                            v.dim1,
-                            core::mem::size_of::<types_core::Oid>(),
-                        ) {
-                            return Err(nbt_compare::not_valid_oidvector());
-                        }
-                        Ok(())
-                    };
-                    out__
-                }?;
-                let values = core::slice::from_raw_parts(
+    let (a, a_values) = match {
+        (|| -> types_error::PgResult<(&'_ types_array::oidvector, &'_ [types_core::Oid])> {
+            let p = ((a0__.ptr as usize) as *const types_array::oidvector);
+            let v = (unsafe { &*p });
+            nbt_compare::check_valid_oidvector(v)?;
+            {
+                let out__: types_error::PgResult<()> = {
+                    let varsize = (unsafe {
+                        datum::varlena::VarlenaRef::from_ptr((p as *const u8)).varsize()
+                    });
+                    if !types_array::vector_dim1_fits(
+                        varsize,
+                        v.dim1,
+                        core::mem::size_of::<types_core::Oid>(),
+                    ) {
+                        return Err(nbt_compare::not_valid_oidvector());
+                    }
+                    Ok(())
+                };
+                out__
+            }?;
+            let values = (unsafe {
+                core::slice::from_raw_parts(
                     (p.add(1) as *const types_core::Oid),
                     (v.dim1.max(0) as usize),
-                );
-                Ok((v, values))
-            })()
-        } {
-            Ok(v__) => v__,
-            Err(err__) => return fail(e__, err__.into()),
-        };
-        let (b, b_values) = match {
-            (|| -> types_error::PgResult<(&'_ types_array::oidvector, &'_ [types_core::Oid])> {
-                let p = ((a1__.ptr as usize) as *const types_array::oidvector);
-                let v = &*p;
-                nbt_compare::check_valid_oidvector(v)?;
-                {
-                    let out__: types_error::PgResult<()> = {
-                        let varsize =
-                            datum::varlena::VarlenaRef::from_ptr((p as *const u8)).varsize();
-                        if !types_array::vector_dim1_fits(
-                            varsize,
-                            v.dim1,
-                            core::mem::size_of::<types_core::Oid>(),
-                        ) {
-                            return Err(nbt_compare::not_valid_oidvector());
-                        }
-                        Ok(())
-                    };
-                    out__
-                }?;
-                let values = core::slice::from_raw_parts(
+                )
+            });
+            Ok((v, values))
+        })()
+    } {
+        Ok(v__) => v__,
+        Err(err__) => return fail(e__, err__.into()),
+    };
+    let (b, b_values) = match {
+        (|| -> types_error::PgResult<(&'_ types_array::oidvector, &'_ [types_core::Oid])> {
+            let p = ((a1__.ptr as usize) as *const types_array::oidvector);
+            let v = (unsafe { &*p });
+            nbt_compare::check_valid_oidvector(v)?;
+            {
+                let out__: types_error::PgResult<()> = {
+                    let varsize = (unsafe {
+                        datum::varlena::VarlenaRef::from_ptr((p as *const u8)).varsize()
+                    });
+                    if !types_array::vector_dim1_fits(
+                        varsize,
+                        v.dim1,
+                        core::mem::size_of::<types_core::Oid>(),
+                    ) {
+                        return Err(nbt_compare::not_valid_oidvector());
+                    }
+                    Ok(())
+                };
+                out__
+            }?;
+            let values = (unsafe {
+                core::slice::from_raw_parts(
                     (p.add(1) as *const types_core::Oid),
                     (v.dim1.max(0) as usize),
-                );
-                Ok((v, values))
-            })()
-        } {
-            Ok(v__) => v__,
-            Err(err__) => return fail(e__, err__.into()),
-        };
-        let cmp = nbt_compare::btoidvectorcmp(a, a_values, b, b_values);
-        ok(((cmp > 0) as i64))
-    }
+                )
+            });
+            Ok((v, values))
+        })()
+    } {
+        Ok(v__) => v__,
+        Err(err__) => return fail(e__, err__.into()),
+    };
+    let cmp = nbt_compare::btoidvectorcmp(a, a_values, b, b_values);
+    ok(((cmp > 0) as i64))
 }
 
 pub extern "C-unwind" fn network_masklen(e__: *mut ErrSlot, a0__: View) -> Ret {
-    unsafe {
-        ok((({
-            let out__: adt_network::InetRef<'_> = {
-                let pv = (unsafe { ::fmgr::PackedVarlena::from_ptr(a0__.ptr) });
-                adt_network::InetRef::from_payload(pv.data())
-            };
-            out__
-        }
-        .bits as i32) as i64))
+    ok((({
+        let out__: adt_network::InetRef<'_> = {
+            let pv = (unsafe { ::fmgr::PackedVarlena::from_ptr(a0__.ptr) });
+            adt_network::InetRef::from_payload(pv.data())
+        };
+        out__
     }
+    .bits as i32) as i64))
 }
 
 pub extern "C-unwind" fn dist_lp(e__: *mut ErrSlot, a0__: View, a1__: View) -> Ret {
-    unsafe {
-        let a = {
-            let out__: types_core::geo::LINE =
-                { types_core::geo::LINE::from_datum_bytes(a0__.bytes()) };
-            out__
+    let a = {
+        let out__: types_core::geo::LINE =
+            { types_core::geo::LINE::from_datum_bytes(a0__.bytes()) };
+        out__
+    };
+    let b = {
+        let out__: types_core::geo::Point =
+            { types_core::geo::Point::from_datum_bytes(a1__.bytes()) };
+        out__
+    };
+    match {
+        let out__: types_error::PgResult<datum::Datum> = {
+            Ok(datum::Datum::from_f64(
+                match adt_geo::proximity::dist_lp(&a, &b) {
+                    Ok(v__) => v__,
+                    Err(err__) => return fail(e__, err__.into()),
+                },
+            ))
         };
-        let b = {
-            let out__: types_core::geo::Point =
-                { types_core::geo::Point::from_datum_bytes(a1__.bytes()) };
-            out__
-        };
-        match {
-            let out__: types_error::PgResult<datum::Datum> = {
-                Ok(datum::Datum::from_f64(
-                    match adt_geo::proximity::dist_lp(&a, &b) {
-                        Ok(v__) => v__,
-                        Err(err__) => return fail(e__, err__.into()),
-                    },
-                ))
-            };
-            out__
-        } {
-            Ok(d__) => ok((d__.as_f64().to_bits() as i64)),
-            Err(err__) => fail(e__, err__.into()),
-        }
+        out__
+    } {
+        Ok(d__) => ok((d__.as_f64().to_bits() as i64)),
+        Err(err__) => fail(e__, err__.into()),
     }
 }
 
 pub extern "C-unwind" fn dist_ls(e__: *mut ErrSlot, a0__: View, a1__: View) -> Ret {
-    unsafe {
-        let a = {
-            let out__: types_core::geo::LINE =
-                { types_core::geo::LINE::from_datum_bytes(a0__.bytes()) };
-            out__
+    let a = {
+        let out__: types_core::geo::LINE =
+            { types_core::geo::LINE::from_datum_bytes(a0__.bytes()) };
+        out__
+    };
+    let b = {
+        let out__: types_core::geo::LSEG =
+            { types_core::geo::LSEG::from_datum_bytes(a1__.bytes()) };
+        out__
+    };
+    match {
+        let out__: types_error::PgResult<datum::Datum> = {
+            Ok(datum::Datum::from_f64(
+                match adt_geo::proximity::dist_ls(&a, &b) {
+                    Ok(v__) => v__,
+                    Err(err__) => return fail(e__, err__.into()),
+                },
+            ))
         };
-        let b = {
-            let out__: types_core::geo::LSEG =
-                { types_core::geo::LSEG::from_datum_bytes(a1__.bytes()) };
-            out__
-        };
-        match {
-            let out__: types_error::PgResult<datum::Datum> = {
-                Ok(datum::Datum::from_f64(
-                    match adt_geo::proximity::dist_ls(&a, &b) {
-                        Ok(v__) => v__,
-                        Err(err__) => return fail(e__, err__.into()),
-                    },
-                ))
-            };
-            out__
-        } {
-            Ok(d__) => ok((d__.as_f64().to_bits() as i64)),
-            Err(err__) => fail(e__, err__.into()),
-        }
+        out__
+    } {
+        Ok(d__) => ok((d__.as_f64().to_bits() as i64)),
+        Err(err__) => fail(e__, err__.into()),
     }
 }
 
 pub extern "C-unwind" fn network_family(e__: *mut ErrSlot, a0__: View) -> Ret {
-    unsafe {
-        ok((adt_network::network_family({
-            let out__: adt_network::InetRef<'_> = {
-                let pv = (unsafe { ::fmgr::PackedVarlena::from_ptr(a0__.ptr) });
-                adt_network::InetRef::from_payload(pv.data())
-            };
-            out__
-        }) as i64))
-    }
+    ok((adt_network::network_family({
+        let out__: adt_network::InetRef<'_> = {
+            let pv = (unsafe { ::fmgr::PackedVarlena::from_ptr(a0__.ptr) });
+            adt_network::InetRef::from_payload(pv.data())
+        };
+        out__
+    }) as i64))
 }
 
 pub extern "C-unwind" fn dist_pl(e__: *mut ErrSlot, a0__: View, a1__: View) -> Ret {
-    unsafe {
-        let a = {
-            let out__: types_core::geo::Point =
-                { types_core::geo::Point::from_datum_bytes(a0__.bytes()) };
-            out__
+    let a = {
+        let out__: types_core::geo::Point =
+            { types_core::geo::Point::from_datum_bytes(a0__.bytes()) };
+        out__
+    };
+    let b = {
+        let out__: types_core::geo::LINE =
+            { types_core::geo::LINE::from_datum_bytes(a1__.bytes()) };
+        out__
+    };
+    match {
+        let out__: types_error::PgResult<datum::Datum> = {
+            Ok(datum::Datum::from_f64(
+                match adt_geo::proximity::dist_pl(&a, &b) {
+                    Ok(v__) => v__,
+                    Err(err__) => return fail(e__, err__.into()),
+                },
+            ))
         };
-        let b = {
-            let out__: types_core::geo::LINE =
-                { types_core::geo::LINE::from_datum_bytes(a1__.bytes()) };
-            out__
-        };
-        match {
-            let out__: types_error::PgResult<datum::Datum> = {
-                Ok(datum::Datum::from_f64(
-                    match adt_geo::proximity::dist_pl(&a, &b) {
-                        Ok(v__) => v__,
-                        Err(err__) => return fail(e__, err__.into()),
-                    },
-                ))
-            };
-            out__
-        } {
-            Ok(d__) => ok((d__.as_f64().to_bits() as i64)),
-            Err(err__) => fail(e__, err__.into()),
-        }
+        out__
+    } {
+        Ok(d__) => ok((d__.as_f64().to_bits() as i64)),
+        Err(err__) => fail(e__, err__.into()),
     }
 }
 
 pub extern "C-unwind" fn dist_sl(e__: *mut ErrSlot, a0__: View, a1__: View) -> Ret {
-    unsafe {
-        let a = {
-            let out__: types_core::geo::LSEG =
-                { types_core::geo::LSEG::from_datum_bytes(a0__.bytes()) };
-            out__
+    let a = {
+        let out__: types_core::geo::LSEG =
+            { types_core::geo::LSEG::from_datum_bytes(a0__.bytes()) };
+        out__
+    };
+    let b = {
+        let out__: types_core::geo::LINE =
+            { types_core::geo::LINE::from_datum_bytes(a1__.bytes()) };
+        out__
+    };
+    match {
+        let out__: types_error::PgResult<datum::Datum> = {
+            Ok(datum::Datum::from_f64(
+                match adt_geo::proximity::dist_sl(&a, &b) {
+                    Ok(v__) => v__,
+                    Err(err__) => return fail(e__, err__.into()),
+                },
+            ))
         };
-        let b = {
-            let out__: types_core::geo::LINE =
-                { types_core::geo::LINE::from_datum_bytes(a1__.bytes()) };
-            out__
-        };
-        match {
-            let out__: types_error::PgResult<datum::Datum> = {
-                Ok(datum::Datum::from_f64(
-                    match adt_geo::proximity::dist_sl(&a, &b) {
-                        Ok(v__) => v__,
-                        Err(err__) => return fail(e__, err__.into()),
-                    },
-                ))
-            };
-            out__
-        } {
-            Ok(d__) => ok((d__.as_f64().to_bits() as i64)),
-            Err(err__) => fail(e__, err__.into()),
-        }
+        out__
+    } {
+        Ok(d__) => ok((d__.as_f64().to_bits() as i64)),
+        Err(err__) => fail(e__, err__.into()),
     }
 }
 
 pub extern "C-unwind" fn dist_cpoly(e__: *mut ErrSlot, a0__: View, a1__: View) -> Ret {
-    unsafe {
-        let c = {
-            let out__: types_core::geo::CIRCLE =
-                { types_core::geo::CIRCLE::from_datum_bytes(a0__.bytes()) };
-            out__
-        };
-        let p = match {
-            (|| -> types_error::PgResult<adt_geo::PolyRef<'_>> {
-                Ok(adt_geo::PolyRef::from_payload({
-                    let out__: types_error::PgResult<&'_ [u8]> =
-                        { Ok((unsafe { ::fmgr::PackedVarlena::from_ptr(a1__.ptr) }).data()) };
-                    out__
-                }?))
-            })()
-        } {
-            Ok(v__) => v__,
-            Err(err__) => return fail(e__, err__.into()),
-        };
-        ok((match adt_geo::proximity::dist_cpoly(&c, &p) {
-            Ok(v__) => v__,
-            Err(err__) => return fail(e__, err__.into()),
-        }
-        .to_bits() as i64))
+    let c = {
+        let out__: types_core::geo::CIRCLE =
+            { types_core::geo::CIRCLE::from_datum_bytes(a0__.bytes()) };
+        out__
+    };
+    let p = match {
+        (|| -> types_error::PgResult<adt_geo::PolyRef<'_>> {
+            Ok(adt_geo::PolyRef::from_payload({
+                let out__: types_error::PgResult<&[u8]> =
+                    { Ok((unsafe { ::fmgr::PackedVarlena::from_ptr(a1__.ptr) }).data()) };
+                out__
+            }?))
+        })()
+    } {
+        Ok(v__) => v__,
+        Err(err__) => return fail(e__, err__.into()),
+    };
+    ok((match adt_geo::proximity::dist_cpoly(&c, &p) {
+        Ok(v__) => v__,
+        Err(err__) => return fail(e__, err__.into()),
     }
+    .to_bits() as i64))
 }
 
 pub extern "C-unwind" fn poly_distance(e__: *mut ErrSlot, a0__: View, a1__: View) -> Ret {
-    unsafe {
-        let a = match {
-            (|| -> types_error::PgResult<adt_geo::PolyRef<'_>> {
-                Ok(adt_geo::PolyRef::from_payload({
-                    let out__: types_error::PgResult<&'_ [u8]> =
-                        { Ok((unsafe { ::fmgr::PackedVarlena::from_ptr(a0__.ptr) }).data()) };
-                    out__
-                }?))
-            })()
-        } {
-            Ok(v__) => v__,
-            Err(err__) => return fail(e__, err__.into()),
-        };
-        let b = match {
-            (|| -> types_error::PgResult<adt_geo::PolyRef<'_>> {
-                Ok(adt_geo::PolyRef::from_payload({
-                    let out__: types_error::PgResult<&'_ [u8]> =
-                        { Ok((unsafe { ::fmgr::PackedVarlena::from_ptr(a1__.ptr) }).data()) };
-                    out__
-                }?))
-            })()
-        } {
-            Ok(v__) => v__,
-            Err(err__) => return fail(e__, err__.into()),
-        };
-        match match adt_geo::poly::poly_distance(&a, &b) {
-            Ok(v__) => v__,
-            Err(err__) => return fail(e__, err__.into()),
-        } {
-            Some(v) => ok((v.to_bits() as i64)),
-            None => null_ret(),
-        }
+    let a = match {
+        (|| -> types_error::PgResult<adt_geo::PolyRef<'_>> {
+            Ok(adt_geo::PolyRef::from_payload({
+                let out__: types_error::PgResult<&[u8]> =
+                    { Ok((unsafe { ::fmgr::PackedVarlena::from_ptr(a0__.ptr) }).data()) };
+                out__
+            }?))
+        })()
+    } {
+        Ok(v__) => v__,
+        Err(err__) => return fail(e__, err__.into()),
+    };
+    let b = match {
+        (|| -> types_error::PgResult<adt_geo::PolyRef<'_>> {
+            Ok(adt_geo::PolyRef::from_payload({
+                let out__: types_error::PgResult<&[u8]> =
+                    { Ok((unsafe { ::fmgr::PackedVarlena::from_ptr(a1__.ptr) }).data()) };
+                out__
+            }?))
+        })()
+    } {
+        Ok(v__) => v__,
+        Err(err__) => return fail(e__, err__.into()),
+    };
+    match match adt_geo::poly::poly_distance(&a, &b) {
+        Ok(v__) => v__,
+        Err(err__) => return fail(e__, err__.into()),
+    } {
+        Some(v) => ok((v.to_bits() as i64)),
+        None => null_ret(),
     }
 }
 
 pub extern "C-unwind" fn array_ndims(e__: *mut ErrSlot, a0__: View) -> Ret {
-    with_scratch(|mcx__| unsafe {
+    with_scratch(|mcx__| {
         let (ndim, _, _) = match {
-            (|| -> types_error::PgResult< (i32, [i32; arrayfuncs::foundation::MAXDIM], [i32; arrayfuncs::foundation::MAXDIM])> { if let Some(eah) = arrayfuncs::expanded::expanded_array(::datum::Datum::from_usize(a0__.ptr as usize)) { let eah = &*eah; return Ok((eah.ndims, eah.dims, eah.lbound)); } if let Some(img) = {  (|| -> Option<& [u8]> { let p = a0__.ptr; if ((*p & 0x03) != 0) { return None; } Some(core::slice::from_raw_parts(p, arrayfuncs::foundation::varsize_any(p))) })() } { return Ok(arrayfuncs::foundation::read_dims_lbounds(img)); } let img = {  let out__: types_error::PgResult< mcx::PgVec< '_, u8>> = { let p = a0__.ptr; let total = arrayfuncs::foundation::varsize_any(p); let raw = core::slice::from_raw_parts(p, total); detoast_seams::detoast_attr::call(mcx__, raw) }; out__ }?; Ok(arrayfuncs::foundation::read_dims_lbounds(&img)) })()
+            (|| -> types_error::PgResult< (i32, [i32; arrayfuncs::foundation::MAXDIM], [i32; arrayfuncs::foundation::MAXDIM], )> { if let Some(eah) = (unsafe { arrayfuncs::expanded::expanded_array(::datum::Datum::from_usize(a0__.ptr as usize)) }) { let eah = (unsafe { &*eah }); return Ok((eah.ndims, eah.dims, eah.lbound)); } if let Some(img) = {  (|| -> Option<& [u8]> { let p = a0__.ptr; if (unsafe { ((*p & 0x03) != 0) }) { return None; } Some((unsafe { core::slice::from_raw_parts(p, arrayfuncs::foundation::varsize_any(p)) })) })() } { return Ok(arrayfuncs::foundation::read_dims_lbounds(img)); } let img = {  let out__: types_error::PgResult< mcx::PgVec< '_, u8>> = { let p = a0__.ptr; let total = arrayfuncs::foundation::varsize_any(p); let raw = (unsafe { core::slice::from_raw_parts(p, total) }); detoast_seams::detoast_attr::call(mcx__, raw) }; out__ }?; Ok(arrayfuncs::foundation::read_dims_lbounds(&img)) })()
         } {
             Ok(v__) => v__,
             Err(err__) => return fail(e__, err__.into()),
@@ -2093,1265 +1963,1161 @@ pub extern "C-unwind" fn array_ndims(e__: *mut ErrSlot, a0__: View) -> Ret {
 }
 
 pub extern "C-unwind" fn hashoidvectorextended(e__: *mut ErrSlot, a0__: View, a1__: i64) -> Ret {
-    unsafe {
-        let b = match {
-            (|| -> types_error::PgResult<&[u8]> {
-                let p = ((a0__.ptr as usize) as *const types_array::oidvector);
-                let v = &*p;
-                nbt_compare::check_valid_oidvector(v)?;
-                {
-                    let out__: types_error::PgResult<()> = {
-                        let varsize =
-                            datum::varlena::VarlenaRef::from_ptr((p as *const u8)).varsize();
-                        if !types_array::vector_dim1_fits(
-                            varsize,
-                            v.dim1,
-                            core::mem::size_of::<types_core::Oid>(),
-                        ) {
-                            return Err(nbt_compare::not_valid_oidvector());
-                        }
-                        Ok(())
-                    };
-                    out__
-                }?;
-                Ok(core::slice::from_raw_parts(
+    let b = match {
+        (|| -> types_error::PgResult<&[u8]> {
+            let p = ((a0__.ptr as usize) as *const types_array::oidvector);
+            let v = (unsafe { &*p });
+            nbt_compare::check_valid_oidvector(v)?;
+            {
+                let out__: types_error::PgResult<()> = {
+                    let varsize = (unsafe {
+                        datum::varlena::VarlenaRef::from_ptr((p as *const u8)).varsize()
+                    });
+                    if !types_array::vector_dim1_fits(
+                        varsize,
+                        v.dim1,
+                        core::mem::size_of::<types_core::Oid>(),
+                    ) {
+                        return Err(nbt_compare::not_valid_oidvector());
+                    }
+                    Ok(())
+                };
+                out__
+            }?;
+            Ok((unsafe {
+                core::slice::from_raw_parts(
                     (p.add(1) as *const u8),
                     ((v.dim1.max(0) as usize) * core::mem::size_of::<types_core::Oid>()),
-                ))
-            })()
-        } {
-            Ok(v__) => v__,
-            Err(err__) => return fail(e__, err__.into()),
-        };
-        let seed = (a1__ as u64);
-        ok((hashfn::hash_bytes_extended(b, seed) as i64))
-    }
+                )
+            }))
+        })()
+    } {
+        Ok(v__) => v__,
+        Err(err__) => return fail(e__, err__.into()),
+    };
+    let seed = (a1__ as u64);
+    ok((hashfn::hash_bytes_extended(b, seed) as i64))
 }
 
 pub extern "C-unwind" fn hash_aclitem_extended(e__: *mut ErrSlot, a0__: View, a1__: i64) -> Ret {
-    unsafe {
-        let a = {
-            let out__: adt_acl::AclItem = {
-                let b = a0__.bytes();
-                let mut g = [0u8; 4];
-                let mut r_v__ = [0u8; 4];
-                let mut p = [0u8; 8];
-                g.copy_from_slice(&b[0..4]);
-                r_v__.copy_from_slice(&b[4..8]);
-                p.copy_from_slice(&b[8..16]);
-                adt_acl::AclItem {
-                    ai_grantee: u32::from_le_bytes(g),
-                    ai_grantor: u32::from_le_bytes(r_v__),
-                    ai_privs: u64::from_le_bytes(p),
-                }
-            };
-            out__
+    let a = {
+        let out__: adt_acl::AclItem = {
+            let b = a0__.bytes();
+            let mut g = [0u8; 4];
+            let mut r_v__ = [0u8; 4];
+            let mut p = [0u8; 8];
+            g.copy_from_slice(&b[0..4]);
+            r_v__.copy_from_slice(&b[4..8]);
+            p.copy_from_slice(&b[8..16]);
+            adt_acl::AclItem {
+                ai_grantee: u32::from_le_bytes(g),
+                ai_grantor: u32::from_le_bytes(r_v__),
+                ai_privs: u64::from_le_bytes(p),
+            }
         };
-        let seed = (a1__ as u64);
-        let sum = (a.ai_privs as u32)
-            .wrapping_add(a.ai_grantee)
-            .wrapping_add(a.ai_grantor);
-        let h = if (seed == 0) {
-            (sum as u64)
-        } else {
-            {
-                let out__: u64 = {
-                    let init: u32 = 0x9e37_79b9u32.wrapping_add(4).wrapping_add(3923095);
-                    let (mut a, mut b, mut c) = (init, init, init);
-                    if (seed != 0) {
-                        (a = a.wrapping_add(((seed >> 32) as u32)));
-                        (b = b.wrapping_add((seed as u32)));
-                        ((a, b, c) = {
-                            let out__: (u32, u32, u32) = {
-                                (a = a.wrapping_sub(c));
-                                (a ^= c.rotate_left(4));
-                                (c = c.wrapping_add(b));
-                                (b = b.wrapping_sub(a));
-                                (b ^= a.rotate_left(6));
-                                (a = a.wrapping_add(c));
-                                (c = c.wrapping_sub(b));
-                                (c ^= b.rotate_left(8));
-                                (b = b.wrapping_add(a));
-                                (a = a.wrapping_sub(c));
-                                (a ^= c.rotate_left(16));
-                                (c = c.wrapping_add(b));
-                                (b = b.wrapping_sub(a));
-                                (b ^= a.rotate_left(19));
-                                (a = a.wrapping_add(c));
-                                (c = c.wrapping_sub(b));
-                                (c ^= b.rotate_left(4));
-                                (b = b.wrapping_add(a));
-                                (a, b, c)
-                            };
-                            out__
-                        });
-                    }
-                    (a = a.wrapping_add(sum));
-                    let (_, b, c) = {
+        out__
+    };
+    let seed = (a1__ as u64);
+    let sum = (a.ai_privs as u32)
+        .wrapping_add(a.ai_grantee)
+        .wrapping_add(a.ai_grantor);
+    let h = if (seed == 0) {
+        (sum as u64)
+    } else {
+        {
+            let out__: u64 = {
+                let init: u32 = 0x9e37_79b9u32.wrapping_add(4).wrapping_add(3923095);
+                let (mut a, mut b, mut c) = (init, init, init);
+                if (seed != 0) {
+                    (a = a.wrapping_add(((seed >> 32) as u32)));
+                    (b = b.wrapping_add((seed as u32)));
+                    ((a, b, c) = {
                         let out__: (u32, u32, u32) = {
-                            (c ^= b);
-                            (c = c.wrapping_sub(b.rotate_left(14)));
-                            (a ^= c);
-                            (a = a.wrapping_sub(c.rotate_left(11)));
-                            (b ^= a);
-                            (b = b.wrapping_sub(a.rotate_left(25)));
-                            (c ^= b);
-                            (c = c.wrapping_sub(b.rotate_left(16)));
-                            (a ^= c);
-                            (a = a.wrapping_sub(c.rotate_left(4)));
-                            (b ^= a);
-                            (b = b.wrapping_sub(a.rotate_left(14)));
-                            (c ^= b);
-                            (c = c.wrapping_sub(b.rotate_left(24)));
+                            (a = a.wrapping_sub(c));
+                            (a ^= c.rotate_left(4));
+                            (c = c.wrapping_add(b));
+                            (b = b.wrapping_sub(a));
+                            (b ^= a.rotate_left(6));
+                            (a = a.wrapping_add(c));
+                            (c = c.wrapping_sub(b));
+                            (c ^= b.rotate_left(8));
+                            (b = b.wrapping_add(a));
+                            (a = a.wrapping_sub(c));
+                            (a ^= c.rotate_left(16));
+                            (c = c.wrapping_add(b));
+                            (b = b.wrapping_sub(a));
+                            (b ^= a.rotate_left(19));
+                            (a = a.wrapping_add(c));
+                            (c = c.wrapping_sub(b));
+                            (c ^= b.rotate_left(4));
+                            (b = b.wrapping_add(a));
                             (a, b, c)
                         };
                         out__
+                    });
+                }
+                (a = a.wrapping_add(sum));
+                let (_, b, c) = {
+                    let out__: (u32, u32, u32) = {
+                        (c ^= b);
+                        (c = c.wrapping_sub(b.rotate_left(14)));
+                        (a ^= c);
+                        (a = a.wrapping_sub(c.rotate_left(11)));
+                        (b ^= a);
+                        (b = b.wrapping_sub(a.rotate_left(25)));
+                        (c ^= b);
+                        (c = c.wrapping_sub(b.rotate_left(16)));
+                        (a ^= c);
+                        (a = a.wrapping_sub(c.rotate_left(4)));
+                        (b ^= a);
+                        (b = b.wrapping_sub(a.rotate_left(14)));
+                        (c ^= b);
+                        (c = c.wrapping_sub(b.rotate_left(24)));
+                        (a, b, c)
                     };
-                    (((b as u64) << 32) | (c as u64))
+                    out__
                 };
-                out__
-            }
-        };
-        ok((h as i64))
-    }
+                (((b as u64) << 32) | (c as u64))
+            };
+            out__
+        }
+    };
+    ok((h as i64))
 }
 
 pub extern "C-unwind" fn hashmacaddrextended(e__: *mut ErrSlot, a0__: View, a1__: i64) -> Ret {
-    unsafe {
-        let seed = (a1__ as u64);
-        ok((adt_mac::hashmacaddrextended(
-            &{
-                let out__: adt_mac::MacAddr = {
-                    let b = a0__.bytes();
-                    adt_mac::MacAddr::from_bytes([b[0], b[1], b[2], b[3], b[4], b[5]])
-                };
-                out__
-            },
-            seed,
-        ) as i64))
-    }
+    let seed = (a1__ as u64);
+    ok((adt_mac::hashmacaddrextended(
+        &{
+            let out__: adt_mac::MacAddr = {
+                let b = a0__.bytes();
+                adt_mac::MacAddr::from_bytes([b[0], b[1], b[2], b[3], b[4], b[5]])
+            };
+            out__
+        },
+        seed,
+    ) as i64))
 }
 
 pub extern "C-unwind" fn hashinetextended(e__: *mut ErrSlot, a0__: View, a1__: i64) -> Ret {
-    unsafe {
-        let seed = (a1__ as u64);
-        ok((adt_network::hashinet_bytes_extended(
-            {
-                let out__: adt_network::InetRef<'_> = {
-                    let pv = (unsafe { ::fmgr::PackedVarlena::from_ptr(a0__.ptr) });
-                    adt_network::InetRef::from_payload(pv.data())
-                };
-                out__
-            },
-            seed,
-        ) as i64))
-    }
+    let seed = (a1__ as u64);
+    ok((adt_network::hashinet_bytes_extended(
+        {
+            let out__: adt_network::InetRef<'_> = {
+                let pv = (unsafe { ::fmgr::PackedVarlena::from_ptr(a0__.ptr) });
+                adt_network::InetRef::from_payload(pv.data())
+            };
+            out__
+        },
+        seed,
+    ) as i64))
 }
 
 pub extern "C-unwind" fn hash_numeric_extended(e__: *mut ErrSlot, a0__: View, a1__: i64) -> Ret {
-    unsafe {
-        let num = match {
-            (|| -> types_error::PgResult<adt_numeric::Num<'_>> {
-                let payload = { a0__.bytes() };
-                Ok(adt_numeric::Num::from_payload(payload))
-            })()
-        } {
-            Ok(v__) => v__,
-            Err(err__) => return fail(e__, err__.into()),
-        };
-        let seed = (a1__ as u64);
-        ok((adt_numeric::hash_numeric_extended(num, seed) as i64))
-    }
+    let num = match {
+        (|| -> types_error::PgResult<adt_numeric::Num<'_>> {
+            let payload = { a0__.bytes() };
+            Ok(adt_numeric::Num::from_payload(payload))
+        })()
+    } {
+        Ok(v__) => v__,
+        Err(err__) => return fail(e__, err__.into()),
+    };
+    let seed = (a1__ as u64);
+    ok((adt_numeric::hash_numeric_extended(num, seed) as i64))
 }
 
 pub extern "C-unwind" fn hashmacaddr8extended(e__: *mut ErrSlot, a0__: View, a1__: i64) -> Ret {
-    unsafe {
-        let seed = (a1__ as u64);
-        ok((adt_mac8::hashmacaddr8extended(
-            &{
-                let out__: adt_mac8::MacAddr8 = {
-                    let b = a0__.bytes();
-                    adt_mac8::MacAddr8::from_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]])
-                };
-                out__
-            },
-            seed,
-        ) as i64))
-    }
+    let seed = (a1__ as u64);
+    ok((adt_mac8::hashmacaddr8extended(
+        &{
+            let out__: adt_mac8::MacAddr8 = {
+                let b = a0__.bytes();
+                adt_mac8::MacAddr8::from_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]])
+            };
+            out__
+        },
+        seed,
+    ) as i64))
 }
 
 pub extern "C-unwind" fn dist_polyc(e__: *mut ErrSlot, a0__: View, a1__: View) -> Ret {
-    unsafe {
-        let p = match {
-            (|| -> types_error::PgResult<adt_geo::PolyRef<'_>> {
-                Ok(adt_geo::PolyRef::from_payload({
-                    let out__: types_error::PgResult<&'_ [u8]> =
-                        { Ok((unsafe { ::fmgr::PackedVarlena::from_ptr(a0__.ptr) }).data()) };
-                    out__
-                }?))
-            })()
-        } {
-            Ok(v__) => v__,
-            Err(err__) => return fail(e__, err__.into()),
-        };
-        let c = {
-            let out__: types_core::geo::CIRCLE =
-                { types_core::geo::CIRCLE::from_datum_bytes(a1__.bytes()) };
-            out__
-        };
-        ok((match adt_geo::proximity::dist_polyc(&p, &c) {
-            Ok(v__) => v__,
-            Err(err__) => return fail(e__, err__.into()),
-        }
-        .to_bits() as i64))
+    let p = match {
+        (|| -> types_error::PgResult<adt_geo::PolyRef<'_>> {
+            Ok(adt_geo::PolyRef::from_payload({
+                let out__: types_error::PgResult<&[u8]> =
+                    { Ok((unsafe { ::fmgr::PackedVarlena::from_ptr(a0__.ptr) }).data()) };
+                out__
+            }?))
+        })()
+    } {
+        Ok(v__) => v__,
+        Err(err__) => return fail(e__, err__.into()),
+    };
+    let c = {
+        let out__: types_core::geo::CIRCLE =
+            { types_core::geo::CIRCLE::from_datum_bytes(a1__.bytes()) };
+        out__
+    };
+    ok((match adt_geo::proximity::dist_polyc(&p, &c) {
+        Ok(v__) => v__,
+        Err(err__) => return fail(e__, err__.into()),
     }
+    .to_bits() as i64))
 }
 
 pub extern "C-unwind" fn macaddr_eq(e__: *mut ErrSlot, a0__: View, a1__: View) -> Ret {
-    unsafe {
-        let a = {
-            let out__: adt_mac::MacAddr = {
-                let b = a0__.bytes();
-                adt_mac::MacAddr::from_bytes([b[0], b[1], b[2], b[3], b[4], b[5]])
-            };
-            out__
+    let a = {
+        let out__: adt_mac::MacAddr = {
+            let b = a0__.bytes();
+            adt_mac::MacAddr::from_bytes([b[0], b[1], b[2], b[3], b[4], b[5]])
         };
-        let b = {
-            let out__: adt_mac::MacAddr = {
-                let b = a1__.bytes();
-                adt_mac::MacAddr::from_bytes([b[0], b[1], b[2], b[3], b[4], b[5]])
-            };
-            out__
+        out__
+    };
+    let b = {
+        let out__: adt_mac::MacAddr = {
+            let b = a1__.bytes();
+            adt_mac::MacAddr::from_bytes([b[0], b[1], b[2], b[3], b[4], b[5]])
         };
-        ok((adt_mac::macaddr_eq(&a, &b) as i64))
-    }
+        out__
+    };
+    ok((adt_mac::macaddr_eq(&a, &b) as i64))
 }
 
 pub extern "C-unwind" fn macaddr_lt(e__: *mut ErrSlot, a0__: View, a1__: View) -> Ret {
-    unsafe {
-        let a = {
-            let out__: adt_mac::MacAddr = {
-                let b = a0__.bytes();
-                adt_mac::MacAddr::from_bytes([b[0], b[1], b[2], b[3], b[4], b[5]])
-            };
-            out__
+    let a = {
+        let out__: adt_mac::MacAddr = {
+            let b = a0__.bytes();
+            adt_mac::MacAddr::from_bytes([b[0], b[1], b[2], b[3], b[4], b[5]])
         };
-        let b = {
-            let out__: adt_mac::MacAddr = {
-                let b = a1__.bytes();
-                adt_mac::MacAddr::from_bytes([b[0], b[1], b[2], b[3], b[4], b[5]])
-            };
-            out__
+        out__
+    };
+    let b = {
+        let out__: adt_mac::MacAddr = {
+            let b = a1__.bytes();
+            adt_mac::MacAddr::from_bytes([b[0], b[1], b[2], b[3], b[4], b[5]])
         };
-        ok((adt_mac::macaddr_lt(&a, &b) as i64))
-    }
+        out__
+    };
+    ok((adt_mac::macaddr_lt(&a, &b) as i64))
 }
 
 pub extern "C-unwind" fn macaddr_le(e__: *mut ErrSlot, a0__: View, a1__: View) -> Ret {
-    unsafe {
-        let a = {
-            let out__: adt_mac::MacAddr = {
-                let b = a0__.bytes();
-                adt_mac::MacAddr::from_bytes([b[0], b[1], b[2], b[3], b[4], b[5]])
-            };
-            out__
+    let a = {
+        let out__: adt_mac::MacAddr = {
+            let b = a0__.bytes();
+            adt_mac::MacAddr::from_bytes([b[0], b[1], b[2], b[3], b[4], b[5]])
         };
-        let b = {
-            let out__: adt_mac::MacAddr = {
-                let b = a1__.bytes();
-                adt_mac::MacAddr::from_bytes([b[0], b[1], b[2], b[3], b[4], b[5]])
-            };
-            out__
+        out__
+    };
+    let b = {
+        let out__: adt_mac::MacAddr = {
+            let b = a1__.bytes();
+            adt_mac::MacAddr::from_bytes([b[0], b[1], b[2], b[3], b[4], b[5]])
         };
-        ok((adt_mac::macaddr_le(&a, &b) as i64))
-    }
+        out__
+    };
+    ok((adt_mac::macaddr_le(&a, &b) as i64))
 }
 
 pub extern "C-unwind" fn macaddr_gt(e__: *mut ErrSlot, a0__: View, a1__: View) -> Ret {
-    unsafe {
-        let a = {
-            let out__: adt_mac::MacAddr = {
-                let b = a0__.bytes();
-                adt_mac::MacAddr::from_bytes([b[0], b[1], b[2], b[3], b[4], b[5]])
-            };
-            out__
+    let a = {
+        let out__: adt_mac::MacAddr = {
+            let b = a0__.bytes();
+            adt_mac::MacAddr::from_bytes([b[0], b[1], b[2], b[3], b[4], b[5]])
         };
-        let b = {
-            let out__: adt_mac::MacAddr = {
-                let b = a1__.bytes();
-                adt_mac::MacAddr::from_bytes([b[0], b[1], b[2], b[3], b[4], b[5]])
-            };
-            out__
+        out__
+    };
+    let b = {
+        let out__: adt_mac::MacAddr = {
+            let b = a1__.bytes();
+            adt_mac::MacAddr::from_bytes([b[0], b[1], b[2], b[3], b[4], b[5]])
         };
-        ok((adt_mac::macaddr_gt(&a, &b) as i64))
-    }
+        out__
+    };
+    ok((adt_mac::macaddr_gt(&a, &b) as i64))
 }
 
 pub extern "C-unwind" fn macaddr_ge(e__: *mut ErrSlot, a0__: View, a1__: View) -> Ret {
-    unsafe {
-        let a = {
-            let out__: adt_mac::MacAddr = {
-                let b = a0__.bytes();
-                adt_mac::MacAddr::from_bytes([b[0], b[1], b[2], b[3], b[4], b[5]])
-            };
-            out__
+    let a = {
+        let out__: adt_mac::MacAddr = {
+            let b = a0__.bytes();
+            adt_mac::MacAddr::from_bytes([b[0], b[1], b[2], b[3], b[4], b[5]])
         };
-        let b = {
-            let out__: adt_mac::MacAddr = {
-                let b = a1__.bytes();
-                adt_mac::MacAddr::from_bytes([b[0], b[1], b[2], b[3], b[4], b[5]])
-            };
-            out__
+        out__
+    };
+    let b = {
+        let out__: adt_mac::MacAddr = {
+            let b = a1__.bytes();
+            adt_mac::MacAddr::from_bytes([b[0], b[1], b[2], b[3], b[4], b[5]])
         };
-        ok((adt_mac::macaddr_ge(&a, &b) as i64))
-    }
+        out__
+    };
+    ok((adt_mac::macaddr_ge(&a, &b) as i64))
 }
 
 pub extern "C-unwind" fn macaddr_ne(e__: *mut ErrSlot, a0__: View, a1__: View) -> Ret {
-    unsafe {
-        let a = {
-            let out__: adt_mac::MacAddr = {
-                let b = a0__.bytes();
-                adt_mac::MacAddr::from_bytes([b[0], b[1], b[2], b[3], b[4], b[5]])
-            };
-            out__
+    let a = {
+        let out__: adt_mac::MacAddr = {
+            let b = a0__.bytes();
+            adt_mac::MacAddr::from_bytes([b[0], b[1], b[2], b[3], b[4], b[5]])
         };
-        let b = {
-            let out__: adt_mac::MacAddr = {
-                let b = a1__.bytes();
-                adt_mac::MacAddr::from_bytes([b[0], b[1], b[2], b[3], b[4], b[5]])
-            };
-            out__
+        out__
+    };
+    let b = {
+        let out__: adt_mac::MacAddr = {
+            let b = a1__.bytes();
+            adt_mac::MacAddr::from_bytes([b[0], b[1], b[2], b[3], b[4], b[5]])
         };
-        ok((adt_mac::macaddr_ne(&a, &b) as i64))
-    }
+        out__
+    };
+    ok((adt_mac::macaddr_ne(&a, &b) as i64))
 }
 
 pub extern "C-unwind" fn macaddr_cmp(e__: *mut ErrSlot, a0__: View, a1__: View) -> Ret {
-    unsafe {
-        let a = {
-            let out__: adt_mac::MacAddr = {
-                let b = a0__.bytes();
-                adt_mac::MacAddr::from_bytes([b[0], b[1], b[2], b[3], b[4], b[5]])
-            };
-            out__
+    let a = {
+        let out__: adt_mac::MacAddr = {
+            let b = a0__.bytes();
+            adt_mac::MacAddr::from_bytes([b[0], b[1], b[2], b[3], b[4], b[5]])
         };
-        let b = {
-            let out__: adt_mac::MacAddr = {
-                let b = a1__.bytes();
-                adt_mac::MacAddr::from_bytes([b[0], b[1], b[2], b[3], b[4], b[5]])
-            };
-            out__
+        out__
+    };
+    let b = {
+        let out__: adt_mac::MacAddr = {
+            let b = a1__.bytes();
+            adt_mac::MacAddr::from_bytes([b[0], b[1], b[2], b[3], b[4], b[5]])
         };
-        ok((adt_mac::macaddr_cmp(&a, &b) as i64))
-    }
+        out__
+    };
+    ok((adt_mac::macaddr_cmp(&a, &b) as i64))
 }
 
 pub extern "C-unwind" fn network_eq(e__: *mut ErrSlot, a0__: View, a1__: View) -> Ret {
-    unsafe {
-        let a = {
-            let out__: adt_network::InetRef<'_> = {
-                let pv = (unsafe { ::fmgr::PackedVarlena::from_ptr(a0__.ptr) });
-                adt_network::InetRef::from_payload(pv.data())
-            };
-            out__
+    let a = {
+        let out__: adt_network::InetRef<'_> = {
+            let pv = (unsafe { ::fmgr::PackedVarlena::from_ptr(a0__.ptr) });
+            adt_network::InetRef::from_payload(pv.data())
         };
-        let b = {
-            let out__: adt_network::InetRef<'_> = {
-                let pv = (unsafe { ::fmgr::PackedVarlena::from_ptr(a1__.ptr) });
-                adt_network::InetRef::from_payload(pv.data())
-            };
-            out__
+        out__
+    };
+    let b = {
+        let out__: adt_network::InetRef<'_> = {
+            let pv = (unsafe { ::fmgr::PackedVarlena::from_ptr(a1__.ptr) });
+            adt_network::InetRef::from_payload(pv.data())
         };
-        ok(((adt_network::network_cmp_internal(a, b) == 0) as i64))
-    }
+        out__
+    };
+    ok(((adt_network::network_cmp_internal(a, b) == 0) as i64))
 }
 
 pub extern "C-unwind" fn network_lt(e__: *mut ErrSlot, a0__: View, a1__: View) -> Ret {
-    unsafe {
-        let a = {
-            let out__: adt_network::InetRef<'_> = {
-                let pv = (unsafe { ::fmgr::PackedVarlena::from_ptr(a0__.ptr) });
-                adt_network::InetRef::from_payload(pv.data())
-            };
-            out__
+    let a = {
+        let out__: adt_network::InetRef<'_> = {
+            let pv = (unsafe { ::fmgr::PackedVarlena::from_ptr(a0__.ptr) });
+            adt_network::InetRef::from_payload(pv.data())
         };
-        let b = {
-            let out__: adt_network::InetRef<'_> = {
-                let pv = (unsafe { ::fmgr::PackedVarlena::from_ptr(a1__.ptr) });
-                adt_network::InetRef::from_payload(pv.data())
-            };
-            out__
+        out__
+    };
+    let b = {
+        let out__: adt_network::InetRef<'_> = {
+            let pv = (unsafe { ::fmgr::PackedVarlena::from_ptr(a1__.ptr) });
+            adt_network::InetRef::from_payload(pv.data())
         };
-        ok(((adt_network::network_cmp_internal(a, b) < 0) as i64))
-    }
+        out__
+    };
+    ok(((adt_network::network_cmp_internal(a, b) < 0) as i64))
 }
 
 pub extern "C-unwind" fn network_le(e__: *mut ErrSlot, a0__: View, a1__: View) -> Ret {
-    unsafe {
-        let a = {
-            let out__: adt_network::InetRef<'_> = {
-                let pv = (unsafe { ::fmgr::PackedVarlena::from_ptr(a0__.ptr) });
-                adt_network::InetRef::from_payload(pv.data())
-            };
-            out__
+    let a = {
+        let out__: adt_network::InetRef<'_> = {
+            let pv = (unsafe { ::fmgr::PackedVarlena::from_ptr(a0__.ptr) });
+            adt_network::InetRef::from_payload(pv.data())
         };
-        let b = {
-            let out__: adt_network::InetRef<'_> = {
-                let pv = (unsafe { ::fmgr::PackedVarlena::from_ptr(a1__.ptr) });
-                adt_network::InetRef::from_payload(pv.data())
-            };
-            out__
+        out__
+    };
+    let b = {
+        let out__: adt_network::InetRef<'_> = {
+            let pv = (unsafe { ::fmgr::PackedVarlena::from_ptr(a1__.ptr) });
+            adt_network::InetRef::from_payload(pv.data())
         };
-        ok(((adt_network::network_cmp_internal(a, b) <= 0) as i64))
-    }
+        out__
+    };
+    ok(((adt_network::network_cmp_internal(a, b) <= 0) as i64))
 }
 
 pub extern "C-unwind" fn network_gt(e__: *mut ErrSlot, a0__: View, a1__: View) -> Ret {
-    unsafe {
-        let a = {
-            let out__: adt_network::InetRef<'_> = {
-                let pv = (unsafe { ::fmgr::PackedVarlena::from_ptr(a0__.ptr) });
-                adt_network::InetRef::from_payload(pv.data())
-            };
-            out__
+    let a = {
+        let out__: adt_network::InetRef<'_> = {
+            let pv = (unsafe { ::fmgr::PackedVarlena::from_ptr(a0__.ptr) });
+            adt_network::InetRef::from_payload(pv.data())
         };
-        let b = {
-            let out__: adt_network::InetRef<'_> = {
-                let pv = (unsafe { ::fmgr::PackedVarlena::from_ptr(a1__.ptr) });
-                adt_network::InetRef::from_payload(pv.data())
-            };
-            out__
+        out__
+    };
+    let b = {
+        let out__: adt_network::InetRef<'_> = {
+            let pv = (unsafe { ::fmgr::PackedVarlena::from_ptr(a1__.ptr) });
+            adt_network::InetRef::from_payload(pv.data())
         };
-        ok(((adt_network::network_cmp_internal(a, b) > 0) as i64))
-    }
+        out__
+    };
+    ok(((adt_network::network_cmp_internal(a, b) > 0) as i64))
 }
 
 pub extern "C-unwind" fn network_ge(e__: *mut ErrSlot, a0__: View, a1__: View) -> Ret {
-    unsafe {
-        let a = {
-            let out__: adt_network::InetRef<'_> = {
-                let pv = (unsafe { ::fmgr::PackedVarlena::from_ptr(a0__.ptr) });
-                adt_network::InetRef::from_payload(pv.data())
-            };
-            out__
+    let a = {
+        let out__: adt_network::InetRef<'_> = {
+            let pv = (unsafe { ::fmgr::PackedVarlena::from_ptr(a0__.ptr) });
+            adt_network::InetRef::from_payload(pv.data())
         };
-        let b = {
-            let out__: adt_network::InetRef<'_> = {
-                let pv = (unsafe { ::fmgr::PackedVarlena::from_ptr(a1__.ptr) });
-                adt_network::InetRef::from_payload(pv.data())
-            };
-            out__
+        out__
+    };
+    let b = {
+        let out__: adt_network::InetRef<'_> = {
+            let pv = (unsafe { ::fmgr::PackedVarlena::from_ptr(a1__.ptr) });
+            adt_network::InetRef::from_payload(pv.data())
         };
-        ok(((adt_network::network_cmp_internal(a, b) >= 0) as i64))
-    }
+        out__
+    };
+    ok(((adt_network::network_cmp_internal(a, b) >= 0) as i64))
 }
 
 pub extern "C-unwind" fn network_ne(e__: *mut ErrSlot, a0__: View, a1__: View) -> Ret {
-    unsafe {
-        let a = {
-            let out__: adt_network::InetRef<'_> = {
-                let pv = (unsafe { ::fmgr::PackedVarlena::from_ptr(a0__.ptr) });
-                adt_network::InetRef::from_payload(pv.data())
-            };
-            out__
+    let a = {
+        let out__: adt_network::InetRef<'_> = {
+            let pv = (unsafe { ::fmgr::PackedVarlena::from_ptr(a0__.ptr) });
+            adt_network::InetRef::from_payload(pv.data())
         };
-        let b = {
-            let out__: adt_network::InetRef<'_> = {
-                let pv = (unsafe { ::fmgr::PackedVarlena::from_ptr(a1__.ptr) });
-                adt_network::InetRef::from_payload(pv.data())
-            };
-            out__
+        out__
+    };
+    let b = {
+        let out__: adt_network::InetRef<'_> = {
+            let pv = (unsafe { ::fmgr::PackedVarlena::from_ptr(a1__.ptr) });
+            adt_network::InetRef::from_payload(pv.data())
         };
-        ok(((adt_network::network_cmp_internal(a, b) != 0) as i64))
-    }
+        out__
+    };
+    ok(((adt_network::network_cmp_internal(a, b) != 0) as i64))
 }
 
 pub extern "C-unwind" fn network_cmp(e__: *mut ErrSlot, a0__: View, a1__: View) -> Ret {
-    unsafe {
-        let a = {
-            let out__: adt_network::InetRef<'_> = {
-                let pv = (unsafe { ::fmgr::PackedVarlena::from_ptr(a0__.ptr) });
-                adt_network::InetRef::from_payload(pv.data())
-            };
-            out__
+    let a = {
+        let out__: adt_network::InetRef<'_> = {
+            let pv = (unsafe { ::fmgr::PackedVarlena::from_ptr(a0__.ptr) });
+            adt_network::InetRef::from_payload(pv.data())
         };
-        let b = {
-            let out__: adt_network::InetRef<'_> = {
-                let pv = (unsafe { ::fmgr::PackedVarlena::from_ptr(a1__.ptr) });
-                adt_network::InetRef::from_payload(pv.data())
-            };
-            out__
+        out__
+    };
+    let b = {
+        let out__: adt_network::InetRef<'_> = {
+            let pv = (unsafe { ::fmgr::PackedVarlena::from_ptr(a1__.ptr) });
+            adt_network::InetRef::from_payload(pv.data())
         };
-        ok((adt_network::network_cmp_internal(a, b) as i64))
-    }
+        out__
+    };
+    ok((adt_network::network_cmp_internal(a, b) as i64))
 }
 
 pub extern "C-unwind" fn network_sub(e__: *mut ErrSlot, a0__: View, a1__: View) -> Ret {
-    unsafe {
-        let a = {
-            let out__: adt_network::InetRef<'_> = {
-                let pv = (unsafe { ::fmgr::PackedVarlena::from_ptr(a0__.ptr) });
-                adt_network::InetRef::from_payload(pv.data())
-            };
-            out__
+    let a = {
+        let out__: adt_network::InetRef<'_> = {
+            let pv = (unsafe { ::fmgr::PackedVarlena::from_ptr(a0__.ptr) });
+            adt_network::InetRef::from_payload(pv.data())
         };
-        let b = {
-            let out__: adt_network::InetRef<'_> = {
-                let pv = (unsafe { ::fmgr::PackedVarlena::from_ptr(a1__.ptr) });
-                adt_network::InetRef::from_payload(pv.data())
-            };
-            out__
+        out__
+    };
+    let b = {
+        let out__: adt_network::InetRef<'_> = {
+            let pv = (unsafe { ::fmgr::PackedVarlena::from_ptr(a1__.ptr) });
+            adt_network::InetRef::from_payload(pv.data())
         };
-        ok((adt_network::network_sub(a, b) as i64))
-    }
+        out__
+    };
+    ok((adt_network::network_sub(a, b) as i64))
 }
 
 pub extern "C-unwind" fn network_subeq(e__: *mut ErrSlot, a0__: View, a1__: View) -> Ret {
-    unsafe {
-        let a = {
-            let out__: adt_network::InetRef<'_> = {
-                let pv = (unsafe { ::fmgr::PackedVarlena::from_ptr(a0__.ptr) });
-                adt_network::InetRef::from_payload(pv.data())
-            };
-            out__
+    let a = {
+        let out__: adt_network::InetRef<'_> = {
+            let pv = (unsafe { ::fmgr::PackedVarlena::from_ptr(a0__.ptr) });
+            adt_network::InetRef::from_payload(pv.data())
         };
-        let b = {
-            let out__: adt_network::InetRef<'_> = {
-                let pv = (unsafe { ::fmgr::PackedVarlena::from_ptr(a1__.ptr) });
-                adt_network::InetRef::from_payload(pv.data())
-            };
-            out__
+        out__
+    };
+    let b = {
+        let out__: adt_network::InetRef<'_> = {
+            let pv = (unsafe { ::fmgr::PackedVarlena::from_ptr(a1__.ptr) });
+            adt_network::InetRef::from_payload(pv.data())
         };
-        ok((adt_network::network_subeq(a, b) as i64))
-    }
+        out__
+    };
+    ok((adt_network::network_subeq(a, b) as i64))
 }
 
 pub extern "C-unwind" fn network_sup(e__: *mut ErrSlot, a0__: View, a1__: View) -> Ret {
-    unsafe {
-        let a = {
-            let out__: adt_network::InetRef<'_> = {
-                let pv = (unsafe { ::fmgr::PackedVarlena::from_ptr(a0__.ptr) });
-                adt_network::InetRef::from_payload(pv.data())
-            };
-            out__
+    let a = {
+        let out__: adt_network::InetRef<'_> = {
+            let pv = (unsafe { ::fmgr::PackedVarlena::from_ptr(a0__.ptr) });
+            adt_network::InetRef::from_payload(pv.data())
         };
-        let b = {
-            let out__: adt_network::InetRef<'_> = {
-                let pv = (unsafe { ::fmgr::PackedVarlena::from_ptr(a1__.ptr) });
-                adt_network::InetRef::from_payload(pv.data())
-            };
-            out__
+        out__
+    };
+    let b = {
+        let out__: adt_network::InetRef<'_> = {
+            let pv = (unsafe { ::fmgr::PackedVarlena::from_ptr(a1__.ptr) });
+            adt_network::InetRef::from_payload(pv.data())
         };
-        ok((adt_network::network_sup(a, b) as i64))
-    }
+        out__
+    };
+    ok((adt_network::network_sup(a, b) as i64))
 }
 
 pub extern "C-unwind" fn network_supeq(e__: *mut ErrSlot, a0__: View, a1__: View) -> Ret {
-    unsafe {
-        let a = {
-            let out__: adt_network::InetRef<'_> = {
-                let pv = (unsafe { ::fmgr::PackedVarlena::from_ptr(a0__.ptr) });
-                adt_network::InetRef::from_payload(pv.data())
-            };
-            out__
+    let a = {
+        let out__: adt_network::InetRef<'_> = {
+            let pv = (unsafe { ::fmgr::PackedVarlena::from_ptr(a0__.ptr) });
+            adt_network::InetRef::from_payload(pv.data())
         };
-        let b = {
-            let out__: adt_network::InetRef<'_> = {
-                let pv = (unsafe { ::fmgr::PackedVarlena::from_ptr(a1__.ptr) });
-                adt_network::InetRef::from_payload(pv.data())
-            };
-            out__
+        out__
+    };
+    let b = {
+        let out__: adt_network::InetRef<'_> = {
+            let pv = (unsafe { ::fmgr::PackedVarlena::from_ptr(a1__.ptr) });
+            adt_network::InetRef::from_payload(pv.data())
         };
-        ok((adt_network::network_supeq(a, b) as i64))
-    }
+        out__
+    };
+    ok((adt_network::network_supeq(a, b) as i64))
 }
 
 pub extern "C-unwind" fn on_pl(e__: *mut ErrSlot, a0__: View, a1__: View) -> Ret {
-    unsafe {
-        let a = {
-            let out__: types_core::geo::Point =
-                { types_core::geo::Point::from_datum_bytes(a0__.bytes()) };
-            out__
+    let a = {
+        let out__: types_core::geo::Point =
+            { types_core::geo::Point::from_datum_bytes(a0__.bytes()) };
+        out__
+    };
+    let b = {
+        let out__: types_core::geo::LINE =
+            { types_core::geo::LINE::from_datum_bytes(a1__.bytes()) };
+        out__
+    };
+    match {
+        let out__: types_error::PgResult<datum::Datum> = {
+            Ok(datum::Datum::from_bool(
+                match adt_geo::proximity::on_pl(&a, &b) {
+                    Ok(v__) => v__,
+                    Err(err__) => return fail(e__, err__.into()),
+                },
+            ))
         };
-        let b = {
-            let out__: types_core::geo::LINE =
-                { types_core::geo::LINE::from_datum_bytes(a1__.bytes()) };
-            out__
-        };
-        match {
-            let out__: types_error::PgResult<datum::Datum> = {
-                Ok(datum::Datum::from_bool(
-                    match adt_geo::proximity::on_pl(&a, &b) {
-                        Ok(v__) => v__,
-                        Err(err__) => return fail(e__, err__.into()),
-                    },
-                ))
-            };
-            out__
-        } {
-            Ok(d__) => ok((d__.as_bool() as i64)),
-            Err(err__) => fail(e__, err__.into()),
-        }
+        out__
+    } {
+        Ok(d__) => ok((d__.as_bool() as i64)),
+        Err(err__) => fail(e__, err__.into()),
     }
 }
 
 pub extern "C-unwind" fn on_sl(e__: *mut ErrSlot, a0__: View, a1__: View) -> Ret {
-    unsafe {
-        let a = {
-            let out__: types_core::geo::LSEG =
-                { types_core::geo::LSEG::from_datum_bytes(a0__.bytes()) };
-            out__
+    let a = {
+        let out__: types_core::geo::LSEG =
+            { types_core::geo::LSEG::from_datum_bytes(a0__.bytes()) };
+        out__
+    };
+    let b = {
+        let out__: types_core::geo::LINE =
+            { types_core::geo::LINE::from_datum_bytes(a1__.bytes()) };
+        out__
+    };
+    match {
+        let out__: types_error::PgResult<datum::Datum> = {
+            Ok(datum::Datum::from_bool(
+                match adt_geo::proximity::on_sl(&a, &b) {
+                    Ok(v__) => v__,
+                    Err(err__) => return fail(e__, err__.into()),
+                },
+            ))
         };
-        let b = {
-            let out__: types_core::geo::LINE =
-                { types_core::geo::LINE::from_datum_bytes(a1__.bytes()) };
-            out__
-        };
-        match {
-            let out__: types_error::PgResult<datum::Datum> = {
-                Ok(datum::Datum::from_bool(
-                    match adt_geo::proximity::on_sl(&a, &b) {
-                        Ok(v__) => v__,
-                        Err(err__) => return fail(e__, err__.into()),
-                    },
-                ))
-            };
-            out__
-        } {
-            Ok(d__) => ok((d__.as_bool() as i64)),
-            Err(err__) => fail(e__, err__.into()),
-        }
+        out__
+    } {
+        Ok(d__) => ok((d__.as_bool() as i64)),
+        Err(err__) => fail(e__, err__.into()),
     }
 }
 
 pub extern "C-unwind" fn path_inter(e__: *mut ErrSlot, a0__: View, a1__: View) -> Ret {
-    unsafe {
-        let a = match {
-            (|| -> types_error::PgResult<adt_geo::PathRef<'_>> {
-                Ok(adt_geo::PathRef::from_payload({
-                    let out__: types_error::PgResult<&'_ [u8]> =
-                        { Ok((unsafe { ::fmgr::PackedVarlena::from_ptr(a0__.ptr) }).data()) };
-                    out__
-                }?))
-            })()
-        } {
-            Ok(v__) => v__,
-            Err(err__) => return fail(e__, err__.into()),
-        };
-        let b = match {
-            (|| -> types_error::PgResult<adt_geo::PathRef<'_>> {
-                Ok(adt_geo::PathRef::from_payload({
-                    let out__: types_error::PgResult<&'_ [u8]> =
-                        { Ok((unsafe { ::fmgr::PackedVarlena::from_ptr(a1__.ptr) }).data()) };
-                    out__
-                }?))
-            })()
-        } {
-            Ok(v__) => v__,
-            Err(err__) => return fail(e__, err__.into()),
-        };
-        ok((match adt_geo::path::path_inter(&a, &b) {
-            Ok(v__) => v__,
-            Err(err__) => return fail(e__, err__.into()),
-        } as i64))
-    }
+    let a = match {
+        (|| -> types_error::PgResult<adt_geo::PathRef<'_>> {
+            Ok(adt_geo::PathRef::from_payload({
+                let out__: types_error::PgResult<&[u8]> =
+                    { Ok((unsafe { ::fmgr::PackedVarlena::from_ptr(a0__.ptr) }).data()) };
+                out__
+            }?))
+        })()
+    } {
+        Ok(v__) => v__,
+        Err(err__) => return fail(e__, err__.into()),
+    };
+    let b = match {
+        (|| -> types_error::PgResult<adt_geo::PathRef<'_>> {
+            Ok(adt_geo::PathRef::from_payload({
+                let out__: types_error::PgResult<&[u8]> =
+                    { Ok((unsafe { ::fmgr::PackedVarlena::from_ptr(a1__.ptr) }).data()) };
+                out__
+            }?))
+        })()
+    } {
+        Ok(v__) => v__,
+        Err(err__) => return fail(e__, err__.into()),
+    };
+    ok((match adt_geo::path::path_inter(&a, &b) {
+        Ok(v__) => v__,
+        Err(err__) => return fail(e__, err__.into()),
+    } as i64))
 }
 
 pub extern "C-unwind" fn box_area(e__: *mut ErrSlot, a0__: View) -> Ret {
-    unsafe {
-        let a = {
-            let out__: types_core::geo::BOX =
-                { types_core::geo::BOX::from_datum_bytes(a0__.bytes()) };
-            out__
+    let a = {
+        let out__: types_core::geo::BOX = { types_core::geo::BOX::from_datum_bytes(a0__.bytes()) };
+        out__
+    };
+    match {
+        let out__: types_error::PgResult<datum::Datum> = {
+            Ok(datum::Datum::from_f64(match adt_geo::boxes::box_area(&a) {
+                Ok(v__) => v__,
+                Err(err__) => return fail(e__, err__.into()),
+            }))
         };
-        match {
-            let out__: types_error::PgResult<datum::Datum> = {
-                Ok(datum::Datum::from_f64(match adt_geo::boxes::box_area(&a) {
-                    Ok(v__) => v__,
-                    Err(err__) => return fail(e__, err__.into()),
-                }))
-            };
-            out__
-        } {
-            Ok(d__) => ok((d__.as_f64().to_bits() as i64)),
-            Err(err__) => fail(e__, err__.into()),
-        }
+        out__
+    } {
+        Ok(d__) => ok((d__.as_f64().to_bits() as i64)),
+        Err(err__) => fail(e__, err__.into()),
     }
 }
 
 pub extern "C-unwind" fn box_width(e__: *mut ErrSlot, a0__: View) -> Ret {
-    unsafe {
-        let a = {
-            let out__: types_core::geo::BOX =
-                { types_core::geo::BOX::from_datum_bytes(a0__.bytes()) };
-            out__
+    let a = {
+        let out__: types_core::geo::BOX = { types_core::geo::BOX::from_datum_bytes(a0__.bytes()) };
+        out__
+    };
+    match {
+        let out__: types_error::PgResult<datum::Datum> = {
+            Ok(datum::Datum::from_f64(
+                match adt_geo::boxes::box_width(&a) {
+                    Ok(v__) => v__,
+                    Err(err__) => return fail(e__, err__.into()),
+                },
+            ))
         };
-        match {
-            let out__: types_error::PgResult<datum::Datum> = {
-                Ok(datum::Datum::from_f64(
-                    match adt_geo::boxes::box_width(&a) {
-                        Ok(v__) => v__,
-                        Err(err__) => return fail(e__, err__.into()),
-                    },
-                ))
-            };
-            out__
-        } {
-            Ok(d__) => ok((d__.as_f64().to_bits() as i64)),
-            Err(err__) => fail(e__, err__.into()),
-        }
+        out__
+    } {
+        Ok(d__) => ok((d__.as_f64().to_bits() as i64)),
+        Err(err__) => fail(e__, err__.into()),
     }
 }
 
 pub extern "C-unwind" fn box_height(e__: *mut ErrSlot, a0__: View) -> Ret {
-    unsafe {
-        let a = {
-            let out__: types_core::geo::BOX =
-                { types_core::geo::BOX::from_datum_bytes(a0__.bytes()) };
-            out__
+    let a = {
+        let out__: types_core::geo::BOX = { types_core::geo::BOX::from_datum_bytes(a0__.bytes()) };
+        out__
+    };
+    match {
+        let out__: types_error::PgResult<datum::Datum> = {
+            Ok(datum::Datum::from_f64(
+                match adt_geo::boxes::box_height(&a) {
+                    Ok(v__) => v__,
+                    Err(err__) => return fail(e__, err__.into()),
+                },
+            ))
         };
-        match {
-            let out__: types_error::PgResult<datum::Datum> = {
-                Ok(datum::Datum::from_f64(
-                    match adt_geo::boxes::box_height(&a) {
-                        Ok(v__) => v__,
-                        Err(err__) => return fail(e__, err__.into()),
-                    },
-                ))
-            };
-            out__
-        } {
-            Ok(d__) => ok((d__.as_f64().to_bits() as i64)),
-            Err(err__) => fail(e__, err__.into()),
-        }
+        out__
+    } {
+        Ok(d__) => ok((d__.as_f64().to_bits() as i64)),
+        Err(err__) => fail(e__, err__.into()),
     }
 }
 
 pub extern "C-unwind" fn box_distance(e__: *mut ErrSlot, a0__: View, a1__: View) -> Ret {
-    unsafe {
-        let a = {
-            let out__: types_core::geo::BOX =
-                { types_core::geo::BOX::from_datum_bytes(a0__.bytes()) };
-            out__
+    let a = {
+        let out__: types_core::geo::BOX = { types_core::geo::BOX::from_datum_bytes(a0__.bytes()) };
+        out__
+    };
+    let b = {
+        let out__: types_core::geo::BOX = { types_core::geo::BOX::from_datum_bytes(a1__.bytes()) };
+        out__
+    };
+    match {
+        let out__: types_error::PgResult<datum::Datum> = {
+            Ok(datum::Datum::from_f64(
+                match adt_geo::boxes::box_distance(&a, &b) {
+                    Ok(v__) => v__,
+                    Err(err__) => return fail(e__, err__.into()),
+                },
+            ))
         };
-        let b = {
-            let out__: types_core::geo::BOX =
-                { types_core::geo::BOX::from_datum_bytes(a1__.bytes()) };
-            out__
-        };
-        match {
-            let out__: types_error::PgResult<datum::Datum> = {
-                Ok(datum::Datum::from_f64(
-                    match adt_geo::boxes::box_distance(&a, &b) {
-                        Ok(v__) => v__,
-                        Err(err__) => return fail(e__, err__.into()),
-                    },
-                ))
-            };
-            out__
-        } {
-            Ok(d__) => ok((d__.as_f64().to_bits() as i64)),
-            Err(err__) => fail(e__, err__.into()),
-        }
+        out__
+    } {
+        Ok(d__) => ok((d__.as_f64().to_bits() as i64)),
+        Err(err__) => fail(e__, err__.into()),
     }
 }
 
 pub extern "C-unwind" fn path_area(e__: *mut ErrSlot, a0__: View) -> Ret {
-    unsafe {
-        let p = match {
-            (|| -> types_error::PgResult<adt_geo::PathRef<'_>> {
-                Ok(adt_geo::PathRef::from_payload({
-                    let out__: types_error::PgResult<&'_ [u8]> =
-                        { Ok((unsafe { ::fmgr::PackedVarlena::from_ptr(a0__.ptr) }).data()) };
-                    out__
-                }?))
-            })()
-        } {
-            Ok(v__) => v__,
-            Err(err__) => return fail(e__, err__.into()),
-        };
-        match match adt_geo::path::path_area(&p) {
-            Ok(v__) => v__,
-            Err(err__) => return fail(e__, err__.into()),
-        } {
-            Some(v) => ok((v.to_bits() as i64)),
-            None => null_ret(),
-        }
+    let p = match {
+        (|| -> types_error::PgResult<adt_geo::PathRef<'_>> {
+            Ok(adt_geo::PathRef::from_payload({
+                let out__: types_error::PgResult<&[u8]> =
+                    { Ok((unsafe { ::fmgr::PackedVarlena::from_ptr(a0__.ptr) }).data()) };
+                out__
+            }?))
+        })()
+    } {
+        Ok(v__) => v__,
+        Err(err__) => return fail(e__, err__.into()),
+    };
+    match match adt_geo::path::path_area(&p) {
+        Ok(v__) => v__,
+        Err(err__) => return fail(e__, err__.into()),
+    } {
+        Some(v) => ok((v.to_bits() as i64)),
+        None => null_ret(),
     }
 }
 
 pub extern "C-unwind" fn path_n_lt(e__: *mut ErrSlot, a0__: View, a1__: View) -> Ret {
-    unsafe {
-        let a = match {
-            (|| -> types_error::PgResult<adt_geo::PathRef<'_>> {
-                Ok(adt_geo::PathRef::from_payload({
-                    let out__: types_error::PgResult<&'_ [u8]> =
-                        { Ok((unsafe { ::fmgr::PackedVarlena::from_ptr(a0__.ptr) }).data()) };
-                    out__
-                }?))
-            })()
-        } {
-            Ok(v__) => v__,
-            Err(err__) => return fail(e__, err__.into()),
-        };
-        let b = match {
-            (|| -> types_error::PgResult<adt_geo::PathRef<'_>> {
-                Ok(adt_geo::PathRef::from_payload({
-                    let out__: types_error::PgResult<&'_ [u8]> =
-                        { Ok((unsafe { ::fmgr::PackedVarlena::from_ptr(a1__.ptr) }).data()) };
-                    out__
-                }?))
-            })()
-        } {
-            Ok(v__) => v__,
-            Err(err__) => return fail(e__, err__.into()),
-        };
-        ok(((a.n() < b.n()) as i64))
-    }
+    let a = match {
+        (|| -> types_error::PgResult<adt_geo::PathRef<'_>> {
+            Ok(adt_geo::PathRef::from_payload({
+                let out__: types_error::PgResult<&[u8]> =
+                    { Ok((unsafe { ::fmgr::PackedVarlena::from_ptr(a0__.ptr) }).data()) };
+                out__
+            }?))
+        })()
+    } {
+        Ok(v__) => v__,
+        Err(err__) => return fail(e__, err__.into()),
+    };
+    let b = match {
+        (|| -> types_error::PgResult<adt_geo::PathRef<'_>> {
+            Ok(adt_geo::PathRef::from_payload({
+                let out__: types_error::PgResult<&[u8]> =
+                    { Ok((unsafe { ::fmgr::PackedVarlena::from_ptr(a1__.ptr) }).data()) };
+                out__
+            }?))
+        })()
+    } {
+        Ok(v__) => v__,
+        Err(err__) => return fail(e__, err__.into()),
+    };
+    ok(((a.n() < b.n()) as i64))
 }
 
 pub extern "C-unwind" fn path_n_gt(e__: *mut ErrSlot, a0__: View, a1__: View) -> Ret {
-    unsafe {
-        let a = match {
-            (|| -> types_error::PgResult<adt_geo::PathRef<'_>> {
-                Ok(adt_geo::PathRef::from_payload({
-                    let out__: types_error::PgResult<&'_ [u8]> =
-                        { Ok((unsafe { ::fmgr::PackedVarlena::from_ptr(a0__.ptr) }).data()) };
-                    out__
-                }?))
-            })()
-        } {
-            Ok(v__) => v__,
-            Err(err__) => return fail(e__, err__.into()),
-        };
-        let b = match {
-            (|| -> types_error::PgResult<adt_geo::PathRef<'_>> {
-                Ok(adt_geo::PathRef::from_payload({
-                    let out__: types_error::PgResult<&'_ [u8]> =
-                        { Ok((unsafe { ::fmgr::PackedVarlena::from_ptr(a1__.ptr) }).data()) };
-                    out__
-                }?))
-            })()
-        } {
-            Ok(v__) => v__,
-            Err(err__) => return fail(e__, err__.into()),
-        };
-        ok(((a.n() > b.n()) as i64))
-    }
+    let a = match {
+        (|| -> types_error::PgResult<adt_geo::PathRef<'_>> {
+            Ok(adt_geo::PathRef::from_payload({
+                let out__: types_error::PgResult<&[u8]> =
+                    { Ok((unsafe { ::fmgr::PackedVarlena::from_ptr(a0__.ptr) }).data()) };
+                out__
+            }?))
+        })()
+    } {
+        Ok(v__) => v__,
+        Err(err__) => return fail(e__, err__.into()),
+    };
+    let b = match {
+        (|| -> types_error::PgResult<adt_geo::PathRef<'_>> {
+            Ok(adt_geo::PathRef::from_payload({
+                let out__: types_error::PgResult<&[u8]> =
+                    { Ok((unsafe { ::fmgr::PackedVarlena::from_ptr(a1__.ptr) }).data()) };
+                out__
+            }?))
+        })()
+    } {
+        Ok(v__) => v__,
+        Err(err__) => return fail(e__, err__.into()),
+    };
+    ok(((a.n() > b.n()) as i64))
 }
 
 pub extern "C-unwind" fn path_n_eq(e__: *mut ErrSlot, a0__: View, a1__: View) -> Ret {
-    unsafe {
-        let a = match {
-            (|| -> types_error::PgResult<adt_geo::PathRef<'_>> {
-                Ok(adt_geo::PathRef::from_payload({
-                    let out__: types_error::PgResult<&'_ [u8]> =
-                        { Ok((unsafe { ::fmgr::PackedVarlena::from_ptr(a0__.ptr) }).data()) };
-                    out__
-                }?))
-            })()
-        } {
-            Ok(v__) => v__,
-            Err(err__) => return fail(e__, err__.into()),
-        };
-        let b = match {
-            (|| -> types_error::PgResult<adt_geo::PathRef<'_>> {
-                Ok(adt_geo::PathRef::from_payload({
-                    let out__: types_error::PgResult<&'_ [u8]> =
-                        { Ok((unsafe { ::fmgr::PackedVarlena::from_ptr(a1__.ptr) }).data()) };
-                    out__
-                }?))
-            })()
-        } {
-            Ok(v__) => v__,
-            Err(err__) => return fail(e__, err__.into()),
-        };
-        ok(((a.n() == b.n()) as i64))
-    }
+    let a = match {
+        (|| -> types_error::PgResult<adt_geo::PathRef<'_>> {
+            Ok(adt_geo::PathRef::from_payload({
+                let out__: types_error::PgResult<&[u8]> =
+                    { Ok((unsafe { ::fmgr::PackedVarlena::from_ptr(a0__.ptr) }).data()) };
+                out__
+            }?))
+        })()
+    } {
+        Ok(v__) => v__,
+        Err(err__) => return fail(e__, err__.into()),
+    };
+    let b = match {
+        (|| -> types_error::PgResult<adt_geo::PathRef<'_>> {
+            Ok(adt_geo::PathRef::from_payload({
+                let out__: types_error::PgResult<&[u8]> =
+                    { Ok((unsafe { ::fmgr::PackedVarlena::from_ptr(a1__.ptr) }).data()) };
+                out__
+            }?))
+        })()
+    } {
+        Ok(v__) => v__,
+        Err(err__) => return fail(e__, err__.into()),
+    };
+    ok(((a.n() == b.n()) as i64))
 }
 
 pub extern "C-unwind" fn path_n_le(e__: *mut ErrSlot, a0__: View, a1__: View) -> Ret {
-    unsafe {
-        let a = match {
-            (|| -> types_error::PgResult<adt_geo::PathRef<'_>> {
-                Ok(adt_geo::PathRef::from_payload({
-                    let out__: types_error::PgResult<&'_ [u8]> =
-                        { Ok((unsafe { ::fmgr::PackedVarlena::from_ptr(a0__.ptr) }).data()) };
-                    out__
-                }?))
-            })()
-        } {
-            Ok(v__) => v__,
-            Err(err__) => return fail(e__, err__.into()),
-        };
-        let b = match {
-            (|| -> types_error::PgResult<adt_geo::PathRef<'_>> {
-                Ok(adt_geo::PathRef::from_payload({
-                    let out__: types_error::PgResult<&'_ [u8]> =
-                        { Ok((unsafe { ::fmgr::PackedVarlena::from_ptr(a1__.ptr) }).data()) };
-                    out__
-                }?))
-            })()
-        } {
-            Ok(v__) => v__,
-            Err(err__) => return fail(e__, err__.into()),
-        };
-        ok(((a.n() <= b.n()) as i64))
-    }
+    let a = match {
+        (|| -> types_error::PgResult<adt_geo::PathRef<'_>> {
+            Ok(adt_geo::PathRef::from_payload({
+                let out__: types_error::PgResult<&[u8]> =
+                    { Ok((unsafe { ::fmgr::PackedVarlena::from_ptr(a0__.ptr) }).data()) };
+                out__
+            }?))
+        })()
+    } {
+        Ok(v__) => v__,
+        Err(err__) => return fail(e__, err__.into()),
+    };
+    let b = match {
+        (|| -> types_error::PgResult<adt_geo::PathRef<'_>> {
+            Ok(adt_geo::PathRef::from_payload({
+                let out__: types_error::PgResult<&[u8]> =
+                    { Ok((unsafe { ::fmgr::PackedVarlena::from_ptr(a1__.ptr) }).data()) };
+                out__
+            }?))
+        })()
+    } {
+        Ok(v__) => v__,
+        Err(err__) => return fail(e__, err__.into()),
+    };
+    ok(((a.n() <= b.n()) as i64))
 }
 
 pub extern "C-unwind" fn path_n_ge(e__: *mut ErrSlot, a0__: View, a1__: View) -> Ret {
-    unsafe {
-        let a = match {
-            (|| -> types_error::PgResult<adt_geo::PathRef<'_>> {
-                Ok(adt_geo::PathRef::from_payload({
-                    let out__: types_error::PgResult<&'_ [u8]> =
-                        { Ok((unsafe { ::fmgr::PackedVarlena::from_ptr(a0__.ptr) }).data()) };
-                    out__
-                }?))
-            })()
-        } {
-            Ok(v__) => v__,
-            Err(err__) => return fail(e__, err__.into()),
-        };
-        let b = match {
-            (|| -> types_error::PgResult<adt_geo::PathRef<'_>> {
-                Ok(adt_geo::PathRef::from_payload({
-                    let out__: types_error::PgResult<&'_ [u8]> =
-                        { Ok((unsafe { ::fmgr::PackedVarlena::from_ptr(a1__.ptr) }).data()) };
-                    out__
-                }?))
-            })()
-        } {
-            Ok(v__) => v__,
-            Err(err__) => return fail(e__, err__.into()),
-        };
-        ok(((a.n() >= b.n()) as i64))
-    }
+    let a = match {
+        (|| -> types_error::PgResult<adt_geo::PathRef<'_>> {
+            Ok(adt_geo::PathRef::from_payload({
+                let out__: types_error::PgResult<&[u8]> =
+                    { Ok((unsafe { ::fmgr::PackedVarlena::from_ptr(a0__.ptr) }).data()) };
+                out__
+            }?))
+        })()
+    } {
+        Ok(v__) => v__,
+        Err(err__) => return fail(e__, err__.into()),
+    };
+    let b = match {
+        (|| -> types_error::PgResult<adt_geo::PathRef<'_>> {
+            Ok(adt_geo::PathRef::from_payload({
+                let out__: types_error::PgResult<&[u8]> =
+                    { Ok((unsafe { ::fmgr::PackedVarlena::from_ptr(a1__.ptr) }).data()) };
+                out__
+            }?))
+        })()
+    } {
+        Ok(v__) => v__,
+        Err(err__) => return fail(e__, err__.into()),
+    };
+    ok(((a.n() >= b.n()) as i64))
 }
 
 pub extern "C-unwind" fn path_length(e__: *mut ErrSlot, a0__: View) -> Ret {
-    unsafe {
-        let p = match {
-            (|| -> types_error::PgResult<adt_geo::PathRef<'_>> {
-                Ok(adt_geo::PathRef::from_payload({
-                    let out__: types_error::PgResult<&'_ [u8]> =
-                        { Ok((unsafe { ::fmgr::PackedVarlena::from_ptr(a0__.ptr) }).data()) };
-                    out__
-                }?))
-            })()
-        } {
-            Ok(v__) => v__,
-            Err(err__) => return fail(e__, err__.into()),
-        };
-        ok((match adt_geo::path::path_length(&p) {
-            Ok(v__) => v__,
-            Err(err__) => return fail(e__, err__.into()),
-        }
-        .to_bits() as i64))
+    let p = match {
+        (|| -> types_error::PgResult<adt_geo::PathRef<'_>> {
+            Ok(adt_geo::PathRef::from_payload({
+                let out__: types_error::PgResult<&[u8]> =
+                    { Ok((unsafe { ::fmgr::PackedVarlena::from_ptr(a0__.ptr) }).data()) };
+                out__
+            }?))
+        })()
+    } {
+        Ok(v__) => v__,
+        Err(err__) => return fail(e__, err__.into()),
+    };
+    ok((match adt_geo::path::path_length(&p) {
+        Ok(v__) => v__,
+        Err(err__) => return fail(e__, err__.into()),
     }
+    .to_bits() as i64))
 }
 
 pub extern "C-unwind" fn point_ne(e__: *mut ErrSlot, a0__: View, a1__: View) -> Ret {
-    unsafe {
-        let a = {
-            let out__: types_core::geo::Point =
-                { types_core::geo::Point::from_datum_bytes(a0__.bytes()) };
-            out__
-        };
-        let b = {
-            let out__: types_core::geo::Point =
-                { types_core::geo::Point::from_datum_bytes(a1__.bytes()) };
-            out__
-        };
-        match {
-            let out__: types_error::PgResult<datum::Datum> =
-                { Ok(datum::Datum::from_bool(adt_geo::point::point_ne(&a, &b))) };
-            out__
-        } {
-            Ok(d__) => ok((d__.as_bool() as i64)),
-            Err(err__) => fail(e__, err__.into()),
-        }
+    let a = {
+        let out__: types_core::geo::Point =
+            { types_core::geo::Point::from_datum_bytes(a0__.bytes()) };
+        out__
+    };
+    let b = {
+        let out__: types_core::geo::Point =
+            { types_core::geo::Point::from_datum_bytes(a1__.bytes()) };
+        out__
+    };
+    match {
+        let out__: types_error::PgResult<datum::Datum> =
+            { Ok(datum::Datum::from_bool(adt_geo::point::point_ne(&a, &b))) };
+        out__
+    } {
+        Ok(d__) => ok((d__.as_bool() as i64)),
+        Err(err__) => fail(e__, err__.into()),
     }
 }
 
 pub extern "C-unwind" fn point_vert(e__: *mut ErrSlot, a0__: View, a1__: View) -> Ret {
-    unsafe {
-        let a = {
-            let out__: types_core::geo::Point =
-                { types_core::geo::Point::from_datum_bytes(a0__.bytes()) };
-            out__
-        };
-        let b = {
-            let out__: types_core::geo::Point =
-                { types_core::geo::Point::from_datum_bytes(a1__.bytes()) };
-            out__
-        };
-        match {
-            let out__: types_error::PgResult<datum::Datum> =
-                { Ok(datum::Datum::from_bool(adt_geo::point::point_vert(&a, &b))) };
-            out__
-        } {
-            Ok(d__) => ok((d__.as_bool() as i64)),
-            Err(err__) => fail(e__, err__.into()),
-        }
+    let a = {
+        let out__: types_core::geo::Point =
+            { types_core::geo::Point::from_datum_bytes(a0__.bytes()) };
+        out__
+    };
+    let b = {
+        let out__: types_core::geo::Point =
+            { types_core::geo::Point::from_datum_bytes(a1__.bytes()) };
+        out__
+    };
+    match {
+        let out__: types_error::PgResult<datum::Datum> =
+            { Ok(datum::Datum::from_bool(adt_geo::point::point_vert(&a, &b))) };
+        out__
+    } {
+        Ok(d__) => ok((d__.as_bool() as i64)),
+        Err(err__) => fail(e__, err__.into()),
     }
 }
 
 pub extern "C-unwind" fn point_horiz(e__: *mut ErrSlot, a0__: View, a1__: View) -> Ret {
-    unsafe {
-        let a = {
-            let out__: types_core::geo::Point =
-                { types_core::geo::Point::from_datum_bytes(a0__.bytes()) };
-            out__
-        };
-        let b = {
-            let out__: types_core::geo::Point =
-                { types_core::geo::Point::from_datum_bytes(a1__.bytes()) };
-            out__
-        };
-        match {
-            let out__: types_error::PgResult<datum::Datum> =
-                { Ok(datum::Datum::from_bool(adt_geo::point::point_horiz(&a, &b))) };
-            out__
-        } {
-            Ok(d__) => ok((d__.as_bool() as i64)),
-            Err(err__) => fail(e__, err__.into()),
-        }
+    let a = {
+        let out__: types_core::geo::Point =
+            { types_core::geo::Point::from_datum_bytes(a0__.bytes()) };
+        out__
+    };
+    let b = {
+        let out__: types_core::geo::Point =
+            { types_core::geo::Point::from_datum_bytes(a1__.bytes()) };
+        out__
+    };
+    match {
+        let out__: types_error::PgResult<datum::Datum> =
+            { Ok(datum::Datum::from_bool(adt_geo::point::point_horiz(&a, &b))) };
+        out__
+    } {
+        Ok(d__) => ok((d__.as_bool() as i64)),
+        Err(err__) => fail(e__, err__.into()),
     }
 }
 
 pub extern "C-unwind" fn point_distance(e__: *mut ErrSlot, a0__: View, a1__: View) -> Ret {
-    unsafe {
-        let a = {
-            let out__: types_core::geo::Point =
-                { types_core::geo::Point::from_datum_bytes(a0__.bytes()) };
-            out__
+    let a = {
+        let out__: types_core::geo::Point =
+            { types_core::geo::Point::from_datum_bytes(a0__.bytes()) };
+        out__
+    };
+    let b = {
+        let out__: types_core::geo::Point =
+            { types_core::geo::Point::from_datum_bytes(a1__.bytes()) };
+        out__
+    };
+    match {
+        let out__: types_error::PgResult<datum::Datum> = {
+            Ok(datum::Datum::from_f64(
+                match adt_geo::point::point_distance(&a, &b) {
+                    Ok(v__) => v__,
+                    Err(err__) => return fail(e__, err__.into()),
+                },
+            ))
         };
-        let b = {
-            let out__: types_core::geo::Point =
-                { types_core::geo::Point::from_datum_bytes(a1__.bytes()) };
-            out__
-        };
-        match {
-            let out__: types_error::PgResult<datum::Datum> = {
-                Ok(datum::Datum::from_f64(
-                    match adt_geo::point::point_distance(&a, &b) {
-                        Ok(v__) => v__,
-                        Err(err__) => return fail(e__, err__.into()),
-                    },
-                ))
-            };
-            out__
-        } {
-            Ok(d__) => ok((d__.as_f64().to_bits() as i64)),
-            Err(err__) => fail(e__, err__.into()),
-        }
+        out__
+    } {
+        Ok(d__) => ok((d__.as_f64().to_bits() as i64)),
+        Err(err__) => fail(e__, err__.into()),
     }
 }
 
 pub extern "C-unwind" fn point_slope(e__: *mut ErrSlot, a0__: View, a1__: View) -> Ret {
-    unsafe {
-        let a = {
-            let out__: types_core::geo::Point =
-                { types_core::geo::Point::from_datum_bytes(a0__.bytes()) };
-            out__
+    let a = {
+        let out__: types_core::geo::Point =
+            { types_core::geo::Point::from_datum_bytes(a0__.bytes()) };
+        out__
+    };
+    let b = {
+        let out__: types_core::geo::Point =
+            { types_core::geo::Point::from_datum_bytes(a1__.bytes()) };
+        out__
+    };
+    match {
+        let out__: types_error::PgResult<datum::Datum> = {
+            Ok(datum::Datum::from_f64(
+                match adt_geo::point::point_slope(&a, &b) {
+                    Ok(v__) => v__,
+                    Err(err__) => return fail(e__, err__.into()),
+                },
+            ))
         };
-        let b = {
-            let out__: types_core::geo::Point =
-                { types_core::geo::Point::from_datum_bytes(a1__.bytes()) };
-            out__
-        };
-        match {
-            let out__: types_error::PgResult<datum::Datum> = {
-                Ok(datum::Datum::from_f64(
-                    match adt_geo::point::point_slope(&a, &b) {
-                        Ok(v__) => v__,
-                        Err(err__) => return fail(e__, err__.into()),
-                    },
-                ))
-            };
-            out__
-        } {
-            Ok(d__) => ok((d__.as_f64().to_bits() as i64)),
-            Err(err__) => fail(e__, err__.into()),
-        }
+        out__
+    } {
+        Ok(d__) => ok((d__.as_f64().to_bits() as i64)),
+        Err(err__) => fail(e__, err__.into()),
     }
 }
 
 pub extern "C-unwind" fn lseg_intersect(e__: *mut ErrSlot, a0__: View, a1__: View) -> Ret {
-    unsafe {
-        let a = {
-            let out__: types_core::geo::LSEG =
-                { types_core::geo::LSEG::from_datum_bytes(a0__.bytes()) };
-            out__
+    let a = {
+        let out__: types_core::geo::LSEG =
+            { types_core::geo::LSEG::from_datum_bytes(a0__.bytes()) };
+        out__
+    };
+    let b = {
+        let out__: types_core::geo::LSEG =
+            { types_core::geo::LSEG::from_datum_bytes(a1__.bytes()) };
+        out__
+    };
+    match {
+        let out__: types_error::PgResult<datum::Datum> = {
+            Ok(datum::Datum::from_bool(
+                match adt_geo::lseg::lseg_intersect(&a, &b) {
+                    Ok(v__) => v__,
+                    Err(err__) => return fail(e__, err__.into()),
+                },
+            ))
         };
-        let b = {
-            let out__: types_core::geo::LSEG =
-                { types_core::geo::LSEG::from_datum_bytes(a1__.bytes()) };
-            out__
-        };
-        match {
-            let out__: types_error::PgResult<datum::Datum> = {
-                Ok(datum::Datum::from_bool(
-                    match adt_geo::lseg::lseg_intersect(&a, &b) {
-                        Ok(v__) => v__,
-                        Err(err__) => return fail(e__, err__.into()),
-                    },
-                ))
-            };
-            out__
-        } {
-            Ok(d__) => ok((d__.as_bool() as i64)),
-            Err(err__) => fail(e__, err__.into()),
-        }
+        out__
+    } {
+        Ok(d__) => ok((d__.as_bool() as i64)),
+        Err(err__) => fail(e__, err__.into()),
     }
 }
 
 pub extern "C-unwind" fn lseg_parallel(e__: *mut ErrSlot, a0__: View, a1__: View) -> Ret {
-    unsafe {
-        let a = {
-            let out__: types_core::geo::LSEG =
-                { types_core::geo::LSEG::from_datum_bytes(a0__.bytes()) };
-            out__
+    let a = {
+        let out__: types_core::geo::LSEG =
+            { types_core::geo::LSEG::from_datum_bytes(a0__.bytes()) };
+        out__
+    };
+    let b = {
+        let out__: types_core::geo::LSEG =
+            { types_core::geo::LSEG::from_datum_bytes(a1__.bytes()) };
+        out__
+    };
+    match {
+        let out__: types_error::PgResult<datum::Datum> = {
+            Ok(datum::Datum::from_bool(
+                match adt_geo::lseg::lseg_parallel(&a, &b) {
+                    Ok(v__) => v__,
+                    Err(err__) => return fail(e__, err__.into()),
+                },
+            ))
         };
-        let b = {
-            let out__: types_core::geo::LSEG =
-                { types_core::geo::LSEG::from_datum_bytes(a1__.bytes()) };
-            out__
-        };
-        match {
-            let out__: types_error::PgResult<datum::Datum> = {
-                Ok(datum::Datum::from_bool(
-                    match adt_geo::lseg::lseg_parallel(&a, &b) {
-                        Ok(v__) => v__,
-                        Err(err__) => return fail(e__, err__.into()),
-                    },
-                ))
-            };
-            out__
-        } {
-            Ok(d__) => ok((d__.as_bool() as i64)),
-            Err(err__) => fail(e__, err__.into()),
-        }
+        out__
+    } {
+        Ok(d__) => ok((d__.as_bool() as i64)),
+        Err(err__) => fail(e__, err__.into()),
     }
 }
 
 pub extern "C-unwind" fn lseg_perp(e__: *mut ErrSlot, a0__: View, a1__: View) -> Ret {
-    unsafe {
-        let a = {
-            let out__: types_core::geo::LSEG =
-                { types_core::geo::LSEG::from_datum_bytes(a0__.bytes()) };
-            out__
+    let a = {
+        let out__: types_core::geo::LSEG =
+            { types_core::geo::LSEG::from_datum_bytes(a0__.bytes()) };
+        out__
+    };
+    let b = {
+        let out__: types_core::geo::LSEG =
+            { types_core::geo::LSEG::from_datum_bytes(a1__.bytes()) };
+        out__
+    };
+    match {
+        let out__: types_error::PgResult<datum::Datum> = {
+            Ok(datum::Datum::from_bool(
+                match adt_geo::lseg::lseg_perp(&a, &b) {
+                    Ok(v__) => v__,
+                    Err(err__) => return fail(e__, err__.into()),
+                },
+            ))
         };
-        let b = {
-            let out__: types_core::geo::LSEG =
-                { types_core::geo::LSEG::from_datum_bytes(a1__.bytes()) };
-            out__
-        };
-        match {
-            let out__: types_error::PgResult<datum::Datum> = {
-                Ok(datum::Datum::from_bool(
-                    match adt_geo::lseg::lseg_perp(&a, &b) {
-                        Ok(v__) => v__,
-                        Err(err__) => return fail(e__, err__.into()),
-                    },
-                ))
-            };
-            out__
-        } {
-            Ok(d__) => ok((d__.as_bool() as i64)),
-            Err(err__) => fail(e__, err__.into()),
-        }
+        out__
+    } {
+        Ok(d__) => ok((d__.as_bool() as i64)),
+        Err(err__) => fail(e__, err__.into()),
     }
 }
 
 pub extern "C-unwind" fn lseg_vertical(e__: *mut ErrSlot, a0__: View) -> Ret {
-    unsafe {
-        let ls = {
-            let out__: types_core::geo::LSEG =
-                { types_core::geo::LSEG::from_datum_bytes(a0__.bytes()) };
-            out__
-        };
-        match {
-            let out__: types_error::PgResult<datum::Datum> =
-                { Ok(datum::Datum::from_bool(adt_geo::lseg::lseg_vertical(&ls))) };
-            out__
-        } {
-            Ok(d__) => ok((d__.as_bool() as i64)),
-            Err(err__) => fail(e__, err__.into()),
-        }
+    let ls = {
+        let out__: types_core::geo::LSEG =
+            { types_core::geo::LSEG::from_datum_bytes(a0__.bytes()) };
+        out__
+    };
+    match {
+        let out__: types_error::PgResult<datum::Datum> =
+            { Ok(datum::Datum::from_bool(adt_geo::lseg::lseg_vertical(&ls))) };
+        out__
+    } {
+        Ok(d__) => ok((d__.as_bool() as i64)),
+        Err(err__) => fail(e__, err__.into()),
     }
 }
 
 pub extern "C-unwind" fn lseg_horizontal(e__: *mut ErrSlot, a0__: View) -> Ret {
-    unsafe {
-        let ls = {
-            let out__: types_core::geo::LSEG =
-                { types_core::geo::LSEG::from_datum_bytes(a0__.bytes()) };
-            out__
-        };
-        match {
-            let out__: types_error::PgResult<datum::Datum> =
-                { Ok(datum::Datum::from_bool(adt_geo::lseg::lseg_horizontal(&ls))) };
-            out__
-        } {
-            Ok(d__) => ok((d__.as_bool() as i64)),
-            Err(err__) => fail(e__, err__.into()),
-        }
+    let ls = {
+        let out__: types_core::geo::LSEG =
+            { types_core::geo::LSEG::from_datum_bytes(a0__.bytes()) };
+        out__
+    };
+    match {
+        let out__: types_error::PgResult<datum::Datum> =
+            { Ok(datum::Datum::from_bool(adt_geo::lseg::lseg_horizontal(&ls))) };
+        out__
+    } {
+        Ok(d__) => ok((d__.as_bool() as i64)),
+        Err(err__) => fail(e__, err__.into()),
     }
 }
 
 pub extern "C-unwind" fn lseg_eq(e__: *mut ErrSlot, a0__: View, a1__: View) -> Ret {
-    unsafe {
-        let a = {
-            let out__: types_core::geo::LSEG =
-                { types_core::geo::LSEG::from_datum_bytes(a0__.bytes()) };
-            out__
-        };
-        let b = {
-            let out__: types_core::geo::LSEG =
-                { types_core::geo::LSEG::from_datum_bytes(a1__.bytes()) };
-            out__
-        };
-        match {
-            let out__: types_error::PgResult<datum::Datum> =
-                { Ok(datum::Datum::from_bool(adt_geo::lseg::lseg_eq(&a, &b))) };
-            out__
-        } {
-            Ok(d__) => ok((d__.as_bool() as i64)),
-            Err(err__) => fail(e__, err__.into()),
-        }
+    let a = {
+        let out__: types_core::geo::LSEG =
+            { types_core::geo::LSEG::from_datum_bytes(a0__.bytes()) };
+        out__
+    };
+    let b = {
+        let out__: types_core::geo::LSEG =
+            { types_core::geo::LSEG::from_datum_bytes(a1__.bytes()) };
+        out__
+    };
+    match {
+        let out__: types_error::PgResult<datum::Datum> =
+            { Ok(datum::Datum::from_bool(adt_geo::lseg::lseg_eq(&a, &b))) };
+        out__
+    } {
+        Ok(d__) => ok((d__.as_bool() as i64)),
+        Err(err__) => fail(e__, err__.into()),
     }
 }
 
 pub extern "C-unwind" fn timestamptz_izone(e__: *mut ErrSlot, a0__: View, a1__: i64) -> Ret {
-    unsafe {
-        let zone = {
-            let out__: adt_datetime::Interval = {
-                {
-                    let p = a0__.ptr;
-                    adt_datetime::Interval {
-                        time: (p as *const i64).read_unaligned(),
-                        day: (p.add(8) as *const i32).read_unaligned(),
-                        month: (p.add(12) as *const i32).read_unaligned(),
-                    }
+    let zone = {
+        let out__: adt_datetime::Interval = {
+            (unsafe {
+                let p = a0__.ptr;
+                adt_datetime::Interval {
+                    time: (p as *const i64).read_unaligned(),
+                    day: (p.add(8) as *const i32).read_unaligned(),
+                    month: (p.add(12) as *const i32).read_unaligned(),
                 }
-            };
-            out__
+            })
         };
-        ok(
-            (match adt_timestamp::interval::timestamptz_izone(&zone, a1__) {
-                Ok(v__) => v__,
-                Err(err__) => return fail(e__, err__.into()),
-            }),
-        )
-    }
+        out__
+    };
+    ok(
+        (match adt_timestamp::interval::timestamptz_izone(&zone, a1__) {
+            Ok(v__) => v__,
+            Err(err__) => return fail(e__, err__.into()),
+        }),
+    )
 }
 
 pub extern "C-unwind" fn aclcontains(e__: *mut ErrSlot, a0__: View, a1__: View) -> Ret {
-    with_scratch(|mcx__| unsafe {
+    with_scratch(|mcx__| {
         let v = (unsafe { ::fmgr::PackedVarlena::from_ptr(a0__.ptr) });
         let acl = match adt_acl::varlena::decode_acl_payload(mcx__, v.data()) {
             Ok(v__) => v__,
@@ -3379,2257 +3145,2077 @@ pub extern "C-unwind" fn aclcontains(e__: *mut ErrSlot, a0__: View, a1__: View) 
 }
 
 pub extern "C-unwind" fn aclitem_eq(e__: *mut ErrSlot, a0__: View, a1__: View) -> Ret {
-    unsafe {
-        let a1 = {
-            let out__: adt_acl::AclItem = {
-                let b = a0__.bytes();
-                let mut g = [0u8; 4];
-                let mut r_v__ = [0u8; 4];
-                let mut p = [0u8; 8];
-                g.copy_from_slice(&b[0..4]);
-                r_v__.copy_from_slice(&b[4..8]);
-                p.copy_from_slice(&b[8..16]);
-                adt_acl::AclItem {
-                    ai_grantee: u32::from_le_bytes(g),
-                    ai_grantor: u32::from_le_bytes(r_v__),
-                    ai_privs: u64::from_le_bytes(p),
-                }
-            };
-            out__
+    let a1 = {
+        let out__: adt_acl::AclItem = {
+            let b = a0__.bytes();
+            let mut g = [0u8; 4];
+            let mut r_v__ = [0u8; 4];
+            let mut p = [0u8; 8];
+            g.copy_from_slice(&b[0..4]);
+            r_v__.copy_from_slice(&b[4..8]);
+            p.copy_from_slice(&b[8..16]);
+            adt_acl::AclItem {
+                ai_grantee: u32::from_le_bytes(g),
+                ai_grantor: u32::from_le_bytes(r_v__),
+                ai_privs: u64::from_le_bytes(p),
+            }
         };
-        let a2 = {
-            let out__: adt_acl::AclItem = {
-                let b = a1__.bytes();
-                let mut g = [0u8; 4];
-                let mut r_v__ = [0u8; 4];
-                let mut p = [0u8; 8];
-                g.copy_from_slice(&b[0..4]);
-                r_v__.copy_from_slice(&b[4..8]);
-                p.copy_from_slice(&b[8..16]);
-                adt_acl::AclItem {
-                    ai_grantee: u32::from_le_bytes(g),
-                    ai_grantor: u32::from_le_bytes(r_v__),
-                    ai_privs: u64::from_le_bytes(p),
-                }
-            };
-            out__
+        out__
+    };
+    let a2 = {
+        let out__: adt_acl::AclItem = {
+            let b = a1__.bytes();
+            let mut g = [0u8; 4];
+            let mut r_v__ = [0u8; 4];
+            let mut p = [0u8; 8];
+            g.copy_from_slice(&b[0..4]);
+            r_v__.copy_from_slice(&b[4..8]);
+            p.copy_from_slice(&b[8..16]);
+            adt_acl::AclItem {
+                ai_grantee: u32::from_le_bytes(g),
+                ai_grantor: u32::from_le_bytes(r_v__),
+                ai_privs: u64::from_le_bytes(p),
+            }
         };
-        ok(((a1 == a2) as i64))
-    }
+        out__
+    };
+    ok(((a1 == a2) as i64))
 }
 
 pub extern "C-unwind" fn interval_eq(e__: *mut ErrSlot, a0__: View, a1__: View) -> Ret {
-    unsafe {
-        let a = {
-            let out__: adt_datetime::Interval = {
-                {
-                    let p = a0__.ptr;
-                    adt_datetime::Interval {
-                        time: (p as *const i64).read_unaligned(),
-                        day: (p.add(8) as *const i32).read_unaligned(),
-                        month: (p.add(12) as *const i32).read_unaligned(),
-                    }
+    let a = {
+        let out__: adt_datetime::Interval = {
+            (unsafe {
+                let p = a0__.ptr;
+                adt_datetime::Interval {
+                    time: (p as *const i64).read_unaligned(),
+                    day: (p.add(8) as *const i32).read_unaligned(),
+                    month: (p.add(12) as *const i32).read_unaligned(),
                 }
-            };
-            out__
+            })
         };
-        let b = {
-            let out__: adt_datetime::Interval = {
-                {
-                    let p = a1__.ptr;
-                    adt_datetime::Interval {
-                        time: (p as *const i64).read_unaligned(),
-                        day: (p.add(8) as *const i32).read_unaligned(),
-                        month: (p.add(12) as *const i32).read_unaligned(),
-                    }
+        out__
+    };
+    let b = {
+        let out__: adt_datetime::Interval = {
+            (unsafe {
+                let p = a1__.ptr;
+                adt_datetime::Interval {
+                    time: (p as *const i64).read_unaligned(),
+                    day: (p.add(8) as *const i32).read_unaligned(),
+                    month: (p.add(12) as *const i32).read_unaligned(),
                 }
-            };
-            out__
+            })
         };
-        ok(((adt_timestamp::interval::interval_cmp_internal(&a, &b) == 0) as i64))
-    }
+        out__
+    };
+    ok(((adt_timestamp::interval::interval_cmp_internal(&a, &b) == 0) as i64))
 }
 
 pub extern "C-unwind" fn interval_ne(e__: *mut ErrSlot, a0__: View, a1__: View) -> Ret {
-    unsafe {
-        let a = {
-            let out__: adt_datetime::Interval = {
-                {
-                    let p = a0__.ptr;
-                    adt_datetime::Interval {
-                        time: (p as *const i64).read_unaligned(),
-                        day: (p.add(8) as *const i32).read_unaligned(),
-                        month: (p.add(12) as *const i32).read_unaligned(),
-                    }
+    let a = {
+        let out__: adt_datetime::Interval = {
+            (unsafe {
+                let p = a0__.ptr;
+                adt_datetime::Interval {
+                    time: (p as *const i64).read_unaligned(),
+                    day: (p.add(8) as *const i32).read_unaligned(),
+                    month: (p.add(12) as *const i32).read_unaligned(),
                 }
-            };
-            out__
+            })
         };
-        let b = {
-            let out__: adt_datetime::Interval = {
-                {
-                    let p = a1__.ptr;
-                    adt_datetime::Interval {
-                        time: (p as *const i64).read_unaligned(),
-                        day: (p.add(8) as *const i32).read_unaligned(),
-                        month: (p.add(12) as *const i32).read_unaligned(),
-                    }
+        out__
+    };
+    let b = {
+        let out__: adt_datetime::Interval = {
+            (unsafe {
+                let p = a1__.ptr;
+                adt_datetime::Interval {
+                    time: (p as *const i64).read_unaligned(),
+                    day: (p.add(8) as *const i32).read_unaligned(),
+                    month: (p.add(12) as *const i32).read_unaligned(),
                 }
-            };
-            out__
+            })
         };
-        ok(((adt_timestamp::interval::interval_cmp_internal(&a, &b) != 0) as i64))
-    }
+        out__
+    };
+    ok(((adt_timestamp::interval::interval_cmp_internal(&a, &b) != 0) as i64))
 }
 
 pub extern "C-unwind" fn interval_lt(e__: *mut ErrSlot, a0__: View, a1__: View) -> Ret {
-    unsafe {
-        let a = {
-            let out__: adt_datetime::Interval = {
-                {
-                    let p = a0__.ptr;
-                    adt_datetime::Interval {
-                        time: (p as *const i64).read_unaligned(),
-                        day: (p.add(8) as *const i32).read_unaligned(),
-                        month: (p.add(12) as *const i32).read_unaligned(),
-                    }
+    let a = {
+        let out__: adt_datetime::Interval = {
+            (unsafe {
+                let p = a0__.ptr;
+                adt_datetime::Interval {
+                    time: (p as *const i64).read_unaligned(),
+                    day: (p.add(8) as *const i32).read_unaligned(),
+                    month: (p.add(12) as *const i32).read_unaligned(),
                 }
-            };
-            out__
+            })
         };
-        let b = {
-            let out__: adt_datetime::Interval = {
-                {
-                    let p = a1__.ptr;
-                    adt_datetime::Interval {
-                        time: (p as *const i64).read_unaligned(),
-                        day: (p.add(8) as *const i32).read_unaligned(),
-                        month: (p.add(12) as *const i32).read_unaligned(),
-                    }
+        out__
+    };
+    let b = {
+        let out__: adt_datetime::Interval = {
+            (unsafe {
+                let p = a1__.ptr;
+                adt_datetime::Interval {
+                    time: (p as *const i64).read_unaligned(),
+                    day: (p.add(8) as *const i32).read_unaligned(),
+                    month: (p.add(12) as *const i32).read_unaligned(),
                 }
-            };
-            out__
+            })
         };
-        ok(((adt_timestamp::interval::interval_cmp_internal(&a, &b) < 0) as i64))
-    }
+        out__
+    };
+    ok(((adt_timestamp::interval::interval_cmp_internal(&a, &b) < 0) as i64))
 }
 
 pub extern "C-unwind" fn interval_le(e__: *mut ErrSlot, a0__: View, a1__: View) -> Ret {
-    unsafe {
-        let a = {
-            let out__: adt_datetime::Interval = {
-                {
-                    let p = a0__.ptr;
-                    adt_datetime::Interval {
-                        time: (p as *const i64).read_unaligned(),
-                        day: (p.add(8) as *const i32).read_unaligned(),
-                        month: (p.add(12) as *const i32).read_unaligned(),
-                    }
+    let a = {
+        let out__: adt_datetime::Interval = {
+            (unsafe {
+                let p = a0__.ptr;
+                adt_datetime::Interval {
+                    time: (p as *const i64).read_unaligned(),
+                    day: (p.add(8) as *const i32).read_unaligned(),
+                    month: (p.add(12) as *const i32).read_unaligned(),
                 }
-            };
-            out__
+            })
         };
-        let b = {
-            let out__: adt_datetime::Interval = {
-                {
-                    let p = a1__.ptr;
-                    adt_datetime::Interval {
-                        time: (p as *const i64).read_unaligned(),
-                        day: (p.add(8) as *const i32).read_unaligned(),
-                        month: (p.add(12) as *const i32).read_unaligned(),
-                    }
+        out__
+    };
+    let b = {
+        let out__: adt_datetime::Interval = {
+            (unsafe {
+                let p = a1__.ptr;
+                adt_datetime::Interval {
+                    time: (p as *const i64).read_unaligned(),
+                    day: (p.add(8) as *const i32).read_unaligned(),
+                    month: (p.add(12) as *const i32).read_unaligned(),
                 }
-            };
-            out__
+            })
         };
-        ok(((adt_timestamp::interval::interval_cmp_internal(&a, &b) <= 0) as i64))
-    }
+        out__
+    };
+    ok(((adt_timestamp::interval::interval_cmp_internal(&a, &b) <= 0) as i64))
 }
 
 pub extern "C-unwind" fn interval_ge(e__: *mut ErrSlot, a0__: View, a1__: View) -> Ret {
-    unsafe {
-        let a = {
-            let out__: adt_datetime::Interval = {
-                {
-                    let p = a0__.ptr;
-                    adt_datetime::Interval {
-                        time: (p as *const i64).read_unaligned(),
-                        day: (p.add(8) as *const i32).read_unaligned(),
-                        month: (p.add(12) as *const i32).read_unaligned(),
-                    }
+    let a = {
+        let out__: adt_datetime::Interval = {
+            (unsafe {
+                let p = a0__.ptr;
+                adt_datetime::Interval {
+                    time: (p as *const i64).read_unaligned(),
+                    day: (p.add(8) as *const i32).read_unaligned(),
+                    month: (p.add(12) as *const i32).read_unaligned(),
                 }
-            };
-            out__
+            })
         };
-        let b = {
-            let out__: adt_datetime::Interval = {
-                {
-                    let p = a1__.ptr;
-                    adt_datetime::Interval {
-                        time: (p as *const i64).read_unaligned(),
-                        day: (p.add(8) as *const i32).read_unaligned(),
-                        month: (p.add(12) as *const i32).read_unaligned(),
-                    }
+        out__
+    };
+    let b = {
+        let out__: adt_datetime::Interval = {
+            (unsafe {
+                let p = a1__.ptr;
+                adt_datetime::Interval {
+                    time: (p as *const i64).read_unaligned(),
+                    day: (p.add(8) as *const i32).read_unaligned(),
+                    month: (p.add(12) as *const i32).read_unaligned(),
                 }
-            };
-            out__
+            })
         };
-        ok(((adt_timestamp::interval::interval_cmp_internal(&a, &b) >= 0) as i64))
-    }
+        out__
+    };
+    ok(((adt_timestamp::interval::interval_cmp_internal(&a, &b) >= 0) as i64))
 }
 
 pub extern "C-unwind" fn interval_gt(e__: *mut ErrSlot, a0__: View, a1__: View) -> Ret {
-    unsafe {
-        let a = {
-            let out__: adt_datetime::Interval = {
-                {
-                    let p = a0__.ptr;
-                    adt_datetime::Interval {
-                        time: (p as *const i64).read_unaligned(),
-                        day: (p.add(8) as *const i32).read_unaligned(),
-                        month: (p.add(12) as *const i32).read_unaligned(),
-                    }
+    let a = {
+        let out__: adt_datetime::Interval = {
+            (unsafe {
+                let p = a0__.ptr;
+                adt_datetime::Interval {
+                    time: (p as *const i64).read_unaligned(),
+                    day: (p.add(8) as *const i32).read_unaligned(),
+                    month: (p.add(12) as *const i32).read_unaligned(),
                 }
-            };
-            out__
+            })
         };
-        let b = {
-            let out__: adt_datetime::Interval = {
-                {
-                    let p = a1__.ptr;
-                    adt_datetime::Interval {
-                        time: (p as *const i64).read_unaligned(),
-                        day: (p.add(8) as *const i32).read_unaligned(),
-                        month: (p.add(12) as *const i32).read_unaligned(),
-                    }
+        out__
+    };
+    let b = {
+        let out__: adt_datetime::Interval = {
+            (unsafe {
+                let p = a1__.ptr;
+                adt_datetime::Interval {
+                    time: (p as *const i64).read_unaligned(),
+                    day: (p.add(8) as *const i32).read_unaligned(),
+                    month: (p.add(12) as *const i32).read_unaligned(),
                 }
-            };
-            out__
+            })
         };
-        ok(((adt_timestamp::interval::interval_cmp_internal(&a, &b) > 0) as i64))
-    }
+        out__
+    };
+    ok(((adt_timestamp::interval::interval_cmp_internal(&a, &b) > 0) as i64))
 }
 
 pub extern "C-unwind" fn timestamptz_pl_interval(e__: *mut ErrSlot, a0__: i64, a1__: View) -> Ret {
-    unsafe {
-        let iv = {
-            let out__: adt_datetime::Interval = {
-                {
-                    let p = a1__.ptr;
-                    adt_datetime::Interval {
-                        time: (p as *const i64).read_unaligned(),
-                        day: (p.add(8) as *const i32).read_unaligned(),
-                        month: (p.add(12) as *const i32).read_unaligned(),
-                    }
+    let iv = {
+        let out__: adt_datetime::Interval = {
+            (unsafe {
+                let p = a1__.ptr;
+                adt_datetime::Interval {
+                    time: (p as *const i64).read_unaligned(),
+                    day: (p.add(8) as *const i32).read_unaligned(),
+                    month: (p.add(12) as *const i32).read_unaligned(),
                 }
-            };
-            out__
+            })
         };
-        ok(
-            (match adt_timestamp::interval::timestamptz_pl_interval_internal(a0__, &iv, None) {
-                Ok(v__) => v__,
-                Err(err__) => return fail(e__, err__.into()),
-            }),
-        )
-    }
+        out__
+    };
+    ok(
+        (match adt_timestamp::interval::timestamptz_pl_interval_internal(a0__, &iv, None) {
+            Ok(v__) => v__,
+            Err(err__) => return fail(e__, err__.into()),
+        }),
+    )
 }
 
 pub extern "C-unwind" fn timestamptz_mi_interval(e__: *mut ErrSlot, a0__: i64, a1__: View) -> Ret {
-    unsafe {
-        let iv = {
-            let out__: adt_datetime::Interval = {
-                {
-                    let p = a1__.ptr;
-                    adt_datetime::Interval {
-                        time: (p as *const i64).read_unaligned(),
-                        day: (p.add(8) as *const i32).read_unaligned(),
-                        month: (p.add(12) as *const i32).read_unaligned(),
-                    }
+    let iv = {
+        let out__: adt_datetime::Interval = {
+            (unsafe {
+                let p = a1__.ptr;
+                adt_datetime::Interval {
+                    time: (p as *const i64).read_unaligned(),
+                    day: (p.add(8) as *const i32).read_unaligned(),
+                    month: (p.add(12) as *const i32).read_unaligned(),
                 }
-            };
-            out__
+            })
         };
-        ok(
-            (match adt_timestamp::interval::timestamptz_mi_interval_internal(a0__, &iv, None) {
-                Ok(v__) => v__,
-                Err(err__) => return fail(e__, err__.into()),
-            }),
-        )
-    }
+        out__
+    };
+    ok(
+        (match adt_timestamp::interval::timestamptz_mi_interval_internal(a0__, &iv, None) {
+            Ok(v__) => v__,
+            Err(err__) => return fail(e__, err__.into()),
+        }),
+    )
 }
 
 pub extern "C-unwind" fn tidne(e__: *mut ErrSlot, a0__: View, a1__: View) -> Ret {
-    unsafe {
-        let a = {
-            let out__: adt_scalar::Tid = {
-                let b = a0__.bytes();
-                let hi = u16::from_ne_bytes([b[0], b[1]]);
-                let lo = u16::from_ne_bytes([b[2], b[3]]);
-                adt_scalar::Tid {
-                    block: (((hi as u32) << 16) | (lo as u32)),
-                    offset: u16::from_ne_bytes([b[4], b[5]]),
-                }
-            };
-            out__
+    let a = {
+        let out__: adt_scalar::Tid = {
+            let b = a0__.bytes();
+            let hi = u16::from_ne_bytes([b[0], b[1]]);
+            let lo = u16::from_ne_bytes([b[2], b[3]]);
+            adt_scalar::Tid {
+                block: (((hi as u32) << 16) | (lo as u32)),
+                offset: u16::from_ne_bytes([b[4], b[5]]),
+            }
         };
-        let b = {
-            let out__: adt_scalar::Tid = {
-                let b = a1__.bytes();
-                let hi = u16::from_ne_bytes([b[0], b[1]]);
-                let lo = u16::from_ne_bytes([b[2], b[3]]);
-                adt_scalar::Tid {
-                    block: (((hi as u32) << 16) | (lo as u32)),
-                    offset: u16::from_ne_bytes([b[4], b[5]]),
-                }
-            };
-            out__
+        out__
+    };
+    let b = {
+        let out__: adt_scalar::Tid = {
+            let b = a1__.bytes();
+            let hi = u16::from_ne_bytes([b[0], b[1]]);
+            let lo = u16::from_ne_bytes([b[2], b[3]]);
+            adt_scalar::Tid {
+                block: (((hi as u32) << 16) | (lo as u32)),
+                offset: u16::from_ne_bytes([b[4], b[5]]),
+            }
         };
-        ok(((adt_scalar::tid_cmp(a, b) != 0) as i64))
-    }
+        out__
+    };
+    ok(((adt_scalar::tid_cmp(a, b) != 0) as i64))
 }
 
 pub extern "C-unwind" fn tideq(e__: *mut ErrSlot, a0__: View, a1__: View) -> Ret {
-    unsafe {
-        let a = {
-            let out__: adt_scalar::Tid = {
-                let b = a0__.bytes();
-                let hi = u16::from_ne_bytes([b[0], b[1]]);
-                let lo = u16::from_ne_bytes([b[2], b[3]]);
-                adt_scalar::Tid {
-                    block: (((hi as u32) << 16) | (lo as u32)),
-                    offset: u16::from_ne_bytes([b[4], b[5]]),
-                }
-            };
-            out__
+    let a = {
+        let out__: adt_scalar::Tid = {
+            let b = a0__.bytes();
+            let hi = u16::from_ne_bytes([b[0], b[1]]);
+            let lo = u16::from_ne_bytes([b[2], b[3]]);
+            adt_scalar::Tid {
+                block: (((hi as u32) << 16) | (lo as u32)),
+                offset: u16::from_ne_bytes([b[4], b[5]]),
+            }
         };
-        let b = {
-            let out__: adt_scalar::Tid = {
-                let b = a1__.bytes();
-                let hi = u16::from_ne_bytes([b[0], b[1]]);
-                let lo = u16::from_ne_bytes([b[2], b[3]]);
-                adt_scalar::Tid {
-                    block: (((hi as u32) << 16) | (lo as u32)),
-                    offset: u16::from_ne_bytes([b[4], b[5]]),
-                }
-            };
-            out__
+        out__
+    };
+    let b = {
+        let out__: adt_scalar::Tid = {
+            let b = a1__.bytes();
+            let hi = u16::from_ne_bytes([b[0], b[1]]);
+            let lo = u16::from_ne_bytes([b[2], b[3]]);
+            adt_scalar::Tid {
+                block: (((hi as u32) << 16) | (lo as u32)),
+                offset: u16::from_ne_bytes([b[4], b[5]]),
+            }
         };
-        ok(((adt_scalar::tid_cmp(a, b) == 0) as i64))
-    }
+        out__
+    };
+    ok(((adt_scalar::tid_cmp(a, b) == 0) as i64))
 }
 
 pub extern "C-unwind" fn datetimetz_timestamptz(e__: *mut ErrSlot, a0__: i64, a1__: View) -> Ret {
-    unsafe {
-        let tt = {
-            let out__: adt_date::TimeTzADT = {
-                {
-                    let p = a1__.ptr;
-                    adt_date::TimeTzADT {
-                        time: (p as *const i64).read_unaligned(),
-                        zone: (p.add(8) as *const i32).read_unaligned(),
-                    }
+    let tt = {
+        let out__: adt_date::TimeTzADT = {
+            (unsafe {
+                let p = a1__.ptr;
+                adt_date::TimeTzADT {
+                    time: (p as *const i64).read_unaligned(),
+                    zone: (p.add(8) as *const i32).read_unaligned(),
                 }
-            };
-            out__
+            })
         };
-        ok((match adt_date::datetimetz_timestamptz(
-            {
-                let out__: adt_date::DateADT = { (a0__ as i32) };
-                out__
-            },
-            &tt,
-        ) {
-            Ok(v__) => v__,
-            Err(err__) => return fail(e__, err__.into()),
-        }))
-    }
+        out__
+    };
+    ok((match adt_date::datetimetz_timestamptz(
+        {
+            let out__: adt_date::DateADT = { (a0__ as i32) };
+            out__
+        },
+        &tt,
+    ) {
+        Ok(v__) => v__,
+        Err(err__) => return fail(e__, err__.into()),
+    }))
 }
 
 pub extern "C-unwind" fn interval_cmp(e__: *mut ErrSlot, a0__: View, a1__: View) -> Ret {
-    unsafe {
-        let a = {
-            let out__: adt_datetime::Interval = {
-                {
-                    let p = a0__.ptr;
-                    adt_datetime::Interval {
-                        time: (p as *const i64).read_unaligned(),
-                        day: (p.add(8) as *const i32).read_unaligned(),
-                        month: (p.add(12) as *const i32).read_unaligned(),
-                    }
+    let a = {
+        let out__: adt_datetime::Interval = {
+            (unsafe {
+                let p = a0__.ptr;
+                adt_datetime::Interval {
+                    time: (p as *const i64).read_unaligned(),
+                    day: (p.add(8) as *const i32).read_unaligned(),
+                    month: (p.add(12) as *const i32).read_unaligned(),
                 }
-            };
-            out__
+            })
         };
-        let b = {
-            let out__: adt_datetime::Interval = {
-                {
-                    let p = a1__.ptr;
-                    adt_datetime::Interval {
-                        time: (p as *const i64).read_unaligned(),
-                        day: (p.add(8) as *const i32).read_unaligned(),
-                        month: (p.add(12) as *const i32).read_unaligned(),
-                    }
+        out__
+    };
+    let b = {
+        let out__: adt_datetime::Interval = {
+            (unsafe {
+                let p = a1__.ptr;
+                adt_datetime::Interval {
+                    time: (p as *const i64).read_unaligned(),
+                    day: (p.add(8) as *const i32).read_unaligned(),
+                    month: (p.add(12) as *const i32).read_unaligned(),
                 }
-            };
-            out__
+            })
         };
-        ok((adt_timestamp::interval::interval_cmp_internal(&a, &b) as i64))
-    }
+        out__
+    };
+    ok((adt_timestamp::interval::interval_cmp_internal(&a, &b) as i64))
 }
 
 pub extern "C-unwind" fn timetz_eq(e__: *mut ErrSlot, a0__: View, a1__: View) -> Ret {
-    unsafe {
-        let a = {
-            let out__: adt_date::TimeTzADT = {
-                {
-                    let p = a0__.ptr;
-                    adt_date::TimeTzADT {
-                        time: (p as *const i64).read_unaligned(),
-                        zone: (p.add(8) as *const i32).read_unaligned(),
-                    }
+    let a = {
+        let out__: adt_date::TimeTzADT = {
+            (unsafe {
+                let p = a0__.ptr;
+                adt_date::TimeTzADT {
+                    time: (p as *const i64).read_unaligned(),
+                    zone: (p.add(8) as *const i32).read_unaligned(),
                 }
-            };
-            out__
+            })
         };
-        let b = {
-            let out__: adt_date::TimeTzADT = {
-                {
-                    let p = a1__.ptr;
-                    adt_date::TimeTzADT {
-                        time: (p as *const i64).read_unaligned(),
-                        zone: (p.add(8) as *const i32).read_unaligned(),
-                    }
+        out__
+    };
+    let b = {
+        let out__: adt_date::TimeTzADT = {
+            (unsafe {
+                let p = a1__.ptr;
+                adt_date::TimeTzADT {
+                    time: (p as *const i64).read_unaligned(),
+                    zone: (p.add(8) as *const i32).read_unaligned(),
                 }
-            };
-            out__
+            })
         };
-        ok(((adt_date::timetz_cmp_internal(&a, &b) == 0) as i64))
-    }
+        out__
+    };
+    ok(((adt_date::timetz_cmp_internal(&a, &b) == 0) as i64))
 }
 
 pub extern "C-unwind" fn timetz_ne(e__: *mut ErrSlot, a0__: View, a1__: View) -> Ret {
-    unsafe {
-        let a = {
-            let out__: adt_date::TimeTzADT = {
-                {
-                    let p = a0__.ptr;
-                    adt_date::TimeTzADT {
-                        time: (p as *const i64).read_unaligned(),
-                        zone: (p.add(8) as *const i32).read_unaligned(),
-                    }
+    let a = {
+        let out__: adt_date::TimeTzADT = {
+            (unsafe {
+                let p = a0__.ptr;
+                adt_date::TimeTzADT {
+                    time: (p as *const i64).read_unaligned(),
+                    zone: (p.add(8) as *const i32).read_unaligned(),
                 }
-            };
-            out__
+            })
         };
-        let b = {
-            let out__: adt_date::TimeTzADT = {
-                {
-                    let p = a1__.ptr;
-                    adt_date::TimeTzADT {
-                        time: (p as *const i64).read_unaligned(),
-                        zone: (p.add(8) as *const i32).read_unaligned(),
-                    }
+        out__
+    };
+    let b = {
+        let out__: adt_date::TimeTzADT = {
+            (unsafe {
+                let p = a1__.ptr;
+                adt_date::TimeTzADT {
+                    time: (p as *const i64).read_unaligned(),
+                    zone: (p.add(8) as *const i32).read_unaligned(),
                 }
-            };
-            out__
+            })
         };
-        ok(((adt_date::timetz_cmp_internal(&a, &b) != 0) as i64))
-    }
+        out__
+    };
+    ok(((adt_date::timetz_cmp_internal(&a, &b) != 0) as i64))
 }
 
 pub extern "C-unwind" fn timetz_lt(e__: *mut ErrSlot, a0__: View, a1__: View) -> Ret {
-    unsafe {
-        let a = {
-            let out__: adt_date::TimeTzADT = {
-                {
-                    let p = a0__.ptr;
-                    adt_date::TimeTzADT {
-                        time: (p as *const i64).read_unaligned(),
-                        zone: (p.add(8) as *const i32).read_unaligned(),
-                    }
+    let a = {
+        let out__: adt_date::TimeTzADT = {
+            (unsafe {
+                let p = a0__.ptr;
+                adt_date::TimeTzADT {
+                    time: (p as *const i64).read_unaligned(),
+                    zone: (p.add(8) as *const i32).read_unaligned(),
                 }
-            };
-            out__
+            })
         };
-        let b = {
-            let out__: adt_date::TimeTzADT = {
-                {
-                    let p = a1__.ptr;
-                    adt_date::TimeTzADT {
-                        time: (p as *const i64).read_unaligned(),
-                        zone: (p.add(8) as *const i32).read_unaligned(),
-                    }
+        out__
+    };
+    let b = {
+        let out__: adt_date::TimeTzADT = {
+            (unsafe {
+                let p = a1__.ptr;
+                adt_date::TimeTzADT {
+                    time: (p as *const i64).read_unaligned(),
+                    zone: (p.add(8) as *const i32).read_unaligned(),
                 }
-            };
-            out__
+            })
         };
-        ok(((adt_date::timetz_cmp_internal(&a, &b) < 0) as i64))
-    }
+        out__
+    };
+    ok(((adt_date::timetz_cmp_internal(&a, &b) < 0) as i64))
 }
 
 pub extern "C-unwind" fn timetz_le(e__: *mut ErrSlot, a0__: View, a1__: View) -> Ret {
-    unsafe {
-        let a = {
-            let out__: adt_date::TimeTzADT = {
-                {
-                    let p = a0__.ptr;
-                    adt_date::TimeTzADT {
-                        time: (p as *const i64).read_unaligned(),
-                        zone: (p.add(8) as *const i32).read_unaligned(),
-                    }
+    let a = {
+        let out__: adt_date::TimeTzADT = {
+            (unsafe {
+                let p = a0__.ptr;
+                adt_date::TimeTzADT {
+                    time: (p as *const i64).read_unaligned(),
+                    zone: (p.add(8) as *const i32).read_unaligned(),
                 }
-            };
-            out__
+            })
         };
-        let b = {
-            let out__: adt_date::TimeTzADT = {
-                {
-                    let p = a1__.ptr;
-                    adt_date::TimeTzADT {
-                        time: (p as *const i64).read_unaligned(),
-                        zone: (p.add(8) as *const i32).read_unaligned(),
-                    }
+        out__
+    };
+    let b = {
+        let out__: adt_date::TimeTzADT = {
+            (unsafe {
+                let p = a1__.ptr;
+                adt_date::TimeTzADT {
+                    time: (p as *const i64).read_unaligned(),
+                    zone: (p.add(8) as *const i32).read_unaligned(),
                 }
-            };
-            out__
+            })
         };
-        ok(((adt_date::timetz_cmp_internal(&a, &b) <= 0) as i64))
-    }
+        out__
+    };
+    ok(((adt_date::timetz_cmp_internal(&a, &b) <= 0) as i64))
 }
 
 pub extern "C-unwind" fn timetz_ge(e__: *mut ErrSlot, a0__: View, a1__: View) -> Ret {
-    unsafe {
-        let a = {
-            let out__: adt_date::TimeTzADT = {
-                {
-                    let p = a0__.ptr;
-                    adt_date::TimeTzADT {
-                        time: (p as *const i64).read_unaligned(),
-                        zone: (p.add(8) as *const i32).read_unaligned(),
-                    }
+    let a = {
+        let out__: adt_date::TimeTzADT = {
+            (unsafe {
+                let p = a0__.ptr;
+                adt_date::TimeTzADT {
+                    time: (p as *const i64).read_unaligned(),
+                    zone: (p.add(8) as *const i32).read_unaligned(),
                 }
-            };
-            out__
+            })
         };
-        let b = {
-            let out__: adt_date::TimeTzADT = {
-                {
-                    let p = a1__.ptr;
-                    adt_date::TimeTzADT {
-                        time: (p as *const i64).read_unaligned(),
-                        zone: (p.add(8) as *const i32).read_unaligned(),
-                    }
+        out__
+    };
+    let b = {
+        let out__: adt_date::TimeTzADT = {
+            (unsafe {
+                let p = a1__.ptr;
+                adt_date::TimeTzADT {
+                    time: (p as *const i64).read_unaligned(),
+                    zone: (p.add(8) as *const i32).read_unaligned(),
                 }
-            };
-            out__
+            })
         };
-        ok(((adt_date::timetz_cmp_internal(&a, &b) >= 0) as i64))
-    }
+        out__
+    };
+    ok(((adt_date::timetz_cmp_internal(&a, &b) >= 0) as i64))
 }
 
 pub extern "C-unwind" fn timetz_gt(e__: *mut ErrSlot, a0__: View, a1__: View) -> Ret {
-    unsafe {
-        let a = {
-            let out__: adt_date::TimeTzADT = {
-                {
-                    let p = a0__.ptr;
-                    adt_date::TimeTzADT {
-                        time: (p as *const i64).read_unaligned(),
-                        zone: (p.add(8) as *const i32).read_unaligned(),
-                    }
+    let a = {
+        let out__: adt_date::TimeTzADT = {
+            (unsafe {
+                let p = a0__.ptr;
+                adt_date::TimeTzADT {
+                    time: (p as *const i64).read_unaligned(),
+                    zone: (p.add(8) as *const i32).read_unaligned(),
                 }
-            };
-            out__
+            })
         };
-        let b = {
-            let out__: adt_date::TimeTzADT = {
-                {
-                    let p = a1__.ptr;
-                    adt_date::TimeTzADT {
-                        time: (p as *const i64).read_unaligned(),
-                        zone: (p.add(8) as *const i32).read_unaligned(),
-                    }
+        out__
+    };
+    let b = {
+        let out__: adt_date::TimeTzADT = {
+            (unsafe {
+                let p = a1__.ptr;
+                adt_date::TimeTzADT {
+                    time: (p as *const i64).read_unaligned(),
+                    zone: (p.add(8) as *const i32).read_unaligned(),
                 }
-            };
-            out__
+            })
         };
-        ok(((adt_date::timetz_cmp_internal(&a, &b) > 0) as i64))
-    }
+        out__
+    };
+    ok(((adt_date::timetz_cmp_internal(&a, &b) > 0) as i64))
 }
 
 pub extern "C-unwind" fn timetz_cmp(e__: *mut ErrSlot, a0__: View, a1__: View) -> Ret {
-    unsafe {
-        let a = {
-            let out__: adt_date::TimeTzADT = {
-                {
-                    let p = a0__.ptr;
-                    adt_date::TimeTzADT {
-                        time: (p as *const i64).read_unaligned(),
-                        zone: (p.add(8) as *const i32).read_unaligned(),
-                    }
+    let a = {
+        let out__: adt_date::TimeTzADT = {
+            (unsafe {
+                let p = a0__.ptr;
+                adt_date::TimeTzADT {
+                    time: (p as *const i64).read_unaligned(),
+                    zone: (p.add(8) as *const i32).read_unaligned(),
                 }
-            };
-            out__
+            })
         };
-        let b = {
-            let out__: adt_date::TimeTzADT = {
-                {
-                    let p = a1__.ptr;
-                    adt_date::TimeTzADT {
-                        time: (p as *const i64).read_unaligned(),
-                        zone: (p.add(8) as *const i32).read_unaligned(),
-                    }
+        out__
+    };
+    let b = {
+        let out__: adt_date::TimeTzADT = {
+            (unsafe {
+                let p = a1__.ptr;
+                adt_date::TimeTzADT {
+                    time: (p as *const i64).read_unaligned(),
+                    zone: (p.add(8) as *const i32).read_unaligned(),
                 }
-            };
-            out__
+            })
         };
-        ok((adt_date::timetz_cmp_internal(&a, &b) as i64))
-    }
+        out__
+    };
+    ok((adt_date::timetz_cmp_internal(&a, &b) as i64))
 }
 
 pub extern "C-unwind" fn interval_finite(e__: *mut ErrSlot, a0__: View) -> Ret {
-    unsafe {
-        ok((!{
-            let out__: adt_datetime::Interval = {
-                {
-                    let p = a0__.ptr;
-                    adt_datetime::Interval {
-                        time: (p as *const i64).read_unaligned(),
-                        day: (p.add(8) as *const i32).read_unaligned(),
-                        month: (p.add(12) as *const i32).read_unaligned(),
-                    }
+    ok((!{
+        let out__: adt_datetime::Interval = {
+            (unsafe {
+                let p = a0__.ptr;
+                adt_datetime::Interval {
+                    time: (p as *const i64).read_unaligned(),
+                    day: (p.add(8) as *const i32).read_unaligned(),
+                    month: (p.add(12) as *const i32).read_unaligned(),
                 }
-            };
-            out__
-        }
-        .not_finite() as i64))
+            })
+        };
+        out__
     }
+    .not_finite() as i64))
 }
 
 pub extern "C-unwind" fn line_parallel(e__: *mut ErrSlot, a0__: View, a1__: View) -> Ret {
-    unsafe {
-        let a = {
-            let out__: types_core::geo::LINE =
-                { types_core::geo::LINE::from_datum_bytes(a0__.bytes()) };
-            out__
+    let a = {
+        let out__: types_core::geo::LINE =
+            { types_core::geo::LINE::from_datum_bytes(a0__.bytes()) };
+        out__
+    };
+    let b = {
+        let out__: types_core::geo::LINE =
+            { types_core::geo::LINE::from_datum_bytes(a1__.bytes()) };
+        out__
+    };
+    match {
+        let out__: types_error::PgResult<datum::Datum> = {
+            Ok(datum::Datum::from_bool(
+                match adt_geo::line::line_parallel(&a, &b) {
+                    Ok(v__) => v__,
+                    Err(err__) => return fail(e__, err__.into()),
+                },
+            ))
         };
-        let b = {
-            let out__: types_core::geo::LINE =
-                { types_core::geo::LINE::from_datum_bytes(a1__.bytes()) };
-            out__
-        };
-        match {
-            let out__: types_error::PgResult<datum::Datum> = {
-                Ok(datum::Datum::from_bool(
-                    match adt_geo::line::line_parallel(&a, &b) {
-                        Ok(v__) => v__,
-                        Err(err__) => return fail(e__, err__.into()),
-                    },
-                ))
-            };
-            out__
-        } {
-            Ok(d__) => ok((d__.as_bool() as i64)),
-            Err(err__) => fail(e__, err__.into()),
-        }
+        out__
+    } {
+        Ok(d__) => ok((d__.as_bool() as i64)),
+        Err(err__) => fail(e__, err__.into()),
     }
 }
 
 pub extern "C-unwind" fn line_perp(e__: *mut ErrSlot, a0__: View, a1__: View) -> Ret {
-    unsafe {
-        let a = {
-            let out__: types_core::geo::LINE =
-                { types_core::geo::LINE::from_datum_bytes(a0__.bytes()) };
-            out__
+    let a = {
+        let out__: types_core::geo::LINE =
+            { types_core::geo::LINE::from_datum_bytes(a0__.bytes()) };
+        out__
+    };
+    let b = {
+        let out__: types_core::geo::LINE =
+            { types_core::geo::LINE::from_datum_bytes(a1__.bytes()) };
+        out__
+    };
+    match {
+        let out__: types_error::PgResult<datum::Datum> = {
+            Ok(datum::Datum::from_bool(
+                match adt_geo::line::line_perp(&a, &b) {
+                    Ok(v__) => v__,
+                    Err(err__) => return fail(e__, err__.into()),
+                },
+            ))
         };
-        let b = {
-            let out__: types_core::geo::LINE =
-                { types_core::geo::LINE::from_datum_bytes(a1__.bytes()) };
-            out__
-        };
-        match {
-            let out__: types_error::PgResult<datum::Datum> = {
-                Ok(datum::Datum::from_bool(
-                    match adt_geo::line::line_perp(&a, &b) {
-                        Ok(v__) => v__,
-                        Err(err__) => return fail(e__, err__.into()),
-                    },
-                ))
-            };
-            out__
-        } {
-            Ok(d__) => ok((d__.as_bool() as i64)),
-            Err(err__) => fail(e__, err__.into()),
-        }
+        out__
+    } {
+        Ok(d__) => ok((d__.as_bool() as i64)),
+        Err(err__) => fail(e__, err__.into()),
     }
 }
 
 pub extern "C-unwind" fn line_vertical(e__: *mut ErrSlot, a0__: View) -> Ret {
-    unsafe {
-        let l = {
-            let out__: types_core::geo::LINE =
-                { types_core::geo::LINE::from_datum_bytes(a0__.bytes()) };
-            out__
-        };
-        match {
-            let out__: types_error::PgResult<datum::Datum> =
-                { Ok(datum::Datum::from_bool(adt_geo::line::line_vertical(&l))) };
-            out__
-        } {
-            Ok(d__) => ok((d__.as_bool() as i64)),
-            Err(err__) => fail(e__, err__.into()),
-        }
+    let l = {
+        let out__: types_core::geo::LINE =
+            { types_core::geo::LINE::from_datum_bytes(a0__.bytes()) };
+        out__
+    };
+    match {
+        let out__: types_error::PgResult<datum::Datum> =
+            { Ok(datum::Datum::from_bool(adt_geo::line::line_vertical(&l))) };
+        out__
+    } {
+        Ok(d__) => ok((d__.as_bool() as i64)),
+        Err(err__) => fail(e__, err__.into()),
     }
 }
 
 pub extern "C-unwind" fn line_horizontal(e__: *mut ErrSlot, a0__: View) -> Ret {
-    unsafe {
-        let l = {
-            let out__: types_core::geo::LINE =
-                { types_core::geo::LINE::from_datum_bytes(a0__.bytes()) };
-            out__
-        };
-        match {
-            let out__: types_error::PgResult<datum::Datum> =
-                { Ok(datum::Datum::from_bool(adt_geo::line::line_horizontal(&l))) };
-            out__
-        } {
-            Ok(d__) => ok((d__.as_bool() as i64)),
-            Err(err__) => fail(e__, err__.into()),
-        }
+    let l = {
+        let out__: types_core::geo::LINE =
+            { types_core::geo::LINE::from_datum_bytes(a0__.bytes()) };
+        out__
+    };
+    match {
+        let out__: types_error::PgResult<datum::Datum> =
+            { Ok(datum::Datum::from_bool(adt_geo::line::line_horizontal(&l))) };
+        out__
+    } {
+        Ok(d__) => ok((d__.as_bool() as i64)),
+        Err(err__) => fail(e__, err__.into()),
     }
 }
 
 pub extern "C-unwind" fn interval_time(e__: *mut ErrSlot, a0__: View) -> Ret {
-    unsafe {
-        ok((match adt_date::interval_time(&{
-            let out__: adt_datetime::Interval = {
-                {
-                    let p = a0__.ptr;
-                    adt_datetime::Interval {
-                        time: (p as *const i64).read_unaligned(),
-                        day: (p.add(8) as *const i32).read_unaligned(),
-                        month: (p.add(12) as *const i32).read_unaligned(),
-                    }
+    ok((match adt_date::interval_time(&{
+        let out__: adt_datetime::Interval = {
+            (unsafe {
+                let p = a0__.ptr;
+                adt_datetime::Interval {
+                    time: (p as *const i64).read_unaligned(),
+                    day: (p.add(8) as *const i32).read_unaligned(),
+                    month: (p.add(12) as *const i32).read_unaligned(),
                 }
-            };
-            out__
-        }) {
-            Ok(v__) => v__,
-            Err(err__) => return fail(e__, err__.into()),
-        }))
-    }
+            })
+        };
+        out__
+    }) {
+        Ok(v__) => v__,
+        Err(err__) => return fail(e__, err__.into()),
+    }))
 }
 
 pub extern "C-unwind" fn poly_contain_pt(e__: *mut ErrSlot, a0__: View, a1__: View) -> Ret {
-    unsafe {
-        let poly = match {
-            (|| -> types_error::PgResult<adt_geo::PolyRef<'_>> {
-                Ok(adt_geo::PolyRef::from_payload({
-                    let out__: types_error::PgResult<&'_ [u8]> =
-                        { Ok((unsafe { ::fmgr::PackedVarlena::from_ptr(a0__.ptr) }).data()) };
-                    out__
-                }?))
-            })()
-        } {
-            Ok(v__) => v__,
-            Err(err__) => return fail(e__, err__.into()),
-        };
-        let p = {
-            let out__: types_core::geo::Point =
-                { types_core::geo::Point::from_datum_bytes(a1__.bytes()) };
-            out__
-        };
-        ok((match adt_geo::poly::poly_contain_pt(&poly, &p) {
-            Ok(v__) => v__,
-            Err(err__) => return fail(e__, err__.into()),
-        } as i64))
-    }
+    let poly = match {
+        (|| -> types_error::PgResult<adt_geo::PolyRef<'_>> {
+            Ok(adt_geo::PolyRef::from_payload({
+                let out__: types_error::PgResult<&[u8]> =
+                    { Ok((unsafe { ::fmgr::PackedVarlena::from_ptr(a0__.ptr) }).data()) };
+                out__
+            }?))
+        })()
+    } {
+        Ok(v__) => v__,
+        Err(err__) => return fail(e__, err__.into()),
+    };
+    let p = {
+        let out__: types_core::geo::Point =
+            { types_core::geo::Point::from_datum_bytes(a1__.bytes()) };
+        out__
+    };
+    ok((match adt_geo::poly::poly_contain_pt(&poly, &p) {
+        Ok(v__) => v__,
+        Err(err__) => return fail(e__, err__.into()),
+    } as i64))
 }
 
 pub extern "C-unwind" fn pt_contained_poly(e__: *mut ErrSlot, a0__: View, a1__: View) -> Ret {
-    unsafe {
-        let p = {
-            let out__: types_core::geo::Point =
-                { types_core::geo::Point::from_datum_bytes(a0__.bytes()) };
-            out__
-        };
-        let poly = match {
-            (|| -> types_error::PgResult<adt_geo::PolyRef<'_>> {
-                Ok(adt_geo::PolyRef::from_payload({
-                    let out__: types_error::PgResult<&'_ [u8]> =
-                        { Ok((unsafe { ::fmgr::PackedVarlena::from_ptr(a1__.ptr) }).data()) };
-                    out__
-                }?))
-            })()
-        } {
-            Ok(v__) => v__,
-            Err(err__) => return fail(e__, err__.into()),
-        };
-        ok((match adt_geo::poly::pt_contained_poly(&p, &poly) {
-            Ok(v__) => v__,
-            Err(err__) => return fail(e__, err__.into()),
-        } as i64))
-    }
+    let p = {
+        let out__: types_core::geo::Point =
+            { types_core::geo::Point::from_datum_bytes(a0__.bytes()) };
+        out__
+    };
+    let poly = match {
+        (|| -> types_error::PgResult<adt_geo::PolyRef<'_>> {
+            Ok(adt_geo::PolyRef::from_payload({
+                let out__: types_error::PgResult<&[u8]> =
+                    { Ok((unsafe { ::fmgr::PackedVarlena::from_ptr(a1__.ptr) }).data()) };
+                out__
+            }?))
+        })()
+    } {
+        Ok(v__) => v__,
+        Err(err__) => return fail(e__, err__.into()),
+    };
+    ok((match adt_geo::poly::pt_contained_poly(&p, &poly) {
+        Ok(v__) => v__,
+        Err(err__) => return fail(e__, err__.into()),
+    } as i64))
 }
 
 pub extern "C-unwind" fn path_isclosed(e__: *mut ErrSlot, a0__: View) -> Ret {
-    unsafe {
-        let p = match {
-            (|| -> types_error::PgResult<adt_geo::PathRef<'_>> {
-                Ok(adt_geo::PathRef::from_payload({
-                    let out__: types_error::PgResult<&'_ [u8]> =
-                        { Ok((unsafe { ::fmgr::PackedVarlena::from_ptr(a0__.ptr) }).data()) };
-                    out__
-                }?))
-            })()
-        } {
-            Ok(v__) => v__,
-            Err(err__) => return fail(e__, err__.into()),
-        };
-        ok((adt_geo::path::path_isclosed(&p) as i64))
-    }
+    let p = match {
+        (|| -> types_error::PgResult<adt_geo::PathRef<'_>> {
+            Ok(adt_geo::PathRef::from_payload({
+                let out__: types_error::PgResult<&[u8]> =
+                    { Ok((unsafe { ::fmgr::PackedVarlena::from_ptr(a0__.ptr) }).data()) };
+                out__
+            }?))
+        })()
+    } {
+        Ok(v__) => v__,
+        Err(err__) => return fail(e__, err__.into()),
+    };
+    ok((adt_geo::path::path_isclosed(&p) as i64))
 }
 
 pub extern "C-unwind" fn path_isopen(e__: *mut ErrSlot, a0__: View) -> Ret {
-    unsafe {
-        let p = match {
-            (|| -> types_error::PgResult<adt_geo::PathRef<'_>> {
-                Ok(adt_geo::PathRef::from_payload({
-                    let out__: types_error::PgResult<&'_ [u8]> =
-                        { Ok((unsafe { ::fmgr::PackedVarlena::from_ptr(a0__.ptr) }).data()) };
-                    out__
-                }?))
-            })()
-        } {
-            Ok(v__) => v__,
-            Err(err__) => return fail(e__, err__.into()),
-        };
-        ok((adt_geo::path::path_isopen(&p) as i64))
-    }
+    let p = match {
+        (|| -> types_error::PgResult<adt_geo::PathRef<'_>> {
+            Ok(adt_geo::PathRef::from_payload({
+                let out__: types_error::PgResult<&[u8]> =
+                    { Ok((unsafe { ::fmgr::PackedVarlena::from_ptr(a0__.ptr) }).data()) };
+                out__
+            }?))
+        })()
+    } {
+        Ok(v__) => v__,
+        Err(err__) => return fail(e__, err__.into()),
+    };
+    ok((adt_geo::path::path_isopen(&p) as i64))
 }
 
 pub extern "C-unwind" fn path_npoints(e__: *mut ErrSlot, a0__: View) -> Ret {
-    unsafe {
-        let p = match {
-            (|| -> types_error::PgResult<adt_geo::PathRef<'_>> {
-                Ok(adt_geo::PathRef::from_payload({
-                    let out__: types_error::PgResult<&'_ [u8]> =
-                        { Ok((unsafe { ::fmgr::PackedVarlena::from_ptr(a0__.ptr) }).data()) };
-                    out__
-                }?))
-            })()
-        } {
-            Ok(v__) => v__,
-            Err(err__) => return fail(e__, err__.into()),
-        };
-        ok((adt_geo::path::path_npoints(&p) as i64))
-    }
+    let p = match {
+        (|| -> types_error::PgResult<adt_geo::PathRef<'_>> {
+            Ok(adt_geo::PathRef::from_payload({
+                let out__: types_error::PgResult<&[u8]> =
+                    { Ok((unsafe { ::fmgr::PackedVarlena::from_ptr(a0__.ptr) }).data()) };
+                out__
+            }?))
+        })()
+    } {
+        Ok(v__) => v__,
+        Err(err__) => return fail(e__, err__.into()),
+    };
+    ok((adt_geo::path::path_npoints(&p) as i64))
 }
 
 pub extern "C-unwind" fn poly_npoints(e__: *mut ErrSlot, a0__: View) -> Ret {
-    unsafe {
-        let p = match {
-            (|| -> types_error::PgResult<adt_geo::PolyRef<'_>> {
-                Ok(adt_geo::PolyRef::from_payload({
-                    let out__: types_error::PgResult<&'_ [u8]> =
-                        { Ok((unsafe { ::fmgr::PackedVarlena::from_ptr(a0__.ptr) }).data()) };
-                    out__
-                }?))
-            })()
-        } {
-            Ok(v__) => v__,
-            Err(err__) => return fail(e__, err__.into()),
-        };
-        ok((adt_geo::poly::poly_npoints(&p) as i64))
-    }
+    let p = match {
+        (|| -> types_error::PgResult<adt_geo::PolyRef<'_>> {
+            Ok(adt_geo::PolyRef::from_payload({
+                let out__: types_error::PgResult<&[u8]> =
+                    { Ok((unsafe { ::fmgr::PackedVarlena::from_ptr(a0__.ptr) }).data()) };
+                out__
+            }?))
+        })()
+    } {
+        Ok(v__) => v__,
+        Err(err__) => return fail(e__, err__.into()),
+    };
+    ok((adt_geo::poly::poly_npoints(&p) as i64))
 }
 
 pub extern "C-unwind" fn circle_same(e__: *mut ErrSlot, a0__: View, a1__: View) -> Ret {
-    unsafe {
-        let a = {
-            let out__: types_core::geo::CIRCLE =
-                { types_core::geo::CIRCLE::from_datum_bytes(a0__.bytes()) };
-            out__
+    let a = {
+        let out__: types_core::geo::CIRCLE =
+            { types_core::geo::CIRCLE::from_datum_bytes(a0__.bytes()) };
+        out__
+    };
+    let b = {
+        let out__: types_core::geo::CIRCLE =
+            { types_core::geo::CIRCLE::from_datum_bytes(a1__.bytes()) };
+        out__
+    };
+    match {
+        let out__: types_error::PgResult<datum::Datum> = {
+            Ok(datum::Datum::from_bool(adt_geo::circle::circle_same(
+                &a, &b,
+            )))
         };
-        let b = {
-            let out__: types_core::geo::CIRCLE =
-                { types_core::geo::CIRCLE::from_datum_bytes(a1__.bytes()) };
-            out__
-        };
-        match {
-            let out__: types_error::PgResult<datum::Datum> = {
-                Ok(datum::Datum::from_bool(adt_geo::circle::circle_same(
-                    &a, &b,
-                )))
-            };
-            out__
-        } {
-            Ok(d__) => ok((d__.as_bool() as i64)),
-            Err(err__) => fail(e__, err__.into()),
-        }
+        out__
+    } {
+        Ok(d__) => ok((d__.as_bool() as i64)),
+        Err(err__) => fail(e__, err__.into()),
     }
 }
 
 pub extern "C-unwind" fn circle_contain(e__: *mut ErrSlot, a0__: View, a1__: View) -> Ret {
-    unsafe {
-        let a = {
-            let out__: types_core::geo::CIRCLE =
-                { types_core::geo::CIRCLE::from_datum_bytes(a0__.bytes()) };
-            out__
+    let a = {
+        let out__: types_core::geo::CIRCLE =
+            { types_core::geo::CIRCLE::from_datum_bytes(a0__.bytes()) };
+        out__
+    };
+    let b = {
+        let out__: types_core::geo::CIRCLE =
+            { types_core::geo::CIRCLE::from_datum_bytes(a1__.bytes()) };
+        out__
+    };
+    match {
+        let out__: types_error::PgResult<datum::Datum> = {
+            Ok(datum::Datum::from_bool(
+                match adt_geo::circle::circle_contain(&a, &b) {
+                    Ok(v__) => v__,
+                    Err(err__) => return fail(e__, err__.into()),
+                },
+            ))
         };
-        let b = {
-            let out__: types_core::geo::CIRCLE =
-                { types_core::geo::CIRCLE::from_datum_bytes(a1__.bytes()) };
-            out__
-        };
-        match {
-            let out__: types_error::PgResult<datum::Datum> = {
-                Ok(datum::Datum::from_bool(
-                    match adt_geo::circle::circle_contain(&a, &b) {
-                        Ok(v__) => v__,
-                        Err(err__) => return fail(e__, err__.into()),
-                    },
-                ))
-            };
-            out__
-        } {
-            Ok(d__) => ok((d__.as_bool() as i64)),
-            Err(err__) => fail(e__, err__.into()),
-        }
+        out__
+    } {
+        Ok(d__) => ok((d__.as_bool() as i64)),
+        Err(err__) => fail(e__, err__.into()),
     }
 }
 
 pub extern "C-unwind" fn circle_left(e__: *mut ErrSlot, a0__: View, a1__: View) -> Ret {
-    unsafe {
-        let a = {
-            let out__: types_core::geo::CIRCLE =
-                { types_core::geo::CIRCLE::from_datum_bytes(a0__.bytes()) };
-            out__
+    let a = {
+        let out__: types_core::geo::CIRCLE =
+            { types_core::geo::CIRCLE::from_datum_bytes(a0__.bytes()) };
+        out__
+    };
+    let b = {
+        let out__: types_core::geo::CIRCLE =
+            { types_core::geo::CIRCLE::from_datum_bytes(a1__.bytes()) };
+        out__
+    };
+    match {
+        let out__: types_error::PgResult<datum::Datum> = {
+            Ok(datum::Datum::from_bool(
+                match adt_geo::circle::circle_left(&a, &b) {
+                    Ok(v__) => v__,
+                    Err(err__) => return fail(e__, err__.into()),
+                },
+            ))
         };
-        let b = {
-            let out__: types_core::geo::CIRCLE =
-                { types_core::geo::CIRCLE::from_datum_bytes(a1__.bytes()) };
-            out__
-        };
-        match {
-            let out__: types_error::PgResult<datum::Datum> = {
-                Ok(datum::Datum::from_bool(
-                    match adt_geo::circle::circle_left(&a, &b) {
-                        Ok(v__) => v__,
-                        Err(err__) => return fail(e__, err__.into()),
-                    },
-                ))
-            };
-            out__
-        } {
-            Ok(d__) => ok((d__.as_bool() as i64)),
-            Err(err__) => fail(e__, err__.into()),
-        }
+        out__
+    } {
+        Ok(d__) => ok((d__.as_bool() as i64)),
+        Err(err__) => fail(e__, err__.into()),
     }
 }
 
 pub extern "C-unwind" fn circle_overleft(e__: *mut ErrSlot, a0__: View, a1__: View) -> Ret {
-    unsafe {
-        let a = {
-            let out__: types_core::geo::CIRCLE =
-                { types_core::geo::CIRCLE::from_datum_bytes(a0__.bytes()) };
-            out__
+    let a = {
+        let out__: types_core::geo::CIRCLE =
+            { types_core::geo::CIRCLE::from_datum_bytes(a0__.bytes()) };
+        out__
+    };
+    let b = {
+        let out__: types_core::geo::CIRCLE =
+            { types_core::geo::CIRCLE::from_datum_bytes(a1__.bytes()) };
+        out__
+    };
+    match {
+        let out__: types_error::PgResult<datum::Datum> = {
+            Ok(datum::Datum::from_bool(
+                match adt_geo::circle::circle_overleft(&a, &b) {
+                    Ok(v__) => v__,
+                    Err(err__) => return fail(e__, err__.into()),
+                },
+            ))
         };
-        let b = {
-            let out__: types_core::geo::CIRCLE =
-                { types_core::geo::CIRCLE::from_datum_bytes(a1__.bytes()) };
-            out__
-        };
-        match {
-            let out__: types_error::PgResult<datum::Datum> = {
-                Ok(datum::Datum::from_bool(
-                    match adt_geo::circle::circle_overleft(&a, &b) {
-                        Ok(v__) => v__,
-                        Err(err__) => return fail(e__, err__.into()),
-                    },
-                ))
-            };
-            out__
-        } {
-            Ok(d__) => ok((d__.as_bool() as i64)),
-            Err(err__) => fail(e__, err__.into()),
-        }
+        out__
+    } {
+        Ok(d__) => ok((d__.as_bool() as i64)),
+        Err(err__) => fail(e__, err__.into()),
     }
 }
 
 pub extern "C-unwind" fn circle_overright(e__: *mut ErrSlot, a0__: View, a1__: View) -> Ret {
-    unsafe {
-        let a = {
-            let out__: types_core::geo::CIRCLE =
-                { types_core::geo::CIRCLE::from_datum_bytes(a0__.bytes()) };
-            out__
+    let a = {
+        let out__: types_core::geo::CIRCLE =
+            { types_core::geo::CIRCLE::from_datum_bytes(a0__.bytes()) };
+        out__
+    };
+    let b = {
+        let out__: types_core::geo::CIRCLE =
+            { types_core::geo::CIRCLE::from_datum_bytes(a1__.bytes()) };
+        out__
+    };
+    match {
+        let out__: types_error::PgResult<datum::Datum> = {
+            Ok(datum::Datum::from_bool(
+                match adt_geo::circle::circle_overright(&a, &b) {
+                    Ok(v__) => v__,
+                    Err(err__) => return fail(e__, err__.into()),
+                },
+            ))
         };
-        let b = {
-            let out__: types_core::geo::CIRCLE =
-                { types_core::geo::CIRCLE::from_datum_bytes(a1__.bytes()) };
-            out__
-        };
-        match {
-            let out__: types_error::PgResult<datum::Datum> = {
-                Ok(datum::Datum::from_bool(
-                    match adt_geo::circle::circle_overright(&a, &b) {
-                        Ok(v__) => v__,
-                        Err(err__) => return fail(e__, err__.into()),
-                    },
-                ))
-            };
-            out__
-        } {
-            Ok(d__) => ok((d__.as_bool() as i64)),
-            Err(err__) => fail(e__, err__.into()),
-        }
+        out__
+    } {
+        Ok(d__) => ok((d__.as_bool() as i64)),
+        Err(err__) => fail(e__, err__.into()),
     }
 }
 
 pub extern "C-unwind" fn circle_right(e__: *mut ErrSlot, a0__: View, a1__: View) -> Ret {
-    unsafe {
-        let a = {
-            let out__: types_core::geo::CIRCLE =
-                { types_core::geo::CIRCLE::from_datum_bytes(a0__.bytes()) };
-            out__
+    let a = {
+        let out__: types_core::geo::CIRCLE =
+            { types_core::geo::CIRCLE::from_datum_bytes(a0__.bytes()) };
+        out__
+    };
+    let b = {
+        let out__: types_core::geo::CIRCLE =
+            { types_core::geo::CIRCLE::from_datum_bytes(a1__.bytes()) };
+        out__
+    };
+    match {
+        let out__: types_error::PgResult<datum::Datum> = {
+            Ok(datum::Datum::from_bool(
+                match adt_geo::circle::circle_right(&a, &b) {
+                    Ok(v__) => v__,
+                    Err(err__) => return fail(e__, err__.into()),
+                },
+            ))
         };
-        let b = {
-            let out__: types_core::geo::CIRCLE =
-                { types_core::geo::CIRCLE::from_datum_bytes(a1__.bytes()) };
-            out__
-        };
-        match {
-            let out__: types_error::PgResult<datum::Datum> = {
-                Ok(datum::Datum::from_bool(
-                    match adt_geo::circle::circle_right(&a, &b) {
-                        Ok(v__) => v__,
-                        Err(err__) => return fail(e__, err__.into()),
-                    },
-                ))
-            };
-            out__
-        } {
-            Ok(d__) => ok((d__.as_bool() as i64)),
-            Err(err__) => fail(e__, err__.into()),
-        }
+        out__
+    } {
+        Ok(d__) => ok((d__.as_bool() as i64)),
+        Err(err__) => fail(e__, err__.into()),
     }
 }
 
 pub extern "C-unwind" fn circle_contained(e__: *mut ErrSlot, a0__: View, a1__: View) -> Ret {
-    unsafe {
-        let a = {
-            let out__: types_core::geo::CIRCLE =
-                { types_core::geo::CIRCLE::from_datum_bytes(a0__.bytes()) };
-            out__
+    let a = {
+        let out__: types_core::geo::CIRCLE =
+            { types_core::geo::CIRCLE::from_datum_bytes(a0__.bytes()) };
+        out__
+    };
+    let b = {
+        let out__: types_core::geo::CIRCLE =
+            { types_core::geo::CIRCLE::from_datum_bytes(a1__.bytes()) };
+        out__
+    };
+    match {
+        let out__: types_error::PgResult<datum::Datum> = {
+            Ok(datum::Datum::from_bool(
+                match adt_geo::circle::circle_contained(&a, &b) {
+                    Ok(v__) => v__,
+                    Err(err__) => return fail(e__, err__.into()),
+                },
+            ))
         };
-        let b = {
-            let out__: types_core::geo::CIRCLE =
-                { types_core::geo::CIRCLE::from_datum_bytes(a1__.bytes()) };
-            out__
-        };
-        match {
-            let out__: types_error::PgResult<datum::Datum> = {
-                Ok(datum::Datum::from_bool(
-                    match adt_geo::circle::circle_contained(&a, &b) {
-                        Ok(v__) => v__,
-                        Err(err__) => return fail(e__, err__.into()),
-                    },
-                ))
-            };
-            out__
-        } {
-            Ok(d__) => ok((d__.as_bool() as i64)),
-            Err(err__) => fail(e__, err__.into()),
-        }
+        out__
+    } {
+        Ok(d__) => ok((d__.as_bool() as i64)),
+        Err(err__) => fail(e__, err__.into()),
     }
 }
 
 pub extern "C-unwind" fn circle_overlap(e__: *mut ErrSlot, a0__: View, a1__: View) -> Ret {
-    unsafe {
-        let a = {
-            let out__: types_core::geo::CIRCLE =
-                { types_core::geo::CIRCLE::from_datum_bytes(a0__.bytes()) };
-            out__
+    let a = {
+        let out__: types_core::geo::CIRCLE =
+            { types_core::geo::CIRCLE::from_datum_bytes(a0__.bytes()) };
+        out__
+    };
+    let b = {
+        let out__: types_core::geo::CIRCLE =
+            { types_core::geo::CIRCLE::from_datum_bytes(a1__.bytes()) };
+        out__
+    };
+    match {
+        let out__: types_error::PgResult<datum::Datum> = {
+            Ok(datum::Datum::from_bool(
+                match adt_geo::circle::circle_overlap(&a, &b) {
+                    Ok(v__) => v__,
+                    Err(err__) => return fail(e__, err__.into()),
+                },
+            ))
         };
-        let b = {
-            let out__: types_core::geo::CIRCLE =
-                { types_core::geo::CIRCLE::from_datum_bytes(a1__.bytes()) };
-            out__
-        };
-        match {
-            let out__: types_error::PgResult<datum::Datum> = {
-                Ok(datum::Datum::from_bool(
-                    match adt_geo::circle::circle_overlap(&a, &b) {
-                        Ok(v__) => v__,
-                        Err(err__) => return fail(e__, err__.into()),
-                    },
-                ))
-            };
-            out__
-        } {
-            Ok(d__) => ok((d__.as_bool() as i64)),
-            Err(err__) => fail(e__, err__.into()),
-        }
+        out__
+    } {
+        Ok(d__) => ok((d__.as_bool() as i64)),
+        Err(err__) => fail(e__, err__.into()),
     }
 }
 
 pub extern "C-unwind" fn circle_below(e__: *mut ErrSlot, a0__: View, a1__: View) -> Ret {
-    unsafe {
-        let a = {
-            let out__: types_core::geo::CIRCLE =
-                { types_core::geo::CIRCLE::from_datum_bytes(a0__.bytes()) };
-            out__
+    let a = {
+        let out__: types_core::geo::CIRCLE =
+            { types_core::geo::CIRCLE::from_datum_bytes(a0__.bytes()) };
+        out__
+    };
+    let b = {
+        let out__: types_core::geo::CIRCLE =
+            { types_core::geo::CIRCLE::from_datum_bytes(a1__.bytes()) };
+        out__
+    };
+    match {
+        let out__: types_error::PgResult<datum::Datum> = {
+            Ok(datum::Datum::from_bool(
+                match adt_geo::circle::circle_below(&a, &b) {
+                    Ok(v__) => v__,
+                    Err(err__) => return fail(e__, err__.into()),
+                },
+            ))
         };
-        let b = {
-            let out__: types_core::geo::CIRCLE =
-                { types_core::geo::CIRCLE::from_datum_bytes(a1__.bytes()) };
-            out__
-        };
-        match {
-            let out__: types_error::PgResult<datum::Datum> = {
-                Ok(datum::Datum::from_bool(
-                    match adt_geo::circle::circle_below(&a, &b) {
-                        Ok(v__) => v__,
-                        Err(err__) => return fail(e__, err__.into()),
-                    },
-                ))
-            };
-            out__
-        } {
-            Ok(d__) => ok((d__.as_bool() as i64)),
-            Err(err__) => fail(e__, err__.into()),
-        }
+        out__
+    } {
+        Ok(d__) => ok((d__.as_bool() as i64)),
+        Err(err__) => fail(e__, err__.into()),
     }
 }
 
 pub extern "C-unwind" fn circle_above(e__: *mut ErrSlot, a0__: View, a1__: View) -> Ret {
-    unsafe {
-        let a = {
-            let out__: types_core::geo::CIRCLE =
-                { types_core::geo::CIRCLE::from_datum_bytes(a0__.bytes()) };
-            out__
+    let a = {
+        let out__: types_core::geo::CIRCLE =
+            { types_core::geo::CIRCLE::from_datum_bytes(a0__.bytes()) };
+        out__
+    };
+    let b = {
+        let out__: types_core::geo::CIRCLE =
+            { types_core::geo::CIRCLE::from_datum_bytes(a1__.bytes()) };
+        out__
+    };
+    match {
+        let out__: types_error::PgResult<datum::Datum> = {
+            Ok(datum::Datum::from_bool(
+                match adt_geo::circle::circle_above(&a, &b) {
+                    Ok(v__) => v__,
+                    Err(err__) => return fail(e__, err__.into()),
+                },
+            ))
         };
-        let b = {
-            let out__: types_core::geo::CIRCLE =
-                { types_core::geo::CIRCLE::from_datum_bytes(a1__.bytes()) };
-            out__
-        };
-        match {
-            let out__: types_error::PgResult<datum::Datum> = {
-                Ok(datum::Datum::from_bool(
-                    match adt_geo::circle::circle_above(&a, &b) {
-                        Ok(v__) => v__,
-                        Err(err__) => return fail(e__, err__.into()),
-                    },
-                ))
-            };
-            out__
-        } {
-            Ok(d__) => ok((d__.as_bool() as i64)),
-            Err(err__) => fail(e__, err__.into()),
-        }
+        out__
+    } {
+        Ok(d__) => ok((d__.as_bool() as i64)),
+        Err(err__) => fail(e__, err__.into()),
     }
 }
 
 pub extern "C-unwind" fn circle_eq(e__: *mut ErrSlot, a0__: View, a1__: View) -> Ret {
-    unsafe {
-        let a = {
-            let out__: types_core::geo::CIRCLE =
-                { types_core::geo::CIRCLE::from_datum_bytes(a0__.bytes()) };
-            out__
+    let a = {
+        let out__: types_core::geo::CIRCLE =
+            { types_core::geo::CIRCLE::from_datum_bytes(a0__.bytes()) };
+        out__
+    };
+    let b = {
+        let out__: types_core::geo::CIRCLE =
+            { types_core::geo::CIRCLE::from_datum_bytes(a1__.bytes()) };
+        out__
+    };
+    match {
+        let out__: types_error::PgResult<datum::Datum> = {
+            Ok(datum::Datum::from_bool(
+                match adt_geo::circle::circle_eq(&a, &b) {
+                    Ok(v__) => v__,
+                    Err(err__) => return fail(e__, err__.into()),
+                },
+            ))
         };
-        let b = {
-            let out__: types_core::geo::CIRCLE =
-                { types_core::geo::CIRCLE::from_datum_bytes(a1__.bytes()) };
-            out__
-        };
-        match {
-            let out__: types_error::PgResult<datum::Datum> = {
-                Ok(datum::Datum::from_bool(
-                    match adt_geo::circle::circle_eq(&a, &b) {
-                        Ok(v__) => v__,
-                        Err(err__) => return fail(e__, err__.into()),
-                    },
-                ))
-            };
-            out__
-        } {
-            Ok(d__) => ok((d__.as_bool() as i64)),
-            Err(err__) => fail(e__, err__.into()),
-        }
+        out__
+    } {
+        Ok(d__) => ok((d__.as_bool() as i64)),
+        Err(err__) => fail(e__, err__.into()),
     }
 }
 
 pub extern "C-unwind" fn circle_ne(e__: *mut ErrSlot, a0__: View, a1__: View) -> Ret {
-    unsafe {
-        let a = {
-            let out__: types_core::geo::CIRCLE =
-                { types_core::geo::CIRCLE::from_datum_bytes(a0__.bytes()) };
-            out__
+    let a = {
+        let out__: types_core::geo::CIRCLE =
+            { types_core::geo::CIRCLE::from_datum_bytes(a0__.bytes()) };
+        out__
+    };
+    let b = {
+        let out__: types_core::geo::CIRCLE =
+            { types_core::geo::CIRCLE::from_datum_bytes(a1__.bytes()) };
+        out__
+    };
+    match {
+        let out__: types_error::PgResult<datum::Datum> = {
+            Ok(datum::Datum::from_bool(
+                match adt_geo::circle::circle_ne(&a, &b) {
+                    Ok(v__) => v__,
+                    Err(err__) => return fail(e__, err__.into()),
+                },
+            ))
         };
-        let b = {
-            let out__: types_core::geo::CIRCLE =
-                { types_core::geo::CIRCLE::from_datum_bytes(a1__.bytes()) };
-            out__
-        };
-        match {
-            let out__: types_error::PgResult<datum::Datum> = {
-                Ok(datum::Datum::from_bool(
-                    match adt_geo::circle::circle_ne(&a, &b) {
-                        Ok(v__) => v__,
-                        Err(err__) => return fail(e__, err__.into()),
-                    },
-                ))
-            };
-            out__
-        } {
-            Ok(d__) => ok((d__.as_bool() as i64)),
-            Err(err__) => fail(e__, err__.into()),
-        }
+        out__
+    } {
+        Ok(d__) => ok((d__.as_bool() as i64)),
+        Err(err__) => fail(e__, err__.into()),
     }
 }
 
 pub extern "C-unwind" fn circle_lt(e__: *mut ErrSlot, a0__: View, a1__: View) -> Ret {
-    unsafe {
-        let a = {
-            let out__: types_core::geo::CIRCLE =
-                { types_core::geo::CIRCLE::from_datum_bytes(a0__.bytes()) };
-            out__
+    let a = {
+        let out__: types_core::geo::CIRCLE =
+            { types_core::geo::CIRCLE::from_datum_bytes(a0__.bytes()) };
+        out__
+    };
+    let b = {
+        let out__: types_core::geo::CIRCLE =
+            { types_core::geo::CIRCLE::from_datum_bytes(a1__.bytes()) };
+        out__
+    };
+    match {
+        let out__: types_error::PgResult<datum::Datum> = {
+            Ok(datum::Datum::from_bool(
+                match adt_geo::circle::circle_lt(&a, &b) {
+                    Ok(v__) => v__,
+                    Err(err__) => return fail(e__, err__.into()),
+                },
+            ))
         };
-        let b = {
-            let out__: types_core::geo::CIRCLE =
-                { types_core::geo::CIRCLE::from_datum_bytes(a1__.bytes()) };
-            out__
-        };
-        match {
-            let out__: types_error::PgResult<datum::Datum> = {
-                Ok(datum::Datum::from_bool(
-                    match adt_geo::circle::circle_lt(&a, &b) {
-                        Ok(v__) => v__,
-                        Err(err__) => return fail(e__, err__.into()),
-                    },
-                ))
-            };
-            out__
-        } {
-            Ok(d__) => ok((d__.as_bool() as i64)),
-            Err(err__) => fail(e__, err__.into()),
-        }
+        out__
+    } {
+        Ok(d__) => ok((d__.as_bool() as i64)),
+        Err(err__) => fail(e__, err__.into()),
     }
 }
 
 pub extern "C-unwind" fn circle_gt(e__: *mut ErrSlot, a0__: View, a1__: View) -> Ret {
-    unsafe {
-        let a = {
-            let out__: types_core::geo::CIRCLE =
-                { types_core::geo::CIRCLE::from_datum_bytes(a0__.bytes()) };
-            out__
+    let a = {
+        let out__: types_core::geo::CIRCLE =
+            { types_core::geo::CIRCLE::from_datum_bytes(a0__.bytes()) };
+        out__
+    };
+    let b = {
+        let out__: types_core::geo::CIRCLE =
+            { types_core::geo::CIRCLE::from_datum_bytes(a1__.bytes()) };
+        out__
+    };
+    match {
+        let out__: types_error::PgResult<datum::Datum> = {
+            Ok(datum::Datum::from_bool(
+                match adt_geo::circle::circle_gt(&a, &b) {
+                    Ok(v__) => v__,
+                    Err(err__) => return fail(e__, err__.into()),
+                },
+            ))
         };
-        let b = {
-            let out__: types_core::geo::CIRCLE =
-                { types_core::geo::CIRCLE::from_datum_bytes(a1__.bytes()) };
-            out__
-        };
-        match {
-            let out__: types_error::PgResult<datum::Datum> = {
-                Ok(datum::Datum::from_bool(
-                    match adt_geo::circle::circle_gt(&a, &b) {
-                        Ok(v__) => v__,
-                        Err(err__) => return fail(e__, err__.into()),
-                    },
-                ))
-            };
-            out__
-        } {
-            Ok(d__) => ok((d__.as_bool() as i64)),
-            Err(err__) => fail(e__, err__.into()),
-        }
+        out__
+    } {
+        Ok(d__) => ok((d__.as_bool() as i64)),
+        Err(err__) => fail(e__, err__.into()),
     }
 }
 
 pub extern "C-unwind" fn circle_le(e__: *mut ErrSlot, a0__: View, a1__: View) -> Ret {
-    unsafe {
-        let a = {
-            let out__: types_core::geo::CIRCLE =
-                { types_core::geo::CIRCLE::from_datum_bytes(a0__.bytes()) };
-            out__
+    let a = {
+        let out__: types_core::geo::CIRCLE =
+            { types_core::geo::CIRCLE::from_datum_bytes(a0__.bytes()) };
+        out__
+    };
+    let b = {
+        let out__: types_core::geo::CIRCLE =
+            { types_core::geo::CIRCLE::from_datum_bytes(a1__.bytes()) };
+        out__
+    };
+    match {
+        let out__: types_error::PgResult<datum::Datum> = {
+            Ok(datum::Datum::from_bool(
+                match adt_geo::circle::circle_le(&a, &b) {
+                    Ok(v__) => v__,
+                    Err(err__) => return fail(e__, err__.into()),
+                },
+            ))
         };
-        let b = {
-            let out__: types_core::geo::CIRCLE =
-                { types_core::geo::CIRCLE::from_datum_bytes(a1__.bytes()) };
-            out__
-        };
-        match {
-            let out__: types_error::PgResult<datum::Datum> = {
-                Ok(datum::Datum::from_bool(
-                    match adt_geo::circle::circle_le(&a, &b) {
-                        Ok(v__) => v__,
-                        Err(err__) => return fail(e__, err__.into()),
-                    },
-                ))
-            };
-            out__
-        } {
-            Ok(d__) => ok((d__.as_bool() as i64)),
-            Err(err__) => fail(e__, err__.into()),
-        }
+        out__
+    } {
+        Ok(d__) => ok((d__.as_bool() as i64)),
+        Err(err__) => fail(e__, err__.into()),
     }
 }
 
 pub extern "C-unwind" fn circle_ge(e__: *mut ErrSlot, a0__: View, a1__: View) -> Ret {
-    unsafe {
-        let a = {
-            let out__: types_core::geo::CIRCLE =
-                { types_core::geo::CIRCLE::from_datum_bytes(a0__.bytes()) };
-            out__
+    let a = {
+        let out__: types_core::geo::CIRCLE =
+            { types_core::geo::CIRCLE::from_datum_bytes(a0__.bytes()) };
+        out__
+    };
+    let b = {
+        let out__: types_core::geo::CIRCLE =
+            { types_core::geo::CIRCLE::from_datum_bytes(a1__.bytes()) };
+        out__
+    };
+    match {
+        let out__: types_error::PgResult<datum::Datum> = {
+            Ok(datum::Datum::from_bool(
+                match adt_geo::circle::circle_ge(&a, &b) {
+                    Ok(v__) => v__,
+                    Err(err__) => return fail(e__, err__.into()),
+                },
+            ))
         };
-        let b = {
-            let out__: types_core::geo::CIRCLE =
-                { types_core::geo::CIRCLE::from_datum_bytes(a1__.bytes()) };
-            out__
-        };
-        match {
-            let out__: types_error::PgResult<datum::Datum> = {
-                Ok(datum::Datum::from_bool(
-                    match adt_geo::circle::circle_ge(&a, &b) {
-                        Ok(v__) => v__,
-                        Err(err__) => return fail(e__, err__.into()),
-                    },
-                ))
-            };
-            out__
-        } {
-            Ok(d__) => ok((d__.as_bool() as i64)),
-            Err(err__) => fail(e__, err__.into()),
-        }
+        out__
+    } {
+        Ok(d__) => ok((d__.as_bool() as i64)),
+        Err(err__) => fail(e__, err__.into()),
     }
 }
 
 pub extern "C-unwind" fn circle_area(e__: *mut ErrSlot, a0__: View) -> Ret {
-    unsafe {
-        let a = {
-            let out__: types_core::geo::CIRCLE =
-                { types_core::geo::CIRCLE::from_datum_bytes(a0__.bytes()) };
-            out__
+    let a = {
+        let out__: types_core::geo::CIRCLE =
+            { types_core::geo::CIRCLE::from_datum_bytes(a0__.bytes()) };
+        out__
+    };
+    match {
+        let out__: types_error::PgResult<datum::Datum> = {
+            Ok(datum::Datum::from_f64(
+                match adt_geo::circle::circle_area(&a) {
+                    Ok(v__) => v__,
+                    Err(err__) => return fail(e__, err__.into()),
+                },
+            ))
         };
-        match {
-            let out__: types_error::PgResult<datum::Datum> = {
-                Ok(datum::Datum::from_f64(
-                    match adt_geo::circle::circle_area(&a) {
-                        Ok(v__) => v__,
-                        Err(err__) => return fail(e__, err__.into()),
-                    },
-                ))
-            };
-            out__
-        } {
-            Ok(d__) => ok((d__.as_f64().to_bits() as i64)),
-            Err(err__) => fail(e__, err__.into()),
-        }
+        out__
+    } {
+        Ok(d__) => ok((d__.as_f64().to_bits() as i64)),
+        Err(err__) => fail(e__, err__.into()),
     }
 }
 
 pub extern "C-unwind" fn circle_diameter(e__: *mut ErrSlot, a0__: View) -> Ret {
-    unsafe {
-        let a = {
-            let out__: types_core::geo::CIRCLE =
-                { types_core::geo::CIRCLE::from_datum_bytes(a0__.bytes()) };
-            out__
+    let a = {
+        let out__: types_core::geo::CIRCLE =
+            { types_core::geo::CIRCLE::from_datum_bytes(a0__.bytes()) };
+        out__
+    };
+    match {
+        let out__: types_error::PgResult<datum::Datum> = {
+            Ok(datum::Datum::from_f64(
+                match adt_geo::circle::circle_diameter(&a) {
+                    Ok(v__) => v__,
+                    Err(err__) => return fail(e__, err__.into()),
+                },
+            ))
         };
-        match {
-            let out__: types_error::PgResult<datum::Datum> = {
-                Ok(datum::Datum::from_f64(
-                    match adt_geo::circle::circle_diameter(&a) {
-                        Ok(v__) => v__,
-                        Err(err__) => return fail(e__, err__.into()),
-                    },
-                ))
-            };
-            out__
-        } {
-            Ok(d__) => ok((d__.as_f64().to_bits() as i64)),
-            Err(err__) => fail(e__, err__.into()),
-        }
+        out__
+    } {
+        Ok(d__) => ok((d__.as_f64().to_bits() as i64)),
+        Err(err__) => fail(e__, err__.into()),
     }
 }
 
 pub extern "C-unwind" fn circle_radius(e__: *mut ErrSlot, a0__: View) -> Ret {
-    unsafe {
-        let c = {
-            let out__: types_core::geo::CIRCLE =
-                { types_core::geo::CIRCLE::from_datum_bytes(a0__.bytes()) };
-            out__
-        };
-        match {
-            let out__: types_error::PgResult<datum::Datum> =
-                { Ok(datum::Datum::from_f64(adt_geo::circle::circle_radius(&c))) };
-            out__
-        } {
-            Ok(d__) => ok((d__.as_f64().to_bits() as i64)),
-            Err(err__) => fail(e__, err__.into()),
-        }
+    let c = {
+        let out__: types_core::geo::CIRCLE =
+            { types_core::geo::CIRCLE::from_datum_bytes(a0__.bytes()) };
+        out__
+    };
+    match {
+        let out__: types_error::PgResult<datum::Datum> =
+            { Ok(datum::Datum::from_f64(adt_geo::circle::circle_radius(&c))) };
+        out__
+    } {
+        Ok(d__) => ok((d__.as_f64().to_bits() as i64)),
+        Err(err__) => fail(e__, err__.into()),
     }
 }
 
 pub extern "C-unwind" fn circle_distance(e__: *mut ErrSlot, a0__: View, a1__: View) -> Ret {
-    unsafe {
-        let a = {
-            let out__: types_core::geo::CIRCLE =
-                { types_core::geo::CIRCLE::from_datum_bytes(a0__.bytes()) };
-            out__
+    let a = {
+        let out__: types_core::geo::CIRCLE =
+            { types_core::geo::CIRCLE::from_datum_bytes(a0__.bytes()) };
+        out__
+    };
+    let b = {
+        let out__: types_core::geo::CIRCLE =
+            { types_core::geo::CIRCLE::from_datum_bytes(a1__.bytes()) };
+        out__
+    };
+    match {
+        let out__: types_error::PgResult<datum::Datum> = {
+            Ok(datum::Datum::from_f64(
+                match adt_geo::circle::circle_distance(&a, &b) {
+                    Ok(v__) => v__,
+                    Err(err__) => return fail(e__, err__.into()),
+                },
+            ))
         };
-        let b = {
-            let out__: types_core::geo::CIRCLE =
-                { types_core::geo::CIRCLE::from_datum_bytes(a1__.bytes()) };
-            out__
-        };
-        match {
-            let out__: types_error::PgResult<datum::Datum> = {
-                Ok(datum::Datum::from_f64(
-                    match adt_geo::circle::circle_distance(&a, &b) {
-                        Ok(v__) => v__,
-                        Err(err__) => return fail(e__, err__.into()),
-                    },
-                ))
-            };
-            out__
-        } {
-            Ok(d__) => ok((d__.as_f64().to_bits() as i64)),
-            Err(err__) => fail(e__, err__.into()),
-        }
+        out__
+    } {
+        Ok(d__) => ok((d__.as_f64().to_bits() as i64)),
+        Err(err__) => fail(e__, err__.into()),
     }
 }
 
 pub extern "C-unwind" fn dist_pc(e__: *mut ErrSlot, a0__: View, a1__: View) -> Ret {
-    unsafe {
-        let a = {
-            let out__: types_core::geo::Point =
-                { types_core::geo::Point::from_datum_bytes(a0__.bytes()) };
-            out__
+    let a = {
+        let out__: types_core::geo::Point =
+            { types_core::geo::Point::from_datum_bytes(a0__.bytes()) };
+        out__
+    };
+    let b = {
+        let out__: types_core::geo::CIRCLE =
+            { types_core::geo::CIRCLE::from_datum_bytes(a1__.bytes()) };
+        out__
+    };
+    match {
+        let out__: types_error::PgResult<datum::Datum> = {
+            Ok(datum::Datum::from_f64(
+                match adt_geo::proximity::dist_pc(&a, &b) {
+                    Ok(v__) => v__,
+                    Err(err__) => return fail(e__, err__.into()),
+                },
+            ))
         };
-        let b = {
-            let out__: types_core::geo::CIRCLE =
-                { types_core::geo::CIRCLE::from_datum_bytes(a1__.bytes()) };
-            out__
-        };
-        match {
-            let out__: types_error::PgResult<datum::Datum> = {
-                Ok(datum::Datum::from_f64(
-                    match adt_geo::proximity::dist_pc(&a, &b) {
-                        Ok(v__) => v__,
-                        Err(err__) => return fail(e__, err__.into()),
-                    },
-                ))
-            };
-            out__
-        } {
-            Ok(d__) => ok((d__.as_f64().to_bits() as i64)),
-            Err(err__) => fail(e__, err__.into()),
-        }
+        out__
+    } {
+        Ok(d__) => ok((d__.as_f64().to_bits() as i64)),
+        Err(err__) => fail(e__, err__.into()),
     }
 }
 
 pub extern "C-unwind" fn circle_contain_pt(e__: *mut ErrSlot, a0__: View, a1__: View) -> Ret {
-    unsafe {
-        let a = {
-            let out__: types_core::geo::CIRCLE =
-                { types_core::geo::CIRCLE::from_datum_bytes(a0__.bytes()) };
-            out__
+    let a = {
+        let out__: types_core::geo::CIRCLE =
+            { types_core::geo::CIRCLE::from_datum_bytes(a0__.bytes()) };
+        out__
+    };
+    let b = {
+        let out__: types_core::geo::Point =
+            { types_core::geo::Point::from_datum_bytes(a1__.bytes()) };
+        out__
+    };
+    match {
+        let out__: types_error::PgResult<datum::Datum> = {
+            Ok(datum::Datum::from_bool(
+                match adt_geo::circle::circle_contain_pt(&a, &b) {
+                    Ok(v__) => v__,
+                    Err(err__) => return fail(e__, err__.into()),
+                },
+            ))
         };
-        let b = {
-            let out__: types_core::geo::Point =
-                { types_core::geo::Point::from_datum_bytes(a1__.bytes()) };
-            out__
-        };
-        match {
-            let out__: types_error::PgResult<datum::Datum> = {
-                Ok(datum::Datum::from_bool(
-                    match adt_geo::circle::circle_contain_pt(&a, &b) {
-                        Ok(v__) => v__,
-                        Err(err__) => return fail(e__, err__.into()),
-                    },
-                ))
-            };
-            out__
-        } {
-            Ok(d__) => ok((d__.as_bool() as i64)),
-            Err(err__) => fail(e__, err__.into()),
-        }
+        out__
+    } {
+        Ok(d__) => ok((d__.as_bool() as i64)),
+        Err(err__) => fail(e__, err__.into()),
     }
 }
 
 pub extern "C-unwind" fn pt_contained_circle(e__: *mut ErrSlot, a0__: View, a1__: View) -> Ret {
-    unsafe {
-        let a = {
-            let out__: types_core::geo::Point =
-                { types_core::geo::Point::from_datum_bytes(a0__.bytes()) };
-            out__
+    let a = {
+        let out__: types_core::geo::Point =
+            { types_core::geo::Point::from_datum_bytes(a0__.bytes()) };
+        out__
+    };
+    let b = {
+        let out__: types_core::geo::CIRCLE =
+            { types_core::geo::CIRCLE::from_datum_bytes(a1__.bytes()) };
+        out__
+    };
+    match {
+        let out__: types_error::PgResult<datum::Datum> = {
+            Ok(datum::Datum::from_bool(
+                match adt_geo::circle::pt_contained_circle(&a, &b) {
+                    Ok(v__) => v__,
+                    Err(err__) => return fail(e__, err__.into()),
+                },
+            ))
         };
-        let b = {
-            let out__: types_core::geo::CIRCLE =
-                { types_core::geo::CIRCLE::from_datum_bytes(a1__.bytes()) };
-            out__
-        };
-        match {
-            let out__: types_error::PgResult<datum::Datum> = {
-                Ok(datum::Datum::from_bool(
-                    match adt_geo::circle::pt_contained_circle(&a, &b) {
-                        Ok(v__) => v__,
-                        Err(err__) => return fail(e__, err__.into()),
-                    },
-                ))
-            };
-            out__
-        } {
-            Ok(d__) => ok((d__.as_bool() as i64)),
-            Err(err__) => fail(e__, err__.into()),
-        }
+        out__
+    } {
+        Ok(d__) => ok((d__.as_bool() as i64)),
+        Err(err__) => fail(e__, err__.into()),
     }
 }
 
 pub extern "C-unwind" fn lseg_ne(e__: *mut ErrSlot, a0__: View, a1__: View) -> Ret {
-    unsafe {
-        let a = {
-            let out__: types_core::geo::LSEG =
-                { types_core::geo::LSEG::from_datum_bytes(a0__.bytes()) };
-            out__
-        };
-        let b = {
-            let out__: types_core::geo::LSEG =
-                { types_core::geo::LSEG::from_datum_bytes(a1__.bytes()) };
-            out__
-        };
-        match {
-            let out__: types_error::PgResult<datum::Datum> =
-                { Ok(datum::Datum::from_bool(adt_geo::lseg::lseg_ne(&a, &b))) };
-            out__
-        } {
-            Ok(d__) => ok((d__.as_bool() as i64)),
-            Err(err__) => fail(e__, err__.into()),
-        }
+    let a = {
+        let out__: types_core::geo::LSEG =
+            { types_core::geo::LSEG::from_datum_bytes(a0__.bytes()) };
+        out__
+    };
+    let b = {
+        let out__: types_core::geo::LSEG =
+            { types_core::geo::LSEG::from_datum_bytes(a1__.bytes()) };
+        out__
+    };
+    match {
+        let out__: types_error::PgResult<datum::Datum> =
+            { Ok(datum::Datum::from_bool(adt_geo::lseg::lseg_ne(&a, &b))) };
+        out__
+    } {
+        Ok(d__) => ok((d__.as_bool() as i64)),
+        Err(err__) => fail(e__, err__.into()),
     }
 }
 
 pub extern "C-unwind" fn lseg_lt(e__: *mut ErrSlot, a0__: View, a1__: View) -> Ret {
-    unsafe {
-        let a = {
-            let out__: types_core::geo::LSEG =
-                { types_core::geo::LSEG::from_datum_bytes(a0__.bytes()) };
-            out__
+    let a = {
+        let out__: types_core::geo::LSEG =
+            { types_core::geo::LSEG::from_datum_bytes(a0__.bytes()) };
+        out__
+    };
+    let b = {
+        let out__: types_core::geo::LSEG =
+            { types_core::geo::LSEG::from_datum_bytes(a1__.bytes()) };
+        out__
+    };
+    match {
+        let out__: types_error::PgResult<datum::Datum> = {
+            Ok(datum::Datum::from_bool(
+                match adt_geo::lseg::lseg_lt(&a, &b) {
+                    Ok(v__) => v__,
+                    Err(err__) => return fail(e__, err__.into()),
+                },
+            ))
         };
-        let b = {
-            let out__: types_core::geo::LSEG =
-                { types_core::geo::LSEG::from_datum_bytes(a1__.bytes()) };
-            out__
-        };
-        match {
-            let out__: types_error::PgResult<datum::Datum> = {
-                Ok(datum::Datum::from_bool(
-                    match adt_geo::lseg::lseg_lt(&a, &b) {
-                        Ok(v__) => v__,
-                        Err(err__) => return fail(e__, err__.into()),
-                    },
-                ))
-            };
-            out__
-        } {
-            Ok(d__) => ok((d__.as_bool() as i64)),
-            Err(err__) => fail(e__, err__.into()),
-        }
+        out__
+    } {
+        Ok(d__) => ok((d__.as_bool() as i64)),
+        Err(err__) => fail(e__, err__.into()),
     }
 }
 
 pub extern "C-unwind" fn lseg_le(e__: *mut ErrSlot, a0__: View, a1__: View) -> Ret {
-    unsafe {
-        let a = {
-            let out__: types_core::geo::LSEG =
-                { types_core::geo::LSEG::from_datum_bytes(a0__.bytes()) };
-            out__
+    let a = {
+        let out__: types_core::geo::LSEG =
+            { types_core::geo::LSEG::from_datum_bytes(a0__.bytes()) };
+        out__
+    };
+    let b = {
+        let out__: types_core::geo::LSEG =
+            { types_core::geo::LSEG::from_datum_bytes(a1__.bytes()) };
+        out__
+    };
+    match {
+        let out__: types_error::PgResult<datum::Datum> = {
+            Ok(datum::Datum::from_bool(
+                match adt_geo::lseg::lseg_le(&a, &b) {
+                    Ok(v__) => v__,
+                    Err(err__) => return fail(e__, err__.into()),
+                },
+            ))
         };
-        let b = {
-            let out__: types_core::geo::LSEG =
-                { types_core::geo::LSEG::from_datum_bytes(a1__.bytes()) };
-            out__
-        };
-        match {
-            let out__: types_error::PgResult<datum::Datum> = {
-                Ok(datum::Datum::from_bool(
-                    match adt_geo::lseg::lseg_le(&a, &b) {
-                        Ok(v__) => v__,
-                        Err(err__) => return fail(e__, err__.into()),
-                    },
-                ))
-            };
-            out__
-        } {
-            Ok(d__) => ok((d__.as_bool() as i64)),
-            Err(err__) => fail(e__, err__.into()),
-        }
+        out__
+    } {
+        Ok(d__) => ok((d__.as_bool() as i64)),
+        Err(err__) => fail(e__, err__.into()),
     }
 }
 
 pub extern "C-unwind" fn lseg_gt(e__: *mut ErrSlot, a0__: View, a1__: View) -> Ret {
-    unsafe {
-        let a = {
-            let out__: types_core::geo::LSEG =
-                { types_core::geo::LSEG::from_datum_bytes(a0__.bytes()) };
-            out__
+    let a = {
+        let out__: types_core::geo::LSEG =
+            { types_core::geo::LSEG::from_datum_bytes(a0__.bytes()) };
+        out__
+    };
+    let b = {
+        let out__: types_core::geo::LSEG =
+            { types_core::geo::LSEG::from_datum_bytes(a1__.bytes()) };
+        out__
+    };
+    match {
+        let out__: types_error::PgResult<datum::Datum> = {
+            Ok(datum::Datum::from_bool(
+                match adt_geo::lseg::lseg_gt(&a, &b) {
+                    Ok(v__) => v__,
+                    Err(err__) => return fail(e__, err__.into()),
+                },
+            ))
         };
-        let b = {
-            let out__: types_core::geo::LSEG =
-                { types_core::geo::LSEG::from_datum_bytes(a1__.bytes()) };
-            out__
-        };
-        match {
-            let out__: types_error::PgResult<datum::Datum> = {
-                Ok(datum::Datum::from_bool(
-                    match adt_geo::lseg::lseg_gt(&a, &b) {
-                        Ok(v__) => v__,
-                        Err(err__) => return fail(e__, err__.into()),
-                    },
-                ))
-            };
-            out__
-        } {
-            Ok(d__) => ok((d__.as_bool() as i64)),
-            Err(err__) => fail(e__, err__.into()),
-        }
+        out__
+    } {
+        Ok(d__) => ok((d__.as_bool() as i64)),
+        Err(err__) => fail(e__, err__.into()),
     }
 }
 
 pub extern "C-unwind" fn lseg_ge(e__: *mut ErrSlot, a0__: View, a1__: View) -> Ret {
-    unsafe {
-        let a = {
-            let out__: types_core::geo::LSEG =
-                { types_core::geo::LSEG::from_datum_bytes(a0__.bytes()) };
-            out__
+    let a = {
+        let out__: types_core::geo::LSEG =
+            { types_core::geo::LSEG::from_datum_bytes(a0__.bytes()) };
+        out__
+    };
+    let b = {
+        let out__: types_core::geo::LSEG =
+            { types_core::geo::LSEG::from_datum_bytes(a1__.bytes()) };
+        out__
+    };
+    match {
+        let out__: types_error::PgResult<datum::Datum> = {
+            Ok(datum::Datum::from_bool(
+                match adt_geo::lseg::lseg_ge(&a, &b) {
+                    Ok(v__) => v__,
+                    Err(err__) => return fail(e__, err__.into()),
+                },
+            ))
         };
-        let b = {
-            let out__: types_core::geo::LSEG =
-                { types_core::geo::LSEG::from_datum_bytes(a1__.bytes()) };
-            out__
-        };
-        match {
-            let out__: types_error::PgResult<datum::Datum> = {
-                Ok(datum::Datum::from_bool(
-                    match adt_geo::lseg::lseg_ge(&a, &b) {
-                        Ok(v__) => v__,
-                        Err(err__) => return fail(e__, err__.into()),
-                    },
-                ))
-            };
-            out__
-        } {
-            Ok(d__) => ok((d__.as_bool() as i64)),
-            Err(err__) => fail(e__, err__.into()),
-        }
+        out__
+    } {
+        Ok(d__) => ok((d__.as_bool() as i64)),
+        Err(err__) => fail(e__, err__.into()),
     }
 }
 
 pub extern "C-unwind" fn lseg_length(e__: *mut ErrSlot, a0__: View) -> Ret {
-    unsafe {
-        let a = {
-            let out__: types_core::geo::LSEG =
-                { types_core::geo::LSEG::from_datum_bytes(a0__.bytes()) };
-            out__
+    let a = {
+        let out__: types_core::geo::LSEG =
+            { types_core::geo::LSEG::from_datum_bytes(a0__.bytes()) };
+        out__
+    };
+    match {
+        let out__: types_error::PgResult<datum::Datum> = {
+            Ok(datum::Datum::from_f64(
+                match adt_geo::lseg::lseg_length(&a) {
+                    Ok(v__) => v__,
+                    Err(err__) => return fail(e__, err__.into()),
+                },
+            ))
         };
-        match {
-            let out__: types_error::PgResult<datum::Datum> = {
-                Ok(datum::Datum::from_f64(
-                    match adt_geo::lseg::lseg_length(&a) {
-                        Ok(v__) => v__,
-                        Err(err__) => return fail(e__, err__.into()),
-                    },
-                ))
-            };
-            out__
-        } {
-            Ok(d__) => ok((d__.as_f64().to_bits() as i64)),
-            Err(err__) => fail(e__, err__.into()),
-        }
+        out__
+    } {
+        Ok(d__) => ok((d__.as_f64().to_bits() as i64)),
+        Err(err__) => fail(e__, err__.into()),
     }
 }
 
 pub extern "C-unwind" fn line_eq(e__: *mut ErrSlot, a0__: View, a1__: View) -> Ret {
-    unsafe {
-        let a = {
-            let out__: types_core::geo::LINE =
-                { types_core::geo::LINE::from_datum_bytes(a0__.bytes()) };
-            out__
+    let a = {
+        let out__: types_core::geo::LINE =
+            { types_core::geo::LINE::from_datum_bytes(a0__.bytes()) };
+        out__
+    };
+    let b = {
+        let out__: types_core::geo::LINE =
+            { types_core::geo::LINE::from_datum_bytes(a1__.bytes()) };
+        out__
+    };
+    match {
+        let out__: types_error::PgResult<datum::Datum> = {
+            Ok(datum::Datum::from_bool(
+                match adt_geo::line::line_eq(&a, &b) {
+                    Ok(v__) => v__,
+                    Err(err__) => return fail(e__, err__.into()),
+                },
+            ))
         };
-        let b = {
-            let out__: types_core::geo::LINE =
-                { types_core::geo::LINE::from_datum_bytes(a1__.bytes()) };
-            out__
-        };
-        match {
-            let out__: types_error::PgResult<datum::Datum> = {
-                Ok(datum::Datum::from_bool(
-                    match adt_geo::line::line_eq(&a, &b) {
-                        Ok(v__) => v__,
-                        Err(err__) => return fail(e__, err__.into()),
-                    },
-                ))
-            };
-            out__
-        } {
-            Ok(d__) => ok((d__.as_bool() as i64)),
-            Err(err__) => fail(e__, err__.into()),
-        }
+        out__
+    } {
+        Ok(d__) => ok((d__.as_bool() as i64)),
+        Err(err__) => fail(e__, err__.into()),
     }
 }
 
 pub extern "C-unwind" fn line_intersect(e__: *mut ErrSlot, a0__: View, a1__: View) -> Ret {
-    unsafe {
-        let a = {
-            let out__: types_core::geo::LINE =
-                { types_core::geo::LINE::from_datum_bytes(a0__.bytes()) };
-            out__
+    let a = {
+        let out__: types_core::geo::LINE =
+            { types_core::geo::LINE::from_datum_bytes(a0__.bytes()) };
+        out__
+    };
+    let b = {
+        let out__: types_core::geo::LINE =
+            { types_core::geo::LINE::from_datum_bytes(a1__.bytes()) };
+        out__
+    };
+    match {
+        let out__: types_error::PgResult<datum::Datum> = {
+            Ok(datum::Datum::from_bool(
+                match adt_geo::line::line_intersect(&a, &b) {
+                    Ok(v__) => v__,
+                    Err(err__) => return fail(e__, err__.into()),
+                },
+            ))
         };
-        let b = {
-            let out__: types_core::geo::LINE =
-                { types_core::geo::LINE::from_datum_bytes(a1__.bytes()) };
-            out__
-        };
-        match {
-            let out__: types_error::PgResult<datum::Datum> = {
-                Ok(datum::Datum::from_bool(
-                    match adt_geo::line::line_intersect(&a, &b) {
-                        Ok(v__) => v__,
-                        Err(err__) => return fail(e__, err__.into()),
-                    },
-                ))
-            };
-            out__
-        } {
-            Ok(d__) => ok((d__.as_bool() as i64)),
-            Err(err__) => fail(e__, err__.into()),
-        }
+        out__
+    } {
+        Ok(d__) => ok((d__.as_bool() as i64)),
+        Err(err__) => fail(e__, err__.into()),
     }
 }
 
 pub extern "C-unwind" fn biteq(e__: *mut ErrSlot, a0__: View, a1__: View) -> Ret {
-    unsafe {
-        {
-            let test_1__ = |c| datum::Datum::from_bool((c == 0));
-            let a = (unsafe { ::fmgr::PackedVarlena::from_ptr(a0__.ptr) });
-            let b = (unsafe { ::fmgr::PackedVarlena::from_ptr(a1__.ptr) });
-            ok(((test_1__)(adt_varbit::bit_cmp_payload(a.data(), b.data())).as_bool() as i64))
-        }
+    {
+        let test_1__ = |c| datum::Datum::from_bool((c == 0));
+        let a = (unsafe { ::fmgr::PackedVarlena::from_ptr(a0__.ptr) });
+        let b = (unsafe { ::fmgr::PackedVarlena::from_ptr(a1__.ptr) });
+        ok(((test_1__)(adt_varbit::bit_cmp_payload(a.data(), b.data())).as_bool() as i64))
     }
 }
 
 pub extern "C-unwind" fn bitne(e__: *mut ErrSlot, a0__: View, a1__: View) -> Ret {
-    unsafe {
-        {
-            let test_1__ = |c| datum::Datum::from_bool((c != 0));
-            let a = (unsafe { ::fmgr::PackedVarlena::from_ptr(a0__.ptr) });
-            let b = (unsafe { ::fmgr::PackedVarlena::from_ptr(a1__.ptr) });
-            ok(((test_1__)(adt_varbit::bit_cmp_payload(a.data(), b.data())).as_bool() as i64))
-        }
+    {
+        let test_1__ = |c| datum::Datum::from_bool((c != 0));
+        let a = (unsafe { ::fmgr::PackedVarlena::from_ptr(a0__.ptr) });
+        let b = (unsafe { ::fmgr::PackedVarlena::from_ptr(a1__.ptr) });
+        ok(((test_1__)(adt_varbit::bit_cmp_payload(a.data(), b.data())).as_bool() as i64))
     }
 }
 
 pub extern "C-unwind" fn bitge(e__: *mut ErrSlot, a0__: View, a1__: View) -> Ret {
-    unsafe {
-        {
-            let test_1__ = |c| datum::Datum::from_bool((c >= 0));
-            let a = (unsafe { ::fmgr::PackedVarlena::from_ptr(a0__.ptr) });
-            let b = (unsafe { ::fmgr::PackedVarlena::from_ptr(a1__.ptr) });
-            ok(((test_1__)(adt_varbit::bit_cmp_payload(a.data(), b.data())).as_bool() as i64))
-        }
+    {
+        let test_1__ = |c| datum::Datum::from_bool((c >= 0));
+        let a = (unsafe { ::fmgr::PackedVarlena::from_ptr(a0__.ptr) });
+        let b = (unsafe { ::fmgr::PackedVarlena::from_ptr(a1__.ptr) });
+        ok(((test_1__)(adt_varbit::bit_cmp_payload(a.data(), b.data())).as_bool() as i64))
     }
 }
 
 pub extern "C-unwind" fn bitgt(e__: *mut ErrSlot, a0__: View, a1__: View) -> Ret {
-    unsafe {
-        {
-            let test_1__ = |c| datum::Datum::from_bool((c > 0));
-            let a = (unsafe { ::fmgr::PackedVarlena::from_ptr(a0__.ptr) });
-            let b = (unsafe { ::fmgr::PackedVarlena::from_ptr(a1__.ptr) });
-            ok(((test_1__)(adt_varbit::bit_cmp_payload(a.data(), b.data())).as_bool() as i64))
-        }
+    {
+        let test_1__ = |c| datum::Datum::from_bool((c > 0));
+        let a = (unsafe { ::fmgr::PackedVarlena::from_ptr(a0__.ptr) });
+        let b = (unsafe { ::fmgr::PackedVarlena::from_ptr(a1__.ptr) });
+        ok(((test_1__)(adt_varbit::bit_cmp_payload(a.data(), b.data())).as_bool() as i64))
     }
 }
 
 pub extern "C-unwind" fn bitle(e__: *mut ErrSlot, a0__: View, a1__: View) -> Ret {
-    unsafe {
-        {
-            let test_1__ = |c| datum::Datum::from_bool((c <= 0));
-            let a = (unsafe { ::fmgr::PackedVarlena::from_ptr(a0__.ptr) });
-            let b = (unsafe { ::fmgr::PackedVarlena::from_ptr(a1__.ptr) });
-            ok(((test_1__)(adt_varbit::bit_cmp_payload(a.data(), b.data())).as_bool() as i64))
-        }
+    {
+        let test_1__ = |c| datum::Datum::from_bool((c <= 0));
+        let a = (unsafe { ::fmgr::PackedVarlena::from_ptr(a0__.ptr) });
+        let b = (unsafe { ::fmgr::PackedVarlena::from_ptr(a1__.ptr) });
+        ok(((test_1__)(adt_varbit::bit_cmp_payload(a.data(), b.data())).as_bool() as i64))
     }
 }
 
 pub extern "C-unwind" fn bitlt(e__: *mut ErrSlot, a0__: View, a1__: View) -> Ret {
-    unsafe {
-        {
-            let test_1__ = |c| datum::Datum::from_bool((c < 0));
-            let a = (unsafe { ::fmgr::PackedVarlena::from_ptr(a0__.ptr) });
-            let b = (unsafe { ::fmgr::PackedVarlena::from_ptr(a1__.ptr) });
-            ok(((test_1__)(adt_varbit::bit_cmp_payload(a.data(), b.data())).as_bool() as i64))
-        }
+    {
+        let test_1__ = |c| datum::Datum::from_bool((c < 0));
+        let a = (unsafe { ::fmgr::PackedVarlena::from_ptr(a0__.ptr) });
+        let b = (unsafe { ::fmgr::PackedVarlena::from_ptr(a1__.ptr) });
+        ok(((test_1__)(adt_varbit::bit_cmp_payload(a.data(), b.data())).as_bool() as i64))
     }
 }
 
 pub extern "C-unwind" fn bitcmp(e__: *mut ErrSlot, a0__: View, a1__: View) -> Ret {
-    unsafe {
-        {
-            let test_1__ = datum::Datum::from_i32;
-            let a = (unsafe { ::fmgr::PackedVarlena::from_ptr(a0__.ptr) });
-            let b = (unsafe { ::fmgr::PackedVarlena::from_ptr(a1__.ptr) });
-            ok(((test_1__)(adt_varbit::bit_cmp_payload(a.data(), b.data())).as_i32() as i64))
-        }
+    {
+        let test_1__ = datum::Datum::from_i32;
+        let a = (unsafe { ::fmgr::PackedVarlena::from_ptr(a0__.ptr) });
+        let b = (unsafe { ::fmgr::PackedVarlena::from_ptr(a1__.ptr) });
+        ok(((test_1__)(adt_varbit::bit_cmp_payload(a.data(), b.data())).as_i32() as i64))
     }
 }
 
 pub extern "C-unwind" fn bitlength(e__: *mut ErrSlot, a0__: View) -> Ret {
-    unsafe {
-        let v = (unsafe { ::fmgr::PackedVarlena::from_ptr(a0__.ptr) });
-        ok(((adt_varbit::payload_bitlen(v.data()) as i32) as i64))
-    }
+    let v = (unsafe { ::fmgr::PackedVarlena::from_ptr(a0__.ptr) });
+    ok(((adt_varbit::payload_bitlen(v.data()) as i32) as i64))
 }
 
 pub extern "C-unwind" fn bitoctetlength(e__: *mut ErrSlot, a0__: View) -> Ret {
-    unsafe {
-        let v = (unsafe { ::fmgr::PackedVarlena::from_ptr(a0__.ptr) });
-        ok(((adt_varbit::payload_bits(v.data()).len() as i32) as i64))
-    }
+    let v = (unsafe { ::fmgr::PackedVarlena::from_ptr(a0__.ptr) });
+    ok(((adt_varbit::payload_bits(v.data()).len() as i32) as i64))
 }
 
 pub extern "C-unwind" fn bittoint4(e__: *mut ErrSlot, a0__: View) -> Ret {
-    unsafe {
-        let v = (unsafe { ::fmgr::PackedVarlena::from_ptr(a0__.ptr) });
-        ok((match adt_varbit::bittoint4_core(v.data()) {
-            Ok(v__) => v__,
-            Err(err__) => return fail(e__, err__.into()),
-        } as i64))
-    }
+    let v = (unsafe { ::fmgr::PackedVarlena::from_ptr(a0__.ptr) });
+    ok((match adt_varbit::bittoint4_core(v.data()) {
+        Ok(v__) => v__,
+        Err(err__) => return fail(e__, err__.into()),
+    } as i64))
 }
 
 pub extern "C-unwind" fn timetz_hash(e__: *mut ErrSlot, a0__: View) -> Ret {
-    unsafe {
-        let tt = {
-            let out__: adt_date::TimeTzADT = {
-                {
-                    let p = a0__.ptr;
-                    adt_date::TimeTzADT {
-                        time: (p as *const i64).read_unaligned(),
-                        zone: (p.add(8) as *const i32).read_unaligned(),
-                    }
+    let tt = {
+        let out__: adt_date::TimeTzADT = {
+            (unsafe {
+                let p = a0__.ptr;
+                adt_date::TimeTzADT {
+                    time: (p as *const i64).read_unaligned(),
+                    zone: (p.add(8) as *const i32).read_unaligned(),
                 }
-            };
-            out__
+            })
         };
-        let h = (hashfn::hash_bytes_uint32(adt_date::int64_hash_fold(tt.time))
-            ^ hashfn::hash_bytes_uint32((tt.zone as u32)));
-        ok(((h as i32) as i64))
-    }
+        out__
+    };
+    let h = (hashfn::hash_bytes_uint32(adt_date::int64_hash_fold(tt.time))
+        ^ hashfn::hash_bytes_uint32((tt.zone as u32)));
+    ok(((h as i32) as i64))
 }
 
 pub extern "C-unwind" fn interval_hash(e__: *mut ErrSlot, a0__: View) -> Ret {
-    unsafe {
-        let span64 = (adt_timestamp::interval::interval_cmp_value(&{
-            let out__: adt_datetime::Interval = {
-                {
-                    let p = a0__.ptr;
-                    adt_datetime::Interval {
-                        time: (p as *const i64).read_unaligned(),
-                        day: (p.add(8) as *const i32).read_unaligned(),
-                        month: (p.add(12) as *const i32).read_unaligned(),
-                    }
+    let span64 = (adt_timestamp::interval::interval_cmp_value(&{
+        let out__: adt_datetime::Interval = {
+            (unsafe {
+                let p = a0__.ptr;
+                adt_datetime::Interval {
+                    time: (p as *const i64).read_unaligned(),
+                    day: (p.add(8) as *const i32).read_unaligned(),
+                    month: (p.add(12) as *const i32).read_unaligned(),
                 }
-            };
-            out__
-        }) as i64);
-        ok(((hashfn::hash_bytes_uint32(adt_date::int64_hash_fold(span64)) as i32) as i64))
-    }
+            })
+        };
+        out__
+    }) as i64);
+    ok(((hashfn::hash_bytes_uint32(adt_date::int64_hash_fold(span64)) as i32) as i64))
 }
 
 pub extern "C-unwind" fn bitposition(e__: *mut ErrSlot, a0__: View, a1__: View) -> Ret {
-    unsafe {
-        let s = (unsafe { ::fmgr::PackedVarlena::from_ptr(a0__.ptr) });
-        let sub = (unsafe { ::fmgr::PackedVarlena::from_ptr(a1__.ptr) });
-        ok((adt_varbit::bitposition_core(s.data(), sub.data()) as i64))
-    }
+    let s = (unsafe { ::fmgr::PackedVarlena::from_ptr(a0__.ptr) });
+    let sub = (unsafe { ::fmgr::PackedVarlena::from_ptr(a1__.ptr) });
+    ok((adt_varbit::bitposition_core(s.data(), sub.data()) as i64))
 }
 
 pub extern "C-unwind" fn numeric_eq(e__: *mut ErrSlot, a0__: View, a1__: View) -> Ret {
-    unsafe {
-        {}
-        let (mut b0, mut b1) = (
-            adt_numeric::builtins::ShortNum([0; 128]),
-            adt_numeric::builtins::ShortNum([0; 128]),
-        );
-        let a = match {
-            let buf_1__ = &mut b0;
-            (|| -> types_error::PgResult<adt_numeric::Num<'_>> {
-                {
-                    return Ok(adt_numeric::Num::from_payload(a0__.bytes()));
-                }
-            })()
-        } {
-            Ok(v__) => v__,
-            Err(err__) => return fail(e__, err__.into()),
-        };
-        let b = match {
-            let buf_2__ = &mut b1;
-            (|| -> types_error::PgResult<adt_numeric::Num<'_>> {
-                {
-                    return Ok(adt_numeric::Num::from_payload(a1__.bytes()));
-                }
-            })()
-        } {
-            Ok(v__) => v__,
-            Err(err__) => return fail(e__, err__.into()),
-        };
-        ok((adt_numeric::numeric_eq(a, b) as i64))
-    }
+    {}
+    let (mut b0, mut b1) = (
+        adt_numeric::builtins::ShortNum([0; 128]),
+        adt_numeric::builtins::ShortNum([0; 128]),
+    );
+    let a = match {
+        let buf_1__ = &mut b0;
+        (|| -> types_error::PgResult<adt_numeric::Num<'_>> {
+            {
+                return Ok(adt_numeric::Num::from_payload(a0__.bytes()));
+            }
+        })()
+    } {
+        Ok(v__) => v__,
+        Err(err__) => return fail(e__, err__.into()),
+    };
+    let b = match {
+        let buf_2__ = &mut b1;
+        (|| -> types_error::PgResult<adt_numeric::Num<'_>> {
+            {
+                return Ok(adt_numeric::Num::from_payload(a1__.bytes()));
+            }
+        })()
+    } {
+        Ok(v__) => v__,
+        Err(err__) => return fail(e__, err__.into()),
+    };
+    ok((adt_numeric::numeric_eq(a, b) as i64))
 }
 
 pub extern "C-unwind" fn numeric_ne(e__: *mut ErrSlot, a0__: View, a1__: View) -> Ret {
-    unsafe {
-        {}
-        let (mut b0, mut b1) = (
-            adt_numeric::builtins::ShortNum([0; 128]),
-            adt_numeric::builtins::ShortNum([0; 128]),
-        );
-        let a = match {
-            let buf_1__ = &mut b0;
-            (|| -> types_error::PgResult<adt_numeric::Num<'_>> {
-                {
-                    return Ok(adt_numeric::Num::from_payload(a0__.bytes()));
-                }
-            })()
-        } {
-            Ok(v__) => v__,
-            Err(err__) => return fail(e__, err__.into()),
-        };
-        let b = match {
-            let buf_2__ = &mut b1;
-            (|| -> types_error::PgResult<adt_numeric::Num<'_>> {
-                {
-                    return Ok(adt_numeric::Num::from_payload(a1__.bytes()));
-                }
-            })()
-        } {
-            Ok(v__) => v__,
-            Err(err__) => return fail(e__, err__.into()),
-        };
-        ok((adt_numeric::numeric_ne(a, b) as i64))
-    }
+    {}
+    let (mut b0, mut b1) = (
+        adt_numeric::builtins::ShortNum([0; 128]),
+        adt_numeric::builtins::ShortNum([0; 128]),
+    );
+    let a = match {
+        let buf_1__ = &mut b0;
+        (|| -> types_error::PgResult<adt_numeric::Num<'_>> {
+            {
+                return Ok(adt_numeric::Num::from_payload(a0__.bytes()));
+            }
+        })()
+    } {
+        Ok(v__) => v__,
+        Err(err__) => return fail(e__, err__.into()),
+    };
+    let b = match {
+        let buf_2__ = &mut b1;
+        (|| -> types_error::PgResult<adt_numeric::Num<'_>> {
+            {
+                return Ok(adt_numeric::Num::from_payload(a1__.bytes()));
+            }
+        })()
+    } {
+        Ok(v__) => v__,
+        Err(err__) => return fail(e__, err__.into()),
+    };
+    ok((adt_numeric::numeric_ne(a, b) as i64))
 }
 
 pub extern "C-unwind" fn numeric_gt(e__: *mut ErrSlot, a0__: View, a1__: View) -> Ret {
-    unsafe {
-        {}
-        let (mut b0, mut b1) = (
-            adt_numeric::builtins::ShortNum([0; 128]),
-            adt_numeric::builtins::ShortNum([0; 128]),
-        );
-        let a = match {
-            let buf_1__ = &mut b0;
-            (|| -> types_error::PgResult<adt_numeric::Num<'_>> {
-                {
-                    return Ok(adt_numeric::Num::from_payload(a0__.bytes()));
-                }
-            })()
-        } {
-            Ok(v__) => v__,
-            Err(err__) => return fail(e__, err__.into()),
-        };
-        let b = match {
-            let buf_2__ = &mut b1;
-            (|| -> types_error::PgResult<adt_numeric::Num<'_>> {
-                {
-                    return Ok(adt_numeric::Num::from_payload(a1__.bytes()));
-                }
-            })()
-        } {
-            Ok(v__) => v__,
-            Err(err__) => return fail(e__, err__.into()),
-        };
-        ok((adt_numeric::numeric_gt(a, b) as i64))
-    }
+    {}
+    let (mut b0, mut b1) = (
+        adt_numeric::builtins::ShortNum([0; 128]),
+        adt_numeric::builtins::ShortNum([0; 128]),
+    );
+    let a = match {
+        let buf_1__ = &mut b0;
+        (|| -> types_error::PgResult<adt_numeric::Num<'_>> {
+            {
+                return Ok(adt_numeric::Num::from_payload(a0__.bytes()));
+            }
+        })()
+    } {
+        Ok(v__) => v__,
+        Err(err__) => return fail(e__, err__.into()),
+    };
+    let b = match {
+        let buf_2__ = &mut b1;
+        (|| -> types_error::PgResult<adt_numeric::Num<'_>> {
+            {
+                return Ok(adt_numeric::Num::from_payload(a1__.bytes()));
+            }
+        })()
+    } {
+        Ok(v__) => v__,
+        Err(err__) => return fail(e__, err__.into()),
+    };
+    ok((adt_numeric::numeric_gt(a, b) as i64))
 }
 
 pub extern "C-unwind" fn numeric_ge(e__: *mut ErrSlot, a0__: View, a1__: View) -> Ret {
-    unsafe {
-        {}
-        let (mut b0, mut b1) = (
-            adt_numeric::builtins::ShortNum([0; 128]),
-            adt_numeric::builtins::ShortNum([0; 128]),
-        );
-        let a = match {
-            let buf_1__ = &mut b0;
-            (|| -> types_error::PgResult<adt_numeric::Num<'_>> {
-                {
-                    return Ok(adt_numeric::Num::from_payload(a0__.bytes()));
-                }
-            })()
-        } {
-            Ok(v__) => v__,
-            Err(err__) => return fail(e__, err__.into()),
-        };
-        let b = match {
-            let buf_2__ = &mut b1;
-            (|| -> types_error::PgResult<adt_numeric::Num<'_>> {
-                {
-                    return Ok(adt_numeric::Num::from_payload(a1__.bytes()));
-                }
-            })()
-        } {
-            Ok(v__) => v__,
-            Err(err__) => return fail(e__, err__.into()),
-        };
-        ok((adt_numeric::numeric_ge(a, b) as i64))
-    }
+    {}
+    let (mut b0, mut b1) = (
+        adt_numeric::builtins::ShortNum([0; 128]),
+        adt_numeric::builtins::ShortNum([0; 128]),
+    );
+    let a = match {
+        let buf_1__ = &mut b0;
+        (|| -> types_error::PgResult<adt_numeric::Num<'_>> {
+            {
+                return Ok(adt_numeric::Num::from_payload(a0__.bytes()));
+            }
+        })()
+    } {
+        Ok(v__) => v__,
+        Err(err__) => return fail(e__, err__.into()),
+    };
+    let b = match {
+        let buf_2__ = &mut b1;
+        (|| -> types_error::PgResult<adt_numeric::Num<'_>> {
+            {
+                return Ok(adt_numeric::Num::from_payload(a1__.bytes()));
+            }
+        })()
+    } {
+        Ok(v__) => v__,
+        Err(err__) => return fail(e__, err__.into()),
+    };
+    ok((adt_numeric::numeric_ge(a, b) as i64))
 }
 
 pub extern "C-unwind" fn numeric_lt(e__: *mut ErrSlot, a0__: View, a1__: View) -> Ret {
-    unsafe {
-        {}
-        let (mut b0, mut b1) = (
-            adt_numeric::builtins::ShortNum([0; 128]),
-            adt_numeric::builtins::ShortNum([0; 128]),
-        );
-        let a = match {
-            let buf_1__ = &mut b0;
-            (|| -> types_error::PgResult<adt_numeric::Num<'_>> {
-                {
-                    return Ok(adt_numeric::Num::from_payload(a0__.bytes()));
-                }
-            })()
-        } {
-            Ok(v__) => v__,
-            Err(err__) => return fail(e__, err__.into()),
-        };
-        let b = match {
-            let buf_2__ = &mut b1;
-            (|| -> types_error::PgResult<adt_numeric::Num<'_>> {
-                {
-                    return Ok(adt_numeric::Num::from_payload(a1__.bytes()));
-                }
-            })()
-        } {
-            Ok(v__) => v__,
-            Err(err__) => return fail(e__, err__.into()),
-        };
-        ok((adt_numeric::numeric_lt(a, b) as i64))
-    }
+    {}
+    let (mut b0, mut b1) = (
+        adt_numeric::builtins::ShortNum([0; 128]),
+        adt_numeric::builtins::ShortNum([0; 128]),
+    );
+    let a = match {
+        let buf_1__ = &mut b0;
+        (|| -> types_error::PgResult<adt_numeric::Num<'_>> {
+            {
+                return Ok(adt_numeric::Num::from_payload(a0__.bytes()));
+            }
+        })()
+    } {
+        Ok(v__) => v__,
+        Err(err__) => return fail(e__, err__.into()),
+    };
+    let b = match {
+        let buf_2__ = &mut b1;
+        (|| -> types_error::PgResult<adt_numeric::Num<'_>> {
+            {
+                return Ok(adt_numeric::Num::from_payload(a1__.bytes()));
+            }
+        })()
+    } {
+        Ok(v__) => v__,
+        Err(err__) => return fail(e__, err__.into()),
+    };
+    ok((adt_numeric::numeric_lt(a, b) as i64))
 }
 
 pub extern "C-unwind" fn numeric_le(e__: *mut ErrSlot, a0__: View, a1__: View) -> Ret {
-    unsafe {
-        {}
-        let (mut b0, mut b1) = (
-            adt_numeric::builtins::ShortNum([0; 128]),
-            adt_numeric::builtins::ShortNum([0; 128]),
-        );
-        let a = match {
-            let buf_1__ = &mut b0;
-            (|| -> types_error::PgResult<adt_numeric::Num<'_>> {
-                {
-                    return Ok(adt_numeric::Num::from_payload(a0__.bytes()));
-                }
-            })()
-        } {
-            Ok(v__) => v__,
-            Err(err__) => return fail(e__, err__.into()),
-        };
-        let b = match {
-            let buf_2__ = &mut b1;
-            (|| -> types_error::PgResult<adt_numeric::Num<'_>> {
-                {
-                    return Ok(adt_numeric::Num::from_payload(a1__.bytes()));
-                }
-            })()
-        } {
-            Ok(v__) => v__,
-            Err(err__) => return fail(e__, err__.into()),
-        };
-        ok((adt_numeric::numeric_le(a, b) as i64))
-    }
+    {}
+    let (mut b0, mut b1) = (
+        adt_numeric::builtins::ShortNum([0; 128]),
+        adt_numeric::builtins::ShortNum([0; 128]),
+    );
+    let a = match {
+        let buf_1__ = &mut b0;
+        (|| -> types_error::PgResult<adt_numeric::Num<'_>> {
+            {
+                return Ok(adt_numeric::Num::from_payload(a0__.bytes()));
+            }
+        })()
+    } {
+        Ok(v__) => v__,
+        Err(err__) => return fail(e__, err__.into()),
+    };
+    let b = match {
+        let buf_2__ = &mut b1;
+        (|| -> types_error::PgResult<adt_numeric::Num<'_>> {
+            {
+                return Ok(adt_numeric::Num::from_payload(a1__.bytes()));
+            }
+        })()
+    } {
+        Ok(v__) => v__,
+        Err(err__) => return fail(e__, err__.into()),
+    };
+    ok((adt_numeric::numeric_le(a, b) as i64))
 }
 
 pub extern "C-unwind" fn numeric_int4(e__: *mut ErrSlot, a0__: View) -> Ret {
-    unsafe {
-        let num = match {
-            (|| -> types_error::PgResult<adt_numeric::Num<'_>> {
-                let payload = { a0__.bytes() };
-                Ok(adt_numeric::Num::from_payload(payload))
-            })()
-        } {
-            Ok(v__) => v__,
-            Err(err__) => return fail(e__, err__.into()),
-        };
-        ok((match adt_numeric::numeric_int4(num) {
-            Ok(v__) => v__,
-            Err(err__) => return fail(e__, err__.into()),
-        } as i64))
-    }
+    let num = match {
+        (|| -> types_error::PgResult<adt_numeric::Num<'_>> {
+            let payload = { a0__.bytes() };
+            Ok(adt_numeric::Num::from_payload(payload))
+        })()
+    } {
+        Ok(v__) => v__,
+        Err(err__) => return fail(e__, err__.into()),
+    };
+    ok((match adt_numeric::numeric_int4(num) {
+        Ok(v__) => v__,
+        Err(err__) => return fail(e__, err__.into()),
+    } as i64))
 }
 
 pub extern "C-unwind" fn numeric_float4(e__: *mut ErrSlot, a0__: View) -> Ret {
-    unsafe {
-        let num = match {
-            (|| -> types_error::PgResult<adt_numeric::Num<'_>> {
-                let payload = { a0__.bytes() };
-                Ok(adt_numeric::Num::from_payload(payload))
-            })()
-        } {
-            Ok(v__) => v__,
-            Err(err__) => return fail(e__, err__.into()),
-        };
-        ok((match adt_numeric::numeric_float4(num) {
-            Ok(v__) => v__,
-            Err(err__) => return fail(e__, err__.into()),
-        }
-        .to_bits() as u32 as i64))
+    let num = match {
+        (|| -> types_error::PgResult<adt_numeric::Num<'_>> {
+            let payload = { a0__.bytes() };
+            Ok(adt_numeric::Num::from_payload(payload))
+        })()
+    } {
+        Ok(v__) => v__,
+        Err(err__) => return fail(e__, err__.into()),
+    };
+    ok((match adt_numeric::numeric_float4(num) {
+        Ok(v__) => v__,
+        Err(err__) => return fail(e__, err__.into()),
     }
+    .to_bits() as u32 as i64))
 }
 
 pub extern "C-unwind" fn numeric_float8(e__: *mut ErrSlot, a0__: View) -> Ret {
-    unsafe {
-        let num = match {
-            (|| -> types_error::PgResult<adt_numeric::Num<'_>> {
-                let payload = { a0__.bytes() };
-                Ok(adt_numeric::Num::from_payload(payload))
-            })()
-        } {
-            Ok(v__) => v__,
-            Err(err__) => return fail(e__, err__.into()),
-        };
-        ok((match adt_numeric::numeric_float8(num) {
-            Ok(v__) => v__,
-            Err(err__) => return fail(e__, err__.into()),
-        }
-        .to_bits() as i64))
+    let num = match {
+        (|| -> types_error::PgResult<adt_numeric::Num<'_>> {
+            let payload = { a0__.bytes() };
+            Ok(adt_numeric::Num::from_payload(payload))
+        })()
+    } {
+        Ok(v__) => v__,
+        Err(err__) => return fail(e__, err__.into()),
+    };
+    ok((match adt_numeric::numeric_float8(num) {
+        Ok(v__) => v__,
+        Err(err__) => return fail(e__, err__.into()),
     }
+    .to_bits() as i64))
 }
 
 pub extern "C-unwind" fn time_pl_interval(e__: *mut ErrSlot, a0__: i64, a1__: View) -> Ret {
-    unsafe {
-        let iv = {
-            let out__: adt_datetime::Interval = {
-                {
-                    let p = a1__.ptr;
-                    adt_datetime::Interval {
-                        time: (p as *const i64).read_unaligned(),
-                        day: (p.add(8) as *const i32).read_unaligned(),
-                        month: (p.add(12) as *const i32).read_unaligned(),
-                    }
+    let iv = {
+        let out__: adt_datetime::Interval = {
+            (unsafe {
+                let p = a1__.ptr;
+                adt_datetime::Interval {
+                    time: (p as *const i64).read_unaligned(),
+                    day: (p.add(8) as *const i32).read_unaligned(),
+                    month: (p.add(12) as *const i32).read_unaligned(),
                 }
-            };
-            out__
+            })
         };
-        ok((match adt_date::time_pl_interval(a0__, &iv) {
-            Ok(v__) => v__,
-            Err(err__) => return fail(e__, err__.into()),
-        }))
-    }
+        out__
+    };
+    ok((match adt_date::time_pl_interval(a0__, &iv) {
+        Ok(v__) => v__,
+        Err(err__) => return fail(e__, err__.into()),
+    }))
 }
 
 pub extern "C-unwind" fn time_mi_interval(e__: *mut ErrSlot, a0__: i64, a1__: View) -> Ret {
-    unsafe {
-        let iv = {
-            let out__: adt_datetime::Interval = {
-                {
-                    let p = a1__.ptr;
-                    adt_datetime::Interval {
-                        time: (p as *const i64).read_unaligned(),
-                        day: (p.add(8) as *const i32).read_unaligned(),
-                        month: (p.add(12) as *const i32).read_unaligned(),
-                    }
+    let iv = {
+        let out__: adt_datetime::Interval = {
+            (unsafe {
+                let p = a1__.ptr;
+                adt_datetime::Interval {
+                    time: (p as *const i64).read_unaligned(),
+                    day: (p.add(8) as *const i32).read_unaligned(),
+                    month: (p.add(12) as *const i32).read_unaligned(),
                 }
-            };
-            out__
+            })
         };
-        ok((match adt_date::time_mi_interval(a0__, &iv) {
-            Ok(v__) => v__,
-            Err(err__) => return fail(e__, err__.into()),
-        }))
-    }
+        out__
+    };
+    ok((match adt_date::time_mi_interval(a0__, &iv) {
+        Ok(v__) => v__,
+        Err(err__) => return fail(e__, err__.into()),
+    }))
 }
 
 pub extern "C-unwind" fn numeric_cmp(e__: *mut ErrSlot, a0__: View, a1__: View) -> Ret {
-    unsafe {
-        {}
-        let (mut b0, mut b1) = (
-            adt_numeric::builtins::ShortNum([0; 128]),
-            adt_numeric::builtins::ShortNum([0; 128]),
-        );
-        let a = match {
-            let buf_1__ = &mut b0;
-            (|| -> types_error::PgResult<adt_numeric::Num<'_>> {
-                {
-                    return Ok(adt_numeric::Num::from_payload(a0__.bytes()));
-                }
-            })()
-        } {
-            Ok(v__) => v__,
-            Err(err__) => return fail(e__, err__.into()),
-        };
-        let b = match {
-            let buf_2__ = &mut b1;
-            (|| -> types_error::PgResult<adt_numeric::Num<'_>> {
-                {
-                    return Ok(adt_numeric::Num::from_payload(a1__.bytes()));
-                }
-            })()
-        } {
-            Ok(v__) => v__,
-            Err(err__) => return fail(e__, err__.into()),
-        };
-        ok((adt_numeric::cmp_numerics(a, b) as i64))
-    }
+    {}
+    let (mut b0, mut b1) = (
+        adt_numeric::builtins::ShortNum([0; 128]),
+        adt_numeric::builtins::ShortNum([0; 128]),
+    );
+    let a = match {
+        let buf_1__ = &mut b0;
+        (|| -> types_error::PgResult<adt_numeric::Num<'_>> {
+            {
+                return Ok(adt_numeric::Num::from_payload(a0__.bytes()));
+            }
+        })()
+    } {
+        Ok(v__) => v__,
+        Err(err__) => return fail(e__, err__.into()),
+    };
+    let b = match {
+        let buf_2__ = &mut b1;
+        (|| -> types_error::PgResult<adt_numeric::Num<'_>> {
+            {
+                return Ok(adt_numeric::Num::from_payload(a1__.bytes()));
+            }
+        })()
+    } {
+        Ok(v__) => v__,
+        Err(err__) => return fail(e__, err__.into()),
+    };
+    ok((adt_numeric::cmp_numerics(a, b) as i64))
 }
 
 pub extern "C-unwind" fn numeric_int8(e__: *mut ErrSlot, a0__: View) -> Ret {
-    unsafe {
-        let num = match {
-            (|| -> types_error::PgResult<adt_numeric::Num<'_>> {
-                let payload = { a0__.bytes() };
-                Ok(adt_numeric::Num::from_payload(payload))
-            })()
-        } {
-            Ok(v__) => v__,
-            Err(err__) => return fail(e__, err__.into()),
-        };
-        ok((match adt_numeric::numeric_int8(num) {
-            Ok(v__) => v__,
-            Err(err__) => return fail(e__, err__.into()),
-        }))
-    }
+    let num = match {
+        (|| -> types_error::PgResult<adt_numeric::Num<'_>> {
+            let payload = { a0__.bytes() };
+            Ok(adt_numeric::Num::from_payload(payload))
+        })()
+    } {
+        Ok(v__) => v__,
+        Err(err__) => return fail(e__, err__.into()),
+    };
+    ok((match adt_numeric::numeric_int8(num) {
+        Ok(v__) => v__,
+        Err(err__) => return fail(e__, err__.into()),
+    }))
 }
 
 pub extern "C-unwind" fn numeric_int2(e__: *mut ErrSlot, a0__: View) -> Ret {
-    unsafe {
-        let num = match {
-            (|| -> types_error::PgResult<adt_numeric::Num<'_>> {
-                let payload = { a0__.bytes() };
-                Ok(adt_numeric::Num::from_payload(payload))
-            })()
-        } {
-            Ok(v__) => v__,
-            Err(err__) => return fail(e__, err__.into()),
-        };
-        ok((match adt_numeric::numeric_int2(num) {
-            Ok(v__) => v__,
-            Err(err__) => return fail(e__, err__.into()),
-        } as i64))
-    }
+    let num = match {
+        (|| -> types_error::PgResult<adt_numeric::Num<'_>> {
+            let payload = { a0__.bytes() };
+            Ok(adt_numeric::Num::from_payload(payload))
+        })()
+    } {
+        Ok(v__) => v__,
+        Err(err__) => return fail(e__, err__.into()),
+    };
+    ok((match adt_numeric::numeric_int2(num) {
+        Ok(v__) => v__,
+        Err(err__) => return fail(e__, err__.into()),
+    } as i64))
 }
 
 pub extern "C-unwind" fn float8_avg(e__: *mut ErrSlot, a0__: View) -> Ret {
-    with_scratch(|mcx__| unsafe {
+    with_scratch(|mcx__| {
         let t = match {
             (|| -> types_error::PgResult<[f64; { 3 }]> {
                 let raw = a0__.bytes();
-                if types_tuple::varatt::varatt_is_4b_u(raw.as_ptr()) {
+                if (unsafe { types_tuple::varatt::varatt_is_4b_u(raw.as_ptr()) }) {
                     return adt_float::aggregates::check_float8_array::<{ 3 }>(raw, "float8_avg");
                 }
                 let flat = detoast_seams::detoast_attr::call(mcx__, raw)?;
@@ -5647,11 +5233,11 @@ pub extern "C-unwind" fn float8_avg(e__: *mut ErrSlot, a0__: View) -> Ret {
 }
 
 pub extern "C-unwind" fn float8_var_samp(e__: *mut ErrSlot, a0__: View) -> Ret {
-    with_scratch(|mcx__| unsafe {
+    with_scratch(|mcx__| {
         let t = match {
             (|| -> types_error::PgResult<[f64; { 3 }]> {
                 let raw = a0__.bytes();
-                if types_tuple::varatt::varatt_is_4b_u(raw.as_ptr()) {
+                if (unsafe { types_tuple::varatt::varatt_is_4b_u(raw.as_ptr()) }) {
                     return adt_float::aggregates::check_float8_array::<{ 3 }>(
                         raw,
                         "float8_var_samp",
@@ -5672,11 +5258,11 @@ pub extern "C-unwind" fn float8_var_samp(e__: *mut ErrSlot, a0__: View) -> Ret {
 }
 
 pub extern "C-unwind" fn float8_stddev_samp(e__: *mut ErrSlot, a0__: View) -> Ret {
-    with_scratch(|mcx__| unsafe {
+    with_scratch(|mcx__| {
         let t = match {
             (|| -> types_error::PgResult<[f64; { 3 }]> {
                 let raw = a0__.bytes();
-                if types_tuple::varatt::varatt_is_4b_u(raw.as_ptr()) {
+                if (unsafe { types_tuple::varatt::varatt_is_4b_u(raw.as_ptr()) }) {
                     return adt_float::aggregates::check_float8_array::<{ 3 }>(
                         raw,
                         "float8_stddev_samp",
@@ -5697,165 +5283,151 @@ pub extern "C-unwind" fn float8_stddev_samp(e__: *mut ErrSlot, a0__: View) -> Re
 }
 
 pub extern "C-unwind" fn timestamp_pl_interval(e__: *mut ErrSlot, a0__: i64, a1__: View) -> Ret {
-    unsafe {
-        let iv = {
-            let out__: adt_datetime::Interval = {
-                {
-                    let p = a1__.ptr;
-                    adt_datetime::Interval {
-                        time: (p as *const i64).read_unaligned(),
-                        day: (p.add(8) as *const i32).read_unaligned(),
-                        month: (p.add(12) as *const i32).read_unaligned(),
-                    }
+    let iv = {
+        let out__: adt_datetime::Interval = {
+            (unsafe {
+                let p = a1__.ptr;
+                adt_datetime::Interval {
+                    time: (p as *const i64).read_unaligned(),
+                    day: (p.add(8) as *const i32).read_unaligned(),
+                    month: (p.add(12) as *const i32).read_unaligned(),
                 }
-            };
-            out__
+            })
         };
-        ok(
-            (match adt_timestamp::interval::timestamp_pl_interval(a0__, &iv) {
-                Ok(v__) => v__,
-                Err(err__) => return fail(e__, err__.into()),
-            }),
-        )
-    }
+        out__
+    };
+    ok(
+        (match adt_timestamp::interval::timestamp_pl_interval(a0__, &iv) {
+            Ok(v__) => v__,
+            Err(err__) => return fail(e__, err__.into()),
+        }),
+    )
 }
 
 pub extern "C-unwind" fn timestamp_mi_interval(e__: *mut ErrSlot, a0__: i64, a1__: View) -> Ret {
-    unsafe {
-        let iv = {
-            let out__: adt_datetime::Interval = {
-                {
-                    let p = a1__.ptr;
-                    adt_datetime::Interval {
-                        time: (p as *const i64).read_unaligned(),
-                        day: (p.add(8) as *const i32).read_unaligned(),
-                        month: (p.add(12) as *const i32).read_unaligned(),
-                    }
+    let iv = {
+        let out__: adt_datetime::Interval = {
+            (unsafe {
+                let p = a1__.ptr;
+                adt_datetime::Interval {
+                    time: (p as *const i64).read_unaligned(),
+                    day: (p.add(8) as *const i32).read_unaligned(),
+                    month: (p.add(12) as *const i32).read_unaligned(),
                 }
-            };
-            out__
+            })
         };
-        ok(
-            (match adt_timestamp::interval::timestamp_mi_interval(a0__, &iv) {
-                Ok(v__) => v__,
-                Err(err__) => return fail(e__, err__.into()),
-            }),
-        )
-    }
+        out__
+    };
+    ok(
+        (match adt_timestamp::interval::timestamp_mi_interval(a0__, &iv) {
+            Ok(v__) => v__,
+            Err(err__) => return fail(e__, err__.into()),
+        }),
+    )
 }
 
 pub extern "C-unwind" fn timetz_time(e__: *mut ErrSlot, a0__: View) -> Ret {
-    unsafe {
-        ok(({
-            let out__: adt_date::TimeTzADT = {
-                {
-                    let p = a0__.ptr;
-                    adt_date::TimeTzADT {
-                        time: (p as *const i64).read_unaligned(),
-                        zone: (p.add(8) as *const i32).read_unaligned(),
-                    }
+    ok(({
+        let out__: adt_date::TimeTzADT = {
+            (unsafe {
+                let p = a0__.ptr;
+                adt_date::TimeTzADT {
+                    time: (p as *const i64).read_unaligned(),
+                    zone: (p.add(8) as *const i32).read_unaligned(),
                 }
-            };
-            out__
-        }
-        .time))
+            })
+        };
+        out__
     }
+    .time))
 }
 
 pub extern "C-unwind" fn timestamp_izone(e__: *mut ErrSlot, a0__: View, a1__: i64) -> Ret {
-    unsafe {
-        let zone = {
-            let out__: adt_datetime::Interval = {
-                {
-                    let p = a0__.ptr;
-                    adt_datetime::Interval {
-                        time: (p as *const i64).read_unaligned(),
-                        day: (p.add(8) as *const i32).read_unaligned(),
-                        month: (p.add(12) as *const i32).read_unaligned(),
-                    }
+    let zone = {
+        let out__: adt_datetime::Interval = {
+            (unsafe {
+                let p = a0__.ptr;
+                adt_datetime::Interval {
+                    time: (p as *const i64).read_unaligned(),
+                    day: (p.add(8) as *const i32).read_unaligned(),
+                    month: (p.add(12) as *const i32).read_unaligned(),
                 }
-            };
-            out__
+            })
         };
-        ok(
-            (match adt_timestamp::interval::timestamp_izone(&zone, a1__) {
-                Ok(v__) => v__,
-                Err(err__) => return fail(e__, err__.into()),
-            }),
-        )
-    }
+        out__
+    };
+    ok(
+        (match adt_timestamp::interval::timestamp_izone(&zone, a1__) {
+            Ok(v__) => v__,
+            Err(err__) => return fail(e__, err__.into()),
+        }),
+    )
 }
 
 pub extern "C-unwind" fn date_pl_interval(e__: *mut ErrSlot, a0__: i64, a1__: View) -> Ret {
-    unsafe {
-        let iv = {
-            let out__: adt_datetime::Interval = {
-                {
-                    let p = a1__.ptr;
-                    adt_datetime::Interval {
-                        time: (p as *const i64).read_unaligned(),
-                        day: (p.add(8) as *const i32).read_unaligned(),
-                        month: (p.add(12) as *const i32).read_unaligned(),
-                    }
+    let iv = {
+        let out__: adt_datetime::Interval = {
+            (unsafe {
+                let p = a1__.ptr;
+                adt_datetime::Interval {
+                    time: (p as *const i64).read_unaligned(),
+                    day: (p.add(8) as *const i32).read_unaligned(),
+                    month: (p.add(12) as *const i32).read_unaligned(),
                 }
-            };
-            out__
+            })
         };
-        ok((match adt_date::date_pl_interval(
-            {
-                let out__: adt_date::DateADT = { (a0__ as i32) };
-                out__
-            },
-            &iv,
-        ) {
-            Ok(v__) => v__,
-            Err(err__) => return fail(e__, err__.into()),
-        }))
-    }
+        out__
+    };
+    ok((match adt_date::date_pl_interval(
+        {
+            let out__: adt_date::DateADT = { (a0__ as i32) };
+            out__
+        },
+        &iv,
+    ) {
+        Ok(v__) => v__,
+        Err(err__) => return fail(e__, err__.into()),
+    }))
 }
 
 pub extern "C-unwind" fn date_mi_interval(e__: *mut ErrSlot, a0__: i64, a1__: View) -> Ret {
-    unsafe {
-        let iv = {
-            let out__: adt_datetime::Interval = {
-                {
-                    let p = a1__.ptr;
-                    adt_datetime::Interval {
-                        time: (p as *const i64).read_unaligned(),
-                        day: (p.add(8) as *const i32).read_unaligned(),
-                        month: (p.add(12) as *const i32).read_unaligned(),
-                    }
+    let iv = {
+        let out__: adt_datetime::Interval = {
+            (unsafe {
+                let p = a1__.ptr;
+                adt_datetime::Interval {
+                    time: (p as *const i64).read_unaligned(),
+                    day: (p.add(8) as *const i32).read_unaligned(),
+                    month: (p.add(12) as *const i32).read_unaligned(),
                 }
-            };
-            out__
+            })
         };
-        ok((match adt_date::date_mi_interval(
-            {
-                let out__: adt_date::DateADT = { (a0__ as i32) };
-                out__
-            },
-            &iv,
-        ) {
-            Ok(v__) => v__,
-            Err(err__) => return fail(e__, err__.into()),
-        }))
-    }
+        out__
+    };
+    ok((match adt_date::date_mi_interval(
+        {
+            let out__: adt_date::DateADT = { (a0__ as i32) };
+            out__
+        },
+        &iv,
+    ) {
+        Ok(v__) => v__,
+        Err(err__) => return fail(e__, err__.into()),
+    }))
 }
 
 pub extern "C-unwind" fn bittoint8(e__: *mut ErrSlot, a0__: View) -> Ret {
-    unsafe {
-        let v = (unsafe { ::fmgr::PackedVarlena::from_ptr(a0__.ptr) });
-        ok((match adt_varbit::bittoint8_core(v.data()) {
-            Ok(v__) => v__,
-            Err(err__) => return fail(e__, err__.into()),
-        }))
-    }
+    let v = (unsafe { ::fmgr::PackedVarlena::from_ptr(a0__.ptr) });
+    ok((match adt_varbit::bittoint8_core(v.data()) {
+        Ok(v__) => v__,
+        Err(err__) => return fail(e__, err__.into()),
+    }))
 }
 
 pub extern "C-unwind" fn array_lower(e__: *mut ErrSlot, a0__: View, a1__: i64) -> Ret {
-    with_scratch(|mcx__| unsafe {
+    with_scratch(|mcx__| {
         let (ndim, _dims, lbs) = match {
-            (|| -> types_error::PgResult< (i32, [i32; arrayfuncs::foundation::MAXDIM], [i32; arrayfuncs::foundation::MAXDIM])> { if let Some(eah) = arrayfuncs::expanded::expanded_array(::datum::Datum::from_usize(a0__.ptr as usize)) { let eah = &*eah; return Ok((eah.ndims, eah.dims, eah.lbound)); } if let Some(img) = {  (|| -> Option<& [u8]> { let p = a0__.ptr; if ((*p & 0x03) != 0) { return None; } Some(core::slice::from_raw_parts(p, arrayfuncs::foundation::varsize_any(p))) })() } { return Ok(arrayfuncs::foundation::read_dims_lbounds(img)); } let img = {  let out__: types_error::PgResult< mcx::PgVec< '_, u8>> = { let p = a0__.ptr; let total = arrayfuncs::foundation::varsize_any(p); let raw = core::slice::from_raw_parts(p, total); detoast_seams::detoast_attr::call(mcx__, raw) }; out__ }?; Ok(arrayfuncs::foundation::read_dims_lbounds(&img)) })()
+            (|| -> types_error::PgResult< (i32, [i32; arrayfuncs::foundation::MAXDIM], [i32; arrayfuncs::foundation::MAXDIM], )> { if let Some(eah) = (unsafe { arrayfuncs::expanded::expanded_array(::datum::Datum::from_usize(a0__.ptr as usize)) }) { let eah = (unsafe { &*eah }); return Ok((eah.ndims, eah.dims, eah.lbound)); } if let Some(img) = {  (|| -> Option<& [u8]> { let p = a0__.ptr; if (unsafe { ((*p & 0x03) != 0) }) { return None; } Some((unsafe { core::slice::from_raw_parts(p, arrayfuncs::foundation::varsize_any(p)) })) })() } { return Ok(arrayfuncs::foundation::read_dims_lbounds(img)); } let img = {  let out__: types_error::PgResult< mcx::PgVec< '_, u8>> = { let p = a0__.ptr; let total = arrayfuncs::foundation::varsize_any(p); let raw = (unsafe { core::slice::from_raw_parts(p, total) }); detoast_seams::detoast_attr::call(mcx__, raw) }; out__ }?; Ok(arrayfuncs::foundation::read_dims_lbounds(&img)) })()
         } {
             Ok(v__) => v__,
             Err(err__) => return fail(e__, err__.into()),
@@ -5871,9 +5443,9 @@ pub extern "C-unwind" fn array_lower(e__: *mut ErrSlot, a0__: View, a1__: i64) -
 }
 
 pub extern "C-unwind" fn array_upper(e__: *mut ErrSlot, a0__: View, a1__: i64) -> Ret {
-    with_scratch(|mcx__| unsafe {
+    with_scratch(|mcx__| {
         let (ndim, dims, lbs) = match {
-            (|| -> types_error::PgResult< (i32, [i32; arrayfuncs::foundation::MAXDIM], [i32; arrayfuncs::foundation::MAXDIM])> { if let Some(eah) = arrayfuncs::expanded::expanded_array(::datum::Datum::from_usize(a0__.ptr as usize)) { let eah = &*eah; return Ok((eah.ndims, eah.dims, eah.lbound)); } if let Some(img) = {  (|| -> Option<& [u8]> { let p = a0__.ptr; if ((*p & 0x03) != 0) { return None; } Some(core::slice::from_raw_parts(p, arrayfuncs::foundation::varsize_any(p))) })() } { return Ok(arrayfuncs::foundation::read_dims_lbounds(img)); } let img = {  let out__: types_error::PgResult< mcx::PgVec< '_, u8>> = { let p = a0__.ptr; let total = arrayfuncs::foundation::varsize_any(p); let raw = core::slice::from_raw_parts(p, total); detoast_seams::detoast_attr::call(mcx__, raw) }; out__ }?; Ok(arrayfuncs::foundation::read_dims_lbounds(&img)) })()
+            (|| -> types_error::PgResult< (i32, [i32; arrayfuncs::foundation::MAXDIM], [i32; arrayfuncs::foundation::MAXDIM], )> { if let Some(eah) = (unsafe { arrayfuncs::expanded::expanded_array(::datum::Datum::from_usize(a0__.ptr as usize)) }) { let eah = (unsafe { &*eah }); return Ok((eah.ndims, eah.dims, eah.lbound)); } if let Some(img) = {  (|| -> Option<& [u8]> { let p = a0__.ptr; if (unsafe { ((*p & 0x03) != 0) }) { return None; } Some((unsafe { core::slice::from_raw_parts(p, arrayfuncs::foundation::varsize_any(p)) })) })() } { return Ok(arrayfuncs::foundation::read_dims_lbounds(img)); } let img = {  let out__: types_error::PgResult< mcx::PgVec< '_, u8>> = { let p = a0__.ptr; let total = arrayfuncs::foundation::varsize_any(p); let raw = (unsafe { core::slice::from_raw_parts(p, total) }); detoast_seams::detoast_attr::call(mcx__, raw) }; out__ }?; Ok(arrayfuncs::foundation::read_dims_lbounds(&img)) })()
         } {
             Ok(v__) => v__,
             Err(err__) => return fail(e__, err__.into()),
@@ -5896,51 +5468,49 @@ pub extern "C-unwind" fn width_bucket_numeric(
     a2__: View,
     a3__: i64,
 ) -> Ret {
-    unsafe {
-        let operand = match {
-            let out__: types_error::PgResult<adt_numeric::Num<'_>> = {
-                let payload = { a0__.bytes() };
-                Ok(adt_numeric::Num::from_payload(payload))
-            };
-            out__
-        } {
+    let operand = match {
+        let out__: types_error::PgResult<adt_numeric::Num<'_>> = {
+            let payload = { a0__.bytes() };
+            Ok(adt_numeric::Num::from_payload(payload))
+        };
+        out__
+    } {
+        Ok(v__) => v__,
+        Err(err__) => return fail(e__, err__.into()),
+    };
+    let b1 = match {
+        let out__: types_error::PgResult<adt_numeric::Num<'_>> = {
+            let payload = { a1__.bytes() };
+            Ok(adt_numeric::Num::from_payload(payload))
+        };
+        out__
+    } {
+        Ok(v__) => v__,
+        Err(err__) => return fail(e__, err__.into()),
+    };
+    let b2 = match {
+        let out__: types_error::PgResult<adt_numeric::Num<'_>> = {
+            let payload = { a2__.bytes() };
+            Ok(adt_numeric::Num::from_payload(payload))
+        };
+        out__
+    } {
+        Ok(v__) => v__,
+        Err(err__) => return fail(e__, err__.into()),
+    };
+    let count = (a3__ as i32);
+    ok(
+        (match adt_numeric::width_bucket_numeric(operand, b1, b2, count) {
             Ok(v__) => v__,
             Err(err__) => return fail(e__, err__.into()),
-        };
-        let b1 = match {
-            let out__: types_error::PgResult<adt_numeric::Num<'_>> = {
-                let payload = { a1__.bytes() };
-                Ok(adt_numeric::Num::from_payload(payload))
-            };
-            out__
-        } {
-            Ok(v__) => v__,
-            Err(err__) => return fail(e__, err__.into()),
-        };
-        let b2 = match {
-            let out__: types_error::PgResult<adt_numeric::Num<'_>> = {
-                let payload = { a2__.bytes() };
-                Ok(adt_numeric::Num::from_payload(payload))
-            };
-            out__
-        } {
-            Ok(v__) => v__,
-            Err(err__) => return fail(e__, err__.into()),
-        };
-        let count = (a3__ as i32);
-        ok(
-            (match adt_numeric::width_bucket_numeric(operand, b1, b2, count) {
-                Ok(v__) => v__,
-                Err(err__) => return fail(e__, err__.into()),
-            } as i64),
-        )
-    }
+        } as i64),
+    )
 }
 
 pub extern "C-unwind" fn array_length(e__: *mut ErrSlot, a0__: View, a1__: i64) -> Ret {
-    with_scratch(|mcx__| unsafe {
+    with_scratch(|mcx__| {
         let (ndim, dims, _lb) = match {
-            (|| -> types_error::PgResult< (i32, [i32; arrayfuncs::foundation::MAXDIM], [i32; arrayfuncs::foundation::MAXDIM])> { if let Some(eah) = arrayfuncs::expanded::expanded_array(::datum::Datum::from_usize(a0__.ptr as usize)) { let eah = &*eah; return Ok((eah.ndims, eah.dims, eah.lbound)); } if let Some(img) = {  (|| -> Option<& [u8]> { let p = a0__.ptr; if ((*p & 0x03) != 0) { return None; } Some(core::slice::from_raw_parts(p, arrayfuncs::foundation::varsize_any(p))) })() } { return Ok(arrayfuncs::foundation::read_dims_lbounds(img)); } let img = {  let out__: types_error::PgResult< mcx::PgVec< '_, u8>> = { let p = a0__.ptr; let total = arrayfuncs::foundation::varsize_any(p); let raw = core::slice::from_raw_parts(p, total); detoast_seams::detoast_attr::call(mcx__, raw) }; out__ }?; Ok(arrayfuncs::foundation::read_dims_lbounds(&img)) })()
+            (|| -> types_error::PgResult< (i32, [i32; arrayfuncs::foundation::MAXDIM], [i32; arrayfuncs::foundation::MAXDIM], )> { if let Some(eah) = (unsafe { arrayfuncs::expanded::expanded_array(::datum::Datum::from_usize(a0__.ptr as usize)) }) { let eah = (unsafe { &*eah }); return Ok((eah.ndims, eah.dims, eah.lbound)); } if let Some(img) = {  (|| -> Option<& [u8]> { let p = a0__.ptr; if (unsafe { ((*p & 0x03) != 0) }) { return None; } Some((unsafe { core::slice::from_raw_parts(p, arrayfuncs::foundation::varsize_any(p)) })) })() } { return Ok(arrayfuncs::foundation::read_dims_lbounds(img)); } let img = {  let out__: types_error::PgResult< mcx::PgVec< '_, u8>> = { let p = a0__.ptr; let total = arrayfuncs::foundation::varsize_any(p); let raw = (unsafe { core::slice::from_raw_parts(p, total) }); detoast_seams::detoast_attr::call(mcx__, raw) }; out__ }?; Ok(arrayfuncs::foundation::read_dims_lbounds(&img)) })()
         } {
             Ok(v__) => v__,
             Err(err__) => return fail(e__, err__.into()),
@@ -5956,26 +5526,22 @@ pub extern "C-unwind" fn array_length(e__: *mut ErrSlot, a0__: View, a1__: i64) 
 }
 
 pub extern "C-unwind" fn hashtid(e__: *mut ErrSlot, a0__: View) -> Ret {
-    unsafe {
-        let b = a0__.bytes();
-        ok((hashfn::hash_bytes(b) as i32 as i64))
-    }
+    let b = a0__.bytes();
+    ok((hashfn::hash_bytes(b) as i32 as i64))
 }
 
 pub extern "C-unwind" fn hashtidextended(e__: *mut ErrSlot, a0__: View, a1__: i64) -> Ret {
-    unsafe {
-        let b = a0__.bytes();
-        let seed = (a1__ as u64);
-        ok((hashfn::hash_bytes_extended(b, seed) as i64))
-    }
+    let b = a0__.bytes();
+    let seed = (a1__ as u64);
+    ok((hashfn::hash_bytes_extended(b, seed) as i64))
 }
 
 pub extern "C-unwind" fn float8_var_pop(e__: *mut ErrSlot, a0__: View) -> Ret {
-    with_scratch(|mcx__| unsafe {
+    with_scratch(|mcx__| {
         let t = match {
             (|| -> types_error::PgResult<[f64; { 3 }]> {
                 let raw = a0__.bytes();
-                if types_tuple::varatt::varatt_is_4b_u(raw.as_ptr()) {
+                if (unsafe { types_tuple::varatt::varatt_is_4b_u(raw.as_ptr()) }) {
                     return adt_float::aggregates::check_float8_array::<{ 3 }>(
                         raw,
                         "float8_var_pop",
@@ -5996,11 +5562,11 @@ pub extern "C-unwind" fn float8_var_pop(e__: *mut ErrSlot, a0__: View) -> Ret {
 }
 
 pub extern "C-unwind" fn float8_stddev_pop(e__: *mut ErrSlot, a0__: View) -> Ret {
-    with_scratch(|mcx__| unsafe {
+    with_scratch(|mcx__| {
         let t = match {
             (|| -> types_error::PgResult<[f64; { 3 }]> {
                 let raw = a0__.bytes();
-                if types_tuple::varatt::varatt_is_4b_u(raw.as_ptr()) {
+                if (unsafe { types_tuple::varatt::varatt_is_4b_u(raw.as_ptr()) }) {
                     return adt_float::aggregates::check_float8_array::<{ 3 }>(
                         raw,
                         "float8_stddev_pop",
@@ -6021,230 +5587,208 @@ pub extern "C-unwind" fn float8_stddev_pop(e__: *mut ErrSlot, a0__: View) -> Ret
 }
 
 pub extern "C-unwind" fn box_below(e__: *mut ErrSlot, a0__: View, a1__: View) -> Ret {
-    unsafe {
-        let a = {
-            let out__: types_core::geo::BOX =
-                { types_core::geo::BOX::from_datum_bytes(a0__.bytes()) };
-            out__
-        };
-        let b = {
-            let out__: types_core::geo::BOX =
-                { types_core::geo::BOX::from_datum_bytes(a1__.bytes()) };
-            out__
-        };
-        match {
-            let out__: types_error::PgResult<datum::Datum> =
-                { Ok(datum::Datum::from_bool(adt_geo::boxes::box_below(&a, &b))) };
-            out__
-        } {
-            Ok(d__) => ok((d__.as_bool() as i64)),
-            Err(err__) => fail(e__, err__.into()),
-        }
+    let a = {
+        let out__: types_core::geo::BOX = { types_core::geo::BOX::from_datum_bytes(a0__.bytes()) };
+        out__
+    };
+    let b = {
+        let out__: types_core::geo::BOX = { types_core::geo::BOX::from_datum_bytes(a1__.bytes()) };
+        out__
+    };
+    match {
+        let out__: types_error::PgResult<datum::Datum> =
+            { Ok(datum::Datum::from_bool(adt_geo::boxes::box_below(&a, &b))) };
+        out__
+    } {
+        Ok(d__) => ok((d__.as_bool() as i64)),
+        Err(err__) => fail(e__, err__.into()),
     }
 }
 
 pub extern "C-unwind" fn box_overbelow(e__: *mut ErrSlot, a0__: View, a1__: View) -> Ret {
-    unsafe {
-        let a = {
-            let out__: types_core::geo::BOX =
-                { types_core::geo::BOX::from_datum_bytes(a0__.bytes()) };
-            out__
+    let a = {
+        let out__: types_core::geo::BOX = { types_core::geo::BOX::from_datum_bytes(a0__.bytes()) };
+        out__
+    };
+    let b = {
+        let out__: types_core::geo::BOX = { types_core::geo::BOX::from_datum_bytes(a1__.bytes()) };
+        out__
+    };
+    match {
+        let out__: types_error::PgResult<datum::Datum> = {
+            Ok(datum::Datum::from_bool(adt_geo::boxes::box_overbelow(
+                &a, &b,
+            )))
         };
-        let b = {
-            let out__: types_core::geo::BOX =
-                { types_core::geo::BOX::from_datum_bytes(a1__.bytes()) };
-            out__
-        };
-        match {
-            let out__: types_error::PgResult<datum::Datum> = {
-                Ok(datum::Datum::from_bool(adt_geo::boxes::box_overbelow(
-                    &a, &b,
-                )))
-            };
-            out__
-        } {
-            Ok(d__) => ok((d__.as_bool() as i64)),
-            Err(err__) => fail(e__, err__.into()),
-        }
+        out__
+    } {
+        Ok(d__) => ok((d__.as_bool() as i64)),
+        Err(err__) => fail(e__, err__.into()),
     }
 }
 
 pub extern "C-unwind" fn box_overabove(e__: *mut ErrSlot, a0__: View, a1__: View) -> Ret {
-    unsafe {
-        let a = {
-            let out__: types_core::geo::BOX =
-                { types_core::geo::BOX::from_datum_bytes(a0__.bytes()) };
-            out__
+    let a = {
+        let out__: types_core::geo::BOX = { types_core::geo::BOX::from_datum_bytes(a0__.bytes()) };
+        out__
+    };
+    let b = {
+        let out__: types_core::geo::BOX = { types_core::geo::BOX::from_datum_bytes(a1__.bytes()) };
+        out__
+    };
+    match {
+        let out__: types_error::PgResult<datum::Datum> = {
+            Ok(datum::Datum::from_bool(adt_geo::boxes::box_overabove(
+                &a, &b,
+            )))
         };
-        let b = {
-            let out__: types_core::geo::BOX =
-                { types_core::geo::BOX::from_datum_bytes(a1__.bytes()) };
-            out__
-        };
-        match {
-            let out__: types_error::PgResult<datum::Datum> = {
-                Ok(datum::Datum::from_bool(adt_geo::boxes::box_overabove(
-                    &a, &b,
-                )))
-            };
-            out__
-        } {
-            Ok(d__) => ok((d__.as_bool() as i64)),
-            Err(err__) => fail(e__, err__.into()),
-        }
+        out__
+    } {
+        Ok(d__) => ok((d__.as_bool() as i64)),
+        Err(err__) => fail(e__, err__.into()),
     }
 }
 
 pub extern "C-unwind" fn box_above(e__: *mut ErrSlot, a0__: View, a1__: View) -> Ret {
-    unsafe {
-        let a = {
-            let out__: types_core::geo::BOX =
-                { types_core::geo::BOX::from_datum_bytes(a0__.bytes()) };
-            out__
-        };
-        let b = {
-            let out__: types_core::geo::BOX =
-                { types_core::geo::BOX::from_datum_bytes(a1__.bytes()) };
-            out__
-        };
-        match {
-            let out__: types_error::PgResult<datum::Datum> =
-                { Ok(datum::Datum::from_bool(adt_geo::boxes::box_above(&a, &b))) };
-            out__
-        } {
-            Ok(d__) => ok((d__.as_bool() as i64)),
-            Err(err__) => fail(e__, err__.into()),
-        }
+    let a = {
+        let out__: types_core::geo::BOX = { types_core::geo::BOX::from_datum_bytes(a0__.bytes()) };
+        out__
+    };
+    let b = {
+        let out__: types_core::geo::BOX = { types_core::geo::BOX::from_datum_bytes(a1__.bytes()) };
+        out__
+    };
+    match {
+        let out__: types_error::PgResult<datum::Datum> =
+            { Ok(datum::Datum::from_bool(adt_geo::boxes::box_above(&a, &b))) };
+        out__
+    } {
+        Ok(d__) => ok((d__.as_bool() as i64)),
+        Err(err__) => fail(e__, err__.into()),
     }
 }
 
 pub extern "C-unwind" fn poly_below(e__: *mut ErrSlot, a0__: View, a1__: View) -> Ret {
-    unsafe {
-        let a = match {
-            (|| -> types_error::PgResult<adt_geo::PolyRef<'_>> {
-                Ok(adt_geo::PolyRef::from_payload({
-                    let out__: types_error::PgResult<&'_ [u8]> =
-                        { Ok((unsafe { ::fmgr::PackedVarlena::from_ptr(a0__.ptr) }).data()) };
-                    out__
-                }?))
-            })()
-        } {
-            Ok(v__) => v__,
-            Err(err__) => return fail(e__, err__.into()),
-        };
-        let b = match {
-            (|| -> types_error::PgResult<adt_geo::PolyRef<'_>> {
-                Ok(adt_geo::PolyRef::from_payload({
-                    let out__: types_error::PgResult<&'_ [u8]> =
-                        { Ok((unsafe { ::fmgr::PackedVarlena::from_ptr(a1__.ptr) }).data()) };
-                    out__
-                }?))
-            })()
-        } {
-            Ok(v__) => v__,
-            Err(err__) => return fail(e__, err__.into()),
-        };
-        ok((adt_geo::poly::poly_below(&a, &b) as i64))
-    }
+    let a = match {
+        (|| -> types_error::PgResult<adt_geo::PolyRef<'_>> {
+            Ok(adt_geo::PolyRef::from_payload({
+                let out__: types_error::PgResult<&[u8]> =
+                    { Ok((unsafe { ::fmgr::PackedVarlena::from_ptr(a0__.ptr) }).data()) };
+                out__
+            }?))
+        })()
+    } {
+        Ok(v__) => v__,
+        Err(err__) => return fail(e__, err__.into()),
+    };
+    let b = match {
+        (|| -> types_error::PgResult<adt_geo::PolyRef<'_>> {
+            Ok(adt_geo::PolyRef::from_payload({
+                let out__: types_error::PgResult<&[u8]> =
+                    { Ok((unsafe { ::fmgr::PackedVarlena::from_ptr(a1__.ptr) }).data()) };
+                out__
+            }?))
+        })()
+    } {
+        Ok(v__) => v__,
+        Err(err__) => return fail(e__, err__.into()),
+    };
+    ok((adt_geo::poly::poly_below(&a, &b) as i64))
 }
 
 pub extern "C-unwind" fn poly_overbelow(e__: *mut ErrSlot, a0__: View, a1__: View) -> Ret {
-    unsafe {
-        let a = match {
-            (|| -> types_error::PgResult<adt_geo::PolyRef<'_>> {
-                Ok(adt_geo::PolyRef::from_payload({
-                    let out__: types_error::PgResult<&'_ [u8]> =
-                        { Ok((unsafe { ::fmgr::PackedVarlena::from_ptr(a0__.ptr) }).data()) };
-                    out__
-                }?))
-            })()
-        } {
-            Ok(v__) => v__,
-            Err(err__) => return fail(e__, err__.into()),
-        };
-        let b = match {
-            (|| -> types_error::PgResult<adt_geo::PolyRef<'_>> {
-                Ok(adt_geo::PolyRef::from_payload({
-                    let out__: types_error::PgResult<&'_ [u8]> =
-                        { Ok((unsafe { ::fmgr::PackedVarlena::from_ptr(a1__.ptr) }).data()) };
-                    out__
-                }?))
-            })()
-        } {
-            Ok(v__) => v__,
-            Err(err__) => return fail(e__, err__.into()),
-        };
-        ok((adt_geo::poly::poly_overbelow(&a, &b) as i64))
-    }
+    let a = match {
+        (|| -> types_error::PgResult<adt_geo::PolyRef<'_>> {
+            Ok(adt_geo::PolyRef::from_payload({
+                let out__: types_error::PgResult<&[u8]> =
+                    { Ok((unsafe { ::fmgr::PackedVarlena::from_ptr(a0__.ptr) }).data()) };
+                out__
+            }?))
+        })()
+    } {
+        Ok(v__) => v__,
+        Err(err__) => return fail(e__, err__.into()),
+    };
+    let b = match {
+        (|| -> types_error::PgResult<adt_geo::PolyRef<'_>> {
+            Ok(adt_geo::PolyRef::from_payload({
+                let out__: types_error::PgResult<&[u8]> =
+                    { Ok((unsafe { ::fmgr::PackedVarlena::from_ptr(a1__.ptr) }).data()) };
+                out__
+            }?))
+        })()
+    } {
+        Ok(v__) => v__,
+        Err(err__) => return fail(e__, err__.into()),
+    };
+    ok((adt_geo::poly::poly_overbelow(&a, &b) as i64))
 }
 
 pub extern "C-unwind" fn poly_overabove(e__: *mut ErrSlot, a0__: View, a1__: View) -> Ret {
-    unsafe {
-        let a = match {
-            (|| -> types_error::PgResult<adt_geo::PolyRef<'_>> {
-                Ok(adt_geo::PolyRef::from_payload({
-                    let out__: types_error::PgResult<&'_ [u8]> =
-                        { Ok((unsafe { ::fmgr::PackedVarlena::from_ptr(a0__.ptr) }).data()) };
-                    out__
-                }?))
-            })()
-        } {
-            Ok(v__) => v__,
-            Err(err__) => return fail(e__, err__.into()),
-        };
-        let b = match {
-            (|| -> types_error::PgResult<adt_geo::PolyRef<'_>> {
-                Ok(adt_geo::PolyRef::from_payload({
-                    let out__: types_error::PgResult<&'_ [u8]> =
-                        { Ok((unsafe { ::fmgr::PackedVarlena::from_ptr(a1__.ptr) }).data()) };
-                    out__
-                }?))
-            })()
-        } {
-            Ok(v__) => v__,
-            Err(err__) => return fail(e__, err__.into()),
-        };
-        ok((adt_geo::poly::poly_overabove(&a, &b) as i64))
-    }
+    let a = match {
+        (|| -> types_error::PgResult<adt_geo::PolyRef<'_>> {
+            Ok(adt_geo::PolyRef::from_payload({
+                let out__: types_error::PgResult<&[u8]> =
+                    { Ok((unsafe { ::fmgr::PackedVarlena::from_ptr(a0__.ptr) }).data()) };
+                out__
+            }?))
+        })()
+    } {
+        Ok(v__) => v__,
+        Err(err__) => return fail(e__, err__.into()),
+    };
+    let b = match {
+        (|| -> types_error::PgResult<adt_geo::PolyRef<'_>> {
+            Ok(adt_geo::PolyRef::from_payload({
+                let out__: types_error::PgResult<&[u8]> =
+                    { Ok((unsafe { ::fmgr::PackedVarlena::from_ptr(a1__.ptr) }).data()) };
+                out__
+            }?))
+        })()
+    } {
+        Ok(v__) => v__,
+        Err(err__) => return fail(e__, err__.into()),
+    };
+    ok((adt_geo::poly::poly_overabove(&a, &b) as i64))
 }
 
 pub extern "C-unwind" fn poly_above(e__: *mut ErrSlot, a0__: View, a1__: View) -> Ret {
-    unsafe {
-        let a = match {
-            (|| -> types_error::PgResult<adt_geo::PolyRef<'_>> {
-                Ok(adt_geo::PolyRef::from_payload({
-                    let out__: types_error::PgResult<&'_ [u8]> =
-                        { Ok((unsafe { ::fmgr::PackedVarlena::from_ptr(a0__.ptr) }).data()) };
-                    out__
-                }?))
-            })()
-        } {
-            Ok(v__) => v__,
-            Err(err__) => return fail(e__, err__.into()),
-        };
-        let b = match {
-            (|| -> types_error::PgResult<adt_geo::PolyRef<'_>> {
-                Ok(adt_geo::PolyRef::from_payload({
-                    let out__: types_error::PgResult<&'_ [u8]> =
-                        { Ok((unsafe { ::fmgr::PackedVarlena::from_ptr(a1__.ptr) }).data()) };
-                    out__
-                }?))
-            })()
-        } {
-            Ok(v__) => v__,
-            Err(err__) => return fail(e__, err__.into()),
-        };
-        ok((adt_geo::poly::poly_above(&a, &b) as i64))
-    }
+    let a = match {
+        (|| -> types_error::PgResult<adt_geo::PolyRef<'_>> {
+            Ok(adt_geo::PolyRef::from_payload({
+                let out__: types_error::PgResult<&[u8]> =
+                    { Ok((unsafe { ::fmgr::PackedVarlena::from_ptr(a0__.ptr) }).data()) };
+                out__
+            }?))
+        })()
+    } {
+        Ok(v__) => v__,
+        Err(err__) => return fail(e__, err__.into()),
+    };
+    let b = match {
+        (|| -> types_error::PgResult<adt_geo::PolyRef<'_>> {
+            Ok(adt_geo::PolyRef::from_payload({
+                let out__: types_error::PgResult<&[u8]> =
+                    { Ok((unsafe { ::fmgr::PackedVarlena::from_ptr(a1__.ptr) }).data()) };
+                out__
+            }?))
+        })()
+    } {
+        Ok(v__) => v__,
+        Err(err__) => return fail(e__, err__.into()),
+    };
+    ok((adt_geo::poly::poly_above(&a, &b) as i64))
 }
 
 pub extern "C-unwind" fn jsonb_float8(e__: *mut ErrSlot, a0__: View) -> Ret {
-    with_scratch(|mcx__| unsafe {
+    with_scratch(|mcx__| {
         let d = {
             let jb = match {
                 (|| -> types_error::PgResult<varlena::VarPayload<'_, '_>> {
                     let p = a0__.ptr;
-                    let image = core::slice::from_raw_parts(p, types_tuple::varatt::varsize_any(p));
+                    let image = (unsafe {
+                        core::slice::from_raw_parts(p, types_tuple::varatt::varsize_any(p))
+                    });
                     if (((image[0] & 0x01) == 0x01) && (image[0] != 0x01)) {
                         let payload = &image[1..];
                         let mut v: mcx::PgVec<'_, u8> =
@@ -6283,243 +5827,227 @@ pub extern "C-unwind" fn jsonb_float8(e__: *mut ErrSlot, a0__: View) -> Ret {
 }
 
 pub extern "C-unwind" fn circle_overbelow(e__: *mut ErrSlot, a0__: View, a1__: View) -> Ret {
-    unsafe {
-        let a = {
-            let out__: types_core::geo::CIRCLE =
-                { types_core::geo::CIRCLE::from_datum_bytes(a0__.bytes()) };
-            out__
+    let a = {
+        let out__: types_core::geo::CIRCLE =
+            { types_core::geo::CIRCLE::from_datum_bytes(a0__.bytes()) };
+        out__
+    };
+    let b = {
+        let out__: types_core::geo::CIRCLE =
+            { types_core::geo::CIRCLE::from_datum_bytes(a1__.bytes()) };
+        out__
+    };
+    match {
+        let out__: types_error::PgResult<datum::Datum> = {
+            Ok(datum::Datum::from_bool(
+                match adt_geo::circle::circle_overbelow(&a, &b) {
+                    Ok(v__) => v__,
+                    Err(err__) => return fail(e__, err__.into()),
+                },
+            ))
         };
-        let b = {
-            let out__: types_core::geo::CIRCLE =
-                { types_core::geo::CIRCLE::from_datum_bytes(a1__.bytes()) };
-            out__
-        };
-        match {
-            let out__: types_error::PgResult<datum::Datum> = {
-                Ok(datum::Datum::from_bool(
-                    match adt_geo::circle::circle_overbelow(&a, &b) {
-                        Ok(v__) => v__,
-                        Err(err__) => return fail(e__, err__.into()),
-                    },
-                ))
-            };
-            out__
-        } {
-            Ok(d__) => ok((d__.as_bool() as i64)),
-            Err(err__) => fail(e__, err__.into()),
-        }
+        out__
+    } {
+        Ok(d__) => ok((d__.as_bool() as i64)),
+        Err(err__) => fail(e__, err__.into()),
     }
 }
 
 pub extern "C-unwind" fn circle_overabove(e__: *mut ErrSlot, a0__: View, a1__: View) -> Ret {
-    unsafe {
-        let a = {
-            let out__: types_core::geo::CIRCLE =
-                { types_core::geo::CIRCLE::from_datum_bytes(a0__.bytes()) };
-            out__
+    let a = {
+        let out__: types_core::geo::CIRCLE =
+            { types_core::geo::CIRCLE::from_datum_bytes(a0__.bytes()) };
+        out__
+    };
+    let b = {
+        let out__: types_core::geo::CIRCLE =
+            { types_core::geo::CIRCLE::from_datum_bytes(a1__.bytes()) };
+        out__
+    };
+    match {
+        let out__: types_error::PgResult<datum::Datum> = {
+            Ok(datum::Datum::from_bool(
+                match adt_geo::circle::circle_overabove(&a, &b) {
+                    Ok(v__) => v__,
+                    Err(err__) => return fail(e__, err__.into()),
+                },
+            ))
         };
-        let b = {
-            let out__: types_core::geo::CIRCLE =
-                { types_core::geo::CIRCLE::from_datum_bytes(a1__.bytes()) };
-            out__
-        };
-        match {
-            let out__: types_error::PgResult<datum::Datum> = {
-                Ok(datum::Datum::from_bool(
-                    match adt_geo::circle::circle_overabove(&a, &b) {
-                        Ok(v__) => v__,
-                        Err(err__) => return fail(e__, err__.into()),
-                    },
-                ))
-            };
-            out__
-        } {
-            Ok(d__) => ok((d__.as_bool() as i64)),
-            Err(err__) => fail(e__, err__.into()),
-        }
+        out__
+    } {
+        Ok(d__) => ok((d__.as_bool() as i64)),
+        Err(err__) => fail(e__, err__.into()),
     }
 }
 
 pub extern "C-unwind" fn inetmi(e__: *mut ErrSlot, a0__: View, a1__: View) -> Ret {
-    unsafe {
-        ok((match adt_network::inetmi(
-            {
-                let out__: adt_network::InetRef<'_> = {
-                    let pv = (unsafe { ::fmgr::PackedVarlena::from_ptr(a0__.ptr) });
-                    adt_network::InetRef::from_payload(pv.data())
-                };
-                out__
-            },
-            {
-                let out__: adt_network::InetRef<'_> = {
-                    let pv = (unsafe { ::fmgr::PackedVarlena::from_ptr(a1__.ptr) });
-                    adt_network::InetRef::from_payload(pv.data())
-                };
-                out__
-            },
-        ) {
-            Ok(v__) => v__,
-            Err(err__) => return fail(e__, err__.into()),
-        }))
-    }
+    ok((match adt_network::inetmi(
+        {
+            let out__: adt_network::InetRef<'_> = {
+                let pv = (unsafe { ::fmgr::PackedVarlena::from_ptr(a0__.ptr) });
+                adt_network::InetRef::from_payload(pv.data())
+            };
+            out__
+        },
+        {
+            let out__: adt_network::InetRef<'_> = {
+                let pv = (unsafe { ::fmgr::PackedVarlena::from_ptr(a1__.ptr) });
+                adt_network::InetRef::from_payload(pv.data())
+            };
+            out__
+        },
+    ) {
+        Ok(v__) => v__,
+        Err(err__) => return fail(e__, err__.into()),
+    }))
 }
 
 pub extern "C-unwind" fn tidgt(e__: *mut ErrSlot, a0__: View, a1__: View) -> Ret {
-    unsafe {
-        let a = {
-            let out__: adt_scalar::Tid = {
-                let b = a0__.bytes();
-                let hi = u16::from_ne_bytes([b[0], b[1]]);
-                let lo = u16::from_ne_bytes([b[2], b[3]]);
-                adt_scalar::Tid {
-                    block: (((hi as u32) << 16) | (lo as u32)),
-                    offset: u16::from_ne_bytes([b[4], b[5]]),
-                }
-            };
-            out__
+    let a = {
+        let out__: adt_scalar::Tid = {
+            let b = a0__.bytes();
+            let hi = u16::from_ne_bytes([b[0], b[1]]);
+            let lo = u16::from_ne_bytes([b[2], b[3]]);
+            adt_scalar::Tid {
+                block: (((hi as u32) << 16) | (lo as u32)),
+                offset: u16::from_ne_bytes([b[4], b[5]]),
+            }
         };
-        let b = {
-            let out__: adt_scalar::Tid = {
-                let b = a1__.bytes();
-                let hi = u16::from_ne_bytes([b[0], b[1]]);
-                let lo = u16::from_ne_bytes([b[2], b[3]]);
-                adt_scalar::Tid {
-                    block: (((hi as u32) << 16) | (lo as u32)),
-                    offset: u16::from_ne_bytes([b[4], b[5]]),
-                }
-            };
-            out__
+        out__
+    };
+    let b = {
+        let out__: adt_scalar::Tid = {
+            let b = a1__.bytes();
+            let hi = u16::from_ne_bytes([b[0], b[1]]);
+            let lo = u16::from_ne_bytes([b[2], b[3]]);
+            adt_scalar::Tid {
+                block: (((hi as u32) << 16) | (lo as u32)),
+                offset: u16::from_ne_bytes([b[4], b[5]]),
+            }
         };
-        ok(((adt_scalar::tid_cmp(a, b) > 0) as i64))
-    }
+        out__
+    };
+    ok(((adt_scalar::tid_cmp(a, b) > 0) as i64))
 }
 
 pub extern "C-unwind" fn tidlt(e__: *mut ErrSlot, a0__: View, a1__: View) -> Ret {
-    unsafe {
-        let a = {
-            let out__: adt_scalar::Tid = {
-                let b = a0__.bytes();
-                let hi = u16::from_ne_bytes([b[0], b[1]]);
-                let lo = u16::from_ne_bytes([b[2], b[3]]);
-                adt_scalar::Tid {
-                    block: (((hi as u32) << 16) | (lo as u32)),
-                    offset: u16::from_ne_bytes([b[4], b[5]]),
-                }
-            };
-            out__
+    let a = {
+        let out__: adt_scalar::Tid = {
+            let b = a0__.bytes();
+            let hi = u16::from_ne_bytes([b[0], b[1]]);
+            let lo = u16::from_ne_bytes([b[2], b[3]]);
+            adt_scalar::Tid {
+                block: (((hi as u32) << 16) | (lo as u32)),
+                offset: u16::from_ne_bytes([b[4], b[5]]),
+            }
         };
-        let b = {
-            let out__: adt_scalar::Tid = {
-                let b = a1__.bytes();
-                let hi = u16::from_ne_bytes([b[0], b[1]]);
-                let lo = u16::from_ne_bytes([b[2], b[3]]);
-                adt_scalar::Tid {
-                    block: (((hi as u32) << 16) | (lo as u32)),
-                    offset: u16::from_ne_bytes([b[4], b[5]]),
-                }
-            };
-            out__
+        out__
+    };
+    let b = {
+        let out__: adt_scalar::Tid = {
+            let b = a1__.bytes();
+            let hi = u16::from_ne_bytes([b[0], b[1]]);
+            let lo = u16::from_ne_bytes([b[2], b[3]]);
+            adt_scalar::Tid {
+                block: (((hi as u32) << 16) | (lo as u32)),
+                offset: u16::from_ne_bytes([b[4], b[5]]),
+            }
         };
-        ok(((adt_scalar::tid_cmp(a, b) < 0) as i64))
-    }
+        out__
+    };
+    ok(((adt_scalar::tid_cmp(a, b) < 0) as i64))
 }
 
 pub extern "C-unwind" fn tidge(e__: *mut ErrSlot, a0__: View, a1__: View) -> Ret {
-    unsafe {
-        let a = {
-            let out__: adt_scalar::Tid = {
-                let b = a0__.bytes();
-                let hi = u16::from_ne_bytes([b[0], b[1]]);
-                let lo = u16::from_ne_bytes([b[2], b[3]]);
-                adt_scalar::Tid {
-                    block: (((hi as u32) << 16) | (lo as u32)),
-                    offset: u16::from_ne_bytes([b[4], b[5]]),
-                }
-            };
-            out__
+    let a = {
+        let out__: adt_scalar::Tid = {
+            let b = a0__.bytes();
+            let hi = u16::from_ne_bytes([b[0], b[1]]);
+            let lo = u16::from_ne_bytes([b[2], b[3]]);
+            adt_scalar::Tid {
+                block: (((hi as u32) << 16) | (lo as u32)),
+                offset: u16::from_ne_bytes([b[4], b[5]]),
+            }
         };
-        let b = {
-            let out__: adt_scalar::Tid = {
-                let b = a1__.bytes();
-                let hi = u16::from_ne_bytes([b[0], b[1]]);
-                let lo = u16::from_ne_bytes([b[2], b[3]]);
-                adt_scalar::Tid {
-                    block: (((hi as u32) << 16) | (lo as u32)),
-                    offset: u16::from_ne_bytes([b[4], b[5]]),
-                }
-            };
-            out__
+        out__
+    };
+    let b = {
+        let out__: adt_scalar::Tid = {
+            let b = a1__.bytes();
+            let hi = u16::from_ne_bytes([b[0], b[1]]);
+            let lo = u16::from_ne_bytes([b[2], b[3]]);
+            adt_scalar::Tid {
+                block: (((hi as u32) << 16) | (lo as u32)),
+                offset: u16::from_ne_bytes([b[4], b[5]]),
+            }
         };
-        ok(((adt_scalar::tid_cmp(a, b) >= 0) as i64))
-    }
+        out__
+    };
+    ok(((adt_scalar::tid_cmp(a, b) >= 0) as i64))
 }
 
 pub extern "C-unwind" fn tidle(e__: *mut ErrSlot, a0__: View, a1__: View) -> Ret {
-    unsafe {
-        let a = {
-            let out__: adt_scalar::Tid = {
-                let b = a0__.bytes();
-                let hi = u16::from_ne_bytes([b[0], b[1]]);
-                let lo = u16::from_ne_bytes([b[2], b[3]]);
-                adt_scalar::Tid {
-                    block: (((hi as u32) << 16) | (lo as u32)),
-                    offset: u16::from_ne_bytes([b[4], b[5]]),
-                }
-            };
-            out__
+    let a = {
+        let out__: adt_scalar::Tid = {
+            let b = a0__.bytes();
+            let hi = u16::from_ne_bytes([b[0], b[1]]);
+            let lo = u16::from_ne_bytes([b[2], b[3]]);
+            adt_scalar::Tid {
+                block: (((hi as u32) << 16) | (lo as u32)),
+                offset: u16::from_ne_bytes([b[4], b[5]]),
+            }
         };
-        let b = {
-            let out__: adt_scalar::Tid = {
-                let b = a1__.bytes();
-                let hi = u16::from_ne_bytes([b[0], b[1]]);
-                let lo = u16::from_ne_bytes([b[2], b[3]]);
-                adt_scalar::Tid {
-                    block: (((hi as u32) << 16) | (lo as u32)),
-                    offset: u16::from_ne_bytes([b[4], b[5]]),
-                }
-            };
-            out__
+        out__
+    };
+    let b = {
+        let out__: adt_scalar::Tid = {
+            let b = a1__.bytes();
+            let hi = u16::from_ne_bytes([b[0], b[1]]);
+            let lo = u16::from_ne_bytes([b[2], b[3]]);
+            adt_scalar::Tid {
+                block: (((hi as u32) << 16) | (lo as u32)),
+                offset: u16::from_ne_bytes([b[4], b[5]]),
+            }
         };
-        ok(((adt_scalar::tid_cmp(a, b) <= 0) as i64))
-    }
+        out__
+    };
+    ok(((adt_scalar::tid_cmp(a, b) <= 0) as i64))
 }
 
 pub extern "C-unwind" fn bttidcmp(e__: *mut ErrSlot, a0__: View, a1__: View) -> Ret {
-    unsafe {
-        let a = {
-            let out__: adt_scalar::Tid = {
-                let b = a0__.bytes();
-                let hi = u16::from_ne_bytes([b[0], b[1]]);
-                let lo = u16::from_ne_bytes([b[2], b[3]]);
-                adt_scalar::Tid {
-                    block: (((hi as u32) << 16) | (lo as u32)),
-                    offset: u16::from_ne_bytes([b[4], b[5]]),
-                }
-            };
-            out__
+    let a = {
+        let out__: adt_scalar::Tid = {
+            let b = a0__.bytes();
+            let hi = u16::from_ne_bytes([b[0], b[1]]);
+            let lo = u16::from_ne_bytes([b[2], b[3]]);
+            adt_scalar::Tid {
+                block: (((hi as u32) << 16) | (lo as u32)),
+                offset: u16::from_ne_bytes([b[4], b[5]]),
+            }
         };
-        let b = {
-            let out__: adt_scalar::Tid = {
-                let b = a1__.bytes();
-                let hi = u16::from_ne_bytes([b[0], b[1]]);
-                let lo = u16::from_ne_bytes([b[2], b[3]]);
-                adt_scalar::Tid {
-                    block: (((hi as u32) << 16) | (lo as u32)),
-                    offset: u16::from_ne_bytes([b[4], b[5]]),
-                }
-            };
-            out__
+        out__
+    };
+    let b = {
+        let out__: adt_scalar::Tid = {
+            let b = a1__.bytes();
+            let hi = u16::from_ne_bytes([b[0], b[1]]);
+            let lo = u16::from_ne_bytes([b[2], b[3]]);
+            adt_scalar::Tid {
+                block: (((hi as u32) << 16) | (lo as u32)),
+                offset: u16::from_ne_bytes([b[4], b[5]]),
+            }
         };
-        ok((adt_scalar::tid_cmp(a, b) as i64))
-    }
+        out__
+    };
+    ok((adt_scalar::tid_cmp(a, b) as i64))
 }
 
 pub extern "C-unwind" fn float8_regr_sxx(e__: *mut ErrSlot, a0__: View) -> Ret {
-    with_scratch(|mcx__| unsafe {
+    with_scratch(|mcx__| {
         let t = match {
             (|| -> types_error::PgResult<[f64; { 6 }]> {
                 let raw = a0__.bytes();
-                if types_tuple::varatt::varatt_is_4b_u(raw.as_ptr()) {
+                if (unsafe { types_tuple::varatt::varatt_is_4b_u(raw.as_ptr()) }) {
                     return adt_float::aggregates::check_float8_array::<{ 6 }>(
                         raw,
                         "float8_regr_sxx",
@@ -6540,11 +6068,11 @@ pub extern "C-unwind" fn float8_regr_sxx(e__: *mut ErrSlot, a0__: View) -> Ret {
 }
 
 pub extern "C-unwind" fn float8_regr_syy(e__: *mut ErrSlot, a0__: View) -> Ret {
-    with_scratch(|mcx__| unsafe {
+    with_scratch(|mcx__| {
         let t = match {
             (|| -> types_error::PgResult<[f64; { 6 }]> {
                 let raw = a0__.bytes();
-                if types_tuple::varatt::varatt_is_4b_u(raw.as_ptr()) {
+                if (unsafe { types_tuple::varatt::varatt_is_4b_u(raw.as_ptr()) }) {
                     return adt_float::aggregates::check_float8_array::<{ 6 }>(
                         raw,
                         "float8_regr_syy",
@@ -6565,11 +6093,11 @@ pub extern "C-unwind" fn float8_regr_syy(e__: *mut ErrSlot, a0__: View) -> Ret {
 }
 
 pub extern "C-unwind" fn float8_regr_sxy(e__: *mut ErrSlot, a0__: View) -> Ret {
-    with_scratch(|mcx__| unsafe {
+    with_scratch(|mcx__| {
         let t = match {
             (|| -> types_error::PgResult<[f64; { 6 }]> {
                 let raw = a0__.bytes();
-                if types_tuple::varatt::varatt_is_4b_u(raw.as_ptr()) {
+                if (unsafe { types_tuple::varatt::varatt_is_4b_u(raw.as_ptr()) }) {
                     return adt_float::aggregates::check_float8_array::<{ 6 }>(
                         raw,
                         "float8_regr_sxy",
@@ -6590,11 +6118,11 @@ pub extern "C-unwind" fn float8_regr_sxy(e__: *mut ErrSlot, a0__: View) -> Ret {
 }
 
 pub extern "C-unwind" fn float8_regr_avgx(e__: *mut ErrSlot, a0__: View) -> Ret {
-    with_scratch(|mcx__| unsafe {
+    with_scratch(|mcx__| {
         let t = match {
             (|| -> types_error::PgResult<[f64; { 6 }]> {
                 let raw = a0__.bytes();
-                if types_tuple::varatt::varatt_is_4b_u(raw.as_ptr()) {
+                if (unsafe { types_tuple::varatt::varatt_is_4b_u(raw.as_ptr()) }) {
                     return adt_float::aggregates::check_float8_array::<{ 6 }>(
                         raw,
                         "float8_regr_avgx",
@@ -6615,11 +6143,11 @@ pub extern "C-unwind" fn float8_regr_avgx(e__: *mut ErrSlot, a0__: View) -> Ret 
 }
 
 pub extern "C-unwind" fn float8_regr_avgy(e__: *mut ErrSlot, a0__: View) -> Ret {
-    with_scratch(|mcx__| unsafe {
+    with_scratch(|mcx__| {
         let t = match {
             (|| -> types_error::PgResult<[f64; { 6 }]> {
                 let raw = a0__.bytes();
-                if types_tuple::varatt::varatt_is_4b_u(raw.as_ptr()) {
+                if (unsafe { types_tuple::varatt::varatt_is_4b_u(raw.as_ptr()) }) {
                     return adt_float::aggregates::check_float8_array::<{ 6 }>(
                         raw,
                         "float8_regr_avgy",
@@ -6640,11 +6168,11 @@ pub extern "C-unwind" fn float8_regr_avgy(e__: *mut ErrSlot, a0__: View) -> Ret 
 }
 
 pub extern "C-unwind" fn float8_regr_r2(e__: *mut ErrSlot, a0__: View) -> Ret {
-    with_scratch(|mcx__| unsafe {
+    with_scratch(|mcx__| {
         let t = match {
             (|| -> types_error::PgResult<[f64; { 6 }]> {
                 let raw = a0__.bytes();
-                if types_tuple::varatt::varatt_is_4b_u(raw.as_ptr()) {
+                if (unsafe { types_tuple::varatt::varatt_is_4b_u(raw.as_ptr()) }) {
                     return adt_float::aggregates::check_float8_array::<{ 6 }>(
                         raw,
                         "float8_regr_r2",
@@ -6665,11 +6193,11 @@ pub extern "C-unwind" fn float8_regr_r2(e__: *mut ErrSlot, a0__: View) -> Ret {
 }
 
 pub extern "C-unwind" fn float8_regr_slope(e__: *mut ErrSlot, a0__: View) -> Ret {
-    with_scratch(|mcx__| unsafe {
+    with_scratch(|mcx__| {
         let t = match {
             (|| -> types_error::PgResult<[f64; { 6 }]> {
                 let raw = a0__.bytes();
-                if types_tuple::varatt::varatt_is_4b_u(raw.as_ptr()) {
+                if (unsafe { types_tuple::varatt::varatt_is_4b_u(raw.as_ptr()) }) {
                     return adt_float::aggregates::check_float8_array::<{ 6 }>(
                         raw,
                         "float8_regr_slope",
@@ -6690,11 +6218,11 @@ pub extern "C-unwind" fn float8_regr_slope(e__: *mut ErrSlot, a0__: View) -> Ret
 }
 
 pub extern "C-unwind" fn float8_regr_intercept(e__: *mut ErrSlot, a0__: View) -> Ret {
-    with_scratch(|mcx__| unsafe {
+    with_scratch(|mcx__| {
         let t = match {
             (|| -> types_error::PgResult<[f64; { 6 }]> {
                 let raw = a0__.bytes();
-                if types_tuple::varatt::varatt_is_4b_u(raw.as_ptr()) {
+                if (unsafe { types_tuple::varatt::varatt_is_4b_u(raw.as_ptr()) }) {
                     return adt_float::aggregates::check_float8_array::<{ 6 }>(
                         raw,
                         "float8_regr_intercept",
@@ -6715,11 +6243,11 @@ pub extern "C-unwind" fn float8_regr_intercept(e__: *mut ErrSlot, a0__: View) ->
 }
 
 pub extern "C-unwind" fn float8_covar_pop(e__: *mut ErrSlot, a0__: View) -> Ret {
-    with_scratch(|mcx__| unsafe {
+    with_scratch(|mcx__| {
         let t = match {
             (|| -> types_error::PgResult<[f64; { 6 }]> {
                 let raw = a0__.bytes();
-                if types_tuple::varatt::varatt_is_4b_u(raw.as_ptr()) {
+                if (unsafe { types_tuple::varatt::varatt_is_4b_u(raw.as_ptr()) }) {
                     return adt_float::aggregates::check_float8_array::<{ 6 }>(
                         raw,
                         "float8_covar_pop",
@@ -6740,11 +6268,11 @@ pub extern "C-unwind" fn float8_covar_pop(e__: *mut ErrSlot, a0__: View) -> Ret 
 }
 
 pub extern "C-unwind" fn float8_covar_samp(e__: *mut ErrSlot, a0__: View) -> Ret {
-    with_scratch(|mcx__| unsafe {
+    with_scratch(|mcx__| {
         let t = match {
             (|| -> types_error::PgResult<[f64; { 6 }]> {
                 let raw = a0__.bytes();
-                if types_tuple::varatt::varatt_is_4b_u(raw.as_ptr()) {
+                if (unsafe { types_tuple::varatt::varatt_is_4b_u(raw.as_ptr()) }) {
                     return adt_float::aggregates::check_float8_array::<{ 6 }>(
                         raw,
                         "float8_covar_samp",
@@ -6765,11 +6293,11 @@ pub extern "C-unwind" fn float8_covar_samp(e__: *mut ErrSlot, a0__: View) -> Ret
 }
 
 pub extern "C-unwind" fn float8_corr(e__: *mut ErrSlot, a0__: View) -> Ret {
-    with_scratch(|mcx__| unsafe {
+    with_scratch(|mcx__| {
         let t = match {
             (|| -> types_error::PgResult<[f64; { 6 }]> {
                 let raw = a0__.bytes();
-                if types_tuple::varatt::varatt_is_4b_u(raw.as_ptr()) {
+                if (unsafe { types_tuple::varatt::varatt_is_4b_u(raw.as_ptr()) }) {
                     return adt_float::aggregates::check_float8_array::<{ 6 }>(raw, "float8_corr");
                 }
                 let flat = detoast_seams::detoast_attr::call(mcx__, raw)?;
@@ -6787,42 +6315,133 @@ pub extern "C-unwind" fn float8_corr(e__: *mut ErrSlot, a0__: View) -> Ret {
 }
 
 pub extern "C-unwind" fn varbittypmodin(e__: *mut ErrSlot, a0__: View) -> Ret {
-    with_scratch(|mcx__| unsafe {
-        {
-            let arr = match {
-                let out__: types_error::PgResult<mcx::PgVec<'_, u8>> = {
-                    let p = a0__.ptr;
-                    let total = arrayfuncs::foundation::varsize_any(p);
-                    let raw = core::slice::from_raw_parts(p, total);
-                    detoast_seams::detoast_attr::call(mcx__, raw)
-                };
-                out__
-            } {
-                Ok(v__) => v__,
-                Err(err__) => return fail(e__, err__.into()),
+    with_scratch(|mcx__| {
+        let arr = match {
+            let out__: types_error::PgResult<mcx::PgVec<'_, u8>> = {
+                let p = a0__.ptr;
+                let total = arrayfuncs::foundation::varsize_any(p);
+                let raw = (unsafe { core::slice::from_raw_parts(p, total) });
+                detoast_seams::detoast_attr::call(mcx__, raw)
             };
-            let tl = match arrayfuncs::construct::array_get_integer_typmods(mcx__, &arr) {
-                Ok(v__) => v__,
-                Err(err__) => return fail(e__, err__.into()),
-            };
-            ok((match adt_varbit::anybit_typmodin(&tl, "varbit") {
-                Ok(v__) => v__,
-                Err(err__) => return fail(e__, err__.into()),
-            } as i64))
-        }
+            out__
+        } {
+            Ok(v__) => v__,
+            Err(err__) => return fail(e__, err__.into()),
+        };
+        let tl = match arrayfuncs::construct::array_get_integer_typmods(mcx__, &arr) {
+            Ok(v__) => v__,
+            Err(err__) => return fail(e__, err__.into()),
+        };
+        ok((match adt_varbit::anybit_typmodin(&tl, "varbit") {
+            Ok(v__) => v__,
+            Err(err__) => return fail(e__, err__.into()),
+        } as i64))
     })
 }
 
 pub extern "C-unwind" fn intervaltypmodin(e__: *mut ErrSlot, a0__: View) -> Ret {
     with_scratch(|mcx__| {
-        unsafe {
+        let mut tl = [0i32; 8];
+        let n = match {
+            let out_1__ = &mut tl;
+            let out__: types_error::PgResult<usize> = {
+                let raw = a0__.bytes();
+                let flat;
+                let image = if (unsafe { types_tuple::varatt::varatt_is_4b_u(raw.as_ptr()) }) {
+                    raw
+                } else {
+                    (flat = match detoast_seams::detoast_attr::call(mcx__, raw) {
+                        Ok(v__) => v__,
+                        Err(err__) => return fail(e__, err__.into()),
+                    });
+                    &flat[..]
+                };
+                let rd =
+                    |off: usize| i32::from_ne_bytes(image[(off..(off + 4))].try_into().unwrap());
+                if (((rd)(12) as types_core::Oid) != types_core::CSTRINGOID) {
+                    return fail(
+                        e__,
+                        (Box::new(
+                            types_error::PgError::error("typmod array must be type cstring[]")
+                                .with_sqlstate(types_error::ERRCODE_ARRAY_ELEMENT_ERROR),
+                        ))
+                        .into(),
+                    );
+                }
+                if ((rd)(4) != 1) {
+                    return fail(
+                        e__,
+                        (Box::new(
+                            types_error::PgError::error("typmod array must be one-dimensional")
+                                .with_sqlstate(types_error::ERRCODE_ARRAY_SUBSCRIPT_ERROR),
+                        ))
+                        .into(),
+                    );
+                }
+                let n = ((rd)(16).max(0) as usize);
+                let dataoffset = ((rd)(8) as usize);
+                if ((dataoffset != 0)
+                    && (0..n).any(|i| ((image[(24 + (i / 8))] & (1 << (i % 8))) == 0)))
+                {
+                    return fail(
+                        e__,
+                        (Box::new(
+                            types_error::PgError::error("typmod array must not contain nulls")
+                                .with_sqlstate(types_error::ERRCODE_NULL_VALUE_NOT_ALLOWED),
+                        ))
+                        .into(),
+                    );
+                }
+                let mut off = if (dataoffset != 0) { dataoffset } else { 24 };
+                for i in 0..n {
+                    let end = (off
+                        + image[off..]
+                            .iter()
+                            .position(|&b| (b == 0))
+                            .expect("NUL-terminated"));
+                    let v = match numutils::pg_strtoint32_bytes(&image[(off..end)]) {
+                        Ok(v__) => v__,
+                        Err(err__) => return fail(e__, err__.into()),
+                    };
+                    if let Some(slot) = out_1__.get_mut(i) {
+                        (*slot = v);
+                    }
+                    (off = (end + 1));
+                }
+                if (n > out_1__.len()) {
+                    return fail(
+                        e__,
+                        (Box::new(
+                            types_error::PgError::error("invalid INTERVAL type modifier")
+                                .with_sqlstate(types_error::ERRCODE_INVALID_PARAMETER_VALUE),
+                        ))
+                        .into(),
+                    );
+                }
+                Ok(n)
+            };
+            out__
+        } {
+            Ok(v__) => v__,
+            Err(err__) => return fail(e__, err__.into()),
+        };
+        ok((match adt_timestamp::interval::intervaltypmodin(&tl[..n]) {
+            Ok(v__) => v__,
+            Err(err__) => return fail(e__, err__.into()),
+        } as i64)) // alloc: Cold
+    })
+}
+
+pub extern "C-unwind" fn timestamptypmodin(e__: *mut ErrSlot, a0__: View) -> Ret {
+    with_scratch(|mcx__| {
+        {
             let mut tl = [0i32; 8];
             let n = match {
                 let out_1__ = &mut tl;
                 let out__: types_error::PgResult<usize> = {
                     let raw = a0__.bytes();
                     let flat;
-                    let image = if types_tuple::varatt::varatt_is_4b_u(raw.as_ptr()) {
+                    let image = if (unsafe { types_tuple::varatt::varatt_is_4b_u(raw.as_ptr()) }) {
                         raw
                     } else {
                         (flat = match detoast_seams::detoast_attr::call(mcx__, raw) {
@@ -6888,7 +6507,7 @@ pub extern "C-unwind" fn intervaltypmodin(e__: *mut ErrSlot, a0__: View) -> Ret 
                         return fail(
                             e__,
                             (Box::new(
-                                types_error::PgError::error("invalid INTERVAL type modifier")
+                                types_error::PgError::error("invalid type modifier")
                                     .with_sqlstate(types_error::ERRCODE_INVALID_PARAMETER_VALUE),
                             ))
                             .into(),
@@ -6901,7 +6520,233 @@ pub extern "C-unwind" fn intervaltypmodin(e__: *mut ErrSlot, a0__: View) -> Ret 
                 Ok(v__) => v__,
                 Err(err__) => return fail(e__, err__.into()),
             };
-            ok((match adt_timestamp::interval::intervaltypmodin(&tl[..n]) {
+            if (n != 1) {
+                return fail(
+                    e__,
+                    (Box::new(
+                        types_error::PgError::error("invalid type modifier")
+                            .with_sqlstate(types_error::ERRCODE_INVALID_PARAMETER_VALUE),
+                    ))
+                    .into(),
+                );
+            }
+            ok(
+                (match adt_timestamp::anytimestamp_typmod_check(false, tl[0]) {
+                    Ok(v__) => v__,
+                    Err(err__) => return fail(e__, err__.into()),
+                } as i64),
+            )
+        } // alloc: Cold
+    })
+}
+
+pub extern "C-unwind" fn timestamptztypmodin(e__: *mut ErrSlot, a0__: View) -> Ret {
+    with_scratch(|mcx__| {
+        {
+            let mut tl = [0i32; 8];
+            let n = match {
+                let out_1__ = &mut tl;
+                let out__: types_error::PgResult<usize> = {
+                    let raw = a0__.bytes();
+                    let flat;
+                    let image = if (unsafe { types_tuple::varatt::varatt_is_4b_u(raw.as_ptr()) }) {
+                        raw
+                    } else {
+                        (flat = match detoast_seams::detoast_attr::call(mcx__, raw) {
+                            Ok(v__) => v__,
+                            Err(err__) => return fail(e__, err__.into()),
+                        });
+                        &flat[..]
+                    };
+                    let rd = |off: usize| {
+                        i32::from_ne_bytes(image[(off..(off + 4))].try_into().unwrap())
+                    };
+                    if (((rd)(12) as types_core::Oid) != types_core::CSTRINGOID) {
+                        return fail(
+                            e__,
+                            (Box::new(
+                                types_error::PgError::error("typmod array must be type cstring[]")
+                                    .with_sqlstate(types_error::ERRCODE_ARRAY_ELEMENT_ERROR),
+                            ))
+                            .into(),
+                        );
+                    }
+                    if ((rd)(4) != 1) {
+                        return fail(
+                            e__,
+                            (Box::new(
+                                types_error::PgError::error("typmod array must be one-dimensional")
+                                    .with_sqlstate(types_error::ERRCODE_ARRAY_SUBSCRIPT_ERROR),
+                            ))
+                            .into(),
+                        );
+                    }
+                    let n = ((rd)(16).max(0) as usize);
+                    let dataoffset = ((rd)(8) as usize);
+                    if ((dataoffset != 0)
+                        && (0..n).any(|i| ((image[(24 + (i / 8))] & (1 << (i % 8))) == 0)))
+                    {
+                        return fail(
+                            e__,
+                            (Box::new(
+                                types_error::PgError::error("typmod array must not contain nulls")
+                                    .with_sqlstate(types_error::ERRCODE_NULL_VALUE_NOT_ALLOWED),
+                            ))
+                            .into(),
+                        );
+                    }
+                    let mut off = if (dataoffset != 0) { dataoffset } else { 24 };
+                    for i in 0..n {
+                        let end = (off
+                            + image[off..]
+                                .iter()
+                                .position(|&b| (b == 0))
+                                .expect("NUL-terminated"));
+                        let v = match numutils::pg_strtoint32_bytes(&image[(off..end)]) {
+                            Ok(v__) => v__,
+                            Err(err__) => return fail(e__, err__.into()),
+                        };
+                        if let Some(slot) = out_1__.get_mut(i) {
+                            (*slot = v);
+                        }
+                        (off = (end + 1));
+                    }
+                    if (n > out_1__.len()) {
+                        return fail(
+                            e__,
+                            (Box::new(
+                                types_error::PgError::error("invalid type modifier")
+                                    .with_sqlstate(types_error::ERRCODE_INVALID_PARAMETER_VALUE),
+                            ))
+                            .into(),
+                        );
+                    }
+                    Ok(n)
+                };
+                out__
+            } {
+                Ok(v__) => v__,
+                Err(err__) => return fail(e__, err__.into()),
+            };
+            if (n != 1) {
+                return fail(
+                    e__,
+                    (Box::new(
+                        types_error::PgError::error("invalid type modifier")
+                            .with_sqlstate(types_error::ERRCODE_INVALID_PARAMETER_VALUE),
+                    ))
+                    .into(),
+                );
+            }
+            ok(
+                (match adt_timestamp::anytimestamp_typmod_check(true, tl[0]) {
+                    Ok(v__) => v__,
+                    Err(err__) => return fail(e__, err__.into()),
+                } as i64),
+            )
+        } // alloc: Cold
+    })
+}
+
+pub extern "C-unwind" fn timetypmodin(e__: *mut ErrSlot, a0__: View) -> Ret {
+    with_scratch(|mcx__| {
+        {
+            let mut tl = [0i32; 8];
+            let n = match {
+                let out_1__ = &mut tl;
+                let out__: types_error::PgResult<usize> = {
+                    let raw = a0__.bytes();
+                    let flat;
+                    let image = if (unsafe { types_tuple::varatt::varatt_is_4b_u(raw.as_ptr()) }) {
+                        raw
+                    } else {
+                        (flat = match detoast_seams::detoast_attr::call(mcx__, raw) {
+                            Ok(v__) => v__,
+                            Err(err__) => return fail(e__, err__.into()),
+                        });
+                        &flat[..]
+                    };
+                    let rd = |off: usize| {
+                        i32::from_ne_bytes(image[(off..(off + 4))].try_into().unwrap())
+                    };
+                    if (((rd)(12) as types_core::Oid) != types_core::CSTRINGOID) {
+                        return fail(
+                            e__,
+                            (Box::new(
+                                types_error::PgError::error("typmod array must be type cstring[]")
+                                    .with_sqlstate(types_error::ERRCODE_ARRAY_ELEMENT_ERROR),
+                            ))
+                            .into(),
+                        );
+                    }
+                    if ((rd)(4) != 1) {
+                        return fail(
+                            e__,
+                            (Box::new(
+                                types_error::PgError::error("typmod array must be one-dimensional")
+                                    .with_sqlstate(types_error::ERRCODE_ARRAY_SUBSCRIPT_ERROR),
+                            ))
+                            .into(),
+                        );
+                    }
+                    let n = ((rd)(16).max(0) as usize);
+                    let dataoffset = ((rd)(8) as usize);
+                    if ((dataoffset != 0)
+                        && (0..n).any(|i| ((image[(24 + (i / 8))] & (1 << (i % 8))) == 0)))
+                    {
+                        return fail(
+                            e__,
+                            (Box::new(
+                                types_error::PgError::error("typmod array must not contain nulls")
+                                    .with_sqlstate(types_error::ERRCODE_NULL_VALUE_NOT_ALLOWED),
+                            ))
+                            .into(),
+                        );
+                    }
+                    let mut off = if (dataoffset != 0) { dataoffset } else { 24 };
+                    for i in 0..n {
+                        let end = (off
+                            + image[off..]
+                                .iter()
+                                .position(|&b| (b == 0))
+                                .expect("NUL-terminated"));
+                        let v = match numutils::pg_strtoint32_bytes(&image[(off..end)]) {
+                            Ok(v__) => v__,
+                            Err(err__) => return fail(e__, err__.into()),
+                        };
+                        if let Some(slot) = out_1__.get_mut(i) {
+                            (*slot = v);
+                        }
+                        (off = (end + 1));
+                    }
+                    if (n > out_1__.len()) {
+                        return fail(
+                            e__,
+                            (Box::new(
+                                types_error::PgError::error("invalid type modifier")
+                                    .with_sqlstate(types_error::ERRCODE_INVALID_PARAMETER_VALUE),
+                            ))
+                            .into(),
+                        );
+                    }
+                    Ok(n)
+                };
+                out__
+            } {
+                Ok(v__) => v__,
+                Err(err__) => return fail(e__, err__.into()),
+            };
+            if (n != 1) {
+                return fail(
+                    e__,
+                    (Box::new(
+                        types_error::PgError::error("invalid type modifier")
+                            .with_sqlstate(types_error::ERRCODE_INVALID_PARAMETER_VALUE),
+                    ))
+                    .into(),
+                );
+            }
+            ok((match adt_date::anytime_typmod_check(false, tl[0]) {
                 Ok(v__) => v__,
                 Err(err__) => return fail(e__, err__.into()),
             } as i64))
@@ -6909,481 +6754,119 @@ pub extern "C-unwind" fn intervaltypmodin(e__: *mut ErrSlot, a0__: View) -> Ret 
     })
 }
 
-pub extern "C-unwind" fn timestamptypmodin(e__: *mut ErrSlot, a0__: View) -> Ret {
-    with_scratch(|mcx__| {
-        unsafe {
-            {
-                let mut tl = [0i32; 8];
-                let n = match {
-                    let out_1__ = &mut tl;
-                    let out__: types_error::PgResult<usize> = {
-                        let raw = a0__.bytes();
-                        let flat;
-                        let image = if types_tuple::varatt::varatt_is_4b_u(raw.as_ptr()) {
-                            raw
-                        } else {
-                            (flat = match detoast_seams::detoast_attr::call(mcx__, raw) {
-                                Ok(v__) => v__,
-                                Err(err__) => return fail(e__, err__.into()),
-                            });
-                            &flat[..]
-                        };
-                        let rd = |off: usize| {
-                            i32::from_ne_bytes(image[(off..(off + 4))].try_into().unwrap())
-                        };
-                        if (((rd)(12) as types_core::Oid) != types_core::CSTRINGOID) {
-                            return fail(
-                                e__,
-                                (Box::new(
-                                    types_error::PgError::error(
-                                        "typmod array must be type cstring[]",
-                                    )
-                                    .with_sqlstate(types_error::ERRCODE_ARRAY_ELEMENT_ERROR),
-                                ))
-                                .into(),
-                            );
-                        }
-                        if ((rd)(4) != 1) {
-                            return fail(
-                                e__,
-                                (Box::new(
-                                    types_error::PgError::error(
-                                        "typmod array must be one-dimensional",
-                                    )
-                                    .with_sqlstate(types_error::ERRCODE_ARRAY_SUBSCRIPT_ERROR),
-                                ))
-                                .into(),
-                            );
-                        }
-                        let n = ((rd)(16).max(0) as usize);
-                        let dataoffset = ((rd)(8) as usize);
-                        if ((dataoffset != 0)
-                            && (0..n).any(|i| ((image[(24 + (i / 8))] & (1 << (i % 8))) == 0)))
-                        {
-                            return fail(
-                                e__,
-                                (Box::new(
-                                    types_error::PgError::error(
-                                        "typmod array must not contain nulls",
-                                    )
-                                    .with_sqlstate(types_error::ERRCODE_NULL_VALUE_NOT_ALLOWED),
-                                ))
-                                .into(),
-                            );
-                        }
-                        let mut off = if (dataoffset != 0) { dataoffset } else { 24 };
-                        for i in 0..n {
-                            let end = (off
-                                + image[off..]
-                                    .iter()
-                                    .position(|&b| (b == 0))
-                                    .expect("NUL-terminated"));
-                            let v = match numutils::pg_strtoint32_bytes(&image[(off..end)]) {
-                                Ok(v__) => v__,
-                                Err(err__) => return fail(e__, err__.into()),
-                            };
-                            if let Some(slot) = out_1__.get_mut(i) {
-                                (*slot = v);
-                            }
-                            (off = (end + 1));
-                        }
-                        if (n > out_1__.len()) {
-                            return fail(
-                                e__,
-                                (Box::new(
-                                    types_error::PgError::error("invalid type modifier")
-                                        .with_sqlstate(
-                                            types_error::ERRCODE_INVALID_PARAMETER_VALUE,
-                                        ),
-                                ))
-                                .into(),
-                            );
-                        }
-                        Ok(n)
-                    };
-                    out__
-                } {
-                    Ok(v__) => v__,
-                    Err(err__) => return fail(e__, err__.into()),
-                };
-                if (n != 1) {
-                    return fail(
-                        e__,
-                        (Box::new(
-                            types_error::PgError::error("invalid type modifier")
-                                .with_sqlstate(types_error::ERRCODE_INVALID_PARAMETER_VALUE),
-                        ))
-                        .into(),
-                    );
-                }
-                ok(
-                    (match adt_timestamp::anytimestamp_typmod_check(false, tl[0]) {
-                        Ok(v__) => v__,
-                        Err(err__) => return fail(e__, err__.into()),
-                    } as i64),
-                )
-            }
-        } // alloc: Cold
-    })
-}
-
-pub extern "C-unwind" fn timestamptztypmodin(e__: *mut ErrSlot, a0__: View) -> Ret {
-    with_scratch(|mcx__| {
-        unsafe {
-            {
-                let mut tl = [0i32; 8];
-                let n = match {
-                    let out_1__ = &mut tl;
-                    let out__: types_error::PgResult<usize> = {
-                        let raw = a0__.bytes();
-                        let flat;
-                        let image = if types_tuple::varatt::varatt_is_4b_u(raw.as_ptr()) {
-                            raw
-                        } else {
-                            (flat = match detoast_seams::detoast_attr::call(mcx__, raw) {
-                                Ok(v__) => v__,
-                                Err(err__) => return fail(e__, err__.into()),
-                            });
-                            &flat[..]
-                        };
-                        let rd = |off: usize| {
-                            i32::from_ne_bytes(image[(off..(off + 4))].try_into().unwrap())
-                        };
-                        if (((rd)(12) as types_core::Oid) != types_core::CSTRINGOID) {
-                            return fail(
-                                e__,
-                                (Box::new(
-                                    types_error::PgError::error(
-                                        "typmod array must be type cstring[]",
-                                    )
-                                    .with_sqlstate(types_error::ERRCODE_ARRAY_ELEMENT_ERROR),
-                                ))
-                                .into(),
-                            );
-                        }
-                        if ((rd)(4) != 1) {
-                            return fail(
-                                e__,
-                                (Box::new(
-                                    types_error::PgError::error(
-                                        "typmod array must be one-dimensional",
-                                    )
-                                    .with_sqlstate(types_error::ERRCODE_ARRAY_SUBSCRIPT_ERROR),
-                                ))
-                                .into(),
-                            );
-                        }
-                        let n = ((rd)(16).max(0) as usize);
-                        let dataoffset = ((rd)(8) as usize);
-                        if ((dataoffset != 0)
-                            && (0..n).any(|i| ((image[(24 + (i / 8))] & (1 << (i % 8))) == 0)))
-                        {
-                            return fail(
-                                e__,
-                                (Box::new(
-                                    types_error::PgError::error(
-                                        "typmod array must not contain nulls",
-                                    )
-                                    .with_sqlstate(types_error::ERRCODE_NULL_VALUE_NOT_ALLOWED),
-                                ))
-                                .into(),
-                            );
-                        }
-                        let mut off = if (dataoffset != 0) { dataoffset } else { 24 };
-                        for i in 0..n {
-                            let end = (off
-                                + image[off..]
-                                    .iter()
-                                    .position(|&b| (b == 0))
-                                    .expect("NUL-terminated"));
-                            let v = match numutils::pg_strtoint32_bytes(&image[(off..end)]) {
-                                Ok(v__) => v__,
-                                Err(err__) => return fail(e__, err__.into()),
-                            };
-                            if let Some(slot) = out_1__.get_mut(i) {
-                                (*slot = v);
-                            }
-                            (off = (end + 1));
-                        }
-                        if (n > out_1__.len()) {
-                            return fail(
-                                e__,
-                                (Box::new(
-                                    types_error::PgError::error("invalid type modifier")
-                                        .with_sqlstate(
-                                            types_error::ERRCODE_INVALID_PARAMETER_VALUE,
-                                        ),
-                                ))
-                                .into(),
-                            );
-                        }
-                        Ok(n)
-                    };
-                    out__
-                } {
-                    Ok(v__) => v__,
-                    Err(err__) => return fail(e__, err__.into()),
-                };
-                if (n != 1) {
-                    return fail(
-                        e__,
-                        (Box::new(
-                            types_error::PgError::error("invalid type modifier")
-                                .with_sqlstate(types_error::ERRCODE_INVALID_PARAMETER_VALUE),
-                        ))
-                        .into(),
-                    );
-                }
-                ok(
-                    (match adt_timestamp::anytimestamp_typmod_check(true, tl[0]) {
-                        Ok(v__) => v__,
-                        Err(err__) => return fail(e__, err__.into()),
-                    } as i64),
-                )
-            }
-        } // alloc: Cold
-    })
-}
-
-pub extern "C-unwind" fn timetypmodin(e__: *mut ErrSlot, a0__: View) -> Ret {
-    with_scratch(|mcx__| {
-        unsafe {
-            {
-                let mut tl = [0i32; 8];
-                let n = match {
-                    let out_1__ = &mut tl;
-                    let out__: types_error::PgResult<usize> = {
-                        let raw = a0__.bytes();
-                        let flat;
-                        let image = if types_tuple::varatt::varatt_is_4b_u(raw.as_ptr()) {
-                            raw
-                        } else {
-                            (flat = match detoast_seams::detoast_attr::call(mcx__, raw) {
-                                Ok(v__) => v__,
-                                Err(err__) => return fail(e__, err__.into()),
-                            });
-                            &flat[..]
-                        };
-                        let rd = |off: usize| {
-                            i32::from_ne_bytes(image[(off..(off + 4))].try_into().unwrap())
-                        };
-                        if (((rd)(12) as types_core::Oid) != types_core::CSTRINGOID) {
-                            return fail(
-                                e__,
-                                (Box::new(
-                                    types_error::PgError::error(
-                                        "typmod array must be type cstring[]",
-                                    )
-                                    .with_sqlstate(types_error::ERRCODE_ARRAY_ELEMENT_ERROR),
-                                ))
-                                .into(),
-                            );
-                        }
-                        if ((rd)(4) != 1) {
-                            return fail(
-                                e__,
-                                (Box::new(
-                                    types_error::PgError::error(
-                                        "typmod array must be one-dimensional",
-                                    )
-                                    .with_sqlstate(types_error::ERRCODE_ARRAY_SUBSCRIPT_ERROR),
-                                ))
-                                .into(),
-                            );
-                        }
-                        let n = ((rd)(16).max(0) as usize);
-                        let dataoffset = ((rd)(8) as usize);
-                        if ((dataoffset != 0)
-                            && (0..n).any(|i| ((image[(24 + (i / 8))] & (1 << (i % 8))) == 0)))
-                        {
-                            return fail(
-                                e__,
-                                (Box::new(
-                                    types_error::PgError::error(
-                                        "typmod array must not contain nulls",
-                                    )
-                                    .with_sqlstate(types_error::ERRCODE_NULL_VALUE_NOT_ALLOWED),
-                                ))
-                                .into(),
-                            );
-                        }
-                        let mut off = if (dataoffset != 0) { dataoffset } else { 24 };
-                        for i in 0..n {
-                            let end = (off
-                                + image[off..]
-                                    .iter()
-                                    .position(|&b| (b == 0))
-                                    .expect("NUL-terminated"));
-                            let v = match numutils::pg_strtoint32_bytes(&image[(off..end)]) {
-                                Ok(v__) => v__,
-                                Err(err__) => return fail(e__, err__.into()),
-                            };
-                            if let Some(slot) = out_1__.get_mut(i) {
-                                (*slot = v);
-                            }
-                            (off = (end + 1));
-                        }
-                        if (n > out_1__.len()) {
-                            return fail(
-                                e__,
-                                (Box::new(
-                                    types_error::PgError::error("invalid type modifier")
-                                        .with_sqlstate(
-                                            types_error::ERRCODE_INVALID_PARAMETER_VALUE,
-                                        ),
-                                ))
-                                .into(),
-                            );
-                        }
-                        Ok(n)
-                    };
-                    out__
-                } {
-                    Ok(v__) => v__,
-                    Err(err__) => return fail(e__, err__.into()),
-                };
-                if (n != 1) {
-                    return fail(
-                        e__,
-                        (Box::new(
-                            types_error::PgError::error("invalid type modifier")
-                                .with_sqlstate(types_error::ERRCODE_INVALID_PARAMETER_VALUE),
-                        ))
-                        .into(),
-                    );
-                }
-                ok((match adt_date::anytime_typmod_check(false, tl[0]) {
-                    Ok(v__) => v__,
-                    Err(err__) => return fail(e__, err__.into()),
-                } as i64))
-            }
-        } // alloc: Cold
-    })
-}
-
 pub extern "C-unwind" fn timetztypmodin(e__: *mut ErrSlot, a0__: View) -> Ret {
     with_scratch(|mcx__| {
-        unsafe {
-            {
-                let mut tl = [0i32; 8];
-                let n = match {
-                    let out_1__ = &mut tl;
-                    let out__: types_error::PgResult<usize> = {
-                        let raw = a0__.bytes();
-                        let flat;
-                        let image = if types_tuple::varatt::varatt_is_4b_u(raw.as_ptr()) {
-                            raw
-                        } else {
-                            (flat = match detoast_seams::detoast_attr::call(mcx__, raw) {
-                                Ok(v__) => v__,
-                                Err(err__) => return fail(e__, err__.into()),
-                            });
-                            &flat[..]
-                        };
-                        let rd = |off: usize| {
-                            i32::from_ne_bytes(image[(off..(off + 4))].try_into().unwrap())
-                        };
-                        if (((rd)(12) as types_core::Oid) != types_core::CSTRINGOID) {
-                            return fail(
-                                e__,
-                                (Box::new(
-                                    types_error::PgError::error(
-                                        "typmod array must be type cstring[]",
-                                    )
-                                    .with_sqlstate(types_error::ERRCODE_ARRAY_ELEMENT_ERROR),
-                                ))
-                                .into(),
-                            );
-                        }
-                        if ((rd)(4) != 1) {
-                            return fail(
-                                e__,
-                                (Box::new(
-                                    types_error::PgError::error(
-                                        "typmod array must be one-dimensional",
-                                    )
-                                    .with_sqlstate(types_error::ERRCODE_ARRAY_SUBSCRIPT_ERROR),
-                                ))
-                                .into(),
-                            );
-                        }
-                        let n = ((rd)(16).max(0) as usize);
-                        let dataoffset = ((rd)(8) as usize);
-                        if ((dataoffset != 0)
-                            && (0..n).any(|i| ((image[(24 + (i / 8))] & (1 << (i % 8))) == 0)))
-                        {
-                            return fail(
-                                e__,
-                                (Box::new(
-                                    types_error::PgError::error(
-                                        "typmod array must not contain nulls",
-                                    )
-                                    .with_sqlstate(types_error::ERRCODE_NULL_VALUE_NOT_ALLOWED),
-                                ))
-                                .into(),
-                            );
-                        }
-                        let mut off = if (dataoffset != 0) { dataoffset } else { 24 };
-                        for i in 0..n {
-                            let end = (off
-                                + image[off..]
-                                    .iter()
-                                    .position(|&b| (b == 0))
-                                    .expect("NUL-terminated"));
-                            let v = match numutils::pg_strtoint32_bytes(&image[(off..end)]) {
-                                Ok(v__) => v__,
-                                Err(err__) => return fail(e__, err__.into()),
-                            };
-                            if let Some(slot) = out_1__.get_mut(i) {
-                                (*slot = v);
-                            }
-                            (off = (end + 1));
-                        }
-                        if (n > out_1__.len()) {
-                            return fail(
-                                e__,
-                                (Box::new(
-                                    types_error::PgError::error("invalid type modifier")
-                                        .with_sqlstate(
-                                            types_error::ERRCODE_INVALID_PARAMETER_VALUE,
-                                        ),
-                                ))
-                                .into(),
-                            );
-                        }
-                        Ok(n)
+        {
+            let mut tl = [0i32; 8];
+            let n = match {
+                let out_1__ = &mut tl;
+                let out__: types_error::PgResult<usize> = {
+                    let raw = a0__.bytes();
+                    let flat;
+                    let image = if (unsafe { types_tuple::varatt::varatt_is_4b_u(raw.as_ptr()) }) {
+                        raw
+                    } else {
+                        (flat = match detoast_seams::detoast_attr::call(mcx__, raw) {
+                            Ok(v__) => v__,
+                            Err(err__) => return fail(e__, err__.into()),
+                        });
+                        &flat[..]
                     };
-                    out__
-                } {
-                    Ok(v__) => v__,
-                    Err(err__) => return fail(e__, err__.into()),
+                    let rd = |off: usize| {
+                        i32::from_ne_bytes(image[(off..(off + 4))].try_into().unwrap())
+                    };
+                    if (((rd)(12) as types_core::Oid) != types_core::CSTRINGOID) {
+                        return fail(
+                            e__,
+                            (Box::new(
+                                types_error::PgError::error("typmod array must be type cstring[]")
+                                    .with_sqlstate(types_error::ERRCODE_ARRAY_ELEMENT_ERROR),
+                            ))
+                            .into(),
+                        );
+                    }
+                    if ((rd)(4) != 1) {
+                        return fail(
+                            e__,
+                            (Box::new(
+                                types_error::PgError::error("typmod array must be one-dimensional")
+                                    .with_sqlstate(types_error::ERRCODE_ARRAY_SUBSCRIPT_ERROR),
+                            ))
+                            .into(),
+                        );
+                    }
+                    let n = ((rd)(16).max(0) as usize);
+                    let dataoffset = ((rd)(8) as usize);
+                    if ((dataoffset != 0)
+                        && (0..n).any(|i| ((image[(24 + (i / 8))] & (1 << (i % 8))) == 0)))
+                    {
+                        return fail(
+                            e__,
+                            (Box::new(
+                                types_error::PgError::error("typmod array must not contain nulls")
+                                    .with_sqlstate(types_error::ERRCODE_NULL_VALUE_NOT_ALLOWED),
+                            ))
+                            .into(),
+                        );
+                    }
+                    let mut off = if (dataoffset != 0) { dataoffset } else { 24 };
+                    for i in 0..n {
+                        let end = (off
+                            + image[off..]
+                                .iter()
+                                .position(|&b| (b == 0))
+                                .expect("NUL-terminated"));
+                        let v = match numutils::pg_strtoint32_bytes(&image[(off..end)]) {
+                            Ok(v__) => v__,
+                            Err(err__) => return fail(e__, err__.into()),
+                        };
+                        if let Some(slot) = out_1__.get_mut(i) {
+                            (*slot = v);
+                        }
+                        (off = (end + 1));
+                    }
+                    if (n > out_1__.len()) {
+                        return fail(
+                            e__,
+                            (Box::new(
+                                types_error::PgError::error("invalid type modifier")
+                                    .with_sqlstate(types_error::ERRCODE_INVALID_PARAMETER_VALUE),
+                            ))
+                            .into(),
+                        );
+                    }
+                    Ok(n)
                 };
-                if (n != 1) {
-                    return fail(
-                        e__,
-                        (Box::new(
-                            types_error::PgError::error("invalid type modifier")
-                                .with_sqlstate(types_error::ERRCODE_INVALID_PARAMETER_VALUE),
-                        ))
-                        .into(),
-                    );
-                }
-                ok((match adt_date::anytime_typmod_check(true, tl[0]) {
-                    Ok(v__) => v__,
-                    Err(err__) => return fail(e__, err__.into()),
-                } as i64))
+                out__
+            } {
+                Ok(v__) => v__,
+                Err(err__) => return fail(e__, err__.into()),
+            };
+            if (n != 1) {
+                return fail(
+                    e__,
+                    (Box::new(
+                        types_error::PgError::error("invalid type modifier")
+                            .with_sqlstate(types_error::ERRCODE_INVALID_PARAMETER_VALUE),
+                    ))
+                    .into(),
+                );
             }
+            ok((match adt_date::anytime_typmod_check(true, tl[0]) {
+                Ok(v__) => v__,
+                Err(err__) => return fail(e__, err__.into()),
+            } as i64))
         } // alloc: Cold
     })
 }
 
 pub extern "C-unwind" fn bpchartypmodin(e__: *mut ErrSlot, a0__: View) -> Ret {
-    with_scratch(|mcx__| unsafe {
+    with_scratch(|mcx__| {
         let arr = match {
             let out__: types_error::PgResult<mcx::PgVec<'_, u8>> = {
                 let p = a0__.ptr;
                 let total = arrayfuncs::foundation::varsize_any(p);
-                let raw = core::slice::from_raw_parts(p, total);
+                let raw = (unsafe { core::slice::from_raw_parts(p, total) });
                 detoast_seams::detoast_attr::call(mcx__, raw)
             };
             out__
@@ -7399,12 +6882,12 @@ pub extern "C-unwind" fn bpchartypmodin(e__: *mut ErrSlot, a0__: View) -> Ret {
 }
 
 pub extern "C-unwind" fn varchartypmodin(e__: *mut ErrSlot, a0__: View) -> Ret {
-    with_scratch(|mcx__| unsafe {
+    with_scratch(|mcx__| {
         let arr = match {
             let out__: types_error::PgResult<mcx::PgVec<'_, u8>> = {
                 let p = a0__.ptr;
                 let total = arrayfuncs::foundation::varsize_any(p);
-                let raw = core::slice::from_raw_parts(p, total);
+                let raw = (unsafe { core::slice::from_raw_parts(p, total) });
                 detoast_seams::detoast_attr::call(mcx__, raw)
             };
             out__
@@ -7420,12 +6903,12 @@ pub extern "C-unwind" fn varchartypmodin(e__: *mut ErrSlot, a0__: View) -> Ret {
 }
 
 pub extern "C-unwind" fn numerictypmodin(e__: *mut ErrSlot, a0__: View) -> Ret {
-    with_scratch(|mcx__| unsafe {
+    with_scratch(|mcx__| {
         let arr = match {
             let out__: types_error::PgResult<mcx::PgVec<'_, u8>> = {
                 let p = a0__.ptr;
                 let total = arrayfuncs::foundation::varsize_any(p);
-                let raw = core::slice::from_raw_parts(p, total);
+                let raw = (unsafe { core::slice::from_raw_parts(p, total) });
                 detoast_seams::detoast_attr::call(mcx__, raw)
             };
             out__
@@ -7445,154 +6928,134 @@ pub extern "C-unwind" fn numerictypmodin(e__: *mut ErrSlot, a0__: View) -> Ret {
 }
 
 pub extern "C-unwind" fn bittypmodin(e__: *mut ErrSlot, a0__: View) -> Ret {
-    with_scratch(|mcx__| unsafe {
-        {
-            let arr = match {
-                let out__: types_error::PgResult<mcx::PgVec<'_, u8>> = {
-                    let p = a0__.ptr;
-                    let total = arrayfuncs::foundation::varsize_any(p);
-                    let raw = core::slice::from_raw_parts(p, total);
-                    detoast_seams::detoast_attr::call(mcx__, raw)
-                };
-                out__
-            } {
-                Ok(v__) => v__,
-                Err(err__) => return fail(e__, err__.into()),
+    with_scratch(|mcx__| {
+        let arr = match {
+            let out__: types_error::PgResult<mcx::PgVec<'_, u8>> = {
+                let p = a0__.ptr;
+                let total = arrayfuncs::foundation::varsize_any(p);
+                let raw = (unsafe { core::slice::from_raw_parts(p, total) });
+                detoast_seams::detoast_attr::call(mcx__, raw)
             };
-            let tl = match arrayfuncs::construct::array_get_integer_typmods(mcx__, &arr) {
-                Ok(v__) => v__,
-                Err(err__) => return fail(e__, err__.into()),
-            };
-            ok((match adt_varbit::anybit_typmodin(&tl, "bit") {
-                Ok(v__) => v__,
-                Err(err__) => return fail(e__, err__.into()),
-            } as i64))
-        }
+            out__
+        } {
+            Ok(v__) => v__,
+            Err(err__) => return fail(e__, err__.into()),
+        };
+        let tl = match arrayfuncs::construct::array_get_integer_typmods(mcx__, &arr) {
+            Ok(v__) => v__,
+            Err(err__) => return fail(e__, err__.into()),
+        };
+        ok((match adt_varbit::anybit_typmodin(&tl, "bit") {
+            Ok(v__) => v__,
+            Err(err__) => return fail(e__, err__.into()),
+        } as i64))
     })
 }
 
 pub extern "C-unwind" fn uuid_lt(e__: *mut ErrSlot, a0__: View, a1__: View) -> Ret {
-    unsafe {
-        let a = {
-            let out__: adt_uuid::PgUuid = { *a0__.fixed::<16>() };
-            out__
-        };
-        let b = {
-            let out__: adt_uuid::PgUuid = { *a1__.fixed::<16>() };
-            out__
-        };
-        ok((adt_uuid::uuid_lt(&a, &b) as i64))
-    }
+    let a = {
+        let out__: adt_uuid::PgUuid = { *a0__.fixed::<16>() };
+        out__
+    };
+    let b = {
+        let out__: adt_uuid::PgUuid = { *a1__.fixed::<16>() };
+        out__
+    };
+    ok((adt_uuid::uuid_lt(&a, &b) as i64))
 }
 
 pub extern "C-unwind" fn uuid_le(e__: *mut ErrSlot, a0__: View, a1__: View) -> Ret {
-    unsafe {
-        let a = {
-            let out__: adt_uuid::PgUuid = { *a0__.fixed::<16>() };
-            out__
-        };
-        let b = {
-            let out__: adt_uuid::PgUuid = { *a1__.fixed::<16>() };
-            out__
-        };
-        ok((adt_uuid::uuid_le(&a, &b) as i64))
-    }
+    let a = {
+        let out__: adt_uuid::PgUuid = { *a0__.fixed::<16>() };
+        out__
+    };
+    let b = {
+        let out__: adt_uuid::PgUuid = { *a1__.fixed::<16>() };
+        out__
+    };
+    ok((adt_uuid::uuid_le(&a, &b) as i64))
 }
 
 pub extern "C-unwind" fn uuid_eq(e__: *mut ErrSlot, a0__: View, a1__: View) -> Ret {
-    unsafe {
-        let a = {
-            let out__: adt_uuid::PgUuid = { *a0__.fixed::<16>() };
-            out__
-        };
-        let b = {
-            let out__: adt_uuid::PgUuid = { *a1__.fixed::<16>() };
-            out__
-        };
-        ok((adt_uuid::uuid_eq(&a, &b) as i64))
-    }
+    let a = {
+        let out__: adt_uuid::PgUuid = { *a0__.fixed::<16>() };
+        out__
+    };
+    let b = {
+        let out__: adt_uuid::PgUuid = { *a1__.fixed::<16>() };
+        out__
+    };
+    ok((adt_uuid::uuid_eq(&a, &b) as i64))
 }
 
 pub extern "C-unwind" fn uuid_ge(e__: *mut ErrSlot, a0__: View, a1__: View) -> Ret {
-    unsafe {
-        let a = {
-            let out__: adt_uuid::PgUuid = { *a0__.fixed::<16>() };
-            out__
-        };
-        let b = {
-            let out__: adt_uuid::PgUuid = { *a1__.fixed::<16>() };
-            out__
-        };
-        ok((adt_uuid::uuid_ge(&a, &b) as i64))
-    }
+    let a = {
+        let out__: adt_uuid::PgUuid = { *a0__.fixed::<16>() };
+        out__
+    };
+    let b = {
+        let out__: adt_uuid::PgUuid = { *a1__.fixed::<16>() };
+        out__
+    };
+    ok((adt_uuid::uuid_ge(&a, &b) as i64))
 }
 
 pub extern "C-unwind" fn uuid_gt(e__: *mut ErrSlot, a0__: View, a1__: View) -> Ret {
-    unsafe {
-        let a = {
-            let out__: adt_uuid::PgUuid = { *a0__.fixed::<16>() };
-            out__
-        };
-        let b = {
-            let out__: adt_uuid::PgUuid = { *a1__.fixed::<16>() };
-            out__
-        };
-        ok((adt_uuid::uuid_gt(&a, &b) as i64))
-    }
+    let a = {
+        let out__: adt_uuid::PgUuid = { *a0__.fixed::<16>() };
+        out__
+    };
+    let b = {
+        let out__: adt_uuid::PgUuid = { *a1__.fixed::<16>() };
+        out__
+    };
+    ok((adt_uuid::uuid_gt(&a, &b) as i64))
 }
 
 pub extern "C-unwind" fn uuid_ne(e__: *mut ErrSlot, a0__: View, a1__: View) -> Ret {
-    unsafe {
-        let a = {
-            let out__: adt_uuid::PgUuid = { *a0__.fixed::<16>() };
-            out__
-        };
-        let b = {
-            let out__: adt_uuid::PgUuid = { *a1__.fixed::<16>() };
-            out__
-        };
-        ok((adt_uuid::uuid_ne(&a, &b) as i64))
-    }
+    let a = {
+        let out__: adt_uuid::PgUuid = { *a0__.fixed::<16>() };
+        out__
+    };
+    let b = {
+        let out__: adt_uuid::PgUuid = { *a1__.fixed::<16>() };
+        out__
+    };
+    ok((adt_uuid::uuid_ne(&a, &b) as i64))
 }
 
 pub extern "C-unwind" fn uuid_cmp(e__: *mut ErrSlot, a0__: View, a1__: View) -> Ret {
-    unsafe {
-        let a = {
-            let out__: adt_uuid::PgUuid = { *a0__.fixed::<16>() };
-            out__
-        };
-        let b = {
-            let out__: adt_uuid::PgUuid = { *a1__.fixed::<16>() };
-            out__
-        };
-        ok((adt_uuid::uuid_internal_cmp(&a, &b) as i64))
-    }
+    let a = {
+        let out__: adt_uuid::PgUuid = { *a0__.fixed::<16>() };
+        out__
+    };
+    let b = {
+        let out__: adt_uuid::PgUuid = { *a1__.fixed::<16>() };
+        out__
+    };
+    ok((adt_uuid::uuid_internal_cmp(&a, &b) as i64))
 }
 
 pub extern "C-unwind" fn uuid_hash(e__: *mut ErrSlot, a0__: View) -> Ret {
-    unsafe {
-        ok((adt_uuid::uuid_hash(&{
-            let out__: adt_uuid::PgUuid = { *a0__.fixed::<16>() };
-            out__
-        }) as i32 as i64))
-    }
+    ok((adt_uuid::uuid_hash(&{
+        let out__: adt_uuid::PgUuid = { *a0__.fixed::<16>() };
+        out__
+    }) as i32 as i64))
 }
 
 pub extern "C-unwind" fn bitgetbit(e__: *mut ErrSlot, a0__: View, a1__: i64) -> Ret {
-    unsafe {
-        let v = (unsafe { ::fmgr::PackedVarlena::from_ptr(a0__.ptr) });
-        let n = (a1__ as i32);
-        ok((match adt_varbit::bitgetbit_core(v.data(), n) {
-            Ok(v__) => v__,
-            Err(err__) => return fail(e__, err__.into()),
-        } as i64))
-    }
+    let v = (unsafe { ::fmgr::PackedVarlena::from_ptr(a0__.ptr) });
+    let n = (a1__ as i32);
+    ok((match adt_varbit::bitgetbit_core(v.data(), n) {
+        Ok(v__) => v__,
+        Err(err__) => return fail(e__, err__.into()),
+    } as i64))
 }
 
 pub extern "C-unwind" fn array_cardinality(e__: *mut ErrSlot, a0__: View) -> Ret {
-    with_scratch(|mcx__| unsafe {
+    with_scratch(|mcx__| {
         let (ndim, dims, _lbs) = match {
-            (|| -> types_error::PgResult< (i32, [i32; arrayfuncs::foundation::MAXDIM], [i32; arrayfuncs::foundation::MAXDIM])> { if let Some(eah) = arrayfuncs::expanded::expanded_array(::datum::Datum::from_usize(a0__.ptr as usize)) { let eah = &*eah; return Ok((eah.ndims, eah.dims, eah.lbound)); } if let Some(img) = {  (|| -> Option<& [u8]> { let p = a0__.ptr; if ((*p & 0x03) != 0) { return None; } Some(core::slice::from_raw_parts(p, arrayfuncs::foundation::varsize_any(p))) })() } { return Ok(arrayfuncs::foundation::read_dims_lbounds(img)); } let img = {  let out__: types_error::PgResult< mcx::PgVec< '_, u8>> = { let p = a0__.ptr; let total = arrayfuncs::foundation::varsize_any(p); let raw = core::slice::from_raw_parts(p, total); detoast_seams::detoast_attr::call(mcx__, raw) }; out__ }?; Ok(arrayfuncs::foundation::read_dims_lbounds(&img)) })()
+            (|| -> types_error::PgResult< (i32, [i32; arrayfuncs::foundation::MAXDIM], [i32; arrayfuncs::foundation::MAXDIM], )> { if let Some(eah) = (unsafe { arrayfuncs::expanded::expanded_array(::datum::Datum::from_usize(a0__.ptr as usize)) }) { let eah = (unsafe { &*eah }); return Ok((eah.ndims, eah.dims, eah.lbound)); } if let Some(img) = {  (|| -> Option<& [u8]> { let p = a0__.ptr; if (unsafe { ((*p & 0x03) != 0) }) { return None; } Some((unsafe { core::slice::from_raw_parts(p, arrayfuncs::foundation::varsize_any(p)) })) })() } { return Ok(arrayfuncs::foundation::read_dims_lbounds(img)); } let img = {  let out__: types_error::PgResult< mcx::PgVec< '_, u8>> = { let p = a0__.ptr; let total = arrayfuncs::foundation::varsize_any(p); let raw = (unsafe { core::slice::from_raw_parts(p, total) }); detoast_seams::detoast_attr::call(mcx__, raw) }; out__ }?; Ok(arrayfuncs::foundation::read_dims_lbounds(&img)) })()
         } {
             Ok(v__) => v__,
             Err(err__) => return fail(e__, err__.into()),
@@ -7606,186 +7069,176 @@ pub extern "C-unwind" fn array_cardinality(e__: *mut ErrSlot, a0__: View) -> Ret
 
 pub extern "C-unwind" fn jsonb_array_length(e__: *mut ErrSlot, a0__: View) -> Ret {
     with_scratch(|mcx__| {
-        unsafe {
-            let jb = match {
-                (|| -> types_error::PgResult<varlena::VarPayload<'_, '_>> {
-                    let p = a0__.ptr;
-                    let image = core::slice::from_raw_parts(p, types_tuple::varatt::varsize_any(p));
-                    if (((image[0] & 0x01) == 0x01) && (image[0] != 0x01)) {
-                        let payload = &image[1..];
-                        let mut v: mcx::PgVec<'_, u8> =
-                            mcx::vec_with_capacity_in(mcx__, (4 + payload.len()))?;
-                        mcx::vec_append_bytes(
-                            &mut v,
-                            &(((4 + payload.len()) as u32) << 2).to_ne_bytes(),
-                        )?;
-                        mcx::vec_append_bytes(&mut v, payload)?;
-                        return Ok(varlena::VarPayload::Detoasted(v));
-                    }
-                    varlena::open_image(mcx__, image)
-                })()
-            } {
+        let jb = match {
+            (|| -> types_error::PgResult<varlena::VarPayload<'_, '_>> {
+                let p = a0__.ptr;
+                let image = (unsafe {
+                    core::slice::from_raw_parts(p, types_tuple::varatt::varsize_any(p))
+                });
+                if (((image[0] & 0x01) == 0x01) && (image[0] != 0x01)) {
+                    let payload = &image[1..];
+                    let mut v: mcx::PgVec<'_, u8> =
+                        mcx::vec_with_capacity_in(mcx__, (4 + payload.len()))?;
+                    mcx::vec_append_bytes(
+                        &mut v,
+                        &(((4 + payload.len()) as u32) << 2).to_ne_bytes(),
+                    )?;
+                    mcx::vec_append_bytes(&mut v, payload)?;
+                    return Ok(varlena::VarPayload::Detoasted(v));
+                }
+                varlena::open_image(mcx__, image)
+            })()
+        } {
+            Ok(v__) => v__,
+            Err(err__) => return fail(e__, err__.into()),
+        };
+        ok(
+            (match adt_jsonb::container::array_length(jb.as_bytes()).map_err(
+                (|p_1__| {
+                    Box::new(
+                        types_error::PgError::error(p_1__)
+                            .with_sqlstate(types_error::ERRCODE_INVALID_PARAMETER_VALUE),
+                    )
+                }),
+            ) {
                 Ok(v__) => v__,
                 Err(err__) => return fail(e__, err__.into()),
-            };
-            ok(
-                (match adt_jsonb::container::array_length(jb.as_bytes()).map_err(
-                    (|p_1__| {
-                        Box::new(
-                            types_error::PgError::error(p_1__)
-                                .with_sqlstate(types_error::ERRCODE_INVALID_PARAMETER_VALUE),
-                        )
-                    }),
-                ) {
-                    Ok(v__) => v__,
-                    Err(err__) => return fail(e__, err__.into()),
-                } as i64),
-            )
-        } // alloc: Cold
+            } as i64),
+        ) // alloc: Cold
     })
 }
 
 pub extern "C-unwind" fn dist_ppoly(e__: *mut ErrSlot, a0__: View, a1__: View) -> Ret {
-    unsafe {
-        let pt = {
-            let out__: types_core::geo::Point =
-                { types_core::geo::Point::from_datum_bytes(a0__.bytes()) };
-            out__
-        };
-        let p = match {
-            (|| -> types_error::PgResult<adt_geo::PolyRef<'_>> {
-                Ok(adt_geo::PolyRef::from_payload({
-                    let out__: types_error::PgResult<&'_ [u8]> =
-                        { Ok((unsafe { ::fmgr::PackedVarlena::from_ptr(a1__.ptr) }).data()) };
-                    out__
-                }?))
-            })()
-        } {
-            Ok(v__) => v__,
-            Err(err__) => return fail(e__, err__.into()),
-        };
-        ok((match adt_geo::proximity::dist_ppoly(&pt, &p) {
-            Ok(v__) => v__,
-            Err(err__) => return fail(e__, err__.into()),
-        }
-        .to_bits() as i64))
+    let pt = {
+        let out__: types_core::geo::Point =
+            { types_core::geo::Point::from_datum_bytes(a0__.bytes()) };
+        out__
+    };
+    let p = match {
+        (|| -> types_error::PgResult<adt_geo::PolyRef<'_>> {
+            Ok(adt_geo::PolyRef::from_payload({
+                let out__: types_error::PgResult<&[u8]> =
+                    { Ok((unsafe { ::fmgr::PackedVarlena::from_ptr(a1__.ptr) }).data()) };
+                out__
+            }?))
+        })()
+    } {
+        Ok(v__) => v__,
+        Err(err__) => return fail(e__, err__.into()),
+    };
+    ok((match adt_geo::proximity::dist_ppoly(&pt, &p) {
+        Ok(v__) => v__,
+        Err(err__) => return fail(e__, err__.into()),
     }
+    .to_bits() as i64))
 }
 
 pub extern "C-unwind" fn numeric_scale(e__: *mut ErrSlot, a0__: View) -> Ret {
-    unsafe {
-        let num = match {
-            (|| -> types_error::PgResult<adt_numeric::Num<'_>> {
-                let payload = { a0__.bytes() };
-                Ok(adt_numeric::Num::from_payload(payload))
-            })()
-        } {
-            Ok(v__) => v__,
-            Err(err__) => return fail(e__, err__.into()),
-        };
-        if num.is_special() {
-            return null_ret();
-        }
-        ok((num.dscale() as i64))
+    let num = match {
+        (|| -> types_error::PgResult<adt_numeric::Num<'_>> {
+            let payload = { a0__.bytes() };
+            Ok(adt_numeric::Num::from_payload(payload))
+        })()
+    } {
+        Ok(v__) => v__,
+        Err(err__) => return fail(e__, err__.into()),
+    };
+    if num.is_special() {
+        return null_ret();
     }
+    ok((num.dscale() as i64))
 }
 
 pub extern "C-unwind" fn dist_cpoint(e__: *mut ErrSlot, a0__: View, a1__: View) -> Ret {
-    unsafe {
-        let a = {
-            let out__: types_core::geo::CIRCLE =
-                { types_core::geo::CIRCLE::from_datum_bytes(a0__.bytes()) };
-            out__
+    let a = {
+        let out__: types_core::geo::CIRCLE =
+            { types_core::geo::CIRCLE::from_datum_bytes(a0__.bytes()) };
+        out__
+    };
+    let b = {
+        let out__: types_core::geo::Point =
+            { types_core::geo::Point::from_datum_bytes(a1__.bytes()) };
+        out__
+    };
+    match {
+        let out__: types_error::PgResult<datum::Datum> = {
+            Ok(datum::Datum::from_f64(
+                match adt_geo::proximity::dist_cpoint(&a, &b) {
+                    Ok(v__) => v__,
+                    Err(err__) => return fail(e__, err__.into()),
+                },
+            ))
         };
-        let b = {
-            let out__: types_core::geo::Point =
-                { types_core::geo::Point::from_datum_bytes(a1__.bytes()) };
-            out__
-        };
-        match {
-            let out__: types_error::PgResult<datum::Datum> = {
-                Ok(datum::Datum::from_f64(
-                    match adt_geo::proximity::dist_cpoint(&a, &b) {
-                        Ok(v__) => v__,
-                        Err(err__) => return fail(e__, err__.into()),
-                    },
-                ))
-            };
-            out__
-        } {
-            Ok(d__) => ok((d__.as_f64().to_bits() as i64)),
-            Err(err__) => fail(e__, err__.into()),
-        }
+        out__
+    } {
+        Ok(d__) => ok((d__.as_f64().to_bits() as i64)),
+        Err(err__) => fail(e__, err__.into()),
     }
 }
 
 pub extern "C-unwind" fn dist_polyp(e__: *mut ErrSlot, a0__: View, a1__: View) -> Ret {
-    unsafe {
-        let p = match {
-            (|| -> types_error::PgResult<adt_geo::PolyRef<'_>> {
-                Ok(adt_geo::PolyRef::from_payload({
-                    let out__: types_error::PgResult<&'_ [u8]> =
-                        { Ok((unsafe { ::fmgr::PackedVarlena::from_ptr(a0__.ptr) }).data()) };
-                    out__
-                }?))
-            })()
-        } {
-            Ok(v__) => v__,
-            Err(err__) => return fail(e__, err__.into()),
-        };
-        let pt = {
-            let out__: types_core::geo::Point =
-                { types_core::geo::Point::from_datum_bytes(a1__.bytes()) };
-            out__
-        };
-        ok((match adt_geo::proximity::dist_polyp(&p, &pt) {
-            Ok(v__) => v__,
-            Err(err__) => return fail(e__, err__.into()),
-        }
-        .to_bits() as i64))
+    let p = match {
+        (|| -> types_error::PgResult<adt_geo::PolyRef<'_>> {
+            Ok(adt_geo::PolyRef::from_payload({
+                let out__: types_error::PgResult<&[u8]> =
+                    { Ok((unsafe { ::fmgr::PackedVarlena::from_ptr(a0__.ptr) }).data()) };
+                out__
+            }?))
+        })()
+    } {
+        Ok(v__) => v__,
+        Err(err__) => return fail(e__, err__.into()),
+    };
+    let pt = {
+        let out__: types_core::geo::Point =
+            { types_core::geo::Point::from_datum_bytes(a1__.bytes()) };
+        out__
+    };
+    ok((match adt_geo::proximity::dist_polyp(&p, &pt) {
+        Ok(v__) => v__,
+        Err(err__) => return fail(e__, err__.into()),
     }
+    .to_bits() as i64))
 }
 
 pub extern "C-unwind" fn timetz_hash_extended(e__: *mut ErrSlot, a0__: View, a1__: i64) -> Ret {
-    unsafe {
-        let tt = {
-            let out__: adt_date::TimeTzADT = {
-                {
-                    let p = a0__.ptr;
-                    adt_date::TimeTzADT {
-                        time: (p as *const i64).read_unaligned(),
-                        zone: (p.add(8) as *const i32).read_unaligned(),
-                    }
+    let tt = {
+        let out__: adt_date::TimeTzADT = {
+            (unsafe {
+                let p = a0__.ptr;
+                adt_date::TimeTzADT {
+                    time: (p as *const i64).read_unaligned(),
+                    zone: (p.add(8) as *const i32).read_unaligned(),
                 }
-            };
-            out__
+            })
         };
-        let seed = (a1__ as u64);
-        let h = (hashfn::hash_bytes_uint32_extended(adt_date::int64_hash_fold(tt.time), seed)
-            ^ hashfn::hash_bytes_uint32_extended((tt.zone as u32), seed));
-        ok((h as i64))
-    }
+        out__
+    };
+    let seed = (a1__ as u64);
+    let h = (hashfn::hash_bytes_uint32_extended(adt_date::int64_hash_fold(tt.time), seed)
+        ^ hashfn::hash_bytes_uint32_extended((tt.zone as u32), seed));
+    ok((h as i64))
 }
 
 pub extern "C-unwind" fn uuid_hash_extended(e__: *mut ErrSlot, a0__: View, a1__: i64) -> Ret {
-    unsafe {
-        let seed = (a1__ as u64);
-        ok((adt_uuid::uuid_hash_extended(
-            &{
-                let out__: adt_uuid::PgUuid = { *a0__.fixed::<16>() };
-                out__
-            },
-            seed,
-        ) as i64))
-    }
+    let seed = (a1__ as u64);
+    ok((adt_uuid::uuid_hash_extended(
+        &{
+            let out__: adt_uuid::PgUuid = { *a0__.fixed::<16>() };
+            out__
+        },
+        seed,
+    ) as i64))
 }
 
 pub extern "C-unwind" fn jsonb_hash_extended(e__: *mut ErrSlot, a0__: View, a1__: i64) -> Ret {
-    with_scratch(|mcx__| unsafe {
+    with_scratch(|mcx__| {
         let jb = match {
             (|| -> types_error::PgResult<varlena::VarPayload<'_, '_>> {
                 let p = a0__.ptr;
-                let image = core::slice::from_raw_parts(p, types_tuple::varatt::varsize_any(p));
+                let image = (unsafe {
+                    core::slice::from_raw_parts(p, types_tuple::varatt::varsize_any(p))
+                });
                 if (((image[0] & 0x01) == 0x01) && (image[0] != 0x01)) {
                     let payload = &image[1..];
                     let mut v: mcx::PgVec<'_, u8> =
@@ -7814,34 +7267,34 @@ pub extern "C-unwind" fn jsonb_hash_extended(e__: *mut ErrSlot, a0__: View, a1__
 }
 
 pub extern "C-unwind" fn interval_hash_extended(e__: *mut ErrSlot, a0__: View, a1__: i64) -> Ret {
-    unsafe {
-        let span64 = (adt_timestamp::interval::interval_cmp_value(&{
-            let out__: adt_datetime::Interval = {
-                {
-                    let p = a0__.ptr;
-                    adt_datetime::Interval {
-                        time: (p as *const i64).read_unaligned(),
-                        day: (p.add(8) as *const i32).read_unaligned(),
-                        month: (p.add(12) as *const i32).read_unaligned(),
-                    }
+    let span64 = (adt_timestamp::interval::interval_cmp_value(&{
+        let out__: adt_datetime::Interval = {
+            (unsafe {
+                let p = a0__.ptr;
+                adt_datetime::Interval {
+                    time: (p as *const i64).read_unaligned(),
+                    day: (p.add(8) as *const i32).read_unaligned(),
+                    month: (p.add(12) as *const i32).read_unaligned(),
                 }
-            };
-            out__
-        }) as i64);
-        ok(
-            (hashfn::hash_bytes_uint32_extended(adt_date::int64_hash_fold(span64), (a1__ as u64))
-                as i64),
-        )
-    }
+            })
+        };
+        out__
+    }) as i64);
+    ok(
+        (hashfn::hash_bytes_uint32_extended(adt_date::int64_hash_fold(span64), (a1__ as u64))
+            as i64),
+    )
 }
 
 pub extern "C-unwind" fn jsonb_int2(e__: *mut ErrSlot, a0__: View) -> Ret {
-    with_scratch(|mcx__| unsafe {
+    with_scratch(|mcx__| {
         let d = {
             let jb = match {
                 (|| -> types_error::PgResult<varlena::VarPayload<'_, '_>> {
                     let p = a0__.ptr;
-                    let image = core::slice::from_raw_parts(p, types_tuple::varatt::varsize_any(p));
+                    let image = (unsafe {
+                        core::slice::from_raw_parts(p, types_tuple::varatt::varsize_any(p))
+                    });
                     if (((image[0] & 0x01) == 0x01) && (image[0] != 0x01)) {
                         let payload = &image[1..];
                         let mut v: mcx::PgVec<'_, u8> =
@@ -7880,12 +7333,14 @@ pub extern "C-unwind" fn jsonb_int2(e__: *mut ErrSlot, a0__: View) -> Ret {
 }
 
 pub extern "C-unwind" fn jsonb_int4(e__: *mut ErrSlot, a0__: View) -> Ret {
-    with_scratch(|mcx__| unsafe {
+    with_scratch(|mcx__| {
         let d = {
             let jb = match {
                 (|| -> types_error::PgResult<varlena::VarPayload<'_, '_>> {
                     let p = a0__.ptr;
-                    let image = core::slice::from_raw_parts(p, types_tuple::varatt::varsize_any(p));
+                    let image = (unsafe {
+                        core::slice::from_raw_parts(p, types_tuple::varatt::varsize_any(p))
+                    });
                     if (((image[0] & 0x01) == 0x01) && (image[0] != 0x01)) {
                         let payload = &image[1..];
                         let mut v: mcx::PgVec<'_, u8> =
@@ -7924,12 +7379,14 @@ pub extern "C-unwind" fn jsonb_int4(e__: *mut ErrSlot, a0__: View) -> Ret {
 }
 
 pub extern "C-unwind" fn jsonb_int8(e__: *mut ErrSlot, a0__: View) -> Ret {
-    with_scratch(|mcx__| unsafe {
+    with_scratch(|mcx__| {
         let d = {
             let jb = match {
                 (|| -> types_error::PgResult<varlena::VarPayload<'_, '_>> {
                     let p = a0__.ptr;
-                    let image = core::slice::from_raw_parts(p, types_tuple::varatt::varsize_any(p));
+                    let image = (unsafe {
+                        core::slice::from_raw_parts(p, types_tuple::varatt::varsize_any(p))
+                    });
                     if (((image[0] & 0x01) == 0x01) && (image[0] != 0x01)) {
                         let payload = &image[1..];
                         let mut v: mcx::PgVec<'_, u8> =
@@ -7968,12 +7425,14 @@ pub extern "C-unwind" fn jsonb_int8(e__: *mut ErrSlot, a0__: View) -> Ret {
 }
 
 pub extern "C-unwind" fn jsonb_float4(e__: *mut ErrSlot, a0__: View) -> Ret {
-    with_scratch(|mcx__| unsafe {
+    with_scratch(|mcx__| {
         let d = {
             let jb = match {
                 (|| -> types_error::PgResult<varlena::VarPayload<'_, '_>> {
                     let p = a0__.ptr;
-                    let image = core::slice::from_raw_parts(p, types_tuple::varatt::varsize_any(p));
+                    let image = (unsafe {
+                        core::slice::from_raw_parts(p, types_tuple::varatt::varsize_any(p))
+                    });
                     if (((image[0] & 0x01) == 0x01) && (image[0] != 0x01)) {
                         let payload = &image[1..];
                         let mut v: mcx::PgVec<'_, u8> =
@@ -8012,228 +7471,214 @@ pub extern "C-unwind" fn jsonb_float4(e__: *mut ErrSlot, a0__: View) -> Ret {
 }
 
 pub extern "C-unwind" fn network_overlap(e__: *mut ErrSlot, a0__: View, a1__: View) -> Ret {
-    unsafe {
-        let a = {
-            let out__: adt_network::InetRef<'_> = {
-                let pv = (unsafe { ::fmgr::PackedVarlena::from_ptr(a0__.ptr) });
-                adt_network::InetRef::from_payload(pv.data())
-            };
-            out__
+    let a = {
+        let out__: adt_network::InetRef<'_> = {
+            let pv = (unsafe { ::fmgr::PackedVarlena::from_ptr(a0__.ptr) });
+            adt_network::InetRef::from_payload(pv.data())
         };
-        let b = {
-            let out__: adt_network::InetRef<'_> = {
-                let pv = (unsafe { ::fmgr::PackedVarlena::from_ptr(a1__.ptr) });
-                adt_network::InetRef::from_payload(pv.data())
-            };
-            out__
+        out__
+    };
+    let b = {
+        let out__: adt_network::InetRef<'_> = {
+            let pv = (unsafe { ::fmgr::PackedVarlena::from_ptr(a1__.ptr) });
+            adt_network::InetRef::from_payload(pv.data())
         };
-        ok((adt_network::network_overlap(a, b) as i64))
-    }
+        out__
+    };
+    ok((adt_network::network_overlap(a, b) as i64))
 }
 
 pub extern "C-unwind" fn jsonb_bool(e__: *mut ErrSlot, a0__: View) -> Ret {
     with_scratch(|mcx__| {
-        unsafe {
-            let d = {
-                let jb = match {
-                    (|| -> types_error::PgResult<varlena::VarPayload<'_, '_>> {
-                        let p = a0__.ptr;
-                        let image =
-                            core::slice::from_raw_parts(p, types_tuple::varatt::varsize_any(p));
-                        if (((image[0] & 0x01) == 0x01) && (image[0] != 0x01)) {
-                            let payload = &image[1..];
-                            let mut v: mcx::PgVec<'_, u8> =
-                                mcx::vec_with_capacity_in(mcx__, (4 + payload.len()))?;
-                            mcx::vec_append_bytes(
-                                &mut v,
-                                &(((4 + payload.len()) as u32) << 2).to_ne_bytes(),
-                            )?;
-                            mcx::vec_append_bytes(&mut v, payload)?;
-                            return Ok(varlena::VarPayload::Detoasted(v));
-                        }
-                        varlena::open_image(mcx__, image)
-                    })()
-                } {
-                    Ok(v__) => v__,
-                    Err(err__) => return fail(e__, err__.into()),
-                };
-                match match adt_jsonb::builtins::cast_scalar(jb.as_bytes(), "boolean") {
-                    Ok(v__) => v__,
-                    Err(err__) => return fail(e__, err__.into()),
-                } {
-                    None => None,
-                    Some(adt_jsonb::container::JsonbItem::Bool(b)) => {
-                        Some(datum::Datum::from_bool(b))
+        let d = {
+            let jb = match {
+                (|| -> types_error::PgResult<varlena::VarPayload<'_, '_>> {
+                    let p = a0__.ptr;
+                    let image = (unsafe {
+                        core::slice::from_raw_parts(p, types_tuple::varatt::varsize_any(p))
+                    });
+                    if (((image[0] & 0x01) == 0x01) && (image[0] != 0x01)) {
+                        let payload = &image[1..];
+                        let mut v: mcx::PgVec<'_, u8> =
+                            mcx::vec_with_capacity_in(mcx__, (4 + payload.len()))?;
+                        mcx::vec_append_bytes(
+                            &mut v,
+                            &(((4 + payload.len()) as u32) << 2).to_ne_bytes(),
+                        )?;
+                        mcx::vec_append_bytes(&mut v, payload)?;
+                        return Ok(varlena::VarPayload::Detoasted(v));
                     }
-                    Some(v) => {
-                        return fail(
-                            e__,
-                            ({
-                                let kind_2__ = {
-                                    let item_1__ = &v;
-                                    let out__: &'static str = {
-                                        match item_1__ {
-                                            adt_jsonb::container::JsonbItem::Null => "null",
-                                            adt_jsonb::container::JsonbItem::String(_) => "string",
-                                            adt_jsonb::container::JsonbItem::Numeric(_) => {
-                                                "numeric"
-                                            }
-                                            adt_jsonb::container::JsonbItem::Bool(_) => "boolean",
-                                            _ => "array or object",
-                                        }
-                                    };
-                                    out__
-                                };
-                                let out__: Box<types_error::PgError> = {
-                                    Box::new(
-                                        types_error::PgError::error(std::format!(
-                                            "cannot cast jsonb {kind} to type {sqltype}",
-                                            kind = kind_2__,
-                                            sqltype = "boolean"
-                                        ))
-                                        .with_sqlstate(
-                                            types_error::ERRCODE_INVALID_PARAMETER_VALUE,
-                                        ),
-                                    )
+                    varlena::open_image(mcx__, image)
+                })()
+            } {
+                Ok(v__) => v__,
+                Err(err__) => return fail(e__, err__.into()),
+            };
+            match match adt_jsonb::builtins::cast_scalar(jb.as_bytes(), "boolean") {
+                Ok(v__) => v__,
+                Err(err__) => return fail(e__, err__.into()),
+            } {
+                None => None,
+                Some(adt_jsonb::container::JsonbItem::Bool(b)) => Some(datum::Datum::from_bool(b)),
+                Some(v) => {
+                    return fail(
+                        e__,
+                        ({
+                            let kind_2__ = {
+                                let item_1__ = &v;
+                                let out__: &'static str = {
+                                    match item_1__ {
+                                        adt_jsonb::container::JsonbItem::Null => "null",
+                                        adt_jsonb::container::JsonbItem::String(_) => "string",
+                                        adt_jsonb::container::JsonbItem::Numeric(_) => "numeric",
+                                        adt_jsonb::container::JsonbItem::Bool(_) => "boolean",
+                                        _ => "array or object",
+                                    }
                                 };
                                 out__
-                            })
-                            .into(),
-                        )
-                    }
+                            };
+                            let out__: Box<types_error::PgError> = {
+                                Box::new(
+                                    types_error::PgError::error(std::format!(
+                                        "cannot cast jsonb {kind} to type {sqltype}",
+                                        kind = kind_2__,
+                                        sqltype = "boolean"
+                                    ))
+                                    .with_sqlstate(types_error::ERRCODE_INVALID_PARAMETER_VALUE),
+                                )
+                            };
+                            out__
+                        })
+                        .into(),
+                    )
                 }
-            };
-            match d {
-                Some(d) => ok((d.as_bool() as i64)),
-                None => null_ret(),
             }
+        };
+        match d {
+            Some(d) => ok((d.as_bool() as i64)),
+            None => null_ret(),
         } // alloc: Cold
     })
 }
 
 pub extern "C-unwind" fn int2int4_sum(e__: *mut ErrSlot, a0__: View) -> Ret {
     with_scratch(|mcx__| {
-        unsafe {
-            let (count, sum) = match {
-                let out__: types_error::PgResult<(i64, i64)> = {
-                    let td = match {
-                        let out__: types_error::PgResult<*mut i64> = {
-                            {
-                                (|| -> types_error::PgResult<*mut i64> {
-                                    let arr = {
-                                        let p = a0__.ptr;
-                                        if (types_tuple::varatt::varatt_is_1b(p)
-                                            && !types_tuple::varatt::varatt_is_1b_e(p))
-                                        {
-                                            let payload_len =
-                                                (types_tuple::varatt::varsize_1b(p) - 1);
-                                            let layout = core::alloc::Layout::from_size_align(
-                                                (payload_len + 4),
-                                                8,
-                                            )
-                                            .expect("transarray layout");
-                                            let raw: core::ptr::NonNull<u8> =
+        let (count, sum) = match {
+            let out__: types_error::PgResult<(i64, i64)> = {
+                let td = match {
+                    let out__: types_error::PgResult<*mut i64> = {
+                        {
+                            (|| -> types_error::PgResult<*mut i64> {
+                                let arr = (unsafe {
+                                    let p = a0__.ptr;
+                                    if (types_tuple::varatt::varatt_is_1b(p)
+                                        && !types_tuple::varatt::varatt_is_1b_e(p))
+                                    {
+                                        let payload_len = (types_tuple::varatt::varsize_1b(p) - 1);
+                                        let layout = core::alloc::Layout::from_size_align(
+                                            (payload_len + 4),
+                                            8,
+                                        )
+                                        .expect("transarray layout");
+                                        let raw: core::ptr::NonNull<u8> =
+                                            mcx::Allocator::allocate(&mcx__, layout)
+                                                .map_err(|_| mcx__.oom(layout.size()))?
+                                                .cast();
+                                        let dst = raw.as_ptr();
+                                        dst.cast::<u32>().write(
+                                            types_tuple::varatt::set_varsize_4b_word(
+                                                ((payload_len + 4) as u32),
+                                            ),
+                                        );
+                                        core::ptr::copy_nonoverlapping(
+                                            p.add(1),
+                                            dst.add(4),
+                                            payload_len,
+                                        );
+                                        dst
+                                    } else {
+                                        if !types_tuple::varatt::varatt_is_4b_u(p) {
+                                            let raw = core::slice::from_raw_parts(
+                                                p,
+                                                types_tuple::varatt::varsize_any(p),
+                                            );
+                                            let flat =
+                                                detoast_seams::detoast_attr::call(mcx__, raw)?;
+                                            let layout =
+                                                core::alloc::Layout::from_size_align(flat.len(), 8)
+                                                    .expect("transarray layout");
+                                            let dst: core::ptr::NonNull<u8> =
                                                 mcx::Allocator::allocate(&mcx__, layout)
                                                     .map_err(|_| mcx__.oom(layout.size()))?
                                                     .cast();
-                                            let dst = raw.as_ptr();
-                                            dst.cast::<u32>().write(
-                                                types_tuple::varatt::set_varsize_4b_word(
-                                                    ((payload_len + 4) as u32),
-                                                ),
-                                            );
                                             core::ptr::copy_nonoverlapping(
-                                                p.add(1),
-                                                dst.add(4),
-                                                payload_len,
+                                                flat.as_ptr(),
+                                                dst.as_ptr(),
+                                                flat.len(),
                                             );
-                                            dst
+                                            dst.as_ptr()
                                         } else {
-                                            if !types_tuple::varatt::varatt_is_4b_u(p) {
-                                                let raw = core::slice::from_raw_parts(
-                                                    p,
-                                                    types_tuple::varatt::varsize_any(p),
-                                                );
-                                                let flat =
-                                                    detoast_seams::detoast_attr::call(mcx__, raw)?;
-                                                let layout = core::alloc::Layout::from_size_align(
-                                                    flat.len(),
-                                                    8,
-                                                )
-                                                .expect("transarray layout");
-                                                let dst: core::ptr::NonNull<u8> =
-                                                    mcx::Allocator::allocate(&mcx__, layout)
-                                                        .map_err(|_| mcx__.oom(layout.size()))?
-                                                        .cast();
-                                                core::ptr::copy_nonoverlapping(
-                                                    flat.as_ptr(),
-                                                    dst.as_ptr(),
-                                                    flat.len(),
-                                                );
-                                                dst.as_ptr()
-                                            } else {
-                                                {
-                                                    p.cast_mut()
-                                                }
+                                            {
+                                                p.cast_mut()
                                             }
                                         }
-                                    };
-                                    debug_assert!(
-                                        (((arr as usize) % 8) == 0),
-                                        "transarray must be MAXALIGNed"
-                                    );
-                                    {
-                                        let size = types_tuple::varatt::varsize_4b(arr);
-                                        let hasnull = (arr.add(8).cast::<i32>().read() != 0);
-                                        if (hasnull || (size != ((24) + 16))) {
-                                            return Err({
-                                                let out__: Box<types_error::PgError> = {
-                                                    Box::new(types_error::PgError::error(
-                                                        "expected 2-element int8 array",
-                                                    ))
-                                                };
-                                                out__
-                                            });
-                                        }
-                                        Ok(arr.add((24)).cast::<i64>())
                                     }
-                                })()
-                            }
-                        };
-                        out__
-                    } {
-                        Ok(v__) => v__,
-                        Err(err__) => return fail(e__, err__.into()),
+                                });
+                                debug_assert!(
+                                    (arr as usize).is_multiple_of(8),
+                                    "transarray must be MAXALIGNed"
+                                );
+                                (unsafe {
+                                    let size = types_tuple::varatt::varsize_4b(arr);
+                                    let hasnull = (arr.add(8).cast::<i32>().read() != 0);
+                                    if (hasnull || (size != ((24) + 16))) {
+                                        return Err({
+                                            let out__: Box<types_error::PgError> = {
+                                                Box::new(types_error::PgError::error(
+                                                    "expected 2-element int8 array",
+                                                ))
+                                            };
+                                            out__
+                                        });
+                                    }
+                                    Ok(arr.add((24)).cast::<i64>())
+                                })
+                            })()
+                        }
                     };
-                    {
-                        let arr = td.cast::<u8>().sub((24));
-                        let ndim = arr.add(4).cast::<i32>().read();
-                        let off = (16 + (8 * (ndim.clamp(0, 4) as usize)));
-                        let slot = |k: usize| {
-                            if ((off + (8 * (k + 1))) <= ((24) + 16)) {
-                                arr.add((off + (8 * k))).cast::<i64>().read_unaligned()
-                            } else {
-                                0
-                            }
-                        };
-                        Ok(((slot)(0), (slot)(1)))
-                    }
+                    out__
+                } {
+                    Ok(v__) => v__,
+                    Err(err__) => return fail(e__, err__.into()),
                 };
-                out__
-            } {
-                Ok(v__) => v__,
-                Err(err__) => return fail(e__, err__.into()),
+                (unsafe {
+                    let arr = td.cast::<u8>().sub((24));
+                    let ndim = arr.add(4).cast::<i32>().read();
+                    let off = (16 + (8 * (ndim.clamp(0, 4) as usize)));
+                    let slot = |k: usize| {
+                        if ((off + (8 * (k + 1))) <= ((24) + 16)) {
+                            arr.add((off + (8 * k))).cast::<i64>().read_unaligned()
+                        } else {
+                            0
+                        }
+                    };
+                    Ok(((slot)(0), (slot)(1)))
+                })
             };
-            if (count == 0) {
-                return null_ret();
-            }
-            ok((sum))
-        } // alloc: Cold
+            out__
+        } {
+            Ok(v__) => v__,
+            Err(err__) => return fail(e__, err__.into()),
+        };
+        if (count == 0) {
+            return null_ret();
+        }
+        ok((sum)) // alloc: Cold
     })
 }
 
 pub extern "C-unwind" fn tsvector_lt(e__: *mut ErrSlot, a0__: View, a1__: View) -> Ret {
-    with_scratch(|mcx__| unsafe {
+    with_scratch(|mcx__| {
         let a = match {
             let out__: types_error::PgResult<adt_tsvector_core::layout::TsVec<'_>> = {
                 let pv = (unsafe { ::fmgr::PackedVarlena::from_ptr(a0__.ptr) });
@@ -8276,7 +7721,7 @@ pub extern "C-unwind" fn tsvector_lt(e__: *mut ErrSlot, a0__: View, a1__: View) 
 }
 
 pub extern "C-unwind" fn tsvector_le(e__: *mut ErrSlot, a0__: View, a1__: View) -> Ret {
-    with_scratch(|mcx__| unsafe {
+    with_scratch(|mcx__| {
         let a = match {
             let out__: types_error::PgResult<adt_tsvector_core::layout::TsVec<'_>> = {
                 let pv = (unsafe { ::fmgr::PackedVarlena::from_ptr(a0__.ptr) });
@@ -8319,7 +7764,7 @@ pub extern "C-unwind" fn tsvector_le(e__: *mut ErrSlot, a0__: View, a1__: View) 
 }
 
 pub extern "C-unwind" fn tsvector_eq(e__: *mut ErrSlot, a0__: View, a1__: View) -> Ret {
-    with_scratch(|mcx__| unsafe {
+    with_scratch(|mcx__| {
         let a = match {
             let out__: types_error::PgResult<adt_tsvector_core::layout::TsVec<'_>> = {
                 let pv = (unsafe { ::fmgr::PackedVarlena::from_ptr(a0__.ptr) });
@@ -8362,7 +7807,7 @@ pub extern "C-unwind" fn tsvector_eq(e__: *mut ErrSlot, a0__: View, a1__: View) 
 }
 
 pub extern "C-unwind" fn tsvector_ne(e__: *mut ErrSlot, a0__: View, a1__: View) -> Ret {
-    with_scratch(|mcx__| unsafe {
+    with_scratch(|mcx__| {
         let a = match {
             let out__: types_error::PgResult<adt_tsvector_core::layout::TsVec<'_>> = {
                 let pv = (unsafe { ::fmgr::PackedVarlena::from_ptr(a0__.ptr) });
@@ -8405,7 +7850,7 @@ pub extern "C-unwind" fn tsvector_ne(e__: *mut ErrSlot, a0__: View, a1__: View) 
 }
 
 pub extern "C-unwind" fn tsvector_ge(e__: *mut ErrSlot, a0__: View, a1__: View) -> Ret {
-    with_scratch(|mcx__| unsafe {
+    with_scratch(|mcx__| {
         let a = match {
             let out__: types_error::PgResult<adt_tsvector_core::layout::TsVec<'_>> = {
                 let pv = (unsafe { ::fmgr::PackedVarlena::from_ptr(a0__.ptr) });
@@ -8448,7 +7893,7 @@ pub extern "C-unwind" fn tsvector_ge(e__: *mut ErrSlot, a0__: View, a1__: View) 
 }
 
 pub extern "C-unwind" fn tsvector_gt(e__: *mut ErrSlot, a0__: View, a1__: View) -> Ret {
-    with_scratch(|mcx__| unsafe {
+    with_scratch(|mcx__| {
         let a = match {
             let out__: types_error::PgResult<adt_tsvector_core::layout::TsVec<'_>> = {
                 let pv = (unsafe { ::fmgr::PackedVarlena::from_ptr(a0__.ptr) });
@@ -8491,7 +7936,7 @@ pub extern "C-unwind" fn tsvector_gt(e__: *mut ErrSlot, a0__: View, a1__: View) 
 }
 
 pub extern "C-unwind" fn tsvector_cmp(e__: *mut ErrSlot, a0__: View, a1__: View) -> Ret {
-    with_scratch(|mcx__| unsafe {
+    with_scratch(|mcx__| {
         let a = match {
             let out__: types_error::PgResult<adt_tsvector_core::layout::TsVec<'_>> = {
                 let pv = (unsafe { ::fmgr::PackedVarlena::from_ptr(a0__.ptr) });
@@ -8534,7 +7979,7 @@ pub extern "C-unwind" fn tsvector_cmp(e__: *mut ErrSlot, a0__: View, a1__: View)
 }
 
 pub extern "C-unwind" fn ts_match_vq(e__: *mut ErrSlot, a0__: View, a1__: View) -> Ret {
-    with_scratch(|mcx__| unsafe {
+    with_scratch(|mcx__| {
         let v = match {
             let out__: types_error::PgResult<adt_tsvector_core::layout::TsVec<'_>> = {
                 let pv = (unsafe { ::fmgr::PackedVarlena::from_ptr(a0__.ptr) });
@@ -8581,7 +8026,7 @@ pub extern "C-unwind" fn ts_match_vq(e__: *mut ErrSlot, a0__: View, a1__: View) 
 }
 
 pub extern "C-unwind" fn ts_match_qv(e__: *mut ErrSlot, a0__: View, a1__: View) -> Ret {
-    with_scratch(|mcx__| unsafe {
+    with_scratch(|mcx__| {
         let q = match {
             let out__: types_error::PgResult<adt_tsvector_core::query::TsQueryRef<'_>> = {
                 let pv = (unsafe { ::fmgr::PackedVarlena::from_ptr(a0__.ptr) });
@@ -8628,7 +8073,7 @@ pub extern "C-unwind" fn ts_match_qv(e__: *mut ErrSlot, a0__: View, a1__: View) 
 }
 
 pub extern "C-unwind" fn tsquery_lt(e__: *mut ErrSlot, a0__: View, a1__: View) -> Ret {
-    with_scratch(|mcx__| unsafe {
+    with_scratch(|mcx__| {
         let a = match {
             let out__: types_error::PgResult<adt_tsvector_core::query::TsQueryRef<'_>> = {
                 let pv = (unsafe { ::fmgr::PackedVarlena::from_ptr(a0__.ptr) });
@@ -8674,7 +8119,7 @@ pub extern "C-unwind" fn tsquery_lt(e__: *mut ErrSlot, a0__: View, a1__: View) -
 }
 
 pub extern "C-unwind" fn tsquery_le(e__: *mut ErrSlot, a0__: View, a1__: View) -> Ret {
-    with_scratch(|mcx__| unsafe {
+    with_scratch(|mcx__| {
         let a = match {
             let out__: types_error::PgResult<adt_tsvector_core::query::TsQueryRef<'_>> = {
                 let pv = (unsafe { ::fmgr::PackedVarlena::from_ptr(a0__.ptr) });
@@ -8720,7 +8165,7 @@ pub extern "C-unwind" fn tsquery_le(e__: *mut ErrSlot, a0__: View, a1__: View) -
 }
 
 pub extern "C-unwind" fn tsquery_eq(e__: *mut ErrSlot, a0__: View, a1__: View) -> Ret {
-    with_scratch(|mcx__| unsafe {
+    with_scratch(|mcx__| {
         let a = match {
             let out__: types_error::PgResult<adt_tsvector_core::query::TsQueryRef<'_>> = {
                 let pv = (unsafe { ::fmgr::PackedVarlena::from_ptr(a0__.ptr) });
@@ -8766,7 +8211,7 @@ pub extern "C-unwind" fn tsquery_eq(e__: *mut ErrSlot, a0__: View, a1__: View) -
 }
 
 pub extern "C-unwind" fn tsquery_ne(e__: *mut ErrSlot, a0__: View, a1__: View) -> Ret {
-    with_scratch(|mcx__| unsafe {
+    with_scratch(|mcx__| {
         let a = match {
             let out__: types_error::PgResult<adt_tsvector_core::query::TsQueryRef<'_>> = {
                 let pv = (unsafe { ::fmgr::PackedVarlena::from_ptr(a0__.ptr) });
@@ -8812,7 +8257,7 @@ pub extern "C-unwind" fn tsquery_ne(e__: *mut ErrSlot, a0__: View, a1__: View) -
 }
 
 pub extern "C-unwind" fn tsquery_ge(e__: *mut ErrSlot, a0__: View, a1__: View) -> Ret {
-    with_scratch(|mcx__| unsafe {
+    with_scratch(|mcx__| {
         let a = match {
             let out__: types_error::PgResult<adt_tsvector_core::query::TsQueryRef<'_>> = {
                 let pv = (unsafe { ::fmgr::PackedVarlena::from_ptr(a0__.ptr) });
@@ -8858,7 +8303,7 @@ pub extern "C-unwind" fn tsquery_ge(e__: *mut ErrSlot, a0__: View, a1__: View) -
 }
 
 pub extern "C-unwind" fn tsquery_gt(e__: *mut ErrSlot, a0__: View, a1__: View) -> Ret {
-    with_scratch(|mcx__| unsafe {
+    with_scratch(|mcx__| {
         let a = match {
             let out__: types_error::PgResult<adt_tsvector_core::query::TsQueryRef<'_>> = {
                 let pv = (unsafe { ::fmgr::PackedVarlena::from_ptr(a0__.ptr) });
@@ -8904,7 +8349,7 @@ pub extern "C-unwind" fn tsquery_gt(e__: *mut ErrSlot, a0__: View, a1__: View) -
 }
 
 pub extern "C-unwind" fn tsquery_cmp(e__: *mut ErrSlot, a0__: View, a1__: View) -> Ret {
-    with_scratch(|mcx__| unsafe {
+    with_scratch(|mcx__| {
         let a = match {
             let out__: types_error::PgResult<adt_tsvector_core::query::TsQueryRef<'_>> = {
                 let pv = (unsafe { ::fmgr::PackedVarlena::from_ptr(a0__.ptr) });
@@ -8950,7 +8395,7 @@ pub extern "C-unwind" fn tsquery_cmp(e__: *mut ErrSlot, a0__: View, a1__: View) 
 }
 
 pub extern "C-unwind" fn tsquery_numnode(e__: *mut ErrSlot, a0__: View) -> Ret {
-    with_scratch(|mcx__| unsafe {
+    with_scratch(|mcx__| {
         let q = match {
             let out__: types_error::PgResult<adt_tsvector_core::query::TsQueryRef<'_>> = {
                 let pv = (unsafe { ::fmgr::PackedVarlena::from_ptr(a0__.ptr) });
@@ -8974,7 +8419,7 @@ pub extern "C-unwind" fn tsquery_numnode(e__: *mut ErrSlot, a0__: View) -> Ret {
 }
 
 pub extern "C-unwind" fn tsq_mcontains(e__: *mut ErrSlot, a0__: View, a1__: View) -> Ret {
-    with_scratch(|mcx__| unsafe {
+    with_scratch(|mcx__| {
         let query = match {
             let out__: types_error::PgResult<adt_tsvector_core::query::TsQueryRef<'_>> = {
                 let pv = (unsafe { ::fmgr::PackedVarlena::from_ptr(a0__.ptr) });
@@ -9021,7 +8466,7 @@ pub extern "C-unwind" fn tsq_mcontains(e__: *mut ErrSlot, a0__: View, a1__: View
 }
 
 pub extern "C-unwind" fn tsq_mcontained(e__: *mut ErrSlot, a0__: View, a1__: View) -> Ret {
-    with_scratch(|mcx__| unsafe {
+    with_scratch(|mcx__| {
         let ex = match {
             let out__: types_error::PgResult<adt_tsvector_core::query::TsQueryRef<'_>> = {
                 let pv = (unsafe { ::fmgr::PackedVarlena::from_ptr(a0__.ptr) });
@@ -9074,7 +8519,7 @@ pub extern "C-unwind" fn ts_rank_wttf(
     a2__: View,
     a3__: i64,
 ) -> Ret {
-    with_scratch(|mcx__| unsafe {
+    with_scratch(|mcx__| {
         let w = match {
             let out__: types_error::PgResult<[f32; adt_tsrank::rank::NUM_WEIGHTS]> = {
                 let pv = (unsafe { ::fmgr::PackedVarlena::from_ptr(a0__.ptr) });
@@ -9200,7 +8645,7 @@ pub extern "C-unwind" fn ts_rank_wttf(
 }
 
 pub extern "C-unwind" fn ts_rank_wtt(e__: *mut ErrSlot, a0__: View, a1__: View, a2__: View) -> Ret {
-    with_scratch(|mcx__| unsafe {
+    with_scratch(|mcx__| {
         let w = match {
             let out__: types_error::PgResult<[f32; adt_tsrank::rank::NUM_WEIGHTS]> = {
                 let pv = (unsafe { ::fmgr::PackedVarlena::from_ptr(a0__.ptr) });
@@ -9329,7 +8774,7 @@ pub extern "C-unwind" fn ts_rank_wtt(e__: *mut ErrSlot, a0__: View, a1__: View, 
 }
 
 pub extern "C-unwind" fn ts_rank_ttf(e__: *mut ErrSlot, a0__: View, a1__: View, a2__: i64) -> Ret {
-    with_scratch(|mcx__| unsafe {
+    with_scratch(|mcx__| {
         let txt = match {
             let out__: types_error::PgResult<adt_tsvector_core::layout::TsVec<'_>> = {
                 let pv = (unsafe { ::fmgr::PackedVarlena::from_ptr(a0__.ptr) });
@@ -9382,7 +8827,7 @@ pub extern "C-unwind" fn ts_rank_ttf(e__: *mut ErrSlot, a0__: View, a1__: View, 
 }
 
 pub extern "C-unwind" fn ts_rank_tt(e__: *mut ErrSlot, a0__: View, a1__: View) -> Ret {
-    with_scratch(|mcx__| unsafe {
+    with_scratch(|mcx__| {
         let txt = match {
             let out__: types_error::PgResult<adt_tsvector_core::layout::TsVec<'_>> = {
                 let pv = (unsafe { ::fmgr::PackedVarlena::from_ptr(a0__.ptr) });
@@ -9440,7 +8885,7 @@ pub extern "C-unwind" fn ts_rankcd_wttf(
     a2__: View,
     a3__: i64,
 ) -> Ret {
-    with_scratch(|mcx__| unsafe {
+    with_scratch(|mcx__| {
         let w = match {
             let out__: types_error::PgResult<[f32; adt_tsrank::rank::NUM_WEIGHTS]> = {
                 let pv = (unsafe { ::fmgr::PackedVarlena::from_ptr(a0__.ptr) });
@@ -9571,7 +9016,7 @@ pub extern "C-unwind" fn ts_rankcd_wtt(
     a1__: View,
     a2__: View,
 ) -> Ret {
-    with_scratch(|mcx__| unsafe {
+    with_scratch(|mcx__| {
         let w = match {
             let out__: types_error::PgResult<[f32; adt_tsrank::rank::NUM_WEIGHTS]> = {
                 let pv = (unsafe { ::fmgr::PackedVarlena::from_ptr(a0__.ptr) });
@@ -9705,7 +9150,7 @@ pub extern "C-unwind" fn ts_rankcd_ttf(
     a1__: View,
     a2__: i64,
 ) -> Ret {
-    with_scratch(|mcx__| unsafe {
+    with_scratch(|mcx__| {
         let txt = match {
             let out__: types_error::PgResult<adt_tsvector_core::layout::TsVec<'_>> = {
                 let pv = (unsafe { ::fmgr::PackedVarlena::from_ptr(a0__.ptr) });
@@ -9758,7 +9203,7 @@ pub extern "C-unwind" fn ts_rankcd_ttf(
 }
 
 pub extern "C-unwind" fn ts_rankcd_tt(e__: *mut ErrSlot, a0__: View, a1__: View) -> Ret {
-    with_scratch(|mcx__| unsafe {
+    with_scratch(|mcx__| {
         let txt = match {
             let out__: types_error::PgResult<adt_tsvector_core::layout::TsVec<'_>> = {
                 let pv = (unsafe { ::fmgr::PackedVarlena::from_ptr(a0__.ptr) });
@@ -9810,7 +9255,7 @@ pub extern "C-unwind" fn ts_rankcd_tt(e__: *mut ErrSlot, a0__: View, a1__: View)
 }
 
 pub extern "C-unwind" fn tsvector_length(e__: *mut ErrSlot, a0__: View) -> Ret {
-    with_scratch(|mcx__| unsafe {
+    with_scratch(|mcx__| {
         let v = match {
             let out__: types_error::PgResult<adt_tsvector_core::layout::TsVec<'_>> = {
                 let pv = (unsafe { ::fmgr::PackedVarlena::from_ptr(a0__.ptr) });
@@ -9834,33 +9279,31 @@ pub extern "C-unwind" fn tsvector_length(e__: *mut ErrSlot, a0__: View) -> Ret {
 }
 
 pub extern "C-unwind" fn numeric_cash(e__: *mut ErrSlot, a0__: View) -> Ret {
-    unsafe {
-        let num = match {
-            (|| -> types_error::PgResult<adt_numeric::Num<'_>> {
-                let payload = { a0__.bytes() };
-                Ok(adt_numeric::Num::from_payload(payload))
-            })()
-        } {
-            Ok(v__) => v__,
-            Err(err__) => return fail(e__, err__.into()),
-        };
-        ok((match adt_cash::numeric_cash(num) {
-            Ok(v__) => v__,
-            Err(err__) => return fail(e__, err__.into()),
-        }))
-    }
+    let num = match {
+        (|| -> types_error::PgResult<adt_numeric::Num<'_>> {
+            let payload = { a0__.bytes() };
+            Ok(adt_numeric::Num::from_payload(payload))
+        })()
+    } {
+        Ok(v__) => v__,
+        Err(err__) => return fail(e__, err__.into()),
+    };
+    ok((match adt_cash::numeric_cash(num) {
+        Ok(v__) => v__,
+        Err(err__) => return fail(e__, err__.into()),
+    }))
 }
 
 pub extern "C-unwind" fn range_empty(e__: *mut ErrSlot, a0__: View) -> Ret {
-    with_scratch(|mcx__| unsafe {
+    with_scratch(|mcx__| {
         let r_v__ = match {
             let out__: types_error::PgResult<adt_rangetypes::builtins::RangeArg<'_>> = {
                 let p = a0__.ptr;
-                let total = types_tuple::varatt::varsize_any(p);
-                let raw = core::slice::from_raw_parts(p, total);
+                let total = (unsafe { types_tuple::varatt::varsize_any(p) });
+                let raw = (unsafe { core::slice::from_raw_parts(p, total) });
                 if ((raw[0] & 0x03) == 0) {
                     Ok(adt_rangetypes::builtins::RangeArg::Borrowed(
-                        core::slice::from_raw_parts(p, total),
+                        (unsafe { core::slice::from_raw_parts(p, total) }),
                     ))
                 } else {
                     Ok(adt_rangetypes::builtins::RangeArg::Owned(
@@ -9881,15 +9324,15 @@ pub extern "C-unwind" fn range_empty(e__: *mut ErrSlot, a0__: View) -> Ret {
 }
 
 pub extern "C-unwind" fn range_lower_inc(e__: *mut ErrSlot, a0__: View) -> Ret {
-    with_scratch(|mcx__| unsafe {
+    with_scratch(|mcx__| {
         let r_v__ = match {
             let out__: types_error::PgResult<adt_rangetypes::builtins::RangeArg<'_>> = {
                 let p = a0__.ptr;
-                let total = types_tuple::varatt::varsize_any(p);
-                let raw = core::slice::from_raw_parts(p, total);
+                let total = (unsafe { types_tuple::varatt::varsize_any(p) });
+                let raw = (unsafe { core::slice::from_raw_parts(p, total) });
                 if ((raw[0] & 0x03) == 0) {
                     Ok(adt_rangetypes::builtins::RangeArg::Borrowed(
-                        core::slice::from_raw_parts(p, total),
+                        (unsafe { core::slice::from_raw_parts(p, total) }),
                     ))
                 } else {
                     Ok(adt_rangetypes::builtins::RangeArg::Owned(
@@ -9913,15 +9356,15 @@ pub extern "C-unwind" fn range_lower_inc(e__: *mut ErrSlot, a0__: View) -> Ret {
 }
 
 pub extern "C-unwind" fn range_upper_inc(e__: *mut ErrSlot, a0__: View) -> Ret {
-    with_scratch(|mcx__| unsafe {
+    with_scratch(|mcx__| {
         let r_v__ = match {
             let out__: types_error::PgResult<adt_rangetypes::builtins::RangeArg<'_>> = {
                 let p = a0__.ptr;
-                let total = types_tuple::varatt::varsize_any(p);
-                let raw = core::slice::from_raw_parts(p, total);
+                let total = (unsafe { types_tuple::varatt::varsize_any(p) });
+                let raw = (unsafe { core::slice::from_raw_parts(p, total) });
                 if ((raw[0] & 0x03) == 0) {
                     Ok(adt_rangetypes::builtins::RangeArg::Borrowed(
-                        core::slice::from_raw_parts(p, total),
+                        (unsafe { core::slice::from_raw_parts(p, total) }),
                     ))
                 } else {
                     Ok(adt_rangetypes::builtins::RangeArg::Owned(
@@ -9945,15 +9388,15 @@ pub extern "C-unwind" fn range_upper_inc(e__: *mut ErrSlot, a0__: View) -> Ret {
 }
 
 pub extern "C-unwind" fn range_lower_inf(e__: *mut ErrSlot, a0__: View) -> Ret {
-    with_scratch(|mcx__| unsafe {
+    with_scratch(|mcx__| {
         let r_v__ = match {
             let out__: types_error::PgResult<adt_rangetypes::builtins::RangeArg<'_>> = {
                 let p = a0__.ptr;
-                let total = types_tuple::varatt::varsize_any(p);
-                let raw = core::slice::from_raw_parts(p, total);
+                let total = (unsafe { types_tuple::varatt::varsize_any(p) });
+                let raw = (unsafe { core::slice::from_raw_parts(p, total) });
                 if ((raw[0] & 0x03) == 0) {
                     Ok(adt_rangetypes::builtins::RangeArg::Borrowed(
-                        core::slice::from_raw_parts(p, total),
+                        (unsafe { core::slice::from_raw_parts(p, total) }),
                     ))
                 } else {
                     Ok(adt_rangetypes::builtins::RangeArg::Owned(
@@ -9977,15 +9420,15 @@ pub extern "C-unwind" fn range_lower_inf(e__: *mut ErrSlot, a0__: View) -> Ret {
 }
 
 pub extern "C-unwind" fn range_upper_inf(e__: *mut ErrSlot, a0__: View) -> Ret {
-    with_scratch(|mcx__| unsafe {
+    with_scratch(|mcx__| {
         let r_v__ = match {
             let out__: types_error::PgResult<adt_rangetypes::builtins::RangeArg<'_>> = {
                 let p = a0__.ptr;
-                let total = types_tuple::varatt::varsize_any(p);
-                let raw = core::slice::from_raw_parts(p, total);
+                let total = (unsafe { types_tuple::varatt::varsize_any(p) });
+                let raw = (unsafe { core::slice::from_raw_parts(p, total) });
                 if ((raw[0] & 0x03) == 0) {
                     Ok(adt_rangetypes::builtins::RangeArg::Borrowed(
-                        core::slice::from_raw_parts(p, total),
+                        (unsafe { core::slice::from_raw_parts(p, total) }),
                     ))
                 } else {
                     Ok(adt_rangetypes::builtins::RangeArg::Owned(
@@ -10009,7 +9452,7 @@ pub extern "C-unwind" fn range_upper_inf(e__: *mut ErrSlot, a0__: View) -> Ret {
 }
 
 pub extern "C-unwind" fn numrange_subdiff(e__: *mut ErrSlot, a0__: View, a1__: View) -> Ret {
-    with_scratch(|mcx__| unsafe {
+    with_scratch(|mcx__| {
         let diff = match fmgr::direct_function_call2_coll_in(
             adt_numeric::builtins::fc_numeric_sub,
             types_core::InvalidOid,
@@ -10033,7 +9476,7 @@ pub extern "C-unwind" fn numrange_subdiff(e__: *mut ErrSlot, a0__: View, a1__: V
 }
 
 pub extern "C-unwind" fn json_array_length(e__: *mut ErrSlot, a0__: View) -> Ret {
-    with_scratch(|mcx__| unsafe {
+    with_scratch(|mcx__| {
         let json = (unsafe { ::fmgr::PackedVarlena::from_ptr(a0__.ptr) });
         ok(
             (match adt_json::funcs::json_array_length(mcx__, json.data()) {
@@ -10045,14 +9488,15 @@ pub extern "C-unwind" fn json_array_length(e__: *mut ErrSlot, a0__: View) -> Ret
 }
 
 pub extern "C-unwind" fn jsonb_ne(e__: *mut ErrSlot, a0__: View, a1__: View) -> Ret {
-    with_scratch(|mcx__| unsafe {
+    with_scratch(|mcx__| {
         ok(((match {
             let out__: types_error::PgResult<i32> = {
                 let a = match {
                     (|| -> types_error::PgResult<varlena::VarPayload<'_, '_>> {
                         let p = a0__.ptr;
-                        let image =
-                            core::slice::from_raw_parts(p, types_tuple::varatt::varsize_any(p));
+                        let image = (unsafe {
+                            core::slice::from_raw_parts(p, types_tuple::varatt::varsize_any(p))
+                        });
                         if (((image[0] & 0x01) == 0x01) && (image[0] != 0x01)) {
                             let payload = &image[1..];
                             let mut v: mcx::PgVec<'_, u8> =
@@ -10073,8 +9517,9 @@ pub extern "C-unwind" fn jsonb_ne(e__: *mut ErrSlot, a0__: View, a1__: View) -> 
                 let b = match {
                     (|| -> types_error::PgResult<varlena::VarPayload<'_, '_>> {
                         let p = a1__.ptr;
-                        let image =
-                            core::slice::from_raw_parts(p, types_tuple::varatt::varsize_any(p));
+                        let image = (unsafe {
+                            core::slice::from_raw_parts(p, types_tuple::varatt::varsize_any(p))
+                        });
                         if (((image[0] & 0x01) == 0x01) && (image[0] != 0x01)) {
                             let payload = &image[1..];
                             let mut v: mcx::PgVec<'_, u8> =
@@ -10103,14 +9548,15 @@ pub extern "C-unwind" fn jsonb_ne(e__: *mut ErrSlot, a0__: View, a1__: View) -> 
 }
 
 pub extern "C-unwind" fn jsonb_lt(e__: *mut ErrSlot, a0__: View, a1__: View) -> Ret {
-    with_scratch(|mcx__| unsafe {
+    with_scratch(|mcx__| {
         ok(((match {
             let out__: types_error::PgResult<i32> = {
                 let a = match {
                     (|| -> types_error::PgResult<varlena::VarPayload<'_, '_>> {
                         let p = a0__.ptr;
-                        let image =
-                            core::slice::from_raw_parts(p, types_tuple::varatt::varsize_any(p));
+                        let image = (unsafe {
+                            core::slice::from_raw_parts(p, types_tuple::varatt::varsize_any(p))
+                        });
                         if (((image[0] & 0x01) == 0x01) && (image[0] != 0x01)) {
                             let payload = &image[1..];
                             let mut v: mcx::PgVec<'_, u8> =
@@ -10131,8 +9577,9 @@ pub extern "C-unwind" fn jsonb_lt(e__: *mut ErrSlot, a0__: View, a1__: View) -> 
                 let b = match {
                     (|| -> types_error::PgResult<varlena::VarPayload<'_, '_>> {
                         let p = a1__.ptr;
-                        let image =
-                            core::slice::from_raw_parts(p, types_tuple::varatt::varsize_any(p));
+                        let image = (unsafe {
+                            core::slice::from_raw_parts(p, types_tuple::varatt::varsize_any(p))
+                        });
                         if (((image[0] & 0x01) == 0x01) && (image[0] != 0x01)) {
                             let payload = &image[1..];
                             let mut v: mcx::PgVec<'_, u8> =
@@ -10161,14 +9608,15 @@ pub extern "C-unwind" fn jsonb_lt(e__: *mut ErrSlot, a0__: View, a1__: View) -> 
 }
 
 pub extern "C-unwind" fn jsonb_gt(e__: *mut ErrSlot, a0__: View, a1__: View) -> Ret {
-    with_scratch(|mcx__| unsafe {
+    with_scratch(|mcx__| {
         ok(((match {
             let out__: types_error::PgResult<i32> = {
                 let a = match {
                     (|| -> types_error::PgResult<varlena::VarPayload<'_, '_>> {
                         let p = a0__.ptr;
-                        let image =
-                            core::slice::from_raw_parts(p, types_tuple::varatt::varsize_any(p));
+                        let image = (unsafe {
+                            core::slice::from_raw_parts(p, types_tuple::varatt::varsize_any(p))
+                        });
                         if (((image[0] & 0x01) == 0x01) && (image[0] != 0x01)) {
                             let payload = &image[1..];
                             let mut v: mcx::PgVec<'_, u8> =
@@ -10189,8 +9637,9 @@ pub extern "C-unwind" fn jsonb_gt(e__: *mut ErrSlot, a0__: View, a1__: View) -> 
                 let b = match {
                     (|| -> types_error::PgResult<varlena::VarPayload<'_, '_>> {
                         let p = a1__.ptr;
-                        let image =
-                            core::slice::from_raw_parts(p, types_tuple::varatt::varsize_any(p));
+                        let image = (unsafe {
+                            core::slice::from_raw_parts(p, types_tuple::varatt::varsize_any(p))
+                        });
                         if (((image[0] & 0x01) == 0x01) && (image[0] != 0x01)) {
                             let payload = &image[1..];
                             let mut v: mcx::PgVec<'_, u8> =
@@ -10219,14 +9668,15 @@ pub extern "C-unwind" fn jsonb_gt(e__: *mut ErrSlot, a0__: View, a1__: View) -> 
 }
 
 pub extern "C-unwind" fn jsonb_le(e__: *mut ErrSlot, a0__: View, a1__: View) -> Ret {
-    with_scratch(|mcx__| unsafe {
+    with_scratch(|mcx__| {
         ok(((match {
             let out__: types_error::PgResult<i32> = {
                 let a = match {
                     (|| -> types_error::PgResult<varlena::VarPayload<'_, '_>> {
                         let p = a0__.ptr;
-                        let image =
-                            core::slice::from_raw_parts(p, types_tuple::varatt::varsize_any(p));
+                        let image = (unsafe {
+                            core::slice::from_raw_parts(p, types_tuple::varatt::varsize_any(p))
+                        });
                         if (((image[0] & 0x01) == 0x01) && (image[0] != 0x01)) {
                             let payload = &image[1..];
                             let mut v: mcx::PgVec<'_, u8> =
@@ -10247,8 +9697,9 @@ pub extern "C-unwind" fn jsonb_le(e__: *mut ErrSlot, a0__: View, a1__: View) -> 
                 let b = match {
                     (|| -> types_error::PgResult<varlena::VarPayload<'_, '_>> {
                         let p = a1__.ptr;
-                        let image =
-                            core::slice::from_raw_parts(p, types_tuple::varatt::varsize_any(p));
+                        let image = (unsafe {
+                            core::slice::from_raw_parts(p, types_tuple::varatt::varsize_any(p))
+                        });
                         if (((image[0] & 0x01) == 0x01) && (image[0] != 0x01)) {
                             let payload = &image[1..];
                             let mut v: mcx::PgVec<'_, u8> =
@@ -10277,14 +9728,15 @@ pub extern "C-unwind" fn jsonb_le(e__: *mut ErrSlot, a0__: View, a1__: View) -> 
 }
 
 pub extern "C-unwind" fn jsonb_ge(e__: *mut ErrSlot, a0__: View, a1__: View) -> Ret {
-    with_scratch(|mcx__| unsafe {
+    with_scratch(|mcx__| {
         ok(((match {
             let out__: types_error::PgResult<i32> = {
                 let a = match {
                     (|| -> types_error::PgResult<varlena::VarPayload<'_, '_>> {
                         let p = a0__.ptr;
-                        let image =
-                            core::slice::from_raw_parts(p, types_tuple::varatt::varsize_any(p));
+                        let image = (unsafe {
+                            core::slice::from_raw_parts(p, types_tuple::varatt::varsize_any(p))
+                        });
                         if (((image[0] & 0x01) == 0x01) && (image[0] != 0x01)) {
                             let payload = &image[1..];
                             let mut v: mcx::PgVec<'_, u8> =
@@ -10305,8 +9757,9 @@ pub extern "C-unwind" fn jsonb_ge(e__: *mut ErrSlot, a0__: View, a1__: View) -> 
                 let b = match {
                     (|| -> types_error::PgResult<varlena::VarPayload<'_, '_>> {
                         let p = a1__.ptr;
-                        let image =
-                            core::slice::from_raw_parts(p, types_tuple::varatt::varsize_any(p));
+                        let image = (unsafe {
+                            core::slice::from_raw_parts(p, types_tuple::varatt::varsize_any(p))
+                        });
                         if (((image[0] & 0x01) == 0x01) && (image[0] != 0x01)) {
                             let payload = &image[1..];
                             let mut v: mcx::PgVec<'_, u8> =
@@ -10335,14 +9788,15 @@ pub extern "C-unwind" fn jsonb_ge(e__: *mut ErrSlot, a0__: View, a1__: View) -> 
 }
 
 pub extern "C-unwind" fn jsonb_eq(e__: *mut ErrSlot, a0__: View, a1__: View) -> Ret {
-    with_scratch(|mcx__| unsafe {
+    with_scratch(|mcx__| {
         ok(((match {
             let out__: types_error::PgResult<i32> = {
                 let a = match {
                     (|| -> types_error::PgResult<varlena::VarPayload<'_, '_>> {
                         let p = a0__.ptr;
-                        let image =
-                            core::slice::from_raw_parts(p, types_tuple::varatt::varsize_any(p));
+                        let image = (unsafe {
+                            core::slice::from_raw_parts(p, types_tuple::varatt::varsize_any(p))
+                        });
                         if (((image[0] & 0x01) == 0x01) && (image[0] != 0x01)) {
                             let payload = &image[1..];
                             let mut v: mcx::PgVec<'_, u8> =
@@ -10363,8 +9817,9 @@ pub extern "C-unwind" fn jsonb_eq(e__: *mut ErrSlot, a0__: View, a1__: View) -> 
                 let b = match {
                     (|| -> types_error::PgResult<varlena::VarPayload<'_, '_>> {
                         let p = a1__.ptr;
-                        let image =
-                            core::slice::from_raw_parts(p, types_tuple::varatt::varsize_any(p));
+                        let image = (unsafe {
+                            core::slice::from_raw_parts(p, types_tuple::varatt::varsize_any(p))
+                        });
                         if (((image[0] & 0x01) == 0x01) && (image[0] != 0x01)) {
                             let payload = &image[1..];
                             let mut v: mcx::PgVec<'_, u8> =
@@ -10393,14 +9848,15 @@ pub extern "C-unwind" fn jsonb_eq(e__: *mut ErrSlot, a0__: View, a1__: View) -> 
 }
 
 pub extern "C-unwind" fn jsonb_cmp(e__: *mut ErrSlot, a0__: View, a1__: View) -> Ret {
-    with_scratch(|mcx__| unsafe {
+    with_scratch(|mcx__| {
         ok((match {
             let out__: types_error::PgResult<i32> = {
                 let a = match {
                     (|| -> types_error::PgResult<varlena::VarPayload<'_, '_>> {
                         let p = a0__.ptr;
-                        let image =
-                            core::slice::from_raw_parts(p, types_tuple::varatt::varsize_any(p));
+                        let image = (unsafe {
+                            core::slice::from_raw_parts(p, types_tuple::varatt::varsize_any(p))
+                        });
                         if (((image[0] & 0x01) == 0x01) && (image[0] != 0x01)) {
                             let payload = &image[1..];
                             let mut v: mcx::PgVec<'_, u8> =
@@ -10421,8 +9877,9 @@ pub extern "C-unwind" fn jsonb_cmp(e__: *mut ErrSlot, a0__: View, a1__: View) ->
                 let b = match {
                     (|| -> types_error::PgResult<varlena::VarPayload<'_, '_>> {
                         let p = a1__.ptr;
-                        let image =
-                            core::slice::from_raw_parts(p, types_tuple::varatt::varsize_any(p));
+                        let image = (unsafe {
+                            core::slice::from_raw_parts(p, types_tuple::varatt::varsize_any(p))
+                        });
                         if (((image[0] & 0x01) == 0x01) && (image[0] != 0x01)) {
                             let payload = &image[1..];
                             let mut v: mcx::PgVec<'_, u8> =
@@ -10451,11 +9908,13 @@ pub extern "C-unwind" fn jsonb_cmp(e__: *mut ErrSlot, a0__: View, a1__: View) ->
 }
 
 pub extern "C-unwind" fn jsonb_hash(e__: *mut ErrSlot, a0__: View) -> Ret {
-    with_scratch(|mcx__| unsafe {
+    with_scratch(|mcx__| {
         let jb = match {
             (|| -> types_error::PgResult<varlena::VarPayload<'_, '_>> {
                 let p = a0__.ptr;
-                let image = core::slice::from_raw_parts(p, types_tuple::varatt::varsize_any(p));
+                let image = (unsafe {
+                    core::slice::from_raw_parts(p, types_tuple::varatt::varsize_any(p))
+                });
                 if (((image[0] & 0x01) == 0x01) && (image[0] != 0x01)) {
                     let payload = &image[1..];
                     let mut v: mcx::PgVec<'_, u8> =
@@ -10485,68 +9944,72 @@ pub extern "C-unwind" fn jsonb_hash(e__: *mut ErrSlot, a0__: View) -> Ret {
 }
 
 pub extern "C-unwind" fn jsonb_contains(e__: *mut ErrSlot, a0__: View, a1__: View) -> Ret {
-    with_scratch(|mcx__| unsafe {
-        {
-            let vi = 0;
-            let ti = 1;
-            let val = match {
-                (|| -> types_error::PgResult<varlena::VarPayload<'_, '_>> {
-                    let p = a0__.ptr;
-                    let image = core::slice::from_raw_parts(p, types_tuple::varatt::varsize_any(p));
-                    if (((image[0] & 0x01) == 0x01) && (image[0] != 0x01)) {
-                        let payload = &image[1..];
-                        let mut v: mcx::PgVec<'_, u8> =
-                            mcx::vec_with_capacity_in(mcx__, (4 + payload.len()))?;
-                        mcx::vec_append_bytes(
-                            &mut v,
-                            &(((4 + payload.len()) as u32) << 2).to_ne_bytes(),
-                        )?;
-                        mcx::vec_append_bytes(&mut v, payload)?;
-                        return Ok(varlena::VarPayload::Detoasted(v));
-                    }
-                    varlena::open_image(mcx__, image)
-                })()
-            } {
+    with_scratch(|mcx__| {
+        let vi = 0;
+        let ti = 1;
+        let val = match {
+            (|| -> types_error::PgResult<varlena::VarPayload<'_, '_>> {
+                let p = a0__.ptr;
+                let image = (unsafe {
+                    core::slice::from_raw_parts(p, types_tuple::varatt::varsize_any(p))
+                });
+                if (((image[0] & 0x01) == 0x01) && (image[0] != 0x01)) {
+                    let payload = &image[1..];
+                    let mut v: mcx::PgVec<'_, u8> =
+                        mcx::vec_with_capacity_in(mcx__, (4 + payload.len()))?;
+                    mcx::vec_append_bytes(
+                        &mut v,
+                        &(((4 + payload.len()) as u32) << 2).to_ne_bytes(),
+                    )?;
+                    mcx::vec_append_bytes(&mut v, payload)?;
+                    return Ok(varlena::VarPayload::Detoasted(v));
+                }
+                varlena::open_image(mcx__, image)
+            })()
+        } {
+            Ok(v__) => v__,
+            Err(err__) => return fail(e__, err__.into()),
+        };
+        let tmpl = match {
+            (|| -> types_error::PgResult<varlena::VarPayload<'_, '_>> {
+                let p = a1__.ptr;
+                let image = (unsafe {
+                    core::slice::from_raw_parts(p, types_tuple::varatt::varsize_any(p))
+                });
+                if (((image[0] & 0x01) == 0x01) && (image[0] != 0x01)) {
+                    let payload = &image[1..];
+                    let mut v: mcx::PgVec<'_, u8> =
+                        mcx::vec_with_capacity_in(mcx__, (4 + payload.len()))?;
+                    mcx::vec_append_bytes(
+                        &mut v,
+                        &(((4 + payload.len()) as u32) << 2).to_ne_bytes(),
+                    )?;
+                    mcx::vec_append_bytes(&mut v, payload)?;
+                    return Ok(varlena::VarPayload::Detoasted(v));
+                }
+                varlena::open_image(mcx__, image)
+            })()
+        } {
+            Ok(v__) => v__,
+            Err(err__) => return fail(e__, err__.into()),
+        };
+        ok(
+            (match adt_jsonb::ops::jsonb_contains(mcx__, val.as_bytes(), tmpl.as_bytes()) {
                 Ok(v__) => v__,
                 Err(err__) => return fail(e__, err__.into()),
-            };
-            let tmpl = match {
-                (|| -> types_error::PgResult<varlena::VarPayload<'_, '_>> {
-                    let p = a1__.ptr;
-                    let image = core::slice::from_raw_parts(p, types_tuple::varatt::varsize_any(p));
-                    if (((image[0] & 0x01) == 0x01) && (image[0] != 0x01)) {
-                        let payload = &image[1..];
-                        let mut v: mcx::PgVec<'_, u8> =
-                            mcx::vec_with_capacity_in(mcx__, (4 + payload.len()))?;
-                        mcx::vec_append_bytes(
-                            &mut v,
-                            &(((4 + payload.len()) as u32) << 2).to_ne_bytes(),
-                        )?;
-                        mcx::vec_append_bytes(&mut v, payload)?;
-                        return Ok(varlena::VarPayload::Detoasted(v));
-                    }
-                    varlena::open_image(mcx__, image)
-                })()
-            } {
-                Ok(v__) => v__,
-                Err(err__) => return fail(e__, err__.into()),
-            };
-            ok(
-                (match adt_jsonb::ops::jsonb_contains(mcx__, val.as_bytes(), tmpl.as_bytes()) {
-                    Ok(v__) => v__,
-                    Err(err__) => return fail(e__, err__.into()),
-                } as i64),
-            )
-        }
+            } as i64),
+        )
     })
 }
 
 pub extern "C-unwind" fn jsonb_exists_any(e__: *mut ErrSlot, a0__: View, a1__: View) -> Ret {
-    with_scratch(|mcx__| unsafe {
+    with_scratch(|mcx__| {
         let jb = match {
             (|| -> types_error::PgResult<varlena::VarPayload<'_, '_>> {
                 let p = a0__.ptr;
-                let image = core::slice::from_raw_parts(p, types_tuple::varatt::varsize_any(p));
+                let image = (unsafe {
+                    core::slice::from_raw_parts(p, types_tuple::varatt::varsize_any(p))
+                });
                 if (((image[0] & 0x01) == 0x01) && (image[0] != 0x01)) {
                     let payload = &image[1..];
                     let mut v: mcx::PgVec<'_, u8> =
@@ -10567,7 +10030,9 @@ pub extern "C-unwind" fn jsonb_exists_any(e__: *mut ErrSlot, a0__: View, a1__: V
         let keys = match {
             (|| -> types_error::PgResult<Option<adt_jsonb::builtins::TextArrayElems<'_>>> {
                 let p = a1__.ptr;
-                let raw = core::slice::from_raw_parts(p, types_tuple::varatt::varsize_any(p));
+                let raw = (unsafe {
+                    core::slice::from_raw_parts(p, types_tuple::varatt::varsize_any(p))
+                });
                 let array: &'_ [u8] = detoast_seams::detoast_attr::call(mcx__, raw)?.leak();
                 {}
                 let (elems, nulls) =
@@ -10589,11 +10054,13 @@ pub extern "C-unwind" fn jsonb_exists_any(e__: *mut ErrSlot, a0__: View, a1__: V
 }
 
 pub extern "C-unwind" fn jsonb_exists_all(e__: *mut ErrSlot, a0__: View, a1__: View) -> Ret {
-    with_scratch(|mcx__| unsafe {
+    with_scratch(|mcx__| {
         let jb = match {
             (|| -> types_error::PgResult<varlena::VarPayload<'_, '_>> {
                 let p = a0__.ptr;
-                let image = core::slice::from_raw_parts(p, types_tuple::varatt::varsize_any(p));
+                let image = (unsafe {
+                    core::slice::from_raw_parts(p, types_tuple::varatt::varsize_any(p))
+                });
                 if (((image[0] & 0x01) == 0x01) && (image[0] != 0x01)) {
                     let payload = &image[1..];
                     let mut v: mcx::PgVec<'_, u8> =
@@ -10614,7 +10081,9 @@ pub extern "C-unwind" fn jsonb_exists_all(e__: *mut ErrSlot, a0__: View, a1__: V
         let keys = match {
             (|| -> types_error::PgResult<Option<adt_jsonb::builtins::TextArrayElems<'_>>> {
                 let p = a1__.ptr;
-                let raw = core::slice::from_raw_parts(p, types_tuple::varatt::varsize_any(p));
+                let raw = (unsafe {
+                    core::slice::from_raw_parts(p, types_tuple::varatt::varsize_any(p))
+                });
                 let array: &'_ [u8] = detoast_seams::detoast_attr::call(mcx__, raw)?.leak();
                 {}
                 let (elems, nulls) =
@@ -10636,220 +10105,206 @@ pub extern "C-unwind" fn jsonb_exists_all(e__: *mut ErrSlot, a0__: View, a1__: V
 }
 
 pub extern "C-unwind" fn jsonb_contained(e__: *mut ErrSlot, a0__: View, a1__: View) -> Ret {
-    with_scratch(|mcx__| unsafe {
-        {
-            let vi = 1;
-            let ti = 0;
-            let val = match {
-                (|| -> types_error::PgResult<varlena::VarPayload<'_, '_>> {
-                    let p = a1__.ptr;
-                    let image = core::slice::from_raw_parts(p, types_tuple::varatt::varsize_any(p));
-                    if (((image[0] & 0x01) == 0x01) && (image[0] != 0x01)) {
-                        let payload = &image[1..];
-                        let mut v: mcx::PgVec<'_, u8> =
-                            mcx::vec_with_capacity_in(mcx__, (4 + payload.len()))?;
-                        mcx::vec_append_bytes(
-                            &mut v,
-                            &(((4 + payload.len()) as u32) << 2).to_ne_bytes(),
-                        )?;
-                        mcx::vec_append_bytes(&mut v, payload)?;
-                        return Ok(varlena::VarPayload::Detoasted(v));
-                    }
-                    varlena::open_image(mcx__, image)
-                })()
-            } {
+    with_scratch(|mcx__| {
+        let vi = 1;
+        let ti = 0;
+        let val = match {
+            (|| -> types_error::PgResult<varlena::VarPayload<'_, '_>> {
+                let p = a1__.ptr;
+                let image = (unsafe {
+                    core::slice::from_raw_parts(p, types_tuple::varatt::varsize_any(p))
+                });
+                if (((image[0] & 0x01) == 0x01) && (image[0] != 0x01)) {
+                    let payload = &image[1..];
+                    let mut v: mcx::PgVec<'_, u8> =
+                        mcx::vec_with_capacity_in(mcx__, (4 + payload.len()))?;
+                    mcx::vec_append_bytes(
+                        &mut v,
+                        &(((4 + payload.len()) as u32) << 2).to_ne_bytes(),
+                    )?;
+                    mcx::vec_append_bytes(&mut v, payload)?;
+                    return Ok(varlena::VarPayload::Detoasted(v));
+                }
+                varlena::open_image(mcx__, image)
+            })()
+        } {
+            Ok(v__) => v__,
+            Err(err__) => return fail(e__, err__.into()),
+        };
+        let tmpl = match {
+            (|| -> types_error::PgResult<varlena::VarPayload<'_, '_>> {
+                let p = a0__.ptr;
+                let image = (unsafe {
+                    core::slice::from_raw_parts(p, types_tuple::varatt::varsize_any(p))
+                });
+                if (((image[0] & 0x01) == 0x01) && (image[0] != 0x01)) {
+                    let payload = &image[1..];
+                    let mut v: mcx::PgVec<'_, u8> =
+                        mcx::vec_with_capacity_in(mcx__, (4 + payload.len()))?;
+                    mcx::vec_append_bytes(
+                        &mut v,
+                        &(((4 + payload.len()) as u32) << 2).to_ne_bytes(),
+                    )?;
+                    mcx::vec_append_bytes(&mut v, payload)?;
+                    return Ok(varlena::VarPayload::Detoasted(v));
+                }
+                varlena::open_image(mcx__, image)
+            })()
+        } {
+            Ok(v__) => v__,
+            Err(err__) => return fail(e__, err__.into()),
+        };
+        ok(
+            (match adt_jsonb::ops::jsonb_contains(mcx__, val.as_bytes(), tmpl.as_bytes()) {
                 Ok(v__) => v__,
                 Err(err__) => return fail(e__, err__.into()),
-            };
-            let tmpl = match {
-                (|| -> types_error::PgResult<varlena::VarPayload<'_, '_>> {
-                    let p = a0__.ptr;
-                    let image = core::slice::from_raw_parts(p, types_tuple::varatt::varsize_any(p));
-                    if (((image[0] & 0x01) == 0x01) && (image[0] != 0x01)) {
-                        let payload = &image[1..];
-                        let mut v: mcx::PgVec<'_, u8> =
-                            mcx::vec_with_capacity_in(mcx__, (4 + payload.len()))?;
-                        mcx::vec_append_bytes(
-                            &mut v,
-                            &(((4 + payload.len()) as u32) << 2).to_ne_bytes(),
-                        )?;
-                        mcx::vec_append_bytes(&mut v, payload)?;
-                        return Ok(varlena::VarPayload::Detoasted(v));
-                    }
-                    varlena::open_image(mcx__, image)
-                })()
-            } {
-                Ok(v__) => v__,
-                Err(err__) => return fail(e__, err__.into()),
-            };
-            ok(
-                (match adt_jsonb::ops::jsonb_contains(mcx__, val.as_bytes(), tmpl.as_bytes()) {
-                    Ok(v__) => v__,
-                    Err(err__) => return fail(e__, err__.into()),
-                } as i64),
-            )
-        }
+            } as i64),
+        )
     })
 }
 
 pub extern "C-unwind" fn inet_same_family(e__: *mut ErrSlot, a0__: View, a1__: View) -> Ret {
-    unsafe {
-        let a = {
-            let out__: adt_network::InetRef<'_> = {
-                let pv = (unsafe { ::fmgr::PackedVarlena::from_ptr(a0__.ptr) });
-                adt_network::InetRef::from_payload(pv.data())
-            };
-            out__
+    let a = {
+        let out__: adt_network::InetRef<'_> = {
+            let pv = (unsafe { ::fmgr::PackedVarlena::from_ptr(a0__.ptr) });
+            adt_network::InetRef::from_payload(pv.data())
         };
-        let b = {
-            let out__: adt_network::InetRef<'_> = {
-                let pv = (unsafe { ::fmgr::PackedVarlena::from_ptr(a1__.ptr) });
-                adt_network::InetRef::from_payload(pv.data())
-            };
-            out__
+        out__
+    };
+    let b = {
+        let out__: adt_network::InetRef<'_> = {
+            let pv = (unsafe { ::fmgr::PackedVarlena::from_ptr(a1__.ptr) });
+            adt_network::InetRef::from_payload(pv.data())
         };
-        ok((adt_network::inet_same_family(a, b) as i64))
-    }
+        out__
+    };
+    ok((adt_network::inet_same_family(a, b) as i64))
 }
 
 pub extern "C-unwind" fn macaddr8_eq(e__: *mut ErrSlot, a0__: View, a1__: View) -> Ret {
-    unsafe {
-        let a = {
-            let out__: adt_mac8::MacAddr8 = {
-                let b = a0__.bytes();
-                adt_mac8::MacAddr8::from_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]])
-            };
-            out__
+    let a = {
+        let out__: adt_mac8::MacAddr8 = {
+            let b = a0__.bytes();
+            adt_mac8::MacAddr8::from_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]])
         };
-        let b = {
-            let out__: adt_mac8::MacAddr8 = {
-                let b = a1__.bytes();
-                adt_mac8::MacAddr8::from_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]])
-            };
-            out__
+        out__
+    };
+    let b = {
+        let out__: adt_mac8::MacAddr8 = {
+            let b = a1__.bytes();
+            adt_mac8::MacAddr8::from_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]])
         };
-        ok((adt_mac8::macaddr8_eq(&a, &b) as i64))
-    }
+        out__
+    };
+    ok((adt_mac8::macaddr8_eq(&a, &b) as i64))
 }
 
 pub extern "C-unwind" fn macaddr8_lt(e__: *mut ErrSlot, a0__: View, a1__: View) -> Ret {
-    unsafe {
-        let a = {
-            let out__: adt_mac8::MacAddr8 = {
-                let b = a0__.bytes();
-                adt_mac8::MacAddr8::from_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]])
-            };
-            out__
+    let a = {
+        let out__: adt_mac8::MacAddr8 = {
+            let b = a0__.bytes();
+            adt_mac8::MacAddr8::from_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]])
         };
-        let b = {
-            let out__: adt_mac8::MacAddr8 = {
-                let b = a1__.bytes();
-                adt_mac8::MacAddr8::from_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]])
-            };
-            out__
+        out__
+    };
+    let b = {
+        let out__: adt_mac8::MacAddr8 = {
+            let b = a1__.bytes();
+            adt_mac8::MacAddr8::from_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]])
         };
-        ok((adt_mac8::macaddr8_lt(&a, &b) as i64))
-    }
+        out__
+    };
+    ok((adt_mac8::macaddr8_lt(&a, &b) as i64))
 }
 
 pub extern "C-unwind" fn macaddr8_le(e__: *mut ErrSlot, a0__: View, a1__: View) -> Ret {
-    unsafe {
-        let a = {
-            let out__: adt_mac8::MacAddr8 = {
-                let b = a0__.bytes();
-                adt_mac8::MacAddr8::from_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]])
-            };
-            out__
+    let a = {
+        let out__: adt_mac8::MacAddr8 = {
+            let b = a0__.bytes();
+            adt_mac8::MacAddr8::from_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]])
         };
-        let b = {
-            let out__: adt_mac8::MacAddr8 = {
-                let b = a1__.bytes();
-                adt_mac8::MacAddr8::from_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]])
-            };
-            out__
+        out__
+    };
+    let b = {
+        let out__: adt_mac8::MacAddr8 = {
+            let b = a1__.bytes();
+            adt_mac8::MacAddr8::from_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]])
         };
-        ok((adt_mac8::macaddr8_le(&a, &b) as i64))
-    }
+        out__
+    };
+    ok((adt_mac8::macaddr8_le(&a, &b) as i64))
 }
 
 pub extern "C-unwind" fn macaddr8_gt(e__: *mut ErrSlot, a0__: View, a1__: View) -> Ret {
-    unsafe {
-        let a = {
-            let out__: adt_mac8::MacAddr8 = {
-                let b = a0__.bytes();
-                adt_mac8::MacAddr8::from_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]])
-            };
-            out__
+    let a = {
+        let out__: adt_mac8::MacAddr8 = {
+            let b = a0__.bytes();
+            adt_mac8::MacAddr8::from_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]])
         };
-        let b = {
-            let out__: adt_mac8::MacAddr8 = {
-                let b = a1__.bytes();
-                adt_mac8::MacAddr8::from_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]])
-            };
-            out__
+        out__
+    };
+    let b = {
+        let out__: adt_mac8::MacAddr8 = {
+            let b = a1__.bytes();
+            adt_mac8::MacAddr8::from_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]])
         };
-        ok((adt_mac8::macaddr8_gt(&a, &b) as i64))
-    }
+        out__
+    };
+    ok((adt_mac8::macaddr8_gt(&a, &b) as i64))
 }
 
 pub extern "C-unwind" fn macaddr8_ge(e__: *mut ErrSlot, a0__: View, a1__: View) -> Ret {
-    unsafe {
-        let a = {
-            let out__: adt_mac8::MacAddr8 = {
-                let b = a0__.bytes();
-                adt_mac8::MacAddr8::from_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]])
-            };
-            out__
+    let a = {
+        let out__: adt_mac8::MacAddr8 = {
+            let b = a0__.bytes();
+            adt_mac8::MacAddr8::from_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]])
         };
-        let b = {
-            let out__: adt_mac8::MacAddr8 = {
-                let b = a1__.bytes();
-                adt_mac8::MacAddr8::from_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]])
-            };
-            out__
+        out__
+    };
+    let b = {
+        let out__: adt_mac8::MacAddr8 = {
+            let b = a1__.bytes();
+            adt_mac8::MacAddr8::from_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]])
         };
-        ok((adt_mac8::macaddr8_ge(&a, &b) as i64))
-    }
+        out__
+    };
+    ok((adt_mac8::macaddr8_ge(&a, &b) as i64))
 }
 
 pub extern "C-unwind" fn macaddr8_ne(e__: *mut ErrSlot, a0__: View, a1__: View) -> Ret {
-    unsafe {
-        let a = {
-            let out__: adt_mac8::MacAddr8 = {
-                let b = a0__.bytes();
-                adt_mac8::MacAddr8::from_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]])
-            };
-            out__
+    let a = {
+        let out__: adt_mac8::MacAddr8 = {
+            let b = a0__.bytes();
+            adt_mac8::MacAddr8::from_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]])
         };
-        let b = {
-            let out__: adt_mac8::MacAddr8 = {
-                let b = a1__.bytes();
-                adt_mac8::MacAddr8::from_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]])
-            };
-            out__
+        out__
+    };
+    let b = {
+        let out__: adt_mac8::MacAddr8 = {
+            let b = a1__.bytes();
+            adt_mac8::MacAddr8::from_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]])
         };
-        ok((adt_mac8::macaddr8_ne(&a, &b) as i64))
-    }
+        out__
+    };
+    ok((adt_mac8::macaddr8_ne(&a, &b) as i64))
 }
 
 pub extern "C-unwind" fn macaddr8_cmp(e__: *mut ErrSlot, a0__: View, a1__: View) -> Ret {
-    unsafe {
-        let a = {
-            let out__: adt_mac8::MacAddr8 = {
-                let b = a0__.bytes();
-                adt_mac8::MacAddr8::from_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]])
-            };
-            out__
+    let a = {
+        let out__: adt_mac8::MacAddr8 = {
+            let b = a0__.bytes();
+            adt_mac8::MacAddr8::from_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]])
         };
-        let b = {
-            let out__: adt_mac8::MacAddr8 = {
-                let b = a1__.bytes();
-                adt_mac8::MacAddr8::from_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]])
-            };
-            out__
+        out__
+    };
+    let b = {
+        let out__: adt_mac8::MacAddr8 = {
+            let b = a1__.bytes();
+            adt_mac8::MacAddr8::from_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]])
         };
-        ok((adt_mac8::macaddr8_cmp(&a, &b) as i64))
-    }
+        out__
+    };
+    ok((adt_mac8::macaddr8_cmp(&a, &b) as i64))
 }
 
 pub extern "C-unwind" fn in_range_date_interval(
@@ -10860,39 +10315,37 @@ pub extern "C-unwind" fn in_range_date_interval(
     a3__: i64,
     a4__: i64,
 ) -> Ret {
-    unsafe {
-        let offset = {
-            let out__: adt_datetime::Interval = {
-                {
-                    let p = a2__.ptr;
-                    adt_datetime::Interval {
-                        time: (p as *const i64).read_unaligned(),
-                        day: (p.add(8) as *const i32).read_unaligned(),
-                        month: (p.add(12) as *const i32).read_unaligned(),
-                    }
+    let offset = {
+        let out__: adt_datetime::Interval = {
+            (unsafe {
+                let p = a2__.ptr;
+                adt_datetime::Interval {
+                    time: (p as *const i64).read_unaligned(),
+                    day: (p.add(8) as *const i32).read_unaligned(),
+                    month: (p.add(12) as *const i32).read_unaligned(),
                 }
-            };
-            out__
+            })
         };
-        let val = match adt_date::date2timestamp((a0__ as i32)) {
-            Ok(v__) => v__,
-            Err(err__) => return fail(e__, err__.into()),
-        };
-        let base = match adt_date::date2timestamp((a1__ as i32)) {
-            Ok(v__) => v__,
-            Err(err__) => return fail(e__, err__.into()),
-        };
-        ok((match adt_timestamp::interval::in_range_timestamp_interval(
-            val,
-            base,
-            &offset,
-            (a3__ != 0),
-            (a4__ != 0),
-        ) {
-            Ok(v__) => v__,
-            Err(err__) => return fail(e__, err__.into()),
-        } as i64))
-    }
+        out__
+    };
+    let val = match adt_date::date2timestamp((a0__ as i32)) {
+        Ok(v__) => v__,
+        Err(err__) => return fail(e__, err__.into()),
+    };
+    let base = match adt_date::date2timestamp((a1__ as i32)) {
+        Ok(v__) => v__,
+        Err(err__) => return fail(e__, err__.into()),
+    };
+    ok((match adt_timestamp::interval::in_range_timestamp_interval(
+        val,
+        base,
+        &offset,
+        (a3__ != 0),
+        (a4__ != 0),
+    ) {
+        Ok(v__) => v__,
+        Err(err__) => return fail(e__, err__.into()),
+    } as i64))
 }
 
 pub extern "C-unwind" fn in_range_timestamp_interval(
@@ -10903,31 +10356,29 @@ pub extern "C-unwind" fn in_range_timestamp_interval(
     a3__: i64,
     a4__: i64,
 ) -> Ret {
-    unsafe {
-        let offset = {
-            let out__: adt_datetime::Interval = {
-                {
-                    let p = a2__.ptr;
-                    adt_datetime::Interval {
-                        time: (p as *const i64).read_unaligned(),
-                        day: (p.add(8) as *const i32).read_unaligned(),
-                        month: (p.add(12) as *const i32).read_unaligned(),
-                    }
+    let offset = {
+        let out__: adt_datetime::Interval = {
+            (unsafe {
+                let p = a2__.ptr;
+                adt_datetime::Interval {
+                    time: (p as *const i64).read_unaligned(),
+                    day: (p.add(8) as *const i32).read_unaligned(),
+                    month: (p.add(12) as *const i32).read_unaligned(),
                 }
-            };
-            out__
+            })
         };
-        ok((match adt_timestamp::interval::in_range_timestamp_interval(
-            a0__,
-            a1__,
-            &offset,
-            (a3__ != 0),
-            (a4__ != 0),
-        ) {
-            Ok(v__) => v__,
-            Err(err__) => return fail(e__, err__.into()),
-        } as i64))
-    }
+        out__
+    };
+    ok((match adt_timestamp::interval::in_range_timestamp_interval(
+        a0__,
+        a1__,
+        &offset,
+        (a3__ != 0),
+        (a4__ != 0),
+    ) {
+        Ok(v__) => v__,
+        Err(err__) => return fail(e__, err__.into()),
+    } as i64))
 }
 
 pub extern "C-unwind" fn in_range_timestamptz_interval(
@@ -10938,33 +10389,31 @@ pub extern "C-unwind" fn in_range_timestamptz_interval(
     a3__: i64,
     a4__: i64,
 ) -> Ret {
-    unsafe {
-        let offset = {
-            let out__: adt_datetime::Interval = {
-                {
-                    let p = a2__.ptr;
-                    adt_datetime::Interval {
-                        time: (p as *const i64).read_unaligned(),
-                        day: (p.add(8) as *const i32).read_unaligned(),
-                        month: (p.add(12) as *const i32).read_unaligned(),
-                    }
+    let offset = {
+        let out__: adt_datetime::Interval = {
+            (unsafe {
+                let p = a2__.ptr;
+                adt_datetime::Interval {
+                    time: (p as *const i64).read_unaligned(),
+                    day: (p.add(8) as *const i32).read_unaligned(),
+                    month: (p.add(12) as *const i32).read_unaligned(),
                 }
-            };
-            out__
+            })
         };
-        ok(
-            (match adt_timestamp::interval::in_range_timestamptz_interval(
-                a0__,
-                a1__,
-                &offset,
-                (a3__ != 0),
-                (a4__ != 0),
-            ) {
-                Ok(v__) => v__,
-                Err(err__) => return fail(e__, err__.into()),
-            } as i64),
-        )
-    }
+        out__
+    };
+    ok(
+        (match adt_timestamp::interval::in_range_timestamptz_interval(
+            a0__,
+            a1__,
+            &offset,
+            (a3__ != 0),
+            (a4__ != 0),
+        ) {
+            Ok(v__) => v__,
+            Err(err__) => return fail(e__, err__.into()),
+        } as i64),
+    )
 }
 
 pub extern "C-unwind" fn in_range_interval_interval(
@@ -10975,57 +10424,55 @@ pub extern "C-unwind" fn in_range_interval_interval(
     a3__: i64,
     a4__: i64,
 ) -> Ret {
-    unsafe {
-        let val = {
-            let out__: adt_datetime::Interval = {
-                {
-                    let p = a0__.ptr;
-                    adt_datetime::Interval {
-                        time: (p as *const i64).read_unaligned(),
-                        day: (p.add(8) as *const i32).read_unaligned(),
-                        month: (p.add(12) as *const i32).read_unaligned(),
-                    }
+    let val = {
+        let out__: adt_datetime::Interval = {
+            (unsafe {
+                let p = a0__.ptr;
+                adt_datetime::Interval {
+                    time: (p as *const i64).read_unaligned(),
+                    day: (p.add(8) as *const i32).read_unaligned(),
+                    month: (p.add(12) as *const i32).read_unaligned(),
                 }
-            };
-            out__
+            })
         };
-        let base = {
-            let out__: adt_datetime::Interval = {
-                {
-                    let p = a1__.ptr;
-                    adt_datetime::Interval {
-                        time: (p as *const i64).read_unaligned(),
-                        day: (p.add(8) as *const i32).read_unaligned(),
-                        month: (p.add(12) as *const i32).read_unaligned(),
-                    }
+        out__
+    };
+    let base = {
+        let out__: adt_datetime::Interval = {
+            (unsafe {
+                let p = a1__.ptr;
+                adt_datetime::Interval {
+                    time: (p as *const i64).read_unaligned(),
+                    day: (p.add(8) as *const i32).read_unaligned(),
+                    month: (p.add(12) as *const i32).read_unaligned(),
                 }
-            };
-            out__
+            })
         };
-        let offset = {
-            let out__: adt_datetime::Interval = {
-                {
-                    let p = a2__.ptr;
-                    adt_datetime::Interval {
-                        time: (p as *const i64).read_unaligned(),
-                        day: (p.add(8) as *const i32).read_unaligned(),
-                        month: (p.add(12) as *const i32).read_unaligned(),
-                    }
+        out__
+    };
+    let offset = {
+        let out__: adt_datetime::Interval = {
+            (unsafe {
+                let p = a2__.ptr;
+                adt_datetime::Interval {
+                    time: (p as *const i64).read_unaligned(),
+                    day: (p.add(8) as *const i32).read_unaligned(),
+                    month: (p.add(12) as *const i32).read_unaligned(),
                 }
-            };
-            out__
+            })
         };
-        ok((match adt_timestamp::interval::in_range_interval_interval(
-            &val,
-            &base,
-            &offset,
-            (a3__ != 0),
-            (a4__ != 0),
-        ) {
-            Ok(v__) => v__,
-            Err(err__) => return fail(e__, err__.into()),
-        } as i64))
-    }
+        out__
+    };
+    ok((match adt_timestamp::interval::in_range_interval_interval(
+        &val,
+        &base,
+        &offset,
+        (a3__ != 0),
+        (a4__ != 0),
+    ) {
+        Ok(v__) => v__,
+        Err(err__) => return fail(e__, err__.into()),
+    } as i64))
 }
 
 pub extern "C-unwind" fn in_range_time_interval(
@@ -11036,53 +10483,49 @@ pub extern "C-unwind" fn in_range_time_interval(
     a3__: i64,
     a4__: i64,
 ) -> Ret {
-    unsafe {
-        let val = a0__;
-        let base = a1__;
-        let offset = {
-            let out__: adt_datetime::Interval = {
-                {
-                    let p = a2__.ptr;
-                    adt_datetime::Interval {
-                        time: (p as *const i64).read_unaligned(),
-                        day: (p.add(8) as *const i32).read_unaligned(),
-                        month: (p.add(12) as *const i32).read_unaligned(),
-                    }
+    let val = a0__;
+    let base = a1__;
+    let offset = {
+        let out__: adt_datetime::Interval = {
+            (unsafe {
+                let p = a2__.ptr;
+                adt_datetime::Interval {
+                    time: (p as *const i64).read_unaligned(),
+                    day: (p.add(8) as *const i32).read_unaligned(),
+                    month: (p.add(12) as *const i32).read_unaligned(),
                 }
-            };
-            out__
+            })
         };
-        let sub = (a3__ != 0);
-        let less = (a4__ != 0);
-        if (offset.time < 0) {
-            return fail(
-                e__,
-                ({
-                    let out__: Box<types_error::PgError> = {
-                        Box::new(
-                            types_error::PgError::error(
-                                "invalid preceding or following size in window function",
-                            )
-                            .with_sqlstate(
-                                types_error::ERRCODE_INVALID_PRECEDING_OR_FOLLOWING_SIZE,
-                            ),
+        out__
+    };
+    let sub = (a3__ != 0);
+    let less = (a4__ != 0);
+    if (offset.time < 0) {
+        return fail(
+            e__,
+            ({
+                let out__: Box<types_error::PgError> = {
+                    Box::new(
+                        types_error::PgError::error(
+                            "invalid preceding or following size in window function",
                         )
-                    };
-                    out__
-                })
-                .into(),
-            );
+                        .with_sqlstate(types_error::ERRCODE_INVALID_PRECEDING_OR_FOLLOWING_SIZE),
+                    )
+                };
+                out__
+            })
+            .into(),
+        );
+    }
+    let sum = if sub {
+        (base - offset.time)
+    } else {
+        match base.checked_add(offset.time) {
+            Some(s) => s,
+            None => return ok((less as i64)),
         }
-        let sum = if sub {
-            (base - offset.time)
-        } else {
-            match base.checked_add(offset.time) {
-                Some(s) => s,
-                None => return ok((less as i64)),
-            }
-        };
-        ok((if less { (val <= sum) } else { (val >= sum) } as i64))
-    } // alloc: Cold
+    };
+    ok((if less { (val <= sum) } else { (val >= sum) } as i64)) // alloc: Cold
 }
 
 pub extern "C-unwind" fn in_range_timetz_interval(
@@ -11093,80 +10536,76 @@ pub extern "C-unwind" fn in_range_timetz_interval(
     a3__: i64,
     a4__: i64,
 ) -> Ret {
-    unsafe {
-        let val = {
-            let out__: adt_date::TimeTzADT = {
-                {
-                    let p = a0__.ptr;
-                    adt_date::TimeTzADT {
-                        time: (p as *const i64).read_unaligned(),
-                        zone: (p.add(8) as *const i32).read_unaligned(),
-                    }
+    let val = {
+        let out__: adt_date::TimeTzADT = {
+            (unsafe {
+                let p = a0__.ptr;
+                adt_date::TimeTzADT {
+                    time: (p as *const i64).read_unaligned(),
+                    zone: (p.add(8) as *const i32).read_unaligned(),
                 }
-            };
-            out__
+            })
         };
-        let base = {
-            let out__: adt_date::TimeTzADT = {
-                {
-                    let p = a1__.ptr;
-                    adt_date::TimeTzADT {
-                        time: (p as *const i64).read_unaligned(),
-                        zone: (p.add(8) as *const i32).read_unaligned(),
-                    }
+        out__
+    };
+    let base = {
+        let out__: adt_date::TimeTzADT = {
+            (unsafe {
+                let p = a1__.ptr;
+                adt_date::TimeTzADT {
+                    time: (p as *const i64).read_unaligned(),
+                    zone: (p.add(8) as *const i32).read_unaligned(),
                 }
-            };
-            out__
+            })
         };
-        let offset = {
-            let out__: adt_datetime::Interval = {
-                {
-                    let p = a2__.ptr;
-                    adt_datetime::Interval {
-                        time: (p as *const i64).read_unaligned(),
-                        day: (p.add(8) as *const i32).read_unaligned(),
-                        month: (p.add(12) as *const i32).read_unaligned(),
-                    }
+        out__
+    };
+    let offset = {
+        let out__: adt_datetime::Interval = {
+            (unsafe {
+                let p = a2__.ptr;
+                adt_datetime::Interval {
+                    time: (p as *const i64).read_unaligned(),
+                    day: (p.add(8) as *const i32).read_unaligned(),
+                    month: (p.add(12) as *const i32).read_unaligned(),
                 }
-            };
-            out__
+            })
         };
-        let sub = (a3__ != 0);
-        let less = (a4__ != 0);
-        if (offset.time < 0) {
-            return fail(
-                e__,
-                ({
-                    let out__: Box<types_error::PgError> = {
-                        Box::new(
-                            types_error::PgError::error(
-                                "invalid preceding or following size in window function",
-                            )
-                            .with_sqlstate(
-                                types_error::ERRCODE_INVALID_PRECEDING_OR_FOLLOWING_SIZE,
-                            ),
+        out__
+    };
+    let sub = (a3__ != 0);
+    let less = (a4__ != 0);
+    if (offset.time < 0) {
+        return fail(
+            e__,
+            ({
+                let out__: Box<types_error::PgError> = {
+                    Box::new(
+                        types_error::PgError::error(
+                            "invalid preceding or following size in window function",
                         )
-                    };
-                    out__
-                })
-                .into(),
-            );
+                        .with_sqlstate(types_error::ERRCODE_INVALID_PRECEDING_OR_FOLLOWING_SIZE),
+                    )
+                };
+                out__
+            })
+            .into(),
+        );
+    }
+    let time = if sub {
+        (base.time - offset.time)
+    } else {
+        match base.time.checked_add(offset.time) {
+            Some(s) => s,
+            None => return ok((less as i64)),
         }
-        let time = if sub {
-            (base.time - offset.time)
-        } else {
-            match base.time.checked_add(offset.time) {
-                Some(s) => s,
-                None => return ok((less as i64)),
-            }
-        };
-        let sum = adt_date::TimeTzADT {
-            time: time,
-            zone: base.zone,
-        };
-        let cmp = adt_date::timetz_cmp_internal(&val, &sum);
-        ok((if less { (cmp <= 0) } else { (cmp >= 0) } as i64))
-    } // alloc: Cold
+    };
+    let sum = adt_date::TimeTzADT {
+        time: time,
+        zone: base.zone,
+    };
+    let cmp = adt_date::timetz_cmp_internal(&val, &sum);
+    ok((if less { (cmp <= 0) } else { (cmp >= 0) } as i64)) // alloc: Cold
 }
 
 pub extern "C-unwind" fn in_range_numeric_numeric(
@@ -11177,60 +10616,58 @@ pub extern "C-unwind" fn in_range_numeric_numeric(
     a3__: i64,
     a4__: i64,
 ) -> Ret {
-    unsafe {
-        let val = match {
-            let out__: types_error::PgResult<adt_numeric::Num<'_>> = {
-                let payload = { a0__.bytes() };
-                Ok(adt_numeric::Num::from_payload(payload))
-            };
-            out__
-        } {
+    let val = match {
+        let out__: types_error::PgResult<adt_numeric::Num<'_>> = {
+            let payload = { a0__.bytes() };
+            Ok(adt_numeric::Num::from_payload(payload))
+        };
+        out__
+    } {
+        Ok(v__) => v__,
+        Err(err__) => return fail(e__, err__.into()),
+    };
+    let base = match {
+        let out__: types_error::PgResult<adt_numeric::Num<'_>> = {
+            let payload = { a1__.bytes() };
+            Ok(adt_numeric::Num::from_payload(payload))
+        };
+        out__
+    } {
+        Ok(v__) => v__,
+        Err(err__) => return fail(e__, err__.into()),
+    };
+    let offset = match {
+        let out__: types_error::PgResult<adt_numeric::Num<'_>> = {
+            let payload = { a2__.bytes() };
+            Ok(adt_numeric::Num::from_payload(payload))
+        };
+        out__
+    } {
+        Ok(v__) => v__,
+        Err(err__) => return fail(e__, err__.into()),
+    };
+    let sub = (a3__ != 0);
+    let less = (a4__ != 0);
+    ok(
+        (match adt_numeric::in_range_numeric_numeric(val, base, offset, sub, less) {
             Ok(v__) => v__,
             Err(err__) => return fail(e__, err__.into()),
-        };
-        let base = match {
-            let out__: types_error::PgResult<adt_numeric::Num<'_>> = {
-                let payload = { a1__.bytes() };
-                Ok(adt_numeric::Num::from_payload(payload))
-            };
-            out__
-        } {
-            Ok(v__) => v__,
-            Err(err__) => return fail(e__, err__.into()),
-        };
-        let offset = match {
-            let out__: types_error::PgResult<adt_numeric::Num<'_>> = {
-                let payload = { a2__.bytes() };
-                Ok(adt_numeric::Num::from_payload(payload))
-            };
-            out__
-        } {
-            Ok(v__) => v__,
-            Err(err__) => return fail(e__, err__.into()),
-        };
-        let sub = (a3__ != 0);
-        let less = (a4__ != 0);
-        ok(
-            (match adt_numeric::in_range_numeric_numeric(val, base, offset, sub, less) {
-                Ok(v__) => v__,
-                Err(err__) => return fail(e__, err__.into()),
-            } as i64),
-        )
-    }
+        } as i64),
+    )
 }
 
 pub extern "C-unwind" fn multirange_empty(e__: *mut ErrSlot, a0__: View) -> Ret {
-    with_scratch(|mcx__| unsafe {
+    with_scratch(|mcx__| {
         let mr = match {
             let out__: types_error::PgResult<adt_rangetypes::builtins::RangeArg<'_>> = {
                 {
                     (|| -> types_error::PgResult<adt_rangetypes::builtins::RangeArg<'_>> {
                         let p = a0__.ptr;
-                        let total = types_tuple::varatt::varsize_any(p);
-                        let raw = core::slice::from_raw_parts(p, total);
+                        let total = (unsafe { types_tuple::varatt::varsize_any(p) });
+                        let raw = (unsafe { core::slice::from_raw_parts(p, total) });
                         if ((raw[0] & 0x03) == 0) {
                             Ok(adt_rangetypes::builtins::RangeArg::Borrowed(
-                                core::slice::from_raw_parts(p, total),
+                                (unsafe { core::slice::from_raw_parts(p, total) }),
                             ))
                         } else {
                             Ok(adt_rangetypes::builtins::RangeArg::Owned(
@@ -11250,157 +10687,141 @@ pub extern "C-unwind" fn multirange_empty(e__: *mut ErrSlot, a0__: View) -> Ret 
 }
 
 pub extern "C-unwind" fn pg_lsn_pli(e__: *mut ErrSlot, a0__: i64, a1__: View) -> Ret {
-    unsafe {
-        let nbytes = match {
-            let out__: types_error::PgResult<adt_numeric::Num<'_>> = {
-                let payload = { a1__.bytes() };
-                Ok(adt_numeric::Num::from_payload(payload))
-            };
-            out__
-        } {
-            Ok(v__) => v__,
-            Err(err__) => return fail(e__, err__.into()),
+    let nbytes = match {
+        let out__: types_error::PgResult<adt_numeric::Num<'_>> = {
+            let payload = { a1__.bytes() };
+            Ok(adt_numeric::Num::from_payload(payload))
         };
-        ok((match adt_pg_lsn::pg_lsn_pli(
-            {
-                let out__: adt_pg_lsn::XLogRecPtr = { (a0__ as u64) };
-                out__
-            },
-            nbytes,
-        ) {
-            Ok(v__) => v__,
-            Err(err__) => return fail(e__, err__.into()),
-        } as i64))
-    }
+        out__
+    } {
+        Ok(v__) => v__,
+        Err(err__) => return fail(e__, err__.into()),
+    };
+    ok((match adt_pg_lsn::pg_lsn_pli(
+        {
+            let out__: adt_pg_lsn::XLogRecPtr = { (a0__ as u64) };
+            out__
+        },
+        nbytes,
+    ) {
+        Ok(v__) => v__,
+        Err(err__) => return fail(e__, err__.into()),
+    } as i64))
 }
 
 pub extern "C-unwind" fn pg_lsn_mii(e__: *mut ErrSlot, a0__: i64, a1__: View) -> Ret {
-    unsafe {
-        let nbytes = match {
-            let out__: types_error::PgResult<adt_numeric::Num<'_>> = {
-                let payload = { a1__.bytes() };
-                Ok(adt_numeric::Num::from_payload(payload))
-            };
-            out__
-        } {
-            Ok(v__) => v__,
-            Err(err__) => return fail(e__, err__.into()),
+    let nbytes = match {
+        let out__: types_error::PgResult<adt_numeric::Num<'_>> = {
+            let payload = { a1__.bytes() };
+            Ok(adt_numeric::Num::from_payload(payload))
         };
-        ok((match adt_pg_lsn::pg_lsn_mii(
-            {
-                let out__: adt_pg_lsn::XLogRecPtr = { (a0__ as u64) };
-                out__
-            },
-            nbytes,
-        ) {
-            Ok(v__) => v__,
-            Err(err__) => return fail(e__, err__.into()),
-        } as i64))
-    }
+        out__
+    } {
+        Ok(v__) => v__,
+        Err(err__) => return fail(e__, err__.into()),
+    };
+    ok((match adt_pg_lsn::pg_lsn_mii(
+        {
+            let out__: adt_pg_lsn::XLogRecPtr = { (a0__ as u64) };
+            out__
+        },
+        nbytes,
+    ) {
+        Ok(v__) => v__,
+        Err(err__) => return fail(e__, err__.into()),
+    } as i64))
 }
 
 pub extern "C-unwind" fn numeric_min_scale(e__: *mut ErrSlot, a0__: View) -> Ret {
-    unsafe {
-        let num = match {
-            (|| -> types_error::PgResult<adt_numeric::Num<'_>> {
-                let payload = { a0__.bytes() };
-                Ok(adt_numeric::Num::from_payload(payload))
-            })()
-        } {
-            Ok(v__) => v__,
-            Err(err__) => return fail(e__, err__.into()),
-        };
-        if num.is_special() {
-            return null_ret();
-        }
-        ok((adt_numeric::numeric_min_scale(num) as i64))
+    let num = match {
+        (|| -> types_error::PgResult<adt_numeric::Num<'_>> {
+            let payload = { a0__.bytes() };
+            Ok(adt_numeric::Num::from_payload(payload))
+        })()
+    } {
+        Ok(v__) => v__,
+        Err(err__) => return fail(e__, err__.into()),
+    };
+    if num.is_special() {
+        return null_ret();
     }
+    ok((adt_numeric::numeric_min_scale(num) as i64))
 }
 
 pub extern "C-unwind" fn pg_snapshot_xmin(e__: *mut ErrSlot, a0__: View) -> Ret {
-    unsafe {
-        ok((match {
-            let out__: types_error::PgResult<xid8funcs::SnapView<'_>> = {
-                let v = (unsafe { ::fmgr::PackedVarlena::from_ptr(a0__.ptr) });
-                Ok(xid8funcs::SnapView::new(v.data()))
-            };
-            out__
-        } {
-            Ok(v__) => v__,
-            Err(err__) => return fail(e__, err__.into()),
-        }
-        .xmin() as i64))
+    ok((match {
+        let out__: types_error::PgResult<xid8funcs::SnapView<'_>> = {
+            let v = (unsafe { ::fmgr::PackedVarlena::from_ptr(a0__.ptr) });
+            Ok(xid8funcs::SnapView::new(v.data()))
+        };
+        out__
+    } {
+        Ok(v__) => v__,
+        Err(err__) => return fail(e__, err__.into()),
     }
+    .xmin() as i64))
 }
 
 pub extern "C-unwind" fn pg_snapshot_xmax(e__: *mut ErrSlot, a0__: View) -> Ret {
-    unsafe {
-        ok((match {
-            let out__: types_error::PgResult<xid8funcs::SnapView<'_>> = {
-                let v = (unsafe { ::fmgr::PackedVarlena::from_ptr(a0__.ptr) });
-                Ok(xid8funcs::SnapView::new(v.data()))
-            };
-            out__
-        } {
-            Ok(v__) => v__,
-            Err(err__) => return fail(e__, err__.into()),
-        }
-        .xmax() as i64))
+    ok((match {
+        let out__: types_error::PgResult<xid8funcs::SnapView<'_>> = {
+            let v = (unsafe { ::fmgr::PackedVarlena::from_ptr(a0__.ptr) });
+            Ok(xid8funcs::SnapView::new(v.data()))
+        };
+        out__
+    } {
+        Ok(v__) => v__,
+        Err(err__) => return fail(e__, err__.into()),
     }
+    .xmax() as i64))
 }
 
 pub extern "C-unwind" fn numeric_pg_lsn(e__: *mut ErrSlot, a0__: View) -> Ret {
-    unsafe {
-        let num = match {
-            let out__: types_error::PgResult<adt_numeric::Num<'_>> = {
-                let payload = { a0__.bytes() };
-                Ok(adt_numeric::Num::from_payload(payload))
-            };
-            out__
-        } {
-            Ok(v__) => v__,
-            Err(err__) => return fail(e__, err__.into()),
+    let num = match {
+        let out__: types_error::PgResult<adt_numeric::Num<'_>> = {
+            let payload = { a0__.bytes() };
+            Ok(adt_numeric::Num::from_payload(payload))
         };
-        ok((match adt_pg_lsn::numeric_pg_lsn(num) {
-            Ok(v__) => v__,
-            Err(err__) => return fail(e__, err__.into()),
-        } as i64))
-    }
+        out__
+    } {
+        Ok(v__) => v__,
+        Err(err__) => return fail(e__, err__.into()),
+    };
+    ok((match adt_pg_lsn::numeric_pg_lsn(num) {
+        Ok(v__) => v__,
+        Err(err__) => return fail(e__, err__.into()),
+    } as i64))
 }
 
 pub extern "C-unwind" fn bit_bit_count(e__: *mut ErrSlot, a0__: View) -> Ret {
-    unsafe {
-        let v = (unsafe { ::fmgr::PackedVarlena::from_ptr(a0__.ptr) });
-        let n: i64 = adt_varbit::payload_bits(v.data())
-            .iter()
-            .map(|&b| (b.count_ones() as i64))
-            .sum();
-        ok((n))
-    }
+    let v = (unsafe { ::fmgr::PackedVarlena::from_ptr(a0__.ptr) });
+    let n: i64 = adt_varbit::payload_bits(v.data())
+        .iter()
+        .map(|&b| (b.count_ones() as i64))
+        .sum();
+    ok((n))
 }
 
 pub extern "C-unwind" fn timestamp_bin(e__: *mut ErrSlot, a0__: View, a1__: i64, a2__: i64) -> Ret {
-    unsafe {
-        let stride = {
-            let out__: adt_datetime::Interval = {
-                {
-                    let p = a0__.ptr;
-                    adt_datetime::Interval {
-                        time: (p as *const i64).read_unaligned(),
-                        day: (p.add(8) as *const i32).read_unaligned(),
-                        month: (p.add(12) as *const i32).read_unaligned(),
-                    }
+    let stride = {
+        let out__: adt_datetime::Interval = {
+            (unsafe {
+                let p = a0__.ptr;
+                adt_datetime::Interval {
+                    time: (p as *const i64).read_unaligned(),
+                    day: (p.add(8) as *const i32).read_unaligned(),
+                    month: (p.add(12) as *const i32).read_unaligned(),
                 }
-            };
-            out__
+            })
         };
-        ok(
-            (match adt_timestamp::interval::timestamp_bin(&stride, a1__, a2__) {
-                Ok(v__) => v__,
-                Err(err__) => return fail(e__, err__.into()),
-            }),
-        )
-    }
+        out__
+    };
+    ok(
+        (match adt_timestamp::interval::timestamp_bin(&stride, a1__, a2__) {
+            Ok(v__) => v__,
+            Err(err__) => return fail(e__, err__.into()),
+        }),
+    )
 }
 
 pub extern "C-unwind" fn timestamptz_bin(
@@ -11409,49 +10830,43 @@ pub extern "C-unwind" fn timestamptz_bin(
     a1__: i64,
     a2__: i64,
 ) -> Ret {
-    unsafe {
-        let stride = {
-            let out__: adt_datetime::Interval = {
-                {
-                    let p = a0__.ptr;
-                    adt_datetime::Interval {
-                        time: (p as *const i64).read_unaligned(),
-                        day: (p.add(8) as *const i32).read_unaligned(),
-                        month: (p.add(12) as *const i32).read_unaligned(),
-                    }
+    let stride = {
+        let out__: adt_datetime::Interval = {
+            (unsafe {
+                let p = a0__.ptr;
+                adt_datetime::Interval {
+                    time: (p as *const i64).read_unaligned(),
+                    day: (p.add(8) as *const i32).read_unaligned(),
+                    month: (p.add(12) as *const i32).read_unaligned(),
                 }
-            };
-            out__
+            })
         };
-        ok(
-            (match adt_timestamp::interval::timestamp_bin(&stride, a1__, a2__) {
-                Ok(v__) => v__,
-                Err(err__) => return fail(e__, err__.into()),
-            }),
-        )
-    }
+        out__
+    };
+    ok(
+        (match adt_timestamp::interval::timestamp_bin(&stride, a1__, a2__) {
+            Ok(v__) => v__,
+            Err(err__) => return fail(e__, err__.into()),
+        }),
+    )
 }
 
 pub extern "C-unwind" fn uuid_extract_timestamp(e__: *mut ErrSlot, a0__: View) -> Ret {
-    unsafe {
-        match adt_uuid::uuid_extract_timestamp(&{
-            let out__: adt_uuid::PgUuid = { *a0__.fixed::<16>() };
-            out__
-        }) {
-            Some(ts) => ok((ts)),
-            None => null_ret(),
-        }
+    match adt_uuid::uuid_extract_timestamp(&{
+        let out__: adt_uuid::PgUuid = { *a0__.fixed::<16>() };
+        out__
+    }) {
+        Some(ts) => ok((ts)),
+        None => null_ret(),
     }
 }
 
 pub extern "C-unwind" fn uuid_extract_version(e__: *mut ErrSlot, a0__: View) -> Ret {
-    unsafe {
-        match adt_uuid::uuid_extract_version(&{
-            let out__: adt_uuid::PgUuid = { *a0__.fixed::<16>() };
-            out__
-        }) {
-            Some(v) => ok((v as i16 as i64)),
-            None => null_ret(),
-        }
+    match adt_uuid::uuid_extract_version(&{
+        let out__: adt_uuid::PgUuid = { *a0__.fixed::<16>() };
+        out__
+    }) {
+        Some(v) => ok((v as i16 as i64)),
+        None => null_ret(),
     }
 }
