@@ -1327,6 +1327,140 @@ interpreter boundaries.
   docs/production/unsafe-audit-pilot.md docs/security/ratchet.md`: 2 files,
   229 citations checked, 0 missing.
 
+## W107 execexpr agg-datum fallible contract and safety burndown (2026-12-23)
+
+Follow-up to W98/W105 on branch `swarm/w107-execexpr-agg`, scoped to
+`crates/backend/executor/execexpr/**`, the single affected aggregate caller
+in `crates/gravity/hosts/src/ops/agg/trans/hosted/raw.rs`, its baseline
+entries, and docs. `crates/gravity/expr/src/compat.rs` re-exports the changed
+`agg_datum_free` signature unchanged and required no edit.
+
+Before/after counts from `scripts/ci/security_ratchet.py` (branch baseline
+before W107):
+
+| Crate | Metric | Before | After | Delta |
+| --- | --- | ---: | ---: | ---: |
+| `crates/backend/executor/execexpr` | `unsafe_count` | 87 | 63 | -24 |
+| `crates/backend/executor/execexpr` | `unwrap_expect` | 1 | 0 | -1 |
+| `crates/backend/executor/execexpr` | `panic` | 6 | 4 | -2 |
+| `crates/backend/executor/execexpr` | `unimplemented_todo` | 0 | 0 | 0 |
+| **Totals** | `unsafe_count` | 15705 | 15681 | -24 |
+| **Totals** | `unwrap_expect` | 14378 | 14377 | -1 |
+| **Totals** | `panic` | 1132 | 1130 | -2 |
+| **Totals** | `unimplemented_todo` | 0 | 0 | 0 |
+
+### Fallible `agg_datum_free` and shared layout contract
+
+- `interp::agg_datum_free(mcx, value, typlen)` is now fallible
+  (`PgResult<()>`). Null values and `-1` external-expanded objects stay
+  successful no-ops; `-1` varlena, positive fixed lengths, and `-2` cstrings
+  deallocate as before; an unsupported typlen returns a typed
+  `ERRCODE_INTERNAL_ERROR` before reading the datum pointer, and an
+  unrepresentable size returns a typed `ERRCODE_INTERNAL_ERROR` instead of
+  panicking.
+- Added `interp::datum_copy_layout(size) -> PgResult<Layout>` (shared by
+  `agg_datum_free`, `agg_datum_copy`, and `agg_datum_replace`); this removes
+  the last execexpr `.expect("datumCopy layout")`. Allocation failure remains
+  an `mcx.oom(...)` error in `agg_datum_copy`; no allocation failure is
+  swallowed.
+- Callers migrated: internal `agg_plain_trans_byref` and
+  `agg_copy_trans_value` propagate `?`; the hosted aggregate transition path
+  `crates/gravity/hosts/src/ops/agg/trans/hosted/raw.rs` propagates `?` after
+  copying the replacement value. Failed frees therefore surface a typed
+  internal error rather than silently continuing or panicking.
+- Added tests: `agg_datum_free_is_fallible_and_rejects_bad_typlen` (NULL
+  no-op, bad typlen error before dereference, cstring copy/free round trip),
+  `datum_copy_layout_overflow_returns_typed_error`, and
+  `array_op_unarmed_result_mcx_returns_typed_error`.
+
+### Unsafe / panic reductions and safety arguments
+
+- **`steps.rs` (unsafe 34 -> 25):** `state_ref`/`state_mut` now delegate to
+  the audited `raw_ref`/`raw_mut` helpers (made `?Sized` capable);
+  `cells_slice` delegates to `raw_slice`; `slice_ptr_at` uses safe slice
+  reborrowing (`slice[index..].as_ptr()`); `datum_image_bytes` reuses
+  `datum_size_any` + `raw_bytes`; `leaked_bytes` uses `raw_slice`;
+  `fcinfo_mut` uses `raw_mut`; `qual_bitmap_contains` reuses
+  `datum_plain_payload`; `agg_count_star_advance` uses `state_mut` instead of
+  raw `AggPerGroup` derefs. These preserve the existing compiled-step cell
+  invariants and bounds behavior.
+- **`interp.rs` (unsafe 27 -> 23, panic 4 -> 3):** virtual-slot and
+  `read_var` accesses use checked slice indexing instead of
+  `get_unchecked`; row-cache descriptor initialization uses
+  `cell_write(erase_tupdesc_lifetime(...))`; `make_readonly_datum` is
+  `pub(crate)` so `domain.rs` reuses the audited expanded-object read-only
+  boundary; driver-less SubPlan/initplan suspension now returns a typed
+  `ERRCODE_INTERNAL_ERROR` (`subplan_without_driver`) instead of panicking,
+  and `param_exec_step_reads_estate_slot` asserts that typed error.
+- **`compile.rs` (unsafe 18 -> 9):** static string/bytes/arg-type lifetime
+  helpers use `raw_ref`; slot lifetime erasure uses `NonNull::cast`; the
+  contains-LIKE census uses `datum_plain_payload` rather than a duplicate
+  raw varlena decode; cached const argument reads use
+  `cell_read(frame.arg_slot(...))`. `erase_tupdesc_lifetime` is shared with
+  `interp.rs`.
+- **`domain.rs` (unsafe 4 -> 3):** read-only expanded-datum conversion uses
+  the existing `interp::make_readonly_datum` helper for non-null `-1`
+  varlena domain values.
+- **`xmlops.rs` (unsafe 1 -> 0):** output cstring bytes are obtained with
+  `cstring_with_nul_len` + `raw_bytes` instead of `CStr::from_ptr`.
+- **`arrayops.rs` (unsafe 3, panic 1 -> 0):** `res_mcx` now returns
+  `PgResult<Mcx>` with a typed `ERRCODE_INTERNAL_ERROR` when the result
+  context is unarmed; all callers in `arrayops.rs`, `hstoresubs.rs`,
+  `jsonbsubs.rs`, and `xmlops.rs` propagate `?`.
+- **Remaining execexpr `unsafe_count=63`:** `steps.rs` 25 (centralized
+  audited cell/slice/varlena raw boundaries and external varatt FFI),
+  `interp.rs` 23 (public `unsafe` aggregate datum contracts, expanded
+  object/varlena/JSONB/heap FFI boundaries, and callback/borrow entry
+  points), `compile.rs` 9 (plan-lifetime erasures and node/param hooks),
+  `domain.rs` 3 and `arrayops.rs` 3 (public raw result-arming contract and
+  expanded-array/callback FFI). Remaining `panic=4` are the deliberate
+  interpreter slot/result invariant guards (`missing_slot`,
+  `missing_slot_hoisted`, `no_result_slot`) and the compile
+  `init_param` PARAM_SUBLINK invariant covered by `param_sublink_is_loud`.
+- Miri/ASan interpreter coverage was **not run** (the pinned toolchain has no
+  Miri component available locally and no ASan harness is configured).
+
+### Validation (offline, locked, crate-local)
+
+- `cargo test --locked --offline -p execexpr`: 149 passed, 0 failed
+  (146 prior + 3 new tests; doc-tests 0).
+- `cargo test --locked --offline -p gravity_hosts`: lib 140 passed, 1 ignored,
+  1 failed in untouched `dict::text_hosts::owner_tests::d4536_a_pooled_buffer_taken_under_a_scope_is_the_scopes_from_its_take`
+  (memory-pool charge assertion, reproduced individually; not in the
+  touched hosted-aggregate path). Targeted integration modules
+  `t_agg_v4_m1`, `t_agg_d580_bracket`, `t_group_distinct_fold`, and
+  `t_group_distinct_fold_order`: 14 passed, 0 failed.
+- `cargo test --locked --offline -p gravity_expr`: 29 passed, 1 failed in
+  untouched `percode::d1832::an_empty_constant_is_a_code_set_under_a_deterministic_collation_only`
+  (`ND builds nondeterministic` collation-facts assertion, reproduced
+  individually; `gravity_expr/src` was not edited).
+- `cargo check --locked --offline --all-targets -p execexpr -p gravity_expr
+  -p gravity_hosts`: passed.
+- `cargo clippy --locked --offline -p execexpr -p gravity_expr -p gravity_hosts
+  --lib --no-deps -- -D warnings`: passed.
+- `cargo fmt -p execexpr -p gravity_expr -p gravity_hosts -- --check`:
+  clean; `cargo metadata --locked --offline --no-deps`: exit 0;
+  `git diff --check`: clean.
+- `python3 scripts/ci/security_ratchet.py --check` before: OK at execexpr
+  87/1/6, totals 15705/14378/1132; `--update`; `--check` after: OK (crate
+  63/0/4, totals 15681/14377/1130); `--self-test`: 26 checks OK. Baseline
+  diff touches only `crates/backend/executor/execexpr` and totals.
+- `python3 scripts/ci/check_doc_paths.py --paths
+  docs/production/unsafe-audit-pilot.md docs/security/ratchet.md`: 2 files,
+  255 citations checked, 0 missing.
+
+### Remaining categories and next steps
+
+Remaining execexpr unsafe is limited to centralized audited raw
+cell/slice/varlena boundaries (`steps.rs`), public unsafe aggregate datum
+contracts and FFI/callback boundaries (`interp.rs`, `domain.rs`,
+`arrayops.rs`), and plan-lifetime erasures/node hooks (`compile.rs`). Next
+steps: migrate the remaining checked cell/slice helpers toward a dedicated
+audited view boundary if dependencies allow, convert the remaining
+expanded-array/callback signatures to safe wrappers at their owning crates,
+and add a Miri/ASan CI lane for the interpreter boundary and aggregate
+copy/free paths.
+
 ## W104 gravity/driver safety burndown (2026-12-23)
 
 Focused audit on branch `swarm/w104-driver-safety`, scope

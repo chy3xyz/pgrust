@@ -16,9 +16,9 @@ use ::types_tuple::TupleDescData;
 use core::ptr::NonNull;
 
 use crate::steps::{
-    cell_at, cell_read, cell_write, datum_image_bytes, datum_is_4b_u, raw_copy, state_mut,
-    state_ref, AggPerGroup, CmpOp, ExprState, FuncCall, FuncFrame, Kernel, OutRef, SlotSrc, Step,
-    EEO_FLAG_IS_QUAL,
+    cell_at, cell_read, cell_write, datum_image_bytes, datum_is_4b_u, datum_plain_payload,
+    raw_copy, raw_ref, state_mut, state_ref, AggPerGroup, CmpOp, ExprState, FuncCall, FuncFrame,
+    Kernel, OutRef, SlotSrc, Step, EEO_FLAG_IS_QUAL,
 };
 
 /// Audited lifetime erasures for arena-backed carriers restamped `'static`
@@ -34,7 +34,7 @@ fn erase_mcx_lifetime(mcx: Mcx<'_>) -> Mcx<'static> {
 }
 
 #[inline(always)]
-fn erase_tupdesc_lifetime(desc: TupleDescData<'_>) -> TupleDescData<'static> {
+pub(crate) fn erase_tupdesc_lifetime(desc: TupleDescData<'_>) -> TupleDescData<'static> {
     // SAFETY: descriptor's referents live in the compile mcx/typcache outliving
     // every evaluation (callers allocate the descriptor in plan-lifetime mcx).
     unsafe { core::mem::transmute::<TupleDescData<'_>, TupleDescData<'static>>(desc) }
@@ -42,16 +42,15 @@ fn erase_tupdesc_lifetime(desc: TupleDescData<'_>) -> TupleDescData<'static> {
 
 #[inline(always)]
 fn erase_static_str(s: &str) -> &'static str {
-    // SAFETY: node/parse strings live in the query arena outliving the plan
-    // (or are compile-time literals); callers only store the pointer in the
-    // plan-owned state.
-    unsafe { core::mem::transmute::<&str, &'static str>(s) }
+    // Node/parse strings live in the query arena outliving the plan (or are
+    // compile-time literals); callers only store the pointer in plan state.
+    raw_ref(s as *const str)
 }
 
 #[inline(always)]
 fn erase_static_bytes(s: &[u8]) -> &'static [u8] {
-    // SAFETY: as erase_static_str — node string bytes outlive the plan.
-    unsafe { core::mem::transmute::<&[u8], &'static [u8]>(s) }
+    // As erase_static_str — node string bytes outlive the plan.
+    raw_ref(s as *const [u8])
 }
 
 #[inline(always)]
@@ -67,23 +66,23 @@ fn erase_node_fn_expr(node: &Node<'_>) -> FnExprErased {
 #[inline(always)]
 fn erase_win_wfuncnos<'a, 'node>(p: NonNull<[(Node<'static>, u32)]>) -> &'a [(Node<'node>, u32)] {
     let _ = core::marker::PhantomData::<&'a ()>;
-    // SAFETY: the stash holds the parent window projection's live wfuncnos
-    // slice for the synchronous SubPlan compile; only its lifetime narrows.
-    unsafe { &*(p.as_ptr() as *const [(Node<'node>, u32)]) }
+    // The stash holds the parent window projection's live wfuncnos slice for
+    // the synchronous SubPlan compile; only its lifetime narrows.
+    raw_ref(p.as_ptr() as *const [(Node<'node>, u32)])
 }
 
 #[inline(always)]
 fn raw_slice_ptr<'a, T>(p: NonNull<[T]>) -> &'a [T] {
-    // SAFETY: caller holds the non-null slice pointer inside its live bind
-    // lifetime; only the borrow lifetime is narrowed to that bind.
-    unsafe { p.as_ref() }
+    // Caller holds the non-null slice pointer inside its live bind lifetime;
+    // only the borrow lifetime is narrowed to that bind.
+    raw_ref(p.as_ptr())
 }
 
 #[inline(always)]
 fn erase_argtypes_lifetime(s: &[Oid]) -> &'static [Oid] {
-    // SAFETY: caller leaked the arg-type array into the query arena before
-    // building the plan (spec.arg_types arena contract).
-    unsafe { core::mem::transmute::<&[Oid], &'static [Oid]>(s) }
+    // Caller leaked the arg-type array into the query arena before building
+    // the plan (spec.arg_types arena contract).
+    raw_ref(s as *const [Oid])
 }
 
 #[inline(always)]
@@ -97,14 +96,9 @@ fn erase_fn_expr_ref(node: &::types_core::fmgr::AggFnArgTypes) -> FnExprErased {
 fn erase_slot_lifetime<'mcx>(
     p: NonNull<::types_slot::SlotData<'mcx>>,
 ) -> NonNull<::types_slot::SlotData<'static>> {
-    // SAFETY: slot backing lives in the plan mcx outliving every evaluation;
-    // only the type lifetime is erased for plan-owned state.
-    unsafe {
-        core::mem::transmute::<
-            NonNull<::types_slot::SlotData<'mcx>>,
-            NonNull<::types_slot::SlotData<'static>>,
-        >(p)
-    }
+    // Slot backing lives in the plan mcx outliving every evaluation; only the
+    // type lifetime is erased for plan-owned state.
+    p.cast()
 }
 
 #[inline(always)]
@@ -7110,10 +7104,6 @@ fn select_fused_qual(state: &ExprState<'_>) -> Option<Kernel> {
 // step, arg order (LIKE does not commute), pattern shape, encoding, or
 // pattern-Const header form refuses.
 fn select_scan_contains_clause(state: &ExprState<'_>) -> Option<crate::steps::ScanContainsClause> {
-    use ::types_tuple::varatt::{
-        varatt_is_1b, varatt_is_1b_e, varatt_is_4b_u, varsize_1b, varsize_4b, VARHDRSZ,
-        VARHDRSZ_SHORT,
-    };
     let steps = state.steps.as_slice();
     if steps.len() != 5 {
         return None;
@@ -7170,16 +7160,9 @@ fn select_scan_contains_clause(state: &ExprState<'_>) -> Option<crate::steps::Sc
     // const arg slot was written at compile and never re-targeted.
     let pat = cell_read(frame.arg_slot(1)).value;
     let p = pat.as_usize() as *const u8;
-    // SAFETY: non-null compile-time text Const datum, readable via header.
-    let bytes: &[u8] = unsafe {
-        if varatt_is_1b(p) && !varatt_is_1b_e(p) {
-            core::slice::from_raw_parts(p.add(VARHDRSZ_SHORT), varsize_1b(p) - VARHDRSZ_SHORT)
-        } else if varatt_is_4b_u(p) {
-            core::slice::from_raw_parts(p.add(VARHDRSZ), varsize_4b(p) - VARHDRSZ)
-        } else {
-            return None;
-        }
-    };
+    // Non-null compile-time text Const datum, readable via header; any
+    // non-plain form refuses.
+    let bytes = datum_plain_payload(p)?;
     // Shape: leading '%' run + metachar-free non-empty literal + trailing
     // '%' run. Any '_' or '\' anywhere refuses (escape/underscore classes);
     // any '%' inside the literal refuses (multi-segment patterns).
@@ -7264,8 +7247,8 @@ fn select_scan_cmp_clauses(state: &ExprState<'_>) -> Option<crate::steps::ScanCm
         {
             return None;
         }
-        // SAFETY: const arg slot was written at compile and never re-targeted.
-        let konst = unsafe { frame.arg_slot(const_argno).read().value };
+        // Const arg slot was written at compile and never re-targeted.
+        let konst = cell_read(frame.arg_slot(const_argno)).value;
         let cmp = if var_is_arg0 { cmp } else { cmp.commuted() };
         out.clauses[out.n as usize] = (attnum, cmp, konst);
         out.n += 1;
@@ -7373,9 +7356,9 @@ fn select_scan_proj_cols(state: &ExprState<'_>) -> Option<crate::steps::ScanProj
                     {
                         return None;
                     }
-                    // SAFETY: const arg slot written at compile, never
-                    // re-targeted (the qual census reads it the same way).
-                    let konst = unsafe { frame.arg_slot(const_argno).read().value };
+                    // Const arg slot written at compile, never re-targeted
+                    // (the qual census reads it the same way).
+                    let konst = cell_read(frame.arg_slot(const_argno)).value;
                     i += 3;
                     ScanProjCol::ArithVK {
                         op,

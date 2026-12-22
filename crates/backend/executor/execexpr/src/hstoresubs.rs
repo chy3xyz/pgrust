@@ -27,7 +27,7 @@ pub fn fetch(st: &mut HstoreSbsState, cur: NullableDatum) -> PgResult<NullableDa
     if st.subscript.isnull {
         return Ok(NullableDatum::null());
     }
-    let mcx = res_mcx(&st.resmcx);
+    let mcx = res_mcx(&st.resmcx)?;
     hstore_subs_seams::hstore_subs_fetch::call(mcx, cur.value, st.subscript.value)
 }
 
@@ -35,7 +35,7 @@ pub fn assign(st: &mut HstoreSbsState, cur: NullableDatum) -> PgResult<NullableD
     if st.subscript.isnull {
         return Err(null_subscript_error());
     }
-    let mcx = res_mcx(&st.resmcx);
+    let mcx = res_mcx(&st.resmcx)?;
     let d = hstore_subs_seams::hstore_subs_assign::call(mcx, cur, st.subscript.value, st.replace)?;
     Ok(NullableDatum {
         value: d,

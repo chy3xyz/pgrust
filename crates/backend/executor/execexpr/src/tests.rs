@@ -1695,14 +1695,13 @@ fn param_exec_step_reads_estate_slot() {
         assert_eq!(r.value.as_i32(), 7);
 
         // ExecSetParamPlan's write side is the subplan lane; a pending
-        // initplan must be loud, not a stale read.
+        // initplan must return a typed error, not a stale read or panic.
         // SAFETY: as above; the interp must observe the pending-plan bit.
         unsafe { (*base.add(1)).exec_plan = true };
-        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let mut slots = EvalSlots::default();
-            let _ = exec_eval_expr(&mut state, &mut slots);
-        }));
-        assert!(panicked.is_err());
+        let mut slots = EvalSlots::default();
+        let err = exec_eval_expr(&mut state, &mut slots)
+            .expect_err("driver-less suspension must return a typed error");
+        assert_eq!(err.sqlstate, ::types_error::ERRCODE_INTERNAL_ERROR);
     });
 }
 
@@ -6062,10 +6061,51 @@ fn agg_datum_copy_unsupported_typlen_returns_error() {
 }
 
 #[test]
+fn agg_datum_free_is_fallible_and_rejects_bad_typlen() {
+    install_seams();
+    with_mcx(|mcx| {
+        // NULL is a no-op even with an otherwise unsupported typlen.
+        unsafe { crate::interp::agg_datum_free(mcx, Datum::null(), 0) }
+            .expect("freeing a NULL datum must succeed");
+
+        // Unsupported typlen is rejected before reading the datum pointer.
+        let err = unsafe { crate::interp::agg_datum_free(mcx, Datum::from_i32(1), 0) }
+            .expect_err("unsupported by-ref typlen must return an error");
+        assert_eq!(err.sqlstate, ::types_error::ERRCODE_INTERNAL_ERROR);
+
+        // cstring copy -> free round trip.
+        let src = b"w107-cstring\0";
+        let copied = unsafe {
+            crate::interp::agg_datum_copy(mcx, Datum::from_usize(src.as_ptr() as usize), -2)
+        }
+        .expect("cstring copy must succeed");
+        let bytes = crate::steps::raw_bytes(copied.as_usize() as *const u8, src.len());
+        assert_eq!(bytes, src);
+        unsafe { crate::interp::agg_datum_free(mcx, copied, -2) }
+            .expect("cstring free must succeed");
+    });
+}
+
+#[test]
+fn datum_copy_layout_overflow_returns_typed_error() {
+    let err = crate::interp::datum_copy_layout(usize::MAX)
+        .expect_err("unrepresentable layout must return an error");
+    assert_eq!(err.sqlstate, ::types_error::ERRCODE_INTERNAL_ERROR);
+}
+
+#[test]
+fn array_op_unarmed_result_mcx_returns_typed_error() {
+    let err = crate::arrayops::res_mcx(&None)
+        .err()
+        .expect("unarmed result mcx must return an error");
+    assert_eq!(err.sqlstate, ::types_error::ERRCODE_INTERNAL_ERROR);
+}
+
+#[test]
 fn audited_cell_and_slice_helpers_preserve_roundtrip_and_bounds() {
     use crate::steps::{
-        cell_at, cell_read, cell_write, cells_slice, cells_slice_mut, datum_plain_payload,
-        raw_copy, raw_slice, slice_ptr_at, state_mut, state_ref, OutRef,
+        cell_at, cell_read, cell_write, cells_slice, cells_slice_mut, raw_copy, raw_slice,
+        slice_ptr_at, state_mut, state_ref, OutRef,
     };
     use core::ptr::NonNull;
 

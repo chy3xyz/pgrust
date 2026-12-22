@@ -109,7 +109,7 @@ impl AggArena {
                 execexpr::agg_trans_value_copy(node, r, spec.translen)?
             };
             if !old_null {
-                execexpr::agg_datum_free(node.aggcontext(), old, spec.translen);
+                execexpr::agg_datum_free(node.aggcontext(), old, spec.translen)?;
             }
             copied
         } else {

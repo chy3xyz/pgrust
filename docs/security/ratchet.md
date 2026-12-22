@@ -838,6 +838,57 @@ harness run). Validation (offline, locked, crate-local): `cargo test --locked
 `crates/backend/executor/execexpr` (`unsafe_count` 373 -> 87) and totals
 (`16028 -> 15742`).
 
+## W107 execexpr agg-datum fallible contract and safety burndown (2026-12-23)
+
+Follow-up to W98/W105 on branch `swarm/w107-execexpr-agg` inside
+`crates/backend/executor/execexpr/**` plus the affected hosted-aggregate
+caller in `crates/gravity/hosts/src/ops/agg/trans/hosted/raw.rs` (doc and
+baseline changes scoped to this section). Full contract, helper safety
+arguments, validation notes, and remaining categories are in
+[`docs/production/unsafe-audit-pilot.md`](../production/unsafe-audit-pilot.md#w107-execexpr-agg-datum-fallible-contract-and-safety-burndown-2026-12-23).
+
+| Crate | Metric | Before | After | Delta |
+| --- | --- | ---: | ---: | ---: |
+| `crates/backend/executor/execexpr` | `unsafe_count` | 87 | 63 | -24 |
+| `crates/backend/executor/execexpr` | `unwrap_expect` | 1 | 0 | -1 |
+| `crates/backend/executor/execexpr` | `panic` | 6 | 4 | -2 |
+| **Totals** | `unsafe_count` | 15705 | 15681 | -24 |
+| **Totals** | `unwrap_expect` | 14378 | 14377 | -1 |
+| **Totals** | `panic` | 1132 | 1130 | -2 |
+| **Totals** | `unimplemented_todo` | 0 | 0 | 0 |
+
+Made `agg_datum_free` fallible (`PgResult<()>`) with a shared
+`datum_copy_layout` helper, returning typed `ERRCODE_INTERNAL_ERROR` errors
+for layout overflow and unsupported by-ref typlens while preserving OOM
+propagation; migrated internal callers and the `gravity/hosts` aggregate
+transition caller with `?`, and re-export compatibility in `gravity/expr`
+needed no edit. Removed 24 remaining execexpr unsafe tokens through safe
+slice indexing, shared `raw_ref`/`raw_mut`/`raw_slice`/`cell_write`
+helpers, `datum_plain_payload` reuse, `NonNull::cast` lifetime erasure, and
+`cstring_with_nul_len` output decoding. Converted the array-op unarmed
+result-context panic and driver-less SubPlan suspension panic to typed
+internal errors, and updated tests. Remaining execexpr `unsafe_count=63`
+is centralized audited raw cell/varlena helpers (`steps.rs` 25), public
+unsafe aggregate/copy contracts and FFI boundaries (`interp.rs` 23),
+plan-lifetime erasures/node hooks (`compile.rs` 9), domain result-arming
+(`domain.rs` 3), and expanded-array/callback FFI (`arrayops.rs` 3);
+remaining `panic=4` are the deliberate missing-slot/no-result guards and
+the compile PARAM_SUBLINK invariant. Miri/ASan coverage was not run locally
+(no Miri component for the pinned toolchain; no ASan harness).
+
+Validation (offline, locked, crate-local): `cargo test --locked --offline
+-p execexpr` passed 149/149 (3 new tests); `cargo check --locked --offline
+--all-targets -p execexpr -p gravity_expr -p gravity_hosts` passed; clippy
+`--lib --no-deps -- -D warnings` passed for those crates; `cargo fmt` check,
+`cargo metadata --locked --offline --no-deps`, `git diff --check`,
+`security_ratchet.py --check` / `--update` / `--check` / `--self-test`
+(26 checks) passed; baseline diff touches only
+`crates/backend/executor/execexpr` and totals. `gravity_hosts` and
+`gravity_expr` had one unrelated pre-existing-style failure each in untouched
+modules (`dict::text_hosts::owner_tests::d4536...`,
+`percode::d1832::an_empty_constant...`), reproduced individually; targeted
+hosted-aggregate integration modules passed 14/14.
+
 ## W104 gravity/driver safety burndown (2026-12-23)
 
 Focused audit on branch `swarm/w104-driver-safety` inside

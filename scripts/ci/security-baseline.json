@@ -2375,10 +2375,10 @@
     },
     "crates/backend/executor/execexpr": {
       "files": 10,
-      "panic": 6,
+      "panic": 4,
       "unimplemented_todo": 0,
-      "unsafe_count": 87,
-      "unwrap_expect": 1
+      "unsafe_count": 63,
+      "unwrap_expect": 0
     },
     "crates/backend/executor/execgrouping": {
       "files": 1,
@@ -6615,9 +6615,9 @@
   "totals": {
     "crates": 943,
     "files": 4443,
-    "panic": 1132,
+    "panic": 1130,
     "unimplemented_todo": 0,
-    "unsafe_count": 15705,
-    "unwrap_expect": 14378
+    "unsafe_count": 15681,
+    "unwrap_expect": 14377
   }
 }

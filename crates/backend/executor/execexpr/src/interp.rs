@@ -163,11 +163,11 @@ pub enum EvalOutcome {
 
 #[cold]
 #[inline(never)]
-fn subplan_without_driver() -> ! {
-    panic!(
+fn subplan_without_driver() -> Box<PgError> {
+    internal_error(
         "execexpr: SubPlan step or pending-initplan PARAM_EXEC fetch evaluated \
          through a driver-less entry point — owning node must use the executils \
-         suspension driver (nodeSubplan.c lane)"
+         suspension driver (nodeSubplan.c lane)",
     )
 }
 
@@ -181,7 +181,7 @@ pub fn exec_eval_expr<'mcx>(
     check_still_valid(state, slots)?;
     match eval(state, slots, &mut RetSlots::none(), None, None)? {
         EvalOutcome::Done(nd) => Ok(nd),
-        EvalOutcome::Suspended(_) => subplan_without_driver(),
+        EvalOutcome::Suspended(_) => Err(subplan_without_driver()),
     }
 }
 
@@ -298,7 +298,7 @@ pub fn exec_qual<'mcx>(
     }
     let r = match eval(state, slots, &mut RetSlots::none(), None, None)? {
         EvalOutcome::Done(nd) => nd,
-        EvalOutcome::Suspended(_) => subplan_without_driver(),
+        EvalOutcome::Suspended(_) => return Err(subplan_without_driver()),
     };
     debug_assert!(!r.isnull);
     Ok(r.value.as_bool())
@@ -328,7 +328,7 @@ pub fn exec_project_prearmed<'mcx>(
     exectuples::exec_clear_tuple(result_slot, slot_mcx);
     match eval(state, slots, &mut RetSlots::none(), Some(result_slot), None)? {
         EvalOutcome::Done(_) => {}
-        EvalOutcome::Suspended(_) => subplan_without_driver(),
+        EvalOutcome::Suspended(_) => return Err(subplan_without_driver()),
     }
     exectuples::exec_store_virtual_tuple(result_slot);
     Ok(())
@@ -365,7 +365,7 @@ pub fn exec_project_returning<'mcx>(
     exectuples::exec_clear_tuple(result_slot, result_mcx);
     match eval(state, slots, ret, Some(result_slot), None)? {
         EvalOutcome::Done(_) => {}
-        EvalOutcome::Suspended(_) => subplan_without_driver(),
+        EvalOutcome::Suspended(_) => return Err(subplan_without_driver()),
     }
     exectuples::exec_store_virtual_tuple(result_slot);
     Ok(())
@@ -413,14 +413,12 @@ fn eval_kernel<'mcx>(
         Kernel::JustVarVirt { src, attnum } => {
             let base = slots.get(src).base();
             debug_assert!((attnum as i32) < base.tts_nvalid as i32);
-            // SAFETY: virtual-slot fast path — the source slot was populated
-            // to >= attnum+1 (C ExecJustVarVirtImpl contract, debug-asserted).
-            unsafe {
-                Ok(NullableDatum {
-                    value: *base.tts_values.get_unchecked(attnum as usize),
-                    isnull: *base.tts_isnull.get_unchecked(attnum as usize),
-                })
-            }
+            // Virtual-slot fast path — the source slot was populated to
+            // >= attnum+1 (C ExecJustVarVirtImpl contract, debug-asserted).
+            Ok(NullableDatum {
+                value: base.tts_values[attnum as usize],
+                isnull: base.tts_isnull[attnum as usize],
+            })
         }
         Kernel::JustAssignVar {
             src,
@@ -442,13 +440,11 @@ fn eval_kernel<'mcx>(
             let rslot = result_slot.unwrap_or_else(|| no_result_slot());
             let base = slots.get(src).base();
             debug_assert!((attnum as i32) < base.tts_nvalid as i32);
-            // SAFETY: as JustVarVirt.
-            let (value, isnull) = unsafe {
-                (
-                    *base.tts_values.get_unchecked(attnum as usize),
-                    *base.tts_isnull.get_unchecked(attnum as usize),
-                )
-            };
+            // As JustVarVirt.
+            let (value, isnull) = (
+                base.tts_values[attnum as usize],
+                base.tts_isnull[attnum as usize],
+            );
             assign_to_result(rslot, resultnum, value, isnull);
             Ok(NullableDatum::null())
         }
@@ -583,13 +579,11 @@ fn assign_to_result(rslot: &mut SlotData<'_>, resultnum: u16, value: Datum, isnu
 fn read_var(slot: &SlotData<'_>, attnum: u16) -> NullableDatum {
     let base = slot.base();
     debug_assert!((attnum as i32) < base.tts_nvalid as i32);
-    // SAFETY: a preceding FETCHSOME step deformed the slot to >= attnum+1
-    // (compile emits FETCHSOME covering every Var; C carries the same Assert).
-    unsafe {
-        NullableDatum {
-            value: *base.tts_values.get_unchecked(attnum as usize),
-            isnull: *base.tts_isnull.get_unchecked(attnum as usize),
-        }
+    // A preceding FETCHSOME step deformed the slot to >= attnum+1 (compile
+    // emits FETCHSOME covering every Var; C carries the same Assert).
+    NullableDatum {
+        value: base.tts_values[attnum as usize],
+        isnull: base.tts_isnull[attnum as usize],
     }
 }
 
@@ -647,7 +641,7 @@ fn heap_tuple<'tup>(
 /// Mark a non-null by-ref varlena datum read-only in place (expanded-object
 /// datum contract at the call sites: varlena-typed workspace/result cells).
 #[inline(always)]
-fn make_readonly_datum(value: Datum) -> Datum {
+pub(crate) fn make_readonly_datum(value: Datum) -> Datum {
     // SAFETY: every caller passes a non-null by-ref varlena datum from a
     // compile-proved varlena-typed workspace/output cell (MakeReadonly,
     // MakeReadonlyOut, AssignTmpMakeRo contracts).
@@ -3608,7 +3602,7 @@ fn agg_plain_trans_byref(
         if !state_ref(pg).trans_value_is_null {
             // SAFETY: public agg_datum_free contract — old was a stored copy
             // owned by aggcontext and is being superseded here.
-            unsafe { agg_datum_free(aggcontext, old, byref.translen) };
+            unsafe { agg_datum_free(aggcontext, old, byref.translen) }?;
         }
         copied
     } else {
@@ -3656,7 +3650,7 @@ pub unsafe fn agg_copy_trans_value(
             && !(typlen == -1
                 && ::types_tuple::varatt::varatt_is_external_expanded(old.as_usize() as *const u8))
         {
-            agg_datum_free(aggcontext, old, typlen);
+            agg_datum_free(aggcontext, old, typlen)?;
         }
         Ok(copied)
     }
@@ -3668,25 +3662,41 @@ pub unsafe fn agg_copy_trans_value(
 /// execExprInterp.c:5772): the copy made by `agg_datum_copy`, same layout.
 /// # Safety: `value` was returned by `agg_datum_copy` into `mcx` and is
 /// referenced nowhere else.
+/// `datumCopy`'s alignment-8 layout for a by-ref datum image; a size that
+/// cannot be represented is a typed internal error, never a panic.
+#[inline]
+pub(crate) fn datum_copy_layout(size: usize) -> PgResult<core::alloc::Layout> {
+    core::alloc::Layout::from_size_align(size, 8)
+        .map_err(|_| internal_error("datumCopy layout overflow"))
+}
+
+/// # Safety
+/// As [`agg_datum_copy`]; `value` is a stored copy owned by `mcx`.
 #[allow(clippy::missing_safety_doc)]
-pub unsafe fn agg_datum_free(mcx: ::mcx::Mcx<'_>, value: Datum, typlen: i16) {
+pub unsafe fn agg_datum_free(mcx: ::mcx::Mcx<'_>, value: Datum, typlen: i16) -> PgResult<()> {
     if value.as_usize() == 0 {
-        return;
+        return Ok(());
     }
     let p = value.as_usize() as *const u8;
     // forwarded caller contract (a live by-ref datum).
     if typlen == -1 && datum_is_external_expanded(p) {
-        return;
+        return Ok(());
     }
     // forwarded caller contract; the image is a plain copy.
     let size = match typlen {
         -1 => datum_size_any(p),
         n if n > 0 => n as usize,
-        _ => cstring_with_nul_len(p),
+        -2 => cstring_with_nul_len(p),
+        _ => {
+            return Err(internal_error(format!(
+                "datumFree (datum.c): by-ref transtype with typlen {typlen} not ported"
+            )))
+        }
     };
-    let layout = core::alloc::Layout::from_size_align(size, 8).expect("datumCopy layout");
+    let layout = datum_copy_layout(size)?;
     // allocated by agg_datum_copy with exactly this layout.
     dealloc_bytes(mcx, p, layout);
+    Ok(())
 }
 
 /// # Safety
@@ -3732,8 +3742,7 @@ pub unsafe fn agg_datum_copy(mcx: ::mcx::Mcx<'_>, value: Datum, typlen: i16) -> 
             "datumCopy (datum.c): by-ref transtype with typlen {typlen} not ported"
         )));
     };
-    let layout = core::alloc::Layout::from_size_align(size, 8)
-        .map_err(|_| internal_error("datumCopy layout overflow"))?;
+    let layout = datum_copy_layout(size)?;
     let dst: core::ptr::NonNull<u8> = ::mcx::Allocator::allocate(&mcx, layout)
         .map_err(|_| mcx.oom(size))?
         .cast();
@@ -3773,8 +3782,7 @@ pub unsafe fn agg_datum_replace(
     if !op.is_null() && typlen == -1 && !datum_is_1b_e(op) {
         // `old` is a live varlena per the caller contract.
         let size = datum_size_any(op);
-        let layout = core::alloc::Layout::from_size_align(size, 8)
-            .map_err(|_| internal_error("datumCopy layout overflow"))?;
+        let layout = datum_copy_layout(size)?;
         dealloc_bytes(mcx, op, layout);
     }
     Ok(copied)
@@ -4047,14 +4055,9 @@ fn row_cache_desc(
             .allocate(desc_layout)
             .map_err(|_| rn.mcx.oom(desc_layout.size()))?
             .cast();
-        // SAFETY: fresh exact-layout allocation; the desc's referents live in
-        // rn.mcx, which outlives every eval of this step.
-        unsafe {
-            desc_ptr.as_ptr().write(core::mem::transmute::<
-                ::types_tuple::TupleDescData<'_>,
-                ::types_tuple::TupleDescData<'static>,
-            >(desc));
-        }
+        // Fresh exact-layout allocation; the desc's referents live in rn.mcx,
+        // which outlives every eval of this step.
+        cell_write(desc_ptr, crate::compile::erase_tupdesc_lifetime(desc));
         rn.seen.try_reserve(1).map_err(|_| {
             rn.mcx
                 .oom(core::mem::size_of::<(i32, core::ptr::NonNull<u8>)>())
