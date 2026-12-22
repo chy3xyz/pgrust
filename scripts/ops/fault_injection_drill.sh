@@ -15,7 +15,15 @@
 #   wal_truncate         truncate latest WAL segment through checkpoint record
 #   wal_corruption       corrupt a post-checkpoint WAL record
 #   checkpoint_interrupt pending CHECKPOINT frozen then crash (postmaster kill)
-#   enospc | eio | fsync explicit SKIP (no reliable unprivileged simulation)
+#   enospc               fill a small dedicated tmpfs to real ENOSPC, verify
+#                        failed writes/rollback, restart after freeing space
+#                        (auto-mounts tmpfs when root/privileged, or uses
+#                        --enospc-dir; explicit SKIP when no small mount is
+#                        available)
+#   eio                  privileged loop+dm-error EIO drill with restore and
+#                        restart checks; explicit SKIP when dm/loop unavailable
+#   fsync                explicit SKIP (no reliable unprivileged silent-loss
+#                        or power-cut simulation)
 #
 # pgrust path: --target-flavor pgrust requires --experimental-pgrust and a
 # built pgrust bin dir (postgres, initdb, psql, staged share/) via --pg-bin.
@@ -44,6 +52,8 @@ JSON_REPORT_FILE=${FAULT_DRILL_JSON_REPORT:-}
 TIMEOUT=${FAULT_DRILL_TIMEOUT:-120}
 PORT_BASE=${FAULT_DRILL_PORT_BASE:-55450}
 TARGET_FLAVOR=${FAULT_DRILL_TARGET_FLAVOR:-native}
+ENOSPC_DIR=${FAULT_DRILL_ENOSPC_DIR:-}
+ENOSPC_SIZE=${FAULT_DRILL_ENOSPC_SIZE:-64}
 EXPERIMENTAL_PGRUST=0
 KEEP=0
 DRY_RUN=0
@@ -68,6 +78,8 @@ SERVER_PID=""
 CRASH_CHILD_COUNT=0
 CRASH_CHILDREN_SURVIVED=0
 CRASH_LAST_CHILD=""
+ENOSPC_WORK_DIR=""
+ENOSPC_MOUNTED_DIR=""
 
 STARTED_AT=""
 START_EPOCH=""
@@ -79,21 +91,263 @@ RESULT_SECONDS=()
 RESULT_COUNT=0
 OVERALL_FAIL=0
 
+# True when the command line may run the given mode (no --modes means all).
+root_wants_mode() {
+    local want=$1
+    shift
+    local arg expect=0 saw_modes=0
+    for arg in "$@"; do
+        if [ "$expect" -eq 1 ]; then
+            expect=0
+            saw_modes=1
+            case ",$arg," in
+                *,"$want",*|*,all,*) return 0 ;;
+            esac
+            continue
+        fi
+        case "$arg" in
+            --modes)
+                expect=1
+                ;;
+            --modes=*)
+                saw_modes=1
+                case ",${arg#*=}," in
+                    *,"$want",*|*,all,*) return 0 ;;
+                esac
+                ;;
+        esac
+    done
+    if [ "$saw_modes" -eq 0 ]; then
+        return 0
+    fi
+    return 1
+}
+
+# Root-side helper for the eio mode: services inject_eio/restore_linear
+# requests from the postgres-user drill over a request/response directory.
+# The filesystem is mounted read-only by ext4 after an I/O error, so dmsetup
+# and the umount/remount must run as root outside the dropped-privilege script.
+eio_helper_loop() {
+    local base=$1 ctl=$2 dm=$3 sz=$4 node=$5 loop=$6 mnt=$7
+    local req="$ctl/req" resp="$ctl/resp" cmd out log="$base/helper.log"
+    trap 'exit 0' TERM INT
+    while :; do
+        if [ -f "$req" ]; then
+            cmd=$(cat "$req" 2>/dev/null || true)
+            rm -f "$req" 2>/dev/null || true
+            out="err unknown command: $cmd"
+            case "$cmd" in
+                inject_eio)
+                    if dmsetup suspend "$dm" >>"$log" 2>&1 && \
+                       dmsetup reload "$dm" --table "0 $sz error" >>"$log" 2>&1 && \
+                       dmsetup resume "$dm" >>"$log" 2>&1; then
+                        out="ok"
+                    else
+                        out="err inject_eio failed: $(tail -n 1 "$log" 2>/dev/null || true)"
+                    fi
+                    ;;
+                restore_linear)
+                    if umount "$mnt" >>"$log" 2>&1 && \
+                       dmsetup suspend "$dm" >>"$log" 2>&1 && \
+                       dmsetup reload "$dm" --table "0 $sz linear $loop 0" >>"$log" 2>&1 && \
+                       dmsetup resume "$dm" >>"$log" 2>&1 && \
+                       mount -t ext4 "$node" "$mnt" >>"$log" 2>&1; then
+                        chown postgres:postgres "$mnt" 2>/dev/null || true
+                        chmod 755 "$mnt" 2>/dev/null || true
+                        out="ok"
+                    else
+                        out="err restore_linear failed: $(tail -n 1 "$log" 2>/dev/null || true)"
+                    fi
+                    ;;
+            esac
+            printf '%s\n' "$out" >"$resp.tmp" 2>/dev/null && \
+                chmod 0644 "$resp.tmp" 2>/dev/null && \
+                mv -f "$resp.tmp" "$resp" 2>/dev/null || true
+        fi
+        sleep 0.05
+    done
+}
+
 # When launched as root (default postgres:18 container user), re-exec as the
-# postgres user because PostgreSQL refuses to run as root.
+# postgres user because PostgreSQL refuses to run as root. In a privileged
+# container, provision a small tmpfs for enospc and a 128MB loop+dm-linear
+# ext4 device (with an error-target toggle helper) for eio before dropping
+# privileges. Best effort: unprivileged containers simply explicit-SKIP those
+# modes with the setup reason.
 if [ "$(id -u)" -eq 0 ]; then
     if ! id postgres >/dev/null 2>&1; then
         printf '%s: error: refusing to run as root and no postgres user exists; run as a non-root user\n' "$SCRIPT_NAME" >&2
         exit 1
     fi
-    if command -v runuser >/dev/null 2>&1; then
-        exec runuser -u postgres -- bash "$0" "$@"
-    elif command -v gosu >/dev/null 2>&1; then
-        exec gosu postgres bash "$0" "$@"
-    else
+    if ! command -v runuser >/dev/null 2>&1 && ! command -v gosu >/dev/null 2>&1; then
         printf '%s: error: running as root requires runuser or gosu to drop to the postgres user\n' "$SCRIPT_NAME" >&2
         exit 1
     fi
+
+    enospc_auto_mount=""
+    if [ -z "${FAULT_DRILL_ENOSPC_DIR:-}" ] && root_wants_mode enospc "$@"; then
+        if command -v mount >/dev/null 2>&1; then
+            enospc_auto_mount=$(mktemp -d "${TMPDIR:-/tmp}/fd-enospc.XXXXXX" 2>/dev/null || true)
+            if [ -n "$enospc_auto_mount" ] && \
+                    mount -t tmpfs -o "size=${FAULT_DRILL_ENOSPC_SIZE:-64}m" tmpfs "$enospc_auto_mount" 2>/dev/null; then
+                chown postgres "$enospc_auto_mount" 2>/dev/null || true
+                export FAULT_DRILL_ENOSPC_DIR="$enospc_auto_mount"
+            else
+                if [ -n "$enospc_auto_mount" ]; then
+                    rmdir "$enospc_auto_mount" 2>/dev/null || true
+                fi
+                enospc_auto_mount=""
+            fi
+        fi
+    fi
+
+    eio_base=""
+    eio_loop=""
+    eio_dm=""
+    eio_node=""
+    eio_mnt=""
+    eio_ctl=""
+    eio_sz=""
+    eio_helper_pid=""
+    eio_setup_error=""
+    if [ -z "${FAULT_DRILL_EIO_DIR:-}" ] && root_wants_mode eio "$@"; then
+        eio_missing=""
+        for eio_tool in dmsetup losetup mkfs.ext4 mount umount blockdev mknod awk; do
+            if ! command -v "$eio_tool" >/dev/null 2>&1; then
+                eio_missing="$eio_missing $eio_tool"
+            fi
+        done
+        if [ -n "$eio_missing" ]; then
+            eio_setup_error="missing privileged tool(s):$eio_missing"
+        elif [ ! -e /dev/mapper/control ]; then
+            eio_setup_error="device-mapper control node /dev/mapper/control unavailable"
+        elif ! command -v fallocate >/dev/null 2>&1 && ! command -v dd >/dev/null 2>&1; then
+            eio_setup_error="dd/fallocate unavailable for loop backing file"
+        else
+            eio_base=$(mktemp -d "${TMPDIR:-/tmp}/fd-eio.XXXXXX" 2>/dev/null || true)
+            if [ -z "$eio_base" ]; then
+                eio_setup_error="cannot create temporary directory for loop device"
+            else
+                chmod 755 "$eio_base" 2>/dev/null || true
+                eio_dm="fd-eio-$$-$RANDOM"
+                eio_mnt="$eio_base/mnt"
+                eio_ctl="$eio_base/ctl"
+                mkdir -p -- "$eio_mnt" "$eio_ctl" 2>/dev/null || true
+                if ! (dd if=/dev/zero of="$eio_base/disk.img" bs=1M count=128 >/dev/null 2>"$eio_base/setup.err") || \
+                   ! eio_loop=$(losetup -f --show "$eio_base/disk.img" 2>>"$eio_base/setup.err") || \
+                   ! eio_sz=$(blockdev --getsz "$eio_loop" 2>>"$eio_base/setup.err") || \
+                   ! dmsetup create "$eio_dm" --table "0 $eio_sz linear $eio_loop 0" >>"$eio_base/setup.err" 2>&1; then
+                    eio_setup_error="setup failed: $(tail -n 1 "$eio_base/setup.err" 2>/dev/null || true)"
+                else
+                    eio_maj=$(awk '/device-mapper/ {print $1; exit}' /proc/devices 2>/dev/null || true)
+                    eio_min=$(dmsetup info -c --noheadings -o minor "$eio_dm" 2>/dev/null | tr -d ' \t' || true)
+                    eio_node="/dev/fd-eio-$$-$RANDOM"
+                    if [ -z "$eio_maj" ] || [ -z "$eio_min" ] || \
+                       ! mknod "$eio_node" b "$eio_maj" "$eio_min" 2>>"$eio_base/setup.err" || \
+                       ! chmod 660 "$eio_node" 2>>"$eio_base/setup.err" || \
+                       ! mkfs.ext4 -q -F "$eio_node" >>"$eio_base/setup.err" 2>&1 || \
+                       ! mount -t ext4 "$eio_node" "$eio_mnt" >>"$eio_base/setup.err" 2>&1; then
+                        eio_setup_error="filesystem setup failed: $(tail -n 1 "$eio_base/setup.err" 2>/dev/null || true)"
+                    else
+                        chown postgres:postgres "$eio_mnt" 2>/dev/null || true
+                        chmod 777 "$eio_ctl" 2>/dev/null || true
+                        ( eio_helper_loop "$eio_base" "$eio_ctl" "$eio_dm" "$eio_sz" "$eio_node" "$eio_loop" "$eio_mnt" ) &
+                        eio_helper_pid=$!
+                        export FAULT_DRILL_EIO_DIR="$eio_mnt"
+                        export FAULT_DRILL_EIO_CTL="$eio_ctl"
+                    fi
+                fi
+            fi
+        fi
+        if [ -n "$eio_setup_error" ]; then
+            export FAULT_DRILL_EIO_SETUP_ERROR="$eio_setup_error"
+        fi
+    fi
+
+    root_cleanup_enospc() {
+        set +e
+        if [ -n "${enospc_auto_mount:-}" ]; then
+            umount "$enospc_auto_mount" 2>/dev/null || umount -l "$enospc_auto_mount" 2>/dev/null || true
+            rmdir "$enospc_auto_mount" 2>/dev/null || true
+            enospc_auto_mount=""
+        fi
+    }
+    root_cleanup_eio() {
+        set +e
+        local i=0
+        if [ -n "${eio_helper_pid:-}" ]; then
+            kill -TERM "$eio_helper_pid" 2>/dev/null || true
+            wait "$eio_helper_pid" 2>/dev/null || true
+            eio_helper_pid=""
+        fi
+        if [ -n "${eio_dm:-}" ]; then
+            umount "$eio_mnt" 2>/dev/null || true
+            while [ "$i" -lt 20 ]; do
+                dmsetup remove "$eio_dm" 2>/dev/null && break
+                dmsetup remove -f "$eio_dm" 2>/dev/null && break
+                i=$((i + 1))
+                sleep 0.1
+            done
+            eio_dm=""
+        fi
+        if [ -n "${eio_loop:-}" ]; then
+            i=0
+            while [ "$i" -lt 20 ]; do
+                losetup -d "$eio_loop" 2>/dev/null && break
+                i=$((i + 1))
+                sleep 0.1
+            done
+            eio_loop=""
+        fi
+        if [ -n "${eio_node:-}" ] && [ -e "$eio_node" ]; then
+            rm -f -- "$eio_node" 2>/dev/null || true
+            eio_node=""
+        fi
+        if [ -n "${eio_base:-}" ]; then
+            rm -rf -- "$eio_base" 2>/dev/null || true
+            eio_base=""
+        fi
+    }
+
+    need_root_wrapper=0
+    if [ -n "$enospc_auto_mount" ] || [ -n "$eio_base" ] || [ -n "$eio_setup_error" ]; then
+        need_root_wrapper=1
+    fi
+    if [ "$need_root_wrapper" -eq 1 ]; then
+        root_cleanup_all() {
+            root_cleanup_eio
+            root_cleanup_enospc
+        }
+        trap 'root_cleanup_all' EXIT
+        trap 'exit 130' INT
+        trap 'exit 143' TERM
+        set +e
+        if command -v runuser >/dev/null 2>&1; then
+            runuser -u postgres -- env \
+                FAULT_DRILL_ENOSPC_DIR="${FAULT_DRILL_ENOSPC_DIR:-}" \
+                FAULT_DRILL_EIO_DIR="${FAULT_DRILL_EIO_DIR:-}" \
+                FAULT_DRILL_EIO_CTL="${FAULT_DRILL_EIO_CTL:-}" \
+                FAULT_DRILL_EIO_SETUP_ERROR="${FAULT_DRILL_EIO_SETUP_ERROR:-}" \
+                bash "$0" "$@"
+            rc=$?
+        else
+            env \
+                FAULT_DRILL_ENOSPC_DIR="${FAULT_DRILL_ENOSPC_DIR:-}" \
+                FAULT_DRILL_EIO_DIR="${FAULT_DRILL_EIO_DIR:-}" \
+                FAULT_DRILL_EIO_CTL="${FAULT_DRILL_EIO_CTL:-}" \
+                FAULT_DRILL_EIO_SETUP_ERROR="${FAULT_DRILL_EIO_SETUP_ERROR:-}" \
+                gosu postgres bash "$0" "$@"
+            rc=$?
+        fi
+        set -e
+        root_cleanup_all
+        trap - EXIT INT TERM
+        exit "$rc"
+    fi
+    if command -v runuser >/dev/null 2>&1; then
+        exec runuser -u postgres -- bash "$0" "$@"
+    fi
+    exec gosu postgres bash "$0" "$@"
 fi
 
 usage() {
@@ -127,10 +381,25 @@ Modes (comma-separated, repeatable --modes; default: all):
                        survive and the uncommitted row is absent. On pgrust
                        this is an explicit SKIP: the checkpointer is an
                        in-process thread, not a freezeable child process.
-  enospc               Explicit SKIP: ENOSPC needs a dedicated fault-injection
-                       filesystem or privileged small mount; not simulated.
-  eio                  Explicit SKIP: EIO needs dm-flakey/dm-error, scsi_debug,
-                       or another fault-injection block device; not simulated.
+  enospc               Fill a small dedicated tmpfs with real data until
+                       ENOSPC, then verify failed writes/temp sort error cleanly,
+                       partial transactions roll back, server remains usable or
+                       restarts cleanly after freeing space, and committed rows
+                       survive with no silent truncation/corruption. Uses a
+                       small tmpfs auto-mounted when running as root in a
+                       privileged container, or --enospc-dir/FAULT_DRILL_ENOSPC_DIR
+                       pointing at a pre-mounted tmpfs (48-256 MB); otherwise an
+                       explicit SKIP with the exact reason (never a fake PASS).
+  eio                  Real EIO drill on a privileged loop-backed ext4 over a
+                       device-mapper linear target; switch the target to dm-error
+                       while running, verify the failed transaction does not
+                       commit, the server reports the I/O error (and may abort),
+                       then restore the linear target, remount, restart and
+                       verify committed rows survive and the failed row is
+                       absent. Auto-provisioned when running as root in a
+                       privileged container with dmsetup/losetup/mkfs.ext4 and
+                       loop/device-mapper access (128 MB loop file under TMPDIR);
+                       otherwise an explicit SKIP with the setup reason.
   fsync                Explicit SKIP: fsync failure/power-loss needs block or
                        syscall fault injection; not simulated.
   all                  Expand to every mode listed above.
@@ -164,6 +433,15 @@ Options:
                           Default: sibling .json for an explicit --report,
                           else /tmp/pgrust-fault-injection-drill.json.
   --timeout SECONDS       Startup/readiness/step timeout (default 120).
+  --enospc-dir DIR        Existing writable directory on a small filesystem
+                          (ideally a tmpfs mount, total <= 1 GiB) used only for
+                          the enospc mode's disposable PGDATA and fill file
+                          (or FAULT_DRILL_ENOSPC_DIR). The mode refuses to fill
+                          a filesystem larger than 1 GiB.
+  --enospc-size MB        Size of the tmpfs auto-mounted for enospc when
+                          running as root in a privileged container (or
+                          FAULT_DRILL_ENOSPC_SIZE; default 64, range 48-1024).
+                          Must leave room for initdb (~40 MB) plus fill space.
   --port-base PORT        First port of the per-mode non-default range
                           (default 55450; range must not include 5432).
   --keep                  Keep this run's disposable directory/logs.
@@ -329,6 +607,24 @@ while [ $# -gt 0 ]; do
             TIMEOUT=${1#*=}
             shift
             ;;
+        --enospc-dir)
+            need_value "$1" "$#"
+            ENOSPC_DIR=$2
+            shift 2
+            ;;
+        --enospc-dir=*)
+            ENOSPC_DIR=${1#*=}
+            shift
+            ;;
+        --enospc-size)
+            need_value "$1" "$#"
+            ENOSPC_SIZE=$2
+            shift 2
+            ;;
+        --enospc-size=*)
+            ENOSPC_SIZE=${1#*=}
+            shift
+            ;;
         --port-base)
             need_value "$1" "$#"
             PORT_BASE=$2
@@ -405,6 +701,12 @@ fi
 case "$PORT_BASE" in
     ''|*[!0-9]*) usage_error "--port-base must be a positive integer" ;;
 esac
+case "$ENOSPC_SIZE" in
+    ''|*[!0-9]*) usage_error "--enospc-size/FAULT_DRILL_ENOSPC_SIZE must be a positive integer (MB)" ;;
+esac
+if [ "$ENOSPC_SIZE" -lt 48 ] || [ "$ENOSPC_SIZE" -gt 1024 ]; then
+    usage_error "--enospc-size must be between 48 and 1024 MB"
+fi
 if [ "$PORT_BASE" -lt 1024 ] || [ "$PORT_BASE" -gt 65527 ]; then
     usage_error "--port-base must be between 1024 and 65527 (8 ports)"
 fi
@@ -581,8 +883,8 @@ mode_description() {
         wal_truncate) printf '%s' "truncate WAL through checkpoint record; verify startup recovery failure reported" ;;
         wal_corruption) printf '%s' "corrupt post-checkpoint WAL record; verify corruption reported and not silently served" ;;
         checkpoint_interrupt) printf '%s' "freeze checkpointer, queue CHECKPOINT, crash; verify recovery invariants" ;;
-        enospc) printf '%s' "explicit SKIP: ENOSPC requires dedicated fault-injection mount/filesystem" ;;
-        eio) printf '%s' "explicit SKIP: EIO requires fault-injection block device" ;;
+        enospc) printf '%s' "fill small tmpfs to ENOSPC, verify failed write/rollback/temp error and clean restart after freeing space (SKIP when no small mount available)" ;;
+        eio) printf '%s' "dm-error EIO on loop-backed ext4; verify failed tx not committed, recovery after restoring linear (SKIP when privileged dm/loop unavailable)" ;;
         fsync) printf '%s' "explicit SKIP: fsync failure/power-loss requires block or syscall fault injection" ;;
         *) printf '%s' "unknown" ;;
     esac
@@ -623,6 +925,13 @@ cleanup() {
     trap - EXIT INT TERM
     set +e
     stop_server
+    if [ -n "${ENOSPC_WORK_DIR:-}" ] && [ -d "$ENOSPC_WORK_DIR" ]; then
+        rm -rf -- "$ENOSPC_WORK_DIR" 2>/dev/null || true
+    fi
+    if [ -n "${ENOSPC_MOUNTED_DIR:-}" ]; then
+        umount -- "$ENOSPC_MOUNTED_DIR" 2>/dev/null || true
+        rmdir -- "$ENOSPC_MOUNTED_DIR" 2>/dev/null || true
+    fi
     if [ -n "${RUN_DIR:-}" ] && [ -d "$RUN_DIR" ]; then
         if [ "$KEEP" -eq 1 ]; then
             info "keeping run directory: $RUN_DIR"
@@ -781,6 +1090,8 @@ crash_postmaster() {
     CRASH_CHILD_COUNT=0
     CRASH_CHILDREN_SURVIVED=0
     CRASH_LAST_CHILD=""
+ENOSPC_WORK_DIR=""
+ENOSPC_MOUNTED_DIR=""
     if [ -z "$pid" ]; then
         fail_mode "internal error: crash_postmaster called with no SERVER_PID"
     fi
@@ -1304,12 +1615,20 @@ mode_checkpoint_interrupt() {
 # --- Explicit SKIP modes ----------------------------------------------------
 
 skip_enospc() {
-    printf '%s\n' "SKIP: ENOSPC not simulated - an unprivileged postgres:18 container/host has no reliable way to exhaust only the disposable PGDATA/WAL filesystem without a privileged tiny tmpfs/loop mount or fault-injection filesystem (CAP_SYS_ADMIN unavailable; host /tmp shared); requires a dedicated small-size tmpfs/loop-backed mount or dm-flonum/fault-injection FS, plus a fill workload, to assert committed-data invariants under ENOSPC; not counted as PASS" >"$MODE_DETAIL_FILE"
+    local reason=""
+    if [ -n "${RUN_DIR:-}" ] && [ -s "$RUN_DIR/enospc/mount.err" ]; then
+        reason=" (mount error: $(short_err "$RUN_DIR/enospc/mount.err"))"
+    fi
+    printf '%s\n' "SKIP: ENOSPC not simulated - no small dedicated writable filesystem/tmpfs available: --enospc-dir/FAULT_DRILL_ENOSPC_DIR is unset and the current user cannot mount tmpfs (CAP_SYS_ADMIN unavailable; shared host /tmp is too large to fill safely)${reason}. Run as root in a privileged container (the script auto-mounts a ${ENOSPC_SIZE}MB tmpfs), or pre-mount a 48-256MB tmpfs and pass --enospc-dir DIR; not counted as PASS" >"$MODE_DETAIL_FILE"
     exit 99
 }
 
 skip_eio() {
-    printf '%s\n' "SKIP: EIO (read/write I/O error) not simulated - requires a fault-injection block device (dm-flakey/dm-error, scsi_debug, or FUSE/overlay hook) or privileged mount; unavailable inside unprivileged postgres:18 container with --network none; needs a dedicated kernel/block fault-injection harness to inject EIO on data/WAL reads/writes and verify recovery; not counted as PASS" >"$MODE_DETAIL_FILE"
+    local reason=""
+    if [ -n "${FAULT_DRILL_EIO_SETUP_ERROR:-}" ]; then
+        reason=" (privileged setup probe: $FAULT_DRILL_EIO_SETUP_ERROR)"
+    fi
+    printf '%s\n' "SKIP: EIO (read/write I/O error) not simulated - the privileged loop+device-mapper EIO path is unavailable${reason}. The eio mode requires root in a privileged container with loop devices, /dev/mapper/control, dmsetup, losetup, and mkfs.ext4 (it auto-provisions a 128MB loop-backed ext4 over dm-linear and toggles the dm error target), or a dedicated block fault-injection lab (dm-flakey/scsi_debug); not counted as PASS" >"$MODE_DETAIL_FILE"
     exit 99
 }
 
@@ -1318,12 +1637,408 @@ skip_fsync() {
     exit 99
 }
 
+# --- Mode: enospc -----------------------------------------------------------
+
+# True while the disposable server process is alive (not exited/zombie).
+server_running() {
+    local pid=${SERVER_PID:-} state
+    if [ -z "$pid" ]; then
+        return 1
+    fi
+    if ! kill -0 "$pid" 2>/dev/null; then
+        return 1
+    fi
+    state=$(process_state "$pid")
+    case "$state" in
+        Z*) return 1 ;;
+    esac
+    return 0
+}
+
+# Reap an exited server and return its exit status in ENOSPC_SERVER_RC.
+reap_dead_server() {
+    local pid=${SERVER_PID:-}
+    ENOSPC_SERVER_RC="unknown"
+    if [ -z "$pid" ]; then
+        return 0
+    fi
+    SERVER_PID=""
+    set +e
+    wait "$pid" 2>/dev/null
+    ENOSPC_SERVER_RC=$?
+    set -e
+}
+
+err_is_enospc() {
+    grep -Eqi 'No space left on device|ENOSPC|disk is full|disk full|not enough space' "$1"
+}
+
+short_err() {
+    tr '\n' ' ' <"$1" 2>/dev/null | sed 's/[[:space:]]\+/ /g; s/^ //; s/ $//' | cut -c1-240
+}
+
 mode_enospc() {
-    skip_enospc
+    local dir="$RUN_DIR/enospc"
+    local port sock log work data fill
+    local total_kb avail_kb fill_kb fill_rc fill_size
+    local tx_full_rc tx_full_err sort_rc sort_err atomic_rc atomic_err
+    local ids_out after_full_visible="" sort_note="" atomic_note="" server_note="" crash_note=""
+    local post_check_note="" expected
+
+    port=$(port_for_mode enospc)
+    sock="$RUN_DIR/s-$port"
+    mkdir -p -- "$dir" "$sock"
+
+    if [ -z "$ENOSPC_DIR" ]; then
+        local mnt="$RUN_DIR/enospc-mnt"
+        mkdir -p -- "$mnt" 2>/dev/null || true
+        if command -v mount >/dev/null 2>&1 && \
+                mount -t tmpfs -o "size=${ENOSPC_SIZE}m" tmpfs "$mnt" 2>"$dir/mount.err"; then
+            ENOSPC_MOUNTED_DIR=$mnt
+            ENOSPC_DIR=$mnt
+        else
+            rmdir -- "$mnt" 2>/dev/null || true
+            skip_enospc
+        fi
+    fi
+    if [ ! -d "$ENOSPC_DIR" ] || [ ! -w "$ENOSPC_DIR" ]; then
+        fail_mode "enospc target directory is missing or not writable: $ENOSPC_DIR"
+    fi
+    total_kb=$(df -Pk "$ENOSPC_DIR" 2>/dev/null | awk 'NR==2 {print $2}')
+    avail_kb=$(df -Pk "$ENOSPC_DIR" 2>/dev/null | awk 'NR==2 {print $4}')
+    case "$total_kb" in
+        ''|*[!0-9]*) fail_mode "cannot determine filesystem size for enospc target: $ENOSPC_DIR" ;;
+    esac
+    if [ "$total_kb" -gt 1048576 ]; then
+        fail_mode "refusing to fill enospc target filesystem (${total_kb}KB total > 1048576KB limit): $ENOSPC_DIR; pass a dedicated tmpfs mount (48-256MB) via --enospc-dir/FAULT_DRILL_ENOSPC_DIR"
+    fi
+    if [ "$avail_kb" -lt 45056 ]; then
+        fail_mode "enospc target filesystem has only ${avail_kb}KB free; need >= 45056KB free before initdb on $ENOSPC_DIR (a 48MB+ tmpfs)"
+    fi
+
+    work="$ENOSPC_DIR/fd-enospc-$$"
+    ENOSPC_WORK_DIR=$work
+    data="$work/data"
+    fill="$work/fill.bin"
+    log="$dir/postgres.log"
+    mkdir -p -- "$work" || fail_mode "cannot create enospc work dir under $ENOSPC_DIR"
+    info "enospc: target filesystem $ENOSPC_DIR total=${total_kb}KB avail=${avail_kb}KB"
+
+    init_cluster "$data" "$dir/initdb.log"
+    start_pg_server "$data" "$sock" "$port" "$log"
+    if ! wait_pg_ready "$sock" "$port" "$log"; then
+        fail_mode "enospc cluster did not become ready"
+    fi
+
+    if ! psql_at "$sock" "$port" "CREATE TABLE public.fault_enospc (id bigint PRIMARY KEY, note text NOT NULL, val integer NOT NULL); ALTER TABLE public.fault_enospc ALTER COLUMN note SET STORAGE EXTERNAL; INSERT INTO public.fault_enospc VALUES (1, 'committed-before-full', 10);" >"$dir/seed.log" 2>&1; then
+        fail_mode "failed to seed fault_enospc table: $(tail -n 1 "$dir/seed.log" 2>/dev/null || true)"
+    fi
+    if ! psql_at "$sock" "$port" "CHECKPOINT;" >"$dir/checkpoint.log" 2>&1; then
+        fail_mode "failed to checkpoint seeded enospc table: $(tail -n 1 "$dir/checkpoint.log" 2>/dev/null || true)"
+    fi
+
+    # Fill the small filesystem until the kernel reports ENOSPC.
+    set +e
+    dd if=/dev/zero of="$fill" bs=64k >"$dir/fill.out" 2>"$dir/fill.err"
+    fill_rc=$?
+    set -e
+    fill_kb=$(df -Pk "$ENOSPC_DIR" 2>/dev/null | awk 'NR==2 {print $4}')
+    fill_size=$(wc -c <"$fill" 2>/dev/null | tr -d '[:space:]' || true)
+    [ -n "$fill_size" ] || fill_size=0
+    if [ "$fill_rc" -eq 0 ] || [ "${fill_kb:-999999}" -gt 64 ]; then
+        fail_mode "fill workload did not exhaust the filesystem (dd rc=$fill_rc, fill=${fill_size} bytes, free=${fill_kb:-?}KB); need a smaller tmpfs"
+    fi
+    if ! err_is_enospc "$dir/fill.err"; then
+        fail_mode "fill failed (rc=$fill_rc) without ENOSPC evidence: $(short_err "$dir/fill.err")"
+    fi
+
+    # Phase A: a large transactional write at zero free space must fail with ENOSPC.
+    set +e
+    psql_run -v ON_ERROR_STOP=1 -h "$sock" -p "$port" -U postgres -d postgres -At \
+        -c "BEGIN; INSERT INTO public.fault_enospc SELECT g, repeat('x', 1048576), g FROM generate_series(2, 8) g; COMMIT;" \
+        >"$dir/tx_full.out" 2>"$dir/tx_full.err"
+    tx_full_rc=$?
+    set -e
+    if [ "$tx_full_rc" -eq 0 ]; then
+        fail_mode "large transaction unexpectedly succeeded on a full filesystem (fill=${fill_size} bytes, free=${fill_kb}KB)"
+    fi
+    if ! err_is_enospc "$dir/tx_full.err"; then
+        fail_mode "failed transaction (rc=$tx_full_rc) did not report ENOSPC: $(short_err "$dir/tx_full.err")"
+    fi
+    tx_full_err=$(short_err "$dir/tx_full.err")
+
+    if server_running; then
+        server_note="stayed up"
+        if ! ids_out=$(psql_at "$sock" "$port" "SELECT id FROM public.fault_enospc ORDER BY id" 2>"$dir/after_full.err"); then
+            fail_mode "query after failed ENOSPC transaction failed: $(short_err "$dir/after_full.err")"
+        fi
+        ids_out=$(printf '%s' "$ids_out" | tr -d '[:space:]')
+        if [ "$ids_out" != "1" ]; then
+            fail_mode "failed ENOSPC transaction left visible rows [$ids_out] (expected only committed seed id=1)"
+        fi
+        after_full_visible="only-row-1-visible"
+
+        # Phase B: temp/sort file write while full must fail cleanly with ENOSPC.
+        set +e
+        psql_run -v ON_ERROR_STOP=1 -h "$sock" -p "$port" -U postgres -d postgres -At \
+            -c "SET work_mem='64kB'; SELECT count(*) FROM (SELECT g AS a, repeat('y', 200) AS b FROM generate_series(1, 200000) g ORDER BY b, a) s;" \
+            >"$dir/sort.out" 2>"$dir/sort.err"
+        sort_rc=$?
+        set -e
+        if [ "$sort_rc" -eq 0 ]; then
+            fail_mode "large temp/sort query unexpectedly succeeded on a full filesystem"
+        fi
+        if ! err_is_enospc "$dir/sort.err"; then
+            fail_mode "failed temp/sort query (rc=$sort_rc) did not report ENOSPC: $(short_err "$dir/sort.err")"
+        fi
+        sort_err=$(short_err "$dir/sort.err")
+        sort_note="temp/sort failed rc=$sort_rc ($sort_err)"
+        if ! server_running; then
+            reap_dead_server
+            server_note="exited after temp/sort ENOSPC (rc=$ENOSPC_SERVER_RC)"
+        fi
+
+        if server_running; then
+            # Phase C: give back 256KB headroom, then a transaction whose first
+            # small INSERT fits but whose second large INSERT hits ENOSPC must
+            # roll back the entire transaction.
+            if command -v truncate >/dev/null 2>&1; then
+                truncate -s -262144 "$fill" || fail_mode "failed to free 256KB headroom from $fill"
+            else
+                fail_mode "truncate utility required for enospc headroom phase"
+            fi
+            avail_kb=$(df -Pk "$ENOSPC_DIR" 2>/dev/null | awk 'NR==2 {print $4}')
+            set +e
+            psql_run -v ON_ERROR_STOP=1 -h "$sock" -p "$port" -U postgres -d postgres -At \
+                -c "BEGIN; INSERT INTO public.fault_enospc VALUES (4, 'small-in-tx-must-rollback', 40); INSERT INTO public.fault_enospc SELECT g, repeat('z', 1048576), g FROM generate_series(5, 10) g; COMMIT;" \
+                >"$dir/tx_atomic.out" 2>"$dir/tx_atomic.err"
+            atomic_rc=$?
+            set -e
+            if [ "$atomic_rc" -eq 0 ]; then
+                fail_mode "partially-fitting transaction unexpectedly committed with ${avail_kb}KB free on full filesystem"
+            fi
+            if ! err_is_enospc "$dir/tx_atomic.err"; then
+                fail_mode "atomicity-phase transaction (rc=$atomic_rc) did not report ENOSPC: $(short_err "$dir/tx_atomic.err")"
+            fi
+            atomic_err=$(short_err "$dir/tx_atomic.err")
+            if ! ids_out=$(psql_at "$sock" "$port" "SELECT id FROM public.fault_enospc ORDER BY id" 2>"$dir/after_atomic.err"); then
+                fail_mode "query after atomicity-phase ENOSPC transaction failed: $(short_err "$dir/after_atomic.err")"
+            fi
+            ids_out=$(printf '%s' "$ids_out" | tr -d '[:space:]')
+            if [ "$ids_out" != "1" ]; then
+                fail_mode "partial transaction leaked rows after ENOSPC failure [$ids_out] (expected only committed seed id=1; small row 4 must roll back)"
+            fi
+            atomic_note="partial tx (small row 4 + big insert) failed rc=$atomic_rc ($atomic_err) with row 4 rolled back; only-row-1-visible"
+        fi
+    else
+        reap_dead_server
+        server_note="exited after ENOSPC (rc=$ENOSPC_SERVER_RC)"
+        after_full_visible="not-queried-server-dead"
+        sort_note="not-run-server-dead"
+        atomic_note="not-run-server-dead"
+    fi
+
+    # Free the filler and stop/restart on the same data directory.
+    rm -f -- "$fill" 2>/dev/null || true
+    avail_kb=$(df -Pk "$ENOSPC_DIR" 2>/dev/null | awk 'NR==2 {print $4}')
+    if [ "${avail_kb:-0}" -lt 4096 ]; then
+        fail_mode "freeing filler did not recover filesystem space (free=${avail_kb:-?}KB)"
+    fi
+    stop_server
+    if grep -Eqi 'page verification failed|invalid page in block|incorrect resource manager data checksum|invalid magic number|invalid WAL record' "$log" 2>/dev/null; then
+        fail_mode "server log reported corruption/WAL violation during ENOSPC drill: $(grep -Ei 'page verification failed|invalid page in block|incorrect resource manager data checksum|invalid magic number|invalid WAL record' "$log" | tail -n 1)"
+    fi
+
+    start_pg_server "$data" "$sock" "$port" "$log"
+    if ! wait_pg_ready "$sock" "$port" "$log"; then
+        fail_mode "restart after ENOSPC and freeing space did not become ready (see $log)"
+    fi
+    if ! ids_out=$(psql_at "$sock" "$port" "SELECT id || ':' || note || ':' || val FROM public.fault_enospc ORDER BY id" 2>"$dir/verify_restart.err"); then
+        fail_mode "query after ENOSPC restart failed: $(short_err "$dir/verify_restart.err")"
+    fi
+    if [ "$ids_out" != "1:committed-before-full:10" ]; then
+        fail_mode "committed/rollback invariant failed after ENOSPC restart: got [$ids_out], expected [1:committed-before-full:10]"
+    fi
+    if ! psql_at "$sock" "$port" "INSERT INTO public.fault_enospc VALUES (3, 'committed-after-free', 30); CHECKPOINT;" >"$dir/post_free.log" 2>&1; then
+        fail_mode "post-free commit/checkpoint failed: $(tail -n 1 "$dir/post_free.log" 2>/dev/null || true)"
+    fi
+    if ! ids_out=$(psql_at "$sock" "$port" "SELECT id || ':' || note || ':' || val FROM public.fault_enospc ORDER BY id" 2>"$dir/verify_final.err"); then
+        fail_mode "final query after post-free commit failed: $(short_err "$dir/verify_final.err")"
+    fi
+    expected=$(printf '1:committed-before-full:10\n3:committed-after-free:30')
+    if [ "$ids_out" != "$expected" ]; then
+        fail_mode "final data invariant failed after ENOSPC recovery: got [$ids_out], expected [$expected]"
+    fi
+    stop_server
+    if grep -Eqi 'PANIC:|panicked at' "$log" 2>/dev/null; then
+        crash_note="; log contains panic: $(grep -Ei 'PANIC:|panicked at' "$log" | tail -n 1 | sed 's/^.*: //' | cut -c1-100)"
+    fi
+    if grep -Eq 'database system was interrupted|automatic recovery in progress|redo starts at' "$log" 2>/dev/null; then
+        post_check_note="; restart log shows crash recovery"
+    fi
+
+    pass_mode "real ENOSPC on ${total_kb}KB filesystem ($ENOSPC_DIR): seed row 1 committed+checkpointed; fill hit ENOSPC at ${fill_size} bytes (free=${fill_kb}KB); large write tx failed rc=$tx_full_rc ($tx_full_err); joined=$after_full_visible; $sort_note; $atomic_note; server $server_note; freed filler (free=${avail_kb}KB), restarted cleanly, recovered only committed row 1 and committed row 3 after free (final rows 1,3)$post_check_note$crash_note"
+}
+
+# Send one request to the root-side eio helper and wait for its response.
+eio_ctl_cmd() {
+    local ctl=$1 cmd=$2 req resp i out
+    req="$ctl/req"
+    resp="$ctl/resp"
+    EIO_CTL_RESP=""
+    rm -f -- "$resp" 2>/dev/null || true
+    if ! printf '%s\n' "$cmd" >"$req.tmp" 2>/dev/null || \
+       ! mv -f -- "$req.tmp" "$req" 2>/dev/null; then
+        EIO_CTL_RESP="cannot submit request to $ctl"
+        return 1
+    fi
+    i=0
+    while [ "$i" -lt 400 ]; do
+        if [ -f "$resp" ]; then
+            out=$(head -n 1 "$resp" 2>/dev/null || true)
+            EIO_CTL_RESP=$out
+            rm -f -- "$resp" 2>/dev/null || true
+            case "$out" in
+                ok*) return 0 ;;
+                *) return 1 ;;
+            esac
+        fi
+        sleep 0.05
+        i=$((i + 1))
+    done
+    EIO_CTL_RESP="timed out waiting for helper response to $cmd"
+    return 1
 }
 
 mode_eio() {
-    skip_eio
+    local eio_dir=${FAULT_DRILL_EIO_DIR:-}
+    local ctl=${FAULT_DRILL_EIO_CTL:-}
+    local dir port sock data log
+    local rc err ids_out panic_line server_note="" crash_note="" pgrust_panic_note=""
+    local expected
+
+    if [ -z "$eio_dir" ] || [ -z "$ctl" ]; then
+        skip_eio
+    fi
+    port=$(port_for_mode eio)
+    sock="$RUN_DIR/s-$port"
+    dir="$RUN_DIR/eio"
+    mkdir -p -- "$sock" "$dir"
+    data="$eio_dir/data"
+    log="$dir/postgres.log"
+
+    init_cluster "$data" "$dir/initdb.log"
+    start_pg_server "$data" "$sock" "$port" "$log"
+    if ! wait_pg_ready "$sock" "$port" "$log"; then
+        fail_mode "eio cluster did not become ready"
+    fi
+    if ! psql_at "$sock" "$port" "CREATE TABLE public.eio_t (id bigint PRIMARY KEY, note text NOT NULL); INSERT INTO public.eio_t VALUES (1, 'committed-before-eio'); CHECKPOINT;" >"$dir/seed.log" 2>&1; then
+        fail_mode "failed to seed eio table: $(tail -n 1 "$dir/seed.log" 2>/dev/null || true)"
+    fi
+    if ! eio_ctl_cmd "$ctl" inject_eio; then
+        fail_mode "failed to inject EIO via device-mapper helper: $EIO_CTL_RESP"
+    fi
+
+    set +e
+    if command -v timeout >/dev/null 2>&1; then
+        if [ "$TARGET_FLAVOR" = pgrust ]; then
+            timeout "$TIMEOUT" "$PSQL_BIN" -X -v ON_ERROR_STOP=1 -h "$sock" -p "$port" \
+                -U postgres -d postgres -At \
+                -c "BEGIN; INSERT INTO public.eio_t VALUES (2, 'must-not-commit-after-eio'); COMMIT;" \
+                >"$dir/tx_eio.out" 2>"$dir/tx_eio.err"
+        else
+            timeout "$TIMEOUT" "$PSQL_BIN" -X -w -v ON_ERROR_STOP=1 -h "$sock" -p "$port" \
+                -U postgres -d postgres -At \
+                -c "BEGIN; INSERT INTO public.eio_t VALUES (2, 'must-not-commit-after-eio'); COMMIT;" \
+                >"$dir/tx_eio.out" 2>"$dir/tx_eio.err"
+        fi
+        rc=$?
+    else
+        psql_run -v ON_ERROR_STOP=1 -h "$sock" -p "$port" \
+            -U postgres -d postgres -At \
+            -c "BEGIN; INSERT INTO public.eio_t VALUES (2, 'must-not-commit-after-eio'); COMMIT;" \
+            >"$dir/tx_eio.out" 2>"$dir/tx_eio.err"
+        rc=$?
+    fi
+    set -e
+    if [ "$rc" -eq 0 ]; then
+        stop_server
+        fail_mode "transaction unexpectedly succeeded under injected EIO (dm-error target); expected write/fsync failure"
+    fi
+    if [ "$rc" -eq 124 ]; then
+        stop_server
+        fail_mode "EIO transaction client timed out after ${TIMEOUT}s; server or client hung instead of reporting an I/O error"
+    fi
+    if ! grep -Eqi 'Input/output error|Read-only file system|PANIC:|server closed the connection|connection to server was lost|could not fdatasync|could not fsync' "$dir/tx_eio.err"; then
+        stop_server
+        fail_mode "failed EIO transaction (rc=$rc) has no I/O error evidence: $(short_err "$dir/tx_eio.err")"
+    fi
+    err=$(grep -m1 -Ei 'PANIC:|Input/output error|Read-only file system|could not fdatasync|could not fsync' "$dir/tx_eio.err" 2>/dev/null | tr '\n' ' ' | sed 's/[[:space:]]\+/ /g; s/^ //; s/ $//' || true)
+    if [ -z "$err" ]; then
+        err=$(short_err "$dir/tx_eio.err")
+    fi
+
+    if server_running; then
+        set +e
+        ids_out=$(psql_at "$sock" "$port" "SELECT id FROM public.eio_t ORDER BY id" 2>"$dir/after_eio.err")
+        rc=$?
+        set -e
+        if [ "$rc" -eq 0 ]; then
+            ids_out=$(printf '%s' "$ids_out" | tr -d '[:space:]')
+            if [ "$ids_out" != "1" ]; then
+                stop_server
+                fail_mode "EIO-failed transaction committed/left rows while server stayed up: [$ids_out] (expected only committed row 1)"
+            fi
+            server_note="stayed up after EIO error (query still saw only row 1); stopped before restoring device"
+        else
+            server_note="top-level process still running after EIO error (post-error query failed rc=$rc); stopped before restoring device"
+        fi
+        stop_server
+    else
+        reap_dead_server
+        server_note="terminated after EIO error (rc=$ENOSPC_SERVER_RC)"
+    fi
+    if ! eio_ctl_cmd "$ctl" restore_linear; then
+        fail_mode "failed to restore linear target/remount filesystem after EIO: $EIO_CTL_RESP"
+    fi
+    if ! grep -Eqi 'could not fdatasync|could not fsync|could not write|Input/output error|Read-only file system' "$log" 2>/dev/null; then
+        fail_mode "server log has no EIO/fdatasync/read-only error evidence"
+    fi
+    panic_line=$(grep -Ei 'PANIC:.*(fdatasync|fsync|Input/output|Read-only)|could not (fdatasync|fsync)' "$log" 2>/dev/null | head -n 1 | sed -E 's/^[0-9-]+ [0-9:.]+ [A-Z]+( \[[0-9]+\])? //; s/[[:space:]]+/ /g' | cut -c1-200)
+    if [ -z "$panic_line" ]; then
+        panic_line=$(grep -Ei 'PANIC:|Input/output error|Read-only file system' "$log" 2>/dev/null | head -n 1 | sed -E 's/^[0-9-]+ [0-9:.]+ [A-Z]+( \[[0-9]+\])? //; s/[[:space:]]+/ /g' | cut -c1-200)
+    fi
+    if [ "$TARGET_FLAVOR" = pgrust ] && grep -Eq 'panicked at|panicking backend query' "$log" 2>/dev/null; then
+        pgrust_panic_note="; pgrust also panicked the backend thread (Rust panic, signal 6/abort) after reporting the I/O panic"
+    fi
+
+    start_pg_server "$data" "$sock" "$port" "$log"
+    if ! wait_pg_ready "$sock" "$port" "$log"; then
+        fail_mode "restart after EIO and restoring linear target did not become ready (see $log)"
+    fi
+    if ! ids_out=$(psql_at "$sock" "$port" "SELECT id || ':' || note FROM public.eio_t ORDER BY id" 2>"$dir/verify_restart.err"); then
+        fail_mode "query after EIO recovery failed: $(short_err "$dir/verify_restart.err")"
+    fi
+    if [ "$ids_out" != "1:committed-before-eio" ]; then
+        fail_mode "commit/rollback invariant failed after EIO recovery: got [$ids_out], expected [1:committed-before-eio]"
+    fi
+    if ! psql_at "$sock" "$port" "INSERT INTO public.eio_t VALUES (3, 'committed-after-eio-recovery'); CHECKPOINT;" >"$dir/post_eio.log" 2>&1; then
+        fail_mode "post-EIO commit/checkpoint failed: $(tail -n 1 "$dir/post_eio.log" 2>/dev/null || true)"
+    fi
+    if ! ids_out=$(psql_at "$sock" "$port" "SELECT id || ':' || note FROM public.eio_t ORDER BY id" 2>"$dir/verify_final.err"); then
+        fail_mode "final query after EIO recovery failed: $(short_err "$dir/verify_final.err")"
+    fi
+    expected=$(printf '1:committed-before-eio\n3:committed-after-eio-recovery')
+    if [ "$ids_out" != "$expected" ]; then
+        fail_mode "final data invariant failed after EIO recovery: got [$ids_out], expected [$expected]"
+    fi
+    stop_server
+    if grep -Eq 'database system was interrupted|automatic recovery in progress|redo starts at' "$log" 2>/dev/null; then
+        crash_note="; restart log shows crash recovery"
+    else
+        crash_note="; restart succeeded without crash-recovery log"
+    fi
+    pass_mode "real EIO (dm-error target over loop-backed ext4): seed row 1 committed+checkpointed; injected EIO made transaction fail rc=$rc ($err); server $server_note; restored dm-linear and remounted; restart recovered only committed row 1, failed row 2 absent, post-recovery row 3 committed (final rows 1,3)$crash_note; log: $panic_line$pgrust_panic_note"
 }
 
 mode_fsync() {
@@ -1356,6 +2071,13 @@ run_mode() {
             trap - EXIT INT TERM
             set +e
             stop_server
+            if [ -n "${ENOSPC_WORK_DIR:-}" ] && [ -d "$ENOSPC_WORK_DIR" ]; then
+                rm -rf -- "$ENOSPC_WORK_DIR" 2>/dev/null || true
+            fi
+            if [ -n "${ENOSPC_MOUNTED_DIR:-}" ]; then
+                umount -- "$ENOSPC_MOUNTED_DIR" 2>/dev/null || true
+                rmdir -- "$ENOSPC_MOUNTED_DIR" 2>/dev/null || true
+            fi
             exit "$status"
         }
         trap cleanup_mode EXIT

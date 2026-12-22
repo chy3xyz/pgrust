@@ -8,7 +8,15 @@ one debug build**; they are **not production evidence** and do not close the
 G1 fault-injection boundary. Native PostgreSQL 18 remains the verified
 reference path and the source of truth for data that cannot be lost.
 
+W44 follow-up (2026-12-22): a Linux arm64 fast-profile run in a privileged
+container added real `enospc` PASS and `eio` PASS (6 PASS, 0 FAIL, 2 SKIP:
+`checkpoint_interrupt` and `fsync` SKIP); see
+`docs/production/fault-injection-lab.md`. That Linux run is still experimental
+and not production evidence; the W28 macOS results below remain the historical
+record.
+
 Related: `docs/production/fault-injection-matrix.md`,
+`docs/production/fault-injection-lab.md`,
 `scripts/ops/fault_injection_drill.sh`, `docs/production/live-verification.md`,
 `docs/runbooks/operations.md`, and `docs/production/verification-gaps.md`.
 
@@ -234,9 +242,11 @@ fault_injection_drill.sh: [FAIL] checkpoint_interrupt (8s) - failed with exit st
 - **`checkpoint_interrupt` on pgrust:** pending/mid-checkpoint crash injection
   on an in-process checkpointer thread (needs a product fault hook or a
   deterministic load/crash harness); not covered by this run.
-- **ENOSPC, EIO, fsync failure, and true power loss** for both native PG18 and
-  pgrust: require privileged block/filesystem fault injection or a VM power-cut
-  harness; explicitly SKIPped here.
+- **fsync failure and true power loss** for both native PG18 and pgrust:
+  require timed block fault injection (dm-flakey/dm-flonum) or a VM power-cut
+  harness; explicitly SKIPped here. (W44 later passed real tmpfs `enospc` and
+  static dm-error `eio` experimentally on Linux fast-profile; see
+  `docs/production/fault-injection-lab.md`.)
 - **Crash artifacts and supervisor behavior:** this run killed the whole process
   tree and restarted manually; it did not exercise pgrust's internal
   `restart_after_crash` generation restart, external supervisor crash JSON,

@@ -1,0 +1,503 @@
+# Fault-injection lab: real ENOSPC and EIO in privileged Linux containers (W44)
+
+Status: W44 deliverable, 2026-12-22. This extends the G1/G7 fault-injection
+matrix with **real Linux privileged-container evidence** for `enospc` and
+`eio`, for both native PostgreSQL 18 (reference) and the gated experimental
+pgrust Linux build. The harness changes live in
+`scripts/ops/fault_injection_drill.sh`; no Rust/product code was changed.
+
+- **Native PostgreSQL 18:** `enospc` PASS, `eio` PASS (real tmpfs ENOSPC and
+  real device-mapper EIO/fdatasync failure with restart verification).
+- **pgrust (experimental, Linux fast-profile):** `enospc` PASS, `eio` PASS.
+  These remain **experimental characterization, NOT production evidence**.
+- **`fsync` / power loss:** still an explicit SKIP. The EIO drill exercises the
+  `fdatasync` error path, but not silent loss of unsynced pages or a real
+  power cut. A dedicated hardware/VM lab plan is in §6.
+- Unprivileged runs (`postgres:18` with `--user postgres --network none`) keep
+  the previous explicit-SKIP behavior (`5 PASS, 3 SKIP` for native PG18).
+
+Related: `docs/production/fault-injection-matrix.md`,
+`docs/production/fault-injection-pgrust-results.md`,
+`scripts/ops/fault_injection_drill.sh`, `docs/production/linux-build-live-results.md`,
+and `docs/production/GOALS.md` (G1/G7).
+
+## 1. Environment
+
+| Item | Value |
+|---|---|
+| Date (UTC) | 2026-12-22 |
+| Host | macOS arm64 (`Darwin 27.2.0`, Apple arm64), Docker 29.8.2 (Docker Desktop / OrbStack) |
+| Container kernel | `Linux ... 7.2.12-orbstack-00394-gbecdd6130068 aarch64 GNU/Linux` |
+| Native image | `postgres:18` (`sha256:5bf055c7e002b432aea71501b03b09c53097f68e4456a87529ef48637fae579`), server `PostgreSQL 18.7 (Debian 18.7-1.pgdg13+5)` |
+| pgrust build image | `rust:1.96-bookworm` (`sha256:a339861ae23e9abb272cea45dfafde21760d2ce6577a70f8a926153677902663`), Debian 12 glibc 2.36 |
+| pgrust artifact (read-only) | `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/fast-profile/` — `pgrust 0.4-beta (PostgreSQL 18.6 compatible)`, ELF aarch64 |
+| pgrust SHA-256 | `postgres 0c0cf6d1ad43a23a15e038a2434c5d3726946e10529b239ccc52a611da18e038`, `initdb fc48998e81bbe0022af28a03f15171d1abc6a4ee9f02f83c7e85feb97bc17906`, `psql cba36f4526f8e166b171779aa959e66f048bd6eb39c1ee6ef40b66acea4d6a26` |
+| Privileged container | `docker run --privileged --network none` for ENOSPC; `--privileged --network bridge` only to `apt-get install -y dmsetup e2fsprogs util-linux` for the EIO lab (images lack those packages) |
+| Non-root execution | Container root re-execs/drops to user `postgres` (created via `useradd` in `rust:1.96-bookworm`; built-in in `postgres:18`) |
+| Cluster baseline | disposable checksummed cluster (`initdb --data-checksums`), trust auth, unix socket only, `listen_addresses=''`, `fsync=on`, `synchronous_commit=on`, `log_checkpoints=on`; pgrust adds `ulimit -s 65520`, `RUST_MIN_STACK=33554432`, `io_method=sync`, `max_stack_depth=60000`, staged `share/` env |
+
+Capability probes in the privileged container:
+
+- Small tmpfs mounts are available inside the container:
+  `mkdir -p /mnt/t && mount -t tmpfs -o size=2m tmpfs /mnt/t && df -h /mnt/t`
+  reports a 2.0M tmpfs.
+- Loop devices and device-mapper are available: `losetup -f --show img`, `mkfs.ext4`,
+  `mount -t ext4`, and `dmsetup create ... error` all work.
+- `dmsetup targets` lists only `striped`, `linear`, `error`. `dm-flakey` and
+  `dm-flonum` are **not** available (no `/lib/modules` in the container image,
+  `modprobe` absent in the base image, `dmsetup create ... flakey` fails with
+  `Device or resource busy`/`Invalid argument`). See §5.
+- Device-mapper and loop state is **kernel-global across containers** in this
+  Docker VM. The harness removes its loop device, dm device, mount and device
+  node on exit; verified with `dmsetup ls` ("No devices found") and
+  `losetup -a` (empty) after runs. Do not run multiple EIO drills concurrently
+  against the same Docker VM (a deliberate concurrent probe collided on
+  device-mapper state; the harness now uses unique dm/node names and cleans up).
+- Device nodes must be created under `/dev` (container `/tmp` is mounted
+  `nodev`, so a block-special node under `/tmp` gives `mkfs.ext4: Permission
+  denied while trying to determine filesystem size`).
+
+## 2. ENOSPC: real tmpfs exhaustion
+
+### 2.1 Sizing probe
+
+pgrust `initdb --data-checksums` creates a ~39 MB cluster (same order as PG18).
+On a dedicated tmpfs:
+
+| tmpfs size | pgrust initdb | Free after initdb | Notes |
+|---|---|---|---|
+| 32 MB | FAIL | n/a | initdb child aborted (`buffer is not pinned` stack backtrace; `child process was terminated by a signal`, data dir removed) |
+| 48 MB | PASS | ~9.3 MB | minimum tested that allows initdb + fill |
+| 64 MB | PASS | ~25 MB | harness default (`--enospc-size 64`) |
+
+Native PG18 initdb on a 64 MB tmpfs also produced a ~39 MB PGDATA and ~25 MB
+free. The harness defaults to 64 MB and accepts 48–1024 MB.
+
+### 2.2 Mechanism and invariants
+
+`mode_enospc` needs a dedicated small filesystem (<= 1 GiB total; refuses to
+fill a larger filesystem):
+
+- When the script is launched as root in a privileged container, it auto-mounts
+  a tmpfs (`TMPDIR/fd-enospc.XXXXXX`, size from `--enospc-size`, default 64 MB),
+  chowns it to `postgres`, runs the drill as `postgres`, then unmounts and
+  removes it.
+- Otherwise pass `--enospc-dir DIR` (or `FAULT_DRILL_ENOSPC_DIR=DIR`) pointing
+  at a pre-mounted writable tmpfs. If no small mount is available, the mode
+  returns an explicit **SKIP** with the mount/setup error (never a fake PASS).
+
+The drill keeps PGDATA (`$dir/fd-enospc.$$/data`) and the filler file on the
+small filesystem; sockets and server/client logs stay in the normal run
+directory outside the small filesystem.
+
+1. Seed `public.fault_enospc(id bigint primary key, note text, val int)` with
+   `ALTER COLUMN note SET STORAGE EXTERNAL` (prevents TOAST compression from
+   hiding disk usage), commit row 1, `CHECKPOINT`.
+2. Fill the filesystem with `dd if=/dev/zero of=... bs=64k` until the kernel
+   returns ENOSPC; assert the fill actually failed with `No space left on
+   device` and free space is <= 64 KB.
+3. **Large write transaction at zero free space:** `BEGIN; INSERT ... SELECT
+   generate_series(2, 8) with 1 MB rows; COMMIT;` must fail nonzero with ENOSPC.
+   If the server stays up, assert the table still contains only committed row 1
+   (failed transaction not visible/committed).
+4. **Temp/sort ENOSPC:** `SET work_mem='64kB'; SELECT ... ORDER BY ...` over
+   200k rows must fail nonzero with ENOSPC.
+5. **Atomicity with headroom:** free 256 KB from the filler, run a transaction
+   that inserts a small row 4 and then a large 1 MB-row insert (ids 5–10) that
+   hits ENOSPC. The whole transaction must fail; row 4 must **not** be visible
+   (only row 1 remains).
+6. Remove the filler, stop the server, restart on the same data directory and
+   assert recovery serves only `1:committed-before-full:10`. Commit row 3
+   (`committed-after-free`), `CHECKPOINT`, assert final rows are exactly
+   `1:committed-before-full:10` and `3:committed-after-free:30`. Scan the
+   server log for page/WAL corruption or panic evidence.
+
+### 2.3 Exact commands
+
+Native PG18, privileged container (root auto-mounts the 64 MB tmpfs and drops
+to `postgres`):
+
+```bash
+OUT=/tmp/w44-native-out; mkdir -p "$OUT"
+docker run --rm --privileged --network none \
+  --tmpfs /tmp:rw,exec,nosuid,nodev,size=512m \
+  -v "$PWD:/repo:ro" -v "$OUT:/out:rw" -w /repo postgres:18 \
+  bash scripts/ops/fault_injection_drill.sh --modes enospc \
+    --timeout 120 --report /out/enospc.md --json-report /out/enospc.json
+```
+
+pgrust (experimental), privileged container:
+
+```bash
+docker run --rm --privileged --network none \
+  --tmpfs /tmp:rw,exec,nosuid,nodev,size=512m \
+  -v /Users/nx3/ws_outrepo/pgrust-linux-artifacts/fast-profile:/pgrust-bin:ro \
+  -v "$PWD:/repo:ro" -v "$OUT:/out:rw" -w /repo rust:1.96-bookworm \
+  bash -c '
+    id postgres >/dev/null 2>&1 || useradd -m -s /bin/bash postgres
+    bash scripts/ops/fault_injection_drill.sh \
+      --target-flavor pgrust --experimental-pgrust --pg-bin /pgrust-bin \
+      --modes enospc --timeout 120 \
+      --report /out/pgrust-enospc.md --json-report /out/pgrust-enospc.json
+  '
+```
+
+Alternative pre-mounted tmpfs as a non-root user (validated on native PG18,
+PASS):
+
+```bash
+docker run --rm --privileged --network none \
+  -v "$PWD:/repo:ro" -v "$OUT:/out:rw" -w /repo postgres:18 bash -c '
+    mkdir -p /mnt/enospc
+    mount -t tmpfs -o size=64m tmpfs /mnt/enospc
+    chown postgres:postgres /mnt/enospc
+    runuser -u postgres -- env HOME=/tmp TMPDIR=/tmp \
+      bash scripts/ops/fault_injection_drill.sh --modes enospc \
+        --enospc-dir /mnt/enospc --timeout 60 \
+        --report /out/enospc-dir.md --json-report /out/enospc-dir.json
+  '
+```
+
+Unprivileged `postgres:18` (`--user postgres --network none`, no tmpfs mount
+capability) returns `[SKIP] enospc` with the exact mount error:
+`mount: /tmp/fd.../enospc-mnt: must be superuser to use mount`.
+
+### 2.4 Results
+
+| Target | Mode | Result | Server behavior | Key verified behavior |
+|---|---|---|---|---|
+| Native PG18.7 | `enospc` | **PASS** | Stayed up; clean shutdown/restart (no crash recovery) | Fill hit ENOSPC at 26,116,096 bytes (free 0 KB); large write tx failed rc=1; temp/sort failed rc=1; partial tx rolled back small row 4; after freeing filler (25,248 KB free), restart served only committed row 1, then committed row 3 (final rows 1,3). |
+| pgrust 0.4-beta Linux fast-profile | `enospc` | **PASS** | Stayed up; clean shutdown/restart (no crash recovery) | Fill hit ENOSPC at 26,509,312 bytes (free 0 KB); large write tx failed rc=1; temp/sort failed rc=1; partial tx rolled back small row 4; after freeing filler (25,632 KB free), restart served only committed row 1, then committed row 3 (final rows 1,3). |
+
+Both runs completed in 1 s for the mode and left no temp dirs/processes.
+
+Exact client errors captured by the harness (native and pgrust differ only in
+the temp file name):
+
+```text
+ERROR:  could not extend file "base/5/16390": No space left on device
+HINT:  Check free disk space.
+```
+
+```text
+ERROR:  could not write to file "base/pgsql_tmp/pgsql_tmp549.0": No space left on device
+```
+
+```text
+ERROR:  could not write to file "base/pgsql_tmp/pgsql_tmp1046.0.fileset/m35-run-g72057594037927936-w0.0": No space left on device
+```
+
+The atomicity transaction printed `INSERT 0 1` for the small insert before the
+large insert failed, then the whole transaction rolled back; after the failure
+`SELECT id` showed only `1`.
+
+Server-log excerpts (`postgres.log`; note `log_min_messages=log` in the harness
+recorded lifecycle/checkpoint lines while the statement errors above were
+captured from psql stderr in the run directory):
+
+```text
+# native PG18 enospc run
+LOG:  database system is ready to accept connections
+LOG:  checkpoint complete: wrote 41 buffers (0.3%) ...
+LOG:  received fast shutdown request
+LOG:  checkpoint complete: wrote 38 buffers (0.2%) ...
+LOG:  database system is shut down
+LOG:  database system is ready to accept connections
+LOG:  checkpoint complete: wrote 2 buffers (0.0%) ...
+LOG:  database system is shut down
+```
+
+```text
+# pgrust enospc run (same clean restart pattern)
+LOG:  starting pgrust 0.4-beta (PostgreSQL 18.6 compatible)
+LOG:  database system is ready to accept connections
+LOG:  checkpoint complete: wrote 41 buffers (0.3%) ...
+LOG:  checkpoint complete: wrote 39 buffers (0.2%) ...
+LOG:  database system is ready to accept connections
+LOG:  checkpoint complete: wrote 2 buffers (0.0%) ...
+```
+
+Both implementations therefore satisfied: committed-not-lost,
+uncommitted/failed-not-visible, no silent truncation/corruption, failed
+transaction atomicity, temp-file ENOSPC reported cleanly, and clean restart
+after freeing space. Native PG18 and pgrust behavior matched in this drill.
+
+## 3. EIO: real device-mapper error target
+
+### 3.1 Feasibility probes
+
+| Probe | Result |
+|---|---|
+| `losetup -f --show img`, `blockdev --getsz`, `mkfs.ext4`, `mount -t ext4 /dev/loopN` | **Works** in privileged container |
+| `/dev/mapper/control`, `dmsetup create w44err --table "0 $SZ error"` | **Works** (`dmsetup ls --tree` shows linear over loop, error target created; reads return EIO) |
+| `dmsetup targets` | `striped`, `linear`, `error` only |
+| `modprobe dm-flakey` / `modprobe dm-flonum` | Not available: no `/lib/modules` in image and image lacks `kmod` (`modprobe: command not found`); installing `dmsetup`/`kmod` does not provide host kernel modules |
+| `dmsetup create flk --table "0 $SZ flakey /dev/loop2 0 10 0"` | `device-mapper: reload ioctl on flk (252:1) failed: Invalid argument` / `Command failed.` |
+| `dmsetup create fln --table "0 $SZ flonum /dev/loop2"` | `device-mapper: reload ioctl on fln (252:1) failed: Invalid argument` / `Command failed.` |
+| Switch mounted ext4 to `dm-error` | Writes/opens fail with `Input/output error`; ext4 remounts **read-only** (`touch: Read-only file system`); `dmsetup suspend` while still mounted/RO failed with `Read-only file system`, so recovery requires stopping the server, `umount`, reloading `linear`, and remounting |
+| QEMU/VM power-cut or block-layer timing control | Not available from inside this container; needs a dedicated VM/hardware runner (§6) |
+
+### 3.2 Harness implementation (`eio` mode)
+
+When run as root in a privileged container with `dmsetup`, `losetup`,
+`mkfs.ext4`, `mount`, `umount`, `blockdev`, `mknod` and `/dev/mapper/control`,
+the root branch of the script:
+
+1. Creates a 128 MB backing file under `TMPDIR`, attaches a free loop device,
+   creates a unique `dm-linear` target over it, creates a block node under
+   `/dev`, `mkfs.ext4`, mounts it, and chowns the mount to `postgres`.
+2. Starts a root-side helper loop servicing two requests from the dropped
+   `postgres`-user drill over a request/response directory:
+   `inject_eio` (`dmsetup suspend`/`reload ... error`/`resume`) and
+   `restore_linear` (`umount`, reload `linear`, remount, restore ownership).
+3. Runs the drill as `postgres` on that filesystem: seed row 1 (committed) +
+   `CHECKPOINT`; request `inject_eio`; run `BEGIN; INSERT row 2; COMMIT;`
+   (bounded by `timeout`); assert nonzero failure with EIO/read-only/PANIC
+   evidence and that a still-running server cannot see row 2; stop a surviving
+   server; request `restore_linear`; restart on the same PGDATA and assert only
+   row 1 exists; commit row 3 + `CHECKPOINT`; assert final rows are exactly
+   rows 1 and 3; check server log has EIO/fdatasync evidence and report crash
+   recovery.
+4. On exit, the root wrapper stops the helper, unmounts, removes the dm target
+   (with forced-remove retries), detaches the loop device, removes the device
+   node and deletes the temp dir.
+
+If the privileged tooling/loop/dm path is unavailable (including ordinary
+unprivileged `postgres:18 --network none`, whose base image lacks `dmsetup`
+and `mkfs.ext4`), the mode returns an explicit **SKIP** with the setup reason
+(`missing privileged tool(s): ...`, missing `/dev/mapper/control`, etc.).
+
+Exact privileged command used for the recorded native run (`apt-get` only to
+install the lab tooling inside the disposable container; `--network none` is
+possible after building an image with those tools preinstalled):
+
+```bash
+OUT=/tmp/w44-eio-native-out; mkdir -p "$OUT"
+docker run --rm --privileged --network bridge \
+  --tmpfs /tmp:rw,exec,nosuid,nodev,size=512m \
+  -v "$PWD:/repo:ro" -v "$OUT:/out:rw" -w /repo postgres:18 bash -c '
+    set -e
+    apt-get update -qq
+    DEBIAN_FRONTEND=noninteractive apt-get install -y -qq dmsetup e2fsprogs util-linux
+    bash scripts/ops/fault_injection_drill.sh --modes eio \
+      --timeout 60 --report /out/eio.md --json-report /out/eio.json
+  '
+```
+
+For pgrust, use `rust:1.96-bookworm`, install the same packages, create
+`postgres`, mount the read-only artifact at `/pgrust-bin`, add
+`--target-flavor pgrust --experimental-pgrust --pg-bin /pgrust-bin`, and
+`--modes eio` (same env/root handling as §2.3).
+
+### 3.3 Results
+
+| Target | Mode | Result | Evidence |
+|---|---|---|---|
+| Native PG18.7 | `eio` | **PASS** | Transaction rc=2: `PANIC:  could not fdatasync file "000000010000000000000001": Input/output error`; backend aborted (signal 6), postmaster reinitialized then `PANIC: could not open file "global/pg_control": Read-only file system` and exited rc=134; after restoring linear + remount, restart recovered only committed row 1, failed row 2 absent, post-recovery row 3 committed (rows 1,3). |
+| pgrust 0.4-beta Linux fast-profile | `eio` | **PASS** | Transaction rc=2 with the same `PANIC:  could not fdatasync file "000000010000000000000001": Input/output error`; pgrust backend thread also Rust-panicked (`thread 'pg:backend:1043' ... panicked at crates/backend/utils/error/elog/src/stack.rs:607:9: Box<dyn Any>`, `panicking backend query`), client backend terminated by signal 6; top-level supervisor process remained alive but post-error query failed rc=2 (`could not write to file "postmaster.pid": Read-only file system`); stopped, restored linear + remount, restart recovered only row 1, row 2 absent, row 3 committed (rows 1,3). |
+
+Native `postgres.log` excerpt:
+
+```text
+LOG:  database system is ready to accept connections
+LOG:  checkpoint complete: wrote 41 buffers (0.3%) ...
+PANIC:  could not fdatasync file "000000010000000000000001": Input/output error
+LOG:  client backend (PID 258) was terminated by signal 6: Aborted
+LOG:  all server processes terminated; reinitializing
+PANIC:  could not open file "global/pg_control": Read-only file system
+LOG:  database system was interrupted; last known up at 2026-12-22 06:15:11 UTC
+LOG:  database system was not properly shut down; automatic recovery in progress
+LOG:  redo starts at 0/17A9E68
+LOG:  redo done at 0/17A9F88 ...
+LOG:  database system is ready to accept connections
+```
+
+pgrust `postgres.log` excerpt:
+
+```text
+LOG:  database system is ready to accept connections
+LOG:  checkpoint complete: wrote 41 buffers (0.3%) ...
+PANIC:  could not fdatasync file "000000010000000000000001": Input/output error
+thread 'pg:backend:1043' (463) panicked at crates/backend/utils/error/elog/src/stack.rs:607:9:
+Box<dyn Any>
+panicking backend query: BEGIN; INSERT INTO public.eio_t VALUES (2, 'must-not-commit-after-eio'); COMMIT;
+LOG:  client backend (PID 1043) was terminated by signal 6: Aborted
+LOG:  FATAL:  the database system is in recovery mode
+LOG:  could not write to file "postmaster.pid": Read-only file system
+LOG:  database system was interrupted; last known up at 2026-12-22 06:15:15 UTC
+LOG:  database system was not properly shut down; automatic recovery in progress
+LOG:  redo starts at 0/17961F0
+LOG:  redo done at 0/1796310 ...
+LOG:  database system is ready to accept connections
+```
+
+Difference observed: native PG18 postmaster terminated itself with abort
+(rc=134) after the EIO/read-only cascade; pgrust's top-level crash-supervisor
+process stayed alive while the backend thread Rust-panicked and the server
+could no longer serve queries. Both refused to commit row 2 and both recovered
+cleanly after the device was restored and the filesystem remounted. This is a
+useful product observation for pgrust owners (supervisor/health behavior under
+EIO); it did not violate the commit/recovery invariants in this single run.
+
+Caveats: this is a static whole-device `dm-error` outage (all reads/writes
+fail, ext4 goes read-only), not a timed/flaky outage, not a partial/torn write,
+and not a power cut. It exercises the `fdatasync` error-return path (hence
+related to, but not a substitute for, the `fsync` mode).
+
+## 4. Combined run matrix
+
+| Environment / target | Command modes | Result |
+|---|---|---|
+| `postgres:18 --user postgres --network none` (unprivileged, template in matrix doc) | default all | **PASS_WITH_SKIPS** — 5 PASS, 0 FAIL, 3 SKIP (`enospc` SKIP: mount must be superuser; `eio` SKIP: privileged loop/dm unavailable; `fsync` SKIP) |
+| `postgres:18 --privileged --network none` (no extra packages) | default all | **PASS_WITH_SKIPS** — 6 PASS, 0 FAIL, 2 SKIP (`enospc` PASS via auto 64 MB tmpfs; `eio` SKIP: missing `dmsetup`/`mkfs.ext4`; `fsync` SKIP) |
+| `postgres:18 --privileged` + `dmsetup e2fsprogs util-linux` | `--modes all` | **PASS_WITH_SKIPS** — 7 PASS, 0 FAIL, 1 SKIP (`enospc` PASS, `eio` PASS; `fsync` SKIP) |
+| `rust:1.96-bookworm --privileged` + tools + fast-profile artifacts, `--target-flavor pgrust --experimental-pgrust` | `--modes all` | **PASS_WITH_SKIPS** — 6 PASS, 0 FAIL, 2 SKIP (`enospc` PASS, `eio` PASS; `checkpoint_interrupt` SKIP pgrust thread model; `fsync` SKIP). Experimental, not production evidence. |
+| `postgres:18 --privileged`, pre-mounted 64 MB tmpfs, non-root + `--enospc-dir` | `--modes enospc` | **PASS** — 1 PASS, 0 FAIL, 0 SKIP |
+
+`checkpoint_interrupt` remains an explicit pgrust SKIP (in-process checkpointer
+thread), and `fsync` remains an explicit SKIP for both flavors.
+
+## 5. fsync failure and power-loss feasibility
+
+Probes in this Docker Desktop privileged container:
+
+- `dm-flakey` / `dm-flonum` are unavailable (no kernel module tree in the
+  container; `dmsetup targets` lacks both targets; table loads fail with
+  `Invalid argument`). These targets are the usual way to drop writes,
+  fail writes on a schedule, or inject torn/partial writes.
+- Static `dm-error` is available and now covered by `eio`, but it surfaces as
+  an immediate EIO/PANIC rather than silently losing previously "successful"
+  unsynced writes. ext4 also remounts read-only, which is a conservative
+  response that does not test write-order/cache-loss durability.
+- LD_PRELOAD or `strace -e inject=fsync,fdatasync:error=EIO` can inject a
+  returned error into dynamically linked server processes on a dedicated
+  Linux runner, but this only covers error-return handling; it cannot model
+  lost volatile cache/page-cache contents, reordered writes, or torn sectors.
+  No preload/syscall shim is shipped in the repository.
+- A real power cut (host/VM hard power off) is not possible from inside a
+  container; it needs a dedicated Linux runner/VM where the disk backing file
+  and power state are controlled externally.
+
+Accordingly `fsync` remains an explicit **SKIP** (never counted as PASS).
+
+## 6. Concrete hardware/VM lab plan for fsync/power-loss (dedicated Linux runner)
+
+Use a disposable Linux VM or physical runner with root, kernel modules, and a
+scratch disk/loop image. Run one fault drill at a time (device-mapper/loop are
+machine-global). Suggested sequence:
+
+1. **VM / disk setup** (QEMU/libvirt on a dedicated runner; never on a shared
+   host):
+   - Create a disposable qcow2 or raw image, attach as virtio-blk (`cache=none`
+     or `cache=writeback` to model different write caches), install the distro
+     and build/install the target PG18/pgrust binaries and share tree.
+   - Keep the repository and test reports outside the faulted volume; use a
+     non-root `postgres` user; `listen_addresses=''` / private socket.
+2. **dm-flakey timed write drop/error** (needs `dm-flakey` module loaded):
+   ```bash
+   modprobe dm-flakey
+   fallocate -l 512M /var/tmp/fi.img
+   LOOP=$(losetup -f --show /var/tmp/fi.img)
+   SZ=$(blockdev --getsz "$LOOP")
+   # 30s up, 10s down; down interval drops writes (use error_writes to fail them)
+   dmsetup create fi-flaky --table "0 $SZ flakey $LOOP 0 30 10 1 drop_writes"
+   mkfs.ext4 -F /dev/mapper/fi-flaky
+   mount /dev/mapper/fi-flaky /mnt/fi
+   ```
+   Run the server/data dir on `/mnt/fi` with `fsync=on`,
+   `synchronous_commit=on`, `full_page_writes=on`, `data_checksums=on`. Commit
+   known rows, let the down interval drop writes (or `error_writes`), crash /
+   power off the VM during the window, reboot, restore a clean linear table if
+   needed, restart the server, and assert committed rows survive as required
+   by the chosen durability contract and failed/uncommitted rows stay absent;
+   check checksums/WAL recovery logs. Extend `fault_injection_drill.sh` with
+   this timing-aware backend once the runner is available.
+3. **dm-flonum / partial-torn writes** (requires a kernel with the dm-flonum
+   patch or QEMU `blkdebug`/`blkverify` fault injection):
+   ```bash
+   modprobe dm-flonum
+   # fail/drop writes over selected byte ranges/times (consult the flonum docs)
+   dmsetup create fi-flonum --table "0 $SZ flonum $LOOP ..."
+   ```
+   Use it to exercise torn pages/partial records (not just whole-device
+   errors), combined with checksums and `wal_truncate`/`wal_corruption` checks.
+4. **scsi_debug / QEMU block-error injection** (alternative for device-level
+   EIO/abort/media errors):
+   ```bash
+   modprobe scsi_debug dev_size_mb=256
+   # /dev/sdX is the pseudo SCSI disk; create fs and use sg3-utils/sysfs
+   # injection knobs or QEMU blkdebug inject-error events to fail specific I/O.
+   ```
+   QEMU `-blockdev driver=file,...` + `blkdebug` can inject errors on selected
+   events (for example write/fsync) and is a good fit for CI on a Linux runner
+   with nested virtualization.
+5. **True power-cut test:** commit a transaction, then hard power off the VM
+   (`virsh destroy` or `kill -9` on QEMU) or cut a physical machine's power via
+   IPMI/switched PDU; bring it back up, run fs recovery/remount, start the
+   server, verify committed vs uncommitted rows and checksum/WAL recovery.
+   Repeat across `fsync=on/off`, `synchronous_commit=on/off`, and with/without
+   explicit `CHECKPOINT`; on real hardware verify the disk write cache setting
+   (`hdparm -W`/`sdparm`) because a lying write cache can lose committed data.
+6. **fsync syscall error-return shim (optional, error-path only):** on a
+   dedicated runner, use `strace -f -e inject=fsync,fdatasync:error=EIO:when=N`
+   or an `LD_PRELOAD` interposer to make selected fsync/fdatasync calls return
+   EIO, then verify server PANIC/abort, no partial commit, and restart
+   recovery. Record that this does not test lost unsynced pages.
+
+## 7. Updated `fault_injection_drill.sh` usage
+
+New/changed behavior (native PG18 unchanged when privileged features are
+unavailable):
+
+- `--enospc-dir DIR` (or `FAULT_DRILL_ENOSPC_DIR=DIR`): pre-mounted small
+  writable filesystem (tmpfs recommended; total <= 1 GiB; free >= 45 MiB).
+- `--enospc-size MB` (or `FAULT_DRILL_ENOSPC_SIZE`, default 64, range 48–1024):
+  size of the tmpfs auto-mounted by the root branch in a privileged container.
+- `enospc`: real fill/rollback/temp-error/restart drill as above; explicit
+  SKIP (exit 99 path) when no small mount is available, with exact mount/tool
+  reason.
+- `eio`: privileged loop+device-mapper error drill as §3; explicit SKIP with
+  setup reason when root/privileged dm/loop tooling is unavailable. Root in a
+  privileged container auto-provisions 128 MB loop-backed ext4 over dm-linear
+  and cleans up dm/loop/mount on exit.
+- `fsync`: unchanged explicit SKIP; `--help` and `--dry-run` list the new
+  behavior without starting servers.
+
+Validated:
+
+| Check | Result |
+|---|---|
+| `bash -n scripts/ops/fault_injection_drill.sh` | OK |
+| `shellcheck scripts/ops/fault_injection_drill.sh` (0.12.0) | OK (exit 0) |
+| `--help` | OK, documents `enospc`/`eio` and `--enospc-dir`/`--enospc-size` |
+| `--dry-run --modes kill9,enospc` and default dry-run | OK, exit 0, every mode SKIP/DRY_RUN, valid JSON |
+| `--target-flavor pgrust --dry-run` without `--experimental-pgrust` | expected gate exit 3 |
+| UNPRIVILEGED DEFAULT RUNS | `postgres:18 --user postgres --network none` default = 5 PASS 0 FAIL 3 SKIP |
+| PRIVILEGED RUNS | plain `postgres:18` default = 6 PASS 0 FAIL 2 SKIP; with lab tools `--modes all` = 7 PASS 0 FAIL 1 SKIP; pgrust + tools `--modes all` = 6 PASS 0 FAIL 2 SKIP |
+| CLEANUP | after runs, `dmsetup ls` = `No devices found`, `losetup -a` empty, no `fd-eio`/`fd-enospc` mounts; temp run dirs removed |
+
+## 8. Remaining hardware-lab needs / NEEDS-VERIFICATION
+
+- **fsync silent failure / power loss:** not simulated; needs dm-flakey
+  `drop_writes`/`error_writes`, dm-flonum/torn-write fault injection, or VM/hard
+  power-cut testing on a dedicated Linux runner (§6). `fsync` mode stays SKIP.
+- **ENOSPC on real filesystems (ext4/xfs), not just tmpfs:** tmpfs ENOSPC
+  exercises kernel ENOSPC on data/WAL/temp writes and rollback/restart, but
+  real ext4 metadata/journal allocation failure and delayed-allocation ENOSPC
+  should also be tested in the VM lab with a filled loop-mounted ext4.
+- **EIO breadth:** `dm-error` is a static whole-device outage; timed flaky
+  reads/writes, read-only EIO on specific files, partial/torn writes, and
+  mid-checkpoint EIO still need dm-flakey/dm-flonum/VM injection.
+- **pgrust behavior observations to review:** (a) `initdb` on a 32 MB tmpfs
+  aborted with a Rust panic backtrace/signal rather than a clean ENOSPC error
+  (48 MB+ worked); (b) under EIO the backend thread Rust-panicked while the
+  top-level supervisor process stayed alive with the filesystem read-only;
+  (c) pgrust ENOSPC/EIO remain one fast-profile Linux arm64 build and are
+  experimental.
+- **Build/host coverage:** x86_64, release/dist and full-feature builds,
+  concurrent writers/large dirty-page checkpoints, long soak, and core/crash
+  artifact capture remain outside this W44 run.
+- Do not run EIO privileged containers concurrently against one Docker VM;
+  device-mapper and loop state is VM-global (the harness cleans up, but a
+  crash/kill before cleanup can leave a dm/loop behind; check `dmsetup ls` and
+  `losetup -a` after hard-killing a container).
