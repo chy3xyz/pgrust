@@ -1,6 +1,8 @@
 //! take / give per op against mimalloc's malloc / free, warm (every take a shelf hit): one block at a time, and 64
 //! taken then 64 given. ns/op is printed (MEASURED), never judged; PAGEPOOL_BIG_TESTS=1 runs 20 M ops per cell.
-#![cfg(not(target_family = "wasm"))]
+//! Not built under cfg(pagepool_tsan) (scripts/pagepool-tsan.sh): the mimalloc dev-dependency's override would take
+//! malloc from TSan.
+#![cfg(all(not(target_family = "wasm"), not(pagepool_tsan)))]
 
 use crate::common::*;
 use core::hint::black_box;

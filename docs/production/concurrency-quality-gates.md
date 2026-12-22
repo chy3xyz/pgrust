@@ -1,8 +1,9 @@
 # Concurrency quality gates (loom / shuttle / Miri / sanitizers)
 
 Status: W69 Phase 3 wiring, W71 finding fixes, W72 wiring update, W73
-`shuttle_r1` fix/promotion, and W79 loom static-cone unblock / lane
-promotion (2026-12-22).
+`shuttle_r1` fix/promotion, W79 loom static-cone unblock / lane promotion,
+and W83 pagepool TSan wrapper / lane restoration with two recorded findings
+(2026-12-22).
 Local evidence was collected on this checkout with:
 
 - host: macOS arm64, Rust 1.96.0 (pinned) for loom/shuttle, and a temporary
@@ -19,11 +20,15 @@ W79 converted remaining static `pgsync` sync state in the `memledger`/`pgstat`
 cone to the sanctioned `process_global!` shim, added `pgsync` papering for
 loom's missing atomic/poison APIs, fixed the pgrc_write loom test harness
 stack/atomic issues, and promoted five previously blocked loom targets into
-the gate (see the W79 section below; `Cargo.lock` unchanged).
+the gate (see the W79 section below; `Cargo.lock` unchanged). W83 restored
+`scripts/pagepool-tsan.sh`, added the `pagepool-tsan` lane, and gated two
+mimalloc benchmark test modules under `cfg(pagepool_tsan)` (test-only Rust
+changes; no production Rust source, `Cargo.toml`, or `Cargo.lock` changed;
+see the W83 section below).
 The hosted workflow `.github/workflows/quality-gates.yml` was green in the
 W69 hosted run `51038179057` with the original lanes; the W72-extended
-Miri/ASan lanes, W73 six-model shuttle lane, and W79 104-test loom lane have
-**not yet been dispatched** on GitHub Actions. Hosted x86_64 timings, runner
+Miri/ASan lanes, W73 six-model shuttle lane, W79 104-test loom lane, and W83
+`pagepool-tsan` lane have **not yet been dispatched** on GitHub Actions. Hosted x86_64 timings, runner
 limits, and image pulls for the extended lanes remain unvalidated until the
 next dispatch.
 
@@ -31,13 +36,20 @@ next dispatch.
   `--lanes <csv>`, `--lane <name>`, `--dry-run`, `--offline`, `--self-test`);
   also exposed locally as `scripts/ci/verify-all.sh --lane concurrency-models`
   (loom + shuttle only; not added to `nightly.yml` or its mirror list).
+- Pagepool TSan wrapper: `scripts/pagepool-tsan.sh` (`--docker`, `--offline`,
+  `--jobs`, `--timeout`, `--filter`, `--include-known-findings`, `--dry-run`,
+  `--list-targets`, `--help`); invoked by the `pagepool-tsan` lane as
+  `scripts/pagepool-tsan.sh --docker`.
 - Hosted workflow: `.github/workflows/quality-gates.yml` (weekly Monday 05:23
   UTC + `workflow_dispatch`, Ubuntu 24.04, pinned 1.96.0 and pinned
   `nightly-2026-12-21` for Miri, Docker for sanitizers).
 - Validation performed locally: `/bin/bash -n` (stock macOS bash 3.2.57),
   `shellcheck` 0.12.0, `scripts/ci/verify-all.sh --lane script-lint`,
   `scripts/ci/verify-all.sh --lane doc-paths`, and actual lane executions
-  below.
+  below; W83 also ran `bash -n`/`shellcheck` on `scripts/pagepool-tsan.sh`,
+  `cargo fmt --check -p pagepool`, `cargo xtask check test-registry`,
+  `actionlint .github/workflows/quality-gates.yml`, and the pagepool TSan
+  lane below.
 
 ## Gate lanes and local results
 
@@ -255,6 +267,52 @@ Result: **26 passed, 0 failed, 1 ignored** (`tests::virtual_time_drives_timeouts
 is intentionally ignored), test time 0.04 s, fresh container wall time
 ~25 s. Combined `--lanes asan,tsan` script run: **56 s**, exit 0.
 
+### `pagepool-tsan` gate — 32 default targets passed, 0 failed (W83; Docker Linux arm64)
+
+`scripts/pagepool-tsan.sh --docker` (also the `pagepool-tsan` lane) runs
+pagepool under the crate's `cfg(pagepool_tsan)` hooks with
+`RUSTC_BOOTSTRAP=1`, `RUSTFLAGS="--cfg pagepool_tsan -Zsanitizer=thread"`,
+and `-Zbuild-std`, in one fresh disposable `rust:1.96-bookworm` container
+(shared `/tmp/target` across targets, repo mounted read-only, no host cargo
+state, container removed on exit). Per-target cargo command:
+
+```sh
+RUSTC_BOOTSTRAP=1 RUSTFLAGS="--cfg pagepool_tsan -Zsanitizer=thread" \
+  cargo test -p pagepool --features global --lib|--test <target> \
+  --locked -Zbuild-std --target "$target" -- --test-threads=1
+```
+
+Default selection is 32 targets: `--lib`, `pagepool_suite_b..e`, and 27
+standalone `[[test]]` targets (`age_claimer`, `base_pages`, `by_arch_order`,
+`dead_runs_sweep`, `faults`, `frames`, `global_cap`, `global_fit_fence`,
+`global_fit_tail`, `global_live`, `global_policy`, `global_realloc_moves`,
+`global_va_full`, `hatch`, `host_press_age`, `host_pressure`, `idle_home`,
+`idle_tails`, `idle_tails_held`, `idle_tails_held_budgeted`, `no_alloc`,
+`peak_warmzero`, `present`, `reclaim`, `scatter`, `spans`,
+`tenants_default`). `global_fit_tail` skips `realloc_guard` (>120 s under
+TSan locally); `faults`, `frames`, `spans`' `spans` test, and
+`global_fit_fence` are reported ignored by their existing
+`cfg_attr(pagepool_tsan, ignore = "...")` attributes; `global_policy`'s
+child test is reported ignored (its parent spawns it).
+
+Excluded from the default passing set: `pagepool_suite_a` and `global_alloc`
+(known TSan findings W83-F1/F2 below; selectable with
+`--filter pagepool_suite_a` / `--filter global_alloc` or
+`--include-known-findings`), `microbench`/`small_bench` (mimalloc benchmark
+modules, now cfg-gated under `cfg(pagepool_tsan)`), and `loom_*`/`shuttle_*`
+(gated by their own lanes).
+
+Result (`scripts/ci/concurrency-quality-gates.sh --lane pagepool-tsan
+--offline`, fresh Docker Linux arm64 container): **exit 0, 106 s wall**;
+32 target summaries: **48 passed, 0 failed, 40 ignored, 1 filtered**, no
+ThreadSanitizer warnings. The 40 parent-level ignored entries include 35
+process-isolated child tests actually executed by `pagepool_suite_b..e`
+(7 + 6 + 10 + 12), so **83 TSan-instrumented test executions** ran in total
+(48 parent-level tests including 4 suite wrappers + 35 child tests).
+`lib` runs 14 tests (1.7 s); `base_pages` is the slowest single target
+(~14 s); total test time is ~45 s plus ~15 s cold build-std/compile and
+per-target cargo overhead.
+
 ### `ubsan` — documented GAP (exit 78), no passing lane
 
 Probe with pinned 1.96.0:
@@ -292,7 +350,7 @@ and exits 78 (never a pass).
 | `pg_errno` | unit test | `miri`: 1 passed (Miri covers the errno FFI shim) | No sanitizer lane |
 | `pg_qsort` | unit tests | `asan`: 6 passed; `miri`: 6 passed (W72) | Covered (W71 fixed empty-slice pointer UB) |
 | `secure_zero` | unit tests | `miri`: 5 passed (W72) | No sanitizer lane; Miri covers volatile wipe test |
-| Page-pool TSan | `cfg(pagepool_tsan)` hooks exist in `crates/_support/pagepool` | None | `scripts/pagepool-tsan.sh` is still absent (documented in `verification-gaps.md`); a follow-up can wrap the validated TSan recipe with `--cfg pagepool_tsan` |
+| Page-pool TSan | `cfg(pagepool_tsan)` hooks in `crates/_support/pagepool` + `scripts/pagepool-tsan.sh` | W83 `pagepool-tsan`: **32 default targets / 83 test executions passed** (106 s fresh Docker container, no TSan reports) | Known findings **W83-F1** (`os.rs::mapped_of` Relaxed fd publication, `pagepool_suite_a`/`cross_thread`) and **W83-F2** (central `next_batch` stale read vs reused-block write, `global_alloc`) excluded from default passing set pending production fixes; `global_fit_tail::realloc_guard` >120 s; `faults`/`frames`/`spans`/`global_fit_fence` minor-fault tests ignored under TSan |
 | Everything else (full workspace) | dozens of additional loom/shuttle/FFI paths | None | Full 943-crate workspace tests/sanitizers/Miri remain unwired |
 
 ## Known gaps / recommended follow-ups
@@ -318,10 +376,18 @@ and exits 78 (never a pass).
    (`crates/_support/secure_zero/src/lib.rs:98`) are fixed and included in
    the `miri` lane (27 tests; ~402 s, 60-minute hosted job timeout).
 4. **Page-pool coverage:** gate the fast loom subset (done); decide on
-   timeout/budget for `three_threads_pop_and_push_back` and `loom_runs`; add
-   a TSan wrapper for pagepool (the missing `scripts/pagepool-tsan.sh` path is
-   referenced by the crate). The `waiter` ASan 40-byte leak was a test-only
-   leak fixed by W71; `waiter` is now wired into the `asan` lane.
+   timeout/budget for `three_threads_pop_and_push_back` and `loom_runs`;
+   W83 restored `scripts/pagepool-tsan.sh` and wired the `pagepool-tsan`
+   lane (32 default targets / 83 test executions pass in 106 s fresh
+   Docker). Two TSan findings are tracked below and excluded from the
+   default passing set until production fixes land: **W83-F1**
+   `os.rs::mapped_of` Relaxed fd publication (seen intermittently in
+   `pagepool_suite_a`/`cross_thread`) and **W83-F2** central stale
+   `next_batch` reads racing reused-block writes (seen in `global_alloc`).
+   `global_fit_tail::realloc_guard` is >120 s under TSan and excluded; the
+   `faults`/`frames`/`spans`/`global_fit_fence` minor-fault/SEGV tests are
+   ignored under `cfg(pagepool_tsan)`. The `waiter` ASan 40-byte leak was a
+   test-only leak fixed by W71; `waiter` is now wired into the `asan` lane.
 5. **UBSan:** no Rust UBSan is available on pinned 1.96.0. If C/FFI sanitizer
    coverage is needed, add a separate C-instrumented build lane
    (`CC=clang CFLAGS=-fsanitize=undefined,address`) rather than claiming Rust
@@ -684,3 +750,218 @@ or a slower scheduled lane).
 - Full-workspace loom/shuttle/sanitizer/Miri coverage remains unwired;
   `scripts/pagepool-tsan.sh` remains absent; UBSan is still unsupported on
   Rust 1.96.0.
+
+
+## W83 pagepool TSan wrapper and lane restoration (2026-12-22)
+
+Restored the crate-referenced `scripts/pagepool-tsan.sh` wrapper and wired a
+new `pagepool-tsan` lane into `scripts/ci/concurrency-quality-gates.sh`
+(also in the default/all lane set and the workflow sanitizer job). The
+validated recipe uses `RUSTC_BOOTSTRAP=1` with
+`RUSTFLAGS="--cfg pagepool_tsan -Zsanitizer=thread"` and `-Zbuild-std`, in a
+disposable `rust:1.96-bookworm` container (host mode is also supported when
+the active toolchain already has `rust-src`; no host packages/components are
+installed). No production Rust source, `Cargo.toml`, or `Cargo.lock` was
+changed; the only Rust changes are test-only `cfg(pagepool_tsan)` gates in
+`crates/_support/pagepool/tests/microbench.rs` and
+`crates/_support/pagepool/tests/small_bench.rs`.
+
+### Wrapper usage and exact command
+
+```sh
+# Default 32-target pass (fresh disposable container; network for rust-src/build-std):
+scripts/pagepool-tsan.sh --docker
+# Or via the quality-gates script:
+scripts/ci/concurrency-quality-gates.sh --lane pagepool-tsan --offline
+# Reproduce a known-finding target / subset / timeout / jobs:
+scripts/pagepool-tsan.sh --docker --filter pagepool_suite_a --timeout 300
+scripts/pagepool-tsan.sh --docker --filter global_alloc
+scripts/pagepool-tsan.sh --docker --include-known-findings
+scripts/pagepool-tsan.sh --dry-run --docker --filter faults --jobs 4
+```
+
+Options: `--docker`, `--docker-image IMAGE`, `--offline` (passed to cargo;
+in a fresh container `--offline` only works if crates/rust-src are already
+cached, otherwise network is required), `--jobs N` (cargo `-j N`),
+`--timeout SECS` (per-target timeout, default 300, 0 disables),
+`--filter PATTERN` (comma-separated substring filter over all curated
+targets; if no target name matches it is passed as a libtest test-name
+filter), `--include-known-findings` (adds `pagepool_suite_a` and
+`global_alloc`), `--dry-run`, `--list-targets`, `--help`. Bash 3.2 safe;
+cleanup trap removes the container and host temp target dir; exit codes:
+0 pass/dry-run, 1 test failure, 2 usage, 78 GAP (missing host
+cargo/rustc/rust-src or Docker), 124 timeout.
+
+Exact per-target cargo command inside the container (the container starts
+with `CARGO_HOME=/tmp/cargo`, `CARGO_TARGET_DIR=/tmp/target`, repo mounted
+read-only at `/repo`, `rustup component add rust-src` run inside the
+disposable container, then each target runs):
+
+```sh
+RUSTC_BOOTSTRAP=1 RUSTFLAGS="--cfg pagepool_tsan -Zsanitizer=thread" \
+  cargo test -p pagepool --features global --lib|--test <target> \
+  --locked -Zbuild-std --target "$target" -- --test-threads=1
+```
+
+`--cfg pagepool_tsan` activates the crate's existing hooks: `src/lib.rs`
+shrinks `FRAME_VA` from 16 TiB to 1 GiB (TSan app range), `src/global.rs`
+uses `System` as the `Hatch` allocator so no mimalloc malloc override is
+linked, `tests/hatch.rs` uses its `cfg(pagepool_tsan)` `hatch_block`, and
+`tests/{faults,frames,spans,global_fit_fence}.rs` mark their
+minor-fault/fork tests ignored (TSan shadow faults inflate `ru_minflt` and
+its SEGV handler exits 66).
+
+### Test-only fix: benchmark modules linking mimalloc
+
+Before this fix, `pagepool_suite_c` segfaulted at startup under TSan:
+`process didn't exit successfully: .../pagepool_suite_c-... --test-threads=1
+(signal: 11, SIGSEGV: invalid memory reference)`; every child invocation
+also exited 139 and `nm` showed `mi_malloc`/`mi_free` linked into the suite
+binary. Cause: `tests/pagepool_suite_c.rs` includes `microbench.rs` and
+`small_bench.rs`, which `use mimalloc::MiMalloc`; the unconditional mimalloc
+dev-dependency with the `override` feature therefore took malloc from TSan,
+contradicting the `Cargo.toml` comment that no test binary links mimalloc
+under `cfg(pagepool_tsan)`. The test-only fix adds
+`not(pagepool_tsan)` to the crate-level `#![cfg(...)]` of both benchmark
+modules (they remain built normally for non-TSan runs). After the fix
+`pagepool_suite_c` links no `mi_malloc`/`mi_free` and its 6 remaining
+process-isolated modules pass under TSan (0.79 s).
+
+### W83 local validation results
+
+| Command | Result | Time |
+|---|---|---|
+| `scripts/ci/concurrency-quality-gates.sh --lane pagepool-tsan --offline` | **exit 0**, 32 default targets: 48 passed, 0 failed, 40 ignored (35 child tests actually run), 1 filtered; no TSan warnings | **106 s wall** (fresh Docker container, cold build-std) |
+| `scripts/pagepool-tsan.sh --docker` (full 34-target probe before excluding findings) | exit 0 on that single run; 59 passed, 0 failed, 55 ignored (50 child tests run), 1 filtered; later repeated runs exposed W83-F1/F2 | 134 s wall |
+| `scripts/ci/concurrency-quality-gates.sh --lane tsan --offline` | **exit 0**, `waiter --lib` 26 passed, 1 ignored | 27 s wall |
+| `scripts/pagepool-tsan.sh --docker --filter global_alloc` (known finding) | **exit 66** (`ThreadSanitizer: reported 1 warnings`), 10 test assertions passed but TSan exit fails the process; reproduced W83-F2 (`api::zero_fill` write vs `central::next_batch` atomic read) | 29 s wall |
+| `scripts/pagepool-tsan.sh --docker --filter by_arch_order --timeout 1` | exit **124** (per-target timeout enforced); cleanup trap removed the container (no leftover `pagepool-tsan` container) | 12 s wall |
+| `bash -n`, `/bin/bash -n` (stock macOS 3.2.57), `shellcheck` on `scripts/pagepool-tsan.sh` and `scripts/ci/concurrency-quality-gates.sh` | pass | — |
+| `scripts/pagepool-tsan.sh --help`, `--list-targets` (32), `--dry-run`, `--dry-run --docker --filter ...`, invalid `--jobs`/`--timeout`/unknown args (exit 2) | pass; dry-run prints exact `--cfg pagepool_tsan -Zsanitizer=thread` / `-Zbuild-std` commands without running cargo/Docker | — |
+| `scripts/ci/concurrency-quality-gates.sh --self-test`, `--dry-run --lanes all --offline`, `--list` | pass (existing tokens preserved; new `pagepool-tsan` lane and `--cfg pagepool_tsan` tokens checked) | — |
+| `actionlint .github/workflows/quality-gates.yml` | clean | — |
+| `cargo fmt --check -p pagepool`; `cargo xtask check test-registry` | clean / DRY check ok | — |
+| `python3 scripts/ci/check_doc_paths.py --root .` | pass (see W83 validation below; allowlist unused note only) | — |
+
+### Findings (not fixed in W83; production follow-up)
+
+Both findings are TSan-visible data races in production pagepool code; W83
+scope allowed only test-only Rust fixes, so they are recorded here, excluded
+from the default passing `pagepool-tsan` lane, and kept reproducible via
+`scripts/pagepool-tsan.sh --docker --filter <target>` (or
+`--include-known-findings`). No suppression file or masking is used.
+
+**W83-F1 — `os.rs::mapped_of` PAGEMAP fd publication uses Relaxed ordering.**
+Reproduced intermittently (~1/10 runs) in `pagepool_suite_a`'s
+`t_cross_thread::cross_thread` (`tests/cross_thread.rs:116`, `take` →
+`span::lazy_span` → `span::trim_reused` → `os::age_release_with` →
+`os::residency` → `os::mapped_of`), and failed the `pagepool-tsan` lane once
+with exit 101/child exit 66. Exact TSan summary/head:
+
+```text
+WARNING: ThreadSanitizer: data race (pid=...)
+  Read of size 8 at 0xffff8da00060 by thread T6:
+    #0 pread ...
+    #1 pagepool::os::mapped_of /repo/crates/_support/pagepool/src/os.rs:466
+    #2 pagepool::os::residency /repo/crates/_support/pagepool/src/os.rs:492
+    #3 pagepool::os::age_release_with /repo/crates/_support/pagepool/src/os.rs:520
+    ...
+    #10 pagepool_suite_a::t_cross_thread::cross_thread::{closure#2} /repo/crates/_support/pagepool/tests/cross_thread.rs:116
+  Previous write of size 8 at 0xffff8da00060 by thread T9:
+    #0 open ...
+    #1 pagepool::os::open_ro /repo/crates/_support/pagepool/src/os.rs:152
+    #2 pagepool::os::mapped_of /repo/crates/_support/pagepool/src/os.rs:448
+    ...
+  Location is file descriptor 3 created by thread T9 at:
+    #0 open ...
+    #1 pagepool::os::open_ro /repo/crates/_support/pagepool/src/os.rs:152
+    #2 pagepool::os::mapped_of /repo/crates/_support/pagepool/src/os.rs:448
+SUMMARY: ThreadSanitizer: data race /repo/crates/_support/pagepool/src/os.rs:466 in pagepool::os::mapped_of
+ThreadSanitizer: reported 1 warnings
+```
+
+Root cause: `static PAGEMAP: AtomicI32` uses `load(Relaxed)` and
+`compare_exchange(-2, f, Relaxed, Relaxed)` in `mapped_of`
+(`crates/_support/pagepool/src/os.rs:438-466`). A racing opener's fd is
+published to another thread without a release/acquire edge, so TSan sees the
+`open` (write) and the other thread's `pread` (read) unordered. The sibling
+PAGEMAP_SCAN opener in `crates/_support/pagepool/src/present.rs:722-753`
+already uses `load(Acquire)` and `compare_exchange(fd, f, AcqRel, Acquire)`.
+Suggested follow-up fix: mirror that ordering in `mapped_of` (small
+production change; not made in W83 per scope) and re-run
+`--filter pagepool_suite_a` repeatedly.
+
+**W83-F2 — central stack `next_batch` stale read races reused-block writes.**
+Reproduced in `global_alloc` (3/5 direct runs failed; script
+`--filter global_alloc` failed in 29 s with exit 66). Multiple distinct
+TSan summaries were observed, all pairing a `pagepool::central::Stack::pop`
+read of `central::Pool::next_batch` (`crates/_support/pagepool/src/central.rs:169`,
+`link(addr_of_idx(i)).next_batch.load(Relaxed)`) with a non-atomic write to
+the same address after the block was popped/reused by another thread. Exact
+summary examples and representative stacks:
+
+```text
+# hashbrown reserve_rehash vs central next_batch (run 2)
+  Write of size 8 at 0xff7200ba8008 by thread T264:
+    #0 __tsan_memcpy
+    #1 <hashbrown::raw::RawTable<(u64, alloc::string::String)>>::reserve_rehash ...
+    #7 global_alloc::collections /repo/crates/_support/pagepool/tests/global_alloc.rs:109
+  Previous atomic read of size 4 at 0xff7200ba8008 by thread T263:
+    #0 core::sync::atomic::atomic_load::<u32>
+    #2 <pagepool::central::Pool as pagepool::central::Nodes>::next_batch
+       /repo/crates/_support/pagepool/src/central.rs:169
+    #3 <pagepool::central::Stack>::pop::<pagepool::central::Pool>
+       /repo/crates/_support/pagepool/src/central.rs:105
+    #4 pagepool::central::pop /repo/crates/_support/pagepool/src/central.rs:285
+    #5 pagepool::api::refill_block /repo/crates/_support/pagepool/src/api.rs:329
+SUMMARY: ThreadSanitizer: data race .../core/src/ptr/mod.rs:552 in
+  <hashbrown::raw::RawTable<(u64, alloc::string::String)>>::reserve_rehash::...
+
+# api::zero_fill vs central next_batch (script --filter global_alloc run)
+  Write of size 8 at 0xff7207222408 by thread T13:
+    #0 __tsan_memset
+    #1 pagepool::api::zero_fill (core/src/ptr/mod.rs:714)
+    #2 pagepool::api::fill /repo/crates/_support/pagepool/src/api.rs:401
+    #3 pagepool::api::take_block /repo/crates/_support/pagepool/src/api.rs:306
+    #9 global_alloc::cache_blocks::{closure#0} /repo/crates/_support/pagepool/tests/global_alloc.rs:356
+  Previous atomic read of size 4 at 0xff7207222408 by thread T9:
+    #2 pagepool::central::Pool::next_batch /repo/crates/_support/pagepool/src/central.rs:169
+    #3 pagepool::central::Stack::pop /repo/crates/_support/pagepool/src/central.rs:105
+    #4 pagepool::central::pop /repo/crates/_support/pagepool/src/central.rs:285
+    #5 pagepool::api::refill_block /repo/crates/_support/pagepool/src/api.rs:329
+    #9 pagepool::global::imp::cache_alloc /repo/crates/_support/pagepool/src/global.rs:512
+SUMMARY: ThreadSanitizer: data race .../core/src/ptr/mod.rs:714 in
+  pagepool::api::zero_fill
+ThreadSanitizer: reported 1 warnings
+```
+
+Root cause/context: `central.rs` documents that a `Stack::pop` read of the
+head's `next_batch` may be stale because the pool zone is never unmapped or
+`PROT_NONE`d, and relies on the tag CAS failing; the read is an atomic
+`Relaxed` load, but once another thread pops and reuses that block the same
+address is written non-atomically as user memory (or zero-filled), which is
+a data race under the Rust/C++ memory model and TSan reports it. The pool
+tests' correctness assertions still pass (10 passed), but TSan exits 66.
+Follow-up needs a production design decision (e.g., make the header read
+race-free by never reading a stale/reused node header or make user-visible
+block writes atomic-safe/ordered with respect to stack reads) and is out of
+W83's test-only scope. Re-run with
+`scripts/pagepool-tsan.sh --docker --filter global_alloc`.
+
+### W83 remaining coverage / next steps
+
+- Fix W83-F1 (ordering in `os.rs::mapped_of`) and W83-F2 (central stale
+  header read vs reused-block writes), then promote `pagepool_suite_a` and
+  `global_alloc` into the default `pagepool-tsan` set and remove them from
+  the known-finding exclusion.
+- `global_fit_tail::realloc_guard` remains skipped (>120 s under TSan);
+  decide a separate slow-lane budget if needed.
+- `faults`, `frames`, `spans` (the `spans` test), and `global_fit_fence`
+  fault-count/fork tests remain intentionally ignored under
+  `cfg(pagepool_tsan)`; `microbench`/`small_bench` are not built under
+  `cfg(pagepool_tsan)` (mimalloc override vs TSan).
+- Hosted x86_64 dispatch of `.github/workflows/quality-gates.yml` (now
+  including `--lanes asan,tsan,pagepool-tsan`) remains pending; local
+  evidence is Linux arm64 Docker on this macOS arm64 host.
+- Full-workspace sanitizer/Miri coverage and Rust UBSan remain unwired
+  gaps outside pagepool.

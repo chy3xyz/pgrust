@@ -31,6 +31,9 @@
 #   asan        pg_qsort + waiter lib tests under AddressSanitizer in Docker
 #               (6 + 26 passed/1 ignored; leak detection enabled)
 #   tsan        waiter lib tests under ThreadSanitizer in Docker
+#   pagepool-tsan  pagepool tests under ThreadSanitizer with cfg(pagepool_tsan)
+#                  in Docker (scripts/pagepool-tsan.sh --docker; 32 default
+#                  targets; 2 known-finding targets excluded pending fixes)
 #   ubsan       GAP (rustc has no -Zsanitizer=undefined on pinned 1.96.0)
 #   shuttle-r1  focused single-model lane for shuttle_r1 (also in shuttle gate)
 #
@@ -65,6 +68,7 @@ DO_SHUTTLE_R1=0
 DO_MIRI=0
 DO_ASAN=0
 DO_TSAN=0
+DO_PAGEPOOL_TSAN=0
 DO_UBSAN=0
 
 MIRI_TOOLCHAIN="${PGRUST_MIRI_TOOLCHAIN:-nightly-2026-12-21}"
@@ -81,9 +85,9 @@ inside the container to fetch rust-src/build-std crates (no host packages).
 
 Options:
   --lanes LIST            Comma-separated lanes to run (or "all"/"default" =
-                          loom,shuttle,miri,asan,tsan).
+                          loom,shuttle,miri,asan,tsan,pagepool-tsan).
                           Valid lanes: loom, shuttle, shuttle-r1, miri, asan,
-                          tsan, ubsan.
+                          tsan, pagepool-tsan, ubsan.
   --lane NAME             Run one lane (same names as --lanes).
   --dry-run               Print the exact planned commands without running
                           cargo, Docker, or tests.
@@ -122,6 +126,13 @@ Lanes (see docs/production/concurrency-quality-gates.md for pass evidence):
   tsan        Docker rust:1.96-bookworm: RUSTC_BOOTSTRAP=1
               RUSTFLAGS="-Zsanitizer=thread" cargo test -p waiter --lib
               -Zbuild-std --target <host> (26 pass, 1 ignored).
+  pagepool-tsan  Docker rust:1.96-bookworm via scripts/pagepool-tsan.sh
+              --docker: RUSTC_BOOTSTRAP=1 RUSTFLAGS="--cfg pagepool_tsan
+              -Zsanitizer=thread" cargo test -p pagepool --features global
+              (--lib + non-loom/shuttle [[test]] targets; 32 default targets,
+              ~130 s fresh container locally; excludes the two known-finding
+              targets pagepool_suite_a and global_alloc, realloc_guard, and
+              the two mimalloc benchmarks).
   ubsan       Explicit GAP (exit 78): rustc 1.96.0 rejects
               -Zsanitizer=undefined; no fake passing lane is wired.
   shuttle-r1  Focused single-model lane for shuttle_r1 (cargo test -p pagepool
@@ -154,13 +165,18 @@ Lanes in scripts/ci/concurrency-quality-gates.sh:
                       containers, leak detection enabled
   tsan        [gate]  Docker rust:1.96-bookworm: -Zsanitizer=thread
                       -Zbuild-std cargo test -p waiter --lib (26 pass, 1 ignored)
+  pagepool-tsan [gate] Docker rust:1.96-bookworm: scripts/pagepool-tsan.sh
+                      --docker (cfg(pagepool_tsan) + -Zsanitizer=thread;
+                      --lib + non-loom/shuttle [[test]] targets, 32 default
+                      targets; excludes known-finding pagepool_suite_a and
+                      global_alloc, realloc_guard, and mimalloc benchmarks)
   ubsan       [GAP]   exits 78: -Zsanitizer=undefined is not supported by
                       rustc 1.96.0; documented-only gap
   shuttle-r1  [model, also in gate]  focused single-target run of
                       pagepool tests/shuttle_r1.rs (R1 landing/return_warm_now;
                       W73 fixed the non-Linux inline fallback accounting)
 
-Default/all gate set: loom,shuttle,miri,asan,tsan
+Default/all gate set: loom,shuttle,miri,asan,tsan,pagepool-tsan
 (ubsan is documented-only; shuttle-r1 is included in the shuttle gate.)
 
 Not wired (documented in docs/production/concurrency-quality-gates.md):
@@ -176,7 +192,7 @@ Not wired (documented in docs/production/concurrency-quality-gates.md):
     pagepool loom_runs::cross_class_takes_and_frees are too slow (>120 s;
     three_threads exceeded 30 min locally) and are excluded from the gate
   - UBSan is not a rustc sanitizer on the pinned toolchain
-  - full workspace sanitizer/Miri coverage (FFI/mmap/asm crates, pagepool TSan)
+  - full workspace sanitizer/Miri coverage (FFI/mmap/asm crates)
 EOF
 }
 
@@ -204,6 +220,7 @@ select_lanes() {
                 DO_MIRI=1
                 DO_ASAN=1
                 DO_TSAN=1
+                DO_PAGEPOOL_TSAN=1
                 ;;
             loom) DO_LOOM=1 ;;
             shuttle) DO_SHUTTLE=1 ;;
@@ -211,6 +228,7 @@ select_lanes() {
             miri) DO_MIRI=1 ;;
             asan) DO_ASAN=1 ;;
             tsan) DO_TSAN=1 ;;
+            pagepool-tsan) DO_PAGEPOOL_TSAN=1 ;;
             ubsan) DO_UBSAN=1 ;;
             *)
                 IFS=$old_ifs
@@ -362,6 +380,16 @@ lane_tsan() {
     run_sanitizer_container thread waiter
 }
 
+lane_pagepool_tsan() {
+    echo "== lane: pagepool-tsan (scripts/pagepool-tsan.sh --docker, Docker $DOCKER_IMAGE) =="
+    if [ "$DRY_RUN" -eq 1 ]; then
+        printf 'DRY-RUN: %q --docker --docker-image %q\n' "$ROOT/scripts/pagepool-tsan.sh" "$DOCKER_IMAGE"
+        printf 'DRY-RUN: pagepool-tsan container step: rustup component add rust-src; RUSTC_BOOTSTRAP=1 RUSTFLAGS="--cfg pagepool_tsan -Zsanitizer=thread" cargo test -p pagepool --features global --lib/--test <target> --locked -Zbuild-std --target <host triple> -- --test-threads=1\n'
+        return 0
+    fi
+    "$ROOT/scripts/pagepool-tsan.sh" --docker --docker-image "$DOCKER_IMAGE"
+}
+
 lane_ubsan() {
     if [ "$DRY_RUN" -eq 1 ]; then
         echo "DRY-RUN: ubsan lane is an explicit GAP (exit 78): rustc 1.96.0 rejects -Zsanitizer=undefined; no fake passing lane."
@@ -382,7 +410,7 @@ self_test() {
         echo "self-test FAIL: --list exited non-zero" >&2
         return 1
     fi
-    for token in loom shuttle miri asan tsan ubsan shuttle-r1 latch pg_barrier pgrc_read runtime pgrc_write; do
+    for token in loom shuttle miri asan tsan pagepool-tsan ubsan shuttle-r1 latch pg_barrier pgrc_read runtime pgrc_write; do
         case "$out" in *"$token"*) ;; *) echo "self-test FAIL: --list missing $token" >&2; return 1 ;; esac
     done
 
@@ -390,7 +418,7 @@ self_test() {
         echo "self-test FAIL: dry-run all exited non-zero" >&2
         return 1
     fi
-    for token in "DRY-RUN" "--cfg loom" "--cfg shuttle" "shuttle_r1" "miri test" "types_error" "pg_errno" "pg_qsort" "secure_zero" "-Zsanitizer=address" "-Zsanitizer=thread" "SANITIZER=address -e CRATE=pg_qsort" "SANITIZER=address -e CRATE=waiter" "waiter" "--offline" "latch --test loom" "pg_barrier --test loom" "pgrc_read --test loom" "runtime --test loom" "pgrc_write --test loom" "--skip stride_two_active_rgs_exactly_once"; do
+    for token in "DRY-RUN" "--cfg loom" "--cfg shuttle" "shuttle_r1" "miri test" "types_error" "pg_errno" "pg_qsort" "secure_zero" "-Zsanitizer=address" "-Zsanitizer=thread" "SANITIZER=address -e CRATE=pg_qsort" "SANITIZER=address -e CRATE=waiter" "waiter" "--offline" "latch --test loom" "pg_barrier --test loom" "pgrc_read --test loom" "runtime --test loom" "pgrc_write --test loom" "--skip stride_two_active_rgs_exactly_once" "pagepool-tsan" "scripts/pagepool-tsan.sh" "--cfg pagepool_tsan"; do
         case "$out" in *"$token"*) ;; *) echo "self-test FAIL: dry-run output missing '$token'" >&2; return 1 ;; esac
     done
 
@@ -486,6 +514,7 @@ if [ "$DO_SHUTTLE_R1" -eq 1 ]; then lane_shuttle_r1; fi
 if [ "$DO_MIRI" -eq 1 ]; then lane_miri; fi
 if [ "$DO_ASAN" -eq 1 ]; then lane_asan; fi
 if [ "$DO_TSAN" -eq 1 ]; then lane_tsan; fi
+if [ "$DO_PAGEPOOL_TSAN" -eq 1 ]; then lane_pagepool_tsan; fi
 if [ "$DO_UBSAN" -eq 1 ]; then lane_ubsan; fi
 
 if [ "$DRY_RUN" -eq 1 ]; then
