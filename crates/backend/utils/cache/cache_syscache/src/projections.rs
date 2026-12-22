@@ -222,13 +222,19 @@ fn new_memos() -> ShapeMemos {
     mcx::register_session_cleanup(Box::new(|| {
         MEMOS.with(|c| drop(c.borrow_mut().take()));
     }));
+    // W128: four 64-entry preallocations cost ~14 KiB of buckets per idle session before any
+    // lookup; 8 entries keeps the hot projection memos rehash-free for the common case without
+    // paying for cold capacity (the maps still grow on demand).
+    // W128: four 64-entry preallocations cost ~14 KiB of buckets per idle session before any
+    // lookup; 8 entries keeps the hot projection memos rehash-free for the common case without
+    // paying for cold capacity (the maps still grow on demand).
     ShapeMemos {
         mcx,
         epoch: catcache::inval_epoch(),
-        type_shape: mcx::PgHashMap::with_capacity_in(64, mcx),
-        type_base: mcx::PgHashMap::with_capacity_in(64, mcx),
-        proc: mcx::PgHashMap::with_capacity_in(64, mcx),
-        cast: mcx::PgHashMap::with_capacity_in(64, mcx),
+        type_shape: mcx::PgHashMap::with_capacity_in(8, mcx),
+        type_base: mcx::PgHashMap::with_capacity_in(8, mcx),
+        proc: mcx::PgHashMap::with_capacity_in(8, mcx),
+        cast: mcx::PgHashMap::with_capacity_in(8, mcx),
     }
 }
 

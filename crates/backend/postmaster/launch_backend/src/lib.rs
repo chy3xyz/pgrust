@@ -1014,6 +1014,8 @@ pub fn postmaster_child_launch(
         .name(format!("pg:{}:{}", kind.name, child_pid))
         .stack_size(stack_size)
         .spawn(pagegive::pinned(move || {
+            // W128: return untouched zero TLS/stack pages in the new thread's top stack window to the OS.
+            let _ = pagegive::release_zeroed_stack_pages();
             // PERMIT-S1: bind this thread to its slot and park until the
             // first permit grant. Declared FIRST so its Drop — the teardown
             // epilogue (teardown hooks inside the final quantum, deregister,
@@ -1387,6 +1389,8 @@ pub mod wpool {
             .name(format!("pg:standby:{spawn_pid}"))
             .stack_size(stack_size)
             .spawn(pagegive::pinned(move || {
+                // W128: return untouched zero TLS/stack pages in the new thread's top stack window to the OS.
+                let _ = pagegive::release_zeroed_stack_pages();
                 // PERMIT-S1 door discipline: bind + gate FIRST, so this
                 // guard's Drop (the teardown epilogue) runs LAST — after
                 // the population charge and every TLS-owning guard below
@@ -2821,6 +2825,8 @@ pub mod rtpool {
             .name(thread_name)
             .stack_size(stack_size)
             .spawn(pagegive::pinned(move || {
+                // W128: return untouched zero TLS/stack pages in the new thread's top stack window to the OS.
+                let _ = pagegive::release_zeroed_stack_pages();
                 // Door discipline: bind + gate FIRST, so this guard's Drop
                 // (the teardown epilogue) runs LAST — after the population
                 // charge below has dropped inside the final quantum.
@@ -2926,6 +2932,8 @@ pub mod rtpool {
             .name("pg-bgjobs-dispatcher".into())
             .stack_size(stack_size)
             .spawn(pagegive::pinned(move || {
+                // W128: return untouched zero TLS/stack pages in the new thread's top stack window to the OS.
+                let _ = pagegive::release_zeroed_stack_pages();
                 // Door discipline: bind + gate FIRST (drop = epilogue LAST).
                 #[cfg(pgrust_sim)]
                 let _sim_sched_permit = pgsync::sim::spawn_door::enter_child(sim_sched_slot);
@@ -3171,6 +3179,8 @@ pub mod rtgang {
             .name(format!("pg:rtgang{ordinal}:{child_pid}"))
             .stack_size(stack_size)
             .spawn(pagegive::pinned(move || {
+                // W128: return untouched zero TLS/stack pages in the new thread's top stack window to the OS.
+                let _ = pagegive::release_zeroed_stack_pages();
                 // Door discipline: the guard is declared BEFORE gang_thread
                 // runs, so every guard inside it drops first and this drop —
                 // the teardown epilogue — runs LAST.
