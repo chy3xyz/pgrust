@@ -248,3 +248,50 @@ fixes: 98 PASS / 14 FAIL out of 112 tests.
 - See `docs/production/README.md` for the single index/dashboard of docs,
   runbooks, scripts, deploy templates, workflows, and benchmark/soak/columnar
   assets.
+
+---
+
+## Phase 2 productization goals (W41+, 2026-12-22)
+
+Starting from the live-verified baseline (macOS arm64 dev build; 112 upstream
+SQL regression tests 98 PASS / 14 FAIL; isolation runner restored; fault,
+replication, upgrade, soak, psql, security-ratchet and observability
+foundations in tree), Phase 2 targets a **production-candidate Linux release
+for the analytical-replica wedge** before expanding to a bounded primary.
+
+Priority order stays: **data safety > correctness > operations/security >
+performance > feature breadth**. No claim counts until it runs on Linux and in
+CI.
+
+| Goal | Objective | Exit gate |
+|---|---|---|
+| **G5 — Correctness parity closure** | Triage and close or explicitly carve all remaining SQL regression failures; finish full isolation schedule on a non-sleeping Linux host; decide `sysviews Caller tuples` and parallel-aggregate semantics; stage missing conversion/extension modules (`utf8_and_euc_kr`, `injection_points`) via build features or explicit exclusions | Linux CI runs SQL regression smoke (≥ baseline 98/112, no unexplained failures) and full 510-test isolation schedule; every divergence classified as fixed / carved / accepted with reason; new Rust fixes have regression tests |
+| **G6 — Linux build, release artifact, and CI execution** | Prove Linux arm64/x86_64 fast-profile build and full (`main_main/full`) release build in a clean container/runner; run `live-pgrust-drills.sh` (`core,columnar,health,supervisor,backup-restore`) against the Linux binary; validate release tarball layout/checksums/glibc floor and Docker image build | Clean-container Linux build + live smoke green with report artifact; release tarball built by `scripts/release/build_release.sh` and validated; `.github/workflows/live-smoke.yml`, `nightly.yml`, `macos.yml` have first real run evidence or documented runner fixes |
+| **G7 — Operations and crash-resilience closure** | Real Linux crash/restart drills under `pgrust-supervisor.sh` and systemd unit (SIGKILL, panic/abort, core dump/artifact capture, restart backoff); extend fault-injection matrix to ENOSPC/EIO/fsync/power-loss where feasible; validate pgrust PITR/basebackup experimental path and cross-version upgrade/format marker policy | Documented Linux drill results for supervisor/systemd restart + crash artifacts; fault matrix gaps reduced or clearly hardware-lab-blocked; backup/restore/PITR/upgrade drills repeatable on Linux with recorded RTO/RPO; format/version drift decision implemented or tracked |
+| **G8 — Scale, performance, and security closure** | Linux connection soak (5k idle/active, 24–72h, PSS), analyze `step-gap`/ledger overdraw diagnostics, phase-aware memory reporting; run reproducible benchmark baseline vs native PG18; run online cargo-deny/audit baseline, reduce top unsafe/panic offenders, draft SBOM/signing/supply-chain implementation | Linux 5k connection test + 72h soak report (RSS floor/slope, errors, latency); benchmark report + CI trend gate; cargo-deny/audit baseline green or exceptions justified; unsafe/panic ratchet reduced in at least planner + gravity/fn with no increase elsewhere; SBOM/signing implementation plan approved |
+
+### Phase 2 workstreams
+
+| ID | Workstream | Priority | Depends on | Primary outputs |
+|---|---|---|---|---|
+| W41 | SQL regression failure triage + low-risk fixes/policy | P0 | — | `docs/production/sql-regression-triage.md`, targeted fixes/tests, accepted-divergence policy |
+| W42 | Linux clean-container build + live smoke + release tarball | P0 | — | `docs/production/linux-build-live-results.md`, Linux binaries/report, build fixes/workflow updates |
+| W43 | Supervisor/systemd live crash-restart drill + pgrust PITR experimental | P0 | W42 binary (or local rebuild) | `docs/production/supervisor-live-results.md`, `docs/production/pitr-pgrust-live-results.md`, fixes |
+| W44 | Fault-injection lab expansion (ENOSPC/EIO/fsync/power-loss) | P1 | W21/W28 | `docs/production/fault-injection-lab.md`, harness extension / explicit hardware-lab plan |
+| W45 | Linux connection soak (5k, 24–72h) + step-gap/ledger diagnostics | P1 | W42 binary | `docs/production/soak-linux-results.md`, diagnostics, fixes |
+| W46 | Reproducible benchmark baseline vs PG18 + CI gate | P1 | W42 binary | `docs/production/benchmark-baseline-results.md`, runner integration |
+| W47 | Supply chain/security baseline execution (cargo-deny/audit, SBOM/signing plan) | P1 | W4 | online audit report, `docs/release/supply-chain-baseline.md`, fixes |
+| W48 | Build feature/extension parity (full features, injection_points, euc_kr, staging) | P1 | W42 | Linux full build report, staged share inventory, exclusion/feature policy |
+
+### Phase 2 working rules
+
+- Long live tests must run in a container/Linux runner or awake-host wrapper
+  that detects suspend gaps; macOS host Maintenance Sleep invalidates
+  wall-clock timeouts and previously caused false-positive "hangs".
+- Use dedicated non-default ports/temp data dirs and clean up every server,
+  socket and temp dir; never touch existing data dirs.
+- Do not accept a regression diff silently: either fix it with a test, carve
+  it with a documented ruling, or record it as an accepted divergence with
+  owner sign-off.
+- All production claims must be replayable from a documented command on a
+  specified target (Linux x86_64/aarch64, release/full, pinned toolchain).
