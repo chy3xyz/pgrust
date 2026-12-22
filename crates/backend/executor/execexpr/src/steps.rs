@@ -1,3 +1,4 @@
+use alloc::format;
 use core::alloc::Layout;
 use core::marker::PhantomData;
 use core::ptr::NonNull;
@@ -1315,6 +1316,24 @@ pub struct CallThin {
     pub(crate) f: ::types_fmgr::PGFunctionThin,
 }
 
+impl Call2 {
+    /// Read argument `argno` (0 or 1) of this call's live 2-arg fcinfo.
+    #[inline(always)]
+    pub(crate) fn arg(&self, argno: usize) -> NullableDatum {
+        debug_assert!(argno < 2);
+        // SAFETY: Call2 is built from a live 2-arg fcinfo image; argno < 2.
+        unsafe { arg_slot_of(self.fcinfo, argno).read() }
+    }
+
+    /// Write argument `argno` (0 or 1) of this call's live 2-arg fcinfo.
+    #[inline(always)]
+    pub(crate) fn set_arg(&self, argno: usize, nd: NullableDatum) {
+        debug_assert!(argno < 2);
+        // SAFETY: Call2 is built from a live 2-arg fcinfo image; argno < 2.
+        unsafe { arg_slot_of(self.fcinfo, argno).write(nd) };
+    }
+}
+
 impl From<FuncCall> for Call2 {
     fn from(c: FuncCall) -> Call2 {
         debug_assert!(c.nargs == 2);
@@ -1322,6 +1341,26 @@ impl From<FuncCall> for Call2 {
             fcinfo: c.fcinfo,
             flinfo: c.flinfo,
         }
+    }
+}
+
+impl CallThin {
+    /// Read argument `argno` (0 or 1) of this call's live fcinfo image.
+    #[inline(always)]
+    pub(crate) fn arg(&self, argno: usize) -> NullableDatum {
+        debug_assert!(argno < 2);
+        // SAFETY: CallThin is built from a live 1/2-arg fcinfo image; the
+        // only indices used are 0/1 on its 2-arg strict forms (and 0 on 1-arg).
+        unsafe { arg_slot_of(self.fcinfo, argno).read() }
+    }
+
+    /// Write argument `argno` (0 or 1) of this call's live fcinfo image.
+    #[inline(always)]
+    pub(crate) fn set_arg(&self, argno: usize, nd: NullableDatum) {
+        debug_assert!(argno < 2);
+        // SAFETY: CallThin is built from a live 1/2-arg fcinfo image; the
+        // only indices used are 0/1 on its 2-arg strict forms (and 0 on 1-arg).
+        unsafe { arg_slot_of(self.fcinfo, argno).write(nd) };
     }
 }
 
@@ -1338,8 +1377,48 @@ pub struct FuncCall {
 impl FuncCall {
     #[inline(always)]
     pub(crate) fn fn_addr(&self) -> PGFunction {
+        self.flinfo().fn_addr()
+    }
+
+    /// The call's live FmgrInfo (frame-owned, mcx-boxed, live for 'mcx).
+    #[inline(always)]
+    pub(crate) fn flinfo(&self) -> &FmgrInfo {
         // SAFETY: frame-owned mcx-boxed FmgrInfo, live for 'mcx.
-        unsafe { self.flinfo.as_ref() }.fn_addr()
+        unsafe { self.flinfo.as_ref() }
+    }
+
+    /// The live argument slot `argno` of this call's fcinfo image.
+    #[inline(always)]
+    pub(crate) fn arg_slot(&self, argno: usize) -> NonNull<NullableDatum> {
+        debug_assert!(argno < self.nargs as usize);
+        // SAFETY: FuncCall mirrors a live frame's fcinfo image with `nargs`
+        // slots; argno is bounds-checked against the same count.
+        unsafe { arg_slot_of(self.fcinfo, argno) }
+    }
+
+    /// Read argument `argno` (POD copy of a live slot).
+    #[inline(always)]
+    pub(crate) fn arg(&self, argno: usize) -> NullableDatum {
+        // SAFETY: arg_slot returns a live in-bounds slot; read copies it.
+        unsafe { self.arg_slot(argno).read() }
+    }
+
+    /// Write argument `argno` of this call's fcinfo image.
+    #[inline(always)]
+    pub(crate) fn set_arg(&self, argno: usize, nd: NullableDatum) {
+        // SAFETY: arg_slot returns a live in-bounds exclusive slot during the
+        // call's evaluation window.
+        unsafe { self.arg_slot(argno).write(nd) };
+    }
+
+    #[inline(always)]
+    pub(crate) fn arg_is_null(&self, argno: usize) -> bool {
+        self.arg(argno).isnull
+    }
+
+    #[inline(always)]
+    pub(crate) fn any_arg_null(&self) -> bool {
+        (0..self.nargs as usize).any(|i| self.arg_is_null(i))
     }
 }
 
@@ -1371,12 +1450,17 @@ pub struct FuncFrame<'mcx> {
 
 const FCINFO_ARGS_OFFSET: usize = core::mem::offset_of!(LocalFcinfo<0>, args);
 
-fn fcinfo_layout(nargs: usize) -> Layout {
-    let (l, off) = Layout::new::<LocalFcinfo<0>>()
-        .extend(Layout::array::<NullableDatum>(nargs).expect("fcinfo layout"))
-        .expect("fcinfo layout");
+fn fcinfo_layout(nargs: usize) -> PgResult<Layout> {
+    let array = Layout::array::<NullableDatum>(nargs).map_err(|_| {
+        ::types_error::PgError::error(format!("fcinfo layout overflow for {nargs} arguments"))
+            .with_sqlstate(::types_error::ERRCODE_PROGRAM_LIMIT_EXCEEDED)
+    })?;
+    let (l, off) = Layout::new::<LocalFcinfo<0>>().extend(array).map_err(|_| {
+        ::types_error::PgError::error(format!("fcinfo layout overflow for {nargs} arguments"))
+            .with_sqlstate(::types_error::ERRCODE_PROGRAM_LIMIT_EXCEEDED)
+    })?;
     debug_assert!(nargs == 0 || off == FCINFO_ARGS_OFFSET);
-    l.pad_to_align()
+    Ok(l.pad_to_align())
 }
 
 impl<'mcx> FuncFrame<'mcx> {
@@ -1395,7 +1479,7 @@ impl<'mcx> FuncFrame<'mcx> {
         // release_frames, never by arena drop (C fn_mcxt shape).
         unsafe { fl.write(flinfo) };
         let flinfo = fl;
-        let layout = fcinfo_layout(nargs as usize);
+        let layout = fcinfo_layout(nargs as usize)?;
         let raw = mcx.allocate(layout).map_err(|_| mcx.oom(layout.size()))?;
         let base: NonNull<u8> = raw.cast();
         // SAFETY: fresh allocation of fcinfo_layout(nargs) bytes; header is a
@@ -1435,6 +1519,29 @@ impl<'mcx> FuncFrame<'mcx> {
         // SAFETY: the frame's fcinfo image is a live LocalFcinfo header
         // (written at frame build) followed by the args tail.
         unsafe { self.fcinfo.cast::<LocalFcinfo<0>>().as_ref() }.fncollation
+    }
+
+    /// Borrow the frame's live FmgrInfo (mcx-boxed, live for 'mcx).
+    #[inline(always)]
+    pub(crate) fn flinfo_ref(&self) -> &FmgrInfo {
+        // SAFETY: frame-owned mcx-boxed FmgrInfo, live for 'mcx.
+        unsafe { self.flinfo.as_ref() }
+    }
+
+    /// Mutably borrow the frame's live FmgrInfo during compilation/evaluation.
+    #[inline(always)]
+    pub(crate) fn flinfo_mut(&mut self) -> &mut FmgrInfo {
+        // SAFETY: frame-owned mcx-boxed FmgrInfo; &mut self gives exclusive
+        // access over the frame slot.
+        unsafe { &mut *self.flinfo.as_ptr() }
+    }
+
+    /// The armed per-eval result-ownership context of this frame.
+    #[inline(always)]
+    pub(crate) fn result_mcx(&mut self) -> Mcx<'mcx> {
+        // SAFETY: the fcinfo image is live with `self.nargs` arg slots; the
+        // armed result mcx outlives this evaluation (arm_result_mcx contract).
+        unsafe { fcinfo_mut(self.fcinfo, self.nargs) }.result_mcx()
     }
 }
 
@@ -2208,7 +2315,7 @@ impl<'mcx> ExprState<'mcx> {
             return None;
         }
         // SAFETY: mcx-boxed FmgrInfo owned by this state; read-only field.
-        let oid = unsafe { (*self.frames[frame as usize].flinfo.as_ptr()).fn_oid };
+        let oid = self.frames[frame as usize].flinfo_ref().fn_oid;
         matches!(oid, 450 | 453).then_some(attnum)
     }
 
@@ -2228,7 +2335,7 @@ impl<'mcx> ExprState<'mcx> {
             _ => return None,
         };
         // SAFETY: frame-owned mcx-boxed FmgrInfo, live for 'mcx.
-        let oid = unsafe { call.flinfo.as_ref() }.fn_oid;
+        let oid = call.flinfo().fn_oid;
         (oid == 1219 && call.nargs == 1).then_some((*pergroup, strict))
     }
 
@@ -2499,7 +2606,7 @@ impl<'mcx> ExprState<'mcx> {
     pub fn release_frames(&mut self) {
         for f in self.frames.iter_mut() {
             // SAFETY: frame-owned mcx-boxed FmgrInfo, sole reference here.
-            unsafe { f.flinfo.as_mut() }.fn_extra = None;
+            f.flinfo_mut().fn_extra = None;
         }
     }
 

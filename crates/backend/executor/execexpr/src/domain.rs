@@ -134,9 +134,14 @@ fn rebuild_memo(memo: &mut DomainMemo, mcx: Mcx<'static>) -> PgResult<()> {
     memo.checks.clear();
     for con in memo.cref.constraints() {
         if con.constrainttype == typcache::DomConstraintType::Check {
-            let expr = con
-                .check_expr
-                .expect("CHECK DomainConstraintState carries check_expr");
+            let Some(expr) = con.check_expr else {
+                return Err(Box::new(
+                    ::types_error::PgError::error(
+                        "CHECK DomainConstraintState is missing its check expression",
+                    )
+                    .with_sqlstate(::types_error::ERRCODE_INTERNAL_ERROR),
+                ));
+            };
             memo.checks.push(compile_check(mcx, expr, con.name)?);
         }
     }
@@ -190,7 +195,12 @@ pub fn domain_check_input(
     // Evaluate with the memo temporarily out of the map: a CHECK expression
     // may re-enter this engine for a different domain (map growth would move
     // entries). Ownership round-trips instead of a raw pointer.
-    let mut memo = with_state(|st| st.memos.remove(&domain_type)).unwrap();
+    let Some(mut memo) = with_state(|st| st.memos.remove(&domain_type)) else {
+        return Err(Box::new(
+            ::types_error::PgError::error("domain constraint memo missing after prepare")
+                .with_sqlstate(::types_error::ERRCODE_INTERNAL_ERROR),
+        ));
+    };
     let mut scratch = match acquire_scratch() {
         Ok(scratch) => scratch,
         Err(error) => {

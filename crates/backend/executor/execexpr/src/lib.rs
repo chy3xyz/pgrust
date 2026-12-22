@@ -75,7 +75,12 @@ pub fn evaluate_expr<'mcx>(
     // result is copied out; intermediates never accumulate in the caller's.
     let tmp = mcx.context().new_child("evaluate_expr");
     let tmcx = tmp.mcx();
-    let state = exec_init_expr(tmcx, Some(expr), ParamBind::NONE)?.expect("expr is Some");
+    let Some(state) = exec_init_expr(tmcx, Some(expr), ParamBind::NONE)? else {
+        return Err(Box::new(
+            types_error::PgError::error("evaluate_expr: expression produced no program")
+                .with_sqlstate(types_error::ERRCODE_INTERNAL_ERROR),
+        ));
+    };
     evaluate_prepared_expr(
         mcx,
         tmcx,

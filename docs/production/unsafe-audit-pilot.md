@@ -961,3 +961,113 @@ gravity_lower -p gravity_parallel -p gravity_pool -p gravity_driver`,
 `cargo check --locked --offline -p main_main`,
 `cargo check --locked --offline -p gravity_hosts_it -p gravity_lowerv4_it`,
 and `python3 scripts/gen-gravity-function-tiers.py --check`, all passed.
+
+## W98 execexpr safety burndown (2026-12-23)
+
+Follow-up to W95 on branch `swarm/w98-execexpr-safety`, scoped to
+`crates/backend/executor/execexpr/**` plus its baseline entries and docs.
+The crate is a top critical execution path: the compiler turns plan
+expressions into a flat `Step` program and the interpreter evaluates it for
+every tuple. Before/after counts from `scripts/ci/security_ratchet.py`:
+
+| Crate | Metric | Before | After | Delta |
+| --- | --- | ---: | ---: | ---: |
+| `crates/backend/executor/execexpr` | `unsafe_count` | 463 | 373 | -90 |
+| `crates/backend/executor/execexpr` | `unwrap_expect` | 166 | 1 | -165 |
+| `crates/backend/executor/execexpr` | `panic` | 25 | 6 | -19 |
+| **Totals** | `unsafe_count` | 16171 | 16081 | -90 |
+| **Totals** | `unwrap_expect` | 14608 | 14443 | -165 |
+| **Totals** | `panic` | 1156 | 1137 | -19 |
+| **Totals** | `unimplemented_todo` | 0 | 0 | 0 |
+
+The execexpr combined metric dropped from 654 to 380 (-274). The baseline
+diff contains only the execexpr metrics and totals (no other crate or metric
+changed).
+
+### Changes and safety arguments
+
+- **`src/compile.rs` (unsafe 130 -> 121, unwrap/expect 138 -> 0,
+  panic 10 -> 1):** added `internal_error`, `expect_node_as`,
+  `expect_node_variant`, `require_field`, `array_layout`, and `sized_layout`.
+  `setup_walker` now returns `PgResult<()>` and propagates node-cast/field
+  failures instead of unwrapping in the middle of a walk. All expression
+  initializer node casts, required node fields (`CaseWhen`, `NullTest`,
+  `JsonValueExpr`, `JsonExpr`, `JsonBehavior`, `DomainConstraintState`,
+  `ArrayCoerceExpr`, `SubscriptingRef`, etc.), layout allocations, and
+  `assgn_needs_old` now return typed `ERRCODE_INTERNAL_ERROR` errors where
+  the function returns `PgResult`. `agg_state_node` validates the
+  `AggStateNode` tag and aggregate/window slot bounds without panic. The one
+  remaining panic is `init_param`'s planner-invariant PARAM_SUBLINK case,
+  retained because `param_sublink_is_loud` asserts loud failure.
+- **`src/interp.rs` (unsafe 265 -> 182, unwrap/expect 19 -> 1,
+  panic 14 -> 4):** replaced the raw `sp`/`base.add`/`offset_from` step
+  cursor walk in `run_program` with a bounds-checked `step_ix` slice index
+  loop (resume and jump targets validated by `ready_expr`). Added safe
+  `FuncCall`/`Call2`/`CallThin` argument accessors (`arg_slot`, `arg`,
+  `set_arg`, `arg_is_null`, `any_arg_null`) and `FuncFrame` accessors
+  (`result_mcx`, `flinfo_ref`, `flinfo_mut`) that concentrate the raw
+  fcinfo/FmgrInfo reads and writes behind live-frame contracts; existing
+  interpreter tests exercise these paths. Malformed/json invariant paths in
+  JSON construction/path/coercion, row descriptor/cache use, whole-row
+  evaluation, sequence type dispatch, and MERGE action lookup now return
+  typed internal errors instead of panics/expects. `exec_type_set_col_names`
+  returns `PgResult<()>` for non-String colname nodes. Deliberate loud panics
+  remain for missing required slots and driver-less SubPlan/pending-initplan
+  evaluation (`param_exec_step_reads_estate_slot` and `param_sublink_is_loud`
+  assert this loudness).
+- **`src/steps.rs` (unsafe 28 -> 35, unwrap/expect 2 -> 0):** added the
+  fcinfo/FmgrInfo accessors above, made `fcinfo_layout` fallible (returns a
+  typed `ERRCODE_PROGRAM_LIMIT_EXCEEDED` error for layout overflow), and
+  removed the two layout `expect`s. The +7 unsafe count is the audited
+  helper boundaries accepting/returning raw frame/state pointers; call sites
+  no longer spell those operations.
+- **`src/jsonbsubs.rs` (unsafe 6 -> 3):** added
+  `JsonbSbsState::{workspace, workspace_mut, index_image}` to construct the
+  compile-allocated per-subscript views with one documented unsafe borrow
+  each instead of repeating `from_raw_parts` in four functions.
+- **`src/xmlops.rs` (unsafe 7 -> 5, unwrap/expect 4 -> 0):**
+  `XmlExprState::parts` returns the plan-lived node and slot slices under one
+  documented unsafe block; malformed missing XML names/arg-name cells now
+  return typed internal errors instead of `expect`.
+- **`src/domain.rs` (unwrap/expect 2 -> 0):** missing CHECK expression and
+  missing memo after `ensure_memo` return typed internal errors instead of
+  unwrapping.
+- **`src/lib.rs` (unwrap/expect 1 -> 0):** `evaluate_expr` reports the
+  impossible no-program result as a typed internal error instead of
+  `expect("expr is Some")`.
+- **`src/tests.rs`:** added `malformed_required_node_fields_return_typed_internal_errors`
+  (NullTest/BooleanTest/JsonValueExpr/JsonIsPredicate missing fields),
+  `non_string_colname_returns_typed_internal_error`, and
+  `agg_datum_copy_unsupported_typlen_returns_error`.
+
+### Remaining categories and next steps
+
+Remaining execexpr `unsafe_count=373` is concentrated in interpreter raw
+step-state references and register/output-cell reads/writes (including
+aggregate by-ref expanded-datum ownership), compile-time raw allocation and
+state initialization, and array/jsonb/xml/domain host boundaries. The one
+remaining `unwrap_expect` is in `agg_datum_free`'s layout invariant (the
+public cross-crate API is infallible); the four remaining interp panics are
+deliberate slot/driver invariants and the two other panics are the
+`ArrayExprState` unarmed-result-mcx invariant and the `init_param`
+PARAM_SUBLINK planner invariant. Next: introduce safe newtype/slice access
+for the interpreter register cells and compile-time state allocations, add
+Miri/ASan interpreter coverage, and consider a fallible `agg_datum_free`
+contract across crates.
+
+### Validation (offline, locked, crate-local)
+
+- `cargo test --locked --offline -p execexpr`: 144 passed, 0 failed
+  (141 existing + 3 new tests; doc-tests 0).
+- `cargo clippy --locked --offline -p execexpr --lib --no-deps -- -D warnings`:
+  exit 0.
+- `cargo metadata --locked --no-deps`: exit 0; `git diff --check`: clean;
+  `cargo fmt -p execexpr -- --check`: clean.
+- `python3 scripts/ci/security_ratchet.py --check` before: OK at
+  execexpr 463/166/25; `--update`; `--check` after: OK (crate 373/1/6,
+  totals 16081/14443/1137); `--self-test`: 26 checks OK. Baseline diff:
+  only `crates/backend/executor/execexpr` (`unsafe_count`, `unwrap_expect`,
+  `panic`) and totals.
+- `python3 scripts/ci/check_doc_paths.py --paths
+  docs/production/unsafe-audit-pilot.md docs/security/ratchet.md`: 2 files,
+  206 citations checked, 0 missing.

@@ -77,6 +77,13 @@ fn invalid_role_oid(roleid: ::types_core::Oid) -> Box<PgError> {
         .into()
 }
 
+#[track_caller]
+#[cold]
+#[inline(never)]
+fn internal_error(what: impl Into<String>) -> Box<PgError> {
+    Box::new(PgError::error(what.into()).with_sqlstate(::types_error::ERRCODE_INTERNAL_ERROR))
+}
+
 #[cold]
 #[inline(never)]
 fn no_result_slot() -> ! {
@@ -489,17 +496,9 @@ fn eval_kernel<'mcx>(
             let f = &mut state.frames[frame as usize];
             // SAFETY: 'mcx-live frame fcinfo image + boxed FmgrInfo, sole refs.
             let fcinfo = unsafe { fcinfo_mut(f.fcinfo, 1) };
-            // SAFETY: arg 0 of the live image, via the reborrow — an older-tag write would invalidate fcinfo.
-            unsafe {
-                crate::steps::arg_slot_of(core::ptr::NonNull::from(&mut *fcinfo).cast(), 0).write(
-                    NullableDatum {
-                        value: v,
-                        isnull: false,
-                    },
-                )
-            };
+            fcinfo.set_arg(0, v);
             fcinfo.isnull = false;
-            let flinfo = unsafe { &mut *f.flinfo.as_ptr() };
+            let flinfo = f.flinfo_mut();
             let value = (flinfo.fn_addr())(Some(flinfo), fcinfo)?;
             Ok(NullableDatum {
                 value,
@@ -516,10 +515,13 @@ fn eval_kernel<'mcx>(
             unsafe {
                 let pg = pergroup.as_ptr();
                 if !strict || !(*pg).trans_value_is_null {
-                    crate::steps::arg_slot_of(call.fcinfo, 0).write(NullableDatum {
-                        value: (*pg).trans_value,
-                        isnull: (*pg).trans_value_is_null,
-                    });
+                    call.set_arg(
+                        0,
+                        NullableDatum {
+                            value: (*pg).trans_value,
+                            isnull: (*pg).trans_value_is_null,
+                        },
+                    );
                     let (value, isnull) = invoke(&call)?;
                     (*pg).trans_value = value;
                     (*pg).trans_value_is_null = isnull;
@@ -536,10 +538,13 @@ fn eval_kernel<'mcx>(
             unsafe {
                 let pg = pergroup.as_ptr();
                 if !strict || !(*pg).trans_value_is_null {
-                    crate::steps::arg_slot_of(call.fcinfo, 0).write(NullableDatum {
-                        value: (*pg).trans_value,
-                        isnull: (*pg).trans_value_is_null,
-                    });
+                    call.set_arg(
+                        0,
+                        NullableDatum {
+                            value: (*pg).trans_value,
+                            isnull: (*pg).trans_value_is_null,
+                        },
+                    );
                     (*pg).trans_value = invoke_thin(&call)?;
                     (*pg).trans_value_is_null = false;
                 }
@@ -560,7 +565,7 @@ fn eval_kernel<'mcx>(
                 return Ok(NullableDatum::null());
             }
             fcinfo.isnull = false;
-            let value = fn_addr(Some(unsafe { &mut *f.flinfo.as_ptr() }), fcinfo)?;
+            let value = fn_addr(Some(f.flinfo_mut()), fcinfo)?;
             Ok(NullableDatum {
                 value,
                 isnull: fcinfo.isnull,
@@ -659,32 +664,32 @@ fn run_program<'mcx>(
         };
     }
     // No entry reset: as in C, every DONE_RETURN path writes the cell first.
-    let base = steps.as_ptr();
-    let mut sp = base;
+    let mut step_ix: usize = 0;
     if let Some(r) = resume {
         // SAFETY: as above.
         unsafe { res.write(r.regs) };
-        match steps[r.step as usize] {
+        step_ix = r.step as usize;
+        match steps[step_ix] {
             Step::SubPlan { out, .. } => {
                 write_out(out, r.result.value, r.result.isnull);
-                // SAFETY: r.step is a validated in-bounds index; the program
-                // is Done-terminated so step+1 is in bounds.
-                sp = unsafe { base.add(r.step as usize + 1) };
+                // ready_expr validates that resume targets are in bounds.
+                step_ix += 1;
             }
             // Pending-initplan resume: the driver ran ExecSetParamPlan, which
             // cleared exec_plan and stored the value — re-execute the fetch
             // (C ExecEvalParamExec reads prm after ExecSetParamPlan).
-            Step::ParamExec { .. } => {
-                // SAFETY: r.step is a validated in-bounds index.
-                sp = unsafe { base.add(r.step as usize) };
+            Step::ParamExec { .. } => {}
+            _ => {
+                return Err(internal_error(
+                    "resume target is not a SubPlan/ParamExec step",
+                ))
             }
-            _ => panic!("resume target is not a SubPlan/ParamExec step"),
         }
     }
     loop {
-        // SAFETY: ready_expr validated Done-termination and every jump
-        // target; the cursor only advances by 1 or to a validated target.
-        let step = unsafe { &*sp };
+        // ready_expr validated Done-termination and every jump target; the
+        // indexed walk keeps every cursor access bounds-checked.
+        let step = &steps[step_ix];
         match step {
             Step::DoneReturn => {
                 // SAFETY: res is the state's live result cell.
@@ -702,11 +707,9 @@ fn run_program<'mcx>(
                 }
             }
             Step::SubPlan { sstate, out: _ } => {
-                // SAFETY: sp is derived from base and in bounds.
-                let step_ix = unsafe { sp.offset_from(base) } as u32;
                 return Ok(EvalOutcome::Suspended(Suspension {
                     kind: SuspendKind::SubPlan(*sstate),
-                    step: step_ix,
+                    step: step_ix as u32,
                     // SAFETY: res is the state's live result cell.
                     regs: unsafe { res.read() },
                 }));
@@ -762,7 +765,7 @@ fn run_program<'mcx>(
                 if flags & *nullflag != 0 {
                     write_out(*out, Datum::null(), true);
                     // SAFETY: jump targets validated < steps.len() at ready.
-                    sp = unsafe { base.add(*jumpdone as usize) };
+                    step_ix = *jumpdone as usize;
                     continue;
                 }
             }
@@ -788,7 +791,9 @@ fn run_program<'mcx>(
                     types_core::INT2OID => Datum::from_i16(newval as i16),
                     types_core::INT4OID => Datum::from_i32(newval as i32),
                     types_core::INT8OID => Datum::from_i64(newval),
-                    other => panic!("unsupported sequence type {other}"),
+                    other => {
+                        return Err(internal_error(format!("unsupported sequence type {other}")))
+                    }
                 };
                 write_out(*out, d, false);
             }
@@ -946,11 +951,9 @@ fn run_program<'mcx>(
                     // C ExecEvalParamExec: parameter not evaluated yet — run
                     // the initplan on demand (lazy, first-fetch). The driver
                     // runs ExecSetParamPlan and resumes at this step.
-                    // SAFETY: sp is derived from base and in bounds.
-                    let step_ix = unsafe { sp.offset_from(base) } as u32;
                     return Ok(EvalOutcome::Suspended(Suspension {
                         kind: SuspendKind::ParamExec(*paramid),
-                        step: step_ix,
+                        step: step_ix as u32,
                         // SAFETY: res is the state's live result cell.
                         regs: unsafe { res.read() },
                     }));
@@ -1042,7 +1045,7 @@ fn run_program<'mcx>(
             } => {
                 let target = eval_json_expr_path(frames, *jsestate, *frame, *out)?;
                 // SAFETY: jump targets validated < steps.len() at ready.
-                sp = unsafe { base.add(target as usize) };
+                step_ix = target as usize;
                 continue;
             }
             Step::JsonCoercion { jc, frame, out } => {
@@ -1062,7 +1065,7 @@ fn run_program<'mcx>(
             }
             Step::FuncExprStrict1 { call, out } => {
                 // SAFETY: arg 0 of the call's live fcinfo image.
-                let a0 = unsafe { crate::steps::arg_slot_of(call.fcinfo, 0).read() };
+                let a0 = call.arg(0);
                 if a0.isnull {
                     write_out(*out, Datum::null(), true);
                 } else {
@@ -1072,12 +1075,7 @@ fn run_program<'mcx>(
             }
             Step::FuncExprStrict2 { call, out } => {
                 // SAFETY: args 0/1 of the call's live fcinfo image.
-                let (a0, a1) = unsafe {
-                    (
-                        crate::steps::arg_slot_of(call.fcinfo, 0).read(),
-                        crate::steps::arg_slot_of(call.fcinfo, 1).read(),
-                    )
-                };
+                let (a0, a1) = (call.arg(0), call.arg(1));
                 if a0.isnull || a1.isnull {
                     write_out(*out, Datum::null(), true);
                 } else {
@@ -1087,8 +1085,7 @@ fn run_program<'mcx>(
             }
             Step::FuncExprStrict { call, out } => {
                 // SAFETY: reads nargs arg slots of the call's live image.
-                let anynull = (0..call.nargs as usize)
-                    .any(|i| unsafe { crate::steps::arg_slot_of(call.fcinfo, i).read().isnull });
+                let anynull = call.any_arg_null();
                 if anynull {
                     write_out(*out, Datum::null(), true);
                 } else {
@@ -1102,8 +1099,7 @@ fn run_program<'mcx>(
             }
             Step::FuncExprStrictFusage { call, out } => {
                 // SAFETY: reads nargs arg slots of the call's live image.
-                let anynull = (0..call.nargs as usize)
-                    .any(|i| unsafe { crate::steps::arg_slot_of(call.fcinfo, i).read().isnull });
+                let anynull = call.any_arg_null();
                 if anynull {
                     write_out(*out, Datum::null(), true);
                 } else {
@@ -1143,14 +1139,14 @@ fn run_program<'mcx>(
             }
             Step::Jump { jumpdone } => {
                 // SAFETY: jump targets validated < steps.len() at ready.
-                sp = unsafe { base.add(*jumpdone as usize) };
+                step_ix = *jumpdone as usize;
                 continue;
             }
             Step::JumpIfNotTrue { jumpdone, out } => {
                 let r = read_out(*out);
                 if r.isnull || !r.value.as_bool() {
                     // SAFETY: jump targets validated < steps.len() at ready.
-                    sp = unsafe { base.add(*jumpdone as usize) };
+                    step_ix = *jumpdone as usize;
                     continue;
                 }
             }
@@ -1158,14 +1154,14 @@ fn run_program<'mcx>(
                 let r = read_out(*out);
                 if !r.isnull {
                     // SAFETY: jump targets validated < steps.len() at ready.
-                    sp = unsafe { base.add(*jumpdone as usize) };
+                    step_ix = *jumpdone as usize;
                     continue;
                 }
             }
             Step::JumpIfNull { jumpdone, out } => {
                 if read_out(*out).isnull {
                     // SAFETY: jump targets validated < steps.len() at ready.
-                    sp = unsafe { base.add(*jumpdone as usize) };
+                    step_ix = *jumpdone as usize;
                     continue;
                 }
             }
@@ -1204,7 +1200,7 @@ fn run_program<'mcx>(
                 if !crate::arrayops::sbsref_check_subscripts(st)? {
                     write_out(*out, Datum::null(), true);
                     // SAFETY: jump targets validated < steps.len() at ready.
-                    sp = unsafe { base.add(*jumpdone as usize) };
+                    step_ix = *jumpdone as usize;
                     continue;
                 }
             }
@@ -1235,7 +1231,7 @@ fn run_program<'mcx>(
                 if !crate::jsonbsubs::check_subscripts(st)? {
                     write_out(*out, Datum::null(), true);
                     // SAFETY: jump targets validated < steps.len() at ready.
-                    sp = unsafe { base.add(*jumpdone as usize) };
+                    step_ix = *jumpdone as usize;
                     continue;
                 }
             }
@@ -1297,7 +1293,7 @@ fn run_program<'mcx>(
                         })
                     };
                     // SAFETY: jump targets validated < steps.len() at ready.
-                    sp = unsafe { base.add(*jumpdone as usize) };
+                    step_ix = *jumpdone as usize;
                     continue;
                 }
             }
@@ -1321,7 +1317,7 @@ fn run_program<'mcx>(
                     unsafe { anynull.write(true) };
                 } else if !r.value.as_bool() {
                     // SAFETY: jump targets validated < steps.len() at ready.
-                    sp = unsafe { base.add(*jumpdone as usize) };
+                    step_ix = *jumpdone as usize;
                     continue;
                 }
             }
@@ -1352,7 +1348,7 @@ fn run_program<'mcx>(
                     unsafe { anynull.write(true) };
                 } else if r.value.as_bool() {
                     // SAFETY: jump targets validated < steps.len() at ready.
-                    sp = unsafe { base.add(*jumpdone as usize) };
+                    step_ix = *jumpdone as usize;
                     continue;
                 }
             }
@@ -1488,21 +1484,21 @@ fn run_program<'mcx>(
                 let anynull =
                     (0..*nargs as usize).any(|i| unsafe { args.as_ptr().add(i).read().isnull });
                 if anynull {
-                    sp = unsafe { base.add(*jumpnull as usize) };
+                    step_ix = *jumpnull as usize;
                     continue;
                 }
             }
             Step::AggStrictInputCheck1 { arg, jumpnull } => {
                 // SAFETY: as AggStrictInputCheck.
                 if unsafe { arg.read().isnull } {
-                    sp = unsafe { base.add(*jumpnull as usize) };
+                    step_ix = *jumpnull as usize;
                     continue;
                 }
             }
             Step::AggPergroupNullcheck { cell, jumpnull } => {
                 // SAFETY: live once-allocated cell nodeAgg writes per row.
                 if unsafe { cell.read() } == agg_pergroup_null() {
-                    sp = unsafe { base.add(*jumpnull as usize) };
+                    step_ix = *jumpnull as usize;
                     continue;
                 }
             }
@@ -1550,8 +1546,8 @@ fn run_program<'mcx>(
                 jumpnull,
             } => {
                 // SAFETY: slot 0 of the live 2-arg ds fcinfo image.
-                if unsafe { crate::steps::arg_slot_of(call.fcinfo, 0).read().isnull } {
-                    sp = unsafe { base.add(*jumpnull as usize) };
+                if call.arg_is_null(0) {
+                    step_ix = *jumpnull as usize;
                     continue;
                 }
                 let (value, isnull) = invoke(call)?;
@@ -1693,7 +1689,7 @@ fn run_program<'mcx>(
             } => {
                 if step_hash_datum_first_strict(call, *out, OutRef(res))? {
                     // SAFETY: jump targets validated < steps.len() at ready.
-                    sp = unsafe { base.add(*jumpdone as usize) };
+                    step_ix = *jumpdone as usize;
                     continue;
                 }
             }
@@ -1705,7 +1701,7 @@ fn run_program<'mcx>(
             } => {
                 if step_hash_datum_next32_strict(call, *iresult, *out, OutRef(res))? {
                     // SAFETY: jump targets validated < steps.len() at ready.
-                    sp = unsafe { base.add(*jumpdone as usize) };
+                    step_ix = *jumpdone as usize;
                     continue;
                 }
             }
@@ -1746,14 +1742,14 @@ fn run_program<'mcx>(
                     None => {
                         write_out(*out, Datum::null(), true);
                         // SAFETY: jump targets validated < steps.len() at ready.
-                        sp = unsafe { base.add(*jumpnull as usize) };
+                        step_ix = *jumpnull as usize;
                         continue;
                     }
                     Some(v) => {
                         write_out(*out, Datum::from_i32(v), false);
                         if v != 0 {
                             // SAFETY: jump targets validated < steps.len() at ready.
-                            sp = unsafe { base.add(*jumpdone as usize) };
+                            step_ix = *jumpdone as usize;
                             continue;
                         }
                     }
@@ -1772,9 +1768,9 @@ fn run_program<'mcx>(
             } => {
                 let nd = read_var(need_slot(&mut scan), *attnum);
                 // SAFETY: argno/1-argno are args 0/1 of the live fcinfo image.
-                let other = unsafe {
-                    crate::steps::arg_slot_of(call.fcinfo, *argno as usize).write(nd);
-                    crate::steps::arg_slot_of(call.fcinfo, 1 - *argno as usize).read()
+                let other = {
+                    call.set_arg(*argno as usize, nd);
+                    call.arg(1 - *argno as usize)
                 };
                 if nd.isnull || other.isnull {
                     write_out(*out, Datum::null(), true);
@@ -1791,9 +1787,9 @@ fn run_program<'mcx>(
             } => {
                 let r1 = strict2_eval(call1)?;
                 // SAFETY: as ScanVarFuncStrict2, for call2's image.
-                let other = unsafe {
-                    crate::steps::arg_slot_of(call2.fcinfo, *argno as usize).write(r1);
-                    crate::steps::arg_slot_of(call2.fcinfo, 1 - *argno as usize).read()
+                let other = {
+                    call2.set_arg(*argno as usize, r1);
+                    call2.arg(1 - *argno as usize)
                 };
                 if r1.isnull || other.isnull {
                     write_out(*out, Datum::null(), true);
@@ -1811,7 +1807,7 @@ fn run_program<'mcx>(
                 if r.isnull || !r.value.as_bool() {
                     write_out(*out, Datum::from_bool(false), false);
                     // SAFETY: jump targets validated < steps.len() at ready.
-                    sp = unsafe { base.add(*jumpdone as usize) };
+                    step_ix = *jumpdone as usize;
                     continue;
                 }
                 write_out(*out, r.value, r.isnull);
@@ -1825,9 +1821,9 @@ fn run_program<'mcx>(
             } => {
                 let nd = read_var(need_slot(&mut outer), *attnum);
                 // SAFETY: as ScanVarFuncStrict2.
-                let other = unsafe {
-                    crate::steps::arg_slot_of(call.fcinfo, *argno as usize).write(nd);
-                    crate::steps::arg_slot_of(call.fcinfo, 1 - *argno as usize).read()
+                let other = {
+                    call.set_arg(*argno as usize, nd);
+                    call.arg(1 - *argno as usize)
                 };
                 if nd.isnull && other.isnull {
                     write_out(*out, Datum::from_bool(true), false);
@@ -1844,12 +1840,7 @@ fn run_program<'mcx>(
                 out,
             } => {
                 // SAFETY: args 0/1 of the call's live fcinfo image.
-                let (a0, a1) = unsafe {
-                    (
-                        crate::steps::arg_slot_of(call.fcinfo, 0).read(),
-                        crate::steps::arg_slot_of(call.fcinfo, 1).read(),
-                    )
-                };
+                let (a0, a1) = (call.arg(0), call.arg(1));
                 let r = if a0.isnull && a1.isnull {
                     NullableDatum {
                         value: Datum::from_bool(true),
@@ -1867,7 +1858,7 @@ fn run_program<'mcx>(
                 if r.isnull || !r.value.as_bool() {
                     write_out(*out, Datum::from_bool(false), false);
                     // SAFETY: jump targets validated < steps.len() at ready.
-                    sp = unsafe { base.add(*jumpdone as usize) };
+                    step_ix = *jumpdone as usize;
                     continue;
                 }
                 write_out(*out, r.value, r.isnull);
@@ -1883,12 +1874,15 @@ fn run_program<'mcx>(
                 let nd = read_var(need_slot(&mut outer), *attnum);
                 // SAFETY: as ScanVarFuncStrict2 + AggTransByValIndirect.
                 unsafe {
-                    crate::steps::arg_slot_of(call.fcinfo, *argno as usize).write(nd);
+                    call.set_arg(*argno as usize, nd);
                     let pg = pgbase.read().as_ptr().add(*transno as usize);
-                    crate::steps::arg_slot_of(call.fcinfo, 0).write(NullableDatum {
-                        value: (*pg).trans_value,
-                        isnull: (*pg).trans_value_is_null,
-                    });
+                    call.set_arg(
+                        0,
+                        NullableDatum {
+                            value: (*pg).trans_value,
+                            isnull: (*pg).trans_value_is_null,
+                        },
+                    );
                     let (value, isnull) = invoke2(call)?;
                     (*pg).trans_value = value;
                     (*pg).trans_value_is_null = isnull;
@@ -1910,7 +1904,7 @@ fn run_program<'mcx>(
             }
             Step::FuncExprStrict1Thin { call, out } => {
                 // SAFETY: arg 0 of the call's live fcinfo image.
-                let a0 = unsafe { crate::steps::arg_slot_of(call.fcinfo, 0).read() };
+                let a0 = call.arg(0);
                 if a0.isnull {
                     write_out(*out, Datum::null(), true);
                 } else {
@@ -1930,9 +1924,9 @@ fn run_program<'mcx>(
             } => {
                 let nd = read_var(need_slot(&mut scan), *attnum);
                 // SAFETY: argno/1-argno are args 0/1 of the live fcinfo image.
-                let other = unsafe {
-                    crate::steps::arg_slot_of(call.fcinfo, *argno as usize).write(nd);
-                    crate::steps::arg_slot_of(call.fcinfo, 1 - *argno as usize).read()
+                let other = {
+                    call.set_arg(*argno as usize, nd);
+                    call.arg(1 - *argno as usize)
                 };
                 if nd.isnull || other.isnull {
                     write_out(*out, Datum::null(), true);
@@ -1948,9 +1942,9 @@ fn run_program<'mcx>(
             } => {
                 let r1 = strict2_thin_eval(call1)?;
                 // SAFETY: as ScanVarFuncStrict2, for call2's image.
-                let other = unsafe {
-                    crate::steps::arg_slot_of(call2.fcinfo, *argno as usize).write(r1);
-                    crate::steps::arg_slot_of(call2.fcinfo, 1 - *argno as usize).read()
+                let other = {
+                    call2.set_arg(*argno as usize, r1);
+                    call2.arg(1 - *argno as usize)
                 };
                 if r1.isnull || other.isnull {
                     write_out(*out, Datum::null(), true);
@@ -1967,7 +1961,7 @@ fn run_program<'mcx>(
                 if r.isnull || !r.value.as_bool() {
                     write_out(*out, Datum::from_bool(false), false);
                     // SAFETY: jump targets validated < steps.len() at ready.
-                    sp = unsafe { base.add(*jumpdone as usize) };
+                    step_ix = *jumpdone as usize;
                     continue;
                 }
                 write_out(*out, r.value, r.isnull);
@@ -1981,9 +1975,9 @@ fn run_program<'mcx>(
             } => {
                 let nd = read_var(need_slot(&mut outer), *attnum);
                 // SAFETY: as ScanVarFuncStrict2.
-                let other = unsafe {
-                    crate::steps::arg_slot_of(call.fcinfo, *argno as usize).write(nd);
-                    crate::steps::arg_slot_of(call.fcinfo, 1 - *argno as usize).read()
+                let other = {
+                    call.set_arg(*argno as usize, nd);
+                    call.arg(1 - *argno as usize)
                 };
                 if nd.isnull && other.isnull {
                     write_out(*out, Datum::from_bool(true), false);
@@ -1999,12 +1993,7 @@ fn run_program<'mcx>(
                 out,
             } => {
                 // SAFETY: args 0/1 of the call's live fcinfo image.
-                let (a0, a1) = unsafe {
-                    (
-                        crate::steps::arg_slot_of(call.fcinfo, 0).read(),
-                        crate::steps::arg_slot_of(call.fcinfo, 1).read(),
-                    )
-                };
+                let (a0, a1) = (call.arg(0), call.arg(1));
                 let v = if a0.isnull && a1.isnull {
                     Datum::from_bool(true)
                 } else if a0.isnull || a1.isnull {
@@ -2015,7 +2004,7 @@ fn run_program<'mcx>(
                 if !v.as_bool() {
                     write_out(*out, Datum::from_bool(false), false);
                     // SAFETY: jump targets validated < steps.len() at ready.
-                    sp = unsafe { base.add(*jumpdone as usize) };
+                    step_ix = *jumpdone as usize;
                     continue;
                 }
                 write_out(*out, v, false);
@@ -2029,10 +2018,13 @@ fn run_program<'mcx>(
                 unsafe {
                     let pg = base.read().as_ptr().add(*transno as usize);
                     if !(*pg).trans_value_is_null {
-                        crate::steps::arg_slot_of(call.fcinfo, 0).write(NullableDatum {
-                            value: (*pg).trans_value,
-                            isnull: false,
-                        });
+                        call.set_arg(
+                            0,
+                            NullableDatum {
+                                value: (*pg).trans_value,
+                                isnull: false,
+                            },
+                        );
                         (*pg).trans_value = invoke_thin(call)?;
                         (*pg).trans_value_is_null = false;
                     }
@@ -2042,8 +2034,8 @@ fn run_program<'mcx>(
                 step_not_distinct(call, *out)?;
             }
         }
-        // SAFETY: Done-termination validated; +1 stays in bounds.
-        sp = unsafe { sp.add(1) };
+        // Done-termination validated; +1 stays in bounds.
+        step_ix += 1;
     }
 }
 
@@ -2105,7 +2097,7 @@ fn eval_scalar_array_op(
     }
 
     // SAFETY: arg slot 0 of the call's live fcinfo image.
-    let scalar = unsafe { crate::steps::arg_slot_of(call.fcinfo, 0).read() };
+    let scalar = call.arg(0);
     if scalar.isnull && strict {
         return Ok((Datum::null(), true));
     }
@@ -2137,12 +2129,13 @@ fn eval_scalar_array_op(
             (Datum::null(), true)
         } else {
             // SAFETY: arg slot 1 of the call's live fcinfo image.
-            unsafe {
-                crate::steps::arg_slot_of(call.fcinfo, 1).write(NullableDatum {
+            call.set_arg(
+                1,
+                NullableDatum {
                     value: elt,
                     isnull: this_null,
-                })
-            };
+                },
+            );
             invoke(call)?
         };
 
@@ -2186,9 +2179,9 @@ fn eval_hashed_scalar_array_op(
     // The planner only converts a non-null Const array.
     debug_assert!(!arr.isnull);
     // SAFETY: 'mcx-live mcx-boxed FmgrInfo the step's carrier points at.
-    let strictfunc = unsafe { call.flinfo.as_ref() }.fn_strict;
+    let strictfunc = call.flinfo().fn_strict;
     // SAFETY: arg slot 0 of the call's live fcinfo image.
-    let scalar = unsafe { crate::steps::arg_slot_of(call.fcinfo, 0).read() };
+    let scalar = call.arg(0);
 
     if scalar.isnull && strictfunc {
         return Ok((Datum::null(), true));
@@ -2196,26 +2189,33 @@ fn eval_hashed_scalar_array_op(
 
     let hash_of = |hashcall: &FuncCall, v: Datum| -> PgResult<u32> {
         // SAFETY: arg slot 0 of the hashcall's live fcinfo image.
-        unsafe {
-            crate::steps::arg_slot_of(hashcall.fcinfo, 0).write(NullableDatum {
+        hashcall.set_arg(
+            0,
+            NullableDatum {
                 value: v,
                 isnull: false,
-            })
-        };
+            },
+        );
         let (h, _) = invoke(hashcall)?;
         Ok(h.as_i32() as u32)
     };
     let eq_of = |call: &FuncCall, a: Datum, b: Datum| -> PgResult<bool> {
         // SAFETY: arg slots 0/1 of the call's live fcinfo image.
-        unsafe {
-            crate::steps::arg_slot_of(call.fcinfo, 0).write(NullableDatum {
-                value: a,
-                isnull: false,
-            });
-            crate::steps::arg_slot_of(call.fcinfo, 1).write(NullableDatum {
-                value: b,
-                isnull: false,
-            });
+        {
+            call.set_arg(
+                0,
+                NullableDatum {
+                    value: a,
+                    isnull: false,
+                },
+            );
+            call.set_arg(
+                1,
+                NullableDatum {
+                    value: b,
+                    isnull: false,
+                },
+            );
         }
         let (r, _) = invoke(call)?;
         Ok(r.as_bool())
@@ -2316,9 +2316,9 @@ fn eval_hashed_scalar_array_op(
                     }
                 };
                 // SAFETY: arg slots 0/1 of the call's live fcinfo image.
-                unsafe {
-                    crate::steps::arg_slot_of(call.fcinfo, 0).write(NullableDatum::null());
-                    crate::steps::arg_slot_of(call.fcinfo, 1).write(rhs);
+                {
+                    call.set_arg(0, NullableDatum::null());
+                    call.set_arg(1, rhs);
                 }
                 let (r, isnull) = invoke(call)?;
                 if isnull {
@@ -2379,9 +2379,9 @@ fn eval_hashed_scalar_array_op(
             return Ok((Datum::null(), true));
         }
         // SAFETY: arg slots 0/1 of the call's live fcinfo image.
-        unsafe {
-            crate::steps::arg_slot_of(call.fcinfo, 0).write(scalar);
-            crate::steps::arg_slot_of(call.fcinfo, 1).write(NullableDatum::null());
+        {
+            call.set_arg(0, scalar);
+            call.set_arg(1, NullableDatum::null());
         }
         let (r, isnull) = invoke(call)?;
         result = r.as_bool();
@@ -2408,7 +2408,7 @@ fn eval_row_expr(
 ) -> PgResult<(Datum, bool)> {
     let f = &mut frames[frame as usize];
     // SAFETY: the argless frame's fcinfo image is live; armed per eval.
-    let mcx = unsafe { fcinfo_mut(f.fcinfo, 0) }.result_mcx();
+    let mcx = f.result_mcx();
     let n = nelems as usize;
     // SAFETY: n scratch slots written by the element steps just executed.
     let src = unsafe { core::slice::from_raw_parts(elems.as_ptr(), n) };
@@ -2480,7 +2480,7 @@ fn eval_json_constructor(
     use ::types_nodes::JsonConstructorType as JC;
     let f = &mut frames[frame as usize];
     // SAFETY: the argless frame's fcinfo image is live; armed per eval.
-    let mcx = unsafe { fcinfo_mut(f.fcinfo, 0) }.result_mcx();
+    let mcx = f.result_mcx();
     let n = jc.nargs as usize;
     // SAFETY: n compile-allocated slots, written by the arg steps just run;
     // values/nulls are same-size split scratch (exclusive during this step).
@@ -2548,8 +2548,13 @@ fn eval_json_constructor(
                 return Ok((Datum::null(), true));
             }
             if jc.is_jsonb {
+                let Some(cat_ptr) = jc.scalar_jsonb else {
+                    return Err(internal_error(
+                        "JSCTOR_JSON_SCALAR jsonb carrier missing at eval",
+                    ));
+                };
                 // SAFETY: compile-resolved carrier, exclusive during this step.
-                let cat = unsafe { &mut *jc.scalar_jsonb.expect("scalar_jsonb").as_ptr() };
+                let cat = unsafe { &mut *cat_ptr.as_ptr() };
                 Ok((
                     image_datum(::adt_jsonb::tojsonb::datum_to_jsonb_cat(
                         mcx, values[0], cat,
@@ -2557,8 +2562,13 @@ fn eval_json_constructor(
                     false,
                 ))
             } else {
+                let Some(cat_ptr) = jc.scalar_json else {
+                    return Err(internal_error(
+                        "JSCTOR_JSON_SCALAR json carrier missing at eval",
+                    ));
+                };
                 // SAFETY: compile-resolved carrier, exclusive during this step.
-                let cat = unsafe { &mut *jc.scalar_json.expect("scalar_json").as_ptr() };
+                let cat = unsafe { &mut *cat_ptr.as_ptr() };
                 Ok((
                     varlena_datum(::adt_json::tojson::datum_to_json_cat(mcx, values[0], cat)?),
                     false,
@@ -2575,8 +2585,10 @@ fn eval_json_constructor(
             let text = unsafe { ::types_fmgr::datum_varlena_packed(values[0], mcx)? };
             let js = text.data();
             if jc.is_jsonb {
-                let image = ::adt_jsonb::io::jsonb_from_cstring(mcx, js, true, None)?
-                    .expect("hard errsave without escontext returns Err");
+                let image =
+                    ::adt_jsonb::io::jsonb_from_cstring(mcx, js, true, None)?.ok_or_else(|| {
+                        internal_error("jsonb_from_cstring returned no image without escontext")
+                    })?;
                 Ok((image_datum(image), false))
             } else {
                 ::adt_json::funcs::json_validate(mcx, js, true, true)?;
@@ -2584,10 +2596,10 @@ fn eval_json_constructor(
             }
         }
         JC::JSCTOR_JSON_OBJECTAGG | JC::JSCTOR_JSON_ARRAYAGG | JC::JSCTOR_JSON_SERIALIZE => {
-            panic!(
+            Err(internal_error(format!(
                 "invalid JsonConstructorExpr type {:?} in EEOP_JSON_CONSTRUCTOR",
                 jc.ctor_type
-            )
+            )))
         }
     }
 }
@@ -2639,7 +2651,9 @@ fn json_value_item_cstring<'m>(
     use ::adt_formatting::ParsedDatetime;
     use ::adt_jsonpath_exec::JbV;
     match item {
-        JbV::Null => panic!("unexpected jbvNull in ExecGetJsonValueItemString"),
+        JbV::Null => Err(internal_error(
+            "unexpected jbvNull in ExecGetJsonValueItemString",
+        )),
         JbV::String(s) => cstring_in(mcx, s),
         JbV::Numeric(img) => {
             let mut buf = alloc::vec::Vec::new();
@@ -2696,7 +2710,7 @@ fn eval_json_expr_path(
     let jsp = jsestate.as_ptr();
     let f = &mut frames[frame as usize];
     // SAFETY: the argless frame's fcinfo image is live; armed per eval.
-    let mcx = unsafe { fcinfo_mut(f.fcinfo, 0) }.result_mcx();
+    let mcx = f.result_mcx();
 
     // SAFETY: compile-allocated state; shared borrow of Copy fields, ends here.
     let (
@@ -2874,23 +2888,29 @@ fn eval_json_expr_path(
             }
         }
         JsonExprOp::JSON_TABLE_OP => {
-            panic!("unrecognized SQL/JSON expression op {op:?} in EEOP_JSONEXPR_PATH")
+            return Err(internal_error(format!(
+                "unrecognized SQL/JSON expression op {op:?} in EEOP_JSONEXPR_PATH"
+            )))
         }
     }
 
     let cur = read_out(out);
     if !cur.isnull && use_io {
         debug_assert!(jump_eval_coercion < 0);
-        let call = input_fcinfo.expect("io-coercion input call resolved at compile");
-        let s = val_string.as_ref().unwrap_or_else(|| {
-            panic!("EEOP_JSONEXPR_PATH: use_io_coercion without a value string")
-        });
+        let call = input_fcinfo
+            .ok_or_else(|| internal_error("io-coercion input call resolved at compile"))?;
+        let s = val_string.as_ref().ok_or_else(|| {
+            internal_error("EEOP_JSONEXPR_PATH: use_io_coercion without a value string")
+        })?;
         // SAFETY: arg 0 of the compile-resolved 3-arg input fcinfo.
-        unsafe {
-            crate::steps::arg_slot_of(call.fcinfo, 0).write(NullableDatum {
-                value: Datum::from_usize(s.as_ptr() as usize),
-                isnull: false,
-            });
+        {
+            call.set_arg(
+                0,
+                NullableDatum {
+                    value: Datum::from_usize(s.as_ptr() as usize),
+                    isnull: false,
+                },
+            );
         }
         let (v, _) = invoke(&call)?;
         write_out(out, v, false);
@@ -2969,7 +2989,7 @@ fn eval_json_coercion(
     let st = unsafe { &mut *jc.as_ptr() };
     let f = &mut frames[frame as usize];
     // SAFETY: the argless frame's fcinfo image is live; armed per eval.
-    let mcx = unsafe { fcinfo_mut(f.fcinfo, 0) }.result_mcx();
+    let mcx = f.result_mcx();
     // SAFETY: the owning JsonExprState's compile-armed ErrorSaveNode,
     // exclusive during this step.
     let mut esc = st.escontext.map(|p| unsafe { &mut *p.as_ptr() });
@@ -3001,7 +3021,7 @@ fn eval_json_coercion(
             },
             None,
         )?
-        .expect("hard errsave without escontext returns Err");
+        .ok_or_else(|| internal_error("jsonb_in returned no image without escontext"))?;
         write_out(out, image_datum(img), cur.isnull);
         if st.targettype == ::types_core::catalog::JSONBOID {
             // C runs json_populate_type(jsonb -> jsonb, typmod -1): identity.
@@ -3053,7 +3073,7 @@ fn eval_json_coercion_finish(
         return Err(behavior_coercion_error(
             "ON EMPTY",
             js.on_empty_btype
-                .expect("ON EMPTY coercion implies on_empty"),
+                .ok_or_else(|| internal_error("ON EMPTY coercion implies on_empty"))?,
             js.escontext.ctx.take_error(),
         ));
     }
@@ -3109,7 +3129,7 @@ fn eval_is_json(
 
     let f = &mut frames[frame as usize];
     // SAFETY: the argless frame's fcinfo image is live; armed per eval.
-    let mcx = unsafe { fcinfo_mut(f.fcinfo, 0) }.result_mcx();
+    let mcx = f.result_mcx();
 
     if exprtype == TEXTOID || exprtype == JSONOID {
         // SAFETY: js is a live text/json varlena from the arg step.
@@ -3187,7 +3207,7 @@ fn eval_field_select(
     use ::types_tuple::{HeapTupleData, HeapTupleHeaderData, ItemPointerData};
     let f = &mut frames[frame as usize];
     // SAFETY: the argless frame's fcinfo image is live; armed per eval.
-    let mcx = unsafe { fcinfo_mut(f.fcinfo, 0) }.result_mcx();
+    let mcx = f.result_mcx();
     let p = value.as_usize() as *const u8;
     // SAFETY: non-null composite datum per the FieldSelect contract.
     if unsafe { ::types_tuple::varatt::varatt_is_external_expanded(p) } {
@@ -3281,7 +3301,7 @@ fn eval_convert_rowtype(
     use ::types_tuple::{HeapTupleData, HeapTupleHeaderData, ItemPointerData};
     let f = &mut frames[frame as usize];
     // SAFETY: the argless frame's fcinfo image is live; armed per eval.
-    let mcx = unsafe { fcinfo_mut(f.fcinfo, 0) }.result_mcx();
+    let mcx = f.result_mcx();
     let p = value.as_usize() as *const u8;
     // SAFETY: non-null composite datum; detoast covers short/compressed forms.
     let raw = unsafe { core::slice::from_raw_parts(p, ::types_tuple::varatt::varsize_any(p)) };
@@ -3385,11 +3405,10 @@ fn field_store_tupdesc(
         st.tupdesc_id = e.tupdesc_identifier();
         st.cached = Some(core::mem::ManuallyDrop::new(td));
     }
-    Ok(st
-        .cached
+    st.cached
         .as_deref()
         .map(|rc| &**rc)
-        .expect("refreshed above"))
+        .ok_or_else(|| internal_error("FieldStore cached tupdesc missing after refresh"))
 }
 
 fn eval_field_store_deform(
@@ -3413,7 +3432,7 @@ fn eval_field_store_deform(
     }
     let f = &mut frames[frame as usize];
     // SAFETY: the argless frame's fcinfo image is live; armed per eval.
-    let mcx = unsafe { fcinfo_mut(f.fcinfo, 0) }.result_mcx();
+    let mcx = f.result_mcx();
     let p = r.value.as_usize() as *const u8;
     // SAFETY: non-null composite datum; detoast covers short/compressed forms.
     let raw = unsafe { core::slice::from_raw_parts(p, ::types_tuple::varatt::varsize_any(p)) };
@@ -3467,7 +3486,7 @@ fn eval_field_store_form(
 ) -> PgResult<Datum> {
     let f = &mut frames[frame as usize];
     // SAFETY: the argless frame's fcinfo image is live; armed per eval.
-    let mcx = unsafe { fcinfo_mut(f.fcinfo, 0) }.result_mcx();
+    let mcx = f.result_mcx();
     let n = st.ncolumns as usize;
     // SAFETY: workspace written by DEFORM + the per-field steps just executed.
     let src = unsafe { core::slice::from_raw_parts(st.columns.as_ptr(), n) };
@@ -3502,7 +3521,7 @@ fn eval_array_expr(
 ) -> PgResult<(Datum, bool)> {
     let f = &mut frames[frame as usize];
     // SAFETY: the argless frame's fcinfo image is live; armed per eval.
-    let mcx = unsafe { fcinfo_mut(f.fcinfo, 0) }.result_mcx();
+    let mcx = f.result_mcx();
     let n = nelems as usize;
     // SAFETY: n scratch slots written by the element steps just executed.
     let src = unsafe { core::slice::from_raw_parts(elems.as_ptr(), n) };
@@ -3543,12 +3562,7 @@ fn invoke2(call: &crate::steps::Call2) -> PgResult<(Datum, bool)> {
 #[inline(always)]
 fn strict2_eval(call: &crate::steps::Call2) -> PgResult<NullableDatum> {
     // SAFETY: args 0/1 of the call's live fcinfo image.
-    let (a0, a1) = unsafe {
-        (
-            crate::steps::arg_slot_of(call.fcinfo, 0).read(),
-            crate::steps::arg_slot_of(call.fcinfo, 1).read(),
-        )
-    };
+    let (a0, a1) = (call.arg(0), call.arg(1));
     if a0.isnull || a1.isnull {
         return Ok(NullableDatum::null());
     }
@@ -3567,12 +3581,7 @@ fn invoke_thin(call: &crate::steps::CallThin) -> PgResult<Datum> {
 #[inline(always)]
 fn strict2_thin_eval(call: &crate::steps::CallThin) -> PgResult<NullableDatum> {
     // SAFETY: args 0/1 of the call's live fcinfo image.
-    let (a0, a1) = unsafe {
-        (
-            crate::steps::arg_slot_of(call.fcinfo, 0).read(),
-            crate::steps::arg_slot_of(call.fcinfo, 1).read(),
-        )
-    };
+    let (a0, a1) = (call.arg(0), call.arg(1));
     if a0.isnull || a1.isnull {
         return Ok(NullableDatum::null());
     }
@@ -3588,7 +3597,7 @@ fn strict2_thin_eval(call: &crate::steps::CallThin) -> PgResult<NullableDatum> {
 #[cold]
 pub(crate) fn invoke_fusage(call: &FuncCall) -> PgResult<(Datum, bool)> {
     // SAFETY: 'mcx-live mcx-boxed FmgrInfo.
-    let flinfo = unsafe { call.flinfo.as_ref() };
+    let flinfo = call.flinfo();
     // pgstat_init_function_usage re-reads track_functions per call: an
     // argument's set_config can turn tracking off after the step was chosen.
     if guc_tables::vars::pgstat_track_functions.read() <= flinfo.fn_stats as i32 {
@@ -3620,7 +3629,7 @@ unsafe fn agg_init_group(
 ) -> PgResult<()> {
     // SAFETY: forwarded caller contract.
     unsafe {
-        let v = crate::steps::arg_slot_of(call.fcinfo, 1).read();
+        let v = call.arg(1);
         debug_assert!(!v.isnull);
         let copied = agg_datum_copy(byref.agg.as_ref().aggcontext(), v.value, byref.translen)?;
         (*pg).trans_value = copied;
@@ -3640,10 +3649,13 @@ unsafe fn agg_plain_trans_byref(
 ) -> PgResult<()> {
     // SAFETY: forwarded caller contract.
     unsafe {
-        crate::steps::arg_slot_of(call.fcinfo, 0).write(NullableDatum {
-            value: (*pg).trans_value,
-            isnull: (*pg).trans_value_is_null,
-        });
+        call.set_arg(
+            0,
+            NullableDatum {
+                value: (*pg).trans_value,
+                isnull: (*pg).trans_value_is_null,
+            },
+        );
         let (new_val, isnull) = invoke(call)?;
         // NULL transvalues stay at word 0, so the raw compare is null-safe.
         let old = (*pg).trans_value;
@@ -3795,10 +3807,15 @@ pub unsafe fn agg_datum_copy(mcx: ::mcx::Mcx<'_>, value: Datum, typlen: i16) -> 
                 }
                 len + 1
             }
-            n => panic!("datumCopy (datum.c): by-ref transtype with typlen {n} not ported"),
+            n => {
+                return Err(internal_error(format!(
+                    "datumCopy (datum.c): by-ref transtype with typlen {n} not ported"
+                )))
+            }
         }
     };
-    let layout = core::alloc::Layout::from_size_align(size, 8).expect("datumCopy layout");
+    let layout = core::alloc::Layout::from_size_align(size, 8)
+        .map_err(|_| internal_error("datumCopy layout overflow"))?;
     let dst: core::ptr::NonNull<u8> = ::mcx::Allocator::allocate(&mcx, layout)
         .map_err(|_| mcx.oom(size))?
         .cast();
@@ -3840,8 +3857,8 @@ pub unsafe fn agg_datum_replace(
         unsafe {
             if !::types_tuple::varatt::varatt_is_1b_e(op) {
                 let size = ::types_tuple::varatt::varsize_any(op);
-                let layout =
-                    core::alloc::Layout::from_size_align(size, 8).expect("datumCopy layout");
+                let layout = core::alloc::Layout::from_size_align(size, 8)
+                    .map_err(|_| internal_error("datumCopy layout overflow"))?;
                 ::mcx::Allocator::deallocate(
                     &mcx,
                     core::ptr::NonNull::new_unchecked(op as *mut u8),
@@ -3997,11 +4014,11 @@ fn check_still_valid_slow<'mcx>(
             },
             other => slots.get(other),
         };
-        let desc = slot
-            .base()
-            .tts_tupleDescriptor
-            .as_ref()
-            .expect("var evaluation against a descriptor-less slot");
+        let Some(desc) = slot.base().tts_tupleDescriptor.as_ref() else {
+            return Err(internal_error(
+                "var evaluation against a descriptor-less slot",
+            ));
+        };
         if (attnum as i32) >= desc.natts {
             return Err(var_slot_out_of_range(attnum, desc.natts));
         }
@@ -4066,7 +4083,7 @@ fn eval_row_null(
     } else {
         let f = &mut frames[frame as usize];
         // SAFETY: the argless frame's fcinfo image is live; armed per eval.
-        let mcx = unsafe { fcinfo_mut(f.fcinfo, 0) }.result_mcx();
+        let mcx = f.result_mcx();
         detoasted = ::detoast_seams::detoast_attr::call(mcx, raw)?;
         &detoasted
     };
@@ -4103,7 +4120,10 @@ fn row_cache_desc(
             rn.named = Some(td);
             rn.tup_type = tup_type;
         }
-        return Ok(rn.named.as_deref().expect("refreshed above"));
+        return rn
+            .named
+            .as_deref()
+            .ok_or_else(|| internal_error("row cache named descriptor missing after refresh"));
     }
     if rn.desc.is_none() || rn.tup_type != tup_type || rn.tup_typmod != tup_typmod {
         use ::mcx::Allocator;
@@ -4138,8 +4158,11 @@ fn row_cache_desc(
         rn.tup_type = tup_type;
         rn.tup_typmod = tup_typmod;
     }
+    let Some(desc) = rn.desc else {
+        return Err(internal_error("row cache descriptor missing after refresh"));
+    };
     // SAFETY: rn.mcx-allocated tupdesc, live for the plan.
-    Ok(unsafe { rn.desc.expect("refreshed above").as_ref() })
+    Ok(unsafe { desc.as_ref() })
 }
 
 fn row_null_test_scan(
@@ -4207,15 +4230,20 @@ fn eval_whole_row(
     };
     if wr.first {
         wr.slow = false;
-        let slot_desc = slot
-            .base()
-            .tts_tupleDescriptor
-            .as_ref()
-            .expect("slot has a descriptor")
-            .clone();
+        let Some(slot_desc_ref) = slot.base().tts_tupleDescriptor.as_ref() else {
+            return Err(internal_error(
+                "whole-row evaluation against a descriptor-less slot",
+            ));
+        };
+        let slot_desc = slot_desc_ref.clone();
         if !wr.record {
+            let Some(var_desc_ptr) = wr.tupdesc else {
+                return Err(internal_error(
+                    "named whole-row leg compiled without a tupdesc",
+                ));
+            };
             // SAFETY: compile-allocated plan-mcx tupdesc, live for the plan.
-            let var_desc = unsafe { wr.tupdesc.expect("named leg compiles a tupdesc").as_ref() };
+            let var_desc = unsafe { var_desc_ptr.as_ref() };
             if var_desc.natts != slot_desc.natts {
                 return Err(row_type_mismatch_natts(slot_desc.natts, var_desc.natts));
             }
@@ -4240,7 +4268,7 @@ fn eval_whole_row(
             desc.tdtypmod = -1;
             if let Some(cn) = wr.colnames {
                 // SAFETY: plan-lived eref colnames captured at compile.
-                exec_type_set_col_names(&mut desc, unsafe { cn.as_ref() });
+                exec_type_set_col_names(&mut desc, unsafe { cn.as_ref() })?;
             }
             ::typcache::assign_record_type_typmod(&mut desc)?;
             let layout = core::alloc::Layout::new::<types_tuple::TupleDescData<'static>>();
@@ -4256,14 +4284,20 @@ fn eval_whole_row(
         }
         wr.first = false;
     }
+    let Some(var_desc_ptr) = wr.tupdesc else {
+        return Err(internal_error(
+            "whole-row tupdesc unresolved after first eval",
+        ));
+    };
     // SAFETY: compile- or first-eval-allocated plan-mcx tupdesc.
-    let var_desc = unsafe { wr.tupdesc.expect("resolved above").as_ref() };
+    let var_desc = unsafe { var_desc_ptr.as_ref() };
     exectuples::slot_getallattrs(slot);
     let base = slot.base();
-    let slot_desc = base
-        .tts_tupleDescriptor
-        .as_ref()
-        .expect("slot has a descriptor");
+    let Some(slot_desc) = base.tts_tupleDescriptor.as_ref() else {
+        return Err(internal_error(
+            "whole-row evaluation against a descriptor-less slot",
+        ));
+    };
     if wr.slow {
         for i in 0..var_desc.natts as usize {
             let vattr = &var_desc.compact_attrs[i];
@@ -4281,7 +4315,7 @@ fn eval_whole_row(
     }
     let f = &mut frames[frame as usize];
     // SAFETY: the argless frame's fcinfo image is live; armed per eval.
-    let mcx = unsafe { fcinfo_mut(f.fcinfo, 0) }.result_mcx();
+    let mcx = f.result_mcx();
     let mut tuple = ::heaptoast::toast_build_flattened_tuple(
         mcx,
         slot_desc.as_ref(),
@@ -4305,18 +4339,22 @@ fn eval_whole_row(
 pub(crate) fn exec_type_set_col_names(
     desc: &mut ::types_tuple::TupleDescData<'_>,
     colnames: &::types_nodes::list::NodeList<'_>,
-) {
+) -> PgResult<()> {
     for (colno, cn) in colnames.iter().enumerate() {
         if colno >= desc.natts as usize {
             break;
         }
-        let cname = cn.as_string().expect("colnames are String nodes").sval;
+        let cname = cn
+            .as_string()
+            .ok_or_else(|| internal_error("colnames are not all String nodes"))?
+            .sval;
         let att = desc.attr_mut(colno);
         if cname.is_empty() || att.attisdropped {
             continue;
         }
         att.attname.namestrcpy(cname);
     }
+    Ok(())
 }
 
 // C errsave (miscnodes.h): with a soft context the error is recorded (details
@@ -4417,12 +4455,7 @@ fn row_type_mismatch_dropped(i: usize) -> alloc::boxed::Box<PgError> {
 #[inline(never)]
 fn eval_row_compare_step(call: &crate::steps::Call2, strict: bool) -> PgResult<Option<i32>> {
     // SAFETY: args 0/1 of the call's live fcinfo image.
-    let (a0, a1) = unsafe {
-        (
-            crate::steps::arg_slot_of(call.fcinfo, 0).read(),
-            crate::steps::arg_slot_of(call.fcinfo, 1).read(),
-        )
-    };
+    let (a0, a1) = (call.arg(0), call.arg(1));
     if strict && (a0.isnull || a1.isnull) {
         return Ok(None);
     }
@@ -4453,12 +4486,7 @@ fn eval_row_compare_final(cmptype: i32, cmpresult: i32) -> bool {
 #[inline(always)]
 fn step_nullif(call: &FuncCall, out: OutRef) -> PgResult<()> {
     // SAFETY: args 0/1 of the call's live fcinfo image.
-    let (a0, a1) = unsafe {
-        (
-            crate::steps::arg_slot_of(call.fcinfo, 0).read(),
-            crate::steps::arg_slot_of(call.fcinfo, 1).read(),
-        )
-    };
+    let (a0, a1) = (call.arg(0), call.arg(1));
     if a0.isnull || a1.isnull {
         write_out(out, a0.value, a0.isnull);
     } else {
@@ -4489,23 +4517,25 @@ fn step_io_coerce_safe(
         }
     } else {
         // SAFETY: arg 0 of the outcall's live fcinfo image.
-        unsafe {
-            crate::steps::arg_slot_of(c.outcall.fcinfo, 0).write(NullableDatum {
+        c.outcall.set_arg(
+            0,
+            NullableDatum {
                 value: nd.value,
                 isnull: false,
-            })
-        };
+            },
+        );
         let (v, isnull) = invoke(&c.outcall)?;
         NullableDatum { value: v, isnull }
     };
     if !c.in_strict || !strv.isnull {
         // SAFETY: arg 0 of the incall's live fcinfo image.
-        unsafe {
-            crate::steps::arg_slot_of(c.incall.fcinfo, 0).write(NullableDatum {
+        c.incall.set_arg(
+            0,
+            NullableDatum {
                 value: strv.value,
                 isnull: nd.isnull,
-            })
-        };
+            },
+        );
         let (v, _) = invoke(&c.incall)?;
         // SAFETY: context is the compile-armed ErrorSaveNode
         // (IoCoerceSafe invariant), no other reference live.
@@ -4539,12 +4569,13 @@ fn step_io_coerce(
         }
     } else {
         // SAFETY: arg 0 of the outcall's live fcinfo image.
-        unsafe {
-            crate::steps::arg_slot_of(c.outcall.fcinfo, 0).write(NullableDatum {
+        c.outcall.set_arg(
+            0,
+            NullableDatum {
                 value: nd.value,
                 isnull: false,
-            })
-        };
+            },
+        );
         let (v, isnull) = invoke(&c.outcall)?;
         NullableDatum { value: v, isnull }
     };
@@ -4552,7 +4583,7 @@ fn step_io_coerce(
         write_out(out, Datum::null(), true);
     } else {
         // SAFETY: arg 0 of the incall's live fcinfo image.
-        unsafe { crate::steps::arg_slot_of(c.incall.fcinfo, 0).write(strv) };
+        c.incall.set_arg(0, strv);
         let (v, isnull) = invoke(&c.incall)?;
         write_out(out, v, isnull);
     }
@@ -4602,15 +4633,21 @@ fn step_min_max(
             continue;
         }
         // SAFETY: args 0/1 of the call's live 2-arg fcinfo image.
-        unsafe {
-            crate::steps::arg_slot_of(call.fcinfo, 0).write(NullableDatum {
-                value,
-                isnull: false,
-            });
-            crate::steps::arg_slot_of(call.fcinfo, 1).write(NullableDatum {
-                value: nd.value,
-                isnull: false,
-            });
+        {
+            call.set_arg(
+                0,
+                NullableDatum {
+                    value,
+                    isnull: false,
+                },
+            );
+            call.set_arg(
+                1,
+                NullableDatum {
+                    value: nd.value,
+                    isnull: false,
+                },
+            );
         }
         let (cmp, cmpnull) = invoke(call)?;
         if cmpnull {
@@ -4640,9 +4677,16 @@ fn step_merge_support_func(
         Some(CmdType::CMD_INSERT) => b"INSERT",
         Some(CmdType::CMD_UPDATE) => b"UPDATE",
         Some(CmdType::CMD_DELETE) => b"DELETE",
-        Some(CmdType::CMD_NOTHING) => panic!("unexpected merge action: DO NOTHING"),
-        Some(other) => panic!("unrecognized commandType: {}", other as i32),
-        None => panic!("no merge action in progress"),
+        Some(CmdType::CMD_NOTHING) => {
+            return Err(internal_error("unexpected merge action: DO NOTHING"))
+        }
+        Some(other) => {
+            return Err(internal_error(format!(
+                "unrecognized commandType: {}",
+                other as i32
+            )))
+        }
+        None => return Err(internal_error("no merge action in progress")),
     };
     // SAFETY: compile-allocated 12-byte 8-aligned image slot owned by this
     // step; a 10-byte 4-byte-header text varlena is written per eval.
@@ -4708,7 +4752,7 @@ fn step_sql_value_function(
         Op::SVFOP_CURRENT_CATALOG => {
             let dbname =
                 ::dbcommands_seams::get_database_name::call(::init_small::globals::MyDatabaseId())?
-                    .expect("current database has a pg_database row");
+                    .ok_or_else(|| internal_error("current database has a pg_database row"))?;
             let mut name = ::types_tuple::NameData::default();
             name.namestrcpy(&dbname);
             // SAFETY: compile-allocated NameData-sized image slot
@@ -4782,12 +4826,7 @@ fn step_grouping_func(
 #[inline(always)]
 fn step_distinct(call: &FuncCall, out: OutRef) -> PgResult<()> {
     // SAFETY: args 0/1 of the call's live fcinfo image.
-    let (a0, a1) = unsafe {
-        (
-            crate::steps::arg_slot_of(call.fcinfo, 0).read(),
-            crate::steps::arg_slot_of(call.fcinfo, 1).read(),
-        )
-    };
+    let (a0, a1) = (call.arg(0), call.arg(1));
     if a0.isnull && a1.isnull {
         write_out(out, Datum::from_bool(false), false);
     } else if a0.isnull || a1.isnull {
@@ -4802,12 +4841,7 @@ fn step_distinct(call: &FuncCall, out: OutRef) -> PgResult<()> {
 #[inline(always)]
 fn step_not_distinct(call: &FuncCall, out: OutRef) -> PgResult<()> {
     // SAFETY: args 0/1 of the call's live fcinfo image.
-    let (a0, a1) = unsafe {
-        (
-            crate::steps::arg_slot_of(call.fcinfo, 0).read(),
-            crate::steps::arg_slot_of(call.fcinfo, 1).read(),
-        )
-    };
+    let (a0, a1) = (call.arg(0), call.arg(1));
     if a0.isnull && a1.isnull {
         write_out(out, Datum::from_bool(true), false);
     } else if a0.isnull || a1.isnull {
@@ -4823,7 +4857,7 @@ fn step_not_distinct(call: &FuncCall, out: OutRef) -> PgResult<()> {
 fn step_hash_datum_first(call: &FuncCall, out: OutRef) -> PgResult<()> {
     // SAFETY: arg 0 of the call's live fcinfo image; hash fns
     // never return NULL (C reads fn_addr's Datum directly).
-    let a0 = unsafe { crate::steps::arg_slot_of(call.fcinfo, 0).read() };
+    let a0 = call.arg(0);
     let v = if a0.isnull {
         Datum::null()
     } else {
@@ -4842,7 +4876,7 @@ fn step_hash_datum_next32(
     // SAFETY: iresult is a build-owned once-allocated slot; arg 0
     // as HashDatumFirst.
     let existing = unsafe { iresult.read() }.value.as_u32().rotate_left(1);
-    let a0 = unsafe { crate::steps::arg_slot_of(call.fcinfo, 0).read() };
+    let a0 = call.arg(0);
     let combined = if a0.isnull {
         existing
     } else {
@@ -4861,7 +4895,7 @@ fn step_hash_datum_next32(
 fn step_hash_datum_first_strict(call: &FuncCall, out: OutRef, result: OutRef) -> PgResult<bool> {
     // SAFETY: arg 0 of the call's live fcinfo image; hash fns
     // never return NULL (C reads fn_addr's Datum directly).
-    let a0 = unsafe { crate::steps::arg_slot_of(call.fcinfo, 0).read() };
+    let a0 = call.arg(0);
     if a0.isnull {
         write_out(result, Datum::from_u32(0), true);
         return Ok(true);
@@ -4881,7 +4915,7 @@ fn step_hash_datum_next32_strict(
 ) -> PgResult<bool> {
     // SAFETY: iresult is a build-owned once-allocated slot; arg 0
     // as HashDatumFirst.
-    let a0 = unsafe { crate::steps::arg_slot_of(call.fcinfo, 0).read() };
+    let a0 = call.arg(0);
     if a0.isnull {
         write_out(result, Datum::from_u32(0), true);
         return Ok(true);
@@ -4898,10 +4932,13 @@ fn step_hash_datum_next32_strict(
 unsafe fn agg_trans_byval(call: &FuncCall, pg: *mut crate::steps::AggPerGroup) -> PgResult<()> {
     // SAFETY: forwarded caller contract.
     unsafe {
-        crate::steps::arg_slot_of(call.fcinfo, 0).write(NullableDatum {
-            value: (*pg).trans_value,
-            isnull: (*pg).trans_value_is_null,
-        });
+        call.set_arg(
+            0,
+            NullableDatum {
+                value: (*pg).trans_value,
+                isnull: (*pg).trans_value_is_null,
+            },
+        );
         let (value, isnull) = invoke(call)?;
         (*pg).trans_value = value;
         (*pg).trans_value_is_null = isnull;
@@ -4918,10 +4955,13 @@ unsafe fn agg_trans_strict_byval(
     // SAFETY: forwarded caller contract.
     unsafe {
         if !(*pg).trans_value_is_null {
-            crate::steps::arg_slot_of(call.fcinfo, 0).write(NullableDatum {
-                value: (*pg).trans_value,
-                isnull: false,
-            });
+            call.set_arg(
+                0,
+                NullableDatum {
+                    value: (*pg).trans_value,
+                    isnull: false,
+                },
+            );
             let (value, isnull) = invoke(call)?;
             (*pg).trans_value = value;
             (*pg).trans_value_is_null = isnull;
@@ -4939,15 +4979,18 @@ unsafe fn agg_trans_init_strict_byval(
     // SAFETY: forwarded caller contract.
     unsafe {
         if (*pg).no_trans_value {
-            let a1 = crate::steps::arg_slot_of(call.fcinfo, 1).read();
+            let a1 = call.arg(1);
             (*pg).trans_value = a1.value;
             (*pg).trans_value_is_null = false;
             (*pg).no_trans_value = false;
         } else if !(*pg).trans_value_is_null {
-            crate::steps::arg_slot_of(call.fcinfo, 0).write(NullableDatum {
-                value: (*pg).trans_value,
-                isnull: false,
-            });
+            call.set_arg(
+                0,
+                NullableDatum {
+                    value: (*pg).trans_value,
+                    isnull: false,
+                },
+            );
             let (value, isnull) = invoke(call)?;
             (*pg).trans_value = value;
             (*pg).trans_value_is_null = isnull;
