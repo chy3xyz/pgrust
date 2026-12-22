@@ -1,3 +1,5 @@
+use core::ffi::c_int;
+
 use ::mcx::{Mcx, PgVec};
 use ::ts_locale::dict_api::DictInitData;
 use ::wchar::{pg_enc, PG_KOI8R, PG_LATIN1, PG_LATIN2, PG_SQL_ASCII, PG_UTF8};
@@ -362,4 +364,154 @@ fn unknown_language_error_carries_the_raw_language_bytes() {
         )
     );
     assert_eq!(err.sqlstate(), ::types_error::ERRCODE_UNDEFINED_OBJECT);
+}
+
+#[test]
+fn env_buffer_helpers_roundtrip_and_bounds() {
+    use crate::api::{SN_close_env, SN_create_env, SN_set_current};
+    use crate::utilities::{
+        assign_to, create_s, insert_s, lose_s, slice_del, slice_from_s, slice_to,
+    };
+
+    // SAFETY: all raw pointers are allocated by this test's SN_create_env /
+    // create_s calls and released exactly once before the test returns.
+    unsafe {
+        let z = SN_create_env(0, 1);
+        assert!(!z.is_null());
+        let input = b"testing";
+        assert_eq!(SN_set_current(z, input.len() as c_int, input.as_ptr()), 0);
+        assert_eq!((*z).l, 7);
+
+        (*z).bra = 0;
+        (*z).ket = 4;
+        let repl = b"ab";
+        assert_eq!(slice_from_s(z, repl.len() as c_int, repl.as_ptr()), 0);
+        assert_eq!((*z).l, 5);
+        assert_eq!(
+            core::slice::from_raw_parts((*z).p, (*z).l as usize),
+            b"abing"
+        );
+
+        (*z).bra = 1;
+        (*z).ket = 3;
+        assert_eq!(slice_del(z), 0);
+        assert_eq!(core::slice::from_raw_parts((*z).p, (*z).l as usize), b"ang");
+
+        assert_eq!(insert_s(z, 1, 1, 2, b"XY".as_ptr()), 0);
+        assert_eq!(
+            core::slice::from_raw_parts((*z).p, (*z).l as usize),
+            b"aXYng"
+        );
+
+        let assigned = create_s();
+        assert!(!assigned.is_null());
+        let assigned = assign_to(z, assigned);
+        assert!(!assigned.is_null());
+        assert_eq!(*(assigned as *mut c_int).offset(-1), 5);
+        assert_eq!(core::slice::from_raw_parts(assigned, 5), b"aXYng");
+
+        (*z).bra = 1;
+        (*z).ket = 4;
+        let sliced = create_s();
+        assert!(!sliced.is_null());
+        let sliced = slice_to(z, sliced);
+        assert!(!sliced.is_null());
+        assert_eq!(*(sliced as *mut c_int).offset(-1), 3);
+        assert_eq!(core::slice::from_raw_parts(sliced, 3), b"XYn");
+
+        // A negative replacement size is rejected instead of constructing an
+        // unbounded raw slice.
+        assert_eq!(crate::utilities::eq_s(z, -1, b"x".as_ptr()), 0);
+        assert_eq!(crate::utilities::eq_s_b(z, -1, b"x".as_ptr()), 0);
+
+        lose_s(assigned);
+        lose_s(sliced);
+        SN_close_env(z, 0);
+    }
+}
+
+#[test]
+fn env_create_rejects_negative_sizes_and_closes() {
+    use crate::api::{SN_close_env, SN_create_env};
+    // SAFETY: env pointers come from SN_create_env and are closed once.
+    unsafe {
+        assert!(SN_create_env(-1, 0).is_null());
+        assert!(SN_create_env(0, -1).is_null());
+        let z = SN_create_env(2, 2);
+        assert!(!z.is_null());
+        assert!(!(*z).S.is_null());
+        assert!(!(*z).I.is_null());
+        SN_close_env(z, 2);
+    }
+}
+
+#[test]
+fn mem_layout_overflow_returns_null() {
+    use crate::mem::{palloc, palloc0, pfree, repalloc};
+
+    assert!(palloc(usize::MAX).is_null());
+    assert!(palloc0(usize::MAX).is_null());
+
+    // SAFETY: chunks are allocated by palloc/palloc0 and freed once.
+    unsafe {
+        let zeroed = palloc0(4) as *mut u8;
+        assert!(!zeroed.is_null());
+        for i in 0..4 {
+            assert_eq!(*zeroed.add(i), 0);
+        }
+        let grown = repalloc(zeroed as *mut core::ffi::c_void, 8) as *mut u8;
+        assert!(!grown.is_null());
+        for i in 0..4 {
+            assert_eq!(*grown.add(i), 0);
+        }
+        pfree(grown as *mut core::ffi::c_void);
+
+        let empty = palloc(0);
+        assert!(!empty.is_null());
+        pfree(empty);
+    }
+}
+
+#[test]
+fn find_among_matches_and_updates_cursor() {
+    use crate::api::{SN_close_env, SN_create_env, SN_set_current};
+    use crate::types::{among, symbol};
+    use crate::utilities::{find_among, find_among_b};
+
+    static S0: [symbol; 2] = [b'a', b'b'];
+    static S1: [symbol; 1] = [b'c'];
+    let table: [among; 2] = [
+        among {
+            s_size: 2,
+            s: &raw const S0 as *const symbol,
+            substring_i: -1,
+            result: 7,
+            function: None,
+        },
+        among {
+            s_size: 1,
+            s: &raw const S1 as *const symbol,
+            substring_i: -1,
+            result: 9,
+            function: None,
+        },
+    ];
+
+    // SAFETY: env is live for the duration; TABLE entries reference static
+    // symbol arrays and contain no callbacks.
+    unsafe {
+        let z = SN_create_env(0, 0);
+        assert!(!z.is_null());
+        let input = b"abc";
+        assert_eq!(SN_set_current(z, input.len() as c_int, input.as_ptr()), 0);
+        assert_eq!(find_among(z, table.as_ptr(), 2), 7);
+        assert_eq!((*z).c, 2);
+
+        (*z).c = 3;
+        (*z).lb = 0;
+        assert_eq!(find_among_b(z, table.as_ptr(), 2), 9);
+        assert_eq!((*z).c, 2);
+
+        SN_close_env(z, 0);
+    }
 }

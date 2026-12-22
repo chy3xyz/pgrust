@@ -3630,8 +3630,8 @@
       "files": 55,
       "panic": 0,
       "unimplemented_todo": 0,
-      "unsafe_count": 1244,
-      "unwrap_expect": 1
+      "unsafe_count": 731,
+      "unwrap_expect": 0
     },
     "crates/backend/statistics/statistics": {
       "files": 7,
@@ -6617,7 +6617,7 @@
     "files": 4444,
     "panic": 1130,
     "unimplemented_todo": 0,
-    "unsafe_count": 15298,
-    "unwrap_expect": 14339
+    "unsafe_count": 14785,
+    "unwrap_expect": 14338
   }
 }
