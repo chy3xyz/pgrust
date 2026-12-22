@@ -331,7 +331,14 @@ fn arms(px: &Px<'_, '_>, q: usize, j: usize) -> bool {
 /// pipelines just before `b`, read by nothing but one another and `b`, and none calls a user function (its effects would
 /// run where PG's never do). RISK (multi-row, parallel): see `defer_fed`: the error held is the first participant's.
 pub(crate) fn held_feeders(gx: &Gx<'_, '_>, b: usize) -> bool {
-    use crate::ops::hashjoin::build_class::{feed, own_side, Side};
+    use crate::ops::hashjoin::build_class::{own_side, Side};
+    held_feeders_by(gx, b, &|x| own_side(gx, x) != Side::UserFn)
+}
+
+/// `held_feeders` with the feeder side check `ok`: a kept nest build's fed side may also accept a feeder that is itself an
+/// all-builtin build side (`probe.rs` `held_feeder`, whose extra builtin VOLATILE calls are count-free).
+pub(crate) fn held_feeders_by(gx: &Gx<'_, '_>, b: usize, ok: &dyn Fn(usize) -> bool) -> bool {
+    use crate::ops::hashjoin::build_class::feed;
     let p = &gx.pipelines()[b];
     let src = if let gravity_decompose::graph::Source::Breaker { slot } = p.source {
         Some(slot)
@@ -350,7 +357,7 @@ pub(crate) fn held_feeders(gx: &Gx<'_, '_>, b: usize) -> bool {
         |x: usize| (0..gx.pipelines().len()).all(|c| c == b || f.contains(&c) || !reads(c, x));
     !f.is_empty()
         && f.iter()
-            .all(|&x| x < b && x + f.len() >= b && own_side(gx, x) != Side::UserFn && only(x))
+            .all(|&x| x < b && x + f.len() >= b && ok(x) && only(x))
 }
 
 #[cfg(test)]

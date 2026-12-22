@@ -262,6 +262,15 @@ Server log at termination confirmed the active statement was
 
 ### 3. `join` — runtime lowerer refusal D1018 (real product bug/unsupported shape, high)
 
+**W39 update (2026-12-22): fixed.** See
+[`join-d1018-investigation.md`](join-d1018-investigation.md). The upstream
+query now returns `(0 rows)` with no D1018 refusal in `join`'s
+`regression.diffs`/server log; `join` still fails for its unrelated
+planner/EXPLAIN diffs, unordered-row diff, and the `leader_tls` error on
+`execute foo(false)`.
+
+Original failure:
+
 ```diff
 @@ join.out @@
  where t1.unique1 < i4.f1;
