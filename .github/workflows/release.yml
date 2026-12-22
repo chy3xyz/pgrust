@@ -431,6 +431,7 @@ jobs:
       - name: Package release tarball, checksums, and build metadata
         run: |
           set -euo pipefail
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
           RUSTC_VERSION="$(rustc --version)"
           CARGO_VERSION="$(cargo --version)"
           scripts/release/build_release.sh \
@@ -779,6 +780,7 @@ jobs:
       - name: Package release tarball, checksums, and build metadata
         run: |
           set -euo pipefail
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
           RUSTC_VERSION="$(rustc --version)"
           CARGO_VERSION="$(cargo --version)"
           scripts/release/build_release.sh \
