@@ -22,8 +22,8 @@ use super::super::runmerge::{
 
 /// The run's buffer at `pos`.
 #[inline(always)]
-unsafe fn at(own: *mut u8, c: &RunCur, pos: u32) -> *mut u8 {
-    own.offset(c.off as isize + pos as isize)
+fn at(own: *mut u8, c: &RunCur, pos: u32) -> *mut u8 {
+    own.wrapping_offset(c.off as isize + pos as isize)
 }
 /// A row's sort key as two words compared lexicographically.
 pub type KeyOf = unsafe fn(*const u8) -> (u64, u64);

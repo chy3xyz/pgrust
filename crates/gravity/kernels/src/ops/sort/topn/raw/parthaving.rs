@@ -73,7 +73,7 @@ pub(in crate::ops::sort::topn) unsafe fn owner_open(
     off as i64
 }
 
-pub(in crate::ops::sort::topn) unsafe fn owner_end(_params: *const u64, _owner: *mut u8) -> i64 {
+pub(in crate::ops::sort::topn) fn owner_end(_params: *const u64, _owner: *mut u8) -> i64 {
     0
 }
 

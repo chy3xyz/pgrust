@@ -52,19 +52,18 @@ struct Params {
     nulls_first: bool,
 }
 
-unsafe fn params_of(ctx: *mut Ctx) -> Params {
-    let p = (*ctx).params.ptr();
+fn params_of(p: &[u64]) -> Params {
     Params {
-        natts: (*p.add(PARAM_NATTS) as usize).max(1),
-        desc: *p.add(PARAM_DESC) != 0,
-        nulls_first: *p.add(PARAM_NULLS_FIRST) != 0,
+        natts: (p[PARAM_NATTS] as usize).max(1),
+        desc: p[PARAM_DESC] != 0,
+        nulls_first: p[PARAM_NULLS_FIRST] != 0,
     }
 }
 
 /// # Safety
 /// `ctx` is laid out per `programs::par_sort`: `partial` at a share-armed region, `NPARAMS` words.
 pub unsafe extern "C-unwind" fn par_sort(ctx: *mut Ctx) -> i64 {
-    let p = params_of(ctx);
+    let p = params_of(core::slice::from_raw_parts((*ctx).params.ptr(), NPARAMS));
     let rb = row_bytes(p.natts);
     // the run buffer as a raw pointer: the put host clears it mid-claim
     let run = SortRun::at_share(partial(ctx), rb as u32) as *mut SortRun;
@@ -157,7 +156,7 @@ unsafe fn key_of(row: *const u8) -> (u64, u64) {
 }
 
 unsafe fn emit_row(ctx: *mut Ctx, row: *const u8) -> i64 {
-    let natts = params_of(ctx).natts;
+    let natts = params_of(core::slice::from_raw_parts((*ctx).params.ptr(), NPARAMS)).natts;
     let f = emit(
         ctx,
         natts,
@@ -175,7 +174,7 @@ pub unsafe extern "C-unwind" fn par_sort_emit(ctx: *mut Ctx) -> i64 {
     let own = partial(ctx);
     let word = (*ctx).resume;
     if word == RESUME_NONE {
-        let rb = row_bytes(params_of(ctx).natts);
+        let rb = row_bytes(params_of(core::slice::from_raw_parts((*ctx).params.ptr(), NPARAMS)).natts);
         let usable = SortRun::region_bytes(own, rb as u32);
         match runmerge::open(ctx, own, usable, rb, key_of) {
             Err(e) => return e,

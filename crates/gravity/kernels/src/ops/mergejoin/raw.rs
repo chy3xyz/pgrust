@@ -66,26 +66,26 @@ fn stale(h: u64) -> i64 {
 /// Whether consumed region `r`'s run may have been put (`SPILL_RUN_ROWS` says): a fill's opened run left unsealed, or a
 /// region never opened (`cap` 0): an empty fill's, or (D3190) a wide Sort fill's, whose workers each put their runs when
 /// one of them passed its share (runs.sort's resident road), the leader's region untouched.
-unsafe fn may_be_put(r: *const SortRun) -> bool {
-    !r.is_null() && ((*r).cap == 0 || (*r).pad[0] != crate::host_abi::SEALED)
+fn may_be_put(r: Option<&SortRun>) -> bool {
+    r.is_some_and(|r| r.cap == 0 || r.pad[0] != crate::host_abi::SEALED)
 }
 
 /// D1236's held inner: consumed region `r` is a Sort's run whose fill raised, its error held for the merge's first inner
 /// call (`RUN_HELD`, exec ops/sort/held.rs): it reads as the empty run, never its partial rows or put runs.
-unsafe fn held(r: *const SortRun) -> bool {
-    !r.is_null() && (*r).pad[2] & crate::host_abi::RUN_HELD != 0
+fn held(r: Option<&SortRun>) -> bool {
+    r.is_some_and(|r| r.pad[2] & crate::host_abi::RUN_HELD != 0)
 }
 
 crate::contract::host! {
     /// PG's error `code` names, stashed as the statement's error: `ERROR` (below zero), for the IR to leave with.
-    pub unsafe fn m11_raise(_ctx: u64, code: u64) -> i64 {
+    pub fn m11_raise(_ctx: u64, code: u64) -> i64 {
         guard!(ERROR, super::entries::raise(code))
     }
 
     /// W8-EQUIVCLASS-SORTOP: a merge join's first inner call over a Sort whose ordering operator's family `family` has no order
     /// proc for `(typ, typ)`: PG's `FinishSortSupportFunction` elog (XX000), stashed; `ERROR` (below zero). No landing pad
     /// (crash policy, direction item 7): nothing here panics.
-    pub unsafe fn m11_raise_no_proc(_ctx: u64, typ: u64, family: u64) -> i64 {
+    pub fn m11_raise_no_proc(_ctx: u64, typ: u64, family: u64) -> i64 {
         super::entries::raise_no_proc(typ, family)
     }
 
@@ -94,7 +94,7 @@ crate::contract::host! {
     /// thread) and 1 answers, for the IR's raise exit; 0 for any other run (or nothing held), the merge reads on. PG's
     /// ExecSort reads its whole input at its first call, so the error is PG's there, and never raised where PG makes none.
     pub unsafe fn m11_run_held(ctx: *mut Ctx, k: u64) -> i64 {
-        if !held(consumed(ctx, k as usize) as *const SortRun) {
+        if !held((consumed(ctx, k as usize) as *const SortRun).as_ref()) {
             return 0;
         }
         (gravity_abi::program::raise_held(ctx) != 0) as i64
@@ -105,10 +105,10 @@ crate::contract::host! {
     /// resident, `m11_run_grow`: D1235), so a put run is a bug; a Sort's inner puts past its grant (`m11_run_open`).
     pub unsafe fn m11_run_view(ctx: *mut Ctx, k: u64, tbl: *const u32, slot: u64) -> *const u8 {
         let r = consumed(ctx, k as usize) as *const SortRun;
-        if held(r) {
+        if held(r.as_ref()) {
             return crate::host_abi::SPOOL_EMPTY.as_ptr() as *const u8;
         }
-        if may_be_put(r) {
+        if may_be_put(r.as_ref()) {
             let _ = slot; // D1324: the consumed region's stream, resolved by the driver (a baked slot goes stale)
             match guard!(ERROR, crate::util::spill(ctx, SPILL_RUN_ROWS, (gravity_abi::program::STREAM_CONSUMED | k) as i64)) {
                 n if n < 0 => return n as *const u8,
@@ -128,14 +128,14 @@ crate::contract::host! {
     pub unsafe fn m11_run_open(ctx: *mut Ctx, k: u64, tbl: *const u32, full: *const u32, point: u64) -> *const u8 {
         guard!(ERROR as *const u8, {
             let own = consumed(ctx, k as usize);
-            if held(own as *const SortRun) {
+            if held((own as *const SortRun).as_ref()) {
                 return crate::host_abi::SPOOL_EMPTY.as_ptr() as *const u8;
             }
-            if !own.is_null() && window::live(own) {
+            if !own.is_null() && window::live(&*(own as *const window::Window)) {
                 return own as *const u8;
             }
             let r = own as *const SortRun;
-            if may_be_put(r) {
+            if may_be_put(r.as_ref()) {
                 let stream = gravity_abi::program::STREAM_CONSUMED | k;
                 match crate::util::spill(ctx, SPILL_RUN_ROWS, stream as i64) {
                     n if n < 0 => return n as *const u8,
@@ -164,15 +164,15 @@ crate::contract::host! {
         }
         guard!(ERROR as *const u8, {
             let own = consumed(ctx, k as usize);
-            if held(own as *const SortRun) {
+            if held((own as *const SortRun).as_ref()) {
                 return crate::host_abi::SPOOL_EMPTY.as_ptr() as *const u8;
             }
             let whole = |w: *const u8| if lo == 0 { w } else { crate::host_abi::bare("Bug: a co-split claim past the first row of a put merge inner") as *const u8 };
-            if !own.is_null() && window::live(own) {
+            if !own.is_null() && window::live(&*(own as *const window::Window)) {
                 return whole(own as *const u8);
             }
             let r = own as *const SortRun;
-            if may_be_put(r) {
+            if may_be_put(r.as_ref()) {
                 let stream = gravity_abi::program::STREAM_CONSUMED | k;
                 match crate::util::spill(ctx, SPILL_RUN_ROWS, stream as i64) {
                     n if n < 0 => return n as *const u8,

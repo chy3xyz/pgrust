@@ -344,7 +344,7 @@ unsafe fn dc_reduce(
     0
 }
 
-unsafe fn dc_end(_params: *const u64, _owner: *mut u8) -> i64 {
+fn dc_end(_params: *const u64, _owner: *mut u8) -> i64 {
     0
 }
 

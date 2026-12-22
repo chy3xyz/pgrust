@@ -21,8 +21,10 @@ pub const DESC_PROCS_AT_SHIFT: u32 = 32;
 /// The descriptor's sort word count (`DESC_NSORT`'s low half).
 /// # Safety
 /// `desc` is an emit descriptor.
-unsafe fn nsort_of(desc: *const u8) -> usize {
-    (*(desc.add(DESC_NSORT) as *const u64) & 0xffff_ffff) as usize
+fn nsort_of(desc: &[u8]) -> usize {
+    let mut b = [0u8; 8];
+    b.copy_from_slice(&desc[DESC_NSORT..DESC_NSORT + 8]);
+    (u64::from_ne_bytes(b) & 0xffff_ffff) as usize
 }
 pub const FORM_NULLKEY_SHIFT: u32 = 32;
 pub const FORM_RUNS: u64 = 0;
@@ -417,13 +419,14 @@ impl<T> Drop for Work<T> {
 }
 
 #[allow(clippy::missing_safety_doc)]
-pub unsafe fn desc_layout(desc: *const u8) -> RecordLayout {
+pub unsafe fn desc_layout(desc: &[u8]) -> RecordLayout {
     let mut w = [0u64; LAYOUT_WORDS];
-    core::ptr::copy_nonoverlapping(
-        desc.add(DESC_LAYOUT) as *const u64,
-        w.as_mut_ptr(),
-        LAYOUT_WORDS,
-    );
+    for (i, x) in w.iter_mut().enumerate() {
+        let off = DESC_LAYOUT + 8 * i;
+        let mut b = [0u8; 8];
+        b.copy_from_slice(&desc[off..off + 8]);
+        *x = u64::from_ne_bytes(b);
+    }
     RecordLayout::from_words(w)
 }
 
@@ -622,14 +625,14 @@ pub(crate) unsafe fn gather_in_x(
             {
                 return core::ptr::null_mut();
             }
-            let r = gravity_abi::program::owned_next(ctx, desc_layout(desc).size() as u64, true);
+            let r = gravity_abi::program::owned_next(ctx, desc_layout(core::slice::from_raw_parts(desc, DESC_NSORT + 8)).size() as u64, true);
             return if r > 0 {
                 r as usize as *mut u8
             } else {
                 core::ptr::null_mut()
             };
         }
-        let rec = desc_layout(desc).size() as usize;
+        let rec = desc_layout(core::slice::from_raw_parts(desc, DESC_NSORT + 8)).size() as usize;
         let form = *(desc.add(DESC_FORM) as *const u64) & FORM_KIND_MASK;
         if form == FORM_COUNT_TOPK && !more.is_empty() {
             return core::ptr::null_mut(); // D4620: a cascaded set's group is in the runs form alone
@@ -853,8 +856,8 @@ pub unsafe fn merge_runs_into(
     runs: &[&[*const u8]],
     out: &mut [*const u8],
 ) -> i64 {
-    let layout = desc_layout(desc);
-    let nsort = nsort_of(desc);
+    let layout = desc_layout(core::slice::from_raw_parts(desc, DESC_NSORT + 8));
+    let nsort = nsort_of(core::slice::from_raw_parts(desc, DESC_NSORT + 8));
     let keys = core::slice::from_raw_parts(desc.add(DESC_SORT) as *const u64, nsort);
     let procs = procs(desc, nsort);
     let nkw = nullkey_of(*(desc.add(DESC_FORM) as *const u64));
@@ -961,8 +964,8 @@ pub struct ParState {
 /// `ParState` word `w` as an atomic.
 /// # Safety
 /// `w` points at a word of a live run table's `ParState`.
-unsafe fn par_word<'a>(w: *mut u64) -> &'a core::sync::atomic::AtomicU64 {
-    &*(w as *const core::sync::atomic::AtomicU64)
+fn par_word(w: &core::sync::atomic::AtomicU64) -> &core::sync::atomic::AtomicU64 {
+    w
 }
 
 crate::contract::host! {
@@ -1031,7 +1034,7 @@ unsafe fn runs_claim(ctx: *const Ctx, table: *const u8, wtbl: *const u64, out: *
         return RUNS_CLAIM_ALL;
     }
     let par = table.add(RUNS_PAR_OFF) as *mut ParState;
-    let cut = par_word(core::ptr::addr_of_mut!((*par).phase)).load(Acquire) == PAR_READY
+    let cut = par_word(&*(core::ptr::addr_of_mut!((*par).phase) as *const core::sync::atomic::AtomicU64)).load(Acquire) == PAR_READY
         && (*par).kcut > 0;
     if !cut {
         return match lo {
@@ -1066,7 +1069,7 @@ impl Drop for Decline {
     fn drop(&mut self) {
         if !self.0.is_null() {
             // SAFETY: the table's phase word, live for the execution.
-            unsafe { par_word(self.0) }.store(PAR_DECLINED, core::sync::atomic::Ordering::Release);
+            unsafe { par_word(&*(self.0 as *const core::sync::atomic::AtomicU64)) }.store(PAR_DECLINED, core::sync::atomic::Ordering::Release);
         }
     }
 }
@@ -1079,8 +1082,8 @@ unsafe fn merge_runs_part(ctx: *mut Ctx, desc: *const u8, table: *mut u8, kcut: 
         let par = table.add(RUNS_PAR_OFF) as *mut ParState;
         let (runs, len) = table_runs(table);
         let runs = &runs[..len];
-        let layout = desc_layout(desc);
-        let nsort = nsort_of(desc);
+        let layout = desc_layout(core::slice::from_raw_parts(desc, DESC_NSORT + 8));
+        let nsort = nsort_of(core::slice::from_raw_parts(desc, DESC_NSORT + 8));
         let keys = core::slice::from_raw_parts(desc.add(DESC_SORT) as *const u64, nsort);
         let procs = procs(desc, nsort);
         let nkw = nullkey_of(*(desc.add(DESC_FORM) as *const u64));
@@ -1097,7 +1100,7 @@ unsafe fn merge_runs_part(ctx: *mut Ctx, desc: *const u8, table: *mut u8, kcut: 
             0 => less(a, b),
             _ => prefix_cmp(ctx, a, b, &layout, kkeys, kprocs, nk, &err) == Ordering::Less,
         };
-        let phase = par_word(core::ptr::addr_of_mut!((*par).phase));
+        let phase = par_word(&*(core::ptr::addr_of_mut!((*par).phase) as *const core::sync::atomic::AtomicU64));
         loop {
             match phase.load(Acquire) {
                 PAR_READY => break,
@@ -1157,8 +1160,8 @@ unsafe fn merge_runs_part(ctx: *mut Ctx, desc: *const u8, table: *mut u8, kcut: 
         let (nparts, total) = ((*par).nparts as usize, (*par).total);
         let out = (*par).out as usize as *mut *const u8;
         let (next, done) = (
-            par_word(core::ptr::addr_of_mut!((*par).next)),
-            par_word(core::ptr::addr_of_mut!((*par).done)),
+            par_word(&*(core::ptr::addr_of_mut!((*par).next) as *const core::sync::atomic::AtomicU64)),
+            par_word(&*(core::ptr::addr_of_mut!((*par).done) as *const core::sync::atomic::AtomicU64)),
         );
         // the first record at or past `s` in run `r` (its length when none): the run's cut at a splitter
         let cut = |r: &[*const u8], s: *const u8| {
@@ -1246,7 +1249,7 @@ unsafe fn gather_claim_x(ctx: *mut Ctx, desc: *const u8, pinned: bool, extras: &
         let Some(more) = extra_regions(ctx, extras, &mut more) else {
             return core::ptr::null_mut();
         };
-        let rec = desc_layout(desc).size() as usize;
+        let rec = desc_layout(core::slice::from_raw_parts(desc, DESC_NSORT + 8)).size() as usize;
         let each = |o: &Owned, f: &mut dyn FnMut(*mut u8, usize, usize)| claim_runs(ctx, o, f);
         let regions = || core::iter::once(o).chain(more.iter().flatten().copied());
         let mut n = 0usize;
@@ -1320,7 +1323,7 @@ unsafe fn gather_next(ctx: *mut Ctx, desc: *const u8) -> i64 {
             if *(desc.add(DESC_FORM) as *const u64) & FORM_KIND_MASK != FORM_RUNS {
                 return gravity_abi::status::unsupported(gravity_abi::status::UNSUPPORTED_SCRATCH);
             }
-            gravity_abi::program::owned_next(ctx, desc_layout(desc).size() as u64, false)
+            gravity_abi::program::owned_next(ctx, desc_layout(core::slice::from_raw_parts(desc, DESC_NSORT + 8)).size() as u64, false)
         }
     )
 }
@@ -1362,7 +1365,7 @@ pub(crate) unsafe fn pairs_total_in(
         if !fresh.unwrap_or((*ctx).resume == RESUME_NONE) {
             return st as *mut u8;
         }
-        let acc = desc_layout(desc);
+        let acc = desc_layout(core::slice::from_raw_parts(desc, DESC_NSORT + 8));
         let total: u64 = (0..o.nowners as usize)
             .map(|i| OwnerTop::view(o.owner(i)).total)
             .sum();
@@ -1550,7 +1553,7 @@ fn num_key(k: SlotKind, w: [u64; 4]) -> Option<(u8, i128, u128)> {
     gravity_abi::breaker::num_sum_order(k, w)
 }
 
-unsafe fn sort_cell(r: &Rec<'_>, layout: &RecordLayout, w: u64, nk: Option<usize>) -> (i64, bool) {
+fn sort_cell(r: &Rec<'_>, layout: &RecordLayout, w: u64, nk: Option<usize>) -> (i64, bool) {
     let j = sk_key_word(w);
     if w & (SK_SLOT | SK_TEXT) == SK_TEXT {
         return (0, true); // D364: a text key word's NULL is its representative's (`text_image`), never key 0's flag bit
@@ -1577,7 +1580,7 @@ unsafe fn sort_cell(r: &Rec<'_>, layout: &RecordLayout, w: u64, nk: Option<usize
 /// The order cell of slot sort word `w` (`SK_SLOT`) over record `r`: its value as a signed word and whether it is not
 /// NULL. Inlined into `sort_cell` always: a call per cell costs the emit's text sorts.
 #[inline(always)]
-unsafe fn slot_cell(r: &Rec<'_>, layout: &RecordLayout, w: u64) -> (i64, bool) {
+fn slot_cell(r: &Rec<'_>, layout: &RecordLayout, w: u64) -> (i64, bool) {
     let j = (w & 0xff) as usize;
     let float = w & SK_FLOAT != 0;
     // D443: a slot's NULL here is exactly its final's (lowerv4 fold/class_word.rs `finish`, fold/slots.rs `slot_valid`): a
@@ -1625,7 +1628,10 @@ unsafe fn text_image<'a>(
             return None;
         }
         if w & SK_NAME != 0 {
-            return Some(Img::Bytes(name_image(word as *const u8)));
+            return Some(Img::Bytes(name_image(core::slice::from_raw_parts(
+                word as *const u8,
+                NAME_BYTES,
+            ))));
         }
         if w & SK_CMP != 0 {
             return Some(Img::Bytes(&[])); // a kept copy (a fixed image is no varlena): only its presence is read here (`copy_cmp`)
@@ -1660,25 +1666,26 @@ enum Img<'a> {
 }
 
 impl Img<'_> {
-    /// `f` over the image's bytes; a compressed copy's detoast error is the `Err`. # Safety — a `Packed` image is a live varlena.
-    unsafe fn with<R>(&self, f: impl FnOnce(&[u8]) -> R) -> Result<R, Box<gravity_fn::PgError>> {
+    /// `f` over the image's bytes; a compressed copy's detoast error is the `Err`. `Packed` is only built by
+    /// `text_image` from a live varlena datum for the image's lifetime, so this operates on the image's bytes.
+    fn with<R>(&self, f: impl FnOnce(&[u8]) -> R) -> Result<R, Box<gravity_fn::PgError>> {
         match *self {
             Img::Bytes(b) => Ok(f(b)),
-            Img::Packed(p) => gravity_fn::with_payload(p, f),
+            // SAFETY: `Packed` is constructed only from a live varlena (`text_image`'s contract).
+            Img::Packed(p) => unsafe { gravity_fn::with_payload(p, f) },
         }
     }
 }
 
 /// A `name`'s compared image (`SK_NAME`): its bytes before the first NUL of its 64. # Safety — `p` is 64 readable bytes.
-pub(crate) unsafe fn name_image<'a>(p: *const u8) -> &'a [u8] {
-    let name = core::slice::from_raw_parts(p, NAME_BYTES);
-    &name[..name.iter().position(|&c| c == 0).unwrap_or(NAME_BYTES)]
+pub(crate) fn name_image(p: &[u8]) -> &[u8] {
+    &p[..p.iter().position(|&c| c == 0).unwrap_or(NAME_BYTES)]
 }
 
 /// Two kept copies (`SK_CMP`) ordered by their key's btree support function `proc` under the word's collation. After a
 /// failed compare (this one's or an earlier render's / collation's: `err` set) every pair is `Equal` with no call: the
 /// first error stays the stash's and `agg_sort` returns it (D1293), so the sort's order is never used.
-unsafe fn copy_cmp(
+fn copy_cmp(
     a: &Rec<'_>,
     b: &Rec<'_>,
     w: u64,
@@ -1701,7 +1708,7 @@ unsafe fn copy_cmp(
 /// Two by-value words (`sk_key_cmp`: an enum's oid; `sk_slot_cmp`: a slot's Datum, as PostgreSQL passes it) ordered by
 /// their comparator `proc` under collation 0, as `copy_cmp` orders two copies (a failed compare stashes its error and
 /// every pair after it is `Equal`).
-pub(crate) unsafe fn word_cmp(a: u64, b: u64, proc: u64, err: &core::cell::Cell<i64>) -> Ordering {
+pub(crate) fn word_cmp(a: u64, b: u64, proc: u64, err: &core::cell::Cell<i64>) -> Ordering {
     if err.get() != 0 {
         return Ordering::Equal;
     }
@@ -1897,7 +1904,7 @@ unsafe fn take<'a>(
 }
 
 /// Two text representatives' images (`text_image`, rendered once by the caller) compared under the word's collation: bytes then length under C / 0, else the collation's compare (`SK_BPCHAR`: each without its trailing blanks first; a failing compare sorts as equal, its error stashed and `err` set to `ERROR` unless a render failed first: D1293).
-unsafe fn text_cmp(x: &Img<'_>, y: &Img<'_>, w: u64, err: &core::cell::Cell<i64>) -> Ordering {
+fn text_cmp(x: &Img<'_>, y: &Img<'_>, w: u64, err: &core::cell::Cell<i64>) -> Ordering {
     let o = x.with(|x| y.with(|y| bytes_cmp(x, y, w)));
     match o {
         Ok(Ok(Ok(o))) => o,
@@ -1915,7 +1922,7 @@ unsafe fn text_cmp(x: &Img<'_>, y: &Img<'_>, w: u64, err: &core::cell::Cell<i64>
 }
 
 /// `text_cmp` over two taken images (`Taken`): by their heads where both have one and they differ.
-unsafe fn taken_cmp(x: Taken<'_>, y: Taken<'_>, w: u64, err: &core::cell::Cell<i64>) -> Ordering {
+fn taken_cmp(x: Taken<'_>, y: Taken<'_>, w: u64, err: &core::cell::Cell<i64>) -> Ordering {
     if let (Some(hx), Some(hy)) = (x.head, y.head) {
         if hx != hy {
             return hx.cmp(&hy);
@@ -1972,8 +1979,8 @@ crate::contract::host! {
         let desc = desc as *const u8;
         guard!(ERROR, {
             let st = st as *mut EmitState;
-            let layout = desc_layout(desc);
-            let nsort = nsort_of(desc);
+            let layout = desc_layout(core::slice::from_raw_parts(desc, DESC_NSORT + 8));
+            let nsort = nsort_of(core::slice::from_raw_parts(desc, DESC_NSORT + 8));
             let keys = core::slice::from_raw_parts(desc.add(DESC_SORT) as *const u64, nsort);
             let form = *(desc.add(DESC_FORM) as *const u64);
             let nkw = nullkey_of(form);
@@ -2436,7 +2443,7 @@ fn bounded_sort<T: Copy>(
 /// # Safety
 /// `ra`, `rb` are live records of `layout` and `w`'s low byte one of its slots.
 #[inline]
-pub unsafe fn slot_order(ra: &Rec<'_>, rb: &Rec<'_>, layout: &RecordLayout, w: u64) -> Ordering {
+pub fn slot_order(ra: &Rec<'_>, rb: &Rec<'_>, layout: &RecordLayout, w: u64) -> Ordering {
     let j = (w & 0xff) as usize;
     let ((va, oa), (vb, ob)) = (slot_cell(ra, layout, w), slot_cell(rb, layout, w));
     let kind = layout.slot_kinds()[j];
@@ -2765,7 +2772,7 @@ unsafe fn word_pair(r: &Rec<'_>, layout: &RecordLayout, w: u64, nk: Option<usize
 /// D3141: numeric-sum word `w`'s (`SK_NUM_WORD`) two words of record `r`'s row, `generic_cmp`'s order: the OVERFLOW
 /// sentinel first in either direction (its final raises), a NULL by `SK_NULLS_FIRST`, a sum by `num_fit` (`!v` DESC).
 #[inline]
-unsafe fn num_pair(r: &Rec<'_>, layout: &RecordLayout, w: u64) -> (i64, i64) {
+fn num_pair(r: &Rec<'_>, layout: &RecordLayout, w: u64) -> (i64, i64) {
     let j = (w & 0xff) as usize;
     if !r.valid(j) {
         return if w & SK_NULLS_FIRST != 0 {
@@ -3113,8 +3120,8 @@ fn tie_block<'r>(
 #[doc(hidden)]
 pub unsafe fn agg_sort_generic(ctx: *mut Ctx, st: *mut u8, desc: *const u8) -> i64 {
     let st = st as *mut EmitState;
-    let layout = desc_layout(desc);
-    let nsort = nsort_of(desc);
+    let layout = desc_layout(core::slice::from_raw_parts(desc, DESC_NSORT + 8));
+    let nsort = nsort_of(core::slice::from_raw_parts(desc, DESC_NSORT + 8));
     let keys = core::slice::from_raw_parts(desc.add(DESC_SORT) as *const u64, nsort);
     let nkw = nullkey_of(*(desc.add(DESC_FORM) as *const u64));
     let (ptrs, _wide) = Narrow::of((*st).ptrs.ptr(), (*st).kept as usize);

@@ -44,7 +44,7 @@ crate::contract::host! {
     pub unsafe fn sort_open_res(ctx: *mut Ctx, row_bytes: u64, nkey: u64, spec: u64) -> *mut u8 {
         guard!(ERROR as *mut u8, {
             let run = SortRun::at_share(partial(ctx), row_bytes as u32) as *mut SortRun;
-            uncut(run);
+            uncut(&mut *run);
             if (*ctx).claim.is_section_end() {
                 let st = match resident(ctx) {
                     Err(e) => e,
@@ -69,10 +69,10 @@ crate::contract::host! {
     pub unsafe fn sort_open_res_top(ctx: *mut Ctx, row_bytes: u64, nkey: u64, spec: u64, n: u64, flags: u64) -> *mut u8 {
         guard!(ERROR as *mut u8, {
             let run = SortRun::at_share(partial(ctx), row_bytes as u32) as *mut SortRun;
-            uncut(run);
+            uncut(&mut *run);
             if (*ctx).claim.is_section_end() {
                 let (nkey, spec) = (nkey as usize, SortSpec(spec));
-                let st = match cut_top(run, n, &mut |n, out| super::cut(ctx, run, nkey, &|a, b| cmp_rows(nkey / 2, spec, a, b), None, n, flags & CUT_NATURAL, out)) {
+                let st = match cut_top(&*run, n, &mut |n, out| super::cut(ctx, run, nkey, &|a, b| cmp_rows(nkey / 2, spec, a, b), None, n, flags & CUT_NATURAL, out)) {
                     0 => match resident_top(ctx, n) {
                         Err(e) => e,
                         Ok(true) => seal(ctx, run, nkey, spec),
@@ -97,7 +97,7 @@ crate::contract::host! {
         guard!(ERROR as *mut u8, {
             want_begin();
             let run = SortRun::at_share(partial(ctx), *tbl) as *mut SortRun;
-            uncut(run);
+            uncut(&mut *run);
             describe(run, tbl);
             if !(*ctx).claim.is_section_end() {
                 return open_big(ctx, run);
@@ -113,7 +113,7 @@ crate::contract::host! {
                 Order::Images => 0,
             };
             CMP_ERR.with(|c| c.set(false));
-            let st = cut_top(run, n, &mut |n, out| super::cut(ctx, run, tbl_shape(tbl).1, &|a, b| cmp.cmp(a, b), Some(v), n, flags & CUT_NATURAL | mode, out));
+            let st = cut_top(&*run, n, &mut |n, out| super::cut(ctx, run, tbl_shape(tbl).1, &|a, b| cmp.cmp(a, b), Some(v), n, flags & CUT_NATURAL | mode, out));
             if CMP_ERR.with(|c| c.get()) {
                 return cmp_failed("a sort compare failed") as *mut u8;
             }
@@ -130,8 +130,8 @@ crate::contract::host! {
 
 /// D3027 (b): the section end's cut of a top's run to its first `n` rows, only when it holds more (the seal orders the
 /// rest): 0, or a status below zero.
-unsafe fn cut_top(run: *mut SortRun, n: u64, cut: &mut dyn FnMut(u64, *mut u64) -> i64) -> i64 {
-    if ((*run).len as u64) <= n {
+fn cut_top(run: &SortRun, n: u64, cut: &mut dyn FnMut(u64, *mut u64) -> i64) -> i64 {
+    if (run.len as u64) <= n {
         return 0;
     }
     let mut out = [0u64; 2];
@@ -189,9 +189,9 @@ unsafe fn put_res(ctx: *mut Ctx, run: *mut SortRun, nkey: usize, spec: SortSpec)
 }
 
 /// An emptied run holds no cut rows (D508: a stale `RUN_CUT` would name a row no cut ordered).
-unsafe fn uncut(run: *mut SortRun) {
-    if (*run).len == 0 {
-        (*run).pad[2] &= !(RUN_CUT | RUN_HEAP);
+fn uncut(run: &mut SortRun) {
+    if run.len == 0 {
+        run.pad[2] &= !(RUN_CUT | RUN_HEAP);
     }
 }
 
@@ -227,7 +227,7 @@ unsafe fn order_by(
 ) -> i64 {
     let cmp = |a: *const u8, b: *const u8| cmp_rows(nkey / 2, spec, a, b);
     let pending = || !ctx.is_null() && cancel_pending(ctx);
-    if small && small_len(run) {
+    if small && small_len(&*run) {
         let mut at = [0u32; SMALL_SORT_ROWS];
         if let Some(n) = small_index(run, nkey, &cmp, Order::Images, &mut at) {
             if !permute_small(run, &at[..n], None)
@@ -350,8 +350,8 @@ fn stopped(_: Stopped) -> i64 {
 }
 
 /// A run the small road may order: 2 to `SMALL_SORT_ROWS` rows.
-unsafe fn small_len(run: *const SortRun) -> bool {
-    (2..=SMALL_SORT_ROWS).contains(&((*run).len as usize))
+fn small_len(run: &SortRun) -> bool {
+    (2..=SMALL_SORT_ROWS).contains(&(run.len as usize))
 }
 
 /// The small road's `index` (`small_on`): a keyed run of 2 to `SMALL_SORT_ROWS` rows, neither kept as it stands
@@ -510,7 +510,7 @@ unsafe fn put_var_res_at(ctx: *mut Ctx, run: *mut SortRun, tbl: *const u32, regi
     }
     CMP_ERR.with(|c| c.set(false));
     let mut at = [0u32; SMALL_SORT_ROWS];
-    let small = if small_on() && small_len(run) {
+    let small = if small_on() && small_len(&*run) {
         small_index_by(run, tbl_shape(tbl).1, &cmp, &mut at)
     } else {
         None
@@ -574,7 +574,7 @@ impl RunShape {
         self.compact_through(
             run,
             idx,
-            &mut SortCopy::allocator_of(owner, self.compact_bytes(run)),
+            &mut SortCopy::allocator_of(owner, self.compact_bytes(&*run)),
             pending,
         )
     }
@@ -583,12 +583,12 @@ impl RunShape {
     /// records never outgrow.
     /// # Safety
     /// `run` is a live sort run of this shape.
-    pub unsafe fn compact_bytes(&self, run: *mut SortRun) -> usize {
-        let (n, rb) = ((*run).len as usize, self.rb);
+    pub fn compact_bytes(&self, run: &SortRun) -> usize {
+        let (n, rb) = (run.len as usize, self.rb);
         if self.var.is_none() || n == 0 {
             return 0;
         }
-        n * rb + (SORTRUN_HDR + (*run).cap as usize * rb).saturating_sub((*run).var_top() as usize)
+        n * rb + (SORTRUN_HDR + run.cap as usize * rb).saturating_sub(run.var_top() as usize)
     }
 
     /// `compact`, its copy a block of `ctx`'s grant (D4373 (b): `Work`; the allocator's on a null ctx or under the memory
@@ -616,7 +616,7 @@ impl RunShape {
         if self.var.is_none() || (*run).len == 0 {
             return Ok(());
         }
-        let mut tmp = SortCopy::new(ctx, self.compact_bytes(run), Road::Put)?;
+        let mut tmp = SortCopy::new(ctx, self.compact_bytes(&*run), Road::Put)?;
         if self.compact_through(run, idx, &mut tmp, pending) {
             return Err(CANCELLED);
         }
@@ -639,7 +639,7 @@ impl RunShape {
             && self.compact_through(
                 run,
                 idx,
-                &mut SortCopy::at(dst, self.compact_bytes(run)),
+                &mut SortCopy::at(dst, self.compact_bytes(&*run)),
                 pending,
             )
     }
@@ -756,7 +756,7 @@ impl SortCopy {
     /// else (smaller, no host, no slot owner, the carve refused) the allocator's `Vec` as before. Never refused.
     /// # Safety
     /// `ctx` is null or bound.
-    pub(crate) unsafe fn allocator(ctx: *mut Ctx, cap: usize) -> SortCopy {
+    pub(crate) fn allocator(ctx: *mut Ctx, cap: usize) -> SortCopy {
         let a = if !ctx.is_null() && cap >= gravity_abi::program::ARENA_SCRATCH_MIN {
             OpArena::scratch(ctx, Kind::Sort)
         } else {
@@ -910,7 +910,7 @@ unsafe fn seal_var(ctx: *mut Ctx, run: *mut SortRun, tbl: *const u32) -> i64 {
 unsafe fn seal_var_by(ctx: *mut Ctx, run: *mut SortRun, tbl: *const u32, small: bool) -> i64 {
     let cmp = RowCmp::of(tbl);
     CMP_ERR.with(|c| c.set(false));
-    if small && small_len(run) {
+    if small && small_len(&*run) {
         let mut at = [0u32; SMALL_SORT_ROWS];
         if let Some(n) = small_index_by(run, tbl_shape(tbl).1, &cmp, &mut at) {
             let pending = || !ctx.is_null() && cancel_pending(ctx);
@@ -955,7 +955,7 @@ crate::contract::host! {
         guard!(ERROR as *mut u8, {
             want_begin();
             let run = SortRun::at_share(partial(ctx), *tbl) as *mut SortRun;
-            uncut(run);
+            uncut(&mut *run);
             describe(run, tbl);
             if !(*ctx).claim.is_section_end() {
                 return open_big(ctx, run);

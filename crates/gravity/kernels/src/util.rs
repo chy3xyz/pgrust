@@ -48,17 +48,9 @@ pub unsafe fn site<'a>(ctx: *mut Ctx, i: usize) -> &'a mut Site {
 }
 
 #[allow(clippy::missing_safety_doc)]
-pub unsafe fn copy_row(
-    dst_v: *mut Datum,
-    dst_n: *mut u8,
-    src_v: *const Datum,
-    src_n: *const u8,
-    n: usize,
-) {
-    for k in 0..n {
-        *dst_v.add(k) = *src_v.add(k);
-        *dst_n.add(k) = *src_n.add(k);
-    }
+pub fn copy_row(dst_v: &mut [Datum], dst_n: &mut [u8], src_v: &[Datum], src_n: &[u8], n: usize) {
+    dst_v[..n].copy_from_slice(&src_v[..n]);
+    dst_n[..n].copy_from_slice(&src_n[..n]);
 }
 
 #[allow(clippy::missing_safety_doc)]
@@ -289,10 +281,10 @@ pub unsafe fn emit(ctx: *mut Ctx, natts: usize, parts: &[(*const Datum, *const u
     let mut col = 0;
     for &(v, n, cnt) in parts {
         copy_row(
-            o.values.ptr().add(row * natts + col),
-            o.isnull.ptr().add(row * natts + col),
-            v,
-            n,
+            core::slice::from_raw_parts_mut(o.values.ptr().add(row * natts + col), cnt),
+            core::slice::from_raw_parts_mut(o.isnull.ptr().add(row * natts + col), cnt),
+            core::slice::from_raw_parts(v, cnt),
+            core::slice::from_raw_parts(n, cnt),
             cnt,
         );
         col += cnt;
@@ -419,4 +411,22 @@ const _: fn(&Lane) = |_| {};
 pub unsafe fn text_bytes<'a>(d: u64) -> &'a [u8] {
     let p = d as *const u8;
     core::slice::from_raw_parts(p.add(4), (*(p as *const u32) >> 2) as usize - 4)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn copy_row_copies_datums_and_nulls_without_touching_past_n() {
+        let mut dv = [9u64; 4];
+        let mut dn = [1u8; 4];
+        let sv = [10u64, 20, 30, 40];
+        let sn = [0u8, 1, 0, 1];
+        copy_row(&mut dv, &mut dn, &sv, &sn, 2);
+        assert_eq!(&dv[..2], &[10, 20]);
+        assert_eq!(&dn[..2], &[0, 1]);
+        assert_eq!(&dv[2..], &[9, 9]);
+        assert_eq!(&dn[2..], &[1, 1]);
+    }
 }

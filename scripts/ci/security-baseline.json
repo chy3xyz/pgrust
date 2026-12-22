@@ -5570,7 +5570,7 @@
       "panic": 0,
       "unimplemented_todo": 0,
       "unsafe_count": 20,
-      "unwrap_expect": 21
+      "unwrap_expect": 20
     },
     "crates/bin/waldesc": {
       "files": 1,
@@ -6318,7 +6318,7 @@
       "files": 108,
       "panic": 1,
       "unimplemented_todo": 0,
-      "unsafe_count": 860,
+      "unsafe_count": 760,
       "unwrap_expect": 20
     },
     "crates/gravity/lint": {
@@ -6610,7 +6610,7 @@
     "files": 4440,
     "panic": 1156,
     "unimplemented_todo": 0,
-    "unsafe_count": 16271,
-    "unwrap_expect": 14609
+    "unsafe_count": 16171,
+    "unwrap_expect": 14608
   }
 }

@@ -473,7 +473,7 @@ mod d1301_reread_tests {
             let m = &mut *(own as *mut runmerge::RunMerge);
             (m.nruns, m.buf, m.emitted, m.kind, m.region, m.heap_len) =
                 (2, 64, 5, runmerge::RUNMERGE_KIND, 8192, 0);
-            let stash = stash_of(own).add(8);
+            let stash = stash_of(own, &*(own as *const runmerge::RunMerge)).add(8);
             *(stash as *mut u64).add(2) = 42;
             let row = next_in(
                 core::ptr::null_mut(),

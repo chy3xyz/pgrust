@@ -19,21 +19,21 @@ use crate::ops::sort::runmerge::RunMerge;
 pub const SORT_MODE_SLICES: i64 = 3;
 
 /// Owner `ord`'s word of co-split table `ctab` (its merge area's address, 0 before its first claim over a put outer).
-unsafe fn owner_word(ctab: *const u64, ord: u16) -> *mut u64 {
-    let parts = *ctab.add(COSPLIT_PARTS) as usize;
-    ctab.add(COSPLIT_HDR_WORDS + parts * COSPLIT_PART_WORDS + ord as usize) as *mut u64
+fn owner_word(ctab: &[u64], ord: u16) -> usize {
+    let parts = ctab[COSPLIT_PARTS] as usize;
+    COSPLIT_HDR_WORDS + parts * COSPLIT_PART_WORDS + ord as usize
 }
 
 /// Word `w` of part `p`'s entry in co-split table `ctab`.
-unsafe fn part_word(ctab: *const u64, p: usize, w: usize) -> *const u64 {
-    ctab.add(COSPLIT_HDR_WORDS + p * COSPLIT_PART_WORDS + w)
+fn part_word(ctab: *const u64, p: usize, w: usize) -> *const u64 {
+    ctab.wrapping_add(COSPLIT_HDR_WORDS + p * COSPLIT_PART_WORDS + w)
 }
 
 /// The parts `[a, b)` the running claim covers (`a < b`, `b` at most the table's parts: the pool's sizer may hand out
 /// several at once), else `None` (the section's end, a first call, `ALL`).
-unsafe fn claim_parts(ctx: *mut Ctx, ctab: *const u64) -> Option<(usize, usize)> {
-    let c = (*ctx).claim;
-    (c.lo < c.hi && c.hi <= *ctab.add(COSPLIT_PARTS)).then_some((c.lo as usize, c.hi as usize))
+fn claim_parts(ctx: &Ctx, ctab: &[u64]) -> Option<(usize, usize)> {
+    let c = ctx.claim;
+    (c.lo < c.hi && c.hi <= ctab[COSPLIT_PARTS]).then_some((c.lo as usize, c.hi as usize))
 }
 
 /// Parts `[a, b)`'s claim over the outer's put runs (`sort_cosplit_begin`): this owner's merge area (drawn once and kept
@@ -72,7 +72,9 @@ unsafe fn outer_slices(
             core::mem::size_of::<RunMerge>(),
         );
     }
-    *owner_word(ctab, (*ctx).worker_ordinal) = area as u64;
+    let head = core::slice::from_raw_parts(ctab, COSPLIT_PARTS + 1);
+    let off = owner_word(head, (*ctx).worker_ordinal);
+    *(ctab as *mut u64).add(off) = area as u64;
     let (first, last) = (slices.add(2 * a * nruns), slices.add(2 * (b - 1) * nruns));
     let open = |r: usize| {
         let w = [
@@ -103,7 +105,10 @@ crate::contract::host! {
         if c.lo >= c.hi {
             return DONE;
         }
-        match (*ctab.add(COSPLIT_MODE), claim_parts(ctx, ctab)) {
+        match (
+            *ctab.add(COSPLIT_MODE),
+            claim_parts(&*ctx, core::slice::from_raw_parts(ctab, COSPLIT_PARTS + 1)),
+        ) {
             (COSPLIT_MODE_SLICES, Some((a, b))) => guard!(ERROR, outer_slices(ctx, tbl, k, ctab, a, b)),
             (_, Some((a, _))) if *part_word(ctab, a, 0) == COSPLIT_WHOLE => DONE,
             _ => sort_begin_at(ctx, tbl, k, 0),
@@ -113,7 +118,10 @@ crate::contract::host! {
     /// `sort_total_at` of `sort_cosplit_begin`'s open: under `SORT_MODE_SLICES` the claim's last part's end (a part's
     /// outer range is its rows' place in the parts' order, `[the rows before it, and its own)`).
     pub unsafe fn sort_cosplit_total(ctx: *mut Ctx, tbl: *const u32, mode: u64, k: u64, ctab: *const u64) -> i64 {
-        match (mode as i64 == SORT_MODE_SLICES, claim_parts(ctx, ctab)) {
+        match (
+            mode as i64 == SORT_MODE_SLICES,
+            claim_parts(&*ctx, core::slice::from_raw_parts(ctab, COSPLIT_PARTS + 1)),
+        ) {
             (true, Some((_, b))) => *part_word(ctab, b - 1, 1) as i64,
             _ => sort_total_at(ctx, tbl, mode, k, 0),
         }
@@ -122,9 +130,14 @@ crate::contract::host! {
     /// `sort_next_at` of `sort_cosplit_begin`'s open: under `SORT_MODE_SLICES` row `i` of the claim's range (the emit's
     /// cursor starts at its first part's place) is the merge's row `i` less that place, over this owner's area.
     pub unsafe fn sort_cosplit_next(ctx: *mut Ctx, tbl: *const u32, mode: u64, i: u64, k: u64, ctab: *const u64) -> *const u8 {
-        match (mode as i64 == SORT_MODE_SLICES, claim_parts(ctx, ctab)) {
+        match (
+            mode as i64 == SORT_MODE_SLICES,
+            claim_parts(&*ctx, core::slice::from_raw_parts(ctab, COSPLIT_PARTS + 1)),
+        ) {
             (true, Some((a, _))) => {
-                let area = *owner_word(ctab, (*ctx).worker_ordinal) as usize as *mut u8;
+                let head = core::slice::from_raw_parts(ctab, COSPLIT_PARTS + 1);
+                let area =
+                    *ctab.add(owner_word(head, (*ctx).worker_ordinal)) as usize as *mut u8;
                 let i = i.wrapping_sub(*part_word(ctab, a, 0));
                 guard!(ERROR as *const u8, next_slices(ctx, area, tbl, i, STREAM_CONSUMED | k))
             }

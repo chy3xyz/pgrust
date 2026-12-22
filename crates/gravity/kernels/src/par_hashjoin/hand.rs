@@ -14,8 +14,8 @@ use gravity_abi::status::{suspend, unsupported, UNSUPPORTED_SCRATCH};
 use gravity_abi::PtrWord;
 use gravity_abi::{Lane, Site};
 
-unsafe fn bits(ctx: *mut Ctx) -> i64 {
-    let b = *(*ctx).params.ptr().add(PARAM_SPILL_BITS) as u8;
+fn bits(p: &[u64]) -> i64 {
+    let b = p[PARAM_SPILL_BITS] as u8;
     if b == 0 {
         DEFAULT_BITS as i64
     } else {
@@ -37,7 +37,7 @@ pub unsafe extern "C-unwind" fn par_hashjoin_build(ctx: *mut Ctx) -> i64 {
     }
     // the table as a raw pointer: the spill host clears it mid-loop, which a `&mut` (noalias) would let the optimizer ignore
     let build = HashBuild::at_share(partial(ctx), BUILD_PARTITION) as *mut HashBuild;
-    let bits = bits(ctx);
+    let bits = bits(core::slice::from_raw_parts((*ctx).params.ptr(), NPARAMS));
     loop {
         let r = advance(ctx, INNER);
         if r <= 0 {
@@ -156,7 +156,7 @@ pub unsafe extern "C-unwind" fn par_hashjoin_probe(ctx: *mut Ctx) -> i64 {
 /// derived here, never a `&mut Site` parameter: the window host writes it, `breakers.md`).
 unsafe fn keep_outer(ctx: *mut Ctx) -> i64 {
     let buf = HashBuild::at_share(partial(ctx), BUILD_PARTITION) as *mut HashBuild;
-    let bits = bits(ctx);
+    let bits = bits(core::slice::from_raw_parts((*ctx).params.ptr(), NPARAMS));
     loop {
         let r = advance(ctx, OUTER);
         if r < 0 {

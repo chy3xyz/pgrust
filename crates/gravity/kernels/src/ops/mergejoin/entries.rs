@@ -107,7 +107,7 @@ mod tests {
     /// W8-EQUIVCLASS-SORTOP: PG 18.6's text and SQLSTATE for a Sort by equivclass.sql's int8alias1 `<` (rig database OIDs).
     #[test]
     fn the_no_order_proc_raise_is_pgs() {
-        assert_eq!(unsafe { m11_raise_no_proc(0, 16562, 1976) }, ERROR);
+        assert_eq!(m11_raise_no_proc(0, 16562, 1976), ERROR);
         let e = gravity_fn::take_error().expect("the raise stashes its error");
         assert_eq!(
             e.message(),

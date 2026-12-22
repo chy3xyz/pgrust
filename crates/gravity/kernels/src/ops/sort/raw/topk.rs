@@ -123,7 +123,7 @@ unsafe fn insert_text_ties(
 }
 
 /// The first row past `n − 1` that is not its exact tie (the run sorted under `less`).
-unsafe fn tie_end(
+fn tie_end(
     run: &TopK,
     n: usize,
     less: &mut impl FnMut((&[u64], &[u8]), (&[u64], &[u8])) -> bool,

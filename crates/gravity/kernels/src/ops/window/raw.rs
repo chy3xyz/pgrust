@@ -99,7 +99,13 @@ crate::contract::host! {
     /// section's end: no object read). Else a status below zero: a claim the table does not cover, by name.
     #[guard(ERROR)]
     pub unsafe fn m10_win_part(ctx: *mut Ctx, tbl: *const u64) -> i64 {
-        part(ctx, tbl)
+        let tbl = if tbl.is_null() {
+            None
+        } else {
+            let n = *tbl as usize;
+            Some(core::slice::from_raw_parts(tbl, n + 2))
+        };
+        part(ctx.as_ref(), tbl)
     }
 
     /// D3336 (win.partruns): `m10_win_put` into a window read by claims: the record goes to the object whose turn it is
@@ -116,15 +122,15 @@ crate::contract::host! {
 /// `m10_win_part`'s body.
 /// # Safety
 /// `ctx` is the calling pipeline's live context; `tbl` is null or the table exec laid, alive for the execution.
-unsafe fn part(ctx: *const Ctx, tbl: *const u64) -> i64 {
-    if ctx.is_null() || tbl.is_null() {
+fn part(ctx: Option<&Ctx>, tbl: Option<&[u64]>) -> i64 {
+    let (Some(ctx), Some(tbl)) = (ctx, tbl) else {
         return crate::table::fold_entries::bare(
             "m10_win_part: a parted window with no object table (D3336)",
         );
-    }
-    let n = *tbl;
-    let at = |i: u64| *tbl.add(1 + i as usize) as i64;
-    let (lo, hi) = ((*ctx).claim.lo, (*ctx).claim.hi);
+    };
+    let n = tbl[0];
+    let at = |i: u64| tbl[1 + i as usize] as i64;
+    let (lo, hi) = (ctx.claim.lo, ctx.claim.hi);
     if lo >= hi {
         0
     } else if hi <= n {

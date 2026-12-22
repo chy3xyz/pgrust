@@ -86,8 +86,7 @@ const _: () = assert!(
 );
 
 /// Whether consumed region `own` holds a window laid by `lay` (a later window of the same fill).
-pub(crate) unsafe fn live(own: *const u8) -> bool {
-    let w = &*(own as *const Window);
+pub(crate) fn live(w: &Window) -> bool {
     w.kind == MJ_WINDOW_KIND && w.magic == MAGIC
 }
 
@@ -216,19 +215,23 @@ pub(crate) unsafe fn row(ctx: *mut Ctx, w: *mut u8, j: u64, full: *const u32) ->
     }
 }
 
-/// Row `j`'s run offset (`j` in the window).
-unsafe fn offset_of_row(w: &Window, j: u64) -> u64 {
+/// Row `j`'s run offset (`j` in the window), against its `idx` words.
+fn offset_of_row(w: &Window, idx: &[u64], j: u64) -> u64 {
     if w.big_on != 0 {
         return w.big_off;
     }
-    w.boff + (*(w.idx as *const u64).add((j - w.j0) as usize) - w.buf)
+    w.boff + (idx[(j - w.j0) as usize] - w.buf)
 }
 
 /// The mark's run offset kept while its row is in the window (a restore past the window reopens the run there).
-unsafe fn note_mark(w: &mut Window) {
+fn note_mark(w: &mut Window) {
     if let Ok(m) = u64::try_from(w.mark_j) {
         if m >= w.j0 && m < w.j0 + w.cnt {
-            (w.mark_at, w.mark_off) = (w.mark_j, offset_of_row(w, m));
+            // SAFETY: the window's `idx` holds its `cnt` row indexes from `j0`.
+            let idx = unsafe {
+                core::slice::from_raw_parts(w.idx as *const u64, (m - w.j0) as usize + 1)
+            };
+            (w.mark_at, w.mark_off) = (w.mark_j, offset_of_row(w, idx, m));
         }
     }
 }

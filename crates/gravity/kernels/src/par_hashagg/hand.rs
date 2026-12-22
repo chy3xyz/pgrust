@@ -49,10 +49,6 @@ pub(crate) fn params_of(p: &[u64]) -> Params {
     }
 }
 
-pub(crate) unsafe fn params(ctx: *mut Ctx) -> Params {
-    params_of(core::slice::from_raw_parts((*ctx).params.ptr(), NPARAMS))
-}
-
 pub(crate) const OFF_SUM: usize = LAYOUT.slot_off[0] as usize;
 
 pub(crate) const OFF_CNT: usize = LAYOUT.slot_off[1] as usize;
@@ -109,7 +105,7 @@ pub unsafe extern "C-unwind" fn par_hashagg(ctx: *mut Ctx) -> i64 {
     if range_seek(ctx, 0) < 0 {
         return ERROR;
     }
-    let p = params(ctx);
+    let p = params_of(core::slice::from_raw_parts((*ctx).params.ptr(), NPARAMS));
     let own = partial(ctx);
     let (acc, dn, limit) = acc_front(own, p.lo, p.hi, p.n > 0);
     if std::env::var_os("PGROUPDENSE_TRACE").is_some() {
@@ -476,13 +472,13 @@ pub(crate) const fn topk_table_off(n: usize) -> usize {
     (OWNERTOP_HDR + n * REC + 4 * n + 7) & !7
 }
 
-pub(crate) unsafe fn owner_params(params: *const u64) -> Params {
-    params_of(core::slice::from_raw_parts(params, NPARAMS))
+pub(crate) fn owner_params(params: &[u64]) -> Params {
+    params_of(&params[..NPARAMS])
 }
 
 pub(crate) fn owner_min(params: *const u64, _owners: u32) -> u64 {
     // SAFETY: `NPARAMS` plan words.
-    let p = unsafe { owner_params(params) };
+    let p = unsafe { owner_params(core::slice::from_raw_parts(params, NPARAMS)) };
     let table = HASHAGG_HDR + 64 * REC;
     if p.n > 0 {
         return (topk_table_off(p.n as usize) + table) as u64;
@@ -493,7 +489,7 @@ pub(crate) fn owner_min(params: *const u64, _owners: u32) -> u64 {
 }
 
 pub(crate) unsafe fn owner_open(params: *const u64, owner: *mut u8, bytes: usize) -> i64 {
-    let p = owner_params(params);
+    let p = owner_params(core::slice::from_raw_parts(params, NPARAMS));
     let table_off = if p.n > 0 {
         topk_table_off(p.n as usize)
     } else {
@@ -530,7 +526,7 @@ pub(crate) unsafe fn owner_reduce(
     _cand: *const u32,
     _ncand: i64,
 ) -> i64 {
-    let p = owner_params(params);
+    let p = owner_params(core::slice::from_raw_parts(params, NPARAMS));
     let h = &mut *(owner as *mut OwnerTop);
     let t = &mut *(table as *mut HashAgg);
     h.groups += t.len as u64;
@@ -583,7 +579,7 @@ pub(crate) unsafe fn owner_reduce(
 
 /// After the owner's last partition: a top-k owner's index heap sorted key-ascending.
 pub(crate) unsafe fn owner_end(params: *const u64, owner: *mut u8) -> i64 {
-    let p = owner_params(params);
+    let p = owner_params(core::slice::from_raw_parts(params, NPARAMS));
     if p.n == 0 {
         return 0;
     }
@@ -612,8 +608,8 @@ pub(crate) struct Top {
 }
 
 impl Top {
-    unsafe fn at(&self, i: usize) -> *mut u8 {
-        self.base.add(i * REC)
+    fn at(&self, i: usize) -> *mut u8 {
+        self.base.wrapping_add(i * REC)
     }
 
     unsafe fn key(&self, hi: usize) -> i64 {
@@ -688,7 +684,7 @@ impl Top {
 /// the `W` owners' or the width-1 arm's one).
 pub unsafe extern "C-unwind" fn par_hashagg_emit(ctx: *mut Ctx) -> i64 {
     let word = (*ctx).resume;
-    let p = params(ctx);
+    let p = params_of(core::slice::from_raw_parts((*ctx).params.ptr(), NPARAMS));
     let own = partial(ctx);
     if table_kind(own) != TABLE_OWNED {
         return unsupported(UNSUPPORTED_SHAPE);

@@ -10,7 +10,7 @@ const OPS: [u64; 5] = [0, 1, 2, 3, 4]; // Lt Le Eq Ge Gt
 
 fn bounds(kind: u8, v: i64) -> [Option<i64>; 5] {
     OPS.map(|op| {
-        let w = unsafe { zone_cross_bound(kind as u64, op, v as u64) };
+        let w = zone_cross_bound(kind as u64, op, v as u64);
         (w != CROSS_NONE).then_some(w as i64)
     })
 }

@@ -380,7 +380,7 @@ mod tests {
     fn m8_raise_stashes_the_cardinality_violation_and_names_an_unknown_code() {
         let ctx: *mut Ctx = core::ptr::null_mut();
         // SAFETY: the entry reads no argument but the code.
-        assert_eq!(unsafe { m8_raise(ctx as u64, RAISE_CARDINALITY) }, ERROR);
+        assert_eq!(m8_raise(ctx as u64, RAISE_CARDINALITY), ERROR);
         let e = gravity_fn::take_error().expect("the stashed error");
         assert_eq!(
             e.message(),
@@ -388,7 +388,7 @@ mod tests {
         );
         assert_eq!(e.sqlstate().0, sqlstate(*b"21000"));
         // SAFETY: as above.
-        assert_eq!(unsafe { m8_raise(ctx as u64, 99) }, ERROR);
+        assert_eq!(m8_raise(ctx as u64, 99), ERROR);
         assert_eq!(message(), "gravity: m8_raise: no error for code 99");
     }
 

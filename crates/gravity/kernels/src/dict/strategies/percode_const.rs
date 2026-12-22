@@ -106,8 +106,8 @@ impl Verdicts {
     }
 
     #[inline(always)]
-    unsafe fn bit(words: *const u64, c: u32) -> bool {
-        (*words.add((c >> 6) as usize) >> (c & 63)) & 1 != 0
+    fn bit(words: &[u64], c: u32) -> bool {
+        (words[(c >> 6) as usize] >> (c & 63)) & 1 != 0
     }
 
     /// Code `c`'s entry is faulted in any verdict (a raise, or a D2074 table the rows fill): its rows would raise or fill it.
@@ -117,9 +117,14 @@ impl Verdicts {
     #[inline(always)]
     pub unsafe fn faulted(&self, c: u32) -> bool {
         if self.n == 1 {
-            return Self::bit(self.one.1, c);
+            return Self::bit(core::slice::from_raw_parts(self.one.1, (c >> 6) as usize + 1), c);
         }
-        (0..self.n).any(|i| Self::bit(*self.out(i).add(1) as *const u64, c))
+        (0..self.n).any(|i| {
+            Self::bit(
+                core::slice::from_raw_parts(*self.out(i).add(1) as *const u64, (c >> 6) as usize + 1),
+                c,
+            )
+        })
     }
 
     /// Every verdict passes code `c`.
@@ -129,9 +134,14 @@ impl Verdicts {
     #[inline(always)]
     pub unsafe fn keeps(&self, c: u32) -> bool {
         if self.n == 1 {
-            return Self::bit(self.one.0, c);
+            return Self::bit(core::slice::from_raw_parts(self.one.0, (c >> 6) as usize + 1), c);
         }
-        (0..self.n).all(|i| Self::bit(*self.out(i) as *const u64, c))
+        (0..self.n).all(|i| {
+            Self::bit(
+                core::slice::from_raw_parts(*self.out(i) as *const u64, (c >> 6) as usize + 1),
+                c,
+            )
+        })
     }
 }
 
@@ -158,13 +168,9 @@ pub fn percode_const_census() -> [u64; 4] {
 /// The survivor words of site `s`'s window when it is a condition-cache miss: its verdict lane (`LaneId::Verdict(0)`, the
 /// cache's) not covered, whose words the rows passing every covered step set (lowerv4 source/verdict_cond.rs `record`) and
 /// the granule host publishes once the window is consumed; null for a hit or a site without the cache.
-#[allow(clippy::missing_safety_doc)]
-pub unsafe fn miss_words(s: *const gravity_abi::site::Site) -> *mut u64 {
-    let (lanes, verdict) = (
-        (*s).lanes.ptr() as *const Lane,
-        lane::id(lane::ID_VERDICT, 0),
-    );
-    let miss = (0..(*s).nlanes as usize).map(|l| &*lanes.add(l)).find(|l| {
+pub fn miss_words(lanes: &[Lane]) -> *mut u64 {
+    let verdict = lane::id(lane::ID_VERDICT, 0);
+    let miss = lanes.iter().find(|l| {
         l.id == verdict
             && !l.ptr.ptr().is_null()
             && l.flags & lane::VERDICT_MASK != lane::VERDICT_ALL_MATCH
@@ -175,12 +181,9 @@ pub unsafe fn miss_words(s: *const gravity_abi::site::Site) -> *mut u64 {
 /// D3179: whether site `s`'s window is a condition-cache hit: its verdict lane carries the cached words, `ALL_MATCH` (the
 /// frame's hit, lowerv4 verdict_cond.rs `window`). A hit's window decodes its lanes whole (the host's sparse stage never
 /// runs on one).
-unsafe fn hit(s: *const gravity_abi::site::Site) -> bool {
-    let (lanes, verdict) = (
-        (*s).lanes.ptr() as *const Lane,
-        lane::id(lane::ID_VERDICT, 0),
-    );
-    (0..(*s).nlanes as usize).map(|l| &*lanes.add(l)).any(|l| {
+fn hit(lanes: &[Lane]) -> bool {
+    let verdict = lane::id(lane::ID_VERDICT, 0);
+    lanes.iter().any(|l| {
         l.id == verdict
             && !l.ptr.ptr().is_null()
             && l.flags & lane::VERDICT_MASK == lane::VERDICT_ALL_MATCH
@@ -257,8 +260,8 @@ unsafe fn window<const MM: bool, const LM: bool>(
     out: *mut u8,
 ) -> i64 {
     let s = site_ptr(ctx, (at >> 8) as usize);
-    let lanes = (*s).lanes.ptr() as *const Lane;
-    let words = miss_words(s);
+    let lanes = core::slice::from_raw_parts((*s).lanes.ptr() as *const Lane, (*s).nlanes as usize);
+    let words = miss_words(lanes);
     if !words.is_null() && flags & PK_COVERED == 0 {
         CENSUS[C_MISS].fetch_add(1, Ordering::Relaxed);
         return 1;
@@ -280,7 +283,7 @@ unsafe fn window<const MM: bool, const LM: bool>(
             (i64::MAX, i64::MIN),
         ),
         _ => {
-            let c = &*lanes.add((at & 0xff) as usize);
+            let c = &lanes[(at & 0xff) as usize];
             if c.kind != lane::KIND_CODES
                 || c.width != 4
                 || c.ptr.ptr().is_null()
@@ -328,7 +331,7 @@ unsafe fn window<const MM: bool, const LM: bool>(
             };
             // D3179: under PK_COVERED a hit's selection (or, with none, the window's every row) is the rows that pass every
             // filter, so the verdicts are not read again
-            let v = if words.is_null() && flags & PK_COVERED != 0 && hit(s) {
+            let v = if words.is_null() && flags & PK_COVERED != 0 && hit(lanes) {
                 None
             } else {
                 v

@@ -857,3 +857,91 @@ Top panic files: `planner/src/createplan.rs` (24),
    proof.
 7. **Maintain the ratchet:** after each batch run `security_ratchet.py --check`
    and `--update` only for reviewed decreases; keep `unimplemented_todo=0`.
+
+## W94 gravity/kernels unsafe reduction (2026-12-22)
+
+Branch `swarm/w94-kernels-unsafe`; scope `crates/gravity/kernels/**` only.
+Baseline before: `crates/gravity/kernels` `unsafe_count=860`,
+`unwrap_expect=20`, `panic=1`; totals `unsafe_count=16319`,
+`unwrap_expect=14613`, `panic=1156`, `unimplemented_todo=0`.
+After: kernels `unsafe_count=760` (`-100`), totals `unsafe_count=16219`
+(`-100`); other metrics unchanged. No crate/metric increased.
+
+Audit categories and changes:
+
+- **Leaf `unsafe fn` pointer access -> safe slice/reference helpers** (no
+  hidden arbitrary callers; callers still construct the ABI-trusted
+  slices/refs inside their existing unsafe entry points):
+  - `dict/strategies/front_light.rs`: `CountIndex` trait methods are safe
+    and slice-backed (`One<'a> { fps: &'a [[u64; 2]] }`, `Many<'a> { keys:
+    &'a [LightKey] }`); `store_reps` writes a caller-provided `&mut [u8]`;
+    only `Many::image` keeps one documented `unsafe` block for the ABI
+    Fp128 table pointer. `key`/`declined` use wrapping pointer arithmetic.
+  - `dict/strategies/heads.rs`: `sparse(&[u64], ...)`, `slot(&[u32], ...)`,
+    `tally_runs(&mut [u32], ...)`, `tally(&mut [u32], Option<&mut [u32]>, ...)`
+    index slices; `pass_slot` still takes its raw contract pointer.
+  - `dict/strategies/countwalk.rs`: `len_of(&[u8], ...)`.
+  - `dict/strategies/percode_const.rs`: `Verdicts::bit(&[u64], ...)`,
+    `miss_words(&[Lane])`, `hit(&[Lane])`.
+  - `table/emit.rs`: `desc_layout`/`nsort_of` byte slices (descriptor head),
+    `name_image(&[u8])`, `slot_cell`, `copy_cmp`, `word_cmp`, `sort_cell`,
+    `slot_order`, `num_pair`, `par_word(&AtomicU64)`, and `Img::with` as a
+    safe invariant method (`Packed` is only built from a live varlena);
+    `text_cmp`/`taken_cmp` are now safe.
+  - `table/owner_fold.rs`: `words`, `same`, `same_from`, `blank` word-slice
+    helpers; `table/fold_entries.rs`: `empty_bound(&Pass1State)`,
+    `worse(&Pass1State, ...)`.
+  - `ops/sort/raw.rs`, `raw/runs.rs`, `raw/rowsort.rs`, `raw/place.rs`,
+    `raw/runmerge.rs`, `raw/cosplit.rs`, `topn/raw/t3.rs`,
+    `topn/raw/t3_dense.rs`, `topn/raw/twopass_top.rs`: `take_heap`/`keep_heap`,
+    `cut_top`/`uncut`/`small_len`/`compact_bytes`, `sealed`/`want_room`/
+    `stash_of(&RunMerge)`, `stopped`, `at`, `part_word`/`owner_word`/
+    `claim_parts`, `slot_word`/`Plan::key_out`, `export_slot`, `over`,
+    `Fills::{quiet,advance,reset}`, `rank`/`ext_ranks`/`keep` now take
+    slices/refs; `PairFold::{fold,fold_from,image}` use record-word slices.
+  - `leader.rs`: `Merge::at`/`count_of(&[u8])`; `ops/mergejoin/raw.rs`:
+    `may_be_put`/`held` take `Option<&SortRun>`; `raw/window.rs`:
+    `live(&Window)`, `offset_of_row(&Window, &[u64], ...)`, `note_mark`
+    with one documented slice construction.
+  - `typesem/keyimg.rs`: `fp_out(&[u8], &mut [u64])`; `util.rs`:
+    `copy_row` slice-to-slice; `par_sort.rs`: `params_of(&[u64])`;
+    `par_hashagg/hand.rs`: `params_of`/`owner_params(&[u64])` + `Top::at`;
+    `par_hashjoin/hand.rs`: `bits(&[u64])`; `ops/window/raw.rs`: `part`
+    option refs; `ops/group/raw/entries_distinct.rs`: `dc_end`.
+- **Safe-body ABI entries converted to safe `host!` functions**:
+  `limit_negative`, `m11_raise`, `m11_raise_no_proc`, `tz_fixed_offset`,
+  `tz_offset_at`, `zone_cross_bound`, `m8_raise`; `parthaving::owner_end`,
+  `t3::owner_noop`, `t3::fold_pair` and `ops/sort/raw/topk::tie_end` are
+  safe functions too (existing `unsafe fn` item-pointer coercions still
+  work).
+- **Tests added**: `util::tests::copy_row_copies_datums_and_nulls_without_touching_past_n`,
+  `heads::tests::the_code_slots_and_side_tables_count_as_unpacked_arrays`,
+  `front_light::count_index_tests::one_and_many_indexes_read_their_fp128_tables_as_slices`;
+  existing `t3_dense` fills tests now exercise the slice API, and
+  `tests/d2992_zone_cross.rs` calls the now-safe entry directly.
+
+Remaining kernels unsafe (760) categories: `Host::run` unsafe-fn impls and
+`host!`/`extern "C"` entries taking u64/raw-pointer words; raw row/lane/Site
+helpers in `ops/sort/raw/rowsort.rs`, `ops/sort/raw.rs`, `mergejoin/raw/
+window.rs`, `table/emit.rs` gather/sort, `table/fold_entries.rs` pass1 and
+`par_hashagg`/`par_distinct`/`par_hashjoin` pipelines; manual
+`from_raw_parts`/record-layout accesses in `fold_jit`, engine caches
+(`UnsafeCell`/`unsafe impl Sync` for `ZeroFaults`, `RunShape`, `Slot`),
+and raw ABI callback pointers (`unsafe fn` type fields in `AggHead`,
+`StoreHead`, `Head`, `PullHead`, etc.). Next: introduce safe
+newtype/slice views at `Lane`/`Site`/record-row boundaries and review the
+remaining `from_raw_parts`/transmute sites with Miri/ASan coverage; then
+proceed to Snowball (1,244), `execexpr` (463), and `driver` (453).
+
+Validation (offline, locked, crate-local): `cargo check --locked --offline
+-p gravity_kernels` (default and `--features hand-kernels`), `cargo clippy
+--locked --offline -p gravity_kernels --lib --no-deps -- -D warnings`
+(default and `--features hand-kernels`) all passed. `cargo test --locked
+--offline -p gravity_kernels` passed (157 lib, 4 ignored; 123 suite);
+`cargo test --locked --offline -p gravity_kernels --features hand-kernels
+--lib` (157, 4 ignored) and `--test lab_kernels` (11) passed. `cargo
+metadata --locked --no-deps` and `git diff --check` passed.
+`security_ratchet.py --check` before was OK at 16319; after `--update`,
+`--check`, and `--self-test` (26 checks) passed; baseline diff is only
+`crates/gravity/kernels` `unsafe_count` 860 -> 760 and totals 16319 ->
+16219 (no other crate/metric changed).

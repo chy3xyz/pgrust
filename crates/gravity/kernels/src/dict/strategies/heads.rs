@@ -61,7 +61,7 @@ pub const PASS_NO_TABLE: u64 = NO_TABLE as u64;
 /// # Safety
 /// `t` points at `slots` (at least 1) readable words.
 pub unsafe fn pass_slot(t: *const u32, slots: usize, code: u32) -> i64 {
-    slot(t, slots, code)
+    slot(core::slice::from_raw_parts(t, slots), slots, code)
 }
 
 /// The rows of `mark`'s code from the count pass's table for its part, when the pass counted it.
@@ -86,26 +86,31 @@ unsafe fn counted(dir: *const u64, mark: u64) -> Option<i64> {
     let x = e(lo);
     match *x.add(1) as usize {
         slots if slots != NO_TABLE && slots as u64 & PASS_SPARSE != 0 => sparse(
-            *x.add(2) as *const u64,
+            core::slice::from_raw_parts(
+                *x.add(2) as *const u64,
+                (slots as u64 & !PASS_SPARSE) as usize,
+            ),
             (slots as u64 & !PASS_SPARSE) as usize,
             mark as u32,
         ),
-        slots if slots != SEEN && slots != NO_TABLE => {
-            Some(slot(*x.add(2) as *const u32, slots, mark as u32))
-        }
+        slots if slots != SEEN && slots != NO_TABLE => Some(slot(
+            core::slice::from_raw_parts(*x.add(2) as *const u32, slots),
+            slots,
+            mark as u32,
+        )),
         _ => None,
     }
 }
 
 /// D4554: `code`'s rows in a sparse table of `n` words (`PASS_SPARSE`), when it holds the code.
-unsafe fn sparse(t: *const u64, n: usize, code: u32) -> Option<i64> {
+fn sparse(t: &[u64], n: usize, code: u32) -> Option<i64> {
     let (mut lo, mut hi) = (0, n);
     while lo < hi {
         let m = (lo + hi) / 2;
-        match ((*t.add(m) >> 32) as u32).cmp(&code) {
+        match ((t[m] >> 32) as u32).cmp(&code) {
             core::cmp::Ordering::Less => lo = m + 1,
             core::cmp::Ordering::Greater => hi = m,
-            core::cmp::Ordering::Equal => return Some((*t.add(m) & 0xffff_ffff) as i64),
+            core::cmp::Ordering::Equal => return Some((t[m] & 0xffff_ffff) as i64),
         }
     }
     None
@@ -148,8 +153,7 @@ unsafe fn tally_window(ctx: *mut Ctx, k: usize, dir: *mut u64) -> i64 {
     let past = if s.sel.ptr().is_null() && l.valid.ptr().is_null() && l.width == 4 {
         let (from, to) = (s.cursor as usize, s.rows as usize);
         !tally_runs(
-            t,
-            slots,
+            core::slice::from_raw_parts_mut(t, slots),
             core::slice::from_raw_parts(
                 (l.ptr.ptr() as *const u32).add(from),
                 to.saturating_sub(from),
@@ -185,13 +189,15 @@ unsafe fn tally_window(ctx: *mut Ctx, k: usize, dir: *mut u64) -> i64 {
 
 /// Each code's rows of a flat window into `t`; a skewed window (`skewed`) by runs of one code, so an increment does not
 /// wait on the store of the one before; false at a code past `slots`.
-unsafe fn tally_runs(t: *mut u32, slots: usize, codes: &[u32]) -> bool {
+fn tally_runs(t: &mut [u32], codes: &[u32]) -> bool {
     let Some((&first, rest)) = codes.split_first() else {
         return true;
     };
     if !skewed(codes) {
-        return tally(t, core::ptr::null_mut(), slots, codes);
+        let slots = t.len();
+        return tally(t, None, slots, codes);
     }
+    let slots = t.len();
     if codes.iter().fold(0, |m, &x| m.max(x)) as usize >= slots {
         return false;
     }
@@ -200,11 +206,11 @@ unsafe fn tally_runs(t: *mut u32, slots: usize, codes: &[u32]) -> bool {
         if y == x {
             run += 1;
         } else {
-            *t.add(x as usize) += run;
+            t[x as usize] += run;
             (x, run) = (y, 1);
         }
     }
-    *t.add(x as usize) += run;
+    t[x as usize] += run;
     true
 }
 
@@ -233,7 +239,7 @@ unsafe fn count(ctx: *mut Ctx, k: usize, mark: u64, memo: *mut u64) -> i64 {
         }
         Some((_, SEEN)) => walk(ctx, k, mark, Some(memo)),
         Some((_, NO_TABLE)) => walk(ctx, k, mark, None),
-        Some((t, slots)) => slot(t, slots, mark as u32),
+        Some((t, slots)) => slot(core::slice::from_raw_parts(t, slots), slots, mark as u32),
     }
 }
 
@@ -250,10 +256,10 @@ unsafe fn lookup(d: *const u64, start: u64) -> Option<(*const u32, usize)> {
 }
 
 /// Code `code`'s rows in a table of `slots` (the last: the part's NULL rows); a code past the table holds none.
-unsafe fn slot(t: *const u32, slots: usize, code: u32) -> i64 {
+fn slot(t: &[u32], slots: usize, code: u32) -> i64 {
     match code {
-        NULL_CODE => *t.add(slots - 1) as i64,
-        c if (c as usize) < slots - 1 => *t.add(c as usize) as i64,
+        NULL_CODE => t[slots - 1] as i64,
+        c if (c as usize) < slots - 1 => t[c as usize] as i64,
         _ => 0,
     }
 }
@@ -366,7 +372,14 @@ unsafe fn walk(ctx: *mut Ctx, k: usize, mark: u64, mut memo: Option<*mut u64>) -
                             *side.insert(x)
                         }
                     };
-                    !tally(t, sides, slots, codes)
+                    !tally(
+                        core::slice::from_raw_parts_mut(t, slots),
+                        (!sides.is_null()).then(|| {
+                            core::slice::from_raw_parts_mut(sides, 3 * slots)
+                        }),
+                        slots,
+                        codes,
+                    )
                 } else {
                     let mut past = false;
                     let _ = util::for_each_row(s, |i| {
@@ -433,7 +446,7 @@ unsafe fn walk(ctx: *mut Ctx, k: usize, mark: u64, mut memo: Option<*mut u64>) -
             if !file(ctx, m, start, slots, t) {
                 return ERROR;
             }
-            slot(t, slots, code)
+            slot(core::slice::from_raw_parts(t, slots), slots, code)
         }
         _ => c,
     }
@@ -473,22 +486,24 @@ unsafe fn side_tables(ctx: *mut Ctx, memo: *mut u64, slots: usize) -> *mut u32 {
 
 /// Each code's rows of a flat window into `t` (and, with `sides`, row `i` into side table `i % 4 - 1` behind it, the
 /// first row of four into `t`); false at a code past `slots`.
-unsafe fn tally(t: *mut u32, sides: *mut u32, slots: usize, codes: &[u32]) -> bool {
+fn tally(t: &mut [u32], sides: Option<&mut [u32]>, slots: usize, codes: &[u32]) -> bool {
     if codes.iter().fold(0, |m, &x| m.max(x)) as usize >= slots {
         return false;
     }
     let (quads, rem) = codes.as_chunks::<4>();
-    if !sides.is_null() {
-        let (a, b, c) = (sides, sides.add(slots), sides.add(2 * slots));
+    let has_sides = sides.is_some();
+    if let Some(sides) = sides {
+        let (a, rest) = sides.split_at_mut(slots);
+        let (b, c) = rest.split_at_mut(slots);
         for q in quads {
-            *t.add(q[0] as usize) += 1;
-            *a.add(q[1] as usize) += 1;
-            *b.add(q[2] as usize) += 1;
-            *c.add(q[3] as usize) += 1;
+            t[q[0] as usize] += 1;
+            a[q[1] as usize] += 1;
+            b[q[2] as usize] += 1;
+            c[q[3] as usize] += 1;
         }
     }
-    for &x in if sides.is_null() { codes } else { rem } {
-        *t.add(x as usize) += 1;
+    for &x in if has_sides { rem } else { codes } {
+        t[x as usize] += 1;
     }
     true
 }
@@ -548,5 +563,26 @@ mod tests {
             );
             assert_eq!(pass_slot(dense.as_ptr(), dense.len(), 2), 5);
         }
+    }
+
+    #[test]
+    fn the_code_slots_and_side_tables_count_as_unpacked_arrays() {
+        let table = [11u32, 22, 33, 44, 55];
+        assert_eq!(slot(&table, table.len(), 2), 33);
+        assert_eq!(slot(&table, table.len(), NULL_CODE), 55);
+        assert_eq!(slot(&table, table.len(), NULL_CODE - 1), 0);
+        let sparse_words = [(3u64 << 32) | 10, (7u64 << 32) | 20, ((NULL_CODE as u64) << 32) | 30];
+        assert_eq!(sparse(&sparse_words, sparse_words.len(), 3), Some(10));
+        assert_eq!(sparse(&sparse_words, sparse_words.len(), NULL_CODE), Some(30));
+        assert_eq!(sparse(&sparse_words, sparse_words.len(), 4), None);
+
+        let mut counts = [0u32; 4];
+        let mut sides = [0u32; 12];
+        assert!(tally(&mut counts, Some(&mut sides), 4, &[0, 1, 2, 3, 2]));
+        assert_eq!(counts, [1, 0, 1, 0]);
+        assert_eq!(&sides[..4], &[0, 1, 0, 0]);
+        assert_eq!(&sides[4..8], &[0, 0, 1, 0]);
+        assert_eq!(&sides[8..12], &[0, 0, 0, 1]);
+        assert!(!tally(&mut counts, None, 4, &[4]));
     }
 }
