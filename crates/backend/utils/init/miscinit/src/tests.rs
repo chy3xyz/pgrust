@@ -456,6 +456,133 @@ fn stale_lockfile_from_dead_pid_is_replaced() {
     assert!(contents.starts_with(&format!("-{}\n", std::process::id())));
 }
 
+// W102: startup/readiness postmaster.pid updates are fail-fast (FATAL), while
+// shutdown status updates keep C's LOG+continue semantics. A directory at the
+// lock-file path makes the O_RDWR open fail deterministically (EISDIR) for any
+// uid, including root, without needing a read-only mount.
+#[test]
+fn strict_lockfile_update_fails_fast_while_shutdown_update_logs_and_continues() {
+    setup();
+    let _g = CWD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = scratch_dir("lockfile_strict");
+    std::env::set_current_dir(&dir).unwrap();
+    init_small::globals::SetDataDir(&dir);
+    init_small::globals::SetMyStartTime(1_700_000_000);
+    CreateDataDirLockFile(true).unwrap();
+
+    std::fs::remove_file(DIRECTORY_LOCK_FILE).unwrap();
+    std::fs::create_dir(DIRECTORY_LOCK_FILE).unwrap();
+
+    let refusal = refuses(|| AddToDataDirLockFileStrict(6, "127.0.0.1"));
+    assert_eq!(refusal.level, types_error::FATAL);
+    assert_eq!(refusal.exit, "proc_exit(1)");
+    assert!(
+        refusal
+            .message
+            .starts_with("could not open file \"postmaster.pid\": "),
+        "{}",
+        refusal.message
+    );
+
+    // Shutdown/status updates stay best-effort: same failure, LOG not FATAL,
+    // and the call returns Ok so the shutdown state machine keeps running.
+    EMITTED.with_borrow_mut(Vec::clear);
+    let previous = elog::set_emit_log_hook(Some(record_emitted));
+    let result = AddToDataDirLockFile(7, "54321001 1234567");
+    elog::set_emit_log_hook(previous);
+    assert!(result.is_ok());
+    EMITTED.with_borrow(|v| {
+        let (level, _, message, _) = v.last().expect("LOG emitted");
+        assert_eq!(*level, types_error::LOG);
+        assert!(
+            message.starts_with("could not open file \"postmaster.pid\": "),
+            "{message}"
+        );
+    });
+
+    std::fs::remove_dir(DIRECTORY_LOCK_FILE).unwrap();
+    UnlinkLockFiles(0, 0);
+}
+
+// W102: RecheckDataDirLockFile escalates EROFS/EIO (and C's ENOENT/ENOTDIR)
+// to "lock file invalid" so ServerLoop performs immediate shutdown, while
+// ambiguous/transient errnos keep C's "continuing anyway" non-fatal result.
+#[test]
+fn recheck_lockfile_error_classification_escalates_erofs_and_eio() {
+    use crate::lockfile::{recheck_open_error_is_fatal, recheck_read_error_is_fatal};
+
+    for errno in [libc::ENOENT, libc::ENOTDIR, libc::EROFS, libc::EIO] {
+        assert!(
+            recheck_open_error_is_fatal(errno),
+            "open errno {errno} must invalidate the lock file"
+        );
+    }
+    for errno in [
+        libc::EACCES,
+        libc::EMFILE,
+        libc::ENFILE,
+        libc::EINTR,
+        libc::ENOMEM,
+    ] {
+        assert!(
+            !recheck_open_error_is_fatal(errno),
+            "open errno {errno} must keep C's continuing-anyway behavior"
+        );
+    }
+    for errno in [libc::EROFS, libc::EIO] {
+        assert!(
+            recheck_read_error_is_fatal(errno),
+            "read errno {errno} must invalidate the lock file"
+        );
+    }
+    for errno in [libc::EINTR, libc::EAGAIN] {
+        assert!(
+            !recheck_read_error_is_fatal(errno),
+            "read errno {errno} must stay non-fatal"
+        );
+    }
+}
+
+// W102: real filesystem outcomes for RecheckDataDirLockFile: a vanished lock
+// file returns false (immediate shutdown), while a non-fatal open error class
+// (EISDIR via a directory at the path) still returns true ("continuing anyway").
+#[test]
+fn recheck_lockfile_missing_fails_and_nonfatal_open_error_continues() {
+    setup();
+    let _g = CWD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = scratch_dir("lockfile_recheck");
+    std::env::set_current_dir(&dir).unwrap();
+    init_small::globals::SetDataDir(&dir);
+    init_small::globals::SetMyStartTime(1_700_000_000);
+    CreateDataDirLockFile(true).unwrap();
+    assert!(RecheckDataDirLockFile().unwrap());
+
+    std::fs::remove_file(DIRECTORY_LOCK_FILE).unwrap();
+    assert!(!RecheckDataDirLockFile().unwrap());
+
+    std::fs::create_dir(DIRECTORY_LOCK_FILE).unwrap();
+    EMITTED.with_borrow_mut(Vec::clear);
+    let previous = elog::set_emit_log_hook(Some(record_emitted));
+    let result = RecheckDataDirLockFile();
+    elog::set_emit_log_hook(previous);
+    assert!(result.unwrap(), "EISDIR is not in the fatal open set");
+    EMITTED.with_borrow(|v| {
+        let (level, _, message, _) = v.last().expect("LOG emitted");
+        assert_eq!(*level, types_error::LOG);
+        assert!(
+            message.contains("could not open file \"postmaster.pid\""),
+            "{message}"
+        );
+        assert!(
+            message.ends_with("; continuing anyway"),
+            "non-fatal open error must keep C's wording: {message}"
+        );
+    });
+
+    std::fs::remove_dir(DIRECTORY_LOCK_FILE).unwrap();
+    UnlinkLockFiles(0, 0);
+}
+
 // ---------------------------------------------------------------------------
 // Datadir first contact: a postmaster.pid written by C PostgreSQL.
 //
@@ -470,21 +597,28 @@ fn stale_lockfile_from_dead_pid_is_replaced() {
 
 #[allow(unused_imports)]
 // ERRCODE_LOCK_FILE_EXISTS is only asserted in cfg(not(target_os = "android")) tests below
-use types_error::{PgError, SqlState, ERRCODE_LOCK_FILE_EXISTS};
+use types_error::{ErrorLevel, PgError, SqlState, ERRCODE_LOCK_FILE_EXISTS};
 
 thread_local! {
-    static EMITTED: RefCell<Vec<(SqlState, String, Option<String>)>> =
+    static EMITTED: RefCell<Vec<(ErrorLevel, SqlState, String, Option<String>)>> =
         const { RefCell::new(Vec::new()) };
 }
 
 fn record_emitted(error: &PgError, _output_to_server: &mut bool) {
-    EMITTED
-        .with_borrow_mut(|v| v.push((error.sqlstate, error.message.clone(), error.hint.clone())));
+    EMITTED.with_borrow_mut(|v| {
+        v.push((
+            error.level,
+            error.sqlstate,
+            error.message.clone(),
+            error.hint.clone(),
+        ))
+    });
 }
 
 #[derive(Debug)]
 #[allow(dead_code)] // sqlstate/exit are only read by the cfg(not(target_os = "android")) tests below
 struct Refusal {
+    level: ErrorLevel,
     sqlstate: SqlState,
     message: String,
     hint: Option<String>,
@@ -512,10 +646,11 @@ fn refuses(f: impl FnOnce() -> PgResult<()>) -> Refusal {
             Err(_) => "<non-string panic payload>".to_owned(),
         },
     };
-    let (sqlstate, message, hint) = EMITTED
+    let (level, sqlstate, message, hint) = EMITTED
         .with_borrow(|v| v.last().cloned())
         .expect("the FATAL was reported before exiting");
     Refusal {
+        level,
         sqlstate,
         message,
         hint,

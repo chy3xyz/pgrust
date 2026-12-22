@@ -339,6 +339,35 @@ cleanly after the device was restored and the filesystem remounted. This is a
 useful product observation for pgrust owners (supervisor/health behavior under
 EIO); it did not violate the commit/recovery invariants in this single run.
 
+W102 follow-up (2026-12-23, **static/unit only; no new live EIO drill**): the
+pgrust-specific `postmaster.pid` behavior above was a real code gap, not only
+expected EIO fallout. `AddToDataDirLockFile` logged every open/read/write
+failure at LOG and returned `Ok` (C behavior), and `RecheckDataDirLockFile`
+treated EROFS/EIO as "continuing anyway". On the read-only ext4 after the
+`dm-error` switch, a crash-restarted generation could therefore fail to persist
+its socket/listen/status lines yet still announce recovery-ready, leaving the
+supervisor alive with a stale pid file. W102 adds
+`miscinit::AddToDataDirLockFileStrict`: postmaster startup, crash-restart
+socket/listen lines, and readiness transitions (`standby`/`ready`) now raise
+FATAL with the same message/errno/SQLSTATE as C when the pid file cannot be
+persisted. The readiness write happens before announcing ready, so the
+supervisor sees exit 1 before `notify_ready` and exits cleanly instead of
+staying live-but-unqueryable. Shutdown `stopping` updates deliberately keep
+the C LOG+continue best-effort form so an unwritable pid file never wedges
+shutdown. `RecheckDataDirLockFile` now treats open/read EROFS/EIO (plus C's
+ENOENT/ENOTDIR) as invalid, triggering ServerLoop's immediate shutdown; other
+ambiguous/transient errnos keep C's "continuing anyway" behavior. Unit tests in
+`miscinit` and `postmaster` cover strict FATAL vs shutdown LOG+continue, normal
+add/recheck, errno classification, and readiness fail-fast without publishing
+hot-standby state; existing postmaster lifecycle/crash-restart/startup-failure
+tests pass offline. **Live re-validation is still required**: rerun the
+privileged `eio` drill on a fresh Linux fast-profile artifact and confirm the
+pgrust log shows `FATAL: could not write to file "postmaster.pid": Read-only
+file system` (or the open/read equivalent) with the top-level supervisor
+process exiting nonzero rather than remaining alive, and that a writable
+restart still recovers rows 1,3. Do not treat this static fix as live EIO
+evidence.
+
 Caveats: this is a static whole-device `dm-error` outage (all reads/writes
 fail, ext4 goes read-only), not a timed/flaky outage, not a partial/torn write,
 and not a power cut. It exercises the `fdatasync` error-return path (hence

@@ -554,7 +554,9 @@ pub fn process_pm_pmsignal() -> PgResult<()> {
             with_pm(|pm| pm.pgarch = arch);
         }
         if !guc_tables::vars::EnableHotStandby.read() {
-            miscinit::AddToDataDirLockFile(LOCK_FILE_LINE_PM_STATUS, PM_STATUS_STANDBY)?;
+            // W102: a readiness status transition is fail-fast; only
+            // shutdown status updates keep C's LOG+continue form.
+            miscinit::AddToDataDirLockFileStrict(LOCK_FILE_LINE_PM_STATUS, PM_STATUS_STANDBY)?;
         }
 
         statemachine::UpdatePMState(PMState::PM_RECOVERY);
@@ -570,13 +572,16 @@ pub fn process_pm_pmsignal() -> PgResult<()> {
         && with_pm(|pm| pm.pm_state == PMState::PM_RECOVERY && pm.shutdown == NoShutdown)
     {
         launch_backend::rtpool::gravity_standby_ready();
+        // W102: persist the readiness line before announcing ready; FATAL on
+        // an unwritable/EIO postmaster.pid so the supervisor exits instead of
+        // leaving a live-but-unqueryable server.
+        miscinit::AddToDataDirLockFileStrict(LOCK_FILE_LINE_PM_STATUS, PM_STATUS_READY)?;
         report(
             LOG,
             "database system is ready to accept read-only connections".into(),
             3745,
             "process_pm_pmsignal",
         );
-        miscinit::AddToDataDirLockFile(LOCK_FILE_LINE_PM_STATUS, PM_STATUS_READY)?;
         statemachine::UpdatePMState(PMState::PM_HOT_STANDBY);
         with_pm(|pm| {
             pm.conns_allowed = true;
@@ -868,13 +873,16 @@ pub fn process_pm_child_exit() -> PgResult<()> {
 
             with_pm(|pm| pm.start_worker_needed = true);
 
+            // W102: persist the readiness line before announcing ready; FATAL
+            // on an unwritable/EIO postmaster.pid (before notify_ready) so the
+            // supervisor exits cleanly instead of staying live-but-unqueryable.
+            miscinit::AddToDataDirLockFileStrict(LOCK_FILE_LINE_PM_STATUS, PM_STATUS_READY)?;
             report(
                 LOG,
                 "database system is ready to accept connections".into(),
                 2345,
                 "process_pm_child_exit",
             );
-            miscinit::AddToDataDirLockFile(LOCK_FILE_LINE_PM_STATUS, PM_STATUS_READY)?;
             supervisor::notify_ready();
             continue;
         }

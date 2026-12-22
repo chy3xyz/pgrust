@@ -25,8 +25,8 @@ mod userid;
 pub use datadir::{checkDataDir, make_absolute_path, SetDataDir};
 pub use guard::SecContextGuard;
 pub use lockfile::{
-    AddToDataDirLockFile, CreateDataDirLockFile, CreateSocketLockFile, RecheckDataDirLockFile,
-    TouchSocketLockFiles, UnlinkLockFiles,
+    AddToDataDirLockFile, AddToDataDirLockFileStrict, CreateDataDirLockFile, CreateSocketLockFile,
+    RecheckDataDirLockFile, TouchSocketLockFiles, UnlinkLockFiles,
 };
 pub use preload::{
     process_shared_preload_libraries, process_shared_preload_libraries_done,
