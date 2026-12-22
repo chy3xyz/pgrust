@@ -14,17 +14,34 @@ validated source-SBOM attachment + provenance attestation steps to the
 workflow config (see [`sbom-validation.md`](sbom-validation.md) §9), still
 with no hosted run evidence.
 
-**W108 update (2026-12-23):** release packaging now stages
-`bin/pg_controldata` alongside `postgres`, `initdb`, and `psql`;
-`build_release.sh`, `.github/workflows/release.yml`,
-`assemble_release_assets.sh`, and `test_assemble_release_assets.sh` were
-updated and locally validated with synthetic fixture binaries/share only (no
-full `dist` build, no real release tarball rebuild, no hosted workflow run).
-All tarball measurements below are historical W57/W60 evidence from before
-`pg_controldata` was added (three binaries, 885 checksummed files) and are
-not measurements of the new four-binary tarball. The W57 tarballs also lack
-`bin/pg_controldata` and therefore cannot be validated by the updated
-`assemble_release_assets.sh` `BUILD_INFO.json` binaries/layout check.
+**W108/W117 update (2026-12-23):** release packaging now stages
+`bin/pg_controldata` (W108) and `bin/pg_checksums` (W117) alongside
+`postgres`, `initdb`, and `psql`; `build_release.sh`,
+`.github/workflows/release.yml`, `assemble_release_assets.sh`, and
+`test_assemble_release_assets.sh` were updated and locally validated with
+synthetic fixture binaries/share only (no full `dist` build, no real release
+tarball rebuild, no hosted workflow run). All tarball measurements below are
+historical W57/W60 evidence from before `pg_controldata` and `pg_checksums`
+were added (three binaries, 885 checksummed files) and are not measurements
+of the new five-binary tarball. The W57 tarballs also lack
+`bin/pg_controldata` and `bin/pg_checksums` and therefore cannot be validated
+by the updated `assemble_release_assets.sh` `BUILD_INFO.json`
+binaries/layout check.
+
+W117 local validation (2026-12-23): `bash -n` + `shellcheck` on
+`scripts/release/{build_release,assemble_release_assets,test_assemble_release_assets}.sh`,
+`actionlint` on `.github/workflows/release.yml`,
+`scripts/release/test_assemble_release_assets.sh` (including new negative
+cases for a `BUILD_INFO.json` missing `pg_checksums` in binaries/layout),
+synthetic `build_release.sh` packaging from temporary fixture binaries/share
+with a `--bin pg_checksums=PATH` override (verified tar listing, internal
+`SHA256SUMS`, `BUILD_INFO.json` binaries/layout, and `MANIFEST.txt`), and a
+missing-`pg_checksums` fixture rejected with
+`pg_checksums binary not found`. Also ran `scripts/ci/verify-all.sh --lane
+script-lint`, `check_doc_paths.py`, `security_ratchet.py --check`,
+`cargo test --locked --offline -p pg_checksums_cli` (24 tests), and
+`git diff --check`. No full `dist` build, no real tarball rebuild, and no
+hosted workflow run.
 
 Related documents:
 

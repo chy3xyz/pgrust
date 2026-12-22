@@ -173,10 +173,10 @@ suite checks the string/numeric agreement.
   (`crates/backend/utils/misc/guc_tables/src/tables.rs:1843`). Native
   PostgreSQL 18 `initdb` also defaults checksums on
   (`crates/postgres-18.6-reference/src/bin/initdb/initdb.c:167`). pgrust
-  provides a workspace `pg_checksums` CLI (`crates/bin/pg_checksums`; package
+  provides a `pg_checksums` CLI (`crates/bin/pg_checksums`; package
   `pg_checksums_cli`, built with `cargo build --locked -p pg_checksums_cli`)
-  for offline `--check`/`--enable`/`--disable`; it is not yet staged in
-  release tarballs (see §6 item 10).
+  for offline `--check`/`--enable`/`--disable`; it is staged as
+  `bin/pg_checksums` in release tarballs (W117; see §6 item 10).
 - UTF8 is the only accepted server encoding in v0.4; non-UTF8 databases are
   refused at `CREATE DATABASE` and connect time
   (`docs/design/carve-ratifications.md:362-393`). A stock PG 18 data directory
@@ -307,22 +307,21 @@ auxiliary versions before relying on the freeze contract.
 ### 2.6 Upgrade tooling present and absent
 
 - Release tarballs ship `bin/postgres`, `bin/initdb`, `bin/psql`,
-  `bin/pg_controldata`, and `share/` (W108 packaging contract in
-  `docs/release/process.md`, `scripts/release/build_release.sh`, and
-  `RELEASE_CHECKLIST.md`; the root `README.md` tool list predates the
-  `pg_controldata` addition). The repository Docker image retains official
+  `bin/pg_controldata`, `bin/pg_checksums`, and `share/` (W108/W117 packaging
+  contract in `docs/release/process.md`, `scripts/release/build_release.sh`,
+  and `RELEASE_CHECKLIST.md`; the root `README.md` tool list was updated in
+  W117). The repository Docker image retains official
   PG18 client tools for operators (`README.md:148-156`), while the Docker Hub
   image description says only `psql` remains as a C component (verify the
   image; `docs/runbooks/backup-restore-pitr.md:70-81`).
 - There is **no pgrust `pg_upgrade`**, `pg_ctl`, `pg_waldump`,
   `pg_basebackup`, `pg_verifybackup`, `pg_rewind`, `pg_dump`, or
-  `pg_restore` in the release artifacts. `pg_checksums` exists as a workspace
-  CLI (`crates/bin/pg_checksums`; package `pg_checksums_cli`) but is not yet
-  staged in release tarballs. `pg_controldata` was added to the release
-  tarball (W108) and is integrated into `preflight_upgrade.sh`;
-  `docs/production/GOALS.md:40-45` and
+  `pg_restore` in the release artifacts. `pg_checksums`
+  (`crates/bin/pg_checksums`; package `pg_checksums_cli`) was added to the
+  release tarball (W117), and `pg_controldata` was added in W108 (integrated
+  into `preflight_upgrade.sh`); `docs/production/GOALS.md:40-45` and
   `docs/runbooks/backup-restore-pitr.md:49-57` still list the pre-W108
-  tool set where they pin it by hand.
+  tool set where they pin it by hand. `pg_waldump` remains unshipped.
 - Binary-upgrade scaffolding exists in the server: postmaster/standalone `-b`
   sets `IsBinaryUpgrade` (`crates/backend/postmaster/postmaster/src/main_entry.rs:365`,
   `crates/backend/tcop/postgres/src/switches.rs:220-225`), a
@@ -615,7 +614,7 @@ General rules:
    extension `default_version`s (full vs minimal build feature gates), update
    paths, and downgrade stance; validate `pg_dump` restore when source and
    target default versions differ.
-10. **Offline verification tools (pg_controldata packaged + preflight CRC; workspace pg_checksums delivered; waldump/packaging remaining):**
+10. **Offline verification tools (pg_controldata + pg_checksums packaged; waldump remaining):**
     pgrust provides the read-only `pg_controldata` CLI
     (`crates/bin/pg_controldata`; package `pg_controldata_cli`), which
     validates control-file CRC and WAL segment size, prints PG18
@@ -634,13 +633,18 @@ General rules:
     fixture packaging run; a hosted release-tag run and a live preflight run
     against a real pgrust data directory with the packaged binary have not
     been executed here.
-    The workspace `pg_checksums` CLI (`crates/bin/pg_checksums`; package
+    The `pg_checksums` CLI (`crates/bin/pg_checksums`; package
     `pg_checksums_cli`, built with `cargo build --locked -p pg_checksums_cli`)
     implements PG18-compatible offline `--check` (default, read-only),
     `--enable`, `--disable`, `-D/--pgdata` or positional DATADIR/`PGDATA`,
     `-f/--filenode`, `-N/--no-sync`, `-P/--progress`, `-v/--verbose`,
     `--sync-method` (`fsync` only; `syncfs` is rejected explicitly), `-V/--version`,
-    and `-?/--help`. It validates `global/pg_control` through
+    and `-?/--help`. It is staged as `bin/pg_checksums` in release tarballs
+    (W117; `scripts/release/build_release.sh`, `.github/workflows/release.yml`,
+    `assemble_release_assets.sh`), with a fresh-cluster `pg_checksums --check`
+    smoke step added to the Linux/macOS build jobs (workflow config and
+    synthetic fixtures locally validated only). It validates
+    `global/pg_control` through
     `controldata_utils::get_controlfile` (CRC, version, block size, shutdown
     state, checksum-version rules), scans `global/`, `base/` and `pg_tblspc/`
     with PG18 skip/segment/segment-boundary rules, verifies or rewrites pages
@@ -654,11 +658,12 @@ General rules:
     cluster, and direct output/page/control comparison against PG18.7
     `pg_checksums` (help text follows the 18.6 reference; 18.7 adds a
     `--sync-method` help line). It has not been run against a pgrust
-    `initdb`/server data directory here and is not yet staged in release
-    tarballs. `pg_waldump` remains unshipped, and WAL-record verification is
-    still unavailable. Remaining: package/stage `bin/pg_checksums` in release
-    artifacts, validate `pg_checksums` on a pgrust data directory, and decide
-    whether to ship `pg_waldump`.
+    `initdb`/server data directory here; the release workflow now includes a
+    fresh-cluster `pg_checksums --check` smoke on the packaged binary, but the
+    hosted workflow has not run yet. `pg_waldump` remains unshipped, and
+    WAL-record verification is still unavailable. Remaining: validate
+    `pg_checksums` on a pgrust data directory in a hosted/full build run, and
+    decide whether to ship `pg_waldump`.
 11. **Cluster-wide logical upgrade:** per-database `pg_dump`/`pg_restore` does
     not restore roles/globals, tablespaces, database-level owners/ACLs/settings,
     replication slots/subscriptions, or cross-database snapshot consistency.

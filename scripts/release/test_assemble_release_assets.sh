@@ -105,8 +105,8 @@ for platform in linux-x86_64 linux-aarch64 macos-arm64; do
   "source_date_utc": "2026-12-22T00:00:00Z",
   "rustc": "rustc 1.96.0 (fixture)",
   "cargo": "cargo 1.96.0 (fixture)",
-  "binaries": ["postgres", "initdb", "psql", "pg_controldata"],
-  "layout": "bin/{postgres,initdb,psql,pg_controldata,share/}"
+  "binaries": ["postgres", "initdb", "psql", "pg_controldata", "pg_checksums"],
+  "layout": "bin/{postgres,initdb,psql,pg_controldata,pg_checksums,share/}"
 }
 EOF
 done
@@ -179,7 +179,7 @@ grep -q "$sbom_hash  pgrust-${VERSION}-source.cdx.json" "$DIST/SHA256SUMS"
 grep -q "source sbom: pgrust-${VERSION}-source.cdx.json  sha256=$sbom_hash" "$DIST/MANIFEST.txt"
 grep -q "cargo.lock: Cargo.lock  sha256=$lock_hash" "$DIST/MANIFEST.txt"
 grep -q "pgrust-${VERSION}-linux-x86_64.tar.gz  platform=linux-x86_64" "$DIST/MANIFEST.txt"
-grep -q "bin/{postgres,initdb,psql,pg_controldata,share/}" "$DIST/MANIFEST.txt"
+grep -q "bin/{postgres,initdb,psql,pg_controldata,pg_checksums,share/}" "$DIST/MANIFEST.txt"
 cp "$DIST/SHA256SUMS" "$TMP/SHA256SUMS.first"
 cp "$DIST/MANIFEST.txt" "$TMP/MANIFEST.first"
 
@@ -212,6 +212,12 @@ expect_fail "build info missing pg_controldata" run_assemble
 sed 's/,pg_controldata//' "$TMP/buildinfo.bak" \
     > "$DIST/pgrust-${VERSION}-macos-arm64.BUILD_INFO.json"
 expect_fail "build info layout missing pg_controldata" run_assemble
+sed 's/, "pg_checksums"//' "$TMP/buildinfo.bak" \
+    > "$DIST/pgrust-${VERSION}-macos-arm64.BUILD_INFO.json"
+expect_fail "build info missing pg_checksums" run_assemble
+sed 's/,pg_checksums//' "$TMP/buildinfo.bak" \
+    > "$DIST/pgrust-${VERSION}-macos-arm64.BUILD_INFO.json"
+expect_fail "build info layout missing pg_checksums" run_assemble
 cp "$TMP/buildinfo.bak" "$DIST/pgrust-${VERSION}-macos-arm64.BUILD_INFO.json"
 
 cp "$SBOM_DIR/pgrust-${VERSION}-source.cdx.json" "$TMP/sbom.bak"
