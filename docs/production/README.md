@@ -279,8 +279,9 @@ and the release/signing workflow still have no executed-run evidence here.
   suites, `gravity_decompose` 81 lib + 2 census + 7 histogram + 9 zero-alloc
   green). One unrelated pre-existing failure remains in
   `gravity_decompose_suite` (`procfacts_is_the_generators_output`: stale
-  rustfmt-expanded generated `src/effects/procfacts.rs` vs generator chunking);
-  ratchet baseline unchanged and green.
+  rustfmt-expanded generated `src/effects/procfacts.rs` vs generator chunking;
+  fixed immediately by formatting `gen/procfacts.py` output through `rustfmt`,
+  test passes); ratchet baseline unchanged and green.
 
 ## Follow-up workstreams (W13–W37)
 

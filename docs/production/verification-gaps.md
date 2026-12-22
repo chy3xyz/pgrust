@@ -980,9 +980,10 @@ not changed by W53.
   standalone + 150 suite; `gravity_lowerv4` 641; `gravity_hosts` 141 lib +
   suites; `gravity_decompose` 81 lib + 2 census + 7 histogram + 9 zero-alloc
   green. `gravity_decompose_suite` is 166 passed/1 ignored/1 failed:
-  `procfacts_is_the_generators_output` is a pre-existing unrelated stale
+  `procfacts_is_the_generators_output` was a pre-existing unrelated stale
   generated `src/effects/procfacts.rs` (rustfmt layout vs `gen/procfacts.py`
-  chunking) left untouched by W138. Clippy `--lib --no-deps -- -D warnings`
+  chunking), fixed immediately after W138 by running generator output through
+  `rustfmt --emit stdout` (test now passes). Clippy `--lib --no-deps -- -D warnings`
   on changed crates, `cargo metadata --locked --offline`, `git diff --check`,
   doc-path check and `security_ratchet.py --check` all pass; ratchet baseline
   unchanged.

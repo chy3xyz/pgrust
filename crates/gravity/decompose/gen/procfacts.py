@@ -22,6 +22,7 @@ Usage: procfacts.py            rewrite src/effects/procfacts.rs
        procfacts.py --check    exit 1 (naming the file) when src/effects/procfacts.rs differs from what it would write
        procfacts.py --selftest the BKI defaults over synthetic rows that omit each field"""
 import os
+import subprocess
 import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -256,8 +257,22 @@ def render(rows, orows, trows, arows, brows, drows, prows, xrows):
     return "\n".join(out) + "\n"
 
 
+def rustfmt(text):
+    proc = subprocess.run(
+        ["rustfmt", "--edition", "2021", "--emit", "stdout"],
+        input=text,
+        text=True,
+        capture_output=True,
+    )
+    if proc.returncode != 0:
+        sys.stderr.write("procfacts rustfmt failed:\n" + proc.stderr)
+        sys.exit(1)
+    return proc.stdout
+
+
 def generate():
-    return render(*tables(dat("pg_proc.dat"), dat("pg_operator.dat"), dat("pg_amop.dat"), dat("pg_opfamily.dat"), dat("pg_type.dat"), dat("pg_opclass.dat")))
+    text = render(*tables(dat("pg_proc.dat"), dat("pg_operator.dat"), dat("pg_amop.dat"), dat("pg_opfamily.dat"), dat("pg_type.dat"), dat("pg_opclass.dat")))
+    return rustfmt(text)
 
 
 def selftest():

@@ -885,7 +885,8 @@ soak/benchmark remain local Linux evidence only.
   histogram + 9 zero-alloc green, with `gravity_decompose_suite` 166 pass/1
   ignored and one unrelated pre-existing failure
   (`procfacts_is_the_generators_output`: rustfmt-expanded generated
-  `src/effects/procfacts.rs` vs generator chunking). Clippy
+  `src/effects/procfacts.rs` vs generator chunking; fixed immediately after
+  in the generator via pinned `rustfmt --emit stdout` and the test now passes). Clippy
   `--lib --no-deps -D warnings` on changed crates, fmt on changed files,
   metadata, diff check, doc paths and ratchet `--check` clean; baseline
   unchanged.
