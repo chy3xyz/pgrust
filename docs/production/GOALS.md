@@ -449,10 +449,15 @@ soak/benchmark remain local Linux evidence only.
   revalidated current artifact default-on 1.150 / 1.246 / 1.264 MB/conn at
   1k / 5k / 5k+64 vs opt-out 1.961 / 2.507 / 2.334, 0 errors, no consistent
   latency regression within shared-VM noise, `PGRUST_POOL_PEAK_RELEASE=1` no
-  gain (1.273), mimalloc 1.130; <=1 MB target still unmet (+0.15–0.26
-  MB/conn), 24-72h soak, fsync/power-loss lab, hosted release tag flow,
-  signing/SBOM/provenance, meta-command parity, and owner divergence rulings
-  remain open.
+  gain (1.273), mimalloc 1.130; **W128** cut MessageContext 64→16 KiB,
+  SysCacheShapeMemos/OpClassCache prealloc 64→8 and added a Linux zero-page
+  stack/TLS trim, measuring 1.0826 / 1.2031 / 1.2088 MB/conn at 1k / 5k /
+  5k+64 vs same-base HEAD 1.1571 / 1.2821 / 1.2750 (−0.075 / −0.079 / −0.066;
+  5k opt-out 2.0530; 0 errors/timeouts; no consistent latency regression in
+  interleaved 200/5k probes); <=1 MB target still unmet (+0.083 at 1k,
+  +0.203/+0.209 at 5k/5k+64), 24-72h soak, fsync/power-loss lab, hosted
+  release tag flow, signing/SBOM/provenance, meta-command parity, and owner
+  divergence rulings remain open.
 
 ### Item 6 security/quality status (W67–W73, 2026-12-22)
 
@@ -760,8 +765,14 @@ soak/benchmark remain local Linux evidence only.
   records exit 0).
 - **Memory floor:** W123 made `PGRUST_POOL_IDLE_TAIL` default-on on Linux
   Hearth with explicit opt-out; live 5k idle 1.246/1.247 MB/conn (opt-out
-  2.507), 5k+64 active 1.264 (opt-out 2.334), 1k idle 1.150, 0 errors/timeouts;
-  ≤1 MB/conn remains unmet (+0.15-0.26 MB/conn), 24-72h soak/isolated-host
+  2.507), 5k+64 active 1.264 (opt-out 2.334), 1k idle 1.150, 0 errors/timeouts.
+  W128 trimmed per-session MessageContext/SysCacheShapeMemos/OpClassCache
+  blocks and added a Linux zero-page stack/TLS trim: final **1.0826 / 1.2031 /
+  1.2088 MB/conn** vs same-base HEAD **1.1571 / 1.2821 / 1.2750** at 1k / 5k /
+  5k+64 (**−0.075 / −0.079 / −0.066 MB/conn**), 5k opt-out 2.0530, 0 errors/
+  timeouts, no consistent latency regression in interleaved 200/5k probes;
+  `pgrust: memctx` forest 413,704 → 330,624 B/conn. ≤1 MB/conn remains unmet
+  (+0.083 at 1k, +0.203/+0.209 at 5k/5k+64), 24-72h soak/isolated-host
   latency gate open.
 - **Replication:** W125 live Linux promotion drill PASS (`pg_promote` true,
   `pg_is_in_recovery=false`, timeline 1->2, post-promote writes, matching

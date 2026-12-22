@@ -33,6 +33,17 @@ latency regression (shared-VM noise caveat applies). The ≤1 MB/conn target is
 still **not met** (+0.15–0.26 MB/conn) and the 24–72h soak remains open. See
 “W123 follow-up: default-on adoption” below.
 
+**W128 context/cache/TLS follow-up (2026-12-23):** on the same branch base,
+conditional on the W123 default-on idle tail, W128 cuts per-session allocation
+and trims zero stack/TLS pages: final artifact **1.0826 / 1.2031 / 1.2088
+MB/conn** RSS (PSS 1.0821 / 1.2030 / 1.2086) at 1k idle / 5k idle / 5k+64
+active versus same-base HEAD control **1.1571 / 1.2821 / 1.2750** (**−0.075 /
+−0.079 / −0.066 MB/conn**), 0 errors/timeouts/cancels; opt-out
+`PGRUST_POOL_IDLE_TAIL=0` at 5k idle measured **2.0530** (default saves 0.850).
+Interleaved 200/5k reactivation probes show no consistent regression. ≤1
+MB/conn remains **not met** (+0.083/+0.203/+0.209 MB/conn over). See the W128
+section below.
+
 All “MB” values below are `KiB / 1024` (MiB), matching W45/W64 conventions.
 PSS is from `/proc/<pid>/smaps_rollup` summed over the pgrust crash-supervisor
 parent and server child; steady values are hold-phase medians.
@@ -363,6 +374,155 @@ outliers). The 200-connection probe is mixed and within shared-VM variance.
 This supports keeping default-on for Linux Hearth, but the absolute p99
 numbers here are not an isolated-host latency certification; repeat on a
 quiet dedicated Linux host and extend to 24–72h.
+
+## W128 follow-up: context/cache/TLS trimming (2026-12-23)
+
+Phase 3 W128 reduces the live per-backend floor left after W123 on the current
+branch base (`e1139df7bc`). This remains a shared-VM short-run container lab,
+**not** an isolated-host p99 certification or a 24–72h soak.
+
+### Code changes and tests
+
+- `crates/backend/tcop/postgres/src/main_loop.rs`: MessageContext's
+  per-session first block 64 KiB → 16 KiB (1,040 B live at idle; the
+  multi-statement O(N + len) session test still passes).
+- `crates/backend/utils/cache/cache_syscache/src/projections.rs`: the four
+  `SysCacheShapeMemos` maps preallocate capacity 8 instead of 64 (grow on
+  demand).
+- `crates/backend/utils/cache/relcache_build/src/index.rs`: `OpClassCache`
+  capacity 8 instead of 64.
+- `crates/_support/pagegive/src/lib.rs`: new Linux
+  `release_zeroed_stack_pages()` scans the top 256 KiB of the calling
+  thread's stack mapping with `mincore`, checks each resident page for
+  all-zero bytes, blocks maskable signals while checking/releasing, and
+  `MADV_DONTNEED`s contiguous zero runs via the existing `give_back_stack`
+  split path. Zero TLS/stack pages read back as zero after release, so
+  zero-initialized TLS and untouched stack keep their semantics; live frames,
+  TCB/DTV, initialized/nonzero pages and the pinned lowest stack page are
+  never touched, and nonresident pages are not faulted just to inspect them.
+  `crates/backend/postmaster/launch_backend/src/lib.rs` calls it once at each
+  of its five child-thread spawn sites. The `name_allocator`/`name_pool`
+  prctl wrapper was shared so the crate's unsafe-token count stays flat
+  (security ratchet unchanged).
+- Tests: `pagegive` lib 9 passed including new
+  `release_zeroed_stack_pages_keeps_live_tls_and_zero_tls_semantics`;
+  `cache_syscache` lib 14 passed; `relcache_build` lib 10 passed;
+  `postgres` targeted session test
+  `simple_query_multi_statement_message_does_not_retain_n_times_len` passed;
+  `launch_backend` lib 27 passed; targeted `cargo clippy --profile
+  fast-profile` for pagegive/launch_backend/cache_syscache/relcache_build/
+  postgres passed; `scripts/ci/verify-all.sh --lane
+  {doc-paths,script-lint,security-ratchet}` all passed (ratchet unchanged,
+  no baseline edit needed).
+
+### Artifact and exact commands
+
+Final W128 artifact outside the repo at
+`/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w128-mem/bin-final/` (container
+`rust:1.96-bookworm`, Rust 1.96.0; `cargo build --locked --profile
+fast-profile -p main_main -p initdb -p psql -j 12`, 77 s). SHA-256: `postgres`
+`29c09c0a1beba444f9876d1b4cdb5cff9cbfcedff0ea09effd5ee21d95fa0ffa`,
+`initdb` `3466cc16ca00930acc2ceeb735a82e379f1f61ff1c0490405ccb58cabbdf18e6`,
+`psql` `6f227769604a157a556ad1a96635f1ff5d9214c077d3a57abd42d8c552848f6a`.
+Same-base HEAD control (`e1139df7bc`, stashed W128 changes, same build command)
+is `bin-head/postgres` SHA-256
+`1a015ccc55e0508f8e2fff46e3971be9f96b6d2c1fc57434e3da66743b646217`;
+historical W123 artifact measured in the same lab was `bin-baseline/postgres`
+`0db53722eecfe734f811b990a79f209328cdf7ee8773bc3204ff73443fe47438`.
+
+```bash
+# Build container: worktree mounted read-only at /repo, artifact at /artifacts.
+docker exec w128-build bash -c '
+  export RUSTUP_TOOLCHAIN=1.96.0; cd /repo
+  cargo build --locked --profile fast-profile -p main_main -p initdb -p psql -j 12'
+# Per leg (fresh initdb/server, same config/ulimits/sysctls as W123/W66):
+docker exec --user lab w128-lab bash /artifacts/run_leg_container.sh   <LEG> <IDLE> <ACTIVE> <HOLD> "<EXTRA_ENV>"
+# Latency probe (fresh server per probe, idle_passivate_timeout=60):
+docker exec --user lab w128-lab bash /artifacts/run_latency_container.sh   <NAME> 200 3 8 60 ""          # and: <NAME> 5000 2 12 60 ""
+```
+
+### Soak results (final artifact vs same-base HEAD control)
+
+| Leg (hold, sample) | Baseline RSS / PSS (MB) | Peak RSS / PSS (MB) | Hold-median RSS / PSS (MB) | End RSS / PSS (MB) | Steady MB/conn RSS / PSS | Peak-delta MB/conn | Threads | Errors / timeouts / cancels |
+|---|---|---|---|---|---|---|---|---|
+| HEAD 1k idle (30s, 2s) | 437.96 / 408.94 | 1711.54 / 1681.99 | 1595.11 / 1565.56 | 1053.33 / 1024.01 | **1.1571 / 1.1566** | 1.2736 | 49→1049→49 | 0 / 0 / 0 |
+| **W128 final 1k idle** (30s, 2s) | 435.55 / 406.27 | 1670.52 / 1640.73 | 1518.17 / 1488.38 | 1198.09 / 1168.59 | **1.0826 / 1.0821** | 1.2350 | 49→1049→49 | 0 / 0 / 0 |
+| HEAD 5k idle (75s, 2s) | 442.91 / 413.88 | 8324.07 / 8294.72 | 6853.55 / 6823.76 | 5439.63 / 5410.56 | **1.2821 / 1.2820** | 1.5762 | 49→5049→49 | 0 / 0 / 0 |
+| **W128 final 5k idle** (75s, 2s) | 435.75 / 406.48 | 8832.22 / 8802.62 | 6451.23 / 6421.25 | 5154.06 / 5124.93 | **1.2031 / 1.2030** | 1.6793 | 49→5049→49 | 0 / 0 / 0 |
+| HEAD 5k+64 active (45s, 2s) | 442.79 / 413.77 | 7786.28 / 7747.79* | 6899.24 / 6869.22 | 4910.63 / 4881.52 | **1.2750 / 1.2748** | 1.4501* | 49→5113→49 | 0 / 0 / 0 |
+| **W128 final 5k+64 active** (45s, 2s) | 436.50 / 407.27 | 7318.54 / 7081.56 | 6557.94 / 6527.76 | 5236.30 / 5207.04 | **1.2088 / 1.2086** | 1.3590 | 49→5113→49 | 0 / 0 / 0 |
+| W128 final `PGRUST_POOL_IDLE_TAIL=0`, 5k idle (75s, 2s) | 435.52 / 406.31 | 14525.63 / 14496.11 | 10700.73 / 10670.85 | 9506.18 / 9476.96 | **2.0530 / 2.0529** | 2.8180 | 49→5049→49 | 0 / 0 / 0 |
+
+\*The HEAD 5k+64 peak sample was taken during the connection ramp (4,880
+threads / 4,889 connections); hold samples reached the full 5,113 threads /
+5,064 connections. Peak deltas are therefore not directly comparable for that
+row; steady hold medians are. All legs: `server_alive=1`, `activity_ok=1`,
+`admission_stats_ok=1`, `sampler_errors_total=0`, `server_errors_total=0`,
+`query_cancels_total=0`, `conns_admission_waiting=0`, full connection targets
+(1,000 / 5,000 / 5,064), 0 passivation lines (warmed floor, timeout 60), and
+only the expected shutdown `FATAL: terminating connection due to administrator
+command` in server logs.
+
+- **Paired W128 saving vs same-base HEAD:** **−0.0745 MB/conn** at 1k idle,
+  **−0.0790 MB/conn** at 5k idle (~395 MB total), **−0.0662 MB/conn** at
+  5k+64 active (~335 MB total); PSS deltas are identical within 0.001
+  MB/conn. The historical W123 artifact rerun in the same lab measured
+  1.1509 / 1.2832 / 1.2572 MB/conn, consistent with the HEAD control
+  (run-to-run shared-VM drift ~±0.04 MB/conn).
+- **Context census at 500 idle connections** (`pgrust: memctx` on final
+  artifact): forest grand total **330,624 B/conn** vs W64 baseline
+  **413,704 B/conn** (−83,080 B/conn); process-wide context blocks
+  209,651,360 → 168,111,360 B; MessageContext 16,384 B (used 1,040),
+  SysCacheShapeMemos 8,192 B (used 1,760), OpClassCache 8,192 B (used 1,176).
+  New backend thread stack VMAs measured 188 KiB resident vs 192 KiB baseline
+  (4 KiB/conn saved after full connection init; baseline worker threads dropped
+  192→176 KiB). The 500-conn probe steady delta was 1.0094 MB/conn.
+- **Opt-out/default pair on final artifact:** 5k idle `=0` 2.0530 vs default
+  1.2031 MB/conn (saving **0.850 MB/conn**, 41%); all 0 errors/timeouts.
+- **Target verdict:** ≤1 MB/conn still **NOT met**. Final default leaves
+  **+0.083 MB/conn** at 1k, **+0.203 MB/conn** at 5k idle (~1.0 GB total),
+  and **+0.209 MB/conn** at 5k+64 active (~1.06 GB total). The analyzer keeps
+  its honest FAIL on `per_connection_memory` and `rss_slope`.
+
+### Reactivation latency (interleaved same-time pairs, HEAD vs final)
+
+Fresh server per probe, `idle_passivate_timeout=60`; each row is one probe
+run against the active artifact. All probes: 0 errors, 0 passivation lines,
+only expected shutdown FATAL. Host load varied over the session (earlier
+200-conn probes varied 3–13 ms across runs on both binaries), so only
+contemporaneous HEAD/final pairs are reported.
+
+| Probe (conns, idle, cycles) | Variant / run | p50 (ms) | p95 (ms) | p99 (ms) | max (ms) | Errors |
+|---|---|---|---|---|---|---|
+| 200, 8s, 3 cycles | HEAD run 1 | 12.419 / 11.571 / 11.301 | 16.698 / 15.788 / 16.373 | 17.133 / 16.165 / 16.717 | 18.133 / 16.435 / 17.505 | 0 |
+| 200, 8s, 3 cycles | final run 1 | 12.462 / 11.177 / 12.251 | 17.134 / 15.655 / 14.988 | 17.516 / 16.032 / 15.285 | 18.620 / 17.356 / 15.960 | 0 |
+| 200, 8s, 3 cycles | HEAD run 2 | 11.891 / 12.889 / 12.171 | 16.145 / 17.235 / 17.543 | 16.978 / 18.271 / 17.897 | 17.232 / 18.552 / 18.717 | 0 |
+| 200, 8s, 3 cycles | final run 2 | 12.127 / 11.150 / 11.668 | 16.617 / 15.284 / 15.708 | 17.317 / 15.668 / 16.139 | 17.557 / 15.870 / 16.968 | 0 |
+| 5,000, 12s, 2 cycles | HEAD run 1 | 106.721 / 77.318 | 144.473 / 104.019 | 149.224 / 106.995 | 150.897 / 107.925 | 0 |
+| 5,000, 12s, 2 cycles | final run 1 | 93.991 / 72.620 | 118.029 / 93.925 | 123.088 / 96.268 | 125.133 / 97.235 | 0 |
+| 5,000, 12s, 2 cycles | HEAD run 2 | 99.292 / 71.228 | 126.809 / 93.394 | 131.869 / 95.921 | 134.375 / 96.922 | 0 |
+| 5,000, 12s, 2 cycles | final run 2 | 106.258 / 75.230 | 133.145 / 96.784 | 139.678 / 99.614 | 142.913 / 100.973 | 0 |
+
+Interpretation: **no consistent reactivation-latency regression**. The
+200-connection pairs are within ~1 ms p50 and ~1 ms p99; the 5k bulk-wake
+pairs are mixed (final faster in run 1, slightly slower in run 2) within
+shared-VM variance of ±10–20 ms. 5k wake RTT remains dominated by simultaneous
+loopback wake contention and is not an isolated-host p99 certification.
+
+### Remaining gap and next steps
+
+At the final 5k idle floor (1.2031 MB/conn), the remaining ~0.20 MB/conn gap
+to ≤1 MB/conn is still dominated by: relcache/catcache context blocks (~97 +
+50 KB), relcache global-heap entries (~122 KB/conn warmed, ~19 KB
+passivated), ~188 KiB thread stack/TLS per backend, and ~0.44–0.56 MB/conn
+residual page-pool/allocator geometry. Recommended next: (a) re-run
+`PGRUST_ALLOCATOR=mimalloc` with W128 changes (context reductions are
+allocator-independent and may combine with mimalloc's lower retention);
+(b) attack relcache/catcache preload/context slack and the residual pool
+geometry with measurements; (c) run the 24–72h soak and isolated-host p99
+gates. Caveats unchanged from W123: fast-profile arm64 artifact, 30–75 s
+holds, shared 18-CPU VM, loopback clients, warmed floor (no passivation in
+soak legs), `SELECT 1` idle/active workload only, and no 24–72h drift claim.
 
 ## Recommendation and caveats
 

@@ -281,7 +281,11 @@ fn lookup_opclass_info(opc: Oid, amsupport: usize) -> PgResult<OpClassEnt> {
                 #[allow(clippy::drop_non_drop)]
                 let _ = OPCLASS_CACHE.try_with(|c| drop(c.borrow_mut().take()));
             }));
-            ManuallyDrop::new(PgHashMap::with_capacity_in(64, mcx))
+            // W128: a 64-entry preallocation is mostly cold on idle sessions; match the
+            // SysCacheShapeMemos sizing and grow on demand.
+            // W128: a 64-entry preallocation is mostly cold on idle sessions; match the
+            // SysCacheShapeMemos sizing and grow on demand.
+            ManuallyDrop::new(PgHashMap::with_capacity_in(8, mcx))
         });
         m.insert(opc, ent);
     });

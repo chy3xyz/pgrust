@@ -37,10 +37,11 @@ const EOF: i32 = pqcomm::EOF;
 const PQ_SMALL_MESSAGE_LIMIT: i32 = 10000;
 const PQ_LARGE_MESSAGE_LIMIT: i32 = 0x3fffffff - 1; /* MaxAllocSize - 1 */
 
-// MessageContext's first block (C: ALLOCSET_DEFAULT_INITSIZE, 8 kB). It is kept across the
-// per-message reset, so it is sized to hold a short statement's parse, analysis and plan: such a
-// message then takes and frees no block.
-const MESSAGE_CONTEXT_INIT_SIZE: usize = 64 * 1024;
+// MessageContext's first block: kept across the per-message reset and sized for a short
+// statement's parse, analysis and plan. W128 measured the idle floor of the previous 64 KiB
+// block (1,040 B live at idle) and cut the keeper to 16 KiB: a short message still takes and
+// frees no block, while the per-idle-session block slack drops by 48 KiB.
+const MESSAGE_CONTEXT_INIT_SIZE: usize = 16 * 1024;
 
 fn SocketBackend(in_buf: &mut StringInfo<'_>) -> PgResult<i32> {
     // HOLD_CANCEL_INTERRUPTS() ... RESUME_CANCEL_INTERRUPTS(): a query cancel

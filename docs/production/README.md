@@ -185,7 +185,7 @@ and the release/signing workflow still have no executed-run evidence here.
   `systemd-analyze security` 4.1 OK), SIGKILL restart/start-limit recovery,
   and core dump capture after fixing unit `WorkingDirectory=/var/lib/pgrust`
   (`docs/production/systemd-live-results.md`).
-- **Memory reduction (W64/W66/W123):** Linux 5k connections with
+- **Memory reduction (W64/W66/W123/W128):** Linux 5k connections with
   `PGRUST_POOL_IDLE_TAIL` reduced steady memory from 2.31 to **1.238
   MB/conn** (5k+64 active 1.246 MB/conn, 0 errors, reactivation latency
   unchanged within noise); **W123 made it default ON for Linux Hearth**
@@ -193,9 +193,17 @@ and the release/signing workflow still have no executed-run evidence here.
   ignores it) and revalidated default-on **1.150 / 1.246 / 1.264 MB/conn** at
   1k / 5k / 5k+64 vs explicit opt-out **1.961 / 2.507 / 2.334 MB/conn** with
   0 errors and no consistent latency regression within shared-VM noise.
+  **W128** trimmed MessageContext 64→16 KiB,
+  SysCacheShapeMemos/OpClassCache preallocations 64→8, and added a Linux
+  zero-page stack/TLS trim at spawn: final **1.0826 / 1.2031 / 1.2088
+  MB/conn** at 1k / 5k / 5k+64 vs same-base HEAD **1.1571 / 1.2821 / 1.2750**
+  (−0.075 / −0.079 / −0.066; 5k opt-out 2.0530; 0 errors/timeouts, no
+  consistent latency regression in interleaved 200/5k probes; context forest
+  413,704 → 330,624 B/conn).
   `PGRUST_ALLOCATOR=mimalloc` reproduced **1.128–1.130 MB/conn** (5k idle);
-  ≤1 MB/conn target still not met (+0.15–0.26 MB/conn over) and 24–72h soak
-  open. Evidence: `deploy/systemd/pgrust.env.example`,
+  ≤1 MB/conn target still not met (+0.083 at 1k, +0.203/+0.209 MB/conn at
+  5k/5k+64 over) and 24–72h soak open. Evidence:
+  `deploy/systemd/pgrust.env.example`,
   `docs/production/connection-memory-analysis.md`,
   `docs/production/idletail-5k-results.md`.
 - **psql format parity (W62/W65):** HTML, asciidoc, latex, latex-longtable,

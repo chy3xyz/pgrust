@@ -34,6 +34,17 @@ not improve default-on (1.273). The ≤1 MB/conn target remains **NOT met**
 (+0.15–0.26 MB/conn over), and the 24–72h soak remains open. Exact commands and
 legs are in `docs/production/idletail-5k-results.md`.
 
+**W128 follow-up:** per-session context/cache/TLS trimming on the current
+branch base (`e1139df7bc`) measured **1.0826 / 1.2031 / 1.2088 MB/conn**
+RSS/PSS at 1k idle / 5k idle / 5k+64 active versus same-base HEAD control
+**1.1571 / 1.2821 / 1.2750** (−0.075 / −0.079 / −0.066 MB/conn), all 0
+errors/timeouts/cancels; 5k opt-out `PGRUST_POOL_IDLE_TAIL=0` measured
+**2.0530** (final default saves 0.850). `pgrust: memctx` context forest fell
+413,704 → 330,624 B/conn and backend thread stack VMAs 192 → 188 KiB/conn.
+≤1 MB/conn still **not met** (+0.083–0.209 MB/conn); interleaved latency probes
+show no consistent regression, 24–72h soak remains open. Details in the W128
+section of [`idletail-5k-results.md`](idletail-5k-results.md).
+
 All three clean legs kept the server alive with zero client errors, zero
 admission-queue timeouts, zero server errors and zero query cancels, reached
 their full connection targets (1,000 / 5,000 / 5,064) on Linux, and produced
@@ -261,9 +272,12 @@ Additional per-leg details:
   **1.889 MB/conn** at 1k idle, **2.308 MB/conn** at 5k idle and **2.331
   MB/conn** at 5k idle + 64 active on steady RSS and PSS (~1.9–2.3× the
   target), with peak-delta 2.73–2.76 MB/conn. With W123 default-on idletail
-  the current artifact improves to **1.150 / 1.246 / 1.264 MB/conn** but still
-  exceeds target by 0.15–0.26 MB/conn. Report this as a measured gap, not a
-  pass; do not raise `--max-mb-per-conn` to make it green.
+  the artifact improved to **1.150 / 1.246 / 1.264 MB/conn**; W128 further
+  measured **1.0826 / 1.2031 / 1.2088 MB/conn** against same-base HEAD
+  **1.1571 / 1.2821 / 1.2750** (−0.075 / −0.079 / −0.066), still **+0.083**
+  at 1k and **+0.203 / +0.209 MB/conn** over target at 5k / 5k+64. Report
+  this as a measured gap, not a pass; do not raise `--max-mb-per-conn` to
+  make it green.
 - **5k connection liveness on Linux: confirmed for these short legs.** 5,000
   idle and 5,000+64 active connections were accepted on one server process
   (one thread per connection), alive, with zero client/server errors, zero

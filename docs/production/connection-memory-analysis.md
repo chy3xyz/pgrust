@@ -44,6 +44,19 @@ default-on (1.273). ≤1 MB/conn is still **not met** (+0.15–0.26 MB/conn over
 the 24–72h soak and isolated-host p99 gate remain open. Details and exact
 commands are in the W123 section of [`idletail-5k-results.md`](idletail-5k-results.md).
 
+**W128 context/cache/TLS follow-up:** on the current branch base, three
+per-session allocation cuts measured **1.0826 / 1.2031 / 1.2088 MB/conn** at
+1k idle / 5k idle / 5k+64 active versus same-base HEAD control **1.1571 /
+1.2821 / 1.2750** (**−0.075 / −0.079 / −0.066 MB/conn**), all 0 errors/
+timeouts/cancels and no consistent reactivation-latency regression in
+interleaved 200/5k probes; 5k opt-out `PGRUST_POOL_IDLE_TAIL=0` was 2.0530
+MB/conn (final default saves 0.850). The `pgrust: memctx` context forest
+dropped **413,704 → 330,624 B/conn** (−83,080 B: MessageContext 64→16 KiB,
+SysCacheShapeMemos 32→8 KiB, OpClassCache 17.5→8 KiB) and the new Linux
+zero-page stack/TLS trim saves a measured 4 KiB/conn after full backend init.
+≤1 MB/conn is still **not met** (+0.083 / +0.203 / +0.209 MB/conn over);
+details are in the W128 section of [`idletail-5k-results.md`](idletail-5k-results.md).
+
 All "MB" values below are `KiB / 1024` (MiB), matching the W45 analyzer
 convention. Raw kernel units are KiB.
 
@@ -337,6 +350,47 @@ does not by itself separate Hearth's free runs from live heap and its
 `thread_stacks` term is explicitly unmeasured; the `pgrust: memctx` + smaps
 probe is the direct decomposition used above.
 
+## W128 follow-up: per-session context/cache/TLS trimming (2026-12-23)
+
+W128 targets the live per-backend estate left after W123's default-on
+`PGRUST_POOL_IDLE_TAIL`:
+
+- `crates/backend/tcop/postgres/src/main_loop.rs`: MessageContext's
+  per-session keeper block 64 KiB → 16 KiB (1,040 B live at idle; the W128
+  session test still holds a multi-statement message O(N + len)).
+- `crates/backend/utils/cache/cache_syscache/src/projections.rs`: the four
+  `SysCacheShapeMemos` maps preallocate 8 entries instead of 64 (they grow on
+  demand), cutting that root's idle footprint 32,768 → 8,192 B.
+- `crates/backend/utils/cache/relcache_build/src/index.rs`: `OpClassCache`
+  preallocates 8 entries instead of 64 (17,544 → 8,192 B).
+- `crates/_support/pagegive/src/lib.rs` +
+  `crates/backend/postmaster/launch_backend/src/lib.rs`: new Linux
+  `release_zeroed_stack_pages()` runs at each spawned child thread's top
+  256 KiB stack/TLS window; after `mincore` residency filtering it
+  `MADV_DONTNEED`s only all-zero private pages (via the existing
+  `give_back_stack` split path) with signals blocked, preserving live frames,
+  TCB/DTV, initialized TLS, and all-zero-read-as-zero semantics. Nonzero pages
+  and the pinned lowest stack page are untouched; nonresident pages are not
+  faulted just to test them. A new `pagegive` unit test verifies live TLS and
+  zero-TLS semantics across the call. Measured effect is modest (188 vs
+  192 KiB per new backend stack VMA after full connection init, 176 vs 192 KiB
+  on baseline workers), because backend bootstrap touches most of the static
+  TLS block, so this is not presented as a large floor win.
+
+`pgrust: memctx` at 500 idle connections (fresh server, `SELECT 1;`, 12 s
+settle): context forest grand total **413,704 → 330,624 B/conn** and
+process-wide context blocks **209,651,360 → 168,111,360 B** (−83,080 B/conn);
+the three affected roots read MessageContext 16,384 B (used 1,040),
+SysCacheShapeMemos 8,192 B (used 1,760), OpClassCache 8,192 B (used 1,176);
+relcache global heap (122,320 B) and the two CacheMemoryContext roots
+(97,280 + 49,672 B) are unchanged. Live 1k/5k/5k+64 soak comparisons against
+the same-base HEAD binary and opt-out numbers are in the W128 section of
+[`idletail-5k-results.md`](idletail-5k-results.md). At 500 the probe delta was
+1.0094 MB/conn on the final artifact. The ≤1 MB/conn target is still unmet at
+1k/5k (+0.083/+0.203 MB/conn measured); remaining gap is dominated by the
+relcache/catcache roots plus ~0.44–0.56 MB/conn residual pool/allocator
+geometry and ~0.19 MB/conn thread stack/TLS blocks.
+
 ## Conclusions
 
 1. **The per-connection floor is dominated by Hearth retained pool pages, not
@@ -372,10 +426,12 @@ probe is the direct decomposition used above.
    difference (with build-profile/hold/maxconn caveats).
 5. **Remaining gap to ≤1 MB/conn after idletail/mimalloc is ~0.1–0.2 MB/conn**
    at 500 connections: ~0.19 MB/conn thread stacks + ~0.55 MB/conn live
-   contexts + ~0.35–0.45 MB/conn residual allocator/overhead. Active query
-   loops add ~2.1 MB per active connection while running (same pool
-   mechanism); a sort statement adds ~25 MB transiently and retains ~19 MB
-   past 1.5 s.
+   contexts + ~0.35–0.45 MB/conn residual allocator/overhead. W128 cut the
+   measured 1k/5k floor by a further ~0.07–0.08 MB/conn (context forest
+   −83 KB/conn, stack/TLS −4 KB/conn), leaving ~+0.083/+0.203 MB/conn at the
+   1k/5k final artifact. Active query loops add ~2.1 MB per active connection
+   while running (same pool mechanism); a sort statement adds ~25 MB
+   transiently and retains ~19 MB past 1.5 s.
 
 ## Prioritized recommendations and next steps
 
