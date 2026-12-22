@@ -19,23 +19,53 @@ line. The threat model and known limitations are documented in
 [`docs/security/threat-model.md`](docs/security/threat-model.md), and operator
 guidance is in [`docs/security/hardening.md`](docs/security/hardening.md).
 
+## Security posture (2026-12-22)
+
+pgrust remains `v0.4-beta` and is not production-supported. Recent
+security-relevant work includes fixes for `atanh(NaN)`/EXPLAIN reporting (W32),
+the debug `leader_tls` false positive (W38), the D1018 join lowerer refusal
+(W39), and the JSON stack-depth error class (W40); real privileged-container
+`ENOSPC`/`EIO` fault drills (W44); systemd hardening and core-dump path fixes
+validated under real systemd (W63); and an online dependency audit that is
+green for `cargo-deny` 0.22.3 and `cargo-audit` 0.23.0 as of W52. The static
+`unsafe`/panic ratchet is active (`docs/security/ratchet.md`), and the
+external-audit evidence package is
+[`docs/security/audit-readiness.md`](docs/security/audit-readiness.md).
+
+Known open gaps include: no external security audit yet (a GA requirement);
+no macOS Developer ID signing/notarization; no validated SBOM artifact or
+signed provenance; no dedicated security mailbox yet; no live
+sanitizer/Miri/fuzzing gate in this tree (parallel work in progress is not
+assumed complete); and `fsync`/power-loss fault injection still requires a
+dedicated VM/hardware lab. Details, evidence, and audit blockers are tracked
+in the audit-readiness index and
+[`docs/release/supply-chain-baseline.md`](docs/release/supply-chain-baseline.md).
+
 ## Reporting a vulnerability
 
 **Do not open a public GitHub issue, pull request, or discussion for a
 suspected vulnerability.** Public disclosure before a fix or agreed timeline
 may put users at risk.
 
-1. **Preferred channel:** use GitHub private vulnerability reporting
-   ("Report a vulnerability" on the repository's Security tab).
-   TODO (before public release): confirm the canonical upstream repository and
-   enable private vulnerability reporting in its GitHub settings; replace this
-   placeholder with the final URL.
-2. **Maintainer contact placeholder:**
-   `[TODO: designate and publish a monitored security contact / mailbox before
-   relying on this policy]`. The general contact details in `README.md` are not
-   designated or confirmed as a security-reporting channel. Update this line
-   before publishing or announcing the policy; do not send secrets to an
-   unverified address.
+The canonical upstream repository is
+<https://github.com/chy3xyz/pgrust> (public; default branch `main`).
+
+1. **Preferred channel — GitHub private vulnerability reporting:** use
+   "Report a vulnerability" on the repository's Security tab at
+   <https://github.com/chy3xyz/pgrust/security/advisories/new> (available when
+   private vulnerability reporting is enabled in the repository's GitHub
+   settings; maintainers must keep it enabled and monitored).
+2. **If private reporting is unavailable:** do not open a public GitHub issue,
+   pull request, or discussion with vulnerability details. Open a minimal
+   public issue without exploit details asking the maintainers to enable
+   private reporting or establish a private channel, or contact the maintainers
+   through the project channels listed in [`README.md`](README.md), and share
+   details only after a private channel is confirmed.
+3. **Security contact status:** no dedicated security mailbox is published yet.
+   GitHub private vulnerability reporting is the designated intake path and
+   the maintainers will coordinate triage and a private channel from there.
+   Before GA, the project will publish a monitored security contact and update
+   this policy; do not send secrets to an unverified address in the meantime.
 
 If you are unsure whether an issue is security-relevant, report it privately
 first. We will help route it.
@@ -202,6 +232,14 @@ immediately.
   trust boundaries, threats, gaps, and roadmap.
 - [`docs/security/hardening.md`](docs/security/hardening.md) — operator
   hardening checklist, audit commands, and known limitations.
+- [`docs/security/audit-readiness.md`](docs/security/audit-readiness.md) —
+  external security-audit scope, inputs, evidence index, known gaps, and
+  maintainer checklist.
+- [`docs/security/ratchet.md`](docs/security/ratchet.md) — static
+  `unsafe`/panic lint ratchet and baseline snapshot.
+- [`docs/release/supply-chain-baseline.md`](docs/release/supply-chain-baseline.md)
+  — online dependency-audit baseline, green W52 re-run, and SBOM/signing/
+  provenance plan.
 - [`deploy/security/pg_hba.conf.template`](deploy/security/pg_hba.conf.template)
   — hardened host-based authentication template.
 - [`deploy/security/postgresql.hardening.conf`](deploy/security/postgresql.hardening.conf)

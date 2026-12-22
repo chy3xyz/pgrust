@@ -6,7 +6,13 @@ It accompanies:
 
 - [`SECURITY.md`](../../SECURITY.md) — disclosure policy and response expectations.
 - [`docs/security/threat-model.md`](threat-model.md) — assets, trust boundaries,
-  and threats specific to pgrust's architecture.
+  and threats specific to pgrust's architecture (see its 2026-12-22 status
+  update for remediated and still-open items).
+- [`docs/security/audit-readiness.md`](audit-readiness.md) — external
+  security-audit scope/inputs, evidence index, known gaps, and maintainer
+  checklist.
+- [`docs/security/ratchet.md`](ratchet.md) — active static `unsafe`/panic lint
+  ratchet and baseline snapshot.
 - [`deploy/security/postgresql.hardening.conf`](../../deploy/security/postgresql.hardening.conf)
   — conservative `postgresql.conf` template.
 - [`deploy/security/pg_hba.conf.template`](../../deploy/security/pg_hba.conf.template)
@@ -19,13 +25,15 @@ It accompanies:
 
 > **Version reality check.** The project does not recommend production use yet
 > (`README.md`, "Status"). There is no supported/LTS version, no external
-> security audit, no signed/notarized release automation, and no native
-> `pg_dump`/`pg_basebackup`/`pg_upgrade` tooling in the release tarball. Treat
-> everything below as a hardening baseline for evaluation and the
-> read-only analytical replica wedge, not as a certification. Related
-> production-readiness scaffolding (W1–W12) is indexed in
-> [`docs/production/README.md`](../production/README.md); live validation of
-> those paths is still outstanding.
+> security audit, no signed/notarized release automation, no validated SBOM/
+> provenance artifact, and no native `pg_dump`/`pg_basebackup`/`pg_upgrade`
+> tooling in the release tarball. Treat everything below as a hardening
+> baseline for evaluation and the read-only analytical replica wedge, not as a
+> certification. Related production-readiness scaffolding (W1–W12) is indexed
+> in [`docs/production/README.md`](../production/README.md); the external-audit
+> package and residual gaps are in
+> [`docs/security/audit-readiness.md`](audit-readiness.md), and live validation
+> of the remaining paths is still outstanding.
 
 ## 1. Deployment checklist
 
@@ -164,19 +172,29 @@ It accompanies:
   `zstd-safe 7.4.2` / `zstd-sys 2.2.0`, `wasmtime 48.0.12`, `rustix 1.1.6`,
   `serde` family `1.0.230`, and `pin-project-lite 0.2.19`, with no advisory
   ignores added; the full online audit is green (0 vulnerabilities, 0
-  warnings, 0 yanked). Do not add ignores to silence future advisories.
-  Re-run with `scripts/release/supply_chain_audit.sh` (Docker default) or
+  warnings, 0 yanked). Do not add ignores to silence future advisories. W54
+  wired pinned fail-closed online audit gates into the release and
+  weekly/manual workflows; a hosted `Supply chain audit` run is recorded green
+  in [`docs/production/README.md`](../production/README.md), while the tagged
+  release workflow itself remains unexecuted. SBOM attachment, provenance,
+  signing, and notarization remain TODO/GA blockers. Re-run with
+  `scripts/release/supply_chain_audit.sh` (Docker default) or
   `scripts/release/supply_chain_audit.sh --local` with local tools. See
   `deny.toml` header and the baseline report for exact IDs, remediation
   commands, and the SBOM/signing/provenance plan.
 - [ ] Do not use `cargo install`/unreviewed binaries in production images; build
   from a reviewed Dockerfile/tarball and record image digests and checksums.
 - [ ] Generate an SBOM per release (e.g. `cargo cyclonedx` or `syft`) and retain
-  it with the release artifacts; this is not yet automated.
+  it with the release artifacts; this is not yet automated or validated (the
+  `vars.ENABLE_SBOM` release-workflow step is experimental, non-blocking, and
+  workflow-artifact-only). See `docs/security/audit-readiness.md` §10 for the
+  current feasibility status and next command shape.
 - [ ] Sign releases and verify checksums before deployment; macOS binaries need
   Developer ID signing + notarization (currently ad-hoc only).
-- [ ] Track pgrust security advisories via `SECURITY.md`; there is no LTS
-  backport commitment yet.
+- [ ] Track pgrust security advisories via `SECURITY.md`; report privately via
+  GitHub private vulnerability reporting on `https://github.com/chy3xyz/pgrust`
+  (no dedicated security mailbox is published yet). There is no LTS backport
+  commitment yet.
 
 ### Known pgrust-specific risks
 
@@ -188,7 +206,10 @@ It accompanies:
   availability.
 - [ ] **Large `unsafe`/FFI surface:** treat memory-safety bugs as high-severity;
   report crashes with sanitizer/core data privately. Limit untrusted input
-  exposure until fuzzing/sanitizer gates are in place.
+  exposure until fuzzing/sanitizer gates are in place. The static
+  `unsafe`/panic ratchet (`docs/security/ratchet.md`) is active, but live
+  sanitizer/Miri/fuzzing gates are still pending/in progress and not assumed
+  complete in this tree.
 - [ ] **No C extension ABI:** only built-in/in-tree extensions are supported;
   do not attempt to load `.so` PostgreSQL extensions. Evaluate extension needs
   before migrating (see `docs/architecture/extension-and-compatibility-adr.md`

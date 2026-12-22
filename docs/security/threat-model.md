@@ -13,6 +13,101 @@ below remain open unless explicitly marked delivered. The 2026-09-16 carve
 §11 Addendum also supersedes the earlier UTF8/SQL_ASCII bullet below: UTF8 is
 the only accepted server encoding.
 
+## 2026-12-22 status update (W70)
+
+This update summarizes changes since the W4 baseline without rewriting the
+historical analysis above; the gaps/roadmap sections below remain the record
+of what was open at the baseline unless explicitly marked remediated here.
+The external-audit evidence package and remaining blockers are indexed in
+[`docs/security/audit-readiness.md`](audit-readiness.md).
+
+**Remediated or materially improved since the baseline:**
+
+- **SQL/internal correctness fixes with security relevance:** W32 fixed
+  `atanh(NaN)` and `EXPLAIN ANALYZE (never executed)` output; W38 root-caused
+  and fixed the debug-only `leader_tls` false-positive guard error (release
+  builds were unaffected; the guard was not weakened); W39 fixed the D1018
+  join-lowerer refusal for a served-road shape; W40 tightened the JSON parser
+  stack-depth weighting so deep nesting raises the expected `54001`
+  `stack depth limit exceeded` error instead of misclassifying input (see
+  `docs/production/leader-tls-investigation.md`,
+  `docs/production/join-d1018-investigation.md`,
+  `docs/production/json-sysviews-fixes.md`).
+- **Fault injection / recovery evidence:** W44 executed real privileged Linux
+  `ENOSPC` (tmpfs exhaustion, rollback/atomicity, restart) and `EIO`
+  (loop/device-mapper error target) drills for native PostgreSQL 18 and the
+  experimental pgrust Linux fast-profile build: both `PASS` without violating
+  committed-not-lost/uncommitted-not-visible. `checkpoint_interrupt` remains
+  an explicit pgrust SKIP (in-process checkpointer thread) and
+  `fsync`/power-loss remains an explicit SKIP pending a dedicated VM/hardware
+  lab (`docs/production/fault-injection-lab.md`).
+- **Supervisor/systemd/core dumps:** W43 validated supervisor graceful stop,
+  `kill -9` restart/backoff/budget, and crash JSON/JSONL artifacts. W63 booted
+  real systemd 255 in a privileged Linux container and validated unit
+  lifecycle, limits/sandboxing (`systemd-analyze security` 4.1), SIGKILL
+  restart/start-limit recovery, and file-based core capture after fixing the
+  unit's writable `WorkingDirectory=/var/lib/pgrust`
+  (`docs/production/supervisor-live-results.md`,
+  `docs/production/systemd-live-results.md`).
+- **Supply chain:** W47 recorded the online cargo-deny/cargo-audit baseline and
+  fixed 38 workspace manifest metadata gaps; W52 refreshed `Cargo.lock` to
+  remediate all 53 advisories, 4 yanked crates, and 11 `unsound` warnings:
+  cargo-deny `0.22.3` and cargo-audit `0.23.0` are green with no ignores;
+  W54 wired pinned fail-closed release/weekly gates (hosted Supply chain
+  audit run recorded green in `docs/production/README.md`; SBOM, signing/
+  notarization, and provenance attestations remain absent). See
+  `docs/release/supply-chain-baseline.md`.
+- **Static/verification gates:** W17 added the active static
+  `unsafe`/`unwrap`/`panic!` ratchet and baseline (`docs/security/ratchet.md`);
+  W16 repaired the proof ledger; W30/W49/W50 restored isolation/SQL-regression
+  evidence (full 510-test isolation schedule 510/510 on Linux full+test-module;
+  112-test SQL subset 99 PASS / 13 known policy divergences); W57/W60 validated
+  Linux aarch64 release artifacts and added the hosted Linux regression and
+  release-workflow glibc/live-smoke gates (`docs/release/release-artifact-validation.md`,
+  `docs/production/regression-divergence-policy.md`).
+- **Deployment/hardening:** systemd unit hardening and core-dump handling were
+  exercised live (W63); observability exporter/alert rules and mTLS aux bridge
+  were validated live (W58); memory tuning reduced 5k-connection steady memory
+  under opt-in settings (W64/W66).
+
+**Still open at this commit (do not treat as closed):**
+
+- No independent external security audit, no third-party penetration/fuzzing/
+  sanitizer campaign; the GA audit gate remains open.
+- No macOS Developer ID signing/notarization (binaries ad-hoc signed), no
+  validated attached SBOM/container SBOM, no signed provenance/SLSA
+  attestations, no Docker publish/digest automation; tagged release workflow
+  has no hosted run evidence.
+- `SECURITY.md` now names the public canonical repository and GitHub private
+  vulnerability reporting URL, but repository enablement/monitoring must be
+  confirmed, no dedicated security mailbox is published yet, and a monitored
+  GA contact is still required.
+- No live sanitizer (ASan/UBSan/TSan/Miri) or live fuzzing gate in this tree;
+  `crash-simulator`/`fuzzgen` run offline modes only. Parallel W69 work on
+  concurrency/fuzzing/sanitizer/Miri gates is in progress and not assumed
+  complete or merged.
+- pgrust `checkpoint_interrupt`, `fsync` silent failure, and true power-loss/
+  torn-write fault injection remain unverified; real ext4 ENOSPC and broader
+  EIO timing cases remain VM/hardware-lab work. pgrust ENOSPC/EIO evidence is
+  experimental and limited to one Linux arm64 fast-profile build.
+- pgrust-source PITR/basebackup is an experimental cross-check into native
+  PG18 only; pgrust promotion/failover remains gated; replication drills used
+  localhost trust, not TLS/SCRAM; no built-in backup encryption/signing or
+  at-rest encryption (TDE) exists; manifest `NONE` checksum policy is
+  unverified.
+- Auth hardening gaps remain: TLS off by default, `initdb` defaults to trust
+  unless flags/templates are used, no built-in auth rate limiting/lockout, and
+  no verified release guard for `oauth-test-validator`.
+- Owner rulings remain open for the 13 SQL divergences (tie-order register
+  countersign, plan/EXPLAIN-shape acceptance, `aggregates` parallel/Gather
+  charter, `sysviews` `Caller tuples` carve) and the extension/compatibility
+  ADR (Option B still Proposed).
+- Connection memory ≤1 MB target and 24–72 h Linux soak remain open (opt-in
+  idletail/mimalloc reached ~1.128–1.238 MB/conn); full workspace tests,
+  full proof tiers, live differential/fuzz modes, and sanitizer lanes remain
+  unwired. `docs/production/verification-gaps.md` and
+  `docs/security/audit-readiness.md` are the current gap indexes.
+
 Method and limits: this is a static, repository-derived threat model. It is
 based on the architecture/status documents (`README.md`,
 `docs/production/GOALS.md`, `docs/design/carve-ratifications.md`), the build
