@@ -369,7 +369,7 @@ unsafe fn charged_compact(s: &RunShape, run: *mut SortRun, owner: Option<Owner>)
         "sort put: a resident run's compact copy",
     ));
     let pending = || step.borrow_mut().tick().is_err();
-    let bytes = s.compact_bytes(run) as u64;
+    let bytes = s.compact_bytes(&*run) as u64;
     let stopped = if bytes < mempolicy::consts::get(mempolicy::consts::K::WorkFloor) {
         s.compact_for(run, None, owner, &pending)
     } else if let Some(_held) = gravity_driver::mem::region::scratch_take(bytes) {
