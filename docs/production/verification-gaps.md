@@ -27,7 +27,9 @@ verify. It is not a verification pass.
   `gravity/lowerv4_vocab/src/fold.rs` path/pins and multi-line aggregate table
   parsing), and macOS `pagepool` `tests::pool_kernels` (Rust TLS is destroyed
   before pthread-key destructors on macOS; `Shelf` now flushes via `Drop` and
-  releases its stats slot, 12/12 `pagepool --lib` tests pass). Details in
+  releases its stats slot, 12/12 `pagepool --lib` tests pass). Merged with
+  W85/W86 (`Addr::from_fn` 1,621 catalog entries and W86 safe shim helpers
+  preserved); merged security baseline `unsafe_count=16323`. Details in
   `docs/production/unsafe-audit-pilot.md`.
 - W19 update: nightly also runs a `native-pg18-drills` job (Ubuntu 24.04,
   45 min) that executes the native PostgreSQL 18 reference drills in the

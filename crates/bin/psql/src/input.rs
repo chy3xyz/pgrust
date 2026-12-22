@@ -12,7 +12,10 @@ enum Source {
         reader: BufReader<std::io::Stdin>,
         as_file: bool,
     },
-    File(BufReader<std::fs::File>),
+    File {
+        reader: BufReader<std::fs::File>,
+        path: String,
+    },
 }
 
 fn src_read_line(reader: &mut BufReader<std::io::Stdin>) -> Option<String> {
@@ -33,7 +36,7 @@ impl Source {
         let mut s = String::new();
         let n = match self {
             Source::Stdin { reader, .. } => return src_read_line(reader),
-            Source::File(reader) => reader.read_line(&mut s),
+            Source::File { reader, .. } => reader.read_line(&mut s),
         };
         match n {
             Ok(0) | Err(_) => None,
@@ -82,7 +85,10 @@ impl InputStack {
             } else {
                 let p = pg_path::canonicalize_path(p);
                 let f = std::fs::File::open(&p).map_err(|e| format!("{p}: {}", io_errmsg(&e)))?;
-                sources.push(Source::File(BufReader::new(f)));
+                sources.push(Source::File {
+                    reader: BufReader::new(f),
+                    path: p,
+                });
             }
         }
         Ok(InputStack {
@@ -93,10 +99,47 @@ impl InputStack {
 
     /// Push an include file (\i) on top of the stack.
     pub fn push_file(&mut self, path: &str) -> Result<(), String> {
-        let path = pg_path::canonicalize_path(path);
+        self.push_include(path, false)
+    }
+
+    /// Push an include file, optionally resolved relative to the currently
+    /// executing script (\ir / \include_relative). Mirrors command.c's
+    /// process_file(use_relative_path).
+    pub fn push_include(&mut self, path: &str, relative: bool) -> Result<(), String> {
+        let mut path = pg_path::canonicalize_path(path);
+        if relative && !path.starts_with('/') {
+            if let Some(cur) = self.current_inputfile() {
+                if cur != "<stdin>" {
+                    let parent = std::path::Path::new(&cur)
+                        .parent()
+                        .map(|p| p.to_string_lossy().into_owned())
+                        .filter(|p| !p.is_empty())
+                        .unwrap_or_else(|| ".".to_string());
+                    path = pg_path::canonicalize_path(&format!("{parent}/{path}"));
+                }
+            }
+        }
         let f = std::fs::File::open(&path).map_err(|e| format!("{path}: {}", io_errmsg(&e)))?;
-        self.sources.push(Source::File(BufReader::new(f)));
+        self.sources.push(Source::File {
+            reader: BufReader::new(f),
+            path,
+        });
         Ok(())
+    }
+
+    /// C's pset.inputfile for the current source (\i / -f): the canonical
+    /// script path, "<stdin>" for `-f -`, or None for plain stdin.
+    pub fn current_inputfile(&self) -> Option<String> {
+        match self.sources.last() {
+            Some(Source::File { path, .. }) => Some(path.clone()),
+            Some(Source::Stdin { as_file, .. }) if *as_file => Some("<stdin>".to_string()),
+            _ => None,
+        }
+    }
+
+    /// Interactive line-editor history entries (oldest first).
+    pub fn history(&self) -> &[String] {
+        &self.history
     }
 
     /// Pop the exhausted top source. Returns true if sources remain.
@@ -120,7 +163,7 @@ impl InputStack {
     /// any `-f`/`\i` file, including `-f -` (whose inputfile is "<stdin>").
     pub fn current_is_inputfile(&self) -> bool {
         match self.sources.last() {
-            Some(Source::File(_)) => true,
+            Some(Source::File { .. }) => true,
             Some(Source::Stdin { as_file, .. }) => *as_file,
             None => false,
         }

@@ -1,6 +1,6 @@
 # psql `\pset` and output-format CLI compatibility
 
-Status: W36 deliverable (2026-12-22), extended by W59 (2026-12-22), W61 (2026-12-22), W62 (2026-12-22), W65 (2026-12-22), W67 (2026-12-22), W75 (2026-12-22), and W81 (2026-12-22).
+Status: W36 deliverable (2026-12-22), extended by W59 (2026-12-22), W61 (2026-12-22), W62 (2026-12-22), W65 (2026-12-22), W67 (2026-12-22), W75 (2026-12-22), W81 (2026-12-22), and W88 (2026-12-22).
 This documents the `\pset` meta-command and the output-format CLI flags
 implemented in the pgrust `psql` port
 (`crates/bin/psql/src/{args.rs,commands.rs,print.rs,main.rs}`), what they
@@ -473,7 +473,131 @@ pipeline-aware `proto.rs`:
   `\sendpipeline`, while `\bind`/`\bind_named` consume all arguments as
   parameters. `PIPELINE_*` variables are initialized to `0` at startup.
 
+### Small meta-commands and compatibility details (W88)
+
+W88 ports the remaining small `command.c` meta-commands needed for upstream
+`psql.sql` scripts, plus their supporting state:
+
+- **`\r` / `\reset`** (`exec_command_reset`): clears the current query
+  buffer and lexer quote/paren state (`psql_scan_reset`), preserves
+  `previous_buf`, prints `Query buffer reset (cleared).` unless quiet, and
+  warns on extra arguments. Inline `SELECT ... \r` discards the partial query
+  like C.
+- **`\p` / `\print`** (`exec_command_print`): prints the query buffer if
+  non-empty, else the previous query if non-empty, else
+  `Query buffer is empty.` unless quiet; follows the same `\g` buffer
+  selection without consuming it and warns on extra arguments.
+- **`\w` / `\write FILE|pipe`** (`exec_command_write`): writes the `\g`
+  query text plus a newline to a canonicalized file (`~` expansion) or a
+  `|shell` pipe (`OT_FILEPIPE` whole-line arguments; an empty buffer creates
+  an empty file), reports `<file>: <strerror>` / pipe failure via
+  `wait_result_to_str`, updates `SHELL_ERROR`/`SHELL_EXIT_CODE`, sets
+  `last_error` on failure, and warns on extra arguments after success.
+- **`\s [FILE]`** (`exec_command_s` / `printHistory`): noninteractive scripts
+  match C's readline-disabled behavior (no-arg prints a newline, file form
+  fails silently without creating a file, `ON_ERROR_STOP` exits 3); in
+  interactive mode writes the line-editor history to stdout or a file with
+  `Wrote history to file "...".` and C's file-open error text.
+- **`\encoding [ENCODING]`** (`exec_command_encoding` /
+  `PQsetClientEncoding`): no argument prints the synchronized client encoding
+  (`ENCODING` variable initialized from the startup `client_encoding`
+  ParameterStatus / `\c` reconnects); setting sends exactly
+  `set client_encoding to '<enc>'` (no result rendering), updates
+  `ENCODING` from the server ParameterStatus, leaves state unchanged with
+  `<enc>: invalid encoding name or conversion procedure not found` on error,
+  and warns on extra arguments.
+- **`\errverbose`** (`exec_command_errverbose` /
+  `PQresultVerboseErrorMessage`): saves the last error result fields
+  (including schema/table/column/datatype/constraint/source location fields
+  added to `ErrorFields`) across user/backdoor/describe/extended queries and
+  prints the `PQERRORS_VERBOSE` + `PQSHOW_CONTEXT_ALWAYS` message (`ERROR:  `
+  + SQLSTATE, LINE/caret, DETAIL/HINT/QUERY/CONTEXT, SCHEMA/TABLE/COLUMN/
+  DATATYPE/CONSTRAINT NAME, LOCATION), or
+  `There is no previous error.` when none was saved.
+- **`\copyright`** (`exec_command_copyright` / `print_copyright`): emits the
+  exact PG18 copyright banner (including the trailing blank line) and keeps
+  printing under `-q`; extra arguments warn.
+- **`\restrict RESTRICT_KEY` / `\unrestrict RESTRICT_KEY`**
+  (`exec_command_restrict` / `exec_command_unrestrict`): enters restricted
+  mode before option/variable scanning (only `\unrestrict` is permitted;
+  everything else reports `backslash commands are restricted; only
+  \unrestrict is allowed`), reports missing argument / not restricted /
+  `\unrestrict: wrong key`, strips `\unrestrict`'s whole-line trailing
+  whitespace/semicolons, and matches C's warning/error behavior in inactive
+  `\if` branches.
+- **`\ir` / `\include_relative`** (`exec_command_include` /
+  `process_file(use_relative_path)`): resolves relative paths against the
+  currently executing script's directory (including nested includes;
+  `<stdin>`/plain stdin fall back to cwd), while `\i`/`\include` now also
+  expand `~` and strip trailing unquoted semicolons; missing arguments use
+  `\<cmd>: missing required argument` and extra arguments warn after success.
+- **`\sf`, `\sf+`, `\sv`, `\sv+`** (`exec_command_sf_sv` plus
+  `lookup_object_oid` / `get_create_object_cmd`): exact C lookup SQL
+  (`SELECT '<desc>'::pg_catalog.regproc|regprocedure|regclass::pg_catalog.oid`
+  with `appendStringLiteralConn` quote/backslash escaping), function
+  definitions via `pg_get_functiondef(oid)`, view reconstruction via the PG>=9.4
+  `pg_class`/`pg_namespace` query with `CREATE OR REPLACE VIEW`,
+  `fmtId` identifier quoting (including the PG18 non-unreserved keyword list
+  captured in `src/pg_keywords.txt`), `appendReloptionsArray` output
+  (`WITH (...)`, keyword quoting like `'true'`), check-option suffix,
+  semicolon stripping, `+` line numbering (`print_with_linenumbers` with
+  function header suppression), minimal error messages, and `\o` redirection.
+- **`\lx` / `\listx` / `\lx+` / `\listx+` / `\l+x` / `\list+x`**
+  (`exec_command_list`): force expanded output for the call and restore the
+  previous `expanded` setting afterwards.
+- **Clear unsupported errors**: `\e`/`\edit`, `\ef`, `\ev` (external editor
+  subsystem), `\password` (interactive password prompt), and the
+  `describe.c` privilege family `\z`/`\zS`/`\zx` (plus existing
+  `crosstabview`/`lo_*`) report
+  `\<cmd>: not supported by this psql port yet` and set `last_error`
+  instead of `invalid command`.
+
 ## Tests
+
+### W88 small meta-command tests
+
+Commands run in the worktree `/Users/nx3/ws_outrepo/pgrust-wt/w88-psql-small`:
+
+```bash
+cargo test --locked --offline -p psql
+cargo build --locked --offline -p psql
+cargo xtask check test-registry
+cargo fmt -p psql -- --check
+git diff --check
+```
+
+Result (W88): `112 passed` unit tests + `96 passed` integration tests, 0
+failed; `cargo build --locked --offline -p psql` succeeds; `cargo xtask check
+test-registry` passes; `cargo fmt -p psql -- --check` passes; `git diff
+--check` passes.
+
+W88 added:
+
+- `errmsg.rs` unit tests: `build_verbose_message` exact output with SQLSTATE,
+  LINE/caret, DETAIL/HINT/CONTEXT, SCHEMA/TABLE/COLUMN/DATATYPE/CONSTRAINT
+  NAME and LOCATION, plus position-without-query text and file:line-only
+  location.
+- `commands.rs` unit tests: `fmt_id` quoting for non-identifiers/reserved
+  keywords, `append_sql_string_literal` plain/E''/leading-space rules,
+  `reloptions_clause` formatting/parsing errors, `print_with_linenumbers`
+  header/body alignment, copyright banner shape, and whole-line trailing
+  stripping.
+- `input.rs`: file source tracks its canonical path for `\ir` relative
+  resolution and exposes interactive history; existing include path test
+  kept.
+- `tests/small_meta.rs` (registered in `tests/psql_suite.rs`; fake wire
+  server implements client-encoding ParameterStatus updates, extended error
+  diagnostics, `\sf`/`\sv` lookup/definition queries, `\l` catalog columns
+  and query logging): 11 end-to-end tests covering `\p`/`\print`,
+  `\r`/`\reset`, `\w`/`\write` file/pipe/error/OES, `\s`/copyright,
+  `\encoding` show/set/errors, `\errverbose` none/error/sticky/extra,
+  `\restrict`/`\unrestrict`, `\ir`/`\i` nested relative includes, `\sf`/`\sv`
+  definitions/+ numbering/errors/reloptions/quoting/redirect,
+  `\lx`/`\listx` expanded restoration and clear unsupported commands, and
+  false-branch suppression of new commands including whole-line `\w`.
+- `proto.rs` `ErrorFields`/`parse_diag` now retain `s/t/c/d/n/F/L/R`
+  diagnostic fields for `\errverbose`; `describe::run` saves its last error
+  for `\errverbose` too.
 
 ### W81 extended-query/pipeline tests
 
@@ -907,6 +1031,45 @@ discard-until-`Sync`, ran 85 scripts (`-X -q`, plus non-quiet/`-t`/
   branches, semicolon-terminated extended queries across lines, and
   `ON_ERROR_STOP` after `\flush`.
 
+### 10. W88 side-by-side small meta-commands vs official psql 18.7
+
+Using official Homebrew `psql` 18.7 (`/Users/nx3/hb/bin/psql`) and the W88
+pgrust `psql` against the disposable Python PG v3 fake wire server recording
+the full query text sent by each client, ran 102 scripts (`-X` non-quiet with
+quiet variants where relevant, `PSQL_INTERACTIVE=0`, `LC_ALL=C`, `TZ=UTC`,
+`PGSSLMODE=disable` for official):
+
+- **102 / 102 cases byte-identical on stdout, stderr, exit code, output
+  files, and the query bytes sent to the server.**
+- Matrix covered `\p`/`\print` (empty quiet/nonquiet, buffered, multiline,
+  previous query, after `\g`, extra args, inactive branch); `\r`/`\reset`
+  (quiet/nonquiet, inline, previous-query preservation, extra args,
+  `ON_ERROR_STOP`, `psql.sql` `\p`/`\r` sequence); `\w`/`\write`
+  (file/alias/empty-buffer/previous/semicolon strip/extra args/pipe/pipe
+  failure with shell variables/missing arg/missing directory/OES, comparing
+  written file bytes); `\s` (no-arg newline, file, extra args, OES, nonquiet,
+  false branch); `\copyright` (exact banner, quiet, extra args, false
+  branch); `\encoding` (show, set, invalid, extra args, OES-invalid, set
+  then error, false branch); `\errverbose` (none, full verbose error with
+  all diagnostic fields, sticky error, extra args, plain error); `\restrict`/
+  `\unrestrict` (flow, wrong key, not restricted, missing args, extra args,
+  semicolon stripping, inactive branch, variable-expansion suppression, OES,
+  repeated restrict); `\ir`/`\include_relative`/`\i` (stdin, `-f main.sql`
+  nested relative includes, missing arg/file, extra args, semicolon, false
+  branch); `\sf`/`\sf+`/`\sv`/`\sv+` (plain, `+` line numbering, empty name,
+  semicolon, missing object/OES, keyword/quote/backslash SQL escaping,
+  reloptions/check option, quoted identifiers, `notview` error, `\o`
+  redirection); `\l`/`\lx`/`\l+`/`\lx+`/`\listx` (query logs excluded as
+  describe.c territory; output compared); and the upstream `psql.sql`
+  false-branch/whole-line suppression block.
+- Deliberately excluded from the byte-identical count (policy cases, not
+  implementable without excluded subsystems): `\e`/`\edit`, `\ef`, `\ev`
+  (external editor), `\password` (interactive password prompt), and
+  `\z`/`\zS`/`\zx` (describe.c privilege family); this port emits the clear
+  `\<cmd>: not supported by this psql port yet` diagnostic. Interactive `\s`
+  history output was smoke-tested separately (banner/prompt mode differs from
+  official noninteractive runs).
+
 ## Remaining psql compatibility gaps
 
 - `-W/--password` is parsed with a clear unsupported error (interactive
@@ -914,11 +1077,15 @@ discard-until-`Sync`, ran 85 scripts (`-X -q`, plus non-quiet/`-t`/
   options are stored only); terminal `$COLUMNS`/ioctl width detection is not
   implemented (only `\pset columns` drives widths; `\h` no-arg listing uses
   the captured 80-column layout).
-- Still unimplemented/deliberately unsupported: `\r`/`\reset`, `\p`/`\print`
-  and other remaining small meta-commands not yet ported (the extended-query/
-  pipeline family is now implemented; see W81), `\d` families beyond the
-  current `describe.c` subset, `crosstabview`, large-object meta-commands,
-  and `\getenv`/`\setenv` hook interactions beyond basic env access.
+- Still unimplemented/deliberately unsupported: `\e`/`\edit`, `\ef`, `\ev`
+  and `\password` (editor/password prompt subsystems; now clear unsupported
+  errors), `\d` families beyond the current `describe.c` subset plus
+  `\z`/`\dp` privilege commands (describe.c families; `\z*` clear
+  unsupported), `crosstabview`, large-object meta-commands (`\lo_*` clear
+  unsupported), and `\getenv`/`\setenv` hook interactions beyond basic env
+  access. W88 implemented `\r`/`\reset`, `\p`/`\print`, `\w`/`\write`,
+  `\s`, `\encoding`, `\errverbose`, `\copyright`, `\restrict`/`\unrestrict`,
+  `\ir`/`\include_relative`, `\sf`/`\sv`, and `\l*` expanded variants.
 - W75 `\copy` caveats: inline `\copy BINARY ... FROM STDIN` reads the current
   command source line-by-line (text path) rather than raw binary chunks;
   raw chunk streaming is used for local files/`PROGRAM`/`pstdin`. Output-file
@@ -949,6 +1116,15 @@ discard-until-`Sync`, ran 85 scripts (`-X -q`, plus non-quiet/`-t`/
   psql 18.7 (the 18.6 reference source leaves `send_mode` set until the next
   cleanup). Pipeline support is validated against the fake wire server only
   (no runnable pgrust server binary on macOS), not a live backend.
+- W88 caveats: `\encoding auto` is sent literally rather than resolving the
+  locale's encoding like `PQsetClientEncoding`; interactive `\s` history is
+  the port's in-memory line-editor history (no readline history file
+  load/save/`HISTFILE` hooks); `\errverbose` captures ErrorResponse results
+  from SQL/extended/describe paths but libpq connection-level failures with no
+  diagnostic fields do not create a saved result; including a directory path
+  with `\i`/`\ir` still reads as EOF instead of C's `could not read from input
+  file: Is a directory` (pre-existing `InputStack` read-error handling); `\sf`/
+  `\sv` do not implement `ECHO_HIDDEN` (`-E`) logging of hidden queries.
 - Non-interactive error/warning prefix/locus formatting (the
   `psql:file:line:` prefix some C diagnostics carry) and psqlrc handling are
   not fully aligned with C psql; existing behavior was preserved. Extra-
@@ -956,12 +1132,16 @@ discard-until-`Sync`, ran 85 scripts (`-X -q`, plus non-quiet/`-t`/
   `\f`, `\t`, `\x`, `\a`, `\g`/`\gx`, `\gset`, `\gexec`, `\gdesc`, `\o`,
   `\cd`, `\getenv`, `\setenv`, `\prompt`, `\parse`, `\close_prepared`,
   `\startpipeline`, `\syncpipeline`, `\endpipeline`, `\flush`,
-  `\flushrequest`, `\getresults`, and `\sendpipeline`; other commands still
-  ignore trailing arguments without C's warning. `\if` diagnostics for invalid
-  boolean expressions are reported but do not set `last_error` like C's
-  `pg_log_error` path.
-- Recommended next task: close the small remaining `psql` meta-command gaps
-  needed to run the full upstream `psql.sql`/`psql_pipeline.sql` scripts
-  (`\r`/`\reset`, `\p`/`\print`, and other minor commands), then port the
-  remaining `describe.c` command families and `crosstabview`; the
-  extended-query/pipeline family is implemented and validated in W81.
+  `\flushrequest`, `\getresults`, `\sendpipeline`, and (W88) `\r`/`\reset`,
+  `\p`, `\w`/`\write`, `\s`, `\encoding`, `\errverbose`, `\copyright`,
+  `\restrict`, `\i`/`\include`/`\ir`/`\include_relative`, and `\l*`; other
+  commands still ignore trailing arguments without C's warning. `\if`
+  diagnostics for invalid boolean expressions are reported but do not set
+  `last_error` like C's `pg_log_error` path.
+- Recommended next task: port the remaining `describe.c` command families
+  (`\d*` family including `\dp`/`\z`, `\sf`/`\sv` are now done) and
+  `crosstabview` so upstream `psql.sql` scripts run directly, then decide
+  whether to implement external-editor (`\e`/`\ef`/`\ev`), large objects,
+  pager integration, and `-W` prompting (currently clear unsupported
+  policies). The extended-query/pipeline family is implemented and validated
+  in W81; small meta-commands are implemented and validated in W88.

@@ -340,7 +340,7 @@ pub extern "C-unwind" fn on_ppath(e__: *mut ErrSlot, a0__: View, a1__: View) -> 
         (|| -> types_error::PgResult<adt_geo::PathRef<'_>> {
             Ok(adt_geo::PathRef::from_payload({
                 let out__: types_error::PgResult<&[u8]> =
-                    { Ok((unsafe { ::fmgr::PackedVarlena::from_ptr(a1__.ptr) }).data()) };
+                    { Ok(crate::shims::raw::packed_image(a1__.bytes()).data()) };
                 out__
             }?))
         })()
@@ -638,7 +638,7 @@ pub extern "C-unwind" fn poly_same(e__: *mut ErrSlot, a0__: View, a1__: View) ->
         (|| -> types_error::PgResult<adt_geo::PolyRef<'_>> {
             Ok(adt_geo::PolyRef::from_payload({
                 let out__: types_error::PgResult<&[u8]> =
-                    { Ok((unsafe { ::fmgr::PackedVarlena::from_ptr(a0__.ptr) }).data()) };
+                    { Ok(crate::shims::raw::packed_image(a0__.bytes()).data()) };
                 out__
             }?))
         })()
@@ -650,7 +650,7 @@ pub extern "C-unwind" fn poly_same(e__: *mut ErrSlot, a0__: View, a1__: View) ->
         (|| -> types_error::PgResult<adt_geo::PolyRef<'_>> {
             Ok(adt_geo::PolyRef::from_payload({
                 let out__: types_error::PgResult<&[u8]> =
-                    { Ok((unsafe { ::fmgr::PackedVarlena::from_ptr(a1__.ptr) }).data()) };
+                    { Ok(crate::shims::raw::packed_image(a1__.bytes()).data()) };
                 out__
             }?))
         })()
@@ -666,7 +666,7 @@ pub extern "C-unwind" fn poly_contain(e__: *mut ErrSlot, a0__: View, a1__: View)
         (|| -> types_error::PgResult<adt_geo::PolyRef<'_>> {
             Ok(adt_geo::PolyRef::from_payload({
                 let out__: types_error::PgResult<&[u8]> =
-                    { Ok((unsafe { ::fmgr::PackedVarlena::from_ptr(a0__.ptr) }).data()) };
+                    { Ok(crate::shims::raw::packed_image(a0__.bytes()).data()) };
                 out__
             }?))
         })()
@@ -678,7 +678,7 @@ pub extern "C-unwind" fn poly_contain(e__: *mut ErrSlot, a0__: View, a1__: View)
         (|| -> types_error::PgResult<adt_geo::PolyRef<'_>> {
             Ok(adt_geo::PolyRef::from_payload({
                 let out__: types_error::PgResult<&[u8]> =
-                    { Ok((unsafe { ::fmgr::PackedVarlena::from_ptr(a1__.ptr) }).data()) };
+                    { Ok(crate::shims::raw::packed_image(a1__.bytes()).data()) };
                 out__
             }?))
         })()
@@ -697,7 +697,7 @@ pub extern "C-unwind" fn poly_left(e__: *mut ErrSlot, a0__: View, a1__: View) ->
         (|| -> types_error::PgResult<adt_geo::PolyRef<'_>> {
             Ok(adt_geo::PolyRef::from_payload({
                 let out__: types_error::PgResult<&[u8]> =
-                    { Ok((unsafe { ::fmgr::PackedVarlena::from_ptr(a0__.ptr) }).data()) };
+                    { Ok(crate::shims::raw::packed_image(a0__.bytes()).data()) };
                 out__
             }?))
         })()
@@ -709,7 +709,7 @@ pub extern "C-unwind" fn poly_left(e__: *mut ErrSlot, a0__: View, a1__: View) ->
         (|| -> types_error::PgResult<adt_geo::PolyRef<'_>> {
             Ok(adt_geo::PolyRef::from_payload({
                 let out__: types_error::PgResult<&[u8]> =
-                    { Ok((unsafe { ::fmgr::PackedVarlena::from_ptr(a1__.ptr) }).data()) };
+                    { Ok(crate::shims::raw::packed_image(a1__.bytes()).data()) };
                 out__
             }?))
         })()
@@ -725,7 +725,7 @@ pub extern "C-unwind" fn poly_overleft(e__: *mut ErrSlot, a0__: View, a1__: View
         (|| -> types_error::PgResult<adt_geo::PolyRef<'_>> {
             Ok(adt_geo::PolyRef::from_payload({
                 let out__: types_error::PgResult<&[u8]> =
-                    { Ok((unsafe { ::fmgr::PackedVarlena::from_ptr(a0__.ptr) }).data()) };
+                    { Ok(crate::shims::raw::packed_image(a0__.bytes()).data()) };
                 out__
             }?))
         })()
@@ -737,7 +737,7 @@ pub extern "C-unwind" fn poly_overleft(e__: *mut ErrSlot, a0__: View, a1__: View
         (|| -> types_error::PgResult<adt_geo::PolyRef<'_>> {
             Ok(adt_geo::PolyRef::from_payload({
                 let out__: types_error::PgResult<&[u8]> =
-                    { Ok((unsafe { ::fmgr::PackedVarlena::from_ptr(a1__.ptr) }).data()) };
+                    { Ok(crate::shims::raw::packed_image(a1__.bytes()).data()) };
                 out__
             }?))
         })()
@@ -753,7 +753,7 @@ pub extern "C-unwind" fn poly_overright(e__: *mut ErrSlot, a0__: View, a1__: Vie
         (|| -> types_error::PgResult<adt_geo::PolyRef<'_>> {
             Ok(adt_geo::PolyRef::from_payload({
                 let out__: types_error::PgResult<&[u8]> =
-                    { Ok((unsafe { ::fmgr::PackedVarlena::from_ptr(a0__.ptr) }).data()) };
+                    { Ok(crate::shims::raw::packed_image(a0__.bytes()).data()) };
                 out__
             }?))
         })()
@@ -765,7 +765,7 @@ pub extern "C-unwind" fn poly_overright(e__: *mut ErrSlot, a0__: View, a1__: Vie
         (|| -> types_error::PgResult<adt_geo::PolyRef<'_>> {
             Ok(adt_geo::PolyRef::from_payload({
                 let out__: types_error::PgResult<&[u8]> =
-                    { Ok((unsafe { ::fmgr::PackedVarlena::from_ptr(a1__.ptr) }).data()) };
+                    { Ok(crate::shims::raw::packed_image(a1__.bytes()).data()) };
                 out__
             }?))
         })()
@@ -781,7 +781,7 @@ pub extern "C-unwind" fn poly_right(e__: *mut ErrSlot, a0__: View, a1__: View) -
         (|| -> types_error::PgResult<adt_geo::PolyRef<'_>> {
             Ok(adt_geo::PolyRef::from_payload({
                 let out__: types_error::PgResult<&[u8]> =
-                    { Ok((unsafe { ::fmgr::PackedVarlena::from_ptr(a0__.ptr) }).data()) };
+                    { Ok(crate::shims::raw::packed_image(a0__.bytes()).data()) };
                 out__
             }?))
         })()
@@ -793,7 +793,7 @@ pub extern "C-unwind" fn poly_right(e__: *mut ErrSlot, a0__: View, a1__: View) -
         (|| -> types_error::PgResult<adt_geo::PolyRef<'_>> {
             Ok(adt_geo::PolyRef::from_payload({
                 let out__: types_error::PgResult<&[u8]> =
-                    { Ok((unsafe { ::fmgr::PackedVarlena::from_ptr(a1__.ptr) }).data()) };
+                    { Ok(crate::shims::raw::packed_image(a1__.bytes()).data()) };
                 out__
             }?))
         })()
@@ -809,7 +809,7 @@ pub extern "C-unwind" fn poly_contained(e__: *mut ErrSlot, a0__: View, a1__: Vie
         (|| -> types_error::PgResult<adt_geo::PolyRef<'_>> {
             Ok(adt_geo::PolyRef::from_payload({
                 let out__: types_error::PgResult<&[u8]> =
-                    { Ok((unsafe { ::fmgr::PackedVarlena::from_ptr(a0__.ptr) }).data()) };
+                    { Ok(crate::shims::raw::packed_image(a0__.bytes()).data()) };
                 out__
             }?))
         })()
@@ -821,7 +821,7 @@ pub extern "C-unwind" fn poly_contained(e__: *mut ErrSlot, a0__: View, a1__: Vie
         (|| -> types_error::PgResult<adt_geo::PolyRef<'_>> {
             Ok(adt_geo::PolyRef::from_payload({
                 let out__: types_error::PgResult<&[u8]> =
-                    { Ok((unsafe { ::fmgr::PackedVarlena::from_ptr(a1__.ptr) }).data()) };
+                    { Ok(crate::shims::raw::packed_image(a1__.bytes()).data()) };
                 out__
             }?))
         })()
@@ -840,7 +840,7 @@ pub extern "C-unwind" fn poly_overlap(e__: *mut ErrSlot, a0__: View, a1__: View)
         (|| -> types_error::PgResult<adt_geo::PolyRef<'_>> {
             Ok(adt_geo::PolyRef::from_payload({
                 let out__: types_error::PgResult<&[u8]> =
-                    { Ok((unsafe { ::fmgr::PackedVarlena::from_ptr(a0__.ptr) }).data()) };
+                    { Ok(crate::shims::raw::packed_image(a0__.bytes()).data()) };
                 out__
             }?))
         })()
@@ -852,7 +852,7 @@ pub extern "C-unwind" fn poly_overlap(e__: *mut ErrSlot, a0__: View, a1__: View)
         (|| -> types_error::PgResult<adt_geo::PolyRef<'_>> {
             Ok(adt_geo::PolyRef::from_payload({
                 let out__: types_error::PgResult<&[u8]> =
-                    { Ok((unsafe { ::fmgr::PackedVarlena::from_ptr(a1__.ptr) }).data()) };
+                    { Ok(crate::shims::raw::packed_image(a1__.bytes()).data()) };
                 out__
             }?))
         })()
@@ -1030,7 +1030,7 @@ pub extern "C-unwind" fn path_distance(e__: *mut ErrSlot, a0__: View, a1__: View
         (|| -> types_error::PgResult<adt_geo::PathRef<'_>> {
             Ok(adt_geo::PathRef::from_payload({
                 let out__: types_error::PgResult<&[u8]> =
-                    { Ok((unsafe { ::fmgr::PackedVarlena::from_ptr(a0__.ptr) }).data()) };
+                    { Ok(crate::shims::raw::packed_image(a0__.bytes()).data()) };
                 out__
             }?))
         })()
@@ -1042,7 +1042,7 @@ pub extern "C-unwind" fn path_distance(e__: *mut ErrSlot, a0__: View, a1__: View
         (|| -> types_error::PgResult<adt_geo::PathRef<'_>> {
             Ok(adt_geo::PathRef::from_payload({
                 let out__: types_error::PgResult<&[u8]> =
-                    { Ok((unsafe { ::fmgr::PackedVarlena::from_ptr(a1__.ptr) }).data()) };
+                    { Ok(crate::shims::raw::packed_image(a1__.bytes()).data()) };
                 out__
             }?))
         })()
@@ -1069,7 +1069,7 @@ pub extern "C-unwind" fn dist_ppath(e__: *mut ErrSlot, a0__: View, a1__: View) -
         (|| -> types_error::PgResult<adt_geo::PathRef<'_>> {
             Ok(adt_geo::PathRef::from_payload({
                 let out__: types_error::PgResult<&[u8]> =
-                    { Ok((unsafe { ::fmgr::PackedVarlena::from_ptr(a1__.ptr) }).data()) };
+                    { Ok(crate::shims::raw::packed_image(a1__.bytes()).data()) };
                 out__
             }?))
         })()
@@ -1196,25 +1196,7 @@ pub extern "C-unwind" fn hashmacaddr(e__: *mut ErrSlot, a0__: View) -> Ret {
 pub extern "C-unwind" fn btoidvectorcmp(e__: *mut ErrSlot, a0__: View, a1__: View) -> Ret {
     let (a, a_values) = match {
         (|| -> types_error::PgResult<(&'_ types_array::oidvector, &'_ [types_core::Oid])> {
-            let p = ((a0__.ptr as usize) as *const types_array::oidvector);
-            let v = (unsafe { &*p });
-            nbt_compare::check_valid_oidvector(v)?;
-            let varsize =
-                (unsafe { datum::varlena::VarlenaRef::from_ptr((p as *const u8)).varsize() });
-            if !types_array::vector_dim1_fits(
-                varsize,
-                v.dim1,
-                core::mem::size_of::<types_core::Oid>(),
-            ) {
-                return Err(nbt_compare::not_valid_oidvector());
-            }
-            let values = (unsafe {
-                core::slice::from_raw_parts(
-                    (p.add(1) as *const types_core::Oid),
-                    (v.dim1.max(0) as usize),
-                )
-            });
-            Ok((v, values))
+            crate::shims::raw::oidvector_parts(a0__)
         })()
     } {
         Ok(v__) => v__,
@@ -1222,25 +1204,7 @@ pub extern "C-unwind" fn btoidvectorcmp(e__: *mut ErrSlot, a0__: View, a1__: Vie
     };
     let (b, b_values) = match {
         (|| -> types_error::PgResult<(&'_ types_array::oidvector, &'_ [types_core::Oid])> {
-            let p = ((a1__.ptr as usize) as *const types_array::oidvector);
-            let v = (unsafe { &*p });
-            nbt_compare::check_valid_oidvector(v)?;
-            let varsize =
-                (unsafe { datum::varlena::VarlenaRef::from_ptr((p as *const u8)).varsize() });
-            if !types_array::vector_dim1_fits(
-                varsize,
-                v.dim1,
-                core::mem::size_of::<types_core::Oid>(),
-            ) {
-                return Err(nbt_compare::not_valid_oidvector());
-            }
-            let values = (unsafe {
-                core::slice::from_raw_parts(
-                    (p.add(1) as *const types_core::Oid),
-                    (v.dim1.max(0) as usize),
-                )
-            });
-            Ok((v, values))
+            crate::shims::raw::oidvector_parts(a1__)
         })()
     } {
         Ok(v__) => v__,
@@ -1254,7 +1218,7 @@ pub extern "C-unwind" fn dist_pathp(e__: *mut ErrSlot, a0__: View, a1__: View) -
         (|| -> types_error::PgResult<adt_geo::PathRef<'_>> {
             Ok(adt_geo::PathRef::from_payload({
                 let out__: types_error::PgResult<&[u8]> =
-                    { Ok((unsafe { ::fmgr::PackedVarlena::from_ptr(a0__.ptr) }).data()) };
+                    { Ok(crate::shims::raw::packed_image(a0__.bytes()).data()) };
                 out__
             }?))
         })()
@@ -1277,7 +1241,7 @@ pub extern "C-unwind" fn dist_pathp(e__: *mut ErrSlot, a0__: View, a1__: View) -
 pub extern "C-unwind" fn hashinet(e__: *mut ErrSlot, a0__: View) -> Ret {
     ok((adt_network::hashinet_bytes({
         let out__: adt_network::InetRef<'_> = {
-            let pv = (unsafe { ::fmgr::PackedVarlena::from_ptr(a0__.ptr) });
+            let pv = crate::shims::raw::packed_image(a0__.bytes());
             adt_network::InetRef::from_payload(pv.data())
         };
         out__
@@ -1336,32 +1300,7 @@ pub extern "C-unwind" fn hashoidvector(e__: *mut ErrSlot, a0__: View) -> Ret {
 pub extern "C-unwind" fn oidvectorne(e__: *mut ErrSlot, a0__: View, a1__: View) -> Ret {
     let (a, a_values) = match {
         (|| -> types_error::PgResult<(&'_ types_array::oidvector, &'_ [types_core::Oid])> {
-            let p = ((a0__.ptr as usize) as *const types_array::oidvector);
-            let v = (unsafe { &*p });
-            nbt_compare::check_valid_oidvector(v)?;
-            {
-                let out__: types_error::PgResult<()> = {
-                    let varsize = (unsafe {
-                        datum::varlena::VarlenaRef::from_ptr((p as *const u8)).varsize()
-                    });
-                    if !types_array::vector_dim1_fits(
-                        varsize,
-                        v.dim1,
-                        core::mem::size_of::<types_core::Oid>(),
-                    ) {
-                        return Err(nbt_compare::not_valid_oidvector());
-                    }
-                    Ok(())
-                };
-                out__
-            }?;
-            let values = (unsafe {
-                core::slice::from_raw_parts(
-                    (p.add(1) as *const types_core::Oid),
-                    (v.dim1.max(0) as usize),
-                )
-            });
-            Ok((v, values))
+            crate::shims::raw::oidvector_parts(a0__)
         })()
     } {
         Ok(v__) => v__,
@@ -1369,32 +1308,7 @@ pub extern "C-unwind" fn oidvectorne(e__: *mut ErrSlot, a0__: View, a1__: View) 
     };
     let (b, b_values) = match {
         (|| -> types_error::PgResult<(&'_ types_array::oidvector, &'_ [types_core::Oid])> {
-            let p = ((a1__.ptr as usize) as *const types_array::oidvector);
-            let v = (unsafe { &*p });
-            nbt_compare::check_valid_oidvector(v)?;
-            {
-                let out__: types_error::PgResult<()> = {
-                    let varsize = (unsafe {
-                        datum::varlena::VarlenaRef::from_ptr((p as *const u8)).varsize()
-                    });
-                    if !types_array::vector_dim1_fits(
-                        varsize,
-                        v.dim1,
-                        core::mem::size_of::<types_core::Oid>(),
-                    ) {
-                        return Err(nbt_compare::not_valid_oidvector());
-                    }
-                    Ok(())
-                };
-                out__
-            }?;
-            let values = (unsafe {
-                core::slice::from_raw_parts(
-                    (p.add(1) as *const types_core::Oid),
-                    (v.dim1.max(0) as usize),
-                )
-            });
-            Ok((v, values))
+            crate::shims::raw::oidvector_parts(a1__)
         })()
     } {
         Ok(v__) => v__,
@@ -1407,32 +1321,7 @@ pub extern "C-unwind" fn oidvectorne(e__: *mut ErrSlot, a0__: View, a1__: View) 
 pub extern "C-unwind" fn oidvectorlt(e__: *mut ErrSlot, a0__: View, a1__: View) -> Ret {
     let (a, a_values) = match {
         (|| -> types_error::PgResult<(&'_ types_array::oidvector, &'_ [types_core::Oid])> {
-            let p = ((a0__.ptr as usize) as *const types_array::oidvector);
-            let v = (unsafe { &*p });
-            nbt_compare::check_valid_oidvector(v)?;
-            {
-                let out__: types_error::PgResult<()> = {
-                    let varsize = (unsafe {
-                        datum::varlena::VarlenaRef::from_ptr((p as *const u8)).varsize()
-                    });
-                    if !types_array::vector_dim1_fits(
-                        varsize,
-                        v.dim1,
-                        core::mem::size_of::<types_core::Oid>(),
-                    ) {
-                        return Err(nbt_compare::not_valid_oidvector());
-                    }
-                    Ok(())
-                };
-                out__
-            }?;
-            let values = (unsafe {
-                core::slice::from_raw_parts(
-                    (p.add(1) as *const types_core::Oid),
-                    (v.dim1.max(0) as usize),
-                )
-            });
-            Ok((v, values))
+            crate::shims::raw::oidvector_parts(a0__)
         })()
     } {
         Ok(v__) => v__,
@@ -1440,32 +1329,7 @@ pub extern "C-unwind" fn oidvectorlt(e__: *mut ErrSlot, a0__: View, a1__: View) 
     };
     let (b, b_values) = match {
         (|| -> types_error::PgResult<(&'_ types_array::oidvector, &'_ [types_core::Oid])> {
-            let p = ((a1__.ptr as usize) as *const types_array::oidvector);
-            let v = (unsafe { &*p });
-            nbt_compare::check_valid_oidvector(v)?;
-            {
-                let out__: types_error::PgResult<()> = {
-                    let varsize = (unsafe {
-                        datum::varlena::VarlenaRef::from_ptr((p as *const u8)).varsize()
-                    });
-                    if !types_array::vector_dim1_fits(
-                        varsize,
-                        v.dim1,
-                        core::mem::size_of::<types_core::Oid>(),
-                    ) {
-                        return Err(nbt_compare::not_valid_oidvector());
-                    }
-                    Ok(())
-                };
-                out__
-            }?;
-            let values = (unsafe {
-                core::slice::from_raw_parts(
-                    (p.add(1) as *const types_core::Oid),
-                    (v.dim1.max(0) as usize),
-                )
-            });
-            Ok((v, values))
+            crate::shims::raw::oidvector_parts(a1__)
         })()
     } {
         Ok(v__) => v__,
@@ -1478,32 +1342,7 @@ pub extern "C-unwind" fn oidvectorlt(e__: *mut ErrSlot, a0__: View, a1__: View) 
 pub extern "C-unwind" fn oidvectorle(e__: *mut ErrSlot, a0__: View, a1__: View) -> Ret {
     let (a, a_values) = match {
         (|| -> types_error::PgResult<(&'_ types_array::oidvector, &'_ [types_core::Oid])> {
-            let p = ((a0__.ptr as usize) as *const types_array::oidvector);
-            let v = (unsafe { &*p });
-            nbt_compare::check_valid_oidvector(v)?;
-            {
-                let out__: types_error::PgResult<()> = {
-                    let varsize = (unsafe {
-                        datum::varlena::VarlenaRef::from_ptr((p as *const u8)).varsize()
-                    });
-                    if !types_array::vector_dim1_fits(
-                        varsize,
-                        v.dim1,
-                        core::mem::size_of::<types_core::Oid>(),
-                    ) {
-                        return Err(nbt_compare::not_valid_oidvector());
-                    }
-                    Ok(())
-                };
-                out__
-            }?;
-            let values = (unsafe {
-                core::slice::from_raw_parts(
-                    (p.add(1) as *const types_core::Oid),
-                    (v.dim1.max(0) as usize),
-                )
-            });
-            Ok((v, values))
+            crate::shims::raw::oidvector_parts(a0__)
         })()
     } {
         Ok(v__) => v__,
@@ -1511,32 +1350,7 @@ pub extern "C-unwind" fn oidvectorle(e__: *mut ErrSlot, a0__: View, a1__: View) 
     };
     let (b, b_values) = match {
         (|| -> types_error::PgResult<(&'_ types_array::oidvector, &'_ [types_core::Oid])> {
-            let p = ((a1__.ptr as usize) as *const types_array::oidvector);
-            let v = (unsafe { &*p });
-            nbt_compare::check_valid_oidvector(v)?;
-            {
-                let out__: types_error::PgResult<()> = {
-                    let varsize = (unsafe {
-                        datum::varlena::VarlenaRef::from_ptr((p as *const u8)).varsize()
-                    });
-                    if !types_array::vector_dim1_fits(
-                        varsize,
-                        v.dim1,
-                        core::mem::size_of::<types_core::Oid>(),
-                    ) {
-                        return Err(nbt_compare::not_valid_oidvector());
-                    }
-                    Ok(())
-                };
-                out__
-            }?;
-            let values = (unsafe {
-                core::slice::from_raw_parts(
-                    (p.add(1) as *const types_core::Oid),
-                    (v.dim1.max(0) as usize),
-                )
-            });
-            Ok((v, values))
+            crate::shims::raw::oidvector_parts(a1__)
         })()
     } {
         Ok(v__) => v__,
@@ -1549,32 +1363,7 @@ pub extern "C-unwind" fn oidvectorle(e__: *mut ErrSlot, a0__: View, a1__: View) 
 pub extern "C-unwind" fn oidvectoreq(e__: *mut ErrSlot, a0__: View, a1__: View) -> Ret {
     let (_, av) = match {
         (|| -> types_error::PgResult<(&'_ types_array::oidvector, &'_ [types_core::Oid])> {
-            let p = ((a0__.ptr as usize) as *const types_array::oidvector);
-            let v = (unsafe { &*p });
-            nbt_compare::check_valid_oidvector(v)?;
-            {
-                let out__: types_error::PgResult<()> = {
-                    let varsize = (unsafe {
-                        datum::varlena::VarlenaRef::from_ptr((p as *const u8)).varsize()
-                    });
-                    if !types_array::vector_dim1_fits(
-                        varsize,
-                        v.dim1,
-                        core::mem::size_of::<types_core::Oid>(),
-                    ) {
-                        return Err(nbt_compare::not_valid_oidvector());
-                    }
-                    Ok(())
-                };
-                out__
-            }?;
-            let values = (unsafe {
-                core::slice::from_raw_parts(
-                    (p.add(1) as *const types_core::Oid),
-                    (v.dim1.max(0) as usize),
-                )
-            });
-            Ok((v, values))
+            crate::shims::raw::oidvector_parts(a0__)
         })()
     } {
         Ok(v__) => v__,
@@ -1582,32 +1371,7 @@ pub extern "C-unwind" fn oidvectoreq(e__: *mut ErrSlot, a0__: View, a1__: View) 
     };
     let (_, bv) = match {
         (|| -> types_error::PgResult<(&'_ types_array::oidvector, &'_ [types_core::Oid])> {
-            let p = ((a1__.ptr as usize) as *const types_array::oidvector);
-            let v = (unsafe { &*p });
-            nbt_compare::check_valid_oidvector(v)?;
-            {
-                let out__: types_error::PgResult<()> = {
-                    let varsize = (unsafe {
-                        datum::varlena::VarlenaRef::from_ptr((p as *const u8)).varsize()
-                    });
-                    if !types_array::vector_dim1_fits(
-                        varsize,
-                        v.dim1,
-                        core::mem::size_of::<types_core::Oid>(),
-                    ) {
-                        return Err(nbt_compare::not_valid_oidvector());
-                    }
-                    Ok(())
-                };
-                out__
-            }?;
-            let values = (unsafe {
-                core::slice::from_raw_parts(
-                    (p.add(1) as *const types_core::Oid),
-                    (v.dim1.max(0) as usize),
-                )
-            });
-            Ok((v, values))
+            crate::shims::raw::oidvector_parts(a1__)
         })()
     } {
         Ok(v__) => v__,
@@ -1620,32 +1384,7 @@ pub extern "C-unwind" fn oidvectoreq(e__: *mut ErrSlot, a0__: View, a1__: View) 
 pub extern "C-unwind" fn oidvectorge(e__: *mut ErrSlot, a0__: View, a1__: View) -> Ret {
     let (a, a_values) = match {
         (|| -> types_error::PgResult<(&'_ types_array::oidvector, &'_ [types_core::Oid])> {
-            let p = ((a0__.ptr as usize) as *const types_array::oidvector);
-            let v = (unsafe { &*p });
-            nbt_compare::check_valid_oidvector(v)?;
-            {
-                let out__: types_error::PgResult<()> = {
-                    let varsize = (unsafe {
-                        datum::varlena::VarlenaRef::from_ptr((p as *const u8)).varsize()
-                    });
-                    if !types_array::vector_dim1_fits(
-                        varsize,
-                        v.dim1,
-                        core::mem::size_of::<types_core::Oid>(),
-                    ) {
-                        return Err(nbt_compare::not_valid_oidvector());
-                    }
-                    Ok(())
-                };
-                out__
-            }?;
-            let values = (unsafe {
-                core::slice::from_raw_parts(
-                    (p.add(1) as *const types_core::Oid),
-                    (v.dim1.max(0) as usize),
-                )
-            });
-            Ok((v, values))
+            crate::shims::raw::oidvector_parts(a0__)
         })()
     } {
         Ok(v__) => v__,
@@ -1653,32 +1392,7 @@ pub extern "C-unwind" fn oidvectorge(e__: *mut ErrSlot, a0__: View, a1__: View) 
     };
     let (b, b_values) = match {
         (|| -> types_error::PgResult<(&'_ types_array::oidvector, &'_ [types_core::Oid])> {
-            let p = ((a1__.ptr as usize) as *const types_array::oidvector);
-            let v = (unsafe { &*p });
-            nbt_compare::check_valid_oidvector(v)?;
-            {
-                let out__: types_error::PgResult<()> = {
-                    let varsize = (unsafe {
-                        datum::varlena::VarlenaRef::from_ptr((p as *const u8)).varsize()
-                    });
-                    if !types_array::vector_dim1_fits(
-                        varsize,
-                        v.dim1,
-                        core::mem::size_of::<types_core::Oid>(),
-                    ) {
-                        return Err(nbt_compare::not_valid_oidvector());
-                    }
-                    Ok(())
-                };
-                out__
-            }?;
-            let values = (unsafe {
-                core::slice::from_raw_parts(
-                    (p.add(1) as *const types_core::Oid),
-                    (v.dim1.max(0) as usize),
-                )
-            });
-            Ok((v, values))
+            crate::shims::raw::oidvector_parts(a1__)
         })()
     } {
         Ok(v__) => v__,
@@ -1691,32 +1405,7 @@ pub extern "C-unwind" fn oidvectorge(e__: *mut ErrSlot, a0__: View, a1__: View) 
 pub extern "C-unwind" fn oidvectorgt(e__: *mut ErrSlot, a0__: View, a1__: View) -> Ret {
     let (a, a_values) = match {
         (|| -> types_error::PgResult<(&'_ types_array::oidvector, &'_ [types_core::Oid])> {
-            let p = ((a0__.ptr as usize) as *const types_array::oidvector);
-            let v = (unsafe { &*p });
-            nbt_compare::check_valid_oidvector(v)?;
-            {
-                let out__: types_error::PgResult<()> = {
-                    let varsize = (unsafe {
-                        datum::varlena::VarlenaRef::from_ptr((p as *const u8)).varsize()
-                    });
-                    if !types_array::vector_dim1_fits(
-                        varsize,
-                        v.dim1,
-                        core::mem::size_of::<types_core::Oid>(),
-                    ) {
-                        return Err(nbt_compare::not_valid_oidvector());
-                    }
-                    Ok(())
-                };
-                out__
-            }?;
-            let values = (unsafe {
-                core::slice::from_raw_parts(
-                    (p.add(1) as *const types_core::Oid),
-                    (v.dim1.max(0) as usize),
-                )
-            });
-            Ok((v, values))
+            crate::shims::raw::oidvector_parts(a0__)
         })()
     } {
         Ok(v__) => v__,
@@ -1724,32 +1413,7 @@ pub extern "C-unwind" fn oidvectorgt(e__: *mut ErrSlot, a0__: View, a1__: View) 
     };
     let (b, b_values) = match {
         (|| -> types_error::PgResult<(&'_ types_array::oidvector, &'_ [types_core::Oid])> {
-            let p = ((a1__.ptr as usize) as *const types_array::oidvector);
-            let v = (unsafe { &*p });
-            nbt_compare::check_valid_oidvector(v)?;
-            {
-                let out__: types_error::PgResult<()> = {
-                    let varsize = (unsafe {
-                        datum::varlena::VarlenaRef::from_ptr((p as *const u8)).varsize()
-                    });
-                    if !types_array::vector_dim1_fits(
-                        varsize,
-                        v.dim1,
-                        core::mem::size_of::<types_core::Oid>(),
-                    ) {
-                        return Err(nbt_compare::not_valid_oidvector());
-                    }
-                    Ok(())
-                };
-                out__
-            }?;
-            let values = (unsafe {
-                core::slice::from_raw_parts(
-                    (p.add(1) as *const types_core::Oid),
-                    (v.dim1.max(0) as usize),
-                )
-            });
-            Ok((v, values))
+            crate::shims::raw::oidvector_parts(a1__)
         })()
     } {
         Ok(v__) => v__,
@@ -1762,7 +1426,7 @@ pub extern "C-unwind" fn oidvectorgt(e__: *mut ErrSlot, a0__: View, a1__: View) 
 pub extern "C-unwind" fn network_masklen(e__: *mut ErrSlot, a0__: View) -> Ret {
     ok((({
         let out__: adt_network::InetRef<'_> = {
-            let pv = (unsafe { ::fmgr::PackedVarlena::from_ptr(a0__.ptr) });
+            let pv = crate::shims::raw::packed_image(a0__.bytes());
             adt_network::InetRef::from_payload(pv.data())
         };
         out__
@@ -1827,7 +1491,7 @@ pub extern "C-unwind" fn dist_ls(e__: *mut ErrSlot, a0__: View, a1__: View) -> R
 pub extern "C-unwind" fn network_family(e__: *mut ErrSlot, a0__: View) -> Ret {
     ok((adt_network::network_family({
         let out__: adt_network::InetRef<'_> = {
-            let pv = (unsafe { ::fmgr::PackedVarlena::from_ptr(a0__.ptr) });
+            let pv = crate::shims::raw::packed_image(a0__.bytes());
             adt_network::InetRef::from_payload(pv.data())
         };
         out__
@@ -1898,7 +1562,7 @@ pub extern "C-unwind" fn dist_cpoly(e__: *mut ErrSlot, a0__: View, a1__: View) -
         (|| -> types_error::PgResult<adt_geo::PolyRef<'_>> {
             Ok(adt_geo::PolyRef::from_payload({
                 let out__: types_error::PgResult<&[u8]> =
-                    { Ok((unsafe { ::fmgr::PackedVarlena::from_ptr(a1__.ptr) }).data()) };
+                    { Ok(crate::shims::raw::packed_image(a1__.bytes()).data()) };
                 out__
             }?))
         })()
@@ -1918,7 +1582,7 @@ pub extern "C-unwind" fn poly_distance(e__: *mut ErrSlot, a0__: View, a1__: View
         (|| -> types_error::PgResult<adt_geo::PolyRef<'_>> {
             Ok(adt_geo::PolyRef::from_payload({
                 let out__: types_error::PgResult<&[u8]> =
-                    { Ok((unsafe { ::fmgr::PackedVarlena::from_ptr(a0__.ptr) }).data()) };
+                    { Ok(crate::shims::raw::packed_image(a0__.bytes()).data()) };
                 out__
             }?))
         })()
@@ -1930,7 +1594,7 @@ pub extern "C-unwind" fn poly_distance(e__: *mut ErrSlot, a0__: View, a1__: View
         (|| -> types_error::PgResult<adt_geo::PolyRef<'_>> {
             Ok(adt_geo::PolyRef::from_payload({
                 let out__: types_error::PgResult<&[u8]> =
-                    { Ok((unsafe { ::fmgr::PackedVarlena::from_ptr(a1__.ptr) }).data()) };
+                    { Ok(crate::shims::raw::packed_image(a1__.bytes()).data()) };
                 out__
             }?))
         })()
@@ -1950,7 +1614,7 @@ pub extern "C-unwind" fn poly_distance(e__: *mut ErrSlot, a0__: View, a1__: View
 pub extern "C-unwind" fn array_ndims(e__: *mut ErrSlot, a0__: View) -> Ret {
     with_scratch(|mcx__| {
         let (ndim, _, _) = match {
-            (|| -> types_error::PgResult< (i32, [i32; arrayfuncs::foundation::MAXDIM], [i32; arrayfuncs::foundation::MAXDIM], )> { if let Some(eah) = (unsafe { arrayfuncs::expanded::expanded_array(::datum::Datum::from_usize(a0__.ptr as usize)) }) { let eah = (unsafe { &*eah }); return Ok((eah.ndims, eah.dims, eah.lbound)); } if let Some(img) = {  (|| -> Option<& [u8]> { let p = a0__.ptr; if (unsafe { ((*p & 0x03) != 0) }) { return None; } Some((unsafe { core::slice::from_raw_parts(p, arrayfuncs::foundation::varsize_any(p)) })) })() } { return Ok(arrayfuncs::foundation::read_dims_lbounds(img)); } let img = {  let out__: types_error::PgResult< mcx::PgVec< '_, u8>> = { let p = a0__.ptr; let total = arrayfuncs::foundation::varsize_any(p); let raw = (unsafe { core::slice::from_raw_parts(p, total) }); detoast_seams::detoast_attr::call(mcx__, raw) }; out__ }?; Ok(arrayfuncs::foundation::read_dims_lbounds(&img)) })()
+            (|| -> types_error::PgResult< (i32, [i32; arrayfuncs::foundation::MAXDIM], [i32; arrayfuncs::foundation::MAXDIM], )> { if let Some(eah) = (unsafe { arrayfuncs::expanded::expanded_array(::datum::Datum::from_usize(a0__.ptr as usize)) }) { let eah = (unsafe { &*eah }); return Ok((eah.ndims, eah.dims, eah.lbound)); } if let Some(img) = {  (|| -> Option<& [u8]> { let p = a0__.ptr; if !a0__.varlena_is_plain() { return None; } Some(a0__.bytes()) })() } { return Ok(arrayfuncs::foundation::read_dims_lbounds(img)); } let img = {  let out__: types_error::PgResult< mcx::PgVec< '_, u8>> = { let p = a0__.ptr; let total = arrayfuncs::foundation::varsize_any(p); let raw = a0__.bytes(); detoast_seams::detoast_attr::call(mcx__, raw) }; out__ }?; Ok(arrayfuncs::foundation::read_dims_lbounds(&img)) })()
         } {
             Ok(v__) => v__,
             Err(err__) => return fail(e__, err__.into()),
@@ -2104,7 +1768,7 @@ pub extern "C-unwind" fn hashinetextended(e__: *mut ErrSlot, a0__: View, a1__: i
     ok((adt_network::hashinet_bytes_extended(
         {
             let out__: adt_network::InetRef<'_> = {
-                let pv = (unsafe { ::fmgr::PackedVarlena::from_ptr(a0__.ptr) });
+                let pv = crate::shims::raw::packed_image(a0__.bytes());
                 adt_network::InetRef::from_payload(pv.data())
             };
             out__
@@ -2146,7 +1810,7 @@ pub extern "C-unwind" fn dist_polyc(e__: *mut ErrSlot, a0__: View, a1__: View) -
         (|| -> types_error::PgResult<adt_geo::PolyRef<'_>> {
             Ok(adt_geo::PolyRef::from_payload({
                 let out__: types_error::PgResult<&[u8]> =
-                    { Ok((unsafe { ::fmgr::PackedVarlena::from_ptr(a0__.ptr) }).data()) };
+                    { Ok(crate::shims::raw::packed_image(a0__.bytes()).data()) };
                 out__
             }?))
         })()
@@ -2295,14 +1959,14 @@ pub extern "C-unwind" fn macaddr_cmp(e__: *mut ErrSlot, a0__: View, a1__: View) 
 pub extern "C-unwind" fn network_eq(e__: *mut ErrSlot, a0__: View, a1__: View) -> Ret {
     let a = {
         let out__: adt_network::InetRef<'_> = {
-            let pv = (unsafe { ::fmgr::PackedVarlena::from_ptr(a0__.ptr) });
+            let pv = crate::shims::raw::packed_image(a0__.bytes());
             adt_network::InetRef::from_payload(pv.data())
         };
         out__
     };
     let b = {
         let out__: adt_network::InetRef<'_> = {
-            let pv = (unsafe { ::fmgr::PackedVarlena::from_ptr(a1__.ptr) });
+            let pv = crate::shims::raw::packed_image(a1__.bytes());
             adt_network::InetRef::from_payload(pv.data())
         };
         out__
@@ -2313,14 +1977,14 @@ pub extern "C-unwind" fn network_eq(e__: *mut ErrSlot, a0__: View, a1__: View) -
 pub extern "C-unwind" fn network_lt(e__: *mut ErrSlot, a0__: View, a1__: View) -> Ret {
     let a = {
         let out__: adt_network::InetRef<'_> = {
-            let pv = (unsafe { ::fmgr::PackedVarlena::from_ptr(a0__.ptr) });
+            let pv = crate::shims::raw::packed_image(a0__.bytes());
             adt_network::InetRef::from_payload(pv.data())
         };
         out__
     };
     let b = {
         let out__: adt_network::InetRef<'_> = {
-            let pv = (unsafe { ::fmgr::PackedVarlena::from_ptr(a1__.ptr) });
+            let pv = crate::shims::raw::packed_image(a1__.bytes());
             adt_network::InetRef::from_payload(pv.data())
         };
         out__
@@ -2331,14 +1995,14 @@ pub extern "C-unwind" fn network_lt(e__: *mut ErrSlot, a0__: View, a1__: View) -
 pub extern "C-unwind" fn network_le(e__: *mut ErrSlot, a0__: View, a1__: View) -> Ret {
     let a = {
         let out__: adt_network::InetRef<'_> = {
-            let pv = (unsafe { ::fmgr::PackedVarlena::from_ptr(a0__.ptr) });
+            let pv = crate::shims::raw::packed_image(a0__.bytes());
             adt_network::InetRef::from_payload(pv.data())
         };
         out__
     };
     let b = {
         let out__: adt_network::InetRef<'_> = {
-            let pv = (unsafe { ::fmgr::PackedVarlena::from_ptr(a1__.ptr) });
+            let pv = crate::shims::raw::packed_image(a1__.bytes());
             adt_network::InetRef::from_payload(pv.data())
         };
         out__
@@ -2349,14 +2013,14 @@ pub extern "C-unwind" fn network_le(e__: *mut ErrSlot, a0__: View, a1__: View) -
 pub extern "C-unwind" fn network_gt(e__: *mut ErrSlot, a0__: View, a1__: View) -> Ret {
     let a = {
         let out__: adt_network::InetRef<'_> = {
-            let pv = (unsafe { ::fmgr::PackedVarlena::from_ptr(a0__.ptr) });
+            let pv = crate::shims::raw::packed_image(a0__.bytes());
             adt_network::InetRef::from_payload(pv.data())
         };
         out__
     };
     let b = {
         let out__: adt_network::InetRef<'_> = {
-            let pv = (unsafe { ::fmgr::PackedVarlena::from_ptr(a1__.ptr) });
+            let pv = crate::shims::raw::packed_image(a1__.bytes());
             adt_network::InetRef::from_payload(pv.data())
         };
         out__
@@ -2367,14 +2031,14 @@ pub extern "C-unwind" fn network_gt(e__: *mut ErrSlot, a0__: View, a1__: View) -
 pub extern "C-unwind" fn network_ge(e__: *mut ErrSlot, a0__: View, a1__: View) -> Ret {
     let a = {
         let out__: adt_network::InetRef<'_> = {
-            let pv = (unsafe { ::fmgr::PackedVarlena::from_ptr(a0__.ptr) });
+            let pv = crate::shims::raw::packed_image(a0__.bytes());
             adt_network::InetRef::from_payload(pv.data())
         };
         out__
     };
     let b = {
         let out__: adt_network::InetRef<'_> = {
-            let pv = (unsafe { ::fmgr::PackedVarlena::from_ptr(a1__.ptr) });
+            let pv = crate::shims::raw::packed_image(a1__.bytes());
             adt_network::InetRef::from_payload(pv.data())
         };
         out__
@@ -2385,14 +2049,14 @@ pub extern "C-unwind" fn network_ge(e__: *mut ErrSlot, a0__: View, a1__: View) -
 pub extern "C-unwind" fn network_ne(e__: *mut ErrSlot, a0__: View, a1__: View) -> Ret {
     let a = {
         let out__: adt_network::InetRef<'_> = {
-            let pv = (unsafe { ::fmgr::PackedVarlena::from_ptr(a0__.ptr) });
+            let pv = crate::shims::raw::packed_image(a0__.bytes());
             adt_network::InetRef::from_payload(pv.data())
         };
         out__
     };
     let b = {
         let out__: adt_network::InetRef<'_> = {
-            let pv = (unsafe { ::fmgr::PackedVarlena::from_ptr(a1__.ptr) });
+            let pv = crate::shims::raw::packed_image(a1__.bytes());
             adt_network::InetRef::from_payload(pv.data())
         };
         out__
@@ -2403,14 +2067,14 @@ pub extern "C-unwind" fn network_ne(e__: *mut ErrSlot, a0__: View, a1__: View) -
 pub extern "C-unwind" fn network_cmp(e__: *mut ErrSlot, a0__: View, a1__: View) -> Ret {
     let a = {
         let out__: adt_network::InetRef<'_> = {
-            let pv = (unsafe { ::fmgr::PackedVarlena::from_ptr(a0__.ptr) });
+            let pv = crate::shims::raw::packed_image(a0__.bytes());
             adt_network::InetRef::from_payload(pv.data())
         };
         out__
     };
     let b = {
         let out__: adt_network::InetRef<'_> = {
-            let pv = (unsafe { ::fmgr::PackedVarlena::from_ptr(a1__.ptr) });
+            let pv = crate::shims::raw::packed_image(a1__.bytes());
             adt_network::InetRef::from_payload(pv.data())
         };
         out__
@@ -2421,14 +2085,14 @@ pub extern "C-unwind" fn network_cmp(e__: *mut ErrSlot, a0__: View, a1__: View) 
 pub extern "C-unwind" fn network_sub(e__: *mut ErrSlot, a0__: View, a1__: View) -> Ret {
     let a = {
         let out__: adt_network::InetRef<'_> = {
-            let pv = (unsafe { ::fmgr::PackedVarlena::from_ptr(a0__.ptr) });
+            let pv = crate::shims::raw::packed_image(a0__.bytes());
             adt_network::InetRef::from_payload(pv.data())
         };
         out__
     };
     let b = {
         let out__: adt_network::InetRef<'_> = {
-            let pv = (unsafe { ::fmgr::PackedVarlena::from_ptr(a1__.ptr) });
+            let pv = crate::shims::raw::packed_image(a1__.bytes());
             adt_network::InetRef::from_payload(pv.data())
         };
         out__
@@ -2439,14 +2103,14 @@ pub extern "C-unwind" fn network_sub(e__: *mut ErrSlot, a0__: View, a1__: View) 
 pub extern "C-unwind" fn network_subeq(e__: *mut ErrSlot, a0__: View, a1__: View) -> Ret {
     let a = {
         let out__: adt_network::InetRef<'_> = {
-            let pv = (unsafe { ::fmgr::PackedVarlena::from_ptr(a0__.ptr) });
+            let pv = crate::shims::raw::packed_image(a0__.bytes());
             adt_network::InetRef::from_payload(pv.data())
         };
         out__
     };
     let b = {
         let out__: adt_network::InetRef<'_> = {
-            let pv = (unsafe { ::fmgr::PackedVarlena::from_ptr(a1__.ptr) });
+            let pv = crate::shims::raw::packed_image(a1__.bytes());
             adt_network::InetRef::from_payload(pv.data())
         };
         out__
@@ -2457,14 +2121,14 @@ pub extern "C-unwind" fn network_subeq(e__: *mut ErrSlot, a0__: View, a1__: View
 pub extern "C-unwind" fn network_sup(e__: *mut ErrSlot, a0__: View, a1__: View) -> Ret {
     let a = {
         let out__: adt_network::InetRef<'_> = {
-            let pv = (unsafe { ::fmgr::PackedVarlena::from_ptr(a0__.ptr) });
+            let pv = crate::shims::raw::packed_image(a0__.bytes());
             adt_network::InetRef::from_payload(pv.data())
         };
         out__
     };
     let b = {
         let out__: adt_network::InetRef<'_> = {
-            let pv = (unsafe { ::fmgr::PackedVarlena::from_ptr(a1__.ptr) });
+            let pv = crate::shims::raw::packed_image(a1__.bytes());
             adt_network::InetRef::from_payload(pv.data())
         };
         out__
@@ -2475,14 +2139,14 @@ pub extern "C-unwind" fn network_sup(e__: *mut ErrSlot, a0__: View, a1__: View) 
 pub extern "C-unwind" fn network_supeq(e__: *mut ErrSlot, a0__: View, a1__: View) -> Ret {
     let a = {
         let out__: adt_network::InetRef<'_> = {
-            let pv = (unsafe { ::fmgr::PackedVarlena::from_ptr(a0__.ptr) });
+            let pv = crate::shims::raw::packed_image(a0__.bytes());
             adt_network::InetRef::from_payload(pv.data())
         };
         out__
     };
     let b = {
         let out__: adt_network::InetRef<'_> = {
-            let pv = (unsafe { ::fmgr::PackedVarlena::from_ptr(a1__.ptr) });
+            let pv = crate::shims::raw::packed_image(a1__.bytes());
             adt_network::InetRef::from_payload(pv.data())
         };
         out__
@@ -2549,7 +2213,7 @@ pub extern "C-unwind" fn path_inter(e__: *mut ErrSlot, a0__: View, a1__: View) -
         (|| -> types_error::PgResult<adt_geo::PathRef<'_>> {
             Ok(adt_geo::PathRef::from_payload({
                 let out__: types_error::PgResult<&[u8]> =
-                    { Ok((unsafe { ::fmgr::PackedVarlena::from_ptr(a0__.ptr) }).data()) };
+                    { Ok(crate::shims::raw::packed_image(a0__.bytes()).data()) };
                 out__
             }?))
         })()
@@ -2561,7 +2225,7 @@ pub extern "C-unwind" fn path_inter(e__: *mut ErrSlot, a0__: View, a1__: View) -
         (|| -> types_error::PgResult<adt_geo::PathRef<'_>> {
             Ok(adt_geo::PathRef::from_payload({
                 let out__: types_error::PgResult<&[u8]> =
-                    { Ok((unsafe { ::fmgr::PackedVarlena::from_ptr(a1__.ptr) }).data()) };
+                    { Ok(crate::shims::raw::packed_image(a1__.bytes()).data()) };
                 out__
             }?))
         })()
@@ -2666,7 +2330,7 @@ pub extern "C-unwind" fn path_area(e__: *mut ErrSlot, a0__: View) -> Ret {
         (|| -> types_error::PgResult<adt_geo::PathRef<'_>> {
             Ok(adt_geo::PathRef::from_payload({
                 let out__: types_error::PgResult<&[u8]> =
-                    { Ok((unsafe { ::fmgr::PackedVarlena::from_ptr(a0__.ptr) }).data()) };
+                    { Ok(crate::shims::raw::packed_image(a0__.bytes()).data()) };
                 out__
             }?))
         })()
@@ -2688,7 +2352,7 @@ pub extern "C-unwind" fn path_n_lt(e__: *mut ErrSlot, a0__: View, a1__: View) ->
         (|| -> types_error::PgResult<adt_geo::PathRef<'_>> {
             Ok(adt_geo::PathRef::from_payload({
                 let out__: types_error::PgResult<&[u8]> =
-                    { Ok((unsafe { ::fmgr::PackedVarlena::from_ptr(a0__.ptr) }).data()) };
+                    { Ok(crate::shims::raw::packed_image(a0__.bytes()).data()) };
                 out__
             }?))
         })()
@@ -2700,7 +2364,7 @@ pub extern "C-unwind" fn path_n_lt(e__: *mut ErrSlot, a0__: View, a1__: View) ->
         (|| -> types_error::PgResult<adt_geo::PathRef<'_>> {
             Ok(adt_geo::PathRef::from_payload({
                 let out__: types_error::PgResult<&[u8]> =
-                    { Ok((unsafe { ::fmgr::PackedVarlena::from_ptr(a1__.ptr) }).data()) };
+                    { Ok(crate::shims::raw::packed_image(a1__.bytes()).data()) };
                 out__
             }?))
         })()
@@ -2716,7 +2380,7 @@ pub extern "C-unwind" fn path_n_gt(e__: *mut ErrSlot, a0__: View, a1__: View) ->
         (|| -> types_error::PgResult<adt_geo::PathRef<'_>> {
             Ok(adt_geo::PathRef::from_payload({
                 let out__: types_error::PgResult<&[u8]> =
-                    { Ok((unsafe { ::fmgr::PackedVarlena::from_ptr(a0__.ptr) }).data()) };
+                    { Ok(crate::shims::raw::packed_image(a0__.bytes()).data()) };
                 out__
             }?))
         })()
@@ -2728,7 +2392,7 @@ pub extern "C-unwind" fn path_n_gt(e__: *mut ErrSlot, a0__: View, a1__: View) ->
         (|| -> types_error::PgResult<adt_geo::PathRef<'_>> {
             Ok(adt_geo::PathRef::from_payload({
                 let out__: types_error::PgResult<&[u8]> =
-                    { Ok((unsafe { ::fmgr::PackedVarlena::from_ptr(a1__.ptr) }).data()) };
+                    { Ok(crate::shims::raw::packed_image(a1__.bytes()).data()) };
                 out__
             }?))
         })()
@@ -2744,7 +2408,7 @@ pub extern "C-unwind" fn path_n_eq(e__: *mut ErrSlot, a0__: View, a1__: View) ->
         (|| -> types_error::PgResult<adt_geo::PathRef<'_>> {
             Ok(adt_geo::PathRef::from_payload({
                 let out__: types_error::PgResult<&[u8]> =
-                    { Ok((unsafe { ::fmgr::PackedVarlena::from_ptr(a0__.ptr) }).data()) };
+                    { Ok(crate::shims::raw::packed_image(a0__.bytes()).data()) };
                 out__
             }?))
         })()
@@ -2756,7 +2420,7 @@ pub extern "C-unwind" fn path_n_eq(e__: *mut ErrSlot, a0__: View, a1__: View) ->
         (|| -> types_error::PgResult<adt_geo::PathRef<'_>> {
             Ok(adt_geo::PathRef::from_payload({
                 let out__: types_error::PgResult<&[u8]> =
-                    { Ok((unsafe { ::fmgr::PackedVarlena::from_ptr(a1__.ptr) }).data()) };
+                    { Ok(crate::shims::raw::packed_image(a1__.bytes()).data()) };
                 out__
             }?))
         })()
@@ -2772,7 +2436,7 @@ pub extern "C-unwind" fn path_n_le(e__: *mut ErrSlot, a0__: View, a1__: View) ->
         (|| -> types_error::PgResult<adt_geo::PathRef<'_>> {
             Ok(adt_geo::PathRef::from_payload({
                 let out__: types_error::PgResult<&[u8]> =
-                    { Ok((unsafe { ::fmgr::PackedVarlena::from_ptr(a0__.ptr) }).data()) };
+                    { Ok(crate::shims::raw::packed_image(a0__.bytes()).data()) };
                 out__
             }?))
         })()
@@ -2784,7 +2448,7 @@ pub extern "C-unwind" fn path_n_le(e__: *mut ErrSlot, a0__: View, a1__: View) ->
         (|| -> types_error::PgResult<adt_geo::PathRef<'_>> {
             Ok(adt_geo::PathRef::from_payload({
                 let out__: types_error::PgResult<&[u8]> =
-                    { Ok((unsafe { ::fmgr::PackedVarlena::from_ptr(a1__.ptr) }).data()) };
+                    { Ok(crate::shims::raw::packed_image(a1__.bytes()).data()) };
                 out__
             }?))
         })()
@@ -2800,7 +2464,7 @@ pub extern "C-unwind" fn path_n_ge(e__: *mut ErrSlot, a0__: View, a1__: View) ->
         (|| -> types_error::PgResult<adt_geo::PathRef<'_>> {
             Ok(adt_geo::PathRef::from_payload({
                 let out__: types_error::PgResult<&[u8]> =
-                    { Ok((unsafe { ::fmgr::PackedVarlena::from_ptr(a0__.ptr) }).data()) };
+                    { Ok(crate::shims::raw::packed_image(a0__.bytes()).data()) };
                 out__
             }?))
         })()
@@ -2812,7 +2476,7 @@ pub extern "C-unwind" fn path_n_ge(e__: *mut ErrSlot, a0__: View, a1__: View) ->
         (|| -> types_error::PgResult<adt_geo::PathRef<'_>> {
             Ok(adt_geo::PathRef::from_payload({
                 let out__: types_error::PgResult<&[u8]> =
-                    { Ok((unsafe { ::fmgr::PackedVarlena::from_ptr(a1__.ptr) }).data()) };
+                    { Ok(crate::shims::raw::packed_image(a1__.bytes()).data()) };
                 out__
             }?))
         })()
@@ -2828,7 +2492,7 @@ pub extern "C-unwind" fn path_length(e__: *mut ErrSlot, a0__: View) -> Ret {
         (|| -> types_error::PgResult<adt_geo::PathRef<'_>> {
             Ok(adt_geo::PathRef::from_payload({
                 let out__: types_error::PgResult<&[u8]> =
-                    { Ok((unsafe { ::fmgr::PackedVarlena::from_ptr(a0__.ptr) }).data()) };
+                    { Ok(crate::shims::raw::packed_image(a0__.bytes()).data()) };
                 out__
             }?))
         })()
@@ -3096,16 +2760,7 @@ pub extern "C-unwind" fn lseg_eq(e__: *mut ErrSlot, a0__: View, a1__: View) -> R
 
 pub extern "C-unwind" fn timestamptz_izone(e__: *mut ErrSlot, a0__: View, a1__: i64) -> Ret {
     let zone = {
-        let out__: adt_datetime::Interval = {
-            (unsafe {
-                let p = a0__.ptr;
-                adt_datetime::Interval {
-                    time: (p as *const i64).read_unaligned(),
-                    day: (p.add(8) as *const i32).read_unaligned(),
-                    month: (p.add(12) as *const i32).read_unaligned(),
-                }
-            })
-        };
+        let out__: adt_datetime::Interval = { a0__.interval() };
         out__
     };
     ok(
@@ -3118,7 +2773,7 @@ pub extern "C-unwind" fn timestamptz_izone(e__: *mut ErrSlot, a0__: View, a1__: 
 
 pub extern "C-unwind" fn aclcontains(e__: *mut ErrSlot, a0__: View, a1__: View) -> Ret {
     with_scratch(|mcx__| {
-        let v = (unsafe { ::fmgr::PackedVarlena::from_ptr(a0__.ptr) });
+        let v = crate::shims::raw::packed_image(a0__.bytes());
         let acl = match adt_acl::varlena::decode_acl_payload(mcx__, v.data()) {
             Ok(v__) => v__,
             Err(err__) => return fail(e__, err__.into()),
@@ -3184,29 +2839,11 @@ pub extern "C-unwind" fn aclitem_eq(e__: *mut ErrSlot, a0__: View, a1__: View) -
 
 pub extern "C-unwind" fn interval_eq(e__: *mut ErrSlot, a0__: View, a1__: View) -> Ret {
     let a = {
-        let out__: adt_datetime::Interval = {
-            (unsafe {
-                let p = a0__.ptr;
-                adt_datetime::Interval {
-                    time: (p as *const i64).read_unaligned(),
-                    day: (p.add(8) as *const i32).read_unaligned(),
-                    month: (p.add(12) as *const i32).read_unaligned(),
-                }
-            })
-        };
+        let out__: adt_datetime::Interval = { a0__.interval() };
         out__
     };
     let b = {
-        let out__: adt_datetime::Interval = {
-            (unsafe {
-                let p = a1__.ptr;
-                adt_datetime::Interval {
-                    time: (p as *const i64).read_unaligned(),
-                    day: (p.add(8) as *const i32).read_unaligned(),
-                    month: (p.add(12) as *const i32).read_unaligned(),
-                }
-            })
-        };
+        let out__: adt_datetime::Interval = { a1__.interval() };
         out__
     };
     ok(((adt_timestamp::interval::interval_cmp_internal(&a, &b) == 0) as i64))
@@ -3214,29 +2851,11 @@ pub extern "C-unwind" fn interval_eq(e__: *mut ErrSlot, a0__: View, a1__: View) 
 
 pub extern "C-unwind" fn interval_ne(e__: *mut ErrSlot, a0__: View, a1__: View) -> Ret {
     let a = {
-        let out__: adt_datetime::Interval = {
-            (unsafe {
-                let p = a0__.ptr;
-                adt_datetime::Interval {
-                    time: (p as *const i64).read_unaligned(),
-                    day: (p.add(8) as *const i32).read_unaligned(),
-                    month: (p.add(12) as *const i32).read_unaligned(),
-                }
-            })
-        };
+        let out__: adt_datetime::Interval = { a0__.interval() };
         out__
     };
     let b = {
-        let out__: adt_datetime::Interval = {
-            (unsafe {
-                let p = a1__.ptr;
-                adt_datetime::Interval {
-                    time: (p as *const i64).read_unaligned(),
-                    day: (p.add(8) as *const i32).read_unaligned(),
-                    month: (p.add(12) as *const i32).read_unaligned(),
-                }
-            })
-        };
+        let out__: adt_datetime::Interval = { a1__.interval() };
         out__
     };
     ok(((adt_timestamp::interval::interval_cmp_internal(&a, &b) != 0) as i64))
@@ -3244,29 +2863,11 @@ pub extern "C-unwind" fn interval_ne(e__: *mut ErrSlot, a0__: View, a1__: View) 
 
 pub extern "C-unwind" fn interval_lt(e__: *mut ErrSlot, a0__: View, a1__: View) -> Ret {
     let a = {
-        let out__: adt_datetime::Interval = {
-            (unsafe {
-                let p = a0__.ptr;
-                adt_datetime::Interval {
-                    time: (p as *const i64).read_unaligned(),
-                    day: (p.add(8) as *const i32).read_unaligned(),
-                    month: (p.add(12) as *const i32).read_unaligned(),
-                }
-            })
-        };
+        let out__: adt_datetime::Interval = { a0__.interval() };
         out__
     };
     let b = {
-        let out__: adt_datetime::Interval = {
-            (unsafe {
-                let p = a1__.ptr;
-                adt_datetime::Interval {
-                    time: (p as *const i64).read_unaligned(),
-                    day: (p.add(8) as *const i32).read_unaligned(),
-                    month: (p.add(12) as *const i32).read_unaligned(),
-                }
-            })
-        };
+        let out__: adt_datetime::Interval = { a1__.interval() };
         out__
     };
     ok(((adt_timestamp::interval::interval_cmp_internal(&a, &b) < 0) as i64))
@@ -3274,29 +2875,11 @@ pub extern "C-unwind" fn interval_lt(e__: *mut ErrSlot, a0__: View, a1__: View) 
 
 pub extern "C-unwind" fn interval_le(e__: *mut ErrSlot, a0__: View, a1__: View) -> Ret {
     let a = {
-        let out__: adt_datetime::Interval = {
-            (unsafe {
-                let p = a0__.ptr;
-                adt_datetime::Interval {
-                    time: (p as *const i64).read_unaligned(),
-                    day: (p.add(8) as *const i32).read_unaligned(),
-                    month: (p.add(12) as *const i32).read_unaligned(),
-                }
-            })
-        };
+        let out__: adt_datetime::Interval = { a0__.interval() };
         out__
     };
     let b = {
-        let out__: adt_datetime::Interval = {
-            (unsafe {
-                let p = a1__.ptr;
-                adt_datetime::Interval {
-                    time: (p as *const i64).read_unaligned(),
-                    day: (p.add(8) as *const i32).read_unaligned(),
-                    month: (p.add(12) as *const i32).read_unaligned(),
-                }
-            })
-        };
+        let out__: adt_datetime::Interval = { a1__.interval() };
         out__
     };
     ok(((adt_timestamp::interval::interval_cmp_internal(&a, &b) <= 0) as i64))
@@ -3304,29 +2887,11 @@ pub extern "C-unwind" fn interval_le(e__: *mut ErrSlot, a0__: View, a1__: View) 
 
 pub extern "C-unwind" fn interval_ge(e__: *mut ErrSlot, a0__: View, a1__: View) -> Ret {
     let a = {
-        let out__: adt_datetime::Interval = {
-            (unsafe {
-                let p = a0__.ptr;
-                adt_datetime::Interval {
-                    time: (p as *const i64).read_unaligned(),
-                    day: (p.add(8) as *const i32).read_unaligned(),
-                    month: (p.add(12) as *const i32).read_unaligned(),
-                }
-            })
-        };
+        let out__: adt_datetime::Interval = { a0__.interval() };
         out__
     };
     let b = {
-        let out__: adt_datetime::Interval = {
-            (unsafe {
-                let p = a1__.ptr;
-                adt_datetime::Interval {
-                    time: (p as *const i64).read_unaligned(),
-                    day: (p.add(8) as *const i32).read_unaligned(),
-                    month: (p.add(12) as *const i32).read_unaligned(),
-                }
-            })
-        };
+        let out__: adt_datetime::Interval = { a1__.interval() };
         out__
     };
     ok(((adt_timestamp::interval::interval_cmp_internal(&a, &b) >= 0) as i64))
@@ -3334,29 +2899,11 @@ pub extern "C-unwind" fn interval_ge(e__: *mut ErrSlot, a0__: View, a1__: View) 
 
 pub extern "C-unwind" fn interval_gt(e__: *mut ErrSlot, a0__: View, a1__: View) -> Ret {
     let a = {
-        let out__: adt_datetime::Interval = {
-            (unsafe {
-                let p = a0__.ptr;
-                adt_datetime::Interval {
-                    time: (p as *const i64).read_unaligned(),
-                    day: (p.add(8) as *const i32).read_unaligned(),
-                    month: (p.add(12) as *const i32).read_unaligned(),
-                }
-            })
-        };
+        let out__: adt_datetime::Interval = { a0__.interval() };
         out__
     };
     let b = {
-        let out__: adt_datetime::Interval = {
-            (unsafe {
-                let p = a1__.ptr;
-                adt_datetime::Interval {
-                    time: (p as *const i64).read_unaligned(),
-                    day: (p.add(8) as *const i32).read_unaligned(),
-                    month: (p.add(12) as *const i32).read_unaligned(),
-                }
-            })
-        };
+        let out__: adt_datetime::Interval = { a1__.interval() };
         out__
     };
     ok(((adt_timestamp::interval::interval_cmp_internal(&a, &b) > 0) as i64))
@@ -3364,16 +2911,7 @@ pub extern "C-unwind" fn interval_gt(e__: *mut ErrSlot, a0__: View, a1__: View) 
 
 pub extern "C-unwind" fn timestamptz_pl_interval(e__: *mut ErrSlot, a0__: i64, a1__: View) -> Ret {
     let iv = {
-        let out__: adt_datetime::Interval = {
-            (unsafe {
-                let p = a1__.ptr;
-                adt_datetime::Interval {
-                    time: (p as *const i64).read_unaligned(),
-                    day: (p.add(8) as *const i32).read_unaligned(),
-                    month: (p.add(12) as *const i32).read_unaligned(),
-                }
-            })
-        };
+        let out__: adt_datetime::Interval = { a1__.interval() };
         out__
     };
     ok(
@@ -3386,16 +2924,7 @@ pub extern "C-unwind" fn timestamptz_pl_interval(e__: *mut ErrSlot, a0__: i64, a
 
 pub extern "C-unwind" fn timestamptz_mi_interval(e__: *mut ErrSlot, a0__: i64, a1__: View) -> Ret {
     let iv = {
-        let out__: adt_datetime::Interval = {
-            (unsafe {
-                let p = a1__.ptr;
-                adt_datetime::Interval {
-                    time: (p as *const i64).read_unaligned(),
-                    day: (p.add(8) as *const i32).read_unaligned(),
-                    month: (p.add(12) as *const i32).read_unaligned(),
-                }
-            })
-        };
+        let out__: adt_datetime::Interval = { a1__.interval() };
         out__
     };
     ok(
@@ -3464,15 +2993,7 @@ pub extern "C-unwind" fn tideq(e__: *mut ErrSlot, a0__: View, a1__: View) -> Ret
 
 pub extern "C-unwind" fn datetimetz_timestamptz(e__: *mut ErrSlot, a0__: i64, a1__: View) -> Ret {
     let tt = {
-        let out__: adt_date::TimeTzADT = {
-            (unsafe {
-                let p = a1__.ptr;
-                adt_date::TimeTzADT {
-                    time: (p as *const i64).read_unaligned(),
-                    zone: (p.add(8) as *const i32).read_unaligned(),
-                }
-            })
-        };
+        let out__: adt_date::TimeTzADT = { a1__.timetz() };
         out__
     };
     ok((match adt_date::datetimetz_timestamptz(
@@ -3489,29 +3010,11 @@ pub extern "C-unwind" fn datetimetz_timestamptz(e__: *mut ErrSlot, a0__: i64, a1
 
 pub extern "C-unwind" fn interval_cmp(e__: *mut ErrSlot, a0__: View, a1__: View) -> Ret {
     let a = {
-        let out__: adt_datetime::Interval = {
-            (unsafe {
-                let p = a0__.ptr;
-                adt_datetime::Interval {
-                    time: (p as *const i64).read_unaligned(),
-                    day: (p.add(8) as *const i32).read_unaligned(),
-                    month: (p.add(12) as *const i32).read_unaligned(),
-                }
-            })
-        };
+        let out__: adt_datetime::Interval = { a0__.interval() };
         out__
     };
     let b = {
-        let out__: adt_datetime::Interval = {
-            (unsafe {
-                let p = a1__.ptr;
-                adt_datetime::Interval {
-                    time: (p as *const i64).read_unaligned(),
-                    day: (p.add(8) as *const i32).read_unaligned(),
-                    month: (p.add(12) as *const i32).read_unaligned(),
-                }
-            })
-        };
+        let out__: adt_datetime::Interval = { a1__.interval() };
         out__
     };
     ok((adt_timestamp::interval::interval_cmp_internal(&a, &b) as i64))
@@ -3519,27 +3022,11 @@ pub extern "C-unwind" fn interval_cmp(e__: *mut ErrSlot, a0__: View, a1__: View)
 
 pub extern "C-unwind" fn timetz_eq(e__: *mut ErrSlot, a0__: View, a1__: View) -> Ret {
     let a = {
-        let out__: adt_date::TimeTzADT = {
-            (unsafe {
-                let p = a0__.ptr;
-                adt_date::TimeTzADT {
-                    time: (p as *const i64).read_unaligned(),
-                    zone: (p.add(8) as *const i32).read_unaligned(),
-                }
-            })
-        };
+        let out__: adt_date::TimeTzADT = { a0__.timetz() };
         out__
     };
     let b = {
-        let out__: adt_date::TimeTzADT = {
-            (unsafe {
-                let p = a1__.ptr;
-                adt_date::TimeTzADT {
-                    time: (p as *const i64).read_unaligned(),
-                    zone: (p.add(8) as *const i32).read_unaligned(),
-                }
-            })
-        };
+        let out__: adt_date::TimeTzADT = { a1__.timetz() };
         out__
     };
     ok(((adt_date::timetz_cmp_internal(&a, &b) == 0) as i64))
@@ -3547,27 +3034,11 @@ pub extern "C-unwind" fn timetz_eq(e__: *mut ErrSlot, a0__: View, a1__: View) ->
 
 pub extern "C-unwind" fn timetz_ne(e__: *mut ErrSlot, a0__: View, a1__: View) -> Ret {
     let a = {
-        let out__: adt_date::TimeTzADT = {
-            (unsafe {
-                let p = a0__.ptr;
-                adt_date::TimeTzADT {
-                    time: (p as *const i64).read_unaligned(),
-                    zone: (p.add(8) as *const i32).read_unaligned(),
-                }
-            })
-        };
+        let out__: adt_date::TimeTzADT = { a0__.timetz() };
         out__
     };
     let b = {
-        let out__: adt_date::TimeTzADT = {
-            (unsafe {
-                let p = a1__.ptr;
-                adt_date::TimeTzADT {
-                    time: (p as *const i64).read_unaligned(),
-                    zone: (p.add(8) as *const i32).read_unaligned(),
-                }
-            })
-        };
+        let out__: adt_date::TimeTzADT = { a1__.timetz() };
         out__
     };
     ok(((adt_date::timetz_cmp_internal(&a, &b) != 0) as i64))
@@ -3575,27 +3046,11 @@ pub extern "C-unwind" fn timetz_ne(e__: *mut ErrSlot, a0__: View, a1__: View) ->
 
 pub extern "C-unwind" fn timetz_lt(e__: *mut ErrSlot, a0__: View, a1__: View) -> Ret {
     let a = {
-        let out__: adt_date::TimeTzADT = {
-            (unsafe {
-                let p = a0__.ptr;
-                adt_date::TimeTzADT {
-                    time: (p as *const i64).read_unaligned(),
-                    zone: (p.add(8) as *const i32).read_unaligned(),
-                }
-            })
-        };
+        let out__: adt_date::TimeTzADT = { a0__.timetz() };
         out__
     };
     let b = {
-        let out__: adt_date::TimeTzADT = {
-            (unsafe {
-                let p = a1__.ptr;
-                adt_date::TimeTzADT {
-                    time: (p as *const i64).read_unaligned(),
-                    zone: (p.add(8) as *const i32).read_unaligned(),
-                }
-            })
-        };
+        let out__: adt_date::TimeTzADT = { a1__.timetz() };
         out__
     };
     ok(((adt_date::timetz_cmp_internal(&a, &b) < 0) as i64))
@@ -3603,27 +3058,11 @@ pub extern "C-unwind" fn timetz_lt(e__: *mut ErrSlot, a0__: View, a1__: View) ->
 
 pub extern "C-unwind" fn timetz_le(e__: *mut ErrSlot, a0__: View, a1__: View) -> Ret {
     let a = {
-        let out__: adt_date::TimeTzADT = {
-            (unsafe {
-                let p = a0__.ptr;
-                adt_date::TimeTzADT {
-                    time: (p as *const i64).read_unaligned(),
-                    zone: (p.add(8) as *const i32).read_unaligned(),
-                }
-            })
-        };
+        let out__: adt_date::TimeTzADT = { a0__.timetz() };
         out__
     };
     let b = {
-        let out__: adt_date::TimeTzADT = {
-            (unsafe {
-                let p = a1__.ptr;
-                adt_date::TimeTzADT {
-                    time: (p as *const i64).read_unaligned(),
-                    zone: (p.add(8) as *const i32).read_unaligned(),
-                }
-            })
-        };
+        let out__: adt_date::TimeTzADT = { a1__.timetz() };
         out__
     };
     ok(((adt_date::timetz_cmp_internal(&a, &b) <= 0) as i64))
@@ -3631,27 +3070,11 @@ pub extern "C-unwind" fn timetz_le(e__: *mut ErrSlot, a0__: View, a1__: View) ->
 
 pub extern "C-unwind" fn timetz_ge(e__: *mut ErrSlot, a0__: View, a1__: View) -> Ret {
     let a = {
-        let out__: adt_date::TimeTzADT = {
-            (unsafe {
-                let p = a0__.ptr;
-                adt_date::TimeTzADT {
-                    time: (p as *const i64).read_unaligned(),
-                    zone: (p.add(8) as *const i32).read_unaligned(),
-                }
-            })
-        };
+        let out__: adt_date::TimeTzADT = { a0__.timetz() };
         out__
     };
     let b = {
-        let out__: adt_date::TimeTzADT = {
-            (unsafe {
-                let p = a1__.ptr;
-                adt_date::TimeTzADT {
-                    time: (p as *const i64).read_unaligned(),
-                    zone: (p.add(8) as *const i32).read_unaligned(),
-                }
-            })
-        };
+        let out__: adt_date::TimeTzADT = { a1__.timetz() };
         out__
     };
     ok(((adt_date::timetz_cmp_internal(&a, &b) >= 0) as i64))
@@ -3659,27 +3082,11 @@ pub extern "C-unwind" fn timetz_ge(e__: *mut ErrSlot, a0__: View, a1__: View) ->
 
 pub extern "C-unwind" fn timetz_gt(e__: *mut ErrSlot, a0__: View, a1__: View) -> Ret {
     let a = {
-        let out__: adt_date::TimeTzADT = {
-            (unsafe {
-                let p = a0__.ptr;
-                adt_date::TimeTzADT {
-                    time: (p as *const i64).read_unaligned(),
-                    zone: (p.add(8) as *const i32).read_unaligned(),
-                }
-            })
-        };
+        let out__: adt_date::TimeTzADT = { a0__.timetz() };
         out__
     };
     let b = {
-        let out__: adt_date::TimeTzADT = {
-            (unsafe {
-                let p = a1__.ptr;
-                adt_date::TimeTzADT {
-                    time: (p as *const i64).read_unaligned(),
-                    zone: (p.add(8) as *const i32).read_unaligned(),
-                }
-            })
-        };
+        let out__: adt_date::TimeTzADT = { a1__.timetz() };
         out__
     };
     ok(((adt_date::timetz_cmp_internal(&a, &b) > 0) as i64))
@@ -3687,27 +3094,11 @@ pub extern "C-unwind" fn timetz_gt(e__: *mut ErrSlot, a0__: View, a1__: View) ->
 
 pub extern "C-unwind" fn timetz_cmp(e__: *mut ErrSlot, a0__: View, a1__: View) -> Ret {
     let a = {
-        let out__: adt_date::TimeTzADT = {
-            (unsafe {
-                let p = a0__.ptr;
-                adt_date::TimeTzADT {
-                    time: (p as *const i64).read_unaligned(),
-                    zone: (p.add(8) as *const i32).read_unaligned(),
-                }
-            })
-        };
+        let out__: adt_date::TimeTzADT = { a0__.timetz() };
         out__
     };
     let b = {
-        let out__: adt_date::TimeTzADT = {
-            (unsafe {
-                let p = a1__.ptr;
-                adt_date::TimeTzADT {
-                    time: (p as *const i64).read_unaligned(),
-                    zone: (p.add(8) as *const i32).read_unaligned(),
-                }
-            })
-        };
+        let out__: adt_date::TimeTzADT = { a1__.timetz() };
         out__
     };
     ok((adt_date::timetz_cmp_internal(&a, &b) as i64))
@@ -3715,16 +3106,7 @@ pub extern "C-unwind" fn timetz_cmp(e__: *mut ErrSlot, a0__: View, a1__: View) -
 
 pub extern "C-unwind" fn interval_finite(e__: *mut ErrSlot, a0__: View) -> Ret {
     ok((!{
-        let out__: adt_datetime::Interval = {
-            (unsafe {
-                let p = a0__.ptr;
-                adt_datetime::Interval {
-                    time: (p as *const i64).read_unaligned(),
-                    day: (p.add(8) as *const i32).read_unaligned(),
-                    month: (p.add(12) as *const i32).read_unaligned(),
-                }
-            })
-        };
+        let out__: adt_datetime::Interval = { a0__.interval() };
         out__
     }
     .not_finite() as i64))
@@ -3818,16 +3200,7 @@ pub extern "C-unwind" fn line_horizontal(e__: *mut ErrSlot, a0__: View) -> Ret {
 
 pub extern "C-unwind" fn interval_time(e__: *mut ErrSlot, a0__: View) -> Ret {
     ok((match adt_date::interval_time(&{
-        let out__: adt_datetime::Interval = {
-            (unsafe {
-                let p = a0__.ptr;
-                adt_datetime::Interval {
-                    time: (p as *const i64).read_unaligned(),
-                    day: (p.add(8) as *const i32).read_unaligned(),
-                    month: (p.add(12) as *const i32).read_unaligned(),
-                }
-            })
-        };
+        let out__: adt_datetime::Interval = { a0__.interval() };
         out__
     }) {
         Ok(v__) => v__,
@@ -3840,7 +3213,7 @@ pub extern "C-unwind" fn poly_contain_pt(e__: *mut ErrSlot, a0__: View, a1__: Vi
         (|| -> types_error::PgResult<adt_geo::PolyRef<'_>> {
             Ok(adt_geo::PolyRef::from_payload({
                 let out__: types_error::PgResult<&[u8]> =
-                    { Ok((unsafe { ::fmgr::PackedVarlena::from_ptr(a0__.ptr) }).data()) };
+                    { Ok(crate::shims::raw::packed_image(a0__.bytes()).data()) };
                 out__
             }?))
         })()
@@ -3869,7 +3242,7 @@ pub extern "C-unwind" fn pt_contained_poly(e__: *mut ErrSlot, a0__: View, a1__: 
         (|| -> types_error::PgResult<adt_geo::PolyRef<'_>> {
             Ok(adt_geo::PolyRef::from_payload({
                 let out__: types_error::PgResult<&[u8]> =
-                    { Ok((unsafe { ::fmgr::PackedVarlena::from_ptr(a1__.ptr) }).data()) };
+                    { Ok(crate::shims::raw::packed_image(a1__.bytes()).data()) };
                 out__
             }?))
         })()
@@ -3888,7 +3261,7 @@ pub extern "C-unwind" fn path_isclosed(e__: *mut ErrSlot, a0__: View) -> Ret {
         (|| -> types_error::PgResult<adt_geo::PathRef<'_>> {
             Ok(adt_geo::PathRef::from_payload({
                 let out__: types_error::PgResult<&[u8]> =
-                    { Ok((unsafe { ::fmgr::PackedVarlena::from_ptr(a0__.ptr) }).data()) };
+                    { Ok(crate::shims::raw::packed_image(a0__.bytes()).data()) };
                 out__
             }?))
         })()
@@ -3904,7 +3277,7 @@ pub extern "C-unwind" fn path_isopen(e__: *mut ErrSlot, a0__: View) -> Ret {
         (|| -> types_error::PgResult<adt_geo::PathRef<'_>> {
             Ok(adt_geo::PathRef::from_payload({
                 let out__: types_error::PgResult<&[u8]> =
-                    { Ok((unsafe { ::fmgr::PackedVarlena::from_ptr(a0__.ptr) }).data()) };
+                    { Ok(crate::shims::raw::packed_image(a0__.bytes()).data()) };
                 out__
             }?))
         })()
@@ -3920,7 +3293,7 @@ pub extern "C-unwind" fn path_npoints(e__: *mut ErrSlot, a0__: View) -> Ret {
         (|| -> types_error::PgResult<adt_geo::PathRef<'_>> {
             Ok(adt_geo::PathRef::from_payload({
                 let out__: types_error::PgResult<&[u8]> =
-                    { Ok((unsafe { ::fmgr::PackedVarlena::from_ptr(a0__.ptr) }).data()) };
+                    { Ok(crate::shims::raw::packed_image(a0__.bytes()).data()) };
                 out__
             }?))
         })()
@@ -3936,7 +3309,7 @@ pub extern "C-unwind" fn poly_npoints(e__: *mut ErrSlot, a0__: View) -> Ret {
         (|| -> types_error::PgResult<adt_geo::PolyRef<'_>> {
             Ok(adt_geo::PolyRef::from_payload({
                 let out__: types_error::PgResult<&[u8]> =
-                    { Ok((unsafe { ::fmgr::PackedVarlena::from_ptr(a0__.ptr) }).data()) };
+                    { Ok(crate::shims::raw::packed_image(a0__.bytes()).data()) };
                 out__
             }?))
         })()
@@ -4752,8 +4125,8 @@ pub extern "C-unwind" fn line_intersect(e__: *mut ErrSlot, a0__: View, a1__: Vie
 pub extern "C-unwind" fn biteq(e__: *mut ErrSlot, a0__: View, a1__: View) -> Ret {
     {
         let test_1__ = |c| datum::Datum::from_bool((c == 0));
-        let a = (unsafe { ::fmgr::PackedVarlena::from_ptr(a0__.ptr) });
-        let b = (unsafe { ::fmgr::PackedVarlena::from_ptr(a1__.ptr) });
+        let a = crate::shims::raw::packed_image(a0__.bytes());
+        let b = crate::shims::raw::packed_image(a1__.bytes());
         ok(((test_1__)(adt_varbit::bit_cmp_payload(a.data(), b.data())).as_bool() as i64))
     }
 }
@@ -4761,8 +4134,8 @@ pub extern "C-unwind" fn biteq(e__: *mut ErrSlot, a0__: View, a1__: View) -> Ret
 pub extern "C-unwind" fn bitne(e__: *mut ErrSlot, a0__: View, a1__: View) -> Ret {
     {
         let test_1__ = |c| datum::Datum::from_bool((c != 0));
-        let a = (unsafe { ::fmgr::PackedVarlena::from_ptr(a0__.ptr) });
-        let b = (unsafe { ::fmgr::PackedVarlena::from_ptr(a1__.ptr) });
+        let a = crate::shims::raw::packed_image(a0__.bytes());
+        let b = crate::shims::raw::packed_image(a1__.bytes());
         ok(((test_1__)(adt_varbit::bit_cmp_payload(a.data(), b.data())).as_bool() as i64))
     }
 }
@@ -4770,8 +4143,8 @@ pub extern "C-unwind" fn bitne(e__: *mut ErrSlot, a0__: View, a1__: View) -> Ret
 pub extern "C-unwind" fn bitge(e__: *mut ErrSlot, a0__: View, a1__: View) -> Ret {
     {
         let test_1__ = |c| datum::Datum::from_bool((c >= 0));
-        let a = (unsafe { ::fmgr::PackedVarlena::from_ptr(a0__.ptr) });
-        let b = (unsafe { ::fmgr::PackedVarlena::from_ptr(a1__.ptr) });
+        let a = crate::shims::raw::packed_image(a0__.bytes());
+        let b = crate::shims::raw::packed_image(a1__.bytes());
         ok(((test_1__)(adt_varbit::bit_cmp_payload(a.data(), b.data())).as_bool() as i64))
     }
 }
@@ -4779,8 +4152,8 @@ pub extern "C-unwind" fn bitge(e__: *mut ErrSlot, a0__: View, a1__: View) -> Ret
 pub extern "C-unwind" fn bitgt(e__: *mut ErrSlot, a0__: View, a1__: View) -> Ret {
     {
         let test_1__ = |c| datum::Datum::from_bool((c > 0));
-        let a = (unsafe { ::fmgr::PackedVarlena::from_ptr(a0__.ptr) });
-        let b = (unsafe { ::fmgr::PackedVarlena::from_ptr(a1__.ptr) });
+        let a = crate::shims::raw::packed_image(a0__.bytes());
+        let b = crate::shims::raw::packed_image(a1__.bytes());
         ok(((test_1__)(adt_varbit::bit_cmp_payload(a.data(), b.data())).as_bool() as i64))
     }
 }
@@ -4788,8 +4161,8 @@ pub extern "C-unwind" fn bitgt(e__: *mut ErrSlot, a0__: View, a1__: View) -> Ret
 pub extern "C-unwind" fn bitle(e__: *mut ErrSlot, a0__: View, a1__: View) -> Ret {
     {
         let test_1__ = |c| datum::Datum::from_bool((c <= 0));
-        let a = (unsafe { ::fmgr::PackedVarlena::from_ptr(a0__.ptr) });
-        let b = (unsafe { ::fmgr::PackedVarlena::from_ptr(a1__.ptr) });
+        let a = crate::shims::raw::packed_image(a0__.bytes());
+        let b = crate::shims::raw::packed_image(a1__.bytes());
         ok(((test_1__)(adt_varbit::bit_cmp_payload(a.data(), b.data())).as_bool() as i64))
     }
 }
@@ -4797,8 +4170,8 @@ pub extern "C-unwind" fn bitle(e__: *mut ErrSlot, a0__: View, a1__: View) -> Ret
 pub extern "C-unwind" fn bitlt(e__: *mut ErrSlot, a0__: View, a1__: View) -> Ret {
     {
         let test_1__ = |c| datum::Datum::from_bool((c < 0));
-        let a = (unsafe { ::fmgr::PackedVarlena::from_ptr(a0__.ptr) });
-        let b = (unsafe { ::fmgr::PackedVarlena::from_ptr(a1__.ptr) });
+        let a = crate::shims::raw::packed_image(a0__.bytes());
+        let b = crate::shims::raw::packed_image(a1__.bytes());
         ok(((test_1__)(adt_varbit::bit_cmp_payload(a.data(), b.data())).as_bool() as i64))
     }
 }
@@ -4806,24 +4179,24 @@ pub extern "C-unwind" fn bitlt(e__: *mut ErrSlot, a0__: View, a1__: View) -> Ret
 pub extern "C-unwind" fn bitcmp(e__: *mut ErrSlot, a0__: View, a1__: View) -> Ret {
     {
         let test_1__ = datum::Datum::from_i32;
-        let a = (unsafe { ::fmgr::PackedVarlena::from_ptr(a0__.ptr) });
-        let b = (unsafe { ::fmgr::PackedVarlena::from_ptr(a1__.ptr) });
+        let a = crate::shims::raw::packed_image(a0__.bytes());
+        let b = crate::shims::raw::packed_image(a1__.bytes());
         ok(((test_1__)(adt_varbit::bit_cmp_payload(a.data(), b.data())).as_i32() as i64))
     }
 }
 
 pub extern "C-unwind" fn bitlength(e__: *mut ErrSlot, a0__: View) -> Ret {
-    let v = (unsafe { ::fmgr::PackedVarlena::from_ptr(a0__.ptr) });
+    let v = crate::shims::raw::packed_image(a0__.bytes());
     ok(((adt_varbit::payload_bitlen(v.data()) as i32) as i64))
 }
 
 pub extern "C-unwind" fn bitoctetlength(e__: *mut ErrSlot, a0__: View) -> Ret {
-    let v = (unsafe { ::fmgr::PackedVarlena::from_ptr(a0__.ptr) });
+    let v = crate::shims::raw::packed_image(a0__.bytes());
     ok(((adt_varbit::payload_bits(v.data()).len() as i32) as i64))
 }
 
 pub extern "C-unwind" fn bittoint4(e__: *mut ErrSlot, a0__: View) -> Ret {
-    let v = (unsafe { ::fmgr::PackedVarlena::from_ptr(a0__.ptr) });
+    let v = crate::shims::raw::packed_image(a0__.bytes());
     ok((match adt_varbit::bittoint4_core(v.data()) {
         Ok(v__) => v__,
         Err(err__) => return fail(e__, err__.into()),
@@ -4832,15 +4205,7 @@ pub extern "C-unwind" fn bittoint4(e__: *mut ErrSlot, a0__: View) -> Ret {
 
 pub extern "C-unwind" fn timetz_hash(e__: *mut ErrSlot, a0__: View) -> Ret {
     let tt = {
-        let out__: adt_date::TimeTzADT = {
-            (unsafe {
-                let p = a0__.ptr;
-                adt_date::TimeTzADT {
-                    time: (p as *const i64).read_unaligned(),
-                    zone: (p.add(8) as *const i32).read_unaligned(),
-                }
-            })
-        };
+        let out__: adt_date::TimeTzADT = { a0__.timetz() };
         out__
     };
     let h = (hashfn::hash_bytes_uint32(adt_date::int64_hash_fold(tt.time))
@@ -4850,24 +4215,15 @@ pub extern "C-unwind" fn timetz_hash(e__: *mut ErrSlot, a0__: View) -> Ret {
 
 pub extern "C-unwind" fn interval_hash(e__: *mut ErrSlot, a0__: View) -> Ret {
     let span64 = (adt_timestamp::interval::interval_cmp_value(&{
-        let out__: adt_datetime::Interval = {
-            (unsafe {
-                let p = a0__.ptr;
-                adt_datetime::Interval {
-                    time: (p as *const i64).read_unaligned(),
-                    day: (p.add(8) as *const i32).read_unaligned(),
-                    month: (p.add(12) as *const i32).read_unaligned(),
-                }
-            })
-        };
+        let out__: adt_datetime::Interval = { a0__.interval() };
         out__
     }) as i64);
     ok(((hashfn::hash_bytes_uint32(adt_date::int64_hash_fold(span64)) as i32) as i64))
 }
 
 pub extern "C-unwind" fn bitposition(e__: *mut ErrSlot, a0__: View, a1__: View) -> Ret {
-    let s = (unsafe { ::fmgr::PackedVarlena::from_ptr(a0__.ptr) });
-    let sub = (unsafe { ::fmgr::PackedVarlena::from_ptr(a1__.ptr) });
+    let s = crate::shims::raw::packed_image(a0__.bytes());
+    let sub = crate::shims::raw::packed_image(a1__.bytes());
     ok((adt_varbit::bitposition_core(s.data(), sub.data()) as i64))
 }
 
@@ -5109,16 +4465,7 @@ pub extern "C-unwind" fn numeric_float8(e__: *mut ErrSlot, a0__: View) -> Ret {
 
 pub extern "C-unwind" fn time_pl_interval(e__: *mut ErrSlot, a0__: i64, a1__: View) -> Ret {
     let iv = {
-        let out__: adt_datetime::Interval = {
-            (unsafe {
-                let p = a1__.ptr;
-                adt_datetime::Interval {
-                    time: (p as *const i64).read_unaligned(),
-                    day: (p.add(8) as *const i32).read_unaligned(),
-                    month: (p.add(12) as *const i32).read_unaligned(),
-                }
-            })
-        };
+        let out__: adt_datetime::Interval = { a1__.interval() };
         out__
     };
     ok((match adt_date::time_pl_interval(a0__, &iv) {
@@ -5129,16 +4476,7 @@ pub extern "C-unwind" fn time_pl_interval(e__: *mut ErrSlot, a0__: i64, a1__: Vi
 
 pub extern "C-unwind" fn time_mi_interval(e__: *mut ErrSlot, a0__: i64, a1__: View) -> Ret {
     let iv = {
-        let out__: adt_datetime::Interval = {
-            (unsafe {
-                let p = a1__.ptr;
-                adt_datetime::Interval {
-                    time: (p as *const i64).read_unaligned(),
-                    day: (p.add(8) as *const i32).read_unaligned(),
-                    month: (p.add(12) as *const i32).read_unaligned(),
-                }
-            })
-        };
+        let out__: adt_datetime::Interval = { a1__.interval() };
         out__
     };
     ok((match adt_date::time_mi_interval(a0__, &iv) {
@@ -5215,7 +4553,7 @@ pub extern "C-unwind" fn float8_avg(e__: *mut ErrSlot, a0__: View) -> Ret {
         let t = match {
             (|| -> types_error::PgResult<[f64; { 3 }]> {
                 let raw = a0__.bytes();
-                if (unsafe { types_tuple::varatt::varatt_is_4b_u(raw.as_ptr()) }) {
+                if crate::shims::raw::image_is_plain(raw) {
                     return adt_float::aggregates::check_float8_array::<{ 3 }>(raw, "float8_avg");
                 }
                 let flat = detoast_seams::detoast_attr::call(mcx__, raw)?;
@@ -5237,7 +4575,7 @@ pub extern "C-unwind" fn float8_var_samp(e__: *mut ErrSlot, a0__: View) -> Ret {
         let t = match {
             (|| -> types_error::PgResult<[f64; { 3 }]> {
                 let raw = a0__.bytes();
-                if (unsafe { types_tuple::varatt::varatt_is_4b_u(raw.as_ptr()) }) {
+                if crate::shims::raw::image_is_plain(raw) {
                     return adt_float::aggregates::check_float8_array::<{ 3 }>(
                         raw,
                         "float8_var_samp",
@@ -5262,7 +4600,7 @@ pub extern "C-unwind" fn float8_stddev_samp(e__: *mut ErrSlot, a0__: View) -> Re
         let t = match {
             (|| -> types_error::PgResult<[f64; { 3 }]> {
                 let raw = a0__.bytes();
-                if (unsafe { types_tuple::varatt::varatt_is_4b_u(raw.as_ptr()) }) {
+                if crate::shims::raw::image_is_plain(raw) {
                     return adt_float::aggregates::check_float8_array::<{ 3 }>(
                         raw,
                         "float8_stddev_samp",
@@ -5284,16 +4622,7 @@ pub extern "C-unwind" fn float8_stddev_samp(e__: *mut ErrSlot, a0__: View) -> Re
 
 pub extern "C-unwind" fn timestamp_pl_interval(e__: *mut ErrSlot, a0__: i64, a1__: View) -> Ret {
     let iv = {
-        let out__: adt_datetime::Interval = {
-            (unsafe {
-                let p = a1__.ptr;
-                adt_datetime::Interval {
-                    time: (p as *const i64).read_unaligned(),
-                    day: (p.add(8) as *const i32).read_unaligned(),
-                    month: (p.add(12) as *const i32).read_unaligned(),
-                }
-            })
-        };
+        let out__: adt_datetime::Interval = { a1__.interval() };
         out__
     };
     ok(
@@ -5306,16 +4635,7 @@ pub extern "C-unwind" fn timestamp_pl_interval(e__: *mut ErrSlot, a0__: i64, a1_
 
 pub extern "C-unwind" fn timestamp_mi_interval(e__: *mut ErrSlot, a0__: i64, a1__: View) -> Ret {
     let iv = {
-        let out__: adt_datetime::Interval = {
-            (unsafe {
-                let p = a1__.ptr;
-                adt_datetime::Interval {
-                    time: (p as *const i64).read_unaligned(),
-                    day: (p.add(8) as *const i32).read_unaligned(),
-                    month: (p.add(12) as *const i32).read_unaligned(),
-                }
-            })
-        };
+        let out__: adt_datetime::Interval = { a1__.interval() };
         out__
     };
     ok(
@@ -5328,15 +4648,7 @@ pub extern "C-unwind" fn timestamp_mi_interval(e__: *mut ErrSlot, a0__: i64, a1_
 
 pub extern "C-unwind" fn timetz_time(e__: *mut ErrSlot, a0__: View) -> Ret {
     ok(({
-        let out__: adt_date::TimeTzADT = {
-            (unsafe {
-                let p = a0__.ptr;
-                adt_date::TimeTzADT {
-                    time: (p as *const i64).read_unaligned(),
-                    zone: (p.add(8) as *const i32).read_unaligned(),
-                }
-            })
-        };
+        let out__: adt_date::TimeTzADT = { a0__.timetz() };
         out__
     }
     .time))
@@ -5344,16 +4656,7 @@ pub extern "C-unwind" fn timetz_time(e__: *mut ErrSlot, a0__: View) -> Ret {
 
 pub extern "C-unwind" fn timestamp_izone(e__: *mut ErrSlot, a0__: View, a1__: i64) -> Ret {
     let zone = {
-        let out__: adt_datetime::Interval = {
-            (unsafe {
-                let p = a0__.ptr;
-                adt_datetime::Interval {
-                    time: (p as *const i64).read_unaligned(),
-                    day: (p.add(8) as *const i32).read_unaligned(),
-                    month: (p.add(12) as *const i32).read_unaligned(),
-                }
-            })
-        };
+        let out__: adt_datetime::Interval = { a0__.interval() };
         out__
     };
     ok(
@@ -5366,16 +4669,7 @@ pub extern "C-unwind" fn timestamp_izone(e__: *mut ErrSlot, a0__: View, a1__: i6
 
 pub extern "C-unwind" fn date_pl_interval(e__: *mut ErrSlot, a0__: i64, a1__: View) -> Ret {
     let iv = {
-        let out__: adt_datetime::Interval = {
-            (unsafe {
-                let p = a1__.ptr;
-                adt_datetime::Interval {
-                    time: (p as *const i64).read_unaligned(),
-                    day: (p.add(8) as *const i32).read_unaligned(),
-                    month: (p.add(12) as *const i32).read_unaligned(),
-                }
-            })
-        };
+        let out__: adt_datetime::Interval = { a1__.interval() };
         out__
     };
     ok((match adt_date::date_pl_interval(
@@ -5392,16 +4686,7 @@ pub extern "C-unwind" fn date_pl_interval(e__: *mut ErrSlot, a0__: i64, a1__: Vi
 
 pub extern "C-unwind" fn date_mi_interval(e__: *mut ErrSlot, a0__: i64, a1__: View) -> Ret {
     let iv = {
-        let out__: adt_datetime::Interval = {
-            (unsafe {
-                let p = a1__.ptr;
-                adt_datetime::Interval {
-                    time: (p as *const i64).read_unaligned(),
-                    day: (p.add(8) as *const i32).read_unaligned(),
-                    month: (p.add(12) as *const i32).read_unaligned(),
-                }
-            })
-        };
+        let out__: adt_datetime::Interval = { a1__.interval() };
         out__
     };
     ok((match adt_date::date_mi_interval(
@@ -5417,7 +4702,7 @@ pub extern "C-unwind" fn date_mi_interval(e__: *mut ErrSlot, a0__: i64, a1__: Vi
 }
 
 pub extern "C-unwind" fn bittoint8(e__: *mut ErrSlot, a0__: View) -> Ret {
-    let v = (unsafe { ::fmgr::PackedVarlena::from_ptr(a0__.ptr) });
+    let v = crate::shims::raw::packed_image(a0__.bytes());
     ok((match adt_varbit::bittoint8_core(v.data()) {
         Ok(v__) => v__,
         Err(err__) => return fail(e__, err__.into()),
@@ -5427,7 +4712,7 @@ pub extern "C-unwind" fn bittoint8(e__: *mut ErrSlot, a0__: View) -> Ret {
 pub extern "C-unwind" fn array_lower(e__: *mut ErrSlot, a0__: View, a1__: i64) -> Ret {
     with_scratch(|mcx__| {
         let (ndim, _dims, lbs) = match {
-            (|| -> types_error::PgResult< (i32, [i32; arrayfuncs::foundation::MAXDIM], [i32; arrayfuncs::foundation::MAXDIM], )> { if let Some(eah) = (unsafe { arrayfuncs::expanded::expanded_array(::datum::Datum::from_usize(a0__.ptr as usize)) }) { let eah = (unsafe { &*eah }); return Ok((eah.ndims, eah.dims, eah.lbound)); } if let Some(img) = {  (|| -> Option<& [u8]> { let p = a0__.ptr; if (unsafe { ((*p & 0x03) != 0) }) { return None; } Some((unsafe { core::slice::from_raw_parts(p, arrayfuncs::foundation::varsize_any(p)) })) })() } { return Ok(arrayfuncs::foundation::read_dims_lbounds(img)); } let img = {  let out__: types_error::PgResult< mcx::PgVec< '_, u8>> = { let p = a0__.ptr; let total = arrayfuncs::foundation::varsize_any(p); let raw = (unsafe { core::slice::from_raw_parts(p, total) }); detoast_seams::detoast_attr::call(mcx__, raw) }; out__ }?; Ok(arrayfuncs::foundation::read_dims_lbounds(&img)) })()
+            (|| -> types_error::PgResult< (i32, [i32; arrayfuncs::foundation::MAXDIM], [i32; arrayfuncs::foundation::MAXDIM], )> { if let Some(eah) = (unsafe { arrayfuncs::expanded::expanded_array(::datum::Datum::from_usize(a0__.ptr as usize)) }) { let eah = (unsafe { &*eah }); return Ok((eah.ndims, eah.dims, eah.lbound)); } if let Some(img) = {  (|| -> Option<& [u8]> { let p = a0__.ptr; if !a0__.varlena_is_plain() { return None; } Some(a0__.bytes()) })() } { return Ok(arrayfuncs::foundation::read_dims_lbounds(img)); } let img = {  let out__: types_error::PgResult< mcx::PgVec< '_, u8>> = { let p = a0__.ptr; let total = arrayfuncs::foundation::varsize_any(p); let raw = a0__.bytes(); detoast_seams::detoast_attr::call(mcx__, raw) }; out__ }?; Ok(arrayfuncs::foundation::read_dims_lbounds(&img)) })()
         } {
             Ok(v__) => v__,
             Err(err__) => return fail(e__, err__.into()),
@@ -5445,7 +4730,7 @@ pub extern "C-unwind" fn array_lower(e__: *mut ErrSlot, a0__: View, a1__: i64) -
 pub extern "C-unwind" fn array_upper(e__: *mut ErrSlot, a0__: View, a1__: i64) -> Ret {
     with_scratch(|mcx__| {
         let (ndim, dims, lbs) = match {
-            (|| -> types_error::PgResult< (i32, [i32; arrayfuncs::foundation::MAXDIM], [i32; arrayfuncs::foundation::MAXDIM], )> { if let Some(eah) = (unsafe { arrayfuncs::expanded::expanded_array(::datum::Datum::from_usize(a0__.ptr as usize)) }) { let eah = (unsafe { &*eah }); return Ok((eah.ndims, eah.dims, eah.lbound)); } if let Some(img) = {  (|| -> Option<& [u8]> { let p = a0__.ptr; if (unsafe { ((*p & 0x03) != 0) }) { return None; } Some((unsafe { core::slice::from_raw_parts(p, arrayfuncs::foundation::varsize_any(p)) })) })() } { return Ok(arrayfuncs::foundation::read_dims_lbounds(img)); } let img = {  let out__: types_error::PgResult< mcx::PgVec< '_, u8>> = { let p = a0__.ptr; let total = arrayfuncs::foundation::varsize_any(p); let raw = (unsafe { core::slice::from_raw_parts(p, total) }); detoast_seams::detoast_attr::call(mcx__, raw) }; out__ }?; Ok(arrayfuncs::foundation::read_dims_lbounds(&img)) })()
+            (|| -> types_error::PgResult< (i32, [i32; arrayfuncs::foundation::MAXDIM], [i32; arrayfuncs::foundation::MAXDIM], )> { if let Some(eah) = (unsafe { arrayfuncs::expanded::expanded_array(::datum::Datum::from_usize(a0__.ptr as usize)) }) { let eah = (unsafe { &*eah }); return Ok((eah.ndims, eah.dims, eah.lbound)); } if let Some(img) = {  (|| -> Option<& [u8]> { let p = a0__.ptr; if !a0__.varlena_is_plain() { return None; } Some(a0__.bytes()) })() } { return Ok(arrayfuncs::foundation::read_dims_lbounds(img)); } let img = {  let out__: types_error::PgResult< mcx::PgVec< '_, u8>> = { let p = a0__.ptr; let total = arrayfuncs::foundation::varsize_any(p); let raw = a0__.bytes(); detoast_seams::detoast_attr::call(mcx__, raw) }; out__ }?; Ok(arrayfuncs::foundation::read_dims_lbounds(&img)) })()
         } {
             Ok(v__) => v__,
             Err(err__) => return fail(e__, err__.into()),
@@ -5510,7 +4795,7 @@ pub extern "C-unwind" fn width_bucket_numeric(
 pub extern "C-unwind" fn array_length(e__: *mut ErrSlot, a0__: View, a1__: i64) -> Ret {
     with_scratch(|mcx__| {
         let (ndim, dims, _lb) = match {
-            (|| -> types_error::PgResult< (i32, [i32; arrayfuncs::foundation::MAXDIM], [i32; arrayfuncs::foundation::MAXDIM], )> { if let Some(eah) = (unsafe { arrayfuncs::expanded::expanded_array(::datum::Datum::from_usize(a0__.ptr as usize)) }) { let eah = (unsafe { &*eah }); return Ok((eah.ndims, eah.dims, eah.lbound)); } if let Some(img) = {  (|| -> Option<& [u8]> { let p = a0__.ptr; if (unsafe { ((*p & 0x03) != 0) }) { return None; } Some((unsafe { core::slice::from_raw_parts(p, arrayfuncs::foundation::varsize_any(p)) })) })() } { return Ok(arrayfuncs::foundation::read_dims_lbounds(img)); } let img = {  let out__: types_error::PgResult< mcx::PgVec< '_, u8>> = { let p = a0__.ptr; let total = arrayfuncs::foundation::varsize_any(p); let raw = (unsafe { core::slice::from_raw_parts(p, total) }); detoast_seams::detoast_attr::call(mcx__, raw) }; out__ }?; Ok(arrayfuncs::foundation::read_dims_lbounds(&img)) })()
+            (|| -> types_error::PgResult< (i32, [i32; arrayfuncs::foundation::MAXDIM], [i32; arrayfuncs::foundation::MAXDIM], )> { if let Some(eah) = (unsafe { arrayfuncs::expanded::expanded_array(::datum::Datum::from_usize(a0__.ptr as usize)) }) { let eah = (unsafe { &*eah }); return Ok((eah.ndims, eah.dims, eah.lbound)); } if let Some(img) = {  (|| -> Option<& [u8]> { let p = a0__.ptr; if !a0__.varlena_is_plain() { return None; } Some(a0__.bytes()) })() } { return Ok(arrayfuncs::foundation::read_dims_lbounds(img)); } let img = {  let out__: types_error::PgResult< mcx::PgVec< '_, u8>> = { let p = a0__.ptr; let total = arrayfuncs::foundation::varsize_any(p); let raw = a0__.bytes(); detoast_seams::detoast_attr::call(mcx__, raw) }; out__ }?; Ok(arrayfuncs::foundation::read_dims_lbounds(&img)) })()
         } {
             Ok(v__) => v__,
             Err(err__) => return fail(e__, err__.into()),
@@ -5541,7 +4826,7 @@ pub extern "C-unwind" fn float8_var_pop(e__: *mut ErrSlot, a0__: View) -> Ret {
         let t = match {
             (|| -> types_error::PgResult<[f64; { 3 }]> {
                 let raw = a0__.bytes();
-                if (unsafe { types_tuple::varatt::varatt_is_4b_u(raw.as_ptr()) }) {
+                if crate::shims::raw::image_is_plain(raw) {
                     return adt_float::aggregates::check_float8_array::<{ 3 }>(
                         raw,
                         "float8_var_pop",
@@ -5566,7 +4851,7 @@ pub extern "C-unwind" fn float8_stddev_pop(e__: *mut ErrSlot, a0__: View) -> Ret
         let t = match {
             (|| -> types_error::PgResult<[f64; { 3 }]> {
                 let raw = a0__.bytes();
-                if (unsafe { types_tuple::varatt::varatt_is_4b_u(raw.as_ptr()) }) {
+                if crate::shims::raw::image_is_plain(raw) {
                     return adt_float::aggregates::check_float8_array::<{ 3 }>(
                         raw,
                         "float8_stddev_pop",
@@ -5673,7 +4958,7 @@ pub extern "C-unwind" fn poly_below(e__: *mut ErrSlot, a0__: View, a1__: View) -
         (|| -> types_error::PgResult<adt_geo::PolyRef<'_>> {
             Ok(adt_geo::PolyRef::from_payload({
                 let out__: types_error::PgResult<&[u8]> =
-                    { Ok((unsafe { ::fmgr::PackedVarlena::from_ptr(a0__.ptr) }).data()) };
+                    { Ok(crate::shims::raw::packed_image(a0__.bytes()).data()) };
                 out__
             }?))
         })()
@@ -5685,7 +4970,7 @@ pub extern "C-unwind" fn poly_below(e__: *mut ErrSlot, a0__: View, a1__: View) -
         (|| -> types_error::PgResult<adt_geo::PolyRef<'_>> {
             Ok(adt_geo::PolyRef::from_payload({
                 let out__: types_error::PgResult<&[u8]> =
-                    { Ok((unsafe { ::fmgr::PackedVarlena::from_ptr(a1__.ptr) }).data()) };
+                    { Ok(crate::shims::raw::packed_image(a1__.bytes()).data()) };
                 out__
             }?))
         })()
@@ -5701,7 +4986,7 @@ pub extern "C-unwind" fn poly_overbelow(e__: *mut ErrSlot, a0__: View, a1__: Vie
         (|| -> types_error::PgResult<adt_geo::PolyRef<'_>> {
             Ok(adt_geo::PolyRef::from_payload({
                 let out__: types_error::PgResult<&[u8]> =
-                    { Ok((unsafe { ::fmgr::PackedVarlena::from_ptr(a0__.ptr) }).data()) };
+                    { Ok(crate::shims::raw::packed_image(a0__.bytes()).data()) };
                 out__
             }?))
         })()
@@ -5713,7 +4998,7 @@ pub extern "C-unwind" fn poly_overbelow(e__: *mut ErrSlot, a0__: View, a1__: Vie
         (|| -> types_error::PgResult<adt_geo::PolyRef<'_>> {
             Ok(adt_geo::PolyRef::from_payload({
                 let out__: types_error::PgResult<&[u8]> =
-                    { Ok((unsafe { ::fmgr::PackedVarlena::from_ptr(a1__.ptr) }).data()) };
+                    { Ok(crate::shims::raw::packed_image(a1__.bytes()).data()) };
                 out__
             }?))
         })()
@@ -5729,7 +5014,7 @@ pub extern "C-unwind" fn poly_overabove(e__: *mut ErrSlot, a0__: View, a1__: Vie
         (|| -> types_error::PgResult<adt_geo::PolyRef<'_>> {
             Ok(adt_geo::PolyRef::from_payload({
                 let out__: types_error::PgResult<&[u8]> =
-                    { Ok((unsafe { ::fmgr::PackedVarlena::from_ptr(a0__.ptr) }).data()) };
+                    { Ok(crate::shims::raw::packed_image(a0__.bytes()).data()) };
                 out__
             }?))
         })()
@@ -5741,7 +5026,7 @@ pub extern "C-unwind" fn poly_overabove(e__: *mut ErrSlot, a0__: View, a1__: Vie
         (|| -> types_error::PgResult<adt_geo::PolyRef<'_>> {
             Ok(adt_geo::PolyRef::from_payload({
                 let out__: types_error::PgResult<&[u8]> =
-                    { Ok((unsafe { ::fmgr::PackedVarlena::from_ptr(a1__.ptr) }).data()) };
+                    { Ok(crate::shims::raw::packed_image(a1__.bytes()).data()) };
                 out__
             }?))
         })()
@@ -5757,7 +5042,7 @@ pub extern "C-unwind" fn poly_above(e__: *mut ErrSlot, a0__: View, a1__: View) -
         (|| -> types_error::PgResult<adt_geo::PolyRef<'_>> {
             Ok(adt_geo::PolyRef::from_payload({
                 let out__: types_error::PgResult<&[u8]> =
-                    { Ok((unsafe { ::fmgr::PackedVarlena::from_ptr(a0__.ptr) }).data()) };
+                    { Ok(crate::shims::raw::packed_image(a0__.bytes()).data()) };
                 out__
             }?))
         })()
@@ -5769,7 +5054,7 @@ pub extern "C-unwind" fn poly_above(e__: *mut ErrSlot, a0__: View, a1__: View) -
         (|| -> types_error::PgResult<adt_geo::PolyRef<'_>> {
             Ok(adt_geo::PolyRef::from_payload({
                 let out__: types_error::PgResult<&[u8]> =
-                    { Ok((unsafe { ::fmgr::PackedVarlena::from_ptr(a1__.ptr) }).data()) };
+                    { Ok(crate::shims::raw::packed_image(a1__.bytes()).data()) };
                 out__
             }?))
         })()
@@ -5786,9 +5071,7 @@ pub extern "C-unwind" fn jsonb_float8(e__: *mut ErrSlot, a0__: View) -> Ret {
             let jb = match {
                 (|| -> types_error::PgResult<varlena::VarPayload<'_, '_>> {
                     let p = a0__.ptr;
-                    let image = (unsafe {
-                        core::slice::from_raw_parts(p, types_tuple::varatt::varsize_any(p))
-                    });
+                    let image = a0__.bytes();
                     if (((image[0] & 0x01) == 0x01) && (image[0] != 0x01)) {
                         let payload = &image[1..];
                         let mut v: mcx::PgVec<'_, u8> =
@@ -5884,14 +5167,14 @@ pub extern "C-unwind" fn inetmi(e__: *mut ErrSlot, a0__: View, a1__: View) -> Re
     ok((match adt_network::inetmi(
         {
             let out__: adt_network::InetRef<'_> = {
-                let pv = (unsafe { ::fmgr::PackedVarlena::from_ptr(a0__.ptr) });
+                let pv = crate::shims::raw::packed_image(a0__.bytes());
                 adt_network::InetRef::from_payload(pv.data())
             };
             out__
         },
         {
             let out__: adt_network::InetRef<'_> = {
-                let pv = (unsafe { ::fmgr::PackedVarlena::from_ptr(a1__.ptr) });
+                let pv = crate::shims::raw::packed_image(a1__.bytes());
                 adt_network::InetRef::from_payload(pv.data())
             };
             out__
@@ -6047,7 +5330,7 @@ pub extern "C-unwind" fn float8_regr_sxx(e__: *mut ErrSlot, a0__: View) -> Ret {
         let t = match {
             (|| -> types_error::PgResult<[f64; { 6 }]> {
                 let raw = a0__.bytes();
-                if (unsafe { types_tuple::varatt::varatt_is_4b_u(raw.as_ptr()) }) {
+                if crate::shims::raw::image_is_plain(raw) {
                     return adt_float::aggregates::check_float8_array::<{ 6 }>(
                         raw,
                         "float8_regr_sxx",
@@ -6072,7 +5355,7 @@ pub extern "C-unwind" fn float8_regr_syy(e__: *mut ErrSlot, a0__: View) -> Ret {
         let t = match {
             (|| -> types_error::PgResult<[f64; { 6 }]> {
                 let raw = a0__.bytes();
-                if (unsafe { types_tuple::varatt::varatt_is_4b_u(raw.as_ptr()) }) {
+                if crate::shims::raw::image_is_plain(raw) {
                     return adt_float::aggregates::check_float8_array::<{ 6 }>(
                         raw,
                         "float8_regr_syy",
@@ -6097,7 +5380,7 @@ pub extern "C-unwind" fn float8_regr_sxy(e__: *mut ErrSlot, a0__: View) -> Ret {
         let t = match {
             (|| -> types_error::PgResult<[f64; { 6 }]> {
                 let raw = a0__.bytes();
-                if (unsafe { types_tuple::varatt::varatt_is_4b_u(raw.as_ptr()) }) {
+                if crate::shims::raw::image_is_plain(raw) {
                     return adt_float::aggregates::check_float8_array::<{ 6 }>(
                         raw,
                         "float8_regr_sxy",
@@ -6122,7 +5405,7 @@ pub extern "C-unwind" fn float8_regr_avgx(e__: *mut ErrSlot, a0__: View) -> Ret 
         let t = match {
             (|| -> types_error::PgResult<[f64; { 6 }]> {
                 let raw = a0__.bytes();
-                if (unsafe { types_tuple::varatt::varatt_is_4b_u(raw.as_ptr()) }) {
+                if crate::shims::raw::image_is_plain(raw) {
                     return adt_float::aggregates::check_float8_array::<{ 6 }>(
                         raw,
                         "float8_regr_avgx",
@@ -6147,7 +5430,7 @@ pub extern "C-unwind" fn float8_regr_avgy(e__: *mut ErrSlot, a0__: View) -> Ret 
         let t = match {
             (|| -> types_error::PgResult<[f64; { 6 }]> {
                 let raw = a0__.bytes();
-                if (unsafe { types_tuple::varatt::varatt_is_4b_u(raw.as_ptr()) }) {
+                if crate::shims::raw::image_is_plain(raw) {
                     return adt_float::aggregates::check_float8_array::<{ 6 }>(
                         raw,
                         "float8_regr_avgy",
@@ -6172,7 +5455,7 @@ pub extern "C-unwind" fn float8_regr_r2(e__: *mut ErrSlot, a0__: View) -> Ret {
         let t = match {
             (|| -> types_error::PgResult<[f64; { 6 }]> {
                 let raw = a0__.bytes();
-                if (unsafe { types_tuple::varatt::varatt_is_4b_u(raw.as_ptr()) }) {
+                if crate::shims::raw::image_is_plain(raw) {
                     return adt_float::aggregates::check_float8_array::<{ 6 }>(
                         raw,
                         "float8_regr_r2",
@@ -6197,7 +5480,7 @@ pub extern "C-unwind" fn float8_regr_slope(e__: *mut ErrSlot, a0__: View) -> Ret
         let t = match {
             (|| -> types_error::PgResult<[f64; { 6 }]> {
                 let raw = a0__.bytes();
-                if (unsafe { types_tuple::varatt::varatt_is_4b_u(raw.as_ptr()) }) {
+                if crate::shims::raw::image_is_plain(raw) {
                     return adt_float::aggregates::check_float8_array::<{ 6 }>(
                         raw,
                         "float8_regr_slope",
@@ -6222,7 +5505,7 @@ pub extern "C-unwind" fn float8_regr_intercept(e__: *mut ErrSlot, a0__: View) ->
         let t = match {
             (|| -> types_error::PgResult<[f64; { 6 }]> {
                 let raw = a0__.bytes();
-                if (unsafe { types_tuple::varatt::varatt_is_4b_u(raw.as_ptr()) }) {
+                if crate::shims::raw::image_is_plain(raw) {
                     return adt_float::aggregates::check_float8_array::<{ 6 }>(
                         raw,
                         "float8_regr_intercept",
@@ -6247,7 +5530,7 @@ pub extern "C-unwind" fn float8_covar_pop(e__: *mut ErrSlot, a0__: View) -> Ret 
         let t = match {
             (|| -> types_error::PgResult<[f64; { 6 }]> {
                 let raw = a0__.bytes();
-                if (unsafe { types_tuple::varatt::varatt_is_4b_u(raw.as_ptr()) }) {
+                if crate::shims::raw::image_is_plain(raw) {
                     return adt_float::aggregates::check_float8_array::<{ 6 }>(
                         raw,
                         "float8_covar_pop",
@@ -6272,7 +5555,7 @@ pub extern "C-unwind" fn float8_covar_samp(e__: *mut ErrSlot, a0__: View) -> Ret
         let t = match {
             (|| -> types_error::PgResult<[f64; { 6 }]> {
                 let raw = a0__.bytes();
-                if (unsafe { types_tuple::varatt::varatt_is_4b_u(raw.as_ptr()) }) {
+                if crate::shims::raw::image_is_plain(raw) {
                     return adt_float::aggregates::check_float8_array::<{ 6 }>(
                         raw,
                         "float8_covar_samp",
@@ -6297,7 +5580,7 @@ pub extern "C-unwind" fn float8_corr(e__: *mut ErrSlot, a0__: View) -> Ret {
         let t = match {
             (|| -> types_error::PgResult<[f64; { 6 }]> {
                 let raw = a0__.bytes();
-                if (unsafe { types_tuple::varatt::varatt_is_4b_u(raw.as_ptr()) }) {
+                if crate::shims::raw::image_is_plain(raw) {
                     return adt_float::aggregates::check_float8_array::<{ 6 }>(raw, "float8_corr");
                 }
                 let flat = detoast_seams::detoast_attr::call(mcx__, raw)?;
@@ -6320,7 +5603,7 @@ pub extern "C-unwind" fn varbittypmodin(e__: *mut ErrSlot, a0__: View) -> Ret {
             let out__: types_error::PgResult<mcx::PgVec<'_, u8>> = {
                 let p = a0__.ptr;
                 let total = arrayfuncs::foundation::varsize_any(p);
-                let raw = (unsafe { core::slice::from_raw_parts(p, total) });
+                let raw = a0__.bytes();
                 detoast_seams::detoast_attr::call(mcx__, raw)
             };
             out__
@@ -6347,7 +5630,7 @@ pub extern "C-unwind" fn intervaltypmodin(e__: *mut ErrSlot, a0__: View) -> Ret 
             let out__: types_error::PgResult<usize> = {
                 let raw = a0__.bytes();
                 let flat;
-                let image = if (unsafe { types_tuple::varatt::varatt_is_4b_u(raw.as_ptr()) }) {
+                let image = if crate::shims::raw::image_is_plain(raw) {
                     raw
                 } else {
                     (flat = match detoast_seams::detoast_attr::call(mcx__, raw) {
@@ -6445,7 +5728,7 @@ pub extern "C-unwind" fn timestamptypmodin(e__: *mut ErrSlot, a0__: View) -> Ret
                 let out__: types_error::PgResult<usize> = {
                     let raw = a0__.bytes();
                     let flat;
-                    let image = if (unsafe { types_tuple::varatt::varatt_is_4b_u(raw.as_ptr()) }) {
+                    let image = if crate::shims::raw::image_is_plain(raw) {
                         raw
                     } else {
                         (flat = match detoast_seams::detoast_attr::call(mcx__, raw) {
@@ -6558,7 +5841,7 @@ pub extern "C-unwind" fn timestamptztypmodin(e__: *mut ErrSlot, a0__: View) -> R
                 let out__: types_error::PgResult<usize> = {
                     let raw = a0__.bytes();
                     let flat;
-                    let image = if (unsafe { types_tuple::varatt::varatt_is_4b_u(raw.as_ptr()) }) {
+                    let image = if crate::shims::raw::image_is_plain(raw) {
                         raw
                     } else {
                         (flat = match detoast_seams::detoast_attr::call(mcx__, raw) {
@@ -6671,7 +5954,7 @@ pub extern "C-unwind" fn timetypmodin(e__: *mut ErrSlot, a0__: View) -> Ret {
                 let out__: types_error::PgResult<usize> = {
                     let raw = a0__.bytes();
                     let flat;
-                    let image = if (unsafe { types_tuple::varatt::varatt_is_4b_u(raw.as_ptr()) }) {
+                    let image = if crate::shims::raw::image_is_plain(raw) {
                         raw
                     } else {
                         (flat = match detoast_seams::detoast_attr::call(mcx__, raw) {
@@ -6782,7 +6065,7 @@ pub extern "C-unwind" fn timetztypmodin(e__: *mut ErrSlot, a0__: View) -> Ret {
                 let out__: types_error::PgResult<usize> = {
                     let raw = a0__.bytes();
                     let flat;
-                    let image = if (unsafe { types_tuple::varatt::varatt_is_4b_u(raw.as_ptr()) }) {
+                    let image = if crate::shims::raw::image_is_plain(raw) {
                         raw
                     } else {
                         (flat = match detoast_seams::detoast_attr::call(mcx__, raw) {
@@ -6890,7 +6173,7 @@ pub extern "C-unwind" fn bpchartypmodin(e__: *mut ErrSlot, a0__: View) -> Ret {
             let out__: types_error::PgResult<mcx::PgVec<'_, u8>> = {
                 let p = a0__.ptr;
                 let total = arrayfuncs::foundation::varsize_any(p);
-                let raw = (unsafe { core::slice::from_raw_parts(p, total) });
+                let raw = a0__.bytes();
                 detoast_seams::detoast_attr::call(mcx__, raw)
             };
             out__
@@ -6911,7 +6194,7 @@ pub extern "C-unwind" fn varchartypmodin(e__: *mut ErrSlot, a0__: View) -> Ret {
             let out__: types_error::PgResult<mcx::PgVec<'_, u8>> = {
                 let p = a0__.ptr;
                 let total = arrayfuncs::foundation::varsize_any(p);
-                let raw = (unsafe { core::slice::from_raw_parts(p, total) });
+                let raw = a0__.bytes();
                 detoast_seams::detoast_attr::call(mcx__, raw)
             };
             out__
@@ -6932,7 +6215,7 @@ pub extern "C-unwind" fn numerictypmodin(e__: *mut ErrSlot, a0__: View) -> Ret {
             let out__: types_error::PgResult<mcx::PgVec<'_, u8>> = {
                 let p = a0__.ptr;
                 let total = arrayfuncs::foundation::varsize_any(p);
-                let raw = (unsafe { core::slice::from_raw_parts(p, total) });
+                let raw = a0__.bytes();
                 detoast_seams::detoast_attr::call(mcx__, raw)
             };
             out__
@@ -6957,7 +6240,7 @@ pub extern "C-unwind" fn bittypmodin(e__: *mut ErrSlot, a0__: View) -> Ret {
             let out__: types_error::PgResult<mcx::PgVec<'_, u8>> = {
                 let p = a0__.ptr;
                 let total = arrayfuncs::foundation::varsize_any(p);
-                let raw = (unsafe { core::slice::from_raw_parts(p, total) });
+                let raw = a0__.bytes();
                 detoast_seams::detoast_attr::call(mcx__, raw)
             };
             out__
@@ -7068,7 +6351,7 @@ pub extern "C-unwind" fn uuid_hash(e__: *mut ErrSlot, a0__: View) -> Ret {
 }
 
 pub extern "C-unwind" fn bitgetbit(e__: *mut ErrSlot, a0__: View, a1__: i64) -> Ret {
-    let v = (unsafe { ::fmgr::PackedVarlena::from_ptr(a0__.ptr) });
+    let v = crate::shims::raw::packed_image(a0__.bytes());
     let n = (a1__ as i32);
     ok((match adt_varbit::bitgetbit_core(v.data(), n) {
         Ok(v__) => v__,
@@ -7079,7 +6362,7 @@ pub extern "C-unwind" fn bitgetbit(e__: *mut ErrSlot, a0__: View, a1__: i64) -> 
 pub extern "C-unwind" fn array_cardinality(e__: *mut ErrSlot, a0__: View) -> Ret {
     with_scratch(|mcx__| {
         let (ndim, dims, _lbs) = match {
-            (|| -> types_error::PgResult< (i32, [i32; arrayfuncs::foundation::MAXDIM], [i32; arrayfuncs::foundation::MAXDIM], )> { if let Some(eah) = (unsafe { arrayfuncs::expanded::expanded_array(::datum::Datum::from_usize(a0__.ptr as usize)) }) { let eah = (unsafe { &*eah }); return Ok((eah.ndims, eah.dims, eah.lbound)); } if let Some(img) = {  (|| -> Option<& [u8]> { let p = a0__.ptr; if (unsafe { ((*p & 0x03) != 0) }) { return None; } Some((unsafe { core::slice::from_raw_parts(p, arrayfuncs::foundation::varsize_any(p)) })) })() } { return Ok(arrayfuncs::foundation::read_dims_lbounds(img)); } let img = {  let out__: types_error::PgResult< mcx::PgVec< '_, u8>> = { let p = a0__.ptr; let total = arrayfuncs::foundation::varsize_any(p); let raw = (unsafe { core::slice::from_raw_parts(p, total) }); detoast_seams::detoast_attr::call(mcx__, raw) }; out__ }?; Ok(arrayfuncs::foundation::read_dims_lbounds(&img)) })()
+            (|| -> types_error::PgResult< (i32, [i32; arrayfuncs::foundation::MAXDIM], [i32; arrayfuncs::foundation::MAXDIM], )> { if let Some(eah) = (unsafe { arrayfuncs::expanded::expanded_array(::datum::Datum::from_usize(a0__.ptr as usize)) }) { let eah = (unsafe { &*eah }); return Ok((eah.ndims, eah.dims, eah.lbound)); } if let Some(img) = {  (|| -> Option<& [u8]> { let p = a0__.ptr; if !a0__.varlena_is_plain() { return None; } Some(a0__.bytes()) })() } { return Ok(arrayfuncs::foundation::read_dims_lbounds(img)); } let img = {  let out__: types_error::PgResult< mcx::PgVec< '_, u8>> = { let p = a0__.ptr; let total = arrayfuncs::foundation::varsize_any(p); let raw = a0__.bytes(); detoast_seams::detoast_attr::call(mcx__, raw) }; out__ }?; Ok(arrayfuncs::foundation::read_dims_lbounds(&img)) })()
         } {
             Ok(v__) => v__,
             Err(err__) => return fail(e__, err__.into()),
@@ -7096,9 +6379,7 @@ pub extern "C-unwind" fn jsonb_array_length(e__: *mut ErrSlot, a0__: View) -> Re
         let jb = match {
             (|| -> types_error::PgResult<varlena::VarPayload<'_, '_>> {
                 let p = a0__.ptr;
-                let image = (unsafe {
-                    core::slice::from_raw_parts(p, types_tuple::varatt::varsize_any(p))
-                });
+                let image = a0__.bytes();
                 if (((image[0] & 0x01) == 0x01) && (image[0] != 0x01)) {
                     let payload = &image[1..];
                     let mut v: mcx::PgVec<'_, u8> =
@@ -7143,7 +6424,7 @@ pub extern "C-unwind" fn dist_ppoly(e__: *mut ErrSlot, a0__: View, a1__: View) -
         (|| -> types_error::PgResult<adt_geo::PolyRef<'_>> {
             Ok(adt_geo::PolyRef::from_payload({
                 let out__: types_error::PgResult<&[u8]> =
-                    { Ok((unsafe { ::fmgr::PackedVarlena::from_ptr(a1__.ptr) }).data()) };
+                    { Ok(crate::shims::raw::packed_image(a1__.bytes()).data()) };
                 out__
             }?))
         })()
@@ -7206,7 +6487,7 @@ pub extern "C-unwind" fn dist_polyp(e__: *mut ErrSlot, a0__: View, a1__: View) -
         (|| -> types_error::PgResult<adt_geo::PolyRef<'_>> {
             Ok(adt_geo::PolyRef::from_payload({
                 let out__: types_error::PgResult<&[u8]> =
-                    { Ok((unsafe { ::fmgr::PackedVarlena::from_ptr(a0__.ptr) }).data()) };
+                    { Ok(crate::shims::raw::packed_image(a0__.bytes()).data()) };
                 out__
             }?))
         })()
@@ -7228,15 +6509,7 @@ pub extern "C-unwind" fn dist_polyp(e__: *mut ErrSlot, a0__: View, a1__: View) -
 
 pub extern "C-unwind" fn timetz_hash_extended(e__: *mut ErrSlot, a0__: View, a1__: i64) -> Ret {
     let tt = {
-        let out__: adt_date::TimeTzADT = {
-            (unsafe {
-                let p = a0__.ptr;
-                adt_date::TimeTzADT {
-                    time: (p as *const i64).read_unaligned(),
-                    zone: (p.add(8) as *const i32).read_unaligned(),
-                }
-            })
-        };
+        let out__: adt_date::TimeTzADT = { a0__.timetz() };
         out__
     };
     let seed = (a1__ as u64);
@@ -7261,9 +6534,7 @@ pub extern "C-unwind" fn jsonb_hash_extended(e__: *mut ErrSlot, a0__: View, a1__
         let jb = match {
             (|| -> types_error::PgResult<varlena::VarPayload<'_, '_>> {
                 let p = a0__.ptr;
-                let image = (unsafe {
-                    core::slice::from_raw_parts(p, types_tuple::varatt::varsize_any(p))
-                });
+                let image = a0__.bytes();
                 if (((image[0] & 0x01) == 0x01) && (image[0] != 0x01)) {
                     let payload = &image[1..];
                     let mut v: mcx::PgVec<'_, u8> =
@@ -7293,16 +6564,7 @@ pub extern "C-unwind" fn jsonb_hash_extended(e__: *mut ErrSlot, a0__: View, a1__
 
 pub extern "C-unwind" fn interval_hash_extended(e__: *mut ErrSlot, a0__: View, a1__: i64) -> Ret {
     let span64 = (adt_timestamp::interval::interval_cmp_value(&{
-        let out__: adt_datetime::Interval = {
-            (unsafe {
-                let p = a0__.ptr;
-                adt_datetime::Interval {
-                    time: (p as *const i64).read_unaligned(),
-                    day: (p.add(8) as *const i32).read_unaligned(),
-                    month: (p.add(12) as *const i32).read_unaligned(),
-                }
-            })
-        };
+        let out__: adt_datetime::Interval = { a0__.interval() };
         out__
     }) as i64);
     ok(
@@ -7317,9 +6579,7 @@ pub extern "C-unwind" fn jsonb_int2(e__: *mut ErrSlot, a0__: View) -> Ret {
             let jb = match {
                 (|| -> types_error::PgResult<varlena::VarPayload<'_, '_>> {
                     let p = a0__.ptr;
-                    let image = (unsafe {
-                        core::slice::from_raw_parts(p, types_tuple::varatt::varsize_any(p))
-                    });
+                    let image = a0__.bytes();
                     if (((image[0] & 0x01) == 0x01) && (image[0] != 0x01)) {
                         let payload = &image[1..];
                         let mut v: mcx::PgVec<'_, u8> =
@@ -7363,9 +6623,7 @@ pub extern "C-unwind" fn jsonb_int4(e__: *mut ErrSlot, a0__: View) -> Ret {
             let jb = match {
                 (|| -> types_error::PgResult<varlena::VarPayload<'_, '_>> {
                     let p = a0__.ptr;
-                    let image = (unsafe {
-                        core::slice::from_raw_parts(p, types_tuple::varatt::varsize_any(p))
-                    });
+                    let image = a0__.bytes();
                     if (((image[0] & 0x01) == 0x01) && (image[0] != 0x01)) {
                         let payload = &image[1..];
                         let mut v: mcx::PgVec<'_, u8> =
@@ -7409,9 +6667,7 @@ pub extern "C-unwind" fn jsonb_int8(e__: *mut ErrSlot, a0__: View) -> Ret {
             let jb = match {
                 (|| -> types_error::PgResult<varlena::VarPayload<'_, '_>> {
                     let p = a0__.ptr;
-                    let image = (unsafe {
-                        core::slice::from_raw_parts(p, types_tuple::varatt::varsize_any(p))
-                    });
+                    let image = a0__.bytes();
                     if (((image[0] & 0x01) == 0x01) && (image[0] != 0x01)) {
                         let payload = &image[1..];
                         let mut v: mcx::PgVec<'_, u8> =
@@ -7455,9 +6711,7 @@ pub extern "C-unwind" fn jsonb_float4(e__: *mut ErrSlot, a0__: View) -> Ret {
             let jb = match {
                 (|| -> types_error::PgResult<varlena::VarPayload<'_, '_>> {
                     let p = a0__.ptr;
-                    let image = (unsafe {
-                        core::slice::from_raw_parts(p, types_tuple::varatt::varsize_any(p))
-                    });
+                    let image = a0__.bytes();
                     if (((image[0] & 0x01) == 0x01) && (image[0] != 0x01)) {
                         let payload = &image[1..];
                         let mut v: mcx::PgVec<'_, u8> =
@@ -7498,14 +6752,14 @@ pub extern "C-unwind" fn jsonb_float4(e__: *mut ErrSlot, a0__: View) -> Ret {
 pub extern "C-unwind" fn network_overlap(e__: *mut ErrSlot, a0__: View, a1__: View) -> Ret {
     let a = {
         let out__: adt_network::InetRef<'_> = {
-            let pv = (unsafe { ::fmgr::PackedVarlena::from_ptr(a0__.ptr) });
+            let pv = crate::shims::raw::packed_image(a0__.bytes());
             adt_network::InetRef::from_payload(pv.data())
         };
         out__
     };
     let b = {
         let out__: adt_network::InetRef<'_> = {
-            let pv = (unsafe { ::fmgr::PackedVarlena::from_ptr(a1__.ptr) });
+            let pv = crate::shims::raw::packed_image(a1__.bytes());
             adt_network::InetRef::from_payload(pv.data())
         };
         out__
@@ -7519,9 +6773,7 @@ pub extern "C-unwind" fn jsonb_bool(e__: *mut ErrSlot, a0__: View) -> Ret {
             let jb = match {
                 (|| -> types_error::PgResult<varlena::VarPayload<'_, '_>> {
                     let p = a0__.ptr;
-                    let image = (unsafe {
-                        core::slice::from_raw_parts(p, types_tuple::varatt::varsize_any(p))
-                    });
+                    let image = a0__.bytes();
                     if (((image[0] & 0x01) == 0x01) && (image[0] != 0x01)) {
                         let payload = &image[1..];
                         let mut v: mcx::PgVec<'_, u8> =
@@ -7625,10 +6877,7 @@ pub extern "C-unwind" fn int2int4_sum(e__: *mut ErrSlot, a0__: View) -> Ret {
                                         dst
                                     } else {
                                         if !types_tuple::varatt::varatt_is_4b_u(p) {
-                                            let raw = core::slice::from_raw_parts(
-                                                p,
-                                                types_tuple::varatt::varsize_any(p),
-                                            );
+                                            let raw = a0__.bytes();
                                             let flat =
                                                 detoast_seams::detoast_attr::call(mcx__, raw)?;
                                             let layout =
@@ -7709,7 +6958,7 @@ pub extern "C-unwind" fn tsvector_lt(e__: *mut ErrSlot, a0__: View, a1__: View) 
     with_scratch(|mcx__| {
         let a = match {
             let out__: types_error::PgResult<adt_tsvector_core::layout::TsVec<'_>> = {
-                let pv = (unsafe { ::fmgr::PackedVarlena::from_ptr(a0__.ptr) });
+                let pv = crate::shims::raw::packed_image(a0__.bytes());
                 let payload = if pv.is_short() {
                     match pv.data_expanded(mcx__) {
                         Ok(v__) => v__,
@@ -7727,7 +6976,7 @@ pub extern "C-unwind" fn tsvector_lt(e__: *mut ErrSlot, a0__: View, a1__: View) 
         };
         let b = match {
             let out__: types_error::PgResult<adt_tsvector_core::layout::TsVec<'_>> = {
-                let pv = (unsafe { ::fmgr::PackedVarlena::from_ptr(a1__.ptr) });
+                let pv = crate::shims::raw::packed_image(a1__.bytes());
                 let payload = if pv.is_short() {
                     match pv.data_expanded(mcx__) {
                         Ok(v__) => v__,
@@ -7752,7 +7001,7 @@ pub extern "C-unwind" fn tsvector_le(e__: *mut ErrSlot, a0__: View, a1__: View) 
     with_scratch(|mcx__| {
         let a = match {
             let out__: types_error::PgResult<adt_tsvector_core::layout::TsVec<'_>> = {
-                let pv = (unsafe { ::fmgr::PackedVarlena::from_ptr(a0__.ptr) });
+                let pv = crate::shims::raw::packed_image(a0__.bytes());
                 let payload = if pv.is_short() {
                     match pv.data_expanded(mcx__) {
                         Ok(v__) => v__,
@@ -7770,7 +7019,7 @@ pub extern "C-unwind" fn tsvector_le(e__: *mut ErrSlot, a0__: View, a1__: View) 
         };
         let b = match {
             let out__: types_error::PgResult<adt_tsvector_core::layout::TsVec<'_>> = {
-                let pv = (unsafe { ::fmgr::PackedVarlena::from_ptr(a1__.ptr) });
+                let pv = crate::shims::raw::packed_image(a1__.bytes());
                 let payload = if pv.is_short() {
                     match pv.data_expanded(mcx__) {
                         Ok(v__) => v__,
@@ -7795,7 +7044,7 @@ pub extern "C-unwind" fn tsvector_eq(e__: *mut ErrSlot, a0__: View, a1__: View) 
     with_scratch(|mcx__| {
         let a = match {
             let out__: types_error::PgResult<adt_tsvector_core::layout::TsVec<'_>> = {
-                let pv = (unsafe { ::fmgr::PackedVarlena::from_ptr(a0__.ptr) });
+                let pv = crate::shims::raw::packed_image(a0__.bytes());
                 let payload = if pv.is_short() {
                     match pv.data_expanded(mcx__) {
                         Ok(v__) => v__,
@@ -7813,7 +7062,7 @@ pub extern "C-unwind" fn tsvector_eq(e__: *mut ErrSlot, a0__: View, a1__: View) 
         };
         let b = match {
             let out__: types_error::PgResult<adt_tsvector_core::layout::TsVec<'_>> = {
-                let pv = (unsafe { ::fmgr::PackedVarlena::from_ptr(a1__.ptr) });
+                let pv = crate::shims::raw::packed_image(a1__.bytes());
                 let payload = if pv.is_short() {
                     match pv.data_expanded(mcx__) {
                         Ok(v__) => v__,
@@ -7838,7 +7087,7 @@ pub extern "C-unwind" fn tsvector_ne(e__: *mut ErrSlot, a0__: View, a1__: View) 
     with_scratch(|mcx__| {
         let a = match {
             let out__: types_error::PgResult<adt_tsvector_core::layout::TsVec<'_>> = {
-                let pv = (unsafe { ::fmgr::PackedVarlena::from_ptr(a0__.ptr) });
+                let pv = crate::shims::raw::packed_image(a0__.bytes());
                 let payload = if pv.is_short() {
                     match pv.data_expanded(mcx__) {
                         Ok(v__) => v__,
@@ -7856,7 +7105,7 @@ pub extern "C-unwind" fn tsvector_ne(e__: *mut ErrSlot, a0__: View, a1__: View) 
         };
         let b = match {
             let out__: types_error::PgResult<adt_tsvector_core::layout::TsVec<'_>> = {
-                let pv = (unsafe { ::fmgr::PackedVarlena::from_ptr(a1__.ptr) });
+                let pv = crate::shims::raw::packed_image(a1__.bytes());
                 let payload = if pv.is_short() {
                     match pv.data_expanded(mcx__) {
                         Ok(v__) => v__,
@@ -7881,7 +7130,7 @@ pub extern "C-unwind" fn tsvector_ge(e__: *mut ErrSlot, a0__: View, a1__: View) 
     with_scratch(|mcx__| {
         let a = match {
             let out__: types_error::PgResult<adt_tsvector_core::layout::TsVec<'_>> = {
-                let pv = (unsafe { ::fmgr::PackedVarlena::from_ptr(a0__.ptr) });
+                let pv = crate::shims::raw::packed_image(a0__.bytes());
                 let payload = if pv.is_short() {
                     match pv.data_expanded(mcx__) {
                         Ok(v__) => v__,
@@ -7899,7 +7148,7 @@ pub extern "C-unwind" fn tsvector_ge(e__: *mut ErrSlot, a0__: View, a1__: View) 
         };
         let b = match {
             let out__: types_error::PgResult<adt_tsvector_core::layout::TsVec<'_>> = {
-                let pv = (unsafe { ::fmgr::PackedVarlena::from_ptr(a1__.ptr) });
+                let pv = crate::shims::raw::packed_image(a1__.bytes());
                 let payload = if pv.is_short() {
                     match pv.data_expanded(mcx__) {
                         Ok(v__) => v__,
@@ -7924,7 +7173,7 @@ pub extern "C-unwind" fn tsvector_gt(e__: *mut ErrSlot, a0__: View, a1__: View) 
     with_scratch(|mcx__| {
         let a = match {
             let out__: types_error::PgResult<adt_tsvector_core::layout::TsVec<'_>> = {
-                let pv = (unsafe { ::fmgr::PackedVarlena::from_ptr(a0__.ptr) });
+                let pv = crate::shims::raw::packed_image(a0__.bytes());
                 let payload = if pv.is_short() {
                     match pv.data_expanded(mcx__) {
                         Ok(v__) => v__,
@@ -7942,7 +7191,7 @@ pub extern "C-unwind" fn tsvector_gt(e__: *mut ErrSlot, a0__: View, a1__: View) 
         };
         let b = match {
             let out__: types_error::PgResult<adt_tsvector_core::layout::TsVec<'_>> = {
-                let pv = (unsafe { ::fmgr::PackedVarlena::from_ptr(a1__.ptr) });
+                let pv = crate::shims::raw::packed_image(a1__.bytes());
                 let payload = if pv.is_short() {
                     match pv.data_expanded(mcx__) {
                         Ok(v__) => v__,
@@ -7967,7 +7216,7 @@ pub extern "C-unwind" fn tsvector_cmp(e__: *mut ErrSlot, a0__: View, a1__: View)
     with_scratch(|mcx__| {
         let a = match {
             let out__: types_error::PgResult<adt_tsvector_core::layout::TsVec<'_>> = {
-                let pv = (unsafe { ::fmgr::PackedVarlena::from_ptr(a0__.ptr) });
+                let pv = crate::shims::raw::packed_image(a0__.bytes());
                 let payload = if pv.is_short() {
                     match pv.data_expanded(mcx__) {
                         Ok(v__) => v__,
@@ -7985,7 +7234,7 @@ pub extern "C-unwind" fn tsvector_cmp(e__: *mut ErrSlot, a0__: View, a1__: View)
         };
         let b = match {
             let out__: types_error::PgResult<adt_tsvector_core::layout::TsVec<'_>> = {
-                let pv = (unsafe { ::fmgr::PackedVarlena::from_ptr(a1__.ptr) });
+                let pv = crate::shims::raw::packed_image(a1__.bytes());
                 let payload = if pv.is_short() {
                     match pv.data_expanded(mcx__) {
                         Ok(v__) => v__,
@@ -8010,7 +7259,7 @@ pub extern "C-unwind" fn ts_match_vq(e__: *mut ErrSlot, a0__: View, a1__: View) 
     with_scratch(|mcx__| {
         let v = match {
             let out__: types_error::PgResult<adt_tsvector_core::layout::TsVec<'_>> = {
-                let pv = (unsafe { ::fmgr::PackedVarlena::from_ptr(a0__.ptr) });
+                let pv = crate::shims::raw::packed_image(a0__.bytes());
                 let payload = if pv.is_short() {
                     match pv.data_expanded(mcx__) {
                         Ok(v__) => v__,
@@ -8028,7 +7277,7 @@ pub extern "C-unwind" fn ts_match_vq(e__: *mut ErrSlot, a0__: View, a1__: View) 
         };
         let q = match {
             let out__: types_error::PgResult<adt_tsvector_core::query::TsQueryRef<'_>> = {
-                let pv = (unsafe { ::fmgr::PackedVarlena::from_ptr(a1__.ptr) });
+                let pv = crate::shims::raw::packed_image(a1__.bytes());
                 let payload = if pv.is_short() {
                     match pv.data_expanded(mcx__) {
                         Ok(v__) => v__,
@@ -8057,7 +7306,7 @@ pub extern "C-unwind" fn ts_match_qv(e__: *mut ErrSlot, a0__: View, a1__: View) 
     with_scratch(|mcx__| {
         let q = match {
             let out__: types_error::PgResult<adt_tsvector_core::query::TsQueryRef<'_>> = {
-                let pv = (unsafe { ::fmgr::PackedVarlena::from_ptr(a0__.ptr) });
+                let pv = crate::shims::raw::packed_image(a0__.bytes());
                 let payload = if pv.is_short() {
                     match pv.data_expanded(mcx__) {
                         Ok(v__) => v__,
@@ -8075,7 +7324,7 @@ pub extern "C-unwind" fn ts_match_qv(e__: *mut ErrSlot, a0__: View, a1__: View) 
         };
         let v = match {
             let out__: types_error::PgResult<adt_tsvector_core::layout::TsVec<'_>> = {
-                let pv = (unsafe { ::fmgr::PackedVarlena::from_ptr(a1__.ptr) });
+                let pv = crate::shims::raw::packed_image(a1__.bytes());
                 let payload = if pv.is_short() {
                     match pv.data_expanded(mcx__) {
                         Ok(v__) => v__,
@@ -8104,7 +7353,7 @@ pub extern "C-unwind" fn tsquery_lt(e__: *mut ErrSlot, a0__: View, a1__: View) -
     with_scratch(|mcx__| {
         let a = match {
             let out__: types_error::PgResult<adt_tsvector_core::query::TsQueryRef<'_>> = {
-                let pv = (unsafe { ::fmgr::PackedVarlena::from_ptr(a0__.ptr) });
+                let pv = crate::shims::raw::packed_image(a0__.bytes());
                 let payload = if pv.is_short() {
                     match pv.data_expanded(mcx__) {
                         Ok(v__) => v__,
@@ -8122,7 +7371,7 @@ pub extern "C-unwind" fn tsquery_lt(e__: *mut ErrSlot, a0__: View, a1__: View) -
         };
         let b = match {
             let out__: types_error::PgResult<adt_tsvector_core::query::TsQueryRef<'_>> = {
-                let pv = (unsafe { ::fmgr::PackedVarlena::from_ptr(a1__.ptr) });
+                let pv = crate::shims::raw::packed_image(a1__.bytes());
                 let payload = if pv.is_short() {
                     match pv.data_expanded(mcx__) {
                         Ok(v__) => v__,
@@ -8150,7 +7399,7 @@ pub extern "C-unwind" fn tsquery_le(e__: *mut ErrSlot, a0__: View, a1__: View) -
     with_scratch(|mcx__| {
         let a = match {
             let out__: types_error::PgResult<adt_tsvector_core::query::TsQueryRef<'_>> = {
-                let pv = (unsafe { ::fmgr::PackedVarlena::from_ptr(a0__.ptr) });
+                let pv = crate::shims::raw::packed_image(a0__.bytes());
                 let payload = if pv.is_short() {
                     match pv.data_expanded(mcx__) {
                         Ok(v__) => v__,
@@ -8168,7 +7417,7 @@ pub extern "C-unwind" fn tsquery_le(e__: *mut ErrSlot, a0__: View, a1__: View) -
         };
         let b = match {
             let out__: types_error::PgResult<adt_tsvector_core::query::TsQueryRef<'_>> = {
-                let pv = (unsafe { ::fmgr::PackedVarlena::from_ptr(a1__.ptr) });
+                let pv = crate::shims::raw::packed_image(a1__.bytes());
                 let payload = if pv.is_short() {
                     match pv.data_expanded(mcx__) {
                         Ok(v__) => v__,
@@ -8196,7 +7445,7 @@ pub extern "C-unwind" fn tsquery_eq(e__: *mut ErrSlot, a0__: View, a1__: View) -
     with_scratch(|mcx__| {
         let a = match {
             let out__: types_error::PgResult<adt_tsvector_core::query::TsQueryRef<'_>> = {
-                let pv = (unsafe { ::fmgr::PackedVarlena::from_ptr(a0__.ptr) });
+                let pv = crate::shims::raw::packed_image(a0__.bytes());
                 let payload = if pv.is_short() {
                     match pv.data_expanded(mcx__) {
                         Ok(v__) => v__,
@@ -8214,7 +7463,7 @@ pub extern "C-unwind" fn tsquery_eq(e__: *mut ErrSlot, a0__: View, a1__: View) -
         };
         let b = match {
             let out__: types_error::PgResult<adt_tsvector_core::query::TsQueryRef<'_>> = {
-                let pv = (unsafe { ::fmgr::PackedVarlena::from_ptr(a1__.ptr) });
+                let pv = crate::shims::raw::packed_image(a1__.bytes());
                 let payload = if pv.is_short() {
                     match pv.data_expanded(mcx__) {
                         Ok(v__) => v__,
@@ -8242,7 +7491,7 @@ pub extern "C-unwind" fn tsquery_ne(e__: *mut ErrSlot, a0__: View, a1__: View) -
     with_scratch(|mcx__| {
         let a = match {
             let out__: types_error::PgResult<adt_tsvector_core::query::TsQueryRef<'_>> = {
-                let pv = (unsafe { ::fmgr::PackedVarlena::from_ptr(a0__.ptr) });
+                let pv = crate::shims::raw::packed_image(a0__.bytes());
                 let payload = if pv.is_short() {
                     match pv.data_expanded(mcx__) {
                         Ok(v__) => v__,
@@ -8260,7 +7509,7 @@ pub extern "C-unwind" fn tsquery_ne(e__: *mut ErrSlot, a0__: View, a1__: View) -
         };
         let b = match {
             let out__: types_error::PgResult<adt_tsvector_core::query::TsQueryRef<'_>> = {
-                let pv = (unsafe { ::fmgr::PackedVarlena::from_ptr(a1__.ptr) });
+                let pv = crate::shims::raw::packed_image(a1__.bytes());
                 let payload = if pv.is_short() {
                     match pv.data_expanded(mcx__) {
                         Ok(v__) => v__,
@@ -8288,7 +7537,7 @@ pub extern "C-unwind" fn tsquery_ge(e__: *mut ErrSlot, a0__: View, a1__: View) -
     with_scratch(|mcx__| {
         let a = match {
             let out__: types_error::PgResult<adt_tsvector_core::query::TsQueryRef<'_>> = {
-                let pv = (unsafe { ::fmgr::PackedVarlena::from_ptr(a0__.ptr) });
+                let pv = crate::shims::raw::packed_image(a0__.bytes());
                 let payload = if pv.is_short() {
                     match pv.data_expanded(mcx__) {
                         Ok(v__) => v__,
@@ -8306,7 +7555,7 @@ pub extern "C-unwind" fn tsquery_ge(e__: *mut ErrSlot, a0__: View, a1__: View) -
         };
         let b = match {
             let out__: types_error::PgResult<adt_tsvector_core::query::TsQueryRef<'_>> = {
-                let pv = (unsafe { ::fmgr::PackedVarlena::from_ptr(a1__.ptr) });
+                let pv = crate::shims::raw::packed_image(a1__.bytes());
                 let payload = if pv.is_short() {
                     match pv.data_expanded(mcx__) {
                         Ok(v__) => v__,
@@ -8334,7 +7583,7 @@ pub extern "C-unwind" fn tsquery_gt(e__: *mut ErrSlot, a0__: View, a1__: View) -
     with_scratch(|mcx__| {
         let a = match {
             let out__: types_error::PgResult<adt_tsvector_core::query::TsQueryRef<'_>> = {
-                let pv = (unsafe { ::fmgr::PackedVarlena::from_ptr(a0__.ptr) });
+                let pv = crate::shims::raw::packed_image(a0__.bytes());
                 let payload = if pv.is_short() {
                     match pv.data_expanded(mcx__) {
                         Ok(v__) => v__,
@@ -8352,7 +7601,7 @@ pub extern "C-unwind" fn tsquery_gt(e__: *mut ErrSlot, a0__: View, a1__: View) -
         };
         let b = match {
             let out__: types_error::PgResult<adt_tsvector_core::query::TsQueryRef<'_>> = {
-                let pv = (unsafe { ::fmgr::PackedVarlena::from_ptr(a1__.ptr) });
+                let pv = crate::shims::raw::packed_image(a1__.bytes());
                 let payload = if pv.is_short() {
                     match pv.data_expanded(mcx__) {
                         Ok(v__) => v__,
@@ -8380,7 +7629,7 @@ pub extern "C-unwind" fn tsquery_cmp(e__: *mut ErrSlot, a0__: View, a1__: View) 
     with_scratch(|mcx__| {
         let a = match {
             let out__: types_error::PgResult<adt_tsvector_core::query::TsQueryRef<'_>> = {
-                let pv = (unsafe { ::fmgr::PackedVarlena::from_ptr(a0__.ptr) });
+                let pv = crate::shims::raw::packed_image(a0__.bytes());
                 let payload = if pv.is_short() {
                     match pv.data_expanded(mcx__) {
                         Ok(v__) => v__,
@@ -8398,7 +7647,7 @@ pub extern "C-unwind" fn tsquery_cmp(e__: *mut ErrSlot, a0__: View, a1__: View) 
         };
         let b = match {
             let out__: types_error::PgResult<adt_tsvector_core::query::TsQueryRef<'_>> = {
-                let pv = (unsafe { ::fmgr::PackedVarlena::from_ptr(a1__.ptr) });
+                let pv = crate::shims::raw::packed_image(a1__.bytes());
                 let payload = if pv.is_short() {
                     match pv.data_expanded(mcx__) {
                         Ok(v__) => v__,
@@ -8426,7 +7675,7 @@ pub extern "C-unwind" fn tsquery_numnode(e__: *mut ErrSlot, a0__: View) -> Ret {
     with_scratch(|mcx__| {
         let q = match {
             let out__: types_error::PgResult<adt_tsvector_core::query::TsQueryRef<'_>> = {
-                let pv = (unsafe { ::fmgr::PackedVarlena::from_ptr(a0__.ptr) });
+                let pv = crate::shims::raw::packed_image(a0__.bytes());
                 let payload = if pv.is_short() {
                     match pv.data_expanded(mcx__) {
                         Ok(v__) => v__,
@@ -8450,7 +7699,7 @@ pub extern "C-unwind" fn tsq_mcontains(e__: *mut ErrSlot, a0__: View, a1__: View
     with_scratch(|mcx__| {
         let query = match {
             let out__: types_error::PgResult<adt_tsvector_core::query::TsQueryRef<'_>> = {
-                let pv = (unsafe { ::fmgr::PackedVarlena::from_ptr(a0__.ptr) });
+                let pv = crate::shims::raw::packed_image(a0__.bytes());
                 let payload = if pv.is_short() {
                     match pv.data_expanded(mcx__) {
                         Ok(v__) => v__,
@@ -8468,7 +7717,7 @@ pub extern "C-unwind" fn tsq_mcontains(e__: *mut ErrSlot, a0__: View, a1__: View
         };
         let ex = match {
             let out__: types_error::PgResult<adt_tsvector_core::query::TsQueryRef<'_>> = {
-                let pv = (unsafe { ::fmgr::PackedVarlena::from_ptr(a1__.ptr) });
+                let pv = crate::shims::raw::packed_image(a1__.bytes());
                 let payload = if pv.is_short() {
                     match pv.data_expanded(mcx__) {
                         Ok(v__) => v__,
@@ -8497,7 +7746,7 @@ pub extern "C-unwind" fn tsq_mcontained(e__: *mut ErrSlot, a0__: View, a1__: Vie
     with_scratch(|mcx__| {
         let ex = match {
             let out__: types_error::PgResult<adt_tsvector_core::query::TsQueryRef<'_>> = {
-                let pv = (unsafe { ::fmgr::PackedVarlena::from_ptr(a0__.ptr) });
+                let pv = crate::shims::raw::packed_image(a0__.bytes());
                 let payload = if pv.is_short() {
                     match pv.data_expanded(mcx__) {
                         Ok(v__) => v__,
@@ -8515,7 +7764,7 @@ pub extern "C-unwind" fn tsq_mcontained(e__: *mut ErrSlot, a0__: View, a1__: Vie
         };
         let query = match {
             let out__: types_error::PgResult<adt_tsvector_core::query::TsQueryRef<'_>> = {
-                let pv = (unsafe { ::fmgr::PackedVarlena::from_ptr(a1__.ptr) });
+                let pv = crate::shims::raw::packed_image(a1__.bytes());
                 let payload = if pv.is_short() {
                     match pv.data_expanded(mcx__) {
                         Ok(v__) => v__,
@@ -8550,7 +7799,7 @@ pub extern "C-unwind" fn ts_rank_wttf(
     with_scratch(|mcx__| {
         let w = match {
             let out__: types_error::PgResult<[f32; adt_tsrank::rank::NUM_WEIGHTS]> = {
-                let pv = (unsafe { ::fmgr::PackedVarlena::from_ptr(a0__.ptr) });
+                let pv = crate::shims::raw::packed_image(a0__.bytes());
                 let payload = if pv.is_short() {
                     match pv.data_expanded(mcx__) {
                         Ok(v__) => v__,
@@ -8627,7 +7876,7 @@ pub extern "C-unwind" fn ts_rank_wttf(
         };
         let txt = match {
             let out__: types_error::PgResult<adt_tsvector_core::layout::TsVec<'_>> = {
-                let pv = (unsafe { ::fmgr::PackedVarlena::from_ptr(a1__.ptr) });
+                let pv = crate::shims::raw::packed_image(a1__.bytes());
                 let payload = if pv.is_short() {
                     match pv.data_expanded(mcx__) {
                         Ok(v__) => v__,
@@ -8645,7 +7894,7 @@ pub extern "C-unwind" fn ts_rank_wttf(
         };
         let query = match {
             let out__: types_error::PgResult<adt_tsvector_core::query::TsQueryRef<'_>> = {
-                let pv = (unsafe { ::fmgr::PackedVarlena::from_ptr(a2__.ptr) });
+                let pv = crate::shims::raw::packed_image(a2__.bytes());
                 let payload = if pv.is_short() {
                     match pv.data_expanded(mcx__) {
                         Ok(v__) => v__,
@@ -8676,7 +7925,7 @@ pub extern "C-unwind" fn ts_rank_wtt(e__: *mut ErrSlot, a0__: View, a1__: View, 
     with_scratch(|mcx__| {
         let w = match {
             let out__: types_error::PgResult<[f32; adt_tsrank::rank::NUM_WEIGHTS]> = {
-                let pv = (unsafe { ::fmgr::PackedVarlena::from_ptr(a0__.ptr) });
+                let pv = crate::shims::raw::packed_image(a0__.bytes());
                 let payload = if pv.is_short() {
                     match pv.data_expanded(mcx__) {
                         Ok(v__) => v__,
@@ -8753,7 +8002,7 @@ pub extern "C-unwind" fn ts_rank_wtt(e__: *mut ErrSlot, a0__: View, a1__: View, 
         };
         let txt = match {
             let out__: types_error::PgResult<adt_tsvector_core::layout::TsVec<'_>> = {
-                let pv = (unsafe { ::fmgr::PackedVarlena::from_ptr(a1__.ptr) });
+                let pv = crate::shims::raw::packed_image(a1__.bytes());
                 let payload = if pv.is_short() {
                     match pv.data_expanded(mcx__) {
                         Ok(v__) => v__,
@@ -8771,7 +8020,7 @@ pub extern "C-unwind" fn ts_rank_wtt(e__: *mut ErrSlot, a0__: View, a1__: View, 
         };
         let query = match {
             let out__: types_error::PgResult<adt_tsvector_core::query::TsQueryRef<'_>> = {
-                let pv = (unsafe { ::fmgr::PackedVarlena::from_ptr(a2__.ptr) });
+                let pv = crate::shims::raw::packed_image(a2__.bytes());
                 let payload = if pv.is_short() {
                     match pv.data_expanded(mcx__) {
                         Ok(v__) => v__,
@@ -8805,7 +8054,7 @@ pub extern "C-unwind" fn ts_rank_ttf(e__: *mut ErrSlot, a0__: View, a1__: View, 
     with_scratch(|mcx__| {
         let txt = match {
             let out__: types_error::PgResult<adt_tsvector_core::layout::TsVec<'_>> = {
-                let pv = (unsafe { ::fmgr::PackedVarlena::from_ptr(a0__.ptr) });
+                let pv = crate::shims::raw::packed_image(a0__.bytes());
                 let payload = if pv.is_short() {
                     match pv.data_expanded(mcx__) {
                         Ok(v__) => v__,
@@ -8823,7 +8072,7 @@ pub extern "C-unwind" fn ts_rank_ttf(e__: *mut ErrSlot, a0__: View, a1__: View, 
         };
         let query = match {
             let out__: types_error::PgResult<adt_tsvector_core::query::TsQueryRef<'_>> = {
-                let pv = (unsafe { ::fmgr::PackedVarlena::from_ptr(a1__.ptr) });
+                let pv = crate::shims::raw::packed_image(a1__.bytes());
                 let payload = if pv.is_short() {
                     match pv.data_expanded(mcx__) {
                         Ok(v__) => v__,
@@ -8858,7 +8107,7 @@ pub extern "C-unwind" fn ts_rank_tt(e__: *mut ErrSlot, a0__: View, a1__: View) -
     with_scratch(|mcx__| {
         let txt = match {
             let out__: types_error::PgResult<adt_tsvector_core::layout::TsVec<'_>> = {
-                let pv = (unsafe { ::fmgr::PackedVarlena::from_ptr(a0__.ptr) });
+                let pv = crate::shims::raw::packed_image(a0__.bytes());
                 let payload = if pv.is_short() {
                     match pv.data_expanded(mcx__) {
                         Ok(v__) => v__,
@@ -8876,7 +8125,7 @@ pub extern "C-unwind" fn ts_rank_tt(e__: *mut ErrSlot, a0__: View, a1__: View) -
         };
         let query = match {
             let out__: types_error::PgResult<adt_tsvector_core::query::TsQueryRef<'_>> = {
-                let pv = (unsafe { ::fmgr::PackedVarlena::from_ptr(a1__.ptr) });
+                let pv = crate::shims::raw::packed_image(a1__.bytes());
                 let payload = if pv.is_short() {
                     match pv.data_expanded(mcx__) {
                         Ok(v__) => v__,
@@ -8916,7 +8165,7 @@ pub extern "C-unwind" fn ts_rankcd_wttf(
     with_scratch(|mcx__| {
         let w = match {
             let out__: types_error::PgResult<[f32; adt_tsrank::rank::NUM_WEIGHTS]> = {
-                let pv = (unsafe { ::fmgr::PackedVarlena::from_ptr(a0__.ptr) });
+                let pv = crate::shims::raw::packed_image(a0__.bytes());
                 let payload = if pv.is_short() {
                     match pv.data_expanded(mcx__) {
                         Ok(v__) => v__,
@@ -8993,7 +8242,7 @@ pub extern "C-unwind" fn ts_rankcd_wttf(
         };
         let txt = match {
             let out__: types_error::PgResult<adt_tsvector_core::layout::TsVec<'_>> = {
-                let pv = (unsafe { ::fmgr::PackedVarlena::from_ptr(a1__.ptr) });
+                let pv = crate::shims::raw::packed_image(a1__.bytes());
                 let payload = if pv.is_short() {
                     match pv.data_expanded(mcx__) {
                         Ok(v__) => v__,
@@ -9011,7 +8260,7 @@ pub extern "C-unwind" fn ts_rankcd_wttf(
         };
         let query = match {
             let out__: types_error::PgResult<adt_tsvector_core::query::TsQueryRef<'_>> = {
-                let pv = (unsafe { ::fmgr::PackedVarlena::from_ptr(a2__.ptr) });
+                let pv = crate::shims::raw::packed_image(a2__.bytes());
                 let payload = if pv.is_short() {
                     match pv.data_expanded(mcx__) {
                         Ok(v__) => v__,
@@ -9047,7 +8296,7 @@ pub extern "C-unwind" fn ts_rankcd_wtt(
     with_scratch(|mcx__| {
         let w = match {
             let out__: types_error::PgResult<[f32; adt_tsrank::rank::NUM_WEIGHTS]> = {
-                let pv = (unsafe { ::fmgr::PackedVarlena::from_ptr(a0__.ptr) });
+                let pv = crate::shims::raw::packed_image(a0__.bytes());
                 let payload = if pv.is_short() {
                     match pv.data_expanded(mcx__) {
                         Ok(v__) => v__,
@@ -9124,7 +8373,7 @@ pub extern "C-unwind" fn ts_rankcd_wtt(
         };
         let txt = match {
             let out__: types_error::PgResult<adt_tsvector_core::layout::TsVec<'_>> = {
-                let pv = (unsafe { ::fmgr::PackedVarlena::from_ptr(a1__.ptr) });
+                let pv = crate::shims::raw::packed_image(a1__.bytes());
                 let payload = if pv.is_short() {
                     match pv.data_expanded(mcx__) {
                         Ok(v__) => v__,
@@ -9142,7 +8391,7 @@ pub extern "C-unwind" fn ts_rankcd_wtt(
         };
         let query = match {
             let out__: types_error::PgResult<adt_tsvector_core::query::TsQueryRef<'_>> = {
-                let pv = (unsafe { ::fmgr::PackedVarlena::from_ptr(a2__.ptr) });
+                let pv = crate::shims::raw::packed_image(a2__.bytes());
                 let payload = if pv.is_short() {
                     match pv.data_expanded(mcx__) {
                         Ok(v__) => v__,
@@ -9181,7 +8430,7 @@ pub extern "C-unwind" fn ts_rankcd_ttf(
     with_scratch(|mcx__| {
         let txt = match {
             let out__: types_error::PgResult<adt_tsvector_core::layout::TsVec<'_>> = {
-                let pv = (unsafe { ::fmgr::PackedVarlena::from_ptr(a0__.ptr) });
+                let pv = crate::shims::raw::packed_image(a0__.bytes());
                 let payload = if pv.is_short() {
                     match pv.data_expanded(mcx__) {
                         Ok(v__) => v__,
@@ -9199,7 +8448,7 @@ pub extern "C-unwind" fn ts_rankcd_ttf(
         };
         let query = match {
             let out__: types_error::PgResult<adt_tsvector_core::query::TsQueryRef<'_>> = {
-                let pv = (unsafe { ::fmgr::PackedVarlena::from_ptr(a1__.ptr) });
+                let pv = crate::shims::raw::packed_image(a1__.bytes());
                 let payload = if pv.is_short() {
                     match pv.data_expanded(mcx__) {
                         Ok(v__) => v__,
@@ -9234,7 +8483,7 @@ pub extern "C-unwind" fn ts_rankcd_tt(e__: *mut ErrSlot, a0__: View, a1__: View)
     with_scratch(|mcx__| {
         let txt = match {
             let out__: types_error::PgResult<adt_tsvector_core::layout::TsVec<'_>> = {
-                let pv = (unsafe { ::fmgr::PackedVarlena::from_ptr(a0__.ptr) });
+                let pv = crate::shims::raw::packed_image(a0__.bytes());
                 let payload = if pv.is_short() {
                     match pv.data_expanded(mcx__) {
                         Ok(v__) => v__,
@@ -9252,7 +8501,7 @@ pub extern "C-unwind" fn ts_rankcd_tt(e__: *mut ErrSlot, a0__: View, a1__: View)
         };
         let query = match {
             let out__: types_error::PgResult<adt_tsvector_core::query::TsQueryRef<'_>> = {
-                let pv = (unsafe { ::fmgr::PackedVarlena::from_ptr(a1__.ptr) });
+                let pv = crate::shims::raw::packed_image(a1__.bytes());
                 let payload = if pv.is_short() {
                     match pv.data_expanded(mcx__) {
                         Ok(v__) => v__,
@@ -9286,7 +8535,7 @@ pub extern "C-unwind" fn tsvector_length(e__: *mut ErrSlot, a0__: View) -> Ret {
     with_scratch(|mcx__| {
         let v = match {
             let out__: types_error::PgResult<adt_tsvector_core::layout::TsVec<'_>> = {
-                let pv = (unsafe { ::fmgr::PackedVarlena::from_ptr(a0__.ptr) });
+                let pv = crate::shims::raw::packed_image(a0__.bytes());
                 let payload = if pv.is_short() {
                     match pv.data_expanded(mcx__) {
                         Ok(v__) => v__,
@@ -9327,12 +8576,10 @@ pub extern "C-unwind" fn range_empty(e__: *mut ErrSlot, a0__: View) -> Ret {
         let r_v__ = match {
             let out__: types_error::PgResult<adt_rangetypes::builtins::RangeArg<'_>> = {
                 let p = a0__.ptr;
-                let total = (unsafe { types_tuple::varatt::varsize_any(p) });
-                let raw = (unsafe { core::slice::from_raw_parts(p, total) });
+                let total = a0__.bytes().len();
+                let raw = a0__.bytes();
                 if ((raw[0] & 0x03) == 0) {
-                    Ok(adt_rangetypes::builtins::RangeArg::Borrowed(
-                        (unsafe { core::slice::from_raw_parts(p, total) }),
-                    ))
+                    Ok(adt_rangetypes::builtins::RangeArg::Borrowed(a0__.bytes()))
                 } else {
                     Ok(adt_rangetypes::builtins::RangeArg::Owned(
                         match detoast_seams::detoast_attr::call(mcx__, raw) {
@@ -9356,12 +8603,10 @@ pub extern "C-unwind" fn range_lower_inc(e__: *mut ErrSlot, a0__: View) -> Ret {
         let r_v__ = match {
             let out__: types_error::PgResult<adt_rangetypes::builtins::RangeArg<'_>> = {
                 let p = a0__.ptr;
-                let total = (unsafe { types_tuple::varatt::varsize_any(p) });
-                let raw = (unsafe { core::slice::from_raw_parts(p, total) });
+                let total = a0__.bytes().len();
+                let raw = a0__.bytes();
                 if ((raw[0] & 0x03) == 0) {
-                    Ok(adt_rangetypes::builtins::RangeArg::Borrowed(
-                        (unsafe { core::slice::from_raw_parts(p, total) }),
-                    ))
+                    Ok(adt_rangetypes::builtins::RangeArg::Borrowed(a0__.bytes()))
                 } else {
                     Ok(adt_rangetypes::builtins::RangeArg::Owned(
                         match detoast_seams::detoast_attr::call(mcx__, raw) {
@@ -9388,12 +8633,10 @@ pub extern "C-unwind" fn range_upper_inc(e__: *mut ErrSlot, a0__: View) -> Ret {
         let r_v__ = match {
             let out__: types_error::PgResult<adt_rangetypes::builtins::RangeArg<'_>> = {
                 let p = a0__.ptr;
-                let total = (unsafe { types_tuple::varatt::varsize_any(p) });
-                let raw = (unsafe { core::slice::from_raw_parts(p, total) });
+                let total = a0__.bytes().len();
+                let raw = a0__.bytes();
                 if ((raw[0] & 0x03) == 0) {
-                    Ok(adt_rangetypes::builtins::RangeArg::Borrowed(
-                        (unsafe { core::slice::from_raw_parts(p, total) }),
-                    ))
+                    Ok(adt_rangetypes::builtins::RangeArg::Borrowed(a0__.bytes()))
                 } else {
                     Ok(adt_rangetypes::builtins::RangeArg::Owned(
                         match detoast_seams::detoast_attr::call(mcx__, raw) {
@@ -9420,12 +8663,10 @@ pub extern "C-unwind" fn range_lower_inf(e__: *mut ErrSlot, a0__: View) -> Ret {
         let r_v__ = match {
             let out__: types_error::PgResult<adt_rangetypes::builtins::RangeArg<'_>> = {
                 let p = a0__.ptr;
-                let total = (unsafe { types_tuple::varatt::varsize_any(p) });
-                let raw = (unsafe { core::slice::from_raw_parts(p, total) });
+                let total = a0__.bytes().len();
+                let raw = a0__.bytes();
                 if ((raw[0] & 0x03) == 0) {
-                    Ok(adt_rangetypes::builtins::RangeArg::Borrowed(
-                        (unsafe { core::slice::from_raw_parts(p, total) }),
-                    ))
+                    Ok(adt_rangetypes::builtins::RangeArg::Borrowed(a0__.bytes()))
                 } else {
                     Ok(adt_rangetypes::builtins::RangeArg::Owned(
                         match detoast_seams::detoast_attr::call(mcx__, raw) {
@@ -9452,12 +8693,10 @@ pub extern "C-unwind" fn range_upper_inf(e__: *mut ErrSlot, a0__: View) -> Ret {
         let r_v__ = match {
             let out__: types_error::PgResult<adt_rangetypes::builtins::RangeArg<'_>> = {
                 let p = a0__.ptr;
-                let total = (unsafe { types_tuple::varatt::varsize_any(p) });
-                let raw = (unsafe { core::slice::from_raw_parts(p, total) });
+                let total = a0__.bytes().len();
+                let raw = a0__.bytes();
                 if ((raw[0] & 0x03) == 0) {
-                    Ok(adt_rangetypes::builtins::RangeArg::Borrowed(
-                        (unsafe { core::slice::from_raw_parts(p, total) }),
-                    ))
+                    Ok(adt_rangetypes::builtins::RangeArg::Borrowed(a0__.bytes()))
                 } else {
                     Ok(adt_rangetypes::builtins::RangeArg::Owned(
                         match detoast_seams::detoast_attr::call(mcx__, raw) {
@@ -9505,7 +8744,7 @@ pub extern "C-unwind" fn numrange_subdiff(e__: *mut ErrSlot, a0__: View, a1__: V
 
 pub extern "C-unwind" fn json_array_length(e__: *mut ErrSlot, a0__: View) -> Ret {
     with_scratch(|mcx__| {
-        let json = (unsafe { ::fmgr::PackedVarlena::from_ptr(a0__.ptr) });
+        let json = crate::shims::raw::packed_image(a0__.bytes());
         ok(
             (match adt_json::funcs::json_array_length(mcx__, json.data()) {
                 Ok(v__) => v__,
@@ -9522,9 +8761,7 @@ pub extern "C-unwind" fn jsonb_ne(e__: *mut ErrSlot, a0__: View, a1__: View) -> 
                 let a = match {
                     (|| -> types_error::PgResult<varlena::VarPayload<'_, '_>> {
                         let p = a0__.ptr;
-                        let image = (unsafe {
-                            core::slice::from_raw_parts(p, types_tuple::varatt::varsize_any(p))
-                        });
+                        let image = a0__.bytes();
                         if (((image[0] & 0x01) == 0x01) && (image[0] != 0x01)) {
                             let payload = &image[1..];
                             let mut v: mcx::PgVec<'_, u8> =
@@ -9545,9 +8782,7 @@ pub extern "C-unwind" fn jsonb_ne(e__: *mut ErrSlot, a0__: View, a1__: View) -> 
                 let b = match {
                     (|| -> types_error::PgResult<varlena::VarPayload<'_, '_>> {
                         let p = a1__.ptr;
-                        let image = (unsafe {
-                            core::slice::from_raw_parts(p, types_tuple::varatt::varsize_any(p))
-                        });
+                        let image = a1__.bytes();
                         if (((image[0] & 0x01) == 0x01) && (image[0] != 0x01)) {
                             let payload = &image[1..];
                             let mut v: mcx::PgVec<'_, u8> =
@@ -9582,9 +8817,7 @@ pub extern "C-unwind" fn jsonb_lt(e__: *mut ErrSlot, a0__: View, a1__: View) -> 
                 let a = match {
                     (|| -> types_error::PgResult<varlena::VarPayload<'_, '_>> {
                         let p = a0__.ptr;
-                        let image = (unsafe {
-                            core::slice::from_raw_parts(p, types_tuple::varatt::varsize_any(p))
-                        });
+                        let image = a0__.bytes();
                         if (((image[0] & 0x01) == 0x01) && (image[0] != 0x01)) {
                             let payload = &image[1..];
                             let mut v: mcx::PgVec<'_, u8> =
@@ -9605,9 +8838,7 @@ pub extern "C-unwind" fn jsonb_lt(e__: *mut ErrSlot, a0__: View, a1__: View) -> 
                 let b = match {
                     (|| -> types_error::PgResult<varlena::VarPayload<'_, '_>> {
                         let p = a1__.ptr;
-                        let image = (unsafe {
-                            core::slice::from_raw_parts(p, types_tuple::varatt::varsize_any(p))
-                        });
+                        let image = a1__.bytes();
                         if (((image[0] & 0x01) == 0x01) && (image[0] != 0x01)) {
                             let payload = &image[1..];
                             let mut v: mcx::PgVec<'_, u8> =
@@ -9642,9 +8873,7 @@ pub extern "C-unwind" fn jsonb_gt(e__: *mut ErrSlot, a0__: View, a1__: View) -> 
                 let a = match {
                     (|| -> types_error::PgResult<varlena::VarPayload<'_, '_>> {
                         let p = a0__.ptr;
-                        let image = (unsafe {
-                            core::slice::from_raw_parts(p, types_tuple::varatt::varsize_any(p))
-                        });
+                        let image = a0__.bytes();
                         if (((image[0] & 0x01) == 0x01) && (image[0] != 0x01)) {
                             let payload = &image[1..];
                             let mut v: mcx::PgVec<'_, u8> =
@@ -9665,9 +8894,7 @@ pub extern "C-unwind" fn jsonb_gt(e__: *mut ErrSlot, a0__: View, a1__: View) -> 
                 let b = match {
                     (|| -> types_error::PgResult<varlena::VarPayload<'_, '_>> {
                         let p = a1__.ptr;
-                        let image = (unsafe {
-                            core::slice::from_raw_parts(p, types_tuple::varatt::varsize_any(p))
-                        });
+                        let image = a1__.bytes();
                         if (((image[0] & 0x01) == 0x01) && (image[0] != 0x01)) {
                             let payload = &image[1..];
                             let mut v: mcx::PgVec<'_, u8> =
@@ -9702,9 +8929,7 @@ pub extern "C-unwind" fn jsonb_le(e__: *mut ErrSlot, a0__: View, a1__: View) -> 
                 let a = match {
                     (|| -> types_error::PgResult<varlena::VarPayload<'_, '_>> {
                         let p = a0__.ptr;
-                        let image = (unsafe {
-                            core::slice::from_raw_parts(p, types_tuple::varatt::varsize_any(p))
-                        });
+                        let image = a0__.bytes();
                         if (((image[0] & 0x01) == 0x01) && (image[0] != 0x01)) {
                             let payload = &image[1..];
                             let mut v: mcx::PgVec<'_, u8> =
@@ -9725,9 +8950,7 @@ pub extern "C-unwind" fn jsonb_le(e__: *mut ErrSlot, a0__: View, a1__: View) -> 
                 let b = match {
                     (|| -> types_error::PgResult<varlena::VarPayload<'_, '_>> {
                         let p = a1__.ptr;
-                        let image = (unsafe {
-                            core::slice::from_raw_parts(p, types_tuple::varatt::varsize_any(p))
-                        });
+                        let image = a1__.bytes();
                         if (((image[0] & 0x01) == 0x01) && (image[0] != 0x01)) {
                             let payload = &image[1..];
                             let mut v: mcx::PgVec<'_, u8> =
@@ -9762,9 +8985,7 @@ pub extern "C-unwind" fn jsonb_ge(e__: *mut ErrSlot, a0__: View, a1__: View) -> 
                 let a = match {
                     (|| -> types_error::PgResult<varlena::VarPayload<'_, '_>> {
                         let p = a0__.ptr;
-                        let image = (unsafe {
-                            core::slice::from_raw_parts(p, types_tuple::varatt::varsize_any(p))
-                        });
+                        let image = a0__.bytes();
                         if (((image[0] & 0x01) == 0x01) && (image[0] != 0x01)) {
                             let payload = &image[1..];
                             let mut v: mcx::PgVec<'_, u8> =
@@ -9785,9 +9006,7 @@ pub extern "C-unwind" fn jsonb_ge(e__: *mut ErrSlot, a0__: View, a1__: View) -> 
                 let b = match {
                     (|| -> types_error::PgResult<varlena::VarPayload<'_, '_>> {
                         let p = a1__.ptr;
-                        let image = (unsafe {
-                            core::slice::from_raw_parts(p, types_tuple::varatt::varsize_any(p))
-                        });
+                        let image = a1__.bytes();
                         if (((image[0] & 0x01) == 0x01) && (image[0] != 0x01)) {
                             let payload = &image[1..];
                             let mut v: mcx::PgVec<'_, u8> =
@@ -9822,9 +9041,7 @@ pub extern "C-unwind" fn jsonb_eq(e__: *mut ErrSlot, a0__: View, a1__: View) -> 
                 let a = match {
                     (|| -> types_error::PgResult<varlena::VarPayload<'_, '_>> {
                         let p = a0__.ptr;
-                        let image = (unsafe {
-                            core::slice::from_raw_parts(p, types_tuple::varatt::varsize_any(p))
-                        });
+                        let image = a0__.bytes();
                         if (((image[0] & 0x01) == 0x01) && (image[0] != 0x01)) {
                             let payload = &image[1..];
                             let mut v: mcx::PgVec<'_, u8> =
@@ -9845,9 +9062,7 @@ pub extern "C-unwind" fn jsonb_eq(e__: *mut ErrSlot, a0__: View, a1__: View) -> 
                 let b = match {
                     (|| -> types_error::PgResult<varlena::VarPayload<'_, '_>> {
                         let p = a1__.ptr;
-                        let image = (unsafe {
-                            core::slice::from_raw_parts(p, types_tuple::varatt::varsize_any(p))
-                        });
+                        let image = a1__.bytes();
                         if (((image[0] & 0x01) == 0x01) && (image[0] != 0x01)) {
                             let payload = &image[1..];
                             let mut v: mcx::PgVec<'_, u8> =
@@ -9882,9 +9097,7 @@ pub extern "C-unwind" fn jsonb_cmp(e__: *mut ErrSlot, a0__: View, a1__: View) ->
                 let a = match {
                     (|| -> types_error::PgResult<varlena::VarPayload<'_, '_>> {
                         let p = a0__.ptr;
-                        let image = (unsafe {
-                            core::slice::from_raw_parts(p, types_tuple::varatt::varsize_any(p))
-                        });
+                        let image = a0__.bytes();
                         if (((image[0] & 0x01) == 0x01) && (image[0] != 0x01)) {
                             let payload = &image[1..];
                             let mut v: mcx::PgVec<'_, u8> =
@@ -9905,9 +9118,7 @@ pub extern "C-unwind" fn jsonb_cmp(e__: *mut ErrSlot, a0__: View, a1__: View) ->
                 let b = match {
                     (|| -> types_error::PgResult<varlena::VarPayload<'_, '_>> {
                         let p = a1__.ptr;
-                        let image = (unsafe {
-                            core::slice::from_raw_parts(p, types_tuple::varatt::varsize_any(p))
-                        });
+                        let image = a1__.bytes();
                         if (((image[0] & 0x01) == 0x01) && (image[0] != 0x01)) {
                             let payload = &image[1..];
                             let mut v: mcx::PgVec<'_, u8> =
@@ -9940,9 +9151,7 @@ pub extern "C-unwind" fn jsonb_hash(e__: *mut ErrSlot, a0__: View) -> Ret {
         let jb = match {
             (|| -> types_error::PgResult<varlena::VarPayload<'_, '_>> {
                 let p = a0__.ptr;
-                let image = (unsafe {
-                    core::slice::from_raw_parts(p, types_tuple::varatt::varsize_any(p))
-                });
+                let image = a0__.bytes();
                 if (((image[0] & 0x01) == 0x01) && (image[0] != 0x01)) {
                     let payload = &image[1..];
                     let mut v: mcx::PgVec<'_, u8> =
@@ -9978,9 +9187,7 @@ pub extern "C-unwind" fn jsonb_contains(e__: *mut ErrSlot, a0__: View, a1__: Vie
         let val = match {
             (|| -> types_error::PgResult<varlena::VarPayload<'_, '_>> {
                 let p = a0__.ptr;
-                let image = (unsafe {
-                    core::slice::from_raw_parts(p, types_tuple::varatt::varsize_any(p))
-                });
+                let image = a0__.bytes();
                 if (((image[0] & 0x01) == 0x01) && (image[0] != 0x01)) {
                     let payload = &image[1..];
                     let mut v: mcx::PgVec<'_, u8> =
@@ -10001,9 +9208,7 @@ pub extern "C-unwind" fn jsonb_contains(e__: *mut ErrSlot, a0__: View, a1__: Vie
         let tmpl = match {
             (|| -> types_error::PgResult<varlena::VarPayload<'_, '_>> {
                 let p = a1__.ptr;
-                let image = (unsafe {
-                    core::slice::from_raw_parts(p, types_tuple::varatt::varsize_any(p))
-                });
+                let image = a1__.bytes();
                 if (((image[0] & 0x01) == 0x01) && (image[0] != 0x01)) {
                     let payload = &image[1..];
                     let mut v: mcx::PgVec<'_, u8> =
@@ -10035,9 +9240,7 @@ pub extern "C-unwind" fn jsonb_exists_any(e__: *mut ErrSlot, a0__: View, a1__: V
         let jb = match {
             (|| -> types_error::PgResult<varlena::VarPayload<'_, '_>> {
                 let p = a0__.ptr;
-                let image = (unsafe {
-                    core::slice::from_raw_parts(p, types_tuple::varatt::varsize_any(p))
-                });
+                let image = a0__.bytes();
                 if (((image[0] & 0x01) == 0x01) && (image[0] != 0x01)) {
                     let payload = &image[1..];
                     let mut v: mcx::PgVec<'_, u8> =
@@ -10058,9 +9261,7 @@ pub extern "C-unwind" fn jsonb_exists_any(e__: *mut ErrSlot, a0__: View, a1__: V
         let keys = match {
             (|| -> types_error::PgResult<Option<adt_jsonb::builtins::TextArrayElems<'_>>> {
                 let p = a1__.ptr;
-                let raw = (unsafe {
-                    core::slice::from_raw_parts(p, types_tuple::varatt::varsize_any(p))
-                });
+                let raw = a1__.bytes();
                 let array: &'_ [u8] = detoast_seams::detoast_attr::call(mcx__, raw)?.leak();
                 {}
                 let (elems, nulls) =
@@ -10086,9 +9287,7 @@ pub extern "C-unwind" fn jsonb_exists_all(e__: *mut ErrSlot, a0__: View, a1__: V
         let jb = match {
             (|| -> types_error::PgResult<varlena::VarPayload<'_, '_>> {
                 let p = a0__.ptr;
-                let image = (unsafe {
-                    core::slice::from_raw_parts(p, types_tuple::varatt::varsize_any(p))
-                });
+                let image = a0__.bytes();
                 if (((image[0] & 0x01) == 0x01) && (image[0] != 0x01)) {
                     let payload = &image[1..];
                     let mut v: mcx::PgVec<'_, u8> =
@@ -10109,9 +9308,7 @@ pub extern "C-unwind" fn jsonb_exists_all(e__: *mut ErrSlot, a0__: View, a1__: V
         let keys = match {
             (|| -> types_error::PgResult<Option<adt_jsonb::builtins::TextArrayElems<'_>>> {
                 let p = a1__.ptr;
-                let raw = (unsafe {
-                    core::slice::from_raw_parts(p, types_tuple::varatt::varsize_any(p))
-                });
+                let raw = a1__.bytes();
                 let array: &'_ [u8] = detoast_seams::detoast_attr::call(mcx__, raw)?.leak();
                 {}
                 let (elems, nulls) =
@@ -10139,9 +9336,7 @@ pub extern "C-unwind" fn jsonb_contained(e__: *mut ErrSlot, a0__: View, a1__: Vi
         let val = match {
             (|| -> types_error::PgResult<varlena::VarPayload<'_, '_>> {
                 let p = a1__.ptr;
-                let image = (unsafe {
-                    core::slice::from_raw_parts(p, types_tuple::varatt::varsize_any(p))
-                });
+                let image = a1__.bytes();
                 if (((image[0] & 0x01) == 0x01) && (image[0] != 0x01)) {
                     let payload = &image[1..];
                     let mut v: mcx::PgVec<'_, u8> =
@@ -10162,9 +9357,7 @@ pub extern "C-unwind" fn jsonb_contained(e__: *mut ErrSlot, a0__: View, a1__: Vi
         let tmpl = match {
             (|| -> types_error::PgResult<varlena::VarPayload<'_, '_>> {
                 let p = a0__.ptr;
-                let image = (unsafe {
-                    core::slice::from_raw_parts(p, types_tuple::varatt::varsize_any(p))
-                });
+                let image = a0__.bytes();
                 if (((image[0] & 0x01) == 0x01) && (image[0] != 0x01)) {
                     let payload = &image[1..];
                     let mut v: mcx::PgVec<'_, u8> =
@@ -10194,14 +9387,14 @@ pub extern "C-unwind" fn jsonb_contained(e__: *mut ErrSlot, a0__: View, a1__: Vi
 pub extern "C-unwind" fn inet_same_family(e__: *mut ErrSlot, a0__: View, a1__: View) -> Ret {
     let a = {
         let out__: adt_network::InetRef<'_> = {
-            let pv = (unsafe { ::fmgr::PackedVarlena::from_ptr(a0__.ptr) });
+            let pv = crate::shims::raw::packed_image(a0__.bytes());
             adt_network::InetRef::from_payload(pv.data())
         };
         out__
     };
     let b = {
         let out__: adt_network::InetRef<'_> = {
-            let pv = (unsafe { ::fmgr::PackedVarlena::from_ptr(a1__.ptr) });
+            let pv = crate::shims::raw::packed_image(a1__.bytes());
             adt_network::InetRef::from_payload(pv.data())
         };
         out__
@@ -10344,16 +9537,7 @@ pub extern "C-unwind" fn in_range_date_interval(
     a4__: i64,
 ) -> Ret {
     let offset = {
-        let out__: adt_datetime::Interval = {
-            (unsafe {
-                let p = a2__.ptr;
-                adt_datetime::Interval {
-                    time: (p as *const i64).read_unaligned(),
-                    day: (p.add(8) as *const i32).read_unaligned(),
-                    month: (p.add(12) as *const i32).read_unaligned(),
-                }
-            })
-        };
+        let out__: adt_datetime::Interval = { a2__.interval() };
         out__
     };
     let val = match adt_date::date2timestamp((a0__ as i32)) {
@@ -10385,16 +9569,7 @@ pub extern "C-unwind" fn in_range_timestamp_interval(
     a4__: i64,
 ) -> Ret {
     let offset = {
-        let out__: adt_datetime::Interval = {
-            (unsafe {
-                let p = a2__.ptr;
-                adt_datetime::Interval {
-                    time: (p as *const i64).read_unaligned(),
-                    day: (p.add(8) as *const i32).read_unaligned(),
-                    month: (p.add(12) as *const i32).read_unaligned(),
-                }
-            })
-        };
+        let out__: adt_datetime::Interval = { a2__.interval() };
         out__
     };
     ok((match adt_timestamp::interval::in_range_timestamp_interval(
@@ -10418,16 +9593,7 @@ pub extern "C-unwind" fn in_range_timestamptz_interval(
     a4__: i64,
 ) -> Ret {
     let offset = {
-        let out__: adt_datetime::Interval = {
-            (unsafe {
-                let p = a2__.ptr;
-                adt_datetime::Interval {
-                    time: (p as *const i64).read_unaligned(),
-                    day: (p.add(8) as *const i32).read_unaligned(),
-                    month: (p.add(12) as *const i32).read_unaligned(),
-                }
-            })
-        };
+        let out__: adt_datetime::Interval = { a2__.interval() };
         out__
     };
     ok(
@@ -10453,42 +9619,15 @@ pub extern "C-unwind" fn in_range_interval_interval(
     a4__: i64,
 ) -> Ret {
     let val = {
-        let out__: adt_datetime::Interval = {
-            (unsafe {
-                let p = a0__.ptr;
-                adt_datetime::Interval {
-                    time: (p as *const i64).read_unaligned(),
-                    day: (p.add(8) as *const i32).read_unaligned(),
-                    month: (p.add(12) as *const i32).read_unaligned(),
-                }
-            })
-        };
+        let out__: adt_datetime::Interval = { a0__.interval() };
         out__
     };
     let base = {
-        let out__: adt_datetime::Interval = {
-            (unsafe {
-                let p = a1__.ptr;
-                adt_datetime::Interval {
-                    time: (p as *const i64).read_unaligned(),
-                    day: (p.add(8) as *const i32).read_unaligned(),
-                    month: (p.add(12) as *const i32).read_unaligned(),
-                }
-            })
-        };
+        let out__: adt_datetime::Interval = { a1__.interval() };
         out__
     };
     let offset = {
-        let out__: adt_datetime::Interval = {
-            (unsafe {
-                let p = a2__.ptr;
-                adt_datetime::Interval {
-                    time: (p as *const i64).read_unaligned(),
-                    day: (p.add(8) as *const i32).read_unaligned(),
-                    month: (p.add(12) as *const i32).read_unaligned(),
-                }
-            })
-        };
+        let out__: adt_datetime::Interval = { a2__.interval() };
         out__
     };
     ok((match adt_timestamp::interval::in_range_interval_interval(
@@ -10514,16 +9653,7 @@ pub extern "C-unwind" fn in_range_time_interval(
     let val = a0__;
     let base = a1__;
     let offset = {
-        let out__: adt_datetime::Interval = {
-            (unsafe {
-                let p = a2__.ptr;
-                adt_datetime::Interval {
-                    time: (p as *const i64).read_unaligned(),
-                    day: (p.add(8) as *const i32).read_unaligned(),
-                    month: (p.add(12) as *const i32).read_unaligned(),
-                }
-            })
-        };
+        let out__: adt_datetime::Interval = { a2__.interval() };
         out__
     };
     let sub = (a3__ != 0);
@@ -10566,40 +9696,15 @@ pub extern "C-unwind" fn in_range_timetz_interval(
     a4__: i64,
 ) -> Ret {
     let val = {
-        let out__: adt_date::TimeTzADT = {
-            (unsafe {
-                let p = a0__.ptr;
-                adt_date::TimeTzADT {
-                    time: (p as *const i64).read_unaligned(),
-                    zone: (p.add(8) as *const i32).read_unaligned(),
-                }
-            })
-        };
+        let out__: adt_date::TimeTzADT = { a0__.timetz() };
         out__
     };
     let base = {
-        let out__: adt_date::TimeTzADT = {
-            (unsafe {
-                let p = a1__.ptr;
-                adt_date::TimeTzADT {
-                    time: (p as *const i64).read_unaligned(),
-                    zone: (p.add(8) as *const i32).read_unaligned(),
-                }
-            })
-        };
+        let out__: adt_date::TimeTzADT = { a1__.timetz() };
         out__
     };
     let offset = {
-        let out__: adt_datetime::Interval = {
-            (unsafe {
-                let p = a2__.ptr;
-                adt_datetime::Interval {
-                    time: (p as *const i64).read_unaligned(),
-                    day: (p.add(8) as *const i32).read_unaligned(),
-                    month: (p.add(12) as *const i32).read_unaligned(),
-                }
-            })
-        };
+        let out__: adt_datetime::Interval = { a2__.interval() };
         out__
     };
     let sub = (a3__ != 0);
@@ -10693,12 +9798,10 @@ pub extern "C-unwind" fn multirange_empty(e__: *mut ErrSlot, a0__: View) -> Ret 
                 {
                     (|| -> types_error::PgResult<adt_rangetypes::builtins::RangeArg<'_>> {
                         let p = a0__.ptr;
-                        let total = (unsafe { types_tuple::varatt::varsize_any(p) });
-                        let raw = (unsafe { core::slice::from_raw_parts(p, total) });
+                        let total = a0__.bytes().len();
+                        let raw = a0__.bytes();
                         if ((raw[0] & 0x03) == 0) {
-                            Ok(adt_rangetypes::builtins::RangeArg::Borrowed(
-                                (unsafe { core::slice::from_raw_parts(p, total) }),
-                            ))
+                            Ok(adt_rangetypes::builtins::RangeArg::Borrowed(a0__.bytes()))
                         } else {
                             Ok(adt_rangetypes::builtins::RangeArg::Owned(
                                 detoast_seams::detoast_attr::call(mcx__, raw)?,
@@ -10781,7 +9884,7 @@ pub extern "C-unwind" fn numeric_min_scale(e__: *mut ErrSlot, a0__: View) -> Ret
 pub extern "C-unwind" fn pg_snapshot_xmin(e__: *mut ErrSlot, a0__: View) -> Ret {
     ok((match {
         let out__: types_error::PgResult<xid8funcs::SnapView<'_>> = {
-            let v = (unsafe { ::fmgr::PackedVarlena::from_ptr(a0__.ptr) });
+            let v = crate::shims::raw::packed_image(a0__.bytes());
             Ok(xid8funcs::SnapView::new(v.data()))
         };
         out__
@@ -10795,7 +9898,7 @@ pub extern "C-unwind" fn pg_snapshot_xmin(e__: *mut ErrSlot, a0__: View) -> Ret 
 pub extern "C-unwind" fn pg_snapshot_xmax(e__: *mut ErrSlot, a0__: View) -> Ret {
     ok((match {
         let out__: types_error::PgResult<xid8funcs::SnapView<'_>> = {
-            let v = (unsafe { ::fmgr::PackedVarlena::from_ptr(a0__.ptr) });
+            let v = crate::shims::raw::packed_image(a0__.bytes());
             Ok(xid8funcs::SnapView::new(v.data()))
         };
         out__
@@ -10824,7 +9927,7 @@ pub extern "C-unwind" fn numeric_pg_lsn(e__: *mut ErrSlot, a0__: View) -> Ret {
 }
 
 pub extern "C-unwind" fn bit_bit_count(e__: *mut ErrSlot, a0__: View) -> Ret {
-    let v = (unsafe { ::fmgr::PackedVarlena::from_ptr(a0__.ptr) });
+    let v = crate::shims::raw::packed_image(a0__.bytes());
     let n: i64 = adt_varbit::payload_bits(v.data())
         .iter()
         .map(|&b| (b.count_ones() as i64))
@@ -10834,16 +9937,7 @@ pub extern "C-unwind" fn bit_bit_count(e__: *mut ErrSlot, a0__: View) -> Ret {
 
 pub extern "C-unwind" fn timestamp_bin(e__: *mut ErrSlot, a0__: View, a1__: i64, a2__: i64) -> Ret {
     let stride = {
-        let out__: adt_datetime::Interval = {
-            (unsafe {
-                let p = a0__.ptr;
-                adt_datetime::Interval {
-                    time: (p as *const i64).read_unaligned(),
-                    day: (p.add(8) as *const i32).read_unaligned(),
-                    month: (p.add(12) as *const i32).read_unaligned(),
-                }
-            })
-        };
+        let out__: adt_datetime::Interval = { a0__.interval() };
         out__
     };
     ok(
@@ -10861,16 +9955,7 @@ pub extern "C-unwind" fn timestamptz_bin(
     a2__: i64,
 ) -> Ret {
     let stride = {
-        let out__: adt_datetime::Interval = {
-            (unsafe {
-                let p = a0__.ptr;
-                adt_datetime::Interval {
-                    time: (p as *const i64).read_unaligned(),
-                    day: (p.add(8) as *const i32).read_unaligned(),
-                    month: (p.add(12) as *const i32).read_unaligned(),
-                }
-            })
-        };
+        let out__: adt_datetime::Interval = { a0__.interval() };
         out__
     };
     ok(

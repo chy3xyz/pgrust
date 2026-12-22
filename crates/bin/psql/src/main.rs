@@ -231,6 +231,14 @@ pub struct PsqlState {
     /// stdin is a terminal (PSQL_INTERACTIVE overrides the fd report).
     pub stdin_is_tty: bool,
     pub last_error: bool,
+    /// Current client encoding name (pset.encoding / ENCODING variable).
+    pub encoding: String,
+    /// Last error result saved for \errverbose (pset.last_error_result) and
+    /// the query text associated with it (for LINE/caret display).
+    pub last_error_diag: Option<proto::ErrorFields>,
+    pub last_error_query: Option<String>,
+    /// \restrict key while restricted mode is active (None = not restricted).
+    pub restricted_key: Option<String>,
     /// wasm raw-fd transport override (fd 3 read / fd 4 write).
     pub fd_transport: Option<(i32, i32)>,
     /// Lines pending from \i etc. are handled by the caller's input stack.
@@ -537,6 +545,34 @@ fn set_result_variables_ok(st: &mut PsqlState, r: &QueryResult, suppressed: bool
     );
 }
 
+/// Sync pset.encoding / the ENCODING variable from the connection's
+/// client_encoding ParameterStatus (SyncVariables / common.c's
+/// PQclientEncoding check after each query).
+pub fn sync_connection_encoding(st: &mut PsqlState) {
+    let enc = st
+        .conn
+        .as_ref()
+        .and_then(|c| c.parameter_status("client_encoding").map(str::to_string))
+        .filter(|e| !e.is_empty())
+        .or_else(|| (!st.encoding.is_empty()).then(|| st.encoding.clone()))
+        .or_else(|| {
+            std::env::var("PGCLIENTENCODING")
+                .ok()
+                .filter(|e| !e.is_empty())
+        })
+        .unwrap_or_else(|| "SQL_ASCII".to_string());
+    st.encoding = enc.clone();
+    st.vars.insert("ENCODING".to_string(), enc);
+}
+
+/// Remember an error result for \errverbose (pset.last_error_result).
+pub fn save_last_error(st: &mut PsqlState, diag: Option<&proto::ErrorFields>, query: Option<&str>) {
+    if let Some(d) = diag {
+        st.last_error_diag = Some(d.clone());
+        st.last_error_query = query.map(|q| q.to_string());
+    }
+}
+
 /// SetResultVariables(result, false): ERROR/SQLSTATE/ROW_COUNT and the
 /// sticky LAST_ERROR_* variables from the error diagnostic.
 fn set_result_variables_error(st: &mut PsqlState, diag: Option<&proto::ErrorFields>) {
@@ -560,7 +596,7 @@ fn is_dml_returning(tag: &str) -> bool {
         .any(|p| tag.starts_with(p))
 }
 
-fn wait_result_reason(status: &std::process::ExitStatus) -> String {
+pub(crate) fn wait_result_reason(status: &std::process::ExitStatus) -> String {
     if let Some(code) = status.code() {
         match code {
             126 => "command not executable".to_string(),
@@ -763,6 +799,7 @@ fn send_query_gdesc(st: &mut PsqlState, query: &str, input: &mut input::InputSta
             };
             eprint!("{msg}");
             let _ = std::io::stderr().flush();
+            save_last_error(st, r.diag.as_ref(), Some(query));
             if !st.watch_mode {
                 set_result_variables_error(st, r.diag.as_ref());
             }
@@ -1185,13 +1222,20 @@ fn send_query_inner(
     }
     // Result variables reflect the last result/error of this query; the
     // LAST_ERROR_* values are sticky across later successful queries.
-    if !is_watch {
-        for o in &outcomes {
-            match o {
-                Outcome::Ok(idx, suppressed) => {
+    // \errverbose's saved error result is updated for backdoor/watch queries
+    // too (ClearOrSaveResult applies to all results).
+    for o in &outcomes {
+        match o {
+            Outcome::Ok(idx, suppressed) => {
+                if !is_watch {
                     set_result_variables_ok(st, &results[*idx], *suppressed)
                 }
-                Outcome::Err(diag) => set_result_variables_error(st, diag.as_ref()),
+            }
+            Outcome::Err(diag) => {
+                save_last_error(st, diag.as_ref(), Some(query));
+                if !is_watch {
+                    set_result_variables_error(st, diag.as_ref());
+                }
             }
         }
     }
@@ -1211,6 +1255,8 @@ fn send_query_inner(
         Some(conn) => print_notifications(conn, &mut st.query_out),
         None => {}
     }
+    // Track effects of SET CLIENT_ENCODING (common.c after each query).
+    sync_connection_encoding(st);
     st.last_error = !ok;
     ok
 }
@@ -1569,6 +1615,7 @@ fn send_query_pipeline_body(st: &mut PsqlState, query: &str) -> bool {
                     let _ = std::io::stderr().flush();
                 }
             }
+            save_last_error(st, res.diag.as_ref(), Some(query));
             if !is_watch {
                 set_result_variables_error(st, res.diag.as_ref());
             }
@@ -1668,6 +1715,7 @@ fn send_query_pipeline_body(st: &mut PsqlState, query: &str) -> bool {
             if success {
                 set_result_variables_ok(st, &res, false);
             } else {
+                save_last_error(st, res.diag.as_ref(), Some(query));
                 set_result_variables_error(st, res.diag.as_ref());
             }
         }
@@ -2117,6 +2165,10 @@ title, tuples_only, unicode_*_linestyle, xheader_width (full|column|page|N)."
         interactive,
         stdin_is_tty: tty,
         last_error: false,
+        encoding: String::new(),
+        last_error_diag: None,
+        last_error_query: None,
+        restricted_key: None,
         fd_transport,
         quit: false,
         exit_code: 0,
@@ -2140,7 +2192,10 @@ title, tuples_only, unicode_*_linestyle, xheader_width (full|column|page|N)."
     }
 
     match do_connect(&st, &st.cparams) {
-        Ok(c) => st.conn = Some(c),
+        Ok(c) => {
+            st.conn = Some(c);
+            sync_connection_encoding(&mut st);
+        }
         Err(e) => {
             eprintln!("psql: error: {e}");
             std::process::exit(2);

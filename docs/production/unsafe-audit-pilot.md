@@ -301,11 +301,230 @@ Next steps after W80:
   (`stats::shelved_at` updates the slot directly), and the pthread key hook is
   removed. `cargo test --locked --offline -p pagepool --lib -- --test-threads=1`
   passes all 12 tests.
+- Merged with W85/W86 (main `64a4d5dfdf`): `gravity/fn` retains all 1,621
+  `catalog.rs` `Addr::from_fn` entries and the W86 safe helpers; the merged
+  baseline is `unsafe_count=16323` (`crates/_support/pagepool` 309 -> 307 from
+  the W87 pthread-key removal; W85/W86 totals 16325 -> 16323), with
+  `unwrap_expect=14613`, `panic=1156`, `unimplemented_todo=0`.
+
+## W85 catalog raw-ABI constructor (2026-12-22)
+
+W85 completed the raw-ABI follow-up from W80: the 1,621 generated
+`Addr(unsafe { transmute::<extern "C-unwind" fn(...) -> Ret, RawFn>(...) })`
+entries in `crates/gravity/fn/src/shims/catalog.rs` are gone, replaced by a
+single audited constructor in hand-written `gravity/fn` code. The generator
+was changed and the files regenerated; no generated file was hand-edited.
+
+### Why the cast existed and the audited design
+
+`Shim.addr` stores `Addr(pub RawFn)` where `RawFn = unsafe extern "C-unwind"
+fn()`. Each shim actually has a distinct signature `extern "C-unwind"
+fn(*mut ErrSlot, [*mut Region], [u32 coll], [u32 tyargs], args...) -> Ret`
+(`i64` / `View` arguments). `Addr` exists only to keep that code address in
+`Shim` and expose it as a `usize` through `Shim::addr()`; the erased `RawFn`
+is never called as `fn()`. Callers (host declaration, TPDE, benchmarks) cast
+the integer address back to the shim's typed signature before invoking it.
+
+`crates/gravity/fn/src/lib.rs` now defines:
+
+```rust
+const _: () = assert!(size_of::<RawFn>() == size_of::<*const ()>());
+
+impl Addr {
+    #[inline(always)]
+    pub const fn from_fn(code: *const ()) -> Addr {
+        // SAFETY: audited caller contract below.
+        Addr(unsafe { core::mem::transmute::<*const (), RawFn>(code) })
+    }
+}
+```
+
+The constructor is `const fn` because `SHIMS` is a `static` initializer, and
+`#[inline(always)]` to keep the table construction address-only. The
+emitter (and the two hand-written `shims/text.rs` ASCII twins) now writes
+`Addr::from_fn(shim_fn as extern "C-unwind" fn(...) -> Ret as *const ())`:
+
+- the cast to the exact typed `extern "C-unwind" fn(...) -> Ret` is safe and
+  makes rustc check the function item against the generated signature before
+  erasure;
+- `extern "C-unwind" fn(...) -> Ret` to `*const ()` is a safe pointer cast;
+- `Addr::from_fn` contains the **only** unsafe transmute: `*const ()` back to
+  `RawFn`. The const assertion pins the representation equivalence
+  (`size_of::<RawFn>() == size_of::<*const ()>`, true on all supported
+  64-bit pgrust targets), and the erased pointer is only re-read as the
+  integer address by `Shim::addr()`. The SAFETY/audited-caller-contract doc
+  comment states that the argument must be a shim entry point obtained via
+  this exact typed cast.
+- The generator no longer imports `RawFn` into `catalog.rs`.
+
+Behavior/ABI verification is direct: `src/lib.rs` has a unit test that builds
+a static `Addr::from_fn` from a typed sample shim, checks the address equals
+the function pointer, and casts it back and invokes it; `tests/tiers.rs`
+asserts every `SHIMS` address is non-zero, checks spot OIDs across all five
+generated families against their typed function pointers, and checks both
+hand-written `text.rs` twins match their typed functions. Existing hostcall
+benchmarks/tests continue to cast `shim.addr()` back to the family signature
+and call it. `python3 scripts/gen-gravity-function-tiers.py --check` and a
+second regeneration produce no diff.
+
+### Before/after unsafe counts (ratchet scanner)
+
+| Scope | Before | After | Delta |
+| --- | ---: | ---: | ---: |
+| `catalog.rs` `Addr(transmute)` entries | 1621 | 0 | -1621 |
+| `text.rs` hand-written `Addr(transmute)` twins | 2 | 0 | -2 |
+| `lib.rs` `Addr::from_fn` helper | 0 | 1 | +1 |
+| generated family localized body blocks | 670 | 670 | 0 |
+| other hand-written `gravity/fn` sites | 123 | 123 | 0 |
+| **`crates/gravity/fn` total** | **2416** | **794** | **-1622** |
+| **All crates `unsafe_count`** | **18576** | **16954** | **-1622** |
+
+`unwrap_expect=14613`, `panic=1156`, `unimplemented_todo=0` are unchanged.
+The baseline was refreshed with `--update`; its diff is only
+`crates/gravity/fn` (`unsafe_count`) (2416 -> 794) and totals `unsafe_count`
+(18576 -> 16954). (The W80 section's 2417 was its own delta table value; the
+merged pre-W85 baseline crate count was 2416.)
+
+### Validation (all offline, locked, crate-local)
+
+- `python3 scripts/gen-gravity-function-tiers.py --check`: exit 0
+  (`tier table and shims agree with the generator`); rerun is idempotent.
+- `cargo test --locked --offline -p gravity_fn --lib`: **72 passed, 0
+  failed** (71 existing + new `addr_tests::from_fn_round_trips_the_typed_entry_point`).
+- `cargo test --locked --offline -p gravity_fn --test gravity_fn_suite --
+  t_tiers:: --skip lints`: **9 passed, 0 failed** (8 existing + new
+  `shim_addresses_are_the_typed_entry_points`).
+  `t_tiers::lints` still failed with the pre-existing untagged-allocation list
+  in untouched hand-written files/generated families at W85 (resolved by W87
+  on merge); W85 did not change it.
+- `cargo clippy --locked --offline -p gravity_fn --lib --no-deps -- -D
+  warnings`: exit 0.
+- `cargo metadata --locked --no-deps`: exit 0; `git diff --check`: exit 0.
+- `python3 scripts/ci/security_ratchet.py --check` before update: OK with
+  one reduction (`crates/gravity/fn unsafe_count` 2416 -> 794); `--update`;
+  `--check` after: OK (18576 -> 16954 total); `--self-test`: OK (26 checks).
+
+### Remaining unsafe categories and next steps
+
+- **Generated Gravity shims (`gravity/fn`, 794):** `catalog.rs` has 0 unsafe
+  sites; the only raw-ABI site is the `Addr::from_fn` transmute in `lib.rs`
+  (1). The 670 localized generated body blocks are unchanged: `byref_val.rs`
+  380, `byref_ref.rs` 272, `view_val.rs` 12, `val_view.rs` 6, `byval.rs` 0
+  (operation taxonomy from W80: 316 `PackedVarlena::from_ptr`, 123 raw
+  pointer deref/arithmetic/read/write, 121 `from_raw_parts`, 108
+  varatt/varlena probes, 55 `EXTRA__` `UnsafeCell`, 18 `VarlenaRef::from_ptr`,
+  5 `expanded_array`, 2 `copy_nonoverlapping`, 27 other raw derefs; blocks
+  can overlap categories). Hand-written `gravity/fn` sites total 124, led by
+  `lib.rs` 22 (including the one audited helper), `srf.rs` 28,
+  `arena/raw.rs` 27, `typesem/keysem/call/raw.rs` 10, `srf_fmgr.rs` 10,
+  `fmgr_call.rs` 9, `result_life.rs` 5, `agg_final.rs` 4, and small
+  remaining raw boundary/alias/pointer modules.
+- **Next steps:** add safe `View` payload/image helpers and shared
+  interval/timetz/array raw readers to cover the 316 `PackedVarlena::from_ptr`
+  blocks, add a safe per-shim `EXTRA__` cell accessor for the 55 `UnsafeCell`
+  blocks, then wrap `from_raw_parts`/varatt probes; on the hand-written side
+  review SRF/arena/region raw boundaries (`srf.rs`, `arena/raw.rs`,
+  `srf_fmgr.rs`) with safe newtypes. The pre-existing `t_tiers::lints`
+  allocation-tag drift was fixed by W87 on merge. The next large unsafe crates after this
+  reduction are Snowball (`dict_snowball`, 1,244), kernels (860), and
+  execexpr/driver/support nodes/mcx (see ratchet snapshot).
+
+## W86 localized shim unsafe reduction (2026-12-22)
+
+Follow-up to W80 and W85 on branch `swarm/w86-shim-unsafe2` (merged after
+W85): replaced the high-frequency localized raw idioms in generated family
+bodies with safe helpers and regenerated from the generator. W85's
+`Addr::from_fn` constructor and the 1,621 `catalog.rs` entries are preserved
+unchanged.
+
+Safe abstractions added in hand-written `gravity/fn`:
+
+- `ShimExtra<T>` (`src/lib.rs`): `RefCell<Option<T>>` per-shim `fn_extra` slot
+  with `with_slot`, holding the borrow for the whole shim call. The generator
+  emits `EXTRA__.with(|extra__| extra__.with_slot(|slot__| ...))` and safe
+  `is_some`/`replace`/`as_mut`/`as_ref` accesses; removes all 55 `EXTRA__`
+  `UnsafeCell` unsafe accesses (49 `byref_ref`, 6 `val_view`).
+- `View::timetz`, `View::varlena_is_plain`, `View::varlena_is_short`
+  (`src/lib.rs`), plus existing `View::interval`: field-wise slice reads of
+  fixed `timetz`/`interval` images and safe header-tag probes. The generator
+  rewrites the translated raw interval/timetz struct literals and probe
+  shapes to these methods.
+- `shims/raw.rs`: `packed_image(&[u8]) -> PackedVarlena` validates header form
+  (1B short or 4B-U; rejects external/compressed), 4-byte header presence, and
+  declared size <= slice length before the single audited
+  `PackedVarlena::from_ptr`; `image_is_plain`/`image_is_short` are slice twins
+  of `VARATT_IS_4B_U`/`VARATT_IS_1B`; `oidvector_parts(View)` validates
+  alignment/header/varsize/`vector_dim1_fits` and returns the header and `Oid`
+  tail within the view slice via one audited cast. The generator maps image
+  `PackedVarlena::from_ptr(aN__.ptr)`/scratch-image constructors to
+  `packed_image`, `from_raw_parts(p, varsize_any(p))`/`from_raw_parts(p,
+  total)` (where `p = aN__.ptr` is an image View and `total` is its
+  `varsize_any`) to `aN__.bytes()`, and oidvector blocks to
+  `oidvector_parts(aN__)`.
+- `rewrite_safe(text, classes)` in `scripts/gen-gravity-function-tiers.py`
+  applies those exact shapes after translation; unmatched raw operations keep
+  their localized unsafe block. Added unit tests in `shims/raw.rs` for the
+  slice probes, packed-image validation (including rejection cases), and
+  oidvector header/value bounds.
+
+Before/after unsafe counts (ratchet scanner, on the W85-merged tree):
+
+| Scope | Before | After | Delta |
+| --- | ---: | ---: | ---: |
+| `crates/gravity/fn` | 794 | 165 | -629 |
+| generated family bodies | 670 | 38 | -632 |
+| `catalog.rs` `Addr::from_fn` entries (W85) | 1621 | 1621 | 0 |
+| hand-written `gravity/fn` (incl. W85/W86 helpers) | 124 | 127 | +3 |
+| **All crates `unsafe_count`** | **16954** | **16325** | **-629** |
+
+The +3 hand-written sites are the audited helpers (`packed_image` 1,
+`oidvector_parts` 2); W85's `Addr::from_fn` helper and existing
+`raw.rs::varlena_image` remain. `panic=1156`, `unwrap_expect=14613`,
+`unimplemented_todo=0` are unchanged (helper validation uses `assert!` rather
+than a new `panic!`).
+
+Remaining generated family unsafe (38 blocks; down from 670): 10 datum-backed
+`PackedVarlena::from_ptr` (`json` path/array helpers with only a `Datum`, no
+slice length to validate), 10 expanded-array `expanded_array`/`&*eah` blocks
+(5 array dimension helpers), 6 `int8_avg` transarray raw alignment/read blocks
+(3 in each of `byref_val`/`byref_ref`), 6
+`hashoidvector`/`hashoidvectorextended` oidvector hash blocks (3 each), 3
+`int2vectorout` header/varsize/values blocks, 1 `gtsvectorout` raw image
+block, and 2 `jsonpath_out`/`jsonpath_send` payload-header
+`from_raw_parts(payload.as_ptr().sub(4), ...)` blocks. `view_val`,
+`val_view`, `byval` have zero unsafe blocks. Remaining hand-written
+`gravity/fn` unsafe is unchanged except the three helpers (region allocation,
+raw `View`/`ErrSlot`/`Datum` boundaries, bound-call ownership, SRF ABI);
+`catalog.rs` uses W85's `Addr::from_fn` (0 unsafe sites; 1,621 entries).
+
+Validation (offline, locked, crate-local, on the merged tree):
+
+- `python3 scripts/gen-gravity-function-tiers.py --check` passed (`tier table
+  and shims agree with the generator`); a regeneration rerun produced no diff.
+- `cargo test --locked --offline -p gravity_fn --lib`: 76 passed (71 existing
+  + W85 `Addr::from_fn` test + 4 new W86 helper tests); `cargo clippy --locked
+  --offline -p gravity_fn --lib --no-deps -- -D warnings`: exit 0; `cargo
+  metadata --locked --no-deps`: exit 0; `git diff --check`: clean.
+- `cargo test --locked --offline -p gravity_fn --test gravity_fn_suite --
+  t_tiers:: --skip lints`: 9 passed (8 existing + W85
+  `shim_addresses_are_the_typed_entry_points`). Full `t_tiers::`: 9 passed, 1
+  failed (`t_tiers::lints`, pre-existing: untagged allocation counts per
+  generated file are identical before/after: `byref_val` 30, `byref_ref` 48,
+  `view_val` 2, `val_view` 8, `byval` 0).
+- Extra targeted validation: `t_differential::` 3 passed (shims match the
+  fmgr wrappers); `hostcall` 8 passed.
+- `python3 scripts/ci/security_ratchet.py --check` before (crate 794 / total
+  16954), `--update`, `--check` after (crate 165 / total 16325, OK),
+  `--self-test` (26 checks OK). Baseline diff touches only
+  `crates/gravity/fn` (`unsafe_count`) (794 -> 165) and totals `unsafe_count`
+  (16954 -> 16325).
 
 ## Audit inventory of remaining top offenders
 
-From the refreshed baseline (2026-12-22, 942 crates; post-W80 counts for
-`gravity/fn`):
+From the refreshed baseline (2026-12-22, 942 crates; this inventory is the
+W80-era snapshot — W85 and W86 supersede the `gravity/fn` counts above: see
+W85 for 2416 -> 794 and `catalog.rs` 1621 -> 0, and W86 for 794 -> 165
+(generated bodies 670 -> 38)):
 
 ### Top `unsafe_count`
 
@@ -443,11 +662,16 @@ Top panic files: `planner/src/createplan.rs` (24),
 
 ## Recommended next steps
 
-1. **Generated Gravity shims / raw ABI follow-ups (W80 done):** the blanket
-   per-body `unsafe` wrapper is gone (W80, `-1,090` unsafe). Next, centralize
-   the 1,621 `catalog.rs` `Addr(transmute)` ABI casts behind one audited
-   `Addr::new`/raw-fn constructor, and add safe `View`/cell helpers to cover
-   the remaining 670 localized raw-operation blocks (see W80 section).
+1. **Generated Gravity shims / raw ABI follow-ups (W80, W85 and W86 done):**
+   the blanket per-body `unsafe` wrapper is gone (W80, `-1,090`); the 1,621
+   `catalog.rs` `Addr(transmute)` entries plus 2 `text.rs` twins are behind
+   the single audited `Addr::from_fn` constructor (W85, net `-1,622`); and
+   the localized shim bodies dropped from 670 to 38 unsafe blocks via safe
+   `View`/slice/`ShimExtra` helpers (W86, `-629` net after 3 helper sites;
+   `gravity/fn` is 165). Next, cover the remaining 38 localized blocks
+   (datum-backed packed varlena, expanded arrays, transarray/vector readers)
+   and review the 127 hand-written `gravity/fn` sites (see W80/W85/W86
+   sections).
 2. **Fix ratchet `#[cfg(test)]` masker** (completed in W82; see
    [`docs/security/ratchet.md`](../security/ratchet.md#w82-masker-fix-2026-12-22)):
    brace depth is tracked uniformly inside parentheses/brackets, with a

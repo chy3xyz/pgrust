@@ -744,36 +744,37 @@ mod bpchartypmodout_m__ {
     use super::*;
     thread_local! {
         // alloc: Node
-        static EXTRA__: core::cell::UnsafeCell<Option<Vec< u8>>> = core::cell::UnsafeCell::new(None);
+        static EXTRA__: crate::ShimExtra<Vec< u8>> = crate::ShimExtra::new();
     }
     pub extern "C-unwind" fn bpchartypmodout(
         e__: *mut ErrSlot,
         r__: *mut Region,
         a0__: i64,
     ) -> Ret {
-        {
-            let typmod = (a0__ as i32);
-            let mut tmp = [0u8; 16];
-            let n = adt_varchar::anychar_typmodout(typmod, &mut tmp);
-            let buf = {
-                let out__: &'_ mut Vec<u8> = {
-                    if !(unsafe { (*EXTRA__.with(|c__| c__.get())).is_some() }) {
-                        {
-                            unsafe {
-                                *EXTRA__.with(|c__| c__.get()) = Some(Vec::new());
-                                // alloc: Node
+        EXTRA__.with(|extra__| {
+            extra__.with_slot(|slot__| {
+                {
+                    let typmod = (a0__ as i32);
+                    let mut tmp = [0u8; 16];
+                    let n = adt_varchar::anychar_typmodout(typmod, &mut tmp);
+                    let buf = {
+                        let out__: &'_ mut Vec<u8> = {
+                            if !slot__.is_some() {
+                                {
+                                    let _ = slot__.replace(Vec::new()); // alloc: Exec
+                                };
                             }
+                            &mut (*slot__.as_mut().unwrap())
                         };
-                    }
-                    &mut (*(unsafe { (*EXTRA__.with(|c__| c__.get())).as_mut() }).unwrap())
-                };
-                out__
-            };
-            buf.clear();
-            buf.extend_from_slice(&tmp[..n]);
-            buf.push(0);
-            region_datum(r__, (buf.as_ptr() as usize) as *const u8, -2)
-        } // alloc: Exec
+                        out__
+                    };
+                    buf.clear();
+                    buf.extend_from_slice(&tmp[..n]);
+                    buf.push(0);
+                    region_datum(r__, (buf.as_ptr() as usize) as *const u8, -2)
+                } // alloc: Exec
+            })
+        })
     }
 }
 
@@ -782,36 +783,37 @@ mod varchartypmodout_m__ {
     use super::*;
     thread_local! {
         // alloc: Node
-        static EXTRA__: core::cell::UnsafeCell<Option<Vec< u8>>> = core::cell::UnsafeCell::new(None);
+        static EXTRA__: crate::ShimExtra<Vec< u8>> = crate::ShimExtra::new();
     }
     pub extern "C-unwind" fn varchartypmodout(
         e__: *mut ErrSlot,
         r__: *mut Region,
         a0__: i64,
     ) -> Ret {
-        {
-            let typmod = (a0__ as i32);
-            let mut tmp = [0u8; 16];
-            let n = adt_varchar::anychar_typmodout(typmod, &mut tmp);
-            let buf = {
-                let out__: &'_ mut Vec<u8> = {
-                    if !(unsafe { (*EXTRA__.with(|c__| c__.get())).is_some() }) {
-                        {
-                            unsafe {
-                                *EXTRA__.with(|c__| c__.get()) = Some(Vec::new());
-                                // alloc: Node
+        EXTRA__.with(|extra__| {
+            extra__.with_slot(|slot__| {
+                {
+                    let typmod = (a0__ as i32);
+                    let mut tmp = [0u8; 16];
+                    let n = adt_varchar::anychar_typmodout(typmod, &mut tmp);
+                    let buf = {
+                        let out__: &'_ mut Vec<u8> = {
+                            if !slot__.is_some() {
+                                {
+                                    let _ = slot__.replace(Vec::new()); // alloc: Exec
+                                };
                             }
+                            &mut (*slot__.as_mut().unwrap())
                         };
-                    }
-                    &mut (*(unsafe { (*EXTRA__.with(|c__| c__.get())).as_mut() }).unwrap())
-                };
-                out__
-            };
-            buf.clear();
-            buf.extend_from_slice(&tmp[..n]);
-            buf.push(0);
-            region_datum(r__, (buf.as_ptr() as usize) as *const u8, -2)
-        } // alloc: Exec
+                        out__
+                    };
+                    buf.clear();
+                    buf.extend_from_slice(&tmp[..n]);
+                    buf.push(0);
+                    region_datum(r__, (buf.as_ptr() as usize) as *const u8, -2)
+                } // alloc: Exec
+            })
+        })
     }
 }
 

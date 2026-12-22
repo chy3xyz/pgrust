@@ -9,7 +9,7 @@ mod common;
 use std::collections::{BTreeMap, HashSet};
 use std::sync::Once;
 
-use gravity_fn::{Family, Status, Tier, ROWS, SHIMS};
+use gravity_fn::{ErrSlot, Family, Region, Ret, Status, Tier, View, ROWS, SHIMS};
 
 /// The ratchet: lower it when rows leave `pending`; never raise it.
 const PENDING_CEILING: usize = 3;
@@ -304,6 +304,63 @@ fn shim_rows_and_catalog_agree() {
             matches!(s.family, Family::ByRefRef | Family::ValView)
         );
     }
+}
+
+/// Every catalog entry's stored raw address is the typed shim function pointer the generator cast
+/// through `Addr::from_fn` (spot checks across all families plus the hand-written ASCII twins).
+#[test]
+fn shim_addresses_are_the_typed_entry_points() {
+    if !crate::test_filter_present() {
+        return;
+    }
+    type ByRefRefView = extern "C-unwind" fn(*mut ErrSlot, *mut Region, View) -> Ret;
+    type ValViewI64 = extern "C-unwind" fn(*mut ErrSlot, *mut Region, i64) -> Ret;
+    type ViewVal = extern "C-unwind" fn(*mut ErrSlot, View) -> Ret;
+    type ByRefVal2 = extern "C-unwind" fn(*mut ErrSlot, View, View) -> Ret;
+    type ByVal2 = extern "C-unwind" fn(*mut ErrSlot, i64, i64) -> Ret;
+    type ViewValColl2 = extern "C-unwind" fn(*mut ErrSlot, u32, View, View) -> Ret;
+    type TextSubstr3 = extern "C-unwind" fn(*mut ErrSlot, *mut Region, u32, i64, i64) -> Ret;
+    type TextSubstrNoLen =
+        extern "C-unwind" fn(*mut ErrSlot, *mut Region, u32, i64, i64, i64) -> Ret;
+
+    assert!(SHIMS.iter().all(|s| s.addr() != 0));
+    let expected: [(u32, usize); 6] = [
+        (
+            31,
+            gravity_fn::shims::byref_ref::byteaout as ByRefRefView as *const () as usize,
+        ),
+        (
+            33,
+            gravity_fn::shims::val_view::charout as ValViewI64 as *const () as usize,
+        ),
+        (
+            38,
+            gravity_fn::shims::input::int2in as ViewVal as *const () as usize,
+        ),
+        (
+            115,
+            gravity_fn::shims::byref_val::box_above_eq as ByRefVal2 as *const () as usize,
+        ),
+        (
+            177,
+            gravity_fn::shims::byval::int4pl as ByVal2 as *const () as usize,
+        ),
+        (
+            67,
+            gravity_fn::shims::view_val::texteq as ViewValColl2 as *const () as usize,
+        ),
+    ];
+    for (oid, want) in expected {
+        assert_eq!(gravity_fn::shim_of(oid).unwrap().addr(), want, "oid {oid}");
+    }
+    assert_eq!(
+        gravity_fn::shims::text::TEXT_SUBSTR_ASCII.addr(),
+        gravity_fn::shims::text::text_substr_ascii as TextSubstrNoLen as *const () as usize
+    );
+    assert_eq!(
+        gravity_fn::shims::text::TEXT_SUBSTR_NO_LEN_ASCII.addr(),
+        gravity_fn::shims::text::text_substr_no_len_ascii as TextSubstr3 as *const () as usize
+    );
 }
 
 #[test]

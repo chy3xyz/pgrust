@@ -13,7 +13,7 @@
 //! is 0/1, `u32` (oid, xid, cid) zero-extends, `u64` is the bits, floats are `to_bits`.
 #![allow(clippy::missing_safety_doc, clippy::not_unsafe_ptr_arg_deref)]
 
-use core::cell::Cell;
+use core::cell::{Cell, RefCell};
 use gravity_abi::{word, PtrWord, Word};
 
 use adt_datetime::Interval;
@@ -134,10 +134,73 @@ pub enum ArgKind {
 
 /// The dynamic entry: slot, region, collation, the resolved types (one per `Shim.tyargs`), arguments.
 pub type DynShim = fn(*mut ErrSlot, *mut Region, u32, &[u32], &[Arg]) -> Ret;
+/// A shim entry point with its typed ABI erased: `extern "C-unwind" fn(...) -> Ret` differing
+/// only in the shim's argument list. It is stored for its code address only and never called as
+/// `fn()`; `Shim::addr()` exposes the address as a `usize` for hosts/kernels to cast back to the
+/// shim's typed signature.
 pub type RawFn = unsafe extern "C-unwind" fn();
 
+/// A shim's type-erased entry-point code address.
 #[derive(Clone, Copy)]
 pub struct Addr(pub RawFn);
+
+/// A function pointer, a data pointer, and `usize` must share a representation for `Addr::from_fn`
+/// and `Shim::addr` to round-trip the code address; all supported pgrust targets are 64-bit.
+const _: () = assert!(
+    core::mem::size_of::<RawFn>() == core::mem::size_of::<*const ()>(),
+    "RawFn must have the same size as a code pointer"
+);
+
+impl Addr {
+    /// The single audited raw-ABI constructor: type-erase a shim entry point's code address into
+    /// `Addr`. Generated `catalog.rs` entries and the hand-written `text.rs` twins call this with
+    /// `shim_fn as extern "C-unwind" fn(...) -> Ret as *const ()`, so rustc checks the function
+    /// item against the generated shim signature and all per-entry `transmute`s disappear.
+    ///
+    /// # Safety invariant (audited caller contract)
+    ///
+    /// `code` must be the code address of a function with the shim ABI
+    /// `extern "C-unwind" fn(*mut ErrSlot, ...) -> Ret`, produced by casting a real function item
+    /// to its exact typed `extern "C-unwind" fn(...) -> Ret` signature and then to `*const ()`.
+    /// The stored `RawFn` is only ever read as an integer address via `Shim::addr()`; callers cast
+    /// that address back to the shim's typed signature before invoking it. Casting a function
+    /// pointer to `*const ()` and transmuting the code pointer to another function-pointer type
+    /// preserves the address on all supported targets (pinned by the `size_of` assertion above).
+    #[inline(always)]
+    pub const fn from_fn(code: *const ()) -> Addr {
+        // SAFETY: the caller contract above guarantees `code` is a valid shim entry-point
+        // address obtained from a typed function pointer; converting between function pointers
+        // and code data pointers preserves the address, and the erased pointer is never invoked
+        // through `RawFn`.
+        Addr(unsafe { core::mem::transmute::<*const (), RawFn>(code) })
+    }
+}
+
+#[cfg(test)]
+mod addr_tests {
+    use super::{Addr, ErrSlot, Ret};
+
+    extern "C-unwind" fn sample(_e: *mut ErrSlot, value: i64) -> Ret {
+        Ret {
+            val: value + 2,
+            status: super::OK,
+        }
+    }
+
+    type SampleFn = extern "C-unwind" fn(*mut ErrSlot, i64) -> Ret;
+
+    static SAMPLE: Addr = Addr::from_fn(sample as SampleFn as *const ());
+
+    #[test]
+    fn from_fn_round_trips_the_typed_entry_point() {
+        let expected = sample as SampleFn as *const () as usize;
+        assert_eq!(SAMPLE.0 as *const () as usize, expected);
+        // SAFETY: SAMPLE was built from `sample`'s typed `SampleFn` address above.
+        let f: SampleFn = unsafe { core::mem::transmute(SAMPLE.0) };
+        let mut slot = ErrSlot::NONE;
+        assert_eq!(f(&mut slot, 40).val, 42);
+    }
+}
 
 pub struct Shim {
     pub oid: u32,
@@ -261,6 +324,36 @@ impl View {
         }
     }
 
+    /// A fixed `timetz` image (typlen 12: 8-byte `time`, 4-byte `zone`) read
+    /// field-wise without forming a `&TimeTzADT` over the 12 stored bytes.
+    #[inline(always)]
+    pub fn timetz(self) -> adt_date::TimeTzADT {
+        let b = self.bytes();
+        assert!(
+            b.len() >= 12,
+            "gravity_fn: a timetz view of {} bytes",
+            b.len()
+        );
+        adt_date::TimeTzADT {
+            time: i64::from_ne_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]),
+            zone: i32::from_ne_bytes([b[8], b[9], b[10], b[11]]),
+        }
+    }
+
+    /// Whether this image view's first byte is a plain 4-byte-header varlena
+    /// tag (the safe slice twin of `VARATT_IS_4B_U`).
+    #[inline(always)]
+    pub fn varlena_is_plain(self) -> bool {
+        crate::shims::raw::image_is_plain(self.bytes())
+    }
+
+    /// Whether this image view's first byte is a 1-byte-header varlena tag
+    /// (the safe slice twin of `VARATT_IS_1B`).
+    #[inline(always)]
+    pub fn varlena_is_short(self) -> bool {
+        crate::shims::raw::image_is_short(self.bytes())
+    }
+
     #[inline]
     pub fn name64(self) -> [u8; 64] {
         let b = self.bytes();
@@ -275,6 +368,35 @@ impl View {
         NameData {
             data: self.name64(),
         }
+    }
+}
+
+/// Per-shim thread-local `fn_extra` storage (the generated shims' safe replacement for a
+/// raw `UnsafeCell<Option<T>>` cell). A shim body runs inside [`ShimExtra::with_slot`], which
+/// holds the `RefCell` mutable borrow for the whole call, so the slot operations
+/// (`is_some`, `replace`, `as_mut`, `as_ref`) are ordinary safe accesses. A re-entrant call
+/// to the same shim on the same thread panics at the borrow instead of aliasing the slot.
+pub struct ShimExtra<T> {
+    cell: RefCell<Option<T>>,
+}
+
+impl<T> ShimExtra<T> {
+    pub const fn new() -> Self {
+        Self {
+            cell: RefCell::new(None),
+        }
+    }
+
+    #[inline]
+    pub fn with_slot<R>(&self, f: impl FnOnce(&mut Option<T>) -> R) -> R {
+        let mut slot = self.cell.borrow_mut();
+        f(&mut slot)
+    }
+}
+
+impl<T> Default for ShimExtra<T> {
+    fn default() -> Self {
+        Self::new()
     }
 }
 

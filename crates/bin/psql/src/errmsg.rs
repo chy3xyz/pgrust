@@ -58,6 +58,81 @@ pub fn build_message(f: &ErrorFields, query: Option<&str>, is_error: bool) -> St
     msg
 }
 
+/// pqBuildErrorMessage3 at PQERRORS_VERBOSE + PQSHOW_CONTEXT_ALWAYS, used by
+/// `\errverbose` (PQresultVerboseErrorMessage). Adds SQLSTATE after the
+/// severity, always shows CONTEXT, and appends the diagnostic object/location
+/// fields on top of the default message.
+pub fn build_verbose_message(f: &ErrorFields, query: Option<&str>) -> String {
+    let mut msg = String::new();
+    if !f.severity.is_empty() {
+        msg.push_str(&format!("{}:  ", f.severity));
+    }
+    if !f.sqlstate.is_empty() {
+        msg.push_str(&format!("{}: ", f.sqlstate));
+    }
+    msg.push_str(&f.primary);
+
+    let mut querytext: Option<&str> = None;
+    let mut querypos: i32 = 0;
+    if !f.position.is_empty() {
+        if let Some(q) = query {
+            querytext = Some(q);
+            querypos = f.position.parse().unwrap_or(0);
+        } else {
+            msg.push_str(&format!(" at character {}", f.position));
+        }
+    } else if !f.internal_position.is_empty() {
+        if !f.internal_query.is_empty() {
+            querytext = Some(&f.internal_query);
+            querypos = f.internal_position.parse().unwrap_or(0);
+        } else {
+            msg.push_str(&format!(" at character {}", f.internal_position));
+        }
+    }
+    msg.push('\n');
+    if let (Some(q), true) = (querytext, querypos > 0) {
+        report_error_position(&mut msg, q, querypos);
+    }
+    if !f.detail.is_empty() {
+        msg.push_str(&format!("DETAIL:  {}\n", f.detail));
+    }
+    if !f.hint.is_empty() {
+        msg.push_str(&format!("HINT:  {}\n", f.hint));
+    }
+    if !f.internal_query.is_empty() {
+        msg.push_str(&format!("QUERY:  {}\n", f.internal_query));
+    }
+    if !f.context.is_empty() {
+        msg.push_str(&format!("CONTEXT:  {}\n", f.context));
+    }
+    if !f.schema_name.is_empty() {
+        msg.push_str(&format!("SCHEMA NAME:  {}\n", f.schema_name));
+    }
+    if !f.table_name.is_empty() {
+        msg.push_str(&format!("TABLE NAME:  {}\n", f.table_name));
+    }
+    if !f.column_name.is_empty() {
+        msg.push_str(&format!("COLUMN NAME:  {}\n", f.column_name));
+    }
+    if !f.datatype_name.is_empty() {
+        msg.push_str(&format!("DATATYPE NAME:  {}\n", f.datatype_name));
+    }
+    if !f.constraint_name.is_empty() {
+        msg.push_str(&format!("CONSTRAINT NAME:  {}\n", f.constraint_name));
+    }
+    if !f.source_function.is_empty() || !f.source_file.is_empty() || !f.source_line.is_empty() {
+        msg.push_str("LOCATION:  ");
+        if !f.source_function.is_empty() {
+            msg.push_str(&format!("{}, ", f.source_function));
+        }
+        if !f.source_file.is_empty() && !f.source_line.is_empty() {
+            msg.push_str(&format!("{}:{}", f.source_file, f.source_line));
+        }
+        msg.push('\n');
+    }
+    msg
+}
+
 /// Port of reportErrorPosition: emit "LINE %d: <excerpt>\n<spaces>^\n".
 /// loc is the 1-based CHARACTER index into query.
 fn report_error_position(msg: &mut String, query: &str, loc: i32) {
@@ -192,5 +267,59 @@ mod tests {
         let m = build_message(&f, Some("select\n1 bogus;"), true);
         assert!(m.contains("LINE 2: 1 bogus;"), "{m}");
         assert!(m.ends_with("LINE 2: 1 bogus;\n          ^\n"), "{m}");
+    }
+
+    #[test]
+    fn verbose_message_matches_pqresultverbosemessage() {
+        let f = ErrorFields {
+            severity: "ERROR".into(),
+            sqlstate: "23505".into(),
+            primary: "duplicate key value violates unique constraint \"foo_pkey\"".into(),
+            detail: "Key (id)=(1) already exists.".into(),
+            hint: "Try something else.".into(),
+            position: "8".into(),
+            context: "PL/pgSQL function f() line 3 at SQL statement".into(),
+            schema_name: "public".into(),
+            table_name: "foo".into(),
+            column_name: "id".into(),
+            datatype_name: "integer".into(),
+            constraint_name: "foo_pkey".into(),
+            source_file: "nbtinsert.c".into(),
+            source_line: "666".into(),
+            source_function: "_bt_check_unique".into(),
+            ..Default::default()
+        };
+        let m = build_verbose_message(&f, Some("select error;"));
+        assert_eq!(
+            m,
+            concat!(
+                "ERROR:  23505: duplicate key value violates unique constraint \"foo_pkey\"\n",
+                "LINE 1: select error;\n",
+                "               ^\n",
+                "DETAIL:  Key (id)=(1) already exists.\n",
+                "HINT:  Try something else.\n",
+                "CONTEXT:  PL/pgSQL function f() line 3 at SQL statement\n",
+                "SCHEMA NAME:  public\n",
+                "TABLE NAME:  foo\n",
+                "COLUMN NAME:  id\n",
+                "DATATYPE NAME:  integer\n",
+                "CONSTRAINT NAME:  foo_pkey\n",
+                "LOCATION:  _bt_check_unique, nbtinsert.c:666\n"
+            )
+        );
+
+        // Without query text the position is rendered inline, and missing
+        // diagnostics are omitted; location can be file:line only.
+        let f2 = ErrorFields {
+            severity: "ERROR".into(),
+            sqlstate: "42601".into(),
+            primary: "boom".into(),
+            position: "5".into(),
+            source_file: "f.c".into(),
+            source_line: "1".into(),
+            ..Default::default()
+        };
+        let m2 = build_verbose_message(&f2, None);
+        assert_eq!(m2, "ERROR:  42601: boom at character 5\nLOCATION:  f.c:1\n");
     }
 }

@@ -627,16 +627,7 @@ pub extern "C-unwind" fn interval_part(
     a1__: View,
 ) -> Ret {
     let iv = {
-        let out__: adt_datetime::Interval = {
-            (unsafe {
-                let p = a1__.ptr;
-                adt_datetime::Interval {
-                    time: (p as *const i64).read_unaligned(),
-                    day: (p.add(8) as *const i32).read_unaligned(),
-                    month: (p.add(12) as *const i32).read_unaligned(),
-                }
-            })
-        };
+        let out__: adt_datetime::Interval = { a1__.interval() };
         out__
     };
     let v = match adt_timestamp::interval::interval_part_common(a0__.bytes(), &iv, false) {
@@ -850,15 +841,7 @@ pub extern "C-unwind" fn timetz_part(
 ) -> Ret {
     let v = {
         let t = {
-            let out__: adt_date::TimeTzADT = {
-                (unsafe {
-                    let p = a1__.ptr;
-                    adt_date::TimeTzADT {
-                        time: (p as *const i64).read_unaligned(),
-                        zone: (p.add(8) as *const i32).read_unaligned(),
-                    }
-                })
-            };
+            let out__: adt_date::TimeTzADT = { a1__.timetz() };
             out__
         };
         match adt_date::timetz_part_common(a0__.bytes(), &t, false) {
@@ -1187,7 +1170,7 @@ pub extern "C-unwind" fn xmlexists(e__: *mut ErrSlot, coll__: u32, a0__: View, a
     };
     let data = match {
         let out__: types_error::PgResult<&[u8]> =
-            { Ok((unsafe { ::fmgr::PackedVarlena::from_ptr(a1__.ptr) }).data()) };
+            { Ok(crate::shims::raw::packed_image(a1__.bytes()).data()) };
         out__
     } {
         Ok(v__) => v__,
@@ -1226,7 +1209,7 @@ pub extern "C-unwind" fn xpath_exists(
         };
         let data = match {
             let out__: types_error::PgResult<&[u8]> =
-                { Ok((unsafe { ::fmgr::PackedVarlena::from_ptr(a1__.ptr) }).data()) };
+                { Ok(crate::shims::raw::packed_image(a1__.bytes()).data()) };
             out__
         } {
             Ok(v__) => v__,
@@ -1238,7 +1221,7 @@ pub extern "C-unwind" fn xpath_exists(
                     let out__: types_error::PgResult<mcx::PgVec<'_, u8>> = {
                         let p = a2__.ptr;
                         let total = arrayfuncs::foundation::varsize_any(p);
-                        let raw = (unsafe { core::slice::from_raw_parts(p, total) });
+                        let raw = a2__.bytes();
                         detoast_seams::detoast_attr::call(mcx__, raw)
                     };
                     out__
@@ -1417,9 +1400,7 @@ pub extern "C-unwind" fn jsonb_exists(
         let jb = match {
             (|| -> types_error::PgResult<varlena::VarPayload<'_, '_>> {
                 let p = a0__.ptr;
-                let image = (unsafe {
-                    core::slice::from_raw_parts(p, types_tuple::varatt::varsize_any(p))
-                });
+                let image = a0__.bytes();
                 if (((image[0] & 0x01) == 0x01) && (image[0] != 0x01)) {
                     let payload = &image[1..];
                     let mut v: mcx::PgVec<'_, u8> =
@@ -1476,16 +1457,7 @@ pub extern "C-unwind" fn timestamptz_pl_interval_at_zone(
     a2__: View,
 ) -> Ret {
     let iv = {
-        let out__: adt_datetime::Interval = {
-            (unsafe {
-                let p = a1__.ptr;
-                adt_datetime::Interval {
-                    time: (p as *const i64).read_unaligned(),
-                    day: (p.add(8) as *const i32).read_unaligned(),
-                    month: (p.add(12) as *const i32).read_unaligned(),
-                }
-            })
-        };
+        let out__: adt_datetime::Interval = { a1__.interval() };
         out__
     };
     let tzp = match adt_timestamp::lookup_timezone(a2__.bytes()) {
@@ -1583,13 +1555,10 @@ pub extern "C-unwind" fn regexp_count(
     with_scratch(|mcx__| {
         let start = { Some((a2__ as i32)) };
         let flags = {
-            Some(
-                (unsafe {
-                    ::fmgr::PackedVarlena::from_ptr(
-                        crate::scratch_image(mcx__, a3__.bytes()).as_ptr(),
-                    )
-                }),
-            )
+            Some(crate::shims::raw::packed_image(crate::scratch_image(
+                mcx__,
+                a3__.bytes(),
+            )))
         };
         {
             ok((match adt_regexp::matches::regexp_count(
@@ -1850,13 +1819,10 @@ pub extern "C-unwind" fn regexp_instr_no_subexpr(
         let n = { Some((a3__ as i32)) };
         let endoption = { Some((a4__ as i32)) };
         let flags = {
-            Some(
-                (unsafe {
-                    ::fmgr::PackedVarlena::from_ptr(
-                        crate::scratch_image(mcx__, a5__.bytes()).as_ptr(),
-                    )
-                }),
-            )
+            Some(crate::shims::raw::packed_image(crate::scratch_image(
+                mcx__,
+                a5__.bytes(),
+            )))
         };
         let subexpr = if (4 >= 5) {
             Some({
@@ -1901,13 +1867,10 @@ pub extern "C-unwind" fn regexp_instr(
         let n = { Some((a3__ as i32)) };
         let endoption = { Some((a4__ as i32)) };
         let flags = {
-            Some(
-                (unsafe {
-                    ::fmgr::PackedVarlena::from_ptr(
-                        crate::scratch_image(mcx__, a5__.bytes()).as_ptr(),
-                    )
-                }),
-            )
+            Some(crate::shims::raw::packed_image(crate::scratch_image(
+                mcx__,
+                a5__.bytes(),
+            )))
         };
         let subexpr = { Some((a6__ as i32)) };
         {
@@ -1968,13 +1931,10 @@ pub extern "C-unwind" fn regexp_like(
 ) -> Ret {
     with_scratch(|mcx__| {
         let flags = {
-            Some(
-                (unsafe {
-                    ::fmgr::PackedVarlena::from_ptr(
-                        crate::scratch_image(mcx__, a2__.bytes()).as_ptr(),
-                    )
-                }),
-            )
+            Some(crate::shims::raw::packed_image(crate::scratch_image(
+                mcx__,
+                a2__.bytes(),
+            )))
         };
         {
             ok((match adt_regexp::matches::regexp_like(
@@ -1999,16 +1959,7 @@ pub extern "C-unwind" fn timestamptz_mi_interval_at_zone(
     a2__: View,
 ) -> Ret {
     let iv = {
-        let out__: adt_datetime::Interval = {
-            (unsafe {
-                let p = a1__.ptr;
-                adt_datetime::Interval {
-                    time: (p as *const i64).read_unaligned(),
-                    day: (p.add(8) as *const i32).read_unaligned(),
-                    month: (p.add(12) as *const i32).read_unaligned(),
-                }
-            })
-        };
+        let out__: adt_datetime::Interval = { a1__.interval() };
         out__
     };
     let tzp = match adt_timestamp::lookup_timezone(a2__.bytes()) {
