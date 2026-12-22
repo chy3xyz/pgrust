@@ -70,7 +70,7 @@ impl VarKeyMech for Coll {
         );
         let st =
             lx.b.call_host(f, &[ctx, bytes, len, oid, out], Some(Type::I64))
-                .expect("text_strnxfrm returns its status");
+                .unwrap_or_else(crate::host_value_missing);
         raise_on(lx, st);
         let (lo, hi) = (lx.b.load(Type::I64, out, 0), lx.b.load(Type::I64, out, 8));
         release(lx, mark);
@@ -128,7 +128,7 @@ impl VarKeyMech for Coll {
         );
         let st =
             lx.b.call_host(f, &[bytes, len, oid, out], Some(Type::I64))
-                .expect("m6_coll_prefix returns its status");
+                .unwrap_or_else(crate::host_value_missing);
         raise_on(lx, st);
         let w = lx.b.load(Type::I64, out, 0);
         release(lx, mark);

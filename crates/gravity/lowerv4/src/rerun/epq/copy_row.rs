@@ -130,7 +130,7 @@ pub fn fields_of(
         let (at, pb) = (b.stack_addr(slot), b.stack_addr(plain));
         let r = b
             .call_host(h, &[img, word, at, pb], Some(Type::I64))
-            .expect("returns its status");
+            .unwrap_or_else(crate::host_value_missing);
         let failed = b.icmp(IntCond::Eq, r, env.zero);
         let l_ok = b.create_block(&[]);
         let e = b.iconst(

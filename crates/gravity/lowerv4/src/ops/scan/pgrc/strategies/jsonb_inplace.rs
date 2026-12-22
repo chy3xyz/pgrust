@@ -347,7 +347,7 @@ pub(crate) fn any(
     let a = k(b, align as i64);
     let r = b
         .call_host(h, &[vp, vl, arr, a], Some(Type::I64))
-        .expect("returns");
+        .unwrap_or_else(crate::host_value_missing);
     b.br(out, &[r]);
     b.switch_to(out);
     let r = b.block_params(out)[0];

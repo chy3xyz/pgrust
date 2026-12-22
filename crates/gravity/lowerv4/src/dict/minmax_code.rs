@@ -69,7 +69,7 @@ fn render(b: &mut FunctionBuilder<'_>, env: &mut Env, word: Value, at: Value) ->
     let lane = b.int_bin(IntBinOp::And, at, m);
     let p = b
         .call_host(f.hosts.render, &[f.ctx, k, lane, word], Some(Type::Ptr))
-        .expect("render returns a pointer");
+        .unwrap_or_else(crate::host_value_missing);
     let pi = b.conv(ConvOp::PtrToInt, Type::I64, p);
     let failed = b.icmp(IntCond::Slt, pi, env.zero);
     let e = b.iconst(

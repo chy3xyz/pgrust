@@ -245,7 +245,7 @@ fn trans(
     );
     let st = b
         .call_host(f, &[env.ctx, h, a, p, vs, ns], Some(Type::I64))
-        .expect("m6_agg_trans returns its status");
+        .unwrap_or_else(crate::host_value_missing);
     raise_on(b, env, st);
 }
 
@@ -277,7 +277,7 @@ fn fin(
     );
     let st = b
         .call_host(f, &[env.ctx, h, a, p, out], Some(Type::I64))
-        .expect("m6_agg_final returns its status");
+        .unwrap_or_else(crate::host_value_missing);
     raise_on(b, env, st);
     let (v, nb) = (b.load(Type::I64, out, 0), b.load(Type::I64, out, 8));
     (v, b.icmp(IntCond::Ne, nb, env.zero))

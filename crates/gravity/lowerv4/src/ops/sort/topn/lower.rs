@@ -1063,7 +1063,7 @@ impl<'g> TopEnd<'g> {
         );
         let p = b
             .call_host(h, &[env.ctx, cur, bytes], Some(Type::I64))
-            .expect("returns the room");
+            .unwrap_or_else(crate::host_value_missing);
         raise_below_zero(b, env, row, p);
         env.store_word(b, kp.side, p);
         b.br(l_keep, &[]);

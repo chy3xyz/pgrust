@@ -173,7 +173,7 @@ pub(crate) fn next(
     }
     let got = b
         .call_host(f, &[env.ctx, st, r, ph, reg, how, out], Some(Type::I64))
-        .expect("m7_drain_part returns its phase");
+        .unwrap_or_else(crate::host_value_missing);
     raise_neg(b, env, got);
     env.store_word(b, w[0], got);
     let (nr, nn) = (b.load(Type::I64, out, 0), b.load(Type::I64, out, 8));

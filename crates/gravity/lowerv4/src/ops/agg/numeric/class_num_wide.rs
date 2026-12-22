@@ -189,7 +189,7 @@ fn add256(b: &mut FunctionBuilder<'_>, env: &Env, a: &[Value], c: &[Value]) -> [
     );
     let both = b
         .call_host(h, &[a[0], c[0]], Some(Type::I64))
-        .expect("returns the code");
+        .unwrap_or_else(crate::host_value_missing);
     let two = b.int_bin(IntBinOp::And, a_s, c_s);
     let mut w = [env.zero; 4];
     for (i, x) in w.iter_mut().enumerate() {
@@ -249,10 +249,17 @@ impl FoldClass for Wide {
                 }
             )
         };
-        let tf =
+        let Some(tf) =
             gravity_decompose::catalog::typefacts::row_of(gravity_decompose::catalog::NUMERICOID)
                 .copied()
-                .expect("numeric's type facts");
+        else {
+            crate::refuse!(
+                env.node,
+                Reason::Bug {
+                    payload: "numeric's type facts are missing"
+                }
+            )
+        };
         let mut cx = env.lx(b, env.node);
         let (ptr, null) = crate::rep::datum(&mut cx, *c, &tf);
         env.memo = cx.memo;
@@ -275,7 +282,7 @@ impl FoldClass for Wide {
         let sc = b.iconst(Type::I64, a.scale as i64);
         let code = b
             .call_host(h, &[ptr, sc, w, out], Some(Type::I64))
-            .expect("returns the term's code");
+            .unwrap_or_else(crate::host_value_missing);
         let v: PgVec<'_, Value> = core::iter::once(code)
             .chain((0..4).map(|i| b.load(Type::I64, out, 8 * i)))
             .collect_in(env.mcx);
@@ -321,7 +328,7 @@ impl FoldClass for Wide {
                 );
                 let past = b
                     .call_host(h, &[p, m], Some(Type::I64))
-                    .expect("returns the overflow flag");
+                    .unwrap_or_else(crate::host_value_missing);
                 w = [0, 1, 2, 3].map(|i| b.load(Type::I64, p, 8 * i));
                 let (past, ovf) = (
                     b.icmp(IntCond::Ne, past, env.zero),

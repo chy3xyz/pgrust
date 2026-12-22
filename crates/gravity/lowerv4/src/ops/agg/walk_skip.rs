@@ -78,10 +78,8 @@ impl Skip {
         );
         let bound = b
             .call_host(h, &[env.ctx, st, n, flip], Some(Type::I64))
-            .expect("walk_bound returns the bound");
-        let base = env
-            .state
-            .expect("the end's state slot is laid before its open");
+            .unwrap_or_else(crate::host_value_missing);
+        let base = env.state_word();
         b.store(base, self.off, bound);
     }
 
@@ -112,10 +110,15 @@ impl Skip {
         )
         .w[0];
         env.memo = cx.memo;
-        let w: Value = w.expect("an integer key's image is one word");
-        let base = env
-            .state
-            .expect("the end's state slot is laid before its rows");
+        let Some(w): Option<Value> = w else {
+            crate::refuse!(
+                rec.node,
+                crate::admit::refusal::Reason::Bug {
+                    payload: "an integer key's image is not one word"
+                }
+            )
+        };
+        let base = env.state_word();
         let bound = b.load(Type::I64, base, self.off);
         // GP-1b: a descending walk compares the NOT of the image (ascending emits nothing: its IR is unchanged)
         let w = if self.flip != 0 {

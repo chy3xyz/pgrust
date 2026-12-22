@@ -18,7 +18,7 @@ pub(crate) fn size(b: &mut FunctionBuilder<'_>, p: Value) -> Value {
         },
     );
     b.call_host(h, &[p], Some(Type::I64))
-        .expect("returns the size")
+        .unwrap_or_else(crate::host_value_missing)
 }
 
 use super::raw::datum::cstr_size;

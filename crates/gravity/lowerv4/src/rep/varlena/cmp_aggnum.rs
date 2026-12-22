@@ -312,7 +312,9 @@ impl ExprExtMech for Cmp {
                 ..HostFlags::default()
             },
         );
-        let r = b.call_host(h, &[av, kv], Some(Type::I64)).expect("returns");
+        let r = b
+            .call_host(h, &[av, kv], Some(Type::I64))
+            .unwrap_or_else(crate::host_value_missing);
         let (min, raise) = (
             b.iconst(Type::I64, i64::MIN),
             b.iconst(

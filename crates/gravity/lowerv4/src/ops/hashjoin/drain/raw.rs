@@ -119,7 +119,7 @@ impl Batch {
 
 /// Whether record `i` of laid-out region `t` is sent by a drain of `marked` (its mark is `marked`).
 unsafe fn sent(t: &Rt, i: usize, marked: bool) -> bool {
-    (*t.d.add(t.marks_at() + i) != 0) == marked
+    (*t.ptr().add(t.marks_at() + i) != 0) == marked
 }
 
 /// The records (keyed and NULL-key) of laid-out region `d` whose mark is `marked`.

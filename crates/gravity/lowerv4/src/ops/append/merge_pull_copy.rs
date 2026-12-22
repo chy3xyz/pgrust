@@ -64,7 +64,7 @@ pub(crate) fn copy(b: &mut FunctionBuilder<'_>, env: &mut Env, x: Buf, datum: Va
     let at = b.ptr_add(words, env.zero, 1, x.w_ptr);
     let w = b
         .call_host(h, &[env.ctx, at, datum], Some(Type::I64))
-        .expect("returns the copy");
+        .unwrap_or_else(crate::host_value_missing);
     let (failed, l_ok) = (b.icmp(IntCond::Slt, w, env.zero), b.create_block(&[]));
     let e = b.iconst(
         Type::I64,
@@ -109,7 +109,7 @@ pub(crate) fn copy_fixed(
     let n = b.iconst(Type::I64, len as i64);
     let w = b
         .call_host(h, &[env.ctx, at, datum, n], Some(Type::I64))
-        .expect("returns the copy");
+        .unwrap_or_else(crate::host_value_missing);
     let (failed, l_ok) = (b.icmp(IntCond::Slt, w, env.zero), b.create_block(&[]));
     let e = b.iconst(
         Type::I64,

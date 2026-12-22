@@ -491,7 +491,7 @@ impl<'g> Stream<'g> {
         );
         let r = b
             .call_host(h, &[env.ctx, lw, rw, arg], Some(Type::I64))
-            .expect("returns the order");
+            .unwrap_or_else(crate::host_value_missing);
         let two = b.iconst(Type::I64, 2);
         let raised = b.icmp(IntCond::Eq, r, two);
         let e = b.iconst(
@@ -533,7 +533,7 @@ impl<'g> Stream<'g> {
                     flags,
                 );
                 b.call_host(h, &[env.ctx, at, datum], Some(Type::I64))
-                    .expect("returns the copy")
+                    .unwrap_or_else(crate::host_value_missing)
             }
             n => {
                 let h = b.declare_host_once(
@@ -547,7 +547,7 @@ impl<'g> Stream<'g> {
                 );
                 let len = b.iconst(Type::I64, i64::from(n));
                 b.call_host(h, &[env.ctx, at, datum, len], Some(Type::I64))
-                    .expect("returns the copy")
+                    .unwrap_or_else(crate::host_value_missing)
             }
         };
         let (failed, l_ok) = (b.icmp(IntCond::Slt, w, env.zero), b.create_block(&[]));

@@ -659,7 +659,14 @@ fn lower_fn<'m>(
                 && crate::ops::hashjoin::strategies::rowfilter::before_single() =>
         {
             fires::fire("rowfilter.single"); // shapecheck fire signal (D3323): an armed filter runs ahead of a one-row body
-            let (jr, gr) = rowf.expect("a filtered probe");
+            let Some((jr, gr)) = rowf else {
+                crate::refuse!(
+                    env.node,
+                    crate::admit::refusal::Reason::Bug {
+                        payload: "a filtered probe guard without its probe"
+                    }
+                )
+            };
             let (l_rf, l_rest, l_one, l_gen) = (
                 b.create_block(&[]),
                 b.create_block(&[]),

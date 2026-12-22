@@ -2,6 +2,8 @@
 #![allow(unsafe_code)]
 #[allow(unused_imports)]
 use super::*;
+use crate::ops::hashjoin::build::{N, REC};
+use crate::ops::hashjoin::layout;
 
 /// The runner's reader over a finished build (`RegionFn`): each record's key part 0 image word as a one-word key
 /// `(word, 0, 1)` (hosts m1 `admit_set`'s items; the bits form's keys from its exist bitmap, as rtfilter's `export` reads
@@ -21,7 +23,10 @@ pub(super) unsafe fn domain_keys(
     if rd::<u8>(d, 15) != KIND || rd::<u8>(d, PHASE) != 2 || rd::<u8>(d, FORM) == FAILED {
         return None;
     }
-    let t = Rt::of(d, usize::MAX);
+    let n = rd::<u64>(d, N) as usize;
+    let rec = rd::<u32>(d, REC) as usize;
+    let len = crate::ops::hashjoin::layout::base(layout::pay_of(d)) + n * rec;
+    let t = Rt::of(d, len);
     let cap = words.last().map_or(0, |a| *a as u32 as usize);
     if t.n > cap {
         return None;

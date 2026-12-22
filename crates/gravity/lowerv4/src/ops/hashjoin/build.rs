@@ -589,7 +589,7 @@ fn grow(
     );
     let nb = b
         .call_host(h, &[env.ctx, recc, head, tail], Some(Type::I64))
-        .expect("region_grow returns the new base");
+        .unwrap_or_else(crate::host_value_missing);
     let failed = b.icmp(IntCond::Eq, nb, env.zero);
     let (e, l_ok) = (
         b.iconst(Type::I64, raise::bit(raise::HOST) as i64),

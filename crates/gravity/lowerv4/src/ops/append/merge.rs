@@ -619,7 +619,15 @@ fn make_emit<'g, 'p>(px: &mut Px<'g, 'p>, k: usize) -> PgBox<'g, dyn SourceMech 
     let Some(m) = reader else {
         bug(node, "a MergeAppend's emit without its merge op or arms")
     };
-    let cols = cols_of(gx, *m.arms.last().expect("a merge has an arm"));
+    let Some(arm) = m.arms.last() else {
+        crate::refuse!(
+            node,
+            crate::admit::refusal::Reason::Bug {
+                payload: "a merge has no arm"
+            }
+        )
+    };
+    let cols = cols_of(gx, *arm);
     if crate::props::merge_pull(gx, &m) {
         return pull::make(px, k, &m, cols);
     }

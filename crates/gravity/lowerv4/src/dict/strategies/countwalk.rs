@@ -353,7 +353,7 @@ pub(crate) fn whole(
             ],
             Some(Type::I64),
         )
-        .expect("agg_cw_window returns a status");
+        .unwrap_or_else(crate::host_value_missing);
     let x = env.x;
     fail_on(b, env, &x, r);
     let (l_took, l_rows) = (

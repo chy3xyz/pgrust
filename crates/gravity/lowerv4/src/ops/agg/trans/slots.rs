@@ -101,7 +101,7 @@ pub(crate) fn record_at(
         &[env.ctx, p, n, at.unwrap_or(n)][..3 + at.is_some() as usize],
         Some(Type::Ptr),
     )
-    .unwrap()
+    .unwrap_or_else(crate::host_value_missing)
 }
 
 /// The group's record layout (its text extrema declared as images by decompose).
@@ -172,7 +172,9 @@ pub(crate) fn host_final(
     let args: PgVec<'_, Value> = core::iter::once(r)
         .chain(words.iter().copied())
         .collect_in(env.mcx);
-    let v = b.call_host(h, &args[..], Some(Type::I64)).unwrap();
+    let v = b
+        .call_host(h, &args[..], Some(Type::I64))
+        .unwrap_or_else(crate::host_value_missing);
     let failed = b.icmp(IntCond::Eq, v, env.zero);
     let l_ok = b.create_block(&[]);
     let e = b.iconst(

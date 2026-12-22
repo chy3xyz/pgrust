@@ -162,7 +162,7 @@ impl Sink<'_> {
         );
         let cap = b
             .call_host(h, &[env.ctx, total], Some(Type::I64))
-            .expect("out_grow returns the new capacity");
+            .unwrap_or_else(crate::host_value_missing);
         let failed = b.icmp(IntCond::Eq, cap, env.zero);
         let e = b.iconst(Type::I64, raise::bit(raise::HOST) as i64);
         b.cond_br(failed, (env.l_raise, &[e]), (l_store, &[fl]));

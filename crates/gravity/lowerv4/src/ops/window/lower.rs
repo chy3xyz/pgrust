@@ -897,7 +897,7 @@ impl StepMech for WinStep<'_> {
         );
         let st = b
             .call_host(f, &[env.ctx, h, row.at], Some(Type::I64))
-            .expect("m10_win_row returns its status");
+            .unwrap_or_else(crate::host_value_missing);
         raise_below_zero(b, env, Some(row), st);
         self.branch(b, st, abi::ROW_DONE, l_done);
         let skip = b.iconst(Type::I64, abi::ROW_SKIP);
@@ -935,7 +935,7 @@ impl StepMech for WinStep<'_> {
             );
             let r = b
                 .call_host(f, &[env.ctx, h], Some(Type::I64))
-                .expect("m10_win_runfail returns its status");
+                .unwrap_or_else(crate::host_value_missing);
             raise_below_zero(b, env, Some(row), r);
             let emit = b.iconst(Type::I64, abi::ROW_EMIT);
             let goes = b.icmp(IntCond::Eq, r, emit);
@@ -999,7 +999,7 @@ impl WinStep<'_> {
             let func = b.iconst(Type::I64, func);
             let reads = b
                 .call_host(f, &[env.ctx, h, row.at, func], Some(Type::I64))
-                .expect("m10_win_reads returns its answer");
+                .unwrap_or_else(crate::host_value_missing);
             raise_below_zero(b, env, Some(row), reads);
             reads
         };
@@ -1012,7 +1012,7 @@ impl WinStep<'_> {
         );
         let r = b
             .call_host(f, &[env.ctx, h, row.at], Some(Type::I64))
-            .expect("m10_win_rec returns the row");
+            .unwrap_or_else(crate::host_value_missing);
         raise_below_zero(b, env, Some(row), r);
         let rec = b.conv(ConvOp::IntToPtr, Type::Ptr, r);
         for (c, ntile, e) in self.fill.iter() {

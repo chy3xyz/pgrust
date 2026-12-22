@@ -192,7 +192,7 @@ fn datum(cx: &mut Lx<'_, '_, '_>, c: CellRef<'_>, _tf: &TypeFacts) -> (Value, Va
     );
     let p =
         cx.b.call_host(h, &[w, s, out], Some(Type::I64))
-            .expect("returns the image");
+            .unwrap_or_else(crate::host_value_missing);
     cx.b.br(l_out, &[p]);
     cx.b.switch_to(l_out);
     let p = cx.b.block_params(l_out)[0];
@@ -245,7 +245,7 @@ fn retain(
     );
     let m =
         cx.b.call_host(h, &[w, s], Some(Type::I64))
-            .expect("returns the mantissa");
+            .unwrap_or_else(crate::host_value_missing);
     cx.b.br(l_out, &[m]);
     cx.b.switch_to(l_out);
     let m = cx.b.block_params(l_out)[0];

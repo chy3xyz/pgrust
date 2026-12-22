@@ -299,7 +299,7 @@ impl Percode {
         let size = b.iconst(Type::I64, t.layout.size() as i64);
         let p = b
             .call_host(f, &[env.ctx, size], Some(Type::I64))
-            .expect("agg_percode_open returns an address or 0");
+            .unwrap_or_else(crate::host_value_missing);
         let refused = b.icmp(IntCond::Eq, p, env.zero);
         let full = b.iconst(Type::I64, self.cap as i64);
         let cap = b.select(refused, env.zero, full);
@@ -480,7 +480,7 @@ impl Percode {
                 &[env.ctx, st, front, n, ops, at, decline],
                 Some(Type::I64),
             )
-            .expect("agg_percode_window returns a status");
+            .unwrap_or_else(crate::host_value_missing);
         fail_on(b, env, x, r);
         // D2804: 1, the front declines for the rest of the claim (its rows opened a record each or nearly): capacity 0
         let declined = b.icmp(IntCond::Eq, r, env.one);
@@ -538,7 +538,7 @@ impl Percode {
         );
         let r = b
             .call_host(h, &[env.ctx, st, front, ops, at], Some(Type::I64))
-            .expect("agg_percode_flush returns a status");
+            .unwrap_or_else(crate::host_value_missing);
         fail_on(b, env, x, r);
     }
 }

@@ -12,11 +12,11 @@ use super::*;
 /// `t` is a build region with every record in, its header's `LO` / `HI` over them.
 pub(crate) unsafe fn lay(t: &Rt) -> gravity_driver::Result<Option<(u8, usize)>> {
     let (flags, allow, lo) = (
-        rd::<u8>(t.d, FLAGS),
-        rd::<u8>(t.d, ALLOW),
-        rd::<i64>(t.d, LO),
+        rd::<u8>(t.ptr(), FLAGS),
+        rd::<u8>(t.ptr(), ALLOW),
+        rd::<i64>(t.ptr(), LO),
     );
-    let Some(span) = span_of(t.d, t.n) else {
+    let Some(span) = span_of(t.bytes(), t.n) else {
         return Ok(None);
     };
     let dir = t.dir();
@@ -30,7 +30,7 @@ pub(crate) unsafe fn lay(t: &Rt) -> gravity_driver::Result<Option<(u8, usize)>> 
         0usize,
     );
     if !t.marks && t.room(slots, span * srec).is_ok() {
-        let bits = t.d.add(dir) as *mut u64;
+        let bits = t.ptr().add(dir) as *mut u64;
         core::ptr::write_bytes(bits, 0, bm / 8);
         for i in 0..t.n {
             let k = (t.key(i) - lo) as usize;
@@ -39,7 +39,7 @@ pub(crate) unsafe fn lay(t: &Rt) -> gravity_driver::Result<Option<(u8, usize)>> 
                 if mult {
                     crate::ops::hashjoin::strategies::multiplicity::bump(
                         t,
-                        t.d.add(slots + k * srec),
+                        t.ptr().add(slots + k * srec),
                         i,
                     );
                     continue;
@@ -47,7 +47,7 @@ pub(crate) unsafe fn lay(t: &Rt) -> gravity_driver::Result<Option<(u8, usize)>> 
                 if dedup
                     && crate::ops::hashjoin::strategies::dedup::same_slot(
                         t,
-                        t.d.add(slots + k * srec),
+                        &t.bytes()[slots + k * srec..],
                         i,
                     )
                 {
@@ -58,7 +58,7 @@ pub(crate) unsafe fn lay(t: &Rt) -> gravity_driver::Result<Option<(u8, usize)>> 
                 break;
             }
             *w |= m;
-            let s = t.d.add(slots + k * srec);
+            let s = t.ptr().add(slots + k * srec);
             core::ptr::copy_nonoverlapping(t.link(i) as *const u8, s, srec);
             wr::<u64>(s, 0, rd::<u64>(s, 0) & !LOW);
         }
@@ -66,8 +66,8 @@ pub(crate) unsafe fn lay(t: &Rt) -> gravity_driver::Result<Option<(u8, usize)>> 
             if dropped > 0 {
                 fires::fire_shared("exec.join.dedup"); // shapecheck fire signal: a lay-out left copies unchained
             }
-            wr::<u64>(t.d, DIR, dir as u64);
-            wr::<u64>(t.d, SLOTS, slots as u64);
+            wr::<u64>(t.ptr(), DIR, dir as u64);
+            wr::<u64>(t.ptr(), SLOTS, slots as u64);
             fires::fire_shared("join.dense"); // shapecheck fire signal (REGISTRY JOIN-03)
             return Ok(Some((DENSE, slots + span * srec)));
         }
@@ -75,7 +75,7 @@ pub(crate) unsafe fn lay(t: &Rt) -> gravity_driver::Result<Option<(u8, usize)>> 
     if mult || t.room(dir, 4 * span).is_err() {
         return Ok(None);
     }
-    let heads = t.d.add(dir) as *mut u32;
+    let heads = t.ptr().add(dir) as *mut u32;
     core::ptr::write_bytes(heads, 0, span);
     let fifo = allow & crate::ops::hashjoin::build::A_FIFO != 0; // pushed last to first: chains in record order
     dropped = 0;
@@ -91,25 +91,23 @@ pub(crate) unsafe fn lay(t: &Rt) -> gravity_driver::Result<Option<(u8, usize)>> 
         *h = i as u32 + 1;
     }
     if dup {
-        wr::<u8>(t.d, FLAGS, flags | F_DUP);
+        wr::<u8>(t.ptr(), FLAGS, flags | F_DUP);
     }
     if dropped > 0 {
         fires::fire_shared("exec.join.dedup"); // shapecheck fire signal: a lay-out left copies unchained
     }
-    wr::<u64>(t.d, DIR, dir as u64);
+    wr::<u64>(t.ptr(), DIR, dir as u64);
     fires::fire_shared("join.dense"); // shapecheck fire signal (REGISTRY JOIN-03)
     Ok(Some((DCHAIN, dir + 4 * span)))
 }
 
 /// The keys' span when `n` records may lay dense (the road on, one-word keys over at most the cost home's span for `n`
 /// records, rt.rs `dense_span_max`), else `None`.
-///
-/// # Safety
-/// `d` is a build region's header.
-pub(crate) unsafe fn span_of(d: *const u8, n: usize) -> Option<usize> {
-    let span = (rd::<i64>(d, HI) as i128 - rd::<i64>(d, LO) as i128 + 1).max(0) as u128;
-    (rd::<u8>(d, ALLOW) & A_DENSE != 0
-        && rd::<u8>(d, FLAGS) & F_RANGE != 0
+pub(crate) fn span_of(d: &[u8], n: usize) -> Option<usize> {
+    let span = (crate::bytes::i64_at(d, HI) as i128 - crate::bytes::i64_at(d, LO) as i128 + 1)
+        .max(0) as u128;
+    (crate::bytes::u8_at(d, ALLOW) & A_DENSE != 0
+        && crate::bytes::u8_at(d, FLAGS) & F_RANGE != 0
         && n > 0
         && span <= crate::ops::hashjoin::rt::dense_span_max(n as u64) as u128)
         .then_some(span as usize)
@@ -125,22 +123,22 @@ pub(crate) unsafe fn span_of(d: *const u8, n: usize) -> Option<usize> {
 /// `t` is the leader's region under a partitioned merge; record `i` is this job's, its images settled.
 #[inline]
 pub(crate) unsafe fn put(t: &Rt, i: usize) {
-    let flags = &*(t.d.add(FLAGS) as *const AtomicU8);
+    let flags = &*(t.ptr().add(FLAGS) as *const AtomicU8);
     if flags.load(Relaxed) & F_DUP != 0 {
         return;
     }
     let (lo, dir, slots) = (
-        rd::<i64>(t.d, LO),
-        rd::<u64>(t.d, DIR) as usize,
-        rd::<u64>(t.d, SLOTS) as usize,
+        rd::<i64>(t.ptr(), LO),
+        rd::<u64>(t.ptr(), DIR) as usize,
+        rd::<u64>(t.ptr(), SLOTS) as usize,
     );
     let (k, srec) = ((t.key(i) - lo) as usize, t.rec - 8 * t.words);
     let m = 1u64 << (k & 63);
-    if (*(t.d.add(dir + 8 * (k >> 6)) as *const AtomicU64)).fetch_or(m, Relaxed) & m != 0 {
+    if (*(t.ptr().add(dir + 8 * (k >> 6)) as *const AtomicU64)).fetch_or(m, Relaxed) & m != 0 {
         flags.fetch_or(F_DUP, Relaxed);
         return;
     }
-    let s = t.d.add(slots + k * srec);
+    let s = t.ptr().add(slots + k * srec);
     core::ptr::copy_nonoverlapping(t.link(i) as *const u8, s, srec);
     wr::<u64>(s, 0, rd::<u64>(s, 0) & !LOW);
 }

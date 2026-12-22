@@ -17,16 +17,16 @@ pub(crate) unsafe fn need(d: *const u8) -> usize {
         .map_or(0, planes)
 }
 
-/// Region `t`'s bitmaps zeroed at `t.dir()` and the form set before any `put`. Safety: `need(t.d) > 0` bytes are free there.
+/// Region `t`'s bitmaps zeroed at `t.dir()` and the form set before any `put`. Safety: `need(t.ptr()) > 0` bytes are free there.
 pub(crate) unsafe fn prepare(t: &Rt) {
     let (at, s) = (
         t.dir(),
-        bitmap(span(rd::<i64>(t.d, LO), rd::<i64>(t.d, HI), t.n).unwrap_or(0)),
+        bitmap(span(rd::<i64>(t.ptr(), LO), rd::<i64>(t.ptr(), HI), t.n).unwrap_or(0)),
     );
-    core::ptr::write_bytes(t.d.add(at), 0, need(t.d));
-    wr::<u64>(t.d, DIR, at as u64);
-    wr::<u64>(t.d, SLOTS, (at + s) as u64);
-    wr::<u8>(t.d, crate::ops::hashjoin::build::FORM, DBITS);
+    core::ptr::write_bytes(t.ptr().add(at), 0, need(t.ptr()));
+    wr::<u64>(t.ptr(), DIR, at as u64);
+    wr::<u64>(t.ptr(), SLOTS, (at + s) as u64);
+    wr::<u8>(t.ptr(), crate::ops::hashjoin::build::FORM, DBITS);
 }
 
 /// Records `r` of `src` (the region itself, or a worker's: build_part.rs) into `t`'s bitmaps, one atomic OR per 64-key word
@@ -34,15 +34,16 @@ pub(crate) unsafe fn prepare(t: &Rt) {
 /// flags `t` `F_DUP`. Safety: `t` is `prepare`d.
 pub(crate) unsafe fn put(t: &Rt, src: &Rt, r: core::ops::Range<usize>) {
     let (dir, stride, lo) = (
-        rd::<u64>(t.d, DIR) as usize,
-        (rd::<u64>(t.d, SLOTS) - rd::<u64>(t.d, DIR)) as usize,
-        rd::<i64>(t.d, LO),
+        rd::<u64>(t.ptr(), DIR) as usize,
+        (rd::<u64>(t.ptr(), SLOTS) - rd::<u64>(t.ptr(), DIR)) as usize,
+        rd::<i64>(t.ptr(), LO),
     );
-    let wide = rd::<u8>(t.d, PAY) != 0 && vbits(rd::<u8>(t.d, VBITS)) == WIDE;
+    let wide = rd::<u8>(t.ptr(), PAY) != 0 && vbits(rd::<u8>(t.ptr(), VBITS)) == WIDE;
     #[allow(clippy::unnecessary_fold)]
     let or = |at: usize, m: [u64; 3]| {
         (0..3).filter(|&j| m[j] != 0).fold(false, |dup, j| {
-            (*(t.d.add(at + j * stride) as *const AtomicU64)).fetch_or(m[j], Relaxed) & m[j] != 0
+            (*(t.ptr().add(at + j * stride) as *const AtomicU64)).fetch_or(m[j], Relaxed) & m[j]
+                != 0
                 && j == 0
                 || dup
         })
@@ -56,7 +57,7 @@ pub(crate) unsafe fn put(t: &Rt, src: &Rt, r: core::ops::Range<usize>) {
         }
         let (v, nul) = match wide {
             true => {
-                (*(t.d.add(dir + 2 * stride + 2 * k) as *const AtomicU16))
+                (*(t.ptr().add(dir + 2 * stride + 2 * k) as *const AtomicU16))
                     .store((w >> 32) as u16, Relaxed);
                 (w >> 48 & 1, 0)
             }
@@ -69,18 +70,18 @@ pub(crate) unsafe fn put(t: &Rt, src: &Rt, r: core::ops::Range<usize>) {
         );
     }
     if m[0] != 0 && or(at, m) || dup {
-        (*(t.d.add(FLAGS) as *const AtomicU8)).fetch_or(F_DUP, Relaxed);
+        (*(t.ptr().add(FLAGS) as *const AtomicU8)).fetch_or(F_DUP, Relaxed);
     }
 }
 
 /// The serial lay-out: `DBITS` when the keys are unique (true, phase 2), else false and the caller expands the records.
-/// Safety: `need(t.d) > 0` bytes are free past the records.
+/// Safety: `need(t.ptr()) > 0` bytes are free past the records.
 pub(crate) unsafe fn lay(t: &Rt) -> bool {
     prepare(t);
     put(t, t, 0..t.n);
-    let ok = rd::<u8>(t.d, FLAGS) & F_DUP == 0;
+    let ok = rd::<u8>(t.ptr(), FLAGS) & F_DUP == 0;
     wr::<u8>(
-        t.d,
+        t.ptr(),
         crate::ops::hashjoin::build::PHASE,
         if ok { 2 } else { 1 },
     );

@@ -174,7 +174,7 @@ fn raise(b: &mut FunctionBuilder<'_>, env: &Env, l_exit: Block, l_rows: Block) {
     let code = b.iconst(Type::I64, h6::RAISE_INDETERMINATE_HASH as i64);
     let st = b
         .call_host(h, &[env.ctx, code], Some(Type::I64))
-        .expect("m6_raise returns its status");
+        .unwrap_or_else(crate::host_value_missing);
     let bad = b.icmp(IntCond::Slt, st, env.zero);
     b.cond_br(bad, (l_exit, &[st]), (l_rows, &[]));
 }

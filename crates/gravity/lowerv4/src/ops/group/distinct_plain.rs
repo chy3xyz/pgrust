@@ -470,7 +470,7 @@ impl CountEnd<'_, '_> {
                 &[env.ctx, st, at, win.cursor, win.end, tl],
                 Some(Type::I64),
             )
-            .expect("agg_distinct_window returns a status");
+            .unwrap_or_else(crate::host_value_missing);
         let x = env.x;
         crate::table::bypass::fail_on(b, env, &x, r);
         let (took, l_took, l_rows) = (
@@ -653,7 +653,7 @@ impl EndMech for CountEnd<'_, '_> {
         );
         let r = b
             .call_host(f, &[env.ctx, st, at, base, m.0, tl], Some(Type::I64))
-            .expect("agg_distinct_block returns a status");
+            .unwrap_or_else(crate::host_value_missing);
         let x = env.x;
         crate::table::bypass::fail_on(b, env, &x, r);
         let (took, l_took, l_no) = (
@@ -1116,7 +1116,15 @@ impl<'g, 'p> SourceMech for Emit<'g, 'p> {
                     b.call_host(f, &[env.ctx, desc, at, scratch], Some(Type::Ptr))
                 }
             };
-            return self.filed(b, env, st.expect("the gather returns its state"));
+            let Some(st) = st else {
+                crate::refuse!(
+                    env.node,
+                    crate::admit::refusal::Reason::Bug {
+                        payload: "the distinct gather returned no state"
+                    }
+                )
+            };
+            return self.filed(b, env, st);
         }
         let gather = match self.form {
             Form::Count => crate::ops::group::distinct_total::gather(b),
@@ -1132,7 +1140,7 @@ impl<'g, 'p> SourceMech for Emit<'g, 'p> {
         b.store(env.ctx, hdr::RESUME as i32, none);
         let st = b
             .call_host(gather, &[env.ctx, desc], Some(Type::Ptr))
-            .expect("the gather returns its state");
+            .unwrap_or_else(crate::host_value_missing);
         let open = b.iconst(Type::I64, RESUME_OPEN);
         b.store(env.ctx, hdr::RESUME as i32, open);
         self.filed(b, env, st)

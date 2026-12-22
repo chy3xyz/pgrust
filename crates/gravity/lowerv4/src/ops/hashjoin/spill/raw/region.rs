@@ -14,31 +14,31 @@ use crate::ops::hashjoin::build::{
     D_CSTR, D_VARLENA, END, FLAGS, F_COMPACT, HDR, HI, LIMIT, LO, N, PHASE, REC, TOP, WORDS,
 };
 use crate::ops::hashjoin::layout::{self, desc_at};
-use crate::ops::hashjoin::rt::{append, head, headed, rd, tail, varlena_len, wr, Rt};
+use crate::ops::hashjoin::rt::{append, head, headed, rd, tail, wr, Rt};
 use crate::ops::hashjoin::spill::build::{route, wider, PBITS, ROW_STACK, SPILL, SPILLED};
 use crate::ops::hashjoin::spill::raw;
 use crate::ops::hashjoin::strategies::dedup;
 use gravity_program::cost::JOIN_SPILL_EPOCH;
 
 /// Record `i`'s partition: its image words hashed, then routed.
-unsafe fn part_of(t: &Rt, i: usize, bits: u8) -> u32 {
+fn part_of(t: &Rt, i: usize, bits: u8) -> u32 {
     route(t.hash(i).to_abi(), bits)
 }
 
 /// Payload `c`'s image of record `i` (offset, bytes) when it has one in the region (`DESC` names a by-distance image, not NULL).
-pub(crate) unsafe fn image(t: &Rt, i: usize, c: usize) -> Option<(usize, usize)> {
-    let kind = rd::<u16>(t.d, desc_at(c));
+pub(crate) fn image(t: &Rt, i: usize, c: usize) -> Option<(usize, usize)> {
+    let region = t.bytes();
+    let kind = crate::bytes::u16_at(region, desc_at(c));
     let (o, bit) = t.null_at(c);
-    if kind == 0 || rd::<u64>(t.rec(i), o) >> bit & 1 != 0 {
+    if kind == 0 || crate::bytes::u64_at(t.record(i), o) >> bit & 1 != 0 {
         return None;
     }
-    let off = rd::<u64>(t.d, END) as usize - rd::<u64>(t.rec(i), 8 * (t.words + 1 + c)) as usize;
-    let p = t.d.add(off);
+    let off = crate::bytes::u64_at(region, END) as usize
+        - crate::bytes::u64_at(t.record(i), 8 * (t.words + 1 + c)) as usize;
+    let p = &region[off..];
     let len = match kind {
-        D_VARLENA => varlena_len(p),
-        D_CSTR => core::ffi::CStr::from_ptr(p as *const core::ffi::c_char)
-            .to_bytes_with_nul()
-            .len(),
+        D_VARLENA => crate::bytes::varlena_len_bytes(p),
+        D_CSTR => crate::bytes::cstr_len_nul(p),
         l => l as usize,
     };
     Some((off, len))
@@ -102,7 +102,7 @@ pub(crate) unsafe fn scatter(
     // at most one image per kept record and by-distance payload (exactly that with no NULLs): the list's room taken
     // whole, one carve
     let cols = (0..pay)
-        .filter(|&c| rd::<u16>(t.d, desc_at(c)) != 0)
+        .filter(|&c| rd::<u16>(t.ptr(), desc_at(c)) != 0)
         .count();
     let mut imgs =
         AVec::<(usize, usize, usize, usize)>::with_capacity(a, keep * cols).map_err(refused)?;
@@ -566,7 +566,7 @@ pub(crate) unsafe fn merge_into(
         wr::<u8>(d, SPILL, bits);
         wr::<u64>(d, SPILLED, mask | want);
     }
-    let ts = Rt::of(s as *mut u8, usize::MAX);
+    let ts = Rt::of(s as *mut u8, partial.len());
     let mut one = AVec::<u8>::with_capacity(&a, ts.rec + 64).map_err(refused)?;
     for i in 0..ts.n {
         let p = part_of(&ts, i, bits);
@@ -580,7 +580,11 @@ pub(crate) unsafe fn merge_into(
             out.put(leader, p, one.as_slice(&a))?;
             continue;
         }
-        put_record(leader.bytes.as_mut_ptr(), one.as_slice(&a));
+        put_record(
+            leader.bytes.as_mut_ptr(),
+            one.as_slice(&a),
+            leader.bytes.len(),
+        );
     }
     one.release(&a);
     let d = leader.bytes.as_mut_ptr();
@@ -591,8 +595,8 @@ pub(crate) unsafe fn merge_into(
 
 /// Appends a serialized record to region `d` (room already made): its bytes become record `N`, and its images go below
 /// `TOP`, kept by distance. Returns the serialized bytes it took.
-pub(crate) unsafe fn put_record(d: *mut u8, one: &[u8]) -> usize {
-    let t = Rt::of(d, usize::MAX);
+pub(crate) unsafe fn put_record(d: *mut u8, one: &[u8], len: usize) -> usize {
+    let t = Rt::of(d, len);
     let at = t.rec(t.n);
     core::ptr::copy_nonoverlapping(one.as_ptr(), at, t.rec);
     let (end, mut src) = (rd::<u64>(d, END) as usize, t.rec);

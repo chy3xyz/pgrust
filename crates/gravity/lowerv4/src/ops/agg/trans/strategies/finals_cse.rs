@@ -313,7 +313,7 @@ pub(crate) fn emit<'e>(
     let nv = b.iconst(Type::I64, n as i64);
     let mask = b
         .call_host(h, &[aggs.rec, recs, nv, out], Some(Type::I64))
-        .expect("returns its raise mask");
+        .unwrap_or_else(crate::host_value_missing);
     crate::step::expr::raise_if(b, env, row, mask);
     let at = |b: &mut FunctionBuilder<'_>, o: i32| {
         (b.load(Type::I64, out, o), b.load_zext(Type::I8, out, o + 8))

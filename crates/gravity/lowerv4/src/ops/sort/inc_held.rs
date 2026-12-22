@@ -236,7 +236,7 @@ impl Read {
         let at = b.iconst(Type::I64, self.at as i64);
         let st = b
             .call_host(h, &[env.ctx, at], Some(Type::I64))
-            .expect("sort_held_end returns its answer");
+            .unwrap_or_else(crate::host_value_missing);
         let (held, l_raise, l_on) = (
             b.icmp(IntCond::Ne, st, env.zero),
             b.create_block(&[]),

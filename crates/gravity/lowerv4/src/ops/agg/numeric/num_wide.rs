@@ -145,7 +145,9 @@ pub(crate) fn host_final(
     let all: PgVec<'_, Value> = core::iter::once(r)
         .chain(args.iter().copied())
         .collect_in(env.mcx);
-    let v = b.call_host(h, &all[..], Some(Type::I64)).unwrap();
+    let v = b
+        .call_host(h, &all[..], Some(Type::I64))
+        .unwrap_or_else(crate::host_value_missing);
     let failed = b.icmp(IntCond::Eq, v, env.zero);
     let l_ok = b.create_block(&[]);
     let e = b.iconst(

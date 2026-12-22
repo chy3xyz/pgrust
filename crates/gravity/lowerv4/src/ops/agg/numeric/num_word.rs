@@ -211,7 +211,7 @@ fn mantissa_at(
     };
     let m = b
         .call_host(h, &[p, s, dp], Some(Type::I64))
-        .expect("returns the mantissa");
+        .unwrap_or_else(crate::host_value_missing);
     let d = if ds {
         b.load(Type::I64, dp, 0)
     } else {

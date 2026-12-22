@@ -71,7 +71,7 @@ impl DistinctSetMech for Set {
         let n = b.iconst(Type::I64, img.len() as i64);
         let r = b
             .call_host(h, &[env.ctx, set, key, n], Some(Type::I64))
-            .expect("dset_insert returns its status");
+            .unwrap_or_else(crate::host_value_missing);
         let (failed, l_ok) = (b.icmp(IntCond::Slt, r, env.zero), b.create_block(&[]));
         let e = b.iconst(Type::I64, raise::bit(raise::HOST) as i64);
         b.cond_br(failed, (env.l_raise, &[e]), (l_ok, &[]));

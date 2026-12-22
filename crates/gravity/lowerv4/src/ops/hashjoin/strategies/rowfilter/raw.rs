@@ -41,12 +41,9 @@ impl Words {
 
 /// The bytes past the directory a HASH lay-out of region `t` lays its words in: 0 unless its probe reads them (`A_RF`)
 /// and it holds a key.
-///
-/// # Safety
-/// `t` is a build region.
-pub(crate) unsafe fn need(t: &Rt) -> usize {
+pub(crate) fn need(t: &Rt) -> usize {
     match bits_for(t.n as u64) {
-        Some(fb) if rd::<u8>(t.d, ALLOW) & A_RF != 0 && t.n > 0 => bytes(fb),
+        Some(fb) if crate::bytes::u8_at(t.bytes(), ALLOW) & A_RF != 0 && t.n > 0 => bytes(fb),
         _ => 0,
     }
 }
@@ -59,12 +56,12 @@ pub(crate) unsafe fn need(t: &Rt) -> usize {
 /// `t` is a build region being laid out (the leader's, or under a partitioned merge's prepare), `end` past its directory.
 pub(crate) unsafe fn open(t: &Rt, end: usize) -> Option<Words> {
     let fb = bits_for(t.n as u64).filter(|&fb| need(t) != 0 && t.room(end, bytes(fb)).is_ok());
-    wr::<u8>(t.d, RF_BITS, fb.map_or(0, |fb| fb as u8));
+    wr::<u8>(t.ptr(), RF_BITS, fb.map_or(0, |fb| fb as u8));
     let fb = fb?;
-    core::ptr::write_bytes(t.d.add(end), 0, bytes(fb));
+    core::ptr::write_bytes(t.ptr().add(end), 0, bytes(fb));
     fires::fire_shared("rowfilter.laid"); // shapecheck fire signal (D3194): a build lays the Bloom words its probe tests
     Some(Words {
-        at: t.d.add(end + STATE) as *mut u64,
+        at: t.ptr().add(end + STATE) as *mut u64,
         fb,
     })
 }
@@ -74,10 +71,10 @@ pub(crate) unsafe fn open(t: &Rt, end: usize) -> Option<Words> {
 /// # Safety
 /// `t` is the leader's region under a partitioned merge, its directory laid out (`DIR`, `BITS`).
 pub(crate) unsafe fn shared(t: &Rt) -> Option<Words> {
-    let fb = rd::<u8>(t.d, RF_BITS) as u32;
-    let end = rd::<u64>(t.d, DIR) as usize + (8usize << rd::<u32>(t.d, BITS));
+    let fb = rd::<u8>(t.ptr(), RF_BITS) as u32;
+    let end = rd::<u64>(t.ptr(), DIR) as usize + (8usize << rd::<u32>(t.ptr(), BITS));
     (fb != 0).then(|| Words {
-        at: t.d.add(end + STATE) as *mut u64,
+        at: t.ptr().add(end + STATE) as *mut u64,
         fb,
     })
 }

@@ -124,11 +124,9 @@ pub(crate) fn hosted_slots(a: ArenaRef, l: &mut RecordLayout, g: &GroupDecl<'_>)
     let mut slots: ArenaVec<SlotKind> = ArenaVec::with_capacity_in(m + n, a);
     slots.extend_from_slice(&l.slot_kinds()[..m]);
     slots.extend(core::iter::repeat_n(SlotKind::AggState, n));
-    let sentinel = (!implicit).then(|| {
-        (0..m)
-            .find(|&s| l.slot_off(s) == l.sentinel_off())
-            .expect("the sentinel is a slot")
-    });
+    let sentinel = (!implicit)
+        .then(|| (0..m).find(|&s| l.slot_off(s) == l.sentinel_off()))
+        .flatten();
     *l = gravity_program::record_layout_at(a, l.key_kinds(), &slots, l.has_validity(), sentinel)
         .partitioned_by(l.pkeys);
 }
@@ -653,11 +651,9 @@ pub(crate) fn keyed_slots(
     slots.extend_from_slice(&l.slot_kinds()[..m]);
     slots.extend(core::iter::repeat_n(SlotKind::AggState, n));
     slots.push(SlotKind::MaxI64);
-    let sentinel = (!implicit).then(|| {
-        (0..m)
-            .find(|&s| l.slot_off(s) == l.sentinel_off())
-            .expect("the sentinel is a slot")
-    });
+    let sentinel = (!implicit)
+        .then(|| (0..m).find(|&s| l.slot_off(s) == l.sentinel_off()))
+        .flatten();
     *l = gravity_program::record_layout_at(a, l.key_kinds(), &slots, l.has_validity(), sentinel)
         .partitioned_by(l.pkeys);
     (Some(m as u16), held)
@@ -684,7 +680,7 @@ pub(crate) fn drain_copy(
     let bytes = b.int_bin(IntBinOp::Mul, kept, eight);
     let to = b
         .call_host(env.core.scratch, &[env.ctx, bytes], Some(Type::Ptr))
-        .expect("scratch returns its pointer");
+        .unwrap_or_else(crate::host_value_missing);
     let (toi, fromi) = (
         b.conv(ConvOp::PtrToInt, Type::I64, to),
         b.conv(ConvOp::PtrToInt, Type::I64, ptrs),
@@ -772,7 +768,7 @@ pub(crate) fn home(
     );
     let st = b
         .call_host(f, &[env.ctx, handle, rec, nk, at, n], Some(Type::I64))
-        .expect("m6_agg_home returns its status");
+        .unwrap_or_else(crate::host_value_missing);
     let (bad, ok, e) = (
         b.icmp(IntCond::Ne, st, env.zero),
         b.create_block(&[]),
@@ -798,7 +794,7 @@ pub(crate) fn home_open(b: &mut FunctionBuilder<'_>, env: &mut Env, word: u16) {
     );
     let r = b
         .call_host(f, &[env.ctx, h], Some(Type::I64))
-        .expect("m6_agg_home_open returns its status");
+        .unwrap_or_else(crate::host_value_missing);
     let (bad, ok, e) = (
         b.icmp(IntCond::Ne, r, env.zero),
         b.create_block(&[]),

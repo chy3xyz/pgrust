@@ -59,7 +59,7 @@ pub(crate) fn bytes_prefix(lx: &mut Lx<'_, '_, '_>, c: CellRef<'_>, tf: &TypeFac
     );
     let w =
         lx.b.call_host(h, &[bytes, len], Some(Type::I64))
-            .expect("returns the prefix word");
+            .unwrap_or_else(crate::host_value_missing);
     release(lx, mark);
     lx.b.br(l_out, &[w]);
     lx.b.switch_to(l_out);

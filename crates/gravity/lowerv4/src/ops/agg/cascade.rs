@@ -365,7 +365,7 @@ impl EndMech for End<'_> {
         );
         let r = b
             .call_host(h, &[env.ctx, st, d], Some(Type::I64))
-            .expect("agg_cascade returns a status");
+            .unwrap_or_else(crate::host_value_missing);
         crate::table::bypass::fail_on(b, env, x, r);
         crate::table::bypass::sync_bypass(b, st);
         Carry::new(b.int_bin(IntBinOp::Add, row.carry.out, env.one), env.mcx)

@@ -3,6 +3,8 @@
 #![allow(unsafe_code)]
 #[allow(unused_imports)]
 use super::*;
+use crate::ops::hashjoin::build::{N, REC};
+use crate::ops::hashjoin::layout;
 
 /// The runner's reader over a finished build (`RegionFn`): the range, then the keys of a build of at most the cap
 /// `declare` put in `arg` (the reader's last word) records, or with road join.rtfilter.multi on (no `ARG_ONE`) of at most
@@ -30,7 +32,10 @@ pub(super) unsafe fn export(
     {
         return None;
     }
-    let t = Rt::of(d, usize::MAX);
+    let n = rd::<u64>(d, N) as usize;
+    let rec = rd::<u32>(d, REC) as usize;
+    let len = crate::ops::hashjoin::layout::base(layout::pay_of(d)) + n * rec;
+    let t = Rt::of(d, len);
     if t.n == 0 {
         return Some(0);
     }

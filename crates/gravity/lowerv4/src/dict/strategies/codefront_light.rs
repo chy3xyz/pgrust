@@ -399,7 +399,7 @@ impl CountFrontMech for Light {
                 b.call_host(f, &[env.ctx, st, w, d, part], Some(Type::I64))
             }
         }
-        .expect("front_light_bind returns a status");
+        .unwrap_or_else(crate::host_value_missing);
         let x = env.x;
         fail_on(b, env, &x, r);
         b.br(l_go, &[]);
@@ -538,7 +538,7 @@ impl CountFrontMech for Light {
         };
         let r = b
             .call_host(f, &[env.ctx, st, w, d], Some(Type::I64))
-            .expect("front_light_flush returns a status");
+            .unwrap_or_else(crate::host_value_missing);
         fail_on(b, env, x, r);
         // the claim's decline (its last part's convert included) kept for the statement's later claims
         if let Some((ws, off)) = words(env, c.declined).filter(|_| c.keys.len() > 1) {

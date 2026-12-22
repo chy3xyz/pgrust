@@ -73,7 +73,7 @@ pub(crate) fn total(b: &mut FunctionBuilder<'_>, args: &[Value]) -> Value {
         ),
     };
     b.call_host(h, args, Some(Type::I64))
-        .expect("sort_total returns the rows")
+        .unwrap_or_else(crate::host_value_missing)
 }
 
 /// The run's open: `(ctx, row_bytes, nkey, spec)` for a fixed row, `(ctx, tbl)` for a var row; the run or, at the section
@@ -274,7 +274,7 @@ pub(crate) fn store_vars(
             let total = gravity_expr::byref::image_len(b, p, -1);
             b.call_host(img, &[run, p, total, so, ro], Some(Type::I64))
         };
-        let r = r.expect("a var copy's host returns its status");
+        let r = r.unwrap_or_else(crate::host_value_missing);
         let (neg, l_room) = (b.icmp(IntCond::Slt, r, env.zero), b.create_block(&[]));
         b.cond_br(neg, (env.x.l_exit, &[r]), (l_room, &[]));
         b.switch_to(l_room);

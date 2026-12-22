@@ -49,7 +49,7 @@ pub(crate) fn open(
     );
     let run = b
         .call_host(h, &[env.ctx, k, view, full, pt], Some(Type::Ptr))
-        .expect("m11_run_open returns the run");
+        .unwrap_or_else(crate::host_value_missing);
     let ri = b.conv(ConvOp::PtrToInt, Type::I64, run);
     let (bad, l_ok) = (b.icmp(IntCond::Slt, ri, env.zero), b.create_block(&[]));
     b.cond_br(bad, (x.l_exit, &[ri]), (l_ok, &[]));
@@ -96,7 +96,7 @@ pub(crate) fn open_slice(
     );
     let run = b
         .call_host(h, &[env.ctx, k, view, full, pt, lo, hi], Some(Type::Ptr))
-        .expect("m11_run_slice returns the run");
+        .unwrap_or_else(crate::host_value_missing);
     let ri = b.conv(ConvOp::PtrToInt, Type::I64, run);
     let (bad, l_ok) = (b.icmp(IntCond::Slt, ri, env.zero), b.create_block(&[]));
     b.cond_br(bad, (x.l_exit, &[ri]), (l_ok, &[]));
@@ -160,7 +160,7 @@ pub(crate) fn fetch(
     );
     let r = b
         .call_host(h, &[env.ctx, o.run, j, o.full], Some(Type::I64))
-        .expect("m11_window returns the row");
+        .unwrap_or_else(crate::host_value_missing);
     let (bad, l_ok) = (b.icmp(IntCond::Slt, r, env.zero), b.create_block(&[]));
     b.cond_br(bad, (env.x.l_exit, &[r]), (l_ok, &[]));
     b.switch_to(l_ok);
@@ -194,7 +194,7 @@ pub(crate) fn full(b: &mut FunctionBuilder<'_>, env: &Env, end: &RunEnd, w_run: 
     );
     let r = b
         .call_host(h, &[env.ctx, run, tbl], Some(Type::I64))
-        .expect("m11_run_full returns the base");
+        .unwrap_or_else(crate::host_value_missing);
     let (l_grown, l_other, l_put, l_bad, l_oom, l_on) = (
         b.create_block(&[]),
         b.create_block(&[]),

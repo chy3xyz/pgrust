@@ -489,7 +489,7 @@ fn raise_held(b: &mut FunctionBuilder<'_>, env: &mut Env, i: u64) {
     let i = b.iconst(Type::I64, i as i64);
     let st = b
         .call_host(h, &[env.ctx, i], Some(Type::I64))
-        .expect("m11_run_held returns its answer");
+        .unwrap_or_else(crate::host_value_missing);
     let (held, l_raise, l_on) = (
         b.icmp(IntCond::Ne, st, env.zero),
         b.create_block(&[]),

@@ -85,7 +85,7 @@ pub(crate) fn step(
     );
     let st = b
         .call_host(f, &[env.ctx, h, a, state, vs, ns], Some(Type::I64))
-        .expect("m6_agg_trans returns its status");
+        .unwrap_or_else(crate::host_value_missing);
     raise_on(b, env, st);
 }
 
@@ -114,7 +114,7 @@ pub(crate) fn fold(
     );
     let st = b
         .call_host(f, &[env.ctx, h, a, state], Some(Type::I64))
-        .expect("m6_agg_fold returns its status");
+        .unwrap_or_else(crate::host_value_missing);
     raise_on(b, env, st);
 }
 
@@ -158,7 +158,7 @@ pub(crate) fn finish_direct(
             flags,
         );
         b.call_host(f, &[env.ctx, h, a, state, out], Some(Type::I64))
-            .expect("m6_agg_final returns its status")
+            .unwrap_or_else(crate::host_value_missing)
     } else {
         let n = direct.len() as u32;
         let (vs, gs) = (b.declare_stack_slot(8 * n, 8), b.declare_stack_slot(n, 8));
@@ -184,7 +184,7 @@ pub(crate) fn finish_direct(
             flags,
         );
         b.call_host(f, &[env.ctx, h, a, state, out, vs, gs], Some(Type::I64))
-            .expect("m6_agg_final_direct returns its status")
+            .unwrap_or_else(crate::host_value_missing)
     };
     raise_on(b, env, st);
     let (v, nb) = (b.load(Type::I64, out, 0), b.load(Type::I64, out, 8));

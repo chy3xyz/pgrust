@@ -241,7 +241,8 @@ mod tests {
                                 ..HostFlags::default()
                             },
                         );
-                        b.call_host(h, &[p, o], Some(Type::I64)).expect("returns")
+                        b.call_host(h, &[p, o], Some(Type::I64))
+                            .unwrap_or_else(crate::host_value_missing)
                     });
                     assert_eq!(out, want(m, scale), "{m}e-{scale}");
                     n += 1;

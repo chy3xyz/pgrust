@@ -90,7 +90,7 @@ fn image(cx: &mut Lx<'_, '_, '_>, c: CellRef<'_>, tf: &TypeFacts, coll: KeyColl)
     );
     let w =
         cx.b.call_host(h, &[p], Some(Type::I64))
-            .expect("returns the prefix word");
+            .unwrap_or_else(crate::host_value_missing);
     cx.b.br(l_out, &[w]);
     cx.b.switch_to(l_out);
     Words {

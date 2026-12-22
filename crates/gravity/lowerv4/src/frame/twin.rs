@@ -340,7 +340,9 @@ fn same_but_offset(x: &Op, y: &Op) -> bool {
     let (Some((p, _)), Some((_, o))) = (addr(y), addr(x)) else {
         return false;
     };
-    let mut y = y.copy_flat().expect("an address op is flat");
+    let Some(mut y) = y.copy_flat() else {
+        return false;
+    };
     set_addr(&mut y, p, o);
     *x == y
 }
@@ -405,7 +407,9 @@ fn template(t: &Function, diff: &Diff<'_>, st: i64, m: &Mint, mcx: Mcx<'_>) -> F
                 .position(|i| i.result == Some(p))
                 .map(|i| (b, i))
         });
-        let (b, i) = at.expect("a words pointer the twin pass found");
+        let Some((b, i)) = at else {
+            continue;
+        };
         f.blocks[b].insts.insert(
             i + 1,
             Instruction {

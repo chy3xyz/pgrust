@@ -174,7 +174,7 @@ fn cast(
     };
     let v = b
         .call_host(h, &[w, scale], Some(Type::I64))
-        .expect("returns the float's word");
+        .unwrap_or_else(crate::host_value_missing);
     let none = b.iconst(Type::I64, DECLINED);
     let hot = b.icmp(IntCond::Ne, v, none);
     b.br(l_out, &[hot, v, t]);

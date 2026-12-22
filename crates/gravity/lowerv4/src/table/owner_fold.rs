@@ -368,7 +368,7 @@ impl Merges {
                 let j = b.iconst(Type::I64, o.j as i64);
                 let ok = b
                     .call_host(self.host, &[self.ctx, j, d, src], Some(Type::I64))
-                    .expect("the slot host's word");
+                    .unwrap_or_else(crate::host_value_missing);
                 let yes = b.icmp(IntCond::Ne, ok, zero);
                 b.cond_br(yes, (done, &[]), (self.refuse, &[]));
             } else {

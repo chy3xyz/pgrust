@@ -415,7 +415,7 @@ impl SourceMech for FetchEmit<'_> {
         );
         let st = b
             .call_host(h, &[env.ctx, k, na, ids, n], Some(Type::I64))
-            .expect("fetch_site returns a status");
+            .unwrap_or_else(crate::host_value_missing);
         let neg = b.icmp(IntCond::Slt, st, env.zero);
         b.cond_br(neg, (l_eof, &[st]), (l_ok, &[]));
         b.switch_to(l_ok);

@@ -280,7 +280,7 @@ impl PullWords {
         let hw = b.load(Type::I64, env.params, self.h as i32 * 8);
         let st = b
             .call_host(host, &[env.ctx, hw], Some(Type::I64))
-            .expect("m11_pull returns its status");
+            .unwrap_or_else(crate::host_value_missing);
         let bad = b.icmp(IntCond::Slt, st, env.zero);
         b.mark_cold(l_bad);
         b.cond_br(bad, (l_bad, &[]), (l_ok, &[]));
@@ -303,7 +303,7 @@ impl PullWords {
                 );
                 let rc = b
                     .call_host(host, &[env.ctx, hw], Some(Type::I64))
-                    .expect("m11_hold returns its status");
+                    .unwrap_or_else(crate::host_value_missing);
                 let (lost, l_held) = (b.icmp(IntCond::Slt, rc, env.zero), b.create_block(&[]));
                 b.cond_br(lost, (env.x.l_exit, &[rc]), (l_held, &[]));
                 b.switch_to(l_held);

@@ -430,7 +430,7 @@ impl Plan<'_> {
                 &[env.ctx, at, win.cursor, win.end, tab, flags, vs, out],
                 Some(Type::I64),
             )
-            .expect("agg_percode_const returns 0 or 1");
+            .unwrap_or_else(crate::host_value_missing);
         let took = b.icmp(IntCond::Eq, r, env.zero);
         b.cond_br(took, (l_fold, &[]), (l_rows, &[]));
         b.switch_to(l_fold);

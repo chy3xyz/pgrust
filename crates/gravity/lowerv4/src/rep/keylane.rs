@@ -523,7 +523,7 @@ fn payload_word(
     );
     let w =
         cx.b.call_host(h, &[ctx, bytes, len], Some(Type::I64))
-            .expect("an order word host returns its word");
+            .unwrap_or_else(crate::host_value_missing);
     // D2239: a detoasted copy goes back to the Call's scratch once the word is taken
     crate::rep::varlena::hash::release(cx, mark);
     cx.b.br(l_out, &[w]);

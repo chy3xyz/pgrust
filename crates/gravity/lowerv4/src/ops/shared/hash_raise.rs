@@ -26,7 +26,7 @@ pub(crate) fn at_hash(b: &mut FunctionBuilder<'_>, env: &Env) -> Value {
     );
     let code = b.iconst(Type::I64, h6::RAISE_INDETERMINATE_HASH as i64);
     b.call_host(h, &[env.ctx, code], Some(Type::I64))
-        .expect("m6_raise returns its status")
+        .unwrap_or_else(crate::host_value_missing)
 }
 
 /// `m6_raise_elems` over the array datum `d` (not NULL): below zero (PG's 42P22, stashed) when it holds a non-NULL
@@ -48,7 +48,7 @@ pub(crate) fn elems(b: &mut FunctionBuilder<'_>, env: &Env, d: Value) -> Value {
         },
     );
     b.call_host(h, &[env.ctx, p], Some(Type::I64))
-        .expect("m6_raise_elems returns its status")
+        .unwrap_or_else(crate::host_value_missing)
 }
 
 /// D2849 (decompose join.rs `KeyRaise`): a hash join key `c` of type facts `tf` where PG hashes it (its Hash node's insert,

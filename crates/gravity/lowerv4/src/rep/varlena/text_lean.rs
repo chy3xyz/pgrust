@@ -268,7 +268,7 @@ pub(super) fn compare(
     let r = {
         let bp = c(b, s.bpchar as i64);
         b.call_host(h, &[env.ctx, p, k, bp], Some(Type::I64))
-            .expect("returns")
+            .unwrap_or_else(crate::host_value_missing)
     };
     let (hit, bad) = (b.icmp(IntCond::Eq, r, env.one), b.icmp(IntCond::Slt, r, z));
     let raise = c(

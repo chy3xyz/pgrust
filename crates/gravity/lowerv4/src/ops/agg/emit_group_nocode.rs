@@ -169,7 +169,7 @@ pub(crate) fn keep<'e>(
         );
         let kept = b
             .call_host(h, &[env.ctx, images, p], Some(Type::I64))
-            .expect("returns the copy");
+            .unwrap_or_else(crate::host_value_missing);
         let (failed, l_ok) = (b.icmp(IntCond::Slt, kept, env.zero), b.create_block(&[]));
         let e = b.iconst(Type::I64, raise::bit(raise::HOST) as i64);
         b.cond_br(failed, (env.l_raise, &[e]), (l_ok, &[]));

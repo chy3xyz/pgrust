@@ -518,7 +518,7 @@ impl Kept<'_> {
         );
         let st = b
             .call_host(f, &[env.ctx, s, sp, part, h, at, nc], Some(Type::I64))
-            .expect("m7_kept_put returns its status");
+            .unwrap_or_else(crate::host_value_missing);
         raise_neg(b, env, st);
         b.br(l_join, &row.carry.params());
         b.switch_to(l_go);
@@ -596,7 +596,7 @@ impl SourceMech for KeptSource<'_> {
                 &[env.ctx, args[0], args[1], args[2], args[3]],
                 Some(Type::I64),
             )
-            .expect("m7_pair_open returns its status");
+            .unwrap_or_else(crate::host_value_missing);
         raise_neg(b, env, st);
         let (none, l_go) = (b.icmp(IntCond::Ne, st, env.zero), b.create_block(&[]));
         b.cond_br(none, (env.x.l_done, &[]), (l_go, &[]));
@@ -635,7 +635,7 @@ impl SourceMech for KeptSource<'_> {
                 &[env.ctx, args[0], args[1], args[2], args[3]],
                 Some(Type::I64),
             )
-            .expect("m7_pair_next returns its status");
+            .unwrap_or_else(crate::host_value_missing);
         raise_neg(b, env, st);
         let more = b.icmp(IntCond::Ne, st, env.zero);
         b.cond_br(more, (l_go, &[env.zero, env.zero]), (l_end, &[]));

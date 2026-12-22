@@ -310,7 +310,7 @@ pub(crate) fn pull(
     let hv = word(b, env, h);
     let r = b
         .call_host(f, &[env.ctx, hv, budget], Some(Type::I64))
-        .expect("m8_cte_pull returns its status");
+        .unwrap_or_else(crate::host_value_missing);
     set(b, env, x + W_BUDGET, env.zero);
     // below zero: the pull's error (the host stashed it), raised inside the reader's read as PG raises it in its fetch
     let bad = b.icmp(IntCond::Slt, r, env.zero);

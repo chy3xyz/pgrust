@@ -1977,7 +1977,7 @@ impl<'g, 'p> Emit<'g, 'p> {
         );
         let r = b
             .call_host(h, &[env.ctx, st, desc], Some(Type::I64))
-            .expect("agg_sort returns its status");
+            .unwrap_or_else(crate::host_value_missing);
         b.store(st, ES_PTRS, ptrs);
         b.store(st, ES_KEPT, all);
         let (failed, l_ok) = (b.icmp(IntCond::Slt, r, env.zero), b.create_block(&[]));
@@ -2239,7 +2239,7 @@ impl<'g, 'p> SourceMech for Emit<'g, 'p> {
                         .concat(),
                         Some(Type::Ptr),
                     )
-                    .expect("agg_gather returns its state");
+                    .unwrap_or_else(crate::host_value_missing);
                 mark(b, RESUME_OPEN);
                 (st, None)
             }
@@ -2299,7 +2299,7 @@ impl<'g, 'p> SourceMech for Emit<'g, 'p> {
             );
             let r = b
                 .call_host(h, &[env.ctx, st, desc], Some(Type::I64))
-                .expect("agg_sort returns its status");
+                .unwrap_or_else(crate::host_value_missing);
             let (failed, l_sorted) = (b.icmp(IntCond::Slt, r, env.zero), b.create_block(&[]));
             b.cond_br(failed, (l_out, &[r]), (l_sorted, &[]));
             b.switch_to(l_sorted);
@@ -2410,7 +2410,7 @@ impl<'g, 'p> Emit<'g, 'p> {
         );
         let r = b
             .call_host(next, &[env.ctx, desc], Some(Type::I64))
-            .expect("agg_gather_next returns its state");
+            .unwrap_or_else(crate::host_value_missing);
         let (none, failed) = (
             b.icmp(IntCond::Sle, r, env.zero),
             b.icmp(IntCond::Slt, r, env.zero),

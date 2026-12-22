@@ -5,6 +5,7 @@
 #![deny(unsafe_code)]
 
 pub mod applies;
+pub(crate) mod bytes;
 pub mod cell;
 pub mod graph;
 pub mod hir;
@@ -60,6 +61,22 @@ pub mod table;
 #[inline]
 pub(crate) fn stack_check() {
     stack_depth_core::check_stack_depth_or_panic();
+}
+
+/// A non-void `FunctionBuilder::call_host` result.
+///
+/// `FunctionBuilder::call_host` returns `Some` whenever a return type is supplied, so a `None` here
+/// is a builder invariant violation rather than a runtime data error. Reporting it as a typed
+/// `Reason::Bug` refusal keeps the lowering on its structured refusal path instead of panicking at
+/// each of the ~170 host-call sites.
+#[cold]
+pub(crate) fn host_value_missing() -> gravity_ir::Value {
+    crate::admit::refusal::raise(
+        -1,
+        crate::admit::refusal::Reason::Bug {
+            payload: "a non-void host call produced no value",
+        },
+    )
 }
 
 /// D3833: one nest level of the rescan walk's recursion (`Inner::walk`), held across it. Its frames are heavier on

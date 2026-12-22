@@ -29,7 +29,7 @@ impl Merge<'_> {
         let code = b.iconst(Type::I64, h11::RAISE_OUT_OF_ORDER as i64);
         let st = b
             .call_host(h, &[env.ctx, code], Some(Type::I64))
-            .expect("m11_raise returns its status");
+            .unwrap_or_else(crate::host_value_missing);
         b.br(env.x.l_exit, &[st]);
     }
 

@@ -180,7 +180,7 @@ impl EndMech for Tally {
         let dir = b.load(Type::Ptr, env.params, 8 * self.word as i32);
         let r = b
             .call_host(h, &[env.ctx, kv, dir], Some(Type::I64))
-            .expect("heads_tally returns a status");
+            .unwrap_or_else(crate::host_value_missing);
         let x = env.x;
         crate::table::bypass::fail_on(b, env, &x, r);
         b.br(l_wend, &c.params());

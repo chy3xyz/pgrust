@@ -395,7 +395,7 @@ fn raise(b: &mut FunctionBuilder<'_>, env: &Env, what: What) {
             );
             let code = b.iconst(Type::I64, h6::RAISE_INDETERMINATE_COLL as i64);
             b.call_host(h, &[env.ctx, code], Some(Type::I64))
-                .expect("m6_raise returns its status")
+                .unwrap_or_else(crate::host_value_missing)
         }
         What::NoProc(typ, family) => {
             let h = b.declare_host_once(
@@ -410,7 +410,7 @@ fn raise(b: &mut FunctionBuilder<'_>, env: &Env, what: What) {
                 b.iconst(Type::I64, family as i64),
             );
             b.call_host(h, &[env.ctx, t, f], Some(Type::I64))
-                .expect("m11_raise_no_proc returns its status")
+                .unwrap_or_else(crate::host_value_missing)
         }
     };
     let (bad, l_on) = (b.icmp(IntCond::Slt, st, env.zero), b.create_block(&[]));

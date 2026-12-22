@@ -184,7 +184,7 @@ impl Hashed {
         );
         let r = b
             .call_host(open, &[ctx, st, lp, bits, groups], Some(Type::I64))
-            .expect("agg_open returns a status");
+            .unwrap_or_else(crate::host_value_missing);
         fail_on(b, env, &x, r);
         if t.copies != 0 {
             // D3312: the slots holding key copies named on the table, for an in-memory compact's reclaim

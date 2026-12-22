@@ -249,7 +249,7 @@ mod tests {
                 dir_need(&t) >= 8 << dir_bits(2000),
                 "heads for the 2000 keyed records at the sparse load"
             );
-            let need = (t.dir() + dir_need(&t) + tail(t.d)).next_multiple_of(8);
+            let need = (t.dir() + dir_need(&t) + tail(t.ptr())).next_multiple_of(8);
             let mut buf = region_of(&keys, allow, need);
             let d = buf.as_mut_ptr() as *mut u8;
             lay_out(d, need).expect("a region of dir_need's bytes lays out");
