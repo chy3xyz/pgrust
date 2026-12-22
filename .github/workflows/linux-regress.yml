@@ -1,0 +1,242 @@
+name: Linux full regression (SQL + isolation)
+
+# Weekly scheduled Linux (Ubuntu 24.04 x86_64) full-feature evidence lane:
+# builds fast-profile full and full+PGRUST_TEST_MODULES=1 artifacts in
+# rust:1.96-bookworm, runs live smoke, the 112-test SQL regression policy gate
+# and the full 510-test isolation schedule in postgres:18. Complements
+# live-smoke.yml (native host build, plain features, core smoke only) and
+# nightly.yml/macos.yml (static/offline gates).
+#
+# Status: wiring based on local Docker evidence W42/W48/W49/W50; this workflow
+# has NOT yet been executed on GitHub Actions. Linux x86_64, GitHub-hosted
+# runner disk/time limits, and the exact PGDG libpq pin against the moving
+# postgres:18 tag remain unvalidated until the first run. No secrets are
+# required; containers use network access for apt-get/rustup/cargo inside the
+# job. The build is split from SQL/isolation so a failure keeps the other
+# reports and avoids one overlong job.
+#
+# Schedule offset from nightly.yml (03:17 UTC), macos.yml (03:47 UTC) and
+# live-smoke.yml (04:17 UTC Sunday).
+
+on:
+  schedule:
+    # Sunday 05:17 UTC weekly.
+    - cron: "17 5 * * 0"
+  workflow_dispatch:
+
+concurrency:
+  group: linux-regress-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build-smoke:
+    name: build full/test-module artifacts + live smoke (Docker)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Validate orchestrator script syntax and dry-run
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash -n scripts/ci/linux-full-regress.sh
+          if command -v shellcheck >/dev/null 2>&1; then
+            shellcheck scripts/ci/linux-full-regress.sh
+          else
+            echo "shellcheck not installed; bash -n only"
+          fi
+          scripts/ci/linux-full-regress.sh --help >/dev/null
+          scripts/ci/linux-full-regress.sh --dry-run \
+            --modes build,smoke,sql,isolation \
+            --artifacts-dir "$RUNNER_TEMP/linux-full-regress" >/dev/null
+
+      - name: Runner disk before build
+        shell: bash
+        run: df -h /
+
+      - name: Build artifacts and run live smoke
+        shell: bash
+        run: |
+          set -euo pipefail
+          artifacts="$RUNNER_TEMP/linux-full-regress"
+          saved="$RUNNER_TEMP/saved-artifacts"
+          mkdir -p "$artifacts" "$saved"
+          docker pull rust:1.96-bookworm || true
+          docker pull postgres:18 || true
+          set +e
+          scripts/ci/linux-full-regress.sh \
+            --repo-dir "$GITHUB_WORKSPACE" \
+            --modes build,smoke \
+            --artifacts-dir "$artifacts" \
+            --save-artifacts "$saved"
+          rc=$?
+          set -e
+          {
+            echo "### Linux full regression: build + smoke (exit $rc)"
+            echo ""
+            if [ -f "$artifacts/reports/smoke.md" ]; then
+              cat "$artifacts/reports/smoke.md"
+            else
+              echo "smoke report missing"
+            fi
+            echo ""
+            echo "- Built artifacts saved to runner temp and uploaded as an artifact."
+          } >> "$GITHUB_STEP_SUMMARY"
+          exit "$rc"
+
+      - name: Append build/smoke report listing
+        if: always()
+        shell: bash
+        run: |
+          {
+            echo "### build/smoke reports"
+            echo ""
+            echo '```text'
+            find "$RUNNER_TEMP/linux-full-regress/reports" -maxdepth 1 -type f 2>&1 | sort || true
+            find "$RUNNER_TEMP/saved-artifacts" -maxdepth 2 2>&1 | sort || true
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload build artifacts and reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux-regress-build-artifacts
+          path: |
+            ${{ runner.temp }}/saved-artifacts
+            ${{ runner.temp }}/linux-full-regress/reports
+          if-no-files-found: warn
+
+  sql-regress:
+    name: SQL regression 112-test policy gate (Docker postgres:18)
+    needs: build-smoke
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: linux-regress-build-artifacts
+          path: ${{ runner.temp }}/downloaded
+
+      - name: Normalize downloaded artifacts
+        shell: bash
+        run: |
+          set -euo pipefail
+          dest="$RUNNER_TEMP/linux-full-regress"
+          mkdir -p "$dest"
+          src="$RUNNER_TEMP/downloaded"
+          if [ -d "$src/saved-artifacts/full-fast-profile" ]; then
+            src="$src/saved-artifacts"
+          fi
+          if [ -d "$src/full-fast-profile" ] || [ -d "$src/test-modules-fast-profile" ]; then
+            cp -R "$src/." "$dest/"
+          else
+            echo "::error title=Artifact layout::full-fast-profile/test-modules-fast-profile not found under $src"
+            find "$RUNNER_TEMP/downloaded" -maxdepth 4 2>&1 | sort | head -n 80 || true
+            exit 1
+          fi
+          mkdir -p "$dest/reports"
+          find "$dest" -maxdepth 2 -print | sort
+
+      - name: Run SQL regression policy gate
+        shell: bash
+        run: |
+          set -euo pipefail
+          artifacts="$RUNNER_TEMP/linux-full-regress"
+          set +e
+          scripts/ci/linux-full-regress.sh \
+            --repo-dir "$GITHUB_WORKSPACE" \
+            --modes sql \
+            --artifacts-dir "$artifacts"
+          rc=$?
+          set -e
+          if [ -f "$artifacts/reports/sql-summary.md" ]; then
+            cat "$artifacts/reports/sql-summary.md" >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "::warning title=SQL policy summary missing::linux-full-regress.sh exited $rc without writing sql-summary.md"
+          fi
+          exit "$rc"
+
+      - name: Upload SQL reports and raw diffs/logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux-regress-sql-reports
+          path: |
+            ${{ runner.temp }}/linux-full-regress/reports
+            ${{ runner.temp }}/linux-full-regress/sql
+          if-no-files-found: warn
+
+  isolation-regress:
+    name: SQL isolation 510-test schedule (Docker postgres:18)
+    needs: build-smoke
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: linux-regress-build-artifacts
+          path: ${{ runner.temp }}/downloaded
+
+      - name: Normalize downloaded artifacts
+        shell: bash
+        run: |
+          set -euo pipefail
+          dest="$RUNNER_TEMP/linux-full-regress"
+          mkdir -p "$dest"
+          src="$RUNNER_TEMP/downloaded"
+          if [ -d "$src/saved-artifacts/full-fast-profile" ]; then
+            src="$src/saved-artifacts"
+          fi
+          if [ -d "$src/full-fast-profile" ] || [ -d "$src/test-modules-fast-profile" ]; then
+            cp -R "$src/." "$dest/"
+          else
+            echo "::error title=Artifact layout::full-fast-profile/test-modules-fast-profile not found under $src"
+            find "$RUNNER_TEMP/downloaded" -maxdepth 4 2>&1 | sort | head -n 80 || true
+            exit 1
+          fi
+          mkdir -p "$dest/reports"
+          find "$dest" -maxdepth 2 -print | sort
+
+      - name: Run full isolation schedule
+        shell: bash
+        run: |
+          set -euo pipefail
+          artifacts="$RUNNER_TEMP/linux-full-regress"
+          set +e
+          scripts/ci/linux-full-regress.sh \
+            --repo-dir "$GITHUB_WORKSPACE" \
+            --modes isolation \
+            --full-schedule \
+            --isolation-timeout 60 \
+            --timeout 7200 \
+            --artifacts-dir "$artifacts"
+          rc=$?
+          set -e
+          if [ -f "$artifacts/reports/isolation-summary.md" ]; then
+            cat "$artifacts/reports/isolation-summary.md" >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "::warning title=Isolation policy summary missing::linux-full-regress.sh exited $rc without writing isolation-summary.md"
+          fi
+          exit "$rc"
+
+      - name: Upload isolation reports and logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux-regress-isolation-reports
+          path: |
+            ${{ runner.temp }}/linux-full-regress/reports
+            ${{ runner.temp }}/linux-full-regress/isolation
+          if-no-files-found: warn

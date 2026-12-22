@@ -69,7 +69,11 @@ NEEDS-VERIFICATION.
   `euc_kr` conversion module, and planner/EXPLAIN/order-output diffs (`inet`,
   `geometry`, `create_index`, `updatable_views`, `select_distinct*`, `subselect`,
   `union`, `join`, `portals`, `btree_index`); see
-  `docs/production/sql-regression-expanded-results.md`.
+  `docs/production/sql-regression-expanded-results.md`. On the Linux arm64
+  `fast-profile` + `main_main/full` artifact (W49) the same 112 tests are
+  **99 PASS / 13 FAIL / 0 skipped** (`euc_kr` passes; no new Linux-only
+  failures); see `docs/production/sql-regression-linux-full-results.md` and the
+  W53 policy `docs/production/regression-divergence-policy.md`.
 - **Isolation overlay** (`scripts/regress/run-isolation-overlay.sh`, vendored
   PG18.6 isolation harness): vendor 5/5 subset PASS, overlay 4/4 PASS with
   `pgrcolumnar` prelude, manual overlay schedule reached 86 ok / 0 not ok before
@@ -82,6 +86,31 @@ NEEDS-VERIFICATION.
   vs official PG18 psql for supported options; `pg_regress` `boolean` passes using
   pgrust psql. Unsupported formats (`csv`/`html`/`wrapped`/`latex*`), line styles,
   and remaining meta-commands documented in `docs/production/psql-pset-compat.md`.
+
+## Phase 2 Linux regression/isolation status (W41–W53)
+
+- **Policy of record:** `docs/production/regression-divergence-policy.md`
+  formalizes the 13 remaining SQL regression divergences (tie/unordered order,
+  result-neutral planner/EXPLAIN shape, `aggregates` parallel/Gather charter
+  decision, `sysviews` analytical-replica architectural divergence), owner
+  decision statuses, `euc_kr`/`injection_points` feature policy
+  (`main_main/full`, `PGRUST_TEST_MODULES=1`), and tie-normalized comparison
+  guidance. No expected outputs or test SQL were modified.
+- **Local Linux evidence:** W42 plain `fast-profile` build + live smoke
+  11 PASS/0 FAIL; W48 `main_main/full` build + live smoke 11 PASS/0 FAIL; W49
+  Linux full-feature SQL regression **99 PASS / 13 FAIL / 0 skipped** of 112
+  (`euc_kr` passes; remaining 13 match the W41 categories; no new Linux-only
+  failures); W50 full 510-test isolation schedule **510/510** with the full +
+  `PGRUST_TEST_MODULES=1` artifact. All are local Docker Linux arm64 evidence,
+  not GitHub Actions runs.
+- **Repeatable CI wiring:** `scripts/ci/linux-full-regress.sh` (Docker
+  orchestrator for `--modes build,smoke,sql,isolation`, `--dry-run`, SQL
+  policy gate allowing only the 13 known divergences and failing on unexpected
+  failures/error markers) and `.github/workflows/linux-regress.yml` (weekly
+  Sunday 05:17 UTC + `workflow_dispatch`, split build/smoke, SQL, isolation
+  jobs, reports uploaded `if: always()`). **Not yet executed on GitHub
+  Actions**; Linux x86_64, runner disk/time limits, and the moving
+  `postgres:18` tag vs the exact PGDG `libpq` pin remain unvalidated.
 
 ## Follow-up workstreams (W13–W37)
 
@@ -115,6 +144,12 @@ NEEDS-VERIFICATION.
 | W38 | `leader_tls` FREE-touch false positive fixed; `gravity_deps` debug regression test (`docs/production/leader-tls-investigation.md`) |
 | W39 | D1018 join lowerer refusal fixed for volatile builtin kept-hash-build feeder; regression fixture/test (`docs/production/join-d1018-investigation.md`) |
 | W40 | JSON stack-depth guard fixed (`json` regression PASS); `sysviews` `Caller tuples` divergence documented (`docs/production/json-sysviews-fixes.md`) |
+| W41 | SQL regression triage + divergence policy input (`docs/production/sql-regression-triage.md`) |
+| W42 | Linux clean-container fast-profile build + live smoke + saved artifact (`docs/production/linux-build-live-results.md`) |
+| W48 | Linux `main_main/full` + `injection_points` feature policy and build evidence (`docs/production/full-feature-build-results.md`) |
+| W49 | Linux full-feature 112-test SQL regression: 99 PASS / 13 FAIL (`docs/production/sql-regression-linux-full-results.md`) |
+| W50 | Linux full 510-test isolation schedule: 510/510 on full + `PGRUST_TEST_MODULES=1` (`docs/production/isolation-linux-results.md`) |
+| W53 | `docs/production/regression-divergence-policy.md`, `scripts/ci/linux-full-regress.sh`, `.github/workflows/linux-regress.yml` (not yet executed on GitHub Actions) |
 
 ## Workstream status (W1–W12)
 
@@ -149,6 +184,9 @@ See `docs/production/verification-gaps.md` for current gap state.
   and "Current status (after W1–W12)".
 - [`docs/production/verification-gaps.md`](verification-gaps.md) — W1 baseline
   inventory of what is runnable and known verification gaps.
+- [`docs/production/regression-divergence-policy.md`](regression-divergence-policy.md)
+  — W53 policy for the 13 remaining SQL regression divergences, feature policy,
+  tie-normalized comparison guidance, and CI classification rules.
 - [`docs/production/ecosystem-gap-analysis.md`](ecosystem-gap-analysis.md) —
   ecosystem gaps vs production PostgreSQL expectations (W10, freshness-updated).
 - [`docs/compatibility-matrix.md`](../compatibility-matrix.md) — compatibility
@@ -217,7 +255,9 @@ See `docs/production/verification-gaps.md` for current gap state.
 
 ### Scripts
 
-- Verification/CI: [`scripts/ci/verify-all.sh`](../../scripts/ci/verify-all.sh)
+- Verification/CI: [`scripts/ci/verify-all.sh`](../../scripts/ci/verify-all.sh),
+  [`scripts/ci/linux-full-regress.sh`](../../scripts/ci/linux-full-regress.sh)
+  (Linux/Docker full-regression orchestrator; SQL policy gate + isolation)
 - Backup/restore/PITR/upgrade:
   - [`scripts/ops/backup_logical.sh`](../../scripts/ops/backup_logical.sh)
   - [`scripts/ops/restore_drill.sh`](../../scripts/ops/restore_drill.sh)
@@ -246,6 +286,9 @@ See `docs/production/verification-gaps.md` for current gap state.
 - [`.github/workflows/macos.yml`](../../.github/workflows/macos.yml) — macOS
   Apple Silicon/arm64 nightly static gates under stock `/bin/bash` 3.2
   (proofs/doc/security lanes, `py_compile`, `bash -n`; no exclusions).
+- [`.github/workflows/linux-regress.yml`](../../.github/workflows/linux-regress.yml)
+  — weekly Linux full-regression Docker lane (W53: build/smoke, 112-test SQL
+  policy gate, 510-test isolation; **not yet executed on GitHub Actions**).
 - [`.github/workflows/release.yml`](../../.github/workflows/release.yml) —
   release workflow scaffold (W12, draft/dry-run scoped; TODOs noted inline).
 - [`.github/workflows/wasm.yml`](../../.github/workflows/wasm.yml) — wasm build

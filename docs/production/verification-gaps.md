@@ -50,6 +50,26 @@ verify. It is not a verification pass.
   `PGRUST_TEST_MODULES=1` test build; see
   `docs/production/full-feature-build-results.md`. Release/dist, x86_64 and
   GitHub Actions execution remain unvalidated.
+- W49 update: a local Linux arm64 `fast-profile` + `main_main/full` run of the
+  112-test SQL regression selection in `postgres:18` produced **99 PASS / 13
+  FAIL / 0 skipped**; `euc_kr` passes on the full build and the remaining 13
+  failures match the W41 categories with no new Linux-only failures; see
+  `docs/production/sql-regression-linux-full-results.md`.
+- W50 update: a local Linux arm64 full 510-test isolation schedule in
+  `postgres:18` against the `main_main/full` + `PGRUST_TEST_MODULES=1` artifact
+  passed **510/510**, recovering all six `pgrc-*` specs blocked by missing
+  `injection_points` (16/16 runnable explicit pgrc selection; two variant-only
+  specs skipped honestly); see `docs/production/isolation-linux-results.md`.
+- W53 update: `docs/production/regression-divergence-policy.md` formalizes the
+  13 SQL regression divergences and owner-decision statuses; new
+  `scripts/ci/linux-full-regress.sh` encodes the W42/W48/W49/W50 Docker
+  commands as a repeatable `--modes build,smoke,sql,isolation` orchestrator
+  (SQL lane policy gate allows only the 13 known tests and fails on unexpected
+  failures/error markers), and new `.github/workflows/linux-regress.yml`
+  schedules it weekly with split build/smoke, SQL, and isolation jobs. **Not
+  yet executed on GitHub Actions**; local evidence remains W42/W48/W49/W50
+  (Linux arm64 Docker only). Linux x86_64, runner disk/time limits, and the
+  moving `postgres:18` tag vs the exact PGDG `libpq` pin remain unvalidated.
 - All counts below were collected from this checkout with read-only shell
   commands; no Rust workspace build or proof suite was run while writing this
   inventory.
@@ -64,7 +84,7 @@ verify. It is not a verification pass.
 | Full `proofs/run-suite.sh` tiers | Needs Kani and the mandatory serial 6 GiB protocol; known solve time alone is hours | **Not wired** (see §c) |
 | `crash-simulator/` standalone workspace | Yes — own Cargo workspace with `cargo test --locked` + `simharness` profile CLI; live-server modes need a DUT | Gate: `crash-simulator` (offline modes only) |
 | `crates/bin/fuzzgen/` | Yes — `cargo test -p fuzzgen --locked` and offline `sitediff smoke --dry-run`; live modes need servers | Gate: `fuzzgen` (offline modes only) |
-| `regress/isolation-overlay/` | **No** — specs/expected/schedule data only, no executable driver in this checkout | Explicit GAP: lane exits 78; workflow annotates a warning |
+| `regress/isolation-overlay/` | Runner present since W30 (`scripts/regress/run-isolation-overlay.sh`; specs/expected/schedule data + vendored harness); `verify-all --lane isolation-overlay` still exits 78 as a documented lane-wiring GAP. W50 Linux full 510-test schedule passed 510/510; W53 wires the scheduled `linux-regress.yml` lane (not yet run on Actions). | Explicit GAP for the old `verify-all` lane (exits 78, nightly annotates a warning); new scheduled Linux lane is wired in `.github/workflows/linux-regress.yml` but unexecuted on GitHub Actions. |
 | Existing workspace PR lanes | `xtask` hygiene and the 8-crate `ci.yml` test subset | Re-run nightly; full workspace tests/sanitizers **not wired** |
 | Operational scripts (`scripts/ops`, `scripts/replication`, `scripts/soak`, `scripts/bench`, `scripts/release`, `deploy/**`) | Static lint + offline help/dry-run/plan smoke; backup/restore/PITR and native-to-native replication drills run live in `native-pg18-drills` (Docker `postgres:18`); pgrust live modes need a built pgrust server | Gate: `script-lint` + `script-dry-runs` in nightly `script-gates`; native PG18 reference drills in `native-pg18-drills`; live pgrust drills partially wired in weekly `live-smoke` (`core,columnar,health,supervisor` only; backup-restore/replication/PITR/upgrade/soak not wired) |
 
@@ -442,6 +462,33 @@ is recorded in this checkout**; the workflow has not yet been executed, so the
 local macOS live result in `docs/production/live-verification.md` and the local
 Linux arm64 result in `docs/production/linux-build-live-results.md` remain the
 recorded live smoke runs (no GitHub Actions evidence).
+
+### W53 Linux full-regression CI wiring and divergence policy
+
+`docs/production/regression-divergence-policy.md` records per-test
+dispositions for the 13 remaining SQL failures (tie/unordered order, result-
+neutral planner/EXPLAIN shape, `aggregates` parallel/Gather charter decision,
+and `sysviews` analytical-replica architectural divergence), marks which items
+are accepted baseline policy vs awaiting maintainer ratification, and gives
+tie-normalized comparison guidance plus the `euc_kr`/`injection_points`
+feature policy (`main_main/full`, `PGRUST_TEST_MODULES=1`).
+
+`scripts/ci/linux-full-regress.sh` is a self-contained Docker orchestrator
+(`--modes build,smoke,sql,isolation`, `--artifacts-dir`, `--repo-dir`,
+`--save-artifacts`, `--dry-run`, `--help`) using `rust:1.96-bookworm` for
+fast-profile full and full+test-module builds and `postgres:18` for smoke, the
+9-batch 112-test SQL policy gate, and the full 510-test isolation schedule. It
+never installs host packages and removes only containers it created.
+
+`.github/workflows/linux-regress.yml` schedules the lane weekly (Sunday 05:17
+UTC) plus `workflow_dispatch`, with `contents: read` and split jobs sharing
+artifacts: `build-smoke` (120 min), `sql-regress` (120 min), and
+`isolation-regress` (180 min), uploading reports/logs with `if: always()` and
+appending summaries. The workflow has **not yet been executed on GitHub
+Actions**; local evidence is W42/W48/W49/W50 on Linux arm64 Docker, and the
+first Actions run must validate Linux x86_64, runner disk/time, and the exact
+PGDG `libpq` pin. Regression/isolation expected outputs and Rust source were
+not changed by W53.
 
 ## (e) Recommended next steps (ordered by production impact)
 
