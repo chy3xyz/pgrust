@@ -225,7 +225,11 @@ fn get_matching_partitions_planner<'mcx>(
                 )?;
                 results[c.step_id as usize] = Some(res);
             }
-            other => panic!("invalid pruning step type: {other:?}"),
+            other => {
+                return Err(crate::internal_error(format!(
+                    "invalid pruning step type: {other:?}"
+                )));
+            }
         }
     }
     let final_result = results[num_steps - 1]
@@ -266,8 +270,9 @@ fn perform_pruning_base_step_planner<'mcx>(
             }
             debug_assert!(cmpfn != InvalidOid);
             supfuncs.push(
-                fmgr_core::fmgr_info(cmpfn)
-                    .unwrap_or_else(|e| panic!("fmgr_info({cmpfn}) failed: {e:?}")),
+                fmgr_core::fmgr_info(cmpfn).map_err(|e| {
+                    crate::internal_error(format!("fmgr_info({cmpfn}) failed: {e:?}"))
+                })?,
             );
             values[keyno as usize] = c.constvalue;
             nvalues += 1;
@@ -375,7 +380,12 @@ fn perform_pruning_base_step_planner<'mcx>(
                 },
             )
         }
-        other => panic!("unexpected partition strategy: {}", other as char),
+        other => {
+            return Err(crate::internal_error(format!(
+                "unexpected partition strategy: {}",
+                other as char
+            )));
+        }
     };
     if let Some(e) = sup_err.into_inner() {
         return Err(e);
@@ -694,7 +704,12 @@ fn gen_prune_steps_from_opexps<'mcx>(
                     );
                     hash_clauses[pc.op_strategy as usize].push(pc);
                 }
-                other => panic!("invalid partition strategy: {}", other as char),
+                other => {
+                    return Err(crate::internal_error(format!(
+                        "invalid partition strategy: {}",
+                        other as char
+                    )));
+                }
             }
         }
         if !consider_next_key {
@@ -835,7 +850,12 @@ fn gen_prune_steps_from_opexps<'mcx>(
                 }
             }
         }
-        other => panic!("invalid partition strategy: {}", other as char),
+        other => {
+            return Err(crate::internal_error(format!(
+                "invalid partition strategy: {}",
+                other as char
+            )));
+        }
     }
     Ok(opsteps)
 }
@@ -1019,7 +1039,11 @@ fn match_clause_to_partition_key<'mcx>(
                 new_booltest.booltesttype = match btest.booltesttype {
                     BoolTestType::IS_NOT_TRUE => BoolTestType::IS_FALSE,
                     BoolTestType::IS_NOT_FALSE => BoolTestType::IS_TRUE,
-                    other => panic!("unexpected booltesttype {other:?}"),
+                    other => {
+                        return Err(crate::internal_error(format!(
+                            "unexpected booltesttype {other:?}"
+                        )));
+                    }
                 };
                 new_booltest.location = -1;
                 let mut nulltest = Node::build::<types_nodes::primnodes::NullTest>(mcx)?;
@@ -1158,7 +1182,12 @@ fn match_clause_to_partition_key<'mcx>(
                         op_righttype,
                         HASHEXTENDED_PROC,
                     )?,
-                    other => panic!("invalid partition strategy: {}", other as char),
+                    other => {
+                        return Err(crate::internal_error(format!(
+                            "invalid partition strategy: {}",
+                            other as char
+                        )));
+                    }
                 };
                 if f == InvalidOid {
                     return Ok(PartClauseMatchStatus::NoMatch);

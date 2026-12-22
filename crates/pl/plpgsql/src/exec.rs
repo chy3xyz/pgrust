@@ -1930,7 +1930,10 @@ impl<'a> Estate<'a> {
         match &mut self.datums[dno as usize] {
             DatumVal::Var { exp: Some(e), .. } => Ok((e.flat_datum()?, false)),
             DatumVal::Var { value, isnull, .. } => Ok((*value, *isnull)),
-            _ => panic!("plpgsql: read of non-Var datum {dno}"),
+            _ => Err(exec_err(
+                types_error::ERRCODE_INTERNAL_ERROR,
+                format!("plpgsql: read of non-Var datum {dno}"),
+            )),
         }
     }
 
@@ -1947,7 +1950,10 @@ impl<'a> Estate<'a> {
             value, isnull, exp, ..
         } = &mut self.datums[dno as usize]
         else {
-            panic!("plpgsql: read of non-Var datum {dno}");
+            return Err(exec_err(
+                types_error::ERRCODE_INTERNAL_ERROR,
+                format!("plpgsql: read of non-Var datum {dno}"),
+            ));
         };
         if *isnull {
             return Ok((Datum::null(), true));
@@ -2285,7 +2291,10 @@ impl<'a> Estate<'a> {
         let plan = plan.map_err(|e| spi_ctx_err(e, &expr.query, expr.parse_mode))?;
         drop(prep_frame);
         if spi::SPI_keepplan(plan) != 0 {
-            panic!("plpgsql exec_prepare_plan: SPI_keepplan failed");
+            return Err(exec_err(
+                types_error::ERRCODE_INTERNAL_ERROR,
+                "plpgsql exec_prepare_plan: SPI_keepplan failed".to_string(),
+            ));
         }
         if let Some((psrc, _)) = spi::SPI_plan_single_source(plan) {
             plancache::SetCachedPlanReanalyze(psrc, reanalyze_plpgsql_expr, expr.expr_id as i32);
@@ -2991,7 +3000,12 @@ impl<'a> Estate<'a> {
                     }
                 }
             }
-            _ => panic!("plpgsql: datum {dno} cannot be a parameter"),
+            _ => {
+                return Err(exec_err(
+                    types_error::ERRCODE_INTERNAL_ERROR,
+                    format!("plpgsql: datum {dno} cannot be a parameter"),
+                ));
+            }
         };
         Ok(Some(ParamExternData {
             value,
@@ -3871,13 +3885,21 @@ impl<'a> Estate<'a> {
         match &func.datums[dno as usize] {
             PlDatum::Var(_) => Ok(self.var_type(dno).typoid),
             PlDatum::Rec(r) => Ok(self.rec_param_type_mod(r.dno)?.0),
-            PlDatum::RecField(f) => Ok(self
+            PlDatum::RecField(f) => self
                 .recfield_type(f)?
                 .map(|(t, _, _)| t)
                 // datum_as_param resolves the same field just before this and
                 // errors if it is absent, so a value here implies Some.
-                .expect("recfield type resolvable after datum_as_param")),
-            _ => panic!("plpgsql: datum {dno} cannot be a parameter"),
+                .ok_or_else(|| {
+                    exec_err(
+                        types_error::ERRCODE_INTERNAL_ERROR,
+                        format!("plpgsql: recfield type of datum {dno} is not resolvable"),
+                    )
+                }),
+            _ => Err(exec_err(
+                types_error::ERRCODE_INTERNAL_ERROR,
+                format!("plpgsql: datum {dno} cannot be a parameter"),
+            )),
         }
     }
 
@@ -4332,7 +4354,12 @@ impl<'a> Estate<'a> {
                         GETDIAG_MESSAGE_TEXT => Some(e.message.clone()),
                         GETDIAG_TABLE_NAME => e.table_name.clone(),
                         GETDIAG_SCHEMA_NAME => e.schema_name.clone(),
-                        other => panic!("unrecognized diagnostic item kind: {other}"),
+                        other => {
+                            return Err(exec_err(
+                                types_error::ERRCODE_INTERNAL_ERROR,
+                                format!("unrecognized diagnostic item kind: {other}"),
+                            ));
+                        }
                     };
                     self.exec_assign_c_string(item.target, s.as_deref())?;
                 }
@@ -5056,9 +5083,12 @@ impl<'a> Estate<'a> {
                     self.instantiate_empty_rec(recno)?;
                 }
                 let DatumVal::Rec(Some(rv)) = &self.datums[recno as usize] else {
-                    panic!(
-                        "plpgsql exec_assign_value: rec \"{recname}\" valueless after instantiate"
-                    );
+                    return Err(exec_err(
+                        types_error::ERRCODE_INTERNAL_ERROR,
+                        format!(
+                            "plpgsql exec_assign_value: rec \"{recname}\" valueless after instantiate"
+                        ),
+                    ));
                 };
                 let i = match rec_lookup_field_cached(
                     &mut self.recfield_idx,
@@ -5643,7 +5673,10 @@ impl<'a> Estate<'a> {
                 }
                 Ok(())
             }
-            _ => panic!("plpgsql exec_move_row: bad target datum {var}"),
+            _ => Err(exec_err(
+                types_error::ERRCODE_INTERNAL_ERROR,
+                format!("plpgsql exec_move_row: bad target datum {var}"),
+            )),
         }
     }
 
@@ -5679,7 +5712,10 @@ impl<'a> Estate<'a> {
                 let varnos = r.varnos.clone();
                 self.move_row_into_varnos(&varnos, tuptab, i)
             }
-            _ => panic!("plpgsql exec_move_row: bad target datum {var}"),
+            _ => Err(exec_err(
+                types_error::ERRCODE_INTERNAL_ERROR,
+                format!("plpgsql exec_move_row: bad target datum {var}"),
+            )),
         }
     }
 
@@ -5886,7 +5922,12 @@ impl<'a> Estate<'a> {
     ) -> PgResult<Option<RecValue>> {
         let (varnos, fieldnames) = match &self.func.datums[rowno as usize] {
             PlDatum::Row(r) => (r.varnos.clone(), r.fieldnames.clone()),
-            _ => panic!("plpgsql: datum {rowno} is not a Row"),
+            _ => {
+                return Err(exec_err(
+                    types_error::ERRCODE_INTERNAL_ERROR,
+                    format!("plpgsql: datum {rowno} is not a Row"),
+                ));
+            }
         };
         let n = varnos.len();
         if target.is_some_and(|t| t.types.len() != n) {
@@ -5911,7 +5952,12 @@ impl<'a> Estate<'a> {
                     -1,
                     self.rec_param_type_mod(r.dno)?.0,
                 ),
-                _ => panic!("plpgsql row member {dno} is not a Var or Rec"),
+                _ => {
+                    return Err(exec_err(
+                        types_error::ERRCODE_INTERNAL_ERROR,
+                        format!("plpgsql row member {dno} is not a Var or Rec"),
+                    ));
+                }
             };
             let expected = target.map_or(typoid, |t| t.types[i]);
             if current != expected && !target.is_some_and(|t| t.dropped[i]) {
@@ -6095,7 +6141,12 @@ impl<'a> Estate<'a> {
                     self.retisnull = false;
                     self.rettype = RECORDOID;
                 }
-                _ => panic!("plpgsql: bad retvarno"),
+                _ => {
+                    return Err(exec_err(
+                        types_error::ERRCODE_INTERNAL_ERROR,
+                        "plpgsql: bad retvarno".to_string(),
+                    ));
+                }
             }
             return Ok(());
         }
@@ -6290,7 +6341,12 @@ impl<'a> Estate<'a> {
                     }
                     err_schema = Some(extval);
                 }
-                _ => panic!("unrecognized raise option: {}", opt.opt_type),
+                _ => {
+                    return Err(exec_err(
+                        types_error::ERRCODE_INTERNAL_ERROR,
+                        format!("unrecognized raise option: {}", opt.opt_type),
+                    ));
+                }
             }
         }
 
@@ -6468,10 +6524,15 @@ impl<'a> Estate<'a> {
                     "unsupported transaction command in PL/pgSQL".to_string(),
                 ));
             }
-            other => panic!(
-                "SPI_execute_plan failed executing query \"{}\": rc {other}",
-                expr.query
-            ),
+            other => {
+                return Err(exec_err(
+                    types_error::ERRCODE_INTERNAL_ERROR,
+                    format!(
+                        "SPI_execute_plan failed executing query \"{}\": rc {other}",
+                        expr.query
+                    ),
+                ));
+            }
         }
 
         self.eval_processed = spi::SPI_processed();
@@ -6579,10 +6640,13 @@ impl<'a> Estate<'a> {
                 .map_err(|e| spi_ctx_err(e, &expr.query, expr.parse_mode))?;
         drop(frame);
         if rc < 0 {
-            panic!(
-                "SPI_execute_plan_extended failed executing query \"{}\": rc {rc}",
-                expr.query
-            );
+            return Err(exec_err(
+                types_error::ERRCODE_INTERNAL_ERROR,
+                format!(
+                    "SPI_execute_plan_extended failed executing query \"{}\": rc {rc}",
+                    expr.query
+                ),
+            ));
         }
         let after_lxid = current_lxid();
         if before_lxid != after_lxid {
@@ -6936,7 +7000,12 @@ impl<'a> Estate<'a> {
                 ));
             }
             other => {
-                panic!("SPI_execute_extended failed executing query \"{querystr}\": rc {other}")
+                return Err(exec_err(
+                    types_error::ERRCODE_INTERNAL_ERROR,
+                    format!(
+                        "SPI_execute_extended failed executing query \"{querystr}\": rc {other}"
+                    ),
+                ));
             }
         }
 
@@ -7105,7 +7174,12 @@ impl<'a> Estate<'a> {
                     )?;
                     self.put_tuple_store_values(&v, &n)?;
                 }
-                _ => panic!("plpgsql: bad retvarno in RETURN NEXT"),
+                _ => {
+                    return Err(exec_err(
+                        types_error::ERRCODE_INTERNAL_ERROR,
+                        "plpgsql: bad retvarno in RETURN NEXT".to_string(),
+                    ));
+                }
             }
         } else if let Some(expr) = expr {
             let (value, mut isnull, rettype, rettypmod) = self.exec_eval_expr(expr)?;
@@ -7387,7 +7461,12 @@ impl<'a> Estate<'a> {
                 v.cursor_explicit_argrow,
                 v.cursor_options,
             ),
-            _ => panic!("plpgsql: OPEN curvar is not a Var"),
+            _ => {
+                return Err(exec_err(
+                    types_error::ERRCODE_INTERNAL_ERROR,
+                    "plpgsql: OPEN curvar is not a Var".to_string(),
+                ));
+            }
         };
         if let Some(aq) = argquery {
             if argrow < 0 {
@@ -7472,7 +7551,7 @@ impl<'a> Estate<'a> {
             self.exec_eval_cleanup();
         }
 
-        let dir = fetch_direction_of(direction);
+        let dir = fetch_direction_of(direction)?;
         let n;
         if !is_move {
             spi::SPI_scroll_cursor_fetch(&portal, dir, how_many)?;
@@ -7528,7 +7607,12 @@ impl<'a> Estate<'a> {
                 v.cursor_explicit_argrow,
                 v.cursor_options,
             ),
-            _ => panic!("plpgsql: FOR-cursor curvar is not a Var"),
+            _ => {
+                return Err(exec_err(
+                    types_error::ERRCODE_INTERNAL_ERROR,
+                    "plpgsql: FOR-cursor curvar is not a Var".to_string(),
+                ));
+            }
         };
         if let Some(aq) = argquery {
             if argrow < 0 {
@@ -7705,14 +7789,19 @@ fn resolve_origtypname(name: &OrigTypeName) -> PgResult<(Oid, i32)> {
     }
 }
 
-fn fetch_direction_of(direction: i32) -> types_portal::FetchDirection {
-    match direction {
+fn fetch_direction_of(direction: i32) -> PgResult<types_portal::FetchDirection> {
+    Ok(match direction {
         FETCH_FORWARD => types_portal::FetchDirection::FETCH_FORWARD,
         FETCH_BACKWARD => types_portal::FetchDirection::FETCH_BACKWARD,
         FETCH_ABSOLUTE => types_portal::FetchDirection::FETCH_ABSOLUTE,
         FETCH_RELATIVE => types_portal::FetchDirection::FETCH_RELATIVE,
-        other => panic!("unrecognized fetch direction: {other}"),
-    }
+        other => {
+            return Err(exec_err(
+                types_error::ERRCODE_INTERNAL_ERROR,
+                format!("unrecognized fetch direction: {other}"),
+            ));
+        }
+    })
 }
 
 // plpgsql_recognize_err_condition(allow_sqlstate=true) returning the state.

@@ -89,7 +89,10 @@ impl<'mcx> ArrayElementCache<'mcx> {
                 ColumnIoData::new(self.cache_mcx, self.typid, self.typmod)?,
             )?);
         }
-        Ok(self.io.as_mut().expect("prepared above"))
+        Ok(&mut **self
+            .io
+            .as_mut()
+            .ok_or_else(|| Box::new(PgError::error("array element cache not prepared")))?)
     }
 }
 
@@ -265,7 +268,9 @@ pub unsafe fn json_populate_type<'mcx>(
     if cache.is_none() {
         *cache = Some(ColumnIoData::new(cache_mcx, typid, typmod)?);
     }
-    let col = cache.as_mut().expect("cache just filled");
+    let Some(col) = cache.as_mut() else {
+        return Err(Box::new(PgError::error("column cache not prepared")));
+    };
     // C re-prepares on (typid, typmod) change; every coercion step here has a
     // fixed target, so a mismatch is a caller bug.
     debug_assert!(col.typid == typid && col.typmod == typmod);
@@ -410,7 +415,11 @@ fn populate_scalar(
     let mut buf = StringInfo::new_in(mcx)?;
     match jsv {
         JsValue::Json { s, ttype } => {
-            let s = s.expect("non-null json jsv");
+            let Some(s) = s else {
+                return Err(Box::new(PgError::error(
+                    "null json value in populate_scalar",
+                )));
+            };
             // C: converting to json/jsonb re-escapes the de-escaped string.
             if (typid == JSONOID || typid == JSONBOID) && *ttype == JsonToken::String {
                 adt_json::escape_json(&mut buf, s)?;
@@ -419,7 +428,11 @@ fn populate_scalar(
             }
         }
         JsValue::Jsonb(v) => {
-            let jbv = v.as_ref().expect("non-null jsonb jsv");
+            let Some(jbv) = v.as_ref() else {
+                return Err(Box::new(PgError::error(
+                    "null jsonb value in populate_scalar",
+                )));
+            };
             // C branch order: a quote-stripped string wins over the JSONBOID
             // direct JsonbValueToJsonb return.
             if typid == JSONBOID && !(omit_quotes && matches!(jbv, JsonbItem::String(_))) {
@@ -443,12 +456,18 @@ fn populate_scalar(
                 JsonbItem::Binary(c) => {
                     crate::io::jsonb_to_cstring_into(mcx, &mut buf, c, c.len() + 4)?
                 }
-                other => panic!("unrecognized jsonb type: {}", other.type_ord()),
+                other => {
+                    return Err(Box::new(PgError::error(alloc::format!(
+                        "unrecognized jsonb type: {}",
+                        other.type_ord()
+                    ))));
+                }
             }
         }
     }
     buf.append_bytes(b"\0")?;
-    let cstr = CStr::from_bytes_with_nul(buf.as_bytes()).expect("json text has no interior NUL");
+    let cstr = CStr::from_bytes_with_nul(buf.as_bytes())
+        .map_err(|_| Box::new(PgError::error("json text has an interior NUL byte")))?;
     let mut res = Datum::null();
     if !input_function_call_safe(
         &mut io.typiofunc,
@@ -682,7 +701,11 @@ fn js_value_to_js_object<'v>(
 ) -> PgResult<Option<JsObject<'v>>> {
     match jsv {
         JsValue::Json { s, .. } => {
-            let s = s.expect("non-null json jsv");
+            let Some(s) = s else {
+                return Err(Box::new(PgError::error(
+                    "null json value in populate_scalar",
+                )));
+            };
             Ok(
                 get_json_object_as_hash(mcx, s, "populate_composite", escontext)?
                     .map(JsObject::Json),
@@ -881,7 +904,9 @@ fn populate_composite(
             return Ok(Datum::null());
         };
         let io2 = &mut *io;
-        let tupdesc = io2.tupdesc.as_ref().expect("tupdesc just updated");
+        let Some(tupdesc) = io2.tupdesc.as_ref() else {
+            return Err(Box::new(PgError::error("composite tupdesc not prepared")));
+        };
         let ncolumns = tupdesc.natts as usize;
         let mut values: PgVec<'_, Datum> = mcx::vec_from_elem_in(mcx, Datum::null(), ncolumns);
         let mut nulls: PgVec<'_, bool> = mcx::vec_from_elem_in(mcx, true, ncolumns);
@@ -1275,14 +1300,22 @@ fn populate_array(
 
     match jsv {
         JsValue::Json { s, .. } => {
-            let s = s.expect("non-null json jsv");
+            let Some(s) = s else {
+                return Err(Box::new(PgError::error(
+                    "null json value in populate_scalar",
+                )));
+            };
             if !populate_array_json(&mut ctx, s, escontext.as_deref_mut())? {
                 *isnull = true;
                 return Ok(Datum::null());
             }
         }
         JsValue::Jsonb(v) => {
-            let jbv = v.as_ref().expect("non-null jsonb jsv");
+            let Some(jbv) = v.as_ref() else {
+                return Err(Box::new(PgError::error(
+                    "null jsonb value in populate_scalar",
+                )));
+            };
             if !populate_array_dim_jsonb(&mut ctx, *jbv, 1, escontext)? {
                 *isnull = true;
                 return Ok(Datum::null());
@@ -1337,7 +1370,10 @@ fn jsonb_unquote<'r>(mcx: Mcx<'r>, payload: &[u8]) -> PgResult<PgVec<'r, u8>> {
             mcx::vec_append_bytes(&mut v, b"null")?;
             Ok(v)
         }
-        Some(other) => panic!("unrecognized jsonb value type {}", other.type_ord()),
+        Some(other) => Err(Box::new(PgError::error(alloc::format!(
+            "unrecognized jsonb value type {}",
+            other.type_ord()
+        )))),
         None => {
             let mut out = StringInfo::new_in(mcx)?;
             crate::io::jsonb_to_cstring_into(mcx, &mut out, payload, payload.len() + 4)?;
@@ -1587,7 +1623,9 @@ fn populate_recordset_record(
 ) -> PgResult<()> {
     update_cached_tupdesc(io)?;
     let io2 = &mut *io;
-    let tupdesc = io2.tupdesc.as_ref().expect("tupdesc just updated");
+    let Some(tupdesc) = io2.tupdesc.as_ref() else {
+        return Err(Box::new(PgError::error("composite tupdesc not prepared")));
+    };
     let ncolumns = tupdesc.natts as usize;
     let mut values: PgVec<'_, Datum> = mcx::vec_from_elem_in(mcx, Datum::null(), ncolumns);
     let mut nulls: PgVec<'_, bool> = mcx::vec_from_elem_in(mcx, true, ncolumns);
@@ -1603,7 +1641,9 @@ fn populate_recordset_record(
         &mut nulls,
     )?;
     if let PopulatedRecord::Defaulted = r {
-        let dfl = rec.expect("defaulted shortcut");
+        let Some(dfl) = rec else {
+            return Err(Box::new(PgError::error("defaulted record has no image")));
+        };
         let hdr = record_header(dfl);
         // SAFETY: MAXALIGN'd detoasted image of datum_length() bytes.
         let tuple = unsafe {
@@ -1663,7 +1703,9 @@ impl<'v> JsonSem<'v> for RecordsetSem<'_, 'v> {
         if lex.lex_level > 1 {
             return Ok(true);
         }
-        let hash = self.json_hash.take().expect("level-1 object opened a hash");
+        let Some(hash) = self.json_hash.take() else {
+            return Err(Box::new(PgError::error("level-1 object opened no hash")));
+        };
         let obj = JsObject::Json(hash);
         populate_recordset_record(
             self.io,
@@ -1789,7 +1831,10 @@ fn populate_recordset_worker(
     }
     // C sets returnMode before any early return: a NULL-json exit must read
     // as Materialize-with-no-store (empty set), not value-per-call.
-    fcinfo.rsinfo_mut().expect("checked above").returnMode = SetFunctionReturnMode::Materialize;
+    fcinfo
+        .rsinfo_mut()
+        .ok_or_else(srf_context_error)?
+        .returnMode = SetFunctionReturnMode::Materialize;
 
     let mut cache_extra = match take_cache(flinfo) {
         Some(c) => c,
@@ -1913,14 +1958,14 @@ fn populate_recordset_worker(
     flinfo.fn_extra = Some(cache_extra);
     r?;
 
-    let rsi = fcinfo.rsinfo_mut().expect("checked above");
+    let rsi = fcinfo.rsinfo_mut().ok_or_else(srf_context_error)?;
     rsi.returnMode = SetFunctionReturnMode::Materialize;
     rsi.setResult = Some(alloc::boxed::Box::new(store));
     // C: rsi->setDesc = CreateTupleDescCopy(cache tupdesc) — the executor's
     // tupledesc_match runs against it. The cache outlives the call (fn_extra).
     let cache_ref = flinfo
         .fn_extra_ref::<PopulateRecordCache>()
-        .expect("cache just restored");
+        .ok_or_else(|| Box::new(PgError::error("populate record cache missing")))?;
     if let Some(io) = cache_ref.c.as_ref().and_then(|c| c.composite_io_ref()) {
         if let Some(td) = io.tupdesc.as_ref() {
             rsi.setDesc = Some(core::ptr::NonNull::from(td).cast::<core::ffi::c_void>());
@@ -1929,15 +1974,15 @@ fn populate_recordset_worker(
     Ok(fcinfo.return_null())
 }
 
-fn require_flinfo<'a>(flinfo: Option<&'a mut FmgrInfo>, name: &str) -> &'a mut FmgrInfo {
-    flinfo.unwrap_or_else(|| panic!("{name}: NULL flinfo"))
+fn require_flinfo<'a>(flinfo: Option<&'a mut FmgrInfo>, name: &str) -> PgResult<&'a mut FmgrInfo> {
+    flinfo.ok_or_else(|| Box::new(PgError::error(alloc::format!("{name}: NULL flinfo"))))
 }
 
 pub fn fc_jsonb_populate_record(
     flinfo: Option<&mut FmgrInfo>,
     fcinfo: &mut Fcinfo,
 ) -> PgResult<Datum> {
-    let flinfo = require_flinfo(flinfo, "jsonb_populate_record");
+    let flinfo = require_flinfo(flinfo, "jsonb_populate_record")?;
     populate_record_worker(flinfo, fcinfo, "jsonb_populate_record", false, true, None)
 }
 
@@ -1945,7 +1990,7 @@ pub fn fc_jsonb_populate_record_valid(
     flinfo: Option<&mut FmgrInfo>,
     fcinfo: &mut Fcinfo,
 ) -> PgResult<Datum> {
-    let flinfo = require_flinfo(flinfo, "jsonb_populate_record_valid");
+    let flinfo = require_flinfo(flinfo, "jsonb_populate_record_valid")?;
     let mut escontext = ErrorSaveNode::new(false);
     populate_record_worker(
         flinfo,
@@ -1959,7 +2004,7 @@ pub fn fc_jsonb_populate_record_valid(
 }
 
 pub fn fc_jsonb_to_record(flinfo: Option<&mut FmgrInfo>, fcinfo: &mut Fcinfo) -> PgResult<Datum> {
-    let flinfo = require_flinfo(flinfo, "jsonb_to_record");
+    let flinfo = require_flinfo(flinfo, "jsonb_to_record")?;
     populate_record_worker(flinfo, fcinfo, "jsonb_to_record", false, false, None)
 }
 
@@ -1967,12 +2012,12 @@ pub fn fc_json_populate_record(
     flinfo: Option<&mut FmgrInfo>,
     fcinfo: &mut Fcinfo,
 ) -> PgResult<Datum> {
-    let flinfo = require_flinfo(flinfo, "json_populate_record");
+    let flinfo = require_flinfo(flinfo, "json_populate_record")?;
     populate_record_worker(flinfo, fcinfo, "json_populate_record", true, true, None)
 }
 
 pub fn fc_json_to_record(flinfo: Option<&mut FmgrInfo>, fcinfo: &mut Fcinfo) -> PgResult<Datum> {
-    let flinfo = require_flinfo(flinfo, "json_to_record");
+    let flinfo = require_flinfo(flinfo, "json_to_record")?;
     populate_record_worker(flinfo, fcinfo, "json_to_record", true, false, None)
 }
 
@@ -1980,7 +2025,7 @@ pub fn fc_jsonb_populate_recordset(
     flinfo: Option<&mut FmgrInfo>,
     fcinfo: &mut Fcinfo,
 ) -> PgResult<Datum> {
-    let flinfo = require_flinfo(flinfo, "jsonb_populate_recordset");
+    let flinfo = require_flinfo(flinfo, "jsonb_populate_recordset")?;
     populate_recordset_worker(flinfo, fcinfo, "jsonb_populate_recordset", false, true)
 }
 
@@ -1988,7 +2033,7 @@ pub fn fc_jsonb_to_recordset(
     flinfo: Option<&mut FmgrInfo>,
     fcinfo: &mut Fcinfo,
 ) -> PgResult<Datum> {
-    let flinfo = require_flinfo(flinfo, "jsonb_to_recordset");
+    let flinfo = require_flinfo(flinfo, "jsonb_to_recordset")?;
     populate_recordset_worker(flinfo, fcinfo, "jsonb_to_recordset", false, false)
 }
 
@@ -1996,11 +2041,11 @@ pub fn fc_json_populate_recordset(
     flinfo: Option<&mut FmgrInfo>,
     fcinfo: &mut Fcinfo,
 ) -> PgResult<Datum> {
-    let flinfo = require_flinfo(flinfo, "json_populate_recordset");
+    let flinfo = require_flinfo(flinfo, "json_populate_recordset")?;
     populate_recordset_worker(flinfo, fcinfo, "json_populate_recordset", true, true)
 }
 
 pub fn fc_json_to_recordset(flinfo: Option<&mut FmgrInfo>, fcinfo: &mut Fcinfo) -> PgResult<Datum> {
-    let flinfo = require_flinfo(flinfo, "json_to_recordset");
+    let flinfo = require_flinfo(flinfo, "json_to_recordset")?;
     populate_recordset_worker(flinfo, fcinfo, "json_to_recordset", true, false)
 }

@@ -835,7 +835,11 @@ fn copy_boundinfo_for_planner<'mcx>(
                             }
                             l + 1
                         }
-                        other => panic!("copy_boundinfo_for_planner: typlen {other} invalid"),
+                        other => {
+                            return Err(crate::internal_error(format!(
+                                "copy_boundinfo_for_planner: typlen {other} invalid"
+                            )));
+                        }
                     }
                 };
                 let mut buf: PgVec<'mcx, u8> = mcx::vec_with_capacity_in(mcx, len)?;
@@ -1142,7 +1146,9 @@ pub fn estimate_rel_size(
                 0.0,
             ));
         }
-        panic!("estimate_rel_size (plancat.c): relkind {relkind}; M2 lane");
+        return Err(crate::internal_error(format!(
+            "estimate_rel_size (plancat.c): relkind {relkind}; M2 lane"
+        )));
     }
     let mut pages: BlockNumber = 0;
     let mut tuples = 0.0f64;
@@ -1530,7 +1536,10 @@ pub fn function_selectivity<'mcx>(
             )?;
             if result.as_usize() == addr {
                 if !(0.0..=1.0).contains(&req.selectivity) {
-                    panic!("invalid function selectivity: {}", req.selectivity);
+                    return Err(crate::internal_error(format!(
+                        "invalid function selectivity: {}",
+                        req.selectivity
+                    )));
                 }
                 return Ok(req.selectivity);
             }
@@ -1956,7 +1965,11 @@ pub fn has_row_triggers(
         CMD_UPDATE => t.trig_update_after_row || t.trig_update_before_row,
         CMD_DELETE => t.trig_delete_after_row || t.trig_delete_before_row,
         CMD_MERGE => false,
-        other => panic!("unrecognized CmdType: {other:?}"),
+        other => {
+            return Err(crate::internal_error(format!(
+                "unrecognized CmdType: {other:?}"
+            )));
+        }
     })
 }
 
@@ -1978,7 +1991,11 @@ pub fn has_transition_tables(
         CMD_UPDATE => t.trig_update_old_table || t.trig_update_new_table,
         CMD_DELETE => t.trig_delete_old_table,
         CMD_MERGE => false,
-        other => panic!("unrecognized CmdType: {other:?}"),
+        other => {
+            return Err(crate::internal_error(format!(
+                "unrecognized CmdType: {other:?}"
+            )));
+        }
     })
 }
 
@@ -2120,8 +2137,7 @@ pub(crate) fn check_relation_has_table_am(relkind: u8, relname: &str) -> PgResul
 // panic.
 pub(crate) fn check_selectivity_range(result: f64, kind: &str) -> PgResult<f64> {
     // C tests `result < 0.0 || result > 1.0`, so a NaN estimate passes.
-    #[allow(clippy::nonminimal_bool)]
-    if !!(0.0..=1.0).contains(&result) {
+    if result.is_nan() || (0.0..=1.0).contains(&result) {
         return Ok(result);
     }
     Err(Box::new(types_error::PgError::error(format!(

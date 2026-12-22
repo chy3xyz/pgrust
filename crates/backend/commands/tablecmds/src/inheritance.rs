@@ -282,7 +282,11 @@ pub(crate) fn MergeAttributes<'mcx>(
             let attnum = (0..tupdesc.natts as usize)
                 .find(|&i| tupdesc.attr(i).attname.name_str() == colname.as_bytes())
                 .map(|i| (i + 1) as AttrNumber)
-                .unwrap_or_else(|| panic!("not-null column {colname:?} not found"));
+                .ok_or_else(|| {
+                    Box::new(PgError::error(format!(
+                        "not-null column {colname:?} not found"
+                    )))
+                })?;
             nncols.push(attnum);
             nnnames.push(c.conname.expect("catalogued nn constraint has a name"));
         }
@@ -341,11 +345,11 @@ pub(crate) fn MergeAttributes<'mcx>(
 
         for &(idx, parent_attno) in inherited_defaults.iter() {
             let adbin = pg_attrdef::GetAttrDefaultBin(mcx, parent, parent_attno)?
-                .unwrap_or_else(|| {
-                    panic!(
+                .ok_or_else(|| {
+                    Box::new(PgError::error(format!(
                         "default expression not found for attribute {parent_attno} of relation \"{relname}\""
-                    )
-                });
+                    )))
+                })?;
             let raw = readfuncs::stringToNode(mcx, &adbin)?;
             let (expr, found_whole_row) = rewrite_manip::map_variable_attnos(
                 mcx,

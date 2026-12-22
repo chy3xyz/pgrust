@@ -18,7 +18,7 @@
 use datum::Datum;
 use mcx::Mcx;
 use types_core::Oid;
-use types_error::{PgError, PgResult, ERRCODE_FEATURE_NOT_SUPPORTED, ERRCODE_UNDEFINED_OBJECT};
+use types_error::{ERRCODE_FEATURE_NOT_SUPPORTED, ERRCODE_UNDEFINED_OBJECT, PgError, PgResult};
 use types_nodes::bitmapset::Bitmapset;
 use types_nodes::jointype::JoinType;
 use types_nodes::list::{IntList, NodeList, OidList, XidList};
@@ -150,11 +150,7 @@ fn c_strtol(tok: &[u8]) -> (i64, usize) {
         return (0, 0);
     }
     let v = if overflow {
-        if neg {
-            i64::MIN
-        } else {
-            i64::MAX
-        }
+        if neg { i64::MIN } else { i64::MAX }
     } else if neg {
         acc
     } else {
@@ -267,6 +263,13 @@ impl<'a, 'mcx> Reader<'a, 'mcx> {
             Some(t) => Ok(t),
             None => Err(elog(format!("unterminated {kind} structure"))),
         }
+    }
+
+    // A field the node grammar declares never-null: a missing "<>" is an
+    // error, not a panic (C dereferences nodeRead's NULL here).
+    fn required_node(&mut self, name: &str) -> PgResult<Node<'mcx>> {
+        self.read_node(name)?
+            .ok_or_else(|| elog(format!("nodeRead: <> in never-null field :{name}")))
     }
 
     fn label(&mut self, name: &str) {
@@ -780,15 +783,31 @@ impl<'a, 'mcx> Reader<'a, 'mcx> {
             let tmp = self
                 .node_read()
                 .and_then(|r| r.transpose())
-                .unwrap_or_else(|| panic!("_readA_Const (readfuncs.c): null node as the value"))?;
+                .ok_or_else(|| {
+                    elog("_readA_Const (readfuncs.c): null node as the value".into())
+                })??;
             match tmp.node_tag() {
-                NodeTag::T_Integer => Some(ValUnion::Integer(*tmp.as_integer().expect("Integer"))),
-                NodeTag::T_Float => Some(ValUnion::Float(*tmp.as_float().expect("Float"))),
-                NodeTag::T_Boolean => Some(ValUnion::Boolean(*tmp.as_boolean().expect("Boolean"))),
-                NodeTag::T_String => Some(ValUnion::String(*tmp.as_string().expect("String"))),
-                NodeTag::T_BitString => {
-                    Some(ValUnion::BitString(*tmp.as_bitstring().expect("BitString")))
+                NodeTag::T_Integer => {
+                    Some(ValUnion::Integer(*tmp.as_integer().ok_or_else(|| {
+                        elog("_readA_Const: Integer node has no integer value".into())
+                    })?))
                 }
+                NodeTag::T_Float => {
+                    Some(ValUnion::Float(*tmp.as_float().ok_or_else(|| {
+                        elog("_readA_Const: Float node has no float value".into())
+                    })?))
+                }
+                NodeTag::T_Boolean => {
+                    Some(ValUnion::Boolean(*tmp.as_boolean().ok_or_else(|| {
+                        elog("_readA_Const: Boolean node has no boolean value".into())
+                    })?))
+                }
+                NodeTag::T_String => Some(ValUnion::String(*tmp.as_string().ok_or_else(|| {
+                    elog("_readA_Const: String node has no string value".into())
+                })?)),
+                NodeTag::T_BitString => Some(ValUnion::BitString(*tmp.as_bitstring().ok_or_else(
+                    || elog("_readA_Const: BitString node has no bitstring value".into()),
+                )?)),
                 other => {
                     return Err(elog(format!("unrecognized node type: {}", other as u16)));
                 }
@@ -884,9 +903,14 @@ impl<'a, 'mcx> Reader<'a, 'mcx> {
     }
 
     fn json_format_ref(&mut self, name: &str) -> PgResult<Option<&'mcx types_nodes::JsonFormat>> {
-        Ok(self
-            .read_node(name)?
-            .map(|n| n.as_json_format().expect("JsonFormat")))
+        match self.read_node(name)? {
+            None => Ok(None),
+            Some(n) => {
+                Ok(Some(n.as_json_format().ok_or_else(|| {
+                    elog(format!("{name} is not a JsonFormat node"))
+                })?))
+            }
+        }
     }
 
     fn read_json_returning(&mut self) -> PgResult<Node<'mcx>> {
@@ -903,9 +927,14 @@ impl<'a, 'mcx> Reader<'a, 'mcx> {
         &mut self,
         name: &str,
     ) -> PgResult<Option<&'mcx types_nodes::JsonReturning<'mcx>>> {
-        Ok(self
-            .read_node(name)?
-            .map(|n| n.as_json_returning().expect("JsonReturning")))
+        match self.read_node(name)? {
+            None => Ok(None),
+            Some(n) => {
+                Ok(Some(n.as_json_returning().ok_or_else(|| {
+                    elog(format!("{name} is not a JsonReturning node"))
+                })?))
+            }
+        }
     }
 
     fn read_json_value_expr(&mut self) -> PgResult<Node<'mcx>> {
@@ -920,7 +949,7 @@ impl<'a, 'mcx> Reader<'a, 'mcx> {
     fn read_json_constructor_expr(&mut self) -> PgResult<Node<'mcx>> {
         let mcx = self.mcx;
         let mut c = Node::build::<types_nodes::JsonConstructorExpr>(mcx)?;
-        c.r#type = json_ctor_type(self.read_u32("type"));
+        c.r#type = json_ctor_type(self.read_u32("type"))?;
         c.args = self.read_node_list("args")?;
         c.func = self.read_node("func")?;
         c.coercion = self.read_node("coercion")?;
@@ -1005,7 +1034,7 @@ impl<'a, 'mcx> Reader<'a, 'mcx> {
     fn read_on_conflict_expr(&mut self) -> PgResult<Node<'mcx>> {
         let mcx = self.mcx;
         let mut c = Node::build::<types_nodes::primnodes::OnConflictExpr>(mcx)?;
-        c.action = on_conflict_action(self.read_u32("action"));
+        c.action = on_conflict_action(self.read_u32("action"))?;
         c.arbiterElems = self.read_node_list("arbiterElems")?;
         c.arbiterWhere = self.read_node("arbiterWhere")?;
         c.constraint = self.read_u32("constraint");
@@ -1044,7 +1073,7 @@ impl<'a, 'mcx> Reader<'a, 'mcx> {
         let mcx = self.mcx;
         let mut bt = Node::build::<types_nodes::primnodes::BooleanTest>(mcx)?;
         bt.arg = self.read_node("arg")?;
-        bt.booltesttype = bool_test_type(self.read_u32("booltesttype"));
+        bt.booltesttype = bool_test_type(self.read_u32("booltesttype"))?;
         bt.location = self.read_location("location");
         Ok(bt.seal())
     }
@@ -1080,9 +1109,7 @@ impl<'a, 'mcx> Reader<'a, 'mcx> {
         let opno = self.read_u32("opno");
         let inputcollid = self.read_u32("inputcollid");
         let wfunc_left = self.read_bool("wfunc_left");
-        let arg = self
-            .read_node("arg")?
-            .expect("WindowFuncRunCondition has an arg");
+        let arg = self.required_node("arg")?;
         Node::mk(
             mcx,
             WindowFuncRunCondition {
@@ -1119,7 +1146,7 @@ impl<'a, 'mcx> Reader<'a, 'mcx> {
         let mut c = Node::build::<CommonTableExpr>(mcx)?;
         c.ctename = self.read_str("ctename")?;
         c.aliascolnames = self.read_node_list("aliascolnames")?;
-        c.ctematerialized = cte_materialize(self.read_u32("ctematerialized"));
+        c.ctematerialized = cte_materialize(self.read_u32("ctematerialized"))?;
         c.ctequery = self.read_node("ctequery")?;
         c.search_clause = self.read_node("search_clause")?;
         c.cycle_clause = self.read_node("cycle_clause")?;
@@ -1190,7 +1217,7 @@ impl<'a, 'mcx> Reader<'a, 'mcx> {
         let mut r = Node::build::<types_nodes::primnodes::RowExpr>(mcx)?;
         r.args = self.read_node_list("args")?;
         r.row_typeid = self.read_u32("row_typeid");
-        r.row_format = coercion_form(self.read_u32("row_format"));
+        r.row_format = coercion_form(self.read_u32("row_format"))?;
         r.colnames = self.read_node_list("colnames")?;
         r.location = self.read_location("location");
         Ok(r.seal())
@@ -1200,9 +1227,7 @@ impl<'a, 'mcx> Reader<'a, 'mcx> {
         let mcx = self.mcx;
         let retlevelsup = self.read_i32("retlevelsup");
         let retold = self.read_bool("retold");
-        let retexpr = self
-            .read_node("retexpr")?
-            .expect("ReturningExpr has a retexpr");
+        let retexpr = self.required_node("retexpr")?;
         Node::mk(
             mcx,
             types_nodes::primnodes::ReturningExpr {
@@ -1227,7 +1252,7 @@ impl<'a, 'mcx> Reader<'a, 'mcx> {
 
     fn read_field_select(&mut self) -> PgResult<Node<'mcx>> {
         let mcx = self.mcx;
-        let arg = self.read_node("arg")?.expect("FieldSelect has an arg");
+        let arg = self.required_node("arg")?;
         let fieldnum = self.read_i32("fieldnum") as i16;
         let resulttype = self.read_u32("resulttype");
         let resulttypmod = self.read_i32("resulttypmod");
@@ -1246,7 +1271,7 @@ impl<'a, 'mcx> Reader<'a, 'mcx> {
 
     fn read_field_store(&mut self) -> PgResult<Node<'mcx>> {
         let mcx = self.mcx;
-        let arg = self.read_node("arg")?.expect("FieldStore has an arg");
+        let arg = self.required_node("arg")?;
         let newvals = self.read_node_list("newvals")?;
         let fieldnums = self.read_int_list("fieldnums")?;
         let resulttype = self.read_u32("resulttype");
@@ -1264,9 +1289,9 @@ impl<'a, 'mcx> Reader<'a, 'mcx> {
     fn read_merge_action(&mut self) -> PgResult<Node<'mcx>> {
         let mcx = self.mcx;
         let mut m = Node::build::<MergeAction>(mcx)?;
-        m.matchKind = merge_match_kind(self.read_u32("matchKind"));
-        m.commandType = cmd_type(self.read_u32("commandType"));
-        m.r#override = overriding_kind(self.read_u32("override"));
+        m.matchKind = merge_match_kind(self.read_u32("matchKind"))?;
+        m.commandType = cmd_type(self.read_u32("commandType"))?;
+        m.r#override = overriding_kind(self.read_u32("override"))?;
         m.qual = self.read_node("qual")?;
         m.targetList = self.read_node_list("targetList")?;
         m.updateColnos = self.read_int_list("updateColnos")?;
@@ -1275,7 +1300,7 @@ impl<'a, 'mcx> Reader<'a, 'mcx> {
 
     fn read_collate_expr(&mut self) -> PgResult<Node<'mcx>> {
         let mcx = self.mcx;
-        let arg = self.read_node("arg")?.expect("CollateExpr has an arg");
+        let arg = self.required_node("arg")?;
         let collOid = self.read_u32("collOid");
         let location = self.read_location("location");
         Node::mk(
@@ -1302,8 +1327,8 @@ impl<'a, 'mcx> Reader<'a, 'mcx> {
     fn read_query(&mut self) -> PgResult<Node<'mcx>> {
         let mcx = self.mcx;
         let mut q = Node::build::<Query>(mcx)?;
-        q.commandType = cmd_type(self.read_u32("commandType"));
-        q.querySource = query_source(self.read_u32("querySource"));
+        q.commandType = cmd_type(self.read_u32("commandType"))?;
+        q.querySource = query_source(self.read_u32("querySource"))?;
         q.queryId = 0;
         q.canSetTag = self.read_bool("canSetTag");
         q.utilityStmt = self.read_node("utilityStmt")?;
@@ -1324,13 +1349,16 @@ impl<'a, 'mcx> Reader<'a, 'mcx> {
         q.rteperminfos = self.read_node_list("rteperminfos")?;
         q.jointree = match self.read_node("jointree")? {
             None => None,
-            Some(n) => Some(n.as_from_expr().expect("jointree is a FromExpr")),
+            Some(n) => Some(
+                n.as_from_expr()
+                    .ok_or_else(|| elog("jointree is not a FromExpr".into()))?,
+            ),
         };
         q.mergeActionList = self.read_node_list("mergeActionList")?;
         q.mergeTargetRelation = self.read_i32("mergeTargetRelation");
         q.mergeJoinCondition = self.read_node("mergeJoinCondition")?;
         q.targetList = self.read_node_list("targetList")?;
-        q.r#override = overriding_kind(self.read_u32("override"));
+        q.r#override = overriding_kind(self.read_u32("override"))?;
         q.onConflict = self.read_node("onConflict")?;
         q.returningOldAlias = self.read_str("returningOldAlias")?;
         q.returningNewAlias = self.read_str("returningNewAlias")?;
@@ -1344,7 +1372,7 @@ impl<'a, 'mcx> Reader<'a, 'mcx> {
         q.sortClause = self.read_node_list("sortClause")?;
         q.limitOffset = self.read_node("limitOffset")?;
         q.limitCount = self.read_node("limitCount")?;
-        q.limitOption = limit_option(self.read_u32("limitOption"));
+        q.limitOption = limit_option(self.read_u32("limitOption"))?;
         q.rowMarks = self.read_node_list("rowMarks")?;
         q.setOperations = self.read_node("setOperations")?;
         q.constraintDeps = self.read_oid_list("constraintDeps")?;
@@ -1375,7 +1403,10 @@ impl<'a, 'mcx> Reader<'a, 'mcx> {
             RTEKind::RTE_SUBQUERY => {
                 rte.subquery = match self.read_node("subquery")? {
                     None => None,
-                    Some(n) => Some(n.as_query().expect("subquery is a Query")),
+                    Some(n) => Some(
+                        n.as_query()
+                            .ok_or_else(|| elog("subquery is not a Query".into()))?,
+                    ),
                 };
                 rte.security_barrier = self.read_bool("security_barrier");
                 rte.relid = self.read_u32("relid");
@@ -1388,7 +1419,7 @@ impl<'a, 'mcx> Reader<'a, 'mcx> {
                 rte.groupexprs = self.read_node_list("groupexprs")?;
             }
             RTEKind::RTE_JOIN => {
-                rte.jointype = join_type(self.read_u32("jointype"));
+                rte.jointype = join_type(self.read_u32("jointype"))?;
                 rte.joinmergedcols = self.read_i32("joinmergedcols");
                 rte.joinaliasvars = self.read_node_list("joinaliasvars")?;
                 rte.joinleftcols = self.read_int_list("joinleftcols")?;
@@ -1445,7 +1476,11 @@ impl<'a, 'mcx> Reader<'a, 'mcx> {
     fn read_alias_ref(&mut self, name: &str) -> PgResult<Option<&'mcx Alias<'mcx>>> {
         match self.read_node(name)? {
             None => Ok(None),
-            Some(n) => Ok(Some(n.as_alias().expect("Alias field"))),
+            Some(n) => {
+                Ok(Some(n.as_alias().ok_or_else(|| {
+                    elog(format!("{name} is not an Alias node"))
+                })?))
+            }
         }
     }
 
@@ -1479,10 +1514,10 @@ impl<'a, 'mcx> Reader<'a, 'mcx> {
     }
 
     fn read_join_expr(&mut self) -> PgResult<Node<'mcx>> {
-        let jointype = join_type(self.read_u32("jointype"));
+        let jointype = join_type(self.read_u32("jointype"))?;
         let isNatural = self.read_bool("isNatural");
-        let larg = self.read_node("larg")?.expect("JoinExpr has a larg");
-        let rarg = self.read_node("rarg")?.expect("JoinExpr has a rarg");
+        let larg = self.required_node("larg")?;
+        let rarg = self.required_node("rarg")?;
         let usingClause = self.read_node_list("usingClause")?;
         let join_using_alias = self.read_alias_ref("join_using_alias")?;
         let quals = self.read_node("quals")?;
@@ -1526,7 +1561,7 @@ impl<'a, 'mcx> Reader<'a, 'mcx> {
 
     fn read_target_entry(&mut self) -> PgResult<Node<'mcx>> {
         let mcx = self.mcx;
-        let expr = self.read_node("expr")?.expect("TargetEntry has an expr");
+        let expr = self.required_node("expr")?;
         let te = TargetEntry {
             expr,
             resno: self.read_i32("resno") as i16,
@@ -1549,7 +1584,7 @@ impl<'a, 'mcx> Reader<'a, 'mcx> {
         v.varcollid = self.read_u32("varcollid");
         v.varnullingrels = self.read_bitmapset("varnullingrels")?;
         v.varlevelsup = self.read_u32("varlevelsup");
-        v.varreturningtype = var_returning_type(self.read_u32("varreturningtype"));
+        v.varreturningtype = var_returning_type(self.read_u32("varreturningtype"))?;
         v.varnosyn = self.read_u32("varnosyn");
         v.varattnosyn = self.read_i32("varattnosyn") as i16;
         v.location = self.read_location("location");
@@ -1609,7 +1644,7 @@ impl<'a, 'mcx> Reader<'a, 'mcx> {
             -1 => types_nodes::rawnodes::PartitionRangeDatumKind::Minvalue,
             0 => types_nodes::rawnodes::PartitionRangeDatumKind::Value,
             1 => types_nodes::rawnodes::PartitionRangeDatumKind::Maxvalue,
-            k => panic!("_readPartitionRangeDatum: bad kind {k}"),
+            k => return Err(elog(format!("_readPartitionRangeDatum: bad kind {k}"))),
         };
         d.value = self.read_node("value")?;
         d.location = self.read_location("location");
@@ -1637,7 +1672,7 @@ impl<'a, 'mcx> Reader<'a, 'mcx> {
         f.funcresulttype = self.read_u32("funcresulttype");
         f.funcretset = self.read_bool("funcretset");
         f.funcvariadic = self.read_bool("funcvariadic");
-        f.funcformat = coercion_form(self.read_u32("funcformat"));
+        f.funcformat = coercion_form(self.read_u32("funcformat"))?;
         f.funccollid = self.read_u32("funccollid");
         f.inputcollid = self.read_u32("inputcollid");
         f.args = self.read_node_list("args")?;
@@ -1679,7 +1714,11 @@ impl<'a, 'mcx> Reader<'a, 'mcx> {
             12 => Op::SVFOP_SESSION_USER,
             13 => Op::SVFOP_CURRENT_CATALOG,
             14 => Op::SVFOP_CURRENT_SCHEMA,
-            other => panic!("_readSQLValueFunction (readfuncs.c): bad op {other}"),
+            other => {
+                return Err(elog(format!(
+                    "_readSQLValueFunction (readfuncs.c): bad op {other}"
+                )));
+            }
         };
         let svf = SQLValueFunction {
             op,
@@ -1691,19 +1730,19 @@ impl<'a, 'mcx> Reader<'a, 'mcx> {
     }
 
     fn read_coerce_via_io(&mut self) -> PgResult<Node<'mcx>> {
-        let arg = self.read_node("arg")?.expect("CoerceViaIO has an arg");
+        let arg = self.required_node("arg")?;
         let c = types_nodes::primnodes::CoerceViaIO {
             arg,
             resulttype: self.read_u32("resulttype"),
             resultcollid: self.read_u32("resultcollid"),
-            coerceformat: coercion_form(self.read_u32("coerceformat")),
+            coerceformat: coercion_form(self.read_u32("coerceformat"))?,
             location: self.read_location("location"),
         };
         Node::mk(self.mcx, c)
     }
 
     fn read_array_coerce_expr(&mut self) -> PgResult<Node<'mcx>> {
-        let arg = self.read_node("arg")?.expect("ArrayCoerceExpr has an arg");
+        let arg = self.required_node("arg")?;
         let elemexpr = self.read_node("elemexpr")?;
         let a = types_nodes::ArrayCoerceExpr {
             arg,
@@ -1711,29 +1750,25 @@ impl<'a, 'mcx> Reader<'a, 'mcx> {
             resulttype: self.read_u32("resulttype"),
             resulttypmod: self.read_i32("resulttypmod"),
             resultcollid: self.read_u32("resultcollid"),
-            coerceformat: coercion_form(self.read_u32("coerceformat")),
+            coerceformat: coercion_form(self.read_u32("coerceformat"))?,
             location: self.read_location("location"),
         };
         Node::mk(self.mcx, a)
     }
 
     fn read_convert_rowtype_expr(&mut self) -> PgResult<Node<'mcx>> {
-        let arg = self
-            .read_node("arg")?
-            .expect("ConvertRowtypeExpr has an arg");
+        let arg = self.required_node("arg")?;
         let c = types_nodes::ConvertRowtypeExpr {
             arg,
             resulttype: self.read_u32("resulttype"),
-            convertformat: coercion_form(self.read_u32("convertformat")),
+            convertformat: coercion_form(self.read_u32("convertformat"))?,
             location: self.read_location("location"),
         };
         Node::mk(self.mcx, c)
     }
 
     fn read_place_holder_var(&mut self) -> PgResult<Node<'mcx>> {
-        let phexpr = self
-            .read_node("phexpr")?
-            .expect("PlaceHolderVar has a phexpr");
+        let phexpr = self.required_node("phexpr")?;
         let phv = types_nodes::primnodes::PlaceHolderVar {
             phexpr,
             phrels: self.read_bitmapset("phrels")?,
@@ -1745,26 +1780,26 @@ impl<'a, 'mcx> Reader<'a, 'mcx> {
     }
 
     fn read_relabel_type(&mut self) -> PgResult<Node<'mcx>> {
-        let arg = self.read_node("arg")?.expect("RelabelType has an arg");
+        let arg = self.required_node("arg")?;
         let r = RelabelType {
             arg,
             resulttype: self.read_u32("resulttype"),
             resulttypmod: self.read_i32("resulttypmod"),
             resultcollid: self.read_u32("resultcollid"),
-            relabelformat: coercion_form(self.read_u32("relabelformat")),
+            relabelformat: coercion_form(self.read_u32("relabelformat"))?,
             location: self.read_location("location"),
         };
         Node::mk(self.mcx, r)
     }
 
     fn read_coerce_to_domain(&mut self) -> PgResult<Node<'mcx>> {
-        let arg = self.read_node("arg")?.expect("CoerceToDomain has an arg");
+        let arg = self.required_node("arg")?;
         let c = types_nodes::CoerceToDomain {
             arg,
             resulttype: self.read_u32("resulttype"),
             resulttypmod: self.read_i32("resulttypmod"),
             resultcollid: self.read_u32("resultcollid"),
-            coercionformat: coercion_form(self.read_u32("coercionformat")),
+            coercionformat: coercion_form(self.read_u32("coercionformat"))?,
             location: self.read_location("location"),
         };
         Node::mk(self.mcx, c)
@@ -1787,7 +1822,7 @@ impl<'a, 'mcx> Reader<'a, 'mcx> {
             nulltesttype: match self.read_u32("nulltesttype") {
                 0 => NullTestType::IS_NULL,
                 1 => NullTestType::IS_NOT_NULL,
-                other => panic!("readfuncs.c: bad NullTestType {other}"),
+                other => return Err(elog(format!("readfuncs.c: bad NullTestType {other}"))),
             },
             argisrow: self.read_bool("argisrow"),
             location: self.read_location("location"),
@@ -1811,7 +1846,7 @@ impl<'a, 'mcx> Reader<'a, 'mcx> {
             2 => types_nodes::parsenodes::GroupingSetKind::GROUPING_SET_ROLLUP,
             3 => types_nodes::parsenodes::GroupingSetKind::GROUPING_SET_CUBE,
             4 => types_nodes::parsenodes::GroupingSetKind::GROUPING_SET_SETS,
-            other => panic!("unrecognized GroupingSetKind: {other}"),
+            other => return Err(elog(format!("unrecognized GroupingSetKind: {other}"))),
         };
         // SIMPLE content is stored as C's int list; keep Integer nodes in
         // memory (parse-side shape).
@@ -1833,7 +1868,7 @@ impl<'a, 'mcx> Reader<'a, 'mcx> {
                 first = false;
                 let elem = self
                     .node_read_token(tok)?
-                    .expect("nodeRead: <> is not a valid list element here");
+                    .ok_or_else(|| elog("nodeRead: <> is not a valid list element here".into()))?;
                 content.lappend(self.mcx, elem)?;
             }
         }
@@ -1867,7 +1902,7 @@ impl<'a, 'mcx> Reader<'a, 'mcx> {
                 3 => types_nodes::parsenodes::WCOKind::WCO_RLS_CONFLICT_CHECK,
                 4 => types_nodes::parsenodes::WCOKind::WCO_RLS_MERGE_UPDATE_CHECK,
                 5 => types_nodes::parsenodes::WCOKind::WCO_RLS_MERGE_DELETE_CHECK,
-                other => panic!("readfuncs.c: bad WCOKind {other}"),
+                other => return Err(elog(format!("readfuncs.c: bad WCOKind {other}"))),
             },
             relname: self.read_str("relname")?,
             polname: self.read_str("polname")?,
@@ -1886,13 +1921,13 @@ impl<'a, 'mcx> Reader<'a, 'mcx> {
                 2 => types_nodes::nodes_enums::LockClauseStrength::LCS_FORSHARE,
                 3 => types_nodes::nodes_enums::LockClauseStrength::LCS_FORNOKEYUPDATE,
                 4 => types_nodes::nodes_enums::LockClauseStrength::LCS_FORUPDATE,
-                other => panic!("readfuncs.c: bad LockClauseStrength {other}"),
+                other => return Err(elog(format!("readfuncs.c: bad LockClauseStrength {other}"))),
             },
             waitPolicy: match self.read_u32("waitPolicy") {
                 0 => types_nodes::nodes_enums::LockWaitPolicy::LockWaitBlock,
                 1 => types_nodes::nodes_enums::LockWaitPolicy::LockWaitSkip,
                 2 => types_nodes::nodes_enums::LockWaitPolicy::LockWaitError,
-                other => panic!("readfuncs.c: bad LockWaitPolicy {other}"),
+                other => return Err(elog(format!("readfuncs.c: bad LockWaitPolicy {other}"))),
             },
             pushedDown: self.read_bool("pushedDown"),
         };
@@ -1902,7 +1937,7 @@ impl<'a, 'mcx> Reader<'a, 'mcx> {
     fn read_set_operation_stmt(&mut self) -> PgResult<Node<'mcx>> {
         let mcx = self.mcx;
         let mut s = Node::build::<SetOperationStmt>(mcx)?;
-        s.op = set_operation(self.read_u32("op"));
+        s.op = set_operation(self.read_u32("op"))?;
         s.all = self.read_bool("all");
         s.larg = self.read_node("larg")?;
         s.rarg = self.read_node("rarg")?;
@@ -2008,7 +2043,7 @@ impl<'a, 'mcx> Reader<'a, 'mcx> {
         m.op = match self.read_u32("op") {
             0 => MinMaxOp::IS_GREATEST,
             1 => MinMaxOp::IS_LEAST,
-            other => panic!("readfuncs.c: bad MinMaxOp {other}"),
+            other => return Err(elog(format!("readfuncs.c: bad MinMaxOp {other}"))),
         };
         m.args = self.read_node_list("args")?;
         m.location = self.read_location("location");
@@ -2027,13 +2062,13 @@ impl<'a, 'mcx> Reader<'a, 'mcx> {
             5 => XmlExprOp::IS_XMLROOT,
             6 => XmlExprOp::IS_XMLSERIALIZE,
             7 => XmlExprOp::IS_DOCUMENT,
-            other => panic!("readfuncs.c: bad XmlExprOp {other}"),
+            other => return Err(elog(format!("readfuncs.c: bad XmlExprOp {other}"))),
         };
         x.name = self.read_str("name")?;
         x.named_args = self.read_node_list("named_args")?;
         x.arg_names = self.read_node_list("arg_names")?;
         x.args = self.read_node_list("args")?;
-        x.xmloption = xml_option_type(self.read_u32("xmloption"));
+        x.xmloption = xml_option_type(self.read_u32("xmloption"))?;
         x.indent = self.read_bool("indent");
         x.r#type = self.read_u32("type");
         x.typmod = self.read_i32("typmod");
@@ -2047,7 +2082,7 @@ impl<'a, 'mcx> Reader<'a, 'mcx> {
         tf.functype = match self.read_u32("functype") {
             0 => TableFuncType::TFT_XMLTABLE,
             1 => TableFuncType::TFT_JSON_TABLE,
-            other => panic!("readfuncs.c: bad TableFuncType {other}"),
+            other => return Err(elog(format!("readfuncs.c: bad TableFuncType {other}"))),
         };
         tf.ns_uris = self.read_node_list("ns_uris")?;
         tf.ns_names = self.read_opt_node_list("ns_names")?;
@@ -2110,13 +2145,11 @@ impl<'a, 'mcx> Reader<'a, 'mcx> {
     }
 
     fn read_sub_link(&mut self) -> PgResult<Node<'mcx>> {
-        let subLinkType = sub_link_type(self.read_u32("subLinkType"));
+        let subLinkType = sub_link_type(self.read_u32("subLinkType"))?;
         let subLinkId = self.read_i32("subLinkId");
         let testexpr = self.read_node("testexpr")?;
         let operName = self.read_node_list("operName")?;
-        let subselect = self
-            .read_node("subselect")?
-            .expect("SubLink has a subselect");
+        let subselect = self.required_node("subselect")?;
         let location = self.read_location("location");
         Node::mk(
             self.mcx,
@@ -2132,7 +2165,7 @@ impl<'a, 'mcx> Reader<'a, 'mcx> {
     }
 
     fn read_sub_plan(&mut self) -> PgResult<Node<'mcx>> {
-        let subLinkType = sub_link_type(self.read_u32("subLinkType"));
+        let subLinkType = sub_link_type(self.read_u32("subLinkType"))?;
         let testexpr = self.read_node("testexpr")?;
         let paramIds = self.read_int_list("paramIds")?;
         let plan_id = self.read_i32("plan_id");
@@ -2186,7 +2219,7 @@ impl<'a, 'mcx> Reader<'a, 'mcx> {
                 1 => ParamKind::PARAM_EXEC,
                 2 => ParamKind::PARAM_SUBLINK,
                 3 => ParamKind::PARAM_MULTIEXPR,
-                other => panic!("readfuncs.c: bad ParamKind {other}"),
+                other => return Err(elog(format!("readfuncs.c: bad ParamKind {other}"))),
             },
             paramid: self.read_i32("paramid"),
             paramtype: self.read_u32("paramtype"),
@@ -2285,9 +2318,9 @@ fn json_encoding(v: u32) -> types_nodes::primnodes::JsonEncoding {
     }
 }
 
-fn json_ctor_type(v: u32) -> types_nodes::JsonConstructorType {
+fn json_ctor_type(v: u32) -> PgResult<types_nodes::JsonConstructorType> {
     use types_nodes::JsonConstructorType::*;
-    match v {
+    Ok(match v {
         1 => JSCTOR_JSON_OBJECT,
         2 => JSCTOR_JSON_ARRAY,
         3 => JSCTOR_JSON_OBJECTAGG,
@@ -2295,8 +2328,12 @@ fn json_ctor_type(v: u32) -> types_nodes::JsonConstructorType {
         5 => JSCTOR_JSON_PARSE,
         6 => JSCTOR_JSON_SCALAR,
         7 => JSCTOR_JSON_SERIALIZE,
-        other => panic!("readfuncs.c: bad JsonConstructorType {other}"),
-    }
+        other => {
+            return Err(elog(format!(
+                "readfuncs.c: bad JsonConstructorType {other}"
+            )));
+        }
+    })
 }
 
 fn json_value_type(v: u32) -> types_nodes::JsonValueType {
@@ -2344,21 +2381,21 @@ fn json_wrapper(v: u32) -> types_nodes::JsonWrapper {
     }
 }
 
-fn bool_test_type(v: u32) -> types_nodes::primnodes::BoolTestType {
+fn bool_test_type(v: u32) -> PgResult<types_nodes::primnodes::BoolTestType> {
     use types_nodes::primnodes::BoolTestType::*;
-    match v {
+    Ok(match v {
         0 => IS_TRUE,
         1 => IS_NOT_TRUE,
         2 => IS_FALSE,
         3 => IS_NOT_FALSE,
         4 => IS_UNKNOWN,
         5 => IS_NOT_UNKNOWN,
-        other => panic!("readfuncs.c: bad BoolTestType {other}"),
-    }
+        other => return Err(elog(format!("readfuncs.c: bad BoolTestType {other}"))),
+    })
 }
 
-fn cmd_type(v: u32) -> CmdType {
-    match v {
+fn cmd_type(v: u32) -> PgResult<CmdType> {
+    Ok(match v {
         0 => CmdType::CMD_UNKNOWN,
         1 => CmdType::CMD_SELECT,
         2 => CmdType::CMD_UPDATE,
@@ -2367,27 +2404,27 @@ fn cmd_type(v: u32) -> CmdType {
         5 => CmdType::CMD_MERGE,
         6 => CmdType::CMD_UTILITY,
         7 => CmdType::CMD_NOTHING,
-        other => panic!("readfuncs.c: bad CmdType {other}"),
-    }
+        other => return Err(elog(format!("readfuncs.c: bad CmdType {other}"))),
+    })
 }
 
-fn query_source(v: u32) -> QuerySource {
-    match v {
+fn query_source(v: u32) -> PgResult<QuerySource> {
+    Ok(match v {
         0 => QuerySource::QSRC_ORIGINAL,
         1 => QuerySource::QSRC_PARSER,
         2 => QuerySource::QSRC_INSTEAD_RULE,
         3 => QuerySource::QSRC_QUAL_INSTEAD_RULE,
         4 => QuerySource::QSRC_NON_INSTEAD_RULE,
-        other => panic!("readfuncs.c: bad QuerySource {other}"),
-    }
+        other => return Err(elog(format!("readfuncs.c: bad QuerySource {other}"))),
+    })
 }
 
-fn xml_option_type(v: u32) -> XmlOptionType {
-    match v {
+fn xml_option_type(v: u32) -> PgResult<XmlOptionType> {
+    Ok(match v {
         0 => XmlOptionType::XMLOPTION_DOCUMENT,
         1 => XmlOptionType::XMLOPTION_CONTENT,
-        other => panic!("readfuncs.c: bad XmlOptionType {other}"),
-    }
+        other => return Err(elog(format!("readfuncs.c: bad XmlOptionType {other}"))),
+    })
 }
 
 // _readRangeTblEntry (readfuncs.c): elog(ERROR, "unrecognized RTE kind: %d").
@@ -2407,8 +2444,8 @@ fn rte_kind(v: i32) -> PgResult<RTEKind> {
     })
 }
 
-fn join_type(v: u32) -> JoinType {
-    match v {
+fn join_type(v: u32) -> PgResult<JoinType> {
+    Ok(match v {
         0 => JoinType::JOIN_INNER,
         1 => JoinType::JOIN_LEFT,
         2 => JoinType::JOIN_FULL,
@@ -2419,57 +2456,57 @@ fn join_type(v: u32) -> JoinType {
         7 => JoinType::JOIN_RIGHT_ANTI,
         8 => JoinType::JOIN_UNIQUE_OUTER,
         9 => JoinType::JOIN_UNIQUE_INNER,
-        other => panic!("readfuncs.c: bad JoinType {other}"),
-    }
+        other => return Err(elog(format!("readfuncs.c: bad JoinType {other}"))),
+    })
 }
 
-fn overriding_kind(v: u32) -> OverridingKind {
-    match v {
+fn overriding_kind(v: u32) -> PgResult<OverridingKind> {
+    Ok(match v {
         0 => OverridingKind::OVERRIDING_NOT_SET,
         1 => OverridingKind::OVERRIDING_USER_VALUE,
         2 => OverridingKind::OVERRIDING_SYSTEM_VALUE,
-        other => panic!("readfuncs.c: bad OverridingKind {other}"),
-    }
+        other => return Err(elog(format!("readfuncs.c: bad OverridingKind {other}"))),
+    })
 }
 
-fn merge_match_kind(v: u32) -> MergeMatchKind {
-    match v {
+fn merge_match_kind(v: u32) -> PgResult<MergeMatchKind> {
+    Ok(match v {
         0 => MergeMatchKind::MERGE_WHEN_MATCHED,
         1 => MergeMatchKind::MERGE_WHEN_NOT_MATCHED_BY_SOURCE,
         2 => MergeMatchKind::MERGE_WHEN_NOT_MATCHED_BY_TARGET,
-        other => panic!("readfuncs.c: bad MergeMatchKind {other}"),
-    }
+        other => return Err(elog(format!("readfuncs.c: bad MergeMatchKind {other}"))),
+    })
 }
 
-fn cte_materialize(v: u32) -> CTEMaterialize {
-    match v {
+fn cte_materialize(v: u32) -> PgResult<CTEMaterialize> {
+    Ok(match v {
         0 => CTEMaterialize::CTEMaterializeDefault,
         1 => CTEMaterialize::CTEMaterializeAlways,
         2 => CTEMaterialize::CTEMaterializeNever,
-        other => panic!("readfuncs.c: bad CTEMaterialize {other}"),
-    }
+        other => return Err(elog(format!("readfuncs.c: bad CTEMaterialize {other}"))),
+    })
 }
 
-fn limit_option(v: u32) -> LimitOption {
-    match v {
+fn limit_option(v: u32) -> PgResult<LimitOption> {
+    Ok(match v {
         0 => LimitOption::LIMIT_OPTION_COUNT,
         1 => LimitOption::LIMIT_OPTION_WITH_TIES,
-        other => panic!("readfuncs.c: bad LimitOption {other}"),
-    }
+        other => return Err(elog(format!("readfuncs.c: bad LimitOption {other}"))),
+    })
 }
 
-fn set_operation(v: u32) -> SetOperation {
-    match v {
+fn set_operation(v: u32) -> PgResult<SetOperation> {
+    Ok(match v {
         0 => SetOperation::SETOP_NONE,
         1 => SetOperation::SETOP_UNION,
         2 => SetOperation::SETOP_INTERSECT,
         3 => SetOperation::SETOP_EXCEPT,
-        other => panic!("readfuncs.c: bad SetOperation {other}"),
-    }
+        other => return Err(elog(format!("readfuncs.c: bad SetOperation {other}"))),
+    })
 }
 
-fn sub_link_type(v: u32) -> SubLinkType {
-    match v {
+fn sub_link_type(v: u32) -> PgResult<SubLinkType> {
+    Ok(match v {
         0 => SubLinkType::EXISTS_SUBLINK,
         1 => SubLinkType::ALL_SUBLINK,
         2 => SubLinkType::ANY_SUBLINK,
@@ -2478,35 +2515,35 @@ fn sub_link_type(v: u32) -> SubLinkType {
         5 => SubLinkType::MULTIEXPR_SUBLINK,
         6 => SubLinkType::ARRAY_SUBLINK,
         7 => SubLinkType::CTE_SUBLINK,
-        other => panic!("readfuncs.c: bad SubLinkType {other}"),
-    }
+        other => return Err(elog(format!("readfuncs.c: bad SubLinkType {other}"))),
+    })
 }
 
-fn on_conflict_action(v: u32) -> types_nodes::primnodes::OnConflictAction {
+fn on_conflict_action(v: u32) -> PgResult<types_nodes::primnodes::OnConflictAction> {
     use types_nodes::primnodes::OnConflictAction as A;
-    match v {
+    Ok(match v {
         0 => A::ONCONFLICT_NONE,
         1 => A::ONCONFLICT_NOTHING,
         2 => A::ONCONFLICT_UPDATE,
-        other => panic!("readfuncs.c: bad OnConflictAction {other}"),
-    }
+        other => return Err(elog(format!("readfuncs.c: bad OnConflictAction {other}"))),
+    })
 }
 
-fn var_returning_type(v: u32) -> VarReturningType {
-    match v {
+fn var_returning_type(v: u32) -> PgResult<VarReturningType> {
+    Ok(match v {
         0 => VarReturningType::VAR_RETURNING_DEFAULT,
         1 => VarReturningType::VAR_RETURNING_OLD,
         2 => VarReturningType::VAR_RETURNING_NEW,
-        other => panic!("readfuncs.c: bad VarReturningType {other}"),
-    }
+        other => return Err(elog(format!("readfuncs.c: bad VarReturningType {other}"))),
+    })
 }
 
-fn coercion_form(v: u32) -> CoercionForm {
-    match v {
+fn coercion_form(v: u32) -> PgResult<CoercionForm> {
+    Ok(match v {
         0 => CoercionForm::COERCE_EXPLICIT_CALL,
         1 => CoercionForm::COERCE_EXPLICIT_CAST,
         2 => CoercionForm::COERCE_IMPLICIT_CAST,
         3 => CoercionForm::COERCE_SQL_SYNTAX,
-        other => panic!("readfuncs.c: bad CoercionForm {other}"),
-    }
+        other => return Err(elog(format!("readfuncs.c: bad CoercionForm {other}"))),
+    })
 }

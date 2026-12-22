@@ -198,10 +198,10 @@ fn emit_leaf<'mcx>(
 ) -> PgResult<()> {
     match leaf {
         Leaf::Text(s) => {
-            state.push_value(JsonbValue::String(mcx::slice_in(mcx, s)?.leak()));
+            state.push_value(JsonbValue::String(mcx::slice_in(mcx, s)?.leak()))?;
         }
         Leaf::Uuid(buf) => {
-            state.push_value(JsonbValue::String(mcx::slice_in(mcx, &buf[..])?.leak()));
+            state.push_value(JsonbValue::String(mcx::slice_in(mcx, &buf[..])?.leak()))?;
         }
         Leaf::NumericFs { packed, scale } => {
             // Byte-identical to the original embedded image by the A6b
@@ -209,15 +209,15 @@ fn emit_leaf<'mcx>(
             let image = fixed_scale_unpack(*packed, *scale)?;
             state.push_value(JsonbValue::Numeric(
                 mcx::slice_in(mcx, image.as_bytes())?.leak(),
-            ));
+            ))?;
         }
-        Leaf::Bool(b) => state.push_value(JsonbValue::Bool(*b)),
+        Leaf::Bool(b) => state.push_value(JsonbValue::Bool(*b))?,
         Leaf::ResidualImage(image) => {
             let payload = &image[4..];
             if container_is_scalar(payload) {
                 // Raw-scalar wrap: unwrap back to the bare scalar.
                 let item = extract_scalar(payload).expect("stored scalar wrap");
-                state.push_value(item_to_value(mcx, item)?);
+                state.push_value(item_to_value(mcx, item)?)?;
             } else {
                 emit_container(mcx, state, payload)?;
             }
@@ -244,7 +244,7 @@ fn emit_container<'mcx>(
             let vi = i + n;
             match fill_item(c, vi, base_off, get_jsonb_offset(c, vi)) {
                 JsonbItem::Binary(child) => emit_container(mcx, state, child)?,
-                scalar => state.push_value(item_to_value(mcx, scalar)?),
+                scalar => state.push_value(item_to_value(mcx, scalar)?)?,
             }
         }
         state.end_object()?;

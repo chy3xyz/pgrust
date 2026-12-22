@@ -8,10 +8,10 @@ use mcx::{Mcx, PgVec};
 use types_core::catalog::RELPERSISTENCE_TEMP;
 use types_core::{AttrNumber, InvalidOid, Oid, RELATION_RELATION_ID};
 use types_error::{
-    PgError, PgResult, DEBUG1, ERRCODE_COLLATION_MISMATCH, ERRCODE_DATATYPE_MISMATCH,
-    ERRCODE_DUPLICATE_TABLE, ERRCODE_FEATURE_NOT_SUPPORTED, ERRCODE_INVALID_OBJECT_DEFINITION,
-    ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE, ERRCODE_PROGRAM_LIMIT_EXCEEDED,
-    ERRCODE_UNDEFINED_TABLE, ERRCODE_WRONG_OBJECT_TYPE, ERROR,
+    PgError, PgResult, DEBUG1, ERRCODE_CHARACTER_NOT_IN_REPERTOIRE, ERRCODE_COLLATION_MISMATCH,
+    ERRCODE_DATATYPE_MISMATCH, ERRCODE_DUPLICATE_TABLE, ERRCODE_FEATURE_NOT_SUPPORTED,
+    ERRCODE_INVALID_OBJECT_DEFINITION, ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE,
+    ERRCODE_PROGRAM_LIMIT_EXCEEDED, ERRCODE_UNDEFINED_TABLE, ERRCODE_WRONG_OBJECT_TYPE, ERROR,
 };
 use types_nodes::list::NodeList;
 use types_nodes::rawnodes::{PartitionBoundSpec, PartitionCmd};
@@ -79,8 +79,12 @@ fn text_datum_str<'mcx>(mcx: Mcx<'mcx>, d: Datum) -> PgResult<mcx::PgString<'mcx
     // readable through its varsize_any extent.
     let image = unsafe { std::slice::from_raw_parts(p, types_tuple::varatt::varsize_any(p)) };
     let payload = varlena::open_image(mcx, image)?;
-    let st =
-        core::str::from_utf8(payload.as_bytes()).unwrap_or_else(|_| panic!("non-UTF-8 text datum"));
+    let st = core::str::from_utf8(payload.as_bytes()).map_err(|_| {
+        Box::new(
+            PgError::error("non-UTF-8 text datum".to_string())
+                .with_sqlstate(ERRCODE_CHARACTER_NOT_IN_REPERTOIRE),
+        )
+    })?;
     mcx::PgString::from_str_in(st, mcx)
 }
 

@@ -104,6 +104,13 @@ pub(crate) fn cache_lookup_failed(kind: &str, oid: types_core::Oid) -> Box<types
     )))
 }
 
+#[track_caller]
+#[cold]
+#[inline(never)]
+pub(crate) fn internal_error(msg: impl Into<String>) -> Box<types_error::PgError> {
+    Box::new(types_error::PgError::error(msg.into()))
+}
+
 const PROPARALLEL_UNSAFE: i8 = b'u' as i8;
 
 const PGJIT_PERFORM: i32 = 1 << 0;

@@ -122,7 +122,7 @@ fn to_jsonb_common(fcinfo: &mut Fcinfo, loose: bool) -> PgResult<Datum> {
                 JsonbValue::String(mcx::slice_in(mcx, val)?.leak())
             }
         };
-        ps.push_value(v);
+        ps.push_value(v)?;
     }
     let root = ps
         .end_object()?

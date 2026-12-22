@@ -105,7 +105,9 @@ pub fn iterate_jsonb_values(
             WjbToken::Key => {
                 if flags & JTI_KEY != 0 {
                     let JsonbItem::String(s) = v else {
-                        panic!("unexpected jsonb type as object key");
+                        return Err(Box::new(PgError::error(
+                            "unexpected jsonb type as object key",
+                        )));
                     };
                     action(s)?;
                 }
@@ -219,7 +221,7 @@ pub fn transform_jsonb_string_values<'mcx>(
             _ => ps.push(t, v)?,
         }
     }
-    convert_to_jsonb(mcx, &ps.finish())
+    convert_to_jsonb(mcx, &ps.finish()?)
 }
 
 struct TransformSem<'x, 'mcx> {
@@ -229,7 +231,12 @@ struct TransformSem<'x, 'mcx> {
 
 impl<'x, 'mcx> TransformSem<'x, 'mcx> {
     fn sep_unless_last(&mut self, open: u8) -> PgResult<()> {
-        if *self.strval.as_bytes().last().expect("inside a container") != open {
+        let Some(&last) = self.strval.as_bytes().last() else {
+            return Err(Box::new(PgError::error(
+                "json transform: empty output container",
+            )));
+        };
+        if last != open {
             self.strval.append_byte(b',')?;
         }
         Ok(())

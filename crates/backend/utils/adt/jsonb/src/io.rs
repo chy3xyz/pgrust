@@ -50,7 +50,7 @@ impl<'mcx> JsonbInSink<'_, 'mcx, '_> {
         if self.state.in_array() {
             self.state.push_elem(v)?;
         } else {
-            self.state.push_value(v);
+            self.state.push_value(v)?;
         }
         Ok(())
     }
@@ -103,7 +103,9 @@ impl<'mcx> JsonSem<'mcx> for JsonbInSink<'_, 'mcx, '_> {
                 JsonbValue::String(s)
             }
             JsonSemToken::Number(tok) => {
-                let s = core::str::from_utf8(tok).expect("lexer-validated number is ASCII");
+                let s = core::str::from_utf8(tok).map_err(|_| {
+                    Box::new(PgError::error("lexer-validated number token is not ASCII"))
+                })?;
                 match adt_numeric::numeric_in(s, -1, self.escontext.as_deref_mut())? {
                     Some(img) => {
                         JsonbValue::Numeric(mcx::slice_in(self.mcx, img.as_bytes())?.leak())
@@ -144,9 +146,9 @@ pub(crate) fn parse_json_into<'mcx>(
     let result = parse_sem(&mut lex, &mut sink)?;
     match result {
         JsonError::Success => Ok(()),
-        JsonError::SemActionFailed => {
-            panic!("JSON semantic action function did not provide error information")
-        }
+        JsonError::SemActionFailed => Err(Box::new(PgError::error(
+            "JSON semantic action function did not provide error information",
+        ))),
         err => {
             adt_json::errsave_parse_error(err, &lex.lex, None)?;
             unreachable!("hard errsave without escontext returns Err")
@@ -178,7 +180,11 @@ pub fn jsonb_from_cstring<'mcx>(
             // C: json_errsave_error — the action must have recorded a soft error.
             match &escontext {
                 Some(esc) if esc.error_occurred() => return Ok(None),
-                _ => panic!("JSON semantic action function did not provide error information"),
+                _ => {
+                    return Err(Box::new(PgError::error(
+                        "JSON semantic action function did not provide error information",
+                    )));
+                }
             }
         }
         err => {
@@ -188,7 +194,11 @@ pub fn jsonb_from_cstring<'mcx>(
     }
     #[allow(clippy::drop_non_drop)]
     drop(sink);
-    let val = res.expect("parse succeeded without a result");
+    let Some(val) = res else {
+        return Err(Box::new(PgError::error(
+            "JSON parser succeeded without producing a result",
+        )));
+    };
     Ok(Some(convert_to_jsonb(mcx, &val)?))
 }
 
@@ -236,7 +246,7 @@ fn put_escaped_value(
         }
         JsonbItem::Bool(true) => out.append_bytes(b"true"),
         JsonbItem::Bool(false) => out.append_bytes(b"false"),
-        _ => panic!("unknown jsonb scalar type"),
+        _ => Err(Box::new(PgError::error("unknown jsonb scalar type"))),
     }
 }
 
@@ -367,7 +377,11 @@ fn jsonb_to_cstring_worker<'mcx>(
                 out.append_byte(b'}')?;
                 first = false;
             }
-            WjbToken::Value => panic!("unknown jsonb iterator token type"),
+            WjbToken::Value => {
+                return Err(Box::new(PgError::error(
+                    "unknown jsonb iterator token type",
+                )));
+            }
         }
         use_indent = indent;
     }

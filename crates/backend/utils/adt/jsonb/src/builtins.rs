@@ -9,7 +9,7 @@ use crate::getfield::PathResult;
 use datum::Datum;
 use mcx::{Mcx, PgVec};
 use types_core::TEXTOID;
-use types_error::PgResult;
+use types_error::{PgError, PgResult};
 use types_fmgr::{
     cstring_result, varlena_result, FmgrBuiltin, FmgrInfo, FunctionCallInfoBaseData as Fcinfo,
     PackedVarlena,
@@ -90,7 +90,9 @@ pub fn fc_jsonb_in(_flinfo: Option<&mut FmgrInfo>, fcinfo: &mut Fcinfo) -> PgRes
     match d {
         Some(d) => Ok(d),
         None if had_esc => Ok(fcinfo.return_null()),
-        None => panic!("jsonb_in: soft-error escape without an escontext"),
+        None => Err(Box::new(PgError::error(
+            "jsonb_in: soft-error escape without an escontext",
+        ))),
     }
 }
 

@@ -493,7 +493,9 @@ fn remove_useless_results_recurse<'mcx>(
                 }
                 JoinType::JOIN_FULL | JoinType::JOIN_ANTI => {}
                 other => {
-                    panic!("remove_useless_results_recurse (prepjointree.c): join type {other:?}")
+                    return Err(crate::internal_error(format!(
+                        "remove_useless_results_recurse (prepjointree.c): join type {other:?}"
+                    )));
                 }
             }
             if lres.is_none() && rres.is_none() && !slot.changed {
@@ -514,7 +516,9 @@ fn remove_useless_results_recurse<'mcx>(
                 },
             )?))
         }
-        other => panic!("remove_useless_results_recurse (prepjointree.c): {other:?}"),
+        other => Err(crate::internal_error(format!(
+            "remove_useless_results_recurse (prepjointree.c): {other:?}"
+        ))),
     }
 }
 
@@ -543,7 +547,11 @@ pub fn preprocess_rowmarks<'mcx>(run: &mut PlannerRun<'mcx>, parse: &Query<'mcx>
             // re-fetching by mark; identical results unless several source
             // rows join the same rechecked target row.
             CmdType::CMD_UPDATE | CmdType::CMD_DELETE | CmdType::CMD_MERGE => {}
-            other => panic!("preprocess_rowmarks (planner.c): {other:?} rowmarks; M2 DML lane"),
+            other => {
+                return Err(crate::internal_error(format!(
+                    "preprocess_rowmarks (planner.c): {other:?} rowmarks; M2 DML lane"
+                )));
+            }
         }
     }
 
@@ -733,10 +741,10 @@ fn collect_jointree_relids<'mcx>(
             walk(mcx, j.larg, out)?;
             walk(mcx, j.rarg, out)?;
         } else {
-            panic!(
+            return Err(crate::internal_error(format!(
                 "get_relids_in_jointree (prepjointree.c): {:?} jointree node",
                 node.node_tag()
-            );
+            )));
         }
         Ok(())
     }

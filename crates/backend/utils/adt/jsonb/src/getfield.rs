@@ -10,7 +10,7 @@ use crate::io::jsonb_to_cstring_into;
 use adt_numeric::Num;
 use mcx::{Mcx, PgVec};
 use stringinfo::StringInfo;
-use types_error::PgResult;
+use types_error::{PgError, PgResult};
 
 /// C: JsonbValueAsText. None = SQL NULL (jbvNull).
 pub fn value_as_text<'mcx>(
@@ -33,7 +33,7 @@ pub fn value_as_text<'mcx>(
             jsonb_to_cstring_into(mcx, &mut out, c, c.len() + 4)?;
             varlena::cstring_to_text(mcx, out.as_bytes()).map(Some)
         }
-        _ => panic!("unrecognized jsonb type"),
+        _ => Err(Box::new(PgError::error("unrecognized jsonb type"))),
     }
 }
 

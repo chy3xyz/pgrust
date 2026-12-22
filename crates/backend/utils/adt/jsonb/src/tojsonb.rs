@@ -443,7 +443,7 @@ pub fn jsonb_build_object_worker<'mcx>(
         i += 2;
     }
     ps.push_token(WjbToken::EndObject)?;
-    convert_to_jsonb(mcx, &ps.finish())
+    convert_to_jsonb(mcx, &ps.finish()?)
 }
 
 /// C: jsonb_build_array_worker.
@@ -463,7 +463,7 @@ pub fn jsonb_build_array_worker<'mcx>(
         add_jsonb(mcx, &mut ps, args[i], nulls[i], types[i], false)?;
     }
     ps.push_token(WjbToken::EndArray)?;
-    convert_to_jsonb(mcx, &ps.finish())
+    convert_to_jsonb(mcx, &ps.finish()?)
 }
 
 /// C: to_jsonb_is_immutable (jsonb.c).
@@ -496,7 +496,7 @@ pub fn datum_to_jsonb_cat<'mcx>(
 ) -> PgResult<PgVec<'mcx, u8>> {
     let mut ps = JsonbPush::new(mcx)?;
     datum_to_jsonb_internal(mcx, &mut ps, val, false, cat, false)?;
-    convert_to_jsonb(mcx, &ps.finish())
+    convert_to_jsonb(mcx, &ps.finish()?)
 }
 
 /// C: to_jsonb + datum_to_jsonb.
@@ -507,7 +507,7 @@ pub fn to_jsonb<'mcx>(mcx: Mcx<'mcx>, val: Datum, val_type: Oid) -> PgResult<PgV
     let mut cat = json_categorize_type(val_type)?;
     let mut ps = JsonbPush::new(mcx)?;
     datum_to_jsonb_internal(mcx, &mut ps, val, false, &mut cat, false)?;
-    convert_to_jsonb(mcx, &ps.finish())
+    convert_to_jsonb(mcx, &ps.finish()?)
 }
 
 // Text-datum payload from a deconstructed text[] element.
@@ -550,7 +550,7 @@ fn jsonb_object_finish<'mcx>(mcx: Mcx<'mcx>, pairs: &[(Datum, bool)]) -> PgResul
         }
     }
     ps.push_token(WjbToken::EndObject)?;
-    crate::build::convert_to_jsonb(mcx, &ps.finish())
+    crate::build::convert_to_jsonb(mcx, &ps.finish()?)
 }
 
 /// C: jsonb_object (text[] key/value pairs).

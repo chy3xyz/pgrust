@@ -689,7 +689,11 @@ fn match_unsorted_outer<'mcx>(
             jointype = JOIN_INNER;
             (true, false)
         }
-        other => panic!("match_unsorted_outer (joinpath.c): jointype {other}"),
+        other => {
+            return Err(crate::internal_error(format!(
+                "match_unsorted_outer (joinpath.c): jointype {other}"
+            )));
+        }
     };
     // A cheapest-total inner parameterized by the outer rel is only usable
     // via cheapest_parameterized_paths below.

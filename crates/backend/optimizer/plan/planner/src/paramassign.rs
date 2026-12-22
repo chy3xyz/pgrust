@@ -36,13 +36,12 @@ fn assign_param_for_var<'mcx>(run: &mut PlannerRun<'mcx>, var: &Var<'mcx>) -> Pg
         .suspended_roots
         .len()
         .checked_sub(var.varlevelsup as usize)
-        .unwrap_or_else(|| {
-            panic!(
-                "assign_param_for_var (paramassign.c): varlevelsup {} exceeds the \
-                 ancestor chain",
+        .ok_or_else(|| {
+            crate::internal_error(format!(
+                "assign_param_for_var (paramassign.c): varlevelsup {} exceeds the ancestor chain",
                 var.varlevelsup
-            )
-        });
+            ))
+        })?;
     {
         // Comparison mirrors _equalVar minus varlevelsup (and the fields
         // _equalVar ignores: varnosyn/varattnosyn/location).
@@ -93,13 +92,12 @@ fn assign_param_for_placeholdervar<'mcx>(
         .suspended_roots
         .len()
         .checked_sub(phv.phlevelsup as usize)
-        .unwrap_or_else(|| {
-            panic!(
-                "assign_param_for_placeholdervar (paramassign.c): phlevelsup {} exceeds \
-                 the ancestor chain",
+        .ok_or_else(|| {
+            crate::internal_error(format!(
+                "assign_param_for_placeholdervar (paramassign.c): phlevelsup {} exceeds the ancestor chain",
                 phv.phlevelsup
-            )
-        });
+            ))
+        })?;
     {
         let target = &run.suspended_roots[idx].root;
         for &pid in target.plan_params.iter() {
@@ -159,13 +157,12 @@ pub(crate) fn replace_outer_agg<'mcx>(
         .suspended_roots
         .len()
         .checked_sub(agg.agglevelsup as usize)
-        .unwrap_or_else(|| {
-            panic!(
-                "replace_outer_agg (paramassign.c): agglevelsup {} exceeds the \
-                 ancestor chain",
+        .ok_or_else(|| {
+            crate::internal_error(format!(
+                "replace_outer_agg (paramassign.c): agglevelsup {} exceeds the ancestor chain",
                 agg.agglevelsup
-            )
-        });
+            ))
+        })?;
     let mcx = run.mcx;
     let copy = rewrite_manip::copy_node(mcx, agg_node)?;
     rewrite_manip::IncrementVarSublevelsUp(copy, -(agg.agglevelsup as i32), 0)?;
@@ -202,12 +199,11 @@ pub(crate) fn replace_outer_returning<'mcx>(
         .suspended_roots
         .len()
         .checked_sub(retlevelsup as usize)
-        .unwrap_or_else(|| {
-            panic!(
-                "replace_outer_returning (paramassign.c): retlevelsup {retlevelsup} \
-                 exceeds the ancestor chain"
-            )
-        });
+        .ok_or_else(|| {
+            crate::internal_error(format!(
+                "replace_outer_returning (paramassign.c): retlevelsup {retlevelsup} exceeds the ancestor chain"
+            ))
+        })?;
     let mcx = run.mcx;
     let retexpr = rexpr_node
         .as_returning_expr()
@@ -252,13 +248,12 @@ pub(crate) fn replace_outer_grouping<'mcx>(
         .suspended_roots
         .len()
         .checked_sub(grp.agglevelsup as usize)
-        .unwrap_or_else(|| {
-            panic!(
-                "replace_outer_grouping (paramassign.c): agglevelsup {} exceeds the \
-                 ancestor chain",
+        .ok_or_else(|| {
+            crate::internal_error(format!(
+                "replace_outer_grouping (paramassign.c): agglevelsup {} exceeds the ancestor chain",
                 grp.agglevelsup
-            )
-        });
+            ))
+        })?;
     let mcx = run.mcx;
     let ptype = nodes_core::expr_type(grp_node);
     let copy = rewrite_manip::copy_node(mcx, grp_node)?;

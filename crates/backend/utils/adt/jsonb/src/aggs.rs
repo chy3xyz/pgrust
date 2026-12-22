@@ -81,7 +81,9 @@ fn cats(
         let c = build()?;
         flinfo.set_fn_extra(c);
     }
-    Ok(flinfo.fn_extra_mut::<AggCats>().unwrap())
+    flinfo
+        .fn_extra_mut::<AggCats>()
+        .ok_or_else(|| Box::new(PgError::error("jsonb aggregate category cache missing")))
 }
 
 fn copy_static<'a>(aggmcx: Mcx<'a>, bytes: &[u8]) -> PgResult<&'static [u8]> {
@@ -106,7 +108,11 @@ fn item_into_agg<'a>(aggmcx: Mcx<'a>, v: JsonbItem<'_>) -> PgResult<JsonbItem<'s
             raw_scalar,
         },
         JsonbItem::Object { n_pairs } => JsonbItem::Object { n_pairs },
-        JsonbItem::Binary(_) => panic!("nested binary in full-descent iteration"),
+        JsonbItem::Binary(_) => {
+            return Err(Box::new(PgError::error(
+                "nested binary in full-descent iteration",
+            )));
+        }
     })
 }
 
@@ -120,7 +126,7 @@ fn elem_image<'mcx>(
 ) -> PgResult<PgVec<'mcx, u8>> {
     let mut ps = JsonbPush::new(mcx)?;
     datum_to_jsonb_internal(mcx, &mut ps, val, is_null, cat, key_scalar)?;
-    convert_to_jsonb(mcx, &ps.finish())
+    convert_to_jsonb(mcx, &ps.finish()?)
 }
 
 /// C: jsonb_agg_transfn_worker's accumulate loop.
@@ -177,7 +183,11 @@ fn jsonb_agg_transfn_worker(
     fcinfo: &mut Fcinfo,
     absent_on_null: bool,
 ) -> PgResult<Datum> {
-    let flinfo = flinfo.expect("jsonb_agg_transfn needs a resolved FmgrInfo");
+    let flinfo = flinfo.ok_or_else(|| {
+        Box::new(PgError::error(
+            "jsonb_agg_transfn needs a resolved FmgrInfo",
+        ))
+    })?;
     let aggmcx = agg_mcx(fcinfo, "jsonb_agg_transfn")?;
     let [a, b] = *fcinfo.args_n::<2>();
 
@@ -207,7 +217,7 @@ fn jsonb_agg_transfn_worker(
     let mcx = fcinfo.result_mcx();
     let c = flinfo
         .fn_extra_mut::<AggCats>()
-        .expect("cats built on first call");
+        .ok_or_else(|| Box::new(PgError::error("jsonb aggregate category cache missing")))?;
     let image = elem_image(mcx, b.value, b.isnull, &mut c.val, false)?;
     accumulate_value(aggmcx, mcx, state, &image, false)?;
     Ok(Datum::from_usize(state as *mut JsonbAggState as usize))
@@ -239,7 +249,7 @@ fn finalize(fcinfo: &mut Fcinfo, name: &str, close: WjbToken) -> PgResult<Datum>
     let state = unsafe { &*(arg0.value.as_usize() as *const JsonbAggState) };
     let mut clone = state.push.clone_shallow()?;
     clone.push_token(close)?;
-    let d = crate::builtins::image_result(convert_to_jsonb(mcx, &clone.finish())?);
+    let d = crate::builtins::image_result(convert_to_jsonb(mcx, &clone.finish()?)?);
     Ok(d)
 }
 
@@ -257,7 +267,11 @@ fn jsonb_object_agg_transfn_worker(
     absent_on_null: bool,
     unique_keys: bool,
 ) -> PgResult<Datum> {
-    let flinfo = flinfo.expect("jsonb_object_agg_transfn needs a resolved FmgrInfo");
+    let flinfo = flinfo.ok_or_else(|| {
+        Box::new(PgError::error(
+            "jsonb_object_agg_transfn needs a resolved FmgrInfo",
+        ))
+    })?;
     let aggmcx = agg_mcx(fcinfo, "jsonb_object_agg_transfn")?;
     let [a, k, v] = *fcinfo.args_n::<3>();
 
@@ -294,8 +308,12 @@ fn jsonb_object_agg_transfn_worker(
     let mcx = fcinfo.result_mcx();
     let c = flinfo
         .fn_extra_mut::<AggCats>()
-        .expect("cats built on first call");
-    let key_image = elem_image(mcx, k.value, false, c.key.as_mut().unwrap(), true)?;
+        .ok_or_else(|| Box::new(PgError::error("jsonb aggregate category cache missing")))?;
+    let key_cat = c
+        .key
+        .as_mut()
+        .ok_or_else(|| Box::new(PgError::error("jsonb_object_agg has no key category")))?;
+    let key_image = elem_image(mcx, k.value, false, key_cat, true)?;
     let val_image = elem_image(mcx, v.value, v.isnull, &mut c.val, false)?;
 
     // Key: must be a raw-scalar string.
@@ -313,7 +331,7 @@ fn jsonb_object_agg_transfn_worker(
                         ..
                     }
                 ) {
-                    panic!("unexpected structure for key");
+                    return Err(Box::new(PgError::error("unexpected structure for key")));
                 }
             }
             WjbToken::Elem => {
@@ -328,7 +346,9 @@ fn jsonb_object_agg_transfn_worker(
                 }
             }
             WjbToken::EndArray => {}
-            _ => panic!("unexpected structure for key"),
+            _ => {
+                return Err(Box::new(PgError::error("unexpected structure for key")));
+            }
         }
     }
 

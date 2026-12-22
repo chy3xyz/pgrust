@@ -82,7 +82,9 @@ impl<'mcx> JsonbPush<'mcx> {
                 }
                 Ok(())
             }
-            _ => panic!("push_token: value-carrying token without a value"),
+            _ => Err(Box::new(PgError::error(
+                "push_token: value-carrying token without a value",
+            ))),
         }
     }
 
@@ -105,12 +107,12 @@ impl<'mcx> JsonbPush<'mcx> {
             }
             WjbToken::Key => {
                 let JsonbItem::String(s) = item else {
-                    panic!("object key is not a string");
+                    return Err(Box::new(PgError::error("object key is not a string")));
                 };
                 self.st.push_key(s)
             }
             WjbToken::Value | WjbToken::Elem => self.push_value_item(tok, item),
-            WjbToken::Done => panic!("push: WJB_DONE"),
+            WjbToken::Done => Err(Box::new(PgError::error("push: WJB_DONE"))),
         }
     }
 
@@ -118,11 +120,15 @@ impl<'mcx> JsonbPush<'mcx> {
     // raw-scalar binaries below the root push the bare scalar.
     fn push_value_item(&mut self, tok: WjbToken, item: JsonbItem<'mcx>) -> PgResult<()> {
         let JsonbItem::Binary(data) = item else {
-            return self.push_scalar(tok, JsonbValue::from_item(item));
+            return self.push_scalar(tok, JsonbValue::from_item(item)?);
         };
         if container_is_scalar(data) && self.st.depth() > 0 {
-            let v = get_ith_value(data, 0).expect("raw-scalar container has one element");
-            return self.push_scalar(tok, JsonbValue::from_item(v));
+            let Some(v) = get_ith_value(data, 0) else {
+                return Err(Box::new(PgError::error(
+                    "raw-scalar container has no element",
+                )));
+            };
+            return self.push_scalar(tok, JsonbValue::from_item(v)?);
         }
         let mut it = JsonbIterator::init(self.mcx, data)?;
         loop {
@@ -137,10 +143,7 @@ impl<'mcx> JsonbPush<'mcx> {
 
     fn push_scalar(&mut self, tok: WjbToken, v: JsonbValue<'mcx>) -> PgResult<()> {
         match tok {
-            WjbToken::Value => {
-                self.st.push_value(v);
-                Ok(())
-            }
+            WjbToken::Value => self.st.push_value(v),
             WjbToken::Elem => self.st.push_elem(v),
             _ => unreachable!(),
         }
@@ -155,8 +158,9 @@ impl<'mcx> JsonbPush<'mcx> {
         })
     }
 
-    pub fn finish(self) -> JsonbValue<'mcx> {
-        self.res.expect("push sequence did not close the root")
+    pub fn finish(self) -> PgResult<JsonbValue<'mcx>> {
+        self.res
+            .ok_or_else(|| Box::new(PgError::error("push sequence did not close the root")))
     }
 }
 
@@ -270,7 +274,7 @@ pub fn concat<'mcx>(mcx: Mcx<'mcx>, jb1: &'mcx [u8], jb2: &'mcx [u8]) -> PgResul
         ps.push_token(WjbToken::EndArray)?;
     }
 
-    convert_to_jsonb(mcx, &ps.finish())
+    convert_to_jsonb(mcx, &ps.finish()?)
 }
 
 fn item_matches_key(tok: WjbToken, v: &JsonbItem<'_>, key: &[u8]) -> bool {
@@ -307,7 +311,7 @@ pub fn delete_key<'mcx>(
         }
         ps.push(r, v)?;
     }
-    convert_to_jsonb(mcx, &ps.finish())
+    convert_to_jsonb(mcx, &ps.finish()?)
 }
 
 /// C: jsonb_delete_array (jsonb, text[]); `keys` excludes SQL NULL elements.
@@ -344,7 +348,7 @@ pub fn delete_keys<'mcx>(
         }
         ps.push(r, v)?;
     }
-    convert_to_jsonb(mcx, &ps.finish())
+    convert_to_jsonb(mcx, &ps.finish()?)
 }
 
 /// C: jsonb_delete_idx (jsonb, int4).
@@ -402,7 +406,7 @@ pub fn delete_idx<'mcx>(
         }
         ps.push(r, v)?;
     }
-    convert_to_jsonb(mcx, &ps.finish())
+    convert_to_jsonb(mcx, &ps.finish()?)
 }
 
 #[track_caller]
@@ -455,7 +459,7 @@ pub fn set_path<'mcx>(
     let mut it = JsonbIterator::init(mcx, payload)?;
     let mut ps = JsonbPush::new(mcx)?;
     set_path_rec(&mut it, &mut ps, args, 0)?;
-    convert_to_jsonb(mcx, &ps.finish())
+    convert_to_jsonb(mcx, &ps.finish()?)
 }
 
 fn set_path_rec<'mcx>(
@@ -505,7 +509,9 @@ fn set_path_rec<'mcx>(
             }
             ps.push(r, v)
         }
-        _ => panic!("unrecognized iterator result: {r:?}"),
+        _ => Err(Box::new(PgError::error(alloc::format!(
+            "unrecognized iterator result: {r:?}"
+        )))),
     }
 }
 
@@ -536,7 +542,10 @@ fn push_newval<'mcx>(
     tok: WjbToken,
     args: &SetPathArgs<'_, 'mcx>,
 ) -> PgResult<()> {
-    ps.push(tok, args.newval.expect("mutation op requires a new value"))
+    let Some(newval) = args.newval else {
+        return Err(Box::new(PgError::error("mutation op requires a new value")));
+    };
+    ps.push(tok, newval)
 }
 
 /// C: setPathObject.
@@ -558,7 +567,7 @@ fn set_path_object<'mcx>(
 
     if npairs == 0 && args.op_type & JB_PATH_CREATE_OR_INSERT != 0 && level == path_len - 1 && !done
     {
-        let key = pathelem.expect("checked non-null above");
+        let key = pathelem.ok_or_else(|| Box::new(PgError::error("path element is null")))?;
         ps.push(WjbToken::Key, JsonbItem::String(key))?;
         push_newval(ps, WjbToken::Value, args)?;
     }
@@ -589,7 +598,8 @@ fn set_path_object<'mcx>(
                 && level == path_len - 1
                 && i == npairs - 1
             {
-                let key = pathelem.expect("!done implies non-null path element");
+                let key =
+                    pathelem.ok_or_else(|| Box::new(PgError::error("path element is null")))?;
                 ps.push(WjbToken::Key, JsonbItem::String(key))?;
                 push_newval(ps, WjbToken::Value, args)?;
             }
@@ -599,7 +609,7 @@ fn set_path_object<'mcx>(
     }
 
     if !done && args.op_type & JB_PATH_FILL_GAPS != 0 && level < path_len - 1 {
-        let key = pathelem.expect("!done implies non-null path element");
+        let key = pathelem.ok_or_else(|| Box::new(PgError::error("path element is null")))?;
         ps.push(WjbToken::Key, JsonbItem::String(key))?;
         push_path(ps, args, level)?;
     }
@@ -812,5 +822,5 @@ pub fn strip_nulls<'mcx>(
             _ => ps.push_token(tok)?,
         }
     }
-    convert_to_jsonb(mcx, &ps.finish())
+    convert_to_jsonb(mcx, &ps.finish()?)
 }

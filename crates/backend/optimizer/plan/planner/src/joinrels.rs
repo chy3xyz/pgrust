@@ -78,7 +78,9 @@ pub fn standard_join_search<'mcx>(
     }
 
     if run.root.join_rel_level[levels_needed].is_empty() {
-        panic!("failed to build any {levels_needed}-way joins");
+        return Err(crate::internal_error(format!(
+            "failed to build any {levels_needed}-way joins"
+        )));
     }
     debug_assert!(run.root.join_rel_level[levels_needed].len() == 1);
     let rel = run.root.join_rel_level[levels_needed][0];
@@ -149,7 +151,9 @@ fn join_search_one_level(run: &mut PlannerRun<'_>, level: usize) -> PgResult<()>
             && run.root.join_info_list.is_empty()
             && !run.root.hasLateralRTEs
         {
-            panic!("failed to build any {level}-way joins");
+            return Err(crate::internal_error(format!(
+                "failed to build any {level}-way joins"
+            )));
         }
     }
     Ok(())
@@ -672,7 +676,11 @@ pub(crate) fn populate_joinrel_with_paths<'mcx>(
             // C's default arm: SpecialJoinInfos carry only LEFT/FULL/SEMI/
             // ANTI (deconstruct_jointree) plus the fabricated INNER; all
             // arms above cover them, same as C.
-            other => panic!("unrecognized join type: {other}"),
+            other => {
+                return Err(crate::internal_error(format!(
+                    "unrecognized join type: {other}"
+                )));
+            }
         }
     }
     try_partitionwise_join(run, rel1, rel2, joinrel, sjinfo, restrictlist)
@@ -1111,12 +1119,12 @@ fn build_joinrel_tlist<'mcx>(
             tuple_width += ph_width as i64;
             continue;
         }
-        let var = node.as_var().unwrap_or_else(|| {
-            panic!(
+        let var = node.as_var().ok_or_else(|| {
+            crate::internal_error(format!(
                 "unexpected node type in rel targetlist: {:?}",
                 node.node_tag()
-            )
-        });
+            ))
+        })?;
         if var.varno == types_nodes::primnodes::ROWID_VAR {
             // relnode.c:1176-1184: UPDATE/DELETE/MERGE row identity vars are
             // always needed; width from the RowIdentityVarInfo. Never nulled
@@ -1316,7 +1324,11 @@ fn try_partitionwise_join<'mcx>(
                     continue;
                 }
             }
-            other => panic!("try_partitionwise_join (joinrels.c): jointype {other}"),
+            other => {
+                return Err(crate::internal_error(format!(
+                    "try_partitionwise_join (joinrels.c): jointype {other}"
+                )));
+            }
         }
 
         // An entirely-pruned child has no paths: reject partitionwise join

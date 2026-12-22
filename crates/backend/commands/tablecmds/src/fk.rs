@@ -1436,7 +1436,11 @@ fn create_foreign_key_action_triggers<'mcx>(
         FKCONSTR_ACTION_CASCADE => F_RI_FKEY_CASCADE_DEL,
         FKCONSTR_ACTION_SETNULL => F_RI_FKEY_SETNULL_DEL,
         FKCONSTR_ACTION_SETDEFAULT => F_RI_FKEY_SETDEFAULT_DEL,
-        other => panic!("unrecognized FK action type: {other:?}"),
+        other => {
+            return Err(Box::new(PgError::error(format!(
+                "unrecognized FK action type: {other:?}"
+            ))));
+        }
     };
     let delete_trig_oid = trigger::CreateTriggerInternal(
         mcx,
@@ -1462,7 +1466,11 @@ fn create_foreign_key_action_triggers<'mcx>(
         FKCONSTR_ACTION_CASCADE => F_RI_FKEY_CASCADE_UPD,
         FKCONSTR_ACTION_SETNULL => F_RI_FKEY_SETNULL_UPD,
         FKCONSTR_ACTION_SETDEFAULT => F_RI_FKEY_SETDEFAULT_UPD,
-        other => panic!("unrecognized FK action type: {other:?}"),
+        other => {
+            return Err(Box::new(PgError::error(format!(
+                "unrecognized FK action type: {other:?}"
+            ))));
+        }
     };
     let update_trig_oid = trigger::CreateTriggerInternal(
         mcx,

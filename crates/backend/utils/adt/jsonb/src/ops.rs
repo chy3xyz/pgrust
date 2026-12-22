@@ -4,7 +4,7 @@ use adt_numeric::Num;
 use mcx::Mcx;
 use stack_depth::check_stack_depth;
 use types_core::DEFAULT_COLLATION_OID;
-use types_error::PgResult;
+use types_error::{PgError, PgResult};
 
 /// C: equalsJsonbScalarValue.
 pub fn equals_scalar(a: &JsonbItem<'_>, b: &JsonbItem<'_>) -> bool {
@@ -33,7 +33,7 @@ fn compare_scalar(a: &JsonbItem<'_>, b: &JsonbItem<'_>) -> PgResult<i32> {
             Num::from_payload(&y[4..]),
         )),
         (JsonbItem::Bool(x), JsonbItem::Bool(y)) => Ok((x > y) as i32 - (x < y) as i32),
-        _ => panic!("jsonb scalar type mismatch"),
+        _ => Err(Box::new(PgError::error("jsonb scalar type mismatch"))),
     }
 }
 
@@ -88,7 +88,9 @@ fn compare_step(
                         *res = if na > nb { 1 } else { -1 };
                     }
                 }
-                (JsonbItem::Binary(_), _) => panic!("unexpected jbvBinary value"),
+                (JsonbItem::Binary(_), _) => {
+                    return Err(Box::new(PgError::error("unexpected jbvBinary value")));
+                }
                 _ => *res = compare_scalar(va, vb)?,
             }
         } else {
@@ -212,10 +214,10 @@ pub fn deep_contains(
     match rcont {
         WjbToken::BeginObject => {
             let JsonbItem::Object { n_pairs: nval } = vval else {
-                panic!("expected object item")
+                return Err(Box::new(PgError::error("expected object item")));
             };
             let JsonbItem::Object { n_pairs: ncont } = _vcont else {
-                panic!("expected object item")
+                return Err(Box::new(PgError::error("expected object item")));
             };
             // Fewer lhs pairs cannot contain rhs (keys are de-duplicated).
             if nval < ncont {
@@ -228,7 +230,7 @@ pub fn deep_contains(
                 }
                 debug_assert_eq!(rcont, WjbToken::Key);
                 let JsonbItem::String(key) = vcont else {
-                    panic!("expected string key")
+                    return Err(Box::new(PgError::error("expected string key")));
                 };
                 let Some(lhs_val) = get_key_value(val_container, key) else {
                     return Ok(false);
@@ -244,7 +246,7 @@ pub fn deep_contains(
                 } else {
                     let (JsonbItem::Binary(lhs_c), JsonbItem::Binary(rhs_c)) = (lhs_val, vcont)
                     else {
-                        panic!("expected binary containers")
+                        return Err(Box::new(PgError::error("expected binary containers")));
                     };
                     let mut nestval = JsonbIterator::init(mcx, lhs_c)?;
                     let mut nestcont = JsonbIterator::init(mcx, rhs_c)?;
@@ -260,14 +262,14 @@ pub fn deep_contains(
                 raw_scalar: lhs_raw,
             } = vval
             else {
-                panic!("expected array item")
+                return Err(Box::new(PgError::error("expected array item")));
             };
             let JsonbItem::Array {
                 raw_scalar: cont_raw,
                 ..
             } = _vcont
             else {
-                panic!("expected array item")
+                return Err(Box::new(PgError::error("expected array item")));
             };
             // A raw scalar may not contain a real array.
             if lhs_raw && !cont_raw {
@@ -301,7 +303,7 @@ pub fn deep_contains(
                         lhs_conts = Some(v);
                     }
                     let JsonbItem::Binary(rhs_c) = vcont else {
-                        panic!("expected binary container")
+                        return Err(Box::new(PgError::error("expected binary container")));
                     };
                     // C keeps the note: nested array containment is O(N^2).
                     let mut found = false;
@@ -319,7 +321,7 @@ pub fn deep_contains(
                 }
             }
         }
-        _ => panic!("invalid jsonb container type"),
+        _ => Err(Box::new(PgError::error("invalid jsonb container type"))),
     }
 }
 

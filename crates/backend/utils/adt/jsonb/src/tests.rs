@@ -1329,7 +1329,7 @@ fn refinalize_object_agg_skip_nulls_leading_null() {
     for _ in 0..2 {
         let mut c = push.clone_shallow().unwrap();
         c.push_token(WjbToken::EndObject).unwrap();
-        let img = convert_to_jsonb(mcx, &c.finish()).unwrap();
+        let img = convert_to_jsonb(mcx, &c.finish().unwrap()).unwrap();
         assert_eq!(
             String::from_utf8(image_out_text(mcx, &img)).unwrap(),
             r#"{"b": true}"#
@@ -1355,5 +1355,30 @@ fn arena_vec_growth_admits_at_c_struct_sizes() {
     assert_eq!(
         err.message(),
         "invalid memory alloc request size 1207959552"
+    );
+}
+
+// A malformed push sequence is a PgError, not a panic (JsonbPush/JsonbBuildState).
+#[test]
+fn invalid_push_sequences_return_errors() {
+    use crate::iter::WjbToken;
+    let ctx = MemoryContext::new("t");
+    let mcx = ctx.mcx();
+    let mut ps = crate::mutate::JsonbPush::new(mcx).unwrap();
+    assert_eq!(
+        ps.push_token(WjbToken::Done).unwrap_err().message(),
+        "push_token: value-carrying token without a value"
+    );
+    let err = match ps.finish() {
+        Ok(_) => panic!("an unclosed root must not finish"),
+        Err(e) => e,
+    };
+    assert_eq!(err.message(), "push sequence did not close the root");
+    let mut st = crate::build::JsonbBuildState::new(mcx).unwrap();
+    assert_eq!(
+        st.push_value(crate::build::JsonbValue::Null)
+            .unwrap_err()
+            .message(),
+        "jsonb: value outside object"
     );
 }

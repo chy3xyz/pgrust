@@ -246,21 +246,18 @@ impl View {
             "gravity_fn: an interval view of {} bytes",
             b.len()
         );
-        b[..16].try_into().unwrap()
+        let mut out = [0u8; 16];
+        out.copy_from_slice(&b[..16]);
+        out
     }
 
     #[inline(always)]
     pub fn interval(self) -> Interval {
-        let b = self.bytes();
-        assert!(
-            b.len() >= 16,
-            "gravity_fn: an interval view of {} bytes",
-            b.len()
-        );
+        let b = self.interval_bytes();
         Interval {
-            time: i64::from_ne_bytes(b[..8].try_into().unwrap()),
-            day: i32::from_ne_bytes(b[8..12].try_into().unwrap()),
-            month: i32::from_ne_bytes(b[12..16].try_into().unwrap()),
+            time: i64::from_ne_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]),
+            day: i32::from_ne_bytes([b[8], b[9], b[10], b[11]]),
+            month: i32::from_ne_bytes([b[12], b[13], b[14], b[15]]),
         }
     }
 
@@ -316,8 +313,9 @@ impl Region {
         if (end as usize).wrapping_sub(cur as usize) < n || cur as usize > end as usize {
             return None;
         }
-        // SAFETY: `cur + n <= end` inside the caller's live region.
-        self.cur = word(unsafe { cur.add(n) });
+        // `cur + n <= end` is checked above; wrapping_add keeps the pointer
+        // arithmetic safe even if that invariant were ever violated.
+        self.cur = word(cur.wrapping_add(n));
         Some(cur)
     }
 
@@ -656,7 +654,13 @@ unsafe fn payload_of<R>(datum: *const u8, f: impl FnOnce(&[u8]) -> R) -> Result<
         };
         ok(0)
     });
-    out.map_err(|e| e.expect("the detoast's error"))
+    out.map_err(|e| {
+        e.unwrap_or_else(|| {
+            Box::new(PgError::error(
+                "gravity_fn: detoast failed without an error",
+            ))
+        })
+    })
 }
 
 /// The datum types the shims and `FmgrCall` speak (a kernel names them through this crate, never `datum` itself).

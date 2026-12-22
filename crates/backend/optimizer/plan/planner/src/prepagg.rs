@@ -323,7 +323,9 @@ fn preprocess_aggrefs_walker<'mcx>(run: &mut PlannerRun<'mcx>, node: Node<'mcx>)
             }
             Ok(())
         }
-        other => panic!("preprocess_aggrefs_walker (prepagg.c): {other:?}; M3 expression lane"),
+        other => Err(crate::internal_error(format!(
+            "preprocess_aggrefs_walker (prepagg.c): {other:?}; M3 expression lane"
+        ))),
     }
 }
 

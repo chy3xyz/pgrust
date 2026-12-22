@@ -57,7 +57,8 @@ fn srf_drive(
     name: &'static str,
     collect: impl FnOnce(&Fcinfo) -> PgResult<SrfRows>,
 ) -> PgResult<Datum> {
-    let flinfo = flinfo.unwrap_or_else(|| panic!("{name}: NULL flinfo"));
+    let flinfo =
+        flinfo.ok_or_else(|| Box::new(PgError::error(alloc::format!("{name}: NULL flinfo"))))?;
     if !flinfo.has_fn_extra() {
         let rows = collect(fcinfo)?;
         let fctx = funcapi::init_MultiFuncCall(flinfo, fcinfo)?;
@@ -68,18 +69,16 @@ fn srf_drive(
     let rows = fctx
         .user_fctx
         .as_ref()
-        .expect("SRF rows set at first call")
+        .ok_or_else(|| Box::new(PgError::error("SRF rows not set at first call")))?
         .downcast_ref::<SrfRows>()
-        .expect("user_fctx is SrfRows");
+        .ok_or_else(|| Box::new(PgError::error("SRF user_fctx is not SrfRows")))?;
     let mcx = fcinfo.result_mcx();
     let out: Option<Option<Datum>> = match rows {
-        SrfRows::Texts(v) => v.get(idx).map(|r| {
-            r.as_ref().map(|bytes| {
-                varlena::cstring_to_text(mcx, bytes)
-                    .map(varlena_result)
-                    .expect("text result")
-            })
-        }),
+        SrfRows::Texts(v) => match v.get(idx) {
+            None => None,
+            Some(None) => Some(None),
+            Some(Some(bytes)) => Some(Some(varlena_result(varlena::cstring_to_text(mcx, bytes)?))),
+        },
     };
     match out {
         Some(Some(d)) => Ok(funcapi::srf_return_next(flinfo, fcinfo, d)),
@@ -120,7 +119,7 @@ pub fn fc_jsonb_object_keys(flinfo: Option<&mut FmgrInfo>, fcinfo: &mut Fcinfo) 
                 WjbToken::Done => break,
                 WjbToken::Key => {
                     let JsonbItem::String(s) = v else {
-                        panic!("object key is not a string")
+                        return Err(Box::new(PgError::error("object key is not a string")));
                     };
                     admit(&mut keys);
                     keys.push(Some(owned(s)));
@@ -169,7 +168,8 @@ fn elements_worker(
     name: &'static str,
     as_text: bool,
 ) -> PgResult<Datum> {
-    let flinfo = flinfo.unwrap_or_else(|| panic!("{name}: NULL flinfo"));
+    let flinfo =
+        flinfo.ok_or_else(|| Box::new(PgError::error(alloc::format!("{name}: NULL flinfo"))))?;
     // SAFETY: executor arms the result mcx pre-call; it outlives this frame.
     let mcx = unsafe { fcinfo.result_mcx_detached() };
     let mut srf = InitMaterializedSRF(
@@ -223,7 +223,8 @@ fn each_worker(
     name: &'static str,
     as_text: bool,
 ) -> PgResult<Datum> {
-    let flinfo = flinfo.unwrap_or_else(|| panic!("{name}: NULL flinfo"));
+    let flinfo =
+        flinfo.ok_or_else(|| Box::new(PgError::error(alloc::format!("{name}: NULL flinfo"))))?;
     // SAFETY: executor arms the result mcx pre-call; it outlives this frame.
     let mcx = unsafe { fcinfo.result_mcx_detached() };
     let mut srf = InitMaterializedSRF(mcx, flinfo, fcinfo, MAT_SRF_BLESS)?;
@@ -241,7 +242,7 @@ fn each_worker(
                 WjbToken::Done => break,
                 WjbToken::Key => {
                     let JsonbItem::String(key) = k else {
-                        panic!("object key is not a string")
+                        return Err(Box::new(PgError::error("object key is not a string")));
                     };
                     let tmp = tmp_cxt.mcx();
                     let key = varlena_result(varlena::cstring_to_text(tmp, key)?);

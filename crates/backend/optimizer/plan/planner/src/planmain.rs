@@ -151,7 +151,11 @@ fn add_base_rels_to_query<'mcx>(
                 add_base_rels_to_query(run, child)?;
             }
         }
-        other => panic!("add_base_rels_to_query (initsplan.c): {other:?}; M2 join lane"),
+        other => {
+            return Err(crate::internal_error(format!(
+                "add_base_rels_to_query (initsplan.c): {other:?}; M2 join lane"
+            )));
+        }
     }
     Ok(())
 }
