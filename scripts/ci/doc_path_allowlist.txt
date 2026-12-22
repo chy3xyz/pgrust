@@ -60,7 +60,6 @@ scripts/lint-alloc.sh	missing lint wrapper documented in verification-gaps.md §
 scripts/maq-txn-gate-e2e.sh	missing verification script referenced by docs/compatibility-matrix.md / connection-scaling.md
 scripts/native-boot-e2e.sh	missing verification script documented in verification-gaps.md §(a)
 scripts/native-initdb-e2e.sh	missing verification script documented in verification-gaps.md §(a)
-scripts/pagepool-tsan.sh	missing sanitizer wrapper documented in verification-gaps.md §(a)
 scripts/pg-regress-fast.sh	missing regression runner documented in verification-gaps.md §(a)/(c)
 scripts/pgrc-crash-durability-e2e.sh	missing columnar e2e script referenced by columnar-test-plan.md
 scripts/pgrc-ddl-e2e.sh	missing columnar e2e script referenced by columnar-test-plan.md
