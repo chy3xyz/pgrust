@@ -496,3 +496,13 @@ soak/benchmark remain local Linux evidence only.
   `scripts/release/assemble_release_assets.sh` with offline fixture tests;
   docs updated. Hosted tag/dispatch run remains unexecuted; macOS signing,
   container SBOM, remaining unpinned Actions and broader GA gates remain open.
+
+- **Unsafe burndown continued (W94/W95):** W95 removed all remaining generated
+  `gravity/fn` shim unsafe (38 -> 0) with bounded `raw.rs` helpers and reduced
+  hand-written sites (165 -> 117; `unwrap_expect` 14613 -> 14609); W94 replaced
+  `gravity/kernels` raw-pointer helpers with safe slice/reference APIs
+  (860 -> 760 unsafe, `-100`) and updated `gravity_exec` callers; merged
+  baseline `unsafe=16,171`, `unwrap_expect=14,608`, `panic=1,156`.
+  Validation: `gravity_fn` 81 lib + 10 `t_tiers::`, `gravity_exec` 293 lib,
+  dependent `cargo check` across gravity crates + `main_main`, generator
+  `--check`, ratchet OK.
