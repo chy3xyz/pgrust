@@ -417,3 +417,30 @@ soak/benchmark remain local Linux evidence only.
   hosted quality-gates run **51050771805** all 3 jobs success (loom+shuttle,
   Miri 27 tests, Docker ASan+TSan); psql wasm `\cd` fallback fixed and
   Wasm gate run **51051029901** success.
+
+
+### Item 6 code-level completion (W80–W84, 2026-12-22)
+
+- **Gravity shim unsafe cleanup (W80):** generator now emits localized unsafe
+  only (no blanket per-body wrapper); regenerated 5 shim families;
+  `crates/gravity/fn` unsafe 3507→2416, all-crate unsafe baseline 18,576
+  after merge (with W82 masker fix); generator `--check`, `gravity_fn` tests
+  and clippy pass (pre-existing `t_tiers::lints` alloc-tag drift recorded).
+- **Ratchet scanner masker fix (W82):** replaced ad-hoc brace counting with a
+  balanced-delimiter stack and attribute parsing (`cfg(test)`,
+  test-only `all(...)`); `--self-test` 26 checks; baseline refreshed:
+  `unsafe=18,576`, `unwrap_expect=14,593`, `panic=1,156` (0 increases).
+- **psql extended query/pipeline (W81):** `\bind`/`\bind_named`/`\parse`/
+  `\close_prepared`, `\startpipeline`/`\sendpipeline`/`\syncpipeline`/
+  `\endpipeline`/`\flush`/`\flushrequest`/`\getresults`; 105 unit + 85
+  integration tests; 85/85 fake-wire comparisons byte-identical incl. message
+  logs.
+- **pagepool TSan + races (W83/W84):** restored `scripts/pagepool-tsan.sh`;
+  fixed W83-F1 (`os.rs::mapped_of` PAGEMAP Acquire/AcqRel) and W83-F2
+  (`central.rs` remover serialization/head ordering); promoted
+  `pagepool_suite_a`/`global_alloc`; 34-target TSan gate 59 pass/0 fail/55
+  ignored (109 TSan test executions), 0 warnings; planner stale-path test and
+  macOS `pagepool::pool_kernels` pre-existing failures remain documented.
+- **Hosted evidence:** CI push run 51065770619 **success** (all 5 jobs);
+  quality-gates run 51065620093 **success** (expanded 104-test loom+shuttle,
+  Miri 27 tests, Docker ASan pg_qsort+waiter, TSan waiter+pagepool 34-target).
