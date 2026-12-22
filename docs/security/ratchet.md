@@ -589,13 +589,13 @@ missing) all passed. Baseline diff touches only `crates/gravity/fn`
 ## Current baseline snapshot (2026-12-22)
 
 Generated with `python3 scripts/ci/security_ratchet.py --update` on the
-merged baseline after W115/W121/W122/W130 (adds W130 `gravity/lowerv4`
-safe byte/slice views and typed host-value refusals). Scanned:
+merged baseline after W115/W121/W122/W130/W131 (adds W131 `bufmgr`
+phase-2 extent/address helpers and page LSN views). Scanned:
 **4,450 files in 945 crate directories**.
 
 | Metric | Count |
 |---|---:|
-| `unsafe_count` | 14,187 |
+| `unsafe_count` | 14,163 |
 | `unwrap_expect` | 14,104 |
 | `panic` | 1,130 |
 | `unimplemented_todo` | 0 |
@@ -1251,3 +1251,40 @@ touches only `crates/gravity/lowerv4` (`files` 679 -> 680, `unsafe_count`
 `unsafe_count` 14210 -> 14187, `unwrap_expect` 14312 -> 14104).
 `check_doc_paths.py` passed on both changed docs (2 files, 314 citations
 checked, 0 missing).
+
+## W131 bufmgr phase-2 safe hardening (2026-12-23)
+
+Follow-up to W99 on branch `swarm/w131-bufmgr-phase2` inside
+`crates/backend/storage/buffer/bufmgr/**` (doc and baseline changes scoped
+to this crate and totals). Full categories, checked helpers, tests and
+validation are in
+[`docs/production/unsafe-audit-pilot.md`](../production/unsafe-audit-pilot.md#w131-bufmgr-phase-2-safe-hardening-2026-12-23).
+
+| Crate | Metric | Before | After | Delta |
+| --- | --- | ---: | ---: | ---: |
+| `crates/backend/storage/buffer/bufmgr` | `unsafe_count` | 61 | 37 | -24 |
+| `crates/backend/storage/buffer/bufmgr` | `unwrap_expect` | 4 | 4 | 0 |
+| `crates/backend/storage/buffer/bufmgr` | `panic` | 4 | 4 | 0 |
+| **Totals** | `unsafe_count` | 14210 | 14186 | -24 |
+| **Totals** | `unwrap_expect` | 14312 | 14312 | 0 |
+| **Totals** | `panic` | 1130 | 1130 | 0 |
+| **Totals** | `unimplemented_todo` | 0 | 0 | 0 |
+
+Added checked extent geometry/reservation layout arithmetic and release-range
+validation, bounds-checked extent state slices, documented safe syscall
+wrappers (`sysconf`, `mmap`, `madvise`, `mincore`), shared page
+read/copy/zero boundary helpers reused by read/write/checksum/dbcopy/resize,
+`PageRef`/`PageMut` LSN views, a safe `write_descriptors` boundary and
+`RefCell` private-ref TLS. Remaining `unsafe_count=37` is centralized raw
+allocation/pool/page/syscall boundaries; `unwrap_expect=4` and `panic=4` are
+the documented deliberate boot-order/void-seam/invariant boundaries
+unchanged. Miri/ASan were not run locally (missing components and no network
+installs; recommend CI Miri/ASan lanes). Validation (offline, locked,
+crate-local): `cargo test --locked --offline -p bufmgr` (130 passed),
+`cargo check --locked --offline -p bufmgr --all-targets` (clean), `cargo
+clippy --locked --offline -p bufmgr --lib --no-deps -- -D warnings` (clean),
+`cargo fmt -p bufmgr -- --check`, `cargo metadata --locked --no-deps`,
+`git diff --check`, `check_doc_paths.py`, and `security_ratchet.py --check/
+--update/--check/--self-test` (26 checks) passed. Baseline diff touches only
+`crates/backend/storage/buffer/bufmgr` (`unsafe_count` 61 -> 37) and totals
+(`14210 -> 14186`).

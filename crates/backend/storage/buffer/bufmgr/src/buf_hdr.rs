@@ -280,8 +280,10 @@ pub fn BufferGetBlockPtr(buffer: Buffer) -> *mut u8 {
         !blocks.is_null() && buffer > 0 && buffer <= NBuffersInited(),
         "bad buffer ID: {buffer}"
     );
-    // SAFETY: in-bounds (caller-checked per C, debug-asserted).
-    unsafe { blocks.add((buffer as usize - 1) * BLCKSZ) }
+    // In-bounds (caller-checked per C, debug-asserted); wrapping_add keeps the
+    // address arithmetic safe without an unsafe block.
+    let offset = (buffer as usize).wrapping_sub(1).wrapping_mul(BLCKSZ);
+    blocks.wrapping_add(offset)
 }
 
 // C sizes for the BufferManagerShmemSize terms (LP64; the pgrust structs
@@ -356,8 +358,8 @@ pub fn BufferManagerShmemInit() -> PgResult<()> {
     let descs = res.descs as *mut BufferDescPadded;
     let io_cvs = res.cvs as *mut ConditionVariable;
     let boot = geo.boot_buffers;
-    // SAFETY: fresh reservation, nothing published yet.
-    unsafe { write_descriptors(descs, io_cvs, 0, boot, true) };
+    // Fresh reservation, nothing published yet.
+    write_descriptors(descs, io_cvs, 0, boot, true);
     POOL.blocks.store(res.blocks, Ordering::Relaxed);
     POOL.io_cvs.store(io_cvs, Ordering::Relaxed);
     POOL.nbuffers.store(boot, Ordering::Release);
@@ -386,10 +388,10 @@ pub fn BufferManagerShmemInit() -> PgResult<()> {
 /// chains them into a fresh freelist order (boot), else they are left out of
 /// the list for the caller to push.
 ///
-/// # Safety
-/// No other thread can reach these descriptors: they are above the published
-/// high-water (or the pool is unpublished / all children are dead).
-unsafe fn write_descriptors(
+/// Caller contract: no other thread can reach these descriptors — they are
+/// above the published high-water (or the pool is unpublished / all children
+/// are dead), so the raw writes are exclusive for the call.
+fn write_descriptors(
     descs: *mut BufferDescPadded,
     io_cvs: *mut ConditionVariable,
     lo: i32,
@@ -422,17 +424,15 @@ unsafe fn write_descriptors(
 /// loops that load NBuffersInited() see initialized descriptors.
 pub(crate) fn init_descriptor_range(lo: i32, hi: i32) {
     debug_assert!(lo == NBuffersInited() && hi > lo && hi <= crate::extent::max_buffers());
-    // SAFETY: [lo, hi) is above the published high-water, unreachable by any
-    // other thread; the resizer is serialized.
-    unsafe {
-        write_descriptors(
-            pool_descs() as *mut BufferDescPadded,
-            POOL.io_cvs.load(Ordering::Relaxed),
-            lo,
-            hi,
-            false,
-        )
-    };
+    // [lo, hi) is above the published high-water, unreachable by any other
+    // thread; the resizer is serialized.
+    write_descriptors(
+        pool_descs() as *mut BufferDescPadded,
+        POOL.io_cvs.load(Ordering::Relaxed),
+        lo,
+        hi,
+        false,
+    );
     POOL.nbuffers.store(hi, Ordering::Release);
 }
 
@@ -466,20 +466,19 @@ pub fn BufferManagerShmemResetAfterCrash() {
         desc.set_wait_backend_pgprocno(INVALID_PROC_NUMBER);
         desc.set_free_next(free_next);
         desc.set_io_wref(PgAioWaitRef::default());
-        // SAFETY: exclusive postmaster access as above; waiters is an
-        // UnsafeCell serialized by LW_FLAG_LOCKED in ordinary operation.
+        // SAFETY: every child is dead (crash choreography); the postmaster
+        // thread has exclusive access — no pin, lock holder, or waiter exists.
+        // waiters is an UnsafeCell serialized by LW_FLAG_LOCKED in ordinary
+        // operation; the IO CV is dropped/reinitialized off dead procs.
         unsafe {
             *desc.content_lock.waiters.get() = lmgr_proc_seams::proclist_head {
                 head: INVALID_PROC_NUMBER,
                 tail: INVALID_PROC_NUMBER,
             };
-        }
-        desc.state.store(0, Ordering::Relaxed);
-        desc.content_lock
-            .state
-            .store(lwlock::LW_FLAG_RELEASE_OK, Ordering::Relaxed);
-        // SAFETY: exclusive access as above; drops dead procs off the IO CV.
-        unsafe {
+            desc.state.store(0, Ordering::Relaxed);
+            desc.content_lock
+                .state
+                .store(lwlock::LW_FLAG_RELEASE_OK, Ordering::Relaxed);
             core::ptr::write(
                 POOL.io_cvs.load(Ordering::Relaxed).add(i as usize),
                 ConditionVariable::new(),

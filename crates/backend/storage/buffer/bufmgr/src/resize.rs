@@ -732,15 +732,13 @@ fn relocate_buffer(src: &BufferDesc, clean_victim: bool) -> PgResult<Relocated> 
             "shared buffer hash table corrupted",
         )));
     }
-    // SAFETY: both blocks are pinned by us alone and unreachable through the
-    // mapping (exclusive partition lock); distinct buffers never overlap.
-    unsafe {
-        core::ptr::copy_nonoverlapping(
-            BufferGetBlockPtr(BufferDescriptorGetBuffer(src)),
-            BufferGetBlockPtr(dst_buffer),
-            BLCKSZ,
-        );
-    }
+    // Both blocks are pinned by us alone and unreachable through the mapping
+    // (exclusive partition lock); distinct buffers never overlap.
+    crate::ops::copy_page_bytes(
+        BufferGetBlockPtr(dst_buffer),
+        BufferGetBlockPtr(BufferDescriptorGetBuffer(src)),
+        BLCKSZ,
+    );
     dst.set_tag(tag);
     src.set_tag(cleared_buftag());
     let moved = sst & (BM_TAG_VALID | BM_VALID | BM_PERMANENT | BUF_USAGECOUNT_MASK);

@@ -68,8 +68,8 @@ fn valid_page_into(buffer: &mut [u8], blkno: u32) {
     buffer[24..28].copy_from_slice(&blkno.to_ne_bytes());
     // The harness declares data_checksums_enabled, so every synthesized page
     // must carry a valid checksum: reads verify it (PageIsVerified).
-    // SAFETY: BLCKSZ image, 4-aligned (page fixtures are buffer-pool blocks).
-    let sum = unsafe { crate::write::checksum::page_checksum_raw(buffer.as_ptr(), blkno) };
+    // BLCKSZ image (page fixtures are buffer-pool blocks).
+    let sum = crate::write::checksum::page_checksum_raw(buffer.as_ptr(), blkno);
     set_u16(buffer, 8, sum);
 }
 
@@ -1192,6 +1192,21 @@ fn checksum_matches_c_reference() {
     }
     let zero = [0u8; BLCKSZ];
     assert_eq!(crate::write::page_checksum_for_tests(&zero, 42), 50816);
+}
+
+#[test]
+fn raw_checksum_matches_slice_on_unaligned_fixture() {
+    let mut buf = [0u8; BLCKSZ + 1];
+    for (i, b) in buf[1..].iter_mut().enumerate() {
+        *b = (i.wrapping_mul(37).wrapping_add(11) & 0xff) as u8;
+    }
+    // page_checksum expects the caller to have zeroed pd_checksum (bytes 8..10).
+    buf[1 + 8..1 + 10].fill(0);
+    let page: &[u8; BLCKSZ] = buf[1..].try_into().unwrap();
+    assert_eq!(
+        crate::write::checksum::page_checksum_raw(buf[1..].as_ptr(), 7),
+        crate::write::page_checksum_for_tests(page, 7)
+    );
 }
 
 // The VACUUM error-path contract: a pin the error path never released is
