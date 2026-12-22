@@ -239,6 +239,16 @@ Server log at termination confirmed the active statement was
 
 ### 2. `subselect` and `aggregates` — internal `leader_tls` ERROR (real product bug, high)
 
+**W38 update (2026-12-22): fixed.** See
+[`leader-tls-investigation.md`](leader-tls-investigation.md). `FREE` is now a
+per-thread marker (not leader-class) and `ARMED` no longer reads leader-class
+`STACK`/`SUPPRESS` at a `catalog_free` boundary; both queries return their
+expected 48/10 rows (and `execute foo(false)` returns 10000) on the debug
+binary with no `leader_tls` error, while both tests still fail on their
+previously reported planner/EXPLAIN/ordering/`balk` diffs.
+
+Original failure:
+
 ```diff
 @@ subselect: lateral group-by query @@
 - ten |  sum
@@ -373,12 +383,12 @@ Original failure:
    the smallest GIN table/row set, profiling where scan/delete blocks, and a
    timeout/regression test.
 2. **High — debug-build `leader_tls` FREE-touch error (`subselect`,
-   `aggregates`)**: two unrelated aggregate/queries fail with
+   `aggregates`) — fixed W38 (2026-12-22), see
+   [`leader-tls-investigation.md`](leader-tls-investigation.md)**: two
+   unrelated aggregate/queries failed with
    `leader_tls: gravity/deps/src/lib.rs FREE touched in a pool claim`
-   instead of returning rows. This is an internal debug safety assertion from
-   the gravity dependency pool-claim/thread-local path; it must be fixed or
-   the static moved to the proper thread-state carrier, and covered by a
-   regression query.
+   instead of returning rows; the debug guard false-positive on a pool claim's
+   legitimate `catalog_free` codegen region is removed and unit-tested.
 3. **High — runtime lowerer refusal D1018 (`join`)**: a correlated/lateral
    join shape with subquery/limit returns `gravity: refused ... D1018
    (node 5)` instead of the expected 0 rows. This is a real execution failure
@@ -438,7 +448,8 @@ Original failure:
    index workload) and add a minimal regression test reproducing it.
 2. Fix the `leader_tls` pool-claim FREE error triggered by `subselect` and
    `aggregates` queries; run the debug binary against those two tests as
-   acceptance.
+   acceptance. (Done W38: see
+   [`leader-tls-investigation.md`](leader-tls-investigation.md).)
 3. Fix or explicitly lower the D1018 shape from `join` so the query returns
    rows/supported error semantics rather than an internal refusal.
 4. Implement/verify parallel plan generation and parallel aggregate combine
