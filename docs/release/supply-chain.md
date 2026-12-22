@@ -11,6 +11,11 @@ Related documents:
 
 - [`docs/release/process.md`](process.md) — release runbook, artifact matrix,
   signing/notarization flow, rollback/yank policy.
+- [`docs/release/supply-chain-baseline.md`](supply-chain-baseline.md) — W47
+  online cargo-deny/cargo-audit baseline results, fixes, remaining blockers,
+  and concrete SBOM/signing/provenance/CI implementation plan.
+- [`scripts/release/supply_chain_audit.sh`](../../scripts/release/supply_chain_audit.sh)
+  — helper running the pinned online baseline in Docker or with local tools.
 - [`RELEASE_CHECKLIST.md`](../../RELEASE_CHECKLIST.md) — operator checklist.
 - `SECURITY.md` (W4, on `main`; merge prerequisite for this worktree) —
   vulnerability disclosure policy, supported versions, response targets,
@@ -128,14 +133,16 @@ Target controls:
   version drift across workspace members. Use `cargo tree -d --locked` to
   inspect duplicates; cargo-deny `[bans] multiple-versions = "warn"`
   surfaces them.
-- Per W4's `deny.toml` header (on `main`), the baseline lockfile has 1,158
-  packages: 946 path/workspace packages (943 workspace members plus
-  vendored/non-member path crates) and 212 crates.io packages, with 0 git
-  dependencies. Workspace crates are unpublished
-  (`[workspace.package] publish = false`, with a few explicit exceptions);
-  38 workspace members omit both `publish` and `license` metadata, which
-  can surface as `unlicensed` in `cargo deny check licenses` until their
-  manifests are fixed — do not paper over that with guessed clarifications.
+- Per `deny.toml`, the baseline lockfile has 1,158 packages: 946
+  path/workspace packages (944 workspace members plus the 2 vendored
+  `[patch.crates-io]` path crates) and 212 crates.io packages, with 0 git
+dependencies.
+  Workspace crates are unpublished (`[workspace.package] publish = false`);
+  W47 added `publish.workspace = true` to the 38 workspace members that
+  previously omitted both `publish` and `license` metadata, so all
+  workspace crates are covered by `[licenses.private] ignore = true` without
+  guessing license expressions. Do not paper over license errors with
+  guessed clarifications.
 - `[sources]` in `deny.toml` allows only the crates.io registry
   (`https://github.com/rust-lang/crates.io-index`), denies unknown
   registries and git sources, and allows no git dependencies. Adding a git
@@ -154,53 +161,64 @@ Target controls:
 
 ### cargo-deny (W4 `deny.toml`, on `main`)
 
-- `deny.toml` is owned by W4 and is **not edited by W12**. It was validated
-  with cargo-deny `0.22.3`; the release workflow pins that version and runs:
+- `deny.toml` is owned by W4; W47 made only minimal baseline/license-list
+  comment updates and no advisory ignores. The release workflow pins
+  cargo-deny `0.22.3` and runs:
 
   ```bash
   cargo deny check advisories bans licenses sources
   ```
 
-- Policies in `deny.toml` (per W4): graph uses `all-features = true` and
+- Policies in `deny.toml`: graph uses `all-features = true` and
   `no-default-features = false` so the shipped `main_main/full` graph and
   optional/test-feature crates are covered; `[advisories]` uses the RustSec
   database, sets `unmaintained = "all"` (warn) and `yanked = "warn"`, and
   `ignore = []` (vulnerabilities are always errors in cargo-deny 0.22);
   `[licenses]` allowlists permissive licenses (MIT, Apache-2.0,
   Apache-2.0 WITH LLVM-exception, BSD-2-Clause, BSD-3-Clause, 0BSD, ISC,
-  Zlib, BSL-1.0, Unlicense, CC0-1.0, Unicode-3.0) with
-  `confidence-threshold = 0.8` and `[licenses.private] ignore = true`;
-  `[bans]` warns on multiple versions/wildcards; `[sources]` denies unknown
-  registries/git.
-- **Baseline caveat (from W4):** validation so far parsed the TOML only; a
-  first online run is required to fetch the RustSec advisory database and
-  crates not in a local cache. Only 104/212 external crates had resolvable
-  license data offline; 108 need an online/cached run. Treat the first
-  release-workflow run as a baseline audit: triage every finding, add
-  exceptions only with a reason and tracking issue/expiry, and do not add
-  permissive/copyleft licenses to silence a failure.
-- Run locally once network/cache is available: `cargo deny check` (after
-  `cargo install --locked cargo-deny --version 0.22.3` or using the CI job).
+  Zlib, Unlicense, Unicode-3.0) with `confidence-threshold = 0.8` and
+  `[licenses.private] ignore = true`; `[bans]` warns on multiple
+  versions/wildcards; `[sources]` denies unknown registries/git.
+- **Online baseline executed (W47, 2026-12-22):** cargo-deny `0.22.3`
+  against the committed lockfile reports **advisories FAILED: 53 errors
+  (46 `wasmtime 48.0.2` optional oracle-only, 3 `serde_json 1.0.151`
+  shipped, 4 `zstd`/`zstd-safe`/`zstd-sys` shipped) and 4 yanked warnings**;
+  bans ok with 4 duplicate warnings; licenses ok after the 38 manifest
+  metadata fixes; sources ok. No advisory exceptions were added. The release
+  supply-chain job therefore fails closed until dependency upgrades land.
+  See [`docs/release/supply-chain-baseline.md`](supply-chain-baseline.md)
+  for exact advisory IDs, severity, recommended version constraints, and
+  the SBOM/signing/provenance plan.
+- Run locally/in Docker:
+  `scripts/release/supply_chain_audit.sh` (Docker default) or
+  `cargo deny check` after `cargo install --locked cargo-deny --version
+  0.22.3`; keep the online run in release/nightly CI.
 
-### cargo-audit (TODO)
+### cargo-audit (baseline done; gate TODO)
 
-- Not installed/run in CI or release workflow yet. **TODO:** choose and pin
-  a `cargo-audit` version (compatible with the pinned toolchain), add a
-  release preflight gate (`cargo audit` against the RustSec database), and
-  record its version/output in the release checklist. Failures must be
-  triaged before publishing; document accepted risks in `deny.toml`/the
-  release record with rationale and expiry. `cargo-deny` advisories already
-  covers RustSec for the workspace graph; `cargo-audit` provides a
-  second/independent check and handles lockfile advisories directly.
+- Baseline `cargo-audit 0.23.0` executed online by W47: **53
+  vulnerabilities found, 15 allowed warnings** (11 `unsound` advisories + 4
+  yanked crates; same vulnerability set as cargo-deny, plus unsound findings
+  cargo-deny 0.22.3 did not emit). Details in
+  [`docs/release/supply-chain-baseline.md`](supply-chain-baseline.md).
+- Not yet wired in CI or the release workflow. **TODO:** pin `cargo-audit
+  0.23.0` (or a newer reviewed version), add `cargo audit` to the release
+  supply-chain gate after the dependency remediation makes it green, add a
+  scheduled online audit job (no secrets), and record the version/output in
+  the release checklist. Failures must be triaged before publishing;
+  document any accepted risk in `deny.toml`/the release record with
+  rationale and expiry. Do not ignore shipped `serde_json`/`zstd`
+  advisories.
 
 ### cargo-vet (evaluate; TODO)
 
-- No `supply-chain/` audit store or `cargo vet` configuration exists.
-  Evaluate `cargo vet` for third-party dependency trust/audit evidence
-  (especially for the ~212 crates.io crates and vendored patches) before GA;
-  if adopted, commit the audit store, document the trust policy, and wire
-  `cargo vet --locked` into release preflight. Not a beta blocker, but
-  recommended for G4/GA supply-chain maturity.
+- No committed cargo-vet audit store or configuration exists; W47 checked
+  candidate `cargo-vet 0.10.5` but did not install/evaluate it. Evaluate
+  `cargo vet` for third-party dependency trust/audit evidence (especially
+  for the ~212 crates.io crates and vendored patches) before GA; if adopted,
+  commit the audit store, document the trust policy, and wire `cargo vet
+  --locked` into release preflight. Not a beta blocker, but recommended for
+  G4/GA supply-chain maturity.
 
 ### Other hygiene
 
@@ -479,12 +497,12 @@ Distribution requirements and controls:
 | Control | Owner | Status / next action |
 | --- | --- | --- |
 | Pinned Rust 1.96.0 (`rust-toolchain.toml`) + `--locked` | Maintainers | In place; record rustc/cargo in `BUILD_INFO.json` |
-| `deny.toml` (W4) + cargo-deny 0.22.3 release job | W4/W12 | On `main`; merge prerequisite; first online audit TODO |
+| `deny.toml` (W4) + cargo-deny 0.22.3 release job | W4/W12 | On `main`; W47 online baseline executed — advisories FAILED (53 errors, 4 warnings) pending dependency upgrades; licenses/bans/sources green |
 | Pin `RUST_IMAGE` and Linux build container/package set by digest | W12/release-eng | TODO |
 | Pin GitHub Actions by SHA; Dependabot/Renovate | W12/maintainers | TODO |
-| Pinned `cargo-audit` gate | W12 | TODO (blocking GA) |
+| Pinned `cargo-audit` gate | W12 | W47 baseline run with 0.23.0 (53 vulns, 15 warnings); CI wiring TODO (blocking GA) |
 | `cargo-vet` evaluation | W12/W4 | TODO (recommended for GA) |
-| SBOM via pinned cargo-cyclonedx/syft + container SBOM | W12/release-eng | TODO (blocking GA; workflow warns/fails closed) |
+| SBOM via pinned cargo-cyclonedx 0.5.10 / syft v1.58.0 + container SBOM | W12/release-eng | TODO (blocking GA; concrete plan in `docs/release/supply-chain-baseline.md`) |
 | SLSA-style provenance/Sigstore attestations | W12/release-eng | TODO (blocking GA) |
 | Reproducible build recipe (path remap, vendoring, two-build check) | W12/release-eng | TODO; packaging deterministic-ish now |
 | Restore PGO/tuned builder scripts or fix README claims | W11/W12 | Open gap |

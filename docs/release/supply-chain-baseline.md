@@ -1,0 +1,673 @@
+# pgrust Supply-Chain Baseline Audit (W47 / G8)
+
+Status: **online baseline recorded 2026-12-22** on branch
+`swarm/w47-supply-chain` (base commit
+`c87708b1e69df1a250437348bb58e266930d8186`, `Cargo.lock` SHA-256
+`c4a4798be66691319c616d8d79ba285618efcbee213cbaa9c3586603be722e7c`).
+This report executes the online audit that `deny.toml` and
+`docs/release/supply-chain.md` previously only planned, records the real
+findings, fixes the safe metadata-only findings, and gives the concrete
+implementation plan for SBOM generation, release signing/notarization,
+provenance, reproducible builds, and CI wiring.
+
+Read this together with:
+
+- [`docs/release/supply-chain.md`](supply-chain.md) — ongoing policy and
+  target controls for the dependency graph, SBOM, provenance, signing keys,
+  reproducibility, and AGPL/licensing.
+- [`docs/release/process.md`](process.md) — release runbook, artifact
+  matrix, signing/notarization procedure, rollback/yank policy.
+- [`docs/security/hardening.md`](../security/hardening.md) — operator
+  hardening checklist and audit commands.
+- [`deny.toml`](../../deny.toml) — cargo-deny configuration (owned by W4;
+  updated minimally here with baseline notes and license-list cleanup).
+- [`RELEASE_CHECKLIST.md`](../../RELEASE_CHECKLIST.md) — operator release
+  gate checklist.
+- [`SECURITY.md`](../../SECURITY.md) — vulnerability disclosure policy.
+- [`scripts/release/supply_chain_audit.sh`](../../scripts/release/supply_chain_audit.sh)
+  — reproducible helper for these exact online commands in Docker or with
+  local/cargo-bin tools.
+
+## 1. Environment, tool versions, and exact commands
+
+The audit ran on the macOS arm64 host **inside Docker** (`rust:1.96-bookworm`,
+Debian 12 bookworm, linux/arm64) with network access, without installing
+packages on the host:
+
+- Container image: `rust:1.96-bookworm`, image ID
+  `sha256:a339861ae23e9abb272cea45dfafde21760d2ce6577a70f8a926153677902663`
+  (`rust@sha256:a339861ae23e9abb272cea45dfafde21760d2ce6577a70f8a926153677902663`).
+  The image currently reports `rustc 1.96.1 (31fca3adb 2026-06-26)` and
+  `cargo 1.96.1 (356927216 2026-06-26)`. The repository
+  `rust-toolchain.toml` pins `1.96.0`; cargo-deny/cargo-audit only read
+  manifest/lockfile metadata and compile no pgrust code, so this patch-level
+  difference does not affect dependency resolution. Build containers for
+  release artifacts still use the pinned `rust-toolchain.toml` (1.96.0) and
+  must be pinned by image digest (see §5.4).
+- Tools installed in the container from crates.io with `--locked` into a
+  temporary `/cache` outside the repository (not left on the host):
+  - `cargo-deny 0.22.3` — the exact version already pinned by
+    `.github/workflows/release.yml` and expected by `deny.toml`.
+  - `cargo-audit 0.23.0` — latest crates.io release at baseline time;
+    candidate pin for the release/nightly gate.
+  - `cargo-vet 0.10.5` was checked on crates.io but **not installed/run**;
+    see §2.3.
+- Advisory data: cargo-deny fetched
+  `https://github.com/rustsec/advisory-db`; cargo-audit loaded 1,673
+  security advisories and updated the crates.io index. Both tools scanned
+  the committed `Cargo.lock` with 1,158 packages (946 path/workspace
+  packages — 944 workspace members plus the 2 vendored `[patch.crates-io]`
+  path crates — and 212 crates.io packages, 0 git dependencies).
+
+Exact commands (from the repository root; the helper script runs the same
+commands, defaulting to the Docker container):
+
+```bash
+# Container setup used for the baseline (repo mounted read-only)
+# -v "$PWD:/work:ro" -v "<cache>:/cache" -w /work
+# -e CARGO_HOME=/cache/cargo-home -e RUSTUP_TOOLCHAIN=1.96.1
+# -e PATH=/cache/install/bin:/usr/local/cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+# rust:1.96-bookworm
+cargo install --locked cargo-deny --version 0.22.3 --root /cache/install
+cargo install --locked cargo-audit --version 0.23.0 --root /cache/install
+
+# Release workflow command (subset of checks):
+cargo deny check advisories bans licenses sources
+# Full cargo-deny check:
+cargo deny check
+# Independent lockfile/RustSec audit:
+cargo audit
+```
+
+Helper wrapper added in W47:
+
+```bash
+scripts/release/supply_chain_audit.sh --help
+scripts/release/supply_chain_audit.sh                 # Docker: deny subset + audit
+scripts/release/supply_chain_audit.sh --full          # + full cargo deny check
+CARGO_BIN_DIR="$HOME/.cargo/bin" scripts/release/supply_chain_audit.sh --local
+```
+
+The helper mounts the repository **read-only**, keeps tool/registry cache
+outside the repo (`PGRUST_SUPPLY_CHAIN_CACHE_DIR`), does not modify host
+packages, and exits non-zero if any requested check fails. It does not
+ignore or downgrade findings.
+
+### Graph scope constraint (all-features vs shipped graph)
+
+`deny.toml` sets `[graph] all-features = true, no-default-features = false`,
+so cargo-deny audits the union of all workspace features, including optional
+test/oracle crates that are not present in a shipped binary. The shipped
+release build is `-p main_main --features main_main/full`. Reverse-dependency
+checks with `cargo tree --locked -p main_main --features main_main/full -i
+<crate>` at this commit established:
+
+- **Present in `main_main/full` (shipped):** `serde_json 1.0.151` (via
+  `instaux`, which parses instance-aux HTTP JSON bodies in
+  `crates/backend/postmaster/instaux/src/`) and the `zstd` stack:
+  `zstd 0.13.3`, `zstd-safe 7.2.4`, `zstd-sys 2.0.16+zstd.1.5.7` (via
+  backup/compression, parquet and WAL compression users).
+- **Absent from `main_main/full` (all-features/oracle/test only):**
+  `wasmtime 48.0.2` (optional `wasmtime-oracle` feature on
+  `crates/gravity/expr/Cargo.toml` and
+  `crates/gravity/backend/wasm/Cargo.toml`), `rustix 1.1.5` (via
+  `wasmtime`/`wasmtime-internal-fiber` and `memfd`),
+  `pin-project-lite 0.2.17` (via `futures-util`/`tracing` tooling/test
+  dependencies), and direct `serde`/`serde_derive`.
+
+This distinction matters for triage and priority, but **it is not used to
+hide or ignore vulnerabilities**: `deny.toml` intentionally keeps
+all-features coverage so optional/test graphs cannot drift, and every
+finding below still needs either a dependency upgrade or an explicit,
+reviewed exception with rationale and expiry (none added).
+
+## 2. Baseline results (before W47 changes)
+
+### 2.1 cargo-deny
+
+`cargo deny check advisories bans licenses sources` exited **5** (the
+release workflow step fails):
+
+- **advisories: FAILED** — 53 vulnerability errors, 4 yanked-crate warnings.
+  No unmaintained-crate warnings were reported by cargo-deny 0.22.3 in this
+  run; `ignore = []` remains empty.
+- **bans: ok** — 0 errors, 4 duplicate-version warnings.
+- **licenses: FAILED** — 38 `unlicensed` errors for unpublished workspace
+  members lacking `publish` metadata, plus 38 `no-license-field` warnings
+  for those crates and 2 `license-not-encountered` warnings for unused
+  allow-list entries `BSL-1.0` and `CC0-1.0`.
+- **sources: ok** — 0 errors/warnings; crates.io only, 0 git dependencies,
+  two intentional `[patch.crates-io]` path patches
+  (`third_party/libmimalloc-sys`, `third_party/allocator-api2`) remain
+  recognized as workspace/path packages.
+
+`cargo deny check` (full) produced the same failures and exit status.
+
+#### Vulnerabilities (53 entries, all advisories from the RustSec DB)
+
+Severity is the RustSec CVSS rating where present (`not rated` when the
+advisory has no CVSS score). The "upgrade" column is the advisory's
+patched-version constraint; a single upgrade satisfying the latest
+constraint fixes the earlier advisories for that crate.
+
+| Advisory | Crate / version | Severity | Patched/upgrade constraint |
+| --- | --- | --- | --- |
+| `RUSTSEC-2026-0649` | `serde_json` 1.0.151 | not rated | Upgrade to >=1.0.157 |
+| `RUSTSEC-2026-0650` | `serde_json` 1.0.151 | not rated | Upgrade to >=1.0.157 |
+| `RUSTSEC-2026-0659` | `serde_json` 1.0.151 | not rated | Upgrade to >=1.0.156 |
+| `RUSTSEC-2026-0315` | `wasmtime` 48.0.2 | 5.7 (medium) | Upgrade to >=48.0.3, <49.0.0 OR >=49.0.1 |
+| `RUSTSEC-2026-0316` | `wasmtime` 48.0.2 | 1 (low) | Upgrade to >=36.0.16, <37.0.0 OR >=48.0.3, <49.0.0 OR >=49.0.1 |
+| `RUSTSEC-2026-0325` | `wasmtime` 48.0.2 | 5.9 (medium) | Upgrade to >=48.0.4, <49.0.0 OR >=49.0.2 |
+| `RUSTSEC-2026-0326` | `wasmtime` 48.0.2 | 5.7 (medium) | Upgrade to >=48.0.4, <49.0.0 OR >=49.0.2 |
+| `RUSTSEC-2026-0327` | `wasmtime` 48.0.2 | 9.3 (critical) | Upgrade to >=48.0.4, <49.0.0 OR >=49.0.2 |
+| `RUSTSEC-2026-0353` | `wasmtime` 48.0.2 | 5.9 (medium) | Upgrade to >=48.0.6, <49.0.0 OR >=49.0.3 |
+| `RUSTSEC-2026-0354` | `wasmtime` 48.0.2 | 5.9 (medium) | Upgrade to >=48.0.6, <49.0.0 OR >=49.0.3 |
+| `RUSTSEC-2026-0355` | `wasmtime` 48.0.2 | 5.9 (medium) | Upgrade to >=48.0.6, <49.0.0 OR >=49.0.3 |
+| `RUSTSEC-2026-0356` | `wasmtime` 48.0.2 | 5.3 (medium) | Upgrade to >=48.0.6, <49.0.0 OR >=49.0.3 |
+| `RUSTSEC-2026-0357` | `wasmtime` 48.0.2 | 5.9 (medium) | Upgrade to >=48.0.6, <49.0.0 OR >=49.0.3 |
+| `RUSTSEC-2026-0358` | `wasmtime` 48.0.2 | 5.9 (medium) | Upgrade to >=48.0.6, <49.0.0 OR >=49.0.3 |
+| `RUSTSEC-2026-0359` | `wasmtime` 48.0.2 | 5.3 (medium) | Upgrade to >=48.0.6, <49.0.0 OR >=49.0.3 |
+| `RUSTSEC-2026-0361` | `wasmtime` 48.0.2 | 5.9 (medium) | Upgrade to >=48.0.6, <49.0.0 OR >=49.0.3 |
+| `RUSTSEC-2026-0362` | `wasmtime` 48.0.2 | 5.9 (medium) | Upgrade to >=48.0.6, <49.0.0 OR >=49.0.3 |
+| `RUSTSEC-2026-0363` | `wasmtime` 48.0.2 | 6.2 (medium) | Upgrade to >=36.0.18, <37.0.0 OR >=48.0.6, <49.0.0 OR >=49.0.3 |
+| `RUSTSEC-2026-0364` | `wasmtime` 48.0.2 | 2.1 (low) | Upgrade to >=48.0.6, <49.0.0 OR >=49.0.3 |
+| `RUSTSEC-2026-0378` | `wasmtime` 48.0.2 | 5.7 (medium) | Upgrade to >=48.0.7, <49.0.0 OR >=49.0.4 |
+| `RUSTSEC-2026-0379` | `wasmtime` 48.0.2 | 9.9 (critical) | Upgrade to >=36.0.19, <37.0.0 OR >=48.0.7, <49.0.0 OR >=49.0.4 |
+| `RUSTSEC-2026-0422` | `wasmtime` 48.0.2 | 1.8 (low) | Upgrade to >=48.0.8, <49.0.0 OR >=49.0.5, <50.0.0 OR >=50.0.1 |
+| `RUSTSEC-2026-0423` | `wasmtime` 48.0.2 | not rated | Upgrade to >=48.0.8, <49.0.0 OR >=49.0.5, <50.0.0 OR >=50.0.1 |
+| `RUSTSEC-2026-0424` | `wasmtime` 48.0.2 | not rated | Upgrade to >=36.0.20, <37.0.0 OR >=48.0.8, <49.0.0 OR >=49.0.5, <50.0.0 OR >=50.0.1 |
+| `RUSTSEC-2026-0566` | `wasmtime` 48.0.2 | not rated | Upgrade to >=36.0.21, <37.0.0 OR >=48.0.9, <49.0.0 OR >=49.0.6, <50.0.0 OR >=50.0.2 |
+| `RUSTSEC-2026-0567` | `wasmtime` 48.0.2 | not rated | Upgrade to >=48.0.9, <49.0.0 OR >=49.0.6, <50.0.0 OR >=50.0.2 |
+| `RUSTSEC-2026-0568` | `wasmtime` 48.0.2 | 4.7 (medium) | Upgrade to >=48.0.9, <49.0.0 OR >=49.0.6, <50.0.0 OR >=50.0.2 |
+| `RUSTSEC-2026-0569` | `wasmtime` 48.0.2 | not rated | Upgrade to >=36.0.21, <37.0.0 OR >=48.0.9, <49.0.0 OR >=49.0.6, <50.0.0 OR >=50.0.2 |
+| `RUSTSEC-2026-0570` | `wasmtime` 48.0.2 | 2.2 (low) | Upgrade to >=48.0.9, <49.0.0 OR >=49.0.6, <50.0.0 OR >=50.0.2 |
+| `RUSTSEC-2026-0571` | `wasmtime` 48.0.2 | not rated | Upgrade to >=36.0.21, <37.0.0 OR >=48.0.9, <49.0.0 OR >=49.0.6, <50.0.0 OR >=50.0.2 |
+| `RUSTSEC-2026-0572` | `wasmtime` 48.0.2 | 3.1 (low) | Upgrade to >=48.0.9, <49.0.0 OR >=49.0.6, <50.0.0 OR >=50.0.2 |
+| `RUSTSEC-2026-0573` | `wasmtime` 48.0.2 | not rated | Upgrade to >=48.0.9, <49.0.0 OR >=49.0.6, <50.0.0 OR >=50.0.2 |
+| `RUSTSEC-2026-0633` | `wasmtime` 48.0.2 | 6.1 (medium) | Upgrade to >=36.0.24, <37.0.0 OR >=48.0.11, <49.0.0 OR >=50.0.4, <51.0.0 OR >=51.0.1 |
+| `RUSTSEC-2026-0634` | `wasmtime` 48.0.2 | 9.8 (critical) | Upgrade to >=36.0.24, <37.0.0 OR >=48.0.11, <49.0.0 OR >=50.0.4, <51.0.0 OR >=51.0.1 |
+| `RUSTSEC-2026-0635` | `wasmtime` 48.0.2 | 6 (medium) | Upgrade to >=48.0.11, <49.0.0 OR >=50.0.4 |
+| `RUSTSEC-2026-0636` | `wasmtime` 48.0.2 | 2.3 (low) | Upgrade to >=48.0.11, <49.0.0 OR >=50.0.4, <51.0.0 OR >=51.0.1 |
+| `RUSTSEC-2026-0637` | `wasmtime` 48.0.2 | 9.8 (critical) | Upgrade to >=36.0.24, <37.0.0 OR >=48.0.11, <49.0.0 OR >=50.0.4, <51.0.0 OR >=51.0.1 |
+| `RUSTSEC-2026-0638` | `wasmtime` 48.0.2 | 7.5 (high) | Upgrade to >=36.0.24, <37.0.0 OR >=48.0.11, <49.0.0 OR >=50.0.4, <51.0.0 OR >=51.0.1 |
+| `RUSTSEC-2026-0639` | `wasmtime` 48.0.2 | 7.5 (high) | Upgrade to >=36.0.24, <37.0.0 OR >=48.0.11, <49.0.0 OR >=50.0.4, <51.0.0 OR >=51.0.1 |
+| `RUSTSEC-2026-0640` | `wasmtime` 48.0.2 | 3.3 (low) | Upgrade to >=36.0.24, <37.0.0 OR >=48.0.11, <49.0.0 OR >=50.0.4, <51.0.0 OR >=51.0.1 |
+| `RUSTSEC-2026-0641` | `wasmtime` 48.0.2 | 6 (medium) | Upgrade to >=48.0.11, <49.0.0 OR >=50.0.4, <51.0.0 OR >=51.0.1 |
+| `RUSTSEC-2026-0642` | `wasmtime` 48.0.2 | 3.7 (low) | Upgrade to >=36.0.24, <37.0.0 OR >=48.0.11, <49.0.0 OR >=50.0.4, <51.0.0 OR >=51.0.1 |
+| `RUSTSEC-2026-0643` | `wasmtime` 48.0.2 | 2.3 (low) | Upgrade to >=48.0.11, <49.0.0 OR >=50.0.4, <51.0.0 OR >=51.0.1 |
+| `RUSTSEC-2026-0646` | `wasmtime` 48.0.2 | 6 (medium) | Upgrade to >=36.0.24, <37.0.0 OR >=48.0.11, <49.0.0 OR >=50.0.4, <51.0.0 OR >=51.0.1 |
+| `RUSTSEC-2026-0647` | `wasmtime` 48.0.2 | 5.3 (medium) | Upgrade to >=48.0.11, <49.0.0 OR >=50.0.4 |
+| `RUSTSEC-2026-0648` | `wasmtime` 48.0.2 | 2.3 (low) | Upgrade to >=36.0.24, <37.0.0 OR >=48.0.11, <49.0.0 OR >=50.0.4, <51.0.0 OR >=51.0.1 |
+| `RUSTSEC-2026-0691` | `wasmtime` 48.0.2 | 6 (medium) | Upgrade to >=36.0.25, <37.0.0 OR >=48.0.12, <49.0.0 OR >=50.0.5, <51.0.0 OR >=51.0.2 |
+| `RUSTSEC-2026-0692` | `wasmtime` 48.0.2 | 7.7 (high) | Upgrade to >=48.0.12, <49.0.0 OR >=50.0.5, <51.0.0 OR >=51.0.2 |
+| `RUSTSEC-2026-0693` | `wasmtime` 48.0.2 | not rated | Upgrade to >=36.0.25, <37.0.0 OR >=48.0.12, <49.0.0 OR >=50.0.5, <51.0.0 OR >=51.0.2 |
+| `RUSTSEC-2026-0391` | `zstd` 0.13.3 | not rated | Upgrade to ^0.13.4 OR >=0.14.3 |
+| `RUSTSEC-2026-0398` | `zstd-safe` 7.2.4 | not rated | Upgrade to ^7.4.0 OR >=8.2.0 |
+| `RUSTSEC-2026-0403` | `zstd-safe` 7.2.4 | not rated | Upgrade to ^7.4.0 OR >=8.2.0 |
+| `RUSTSEC-2026-0410` | `zstd-sys` 2.0.16+zstd.1.5.7 | not rated | Upgrade to >=2.1.2 |
+
+All 46 `wasmtime 48.0.2` advisories are fixed by upgrading within the
+existing `wasmtime = "48"` requirement to `>=48.0.12` (or to a newer
+supported line: `>=50.0.5, <51.0.0` or `>=51.0.2`). The 3 `serde_json
+1.0.151` advisories are fixed by `>=1.0.157` (or `>=1.0.156` for
+`RUSTSEC-2026-0659`). The `zstd` stack is fixed by `zstd >=0.13.4`
+(or `>=0.14.3`), `zstd-safe ^7.4.0` (or `>=8.2.0`), and `zstd-sys >=2.1.2`.
+
+#### Yanked crates (4 warnings)
+
+| Crate / version | Context | Suggested action |
+| --- | --- | --- |
+| `serde` 1.0.229 | Yanked in lockfile; all-features/test graph | Refresh to a non-yanked release (together with `serde_core`/`serde_derive`) |
+| `serde_core` 1.0.229 | Yanked; used by shipped `serde_json 1.0.151`; `serde 1.0.229` pins it `=1.0.229` | Update the `serde` + `serde_core` + `serde_derive` set together |
+| `serde_derive` 1.0.229 | Yanked; all-features/test graph | Same refresh as `serde` |
+| `pin-project-lite` 0.2.17 | Yanked; via `futures-util 0.3.34` / `tracing 0.1.44` (not shipped `main_main/full`) | Update to the next non-yanked patch release |
+
+#### Duplicate versions (4 warnings; bans check ok)
+
+| Crate | Versions in `Cargo.lock` | Triage |
+| --- | --- | --- |
+| `getrandom` | 0.2.17 / 0.4.3 | Warning only; triage on dependency updates, no blanket skip |
+| `hashbrown` | 0.16.1 / 0.17.1 | Warning only; triage on dependency updates |
+| `syn` | 2.0.119 / 3.0.10 | Warning only; proc-macro transition duplicate |
+| `windows-sys` | 0.59.0 / 0.61.2 | Warning only; Windows target only |
+
+#### License/source findings (38 unlicensed errors, all fixed in W47)
+
+The 38 workspace members missing both `publish` and `license` metadata
+were (by manifest directory):
+
+```text
+crates/backend/access/heap/heapam_handler
+crates/backend/access/table/tableam_vocab
+crates/backend/catalog/catalog_indexing
+crates/backend/catalog/catalog_storage
+crates/backend/catalog/pg_conversion
+crates/backend/catalog/storage_xlog
+crates/backend/commands/event_trigger
+crates/backend/commands/event_trigger_seams
+crates/backend/commands/extension_seams
+crates/backend/commands/foreigncmds_seams
+crates/backend/commands/sequence
+crates/backend/commands/sequence_seams
+crates/backend/commands/sequence_xlog
+crates/backend/commands/tablecmds
+crates/backend/commands/typecmds
+crates/backend/commands/typecmds_seams
+crates/backend/executor/execgrouping
+crates/backend/executor/execreplication
+crates/backend/executor/instrument
+crates/backend/optimizer/path/allpaths
+crates/backend/optimizer/path/equivclass
+crates/backend/optimizer/path/indxpath
+crates/backend/parser/parse_utilcmd
+crates/backend/replication/logical/proto
+crates/backend/replication/logical/relation
+crates/backend/replication/logical/worker
+crates/backend/replication/origin
+crates/backend/rewrite/rewrite_define_seams
+crates/backend/rewrite/rewrite_manip
+crates/backend/storage/ipc/standby
+crates/backend/utils/adt/domains
+crates/backend/utils/adt/expandedrecord
+crates/backend/utils/adt/expandedrecord_seams
+crates/backend/utils/adt/pgstatfuncs
+crates/backend/utils/cache/cache_evtcache
+crates/backend/utils/fmgr/funcapi_srf
+crates/backend/utils/mb/conv
+crates/contrib/pgoutput
+```
+
+They had no `license` expression and no `publish = false` (so cargo-deny
+could not treat them as private via `[licenses.private] ignore = true`).
+The 212 crates.io dependencies all had resolvable license data accepted by
+the allow-list; the two unused allow-list entries caused only
+`license-not-encountered` warnings. No external crate triggered an
+unlicensed/denied-license error.
+
+### 2.2 cargo-audit
+
+`cargo audit` (0.23.0) exited **1**:
+
+```text
+error: 53 vulnerabilities found!
+warning: 15 allowed warnings found
+```
+
+The 53 vulnerabilities are the same set as cargo-deny advisories above
+(`serde_json` 3, `wasmtime` 46, `zstd` 1, `zstd-safe` 2, `zstd-sys` 1).
+The 15 warnings break down as 11 `unsound` advisories and 4 `yanked`
+crates:
+
+| Warning | Advisory | Crate / version | Title | Patched version |
+| --- | --- | --- | --- | --- |
+| unsound | `RUSTSEC-2026-0486` | `rustix` 1.1.5 | xattr functions mark unwritten bytes as initialized when given a zero-length buffer | `>=1.1.6` |
+| unsound | `RUSTSEC-2026-0395` | `zstd-safe` 7.2.4 | Use-after-free with `CParameter::StableInBuffer` | `^7.4.0` or `>=8.2.0` |
+| unsound | `RUSTSEC-2026-0396` | `zstd-safe` 7.2.4 | `Seekable` reads a NULL or out-of-bounds seek table | `^7.4.0` or `>=8.2.0` |
+| unsound | `RUSTSEC-2026-0397` | `zstd-safe` 7.2.4 | `OutBuffer::around_pos` exposes uninitialized memory | `^7.4.0` or `>=8.2.0` |
+| unsound | `RUSTSEC-2026-0399` | `zstd-safe` 7.2.4 | Use-after-free through `init_using_cdict` and `init_using_ddict` | `^7.4.0` or `>=8.2.0` |
+| unsound | `RUSTSEC-2026-0400` | `zstd-safe` 7.2.4 | Use-after-free of a dictionary after a one-shot call on a context with an open stream | `^7.4.0` or `>=8.2.0` |
+| unsound | `RUSTSEC-2026-0401` | `zstd-safe` 7.2.4 | Out-of-bounds read in `train_from_buffer` when sample sizes overflow | `^7.4.0` or `>=8.2.0` |
+| unsound | `RUSTSEC-2026-0402` | `zstd-safe` 7.2.4 | Heap buffer overflow in `CCtx::try_clone` on a multithreaded context | `^7.4.0` or `>=8.2.0` |
+| unsound | `RUSTSEC-2026-0404` | `zstd-safe` 7.2.4 | Double free in `DCtx::try_clone` | `^7.4.0` or `>=8.2.0` |
+| unsound | `RUSTSEC-2026-0405` | `zstd-safe` 7.2.4 | Out-of-bounds read with an out-of-range `InBuffer::pos` | `^7.4.0` or `>=8.2.0` |
+| unsound | `RUSTSEC-2026-0406` | `zstd-safe` 7.2.4 | Use-after-free when changing a multithreaded context with an unfinished frame | `^7.4.0` or `>=8.2.0` |
+| yanked | — | `pin-project-lite` 0.2.17 | — | next non-yanked release |
+| yanked | — | `serde` 1.0.229 | — | next non-yanked release (update family together) |
+| yanked | — | `serde_core` 1.0.229 | — | next non-yanked release (update family together) |
+| yanked | — | `serde_derive` 1.0.229 | — | next non-yanked release (update family together) |
+
+**Tool-coverage observation:** cargo-deny 0.22.3 reported the 53
+vulnerabilities and 4 yanked entries but did **not** emit the 11 `unsound`
+warnings that cargo-audit reported. Keep both tools in the baseline/gate
+candidate list until cargo-deny's advisory coverage/configuration for
+`unsound` is confirmed on the pinned version; do not drop cargo-audit as a
+"duplicate" check.
+
+### 2.3 cargo-vet status
+
+`cargo vet` is not installed/configured in this checkout and there is no
+committed audit store or trust policy. It was not run; adopting cargo-vet
+(0.10.5 candidate) for third-party trust evidence remains an evaluation item
+for GA, not a prerequisite for this baseline. Do not claim a cargo-vet
+result until an audit store and policy are committed.
+
+## 3. Changes made in W47 and justification
+
+1. **Fixed 38 unlicensed workspace members** by adding one metadata line,
+   `publish.workspace = true`, to each of the 38 `Cargo.toml` manifests
+   listed in §2.1 (matching the existing 908 unpublished workspace
+   manifests, which inherit `[workspace.package] publish = false`). This is
+   metadata-only; it does not guess a license, does not change crate code or
+   dependency requirements, and lets `[licenses.private] ignore = true`
+   apply as designed. Verified with `cargo metadata --no-deps --locked`
+   (success inside the container) and a rerun of cargo-deny licenses
+   (green). No other `Cargo.toml` fields were changed.
+2. **Updated `deny.toml` comments/allow-list without weakening policy:**
+   - Recorded the online baseline result and graph distinction in the
+     header; replaced the stale "38 manifests currently omit..." and
+     "first online run required" notes.
+   - Removed the two unused license allow-list entries (`BSL-1.0`,
+     `CC0-1.0`) that caused `license-not-encountered` warnings in the full
+     online graph. Re-add only after review if a future dependency requires
+     one.
+   - Corrected the `[bans]` duplicate-version comment to the actual baseline
+     duplicates (`getrandom`, `hashbrown`, `syn`, `windows-sys`).
+   - **Did not add any `[advisories] ignore`, license clarification, or
+     bans skip.** Vulnerabilities remain denied and `cargo deny check` stays
+     red until dependency fixes land.
+3. **Added this baseline report and the reusable helper**
+   `scripts/release/supply_chain_audit.sh`.
+4. **Updated `docs/release/supply-chain.md` and
+   `docs/security/hardening.md` minimally** to point at the executed
+   baseline and current failing advisories/commands; no release workflow
+   edits were needed (the existing `supply-chain` job already pins
+   cargo-deny `0.22.3` and runs the exact command, so no pin/command
+   correction was required).
+5. **Did not bump dependencies or edit `Cargo.lock`/Rust source** in this
+   task. The shipped `serde_json`/`zstd` advisories require a reviewed
+   lockfile/dependency update (tracked in §4); ignoring them would hide
+   real vulnerabilities.
+
+### Final status after W47 changes
+
+`cargo deny check advisories bans licenses sources` again exited **1** (only
+advisories remain as errors; release workflow command still fails closed):
+
+```text
+advisories FAILED: 53 errors, 4 warnings, 0 notes
+          bans ok: 0 errors, 4 warnings, 0 notes
+      licenses ok: 0 errors, 0 warnings, 1139 notes
+       sources ok: 0 errors, 0 warnings, 0 notes
+```
+
+`cargo deny check` (full) exited **1** with the same summary.
+`cargo audit` still reports the same 53 vulnerabilities and 15 allowed
+warnings (metadata-only manifest edits do not change `Cargo.lock`).
+**Licenses, bans (warnings only), and sources are green; advisories are the
+remaining hard blocker.**
+
+## 4. Remaining blockers and owner decisions
+
+| Priority | Finding / blocker | Scope / reachability | Owner | Required action / decision |
+| --- | --- | --- | --- | --- |
+| P0 | `serde_json 1.0.151`: `RUSTSEC-2026-0649`, `-0650`, `-0659` | **Shipped** `main_main/full` via `instaux`, which deserializes instance-aux HTTP JSON bodies | Dependency owner + W4 (deny.toml) | Update to `serde_json >=1.0.157` in `Cargo.lock`/workspace deps, run aux/JSON tests, review lockfile. Do not ignore. |
+| P0 | `zstd 0.13.3` `RUSTSEC-2026-0391`; `zstd-safe 7.2.4` `-0398`, `-0403` + 10 unsound warnings; `zstd-sys 2.0.16+zstd.1.5.7` `-0410` | **Shipped** `main_main/full` via backup/compression/parquet/WAL users. `-0410` is a WASM allocator-shim advisory, likely not native-reachable, but still flagged in the lockfile | Dependency owner + W4 | Update `zstd >=0.13.4` (or `>=0.14.3`), `zstd-safe ^7.4.0`/`>=8.2.0`, `zstd-sys >=2.1.2`; verify API compatibility and compression/parquet/WAL tests. Document whether `-0410` is unreachable on native targets if an exception is ever requested. |
+| P1 | `wasmtime 48.0.2`: 46 advisories (5 critical/high CVSS entries among them: `RUSTSEC-2026-0379`, `-0327`, `-0634`, `-0637`, plus `-0638`/`-0639`/`-0692` high) | **Not shipped** `main_main/full`; optional `wasmtime-oracle` feature/tests only (`crates/gravity/expr`, `crates/gravity/backend/wasm`). All 46 fixed by `wasmtime >=48.0.12` within the `"48"` requirement | Dependency owner / gravity oracle owner | Upgrade `wasmtime` to `>=48.0.12` (or newer line) and refresh the lockfile; keep all-features coverage. If upgrade is deferred, require an explicit reachability decision and time-boxed exception (owner sign-off), not a silent ignore. |
+| P1 | `rustix 1.1.5` unsound `RUSTSEC-2026-0486` | Not shipped `main_main/full`; via `wasmtime`/`memfd` | Dependency owner | Update `rustix >=1.1.6` (usually resolved by the `wasmtime`/lockfile refresh). |
+| P1 | Yanked `serde 1.0.229`, `serde_core 1.0.229`, `serde_derive 1.0.229`, `pin-project-lite 0.2.17` | `serde_core` is in shipped graph via `serde_json`; others all-features/test | Dependency owner | Refresh lockfile to non-yanked releases; update the serde family together (`serde 1.0.229` pins `serde_core = 1.0.229`). |
+| P2 | 4 duplicate-version warnings | Warning only (bans ok) | Dependency owner | Triage during the lockfile refresh; keep warn or add a justified `skip` with reason if a future policy lowers noise. Not a release gate failure today. |
+| Decision | Release gating while advisories are red | `.github/workflows/release.yml` supply-chain job runs cargo-deny and fails on findings; no waiver branch in that step | W12/release-eng + maintainers | Block `v*` release tags until dependency remediation lands and cargo-deny is green (or a documented, reviewed exception with reachability analysis and expiry exists). Do not add ignores just to pass. |
+| Decision | cargo-audit gate pin and nightly cadence | cargo-audit 0.23.0 verified locally; not yet in workflow | W12/release-eng | After baseline green, pin 0.23.0 in the release supply-chain job and add a scheduled online audit job (see §5.5). |
+| Decision | cargo-vet adoption | No audit store/policy | W12 + W4/maintainers | Evaluate before GA; if adopted commit the audit store/trust policy and wire `cargo vet --locked`; not a beta blocker. |
+
+**Exact recommended remediation commands (for the dependency-fix task,
+not run here; review resulting `Cargo.lock` diff):**
+
+```bash
+# Shipped advisories:
+cargo update -p serde_json
+cargo update -p zstd -p zstd-safe -p zstd-sys
+# Oracle/test + lockfile hygiene:
+cargo update -p wasmtime -p rustix
+cargo update -p serde -p serde_core -p serde_derive
+cargo update -p pin-project-lite
+# Verify versions satisfy the patched constraints in §2.1, then rerun:
+scripts/release/supply_chain_audit.sh --full
+```
+
+A plain `cargo update` is deliberately not prescribed: bump only the
+named packages, confirm the resulting versions meet the advisory
+constraints, review `Cargo.lock`, and run the relevant build/tests. Note
+that `wasmtime` is pinned by `wasmtime = { version = "48", ... }` in
+`Cargo.toml`; `cargo update -p wasmtime` can select `48.0.12+` without
+changing the workspace requirement, but check whether a newer major line is
+preferred when the oracle is next validated.
+
+## 5. Concrete implementation plan: SBOM, signing/provenance, reproducibility, CI
+
+Nothing in this section is implemented or claimed as done in W47 unless
+explicitly marked verified. Each step names a candidate tool version and
+exact command shape to make the follow-up implementation task concrete.
+
+### 5.1 SBOM generation (TODO / GA blocking)
+
+**Tooling candidates (verified available 2026-12-22; pin exact release +
+checksum before enabling):**
+
+- `cargo-cyclonedx` **0.5.10** (latest crates.io release; CLI help verified
+  in the baseline container with `--format json --spec-version 1.5
+  --features/--all-features/--target/--override-filename`).
+- `syft` **v1.58.0** (latest GitHub release observed 2026-12-22; pin the
+  release asset SHA-256 or a distroless/verified tool image by digest).
+
+**Plan:**
+
+1. **Shipped source SBOM (required per platform/release):** from a clean
+   tagged checkout at the release commit, run pinned cargo-cyclonedx against
+   the shipped crate/features for each target determinant (at minimum the
+   Linux/macOS release targets; or `--target all` if a single multi-target
+   SBOM is chosen):
+   ```bash
+   cargo cyclonedx \
+     --manifest-path crates/backend/main/main_main/Cargo.toml \
+     --format json --spec-version 1.5 \
+     --features full \
+     --target <target-triple> \
+     --override-filename pgrust-<version>-<target>.cdx.json
+   ```
+   (Confirm output location and copy into the release artifact directory.)
+   The primary SBOM must cover the shipped `main_main/full` dependency graph,
+   workspace path crates, the two `third_party/` patches with their
+   versions/licenses, `Cargo.lock` pins, and metadata linking the source
+   commit/tag, `Cargo.lock` SHA-256, rustc/cargo version, features, and
+   target triple.
+2. **All-features / workspace inventory SBOM (alignment with `deny.toml`):**
+   generate a clearly labelled second SBOM with `--all-features` (or a
+   syft directory scan of the clean checkout including `Cargo.lock` and
+   `third_party/`) so feature-gated/test/oracle crates such as `wasmtime`
+   are visible as inventory, with a clear note that they are not in the
+   shipped `main_main/full` binary. This keeps the SBOM aligned with
+   `deny.toml`'s all-features audit while the shipped SBOM describes what
+   is actually distributed.
+3. **Container SBOM:** once the Docker image is published, run pinned syft
+   against the immutable digest (never a mutable tag):
+   ```bash
+   syft malisper/pgrust@sha256:<image-digest> \
+     -o cyclonedx-json=pgrust-<version>-container.cdx.json
+   ```
+   Also scan the image filesystem for PostgreSQL 18 client tools from the
+   pinned `POSTGRES_BASE` digest and include AGPL license/notice metadata.
+4. **Validation gate before publish:** parse JSON and assert `bomFormat ==
+   "CycloneDX"`, expected `specVersion`, non-empty
+   `metadata.component`/`components`, source commit/tag, `Cargo.lock`
+   hash, and component counts checked against `Cargo.lock` (1,158 packages
+   for workspace/all-features; shipped count filtered to the `full`
+   graph). Record generator name/version and SBOM SHA-256 in the release
+   notes and sign/attest the SBOM (see §5.2/§5.3). Attach as
+   `pgrust-<version>*.cdx.json` and list it in `MANIFEST.txt`. Do not
+   attach a placeholder SBOM.
+5. **Optional cross-check:** evaluate `cargo sbom` or another CycloneDX
+   generator as a second opinion; do not block on it if cargo-cyclonedx +
+   syft outputs validate.
+
+### 5.2 Release signing, tags, and key custody (TODO / GA blocking)
+
+**Prefer keyless signing; no long-lived artifact software key.**
+
+1. **Sigstore keyless (artifacts, SBOM, provenance):**
+   - Use GitHub Actions OIDC in the release workflow with a protected
+     `release` environment (required reviewers). Grant `id-token: write`
+     and `attestations: write` only to the attestation job and `contents:
+     read` there; keep `contents: write` only on the draft-release job.
+   - Pin `actions/attest-build-provenance` (and any `cosign`/syft action)
+     to a full commit SHA, never a mutable tag. Current workflow actions
+     use major tags; SHA-pinning all actions and enabling Dependabot is a
+     prerequisite before enabling signed release gates.
+   - Attest each tarball and SBOM with `actions/attest-build-provenance`
+     (Sigstore bundle + Rekor transparency log); optionally also create
+     detached cosign blob signatures/bundles over `SHA256SUMS` and the SBOM
+     (`cosign attest-blob` / `cosign sign-blob` with OIDC) and attach them
+     as release assets.
+   - Document verification in the release notes/checklist:
+     ```bash
+     gh attestation verify pgrust-<version>-<platform>.tar.gz \
+       --repo <owner>/<repo>
+     cosign verify-blob \
+       --bundle <file>.bundle \
+       --certificate-identity-regexp '^https://github\.com/<owner>/<repo>/\.github/workflows/release\.yml@refs/tags/v.*$' \
+       --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+       <file>
+     ```
+     Verify identity/ref/workflow, not just signature presence. Do not
+     advertise SLSA L3 (normal GitHub-hosted workflow is L2-like at best).
+2. **macOS Developer ID + notarization (required for GA; removes ad-hoc
+   Gatekeeper caveat):**
+   - Secrets in the protected `release` environment only:
+     `MACOS_SIGN_CERT_P12_BASE64`, `MACOS_SIGN_CERT_PASSWORD`,
+     `MACOS_SIGN_IDENTITY`, `APPLE_NOTARY_KEY_ID`,
+     `APPLE_NOTARY_ISSUER_ID`, `APPLE_NOTARY_KEY_P8_BASE64` (names already
+     documented in `docs/release/process.md`). Never echo secrets or commit
+     key material; create a temporary keychain and remove it plus notary
+     key files in an `always()` step.
+   - Sign Mach-O binaries before packaging so checksums cover signed
+     bytes: `codesign --force --timestamp --options runtime --sign
+     "$MACOS_SIGN_IDENTITY" <binary>`, verify `codesign --verify --strict
+     --verbose=2`, and check hardened runtime.
+   - Notarize with `xcrun notarytool submit --wait` and a chosen
+     distributable (zip/pkg/dmg); staple where supported, verify with
+     `xcrun stapler validate` / `spctl -a -vv`; document online vs stapled
+     checks for tarballs. Fail closed for non-prerelease tags; prerelease
+     waiver only if explicitly recorded in the release checklist/report.
+   - Rotation: revoke/reissue Developer ID cert or API key at Apple, update
+     encrypted secrets, record change; rotate on maintainer change.
+3. **Tags and optional GPG/SSH signing:**
+   - Require protected `v*` tags/branches and multi-maintainer release
+     approval (repository settings, outside this worktree).
+   - Use signed annotated tags (`git tag -s` or SSH-signed) once release
+     keys exist, publish fingerprints/public keys in the repo/security docs,
+     keep offline encrypted backup + revocation certificate, and prefer
+     hardware-backed keys. Tag signing is separate from artifact/SBOM
+     keyless signing.
+4. **Docker Hub / image signing:**
+   - Store a scoped repository token (or use OIDC/trusted publishing if
+     available) in the protected `release` environment; rotate on
+     maintainer changes; never use a personal password or fake credential.
+   - Push multi-arch `malisper/pgrust:v<version>` + per-arch tags by digest;
+     never move `latest` for a prerelease. Sign/attest the image digest with
+     cosign keyless/`gh attestation verify` and attach the container SBOM
+     attestation. Record immutable image digest(s) in release notes and
+     `MANIFEST.txt`.
+
+### 5.3 Provenance / SLSA-style attestations (TODO / GA blocking)
+
+1. Generate one signed in-toto/SLSA provenance statement per artifact
+   (tarball, SBOM, and container image digest) using GitHub OIDC keyless
+   signing. Include: source repository/commit/tag; workflow path + ref +
+   commit SHA; trigger/event and build invocation identity; toolchain
+   versions (`rustc`, `cargo`, cargo-cyclonedx/syft versions); feature set
+   (`main_main/full`, `--profile dist`); profile; `Cargo.lock` SHA-256
+   (`c4a4798b...` at baseline); container base digests; subject artifact
+   names + SHA-256 digests; and materials (source commit, lockfile, build
+   image digest).
+2. Attach the attestations/JSONL bundles to the draft release (or publish
+   to the attestations store) and do not publish until a verification step
+   on the draft succeeds (`gh attestation verify` on every tarball/SBOM).
+3. For the container, once buildx publish exists, use
+   `--provenance=true --sbom=true` (or explicit cosign attestation) and
+   record the digest/attestation manifest in release metadata.
+4. Keep `BUILD_INFO.json` + `SHA256SUMS` as secondary integrity metadata;
+   never present same-channel checksums as authenticity proof. Start with
+   SLSA Build L2-like claims only; L3 requires hardened builder/isolation
+   review and must not be claimed before that review.
+
+### 5.4 Reproducible builds (TODO / GA blocking)
+
+1. **Hermetic inputs:** pin `RUST_IMAGE=rust:1.96.0-bookworm` (and the
+   Debian/build container package set including RE2/perl/cc/pkg-config) by
+   digest in `Dockerfile` and `scripts/build-image.sh`; keep
+   `POSTGRES_BASE` digest-pinned; lock `Cargo.lock`; vendor crates or use a
+   checksum-verified offline cache/mirror (`cargo vendor --locked` /
+   `cargo build --offline --locked`). Audit `[patch.crates-io]` patches at
+   every bump (mimalloc 9 patches including CVE-2026-74674; allocator-api2).
+2. **Deterministic build environment:** set `CARGO_INCREMENTAL=0`,
+   `TZ=UTC`, `LC_ALL=C`, clean/stable `CARGO_HOME` and target dir,
+   `SOURCE_DATE_EPOCH` from the commit; adopt `--remap-path-prefix` mapping
+   the checkout to `/build/pgrust` and evaluate `-C trim-paths` on pinned
+   Rust 1.96.0; record linker/cc versions; avoid nondeterministic
+   build-id/timestamps; keep the dormant x86_64 DT_RELR switch off until
+   validated.
+3. **Metadata:** record `Cargo.lock` SHA-256 and SBOM hash/digest in
+   `BUILD_INFO.json`/provenance; keep build script deterministic tar
+   packaging (already sorted members/modes/mtimes/gzip -n).
+4. **Verification job:** add a reproducibility job that builds the same
+   tag twice in clean environments (or rebuilds from source) and compares
+   `SHA256SUMS`/binary/tarball hashes. Start with unsigned Linux tarballs;
+   document allowed variance for signed macOS artifacts and PGO builds;
+   pin PGO corpus/profdata and restore or remove missing PGO builder
+   claims before advertising tuned artifacts. Do not claim bit-for-bit
+   reproducibility until a two-build comparison passes and the recipe is
+   recorded.
+
+### 5.5 CI wiring: nightly vs release (TODO)
+
+**Current state:** `.github/workflows/release.yml` has a `supply-chain`
+job pinning cargo-deny `0.22.3` and running
+`cargo deny check advisories bans licenses sources`. It will fail on the
+current lockfile because of the advisories in §2; that fail-closed behavior
+is correct. It does not yet run cargo-audit, produce SBOMs, sign/notarize,
+or attest provenance; those TODOs are explicit fail-closed/warned gates.
+
+**Recommended sequence:**
+
+1. **Dependency remediation first (separate focused PR, W4/dependency
+   owner):** apply the upgrades in §4, regenerate and review `Cargo.lock`,
+   rerun `scripts/release/supply_chain_audit.sh --full`; require
+   `advisories ok` and `cargo audit` 0 vulnerabilities, with yanked/unsound
+   warnings resolved or explicitly triaged. Re-evaluate whether any
+   exception is genuinely needed; if so add reason + owner + expiry, never a
+   blanket ignore.
+2. **Release workflow supply-chain job (existing job, minimal additions
+   after green):** pin `cargo-audit 0.23.0` alongside cargo-deny `0.22.3`
+   (both installed `--locked` into a cached tool dir or pinned prebuilt
+   checksum-verified binaries), run `cargo audit` after the cargo-deny
+   command, and make both required. Keep the command fail-closed; keep
+   cargo-deny's all-features graph (`deny.toml`) and do not replace it with
+   a shipped-only graph. Optionally run `cargo deny check` full for
+   consistency (same checks today).
+3. **Scheduled/nightly online advisory job (no secrets):** add a
+   scheduled (daily or weekly) + `workflow_dispatch` job — either in
+   `.github/workflows/nightly.yml` or a dedicated audit workflow, with
+   top-level `permissions: contents: read` — that runs the pinned online
+   cargo-deny + cargo-audit against the default branch (and optionally
+   release tags) with network access; upload logs/JSON or SARIF artifacts
+   for triage and fail/notify on new advisories. This complements the
+   offline nightly lanes and catches new RustSec advisories between
+   releases without needing release credentials. Pin all actions by full
+   commit SHA and enable Dependabot/Renovate for Cargo + Actions.
+4. **Release SBOM/attestation/signing jobs:**
+   - After build/package: a separate SBOM job (contents: read) generates
+     and validates source + per-platform SBOMs with pinned cargo-cyclonedx
+     0.5.10/syft v1.58.0, uploads them as workflow artifacts; release job
+     downloads and attaches them + lists hashes in `MANIFEST.txt`.
+   - A provenance/attestation job (permissions `id-token: write`,
+     `attestations: write`, `contents: read`) attests tarballs/SBOMs and
+     produces/attaches signed provenance; a verification step runs
+     `gh attestation verify` before publish. If secrets/signing are not
+     configured: warn only for prerelease with an explicit checklist
+     waiver, fail closed for non-prerelease (as already scaffolded).
+   - macOS signing/notarization stays gated on the protected `release`
+     environment secrets and fails closed for GA until implemented and
+     tested on a draft release; temporary keychain cleanup in `always()`.
+   - Docker publish/digest/container SBOM/provenance job gated on protected
+     registry credentials; multi-arch buildx with pinned bases; record
+     digest(s) and never move `latest` for a prerelease.
+   - Pin every third-party action to a commit SHA before enabling any
+     signing/attestation job; protect `v*` tags and `release` environment;
+     record all verification commands in release notes/runbook.
+5. **Ordering and verification:** preflight → supply-chain (cargo-deny +
+   cargo-audit green) → build/package → SBOM + provenance/sign → draft
+   release → operator verifies checksums, SBOM JSON, attestation
+   verification (`gh attestation verify`/cosign), macOS `codesign`/`spctl`
+   and artifact smoke test per `RELEASE_CHECKLIST.md` → publish manually
+   (prerelease flag for `-beta`/`-rc`). Never claim an unimplemented gate
+   or attach placeholder SBOM/provenance/signatures.

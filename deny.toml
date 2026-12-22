@@ -5,25 +5,29 @@
 #   cargo deny check advisories bans licenses sources
 #
 # Notes for this workspace (see docs/security/hardening.md for operator steps):
-#   * `Cargo.lock` pins 1,158 packages: 946 path/workspace packages (943
-#     workspace members plus vendored/non-member path crates) and 212 crates
+#   * `Cargo.lock` pins 1,158 packages: 946 path/workspace packages (944
+#     workspace members plus the 2 vendored path crates) and 212 crates
 #     from crates.io, with 0 git dependencies.
-#   * Workspace crates are unpublished (`[workspace.package] publish = false`,
-#     inherited by 901 members; 4 members set `publish = false` explicitly).
-#     38 workspace members currently omit both `publish` and `license`
-#     metadata; `[licenses.private] ignore = true` only skips unpublished
-#     crates, so `cargo deny check licenses` may report those 38 as
-#     `unlicensed` until their Cargo.toml metadata is fixed (outside this
-#     file's scope). Do not paper over that with guessed clarifications.
+#   * Workspace crates are unpublished (`[workspace.package] publish = false`).
+#     All 944 workspace members now inherit `publish = false` (including 38
+#     members that previously omitted both `publish` and `license`; their
+#     manifests gained `publish.workspace = true` in W47). This lets
+#     `[licenses.private] ignore = true` skip them without guessing a license
+#     expression. Do not paper over license errors with guessed clarifications.
 #   * Two path-patched third-party crates are intentional `[patch.crates-io]`
 #     overrides in `third_party/`:
 #       - libmimalloc-sys 0.1.49 (MIT; vendored mimalloc v3.3.2, 9 local
 #         patches documented in Cargo.toml, including CVE-2026-74674)
 #       - allocator-api2 0.2.21 (MIT OR Apache-2.0)
 #     Review/re-audit these patches whenever bumping the crates.
-#   * A first online run is required to fetch the RustSec advisory database
-#     and crate sources not present in a local cache; this repository's
-#     baseline validation only parsed the TOML (see hardening.md).
+#   * Online baseline (2026-12-22, cargo-deny 0.22.3, all-features graph;
+#     see docs/release/supply-chain-baseline.md): advisories FAILED (53
+#     vulnerable entries in wasmtime 48.0.2 [optional wasmtime-oracle only],
+#     serde_json 1.0.151 [shipped], zstd/zstd-safe/zstd-sys [shipped], plus 4
+#     yanked lockfile entries), bans ok with 4 duplicate-version warnings,
+#     licenses ok after the 38 manifest metadata fixes, sources ok. No
+#     advisory ignore is added here: fix by updating the dependencies and
+#     keep `cargo deny check` red until then.
 #   * cargo-deny 0.22 removed the `vulnerability` and `notice` keys from
 #     `[advisories]`; vulnerabilities are always denied. Do not copy older
 #     `vulnerability = "deny"` examples into this file.
@@ -48,8 +52,8 @@ feature-depth = 1
 db-urls = ["https://github.com/rustsec/advisory-db"]
 # Vulnerabilities (RUSTSEC informational/patched vulnerabilities) are always
 # errors in cargo-deny 0.22; there is no lint-level key to disable them.
-# Policy for unmaintained/unsound crates: warn on the entire graph so they
-# are triaged and documented; promote to deny once the baseline is clean.
+# Policy for unmaintained crates: warn on the entire graph so they are
+# triaged and documented; promote to deny once the baseline is clean.
 # Allowed values in 0.22.3: "all", "workspace", "transitive", "none".
 unmaintained = "all"
 # Warn (do not fail) on yanked crate versions; lockfile updates should remove
@@ -65,11 +69,11 @@ ignore = []
 # Licenses
 # ----------------------------------------------------------------------------
 [licenses]
-# Allow-list of permissive licenses observed in the local Cargo registry cache
-# (104/212 external crates had resolvable license data offline; 108 were not
-# in the local cache and must be checked by an online/cached `cargo deny
-# check licenses`). Add new licenses only after review; do not add
-# copyleft/AGPL-incompatible licenses just to silence a failure.
+# Allow-list of permissive licenses observed in the online all-features graph
+# (cargo-deny 0.22.3, 2026-12-22). BSL-1.0 and CC0-1.0 were removed after the
+# online baseline showed neither is encountered. Add new licenses only after
+# review; do not add copyleft/AGPL-incompatible licenses just to silence a
+# failure.
 allow = [
     "MIT",
     "Apache-2.0",
@@ -79,9 +83,7 @@ allow = [
     "0BSD",
     "ISC",
     "Zlib",
-    "BSL-1.0",
     "Unlicense",
-    "CC0-1.0",
     "Unicode-3.0",
 ]
 confidence-threshold = 0.8
@@ -99,16 +101,18 @@ confidence-threshold = 0.8
 [licenses.private]
 # All workspace crates are internal/unpublished by policy. This lets their
 # missing per-crate license metadata pass; external dependency licenses are
-# still checked. See the header note about 38 manifests lacking publish=false.
+# still checked. All 944 workspace members set publish = false (including the
+# 38 manifests fixed in W47).
 ignore = true
 
 # ----------------------------------------------------------------------------
 # Bans (duplicates, wildcards, feature/policy checks)
 # ----------------------------------------------------------------------------
 [bans]
-# Warn on duplicate versions rather than fail; known lockfile duplicates
-# include embedded-io, getrandom, hashbrown, syn, and windows-sys. Triage on
-# dependency updates; no blanket `skip` entries are added here.
+# Warn on duplicate versions rather than fail; baseline lockfile duplicates
+# are getrandom (0.2.17/0.4.3), hashbrown (0.16.1/0.17.1), syn
+# (2.0.119/3.0.10), and windows-sys (0.59.0/0.61.2). Triage on dependency
+# updates; no blanket `skip` entries are added here.
 multiple-versions = "warn"
 wildcards = "allow"
 highlight = "all"

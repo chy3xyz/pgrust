@@ -148,11 +148,23 @@ It accompanies:
   cargo vet --locked
   ```
 
-  Notes: an online run is needed to fetch the RustSec advisory database and
-  crates not in the local cache. `cargo deny check licenses` may report a small
-  number of unpublished workspace members lacking license metadata until their
-  `Cargo.toml` metadata is fixed; fix metadata rather than adding guessed
-  clarifications. See `deny.toml` header for the current baseline.
+  Notes: these commands need network/cache access for the RustSec advisory
+  database and crates.io metadata. W47 executed the online baseline on
+  2026-12-22 with cargo-deny `0.22.3` and cargo-audit `0.23.0` in the
+  `rust:1.96-bookworm` container:
+  [`docs/release/supply-chain-baseline.md`](../release/supply-chain-baseline.md).
+  The 38 unpublished workspace manifests that previously lacked
+  `publish`/license metadata were fixed by adding `publish.workspace = true`
+  (licenses/bans/sources checks are green; no guessed license
+  clarifications). Advisories still **fail** at baseline: 53 vulnerable
+  entries (`serde_json 1.0.151` and `zstd`/`zstd-safe`/`zstd-sys` in shipped
+  `main_main/full`; `wasmtime 48.0.2` in the optional oracle graph) plus 4
+  yanked crates, and cargo-audit reports 11 `unsound` warnings. Upgrade the
+  affected dependencies before publishing; do not add ignores to silence
+  them. Re-run with `scripts/release/supply_chain_audit.sh` (Docker default)
+  or `scripts/release/supply_chain_audit.sh --local` with local tools. See
+  `deny.toml` header and the baseline report for exact IDs and the
+  SBOM/signing/provenance plan.
 - [ ] Do not use `cargo install`/unreviewed binaries in production images; build
   from a reviewed Dockerfile/tarball and record image digests and checksums.
 - [ ] Generate an SBOM per release (e.g. `cargo cyclonedx` or `syft`) and retain

@@ -2,6 +2,7 @@
 name = "conv"
 version = "0.1.0"
 edition = "2021"
+publish.workspace = true
 
 [dependencies]
 datum = { path = "../../../../_support/types/datum" }
