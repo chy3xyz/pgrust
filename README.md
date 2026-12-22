@@ -280,9 +280,10 @@ The production-readiness program (goals G0–G4 and workstreams W1–W12) has
 landed verification, runbook, security, monitoring, and release scaffolding,
 but live pgrust deployments still have to be validated for backup/restore/PITR,
 upgrades, replication/failover, soak, columnar, and performance gates.
-Experimental gated self-PITR drills (W111/W116/W119/W126) exercise small-scale
-pgrust restore, extra-database/DDL, concurrent-writer, and `pgrcolumnar`
-by-reference archive-part scenarios, but they are not production PITR evidence.
+Experimental gated self-PITR drills (W111/W116/W119/W126/W141) exercise
+small-scale pgrust restore, extra-database/DDL, concurrent-writer,
+`pgrcolumnar` by-reference archive-part, and multi-promotion timeline-history
+plus archive-corruption scenarios, but they are not production PITR evidence.
 
 - Start with the [production-readiness index](docs/production/README.md) and
   [goals/status](docs/production/GOALS.md).

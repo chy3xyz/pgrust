@@ -88,7 +88,7 @@ Details and caveats:
 | `scripts/ops/restore_drill.sh` (`--mode local`) | `initdb`, `postgres`, `pg_restore`, `psql` | Official PostgreSQL 18 server+client tools via `PG_BIN`/`--pg-bin` or `PATH`; major 18 is enforced |
 | `scripts/ops/restore_drill.sh` (`--mode docker`) | Docker CLI and a locally present `postgres:18` image | The image must be pre-pulled/preloaded; the script never pulls images |
 | `scripts/ops/pitr_drill.sh` | `pg_basebackup`, `pg_verifybackup`, `psql`; native target also `postgres`; pgrust target uses pgrust `postgres` (optional `psql`) and share tree via `--target-pg-bin`/`--target-pgrust-sharedir` | Official PostgreSQL 18 tools via `PG_BIN`/`--pg-bin` or `PATH` for backup/verify/client; major 18 is enforced for native and pgrust target binaries |
-| `scripts/ci/live-pgrust-drills.sh --modes self-pitr --experimental-pgrust-pitr` | Built pgrust `postgres`/`initdb`/`psql` + share tree; official PG18 `pg_basebackup`, `pg_verifybackup`, `psql` | Experimental repeatable self-PITR harness (W119 adds concurrent-writer-during-basebackup and `pgrcolumnar` DML/flush/compaction scenarios; W126 adds extra-database/schema/sequence+DDL-during/after-backup and `pgrcolumnar` by-reference `pgrc_archive_parts` + missing-archive-part negative); requires `--bin-dir` (artifact) and `--pg-bin`/`PG_BIN` (or PG18 tools on `PATH`); default without `--experimental-pgrust-pitr` only checks the gate and SKIPs, and missing PG18 tools SKIP the experimental step with an explicit reason |
+| `scripts/ci/live-pgrust-drills.sh --modes self-pitr --experimental-pgrust-pitr` | Built pgrust `postgres`/`initdb`/`psql` + share tree; official PG18 `pg_basebackup`, `pg_verifybackup`, `psql` | Experimental repeatable self-PITR harness (W119 adds concurrent-writer-during-basebackup and `pgrcolumnar` DML/flush/compaction scenarios; W126 adds extra-database/schema/sequence+DDL-during/after-backup and `pgrcolumnar` by-reference `pgrc_archive_parts` + missing-archive-part negative; W141 adds multi-promotion timeline history 1->2->3 via `--promote-archive`/`--target-timeline`/`--expect-timeline` plus corrupted `.pgrc` part, truncated/garbage WAL segment, and missing-timeline-history negatives); requires `--bin-dir` (artifact) and `--pg-bin`/`PG_BIN` (or PG18 tools on `PATH`); default without `--experimental-pgrust-pitr` only checks the gate and SKIPs, and missing PG18 tools SKIP the experimental step with an explicit reason |
 
 Common prerequisites: bash (the scripts are compatible with bash 3.2+), standard
 POSIX utilities (`find`, `awk`, `sed`, `mktemp`, `date`, `cp`, `rm`), and either
@@ -650,6 +650,25 @@ Target-time/target-LSN semantics and source mutations:
   record after the captured time and promotes at the target. This is convenient
   for an end-to-end test on a disposable source, but it also mutates the
   source; do not run it against a production primary without approval.
+- `--target-timeline TIMELINE` (default PostgreSQL `latest`) sets
+  `recovery_target_timeline` to `latest` or a positive numeric timeline ID;
+  timeline history files are fetched from `--wal-archive` through
+  `restore_command`. `--expect-timeline N` asserts that the promoted target
+  reports numeric timeline N (`pg_walfile_name(pg_current_wal_lsn())`), checks
+  the recovered `pg_wal/N.history` (and parent history for N > 2), and adds
+  `timeline=N` to `PITR_DRILL_OK`.
+- `--after-promote-sql SQL` (repeatable; experimental, requires
+  `--experimental-pgrust`) runs SQL on the recovered disposable target after
+  promotion and before verification (for writing new-timeline rows).
+  `--promote-archive DIR` (experimental, requires `--experimental-pgrust`)
+  requires an existing writable directory; the promoted disposable target runs
+  with `archive_mode=on` and archives its timeline history file and new-timeline
+  WAL into DIR. After `--after-promote-sql`, the drill captures `promoted_lsn`,
+  writes a post-promotion marker transaction, switches WAL, waits for the
+  promoted history file/segment(s), logs `captured promote target lsn as X/Y
+  (promoted timeline N)`, and reports `promoted_lsn=X/Y` in `PITR_DRILL_OK`.
+  `--wal-archive` stays read-only unless the caller explicitly passes the same
+  directory as `--promote-archive`.
 
 Example fresh-basebackup drill on a test/approved source with post-backup
 workload and `--target-time now`:
@@ -713,24 +732,37 @@ Gating and SKIP behavior:
   ADD COLUMN`/post-target exclusion); (6) `pgrcolumnar` by-reference
   `pgrc_archive_parts` PITR (`--source-guc` reference/on/min-bytes, post-backup
   insert+`pgrc_flush`, archived `.pgrc` parts fetched by `restore_command`,
-  post-target row excluded); (7) a missing-segment negative (removes the
-  target WAL segment from a copied archive; recovery must fail, exit 1); (8)
-  an early-target negative (`--target-time '2000-01-01 00:00:00+00'`;
-  promotion alone is not success, so the strict row assertion must fail, exit
-  1); (9) a failing-archive negative (`archive_command=false`,
-  `--archive-wait 2`; wait timeout exits 1); and (10) a missing-archive-part
+  post-target row excluded); (7) a multi-promotion timeline-history scenario
+  (`self_pitr_timeline`: base backup on timeline 1, recover and promote to
+  timeline 2 with `--expect-timeline 2`, `--after-promote-sql`, and
+  `--promote-archive` writing `00000002.history` + timeline-2 WAL, then restore
+  from the same base backup + merged archive to `--target-lsn <promoted_lsn>`
+  with `--target-timeline latest --expect-timeline 3`, verifying rows at both
+  stages and parent/current history files); (8) a missing-segment negative
+  (removes the target WAL segment from a copied archive; recovery must fail,
+  exit 1); (9) an early-target negative (`--target-time '2000-01-01
+  00:00:00+00'`; promotion alone is not success, so the strict row assertion
+  must fail, exit 1); (10) a failing-archive negative (`archive_command=false`,
+  `--archive-wait 2`; wait timeout exits 1); (11) a missing-archive-part
   negative (removes `.pgrc` parts from a copied archive; recovery must exit 1
-  with the fail-loud `FILE_REF ... is not available` error). Any unexpected
-  success or wrong exit code is a FAIL.
+  with the fail-loud `FILE_REF ... is not available` error); (12) a
+  corrupted-archive-part negative (garbage bytes in archived `.pgrc` parts;
+  exit 1 with `does not hold the referenced bytes`); (13) truncated and
+  garbage archived WAL segment negatives (exit 1 with wrong-size or invalid
+  magic/FATAL); and (14) a missing-timeline-history negative (explicit
+  `--target-timeline 2` without `00000002.history`; exit 1 with `recovery
+  target timeline 2 does not exist`). Any unexpected success or wrong exit code
+  is a FAIL.
 - The mode is **experimental and not production evidence**. It is intentionally
   not wired into the weekly `live-smoke` workflow or PR mandatory gates (the
   `ubuntu-24.04` job does not install official PG18 tools); run it locally or
   in an explicit `postgres:18` container with a built artifact. Offline
-  `scripts/ops/test_pitr_drill.sh` covers 44 option/validation/stub-failure
-  cases including missing/empty archive validation, concurrent-writer and
-  source-GUC gating/validation/stub failure, extra-database/verify-db and
-  post-backup DDL dry-run cases, and unsupported flags. W116, W119 and W126
-  live results are recorded in `docs/production/pitr-pgrust-live-results.md`.
+  `scripts/ops/test_pitr_drill.sh` covers 58 option/validation/stub-failure
+  cases including missing/empty archive validation, concurrent-writer,
+  after-promote/promote-archive and source-GUC gating/validation, timeline
+  validation/dry-run, extra-database/verify-db and post-backup DDL dry-run
+  cases, and unsupported flags. W116, W119, W126 and W141 live results are
+  recorded in `docs/production/pitr-pgrust-live-results.md`.
 
 ### 5.3 pgrust-specific PITR path is gated
 
@@ -762,7 +794,11 @@ Both the pgrust source and pgrust target paths are gated:
   PITR scenarios and passed them live on the same W109 artifact; W126 added
   extra-database/schema/sequence + concurrent/post-backup DDL and
   `pgrcolumnar` by-reference `pgrc_archive_parts` PITR with a missing-archive-
-  part negative, live-passing on the same artifact (no pgrust Rust change
+  part negative, live-passing on the same artifact; W141 added multi-promotion
+  timeline history (timeline 1 -> 2 -> 3 with archived `00000002.history` and
+  timeline-2 WAL recovered from the timeline-1 base backup) plus corrupted
+  `.pgrc` archive-part, truncated/garbage WAL-segment, and missing-timeline-
+  history negatives, live-passing on the same artifact (no pgrust Rust change
   needed). See `docs/production/pitr-pgrust-live-results.md`. These are
   experimental small-scale results, not production PITR evidence.
 - If the source reports a pgrust server version while `--source-flavor native`
@@ -778,16 +814,18 @@ For the current wedge (pgrust as read-only analytical replica/query engine with
 native PostgreSQL 18 as source of truth), run PITR drills against the native
 PostgreSQL 18 primary. Do not claim production pgrust PITR or self-restore
 capability based on the experimental cross-check/self-restore drills; larger
-scale, tablespaces/extensions, large objects, long transactions, high-volume/
-MVCC workloads, WALGEN/corrupted-part generation checks, multiple
-promotions/timeline history, high-volume/concurrent columnar DML/compaction,
-fsync/power loss, offsite/encryption, archive retention/backlog monitoring,
-supported native tooling, and scheduled CI drills remain open. The `self-pitr`
-harness mode covers only small-table heap time/LSN, a small concurrent-writer
-window, a small `pgrcolumnar` DML/flush/compaction table, a small extra
-database with schema/sequence and DDL during/after backup, a small
-`pgrcolumnar` by-reference `pgrc_archive_parts` table, and the
-archive-failure/missing-segment/early-target/missing-archive-part negatives.
+scale, extensions/tablespaces, large objects, long transactions, high-volume/
+MVCC workloads, WALGEN-stamp missing-generation checks, high-volume/concurrent
+columnar DML/compaction, fsync/power loss, offsite/encryption, archive
+retention/backlog monitoring, supported native tooling, and scheduled CI
+drills remain open. The `self-pitr` harness mode covers only small-table heap
+time/LSN, a small concurrent-writer window, a small `pgrcolumnar`
+DML/flush/compaction table, a small extra database with schema/sequence and
+DDL during/after backup, a small `pgrcolumnar` by-reference
+`pgrc_archive_parts` table, a small two-promotion timeline-history chain
+(timeline 1 -> 2 -> 3), and the archive-failure/missing-segment/early-target/
+missing-archive-part/corrupted-archive-part/truncated-segment/garbage-segment/
+missing-timeline-history negatives.
 
 ### 5.4 Production PITR recovery outline
 
@@ -1056,13 +1094,16 @@ Rules for every branch:
   DML/flush/compaction PITR scenarios, live-passing on the same artifact; W126
   added `--source-guc` plus extra-database/schema/sequence + DDL
   during/after-backup and `pgrcolumnar` by-reference `pgrc_archive_parts`
-  scenarios with a missing-archive-part negative, also live-passing on the
-  same artifact (`docs/production/pitr-pgrust-live-results.md`). Those remain
-  experimental small-scale runs, not production PITR readiness or
-  scale/tablespace/extension/large-object/long-transaction/WALGEN/multi-
-  timeline/fsync/offsite validation, and the mode is not wired into the weekly
-  CI job. pgrust v0.4-beta is not recommended as a production primary; keep
-  native PostgreSQL 18 as source of truth for data you cannot afford to lose.
+  scenarios with a missing-archive-part negative; W141 added multi-promotion
+  timeline history (timeline 1 -> 2 -> 3) and corrupted archive-part,
+  truncated/garbage WAL-segment, and missing-timeline-history negatives, also
+  live-passing on the same artifact
+  (`docs/production/pitr-pgrust-live-results.md`). Those remain experimental
+  small-scale runs, not production PITR readiness or
+  scale/extension/tablespace/large-object/long-transaction/WALGEN-stamp/
+  fsync/offsite validation, and the mode is not wired into the weekly CI job.
+  pgrust v0.4-beta is not recommended as a production primary; keep native
+  PostgreSQL 18 as source of truth for data you cannot afford to lose.
 - **Logical dump/restore compatibility caveats.** `restore_drill.sh` targets a
   fresh official PostgreSQL 18 cluster and runs `pg_restore --exit-on-error
   --no-owner --no-privileges --no-tablespaces`. Source roles, ownership, and

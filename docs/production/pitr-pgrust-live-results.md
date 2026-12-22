@@ -1,8 +1,8 @@
 # Experimental pgrust PITR/basebackup live results (W43)
 
 Status: W43 deliverable plus W111 self-restore, W116 repeatable-mode, W119
-concurrent-writer/columnar, and W126 extra-database/DDL/by-reference addenda
-(2026-12-22). Live Linux **aarch64**
+concurrent-writer/columnar, W126 extra-database/DDL/by-reference, and W141
+multi-promotion timeline-history/archive-corruption addenda (2026-12-22/23). Live Linux **aarch64**
 container attempt of the gated experimental pgrust PITR/basebackup path in
 `scripts/ops/pitr_drill.sh --source-flavor pgrust --experimental-pgrust`,
 using the W42 fast-profile pgrust binaries
@@ -1182,11 +1182,178 @@ merge, dispatch the workflow and record the run before treating the cadence as
 evidenced. This remains experimental small-scale evidence, not production
 PITR; native PostgreSQL 18 remains the supported PITR path.
 
+## W141 addendum — multi-promotion timeline history and archive-corruption negatives (2026-12-22/23)
+
+Status: W141 extends the experimental `self-pitr` drill to **multi-promotion
+timeline history (timeline 1 -> 2 -> 3)** and **archived-WAL/`.pgrc` corruption
+negatives**, live-validated on Linux **aarch64** Docker `postgres:18` with the
+existing W109 Linux artifact (`/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w109-current/bin`,
+built from `7b966c5883`) and official PostgreSQL 18.7 tools. Result: **PASS**
+for the full experimental suite (4 PASS / 0 FAIL / 0 SKIP, 43 s total,
+`self-pitr` step 42 s), default gate **PASS_WITH_SKIPS** (3 PASS / 0 FAIL /
+1 SKIP, `self-pitr` gate exit 3), dry-run `DRY_RUN`, and offline
+`scripts/ops/test_pitr_drill.sh` **58/58** cases. **No pgrust Rust source change
+was required and no pgrust recovery/archive bug was found**; this remains
+experimental small-scale evidence and **not** production PITR.
+
+### Harness additions
+
+- `scripts/ops/pitr_drill.sh` adds:
+  - `--target-timeline latest|N`: emits `recovery_target_timeline` for the
+    disposable recovery (history files are fetched through `restore_command`).
+  - `--expect-timeline N`: asserts the promoted target's timeline via
+    `pg_walfile_name(pg_current_wal_lsn())` and checks the timeline history
+    file(s) in the recovered `pg_wal` (`N.history`, plus `(N-1).history` for
+    N > 2). `PITR_DRILL_OK` now includes `timeline=N` and
+    `after_promote_sql=N`.
+  - `--after-promote-sql SQL` (repeatable, experimental, requires
+    `--experimental-pgrust`): runs SQL on the recovered disposable target
+    after promotion and before verification (for writing new-timeline rows).
+  - `--promote-archive DIR` (experimental, requires `--experimental-pgrust`):
+    existing writable directory; the disposable promoted target runs with
+    `archive_mode=on` and an atomic `archive_command` script writing to DIR.
+    After `--after-promote-sql`, `pitr_drill.sh` captures `promoted_lsn`,
+    writes a post-promotion marker transaction, calls `pg_switch_wal()`,
+    waits for the promoted timeline history file and WAL segment(s), logs
+    `captured promote target lsn as X/Y (promoted timeline N)`, and reports
+    `promoted_lsn=X/Y` in `PITR_DRILL_OK`. `--wal-archive` remains read-only
+    unless the caller explicitly passes the same directory as
+    `--promote-archive`.
+- `scripts/ci/live-pgrust-drills.sh --modes self-pitr` adds:
+  - **Scenario 7 (multi-promotion timeline history):** takes a base backup of
+    `public.self_pitr_timeline` (2 seed rows) on timeline 1; drill 1 inserts
+    row 3 after the backup, recovers with `--target-timeline latest
+    --expect-timeline 2`, inserts row 4 via `--after-promote-sql`, and
+    archives timeline-2 WAL plus `00000002.history` via `--promote-archive`.
+    The harness checks the history contents (`1` -> switchpoint) and
+    timeline-2 segment, merges the timeline-1 and promoted archives, and runs
+    drill 2 from the **same base backup** with `--target-lsn <promoted_lsn>
+    --target-timeline latest --expect-timeline 3`; it asserts 4 rows (rows
+    3 and 4 present), timeline 3, and both `00000003.history` and
+    `00000002.history` in the recovered `pg_wal`.
+  - **Corruption negatives (all must exit 1):** missing timeline history for
+    explicit `--target-timeline 2` (`FATAL: recovery target timeline 2 does
+    not exist`); corrupted archived `.pgrc` part bytes (all parts overwritten
+    with garbage; `FATAL: pgrc: the file restored from the archive ... does
+    not hold the referenced bytes`); truncated archived WAL segment
+    (`FATAL: archive file "<name>" has wrong size: 21 instead of 16777216`);
+    and a full-size zeroed/garbage WAL segment (`LOG: invalid magic number
+    0000 ...` then `FATAL: recovery ended before configured recovery target
+    was reached`).
+- `scripts/ops/test_pitr_drill.sh` now runs **58 cases** (was 44): adds
+  timeline validation/dry-run, experiment gating for `--after-promote-sql` /
+  `--promote-archive`, empty SQL/missing/not-a-directory validation, and
+  combined promote-archive dry-run.
+
+### Live validation (W109 artifact, Linux arm64 Docker)
+
+| Item | Value |
+|---|---|
+| Date (UTC) | 2026-12-22T23:05:28Z–23:06:20Z (full run 43 s, `self-pitr` 42 s; gate 2 s) |
+| Host / container | Docker 29.8.2 on macOS arm64, `postgres:18` image `sha256:5bf055c7e002b432aea71501b03b09c53097f68e4456a87529efb48637fae579` (Debian 13 trixie), non-root `postgres`, network not needed for this run |
+| pgrust artifact | `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w109-current/bin` mounted read-only at `/art` (`pgrust 0.4-beta (PostgreSQL 18.6 compatible)`, built from `7b966c5883`): `initdb` `3466cc16ca00930acc2ceeb735a82e379f1f61ff1c0490405ccb58cabbdf18e6`, `postgres` `5cf8d182a00befe1704ffe7abda41149ece188e28d50953873f2b104ad365370`, `psql` `24fb963ceb13d43aa4ea80cbcef4afb7f383531b71e1487d5f8a19a95f5dc876` |
+| Official PG18 tools | `/usr/lib/postgresql/18/bin` (`postgres`, `pg_basebackup`, `pg_verifybackup`, `psql` 18.7 Debian 18.7-1.pgdg13+5) |
+| Repository state | worktree `/Users/nx3/ws_outrepo/pgrust-wt/w141-pitr-timeline`, branch `swarm/w141-pitr-timeline`, base `b3fefa20a3ee4b00735432d379c860c47c199a6c` |
+| Evidence outside repo | `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w141-pitr/` (`env.txt`, `log-excerpts.txt`, `out/` reports/JSON/logs, `self-pitr-rundir/` with all sub-drill logs and kept archives) |
+
+Container commands (worktree and artifact mounted read-only, reports in
+`/out`):
+
+```bash
+docker exec w141-pitr bash -lc 'cd /repo && bash scripts/ci/live-pgrust-drills.sh \
+  --bin-dir /art --pg-bin /usr/lib/postgresql/18/bin --modes self-pitr \
+  --experimental-pgrust-pitr --timeout 60 --keep \
+  --report /out/self-pitr-report.md --json-report /out/self-pitr-report.json'
+docker exec w141-pitr bash -lc 'cd /repo && bash scripts/ci/live-pgrust-drills.sh \
+  --bin-dir /art --pg-bin /usr/lib/postgresql/18/bin --modes self-pitr \
+  --timeout 60 --report /out/self-pitr-gate.md --json-report /out/self-pitr-gate.json'
+docker exec w141-pitr bash -lc 'cd /repo && bash scripts/ci/live-pgrust-drills.sh \
+  --bin-dir /art --pg-bin /usr/lib/postgresql/18/bin --modes self-pitr \
+  --experimental-pgrust-pitr --dry-run --report /out/self-pitr-dry-run.md \
+  --json-report /out/self-pitr-dry-run.json'
+docker exec w141-pitr bash -lc 'cd /repo && bash scripts/ops/test_pitr_drill.sh'
+```
+
+Results (all exit 0): full run JSON `status=PASS`, 4 PASS / 0 FAIL / 0 SKIP,
+43 s (`self-pitr` 42 s); gate JSON `status=PASS_WITH_SKIPS`, 3 PASS / 0 FAIL /
+1 SKIP with `self-pitr` SKIP detail `pitr_drill.sh (exit 3)`; dry-run JSON
+`status=DRY_RUN` with the planned `self-pitr` SKIP listing the new
+multi-promotion/corruption scenarios; offline tests 58/58.
+
+Exact sub-log highlights (kept under `w141-pitr/self-pitr-rundir/self-pitr/`):
+
+```text
+self-pitr-timeline-promote1.log:
+  recovered target timeline: 2 (wal file 000000020000000000000015)
+  timeline history file 00000002.history present in recovered pg_wal
+  timeline 2 matches --expect-timeline
+  executed --after-promote-sql #1 on recovered target
+  wrote post-promotion marker transaction on recovered target for promoted_lsn=0/15012AF8
+  promoted timeline history file 00000002.history is present in .../timeline-promote-archive
+  promoted WAL segment 000000020000000000000015 is present in .../timeline-promote-archive
+  captured promote target lsn as 0/15012AF8 (promoted timeline 2)
+  table public.self_pitr_timeline: rows=4 (expected OK)
+  PITR_DRILL_OK ... basebackup=existing target=time:... timeline=2 after_promote_sql=1 target_timeline=latest promoted_lsn=0/15012AF8 recovery_seconds=1 total_seconds=2
+timeline-promote-archive/00000002.history:
+  1	0/15004968	before 2026-12-22 23:05:58.433806+00
+timeline-promote-archive/:
+  00000002.history  000000020000000000000015
+
+self-pitr-timeline-promote2.log:
+  recovered target timeline: 3 (wal file 000000030000000000000015)
+  timeline history file 00000003.history present in recovered pg_wal
+  parent timeline history file 00000002.history present in recovered pg_wal
+  timeline 3 matches --expect-timeline
+  table public.self_pitr_timeline: rows=4 (expected OK)
+  PITR_DRILL_OK ... basebackup=existing target=lsn:0/15012AF8 timeline=3 after_promote_sql=0 target_timeline=latest recovery_seconds=1 total_seconds=1
+
+self-pitr-missing-timeline-history.log:
+  FATAL: recovery target timeline 2 does not exist
+
+self-pitr-columnar-ref-corrupt-part.log:
+  FATAL: pgrc: the file restored from the archive for the reference at 0/1201D8D0 (base/5/pgrc_16492/tmp-840-2147483649.pgrct) does not hold the referenced bytes
+
+self-pitr-truncated-segment.log:
+  FATAL: archive file "000000010000000000000006" has wrong size: 21 instead of 16777216
+
+self-pitr-garbage-segment.log:
+  LOG: invalid magic number 0000 in WAL segment 000000010000000000000006, LSN 0/6000000, offset 0
+  FATAL: recovery ended before configured recovery target was reached
+```
+
+### Findings, non-blockers, and remaining gaps (W141)
+
+- **No pgrust blocker found; no Rust fix needed.** pgrust restored across
+  two promotions using the archived timeline history and timeline-2 WAL from
+  the same timeline-1 base backup, wrote the promoted timeline history/WAL
+  with `archive_mode=on` after promotion, and failed loudly (nonzero/exit 1)
+  for truncated/garbage WAL segments, corrupted archived `.pgrc` bytes, and a
+  missing timeline history file. Existing scenarios/negatives remained green.
+- **Still untested (remaining gaps):** extensions, tablespaces, large objects,
+  long-running transactions, high-volume/MVCC scale, WALGEN-stamp
+  missing-generation negative (the archived `.pgrc` part bytes corruption
+  covers corrupt part content, not the separate WALGEN generation-stamp
+  check), archive retention/pruning/backlog monitoring, ENOSPC/EIO/fsync/
+  power loss, offsite/encryption, x86_64/release builds, hosted CI wiring, and
+  RTO/RPO policy. `scripts/ci/verify-all.sh` help text and the experimental
+  workflow comment still mention the historical 44-case count.
+- **Still not production PITR evidence.** Native PostgreSQL 18 remains the
+  supported PITR path; pgrust is `v0.4-beta` and the `self-pitr` mode remains
+  gated/experimental.
+
+### W141 cleanup
+
+The `w141-pitr` container and all `/tmp` state inside it were removed after
+capturing evidence at
+`/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w141-pitr/`; no host packages
+were installed, host `~/.cargo` was never mounted, and the main repository was
+not touched.
+
 ## Related documents
 
-- `scripts/ops/pitr_drill.sh` (harness fix in W43, pgrust target in W111, concurrent-writer/after-target options in W119, experimental source-session GUC in W126)
-- `scripts/ops/test_pitr_drill.sh` (W111 offline tests, extended by W116, W119 and W126 to 44 cases)
-- `scripts/ci/live-pgrust-drills.sh` (live harness; W116 `self-pitr` mode, W119 concurrent-writer and pgrcolumnar scenarios, W126 extra-database/DDL/sequence and pgrcolumnar by-reference scenarios)
+- `scripts/ops/pitr_drill.sh` (harness fix in W43, pgrust target in W111, concurrent-writer/after-target options in W119, experimental source-session GUC in W126, timeline/promotion options in W141)
+- `scripts/ops/test_pitr_drill.sh` (W111 offline tests, extended by W116, W119, W126 and W141 to 58 cases)
+- `scripts/ci/live-pgrust-drills.sh` (live harness; W116 `self-pitr` mode, W119 concurrent-writer and pgrcolumnar scenarios, W126 extra-database/DDL/sequence and pgrcolumnar by-reference scenarios, W141 multi-promotion timeline history and archive-corruption negatives)
 - `docs/runbooks/backup-restore-pitr.md`
 - `docs/production/GOALS.md` (G1, G7)
 - `docs/production/linux-build-live-results.md`

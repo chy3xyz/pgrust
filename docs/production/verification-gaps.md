@@ -312,8 +312,34 @@ verify. It is not a verification pass.
   objects, long transactions, WALGEN/corrupted-part generation negatives,
   multiple promotions/timeline history, high-volume/concurrent columnar DML/
   compaction, fsync/power loss, archive retention/backlog/offsite/encryption,
-  x86_64/release, and scheduled CI drills remain open; see
-  `docs/production/pitr-pgrust-live-results.md`.
+  x86_64/release, and scheduled CI drills remain open (W141 later closed the
+  multi-promotion/timeline-history and corrupted-part/truncated+garbage-WAL
+  gaps and extended offline tests to 58 cases; WALGEN-stamp missing-generation
+  remains open); see `docs/production/pitr-pgrust-live-results.md`.
+- W141 update: extended `scripts/ops/pitr_drill.sh` with `--target-timeline
+  latest|N`, `--expect-timeline N` (verifies promoted timeline via
+  `pg_walfile_name` and recovered history file(s)), experimental
+  `--after-promote-sql`, and experimental `--promote-archive DIR` (promoted
+  target archives timeline history + new-timeline WAL; reports `promoted_lsn`
+  and `timeline` in `PITR_DRILL_OK`). Extended
+  `scripts/ci/live-pgrust-drills.sh --modes self-pitr` with multi-promotion
+  timeline history 1 -> 2 -> 3 from the same timeline-1 base backup and
+  corrupted `.pgrc` archive-part, truncated WAL segment, garbage WAL segment,
+  and missing-timeline-history negatives; `test_pitr_drill.sh` now has 58
+  offline cases (was 44). One live Linux arm64 Docker `postgres:18` run on the
+  W109 artifact (`7b966c5883`, `postgres` SHA-256 `5cf8d182...`) passed 4
+  PASS / 0 FAIL / 0 SKIP (43 s), gate `PASS_WITH_SKIPS` (3/0/1), dry-run
+  `DRY_RUN`, and 58/58 offline cases. Timeline-1 backup promoted to timeline 2
+  with `--after-promote-sql` row and archived `00000002.history` + timeline-2
+  WAL (`promoted_lsn=0/15012AF8`), then same base backup + merged archive
+  recovered to timeline 3 with 4 rows and both parent/current history files;
+  corruption negatives exited 1 with wrong-size/invalid-magic/does-not-hold/
+  missing-timeline errors. No pgrust Rust change or recovery/archive bug found.
+  Still experimental small-scale evidence, not production PITR: extensions/
+  tablespaces, large objects, long transactions, WALGEN-stamp missing-
+  generation negative, high-volume/MVCC/columnar loads, fsync/power loss,
+  archive retention/offsite/encryption, x86_64/release, and scheduled CI
+  drills remain open; see `docs/production/pitr-pgrust-live-results.md`.
 - W125 update: extended `scripts/replication/physical_failover_drill.sh` to
   verify `data_checksums=on` on primary/replica, record replica
   `pg_stat_wal_receiver` fields on success, and verify the post-promotion
@@ -763,7 +789,7 @@ The nightly `script-gates` job (Ubuntu 24.04, 30 min) runs two new
   every tracked `*.py` (bytecode cache redirected to a temp prefix).
 - `script-dry-runs`: `--help` for every `scripts/ops/*.sh` and
   `scripts/replication/*.sh`; offline stub-binary self-tests
-  `scripts/ops/test_pitr_drill.sh` (44 cases, W126/W134) and
+  `scripts/ops/test_pitr_drill.sh` (58 cases, W126/W134/W141) and
   `scripts/replication/test_replication_drills.sh` (13 cases, W127/W134);
   `scripts/soak/connection_soak.sh --dry-run`;
   `scripts/bench/reproducible_bench.sh --plan --database bench_test --schema
