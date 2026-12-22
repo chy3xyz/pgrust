@@ -46,23 +46,29 @@ release notes and checklist record.
   - [ ] `isolation-overlay` known GAP (exit 78, no runner) recorded —
         **GA blocking**, beta waiver only.
 - [ ] Supply-chain audit: release workflow `supply-chain` job green with
-      both pinned **fail-closed** gates: `cargo deny check advisories bans
-      licenses sources` (cargo-deny `0.22.3`) and `cargo audit` (cargo-audit
-      `0.23.0`, RustSec DB); triage findings/exceptions with reasons and
-      expiry. Record tool versions/output and the run URL. Also run the
+      pinned **fail-closed** gates: `cargo deny check advisories bans
+      licenses sources` (cargo-deny `0.22.3`), `cargo audit` (cargo-audit
+      `0.23.0`, RustSec DB), and the required CycloneDX source SBOM step
+      (`cargo-cyclonedx 0.5.10`, `scripts/release/generate_sbom.sh`,
+      artifact `source-sbom`; `vars.ENABLE_SBOM` is retired and no longer
+      consulted). Triage findings/exceptions with reasons and expiry. Record
+      tool versions/output, SBOM SHA-256, and the run URL. Also run the
       weekly/manual `.github/workflows/supply-chain.yml` workflow against the
       release commit/branch (or record its latest scheduled run); these
       workflows are wired in config but have not yet been executed on GitHub
       Actions — do not claim run evidence until a real run passes.
-      **TODO/GA blocking:** validated SBOM attachment and signed
-      provenance/attestations (record prerelease waiver if not implemented).
-      The optional `vars.ENABLE_SBOM` experimental CycloneDX step is
-      non-blocking and produces only a workflow artifact (not attached to the
-      release); do not count it as the GA SBOM gate.
+      W93 added SBOM attachment + provenance attestation to the release
+      workflow config (locally validated only): `attest` job (pinned
+      `actions/attest-build-provenance`, `id-token: write`/`attestations:
+      write`) and `release` job (`assemble_release_assets.sh --verify-only` +
+      `gh attestation verify`). **GA blockers still open:** first hosted
+      draft tag run evidence, container SBOM/provenance, pinning remaining
+      Actions by commit SHA, macOS signing/notarization, Docker publish.
 - [ ] GA-only gates confirmed before a non-prerelease tag: full release-gate
       proofs, live crash/fuzz drills, broader tests/sanitizers, macOS
-      Developer ID signing + notarization, SBOM + provenance attached,
-      Docker image publish/digest recording, glibc floor claim verified with
+      Developer ID signing + notarization, hosted draft validation of SBOM +
+      provenance attachment/verification, Docker image publish/digest
+      recording + container SBOM/provenance, glibc floor claim verified with
       `objdump -T` against the documented floor (workflow now checks
       `<= GLIBC_2.34` in the Debian 12 container; confirm on x86_64),
       AGPL/license review.
@@ -78,8 +84,10 @@ release notes and checklist record.
       branch ref or tag/HEAD mismatch).
 - [ ] Preflight passed: clean checkout, valid tag/version, metadata outputs,
       `scripts/release/build_release.sh --help`, proofs manifest lint.
-- [ ] Supply-chain job passed with cargo-deny 0.22.3 and cargo-audit 0.23.0
-      both green (or recorded waiver for prerelease; GA requires both).
+- [ ] Supply-chain job passed with cargo-deny 0.22.3, cargo-audit 0.23.0,
+      and required source SBOM (`source-sbom` artifact) green; record SBOM
+      SHA-256 and run URL. (Hosted workflow unexecuted so far; do not claim
+      pass without a real run.)
 - [ ] All matrix builds passed and packaged:
   - [ ] `linux-x86_64` (`x86_64-unknown-linux-gnu`)
   - [ ] `linux-aarch64` (`aarch64-unknown-linux-gnu`)
@@ -93,9 +101,18 @@ release notes and checklist record.
 - [ ] Each build job's unpacked tarball smoke passed (sidecar/internal
       checksums, `--version`, disposable `initdb`/server/`psql`
       `SELECT version()` + SQL/columnar, clean shutdown).
+- [ ] `attest` job passed: `scripts/release/assemble_release_assets.sh`
+      validated tarballs/sidecars/BUILD_INFO/source SBOM against `Cargo.lock`
+      and wrote aggregate `SHA256SUMS`/`MANIFEST.txt`; pinned
+      `actions/attest-build-provenance` attested all 12 exact subjects
+      (tarballs, `.sha256`, `BUILD_INFO.json`, source SBOM, `SHA256SUMS`,
+      `MANIFEST.txt`) and uploaded `release-bundle`/attestation bundle.
+- [ ] `release` job passed `assemble_release_assets.sh --verify-only` and
+      `gh attestation verify` for every subject before creating the draft.
 - [ ] Draft GitHub Release created with tarballs, `.sha256` sidecars,
-      `BUILD_INFO.json`, aggregate `SHA256SUMS`, and `MANIFEST.txt`; verify
-      `prerelease` flag is set for `-beta`/`-rc` versions.
+      `BUILD_INFO.json`, `pgrust-<version>-source.cdx.json`, aggregate
+      `SHA256SUMS`, and `MANIFEST.txt`; verify `prerelease` flag is set for
+      `-beta`/`-rc` versions and `MANIFEST.txt` lists the SBOM SHA-256.
 
 ## 4. Verify artifacts before publishing
 
@@ -139,10 +156,15 @@ build job; still independently verify the downloaded draft assets below.
       confirm release notes document ad-hoc signing + Gatekeeper quarantine
       workaround; for GA, confirm Developer ID signing + notarization passed
       and `stapler validate`/`spctl -a -vv` where applicable.
-- [ ] SBOM/provenance: for GA, verify attached SBOM is valid and provenance
-      verifies (`gh attestation verify` / documented Sigstore command); for
-      beta, record TODO waiver if absent. Never accept placeholder/fake
-      artifacts.
+- [ ] SBOM/provenance: verify `pgrust-<version>-source.cdx.json` is attached
+      and its SHA-256 matches `SHA256SUMS` and `MANIFEST.txt` (never accept
+      placeholder/fake artifacts). Verify provenance for tarballs, SBOM,
+      checksums, and manifest with:
+      `gh attestation verify <file> --repo <owner>/<repo> --signer-workflow
+      <owner>/<repo>/.github/workflows/release.yml` (and/or
+      `--source-digest <commit> --source-ref refs/tags/v<version>`). For beta,
+      record any remaining waiver (container SBOM, signing/notarization,
+      hosted-run evidence) in release notes; for GA, all gates must be green.
 - [ ] Docker (if publishing an image): build from the tagged checkout with
       `scripts/build-image.sh` / pinned buildx, verify multi-arch tags,
       record immutable digest(s) from `docker buildx imagetools inspect`,
@@ -159,9 +181,10 @@ build job; still independently verify the downloaded draft assets below.
       commands, and CI/nightly run links.
 - [ ] Publish the GitHub Release (keep prerelease flag for `-beta`/`-rc`).
 - [ ] Update website downloads (`pgrust.com/downloads/v<version>/`) and
-      `MANIFEST.txt` if applicable; confirm `.sha256` sidecars match release
-      assets.
-- [ ] Record Docker digest(s)/SBOM/provenance references in release notes.
+      `MANIFEST.txt` if applicable; confirm `.sha256` sidecars and SBOM
+      SHA-256 match release assets.
+- [ ] Record Docker digest(s)/SBOM/provenance references and attestation
+      verification results in release notes.
 - [ ] Post-release: verify public download/checksum and Docker pull; watch
       issues/security reports; ensure follow-up fixes use a new version (never
       mutate a published tag/asset).

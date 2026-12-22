@@ -124,7 +124,10 @@ NEEDS-VERIFICATION.
   `cargo-audit 0.23.0` now **all green** after W52 (53 advisories and yanked
   crates fixed by 37 targeted package bumps; 0 vulnerabilities/warnings/yanked,
   only 4 non-failing duplicate warnings); W54 wires weekly/release pinned
-  audits and an opt-in SBOM scaffold (GitHub Actions still unexecuted).
+  audits; W76 validated source SBOM generation; W93 made source SBOM required
+  and wired SBOM attachment + keyless provenance attestations/verification
+  into `release.yml` config (locally validated only; hosted release workflow
+  still unexecuted).
 
 ## GitHub Actions execution evidence (2026-12-22)
 
@@ -264,6 +267,7 @@ and the release/signing workflow still have no executed-run evidence here.
 | W47 | Online supply-chain baseline: initial 53 advisories + metadata fixes; `cargo-deny`/`cargo-audit` tooling + SBOM/signing plan (`docs/release/supply-chain-baseline.md`) |
 | W52 | Dependency security remediation (37 packages bumped): cargo-deny + cargo-audit **all green**, 0 vulnerabilities/warnings/yanked |
 | W54 | `.github/workflows/supply-chain.yml` weekly pinned cargo-deny/cargo-audit jobs; release workflow cargo-audit + optional `ENABLE_SBOM` CycloneDX scaffold (not yet run on Actions) |
+| W93 | Release SBOM attachment + provenance attestations: required `source-sbom` artifact, `scripts/release/assemble_release_assets.sh` (+ offline test), least-privilege `attest` job with pinned `actions/attest-build-provenance`, `gh attestation verify` gate, SBOM in `SHA256SUMS`/`MANIFEST.txt`/draft release (local validation only; hosted release workflow still unexecuted) |
 
 ## Workstream status (W1–W12)
 
@@ -288,7 +292,7 @@ See `docs/production/verification-gaps.md` for current gap state.
 | **W9** | Columnar correctness hardening | `docs/production/columnar-readiness.md`; `docs/production/columnar-test-plan.md`; `crates/backend/access/pgrcolumnar/pgrc_qa/tests/dml_compaction.rs`; `crates/backend/access/pgrcolumnar/pgrc_qa/tests/pgrc_qa_suite.rs` | Read/source snapshot + new regression source; no Rust build/test completed (offline dependency fetch failed; rustfmt check only); SQL/concurrency/parquet/backup/PITR/replication/compaction/columnar runtime paths **NEEDS-VERIFICATION**; ON CONFLICT/MERGE etc. remain refused/unsupported. |
 | **W10** | Extension/compatibility strategy ADR | `docs/architecture/extension-and-compatibility-adr.md`; `docs/compatibility-matrix.md`; `docs/production/ecosystem-gap-analysis.md` | ADR Option B is Proposed awaiting coordinator/product ratification; Phase 1 bundled-extension catalog not started; compatibility matrix keeps `To verify` statuses where no live run exists. |
 | **W11** | Reproducible benchmark gate | `scripts/bench/reproducible_bench.sh`; `benchmarks/queries/fixture.sql`; `benchmarks/queries/queries/`; `benchmarks/queries/README.md`; `benchmarks/README.md`; `docs/production/performance-gates.md` | Driver/inventory/methodology only; no benchmark lane in CI, no baselines/results checked in; README ClickBench/ClickHouse/PGO claims remain unverified; pgrust benchmark runtime path **NEEDS-VERIFICATION**. |
-| **W12** | Release engineering/supply chain | `.github/workflows/release.yml`; `scripts/release/build_release.sh`; `docs/release/process.md`; `docs/release/supply-chain.md`; `RELEASE_CHECKLIST.md`; `CHANGELOG.md` | Workflow/docs/script scaffold present, not run here; draft-only release flow; macOS Developer ID signing/notarization, SBOM, provenance/Sigstore, pinned cargo-audit, Docker publish/digest automation, tuned/PGO artifacts, and glibc-floor verification are TODO/blocking for GA; `README.md` artifact matrix drift documented. |
+| **W12** | Release engineering/supply chain | `.github/workflows/release.yml`; `scripts/release/build_release.sh`; `scripts/release/generate_sbom.sh`; `scripts/release/assemble_release_assets.sh`; `scripts/release/test_assemble_release_assets.sh`; `docs/release/process.md`; `docs/release/supply-chain.md`; `RELEASE_CHECKLIST.md`; `CHANGELOG.md` | Workflow/docs/script scaffold present, not run here; draft-only release flow; W93 wired required source SBOM attachment + pinned provenance attestation/verification in workflow config (local tests only; hosted run unexecuted); macOS Developer ID signing/notarization, container SBOM/provenance, Docker publish/digest automation, tuned/PGO artifacts, remaining Action SHA pinning, and glibc-floor verification are TODO/blocking for GA; `README.md` artifact matrix drift documented. |
 
 ## Documentation map
 
@@ -416,7 +420,9 @@ See `docs/production/verification-gaps.md` for current gap state.
   W72-extended lanes, W73 six-model shuttle lane, W79 104-test loom lane, and
   W84 pagepool-tsan lane not yet dispatched).
 - [`.github/workflows/release.yml`](../../.github/workflows/release.yml) —
-  release workflow scaffold (W12, draft/dry-run scoped; TODOs noted inline).
+  release workflow scaffold (W12; W60 build/smoke hardening; W93 required
+  source SBOM + provenance attestation/verification, locally validated only;
+  hosted tag flow unexecuted; TODOs noted inline).
 - [`.github/workflows/wasm.yml`](../../.github/workflows/wasm.yml) — wasm build
   gate.
 
@@ -453,8 +459,11 @@ any production claim:
    replication/failover drills, W8 24–72h Linux soak/5k validation, W9
    columnar build/tests/e2e checks, and W11 reproducible benchmark baselines on
    pinned hardware.
-3. Wire security/dependency checks (`cargo deny`, pinned `cargo audit`, SBOM,
-   provenance, signing/notarization) into release gates and close W4/W12
+3. Validate the W93-wired release gates on a hosted draft tag run (required
+   source SBOM + `SHA256SUMS`/`MANIFEST.txt` attachment + pinned provenance
+   attestation/verification), then wire remaining security/dependency checks
+   (`cargo deny`, pinned `cargo audit`, container SBOM/provenance,
+   signing/notarization, remaining Action SHA pinning) and close W4/W12
    placeholders before any GA claim.
 
 Repository-relative paths in this index were checked to exist in this checkout

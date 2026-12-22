@@ -13,10 +13,11 @@ name: Release
 #     and the offline proofs manifest lint
 #   - supply-chain: pinned cargo-deny 0.22.3 against deny.toml (added by W4;
 #     must be merged) plus pinned cargo-audit 0.23.0 against Cargo.lock, both
-#     fail closed. An optional CycloneDX source-SBOM step (validated
-#     generator scripts/release/generate_sbom.sh, W76) is gated on
-#     vars.ENABLE_SBOM, non-blocking, and is NOT attached to the release
-#     (see TODO below); the scheduled weekly audit is
+#     fail closed. A required CycloneDX source-SBOM step (validated generator
+#     scripts/release/generate_sbom.sh, W76) runs for every release tag,
+#     validates JSON/metadata/components against Cargo.lock, and uploads the
+#     `source-sbom` workflow artifact (W93; vars.ENABLE_SBOM is no longer
+#     consulted). The scheduled weekly audit is
 #     .github/workflows/supply-chain.yml.
 #   - build matrix: Linux x86_64, Linux aarch64, macOS arm64.
 #     * Linux jobs build inside the digest-pinned Debian 12 container
@@ -34,17 +35,32 @@ name: Release
 #     then a disposable initdb + server start + psql SELECT version() and
 #     SQL/columnar checks with cleanup (Linux runs as unprivileged pgrust
 #     inside the container because the server refuses root)
-#   - creates a DRAFT GitHub Release with aggregate SHA256SUMS + MANIFEST.txt
+#   - attest: downloads platform artifacts + `source-sbom`, runs
+#     scripts/release/assemble_release_assets.sh to fail-closed validate
+#     tarballs/sidecars/BUILD_INFO.json/SBOM and write aggregate SHA256SUMS +
+#     MANIFEST.txt (SBOM hash/metadata included), then generates SLSA build
+#     provenance attestations for tarballs, sidecars, BUILD_INFO.json, SBOM,
+#     SHA256SUMS and MANIFEST.txt with pinned
+#     actions/attest-build-provenance (id-token: write + attestations: write
+#     only in this job) and uploads the `release-bundle` artifact (W93)
+#   - release: downloads `release-bundle`, re-verifies the deterministic
+#     manifest/checksums/SBOM and verifies every provenance attestation with
+#     `gh attestation verify` (fail closed), then creates a DRAFT GitHub
+#     Release with tarballs, sidecars, BUILD_INFO.json, the source SBOM,
+#     aggregate SHA256SUMS, and MANIFEST.txt
 #
 # What is NOT implemented yet (TODO / BLOCKING — do not fake):
+#   - hosted tag-run validation of this workflow (including the new SBOM
+#     attachment + attestation jobs): configs/scripts are locally validated
+#     only; a real draft hosted run must pass and be recorded before GA
 #   - macOS Developer ID signing + notarization (requires Apple secrets;
 #     currently binaries are ad-hoc signed only, see README Gatekeeper note)
-#   - validated SBOM attachment as a release gate (source generation via
-#     scripts/release/generate_sbom.sh is locally validated in W76, but the
-#     optional vars.ENABLE_SBOM step is non-blocking, artifact-only, and not
-#     attached to the draft release; pinned syft container SBOM TODO)
-#   - SLSA-style provenance / Sigstore attestations (requires id-token and
-#     attestations permissions plus pinned tooling)
+#   - pinned syft container SBOM (must scan the immutable published image
+#     digest once Docker publish/digest recording exists; source SBOM is the
+#     shipped Cargo workspace graph only)
+#   - existing workflow Actions remain pinned by major tags, not commit SHAs
+#     (the new attestation action is pinned by full commit SHA); enable
+#     Dependabot and pin the rest before GA
 #   - Docker image build/publish + digest recording (requires registry
 #     credentials and multi-arch buildx infrastructure)
 #   - tuned/PGO artifacts (linux-x86_64-znver3, linux-aarch64-neoverse-v2) and
@@ -178,7 +194,7 @@ jobs:
           echo "::notice title=Release gates::Prerelease (beta) may proceed with documented waivers; GA is blocked until W1 release gates are wired and green."
 
   supply-chain:
-    name: supply-chain audit (cargo-deny + cargo-audit; TODO SBOM/provenance)
+    name: supply-chain audit (cargo-deny + cargo-audit + source SBOM)
     runs-on: ubuntu-24.04
     timeout-minutes: 40
     needs: preflight
@@ -227,9 +243,7 @@ jobs:
           esac
       - name: cargo-audit (Cargo.lock vs RustSec advisory DB)
         run: cargo audit
-      - name: "Optional: CycloneDX source SBOM (vars.ENABLE_SBOM; artifact-only, NOT a GA gate)"
-        if: vars.ENABLE_SBOM == 'true'
-        continue-on-error: true
+      - name: "Required: CycloneDX source SBOM (fail closed; attached to draft release)"
         env:
           VERSION: ${{ needs.preflight.outputs.version }}
           SOURCE_DATE_EPOCH: ${{ needs.preflight.outputs.source_date_epoch }}
@@ -240,49 +254,46 @@ jobs:
           # appends ".json" to --override-filename. The script runs it in a
           # throwaway copy, copies the main_main/full SBOM with the expected
           # filename, and validates JSON/metadata/components against Cargo.lock.
-          # Still optional/non-blocking, workflow-artifact-only, NOT attached
-          # to the draft release, and NOT counted as a GA gate.
+          # W93 promoted this from the optional vars.ENABLE_SBOM artifact step
+          # to a required, fail-closed release input: the release job consumes
+          # the `source-sbom` artifact, validates its SHA-256, lists it in
+          # SHA256SUMS/MANIFEST.txt, attests it, and attaches it to the draft
+          # release. vars.ENABLE_SBOM is no longer consulted.
           cargo install --locked cargo-cyclonedx --version 0.5.10
+          version_out="$(cargo cyclonedx --version)"
+          echo "$version_out"
+          case "$version_out" in
+            *0.5.10*) ;;
+            *)
+              echo "::error title=cargo-cyclonedx version mismatch::expected 0.5.10, got: $version_out" >&2
+              exit 1
+              ;;
+          esac
+          sbom="target/sbom/pgrust-${VERSION}-source.cdx.json"
           scripts/release/generate_sbom.sh \
             --mode cargo-cyclonedx \
             --local \
             --repo "$GITHUB_WORKSPACE" \
             --version "$VERSION" \
             --source-date-epoch "$SOURCE_DATE_EPOCH" \
-            --output "target/sbom/pgrust-${VERSION}-source.cdx.json"
-          sha256sum "target/sbom/pgrust-${VERSION}-source.cdx.json"
-      - name: Upload source SBOM workflow artifact (not attached to release)
-        if: vars.ENABLE_SBOM == 'true'
-        continue-on-error: true
+            --output "$sbom"
+          test -s "$sbom"
+          hash="$(sha256sum "$sbom" | awk '{print $1}')"
+          echo "source SBOM: $sbom"
+          echo "SHA256: $hash"
+          {
+            echo "### Source SBOM"
+            echo "- artifact: \`source-sbom\`"
+            echo "- file: \`pgrust-${VERSION}-source.cdx.json\`"
+            echo "- sha256: \`$hash\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Upload source SBOM workflow artifact
         uses: actions/upload-artifact@v4
         with:
-          name: experimental-sbom
+          name: source-sbom
           path: target/sbom/pgrust-${{ needs.preflight.outputs.version }}-source.cdx.json
-          if-no-files-found: warn
+          if-no-files-found: error
           retention-days: 14
-      - name: "TODO: SBOM attachment + provenance attestations (BLOCKING for GA)"
-        env:
-          PRERELEASE: ${{ needs.preflight.outputs.prerelease }}
-        run: |
-          # TODO(release-eng): BLOCKING for GA, waived for prerelease only with
-          # a documented checklist note:
-          #   * generate a validated CycloneDX SBOM for the shipped graph (and
-          #     all-features inventory + container SBOM) and attach it to the
-          #     draft release (do not fabricate one). The optional
-          #     vars.ENABLE_SBOM step above uses the locally validated W76
-          #     generator but is only a workflow artifact, is not attached to
-          #     the release or signed, and is not counted as satisfying this gate.
-          #   * add SLSA-style provenance / Sigstore attestations (needs
-          #     id-token: write + attestations: write and pinned tooling)
-          # cargo-deny 0.22.3 and cargo-audit 0.23.0 above are required and
-          # fail closed; these steps are intentionally not faked in this
-          # scaffold.
-          if [ "${PRERELEASE:-}" = "true" ]; then
-            echo "::warning title=Supply-chain gaps waived for prerelease::SBOM attachment and provenance attestations are TODO; prerelease proceeds with cargo-deny + cargo-audit only. See docs/release/supply-chain.md."
-          else
-            echo "::error title=Supply-chain gaps block GA release::SBOM attachment and provenance attestations must be implemented before a non-prerelease release." >&2
-            exit 1
-          fi
 
   build-linux:
     name: build + package (Linux ${{ matrix.platform }})
@@ -871,92 +882,180 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
-  release:
-    name: draft GitHub Release (aggregate checksums + manifest)
+  attest:
+    name: assemble release assets + attest provenance
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     needs: [preflight, supply-chain, build-linux, build-macos]
+    # Least privilege: OIDC + attestations write are granted only to this job;
+    # release creation (contents: write) is separate in the `release` job.
     permissions:
-      contents: write
+      contents: read
+      id-token: write
+      attestations: write
     steps:
-      - name: Download platform artifacts
+      - uses: actions/checkout@v4
+      - name: Download platform release artifacts
         uses: actions/download-artifact@v4
         with:
           path: dist/release
           pattern: release-*
           merge-multiple: true
-      - name: Generate aggregate SHA256SUMS and MANIFEST.txt
+      - name: Download validated source SBOM
+        uses: actions/download-artifact@v4
+        with:
+          name: source-sbom
+          path: dist/sbom
+      - name: Assemble aggregate SHA256SUMS + MANIFEST.txt (SBOM validated)
         env:
           VERSION: ${{ needs.preflight.outputs.version }}
           TAG: ${{ needs.preflight.outputs.tag }}
           COMMIT: ${{ needs.preflight.outputs.commit }}
         run: |
           set -euo pipefail
-          mkdir -p dist/release
-          cd dist/release
-          shopt -s nullglob
-          tarballs=(pgrust-*.tar.gz)
-          if [ "${#tarballs[@]}" -eq 0 ]; then
-            echo "::error title=No release tarballs::download-artifact produced no tarballs." >&2
+          mkdir -p dist/release dist/sbom
+          sbom="$(find dist/sbom -type f -name "pgrust-${VERSION}-source.cdx.json" -print -quit)"
+          if [ -z "$sbom" ]; then
+            echo "::error title=Source SBOM artifact missing::source-sbom artifact did not contain pgrust-${VERSION}-source.cdx.json." >&2
+            find dist/sbom -maxdepth 4 -type f -print >&2 || true
             exit 1
           fi
-          : > SHA256SUMS
-          for base in "${tarballs[@]}"; do
-            if command -v sha256sum >/dev/null 2>&1; then
-              hash="$(sha256sum "$base" | awk '{print $1}')"
-            else
-              hash="$(shasum -a 256 "$base" | awk '{print $1}')"
-            fi
-            printf '%s  %s\n' "$hash" "$base" >> SHA256SUMS
-          done
-          python3 - "$VERSION" "$TAG" "$COMMIT" <<'PY'
-          import glob
-          import json
-          import sys
-
-          version, tag, commit = sys.argv[1], sys.argv[2], sys.argv[3]
-          lines = [
-              f"pgrust {version} ({tag})",
-              f"commit: {commit}",
-              "",
-          ]
-          for path in sorted(glob.glob("pgrust-*.BUILD_INFO.json")):
-              with open(path, encoding="utf-8") as handle:
-                  info = json.load(handle)
-              tarball = path[: -len(".BUILD_INFO.json")] + ".tar.gz"
-              lines.append(
-                  f"{tarball}  platform={info.get('platform')}  "
-                  f"target={info.get('target')}  rustc={info.get('rustc')}  "
-                  f"dirty={info.get('dirty')}"
-              )
-          lines.extend(
-              [
-                  "",
-                  "Checksums: see SHA256SUMS and each <tarball>.sha256.",
-                  "Tarballs contain README.md, LICENSE, NOTICE, ACKNOWLEDGEMENTS.md,",
-                  "CHANGELOG.md, BUILD_INFO.json, SHA256SUMS and bin/{postgres,initdb,psql,share/}.",
-              ]
-          )
-          with open("MANIFEST.txt", "w", encoding="utf-8") as handle:
-              handle.write("\n".join(lines) + "\n")
-          PY
-          ls -la
-          cat SHA256SUMS
-          cat MANIFEST.txt
-      - name: "TODO: attach SBOM + signed provenance attestations (BLOCKING for GA)"
+          scripts/release/assemble_release_assets.sh \
+            --version "$VERSION" \
+            --tag "$TAG" \
+            --commit "$COMMIT" \
+            --dist-dir dist/release \
+            --sbom "$sbom" \
+            --lockfile Cargo.lock \
+            --platform linux-x86_64 \
+            --platform linux-aarch64 \
+            --platform macos-arm64
+          ls -la dist/release
+          cat dist/release/SHA256SUMS
+          cat dist/release/MANIFEST.txt
+      - name: Verify exact attestation subject paths (fail closed)
         env:
-          PRERELEASE: ${{ needs.preflight.outputs.prerelease }}
+          VERSION: ${{ needs.preflight.outputs.version }}
         run: |
-          # TODO(release-eng): BLOCKING for GA. This scaffold attaches only
-          # tarballs, .sha256 sidecars, BUILD_INFO.json, SHA256SUMS and
-          # MANIFEST.txt. Do not attach placeholder/fake SBOM or attestation
-          # files. See docs/release/supply-chain.md.
-          if [ "${PRERELEASE:-}" = "true" ]; then
-            echo "::warning title=SBOM/provenance not attached::Prerelease ships without SBOM or signed provenance; see docs/release/supply-chain.md."
-          else
-            echo "::error title=SBOM/provenance required::Attach a real SBOM and signed provenance before publishing a non-prerelease release." >&2
-            exit 1
-          fi
+          set -euo pipefail
+          for subject in \
+            "dist/release/pgrust-${VERSION}-linux-x86_64.tar.gz" \
+            "dist/release/pgrust-${VERSION}-linux-x86_64.tar.gz.sha256" \
+            "dist/release/pgrust-${VERSION}-linux-x86_64.BUILD_INFO.json" \
+            "dist/release/pgrust-${VERSION}-linux-aarch64.tar.gz" \
+            "dist/release/pgrust-${VERSION}-linux-aarch64.tar.gz.sha256" \
+            "dist/release/pgrust-${VERSION}-linux-aarch64.BUILD_INFO.json" \
+            "dist/release/pgrust-${VERSION}-macos-arm64.tar.gz" \
+            "dist/release/pgrust-${VERSION}-macos-arm64.tar.gz.sha256" \
+            "dist/release/pgrust-${VERSION}-macos-arm64.BUILD_INFO.json" \
+            "dist/release/pgrust-${VERSION}-source.cdx.json" \
+            "dist/release/SHA256SUMS" \
+            "dist/release/MANIFEST.txt"; do
+            if [ ! -f "$subject" ]; then
+              echo "::error title=Attestation subject missing::required subject '$subject' is missing; refusing to attest incomplete release assets." >&2
+              exit 1
+            fi
+          done
+      - name: Attest release artifacts, checksums, manifest, and source SBOM
+        id: attest
+        # Pinned to actions/attest-build-provenance v4.2.2 (commit SHA).
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8
+        with:
+          subject-path: |
+            dist/release/pgrust-${{ needs.preflight.outputs.version }}-linux-x86_64.tar.gz
+            dist/release/pgrust-${{ needs.preflight.outputs.version }}-linux-x86_64.tar.gz.sha256
+            dist/release/pgrust-${{ needs.preflight.outputs.version }}-linux-x86_64.BUILD_INFO.json
+            dist/release/pgrust-${{ needs.preflight.outputs.version }}-linux-aarch64.tar.gz
+            dist/release/pgrust-${{ needs.preflight.outputs.version }}-linux-aarch64.tar.gz.sha256
+            dist/release/pgrust-${{ needs.preflight.outputs.version }}-linux-aarch64.BUILD_INFO.json
+            dist/release/pgrust-${{ needs.preflight.outputs.version }}-macos-arm64.tar.gz
+            dist/release/pgrust-${{ needs.preflight.outputs.version }}-macos-arm64.tar.gz.sha256
+            dist/release/pgrust-${{ needs.preflight.outputs.version }}-macos-arm64.BUILD_INFO.json
+            dist/release/pgrust-${{ needs.preflight.outputs.version }}-source.cdx.json
+            dist/release/SHA256SUMS
+            dist/release/MANIFEST.txt
+          show-summary: true
+      - name: Upload provenance attestation bundle (workflow evidence)
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-attestation-bundle
+          path: ${{ steps.attest.outputs.bundle-path }}
+          if-no-files-found: error
+          retention-days: 14
+      - name: Upload assembled release bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-bundle
+          path: dist/release
+          if-no-files-found: error
+          retention-days: 14
+
+  release:
+    name: draft GitHub Release (verified SBOM + checksums + provenance)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    needs: [preflight, attest]
+    permissions:
+      contents: write
+      attestations: read
+    steps:
+      - uses: actions/checkout@v4
+      - name: Download assembled release bundle
+        uses: actions/download-artifact@v4
+        with:
+          name: release-bundle
+          path: dist/release
+      - name: Verify SBOM, checksums, and MANIFEST (fail closed)
+        env:
+          VERSION: ${{ needs.preflight.outputs.version }}
+          TAG: ${{ needs.preflight.outputs.tag }}
+          COMMIT: ${{ needs.preflight.outputs.commit }}
+        run: |
+          set -euo pipefail
+          scripts/release/assemble_release_assets.sh \
+            --verify-only \
+            --version "$VERSION" \
+            --tag "$TAG" \
+            --commit "$COMMIT" \
+            --dist-dir dist/release \
+            --sbom "dist/release/pgrust-${VERSION}-source.cdx.json" \
+            --lockfile Cargo.lock \
+            --platform linux-x86_64 \
+            --platform linux-aarch64 \
+            --platform macos-arm64
+      - name: Verify provenance attestations for release subjects (fail closed)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION: ${{ needs.preflight.outputs.version }}
+          TAG: ${{ needs.preflight.outputs.tag }}
+          COMMIT: ${{ needs.preflight.outputs.commit }}
+        run: |
+          set -euo pipefail
+          subjects=(
+            "dist/release/pgrust-${VERSION}-linux-x86_64.tar.gz"
+            "dist/release/pgrust-${VERSION}-linux-x86_64.tar.gz.sha256"
+            "dist/release/pgrust-${VERSION}-linux-x86_64.BUILD_INFO.json"
+            "dist/release/pgrust-${VERSION}-linux-aarch64.tar.gz"
+            "dist/release/pgrust-${VERSION}-linux-aarch64.tar.gz.sha256"
+            "dist/release/pgrust-${VERSION}-linux-aarch64.BUILD_INFO.json"
+            "dist/release/pgrust-${VERSION}-macos-arm64.tar.gz"
+            "dist/release/pgrust-${VERSION}-macos-arm64.tar.gz.sha256"
+            "dist/release/pgrust-${VERSION}-macos-arm64.BUILD_INFO.json"
+            "dist/release/pgrust-${VERSION}-source.cdx.json"
+            "dist/release/SHA256SUMS"
+            "dist/release/MANIFEST.txt"
+          )
+          for subject in "${subjects[@]}"; do
+            if [ ! -f "$subject" ]; then
+              echo "::error title=Missing release subject::'$subject' is missing from release-bundle." >&2
+              exit 1
+            fi
+            gh attestation verify "$subject" \
+              --repo "$GITHUB_REPOSITORY" \
+              --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/release.yml" \
+              --source-digest "$COMMIT" \
+              --source-ref "refs/tags/$TAG"
+          done
       - name: Create draft GitHub Release and upload artifacts
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -977,11 +1076,16 @@ jobs:
           if [ "$PRERELEASE" = "true" ]; then
             args+=(--prerelease)
           fi
+          if [ ! -f "dist/release/pgrust-${VERSION}-source.cdx.json" ]; then
+            echo "::error title=Source SBOM missing::pgrust-${VERSION}-source.cdx.json must be attached to the draft release." >&2
+            exit 1
+          fi
           shopt -s nullglob
           files=(
             dist/release/pgrust-*.tar.gz
             dist/release/pgrust-*.tar.gz.sha256
             dist/release/pgrust-*.BUILD_INFO.json
+            dist/release/pgrust-*-source.cdx.json
             dist/release/SHA256SUMS
             dist/release/MANIFEST.txt
           )

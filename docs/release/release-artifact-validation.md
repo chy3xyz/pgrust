@@ -8,8 +8,11 @@ packaging, unpacked tarball live smoke, a `release`-profile build with
 local Docker/manual evidence, not a GitHub Actions run: the tag-triggered
 `.github/workflows/release.yml` is still unexecuted (it needs a pushed `v*`
 tag or a dispatch from a tag ref). Linux **x86_64**, macOS signing/notarization,
-SBOM/provenance, and Docker publish automation remain unvalidated/blocking as
-listed at the end.
+container SBOM/provenance, and Docker publish automation remain
+unvalidated/blocking as listed at the end. W93 (2026-12-22) added locally
+validated source-SBOM attachment + provenance attestation steps to the
+workflow config (see [`sbom-validation.md`](sbom-validation.md) §9), still
+with no hosted run evidence.
 
 Related documents:
 
@@ -412,9 +415,12 @@ comment to document the PostgreSQL 18 layout.
    estimate) and multi-arch buildx are not recorded here.
 4. **macOS signing/notarization** absent; current artifacts are ad-hoc signed
    only. Apple Developer ID secrets/automation still TODO.
-5. **SBOM and signed provenance** absent (no validated attached SBOM, no
-   Sigstore/SLSA attestations); `cargo-deny`/`cargo-audit` are wired
-   fail-closed but have no hosted run evidence yet.
+5. **SBOM and signed provenance (workflow wired W93; hosted unvalidated):**
+   W93 made source-SBOM generation/attachment required and added pinned
+   `actions/attest-build-provenance` attestation + `gh attestation verify`
+   gating to `.github/workflows/release.yml` config (local script tests only;
+   no hosted run). `cargo-deny`/`cargo-audit` are wired fail-closed but also
+   have no hosted run evidence yet; container SBOM/provenance remains TODO.
 6. **Docker publishing automation / digest recording** absent; `RUST_IMAGE`
    (`rust:1.96.0-bookworm`) in `Dockerfile` is still tag-pinned, not
    digest-pinned (the release workflow's Linux build jobs do use the
@@ -532,7 +538,9 @@ PGDATA` (no Dockerfile runtime ENV change). Updated `Dockerfile` comment,
 - Linux x86_64 build, glibc floor (`<= 2.34`), and unpacked live smoke
   evidence on the oldest supported distro; macOS arm64 workflow smoke.
 - macOS Developer ID signing + notarization automation/secrets.
-- Validated SBOM attachment and signed provenance/SLSA attestations.
+- Hosted draft validation of W93 source-SBOM attachment and provenance
+  attestations (`attest` + `release` jobs, `gh attestation verify`); container
+  SBOM/provenance and remaining Action SHA pinning are still open.
 - Docker multi-arch publish workflow, digest recording, container
   SBOM/provenance, AGPL license/notice metadata, and `Dockerfile` `RUST_IMAGE`
   digest pinning; default `dist` Docker build remains unrecorded.
