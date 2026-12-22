@@ -351,7 +351,7 @@ second regeneration produce no diff.
 
 `unwrap_expect=14613`, `panic=1156`, `unimplemented_todo=0` are unchanged.
 The baseline was refreshed with `--update`; its diff is only
-`crates/gravity/fn.unsafe_count` (2416 -> 794) and totals `unsafe_count`
+`crates/gravity/fn` (`unsafe_count`) (2416 -> 794) and totals `unsafe_count`
 (18576 -> 16954). (The W80 section's 2417 was its own delta table value; the
 merged pre-W85 baseline crate count was 2416.)
 

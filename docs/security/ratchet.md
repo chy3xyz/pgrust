@@ -394,7 +394,7 @@ five generated families plus the `text.rs` twins.
 Sub-counts: `catalog.rs` 1621 -> 0, `text.rs` twins 2 -> 0, `lib.rs` helper
 0 -> 1, generated family localized blocks 670 -> 670, other hand-written
 `gravity/fn` 123 -> 123. Baseline diff touches only
-`crates/gravity/fn.unsafe_count` and totals `unsafe_count`.
+`crates/gravity/fn` (`unsafe_count`) and totals `unsafe_count`.
 
 Validation (offline, locked, crate-local):
 
