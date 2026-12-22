@@ -10,11 +10,21 @@ pgrust Linux build. The harness changes live in
   real device-mapper EIO/fdatasync failure with restart verification).
 - **pgrust (experimental, Linux fast-profile):** `enospc` PASS, `eio` PASS.
   These remain **experimental characterization, NOT production evidence**.
-- **`fsync` / power loss:** still an explicit SKIP. The EIO drill exercises the
-  `fdatasync` error path, but not silent loss of unsynced pages or a real
-  power cut. A dedicated hardware/VM lab plan is in §6.
+- **`fsync` syscall error return (W114, 2026-12-23):** a deterministic
+  one-shot LD_PRELOAD `fsync`/`fdatasync` EIO lane is implemented and
+  live-exercised for native PG18.7 and experimental pgrust (see §4.1). During
+  COMMIT's WAL flush the client got `PANIC: could not fdatasync file
+  "...": Input/output error` (rc=2), the server crash-restarted with recovery,
+  and committed row 1 survived; however the failed row 2's already-written WAL
+  record was replayed/visible after restart, so the required
+  failed-transaction-not-committed/unsynced-loss invariant is NOT met. The
+  `fsync` mode therefore returns explicit **SKIP** (never a fake PASS) and
+  records the full evidence; true silent loss, torn writes, and a real power cut
+  remain explicit SKIP/hardware-lab gaps (§6, §8).
 - Unprivileged runs (`postgres:18` with `--user postgres --network none`) keep
-  the previous explicit-SKIP behavior (`5 PASS, 3 SKIP` for native PG18).
+  the previous explicit-SKIP behavior (`5 PASS, 3 SKIP` for native PG18); W114
+  verified `--modes fsync` returns explicit SKIP there (no C compiler to build
+  the shim, never a fake PASS).
 
 Related: `docs/production/fault-injection-matrix.md`,
 `docs/production/fault-injection-pgrust-results.md`,
@@ -447,7 +457,163 @@ related to, but not a substitute for, the `fsync` mode).
 | `postgres:18 --privileged`, pre-mounted 64 MB tmpfs, non-root + `--enospc-dir` | `--modes enospc` | **PASS** — 1 PASS, 0 FAIL, 0 SKIP |
 
 `checkpoint_interrupt` remains an explicit pgrust SKIP (in-process checkpointer
-thread), and `fsync` remains an explicit SKIP for both flavors.
+thread). W114 adds a `--modes fsync` error-return lane (below); `fsync` still
+has an explicit SKIP whenever its Linux/compiler/procfs/dynamic-link
+prerequisites are unavailable.
+
+## 4.1 W114 one-shot LD_PRELOAD WAL fsync/fdatasync EIO error-return lane
+
+Status: W114 deliverable, 2026-12-23. This adds a deterministic **syscall
+error-return** test for the durability fsync path; it is **not** a silent-loss,
+torn-write, or power-cut test. No Rust/product code was changed. Live
+execution on both targets produced explicit **SKIP** (not PASS) because the
+failed transaction's already-written WAL record was replayed after restart;
+the exact evidence is recorded below.
+
+- Helper `scripts/ops/fsync_fault_shim.c` (built in the run directory with
+  `cc`/`gcc`) intercepts `fsync`/`fdatasync` and, when a one-shot trigger file
+  exists and the descriptor resolves under `/proc/self/fd` to a path containing
+  `pg_wal/`, atomically consumes the trigger with `unlink(2)`, appends an
+  injection record (`injected fdatasync EIO fd=... path=... pid=... tid=...`)
+  and returns `-1` with `errno=EIO` **without calling the real sync**. All
+  later syncs (crash recovery/restart) run normally. `scripts/ops/test_fsync_fault_shim.sh`
+  is the offline shim self-test (arm/consume, path filter, fdatasync+fsync).
+- `mode_fsync` builds the shim, starts a disposable checksummed cluster with
+  `fsync=on`, `synchronous_commit=on`, seeds row 1 and `CHECKPOINT`s, arms one
+  trigger, runs `BEGIN; INSERT row 2; COMMIT;` (expects nonzero error/PANIC,
+  never `COMMIT` success), waits for crash restart/recovery (or controlled
+  nonzero exit + manual restart), asserts `PANIC:` + `could not
+  fdatasync|fsync` + crash-recovery log evidence, checks committed row 1 and
+  exact row 2 outcome, then commits+checkpoints row 3 and verifies final rows.
+  A PASS requires row 2 to be absent after recovery; observed row-2 replay
+  returns explicit **SKIP** with the live evidence (not counted as PASS).
+- Explicit **SKIP** (not PASS) when not Linux, `/proc/self/fd` missing, no C
+  compiler, or server binary not dynamically linked against libc. Native `postgres:18 --user postgres
+  --network none` (no compiler) is an explicit SKIP.
+
+Environment: macOS arm64 Docker 29.8.2 (`Linux 7.2.12-orbstack-00394-gbecdd6130068`
+aarch64); native `postgres:18` (`sha256:5bf055c7...`, PostgreSQL 18.7-1.pgdg13+5)
+with in-container `apt-get install gcc libc6-dev` (network bridge); pgrust
+`rust:1.96-bookworm` (`sha256:a339861a...`, existing gcc) with network none and
+the read-only `w109-current` fast-profile artifact built from `7b966c5883`
+(`postgres 5cf8d182a00befe1704ffe7abda41149ece188e28d50953873f2b104ad365370`,
+`initdb 3466cc16ca00930acc2ceeb735a82e379f1f61ff1c0490405ccb58cabbdf18e6`,
+`psql 24fb963ceb13d43aa4ea80cbcef4afb7f383531b71e1487d5f8a19a95f5dc876`).
+
+Canonical live commands:
+
+```bash
+# Native PG18.7 (workspace mounted read-only; compiler installed in disposable container)
+docker run --rm --init --network bridge \
+  --tmpfs /tmp:rw,exec,nosuid,nodev,size=512m \
+  -v "$PWD:/repo:ro" \
+  -v /Users/nx3/ws_outrepo/pgrust-linux-artifacts/w114-fsync/native-keep:/work:rw \
+  -v /Users/nx3/ws_outrepo/pgrust-linux-artifacts/w114-fsync:/out:rw \
+  -w /repo postgres:18 bash -c '
+    set -e
+    export DEBIAN_FRONTEND=noninteractive
+    apt-get update -qq >/out/logs/native-apt.log 2>&1
+    apt-get install -y -qq gcc libc6-dev >>/out/logs/native-apt.log 2>&1
+    bash scripts/ops/fault_injection_drill.sh --modes fsync --timeout 60 --keep \
+      --work-dir /work --report /out/evidence/native-fsync.md \
+      --json-report /out/evidence/native-fsync.json
+  '
+
+# pgrust experimental artifact (network none, existing gcc)
+docker run --rm --init --network none \
+  --tmpfs /tmp:rw,exec,nosuid,nodev,size=512m \
+  -v "$PWD:/repo:ro" \
+  -v /Users/nx3/ws_outrepo/pgrust-linux-artifacts/w109-current/bin:/pgrust-bin:ro \
+  -v /Users/nx3/ws_outrepo/pgrust-linux-artifacts/w114-fsync/pgrust-keep:/work:rw \
+  -v /Users/nx3/ws_outrepo/pgrust-linux-artifacts/w114-fsync:/out:rw \
+  -w /repo rust:1.96-bookworm bash -c '
+    set -e
+    id postgres >/dev/null 2>&1 || useradd -m -s /bin/bash postgres
+    chown postgres /work
+    bash scripts/ops/fault_injection_drill.sh \
+      --target-flavor pgrust --experimental-pgrust --pg-bin /pgrust-bin \
+      --modes fsync --work-dir /work --timeout 60 --keep \
+      --report /out/evidence/pgrust-fsync.md \
+      --json-report /out/evidence/pgrust-fsync.json
+  '
+```
+
+| Target | Mode | Result | Injected syscall / errno and live behavior |
+|---|---|---|---|
+| Native PG18.7 | `fsync` | **SKIP** (2 s, rc=0; injection executed, not counted PASS) | `injected fdatasync EIO fd=10 path=.../pg_wal/000000010000000000000001 pid=576`; COMMIT rc=2 with `PANIC: could not fdatasync file "000000010000000000000001": Input/output error`; backend signal 6, `all server processes terminated; reinitializing`, crash recovery (`database system was interrupted`/`redo starts at 0/17A9E80`) and ready; row 1 present, **row 2 replayed/visible**, post-recovery row 3 committed (final rows 1,2,3); failed-row-not-committed invariant not met. |
+| pgrust `7b966c5883` fast-profile | `fsync` | **SKIP** (2 s, rc=0; injection executed, not counted PASS) | `injected fdatasync EIO fd=87 path=.../pg_wal/000000010000000000000001 pid=89 tid=147`; COMMIT rc=2 with the same `PANIC: could not fdatasync ... Input/output error`; backend signal 6, crash supervisor reinitialized, crash recovery (`database system was interrupted`/`redo starts at 0/17961C8`) and ready; row 1 present, **row 2 replayed/visible**, post-recovery row 3 committed (final rows 1,2,3); no Rust `panicked at`/`Box<dyn Any>` lines; failed-row-not-committed invariant not met. Experimental, not production evidence. |
+| Unprivileged `postgres:18 --user postgres --network none` | `fsync` | **SKIP** (0 s) | Explicit SKIP: no C compiler (cc/gcc/clang) available to build the LD_PRELOAD fsync shim; not counted as PASS. |
+
+Exact harness injections (`inject.log`):
+
+```text
+# native
+injected fdatasync EIO fd=10 path=/work/fd.VtRb6r/fsync/data/pg_wal/000000010000000000000001 pid=576 tid=576
+# pgrust
+injected fdatasync EIO fd=87 path=/work/fd.0f5ucL/fsync/data/pg_wal/000000010000000000000001 pid=89 tid=147
+```
+
+Client stderr (`tx_fsync.err`, both targets):
+
+```text
+PANIC:  could not fdatasync file "000000010000000000000001": Input/output error
+server closed the connection unexpectedly
+	This probably means the server terminated abnormally
+	before or while processing the request.
+```
+
+Server logs (`postgres.log`; native first, pgrust second):
+
+```text
+# native PG18.7
+PANIC:  could not fdatasync file "000000010000000000000001": Input/output error
+LOG:  client backend (PID 576) was terminated by signal 6: Aborted
+LOG:  all server processes terminated; reinitializing
+LOG:  database system was interrupted; last known up at 2026-12-22 18:31:49 UTC
+LOG:  database system was not properly shut down; automatic recovery in progress
+LOG:  redo starts at 0/17A9E80
+LOG:  redo done at 0/17AFAB0 ...
+LOG:  database system is ready to accept connections
+```
+
+```text
+# pgrust 0.4-beta, fast-profile artifact 7b966c5883
+PANIC:  could not fdatasync file "000000010000000000000001": Input/output error
+LOG:  client backend (PID 1043) was terminated by signal 6: Aborted
+LOG:  all server processes terminated; reinitializing
+LOG:  database system was interrupted; last known up at 2026-12-22 18:31:41 UTC
+LOG:  database system was not properly shut down; automatic recovery in progress
+LOG:  redo starts at 0/17961C8
+LOG:  redo done at 0/179DA10 ...
+LOG:  database system is ready to accept connections
+```
+
+**Semantics caveat (important):** the failed transaction did not return
+success (COMMIT rc=2 + PANIC), but its WAL commit record had already been
+written with `write(2)` before the intercepted `fdatasync` failed. Recovery
+replayed that record, so row 2 became visible after restart. That is the real
+PostgreSQL/pgrust behavior for an fsync **error return** with the kernel still
+holding the written page cache; the outcome of a transaction after an fsync
+error is ambiguous. Because the required failed-row-not-committed invariant is
+not met, `mode_fsync` returns explicit **SKIP** (not PASS) with this complete
+evidence and still verifies row 1 survival and post-recovery row 3 commit. It
+does not simulate lost unsynced pages, torn writes, reordered writes, or a
+power cut; those need dm-flakey/dm-flonum or a VM/hardware power-cut runner (§6).
+
+Artifacts/evidence (outside repo):
+`/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w114-fsync/` with
+`logs/{native-fsync.txt,pgrust-fsync.txt,skip-unprivileged.txt,artifact-sha256.txt,static-and-dryrun.txt,shim-self-test.txt,native-default-unprivileged.txt,pgrust-regression.txt}`,
+`evidence/{native-fsync,pgrust-fsync,skip-fsync,native-default-unprivileged,pgrust-regression}.{md,json}`,
+`native-keep/fd.VtRb6r/fsync/`, `pgrust-keep/fd.0f5ucL/fsync/`.
+
+Validation: `bash -n` + `shellcheck` (0.12.0) on both changed shell scripts;
+`scripts/ops/test_fsync_fault_shim.sh` PASS in `rust:1.96-bookworm` (compile,
+path filter, one-shot fdatasync/fsync EIO); `--dry-run --modes fsync` JSON
+valid; native/pgrust live injection runs returned explicit **SKIP** (0 PASS,
+0 FAIL, 1 SKIP) with exact replay evidence, and unprivileged skip run rc=0
+with JSON status `PASS_WITH_SKIPS` (not counted as PASS). Regression checks:
+unprivileged native default still 5 PASS/0 FAIL/3 SKIP and pgrust
+`kill9`/`wal_truncate` still PASS.
 
 ## 5. fsync failure and power-loss feasibility
 
@@ -461,16 +627,22 @@ Probes in this Docker Desktop privileged container:
   an immediate EIO/PANIC rather than silently losing previously "successful"
   unsynced writes. ext4 also remounts read-only, which is a conservative
   response that does not test write-order/cache-loss durability.
-- LD_PRELOAD or `strace -e inject=fsync,fdatasync:error=EIO` can inject a
-  returned error into dynamically linked server processes on a dedicated
-  Linux runner, but this only covers error-return handling; it cannot model
-  lost volatile cache/page-cache contents, reordered writes, or torn sectors.
-  No preload/syscall shim is shipped in the repository.
+- W114 ships `scripts/ops/fsync_fault_shim.c` (LD_PRELOAD one-shot
+  `fsync`/`fdatasync` EIO interposer) and its self-test, and wires `fsync`
+  mode to inject into a WAL flush. This covers error-return handling only; it
+  cannot model lost volatile cache/page-cache contents, reordered writes, torn
+  sectors, or a power cut, and the live run confirmed that an already-written
+  WAL record is replayed after the sync error (ambiguous commit outcome).
 - A real power cut (host/VM hard power off) is not possible from inside a
   container; it needs a dedicated Linux runner/VM where the disk backing file
   and power state are controlled externally.
 
-Accordingly `fsync` remains an explicit **SKIP** (never counted as PASS).
+Accordingly `fsync` mode runs the error-return drill but only records PASS if
+the injected EIO actually fires, the client fails with PANIC/no success, crash
+recovery runs, committed row 1 survives, AND the failed row is absent; the
+observed row-2 replay yields explicit **SKIP** (never counted as PASS).
+Unsupported environments are also explicit **SKIP**. True silent loss, torn
+writes, and power cuts remain explicit SKIP/hardware-lab gaps.
 
 ## 6. Concrete hardware/VM lab plan for fsync/power-loss (dedicated Linux runner)
 
@@ -530,11 +702,13 @@ machine-global). Suggested sequence:
    Repeat across `fsync=on/off`, `synchronous_commit=on/off`, and with/without
    explicit `CHECKPOINT`; on real hardware verify the disk write cache setting
    (`hdparm -W`/`sdparm`) because a lying write cache can lose committed data.
-6. **fsync syscall error-return shim (optional, error-path only):** on a
-   dedicated runner, use `strace -f -e inject=fsync,fdatasync:error=EIO:when=N`
-   or an `LD_PRELOAD` interposer to make selected fsync/fdatasync calls return
-   EIO, then verify server PANIC/abort, no partial commit, and restart
-   recovery. Record that this does not test lost unsynced pages.
+6. **fsync syscall error-return shim (now shipped; error-path only):**
+   `scripts/ops/fsync_fault_shim.c` is exercised in W114 (§4.1) and can be
+   extended on a dedicated runner. It makes selected fsync/fdatasync calls
+   return EIO and checks PANIC/abort and restart recovery; the live run
+   returned explicit SKIP because the failed row's WAL record was replayed,
+   and it does not test lost unsynced pages; VM/hardware power cut (item 5) is
+   still required.
 
 ## 7. Updated `fault_injection_drill.sh` usage
 
@@ -554,8 +728,12 @@ unavailable):
   uses the W109 robust restore/lazy-unmount fallback, keeps `helper.log` in
   `$RUN_DIR/eio/`, and cleans up dm/loop/mount on exit. `FAULT_DRILL_EIO_SETTLE_SECS`
   (default 10) bounds the post-EIO crash-restart settle wait.
-- `fsync`: unchanged explicit SKIP; `--help` and `--dry-run` list the new
-  behavior without starting servers.
+- `fsync`: one-shot LD_PRELOAD WAL `fdatasync`/`fsync` EIO error-return drill
+  (W114, §4.1), with explicit SKIP when Linux/`/proc/self/fd`/C compiler/
+  dynamic-link prerequisites are missing or when the failed WAL record is
+  replayed after the sync error (observed live; not counted as PASS);
+  `--help` and `--dry-run` list it without starting servers. Does not model
+  power loss/lost unsynced pages.
 
 Validated:
 
@@ -563,18 +741,23 @@ Validated:
 |---|---|
 | `bash -n scripts/ops/fault_injection_drill.sh` | OK |
 | `shellcheck scripts/ops/fault_injection_drill.sh` (0.12.0) | OK (exit 0) |
-| `--help` | OK, documents `enospc`/`eio` and `--enospc-dir`/`--enospc-size` |
+| `--help` | OK, documents `enospc`/`eio`/`fsync` and `--enospc-dir`/`--enospc-size` |
 | `--dry-run --modes kill9,enospc` and default dry-run | OK, exit 0, every mode SKIP/DRY_RUN, valid JSON |
 | `--target-flavor pgrust --dry-run` without `--experimental-pgrust` | expected gate exit 3 |
 | UNPRIVILEGED DEFAULT RUNS | `postgres:18 --user postgres --network none` default = 5 PASS 0 FAIL 3 SKIP |
 | PRIVILEGED RUNS | plain `postgres:18` default = 6 PASS 0 FAIL 2 SKIP; with lab tools `--modes all` = 7 PASS 0 FAIL 1 SKIP; pgrust + tools `--modes all` = 6 PASS 0 FAIL 2 SKIP |
 | CLEANUP | after runs, `dmsetup ls` = `No devices found`, `losetup -a` empty, no `fd-eio`/`fd-enospc` mounts; temp run dirs removed |
+| W114 fsync shim self-test | `scripts/ops/test_fsync_fault_shim.sh` PASS in `rust:1.96-bookworm` (compile, path filter, one-shot fdatasync/fsync EIO) |
+| W114 fsync dry-run/live | `--dry-run --modes fsync` exit 0 JSON valid; live native PG18.7 and pgrust `w109-current` returned explicit **SKIP** (0 PASS/0 FAIL/1 SKIP) with WAL row-2 replay evidence; unprivileged no-compiler explicit SKIP |
 
 ## 8. Remaining hardware-lab needs / NEEDS-VERIFICATION
 
-- **fsync silent failure / power loss:** not simulated; needs dm-flakey
-  `drop_writes`/`error_writes`, dm-flonum/torn-write fault injection, or VM/hard
-  power-cut testing on a dedicated Linux runner (§6). `fsync` mode stays SKIP.
+- **fsync silent failure / power loss:** W114's `fsync` mode only injects a
+  syscall EIO error return (client PANIC + crash recovery, with already-written
+  WAL replay observed; result explicit SKIP, not PASS). Silent loss of unsynced
+  pages, torn/partial writes, and true power cuts are not simulated; they need
+  dm-flakey `drop_writes`/`error_writes`, dm-flonum/torn-write fault injection,
+  or VM/hard power-cut testing on a dedicated Linux runner (§6).
 - **ENOSPC on real filesystems (ext4/xfs), not just tmpfs:** tmpfs ENOSPC
   exercises kernel ENOSPC on data/WAL/temp writes and rollback/restart, but
   real ext4 metadata/journal allocation failure and delayed-allocation ENOSPC

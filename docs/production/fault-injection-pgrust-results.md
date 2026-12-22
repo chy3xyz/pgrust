@@ -545,7 +545,8 @@ remounted, preserved data, and verified dm/loop cleanup: `FALLBACK_TEST_PASS`,
 `CLEANUP_OK`).
 
 Remaining blockers: W102 `AddToDataDirLockFileStrict` readiness write path not
-separately live-hit; `fsync`/true power loss; pgrust `checkpoint_interrupt`
+separately live-hit; true power loss/torn writes (`fsync` syscall error-return
+lane added in W114 below, not a power-cut test); pgrust `checkpoint_interrupt`
 product hook; release/x86_64 builds and crash artifacts remain open.
 
 ## Still NEEDS-VERIFICATION
@@ -698,3 +699,122 @@ was committed. Native PG18 EIO behavior was not rerun in W101.
 Remaining W96 gaps: `eio` restore/remount on this host kernel, native PG18 EIO
 regression for any future harness fix, `fsync`/true power loss,
 `checkpoint_interrupt` product hook, and release/x86_64 builds remain open.
+(W114 below later adds an fsync syscall error-return lane whose live result is
+explicit SKIP because the failed row replayed; true power loss remains open.)
+
+
+## W114 follow-up (2026-12-23): live fsync/fdatasync syscall error-return injection
+
+Status: **live Linux aarch64 execution on one experimental fast-profile pgrust
+artifact** (`w109-current`, built from checkout `7b966c5883`), plus a native
+PostgreSQL 18.7 reference rerun. This is a syscall **error-return** drill, not
+a silent-loss, torn-write, or power-cut test; pgrust remains experimental, not
+production evidence, and no Rust/product code was changed. The live injection
+fired and was observed on both targets, but failed row 2 was replayed/visible
+after restart, so `fsync` mode returns explicit **SKIP** (0 PASS, 0 FAIL,
+1 SKIP; not a fake PASS) with the full evidence below.
+
+### Artifact and environment
+
+| Item | Value |
+|---|---|
+| Date (UTC) | 2026-12-22T18:31:40Z–18:31:50Z (local 2026-12-23) |
+| Worktree / branch | `/Users/nx3/ws_outrepo/pgrust-wt/w114-fsync-inject`, branch `swarm/w114-fsync-inject` (base `d1f635bc6a`) |
+| pgrust artifact (read-only) | `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w109-current/bin/` (built from `7b966c5883`, fast-profile) |
+| Binary SHA-256 | `postgres 5cf8d182a00befe1704ffe7abda41149ece188e28d50953873f2b104ad365370`, `initdb 3466cc16ca00930acc2ceeb735a82e379f1f61ff1c0490405ccb58cabbdf18e6`, `psql 24fb963ceb13d43aa4ea80cbcef4afb7f383531b71e1487d5f8a19a95f5dc876` |
+| Native reference | `postgres:18` (`sha256:5bf055c7...`), PostgreSQL 18.7-1.pgdg13+5 |
+| Containers | Docker 29.8.2, Linux `7.2.12-orbstack-00394-gbecdd6130068` aarch64; native needed in-container `apt-get install gcc libc6-dev` (network bridge); pgrust used `rust:1.96-bookworm` existing gcc with `--network none` |
+| Harness files | `scripts/ops/fault_injection_drill.sh` (`mode_fsync` + optional server preload env), `scripts/ops/fsync_fault_shim.c`, `scripts/ops/test_fsync_fault_shim.sh` |
+
+### Mechanism and assertions
+
+`fsync_fault_shim.c` is an LD_PRELOAD interposer for `fsync`/`fdatasync`. The
+drill starts the server with the shim and an absent one-shot trigger file;
+seeds `public.fsync_t` row 1 and `CHECKPOINT`s; then creates the trigger and
+runs `BEGIN; INSERT row 2; COMMIT;`. The shim checks `/proc/self/fd/<fd>`,
+matches paths containing `pg_wal/`, atomically consumes the trigger with
+`unlink(2)`, logs `injected fdatasync EIO ... pid/tid/path`, and returns `-1`
+with `errno=EIO` without invoking the real sync. All subsequent syncs
+(recovery/restart) pass through. The mode asserts: injection log fired; no
+`COMMIT` success line; client rc nonzero with PANIC/sync error; server log has
+`PANIC:` + `could not fdatasync|fsync` + crash-recovery evidence; server
+crash-restarts (or exits nonzero and is manually restarted); committed row 1
+survives; post-recovery row 3 + `CHECKPOINT` commits and final rows are exact.
+PASS requires failed row 2 to be absent; observed row-2 replay returns explicit
+SKIP (not PASS) with this evidence. Unsupported environments (non-Linux, no
+`/proc/self/fd`, no C compiler, static server) are also explicit SKIP, never
+PASS.
+
+### Exact live commands
+
+```bash
+# native PG18.7 reference
+docker run --rm --init --network bridge \
+  --tmpfs /tmp:rw,exec,nosuid,nodev,size=512m \
+  -v "$PWD:/repo:ro" \
+  -v /Users/nx3/ws_outrepo/pgrust-linux-artifacts/w114-fsync/native-keep:/work:rw \
+  -v /Users/nx3/ws_outrepo/pgrust-linux-artifacts/w114-fsync:/out:rw \
+  -w /repo postgres:18 bash -c '
+    set -e
+    export DEBIAN_FRONTEND=noninteractive
+    apt-get update -qq >/out/logs/native-apt.log 2>&1
+    apt-get install -y -qq gcc libc6-dev >>/out/logs/native-apt.log 2>&1
+    bash scripts/ops/fault_injection_drill.sh --modes fsync --timeout 60 --keep \
+      --work-dir /work --report /out/evidence/native-fsync.md \
+      --json-report /out/evidence/native-fsync.json
+  '
+
+# experimental pgrust (w109-current artifact)
+docker run --rm --init --network none \
+  --tmpfs /tmp:rw,exec,nosuid,nodev,size=512m \
+  -v "$PWD:/repo:ro" \
+  -v /Users/nx3/ws_outrepo/pgrust-linux-artifacts/w109-current/bin:/pgrust-bin:ro \
+  -v /Users/nx3/ws_outrepo/pgrust-linux-artifacts/w114-fsync/pgrust-keep:/work:rw \
+  -v /Users/nx3/ws_outrepo/pgrust-linux-artifacts/w114-fsync:/out:rw \
+  -w /repo rust:1.96-bookworm bash -c '
+    set -e
+    id postgres >/dev/null 2>&1 || useradd -m -s /bin/bash postgres
+    chown postgres /work
+    bash scripts/ops/fault_injection_drill.sh \
+      --target-flavor pgrust --experimental-pgrust --pg-bin /pgrust-bin \
+      --modes fsync --work-dir /work --timeout 60 --keep \
+      --report /out/evidence/pgrust-fsync.md \
+      --json-report /out/evidence/pgrust-fsync.json
+  '
+```
+
+### Results
+
+| Target | Mode | Result | Live evidence |
+|---|---|---|---|
+| Native PG18.7 | `fsync` | **SKIP** (2 s, rc=0; injection executed, not counted PASS) | `injected fdatasync EIO fd=10 path=/work/fd.VtRb6r/fsync/data/pg_wal/000000010000000000000001 pid=576 tid=576`; COMMIT rc=2 `PANIC: could not fdatasync file "000000010000000000000001": Input/output error`; backend signal 6, `all server processes terminated; reinitializing`, crash recovery `redo starts at 0/17A9E80`, ready; rows 1,2,3 (row 2 replayed/visible, post-recovery row 3 committed+checkpointed); failed-row-not-committed invariant not met. |
+| pgrust `7b966c5883` fast-profile | `fsync` | **SKIP** (2 s, rc=0; injection executed, not counted PASS) | `injected fdatasync EIO fd=87 path=/work/fd.0f5ucL/fsync/data/pg_wal/000000010000000000000001 pid=89 tid=147`; COMMIT rc=2 same `PANIC: could not fdatasync ... Input/output error`; backend signal 6, `all server processes terminated; reinitializing`, crash recovery `redo starts at 0/17961C8`, ready; rows 1,2,3 (row 2 replayed/visible); recursive scan found no `panicked at`/`Box<dyn Any>`/double-panic lines. |
+| Unprivileged `postgres:18 --user postgres --network none` | `fsync` | **SKIP** (0 s, rc=0) | Explicit SKIP: no C compiler available to build LD_PRELOAD shim; not counted as PASS. |
+
+pgrust log excerpt (`pgrust-keep/fd.0f5ucL/fsync/postgres.log`):
+
+```text
+PANIC:  could not fdatasync file "000000010000000000000001": Input/output error
+LOG:  client backend (PID 1043) was terminated by signal 6: Aborted
+LOG:  all server processes terminated; reinitializing
+LOG:  database system was interrupted; last known up at 2026-12-22 18:31:41 UTC
+LOG:  database system was not properly shut down; automatic recovery in progress
+LOG:  redo starts at 0/17961C8
+LOG:  redo done at 0/179DA10 ...
+LOG:  database system is ready to accept connections
+```
+
+Caveat: as in native PG18, the failed COMMIT's WAL record was already written
+before the failed `fdatasync`, so recovery replayed row 2 (visible after
+restart). Because that violates the required failed-transaction-not-committed
+invariant, both live modes returned explicit SKIP, not PASS; the client still
+failed with rc=2/PANIC (no silent success). This is not a model of lost
+unsynced pages, torn writes, or a power cut. W102 strict readiness writes and
+other pgrust code paths were not changed or separately exercised by this mode.
+
+Evidence outside repo:
+`/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w114-fsync/` (`logs/`,
+`evidence/native-fsync.{md,json}`, `evidence/pgrust-fsync.{md,json}`,
+`evidence/skip-fsync.{md,json}`, `native-keep/fd.VtRb6r/fsync/`,
+`pgrust-keep/fd.0f5ucL/fsync/`, `logs/artifact-sha256.txt`). Full harness
+details and commands are in `docs/production/fault-injection-lab.md` §4.1.

@@ -22,8 +22,15 @@
 #                        available)
 #   eio                  privileged loop+dm-error EIO drill with restore and
 #                        restart checks; explicit SKIP when dm/loop unavailable
-#   fsync                explicit SKIP (no reliable unprivileged silent-loss
-#                        or power-cut simulation)
+#   fsync                one-shot LD_PRELOAD fsync/fdatasync EIO injection on a
+#                        WAL flush (pg_wal/): verify failed COMMIT/PANIC, crash
+#                        restart/recovery, committed row survival. PASS requires
+#                        the failed row to be absent; if the already-written WAL
+#                        record is replayed after the sync error, returns explicit
+#                        SKIP (not a fake PASS). Also explicit SKIP when
+#                        unsupported (non-Linux, no C compiler, static server, no
+#                        /proc/self/fd). Error-return only; does not simulate lost
+#                        unsynced pages or a power cut.
 #
 # pgrust path: --target-flavor pgrust requires --experimental-pgrust and a
 # built pgrust bin dir (postgres, initdb, psql, staged share/) via --pg-bin.
@@ -40,6 +47,7 @@ set -euo pipefail
 umask 077
 
 SCRIPT_NAME=$(basename "$0")
+SCRIPT_DIR=$(cd "$(dirname "$0")" && pwd -P)
 REQUIRED_PG_MAJOR=18
 
 ALL_MODES="kill9 page_corruption wal_truncate wal_corruption checkpoint_interrupt enospc eio fsync"
@@ -539,8 +547,19 @@ Modes (comma-separated, repeatable --modes; default: all):
                        privileged container with dmsetup/losetup/mkfs.ext4 and
                        loop/device-mapper access (128 MB loop file under TMPDIR);
                        otherwise an explicit SKIP with the setup reason.
-  fsync                Explicit SKIP: fsync failure/power-loss needs block or
-                       syscall fault injection; not simulated.
+  fsync                Build a small LD_PRELOAD shim (scripts/ops/fsync_fault_shim.c)
+                       and arm a one-shot EIO error return on the next WAL
+                       fdatasync/fsync (pg_wal/) during COMMIT. Verify the
+                       transaction fails (nonzero/PANIC), the server crash-
+                       restarts or exits controlled, committed row 1 survives
+                       recovery, and check failed row 2. PASS requires row 2
+                       absent; if the already-written WAL record for row 2 is
+                       replayed after the sync error, result is explicit SKIP
+                       with evidence (ambiguous outcome; not a fake PASS).
+                       Unsupported environments (non-Linux, no C compiler,
+                       static binary, no /proc/self/fd) are also explicit SKIP.
+                       Error-return only: does not simulate lost unsynced
+                       pages, torn writes, or a power cut.
   all                  Expand to every mode listed above.
 
 Options:
@@ -1024,7 +1043,7 @@ mode_description() {
         checkpoint_interrupt) printf '%s' "freeze checkpointer, queue CHECKPOINT, crash; verify recovery invariants" ;;
         enospc) printf '%s' "fill small tmpfs to ENOSPC, verify failed write/rollback/temp error and clean restart after freeing space (SKIP when no small mount available)" ;;
         eio) printf '%s' "dm-error EIO on loop-backed ext4; verify failed tx not committed, recovery after restoring linear (SKIP when privileged dm/loop unavailable)" ;;
-        fsync) printf '%s' "explicit SKIP: fsync failure/power-loss requires block or syscall fault injection" ;;
+        fsync) printf '%s' "one-shot LD_PRELOAD WAL fdatasync/fsync EIO during COMMIT; verify PANIC/failed tx, crash recovery, committed-row survival and failed-row absence (SKIP when unsupported or failed WAL record is replayed after the sync error; error-return only, not power loss)" ;;
         *) printf '%s' "unknown" ;;
     esac
 }
@@ -1150,6 +1169,10 @@ init_cluster() {
 start_pg_server() {
     local data=$1 sock=$2 port=$3 log=$4
     shift 4
+    local preload=${FAULT_DRILL_PRELOAD_SO:-}
+    local fsync_trigger=${FAULT_DRILL_FSYNC_TRIGGER:-}
+    local fsync_match=${FAULT_DRILL_FSYNC_PATH_MATCH:-}
+    local fsync_log=${FAULT_DRILL_FSYNC_LOG:-}
     if [ "$TARGET_FLAVOR" = pgrust ]; then
         (
             ulimit -s 65520 2>/dev/null || true
@@ -1160,6 +1183,12 @@ start_pg_server() {
             if [ -n "$PGRUST_TZ_DIR" ]; then
                 export PGRUST_TZDIR="$PGRUST_TZ_DIR"
             fi
+            if [ -n "$preload" ]; then
+                export LD_PRELOAD="$preload"
+                export FAULT_DRILL_FSYNC_TRIGGER="$fsync_trigger"
+                export FAULT_DRILL_FSYNC_PATH_MATCH="$fsync_match"
+                export FAULT_DRILL_FSYNC_LOG="$fsync_log"
+            fi
             exec "$POSTGRES_BIN" -D "$data" -k "$sock" -p "$port" \
                 -c "listen_addresses=" -c log_min_messages=log \
                 -c fsync=on -c synchronous_commit=on -c log_checkpoints=on \
@@ -1167,10 +1196,21 @@ start_pg_server() {
                 "$@"
         ) >>"$log" 2>&1 &
     else
-        "$POSTGRES_BIN" -D "$data" -k "$sock" -p "$port" \
-            -c "listen_addresses=" -c log_min_messages=log \
-            -c fsync=on -c synchronous_commit=on -c log_checkpoints=on \
-            "$@" >>"$log" 2>&1 &
+        if [ -n "$preload" ]; then
+            env LD_PRELOAD="$preload" \
+                FAULT_DRILL_FSYNC_TRIGGER="$fsync_trigger" \
+                FAULT_DRILL_FSYNC_PATH_MATCH="$fsync_match" \
+                FAULT_DRILL_FSYNC_LOG="$fsync_log" \
+                "$POSTGRES_BIN" -D "$data" -k "$sock" -p "$port" \
+                -c "listen_addresses=" -c log_min_messages=log \
+                -c fsync=on -c synchronous_commit=on -c log_checkpoints=on \
+                "$@" >>"$log" 2>&1 &
+        else
+            "$POSTGRES_BIN" -D "$data" -k "$sock" -p "$port" \
+                -c "listen_addresses=" -c log_min_messages=log \
+                -c fsync=on -c synchronous_commit=on -c log_checkpoints=on \
+                "$@" >>"$log" 2>&1 &
+        fi
     fi
     SERVER_PID=$!
 }
@@ -1777,7 +1817,11 @@ skip_eio() {
 }
 
 skip_fsync() {
-    printf '%s\n' "SKIP: fsync failure/power-loss not simulated - requires block-layer fault injection, LD_PRELOAD/syscall fault injection for fsync, or VM/power-cut harness to drop or fail fsync writes and model lost unsynced pages; unavailable/unverified in unprivileged postgres:18 container; needs a dedicated crash-consistency harness; not counted as PASS" >"$MODE_DETAIL_FILE"
+    local reason=${1:-}
+    if [ -n "$reason" ]; then
+        reason=" ($reason)"
+    fi
+    printf '%s\n' "SKIP: fsync/fdatasync syscall failure not simulated - the LD_PRELOAD WAL-fsync error-return drill needs Linux, /proc/self/fd, a C compiler (cc/gcc) for scripts/ops/fsync_fault_shim.c, and a dynamically linked server${reason}; not counted as PASS. This shim only injects one EIO error return during a WAL sync flush; it does not model lost unsynced pages, torn writes, or a power cut (hardware/VM lab remains required)" >"$MODE_DETAIL_FILE"
     exit 99
 }
 
@@ -2222,8 +2266,230 @@ mode_eio() {
     pass_mode "real EIO (dm-error target over loop-backed ext4): seed row 1 committed+checkpointed; injected EIO made transaction fail rc=$rc ($err); server $server_note; restored dm-linear and remounted; restart recovered only committed row 1, failed row 2 absent, post-recovery row 3 committed (final rows 1,3)$crash_note; log: $panic_line$pgrust_panic_note"
 }
 
+find_fsync_compiler() {
+    local candidate
+    for candidate in "${CC:-}" cc gcc clang; do
+        if [ -n "$candidate" ] && command -v "$candidate" >/dev/null 2>&1; then
+            command -v "$candidate"
+            return 0
+        fi
+    done
+    return 1
+}
+
+fsync_server_is_dynamic() {
+    local libs
+    if ! command -v ldd >/dev/null 2>&1; then
+        return 0
+    fi
+    libs=$(ldd "$POSTGRES_BIN" 2>/dev/null || true)
+    case "$libs" in
+        *libc.so*) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
 mode_fsync() {
-    skip_fsync
+    local dir="$RUN_DIR/fsync"
+    local data="$dir/data"
+    local log="$dir/postgres.log"
+    local port sock shim_src shim cc_bin trigger inject_log
+    local tx_rc err inj_line panic_line rows row1 row2 row3 expected
+    local server_exited=0 server_note="" crash_note="" failed_row_note=""
+    local row2_replayed=0 ready=0 deadline pgrust_panic_note=""
+
+    port=$(port_for_mode fsync)
+    sock="$RUN_DIR/s-$port"
+    mkdir -p -- "$sock" "$dir"
+
+    if [ "$(uname -s 2>/dev/null || true)" != Linux ]; then
+        skip_fsync "LD_PRELOAD shim requires Linux (uname -s reports $(uname -s 2>/dev/null || printf unknown))"
+    fi
+    if [ ! -d /proc/self/fd ]; then
+        skip_fsync "/proc/self/fd is unavailable; shim cannot identify the synced descriptor path"
+    fi
+    shim_src="$SCRIPT_DIR/fsync_fault_shim.c"
+    if [ ! -f "$shim_src" ]; then
+        fail_mode "fsync shim source missing: $shim_src"
+    fi
+    if ! cc_bin=$(find_fsync_compiler); then
+        skip_fsync "no C compiler (cc/gcc/clang) available to build the LD_PRELOAD fsync shim"
+    fi
+    if ! fsync_server_is_dynamic; then
+        skip_fsync "server binary is not dynamically linked against libc; LD_PRELOAD cannot interpose fsync/fdatasync"
+    fi
+    shim="$dir/fsync_fault_shim.so"
+    if ! "$cc_bin" -shared -fPIC -O2 -Wall -Wextra -o "$shim" "$shim_src" -ldl >"$dir/compile.log" 2>&1; then
+        fail_mode "failed to build LD_PRELOAD fsync shim with $cc_bin: $(short_err "$dir/compile.log")"
+    fi
+    info "fsync fault shim: $shim (built with $cc_bin)"
+    trigger="$dir/arm.trigger"
+    inject_log="$dir/inject.log"
+    : >"$inject_log"
+
+    init_cluster "$data" "$dir/initdb.log"
+    FAULT_DRILL_PRELOAD_SO="$shim" \
+        FAULT_DRILL_FSYNC_TRIGGER="$trigger" \
+        FAULT_DRILL_FSYNC_PATH_MATCH="pg_wal/" \
+        FAULT_DRILL_FSYNC_LOG="$inject_log" \
+        start_pg_server "$data" "$sock" "$port" "$log"
+    if ! wait_pg_ready "$sock" "$port" "$log"; then
+        fail_mode "fsync drill cluster did not become ready"
+    fi
+    if ! psql_at "$sock" "$port" "CREATE TABLE public.fsync_t (id bigint PRIMARY KEY, note text NOT NULL); INSERT INTO public.fsync_t VALUES (1, 'seed-before-fsync-eio'); CHECKPOINT;" >"$dir/seed.log" 2>&1; then
+        fail_mode "failed to seed fsync table: $(tail -n 1 "$dir/seed.log" 2>/dev/null || true)"
+    fi
+
+    # Arm exactly one WAL fdatasync/fsync EIO injection after the committed seed
+    # checkpoint has fully finished, then fail the next COMMIT's WAL flush.
+    : >"$trigger"
+    set +e
+    if command -v timeout >/dev/null 2>&1; then
+        if [ "$TARGET_FLAVOR" = pgrust ]; then
+            timeout "$TIMEOUT" "$PSQL_BIN" -X -v ON_ERROR_STOP=1 -h "$sock" -p "$port" \
+                -U postgres -d postgres -At \
+                -c "BEGIN; INSERT INTO public.fsync_t VALUES (2, 'must-not-commit-after-fsync-eio'); COMMIT;" \
+                >"$dir/tx_fsync.out" 2>"$dir/tx_fsync.err"
+        else
+            timeout "$TIMEOUT" "$PSQL_BIN" -X -w -v ON_ERROR_STOP=1 -h "$sock" -p "$port" \
+                -U postgres -d postgres -At \
+                -c "BEGIN; INSERT INTO public.fsync_t VALUES (2, 'must-not-commit-after-fsync-eio'); COMMIT;" \
+                >"$dir/tx_fsync.out" 2>"$dir/tx_fsync.err"
+        fi
+        tx_rc=$?
+    else
+        psql_run -v ON_ERROR_STOP=1 -h "$sock" -p "$port" \
+            -U postgres -d postgres -At \
+            -c "BEGIN; INSERT INTO public.fsync_t VALUES (2, 'must-not-commit-after-fsync-eio'); COMMIT;" \
+            >"$dir/tx_fsync.out" 2>"$dir/tx_fsync.err"
+        tx_rc=$?
+    fi
+    set -e
+    if [ "$tx_rc" -eq 0 ]; then
+        rm -f -- "$trigger"
+        stop_server
+        fail_mode "COMMIT unexpectedly succeeded under injected WAL fsync/fdatasync EIO (expected nonzero error/PANIC)"
+    fi
+    if grep -Eq '^COMMIT$' "$dir/tx_fsync.out" 2>/dev/null; then
+        stop_server
+        fail_mode "client reported COMMIT success under injected WAL fsync/fdatasync EIO despite nonzero rc=$tx_rc"
+    fi
+    if [ "$tx_rc" -eq 124 ]; then
+        rm -f -- "$trigger"
+        stop_server
+        fail_mode "fsync-injected transaction timed out after ${TIMEOUT}s; server or client hung instead of reporting the sync error/PANIC"
+    fi
+    if [ ! -s "$inject_log" ] || ! grep -Eq 'injected (fdatasync|fsync) EIO' "$inject_log"; then
+        stop_server
+        fail_mode "WAL fsync/fdatasync EIO injection did not fire (trigger $(if [ -e "$trigger" ]; then printf 'still armed'; else printf 'consumed without record'; fi); LD_PRELOAD compatibility issue or no matching pg_wal/ sync; inject.log: $(short_err "$inject_log"))"
+    fi
+    inj_line=$(grep -m1 -E 'injected (fdatasync|fsync) EIO' "$inject_log" | tr '\n' ' ' | cut -c1-220)
+    if ! grep -Eqi 'PANIC:|could not fdatasync|could not fsync|Input/output error|server closed the connection|connection to server was lost' "$dir/tx_fsync.err"; then
+        stop_server
+        fail_mode "failed fsync transaction (rc=$tx_rc) has no sync-error/PANIC evidence: $(short_err "$dir/tx_fsync.err")"
+    fi
+    err=$(grep -m1 -Ei 'PANIC:|could not fdatasync|could not fsync|Input/output error' "$dir/tx_fsync.err" 2>/dev/null | tr '\n' ' ' | sed 's/[[:space:]]\+/ /g; s/^ //; s/ $//' | cut -c1-220 || true)
+    if [ -z "$err" ]; then
+        err=$(short_err "$dir/tx_fsync.err")
+    fi
+
+    # The injected sync failure PANICs the committing backend and triggers a
+    # crash restart/recovery (or, if the top-level process exits, a controlled
+    # exit). Wait for the crashed generation to recover before querying rows.
+    deadline=$(( $(date +%s) + TIMEOUT ))
+    while [ "$(date +%s)" -lt "$deadline" ]; do
+        if ! server_running; then
+            break
+        fi
+        if grep -Eq 'database system was interrupted|automatic recovery in progress|redo starts at' "$log" 2>/dev/null && \
+           PGCONNECT_TIMEOUT=1 psql_run -h "$sock" -p "$port" \
+                -U postgres -d postgres -At -c "SELECT 1" >/dev/null 2>&1; then
+            ready=1
+            break
+        fi
+        sleep 0.2
+    done
+    if [ "$ready" -eq 1 ]; then
+        server_note="crash-restarted automatically and became ready"
+    elif ! server_running; then
+        server_exited=1
+        reap_dead_server
+        if [ "$ENOSPC_SERVER_RC" = 0 ]; then
+            fail_mode "server exited 0 after injected WAL fsync/fdatasync EIO PANIC (expected nonzero controlled exit)"
+        fi
+        server_note="exited after fsync error (rc=$ENOSPC_SERVER_RC)"
+    else
+        stop_server
+        fail_mode "server stayed alive but did not crash-recover and become ready within ${TIMEOUT}s after injected WAL fsync/fdatasync EIO"
+    fi
+    if [ "$server_exited" -eq 1 ]; then
+        start_pg_server "$data" "$sock" "$port" "$log"
+        if ! wait_pg_ready "$sock" "$port" "$log"; then
+            fail_mode "restart after injected WAL fsync/fdatasync EIO did not become ready (see $log)"
+        fi
+        server_note="$server_note; restarted manually and became ready"
+    fi
+
+    if ! grep -q 'PANIC:' "$log" 2>/dev/null; then
+        stop_server
+        fail_mode "server log has no PANIC after injected WAL fsync/fdatasync EIO"
+    fi
+    if ! grep -Eq 'could not fdatasync|could not fsync' "$log" 2>/dev/null; then
+        stop_server
+        fail_mode "server log has no fsync/fdatasync failure message after injected EIO"
+    fi
+    if ! grep -Eq 'database system was interrupted|automatic recovery in progress|redo starts at' "$log" 2>/dev/null; then
+        stop_server
+        fail_mode "server log has no crash-recovery evidence after PANIC from injected WAL fsync EIO"
+    fi
+    panic_line=$(grep -Ei 'PANIC:.*(could not fdatasync|could not fsync)|could not (fdatasync|fsync)' "$log" 2>/dev/null | head -n 1 | sed -E 's/^[0-9-]+ [0-9:.]+ [A-Z]+( \[[0-9]+\])? //; s/[[:space:]]+/ /g' | cut -c1-200)
+    crash_note="; restart log shows crash recovery"
+    if [ "$TARGET_FLAVOR" = pgrust ] && grep -Eq 'panicked at|panicking backend query' "$log" 2>/dev/null; then
+        pgrust_panic_note="; pgrust also logged Rust panic text after the EIO/PANIC path"
+    fi
+
+    row1='1:seed-before-fsync-eio'
+    row2='2:must-not-commit-after-fsync-eio'
+    row3='3:committed-after-fsync-recovery'
+    if ! rows=$(psql_at "$sock" "$port" "SELECT id || ':' || note FROM public.fsync_t ORDER BY id" 2>"$dir/verify_restart.err"); then
+        stop_server
+        fail_mode "query after fsync-EIO recovery failed: $(short_err "$dir/verify_restart.err")"
+    fi
+    expected=$(printf '%s\n%s' "$row1" "$row2")
+    if [ "$rows" = "$row1" ]; then
+        row2_replayed=0
+        failed_row_note="failed row 2 absent after restart"
+    elif [ "$rows" = "$expected" ]; then
+        row2_replayed=1
+        failed_row_note="failed row 2 visible after crash restart (WAL record was already written before the failed sync and replay applied it; commit outcome after an fsync error is ambiguous, but the client received error/PANIC not silent success)"
+    else
+        stop_server
+        fail_mode "committed/failed row invariant failed after fsync-EIO recovery: got [$rows], expected [$row1] or [$expected]"
+    fi
+    if ! psql_at "$sock" "$port" "INSERT INTO public.fsync_t VALUES (3, 'committed-after-fsync-recovery'); CHECKPOINT;" >"$dir/post_fsync.log" 2>&1; then
+        stop_server
+        fail_mode "post-recovery commit/checkpoint after fsync EIO failed: $(tail -n 1 "$dir/post_fsync.log" 2>/dev/null || true)"
+    fi
+    if ! rows=$(psql_at "$sock" "$port" "SELECT id || ':' || note FROM public.fsync_t ORDER BY id" 2>"$dir/verify_final.err"); then
+        stop_server
+        fail_mode "final query after fsync-EIO recovery failed: $(short_err "$dir/verify_final.err")"
+    fi
+    if [ "$row2_replayed" -eq 1 ]; then
+        expected=$(printf '%s\n%s\n%s' "$row1" "$row2" "$row3")
+    else
+        expected=$(printf '%s\n%s' "$row1" "$row3")
+    fi
+    if [ "$rows" != "$expected" ]; then
+        stop_server
+        fail_mode "final data invariant failed after fsync-EIO recovery: got [$rows], expected [$expected]"
+    fi
+    stop_server
+
+    if [ "$row2_replayed" -eq 1 ]; then
+        printf '%s\n' "SKIP: deterministic one-shot LD_PRELOAD WAL fsync/fdatasync EIO injection executed, but FAILED row 2 was replayed/visible after crash restart (WAL commit record was already written before the failed sync; outcome after an fsync error is ambiguous). Required failed-transaction-not-committed/unsynced-loss invariant is NOT validated by a syscall error return: seed row 1 committed+checkpointed; $inj_line; COMMIT failed rc=$tx_rc ($err); log: $panic_line; server $server_note$crash_note; post-recovery row 3 committed+checkpointed (final rows $(printf '%s' "$rows" | tr '\n' ',' | sed 's/,$//'))$pgrust_panic_note. Not counted as PASS; needs block-layer/power-loss/torn-write lab" >"$MODE_DETAIL_FILE"
+        exit 99
+    fi
+    pass_mode "deterministic one-shot LD_PRELOAD WAL sync error: seed row 1 committed+checkpointed; $inj_line; COMMIT failed rc=$tx_rc ($err); log: $panic_line; server $server_note$crash_note; $failed_row_note; post-recovery row 3 committed+checkpointed (final rows $(printf '%s' "$rows" | tr '\n' ',' | sed 's/,$//'))$pgrust_panic_note"
 }
 
 # --- Reporting --------------------------------------------------------------

@@ -331,11 +331,13 @@ CI.
   (graceful stop, kill -9 restart + crash artifacts + backoff) PASS and
   experimental pgrust PITR PASS after a recovery-GUC harness fix; W44 real
   ENOSPC + EIO fault drills PASS for native PG18 and experimental pgrust
-  (fsync/power-loss still SKIP pending dedicated VM/hardware lab); W116 adds
-  the gated repeatable `self-pitr` harness mode and live negatives
-  (missing-segment/archive-failure/early-target), still experimental and not
-  CI-wired; full systemd boot/core-dump live drills, x86_64/release,
-  concurrent/columnar PITR, and cross-version upgrades remain open.
+  (W114 added a syscall fsync/fdatasync error-return lane whose live result
+  was explicit SKIP after failed-row WAL replay; true power-loss/silent-loss/
+  torn-write hardware lab still open); W116 adds the gated repeatable
+  `self-pitr` harness mode and live negatives (missing-segment/archive-failure/
+  early-target), still experimental and not CI-wired; full systemd boot/core-dump
+  live drills, x86_64/release, concurrent/columnar PITR, and cross-version
+  upgrades remain open.
 - **G8 (partial, local evidence):** W45 Linux 5k idle / 5k+64 active short soak
   PASS with 0 errors, steady ~2.31 MB/conn (≤1 MB target not met, 24–72h
   open); W46 benchmark baseline vs PG18 (geomean heap 3.38×, columnar 16.18×,
@@ -637,8 +639,34 @@ soak/benchmark remain local Linux evidence only.
   remain unit-tested only. Artifacts under
   `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w109-current/`; details in
   `docs/production/fault-injection-pgrust-results.md` ("W109 follow-up") and
-  `docs/production/fault-injection-lab.md` §3.3. Remaining: `fsync`/power loss,
-  `checkpoint_interrupt` hook, release/x86_64 live runs, crash artifacts.
+  `docs/production/fault-injection-lab.md` §3.3. Remaining at W109:
+  `fsync`/power loss, `checkpoint_interrupt` hook, release/x86_64 live runs,
+  crash artifacts.
+- **W114 fsync/fdatasync syscall error-return fault injection:** added
+  `scripts/ops/fsync_fault_shim.c`, `scripts/ops/test_fsync_fault_shim.sh`,
+  and `mode_fsync` in `scripts/ops/fault_injection_drill.sh` (one-shot
+  LD_PRELOAD `fdatasync`/`fsync` EIO on `pg_wal/` during COMMIT; explicit SKIP
+  without Linux/`/proc/self/fd`/C compiler/dynamic link). Offline shim
+  self-test PASS; live Linux aarch64 execution on native PG18.7 and
+  experimental pgrust `w109-current` artifact (`7b966c5883`, `postgres` SHA-256
+  `5cf8d182...`) returned explicit **SKIP** (0 PASS, 0 FAIL, 1 SKIP each; not
+  counted as PASS): injected WAL `fdatasync` EIO fired and COMMIT rc=2 logged
+  `PANIC: could not fdatasync file "000000010000000000000001": Input/output
+  error`, backend signal 6, crash restart/recovery (pgrust no Rust panic text),
+  committed row 1 survived, but already-written failed row 2 was replayed and
+  post-recovery row 3 committed (final rows 1,2,3); unprivileged `postgres:18
+  --user postgres --network none` explicit SKIP (no C compiler). Honest caveat:
+  WAL record was written before the failed sync, so row 2 replay reflects
+  ambiguous commit outcome after an fsync error (client saw rc=2/PANIC, no
+  silent success) and violates the failed-row-not-committed invariant; `fsync`
+  stays explicit SKIP. This is error-return only; true power loss/lost unsynced
+  pages/torn writes remain open hardware/VM lab work, as do pgrust
+  `checkpoint_interrupt`, release/x86_64 live runs, and crash artifacts.
+  Evidence under
+  `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w114-fsync/`; details in
+  `docs/production/fault-injection-lab.md` §4.1,
+  `docs/production/fault-injection-pgrust-results.md` ("W114 follow-up"), and
+  `docs/production/verification-gaps.md`.
 - **W103 read-only `pg_controldata` CLI:** new `crates/bin/pg_controldata`
   (package `pg_controldata_cli`) with full PG18 field output, CRC/WAL-segment
   warnings, read-only `PGRUST_FORMAT` marker reporting; 23 tests passed and
