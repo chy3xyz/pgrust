@@ -15,21 +15,26 @@ standby promotion as the data-safety path. See `README.md` ("Status": keep
 Postgres as the source of truth for data you cannot afford to lose) and
 `docs/production/GOALS.md` (Wedge 1).
 
-**Honesty status of replication support in this checkout (2026-12-22):** the
+**Honesty status of replication support in this checkout (2026-12-23):** the
 repository contains substantial implementations of physical streaming,
 standby recovery/promotion, basebackup, and logical replication (cited in §1).
 The harness in `scripts/replication/` validates them with disposable or
-explicitly guarded test instances. First live pgrust-target results are
-recorded in `docs/production/replication-live-results.md` (disposable macOS
-arm64 dev build `bd3510b`, official PG18.7): logical subscriber, snapshot
-fallback, and physical hot-standby streaming/read-only checks passed; the
-default pgrust promotion gate exited 3 without promoting. That is one
-disposable-host result, **not** production evidence: promotion/failover,
-restart/reconnect, pgrust monitoring view fields, TLS/auth, advanced logical
-features, and Linux/release builds remain **NEEDS-VERIFICATION**. Re-run the
-preflight matrix and drills against the exact pgrust binary and native
-PostgreSQL 18 build you deploy and archive the JSON reports as the evidence
-record.
+explicitly guarded test instances. First live pgrust-target results were
+recorded in `docs/production/replication-live-results.md` (W25, disposable
+macOS arm64 dev build `bd3510b`, official PG18.7): logical subscriber,
+snapshot fallback, and physical hot-standby streaming/read-only checks passed;
+the default pgrust promotion gate exited 3 without promoting. W125 extended
+this on a fresh Linux aarch64 `fast-profile` artifact (official PG18.7):
+experimental pgrust `pg_promote()` + timeline bump + post-promote writes/reads
+and data checksums passed on disposable clusters, along with bounded
+sustained/reconnect/standby-crash stress, manual TLS verify-full + SCRAM
+streaming/promotion, and existing-primary passfile mode with cleanup. Those
+are disposable-artifact characterization results, **not** production evidence:
+pgrust promotion remains gated/experimental, HA fencing/split-brain,
+synchronous RPO=0, long-duration/soak, release/x86_64, and default-drill TLS
+remain **NEEDS-VERIFICATION**. Re-run the preflight matrix and drills against
+the exact pgrust binary and native PostgreSQL 18 build you deploy and archive
+the JSON reports as the evidence record.
 
 ## 1. Supported topology, code support, and boundaries
 
@@ -64,7 +69,7 @@ the repository root):
 | Physical walsender protocol | `crates/backend/replication/walsender/src/lib.rs` (`IDENTIFY_SYSTEM`, `START_REPLICATION`, `BASE_BACKUP`, `TIMELINE_HISTORY`, replication-slot commands; logical `START_REPLICATION`); `crates/backend/replication/repl_gram/`, `repl_scanner/`; dispatched from `crates/backend/tcop/postgres/src/main_loop.rs` (`exec_replication_command`) | Implemented in tree; NEEDS-VERIFICATION against pgrust binary |
 | Walsender connection identity | `crates/backend/tcop/backend_startup/src/lib.rs` (`replication=true` sets physical/logical walsender flags); `crates/backend/libpq/auth/src/lib.rs`, `hba/src/check.rs` (replication HBA handling) | Implemented in tree; NEEDS-VERIFICATION |
 | WAL receiver / standby streaming | `crates/backend/replication/walreceiver/src/lib.rs`, `client.rs` (in-tree `libpqwalreceiver`-equivalent client); `walreceiverfuncs/src/lib.rs`; child process registration in `crates/backend/postmaster/launch_backend/src/lib.rs` (`wal_receiver`) and `postmaster/src/serverloop.rs` | Implemented in tree; NEEDS-VERIFICATION |
-| Standby recovery, hot standby, promotion | `crates/backend/access/transam/xlogrecovery/src/lib.rs` (`standby.signal`/`recovery.signal`, recovery targets, hot standby, timeline source selection); `xlogrecovery/src/targets.rs` (`CheckForStandbyTrigger`, `promote` file handling); `crates/backend/utils/adt/adt_misc/src/builtins.rs` (`pg_promote` writes `promote`, signals postmaster SIGUSR1, waits for `RecoveryInProgress()` to clear); GUCs in `crates/backend/utils/misc/guc_tables/src/tables.rs` | Implemented in tree; NEEDS-VERIFICATION. Not a production failover path for pgrust |
+| Standby recovery, hot standby, promotion | `crates/backend/access/transam/xlogrecovery/src/lib.rs` (`standby.signal`/`recovery.signal`, recovery targets, hot standby, timeline source selection); `xlogrecovery/src/targets.rs` (`CheckForStandbyTrigger`, `promote` file handling); `crates/backend/utils/adt/adt_misc/src/builtins.rs` (`pg_promote` writes `promote`, signals postmaster SIGUSR1, waits for `RecoveryInProgress()` to clear); GUCs in `crates/backend/utils/misc/guc_tables/src/tables.rs` | Implemented in tree; W125 characterized disposable Linux promotion/timeline bump/post-promote write+checksum (experimental, not production evidence). Not a production failover path for pgrust |
 | Server-side basebackup | `crates/backend/backup/basebackup/src/lib.rs` (basebackup sink chain, manifest, WAL inclusion, compression, incremental support); wired through `walsender_seams::base_backup` in `walsender/src/lib.rs` | Implemented in tree; pgrust clients still need official PG18 `pg_basebackup`/`pg_verifybackup`. NEEDS-VERIFICATION |
 | Logical publication DDL / output plugin | `crates/backend/commands/publicationcmds/src/lib.rs`; `crates/contrib/pgoutput/src/lib.rs` (streaming, two-phase, row filters, column lists, schema publications, origin forwarding) | Implemented in tree; NEEDS-VERIFICATION |
 | Logical subscription DDL / publisher handshake | `crates/backend/commands/subscriptioncmds/src/lib.rs` (`CreateSubscription`, `AlterSubscription`, `DropSubscription`); `subscriptioncmds/src/{connect.rs,conninfo.rs,origin.rs}` (slot creation, table list fetch, conninfo validation) | Implemented in tree. **Note:** the file header comment at `subscriptioncmds/src/lib.rs:1-2` still says logical-replication execution is "unported"; the body, `connect.rs`, worker and launcher wiring show that comment is stale. Do not rely on either the comment or the code alone: run the drill. NEEDS-VERIFICATION |
@@ -526,11 +531,20 @@ and read-only checks and then stops with exit code `3` and report status
 `PASS_WITH_GATED_PROMOTE` unless `--experimental-pgrust-promote` is explicitly
 passed on a disposable cluster. With that flag, it calls
 `pg_promote(true, timeout)` on the disposable pgrust replica, verifies
-`pg_is_in_recovery() = false`, data checksums and a probe write, and marks the
-report `experimental_pgrust_promote: true`, `production_supported: false`.
-That is characterization of the code in `xlogrecovery`/`pg_promote`, **not**
-production failover evidence. For process validation of promotion use the
-official PostgreSQL 18 reference path:
+`pg_is_in_recovery() = false`, data checksums (required `on` on both sides)
+and a probe write, then verifies the timeline bump
+(`pg_walfile_name()` TLI `N` -> `N+1`; report fields
+`timeline_bumped`/`primary_timeline`/`promoted_timeline`), and marks the report
+`experimental_pgrust_promote: true`, `production_supported: false`. It also
+records replica `pg_stat_wal_receiver` fields on the success path. That is
+characterization of the code in `xlogrecovery`/`pg_promote`, **not** production
+failover evidence. W125 ran this path successfully on a fresh Linux aarch64
+artifact (official PG18.7 primary; gate still exited 3 without the flag;
+native reference drill remained PASS), plus bounded sustained/reconnect/crash
+stress and manual TLS verify-full/SCRAM experiments. Do not rely on it for HA:
+fencing/split-brain, synchronous replication, long-duration load, and
+production RPO/RTO were not validated. For process validation of promotion use
+the official PostgreSQL 18 reference path:
 
 ```bash
 scripts/replication/physical_failover_drill.sh \
@@ -720,8 +734,10 @@ Copy into the drill/change record and mark each item:
 - [ ] Promotion decision recorded: production path keeps native PG18 as
       source of truth and does NOT promote pgrust; any pgrust promotion run is
       disposable and `experimental_pgrust_promote=true`/`production_supported=false`;
-      native reference promotion verified `pg_is_in_recovery()=false`, matching
-      checksum and accepted probe write.
+      data checksums reported `on` on both sides; native reference (and any
+      experimental pgrust characterization) verified `pg_is_in_recovery()=false`,
+      timeline bump `N` -> `N+1` (`promotion_timeline_bump`), matching checksum,
+      and accepted probe write/read.
 - [ ] Cleanup verified: disposable processes stopped and temp dir removed
       (unless `--keep`); no orphan slots/publications/subscriptions/schemas
       left on existing instances; JSON report archived with stdout/report paths.
@@ -735,9 +751,11 @@ the following remain **NEEDS-VERIFICATION** (not claims):
 
 - pgrust physical standby end-to-end (basebackup start, streaming, hot
   standby read-only, replay catches up) on the deployed pgrust build — passed
-  on one disposable macOS dev build (see
+  on a disposable macOS dev build (W25) and a Linux aarch64 fresh
+  `fast-profile` artifact (W125, including bounded restart/reconnect and
+  standby `SIGKILL` crash recovery stress; see
   `docs/production/replication-live-results.md`); still needs deployed-build,
-  Linux/release, and restart/reconnect coverage;
+  x86_64/release, high-load/long-duration, and scheduled-CI coverage;
 - pgrust logical subscriber end-to-end (`CREATE SUBSCRIPTION`, tablesync,
   apply DML, manual DDL follow-up, sequence caveat) on the deployed build —
   passed for a plain table on the same disposable run (see
@@ -746,14 +764,24 @@ the following remain **NEEDS-VERIFICATION** (not claims):
   `subscriptioncmds/src/lib.rs` header comment;
 - pgrust monitoring view fields (`pg_stat_wal_receiver`,
   `pg_stat_subscription`, `pg_stat_subscription_stats`, and replica-side
-  `pg_stat_wal_receiver` fields) versus native PG18 — not yet exercised on
-  success paths;
+  `pg_stat_wal_receiver` fields) versus native PG18 — W125 observed replica
+  `pg_stat_wal_receiver` fields on success (status/host/port/slot/LSNs), while
+  logical subscriber views and wider field parity remain unverified;
 - pgrust logical publisher / snapshot export/use (contained refusal in
   `walsender/src/lib.rs:1141`); keep the publisher native PG18;
-- pgrust promotion/failover (gated, experimental only; not a production path);
+- pgrust promotion/failover (gated, experimental only; not a production path)
+  — W125 characterized `pg_promote()`, timeline bump, post-promote writes,
+  data checksums (`pg_checksums --check` clean on the promoted data dir) and
+  bounded stress on one Linux artifact; HA fencing/split-brain, synchronous
+  replication/RPO=0, long-duration load, and production RPO/RTO remain
+  unverified;
 - any pgrust columnar-table target or advanced logical features (row filters,
   partitioned tables, generated columns, binary COPY) beyond the tablesync
   subset;
-- TLS-authenticated replication between native PG18 and pgrust;
+- TLS-authenticated replication between native PG18 and pgrust — W125
+  manually passed TLS verify-full + SCRAM streaming/promotion and an
+  existing-primary passfile drill with pgrust server TLS; the default drill
+  still uses localhost trust auth, and cert rotation/expiry, mTLS/hostname
+  negatives, and credential stores remain unverified;
 - pgrust PITR/basebackup recovery (W3 `pitr_drill.sh` pgrust path remains
   explicitly gated; use native PG18 PITR).
