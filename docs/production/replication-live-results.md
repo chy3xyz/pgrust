@@ -1,7 +1,7 @@
 # Live pgrust replication drill results
 
-Status: W25 deliverable (2026-12-22), extended by W125 (2026-12-23) and W127
-(2026-12-23). First recorded live pgrust-target runs of the replication harness
+Status: W25 deliverable (2026-12-22), extended by W125 (2026-12-23), W127
+(2026-12-23), and W140 (2026-12-23). First recorded live pgrust-target runs of the replication harness
 in `scripts/replication/` were on macOS; W125 adds fresh Linux aarch64 evidence
 for the experimental pgrust promotion path (disposable native PG18.7 primary
 + pgrust standby, `pg_promote`, timeline bump, post-promote writes/reads,
@@ -270,10 +270,12 @@ credentials were never written to reports/logs/argv.
   leader election, automatic failover, or old-primary fencing was tested; only
   one timeline bump per run and no timeline divergence/rejoin or multi-standby
   cascade.
-- **Synchronous replication / RPO/RTO:** `SyncRepWaitForLSN` remains unported;
-  async streaming means RPO > 0. No measured RPO/RTO, power-loss fsync drill,
-  or long-duration/high-load test; stress was bounded (single schema/table,
-  one host, short runtime), not 24–72h soak or multi-database/tablespace/columnar.
+- **Synchronous replication / RPO/RTO:** at W125 time synchronous mode was not
+  yet live-tested (async streaming means RPO > 0). W140 later live-validated
+  synchronous replication (see W140 section); power-loss fsync drill and
+  long-duration/high-load testing remain open; stress was bounded (single
+  schema/table, one host, short runtime), not 24–72h soak or
+  multi-database/tablespace/columnar.
 - **TLS/SCRAM:** proven in manual scripts and an existing-mode experiment, not
   in the default drill workflow (default remains localhost trust and
   `primary_conninfo` without explicit SSL parameters; no cert rotation,
@@ -423,8 +425,11 @@ Split-brain/fencing report highlights (experimental characterization only):
   single-run localhost Docker results under a small synthetic load and a
   simulated replication gap (`pg_hba` reject), not real network partition,
   host/process failure, power loss, high load, multi-region latency, or
-  sustained soak; async replication still has RPO > 0 and synchronous
-  replication/`SyncRepWaitForLSN` remains unported (no RPO=0 claim).
+  sustained soak; the W127 split-brain drill used async replication (RPO > 0)
+  and did not exercise synchronous mode. W140 later live-validated
+  synchronous commits (RPO=0 for acknowledged commits under an active sync
+  configuration; see W140 section), which remains a disposable-cluster
+  safety demonstration, not production HA evidence.
 - **Timeline/rejoin/cascade scope.** One promo 1 -> 2 failover was exercised
   (old-primary timeline 1 divergence + rebuild from promoted node on timeline
   2 + two-level native cascade). Repeated promotions/multi-failover timeline
@@ -566,8 +571,9 @@ directories were removed.
    `physical_failover_drill.sh` (instead of relying on manual script/env) and
    test cert rotation/hostname-verification negatives and credential stores.
 4. Keep the W25/W125 remaining gaps in runbooks honest; do not claim
-   production failover, synchronous RPO=0, or CI coverage without recorded
-   runs.
+   production failover, production synchronous HA, or CI coverage without
+   recorded runs (W140 recorded disposable synchronous replication evidence;
+   see below).
 
 ## W134 addendum — experimental workflow wiring (2026-12-23)
 
@@ -629,6 +635,183 @@ the workflow and record the run before treating the cadence as evidenced.
 This remains experimental disposable-cluster characterization, **not**
 production failover/fencing evidence; native PostgreSQL 18 remains the source
 of truth.
+
+## W140 follow-up (2026-12-23): synchronous replication live validation
+
+**Scope.** Determine whether synchronous replication actually works in pgrust
+and record the acknowledged-commit safety property (RPO=0 for commits that
+return success while synchronous mode is healthy), plus config/release/cancel
+and promotion behavior. Disposable single-host clusters only; this does **not**
+certify production HA/failover.
+
+**Fresh artifact/host.** Built in Docker `rust:1.96-bookworm` from worktree
+HEAD base `b3fefa20a3` plus the W140 Rust edits below with
+`cargo build --locked --profile fast-profile -p main_main -p initdb -p psql -j 12`
+(`BUILD_RC=0`, `Finished fast-profile profile in 1m 28s`;
+`logs/build.log`, `logs/build.rc`). Artifact under
+`/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w140-syncrep/bin/`:
+`postgres` SHA-256 `6c3e8077fe7f5a5dba000f1b99c91467a40e12e25a6ac102dadc09e2f63094c7`,
+`initdb` `3466cc16ca00930acc2ceeb735a82e379f1f61ff1c0490405ccb58cabbdf18e6`,
+`psql` `6f227769604a157a556ad1a96635f1ff5d9214c077d3a57abd42d8c552848f6a`
+(pgrust `0.4-beta`, PostgreSQL 18.6 compatible). Official PG18 tools:
+`PostgreSQL 18.7 (Debian 18.7-1.pgdg13+5)` from the `postgres:18` image
+(`5bf055c7e002`). Lab container `w140-syncrep-lab` (`postgres:18`, user
+`postgres`, repo and artifact mounted read-only, `/out` writable), host macOS
+arm64/Docker OrbStack Linux 7.2.12 aarch64. Findings were first reproduced on
+the W125 artifact (`logs/sync_run2.log`, `logs/multi_run2.log`,
+`logs/apply_check2b.log`, `logs/promote_sync5.log`, `logs/native_primary1.log`);
+the fresh W140 artifact below is the evidence record.
+
+**Rust changes in W140.** No wait-queue/release/config/promotion safety bug was
+found. Edits: corrected stale "syncrep unported / async only" comments in
+`crates/backend/access/transam/xact/src/engine.rs`,
+`crates/backend/access/transam/twophase/src/core.rs`,
+`crates/backend/postmaster/checkpointer/src/lib.rs`, and
+`crates/backend/replication/walsender/src/streaming.rs`; fixed a thread-model
+fidelity bug in `crates/backend/replication/syncrep/src/lib.rs` where the C
+walsender-static `announce_next_takeover` stayed false across reused walsender
+threads, so a new session becoming sync on a reused thread would miss the
+"is now a synchronous standby" LOG; `SyncRepInitConfig` now re-arms it when a
+slot moves from priority 0 to nonzero, with a unit test in `syncrep/src/tests.rs`
+(`cargo test -p syncrep --lib`: 10 passed; `cargo clippy -p syncrep --lib`
+clean; touched Rust files pass `rustfmt --check`).
+
+**New drill and tests.** Added `scripts/replication/sync_replication_drill.sh`
+(`--check` dry-run validation and live JSON report) covering config
+syntax/range validation, `FIRST 1` priority takeover, `ANY 1`/`ANY 2` quorum,
+`on`/`remote_write`/`remote_apply` with `pg_wal_replay_pause()`,
+`SyncRep` wait/cancel warning, dead sync standby blocking, promotion
+acked-commit RPO=0, timeline bump, empty `pg_stat_replication`, and clearing
+copied `synchronous_standby_names` on the promoted node. Extended
+`scripts/replication/test_replication_drills.sh` with 6 offline cases (19
+total; all pass). `--check` log: `logs/final-sync-rep-check.log`.
+
+**Exact live commands (inside `w140-syncrep-lab`, user `postgres`, from read-only `/repo`):**
+
+```sh
+# 0. Offline tests
+scripts/replication/test_replication_drills.sh
+
+# 1. Two-standby pgrust synchronous-replication drill (JSON report)
+scripts/replication/sync_replication_drill.sh \
+  --pg-bin /usr/lib/postgresql/18/bin \
+  --pgrust-bin /artifacts --pgrust-share-dir /artifacts/share \
+  --primary-port 55452 --replica1-port 55453 --replica2-port 55454 \
+  --work-dir /tmp/w140/finaltest --timeout 30 \
+  --report /out/evidence/sync-replication-report.json
+
+# 2. Native PG18.7 primary -> pgrust synchronous standby (ad-hoc evidence script)
+bash /out/scripts/w140_native_primary.sh
+
+# 3. Physical streaming no-promote regression check on the fresh artifact
+scripts/replication/physical_failover_drill.sh \
+  --pg-bin /usr/lib/postgresql/18/bin \
+  --pgrust-bin /artifacts --pgrust-share-dir /artifacts/share \
+  --replica-flavor pgrust --no-promote \
+  --primary-port 55462 --replica-port 55463 --timeout 60 \
+  --work-dir /tmp/w140/work --report /out/evidence/physical-no-promote-regression.json
+```
+
+**Results (fresh W140 artifact).**
+
+| Run | Result | Key evidence |
+|---|---|---|
+| Offline tests | PASS 19/19 | `logs/final-test-replication-drills.log` |
+| `sync_replication_drill.sh` | PASS exit 0, 7 steps, ~25 s | `evidence/sync-replication-report.json`, `logs/final-sync-rep.log` |
+| Native PG18.7 primary -> pgrust sync standby | PASS exit 0 | `logs/final-native-primary.log` |
+| Physical no-promote regression | PASS exit 0 | `evidence/physical-no-promote-regression.json`, `logs/final-physical-no-promote.log` |
+
+Sync drill report highlights (all on the fresh W140 artifact):
+
+- **Config validation:** `ALTER SYSTEM SET synchronous_standby_names = '2 ('`
+  rejected with syntax error; `'0 (s1)'` rejected with "number of synchronous
+  standbys (0) must be greater than zero"; prior empty setting preserved.
+- **Priority `FIRST 1 (s1, s2)`:** `pg_stat_replication` showed `s1 streaming
+  sync_priority=1 sync_state=sync`, `s2 priority=2 potential`. With s1 paused
+  by `SIGSTOP`, a `synchronous_commit=on` insert stayed blocked (client alive,
+  `pg_stat_activity` `wait_event_type=IPC`, `wait_event=SyncRep`). Killing s1
+  (`SIGKILL`) made walsender drop it; s2 became `sync_priority=2 sync_state=sync`
+  and released the commit (row 100 applied on s2); s1 restarted and re-streamed.
+- **Quorum `ANY 1 (s1, s2)` / `ANY 2 (s1, s2)`:** both candidates reported
+  `sync_priority=1 sync_state=quorum`. With s1 paused, `ANY 1` commit completed
+  through s2 (row 200 applied on s2); `ANY 2` with s1 paused blocked
+  (`wait_event SyncRep`) and completed after `SIGCONT` (row 201 on both).
+- **Replay pause (`remote_apply` vs `on`):** with `synchronous_standby_names='s1'`
+  (s1 sync/priority 1, s2 async/priority 0) and `pg_wal_replay_pause()` on s1,
+  a `synchronous_commit=on` insert completed after flush
+  (`flush_lsn=0/4007360`, `primary_lsn=0/4007360`) while row 300 was **not
+  visible** on s1; `synchronous_commit=remote_apply` for row 301 stayed
+  blocked (`wait_event SyncRep`) until `pg_wal_replay_resume()`, then row 301
+  was visible on s1. `synchronous_commit=remote_write` row 302 acked.
+  (`remote_flush` is not a valid PostgreSQL GUC value; `on` is remote flush.)
+- **Cancel:** with s1 paused, a waiting commit was canceled via
+  `pg_cancel_backend()`; client saw the C warning `canceling wait for
+  synchronous replication due to user request` / detail "transaction has
+  already committed locally, but might not have been replicated", committed
+  locally (row 320 present on primary), and row 320 reached s1 after resume.
+- **Dead sync standby / promotion RPO=0:** acked rows 400 (`on`), 401
+  (`remote_apply`), 402 (`remote_write`), 403 (`remote_apply` marker) were
+  present on s1 before failure. Switching sync to s2 and killing s2 made a
+  `synchronous_commit=on` row 410 stay blocked (`wait_event SyncRep`) until
+  canceled (no silent RPO>0 success); `synchronous_commit=local` row 411
+  completed while s2 was dead. Primary was killed (`SIGKILL`), s1 promoted
+  with `pg_promote(true, 60)` returning `t`, recovery false, timeline
+  `00000001 -> 00000002`, all acked rows `[400,401,402,403]` present,
+  `pg_stat_replication` empty. Because s1's copied config still had
+  `synchronous_standby_names='s1'`, a new `synchronous_commit=on` row 420
+  blocked (`wait_event SyncRep`); `ALTER SYSTEM SET
+  synchronous_standby_names=''` + `pg_reload_conf()` woke it (row 420
+  completed), and a subsequent `on` commit row 421 completed normally.
+- **Native PG18.7 primary -> pgrust sync standby:** official native PG18.7
+  primary + pgrust standby from `pg_basebackup`/`pg_verifybackup`;
+  `ALTER SYSTEM SET synchronous_standby_names='s1'` + reload gave
+  `pg_stat_replication` `s1 active/streaming sync_priority=1 sync_state=sync`.
+  `on`/`remote_apply`/`remote_write` rows 1-3 applied. Pausing pgrust standby
+  blocked native `on` commit (`wait_event SyncRep`); after resume it completed
+  (row 10 applied). With pgrust replay paused, native `on` commit completed in
+  17 ms while row 20 was not visible; native `remote_apply` row 21 blocked
+  (`wait_event SyncRep`) until replay resume then row 21 visible. Killing
+  pgrust standby left native `pg_stat_replication` empty and blocked the `on`
+  commit; `pg_cancel_backend` emitted the C warning and committed row 30
+  locally; `synchronous_commit=local` succeeded while dead.
+- **Physical no-promote regression:** PASS (`pg_basebackup`/`pg_verifybackup`,
+  both recovery/streaming, data checksums on/on, catch-up LSN `0/30002A8`,
+  checksum `3:d8d21dd395e4bc0352270d7ab1ec5f28`, read-only rejection).
+
+**Observations / semantics to document (not bugs).**
+
+- `statement_timeout` does not interrupt a sync-rep commit wait: C/PostgreSQL
+  disables statement timeout before `CommitTransactionCommand`
+  (`finish_xact_command`), so pgrust matches C here. Operators must use
+  `pg_cancel_backend`/terminate or alter/reset `synchronous_standby_names` +
+  reload to release a blocked commit.
+- A dead sync standby leaves commits waiting indefinitely (C/PostgreSQL
+  behavior); there is no automatic failover/quorum manager. `synchronous_commit=local`
+  and clearing `synchronous_standby_names` still commit locally.
+- A promoted node that inherited `synchronous_standby_names` in its config
+  file blocks new synchronous commits until the GUC is cleared; clearing via
+  `ALTER SYSTEM` + reload wakes pending waiters. No automatic reset on
+  promotion.
+- `remote_flush` is not a GUC value; use `on` (or the internal mode via
+  `remote_write`/`remote_apply` tests).
+
+### Remaining gaps after W140
+
+- **Disposable safety evidence, not production HA/failover.** No fencing,
+  quorum manager, leader election, automatic failover, network partition,
+  multi-host latency, or power-loss test; no evidence that pgrust itself
+  should be a production primary or failover target. Native PG18 remains the
+  source of truth.
+- **Scale/environment.** Single-host localhost Docker, small synthetic rows,
+  one Linux aarch64 `fast-profile` artifact; no high-load/long-duration soak,
+  multi-database/tablespace/columnar workload, x86_64/release/full-feature, or
+  CI workflow wiring for the new sync drill (offline tests are wired via
+  `test_replication_drills.sh`).
+- **Coverage.** No pgrust primary -> native PG18 sync standby run, no
+  prepared-transaction (2PC) live sync wait test, no TLS+SCRAM synchronous
+  drill (TLS streaming/promotion covered separately in W127), no repeated
+  timeline/failover chain, no pgrust cascading sync standby, no hard
+  power-loss/fsync fault injection.
 
 ## Related documents
 

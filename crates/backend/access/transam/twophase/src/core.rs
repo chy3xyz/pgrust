@@ -619,7 +619,8 @@ pub(crate) fn end_prepare() -> PgResult<()> {
 
     init_small::globals::EndCriticalSection();
 
-    // C SyncRepWaitForLSN no-ops without sync standbys; syncrep unported.
+    // C PrepareTransaction: non-commit wait (remote_apply is capped to
+    // remote_flush in SyncRepWaitForLSN); fast-exits when sync rep is off.
     if syncrep_seams::sync_rep_wait_for_lsn::is_installed() {
         syncrep_seams::sync_rep_wait_for_lsn::call(prepare_end_lsn, false)?;
     }
