@@ -272,11 +272,9 @@ fn hostcall_table() {
             let mut acc = 0u64;
             for _ in 0..ITERS {
                 let lanes = unsafe { core::slice::from_raw_parts_mut(s.lanes, 2) };
-                acc += rig
-                    .inner
-                    .source
-                    .window(lanes, &mut s.rows, &mut s.pos)
-                    .unwrap() as u64;
+                if let Ok(n) = rig.inner.source.window(lanes, &mut s.rows, &mut s.pos) {
+                    acc += n as u64;
+                }
             }
             core::hint::black_box(acc);
         },

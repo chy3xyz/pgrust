@@ -271,19 +271,24 @@ pub fn side_fold<const NEWER: bool>(
         (0, _) => (true, false),
         _ => {
             // SAFETY: both are addresses of 4-byte-header numeric varlenas class_num copied, alive to the statement's end
-            let c = unsafe { numeric_image_cmp(si as *const u8, ai as *const u8) };
+            let (c, tie_bytes) = unsafe {
+                let c = numeric_image_cmp(si as *const u8, ai as *const u8);
+                let tie_bytes = if !NEWER && c == Ordering::Equal {
+                    varlena_cmp(si as *const u8, ai as *const u8)
+                } else {
+                    Ordering::Equal
+                };
+                (c, tie_bytes)
+            };
             let take = match (NEWER, min) {
                 (true, true) => c != Ordering::Greater,
                 (true, false) => c != Ordering::Less,
                 (false, true) => c == Ordering::Less,
                 (false, false) => c == Ordering::Greater,
             };
-            // SAFETY: as above
             (
                 take,
-                !NEWER
-                    && c == Ordering::Equal
-                    && unsafe { varlena_cmp(si as *const u8, ai as *const u8) } != Ordering::Equal,
+                !NEWER && c == Ordering::Equal && tie_bytes != Ordering::Equal,
             )
         }
     };
@@ -1265,23 +1270,28 @@ impl<'a> Rec<'a> {
     }
 
     pub fn bytes(&self) -> &[u8] {
+        // SAFETY: `Rec::at` guarantees `layout.size()` live bytes at `self.p`.
         unsafe { core::slice::from_raw_parts(self.p, self.layout.size() as usize) }
     }
 
     fn u8_at(&self, off: usize) -> u8 {
-        unsafe { *self.p.add(off) }
+        // SAFETY: `off` is inside the `layout.size()` live bytes `Rec` holds.
+        unsafe { *self.p.wrapping_add(off) }
     }
 
     fn set_u8(&self, off: usize, v: u8) {
-        unsafe { *self.p.add(off) = v }
+        // SAFETY: `off` is inside the `layout.size()` writable bytes `Rec` holds.
+        unsafe { *self.p.wrapping_add(off) = v }
     }
 
     fn u64_at(&self, off: usize) -> u64 {
-        unsafe { *(self.p.add(off) as *const u64) }
+        // SAFETY: `off` is an 8-aligned offset inside the `layout.size()` bytes `Rec` holds.
+        unsafe { *(self.p.wrapping_add(off) as *const u64) }
     }
 
     fn set_u64(&self, off: usize, v: u64) {
-        unsafe { *(self.p.add(off) as *mut u64) = v }
+        // SAFETY: `off` is an 8-aligned offset inside the `layout.size()` writable bytes `Rec` holds.
+        unsafe { *(self.p.wrapping_add(off) as *mut u64) = v }
     }
 
     #[inline(always)]
@@ -1367,6 +1377,7 @@ impl<'a> Rec<'a> {
     }
 
     pub fn keys(&self) -> &[u64] {
+        // SAFETY: `Rec::at` guarantees `layout.size()` bytes, and the `nkeys` key words are the record's first fields.
         unsafe { core::slice::from_raw_parts(self.p as *const u64, self.layout.nkeys()) }
     }
 
@@ -1376,7 +1387,7 @@ impl<'a> Rec<'a> {
 
     /// Overwrite key word `k` (the leader's value fold leaves a rendered datum there; the hash goes stale).
     pub fn set_key(&self, k: usize, w: u64) {
-        unsafe { *(self.as_ptr().add(self.layout.key_off(k)) as *mut u64) = w };
+        self.set_u64(self.layout.key_off(k), w);
     }
 
     pub fn key_cell(&self, k: usize) -> KeyCell {
@@ -1414,12 +1425,22 @@ impl<'a> Rec<'a> {
     }
 
     pub fn clear(&self) {
+        // SAFETY: `Rec::at` guarantees `layout.size()` writable bytes at `self.p`.
         unsafe { core::ptr::write_bytes(self.p, 0, self.layout.size() as usize) }
     }
 
     pub fn copy_from(&self, other: &Rec<'_>) {
         debug_assert_eq!(self.layout.size(), other.layout.size());
+        // SAFETY: both records hold `layout.size()` bytes; distinct records of the same layout (`self` is writable).
         unsafe { core::ptr::copy_nonoverlapping(other.p, self.p, self.layout.size() as usize) }
+    }
+
+    /// Swap this record's bytes with `other`'s (both of this record's layout, at distinct addresses).
+    pub(crate) fn swap_bytes(&self, other: &Rec<'_>) {
+        debug_assert_eq!(self.layout.size(), other.layout.size());
+        debug_assert_ne!(self.p, other.p);
+        // SAFETY: `self.p` and `other.p` are distinct, non-overlapping records of `layout.size()` bytes.
+        unsafe { core::ptr::swap_nonoverlapping(self.p, other.p, self.layout.size() as usize) }
     }
 
     #[inline(always)]
@@ -1895,8 +1916,9 @@ impl<'a> Rec<'a> {
             if src.u8_at(so + AGGSTATE_HELD) == 0 {
                 continue;
             }
-            // SAFETY: slot `j` of both records, `AggState`'s 16 bytes; `src` is only read.
-            let (into, from) = unsafe { (self.p.add(self.off(j)), src.p.add(so) as *const u8) };
+            // slot `j` of both records, `AggState`'s 16 bytes; `src` is only read.
+            let into = self.p.wrapping_add(self.off(j));
+            let from = src.p.wrapping_add(so) as *const u8;
             if !combine(src, j, into, from) {
                 return Err(FOLD_HOST);
             }
@@ -2452,7 +2474,7 @@ impl HashAgg {
     }
 
     fn base(&self) -> *mut u8 {
-        unsafe { (self as *const HashAgg as *mut u8).add(HASHAGG_HDR) }
+        (self as *const HashAgg as *mut u8).wrapping_add(HASHAGG_HDR)
     }
 
     #[inline(always)]
@@ -2497,21 +2519,18 @@ impl HashAgg {
     #[inline(always)]
     pub fn fold_slot(&mut self, keys: &[u64], h: KeyHash) -> Option<(usize, bool)> {
         debug_assert_eq!(self.mode, HASHED);
-        let sentinel = self.layout.sentinel_off() as usize;
         let mask = self.cap as usize - 1;
-        let rec = self.layout.size() as usize;
-        let base = self.base();
         let mut i = self.home(h);
         loop {
-            let p = unsafe { base.add(i * rec) };
-            if unsafe { *(p.add(sentinel) as *const u64) } == 0 {
+            let r = self.record(i);
+            if !r.used() {
                 if self.at_load() {
                     return None;
                 }
                 self.len += 1;
                 return Some((i, false));
             }
-            if keys_eq(p as *const u64, keys) {
+            if keys_eq(r.key_ptr(), keys) {
                 return Some((i, true));
             }
             i = (i + 1) & mask;
@@ -2520,7 +2539,8 @@ impl HashAgg {
 
     #[inline(always)]
     pub fn home_ptr(&self, h: KeyHash) -> *const u8 {
-        unsafe { self.base().add(self.home(h) * self.layout.size() as usize) }
+        self.base()
+            .wrapping_add(self.home(h) * self.layout.size() as usize)
     }
 
     /// The generic owner fold (`FoldFn`'s contract, `Rec::fold_newer` per slot: the source record is the newer; the
@@ -2635,14 +2655,14 @@ impl HashAgg {
             let mut i = self.home(h);
             let mut left = self.cap as usize;
             while left > 0 {
+                let p = base.wrapping_add(i * rec);
                 // SAFETY: `i` is masked into the table; a record is `rec` bytes at `base + i·rec`.
-                let p = unsafe { base.add(i * rec) };
-                if unsafe { *(p.add(sentinel) as *const u64) } == 0 {
+                if unsafe { *(p.wrapping_add(sentinel) as *const u64) } == 0 {
                     if self.at_load() && self.grow() {
                         break;
                     }
                     self.len += 1;
-                    Self::open_new(p, &self.layout, keys);
+                    Self::open_new(self, i, keys);
                     return Some(i);
                 }
                 if keys_eq(p as *const u64, keys) {
@@ -2661,8 +2681,8 @@ impl HashAgg {
     /// A new key's record opened out of line, once per first sight of a key: a cold stub off the probe loop's registers.
     #[cold]
     #[inline(never)]
-    fn open_new(p: *mut u8, layout: &RecordLayout, keys: &[u64]) {
-        unsafe { Rec::at(p, layout) }.open(keys);
+    fn open_new(table: &HashAgg, i: usize, keys: &[u64]) {
+        table.record(i).open(keys);
     }
 
     pub fn find(&self, keys: &[u64]) -> Option<Rec<'_>> {
@@ -2687,6 +2707,14 @@ impl HashAgg {
         None
     }
 
+    /// Zero `n` bytes at byte offset `off` from the first record (`off + n` is inside the table's record area).
+    #[inline(always)]
+    fn zero_at(&mut self, off: usize, n: usize) {
+        debug_assert!(off.saturating_add(n) <= self.limit as usize);
+        // SAFETY: `off + n` lies within the table region bounded by `limit`.
+        unsafe { core::ptr::write_bytes(self.base().wrapping_add(off), 0, n) };
+    }
+
     /// Double in place when the doubled table fits `limit`: every record is marked moving, then settled from the low index up — a record moves to
     /// the first non-settled slot from its home (an empty one, or a moving one it swaps with), so a settled probe chain crosses settled slots only.
     pub fn grow(&mut self) -> bool {
@@ -2695,9 +2723,7 @@ impl HashAgg {
             return false;
         }
         let rec = self.layout.size() as usize;
-        unsafe {
-            core::ptr::write_bytes(self.base().add(cap as usize * rec), 0, cap as usize * rec)
-        };
+        self.zero_at(cap as usize * rec, cap as usize * rec);
         self.cap = cap * 2;
         for i in 0..cap as usize {
             let r = self.record(i);
@@ -2711,7 +2737,6 @@ impl HashAgg {
 
     /// Settle every moving record from the low index up (the grow's rule, above).
     fn resettle(&mut self) {
-        let rec = self.layout.size() as usize;
         let mask = self.cap as usize - 1;
         for i in 0..self.cap as usize {
             loop {
@@ -2732,8 +2757,8 @@ impl HashAgg {
                     r.clear();
                 } else {
                     // D327: a swap in place, of any record width (a wide record, `LAYOUT_WIDE`, is past a fixed buffer's 256 B)
-                    // SAFETY: `i != j`: two distinct records of `rec` bytes in the table.
-                    unsafe { core::ptr::swap_nonoverlapping(r.p, dst.p, rec) };
+                    debug_assert_ne!(i, j);
+                    r.swap_bytes(&dst);
                     dst.settle();
                 }
             }
@@ -2759,25 +2784,15 @@ impl HashAgg {
             return false;
         }
         let rec = self.layout.size() as usize;
-        unsafe {
-            core::ptr::write_bytes(
-                self.base().add(self.cap as usize * rec),
-                0,
-                self.cap as usize * rec,
-            )
-        };
+        let cap = self.cap as usize;
+        self.zero_at(cap * rec, cap * rec);
         self.cap *= 2;
         true
     }
 
     pub fn clear(&mut self) {
-        unsafe {
-            core::ptr::write_bytes(
-                self.base(),
-                0,
-                self.cap as usize * self.layout.size() as usize,
-            )
-        };
+        let n = self.cap as usize * self.layout.size() as usize;
+        self.zero_at(0, n);
         self.len = 0;
         self.mode = HASHED;
     }
@@ -2786,55 +2801,67 @@ impl HashAgg {
     /// bytes: no allocation, and no `&HashAgg` in the writers — a shared reference is `readonly` to the optimizer, so writes through pointers
     /// based on it would be hoisted across).
     pub fn sort_dense_by_key(&mut self, k: usize) {
-        let rec = self.layout.size() as usize;
         let n = self.compact_dense();
-        let base = self.base();
-        let koff = self.layout.key_off(k);
-        // SAFETY: records 0..n are live, `rec` bytes each, from `base`; every index is < n.
-        unsafe {
-            for start in (0..n / 2).rev() {
-                sift_rec(base, rec, koff, start, n);
+        for start in (0..n / 2).rev() {
+            self.sift_dense_by_key(k, start, n);
+        }
+        for end in (1..n).rev() {
+            self.record(0).swap_bytes(&self.record(end));
+            self.sift_dense_by_key(k, 0, end);
+        }
+    }
+
+    fn sift_dense_by_key(&self, k: usize, mut root: usize, end: usize) {
+        loop {
+            let mut child = 2 * root + 1;
+            if child >= end {
+                return;
             }
-            for end in (1..n).rev() {
-                swap_rec(base, rec, 0, end);
-                sift_rec(base, rec, koff, 0, end);
+            if child + 1 < end
+                && (self.record(child).key(k) as i64) < (self.record(child + 1).key(k) as i64)
+            {
+                child += 1;
             }
+            if (self.record(root).key(k) as i64) >= (self.record(child).key(k) as i64) {
+                return;
+            }
+            self.record(root).swap_bytes(&self.record(child));
+            root = child;
         }
     }
 
     /// `sort_dense_by_key` under any strict order `less(a, b)` over record bytes.
     pub fn sort_dense_by(&mut self, less: &mut dyn FnMut(*const u8, *const u8) -> bool) {
-        let rec = self.layout.size() as usize;
         let n = self.compact_dense();
-        let base = self.base();
-        let at = |i: usize| unsafe { base.add(i * rec) as *const u8 };
-        // SAFETY: records 0..n are live, `rec` bytes each, from `base`; every index is < n.
-        unsafe {
-            let sift =
-                |root: usize, end: usize, less: &mut dyn FnMut(*const u8, *const u8) -> bool| {
-                    let mut root = root;
-                    loop {
-                        let mut child = 2 * root + 1;
-                        if child >= end {
-                            return;
-                        }
-                        if child + 1 < end && less(at(child), at(child + 1)) {
-                            child += 1;
-                        }
-                        if !less(at(root), at(child)) {
-                            return;
-                        }
-                        swap_rec(base, rec, root, child);
-                        root = child;
-                    }
-                };
-            for start in (0..n / 2).rev() {
-                sift(start, n, less);
+        for start in (0..n / 2).rev() {
+            self.sift_dense_by(start, n, less);
+        }
+        for end in (1..n).rev() {
+            self.record(0).swap_bytes(&self.record(end));
+            self.sift_dense_by(0, end, less);
+        }
+    }
+
+    fn sift_dense_by(
+        &self,
+        mut root: usize,
+        end: usize,
+        less: &mut dyn FnMut(*const u8, *const u8) -> bool,
+    ) {
+        loop {
+            let mut child = 2 * root + 1;
+            if child >= end {
+                return;
             }
-            for end in (1..n).rev() {
-                swap_rec(base, rec, 0, end);
-                sift(0, end, less);
+            if child + 1 < end && less(self.record(child).as_ptr(), self.record(child + 1).as_ptr())
+            {
+                child += 1;
             }
+            if !less(self.record(root).as_ptr(), self.record(child).as_ptr()) {
+                return;
+            }
+            self.record(root).swap_bytes(&self.record(child));
+            root = child;
         }
     }
 
@@ -2930,34 +2957,6 @@ impl HashAgg {
             self.record(i).clear();
         }
         self.len = self.len.min(n);
-    }
-}
-
-unsafe fn key_rec(base: *mut u8, rec: usize, koff: usize, i: usize) -> i64 {
-    *(base.add(i * rec + koff) as *const i64)
-}
-
-/// Records `a` and `b` (`a != b`) of `rec` bytes at `base` swapped in place (D327): any width, a wide record's
-/// (`LAYOUT_WIDE`, past 256 B) as well — no fixed buffer (the old `[u8; 256]` took `rec` bytes past its end), no allocation.
-unsafe fn swap_rec(base: *mut u8, rec: usize, a: usize, b: usize) {
-    core::ptr::swap_nonoverlapping(base.add(a * rec), base.add(b * rec), rec);
-}
-
-unsafe fn sift_rec(base: *mut u8, rec: usize, koff: usize, mut root: usize, end: usize) {
-    loop {
-        let mut child = 2 * root + 1;
-        if child >= end {
-            return;
-        }
-        if child + 1 < end && key_rec(base, rec, koff, child) < key_rec(base, rec, koff, child + 1)
-        {
-            child += 1;
-        }
-        if key_rec(base, rec, koff, root) >= key_rec(base, rec, koff, child) {
-            return;
-        }
-        swap_rec(base, rec, root, child);
-        root = child;
     }
 }
 
@@ -3711,6 +3710,20 @@ pub struct Block {
     pub recs: usize,
 }
 
+impl Block {
+    /// Record `i` of this block (`i < recs`), viewed with `layout`.
+    fn record<'a>(&self, i: usize, layout: &'a RecordLayout) -> Rec<'a> {
+        debug_assert!(i < self.recs);
+        // SAFETY: a block holds `recs` whole records of `layout`, 8-aligned, from `ptr`.
+        unsafe {
+            Rec::at(
+                self.ptr.wrapping_add(i * layout.size() as usize) as *mut u8,
+                layout,
+            )
+        }
+    }
+}
+
 impl T1 {
     /// # Safety
     /// `p` points at `limit` writable bytes, 8-aligned, its header prefix zeroed and (with `limit ==
@@ -4112,9 +4125,16 @@ impl T1 {
 
     /// The phase-1 table a region holds, when the region is a table header or longer and its header names a T1.
     pub fn of(region: &[u8]) -> Option<&T1> {
+        if region.len() < HASHAGG_HDR {
+            return None;
+        }
         // SAFETY: `region` holds a table header; a T1 header names its shape, laid by `at`.
-        (region.len() >= HASHAGG_HDR && unsafe { table_kind(region.as_ptr()) } == TABLE_T1)
-            .then(|| unsafe { T1::view(region.as_ptr()) })
+        unsafe {
+            if table_kind(region.as_ptr()) != TABLE_T1 {
+                return None;
+            }
+            Some(T1::view(region.as_ptr()))
+        }
     }
 
     pub const fn parts(&self) -> usize {
@@ -4126,34 +4146,39 @@ impl T1 {
     }
 
     fn heads(&self) -> *mut u64 {
-        unsafe { self.base().add(T1_HDR) as *mut u64 }
+        self.base().wrapping_add(T1_HDR) as *mut u64
     }
 
     fn first(&self) -> *mut u32 {
-        unsafe { self.heads().add(self.parts()) as *mut u32 }
+        self.heads().wrapping_add(self.parts()) as *mut u32
     }
 
     fn next(&self) -> *mut u32 {
-        unsafe { self.first().add(self.parts()) }
+        self.first().wrapping_add(self.parts())
     }
 
     #[inline(always)]
     pub fn slot_ptr(&self, i: usize) -> *mut u8 {
-        unsafe {
-            self.base()
-                .add(self.table_off as usize + i * self.layout.size() as usize)
-        }
+        self.base()
+            .wrapping_add(self.table_off as usize + i * self.layout.size() as usize)
     }
 
     /// Per slot: its occupant's partition (`u32[max_cap]`), then the opened-slot list.
     #[inline(always)]
     fn parts_of(&self) -> *mut u32 {
-        unsafe { self.base().add(self.hash_off as usize) as *mut u32 }
+        self.base().wrapping_add(self.hash_off as usize) as *mut u32
     }
 
     #[inline(always)]
     fn opened_list(&self) -> *mut u32 {
-        unsafe { self.parts_of().add(self.max_cap()) }
+        self.parts_of().wrapping_add(self.max_cap())
+    }
+
+    /// Zero `n` bytes at byte offset `off` from the table's base.
+    #[inline(always)]
+    fn zero_at(&mut self, off: usize, n: usize, fill: u8) {
+        // SAFETY: `off + n` lies inside this table's laid-out region.
+        unsafe { core::ptr::write_bytes(self.base().wrapping_add(off), fill, n) };
     }
 
     /// Option c': the pool blocks a `T1_RESERVED` table's chain words cover (`nblocks` grows in place up to them,
@@ -4279,10 +4304,8 @@ impl T1 {
 
     #[inline(always)]
     fn block_ptr(&self, b: u32) -> *mut u8 {
-        unsafe {
-            self.base()
-                .add(self.pool_off as usize + b as usize * self.block_bytes as usize)
-        }
+        self.base()
+            .wrapping_add(self.pool_off as usize + b as usize * self.block_bytes as usize)
     }
 
     #[inline(always)]
@@ -4620,10 +4643,9 @@ impl T1 {
 
     /// After a flush: the pool emptied, the table kept.
     pub fn reset_pool(&mut self) {
-        unsafe {
-            core::ptr::write_bytes(self.heads() as *mut u8, 0, 8 * self.parts());
-            core::ptr::write_bytes(self.first() as *mut u8, 0xff, 4 * self.parts());
-        }
+        let parts = self.parts();
+        self.zero_at(T1_HDR, 8 * parts, 0);
+        self.zero_at(T1_HDR + 8 * parts, 4 * parts, 0xff);
         self.next_block = 0;
         self.buffered = 0;
         self.flushes += 1;
@@ -5028,13 +5050,9 @@ impl T1 {
 
     /// Empty: the table zeroed, the pool reset.
     pub fn clear(&mut self) {
-        unsafe {
-            core::ptr::write_bytes(
-                self.slot_ptr(0),
-                0,
-                self.cap as usize * self.layout.size() as usize,
-            )
-        };
+        let n = self.cap as usize * self.layout.size() as usize;
+        let off = self.table_off as usize;
+        self.zero_at(off, n, 0);
         self.len = 0;
         self.opened = 0;
         self.reset_pool();
@@ -5106,20 +5124,15 @@ impl T1 {
         if n == 0 || held < n || scratch.len() < held {
             return None;
         }
-        let rec = self.layout.size() as usize;
         let table = (self.len != 0)
             .then(|| self.records())
             .into_iter()
             .flatten()
             .map(move |r| r.key(k) as i64 ^ flip);
-        // SAFETY: a block holds `recs` whole records of the layout.
         let buffered = (0..self.parts() as u32)
             .flat_map(|p| self.chain(p))
             .flat_map(move |b| {
-                (0..b.recs).map(move |i| {
-                    unsafe { Rec::at(b.ptr.add(i * rec) as *mut u8, &self.layout) }.key(k) as i64
-                        ^ flip
-                })
+                (0..b.recs).map(move |i| b.record(i, &self.layout).key(k) as i64 ^ flip)
             });
         let mut m = 0usize;
         for (slot, key) in scratch[..held].iter_mut().zip(table.chain(buffered)) {
@@ -5168,20 +5181,15 @@ impl T1 {
         if n == 0 || n > SELECT_MAX {
             return None;
         }
-        let rec = self.layout.size() as usize;
         let table = (self.len != 0)
             .then(|| self.records())
             .into_iter()
             .flatten()
             .map(move |r| r.key(k) as i64 ^ flip);
-        // SAFETY: a block holds `recs` whole records of the layout.
         let buffered = (0..self.parts() as u32)
             .flat_map(|p| self.chain(p))
             .flat_map(move |b| {
-                (0..b.recs).map(move |i| {
-                    unsafe { Rec::at(b.ptr.add(i * rec) as *mut u8, &self.layout) }.key(k) as i64
-                        ^ flip
-                })
+                (0..b.recs).map(move |i| b.record(i, &self.layout).key(k) as i64 ^ flip)
             });
         let mut heap = [i64::MAX; SELECT_MAX];
         let mut hl = 0usize;
@@ -5483,11 +5491,11 @@ impl Owned {
 
     pub fn owner(&self, i: usize) -> *mut u8 {
         let base = if self.base == 0 {
-            unsafe { (self as *const Owned as *mut u8).add(OWNED_HDR) }
+            (self as *const Owned as *mut u8).wrapping_add(OWNED_HDR)
         } else {
             self.base as *mut u8
         };
-        unsafe { base.add(i * self.owner_bytes as usize) }
+        base.wrapping_add(i * self.owner_bytes as usize)
     }
 
     /// C10 2b (D3582): a batched slot's header (`OWNED_BATCHED`).
@@ -5557,35 +5565,50 @@ impl OwnerTop {
     }
 
     pub fn records(&self) -> *mut u8 {
-        unsafe { (self as *const OwnerTop as *mut u8).add(OWNERTOP_HDR) }
+        (self as *const OwnerTop as *mut u8).wrapping_add(OWNERTOP_HDR)
     }
 }
 
 impl Owned {
+    /// A finished, non-batched `Owned` leader region, after checking its header shape: at least an `Owned` header,
+    /// kind byte `TABLE_OWNED`, and not a batched slot (`OWNED_BATCHED`).
+    fn finished(region: &[u8]) -> Option<&Owned> {
+        if region.len() < OWNED_HDR {
+            return None;
+        }
+        // SAFETY: the region holds at least an `Owned` header; the kind byte is checked before the shared view is made.
+        unsafe {
+            if table_kind(region.as_ptr()) != TABLE_OWNED {
+                return None;
+            }
+            let o = Owned::view(region.as_ptr());
+            (!o.batched()).then_some(o)
+        }
+    }
+
+    /// Owner `i`'s result header (`i < nowners`; `owner(i)` points at it).
+    fn top(&self, i: usize) -> &OwnerTop {
+        debug_assert!(i < self.nowners as usize);
+        // SAFETY: `owner(i)` is a live owner region laid out by the shape's open, with its `OwnerTop` header at its front.
+        unsafe { OwnerTop::view(self.owner(i)) }
+    }
+
     /// `(records, groups)` summed over the owners of `region` when it is a finished `Owned` leader region (at least an
     /// `Owned` header long, its kind byte `TABLE_OWNED`); `None` otherwise, and for a batched one (C10 2b: its owner holds
     /// one batch). An owner whose reduce pruned groups unseen (`GROUPS_UNCOUNTED`) has no count, so `groups` is then `None`.
     pub fn counts(region: &[u8]) -> Option<(u64, Option<u64>)> {
-        // SAFETY: a leader region at least an `Owned` header long; its kind byte names the layout before it is viewed.
-        if region.len() >= OWNED_HDR
-            && unsafe { table_kind(region.as_ptr()) } == TABLE_OWNED
-            && !unsafe { Owned::view(region.as_ptr()) }.batched()
-        {
-            let o = unsafe { Owned::view(region.as_ptr()) };
-            Some(
-                (0..o.nowners as usize)
-                    .map(|i| unsafe { OwnerTop::view(o.owner(i)) })
-                    .fold((0u64, Some(0u64)), |(r, g), t| {
-                        (
-                            r + t.records,
-                            g.filter(|_| t.groups != GROUPS_UNCOUNTED)
-                                .map(|g| g + t.groups),
-                        )
-                    }),
-            )
-        } else {
-            None
-        }
+        let o = Owned::finished(region)?;
+        Some(
+            (0..o.nowners as usize)
+                .map(|i| o.top(i))
+                .fold((0u64, Some(0u64)), |(r, g), t| {
+                    (
+                        r + t.records,
+                        g.filter(|_| t.groups != GROUPS_UNCOUNTED)
+                            .map(|g| g + t.groups),
+                    )
+                }),
+        )
     }
 
     /// D3024 (b): the owner runs `[a, b)` (the flat index: owner 0's runs, then owner 1's, ..) that slices `[lo, hi)` of
@@ -5600,38 +5623,23 @@ impl Owned {
     /// `counts` for the plain distinct form (`count(DISTINCT x)` alone): `(records, the owners' totals)`, the totals being
     /// its deduped pairs, the groups its phase-1 pair table holds.
     pub fn totals(region: &[u8]) -> Option<(u64, Option<u64>)> {
-        // SAFETY: as `counts`.
-        if region.len() >= OWNED_HDR
-            && unsafe { table_kind(region.as_ptr()) } == TABLE_OWNED
-            && !unsafe { Owned::view(region.as_ptr()) }.batched()
-        {
-            let o = unsafe { Owned::view(region.as_ptr()) };
-            Some(
-                (0..o.nowners as usize)
-                    .map(|i| unsafe { OwnerTop::view(o.owner(i)) })
-                    .fold((0, Some(0)), |(r, g), t| {
-                        (r + t.records, g.map(|g: u64| g + t.total))
-                    }),
-            )
-        } else {
-            None
-        }
+        let o = Owned::finished(region)?;
+        Some(
+            (0..o.nowners as usize)
+                .map(|i| o.top(i))
+                .fold((0, Some(0)), |(r, g), t| {
+                    (r + t.records, g.map(|g: u64| g + t.total))
+                }),
+        )
     }
 
     /// SRC-38 slice 2: the observed range `(lo, hi)` of key 0 over the owners of a finished `Owned` leader `region`
     /// (`OwnerTop::key_lo` / `key_hi`, owners that saw no key skipped); `None` when no owner observed one, or the region
     /// is no `Owned` leader.
     pub fn key_range(region: &[u8]) -> Option<(i64, i64)> {
-        // SAFETY: as `counts`.
-        if region.len() < OWNED_HDR
-            || unsafe { table_kind(region.as_ptr()) } != TABLE_OWNED
-            || unsafe { Owned::view(region.as_ptr()) }.batched()
-        {
-            return None;
-        }
-        let o = unsafe { Owned::view(region.as_ptr()) };
+        let o = Owned::finished(region)?;
         let (lo, hi) = (0..o.nowners as usize)
-            .map(|i| unsafe { OwnerTop::view(o.owner(i)) })
+            .map(|i| o.top(i))
             .fold((KEY_LO_NONE, KEY_HI_NONE), |(lo, hi), t| {
                 (lo.min(t.key_lo), hi.max(t.key_hi))
             });
@@ -5900,7 +5908,7 @@ impl SortRun {
             r.kind = TABLE_SORT;
             r.pad[1] = SORTRUN_SIZED;
             r.clear();
-            *r.var_words_mut().add(2) = armed;
+            r.var_hdr_mut()[2] = armed;
         }
         assert!(
             r.row_bytes == row_bytes && r.kind == TABLE_SORT,
@@ -5912,7 +5920,7 @@ impl SortRun {
     /// The bytes of the region an `at_rows` run was opened in; 0 for a share-wide run (its extent is the region).
     pub fn region(&self) -> u32 {
         if self.pad[1] == SORTRUN_SIZED {
-            unsafe { *self.var_words().add(2) }
+            self.var_hdr()[2]
         } else {
             0
         }
@@ -5930,19 +5938,18 @@ impl SortRun {
             return false;
         }
         let var_bytes = self.var_bytes();
+        let row_bytes = self.row_bytes;
         self.cap = cap;
-        unsafe {
-            let w = self.var_words_mut();
-            *w = SORTRUN_HDR as u32 + cap * self.row_bytes;
-            *w.add(1) = var_bytes;
-            *w.add(2) = region;
-        }
+        let w = self.var_hdr_mut();
+        w[0] = SORTRUN_HDR as u32 + cap * row_bytes;
+        w[1] = var_bytes;
+        w[2] = region;
         true
     }
 
     /// The rows' base (`row(0)`): the reader's pointer walk from the run's header.
     pub const fn rows_ptr(&self) -> *const u8 {
-        unsafe { (self as *const SortRun as *const u8).add(SORTRUN_HDR) }
+        (self as *const SortRun as *const u8).wrapping_add(SORTRUN_HDR)
     }
 
     /// The usable bytes of a region: a live buffer's extent (an `at_rows` run's whole region), else the share it was armed with.
@@ -5960,7 +5967,8 @@ impl SortRun {
     }
 
     fn var_words(&self) -> *const u32 {
-        unsafe { self.base().add(self.cap as usize * self.row_bytes as usize) as *const u32 }
+        self.base()
+            .wrapping_add(self.cap as usize * self.row_bytes as usize) as *const u32
     }
 
     /// The var words for a writer, from `&mut self` (D1358): `reserve_var`'s closure stored var_top through `var_words`'s
@@ -5968,43 +5976,55 @@ impl SortRun {
     /// (instcombine under `-Zub-checks`): var_top never moved, every by-reference copy took the same slot.
     fn var_words_mut(&mut self) -> *mut u32 {
         let at = SORTRUN_HDR + self.cap as usize * self.row_bytes as usize;
-        unsafe { (self as *mut SortRun as *mut u8).add(at) as *mut u32 }
+        (self as *mut SortRun as *mut u8).wrapping_add(at) as *mut u32
+    }
+
+    /// The run's first three var words (`var_top`, `var_bytes`, `region`): laid out after the rows.
+    fn var_hdr(&self) -> &[u32; 3] {
+        // SAFETY: `SortRun::at_share` / `at_rows` reserve at least `SORTRUN_VAR_WORDS` (8) words after `cap` rows,
+        // and `cap * row_bytes` addresses whole words.
+        unsafe { &*(self.var_words() as *const [u32; 3]) }
+    }
+
+    /// `var_hdr` for a writer, through the run's `&mut` borrow (D1358).
+    fn var_hdr_mut(&mut self) -> &mut [u32; 3] {
+        // SAFETY: as `var_hdr`; the `&mut self` borrow is exclusive.
+        unsafe { &mut *(self.var_words_mut() as *mut [u32; 3]) }
     }
 
     pub fn var_top(&self) -> u32 {
-        unsafe { *self.var_words() }
+        self.var_hdr()[0]
     }
 
     pub fn var_bytes(&self) -> u32 {
-        unsafe { *self.var_words().add(1) }
+        self.var_hdr()[1]
     }
 
     pub fn set_var_bytes(&mut self, bytes: u32) {
-        unsafe { *self.var_words_mut().add(1) = bytes }
+        self.var_hdr_mut()[1] = bytes;
     }
 
     fn base(&self) -> *const u8 {
-        unsafe { (self as *const SortRun as *const u8).add(SORTRUN_HDR) }
+        (self as *const SortRun as *const u8).wrapping_add(SORTRUN_HDR)
     }
 
     /// The rows for a writer, from `&mut self` (D1358, as `var_words_mut`).
     fn base_mut(&mut self) -> *mut u8 {
-        unsafe { (self as *mut SortRun as *mut u8).add(SORTRUN_HDR) }
+        (self as *mut SortRun as *mut u8).wrapping_add(SORTRUN_HDR)
     }
 
     /// The next row's bytes (the caller fills them); the buffer must have room.
     pub fn push(&mut self) -> *mut u8 {
         debug_assert!(self.len < self.cap);
-        let p = unsafe {
-            self.base_mut()
-                .add(self.len as usize * self.row_bytes as usize)
-        };
+        let p = self
+            .base_mut()
+            .wrapping_add(self.len as usize * self.row_bytes as usize);
         self.len += 1;
         p
     }
 
     pub fn row(&self, i: usize) -> *const u8 {
-        unsafe { self.base().add(i * self.row_bytes as usize) }
+        self.base().wrapping_add(i * self.row_bytes as usize)
     }
 
     /// The run emptied (its rows put, or a fresh share): no rows, so no seal either. D2471: a slot more than one pipeline writes
@@ -6013,11 +6033,10 @@ impl SortRun {
     pub fn clear(&mut self) {
         self.len = 0;
         self.pad[0] = 0;
-        unsafe {
-            let w = self.var_words_mut();
-            *w = SORTRUN_HDR as u32 + self.cap * self.row_bytes;
-            *w.add(1) = 0;
-        }
+        let top = SORTRUN_HDR as u32 + self.cap * self.row_bytes;
+        let w = self.var_hdr_mut();
+        w[0] = top;
+        w[1] = 0;
     }
 
     pub fn dense_bytes(&self) -> usize {
@@ -6034,7 +6053,7 @@ impl SortRun {
         if top < floor {
             return None;
         }
-        unsafe { *self.var_words_mut() = top };
+        self.var_hdr_mut()[0] = top;
         Some(top)
     }
 
@@ -6114,10 +6133,8 @@ impl DenseFront {
     /// The `AccCell`s behind the slots (8-aligned; present under the table's `FLAG_ACC`).
     #[inline(always)]
     pub fn cells(&self) -> *mut AccCell {
-        unsafe {
-            (self as *const DenseFront as *mut u8)
-                .add(((DenseFront::bytes(self.n) + 7) & !7) as usize) as *mut AccCell
-        }
+        (self as *const DenseFront as *mut u8)
+            .wrapping_add(((DenseFront::bytes(self.n) + 7) & !7) as usize) as *mut AccCell
     }
 
     /// The domain's size: `None` when it is empty or past the front's `u32` count (the structural bound;
@@ -6155,16 +6172,14 @@ impl DenseFront {
 
     #[inline(always)]
     fn slots(&self) -> *const u32 {
-        unsafe {
-            (self as *const DenseFront as *const u8).add(size_of::<DenseFront>()) as *const u32
-        }
+        (self as *const DenseFront as *const u8).wrapping_add(size_of::<DenseFront>()) as *const u32
     }
 
     /// D1358b: the slots' writers derive their pointer from the front's own `&mut` borrow, never from `&self` (Tree Borrows:
     /// a `&self`-derived pointer is read-only).
     #[inline(always)]
     fn slots_mut(&mut self) -> *mut u32 {
-        unsafe { (self as *mut DenseFront as *mut u8).add(size_of::<DenseFront>()) as *mut u32 }
+        (self as *mut DenseFront as *mut u8).wrapping_add(size_of::<DenseFront>()) as *mut u32
     }
 
     #[inline(always)]
@@ -6427,42 +6442,30 @@ impl HashBuild {
 
     pub fn entry(&self, i: usize) -> &HashBuildEntry {
         debug_assert!(i < self.cap as usize);
-        unsafe {
-            &*(self as *const HashBuild as *const u8)
-                .add(HASHBUILD_HDR)
-                .cast::<HashBuildEntry>()
-                .add(i)
-        }
+        // SAFETY: `entry_ptr(i)` addresses entry `i` of this build's laid-out entry table.
+        unsafe { &*self.entry_ptr(i) }
     }
 
     pub fn entry_mut(&mut self, i: usize) -> &mut HashBuildEntry {
         debug_assert!(i < self.cap as usize);
-        unsafe {
-            &mut *(self as *mut HashBuild as *mut u8)
-                .add(HASHBUILD_HDR)
-                .cast::<HashBuildEntry>()
-                .add(i)
-        }
+        // SAFETY: `entry_ptr_mut(i)` addresses entry `i` of this build's laid-out entry table; `&mut self` is exclusive.
+        unsafe { &mut *self.entry_ptr_mut(i) }
     }
 
     fn entry_ptr(&self, i: usize) -> *const HashBuildEntry {
-        unsafe {
-            (self as *const HashBuild as *const u8)
-                .add(HASHBUILD_HDR)
-                .cast::<HashBuildEntry>()
-                .add(i)
-        }
+        (self as *const HashBuild as *const u8)
+            .wrapping_add(HASHBUILD_HDR)
+            .cast::<HashBuildEntry>()
+            .wrapping_add(i)
     }
 
     /// Entry `i` for a writer, from `&mut self` (D1358: a write through `entry_ptr`'s pointer, a shared borrow of the build,
     /// is undefined behaviour the optimizer may act on).
     fn entry_ptr_mut(&mut self, i: usize) -> *mut HashBuildEntry {
-        unsafe {
-            (self as *mut HashBuild as *mut u8)
-                .add(HASHBUILD_HDR)
-                .cast::<HashBuildEntry>()
-                .add(i)
-        }
+        (self as *mut HashBuild as *mut u8)
+            .wrapping_add(HASHBUILD_HDR)
+            .cast::<HashBuildEntry>()
+            .wrapping_add(i)
     }
 
     /// The used entries: a partition's `0..len` (its tail may be dirty), a table's used slots.
@@ -6484,6 +6487,20 @@ impl HashBuild {
         }
     }
 
+    /// Zero entries `start..start + count` of this build's entry table.
+    #[inline(always)]
+    fn zero_entries(&mut self, start: usize, count: usize) {
+        debug_assert!(start.saturating_add(count) <= self.max_cap() as usize);
+        // SAFETY: `start..start + count` are entries inside the build's laid-out region.
+        unsafe {
+            core::ptr::write_bytes(
+                self.entry_ptr_mut(start).cast::<u8>(),
+                0,
+                count * HASHBUILD_ENTRY,
+            );
+        }
+    }
+
     /// Double a hashed table in place while the doubled table fits its region: the new half zeroed,
     /// every entry marked moving and settled by the cycle-leader placement (`hash_in_place`'s).
     pub fn grow(&mut self) -> bool {
@@ -6491,9 +6508,7 @@ impl HashBuild {
             return false;
         }
         let old = self.cap as usize;
-        unsafe {
-            core::ptr::write_bytes(self.entry_ptr_mut(old) as *mut u8, 0, old * HASHBUILD_ENTRY)
-        };
+        self.zero_entries(old, old);
         for i in 0..old {
             let e = self.entry_mut(i);
             if e.used != 0 {
@@ -6573,14 +6588,29 @@ impl HashBuild {
             *self.entry_mut(i) = HashBuildEntry { used, key, payload };
             return true;
         }
-        // SAFETY: `self` is exclusively borrowed; the raw pointer carries its provenance.
-        match unsafe { HashBuild::insert_at(self as *mut HashBuild, key, payload, used) } {
+        match self.insert_table(key, payload, used) {
             Some(()) => {
                 self.len += 1;
                 true
             }
             None => false,
         }
+    }
+
+    /// Insert into the key's slice of this table through the build's own `&mut` borrow (no raw-pointer alias).
+    fn insert_table(&mut self, key: i32, payload: i64, used: u32) -> Option<()> {
+        debug_assert_eq!(self.table, BUILD_TABLE);
+        let (base, mask) = self.slice_of(key);
+        let mut i = base + self.home(key, mask);
+        for _ in 0..=mask {
+            let e = self.entry_mut(i);
+            if e.used == 0 {
+                *e = HashBuildEntry { used, key, payload };
+                return Some(());
+            }
+            i = base + ((i - base + 1) & mask);
+        }
+        None
     }
 
     /// Insert into the key's slice, `len` added atomically; `None` when the slice is full.
@@ -6636,13 +6666,7 @@ impl HashBuild {
 
     pub fn clear(&mut self) {
         let cap = self.cap as usize;
-        unsafe {
-            core::ptr::write_bytes(
-                (self as *mut HashBuild as *mut u8).add(HASHBUILD_HDR),
-                0,
-                cap * HASHBUILD_ENTRY,
-            )
-        };
+        self.zero_entries(0, cap);
         self.len = 0;
         self.sorted = 0;
     }
@@ -6661,12 +6685,9 @@ impl HashBuild {
         if n + dir_entries > self.cap as usize {
             return false;
         }
-        let entries = self.entry_ptr_mut(0);
-        let part_of =
-            |i: usize| unsafe { HashBuild::partition_of((*entries.add(i)).key, pbits) as usize };
         let mut counts = [0u32; MAX_BUILD_PARTS];
         for i in 0..n {
-            counts[part_of(i)] += 1;
+            counts[HashBuild::partition_of(self.entry(i).key, pbits) as usize] += 1;
         }
         let mut starts = [0u32; MAX_BUILD_PARTS + 1];
         for p in 0..parts {
@@ -6676,19 +6697,24 @@ impl HashBuild {
         for p in 0..parts {
             while next[p] < starts[p + 1] {
                 let i = next[p] as usize;
-                let part = part_of(i);
+                let part = HashBuild::partition_of(self.entry(i).key, pbits) as usize;
                 if part == p {
                     next[p] += 1;
                     continue;
                 }
                 let j = next[part] as usize;
                 next[part] += 1;
-                unsafe { core::ptr::swap(entries.add(i), entries.add(j)) };
+                let (ei, ej) = (*self.entry(i), *self.entry(j));
+                *self.entry_mut(i) = ej;
+                *self.entry_mut(j) = ei;
             }
         }
-        let dir = self.entry_ptr_mut(n) as *mut u32;
-        for (p, s) in starts.iter().enumerate().take(parts + 1) {
-            unsafe { *dir.add(p) = *s };
+        // SAFETY: the `parts + 1` directory words lie past the first `n` entries (`dir_entries` checked).
+        unsafe {
+            let dir = self.entry_ptr_mut(n) as *mut u32;
+            for (p, s) in starts.iter().enumerate().take(parts + 1) {
+                *dir.add(p) = *s;
+            }
         }
         self.sorted = pbits + 1;
         true
@@ -6784,21 +6810,15 @@ impl HashBuild {
         }
         // the dirty tail inside the new table is zeroed; entries past the capacity are taken in hand first
         if len < cap {
-            unsafe {
-                core::ptr::write_bytes(
-                    self.entry_ptr_mut(len) as *mut u8,
-                    0,
-                    (cap - len) * HASHBUILD_ENTRY,
-                )
-            };
+            self.zero_entries(len, cap - len);
         }
         self.table = BUILD_TABLE;
         self.pbits = 0;
         self.cap = cap as u32;
         let mask = cap - 1;
         for i in cap..len {
-            let mut e = unsafe { *self.entry_ptr(i) };
-            unsafe { *self.entry_ptr_mut(i) = Default::default() };
+            let mut e = *self.entry(i);
+            *self.entry_mut(i) = Default::default();
             e.used &= !BUILD_MOVING;
             // an entry in hand finds the first slot from its home that is empty or unsettled
             'place: loop {
@@ -6958,19 +6978,19 @@ impl TopK {
     }
 
     fn values(&self) -> *const u64 {
-        unsafe { (self as *const TopK as *const u8).add(size_of::<TopK>()) as *const u64 }
+        (self as *const TopK as *const u8).wrapping_add(size_of::<TopK>()) as *const u64
     }
 
     fn nulls(&self) -> *const u8 {
-        unsafe { (self.values() as *const u8).add(self.cap as usize * self.natts as usize * 8) }
+        (self.values() as *const u8).wrapping_add(self.cap as usize * self.natts as usize * 8)
     }
 
     /// The cells for a writer, from `&mut self` (D1358: a write through `values`' pointer, a shared borrow of the run, is
     /// undefined behaviour the optimizer may act on).
     fn cells_mut(&mut self) -> (*mut u64, *mut u8) {
         let n = self.cap as usize * self.natts as usize * 8;
-        let v = unsafe { (self as *mut TopK as *mut u8).add(size_of::<TopK>()) };
-        (v as *mut u64, unsafe { v.add(n) })
+        let v = (self as *mut TopK as *mut u8).wrapping_add(size_of::<TopK>());
+        (v as *mut u64, v.wrapping_add(n))
     }
 
     pub fn row(&self, i: usize) -> (&[u64], &[u8]) {
@@ -7024,6 +7044,23 @@ impl TopK {
         (self.len >= self.n && self.n > 0).then(|| self.key_of(self.n as usize - 1))
     }
 
+    /// Move rows `i..last` one slot up and write `values`/`nulls` at slot `i` (room checked: `last < cap`).
+    #[inline(always)]
+    fn place_cells(&mut self, i: usize, last: usize, values: &[u64], nulls: &[u8]) {
+        let w = self.natts as usize;
+        debug_assert!(i <= last && last < self.cap as usize);
+        // SAFETY: row slots `0..cap` hold `w` values then `w` null bytes each; shifting `i..last` up stays in `0..cap`.
+        unsafe {
+            let (v, nl) = self.cells_mut();
+            if last > i {
+                core::ptr::copy(v.add(i * w), v.add((i + 1) * w), (last - i) * w);
+                core::ptr::copy(nl.add(i * w), nl.add((i + 1) * w), (last - i) * w);
+            }
+            core::ptr::copy_nonoverlapping(values.as_ptr(), v.add(i * w), w);
+            core::ptr::copy_nonoverlapping(nulls.as_ptr(), nl.add(i * w), w);
+        }
+    }
+
     /// Insert a row (its key `values[0]` as i64) into the sorted run, dropping the largest when full; false when it did not enter.
     pub fn insert(&mut self, values: &[u64], nulls: &[u8]) -> bool {
         self.insert_ties(values, nulls) == Some(true)
@@ -7033,7 +7070,6 @@ impl TopK {
     /// enters after its equals; a full run makes room by dropping its last row, which with ties is
     /// legal only when that row lies past the bound the insertion leaves (`None` otherwise: the ties alone fill the capacity and the kernel refuses the statement).
     pub fn insert_ties(&mut self, values: &[u64], nulls: &[u8]) -> Option<bool> {
-        let w = self.natts as usize;
         let key = self.key_tuple(values);
         let (len, n) = (self.len as usize, self.n as usize);
         let ties = self.ties();
@@ -7082,15 +7118,7 @@ impl TopK {
             i <= last,
             "a full run drops a row past the new bound, so the slot lies below it"
         );
-        unsafe {
-            let (v, nl) = self.cells_mut();
-            if last > i {
-                core::ptr::copy(v.add(i * w), v.add((i + 1) * w), (last - i) * w);
-                core::ptr::copy(nl.add(i * w), nl.add((i + 1) * w), (last - i) * w);
-            }
-            core::ptr::copy_nonoverlapping(values.as_ptr(), v.add(i * w), w);
-            core::ptr::copy_nonoverlapping(nulls.as_ptr(), nl.add(i * w), w);
-        }
+        self.place_cells(i, last, values, nulls);
         if !full {
             self.len += 1;
         }
@@ -7106,7 +7134,6 @@ impl TopK {
         nulls: &[u8],
         mut less: impl FnMut((&[u64], &[u8]), (&[u64], &[u8])) -> bool,
     ) -> bool {
-        let w = self.natts as usize;
         let (len, n) = (self.len as usize, self.n as usize);
         let full = len >= n;
         if full && !less((values, nulls), self.row(n - 1)) {
@@ -7117,15 +7144,7 @@ impl TopK {
         while i > 0 && less((values, nulls), self.row(i - 1)) {
             i -= 1;
         }
-        unsafe {
-            let (v, nl) = self.cells_mut();
-            if last > i {
-                core::ptr::copy(v.add(i * w), v.add((i + 1) * w), (last - i) * w);
-                core::ptr::copy(nl.add(i * w), nl.add((i + 1) * w), (last - i) * w);
-            }
-            core::ptr::copy_nonoverlapping(values.as_ptr(), v.add(i * w), w);
-            core::ptr::copy_nonoverlapping(nulls.as_ptr(), nl.add(i * w), w);
-        }
+        self.place_cells(i, last, values, nulls);
         if !full {
             self.len += 1;
         }

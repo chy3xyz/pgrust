@@ -696,6 +696,24 @@ mod topk {
     }
 
     #[test]
+    fn insert_by_places_rows_under_a_custom_order_and_refuses_past_the_bound() {
+        let (mut buf, cap) = run(3, 3, 0);
+        let t = unsafe { TopK::at_cap(buf.as_mut_ptr() as *mut u8, 3, cap, 2, 0) };
+        let mut less = |a: (&[u64], &[u8]), b: (&[u64], &[u8])| {
+            (a.0[0] as i64, a.0[1]) < (b.0[0] as i64, b.0[1])
+        };
+        for (k, p) in [(2i64, 20u64), (1, 10), (2, 5)] {
+            assert!(t.insert_by(&[k as u64, p], &[0, 0], &mut less));
+        }
+        assert!(
+            !t.insert_by(&[3, 30], &[0, 0], &mut less),
+            "past the third best row"
+        );
+        let rows: Vec<(i64, u64)> = (0..3).map(|i| (t.key_of(i), t.row(i).0[1])).collect();
+        assert_eq!(rows, vec![(1, 10), (2, 5), (2, 20)]);
+    }
+
+    #[test]
     fn sort_by_reorders_rows_in_place() {
         let (mut buf, cap) = run(4, 4, 0);
         let t = unsafe { TopK::at_cap(buf.as_mut_ptr() as *mut u8, 4, cap, 2, 0) };
@@ -890,6 +908,61 @@ fn a_partitioned_build_probes_inside_its_slice_and_resumes_a_chain() {
         "slice 1 still has room"
     );
     assert_eq!(unsafe { (*s).len }, 5);
+}
+
+#[test]
+fn a_partitioned_build_sorts_by_partition_and_reports_contiguous_ranges() {
+    use gravity_abi::breaker::{HashBuild, BUILD_PARTITION};
+    let cap = 512u32;
+    let bytes = HashBuild::bytes(cap);
+    let mut buf = vec![0u64; (bytes as usize).div_ceil(8)];
+    let b = unsafe { HashBuild::at(buf.as_mut_ptr() as *mut u8, cap, BUILD_PARTITION) };
+    let mut keys: Vec<i32> = (0..120).map(|i| i * 13 + 1).collect();
+    keys.sort();
+    for (i, &k) in keys.iter().enumerate() {
+        assert!(b.insert(k, i as i64));
+    }
+    assert!(b.partition_range(0, 2).is_none(), "not sorted yet");
+    assert!(b.sort_by_partition(2));
+    assert!(b.partition_range(0, 3).is_none(), "pbits mismatch");
+    let mut next = 0usize;
+    for part in 0..4u32 {
+        let (lo, hi) = b.partition_range(part, 2).expect("sorted range");
+        assert_eq!(lo, next, "ranges are contiguous");
+        assert!(lo <= hi);
+        for i in lo..hi {
+            let e = b.entry(i);
+            assert_eq!(HashBuild::partition_of(e.key, 2), part);
+            assert_eq!(e.used, 1);
+        }
+        next = hi;
+    }
+    assert_eq!(next, keys.len(), "every entry covered once");
+    let mut got: Vec<i32> = b.entries().map(|e| e.key).collect();
+    got.sort();
+    assert_eq!(got, keys);
+}
+
+#[test]
+fn t1_of_accepts_only_a_full_t1_header_region() {
+    use gravity_abi::breaker::{
+        HashAgg, RecordLayout, SlotKind, HASHAGG_HDR, T1, TABLE_AGG, TABLE_T1,
+    };
+    let layout = RecordLayout::new(&[], &[SlotKind::Count]);
+    let limit = 64 << 10;
+    let mut buf = vec![0u64; limit / 8];
+    let p = buf.as_mut_ptr() as *mut u8;
+    let t = unsafe { T1::at(p, &layout, 1, 4 << 10, limit as u32) };
+    assert_eq!(t.kind, TABLE_T1);
+    let bytes = unsafe { core::slice::from_raw_parts(p, limit) };
+    assert!(T1::of(bytes).is_some());
+    assert!(T1::of(&bytes[..HASHAGG_HDR - 1]).is_none());
+    let mut abuf = vec![0u64; (HashAgg::bytes(&layout, 8) as usize).div_ceil(8)];
+    let ap = abuf.as_mut_ptr() as *mut u8;
+    let agg = unsafe { HashAgg::at(ap, &layout, 8, HashAgg::bytes(&layout, 8)) };
+    assert_eq!(agg.kind, TABLE_AGG);
+    let abytes = unsafe { core::slice::from_raw_parts(ap, HashAgg::bytes(&layout, 8) as usize) };
+    assert!(T1::of(abytes).is_none());
 }
 
 /// A table refilled from one spill partition (every key's top hash bits equal) must still use
