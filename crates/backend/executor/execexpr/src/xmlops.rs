@@ -20,8 +20,8 @@ use alloc::boxed::Box;
 
 use crate::arrayops::{res_mcx, ResMcx};
 use crate::steps::{
-    cells_slice, datum_image_bytes, datum_is_4b_u, datum_plain_payload, leaked_bytes,
-    set_result_mcx, state_ref,
+    cells_slice, cstring_with_nul_len, datum_image_bytes, datum_is_4b_u, datum_plain_payload,
+    leaked_bytes, raw_bytes, set_result_mcx, state_ref,
 };
 
 pub struct XmlExprState {
@@ -72,7 +72,7 @@ fn varlena_payload<'a>(d: Datum, slot: &ResMcx) -> PgResult<&'a [u8]> {
     } else if let Some(payload) = datum_plain_payload(p) {
         Ok(payload)
     } else {
-        let mcx = res_mcx(slot);
+        let mcx = res_mcx(slot)?;
         let raw = datum_image_bytes(p);
         let img = ::detoast_seams::detoast_attr::call(mcx, raw)?;
         let img = leaked_bytes(img);
@@ -82,7 +82,7 @@ fn varlena_payload<'a>(d: Datum, slot: &ResMcx) -> PgResult<&'a [u8]> {
 
 pub fn eval_xml_expr(st: &XmlExprState) -> PgResult<(Datum, bool)> {
     let (x, named, args) = st.parts();
-    let mcx = res_mcx(&st.resmcx);
+    let mcx = res_mcx(&st.resmcx)?;
 
     match x.op {
         XmlExprOp::IS_XMLCONCAT => {
@@ -251,7 +251,7 @@ pub fn map_sql_value_to_xml_value(
     xml_escape_strings: bool,
     resmcx: &ResMcx,
 ) -> PgResult<Vec<u8>> {
-    let mcx = res_mcx(resmcx);
+    let mcx = res_mcx(resmcx)?;
 
     let elmtype = ::lsyscache::typ::get_base_element_type(type_)?;
     if elmtype != InvalidOid {
@@ -386,11 +386,12 @@ pub fn map_sql_value_to_xml_value(
     set_result_mcx(&mut fcinfo, mcx);
     fcinfo.set_arg(0, value);
     let out = finfo.invoke(&mut fcinfo)?;
-    // SAFETY: output functions return a NUL-terminated cstring datum.
-    let cstr = unsafe { core::ffi::CStr::from_ptr(out.as_usize() as *const core::ffi::c_char) };
+    // Output functions return a NUL-terminated cstring datum (live for mcx).
+    let out_ptr = out.as_usize() as *const u8;
+    let out_len = cstring_with_nul_len(out_ptr);
     // C: OidOutputFunctionCall's cstring is in the server encoding, which is
     // not necessarily UTF-8; keep the bytes (xml.c:2675-2684).
-    let bytes = cstr.to_bytes();
+    let bytes = raw_bytes(out_ptr, out_len - 1);
 
     if type_ == XMLOID || !xml_escape_strings {
         Ok(::mcx::std_vec_from_slice("execexpr", bytes)?)
@@ -427,7 +428,7 @@ fn array_image<'a>(d: Datum, slot: &ResMcx) -> PgResult<&'a [u8]> {
     if datum_is_4b_u(p) {
         Ok(datum_image_bytes(p))
     } else {
-        let mcx = res_mcx(slot);
+        let mcx = res_mcx(slot)?;
         let raw = datum_image_bytes(p);
         let img = ::detoast_seams::detoast_attr::call(mcx, raw)?;
         Ok(leaked_bytes(img))

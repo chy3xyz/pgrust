@@ -79,23 +79,23 @@ pub(crate) fn cell_at<T>(base: NonNull<T>, index: usize) -> NonNull<T> {
 /// Borrow a compile-allocated state immutably.
 #[inline(always)]
 pub(crate) fn state_ref<'a, T: ?Sized>(ptr: NonNull<T>) -> &'a T {
-    // SAFETY: caller contract above — live invariant-backed state.
-    unsafe { &*ptr.as_ptr() }
+    // Caller contract above — live invariant-backed state.
+    raw_ref(ptr.as_ptr())
 }
 
 /// Borrow a compile-allocated state mutably (sole live reference).
 #[inline(always)]
 pub(crate) fn state_mut<'a, T: ?Sized>(ptr: NonNull<T>) -> &'a mut T {
-    // SAFETY: caller contract above — live invariant-backed state, exclusive
-    // access during the current interpreter step.
-    unsafe { &mut *ptr.as_ptr() }
+    // Caller contract above — live invariant-backed state, exclusive access
+    // during the current interpreter step.
+    raw_mut(ptr.as_ptr())
 }
 
 /// Borrow a compile-allocated cell array as a slice.
 #[inline(always)]
 pub(crate) fn cells_slice<'a, T>(ptr: NonNull<T>, len: usize) -> &'a [T] {
-    // SAFETY: caller contract above — initialized, live `len`-element array.
-    unsafe { core::slice::from_raw_parts(ptr.as_ptr(), len) }
+    // Caller contract above — initialized, live `len`-element array.
+    raw_slice(ptr.as_ptr(), len)
 }
 
 /// Borrow a compile-allocated cell array mutably as a slice.
@@ -117,8 +117,8 @@ pub(crate) fn raw_bytes<'a>(ptr: *const u8, len: usize) -> &'a [u8] {
 #[inline(always)]
 pub(crate) fn slice_ptr_at<T>(slice: &[T], index: usize) -> *const T {
     debug_assert!(index <= slice.len());
-    // SAFETY: index <= slice.len() (at most one-past-end for `.add`).
-    unsafe { slice.as_ptr().add(index) }
+    // Safe reborrow: index == len yields the one-past-end pointer.
+    slice[index..].as_ptr()
 }
 
 /// Borrow a raw pointer/len pair as a slice under the caller's liveness
@@ -159,9 +159,8 @@ pub(crate) fn raw_copy<T: Copy>(dst: *mut T, src: &[T]) {
 /// Raw varlena image bytes for a live datum pointer (datum contract).
 #[inline(always)]
 pub(crate) fn datum_image_bytes<'a>(p: *const u8) -> &'a [u8] {
-    // SAFETY: caller contract — p addresses a live varlena datum image.
-    let total = unsafe { ::types_tuple::varatt::varsize_any(p) };
-    raw_bytes(p, total)
+    // Caller contract — p addresses a live varlena datum image.
+    raw_bytes(p, datum_size_any(p))
 }
 
 /// Raw varlena size for a live datum pointer (datum contract).
@@ -231,14 +230,14 @@ pub(crate) fn set_result_mcx(fcinfo: &mut FunctionCallInfoBaseData, mcx: Mcx<'_>
 
 /// Mutable borrow of a live raw pointer under the caller's ownership contract.
 #[inline(always)]
-pub(crate) fn raw_mut<'a, T>(ptr: *mut T) -> &'a mut T {
+pub(crate) fn raw_mut<'a, T: ?Sized>(ptr: *mut T) -> &'a mut T {
     // SAFETY: caller contract — live exclusively-owned T for the borrow.
     unsafe { &mut *ptr }
 }
 
 /// Shared borrow of a live raw pointer under the caller's liveness contract.
 #[inline(always)]
-pub(crate) fn raw_ref<'a, T>(ptr: *const T) -> &'a T {
+pub(crate) fn raw_ref<'a, T: ?Sized>(ptr: *const T) -> &'a T {
     // SAFETY: caller contract — live readable T for the borrow.
     unsafe { &*ptr }
 }
@@ -266,9 +265,10 @@ pub(crate) fn dealloc_bytes(mcx: ::mcx::Mcx<'_>, p: *const u8, layout: core::all
 /// Shared view of a varlena image leaked into an evaluation-owned mcx.
 #[inline(always)]
 pub(crate) fn leaked_bytes<'a>(flat: ::mcx::PgVec<'_, u8>) -> &'a [u8] {
-    // SAFETY: leak() transfers the image to the arena outliving evaluation;
-    // the returned shared slice follows that lifetime contract.
-    unsafe { &*(flat.leak() as *const [u8]) }
+    // leak() transfers the image to the arena outliving evaluation; the
+    // returned shared slice follows that lifetime contract.
+    let leaked: &[u8] = flat.leak();
+    raw_slice(leaked.as_ptr(), leaked.len())
 }
 
 /// Safe wrapper over the audited fcinfo argument-slot projection for a live
@@ -1353,10 +1353,6 @@ pub unsafe fn qual_bitmap_contains(
     sel: &mut [u64],
     undecided: &mut [u64],
 ) {
-    use ::types_tuple::varatt::{
-        varatt_is_1b, varatt_is_1b_e, varatt_is_4b_u, varsize_1b, varsize_4b, VARHDRSZ,
-        VARHDRSZ_SHORT,
-    };
     debug_assert!(values.len() == isnull.len());
     debug_assert!(sel.len() >= values.len().div_ceil(64));
     debug_assert!(undecided.len() >= values.len().div_ceil(64));
@@ -1371,20 +1367,11 @@ pub unsafe fn qual_bitmap_contains(
                 continue;
             }
             let p = v.as_usize() as *const u8;
-            // SAFETY: non-null staged varkey cell — live varlena pointer
-            // readable through its header byte (fn contract).
-            let text: &[u8] = unsafe {
-                if varatt_is_1b(p) && !varatt_is_1b_e(p) {
-                    core::slice::from_raw_parts(
-                        p.add(VARHDRSZ_SHORT),
-                        varsize_1b(p) - VARHDRSZ_SHORT,
-                    )
-                } else if varatt_is_4b_u(p) {
-                    core::slice::from_raw_parts(p.add(VARHDRSZ), varsize_4b(p) - VARHDRSZ)
-                } else {
-                    und |= 1u64 << j;
-                    continue;
-                }
+            // Non-null staged varkey cell — live varlena pointer readable
+            // through its header byte (fn contract).
+            let Some(text) = datum_plain_payload(p) else {
+                und |= 1u64 << j;
+                continue;
             };
             if finder.find(text).is_some() {
                 bits |= 1u64 << j;
@@ -1839,8 +1826,8 @@ pub(crate) fn fcinfo_mut<'a>(base: NonNull<u8>, nargs: u16) -> &'a mut FunctionC
     let fat =
         core::ptr::slice_from_raw_parts_mut(base.as_ptr().cast::<NullableDatum>(), nargs as usize)
             as *mut FunctionCallInfoBaseData;
-    // SAFETY: caller contract above — live fcinfo image with nargs slots.
-    unsafe { &mut *fat }
+    // Caller contract above — live fcinfo image with nargs slots.
+    raw_mut(fat)
 }
 
 // Monomorphized comparison kernels (perf-doctrine rule 11): the in-core int
@@ -2242,22 +2229,20 @@ fn f8_ge(a: f64, b: f64) -> bool {
 /// non-strict call (per-row resolves it; count(*)'s initcond 0 never is).
 #[inline]
 pub fn agg_count_star_advance(pergroup: NonNull<AggPerGroup>, strict: bool, n: u32) -> bool {
-    // SAFETY: once-allocated stable pergroup, sole access here (the kernel
+    // Once-allocated stable pergroup, sole access here (the kernel
     // AggTransByVal arm's contract).
-    unsafe {
-        let pg = pergroup.as_ptr();
-        if (*pg).trans_value_is_null {
-            // Strict: every one of the n calls is skipped.
-            return strict;
+    let pg = state_mut(pergroup);
+    if pg.trans_value_is_null {
+        // Strict: every one of the n calls is skipped.
+        return strict;
+    }
+    match pg.trans_value.as_i64().checked_add(n as i64) {
+        Some(v) => {
+            pg.trans_value = Datum::from_i64(v);
+            pg.trans_value_is_null = false;
+            true
         }
-        match (*pg).trans_value.as_i64().checked_add(n as i64) {
-            Some(v) => {
-                (*pg).trans_value = Datum::from_i64(v);
-                (*pg).trans_value_is_null = false;
-                true
-            }
-            None => false,
-        }
+        None => false,
     }
 }
 

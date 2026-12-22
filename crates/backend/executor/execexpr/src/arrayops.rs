@@ -10,7 +10,7 @@ use ::mcx::{vec_with_capacity_in, Mcx, MemoryContext, PgVec};
 use ::types_core::Oid;
 use ::types_error::{
     PgError, PgResult, ERRCODE_ARRAY_SUBSCRIPT_ERROR, ERRCODE_DATATYPE_MISMATCH,
-    ERRCODE_NULL_VALUE_NOT_ALLOWED, ERRCODE_PROGRAM_LIMIT_EXCEEDED,
+    ERRCODE_INTERNAL_ERROR, ERRCODE_NULL_VALUE_NOT_ALLOWED, ERRCODE_PROGRAM_LIMIT_EXCEEDED,
 };
 
 use crate::steps::{
@@ -24,18 +24,23 @@ pub const MAXDIM: usize = 6;
 pub type ResMcx = Option<NonNull<MemoryContext>>;
 
 #[inline]
-pub(crate) fn res_mcx<'a>(slot: &ResMcx) -> Mcx<'a> {
+pub(crate) fn res_mcx<'a>(slot: &ResMcx) -> PgResult<Mcx<'a>> {
     match slot {
         // arm_result_mcx's contract — the context outlives evaluation.
-        Some(p) => state_ref(*p).mcx(),
-        None => res_mcx_unarmed(),
+        Some(p) => Ok(state_ref(*p).mcx()),
+        None => Err(res_mcx_unarmed()),
     }
 }
 
 #[cold]
 #[inline(never)]
-fn res_mcx_unarmed() -> ! {
-    panic!("execexpr array op: result mcx not armed (allocating array step in an unarmed context)")
+fn res_mcx_unarmed() -> Box<PgError> {
+    Box::new(
+        PgError::error(
+            "execexpr array op: result mcx not armed (allocating array step in an unarmed context)",
+        )
+        .with_sqlstate(ERRCODE_INTERNAL_ERROR),
+    )
 }
 
 // DatumGetArrayTypeP: borrow the flat image in place when it already has an
@@ -46,7 +51,7 @@ fn datum_array_image<'a>(d: Datum, slot: &ResMcx) -> PgResult<&'a [u8]> {
     if datum_is_4b_u(p) {
         Ok(datum_image_bytes(p))
     } else {
-        let mcx = res_mcx(slot);
+        let mcx = res_mcx(slot)?;
         let raw = datum_image_bytes(p);
         let img = ::detoast_seams::detoast_attr::call(mcx, raw)?;
         Ok(leaked_bytes(img))
@@ -95,7 +100,7 @@ fn dims_mismatch_error() -> Box<PgError> {
 }
 
 pub fn eval_array_expr(st: &mut ArrayExprState) -> PgResult<NullableDatum> {
-    let mcx = res_mcx(&st.resmcx);
+    let mcx = res_mcx(&st.resmcx)?;
     let nelems = st.nelems as usize;
     // compile allocated nelems slots in each array; single-threaded.
     let elems = cells_slice(st.elemvalues, nelems);
@@ -391,7 +396,7 @@ pub fn sbsref_fetch(st: &mut SbsRefState, cur: NullableDatum) -> PgResult<Nullab
 
 pub fn sbsref_fetch_slice(st: &mut SbsRefState, cur: NullableDatum) -> PgResult<NullableDatum> {
     debug_assert!(!cur.isnull);
-    let mcx = res_mcx(&st.resmcx);
+    let mcx = res_mcx(&st.resmcx)?;
     let arr = if st.refattrlength > 0 {
         let p = cur.value.as_usize() as *const u8;
         raw_bytes(p, st.refattrlength as usize)
@@ -421,7 +426,7 @@ pub fn sbsref_assign(
     cur: NullableDatum,
     cparam_arg: *mut (),
 ) -> PgResult<NullableDatum> {
-    let mcx = res_mcx(&st.resmcx);
+    let mcx = res_mcx(&st.resmcx)?;
     if !cur.isnull && st.refattrlength == -1 {
         // SAFETY: a non-null varlena container datum.
         // SAFETY: a non-null varlena container datum (rw_expanded_array contract).
@@ -491,7 +496,7 @@ pub fn sbsref_assign(
 }
 
 pub fn sbsref_assign_slice(st: &mut SbsRefState, cur: NullableDatum) -> PgResult<NullableDatum> {
-    let mcx = res_mcx(&st.resmcx);
+    let mcx = res_mcx(&st.resmcx)?;
 
     if st.refattrlength > 0 && (cur.isnull || st.replace.isnull) {
         // Fixed-length arrays: punt and return the original (C shape).
@@ -584,7 +589,7 @@ pub struct ArrayCoerceElem {
 
 // Caller has handled the NULL-array case.
 pub fn eval_array_coerce(st: &mut ArrayCoerceState, arrd: Datum) -> PgResult<NullableDatum> {
-    let mcx = res_mcx(&st.resmcx);
+    let mcx = res_mcx(&st.resmcx)?;
     let img = datum_array_image(arrd, &st.resmcx)?;
 
     let Some(elem) = &st.elem else {

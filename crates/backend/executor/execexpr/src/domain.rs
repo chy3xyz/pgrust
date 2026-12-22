@@ -275,17 +275,12 @@ fn run_checks(
             typcache::DomConstraintType::Check => {
                 let check = &mut memo.checks[check_ix];
                 check_ix += 1;
-                let ro = if isnull {
+                // Non-null datum of the domain's own typlen class: only a
+                // by-ref varlena can hold a read/write expanded object.
+                let ro = if isnull || memo.typlen != -1 {
                     value
                 } else {
-                    // SAFETY: non-null datum of the domain's own typlen class.
-                    unsafe {
-                        ::datum::expandeddatum::make_expanded_object_read_only(
-                            value,
-                            isnull,
-                            memo.typlen,
-                        )
-                    }
+                    crate::interp::make_readonly_datum(value)
                 };
                 // slot is an engine-mcx allocation owned by this memo.
                 cell_write(check.slot, NullableDatum { value: ro, isnull });

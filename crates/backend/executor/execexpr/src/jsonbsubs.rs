@@ -72,7 +72,7 @@ pub fn check_subscripts(st: &mut JsonbSbsState) -> PgResult<bool> {
         st.expect_array = true;
     }
 
-    let mcx = res_mcx(&st.resmcx);
+    let mcx = res_mcx(&st.resmcx)?;
     let isassignment = st.isassignment;
     let (upper, oids, index) = st.workspace_mut();
     for i in 0..n {
@@ -96,7 +96,7 @@ pub fn check_subscripts(st: &mut JsonbSbsState) -> PgResult<bool> {
 
 pub fn fetch(st: &mut JsonbSbsState, cur: NullableDatum) -> PgResult<NullableDatum> {
     debug_assert!(!cur.isnull);
-    let mcx = res_mcx(&st.resmcx);
+    let mcx = res_mcx(&st.resmcx)?;
     adt_jsonb::subs::subscript_fetch(mcx, cur.value, st.index_image())
 }
 
@@ -111,14 +111,14 @@ pub fn fetch_old(st: &mut JsonbSbsState, cur: NullableDatum) -> PgResult<()> {
         // whole jsonb is null, so any element is too
         st.prev = NullableDatum::null();
     } else {
-        let mcx = res_mcx(&st.resmcx);
+        let mcx = res_mcx(&st.resmcx)?;
         st.prev = adt_jsonb::subs::subscript_fetch(mcx, cur.value, st.index_image())?;
     }
     Ok(())
 }
 
 pub fn assign(st: &mut JsonbSbsState, cur: NullableDatum) -> PgResult<NullableDatum> {
-    let mcx = res_mcx(&st.resmcx);
+    let mcx = res_mcx(&st.resmcx)?;
     let d =
         adt_jsonb::subs::subscript_assign(mcx, cur, st.expect_array, st.index_image(), st.replace)?;
     Ok(NullableDatum {
