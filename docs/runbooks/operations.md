@@ -130,9 +130,10 @@ journalctl -u pgrust -f
 Unit behavior and customization:
 
 - The unit creates/owns `/var/lib/pgrust` (`StateDirectory=`), `/var/log/pgrust`
-  (`LogsDirectory=`), and `/run/pgrust` (`RuntimeDirectory=`), drops to
-  `postgres:postgres`, sets `RUST_MIN_STACK=33554432`, `LimitSTACK=65520K`,
-  `LimitNOFILE=131072`, `TasksMax=65536`, `OOMScoreAdjust=-500`, and passes
+  (`LogsDirectory=`), and `/run/pgrust` (`RuntimeDirectory=`), runs with
+  `WorkingDirectory=/var/lib/pgrust`, drops to `postgres:postgres`, sets
+  `RUST_MIN_STACK=33554432`, `LimitSTACK=65520K`, `LimitNOFILE=131072`,
+  `TasksMax=65536`, `OOMScoreAdjust=-500`, and passes
   `-c io_method=sync -c max_stack_depth=60000`.
 - `ProtectSystem=strict` makes the host read-only except API dirs and
   `ReadWritePaths=/var/lib/pgrust /var/log/pgrust /run/pgrust`. If you move
@@ -308,7 +309,10 @@ Crash-loop procedure:
 Core dumps are off by default (`ulimit -c 0` on many hosts). Enable only when
 you can store and protect them (they contain database memory/data).
 
-**systemd:** add a drop-in and restart the unit:
+**systemd:** the unit does not set `LimitCORE`; in this test systemd's default
+left the soft limit off (soft `0`, hard `unlimited`). Verify `Max core file
+size` in `/proc/<pid>/limits`, not just `systemctl show -p LimitCORE`. Add a
+drop-in and restart the unit:
 
 ```bash
 sudo systemctl edit pgrust
@@ -321,19 +325,32 @@ sudo systemctl restart pgrust
 **Supervisor:** set `PGRUST_CORE_ULIMIT=unlimited` (or a numeric block limit)
 and make sure the hard limit allows it (`ulimit -H -c`); the supervisor applies
 `ulimit -c` before spawning and records the effective `core_ulimit` and
-`/proc/sys/kernel/core_pattern` in each crash JSON.
+`/proc/sys/kernel/core_pattern` in each crash JSON. It checks the default
+`core` / `core.<pid>` candidates in `$PGDATA` and the supervisor cwd; custom
+`core_pattern` templates need a manual path check.
 
 **Kernel/host:**
 
-- Linux: inspect `/proc/sys/kernel/core_pattern`.
+- Linux: inspect `/proc/sys/kernel/core_pattern` and
+  `/proc/sys/kernel/core_uses_pid`.
   - A path pattern (e.g. `core`, `/var/lib/pgrust/core.%p`) writes a file
     relative to the crashed process cwd or absolute; ensure the directory is
-    writable by `postgres` and has free space. Supervisor also checks common
-    `core*` candidates in `PGDATA` and cwd and records `core_candidates`.
+    writable by `postgres` and has free space. The unit sets
+    `WorkingDirectory=/var/lib/pgrust` and `ReadWritePaths=/var/lib/pgrust`, so
+    default `core`/`core.<pid>` files land in PGDATA even under
+    `ProtectSystem=strict`; if you relocate PGDATA or use a custom relative
+    pattern, update `WorkingDirectory=`/`ReadWritePaths=` in a drop-in or use
+    an absolute path under a writable directory.
   - A pipe pattern (`|/usr/lib/systemd/systemd-coredump ...`) delegates to a
     helper; use `coredumpctl list pgrust` / `coredumpctl info <pid>` where
     systemd-coredump is installed. Make the pattern persistent via
     `/etc/sysctl.d/` or the distro's systemd-coredump configuration.
+- **Size/time warning:** pgrust reserves large address ranges (JIT/arenas), so
+  a core can be very large and can delay restart while the kernel writes it
+  (observed ~93 GiB logical, ~13 MiB sparse on disk for a fresh cluster). Use
+  `systemd-coredump` or a finite `LimitCORE=` where appropriate, check disk
+  space/inodes before enabling, and do not copy sparse cores with tools that
+  expand holes.
 - macOS: check `sysctl kern.corefile` (e.g. `/cores/core.%P`); ensure the
   target directory exists and is writable.
 - Restrict core-file permissions/retention; disable unlimited cores again

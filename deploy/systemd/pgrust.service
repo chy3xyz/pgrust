@@ -68,6 +68,12 @@ Environment=PGRUST_LOG_DIR=/var/log/pgrust
 Environment=RUST_MIN_STACK=33554432
 EnvironmentFile=-/etc/pgrust/pgrust.env
 
+# File-based kernel core dumps resolve a relative core_pattern against the
+# process cwd, and ProtectSystem=strict makes / read-only. Keep the cwd on
+# the writable state directory (PGDATA by default) so a LimitCORE=infinity
+# drop-in can write default core/core.<pid> files there.
+WorkingDirectory=/var/lib/pgrust
+
 # systemd creates and owns these directories for User=/Group= and keeps them
 # writable under ProtectSystem=strict. Modes: PGDATA 0700, logs 0750,
 # runtime/socket dir 0755 so local clients can traverse to the unix socket.
