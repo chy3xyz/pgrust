@@ -392,3 +392,28 @@ soak/benchmark remain local Linux evidence only.
   SBOM artifact/provenance, and tag-triggered release workflow execution remain
   open; unsafe/panic ratchet burndown (baseline 20515/19277/1485) still a
   gradual follow-up.
+
+
+### Item 6 follow-up completion (W74–W79, 2026-12-22)
+
+- **unsafe/panic burndown (W74):** total ratchet reduced to
+  `unsafe=20516`, `unwrap_expect=19185` (−92), `panic=1333` (−152);
+  biggest drops in `readfuncs` (panic 28→1), `jsonb` (panic 50→9,
+  unwrap 63→21), `plpgsql` (panic 38→9), `tablecmds` (panic 31→12),
+  `planner` (panic 150→114), `gravity/fn` (unwrap 136→113); added
+  `docs/production/unsafe-audit-pilot.md`; next top target is generated
+  `gravity/fn` shim blanket `unsafe` (~1.7k).
+- **psql copy/watch/help (W75):** `\copy`, bounded `\watch`, `\prompt`,
+  `\h`/`\help` (185 SQL topics), result variables, `-o`; 97 unit + 65
+  integration tests; comparison 87/91 byte-identical.
+- **SBOM validation (W76):** validated `cargo-cyclonedx 0.5.10` (main_main
+  SBOM 1,046 components, byte-reproducible with fixed path/epoch) and
+  `syft 1.58.0` (17,215 repo components, 1,158/1,158 lock coverage);
+  added `scripts/release/generate_sbom.sh`, fixed the release workflow
+  optional SBOM step path/glob bug; SBOM attachment/provenance/signing open.
+- **loom unblock (W79):** `.github/workflows/quality-gates.yml` expanded loom
+  gate from 41 to 104 tests (latch 6, pg_barrier 3, pgrc_read 5, runtime fast
+  43, pgrc_write 6) by making memledger/pgstat/pgsync statics loom-compatible;
+  hosted quality-gates run **51050771805** all 3 jobs success (loom+shuttle,
+  Miri 27 tests, Docker ASan+TSan); psql wasm `\cd` fallback fixed and
+  Wasm gate run **51051029901** success.
