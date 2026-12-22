@@ -36,6 +36,15 @@ verify. It is not a verification pass.
   `docs/production/fault-injection-pgrust-results.md` ("W96 follow-up") and
   `docs/production/fault-injection-matrix.md` §4/§6. Live pgrust
   `wal_truncate`/`eio` re-validation remains open.
+- W103 update: added the read-only `pg_controldata` workspace binary
+  (`crates/bin/pg_controldata`, package `pg_controldata_cli`) with PG18
+  control-file field output, CRC/WAL-segment warnings, and read-only
+  `PGRUST_FORMAT` marker reporting; offline unit/integration tests cover
+  synthetic fixtures, and stdout/stderr/help were diffed byte-for-byte against
+  official PostgreSQL 18.7 on an `initdb` datadir and a zeroed control file.
+  It is not packaged in the release tarball, no live pgrust datadir run or
+  preflight rerun was performed, and `pg_checksums`/`pg_waldump` remain
+  absent; see `docs/architecture/format-and-upgrade-policy.md` §6 item 10.
 - W87 update: fixed three pre-existing code-level test failures: `gravity_fn`
   `t_tiers::lints` (rustfmt-moved allocation tags accepted within the
   allocation's balanced expression, generator tags after rustfmt, hand-written

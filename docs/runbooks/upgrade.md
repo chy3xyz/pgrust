@@ -34,7 +34,11 @@ Related documents:
 2. **No native `pg_upgrade`.** pgrust release tarballs carry `postgres`,
    `initdb`, `psql`, and the `share/` tree; they do not ship `pg_upgrade`,
    `pg_dump`, `pg_restore`, `pg_basebackup`, `pg_ctl`, `pg_checksums`, or
-   `pg_controldata`. Point `--pg-bin` / `PG_BIN` at official PostgreSQL 18
+   `pg_controldata`. The workspace also provides a read-only `pg_controldata`
+   CLI (`crates/bin/pg_controldata`, package `pg_controldata_cli`; build with
+   `cargo build --locked -p pg_controldata_cli`) for control-file CRC/WAL
+   segment and `PGRUST_FORMAT` inspection, but it is not packaged in the
+   release tarball. Point `--pg-bin` / `PG_BIN` at official PostgreSQL 18
    client tools (or the repository Docker image that retains them; verify the
    image contents).
 3. **Do not use native `pg_upgrade` against pgrust.** Binary-upgrade
@@ -59,7 +63,9 @@ Related documents:
 6. **Checksums on by default.** pgrust `initdb` enables data page checksums by
    default (`data_checksum_version = 1`), and `logical_upgrade.sh` initializes
    the target with `--data-checksums`. No `pg_checksums` tool is shipped, so
-   checksums cannot be toggled or verified offline.
+   checksums cannot be toggled or verified offline; the read-only
+   `pg_controldata` CLI only reports the control-file `data_checksum_version`
+   and CRC, it does not verify data pages.
 7. **Runtime baseline for the new server:** `RUST_MIN_STACK=33554432`,
    `ulimit -s 65520` (systemd `LimitSTACK=65520K`), `io_method=sync`,
    `max_stack_depth=60000`, share tree beside the binary or
@@ -244,11 +250,12 @@ Notes and interpretation:
   stopped before cutover/in-place swap, `v0.3` columnar segments requiring
   dump/restore, or free space below the default 1024 MiB threshold (increase
   space or choose another target filesystem).
-- Known limits: control-file CRC is not checked by preflight (server checks it
-  on startup); pgrust ships no `pg_checksums`/`pg_controldata`; `--offline`
-  skips all SQL checks; the v0.3 magic scan is opt-in, reads `base/*` only
-  (default tablespace) and can be slow on large clusters. Archive the JSON
-  report with the change ticket.
+- Known limits: preflight itself does not check control-file CRC (server
+  startup checks it and the read-only `pg_controldata` CLI validates it);
+  pgrust ships no `pg_checksums` or `pg_waldump`; `--offline` skips all SQL
+  checks; the v0.3 magic scan is opt-in, reads `base/*` only (default
+  tablespace) and can be slow on large clusters. Archive the JSON report with
+  the change ticket.
 - Live validation: a disposable pgrust 0.4-beta run on macOS confirmed online
   and offline PASS/WARN/FAIL plus JSON output, and an offline preflight left
   the stopped data directory byte-, size-, and mtime-identical; see
@@ -619,8 +626,11 @@ The scripts deliberately do **not** do the following; plan and assign owners:
   removing temporary trust auth, and role/extension update decisions;
 - service stop/start, systemd/supervisor changes, port/socket/DNS/connection
   pool cutover, client restarts, and application smoke tests;
-- offline data checksum verification (`pg_checksums` absent), control-file CRC
-  verification (server checks on startup), WAL archiving/base backup/PITR;
+- offline data page checksum verification (`pg_checksums` absent) and WAL
+  record inspection (`pg_waldump` absent); read-only control-file CRC and
+  `PGRUST_FORMAT` inspection is available via the workspace `pg_controldata`
+  CLI (server startup checks CRC too), but WAL archiving/base backup/PITR
+  remain manual;
 - extension downgrade or automatic compatibility decisions when target
   `default_version` changes;
 - deleting old data directories, old binaries, or old dumps (manual after the

@@ -5558,6 +5558,13 @@
       "unsafe_count": 10,
       "unwrap_expect": 20
     },
+    "crates/bin/pg_controldata": {
+      "files": 1,
+      "panic": 0,
+      "unimplemented_todo": 0,
+      "unsafe_count": 1,
+      "unwrap_expect": 0
+    },
     "crates/bin/pg_walsummary": {
       "files": 1,
       "panic": 0,
@@ -6606,11 +6613,11 @@
   ],
   "schema": 1,
   "totals": {
-    "crates": 942,
-    "files": 4442,
+    "crates": 943,
+    "files": 4443,
     "panic": 1133,
     "unimplemented_todo": 0,
-    "unsafe_count": 16028,
+    "unsafe_count": 16029,
     "unwrap_expect": 14421
   }
 }

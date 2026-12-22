@@ -292,6 +292,7 @@ members = [
     "crates/bin/pagemask",
     "crates/bin/pg_combinebackup",
     "crates/bin/pg_walsummary",
+    "crates/bin/pg_controldata",
     "crates/bin/psql",
     "crates/bin/xtask",
     "crates/backend/access/transam/xlogutils",
