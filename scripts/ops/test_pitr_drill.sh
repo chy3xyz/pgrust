@@ -286,6 +286,47 @@ run_case basebackup-missing-manifest 1 "--basebackup directory is missing backup
     --wal-archive "$WAL" --basebackup "$BASEBAD" --target-time now \
     --switch-wal --verify-sql "SELECT true" --dry-run
 
+# --- Concurrent-writer / after-target experimental options -----------------
+run_case help-concurrent-writer 0 "--concurrent-writer-sql" --help
+run_case concurrent-writer-requires-experimental 2 "require --experimental-pgrust" \
+    --pg-bin "$PG_BIN" "${COMMON_ARGS[@]}" \
+    --concurrent-writer-sql "SELECT 1" --dry-run
+run_case after-target-requires-experimental 2 "require --experimental-pgrust" \
+    --pg-bin "$PG_BIN" "${COMMON_ARGS[@]}" \
+    --after-target-sql "SELECT 1" --dry-run
+run_case concurrent-writer-with-basebackup-rejected 2 "cannot be combined with --basebackup" \
+    --target-flavor pgrust --experimental-pgrust \
+    --target-pg-bin "$PGRUST_BIN" --pg-bin "$PG_BIN" \
+    "${COMMON_ARGS[@]}" --basebackup "$BASEBAD" \
+    --concurrent-writer-sql "SELECT 1" --dry-run
+run_case concurrent-writer-invalid-interval 2 "must be a non-negative number of seconds" \
+    --target-flavor pgrust --experimental-pgrust \
+    --target-pg-bin "$PGRUST_BIN" --pg-bin "$PG_BIN" \
+    "${COMMON_ARGS[@]}" --concurrent-writer-sql "SELECT 1" \
+    --concurrent-writer-interval abc --dry-run
+run_case concurrent-writer-invalid-max 2 "must be >= 1" \
+    --target-flavor pgrust --experimental-pgrust \
+    --target-pg-bin "$PGRUST_BIN" --pg-bin "$PG_BIN" \
+    "${COMMON_ARGS[@]}" --concurrent-writer-sql "SELECT 1" \
+    --concurrent-writer-max 0 --dry-run
+run_case concurrent-writer-dry-run 0 "would run 1 concurrent writer SQL statement" \
+    --target-flavor pgrust --experimental-pgrust \
+    --target-pg-bin "$PGRUST_BIN" --pg-bin "$PG_BIN" \
+    "${COMMON_ARGS[@]}" --concurrent-writer-sql "SELECT 1" \
+    --concurrent-writer-interval 0.05 --concurrent-writer-max 10 --dry-run
+run_case after-target-dry-run 0 "would run 1 --after-target-sql" \
+    --target-flavor pgrust --experimental-pgrust \
+    --target-pg-bin "$PGRUST_BIN" --pg-bin "$PG_BIN" \
+    "${COMMON_ARGS[@]}" --after-target-sql "SELECT 1" --dry-run
+run_case concurrent-writer-stub-failure 1 "concurrent writer failed before pg_basebackup" \
+    --target-flavor pgrust --experimental-pgrust \
+    --target-pg-bin "$PGRUST_BIN" --pg-bin "$PG_BIN" \
+    --source-host 127.0.0.1 --source-port 55453 \
+    --source-user postgres --source-db postgres \
+    --wal-archive "$WAL" --target-time now --switch-wal \
+    --verify-sql "SELECT true" \
+    --concurrent-writer-sql "SELECT 1" --concurrent-writer-max 5
+
 # --- Stub-tool runtime failures (no real server) ---------------------------
 # The stub pg_basebackup always fails; schema/tool/archive validation passes
 # first, then the basebackup step must fail honestly with exit 1.

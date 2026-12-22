@@ -42,6 +42,12 @@ SWITCH_WAL=0
 VERIFY_DB=""
 AFTER_BACKUP_SQLS=()
 AFTER_BACKUP_SQL_COUNT=0
+AFTER_TARGET_SQLS=()
+AFTER_TARGET_SQL_COUNT=0
+CONCURRENT_WRITER_SQLS=()
+CONCURRENT_WRITER_SQL_COUNT=0
+CONCURRENT_WRITER_INTERVAL=0.02
+CONCURRENT_WRITER_MAX=200
 
 TABLES=()
 TABLE_COUNT=0
@@ -59,6 +65,12 @@ DATA_DIR=""
 SOCKET_DIR=""
 SERVER_LOG=""
 SERVER_PID=""
+WRITER_PID=""
+WRITER_STOP_FILE=""
+WRITER_STATUS_FILE=""
+WRITER_COUNT_FILE=""
+WRITER_LOG=""
+WRITER_EXIT_STATUS=0
 
 usage() {
     cat <<'EOF'
@@ -123,6 +135,25 @@ Base backup / WAL:
                           backup (and before recovery) to generate post-backup
                           WAL/workload. Mutates the source: use only on a test
                           or approved drill source. Not run in --dry-run.
+  --concurrent-writer-sql SQL
+                          Experimental (requires --experimental-pgrust; not
+                          valid with --basebackup). Repeatable. Run SQL on the
+                          source in a background commit loop while a fresh
+                          pg_basebackup runs, then stop the loop before
+                          --after-backup-sql. Fails if the loop errors or
+                          commits nothing during the base backup. Mutates the
+                          source: use only on a disposable drill source.
+  --concurrent-writer-interval SECONDS
+                          Sleep between concurrent writer iterations (default
+                          0.02; fractional seconds allowed).
+  --concurrent-writer-max N
+                          Maximum concurrent writer iterations (default 200).
+  --after-target-sql SQL  Experimental (requires --experimental-pgrust).
+                          Repeatable. Run SQL on the source after the recovery
+                          target is captured (after --target-time now's target
+                          clock and marker transaction) to generate rows that
+                          must be excluded from recovery. Mutates the source:
+                          use only on a disposable drill source.
   --switch-wal            Run pg_switch_wal() on the source after post-backup
                           SQL and wait for the completed segment to appear in
                           --wal-archive.
@@ -171,6 +202,13 @@ Notes:
     RUST_MIN_STACK=33554432 (unless already set), a 60 MB stack limit, and
     -c io_method=sync -c max_stack_depth=60000; it still uses official PG18
     pg_basebackup/pg_verifybackup and the normal recovery.signal settings.
+  - --concurrent-writer-sql and --after-target-sql are experimental and
+    require --experimental-pgrust. The concurrent writer runs in the
+    background while a fresh pg_basebackup runs, stops before
+    --after-backup-sql, and the drill fails unless at least one iteration
+    commits during pg_basebackup. --after-target-sql runs after the target
+    time/LSN is captured (for 'now', after the post-target marker
+    transaction) so its rows should be excluded from recovery.
 EOF
 }
 
@@ -277,6 +315,22 @@ add_after_backup_sql() {
     fi
     AFTER_BACKUP_SQLS[AFTER_BACKUP_SQL_COUNT]=$1
     AFTER_BACKUP_SQL_COUNT=$((AFTER_BACKUP_SQL_COUNT + 1))
+}
+
+add_after_target_sql() {
+    if [ -z "$1" ]; then
+        usage_error "--after-target-sql requires a non-empty SQL statement"
+    fi
+    AFTER_TARGET_SQLS[AFTER_TARGET_SQL_COUNT]=$1
+    AFTER_TARGET_SQL_COUNT=$((AFTER_TARGET_SQL_COUNT + 1))
+}
+
+add_concurrent_writer_sql() {
+    if [ -z "$1" ]; then
+        usage_error "--concurrent-writer-sql requires a non-empty SQL statement"
+    fi
+    CONCURRENT_WRITER_SQLS[CONCURRENT_WRITER_SQL_COUNT]=$1
+    CONCURRENT_WRITER_SQL_COUNT=$((CONCURRENT_WRITER_SQL_COUNT + 1))
 }
 
 while [ $# -gt 0 ]; do
@@ -504,6 +558,42 @@ while [ $# -gt 0 ]; do
             add_after_backup_sql "${1#*=}"
             shift
             ;;
+        --after-target-sql)
+            need_value "$1" "$#"
+            add_after_target_sql "$2"
+            shift 2
+            ;;
+        --after-target-sql=*)
+            add_after_target_sql "${1#*=}"
+            shift
+            ;;
+        --concurrent-writer-sql)
+            need_value "$1" "$#"
+            add_concurrent_writer_sql "$2"
+            shift 2
+            ;;
+        --concurrent-writer-sql=*)
+            add_concurrent_writer_sql "${1#*=}"
+            shift
+            ;;
+        --concurrent-writer-interval)
+            need_value "$1" "$#"
+            CONCURRENT_WRITER_INTERVAL=$2
+            shift 2
+            ;;
+        --concurrent-writer-interval=*)
+            CONCURRENT_WRITER_INTERVAL=${1#*=}
+            shift
+            ;;
+        --concurrent-writer-max)
+            need_value "$1" "$#"
+            CONCURRENT_WRITER_MAX=$2
+            shift 2
+            ;;
+        --concurrent-writer-max=*)
+            CONCURRENT_WRITER_MAX=${1#*=}
+            shift
+            ;;
         -h|--help)
             usage
             exit 0
@@ -568,6 +658,25 @@ if [ "$SOURCE_FLAVOR" = pgrust ] || [ "$TARGET_FLAVOR" = pgrust ]; then
     fi
 elif [ "$EXPERIMENTAL_PGRUST" -eq 1 ]; then
     usage_error "--experimental-pgrust requires --source-flavor pgrust and/or --target-flavor pgrust"
+fi
+
+if [ "$CONCURRENT_WRITER_SQL_COUNT" -gt 0 ] || [ "$AFTER_TARGET_SQL_COUNT" -gt 0 ]; then
+    if [ "$EXPERIMENTAL_PGRUST" -ne 1 ]; then
+        usage_error "--concurrent-writer-sql/--after-target-sql are experimental and require --experimental-pgrust with a pgrust source/target"
+    fi
+fi
+if [ "$CONCURRENT_WRITER_SQL_COUNT" -gt 0 ] && [ -n "$BASEBACKUP_DIR" ]; then
+    usage_error "--concurrent-writer-sql requires a fresh pg_basebackup and cannot be combined with --basebackup"
+fi
+interval_re='^[0-9]+(\.[0-9]+)?$'
+if [[ ! "$CONCURRENT_WRITER_INTERVAL" =~ $interval_re ]]; then
+    usage_error "--concurrent-writer-interval must be a non-negative number of seconds, got '$CONCURRENT_WRITER_INTERVAL'"
+fi
+case "$CONCURRENT_WRITER_MAX" in
+    ''|*[!0-9]*) usage_error "--concurrent-writer-max must be a positive integer, got '$CONCURRENT_WRITER_MAX'" ;;
+esac
+if [ "$CONCURRENT_WRITER_MAX" -lt 1 ]; then
+    usage_error "--concurrent-writer-max must be >= 1"
 fi
 
 case "$SOURCE_PORT" in
@@ -888,6 +997,12 @@ if [ "$DRY_RUN" -eq 1 ]; then
     if [ "$AFTER_BACKUP_SQL_COUNT" -gt 0 ]; then
         info "dry-run: would run $AFTER_BACKUP_SQL_COUNT --after-backup-sql statement(s) on source (not run in dry-run)"
     fi
+    if [ "$CONCURRENT_WRITER_SQL_COUNT" -gt 0 ]; then
+        info "dry-run: would run $CONCURRENT_WRITER_SQL_COUNT concurrent writer SQL statement(s) in a loop during fresh pg_basebackup (interval=${CONCURRENT_WRITER_INTERVAL}s max=${CONCURRENT_WRITER_MAX}; not run in dry-run)"
+    fi
+    if [ "$AFTER_TARGET_SQL_COUNT" -gt 0 ]; then
+        info "dry-run: would run $AFTER_TARGET_SQL_COUNT --after-target-sql statement(s) on source after target capture (not run in dry-run)"
+    fi
     if [ "$SWITCH_WAL" -eq 1 ]; then
         info "dry-run: would call pg_switch_wal() and wait up to ${ARCHIVE_WAIT}s for archiving"
     fi
@@ -922,11 +1037,67 @@ stop_local_server() {
     SERVER_PID=""
 }
 
+stop_concurrent_writer() {
+    local i=0 rc=0
+    if [ -n "${WRITER_PID:-}" ]; then
+        if [ -n "${WRITER_STOP_FILE:-}" ]; then
+            : > "$WRITER_STOP_FILE" 2>/dev/null || true
+        fi
+        while kill -0 "$WRITER_PID" 2>/dev/null && [ "$i" -lt 100 ]; do
+            sleep 0.1
+            i=$((i + 1))
+        done
+        if kill -0 "$WRITER_PID" 2>/dev/null; then
+            kill -TERM "$WRITER_PID" 2>/dev/null || true
+            sleep 0.2
+        fi
+        if kill -0 "$WRITER_PID" 2>/dev/null; then
+            kill -KILL "$WRITER_PID" 2>/dev/null || true
+        fi
+        wait "$WRITER_PID" 2>/dev/null || rc=$?
+        WRITER_EXIT_STATUS=$rc
+        WRITER_PID=""
+    fi
+}
+
+start_concurrent_writer() {
+    local interval=$1
+    WRITER_STOP_FILE="$RUN_DIR/concurrent-writer.stop"
+    WRITER_STATUS_FILE="$RUN_DIR/concurrent-writer.status"
+    WRITER_COUNT_FILE="$RUN_DIR/concurrent-writer.count"
+    WRITER_LOG="$RUN_DIR/concurrent-writer.log"
+    rm -f -- "$WRITER_STOP_FILE" "$WRITER_STATUS_FILE" "$WRITER_COUNT_FILE.tmp" "$WRITER_COUNT_FILE"
+    printf '0\n' > "$WRITER_COUNT_FILE"
+    WRITER_EXIT_STATUS=0
+    (
+        iter=0
+        while [ ! -e "$WRITER_STOP_FILE" ] && [ "$iter" -lt "$CONCURRENT_WRITER_MAX" ]; do
+            j=0
+            while [ "$j" -lt "$CONCURRENT_WRITER_SQL_COUNT" ]; do
+                if ! source_psql -At -c "${CONCURRENT_WRITER_SQLS[$j]}" >/dev/null; then
+                    printf 'failed sql #%s\n' "$((j + 1))" > "$WRITER_STATUS_FILE.tmp"
+                    mv -- "$WRITER_STATUS_FILE.tmp" "$WRITER_STATUS_FILE"
+                    exit 1
+                fi
+                j=$((j + 1))
+            done
+            iter=$((iter + 1))
+            printf '%s\n' "$iter" > "$WRITER_COUNT_FILE.tmp"
+            mv -- "$WRITER_COUNT_FILE.tmp" "$WRITER_COUNT_FILE"
+            sleep "$interval"
+        done
+        printf 'ok\n' > "$WRITER_STATUS_FILE.tmp"
+        mv -- "$WRITER_STATUS_FILE.tmp" "$WRITER_STATUS_FILE"
+    ) >"$WRITER_LOG" 2>&1 &
+    WRITER_PID=$!
+}
+
 # shellcheck disable=SC2329
 cleanup() {
     local status=$?
     trap - EXIT INT TERM
     set +e
+    stop_concurrent_writer
     stop_local_server
     if [ -n "${RUN_DIR:-}" ]; then
         if [ "$KEEP" -eq 1 ]; then
@@ -958,12 +1129,60 @@ if [ -n "$BASEBACKUP_DIR" ]; then
     fi
 else
     BASEBACKUP_START=$(date +%s)
+    WRITER_COUNT_BEFORE=0
+    if [ "$CONCURRENT_WRITER_SQL_COUNT" -gt 0 ]; then
+        info "starting concurrent writer loop on source (${CONCURRENT_WRITER_SQL_COUNT} SQL statement(s), interval=${CONCURRENT_WRITER_INTERVAL}s, max=${CONCURRENT_WRITER_MAX})"
+        start_concurrent_writer "$CONCURRENT_WRITER_INTERVAL"
+        wait_i=0
+        while [ "$wait_i" -lt 1000 ]; do
+            if [ -f "$WRITER_STATUS_FILE" ]; then
+                writer_status=$(cat "$WRITER_STATUS_FILE" 2>/dev/null || true)
+                if [ "$writer_status" != ok ]; then
+                    stop_concurrent_writer
+                    tail -n 40 "$WRITER_LOG" >&2 || true
+                    die "concurrent writer failed before pg_basebackup ($writer_status)"
+                fi
+            fi
+            writer_count_now=$(cat "$WRITER_COUNT_FILE" 2>/dev/null || printf '0')
+            case "$writer_count_now" in
+                ''|*[!0-9]*) writer_count_now=0 ;;
+            esac
+            if [ "$writer_count_now" -ge 1 ]; then
+                break
+            fi
+            sleep 0.01
+            wait_i=$((wait_i + 1))
+        done
+        if [ "$writer_count_now" -lt 1 ]; then
+            stop_concurrent_writer
+            tail -n 40 "$WRITER_LOG" >&2 || true
+            die "concurrent writer did not commit any row before pg_basebackup"
+        fi
+        WRITER_COUNT_BEFORE=$writer_count_now
+        info "concurrent writer committed $WRITER_COUNT_BEFORE iteration(s) before pg_basebackup started"
+    fi
     info "running pg_basebackup from $SOURCE_HOST:$SOURCE_PORT (streaming WAL)"
     if ! "$PG_BASEBACKUP_BIN" -h "$SOURCE_HOST" -p "$SOURCE_PORT" -U "$SOURCE_USER" \
             -w -D "$DATA_DIR" -X stream -c fast; then
         die "pg_basebackup failed"
     fi
     BASEBACKUP_END=$(date +%s)
+    if [ "$CONCURRENT_WRITER_SQL_COUNT" -gt 0 ]; then
+        stop_concurrent_writer
+        writer_status=$(cat "$WRITER_STATUS_FILE" 2>/dev/null || true)
+        if [ "${WRITER_EXIT_STATUS:-0}" -ne 0 ] || [ "$writer_status" != ok ]; then
+            tail -n 40 "$WRITER_LOG" >&2 || true
+            die "concurrent writer failed during pg_basebackup (exit=${WRITER_EXIT_STATUS:-0} status='${writer_status:-missing}')"
+        fi
+        WRITER_COUNT_AFTER=$(cat "$WRITER_COUNT_FILE" 2>/dev/null || printf '0')
+        case "$WRITER_COUNT_AFTER" in
+            ''|*[!0-9]*) WRITER_COUNT_AFTER=0 ;;
+        esac
+        if [ "$WRITER_COUNT_AFTER" -le "$WRITER_COUNT_BEFORE" ]; then
+            die "concurrent writer made no committed progress during pg_basebackup (before=$WRITER_COUNT_BEFORE after=$WRITER_COUNT_AFTER); cannot claim concurrent-write coverage"
+        fi
+        info "concurrent writer committed $((WRITER_COUNT_AFTER - WRITER_COUNT_BEFORE)) iteration(s) during pg_basebackup (total=$WRITER_COUNT_AFTER)"
+    fi
     info "pg_basebackup complete in $((BASEBACKUP_END - BASEBACKUP_START))s"
 fi
 chmod 700 "$DATA_DIR" || true
@@ -998,6 +1217,16 @@ if [ "$TARGET_TIME" = now ]; then
     fi
     info "wrote post-target marker transaction on source so recovery can stop at captured time"
 fi
+
+i=0
+while [ "$i" -lt "$AFTER_TARGET_SQL_COUNT" ]; do
+    sql=${AFTER_TARGET_SQLS[$i]}
+    if ! source_psql -At -c "$sql" >/dev/null; then
+        die "--after-target-sql #$((i + 1)) failed on source"
+    fi
+    info "executed --after-target-sql #$((i + 1)) on source"
+    i=$((i + 1))
+done
 
 if [ "$SWITCH_WAL" -eq 1 ]; then
     if ! OLD_WAL=$(source_psql -At -c "SELECT pg_walfile_name(pg_current_wal_lsn())"); then
@@ -1232,6 +1461,6 @@ else
     TARGET_DESC="time:$TARGET_TIME"
 fi
 info "recovered_server=$RECOVERED_VERSION"
-info "PITR_DRILL_OK source_flavor=$SOURCE_FLAVOR target_flavor=$TARGET_FLAVOR source=$SOURCE_HOST:$SOURCE_PORT/$SOURCE_DB basebackup=$(if [ -n "$BASEBACKUP_DIR" ]; then printf existing; else printf fresh; fi) target=$TARGET_DESC verify_db=$VERIFY_DB tables=$TABLE_COUNT verify_sql=$VERIFY_SQL_COUNT recovery_seconds=$RECOVERY_SECONDS total_seconds=$DRILL_SECONDS"
+info "PITR_DRILL_OK source_flavor=$SOURCE_FLAVOR target_flavor=$TARGET_FLAVOR source=$SOURCE_HOST:$SOURCE_PORT/$SOURCE_DB basebackup=$(if [ -n "$BASEBACKUP_DIR" ]; then printf existing; else printf fresh; fi) target=$TARGET_DESC verify_db=$VERIFY_DB tables=$TABLE_COUNT verify_sql=$VERIFY_SQL_COUNT concurrent_writer=$CONCURRENT_WRITER_SQL_COUNT after_target_sql=$AFTER_TARGET_SQL_COUNT recovery_seconds=$RECOVERY_SECONDS total_seconds=$DRILL_SECONDS"
 
 exit 0

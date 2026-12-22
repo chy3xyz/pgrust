@@ -1,15 +1,17 @@
 # Experimental pgrust PITR/basebackup live results (W43)
 
-Status: W43 deliverable plus W111 self-restore addendum (2026-12-22). Live
-Linux **aarch64** container attempt of the gated experimental pgrust
-PITR/basebackup path in
+Status: W43 deliverable plus W111 self-restore, W116 repeatable-mode, and W119
+concurrent-writer/columnar addenda (2026-12-22). Live Linux **aarch64**
+container attempt of the gated experimental pgrust PITR/basebackup path in
 `scripts/ops/pitr_drill.sh --source-flavor pgrust --experimental-pgrust`,
 using the W42 fast-profile pgrust binaries
 (`/Users/nx3/ws_outrepo/pgrust-linux-artifacts/fast-profile/`) as the source
 and official PostgreSQL 18.7 tools as backup/verify client and disposable
 restore target. W111 (below) extends the same script with an explicit pgrust
-restore target and records one experimental pgrust self-restore drill; it
-likewise is not production evidence.
+restore target and records one experimental pgrust self-restore drill; W116
+adds the repeatable `self-pitr` harness mode and negatives; W119 adds
+concurrent-writer-during-basebackup and `pgrcolumnar`-table scenarios. These
+likewise are not production evidence.
 
 Result after one minimal harness-only fix to `scripts/ops/pitr_drill.sh`:
 **PASS** for the experimental cross-check on this single Linux build/host. This
@@ -772,9 +774,13 @@ script-lint` are clean.
   does not install official PG18 tools, and this path is explicitly
   experimental. The workflow comment documents the opt-in command; an
   opt-in container job or scheduled experimental lane remains future work.
+- **W119 follow-up:** concurrent-writer-during-basebackup and small
+  `pgrcolumnar` scenarios are covered in the W119 addendum below; larger
+  scale/DDL/multi-tablespace/by-reference columnar/offsite gaps remain open.
 - Still **not production PITR evidence**: one Linux arm64 fast-profile artifact
   and one tiny heap table per sub-drill; no concurrent writes during
-  basebackup, large databases/archives, multiple databases/schemas/
+  basebackup (addressed for a small window by W119 below), large databases/
+  archives, multiple databases/schemas/
   tablespaces/extensions, sequences/DDL during backup, `pgrcolumnar` tables,
   multiple promotions/timeline-history restores, archive retention/pruning,
   archive backlog monitoring, offsite/encryption, ENOSPC/EIO/fsync/power loss,
@@ -793,11 +799,164 @@ capturing reports/logs/evidence outside the repository at
 were installed, host `~/.cargo` was never mounted, and the main repository was
 not touched.
 
+## W119 addendum — concurrent writer during basebackup and pgrcolumnar PITR (2026-12-22)
+
+Status: W119 extends the experimental `self-pitr` drill to cover a **bounded
+concurrent writer during fresh `pg_basebackup`** and a **`pgrcolumnar` table
+with DML/update/delete/flush/compaction**, then live-validated both on the W109
+current Linux **aarch64** artifact (`7b966c5883`) in Docker `postgres:18` with
+official PostgreSQL 18.7 tools. Result: **PASS** for both new scenarios plus
+the existing time-now/LSN/negative cases; **no pgrust Rust source change was
+required and no pgrust blocker was hit** in these scenarios. This remains one
+small-scale experimental artifact/run, not production PITR evidence.
+
+### Harness additions
+
+- `scripts/ops/pitr_drill.sh` now accepts experimental options (all require
+  `--experimental-pgrust`):
+  - `--concurrent-writer-sql SQL` (repeatable), `--concurrent-writer-interval
+    SECONDS` (default `0.02`), and `--concurrent-writer-max N` (default
+    `200`): runs SQL on the source in a background commit loop while a fresh
+    `pg_basebackup` runs, stops the loop before `--after-backup-sql`, and fails
+    honestly if the loop errors or commits no iteration during `pg_basebackup`.
+    Rejected with `--basebackup` (no fresh base backup to overlap).
+  - `--after-target-sql SQL` (repeatable): runs on the source after the
+    recovery target is captured (for `--target-time now`, after the
+    post-target marker transaction) so rows written by it must be excluded by
+    recovery.
+  - `PITR_DRILL_OK` now reports `concurrent_writer=<n>` and
+    `after_target_sql=<n>`; `--dry-run` reports the planned writer/target SQL.
+- `scripts/ci/live-pgrust-drills.sh --modes self-pitr --experimental-pgrust-pitr`
+  now also runs:
+  1. **Concurrent writer during basebackup:** seed two heap rows, run a
+     background writer inserting `during-basebackup` rows through a fresh
+     basebackup, then `--after-backup-sql` inserts one `after-backup` row and
+     records the pre-target count in a control table, and `--after-target-sql`
+     inserts one `after-target` row. Recovery asserts total rows equal the
+     recorded pre-target count, all `during-basebackup` rows are present, the
+     `after-backup` row is present, the `after-target` row is absent, and ids
+     are contiguous (no lost/duplicated committed row).
+  2. **`pgrcolumnar` table PITR:** registers `pgrcolumnar`, creates a columnar
+     table, inserts/updates/deletes rows, flushes twice with `pgrc_flush`,
+     runs `pgrc_compact(..., 'concat')`, then backs up and recovers to
+     `--target-time now` with one post-backup insert and one post-target insert;
+     recovery asserts 5 rows, `sum(val)=42.0`, deleted row absent, post-backup
+     row present, post-target row absent, and `pgrcolumnar` present in `pg_am`.
+- `scripts/ops/test_pitr_drill.sh` now runs **38 cases** (was 29): added help,
+  experimental-gating, `--basebackup` incompatibility, interval/max validation,
+  dry-run reporting, and stub writer-failure paths.
+
+### Live validation (W109 artifact, Linux arm64 Docker)
+
+Environment:
+
+| Item | Value |
+|---|---|
+| Date (UTC) | 2026-12-22T18:42:07Z–18:42:42Z (harness JSON duration 35s) |
+| Host / container | macOS arm64 Docker, `postgres:18` image `sha256:5bf055c7e002b432aea71501b03b09c53097f68e4456a87529efb48637fae579` (Debian 13 trixie), non-root `postgres`, aarch64 |
+| pgrust artifact | `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w109-current/bin` mounted read-only at `/art` (`pgrust 0.4-beta (PostgreSQL 18.6 compatible)`, built from `7b966c5883`); `postgres` `5cf8d182a00befe1704ffe7abda41149ece188e28d50953873f2b104ad365370`, `initdb` `3466cc16ca00930acc2ceeb735a82e379f1f61ff1c0490405ccb58cabbdf18e6`, `psql` `24fb963ceb13d43aa4ea80cbcef4afb7f383531b71e1487d5f8a19a95f5dc876` |
+| Official PG18 tools | `/usr/lib/postgresql/18/bin` (`pg_basebackup`, `pg_verifybackup`, `postgres`, `psql` 18.7 Debian 18.7-1.pgdg13+5) |
+| Repository state | worktree `/Users/nx3/ws_outrepo/pgrust-wt/w119-pitr-concurrent-columnar`, branch `swarm/w119-pitr-concurrent-columnar` (base `7b6c4dd536`), including W119 harness/test/doc edits |
+| Evidence outside repo | `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w119-pitr/` (`env.txt`, reports, JSON, console logs, kept run directory with every sub-drill log) |
+
+Command in the container (repo and artifact mounted read-only, reports in
+`/out`):
+
+```bash
+bash /repo/scripts/ci/live-pgrust-drills.sh \
+  --bin-dir /art --pg-bin /usr/lib/postgresql/18/bin \
+  --modes self-pitr --experimental-pgrust-pitr \
+  --timeout 60 --keep \
+  --report /out/self-pitr-report.md --json-report /out/self-pitr-report.json
+```
+
+Result: **exit 0**, JSON `status=PASS`, 4 PASS / 0 FAIL / 0 SKIP, duration 35s
+(`self-pitr` step 33s). Step detail: `fresh time-now rows=3;
+reused-basebackup target-lsn rows=2; concurrent-writer-during-basebackup
+fresh time-now with post-target row excluded; pgrcolumnar table
+DML/flush/concat-compaction time-now rows=5 with post-target row excluded;
+negatives exited 1 as expected ... (NOT production evidence)`.
+
+Exact sub-log highlights (kept run directory copied to
+`/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w119-pitr/self-pitr-rundir/`):
+
+```text
+self-pitr-concurrent.log:
+  starting concurrent writer loop on source (1 SQL statement(s), interval=0.02s, max=200)
+  concurrent writer committed 1 iteration(s) before pg_basebackup started
+  running pg_basebackup from .../source-socket:22112 (streaming WAL)
+  concurrent writer committed 35 iteration(s) during pg_basebackup (total=36)
+  pg_basebackup complete in 1s
+  pg_verifybackup OK
+  executed --after-backup-sql #1 on source
+  captured --target-time now as 2026-12-22 18:42:22.488933+00 (source clock)
+  wrote post-target marker transaction on source so recovery can stop at captured time
+  executed --after-target-sql #1 on source
+  recovery promoted after 1s (pg_is_in_recovery=false)
+  table public.self_pitr_concurrent: rows=39 (no --expect-rows assertion)
+  --verify-sql #1..#5: OK
+  PITR_DRILL_OK source_flavor=pgrust target_flavor=pgrust ... basebackup=fresh target=time:2026-12-22 18:42:22.488933+00 verify_db=postgres tables=1 verify_sql=5 concurrent_writer=1 after_target_sql=1 recovery_seconds=1 total_seconds=1
+  # 39 rows = 2 seed + 36 writer commits (1 before + 35 during basebackup) + 1 after-backup; post-target row excluded
+
+self-pitr-columnar.log:
+  running pg_basebackup ... pg_basebackup complete in 1s
+  pg_verifybackup OK
+  executed --after-backup-sql #1 on source
+  captured --target-time now as 2026-12-22 18:42:25.692930+00 (source clock)
+  wrote post-target marker transaction on source so recovery can stop at captured time
+  executed --after-target-sql #1 on source
+  recovery promoted after 2s (pg_is_in_recovery=false)
+  table public.self_pitr_columnar: rows=5 (expected OK)
+  --verify-sql #1..#5: OK
+  PITR_DRILL_OK source_flavor=pgrust target_flavor=pgrust ... basebackup=fresh target=time:2026-12-22 18:42:25.692930+00 verify_db=postgres tables=1 verify_sql=5 concurrent_writer=0 after_target_sql=1 recovery_seconds=2 total_seconds=2
+  # pgrcolumnar source had insert/update/delete + pgrc_flush x2 + pgrc_compact('concat');
+  # recovered 5 rows, sum(val)=42.0, deleted id=3 absent, after-backup id=6 present, after-target id=7 absent, pg_am has pgrcolumnar
+```
+
+Gating/dry-run/offline checks on the same container/artifact:
+
+- `--modes self-pitr` **without** `--experimental-pgrust-pitr`: exit 0,
+  `SKIP` detail `pgrust self-PITR path gated by pitr_drill.sh (exit 3)` (never
+  drill PASS).
+- `--modes self-pitr --experimental-pgrust-pitr --dry-run`: exit 0, planned
+  `self-pitr` step `SKIP` listing the new concurrent-writer and pgrcolumnar
+  scenarios; `self_pitr_pg_tools_ok=true`.
+- `scripts/ops/test_pitr_drill.sh` passed **38/38** cases both on the macOS
+  host and inside the Linux container; `bash -n` and `shellcheck` clean.
+
+### Findings, non-blockers, and remaining gaps (W119)
+
+- **No pgrust blocker found for these small scenarios; no Rust fix needed.**
+  Default `pgrust.pgrc_parts_in_wal=bytes` meant columnar parts were carried in
+  WAL/base backup and stock PG18 `pg_basebackup`/`pg_verifybackup` handled the
+  small columnar table; pgrust self-restore recovered catalog AM, rows, and
+  tombstones/compaction output correctly.
+- **Not tested by W119:** `pgrust.pgrc_archive_parts=on` by-reference
+  (`FILE_REF`/spool/`.pgrc` archive) PITR path, large columnar tables or
+  multi-part/background compaction, concurrent columnar DML/compaction, WALGEN
+  missing-generation negatives, concurrent writer rollbacks/errors/high write
+  volume, multiple databases/schemas/tablespaces/extensions/large objects/
+  sequences/DDL during backup/long-running transactions, multiple
+  promotions/timeline history, archive retention/pruning/backlog monitoring,
+  ENOSPC/EIO/fsync/power loss, offsite/encryption, x86_64/release builds, CI
+  wiring, and RTO/RPO policy. Archive-command failure is covered by W116.
+- **Still not production PITR evidence.** Native PostgreSQL 18 remains the
+  supported PITR path; pgrust is `v0.4-beta` and this `self-pitr` mode remains
+  gated/experimental and not wired into `live-smoke` or PR gates.
+
+### W119 cleanup
+
+The `w119-pitr` container and all `/tmp` state inside it were removed after
+capturing evidence at
+`/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w119-pitr/`; no host packages
+were installed, host `~/.cargo` was never mounted, and the main repository was
+not touched.
+
 ## Related documents
 
-- `scripts/ops/pitr_drill.sh` (harness fix in W43 and pgrust target in W111)
-- `scripts/ops/test_pitr_drill.sh` (W111 offline tests, extended by W116)
-- `scripts/ci/live-pgrust-drills.sh` (live harness; W116 `self-pitr` mode)
+- `scripts/ops/pitr_drill.sh` (harness fix in W43, pgrust target in W111, concurrent-writer/after-target options in W119)
+- `scripts/ops/test_pitr_drill.sh` (W111 offline tests, extended by W116 and W119 to 38 cases)
+- `scripts/ci/live-pgrust-drills.sh` (live harness; W116 `self-pitr` mode, W119 concurrent-writer and pgrcolumnar scenarios)
 - `docs/runbooks/backup-restore-pitr.md`
 - `docs/production/GOALS.md` (G1, G7)
 - `docs/production/linux-build-live-results.md`

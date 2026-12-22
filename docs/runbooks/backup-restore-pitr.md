@@ -88,7 +88,7 @@ Details and caveats:
 | `scripts/ops/restore_drill.sh` (`--mode local`) | `initdb`, `postgres`, `pg_restore`, `psql` | Official PostgreSQL 18 server+client tools via `PG_BIN`/`--pg-bin` or `PATH`; major 18 is enforced |
 | `scripts/ops/restore_drill.sh` (`--mode docker`) | Docker CLI and a locally present `postgres:18` image | The image must be pre-pulled/preloaded; the script never pulls images |
 | `scripts/ops/pitr_drill.sh` | `pg_basebackup`, `pg_verifybackup`, `psql`; native target also `postgres`; pgrust target uses pgrust `postgres` (optional `psql`) and share tree via `--target-pg-bin`/`--target-pgrust-sharedir` | Official PostgreSQL 18 tools via `PG_BIN`/`--pg-bin` or `PATH` for backup/verify/client; major 18 is enforced for native and pgrust target binaries |
-| `scripts/ci/live-pgrust-drills.sh --modes self-pitr --experimental-pgrust-pitr` | Built pgrust `postgres`/`initdb`/`psql` + share tree; official PG18 `pg_basebackup`, `pg_verifybackup`, `psql` | Experimental repeatable self-PITR harness; requires `--bin-dir` (artifact) and `--pg-bin`/`PG_BIN` (or PG18 tools on `PATH`); default without `--experimental-pgrust-pitr` only checks the gate and SKIPs, and missing PG18 tools SKIP the experimental step with an explicit reason |
+| `scripts/ci/live-pgrust-drills.sh --modes self-pitr --experimental-pgrust-pitr` | Built pgrust `postgres`/`initdb`/`psql` + share tree; official PG18 `pg_basebackup`, `pg_verifybackup`, `psql` | Experimental repeatable self-PITR harness (W119 adds concurrent-writer-during-basebackup and `pgrcolumnar` DML/flush/compaction scenarios); requires `--bin-dir` (artifact) and `--pg-bin`/`PG_BIN` (or PG18 tools on `PATH`); default without `--experimental-pgrust-pitr` only checks the gate and SKIPs, and missing PG18 tools SKIP the experimental step with an explicit reason |
 
 Common prerequisites: bash (the scripts are compatible with bash 3.2+), standard
 POSIX utilities (`find`, `awk`, `sed`, `mktemp`, `date`, `cp`, `rm`), and either
@@ -619,6 +619,16 @@ Target-time/target-LSN semantics and source mutations:
   base backup and before recovery to generate post-backup workload/WAL. It
   mutates the source and is skipped in `--dry-run`; use only on a test or
   explicitly approved drill source.
+- `--concurrent-writer-sql SQL` (repeatable; experimental, requires
+  `--experimental-pgrust` and a fresh base backup, not `--basebackup`) runs SQL
+  on the source in a background commit loop while `pg_basebackup` runs, then
+  stops before `--after-backup-sql`. `--concurrent-writer-interval SECONDS`
+  (default `0.02`) and `--concurrent-writer-max N` (default `200`) bound the
+  loop. The drill fails if the writer errors or commits no iteration during
+  the base backup. `--after-target-sql SQL` (repeatable; also experimental)
+  runs after the recovery target is captured (for `--target-time now`, after
+  the post-target marker transaction) so its rows must be excluded by recovery.
+  Both mutate the source and are skipped in `--dry-run`.
 - `--switch-wal` calls `pg_switch_wal()` on the source after the post-backup
   SQL and waits up to `--archive-wait SECONDS` (default 60) for the completed
   segment to appear in `--wal-archive`. It mutates the source (WAL switch).
@@ -681,20 +691,25 @@ Gating and SKIP behavior:
   pgrust restore target.
 - When available, the mode runs: (1) fresh basebackup + `--target-time now`
   with post-backup insert and verification; (2) reused basebackup +
-  `--target-lsn`; (3) a missing-segment negative (removes the target WAL
-  segment from a copied archive; recovery must fail, exit 1); (4) an
-  early-target negative (`--target-time '2000-01-01 00:00:00+00'`; promotion
-  alone is not success, so the strict row assertion must fail, exit 1); and
-  (5) a failing-archive negative (`archive_command=false`, `--archive-wait 2`;
-  wait timeout exits 1). Any unexpected success or wrong exit code is a FAIL.
+  `--target-lsn`; (3) concurrent-writer-during-basebackup on a fresh basebackup
+  (bounded writer loop inserts committed rows during `pg_basebackup`, then
+  post-backup and post-target rows are checked for inclusion/exclusion); (4)
+  a `pgrcolumnar` table with insert/update/delete, `pgrc_flush`,
+  `pgrc_compact(..., 'concat')`, post-backup/post-target rows and PITR row/AM
+  assertions; (5) a missing-segment negative (removes the target WAL segment
+  from a copied archive; recovery must fail, exit 1); (6) an early-target
+  negative (`--target-time '2000-01-01 00:00:00+00'`; promotion alone is not
+  success, so the strict row assertion must fail, exit 1); and (7) a
+  failing-archive negative (`archive_command=false`, `--archive-wait 2`; wait
+  timeout exits 1). Any unexpected success or wrong exit code is a FAIL.
 - The mode is **experimental and not production evidence**. It is intentionally
   not wired into the weekly `live-smoke` workflow or PR mandatory gates (the
   `ubuntu-24.04` job does not install official PG18 tools); run it locally or
   in an explicit `postgres:18` container with a built artifact. Offline
-  `scripts/ops/test_pitr_drill.sh` covers 29 option/validation/stub-failure
-  cases including missing/empty archive validation and unsupported flags.
-  W116 live results are recorded in
-  `docs/production/pitr-pgrust-live-results.md`.
+  `scripts/ops/test_pitr_drill.sh` covers 38 option/validation/stub-failure
+  cases including missing/empty archive validation, concurrent-writer
+  gating/validation/stub failure, and unsupported flags. W116 and W119 live
+  results are recorded in `docs/production/pitr-pgrust-live-results.md`.
 
 ### 5.3 pgrust-specific PITR path is gated
 
@@ -721,9 +736,11 @@ Both the pgrust source and pgrust target paths are gated:
   self-pitr --experimental-pgrust-pitr` harness mode and passed it live on
   another Linux arm64 fast-profile artifact (W109), including `--target-time
   now`, reused-basebackup `--target-lsn`, and archive-failure/missing-segment/
-  early-target negatives (exit 1 as expected). See
-  `docs/production/pitr-pgrust-live-results.md`. These are experimental
-  results, not production PITR evidence.
+  early-target negatives (exit 1 as expected); W119 added concurrent-writer
+  during fresh `pg_basebackup` and `pgrcolumnar` DML/flush/concat-compaction
+  PITR scenarios and passed them live on the same W109 artifact (no pgrust
+  Rust change needed). See `docs/production/pitr-pgrust-live-results.md`. These
+  are experimental small-scale results, not production PITR evidence.
 - If the source reports a pgrust server version while `--source-flavor native`
   is selected, the script refuses to proceed. Point at a native PostgreSQL 18
   source for the reference drill, or use the explicitly gated experimental
@@ -736,11 +753,15 @@ Both the pgrust source and pgrust target paths are gated:
 For the current wedge (pgrust as read-only analytical replica/query engine with
 native PostgreSQL 18 as source of truth), run PITR drills against the native
 PostgreSQL 18 primary. Do not claim production pgrust PITR or self-restore
-capability based on the experimental cross-check/self-restore drills; scale,
-concurrent writes, columnar/PITR, fsync/power loss, offsite/encryption,
-archive retention/backlog monitoring, supported native tooling, and scheduled
-CI drills remain open. The `self-pitr` harness mode covers the tiny-table
-happy path and archive-failure/missing-segment/early-target negatives only.
+capability based on the experimental cross-check/self-restore drills; larger
+scale, multiple databases/schemas/tablespaces/extensions/large objects/DDL
+during backup/long transactions, columnar by-reference/archive-parts paths,
+high-volume/concurrent columnar DML/compaction, fsync/power loss,
+offsite/encryption, archive retention/backlog monitoring, supported native
+tooling, and scheduled CI drills remain open. The `self-pitr` harness mode
+covers only small-table heap time/LSN, a small concurrent-writer window, a
+small `pgrcolumnar` DML/flush/compaction table, and the
+archive-failure/missing-segment/early-target negatives.
 
 ### 5.4 Production PITR recovery outline
 
@@ -1003,12 +1024,16 @@ Rules for every branch:
   and `--target-lsn` drill; W116 added a repeatable experimental
   `live-pgrust-drills.sh --modes self-pitr` harness mode and passed it live on
   a W109 Linux arm64 artifact, including archive-failure, missing-segment, and
-  target-before-backup negatives (`docs/production/pitr-pgrust-live-results.md`).
-  Those remain experimental tiny-table runs, not production PITR readiness or
-  scale/concurrent-write/columnar/fsync/offsite validation, and the mode is not
-  wired into the weekly CI job. pgrust v0.4-beta is not recommended as a
-  production primary; keep native PostgreSQL 18 as source of truth for data
-  you cannot afford to lose.
+  target-before-backup negatives; W119 extended `pitr_drill.sh` with
+  experimental `--concurrent-writer-sql`/`--after-target-sql` options and added
+  concurrent-writer-during-basebackup and small `pgrcolumnar`
+  DML/flush/compaction PITR scenarios, live-passing on the same artifact
+  (`docs/production/pitr-pgrust-live-results.md`). Those remain experimental
+  small-scale runs, not production PITR readiness or
+  scale/multi-database/tablespace/DDL/columnar-by-reference/fsync/offsite
+  validation, and the mode is not wired into the weekly CI job. pgrust
+  v0.4-beta is not recommended as a production primary; keep native
+  PostgreSQL 18 as source of truth for data you cannot afford to lose.
 - **Logical dump/restore compatibility caveats.** `restore_drill.sh` targets a
   fresh official PostgreSQL 18 cluster and runs `pg_restore --exit-on-error
   --no-owner --no-privileges --no-tablespaces`. Source roles, ownership, and
@@ -1048,8 +1073,9 @@ Rules for every branch:
   database's timestamped naming pattern.
 - **Drills are disposable-target tools, not production failover.** Neither
   `restore_drill.sh` nor `pitr_drill.sh` modifies production data by design
-  (except explicitly requested `--after-backup-sql`, `--switch-wal`, and
-  `--target-time now` on the source in `pitr_drill.sh`). Follow the production
+  (except explicitly requested `--after-backup-sql`, `--after-target-sql`,
+  `--concurrent-writer-sql`, `--switch-wal`, and `--target-time now` on the
+  source in `pitr_drill.sh`). Follow the production
   recovery outline in Section 5.4 with change approval for real incidents.
 - **Tooling environment.** The scripts require bash 3.2+ and either
   `sha256sum` or `shasum`; official PostgreSQL 18 binary major version is

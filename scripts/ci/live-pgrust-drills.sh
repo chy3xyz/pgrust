@@ -20,8 +20,10 @@
 #   self-pitr        experimental pgrust source -> pgrust target self-restore PITR;
 #                    default is an explicit SKIP after checking the target gate
 #                    exits 3; --experimental-pgrust-pitr opts into the
-#                    experimental drill plus archive-failure/missing-segment/
-#                    early-target negatives (not production evidence)
+#                    experimental drill plus concurrent-writer-during-basebackup
+#                    and pgrcolumnar-table scenarios and archive-failure/
+#                    missing-segment/early-target negatives (not production
+#                    evidence)
 #   supervisor       deploy/supervisor/pgrust-supervisor.sh --check only
 #   soak             explicitly SKIPped: long connection/RSS soak is not a
 #                    cheap smoke check; use scripts/soak/connection_soak.sh
@@ -167,8 +169,9 @@ Options:
                           `pitr` runs a pgrust-source cross-check into a
                           native PG18 target; `self-pitr` runs a pgrust
                           source -> pgrust target self-restore drill plus
-                          archive-failure/missing-segment/early-target
-                          negatives. Not production evidence.
+                          concurrent-writer-during-basebackup and pgrcolumnar
+                          table scenarios and archive-failure/missing-segment/
+                          early-target negatives. Not production evidence.
   --report FILE           Markdown report path (default:
                           $PGRUST_LIVE_REPORT, else $GITHUB_STEP_SUMMARY with
                           append mode when set, else
@@ -1693,6 +1696,7 @@ step_self_pitr() {
     local wal_now="$sp_root/wal-now"
     local lsn_base="$sp_root/lsn-basebackup"
     local src_port="" target_port="" early_port="" fail_port="" fail_target_port=""
+    local conc_port="" col_port=""
     local rc=0 out="" old_wal="" target_wal="" target_lsn=""
     local neg_timeout="$TIMEOUT"
     if [ "$neg_timeout" -gt 20 ]; then
@@ -1894,6 +1898,97 @@ step_self_pitr() {
         return 1
     fi
 
+    # --- Scenario 3: concurrent writes during fresh pg_basebackup ---
+    if ! out=$(PGCONNECT_TIMEOUT=5 "$PSQL_BIN" -X -q -v ON_ERROR_STOP=1 \
+            -h "$src_sock" -p "$src_port" -U postgres -d postgres \
+            -c "CREATE TABLE public.self_pitr_concurrent (id bigint PRIMARY KEY, note text NOT NULL); INSERT INTO public.self_pitr_concurrent (id, note) VALUES (1, 'seed-1'), (2, 'seed-2'); CREATE TABLE public.self_pitr_concurrent_control (name text PRIMARY KEY, value bigint NOT NULL);" 2>&1); then
+        tail -n 40 "$src_log" >&2 || true
+        CURRENT_DETAIL="experimental self-PITR concurrent-writer source seed failed: $(one_line "$out")"
+        return 1
+    fi
+    if ! conc_port=$(choose_other_port "$src_port" "${RESTORE_PORT:-}"); then
+        CURRENT_DETAIL="could not choose a free port for experimental self-PITR concurrent-writer target"
+        return 1
+    fi
+    rc=0
+    bash "$PITR_SCRIPT" --pg-bin "$SELF_PITR_PG_BIN" \
+        --source-host "$src_sock" --source-port "$src_port" \
+        --source-user postgres --source-db postgres \
+        --source-flavor pgrust --target-flavor pgrust --experimental-pgrust \
+        --target-pg-bin "$BIN_DIR" --target-pgrust-sharedir "$SHARE_DIR" \
+        --wal-archive "$wal_now" \
+        --concurrent-writer-sql "INSERT INTO public.self_pitr_concurrent (id, note) SELECT coalesce(max(id), 0) + 1, 'during-basebackup' FROM public.self_pitr_concurrent;" \
+        --concurrent-writer-interval 0.02 --concurrent-writer-max 200 \
+        --after-backup-sql "INSERT INTO public.self_pitr_concurrent (id, note) SELECT coalesce(max(id), 0) + 1, 'after-backup' FROM public.self_pitr_concurrent; INSERT INTO public.self_pitr_concurrent_control (name, value) SELECT 'pre_target_rows', count(*) FROM public.self_pitr_concurrent;" \
+        --after-target-sql "INSERT INTO public.self_pitr_concurrent (id, note) SELECT coalesce(max(id), 0) + 1, 'after-target' FROM public.self_pitr_concurrent;" \
+        --switch-wal --archive-wait "$TIMEOUT" --target-time now \
+        --table public.self_pitr_concurrent \
+        --verify-sql "SELECT (SELECT count(*) FROM public.self_pitr_concurrent) = (SELECT value FROM public.self_pitr_concurrent_control WHERE name = 'pre_target_rows')" \
+        --verify-sql "SELECT count(*) = 0 FROM public.self_pitr_concurrent WHERE note = 'after-target'" \
+        --verify-sql "SELECT count(*) >= 1 FROM public.self_pitr_concurrent WHERE note = 'during-basebackup'" \
+        --verify-sql "SELECT count(*) = 1 FROM public.self_pitr_concurrent WHERE note = 'after-backup'" \
+        --verify-sql "SELECT count(*) = max(id) - min(id) + 1 FROM public.self_pitr_concurrent" \
+        --port "$conc_port" --timeout "$TIMEOUT" \
+        >"$sp_root/self-pitr-concurrent.log" 2>&1 || rc=$?
+    if [ "$rc" -ne 0 ]; then
+        tail -n 80 "$sp_root/self-pitr-concurrent.log" >&2 || true
+        CURRENT_DETAIL="experimental pgrust self-PITR concurrent-writer-during-basebackup scenario failed (rc=$rc; log: $sp_root/self-pitr-concurrent.log)"
+        return 1
+    fi
+    if ! grep -q 'PITR_DRILL_OK source_flavor=pgrust target_flavor=pgrust' "$sp_root/self-pitr-concurrent.log" || \
+            ! grep -q 'basebackup=fresh' "$sp_root/self-pitr-concurrent.log" || \
+            ! grep -q 'concurrent_writer=1' "$sp_root/self-pitr-concurrent.log" || \
+            ! grep -q 'concurrent writer committed .* during pg_basebackup' "$sp_root/self-pitr-concurrent.log" || \
+            ! grep -q 'pg_verifybackup OK' "$sp_root/self-pitr-concurrent.log"; then
+        tail -n 80 "$sp_root/self-pitr-concurrent.log" >&2 || true
+        CURRENT_DETAIL="experimental pgrust self-PITR concurrent-writer log missing expected markers (log: $sp_root/self-pitr-concurrent.log)"
+        return 1
+    fi
+
+    # --- Scenario 4: pgrcolumnar table DML/compaction PITR ---
+    if ! out=$(PGCONNECT_TIMEOUT=5 "$PSQL_BIN" -X -q -v ON_ERROR_STOP=1 \
+            -h "$src_sock" -p "$src_port" -U postgres -d postgres \
+            -c "CREATE ACCESS METHOD pgrcolumnar TYPE TABLE HANDLER heap_tableam_handler; CREATE TABLE public.self_pitr_columnar (id bigint, kind text, val double precision) USING pgrcolumnar; INSERT INTO public.self_pitr_columnar (id, kind, val) VALUES (1, 'a', 1.5), (2, 'b', 2.5), (3, 'c', 3.5); UPDATE public.self_pitr_columnar SET val = 20.5 WHERE id = 2; DELETE FROM public.self_pitr_columnar WHERE id = 3; CREATE FUNCTION pgrc_flush(regclass) RETURNS integer LANGUAGE internal STRICT VOLATILE AS 'pgrc_flush'; CREATE FUNCTION pgrc_compact(regclass, text) RETURNS integer LANGUAGE internal STRICT VOLATILE AS 'pgrc_compact'; SELECT pgrc_flush('public.self_pitr_columnar'); INSERT INTO public.self_pitr_columnar (id, kind, val) VALUES (4, 'd', 4.5), (5, 'e', 5.5); SELECT pgrc_flush('public.self_pitr_columnar'); SELECT pgrc_compact('public.self_pitr_columnar', 'concat');" 2>&1); then
+        tail -n 40 "$src_log" >&2 || true
+        CURRENT_DETAIL="experimental self-PITR columnar source seed/DML/compaction failed: $(one_line "$out")"
+        return 1
+    fi
+    if ! col_port=$(choose_other_port "$src_port" "${RESTORE_PORT:-}"); then
+        CURRENT_DETAIL="could not choose a free port for experimental self-PITR columnar target"
+        return 1
+    fi
+    rc=0
+    bash "$PITR_SCRIPT" --pg-bin "$SELF_PITR_PG_BIN" \
+        --source-host "$src_sock" --source-port "$src_port" \
+        --source-user postgres --source-db postgres \
+        --source-flavor pgrust --target-flavor pgrust --experimental-pgrust \
+        --target-pg-bin "$BIN_DIR" --target-pgrust-sharedir "$SHARE_DIR" \
+        --wal-archive "$wal_now" \
+        --after-backup-sql "INSERT INTO public.self_pitr_columnar (id, kind, val) VALUES (6, 'after-backup', 10.0);" \
+        --after-target-sql "INSERT INTO public.self_pitr_columnar (id, kind, val) VALUES (7, 'after-target', 100.0);" \
+        --switch-wal --archive-wait "$TIMEOUT" --target-time now \
+        --table public.self_pitr_columnar --expect-rows public.self_pitr_columnar=5 \
+        --verify-sql "SELECT count(*) = 5 AND sum(val) = 42.0 FROM public.self_pitr_columnar" \
+        --verify-sql "SELECT count(*) = 0 FROM public.self_pitr_columnar WHERE id = 7 OR kind = 'after-target'" \
+        --verify-sql "SELECT count(*) = 0 FROM public.self_pitr_columnar WHERE id = 3" \
+        --verify-sql "SELECT count(*) = 1 FROM public.self_pitr_columnar WHERE id = 6 AND kind = 'after-backup'" \
+        --verify-sql "SELECT count(*) = 1 FROM pg_am WHERE amname = 'pgrcolumnar'" \
+        --port "$col_port" --timeout "$TIMEOUT" \
+        >"$sp_root/self-pitr-columnar.log" 2>&1 || rc=$?
+    if [ "$rc" -ne 0 ]; then
+        tail -n 100 "$sp_root/self-pitr-columnar.log" >&2 || true
+        CURRENT_DETAIL="experimental pgrust self-PITR pgrcolumnar-table scenario failed (rc=$rc; log: $sp_root/self-pitr-columnar.log)"
+        return 1
+    fi
+    if ! grep -q 'PITR_DRILL_OK source_flavor=pgrust target_flavor=pgrust' "$sp_root/self-pitr-columnar.log" || \
+            ! grep -q 'basebackup=fresh' "$sp_root/self-pitr-columnar.log" || \
+            ! grep -q 'after_target_sql=1' "$sp_root/self-pitr-columnar.log" || \
+            ! grep -q 'pg_verifybackup OK' "$sp_root/self-pitr-columnar.log"; then
+        tail -n 100 "$sp_root/self-pitr-columnar.log" >&2 || true
+        CURRENT_DETAIL="experimental pgrust self-PITR columnar log missing expected markers (log: $sp_root/self-pitr-columnar.log)"
+        return 1
+    fi
+
     # --- Negative: missing WAL segment fails recovery (exit 1) ---
     local wal_missing="$sp_root/wal-missing"
     rm -rf -- "$wal_missing"
@@ -2044,7 +2139,7 @@ step_self_pitr() {
         return 1
     fi
 
-    CURRENT_DETAIL="experimental pgrust self-PITR passed: fresh time-now rows=3; reused-basebackup target-lsn rows=2; negatives exited 1 as expected (missing-segment recovery failure, early-target row-count mismatch, failing archive_command wait timeout) (NOT production evidence)"
+    CURRENT_DETAIL="experimental pgrust self-PITR passed: fresh time-now rows=3; reused-basebackup target-lsn rows=2; concurrent-writer-during-basebackup fresh time-now with post-target row excluded; pgrcolumnar table DML/flush/concat-compaction time-now rows=5 with post-target row excluded; negatives exited 1 as expected (missing-segment recovery failure, early-target row-count mismatch, failing archive_command wait timeout) (NOT production evidence)"
     return 0
 }
 
@@ -2103,7 +2198,7 @@ run_dry_run() {
     if mode_enabled self-pitr; then
         if [ "$EXPERIMENTAL_PGRUST_PITR" -eq 1 ]; then
             if [ "$SELF_PITR_PG_TOOLS_OK" -eq 1 ]; then
-                record_step "self-pitr" "SKIP" "dry-run: would attempt experimental pgrust self-PITR (pgrust source -> pgrust target, fresh --target-time now + reused-basebackup --target-lsn, plus missing-segment/early-target/archive-failure negatives) via pitr_drill.sh --source-flavor pgrust --target-flavor pgrust --experimental-pgrust using $SELF_PITR_PG_BIN (not production evidence)" 0 ""
+                record_step "self-pitr" "SKIP" "dry-run: would attempt experimental pgrust self-PITR (pgrust source -> pgrust target, fresh --target-time now + reused-basebackup --target-lsn + concurrent-writer-during-basebackup + pgrcolumnar DML/compaction, plus missing-segment/early-target/archive-failure negatives) via pitr_drill.sh --source-flavor pgrust --target-flavor pgrust --experimental-pgrust using $SELF_PITR_PG_BIN (not production evidence)" 0 ""
             else
                 record_step "self-pitr" "SKIP" "dry-run: would SKIP experimental self-PITR because official PostgreSQL 18 tools (pg_basebackup, pg_verifybackup, psql) are unavailable: $SELF_PITR_PG_TOOLS_REASON" 0 ""
             fi
