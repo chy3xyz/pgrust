@@ -35,6 +35,13 @@ verify. It is not a verification pass.
   `--modes core,columnar,health,supervisor`; see §(d). Live pgrust drills are
   now partially CI-wired; backup-restore, replication, PITR, upgrade, and soak
   remain unwired, and the workflow has not yet executed on GitHub Actions.
+- W42 update: a local Linux arm64 (Debian 12 bookworm, glibc 2.36, Rust
+  1.96.0) container build of `fast-profile` default features and live
+  `scripts/ci/live-pgrust-drills.sh` run (`core,columnar,health,supervisor`)
+  passed 11 PASS / 0 FAIL / 0 SKIP; see
+  `docs/production/linux-build-live-results.md`. The workflow command list
+  worked unchanged, but GitHub Actions execution and Linux x86_64 remain
+  unvalidated.
 - All counts below were collected from this checkout with read-only shell
   commands; no Rust workspace build or proof suite was run while writing this
   inventory.
@@ -424,8 +431,9 @@ tools), `pitr` (gated/experimental), replication/failover, upgrade, long
 connection/RSS soak, crash injection, the shipped `main_main/full` release
 build (release workflow), and Linux aarch64. **No GitHub Actions run evidence
 is recorded in this checkout**; the workflow has not yet been executed, so the
-local macOS live result in `docs/production/live-verification.md` remains the
-only recorded live smoke run.
+local macOS live result in `docs/production/live-verification.md` and the local
+Linux arm64 result in `docs/production/linux-build-live-results.md` remain the
+recorded live smoke runs (no GitHub Actions evidence).
 
 ## (e) Recommended next steps (ordered by production impact)
 
