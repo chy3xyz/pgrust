@@ -246,10 +246,54 @@ mod tests {
 
     #[test]
     fn options_c_knows_come_back_for_main_to_judge() {
-        // -a / --echo-all are implemented in main.rs; --csv is still refused there.
         assert_eq!(run(&["-aA"]), Ok(vec![o("-a", None), o("-A", None)]));
         assert_eq!(run(&["--echo-all"]), Ok(vec![o("--echo-all", None)]));
         assert_eq!(run(&["--csv"]), Ok(vec![o("--csv", None)]));
         assert_eq!(run(&["-?"]), Ok(vec![o("-?", None)]));
+    }
+
+    #[test]
+    fn pset_and_separator_option_forms() {
+        assert_eq!(
+            run(&["-P", "null=(null)", "-Pformat=csv", "-Pexpanded"]),
+            Ok(vec![
+                o("-P", Some("null=(null)")),
+                o("-P", Some("format=csv")),
+                o("-P", Some("expanded"))
+            ])
+        );
+        assert_eq!(
+            run(&["--pset=null=x", "--pset", "tuples_only=on"]),
+            Ok(vec![
+                o("--pset", Some("null=x")),
+                o("--pset", Some("tuples_only=on"))
+            ])
+        );
+        assert_eq!(
+            run(&[
+                "-F,",
+                "--field-separator=;",
+                "-R|",
+                "--record-separator=:",
+                "-z",
+                "-0",
+                "--field-separator-zero",
+                "--record-separator-zero",
+                "-w",
+                "--no-password"
+            ]),
+            Ok(vec![
+                o("-F", Some(",")),
+                o("--field-separator", Some(";")),
+                o("-R", Some("|")),
+                o("--record-separator", Some(":")),
+                o("-z", None),
+                o("-0", None),
+                o("--field-separator-zero", None),
+                o("--record-separator-zero", None),
+                o("-w", None),
+                o("--no-password", None)
+            ])
+        );
     }
 }

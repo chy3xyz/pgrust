@@ -150,11 +150,13 @@ fn on_off(b: bool) -> &'static str {
     }
 }
 
-fn parse_bool(v: &str, name: Option<&str>) -> Option<bool> {
-    // ParseVariableBool (variables.c): true/false/yes/no/on/off/1/0 and
-    // unique prefixes, case-insensitive. "o" is not unique enough for on/off.
+/// ParseVariableBool (variables.c) without emitting its diagnostic, so CLI
+/// option parsing can attach psql's "psql: error:" prefix.
+fn parse_bool_value(v: &str) -> Option<bool> {
+    // true/false/yes/no/on/off/1/0 and unique prefixes, case-insensitive.
+    // "o" is not unique enough for on/off.
     let lower = v.to_ascii_lowercase();
-    let result = if !lower.is_empty() && "true".starts_with(&lower) {
+    if !lower.is_empty() && "true".starts_with(&lower) {
         Some(true)
     } else if !lower.is_empty() && "false".starts_with(&lower) {
         Some(false)
@@ -172,7 +174,11 @@ fn parse_bool(v: &str, name: Option<&str>) -> Option<bool> {
         Some(false)
     } else {
         None
-    };
+    }
+}
+
+fn parse_bool(v: &str, name: Option<&str>) -> Option<bool> {
+    let result = parse_bool_value(v);
     if result.is_none() {
         if let Some(n) = name {
             eprintln!("unrecognized value \"{v}\" for \"{n}\": Boolean expected");
@@ -289,13 +295,11 @@ fn pset_value_string(param: &str, popt: &print::PrintOptions) -> String {
         "fieldsep" => pset_quoted_string(&popt.fieldsep),
         "fieldsep_zero" => pset_bool_string(popt.fieldsep_zero).to_string(),
         "footer" => pset_bool_string(popt.default_footer).to_string(),
-        "format" => {
-            if popt.format == print::FORMAT_UNALIGNED {
-                "unaligned".to_string()
-            } else {
-                "aligned".to_string()
-            }
-        }
+        "format" => match popt.format {
+            print::FORMAT_UNALIGNED => "unaligned".to_string(),
+            print::FORMAT_CSV => "csv".to_string(),
+            _ => "aligned".to_string(),
+        },
         "linestyle" => popt.linestyle.clone(),
         "null" => pset_quoted_string(&popt.null_string),
         "numericlocale" => pset_bool_string(popt.numericlocale).to_string(),
@@ -394,11 +398,12 @@ fn print_pset_info(param: &str, popt: &print::PrintOptions) {
             }
         }
         "format" => {
-            if popt.format == print::FORMAT_UNALIGNED {
-                println!("Output format is unaligned.");
-            } else {
-                println!("Output format is aligned.");
-            }
+            let name = match popt.format {
+                print::FORMAT_UNALIGNED => "unaligned",
+                print::FORMAT_CSV => "csv",
+                _ => "aligned",
+            };
+            println!("Output format is {name}.");
         }
         "linestyle" => println!("Line style is {}.", popt.linestyle),
         "null" => println!("Null display is \"{}\".", popt.null_string),
@@ -484,6 +489,43 @@ fn print_pset_info(param: &str, popt: &print::PrintOptions) {
 /// do_pset (command.c): set one printing parameter and (unless quiet) report
 /// the new state. Returns false on invalid option/value.
 fn do_pset(popt: &mut print::PrintOptions, param: &str, value: Option<&str>, quiet: bool) -> bool {
+    let mut errors = Vec::new();
+    let ok = do_pset_impl(popt, param, value, quiet, &mut errors);
+    for e in &errors {
+        eprintln!("{e}");
+    }
+    ok
+}
+
+/// Apply one command-line `-P/--pset` argument exactly like startup.c's
+/// case 'P': split at the first '=' (no '=' means no value, e.g. a toggle),
+/// run quietly, and prefix diagnostics with psql's "psql: error:". The caller
+/// exits 1 on failure after printing the matching pg_fatal line.
+pub(crate) fn do_pset_cli(popt: &mut print::PrintOptions, optarg: &str) -> bool {
+    let (param, value) = match optarg.split_once('=') {
+        Some((param, value)) => (param, Some(value)),
+        None => (optarg, None),
+    };
+    let mut errors = Vec::new();
+    let ok = do_pset_impl(popt, param, value, true, &mut errors);
+    for e in &errors {
+        eprintln!("psql: error: {e}");
+    }
+    if !ok {
+        // startup.c frees/truncates the argument at '=' before pg_fatal, so
+        // the message names the parameter, not the full VAR=ARG spelling.
+        eprintln!("psql: error: could not set printing parameter \"{param}\"");
+    }
+    ok
+}
+
+fn do_pset_impl(
+    popt: &mut print::PrintOptions,
+    param: &str,
+    value: Option<&str>,
+    quiet: bool,
+    errors: &mut Vec<String>,
+) -> bool {
     match param {
         "format" => {
             if let Some(v) = value {
@@ -501,10 +543,10 @@ fn do_pset(popt: &mut print::PrintOptions, param: &str, value: Option<&str>, qui
                 for (i, name) in FORMATS.iter().enumerate() {
                     if ci_prefix(name, v) {
                         if let Some(prev) = match_pos {
-                            eprintln!(
+                            errors.push(format!(
                                 "\\pset: ambiguous abbreviation \"{v}\" matches both \"{}\" and \"{name}\"",
                                 FORMATS[prev]
-                            );
+                            ));
                             return false;
                         }
                         match_pos = Some(i);
@@ -514,21 +556,24 @@ fn do_pset(popt: &mut print::PrintOptions, param: &str, value: Option<&str>, qui
                     match FORMATS[i] {
                         "aligned" => popt.format = print::FORMAT_ALIGNED,
                         "unaligned" => popt.format = print::FORMAT_UNALIGNED,
+                        "csv" => popt.format = print::FORMAT_CSV,
                         name => {
-                            eprintln!(
-                                "\\pset: format \"{name}\" is not supported by this psql port (supported formats: aligned, unaligned)"
-                            );
+                            errors.push(format!(
+                                "\\pset: format \"{name}\" is not supported by this psql port (supported formats: aligned, csv, unaligned)"
+                            ));
                             return false;
                         }
                     }
                 } else if ci_prefix("latex-longtable", v) {
-                    eprintln!(
-                        "\\pset: format \"latex-longtable\" is not supported by this psql port (supported formats: aligned, unaligned)"
+                    errors.push(
+                        "\\pset: format \"latex-longtable\" is not supported by this psql port (supported formats: aligned, csv, unaligned)"
+                            .to_string(),
                     );
                     return false;
                 } else {
-                    eprintln!(
+                    errors.push(
                         "\\pset: allowed formats are aligned, asciidoc, csv, html, latex, latex-longtable, troff-ms, unaligned, wrapped"
+                            .to_string(),
                     );
                     return false;
                 }
@@ -539,12 +584,14 @@ fn do_pset(popt: &mut print::PrintOptions, param: &str, value: Option<&str>, qui
                 if ci_prefix("ascii", v) {
                     popt.linestyle = "ascii".to_string();
                 } else if ci_prefix("old-ascii", v) || ci_prefix("unicode", v) {
-                    eprintln!(
+                    errors.push(format!(
                         "\\pset: line style \"{v}\" is not supported by this psql port (supported: ascii)"
-                    );
+                    ));
                     return false;
                 } else {
-                    eprintln!("\\pset: allowed line styles are ascii, old-ascii, unicode");
+                    errors.push(
+                        "\\pset: allowed line styles are ascii, old-ascii, unicode".to_string(),
+                    );
                     return false;
                 }
             }
@@ -561,7 +608,9 @@ fn do_pset(popt: &mut print::PrintOptions, param: &str, value: Option<&str>, qui
                         "unicode_column_linestyle" => "column",
                         _ => "header",
                     };
-                    eprintln!("\\pset: allowed Unicode {what} line styles are single, double");
+                    errors.push(format!(
+                        "\\pset: allowed Unicode {what} line styles are single, double"
+                    ));
                     return false;
                 };
                 match param {
@@ -584,12 +633,12 @@ fn do_pset(popt: &mut print::PrintOptions, param: &str, value: Option<&str>, qui
             if let Some(v) = value {
                 if v.eq_ignore_ascii_case("auto") {
                     popt.expanded = 2;
-                } else if let Some(b) = parse_bool(v, None) {
+                } else if let Some(b) = parse_bool_value(v) {
                     popt.expanded = if b { 1 } else { 0 };
                 } else {
-                    eprintln!(
+                    errors.push(format!(
                         "unrecognized value \"{v}\" for \"{param}\"\nAvailable values are: on, off, auto."
-                    );
+                    ));
                     return false;
                 }
             } else {
@@ -601,8 +650,9 @@ fn do_pset(popt: &mut print::PrintOptions, param: &str, value: Option<&str>, qui
                 if v.eq_ignore_ascii_case("full") {
                     popt.xheader_width = "full".to_string();
                 } else {
-                    eprintln!(
+                    errors.push(
                         "\\pset: xheader_width values other than \"full\" are not supported by this psql port"
+                            .to_string(),
                     );
                     return false;
                 }
@@ -611,12 +661,15 @@ fn do_pset(popt: &mut print::PrintOptions, param: &str, value: Option<&str>, qui
         "csv_fieldsep" => {
             if let Some(v) = value {
                 if v.len() != 1 {
-                    eprintln!("\\pset: csv_fieldsep must be a single one-byte character");
+                    errors.push(
+                        "\\pset: csv_fieldsep must be a single one-byte character".to_string(),
+                    );
                     return false;
                 }
                 if v == "\"" || v == "\n" || v == "\r" {
-                    eprintln!(
+                    errors.push(
                         "\\pset: csv_fieldsep cannot be a double quote, a newline, or a carriage return"
+                            .to_string(),
                     );
                     return false;
                 }
@@ -626,9 +679,18 @@ fn do_pset(popt: &mut print::PrintOptions, param: &str, value: Option<&str>, qui
         "numericlocale" => {
             if let Some(v) = value {
                 // C returns directly here (no printPsetInfo on success).
-                return parse_bool(v, Some(param))
-                    .map(|b| popt.numericlocale = b)
-                    .is_some();
+                return match parse_bool_value(v) {
+                    Some(b) => {
+                        popt.numericlocale = b;
+                        true
+                    }
+                    None => {
+                        errors.push(format!(
+                            "unrecognized value \"{v}\" for \"{param}\": Boolean expected"
+                        ));
+                        false
+                    }
+                };
             }
             popt.numericlocale = !popt.numericlocale;
         }
@@ -644,6 +706,8 @@ fn do_pset(popt: &mut print::PrintOptions, param: &str, value: Option<&str>, qui
             }
         }
         "fieldsep_zero" => {
+            // C frees the separator string and switches to zero-byte mode.
+            popt.fieldsep.clear();
             popt.fieldsep_zero = true;
         }
         "recordsep" => {
@@ -653,13 +717,23 @@ fn do_pset(popt: &mut print::PrintOptions, param: &str, value: Option<&str>, qui
             }
         }
         "recordsep_zero" => {
+            popt.recordsep.clear();
             popt.recordsep_zero = true;
         }
         "t" | "tuples_only" => {
             if let Some(v) = value {
-                return parse_bool(v, Some(param))
-                    .map(|b| popt.tuples_only = b)
-                    .is_some();
+                return match parse_bool_value(v) {
+                    Some(b) => {
+                        popt.tuples_only = b;
+                        true
+                    }
+                    None => {
+                        errors.push(format!(
+                            "unrecognized value \"{v}\" for \"{param}\": Boolean expected"
+                        ));
+                        false
+                    }
+                };
             }
             popt.tuples_only = !popt.tuples_only;
         }
@@ -673,12 +747,12 @@ fn do_pset(popt: &mut print::PrintOptions, param: &str, value: Option<&str>, qui
             if let Some(v) = value {
                 if v.eq_ignore_ascii_case("always") {
                     popt.pager = 2;
-                } else if let Some(b) = parse_bool(v, None) {
+                } else if let Some(b) = parse_bool_value(v) {
                     popt.pager = if b { 1 } else { 0 };
                 } else {
-                    eprintln!(
+                    errors.push(format!(
                         "unrecognized value \"{v}\" for \"{param}\"\nAvailable values are: on, off, always."
-                    );
+                    ));
                     return false;
                 }
             } else if popt.pager == 1 {
@@ -692,7 +766,9 @@ fn do_pset(popt: &mut print::PrintOptions, param: &str, value: Option<&str>, qui
                 match parse_int_c(v) {
                     Some(n) => popt.pager_min_lines = n,
                     None => {
-                        eprintln!("invalid value \"{v}\" for \"{param}\": integer expected");
+                        errors.push(format!(
+                            "invalid value \"{v}\" for \"{param}\": integer expected"
+                        ));
                         return false;
                     }
                 }
@@ -700,9 +776,18 @@ fn do_pset(popt: &mut print::PrintOptions, param: &str, value: Option<&str>, qui
         }
         "footer" => {
             if let Some(v) = value {
-                return parse_bool(v, Some(param))
-                    .map(|b| popt.default_footer = b)
-                    .is_some();
+                return match parse_bool_value(v) {
+                    Some(b) => {
+                        popt.default_footer = b;
+                        true
+                    }
+                    None => {
+                        errors.push(format!(
+                            "unrecognized value \"{v}\" for \"{param}\": Boolean expected"
+                        ));
+                        false
+                    }
+                };
             }
             popt.default_footer = !popt.default_footer;
         }
@@ -712,7 +797,7 @@ fn do_pset(popt: &mut print::PrintOptions, param: &str, value: Option<&str>, qui
             }
         }
         _ => {
-            eprintln!("\\pset: unknown option: {param}");
+            errors.push(format!("\\pset: unknown option: {param}"));
             return false;
         }
     }
@@ -1027,6 +1112,9 @@ mod tests {
         assert_eq!(p.null_string, "(null)");
         assert!(do_pset(&mut p, "format", Some("unaligned"), true));
         assert_eq!(p.format, print::FORMAT_UNALIGNED);
+        assert!(do_pset(&mut p, "format", Some("csv"), true));
+        assert_eq!(p.format, print::FORMAT_CSV);
+        assert_eq!(pset_value_string("format", &p), "csv");
         assert!(do_pset(&mut p, "format", Some("AL"), true));
         assert_eq!(p.format, print::FORMAT_ALIGNED);
         assert!(do_pset(&mut p, "tuples_only", Some("on"), true));
@@ -1079,7 +1167,9 @@ mod tests {
     #[test]
     fn do_pset_rejects_unsupported_or_invalid_values() {
         let mut p = PrintOptions::default();
-        assert!(!do_pset(&mut p, "format", Some("csv"), true));
+        assert!(!do_pset(&mut p, "format", Some("html"), true));
+        assert_eq!(p.format, print::FORMAT_ALIGNED);
+        assert!(!do_pset(&mut p, "format", Some("asciidoc"), true));
         assert_eq!(p.format, print::FORMAT_ALIGNED);
         assert!(!do_pset(&mut p, "format", Some("a"), true));
         assert!(!do_pset(&mut p, "linestyle", Some("unicode"), true));
@@ -1091,6 +1181,35 @@ mod tests {
         assert!(!do_pset(&mut p, "pager", Some("sometimes"), true));
         assert!(!do_pset(&mut p, "pager_min_lines", Some("abc"), true));
         assert!(!do_pset(&mut p, "expanded", Some("maybe"), true));
+    }
+
+    #[test]
+    fn fieldsep_zero_clears_separator_like_c_pset_value_string() {
+        let mut p = PrintOptions::default();
+        assert!(do_pset(&mut p, "fieldsep_zero", None, true));
+        assert_eq!(pset_value_string("fieldsep", &p), "''");
+        assert!(do_pset(&mut p, "recordsep_zero", None, true));
+        assert_eq!(pset_value_string("recordsep", &p), "''");
+    }
+
+    #[test]
+    fn cli_pset_splits_at_first_equals_and_supports_no_value_toggle() {
+        let mut p = PrintOptions::default();
+        // -P null=a=b: value is everything after the first '='.
+        assert!(do_pset_cli(&mut p, "null=a=b"));
+        assert_eq!(p.null_string, "a=b");
+        // -P tuples_only (no '=') toggles the boolean.
+        assert!(do_pset_cli(&mut p, "t"));
+        assert!(p.tuples_only);
+        assert!(do_pset_cli(&mut p, "t"));
+        assert!(!p.tuples_only);
+        // -P format=csv is now a supported format.
+        assert!(do_pset_cli(&mut p, "format=csv"));
+        assert_eq!(p.format, print::FORMAT_CSV);
+        // Invalid values fail and leave state unchanged.
+        assert!(!do_pset_cli(&mut p, "format=bogus"));
+        assert_eq!(p.format, print::FORMAT_CSV);
+        assert!(!do_pset_cli(&mut p, "bogus=1"));
     }
 
     #[test]

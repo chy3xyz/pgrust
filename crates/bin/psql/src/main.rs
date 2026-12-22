@@ -509,6 +509,32 @@ fn main() {
             "-t" | "--tuples-only" => popt.tuples_only = true,
             "-A" | "--no-align" => popt.format = print::FORMAT_UNALIGNED,
             "-x" | "--expanded" => popt.expanded = 1,
+            "--csv" => popt.format = print::FORMAT_CSV,
+            "-F" | "--field-separator" => {
+                popt.fieldsep = need();
+                popt.fieldsep_zero = false;
+            }
+            "-R" | "--record-separator" => {
+                popt.recordsep = need();
+                popt.recordsep_zero = false;
+            }
+            "-z" | "--field-separator-zero" => {
+                popt.fieldsep.clear();
+                popt.fieldsep_zero = true;
+            }
+            "-0" | "--record-separator-zero" => {
+                popt.recordsep.clear();
+                popt.recordsep_zero = true;
+            }
+            "-P" | "--pset" => {
+                let arg = need();
+                if !commands::do_pset_cli(&mut popt, &arg) {
+                    std::process::exit(1);
+                }
+            }
+            "-w" | "--no-password" => {
+                // C sets getPassword = TRI_NO; this port never prompts.
+            }
             "-v" | "--set" | "--variable" => {
                 let kv = need();
                 match kv.split_once('=') {
@@ -529,7 +555,35 @@ fn main() {
                 return;
             }
             "--help" | "-?" => {
-                println!("psql is the PostgreSQL interactive terminal (pgrust port).\n\nUsage:\n  psql [OPTION]... [DBNAME [USERNAME]]\n\nRun \\? inside psql for meta-command help.\n\n\\pset supported options: border (0-2), columns, csv_fieldsep, expanded\n(on|off|auto), fieldsep, fieldsep_zero, footer, format (aligned|unaligned),\nlinestyle (ascii), null, numericlocale, pager, pager_min_lines, recordsep,\nrecordsep_zero, tableattr, title, tuples_only, unicode_*_linestyle,\nxheader_width (full). Other formats/line styles report a clear error.");
+                println!(
+                    "psql is the PostgreSQL interactive terminal (pgrust port).\n\n\
+Usage:\n  psql [OPTION]... [DBNAME [USERNAME]]\n\n\
+Run \\? inside psql for meta-command help.\n\n\
+Output format options:\n\
+  -A, --no-align           unaligned table output mode\n\
+      --csv                CSV (Comma-Separated Values) table output mode\n\
+  -F, --field-separator=STRING\n\
+                           field separator for unaligned output (default: \"|\")\n\
+  -P, --pset=VAR[=ARG]     set printing option VAR to ARG (see \\pset command)\n\
+  -R, --record-separator=STRING\n\
+                           record separator for unaligned output (default: newline)\n\
+  -t, --tuples-only        print rows only\n\
+  -x, --expanded           turn on expanded table output\n\
+  -z, --field-separator-zero\n\
+                           set field separator for unaligned output to zero byte\n\
+  -0, --record-separator-zero\n\
+                           set record separator for unaligned output to zero byte\n\n\
+Connection options:\n\
+  -h, --host=HOSTNAME      database server host or socket directory\n\
+  -p, --port=PORT          database server port\n\
+  -U, --username=USERNAME  database user name\n\
+  -w, --no-password        never prompt for password\n\n\
+\\pset supported options: border (0-2), columns, csv_fieldsep, expanded\n\
+(on|off|auto), fieldsep, fieldsep_zero, footer, format (aligned|csv|unaligned),\n\
+linestyle (ascii), null, numericlocale, pager, pager_min_lines, recordsep,\n\
+recordsep_zero, tableattr, title, tuples_only, unicode_*_linestyle,\n\
+xheader_width (full). Other formats/line styles report a clear error."
+                );
                 return;
             }
             _ => {

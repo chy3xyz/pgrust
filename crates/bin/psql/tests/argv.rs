@@ -260,3 +260,72 @@ fn echo_all_c_echoes_each_action_before_output() {
     assert_eq!(err, "", "stderr: {err}");
     assert_eq!(out, "select 1\n\\echo c-meta\nc-meta\n");
 }
+
+#[test]
+fn pset_cli_errors_match_c_psql_prefix_and_exit_1() {
+    let (rc, out, err) = psql(&["-X", "-P", "bogus", "-h", NOSOCK, "-p", "1"]);
+    assert_eq!(rc, 1);
+    assert_eq!(out, "");
+    assert_eq!(
+        err,
+        "psql: error: \\pset: unknown option: bogus\n\
+psql: error: could not set printing parameter \"bogus\"\n"
+    );
+
+    let (rc, out, err) = psql(&["-X", "--pset=format=bogus", "-h", NOSOCK, "-p", "1"]);
+    assert_eq!(rc, 1);
+    assert_eq!(out, "");
+    assert_eq!(
+        err,
+        "psql: error: \\pset: allowed formats are aligned, asciidoc, csv, html, latex, latex-longtable, troff-ms, unaligned, wrapped\n\
+psql: error: could not set printing parameter \"format\"\n"
+    );
+
+    let (rc, _, err) = psql(&["-X", "-P", "tuples_only=maybe", "-h", NOSOCK, "-p", "1"]);
+    assert_eq!(rc, 1);
+    assert_eq!(
+        err,
+        "psql: error: unrecognized value \"maybe\" for \"tuples_only\": Boolean expected\n\
+psql: error: could not set printing parameter \"tuples_only\"\n"
+    );
+
+    let (rc, _, err) = psql(&["-X", "-P", "expanded=maybe", "-h", NOSOCK, "-p", "1"]);
+    assert_eq!(rc, 1);
+    assert_eq!(
+        err,
+        "psql: error: unrecognized value \"maybe\" for \"expanded\"\n\
+Available values are: on, off, auto.\n\
+psql: error: could not set printing parameter \"expanded\"\n"
+    );
+}
+
+#[test]
+fn output_format_and_password_flags_are_accepted_before_connect() {
+    let cases: &[&[&str]] = &[
+        &["-P", "null=(null)"],
+        &["--pset=format=csv"],
+        &["--pset", "expanded"],
+        &["-F", ","],
+        &["--field-separator", ","],
+        &["-R", ";"],
+        &["--record-separator", ";"],
+        &["-z"],
+        &["--field-separator-zero"],
+        &["-0"],
+        &["--record-separator-zero"],
+        &["--csv"],
+        &["-w"],
+        &["--no-password"],
+        &["-Pfieldsep=,", "--csv", "-w"],
+    ];
+    for case in cases {
+        let mut args = case.to_vec();
+        args.extend(["-h", NOSOCK, "-p", "1"]);
+        let (rc, _, err) = psql(&args);
+        assert_eq!(rc, 2, "{case:?}: expected connect failure, stderr: {err}");
+        assert!(
+            !err.contains("option") && !err.contains("printing parameter"),
+            "{case:?}: {err}"
+        );
+    }
+}
