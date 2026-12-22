@@ -13,9 +13,10 @@ name: Release
 #     and the offline proofs manifest lint
 #   - supply-chain: pinned cargo-deny 0.22.3 against deny.toml (added by W4;
 #     must be merged) plus pinned cargo-audit 0.23.0 against Cargo.lock, both
-#     fail closed. An optional experimental CycloneDX source-SBOM step is
-#     gated on vars.ENABLE_SBOM, non-blocking, and is NOT attached to the
-#     release (see TODO below); the scheduled weekly audit is
+#     fail closed. An optional CycloneDX source-SBOM step (validated
+#     generator scripts/release/generate_sbom.sh, W76) is gated on
+#     vars.ENABLE_SBOM, non-blocking, and is NOT attached to the release
+#     (see TODO below); the scheduled weekly audit is
 #     .github/workflows/supply-chain.yml.
 #   - build matrix: Linux x86_64, Linux aarch64, macOS arm64.
 #     * Linux jobs build inside the digest-pinned Debian 12 container
@@ -38,9 +39,10 @@ name: Release
 # What is NOT implemented yet (TODO / BLOCKING — do not fake):
 #   - macOS Developer ID signing + notarization (requires Apple secrets;
 #     currently binaries are ad-hoc signed only, see README Gatekeeper note)
-#   - validated SBOM generation/attachment as a release gate (the optional
-#     vars.ENABLE_SBOM cargo-cyclonedx step is experimental/unvalidated and
-#     not attached to the draft release; pinned syft container SBOM TODO)
+#   - validated SBOM attachment as a release gate (source generation via
+#     scripts/release/generate_sbom.sh is locally validated in W76, but the
+#     optional vars.ENABLE_SBOM step is non-blocking, artifact-only, and not
+#     attached to the draft release; pinned syft container SBOM TODO)
 #   - SLSA-style provenance / Sigstore attestations (requires id-token and
 #     attestations permissions plus pinned tooling)
 #   - Docker image build/publish + digest recording (requires registry
@@ -225,56 +227,37 @@ jobs:
           esac
       - name: cargo-audit (Cargo.lock vs RustSec advisory DB)
         run: cargo audit
-      - name: "Optional experimental: CycloneDX source SBOM (vars.ENABLE_SBOM; NOT a GA gate)"
+      - name: "Optional: CycloneDX source SBOM (vars.ENABLE_SBOM; artifact-only, NOT a GA gate)"
         if: vars.ENABLE_SBOM == 'true'
         continue-on-error: true
         env:
           VERSION: ${{ needs.preflight.outputs.version }}
+          SOURCE_DATE_EPOCH: ${{ needs.preflight.outputs.source_date_epoch }}
         run: |
           set -euo pipefail
-          # TODO(release-eng): EXPERIMENTAL scaffold only (W54). cargo-cyclonedx
-          # 0.5.10 was CLI-checked in the W47 baseline container, but this exact
-          # command has NOT been validated on GitHub Actions and its output
-          # location/flags still need confirmation. It is non-blocking
-          # (continue-on-error), gated behind vars.ENABLE_SBOM == 'true', and
-          # NOT attached to the draft release. Do not count it as a GA gate.
+          # Validated generation path (W76, docs/release/sbom-validation.md):
+          # cargo-cyclonedx 0.5.10 emits one SBOM per workspace member and
+          # appends ".json" to --override-filename. The script runs it in a
+          # throwaway copy, copies the main_main/full SBOM with the expected
+          # filename, and validates JSON/metadata/components against Cargo.lock.
+          # Still optional/non-blocking, workflow-artifact-only, NOT attached
+          # to the draft release, and NOT counted as a GA gate.
           cargo install --locked cargo-cyclonedx --version 0.5.10
-          rm -rf target/sbom
-          mkdir -p target/sbom
-          cargo cyclonedx \
-            --manifest-path crates/backend/main/main_main/Cargo.toml \
-            --format json \
-            --spec-version 1.5 \
-            --features full \
-            --override-filename "pgrust-${VERSION}-source.cdx.json"
-          sbom="$(find . -name "pgrust-${VERSION}-source.cdx.json" -type f -print -quit)"
-          if [ -z "$sbom" ]; then
-            echo "::error title=SBOM not found::cargo cyclonedx did not produce pgrust-${VERSION}-source.cdx.json" >&2
-            exit 1
-          fi
-          cp "$sbom" "target/sbom/pgrust-${VERSION}-source.cdx.json"
-          python3 - "target/sbom/pgrust-${VERSION}-source.cdx.json" <<'PY'
-          import json
-          import sys
-
-          with open(sys.argv[1], encoding="utf-8") as handle:
-              doc = json.load(handle)
-          if doc.get("bomFormat") != "CycloneDX":
-              raise SystemExit(f"unexpected bomFormat: {doc.get('bomFormat')!r}")
-          if doc.get("specVersion") != "1.5":
-              raise SystemExit(f"unexpected specVersion: {doc.get('specVersion')!r}")
-          components = doc.get("components") or []
-          if not components:
-              raise SystemExit("SBOM has no components")
-          print(f"Experimental SBOM OK: {len(components)} components")
-          PY
-      - name: Upload experimental SBOM workflow artifact (not attached to release)
+          scripts/release/generate_sbom.sh \
+            --mode cargo-cyclonedx \
+            --local \
+            --repo "$GITHUB_WORKSPACE" \
+            --version "$VERSION" \
+            --source-date-epoch "$SOURCE_DATE_EPOCH" \
+            --output "target/sbom/pgrust-${VERSION}-source.cdx.json"
+          sha256sum "target/sbom/pgrust-${VERSION}-source.cdx.json"
+      - name: Upload source SBOM workflow artifact (not attached to release)
         if: vars.ENABLE_SBOM == 'true'
         continue-on-error: true
         uses: actions/upload-artifact@v4
         with:
           name: experimental-sbom
-          path: target/sbom/*.cdx.json
+          path: target/sbom/pgrust-${{ needs.preflight.outputs.version }}-source.cdx.json
           if-no-files-found: warn
           retention-days: 14
       - name: "TODO: SBOM attachment + provenance attestations (BLOCKING for GA)"
@@ -286,9 +269,9 @@ jobs:
           #   * generate a validated CycloneDX SBOM for the shipped graph (and
           #     all-features inventory + container SBOM) and attach it to the
           #     draft release (do not fabricate one). The optional
-          #     vars.ENABLE_SBOM step above is experimental/unvalidated, is only
-          #     a workflow artifact, and is not attached to the release or
-          #     counted as satisfying this gate.
+          #     vars.ENABLE_SBOM step above uses the locally validated W76
+          #     generator but is only a workflow artifact, is not attached to
+          #     the release or signed, and is not counted as satisfying this gate.
           #   * add SLSA-style provenance / Sigstore attestations (needs
           #     id-token: write + attestations: write and pinned tooling)
           # cargo-deny 0.22.3 and cargo-audit 0.23.0 above are required and

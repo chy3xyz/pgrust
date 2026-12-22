@@ -3,7 +3,11 @@
 Status: baseline supply-chain plan for `v0.4-beta` (W12, 2026-12-22);
 dependency advisories remediated by W52 (2026-12-22); pinned online
 cargo-deny/cargo-audit gates wired into CI/release workflow config by W54
-(2026-12-22; **no GitHub Actions execution evidence yet**). This document records
+(2026-12-22; **no GitHub Actions execution evidence yet**); source SBOM
+generation locally validated with pinned cargo-cyclonedx 0.5.10 and syft
+1.58.0 plus [`scripts/release/generate_sbom.sh`](../../scripts/release/generate_sbom.sh)
+by W76 (2026-12-22; still optional/artifact-only, not attached or signed;
+hosted workflow unexecuted). This document records
 the current state and the target controls for the
 pgrust toolchain, dependency graph, build artifacts, SBOM, provenance,
 reproducibility, signing keys, vulnerability response, and AGPL/license
@@ -18,6 +22,10 @@ Related documents:
   online cargo-deny/cargo-audit baseline results, W52 dependency remediation
   and green re-run, remaining blockers, and concrete
   SBOM/signing/provenance/CI implementation plan.
+- [`docs/release/sbom-validation.md`](sbom-validation.md) — W76 local Docker
+  validation of cargo-cyclonedx 0.5.10 and syft 1.58.0 SBOM generation,
+  component/lock coverage counts, script usage, workflow fix, and remaining
+  SBOM attachment/signing/container gaps.
 - [`docs/release/release-artifact-validation.md`](release-artifact-validation.md)
   — local Linux aarch64 release-artifact validation (tarballs, release/dist
   profile builds, glibc symbol floor, Docker runtime/entrypoint).
@@ -63,9 +71,12 @@ Present in this checkout:
   runs a `supply-chain` job before building artifacts with pinned
   `cargo-deny 0.22.3` (`cargo deny check advisories bans licenses sources`
   against `deny.toml`) and pinned `cargo-audit 0.23.0` (`cargo audit`), both
-  fail-closed. An optional experimental CycloneDX source-SBOM step in that
-  job is gated on `vars.ENABLE_SBOM`, is non-blocking (`continue-on-error`),
-  and produces only a workflow artifact (not attached to the release).
+  fail-closed. An optional CycloneDX source-SBOM step in that job is gated on
+  `vars.ENABLE_SBOM`, uses the W76-validated
+  `scripts/release/generate_sbom.sh` (cargo-cyclonedx 0.5.10; see
+  [`sbom-validation.md`](sbom-validation.md)), is non-blocking
+  (`continue-on-error`), and produces only a workflow artifact (not attached
+  to the release).
   W60 builds Linux artifacts in the digest-pinned Debian 12 container
   `rust@sha256:a339861ae23e9abb272cea45dfafde21760d2ce6577a70f8a926153677902663`
   with the exact pinned Rust 1.96.0 toolchain and a fail-closed
@@ -95,10 +106,12 @@ Present in this checkout:
 
 Not present / not wired yet (TODO / blocking for GA):
 
-- No validated/attached SBOM (source, dependency graph, or container
-  image). The optional `vars.ENABLE_SBOM` experimental cargo-cyclonedx
-  0.5.10 step in `release.yml` is unvalidated, non-blocking, and not
-  attached to the draft release.
+- No attached/signed SBOM (source, dependency graph, or container image).
+  W76 validated local source-SBOM generation with pinned cargo-cyclonedx
+  0.5.10 and syft 1.58.0 (`scripts/release/generate_sbom.sh`,
+  [`sbom-validation.md`](sbom-validation.md)); the optional
+  `vars.ENABLE_SBOM` step in `release.yml` uses that generator but remains
+  non-blocking, artifact-only, and not attached to the draft release.
 - No signed provenance or SLSA-style attestations, no Sigstore/cosign/GPG
   artifact signatures.
 - Pinned `cargo-audit` and the scheduled online audit workflow are wired in
@@ -285,14 +298,21 @@ dependencies.
 - Any dependency change must keep `Cargo.lock`, `NOTICE`/license inventory,
   and (once available) SBOM in sync.
 
-## 5. SBOM generation (TODO)
+## 5. SBOM generation (validated locally; attachment/signing TODO)
 
-**Current state:** no validated SBOM is produced, committed, or attached to
-a release. Do not attach a placeholder SBOM to a release. W54 added an
-optional experimental `cargo-cyclonedx 0.5.10` source-SBOM step in
-`.github/workflows/release.yml` gated on `vars.ENABLE_SBOM == 'true'`
-(non-blocking, workflow artifact only, not attached to the draft release);
-it is unvalidated on GitHub Actions and does not satisfy the GA gate below.
+**Current state:** W76 validated local Docker source-SBOM generation with
+pinned `cargo-cyclonedx 0.5.10` (CycloneDX 1.5; 1,046 components for
+`main_main/full --target all`, all present in `Cargo.lock`; 994 for host
+target) and `syft 1.58.0` (repo inventory 17,215 components; root
+`Cargo.lock` 1,158/1,158; release tarball/extracted tree 0 components), added
+[`scripts/release/generate_sbom.sh`](../../scripts/release/generate_sbom.sh),
+and fixed the optional `vars.ENABLE_SBOM` step in
+`.github/workflows/release.yml` (previously `.cdx.json.json` filename/output
+location bug). No SBOM is committed, signed, or attached to a release; the
+workflow step remains non-blocking, workflow-artifact-only, and has not run
+on GitHub Actions. See [`sbom-validation.md`](sbom-validation.md) for exact
+commands, counts, reproducibility (fixed-path byte-identical; workspace path
+embedded), and gaps. Do not attach a placeholder SBOM to a release.
 
 **Target:**
 
@@ -581,7 +601,7 @@ Distribution requirements and controls:
 | Pinned `cargo-audit` gate | W12 | W47 baseline run with 0.23.0 (53 vulns, 15 warnings); W52 online re-run green (0 vulnerabilities, 0 warnings); W54 wired fail-closed in `release.yml` + scheduled/manual `supply-chain.yml`; GitHub Actions run evidence pending |
 | Scheduled online audit workflow (weekly + `workflow_dispatch`) | W12/W54 | Workflow config added (`.github/workflows/supply-chain.yml`, cargo-deny + cargo-audit); local YAML/actionlint validation only, no hosted run yet |
 | `cargo-vet` evaluation | W12/W4 | TODO (recommended for GA) |
-| SBOM via pinned cargo-cyclonedx 0.5.10 / syft v1.58.0 + container SBOM | W12/release-eng | Optional experimental source-SBOM step gated on `vars.ENABLE_SBOM` (non-blocking, workflow artifact only, unvalidated); validated SBOM attachment + container SBOM still TODO (blocking GA; plan in `docs/release/supply-chain-baseline.md`) |
+| SBOM via pinned cargo-cyclonedx 0.5.10 / syft v1.58.0 + container SBOM | W12/release-eng | W76 validated local generation/validation and added `scripts/release/generate_sbom.sh`; optional `vars.ENABLE_SBOM` step fixed but non-blocking/workflow-artifact-only and unexecuted on Actions; attachment/signing/container SBOM still TODO (blocking GA; see `docs/release/sbom-validation.md`) |
 | SLSA-style provenance/Sigstore attestations | W12/release-eng | TODO (blocking GA) |
 | Reproducible build recipe (path remap, vendoring, two-build check) | W12/release-eng | TODO; packaging deterministic-ish now |
 | Restore PGO/tuned builder scripts or fix README claims | W11/W12 | Open gap |
