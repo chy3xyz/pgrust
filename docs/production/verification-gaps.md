@@ -190,7 +190,6 @@ verify. It is not a verification pass.
   compaction, fsync/power loss, archive retention/backlog/offsite/encryption,
   x86_64/release, and scheduled CI remain open; see
   `docs/production/pitr-pgrust-live-results.md`.
-<<<<<<< HEAD
 - W124 update: fixed two offline-tool correctness gaps and re-ran the W120 live
   Linux validation with rebuilt workspace binaries on the W109 arm64 artifact:
   `pg_checksums` now skips pgrust `pgrcolumnar` per-table directories
@@ -217,7 +216,6 @@ verify. It is not a verification pass.
   CRCs and does not detect v0.3 columnar segment files (v0.3 requires
   dump/restore); no pgrust/native WAL cross-verification/replay drill; hosted
   release workflow/preflight with packaged binaries still unexecuted.
-=======
 - W126 update: added experimental `--source-guc NAME=VALUE` to
   `scripts/ops/pitr_drill.sh` (requires `--experimental-pgrust`, validated
   no-whitespace NAME=VALUE, applied via PGOPTIONS to source psql sessions only,
@@ -243,7 +241,6 @@ verify. It is not a verification pass.
   compaction, fsync/power loss, archive retention/backlog/offsite/encryption,
   x86_64/release, and scheduled CI drills remain open; see
   `docs/production/pitr-pgrust-live-results.md`.
->>>>>>> swarm/w126-pitr-hardening
 - W87 update: fixed three pre-existing code-level test failures: `gravity_fn`
   `t_tiers::lints` (rustfmt-moved allocation tags accepted within the
   allocation's balanced expression, generator tags after rustfmt, hand-written
