@@ -1,6 +1,7 @@
 # Live SQL regression baseline (upstream PostgreSQL 18.6 corpus vs pgrust)
 
-Status: W31 deliverable (2026-12-22). This document records the first live run
+Status: W31 deliverable (2026-12-22). Expanded 112-test follow-up (W35):
+`docs/production/sql-regression-expanded-results.md`. This document records the first live run
 of the real upstream PostgreSQL SQL regression suite (`pg_regress` + vendored
 `crates/postgres-18.6-reference/src/test/regress` SQL/expected corpus) against
 a disposable pgrust cluster on macOS arm64.
