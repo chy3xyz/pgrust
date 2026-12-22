@@ -816,3 +816,45 @@ soak/benchmark remain local Linux evidence only.
 - **Hosted verification (094f57cbce):** CI run 51151345486 **success** (all 5
   jobs), quality-gates 51152028173 **success** (loom+shuttle, Miri 27, Docker
   ASan/TSan + 34-target pagepool TSan), Wasm 51152535997 **success**.
+
+### Item 6 follow-up W127–W132 (2026-12-23)
+
+- **W127 HA fencing/split-brain + TLS/SCRAM drill:** `physical_failover_drill.sh
+  --tls-scram` automates self-signed certs/SCRAM passfile (0600)/
+  `sslmode=verify-full`, verifies TLSv1.3 on client/replica/walsender/promoted
+  node (pgrust experimental promotion + native reference live PASS; gated
+  default exit 3 preserved); new gated `ha_splitbrain_drill.sh` live PASS
+  demonstrates old primary remains writable (no automatic fencing/split-brain
+  resolution), timeline 1 vs 2 divergence, 20-row RPO gap / RTO 126 ms, naive
+  rejoin failure, rebuild from promoted pgrust via official `pg_basebackup` +
+  cascading native standby success; 13 offline tests. Promotion remains
+  gated/experimental.
+- **W128 connection memory phase 3:** MessageContext 64->16 KiB,
+  SysCacheShapeMemos 64->8, OpClassCache 64->8, Linux child-thread zeroed-stack
+  page release; live fast-profile default-on idle-tail: 1k 1.0826 MB/conn,
+  5k idle 1.2031 (HEAD control 1.2821), 5k+64 1.2088; context forest at 500
+  idle 413,704->330,624 B/conn; 0 errors/timeouts; <=1MB still open (+0.083 at
+  1k, +0.203 at 5k), 24-72h soak open.
+- **W129 pgrust checkpoint_interrupt:** test-only default-off
+  `PGRUST_TEST_CHECKPOINT_HOLD=<dir>` marker/release hook pauses checkpointer at
+  a safe pre-checkpoint point; live `checkpoint_interrupt` PASS (pending
+  CHECKPOINT blocked, starts/completes unchanged, SIGKILL recovery 500
+  committed/0 uncommitted); full pgrust drill 5 PASS/0 FAIL/0 SKIP; old
+  artifact explicit SKIP; 19 checkpointer tests.
+- **W130 lowerv4 safety:** unsafe 309->286, unwrap_expect 224->16; checked
+  byte/slice helpers, private `Rt` accessors, 186 `call_host(..).expect` to
+  typed `Reason::Bug` refusal; 639 tests passed (2 pre-existing source-text
+  failures reproduced on clean HEAD).
+- **W131 bufmgr phase 2:** unsafe 61->37; checked extent/address helpers,
+  `PageRef`/`PageMut` LSN views, RefCell private-ref TLS; 130 tests passed.
+- **W132 gravity/exec safety:** unsafe 291->204, unwrap_expect 144->8; checked
+  `bytes.rs`/raw helpers and error propagation; 298 lib + 148 integration tests
+  passed (3 pre-existing failures reproduced on clean HEAD).
+- **Merged baseline (W127-W132):** 4,451 files / 945 crates;
+  `unsafe=14,076`, `unwrap_expect=13,968`, `panic=1,130`,
+  `unimplemented_todo=0`. Wasm portability fix (`bufmgr` sysconf `c_long`
+  conversion) applied in `715c3e7949`.
+- **Hosted verification:** CI 51168254454 **success** (all 5 jobs, 715c3e7949),
+  Wasm 51168254452 **success** (715c3e7949), quality-gates 51167866738
+  **success** (loom+shuttle, Miri 27, Docker ASan/TSan + pagepool TSan,
+  29de7665a1; only wasm32 sysconf cast differs in 715c3e7949).
