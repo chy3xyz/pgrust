@@ -1,4 +1,4 @@
-//! Result rendering in psql's formats (print.c): aligned (default, border 1,
+//! Result rendering in psql's formats (print.c): aligned (border 0/1/2,
 //! linestyle ascii), unaligned, and the expanded (\x) variants. Widths are
 //! display widths (PQdsplen semantics) computed via the ported wchar crate.
 
@@ -10,22 +10,80 @@ pub const FORMAT_UNALIGNED: u8 = 1;
 #[derive(Clone)]
 pub struct PrintOptions {
     pub format: u8,
-    pub expanded: bool,
+    /// 0 = off, 1 = on, 2 = auto (C's `topt.expanded`).
+    pub expanded: u8,
     pub tuples_only: bool,
     pub null_string: String,
     pub fieldsep: String,
+    pub fieldsep_zero: bool,
     pub recordsep: String,
+    pub recordsep_zero: bool,
+    /// psql stores an int; print.c clamps anything other than 0/1 to 2.
+    pub border: i32,
+    pub default_footer: bool,
+    /// Single-byte separator for the (unsupported) CSV format; stored and
+    /// reported by \pset just like C psql.
+    pub csv_fieldsep: String,
+    /// Target width for wrapped/auto-expanded output.
+    pub columns: i32,
+    /// Only "ascii" is rendered; old-ascii/unicode are rejected by \pset.
+    pub linestyle: String,
+    /// HTML-only attributes; stored and reported, no effect on text output.
+    pub tableattr: Option<String>,
+    pub numericlocale: bool,
+    /// 0 = off, 1 = on (long output), 2 = always. No pager is implemented.
+    pub pager: u8,
+    pub pager_min_lines: i32,
+    pub title: Option<String>,
+    pub unicode_border_linestyle: String,
+    pub unicode_column_linestyle: String,
+    pub unicode_header_linestyle: String,
+    pub xheader_width: String,
 }
 
 impl Default for PrintOptions {
     fn default() -> Self {
         PrintOptions {
             format: FORMAT_ALIGNED,
-            expanded: false,
+            expanded: 0,
             tuples_only: false,
             null_string: String::new(),
             fieldsep: "|".into(),
+            fieldsep_zero: false,
             recordsep: "\n".into(),
+            recordsep_zero: false,
+            border: 1,
+            default_footer: true,
+            csv_fieldsep: ",".into(),
+            columns: 0,
+            linestyle: "ascii".into(),
+            tableattr: None,
+            numericlocale: false,
+            pager: 1,
+            pager_min_lines: 0,
+            title: None,
+            unicode_border_linestyle: "single".into(),
+            unicode_column_linestyle: "single".into(),
+            unicode_header_linestyle: "single".into(),
+            xheader_width: "full".into(),
+        }
+    }
+}
+
+impl PrintOptions {
+    pub fn field_sep(&self) -> &str {
+        if self.fieldsep_zero {
+            "\0"
+        } else {
+            &self.fieldsep
+        }
+    }
+
+    pub fn record_sep(&self) -> &str {
+        if self.recordsep_zero {
+            "\0"
+        } else {
+            &self.recordsep
         }
     }
 }
@@ -129,16 +187,136 @@ fn wcsformat(s: &str) -> String {
     out
 }
 
+/// Apply LC_NUMERIC-style grouping to right-aligned numeric cells when
+/// `\pset numericlocale on` is active (print.c format_numeric_locale).
+/// Upstream psql never calls setlocale(), so in practice this is the C locale
+/// (thousands_sep "," with 3-digit groups, decimal_point "."); using
+/// localeconv() mirrors print.c's setDecimalLocale().
+pub fn apply_numeric_locale(t: &mut Table, opt: &PrintOptions) {
+    if !opt.numericlocale {
+        return;
+    }
+    let (decimal_point, thousands_sep, groupdigits) = decimal_locale();
+    for row in &mut t.cells {
+        for (j, cell) in row.iter_mut().enumerate() {
+            if t.aligns.get(j) != Some(&'r') {
+                continue;
+            }
+            if let Some(v) = cell.as_mut() {
+                *v = format_numeric_locale(v, &decimal_point, &thousands_sep, groupdigits);
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+fn c_string(p: *const libc::c_char) -> String {
+    if p.is_null() {
+        return String::new();
+    }
+    // SAFETY: localeconv returns NUL-terminated strings owned by libc.
+    unsafe { std::ffi::CStr::from_ptr(p) }
+        .to_string_lossy()
+        .into_owned()
+}
+
+#[cfg(unix)]
+fn decimal_locale() -> (String, String, usize) {
+    // SAFETY: localeconv() returns a pointer to static lconv storage.
+    unsafe {
+        let lc = libc::localeconv();
+        if lc.is_null() {
+            return (".".into(), ",".into(), 3);
+        }
+        let dec = {
+            let s = c_string((*lc).decimal_point);
+            if s.is_empty() {
+                ".".to_string()
+            } else {
+                s
+            }
+        };
+        let g = if (*lc).grouping.is_null() {
+            0
+        } else {
+            *(*lc).grouping as i32
+        };
+        let groupdigits = if (1..=6).contains(&g) { g as usize } else { 3 };
+        let ts = {
+            let s = c_string((*lc).thousands_sep);
+            if !s.is_empty() {
+                s
+            } else if dec != "," {
+                ",".to_string()
+            } else {
+                ".".to_string()
+            }
+        };
+        (dec, ts, groupdigits)
+    }
+}
+
+#[cfg(not(unix))]
+fn decimal_locale() -> (String, String, usize) {
+    (".".into(), ",".into(), 3)
+}
+
+fn format_numeric_locale(
+    s: &str,
+    decimal_point: &str,
+    thousands_sep: &str,
+    groupdigits: usize,
+) -> String {
+    if !s.bytes().all(|b| b"0123456789+-.eE".contains(&b)) {
+        return s.to_string();
+    }
+    let b = s.as_bytes();
+    let sign_len = usize::from(b.first().is_some_and(|c| *c == b'-' || *c == b'+'));
+    let int_len = b[sign_len..]
+        .iter()
+        .take_while(|c| c.is_ascii_digit())
+        .count();
+    let mut out = String::new();
+    if sign_len == 1 {
+        out.push(b[0] as char);
+    }
+    let mut leading = int_len % groupdigits;
+    if leading == 0 {
+        leading = groupdigits;
+    }
+    for i in 0..int_len {
+        if i > 0 {
+            leading -= 1;
+            if leading == 0 {
+                out.push_str(thousands_sep);
+                leading = groupdigits;
+            }
+        }
+        out.push(b[sign_len + i] as char);
+    }
+    let mut i = sign_len + int_len;
+    if i < b.len() && b[i] == b'.' {
+        out.push_str(decimal_point);
+        i += 1;
+    }
+    if let Ok(rest) = std::str::from_utf8(&b[i..]) {
+        out.push_str(rest);
+    }
+    out
+}
+
 pub fn print_table(t: &Table, opt: &PrintOptions, out: &mut dyn Write) -> std::io::Result<()> {
     if opt.format == FORMAT_UNALIGNED {
-        if opt.expanded {
+        if opt.expanded == 1 {
             print_unaligned_vertical(t, opt, out)
         } else {
             print_unaligned_text(t, opt, out)
         }
-    } else if opt.expanded {
+    } else if opt.expanded == 1 {
         print_aligned_vertical(t, opt, out)
     } else {
+        // expanded == 2 (auto) is resolved inside print_aligned_text once the
+        // natural width is known.
         print_aligned_text(t, opt, out)
     }
 }
@@ -151,22 +329,91 @@ fn default_footer(nrows: usize) -> String {
     }
 }
 
+fn footers_with_default(t: &Table, opt: &PrintOptions) -> Option<Vec<String>> {
+    if let Some(fs) = &t.footers {
+        Some(fs.clone())
+    } else if opt.default_footer {
+        Some(vec![default_footer(t.cells.len())])
+    } else {
+        None
+    }
+}
+
+fn clamp_border(b: i32) -> usize {
+    match b {
+        0 => 0,
+        1 => 1,
+        _ => 2,
+    }
+}
+
+/// print.c's _print_horizontal_line for the ascii line style.
+fn horizontal_line(
+    ncolumns: usize,
+    widths: &[usize],
+    border: usize,
+    out: &mut dyn Write,
+) -> std::io::Result<()> {
+    match border {
+        0 => {
+            for (j, w) in widths.iter().enumerate().take(ncolumns) {
+                if j > 0 {
+                    out.write_all(b" ")?;
+                }
+                out.write_all("-".repeat(*w).as_bytes())?;
+            }
+            out.write_all(b"\n")?;
+        }
+        1 => {
+            if ncolumns == 0 {
+                out.write_all(b"--\n")?;
+                return Ok(());
+            }
+            out.write_all(b"-")?;
+            for j in 0..ncolumns {
+                if j > 0 {
+                    out.write_all(b"-+-")?;
+                }
+                out.write_all("-".repeat(widths[j]).as_bytes())?;
+            }
+            out.write_all(b"-\n")?;
+        }
+        _ => {
+            if ncolumns == 0 {
+                out.write_all(b"+--+\n")?;
+                return Ok(());
+            }
+            out.write_all(b"+-")?;
+            for j in 0..ncolumns {
+                if j > 0 {
+                    out.write_all(b"-+-")?;
+                }
+                out.write_all("-".repeat(widths[j]).as_bytes())?;
+            }
+            out.write_all(b"-+\n")?;
+        }
+    }
+    Ok(())
+}
+
+fn border_base_width(ncols: usize, border: usize) -> usize {
+    match border {
+        0 => ncols,
+        1 => ncols * 3 - usize::from(ncols > 0),
+        _ => ncols * 3 + 1,
+    }
+}
+
 fn print_aligned_text(t: &Table, opt: &PrintOptions, out: &mut dyn Write) -> std::io::Result<()> {
     let ncols = t.headers.len();
-    let nrows = t.cells.len();
+    let border = clamp_border(opt.border);
 
     // Neutralize control chars in server-controlled headers exactly as
     // upstream pg_wcsformat does (terminal escape-injection defense), before
     // any width computation so widths reflect the displayed text.
     let headers: Vec<String> = t.headers.iter().map(|h| wcsformat(h)).collect();
+    let header_lines: Vec<Vec<&str>> = headers.iter().map(|h| cell_lines(h)).collect();
 
-    // Column widths: max over header and all cell lines.
-    let mut widths: Vec<usize> = headers.iter().map(|h| dsplen(h)).collect();
-    if opt.tuples_only {
-        for w in widths.iter_mut() {
-            *w = 0;
-        }
-    }
     // Resolve cell text (NULL replacement) once, then neutralize control chars
     // the same way upstream pg_wcsformat does.
     let resolved: Vec<Vec<String>> = t
@@ -178,65 +425,96 @@ fn print_aligned_text(t: &Table, opt: &PrintOptions, out: &mut dyn Write) -> std
                 .collect()
         })
         .collect();
+
+    // Column widths: max over header lines and all cell lines (upstream
+    // includes the headers even in tuples-only mode).
+    let mut header_widths: Vec<usize> = vec![0; ncols];
+    let mut widths: Vec<usize> = vec![0; ncols];
+    for j in 0..ncols {
+        for line in &header_lines[j] {
+            let w = dsplen(line);
+            header_widths[j] = header_widths[j].max(w);
+            widths[j] = widths[j].max(w);
+        }
+    }
     for row in &resolved {
         for (j, cell) in row.iter().enumerate() {
+            if j >= ncols {
+                continue;
+            }
             for line in cell_lines(cell) {
-                let w = dsplen(line);
-                if w > widths[j] {
-                    widths[j] = w;
-                }
+                widths[j] = widths[j].max(dsplen(line));
             }
         }
     }
 
+    // expanded == 2 (auto): escape to vertical mode if the natural width
+    // exceeds \pset columns (print.c print_aligned_text).
+    if opt.expanded == 2 && opt.columns > 0 && ncols > 1 {
+        let base = border_base_width(ncols, border);
+        let width_total = base + widths.iter().sum::<usize>();
+        let total_header_width = base + header_widths.iter().sum::<usize>();
+        let cols = opt.columns as usize;
+        if cols < total_header_width || cols < width_total {
+            return print_aligned_vertical(t, opt, out);
+        }
+    }
+
     let total_width: usize = if ncols > 0 {
-        widths.iter().map(|w| w + 2).sum::<usize>() + ncols.saturating_sub(1)
+        border_base_width(ncols, border) + widths.iter().sum::<usize>()
     } else {
         0
     };
-    if let Some(title) = &t.title {
-        // Centered over the total table width.
-        let tw = dsplen(title);
-        let lpad = if total_width > tw {
-            (total_width - tw) / 2
-        } else {
-            0
-        };
-        writeln!(out, "{}{}", " ".repeat(lpad), title)?;
-    }
     if !opt.tuples_only {
+        if let Some(title) = &t.title {
+            // Centered over the total table width.
+            let tw = dsplen(title);
+            let lpad = if total_width > tw {
+                (total_width - tw) / 2
+            } else {
+                0
+            };
+            writeln!(out, "{}{}", " ".repeat(lpad), title)?;
+        }
+        if border == 2 {
+            horizontal_line(ncols, &widths, border, out)?;
+        }
         if ncols > 0 {
-            // Header: centered, extra space to the right; fully padded
-            // including the trailing space of the last column.
-            let mut line = String::new();
-            for (j, h) in headers.iter().enumerate() {
-                if j > 0 {
-                    line.push('|');
+            let max_h = header_lines.iter().map(|l| l.len()).max().unwrap_or(0);
+            for hl in 0..max_h {
+                if border == 2 {
+                    out.write_all(b"|")?;
                 }
-                let hw = dsplen(h);
-                let nb = widths[j].saturating_sub(hw);
-                let l = nb / 2;
-                let r = nb - l;
-                line.push(' ');
-                line.push_str(&" ".repeat(l));
-                line.push_str(h);
-                line.push_str(&" ".repeat(r));
-                line.push(' ');
+                for j in 0..ncols {
+                    if border != 0 {
+                        out.write_all(b" ")?;
+                    }
+                    let lines = &header_lines[j];
+                    if let Some(htext) = lines.get(hl).copied() {
+                        let hw = dsplen(htext);
+                        let nb = widths[j].saturating_sub(hw);
+                        let l = nb / 2;
+                        let r = nb - l;
+                        out.write_all(" ".repeat(l).as_bytes())?;
+                        out.write_all(htext.as_bytes())?;
+                        out.write_all(" ".repeat(r).as_bytes())?;
+                        let more = hl + 1 < lines.len();
+                        out.write_all(if more { b"+" } else { b" " })?;
+                    } else {
+                        out.write_all(" ".repeat(widths[j]).as_bytes())?;
+                        out.write_all(b" ")?;
+                    }
+                    if border != 0 && j + 1 < ncols {
+                        out.write_all(b"|")?;
+                    }
+                }
+                if border == 2 {
+                    out.write_all(b"|")?;
+                }
+                out.write_all(b"\n")?;
             }
-            writeln!(out, "{line}")?;
         }
-        // Separator ("--" for a zero-column result, as psql prints).
-        let mut sep = String::new();
-        for (j, w) in widths.iter().enumerate() {
-            if j > 0 {
-                sep.push('+');
-            }
-            sep.push_str(&"-".repeat(w + 2));
-        }
-        if ncols == 0 {
-            sep.push_str("--");
-        }
-        writeln!(out, "{sep}")?;
+        horizontal_line(ncols, &widths, border, out)?;
     }
 
     for row in &resolved {
@@ -247,58 +525,125 @@ fn print_aligned_text(t: &Table, opt: &PrintOptions, out: &mut dyn Write) -> std
         let split: Vec<Vec<&str>> = row.iter().map(|c| cell_lines(c)).collect();
         let nlines = split.iter().map(|l| l.len()).max().unwrap_or(1);
         for ln in 0..nlines {
-            let mut line = String::new();
+            if border == 2 {
+                out.write_all(b"|")?;
+            }
             for j in 0..ncols {
-                if j > 0 {
-                    line.push('|');
-                }
-                let cell_line = split[j].get(ln).copied().unwrap_or("");
-                // In-cell continuation marker: '+' when more lines follow in
-                // THIS cell (it takes the trailing-space slot).
-                let more = ln + 1 < split[j].len();
-                let w = dsplen(cell_line);
-                let pad = widths[j].saturating_sub(w);
+                let lines = &split[j];
+                let cell_line = lines.get(ln).copied();
+                let has_more = ln + 1 < lines.len();
                 let last = j + 1 == ncols;
-                line.push(' ');
-                if last && cell_line.is_empty() && !more {
-                    // Trailing empty cell (NULL or exhausted continuation):
-                    // psql emits nothing past the leading space.
-                } else if t.aligns.get(j) == Some(&'r') {
-                    line.push_str(&" ".repeat(pad));
-                    line.push_str(cell_line);
-                    if more {
-                        line.push('+');
-                    } else if !last {
-                        line.push(' ');
+                let finalspaces = border == 2 || !last;
+                let right = t.aligns.get(j) == Some(&'r');
+                if border != 0 {
+                    out.write_all(b" ")?;
+                }
+                if let Some(line) = cell_line {
+                    let w = dsplen(line);
+                    let pad = widths[j].saturating_sub(w);
+                    if right {
+                        out.write_all(" ".repeat(pad).as_bytes())?;
+                        out.write_all(line.as_bytes())?;
+                    } else {
+                        out.write_all(line.as_bytes())?;
+                        if finalspaces || has_more {
+                            out.write_all(" ".repeat(pad).as_bytes())?;
+                        }
                     }
-                } else {
-                    line.push_str(cell_line);
-                    if more {
-                        line.push_str(&" ".repeat(pad));
-                        line.push('+');
-                    } else if !last {
-                        line.push_str(&" ".repeat(pad));
-                        line.push(' ');
-                    }
+                } else if finalspaces {
+                    out.write_all(" ".repeat(widths[j]).as_bytes())?;
+                }
+                if has_more {
+                    out.write_all(b"+")?;
+                } else if border == 2 || !last {
+                    out.write_all(b" ")?;
+                }
+                if border != 0 && !last {
+                    out.write_all(b"|")?;
                 }
             }
-            writeln!(out, "{line}")?;
+            if border == 2 {
+                out.write_all(b"|")?;
+            }
+            out.write_all(b"\n")?;
         }
     }
 
-    match &t.footers {
-        Some(fs) => {
+    if border == 2 {
+        horizontal_line(ncols, &widths, border, out)?;
+    }
+    if !opt.tuples_only {
+        if let Some(fs) = footers_with_default(t, opt) {
             for f in fs {
                 writeln!(out, "{f}")?;
             }
         }
-        None => {
-            if !opt.tuples_only {
-                writeln!(out, "{}", default_footer(nrows))?;
-            }
-        }
     }
     writeln!(out)?;
+    Ok(())
+}
+
+/// print_aligned_vertical_line for the ascii line style (border 0/1/2).
+fn aligned_vertical_record_line(
+    record: Option<usize>,
+    hwidth: usize,
+    dwidth: usize,
+    border: usize,
+    out: &mut dyn Write,
+) -> std::io::Result<()> {
+    let mut line = String::new();
+    if border == 2 {
+        line.push_str("+-");
+    } else if border == 1 {
+        line.push('-');
+    }
+    let text = match record {
+        Some(n) if border == 0 => format!("* Record {n}"),
+        Some(n) => format!("[ RECORD {n} ]"),
+        None => String::new(),
+    };
+    let mut reclen = text.chars().count() as i64;
+    line.push_str(&text);
+    if border != 2 {
+        reclen += 1;
+    }
+    let mut i = reclen;
+    while i < hwidth as i64 {
+        line.push(if border > 0 { '-' } else { ' ' });
+        i += 1;
+    }
+    reclen -= hwidth as i64;
+    if border > 0 {
+        if reclen <= 0 {
+            line.push('-');
+        }
+        reclen -= 1;
+        if reclen <= 0 {
+            line.push('+');
+        }
+        reclen -= 1;
+        if reclen <= 0 {
+            line.push('-');
+        }
+        reclen -= 1;
+    } else if reclen <= 0 {
+        line.push(' ');
+    } else {
+        reclen -= 1;
+    }
+    if reclen < 0 {
+        reclen = 0;
+    }
+    let dw = (dwidth as i64).max(reclen);
+    let mut i = reclen;
+    while i < dw {
+        line.push(if border > 0 { '-' } else { ' ' });
+        i += 1;
+    }
+    if border == 2 {
+        line.push_str("-+");
+    }
+    writeln!(out, "{line}")?;
     Ok(())
 }
 
@@ -308,18 +653,9 @@ fn print_aligned_vertical(
     out: &mut dyn Write,
 ) -> std::io::Result<()> {
     let ncols = t.headers.len();
-    if let Some(title) = &t.title {
-        writeln!(out, "{title}")?;
-    }
-    if t.cells.is_empty() {
-        writeln!(out, "(0 rows)")?;
-        writeln!(out)?;
-        return Ok(());
-    }
-    // Neutralize control chars in server-controlled headers and cells exactly
-    // as upstream pg_wcsformat does (terminal escape-injection defense).
+    let border = clamp_border(opt.border);
     let headers: Vec<String> = t.headers.iter().map(|h| wcsformat(h)).collect();
-    let hwidth = headers.iter().map(|h| dsplen(h)).max().unwrap_or(0);
+    let header_lines: Vec<Vec<&str>> = headers.iter().map(|h| cell_lines(h)).collect();
     let resolved: Vec<Vec<String>> = t
         .cells
         .iter()
@@ -329,63 +665,168 @@ fn print_aligned_vertical(
                 .collect()
         })
         .collect();
-    let mut dwidth = 0usize;
-    for row in &resolved {
-        for cell in row {
-            for line in cell_lines(cell) {
-                dwidth = dwidth.max(dsplen(line));
-            }
-        }
+
+    let hmultiline = header_lines.iter().any(|l| l.len() > 1);
+    let dmultiline = resolved.iter().flatten().any(|c| cell_lines(c).len() > 1);
+    let hwidth = header_lines
+        .iter()
+        .flat_map(|l| l.iter())
+        .map(|l| dsplen(l))
+        .max()
+        .unwrap_or(0);
+    let dwidth_content = resolved
+        .iter()
+        .flatten()
+        .flat_map(|c| cell_lines(c))
+        .map(dsplen)
+        .max()
+        .unwrap_or(0);
+
+    let mut swidth = match border {
+        0 => 1 + usize::from(hmultiline),
+        1 => 3,
+        _ => 7,
+    };
+    if dmultiline && border < 2 {
+        swidth += 1;
     }
-    // upstream 07a6c262beee (18.6): psql: Fix expanded aligned output
-    // (widen the data column to the "-[ RECORD n ]" line).
-    let dmultiline = resolved.iter().flatten().any(|c| c.contains('\n'));
-    let swidth = 3 + usize::from(dmultiline);
     let rwidth = if opt.tuples_only {
         0
     } else {
-        12 + resolved.len().to_string().len()
-    };
-    dwidth = (hwidth + swidth + dwidth).max(rwidth) - hwidth - swidth;
-
-    for (i, row) in resolved.iter().enumerate() {
-        if !opt.tuples_only {
-            // "-[ RECORD N ]----" padded with '-' out to the full line width
-            // (hwidth + 3 + dwidth), never truncated below its own length.
-            let hdr = format!("-[ RECORD {} ]", i + 1);
-            let total = hwidth + 3 + dwidth;
-            let mut line = hdr;
-            while dsplen(&line) < total {
-                line.push('-');
+        let digits = if resolved.is_empty() {
+            1
+        } else {
+            resolved.len().to_string().len()
+        };
+        digits
+            + match border {
+                0 => 9,
+                1 => 12,
+                _ => 15,
             }
-            writeln!(out, "{line}")?;
-        } else if i > 0 {
-            writeln!(out)?;
+    };
+    let width = (hwidth + swidth + dwidth_content).max(rwidth);
+    let dwidth = width - hwidth - swidth;
+
+    if !opt.tuples_only {
+        if let Some(title) = &t.title {
+            writeln!(out, "{title}")?;
+        }
+    }
+    if t.cells.is_empty() {
+        if !opt.tuples_only {
+            if let Some(fs) = footers_with_default(t, opt) {
+                for f in fs {
+                    writeln!(out, "{f}")?;
+                }
+            }
+        }
+        writeln!(out)?;
+        return Ok(());
+    }
+
+    for (ri, row) in resolved.iter().enumerate() {
+        if !opt.tuples_only {
+            aligned_vertical_record_line(Some(ri + 1), hwidth, dwidth, border, out)?;
+        } else if ri != 0 || border == 2 {
+            aligned_vertical_record_line(None, hwidth, dwidth, border, out)?;
         }
         for j in 0..ncols {
-            let name = &headers[j];
-            let lines = cell_lines(&row[j]);
-            for (ln, l) in lines.iter().enumerate() {
-                let more = ln + 1 < lines.len();
-                let label = if ln == 0 { name.as_str() } else { "" };
-                let pad = hwidth - dsplen(label);
-                let mut outl = String::new();
-                outl.push_str(label);
-                outl.push_str(&" ".repeat(pad));
-                outl.push_str(" | ");
-                outl.push_str(l);
-                if more {
-                    // Value padded to the data width, wrap marker after.
-                    outl.push_str(&" ".repeat(dwidth.saturating_sub(dsplen(l))));
-                    outl.push('+');
+            let hlines = &header_lines[j];
+            let dlines = cell_lines(&row[j]);
+            let mut hline_idx = 0usize;
+            let mut dline_idx = 0usize;
+            let mut hcomplete = false;
+            let mut dcomplete = false;
+            while !dcomplete || !hcomplete {
+                if border == 2 {
+                    out.write_all(b"|")?;
                 }
-                writeln!(out, "{outl}")?;
+                // Header part.
+                if !hcomplete {
+                    if let Some(htext) = hlines.get(hline_idx).copied() {
+                        if border == 2 {
+                            out.write_all(b" ")?;
+                        }
+                        let hw = dsplen(htext);
+                        out.write_all(htext.as_bytes())?;
+                        out.write_all(" ".repeat(hwidth.saturating_sub(hw)).as_bytes())?;
+                        let more = hline_idx + 1 < hlines.len();
+                        if more {
+                            if border > 0 || hmultiline {
+                                out.write_all(b"+")?;
+                            }
+                            hline_idx += 1;
+                        } else {
+                            if border > 0 || hmultiline {
+                                out.write_all(b" ")?;
+                            }
+                            hcomplete = true;
+                        }
+                    } else {
+                        hcomplete = true;
+                    }
+                } else {
+                    let mut sw = hwidth + border;
+                    if border == 0 && hmultiline {
+                        sw += 1;
+                    }
+                    out.write_all(" ".repeat(sw).as_bytes())?;
+                }
+                // Separator.
+                if border > 0 {
+                    out.write_all(b"|")?;
+                }
+                // Data part.
+                if !dcomplete {
+                    if let Some(dtext) = dlines.get(dline_idx).copied() {
+                        out.write_all(b" ")?;
+                        let w = dsplen(dtext);
+                        let consumed = w.min(dwidth);
+                        out.write_all(dtext.as_bytes())?;
+                        let pad = dwidth.saturating_sub(consumed);
+                        let more = dline_idx + 1 < dlines.len();
+                        if more {
+                            if border > 1 || dmultiline {
+                                out.write_all(" ".repeat(pad).as_bytes())?;
+                                out.write_all(b"+")?;
+                            }
+                            dline_idx += 1;
+                        } else {
+                            if border > 1 {
+                                out.write_all(" ".repeat(pad).as_bytes())?;
+                                out.write_all(b" ")?;
+                            }
+                            dcomplete = true;
+                        }
+                        if border == 2 {
+                            out.write_all(b"|")?;
+                        }
+                        out.write_all(b"\n")?;
+                    } else {
+                        dcomplete = true;
+                    }
+                } else if border < 2 {
+                    out.write_all(b"\n")?;
+                } else {
+                    out.write_all(" ".repeat(dwidth + 2).as_bytes())?;
+                    out.write_all(b"|\n")?;
+                }
             }
         }
     }
-    if let Some(fs) = &t.footers {
-        for f in fs {
-            writeln!(out, "{f}")?;
+
+    if border == 2 {
+        aligned_vertical_record_line(None, hwidth, dwidth, border, out)?;
+    }
+    if !opt.tuples_only {
+        if let Some(fs) = &t.footers {
+            if border < 2 {
+                writeln!(out)?;
+            }
+            for f in fs {
+                writeln!(out, "{f}")?;
+            }
         }
     }
     writeln!(out)?;
@@ -393,31 +834,50 @@ fn print_aligned_vertical(
 }
 
 fn print_unaligned_text(t: &Table, opt: &PrintOptions, out: &mut dyn Write) -> std::io::Result<()> {
-    if let Some(title) = &t.title {
-        writeln!(out, "{title}")?;
-    }
-    if !opt.tuples_only && !t.headers.is_empty() {
-        let line = t.headers.join(&opt.fieldsep);
-        write!(out, "{line}{}", opt.recordsep)?;
+    let recordsep = opt.record_sep();
+    let fieldsep = opt.field_sep();
+    let mut need_recordsep = false;
+    if !opt.tuples_only {
+        if let Some(title) = &t.title {
+            write!(out, "{title}{recordsep}")?;
+        }
+        for (j, h) in t.headers.iter().enumerate() {
+            if j > 0 {
+                write!(out, "{fieldsep}")?;
+            }
+            write!(out, "{h}")?;
+        }
+        need_recordsep = true;
     }
     for row in &t.cells {
-        let line = row
-            .iter()
-            .map(|c| c.clone().unwrap_or_else(|| opt.null_string.clone()))
-            .collect::<Vec<_>>()
-            .join(&opt.fieldsep);
-        write!(out, "{line}{}", opt.recordsep)?;
+        if need_recordsep {
+            write!(out, "{recordsep}")?;
+        }
+        for (j, c) in row.iter().enumerate() {
+            if j > 0 {
+                write!(out, "{fieldsep}")?;
+            }
+            let v = c.as_deref().unwrap_or(&opt.null_string);
+            write!(out, "{v}")?;
+        }
+        need_recordsep = true;
     }
-    match &t.footers {
-        Some(fs) => {
+    if !opt.tuples_only {
+        if let Some(fs) = footers_with_default(t, opt) {
             for f in fs {
-                write!(out, "{f}{}", opt.recordsep)?;
+                if need_recordsep {
+                    write!(out, "{recordsep}")?;
+                }
+                write!(out, "{f}")?;
+                need_recordsep = true;
             }
         }
-        None => {
-            if !opt.tuples_only {
-                write!(out, "{}{}", default_footer(t.cells.len()), opt.recordsep)?;
-            }
+    }
+    if need_recordsep {
+        if opt.recordsep_zero {
+            out.write_all(b"\0")?;
+        } else {
+            out.write_all(b"\n")?;
         }
     }
     Ok(())
@@ -428,25 +888,45 @@ fn print_unaligned_vertical(
     opt: &PrintOptions,
     out: &mut dyn Write,
 ) -> std::io::Result<()> {
-    if let Some(title) = &t.title {
-        writeln!(out, "{title}")?;
-    }
-    for (i, row) in t.cells.iter().enumerate() {
-        if i > 0 {
-            write!(out, "{}", opt.recordsep)?;
+    let recordsep = opt.record_sep();
+    let fieldsep = opt.field_sep();
+    let ncols = t.headers.len();
+    let mut need_recordsep = false;
+    if !opt.tuples_only {
+        if let Some(title) = &t.title {
+            write!(out, "{title}")?;
+            need_recordsep = true;
         }
+    }
+    for row in &t.cells {
         for (j, c) in row.iter().enumerate() {
-            let v = c.clone().unwrap_or_else(|| opt.null_string.clone());
-            write!(
-                out,
-                "{}{}{}{}",
-                t.headers[j], opt.fieldsep, v, opt.recordsep
-            )?;
+            if need_recordsep {
+                write!(out, "{recordsep}{recordsep}")?;
+                need_recordsep = false;
+            }
+            let h = t.headers.get(j).map(|s| s.as_str()).unwrap_or("");
+            let v = c.as_deref().unwrap_or(&opt.null_string);
+            write!(out, "{h}{fieldsep}{v}")?;
+            if j + 1 < ncols {
+                write!(out, "{recordsep}")?;
+            } else {
+                need_recordsep = true;
+            }
         }
     }
-    if let Some(fs) = &t.footers {
-        for f in fs {
-            write!(out, "{f}{}", opt.recordsep)?;
+    if !opt.tuples_only {
+        if let Some(fs) = &t.footers {
+            write!(out, "{recordsep}")?;
+            for f in fs {
+                write!(out, "{recordsep}{f}")?;
+            }
+        }
+    }
+    if need_recordsep {
+        if opt.recordsep_zero {
+            out.write_all(b"\0")?;
+        } else {
+            out.write_all(b"\n")?;
         }
     }
     Ok(())
@@ -476,7 +956,7 @@ mod tests {
     #[test]
     fn expanded_narrow_multiline_cell_pads_to_record_header() {
         let opt = PrintOptions {
-            expanded: true,
+            expanded: 1,
             ..PrintOptions::default()
         };
         assert_eq!(
@@ -485,7 +965,7 @@ mod tests {
         );
         assert_eq!(render(&one_cell("1"), &opt), "-[ RECORD 1 ]\na | 1\n\n");
         let topt = PrintOptions {
-            expanded: true,
+            expanded: 1,
             tuples_only: true,
             ..PrintOptions::default()
         };
@@ -495,7 +975,7 @@ mod tests {
     #[test]
     fn expanded_record_header_digits_widen_data_column() {
         let opt = PrintOptions {
-            expanded: true,
+            expanded: 1,
             ..PrintOptions::default()
         };
         // 12 records: "-[ RECORD 10 ]" is 14 wide, so dwidth = 14 - 1 - 4 = 9.
@@ -517,5 +997,160 @@ mod tests {
             s.contains("-[ RECORD 10 ]\nn | 10\nm | l1       +\n  | l2\n"),
             "{s}"
         );
+    }
+
+    fn two_by_two() -> Table {
+        Table {
+            title: None,
+            headers: vec!["a".into(), "b".into()],
+            aligns: vec!['l', 'l'],
+            cells: vec![
+                vec![Some("1".into()), None],
+                vec![Some("2".into()), Some("x".into())],
+            ],
+            footers: None,
+        }
+    }
+
+    #[test]
+    fn null_string_is_rendered_in_aligned_and_unaligned() {
+        let opt = PrintOptions {
+            null_string: "(null)".into(),
+            ..PrintOptions::default()
+        };
+        let s = render(&two_by_two(), &opt);
+        assert!(s.contains(" 1 | (null)"), "{s}");
+        let opt = PrintOptions {
+            format: FORMAT_UNALIGNED,
+            null_string: "NULL".into(),
+            ..PrintOptions::default()
+        };
+        let s = render(&two_by_two(), &opt);
+        assert_eq!(s, "a|b\n1|NULL\n2|x\n(2 rows)\n");
+    }
+
+    #[test]
+    fn tuples_only_omits_header_footer_and_title() {
+        let mut t = two_by_two();
+        t.title = Some("Title".into());
+        let opt = PrintOptions {
+            tuples_only: true,
+            ..PrintOptions::default()
+        };
+        let s = render(&t, &opt);
+        assert_eq!(s, " 1 | \n 2 | x\n\n");
+        let opt = PrintOptions {
+            tuples_only: true,
+            format: FORMAT_UNALIGNED,
+            ..PrintOptions::default()
+        };
+        let s = render(&t, &opt);
+        assert_eq!(s, "1|\n2|x\n");
+    }
+
+    #[test]
+    fn footer_can_be_disabled() {
+        let opt = PrintOptions {
+            default_footer: false,
+            ..PrintOptions::default()
+        };
+        let s = render(&two_by_two(), &opt);
+        assert!(s.ends_with("\n\n") && !s.contains("rows)"), "{s}");
+    }
+
+    #[test]
+    fn border_0_and_2_render_aligned() {
+        let opt = PrintOptions {
+            border: 0,
+            ..PrintOptions::default()
+        };
+        let s = render(&two_by_two(), &opt);
+        assert_eq!(s, "a b \n- -\n1 \n2 x\n(2 rows)\n\n");
+        let opt = PrintOptions {
+            border: 2,
+            ..PrintOptions::default()
+        };
+        let s = render(&two_by_two(), &opt);
+        assert_eq!(
+            s,
+            "+---+---+\n| a | b |\n+---+---+\n| 1 |   |\n| 2 | x |\n+---+---+\n(2 rows)\n\n"
+        );
+    }
+
+    #[test]
+    fn border_0_and_2_expanded() {
+        let opt = PrintOptions {
+            border: 0,
+            expanded: 1,
+            ..PrintOptions::default()
+        };
+        let s = render(&two_by_two(), &opt);
+        assert_eq!(s, "* Record 1\na 1\nb \n* Record 2\na 2\nb x\n\n");
+        let opt = PrintOptions {
+            border: 2,
+            expanded: 1,
+            ..PrintOptions::default()
+        };
+        let s = render(&two_by_two(), &opt);
+        assert_eq!(
+            s,
+            "+-[ RECORD 1 ]-+\n| a | 1        |\n| b |          |\n+-[ RECORD 2 ]-+\n| a | 2        |\n| b | x        |\n+---+----------+\n\n"
+        );
+    }
+
+    #[test]
+    fn unaligned_fieldsep_recordsep_and_zero_variants() {
+        let opt = PrintOptions {
+            format: FORMAT_UNALIGNED,
+            tuples_only: true,
+            fieldsep: ",".into(),
+            recordsep: ";".into(),
+            ..PrintOptions::default()
+        };
+        let s = render(&two_by_two(), &opt);
+        assert_eq!(s, "1,;2,x\n");
+        let opt = PrintOptions {
+            format: FORMAT_UNALIGNED,
+            tuples_only: true,
+            fieldsep_zero: true,
+            recordsep_zero: true,
+            ..PrintOptions::default()
+        };
+        let mut out = Vec::new();
+        print_table(&two_by_two(), &opt, &mut out).unwrap();
+        assert_eq!(out, b"1\0\02\0x\0");
+    }
+
+    #[test]
+    fn unaligned_expanded_title_and_footers() {
+        let mut t = two_by_two();
+        t.title = Some("T".into());
+        t.footers = Some(vec!["F".into()]);
+        let opt = PrintOptions {
+            format: FORMAT_UNALIGNED,
+            expanded: 1,
+            ..PrintOptions::default()
+        };
+        let s = render(&t, &opt);
+        assert_eq!(s, "T\n\na|1\nb|\n\na|2\nb|x\n\nF\n");
+    }
+
+    #[test]
+    fn numeric_locale_formats_right_aligned_numbers() {
+        let t = Table {
+            title: None,
+            headers: vec!["n".into()],
+            aligns: vec!['r'],
+            cells: vec![vec![Some("1234.5".into())], vec![None]],
+            footers: None,
+        };
+        let mut t = t;
+        let opt = PrintOptions {
+            numericlocale: true,
+            ..PrintOptions::default()
+        };
+        apply_numeric_locale(&mut t, &opt);
+        assert_eq!(t.cells[0][0].as_deref(), Some("1,234.5"));
+        assert!(t.cells[1][0].is_none());
     }
 }

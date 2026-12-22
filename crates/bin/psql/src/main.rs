@@ -291,7 +291,11 @@ pub fn send_query(
             Ok(None) => break,
             Ok(Some(r)) => match r.status {
                 ExecStatus::TuplesOk => {
-                    let t = result_to_table(&r);
+                    let mut t = result_to_table(&r);
+                    print::apply_numeric_locale(&mut t, &st.popt);
+                    if let Some(title) = &st.popt.title {
+                        t.title = Some(title.clone());
+                    }
                     let mut out = std::io::stdout();
                     let _ = print::print_table(&t, &st.popt, &mut out);
                     let _ = out.flush();
@@ -504,7 +508,7 @@ fn main() {
             "-a" | "--echo-all" => echo_all = true,
             "-t" | "--tuples-only" => popt.tuples_only = true,
             "-A" | "--no-align" => popt.format = print::FORMAT_UNALIGNED,
-            "-x" | "--expanded" => popt.expanded = true,
+            "-x" | "--expanded" => popt.expanded = 1,
             "-v" | "--set" | "--variable" => {
                 let kv = need();
                 match kv.split_once('=') {
@@ -525,7 +529,7 @@ fn main() {
                 return;
             }
             "--help" | "-?" => {
-                println!("psql is the PostgreSQL interactive terminal (pgrust port).\n\nUsage:\n  psql [OPTION]... [DBNAME [USERNAME]]\n\nRun \\? inside psql for meta-command help.");
+                println!("psql is the PostgreSQL interactive terminal (pgrust port).\n\nUsage:\n  psql [OPTION]... [DBNAME [USERNAME]]\n\nRun \\? inside psql for meta-command help.\n\n\\pset supported options: border (0-2), columns, csv_fieldsep, expanded\n(on|off|auto), fieldsep, fieldsep_zero, footer, format (aligned|unaligned),\nlinestyle (ascii), null, numericlocale, pager, pager_min_lines, recordsep,\nrecordsep_zero, tableattr, title, tuples_only, unicode_*_linestyle,\nxheader_width (full). Other formats/line styles report a clear error.");
                 return;
             }
             _ => {
