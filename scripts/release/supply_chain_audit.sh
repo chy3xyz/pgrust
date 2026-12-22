@@ -10,6 +10,12 @@
 #
 # Exit status is non-zero if any requested check fails (findings still fail
 # closed; this script does not ignore or downgrade any advisory).
+#
+# CI parity (W54): .github/workflows/supply-chain.yml (weekly + manual
+# dispatch) and the release.yml supply-chain job pin the same tool versions
+# and run cargo-deny + cargo audit directly on ubuntu-24.04 without Docker.
+# Keep the versions in this script and those workflows aligned; --deny-only
+# and --audit-only mirror the two scheduled jobs.
 
 set -uo pipefail
 

@@ -12,6 +12,13 @@ This report executes the online audit that `deny.toml` and
 findings, fixes the safe metadata-only findings, and gives the concrete
 implementation plan for SBOM generation, release signing/notarization,
 provenance, reproducible builds, and CI wiring.
+**CI wiring status (W54, 2026-12-22):** pinned cargo-deny `0.22.3` and
+cargo-audit `0.23.0` are now wired fail-closed into
+`.github/workflows/supply-chain.yml` (weekly + `workflow_dispatch`) and the
+`.github/workflows/release.yml` `supply-chain` job; an optional experimental
+SBOM step is gated on `vars.ENABLE_SBOM`. See §7. These workflows have **not
+yet run on GitHub Actions**, so there is still no hosted run evidence; SBOM
+attachment, provenance, and signing/notarization remain TODO/GA blocking.
 
 Read this together with:
 
@@ -400,7 +407,7 @@ remaining hard blocker.**
 | P1 | Yanked `serde 1.0.229`, `serde_core 1.0.229`, `serde_derive 1.0.229`, `pin-project-lite 0.2.17` | `serde_core` is in shipped graph via `serde_json`; others all-features/test | Dependency owner | Refresh lockfile to non-yanked releases; update the serde family together (`serde 1.0.229` pins `serde_core = 1.0.229`). |
 | P2 | 4 duplicate-version warnings | Warning only (bans ok) | Dependency owner | Triage during the lockfile refresh; keep warn or add a justified `skip` with reason if a future policy lowers noise. Not a release gate failure today. |
 | Decision | Release gating while advisories are red | `.github/workflows/release.yml` supply-chain job runs cargo-deny and fails on findings; no waiver branch in that step | W12/release-eng + maintainers | Block `v*` release tags until dependency remediation lands and cargo-deny is green (or a documented, reviewed exception with reachability analysis and expiry exists). Do not add ignores just to pass. |
-| Decision | cargo-audit gate pin and nightly cadence | cargo-audit 0.23.0 verified locally; not yet in workflow | W12/release-eng | After baseline green, pin 0.23.0 in the release supply-chain job and add a scheduled online audit job (see §5.5). |
+| Decision | cargo-audit gate pin and nightly cadence | cargo-audit 0.23.0 verified locally; not yet in workflow at W47 | W12/release-eng | Resolved in config by W54 (§7): cargo-audit 0.23.0 pinned fail-closed in the release supply-chain job and weekly/manual `supply-chain.yml`; GitHub Actions run evidence still pending. |
 | Decision | cargo-vet adoption | No audit store/policy | W12 + W4/maintainers | Evaluate before GA; if adopted commit the audit store/trust policy and wire `cargo vet --locked`; not a beta blocker. |
 
 **Exact recommended remediation commands (for the dependency-fix task,
@@ -611,14 +618,18 @@ checksum before enabling):**
    reproducibility until a two-build comparison passes and the recipe is
    recorded.
 
-### 5.5 CI wiring: nightly vs release (TODO)
+### 5.5 CI wiring: nightly vs release (TODO; W54 wired the audit gates, see §7)
 
-**Current state:** `.github/workflows/release.yml` has a `supply-chain`
+**State at W47:** `.github/workflows/release.yml` has a `supply-chain`
 job pinning cargo-deny `0.22.3` and running
-`cargo deny check advisories bans licenses sources`. It will fail on the
-current lockfile because of the advisories in §2; that fail-closed behavior
-is correct. It does not yet run cargo-audit, produce SBOMs, sign/notarize,
+`cargo deny check advisories bans licenses sources`. It would have failed on
+the W47 lockfile because of the advisories in §2; that fail-closed behavior
+was correct. It did not then run cargo-audit, produce SBOMs, sign/notarize,
 or attest provenance; those TODOs are explicit fail-closed/warned gates.
+**W54 update:** cargo-audit `0.23.0` and a weekly/manual
+`.github/workflows/supply-chain.yml` are now wired fail-closed, and an
+optional experimental SBOM step is gated on `vars.ENABLE_SBOM` (§7);
+workflows still have no GitHub Actions execution evidence.
 
 **Recommended sequence:**
 
@@ -773,6 +784,90 @@ EXIT: 0
   pass against the committed lockfile.
 
 Remaining supply-chain items are non-advisory GA work already tracked in
-§4/§5: pin `cargo-audit 0.23.0` and a scheduled online audit job in CI,
-SBOM generation, signing/notarization, provenance attestations,
-reproducible builds, and optional `cargo-vet` evaluation.
+§4/§5: pin `cargo-audit 0.23.0` and a scheduled online audit job in CI
+(now wired in workflow config by W54, §7; GitHub Actions run evidence still
+pending), SBOM generation/attachment, signing/notarization, provenance
+attestations, reproducible builds, and optional `cargo-vet` evaluation.
+
+## 7. CI wiring (W54, 2026-12-22)
+
+W54 wired the online advisory gates into workflow configuration without
+changing `Cargo.lock`, Rust sources, `deny.toml`, or the W52 audit results.
+**No GitHub Actions workflow has been executed for this change yet**; only
+local YAML parsing (`ruby -ryaml`), `actionlint`, `bash -n`, `shellcheck`,
+and `scripts/ci/check_doc_paths.py` were run in the worktree. There is still
+no GitHub Actions run URL or artifact evidence. The first scheduled or
+manual run must confirm tool installation, network access, RustSec advisory
+DB fetch, cache behavior, and log/summary output on `ubuntu-24.04`.
+
+### 7.1 Weekly/manual audit workflow
+
+New `.github/workflows/supply-chain.yml`:
+
+- Triggers: weekly `schedule` (`23 4 * * 1`, Monday 04:23 UTC) and
+  `workflow_dispatch`; `permissions: contents: read`; `env` pins
+  `CARGO_DENY_VERSION: "0.22.3"` and `CARGO_AUDIT_VERSION: "0.23.0"`;
+  concurrency group `supply-chain-${{ github.ref }}` with
+  `cancel-in-progress: false`; two independent jobs on `ubuntu-24.04` with
+  `timeout-minutes: 40`.
+- `cargo-deny` job: restores/caches `~/.cargo/bin/cargo-deny` with
+  `actions/cache@v4` keyed on `runner.os` + version, installs
+  `cargo-deny 0.22.3` with `cargo install --locked`, verifies the reported
+  version (`cargo deny --version`), and runs
+  `cargo deny check advisories bans licenses sources` fail closed.
+- `cargo-audit` job: same cache/install/version-verify pattern for
+  `cargo-audit 0.23.0`, then runs `cargo audit` fail closed. It needs
+  outbound network access to fetch the RustSec advisory DB (cargo-audit
+  fetches it automatically) and crates.io data; no repository secrets are
+  used.
+- Both jobs install `pkg-config libssl-dev` (build toolchain headers),
+  tee check output to `$RUNNER_TEMP/supply-chain/*.log`, upload logs as
+  workflow artifacts (`supply-chain-cargo-deny-log` /
+  `supply-chain-cargo-audit-log`, 30-day retention, `if: always()`), and
+  write pass/fail summaries to `$GITHUB_STEP_SUMMARY` (also `if: always()`).
+  Any tool install/version mismatch or finding exits non-zero.
+- `scripts/release/supply_chain_audit.sh` remains the local/Docker
+  equivalent; `--deny-only` and `--audit-only` mirror the two jobs. The
+  Docker default and environment version overrides are unchanged; keep the
+  versions aligned with the workflows.
+
+### 7.2 Release workflow changes
+
+`.github/workflows/release.yml` `supply-chain` job (now
+`timeout-minutes: 40`) verifies `deny.toml`, installs and version-verifies
+`cargo-deny 0.22.3`, runs `cargo deny check advisories bans licenses
+sources`, installs and version-verifies `cargo-audit 0.23.0`, and runs
+`cargo audit`; both gates run before `build` and `release` and fail closed.
+The remaining non-prerelease TODO block in that job now covers only
+validated SBOM attachment and signed provenance attestations (prerelease
+still warns and proceeds; non-prerelease still fails closed); the draft
+release job's SBOM/provenance warning/failure block is unchanged.
+
+An optional **experimental** CycloneDX source-SBOM step was added to the
+`supply-chain` job, gated on repository variable
+`vars.ENABLE_SBOM == 'true'`. It installs pinned `cargo-cyclonedx 0.5.10`,
+runs `cargo cyclonedx --manifest-path
+crates/backend/main/main_main/Cargo.toml --format json --spec-version 1.5
+--features full --override-filename pgrust-<version>-source.cdx.json`,
+locates the generated JSON, sanity-checks `bomFormat == "CycloneDX"`,
+`specVersion == "1.5"`, and non-empty `components`, and uploads it only as a
+workflow artifact (`experimental-sbom`). The step and upload are
+`continue-on-error: true`, are **not** attached to the draft release, and
+do **not** satisfy the GA SBOM gate. The exact command/output location and
+metadata (commit, `Cargo.lock` sha256, license inventory, all-features
+inventory SBOM, container SBOM via syft) still need validation on GitHub
+Actions; leave `vars.ENABLE_SBOM` unset until tested.
+
+### 7.3 Still TODO / not claimed
+
+- No GitHub Actions execution evidence yet for `supply-chain.yml` or the
+  updated `release.yml`; record real run URLs/output in the release record
+  after the first hosted run.
+- Actions remain pinned to major tags (`actions/checkout@v4`,
+  `actions/cache@v4`, `actions/upload-artifact@v4`,
+  `dtolnay/rust-toolchain@1.96.0`), not full commit SHAs; enable
+  Dependabot/Renovate for Actions + Cargo.
+- Release-gate SBOM attachment/signing/attestation, container SBOM,
+  provenance/Sigstore attestations, macOS Developer ID signing +
+  notarization, reproducible builds, and optional `cargo-vet` evaluation
+  are unchanged TODOs/GA blockers (see §5 and `docs/release/supply-chain.md`).

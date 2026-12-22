@@ -54,12 +54,17 @@ What exists in this checkout:
   `bin/{postgres,initdb,psql,share/}` plus docs, writes `BUILD_INFO.json`
   and `SHA256SUMS`, and creates a deterministic-ish `.tar.gz` with a
   `.sha256` sidecar.
-- `.github/workflows/release.yml` (new in W12) is a draft workflow scaffold:
-  it validates the tag and clean tree, runs `cargo-deny` (requires W4's
-  `deny.toml`), builds the Linux x86_64/aarch64 and macOS arm64 tarballs,
-  smoke-tests `--version`, and creates a **draft** GitHub Release. It does
-  **not** sign/notarize macOS artifacts, generate an SBOM, create provenance
-  attestations, or publish a Docker image yet.
+- `.github/workflows/release.yml` (new in W12; supply-chain updates in W54)
+  is a draft workflow scaffold: it validates the tag and clean tree, runs
+  pinned fail-closed `cargo-deny 0.22.3` (requires W4's `deny.toml`) and
+  `cargo-audit 0.23.0`, builds the Linux x86_64/aarch64 and macOS arm64
+  tarballs, smoke-tests `--version`, and creates a **draft** GitHub Release.
+  `.github/workflows/supply-chain.yml` (W54) runs the same pinned audits
+  weekly and on `workflow_dispatch`; neither workflow has GitHub Actions run
+  evidence yet. The release workflow does **not** sign/notarize macOS
+  artifacts, attach a validated SBOM (an optional experimental
+  `vars.ENABLE_SBOM` source-SBOM step is non-blocking and workflow-artifact
+  only), create provenance attestations, or publish a Docker image yet.
 - CI (`ci.yml`) runs Ubuntu checks/lint/test subset; nightly (`nightly.yml`)
   runs offline verification lanes and records known gaps. See
   [`docs/production/verification-gaps.md`](../production/verification-gaps.md).
@@ -79,8 +84,11 @@ see §4):
    or signing automation exist in the repository. The workflow gates on
    secrets and fails closed for non-prerelease tags once secrets are present
    but automation is still a TODO.
-3. **SBOM and provenance.** No SBOM, no signed provenance/attestations, no
-   `cargo-audit` gate yet (cargo-deny config comes from W4).
+3. **SBOM and provenance.** No validated/attached SBOM (only an optional
+   experimental `vars.ENABLE_SBOM` workflow artifact), no signed
+   provenance/attestations; pinned `cargo-deny` + `cargo-audit` gates are
+   wired in `release.yml`/`supply-chain.yml` (W54) but have no GitHub
+   Actions execution evidence yet (cargo-deny config comes from W4).
 4. **Docker publishing.** No automated multi-arch build/push, digest
    recording, or container SBOM/provenance.
 5. **Artifact matrix drift.** `README.md` lists tuned/PGO artifacts
@@ -195,7 +203,7 @@ and must be listed in the release notes/checklist as waivers for a beta.
 | Fuzzgen (W1) | `scripts/ci/verify-all.sh --lane fuzzgen` | `cargo test -p fuzzgen --locked` + offline `sitediff smoke --dry-run` | Required green (offline) | **Blocking**: live differential/cell runs (missing `sitediff-cell.sh`, `covloop.sh`) |
 | Regression/isolation (W1) | `scripts/ci/verify-all.sh --lane isolation-overlay` | Data-only overlay (444 specs, 407 expected, schedule.extra); no runner; exits 78 (GAP) | Waiver required; not verified | **Blocking**: real executable driver + DUT + expected-output pass |
 | Workspace tests / sanitizers (W1) | `ci.yml` tests, nightly `workspace-tests` | 8-crate core lib subset; full 943-member suite and sanitizer wrappers are **not wired** | Core subset required green; note gap | **Blocking**: broader test shards + sanitizer lane |
-| Supply-chain audit (W4/W12) | `release.yml` `supply-chain` job: `cargo deny check advisories bans licenses sources` using `deny.toml` (cargo-deny 0.22.3) | Runs on release tags; `cargo-audit`, SBOM, provenance are TODO; deny.toml needs an online advisory/cache run (see `docs/release/supply-chain.md`) | Required green; `cargo-audit`/SBOM/provenance waiver recorded | **Blocking**: pinned `cargo-audit`, SBOM, signed provenance/attestations |
+| Supply-chain audit (W4/W12/W54) | `release.yml` `supply-chain` job: `cargo deny check advisories bans licenses sources` (cargo-deny 0.22.3) + `cargo audit` (cargo-audit 0.23.0), both fail closed using `deny.toml`/`Cargo.lock`; weekly/manual `.github/workflows/supply-chain.yml` | Wired in workflow config only (no GitHub Actions run evidence yet); validated SBOM attachment and provenance are TODO; W52 online baseline run was green (see `docs/release/supply-chain-baseline.md`) | Required green; SBOM/provenance waiver recorded (experimental `vars.ENABLE_SBOM` artifact is not the GA SBOM) | **Blocking**: validated SBOM attachment, signed provenance/attestations, first hosted workflow run evidence |
 | Packaging + smoke | `scripts/release/build_release.sh`, release workflow smoke step | Staging, tarball layout, SHA256SUMS, BUILD_INFO.json, `--version` checks | Required green | Required green **plus** full unpacked `initdb` + server start + `psql SELECT version()` on each target; glibc floor verified |
 | macOS signing/notarization | release workflow gated TODO step | Currently ad-hoc signed only | Waiver (README Gatekeeper note); warning emitted | **Blocking**: Developer ID + hardened runtime + notarization verified |
 | Docker image | manual `scripts/build-image.sh` (no publish automation yet) | Root `Dockerfile` builds fork image | Build/verify manually; record digest in notes | **Blocking**: automated multi-arch build/publish, digest recording, SBOM/provenance, AGPL source/labels |
@@ -211,11 +219,13 @@ Notes:
   and script syntax checks; it does **not** rerun the entire nightly or the
   full proof tiers. Operators must attach/link the CI/nightly run URLs for
   the tagged commit in the release checklist.
-- Supply-chain tooling/network: `cargo deny` needs the RustSec advisory
-  database (network access in CI) and a resolved dependency graph; the
-  repository baseline has not run an online audit yet (see
-  `docs/release/supply-chain.md`). A failure is a release blocker unless
-  triaged and documented.
+- Supply-chain tooling/network: `cargo deny` and `cargo audit` need the
+  RustSec advisory database (network access in CI) and a resolved dependency
+  graph. The online baseline was executed locally/in Docker (W47, W52) and
+  is green; the release/scheduled workflows are wired fail-closed (W54) but
+  have not yet run on GitHub Actions (see `docs/release/supply-chain.md` and
+  `docs/release/supply-chain-baseline.md`). A failure is a release blocker
+  unless triaged and documented.
 
 ## 5. Artifact matrix
 
@@ -564,7 +574,7 @@ Release procedure (TODO to automate; manual until then):
 | macOS Developer ID signing + notarization automation + Apple secrets | W12/release-eng | TODO, blocking for GA (and for removing README Gatekeeper caveat) |
 | SBOM (CycloneDX via pinned cargo-cyclonedx/syft) + attachment | W12/release-eng | TODO, blocking for GA |
 | SLSA-style provenance / Sigstore attestations | W12/release-eng | TODO, blocking for GA |
-| Pinned `cargo-audit` gate and online baseline audit | W12/W4 | TODO |
+| Pinned `cargo-audit` gate and scheduled online audit workflow | W12/W4/W54 | Online baseline green (W47/W52); fail-closed workflow config wired (W54); GitHub Actions run evidence pending |
 | Docker multi-arch build/publish workflow, digest recording, container SBOM/provenance | W12/release-eng | TODO |
 | PGO/tuned/universal/x86_64-macOS artifacts and missing PGO builder scripts | W11/W12 | Gap vs README v0.4-beta claims |
 | Resolve glibc 2.34 vs GLIBC_2.38 discrepancy; pin build container/toolchain digests | W12/release-eng | Open; verify with `objdump -T` |

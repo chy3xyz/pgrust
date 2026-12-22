@@ -45,11 +45,20 @@ release notes and checklist record.
         release-gate tier (not wired) — **GA blocking**, beta waiver only.
   - [ ] `isolation-overlay` known GAP (exit 78, no runner) recorded —
         **GA blocking**, beta waiver only.
-- [ ] Supply-chain audit: `cargo deny check advisories bans licenses sources`
-      (release workflow `supply-chain` job, cargo-deny 0.22.3) green; triage
-      findings/exceptions with reasons and expiry. **TODO/GA blocking:**
-      pinned `cargo-audit`, SBOM, signed provenance/attestations (record
-      prerelease waiver if not implemented).
+- [ ] Supply-chain audit: release workflow `supply-chain` job green with
+      both pinned **fail-closed** gates: `cargo deny check advisories bans
+      licenses sources` (cargo-deny `0.22.3`) and `cargo audit` (cargo-audit
+      `0.23.0`, RustSec DB); triage findings/exceptions with reasons and
+      expiry. Record tool versions/output and the run URL. Also run the
+      weekly/manual `.github/workflows/supply-chain.yml` workflow against the
+      release commit/branch (or record its latest scheduled run); these
+      workflows are wired in config but have not yet been executed on GitHub
+      Actions — do not claim run evidence until a real run passes.
+      **TODO/GA blocking:** validated SBOM attachment and signed
+      provenance/attestations (record prerelease waiver if not implemented).
+      The optional `vars.ENABLE_SBOM` experimental CycloneDX step is
+      non-blocking and produces only a workflow artifact (not attached to the
+      release); do not count it as the GA SBOM gate.
 - [ ] GA-only gates confirmed before a non-prerelease tag: full release-gate
       proofs, live crash/fuzz drills, broader tests/sanitizers, macOS
       Developer ID signing + notarization, SBOM + provenance attached,
@@ -67,7 +76,8 @@ release notes and checklist record.
       branch ref or tag/HEAD mismatch).
 - [ ] Preflight passed: clean checkout, valid tag/version, metadata outputs,
       `scripts/release/build_release.sh --help`, proofs manifest lint.
-- [ ] Supply-chain job passed (or recorded waiver for prerelease).
+- [ ] Supply-chain job passed with cargo-deny 0.22.3 and cargo-audit 0.23.0
+      both green (or recorded waiver for prerelease; GA requires both).
 - [ ] All matrix builds passed and packaged:
   - [ ] `linux-x86_64` (`x86_64-unknown-linux-gnu`)
   - [ ] `linux-aarch64` (`aarch64-unknown-linux-gnu`)
@@ -150,6 +160,7 @@ release notes and checklist record.
 - Date/time (UTC):
 - CI run URL:
 - Nightly run URL:
+- Supply-chain audit run URL/versions (cargo-deny / cargo-audit):
 - Gate waivers/known gaps:
 - Artifact checksums (SHA-256):
 - Docker digest(s):

@@ -1,7 +1,9 @@
 # pgrust Supply-Chain Security Plan
 
 Status: baseline supply-chain plan for `v0.4-beta` (W12, 2026-12-22);
-dependency advisories remediated by W52 (2026-12-22). This document records
+dependency advisories remediated by W52 (2026-12-22); pinned online
+cargo-deny/cargo-audit gates wired into CI/release workflow config by W54
+(2026-12-22; **no GitHub Actions execution evidence yet**). This document records
 the current state and the target controls for the
 pgrust toolchain, dependency graph, build artifacts, SBOM, provenance,
 reproducibility, signing keys, vulnerability response, and AGPL/license
@@ -54,10 +56,23 @@ Present in this checkout:
 - `Dockerfile` pins the runtime base `postgres@sha256:f1ea2a1a...`
   (PostgreSQL 18.6) but uses `RUST_IMAGE=rust:1.96.0-bookworm` by tag, not
   digest.
-- `.github/workflows/release.yml` (new in W12) runs a `cargo-deny` job
-  against `deny.toml` (cargo-deny `0.22.3`) before building artifacts. It
-  does **not** run `cargo-audit`, generate an SBOM, or create provenance
-  attestations yet; those steps are explicit TODO gates.
+- `.github/workflows/release.yml` (new in W12; updated W54) runs a
+  `supply-chain` job before building artifacts with pinned `cargo-deny
+  0.22.3` (`cargo deny check advisories bans licenses sources` against
+  `deny.toml`) and pinned `cargo-audit 0.23.0` (`cargo audit`), both
+  fail-closed. An optional experimental CycloneDX source-SBOM step in that
+  job is gated on `vars.ENABLE_SBOM`, is non-blocking (`continue-on-error`),
+  and produces only a workflow artifact (not attached to the release).
+  Validated SBOM attachment, provenance attestations, and macOS
+  signing/notarization remain explicit TODO gates.
+- `.github/workflows/supply-chain.yml` (new in W54) is a scheduled (weekly,
+  Mondays 04:23 UTC) + `workflow_dispatch` online audit workflow with
+  `permissions: contents: read`, separate `cargo-deny 0.22.3` and
+  `cargo-audit 0.23.0` jobs on `ubuntu-24.04` (cached binaries, pinned
+  `cargo install --locked`, version checks, fail-closed commands), log
+  artifacts, and `$GITHUB_STEP_SUMMARY` output. Like the release workflow,
+  it is validated only by local YAML/actionlint and has **not yet run on
+  GitHub Actions**.
 - `scripts/release/build_release.sh` records commit, target triple, profile,
   features, rustc/cargo versions, `SOURCE_DATE_EPOCH`, dirty state, and
   binary layout in `BUILD_INFO.json`, and produces SHA-256 checksums and a
@@ -66,13 +81,18 @@ Present in this checkout:
 
 Not present / not wired yet (TODO / blocking for GA):
 
-- No SBOM (source, dependency graph, or container image).
+- No validated/attached SBOM (source, dependency graph, or container
+  image). The optional `vars.ENABLE_SBOM` experimental cargo-cyclonedx
+  0.5.10 step in `release.yml` is unvalidated, non-blocking, and not
+  attached to the draft release.
 - No signed provenance or SLSA-style attestations, no Sigstore/cosign/GPG
   artifact signatures.
-- No pinned `cargo-audit` gate or scheduled online dependency-audit run;
-  no `cargo-vet` audit store.
+- Pinned `cargo-audit` and the scheduled online audit workflow are wired in
+  workflow config (W54) but have no GitHub Actions run evidence yet; no
+  `cargo-vet` audit store.
 - No Dependabot/Renovate configuration, no third-party GitHub Actions
-  pinned by commit SHA (actions use major tags such as `@v4`, `@v2`).
+  pinned by commit SHA (actions use major tags such as `@v4`, `@v2`,
+  including `actions/cache@v4` in the new workflow).
 - No release signing keys or documented custody; macOS binaries are signed
   ad hoc and not notarized; tags are not GPG/SSH signed by default.
 - No full bit-reproducible build guarantee; PGO/tuned builder scripts
@@ -204,7 +224,7 @@ dependencies.
   `cargo deny check` after `cargo install --locked cargo-deny --version
   0.22.3`; keep the online run in release/nightly CI.
 
-### cargo-audit (baseline done; gate TODO)
+### cargo-audit (baseline green; wired fail-closed, execution evidence pending)
 
 - Baseline `cargo-audit 0.23.0` executed online by W47: **53
   vulnerabilities found, 15 allowed warnings** (11 `unsound` advisories + 4
@@ -213,14 +233,19 @@ dependencies.
   after the lockfile refresh: **0 vulnerabilities, 0 warnings, 0 yanked
   crates**. Details in
   [`docs/release/supply-chain-baseline.md`](supply-chain-baseline.md).
-- Not yet wired in CI or the release workflow. **TODO:** pin `cargo-audit
-  0.23.0` (or a newer reviewed version), add `cargo audit` to the release
-  supply-chain gate after the dependency remediation makes it green, add a
-  scheduled online audit job (no secrets), and record the version/output in
-  the release checklist. Failures must be triaged before publishing;
-  document any accepted risk in `deny.toml`/the release record with
-  rationale and expiry. Do not ignore shipped `serde_json`/`zstd`
-  advisories.
+- W54 wired pinned `cargo-audit 0.23.0` fail-closed into both
+  `.github/workflows/release.yml` (release `supply-chain` job, after
+  cargo-deny) and the new weekly/manual `.github/workflows/supply-chain.yml`
+  (dedicated `cargo-audit` job, log artifact, step summary). Both install
+  with `cargo install --locked --version 0.23.0`, verify
+  `cargo audit --version`, and run `cargo audit` (network fetch of the
+  RustSec advisory DB). Neither workflow has run on GitHub Actions yet.
+- **TODO:** after the first hosted run, record the run URL/version/output in
+  `RELEASE_CHECKLIST.md` and the baseline report; confirm version output and
+  RustSec DB fetch on `ubuntu-24.04`; retune cadence/caching if runner cost
+  is high. Failures must be triaged before publishing; document any accepted
+  risk in `deny.toml`/the release record with rationale and expiry. Do not
+  ignore shipped `serde_json`/`zstd` advisories.
 
 ### cargo-vet (evaluate; TODO)
 
@@ -242,8 +267,12 @@ dependencies.
 
 ## 5. SBOM generation (TODO)
 
-**Current state:** no SBOM is produced, committed, or attached. Do not
-attach a placeholder SBOM to a release.
+**Current state:** no validated SBOM is produced, committed, or attached to
+a release. Do not attach a placeholder SBOM to a release. W54 added an
+optional experimental `cargo-cyclonedx 0.5.10` source-SBOM step in
+`.github/workflows/release.yml` gated on `vars.ENABLE_SBOM == 'true'`
+(non-blocking, workflow artifact only, not attached to the draft release);
+it is unvalidated on GitHub Actions and does not satisfy the GA gate below.
 
 **Target:**
 
@@ -262,11 +291,13 @@ attach a placeholder SBOM to a release.
   - `syft` (`syft dir:. -o cyclonedx-json=...`, `syft malisper/pgrust@sha256:...`)
     for filesystem/container SBOMs and license inventory;
   - optionally `cargo sbom`/RustSec tooling as a cross-check.
-- **TODO:** add a pinned SBOM step to `.github/workflows/release.yml`
-  (currently an explicit TODO/blocking warning for prereleases and hard
-  failure for non-prerelease tags), attach the SBOM as
-  `pgrust-<version>.cdx.json` (and container SBOM) to the draft GitHub
-  Release, list it in `MANIFEST.txt`, and sign/attest it (see §6).
+- **TODO:** validate and promote the pinned SBOM step in
+  `.github/workflows/release.yml` (currently only the optional experimental
+  `vars.ENABLE_SBOM` artifact step; the release gate still has an explicit
+  TODO/blocking warning for prereleases and hard failure for non-prerelease
+  tags), attach the SBOM as `pgrust-<version>.cdx.json` (and container
+  SBOM) to the draft GitHub Release, list it in `MANIFEST.txt`, and
+  sign/attest it (see §6).
 - Generation must run from the clean tagged checkout with the pinned
   toolchain; no network beyond fetching pinned tooling/dependencies in the
   workflow. Record the generator name/version and checksum in the release
@@ -509,12 +540,13 @@ Distribution requirements and controls:
 | Control | Owner | Status / next action |
 | --- | --- | --- |
 | Pinned Rust 1.96.0 (`rust-toolchain.toml`) + `--locked` | Maintainers | In place; record rustc/cargo in `BUILD_INFO.json` |
-| `deny.toml` (W4) + cargo-deny 0.22.3 release job | W4/W12 | On `main`; W47 baseline recorded 53 advisories + 4 yanked warnings; W52 lockfile remediation makes the full online audit green (advisories/bans/licenses/sources ok; 0 yanked; no ignores) |
+| `deny.toml` (W4) + cargo-deny 0.22.3 release job | W4/W12 | On `main`; W47 baseline recorded 53 advisories + 4 yanked warnings; W52 lockfile remediation makes the full online audit green (advisories/bans/licenses/sources ok; 0 yanked; no ignores); W54 wired fail-closed release + weekly/manual workflow config, GitHub Actions run evidence pending |
 | Pin `RUST_IMAGE` and Linux build container/package set by digest | W12/release-eng | TODO |
 | Pin GitHub Actions by SHA; Dependabot/Renovate | W12/maintainers | TODO |
-| Pinned `cargo-audit` gate | W12 | W47 baseline run with 0.23.0 (53 vulns, 15 warnings); W52 online re-run green (0 vulnerabilities, 0 warnings); CI wiring TODO (blocking GA) |
+| Pinned `cargo-audit` gate | W12 | W47 baseline run with 0.23.0 (53 vulns, 15 warnings); W52 online re-run green (0 vulnerabilities, 0 warnings); W54 wired fail-closed in `release.yml` + scheduled/manual `supply-chain.yml`; GitHub Actions run evidence pending |
+| Scheduled online audit workflow (weekly + `workflow_dispatch`) | W12/W54 | Workflow config added (`.github/workflows/supply-chain.yml`, cargo-deny + cargo-audit); local YAML/actionlint validation only, no hosted run yet |
 | `cargo-vet` evaluation | W12/W4 | TODO (recommended for GA) |
-| SBOM via pinned cargo-cyclonedx 0.5.10 / syft v1.58.0 + container SBOM | W12/release-eng | TODO (blocking GA; concrete plan in `docs/release/supply-chain-baseline.md`) |
+| SBOM via pinned cargo-cyclonedx 0.5.10 / syft v1.58.0 + container SBOM | W12/release-eng | Optional experimental source-SBOM step gated on `vars.ENABLE_SBOM` (non-blocking, workflow artifact only, unvalidated); validated SBOM attachment + container SBOM still TODO (blocking GA; plan in `docs/release/supply-chain-baseline.md`) |
 | SLSA-style provenance/Sigstore attestations | W12/release-eng | TODO (blocking GA) |
 | Reproducible build recipe (path remap, vendoring, two-build check) | W12/release-eng | TODO; packaging deterministic-ish now |
 | Restore PGO/tuned builder scripts or fix README claims | W11/W12 | Open gap |
