@@ -1,10 +1,13 @@
 //! Meta-command (backslash command) parsing and execution, mirroring psql's
 //! command.c semantics for the increment-1 command set:
 //!   \q \c[onnect] \conninfo \l \d \dt \di \dv \ds \df \dn \? \timing \x \a
-//!   \echo \i \set \unset
+//!   \echo \i \set \unset \pset
 //! Everything else gets psql's "invalid command" error; the deliberately
 //! unimplemented psql features (\copy, \gexec, crosstabview, \h, large
 //! objects) get a clean "not supported" message instead of a half port.
+//! \pset implements the core print options (see do_pset); unsupported
+//! formats/line styles/xheader widths fail with a clear error rather than
+//! silently rendering the wrong layout.
 
 use crate::input::InputStack;
 use crate::lexer::ScanState;
@@ -147,16 +150,576 @@ fn on_off(b: bool) -> &'static str {
     }
 }
 
-fn parse_bool(v: &str, name: &str, cur: bool) -> Option<bool> {
-    match v.to_ascii_lowercase().as_str() {
-        "on" | "true" | "yes" | "1" => Some(true),
-        "off" | "false" | "no" | "0" => Some(false),
-        _ => {
-            eprintln!("unrecognized value \"{v}\" for \"{name}\": Boolean expected");
-            let _ = cur;
-            None
+fn parse_bool(v: &str, name: Option<&str>) -> Option<bool> {
+    // ParseVariableBool (variables.c): true/false/yes/no/on/off/1/0 and
+    // unique prefixes, case-insensitive. "o" is not unique enough for on/off.
+    let lower = v.to_ascii_lowercase();
+    let result = if !lower.is_empty() && "true".starts_with(&lower) {
+        Some(true)
+    } else if !lower.is_empty() && "false".starts_with(&lower) {
+        Some(false)
+    } else if !lower.is_empty() && "yes".starts_with(&lower) {
+        Some(true)
+    } else if !lower.is_empty() && "no".starts_with(&lower) {
+        Some(false)
+    } else if lower == "on" {
+        Some(true)
+    } else if lower.len() >= 2 && "off".starts_with(&lower) {
+        Some(false)
+    } else if lower == "1" {
+        Some(true)
+    } else if lower == "0" {
+        Some(false)
+    } else {
+        None
+    };
+    if result.is_none() {
+        if let Some(n) = name {
+            eprintln!("unrecognized value \"{v}\" for \"{n}\": Boolean expected");
         }
     }
+    result
+}
+
+fn ci_prefix(name: &str, value: &str) -> bool {
+    // pg_strncasecmp(name, value, strlen(value)) == 0
+    let v = value.as_bytes();
+    v.len() <= name.len() && name.as_bytes()[..v.len()].eq_ignore_ascii_case(v)
+}
+
+/// C atoi(): optional whitespace/sign, decimal digits, stop at first
+/// non-digit; no error reporting.
+fn atoi_c(s: &str) -> i32 {
+    let b = s.as_bytes();
+    let mut i = 0;
+    while i < b.len() && b[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    let mut neg = false;
+    if i < b.len() && (b[i] == b'+' || b[i] == b'-') {
+        neg = b[i] == b'-';
+        i += 1;
+    }
+    let start = i;
+    let mut val: i64 = 0;
+    while i < b.len() && b[i].is_ascii_digit() {
+        val = val.saturating_mul(10).saturating_add((b[i] - b'0') as i64);
+        i += 1;
+    }
+    if i == start {
+        return 0;
+    }
+    if neg {
+        val = -val;
+    }
+    val as i32
+}
+
+/// ParseVariableNum (variables.c): base-0 integer, no trailing garbage.
+fn parse_int_c(s: &str) -> Option<i32> {
+    let t = s.trim_start();
+    if t.is_empty() {
+        return None;
+    }
+    let (neg, rest) = match t.as_bytes()[0] {
+        b'-' => (true, &t[1..]),
+        b'+' => (false, &t[1..]),
+        _ => (false, t),
+    };
+    let (radix, digits) =
+        if let Some(r) = rest.strip_prefix("0x").or_else(|| rest.strip_prefix("0X")) {
+            (16, r)
+        } else if rest.len() > 1 && rest.starts_with('0') {
+            (8, &rest[1..])
+        } else {
+            (10, rest)
+        };
+    if digits.is_empty() {
+        return None;
+    }
+    let mut val: i64 = 0;
+    for c in digits.chars() {
+        let d = c.to_digit(radix)?;
+        val = val.checked_mul(radix as i64)?.checked_add(d as i64)?;
+    }
+    if neg {
+        val = -val;
+    }
+    if val < i32::MIN as i64 || val > i32::MAX as i64 {
+        return None;
+    }
+    Some(val as i32)
+}
+
+fn pset_quoted_string(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('\'');
+    for c in s.chars() {
+        match c {
+            '\n' => out.push_str("\\n"),
+            '\'' => out.push_str("\\'"),
+            _ => out.push(c),
+        }
+    }
+    out.push('\'');
+    out
+}
+
+fn pset_bool_string(b: bool) -> &'static str {
+    if b {
+        "on"
+    } else {
+        "off"
+    }
+}
+
+/// pset_value_string (command.c): the value shown by no-argument \pset.
+fn pset_value_string(param: &str, popt: &print::PrintOptions) -> String {
+    match param {
+        "border" => format!("{}", popt.border),
+        "columns" => format!("{}", popt.columns),
+        "csv_fieldsep" => pset_quoted_string(&popt.csv_fieldsep),
+        "expanded" => {
+            if popt.expanded == 2 {
+                "auto".to_string()
+            } else {
+                pset_bool_string(popt.expanded == 1).to_string()
+            }
+        }
+        "fieldsep" => pset_quoted_string(&popt.fieldsep),
+        "fieldsep_zero" => pset_bool_string(popt.fieldsep_zero).to_string(),
+        "footer" => pset_bool_string(popt.default_footer).to_string(),
+        "format" => {
+            if popt.format == print::FORMAT_UNALIGNED {
+                "unaligned".to_string()
+            } else {
+                "aligned".to_string()
+            }
+        }
+        "linestyle" => popt.linestyle.clone(),
+        "null" => pset_quoted_string(&popt.null_string),
+        "numericlocale" => pset_bool_string(popt.numericlocale).to_string(),
+        "pager" => format!("{}", popt.pager),
+        "pager_min_lines" => format!("{}", popt.pager_min_lines),
+        "recordsep" => pset_quoted_string(&popt.recordsep),
+        "recordsep_zero" => pset_bool_string(popt.recordsep_zero).to_string(),
+        "tableattr" => popt
+            .tableattr
+            .as_deref()
+            .map(pset_quoted_string)
+            .unwrap_or_default(),
+        "title" => popt
+            .title
+            .as_deref()
+            .map(pset_quoted_string)
+            .unwrap_or_default(),
+        "tuples_only" => pset_bool_string(popt.tuples_only).to_string(),
+        "unicode_border_linestyle" => popt.unicode_border_linestyle.clone(),
+        "unicode_column_linestyle" => popt.unicode_column_linestyle.clone(),
+        "unicode_header_linestyle" => popt.unicode_header_linestyle.clone(),
+        "xheader_width" => popt.xheader_width.clone(),
+        _ => "ERROR".to_string(),
+    }
+}
+
+fn print_pset_list(popt: &print::PrintOptions) {
+    const LIST: [&str; 22] = [
+        "border",
+        "columns",
+        "csv_fieldsep",
+        "expanded",
+        "fieldsep",
+        "fieldsep_zero",
+        "footer",
+        "format",
+        "linestyle",
+        "null",
+        "numericlocale",
+        "pager",
+        "pager_min_lines",
+        "recordsep",
+        "recordsep_zero",
+        "tableattr",
+        "title",
+        "tuples_only",
+        "unicode_border_linestyle",
+        "unicode_column_linestyle",
+        "unicode_header_linestyle",
+        "xheader_width",
+    ];
+    for name in LIST {
+        println!("{:<24} {}", name, pset_value_string(name, popt));
+    }
+}
+
+/// printPsetInfo (command.c).
+fn print_pset_info(param: &str, popt: &print::PrintOptions) {
+    match param {
+        "border" => println!("Border style is {}.", popt.border),
+        "columns" => {
+            if popt.columns == 0 {
+                println!("Target width is unset.");
+            } else {
+                println!("Target width is {}.", popt.columns);
+            }
+        }
+        "x" | "expanded" | "vertical" => {
+            if popt.expanded == 1 {
+                println!("Expanded display is on.");
+            } else if popt.expanded == 2 {
+                println!("Expanded display is used automatically.");
+            } else {
+                println!("Expanded display is off.");
+            }
+        }
+        "xheader_width" => {
+            println!("Expanded header width is \"{}\".", popt.xheader_width);
+        }
+        "csv_fieldsep" => {
+            println!("Field separator for CSV is \"{}\".", popt.csv_fieldsep);
+        }
+        "fieldsep" => {
+            if popt.fieldsep_zero {
+                println!("Field separator is zero byte.");
+            } else {
+                println!("Field separator is \"{}\".", popt.fieldsep);
+            }
+        }
+        "fieldsep_zero" => println!("Field separator is zero byte."),
+        "footer" => {
+            if popt.default_footer {
+                println!("Default footer is on.");
+            } else {
+                println!("Default footer is off.");
+            }
+        }
+        "format" => {
+            if popt.format == print::FORMAT_UNALIGNED {
+                println!("Output format is unaligned.");
+            } else {
+                println!("Output format is aligned.");
+            }
+        }
+        "linestyle" => println!("Line style is {}.", popt.linestyle),
+        "null" => println!("Null display is \"{}\".", popt.null_string),
+        "numericlocale" => {
+            if popt.numericlocale {
+                println!("Locale-adjusted numeric output is on.");
+            } else {
+                println!("Locale-adjusted numeric output is off.");
+            }
+        }
+        "pager" => {
+            if popt.pager == 1 {
+                println!("Pager is used for long output.");
+            } else if popt.pager == 2 {
+                println!("Pager is always used.");
+            } else {
+                println!("Pager usage is off.");
+            }
+        }
+        "pager_min_lines" => {
+            if popt.pager_min_lines == 1 {
+                println!("Pager won't be used for less than 1 line.");
+            } else {
+                println!(
+                    "Pager won't be used for less than {} lines.",
+                    popt.pager_min_lines
+                );
+            }
+        }
+        "recordsep" => {
+            if popt.recordsep_zero {
+                println!("Record separator is zero byte.");
+            } else if popt.recordsep == "\n" {
+                println!("Record separator is <newline>.");
+            } else {
+                println!("Record separator is \"{}\".", popt.recordsep);
+            }
+        }
+        "recordsep_zero" => println!("Record separator is zero byte."),
+        "T" | "tableattr" => {
+            if let Some(a) = &popt.tableattr {
+                println!("Table attributes are \"{a}\".");
+            } else {
+                println!("Table attributes unset.");
+            }
+        }
+        "C" | "title" => {
+            if let Some(t) = &popt.title {
+                println!("Title is \"{t}\".");
+            } else {
+                println!("Title is unset.");
+            }
+        }
+        "t" | "tuples_only" => {
+            if popt.tuples_only {
+                println!("Tuples only is on.");
+            } else {
+                println!("Tuples only is off.");
+            }
+        }
+        "unicode_border_linestyle" => {
+            println!(
+                "Unicode border line style is \"{}\".",
+                popt.unicode_border_linestyle
+            );
+        }
+        "unicode_column_linestyle" => {
+            println!(
+                "Unicode column line style is \"{}\".",
+                popt.unicode_column_linestyle
+            );
+        }
+        "unicode_header_linestyle" => {
+            println!(
+                "Unicode header line style is \"{}\".",
+                popt.unicode_header_linestyle
+            );
+        }
+        _ => eprintln!("\\pset: unknown option: {param}"),
+    }
+}
+
+/// do_pset (command.c): set one printing parameter and (unless quiet) report
+/// the new state. Returns false on invalid option/value.
+fn do_pset(popt: &mut print::PrintOptions, param: &str, value: Option<&str>, quiet: bool) -> bool {
+    match param {
+        "format" => {
+            if let Some(v) = value {
+                const FORMATS: [&str; 8] = [
+                    "aligned",
+                    "asciidoc",
+                    "csv",
+                    "html",
+                    "latex",
+                    "troff-ms",
+                    "unaligned",
+                    "wrapped",
+                ];
+                let mut match_pos: Option<usize> = None;
+                for (i, name) in FORMATS.iter().enumerate() {
+                    if ci_prefix(name, v) {
+                        if let Some(prev) = match_pos {
+                            eprintln!(
+                                "\\pset: ambiguous abbreviation \"{v}\" matches both \"{}\" and \"{name}\"",
+                                FORMATS[prev]
+                            );
+                            return false;
+                        }
+                        match_pos = Some(i);
+                    }
+                }
+                if let Some(i) = match_pos {
+                    match FORMATS[i] {
+                        "aligned" => popt.format = print::FORMAT_ALIGNED,
+                        "unaligned" => popt.format = print::FORMAT_UNALIGNED,
+                        name => {
+                            eprintln!(
+                                "\\pset: format \"{name}\" is not supported by this psql port (supported formats: aligned, unaligned)"
+                            );
+                            return false;
+                        }
+                    }
+                } else if ci_prefix("latex-longtable", v) {
+                    eprintln!(
+                        "\\pset: format \"latex-longtable\" is not supported by this psql port (supported formats: aligned, unaligned)"
+                    );
+                    return false;
+                } else {
+                    eprintln!(
+                        "\\pset: allowed formats are aligned, asciidoc, csv, html, latex, latex-longtable, troff-ms, unaligned, wrapped"
+                    );
+                    return false;
+                }
+            }
+        }
+        "linestyle" => {
+            if let Some(v) = value {
+                if ci_prefix("ascii", v) {
+                    popt.linestyle = "ascii".to_string();
+                } else if ci_prefix("old-ascii", v) || ci_prefix("unicode", v) {
+                    eprintln!(
+                        "\\pset: line style \"{v}\" is not supported by this psql port (supported: ascii)"
+                    );
+                    return false;
+                } else {
+                    eprintln!("\\pset: allowed line styles are ascii, old-ascii, unicode");
+                    return false;
+                }
+            }
+        }
+        "unicode_border_linestyle" | "unicode_column_linestyle" | "unicode_header_linestyle" => {
+            if let Some(v) = value {
+                let val = if ci_prefix("single", v) {
+                    "single"
+                } else if ci_prefix("double", v) {
+                    "double"
+                } else {
+                    let what = match param {
+                        "unicode_border_linestyle" => "border",
+                        "unicode_column_linestyle" => "column",
+                        _ => "header",
+                    };
+                    eprintln!("\\pset: allowed Unicode {what} line styles are single, double");
+                    return false;
+                };
+                match param {
+                    "unicode_border_linestyle" => {
+                        popt.unicode_border_linestyle = val.to_string();
+                    }
+                    "unicode_column_linestyle" => {
+                        popt.unicode_column_linestyle = val.to_string();
+                    }
+                    _ => popt.unicode_header_linestyle = val.to_string(),
+                }
+            }
+        }
+        "border" => {
+            if let Some(v) = value {
+                popt.border = atoi_c(v);
+            }
+        }
+        "x" | "expanded" | "vertical" => {
+            if let Some(v) = value {
+                if v.eq_ignore_ascii_case("auto") {
+                    popt.expanded = 2;
+                } else if let Some(b) = parse_bool(v, None) {
+                    popt.expanded = if b { 1 } else { 0 };
+                } else {
+                    eprintln!(
+                        "unrecognized value \"{v}\" for \"{param}\"\nAvailable values are: on, off, auto."
+                    );
+                    return false;
+                }
+            } else {
+                popt.expanded = if popt.expanded == 0 { 1 } else { 0 };
+            }
+        }
+        "xheader_width" => {
+            if let Some(v) = value {
+                if v.eq_ignore_ascii_case("full") {
+                    popt.xheader_width = "full".to_string();
+                } else {
+                    eprintln!(
+                        "\\pset: xheader_width values other than \"full\" are not supported by this psql port"
+                    );
+                    return false;
+                }
+            }
+        }
+        "csv_fieldsep" => {
+            if let Some(v) = value {
+                if v.len() != 1 {
+                    eprintln!("\\pset: csv_fieldsep must be a single one-byte character");
+                    return false;
+                }
+                if v == "\"" || v == "\n" || v == "\r" {
+                    eprintln!(
+                        "\\pset: csv_fieldsep cannot be a double quote, a newline, or a carriage return"
+                    );
+                    return false;
+                }
+                popt.csv_fieldsep = v.to_string();
+            }
+        }
+        "numericlocale" => {
+            if let Some(v) = value {
+                // C returns directly here (no printPsetInfo on success).
+                return parse_bool(v, Some(param))
+                    .map(|b| popt.numericlocale = b)
+                    .is_some();
+            }
+            popt.numericlocale = !popt.numericlocale;
+        }
+        "null" => {
+            if let Some(v) = value {
+                popt.null_string = v.to_string();
+            }
+        }
+        "fieldsep" => {
+            if let Some(v) = value {
+                popt.fieldsep = v.to_string();
+                popt.fieldsep_zero = false;
+            }
+        }
+        "fieldsep_zero" => {
+            popt.fieldsep_zero = true;
+        }
+        "recordsep" => {
+            if let Some(v) = value {
+                popt.recordsep = v.to_string();
+                popt.recordsep_zero = false;
+            }
+        }
+        "recordsep_zero" => {
+            popt.recordsep_zero = true;
+        }
+        "t" | "tuples_only" => {
+            if let Some(v) = value {
+                return parse_bool(v, Some(param))
+                    .map(|b| popt.tuples_only = b)
+                    .is_some();
+            }
+            popt.tuples_only = !popt.tuples_only;
+        }
+        "C" | "title" => {
+            popt.title = value.map(|v| v.to_string());
+        }
+        "T" | "tableattr" => {
+            popt.tableattr = value.map(|v| v.to_string());
+        }
+        "pager" => {
+            if let Some(v) = value {
+                if v.eq_ignore_ascii_case("always") {
+                    popt.pager = 2;
+                } else if let Some(b) = parse_bool(v, None) {
+                    popt.pager = if b { 1 } else { 0 };
+                } else {
+                    eprintln!(
+                        "unrecognized value \"{v}\" for \"{param}\"\nAvailable values are: on, off, always."
+                    );
+                    return false;
+                }
+            } else if popt.pager == 1 {
+                popt.pager = 0;
+            } else {
+                popt.pager = 1;
+            }
+        }
+        "pager_min_lines" => {
+            if let Some(v) = value {
+                match parse_int_c(v) {
+                    Some(n) => popt.pager_min_lines = n,
+                    None => {
+                        eprintln!("invalid value \"{v}\" for \"{param}\": integer expected");
+                        return false;
+                    }
+                }
+            }
+        }
+        "footer" => {
+            if let Some(v) = value {
+                return parse_bool(v, Some(param))
+                    .map(|b| popt.default_footer = b)
+                    .is_some();
+            }
+            popt.default_footer = !popt.default_footer;
+        }
+        "columns" => {
+            if let Some(v) = value {
+                popt.columns = atoi_c(v);
+            }
+        }
+        _ => {
+            eprintln!("\\pset: unknown option: {param}");
+            return false;
+        }
+    }
+    if !quiet {
+        print_pset_info(param, popt);
+    }
+    true
 }
 
 fn dispatch(
@@ -169,20 +732,19 @@ fn dispatch(
 ) {
     match cmd {
         "q" | "quit" => st.quit = true,
-        "x" => {
-            match opts.first() {
-                None => st.popt.expanded = !st.popt.expanded,
-                Some(v) => {
-                    if let Some(b) = parse_bool(v, "\\x", st.popt.expanded) {
-                        st.popt.expanded = b;
-                    } else {
-                        st.last_error = true;
-                        return;
-                    }
+        "pset" => match opts.first() {
+            None => print_pset_list(&st.popt),
+            Some(param) => {
+                let value = opts.get(1).map(|s| s.as_str());
+                if !do_pset(&mut st.popt, param, value, st.quiet) {
+                    st.last_error = true;
                 }
             }
-            if !st.quiet {
-                println!("Expanded display is {}.", on_off(st.popt.expanded));
+        },
+        "x" => {
+            let opt = opts.first().map(|s| s.as_str());
+            if !do_pset(&mut st.popt, "expanded", opt, st.quiet) {
+                st.last_error = true;
             }
         }
         "a" => {
@@ -200,24 +762,15 @@ fn dispatch(
             }
         }
         "t" => {
-            match opts.first() {
-                None => st.popt.tuples_only = !st.popt.tuples_only,
-                Some(v) => match parse_bool(v, "\\t", st.popt.tuples_only) {
-                    Some(b) => st.popt.tuples_only = b,
-                    None => {
-                        st.last_error = true;
-                        return;
-                    }
-                },
-            }
-            if !st.quiet {
-                println!("Tuples only is {}.", on_off(st.popt.tuples_only));
+            let opt = opts.first().map(|s| s.as_str());
+            if !do_pset(&mut st.popt, "tuples_only", opt, st.quiet) {
+                st.last_error = true;
             }
         }
         "timing" => {
             match opts.first() {
                 None => st.timing = !st.timing,
-                Some(v) => match parse_bool(v, "\\timing", st.timing) {
+                Some(v) => match parse_bool(v, Some("\\timing")) {
                     Some(b) => st.timing = b,
                     None => {
                         st.last_error = true;
@@ -431,6 +984,144 @@ fn do_connect_meta(st: &mut PsqlState, opts: &[String]) {
             } else {
                 eprintln!("Previous connection kept");
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::print::PrintOptions;
+
+    #[test]
+    fn parse_bool_matches_parse_variable_bool_prefixes() {
+        for (v, want) in [
+            ("on", true),
+            ("ON", true),
+            ("oN", true),
+            ("true", true),
+            ("tr", true),
+            ("t", true),
+            ("yes", true),
+            ("ye", true),
+            ("1", true),
+            ("off", false),
+            ("of", false),
+            ("f", false),
+            ("false", false),
+            ("no", false),
+            ("n", false),
+            ("0", false),
+        ] {
+            assert_eq!(parse_bool(v, None), Some(want), "{v}");
+        }
+        for bad in ["o", "onx", "truex", "2", "", "auto"] {
+            assert_eq!(parse_bool(bad, None), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn do_pset_core_options() {
+        let mut p = PrintOptions::default();
+        assert!(do_pset(&mut p, "null", Some("(null)"), true));
+        assert_eq!(p.null_string, "(null)");
+        assert!(do_pset(&mut p, "format", Some("unaligned"), true));
+        assert_eq!(p.format, print::FORMAT_UNALIGNED);
+        assert!(do_pset(&mut p, "format", Some("AL"), true));
+        assert_eq!(p.format, print::FORMAT_ALIGNED);
+        assert!(do_pset(&mut p, "tuples_only", Some("on"), true));
+        assert!(p.tuples_only);
+        assert!(do_pset(&mut p, "t", None, true));
+        assert!(!p.tuples_only);
+        assert!(do_pset(&mut p, "expanded", Some("auto"), true));
+        assert_eq!(p.expanded, 2);
+        assert!(do_pset(&mut p, "x", Some("off"), true));
+        assert_eq!(p.expanded, 0);
+        assert!(do_pset(&mut p, "fieldsep", Some(","), true));
+        assert_eq!(p.fieldsep, ",");
+        assert!(do_pset(&mut p, "fieldsep_zero", None, true));
+        assert!(p.fieldsep_zero);
+        assert_eq!(p.field_sep(), "\0");
+        assert!(do_pset(&mut p, "fieldsep", Some(":"), true));
+        assert!(!p.fieldsep_zero);
+        assert!(do_pset(&mut p, "recordsep", Some(";"), true));
+        assert_eq!(p.recordsep, ";");
+        assert!(do_pset(&mut p, "recordsep_zero", None, true));
+        assert!(p.recordsep_zero);
+        assert_eq!(p.record_sep(), "\0");
+        assert!(do_pset(&mut p, "border", Some("2"), true));
+        assert_eq!(p.border, 2);
+        assert!(do_pset(&mut p, "columns", Some("40"), true));
+        assert_eq!(p.columns, 40);
+        assert!(do_pset(&mut p, "linestyle", Some("ascii"), true));
+        assert!(do_pset(&mut p, "csv_fieldsep", Some(";"), true));
+        assert_eq!(p.csv_fieldsep, ";");
+        assert!(do_pset(&mut p, "numericlocale", Some("off"), true));
+        assert!(do_pset(&mut p, "footer", Some("off"), true));
+        assert!(!p.default_footer);
+        assert!(do_pset(&mut p, "pager", Some("always"), true));
+        assert_eq!(p.pager, 2);
+        assert!(do_pset(&mut p, "pager_min_lines", Some("10"), true));
+        assert_eq!(p.pager_min_lines, 10);
+        assert!(do_pset(&mut p, "title", Some("hello"), true));
+        assert_eq!(p.title.as_deref(), Some("hello"));
+        assert!(do_pset(&mut p, "tableattr", Some("border=1"), true));
+        assert_eq!(p.tableattr.as_deref(), Some("border=1"));
+        assert!(do_pset(
+            &mut p,
+            "unicode_border_linestyle",
+            Some("double"),
+            true
+        ));
+        assert_eq!(p.unicode_border_linestyle, "double");
+    }
+
+    #[test]
+    fn do_pset_rejects_unsupported_or_invalid_values() {
+        let mut p = PrintOptions::default();
+        assert!(!do_pset(&mut p, "format", Some("csv"), true));
+        assert_eq!(p.format, print::FORMAT_ALIGNED);
+        assert!(!do_pset(&mut p, "format", Some("a"), true));
+        assert!(!do_pset(&mut p, "linestyle", Some("unicode"), true));
+        assert!(!do_pset(&mut p, "xheader_width", Some("column"), true));
+        assert!(!do_pset(&mut p, "csv_fieldsep", Some("::"), true));
+        assert!(!do_pset(&mut p, "csv_fieldsep", Some("\""), true));
+        assert!(!do_pset(&mut p, "bogus", None, true));
+        assert!(!do_pset(&mut p, "tuples_only", Some("maybe"), true));
+        assert!(!do_pset(&mut p, "pager", Some("sometimes"), true));
+        assert!(!do_pset(&mut p, "pager_min_lines", Some("abc"), true));
+        assert!(!do_pset(&mut p, "expanded", Some("maybe"), true));
+    }
+
+    #[test]
+    fn pset_value_strings_match_c_defaults() {
+        let p = PrintOptions::default();
+        let cases = [
+            ("border", "1"),
+            ("columns", "0"),
+            ("csv_fieldsep", "','"),
+            ("expanded", "off"),
+            ("fieldsep", "'|'"),
+            ("fieldsep_zero", "off"),
+            ("footer", "on"),
+            ("format", "aligned"),
+            ("linestyle", "ascii"),
+            ("null", "''"),
+            ("numericlocale", "off"),
+            ("pager", "1"),
+            ("pager_min_lines", "0"),
+            ("recordsep", "'\\n'"),
+            ("recordsep_zero", "off"),
+            ("tableattr", ""),
+            ("title", ""),
+            ("tuples_only", "off"),
+            ("unicode_border_linestyle", "single"),
+            ("unicode_column_linestyle", "single"),
+            ("unicode_header_linestyle", "single"),
+            ("xheader_width", "full"),
+        ];
+        for (param, want) in cases {
+            assert_eq!(pset_value_string(param, &p), want, "{param}");
         }
     }
 }
