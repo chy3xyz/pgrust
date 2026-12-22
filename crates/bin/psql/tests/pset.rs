@@ -63,6 +63,26 @@ fn row_description_special() -> Vec<u8> {
     b
 }
 
+fn row_description_html() -> Vec<u8> {
+    let mut b = 4u16.to_be_bytes().to_vec();
+    for (name, oid, typlen) in [
+        ("a&title", 25u32, -1i16),
+        ("junk", 25u32, -1i16),
+        ("empty", 25u32, -1i16),
+        ("n", 23u32, 4i16),
+    ] {
+        b.extend_from_slice(name.as_bytes());
+        b.push(0);
+        b.extend_from_slice(&0i32.to_be_bytes());
+        b.extend_from_slice(&0i16.to_be_bytes());
+        b.extend_from_slice(&oid.to_be_bytes());
+        b.extend_from_slice(&typlen.to_be_bytes());
+        b.extend_from_slice(&(-1i32).to_be_bytes());
+        b.extend_from_slice(&0i16.to_be_bytes());
+    }
+    b
+}
+
 fn data_row(cols: &[Option<&str>]) -> Vec<u8> {
     let mut b = (cols.len() as u16).to_be_bytes().to_vec();
     for c in cols {
@@ -159,6 +179,28 @@ fn start_fake_pg() -> (String, std::thread::JoinHandle<std::io::Result<()>>) {
                             &mut stream,
                             b'D',
                             &data_row(&[Some("2"), Some("line1\nline2"), None]),
+                        )?;
+                    } else if body.starts_with(b"select html") {
+                        send_msg(&mut stream, b'T', &row_description_html())?;
+                        send_msg(
+                            &mut stream,
+                            b'D',
+                            &data_row(&[
+                                Some("some\"text"),
+                                Some("  <foo>\n<bar>"),
+                                Some("   "),
+                                Some("1"),
+                            ]),
+                        )?;
+                        send_msg(
+                            &mut stream,
+                            b'D',
+                            &data_row(&[
+                                Some("some\"text"),
+                                Some("  <foo>\n<bar>"),
+                                Some("   "),
+                                Some("2"),
+                            ]),
                         )?;
                     } else {
                         send_msg(&mut stream, b'T', &row_description())?;
@@ -298,11 +340,11 @@ fn pset_fieldsep_and_recordsep_affect_unaligned_output() {
 #[test]
 fn pset_unsupported_and_unknown_options_error_clearly() {
     let (rc, out, err) = run_pset_script(
-        "\\pset format html\n\\pset bogus x\n\\pset null '(null)'\nselect * from t;\n",
+        "\\pset format latex\n\\pset bogus x\n\\pset null '(null)'\nselect * from t;\n",
     );
     assert_eq!(rc, 0, "stderr: {err}");
     assert!(
-        err.contains("\\pset: format \"html\" is not supported"),
+        err.contains("\\pset: format \"latex\" is not supported by this psql port (supported formats: aligned, csv, html, unaligned, wrapped)"),
         "{err}"
     );
     assert!(err.contains("\\pset: unknown option: bogus"), "{err}");
@@ -549,4 +591,119 @@ fn cli_pset_wrapped_old_ascii_and_table_attr_flags() {
         assert_eq!(err, "", "{args:?} stderr: {err}");
         assert_eq!(out, basic, "{args:?}");
     }
+}
+
+#[test]
+fn pset_format_html_renders_and_lists_html() {
+    let (rc, out, err) = run_pset_script("\\pset format html\n\\pset\nselect * from t;\n");
+    assert_eq!(rc, 0, "stderr: {err}");
+    assert_eq!(err, "", "stderr: {err}");
+    assert!(out.contains("format                   html\n"), "{out}");
+    assert!(
+        out.ends_with(
+            "<table border=\"1\">\n  <tr>\n    <th align=\"center\">a</th>\n    <th align=\"center\">b</th>\n  </tr>\n  <tr valign=\"top\">\n    <td align=\"right\">1</td>\n    <td align=\"left\">&nbsp; </td>\n  </tr>\n  <tr valign=\"top\">\n    <td align=\"right\">2</td>\n    <td align=\"left\">x</td>\n  </tr>\n</table>\n<p>(2 rows)<br />\n</p>\n"
+        ),
+        "{out}"
+    );
+}
+
+#[test]
+fn pset_html_escapes_cells_headers_whitespace_and_newlines() {
+    let (rc, out, err) = run_pset_script(
+        "\\pset format html\n\\pset border 0\n\\pset tableattr class=x\n\\pset title 'T & <t>'\nselect html;\n",
+    );
+    assert_eq!(rc, 0, "stderr: {err}");
+    assert_eq!(err, "", "stderr: {err}");
+    assert_eq!(
+        out,
+        "<table border=\"0\" class=x>\n  <caption>T &amp; &lt;t&gt;</caption>\n  <tr>\n    <th align=\"center\">a&amp;title</th>\n    <th align=\"center\">junk</th>\n    <th align=\"center\">empty</th>\n    <th align=\"center\">n</th>\n  </tr>\n  <tr valign=\"top\">\n    <td align=\"left\">some&quot;text</td>\n    <td align=\"left\">&nbsp;&nbsp;&lt;foo&gt;<br />\n&lt;bar&gt;</td>\n    <td align=\"left\">&nbsp; </td>\n    <td align=\"right\">1</td>\n  </tr>\n  <tr valign=\"top\">\n    <td align=\"left\">some&quot;text</td>\n    <td align=\"left\">&nbsp;&nbsp;&lt;foo&gt;<br />\n&lt;bar&gt;</td>\n    <td align=\"left\">&nbsp; </td>\n    <td align=\"right\">2</td>\n  </tr>\n</table>\n<p>(2 rows)<br />\n</p>\n"
+    );
+}
+
+#[test]
+fn pset_html_tuples_only_footer_off_and_null_display() {
+    let (rc, out, err) = run_pset_script(
+        "\\pset format html\n\\pset null '<NULL>'\n\\pset tuples_only on\nselect * from t;\n",
+    );
+    assert_eq!(rc, 0, "stderr: {err}");
+    assert_eq!(err, "", "stderr: {err}");
+    assert_eq!(
+        out,
+        "<table border=\"1\">\n  <tr valign=\"top\">\n    <td align=\"right\">1</td>\n    <td align=\"left\">&lt;NULL&gt;</td>\n  </tr>\n  <tr valign=\"top\">\n    <td align=\"right\">2</td>\n    <td align=\"left\">x</td>\n  </tr>\n</table>\n\n"
+    );
+
+    let (rc, out, err) = run_pset_script(
+        "\\pset format html\n\\pset footer off\n\\pset title 'T'\nselect * from t;\n",
+    );
+    assert_eq!(rc, 0, "stderr: {err}");
+    assert_eq!(err, "", "stderr: {err}");
+    assert!(out.contains("  <caption>T</caption>\n"), "{out}");
+    assert!(out.ends_with("</table>\n\n"), "{out}");
+    assert!(!out.contains("<p>"), "{out}");
+}
+
+#[test]
+fn pset_html_expanded_vertical_and_auto_stay_horizontal() {
+    let (rc, out, err) = run_pset_script(
+        "\\pset format html\n\\pset null (null)\n\\pset expanded on\n\\pset tableattr lr\nselect * from t;\n",
+    );
+    assert_eq!(rc, 0, "stderr: {err}");
+    assert_eq!(err, "", "stderr: {err}");
+    assert_eq!(
+        out,
+        "<table border=\"1\" lr>\n\n  <tr><td colspan=\"2\" align=\"center\">Record 1</td></tr>\n  <tr valign=\"top\">\n    <th>a</th>\n    <td align=\"right\">1</td>\n  </tr>\n  <tr valign=\"top\">\n    <th>b</th>\n    <td align=\"left\">(null)</td>\n  </tr>\n\n  <tr><td colspan=\"2\" align=\"center\">Record 2</td></tr>\n  <tr valign=\"top\">\n    <th>a</th>\n    <td align=\"right\">2</td>\n  </tr>\n  <tr valign=\"top\">\n    <th>b</th>\n    <td align=\"left\">x</td>\n  </tr>\n</table>\n\n"
+    );
+
+    let (rc, out, err) = run_pset_script(
+        "\\pset format html\n\\pset expanded auto\n\\pset columns 1\nselect * from t;\n",
+    );
+    assert_eq!(rc, 0, "stderr: {err}");
+    assert_eq!(err, "", "stderr: {err}");
+    assert!(out.starts_with("<table border=\"1\">\n  <tr>\n"), "{out}");
+    assert!(!out.contains("Record 1"), "{out}");
+}
+
+#[test]
+fn cli_html_table_attr_and_format_override_order() {
+    let html_t = "<table border=\"1\">\n  <tr>\n    <th align=\"center\">a</th>\n    <th align=\"center\">b</th>\n  </tr>\n  <tr valign=\"top\">\n    <td align=\"right\">1</td>\n    <td align=\"left\">&nbsp; </td>\n  </tr>\n  <tr valign=\"top\">\n    <td align=\"right\">2</td>\n    <td align=\"left\">x</td>\n  </tr>\n</table>\n<p>(2 rows)<br />\n</p>\n";
+    for args in [
+        &["-H"][..],
+        &["--html"][..],
+        &["-P", "format=html"][..],
+        &["--pset=format=html"][..],
+    ] {
+        let (rc, out, err) = run_pset_script_with_args("select * from t;\n", args);
+        assert_eq!(rc, 0, "{args:?} stderr: {err}");
+        assert_eq!(err, "", "{args:?} stderr: {err}");
+        assert_eq!(out, html_t, "{args:?}");
+    }
+    for args in [
+        &["-H", "-T", "class=x"][..],
+        &["--html", "--table-attr=class=x"][..],
+        &["-P", "format=html", "-P", "tableattr=class=x"][..],
+    ] {
+        let (rc, out, err) = run_pset_script_with_args("select * from t;\n", args);
+        assert_eq!(rc, 0, "{args:?} stderr: {err}");
+        assert_eq!(err, "", "{args:?} stderr: {err}");
+        assert!(
+            out.starts_with("<table border=\"1\" class=x>\n"),
+            "{args:?}: {out}"
+        );
+    }
+    // Later format options override -H; an earlier format is overridden by -H.
+    let (rc, out, err) = run_pset_script_with_args("select * from t;\n", &["-H", "--csv"]);
+    assert_eq!((rc, err.as_str()), (0, ""), "{err}");
+    assert_eq!(out, "a,b\n1,\n2,x\n");
+    let (rc, out, err) = run_pset_script_with_args("select * from t;\n", &["--csv", "-H"]);
+    assert_eq!((rc, err.as_str()), (0, ""), "{err}");
+    assert_eq!(out, html_t);
+    let (rc, out, err) =
+        run_pset_script_with_args("select * from t;\n", &["-H", "-P", "format=aligned"]);
+    assert_eq!((rc, err.as_str()), (0, ""), "{err}");
+    assert_eq!(out, " a | b \n---+---\n 1 | \n 2 | x\n(2 rows)\n\n");
+    // \pset format accepts C's unique "h" prefix for html.
+    let (rc, out, err) = run_pset_script("\\pset format h\n\\pset\n");
+    assert_eq!(rc, 0, "stderr: {err}");
+    assert_eq!(err, "", "stderr: {err}");
+    assert!(out.contains("format                   html\n"), "{out}");
 }

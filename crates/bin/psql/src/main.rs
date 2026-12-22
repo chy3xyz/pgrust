@@ -511,11 +511,7 @@ fn main() {
             "-A" | "--no-align" => popt.format = print::FORMAT_UNALIGNED,
             "-x" | "--expanded" => popt.expanded = 1,
             "--csv" => popt.format = print::FORMAT_CSV,
-            "-H" | "--html" => {
-                // HTML output is not implemented; record the requested format
-                // so later format options can still override it like C psql.
-                popt.format = print::FORMAT_HTML;
-            }
+            "-H" | "--html" => popt.format = print::FORMAT_HTML,
             "-T" | "--table-attr" => popt.tableattr = Some(need()),
             "-F" | "--field-separator" => {
                 popt.fieldsep = need();
@@ -574,6 +570,7 @@ Usage:\n  psql [OPTION]... [DBNAME [USERNAME]]\n\n\
 Run \\? inside psql for meta-command help.\n\n\
 Output format options:\n\
   -A, --no-align           unaligned table output mode\n\
+  -H, --html               HTML table output mode\n\
       --csv                CSV (Comma-Separated Values) table output mode\n\
   -F, --field-separator=STRING\n\
                            field separator for unaligned output (default: \"|\")\n\
@@ -581,7 +578,7 @@ Output format options:\n\
   -R, --record-separator=STRING\n\
                            record separator for unaligned output (default: newline)\n\
   -t, --tuples-only        print rows only\n\
-  -T, --table-attr=TEXT    set HTML table tag attributes (HTML output unsupported)\n\
+  -T, --table-attr=TEXT    set HTML table tag attributes\n\
   -x, --expanded           turn on expanded table output\n\
   -z, --field-separator-zero\n\
                            set field separator for unaligned output to zero byte\n\
@@ -594,7 +591,7 @@ Connection options:\n\
   -w, --no-password        never prompt for password\n\
   -W, --password           force password prompt (unsupported; use PGPASSWORD)\n\n\
 \\pset supported options: border (0-2), columns, csv_fieldsep, expanded\n\
-(on|off|auto), fieldsep, fieldsep_zero, footer, format (aligned|csv|unaligned|wrapped),\n\
+(on|off|auto), fieldsep, fieldsep_zero, footer, format (aligned|csv|html|unaligned|wrapped),\n\
 linestyle (ascii|old-ascii|unicode), null, numericlocale, pager, pager_min_lines,\n\
 recordsep, recordsep_zero, tableattr, title, tuples_only, unicode_*_linestyle,\n\
 xheader_width (full|column|page|N). Other formats report a clear error."
@@ -617,10 +614,6 @@ xheader_width (full|column|page|N). Other formats report a clear error."
     }
     let dbname = dbname.unwrap_or_else(|| user.clone());
 
-    if popt.format == print::FORMAT_HTML {
-        eprintln!("psql: error: HTML output format (-H/--html) is not supported by this psql port");
-        std::process::exit(1);
-    }
     if password_prompt {
         eprintln!(
             "psql: error: -W/--password prompting is not supported by this psql port (set PGPASSWORD instead)"
