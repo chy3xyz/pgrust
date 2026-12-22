@@ -340,35 +340,55 @@ pub fn TouchSocketLockFiles() {
 #[cfg(target_family = "wasm")]
 pub fn TouchSocketLockFiles() {}
 
-// Add or replace one line (no trailing newline in `line`). The file is never
-// truncated, so lines must never shrink; every failure is ereport(LOG).
-pub fn AddToDataDirLockFile(target_line: i32, line: &str) -> PgResult<()> {
-    let mut file = match OpenOptions::new()
+// Why a postmaster.pid update failed. W102: C's AddToDataDirLockFile logs
+// every failure at LOG and continues; the postmaster's startup/readiness
+// callers cannot do that safely (a server that reports ready without being
+// able to persist its own status line is live-but-lying about its state and,
+// on a read-only/EIO data directory, cannot be queried or shut down cleanly).
+// Keep the C LOG+continue path for shutdown status updates, and expose a
+// strict variant that turns the same failure into FATAL for startup/readiness.
+enum LockFileUpdateError {
+    Open(i32),
+    Read(i32),
+    Write(i32),
+}
+
+impl LockFileUpdateError {
+    fn errno(&self) -> i32 {
+        match *self {
+            Self::Open(e) | Self::Read(e) | Self::Write(e) => e,
+        }
+    }
+
+    fn message(&self) -> String {
+        match self {
+            Self::Open(_) => format!("could not open file \"{DIRECTORY_LOCK_FILE}\": {PCT_M}"),
+            Self::Read(_) => {
+                format!("could not read from file \"{DIRECTORY_LOCK_FILE}\": {PCT_M}")
+            }
+            Self::Write(_) => format!("could not write to file \"{DIRECTORY_LOCK_FILE}\": {PCT_M}"),
+        }
+    }
+
+    // C source lines of the three distinct checks (miscinit.c:1586/1597/1661).
+    fn line(&self) -> i32 {
+        match self {
+            Self::Open(_) => 1586,
+            Self::Read(_) => 1597,
+            Self::Write(_) => 1661,
+        }
+    }
+}
+
+fn add_to_data_dir_lock_file(target_line: i32, line: &str) -> Result<(), LockFileUpdateError> {
+    let mut file = OpenOptions::new()
         .read(true)
         .write(true)
         .open(DIRECTORY_LOCK_FILE)
-    {
-        Ok(f) => f,
-        Err(e) => {
-            return ereport(LOG)
-                .with_saved_errno(e.raw_os_error().unwrap_or(0))
-                .errcode_for_file_access()
-                .errmsg(format!(
-                    "could not open file \"{DIRECTORY_LOCK_FILE}\": {PCT_M}"
-                ))
-                .finish(loc(1586, "AddToDataDirLockFile"));
-        }
-    };
+        .map_err(|e| LockFileUpdateError::Open(e.raw_os_error().unwrap_or(0)))?;
     let mut src = String::new();
-    if let Err(e) = file.read_to_string(&mut src) {
-        return ereport(LOG)
-            .with_saved_errno(e.raw_os_error().unwrap_or(0))
-            .errcode_for_file_access()
-            .errmsg(format!(
-                "could not read from file \"{DIRECTORY_LOCK_FILE}\": {PCT_M}"
-            ))
-            .finish(loc(1597, "AddToDataDirLockFile"));
-    }
+    file.read_to_string(&mut src)
+        .map_err(|e| LockFileUpdateError::Read(e.raw_os_error().unwrap_or(0)))?;
 
     let mut srcptr = 0usize;
     let mut lineno = 1;
@@ -402,16 +422,60 @@ pub fn AddToDataDirLockFile(target_line: i32, line: &str) -> PgResult<()> {
         .seek(SeekFrom::Start(0))
         .and_then(|_| file.write_all(dest.as_bytes()))
         .and_then(|()| file.sync_all());
-    if let Err(e) = result {
-        return ereport(LOG)
-            .with_saved_errno(e.raw_os_error().unwrap_or(libc::ENOSPC))
+    result.map_err(|e| LockFileUpdateError::Write(e.raw_os_error().unwrap_or(libc::ENOSPC)))
+}
+
+// Add or replace one line (no trailing newline in `line`). The file is never
+// truncated, so lines must never shrink; every failure is ereport(LOG).
+// Shutdown status updates use this C-shaped best-effort form: an unwritable
+// pid file must never wedge a shutdown in progress.
+pub fn AddToDataDirLockFile(target_line: i32, line: &str) -> PgResult<()> {
+    match add_to_data_dir_lock_file(target_line, line) {
+        Ok(()) => Ok(()),
+        Err(e) => ereport(LOG)
+            .with_saved_errno(e.errno())
             .errcode_for_file_access()
-            .errmsg(format!(
-                "could not write to file \"{DIRECTORY_LOCK_FILE}\": {PCT_M}"
-            ))
-            .finish(loc(1661, "AddToDataDirLockFile"));
+            .errmsg(e.message())
+            .finish(loc(e.line(), "AddToDataDirLockFile")),
     }
-    Ok(())
+}
+
+// W102: startup/recovery readiness updates. Same message/SQLSTATE/errno as
+// C, but FATAL instead of LOG+continue. A postmaster that cannot persist its
+// own postmaster.pid lines (EROFS/EIO on the data directory, or any other
+// open/read/write failure) exits via proc_exit(1) instead of reporting ready
+// on a server whose pid file is stale and whose data directory is unwritable.
+// Under the supervisor this is a clean exit 1 before notify_ready, so the
+// supervisor exits 1 too instead of leaving a live-but-unqueryable server.
+pub fn AddToDataDirLockFileStrict(target_line: i32, line: &str) -> PgResult<()> {
+    match add_to_data_dir_lock_file(target_line, line) {
+        Ok(()) => Ok(()),
+        Err(e) => ereport(FATAL)
+            .with_saved_errno(e.errno())
+            .errcode_for_file_access()
+            .errmsg(e.message())
+            .finish(loc(e.line(), "AddToDataDirLockFile")),
+    }
+}
+
+// W102: which RecheckDataDirLockFile open failures mean the interlock is no
+// longer trustworthy. C's list is ENOENT/ENOTDIR ("disaster") and treats
+// everything else as "continuing anyway"; EROFS and EIO are added because a
+// read-only or I/O-failing data directory cannot hold a valid writable
+// interlock. Transient/ambiguous failures (EINTR, EMFILE, ENFILE, EACCES)
+// keep C's non-fatal treatment.
+pub(crate) fn recheck_open_error_is_fatal(errno: i32) -> bool {
+    matches!(
+        errno,
+        libc::ENOENT | libc::ENOTDIR | libc::EROFS | libc::EIO
+    )
+}
+
+// Read failures have no C "disaster" errno list; only EROFS/EIO (the
+// unwritable/failing data directory cases) escalate, keeping C's non-fatal
+// default for everything else.
+pub(crate) fn recheck_read_error_is_fatal(errno: i32) -> bool {
+    matches!(errno, libc::EROFS | libc::EIO)
 }
 
 // Postmaster's periodic check that the lock file still carries our PID.
@@ -424,39 +488,39 @@ pub fn RecheckDataDirLockFile() -> PgResult<bool> {
     {
         Ok(f) => f,
         Err(e) => {
-            // Fail only on enumerated clearly-something-is-wrong conditions.
+            // Fail on C's enumerated clearly-something-is-wrong conditions
+            // plus EROFS/EIO (W102); other errors keep C's "continuing
+            // anyway" (transient false positives must not panic shutdown).
             let errno = e.raw_os_error().unwrap_or(0);
-            if errno == libc::ENOENT || errno == libc::ENOTDIR {
-                ereport(LOG)
-                    .with_saved_errno(errno)
-                    .errcode_for_file_access()
-                    .errmsg(format!(
-                        "could not open file \"{DIRECTORY_LOCK_FILE}\": {PCT_M}"
-                    ))
-                    .finish(loc(1720, "RecheckDataDirLockFile"))?;
-                return Ok(false);
-            }
+            let fatal = recheck_open_error_is_fatal(errno);
+            let message = if fatal {
+                format!("could not open file \"{DIRECTORY_LOCK_FILE}\": {PCT_M}")
+            } else {
+                format!("could not open file \"{DIRECTORY_LOCK_FILE}\": {PCT_M}; continuing anyway")
+            };
             ereport(LOG)
                 .with_saved_errno(errno)
                 .errcode_for_file_access()
-                .errmsg(format!(
-                    "could not open file \"{DIRECTORY_LOCK_FILE}\": {PCT_M}; continuing anyway"
-                ))
-                .finish(loc(1727, "RecheckDataDirLockFile"))?;
-            return Ok(true);
+                .errmsg(message)
+                .finish(loc(
+                    if fatal { 1720 } else { 1727 },
+                    "RecheckDataDirLockFile",
+                ))?;
+            return Ok(!fatal);
         }
     };
 
     let mut buffer = String::new();
     if let Err(e) = file.read_to_string(&mut buffer) {
+        let errno = e.raw_os_error().unwrap_or(0);
         ereport(LOG)
-            .with_saved_errno(e.raw_os_error().unwrap_or(0))
+            .with_saved_errno(errno)
             .errcode_for_file_access()
             .errmsg(format!(
                 "could not read from file \"{DIRECTORY_LOCK_FILE}\": {PCT_M}"
             ))
             .finish(loc(1739, "RecheckDataDirLockFile"))?;
-        return Ok(true);
+        return Ok(!recheck_read_error_is_fatal(errno));
     }
     drop(file);
 

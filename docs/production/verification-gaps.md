@@ -45,6 +45,17 @@ verify. It is not a verification pass.
   It is not packaged in the release tarball, no live pgrust datadir run or
   preflight rerun was performed, and `pg_checksums`/`pg_waldump` remain
   absent; see `docs/architecture/format-and-upgrade-policy.md` §6 item 10.
+- W102 update: made postmaster.pid EROFS/EIO failures fail fast during
+  startup/crash-restart/readiness (`AddToDataDirLockFileStrict` -> FATAL before
+  announcing ready, so the supervisor exits 1 instead of staying
+  live-but-unqueryable), kept shutdown `stopping` updates best-effort
+  (C LOG+continue), and made `RecheckDataDirLockFile` treat open/read EROFS/EIO
+  as invalid (ServerLoop immediate shutdown). Covered by offline
+  `miscinit`/`postmaster` unit tests and existing postmaster integration tests;
+  no live fault drill was run. See
+  `docs/production/fault-injection-pgrust-results.md` ("W102 follow-up") and
+  `docs/production/fault-injection-lab.md` §3.3. Live pgrust `eio` rerun on a
+  fresh Linux fast-profile artifact remains open.
 - W87 update: fixed three pre-existing code-level test failures: `gravity_fn`
   `t_tiers::lints` (rustfmt-moved allocation tags accepted within the
   allocation's balanced expression, generator tags after rustfmt, hand-written

@@ -328,15 +328,53 @@ startup process failure`, and exit 1 without a Rust `panicked at ... Box<dyn
 Any>` line or double-panic abort; EIO backend PANIC should likewise announce
 signal 6 and let the supervisor run crash-restart without the hook-induced
 process abort. The `postmaster.pid` read-only APPEND failure during EIO crash
-restart is logged at LOG level by design (non-fatal; recovery can continue),
-but whether the supervisor stays queryable once the device is restored still
-requires live re-validation.
+restart was logged at LOG level by design in the W44 run; W102 changes
+startup/readiness updates to FATAL (see the W102 follow-up below), while
+shutdown `stopping` updates stay LOG+continue. Whether the supervisor exits
+cleanly once the device is restored still requires live re-validation.
 
 What remains hardware/lab work: rerun `wal_truncate`, `wal_corruption`, and
 `eio` against a fresh Linux fast-profile artifact; exercise `postmaster.pid`
 EROFS/append failure paths live; `fsync` silent-failure/power-cut,
 `checkpoint_interrupt` product hook, release/x86_64 builds, and crash artifacts
 remain open as listed below.
+
+## W102 follow-up (2026-12-23): postmaster.pid EROFS/EIO fail-fast (static + unit)
+
+No live fault drill was run for W102. Root cause of the W44 `eio` pgrust
+difference: `miscinit::AddToDataDirLockFile` followed C's LOG+continue on every
+open/read/write failure, and `RecheckDataDirLockFile` treated EROFS/EIO open or
+read failures as "continuing anyway". On a read-only/EIO data directory a
+crash-restarted postmaster generation could fail to persist its
+`postmaster.pid` socket/listen/status lines yet still announce recovery-ready,
+leaving the top-level supervisor alive with a stale pid file and an
+unqueryable server.
+
+Fix (in `crates/backend/utils/init/miscinit/src/lockfile.rs` and postmaster
+callers):
+
+- Added `AddToDataDirLockFileStrict`, raising FATAL with the same C message,
+  errno, and SQLSTATE when the pid file cannot be opened/read/written.
+  Postmaster startup, crash-restart socket/listen lines, and readiness
+  transitions (`standby`/`ready`) use it; the readiness write happens before
+  announcing ready / `notify_ready`, so a supervised child exits 1 and the
+  supervisor exits 1 cleanly instead of staying live-but-unqueryable.
+- Shutdown `stopping` status updates in `statemachine.rs` intentionally keep
+  `AddToDataDirLockFile` (C LOG+continue) so an unwritable pid file never
+  wedges shutdown.
+- `RecheckDataDirLockFile` now treats open/read EROFS/EIO (plus C's
+  ENOENT/ENOTDIR) as invalid, causing ServerLoop's immediate shutdown; other
+  ambiguous/transient errnos keep C's non-fatal "continuing anyway" behavior.
+
+Offline tests added/run: `miscinit --lib` 35 passed (strict FATAL vs shutdown
+LOG+continue, errno classification, normal add/recheck); `postmaster --lib` 52
+passed (hot-standby readiness fail-fast with no state published, existing
+lifecycle/shutdown witnesses); `postmaster --tests` passed (crash_restart 2,
+crash_signals 6, lifecycle 2, startup_failure 2); clippy `--all-targets
+--no-deps -- -D warnings`, `cargo fmt`, `cargo metadata --locked --no-deps`,
+`security_ratchet.py --check`, `git diff --check`, and doc-path check passed.
+No live Linux `eio` rerun was performed; confirming the FATAL/supervisor-exit
+behavior on a fresh fast-profile artifact remains open.
 
 ## Still NEEDS-VERIFICATION
 

@@ -742,9 +742,9 @@ pub fn PostmasterMain(argv: &[String]) -> PgResult<()> {
             })?;
         }
         if !socket_dir_line.is_empty() {
-            miscinit::AddToDataDirLockFile(LOCK_FILE_LINE_SOCKET_DIR, &socket_dir_line)?;
+            miscinit::AddToDataDirLockFileStrict(LOCK_FILE_LINE_SOCKET_DIR, &socket_dir_line)?;
         }
-        miscinit::AddToDataDirLockFile(LOCK_FILE_LINE_LISTEN_ADDR, &listen_line)?;
+        miscinit::AddToDataDirLockFileStrict(LOCK_FILE_LINE_LISTEN_ADDR, &listen_line)?;
         listen_addr_saved = true;
     }
 
@@ -786,7 +786,7 @@ pub fn PostmasterMain(argv: &[String]) -> PgResult<()> {
                 Ok(()) => {
                     success += 1;
                     if !listen_addr_saved {
-                        miscinit::AddToDataDirLockFile(LOCK_FILE_LINE_LISTEN_ADDR, curhost)?;
+                        miscinit::AddToDataDirLockFileStrict(LOCK_FILE_LINE_LISTEN_ADDR, curhost)?;
                         listen_line.clone_from(curhost);
                         listen_addr_saved = true;
                     }
@@ -841,7 +841,7 @@ pub fn PostmasterMain(argv: &[String]) -> PgResult<()> {
                 Ok(()) => {
                     success += 1;
                     if success == 1 {
-                        miscinit::AddToDataDirLockFile(LOCK_FILE_LINE_SOCKET_DIR, socketdir)?;
+                        miscinit::AddToDataDirLockFileStrict(LOCK_FILE_LINE_SOCKET_DIR, socketdir)?;
                         socket_dir_line.clone_from(socketdir);
                     }
                 }
@@ -868,7 +868,7 @@ pub fn PostmasterMain(argv: &[String]) -> PgResult<()> {
     }
 
     if !listen_addr_saved {
-        miscinit::AddToDataDirLockFile(LOCK_FILE_LINE_LISTEN_ADDR, "")?;
+        miscinit::AddToDataDirLockFileStrict(LOCK_FILE_LINE_LISTEN_ADDR, "")?;
     }
 
     #[cfg(not(any(target_family = "wasm", pgrust_sim)))]
@@ -961,7 +961,7 @@ pub fn PostmasterMain(argv: &[String]) -> PgResult<()> {
     set_pg_start_time(start_time);
     crate::supervisor::publish_config(start_time);
 
-    miscinit::AddToDataDirLockFile(LOCK_FILE_LINE_PM_STATUS, PM_STATUS_STARTING)?;
+    miscinit::AddToDataDirLockFileStrict(LOCK_FILE_LINE_PM_STATUS, PM_STATUS_STARTING)?;
 
     // Last single-threaded instant: StartChildProcess below spawns the first
     // backend thread. Any tap install after this point is a bug, not a
