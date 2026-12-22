@@ -642,7 +642,7 @@ pub fn panic_payload_to_exit_status(payload: &(dyn std::any::Any + Send)) -> i32
         .or_else(|| {
             payload
                 .is::<types_error::PanicExitThread>()
-                .then_some(libc::SIGABRT)
+                .then_some(procsignal::signums::SIGABRT)
         })
         .unwrap_or(procsignal::signums::SIGABRT)
 }
