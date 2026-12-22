@@ -120,9 +120,12 @@ The prebuilt image on Docker Hub,
 [`malisper/pgrust`](https://hub.docker.com/r/malisper/pgrust), is a drop-in
 replacement for the official `postgres` image: same env vars
 (`POSTGRES_PASSWORD`, `POSTGRES_USER`, `POSTGRES_DB`, `PGDATA`, ...), same
-`/docker-entrypoint-initdb.d` init scripts, same data volume at
-`/var/lib/postgresql/data`. It carries the same `postgres` and `initdb`
-binaries as the Linux release tarballs above, and initializes the cluster with
+`/docker-entrypoint-initdb.d` init scripts, and the same PostgreSQL 18 data
+layout: the declared volume is `/var/lib/postgresql` and the inherited default
+`PGDATA` is `/var/lib/postgresql/18/docker` (mount `/var/lib/postgresql`, not
+the pre-PostgreSQL-18 `/var/lib/postgresql/data` path). It carries the same
+`postgres` and `initdb` binaries as the Linux release tarballs above, and
+initializes the cluster with
 pgrust's own `initdb`; the only C PostgreSQL component in the image is `psql`
 for the init scripts. `malisper/pgrust:v0.4-beta` is multi-arch (amd64 +
 arm64); `v0.4-beta-amd64` and `v0.4-beta-arm64` pin one architecture.
@@ -153,7 +156,8 @@ init scripts, operator access and logical backup drills. Because pgrust does
 not use `pg_ctl`, `docker/entrypoint.sh` replaces the stock entrypoint with the
 pgrust-compatible port of the official postgres image contract (including
 `POSTGRES_USER`, `POSTGRES_PASSWORD`, `POSTGRES_DB`, `POSTGRES_INITDB_ARGS` and
-`/docker-entrypoint-initdb.d`).
+`/docker-entrypoint-initdb.d`). The image inherits the pinned PostgreSQL 18
+base's `PGDATA=/var/lib/postgresql/18/docker` and `VOLUME /var/lib/postgresql`.
 
 ```bash
 # dist is the default because it matches the published artifact's fat-LTO profile.

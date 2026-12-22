@@ -63,7 +63,9 @@ release notes and checklist record.
       proofs, live crash/fuzz drills, broader tests/sanitizers, macOS
       Developer ID signing + notarization, SBOM + provenance attached,
       Docker image publish/digest recording, glibc floor claim verified with
-      `objdump -T` against the documented floor, AGPL/license review.
+      `objdump -T` against the documented floor (workflow now checks
+      `<= GLIBC_2.34` in the Debian 12 container; confirm on x86_64),
+      AGPL/license review.
 
 ## 3. Tag and trigger the release workflow
 
@@ -85,11 +87,20 @@ release notes and checklist record.
 - [ ] Build logs show `cargo build --profile dist --locked --target <triple>
       -p main_main -p initdb -p psql --features main_main/full` and
       `PGRUST_BUILD_ID=<short commit>`.
+- [ ] Linux jobs built inside the digest-pinned Debian 12 container
+      (`rust@sha256:a339861...`, exact `rustc 1.96.0`) and the workflow's
+      `GLIBC_<=2.34` symbol check passed; macOS job ran on `macos-15`.
+- [ ] Each build job's unpacked tarball smoke passed (sidecar/internal
+      checksums, `--version`, disposable `initdb`/server/`psql`
+      `SELECT version()` + SQL/columnar, clean shutdown).
 - [ ] Draft GitHub Release created with tarballs, `.sha256` sidecars,
       `BUILD_INFO.json`, aggregate `SHA256SUMS`, and `MANIFEST.txt`; verify
       `prerelease` flag is set for `-beta`/`-rc` versions.
 
 ## 4. Verify artifacts before publishing
+
+Note: the release workflow (W60) now runs the live unpacked smoke in each
+build job; still independently verify the downloaded draft assets below.
 
 - [ ] Download all assets from the draft into a scratch directory; verify
       aggregate checksums:
@@ -120,7 +131,10 @@ release notes and checklist record.
         build <short commit>)` and `select 1`; stop with `kill -INT`.
 - [ ] Linux runtime floor: test on oldest supported distro or inspect
       `objdump -T bin/postgres | grep GLIBC_`; confirm it matches README's
-      glibc claim (resolve the 2.34 vs `GLIBC_2.38` discrepancy before GA).
+      glibc claim (`<= GLIBC_2.34`, matching the workflow's fail-closed
+      check). The discrepancy with the old Ubuntu-24.04 runner builds
+      (`GLIBC_2.38`) is addressed by the pinned Debian 12 container; x86_64
+      still needs validation evidence before GA.
 - [ ] macOS: check `codesign -dv --verbose=4`/`spctl` status; for beta,
       confirm release notes document ad-hoc signing + Gatekeeper quarantine
       workaround; for GA, confirm Developer ID signing + notarization passed
@@ -133,7 +147,9 @@ release notes and checklist record.
       `scripts/build-image.sh` / pinned buildx, verify multi-arch tags,
       record immutable digest(s) from `docker buildx imagetools inspect`,
       smoke-test `postgres --version` and a `POSTGRES_PASSWORD` container
-      start, and confirm `latest` was not moved for a prerelease.
+      start, verify the PG18 data layout (`PGDATA=/var/lib/postgresql/18/docker`,
+      `VOLUME /var/lib/postgresql`; mount `/var/lib/postgresql`), and confirm
+      `latest` was not moved for a prerelease.
 
 ## 5. Publish and follow up
 

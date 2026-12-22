@@ -17,11 +17,22 @@ name: Release
 #     gated on vars.ENABLE_SBOM, non-blocking, and is NOT attached to the
 #     release (see TODO below); the scheduled weekly audit is
 #     .github/workflows/supply-chain.yml.
-#   - build matrix: Linux x86_64, Linux aarch64, macOS arm64, dist profile,
-#     main_main/full, binaries postgres + initdb + psql and staged share tree
+#   - build matrix: Linux x86_64, Linux aarch64, macOS arm64.
+#     * Linux jobs build inside the digest-pinned Debian 12 container
+#       rust@sha256:a339861ae23e9abb272cea45dfafde21760d2ce6577a70f8a926153677902663
+#       (glibc 2.36, matching W57's max required symbol GLIBC_2.34 floor)
+#       and install the exact pinned Rust 1.96.0 toolchain per
+#       rust-toolchain.toml. A fail-closed check rejects any binary that
+#       needs a GLIBC symbol newer than 2.34.
+#     * macOS arm64 builds natively on macos-15 (Apple Silicon).
+#     * All jobs build the dist profile, main_main/full, producing binaries
+#       postgres + initdb + psql and the staged share tree.
 #   - packages each target with scripts/release/build_release.sh
 #     (tarball + .sha256 + BUILD_INFO.json + SHA256SUMS)
-#   - smoke-tests the unpacked tarball (layout, SHA256SUMS, --version checks)
+#   - smoke-tests the unpacked tarball: layout, SHA256SUMS, --version checks,
+#     then a disposable initdb + server start + psql SELECT version() and
+#     SQL/columnar checks with cleanup (Linux runs as unprivileged pgrust
+#     inside the container because the server refuses root)
 #   - creates a DRAFT GitHub Release with aggregate SHA256SUMS + MANIFEST.txt
 #
 # What is NOT implemented yet (TODO / BLOCKING — do not fake):
@@ -38,8 +49,10 @@ name: Release
 #     macOS x86_64/universal: README lists them for v0.4-beta, but the PGO
 #     builder scripts referenced by benchmarks/pgo/README.md are not present
 #     in this checkout
-#   - glibc floor validation: README claims glibc 2.34+, build.rs notes Ubuntu
-#     24.04 builds need GLIBC_2.38; see docs/release/process.md
+#   - glibc floor validation for Linux x86_64 is wired into the workflow but
+#     locally only aarch64 has been measured (max GLIBC_2.34 in Debian 12);
+#     the hosted release workflow has not been executed yet. See
+#     docs/release/process.md and docs/release/release-artifact-validation.md.
 #
 # Policies: never move/delete a published tag; artifacts are immutable; publish
 # the draft only after RELEASE_CHECKLIST.md passes. No credentials are faked in
@@ -288,8 +301,321 @@ jobs:
             exit 1
           fi
 
-  build:
-    name: build + package (${{ matrix.platform }})
+  build-linux:
+    name: build + package (Linux ${{ matrix.platform }})
+    runs-on: ${{ matrix.os }}
+    # Digest-pinned Debian 12 image validated by W57 (glibc 2.36; binaries
+    # max out at GLIBC_2.34). The image ships a newer rustc; the next step
+    # installs the exact pinned 1.96.0 toolchain from rust-toolchain.toml.
+    container:
+      image: rust@sha256:a339861ae23e9abb272cea45dfafde21760d2ce6577a70f8a926153677902663
+    timeout-minutes: 360
+    needs: preflight
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Linux x86_64/aarch64 are the baseline Linux release matrix. The
+          # arm64 runner label requires GitHub-hosted arm64 runners (public
+          # repos) or a matching self-hosted runner.
+          - platform: linux-x86_64
+            os: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+          - platform: linux-aarch64
+            os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+    env:
+      TARGET: ${{ matrix.target }}
+      PLATFORM: ${{ matrix.platform }}
+      VERSION: ${{ needs.preflight.outputs.version }}
+      COMMIT: ${{ needs.preflight.outputs.commit }}
+      SOURCE_DATE_EPOCH: ${{ needs.preflight.outputs.source_date_epoch }}
+      PGRUST_BUILD_ID: ${{ needs.preflight.outputs.short_commit }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Install system dependencies (Debian 12 container)
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            build-essential \
+            ca-certificates \
+            git \
+            libre2-dev \
+            perl \
+            pkg-config
+          rm -rf /var/lib/apt/lists/*
+      - name: Install pinned Rust 1.96.0 toolchain
+        run: |
+          set -euo pipefail
+          rustup toolchain install 1.96.0 --profile minimal --component rustfmt,clippy
+          rustup default 1.96.0
+          cat /etc/os-release
+          ldd --version | head -n 1
+          rustc --version
+          cargo --version
+          case "$(rustc --version)" in
+            "rustc 1.96.0 "*) ;;
+            *)
+              echo "::error title=Rust toolchain mismatch::expected rustc 1.96.0, got $(rustc --version)" >&2
+              exit 1
+              ;;
+          esac
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: release-${{ matrix.platform }}
+      - name: Build release binaries (dist profile, main_main/full)
+        run: |
+          # Heavy fat-LTO build (~943 workspace members). Built in the pinned
+          # Debian 12 container so the artifact glibc floor matches README
+          # (2.34+). psql is the Rust client in crates/bin/psql; the tarball
+          # contract is bin/{postgres,initdb,psql} + bin/share/.
+          CARGO_INCREMENTAL=0 TZ=UTC LC_ALL=C cargo build \
+            --profile dist \
+            --locked \
+            --target "$TARGET" \
+            -p main_main -p initdb -p psql \
+            --features main_main/full
+      - name: Verify built binaries and staged share tree
+        run: |
+          set -euo pipefail
+          BIN_DIR="target/$TARGET/dist"
+          test -x "$BIN_DIR/postgres"
+          test -x "$BIN_DIR/initdb"
+          test -x "$BIN_DIR/psql"
+          test -f "$BIN_DIR/share/postgres.bki"
+          test -d "$BIN_DIR/share/timezone"
+          test -d "$BIN_DIR/share/extension"
+          "$BIN_DIR/postgres" --version
+          "$BIN_DIR/initdb" --version
+          "$BIN_DIR/psql" --version
+      - name: Verify Linux glibc symbol floor (max GLIBC_2.34)
+        run: |
+          set -euo pipefail
+          BIN_DIR="target/$TARGET/dist"
+          for bin in postgres initdb psql; do
+            versions="$(objdump -T "$BIN_DIR/$bin" \
+              | grep -oE 'GLIBC_[0-9]+(\.[0-9]+)+' \
+              | sed 's/^GLIBC_//' \
+              | sort -Vu || true)"
+            max="$(printf '%s\n' "$versions" | tail -n 1)"
+            if [ -z "$max" ]; then
+              echo "::error title=glibc symbol check failed::no GLIBC symbol versions found in $bin" >&2
+              exit 1
+            fi
+            highest="$(printf '%s\n%s\n' "$max" "2.34" | sort -V | tail -n 1)"
+            echo "$bin max GLIBC_$max"
+            if [ "$highest" != "2.34" ]; then
+              echo "::error title=glibc floor exceeded::$bin requires GLIBC_$max (README promises glibc 2.34+)" >&2
+              exit 1
+            fi
+          done
+      - name: Package release tarball, checksums, and build metadata
+        run: |
+          set -euo pipefail
+          RUSTC_VERSION="$(rustc --version)"
+          CARGO_VERSION="$(cargo --version)"
+          scripts/release/build_release.sh \
+            --version "$VERSION" \
+            --commit "$COMMIT" \
+            --target "$TARGET" \
+            --platform "$PLATFORM" \
+            --bin-dir "target/$TARGET/dist" \
+            --share-dir "target/$TARGET/dist/share" \
+            --out-dir "$RELEASE_OUT_DIR" \
+            --profile dist \
+            --features main_main/full \
+            --source-date-epoch "$SOURCE_DATE_EPOCH" \
+            --rustc "$RUSTC_VERSION" \
+            --cargo "$CARGO_VERSION"
+      - name: Smoke-test packaged tarball (layout + checksums + live SQL/columnar)
+        shell: bash
+        env:
+          VERSION: ${{ needs.preflight.outputs.version }}
+          PLATFORM: ${{ matrix.platform }}
+        run: |
+          set -euo pipefail
+          TARBALL="$PWD/$RELEASE_OUT_DIR/pgrust-${VERSION}-${PLATFORM}.tar.gz"
+          test -f "$TARBALL"
+          if [ "$(id -u)" = "0" ]; then
+            SMOKE_SCRIPT_DIR=/tmp
+          else
+            SMOKE_SCRIPT_DIR="${TMPDIR:-/tmp}"
+          fi
+          SMOKE_SCRIPT="$(mktemp "${SMOKE_SCRIPT_DIR}/pgrust-smoke-script.XXXXXX")"
+          trap 'rm -f "$SMOKE_SCRIPT"' EXIT
+          cat > "$SMOKE_SCRIPT" <<'SMOKE_SCRIPT_EOF'
+          set -euo pipefail
+          TARBALL="${TARBALL:?TARBALL is required}"
+          VERSION="${VERSION:?VERSION is required}"
+          PLATFORM="${PLATFORM:?PLATFORM is required}"
+          PGRUST_BUILD_ID="${PGRUST_BUILD_ID:-}"
+          SHAFILE="${TARBALL}.sha256"
+          test -f "$TARBALL"
+          test -f "$SHAFILE"
+          (
+            cd "$(dirname "$TARBALL")"
+            if command -v sha256sum >/dev/null 2>&1; then
+              sha256sum -c "$(basename "$SHAFILE")"
+            else
+              shasum -a 256 -c "$(basename "$SHAFILE")"
+            fi
+          )
+          SMOKE_DIR="$(mktemp -d "${TMPDIR:-/tmp}/pgrust-smoke.XXXXXX")"
+          SERVER_PID=""
+          cleanup() {
+            if [ -n "$SERVER_PID" ] && kill -0 "$SERVER_PID" 2>/dev/null; then
+              kill -INT "$SERVER_PID" 2>/dev/null || true
+              for _ in $(seq 1 60); do
+                kill -0 "$SERVER_PID" 2>/dev/null || break
+                sleep 0.5
+              done
+              if kill -0 "$SERVER_PID" 2>/dev/null; then
+                kill -TERM "$SERVER_PID" 2>/dev/null || true
+              fi
+              wait "$SERVER_PID" 2>/dev/null || true
+            fi
+            rm -rf "$SMOKE_DIR"
+          }
+          trap cleanup EXIT
+          tar -xzf "$TARBALL" -C "$SMOKE_DIR"
+          ROOT="$SMOKE_DIR/pgrust-${VERSION}-${PLATFORM}"
+          test -f "$ROOT/README.md"
+          test -f "$ROOT/LICENSE"
+          test -f "$ROOT/NOTICE"
+          test -f "$ROOT/BUILD_INFO.json"
+          test -f "$ROOT/SHA256SUMS"
+          test -f "$ROOT/bin/share/postgres.bki"
+          test -d "$ROOT/bin/share/timezone"
+          (
+            cd "$ROOT"
+            if command -v sha256sum >/dev/null 2>&1; then
+              sha256sum -c SHA256SUMS
+            else
+              shasum -a 256 -c SHA256SUMS
+            fi
+          )
+          unset PGRUST_PGSHAREDIR PGRUST_TZDIR
+          "$ROOT/bin/postgres" --version
+          "$ROOT/bin/initdb" --version
+          "$ROOT/bin/psql" --version
+          mkdir -p "$SMOKE_DIR/data" "$SMOKE_DIR/socket"
+          (
+            ulimit -s 65520 2>/dev/null || true
+            export RUST_MIN_STACK=33554432
+            "$ROOT/bin/initdb" -D "$SMOKE_DIR/data" --no-locale --encoding UTF8 -U postgres -A trust
+          )
+          PORT=5432
+          (
+            ulimit -s 65520 2>/dev/null || true
+            export RUST_MIN_STACK=33554432
+            exec "$ROOT/bin/postgres" -D "$SMOKE_DIR/data" -k "$SMOKE_DIR/socket" -p "$PORT" \
+              -c listen_addresses= -c io_method=sync -c max_stack_depth=60000 -c shared_buffers=16MB
+          ) >"$SMOKE_DIR/server.log" 2>&1 &
+          SERVER_PID=$!
+          run_psql() {
+            "$ROOT/bin/psql" -h "$SMOKE_DIR/socket" -p "$PORT" -U postgres -d postgres \
+              -X -v ON_ERROR_STOP=1 -At "$@"
+          }
+          ready=0
+          for _ in $(seq 1 120); do
+            if ! kill -0 "$SERVER_PID" 2>/dev/null; then
+              break
+            fi
+            if run_psql -c "SELECT 1" >/dev/null 2>&1; then
+              ready=1
+              break
+            fi
+            sleep 0.5
+          done
+          if [ "$ready" -ne 1 ]; then
+            echo "server failed to become ready" >&2
+            cat "$SMOKE_DIR/server.log" >&2 || true
+            exit 1
+          fi
+          version="$(run_psql -c 'SELECT version()')"
+          echo "server version: $version"
+          case "$version" in
+            *"PostgreSQL 18.6 (pgrust ${VERSION}"*) ;;
+            *)
+              echo "unexpected server version: $version" >&2
+              exit 1
+              ;;
+          esac
+          if [ -n "$PGRUST_BUILD_ID" ]; then
+            case "$version" in
+              *"build ${PGRUST_BUILD_ID}"*) ;;
+              *)
+                echo "server version lacks build id ${PGRUST_BUILD_ID}: $version" >&2
+                exit 1
+                ;;
+            esac
+          fi
+          cat > "$SMOKE_DIR/smoke.sql" <<'SQL'
+          CREATE TABLE smoke_rel (id integer PRIMARY KEY, note text, amount numeric(10,2));
+          INSERT INTO smoke_rel VALUES (1, 'alpha', 10.5), (2, 'beta', NULL);
+          SELECT count(*) = 2 AND min(note) = 'alpha' AND max(amount) = 10.50 FROM smoke_rel;
+          CREATE ACCESS METHOD pgrcolumnar TYPE TABLE HANDLER heap_tableam_handler;
+          CREATE TABLE smoke_col (id bigint, kind text, val double precision) USING pgrcolumnar;
+          INSERT INTO smoke_col VALUES (1, 'alpha', 1.5), (2, 'beta', 2.5);
+          UPDATE smoke_col SET val = val + 10 WHERE id = 2;
+          DELETE FROM smoke_col WHERE id = 1;
+          SELECT count(*) = 1 AND min(val) = 12.5 FROM smoke_col;
+          SQL
+          sql_out="$(run_psql -f "$SMOKE_DIR/smoke.sql")"
+          printf '%s\n' "$sql_out"
+          if [ "$(printf '%s\n' "$sql_out" | grep -c '^t$')" -lt 2 ]; then
+            echo "SQL/columnar smoke assertions failed" >&2
+            exit 1
+          fi
+          kill -INT "$SERVER_PID"
+          wait_rc=0
+          wait "$SERVER_PID" || wait_rc=$?
+          SERVER_PID=""
+          if [ "$wait_rc" -ne 0 ]; then
+            echo "server exited non-zero after SIGINT: $wait_rc" >&2
+            exit 1
+          fi
+          echo "SMOKE_OK"
+          SMOKE_SCRIPT_EOF
+          chmod 0755 "$SMOKE_SCRIPT"
+          if [ "$(id -u)" = "0" ] && command -v runuser >/dev/null 2>&1; then
+            # pgrust refuses to run as root (GitHub container jobs default to
+            # root), so run the live smoke as a dedicated unprivileged user.
+            id -u pgrust >/dev/null 2>&1 || useradd --create-home --shell /bin/bash pgrust
+            chmod -R a+rX "$(dirname "$TARBALL")" 2>/dev/null || true
+            runuser -u pgrust -- env \
+              TARBALL="$TARBALL" \
+              VERSION="$VERSION" \
+              PLATFORM="$PLATFORM" \
+              PGRUST_BUILD_ID="${PGRUST_BUILD_ID:-}" \
+              TMPDIR=/tmp \
+              bash "$SMOKE_SCRIPT"
+          else
+            env \
+              TARBALL="$TARBALL" \
+              VERSION="$VERSION" \
+              PLATFORM="$PLATFORM" \
+              PGRUST_BUILD_ID="${PGRUST_BUILD_ID:-}" \
+              bash "$SMOKE_SCRIPT"
+          fi
+          echo "::notice title=Tarball smoke::$(basename "$TARBALL") passed layout, checksum, and live SQL/columnar smoke."
+      - name: Upload platform release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.platform }}
+          path: |
+            target/release-artifacts/pgrust-${{ needs.preflight.outputs.version }}-${{ matrix.platform }}.tar.gz
+            target/release-artifacts/pgrust-${{ needs.preflight.outputs.version }}-${{ matrix.platform }}.tar.gz.sha256
+            target/release-artifacts/pgrust-${{ needs.preflight.outputs.version }}-${{ matrix.platform }}.BUILD_INFO.json
+          if-no-files-found: error
+          retention-days: 14
+
+  build-macos:
+    name: build + package (macOS ${{ matrix.platform }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 360
     needs: preflight
@@ -297,19 +623,6 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # Linux x86_64/aarch64 and macOS arm64 are the baseline release
-          # matrix. The arm64 runner label requires GitHub-hosted arm64
-          # runners (public repos) or a matching self-hosted runner.
-          # TODO(release-eng): README claims a glibc 2.34+ floor, while the
-          # build.rs comment notes Ubuntu 24.04 builds need GLIBC_2.38. Build
-          # in a pinned older-glibc container or update the README contract
-          # before GA; see docs/release/process.md.
-          - platform: linux-x86_64
-            os: ubuntu-24.04
-            target: x86_64-unknown-linux-gnu
-          - platform: linux-aarch64
-            os: ubuntu-24.04-arm
-            target: aarch64-unknown-linux-gnu
           - platform: macos-arm64
             os: macos-15
             target: aarch64-apple-darwin
@@ -331,22 +644,15 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: release-${{ matrix.platform }}
-      - name: Install system dependencies (Linux)
-        if: runner.os == 'Linux'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y build-essential pkg-config libre2-dev perl
       - name: Install system dependencies (macOS)
-        if: runner.os == 'macOS'
         run: |
           brew install re2 pkg-config
       - name: Build release binaries (dist profile, main_main/full)
         run: |
-          # Heavy fat-LTO build (~943 workspace members). Not run in W12
-          # validation; see README "Building from source" and
-          # docs/release/process.md. psql is the Rust client in crates/bin/psql;
-          # the tarball contract is bin/{postgres,initdb,psql} + bin/share/.
-          cargo build \
+          # Heavy fat-LTO build (~943 workspace members). psql is the Rust
+          # client in crates/bin/psql; the tarball contract is
+          # bin/{postgres,initdb,psql} + bin/share/.
+          CARGO_INCREMENTAL=0 TZ=UTC LC_ALL=C cargo build \
             --profile dist \
             --locked \
             --target "$TARGET" \
@@ -366,7 +672,6 @@ jobs:
           "$BIN_DIR/initdb" --version
           "$BIN_DIR/psql" --version
       - name: "TODO: macOS Developer ID sign + notarize (BLOCKING for GA; gated on secrets)"
-        if: runner.os == 'macOS'
         env:
           MACOS_SIGN_CERT_P12_BASE64: ${{ secrets.MACOS_SIGN_CERT_P12_BASE64 }}
           MACOS_SIGN_CERT_PASSWORD: ${{ secrets.MACOS_SIGN_CERT_PASSWORD }}
@@ -419,23 +724,51 @@ jobs:
             --source-date-epoch "$SOURCE_DATE_EPOCH" \
             --rustc "$RUSTC_VERSION" \
             --cargo "$CARGO_VERSION"
-      - name: Smoke-test packaged tarball (layout + checksums + --version)
+      - name: Smoke-test packaged tarball (layout + checksums + live SQL/columnar)
+        shell: bash
+        env:
+          VERSION: ${{ needs.preflight.outputs.version }}
+          PLATFORM: ${{ matrix.platform }}
         run: |
           set -euo pipefail
-          TARBALL="$RELEASE_OUT_DIR/pgrust-${VERSION}-${PLATFORM}.tar.gz"
+          TARBALL="$PWD/$RELEASE_OUT_DIR/pgrust-${VERSION}-${PLATFORM}.tar.gz"
+          test -f "$TARBALL"
+          SMOKE_SCRIPT="$(mktemp "${TMPDIR:-/tmp}/pgrust-smoke-script.XXXXXX")"
+          trap 'rm -f "$SMOKE_SCRIPT"' EXIT
+          cat > "$SMOKE_SCRIPT" <<'SMOKE_SCRIPT_EOF'
+          set -euo pipefail
+          TARBALL="${TARBALL:?TARBALL is required}"
+          VERSION="${VERSION:?VERSION is required}"
+          PLATFORM="${PLATFORM:?PLATFORM is required}"
+          PGRUST_BUILD_ID="${PGRUST_BUILD_ID:-}"
           SHAFILE="${TARBALL}.sha256"
           test -f "$TARBALL"
           test -f "$SHAFILE"
           (
-            cd "$RELEASE_OUT_DIR"
+            cd "$(dirname "$TARBALL")"
             if command -v sha256sum >/dev/null 2>&1; then
               sha256sum -c "$(basename "$SHAFILE")"
             else
               shasum -a 256 -c "$(basename "$SHAFILE")"
             fi
           )
-          SMOKE_DIR="$(mktemp -d "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/pgrust-smoke.XXXXXX")"
-          trap 'rm -rf "$SMOKE_DIR"' EXIT
+          SMOKE_DIR="$(mktemp -d "${TMPDIR:-/tmp}/pgrust-smoke.XXXXXX")"
+          SERVER_PID=""
+          cleanup() {
+            if [ -n "$SERVER_PID" ] && kill -0 "$SERVER_PID" 2>/dev/null; then
+              kill -INT "$SERVER_PID" 2>/dev/null || true
+              for _ in $(seq 1 60); do
+                kill -0 "$SERVER_PID" 2>/dev/null || break
+                sleep 0.5
+              done
+              if kill -0 "$SERVER_PID" 2>/dev/null; then
+                kill -TERM "$SERVER_PID" 2>/dev/null || true
+              fi
+              wait "$SERVER_PID" 2>/dev/null || true
+            fi
+            rm -rf "$SMOKE_DIR"
+          }
+          trap cleanup EXIT
           tar -xzf "$TARBALL" -C "$SMOKE_DIR"
           ROOT="$SMOKE_DIR/pgrust-${VERSION}-${PLATFORM}"
           test -f "$ROOT/README.md"
@@ -453,14 +786,97 @@ jobs:
               shasum -a 256 -c SHA256SUMS
             fi
           )
+          unset PGRUST_PGSHAREDIR PGRUST_TZDIR
           "$ROOT/bin/postgres" --version
           "$ROOT/bin/initdb" --version
           "$ROOT/bin/psql" --version
-          # TODO(release-eng): add a full initdb + server start + psql
-          # SELECT version() smoke here (see RELEASE_CHECKLIST.md). The
-          # --version checks above catch packaging/layout regressions without
-          # needing a live server in this scaffold.
-          echo "::notice title=Tarball smoke::$(basename "$TARBALL") unpacked and passed --version checks."
+          mkdir -p "$SMOKE_DIR/data" "$SMOKE_DIR/socket"
+          (
+            ulimit -s 65520 2>/dev/null || true
+            export RUST_MIN_STACK=33554432
+            "$ROOT/bin/initdb" -D "$SMOKE_DIR/data" --no-locale --encoding UTF8 -U postgres -A trust
+          )
+          PORT=5432
+          (
+            ulimit -s 65520 2>/dev/null || true
+            export RUST_MIN_STACK=33554432
+            exec "$ROOT/bin/postgres" -D "$SMOKE_DIR/data" -k "$SMOKE_DIR/socket" -p "$PORT" \
+              -c listen_addresses= -c io_method=sync -c max_stack_depth=60000 -c shared_buffers=16MB
+          ) >"$SMOKE_DIR/server.log" 2>&1 &
+          SERVER_PID=$!
+          run_psql() {
+            "$ROOT/bin/psql" -h "$SMOKE_DIR/socket" -p "$PORT" -U postgres -d postgres \
+              -X -v ON_ERROR_STOP=1 -At "$@"
+          }
+          ready=0
+          for _ in $(seq 1 120); do
+            if ! kill -0 "$SERVER_PID" 2>/dev/null; then
+              break
+            fi
+            if run_psql -c "SELECT 1" >/dev/null 2>&1; then
+              ready=1
+              break
+            fi
+            sleep 0.5
+          done
+          if [ "$ready" -ne 1 ]; then
+            echo "server failed to become ready" >&2
+            cat "$SMOKE_DIR/server.log" >&2 || true
+            exit 1
+          fi
+          version="$(run_psql -c 'SELECT version()')"
+          echo "server version: $version"
+          case "$version" in
+            *"PostgreSQL 18.6 (pgrust ${VERSION}"*) ;;
+            *)
+              echo "unexpected server version: $version" >&2
+              exit 1
+              ;;
+          esac
+          if [ -n "$PGRUST_BUILD_ID" ]; then
+            case "$version" in
+              *"build ${PGRUST_BUILD_ID}"*) ;;
+              *)
+                echo "server version lacks build id ${PGRUST_BUILD_ID}: $version" >&2
+                exit 1
+                ;;
+            esac
+          fi
+          cat > "$SMOKE_DIR/smoke.sql" <<'SQL'
+          CREATE TABLE smoke_rel (id integer PRIMARY KEY, note text, amount numeric(10,2));
+          INSERT INTO smoke_rel VALUES (1, 'alpha', 10.5), (2, 'beta', NULL);
+          SELECT count(*) = 2 AND min(note) = 'alpha' AND max(amount) = 10.50 FROM smoke_rel;
+          CREATE ACCESS METHOD pgrcolumnar TYPE TABLE HANDLER heap_tableam_handler;
+          CREATE TABLE smoke_col (id bigint, kind text, val double precision) USING pgrcolumnar;
+          INSERT INTO smoke_col VALUES (1, 'alpha', 1.5), (2, 'beta', 2.5);
+          UPDATE smoke_col SET val = val + 10 WHERE id = 2;
+          DELETE FROM smoke_col WHERE id = 1;
+          SELECT count(*) = 1 AND min(val) = 12.5 FROM smoke_col;
+          SQL
+          sql_out="$(run_psql -f "$SMOKE_DIR/smoke.sql")"
+          printf '%s\n' "$sql_out"
+          if [ "$(printf '%s\n' "$sql_out" | grep -c '^t$')" -lt 2 ]; then
+            echo "SQL/columnar smoke assertions failed" >&2
+            exit 1
+          fi
+          kill -INT "$SERVER_PID"
+          wait_rc=0
+          wait "$SERVER_PID" || wait_rc=$?
+          SERVER_PID=""
+          if [ "$wait_rc" -ne 0 ]; then
+            echo "server exited non-zero after SIGINT: $wait_rc" >&2
+            exit 1
+          fi
+          echo "SMOKE_OK"
+          SMOKE_SCRIPT_EOF
+          chmod 0755 "$SMOKE_SCRIPT"
+          env \
+            TARBALL="$TARBALL" \
+            VERSION="$VERSION" \
+            PLATFORM="$PLATFORM" \
+            PGRUST_BUILD_ID="${PGRUST_BUILD_ID:-}" \
+            bash "$SMOKE_SCRIPT"
+          echo "::notice title=Tarball smoke::$(basename "$TARBALL") passed layout, checksum, and live SQL/columnar smoke."
       - name: Upload platform release artifacts
         uses: actions/upload-artifact@v4
         with:
@@ -476,7 +892,7 @@ jobs:
     name: draft GitHub Release (aggregate checksums + manifest)
     runs-on: ubuntu-24.04
     timeout-minutes: 20
-    needs: [preflight, supply-chain, build]
+    needs: [preflight, supply-chain, build-linux, build-macos]
     permissions:
       contents: write
     steps:

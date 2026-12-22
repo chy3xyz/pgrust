@@ -59,15 +59,21 @@ Present in this checkout:
 - `Dockerfile` pins the runtime base `postgres@sha256:f1ea2a1a...`
   (PostgreSQL 18.6) but uses `RUST_IMAGE=rust:1.96.0-bookworm` by tag, not
   digest.
-- `.github/workflows/release.yml` (new in W12; updated W54) runs a
-  `supply-chain` job before building artifacts with pinned `cargo-deny
-  0.22.3` (`cargo deny check advisories bans licenses sources` against
-  `deny.toml`) and pinned `cargo-audit 0.23.0` (`cargo audit`), both
+- `.github/workflows/release.yml` (new in W12; updated W54; hardened W60)
+  runs a `supply-chain` job before building artifacts with pinned
+  `cargo-deny 0.22.3` (`cargo deny check advisories bans licenses sources`
+  against `deny.toml`) and pinned `cargo-audit 0.23.0` (`cargo audit`), both
   fail-closed. An optional experimental CycloneDX source-SBOM step in that
   job is gated on `vars.ENABLE_SBOM`, is non-blocking (`continue-on-error`),
   and produces only a workflow artifact (not attached to the release).
-  Validated SBOM attachment, provenance attestations, and macOS
-  signing/notarization remain explicit TODO gates.
+  W60 builds Linux artifacts in the digest-pinned Debian 12 container
+  `rust@sha256:a339861ae23e9abb272cea45dfafde21760d2ce6577a70f8a926153677902663`
+  with the exact pinned Rust 1.96.0 toolchain and a fail-closed
+  `GLIBC_<=2.34` symbol check, keeps macOS arm64 on `macos-15`, and adds a
+  disposable live `initdb`/server/`psql` SQL+columnar smoke to the packaged
+  tarball step. Validated SBOM attachment, provenance attestations, and
+  macOS signing/notarization remain explicit TODO gates; the hosted workflow
+  still has no GitHub Actions run evidence.
 - `.github/workflows/supply-chain.yml` (new in W54) is a scheduled (weekly,
   Mondays 04:23 UTC) + `workflow_dispatch` online audit workflow with
   `permissions: contents: read`, separate `cargo-deny 0.22.3` and
@@ -121,7 +127,10 @@ Target controls:
 - **Rust build image:** `Dockerfile` `ARG RUST_IMAGE=rust:1.96.0-bookworm`
   is tag-pinned. **TODO:** capture and pin the image digest in `Dockerfile`
   and `scripts/build-image.sh`, and record it in release metadata. Rebuild
-  only with a reviewed digest change.
+  only with a reviewed digest change. The release workflow's Linux build jobs
+  already use the digest-pinned Debian 12 image
+  `rust@sha256:a339861ae23e9abb272cea45dfafde21760d2ce6577a70f8a926153677902663`
+  (W60); the apt package set inside that container is not version-pinned.
 - **Runtime base image:** `POSTGRES_BASE` is already pinned to
   `postgres@sha256:f1ea2a1a4fb7b68d4836be1fdcb8a6466a89b072158bf9d97663600538c294c5`
   (PostgreSQL 18.6); upgrade only with a compatibility-matrix run.
@@ -134,10 +143,13 @@ Target controls:
   job has `contents: write`).
 - **Runner images:** GitHub-hosted runner images (`ubuntu-24.04`,
   `ubuntu-24.04-arm`, `macos-15`) are mutable over time. For reproducibility
-  and glibc-floor control, build Linux artifacts in a pinned container
-  image (e.g., pinned Debian/Ubuntu base by digest) or record the runner
-  image version in `BUILD_INFO.json` (**TODO**; see process.md §1 blocker
-  #6 for the glibc 2.34 vs `GLIBC_2.38` discrepancy).
+  and glibc-floor control, Linux release artifacts are built inside the
+  digest-pinned Debian 12 container above (W60) with a fail-closed
+  `GLIBC_<=2.34` symbol check; this decouples the artifact glibc floor from
+  the Ubuntu host runner's newer glibc. macOS arm64 still builds on the
+  mutable `macos-15` image (record image/linker versions before GA); Linux
+  x86_64 has not yet been locally validated or hosted-run (see process.md §1
+  blocker #6).
 - **System libraries:** `main_main/full` enables `vendored-openssl`
   (openssl-src; `.cargo/config.toml` sets `OPENSSL_SRC_PERL` to
   `scripts/openssl-src-perl.sh`). RE2 is a system library
@@ -365,7 +377,9 @@ authenticity proof.
   tarball bytes with a different archive hash, so cross-platform byte identity is
   still not guaranteed. A local Debian 12 `rust:1.96-bookworm` release build
   (`main_main/full`, aarch64) produced binaries whose highest required glibc
-  symbol version is `GLIBC_2.34`; the image digest is still not pinned.
+  symbol version is `GLIBC_2.34`; the release workflow now builds Linux
+  artifacts in a digest-pinned Debian 12 container (W60), while the
+  `Dockerfile` `RUST_IMAGE` is still tag-pinned.
   A real Docker build (release profile, 176 s) validated the build stage,
   runtime base digest, entrypoint, and image smoke, but the Docker-built
   `postgres` hash differed from the worktree release binary (`/src` vs
@@ -562,7 +576,7 @@ Distribution requirements and controls:
 | --- | --- | --- |
 | Pinned Rust 1.96.0 (`rust-toolchain.toml`) + `--locked` | Maintainers | In place; record rustc/cargo in `BUILD_INFO.json` |
 | `deny.toml` (W4) + cargo-deny 0.22.3 release job | W4/W12 | On `main`; W47 baseline recorded 53 advisories + 4 yanked warnings; W52 lockfile remediation makes the full online audit green (advisories/bans/licenses/sources ok; 0 yanked; no ignores); W54 wired fail-closed release + weekly/manual workflow config, GitHub Actions run evidence pending |
-| Pin `RUST_IMAGE` and Linux build container/package set by digest | W12/release-eng | TODO; W57 validated a local release/dist build in `rust:1.96-bookworm` (Debian 12) and max `GLIBC_2.34` symbols, but digest pinning and workflow container switch remain |
+| Pin `RUST_IMAGE` and Linux build container/package set by digest | W12/release-eng | Release workflow Linux jobs now build in digest-pinned Debian 12 `rust@sha256:a339861...` with exact Rust 1.96.0 and a `GLIBC_<=2.34` check (W60); `Dockerfile` `RUST_IMAGE` still tag-pinned, apt package set not version-pinned, x86_64 and hosted run pending |
 | Pin GitHub Actions by SHA; Dependabot/Renovate | W12/maintainers | TODO |
 | Pinned `cargo-audit` gate | W12 | W47 baseline run with 0.23.0 (53 vulns, 15 warnings); W52 online re-run green (0 vulnerabilities, 0 warnings); W54 wired fail-closed in `release.yml` + scheduled/manual `supply-chain.yml`; GitHub Actions run evidence pending |
 | Scheduled online audit workflow (weekly + `workflow_dispatch`) | W12/W54 | Workflow config added (`.github/workflows/supply-chain.yml`, cargo-deny + cargo-audit); local YAML/actionlint validation only, no hosted run yet |

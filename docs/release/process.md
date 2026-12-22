@@ -62,15 +62,22 @@ What exists in this checkout:
   byte-identical rerun, verified sidecar/internal/aggregate checksums, clean
   layout, and unpacked `initdb` → server → `psql` live smoke; see
   [`release-artifact-validation.md`](release-artifact-validation.md).
-- `.github/workflows/release.yml` (new in W12; supply-chain updates in W54)
-  is a draft workflow scaffold: it validates the tag and clean tree, runs
-  pinned fail-closed `cargo-deny 0.22.3` (requires W4's `deny.toml`) and
-  `cargo-audit 0.23.0`, builds the Linux x86_64/aarch64 and macOS arm64
-  tarballs, smoke-tests `--version`, and creates a **draft** GitHub Release.
-  `.github/workflows/supply-chain.yml` (W54) runs the same pinned audits
-  weekly and on `workflow_dispatch`; neither workflow has GitHub Actions run
-  evidence yet. The release workflow does **not** sign/notarize macOS
-  artifacts, attach a validated SBOM (an optional experimental
+- `.github/workflows/release.yml` (new in W12; supply-chain updates in W54;
+  build/smoke hardening in W60) is a draft workflow scaffold: it validates
+  the tag and clean tree, runs pinned fail-closed `cargo-deny 0.22.3`
+  (requires W4's `deny.toml`) and `cargo-audit 0.23.0`, builds the Linux
+  x86_64/aarch64 tarballs inside the digest-pinned Debian 12 container
+  `rust@sha256:a339861ae23e9abb272cea45dfafde21760d2ce6577a70f8a926153677902663`
+  (exact Rust 1.96.0 installed via rustup per `rust-toolchain.toml`, with a
+  fail-closed check rejecting GLIBC symbols newer than 2.34) and macOS arm64
+  on `macos-15`, smoke-tests the unpacked tarball (layout, checksums,
+  `--version`, then a disposable `initdb` -> server -> `psql`
+  `SELECT version()` plus SQL/columnar checks; Linux runs as unprivileged
+  `pgrust` because the server refuses root), and creates a **draft** GitHub
+  Release. `.github/workflows/supply-chain.yml` (W54) runs the same pinned
+  audits weekly and on `workflow_dispatch`; neither workflow has GitHub
+  Actions run evidence yet. The release workflow does **not** sign/notarize
+  macOS artifacts, attach a validated SBOM (an optional experimental
   `vars.ENABLE_SBOM` source-SBOM step is non-blocking and workflow-artifact
   only), create provenance attestations, or publish a Docker image yet.
 - CI (`ci.yml`) runs Ubuntu checks/lint/test subset; nightly (`nightly.yml`)
@@ -106,24 +113,27 @@ see §4):
    `scripts/release/linux-builder.sh`, `scripts/release/pgo-train.sh`, and
    `benchmarks/build-pgo.sh`, none of which are present in this checkout, so
    the README's tuned/PGO artifacts are not reproducible from this tree yet.
-6. **Linux glibc floor discrepancy.** `README.md` claims Linux binaries need
-   glibc 2.34+ (Debian 12, Ubuntu 22.04, RHEL/Rocky 9). W57 measured
-   `readelf --version-info`/`objdump -T` max symbol version **`GLIBC_2.34`**
-   on all three binaries from a Debian 12 (`rust:1.96-bookworm`, glibc 2.36)
-   `release`-profile aarch64 build (and on the W48 `fast-profile` artifact);
-   see [`release-artifact-validation.md`](release-artifact-validation.md).
-   The `build.rs` comment about needing `GLIBC_2.38` still applies to binaries
-   built on the workflow's current `ubuntu-24.04` runners, so the workflow
-   cannot satisfy the README floor as configured. **Before GA:** move the
-   Linux release builds into a pinned Debian 12 (or older) container and
-   record the build-image digest, validate x86_64 the same way, and/or update
-   the README contract; test on the oldest supported distro. Do not silently
-   ship a different floor than documented.
+6. **Linux glibc floor and x86_64 evidence.** `README.md` claims Linux
+   binaries need glibc 2.34+ (Debian 12, Ubuntu 22.04, RHEL/Rocky 9). W57
+   measured `readelf --version-info`/`objdump -T` max symbol version
+   **`GLIBC_2.34`** on all three binaries from a Debian 12
+   (`rust:1.96-bookworm`, glibc 2.36) `release`/`dist` aarch64 build; see
+   [`release-artifact-validation.md`](release-artifact-validation.md). W60
+   moved the Linux release jobs from Ubuntu 24.04 runners (which needed
+   `GLIBC_2.38`) into the digest-pinned Debian 12 container
+   `rust@sha256:a339861ae23e9abb272cea45dfafde21760d2ce6577a70f8a926153677902663`
+   and added a fail-closed `objdump -T` check rejecting any symbol newer than
+   `GLIBC_2.34`. Remaining before GA: the hosted workflow has not run, and
+   Linux **x86_64** has not been built/glibc-checked/live-smoked locally;
+   validate it the same way and test on the oldest supported distro. Do not
+   silently ship a different floor than documented.
 7. **Runtime layout/verification.** Tarballs use `bin/share/` (README and
    deploy templates set `PGRUST_PGSHAREDIR=/opt/pgrust/bin/share`); keep that
    layout and run a full unpacked `initdb` → server start → `psql SELECT
-   version()` smoke before publishing (the workflow scaffold currently runs
-   `--version` checks only; see the checklist).
+   version()` smoke before publishing. W60 added this live SQL/columnar smoke
+   to both release workflow build jobs (with cleanup) and simulated it locally
+   against the W57 release tarball; operators must still independently
+   smoke-test downloaded release assets before publishing.
 
 ## 2. Versioning and channels
 
@@ -214,7 +224,7 @@ and must be listed in the release notes/checklist as waivers for a beta.
 | Regression/isolation (W1) | `scripts/ci/verify-all.sh --lane isolation-overlay` | Data-only overlay (444 specs, 407 expected, schedule.extra); no runner; exits 78 (GAP) | Waiver required; not verified | **Blocking**: real executable driver + DUT + expected-output pass |
 | Workspace tests / sanitizers (W1) | `ci.yml` tests, nightly `workspace-tests` | 8-crate core lib subset; full 943-member suite and sanitizer wrappers are **not wired** | Core subset required green; note gap | **Blocking**: broader test shards + sanitizer lane |
 | Supply-chain audit (W4/W12/W54) | `release.yml` `supply-chain` job: `cargo deny check advisories bans licenses sources` (cargo-deny 0.22.3) + `cargo audit` (cargo-audit 0.23.0), both fail closed using `deny.toml`/`Cargo.lock`; weekly/manual `.github/workflows/supply-chain.yml` | Wired in workflow config only (no GitHub Actions run evidence yet); validated SBOM attachment and provenance are TODO; W52 online baseline run was green (see `docs/release/supply-chain-baseline.md`) | Required green; SBOM/provenance waiver recorded (experimental `vars.ENABLE_SBOM` artifact is not the GA SBOM) | **Blocking**: validated SBOM attachment, signed provenance/attestations, first hosted workflow run evidence |
-| Packaging + smoke | `scripts/release/build_release.sh`, release workflow smoke step | Staging, tarball layout, SHA256SUMS, BUILD_INFO.json, `--version` checks | Required green | Required green **plus** full unpacked `initdb` + server start + `psql SELECT version()` on each target; glibc floor verified |
+| Packaging + smoke | `scripts/release/build_release.sh`, release workflow smoke step | Staging, tarball layout, SHA256SUMS, BUILD_INFO.json, `--version` checks, unpacked `initdb` + server start + `psql` `SELECT version()` + SQL/columnar smoke with cleanup (W60); Linux glibc `<= 2.34` symbol check in build container | Required green | Required green on all targets, including hosted execution and x86_64 validation |
 | macOS signing/notarization | release workflow gated TODO step | Currently ad-hoc signed only | Waiver (README Gatekeeper note); warning emitted | **Blocking**: Developer ID + hardened runtime + notarization verified |
 | Docker image | manual `scripts/build-image.sh` (no publish automation yet) | Root `Dockerfile` builds fork image. W57 validated a local release-profile `docker build` (176 s) and full image/entrypoint smoke (init scripts, pgcrypto, columnar, restart) plus runtime overlay; dist-profile Docker build/publish, digest recording, container SBOM/provenance, AGPL labels still TODO | Build/verify manually; record digest in notes | **Blocking**: automated multi-arch build/publish, digest recording, SBOM/provenance, AGPL source/labels |
 | Release checklist | [`RELEASE_CHECKLIST.md`](../../RELEASE_CHECKLIST.md) | Manual operator review of draft release, notes, checksums, artifacts | Required | Required |
@@ -241,11 +251,11 @@ Notes:
 
 Baseline workflow matrix (`.github/workflows/release.yml`):
 
-| Artifact platform | Rust target triple | Runner (scaffold) | Tarball name | Runtime claim / notes |
+| Artifact platform | Rust target triple | Runner (W60) | Tarball name | Runtime claim / notes |
 | --- | --- | --- | --- | --- |
-| Linux x86_64 | `x86_64-unknown-linux-gnu` | `ubuntu-24.04` | `pgrust-<version>-linux-x86_64.tar.gz` | README claims glibc 2.34+; see §1 blocker #6 (Ubuntu 24.04 build yields newer GLIBC symbols). |
-| Linux aarch64 | `aarch64-unknown-linux-gnu` | `ubuntu-24.04-arm` | `pgrust-<version>-linux-aarch64.tar.gz` | Same glibc-floor caveat; requires arm64 runner (public-repo hosted label or self-hosted). |
-| macOS arm64 | `aarch64-apple-darwin` | `macos-15` | `pgrust-<version>-macos-arm64.tar.gz` | README claims macOS 11+; currently ad-hoc signed, not notarized. |
+| Linux x86_64 | `x86_64-unknown-linux-gnu` | `ubuntu-24.04` runner + digest-pinned Debian 12 `rust@sha256:a339861...` container | `pgrust-<version>-linux-x86_64.tar.gz` | README claims glibc 2.34+; workflow verifies max GLIBC symbol `<= 2.34` in the container. x86_64 not yet locally built or hosted-validated. |
+| Linux aarch64 | `aarch64-unknown-linux-gnu` | `ubuntu-24.04-arm` runner + same digest-pinned Debian 12 container | `pgrust-<version>-linux-aarch64.tar.gz` | Same glibc `<= 2.34` check; requires arm64 runner (public-repo hosted label or self-hosted). Local aarch64 validation in W57/W60. |
+| macOS arm64 | `aarch64-apple-darwin` | `macos-15` (hosted Apple Silicon) | `pgrust-<version>-macos-arm64.tar.gz` | README claims macOS 11+; currently ad-hoc signed, not notarized. |
 
 Each tarball contains:
 
@@ -301,7 +311,11 @@ Docker image:
   `initdb` plus entrypoint.
 - Baseline image build: `scripts/build-image.sh` with
   `PGRUST_CARGO_PROFILE=dist` (default), `PGRUST_BUILD_ID` short commit,
-  `PGRUST_SOURCE_URL`; see README "Building a fork image".
+  `PGRUST_SOURCE_URL`; see README "Building a fork image". The pinned
+  `postgres@sha256:f1ea...` base declares `VOLUME /var/lib/postgresql` and
+  default `PGDATA=/var/lib/postgresql/18/docker`; README/Dockerfile/comments
+  document that layout (W60 corrected the stale pre-PG18
+  `/var/lib/postgresql/data` text).
 - **TODO**: pin `RUST_IMAGE` (`rust:1.96.0-bookworm`) by digest, add a
   release workflow job (gated on `DOCKERHUB_USERNAME`/`DOCKERHUB_TOKEN` and
   multi-arch buildx) that builds/pushes and records the resulting digest(s).
@@ -405,9 +419,12 @@ macOS bsdtar branch produced equivalent contents, and extraction in a fresh
 unprivileged container passed the full `initdb` → server start → `psql`
 core/columnar/full-feature smoke. The `release` tarball (34,417,428 bytes,
 SHA-256 `ec79763a...d8733ef`) carried `build 40a2cf0` in `select version()`.
-The workflow's own smoke step still only checks `--version`; add the full
-live smoke there. Details and exact commands:
-[`release-artifact-validation.md`](release-artifact-validation.md).
+W60 added the full live SQL/columnar smoke to the release workflow's Linux
+and macOS build jobs and simulated the workflow smoke command locally against
+the W57 release tarball in the pinned Debian 12 container (PASS). Hosted
+workflow execution and Linux x86_64 validation remain pending. Details and
+exact commands: [`release-artifact-validation.md`](release-artifact-validation.md)
+and its W60 section (§7).
 
 ## 7. Signing and notarization
 
@@ -489,7 +506,9 @@ Release procedure (TODO to automate; manual until then):
 4. Verify the image: `docker run --rm malisper/pgrust:v<version> postgres
    --version`, check `initdb --version`, start a container with
    `POSTGRES_PASSWORD`, connect with `psql`, and verify the entrypoint and
-   `PGDATA` volume behavior. Record results.
+   `PGDATA` volume behavior (PostgreSQL 18 layout: `VOLUME
+   /var/lib/postgresql`, default `PGDATA=/var/lib/postgresql/18/docker`).
+   Record results.
 5. **TODO / GA blocking:** add a release workflow job gated on
    `DOCKERHUB_USERNAME`/`DOCKERHUB_TOKEN` (stored in the protected `release`
    environment), attach container SBOM/provenance, and include
@@ -596,8 +615,8 @@ Release procedure (TODO to automate; manual until then):
 | SBOM (CycloneDX via pinned cargo-cyclonedx/syft) + attachment | W12/release-eng | TODO, blocking for GA |
 | SLSA-style provenance / Sigstore attestations | W12/release-eng | TODO, blocking for GA |
 | Pinned `cargo-audit` gate and scheduled online audit workflow | W12/W4/W54 | Online baseline green (W47/W52); fail-closed workflow config wired (W54); GitHub Actions run evidence pending |
-| Docker multi-arch build/publish workflow, digest recording, container SBOM/provenance | W12/release-eng | TODO; local release-profile image build/smoke PASS (W57), README/Dockerfile PGDATA path comment needs fix |
+| Docker multi-arch build/publish workflow, digest recording, container SBOM/provenance | W12/release-eng | TODO; local release-profile image build/smoke PASS (W57), PG18 PGDATA/volume docs corrected (W60) |
 | PGO/tuned/universal/x86_64-macOS artifacts and missing PGO builder scripts | W11/W12 | Gap vs README v0.4-beta claims |
-| Resolve glibc 2.34 vs GLIBC_2.38 discrepancy; pin build container/toolchain digests | W12/release-eng | Debian 12 aarch64 release build measured max `GLIBC_2.34` (W57); move workflow off Ubuntu 24.04 runners to pinned Debian 12 container, validate x86_64, pin image digest |
-| Full unpacked initdb/start/psql smoke in release workflow | W12/release-eng | Local unpacked smoke PASS from fast-profile and release aarch64 tarballs (W57); still TODO in hosted workflow (workflow runs `--version` only) |
+| Resolve glibc 2.34 vs GLIBC_2.38 discrepancy; pin build container/toolchain digests | W12/release-eng | W60 workflow now builds Linux in digest-pinned Debian 12 `rust@sha256:a339861...` container with Rust 1.96.0 and fail-closed `<= GLIBC_2.34` check; x86_64 validation and hosted run remain |
+| Full unpacked initdb/start/psql smoke in release workflow | W12/release-eng | W60 added live SQL/columnar smoke to both workflow build jobs; local simulation PASS against W57 aarch64 release tarball; hosted execution pending |
 | Repository tag protection, protected `release` environment, action SHA pinning | Maintainers | TODO |
