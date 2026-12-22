@@ -945,3 +945,19 @@ metadata --locked --no-deps` and `git diff --check` passed.
 `--check`, and `--self-test` (26 checks) passed; baseline diff is only
 `crates/gravity/kernels` `unsafe_count` 860 -> 760 and totals 16319 ->
 16219 (no other crate/metric changed).
+
+Integration follow-up (post-merge): the safe slice/ref signatures changed
+four external `gravity_exec` call sites; updated
+`crates/gravity/exec/src/ops/sort/raw.rs` (`compact_bytes(&*run)`) and
+`crates/gravity/exec/src/table/raw/owner.rs` (`Fills::quiet/advance/reset`
+with `SAFETY`-commented slices/refs from the dense-header contract). No
+compat wrappers or reduction reverts; `crates/gravity/kernels` stays 760 and
+the ratchet baseline is unchanged. Validation added after the merge:
+`cargo test --locked --offline -p gravity_fn --lib` (81 passed),
+`cargo test --locked --offline -p gravity_exec --lib` (293 passed),
+`cargo check --locked --offline -p gravity_exec -p gravity_fn -p
+gravity_hosts -p gravity_lowerv4 -p gravity_program -p gravity_backend -p
+gravity_lower -p gravity_parallel -p gravity_pool -p gravity_driver`,
+`cargo check --locked --offline -p main_main`,
+`cargo check --locked --offline -p gravity_hosts_it -p gravity_lowerv4_it`,
+and `python3 scripts/gen-gravity-function-tiers.py --check`, all passed.

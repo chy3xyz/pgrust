@@ -1006,11 +1006,22 @@ unsafe fn distinct_fold(
                 acc,
                 lo,
                 span,
-                t3_dense::Fills::quiet(fills, split),
+                t3_dense::Fills::quiet(
+                    // SAFETY: `fills` points at the dense header's `Fills::WORDS` words.
+                    core::slice::from_raw_parts(fills, t3_dense::Fills::WORDS),
+                    split,
+                ),
                 &mut fill,
             );
             let v = area_fold(t, recs, nrecs, split, &area, &f, pair_slots(&(*t).layout));
-            t3_dense::Fills::advance(fills, split, nrecs, v, fill);
+            t3_dense::Fills::advance(
+                // SAFETY: `fills` points at the dense header's `Fills::WORDS` writable words.
+                core::slice::from_raw_parts_mut(fills, t3_dense::Fills::WORDS),
+                split,
+                nrecs,
+                v,
+                fill,
+            );
             return v;
         }
     }
@@ -1230,7 +1241,10 @@ unsafe fn distinct_reduce(
         }
         // the identity fold counted this table (it holds identities: nothing to walk); the next table's stream starts at 0
         if core::mem::replace(&mut *d.hdr().add(H_IDENT), 0) != 0 {
-            t3_dense::Fills::reset((d.base as *mut u64).add(H_POS));
+            t3_dense::Fills::reset(
+                // SAFETY: `d.base` is the live dense header's base and `H_POS` is its stream-position word.
+                &mut *(d.base as *mut u64).add(H_POS),
+            );
             return 0;
         }
         // the dense round: the partition's deduped pairs indexed into their groups' accumulators, nothing probed

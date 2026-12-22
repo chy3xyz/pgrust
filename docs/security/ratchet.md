@@ -715,3 +715,17 @@ gravity_kernels` (157 lib, 123 suite; 4 ignored), hand-kernels lib (157) and
 `git diff --check` passed; `security_ratchet.py --update` changed only
 `crates/gravity/kernels` `unsafe_count` and totals `unsafe_count`, with
 `--check` and `--self-test` (26 checks) passing.
+
+Integration follow-up (post-merge): updated the four `gravity_exec` callers
+of the new safe slice/ref APIs (`RunShape::compact_bytes(&SortRun)` in
+`crates/gravity/exec/src/ops/sort/raw.rs`; `Fills::{quiet,advance,reset}` in
+`crates/gravity/exec/src/table/raw/owner.rs`), with `SAFETY` comments on the
+trusted raw-pointer slice constructions. No compatibility wrappers or
+reverts were needed and the kernel count stayed `760` (baseline unchanged).
+Verified: `cargo test --locked --offline -p gravity_fn --lib` (81 passed),
+`cargo test -p gravity_exec --lib` (293 passed), `cargo check` for
+`gravity_exec`, `gravity_fn`, `gravity_hosts`, `gravity_lowerv4`,
+`gravity_program`, `gravity_backend`, `gravity_lower`, `gravity_parallel`,
+`gravity_pool`, `gravity_driver`, `gravity_hosts_it`, `gravity_lowerv4_it`,
+and `main_main`; `gen-gravity-function-tiers.py --check` and
+`git diff --check` passed.
