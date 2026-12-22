@@ -73,9 +73,12 @@ PATTERNS = (
 TOKEN_RE = re.compile(r'//|/\*|(?<![A-Za-z0-9_])(?:b|c)?r(#*)"|"|\'')
 NON_NL_RE = re.compile(r"[^\n]")
 
-# Exact `#[cfg(test)]` attribute (whitespace tolerated). Only whole items whose
-# extent can be bracket-matched are removed; see mask_cfg_test_items.
-CFG_TEST_RE = re.compile(r"#\s*\[\s*cfg\s*\(\s*test\s*\)\s*\]")
+# Attribute start and cfg predicate tokens. `#[cfg(test)]` and predicates that
+# are only active under test (e.g. `#[cfg(all(test, feature = "x"))]`) are
+# recognized; `cfg_attr(...)`, `not(test)`, and `any(...)` with non-test arms
+# are intentionally not treated as test-only. See mask_cfg_test_items.
+CFG_ATTR_RE = re.compile(r"#\s*\[")
+CFG_TOKENS_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*|[(),=]")
 IDENT_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 ITEM_KEYWORDS = {
     "mod", "fn", "impl", "struct", "enum", "union", "trait", "extern",
@@ -214,6 +217,108 @@ def _skip_attributes(code, j):
         j = k
 
 
+def _attr_bracket_end(code, start):
+    """Return offset just past the `]` matching code[start] == `[`."""
+    depth = 0
+    i = start
+    n = len(code)
+    while i < n:
+        ch = code[i]
+        if ch == "[":
+            depth += 1
+        elif ch == "]":
+            depth -= 1
+            if depth == 0:
+                return i + 1
+        i += 1
+    return None
+
+
+def _parse_cfg_pred(tokens, i):
+    """Parse one cfg predicate from token list; returns ((kind, children), i)."""
+    if i >= len(tokens) or IDENT_RE.fullmatch(tokens[i]) is None:
+        return None, i
+    name = tokens[i]
+    i += 1
+    if i < len(tokens) and tokens[i] == "(":
+        i += 1
+        children = []
+        if i < len(tokens) and tokens[i] == ")":
+            i += 1
+        else:
+            while True:
+                child, i = _parse_cfg_pred(tokens, i)
+                if child is None:
+                    return None, i
+                children.append(child)
+                if i < len(tokens) and tokens[i] == ",":
+                    i += 1
+                    continue
+                if i < len(tokens) and tokens[i] == ")":
+                    i += 1
+                    break
+                return None, i
+        if name in ("all", "any", "not"):
+            return (name, children), i
+        return ("other", children), i
+    if name == "test":
+        return ("test", []), i
+    if i < len(tokens) and tokens[i] == "=":
+        # Masked string/key values carry no tokens; skip to the list separator.
+        i += 1
+        while i < len(tokens) and tokens[i] not in (",", ")"):
+            i += 1
+    return ("other", []), i
+
+
+def _pred_is_test_only(node):
+    """True if this cfg predicate can only be active under cfg(test)."""
+    kind, children = node
+    if kind == "test":
+        return True
+    if kind == "all":
+        # all(test, feature = "x") is still test-only; any test-only conjunct
+        # makes the whole conjunction test-only.
+        return bool(children) and any(_pred_is_test_only(c) for c in children)
+    if kind == "any":
+        # any(test, feature = "x") is active outside tests too; every arm must
+        # be test-only.
+        return bool(children) and all(_pred_is_test_only(c) for c in children)
+    # not(...) and unknown predicates are left counted conservatively.
+    return False
+
+
+def _is_cfg_test_attribute(body):
+    """Return True for `cfg(test)` and test-only `all(...)` predicates."""
+    tokens = CFG_TOKENS_RE.findall(body)
+    if len(tokens) < 3 or tokens[0] != "cfg" or tokens[1] != "(":
+        return False
+    node, idx = _parse_cfg_pred(tokens, 2)
+    if node is None or idx != len(tokens) - 1 or tokens[idx] != ")":
+        return False
+    return _pred_is_test_only(node)
+
+
+def _matching_delimiter_end(code, start):
+    """Return offset just past the delimiter matching an opener at start."""
+    pairs = {")": "(", "]": "[", "}": "{"}
+    stack = []
+    i = start
+    n = len(code)
+    while i < n:
+        ch = code[i]
+        if ch in "([{":
+            stack.append(ch)
+        elif ch in ")]}":
+            if not stack or stack[-1] != pairs[ch]:
+                return None
+            stack.pop()
+            if not stack:
+                return i + 1
+        i += 1
+    return None
+
+
 def _find_macro_end(code, bang_pos):
     """Find end of a macro invocation starting at `!` position."""
     n = len(code)
@@ -230,26 +335,15 @@ def _find_macro_end(code, bang_pos):
             j += 1
     if j >= n or code[j] not in "([{":
         return None
-    opener = code[j]
-    closer = {"(": ")", "[": "]", "{": "}"}[opener]
-    depth = 0
-    i = j
-    while i < n:
-        ch = code[i]
-        if ch == opener:
-            depth += 1
-        elif ch == closer:
-            depth -= 1
-            if depth == 0:
-                end = i + 1
-                k = end
-                while k < n and code[k].isspace():
-                    k += 1
-                if k < n and code[k] == ";":
-                    end = k + 1
-                return end
-        i += 1
-    return None
+    end = _matching_delimiter_end(code, j)
+    if end is None:
+        return None
+    k = end
+    while k < n and code[k].isspace():
+        k += 1
+    if k < n and code[k] == ";":
+        end = k + 1
+    return end
 
 
 def _find_item_end(code, start):
@@ -269,32 +363,39 @@ def _find_item_end(code, start):
     if k < n and code[k] == "!":
         return _find_macro_end(code, k)
     if keyword not in ITEM_KEYWORDS:
+        # Path-qualified macro item such as `foo::bar! { ... }`.
+        m = k
+        while m < n and code.startswith("::", m):
+            m += 2
+            part = IDENT_RE.match(code, m)
+            if part is None:
+                break
+            m = part.end()
+            while m < n and code[m].isspace():
+                m += 1
+        if m != k and m < n and code[m] == "!":
+            return _find_macro_end(code, m)
         # Statement/expression-level cfg attrs are left counted (conservative).
         return None
 
-    paren = 0
-    bracket = 0
-    brace = 0
+    # Track all delimiter kinds uniformly: braces inside call parentheses,
+    # closure blocks, arrays, attributes, and const expressions must not
+    # terminate the item early (the W74 `pg_qsort` failure).
+    pairs = {")": "(", "]": "[", "}": "{"}
+    stack = []
     i = j
     while i < n:
         ch = code[i]
-        if ch == "(":
-            paren += 1
-        elif ch == ")":
-            if paren > 0:
-                paren -= 1
-        elif ch == "[":
-            bracket += 1
-        elif ch == "]":
-            if bracket > 0:
-                bracket -= 1
-        elif ch == "{" and paren == 0 and bracket == 0:
-            brace += 1
-        elif ch == "}":
-            if brace == 0:
+        if ch in "([{":
+            stack.append(ch)
+        elif ch in ")]}":
+            if not stack or stack[-1] != pairs[ch]:
                 return None
-            brace -= 1
-            if brace == 0 and paren == 0 and bracket == 0:
+            stack.pop()
+            # Only a top-level `}` closes a braced item; balanced `()`/`[]`
+            # earlier in the item (fn parameters, `pub(crate)`, arrays, const
+            # expressions) are interior delimiters.
+            if not stack and ch == "}":
                 end = i + 1
                 m = end
                 while m < n and code[m].isspace():
@@ -302,25 +403,33 @@ def _find_item_end(code, start):
                 if m < n and code[m] == ";":
                     end = m + 1
                 return end
-        elif ch == ";" and paren == 0 and bracket == 0 and brace == 0:
+        elif ch == ";" and not stack:
             return i + 1
         i += 1
     return None
 
 
 def mask_cfg_test_items(code):
-    """Mask whole `#[cfg(test)]` items (brace/semicolon/macro delimited)."""
+    """Mask whole test-only `#[cfg(...)]` items with balanced delimiters."""
     out = []
     cursor = 0
     pos = 0
     n = len(code)
     while pos < n:
-        match = CFG_TEST_RE.search(code, pos)
+        match = CFG_ATTR_RE.search(code, pos)
         if match is None:
             break
-        end = _find_item_end(code, match.end())
+        bracket = code.find("[", match.start())
+        attr_end = _attr_bracket_end(code, bracket)
+        if attr_end is None:
+            break
+        body = code[bracket + 1:attr_end - 1]
+        if not _is_cfg_test_attribute(body):
+            pos = attr_end
+            continue
+        end = _find_item_end(code, attr_end)
         if end is None or end <= match.start():
-            pos = match.end()
+            pos = attr_end
             continue
         out.append(code[cursor:match.start()])
         out.append(NON_NL_RE.sub(" ", code[match.start():end]))
@@ -795,6 +904,128 @@ mod tests {
 }
 '''
         _write(os.path.join(root, "crates/alpha/src/lib.rs"), alpha_src)
+        # W74 regression: whole #[cfg(test)] items must be masked even with
+        # closures/blocks inside call parentheses, nested delimiters, extra
+        # attributes, impl/fn/const/static/mod/macro items, and cfg(all(test)).
+        # Items that are not test-only remain conservatively counted.
+        _write(os.path.join(root, "crates/masked/Cargo.toml"),
+               "[package]\nname = \"masked\"\n")
+        masked_src = '''\
+// Production code that must stay counted: one unsafe and one unwrap/panic.
+fn prod(o: Option<u8>) {
+    let _ = o.unwrap();
+    panic!("prod");
+    unsafe { }
+}
+#[cfg(test)]
+mod tests {
+    fn closure_in_call() {
+        foo(|| {
+            let _ = Some(1u8).unwrap();
+        });
+    }
+    fn after_closure(o: Option<u8>) {
+        let _ = o.unwrap();
+        panic!("test-only-after-closure");
+        unsafe {}
+    }
+    fn nested_delims() {
+        let _ = (vec![1u8]).iter().map(|v| {
+            v.expect("test")
+        }).collect::<Vec<_>>();
+        let _ = (vec![Some(1u8)]).into_iter().flatten()
+            .map(|v| { v.unwrap() }).count();
+    }
+    #[allow(dead_code)]
+    #[test]
+    fn strings_and_comments() {
+        let _s = "} .unwrap() panic!(\\"x\\") {";
+        let _r = r#"}{ unsafe {} .expect("x")"#;
+        /* } unsafe { .unwrap() } */
+        let _c = '}';
+        assert_eq!(_c, '}');
+    }
+}
+fn kept_after_mod(o: Option<u8>) {
+    let _ = o.unwrap();
+}
+#[cfg(test)]
+impl Widget {
+    fn helper(&self) {
+        self.run(|| { self.inner.expect("test-only"); });
+        panic!("test-only-impl");
+    }
+}
+#[cfg(test)]
+fn cfg_fn(o: Option<u8>) {
+    o.unwrap();
+}
+fn kept_after_cfg_fn() {
+    panic!("kept-after-fn");
+}
+#[cfg(test)]
+const _TEST: Option<u8> = None;
+#[cfg(test)]
+static _TEST_STATIC: u8 = 1;
+#[cfg(test)]
+mod decl_tests;
+#[cfg(test)]
+thread_local! {
+    static TEST_LOCAL: std::cell::Cell<u8> =
+        const { std::cell::Cell::new(0) };
+}
+#[cfg(test)]
+macro_rules! test_macro {
+    () => {{
+        let _ = Some(1u8).unwrap();
+    }};
+}
+fn kept_after_macro(o: Option<u8>) {
+    let _ = o.expect("kept-after-macro");
+}
+#[cfg(test)]
+outer_macro! {
+    fn macro_body(o: Option<u8>) {
+        { let _ = o.unwrap(); }
+    }
+}
+#[cfg(test)]
+#[allow(dead_code)]
+pub(crate) mod attr_tests {
+    fn f(o: Option<u8>) {
+        foo(|| { o.unwrap(); });
+        o.expect("test-only-after-closure");
+    }
+}
+#[cfg(all(test, feature = "extra"))]
+mod all_test_tests {
+    fn cfg_all(o: Option<u8>) {
+        foo(|| { o.expect("all-test-only"); });
+    }
+}
+// Not test-only (conservatively counted):
+#[cfg(not(test))]
+fn not_test(o: Option<u8>) {
+    let _ = o.unwrap();
+}
+#[cfg(any(test, feature = "extra"))]
+fn any_test() {
+    panic!("any-test-is-not-test-only");
+}
+#[cfg_attr(test, allow(dead_code))]
+fn cfg_attr_only(o: Option<u8>) {
+    let _ = o.expect("cfg-attr-is-not-test-only");
+}
+fn stmt_level(o: Option<u8>) {
+    #[cfg(test)]
+    let _ = o.unwrap();
+}
+'''
+        _write(os.path.join(root, "crates/masked/src/lib.rs"), masked_src)
+        # Direct masker check: newlines (line numbers) are preserved.
+        masked_once = mask_cfg_test_items(mask_non_code(masked_src))
+        assert masked_once.count("\n") == masked_src.count("\n")
+        checks += 1
         # Excluded paths that must contribute nothing.
         excluded = {
             "crates/alpha/tests/integration.rs": "fn f(){ unsafe {} panic!(\"x\"); }\n",
@@ -827,9 +1058,14 @@ mod tests {
         assert alpha["unimplemented_todo"] == 2, alpha
         assert baseline["crates"]["crates/beta"]["unwrap_expect"] == 1
         assert baseline["crates"]["crates/beta/inner"]["unwrap_expect"] == 1
-        assert baseline["totals"]["files"] == 3, baseline["totals"]
-        assert baseline["totals"]["crates"] == 3, baseline["totals"]
-        checks += 8
+        masked = baseline["crates"]["crates/masked"]
+        assert masked["unsafe_count"] == 1, masked
+        assert masked["unwrap_expect"] == 6, masked
+        assert masked["panic"] == 3, masked
+        assert masked["unimplemented_todo"] == 0, masked
+        assert baseline["totals"]["files"] == 4, baseline["totals"]
+        assert baseline["totals"]["crates"] == 4, baseline["totals"]
+        checks += 13
 
         # Deterministic update output.
         with open(baseline_file, "rb") as handle:

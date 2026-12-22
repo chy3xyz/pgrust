@@ -26,7 +26,7 @@
       "panic": 0,
       "unimplemented_todo": 0,
       "unsafe_count": 0,
-      "unwrap_expect": 3
+      "unwrap_expect": 0
     },
     "crates/_support/fires": {
       "files": 1,
@@ -58,24 +58,24 @@
     },
     "crates/_support/mcx": {
       "files": 24,
-      "panic": 11,
+      "panic": 10,
       "unimplemented_todo": 0,
-      "unsafe_count": 358,
-      "unwrap_expect": 85
+      "unsafe_count": 333,
+      "unwrap_expect": 20
     },
     "crates/_support/memledger": {
       "files": 10,
       "panic": 1,
       "unimplemented_todo": 0,
       "unsafe_count": 17,
-      "unwrap_expect": 40
+      "unwrap_expect": 0
     },
     "crates/_support/mempolicy": {
       "files": 25,
-      "panic": 1,
+      "panic": 0,
       "unimplemented_todo": 0,
       "unsafe_count": 2,
-      "unwrap_expect": 31
+      "unwrap_expect": 3
     },
     "crates/_support/order_key": {
       "files": 4,
@@ -88,15 +88,15 @@
       "files": 1,
       "panic": 0,
       "unimplemented_todo": 0,
-      "unsafe_count": 40,
-      "unwrap_expect": 12
+      "unsafe_count": 15,
+      "unwrap_expect": 0
     },
     "crates/_support/pagepool": {
       "files": 22,
       "panic": 3,
       "unimplemented_todo": 0,
-      "unsafe_count": 317,
-      "unwrap_expect": 12
+      "unsafe_count": 309,
+      "unwrap_expect": 7
     },
     "crates/_support/pg_qsort": {
       "files": 1,
@@ -124,7 +124,7 @@
       "panic": 12,
       "unimplemented_todo": 0,
       "unsafe_count": 11,
-      "unwrap_expect": 28
+      "unwrap_expect": 5
     },
     "crates/_support/seam_core": {
       "files": 1,
@@ -172,7 +172,7 @@
       "files": 5,
       "panic": 6,
       "unimplemented_todo": 0,
-      "unsafe_count": 35,
+      "unsafe_count": 30,
       "unwrap_expect": 6
     },
     "crates/_support/types/fmgr": {
@@ -215,13 +215,13 @@
       "panic": 7,
       "unimplemented_todo": 0,
       "unsafe_count": 0,
-      "unwrap_expect": 30
+      "unwrap_expect": 27
     },
     "crates/_support/types/portal": {
       "files": 2,
       "panic": 2,
       "unimplemented_todo": 0,
-      "unsafe_count": 21,
+      "unsafe_count": 16,
       "unwrap_expect": 0
     },
     "crates/_support/types/regex": {
@@ -292,7 +292,7 @@
       "panic": 1,
       "unimplemented_todo": 0,
       "unsafe_count": 1,
-      "unwrap_expect": 4
+      "unwrap_expect": 0
     },
     "crates/_support/types/types_error_ext": {
       "files": 2,
@@ -338,7 +338,7 @@
     },
     "crates/_support/types/types_slot": {
       "files": 1,
-      "panic": 4,
+      "panic": 0,
       "unimplemented_todo": 0,
       "unsafe_count": 0,
       "unwrap_expect": 1
@@ -361,8 +361,8 @@
       "files": 19,
       "panic": 0,
       "unimplemented_todo": 0,
-      "unsafe_count": 62,
-      "unwrap_expect": 21
+      "unsafe_count": 53,
+      "unwrap_expect": 3
     },
     "crates/_support/types/types_trigger": {
       "files": 1,
@@ -387,10 +387,10 @@
     },
     "crates/backend/access/brin/brin": {
       "files": 1,
-      "panic": 1,
+      "panic": 0,
       "unimplemented_todo": 0,
-      "unsafe_count": 6,
-      "unwrap_expect": 26
+      "unsafe_count": 4,
+      "unwrap_expect": 3
     },
     "crates/backend/access/brin/brin_bloom": {
       "files": 2,
@@ -432,7 +432,7 @@
       "panic": 0,
       "unimplemented_todo": 0,
       "unsafe_count": 24,
-      "unwrap_expect": 21
+      "unwrap_expect": 18
     },
     "crates/backend/access/brin/brin_pageops": {
       "files": 1,
@@ -467,7 +467,7 @@
       "panic": 0,
       "unimplemented_todo": 0,
       "unsafe_count": 5,
-      "unwrap_expect": 4
+      "unwrap_expect": 1
     },
     "crates/backend/access/common/detoast": {
       "files": 1,
@@ -571,8 +571,8 @@
       "files": 16,
       "panic": 5,
       "unimplemented_todo": 0,
-      "unsafe_count": 257,
-      "unwrap_expect": 75
+      "unsafe_count": 250,
+      "unwrap_expect": 74
     },
     "crates/backend/access/gin/gin_btree_seams": {
       "files": 1,
@@ -628,7 +628,7 @@
       "panic": 0,
       "unimplemented_todo": 0,
       "unsafe_count": 30,
-      "unwrap_expect": 18
+      "unwrap_expect": 12
     },
     "crates/backend/access/gin/ginbuild": {
       "files": 1,
@@ -690,15 +690,15 @@
       "files": 1,
       "panic": 0,
       "unimplemented_todo": 0,
-      "unsafe_count": 52,
-      "unwrap_expect": 18
+      "unsafe_count": 49,
+      "unwrap_expect": 11
     },
     "crates/backend/access/hash/hashsort": {
       "files": 1,
-      "panic": 4,
+      "panic": 0,
       "unimplemented_todo": 0,
-      "unsafe_count": 5,
-      "unwrap_expect": 4
+      "unsafe_count": 4,
+      "unwrap_expect": 0
     },
     "crates/backend/access/heap/heapam": {
       "files": 10,
@@ -732,8 +732,8 @@
       "files": 1,
       "panic": 0,
       "unimplemented_todo": 0,
-      "unsafe_count": 45,
-      "unwrap_expect": 48
+      "unsafe_count": 43,
+      "unwrap_expect": 45
     },
     "crates/backend/access/heap/heaptoast": {
       "files": 6,
@@ -858,7 +858,7 @@
       "files": 19,
       "panic": 12,
       "unimplemented_todo": 0,
-      "unsafe_count": 201,
+      "unsafe_count": 194,
       "unwrap_expect": 88
     },
     "crates/backend/access/nbtree/nbtree_xlog": {
@@ -873,21 +873,21 @@
       "panic": 1,
       "unimplemented_todo": 0,
       "unsafe_count": 18,
-      "unwrap_expect": 13
+      "unwrap_expect": 12
     },
     "crates/backend/access/parquet_read": {
       "files": 13,
       "panic": 0,
       "unimplemented_todo": 0,
       "unsafe_count": 3,
-      "unwrap_expect": 27
+      "unwrap_expect": 23
     },
     "crates/backend/access/pgrcolumnar/pgrc_am": {
       "files": 31,
-      "panic": 14,
+      "panic": 0,
       "unimplemented_todo": 0,
-      "unsafe_count": 38,
-      "unwrap_expect": 379
+      "unsafe_count": 25,
+      "unwrap_expect": 35
     },
     "crates/backend/access/pgrcolumnar/pgrc_batch": {
       "files": 11,
@@ -901,7 +901,7 @@
       "panic": 0,
       "unimplemented_todo": 0,
       "unsafe_count": 0,
-      "unwrap_expect": 9
+      "unwrap_expect": 0
     },
     "crates/backend/access/pgrcolumnar/pgrc_codec": {
       "files": 20,
@@ -919,24 +919,24 @@
     },
     "crates/backend/access/pgrcolumnar/pgrc_compact": {
       "files": 6,
-      "panic": 1,
+      "panic": 0,
       "unimplemented_todo": 0,
       "unsafe_count": 0,
-      "unwrap_expect": 11
+      "unwrap_expect": 0
     },
     "crates/backend/access/pgrcolumnar/pgrc_format": {
       "files": 32,
-      "panic": 1,
+      "panic": 0,
       "unimplemented_todo": 0,
       "unsafe_count": 18,
-      "unwrap_expect": 243
+      "unwrap_expect": 74
     },
     "crates/backend/access/pgrcolumnar/pgrc_front": {
       "files": 28,
-      "panic": 8,
+      "panic": 0,
       "unimplemented_todo": 0,
       "unsafe_count": 8,
-      "unwrap_expect": 114
+      "unwrap_expect": 17
     },
     "crates/backend/access/pgrcolumnar/pgrc_front_seams": {
       "files": 1,
@@ -954,38 +954,38 @@
     },
     "crates/backend/access/pgrcolumnar/pgrc_maint": {
       "files": 3,
-      "panic": 1,
+      "panic": 0,
       "unimplemented_todo": 0,
       "unsafe_count": 0,
-      "unwrap_expect": 4
+      "unwrap_expect": 0
     },
     "crates/backend/access/pgrcolumnar/pgrc_marks": {
       "files": 1,
       "panic": 0,
       "unimplemented_todo": 0,
       "unsafe_count": 4,
-      "unwrap_expect": 2
+      "unwrap_expect": 1
     },
     "crates/backend/access/pgrcolumnar/pgrc_meta": {
       "files": 15,
-      "panic": 2,
+      "panic": 0,
       "unimplemented_todo": 0,
-      "unsafe_count": 19,
-      "unwrap_expect": 46
+      "unsafe_count": 16,
+      "unwrap_expect": 23
     },
     "crates/backend/access/pgrcolumnar/pgrc_qa": {
       "files": 8,
       "panic": 0,
       "unimplemented_todo": 0,
-      "unsafe_count": 6,
+      "unsafe_count": 5,
       "unwrap_expect": 20
     },
     "crates/backend/access/pgrcolumnar/pgrc_read": {
       "files": 13,
-      "panic": 3,
+      "panic": 2,
       "unimplemented_todo": 0,
-      "unsafe_count": 44,
-      "unwrap_expect": 65
+      "unsafe_count": 43,
+      "unwrap_expect": 64
     },
     "crates/backend/access/pgrcolumnar/pgrc_scan": {
       "files": 8,
@@ -1020,7 +1020,7 @@
       "panic": 0,
       "unimplemented_todo": 0,
       "unsafe_count": 14,
-      "unwrap_expect": 166
+      "unwrap_expect": 65
     },
     "crates/backend/access/rmgrdesc": {
       "files": 23,
@@ -1045,10 +1045,10 @@
     },
     "crates/backend/access/spgist/spgist": {
       "files": 5,
-      "panic": 6,
+      "panic": 5,
       "unimplemented_todo": 0,
       "unsafe_count": 45,
-      "unwrap_expect": 9
+      "unwrap_expect": 6
     },
     "crates/backend/access/spgist/spgist_box": {
       "files": 1,
@@ -1076,7 +1076,7 @@
       "panic": 0,
       "unimplemented_todo": 0,
       "unsafe_count": 5,
-      "unwrap_expect": 3
+      "unwrap_expect": 0
     },
     "crates/backend/access/spgist/spgist_quadtree": {
       "files": 1,
@@ -1139,7 +1139,7 @@
       "panic": 0,
       "unimplemented_todo": 0,
       "unsafe_count": 0,
-      "unwrap_expect": 2
+      "unwrap_expect": 1
     },
     "crates/backend/access/tablesample/tablesample": {
       "files": 1,
@@ -1222,8 +1222,8 @@
       "files": 4,
       "panic": 0,
       "unimplemented_todo": 0,
-      "unsafe_count": 28,
-      "unwrap_expect": 6
+      "unsafe_count": 25,
+      "unwrap_expect": 5
     },
     "crates/backend/access/transam/subtrans": {
       "files": 1,
@@ -1271,8 +1271,8 @@
       "files": 12,
       "panic": 6,
       "unimplemented_todo": 0,
-      "unsafe_count": 59,
-      "unwrap_expect": 35
+      "unsafe_count": 53,
+      "unwrap_expect": 33
     },
     "crates/backend/access/transam/transam_xlog_seams": {
       "files": 1,
@@ -1412,7 +1412,7 @@
       "panic": 1,
       "unimplemented_todo": 0,
       "unsafe_count": 2,
-      "unwrap_expect": 28
+      "unwrap_expect": 19
     },
     "crates/backend/access/transam/xlogrecovery_seams": {
       "files": 1,
@@ -1433,7 +1433,7 @@
       "panic": 0,
       "unimplemented_todo": 0,
       "unsafe_count": 2,
-      "unwrap_expect": 1
+      "unwrap_expect": 0
     },
     "crates/backend/access/transam/xlogutils_seams": {
       "files": 1,
@@ -1465,10 +1465,10 @@
     },
     "crates/backend/backup/basebackup": {
       "files": 2,
-      "panic": 2,
+      "panic": 0,
       "unimplemented_todo": 0,
-      "unsafe_count": 7,
-      "unwrap_expect": 49
+      "unsafe_count": 5,
+      "unwrap_expect": 8
     },
     "crates/backend/backup/basebackup_incremental": {
       "files": 1,
@@ -1559,14 +1559,14 @@
       "panic": 1,
       "unimplemented_todo": 0,
       "unsafe_count": 4,
-      "unwrap_expect": 100
+      "unwrap_expect": 66
     },
     "crates/backend/catalog/catalog_heap": {
       "files": 5,
       "panic": 4,
       "unimplemented_todo": 0,
       "unsafe_count": 4,
-      "unwrap_expect": 10
+      "unwrap_expect": 8
     },
     "crates/backend/catalog/catalog_index": {
       "files": 4,
@@ -1643,7 +1643,7 @@
       "panic": 8,
       "unimplemented_todo": 0,
       "unsafe_count": 16,
-      "unwrap_expect": 115
+      "unwrap_expect": 108
     },
     "crates/backend/catalog/objectaddress_seams": {
       "files": 1,
@@ -1692,14 +1692,14 @@
       "panic": 0,
       "unimplemented_todo": 0,
       "unsafe_count": 0,
-      "unwrap_expect": 3
+      "unwrap_expect": 1
     },
     "crates/backend/catalog/pg_constraint": {
       "files": 1,
       "panic": 1,
       "unimplemented_todo": 0,
       "unsafe_count": 32,
-      "unwrap_expect": 15
+      "unwrap_expect": 11
     },
     "crates/backend/catalog/pg_conversion": {
       "files": 1,
@@ -1741,14 +1741,14 @@
       "panic": 5,
       "unimplemented_todo": 0,
       "unsafe_count": 20,
-      "unwrap_expect": 39
+      "unwrap_expect": 25
     },
     "crates/backend/catalog/pg_enum": {
       "files": 1,
       "panic": 1,
       "unimplemented_todo": 0,
       "unsafe_count": 2,
-      "unwrap_expect": 6
+      "unwrap_expect": 1
     },
     "crates/backend/catalog/pg_enum_seams": {
       "files": 1,
@@ -1804,7 +1804,7 @@
       "panic": 5,
       "unimplemented_todo": 0,
       "unsafe_count": 6,
-      "unwrap_expect": 9
+      "unwrap_expect": 5
     },
     "crates/backend/catalog/pg_publication": {
       "files": 1,
@@ -1894,8 +1894,8 @@
       "files": 8,
       "panic": 4,
       "unimplemented_todo": 0,
-      "unsafe_count": 21,
-      "unwrap_expect": 32
+      "unsafe_count": 20,
+      "unwrap_expect": 14
     },
     "crates/backend/commands/async_seams": {
       "files": 1,
@@ -1923,7 +1923,7 @@
       "panic": 1,
       "unimplemented_todo": 0,
       "unsafe_count": 3,
-      "unwrap_expect": 13
+      "unwrap_expect": 12
     },
     "crates/backend/commands/commands_analyze_seams": {
       "files": 1,
@@ -1944,7 +1944,7 @@
       "panic": 0,
       "unimplemented_todo": 0,
       "unsafe_count": 1,
-      "unwrap_expect": 50
+      "unwrap_expect": 20
     },
     "crates/backend/commands/comment": {
       "files": 1,
@@ -1969,10 +1969,10 @@
     },
     "crates/backend/commands/copy": {
       "files": 12,
-      "panic": 10,
+      "panic": 7,
       "unimplemented_todo": 0,
-      "unsafe_count": 28,
-      "unwrap_expect": 74
+      "unsafe_count": 24,
+      "unwrap_expect": 59
     },
     "crates/backend/commands/copy_seams": {
       "files": 1,
@@ -2014,7 +2014,7 @@
       "panic": 1,
       "unimplemented_todo": 0,
       "unsafe_count": 1,
-      "unwrap_expect": 23
+      "unwrap_expect": 15
     },
     "crates/backend/commands/discard": {
       "files": 1,
@@ -2028,14 +2028,14 @@
       "panic": 0,
       "unimplemented_todo": 0,
       "unsafe_count": 0,
-      "unwrap_expect": 33
+      "unwrap_expect": 30
     },
     "crates/backend/commands/event_trigger": {
       "files": 4,
       "panic": 5,
       "unimplemented_todo": 0,
       "unsafe_count": 20,
-      "unwrap_expect": 17
+      "unwrap_expect": 16
     },
     "crates/backend/commands/event_trigger_seams": {
       "files": 1,
@@ -2063,7 +2063,7 @@
       "panic": 6,
       "unimplemented_todo": 0,
       "unsafe_count": 21,
-      "unwrap_expect": 23
+      "unwrap_expect": 22
     },
     "crates/backend/commands/extension_seams": {
       "files": 2,
@@ -2095,10 +2095,10 @@
     },
     "crates/backend/commands/indexcmds": {
       "files": 3,
-      "panic": 5,
+      "panic": 4,
       "unimplemented_todo": 0,
       "unsafe_count": 7,
-      "unwrap_expect": 34
+      "unwrap_expect": 24
     },
     "crates/backend/commands/indexcmds_seams": {
       "files": 1,
@@ -2230,8 +2230,8 @@
       "files": 2,
       "panic": 1,
       "unimplemented_todo": 0,
-      "unsafe_count": 17,
-      "unwrap_expect": 69
+      "unsafe_count": 16,
+      "unwrap_expect": 21
     },
     "crates/backend/commands/sequence_seams": {
       "files": 2,
@@ -2280,7 +2280,7 @@
       "panic": 3,
       "unimplemented_todo": 0,
       "unsafe_count": 11,
-      "unwrap_expect": 22
+      "unwrap_expect": 7
     },
     "crates/backend/commands/tablespace_seams": {
       "files": 1,
@@ -2294,7 +2294,7 @@
       "panic": 6,
       "unimplemented_todo": 0,
       "unsafe_count": 33,
-      "unwrap_expect": 54
+      "unwrap_expect": 46
     },
     "crates/backend/commands/trigger_seams": {
       "files": 1,
@@ -2333,10 +2333,10 @@
     },
     "crates/backend/commands/vacuum": {
       "files": 1,
-      "panic": 3,
+      "panic": 2,
       "unimplemented_todo": 0,
       "unsafe_count": 3,
-      "unwrap_expect": 10
+      "unwrap_expect": 6
     },
     "crates/backend/commands/vacuum_morsels": {
       "files": 1,
@@ -2357,7 +2357,7 @@
       "panic": 1,
       "unimplemented_todo": 0,
       "unsafe_count": 3,
-      "unwrap_expect": 5
+      "unwrap_expect": 3
     },
     "crates/backend/commands/variable": {
       "files": 1,
@@ -2375,10 +2375,10 @@
     },
     "crates/backend/executor/execexpr": {
       "files": 10,
-      "panic": 26,
+      "panic": 25,
       "unimplemented_todo": 0,
-      "unsafe_count": 464,
-      "unwrap_expect": 168
+      "unsafe_count": 463,
+      "unwrap_expect": 166
     },
     "crates/backend/executor/execgrouping": {
       "files": 1,
@@ -2515,10 +2515,10 @@
     },
     "crates/backend/executor/runtime": {
       "files": 19,
-      "panic": 4,
+      "panic": 0,
       "unimplemented_todo": 0,
       "unsafe_count": 14,
-      "unwrap_expect": 67
+      "unwrap_expect": 12
     },
     "crates/backend/executor/spi": {
       "files": 6,
@@ -2546,7 +2546,7 @@
       "panic": 0,
       "unimplemented_todo": 0,
       "unsafe_count": 18,
-      "unwrap_expect": 56
+      "unwrap_expect": 54
     },
     "crates/backend/executor/sql_functions_seams": {
       "files": 1,
@@ -2567,7 +2567,7 @@
       "panic": 2,
       "unimplemented_todo": 0,
       "unsafe_count": 0,
-      "unwrap_expect": 1
+      "unwrap_expect": 0
     },
     "crates/backend/lib/bloomfilter": {
       "files": 1,
@@ -2609,7 +2609,7 @@
       "panic": 0,
       "unimplemented_todo": 0,
       "unsafe_count": 0,
-      "unwrap_expect": 7
+      "unwrap_expect": 6
     },
     "crates/backend/lib/radixtree": {
       "files": 2,
@@ -2623,7 +2623,7 @@
       "panic": 1,
       "unimplemented_todo": 0,
       "unsafe_count": 58,
-      "unwrap_expect": 79
+      "unwrap_expect": 23
     },
     "crates/backend/libpq/auth_oauth": {
       "files": 1,
@@ -2657,8 +2657,8 @@
       "files": 2,
       "panic": 0,
       "unimplemented_todo": 0,
-      "unsafe_count": 15,
-      "unwrap_expect": 16
+      "unsafe_count": 10,
+      "unwrap_expect": 10
     },
     "crates/backend/libpq/be_fsstubs_seams": {
       "files": 1,
@@ -2692,8 +2692,8 @@
       "files": 4,
       "panic": 0,
       "unimplemented_todo": 0,
-      "unsafe_count": 44,
-      "unwrap_expect": 41
+      "unsafe_count": 40,
+      "unwrap_expect": 7
     },
     "crates/backend/libpq/be_secure_seams": {
       "files": 1,
@@ -2713,8 +2713,8 @@
       "files": 1,
       "panic": 0,
       "unimplemented_todo": 0,
-      "unsafe_count": 12,
-      "unwrap_expect": 4
+      "unsafe_count": 3,
+      "unwrap_expect": 0
     },
     "crates/backend/libpq/hba": {
       "files": 7,
@@ -2797,8 +2797,8 @@
       "files": 3,
       "panic": 1,
       "unimplemented_todo": 0,
-      "unsafe_count": 56,
-      "unwrap_expect": 30
+      "unsafe_count": 49,
+      "unwrap_expect": 17
     },
     "crates/backend/nodes/copyfuncs": {
       "files": 2,
@@ -2858,10 +2858,10 @@
     },
     "crates/backend/optimizer/path/costsize": {
       "files": 6,
-      "panic": 13,
+      "panic": 12,
       "unimplemented_todo": 0,
       "unsafe_count": 0,
-      "unwrap_expect": 113
+      "unwrap_expect": 109
     },
     "crates/backend/optimizer/path/equivclass": {
       "files": 1,
@@ -2879,10 +2879,10 @@
     },
     "crates/backend/optimizer/plan/planner": {
       "files": 78,
-      "panic": 114,
+      "panic": 113,
       "unimplemented_todo": 0,
-      "unsafe_count": 264,
-      "unwrap_expect": 2427
+      "unsafe_count": 260,
+      "unwrap_expect": 1999
     },
     "crates/backend/optimizer/plan/planner_seams": {
       "files": 1,
@@ -3042,8 +3042,8 @@
       "files": 2,
       "panic": 8,
       "unimplemented_todo": 0,
-      "unsafe_count": 61,
-      "unwrap_expect": 234
+      "unsafe_count": 56,
+      "unwrap_expect": 169
     },
     "crates/backend/parser/parse_utilcmd_seams": {
       "files": 1,
@@ -3091,8 +3091,8 @@
       "files": 3,
       "panic": 11,
       "unimplemented_todo": 0,
-      "unsafe_count": 11,
-      "unwrap_expect": 35
+      "unsafe_count": 10,
+      "unwrap_expect": 34
     },
     "crates/backend/partitioning/partdesc": {
       "files": 1,
@@ -3113,7 +3113,7 @@
       "panic": 1,
       "unimplemented_todo": 0,
       "unsafe_count": 0,
-      "unwrap_expect": 3
+      "unwrap_expect": 2
     },
     "crates/backend/port/pg_sema_seams": {
       "files": 1,
@@ -3134,7 +3134,7 @@
       "panic": 5,
       "unimplemented_todo": 0,
       "unsafe_count": 11,
-      "unwrap_expect": 12
+      "unwrap_expect": 9
     },
     "crates/backend/postmaster/autovacuum_seams": {
       "files": 1,
@@ -3229,10 +3229,10 @@
     },
     "crates/backend/postmaster/janitor": {
       "files": 13,
-      "panic": 10,
+      "panic": 0,
       "unimplemented_todo": 0,
       "unsafe_count": 8,
-      "unwrap_expect": 18
+      "unwrap_expect": 8
     },
     "crates/backend/postmaster/janitor_seams": {
       "files": 1,
@@ -3246,14 +3246,14 @@
       "panic": 10,
       "unimplemented_todo": 0,
       "unsafe_count": 4,
-      "unwrap_expect": 4
+      "unwrap_expect": 3
     },
     "crates/backend/postmaster/memruntime": {
       "files": 7,
-      "panic": 1,
+      "panic": 0,
       "unimplemented_todo": 0,
-      "unsafe_count": 27,
-      "unwrap_expect": 44
+      "unsafe_count": 15,
+      "unwrap_expect": 0
     },
     "crates/backend/postmaster/pgarch": {
       "files": 2,
@@ -3280,8 +3280,8 @@
       "files": 7,
       "panic": 4,
       "unimplemented_todo": 0,
-      "unsafe_count": 83,
-      "unwrap_expect": 15
+      "unsafe_count": 71,
+      "unwrap_expect": 13
     },
     "crates/backend/postmaster/postmaster_seams": {
       "files": 1,
@@ -3404,7 +3404,7 @@
     },
     "crates/backend/replication/logical/relation": {
       "files": 1,
-      "panic": 1,
+      "panic": 0,
       "unimplemented_todo": 0,
       "unsafe_count": 0,
       "unwrap_expect": 3
@@ -3414,7 +3414,7 @@
       "panic": 2,
       "unimplemented_todo": 0,
       "unsafe_count": 5,
-      "unwrap_expect": 87
+      "unwrap_expect": 74
     },
     "crates/backend/replication/logical/reorderbuffer_seams": {
       "files": 1,
@@ -3537,17 +3537,17 @@
     },
     "crates/backend/replication/walreceiver": {
       "files": 3,
-      "panic": 14,
+      "panic": 0,
       "unimplemented_todo": 0,
-      "unsafe_count": 13,
-      "unwrap_expect": 53
+      "unsafe_count": 5,
+      "unwrap_expect": 3
     },
     "crates/backend/replication/walreceiverfuncs": {
       "files": 1,
-      "panic": 3,
+      "panic": 1,
       "unimplemented_todo": 0,
       "unsafe_count": 0,
-      "unwrap_expect": 9
+      "unwrap_expect": 1
     },
     "crates/backend/replication/walreceiverfuncs_seams": {
       "files": 1,
@@ -3558,10 +3558,10 @@
     },
     "crates/backend/replication/walsender": {
       "files": 7,
-      "panic": 1,
+      "panic": 0,
       "unimplemented_todo": 0,
-      "unsafe_count": 26,
-      "unwrap_expect": 69
+      "unsafe_count": 20,
+      "unwrap_expect": 28
     },
     "crates/backend/replication/walsender_config": {
       "files": 1,
@@ -3638,7 +3638,7 @@
       "panic": 3,
       "unimplemented_todo": 0,
       "unsafe_count": 24,
-      "unwrap_expect": 35
+      "unwrap_expect": 33
     },
     "crates/backend/statistics/stats_import": {
       "files": 3,
@@ -3672,8 +3672,8 @@
       "files": 1,
       "panic": 1,
       "unimplemented_todo": 0,
-      "unsafe_count": 22,
-      "unwrap_expect": 47
+      "unsafe_count": 20,
+      "unwrap_expect": 0
     },
     "crates/backend/storage/aio/read_stream": {
       "files": 1,
@@ -3701,7 +3701,7 @@
       "panic": 1,
       "unimplemented_todo": 0,
       "unsafe_count": 19,
-      "unwrap_expect": 28
+      "unwrap_expect": 24
     },
     "crates/backend/storage/file/file_seams": {
       "files": 1,
@@ -3714,8 +3714,8 @@
       "files": 4,
       "panic": 3,
       "unimplemented_todo": 0,
-      "unsafe_count": 59,
-      "unwrap_expect": 20
+      "unsafe_count": 57,
+      "unwrap_expect": 4
     },
     "crates/backend/storage/file/write_governor": {
       "files": 1,
@@ -3806,7 +3806,7 @@
       "panic": 0,
       "unimplemented_todo": 0,
       "unsafe_count": 0,
-      "unwrap_expect": 11
+      "unwrap_expect": 3
     },
     "crates/backend/storage/ipc/pmsignal": {
       "files": 1,
@@ -3897,7 +3897,7 @@
       "panic": 0,
       "unimplemented_todo": 0,
       "unsafe_count": 2,
-      "unwrap_expect": 23
+      "unwrap_expect": 21
     },
     "crates/backend/storage/ipc/standby_seams": {
       "files": 1,
@@ -4050,15 +4050,15 @@
       "files": 2,
       "panic": 1,
       "unimplemented_todo": 0,
-      "unsafe_count": 7,
-      "unwrap_expect": 21
+      "unsafe_count": 6,
+      "unwrap_expect": 17
     },
     "crates/backend/storage/smgr/smgr": {
       "files": 1,
       "panic": 1,
       "unimplemented_todo": 0,
       "unsafe_count": 0,
-      "unwrap_expect": 21
+      "unwrap_expect": 6
     },
     "crates/backend/storage/smgr/smgr_seams": {
       "files": 1,
@@ -4120,8 +4120,8 @@
       "files": 13,
       "panic": 14,
       "unimplemented_todo": 0,
-      "unsafe_count": 35,
-      "unwrap_expect": 70
+      "unsafe_count": 34,
+      "unwrap_expect": 52
     },
     "crates/backend/tcop/postgres_seams": {
       "files": 1,
@@ -4162,8 +4162,8 @@
       "files": 1,
       "panic": 0,
       "unimplemented_todo": 0,
-      "unsafe_count": 68,
-      "unwrap_expect": 28
+      "unsafe_count": 64,
+      "unwrap_expect": 12
     },
     "crates/backend/timezone/localtime": {
       "files": 4,
@@ -4335,10 +4335,10 @@
     },
     "crates/backend/utils/adt/adt_enum": {
       "files": 2,
-      "panic": 1,
+      "panic": 0,
       "unimplemented_todo": 0,
-      "unsafe_count": 5,
-      "unwrap_expect": 6
+      "unsafe_count": 3,
+      "unwrap_expect": 0
     },
     "crates/backend/utils/adt/adt_misc": {
       "files": 5,
@@ -4365,7 +4365,7 @@
       "files": 9,
       "panic": 5,
       "unimplemented_todo": 0,
-      "unsafe_count": 96,
+      "unsafe_count": 95,
       "unwrap_expect": 63
     },
     "crates/backend/utils/adt/arrayutils": {
@@ -4412,10 +4412,10 @@
     },
     "crates/backend/utils/adt/domains": {
       "files": 1,
-      "panic": 1,
+      "panic": 0,
       "unimplemented_todo": 0,
       "unsafe_count": 4,
-      "unwrap_expect": 7
+      "unwrap_expect": 4
     },
     "crates/backend/utils/adt/encode": {
       "files": 2,
@@ -4478,7 +4478,7 @@
       "panic": 1,
       "unimplemented_todo": 0,
       "unsafe_count": 95,
-      "unwrap_expect": 102
+      "unwrap_expect": 85
     },
     "crates/backend/utils/adt/hbafuncs": {
       "files": 1,
@@ -4520,7 +4520,7 @@
       "panic": 0,
       "unimplemented_todo": 0,
       "unsafe_count": 0,
-      "unwrap_expect": 12
+      "unwrap_expect": 0
     },
     "crates/backend/utils/adt/jsonb_shred": {
       "files": 9,
@@ -4618,7 +4618,7 @@
       "panic": 5,
       "unimplemented_todo": 0,
       "unsafe_count": 150,
-      "unwrap_expect": 29
+      "unwrap_expect": 20
     },
     "crates/backend/utils/adt/numutils": {
       "files": 1,
@@ -4680,8 +4680,8 @@
       "files": 4,
       "panic": 0,
       "unimplemented_todo": 0,
-      "unsafe_count": 16,
-      "unwrap_expect": 22
+      "unsafe_count": 12,
+      "unwrap_expect": 17
     },
     "crates/backend/utils/adt/pseudorandomfuncs": {
       "files": 2,
@@ -4727,10 +4727,10 @@
     },
     "crates/backend/utils/adt/regexp": {
       "files": 3,
-      "panic": 2,
+      "panic": 1,
       "unimplemented_todo": 0,
       "unsafe_count": 8,
-      "unwrap_expect": 7
+      "unwrap_expect": 3
     },
     "crates/backend/utils/adt/regexp_alt": {
       "files": 3,
@@ -4779,7 +4779,7 @@
       "panic": 1,
       "unimplemented_todo": 0,
       "unsafe_count": 36,
-      "unwrap_expect": 51
+      "unwrap_expect": 39
     },
     "crates/backend/utils/adt/ruleutils": {
       "files": 9,
@@ -4811,10 +4811,10 @@
     },
     "crates/backend/utils/adt/skipsupport": {
       "files": 1,
-      "panic": 1,
+      "panic": 0,
       "unimplemented_todo": 0,
       "unsafe_count": 0,
-      "unwrap_expect": 9
+      "unwrap_expect": 1
     },
     "crates/backend/utils/adt/timestamp_seams": {
       "files": 1,
@@ -4856,7 +4856,7 @@
       "panic": 0,
       "unimplemented_todo": 0,
       "unsafe_count": 5,
-      "unwrap_expect": 16
+      "unwrap_expect": 2
     },
     "crates/backend/utils/adt/tsrank": {
       "files": 4,
@@ -4993,10 +4993,10 @@
     },
     "crates/backend/utils/cache/l2cache": {
       "files": 1,
-      "panic": 2,
+      "panic": 0,
       "unimplemented_todo": 0,
       "unsafe_count": 3,
-      "unwrap_expect": 16
+      "unwrap_expect": 11
     },
     "crates/backend/utils/cache/lsyscache": {
       "files": 11,
@@ -5017,7 +5017,7 @@
       "panic": 0,
       "unimplemented_todo": 0,
       "unsafe_count": 9,
-      "unwrap_expect": 15
+      "unwrap_expect": 9
     },
     "crates/backend/utils/cache/plancache": {
       "files": 1,
@@ -5035,17 +5035,17 @@
     },
     "crates/backend/utils/cache/relcache": {
       "files": 17,
-      "panic": 1,
+      "panic": 0,
       "unimplemented_todo": 0,
       "unsafe_count": 24,
-      "unwrap_expect": 44
+      "unwrap_expect": 13
     },
     "crates/backend/utils/cache/relcache_build": {
       "files": 8,
       "panic": 4,
       "unimplemented_todo": 0,
-      "unsafe_count": 24,
-      "unwrap_expect": 8
+      "unsafe_count": 21,
+      "unwrap_expect": 7
     },
     "crates/backend/utils/cache/relcache_build_seams": {
       "files": 1,
@@ -5147,10 +5147,10 @@
     },
     "crates/backend/utils/fmgr/dfmgr": {
       "files": 1,
-      "panic": 5,
+      "panic": 0,
       "unimplemented_todo": 0,
       "unsafe_count": 0,
-      "unwrap_expect": 39
+      "unwrap_expect": 2
     },
     "crates/backend/utils/fmgr/fmgr_core": {
       "files": 3,
@@ -5191,8 +5191,8 @@
       "files": 7,
       "panic": 0,
       "unimplemented_todo": 0,
-      "unsafe_count": 77,
-      "unwrap_expect": 15
+      "unsafe_count": 57,
+      "unwrap_expect": 4
     },
     "crates/backend/utils/init/init_small_seams": {
       "files": 1,
@@ -5283,7 +5283,7 @@
       "panic": 5,
       "unimplemented_todo": 0,
       "unsafe_count": 6,
-      "unwrap_expect": 29
+      "unwrap_expect": 24
     },
     "crates/backend/utils/misc/guc_seams": {
       "files": 1,
@@ -5532,10 +5532,10 @@
     },
     "crates/bin/fuzzgen": {
       "files": 139,
-      "panic": 17,
+      "panic": 1,
       "unimplemented_todo": 0,
       "unsafe_count": 3,
-      "unwrap_expect": 319
+      "unwrap_expect": 85
     },
     "crates/bin/initdb": {
       "files": 6,
@@ -5570,14 +5570,14 @@
       "panic": 0,
       "unimplemented_todo": 0,
       "unsafe_count": 20,
-      "unwrap_expect": 16
+      "unwrap_expect": 1
     },
     "crates/bin/waldesc": {
       "files": 1,
       "panic": 0,
       "unimplemented_todo": 0,
-      "unsafe_count": 6,
-      "unwrap_expect": 15
+      "unsafe_count": 4,
+      "unwrap_expect": 13
     },
     "crates/bin/xtask": {
       "files": 4,
@@ -5661,7 +5661,7 @@
       "panic": 0,
       "unimplemented_todo": 0,
       "unsafe_count": 0,
-      "unwrap_expect": 3
+      "unwrap_expect": 2
     },
     "crates/common/md5": {
       "files": 1,
@@ -5752,7 +5752,7 @@
       "panic": 0,
       "unimplemented_todo": 0,
       "unsafe_count": 0,
-      "unwrap_expect": 6
+      "unwrap_expect": 1
     },
     "crates/common/string_seams": {
       "files": 1,
@@ -5786,8 +5786,8 @@
       "files": 1,
       "panic": 0,
       "unimplemented_todo": 0,
-      "unsafe_count": 8,
-      "unwrap_expect": 4
+      "unsafe_count": 7,
+      "unwrap_expect": 0
     },
     "crates/common/wchar": {
       "files": 2,
@@ -5800,8 +5800,8 @@
       "files": 5,
       "panic": 0,
       "unimplemented_todo": 0,
-      "unsafe_count": 118,
-      "unwrap_expect": 30
+      "unsafe_count": 110,
+      "unwrap_expect": 19
     },
     "crates/contrib/auto_explain": {
       "files": 3,
@@ -5850,7 +5850,7 @@
       "panic": 0,
       "unimplemented_todo": 0,
       "unsafe_count": 9,
-      "unwrap_expect": 18
+      "unwrap_expect": 0
     },
     "crates/contrib/cube": {
       "files": 5,
@@ -5864,7 +5864,7 @@
       "panic": 1,
       "unimplemented_todo": 0,
       "unsafe_count": 28,
-      "unwrap_expect": 17
+      "unwrap_expect": 8
     },
     "crates/contrib/dict_int": {
       "files": 1,
@@ -5913,7 +5913,7 @@
       "panic": 2,
       "unimplemented_todo": 0,
       "unsafe_count": 79,
-      "unwrap_expect": 34
+      "unwrap_expect": 31
     },
     "crates/contrib/injection_points": {
       "files": 1,
@@ -5952,10 +5952,10 @@
     },
     "crates/contrib/ltree": {
       "files": 7,
-      "panic": 3,
+      "panic": 0,
       "unimplemented_todo": 0,
-      "unsafe_count": 57,
-      "unwrap_expect": 63
+      "unsafe_count": 56,
+      "unwrap_expect": 21
     },
     "crates/contrib/moddatetime": {
       "files": 1,
@@ -6060,14 +6060,14 @@
       "panic": 4,
       "unimplemented_todo": 0,
       "unsafe_count": 30,
-      "unwrap_expect": 29
+      "unwrap_expect": 25
     },
     "crates/contrib/pgoutput": {
       "files": 1,
       "panic": 5,
       "unimplemented_todo": 0,
       "unsafe_count": 11,
-      "unwrap_expect": 23
+      "unwrap_expect": 14
     },
     "crates/contrib/pgrowlocks": {
       "files": 1,
@@ -6102,14 +6102,14 @@
       "panic": 0,
       "unimplemented_todo": 0,
       "unsafe_count": 6,
-      "unwrap_expect": 7
+      "unwrap_expect": 5
     },
     "crates/contrib/postgres_fdw": {
       "files": 13,
-      "panic": 1,
+      "panic": 0,
       "unimplemented_todo": 0,
-      "unsafe_count": 30,
-      "unwrap_expect": 226
+      "unsafe_count": 29,
+      "unwrap_expect": 212
     },
     "crates/contrib/refint": {
       "files": 1,
@@ -6213,8 +6213,8 @@
       "files": 9,
       "panic": 1,
       "unimplemented_todo": 0,
-      "unsafe_count": 18,
-      "unwrap_expect": 34
+      "unsafe_count": 17,
+      "unwrap_expect": 5
     },
     "crates/gravity/backend/interp": {
       "files": 2,
@@ -6246,17 +6246,17 @@
     },
     "crates/gravity/decompose": {
       "files": 125,
-      "panic": 2,
+      "panic": 1,
       "unimplemented_todo": 0,
       "unsafe_count": 7,
-      "unwrap_expect": 416
+      "unwrap_expect": 309
     },
     "crates/gravity/deps": {
       "files": 1,
-      "panic": 1,
+      "panic": 0,
       "unimplemented_todo": 0,
       "unsafe_count": 0,
-      "unwrap_expect": 7
+      "unwrap_expect": 0
     },
     "crates/gravity/dict": {
       "files": 11,
@@ -6267,38 +6267,38 @@
     },
     "crates/gravity/driver": {
       "files": 66,
-      "panic": 7,
+      "panic": 6,
       "unimplemented_todo": 0,
-      "unsafe_count": 475,
-      "unwrap_expect": 198
+      "unsafe_count": 453,
+      "unwrap_expect": 45
     },
     "crates/gravity/exec": {
       "files": 176,
-      "panic": 8,
+      "panic": 3,
       "unimplemented_todo": 0,
-      "unsafe_count": 466,
-      "unwrap_expect": 478
+      "unsafe_count": 291,
+      "unwrap_expect": 144
     },
     "crates/gravity/expr": {
       "files": 54,
-      "panic": 5,
+      "panic": 2,
       "unimplemented_todo": 0,
-      "unsafe_count": 142,
-      "unwrap_expect": 138
+      "unsafe_count": 132,
+      "unwrap_expect": 121
     },
     "crates/gravity/fn": {
       "files": 58,
-      "panic": 5,
+      "panic": 4,
       "unimplemented_todo": 0,
-      "unsafe_count": 3507,
-      "unwrap_expect": 113
+      "unsafe_count": 3506,
+      "unwrap_expect": 66
     },
     "crates/gravity/hosts": {
       "files": 161,
-      "panic": 18,
+      "panic": 8,
       "unimplemented_todo": 0,
-      "unsafe_count": 313,
-      "unwrap_expect": 521
+      "unsafe_count": 296,
+      "unwrap_expect": 393
     },
     "crates/gravity/hosts_it": {
       "files": 1,
@@ -6312,14 +6312,14 @@
       "panic": 0,
       "unimplemented_todo": 0,
       "unsafe_count": 7,
-      "unwrap_expect": 21
+      "unwrap_expect": 20
     },
     "crates/gravity/kernels": {
       "files": 108,
-      "panic": 2,
+      "panic": 1,
       "unimplemented_todo": 0,
-      "unsafe_count": 1057,
-      "unwrap_expect": 66
+      "unsafe_count": 860,
+      "unwrap_expect": 20
     },
     "crates/gravity/lint": {
       "files": 2,
@@ -6333,14 +6333,14 @@
       "panic": 0,
       "unimplemented_todo": 0,
       "unsafe_count": 22,
-      "unwrap_expect": 48
+      "unwrap_expect": 46
     },
     "crates/gravity/lowerv4": {
       "files": 679,
-      "panic": 26,
+      "panic": 0,
       "unimplemented_todo": 0,
-      "unsafe_count": 455,
-      "unwrap_expect": 763
+      "unsafe_count": 309,
+      "unwrap_expect": 224
     },
     "crates/gravity/lowerv4_kinds": {
       "files": 1,
@@ -6388,29 +6388,29 @@
       "files": 39,
       "panic": 3,
       "unimplemented_todo": 0,
-      "unsafe_count": 67,
-      "unwrap_expect": 48
+      "unsafe_count": 66,
+      "unwrap_expect": 7
     },
     "crates/gravity/wire": {
       "files": 5,
       "panic": 0,
       "unimplemented_todo": 0,
       "unsafe_count": 11,
-      "unwrap_expect": 7
+      "unwrap_expect": 6
     },
     "crates/interfaces/pgclient": {
       "files": 5,
-      "panic": 4,
+      "panic": 0,
       "unimplemented_todo": 0,
-      "unsafe_count": 49,
-      "unwrap_expect": 135
+      "unsafe_count": 48,
+      "unwrap_expect": 8
     },
     "crates/pl/plpgsql": {
       "files": 10,
-      "panic": 9,
+      "panic": 6,
       "unimplemented_todo": 0,
-      "unsafe_count": 76,
-      "unwrap_expect": 210
+      "unsafe_count": 70,
+      "unwrap_expect": 112
     },
     "crates/port/crc32c": {
       "files": 5,
@@ -6522,14 +6522,14 @@
       "panic": 0,
       "unimplemented_todo": 0,
       "unsafe_count": 0,
-      "unwrap_expect": 11
+      "unwrap_expect": 8
     },
     "crates/tpde/disarm-gen": {
       "files": 6,
       "panic": 0,
       "unimplemented_todo": 0,
       "unsafe_count": 0,
-      "unwrap_expect": 82
+      "unwrap_expect": 50
     },
     "crates/tpde/elf-mapper": {
       "files": 4,
@@ -6543,7 +6543,7 @@
       "panic": 0,
       "unimplemented_todo": 0,
       "unsafe_count": 0,
-      "unwrap_expect": 19
+      "unwrap_expect": 18
     },
     "crates/tpde/fadec-gen": {
       "files": 7,
@@ -6589,10 +6589,10 @@
     },
     "crates/tpde/util": {
       "files": 12,
-      "panic": 6,
+      "panic": 0,
       "unimplemented_todo": 0,
-      "unsafe_count": 73,
-      "unwrap_expect": 43
+      "unsafe_count": 61,
+      "unwrap_expect": 13
     }
   },
   "description": "Static security/panic ratchet baseline. Per-crate counts of unsafe_count, unwrap_expect, panic, and unimplemented_todo in non-test Rust source under crates/. Only decreases are allowed without --update; see docs/security/ratchet.md.",
@@ -6608,9 +6608,9 @@
   "totals": {
     "crates": 942,
     "files": 4440,
-    "panic": 1333,
+    "panic": 1156,
     "unimplemented_todo": 0,
-    "unsafe_count": 20516,
-    "unwrap_expect": 19185
+    "unsafe_count": 19666,
+    "unwrap_expect": 14593
   }
 }
