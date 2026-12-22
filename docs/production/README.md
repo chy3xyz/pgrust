@@ -148,6 +148,35 @@ downloaded Linux artifacts; ignoring the documented `test_setup.sql`
 `no-extension/regress.so` fixture marker in the SQL policy gate. `nightly.yml`
 and the release/signing workflow still have no executed-run evidence here.
 
+## Phase 3 productization results (W57–W61, 2026-12-22)
+
+- **Release artifacts/profiles (W57):** Debian 12 Linux aarch64 fast-profile
+  full tarball (44.6 MB) validated byte-identically with 885-file SHA256SUMS;
+  release profile (161 s) and dist/fat-LTO (358 s) builds validated; max
+  GLIBC symbol version **2.34** across all; unpacked tarball fresh-container
+  live smoke PASS (initdb/server/psql/SQL/columnar/pgcrypto/EUC_KR/hstore);
+  real `docker build --profile release` PASS in 176 s with entrypoint/initdb/
+  client-tools/restart checks (`docs/release/release-artifact-validation.md`).
+- **Release CI hardening (W60):** `.github/workflows/release.yml` Linux builds
+  moved into digest-pinned Debian 12 `rust@sha256:a339861...` container with
+  fail-closed GLIBC<=2.34 check and unpacked tarball initdb/server/psql/SQL/
+  columnar live smoke (unprivileged user); macOS stays `macos-15`; PGDATA docs
+  corrected to pinned PG18 base (`/var/lib/postgresql/18/docker`, VOLUME
+  `/var/lib/postgresql`); hosted release workflow still not executed.
+- **Live observability (W58):** live pgrust healthcheck healthy; PromQL rules
+  `promtool 3.17.0` 39 rules valid; postgres_exporter 0.21.1 exposes
+  `pgrust_*` metrics with `pg_up 1` and zero user-query load errors; Prometheus
+  3.17 scrapes target and loads rules; watcher + aux bridge live mTLS validated
+  (`docs/production/observability-live-results.md`).
+- **psql compatibility (W59):** `-P/--pset`, `-F/-R/-z/-0`, `--csv`/CSV output,
+  `-w/--no-password` implemented; 68 unit + 25 integration tests pass;
+  21 output scenarios + 6 invalid-option scenarios byte-identical to official
+  PG18 psql (`docs/production/psql-pset-compat.md`).
+- **GitHub Actions:** Nightly run 51011190408 **all 8 jobs success** including
+  `proofs smoke` (`proofs::islegal_len1`), fuzzgen, crash-simulator, native
+  PG18 drills, workspace tests; all configured workflows now have green
+  hosted-run evidence except the tag-triggered `release.yml`.
+
 ## Follow-up workstreams (W13–W37)
 
 | ID | Deliverable |

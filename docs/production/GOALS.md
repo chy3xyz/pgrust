@@ -339,3 +339,21 @@ cargo-deny + cargo-audit), `macOS static gates` (50996223753, `macos-15`), and
 `Wasm gate` (50997429387). Remaining CI gaps: `nightly.yml` and the
 release/signing/SBOM workflow have not been executed yet; x86_64 performance
 soak/benchmark remain local Linux evidence only.
+
+
+## Phase 3 status (W57–W61, 2026-12-22)
+
+- Release artifacts, profiles (release/dist) and Docker image validated locally
+  on Linux aarch64 with GLIBC 2.34 ceiling; `release.yml` hardened to build
+  Linux in digest-pinned Debian 12 with full unpacked smoke (W60); hosted
+  release workflow still requires a tag ref execution.
+- Live observability stack validated end-to-end (healthcheck, promtool rules,
+  postgres_exporter, Prometheus scrape, watcher, aux bridge mTLS) in W58.
+- psql CLI compatibility extended in W59 (`-P`, separators, `--csv`, `-w`);
+  wrapped/old-ascii/unicode linestyle work continues in W61.
+- GitHub Actions: CI, Linux full regression (SQL policy + 510 isolation),
+  Linux live smoke, Supply chain, macOS static gates, Wasm gate, and Nightly
+  verification have green hosted-run evidence (latest nightly 51011190408).
+  Remaining: hosted release workflow, x86_64 release smoke, signing/notarization/
+  SBOM/provenance, 24-72h soak & memory floor, fsync/power-loss VM lab,
+  owner rulings for divergence policy.
