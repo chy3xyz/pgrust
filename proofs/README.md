@@ -169,7 +169,7 @@ One harness, by hand:
 ```sh
 cd proofs/utf8
 cargo kani -Z c-ffi --c-lib c/pg_wchar.c --c-lib c/pg_wchar_kernels.c \
-  --solver kissat --harness islegal_len1 --exact
+  --solver kissat --harness proofs::islegal_len1 --exact
 ```
 
 The exact flags for every harness are the `flags` column of `SUITE.tsv`;
