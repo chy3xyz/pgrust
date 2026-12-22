@@ -916,7 +916,7 @@ fn meta_listx_restores_expanded_and_unsupported_commands() {
     assert!(!r.out.contains("-[ RECORD 1 ]"), "{:?}", r);
     assert!(r.out.contains("List of databases"), "{:?}", r);
 
-    let r = run("\\e foo\n\\ef foo\n\\ev foo\n\\password foo\n\\z\n\\zx\n\\lo_foo\n\\lo_import\n\\crosstabview\n");
+    let r = run("\\e foo\n\\ef foo\n\\ev foo\n\\password foo\n\\dd foo\n\\dAc\n\\dl\n\\lo_foo\n\\lo_import\n\\crosstabview\n");
     assert_eq!(r.rc, 0, "{:?}", r);
     assert_eq!(r.out, "");
     assert_eq!(
@@ -925,8 +925,9 @@ fn meta_listx_restores_expanded_and_unsupported_commands() {
 \\ef: not supported by this psql port yet\n\
 \\ev: not supported by this psql port yet\n\
 \\password: not supported by this psql port yet\n\
-\\z: not supported by this psql port yet\n\
-\\zx: not supported by this psql port yet\n\
+\\dd: not supported by this psql port yet\n\
+\\dAc: not supported by this psql port yet\n\
+\\dl: not supported by this psql port yet\n\
 \\lo_foo: not supported by this psql port yet\n\
 \\lo_import: not supported by this psql port yet\n\
 \\crosstabview: not supported by this psql port yet\n"

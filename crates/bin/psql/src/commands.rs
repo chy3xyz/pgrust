@@ -56,6 +56,7 @@ fn scan_option_q(
     let mut out = String::new();
     let mut had_quote = false;
     let mut was_quoted = false;
+    let mut unterminated = false;
     // Counts trailing output bytes that came from unquoted text, mirroring
     // psqlscanslash.l's unquoted_option_chars for trailing-';' stripping.
     let mut unquoted_tail = 0usize;
@@ -69,6 +70,7 @@ fn scan_option_q(
                 was_quoted = true;
                 unquoted_tail = 0;
                 i += 1;
+                let mut closed = false;
                 while i < n {
                     let q = chars[i];
                     if q == '\'' {
@@ -78,6 +80,7 @@ fn scan_option_q(
                             continue;
                         }
                         i += 1;
+                        closed = true;
                         break;
                     } else if q == '\\' && i + 1 < n {
                         // C-style escapes inside single quotes.
@@ -96,6 +99,9 @@ fn scan_option_q(
                         i += 1;
                     }
                 }
+                if !closed {
+                    unterminated = true;
+                }
             }
             '"' => {
                 // Copied verbatim INCLUDING the quotes.
@@ -104,13 +110,18 @@ fn scan_option_q(
                 unquoted_tail = 0;
                 out.push('"');
                 i += 1;
+                let mut closed = false;
                 while i < n {
                     let q = chars[i];
                     out.push(q);
                     i += 1;
                     if q == '"' {
+                        closed = true;
                         break;
                     }
+                }
+                if !closed {
+                    unterminated = true;
                 }
             }
             ':' if i + 1 < n && (chars[i + 1].is_alphanumeric() || chars[i + 1] == '_') => {
@@ -136,6 +147,11 @@ fn scan_option_q(
                 i += 1;
             }
         }
+    }
+    if unterminated {
+        eprintln!("unterminated quoted string");
+        *rest = "";
+        return None;
     }
     if strip_semicolon {
         while unquoted_tail > 0 && out.ends_with(';') {
@@ -377,7 +393,11 @@ pub fn exec_meta(st: &mut PsqlState, line: &str, input: &mut InputStack, scan: &
             }
         }
     }
+    let mut double_tail: Option<String> = None;
     let chained = if whole_line {
+        None
+    } else if let Some(after) = opt_rest.strip_prefix("\\\\") {
+        double_tail = Some(after.to_string());
         None
     } else {
         opt_rest.strip_prefix('\\').map(|s| s.to_string())
@@ -385,7 +405,34 @@ pub fn exec_meta(st: &mut PsqlState, line: &str, input: &mut InputStack, scan: &
 
     dispatch(st, cmd, &opts, &opt_quoted, rest.trim_start(), input, scan);
 
-    if let Some(next) = chained {
+    if let Some(tail) = double_tail {
+        // psql_scan_slash_command_end eats a doubled backslash and returns to
+        // the main scanner, so any remaining text on the line is scanned as
+        // ordinary SQL/meta-command input.
+        if !tail.is_empty() {
+            let tail_vars = if conditional_active(st) {
+                st.vars.clone()
+            } else {
+                std::collections::HashMap::new()
+            };
+            for item in scan.scan_line(&tail, &tail_vars) {
+                match item {
+                    crate::lexer::ScanItem::Statement(q, ncopy) => {
+                        if conditional_active(st) {
+                            crate::send_query(st, &q, input, ncopy);
+                            scan.set_previous_query(q);
+                        }
+                    }
+                    crate::lexer::ScanItem::Backslash(rest2) => {
+                        exec_meta(st, &rest2, input, scan);
+                    }
+                }
+                if st.quit {
+                    break;
+                }
+            }
+        }
+    } else if let Some(next) = chained {
         if !next.is_empty() {
             exec_meta(st, &next, input, scan);
         }
@@ -402,7 +449,7 @@ fn on_off(b: bool) -> &'static str {
 
 /// ParseVariableBool (variables.c) without emitting its diagnostic, so CLI
 /// option parsing can attach psql's "psql: error:" prefix.
-fn parse_bool_value(v: &str) -> Option<bool> {
+pub(crate) fn parse_bool_value(v: &str) -> Option<bool> {
     // true/false/yes/no/on/off/1/0 and unique prefixes, case-insensitive.
     // "o" is not unique enough for on/off.
     let lower = v.to_ascii_lowercase();
@@ -2263,7 +2310,7 @@ fn cmd_unrestrict(st: &mut PsqlState, raw_rest: &str) {
 
 /// appendStringLiteralConn: append a SQL string literal, inserting the E
 /// prefix (and a separating space when needed) for backslashes.
-fn append_sql_string_literal(out: &mut String, s: &str) {
+pub(crate) fn append_sql_string_literal(out: &mut String, s: &str) {
     if s.contains('\\') {
         if out.chars().last().is_some_and(|c| c != ' ') {
             out.push(' ');
@@ -2789,6 +2836,17 @@ fn dispatch(
                         return;
                     }
                 }
+                if name == "ECHO_HIDDEN" {
+                    let valid =
+                        value.eq_ignore_ascii_case("noexec") || parse_bool_value(&value).is_some();
+                    if !valid {
+                        eprintln!(
+                            "unrecognized value \"{value}\" for \"ECHO_HIDDEN\"\nAvailable values are: on, off, noexec."
+                        );
+                        st.last_error = true;
+                        return;
+                    }
+                }
                 st.vars.insert(name, value);
             }
         },
@@ -2848,29 +2906,24 @@ fn dispatch(
             st.popt.expanded = save_expanded;
             match res {
                 Ok(()) => warn_extra_args(cmd, opts, 1),
-                Err(e) => {
-                    eprintln!("{e}");
+                Err(()) => {
                     st.last_error = true;
                 }
             }
         }
-        "d" | "d+" | "dt" | "dt+" | "di" | "di+" | "dv" | "dv+" | "ds" | "ds+" | "dn" | "dn+"
-        | "df" | "df+" => {
-            let plus = cmd.ends_with('+');
-            let base = cmd.trim_end_matches('+');
-            let pattern = opts.first().map(|s| s.as_str());
-            let r = match base {
-                "d" => describe::d_command(st, pattern, plus),
-                "dn" => describe::list_schemas(st, pattern, plus),
-                "df" => describe::list_functions(st, pattern, plus),
-                _ => {
-                    let kinds = &base[1..]; // t / i / v / s
-                    describe::list_relations(st, kinds, pattern, plus)
-                }
-            };
-            if let Err(e) = r {
-                eprintln!("{e}");
+        _ if cmd.starts_with('d') => match describe::exec_d(st, cmd, &opts) {
+            Ok(used) => warn_extra_args(cmd, &opts, used),
+            Err(()) => {
                 st.last_error = true;
+            }
+        },
+        "z" | "zS" | "zx" | "zSx" | "zxS" => {
+            let pattern = opts.first().map(|s| s.as_str());
+            match describe::z_command(st, cmd, pattern) {
+                Ok(()) => warn_extra_args(cmd, &opts, 1),
+                Err(()) => {
+                    st.last_error = true;
+                }
             }
         }
         "if" => cmd_if(st, opts, scan),
@@ -3151,7 +3204,7 @@ fn dispatch(
             eprintln!("\\{cmd}: not supported by this psql port yet");
             st.last_error = true;
         }
-        "e" | "edit" | "ef" | "ev" | "password" | "z" | "zS" | "zx" | "zSx" | "zxS" => {
+        "e" | "edit" | "ef" | "ev" | "password" => {
             eprintln!("\\{cmd}: not supported by this psql port yet");
             st.last_error = true;
         }

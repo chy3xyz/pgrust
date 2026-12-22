@@ -387,7 +387,11 @@ fn default_footer(nrows: usize) -> String {
 
 fn footers_with_default(t: &Table, opt: &PrintOptions) -> Option<Vec<String>> {
     if let Some(fs) = &t.footers {
-        Some(fs.clone())
+        if fs.is_empty() {
+            None
+        } else {
+            Some(fs.clone())
+        }
     } else if opt.default_footer {
         Some(vec![default_footer(t.cells.len())])
     } else {
@@ -1405,11 +1409,13 @@ fn print_aligned_vertical(
     }
     if !tuples_only {
         if let Some(fs) = &t.footers {
-            if border < 2 {
-                writeln!(out)?;
-            }
-            for f in fs {
-                writeln!(out, "{f}")?;
+            if !fs.is_empty() {
+                if border < 2 {
+                    writeln!(out)?;
+                }
+                for f in fs {
+                    writeln!(out, "{f}")?;
+                }
             }
         }
     }
@@ -1500,9 +1506,11 @@ fn print_unaligned_vertical(
     }
     if !opt.tuples_only {
         if let Some(fs) = &t.footers {
-            write!(out, "{recordsep}")?;
-            for f in fs {
-                write!(out, "{recordsep}{f}")?;
+            if !fs.is_empty() {
+                write!(out, "{recordsep}")?;
+                for f in fs {
+                    write!(out, "{recordsep}{f}")?;
+                }
             }
         }
     }
@@ -1761,7 +1769,9 @@ fn print_html_vertical(t: &Table, opt: &PrintOptions, out: &mut dyn Write) -> st
     out.write_all(b"</table>\n")?;
     if !opt.tuples_only {
         if let Some(fs) = &t.footers {
-            html_footer_block(fs, out)?;
+            if !fs.is_empty() {
+                html_footer_block(fs, out)?;
+            }
         }
     }
     out.write_all(b"\n")
@@ -1929,7 +1939,9 @@ fn print_asciidoc_vertical(
     out.write_all(b"|====\n")?;
     if !tuples_only {
         if let Some(fs) = &t.footers {
-            asciidoc_footer_block(fs, out)?;
+            if !fs.is_empty() {
+                asciidoc_footer_block(fs, out)?;
+            }
         }
     }
     Ok(())
@@ -2235,9 +2247,11 @@ fn print_latex_vertical(t: &Table, opt: &PrintOptions, out: &mut dyn Write) -> s
     out.write_all(b"\\end{tabular}\n\n\\noindent ")?;
     if !tuples_only {
         if let Some(fs) = &t.footers {
-            for f in fs {
-                latex_escaped_print(f, out)?;
-                out.write_all(b" \\\\\n")?;
+            if !fs.is_empty() {
+                for f in fs {
+                    latex_escaped_print(f, out)?;
+                    out.write_all(b" \\\\\n")?;
+                }
             }
         }
     }
@@ -2397,9 +2411,11 @@ fn print_troff_ms_vertical(
     out.write_all(b".TE\n.DS L\n")?;
     if !tuples_only {
         if let Some(fs) = &t.footers {
-            for f in fs {
-                troff_ms_escaped_print(f, out)?;
-                out.write_all(b"\n")?;
+            if !fs.is_empty() {
+                for f in fs {
+                    troff_ms_escaped_print(f, out)?;
+                    out.write_all(b"\n")?;
+                }
             }
         }
     }
