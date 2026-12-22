@@ -13,6 +13,12 @@ a pass claim and no expected outputs or test SQL were modified.
 > [`sql-regression-triage.md`](sql-regression-triage.md), which contains the
 > current 14-test triage, policy/dispositions, `euc_kr` build-profile finding,
 > `injection_points` staging note, and `sysviews`/parallel-aggregate status.
+>
+> **W49 Linux full-feature update (2026-12-22): 99 PASS / 13 FAIL of the same
+> 112 tests** on the Linux aarch64 `fast-profile` + `main_main/full` artifact:
+> `euc_kr` now **PASSES**, and the remaining 13 failures match the macOS
+> baseline with no new Linux-only failures. See
+> [`sql-regression-linux-full-results.md`](sql-regression-linux-full-results.md).
 
 ## Build and environment under test
 
