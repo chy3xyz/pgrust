@@ -1,0 +1,245 @@
+#!/usr/bin/env bash
+# Offline tests for scripts/replication/physical_failover_drill.sh (--tls-scram
+# option/dry-run/gating) and scripts/replication/ha_splitbrain_drill.sh
+# (gated split-brain/fencing option validation and --check dry-run).
+# Uses stub binaries and temporary directories; no server, connection, or
+# Docker image is required.
+set -euo pipefail
+
+SCRIPT_NAME=$(basename "$0")
+SCRIPT_DIR=$(cd -- "$(dirname -- "$0")" && pwd -P)
+PHYSICAL="$SCRIPT_DIR/physical_failover_drill.sh"
+SPLITBRAIN="$SCRIPT_DIR/ha_splitbrain_drill.sh"
+
+usage() {
+    cat <<'EOF'
+Usage: test_replication_drills.sh [--help]
+
+Run offline tests for scripts/replication/physical_failover_drill.sh and
+scripts/replication/ha_splitbrain_drill.sh (stub binaries, no server).
+Exit codes: 0 all tests passed, 1 failure, 2 usage error.
+EOF
+}
+
+if [ "${1:-}" = "--help" ] || [ "${1:-}" = "-h" ]; then
+    usage
+    exit 0
+fi
+if [ "$#" -gt 0 ]; then
+    printf '%s: error: unexpected argument: %s\n' "$SCRIPT_NAME" "$1" >&2
+    usage >&2
+    exit 2
+fi
+
+if [ ! -f "$PHYSICAL" ]; then
+    printf '%s: error: missing script: %s\n' "$SCRIPT_NAME" "$PHYSICAL" >&2
+    exit 1
+fi
+if [ ! -f "$SPLITBRAIN" ]; then
+    printf '%s: error: missing script: %s\n' "$SCRIPT_NAME" "$SPLITBRAIN" >&2
+    exit 1
+fi
+
+unset PG_BIN PGHOST PGPORT PGUSER PGDATABASE PGPASSWORD PGPASSFILE
+unset PGRUST_BIN_DIR PGRUST_POSTGRES PGRUST_PGSHAREDIR PGRUST_BIN
+unset PHYSICAL_REPLICA_FLAVOR REPL_PRIMARY_MODE REPL_WORK_DIR REPL_REPORT_FILE
+unset SB_WORK_DIR SB_REPORT_FILE SB_SCHEMA SB_TIMEOUT
+
+TMPROOT=$(mktemp -d "${TMPDIR:-/tmp}/pgrust-repl-drill-test.XXXXXX")
+trap 'rm -rf "$TMPROOT"' EXIT HUP INT TERM
+
+PG_BIN="$TMPROOT/pgbin"
+PGRUST_BIN="$TMPROOT/pgrustbin"
+WORK="$TMPROOT/work"
+mkdir -p "$PG_BIN" "$PGRUST_BIN/share" "$WORK"
+
+PASS=0
+FAIL=0
+
+ok() {
+    PASS=$((PASS + 1))
+    printf 'ok %d - %s\n' "$PASS" "$1"
+}
+
+not_ok() {
+    FAIL=$((FAIL + 1))
+    printf 'not ok - %s\n' "$1" >&2
+    if [ -n "${2:-}" ]; then
+        printf '%s\n' "$2" >&2
+    fi
+}
+
+for tool in psql postgres initdb pg_basebackup pg_verifybackup; do
+    cat > "$PG_BIN/$tool" <<'EOF'
+#!/usr/bin/env bash
+if [ "${1:-}" = "--version" ]; then
+    echo "stub-tool (PostgreSQL) 18.7"
+    exit 0
+fi
+echo "stub tool must not run live" >&2
+exit 1
+EOF
+    chmod +x "$PG_BIN/$tool"
+done
+cat > "$PGRUST_BIN/postgres" <<'EOF'
+#!/usr/bin/env bash
+if [ "${1:-}" = "--version" ]; then
+    echo "pgrust 0.4-beta (PostgreSQL 18.6 compatible)"
+    exit 0
+fi
+if [ "${1:-}" = "initdb" ]; then
+    echo "initdb (pgrust) 18.6"
+    exit 0
+fi
+echo "stub pgrust must not run live" >&2
+exit 1
+EOF
+chmod +x "$PGRUST_BIN/postgres"
+cat > "$PGRUST_BIN/initdb" <<'EOF'
+#!/usr/bin/env bash
+if [ "${1:-}" = "--version" ]; then
+    echo "initdb (pgrust) 18.6"
+    exit 0
+fi
+echo "stub pgrust initdb must not run live" >&2
+exit 1
+EOF
+chmod +x "$PGRUST_BIN/initdb"
+: > "$PGRUST_BIN/share/postgres.bki"
+
+OUT="$TMPROOT/out"
+ERR="$TMPROOT/err"
+
+run_expect() {
+    local expected_rc=$1 label=$2
+    shift 2
+    set +e
+    "$@" >"$OUT" 2>"$ERR"
+    local rc=$?
+    set -e
+    if [ "$rc" -ne "$expected_rc" ]; then
+        not_ok "$label (expected exit $expected_rc, got $rc)" "$(cat "$ERR")"
+        return 1
+    fi
+    return 0
+}
+
+# --- physical_failover_drill.sh ---------------------------------------------
+
+if run_expect 0 "physical --help" bash "$PHYSICAL" --help && grep -q -- '--tls-scram' "$OUT"; then
+    ok "physical_failover_drill --help documents --tls-scram"
+else
+    not_ok "physical_failover_drill --help"
+fi
+
+if run_expect 0 "physical --check pgrust" bash "$PHYSICAL" --check \
+    --pg-bin "$PG_BIN" --pgrust-bin "$PGRUST_BIN" --pgrust-share-dir "$PGRUST_BIN/share" \
+    --replica-flavor pgrust --primary-port 55602 --replica-port 55603 \
+    --work-dir "$WORK" && grep -q 'promotion: GATED' "$ERR" && grep -q 'tls: disabled' "$ERR"; then
+    ok "physical --check pgrust preserves default gated promotion and trust path"
+else
+    not_ok "physical --check pgrust" "$(cat "$ERR")"
+fi
+
+if run_expect 0 "physical --check pgrust --tls-scram" bash "$PHYSICAL" --check \
+    --pg-bin "$PG_BIN" --pgrust-bin "$PGRUST_BIN" --pgrust-share-dir "$PGRUST_BIN/share" \
+    --replica-flavor pgrust --tls-scram --primary-port 55612 --replica-port 55613 \
+    --work-dir "$WORK" && grep -q 'tls: enabled mode=self-signed-disposable auth=scram-sha-256 sslmode=verify-full' "$ERR"; then
+    ok "physical --check pgrust --tls-scram reports verify-full + scram dry-run"
+else
+    not_ok "physical --check pgrust --tls-scram" "$(cat "$ERR")"
+fi
+
+if run_expect 0 "physical --check native --tls-scram" bash "$PHYSICAL" --check \
+    --pg-bin "$PG_BIN" --replica-flavor native --tls-scram \
+    --primary-port 55622 --replica-port 55623 --work-dir "$WORK" && grep -q 'promotion: would run pg_promote' "$ERR"; then
+    ok "physical --check native --tls-scram keeps native reference promotion path"
+else
+    not_ok "physical --check native --tls-scram" "$(cat "$ERR")"
+fi
+
+if run_expect 2 "physical --tls-scram existing rejected" bash "$PHYSICAL" --check \
+    --pg-bin "$PG_BIN" --pgrust-bin "$PGRUST_BIN" --pgrust-share-dir "$PGRUST_BIN/share" \
+    --replica-flavor pgrust --tls-scram --primary-mode existing --work-dir "$WORK" \
+    && grep -q 'requires a disposable primary' "$ERR"; then
+    ok "physical --tls-scram rejects existing-primary mode without connecting"
+else
+    not_ok "physical --tls-scram existing validation" "$(cat "$ERR")"
+fi
+
+if run_expect 2 "physical invalid flavor rejected" bash "$PHYSICAL" --check \
+    --pg-bin "$PG_BIN" --replica-flavor bogus --work-dir "$WORK"; then
+    ok "physical invalid --replica-flavor exits 2"
+else
+    not_ok "physical invalid --replica-flavor"
+fi
+
+# --- ha_splitbrain_drill.sh -------------------------------------------------
+
+if run_expect 0 "ha_splitbrain --help" bash "$SPLITBRAIN" --help \
+    && grep -q -- '--experimental-split-brain' "$OUT"; then
+    ok "ha_splitbrain_drill --help documents the experimental gate"
+else
+    not_ok "ha_splitbrain_drill --help"
+fi
+
+if run_expect 0 "ha_splitbrain --check" bash "$SPLITBRAIN" --check \
+    --pg-bin "$PG_BIN" --pgrust-bin "$PGRUST_BIN" --pgrust-share-dir "$PGRUST_BIN/share" \
+    --old-primary-port 55632 --promoted-port 55633 --rebuilt-port 55634 --cascade-port 55635 \
+    --work-dir "$WORK" && grep -q 'experimental_split_brain=0' "$ERR"; then
+    ok "ha_splitbrain_drill --check validates stubs/ports without creating runs"
+else
+    not_ok "ha_splitbrain_drill --check" "$(cat "$ERR")"
+fi
+
+BEFORE_COUNT=$(find "$WORK" -mindepth 1 | wc -l | tr -d ' ')
+if run_expect 3 "ha_splitbrain default gate" bash "$SPLITBRAIN" \
+    --pg-bin "$PG_BIN" --pgrust-bin "$PGRUST_BIN" --pgrust-share-dir "$PGRUST_BIN/share" \
+    --work-dir "$WORK" && grep -q 'GATED' "$ERR"; then
+    AFTER_COUNT=$(find "$WORK" -mindepth 1 | wc -l | tr -d ' ')
+    if [ "$BEFORE_COUNT" = "$AFTER_COUNT" ]; then
+        ok "ha_splitbrain_drill live run without --experimental-split-brain exits 3 and creates no temp dirs"
+    else
+        not_ok "ha_splitbrain_drill gated run created temp artifacts"
+    fi
+else
+    not_ok "ha_splitbrain_drill default gate"
+fi
+
+if run_expect 2 "ha_splitbrain 5432 rejected" bash "$SPLITBRAIN" --check \
+    --pg-bin "$PG_BIN" --pgrust-bin "$PGRUST_BIN" --pgrust-share-dir "$PGRUST_BIN/share" \
+    --old-primary-port 5432 --work-dir "$WORK"; then
+    ok "ha_splitbrain_drill refuses 5432"
+else
+    not_ok "ha_splitbrain_drill 5432 rejection"
+fi
+
+if run_expect 2 "ha_splitbrain duplicate ports rejected" bash "$SPLITBRAIN" --check \
+    --pg-bin "$PG_BIN" --pgrust-bin "$PGRUST_BIN" --pgrust-share-dir "$PGRUST_BIN/share" \
+    --old-primary-port 55642 --promoted-port 55642 --work-dir "$WORK"; then
+    ok "ha_splitbrain_drill rejects duplicate ports"
+else
+    not_ok "ha_splitbrain_drill duplicate port rejection"
+fi
+
+if run_expect 2 "ha_splitbrain bad schema rejected" bash "$SPLITBRAIN" --check \
+    --pg-bin "$PG_BIN" --pgrust-bin "$PGRUST_BIN" --pgrust-share-dir "$PGRUST_BIN/share" \
+    --schema public --work-dir "$WORK"; then
+    ok "ha_splitbrain_drill refuses non-pgrust_drill_ schema"
+else
+    not_ok "ha_splitbrain_drill schema guard"
+fi
+
+if run_expect 2 "ha_splitbrain bad load batch rejected" bash "$SPLITBRAIN" --check \
+    --pg-bin "$PG_BIN" --pgrust-bin "$PGRUST_BIN" --pgrust-share-dir "$PGRUST_BIN/share" \
+    --load-batch 0 --work-dir "$WORK"; then
+    ok "ha_splitbrain_drill validates --load-batch"
+else
+    not_ok "ha_splitbrain_drill --load-batch validation"
+fi
+
+printf '\n%s: %d passed, %d failed\n' "$SCRIPT_NAME" "$PASS" "$FAIL"
+if [ "$FAIL" -ne 0 ]; then
+    exit 1
+fi
+exit 0
