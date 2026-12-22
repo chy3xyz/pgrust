@@ -858,3 +858,31 @@ soak/benchmark remain local Linux evidence only.
   Wasm 51168254452 **success** (715c3e7949), quality-gates 51167866738
   **success** (loom+shuttle, Miri 27, Docker ASan/TSan + pagepool TSan,
   29de7665a1; only wasm32 sysconf cast differs in 715c3e7949).
+
+### Release dry-run workflow (W137, 2026-12-23)
+
+- **New `.github/workflows/release-dry-run.yml`:** opt-in branch
+  `workflow_dispatch` dry-run (existing tag fail-closed `release.yml`
+  unchanged) that mirrors release preflight (compiled `PGRUST_VERSION`, no tag
+  lookup/creation), pinned cargo-deny 0.22.3 + cargo-audit 0.23.0 + required
+  cargo-cyclonedx 0.5.10 source SBOM, Linux x86_64 dist build of all six
+  binaries inside the digest-pinned Debian 12 rust container with fail-closed
+  `<= GLIBC_2.34` check, optional `include_macos` ad-hoc-only macOS arm64
+  build, packaging via `build_release.sh`, unpacked smoke via new shared
+  `scripts/release/smoke_release_tarball.sh`, and deterministic
+  `assemble_release_assets.sh` + `--verify-only` + aggregate checksum checks
+  in a `contents: read`-only job uploading `release-dry-run-bundle` and
+  `release-dry-run-report`. No secrets, no signing/notarization, no
+  attestation, no `contents: write`, no GitHub Release, no Docker publish.
+- **Local validation:** `ruby -ryaml` + `actionlint` clean on all workflows;
+  extracted `run:` blocks `bash -n` clean (dry-run 28, release 31); shellcheck
+  0.12.0 clean on `scripts/release/**`; `test_assemble_release_assets.sh`,
+  `smoke_release_tarball.sh --help`, and `test_preflight_upgrade.sh` PASS;
+  clean throwaway-git fixture `build_release.sh` byte-identical rerun (six
+  binaries, `dirty: false`) + assembler/`--verify-only`/checksum PASS;
+  `verify-all.sh --lane {script-lint,doc-paths,security-ratchet}` PASS.
+- **Remaining:** hosted dry-run dispatch/evidence is unexecuted; dry-run
+  output is evidence only and does not replace tag-triggered
+  `release.yml` draft creation, macOS Developer ID signing/notarization,
+  SLSA provenance attestation/verification, container SBOM/provenance,
+  Docker publish/digest recording, or Action SHA pinning.

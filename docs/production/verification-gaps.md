@@ -217,7 +217,10 @@ verify. It is not a verification pass.
   must still fail. Remaining: `pg_checksums` does not verify columnar format
   CRCs and does not detect v0.3 columnar segment files (v0.3 requires
   dump/restore); no pgrust/native WAL cross-verification/replay drill; hosted
-  release workflow/preflight with packaged binaries still unexecuted.
+  release workflow/preflight with packaged binaries still unexecuted (W137
+  added `.github/workflows/release-dry-run.yml` branch dry-run path and shared
+  `scripts/release/smoke_release_tarball.sh`, locally validated only; first
+  hosted dry-run and tag-triggered runs remain pending).
 - W126 update: added experimental `--source-guc NAME=VALUE` to
   `scripts/ops/pitr_drill.sh` (requires `--experimental-pgrust`, validated
   no-whitespace NAME=VALUE, applied via PGOPTIONS to source psql sessions only,

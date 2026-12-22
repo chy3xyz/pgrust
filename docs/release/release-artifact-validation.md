@@ -606,3 +606,89 @@ PGDATA` (no Dockerfile runtime ENV change). Updated `Dockerfile` comment,
   (or equivalent) verification.
 - Pinned/versioned build package set inside the Linux container and broader
   PGO/tuned/macOS-x86_64/universal artifact gaps (unchanged from §6).
+
+## 8. Hosted release dry-run workflow (W137, 2026-12-23)
+
+`release.yml` still cannot be exercised end-to-end without a `v*` tag ref
+(fail-closed preflight), and macOS signing/notarization plus provenance
+attestation remain open. W137 adds an opt-in, least-privilege branch
+`workflow_dispatch` validation path so release packaging/SBOM/assembly changes
+can be exercised hosted before a tag exists:
+
+- New `.github/workflows/release-dry-run.yml` (existing `release.yml` left
+  unchanged/fail-closed). Trigger: `workflow_dispatch` only; top-level
+  `permissions: contents: read`; optional boolean input `include_macos`
+  (default `false`). No secrets are referenced.
+- New shared smoke runner `scripts/release/smoke_release_tarball.sh` mirroring
+  the release workflow's unpacked-tarball smoke (sidecar/in-tarball checksums,
+  layout/docs/`BUILD_INFO.json`, six-binary `--version`/`--help`, fresh-cluster
+  `pg_controldata`/`pg_checksums`, live `initdb` → server → `psql`
+  version/SQL/columnar smoke with cleanup, bounded `pg_waldump` first-record
+  and `--stats --limit 25`, root→`runuser -u pgrust` handling on Linux).
+- Jobs/steps:
+  1. `preflight`: requires `workflow_dispatch` + clean checkout; derives
+     `version` from compiled `PGRUST_VERSION` (no tag lookup/creation; metadata
+     tag `v<version>` is a placeholder); `bash -n` + `--help` on release
+     scripts; offline `test_assemble_release_assets.sh`; `proofs-manifest`.
+  2. `supply-chain`: same cargo-deny 0.22.3 + cargo-audit 0.23.0 + required
+     `cargo-cyclonedx 0.5.10` source SBOM path as `release.yml`; uploads
+     `source-sbom`.
+  3. `build-linux` (x86_64): digest-pinned Debian 12
+     `rust@sha256:a339861...` container, pinned Rust 1.96.0, dist-profile
+     `main_main/full` build of all six binaries, fail-closed `<= GLIBC_2.34`
+     `objdump -T` check, `build_release.sh` packaging, smoke script; uploads
+     `release-linux-x86_64`.
+  4. `build-macos` (optional): same dist build/package/smoke on `macos-15`;
+     explicitly skips and does not fake Developer ID signing/notarization
+     (ad-hoc only, no Apple secrets); uploads `release-macos-arm64`.
+  5. `dry-run-bundle`: downloads platform artifacts + `source-sbom`, runs
+     `assemble_release_assets.sh` then `--verify-only`, checks aggregate
+     `SHA256SUMS`, rejects any signature/attestation files, writes
+     `release-dry-run-report` (explicit dry-run disclaimer + metadata JSON),
+     uploads `release-dry-run-bundle`/`release-dry-run-report` (14-day
+     retention).
+- Safety boundary: no `contents: write`, no `id-token: write`/`attestations:
+  write`, no `gh release create`, no `attest-build-provenance`, no
+  `gh attestation verify`, no signing/notarization, no Docker publish. Output
+  is dry-run evidence only and does **not** replace the tag-triggered
+  `release.yml` draft-release/attestation gate.
+
+Local validation performed (macOS host, no hosted dispatch, no tags created):
+
+- `ruby -ryaml` parse of all `.github/workflows/*.yml` and `actionlint
+  .github/workflows/*.yml`: PASS (actionlint caught one SC2337 `find | grep -q`
+  pipe race, fixed to capture output).
+- Extracted `run:` blocks: `release-dry-run.yml` 28 blocks and `release.yml`
+  31 blocks all `bash -n` clean.
+- `shellcheck 0.12.0 scripts/release/smoke_release_tarball.sh` and the other
+  release scripts: clean; `scripts/release/test_assemble_release_assets.sh`:
+  `test_assemble_release_assets: OK`; `scripts/release/smoke_release_tarball.sh
+  --help` OK; `scripts/ops/test_preflight_upgrade.sh`: all preflight
+  `PGRUST_FORMAT`/CRC tests passed.
+- Local fixture packaging/assembly (clean throwaway git repo with copied
+  `README.md`/`LICENSE`/`NOTICE`/release scripts and fixture executable
+  six-binary `bin/` + `share/{postgres.bki,timezone,extension}`): two
+  `build_release.sh` runs produced a byte-identical
+  `pgrust-0.4-beta-linux-x86_64.tar.gz` (fixture SHA-256
+  `ed2c00651948b68d5c66fa323f70ab866fe55bedca2a0abbfd4fc7ec97be8887`,
+  `dirty: false`, all six binaries including `bin/pg_waldump` present);
+  `assemble_release_assets.sh` + `--verify-only` + `shasum -a 256 -c
+  SHA256SUMS` passed against a fixture `Cargo.lock` + CycloneDX SBOM
+  (`LOCAL_FIXTURE_PACKAGING_ASSEMBLY_OK`). This is fixture evidence only: it
+  does not build real binaries or run the live server smoke.
+- Local verifier lanes: `scripts/ci/verify-all.sh --lane script-lint`
+  PASS (`bash -n` 107 scripts, shellcheck 31 scoped scripts, workflow YAML
+  parse 10 files + actionlint, py_compile 116 Python files);
+  `--lane doc-paths` PASS (74 files, 3841 citations, 0 missing);
+  `--lane security-ratchet` PASS (4451 files / 945 crates,
+  `unsafe=14076`, `unwrap_expect=13968`, `panic=1130`, no increase).
+- Not performed locally: full dist build or hosted dry-run dispatch, real
+  unpacked live smoke against freshly built x86_64 binaries, macOS build/smoke,
+  or tag-triggered `release.yml`/attestation verification.
+
+Remaining TODO after W137: dispatch `release-dry-run.yml` on a branch and
+record the run URL + `release-dry-run-report`/bundle artifacts; then perform
+the first hosted draft tag run of `release.yml` including macOS
+signing/notarization (still unimplemented), provenance attestation/verification,
+container SBOM/provenance, Docker publishing/digest recording, and remaining
+Action SHA pinning.
