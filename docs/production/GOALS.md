@@ -1124,3 +1124,47 @@ Details: `docs/production/soak-linux-results.md` (“W133 24h Linux soak
   new offline `scripts/soak/test_soak_long.sh` (71 checks) + `soak_report.py
   --self-test` wired into `verify-all.sh --lane script-dry-runs`; docs add
   `caffeinate` wake-lock/OrbStack sleep guidance.
+
+### Item 6 follow-up W139–W141 (2026-12-23)
+
+- **W139 clean wake-locked 24h soak:** old W133 5k soak preserved under
+  `w133-soak/out-24h-gap-tainted/` (last evidence ~0.9798 MB/conn, 0 errors,
+  terminated by OrbStack VM sleep, no summary). Rebuilt fast-profile artifact
+  from b3fefa20a3 (postgres SHA-256 `32f380d9...`) and started detached clean
+  5k-idle 24h run `w139-soak-24h-clean` (`317d111a...`) with host
+  `caffeinate -dimsu -t 120000` (PID 23344, pmset assertions active), output
+  `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w139-soak/out-24h-clean/`.
+  Early 23 min: 47 samples, 5000 conns/5049 threads, 0 errors/timeouts/cancels/
+  sampler/server errors, `max_gap_s=30 missed_intervals~0`, latest **0.9718 /
+  0.9738 MB/conn**, checkpoints 900s `pass=true` 0.9775 and 1200s `pass=true`
+  0.9774 (300/600s transient FAIL 1.0044/0.9986); expected completion
+  ~2026-12-23T23:02Z. Hardened `soak_long.sh`/`linux_container_soak.sh` and
+  wired 71-check `test_soak_long.sh` into `script-dry-runs`; w139 worktree must
+  be kept until the container completes/collects.
+- **W141 PITR multi-timeline/archive corruption:** `pitr_drill.sh` gained
+  `--target-timeline latest|N`, `--expect-timeline`, `--after-promote-sql`,
+  `--promote-archive`; self-PITR live-validated timeline 1->2->3 multi-
+  promotion/history from one base backup plus corrupt `.pgrc` part, truncated/
+  garbage WAL, and missing timeline-history negatives (all exit 1); 58 offline
+  tests; default gate `PASS_WITH_SKIPS`/exit 3; experimental PASS 4/0/0 (43 s).
+- **W140 synchronous replication live verification/hardening:**
+  `SyncRepWaitForLSN`/config/candidates/waiter release are live-functional
+  (not no-op). New `sync_replication_drill.sh` live PASS: invalid
+  `synchronous_standby_names` rejected, FIRST/ANY priority/quorum sync state,
+  commit wait `IPC/SyncRep` when standby paused/killed, fallback to next
+  candidate, `on` vs `remote_apply` replay semantics, cancel warning, dead
+  standby blocks sync commit until `local`/cancel, promotion timeline 1->2
+  preserves acked rows, inherited standby names block new writes until cleared.
+  Native PG18.7 primary -> pgrust sync standby PASS; 19 replication offline
+  tests + syncrep 10 lib tests pass; fixed stale "syncrep unported" comments
+  and re-armed `ANNOUNCE_NEXT_TAKEOVER` on walsender thread reuse with unit
+  test. Remaining: fencing/quorum manager/auto-failover, partitions/power-loss/
+  soak/high-load, TLS+SCRAM sync, x86_64/release, hosted CI for new drill.
+- **Hosted experiments/release path:** experimental live drills run
+  51173102611 on c6ab4aca7a **success** (self-PITR + replication TLS/SCRAM
+  promotion + split-brain). Release dry-run run 51184393648 on 4dc442e2ae
+  **success** (all five jobs incl. Linux x86_64 dist six-binary build, glibc
+  <=2.34, packaging, smoke, SBOM/audit, bundle assemble/verify). Workflow bugs
+  fixed in both release workflows (container bash shell default, ldd|head
+  SIGPIPE, git safe.directory); a fresh dry-run on the final commit is
+  dispatched after this merge.
