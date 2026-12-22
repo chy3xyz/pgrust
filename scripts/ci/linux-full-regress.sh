@@ -930,8 +930,11 @@ sql_policy_summary() {
     done
     for f in "$sql_dir"/*/server.log; do
         [ -f "$f" ] || continue
+        # Documented test_setup.sql fixture limitation: pgrust has no C
+        # extension ABI, so the intentional absent regress.so helper probe is
+        # expected once per batch and is not a new error marker.
         grep -n -E 'FATAL:|panic|leader_tls|gravity: refused|could not access file' "$f" 2>/dev/null | \
-            grep -v -E 'terminating connection due to administrator command' >> "$markers_file" || true
+            grep -v -E 'terminating connection due to administrator command|could not access file "[^"]*/no-extension/regress\.so": No such file or directory' >> "$markers_file" || true
     done
     for f in "$sql_dir"/*/run.out; do
         [ -f "$f" ] || continue
