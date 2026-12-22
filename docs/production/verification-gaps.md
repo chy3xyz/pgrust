@@ -56,6 +56,28 @@ verify. It is not a verification pass.
   `docs/production/fault-injection-pgrust-results.md` ("W102 follow-up") and
   `docs/production/fault-injection-lab.md` §3.3. Live pgrust `eio` rerun on a
   fresh Linux fast-profile artifact remains open.
+- W109 update: fixed the privileged `eio` harness restore/remount path and
+  post-EIO crash-restart timing in `scripts/ops/fault_injection_drill.sh`
+  (retry/lazy unmount only after `/proc` holder drain, `dmsetup suspend
+  --nolockfs --noflush`, mount retry + offline `e2fsck` last resort, preserved
+  `helper.log`, bounded settle window before declaring a server alive, pgrust
+  assertion for nonzero supervisor exit + typed `postmaster.pid` EROFS/EIO
+  FATAL). Built a fresh Linux arm64 fast-profile artifact of `7b966c5883`
+  outside the repo (`/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w109-current/`)
+  and live-reran in privileged Docker: native PG18.7 `eio` **PASS** (rc=134,
+  rows 1,3); pgrust `eio` **PASS** (backend signal 6, supervisor crash-restart
+  -> `FATAL: could not remove old lock file "postmaster.pid": Read-only file
+  system`, supervisor rc=1, restored + recovered rows 1,3); pgrust
+  `wal_truncate` **PASS** (PANIC + controlled signal 6, no Rust panic text,
+  rc=1); helper lazy-unmount fallback self-test PASS. Honest caveat: the live
+  EIO FATAL is the pre-existing `CreateDataDirLockFile` stale-lock removal path
+  (fires before W102's strict readiness/status writes; old W101 artifact gives
+  the same result with the settle harness), so W102
+  `AddToDataDirLockFileStrict` remains unit-tested rather than separately
+  live-hit. Still open: `fsync`/power loss, pgrust `checkpoint_interrupt` hook,
+  release/x86_64 live runs, crash artifacts. See the W109 sections in
+  `docs/production/fault-injection-pgrust-results.md` and
+  `docs/production/fault-injection-lab.md`.
 - W101 update: re-ran live Linux aarch64 validation on a fresh fast-profile
   artifact of `4fc1e7f8a9`. Closed: W96 `wal_truncate`/`wal_corruption` replay
   (no Rust panic/double-panic text; controlled signal 6 on PANIC; plus

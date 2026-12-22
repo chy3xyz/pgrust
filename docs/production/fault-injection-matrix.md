@@ -7,9 +7,13 @@ and experimental; the original macOS dev-build run is recorded in
 W44 added real Linux privileged-container `enospc` and `eio` drills (native
 PG18 7 PASS / 0 FAIL / 1 SKIP with privileged lab tools; pgrust Linux
 fast-profile 6 PASS / 0 FAIL / 2 SKIP — still experimental); see
-`docs/production/fault-injection-lab.md`. pgrust results are **not production
-evidence**; `fsync`/true power-loss, pgrust pending-checkpoint interruption,
-release/x86_64 builds, and crash artifacts remain **NEEDS-VERIFICATION**.
+`docs/production/fault-injection-lab.md`. W109 fixed the EIO harness
+restore/settle path and live-reran `eio` on a current pgrust fast-profile
+artifact and native PG18.7 (both PASS; pgrust crash supervisor now observed
+exiting rc=1 with typed `postmaster.pid` EROFS FATAL, recovering rows 1,3).
+pgrust results are **not production evidence**; `fsync`/true power-loss, pgrust
+pending-checkpoint interruption, release/x86_64 builds, and crash artifacts
+remain **NEEDS-VERIFICATION**.
 
 Related: `docs/production/GOALS.md` (G1), `scripts/ops/fault_injection_drill.sh`,
 `docs/production/fault-injection-lab.md`,
@@ -48,7 +52,7 @@ When run as root (the default `postgres:18` container user), it re-execs as the
 | `wal_corruption` | Same checkpoint/seeded cluster, crash, overwrite 64 bytes inside the post-checkpoint WAL stream (`checkpoint offset + 2000`), restart. | Either startup exits nonzero with a WAL checksum/magic/record error (accepted), or startup succeeds only if the log reports `incorrect resource manager data checksum in record ...` (or equivalent WAL corruption error) and the table contains only the pre-checkpoint seed (`count=1`, post-checkpoint transaction invisible; `id=2` absent). Starting with the full post-checkpoint transaction or without a corruption report is a FAIL. | On PG18.7, non-checkpoint WAL record corruption is detected, logged, and redo stops; the server can then start from the pre-corruption state (data after the corrupted record is lost). This is detection + safe non-visibility of the incomplete transaction, not full recovery of the damaged WAL. |
 | `checkpoint_interrupt` | Seed/checkpoint, commit 499 more rows, open an uncommitted row `9999`, `SIGSTOP` the checkpointer child, issue `CHECKPOINT` asynchronously, verify the request is pending and no new checkpoint starts/completes while frozen, then `SIGKILL` the postmaster and all children (including the stopped checkpointer). Restart. | Checkpointer observed in stopped state `T`; pending `CHECKPOINT` does not complete before the crash; all children die; restart recovers exactly 500 committed rows and zero uncommitted rows (`9999` absent); crash-recovery log present. Invariant: committed not lost, uncommitted not visible across an interrupted pending checkpoint. | Deterministic pending-checkpoint interruption (freeze checkpointer before the checkpoint runs), not a mid-write crash or fsync failure. |
 | `enospc` | Fill a dedicated 64 MB (48–1024 MB) tmpfs to real ENOSPC: seed committed row + CHECKPOINT, fill with `dd` until ENOSPC, large write tx, temp/sort query, partially-fitting atomic tx with 256 KB headroom, free filler, restart and verify+commit. Auto-mounts tmpfs when run as root in a privileged container (or `--enospc-dir` pre-mounted); explicit SKIP when no small mount is available. | Fill hits ENOSPC; failed tx reports space error and is not committed/visible; temp sort fails cleanly; small row in an atomic tx rolls back when the following insert hits ENOSPC; server stays up or is recovered on restart; committed rows survive with no corruption/WAL errors; post-free commit survives. See `fault-injection-lab.md` for real native PG18 and pgrust PASS evidence. | Privileged/root or pre-mounted small tmpfs needed; unprivileged `postgres:18 --network none` stays explicit SKIP. |
-| `eio` | Privileged loop-backed ext4 over dm-linear; switch dm target to `error` while running, fail `BEGIN; INSERT; COMMIT` with EIO/PANIC, stop/restore linear+remount, restart and verify. Auto-provisioned as root with `dmsetup`/`losetup`/`mkfs.ext4`; explicit SKIP otherwise. | Injected EIO fails the transaction nonzero with EIO/read-only/PANIC evidence; failed row not committed; server may abort (PG18 postmaster rc=134; pgrust W44 backend Rust panic with supervisor alive but unqueryable; W102 makes postmaster.pid EROFS/EIO readiness updates FATAL and Recheck EROFS/EIO invalid, static/unit tested, live rerun pending); after restoring linear+remount restart recovers only the committed row and a post-recovery commit succeeds. Real PASS evidence for native PG18 and experimental pgrust in `fault-injection-lab.md`. | Static whole-device dm-error, not timed/flaky/torn writes; ext4 remounts read-only; dm-flakey/dm-flonum unavailable in Docker Desktop container. Never run concurrently against one Docker VM. |
+| `eio` | Privileged loop-backed ext4 over dm-linear; switch dm target to `error` while running, fail `BEGIN; INSERT; COMMIT` with EIO/PANIC, stop/restore linear+remount, restart and verify. Auto-provisioned as root with `dmsetup`/`losetup`/`mkfs.ext4`; explicit SKIP otherwise. W109 restore retries/lazily unmounts after holder drain, uses `dmsetup suspend --nolockfs --noflush`, and keeps `helper.log`; mode waits a bounded settle window for crash-restart before declaring a server alive. | Injected EIO fails the transaction nonzero with EIO/read-only/PANIC evidence; failed row not committed; server abort/crash-restart must settle (PG18 postmaster rc=134; pgrust W109 current artifact: backend signal 6, supervisor crash-restart, typed `FATAL: could not remove old lock file "postmaster.pid": Read-only file system`, supervisor rc=1; harness asserts nonzero exit + typed postmaster.pid EROFS/EIO FATAL for pgrust). W102 also adds strict readiness/write FATAL + Recheck EROFS/EIO invalid (unit-tested; live EIO hits the pre-existing stale-lock removal FATAL first, so strict write path is not separately live-distinguished). After restore/remount restart recovers only committed row 1, failed row 2 absent, post-recovery row 3 committed (final rows 1,3). Live PASS for native PG18.7 and pgrust `7b966c5883` in `fault-injection-lab.md` / `fault-injection-pgrust-results.md`. | Static whole-device dm-error, not timed/flaky/torn writes; ext4 remounts read-only; dm-flakey/dm-flonum unavailable in Docker Desktop container. Never run concurrently against one Docker VM. |
 | `fsync` | Explicit SKIP. | No PASS recorded. | Requires dm-flakey `drop_writes`/`error_writes`, dm-flonum/torn-write injection, syscall fsync error injection, or a dedicated VM/hardware power-cut harness; lab plan and probe results in `fault-injection-lab.md`. |
 
 ## 3. Validated local results (native PostgreSQL 18)
@@ -172,6 +176,31 @@ staged share env; omit native psql `-w` and name the uncommitted session via
 (5 PASS, 3 SKIP, exit 0). Pgrust-specific differences are catalogued in the
 results document; these remains experimental characterization only.
 
+W109 follow-up (2026-12-23, **live harness fix + live rerun**): fixed the
+privileged `eio` restore/remount and post-EIO timing. `restore_linear` now
+retries `umount`, falls back to `umount -l` only after `/proc` holders drain,
+uses `dmsetup suspend --nolockfs --noflush` (avoids EROFS from default
+`freeze_bdev` on emergency-ro ext4), retries mount with offline `e2fsck -fy`
+as last resort, and preserves `helper.log`. `mode_eio` now waits a bounded
+settle window (`FAULT_DRILL_EIO_SETTLE_SECS`, default 10 s) for crash-restart
+instead of immediately SIGINT-stopping the pgrust crash supervisor, and for
+pgrust asserts nonzero supervisor exit plus typed FATAL on `postmaster.pid`
+EROFS/EIO. Live results on a fresh fast-profile artifact of `7b966c5883`
+(artifact outside repo at
+`/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w109-current/`): native PG18.7
+`eio` PASS (rc=134, rows 1,3), pgrust `eio` PASS (backend signal 6; supervisor
+reinitialized -> `FATAL: could not remove old lock file "postmaster.pid":
+Read-only file system`, rc=1; restored and recovered rows 1,3), pgrust
+`wal_truncate` PASS (PANIC + controlled signal 6, no Rust panic text, rc=1).
+Honest caveat: the live EIO FATAL is the pre-existing
+`CreateDataDirLockFile` stale-lock removal path (it fires before W102's strict
+readiness/status writes); replaying the old W101 artifact with the settle-window
+harness gives the same FATAL/rc=1, so W101's "supervisor alive" was a harness
+SIGINT race. W102 `AddToDataDirLockFileStrict` remains unit-tested rather than
+separately live-hit. Details in
+`docs/production/fault-injection-pgrust-results.md` ("W109 follow-up") and
+`docs/production/fault-injection-lab.md` §3.3.
+
 ## 5. How to run
 
 ### CI / nightly and local Docker
@@ -267,9 +296,13 @@ announcement, executor boundary, postmaster main-thread, and lifetime-thread
 paths in code with offline unit tests (see §4 W96 and
 `docs/production/fault-injection-pgrust-results.md`); W102 addressed the
 read-only/EIO `postmaster.pid` fail-fast and recheck paths with offline unit
-tests (see §4 W102 and `docs/production/fault-injection-lab.md` §3.3). Live
-confirmation on a current artifact is still pending. pgrust production
-readiness for G1 remains open.
+tests (see §4 W102 and `docs/production/fault-injection-lab.md` §3.3). W109
+live-replayed `eio` on current `7b966c5883`: the crash-restart fail-fast path
+produced typed `FATAL: could not remove old lock file "postmaster.pid":
+Read-only file system` with supervisor rc=1 and recovered rows 1,3 after
+restore; the stricter `AddToDataDirLockFileStrict` readiness-write path itself
+still lacks a separately distinguished live hit. pgrust production readiness
+for G1 remains open.
 
 ## 7. Open gaps and recommendations
 

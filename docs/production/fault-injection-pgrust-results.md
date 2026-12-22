@@ -373,8 +373,180 @@ lifecycle/shutdown witnesses); `postmaster --tests` passed (crash_restart 2,
 crash_signals 6, lifecycle 2, startup_failure 2); clippy `--all-targets
 --no-deps -- -D warnings`, `cargo fmt`, `cargo metadata --locked --no-deps`,
 `security_ratchet.py --check`, `git diff --check`, and doc-path check passed.
-No live Linux `eio` rerun was performed; confirming the FATAL/supervisor-exit
-behavior on a fresh fast-profile artifact remains open.
+No live Linux `eio` rerun was performed for W102 itself; W109 below later
+replayed `eio` live on a current artifact (typed `postmaster.pid` EROFS FATAL
+came from the pre-existing stale-lock removal path; see the W109 caveat).
+
+## W109 follow-up (2026-12-23): live privileged EIO and harness restore fix
+
+Status: **live Linux aarch64 validation of `eio` (and `wal_truncate`) on a
+fresh fast-profile artifact of checkout `7b966c58834018b9e05960e437bdecd7b2ed7183`**
+(includes W96/W102), plus a native PostgreSQL 18.7 reference `eio` rerun. This
+remains experimental pgrust evidence, not production evidence. W109 also fixed
+the harness restore/timing issues behind the W101 EIO failure and confirmed
+the crash-restart fail-fast behavior leading to typed FATAL on `postmaster.pid`
+EROFS with nonzero supervisor exit.
+
+### Artifact and environment
+
+| Item | Value |
+|---|---|
+| Date (UTC) | 2026-12-22T18:00Z–18:02Z (local 2026-12-23) |
+| Worktree / commit | `/Users/nx3/ws_outrepo/pgrust-wt/w109-eio-harness` at `7b966c58834018b9e05960e437bdecd7b2ed7183` (branch `swarm/w109-eio-harness`) |
+| Build image | `rust:1.96-bookworm` (`sha256:a339861ae23e9abb272cea45dfafde21760d2ce6577a70f8a926153677902663`), Linux `7.2.12-orbstack-00394-gbecdd6130068` aarch64 |
+| Build command | `cargo build --locked --offline --profile fast-profile -p main_main -p initdb -p psql -j 12` (build deps `build-essential pkg-config libre2-dev libssl-dev python3 procps ca-certificates curl openssl`; host `~/.cargo` bind-mounted read-only as `CARGO_HOME`, target outside repo) |
+| Build result | **PASS**, `BUILD_RC=0`, 118 s, no `Cargo.lock` change |
+| Artifact (external) | `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w109-current/bin/` (`postgres`, `initdb`, `psql`, `share/`, `SHA256SUMS`) |
+| Binary SHA-256 | `postgres 5cf8d182a00befe1704ffe7abda41149ece188e28d50953873f2b104ad365370`, `initdb 3466cc16ca00930acc2ceeb735a82e379f1f61ff1c0490405ccb58cabbdf18e6`, `psql 24fb963ceb13d43aa4ea80cbcef4afb7f383531b71e1487d5f8a19a95f5dc876` |
+| pgrust identity | `pgrust 0.4-beta (PostgreSQL 18.6 compatible)` on `aarch64-unknown-linux-gnu` |
+| Native reference | `postgres:18` (`sha256:5bf055c7e002b432aea71501b03b09c53097f68e4456a87529ef48637fae579`), PostgreSQL 18.7 Debian |
+| Fault containers | disposable `docker run --rm --init --privileged --network bridge --tmpfs /tmp:rw,exec,nosuid,nodev,size=512m`, repo/artifact read-only, `dmsetup e2fsprogs util-linux` installed in-container, `--work-dir /work-fault --keep` |
+
+Build/record files are outside the repo under
+`/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w109-current/`: `logs/{build.log,
+build-container.log,apt.log,native-eio-current.txt,pgrust-eio-current.txt,
+pgrust-wal-truncate-current.txt,w109-helper-fallback-test.txt}`, `evidence/`,
+`native-final-keep/fd.apTCCq/`, `pgrust-final-keep/{fd.PRypwE,fd.5xGkYo}/`,
+`probe-*`, and `old-artifact-eio-keep/fd.lGEIx4/`.
+
+### Harness changes (`scripts/ops/fault_injection_drill.sh`)
+
+1. **Robust EIO restore/remount:** `restore_linear` now retries `umount`, falls
+   back to `umount -l` only after waiting for all `/proc` holders of the mount
+   to drain, suspends the error target with `dmsetup suspend --nolockfs
+   --noflush` (default lockfs/`freeze_bdev` on an emergency-ro ext4 returns
+   EROFS), reloads/resumes `linear`, retries `mount -t ext4` with offline
+   `e2fsck -fy` only as a last resort, and copies the helper transaction log
+   to `$RUN_DIR/eio/helper.log` on success and failure. It never skips the
+   unmount or reloads linear while stale mount/page-cache state is pinned.
+2. **Bounded settle window:** after the failed EIO transaction, `mode_eio` waits
+   up to `FAULT_DRILL_EIO_SETTLE_SECS` (default 10 s) for a crash-restarting
+   server to exit before deciding it stayed alive. Previously it immediately
+   queried and SIGINT-stopped the still-running pgrust crash supervisor, which
+   raced the crash-restart and produced the misleading W44/W101
+   `LOG: received fast shutdown request` + best-effort `LOG: could not write to
+   file "postmaster.pid": Read-only file system` instead of the real
+   crash-restart failure.
+3. **pgrust fail-fast assertion:** for `--target-flavor pgrust`, `mode_eio` now
+   requires the crash supervisor to exit nonzero after EIO and the log to
+   contain a typed FATAL on `postmaster.pid` with `Read-only file system` or
+   `Input/output error`; a live-but-unqueryable supervisor is a FAIL, not a
+   PASS. Native PG18 assertions are unchanged.
+
+### Exact live commands
+
+Native PG18 reference:
+
+```bash
+docker run --rm --init --privileged --network bridge \
+  --tmpfs /tmp:rw,exec,nosuid,nodev,size=512m \
+  -v "$PWD:/repo:ro" \
+  -v /Users/nx3/ws_outrepo/pgrust-linux-artifacts/w109-current/native-final-keep:/work-fault:rw \
+  -v /Users/nx3/ws_outrepo/pgrust-linux-artifacts/w109-current:/out:rw \
+  -w /repo postgres:18 bash -c '
+    set -e
+    export DEBIAN_FRONTEND=noninteractive
+    apt-get update -qq
+    apt-get install -y -qq dmsetup e2fsprogs util-linux >/out/logs/native-final-apt.log 2>&1
+    bash scripts/ops/fault_injection_drill.sh --modes eio \
+      --work-dir /work-fault --timeout 60 --keep \
+      --report /out/evidence/native-eio-current.md \
+      --json-report /out/evidence/native-eio-current.json
+  '
+```
+
+pgrust (experimental):
+
+```bash
+docker run --rm --init --privileged --network bridge \
+  --tmpfs /tmp:rw,exec,nosuid,nodev,size=512m \
+  -v "$PWD:/repo:ro" \
+  -v /Users/nx3/ws_outrepo/pgrust-linux-artifacts/w109-current/bin:/pgrust-bin:ro \
+  -v /Users/nx3/ws_outrepo/pgrust-linux-artifacts/w109-current/pgrust-final-keep:/work-fault:rw \
+  -v /Users/nx3/ws_outrepo/pgrust-linux-artifacts/w109-current:/out:rw \
+  -w /repo rust:1.96-bookworm bash -c '
+    set -e
+    id postgres >/dev/null 2>&1 || useradd -m -s /bin/bash postgres
+    export DEBIAN_FRONTEND=noninteractive
+    apt-get update -qq
+    apt-get install -y -qq dmsetup e2fsprogs util-linux >/out/logs/pgrust-final-apt.log 2>&1
+    bash scripts/ops/fault_injection_drill.sh \
+      --target-flavor pgrust --experimental-pgrust --pg-bin /pgrust-bin \
+      --modes eio --work-dir /work-fault --timeout 60 --keep \
+      --report /out/evidence/pgrust-eio-current.md \
+      --json-report /out/evidence/pgrust-eio-current.json
+    bash scripts/ops/fault_injection_drill.sh \
+      --target-flavor pgrust --experimental-pgrust --pg-bin /pgrust-bin \
+      --modes wal_truncate --work-dir /work-fault --port-base 55900 \
+      --timeout 60 --keep \
+      --report /out/evidence/pgrust-wal-truncate-current.md \
+      --json-report /out/evidence/pgrust-wal-truncate-current.json
+  '
+```
+
+### Results
+
+| Target | Mode | Result | Evidence |
+|---|---|---|---|
+| Native PG18.7 | `eio` | **PASS** | Transaction rc=2 `PANIC: could not fdatasync file "000000010000000000000001": Input/output error`; postmaster crash-restart `PANIC: could not open file "global/pg_control": Read-only file system`, exited rc=134; helper restored linear/remounted; restart log shows crash recovery (`redo starts at 0/17A9E68`), recovered only row 1, failed row 2 absent, post-recovery row 3 committed (final rows 1,3). |
+| pgrust `7b966c5883` fast-profile | `eio` | **PASS** | Transaction rc=2 same PANIC; backend `terminated by signal 6: Aborted`; crash supervisor logged `all server processes terminated; reinitializing`; next generation logged `FATAL: could not remove old lock file "postmaster.pid": Read-only file system` and supervisor exited rc=1 (no live-but-unqueryable process); helper restored linear/remounted; restart log shows crash recovery (`redo starts at 0/17961B0`), recovered only committed row 1, failed row 2 absent, post-recovery row 3 committed (final rows 1,3). |
+| pgrust `7b966c5883` fast-profile | `wal_truncate` | **PASS** | Truncated checkpoint WAL segment; restart exited rc=1; log `PANIC: could not locate a valid checkpoint record at 0/1796790`, `startup process (PID 1002) was terminated by signal 6: Aborted`, `shutting down due to startup process failure`, no Rust `panicked at ... Box<dyn Any>` or double-panic text. |
+
+Current pgrust `eio` log excerpt (`pgrust-final-keep/fd.PRypwE/eio/postgres.log`):
+
+```text
+PANIC:  could not fdatasync file "000000010000000000000001": Input/output error
+LOG:  client backend (PID 1043) was terminated by signal 6: Aborted
+LOG:  terminating any other active server processes
+LOG:  all server processes terminated; reinitializing
+FATAL:  could not remove old lock file "postmaster.pid": Read-only file system
+HINT:  The file seems accidentally left over, but it could not be removed. Please remove the file by hand and try again.
+...
+LOG:  database system was interrupted; last known up at 2026-12-22 18:02:04 UTC
+LOG:  database system was not properly shut down; automatic recovery in progress
+LOG:  redo starts at 0/17961B0
+LOG:  redo done at 0/17962D0 ...
+LOG:  database system is ready to accept connections
+```
+
+Helper log (`$RUN_DIR/eio/helper.log`) for the same run:
+
+```text
+inject_eio start
++ dmsetup suspend fd-eio-...
++ dmsetup reload fd-eio-... --table 0 262144 error
++ dmsetup resume fd-eio-...
+inject_eio ok
+restore_linear start
++ umount /tmp/fd-eio.../mnt
++ dmsetup suspend --nolockfs --noflush fd-eio-...
++ dmsetup reload fd-eio-... --table 0 262144 linear /dev/loop0 0
++ dmsetup resume fd-eio-...
++ mount -t ext4 /dev/fd-eio-... /tmp/fd-eio.../mnt
+restore_linear ok
+```
+
+W102 nuance: the live typed FATAL is the pre-existing stale-lock removal
+failure in `CreateDataDirLockFile`, which fires before newly strict
+startup/readiness `AddToDataDirLockFileStrict` writes can run. Replaying the old
+W101 artifact (`/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w101-current/bin`)
+with the settle-window harness produced the same FATAL-on-remove and rc=1
+(`old-artifact-eio-keep/fd.lGEIx4/eio/postgres.log`), so the earlier
+"supervisor stayed alive" finding was a harness SIGINT race rather than a
+W102-only delta. The `AddToDataDirLockFileStrict` readiness path remains covered
+by W102 unit tests, not separately distinguished live by this drill.
+
+Harness validation: `bash -n`, `shellcheck` 0.12.0 (exit 0),
+`--dry-run --modes eio` + JSON parse, live native/pgrust runs above, and a
+focused fallback self-test (`w109-helper-fallback-test.txt`) that held a
+process cwd at the mount root during `restore_linear` (logged
+`umount busy; falling back to lazy unmount`, waited for the holder to exit,
+remounted, preserved data, and verified dm/loop cleanup: `FALLBACK_TEST_PASS`,
+`CLEANUP_OK`).
+
+Remaining blockers: W102 `AddToDataDirLockFileStrict` readiness write path not
+separately live-hit; `fsync`/true power loss; pgrust `checkpoint_interrupt`
+product hook; release/x86_64 builds and crash artifacts remain open.
 
 ## Still NEEDS-VERIFICATION
 

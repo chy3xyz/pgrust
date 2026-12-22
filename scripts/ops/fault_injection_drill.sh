@@ -127,9 +127,82 @@ root_wants_mode() {
 # requests from the postgres-user drill over a request/response directory.
 # The filesystem is mounted read-only by ext4 after an I/O error, so dmsetup
 # and the umount/remount must run as root outside the dropped-privilege script.
+#
+# Recovery constraint: after dm-error + ext4 emergency_ro, restore must fully
+# detach the aborted ext4 superblock (including any lazy unmount / lingering
+# holders) before reloading dm-linear and remounting. Reloading the backing
+# device while a stale mount or page cache is still live can replay dirty
+# failed pages after restart and violate the crash-consistency invariant. The
+# helper therefore retries umount, falls back to a lazy unmount only after
+# waiting for all /proc holders to drain, uses --nolockfs/--noflush for the
+# suspended error target (freeze_bdev on an emergency-ro ext4 returns EROFS),
+# and retries the mount (with a last-resort offline e2fsck) only after the
+# linear device is inactive.
+eio_helper_log() {
+    local log=$1
+    shift
+    printf '%s %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || true)" "$*" >>"$log" 2>/dev/null || true
+}
+
+eio_helper_run() {
+    local log=$1
+    shift
+    printf '+ %s\n' "$*" >>"$log" 2>&1 || true
+    "$@" >>"$log" 2>&1
+}
+
+eio_helper_tail() {
+    local log=$1
+    tail -n 4 "$log" 2>/dev/null | tr '\n' ' ' | sed 's/[[:space:]]\+/ /g; s/^ //; s/ $//' || true
+}
+
+eio_mount_is_mounted() {
+    local mnt=$1
+    awk -v m="$mnt" '$2 == m { found = 1 } END { exit(found ? 0 : 1) }' /proc/mounts 2>/dev/null
+}
+
+# PIDs with an open fd/cwd/exe below the mount point (root helper can read all
+# /proc entries in the container).
+eio_mount_holders() {
+    local mnt=$1 prefix p id link target holders=""
+    prefix="${mnt%/}/"
+    for p in /proc/[0-9]*; do
+        [ -d "$p" ] || continue
+        id=${p#/proc/}
+        if [ "$id" = "$$" ]; then
+            continue
+        fi
+        for link in "$p/cwd" "$p/root" "$p/exe" "$p"/fd/*; do
+            [ -L "$link" ] || continue
+            target=$(readlink "$link" 2>/dev/null || true)
+            case "$target" in
+                "$mnt"|"$prefix"*) holders="$holders $id" ;;
+            esac
+        done
+    done
+    printf '%s\n' "$holders" | tr ' ' '\n' | awk 'NF && !seen[$0]++' | tr '\n' ' ' | sed 's/ $//'
+}
+
+eio_wait_mount_released() {
+    local mnt=$1 i=0 holders
+    while [ "$i" -lt 60 ]; do
+        if ! eio_mount_is_mounted "$mnt"; then
+            holders=$(eio_mount_holders "$mnt")
+            if [ -z "$holders" ]; then
+                return 0
+            fi
+        fi
+        sleep 0.1
+        i=$((i + 1))
+    done
+    return 1
+}
+
 eio_helper_loop() {
     local base=$1 ctl=$2 dm=$3 sz=$4 node=$5 loop=$6 mnt=$7
     local req="$ctl/req" resp="$ctl/resp" cmd out log="$base/helper.log"
+    : >"$log" 2>/dev/null || true
+    chmod 0644 "$log" 2>/dev/null || true
     trap 'exit 0' TERM INT
     while :; do
         if [ -f "$req" ]; then
@@ -138,25 +211,87 @@ eio_helper_loop() {
             out="err unknown command: $cmd"
             case "$cmd" in
                 inject_eio)
-                    if dmsetup suspend "$dm" >>"$log" 2>&1 && \
-                       dmsetup reload "$dm" --table "0 $sz error" >>"$log" 2>&1 && \
-                       dmsetup resume "$dm" >>"$log" 2>&1; then
+                    eio_helper_log "$log" "inject_eio start"
+                    if eio_helper_run "$log" dmsetup suspend "$dm" && \
+                       eio_helper_run "$log" dmsetup reload "$dm" --table "0 $sz error" && \
+                       eio_helper_run "$log" dmsetup resume "$dm"; then
+                        eio_helper_log "$log" "inject_eio ok"
                         out="ok"
                     else
-                        out="err inject_eio failed: $(tail -n 1 "$log" 2>/dev/null || true)"
+                        out="err inject_eio failed: $(eio_helper_tail "$log")"
                     fi
                     ;;
                 restore_linear)
-                    if umount "$mnt" >>"$log" 2>&1 && \
-                       dmsetup suspend "$dm" >>"$log" 2>&1 && \
-                       dmsetup reload "$dm" --table "0 $sz linear $loop 0" >>"$log" 2>&1 && \
-                       dmsetup resume "$dm" >>"$log" 2>&1 && \
-                       mount -t ext4 "$node" "$mnt" >>"$log" 2>&1; then
+                    local why="" holders="" mount_rc=0 retry i
+                    eio_helper_log "$log" "restore_linear start"
+                    if eio_mount_is_mounted "$mnt"; then
+                        if ! eio_helper_run "$log" umount "$mnt"; then
+                            # Postgres may still be tearing down after stop_server;
+                            # give the kernel a brief moment, then retry.
+                            retry=0
+                            while [ "$retry" -lt 10 ]; do
+                                sleep 0.1
+                                retry=$((retry + 1))
+                            done
+                            if ! eio_helper_run "$log" umount "$mnt"; then
+                                eio_helper_log "$log" "umount busy; falling back to lazy unmount after holder drain"
+                                if ! eio_helper_run "$log" umount -l "$mnt"; then
+                                    why="umount -l failed"
+                                fi
+                            fi
+                        fi
+                    fi
+                    if [ -z "$why" ] && ! eio_wait_mount_released "$mnt"; then
+                        holders=$(eio_mount_holders "$mnt")
+                        if eio_mount_is_mounted "$mnt"; then
+                            why="mount still present after unmount (holders:${holders:-none})"
+                        else
+                            why="stale mount holders remain after lazy unmount: ${holders:-unknown}"
+                        fi
+                    fi
+                    if [ -z "$why" ]; then
+                        # The aborted ext4 is detached; lockfs (freeze_bdev) on a
+                        # read-only/ext4-error superblock fails with EROFS, so
+                        # suspend without lockfs/flush and reload linear.
+                        if ! eio_helper_run "$log" dmsetup suspend --nolockfs --noflush "$dm"; then
+                            why="dmsetup suspend --nolockfs --noflush failed"
+                        fi
+                    fi
+                    if [ -z "$why" ] && ! eio_helper_run "$log" dmsetup reload "$dm" --table "0 $sz linear $loop 0"; then
+                        why="dmsetup reload linear failed"
+                    fi
+                    if [ -z "$why" ] && ! eio_helper_run "$log" dmsetup resume "$dm"; then
+                        why="dmsetup resume failed"
+                    fi
+                    if [ -z "$why" ]; then
+                        mount_rc=0
+                        if ! eio_helper_run "$log" mount -t ext4 "$node" "$mnt"; then
+                            # Do not hide a journal replay failure: log and retry
+                            # once; an offline fsck is a last-resort filesystem
+                            # metadata repair only after linear is active and no
+                            # holders remain (never while the old superblock is pinned).
+                            eio_helper_log "$log" "mount retry after first failure"
+                            sleep 0.2
+                            if ! eio_helper_run "$log" mount -t ext4 "$node" "$mnt"; then
+                                eio_helper_log "$log" "mount failed twice; attempting offline e2fsck -fy"
+                                if eio_helper_run "$log" e2fsck -fy "$node" && \
+                                   eio_helper_run "$log" mount -t ext4 "$node" "$mnt"; then
+                                    eio_helper_log "$log" "mount ok after e2fsck"
+                                else
+                                    mount_rc=1
+                                    why="mount ext4 failed after retry and offline e2fsck"
+                                fi
+                            fi
+                        fi
+                    fi
+                    if [ -z "$why" ] && [ "$mount_rc" -eq 0 ]; then
                         chown postgres:postgres "$mnt" 2>/dev/null || true
                         chmod 755 "$mnt" 2>/dev/null || true
+                        eio_helper_log "$log" "restore_linear ok"
                         out="ok"
                     else
-                        out="err restore_linear failed: $(tail -n 1 "$log" 2>/dev/null || true)"
+                        eio_helper_log "$log" "restore_linear failed: $why"
+                        out="err restore_linear failed: $why: $(eio_helper_tail "$log")"
                     fi
                     ;;
             esac
@@ -280,8 +415,10 @@ if [ "$(id -u)" -eq 0 ]; then
             wait "$eio_helper_pid" 2>/dev/null || true
             eio_helper_pid=""
         fi
+        if [ -n "${eio_mnt:-}" ]; then
+            umount "$eio_mnt" 2>/dev/null || umount -l "$eio_mnt" 2>/dev/null || true
+        fi
         if [ -n "${eio_dm:-}" ]; then
-            umount "$eio_mnt" 2>/dev/null || true
             while [ "$i" -lt 20 ]; do
                 dmsetup remove "$eio_dm" 2>/dev/null && break
                 dmsetup remove -f "$eio_dm" 2>/dev/null && break
@@ -327,6 +464,7 @@ if [ "$(id -u)" -eq 0 ]; then
                 FAULT_DRILL_ENOSPC_DIR="${FAULT_DRILL_ENOSPC_DIR:-}" \
                 FAULT_DRILL_EIO_DIR="${FAULT_DRILL_EIO_DIR:-}" \
                 FAULT_DRILL_EIO_CTL="${FAULT_DRILL_EIO_CTL:-}" \
+                FAULT_DRILL_EIO_HELPER_LOG="${eio_base:+$eio_base/helper.log}" \
                 FAULT_DRILL_EIO_SETUP_ERROR="${FAULT_DRILL_EIO_SETUP_ERROR:-}" \
                 bash "$0" "$@"
             rc=$?
@@ -335,6 +473,7 @@ if [ "$(id -u)" -eq 0 ]; then
                 FAULT_DRILL_ENOSPC_DIR="${FAULT_DRILL_ENOSPC_DIR:-}" \
                 FAULT_DRILL_EIO_DIR="${FAULT_DRILL_EIO_DIR:-}" \
                 FAULT_DRILL_EIO_CTL="${FAULT_DRILL_EIO_CTL:-}" \
+                FAULT_DRILL_EIO_HELPER_LOG="${eio_base:+$eio_base/helper.log}" \
                 FAULT_DRILL_EIO_SETUP_ERROR="${FAULT_DRILL_EIO_SETUP_ERROR:-}" \
                 gosu postgres bash "$0" "$@"
             rc=$?
@@ -1915,12 +2054,19 @@ eio_ctl_cmd() {
     return 1
 }
 
+save_eio_helper_log() {
+    local dir=$1 helper_log=${FAULT_DRILL_EIO_HELPER_LOG:-}
+    if [ -n "$helper_log" ] && [ -f "$helper_log" ]; then
+        cp "$helper_log" "$dir/helper.log" 2>/dev/null || true
+    fi
+}
+
 mode_eio() {
     local eio_dir=${FAULT_DRILL_EIO_DIR:-}
     local ctl=${FAULT_DRILL_EIO_CTL:-}
     local dir port sock data log
     local rc err ids_out panic_line server_note="" crash_note="" pgrust_panic_note=""
-    local expected
+    local expected server_exited=0
 
     if [ -z "$eio_dir" ] || [ -z "$ctl" ]; then
         skip_eio
@@ -1941,6 +2087,7 @@ mode_eio() {
         fail_mode "failed to seed eio table: $(tail -n 1 "$dir/seed.log" 2>/dev/null || true)"
     fi
     if ! eio_ctl_cmd "$ctl" inject_eio; then
+        save_eio_helper_log "$dir"
         fail_mode "failed to inject EIO via device-mapper helper: $EIO_CTL_RESP"
     fi
 
@@ -1983,6 +2130,21 @@ mode_eio() {
         err=$(short_err "$dir/tx_eio.err")
     fi
 
+    # Give a crash-restarting server (notably pgrust's crash supervisor) a
+    # bounded settle window before deciding it stayed alive. Querying and
+    # SIGINT-killing it immediately can race the crash-restart and mask
+    # postmaster.pid EROFS fail-fast (the supervisor needs a moment to spawn
+    # the next generation, hit FATAL, and exit nonzero).
+    if server_running; then
+        settle=${FAULT_DRILL_EIO_SETTLE_SECS:-10}
+        case "$settle" in
+            ''|*[!0-9]*) settle=10 ;;
+        esac
+        settle_deadline=$(( $(date +%s) + settle ))
+        while server_running && [ "$(date +%s)" -lt "$settle_deadline" ]; do
+            sleep 0.1
+        done
+    fi
     if server_running; then
         set +e
         ids_out=$(psql_at "$sock" "$port" "SELECT id FROM public.eio_t ORDER BY id" 2>"$dir/after_eio.err")
@@ -2001,10 +2163,24 @@ mode_eio() {
         stop_server
     else
         reap_dead_server
+        server_exited=1
         server_note="terminated after EIO error (rc=$ENOSPC_SERVER_RC)"
     fi
     if ! eio_ctl_cmd "$ctl" restore_linear; then
+        save_eio_helper_log "$dir"
         fail_mode "failed to restore linear target/remount filesystem after EIO: $EIO_CTL_RESP"
+    fi
+    save_eio_helper_log "$dir"
+    if [ "$TARGET_FLAVOR" = pgrust ]; then
+        if [ "$server_exited" -ne 1 ]; then
+            fail_mode "pgrust crash supervisor stayed alive after EIO error instead of exiting nonzero on postmaster.pid EROFS/EIO (W102 fail-fast regression)"
+        fi
+        if [ "$ENOSPC_SERVER_RC" = 0 ]; then
+            fail_mode "pgrust crash supervisor exited 0 after EIO error; expected nonzero fail-fast exit"
+        fi
+        if ! grep -Eq 'FATAL:.*(could not (write to|open|read from) file "postmaster\.pid"|could not remove old lock file "postmaster\.pid"): (Read-only file system|Input/output error)' "$log" 2>/dev/null; then
+            fail_mode "pgrust log has no typed postmaster.pid EROFS/EIO FATAL (W102 fail-fast) after EIO crash restart"
+        fi
     fi
     if ! grep -Eqi 'could not fdatasync|could not fsync|could not write|Input/output error|Read-only file system' "$log" 2>/dev/null; then
         fail_mode "server log has no EIO/fdatasync/read-only error evidence"
