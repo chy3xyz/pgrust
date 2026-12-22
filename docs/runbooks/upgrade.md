@@ -35,17 +35,19 @@ Related documents:
    `initdb`, `psql`, the read-only `pg_controldata` CLI (`crates/bin/pg_controldata`,
    package `pg_controldata_cli`, staged as `bin/pg_controldata`), the packaged
    offline `pg_checksums` CLI (`crates/bin/pg_checksums`, package
-   `pg_checksums_cli`, staged as `bin/pg_checksums` in W117), and the `share/`
+   `pg_checksums_cli`, staged as `bin/pg_checksums` in W117), the packaged
+   offline read-only `pg_waldump` CLI (`crates/bin/pg_waldump`, package
+   `pg_waldump_cli`, staged as `bin/pg_waldump` in W120), and the `share/`
    tree; they do not ship `pg_upgrade`, `pg_dump`, `pg_restore`,
-   `pg_basebackup`, `pg_ctl`, or `pg_waldump`. The workspace `pg_waldump` CLI
-   (`crates/bin/pg_waldump`, package `pg_waldump_cli`) is built from a
-   checkout with `cargo build --locked -p pg_waldump_cli` and is not yet
-   packaged in release tarballs. `pg_controldata` provides control-file
+   `pg_basebackup`, or `pg_ctl`. `pg_controldata` provides control-file
    CRC/WAL-segment and `PGRUST_FORMAT` inspection without modifying the data
    directory. Point `--pg-bin` / `PG_BIN` at official PostgreSQL 18 client
    tools (or the repository Docker image that retains them; verify the image
    contents), and pass `--pg-controldata FILE` / `PG_CONTROLDATA` (or
-   `--pgrust-bin` containing `pg_controldata`) to `preflight_upgrade.sh`.
+   `--pgrust-bin` containing `pg_controldata`) to `preflight_upgrade.sh`;
+   `preflight_upgrade.sh` also reports packaged `pg_checksums`/`pg_waldump`
+   availability and version beside `--pgrust-bin` (or explicit
+   `--pg-checksums`/`--pg-waldump`; optional, never run by preflight).
 3. **Do not use native `pg_upgrade` against pgrust.** Binary-upgrade
    scaffolding exists in the server, but no pgrust `pg_upgrade` or validated
    drill exists. Use in-place binary swap only when the format tuple is
@@ -92,7 +94,7 @@ Related documents:
 | `scripts/ops/preflight_upgrade.sh` | Read-only checks of binaries, data directory/control metadata and CRC (via `pg_controldata` when available, else built-in CRC32C probe with explicit WARN when the tool cross-check is skipped), extensions, columnar tables, disk, running service; PASS/WARN/FAIL; `--json`. Never mutates data. |
 | `pg_controldata` (`bin/pg_controldata` in release tarballs; workspace package `pg_controldata_cli`) | Read-only control-file CRC/WAL-segment validation, PG18 `pg_controldata` fields, and `PGRUST_FORMAT` marker status. Exits 0 even on CRC mismatch with a warning on stderr, which preflight treats as `FAIL`. |
 | `pg_checksums` (`bin/pg_checksums` in release tarballs; workspace package `pg_checksums_cli`) | Offline `--check` (read-only default), `--enable`, and `--disable` of PG18 data page checksums on a shut-down cluster, with `--filenode`, `--verbose`, `--progress`, and `--no-sync`; validates `global/pg_control`, scans `global/`, `base/`, and `pg_tblspc/`, and exits nonzero on corrupt or mis-sized blocks. |
-| `pg_waldump` (workspace package `pg_waldump_cli`; not yet in release tarballs) | Offline read-only PG18-compatible WAL record/statistics decode/display (`--path`/`-p`, `-D/--pgdata`, `--start`/`--end`/`--limit`, `--rmgr`, `--xid`, `--relation`/`--block`/`--fork`, `--fullpage`, `--bkp-details`, `--quiet`, `--timeline`, `--follow`, `--stats[=record|rmgr]`, `--save-fullpage`); supports pgrust `pgrc` WAL descriptions. Does not verify WAL consistency or replay. |
+| `pg_waldump` (`bin/pg_waldump` in release tarballs; workspace package `pg_waldump_cli`) | Offline read-only PG18-compatible WAL record/statistics decode/display (`--path`/`-p`, `-D/--pgdata`, `--start`/`--end`/`--limit`, `--rmgr`, `--xid`, `--relation`/`--block`/`--fork`, `--fullpage`, `--bkp-details`, `--quiet`, `--timeline`, `--follow`, `--stats[=record|rmgr]`, `--save-fullpage`); supports pgrust `pgrc` WAL descriptions. Does not verify WAL consistency or replay. |
 | `scripts/ops/logical_upgrade.sh` | Dump source databases with official PG18 `pg_dump -Fc` + SHA-256, create new pgrust data dir with pgrust `initdb`, start on private socket/new port, restore with PG18 `pg_restore`, verify, stop temporary server. Never performs switchover or deletes old/new data dirs. |
 | `scripts/ops/backup_logical.sh` (W3) | Daily per-database logical backup with `.sha256`/`.meta`; used for pre-upgrade backups. |
 | `scripts/ops/restore_drill.sh` (W3) | Disposable PG18 restore drill proving a custom-format dump restores and verifies. |
@@ -271,17 +273,29 @@ Notes and interpretation:
   probe was used (prefer passing `--pg-controldata`/`--pgrust-bin` with the
   shipped tool so the WAL-segment/marker cross-check also runs; `--strict`
   fails on this WARN). A control-file CRC mismatch is always FAIL.
-- Known limits: `pg_waldump` is available from a checkout build only (WAL
-  inspection is read-only; runtime packaging remains open); the packaged
+- Known limits: `pg_waldump` (`bin/pg_waldump` in release tarballs since
+  W120; WAL inspection is read-only) works on pgrust WAL with bounded reads
+  (`--limit`/`--end`); on a live Linux pgrust cluster a full to-end
+  `pg_waldump --stats` reported `invalid record length` at the zeroed WAL tail
+  and exited 1, so use `--limit` or `--end` for clean exits. The packaged
   `pg_checksums` CLI (`bin/pg_checksums` in release tarballs) can verify or
-  toggle data page checksums offline on a shut-down cluster, though it is not
-  wired into the preflight/upgrade scripts; `--offline`
+  toggle data page checksums offline on a shut-down cluster; it is reported
+  by preflight for availability/version only (not run by preflight/upgrade
+  scripts). Live Linux pgrust validation passed `pg_checksums --check` on a
+  fresh `initdb` cluster (950 files/2875 blocks/0 bad) but failed on a cluster
+  containing a `pgrcolumnar` table (`could not read block 0 in file
+  ".../base/5/pgrc_<oid>/rowid": read 16 of 8192`) because the pgrcolumnar
+  sidecar/part files are not 8 KiB heap pages; do not treat `pg_checksums` as
+  validated for columnar clusters until that is addressed. `--offline`
   skips all SQL checks; the v0.3 magic scan is opt-in, reads `base/*` only
   (default tablespace) and can be slow on large clusters. Archive the JSON
   report with the change ticket. The preflight `--pg-controldata` integration
-  and built-in CRC32C probe are locally tested on synthetic fixtures; the
-  hosted release-tag workflow and a live preflight run against a real pgrust
-  data directory with the packaged tool remain unverified here.
+  and built-in CRC32C probe are locally tested on synthetic fixtures; W120
+  also ran preflight on a live Linux pgrust data directory with packaged
+  `pg_checksums`/`pg_waldump` auto-detected as PASS availability/version
+  (exit 0, warnings only; the W109 artifact lacked `pg_controldata`, so the
+  built-in probe recorded its WARN). The hosted release-tag workflow remains
+  unexecuted.
 - Live validation: a disposable pgrust 0.4-beta run on macOS confirmed online
   and offline PASS/WARN/FAIL plus JSON output, and an offline preflight left
   the stopped data directory byte-, size-, and mtime-identical; see
@@ -655,10 +669,13 @@ The scripts deliberately do **not** do the following; plan and assign owners:
 - offline data page checksum verification/toggling is available via the
   packaged `pg_checksums` CLI (`bin/pg_checksums` in release tarballs;
   workspace `crates/bin/pg_checksums`, package `pg_checksums_cli`), not wired
-  into these scripts; read-only WAL record inspection is available from a
-  checkout build via the workspace `pg_waldump` CLI (`crates/bin/pg_waldump`,
-  package `pg_waldump_cli`, not yet packaged; decodes/filters/stats but does
-  not verify WAL consistency);
+  into these scripts and not yet validated on pgrust `pgrcolumnar` clusters
+  (it fails on non-8 KiB `base/.../pgrc_*` files; fresh heap-only clusters
+  pass); read-only WAL record inspection is available via the packaged
+  `pg_waldump` CLI (`bin/pg_waldump` in release tarballs; workspace
+  `crates/bin/pg_waldump`, package `pg_waldump_cli`; decodes/filters/stats
+  but does not verify WAL consistency; use bounded `--limit`/`--end` on
+  current pgrust WAL);
   read-only control-file CRC and `PGRUST_FORMAT` inspection is available via
   `pg_controldata` (shipped as `bin/pg_controldata` in release tarballs and
   integrated into `preflight_upgrade.sh`, with a built-in CRC32C fallback if

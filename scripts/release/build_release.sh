@@ -2,7 +2,7 @@
 # build_release.sh — deterministic-ish pgrust release tarball builder.
 #
 # Packages already-built binaries (postgres, initdb, psql, pg_controldata,
-# pg_checksums), the staged share tree, and repository docs into
+# pg_checksums, pg_waldump), the staged share tree, and repository docs into
 # pgrust-<version>-<platform>.tar.gz
 # with SHA-256 checksums and BUILD_INFO.json. It never builds binaries and never
 # touches the network.
@@ -13,7 +13,7 @@
 #   # macOS: brew install re2 pkg-config
 #   cargo build --profile dist --locked --target <triple> \
 #     -p main_main -p initdb -p psql -p pg_controldata_cli \
-#     -p pg_checksums_cli --features main_main/full
+#     -p pg_checksums_cli -p pg_waldump_cli --features main_main/full
 # The build stages the share tree at target/<triple>/<profile>/share.
 #
 # See --help for usage and output layout.
@@ -44,14 +44,14 @@ Required:
   --target TRIPLE         Rust target triple, e.g. x86_64-unknown-linux-gnu,
                           aarch64-unknown-linux-gnu, aarch64-apple-darwin.
   --bin-dir DIR           Directory containing executable postgres, initdb,
-                          psql, pg_controldata and pg_checksums (built into
-                          target/<triple>/<profile>/). Alternatively pass
-                          --bin NAME=PATH for each binary.
+                          psql, pg_controldata, pg_checksums and pg_waldump
+                          (built into target/<triple>/<profile>/).
+                          Alternatively pass --bin NAME=PATH for each binary.
 
 Binary / share overrides:
   --bin NAME=PATH         Override one binary: postgres, initdb, psql,
-                          pg_controldata or pg_checksums. May be repeated;
-                          overrides --bin-dir entries.
+                          pg_controldata, pg_checksums or pg_waldump. May be
+                          repeated; overrides --bin-dir entries.
   --share-dir DIR         Staged share tree (default: DIR/share beside the
                           postgres binary). Must contain postgres.bki,
                           timezone/ and extension/.
@@ -88,6 +88,7 @@ Output layout (inside pgrust-<version>-<platform>.tar.gz):
     BUILD_INFO.json
     SHA256SUMS                    # payload checksums, relative to this dir
     bin/postgres bin/initdb bin/psql bin/pg_controldata bin/pg_checksums
+    bin/pg_waldump
     bin/share/...                 # postgres.bki, timezone/, extension/, ...
 
 Files written to --out-dir:
@@ -99,7 +100,7 @@ Files written to --out-dir:
 Build command prerequisites (heavy; not run by this script):
   cargo build --profile dist --locked --target <triple> \
     -p main_main -p initdb -p psql -p pg_controldata_cli \
-    -p pg_checksums_cli --features main_main/full
+    -p pg_checksums_cli -p pg_waldump_cli --features main_main/full
   Requires the pinned Rust 1.96.0 toolchain (rust-toolchain.toml), RE2
   (libre2-dev on Debian/Ubuntu, `brew install re2` on macOS), pkg-config,
   and a C toolchain/perl. The build stages share/ at
@@ -158,6 +159,7 @@ BIN_INITDB=""
 BIN_PSQL=""
 BIN_CONTROLDATA=""
 BIN_CHECKSUMS=""
+BIN_WALDUMP=""
 SHARE_DIR=""
 OUT_DIR="$ROOT/target/release-artifacts"
 PROFILE="dist"
@@ -206,7 +208,8 @@ while [ "$#" -gt 0 ]; do
                 psql=*) BIN_PSQL="${2#psql=}" ;;
                 pg_controldata=*) BIN_CONTROLDATA="${2#pg_controldata=}" ;;
                 pg_checksums=*) BIN_CHECKSUMS="${2#pg_checksums=}" ;;
-                *) usage_error "invalid --bin '$2' (expected postgres=PATH, initdb=PATH, psql=PATH, pg_controldata=PATH, or pg_checksums=PATH)" ;;
+                pg_waldump=*) BIN_WALDUMP="${2#pg_waldump=}" ;;
+                *) usage_error "invalid --bin '$2' (expected postgres=PATH, initdb=PATH, psql=PATH, pg_controldata=PATH, pg_checksums=PATH, or pg_waldump=PATH)" ;;
             esac
             shift 2
             ;;
@@ -257,7 +260,7 @@ done
 if [ -z "$VERSION" ]; then usage_error "--version is required"; fi
 if [ -z "$COMMIT" ]; then usage_error "--commit is required"; fi
 if [ -z "$TARGET" ]; then usage_error "--target is required"; fi
-if [ -z "$BIN_DIR" ] && [ -z "$BIN_POSTGRES" ] && [ -z "$BIN_INITDB" ] && [ -z "$BIN_PSQL" ] && [ -z "$BIN_CONTROLDATA" ] && [ -z "$BIN_CHECKSUMS" ]; then
+if [ -z "$BIN_DIR" ] && [ -z "$BIN_POSTGRES" ] && [ -z "$BIN_INITDB" ] && [ -z "$BIN_PSQL" ] && [ -z "$BIN_CONTROLDATA" ] && [ -z "$BIN_CHECKSUMS" ] && [ -z "$BIN_WALDUMP" ]; then
     usage_error "either --bin-dir DIR or --bin NAME=PATH overrides are required"
 fi
 
@@ -312,6 +315,7 @@ if [ -n "$BIN_DIR" ]; then
     if [ -z "$BIN_PSQL" ]; then BIN_PSQL="$BIN_DIR/psql"; fi
     if [ -z "$BIN_CONTROLDATA" ]; then BIN_CONTROLDATA="$BIN_DIR/pg_controldata"; fi
     if [ -z "$BIN_CHECKSUMS" ]; then BIN_CHECKSUMS="$BIN_DIR/pg_checksums"; fi
+    if [ -z "$BIN_WALDUMP" ]; then BIN_WALDUMP="$BIN_DIR/pg_waldump"; fi
 fi
 
 if [ -z "$BIN_POSTGRES" ]; then usage_error "postgres binary is required (--bin-dir or --bin postgres=PATH)"; fi
@@ -319,8 +323,9 @@ if [ -z "$BIN_INITDB" ]; then usage_error "initdb binary is required (--bin-dir 
 if [ -z "$BIN_PSQL" ]; then usage_error "psql binary is required (--bin-dir or --bin psql=PATH)"; fi
 if [ -z "$BIN_CONTROLDATA" ]; then usage_error "pg_controldata binary is required (--bin-dir or --bin pg_controldata=PATH)"; fi
 if [ -z "$BIN_CHECKSUMS" ]; then usage_error "pg_checksums binary is required (--bin-dir or --bin pg_checksums=PATH)"; fi
+if [ -z "$BIN_WALDUMP" ]; then usage_error "pg_waldump binary is required (--bin-dir or --bin pg_waldump=PATH)"; fi
 
-for pair in "postgres:$BIN_POSTGRES" "initdb:$BIN_INITDB" "psql:$BIN_PSQL" "pg_controldata:$BIN_CONTROLDATA" "pg_checksums:$BIN_CHECKSUMS"; do
+for pair in "postgres:$BIN_POSTGRES" "initdb:$BIN_INITDB" "psql:$BIN_PSQL" "pg_controldata:$BIN_CONTROLDATA" "pg_checksums:$BIN_CHECKSUMS" "pg_waldump:$BIN_WALDUMP"; do
     name="${pair%%:*}"
     path="${pair#*:}"
     [ -f "$path" ] || die "$name binary not found: $path"
@@ -331,6 +336,7 @@ BIN_INITDB="$(abs_file "$BIN_INITDB")"
 BIN_PSQL="$(abs_file "$BIN_PSQL")"
 BIN_CONTROLDATA="$(abs_file "$BIN_CONTROLDATA")"
 BIN_CHECKSUMS="$(abs_file "$BIN_CHECKSUMS")"
+BIN_WALDUMP="$(abs_file "$BIN_WALDUMP")"
 
 if [ -z "$SHARE_DIR" ]; then
     SHARE_DIR="$(dirname "$BIN_POSTGRES")/share"
@@ -468,7 +474,8 @@ cp "$BIN_INITDB" "$STAGE/bin/initdb"
 cp "$BIN_PSQL" "$STAGE/bin/psql"
 cp "$BIN_CONTROLDATA" "$STAGE/bin/pg_controldata"
 cp "$BIN_CHECKSUMS" "$STAGE/bin/pg_checksums"
-chmod 0755 "$STAGE" "$STAGE/bin" "$STAGE/bin/postgres" "$STAGE/bin/initdb" "$STAGE/bin/psql" "$STAGE/bin/pg_controldata" "$STAGE/bin/pg_checksums"
+cp "$BIN_WALDUMP" "$STAGE/bin/pg_waldump"
+chmod 0755 "$STAGE" "$STAGE/bin" "$STAGE/bin/postgres" "$STAGE/bin/initdb" "$STAGE/bin/psql" "$STAGE/bin/pg_controldata" "$STAGE/bin/pg_checksums" "$STAGE/bin/pg_waldump"
 
 cp -R "$SHARE_DIR/." "$STAGE/bin/share/"
 find "$STAGE/bin/share" -type d -exec chmod 0755 {} +
@@ -490,8 +497,8 @@ cat > "$STAGE/BUILD_INFO.json" <<EOF
   "source_date_utc": "$(json_escape "$SOURCE_DATE_UTC")",
   "rustc": "$(json_escape "$RUSTC_VERSION")",
   "cargo": "$(json_escape "$CARGO_VERSION")",
-  "binaries": ["postgres", "initdb", "psql", "pg_controldata", "pg_checksums"],
-  "layout": "bin/{postgres,initdb,psql,pg_controldata,pg_checksums,share/}"
+  "binaries": ["postgres", "initdb", "psql", "pg_controldata", "pg_checksums", "pg_waldump"],
+  "layout": "bin/{postgres,initdb,psql,pg_controldata,pg_checksums,pg_waldump,share/}"
 }
 EOF
 chmod 0644 "$STAGE/BUILD_INFO.json"

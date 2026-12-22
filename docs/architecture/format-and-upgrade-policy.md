@@ -176,7 +176,10 @@ suite checks the string/numeric agreement.
   provides a `pg_checksums` CLI (`crates/bin/pg_checksums`; package
   `pg_checksums_cli`, built with `cargo build --locked -p pg_checksums_cli`)
   for offline `--check`/`--enable`/`--disable`; it is staged as
-  `bin/pg_checksums` in release tarballs (W117; see §6 item 10).
+  `bin/pg_checksums` in release tarballs (W117; see §6 item 10). Live W120
+  validation on a Linux pgrust `initdb` cluster passed `--check`, but on a
+  cluster containing a `pgrcolumnar` table it failed on non-8 KiB
+  `base/.../pgrc_<oid>/*` files (`read 16 of 8192`); see §6 item 10.
 - UTF8 is the only accepted server encoding in v0.4; non-UTF8 databases are
   refused at `CREATE DATABASE` and connect time
   (`docs/design/carve-ratifications.md:362-393`). A stock PG 18 data directory
@@ -204,13 +207,12 @@ suite checks the string/numeric agreement.
   (`crates/postgres-18.6-reference/src/include/access/rmgrlist.h:30-51`).
   Therefore pgrust WAL containing pgrcolumnar records is not replayable by
   native PostgreSQL 18.
-- No pgrust release tarball ships `pg_waldump`, `pg_walsummary` (as a release
-  tool), or `pg_resetwal`; the workspace provides a read-only `pg_waldump` CLI
-  (`crates/bin/pg_waldump`; package `pg_waldump_cli`, built with
-  `cargo build --locked -p pg_waldump_cli`) matching PG18 WAL listing/
-  formatting and options (see §6 item 10), while source crates
-  `crates/bin/pg_walsummary`, `waldesc`, and `pagemask` remain maintenance/
-  utility code not documented release tools
+- Release tarballs ship the read-only `pg_waldump` CLI (`crates/bin/pg_waldump`;
+  package `pg_waldump_cli`, staged as `bin/pg_waldump` in W120), matching PG18
+  WAL listing/formatting and options (see §6 item 10). No pgrust release
+  tarball ships `pg_walsummary` (as a release tool) or `pg_resetwal`; source
+  crates `crates/bin/pg_walsummary`, `waldesc`, and `pagemask` remain
+  maintenance/utility code not documented release tools
   (`docs/runbooks/backup-restore-pitr.md:65-69`).
 
 **Open question (full WAL compatibility):** the repository claims the same
@@ -311,23 +313,23 @@ auxiliary versions before relying on the freeze contract.
 ### 2.6 Upgrade tooling present and absent
 
 - Release tarballs ship `bin/postgres`, `bin/initdb`, `bin/psql`,
-  `bin/pg_controldata`, `bin/pg_checksums`, and `share/` (W108/W117 packaging
-  contract in `docs/release/process.md`, `scripts/release/build_release.sh`,
-  and `RELEASE_CHECKLIST.md`; the root `README.md` tool list was updated in
-  W117). The repository Docker image retains official
+  `bin/pg_controldata`, `bin/pg_checksums`, `bin/pg_waldump`, and `share/`
+  (W108/W117/W120 packaging contract in `docs/release/process.md`,
+  `scripts/release/build_release.sh`, and `RELEASE_CHECKLIST.md`; the root
+  `README.md` tool list was updated in W117/W120). The repository Docker image retains official
   PG18 client tools for operators (`README.md:148-156`), while the Docker Hub
   image description says only `psql` remains as a C component (verify the
   image; `docs/runbooks/backup-restore-pitr.md:70-81`).
-- There is **no pgrust `pg_upgrade`**, `pg_ctl`, `pg_waldump`,
-  `pg_basebackup`, `pg_verifybackup`, `pg_rewind`, `pg_dump`, or
-  `pg_restore` in the release artifacts. `pg_checksums`
-  (`crates/bin/pg_checksums`; package `pg_checksums_cli`) was added to the
-  release tarball (W117), and `pg_controldata` was added in W108 (integrated
-  into `preflight_upgrade.sh`). The workspace also provides `pg_waldump`
-  (`crates/bin/pg_waldump`; package `pg_waldump_cli`), not yet staged in
-  release tarballs. `docs/production/GOALS.md:40-45` and
+- There is **no pgrust `pg_upgrade`**, `pg_ctl`, `pg_basebackup`,
+  `pg_verifybackup`, `pg_rewind`, `pg_dump`, or `pg_restore` in the release
+  artifacts. `pg_checksums` (`crates/bin/pg_checksums`; package
+  `pg_checksums_cli`) was added to the release tarball (W117),
+  `pg_controldata` was added in W108 (integrated into `preflight_upgrade.sh`),
+  and `pg_waldump` (`crates/bin/pg_waldump`; package `pg_waldump_cli`) was
+  added in W120 (preflight reports its availability/version only).
+  `docs/production/GOALS.md:40-45` and
   `docs/runbooks/backup-restore-pitr.md:49-57` still list the pre-W108
-  tool set where they pin it by hand. `pg_waldump` remains unshipped.
+  tool set where they pin it by hand.
 - Binary-upgrade scaffolding exists in the server: postmaster/standalone `-b`
   sets `IsBinaryUpgrade` (`crates/backend/postmaster/postmaster/src/main_entry.rs:365`,
   `crates/backend/tcop/postgres/src/switches.rs:220-225`), a
@@ -620,7 +622,7 @@ General rules:
    extension `default_version`s (full vs minimal build feature gates), update
    paths, and downgrade stance; validate `pg_dump` restore when source and
    target default versions differ.
-10. **Offline verification tools (pg_controldata + pg_checksums packaged; workspace pg_waldump delivered, packaging remaining):**
+10. **Offline verification tools (pg_controldata, pg_checksums, and pg_waldump packaged):**
     pgrust provides the read-only `pg_controldata` CLI
     (`crates/bin/pg_controldata`; package `pg_controldata_cli`), which
     validates control-file CRC and WAL segment size, prints PG18
@@ -663,11 +665,17 @@ General rules:
     (`crates/bin/pg_checksums/tests/cli.rs`), a fresh stock PostgreSQL 18.7
     cluster, and direct output/page/control comparison against PG18.7
     `pg_checksums` (help text follows the 18.6 reference; 18.7 adds a
-    `--sync-method` help line). It has not been run against a pgrust
-    `initdb`/server data directory here; the release workflow now includes a
-    fresh-cluster `pg_checksums --check` smoke on the packaged binary, but the
-    hosted workflow has not run yet.
-    The workspace `pg_waldump` CLI (`crates/bin/pg_waldump`; package
+    `--sync-method` help line). W120 ran the packaged CLI on a live Linux
+    pgrust data directory: a fresh `initdb` cluster passed `--check` (950
+    files, 2875 blocks, 0 bad, data checksum version 1), while a cluster
+    containing a `pgrcolumnar` table failed with `could not read block 0 in
+    file ".../base/5/pgrc_<oid>/rowid": read 16 of 8192` because `base/`
+    contains non-8 KiB pgrcolumnar part/sidecar files that the PG heap-page
+    scanner treats as relation blocks. Treat `pg_checksums` as validated for
+    heap-only pgrust clusters only; columnar-aware skipping/scanning remains
+    open. The release workflow includes a fresh-cluster `pg_checksums --check`
+    smoke on the packaged binary, but the hosted workflow has not run yet.
+    The packaged `pg_waldump` CLI (`crates/bin/pg_waldump`; package
     `pg_waldump_cli`, built with `cargo build --locked -p pg_waldump_cli`)
     provides PG18-compatible WAL decoding/display over the landed
     `xlogreader` + `rmgr`/`rmgrdesc` tables: `-p/--path` and positional
@@ -688,11 +696,19 @@ General rules:
     cluster (record lines, statistics, and common help text byte-identical
     except the declared pgrust options/`pgrc` entry, the version string, and
     platform-dependent getopt quote style). It is read-only (no lock or data
-    directory writes), is not staged in release tarballs, and has not been run
-    against pgrust `initdb`/server WAL. Remaining: package/stage
-    `bin/pg_waldump` in release artifacts, validate `pg_checksums` and
-    `pg_waldump` on a pgrust data directory, optionally wire them into release
-    smoke/preflight, and add a pgrust/native WAL cross-verification drill.
+    directory writes). W120 stages it as `bin/pg_waldump` in release tarballs
+    (`build_release.sh`, `release.yml` build/verify/glibc/smoke steps,
+    `assemble_release_assets.sh` binaries/layout validation, negative
+    fixtures, docs), and `preflight_upgrade.sh` reports packaged
+    `pg_checksums`/`pg_waldump` availability/version (optional; not run).
+    W120 ran the packaged CLI on a live Linux pgrust `initdb`/server data
+    directory: `--limit 1` listed the first `CHECKPOINT_SHUTDOWN` record and
+    `--stats --limit 25` succeeded (records include pgrust `pgrc`), but the
+    unbounded to-end `--stats` read reported `invalid record length ... got 0`
+    at the zeroed WAL tail and exited 1 (release smoke therefore uses bounded
+    `--limit` reads). Remaining: resolve end-of-WAL/zero-tail handling (or
+    always bound reads), add a pgrust/native WAL cross-verification drill, and
+    fix `pg_checksums` handling of `pgrcolumnar` files.
 11. **Cluster-wide logical upgrade:** per-database `pg_dump`/`pg_restore` does
     not restore roles/globals, tablespaces, database-level owners/ACLs/settings,
     replication slots/subscriptions, or cross-database snapshot consistency.

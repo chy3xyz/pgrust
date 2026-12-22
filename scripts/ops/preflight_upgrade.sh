@@ -36,6 +36,16 @@ CONTROLDATA_EXPLICIT=0
 if [ -n "$CONTROLDATA_BIN" ]; then
     CONTROLDATA_EXPLICIT=1
 fi
+CHECKSUMS_BIN=${PG_CHECKSUMS:-}
+CHECKSUMS_EXPLICIT=0
+if [ -n "$CHECKSUMS_BIN" ]; then
+    CHECKSUMS_EXPLICIT=1
+fi
+WALDUMP_BIN=${PG_WALDUMP:-}
+WALDUMP_EXPLICIT=0
+if [ -n "$WALDUMP_BIN" ]; then
+    WALDUMP_EXPLICIT=1
+fi
 SHARE_DIR=${PGRUST_PGSHAREDIR:-}
 SHARE_DIR_EXPLICIT=0
 SHARE_DIR_CLI=""
@@ -85,6 +95,10 @@ CONTROL_CRC_STATUS=""
 CONTROL_CRC_DETAIL=""
 CONTROLDATA_TOOL_PATH=""
 CONTROLDATA_TOOL_VERSION=""
+CHECKSUMS_TOOL_PATH=""
+CHECKSUMS_TOOL_VERSION=""
+WALDUMP_TOOL_PATH=""
+WALDUMP_TOOL_VERSION=""
 
 TARGET_PGRUST_VERSION=""
 TARGET_INITDB_VERSION=""
@@ -132,6 +146,18 @@ Binaries (all version checks only run `--version`/`-V`):
                             tool is found, a built-in read-only CRC32C probe
                             still validates the control file and a WARN records
                             the skipped tool cross-check.
+  --pg-checksums FILE       Optional pg_checksums binary for availability and
+                            version reporting only (or PG_CHECKSUMS). pgrust
+                            release tarballs ship bin/pg_checksums; when not set
+                            explicitly it is auto-detected beside --pgrust-bin/
+                            --current-pgrust-bin/--pg-bin. Preflight does not
+                            run checksum verification or toggling.
+  --pg-waldump FILE         Optional pg_waldump binary for availability and
+                            version reporting only (or PG_WALDUMP). pgrust
+                            release tarballs ship bin/pg_waldump; when not set
+                            explicitly it is auto-detected beside --pgrust-bin/
+                            --current-pgrust-bin/--pg-bin. Preflight does not
+                            decode WAL.
   --share-dir DIR           pgrust share directory containing postgres.bki and
                             extension/*.control (or PGRUST_PGSHAREDIR).
   --extension-dir DIR       Directory containing extension *.control files
@@ -182,7 +208,10 @@ Notes / known limits:
     mismatch, so its warning output is parsed and turned into FAIL. When no
     pg_controldata binary is found, datadir.control_crc still PASS/FAILs via
     the built-in probe and datadir.controldata_tool is WARN (strict fails).
-    pgrust ships pg_controldata; pg_checksums remains unshipped.
+    pgrust release tarballs ship pg_controldata, pg_checksums, and
+    pg_waldump. Preflight uses pg_controldata for the CRC cross-check and
+    only reports pg_checksums/pg_waldump availability/version; it does not
+    run them or verify data pages/WAL.
   - pgrust v0.4 accepts UTF8 databases only; non-UTF8 databases are reported as
     a WARN and must be restored into UTF8 after conversion testing.
   - PGRUST_FORMAT (written by pgrust initdb) is validated read-only when
@@ -438,6 +467,75 @@ check_control_file_crc() {
     return 0
 }
 
+# Find an optional packaged offline tool: explicit --pg-checksums/--pg-waldump
+# (or PG_CHECKSUMS/PG_WALDUMP) first, else beside one of the configured
+# pgrust/PG binary directories. Returns 0 with the path on stdout, 2 when an
+# explicit value is unusable, 1 when not found.
+resolve_pg_optional_tool() {
+    local name=$1 explicit=$2 explicit_path=$3 candidate
+    if [ "$explicit" -eq 1 ]; then
+        if [ -f "$explicit_path" ] && [ -x "$explicit_path" ]; then
+            printf '%s\n' "$explicit_path"
+            return 0
+        fi
+        return 2
+    fi
+    for candidate in \
+        "${PGRUST_BIN:+${PGRUST_BIN%/}/$name}" \
+        "${CURRENT_PGRUST_BIN:+${CURRENT_PGRUST_BIN%/}/$name}" \
+        "${PG_BIN:+${PG_BIN%/}/$name}"; do
+        [ -n "$candidate" ] || continue
+        if [ -f "$candidate" ] && [ -x "$candidate" ]; then
+            printf '%s\n' "$candidate"
+            return 0
+        fi
+    done
+    return 1
+}
+
+# Report optional offline tool availability/version only. Never runs checksum
+# verification or WAL decoding, and never treats a missing optional tool as FAIL
+# unless it was named explicitly.
+check_optional_pg_tool() {
+    local id=$1 name=$2 explicit=$3 explicit_path=$4
+    local tool="" tool_res=0 out line major
+    if tool=$(resolve_pg_optional_tool "$name" "$explicit" "$explicit_path"); then
+        :
+    else
+        tool_res=$?
+        tool=""
+    fi
+    if [ "$tool_res" -eq 2 ]; then
+        record "$id" FAIL "explicit $name binary is missing or not executable: $explicit_path"
+        return 0
+    fi
+    if [ -z "$tool" ]; then
+        record "$id" WARN "$name not found beside --pgrust-bin/--current-pgrust-bin/--pg-bin (optional offline tool; pgrust release tarballs ship bin/$name; not required for this read-only preflight)"
+        return 0
+    fi
+    if ! out=$("$tool" --version 2>&1); then
+        record "$id" FAIL "failed to run $tool --version: $(first_line "$out")"
+        return 0
+    fi
+    line=$(first_line "$out")
+    major=$(printf '%s' "$line" | sed -n 's/.*PostgreSQL[^0-9]*\([0-9][0-9]*\).*/\1/p' | head -n 1)
+    if [ "$major" != "$REQUIRED_PG_MAJOR" ]; then
+        record "$id" FAIL "expected PostgreSQL major $REQUIRED_PG_MAJOR $name (or pgrust), got '${major:-?}': $line"
+        return 0
+    fi
+    case "$name" in
+        pg_checksums)
+            CHECKSUMS_TOOL_PATH=$tool
+            CHECKSUMS_TOOL_VERSION=$line
+            ;;
+        pg_waldump)
+            WALDUMP_TOOL_PATH=$tool
+            WALDUMP_TOOL_VERSION=$line
+            ;;
+    esac
+    record "$id" PASS "$line ($tool; availability/version only; preflight does not run $name)"
+}
+
 find_share_dir() {
     local bin_dir=$1 c
     if [ "$SHARE_DIR_EXPLICIT" -eq 1 ]; then
@@ -611,6 +709,28 @@ while [ $# -gt 0 ]; do
         --pg-controldata=*)
             CONTROLDATA_BIN=${1#*=}
             CONTROLDATA_EXPLICIT=1
+            shift
+            ;;
+        --pg-checksums)
+            need_value "$1" "$#"
+            CHECKSUMS_BIN=$2
+            CHECKSUMS_EXPLICIT=1
+            shift 2
+            ;;
+        --pg-checksums=*)
+            CHECKSUMS_BIN=${1#*=}
+            CHECKSUMS_EXPLICIT=1
+            shift
+            ;;
+        --pg-waldump)
+            need_value "$1" "$#"
+            WALDUMP_BIN=$2
+            WALDUMP_EXPLICIT=1
+            shift 2
+            ;;
+        --pg-waldump=*)
+            WALDUMP_BIN=${1#*=}
+            WALDUMP_EXPLICIT=1
             shift
             ;;
         --share-dir)
@@ -932,6 +1052,8 @@ check_pg_tool pg_dump 1
 check_pg_tool pg_restore 1
 check_pg_tool psql 1
 check_pg_tool pg_dumpall 0
+check_optional_pg_tool binary.tool.pg_checksums pg_checksums "$CHECKSUMS_EXPLICIT" "$CHECKSUMS_BIN"
+check_optional_pg_tool binary.tool.pg_waldump pg_waldump "$WALDUMP_EXPLICIT" "$WALDUMP_BIN"
 
 # Share tree: explicit share dir, or beside the target/current pgrust binaries.
 SHARE_BIN_HINT=""
@@ -1297,7 +1419,7 @@ if [ "$DATA_DIR_OK" -eq 1 ]; then
         if [ "$CTL_CHECKSUM_VERSION" = "$EXPECTED_DATA_CHECKSUM_VERSION" ]; then
             record "datadir.checksums" PASS "data checksums enabled (data_checksum_version=$CTL_CHECKSUM_VERSION)"
         elif [ "$CTL_CHECKSUM_VERSION" = "0" ]; then
-            record "datadir.checksums" WARN "data checksums disabled (data_checksum_version=0); pgrust initdb defaults checksums on and no pg_checksums tool is shipped"
+            record "datadir.checksums" WARN "data checksums disabled (data_checksum_version=0); pgrust initdb defaults checksums on and the packaged bin/pg_checksums CLI can enable or verify checksums offline on a shut-down cluster"
         else
             record "datadir.checksums" FAIL "unknown data_checksum_version=$CTL_CHECKSUM_VERSION (expected 0 or $EXPECTED_DATA_CHECKSUM_VERSION)"
         fi
@@ -1673,6 +1795,10 @@ if [ "$JSON" -eq 1 ]; then
     printf '    "control_crc_detail": "%s",\n' "$(json_escape "$CONTROL_CRC_DETAIL")"
     printf '    "pg_controldata_path": "%s",\n' "$(json_escape "$CONTROLDATA_TOOL_PATH")"
     printf '    "pg_controldata_version": "%s",\n' "$(json_escape "$CONTROLDATA_TOOL_VERSION")"
+    printf '    "pg_checksums_path": "%s",\n' "$(json_escape "$CHECKSUMS_TOOL_PATH")"
+    printf '    "pg_checksums_version": "%s",\n' "$(json_escape "$CHECKSUMS_TOOL_VERSION")"
+    printf '    "pg_waldump_path": "%s",\n' "$(json_escape "$WALDUMP_TOOL_PATH")"
+    printf '    "pg_waldump_version": "%s",\n' "$(json_escape "$WALDUMP_TOOL_VERSION")"
     printf '    "system_identifier": "%s",\n' "$(json_escape "$CTL_SYSTEM_ID")"
     printf '    "pg_control_version": "%s",\n' "$(json_escape "$CTL_CONTROL_VERSION")"
     printf '    "catalog_version_no": "%s",\n' "$(json_escape "$CTL_CATALOG_VERSION")"
