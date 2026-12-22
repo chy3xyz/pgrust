@@ -29,6 +29,21 @@ fn row_description() -> Vec<u8> {
     b
 }
 
+fn row_description_special() -> Vec<u8> {
+    let mut b = 3u16.to_be_bytes().to_vec();
+    for (name, oid, typlen) in [("a", 23u32, 4i16), ("b", 25u32, -1i16), ("c", 25u32, -1i16)] {
+        b.extend_from_slice(name.as_bytes());
+        b.push(0);
+        b.extend_from_slice(&0i32.to_be_bytes());
+        b.extend_from_slice(&0i16.to_be_bytes());
+        b.extend_from_slice(&oid.to_be_bytes());
+        b.extend_from_slice(&typlen.to_be_bytes());
+        b.extend_from_slice(&(-1i32).to_be_bytes());
+        b.extend_from_slice(&0i16.to_be_bytes());
+    }
+    b
+}
+
 fn data_row(cols: &[Option<&str>]) -> Vec<u8> {
     let mut b = (cols.len() as u16).to_be_bytes().to_vec();
     for c in cols {
@@ -97,9 +112,23 @@ fn start_fake_pg() -> (String, std::thread::JoinHandle<std::io::Result<()>>) {
             stream.read_exact(&mut body)?;
             match t[0] {
                 b'Q' => {
-                    send_msg(&mut stream, b'T', &row_description())?;
-                    send_msg(&mut stream, b'D', &data_row(&[Some("1"), None]))?;
-                    send_msg(&mut stream, b'D', &data_row(&[Some("2"), Some("x")]))?;
+                    if body.starts_with(b"select special") {
+                        send_msg(&mut stream, b'T', &row_description_special())?;
+                        send_msg(
+                            &mut stream,
+                            b'D',
+                            &data_row(&[Some("1"), Some("x,y"), Some("say \"hi\"")]),
+                        )?;
+                        send_msg(
+                            &mut stream,
+                            b'D',
+                            &data_row(&[Some("2"), Some("line1\nline2"), None]),
+                        )?;
+                    } else {
+                        send_msg(&mut stream, b'T', &row_description())?;
+                        send_msg(&mut stream, b'D', &data_row(&[Some("1"), None]))?;
+                        send_msg(&mut stream, b'D', &data_row(&[Some("2"), Some("x")]))?;
+                    }
                     send_msg(&mut stream, b'C', b"SELECT 2\0")?;
                     send_msg(&mut stream, b'Z', b"I")?;
                 }
@@ -112,29 +141,33 @@ fn start_fake_pg() -> (String, std::thread::JoinHandle<std::io::Result<()>>) {
 }
 
 fn run_pset_script(script: &str) -> (i32, String, String) {
+    run_pset_script_with_args(script, &[])
+}
+
+fn run_pset_script_with_args(script: &str, extra_args: &[&str]) -> (i32, String, String) {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static NEXT_ID: AtomicUsize = AtomicUsize::new(0);
     let (port, server) = start_fake_pg();
-    let dir = std::env::temp_dir().join(format!(
-        "pgrust-psql-pset-{}-{}",
-        std::process::id(),
-        script.len()
-    ));
+    let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!("pgrust-psql-pset-{}-{}", std::process::id(), id));
     std::fs::create_dir_all(&dir).expect("create temp dir");
     let path = dir.join("script.sql");
     std::fs::write(&path, script).expect("write script");
     let script_file = std::fs::File::open(&path).expect("open script");
-    let out = Command::new(env!("CARGO_BIN_EXE_psql"))
-        .args([
-            "-X",
-            "-q",
-            "-h",
-            "127.0.0.1",
-            "-p",
-            &port,
-            "-U",
-            "postgres",
-            "-d",
-            "postgres",
-        ])
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_psql"));
+    cmd.args(extra_args).args([
+        "-X",
+        "-q",
+        "-h",
+        "127.0.0.1",
+        "-p",
+        &port,
+        "-U",
+        "postgres",
+        "-d",
+        "postgres",
+    ]);
+    let out = cmd
         .env_remove("PGPASSWORD")
         .env("PSQL_INTERACTIVE", "0")
         .stdin(Stdio::from(script_file))
@@ -229,13 +262,144 @@ fn pset_fieldsep_and_recordsep_affect_unaligned_output() {
 #[test]
 fn pset_unsupported_and_unknown_options_error_clearly() {
     let (rc, out, err) = run_pset_script(
-        "\\pset format csv\n\\pset bogus x\n\\pset null '(null)'\nselect * from t;\n",
+        "\\pset format html\n\\pset bogus x\n\\pset null '(null)'\nselect * from t;\n",
     );
     assert_eq!(rc, 0, "stderr: {err}");
     assert!(
-        err.contains("\\pset: format \"csv\" is not supported"),
+        err.contains("\\pset: format \"html\" is not supported"),
         "{err}"
     );
     assert!(err.contains("\\pset: unknown option: bogus"), "{err}");
     assert!(out.contains("1 | (null)"), "{out}");
+}
+
+#[test]
+fn pset_format_csv_renders_and_lists_csv() {
+    let (rc, out, err) = run_pset_script("\\pset format csv\n\\pset\nselect * from t;\n");
+    assert_eq!(rc, 0, "stderr: {err}");
+    assert_eq!(err, "", "stderr: {err}");
+    assert!(out.contains("format                   csv\n"), "{out}");
+    assert!(out.ends_with("a,b\n1,\n2,x\n"), "{out}");
+}
+
+#[test]
+fn cli_pset_applies_multiple_settings_and_forms() {
+    let (rc, out, err) = run_pset_script_with_args(
+        "select * from t;\n",
+        &[
+            "-P",
+            "null=(null)",
+            "--pset=tuples_only=on",
+            "-Pformat=unaligned",
+            "--pset",
+            "fieldsep=,",
+        ],
+    );
+    assert_eq!(rc, 0, "stderr: {err}");
+    assert_eq!(err, "", "stderr: {err}");
+    assert_eq!(out, "1,(null)\n2,x\n");
+}
+
+#[test]
+fn cli_pset_toggle_without_value_and_quiet_info() {
+    let (rc, out, err) = run_pset_script_with_args("select * from t;\n", &["-P", "expanded"]);
+    assert_eq!(rc, 0, "stderr: {err}");
+    assert_eq!(err, "", "stderr: {err}");
+    assert_eq!(
+        out,
+        "-[ RECORD 1 ]\na | 1\nb | \n-[ RECORD 2 ]\na | 2\nb | x\n\n"
+    );
+}
+
+#[test]
+fn cli_csv_flag_basic_tuples_null_expanded_and_separator() {
+    let (rc, out, err) = run_pset_script_with_args("select * from t;\n", &["--csv"]);
+    assert_eq!(rc, 0, "stderr: {err}");
+    assert_eq!(out, "a,b\n1,\n2,x\n");
+
+    let (rc, out, err) =
+        run_pset_script_with_args("select * from t;\n", &["--csv", "-P", "null=NULL"]);
+    assert_eq!(rc, 0, "stderr: {err}");
+    assert_eq!(out, "a,b\n1,NULL\n2,x\n");
+
+    let (rc, out, err) =
+        run_pset_script_with_args("select * from t;\n", &["--csv", "--pset=tuples_only=on"]);
+    assert_eq!(rc, 0, "stderr: {err}");
+    assert_eq!(out, "1,\n2,x\n");
+
+    let (rc, out, err) =
+        run_pset_script_with_args("select * from t;\n", &["--csv", "-P", "expanded=on"]);
+    assert_eq!(rc, 0, "stderr: {err}");
+    assert_eq!(out, "a,1\nb,\na,2\nb,x\n");
+
+    let (rc, out, err) =
+        run_pset_script_with_args("select * from t;\n", &["--csv", "-P", "csv_fieldsep=;"]);
+    assert_eq!(rc, 0, "stderr: {err}");
+    assert_eq!(out, "a;b\n1;\n2;x\n");
+}
+
+#[test]
+fn cli_csv_quotes_special_fields_like_c_print_csv() {
+    let (rc, out, err) = run_pset_script_with_args("select special;\n", &["--csv"]);
+    assert_eq!(rc, 0, "stderr: {err}");
+    assert_eq!(err, "", "stderr: {err}");
+    assert_eq!(
+        out,
+        "a,b,c\n1,\"x,y\",\"say \"\"hi\"\"\"\n2,\"line1\nline2\",\n"
+    );
+}
+
+#[test]
+fn cli_field_and_record_separator_flags() {
+    let (rc, out, err) =
+        run_pset_script_with_args("select * from t;\n", &["-A", "-t", "-F", ",", "-R", ";"]);
+    assert_eq!(rc, 0, "stderr: {err}");
+    assert_eq!(err, "", "stderr: {err}");
+    assert_eq!(out, "1,;2,x\n");
+
+    let (rc, out, err) = run_pset_script_with_args(
+        "select * from t;\n",
+        &["-A", "-t", "-F", ",", "-R", ";", "-F", ":"],
+    );
+    assert_eq!(rc, 0, "stderr: {err}");
+    assert_eq!(out, "1:;2:x\n");
+
+    // -z after -F overrides with zero-byte field separator.
+    let (rc, out, err) = run_pset_script_with_args(
+        "select * from t;\n",
+        &["-A", "-t", "-F", ",", "-z", "-R", ";"],
+    );
+    assert_eq!(rc, 0, "stderr: {err}");
+    assert_eq!(out.as_bytes(), b"1\0;2\0x\n");
+
+    // -z then -F restores the explicit separator.
+    let (rc, out, err) =
+        run_pset_script_with_args("select * from t;\n", &["-A", "-t", "-z", "-F", ","]);
+    assert_eq!(rc, 0, "stderr: {err}");
+    assert_eq!(out, "1,\n2,x\n");
+}
+
+#[test]
+fn cli_zero_separator_flags() {
+    let (rc, out, err) = run_pset_script_with_args("select * from t;\n", &["-A", "-t", "-z", "-0"]);
+    assert_eq!(rc, 0, "stderr: {err}");
+    assert_eq!(err, "", "stderr: {err}");
+    assert_eq!(out.as_bytes(), b"1\0\02\0x\0");
+
+    let (rc, out, err) = run_pset_script_with_args("select * from t;\n", &["-A", "-t", "-z"]);
+    assert_eq!(rc, 0, "stderr: {err}");
+    assert_eq!(out.as_bytes(), b"1\0\n2\0x\n");
+}
+
+#[test]
+fn cli_no_password_flag_is_accepted() {
+    for flag in ["-w", "--no-password"] {
+        let (rc, out, err) = run_pset_script_with_args("select * from t;\n", &[flag]);
+        assert_eq!(rc, 0, "{flag} stderr: {err}");
+        assert_eq!(err, "", "{flag} stderr: {err}");
+        assert_eq!(
+            out, " a | b \n---+---\n 1 | \n 2 | x\n(2 rows)\n\n",
+            "{flag}"
+        );
+    }
 }

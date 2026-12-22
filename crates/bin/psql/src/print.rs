@@ -1,11 +1,12 @@
 //! Result rendering in psql's formats (print.c): aligned (border 0/1/2,
-//! linestyle ascii), unaligned, and the expanded (\x) variants. Widths are
-//! display widths (PQdsplen semantics) computed via the ported wchar crate.
+//! linestyle ascii), unaligned, csv, and the expanded (\x) variants. Widths
+//! are display widths (PQdsplen semantics) computed via the ported wchar crate.
 
 use std::io::Write;
 
 pub const FORMAT_ALIGNED: u8 = 0;
 pub const FORMAT_UNALIGNED: u8 = 1;
+pub const FORMAT_CSV: u8 = 2;
 
 #[derive(Clone)]
 pub struct PrintOptions {
@@ -21,8 +22,7 @@ pub struct PrintOptions {
     /// psql stores an int; print.c clamps anything other than 0/1 to 2.
     pub border: i32,
     pub default_footer: bool,
-    /// Single-byte separator for the (unsupported) CSV format; stored and
-    /// reported by \pset just like C psql.
+    /// Single-byte separator for the CSV format (default ',').
     pub csv_fieldsep: String,
     /// Target width for wrapped/auto-expanded output.
     pub columns: i32,
@@ -311,6 +311,12 @@ pub fn print_table(t: &Table, opt: &PrintOptions, out: &mut dyn Write) -> std::i
             print_unaligned_vertical(t, opt, out)
         } else {
             print_unaligned_text(t, opt, out)
+        }
+    } else if opt.format == FORMAT_CSV {
+        if opt.expanded == 1 {
+            print_csv_vertical(t, opt, out)
+        } else {
+            print_csv_text(t, opt, out)
         }
     } else if opt.expanded == 1 {
         print_aligned_vertical(t, opt, out)
@@ -932,6 +938,94 @@ fn print_unaligned_vertical(
     Ok(())
 }
 
+fn csv_sep(opt: &PrintOptions) -> u8 {
+    opt.csv_fieldsep.as_bytes().first().copied().unwrap_or(b',')
+}
+
+/// csv_escaped_print (print.c): wrap in double quotes and double any inner
+/// double quote. CR/LF are emitted verbatim inside the quotes.
+fn csv_escaped_print(s: &str, out: &mut dyn Write) -> std::io::Result<()> {
+    out.write_all(b"\"")?;
+    for b in s.as_bytes() {
+        if *b == b'"' {
+            out.write_all(b"\"\"")?;
+        } else {
+            out.write_all(&[*b])?;
+        }
+    }
+    out.write_all(b"\"")
+}
+
+/// csv_print_field (print.c): quote only when needed for CSV/COPY safety.
+fn csv_print_field(s: &str, sep: u8, out: &mut dyn Write) -> std::io::Result<()> {
+    let needs_quote = s.as_bytes().contains(&sep)
+        || s.bytes().any(|b| b == b'\r' || b == b'\n' || b == b'"')
+        || s == "\\."
+        || sep == b'\\'
+        || sep == b'.';
+    if needs_quote {
+        csv_escaped_print(s, out)
+    } else {
+        out.write_all(s.as_bytes())
+    }
+}
+
+/// print_csv_text (print.c): title/footer are never printed, header prints
+/// unless tuples-only, and lines end in '\n' regardless of recordsep.
+fn print_csv_text(t: &Table, opt: &PrintOptions, out: &mut dyn Write) -> std::io::Result<()> {
+    let sep = csv_sep(opt);
+    if !opt.tuples_only {
+        for (j, h) in t.headers.iter().enumerate() {
+            if j > 0 {
+                out.write_all(&[sep])?;
+            }
+            csv_print_field(h, sep, out)?;
+        }
+        out.write_all(b"\n")?;
+    }
+    let ncols = t.headers.len();
+    for row in &t.cells {
+        for j in 0..ncols {
+            if j > 0 {
+                out.write_all(&[sep])?;
+            }
+            let v = row
+                .get(j)
+                .and_then(|c| c.as_deref())
+                .unwrap_or(&opt.null_string);
+            csv_print_field(v, sep, out)?;
+        }
+        if ncols > 0 {
+            out.write_all(b"\n")?;
+        }
+    }
+    Ok(())
+}
+
+/// print_csv_vertical (print.c): one "header<sep>value\n" line per cell;
+/// tuples-only and expanded-auto do not change it.
+fn print_csv_vertical(t: &Table, opt: &PrintOptions, out: &mut dyn Write) -> std::io::Result<()> {
+    let sep = csv_sep(opt);
+    let ncols = t.headers.len();
+    if ncols == 0 {
+        return Ok(());
+    }
+    for row in &t.cells {
+        for j in 0..ncols {
+            let h = t.headers.get(j).map(|s| s.as_str()).unwrap_or("");
+            csv_print_field(h, sep, out)?;
+            out.write_all(&[sep])?;
+            let v = row
+                .get(j)
+                .and_then(|c| c.as_deref())
+                .unwrap_or(&opt.null_string);
+            csv_print_field(v, sep, out)?;
+            out.write_all(b"\n")?;
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1133,6 +1227,114 @@ mod tests {
         };
         let s = render(&t, &opt);
         assert_eq!(s, "T\n\na|1\nb|\n\na|2\nb|x\n\nF\n");
+    }
+
+    #[test]
+    fn csv_text_quotes_escapes_and_ignores_title_footer() {
+        let mut t = two_by_two();
+        t.title = Some("Title".into());
+        t.footers = Some(vec!["F".into()]);
+        let opt = PrintOptions {
+            format: FORMAT_CSV,
+            ..PrintOptions::default()
+        };
+        assert_eq!(render(&t, &opt), "a,b\n1,\n2,x\n");
+        let opt = PrintOptions {
+            format: FORMAT_CSV,
+            tuples_only: true,
+            ..PrintOptions::default()
+        };
+        assert_eq!(render(&t, &opt), "1,\n2,x\n");
+        let opt = PrintOptions {
+            format: FORMAT_CSV,
+            null_string: "NULL".into(),
+            ..PrintOptions::default()
+        };
+        assert_eq!(render(&t, &opt), "a,b\n1,NULL\n2,x\n");
+        let opt = PrintOptions {
+            format: FORMAT_CSV,
+            csv_fieldsep: ";".into(),
+            ..PrintOptions::default()
+        };
+        assert_eq!(render(&t, &opt), "a;b\n1;\n2;x\n");
+    }
+
+    #[test]
+    fn csv_print_field_matches_c_quoting_rules() {
+        let t = Table {
+            title: None,
+            headers: vec!["h\"1".into(), "h,2".into(), "plain".into()],
+            aligns: vec!['l', 'l', 'l'],
+            cells: vec![
+                vec![Some("\\.".into()), Some("a,b".into()), Some("x\"y".into())],
+                vec![Some("line1\nline2".into()), Some("cr\rhere".into()), None],
+            ],
+            footers: None,
+        };
+        let opt = PrintOptions {
+            format: FORMAT_CSV,
+            ..PrintOptions::default()
+        };
+        assert_eq!(
+            render(&t, &opt),
+            "\"h\"\"1\",\"h,2\",plain\n\
+\"\\.\",\"a,b\",\"x\"\"y\"\n\
+\"line1\nline2\",\"cr\rhere\",\n"
+        );
+        // A separator of '.' or '\' forces quoting even for plain fields.
+        for sep in [".", "\\"] {
+            let opt = PrintOptions {
+                format: FORMAT_CSV,
+                csv_fieldsep: sep.into(),
+                ..PrintOptions::default()
+            };
+            let t = Table {
+                title: None,
+                headers: vec!["a".into()],
+                aligns: vec!['l'],
+                cells: vec![vec![Some("1".into())]],
+                footers: None,
+            };
+            assert_eq!(render(&t, &opt), "\"a\"\n\"1\"\n", "{sep}");
+        }
+    }
+
+    #[test]
+    fn csv_vertical_and_empty_result() {
+        let mut t = two_by_two();
+        t.title = Some("Title".into());
+        let opt = PrintOptions {
+            format: FORMAT_CSV,
+            expanded: 1,
+            ..PrintOptions::default()
+        };
+        assert_eq!(render(&t, &opt), "a,1\nb,\na,2\nb,x\n");
+        let opt = PrintOptions {
+            format: FORMAT_CSV,
+            expanded: 1,
+            tuples_only: true,
+            ..PrintOptions::default()
+        };
+        // print.c's print_csv_vertical does not honor tuples_only.
+        assert_eq!(render(&t, &opt), "a,1\nb,\na,2\nb,x\n");
+        let empty = Table {
+            title: None,
+            headers: vec!["a".into(), "b".into()],
+            aligns: vec!['l', 'l'],
+            cells: vec![],
+            footers: None,
+        };
+        let opt = PrintOptions {
+            format: FORMAT_CSV,
+            ..PrintOptions::default()
+        };
+        assert_eq!(render(&empty, &opt), "a,b\n");
+        let opt = PrintOptions {
+            format: FORMAT_CSV,
+            tuples_only: true,
+            ..PrintOptions::default()
+        };
+        assert_eq!(render(&empty, &opt), "");
     }
 
     #[test]
