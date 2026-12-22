@@ -14,19 +14,19 @@ validated source-SBOM attachment + provenance attestation steps to the
 workflow config (see [`sbom-validation.md`](sbom-validation.md) §9), still
 with no hosted run evidence.
 
-**W108/W117 update (2026-12-23):** release packaging now stages
-`bin/pg_controldata` (W108) and `bin/pg_checksums` (W117) alongside
-`postgres`, `initdb`, and `psql`; `build_release.sh`,
+**W108/W117/W120 update (2026-12-23):** release packaging now stages
+`bin/pg_controldata` (W108), `bin/pg_checksums` (W117), and `bin/pg_waldump`
+(W120) alongside `postgres`, `initdb`, and `psql`; `build_release.sh`,
 `.github/workflows/release.yml`, `assemble_release_assets.sh`, and
 `test_assemble_release_assets.sh` were updated and locally validated with
 synthetic fixture binaries/share only (no full `dist` build, no real release
 tarball rebuild, no hosted workflow run). All tarball measurements below are
-historical W57/W60 evidence from before `pg_controldata` and `pg_checksums`
-were added (three binaries, 885 checksummed files) and are not measurements
-of the new five-binary tarball. The W57 tarballs also lack
-`bin/pg_controldata` and `bin/pg_checksums` and therefore cannot be validated
-by the updated `assemble_release_assets.sh` `BUILD_INFO.json`
-binaries/layout check.
+historical W57/W60 evidence from before `pg_controldata`, `pg_checksums`, and
+`pg_waldump` were added (three binaries, 885 checksummed files) and are not
+measurements of the new six-binary tarball. The W57 tarballs also lack
+`bin/pg_controldata`, `bin/pg_checksums`, and `bin/pg_waldump` and therefore
+cannot be validated by the updated `assemble_release_assets.sh`
+`BUILD_INFO.json` binaries/layout check.
 
 W117 local validation (2026-12-23): `bash -n` + `shellcheck` on
 `scripts/release/{build_release,assemble_release_assets,test_assemble_release_assets}.sh`,
@@ -42,6 +42,34 @@ script-lint`, `check_doc_paths.py`, `security_ratchet.py --check`,
 `cargo test --locked --offline -p pg_checksums_cli` (24 tests), and
 `git diff --check`. No full `dist` build, no real tarball rebuild, and no
 hosted workflow run.
+
+W120 local validation (2026-12-23): `bash -n`, `shellcheck`, and `actionlint`
+on the updated release scripts/workflow; `test_assemble_release_assets.sh`
+(including new negative cases for a `BUILD_INFO.json` missing `pg_waldump` in
+binaries/layout); synthetic `build_release.sh` packaging from temporary
+fixture binaries/share verifying the six-binary tar listing, internal
+`SHA256SUMS`, `BUILD_INFO.json` binaries/layout, and `MANIFEST.txt`; a
+missing-`pg_waldump` fixture rejected with `pg_waldump binary not found`;
+`test_preflight_upgrade.sh` (new optional tool availability/version cases,
+explicit missing-tool FAILs, updated checksum-disabled warning); and
+`scripts/ops/preflight_upgrade.sh` run on a live Linux pgrust data directory
+with packaged `pg_checksums`/`pg_waldump` detected as PASS (warnings only,
+exit 0; `pg_controldata` was absent from the W109 artifact so the built-in
+CRC32C probe ran). Live pgrust data-directory results using the W109 Linux
+aarch64 artifact (`7b966c5883`) plus `pg_checksums`/`pg_waldump` built from
+the W120 checkout in the Debian 12 container: fresh `initdb` `pg_checksums
+--check -D <data>` PASS (950 files, 2875 blocks, 0 bad, data checksum version
+1); after starting the server, inserting heap rows and a `pgrcolumnar` table,
+and cleanly shutting down, `pg_checksums --check` FAILED with `could not read
+block 0 in file ".../base/5/pgrc_<oid>/rowid": read 16 of 8192`;
+`pg_waldump -p <data>/pg_wal <first-segment> --limit 1` exited 0 with an
+`rmgr: XLOG` record, `--stats --limit 25` exited 0 with `WAL statistics
+between`/`Total` (including `pgrc` in full stats), while unbounded to-end
+`--stats` printed the complete table then exited 1 with `invalid record
+length ... got 0` at the zeroed WAL tail (release smoke therefore uses
+bounded `--limit` reads). Local evidence was saved outside the repository
+under `pgrust-linux-artifacts/w120-live-validation`. No full `dist` build,
+no real release tarball rebuild, and no hosted workflow run.
 
 Related documents:
 

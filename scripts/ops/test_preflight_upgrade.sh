@@ -95,17 +95,43 @@ if computed != stored:
 print('pg_control version number:            1800')
 PY
 EOF
+cat > "$PGRUST_BIN/pg_checksums" <<'EOF'
+#!/usr/bin/env bash
+if [ "${1:-}" = "--version" ] || [ "${1:-}" = "-V" ]; then
+    echo "pg_checksums (PostgreSQL) 18.6 (pgrust)"
+    exit 0
+fi
+if [ "${1:-}" = "--help" ] || [ "${1:-}" = "-?" ]; then
+    echo "pg_checksums verifies or enables/disables data checksums."
+    exit 0
+fi
+exit 1
+EOF
+cat > "$PGRUST_BIN/pg_waldump" <<'EOF'
+#!/usr/bin/env bash
+if [ "${1:-}" = "--version" ] || [ "${1:-}" = "-V" ]; then
+    echo "pg_waldump (PostgreSQL) 18.6 (pgrust)"
+    exit 0
+fi
+if [ "${1:-}" = "--help" ] || [ "${1:-}" = "-?" ]; then
+    echo "pg_waldump decodes and displays WAL records."
+    exit 0
+fi
+exit 1
+EOF
 chmod +x "$PGRUST_BIN/postgres" "$PGRUST_BIN/initdb" "$PGRUST_BIN/pg_controldata" \
+    "$PGRUST_BIN/pg_checksums" "$PGRUST_BIN/pg_waldump" \
     "$PG_BIN/pg_dump" "$PG_BIN/pg_restore" "$PG_BIN/psql" "$PG_BIN/pg_dumpall"
 cp "$PGRUST_BIN/postgres" "$PGRUST_BIN/initdb" "$PGRUST_BIN_NOTOOL/"
 cp "$PG_BIN/pg_dump" "$PG_BIN/pg_restore" "$PG_BIN/psql" "$PG_BIN/pg_dumpall" "$PG_BIN_NOTOOL/"
 
 make_datadir() {
     local dir=$1
+    local checksum_version=${2:-1}
     mkdir -p "$dir/base" "$dir/pg_wal" "$dir/global"
     printf '18\n' > "$dir/PG_VERSION"
     chmod 700 "$dir"
-    python3 - "$dir/global/pg_control" <<'PY'
+    python3 - "$dir/global/pg_control" "$checksum_version" <<'PY'
 import struct
 import sys
 
@@ -129,7 +155,7 @@ struct.pack_into('<I', buf, 204, 8)
 struct.pack_into('<I', buf, 216, 8192)
 struct.pack_into('<I', buf, 228, 16777216)
 buf[248] = 1
-struct.pack_into('<I', buf, 252, 1)
+struct.pack_into('<I', buf, 252, int(sys.argv[2]))
 struct.pack_into('<I', buf, 292, crc32c(buf[:292]))
 with open(sys.argv[1], 'wb') as f:
     f.write(buf)
@@ -281,11 +307,12 @@ run_crc_case() {
         cat "$out" >&2
         exit 1
     fi
-    python3 - "$out" "$name" "$crc_status" "$tool_status" "$marker" "$expect_substr" <<'PY'
+    python3 - "$out" "$name" "$crc_status" "$tool_status" "$marker" "$expect_substr" "$bin_dir" <<'PY'
 import json
+import os
 import sys
 
-path, name, crc_status, tool_status, marker, expect_substr = sys.argv[1:7]
+path, name, crc_status, tool_status, marker, expect_substr, tool_bin_dir = sys.argv[1:8]
 with open(path, encoding='utf-8') as f:
     data = json.load(f)
 checks = {c["id"]: c for c in data["checks"]}
@@ -318,6 +345,27 @@ if tool_status == "PASS":
         raise SystemExit(f"{name}: unexpected pg_controldata_version {meta.get('pg_controldata_version')!r}")
 if tool_status == "WARN" and meta.get("pg_controldata_path"):
     raise SystemExit(f"{name}: missing tool but metadata pg_controldata_path is set")
+for check_id, tool_name, meta_prefix in (
+    ("binary.tool.pg_checksums", "pg_checksums", "pg_checksums"),
+    ("binary.tool.pg_waldump", "pg_waldump", "pg_waldump"),
+):
+    opt = checks.get(check_id)
+    if not opt:
+        raise SystemExit(f"{name}: missing {check_id} check")
+    tool_path = os.path.join(tool_bin_dir, tool_name)
+    want_opt = "PASS" if os.path.isfile(tool_path) and os.access(tool_path, os.X_OK) else "WARN"
+    if opt["status"] != want_opt:
+        raise SystemExit(f"{name}: {check_id} status {opt['status']!r} != {want_opt!r}: {opt}")
+    if want_opt == "PASS":
+        if not meta.get(f"{meta_prefix}_path"):
+            raise SystemExit(f"{name}: metadata {meta_prefix}_path is empty")
+        if "18.6" not in meta.get(f"{meta_prefix}_version", ""):
+            raise SystemExit(f"{name}: unexpected {meta_prefix}_version {meta.get(f'{meta_prefix}_version')!r}")
+    else:
+        if meta.get(f"{meta_prefix}_path"):
+            raise SystemExit(f"{name}: missing {tool_name} but metadata {meta_prefix}_path is set")
+        if "ship bin/" not in opt["detail"]:
+            raise SystemExit(f"{name}: missing-tool detail lacks packaged hint: {opt}")
 PY
     printf 'PASS case=%s control_crc=%s tool=%s exit=%s\n' \
         "$name" "$crc_status" "$tool_status" "$rc"
@@ -341,4 +389,91 @@ run_crc_case crc-valid-strict-builtin 1 PASS WARN \
     "$PGRUST_BIN_NOTOOL" "$PG_BIN_NOTOOL" no yes "built-in read-only probe" \
     --strict
 
-echo "$SCRIPT_NAME: all preflight PGRUST_FORMAT/CRC tests passed (7 marker + 7 CRC cases)"
+run_optional_tool_failure() {
+    local name=$1 flag=$2 check_id=$3
+    local dir="$TMPROOT/$name.datadir"
+    local out="$TMPROOT/$name.json"
+    local err="$TMPROOT/$name.err"
+    local rc
+
+    make_datadir "$dir"
+    write_valid_marker "$dir/PGRUST_FORMAT"
+    set +e
+    "$PREFLIGHT" \
+        --data-dir "$dir" \
+        --pgrust-bin "$PGRUST_BIN_NOTOOL" \
+        --pg-bin "$PG_BIN_NOTOOL" \
+        --share-dir "$SHARE_DIR" \
+        --offline --min-free-mb 0 --json "$flag" > "$out" 2> "$err"
+    rc=$?
+    set -e
+    if [ "$rc" -ne 1 ]; then
+        echo "$SCRIPT_NAME: FAIL case=$name exit=$rc expected=1" >&2
+        cat "$err" >&2
+        cat "$out" >&2
+        exit 1
+    fi
+    python3 - "$out" "$name" "$check_id" <<'PY'
+import json
+import sys
+
+path, name, check_id = sys.argv[1:4]
+with open(path, encoding='utf-8') as f:
+    data = json.load(f)
+checks = {c["id"]: c for c in data["checks"]}
+check = checks.get(check_id)
+if not check:
+    raise SystemExit(f"{name}: missing {check_id} check")
+if check["status"] != "FAIL":
+    raise SystemExit(f"{name}: {check_id} status {check['status']!r} != 'FAIL': {check}")
+if "missing or not executable" not in check["detail"]:
+    raise SystemExit(f"{name}: unexpected detail: {check}")
+PY
+    printf 'PASS case=%s check=%s FAIL exit=%s\n' "$name" "$check_id" "$rc"
+}
+
+run_optional_tool_failure missing-pg-checksums \
+    "--pg-checksums=$TMPROOT/no-such-pg-checksums" binary.tool.pg_checksums
+run_optional_tool_failure missing-pg-waldump \
+    "--pg-waldump=$TMPROOT/no-such-pg-waldump" binary.tool.pg_waldump
+
+# Explicit overrides make the optional tools PASS even when absent beside bins.
+make_datadir "$TMPROOT/checksums-disabled.datadir" 0
+write_valid_marker "$TMPROOT/checksums-disabled.datadir/PGRUST_FORMAT"
+"$PREFLIGHT" \
+    --data-dir "$TMPROOT/checksums-disabled.datadir" \
+    --pgrust-bin "$PGRUST_BIN_NOTOOL" \
+    --pg-bin "$PG_BIN_NOTOOL" \
+    --share-dir "$SHARE_DIR" \
+    --pg-checksums "$PGRUST_BIN/pg_checksums" \
+    --pg-waldump "$PGRUST_BIN/pg_waldump" \
+    --offline --min-free-mb 0 --json > "$TMPROOT/checksums-disabled.json" \
+    2> "$TMPROOT/checksums-disabled.err"
+python3 - "$TMPROOT/checksums-disabled.json" <<'PY'
+import json
+import sys
+
+with open(sys.argv[1], encoding='utf-8') as f:
+    data = json.load(f)
+checks = {c["id"]: c for c in data["checks"]}
+for check_id in ("binary.tool.pg_checksums", "binary.tool.pg_waldump"):
+    if checks[check_id]["status"] != "PASS":
+        raise SystemExit(f"checksums-disabled: {check_id} != PASS: {checks[check_id]}")
+    if "availability/version only" not in checks[check_id]["detail"]:
+        raise SystemExit(f"checksums-disabled: unexpected detail: {checks[check_id]}")
+warn = checks.get("datadir.checksums")
+if not warn or warn["status"] != "WARN":
+    raise SystemExit(f"checksums-disabled: datadir.checksums != WARN: {warn}")
+if "packaged bin/pg_checksums" not in warn["detail"]:
+    raise SystemExit(f"checksums-disabled: stale warning text: {warn}")
+if "no pg_checksums tool is shipped" in warn["detail"]:
+    raise SystemExit(f"checksums-disabled: unshipped claim remains: {warn}")
+meta = data["metadata"]
+if not meta.get("pg_checksums_version", "").startswith("pg_checksums (PostgreSQL) 18.6"):
+    raise SystemExit(f"checksums-disabled: unexpected pg_checksums_version: {meta}")
+if not meta.get("pg_waldump_version", "").startswith("pg_waldump (PostgreSQL) 18.6"):
+    raise SystemExit(f"checksums-disabled: unexpected pg_waldump_version: {meta}")
+PY
+printf 'PASS case=checksums-disabled optional-tools=PASS warning=updated\n'
+
+echo "$SCRIPT_NAME: all preflight PGRUST_FORMAT/CRC tests passed (7 marker + 7 CRC + 2 optional-tool failure + 1 checksum-disabled cases)"

@@ -28,13 +28,13 @@ name: Release
 #       needs a GLIBC symbol newer than 2.34.
 #     * macOS arm64 builds natively on macos-15 (Apple Silicon).
 #     * All jobs build the dist profile, main_main/full, producing binaries
-#       postgres + initdb + psql + pg_controldata + pg_checksums and the staged
-#       share tree.
+#       postgres + initdb + psql + pg_controldata + pg_checksums +
+#       pg_waldump and the staged share tree.
 #   - packages each target with scripts/release/build_release.sh
 #     (tarball + .sha256 + BUILD_INFO.json + SHA256SUMS)
 #   - smoke-tests the unpacked tarball: layout, SHA256SUMS, --version/--help
-#     checks (including pg_controldata and pg_checksums on the fresh cluster),
-#     then a disposable initdb + server start + psql SELECT version() and
+#     checks (including pg_controldata, pg_checksums and pg_waldump on the
+#     fresh cluster), then a disposable initdb + server start + psql SELECT version() and
 #     SQL/columnar checks with cleanup (Linux runs as unprivileged pgrust
 #     inside the container because the server refuses root)
 #   - attest: downloads platform artifacts + `source-sbom`, runs
@@ -369,15 +369,18 @@ jobs:
           # Debian 12 container so the artifact glibc floor matches README
           # (2.34+). psql is the Rust client in crates/bin/psql,
           # pg_controldata is the read-only control-file/CRC CLI in
-          # crates/bin/pg_controldata, and pg_checksums is the offline page
-          # checksum CLI in crates/bin/pg_checksums; the tarball contract is
-          # bin/{postgres,initdb,psql,pg_controldata,pg_checksums} + bin/share/.
+          # crates/bin/pg_controldata, pg_checksums is the offline page
+          # checksum CLI in crates/bin/pg_checksums, and pg_waldump is the
+          # offline read-only WAL decode/statistics CLI in crates/bin/pg_waldump;
+          # the tarball contract is
+          # bin/{postgres,initdb,psql,pg_controldata,pg_checksums,pg_waldump}
+          # + bin/share/.
           CARGO_INCREMENTAL=0 TZ=UTC LC_ALL=C cargo build \
             --profile dist \
             --locked \
             --target "$TARGET" \
             -p main_main -p initdb -p psql -p pg_controldata_cli \
-            -p pg_checksums_cli \
+            -p pg_checksums_cli -p pg_waldump_cli \
             --features main_main/full
       - name: Verify built binaries and staged share tree
         run: |
@@ -388,6 +391,7 @@ jobs:
           test -x "$BIN_DIR/psql"
           test -x "$BIN_DIR/pg_controldata"
           test -x "$BIN_DIR/pg_checksums"
+          test -x "$BIN_DIR/pg_waldump"
           test -f "$BIN_DIR/share/postgres.bki"
           test -d "$BIN_DIR/share/timezone"
           test -d "$BIN_DIR/share/extension"
@@ -398,11 +402,13 @@ jobs:
           "$BIN_DIR/pg_controldata" --help >/dev/null
           "$BIN_DIR/pg_checksums" --version
           "$BIN_DIR/pg_checksums" --help >/dev/null
+          "$BIN_DIR/pg_waldump" --version
+          "$BIN_DIR/pg_waldump" --help >/dev/null
       - name: Verify Linux glibc symbol floor (max GLIBC_2.34)
         run: |
           set -euo pipefail
           BIN_DIR="target/$TARGET/dist"
-          for bin in postgres initdb psql pg_controldata pg_checksums; do
+          for bin in postgres initdb psql pg_controldata pg_checksums pg_waldump; do
             versions="$(objdump -T "$BIN_DIR/$bin" \
               | grep -oE 'GLIBC_[0-9]+(\.[0-9]+)+' \
               | sed 's/^GLIBC_//' \
@@ -512,6 +518,8 @@ jobs:
           "$ROOT/bin/pg_controldata" --help >/dev/null
           "$ROOT/bin/pg_checksums" --version
           "$ROOT/bin/pg_checksums" --help >/dev/null
+          "$ROOT/bin/pg_waldump" --version
+          "$ROOT/bin/pg_waldump" --help >/dev/null
           mkdir -p "$SMOKE_DIR/data" "$SMOKE_DIR/socket"
           (
             ulimit -s 65520 2>/dev/null || true
@@ -606,6 +614,22 @@ jobs:
             echo "server exited non-zero after SIGINT: $wait_rc" >&2
             exit 1
           fi
+          WAL_SEG="$(ls "$SMOKE_DIR/data/pg_wal" | grep -E '^[0-9A-F]{24}$' | LC_ALL=C sort | head -n 1 || true)"
+          test -n "$WAL_SEG"
+          # Bounded reads: current pgrust WAL ends in zero space, so a
+          # to-end read reports an invalid record length at the zero tail.
+          "$ROOT/bin/pg_waldump" -p "$SMOKE_DIR/data/pg_wal" "$WAL_SEG" --limit 1 \
+            >"$SMOKE_DIR/pg_waldump_first.out" 2>"$SMOKE_DIR/pg_waldump_first.err"
+          grep -q 'rmgr: ' "$SMOKE_DIR/pg_waldump_first.out"
+          "$ROOT/bin/pg_waldump" -p "$SMOKE_DIR/data/pg_wal" "$WAL_SEG" --stats --limit 25 \
+            >"$SMOKE_DIR/pg_waldump_stats.out" 2>"$SMOKE_DIR/pg_waldump_stats.err"
+          grep -q '^WAL statistics between ' "$SMOKE_DIR/pg_waldump_stats.out"
+          grep -q '^Total ' "$SMOKE_DIR/pg_waldump_stats.out"
+          if [ -s "$SMOKE_DIR/pg_waldump_first.err" ] || [ -s "$SMOKE_DIR/pg_waldump_stats.err" ]; then
+            echo "pg_waldump reported warnings on fresh initdb cluster:" >&2
+            cat "$SMOKE_DIR/pg_waldump_first.err" "$SMOKE_DIR/pg_waldump_stats.err" >&2
+            exit 1
+          fi
           echo "SMOKE_OK"
           SMOKE_SCRIPT_EOF
           chmod 0755 "$SMOKE_SCRIPT"
@@ -629,7 +653,7 @@ jobs:
               PGRUST_BUILD_ID="${PGRUST_BUILD_ID:-}" \
               bash "$SMOKE_SCRIPT"
           fi
-          echo "::notice title=Tarball smoke::$(basename "$TARBALL") passed layout, checksum, pg_controldata/pg_checksums, and live SQL/columnar smoke."
+          echo "::notice title=Tarball smoke::$(basename "$TARBALL") passed layout, checksum, pg_controldata/pg_checksums/pg_waldump, and live SQL/columnar smoke."
       - name: Upload platform release artifacts
         uses: actions/upload-artifact@v4
         with:
@@ -678,16 +702,18 @@ jobs:
         run: |
           # Heavy fat-LTO build (~943 workspace members). psql is the Rust
           # client in crates/bin/psql, pg_controldata is the read-only
-          # control-file/CRC CLI in crates/bin/pg_controldata, and pg_checksums
-          # is the offline page checksum CLI in crates/bin/pg_checksums; the
-          # tarball contract is
-          # bin/{postgres,initdb,psql,pg_controldata,pg_checksums} + bin/share/.
+          # control-file/CRC CLI in crates/bin/pg_controldata, pg_checksums is
+          # the offline page checksum CLI in crates/bin/pg_checksums, and
+          # pg_waldump is the offline read-only WAL decode/statistics CLI in
+          # crates/bin/pg_waldump; the tarball contract is
+          # bin/{postgres,initdb,psql,pg_controldata,pg_checksums,pg_waldump}
+          # + bin/share/.
           CARGO_INCREMENTAL=0 TZ=UTC LC_ALL=C cargo build \
             --profile dist \
             --locked \
             --target "$TARGET" \
             -p main_main -p initdb -p psql -p pg_controldata_cli \
-            -p pg_checksums_cli \
+            -p pg_checksums_cli -p pg_waldump_cli \
             --features main_main/full
       - name: Verify built binaries and staged share tree
         run: |
@@ -698,6 +724,7 @@ jobs:
           test -x "$BIN_DIR/psql"
           test -x "$BIN_DIR/pg_controldata"
           test -x "$BIN_DIR/pg_checksums"
+          test -x "$BIN_DIR/pg_waldump"
           test -f "$BIN_DIR/share/postgres.bki"
           test -d "$BIN_DIR/share/timezone"
           test -d "$BIN_DIR/share/extension"
@@ -708,6 +735,8 @@ jobs:
           "$BIN_DIR/pg_controldata" --help >/dev/null
           "$BIN_DIR/pg_checksums" --version
           "$BIN_DIR/pg_checksums" --help >/dev/null
+          "$BIN_DIR/pg_waldump" --version
+          "$BIN_DIR/pg_waldump" --help >/dev/null
       - name: "TODO: macOS Developer ID sign + notarize (BLOCKING for GA; gated on secrets)"
         env:
           MACOS_SIGN_CERT_P12_BASE64: ${{ secrets.MACOS_SIGN_CERT_P12_BASE64 }}
@@ -832,6 +861,8 @@ jobs:
           "$ROOT/bin/pg_controldata" --help >/dev/null
           "$ROOT/bin/pg_checksums" --version
           "$ROOT/bin/pg_checksums" --help >/dev/null
+          "$ROOT/bin/pg_waldump" --version
+          "$ROOT/bin/pg_waldump" --help >/dev/null
           mkdir -p "$SMOKE_DIR/data" "$SMOKE_DIR/socket"
           (
             ulimit -s 65520 2>/dev/null || true
@@ -926,6 +957,22 @@ jobs:
             echo "server exited non-zero after SIGINT: $wait_rc" >&2
             exit 1
           fi
+          WAL_SEG="$(ls "$SMOKE_DIR/data/pg_wal" | grep -E '^[0-9A-F]{24}$' | LC_ALL=C sort | head -n 1 || true)"
+          test -n "$WAL_SEG"
+          # Bounded reads: current pgrust WAL ends in zero space, so a
+          # to-end read reports an invalid record length at the zero tail.
+          "$ROOT/bin/pg_waldump" -p "$SMOKE_DIR/data/pg_wal" "$WAL_SEG" --limit 1 \
+            >"$SMOKE_DIR/pg_waldump_first.out" 2>"$SMOKE_DIR/pg_waldump_first.err"
+          grep -q 'rmgr: ' "$SMOKE_DIR/pg_waldump_first.out"
+          "$ROOT/bin/pg_waldump" -p "$SMOKE_DIR/data/pg_wal" "$WAL_SEG" --stats --limit 25 \
+            >"$SMOKE_DIR/pg_waldump_stats.out" 2>"$SMOKE_DIR/pg_waldump_stats.err"
+          grep -q '^WAL statistics between ' "$SMOKE_DIR/pg_waldump_stats.out"
+          grep -q '^Total ' "$SMOKE_DIR/pg_waldump_stats.out"
+          if [ -s "$SMOKE_DIR/pg_waldump_first.err" ] || [ -s "$SMOKE_DIR/pg_waldump_stats.err" ]; then
+            echo "pg_waldump reported warnings on fresh initdb cluster:" >&2
+            cat "$SMOKE_DIR/pg_waldump_first.err" "$SMOKE_DIR/pg_waldump_stats.err" >&2
+            exit 1
+          fi
           echo "SMOKE_OK"
           SMOKE_SCRIPT_EOF
           chmod 0755 "$SMOKE_SCRIPT"
@@ -935,7 +982,7 @@ jobs:
             PLATFORM="$PLATFORM" \
             PGRUST_BUILD_ID="${PGRUST_BUILD_ID:-}" \
             bash "$SMOKE_SCRIPT"
-          echo "::notice title=Tarball smoke::$(basename "$TARBALL") passed layout, checksum, pg_controldata/pg_checksums, and live SQL/columnar smoke."
+          echo "::notice title=Tarball smoke::$(basename "$TARBALL") passed layout, checksum, pg_controldata/pg_checksums/pg_waldump, and live SQL/columnar smoke."
       - name: Upload platform release artifacts
         uses: actions/upload-artifact@v4
         with:

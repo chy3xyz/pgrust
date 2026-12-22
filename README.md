@@ -56,10 +56,10 @@ WebAssembly, no install.
 **On your machine:** download a release tarball from
 <https://pgrust.com/downloads/v0.4-beta/>. Each one is self-contained: it
 carries pgrust's own `bin/postgres`, `bin/initdb`, `bin/psql`, the read-only
-`bin/pg_controldata` and offline `bin/pg_checksums` tools, plus the share
-files they read, so you do not need a PostgreSQL install. The tarballs do not
-include `pg_waldump`, `pg_dump`, `pg_restore`, `pg_ctl`, `pg_basebackup`, or
-other native PostgreSQL server/backup tools. The Linux
+`bin/pg_controldata`, offline `bin/pg_checksums`, and offline read-only
+`bin/pg_waldump` tools, plus the share files they read, so you do not need a
+PostgreSQL install. The tarballs do not include `pg_dump`, `pg_restore`,
+`pg_ctl`, `pg_basebackup`, or other native PostgreSQL server/backup tools. The Linux
 binaries need glibc 2.34 or newer (Debian 12, Ubuntu 22.04, RHEL/Rocky 9 and
 later); the macOS binaries need macOS 11 or newer.
 

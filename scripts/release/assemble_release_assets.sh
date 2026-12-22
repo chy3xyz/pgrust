@@ -358,6 +358,7 @@ for platform in platforms:
         "psql",
         "pg_controldata",
         "pg_checksums",
+        "pg_waldump",
     ]
     if info.get("binaries") != expected_binaries:
         fail(
@@ -365,7 +366,7 @@ for platform in platforms:
             f"expected {expected_binaries!r}"
         )
     expected_layout = (
-        "bin/{postgres,initdb,psql,pg_controldata,pg_checksums,share/}"
+        "bin/{postgres,initdb,psql,pg_controldata,pg_checksums,pg_waldump,share/}"
     )
     if info.get("layout") != expected_layout:
         fail(
@@ -498,7 +499,7 @@ manifest_lines.extend(
         "Source SBOM is attached as pgrust-<version>-source.cdx.json and listed in SHA256SUMS.",
         "Tarballs contain README.md, LICENSE, NOTICE, ACKNOWLEDGEMENTS.md,",
         "CHANGELOG.md, BUILD_INFO.json, SHA256SUMS and",
-        "bin/{postgres,initdb,psql,pg_controldata,pg_checksums,share/}.",
+        "bin/{postgres,initdb,psql,pg_controldata,pg_checksums,pg_waldump,share/}.",
     ]
 )
 manifest_text = "\n".join(manifest_lines) + "\n"
