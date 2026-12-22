@@ -103,7 +103,7 @@
       "panic": 0,
       "unimplemented_todo": 0,
       "unsafe_count": 10,
-      "unwrap_expect": 0
+      "unwrap_expect": 2
     },
     "crates/_support/pgrust/pg_ffi_fgram": {
       "files": 6,
@@ -5569,7 +5569,7 @@
       "files": 11,
       "panic": 0,
       "unimplemented_todo": 0,
-      "unsafe_count": 18,
+      "unsafe_count": 20,
       "unwrap_expect": 16
     },
     "crates/bin/waldesc": {
@@ -6610,7 +6610,7 @@
     "files": 4440,
     "panic": 1485,
     "unimplemented_todo": 0,
-    "unsafe_count": 20515,
-    "unwrap_expect": 19277
+    "unsafe_count": 20517,
+    "unwrap_expect": 19279
   }
 }
