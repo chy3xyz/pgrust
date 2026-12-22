@@ -627,10 +627,12 @@ build_pg_regress() {
     fi
     info "building pg_regress from vendored 18.6 source against $PG_CONFIG"
     local build_src="$RUN_DIR/pg_regress-src"
-    local inc lib cppflags ldflags extra_inc extra_lib pg_libs host_tuple dlsuffix
+    local inc inc_server lib pkglib cppflags ldflags extra_inc extra_lib pg_libs host_tuple dlsuffix
     mkdir -p "$build_src"
     inc=$("$PG_CONFIG" --includedir)
+    inc_server=$("$PG_CONFIG" --includedir-server)
     lib=$("$PG_CONFIG" --libdir)
+    pkglib=$("$PG_CONFIG" --pkglibdir)
     cppflags=$("$PG_CONFIG" --cppflags)
     ldflags=$("$PG_CONFIG" --ldflags)
     pg_libs=$("$PG_CONFIG" --libs)
@@ -664,13 +666,15 @@ EOF
 
     # pg_regress.c needs the generated pg_config_paths.h and frontend/server
     # headers. Only -I flags are taken from pg_config --cppflags so a stale
-    # -isysroot on the host does not break the compile.
+    # -isysroot on the host does not break the compile. Keep internal headers
+    # first (Homebrew layout) but also include --includedir-server and link
+    # with --pkglibdir, which Debian splits out of --includedir/--libdir.
     # shellcheck disable=SC2086
     if ! "$CC_BIN" -O2 \
-        -I"$build_src" -I"$inc/internal" -I"$inc/server" -I"$inc" $extra_inc \
+        -I"$build_src" -I"$inc/internal" -I"$inc_server" -I"$inc/server" -I"$inc" $extra_inc \
         -DHOST_TUPLE="\"$host_tuple\"" -DSHELLPROG="\"/bin/sh\"" \
         "$REGRESS_DIR/pg_regress.c" "$REGRESS_DIR/pg_regress_main.c" \
-        -L"$lib" $extra_lib $pg_libs -lpq \
+        -L"$lib" -L"$pkglib" $extra_lib $pg_libs -lpq \
         -o "$PGREGRESS_BIN" >"$BUILD_LOG" 2>&1; then
         cat "$BUILD_LOG" >&2
         die "failed to compile pg_regress (log: $BUILD_LOG)"
