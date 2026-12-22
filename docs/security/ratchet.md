@@ -589,15 +589,14 @@ missing) all passed. Baseline diff touches only `crates/gravity/fn`
 ## Current baseline snapshot (2026-12-22)
 
 Generated with `python3 scripts/ci/security_ratchet.py --update` on the
-merged baseline after W115/W121/W122 (adds W115 kernels phase-2 helpers,
-W121 `mcx` AtomicFn/typed ledger boundaries, W122 `gravity/abi` safe
-breaker/buildrows reductions; includes W112/W113/W118/W120 tooling crates).
-Scanned: **4,449 files in 945 crate directories**.
+merged baseline after W115/W121/W122/W130 (adds W130 `gravity/lowerv4`
+safe byte/slice views and typed host-value refusals). Scanned:
+**4,450 files in 945 crate directories**.
 
 | Metric | Count |
 |---|---:|
-| `unsafe_count` | 14,210 |
-| `unwrap_expect` | 14,312 |
+| `unsafe_count` | 14,187 |
+| `unwrap_expect` | 14,104 |
 | `panic` | 1,130 |
 | `unimplemented_todo` | 0 |
 
@@ -609,7 +608,7 @@ Top offenders by crate (current snapshot):
 | --- | ---: |
 | `crates/backend/snowball/dict_snowball` | 731 |
 | `crates/gravity/kernels` | 619 |
-| `crates/gravity/lowerv4` | 309 |
+| `crates/gravity/lowerv4` | 286 |
 | `crates/_support/pagepool` | 303 |
 | `crates/gravity/hosts` | 296 |
 | `crates/gravity/exec` | 291 |
