@@ -215,16 +215,23 @@ Prerequisites:
   (and `ulimit -u` where applicable) above target connections plus headroom.
 
 Linux 5k-connection tuning (read-only notes; the driver never changes sysctls):
-  ulimit -n / LimitNOFILE >= target+256 (e.g. 65536); ulimit -u / LimitNPROC
-  >= target+256; net.core.somaxconn >= 4096; net.ipv4.tcp_max_syn_backlog
-  >= 4096; net.ipv4.ip_local_port_range wide enough (e.g. 10000 65000);
-  net.ipv4.tcp_tw_reuse=1 for client churn; fs.file-max and fs.nr_open >
-  target; kernel.threads-max > target (one thread per connection);
-  vm.max_map_count >= target*2; vm.overcommit_memory=0 or 1; THP madvise or
-  never for stable RSS; low vm.swappiness. Server itself: ulimit -s 65520,
-  RUST_MIN_STACK=33554432, max_stack_depth=60000, max_connections >= target +
-  reserved + sampler, io_method=sync or worker. macOS thread ceiling is ~2048
-  per process: use Linux for 5k validation.
+  client ulimit -n >= target+256 (65536 is ample for 5k client sockets).
+  pgrust server ulimit -n / LimitNOFILE is one process-wide fd table and must
+  cover max_connections: ~5 setup fds/session plus a per-session cache share.
+  For max_connections=6000 (~6078 sessions) allow ~>=384k fds to avoid the
+  "open file limit leaves N descriptors per session" warning; use e.g.
+  1048576 (65536 failed startup in W45 with AcquireExternalFD: Too many open
+  files). ulimit -u / LimitNPROC >= target+256; net.core.somaxconn >= 4096;
+  net.ipv4.tcp_max_syn_backlog >= 4096; net.ipv4.ip_local_port_range wide
+  enough (e.g. 10000 65000); net.ipv4.tcp_tw_reuse=1 for client churn;
+  fs.file-max and fs.nr_open > target; kernel.threads-max > target (one
+  thread per connection); vm.max_map_count >= target*2;
+  vm.overcommit_memory=0 or 1; THP madvise or never for stable RSS; low
+  vm.swappiness. Server itself: ulimit -s 65520, RUST_MIN_STACK=33554432,
+  max_stack_depth=60000, max_connections >= target + reserved + sampler,
+  io_method=sync or worker. macOS thread ceiling is ~2048 per process: use
+  Linux for 5k validation.
+  See docs/production/soak-linux-results.md for Linux aarch64 short-run data.
 
 Methodology and acceptance criteria:
   docs/production/soak-and-connection-testing.md
@@ -485,7 +492,11 @@ print_tuning_notes() {
     local target="$1"
     cat <<EOF
 Linux tuning checklist for ${target} connections (read-only notes; driver never changes sysctls):
-  * client/server fds: ulimit -n >= $((target + 256)); systemd LimitNOFILE=65536
+  * client fds: ulimit -n >= $((target + 256))
+  * pgrust server fds: one process fd table sized to max_connections
+    (~5 setup fds/session + per-session cache share; ~>=384k for 6000
+    sessions to avoid the per-session warning; use 1048576. LimitNOFILE=65536
+    failed startup with AcquireExternalFD EMFILE in W45)
   * processes/threads: ulimit -u / LimitNPROC >= $((target + 256)); kernel.threads-max > ${target}
   * accept burst: net.core.somaxconn >= 4096; net.ipv4.tcp_max_syn_backlog >= 4096
   * ephemeral ports: net.ipv4.ip_local_port_range wide enough (e.g. 10000 65000); net.ipv4.tcp_tw_reuse=1 for churn
@@ -522,9 +533,14 @@ collect_server_pids() {
         [ "$pid" != "$$" ] || continue
         [ "$pid" != "$PPID" ] || continue
         cmd="$(ps -p "$pid" -o command= 2>/dev/null || true)"
+        # A transient match (command-substitution subshell, pgrep/pgrep's
+        # sibling, a wrapper that exited after the pgrep scan) has no
+        # command by now; keep it out of the server process set.
+        [ -n "$cmd" ] || continue
         case "$cmd" in
             *connection_soak.sh*) continue ;;
             *"/pgbench "*|"pgbench "*|*"/psql "*|"psql "*) continue ;;
+            pgrep[[:space:]]*|*/pgrep[[:space:]]*|ps[[:space:]]*|*/ps[[:space:]]*) continue ;;
         esac
         matched+=("$pid")
     done <<< "$pids"
