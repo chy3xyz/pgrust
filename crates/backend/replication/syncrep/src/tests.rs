@@ -5,6 +5,23 @@ fn p(s: &str) -> SyncRepConfigData {
 }
 
 #[test]
+fn announce_is_rearmed_when_a_walsender_becomes_sync() {
+    // Reused backend threads must not inherit a prior walsender session's
+    // announce_next_takeover=false; a slot starts at priority 0 and becoming
+    // a sync standby (any priority > 0) re-arms the takeover log.
+    assert!(crate::should_reset_announce_on_priority_change(0, 1));
+    assert!(crate::should_reset_announce_on_priority_change(0, 2));
+    // Already a sync standby (priority change or same priority) keeps the
+    // current announcement state, as in C.
+    assert!(!crate::should_reset_announce_on_priority_change(1, 2));
+    assert!(!crate::should_reset_announce_on_priority_change(2, 1));
+    // Losing sync standby status does not itself re-arm; SyncRepReleaseWaiters
+    // sets announce_next_takeover when the walsender is no longer a candidate.
+    assert!(!crate::should_reset_announce_on_priority_change(1, 0));
+    assert!(!crate::should_reset_announce_on_priority_change(0, 0));
+}
+
+#[test]
 fn parse_bare_list() {
     let c = p("s1");
     assert_eq!((c.num_sync, c.syncrep_method), (1, SYNC_REP_PRIORITY));

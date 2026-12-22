@@ -40,9 +40,19 @@ node plus a two-level native cascade passed, and bounded RPO/RTO under an
 injected replication gap showed 20 lost rows / 3048 bytes lag / ~126 ms RTO.
 Those are disposable-artifact characterization results, **not** production
 evidence: pgrust promotion remains gated/experimental, HA fencing/quorum/
-split-brain prevention is not implemented, synchronous RPO=0 is unported,
-long-duration/soak, release/x86_64, and CI wiring remain
-**NEEDS-VERIFICATION**. Re-run the preflight matrix and drills against the
+split-brain prevention is not implemented, and long-duration/soak,
+release/x86_64, and CI wiring remain **NEEDS-VERIFICATION**. W140 then
+live-validated synchronous replication in disposable Linux drills (pgrust
+primary -> two pgrust standbys, plus native PG18 primary -> pgrust sync
+standby): `synchronous_standby_names` syntax/range validation, `FIRST` priority
+takeover, `ANY` quorum, `remote_apply`/`on`/`remote_write` wait semantics with
+replay paused, `SyncRep` wait event and `pg_cancel_backend` warning, dead sync
+standby blocking (no silent RPO>0 success), and promotion preserving acked
+commits (timeline bump, empty `pg_stat_replication`, clearing copied sync
+config on the promoted node). RPO=0 is the acknowledged-commit safety property
+under an active synchronous configuration; it is **not** a production HA or
+automatic-failover claim (see §6.4 and W140 results in
+`docs/production/replication-live-results.md`). Re-run the preflight matrix and drills against the
 exact pgrust binary and native PostgreSQL 18 build you deploy and archive the
 JSON reports as the evidence record.
 
@@ -76,7 +86,8 @@ the repository root):
 
 | Capability | Code paths | Status |
 |---|---|---|
-| Physical walsender protocol | `crates/backend/replication/walsender/src/lib.rs` (`IDENTIFY_SYSTEM`, `START_REPLICATION`, `BASE_BACKUP`, `TIMELINE_HISTORY`, replication-slot commands; logical `START_REPLICATION`); `crates/backend/replication/repl_gram/`, `repl_scanner/`; dispatched from `crates/backend/tcop/postgres/src/main_loop.rs` (`exec_replication_command`) | Implemented in tree; NEEDS-VERIFICATION against pgrust binary |
+| Physical walsender protocol | `crates/backend/replication/walsender/src/lib.rs` (`IDENTIFY_SYSTEM`, `START_REPLICATION`, `BASE_BACKUP`, `TIMELINE_HISTORY`, replication-slot commands; logical `START_REPLICATION`); `crates/backend/replication/repl_gram/`, `repl_scanner/`; dispatched from `crates/backend/tcop/postgres/src/main_loop.rs` (`exec_replication_command`) | Implemented in tree; live-validated on disposable Linux artifacts (W25/W125/W140) |
+| Synchronous replication (commit wait/release) | `crates/backend/replication/syncrep/src/lib.rs` (`SyncRepWaitForLSN`, `SyncRepInitConfig`, `SyncRepReleaseWaiters`, `SyncRepGetCandidateStandbys`, `SyncRepUpdateSyncStandbysDefined`), `config.rs` (`synchronous_standby_names` scanner/parser); seams installed in `crates/_support/seams_init/src/lib.rs:256`; commit/prepare waits in `crates/backend/access/transam/xact/src/engine.rs` and `twophase/src/{core,finish}.rs`; walsender SIGHUP/StartReplication/reply calls in `crates/backend/replication/walsender/src/{streaming.rs,replies.rs,logical_stream.rs}`; checkpointer `UpdateSharedMemoryConfig` in `crates/backend/postmaster/checkpointer/src/lib.rs`; `pg_stat_replication` sync state in `crates/backend/utils/adt/pgstatfuncs/src/stats.rs` and `walsender/src/lib.rs` | Implemented in tree; W140 live-validated on disposable Linux aarch64 (FIRST priority takeover, ANY quorum, on/remote_write/remote_apply, replay pause, cancel, dead standby, promotion, native PG18 primary -> pgrust sync standby). Production HA/failover/fencing/quorum manager/soak/x86_64 remain NEEDS-VERIFICATION |
 | Walsender connection identity | `crates/backend/tcop/backend_startup/src/lib.rs` (`replication=true` sets physical/logical walsender flags); `crates/backend/libpq/auth/src/lib.rs`, `hba/src/check.rs` (replication HBA handling) | Implemented in tree; NEEDS-VERIFICATION |
 | WAL receiver / standby streaming | `crates/backend/replication/walreceiver/src/lib.rs`, `client.rs` (in-tree `libpqwalreceiver`-equivalent client); `walreceiverfuncs/src/lib.rs`; child process registration in `crates/backend/postmaster/launch_backend/src/lib.rs` (`wal_receiver`) and `postmaster/src/serverloop.rs` | Implemented in tree; NEEDS-VERIFICATION |
 | Standby recovery, hot standby, promotion | `crates/backend/access/transam/xlogrecovery/src/lib.rs` (`standby.signal`/`recovery.signal`, recovery targets, hot standby, timeline source selection); `xlogrecovery/src/targets.rs` (`CheckForStandbyTrigger`, `promote` file handling); `crates/backend/utils/adt/adt_misc/src/builtins.rs` (`pg_promote` writes `promote`, signals postmaster SIGUSR1, waits for `RecoveryInProgress()` to clear); GUCs in `crates/backend/utils/misc/guc_tables/src/tables.rs` | Implemented in tree; W125 characterized disposable Linux promotion/timeline bump/post-promote write+checksum (experimental, not production evidence). Not a production failover path for pgrust |
@@ -101,23 +112,44 @@ the repository root):
 | `primary_conninfo` | sighup | empty | Standby connection string to the native primary (host/port/user/dbname/passfile etc.) |
 | `primary_slot_name` | sighup | empty | Optional physical or logical slot on the sender |
 | `hot_standby` | postmaster | `on` | Allows reads during recovery |
-| `wal_receiver_status_interval` | sighup | `10` s | Receiver status feedback |
 | `wal_receiver_timeout` | sighup | `60000` ms | Receiver timeout |
 | `archive_mode` | postmaster | `off` | Leave off for a read replica unless deliberately archiving |
 | `recovery_target_action` | postmaster | `pause` | PITR only; not required for standby streaming |
 | `recovery_target_inclusive` | postmaster | `on` | PITR only; see `backup-restore-pitr.md` |
+| `synchronous_standby_names` | sighup | empty | Synchronous standby selection: `FIRST n (s1, s2)`, `ANY n (...)`, bare list (FIRST 1), `*`; parsed by `syncrep/src/config.rs`. Empty disables synchronous commit wait; invalid syntax or `num_sync <= 0` is rejected without changing the active value. |
+| `synchronous_commit` | userset | `on` (= remote flush) | Valid values `remote_apply`, `on`, `remote_write`, `local`, `off` (PostgreSQL has no `remote_flush` spelling; `on` is remote flush). Waits on the configured sync standbys for `on`/`remote_write`/`remote_apply`; `local`/`off` do not wait for replication. |
+| `wal_receiver_status_interval` | sighup | `10` s | Standby feedback cadence; a new/reloaded sync candidate becomes `sync` and releases waiters on its next reply (drills use `1` s for fast transitions; production default can add up to the interval before takeover/release). |
 
-Physical/synchronous replication must not be sold as zero-data-loss:
-`crates/backend/access/transam/xact/src/engine.rs` (~line 198) and
-`crates/backend/access/transam/twophase/src/core.rs` (~line 622) still note
-that `SyncRepWaitForLSN` is unported/no-op without sync standbys. Do not rely
-on `synchronous_standby_names` or claim RPO 0.
+Synchronous replication in this checkout is real (not a no-op): `SyncRepWaitForLSN`
+is called from xact commit (`engine.rs`), 2PC prepare/commit (`twophase`), and
+`SyncRepReleaseWaiters` runs on each walsender standby reply. Acknowledged
+commits with `synchronous_commit > local` and a matching streaming standby
+have been observed to wait for standby flush/apply and survive promotion in
+disposable W140 runs. That is the **RPO=0 for acknowledged commits** property
+under an active synchronous configuration, not a production HA guarantee:
+there is no automatic failover/fencing/quorum manager, if the required sync
+standbys are lost commits can block indefinitely (PostgreSQL semantics; see
+§1.4 and §6.4), and async replication remains RPO > 0.
 
 ### 1.4 Explicit limitations and non-goals
 
 - pgrust is not recommended as a production primary (`README.md` Status;
   `docs/production/GOALS.md`); pgrust promotion/failover is **gated** in
   `physical_failover_drill.sh` and must not be used for production failover.
+- Synchronous replication is implemented and live-validated on disposable
+  clusters, but it does not create a production HA posture by itself: there is
+  no fencing, automatic failover, leader election, or quorum manager. Commits
+  with `synchronous_commit=on/remote_write/remote_apply` **can block
+  indefinitely** if the configured sync standbys die/disconnect (C/PostgreSQL
+  semantics; `statement_timeout` is disabled before commit, so cancel with
+  `pg_cancel_backend`/connection termination or explicitly alter/reset
+  `synchronous_standby_names` and reload to wake waiters, which commits those
+  waiters locally with reduced durability). A standby cloned from a primary
+  that had `synchronous_standby_names` in its config inherits that setting:
+  after promotion, clear it (`ALTER SYSTEM SET synchronous_standby_names = ''`
+  or edit the config + reload) before writing, or new sync commits wait for
+  nonexistent standbys. Prefer multiple named standbys (`FIRST`/`ANY` with
+  `num_sync < candidates`) rather than a single `*` sync standby.
 - pgrust release tarballs do not ship `pg_basebackup`, `pg_verifybackup`,
   `pg_dump`, `pg_restore`, `pg_ctl`, `pg_rewind`, `pg_checksums`, or
   `pg_upgrade`. Use official PostgreSQL 18 binaries (`--pg-bin`/`PG_BIN`);
@@ -344,6 +376,80 @@ the replica and requires rejection, then cleans up (unless `--keep`). Use
 harness with official tools only, add `--replica-flavor native` (not evidence
 for pgrust).
 
+### 3.3 Optional synchronous replication (experimental operational mode)
+
+Synchronous replication works in both directions exercised by W140: native
+PG18 primary -> pgrust standby, and pgrust primary -> pgrust standby. It does
+**not** change the production posture: native PG18 remains the source of
+truth; pgrust promotion/failover remains gated/experimental and no automatic
+failover/fencing/quorum manager exists.
+
+Configure on the primary (reloadable, no restart):
+
+```sql
+-- Use explicit names to exercise priority/quorum; '*' means FIRST 1 matching
+-- any application_name (a single sync standby, so commits block if it dies).
+ALTER SYSTEM SET synchronous_standby_names = 'FIRST 1 (pgrust_replica)';
+-- For quorum with two standbys: 'ANY 1 (pgrust_replica, pgrust_replica2)'
+SELECT pg_reload_conf();
+SHOW synchronous_standby_names;
+-- Applies per committing transaction (default is on = remote flush):
+--   SET synchronous_commit = 'remote_apply';  -- wait for standby replay
+--   SET synchronous_commit = 'on';            -- wait for standby flush
+--   SET synchronous_commit = 'remote_write';  -- wait for standby write
+--   SET synchronous_commit = 'local';         -- local flush only, no wait
+```
+
+Verify on the primary and standby:
+
+```sql
+-- Primary: a streaming candidate becomes sync/quorum after its next feedback
+-- reply; sync_priority reflects FIRST list position (0 = not in list/async).
+SELECT application_name, state, write_lsn, flush_lsn, replay_lsn,
+       sync_priority, sync_state
+FROM pg_stat_replication;
+
+-- While a commit is waiting, the backend reports IPC/SyncRep:
+SELECT pid, state, wait_event_type, wait_event, query
+FROM pg_stat_activity WHERE wait_event = 'SyncRep';
+
+-- Standby (to isolate remote_apply from remote flush): pause replay; 'on'
+-- commits should complete once WAL is flushed, while remote_apply waits until
+-- pg_wal_replay_resume() and the row becomes visible on the standby.
+SELECT pg_wal_replay_pause();
+SELECT pg_is_wal_replay_paused();
+SELECT pg_wal_replay_resume();
+```
+
+Use the disposable two-standby sync drill (it validates `FIRST` takeover,
+`ANY 1` vs `ANY 2`, replay-pause `remote_apply` vs `on`, cancel warning, dead
+standby blocking, promotion acked-commit preservation, timeline bump, and
+clearing copied sync config on the promoted node):
+
+```bash
+scripts/replication/sync_replication_drill.sh \
+  --pg-bin "$PG_BIN" --pgrust-bin "$PGRUST_BIN_DIR" \
+  --pgrust-share-dir "$PGRUST_PGSHAREDIR" \
+  --primary-port 55452 --replica1-port 55453 --replica2-port 55454 \
+  --timeout 30 --work-dir /tmp --report /tmp/pgrust-sync-rep-report.json
+```
+
+Operational rules:
+
+- Do not set `synchronous_commit=on` with a single sync standby unless you
+  accept that commits block when it is unavailable; use `ANY`/`FIRST` with
+  multiple candidates or be ready to alter `synchronous_standby_names` and
+  reload (which wakes queued waiters and lets them commit locally).
+- `pg_cancel_backend`/client cancel of a waiting commit returns the C warning
+  `canceling wait for synchronous replication due to user request`, commits
+  locally, and may or may not reach the standby; check the warning rather than
+  assuming synchronous durability.
+- After promoting a pgrust/native standby that inherited
+  `synchronous_standby_names`, clear it and reload before new writes;
+  `pg_stat_replication` should be empty and `sync_state` no longer applies.
+- Monitor `pg_stat_replication.sync_state`/`sync_priority`, lag, and
+  `pg_stat_activity` `SyncRep` waiters; alert on lost sync standbys.
+
 ## 4. Logical replication (native PG18 publisher -> pgrust subscriber)
 
 ### 4.1 When and caveats
@@ -534,18 +640,22 @@ rebuilt/repointed as a read replica after the new native primary is verified.
 
 ### 6.4 Data-loss boundary (RPO)
 
-Physical streaming and logical replication are **asynchronous**. On an
-unplanned failure, committed transactions on the native primary that were not
-yet received/replayed (physical) or decoded/applied/confirmed (logical) can be
-lost; a slot protects WAL only while the primary's storage and slot survive.
-The measured RPO is the gap between the last verified recoverable/replayed
-point and the failure point; record the last replay/apply LSN and lag at
-incident time. Do not rely on synchronous replication or claim RPO 0: the
-code comments in `crates/backend/access/transam/xact/src/engine.rs` and
-`twophase/src/core.rs` note synchronous wait is unported. For source-of-truth
-RPO beyond the replica lag, configure native PG18 WAL archiving, verified base
-backups and PITR exercises per `backup-restore-pitr.md`; a pgrust replica is
-not a backup.
+Asynchronous physical streaming and logical replication are the default and
+can lose committed transactions on an unplanned failure that were not yet
+received/replayed (physical) or decoded/applied/confirmed (logical); a slot
+protects WAL only while the primary's storage and slot survive. W140
+live-validated synchronous mode (`synchronous_standby_names` set plus
+`synchronous_commit=on/remote_write/remote_apply`): an acknowledged commit
+had been flushed/applied by the synchronous standby and survived promotion of
+that standby (RPO=0 for those acknowledged commits in the disposable drill).
+This guarantee is conditional on the synchronous configuration remaining
+healthy: if the required standby is lost, commits block (or an operator/cancel
+explicitly releases them with the C warning/clear-config semantics, at which
+point those commits are no longer synchronous). Synchronous mode does not add
+automatic failover, fencing, quorum management, or offsite durability; keep
+native PG18 WAL archiving, verified base backups, and PITR exercises per
+`backup-restore-pitr.md` as the source-of-truth backup/recovery path. A pgrust
+replica is not a backup.
 
 ### 6.5 Gated pgrust promotion drill
 
@@ -716,7 +826,7 @@ scripts/replication/ha_splitbrain_drill.sh --experimental-split-brain \
   --timeout 90 --report /tmp/pgrust-ha-splitbrain-report.json
 ```
 
-All three scripts accept `--help` and `--dry-run`/`--check` (preflight is
+All four scripts accept `--help` and `--dry-run`/`--check` (preflight is
 always check-only). Drill scripts write progress/diagnostics to stderr and a
 single JSON report to stdout plus `--report FILE`; `--keep` keeps the local
 disposable run directory, logs, report copy and short `/tmp` socket directory
@@ -729,6 +839,7 @@ cleaned up). Exit codes:
 | `logical_drill.sh` | `0` PASS, `1` runtime/validation error, `2` usage |
 | `physical_failover_drill.sh` | `0` PASS (including `--no-promote` or completed native/experimental promotion), `1` error, `2` usage, `3` pgrust promotion GATED (default pgrust run without `--experimental-pgrust-promote`) |
 | `ha_splitbrain_drill.sh` | `0` PASS (experimental characterization with `--experimental-split-brain`, or `--check`), `1` error, `2` usage, `3` GATED (live run without `--experimental-split-brain`) |
+| `sync_replication_drill.sh` | `0` PASS (or `--check`), `1` failure, `2` usage/validation |
 | `test_replication_drills.sh` | `0` all offline tests passed, `1` failure, `2` usage |
 
 Existing-instance guardrails: logical drill requires existing source/target
@@ -741,6 +852,20 @@ slots/schemas/publication/subscription), even with `--keep`. Use disposable
 clusters by default; existing-instance runs need explicit change approval and
 prefer an isolated test cluster.
 
+Synchronous replication disposable drill (two pgrust standbys, ports
+55452-55454, ~30 s):
+
+```bash
+scripts/replication/sync_replication_drill.sh \
+  --pg-bin "$PG_BIN" --pgrust-bin "$PGRUST_BIN_DIR" \
+  --pgrust-share-dir "$PGRUST_PGSHAREDIR" \
+  --primary-port 55452 --replica1-port 55453 --replica2-port 55454 \
+  --timeout 30 --work-dir /tmp --report /tmp/pgrust-sync-rep-report.json
+```
+
+`--check` validates tools/versions/ports/work dir and prints planned scenarios
+without starting a server; `test_replication_drills.sh` runs offline tests.
+
 ### 8.2 Cadence
 
 - Run `preflight.sh` before every drill and after any package/binary,
@@ -750,7 +875,10 @@ prefer an isolated test cluster.
   `logical` and `snapshot-fallback` where the fallback is part of the runbook.
 - Run `physical_failover_drill.sh --replica-flavor pgrust --no-promote`
   weekly against the pgrust replica candidate, and after any pgrust version
-  change; record lag/checksum results.
+  change; record lag/checksum results. Run `sync_replication_drill.sh`
+  whenever `synchronous_standby_names`/`synchronous_commit` policies or
+  standby names change (and periodically); record its JSON report and archive
+  it with the failover drills (disposable sync semantics, not production HA).
 - Run the native PG18 reference `--replica-flavor native` promotion drill at
   least quarterly and after PostgreSQL minor upgrades or failover-procedure
   changes (or monthly for critical services); record measured RPO/RTO and
@@ -852,10 +980,18 @@ the following remain **NEEDS-VERIFICATION** (not claims):
   characterization (unfenced old primary stays writable, timeline 1 vs 2
   divergence, rebuild from promoted pgrust node, two-level native cascade,
   injected-gap bounded RPO 20 rows/3048 bytes and ~126 ms RTO) plus automated
-  TLS verify-full + SCRAM drill options. HA fencing/quorum/automatic failover/
-  split-brain prevention, synchronous replication/RPO=0, repeated
-  multi-failover timeline chains, pgrust cascading standbys, long-duration
-  load/soak, and production RPO/RTO remain unverified;
+  TLS verify-full + SCRAM drill options. W140 added
+  `scripts/replication/sync_replication_drill.sh` (+ 6 offline tests, now 19
+  in `test_replication_drills.sh`) and live-validated synchronous replication
+  on a fresh Linux aarch64 artifact: `FIRST` priority takeover, `ANY 1`/`ANY 2`
+  quorum, `remote_apply` vs `on` with replay paused, `SyncRep` wait/cancel,
+  dead sync standby blocking with no silent RPO>0 success, acked-commit RPO=0
+  across promotion (timeline bump, empty `pg_stat_replication`, clearing
+  copied sync config on the promoted node), and native PG18 primary -> pgrust
+  synchronous standby. HA fencing/quorum manager/automatic failover/
+  split-brain prevention, repeated multi-failover timeline chains, pgrust
+  cascading standbys, production high-load/soak and x86_64/release evidence
+  remain unverified;
 - any pgrust columnar-table target or advanced logical features (row filters,
   partitioned tables, generated columns, binary COPY) beyond the tablesync
   subset;

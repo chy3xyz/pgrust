@@ -10,6 +10,7 @@ SCRIPT_NAME=$(basename "$0")
 SCRIPT_DIR=$(cd -- "$(dirname -- "$0")" && pwd -P)
 PHYSICAL="$SCRIPT_DIR/physical_failover_drill.sh"
 SPLITBRAIN="$SCRIPT_DIR/ha_splitbrain_drill.sh"
+SYNCREP="$SCRIPT_DIR/sync_replication_drill.sh"
 
 usage() {
     cat <<'EOF'
@@ -37,6 +38,10 @@ if [ ! -f "$PHYSICAL" ]; then
 fi
 if [ ! -f "$SPLITBRAIN" ]; then
     printf '%s: error: missing script: %s\n' "$SCRIPT_NAME" "$SPLITBRAIN" >&2
+    exit 1
+fi
+if [ ! -f "$SYNCREP" ]; then
+    printf '%s: error: missing script: %s\n' "$SCRIPT_NAME" "$SYNCREP" >&2
     exit 1
 fi
 
@@ -172,6 +177,67 @@ if run_expect 2 "physical invalid flavor rejected" bash "$PHYSICAL" --check \
     ok "physical invalid --replica-flavor exits 2"
 else
     not_ok "physical invalid --replica-flavor"
+fi
+
+# --- sync_replication_drill.sh ---------------------------------------------
+
+if run_expect 0 "sync_replication --help" bash "$SYNCREP" --help \
+    && grep -q -- '--check' "$OUT" && grep -q 'sync_replication_drill' "$OUT"; then
+    ok "sync_replication_drill --help documents options and scenarios"
+else
+    not_ok "sync_replication_drill --help"
+fi
+
+BEFORE_SYNC_CHECK=$(find "$WORK" -mindepth 1 | wc -l | tr -d ' ')
+if run_expect 0 "sync_replication --check" bash "$SYNCREP" --check \
+    --pg-bin "$PG_BIN" --pgrust-bin "$PGRUST_BIN" --pgrust-share-dir "$PGRUST_BIN/share" \
+    --primary-port 55652 --replica1-port 55653 --replica2-port 55654 \
+    --work-dir "$WORK" \
+    && grep -q 'sync_replication_drill: check OK' "$OUT" \
+    && grep -q 'scenarios: config-validation priority-first-takeover quorum-any1-any2 remote-apply-replay-pause cancel-wait dead-standby promotion-rpo0 promoted-sync-reset' "$OUT"; then
+    AFTER_SYNC_CHECK=$(find "$WORK" -mindepth 1 | wc -l | tr -d ' ')
+    if [ "$BEFORE_SYNC_CHECK" = "$AFTER_SYNC_CHECK" ]; then
+        ok "sync_replication_drill --check validates stubs/ports/work dir and creates no temp artifacts"
+    else
+        not_ok "sync_replication_drill --check created temp artifacts"
+    fi
+else
+    not_ok "sync_replication_drill --check" "$(cat "$ERR")"
+fi
+
+if run_expect 2 "sync_replication 5432 rejected" bash "$SYNCREP" --check \
+    --pg-bin "$PG_BIN" --pgrust-bin "$PGRUST_BIN" --pgrust-share-dir "$PGRUST_BIN/share" \
+    --primary-port 5432 --work-dir "$WORK" \
+    && grep -q '5432 is reserved' "$ERR"; then
+    ok "sync_replication_drill refuses port 5432"
+else
+    not_ok "sync_replication_drill 5432 rejection"
+fi
+
+if run_expect 2 "sync_replication duplicate ports rejected" bash "$SYNCREP" --check \
+    --pg-bin "$PG_BIN" --pgrust-bin "$PGRUST_BIN" --pgrust-share-dir "$PGRUST_BIN/share" \
+    --primary-port 55662 --replica1-port 55662 --replica2-port 55664 --work-dir "$WORK" \
+    && grep -q 'must be distinct' "$ERR"; then
+    ok "sync_replication_drill rejects duplicate ports"
+else
+    not_ok "sync_replication_drill duplicate port rejection"
+fi
+
+if run_expect 2 "sync_replication missing work dir rejected" bash "$SYNCREP" --check \
+    --pg-bin "$PG_BIN" --pgrust-bin "$PGRUST_BIN" --pgrust-share-dir "$PGRUST_BIN/share" \
+    --primary-port 55672 --replica1-port 55673 --replica2-port 55674 \
+    --work-dir "$WORK/does-not-exist"; then
+    ok "sync_replication_drill validates --work-dir"
+else
+    not_ok "sync_replication_drill work-dir validation"
+fi
+
+if run_expect 2 "sync_replication missing pgrust rejected" bash "$SYNCREP" --check \
+    --pg-bin "$PG_BIN" --pgrust-bin "$TMPROOT/no-such-pgrust" \
+    --pgrust-share-dir "$PGRUST_BIN/share" --work-dir "$WORK"; then
+    ok "sync_replication_drill refuses missing pgrust binaries"
+else
+    not_ok "sync_replication_drill pgrust binary validation"
 fi
 
 # --- ha_splitbrain_drill.sh -------------------------------------------------

@@ -195,7 +195,9 @@ fn RecordTransactionCommitGuts(xp: XsPtr, mcx: mcx::Mcx<'_>) -> PgResult<Transac
 
     latest_xid = transam_seams::transaction_id_latest::call(xid, &children);
 
-    // C SyncRepWaitForLSN no-ops without sync standbys; syncrep unported.
+    // C CommitTransaction: wait for synchronous replication after local
+    // commit/flush; SyncRepWaitForLSN fast-exits when sync rep is unrequested
+    // or no sync standbys are defined (syncrep.c:1566).
     if wrote_xlog && mark_xid_committed && syncrep_seams::sync_rep_wait_for_lsn::is_installed() {
         syncrep_seams::sync_rep_wait_for_lsn::call(xlog_seams::xact_last_rec_end::call(), true)?;
     }

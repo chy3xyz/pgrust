@@ -3,9 +3,11 @@
 //
 // The send-decision control flow and message framing are ported 1:1. WAL bytes
 // are read through xlogreader WALRead over an owned reader. Cascading
-// (standby-served) streaming needs the walreceiver flush position (P2) and
-// historic-timeline streaming needs the timeline-switch machinery (P4); both are
-// loud panics. SyncRep and lag-tracking are out of P1 scope (async only).
+// (standby-served) streaming uses the standby flush position; historic-timeline
+// streaming uses the timeline-switch machinery. SyncRep is wired through
+// syncrep_seams (SyncRepInitConfig at StartReplication/WalSndLoop SIGHUP,
+// SyncRepReleaseWaiters on each standby reply, candidate indexes for
+// pg_stat_replication); lag tracking runs in WalSndKeepalive/XLogSendPhysical.
 #![allow(non_snake_case)]
 
 use core::ffi::c_long;

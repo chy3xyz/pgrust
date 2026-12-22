@@ -1178,10 +1178,10 @@ fn remember_absorbed_requests(
 }
 
 fn UpdateSharedMemoryConfig() -> PgResult<()> {
-    // SyncRepUpdateSyncStandbysDefined: WalSndCtl (the flag's shmem home)
-    // cannot exist while walsender/syncrep are unported, and the
-    // synchronous_standby_names GUC has no slot yet either, so the C call is
-    // provably the leave-it-false no-op until that owner installs the seam.
+    // SyncRepUpdateSyncStandbysDefined: keep WalSndCtl->sync_standbys_status
+    // in sync with synchronous_standby_names (called at checkpointer startup
+    // and after every SIGHUP reload). When the GUC is cleared it also wakes
+    // queued sync-rep waiters so they can commit locally without hanging.
     if syncrep_seams::sync_rep_update_sync_standbys_defined::is_installed() {
         syncrep_seams::sync_rep_update_sync_standbys_defined::call();
     }

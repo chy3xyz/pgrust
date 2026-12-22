@@ -441,6 +441,15 @@ fn application_name() -> String {
         .unwrap_or_default()
 }
 
+// C's announce_next_takeover is a process static that starts true for every
+// walsender process. pgrust reuses backend threads across walsender sessions,
+// so a fresh session inheriting a zero-priority slot (InitWalSenderSlot sets
+// walsnd_empty) must re-arm the announcement when it first becomes a sync
+// standby instead of inheriting the prior tenant's false.
+fn should_reset_announce_on_priority_change(old_priority: i32, new_priority: i32) -> bool {
+    old_priority == 0 && new_priority != 0
+}
+
 /// SyncRepInitConfig (syncrep.c:445).
 pub fn SyncRepInitConfig() -> PgResult<()> {
     let priority = SyncRepGetStandbyPriority();
@@ -449,6 +458,9 @@ pub fn SyncRepInitConfig() -> PgResult<()> {
     let slot = &walsender::WalSndCtl().walsnds[i as usize];
     let mut w = slot.lock().expect("walsnd mutex");
     if w.sync_standby_priority != priority {
+        if should_reset_announce_on_priority_change(w.sync_standby_priority, priority) {
+            ANNOUNCE_NEXT_TAKEOVER.set(true);
+        }
         w.sync_standby_priority = priority;
         drop(w);
         ereport(DEBUG1)
