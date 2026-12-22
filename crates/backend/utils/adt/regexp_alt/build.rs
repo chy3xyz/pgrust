@@ -87,8 +87,7 @@ fn loom_build() -> bool {
     } else {
         plain.split_whitespace().collect()
     };
-    toks.windows(2).any(|w| w[0] == "--cfg" && w[1] == "loom")
-        || toks.iter().any(|t| *t == "--cfg=loom")
+    toks.windows(2).any(|w| w[0] == "--cfg" && w[1] == "loom") || toks.contains(&"--cfg=loom")
 }
 
 // Absent RE2: a hard error on release-family builds, a loud warning on dev
