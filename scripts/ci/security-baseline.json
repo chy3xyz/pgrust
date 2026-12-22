@@ -5569,7 +5569,7 @@
       "files": 11,
       "panic": 0,
       "unimplemented_todo": 0,
-      "unsafe_count": 13,
+      "unsafe_count": 15,
       "unwrap_expect": 15
     },
     "crates/bin/waldesc": {
@@ -6256,7 +6256,7 @@
       "panic": 1,
       "unimplemented_todo": 0,
       "unsafe_count": 0,
-      "unwrap_expect": 5
+      "unwrap_expect": 7
     },
     "crates/gravity/dict": {
       "files": 11,
@@ -6610,7 +6610,7 @@
     "files": 4440,
     "panic": 1485,
     "unimplemented_todo": 0,
-    "unsafe_count": 20510,
-    "unwrap_expect": 19274
+    "unsafe_count": 20512,
+    "unwrap_expect": 19276
   }
 }
