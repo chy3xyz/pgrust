@@ -13465,6 +13465,7 @@ name = "pg_checksums_cli"
 version = "0.1.0"
 dependencies = [
  "controldata_utils",
+ "pgrc_format",
  "types_core",
 ]
 
