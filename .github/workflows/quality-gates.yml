@@ -1,0 +1,170 @@
+name: Concurrency quality gates
+
+# Weekly + manual concurrency-model (loom/shuttle), Miri, and sanitizer gates.
+# Wraps scripts/ci/concurrency-quality-gates.sh; exact local evidence, pass
+# counts, runtimes, and blockers are recorded in
+# docs/production/concurrency-quality-gates.md.
+#
+# Status: locally validated on macOS arm64 (loom/shuttle/Miri host lanes) and
+# Linux arm64 Docker (ASan/TSan lanes), plus bash -n/shellcheck/actionlint.
+# This workflow has NOT yet been executed on GitHub Actions. Hosted x86_64
+# Linux, Docker image pulls, and runner time limits remain unvalidated until
+# the first run. No secrets are required; network access fetches cargo crates
+# and the in-container rust-src component.
+
+on:
+  schedule:
+    # Weekly Monday 05:23 UTC (off the hour, after linux-regress 05:17).
+    - cron: "23 5 * * 1"
+  workflow_dispatch:
+
+concurrency:
+  group: quality-gates-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  PGRUST_MIRI_TOOLCHAIN: nightly-2026-12-21
+
+jobs:
+  models:
+    name: loom + shuttle models (pinned 1.96.0)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.96.0
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: quality-gates-models
+      - name: Validate gate script (bash -n + self-test)
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash -n scripts/ci/concurrency-quality-gates.sh
+          scripts/ci/concurrency-quality-gates.sh --self-test
+      - name: Run loom and shuttle lanes
+        id: gates
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/concurrency-quality"
+          scripts/ci/concurrency-quality-gates.sh --lanes loom,shuttle 2>&1 \
+            | tee "$RUNNER_TEMP/concurrency-quality/models.log"
+      - name: Upload model gate log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: concurrency-quality-models-log
+          path: ${{ runner.temp }}/concurrency-quality/models.log
+          if-no-files-found: warn
+          retention-days: 30
+      - name: Publish model gate summary
+        if: always()
+        shell: bash
+        env:
+          OUTCOME: ${{ steps.gates.outcome }}
+        run: |
+          {
+            echo "### Concurrency quality gates: loom + shuttle (${OUTCOME:-unknown})"
+            echo ""
+            echo "- Lanes: \`loom\` (waiter 25 + loom_litmus 1, fdnb 2, pgrc_marks 7, pagepool fast subset 6 = 41 tests) and \`shuttle\` (pagepool claim/dead/retag/shed/shelf = 5 tests)."
+            echo "- Excluded: \`shuttle-r1\` is a known deterministic failure (run \`--lane shuttle-r1\` to reproduce); slow pagepool loom tests and static-blocked loom crates are documented gaps."
+            echo "- Not run here: Miri (\`miri\` job), ASan/TSan (\`sanitizers\` job), UBSan (documented-only: rustc 1.96.0 has no \`-Zsanitizer=undefined\`)."
+            echo "- Evidence/blockers: \`docs/production/concurrency-quality-gates.md\`."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  miri:
+    name: Miri (types_error + pg_errno, pinned nightly)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install pinned nightly with miri + rust-src
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustup toolchain install "$PGRUST_MIRI_TOOLCHAIN" --profile minimal \
+            --component miri --component rust-src
+          rustup run "$PGRUST_MIRI_TOOLCHAIN" cargo miri --version
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: quality-gates-miri
+      - name: Run Miri lane
+        id: gates
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/concurrency-quality"
+          scripts/ci/concurrency-quality-gates.sh --lanes miri 2>&1 \
+            | tee "$RUNNER_TEMP/concurrency-quality/miri.log"
+      - name: Upload Miri gate log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: concurrency-quality-miri-log
+          path: ${{ runner.temp }}/concurrency-quality/miri.log
+          if-no-files-found: warn
+          retention-days: 30
+      - name: Publish Miri gate summary
+        if: always()
+        shell: bash
+        env:
+          OUTCOME: ${{ steps.gates.outcome }}
+        run: |
+          {
+            echo "### Concurrency quality gates: Miri (${OUTCOME:-unknown})"
+            echo ""
+            echo "- Toolchain: pinned \`nightly-2026-12-21\` + \`miri\` + \`rust-src\`."
+            echo "- Command: \`scripts/ci/concurrency-quality-gates.sh --lanes miri\` (\`cargo +nightly-2026-12-21 miri test -p types_error -p pg_errno --lib --locked\`; 16 tests)."
+            echo "- Known Miri findings outside this passing set: \`pg_qsort\` hits UB on empty-slice pointer arithmetic (\`lib.rs:155\`) and \`secure_zero\` test hits Stacked Borrows UB (\`lib.rs:98\`); both are tracked in \`docs/production/concurrency-quality-gates.md\` and excluded from the passing lane."
+            echo "- Not run here: full workspace Miri (FFI/mmap/page-pool crates blocked; see docs)."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  sanitizers:
+    name: sanitizers (ASan pg_qsort + TSan waiter, Docker)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - name: Validate gate script (bash -n + self-test)
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash -n scripts/ci/concurrency-quality-gates.sh
+          scripts/ci/concurrency-quality-gates.sh --self-test
+      - name: Run ASan and TSan lanes in disposable Docker containers
+        id: gates
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/concurrency-quality"
+          scripts/ci/concurrency-quality-gates.sh --lanes asan,tsan 2>&1 \
+            | tee "$RUNNER_TEMP/concurrency-quality/sanitizers.log"
+      - name: Upload sanitizer gate log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: concurrency-quality-sanitizers-log
+          path: ${{ runner.temp }}/concurrency-quality/sanitizers.log
+          if-no-files-found: warn
+          retention-days: 30
+      - name: Publish sanitizer gate summary
+        if: always()
+        shell: bash
+        env:
+          OUTCOME: ${{ steps.gates.outcome }}
+        run: |
+          {
+            echo "### Concurrency quality gates: sanitizers (${OUTCOME:-unknown})"
+            echo ""
+            echo "- Runner image: \`rust:1.96-bookworm\` Docker, pinned 1.96.0 via \`rust-toolchain.toml\`, \`RUSTC_BOOTSTRAP=1\`, \`-Zbuild-std\`; host packages are not modified."
+            echo "- \`asan\`: \`-Zsanitizer=address cargo test -p pg_qsort --lib\` (5 tests)."
+            echo "- \`tsan\`: \`-Zsanitizer=thread cargo test -p waiter --lib\` (26 passed, 1 ignored)."
+            echo "- \`ubsan\`: documented-only gap (rustc 1.96.0 rejects \`-Zsanitizer=undefined\`; no fake passing job)."
+            echo "- \`waiter\` under ASan reports a 40-byte LeakSanitizer allocation by default; not wired (documented in docs)."
+            echo "- Evidence/blockers: \`docs/production/concurrency-quality-gates.md\`."
+          } >> "$GITHUB_STEP_SUMMARY"

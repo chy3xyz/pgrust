@@ -70,6 +70,18 @@ verify. It is not a verification pass.
   yet executed on GitHub Actions**; local evidence remains W42/W48/W49/W50
   (Linux arm64 Docker only). Linux x86_64, runner disk/time limits, and the
   moving `postgres:18` tag vs the exact PGDG `libpq` pin remain unvalidated.
+- W69 update: `scripts/ci/concurrency-quality-gates.sh` wires validated
+  loom/shuttle gates (41 loom + 5 shuttle tests: waiter, fdnb, pgrc_marks,
+  fast pagepool subset, pagepool shuttle models), a passing Miri lane
+  (`types_error` + `pg_errno`, 16 tests, pinned `nightly-2026-12-21`), and
+  Docker ASan/TSan lanes (`pg_qsort` ASan 5 tests; `waiter` TSan 26 passed /
+  1 ignored) under a new weekly `.github/workflows/quality-gates.yml`; see
+  `docs/production/concurrency-quality-gates.md`. Known findings: `shuttle_r1`
+  fails deterministically; Miri finds UB in `pg_qsort` (`lib.rs:155`) and
+  `secure_zero` test (`lib.rs:98`); `latch`/`pg_barrier`/`pgrc_read`/`runtime`
+  loom models are compile-blocked by `memledger` E0015 statics; UBSan is
+  unsupported by rustc 1.96.0. **Hosted workflow not yet executed on GitHub
+  Actions**; local evidence is macOS arm64 host + Linux arm64 Docker.
 - All counts below were collected from this checkout with read-only shell
   commands; no Rust workspace build or proof suite was run while writing this
   inventory.
@@ -86,6 +98,7 @@ verify. It is not a verification pass.
 | `crates/bin/fuzzgen/` | Yes — `cargo test -p fuzzgen --locked` and offline `sitediff smoke --dry-run`; live modes need servers | Gate: `fuzzgen` (offline modes only) |
 | `regress/isolation-overlay/` | Runner present since W30 (`scripts/regress/run-isolation-overlay.sh`; specs/expected/schedule data + vendored harness); `verify-all --lane isolation-overlay` still exits 78 as a documented lane-wiring GAP. W50 Linux full 510-test schedule passed 510/510; W53 wires the scheduled `linux-regress.yml` lane (not yet run on Actions). | Explicit GAP for the old `verify-all` lane (exits 78, nightly annotates a warning); new scheduled Linux lane is wired in `.github/workflows/linux-regress.yml` but unexecuted on GitHub Actions. |
 | Existing workspace PR lanes | `xtask` hygiene and the 8-crate `ci.yml` test subset | Re-run nightly; full workspace tests/sanitizers **not wired** |
+| Concurrency quality gates (W69) | `scripts/ci/concurrency-quality-gates.sh`: 41 loom + 5 shuttle tests, Miri 16 tests (`types_error`+`pg_errno`), Docker ASan 5 (`pg_qsort`), TSan 26 pass/1 ignored (`waiter`) | Local pass evidence only; new weekly `.github/workflows/quality-gates.yml` **not yet executed on GitHub Actions**; `shuttle_r1` failure, Miri UB findings, blocked loom crates, and no Rust UBSan remain tracked in `docs/production/concurrency-quality-gates.md` |
 | Operational scripts (`scripts/ops`, `scripts/replication`, `scripts/soak`, `scripts/bench`, `scripts/release`, `deploy/**`) | Static lint + offline help/dry-run/plan smoke; backup/restore/PITR and native-to-native replication drills run live in `native-pg18-drills` (Docker `postgres:18`); pgrust live modes need a built pgrust server | Gate: `script-lint` + `script-dry-runs` in nightly `script-gates`; native PG18 reference drills in `native-pg18-drills`; live pgrust drills partially wired in weekly `live-smoke` (`core,columnar,health,supervisor` only; backup-restore/replication/PITR/upgrade/soak not wired) |
 
 ## (a) Referenced-but-missing files, scripts, and docs
@@ -308,9 +321,18 @@ The PR `ci.yml` lanes are re-run nightly: `cargo xtask check workspace-deps
 --enforce`, `cargo xtask check test-registry`, and the 8-crate lib test
 subset (`types_error`, `types_error_ext`, `gravity_lowerv4_kinds`,
 `gravity_lowerv4_memo`, `gravity_lowerv4_vocab`, `adt_int`, `datum`, `mcx`).
-The full 943-member workspace test suite is not run (build cost/time);
-`scripts/pagepool-tsan.sh` and other sanitizer wrappers referenced by code
-are absent, so no sanitizer gate is wired.
+The full 943-member workspace test suite is not run (build cost/time).
+W69 adds `scripts/ci/concurrency-quality-gates.sh` and
+`.github/workflows/quality-gates.yml` (weekly + manual; not yet executed on
+GitHub Actions) covering the validated loom/shuttle gates, Miri
+(`types_error` + `pg_errno`), and Docker ASan (`pg_qsort`) / TSan (`waiter`)
+lanes; see `docs/production/concurrency-quality-gates.md`. `latch`,
+`pg_barrier`, `pgrc_read`, and `runtime` loom models remain compile-blocked
+by `memledger` E0015 statics, `pgrc_write` by the pgstat static cone +
+libre2, `shuttle_r1` is a known deterministic failure, Miri finds UB in
+`pg_qsort`/`secure_zero`, and UBSan is unsupported by rustc 1.96.0.
+`scripts/pagepool-tsan.sh` and broader workspace sanitizer wrappers are
+still absent, so full-workspace sanitizer coverage is not wired.
 
 ## (d) Script gates wired by W15 (and remaining live-drill gaps)
 
