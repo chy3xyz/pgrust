@@ -5,7 +5,10 @@ connection memory, admission behavior, and long-run RSS stability. This is a
 measurement asset, not a claim that the known risks are closed. It is not yet
 wired into CI (see [Gaps and unknowns](#gaps-and-unknowns)). A live short-run
 harness validation on macOS arm64 (dev build) is recorded in
-[`soak-live-results.md`](soak-live-results.md); it is not a 24–72h soak.
+[`soak-live-results.md`](soak-live-results.md); first Linux aarch64
+fast-profile short runs (1k/5k idle and 5k idle + 64 active) are recorded in
+[`soak-linux-results.md`](soak-linux-results.md). Both are short holds, not a
+24–72h soak.
 
 ## Why this exists
 
@@ -120,7 +123,10 @@ failure).
   crash supervisor the parent stays resident while the server child holds
   the backends, so sampling only one misses the other's RSS/threads. On
   Linux sum PSS for shared pages; on macOS RSS-only sums double-count shared
-  pages. Filters out its own shell/client processes.
+  pages. Filters out its own shell/client processes and transient `pgrep`
+  matches whose command has already vanished (fixed in W45: a vanished PID
+  used to count as an extra server process and force `pss_kb` empty for the
+  whole Linux run).
 - Probes the server read-only (`SELECT 1`, `SELECT version()`, selected
   `pg_settings`) and refuses to run if target + 1 sampler connection exceeds
   `max_connections`, unless `--allow-over-max-connections` is passed. It
@@ -464,11 +470,22 @@ Read-only notes; the driver never changes these. Inspect with `ulimit -n`,
 
 ### Client and server limits
 
-- **File descriptors**: raise client shell `ulimit -n` and server
-  `LimitNOFILE` to at least `target + 256` (use `65536` for 5k, plus headroom
-  for WAL/data files). `connection-scaling.md:383-386` notes one pgrust
-  process has one fd table and that 162 sessions already reserve 10,962 fds;
-  the referenced `docs/file-descriptors.md` is not present in this checkout.
+- **File descriptors**: raise client shell `ulimit -n` to at least
+  `target + 256` (65536 is ample for 5k client sockets). The **server**
+  limit is separate for pgrust: one process has one fd table, and the fd
+  budget reserves 5 setup fds per child session (`PER_SESSION_SETUP_FDS`)
+  plus an equal cache share per session (48 `FD_MINFREE` + 10
+  `NUM_RESERVED_FDS` to avoid the per-session warning) across
+  `max_connections` plus auxiliary sessions. For `max_connections=6000`
+  (~6078 sessions) that is ~384k fds to avoid pgrust's "open file limit
+  leaves N descriptors per session" warning; 65536 failed startup in W45
+  with `AcquireExternalFD, for epoll_create1, failed: Too many open files`
+  and FATAL before any client connected. Use e.g. `ulimit -n 1048576` /
+  `LimitNOFILE=1048576` for the server and check its startup log;
+  1,048,576 booted with no fd warning in the W45 Linux runs.
+  `connection-scaling.md:383-386` notes one pgrust process has one fd table
+  and that 162 sessions already reserve 10,962 fds; the referenced
+  `docs/file-descriptors.md` is not present in this checkout.
 - **Threads/processes**: `ulimit -u` / systemd `LimitNPROC` >= `target + 256`;
   `kernel.threads-max` > target (pgrust uses one thread per connection;
   `carve-ratifications.md:130-164`, `connection-scaling.md:159-166`). Also
@@ -645,10 +662,17 @@ client placement. Pin the comparison:
   passivated fp) vs ≤1 MB target; Linux D4 idle floor reported ~6 MB/conn RSS
   and an unresolved soak RSS-creep marker (`connection-scaling.md:9-39`;
   `GOALS.md:43-44`). This harness measures the gap; it does not close it.
-- **5k Linux validation pending**: D4 fleet legs (2k/5k idle + 64 active)
-  are still pending (`connection-scaling.md:54,365-376`). The driver checks
-  `max_connections`/ulimits and warns on macOS >2k, but it cannot validate
-  kernel/thread/fd ceilings on the target host by itself.
+- **5k Linux validation partly measured, long gate pending**: W45 local
+  Linux aarch64 fast-profile short legs (1k idle 30s, 5k idle 75s, 5k idle +
+  64 active 45s) are in [`soak-linux-results.md`](soak-linux-results.md):
+  5k connections reached in ~3s with zero errors/timeouts and populated PSS,
+  but warmed steady memory is 1.89–2.33 MB/conn (PSS 2.309 MB/conn at 5k idle,
+  2.331 with 64 active), above the 1 MB target, and holds were short. D4
+  fleet gates (24–72h soak,
+  2k/5k idle + 64 active tps@64 flat within 5%, passivated floor, C
+  PostgreSQL 18 comparison) remain pending (`connection-scaling.md:54,365-376`).
+  The driver checks `max_connections`/ulimits and warns on macOS >2k, but it
+  cannot validate kernel/thread/fd ceilings on the target host by itself.
 - **Measurement notes missing**: `notes/connection-scaling-measurements.md`
   (and the `notes/` tree) is referenced by the design doc but absent in this
   checkout (`verification-gaps.md:45`); `docs/file-descriptors.md` referenced
