@@ -578,3 +578,33 @@ soak/benchmark remain local Linux evidence only.
   `docs/production/fault-injection-pgrust-results.md`,
   `docs/production/upgrade-live-results.md`, and
   `docs/production/observability-live-results.md`.
+
+- **W102 postmaster.pid EROFS/EIO fail-fast:** `AddToDataDirLockFileStrict`
+  raises typed FATAL for startup/crash-restart/readiness pid-file updates
+  (`miscinit`, postmaster main_entry/lib), `RecheckDataDirLockFile` treats
+  open/read EROFS/EIO as invalid (immediate shutdown), shutdown `stopping`
+  updates remain best-effort; 35 miscinit + 52 postmaster lib + integration
+  tests passed; live privileged EIO rerun still open (harness ext4 restore
+  limitation from W101).
+- **W103 read-only `pg_controldata` CLI:** new `crates/bin/pg_controldata`
+  (package `pg_controldata_cli`) with full PG18 field output, CRC/WAL-segment
+  warnings, read-only `PGRUST_FORMAT` marker reporting; 23 tests passed and
+  stdout/stderr/help byte-identical to official PG18.7 on initdb datadir and
+  zeroed control file; not yet packaged in release tarball.
+- **W104 `gravity/driver` safety burndown:** unsafe 453 -> 415,
+  unwrap_expect 45 -> 2, panic 6 -> 5; audited `StmtRef` newtype, safe
+  `SinkCalls`/`LegClaims` trampolines, checked spill/park/section/RowMark/
+  short-slice paths and bounded `RegionBuf` helpers; driver lib 140 passed
+  (1 pre-existing macOS failure skipped); pre-existing full-suite failures
+  reproduced unchanged.
+- **W105 `execexpr` phase 2:** unsafe 373 -> 87; centralized audited
+  cell/slice/state/datum boundary helpers plus safe `OutRef`/`FuncCall`/
+  `Call2`/`FuncFrame` accessors; 146 tests passed; Miri/ASan interpreter
+  coverage still not run.
+- **Merged baseline (W101-W105):** 4,443 files / 943 crates;
+  `unsafe=15,705`, `unwrap_expect=14,378`, `panic=1,132`,
+  `unimplemented_todo=0`.
+- **Hosted verification after W101-W105 (2e9fc81712):** CI run 51126122820
+  **success** (all 5 jobs), Wasm gate 51126122779 **success**, quality-gates
+  51126244465 **success** (loom+shuttle, Miri 27, Docker ASan/TSan +
+  pagepool-tsan).
