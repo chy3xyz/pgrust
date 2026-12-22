@@ -44,6 +44,22 @@ Interleaved 200/5k reactivation probes show no consistent regression. ≤1
 MB/conn remains **not met** (+0.083/+0.203/+0.209 MB/conn over). See the W128
 section below.
 
+**W133 long-soak follow-up (2026-12-23):** added repeatable 24–72h
+orchestration (`scripts/soak/soak_long.sh` checkpoints/status/collect and
+`scripts/soak/linux_container_soak.sh`) and started a detached 24h 5k-idle
+Linux soak (`w133-soak-24h`) on a current fast-profile artifact (`postgres`
+SHA-256 `8da3a44d...`). At 37 min wall (~21 min active; a 960s host/VM
+suspension gap was detected and reported by `--status`):
+5,000 connections, 5,049 threads, 0 errors/timeouts/cancels; the 5-minute
+checkpoint was an honest FAIL at 1.015 MB/conn during the post-burst
+transient, then settled to **0.9819 MB/conn** at 900s and **0.9807 MB/conn**
+at 2101s (`pass=true`, thin ~0.018 MB/conn margin, diagnostic slope −154 to
+−184 MB/h R²<0.02). This is ~0.22 MB/conn below W128's 75s single-burst 5k
+leg (cause not isolated: staggered 5×15s ramp and/or W129–W132 artifact
+delta). **In progress, not a clean 24h/72h result** (suspend gap must be
+noted or rerun on a wake-locked host). Evidence/commands:
+[`soak-linux-results.md`](soak-linux-results.md) (W133 section).
+
 All “MB” values below are `KiB / 1024` (MiB), matching W45/W64 conventions.
 PSS is from `/proc/<pid>/smaps_rollup` summed over the pgrust crash-supervisor
 parent and server child; steady values are hold-phase medians.

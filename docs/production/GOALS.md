@@ -295,7 +295,7 @@ x86_64/release, default-drill TLS options, and CI wiring remain open; see
 | **W5** | `deploy/monitoring/healthcheck.sh`, `deploy/monitoring/alerts.yml`, `deploy/monitoring/queries.sql`, `docs/runbooks/observability.md` | No live server run; contract metrics need external exporter/textfile/log watcher; no built-in metrics/health HTTP endpoint (optional off-by-default mTLS JSON `pgrust.instance_aux` only). |
 | **W6** | `scripts/replication/preflight.sh`, `scripts/replication/logical_drill.sh`, `scripts/replication/physical_failover_drill.sh`, `scripts/replication/ha_splitbrain_drill.sh`, `scripts/replication/test_replication_drills.sh`, `docs/runbooks/replication-failover.md`, `docs/production/replication-live-results.md` (W25/W125/W127) | Live macOS W25 and Linux W125/W127 results recorded: logical subscriber, physical streaming, experimental pgrust promotion/timeline bump/post-promote writes+checksums, bounded reconnect/stress, automated TLS/SCRAM drill, and gated split-brain/fencing characterization (unfenced old primary writable, timeline divergence, rebuild/cascade, injected-gap RPO/RTO); promotion/failover remains gated/experimental, HA fencing/quorum/automatic failover/synchronous RPO=0/real-partition load/soak/release/x86_64/CI wiring and advanced logical features remain open; native PG18 remains source of truth. |
 | **W7** | `docs/architecture/format-and-upgrade-policy.md`, `docs/runbooks/upgrade.md`, `scripts/ops/preflight_upgrade.sh`, `scripts/ops/logical_upgrade.sh` | Policy has open questions (explicit format marker, constant drift, v0.3 tooling, extension lifecycle); no upgrade drills executed; pgrust-side upgrade runtime **NEEDS-VERIFICATION**. |
-| **W8** | `scripts/soak/connection_soak.sh`, `scripts/soak/soak_report.py`, `docs/production/soak-and-connection-testing.md` | Harness/methodology only; not CI-wired; no soak results; 5k Linux and 24–72h gates open; ≤1 MB target and RSS creep open. |
+| **W8** | `scripts/soak/connection_soak.sh`, `scripts/soak/soak_report.py`, `docs/production/soak-and-connection-testing.md` | Harness/methodology only; not CI-wired; W133 added `soak_long.sh`/`linux_container_soak.sh` and started a detached 24h Linux 5k-idle soak (in progress, ~0.98 MB/conn early plateau, detected host/VM suspend gap; pending collection after `long-soak-meta.json` `status=completed`); no completed 24–72h result; 5k Linux and 24–72h gates open; ≤1 MB target and RSS creep open. |
 | **W9** | `docs/production/columnar-readiness.md`, `docs/production/columnar-test-plan.md`, `crates/backend/access/pgrcolumnar/pgrc_qa/tests/dml_compaction.rs`, `crates/backend/access/pgrcolumnar/pgrc_qa/tests/pgrc_qa_suite.rs` | Not compiled/executed in this checkout; runtime/columnar e2e/backup/PITR/replication/soak paths **NEEDS-VERIFICATION**; ON CONFLICT/MERGE unsupported. |
 | **W10** | `docs/architecture/extension-and-compatibility-adr.md`, `docs/compatibility-matrix.md`, `docs/production/ecosystem-gap-analysis.md` | ADR Option B proposed pending ratification; bundled extension catalog/per-extension maturity not built; matrix retains `To verify` where no live run exists. |
 | **W11** | `scripts/bench/reproducible_bench.sh`, `benchmarks/queries/README.md`, `benchmarks/queries/fixture.sql`, `benchmarks/queries/queries/`, `benchmarks/README.md`, `docs/production/performance-gates.md` | No benchmark CI lane/baselines/results; README performance claims unverified; pgrust benchmark runtime **NEEDS-VERIFICATION**. |
@@ -926,3 +926,43 @@ soak/benchmark remain local Linux evidence only.
 - **Not a production gate:** pgrust PITR/promotion/HA remain gated
   experimental; native PostgreSQL 18 remains the source of truth and
   `live-smoke`/PR gates are unchanged.
+
+### Item 6 follow-up W133 (2026-12-23)
+
+- **Long-soak orchestration:** added `scripts/soak/soak_long.sh` (24–72h
+  wrapper around `connection_soak.sh`: `--duration`, stable periodic
+  checkpoints + `checkpoints/checkpoints.log`, `long-soak-meta.json`,
+  `--status`, `--collect`, signal forwarding, `--dry-run`; shellcheck clean)
+  and `scripts/soak/linux_container_soak.sh` (disposable fresh-cluster
+  in-container launcher with W123/W128 Linux profile, `container-meta.json`,
+  artifact SHA-256s, server stop on exit). `connection_soak.sh` server
+  discovery now filters wrapper command lines so `--pgrep-pattern` args are
+  not counted as server processes. Smoke validation (100 idle + 8 active 12s)
+  verified `server_processes=2`, `threads=49+108=157`, PSS, 7 checkpoints,
+  `--status`/`--collect`, and an honest memory FAIL (1.459 MB/conn); analyzer
+  self-test 6/6.
+- **Detached 24h Linux soak started (IN PROGRESS, not PASS):** fresh
+  fast-profile artifact on base `4631bbd4d71e` (`postgres` SHA-256
+  `8da3a44d20e5f30ab34f155e6a2a32145d39d37e1d0822df828f76927d8892ac`,
+  staged under `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w133-soak/bin/`);
+  detached container `w133-soak-24h` (id
+  `0e5737c11bd9569ae1a161a39d7aade50d22feeb3292057c020893341f4c3465`),
+  5,000 idle, ramp 5×15s, sample 30s, checkpoint 300s, hold 24h, default-on
+  idle-tail, output bind-mounted under
+  `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w133-soak/out-24h/`.
+  At 37 min wall (~21 min active runtime, including a
+detected 960s host/VM suspension gap): 5,000/5,000 connections, 5,049 threads
+(`49+5000`), 0 errors/timeouts/cancels/sampler errors, ~5,331 MB RSS = **0.98
+MB/conn** plateau (checkpoint 900s `pass=true` 0.9819; checkpoint 2101s
+`pass=true` 0.9807; thin ~0.018 MB/conn margin; diagnostic slope −154 to
+−184 MB/h R²<0.02; 300s/600s checkpoints were honest FAIL 1.0152/1.0075 during
+the post-burst transient). This is ~0.22 MB/conn below W128's 75s
+single-burst 5k value (cause not isolated: staggered ramp and/or W129–W132
+artifact delta) and **still not a clean 24h/72h result** — `--status` reports
+`max_gap_s=960 missed_intervals~31`, so the final leg is 24h wall with a
+documented suspend gap and should be rerun on a wake-locked host for G3.
+  Completion expected ~2026-12-23T21:16Z wall; collect with
+  `bash scripts/soak/soak_long.sh --collect --output-dir <out>/run/soak`
+  after `long-soak-meta.json` says `status=completed`. Details:
+  `docs/production/soak-linux-results.md` (“W133 24h Linux soak (in progress)”)
+  and `docs/production/soak-and-connection-testing.md`.
