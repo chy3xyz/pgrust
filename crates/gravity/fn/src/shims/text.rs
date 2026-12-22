@@ -9,7 +9,7 @@ use adt_like::IcScratch;
 
 use crate::{
     fail, ok, region_copy, region_cstring, region_payload, region_payload2, with_scratch, Addr,
-    ArgKind, ErrSlot, Family, RawFn, Region, Ret, Shim, View,
+    ArgKind, ErrSlot, Family, Region, Ret, Shim, View,
 };
 
 pub extern "C-unwind" fn textcat(
@@ -170,12 +170,10 @@ pub static TEXT_SUBSTR_ASCII: Shim = Shim {
     region: true,
     args: &[ArgKind::D, ArgKind::V, ArgKind::V],
     tyargs: &[],
-    addr: Addr(unsafe {
-        core::mem::transmute::<
-            extern "C-unwind" fn(*mut ErrSlot, *mut Region, u32, i64, i64, i64) -> Ret,
-            RawFn,
-        >(text_substr_ascii)
-    }),
+    addr: Addr::from_fn(
+        text_substr_ascii as extern "C-unwind" fn(*mut ErrSlot, *mut Region, u32, i64, i64, i64) -> Ret
+            as *const (),
+    ),
     call: |e, r, coll, _ty, a| text_substr_ascii(e, r, coll, a[0].v(), a[1].v(), a[2].v()),
 };
 
@@ -189,12 +187,10 @@ pub static TEXT_SUBSTR_NO_LEN_ASCII: Shim = Shim {
     region: true,
     args: &[ArgKind::D, ArgKind::V],
     tyargs: &[],
-    addr: Addr(unsafe {
-        core::mem::transmute::<
-            extern "C-unwind" fn(*mut ErrSlot, *mut Region, u32, i64, i64) -> Ret,
-            RawFn,
-        >(text_substr_no_len_ascii)
-    }),
+    addr: Addr::from_fn(
+        text_substr_no_len_ascii as extern "C-unwind" fn(*mut ErrSlot, *mut Region, u32, i64, i64) -> Ret
+            as *const (),
+    ),
     call: |e, r, coll, _ty, a| text_substr_no_len_ascii(e, r, coll, a[0].v(), a[1].v()),
 };
 
