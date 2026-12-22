@@ -11,7 +11,12 @@ name: Release
 # What this scaffold does:
 #   - preflight: validates the tag/commit, clean checkout, script syntax,
 #     and the offline proofs manifest lint
-#   - supply-chain: cargo-deny against deny.toml (added by W4; must be merged)
+#   - supply-chain: pinned cargo-deny 0.22.3 against deny.toml (added by W4;
+#     must be merged) plus pinned cargo-audit 0.23.0 against Cargo.lock, both
+#     fail closed. An optional experimental CycloneDX source-SBOM step is
+#     gated on vars.ENABLE_SBOM, non-blocking, and is NOT attached to the
+#     release (see TODO below); the scheduled weekly audit is
+#     .github/workflows/supply-chain.yml.
 #   - build matrix: Linux x86_64, Linux aarch64, macOS arm64, dist profile,
 #     main_main/full, binaries postgres + initdb + psql and staged share tree
 #   - packages each target with scripts/release/build_release.sh
@@ -22,11 +27,11 @@ name: Release
 # What is NOT implemented yet (TODO / BLOCKING — do not fake):
 #   - macOS Developer ID signing + notarization (requires Apple secrets;
 #     currently binaries are ad-hoc signed only, see README Gatekeeper note)
-#   - SBOM generation/attachment (requires pinned cargo-cyclonedx/syft tooling)
+#   - validated SBOM generation/attachment as a release gate (the optional
+#     vars.ENABLE_SBOM cargo-cyclonedx step is experimental/unvalidated and
+#     not attached to the draft release; pinned syft container SBOM TODO)
 #   - SLSA-style provenance / Sigstore attestations (requires id-token and
 #     attestations permissions plus pinned tooling)
-#   - cargo-audit gate (cargo-deny runs; cargo-audit still needs a pinned tool
-#     version and a reviewed baseline)
 #   - Docker image build/publish + digest recording (requires registry
 #     credentials and multi-arch buildx infrastructure)
 #   - tuned/PGO artifacts (linux-x86_64-znver3, linux-aarch64-neoverse-v2) and
@@ -158,13 +163,17 @@ jobs:
           echo "::notice title=Release gates::Prerelease (beta) may proceed with documented waivers; GA is blocked until W1 release gates are wired and green."
 
   supply-chain:
-    name: supply-chain audit (cargo-deny; TODO cargo-audit/SBOM)
+    name: supply-chain audit (cargo-deny + cargo-audit; TODO SBOM/provenance)
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 40
     needs: preflight
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.96.0
+      - name: Ensure C toolchain/OpenSSL headers for cargo install
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y pkg-config libssl-dev
       - name: Verify deny.toml is present (W4)
         run: |
           if [ ! -f deny.toml ]; then
@@ -173,25 +182,109 @@ jobs:
           fi
       - name: Install pinned cargo-deny (0.22.3, per deny.toml)
         run: cargo install --locked cargo-deny --version 0.22.3
+      - name: Verify cargo-deny version (fail closed)
+        run: |
+          set -euo pipefail
+          version="$(cargo deny --version)"
+          echo "$version"
+          case "$version" in
+            *0.22.3*) ;;
+            *)
+              echo "::error title=cargo-deny version mismatch::expected 0.22.3, got: $version" >&2
+              exit 1
+              ;;
+          esac
       - name: cargo-deny check (advisories, bans, licenses, sources)
         run: cargo deny check advisories bans licenses sources
-      - name: "TODO: cargo-audit + SBOM + provenance (BLOCKING for GA)"
+      - name: Install pinned cargo-audit (0.23.0, RustSec)
+        run: cargo install --locked cargo-audit --version 0.23.0
+      - name: Verify cargo-audit version (fail closed)
+        run: |
+          set -euo pipefail
+          version="$(cargo audit --version)"
+          echo "$version"
+          case "$version" in
+            *0.23.0*) ;;
+            *)
+              echo "::error title=cargo-audit version mismatch::expected 0.23.0, got: $version" >&2
+              exit 1
+              ;;
+          esac
+      - name: cargo-audit (Cargo.lock vs RustSec advisory DB)
+        run: cargo audit
+      - name: "Optional experimental: CycloneDX source SBOM (vars.ENABLE_SBOM; NOT a GA gate)"
+        if: vars.ENABLE_SBOM == 'true'
+        continue-on-error: true
+        env:
+          VERSION: ${{ needs.preflight.outputs.version }}
+        run: |
+          set -euo pipefail
+          # TODO(release-eng): EXPERIMENTAL scaffold only (W54). cargo-cyclonedx
+          # 0.5.10 was CLI-checked in the W47 baseline container, but this exact
+          # command has NOT been validated on GitHub Actions and its output
+          # location/flags still need confirmation. It is non-blocking
+          # (continue-on-error), gated behind vars.ENABLE_SBOM == 'true', and
+          # NOT attached to the draft release. Do not count it as a GA gate.
+          cargo install --locked cargo-cyclonedx --version 0.5.10
+          rm -rf target/sbom
+          mkdir -p target/sbom
+          cargo cyclonedx \
+            --manifest-path crates/backend/main/main_main/Cargo.toml \
+            --format json \
+            --spec-version 1.5 \
+            --features full \
+            --override-filename "pgrust-${VERSION}-source.cdx.json"
+          sbom="$(find . -name "pgrust-${VERSION}-source.cdx.json" -type f -print -quit)"
+          if [ -z "$sbom" ]; then
+            echo "::error title=SBOM not found::cargo cyclonedx did not produce pgrust-${VERSION}-source.cdx.json" >&2
+            exit 1
+          fi
+          cp "$sbom" "target/sbom/pgrust-${VERSION}-source.cdx.json"
+          python3 - "target/sbom/pgrust-${VERSION}-source.cdx.json" <<'PY'
+          import json
+          import sys
+
+          with open(sys.argv[1], encoding="utf-8") as handle:
+              doc = json.load(handle)
+          if doc.get("bomFormat") != "CycloneDX":
+              raise SystemExit(f"unexpected bomFormat: {doc.get('bomFormat')!r}")
+          if doc.get("specVersion") != "1.5":
+              raise SystemExit(f"unexpected specVersion: {doc.get('specVersion')!r}")
+          components = doc.get("components") or []
+          if not components:
+              raise SystemExit("SBOM has no components")
+          print(f"Experimental SBOM OK: {len(components)} components")
+          PY
+      - name: Upload experimental SBOM workflow artifact (not attached to release)
+        if: vars.ENABLE_SBOM == 'true'
+        continue-on-error: true
+        uses: actions/upload-artifact@v4
+        with:
+          name: experimental-sbom
+          path: target/sbom/*.cdx.json
+          if-no-files-found: warn
+          retention-days: 14
+      - name: "TODO: SBOM attachment + provenance attestations (BLOCKING for GA)"
         env:
           PRERELEASE: ${{ needs.preflight.outputs.prerelease }}
         run: |
           # TODO(release-eng): BLOCKING for GA, waived for prerelease only with
           # a documented checklist note:
-          #   * add a pinned `cargo-audit` (RustSec) gate; do not use unpinned
-          #     tool installs; record the version in docs/release/supply-chain.md
-          #   * generate a CycloneDX SBOM with pinned cargo-cyclonedx and/or
-          #     syft and upload it as a release artifact (do not fabricate one)
+          #   * generate a validated CycloneDX SBOM for the shipped graph (and
+          #     all-features inventory + container SBOM) and attach it to the
+          #     draft release (do not fabricate one). The optional
+          #     vars.ENABLE_SBOM step above is experimental/unvalidated, is only
+          #     a workflow artifact, and is not attached to the release or
+          #     counted as satisfying this gate.
           #   * add SLSA-style provenance / Sigstore attestations (needs
           #     id-token: write + attestations: write and pinned tooling)
-          # These steps are intentionally not faked in this scaffold.
+          # cargo-deny 0.22.3 and cargo-audit 0.23.0 above are required and
+          # fail closed; these steps are intentionally not faked in this
+          # scaffold.
           if [ "${PRERELEASE:-}" = "true" ]; then
-            echo "::warning title=Supply-chain gaps waived for prerelease::cargo-audit, SBOM, and provenance attestations are TODO; prerelease proceeds with cargo-deny only. See docs/release/supply-chain.md."
+            echo "::warning title=Supply-chain gaps waived for prerelease::SBOM attachment and provenance attestations are TODO; prerelease proceeds with cargo-deny + cargo-audit only. See docs/release/supply-chain.md."
           else
-            echo "::error title=Supply-chain gaps block GA release::cargo-audit, SBOM, and provenance attestations must be implemented before a non-prerelease release." >&2
+            echo "::error title=Supply-chain gaps block GA release::SBOM attachment and provenance attestations must be implemented before a non-prerelease release." >&2
             exit 1
           fi
 
