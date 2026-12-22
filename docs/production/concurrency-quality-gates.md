@@ -1,6 +1,7 @@
 # Concurrency quality gates (loom / shuttle / Miri / sanitizers)
 
-Status: W69 Phase 3 wiring and local feasibility evidence (2026-12-22).
+Status: W69 Phase 3 wiring, W71 finding fixes, and W72 wiring update
+(2026-12-22).
 Local evidence was collected on this checkout with:
 
 - host: macOS arm64, Rust 1.96.0 (pinned) for loom/shuttle, and a temporary
@@ -11,9 +12,11 @@ Local evidence was collected on this checkout with:
   ASan/TSan probes.
 
 No Rust source, `Cargo.toml`, `Cargo.lock`, or expected test output was
-modified. The hosted workflow `.github/workflows/quality-gates.yml` has
-**not yet been executed on GitHub Actions**; Linux x86_64 hosted runs,
-runner limits, and image pulls remain unvalidated until the first run.
+modified. The hosted workflow `.github/workflows/quality-gates.yml` was green in the
+W69 hosted run `51038179057` with the original lanes; the W72-extended
+Miri/ASan lanes have **not yet been dispatched** on GitHub Actions. Hosted
+x86_64 timings, runner limits, and image pulls for the extended lanes
+remain unvalidated until the next dispatch.
 
 - Entry point: `scripts/ci/concurrency-quality-gates.sh` (`--help`, `--list`,
   `--lanes <csv>`, `--lane <name>`, `--dry-run`, `--offline`, `--self-test`);
@@ -110,36 +113,37 @@ deterministic failure of the model/implementation assertion at
 not silently excluded from the inventory (the script exposes the `shuttle-r1`
 reproducer lane and `--list` documents it).
 
-### `miri` gate — 16 passed, 0 failed
+### `miri` gate — 27 passed, 0 failed (W72: adds `pg_qsort` + `secure_zero`)
 
 Toolchain: `nightly-2026-12-21` with `miri` + `rust-src` (installed locally
 only into a temporary `RUSTUP_HOME`; no host package installs).
 
 ```sh
-cargo +nightly-2026-12-21 miri test -p types_error -p pg_errno --lib --locked --offline
+cargo +nightly-2026-12-21 miri test -p types_error -p pg_errno \
+  -p pg_qsort -p secure_zero --lib --locked --offline
 ```
 
 | Package | Result | Test time |
 |---|---|---|
 | `types_error --lib` | **15 passed, 0 failed** | 5.30 s |
 | `pg_errno --lib` | **1 passed, 0 failed** | 0.15 s |
+| `pg_qsort --lib` | **6 passed, 0 failed** | 401.70 s (W71; dominates runtime) |
+| `secure_zero --lib` | **5 passed, 0 failed** | 0.81 s (W71) |
 
-Combined command elapsed **14 s** with warm Miri cache (including compile);
-the full `loom,shuttle,miri` script run was 30 s.
+The original 16-test subset elapsed **14 s** with warm Miri cache (including
+compile); the full 27-test command adds ~402 s dominated by `pg_qsort`'s
+large duplicate/sorted cases (~416 s warm, plus cold compile). The W72
+workflow sets a **60-minute** Miri job timeout for hosted runners. W71
+validated the two new packages directly with the same temporary-`RUSTUP_HOME`
+recipe; W72 wired them into the lane and validated the script with dry-run/
+self-test/syntax/lint only.
 
 Miri findings/blockers outside the passing set:
 
-- **`pg_qsort --lib` fails Miri (exit 1)**: `tests::sorts_correctly` reports
-  `Undefined Behavior: in-bounds pointer arithmetic failed: attempting to
-  offset pointer by 8 bytes, but got 0x4[noalloc] which is a dangling pointer
-  (it has no provenance)` at `crates/_support/pg_qsort/src/lib.rs:155:30`
-  (`a.add(1)` in `qsort_rec` for an empty input). This is a tracked UB fix
-  needed before `pg_qsort` can be added to Miri; the `asan` lane exercises
-  its tests under ASan meanwhile.
-- **`secure_zero --lib` fails Miri (exit 1)**: `tests::not_elided_when_result_unused`
-  reports Stacked Borrows UB at `crates/_support/secure_zero/src/lib.rs:98:30`
-  (reads through `secret.as_ptr()` after `secure_zero(&mut secret)`
-  invalidated the pointer tag). Excluded from the passing lane.
+- **Resolved and wired (W71 fix + W72 lane):** `pg_qsort` empty-slice pointer
+  arithmetic UB (`crates/_support/pg_qsort/src/lib.rs:155`) and `secure_zero`
+  test Stacked Borrows UB (`crates/_support/secure_zero/src/lib.rs:98`) are
+  fixed and pass under Miri in the lane above.
 - `mempolicy --lib` (186 unit tests) did not complete within a 120 s local
   probe cap; not wired in this pass.
 - `stack_depth_core`'s tests are gated `not(miri)` in source
@@ -150,10 +154,11 @@ Miri findings/blockers outside the passing set:
   `memledger` static cone is incompatible with `--cfg loom`, and full
   workspace Miri remains a tracked gap.
 
-### `asan` gate — 5 passed, 0 failed (Docker Linux arm64)
+### `asan` gate — `pg_qsort` 6 + `waiter` 26 passed, 1 ignored (W72; Docker Linux arm64)
 
 ```sh
 # via scripts/ci/concurrency-quality-gates.sh --lanes asan
+# (run twice: CRATE=pg_qsort and CRATE=waiter, each in a fresh container)
 docker run --rm --volume "$PWD:/repo:ro" --workdir /repo \
   -e CARGO_HOME=/tmp/cargo -e CARGO_TARGET_DIR=/tmp/target \
   -e SANITIZER=address -e CRATE=pg_qsort rust:1.96-bookworm bash -c '
@@ -175,12 +180,15 @@ sanitizer runtime.
 
 | Probe | Result | Test time | Container wall time |
 |---|---|---|---|
-| `pg_qsort --lib` under ASan | **5 passed, 0 failed** | 0.04 s | ~23 s (fresh container, includes rust-src/crate downloads + build-std) |
-| `waiter --lib` under ASan (probe only) | **leak failure, exit 1**: `AddressSanitizer: 40 byte(s) leaked in 1 allocation(s)` in LeakSanitizer at process exit | tests themselves pass | ~25 s |
+| `pg_qsort --lib` under ASan | **6 passed, 0 failed** (W71 added empty/singleton test; W69 baseline 5) | 0.04 s | ~23 s (fresh container, includes rust-src/crate downloads + build-std) |
+| `waiter --lib` under ASan | **26 passed, 0 failed, 1 ignored**, exit 0, no LeakSanitizer report (W71 leak fix; W69 probe previously failed with a 40-byte leak) | 0.04 s | ~25 s (fresh container) |
 
-`waiter` under ASan is not wired because LeakSanitizer reports a 40-byte
-one-allocation leak; it would need `ASAN_OPTIONS=detect_leaks=0` or a code
-fix. `pg_qsort` passed with leak detection enabled.
+W72 wires both crates into the `asan` lane as two sequential fresh-container
+runs (leak detection left enabled). The stale W69 `waiter` 40-byte
+LeakSanitizer note no longer applies: W71 fixed the test-only `Box::leak`
+slots in `waiter::tests`. Combined local W72 `--lanes asan` run (two fresh
+containers, Linux arm64 Docker): **42.7 s total**, exit 0, no ASan/LSan
+reports.
 
 ### `tsan` gate — 26 passed, 0 failed, 1 ignored (Docker Linux arm64)
 
@@ -219,7 +227,7 @@ and exits 78 (never a pass).
 
 | Area / crate | Concurrency models in tree | Wired gate coverage | Remaining gap |
 |---|---|---|---|
-| `waiter` (park/unpark, latch Dekker mirror, flushpipe, pg_sema, io tokens) | loom 25 + loom_litmus 1 | `loom`: 26 passed; `tsan`: 26 passed / 1 ignored | No Miri; no ASan (40-byte leak); no `latch` direct model |
+| `waiter` (park/unpark, latch Dekker mirror, flushpipe, pg_sema, io tokens) | loom 25 + loom_litmus 1 | `loom`: 26 passed; `tsan`: 26 passed / 1 ignored; `asan`: 26 passed / 1 ignored (W72) | No Miri; no direct `latch` model |
 | `latch` direct lost-wakeup model | `crates/backend/storage/ipc/latch/tests/loom.rs` | None (compile blocked by `memledger` E0015) | Fix `memledger` under `--cfg loom` or a pgsync static shim; waiter's latch-mirror models cover protocol shape |
 | `pg_barrier` phase protocol | `crates/backend/storage/ipc/pg_barrier/tests/loom.rs` | None (compile blocked by `memledger` E0015) | Same static blocker |
 | `fdnb` duplex protocol | `crates/backend/libpq/fdnb/tests/loom.rs` | `loom`: 2 passed | Mirror dialect; no real syscalls |
@@ -231,8 +239,8 @@ and exits 78 (never a pass).
 | `pagepool` shuttle | `shuttle_claim`, `shuttle_dead`, `shuttle_retag`, `shuttle_shed`, `shuttle_shelf`, `shuttle_r1` | 5 passing models | `shuttle_r1` deterministic failure finding; model needs owner triage |
 | `types_error` | unit tests | `miri`: 15 passed | No loom/sanitizer needed; pure logic |
 | `pg_errno` | unit test | `miri`: 1 passed (Miri covers the errno FFI shim) | No sanitizer lane |
-| `pg_qsort` | unit tests | `asan`: 5 passed | Miri finds empty-slice pointer UB at `lib.rs:155`; fix before adding Miri |
-| `secure_zero` | unit tests | None | Miri finds Stacked Borrows UB in test at `lib.rs:98`; test/fix needed |
+| `pg_qsort` | unit tests | `asan`: 6 passed; `miri`: 6 passed (W72) | Covered (W71 fixed empty-slice pointer UB) |
+| `secure_zero` | unit tests | `miri`: 5 passed (W72) | No sanitizer lane; Miri covers volatile wipe test |
 | Page-pool TSan | `cfg(pagepool_tsan)` hooks exist in `crates/_support/pagepool` | None | `scripts/pagepool-tsan.sh` is still absent (documented in `verification-gaps.md`); a follow-up can wrap the validated TSan recipe with `--cfg pagepool_tsan` |
 | Everything else (full workspace) | dozens of additional loom/shuttle/FFI paths | None | Full 943-crate workspace tests/sanitizers/Miri remain unwired |
 
@@ -247,15 +255,16 @@ and exits 78 (never a pass).
    initialization so `latch`, `pg_barrier`, `pgrc_read`, `runtime`, and
    `pgrc_write` loom models can compile under `--cfg loom`. `pgrc_write` also
    needs libre2 (or `PGRUST_FORCE_NO_RE2=1`) on Linux/macOS CI hosts.
-3. **Triage Miri findings:** `pg_qsort` `qsort_rec` empty-slice pointer
-   arithmetic UB (`crates/_support/pg_qsort/src/lib.rs:155`) and
-   `secure_zero` test Stacked Borrows UB (`crates/_support/secure_zero/src/lib.rs:98`).
-   Once fixed, add both packages to the `miri` lane.
+3. **Miri findings — fixed and wired (W71/W72):** `pg_qsort` empty-slice
+   pointer arithmetic UB (`crates/_support/pg_qsort/src/lib.rs:155`) and
+   `secure_zero` test Stacked Borrows UB
+   (`crates/_support/secure_zero/src/lib.rs:98`) are fixed and included in
+   the `miri` lane (27 tests; ~402 s, 60-minute hosted job timeout).
 4. **Page-pool coverage:** gate the fast loom subset (done); decide on
    timeout/budget for `three_threads_pop_and_push_back` and `loom_runs`; add
    a TSan wrapper for pagepool (the missing `scripts/pagepool-tsan.sh` path is
-   referenced by the crate); investigate the 40-byte LeakSanitizer report
-   under `waiter` ASan.
+   referenced by the crate). The `waiter` ASan 40-byte leak was a test-only
+   leak fixed by W71; `waiter` is now wired into the `asan` lane.
 5. **UBSan:** no Rust UBSan is available on pinned 1.96.0. If C/FFI sanitizer
    coverage is needed, add a separate C-instrumented build lane
    (`CC=clang CFLAGS=-fsanitize=undefined,address`) rather than claiming Rust
@@ -370,17 +379,18 @@ assertion/model and that macOS fallback path need a pagepool-owner decision
 (route the fallback through counted `return_warm_now`, or make the test accept
 the plain-purge path); no pagepool source/test was changed here.
 
-### Remaining Miri/ASan blockers and recommended next task
+### Remaining Miri/ASan blockers at end of W71 (superseded by W72 below)
 
 - `scripts/ci/concurrency-quality-gates.sh` was intentionally not edited in
-  W71's disjoint scope: its `miri` lane still runs only `types_error` +
+  W71's disjoint scope: its `miri` lane still ran only `types_error` +
   `pg_errno`, and its `asan` lane only `pg_qsort`. Both `pg_qsort` and
   `secure_zero` are now Miri-clean; `waiter` is now ASan-clean with leak
-  detection enabled.
+  detection enabled. (W72 wired all of these into the lanes below.)
 - `pg_qsort`'s Miri runtime (~402 s) is dominated by the existing large
   duplicate/sorted cases; adding it to the default Miri lane needs a lane
   timeout/budget decision (or a slower scheduled lane), while `secure_zero`
-  adds <1 s.
+  adds <1 s. (W72 included it in the default lane with a 60-minute hosted
+  job timeout.)
 - `waiter` still has no Miri lane (loom + TSan + now ASan cover it); full
   workspace Miri/sanitizers and the `memledger`/`pgstat` static loom blocker
   remain as recorded above.
@@ -389,4 +399,45 @@ the plain-purge path); no pagepool source/test was changed here.
   timeout and to run `waiter` as an ASan crate (either a multi-crate loop or a
   dedicated asan crate list), then re-run the hosted workflow dispatch. The
   `shuttle_r1` macOS fallback/counting mismatch is a good follow-up for the
-  pagepool owner.
+  pagepool owner. (Script/workflow wiring done in W72 below.)
+
+## W72 wiring update (2026-12-22)
+
+Wired the W71 fixes into the gates; no Rust source, `Cargo.toml`/
+`Cargo.lock`, or expected output changed.
+
+- `scripts/ci/concurrency-quality-gates.sh`: the default `miri` lane now runs
+  `cargo +<toolchain> miri test -p types_error -p pg_errno -p pg_qsort -p
+  secure_zero --lib --locked` (27 tests; ~402 s locally, dominated by
+  `pg_qsort`; help/list/lane notes record the runtime). The `asan` lane runs
+  `run_sanitizer_container address pg_qsort` then
+  `run_sanitizer_container address waiter` (every sanitizer lane uses one
+  fresh container per crate; sequential exit handling under
+  `set -euo pipefail`, leak detection enabled). Self-test required tokens now
+  cover `secure_zero`, `pg_qsort`, and both ASan crate invocations.
+- `.github/workflows/quality-gates.yml`: Miri job
+  name/command/summary now cover all four packages and its timeout is
+  **60 minutes** (accommodates ~402 s local `pg_qsort` Miri plus cold
+  compile); sanitizer job name/summary cover ASan `pg_qsort` + `waiter` and
+  the stale `waiter` leak note is removed. Remaining documented gaps are
+  unchanged: UBSan GAP (`rustc 1.96.0` rejects `-Zsanitizer=undefined`),
+  loom static blockers (`memledger` E0015 for
+  `latch`/`pg_barrier`/`pgrc_read`/`runtime`, `pgstat` + libre2 for
+  `pgrc_write`), and the separate `shuttle-r1` deterministic reproducer.
+- Local W72 validation: `bash -n` and `/bin/bash -n` (stock 3.2.57) pass;
+  `shellcheck scripts/ci/concurrency-quality-gates.sh` is clean; `--help`,
+  `--list`, `--dry-run --lanes miri,asan,tsan --offline`, and `--self-test`
+  pass; workflow YAML parses and `actionlint .github/workflows/quality-gates.yml`
+  is clean; `python3 scripts/ci/check_doc_paths.py` passes (72 files, 3082
+  citations, 0 missing). Local Docker ASan lane run (`--lanes asan`, Linux
+  arm64 `rust:1.96-bookworm`): **42.7 s total, exit 0**;
+  `pg_qsort --lib` 6 passed, 0 failed; `waiter --lib` 26 passed, 0 failed,
+  1 ignored; no ASan/LSan reports. The Miri lane was not re-run in W72 (W71
+  recorded the same four-package set: 27 passed, 0 failed; pinned
+  `nightly-2026-12-21` + `miri` is not installed on this host), so W72
+  validated its command via dry-run/self-test only.
+- Remaining gaps / next steps: dispatch the W72-extended hosted workflow to
+  validate x86_64 timings (Miri 60-min job, sanitizers 45-min job) and image
+  pulls; `shuttle_r1` needs owner triage; `scripts/pagepool-tsan.sh`
+  (pagepool TSan) and full workspace Miri/sanitizer coverage (including
+  `mempolicy`) remain unwired; no Rust UBSan exists on pinned 1.96.0.
