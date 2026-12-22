@@ -665,7 +665,7 @@ source_psql() {
 
 SOURCE_META=""
 if ! SOURCE_META=$(source_psql -At -F '|' \
-        -c "SELECT current_setting('server_version_num'), current_setting('wal_level'), current_setting('archive_mode'), version()" 2>/dev/null); then
+        -c "SELECT current_setting('server_version_num'), current_setting('wal_level'), current_setting('archive_mode'), current_setting('max_connections'), current_setting('max_worker_processes'), current_setting('max_wal_senders'), current_setting('max_prepared_transactions'), current_setting('max_locks_per_transaction'), version()" 2>/dev/null); then
     die "cannot connect to source database '$SOURCE_DB' at $SOURCE_HOST:$SOURCE_PORT as '$SOURCE_USER' (check connection and PGPASSWORD/PGPASSFILE/--password-file). Connection test failed."
 fi
 SOURCE_VERSION_NUM=${SOURCE_META%%|*}
@@ -673,8 +673,30 @@ SOURCE_REST=${SOURCE_META#*|}
 SOURCE_WAL_LEVEL=${SOURCE_REST%%|*}
 SOURCE_REST=${SOURCE_REST#*|}
 SOURCE_ARCHIVE_MODE=${SOURCE_REST%%|*}
+SOURCE_REST=${SOURCE_REST#*|}
+SOURCE_MAX_CONNECTIONS=${SOURCE_REST%%|*}
+SOURCE_REST=${SOURCE_REST#*|}
+SOURCE_MAX_WORKER_PROCESSES=${SOURCE_REST%%|*}
+SOURCE_REST=${SOURCE_REST#*|}
+SOURCE_MAX_WAL_SENDERS=${SOURCE_REST%%|*}
+SOURCE_REST=${SOURCE_REST#*|}
+SOURCE_MAX_PREPARED_TRANSACTIONS=${SOURCE_REST%%|*}
+SOURCE_REST=${SOURCE_REST#*|}
+SOURCE_MAX_LOCKS_PER_TRANSACTION=${SOURCE_REST%%|*}
 SOURCE_VERSION=${SOURCE_REST#*|}
 SOURCE_VERSION=$(printf '%s' "$SOURCE_VERSION" | tr '\n' ' ')
+
+source_require_nonneg_int() {
+    local name=$1 value=$2
+    case "$value" in
+        ''|*[!0-9]*) die "source returned non-numeric $name: '$value'" ;;
+    esac
+}
+source_require_nonneg_int max_connections "$SOURCE_MAX_CONNECTIONS"
+source_require_nonneg_int max_worker_processes "$SOURCE_MAX_WORKER_PROCESSES"
+source_require_nonneg_int max_wal_senders "$SOURCE_MAX_WAL_SENDERS"
+source_require_nonneg_int max_prepared_transactions "$SOURCE_MAX_PREPARED_TRANSACTIONS"
+source_require_nonneg_int max_locks_per_transaction "$SOURCE_MAX_LOCKS_PER_TRANSACTION"
 
 case "$SOURCE_VERSION_NUM" in
     18[0-9][0-9][0-9][0-9]) ;;
@@ -899,6 +921,18 @@ rm -f -- "$DATA_DIR/standby.signal" "$DATA_DIR/postmaster.pid"
     printf "recovery_target_action = 'promote'\n"
     printf 'recovery_target_inclusive = on\n'
     printf 'archive_mode = off\n'
+    # PostgreSQL recovery aborts if the target's max_connections,
+    # max_worker_processes, max_wal_senders, max_prepared_transactions, or
+    # max_locks_per_transaction is below the value recorded by the primary.
+    # The copied postgresql.conf may rely on flavor/build defaults (for
+    # example pgrust defaults max_worker_processes=16 while native PG18
+    # defaults to 8), so pin these to the source's values on the disposable
+    # target after any copied settings.
+    printf 'max_connections = %s\n' "$SOURCE_MAX_CONNECTIONS"
+    printf 'max_worker_processes = %s\n' "$SOURCE_MAX_WORKER_PROCESSES"
+    printf 'max_wal_senders = %s\n' "$SOURCE_MAX_WAL_SENDERS"
+    printf 'max_prepared_transactions = %s\n' "$SOURCE_MAX_PREPARED_TRANSACTIONS"
+    printf 'max_locks_per_transaction = %s\n' "$SOURCE_MAX_LOCKS_PER_TRANSACTION"
 } >> "$DATA_DIR/postgresql.conf"
 
 # --- Start recovery and wait for promotion ---------------------------------
