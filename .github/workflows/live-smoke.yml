@@ -40,7 +40,11 @@ name: Linux live pgrust smoke
 #     locally or in an explicit postgres:18 container job via
 #     `scripts/ci/live-pgrust-drills.sh --modes self-pitr
 #     --experimental-pgrust-pitr --bin-dir <artifact> --pg-bin <pg18-bin>`.
-#     See docs/production/pitr-pgrust-live-results.md (W116 addendum).
+#     W134 adds that separate explicit experimental workflow
+#     (`.github/workflows/experimental-live-drills.yml`) for self-PITR,
+#     replication TLS/SCRAM promotion, and HA split-brain; it is not part of
+#     this production-shaped smoke gate. See docs/production/live-verification.md
+#     and docs/production/pitr-pgrust-live-results.md (W116/W134 addenda).
 #   - replication/failover, upgrade, long connection/RSS soak, crash injection,
 #     full-feature release build, and Linux aarch64 builds/runs
 #   - this workflow has not yet been executed on GitHub Actions; no CI run

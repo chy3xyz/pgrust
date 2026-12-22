@@ -366,11 +366,99 @@ open. See `docs/production/pitr-pgrust-live-results.md` (W126 addendum).
   which this job does not install), replication/failover, upgrade, long soak,
   crash injection, the shipped `main_main/full` dist-profile release build
   (release workflow), and Linux aarch64. The W116 `self-pitr` live run was
-  local Docker only; it was intentionally not added to the weekly workflow or
-  any PR mandatory gate.
+  local Docker only; `self-pitr` remains intentionally outside `live-smoke`
+  and all PR mandatory gates. W134 adds a separate explicit experimental
+  workflow for it (below).
 - Status: **workflow added, not yet executed on GitHub Actions.** No GitHub
   Actions run result or artifact is recorded in this checkout; the macOS live
   run below remains the only recorded live execution.
+
+### Experimental live-drills workflow (W134)
+
+`.github/workflows/experimental-live-drills.yml` wires the gated experimental
+live drills without promoting them to production or PR gates. It is triggered
+weekly on Sunday 04:37 UTC (offset from nightly 03:17, macos 03:47, live-smoke
+04:17, linux-regress 05:17) and by `workflow_dispatch` with boolean inputs
+`self_pitr`, `replication`, and `split_brain` (all default `true`; the build
+job always runs). Permissions are `contents: read`, concurrency group
+`experimental-live-drills-${{ github.ref }}`, and no secrets are used.
+
+Jobs and exact commands (all containers are disposable `postgres:18`, run as
+non-root `--user postgres`, `--network none`, read-only repo/artifact mounts,
+`/tmp` tmpfs, writable `/out` report mount):
+
+- `build-artifact` (ubuntu-24.04, 90 min): Rust 1.96.0 + rust-cache, apt
+  `build-essential pkg-config libre2-dev libssl-dev`, `bash -n` on
+  `scripts/ci/live-pgrust-drills.sh`, `scripts/ops/pitr_drill.sh`,
+  `scripts/replication/physical_failover_drill.sh`,
+  `scripts/replication/ha_splitbrain_drill.sh`, `py_compile` on
+  `scripts/ci/experimental_report.py`; builds
+  `cargo build --locked --profile fast-profile -p main_main -p initdb -p psql
+  -p pg_controldata_cli -p pg_checksums_cli -p pg_waldump_cli` (default
+  features) and uploads `pgrust-fast-profile-experimental` (the six binaries
+  plus staged `share/`, retention 14 days).
+- `self-pitr` (30 min, needs `build-artifact`): downloads the artifact and runs
+  inside `postgres:18` (1) offline `bash scripts/ops/test_pitr_drill.sh` (44
+  cases), (2) the gated default `scripts/ci/live-pgrust-drills.sh --bin-dir
+  /art --pg-bin /usr/lib/postgresql/18/bin --modes self-pitr --timeout 60`,
+  which must stay `PASS_WITH_SKIPS` with `self-pitr` **SKIP** (gate exit 3),
+  then (3) `scripts/ci/live-pgrust-drills.sh ... --modes self-pitr
+  --experimental-pgrust-pitr --timeout 60 --report /out/self-pitr-report.md
+  --json-report /out/self-pitr-report.json`, which must be `PASS` with 0 SKIP;
+  uploads `experimental-self-pitr-report` (30 days: gate/experimental MD+JSON,
+  console logs, offline test log).
+- `replication` (30 min, needs `build-artifact`): runs offline `bash
+  scripts/replication/test_replication_drills.sh` (13 cases), then expects
+  `scripts/replication/physical_failover_drill.sh --pg-bin
+  /usr/lib/postgresql/18/bin --pgrust-bin /art --pgrust-share-dir /art/share
+  --replica-flavor pgrust --timeout 90` (no experimental flag) to exit 3 with
+  `PASS_WITH_GATED_PROMOTE` and a `GATED` promote step; then runs the explicit
+  experimental drill with `--experimental-pgrust-promote --tls-scram
+  --primary-port 55462 --replica-port 55463`, requiring exit 0, `PASS`,
+  `promotion.experimental_pgrust_promote=true`, `production_supported=false`,
+  TLS/SCRAM verify-full and timeline bump. Uploads
+  `experimental-replication-report` (30 days: reports, console/offline logs,
+  and copied diagnostic server/TLS logs; the kept worker run dir is removed
+  inside the container before the mount is uploaded, so no generated cert/key/
+  passfile or data dir is uploaded).
+- `split-brain` (30 min, needs `build-artifact`): runs `bash
+  scripts/replication/ha_splitbrain_drill.sh --experimental-split-brain
+  --pg-bin /usr/lib/postgresql/18/bin --pgrust-bin /art --pgrust-share-dir
+  /art/share --old-primary-port 55452 --promoted-port 55453 --rebuilt-port
+  55454 --cascade-port 55455 --timeout 90`; uploads
+  `experimental-split-brain-report` (30 days: JSON report, console log, copied
+  diagnostic logs; run data dir removed inside the container).
+
+Honesty/gating policy: jobs fail on drill errors; after each container run
+`scripts/ci/experimental_report.py <kind> <report.json>` validates the JSON and
+appends an explicit `EXPERIMENTAL — not production evidence` Markdown summary.
+Unexpected SKIP/dry-run status, missing not-production-evidence markers, or a
+missing experimental flag fails closed; default gate checks still prove exit 3
+/ SKIP is preserved. `scripts/ci/verify-all.sh --lane script-dry-runs` (nightly
+`script-gates`) also now runs the offline `test_pitr_drill.sh` and
+`test_replication_drills.sh` self-tests, so the cheap offline tests are gated
+while live drills remain experimental-only.
+
+Local validation (2026-12-23, W134): the three drill jobs' workflow run steps
+were executed locally on macOS arm64 Docker `postgres:18` (digest
+`sha256:5bf055c7e002b432aea71501b03b09c53097f68e4456a87529efb48637fae579`)
+against the existing Linux arm64 `fast-profile` artifact
+(`/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w125-repl/bin`, which provides
+`postgres`/`initdb`/`psql`/`share`; the local harness relaxed only the
+artifact-presence loop for the three read-only CLIs, and did not run
+`build-artifact` or the GitHub upload/download actions). All steps exited 0:
+self-PITR gate `PASS_WITH_SKIPS` (3 PASS / 0 FAIL / 1 SKIP, `self-pitr` SKIP
+exit 3), experimental self-PITR `PASS` (4 PASS / 0 FAIL / 0 SKIP, 26 s);
+offline replication tests 13/13, default pgrust promotion gate exit 3
+`PASS_WITH_GATED_PROMOTE`, experimental TLS/SCRAM promotion `PASS` (timeline
+00000001 -> 00000002, TLSv1.3); split-brain `PASS` (24 s; old primary writable
+without fencing, timeline divergence, 20 rows/3048 B loss under injected gap,
+RTO ~105-118 ms). `actionlint` passed on all 10 workflow YAMLs, `script-lint`
+passed (including `py_compile` of the new helper), and `script-dry-runs` passed
+with the new offline tests. **Hosted Actions execution is still required**:
+the workflow has not been dispatched yet and no hosted artifacts/run IDs are
+claimed; after merge, dispatch `workflow_dispatch` and record the run ID and
+artifact results before treating the cadence as evidenced.
 
 ## Integration path for nightly CI
 
@@ -395,7 +483,8 @@ subset; the remaining follow-ups are:
    add `backup-restore` once PG18 tools are guaranteed, and keep `pitr` and
    `self-pitr` as explicit default SKIPs unless a separate opt-in experimental
    job is created (for example a non-blocking `postgres:18` container job with
-   the built artifact and `--experimental-pgrust-pitr`).
+   the built artifact and `--experimental-pgrust-pitr`). W134 added that
+   separate experimental workflow (see above); `live-smoke` is unchanged.
 5. Add a matching lane in `scripts/ci/verify-all.sh` and a job in
    `.github/workflows/nightly.yml` only after the build/artifact job exists;
    until then the harness remains runnable manually and by the dry-run checks

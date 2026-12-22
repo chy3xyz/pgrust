@@ -10,7 +10,9 @@ verify. It is not a verification pass.
   `workflow_dispatch`).
 - W15 update: nightly also runs a `script-gates` job (Ubuntu 24.04, 30 min)
   covering `script-lint` and `script-dry-runs`; see §(d). Live pgrust drills
-  are still not wired.
+  are still not wired into nightly; W134 later wires the offline PITR and
+  replication self-tests into `script-dry-runs` and the experimental gated
+  live drills into a separate opt-in workflow.
 - W18 update: the conventional top-level `scripts/check.sh` entry point is
   restored as a thin bash 3.2-safe shim over `scripts/ci/verify-all.sh`
   (delegating `--help`, `--list`, and `--lane <name>`; no duplicate lane
@@ -36,6 +38,34 @@ verify. It is not a verification pass.
   `docs/production/fault-injection-pgrust-results.md` ("W96 follow-up") and
   `docs/production/fault-injection-matrix.md` §4/§6. Live pgrust
   `wal_truncate`/`eio` re-validation remains open.
+- W134 update: added weekly/manual experimental live-drill workflow
+  `.github/workflows/experimental-live-drills.yml` (Sunday 04:37 UTC +
+  `workflow_dispatch` inputs `self_pitr`/`replication`/`split_brain`, default
+  true) that builds a fast-profile default-features artifact once
+  (`pgrust-fast-profile-experimental`, including `pg_controldata`/
+  `pg_checksums`/`pg_waldump`) and runs gated `self-pitr` (offline 44-case
+  `test_pitr_drill.sh`, default gate SKIP/exit-3 check, experimental
+  `--modes self-pitr --experimental-pgrust-pitr`), replication (offline 13-case
+  `test_replication_drills.sh`, default pgrust promotion gate exit-3 check,
+  experimental `--replica-flavor pgrust --experimental-pgrust-promote
+  --tls-scram`), and HA split-brain (`--experimental-split-brain`) drills in
+  disposable `postgres:18` as non-root `postgres` with `--network none`.
+  `scripts/ci/experimental_report.py` validates report statuses/SKIP counts/
+  experimental flags and appends explicit "EXPERIMENTAL — not production
+  evidence" summaries; unexpected SKIP/status fails the job. Reports/logs are
+  uploaded as `experimental-self-pitr-report`,
+  `experimental-replication-report`, and `experimental-split-brain-report`
+  (worker run dirs/TLS secrets removed inside the container). The offline
+  `test_pitr_drill.sh` and `test_replication_drills.sh` are now also executed
+  by `scripts/ci/verify-all.sh --lane script-dry-runs` (nightly `script-gates`).
+  Local W134 validation: workflow drill-job run blocks executed against the
+  existing Linux arm64 `w125-repl` artifact + Docker `postgres:18` — all steps
+  exit 0 (self-PITR gate PASS_WITH_SKIPS + experimental PASS 4/0/0 26 s;
+  replication 13/13 + gate exit 3 + TLS/SCRAM promotion PASS timeline 1->2;
+  split-brain PASS 24 s); `actionlint` all 10 workflows, `script-lint`,
+  `script-dry-runs` passed. **Hosted execution pending**: dispatch after merge
+  and record run ID/artifacts; no hosted result is claimed here. Still not
+  production evidence and `live-smoke`/PR gates are unchanged.
 - W103 update: added the read-only `pg_controldata` workspace binary
   (`crates/bin/pg_controldata`, package `pg_controldata_cli`) with PG18
   control-file field output, CRC/WAL-segment warnings, and read-only
@@ -344,8 +374,9 @@ verify. It is not a verification pass.
   (default features) and runs `scripts/ci/live-pgrust-drills.sh` with
   `--modes core,columnar,health,supervisor`; see §(d). Live pgrust drills are
   now partially CI-wired; backup-restore, replication, PITR/self-pitr, upgrade,
-  and soak remain unwired, and the workflow has not yet executed on GitHub
-  Actions.
+  and soak remain unwired in `live-smoke` (W134 later adds a separate
+  experimental workflow for self-PITR/replication/HA), and the workflow has
+  not yet executed on GitHub Actions.
 - W42 update: a local Linux arm64 (Debian 12 bookworm, glibc 2.36, Rust
   1.96.0) container build of `fast-profile` default features and live
   `scripts/ci/live-pgrust-drills.sh` run (`core,columnar,health,supervisor`)
@@ -429,7 +460,7 @@ verify. It is not a verification pass.
 | `regress/isolation-overlay/` | Runner present since W30 (`scripts/regress/run-isolation-overlay.sh`; specs/expected/schedule data + vendored harness); `verify-all --lane isolation-overlay` still exits 78 as a documented lane-wiring GAP. W50 Linux full 510-test schedule passed 510/510; W53 wires the scheduled `linux-regress.yml` lane (not yet run on Actions). | Explicit GAP for the old `verify-all` lane (exits 78, nightly annotates a warning); new scheduled Linux lane is wired in `.github/workflows/linux-regress.yml` but unexecuted on GitHub Actions. |
 | Existing workspace PR lanes | `xtask` hygiene and the 8-crate `ci.yml` test subset | Re-run nightly; full workspace tests/sanitizers **not wired** |
 | Concurrency quality gates (W69/W72/W73/W79/W83/W84) | `scripts/ci/concurrency-quality-gates.sh` + `scripts/pagepool-tsan.sh`: 104 loom + 6 shuttle tests (W79 unblocked latch/pg_barrier/pgrc_read/runtime fast subset/pgrc_write), Miri 27 tests (`types_error`+`pg_errno`+`pg_qsort`+`secure_zero`, ~402 s dominated by `pg_qsort`), Docker ASan 6 (`pg_qsort`) + 26 pass/1 ignored (`waiter`), TSan 26 pass/1 ignored (`waiter`), and W84 pagepool-tsan 34 default targets / 109 test executions passing (126 s fresh Docker container; W84 fixed W83-F1/F2 and promoted pagepool_suite_a/global_alloc) | W69 hosted run 51038179057 green with original lanes; W72-extended Miri/ASan lanes, W73 six-model shuttle lane, W79 104-test loom lane, and W84 pagepool-tsan lane not yet dispatched on GitHub Actions; 10 slow runtime loom models, slow pagepool loom tests, no Rust UBSan, and remaining pagepool TSan exclusions (`realloc_guard` >120 s; fault-count/fork tests ignored under `cfg(pagepool_tsan)`; mimalloc benchmarks gated) remain tracked in `docs/production/concurrency-quality-gates.md` |
-| Operational scripts (`scripts/ops`, `scripts/replication`, `scripts/soak`, `scripts/bench`, `scripts/release`, `deploy/**`) | Static lint + offline help/dry-run/plan smoke; backup/restore/PITR and native-to-native replication drills run live in `native-pg18-drills` (Docker `postgres:18`); W111 experimental pgrust self-restore PITR passed live once on a Linux artifact; W116 added the gated `self-pitr` live harness mode (passed live on W109 Linux artifact incl missing-segment/archive-failure/early-target negatives; 29 offline `test_pitr_drill.sh` cases); W119 added concurrent-writer-during-basebackup and small `pgrcolumnar` DML/flush/compaction PITR scenarios (live PASS on W109; 38 offline cases; not CI-wired); W25/W125 recorded live pgrust logical subscriber, physical streaming, experimental Linux promotion/timeline/post-promote-write characterization, bounded reconnect/stress, and manual TLS/SCRAM; W127 added `--tls-scram` automated TLS/SCRAM promotion and gated split-brain/fencing characterization (unfenced old primary writable, timeline divergence, rebuild/cascade, injected-gap RPO 20 rows/3048 B + RTO ~126 ms; not production failover/fencing) and 13 offline `test_replication_drills.sh` cases — still not CI-wired for live modes; pgrust live modes need a built pgrust server | Gate: `script-lint` + `script-dry-runs` in nightly `script-gates`; native PG18 reference drills in `native-pg18-drills`; live pgrust drills partially wired in weekly `live-smoke` (`core,columnar,health,supervisor` only; backup-restore/replication/pitr/self-pitr/upgrade/soak not wired) |
+| Operational scripts (`scripts/ops`, `scripts/replication`, `scripts/soak`, `scripts/bench`, `scripts/release`, `deploy/**`) | Static lint + offline help/dry-run/plan smoke; backup/restore/PITR and native-to-native replication drills run live in `native-pg18-drills` (Docker `postgres:18`); W111 experimental pgrust self-restore PITR passed live once on a Linux artifact; W116 added the gated `self-pitr` live harness mode (passed live on W109 Linux artifact incl missing-segment/archive-failure/early-target negatives; 29 offline `test_pitr_drill.sh` cases); W119 added concurrent-writer-during-basebackup and small `pgrcolumnar` DML/flush/compaction PITR scenarios (live PASS on W109; 38 offline cases; not CI-wired); W25/W125 recorded live pgrust logical subscriber, physical streaming, experimental Linux promotion/timeline/post-promote-write characterization, bounded reconnect/stress, and manual TLS/SCRAM; W127 added `--tls-scram` automated TLS/SCRAM promotion and gated split-brain/fencing characterization (unfenced old primary writable, timeline divergence, rebuild/cascade, injected-gap RPO 20 rows/3048 B + RTO ~126 ms; not production failover/fencing) and 13 offline `test_replication_drills.sh` cases; W134 wires both offline test suites (`test_pitr_drill.sh` 44 cases, `test_replication_drills.sh` 13 cases) into `script-dry-runs` and puts the experimental self-PITR / replication TLS-SCRAM promotion / HA split-brain drills in weekly+manual `.github/workflows/experimental-live-drills.yml` (local W134 workflow-step runs exit 0; hosted dispatch pending; not PR/production gates) | Gate: `script-lint` + `script-dry-runs` (now including both offline script test suites) in nightly `script-gates`; native PG18 reference drills in `native-pg18-drills`; live pgrust drills in weekly `live-smoke` (`core,columnar,health,supervisor` only) plus experimental weekly `experimental-live-drills` (self-pitr, replication TLS/SCRAM promotion, split-brain; hosted run pending) |
 
 ## (a) Referenced-but-missing files, scripts, and docs
 
@@ -690,7 +721,10 @@ The nightly `script-gates` job (Ubuntu 24.04, 30 min) runs two new
   clear SKIP message if neither is available; and `python3 -m py_compile` on
   every tracked `*.py` (bytecode cache redirected to a temp prefix).
 - `script-dry-runs`: `--help` for every `scripts/ops/*.sh` and
-  `scripts/replication/*.sh`; `scripts/soak/connection_soak.sh --dry-run`;
+  `scripts/replication/*.sh`; offline stub-binary self-tests
+  `scripts/ops/test_pitr_drill.sh` (44 cases, W126/W134) and
+  `scripts/replication/test_replication_drills.sh` (13 cases, W127/W134);
+  `scripts/soak/connection_soak.sh --dry-run`;
   `scripts/bench/reproducible_bench.sh --plan --database bench_test --schema
   w11_bench`; `scripts/release/build_release.sh --help`;
   `deploy/monitoring/healthcheck.sh --help`;
@@ -717,10 +751,13 @@ references and remaining pre-existing stale citations are listed with
 per-entry reasons in `scripts/ci/doc_path_allowlist.txt`.
 
 Remaining gaps: the operational scripts' real pgrust execution paths are not
-exercised in CI. In particular `scripts/ops` backup/restore/PITR/logical
-upgrade `--dry-run` validates a live source connection and PostgreSQL 18
-client tools, and the replication drills, soak/bench run modes, healthcheck,
-and supervisor run mode need live PostgreSQL 18 or pgrust servers.
+exercised in nightly/PR CI. In particular `scripts/ops` backup/restore/PITR/
+logical upgrade `--dry-run` validates a live source connection and PostgreSQL
+18 client tools, and the replication drills, soak/bench run modes, healthcheck,
+and supervisor run mode need live PostgreSQL 18 or pgrust servers. W134 adds
+the separate experimental weekly `experimental-live-drills` workflow for
+self-PITR, replication TLS/SCRAM promotion, and split-brain drills; its hosted
+run is still pending and it is not a production/PR gate.
 
 ### W19 native PostgreSQL 18 reference drills job
 
@@ -904,9 +941,14 @@ not changed by W53.
    tools, upgrade, soak, and bench against a built pgrust server while keeping
    native PG18 as the source-of-truth reference. W116 provides the gated
    `self-pitr` mode and offline tests (W119 extends it with concurrent-writer
-   and small `pgrcolumnar` scenarios) but intentionally keeps it out of the
-   weekly gate until an opt-in `postgres:18` artifact lane exists. The W15
-   script gates still only lint and dry-run smoke-test these tools.
+   and small `pgrcolumnar` scenarios) and W134 adds that opt-in
+   `experimental-live-drills` workflow (postgres:18 + built artifact) for
+   self-PITR, replication TLS/SCRAM promotion, and split-brain, while keeping
+   both out of `live-smoke`/PR gates. The W15 script gates additionally execute
+   the offline `test_pitr_drill.sh`/`test_replication_drills.sh` self-tests.
+   Live server coverage for backup/restore with PG18 tools, logical
+   subscriber, upgrade, soak, and bench against a built pgrust server remains
+   unwired.
 - W129 update: added a test-only, default-off `PGRUST_TEST_CHECKPOINT_HOLD`
   checkpointer hook (`crates/backend/postmaster/checkpointer/src/lib.rs`;
   marker/release handshake at a safe point before normal checkpoint start,

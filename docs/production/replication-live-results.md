@@ -438,8 +438,10 @@ Split-brain/fencing report highlights (experimental characterization only):
   Default (without `--tls-scram`) remains localhost trust.
 - **Environment/CI.** Still one Linux aarch64 `fast-profile` artifact reused
   from W125 (no fresh W127 rebuild; no x86_64/release/full-feature/macOS/Windows
-  evidence) and no CI wiring for the experimental promotion/TLS/split-brain
-  drills (only offline script tests/dry-runs are suitable for static gates).
+  evidence). W134 later wires the offline tests into `script-dry-runs` and the
+  experimental promotion/TLS/split-brain drills into the separate opt-in
+  `.github/workflows/experimental-live-drills.yml` (not a PR/production gate;
+  hosted run pending); see W134 addendum below.
 
 ## Validation of harness scripts
 
@@ -566,6 +568,67 @@ directories were removed.
 4. Keep the W25/W125 remaining gaps in runbooks honest; do not claim
    production failover, synchronous RPO=0, or CI coverage without recorded
    runs.
+
+## W134 addendum — experimental workflow wiring (2026-12-23)
+
+W134 adds `.github/workflows/experimental-live-drills.yml` (weekly Sunday
+04:37 UTC + `workflow_dispatch` inputs `self_pitr`/`replication`/`split_brain`
+default `true`), explicitly experimental and not a production/PR gate. The
+`build-artifact` job builds `--profile fast-profile` default features
+(`main_main`, `initdb`, `psql`, `pg_controldata_cli`, `pg_checksums_cli`,
+`pg_waldump_cli`) and uploads `pgrust-fast-profile-experimental` (binaries +
+staged `share/`). The `replication` job runs in disposable `postgres:18` as
+non-root `postgres` (`--network none`, tmpfs `/tmp`, read-only repo/artifact,
+writable `/out`):
+
+1. offline `scripts/replication/test_replication_drills.sh` (13 cases);
+2. default gate `scripts/replication/physical_failover_drill.sh --pg-bin
+   /usr/lib/postgresql/18/bin --pgrust-bin /art --pgrust-share-dir /art/share
+   --replica-flavor pgrust --timeout 90`, required to exit 3 with
+   `PASS_WITH_GATED_PROMOTE` and a `GATED` promote step;
+3. explicit experimental `physical_failover_drill.sh ... --replica-flavor
+   pgrust --experimental-pgrust-promote --tls-scram --primary-port 55462
+   --replica-port 55463 --timeout 90 --report /out/replication-tls-scram.json`,
+   required to exit 0/PASS with `experimental_pgrust_promote=true`,
+   `production_supported=false`, TLS/SCRAM verify-full, and timeline bump.
+
+The `split-brain` job runs `ha_splitbrain_drill.sh --experimental-split-brain
+--pg-bin /usr/lib/postgresql/18/bin --pgrust-bin /art --pgrust-share-dir
+/art/share --old-primary-port 55452 --promoted-port 55453 --rebuilt-port 55454
+--cascade-port 55455 --timeout 90`, requiring exit 0/PASS,
+`experimental_split_brain=true`, `production_supported=false`, unfenced old
+primary writable, no automatic fencing/resolution, divergence and timeline
+history, and injected replication gap. `scripts/ci/experimental_report.py`
+validates each JSON and appends an explicit `EXPERIMENTAL — not production
+evidence` summary; unexpected SKIP/dry-run/status/flags fail closed. Artifacts:
+`experimental-replication-report` and `experimental-split-brain-report` (30
+days: JSON/MD reports, console/offline logs, copied diagnostic server/TLS
+logs). The disposable worker run dirs are removed inside the container before
+the mount is uploaded, so no generated TLS cert/key/passfile or data dir is
+included. The offline `test_replication_drills.sh` self-test is also wired
+into `scripts/ci/verify-all.sh --lane script-dry-runs` (nightly
+`script-gates`).
+
+Local validation (2026-12-23, W134): ran the workflow's `replication` and
+`split-brain` job run steps locally on macOS arm64 Docker `postgres:18`
+(digest `sha256:5bf055c7e002b432aea71501b03b09c53097f68e4456a87529efb48637fae579`)
+against the existing Linux arm64 `fast-profile` artifact
+(`/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w125-repl/bin`; local artifact
+has `postgres`/`initdb`/`psql`/`share`, so only its presence check for the
+three extra CLIs was relaxed and the build/upload actions were not run).
+Results: offline tests 13/13; default gate exit 3 `PASS_WITH_GATED_PROMOTE`
+(2 s, `promote` GATED); experimental TLS/SCRAM promotion `PASS` (2 s,
+`experimental_pgrust_promote=true`, TLSv1.3 client/replica/walsender/post-
+promote, timeline 00000001 -> 00000002); split-brain `PASS` (24 s, old
+primary writable/unfenced, divergence and timeline history, 20 rows / 3048 B
+loss under injected gap, RTO ~105-118 ms, naive rejoin failed, rebuilt +
+cascading standbys caught up). Uploaded-artifact directory check confirmed no
+`work` dir or cert/key/passfile remained. Hosted GitHub Actions dispatch has
+**not** run yet; no hosted run ID/artifact is claimed. After merge, dispatch
+the workflow and record the run before treating the cadence as evidenced.
+This remains experimental disposable-cluster characterization, **not**
+production failover/fencing evidence; native PostgreSQL 18 remains the source
+of truth.
 
 ## Related documents
 

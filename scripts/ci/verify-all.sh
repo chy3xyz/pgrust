@@ -42,7 +42,9 @@ Lanes:
   script-lint         bash -n all *.sh; shellcheck on operational scripts and
                       deploy/**; workflow YAML parse + actionlint; py_compile
   script-dry-runs     --help/--dry-run/--plan/--check smoke checks for ops,
-                      replication, soak, bench, release, healthcheck, supervisor
+                      replication, soak, bench, release, healthcheck, supervisor,
+                      plus offline self-tests for pitr_drill.sh and replication
+                      drills
   security-ratchet    static unsafe/panic token ratchet vs committed baseline
                       scripts/ci/security-baseline.json (Python 3)
   doc-paths           markdown repo-relative path-citation gate vs
@@ -84,10 +86,13 @@ plus the local-only concurrency-models lane):
                                       binary or docker rhysd/actionlint:latest);
                                       python3 -m py_compile on all tracked *.py
   script-dry-runs    [gate]           --help on scripts/ops/*.sh and
-                                      scripts/replication/*.sh; --dry-run on soak;
-                                      --plan on bench; --help on release/healthcheck/
-                                      supervisor; supervisor temp --check
-                                      (no server or PostgreSQL client needed)
+                                      scripts/replication/*.sh; offline self-tests
+                                      scripts/ops/test_pitr_drill.sh (44 cases) and
+                                      scripts/replication/test_replication_drills.sh
+                                      (13 cases); --dry-run on soak; --plan on bench;
+                                      --help on release/healthcheck/supervisor;
+                                      supervisor temp --check (no server or
+                                      PostgreSQL client needed)
   security-ratchet   [gate]           python3 scripts/ci/security_ratchet.py
                                       --self-test and --check against
                                       scripts/ci/security-baseline.json
@@ -111,7 +116,9 @@ Not wired here (see docs/production/verification-gaps.md):
   - proofs/check-suite-names.py (runs `cargo kani list` across 75 families)
   - live-server crash-simulator / fuzzgen modes (DUT or two PostgreSQL servers)
   - live operational drills (ops backup/restore/PITR/upgrade, replication
-    logical/physical drills, soak/bench run modes, healthcheck/supervisor run)
+    logical/physical drills, soak/bench run modes, healthcheck/supervisor run);
+    experimental gated pgrust self-PITR / replication / HA drills run only in
+    .github/workflows/experimental-live-drills.yml (postgres:18 + built artifact)
   - full 943-member workspace test suite and sanitizer runs
   - Miri/sanitizer lanes (available via scripts/ci/concurrency-quality-gates.sh
     and .github/workflows/quality-gates.yml, not in the nightly script)
@@ -330,6 +337,33 @@ lane_script_dry_runs() {
     done
     echo "script-dry-runs: --help OK (scripts/ops/*.sh, scripts/replication/*.sh)"
 
+    # Cheap offline self-tests (stub binaries, temp dirs only; no server,
+    # connection, or Docker image required). They are also run inside
+    # postgres:18 by the experimental live-drill workflow.
+    if ! out="$(bash scripts/ops/test_pitr_drill.sh 2>&1)"; then
+        printf '%s\n' "$out" >&2
+        echo "FAIL: scripts/ops/test_pitr_drill.sh failed" >&2
+        exit 1
+    fi
+    if ! grep -q '^test_pitr_drill.sh: all pitr_drill tests passed (' <<< "$out"; then
+        printf '%s\n' "$out" >&2
+        echo "FAIL: scripts/ops/test_pitr_drill.sh did not print its pass summary" >&2
+        exit 1
+    fi
+    echo "script-dry-runs: scripts/ops/test_pitr_drill.sh offline tests OK"
+
+    if ! out="$(bash scripts/replication/test_replication_drills.sh 2>&1)"; then
+        printf '%s\n' "$out" >&2
+        echo "FAIL: scripts/replication/test_replication_drills.sh failed" >&2
+        exit 1
+    fi
+    if ! grep -Eq '^test_replication_drills.sh: [0-9]+ passed, 0 failed$' <<< "$out"; then
+        printf '%s\n' "$out" >&2
+        echo "FAIL: scripts/replication/test_replication_drills.sh did not print its pass summary" >&2
+        exit 1
+    fi
+    echo "script-dry-runs: scripts/replication/test_replication_drills.sh offline tests OK"
+
     out="$(bash scripts/soak/connection_soak.sh --dry-run)"
     if ! grep -q 'connection_soak.sh plan (dry-run' <<< "$out"; then
         echo "FAIL: connection_soak.sh --dry-run did not print the expected plan header" >&2
@@ -442,7 +476,7 @@ NOT A PASS — tracked verification gaps (docs/production/verification-gaps.md):
   - proofs full suite: serial 6 GiB protocol; per-commit rows alone have 15,695.7s (~4.36h) documented known time + 95 "?" rows
   - proofs harness-name check: needs `cargo kani list` across 75 families (compiles every family)
   - crash-simulator/fuzzgen live-server modes: need a DUT or two servers; nightly runs only offline tests, profile CLI, and sitediff dry-run
-  - live pgrust drills: ops/replication/soak/bench/healthcheck/supervisor scripts are linted and dry-run smoke-tested only; no live pgrust server is wired (nightly native-pg18-drills runs native PG18 reference paths only)
+  - live pgrust drills: ops/replication/soak/bench/healthcheck/supervisor scripts are linted and dry-run smoke-tested in nightly (plus offline test_pitr_drill.sh/test_replication_drills.sh); nightly native-pg18-drills runs native PG18 reference paths only; experimental gated self-PITR/replication/HA drills are wired in weekly experimental-live-drills.yml (not a production/PR gate; hosted run pending)
   - missing referenced docs/scripts: scripts/pg-regress-fast.sh, docs/verification/, notes/, crates/context/, proofs/TRIAGE.md, etc.; doc-path drift is gated by `doc-paths` with intentional documented-absent entries in scripts/ci/doc_path_allowlist.txt
   - scripts/check.sh is present as a shim over scripts/ci/verify-all.sh (no duplicate lane logic)
   - stale docs: proofs/README.md headline stats (corrected minimally); crates/README.md context/ refs; PG 18.3 vs locked 18.6 proof-target drift
