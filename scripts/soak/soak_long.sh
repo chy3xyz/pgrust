@@ -105,7 +105,7 @@ Long-soak options:
                            write DIR/summary.json using thresholds recorded in
                            DIR/run-meta.json (refuses while driver is alive
                            unless --force)
-  --force                  With --collect: allow analysis while driver alive
+  --force                  With --collect only: allow analysis while driver alive
   --dry-run, --plan        Print the resolved plan (delegates prerequisite/
                            tuning checks to connection_soak.sh --dry-run)
   --help, -h               Show this help and exit
@@ -228,8 +228,16 @@ parse_args() {
                 parse_duration "$2" "--checkpoint-interval"
                 CHECKPOINT_INTERVAL="$PARSED_SECONDS"; shift 2 ;;
             --status)
+                if [ "$MODE" = "dry-run" ]; then
+                    usage_error "--dry-run cannot be combined with --status/--collect"
+                fi
+                [ "$MODE" = "run" ] || usage_error "--status cannot be combined with another mode"
                 MODE="status"; shift ;;
             --collect)
+                if [ "$MODE" = "dry-run" ]; then
+                    usage_error "--dry-run cannot be combined with --status/--collect"
+                fi
+                [ "$MODE" = "run" ] || usage_error "--collect cannot be combined with another mode"
                 MODE="collect"; shift ;;
             --force)
                 FORCE_COLLECT=1; shift ;;
@@ -405,7 +413,7 @@ build_child_args() {
     if [ -n "$PSQL_OPT" ]; then CHILD_ARGS+=(--psql "$PSQL_OPT"); fi
     if [ -n "$PGBENCH_OPT" ]; then CHILD_ARGS+=(--pgbench "$PGBENCH_OPT"); fi
     if [ "$ALLOW_OVER_MAX_CONNS" = "1" ]; then CHILD_ARGS+=(--allow-over-max-connections); fi
-    CHILD_ARGS+=(--output-dir "$OUTDIR")
+    if [ -n "$OUTDIR" ]; then CHILD_ARGS+=(--output-dir "$OUTDIR"); fi
 }
 
 format_command() {
@@ -710,8 +718,8 @@ cleanup_temp() {
 run_soak_mode() {
     local rc=0 final_status="aborted" waited=0 now
     require_runtime_tools
-    build_child_args
     prepare_run_output_dir
+    build_child_args
     STARTED_EPOCH="$(date +%s)"
     STARTED_ISO="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
     NEXT_CKPT_EPOCH=$((STARTED_EPOCH + CHECKPOINT_INTERVAL))
@@ -810,21 +818,35 @@ run_soak_mode() {
 
 meta_value() {
     local key="$1" default="$2" file="$OUTDIR/run-meta.json"
-    if [ -n "$PYTHON_BIN" ] && [ -s "$file" ]; then
+    if [ -n "$PYTHON_BIN" ] && { [ -s "$file" ] || [ -s "$OUTDIR/long-soak-meta.json" ]; }; then
         "$PYTHON_BIN" - "$file" "$key" "$default" <<'PY'
 import json
+import os
 import sys
 
-try:
-    with open(sys.argv[1], "r", encoding="utf-8") as handle:
-        data = json.load(handle)
-    value = data.get(sys.argv[2])
-    if value is None or str(value).strip() == "":
-        print(sys.argv[3])
-    else:
-        print(value)
-except Exception:
-    print(sys.argv[3])
+run_meta, key, default = sys.argv[1:4]
+long_meta = os.path.join(os.path.dirname(run_meta), "long-soak-meta.json")
+
+
+def read(path):
+    try:
+        with open(path, "r", encoding="utf-8") as handle:
+            data = json.load(handle)
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+value = None
+for path in (run_meta, long_meta):
+    candidate = read(path).get(key)
+    if candidate is not None and str(candidate).strip() != "":
+        value = candidate
+        break
+if value is None:
+    print(default)
+else:
+    print(value)
 PY
     else
         printf '%s\n' "$default"
@@ -1125,6 +1147,9 @@ collect_mode() {
 
 main() {
     parse_args "$@"
+    if [ "$FORCE_COLLECT" = "1" ] && [ "$MODE" != "collect" ]; then
+        usage_error "--force is only valid with --collect"
+    fi
     validate_config
     case "$MODE" in
         dry-run)

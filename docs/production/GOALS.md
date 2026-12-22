@@ -295,7 +295,7 @@ x86_64/release, default-drill TLS options, and CI wiring remain open; see
 | **W5** | `deploy/monitoring/healthcheck.sh`, `deploy/monitoring/alerts.yml`, `deploy/monitoring/queries.sql`, `docs/runbooks/observability.md` | No live server run; contract metrics need external exporter/textfile/log watcher; no built-in metrics/health HTTP endpoint (optional off-by-default mTLS JSON `pgrust.instance_aux` only). |
 | **W6** | `scripts/replication/preflight.sh`, `scripts/replication/logical_drill.sh`, `scripts/replication/physical_failover_drill.sh`, `scripts/replication/ha_splitbrain_drill.sh`, `scripts/replication/test_replication_drills.sh`, `docs/runbooks/replication-failover.md`, `docs/production/replication-live-results.md` (W25/W125/W127) | Live macOS W25 and Linux W125/W127 results recorded: logical subscriber, physical streaming, experimental pgrust promotion/timeline bump/post-promote writes+checksums, bounded reconnect/stress, automated TLS/SCRAM drill, and gated split-brain/fencing characterization (unfenced old primary writable, timeline divergence, rebuild/cascade, injected-gap RPO/RTO); promotion/failover remains gated/experimental, HA fencing/quorum/automatic failover/synchronous RPO=0/real-partition load/soak/release/x86_64/CI wiring and advanced logical features remain open; native PG18 remains source of truth. |
 | **W7** | `docs/architecture/format-and-upgrade-policy.md`, `docs/runbooks/upgrade.md`, `scripts/ops/preflight_upgrade.sh`, `scripts/ops/logical_upgrade.sh` | Policy has open questions (explicit format marker, constant drift, v0.3 tooling, extension lifecycle); no upgrade drills executed; pgrust-side upgrade runtime **NEEDS-VERIFICATION**. |
-| **W8** | `scripts/soak/connection_soak.sh`, `scripts/soak/soak_report.py`, `docs/production/soak-and-connection-testing.md` | Harness/methodology only; not CI-wired; W133 added `soak_long.sh`/`linux_container_soak.sh` and started a detached 24h Linux 5k-idle soak (in progress, ~0.98 MB/conn early plateau, detected host/VM suspend gap; pending collection after `long-soak-meta.json` `status=completed`); no completed 24–72h result; 5k Linux and 24–72h gates open; ≤1 MB target and RSS creep open. |
+| **W8** | `scripts/soak/connection_soak.sh`, `scripts/soak/soak_report.py`, `scripts/soak/soak_long.sh`, `scripts/soak/linux_container_soak.sh`, `scripts/soak/test_soak_long.sh`, `docs/production/soak-and-connection-testing.md` | Harness/methodology + offline dry-run/status/collect self-tests (not live CI-wired); W133 added `soak_long.sh`/`linux_container_soak.sh` and started a detached 24h Linux 5k-idle soak, which was gap-tainted (960s host/VM suspend) and ended early (~1h30m) when OrbStack VM slept/restarted (output preserved under `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w133-soak/`); W139 hardened the wrappers, wired offline tests into `script-dry-runs`, and started clean wake-locked run `w139-soak-24h-clean` under host `caffeinate` (in progress; not a clean 24h PASS); no completed clean 24–72h result; 5k Linux and 24–72h gates open; ≤1 MB target and RSS creep open. |
 | **W9** | `docs/production/columnar-readiness.md`, `docs/production/columnar-test-plan.md`, `crates/backend/access/pgrcolumnar/pgrc_qa/tests/dml_compaction.rs`, `crates/backend/access/pgrcolumnar/pgrc_qa/tests/pgrc_qa_suite.rs` | Not compiled/executed in this checkout; runtime/columnar e2e/backup/PITR/replication/soak paths **NEEDS-VERIFICATION**; ON CONFLICT/MERGE unsupported. |
 | **W10** | `docs/architecture/extension-and-compatibility-adr.md`, `docs/compatibility-matrix.md`, `docs/production/ecosystem-gap-analysis.md` | ADR Option B proposed pending ratification; bundled extension catalog/per-extension maturity not built; matrix retains `To verify` where no live run exists. |
 | **W11** | `scripts/bench/reproducible_bench.sh`, `benchmarks/queries/README.md`, `benchmarks/queries/fixture.sql`, `benchmarks/queries/queries/`, `benchmarks/README.md`, `docs/production/performance-gates.md` | No benchmark CI lane/baselines/results; README performance claims unverified; pgrust benchmark runtime **NEEDS-VERIFICATION**. |
@@ -981,8 +981,8 @@ soak/benchmark remain local Linux evidence only.
   verified `server_processes=2`, `threads=49+108=157`, PSS, 7 checkpoints,
   `--status`/`--collect`, and an honest memory FAIL (1.459 MB/conn); analyzer
   self-test 6/6.
-- **Detached 24h Linux soak started (IN PROGRESS, not PASS):** fresh
-  fast-profile artifact on base `4631bbd4d71e` (`postgres` SHA-256
+- **Detached 24h Linux soak started (INTERRUPTED/GAP-TAINTED, not PASS):**
+  fresh fast-profile artifact on base `4631bbd4d71e` (`postgres` SHA-256
   `8da3a44d20e5f30ab34f155e6a2a32145d39d37e1d0822df828f76927d8892ac`,
   staged under `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w133-soak/bin/`);
   detached container `w133-soak-24h` (id
@@ -998,14 +998,16 @@ MB/conn** plateau (checkpoint 900s `pass=true` 0.9819; checkpoint 2101s
 −184 MB/h R²<0.02; 300s/600s checkpoints were honest FAIL 1.0152/1.0075 during
 the post-burst transient). This is ~0.22 MB/conn below W128's 75s
 single-burst 5k value (cause not isolated: staggered ramp and/or W129–W132
-artifact delta) and **still not a clean 24h/72h result** — `--status` reports
-`max_gap_s=960 missed_intervals~31`, so the final leg is 24h wall with a
-documented suspend gap and should be rerun on a wake-locked host for G3.
-  Completion expected ~2026-12-23T21:16Z wall; collect with
-  `bash scripts/soak/soak_long.sh --collect --output-dir <out>/run/soak`
-  after `long-soak-meta.json` says `status=completed`. Details:
-  `docs/production/soak-linux-results.md` (“W133 24h Linux soak (in progress)”)
-  and `docs/production/soak-and-connection-testing.md`.
+artifact delta) and **never became a clean 24h/72h result**: `--status`
+reported `max_gap_s=960 missed_intervals~31`; last sample was
+2026-12-22T22:46:13Z (elapsed 5460s, 153 rows; checkpoint 5400s/151 rows
+`pass=true` 0.9783 MB/conn, 0 errors/timeouts) when the OrbStack VM slept and
+was restarted to recover Docker at ~1h30m (`Exited (255)`, no
+`summary.json`/`container-meta.json`). Original output preserved under
+`/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w133-soak/out-24h/` with key
+evidence copied to `out-24h-gap-tainted/`; container removed after archive.
+Details: `docs/production/soak-linux-results.md` (“W133 24h Linux soak
+(gap-tainted, ended early)”) and `docs/production/soak-and-connection-testing.md`.
 
 ### Item 6 follow-up W133–W138 (2026-12-23)
 
@@ -1018,8 +1020,11 @@ documented suspend gap and should be rerun on a wake-locked host for G3.
   **0.9788 MB/conn** RSS/PSS (peak 1.0165), slope -38.3 MB/h R² 0.03,
   checkpoint PASS; detected 960s host/VM suspend gap (`max_gap_s=960`,
   `missed_intervals~31`), so final 24h result pending and a clean wake-locked
-  host rerun is still required. Container remains running; output at
-  `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w133-soak/out-24h/`.
+  host rerun is still required. The container later exited early at ~1h30m
+  when the OrbStack VM slept/restarted (last sample 5460s/153 rows, last
+  checkpoint 5400s/151 rows `pass=true` 0.9783 MB/conn); output preserved at
+  `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w133-soak/out-24h/` and
+  `out-24h-gap-tainted/` (incomplete/gap-tainted, not 24h).
 - **W134 experimental live-drill CI:** added
   `.github/workflows/experimental-live-drills.yml` (weekly + dispatch inputs
   self_pitr/replication/split_brain; fast-profile artifact build; `postgres:18`
@@ -1056,3 +1061,41 @@ documented suspend gap and should be rerun on a wake-locked host for G3.
   attestation was performed.
 - **Hosted CI/Wasm (ef330eda20):** CI 51185730195 **success**, Wasm 51185730173
   **success** (W133-W138 merged tree).
+
+### Item 6 follow-up W139 (2026-12-23)
+
+- **Old W133 soak preserved and container stopped:** W133's detached 24h run
+  was already gap-tainted (960s host/VM suspend gap) and ended early at ~1h30m
+  when OrbStack VM sleep wedged the Docker socket; after capturing
+  `--status`/logs/inspect, `w133-soak-24h` was removed (`Exited (255)`).
+  Original `out-24h/` left as-is; key evidence copied to
+  `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w133-soak/out-24h-gap-tainted/`
+  (status snapshot, samples, checkpoints, metadata, README). Not a 24h PASS.
+- **Clean wake-locked 24h run started (IN PROGRESS, not PASS):** fresh current
+  main (`b3fefa20a3`) fast-profile artifact built in `rust:1.96-bookworm`
+  (1m23s) and staged under
+  `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w139-soak/bin/` (`postgres`
+  SHA-256 `32f380d99ed6233514fa81c72e27cdea01463f729855042a805963d3f357658c`);
+  detached container `w139-soak-24h-clean` (id
+  `317d111a03363f733841ca2c7ebc7d0dbe8423a8bc299104c52b14e9b605905e`) mounts
+  artifact `/artifacts:ro`, worktree `/Users/nx3/ws_outrepo/pgrust-wt/w139-soak-clean`
+  `/repo:ro` (keep worktree until completion), and output
+  `/out` -> `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w139-soak/out-24h-clean/`;
+  5,000 idle, ramp 5×15s, sample 30s, checkpoint 300s, hold 24h, default-on
+  idle-tail. Host wake-lock: `caffeinate -dimsu -t 120000` (pid 23344,
+  pid/log under `w139-soak/`). At 20m30s (`--status` 23:21:55Z, 43 samples):
+  5,000/5,000 conns, 5,049 threads, 0 errors/timeouts/cancels/sampler/server
+  errors, clean cadence `max_gap_s=30 missed_intervals~0`, latest 0.9753 RSS /
+  0.9773 PSS MB/conn, 1200s checkpoint `pass=true` 0.9774 MB/conn (thin
+  ~0.0226 margin; 300s/600s transient FAIL 1.0044/0.9986) — in progress, not
+  a 24h PASS. Expected completion ~2026-12-23T23:02Z wall;
+  collect after `long-soak-meta.json` `status=completed` with
+  `bash scripts/soak/soak_long.sh --collect --output-dir
+  /Users/nx3/ws_outrepo/pgrust-linux-artifacts/w139-soak/out-24h-clean/run/soak`.
+- **Soak automation hardening:** `soak_long.sh` rejects `--force` without
+  `--collect`/mixed modes, handles omitted `--output-dir` before building the
+  child command, and falls back to `long-soak-meta.json` for thresholds/
+  interval; `linux_container_soak.sh` adds `--status`/`--collect` delegation;
+  new offline `scripts/soak/test_soak_long.sh` (71 checks) + `soak_report.py
+  --self-test` wired into `verify-all.sh --lane script-dry-runs`; docs add
+  `caffeinate` wake-lock/OrbStack sleep guidance.
