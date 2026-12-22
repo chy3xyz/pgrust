@@ -283,6 +283,23 @@ CI.
 | W47 | Supply chain/security baseline execution (cargo-deny/audit, SBOM/signing plan) | P1 | W4 | online audit report, docs/release/supply-chain-baseline.md, fixes |
 | W48 | Build feature/extension parity (full features, injection_points, euc_kr, staging) | P1 | W42 | Linux full build report, staged share inventory, exclusion/feature policy |
 
+### Phase 2 status snapshot (W41–W53)
+
+- **G5 (partial, local evidence):** W41 triage + W53
+  `docs/production/regression-divergence-policy.md` formalize the 13 remaining
+  SQL failures; W48 `main_main/full` closes `euc_kr` and documents
+  `PGRUST_TEST_MODULES=1`; W49 Linux full-feature SQL regression is **99 PASS /
+  13 FAIL** of 112; W50 full isolation schedule is **510/510** on the full +
+  test-module artifact. Owner rulings still needed for tie/plan-shape
+  acceptance, `aggregates` parallel/Gather charter, and `sysviews` carve;
+  x86_64 Linux and GitHub Actions execution remain open.
+- **G6 (partial, local evidence):** W42/W48 Linux arm64 `fast-profile` plain
+  and full-feature builds + live smoke (11 PASS each) and saved artifacts
+  exist; W53 adds `scripts/ci/linux-full-regress.sh` and
+  `.github/workflows/linux-regress.yml` to make the W42/W48/W49/W50 lanes
+  repeatable (weekly + dispatch), **not yet executed on GitHub Actions**, and
+  release/dist profile, release tarball validation, and x86_64 remain open.
+
 ### Phase 2 working rules
 
 - Long live tests must run in a container/Linux runner or awake-host wrapper
