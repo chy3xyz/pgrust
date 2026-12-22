@@ -182,7 +182,10 @@ deliverables are merged/present here (list follow-ups only when verified).
 drills, live backup/restore and same-release logical upgrade drill, short
 connection soak, and the full `pgrc_qa` suite (43 passed). Experimental pgrust
 fault injection passed `kill9`, `page_corruption`, `wal_truncate`,
-`wal_corruption` and skipped `checkpoint_interrupt`/ENOSPC/EIO/fsync. Linux and
+`wal_corruption` and skipped `checkpoint_interrupt`/ENOSPC/EIO/fsync (W129
+later added experimental pgrust `checkpoint_interrupt` PASS via the test-only
+`PGRUST_TEST_CHECKPOINT_HOLD` hook; ENOSPC/EIO later passed W44; `fsync`
+remains SKIP). Linux and
 release/full-feature builds, GitHub Actions execution, promotion/failover,
 PITR, 5k Linux soak, cross-version upgrades, and privileged fault injection
 remain open; see `docs/production/README.md` for the detailed live table.
@@ -693,7 +696,8 @@ soak/benchmark remain local Linux evidence only.
   `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w109-current/`; details in
   `docs/production/fault-injection-pgrust-results.md` ("W109 follow-up") and
   `docs/production/fault-injection-lab.md` §3.3. Remaining at W109:
-  `fsync`/power loss, `checkpoint_interrupt` hook, release/x86_64 live runs,
+  `fsync`/power loss, `checkpoint_interrupt` hook (W129 later added the
+  test-only hold hook and experimental PASS), release/x86_64 live runs,
   crash artifacts.
 - **W114 fsync/fdatasync syscall error-return fault injection:** added
   `scripts/ops/fsync_fault_shim.c`, `scripts/ops/test_fsync_fault_shim.sh`,
@@ -714,7 +718,8 @@ soak/benchmark remain local Linux evidence only.
   silent success) and violates the failed-row-not-committed invariant; `fsync`
   stays explicit SKIP. This is error-return only; true power loss/lost unsynced
   pages/torn writes remain open hardware/VM lab work, as do pgrust
-  `checkpoint_interrupt`, release/x86_64 live runs, and crash artifacts.
+  `checkpoint_interrupt` (W129 later added the test-only hold hook and
+  experimental PASS), release/x86_64 live runs, and crash artifacts.
   Evidence under
   `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w114-fsync/`; details in
   `docs/production/fault-injection-lab.md` §4.1,
@@ -772,6 +777,25 @@ soak/benchmark remain local Linux evidence only.
   post-target excluded) and `pgrcolumnar` by-reference `pgrc_archive_parts`
   (6 archived parts, 3 rows/sum 6.0, missing-part negative exit 1); 44 offline
   cases; still experimental small-scale evidence.
+- **W129 pgrust checkpoint_interrupt (experimental PASS):** added a
+  test-only, default-off `PGRUST_TEST_CHECKPOINT_HOLD` checkpointer hook
+  (marker/release handshake before normal checkpoint start; bounded timeout/
+  shutdown cleanup; fail-open marker failure; no Cargo.lock change) and
+  rewired pgrust `checkpoint_interrupt` in `scripts/ops/fault_injection_drill.sh`
+  (old binaries without hook explicit SKIP). Fresh Linux arm64 fast-profile
+  artifact (`/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w129-ckpt/`, 84 s
+  build): pgrust `checkpoint_interrupt` **PASS** (marker seq 1 baseline
+  released -> seq 2 pending held, CHECKPOINT blocked, starts/completes
+  unchanged; tree killed while held; restart crash recovery, 500 committed
+  rows, 0 uncommitted row 9999); pgrust 5-mode regression 5 PASS/0 FAIL/0
+  SKIP; old `w109-current` artifact explicit SKIP; native PG18.7
+  `checkpoint_interrupt` PASS; checkpointer 19 unit tests + clippy OK; script
+  `bash -n`/`shellcheck` OK; security ratchet unchanged. Still experimental/
+  not production evidence: pending-checkpoint freeze only (not mid-write
+  buffer/fsync interruption), one arm64 fast-profile build; release/x86_64,
+  fsync/power-loss, crash artifacts remain open. Details in
+  `docs/production/fault-injection-lab.md` §4.2 and
+  `docs/production/fault-injection-pgrust-results.md` ("W129 follow-up").
 - **Hosted verification (094f57cbce):** CI run 51151345486 **success** (all 5
   jobs), quality-gates 51152028173 **success** (loom+shuttle, Miri 27, Docker
   ASan/TSan + 34-target pagepool TSan), Wasm 51152535997 **success**.

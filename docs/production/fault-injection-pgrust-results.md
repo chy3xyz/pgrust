@@ -15,6 +15,16 @@ container added real `enospc` PASS and `eio` PASS (6 PASS, 0 FAIL, 2 SKIP:
 and not production evidence; the W28 macOS results below remain the historical
 record.
 
+W129 follow-up (2026-12-23): added a test-only `PGRUST_TEST_CHECKPOINT_HOLD`
+checkpointer hook and updated the pgrust `checkpoint_interrupt` path to use a
+marker/release handshake. On a fresh Linux arm64 fast-profile artifact
+(`/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w129-ckpt/`) pgrust
+`checkpoint_interrupt` is **PASS** experimentally (pending `CHECKPOINT` parked
+at marker seq=2 with starts/completes unchanged; killed; restart recovered
+exactly 500 committed rows, 0 uncommitted, crash recovery logged). Old
+artifacts without the hook remain explicit SKIP. Details in the W129 section
+below.
+
 Related: `docs/production/fault-injection-matrix.md`,
 `docs/production/fault-injection-lab.md`,
 `scripts/ops/fault_injection_drill.sh`, `docs/production/live-verification.md`,
@@ -71,11 +81,14 @@ native PG18 behavior was preserved and re-verified.
    `PANIC`, which accidentally matched the Rust `panicked` line) and notes the
    pgrust startup panic/abort when observed. The `wal_corruption` result text
    names the target flavor instead of hard-coding PG18.
-5. **`checkpoint_interrupt` is an explicit pgrust SKIP.** pgrust's checkpointer
-   is an in-process thread, not a child process to `SIGSTOP`. The unadapted
-   path failed with `could not identify checkpointer child of postmaster pid
-   ...`; the harness now returns an explicit SKIP with the architectural reason
-   for pgrust (never counted as PASS). Native PG18 still runs the mode.
+5. **`checkpoint_interrupt` is an explicit pgrust SKIP (W28; superseded by
+   W129).** pgrust's checkpointer is an in-process thread, not a child process
+   to `SIGSTOP`. The unadapted path failed with `could not identify checkpointer
+   child of postmaster pid ...`; W28 made the harness return an explicit SKIP
+   with the architectural reason for pgrust (never counted as PASS). Native
+   PG18 still runs the SIGSTOP path; W129 adds the test-only
+   `PGRUST_TEST_CHECKPOINT_HOLD` marker/release hook path for pgrust builds
+   that contain the hook (old binaries still explicit SKIP).
 6. **Gate unchanged.** `--target-flavor pgrust` without `--experimental-pgrust`
    still exits `3`; pgrust runs remain marked experimental/NOT validated
    evidence in Markdown/JSON reports. `--help` and doc examples were updated.
@@ -106,7 +119,7 @@ A second no-`--keep` run with the same options also exited 0 with the same
 | `page_corruption` | **PASS** | 3 | `zeroed 64 bytes in heap block 1 (base/5/16384) with data checksums on; restart ready but SELECT failed rc=1 (ERROR:  invalid page in block 1 of relation "base/5/16384" ); log: page verification failed, calculated checksum 6816 but expected 5748` |
 | `wal_truncate` | **PASS** | 3 | `checkpoint WAL segment 000000010000000000000001 truncated at offset 7665784 (through checkpoint record at 0/174F870); restart exited rc=1 as expected; log:  could not locate a valid checkpoint record at 0/174F870; pgrust startup thread also panicked/aborted (Rust panic, signal 6) after reporting PANIC` |
 | `wal_corruption` | **PASS** | 3 | `corrupted 64 bytes at offset 7667776 of 000000010000000000000001; pgrust detected WAL corruption and stopped recovery (incorrect resource manager data checksum in record at 0/174FF20), server started with pre-checkpoint seed only (count=1, post-checkpoint transaction invisible)` |
-| `checkpoint_interrupt` | **SKIP** | 0 | `SKIP: pgrust runs the checkpointer as an in-process thread, not a separate child process; there is no checkpointer child to SIGSTOP, so the deterministic pending-checkpoint freeze cannot be injected without product fault hooks (observed process tree: top-level crash-supervisor parent + one server-generation child). Whole-process crash recovery is covered by kill9; pgrust pending/mid-checkpoint interruption remains NEEDS-VERIFICATION; not counted as PASS` |
+| `checkpoint_interrupt` | **SKIP** (W28; W129 later **PASS** via test-only hold hook) | 0 | `SKIP: pgrust runs the checkpointer as an in-process thread, not a separate child process; there is no checkpointer child to SIGSTOP, so the deterministic pending-checkpoint freeze cannot be injected without product fault hooks (observed process tree: top-level crash-supervisor parent + one server-generation child). Whole-process crash recovery is covered by kill9; pgrust pending/mid-checkpoint interruption remains NEEDS-VERIFICATION; not counted as PASS` |
 | `enospc` | **SKIP** | 0 | Explicit SKIP: ENOSPC needs a dedicated fault-injection/small filesystem or privileged mount; not simulated; not counted as PASS. |
 | `eio` | **SKIP** | 0 | Explicit SKIP: EIO needs dm-flakey/dm-error, scsi_debug, or another fault-injection block device; not simulated; not counted as PASS. |
 | `fsync` | **SKIP** | 0 | Explicit SKIP: fsync failure/power-loss needs block/syscall fault injection or a VM/power-cut harness; not simulated; not counted as PASS. |
@@ -208,8 +221,12 @@ fault_injection_drill.sh: [FAIL] checkpoint_interrupt (8s) - failed with exit st
   `PGAPPNAME`; pgrust has no separate `pg_ctl`/checkpointer process. The harness
   now handles these on the pgrust path only.
 - **Checkpointer interruption:** the deterministic `SIGSTOP` checkpointer-freeze
-  mode cannot be applied to an in-process checkpointer thread; it is explicitly
-  SKIPped for pgrust and remains unverified.
+  mode cannot be applied to an in-process checkpointer thread; W28 explicitly
+  SKIPped it for pgrust. W129 adds the test-only `PGRUST_TEST_CHECKPOINT_HOLD`
+  marker/release hook and records an experimental pgrust PASS (pending
+  checkpoint frozen before write/progress, killed, committed-only recovery);
+  old binaries without the hook remain explicit SKIP, and mid-write
+  interruption is still outside this mode.
 
 ## Harness validation
 
@@ -336,7 +353,8 @@ cleanly once the device is restored still requires live re-validation.
 What remains hardware/lab work: rerun `wal_truncate`, `wal_corruption`, and
 `eio` against a fresh Linux fast-profile artifact; exercise `postmaster.pid`
 EROFS/append failure paths live; `fsync` silent-failure/power-cut,
-`checkpoint_interrupt` product hook, release/x86_64 builds, and crash artifacts
+`checkpoint_interrupt` product hook (W129 later added the test-only hold hook
+and experimental PASS; see below), release/x86_64 builds, and crash artifacts
 remain open as listed below.
 
 ## W102 follow-up (2026-12-23): postmaster.pid EROFS/EIO fail-fast (static + unit)
@@ -547,13 +565,16 @@ remounted, preserved data, and verified dm/loop cleanup: `FALLBACK_TEST_PASS`,
 Remaining blockers: W102 `AddToDataDirLockFileStrict` readiness write path not
 separately live-hit; true power loss/torn writes (`fsync` syscall error-return
 lane added in W114 below, not a power-cut test); pgrust `checkpoint_interrupt`
-product hook; release/x86_64 builds and crash artifacts remain open.
+product hook (W129 later added the test-only hold hook and experimental PASS);
+release/x86_64 builds and crash artifacts remain open.
 
 ## Still NEEDS-VERIFICATION
 
-- **`checkpoint_interrupt` on pgrust:** pending/mid-checkpoint crash injection
-  on an in-process checkpointer thread (needs a product fault hook or a
-  deterministic load/crash harness); not covered by this run.
+- **`checkpoint_interrupt` on pgrust:** W129 added the test-only
+  `PGRUST_TEST_CHECKPOINT_HOLD` marker/release hook and live-validated
+  experimental PASS on a fresh fast-profile artifact (pending checkpoint
+  frozen before write/progress, killed, committed-only recovery). Mid-write
+  checkpoint interruption is still not covered by this mode.
 - **fsync failure and true power loss** for both native PG18 and pgrust:
   require timed block fault injection (dm-flakey/dm-flonum) or a VM power-cut
   harness; explicitly SKIPped here. (W44 later passed real tmpfs `enospc` and
@@ -698,7 +719,8 @@ was committed. Native PG18 EIO behavior was not rerun in W101.
 
 Remaining W96 gaps: `eio` restore/remount on this host kernel, native PG18 EIO
 regression for any future harness fix, `fsync`/true power loss,
-`checkpoint_interrupt` product hook, and release/x86_64 builds remain open.
+`checkpoint_interrupt` product hook (W129 later added the test-only hold hook
+and experimental PASS), and release/x86_64 builds remain open.
 (W114 below later adds an fsync syscall error-return lane whose live result is
 explicit SKIP because the failed row replayed; true power loss remains open.)
 
@@ -818,3 +840,142 @@ Evidence outside repo:
 `evidence/skip-fsync.{md,json}`, `native-keep/fd.VtRb6r/fsync/`,
 `pgrust-keep/fd.0f5ucL/fsync/`, `logs/artifact-sha256.txt`). Full harness
 details and commands are in `docs/production/fault-injection-lab.md` §4.1.
+
+## W129 follow-up (2026-12-23): pgrust `checkpoint_interrupt` via test-only hold hook (experimental PASS)
+
+Status: **live Linux aarch64 experimental PASS** on a fresh fast-profile
+artifact built from the W129 branch working tree, plus offline unit/script
+validation. This closes the W28/W44/W96/W109/W114 "pgrust `checkpoint_interrupt`
+SKIP" gap for the pending-checkpoint freeze mode, without weakening production
+behavior. It remains experimental evidence on one arm64 fast-profile build and
+is **not production evidence**; native PG18 remains the verified reference.
+
+### Product hook (test-only, default off)
+
+`crates/backend/postmaster/checkpointer/src/lib.rs` adds a narrow hook gated by
+`PGRUST_TEST_CHECKPOINT_HOLD=<existing-directory>` in the server environment at
+startup (plus optional `PGRUST_TEST_CHECKPOINT_HOLD_TIMEOUT_MS`, default
+60000 ms, clamped to 1..=600000). At the safe point just before a normal
+checkpoint starts (outside all locks/critical sections, before request flags
+are consumed and before `ckpt_started`/`ckpt_done` change), the checkpointer
+writes `<dir>/checkpointer.held` (pid/seq/flags) atomically and polls for
+`<dir>/checkpointer.release`. Creating the release file consumes it and the
+held marker, then the normal checkpoint proceeds; timeout or a shutdown
+request ends the wait and cleans up; restartpoints/recovery are never held.
+Marker I/O failure disables the hook fail-open (LOG only) rather than affecting
+checkpoint correctness. With the env var unset (production default) the hook
+is one `OnceLock` check and does nothing; no `Cargo.lock` or dependency change
+was needed.
+
+`mode_checkpoint_interrupt_pgrust` in `scripts/ops/fault_injection_drill.sh`
+starts the server with the hold env, verifies the baseline `CHECKPOINT` parks
+at marker seq=1 and is released/cleaned, inserts committed rows 2-500 and opens
+the uncommitted row 9999 session, issues pending `CHECKPOINT`, verifies the
+marker advances to seq=2 while the client stays blocked and
+`checkpoint starting/complete` counts do not change, SIGKILLs the process tree
+while the marker is held, restarts without the env, and asserts crash recovery
+plus exactly 500 committed rows and zero uncommitted (`9999` absent). If the
+binary lacks the `PGRUST_TEST_CHECKPOINT_HOLD` string, the mode returns an
+explicit SKIP (never a fake PASS).
+
+### Artifact, build, and environment
+
+| Item | Value |
+|---|---|
+| Date (UTC) | 2026-12-22T20:01Z (local 2026-12-23) |
+| Worktree / branch | `/Users/nx3/ws_outrepo/pgrust-wt/w129-checkpoint-interrupt`, `swarm/w129-checkpoint-interrupt` (base `e1139df7bc` + W129 changes) |
+| Build container | `rust:1.96-bookworm` (`rust@sha256:a339861ae23e9abb272cea45dfafde21760d2ce6577a70f8a926153677902663`), Linux aarch64, `rustc`/`cargo 1.96.0` |
+| Build command | `cargo build --locked --offline --profile fast-profile -p main_main -p initdb -p psql -j 12` (84 s, `BUILD_RC=0`; host `~/.cargo` copied to external writable `/out/cargo-home`, never mounted writable) |
+| Artifact (external) | `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w129-ckpt/bin/` (`postgres`, `initdb`, `psql`, `share/`, `SHA256SUMS`) |
+| Binary SHA-256 | `postgres 6aa1a6337d514cf18b2c75fe33b85aa02deef82ee66e9713b986bba46b47f17f`, `initdb 3466cc16ca00930acc2ceeb735a82e379f1f61ff1c0490405ccb58cabbdf18e6`, `psql 6f227769604a157a556ad1a96635f1ff5d9214c077d3a57abd42d8c552848f6a` |
+| pgrust identity | `pgrust 0.4-beta (PostgreSQL 18.6 compatible)` on aarch64 Linux, fast-profile, default features, no test modules |
+| Live container | `rust:1.96-bookworm --rm --init --network none`, unprivileged uid matching host, read-only repo/artifact mounts; disposable `/tmp`, `/work`, `/out` |
+
+### Live commands and results
+
+```bash
+# pgrust checkpoint_interrupt (hold hook path)
+docker run --rm --init --network none \
+  --tmpfs /tmp:rw,exec,nosuid,nodev,size=512m \
+  -v /Users/nx3/ws_outrepo/pgrust-wt/w129-checkpoint-interrupt:/repo:ro \
+  -v /Users/nx3/ws_outrepo/pgrust-linux-artifacts/w129-ckpt/bin:/pgrust-bin:ro \
+  -v /Users/nx3/ws_outrepo/pgrust-linux-artifacts/w129-ckpt/work-ckpt:/work:rw \
+  -v /Users/nx3/ws_outrepo/pgrust-linux-artifacts/w129-ckpt/evidence:/out:rw \
+  -w /repo rust:1.96-bookworm bash -c '
+    groupadd -g 20 nx3 2>/dev/null || true
+    id nx3 >/dev/null 2>&1 || useradd -u 501 -g 20 -M -d /tmp -s /bin/bash nx3
+    exec runuser -u nx3 -- env HOME=/tmp USER=nx3 \
+      bash scripts/ops/fault_injection_drill.sh \
+        --target-flavor pgrust --experimental-pgrust --pg-bin /pgrust-bin \
+        --modes checkpoint_interrupt --work-dir /work --port-base 56000 \
+        --timeout 60 --keep \
+        --report /out/pgrust-checkpoint-interrupt.md \
+        --json-report /out/pgrust-checkpoint-interrupt.json
+  '
+```
+
+Result: **exit 0**, overall **PASS** (1 PASS, 0 FAIL, 0 SKIP), 2 s.
+
+```text
+[PASS] checkpoint_interrupt (2s) - pgrust checkpointer thread parked at
+PGRUST_TEST_CHECKPOINT_HOLD marker (baseline: pid=1000 seq=1 flags=0; pending:
+pid=1000 seq=2 flags=0); pending CHECKPOINT queued uncompleted (starts=1,
+completes=1); crashed postmaster + 1 children; restart recovered 500 committed
+rows, 0 uncommitted (row 9999 absent)
+```
+
+Held marker at crash time (`checkpoint_interrupt/checkpoint-hold/checkpointer.held`):
+
+```text
+pid=1000
+seq=2
+flags=0
+```
+
+Restart log evidence (`checkpoint_interrupt/postgres.log`): baseline
+`checkpoint complete` at 20:01:30.562, no checkpoint start/complete between
+pending `CHECKPOINT` and crash, then crash recovery:
+
+```text
+LOG:  database system was interrupted; last known up at 2026-12-22 20:01:30 UTC
+LOG:  database system was not properly shut down; automatic recovery in progress
+LOG:  redo starts at 0/1796BF8
+LOG:  invalid record length at 0/17BD7B8: expected at least 24, got 0
+LOG:  redo done at 0/17BD790 system usage: CPU: user: 0.00 s, system: 0.00 s, elapsed: 0.00 s
+LOG:  database system is ready to accept connections
+```
+
+The pending `CHECKPOINT` and uncommitted session logs both show `server closed
+the connection unexpectedly` (killed while pending/active); the post-restart
+query verified `count(*)=500`, row `9999` count `0`, min `1`, max `500`.
+
+### Regression, skip, and offline validation
+
+- Fresh pgrust artifact `--modes kill9,page_corruption,wal_truncate,wal_corruption,checkpoint_interrupt`:
+  exit 0, **5 PASS, 0 FAIL, 0 SKIP** in ~8 s; `kill9` (whole tree), page
+  corruption, WAL truncate/corruption behavior unchanged from W101/W109.
+- Old `w109-current` artifact (`7b966c5883`, no hook string):
+  `checkpoint_interrupt` explicit **SKIP** (exit 0, not counted PASS):
+  `pgrust binary /old-bin/postgres does not contain the PGRUST_TEST_CHECKPOINT_HOLD checkpointer test hook (older artifact); rebuild pgrust and rerun; not counted as PASS`.
+- Native PG18.7 reference `postgres:18 --user postgres --network none --modes checkpoint_interrupt`:
+  **PASS** (2 s): checkpointer pid SIGSTOPped, `CHECKPOINT` queued uncompleted
+  (starts=1, completes=1), postmaster + 10 children incl. stopped checkpointer
+  killed, restart recovered 500 committed rows and 0 uncommitted (`9999`
+  absent).
+- `cargo test -p checkpointer --locked --offline --lib`: **19 passed** (7 new
+  hook tests: default-off parse/no-op, timeout bounds + u64 overflow fallback,
+  release handshake + marker cleanup + seq advance, seq counter overflow wrap,
+  bounded timeout cleanup, shutdown abort cleanup, marker-write fail-open
+  disable).
+- `cargo clippy -p checkpointer --all-targets --locked --offline --no-deps -- -D warnings`: OK.
+- `bash -n`, `shellcheck scripts/ops/fault_injection_drill.sh` (0.12.0): OK.
+- `python3 scripts/ci/security_ratchet.py --check`: OK (no new
+  unwrap/expect/panic/unsafe; baseline unchanged).
+- Evidence outside repo:
+  `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w129-ckpt/` (`bin/`, `logs/`,
+  `evidence/`, kept run directory under `work-ckpt/`).
+
+Remaining caveats: this mode freezes a pending checkpoint before any write or
+progress begins, not mid-checkpoint buffer/fsync writes; the hook is test-only
+and explicitly enabled, on one arm64 fast-profile build; release/x86_64 builds
+and production-power-loss/torn-write labs remain open.

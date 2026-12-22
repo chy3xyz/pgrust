@@ -95,7 +95,8 @@ verify. It is not a verification pass.
   the same result with the settle harness), so W102
   `AddToDataDirLockFileStrict` remains unit-tested rather than separately
   live-hit. Still open at W109: `fsync`/power loss, pgrust
-  `checkpoint_interrupt` hook, release/x86_64 live runs, crash artifacts
+  `checkpoint_interrupt` hook (W129 later added the test-only hold hook and
+  experimental PASS), release/x86_64 live runs, crash artifacts
   (W114 later added a syscall fsync error-return lane whose live result was
   explicit SKIP after failed-row WAL replay; true power loss/torn writes remain
   open). See the W109 sections in
@@ -119,8 +120,9 @@ verify. It is not a verification pass.
   write, not silent success and not a power-cut test; because the required
   failed-transaction-not-committed invariant is not met, `fsync` remains
   explicit SKIP. True power loss/lost unsynced pages/torn writes remain open
-  hardware/VM lab work, as do pgrust `checkpoint_interrupt`, release/x86_64
-  live runs, and crash artifacts. Evidence outside repo under
+  hardware/VM lab work, as do pgrust `checkpoint_interrupt` (W129 later added
+  the test-only hold hook and experimental PASS), release/x86_64 live runs,
+  and crash artifacts. Evidence outside repo under
   `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w114-fsync/`; details in
   `docs/production/fault-injection-lab.md` §4.1,
   `docs/production/fault-injection-pgrust-results.md` ("W114 follow-up"), and
@@ -135,8 +137,8 @@ verify. It is not a verification pass.
   privileged `eio` restore/remount (failed at harness ext4 emergency-ro
   restore on this Docker kernel; pgrust EIO PANIC path itself logged controlled
   signal 6 with no Rust panic text), `fsync`/power-loss,
-  `checkpoint_interrupt` hook, native PG18 EIO rerun, and release/x86_64 live
-  runs. See the W101 sections in
+  `checkpoint_interrupt` hook (W129 later added the test-only hold hook and
+  experimental PASS), native PG18 EIO rerun, and release/x86_64 live runs. See the W101 sections in
   `docs/production/fault-injection-pgrust-results.md`,
   `docs/production/upgrade-live-results.md`, and
   `docs/production/observability-live-results.md`.
@@ -869,3 +871,27 @@ not changed by W53.
    and small `pgrcolumnar` scenarios) but intentionally keeps it out of the
    weekly gate until an opt-in `postgres:18` artifact lane exists. The W15
    script gates still only lint and dry-run smoke-test these tools.
+- W129 update: added a test-only, default-off `PGRUST_TEST_CHECKPOINT_HOLD`
+  checkpointer hook (`crates/backend/postmaster/checkpointer/src/lib.rs`;
+  marker/release handshake at a safe point before normal checkpoint start,
+  bounded timeout/shutdown cleanup, fail-open marker failure, restartpoints
+  never held, no Cargo.lock/dependency change) and rewired pgrust
+  `checkpoint_interrupt` in `scripts/ops/fault_injection_drill.sh` to use it
+  (old binaries without the hook explicit SKIP). Fresh Linux arm64
+  fast-profile artifact (84 s build, external
+  `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w129-ckpt/`) live results:
+  pgrust `checkpoint_interrupt` **PASS** (marker seq 1 baseline released ->
+  seq 2 pending held, CHECKPOINT blocked, starts/completes unchanged; process
+  tree killed while held; restart crash recovery and exactly 500 committed
+  rows/0 uncommitted row 9999); pgrust 5-mode regression (`kill9`,
+  `page_corruption`, `wal_truncate`, `wal_corruption`, `checkpoint_interrupt`)
+  **5 PASS/0 FAIL/0 SKIP**; old `w109-current` artifact explicit **SKIP**;
+  native PG18.7 `checkpoint_interrupt` **PASS** (SIGSTOP path unchanged).
+  Offline: checkpointer 19 tests passed (7 new hook tests), clippy OK,
+  `bash -n`/`shellcheck` OK, security ratchet unchanged/OK. Still
+  experimental/not production evidence: pending-checkpoint freeze only (not
+  mid-write buffer/fsync interruption), one arm64 fast-profile build;
+  release/x86_64, fsync/power-loss, and crash artifacts remain open. See
+  `docs/production/fault-injection-lab.md` §4.2,
+  `docs/production/fault-injection-matrix.md`, and
+  `docs/production/fault-injection-pgrust-results.md` ("W129 follow-up").
