@@ -91,8 +91,11 @@ mod tests {
         let mut secret = [0xABu8; 64];
         // Touch it so the initial fill isn't itself dead.
         secret[0] = secret.len() as u8;
-        let ptr = secret.as_ptr();
         secure_zero(&mut secret);
+        // Derive the readback pointer after the mutable borrow ends: a
+        // pointer taken before `secure_zero` is invalidated by its unique
+        // reborrow (Stacked Borrows UB).
+        let ptr = secret.as_ptr();
         for i in 0..secret.len() {
             // SAFETY: reading initialized in-bounds bytes.
             let b = unsafe { core::ptr::read_volatile(ptr.add(i)) };

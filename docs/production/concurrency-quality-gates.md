@@ -263,3 +263,130 @@ and exits 78 (never a pass).
 6. **Hosted execution:** run `.github/workflows/quality-gates.yml` via
    `workflow_dispatch` on Ubuntu 24.04 x86_64 and record the run on the
    workflow/docs; local evidence is macOS arm64 host + Linux arm64 Docker only.
+
+## W71 Miri/ASan fixes (2026-12-22)
+
+Phase 3 item 6 follow-up. This section records fixes for the three findings
+above (`pg_qsort` Miri UB, `secure_zero` Miri UB, and the `waiter` ASan
+40-byte leak) without changing W69's original wiring/evidence. No Rust
+`Cargo.toml`/`Cargo.lock`, script, workflow, or other doc was modified.
+
+Miri was validated with a temporary `RUSTUP_HOME` containing
+`nightly-2026-12-21` (`rustc 1.103.0-nightly (47a8f579a 2026-12-20)`) with
+`miri` + `rust-src`; host `~/.rustup`/`~/.cargo` were not modified. ASan was
+validated with the same disposable Docker `rust:1.96-bookworm` container
+recipe as W69 (Linux arm64, leak detection left enabled).
+
+### 1. `pg_qsort`: empty-slice pointer arithmetic (fixed)
+
+- **Root cause:** in `qsort_rec` (`crates/_support/pg_qsort/src/lib.rs`) the
+  `n < 7` insertion-sort path computed `a.add(1)` (and `a.add(n)` in the loop
+  condition) before either loop. For an empty slice, `a = v.as_mut_ptr()` is
+  the dangling aligned pointer of a zero-length `&mut [T]`; offsetting it by
+  one element (`8` bytes for the test element type) is UB under Rust's
+  in-bounds pointer rules and Miri rejected it. C's `sort_template.h` forms the
+  same pointer expressions, but the loops have zero iterations for `n <= 1`.
+- **Fix:** after the existing top-of-loop `chk()?`, return early for `n <= 1`
+  before any pointer arithmetic. This preserves the exact C comparator/swap
+  order and interrupt-check placement (the check still runs once for `n == 0`),
+  and keeps `n == 1` a no-op.
+- **Test:** added `empty_and_singleton_inputs_are_noops` to the existing unit
+  test module (no new integration test file; `autotests = false` registry guard
+  untouched): exercises `pg_qsort`, `pg_qsort_arg`, and
+  `pg_qsort_interruptible` on empty and one-element slices, asserting no
+  comparator calls for empty input and the one interrupt check.
+
+### 2. `secure_zero`: Stacked Borrows UB in test (fixed)
+
+- **Root cause:** `tests::not_elided_when_result_unused`
+  (`crates/_support/secure_zero/src/lib.rs`) saved `let ptr = secret.as_ptr()`
+  before `secure_zero(&mut secret)`. The mutable reborrow inside `secure_zero`
+  invalidated that shared-raw-pointer tag under Stacked Borrows, so the later
+  `read_volatile(ptr.add(i))` was UB. The implementation itself (`write_volatile`
+  loop over non-empty ranges plus `compiler_fence(SeqCst)`; empty/ZST guards)
+  needed no change and preserves zeroization/optimization-barrier semantics.
+- **Fix:** derive the readback pointer from `secret` after `secure_zero(&mut
+  secret)` returns, keeping the volatile readback so the test still checks the
+  wiped bytes without enabling dead-store elimination assumptions.
+
+### 3. `waiter`: 40-byte LeakSanitizer report (fixed; test-only leak)
+
+- **Root cause:** not a production leak. LeakSanitizer attributed the single
+  40-byte allocation to the test-only `Box::leak(Box::new(Slot::new()))` in
+  `waiter::tests::owner_token_is_the_locked_token_through_a_slot_life`
+  (`crates/backend/storage/ipc/waiter/src/tests.rs:594` before the fix;
+  `Slot` is 40 bytes on Linux arm64). A second test
+  (`timed_park_lapped_by_cadence_returns_recheck`, `tests.rs:69`) also used
+  `Box::leak(Box::new(Slot::new()))`; both deliberately created `'static`
+  slots even though the tests only need a call-scoped slot. The production
+  boot slab is the static `SLOTS` array in `.bss` and the extension slab is
+  the intentional boot-lived `Vec::leak` in `WaiterSlabInit`; neither was
+  reported.
+- **Old symbolized LSan trace (before fix):**
+  `Direct leak of 40 byte(s) in 1 object(s)` allocated via
+  `alloc::alloc::alloc` -> `Box::new` in
+  `waiter::tests::owner_token_is_the_locked_token_through_a_slot_life`
+  (`tests.rs:593/594`, `Box::leak(Box::new(Slot::new()))`); 25 tests passed
+  before LSan failed the process with exit 1.
+- **Fix:** use stack-owned `let slot = Slot::new()` in both tests; no thread
+  retains the slot after the test call and `VirtualClock` sleeper registration
+  is scoped to the blocking wait, so behavior is unchanged and no heap slot is
+  leaked.
+
+### W71 validation results
+
+- **Unit tests (macOS arm64, pinned 1.96.0, `--locked --offline`):**
+  `cargo test --locked --offline -p pg_qsort -p secure_zero`:
+  `pg_qsort --lib` **6 passed, 0 failed**;
+  `pg_qsort_suite` **5 passed, 0 failed**;
+  `secure_zero --lib` **5 passed, 0 failed**; doc-tests 0.
+  `cargo test -p waiter --lib --locked --offline`:
+  **25 passed, 0 failed, 1 ignored** (`tests::virtual_time_drives_timeouts`).
+- **Miri (`RUSTUP_HOME=<temp>` `cargo +nightly-2026-12-21 miri test -p
+  pg_qsort -p secure_zero --lib --locked --offline`):**
+  `pg_qsort` **6 passed, 0 failed** (401.70 s on this host; `sorts_correctly`
+  runs large cases under Miri); `secure_zero` **5 passed, 0 failed** (0.81 s).
+  Exit 0, no UB diagnostics.
+- **ASan (Docker `rust:1.96-bookworm`, Linux arm64, leak detection enabled):**
+  same container command as the W69 `asan` lane, run for `CRATE=waiter` and
+  `CRATE=pg_qsort`:
+  `waiter --lib` **26 passed, 0 failed, 1 ignored**, exit 0, **no
+  LeakSanitizer report** (previously 40-byte leak / exit 1);
+  `pg_qsort --lib` **6 passed, 0 failed**, exit 0, no ASan/LSan report.
+
+### Optional triage: `shuttle_r1` (not fixed; out of W71 edit scope)
+
+Re-ran `RUSTFLAGS="--cfg shuttle" cargo test -p pagepool --test shuttle_r1
+--release --locked --offline` on the macOS arm64 host: deterministic failure
+reproduced at `tests/shuttle_r1.rs:55` ("R1's ask was served by a plain purge,
+not return_warm_now"). Root-cause observation from code reading:
+`pagepool::return_warm()` has a `cfg!(not(target_os = "linux"))` inline path
+that calls `purge_now(can, None)`, clears `LANDING`, and returns the asked
+bytes without calling `return_warm_now`; `r1_counts().calls` is incremented
+only inside `return_warm_now`. Thus on macOS an ask can be served through the
+plain-purge branch with `asked != 0` yet zero `r1_counts().calls` delta, and
+the following `serve_ask_now()` calls see `LANDING` already cleared. The test
+assertion/model and that macOS fallback path need a pagepool-owner decision
+(route the fallback through counted `return_warm_now`, or make the test accept
+the plain-purge path); no pagepool source/test was changed here.
+
+### Remaining Miri/ASan blockers and recommended next task
+
+- `scripts/ci/concurrency-quality-gates.sh` was intentionally not edited in
+  W71's disjoint scope: its `miri` lane still runs only `types_error` +
+  `pg_errno`, and its `asan` lane only `pg_qsort`. Both `pg_qsort` and
+  `secure_zero` are now Miri-clean; `waiter` is now ASan-clean with leak
+  detection enabled.
+- `pg_qsort`'s Miri runtime (~402 s) is dominated by the existing large
+  duplicate/sorted cases; adding it to the default Miri lane needs a lane
+  timeout/budget decision (or a slower scheduled lane), while `secure_zero`
+  adds <1 s.
+- `waiter` still has no Miri lane (loom + TSan + now ASan cover it); full
+  workspace Miri/sanitizers and the `memledger`/`pgstat` static loom blocker
+  remain as recorded above.
+- **Recommended next task:** extend the script/workflow (separate from W71's
+  scope) to add `-p pg_qsort -p secure_zero` to the Miri lane with an adequate
+  timeout and to run `waiter` as an ASan crate (either a multi-crate loop or a
+  dedicated asan crate list), then re-run the hosted workflow dispatch. The
+  `shuttle_r1` macOS fallback/counting mismatch is a good follow-up for the
+  pagepool owner.

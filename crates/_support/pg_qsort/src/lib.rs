@@ -152,6 +152,14 @@ where
         loop {
             chk()?;
             if n < 7 {
+                // C forms `a + 1` and `a + n` even for n <= 1, but that is UB
+                // in Rust for an empty slice's dangling pointer. The loops
+                // below cannot run for n <= 1 (and for n == 1 `a.add(1)` is
+                // the one-past-end pointer), so return after the same
+                // interrupt check without doing pointer arithmetic.
+                if n <= 1 {
+                    return Ok(());
+                }
                 let mut pm = a.add(1);
                 while pm < a.add(n) {
                     let mut pl = pm;
@@ -308,6 +316,49 @@ mod tests {
             seen.sort_unstable();
             assert_eq!(seen, (0..case.len() as u32).collect::<Vec<_>>());
         }
+    }
+
+    #[test]
+    fn empty_and_singleton_inputs_are_noops() {
+        // Miri regression: empty-slice pointers are dangling, so the
+        // insertion-sort path must not offset them.
+        let mut empty: [(i32, u32); 0] = [];
+        let mut calls = 0usize;
+        pg_qsort(&mut empty, |_, _| {
+            calls += 1;
+            0
+        });
+        assert_eq!(calls, 0);
+        pg_qsort_arg(&mut empty, |_, _| {
+            calls += 1;
+            Ok::<i32, ()>(0)
+        })
+        .unwrap();
+        assert_eq!(calls, 0);
+        let mut checks = 0usize;
+        pg_qsort_interruptible(
+            &mut empty,
+            |_, _| {
+                calls += 1;
+                0
+            },
+            || {
+                checks += 1;
+                Ok::<(), ()>(())
+            },
+        )
+        .unwrap();
+        // The top-of-loop interrupt check is still performed once for n == 0.
+        assert_eq!(calls, 0);
+        assert_eq!(checks, 1);
+
+        let mut one = [(7i32, 0u32)];
+        pg_qsort(&mut one, |a, b| a.0 - b.0);
+        assert_eq!(one, [(7, 0)]);
+        pg_qsort_arg(&mut one, |a, b| Ok::<i32, ()>(a.0 - b.0)).unwrap();
+        assert_eq!(one, [(7, 0)]);
+        pg_qsort_interruptible(&mut one, |a, b| a.0 - b.0, || Ok::<(), ()>(())).unwrap();
+        assert_eq!(one, [(7, 0)]);
     }
 
     #[test]
