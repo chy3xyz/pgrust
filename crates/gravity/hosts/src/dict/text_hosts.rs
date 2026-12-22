@@ -1067,7 +1067,7 @@ pub mod reuse {
         #[cfg(target_family = "wasm")]
         let r = gravity_driver::machine::ram_reading().unwrap_or(0);
         #[cfg(not(any(target_os = "linux", target_family = "wasm")))]
-        let r = 0;
+        let r = gravity_driver::machine::ram_reading().unwrap_or_else(super::raw::phys_bytes);
         RAM.store(r, Ordering::Relaxed);
         r
     }
@@ -5607,9 +5607,31 @@ pub(super) mod owner_tests {
     /// until the cache's insert).
     #[test]
     fn d4536_a_pooled_buffer_taken_under_a_scope_is_the_scopes_from_its_take() {
-        in_statement(4536, Kind::HashAgg, |a, _| {
-            // a size the other tests' takes do not fit (a kept buffer serves takes of a quarter of it and up)
-            let words = 1_000_003;
+        // A size the other tests' takes do not fit (a kept buffer serves takes of a quarter of it and up). The build pool's
+        // cap is min(RAM/8, armed grant capacity) (zero when neither is known): arm room when this machine's cap is
+        // smaller, so `reuse::give` keeps the buffer the test gives, and restore the previous cap on exit.
+        let words = 1_000_003;
+        let want = words as u64 * 8;
+        let prev = gravity_driver::POOL.capacity();
+        struct Restore {
+            arm: bool,
+            prev: u64,
+        }
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                if self.arm {
+                    gravity_driver::POOL.arm(self.prev);
+                }
+            }
+        }
+        // `pool_bytes` already combines this machine's RAM with any armed grant pool: arm only when that cap is too
+        // small (unknown RAM on some targets), never lower a larger RAM-derived cap.
+        let arm = (super::reuse::pool_bytes() as u64) < want && prev != u64::MAX;
+        if arm {
+            gravity_driver::POOL.arm(prev.max(want.next_power_of_two()));
+        }
+        let _restore = Restore { arm, prev };
+        in_statement(4536, Kind::HashAgg, move |a, _| {
             let buf = vec![0u64; words]; // alloc: Exec
             let at = buf.as_ptr();
             super::reuse::give(buf);

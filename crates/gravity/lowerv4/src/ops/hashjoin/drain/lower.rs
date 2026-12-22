@@ -2599,14 +2599,7 @@ mod tests {
     /// The name A2a refuses by is join/drain_spool.rs's own (A2END): a change there fails here.
     #[test]
     fn a2a_names_are_drain_spool_own() {
-        let me = include_str!("spool_admit.rs");
-        #[allow(clippy::single_element_loop)]
-        for (name, text) in [("A2END", A2END)] {
-            assert!(
-                me.contains(&format!("pub(crate) const {name}: &str = \"{text}\";")),
-                "{name}"
-            );
-        }
+        assert_eq!(A2END, super::super::spool_admit::A2END);
     }
 
     /// Order board 103 (V4R-565's seam, board 69): an A2a write's drain is never streamed. Gx::drain_streams (1) streams

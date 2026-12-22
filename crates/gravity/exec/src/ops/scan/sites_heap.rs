@@ -606,7 +606,7 @@ fn init_param(pstmt: &'static types_nodes::plannodes::PlannedStmt<'static>, id: 
             .is_some_and(|s| s.setParam.iter().any(|x| x == id))
     };
     plan_find(pstmt, &|n| {
-        n.as_plan().is_some_and(|p| p.initPlan.iter().any(sets))
+        crate::raw::plan_of(n).is_some_and(|p| p.initPlan.iter().any(sets))
     })
     .is_some()
 }
@@ -707,7 +707,7 @@ pub(crate) fn front_qual(
         && s.scan
             .plan
             .lefttree
-            .and_then(|t| t.as_plan())
+            .and_then(crate::raw::plan_of)
             .is_some_and(|t| t.plan_node_id == sub);
     shape.then_some(&s.bitmapqualorig)
 }
@@ -728,7 +728,7 @@ fn plan_param(
         n.as_bitmap_heap_scan()
             .is_some_and(|s| core::ptr::eq(&s.bitmapqualorig, *recheck))
     })?;
-    Some((n.as_plan()?.plan_node_id, words))
+    Some((crate::raw::plan_of(n)?.plan_node_id, words))
 }
 
 /// D2754: the plan node id of the BitmapHeapScan whose own `bitmapqualorig` is this bitmap source's recheck (found by
@@ -789,7 +789,7 @@ pub(crate) fn plan_node(
     id: i32,
 ) -> Option<Node<'static>> {
     plan_find(pstmt, &|n| {
-        n.as_plan().is_some_and(|p| p.plan_node_id == id)
+        crate::raw::plan_of(n).is_some_and(|p| p.plan_node_id == id)
     })
 }
 
@@ -804,7 +804,7 @@ fn plan_find(
     ) -> Option<Node<'static>> {
         stack_depth_core::check_stack_depth_or_panic();
         let n = n?;
-        let p = n.as_plan()?;
+        let p = crate::raw::plan_of(n)?;
         if is(n) {
             return Some(n);
         }

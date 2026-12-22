@@ -155,6 +155,11 @@ fn derived_fingerprint_tables() {
     if !crate::test_filter_present() {
         return;
     }
+    // Forced RE2 (the build the harness runs on): a build without libre2 takes the Spencer path, which needs the
+    // backend `regexp` seams this integration binary does not link (as `adt_regexp`'s own RE2 tests skip).
+    if !regexp_alt::re2_available() {
+        return;
+    }
     // every regexp build compiles once through the fmgr call first (D354), the open-coded program's too
     fmgr_regexp_setup();
     each_statement_builds_its_own_derived_fingerprint_tables();

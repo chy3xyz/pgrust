@@ -48,7 +48,9 @@ fn every_declared_live_answers_exactly_the_questions_it_writes() {
                 i += 1;
                 continue;
             }
-            let (mut depth, mut j, mut fns, mut decl) = (0i32, i, Vec::new(), None);
+            let (mut depth, mut j, mut fns, mut declared, mut body) =
+                (0i32, i, Vec::new(), false, String::new());
+            let mut in_answers = false;
             loop {
                 let t = lines[j];
                 if depth == 1 {
@@ -58,12 +60,23 @@ fn every_declared_live_answers_exactly_the_questions_it_writes() {
                         .and_then(|r| r.split('(').next())
                     {
                         if name == "answers" {
-                            decl = lines.get(j + 1).map(|d| d.trim().to_string());
+                            declared = true;
+                            in_answers = true;
+                            if let Some(open) = t.find('{') {
+                                body.push_str(&t[open + 1..]);
+                                body.push(' ');
+                            }
                         }
                         fns.push(name.to_string());
                     }
+                } else if in_answers {
+                    body.push_str(t);
+                    body.push(' ');
                 }
                 depth += t.matches('{').count() as i32 - t.matches('}').count() as i32;
+                if in_answers && depth <= 1 {
+                    in_answers = false;
+                }
                 if depth <= 0 {
                     break;
                 }
@@ -75,12 +88,13 @@ fn every_declared_live_answers_exactly_the_questions_it_writes() {
                 .filter(|(m, _)| fns.iter().any(|f| f == m))
                 .map(|(_, b)| *b)
                 .collect();
-            let mut got: Vec<String> = decl.as_deref().map_or_else(Vec::new, |d| {
-                d.split('|')
-                    .map(|x| x.trim().trim_start_matches("crate::ops::ask::").to_string())
-                    .filter(|x| x != "NONE")
-                    .collect()
-            });
+            let mut got: Vec<String> = body
+                .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                .filter(|t| BITS.iter().any(|(_, b)| *b == *t || *t == "NONE"))
+                .map(str::to_string)
+                .filter(|t| t != "NONE")
+                .collect();
+            let decl = declared.then_some(body);
             want.sort_unstable();
             got.sort_unstable();
             match decl {
@@ -96,7 +110,7 @@ fn every_declared_live_answers_exactly_the_questions_it_writes() {
                     f.display(),
                     i + 1,
                     l.trim(),
-                    decl,
+                    decl.as_deref().map(str::trim),
                     want
                 )),
                 Some(_) => {}

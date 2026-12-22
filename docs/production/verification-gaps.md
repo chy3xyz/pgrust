@@ -856,6 +856,38 @@ first Actions run must validate Linux x86_64, runner disk/time, and the exact
 PGDG `libpq` pin. Regression/isolation expected outputs and Rust source were
 not changed by W53.
 
+- W136 update (code-level test health): resolved the documented pre-existing
+  failures with minimal source/test fixes (no assertions removed; no
+  `Cargo.lock`/workflow/script changes): `gravity_lowerv4` 641/641 and
+  `gravity_expr` 30 lib+1 alloc+76 suite green (`a2a_names...` direct
+  `spool_admit::A2END` equality, multiline `varkey.rs` form-list scan,
+  `d1832` accepts typed `FEATURE_NOT_SUPPORTED` only when this build has no
+  loadable ICU while still checking nondeterministic ICU facts where built);
+  `gravity_exec` 299 lib + 3 standalone + 150 suite green (`rearm_e2`
+  multiline `answers` body scan; `WindowAgg` plan access helper in
+  `crates/gravity/exec/src/raw.rs` works around its omission from
+  `crates/_support/types/nodes/src/variants.rs` `is_plan_tag`, with front's
+  HashJoin cost mirroring decompose's current `as_plan` until that registry is
+  fixed); `gravity_hosts` 141 lib + all suites green (macOS `ram_bytes` now
+  reads physical memory via Darwin `sysconf` constants in
+  `crates/gravity/hosts/src/dict/text_hosts/raw.rs`; `d4536` arms pool room
+  without lowering a RAM-derived cap; portable RAM probe in `dict_r1b_reuse`;
+  forced-RE2 derived-fingerprint tests skip only when the build lacks libre2;
+  `membroker_tail_refresh` warms lazy std locks; `core_d4552_warm_dict_owner`
+  documents Linux-only exact accounting). `gravity_driver` lib 142 passed/1
+  ignored, suite 355/355 (fixed unfiltered-parent `should_panic` artifacts in
+  `rerun.rs`/`unadmitted_strict.rs`), and all listed standalone tests pass
+  (`h3s4`/`tb1` use a macOS `mincore` resident check, `lcred` keeps the
+  `/proc` thread check Linux-only, `d4709`/`h3s4c`/laid-reservation test are
+  Linux-only for mapped-reservation/std-Mutex accounting reasons). Full
+  `cargo test -p gravity_driver` (~96 s) still fails the untouched `spill`
+  integration target: 5 stored-build tests hit the W122-introduced debug
+  assertion in `crates/gravity/abi/src/breaker.rs` `zero_entries` via
+  `max_cap()` (`BUILD_PARTITION` cap 2047 checked against power-of-two
+  `table_cap_of` 1024); root fix belongs in `crates/gravity/abi` (out of W136
+  scope) and is the recommended next task. `security_ratchet.py --check`
+  stayed green at the unchanged W127-W132 baseline.
+
 ## (e) Recommended next steps (ordered by production impact)
 
 1. **P0 — close the proof-target drift (ledger repair done in W16).** The

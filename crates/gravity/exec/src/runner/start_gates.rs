@@ -35,7 +35,9 @@ pub fn mark_output_cid(pstmt: &PlannedStmt<'_>) -> PgResult<()> {
 /// The plan children ExecInitNode initializes under `n`: outer, inner, an Append's or MergeAppend's arms (those initial
 /// pruning kept, per `prune`), a BitmapAnd's or BitmapOr's, a SubqueryScan's subplan.
 fn each_child<'p>(n: Node<'p>, prune: Option<&Initial>, mut f: impl FnMut(Node<'p>)) {
-    let Some(p) = n.as_plan() else { return };
+    let Some(p) = crate::raw::plan_of(n) else {
+        return;
+    };
     for c in [p.lefttree, p.righttree].into_iter().flatten() {
         f(c);
     }
@@ -249,7 +251,9 @@ impl Gates {
     /// a SubPlan, ValuesNext compiling the rest at each row's visit).
     fn node(&mut self, n: Node<'_>, prune: Option<&Initial>) {
         stack_depth_core::check_stack_depth_or_panic();
-        let Some(p) = n.as_plan() else { return };
+        let Some(p) = crate::raw::plan_of(n) else {
+            return;
+        };
         each_child(n, prune, |c| self.node(c, prune));
         self.exprs(&p.targetlist);
         self.exprs(&p.qual);

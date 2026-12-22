@@ -221,6 +221,46 @@ fn moved(a: &HashMap<u32, i64>, b: &HashMap<u32, i64>) -> Vec<(u32, i64)> {
 }
 
 /// The bytes of `[p, p + len)` resident now (its whole pages).
+#[cfg(target_os = "linux")]
+fn resident(p: usize, len: usize) -> usize {
+    let mut buf = [0u8; 4096];
+    pagegive::resident_bytes(p, p + len, &mut buf).unwrap_or(0)
+}
+
+/// macOS has mincore(2) too (but `pagegive` exposes only the Linux helper): read the same resident whole pages.
+#[cfg(target_os = "macos")]
+fn resident(p: usize, len: usize) -> usize {
+    use core::ffi::{c_int, c_long, c_void};
+    extern "C" {
+        fn mincore(addr: *mut c_void, len: usize, vec: *mut u8) -> c_int;
+        fn sysconf(name: c_int) -> c_long;
+    }
+    const SC_PAGESIZE: c_int = 29; // Darwin unistd.h
+                                   // SAFETY: sysconf has no preconditions; its answer is the process page size.
+    let page = unsafe { sysconf(SC_PAGESIZE) };
+    let Ok(page) = usize::try_from(page) else {
+        return 0;
+    };
+    if page == 0 || !page.is_power_of_two() {
+        return 0;
+    }
+    let mut at = p.next_multiple_of(page);
+    let end = (p + len) & !(page - 1);
+    let mut buf = [0u8; 4096];
+    let mut pages = 0usize;
+    while at < end {
+        let chunk = (end - at).min(buf.len() * page);
+        // SAFETY: `[at, at + chunk)` is page-aligned; mincore writes one byte per page into `buf`, which holds them.
+        if unsafe { mincore(at as *mut c_void, chunk, buf.as_mut_ptr()) } != 0 {
+            return 0;
+        }
+        pages += buf[..chunk / page].iter().filter(|b| **b & 1 != 0).count();
+        at += chunk;
+    }
+    pages * page
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 fn resident(p: usize, len: usize) -> usize {
     let mut buf = [0u8; 4096];
     pagegive::resident_bytes(p, p + len, &mut buf).unwrap_or(0)
@@ -421,9 +461,17 @@ fn dropped_one(d: &Dropped, n: i64, at: &str) {
         "(b) {at}: the dropping thread nets 0: {d:?}"
     );
     assert_eq!(d.probes, 1, "{at}: one give: {d:?}");
+    #[cfg(target_os = "linux")]
     assert_eq!(
         d.probe_resident, 0,
         "{at}: the region's pages given back before its pool bytes: {d:?}"
+    );
+    // Off Linux `region::dontneed` is a no-op (regions are ordinary allocations, not returned to the kernel), so the
+    // service's give leaves the touched pages resident until the block drops.
+    #[cfg(not(target_os = "linux"))]
+    assert!(
+        d.probe_resident + 2 * 4096 >= REGION as u64,
+        "{at}: no dontneed off Linux, pages stay resident: {d:?}"
     );
     assert!(
         d.probe_held >= d.held.1 + REGION as u64,

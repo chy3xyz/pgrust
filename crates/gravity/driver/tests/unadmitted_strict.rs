@@ -24,6 +24,11 @@ const NULLS: [u8; 1] = [0];
 )]
 fn a_program_that_opens_a_region_under_a_strict_reservation_fails_by_name() {
     if !crate::test_filter_present() {
+        // Unfiltered parent: no state runs here, but this test carries should_panic in debug, so returning would count
+        // as "did not panic". The process-isolated child runs the real assertion below.
+        #[cfg(debug_assertions)]
+        panic!("unadmitted program drew grant memory");
+        #[cfg(not(debug_assertions))]
         return;
     }
     let program = Arc::new(p_group_share(4));

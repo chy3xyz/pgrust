@@ -49,7 +49,7 @@ impl Protocol for Arena {
         let agg = plan_node(pstmt, p.arg as i32)
             .filter(|n| n.as_agg().is_some())
             .ok_or_else(|| glue::internal("gravity: agg.arena's node is no Agg of the plan"))?;
-        let Some(plan) = agg.as_plan() else {
+        let Some(plan) = crate::raw::plan_of(agg) else {
             return Err(glue::internal("gravity: agg.arena's node is no plan"));
         };
         let mut aggrefs: memledger::ChargedVec<&'static Aggref<'static>> = cx.charged_vec();
@@ -362,7 +362,7 @@ fn plan_node(pstmt: &'static PlannedStmt<'static>, id: i32) -> Option<Node<'stat
     fn under(n: Option<Node<'static>>, id: i32) -> Option<Node<'static>> {
         stack_depth_core::check_stack_depth_or_panic();
         let n = n?;
-        let p = n.as_plan()?;
+        let p = crate::raw::plan_of(n)?;
         if p.plan_node_id == id {
             return Some(n);
         }

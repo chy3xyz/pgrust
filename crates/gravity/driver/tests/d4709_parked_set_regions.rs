@@ -11,6 +11,12 @@
 //! (every heap block counted on the thread's account, as the server's wrapper counts it), so a heap charge's commit and
 //! discharge balance; one test: the depots are process-wide.
 
+// Linux only: the exact zero-account assertions count door-1 allocations on the bound backend. On macOS Rust's std Mutex
+// boxes its pthread mutex lazily (2 x 64 B for the two parked WorkerSlot arenas' `Arena::boxed` charges, first locked in
+// `release_workers`); those std allocations stay charged to the parking backend while the set is parked. Linux's futex
+// Mutex allocates nothing, so the driver's own region/slot accounting is exercised exactly as written there.
+#![cfg(target_os = "linux")]
+
 use gravity_driver_rig as common;
 
 use std::alloc::{GlobalAlloc, Layout, System};

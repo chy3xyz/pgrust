@@ -850,6 +850,24 @@ soak/benchmark remain local Linux evidence only.
 - **W132 gravity/exec safety:** unsafe 291->204, unwrap_expect 144->8; checked
   `bytes.rs`/raw helpers and error propagation; 298 lib + 148 integration tests
   passed (3 pre-existing failures reproduced on clean HEAD).
+- **W136 code-level test health (2026-12-23):** resolved documented
+  pre-existing failures. `gravity_lowerv4` 641 passed (source-text tests now
+  pin `A2END` directly and scan multiline form lists); `gravity_exec` 299 lib +
+  3 standalone + 150 suite passed (multiline `answers` scanner; exec
+  `WindowAgg` plan-access workaround for missing `types/nodes` plan tag; front
+  cost mirrors decompose until root registry fix); `gravity_hosts` 141 lib +
+  all suites passed (macOS physical-RAM `sysconf` caps, `d4536` pool-cap guard,
+  portable RAM probe, no-libre2 forced-RE2 skip, lazy-lock warmup, Linux-only
+  exact-account gate); `gravity_expr` 30 lib + 1 alloc + 76 suite passed
+  (`d1832` accepts no-ICU build error only); `gravity_driver` 142 lib passed/1
+  ignored + 355/355 suite + all listed standalone tests passed (macOS
+  `mincore` resident helper, Linux-only mapping/`/proc`/std-Mutex gates,
+  unfiltered `should_panic` parent artifacts fixed). Remaining out-of-scope
+  blocker: 5 `gravity_driver` `spill` stored-build tests hit the W122
+  debug assertion in `crates/gravity/abi/src/breaker.rs` `zero_entries` via
+  `max_cap()` on `BUILD_PARTITION` (2047 cap vs `table_cap_of` 1024). Clippy
+  `--lib --no-deps -D warnings`, fmt, metadata, doc paths and ratchet
+  `--check` clean; baseline unchanged.
 - **Merged baseline (W127-W132):** 4,451 files / 945 crates;
   `unsafe=14,076`, `unwrap_expect=13,968`, `panic=1,130`,
   `unimplemented_todo=0`. Wasm portability fix (`bufmgr` sysconf `c_long`

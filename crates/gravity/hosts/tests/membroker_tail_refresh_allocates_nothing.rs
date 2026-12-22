@@ -79,6 +79,9 @@ fn the_tail_refresh_allocates_nothing_with_every_cache_holding_entries() {
         reuse::give(vec![0u64; gravity_program::cost::DICT_POOL_MIN_WORDS * 2]);
     }
 
+    // First locks initialize Rust's std pthread mutex boxes lazily on macOS (Linux futexes need no heap); warm the
+    // process-wide locks once so the measured call tests the refresh itself.
+    gravity_hosts::membroker::publish_tails();
     COUNTING.with(|c| c.set(true));
     gravity_hosts::membroker::publish_tails();
     COUNTING.with(|c| c.set(false));
