@@ -21,6 +21,16 @@ Linux without large Rust changes, but is still ~0.1–0.2 MB/conn above target
 at 500 idle connections after either allocator mitigation and needs a 5k /
 long-soak / latency validation.
 
+**5k validation follow-up (W66):** [`idletail-5k-results.md`](idletail-5k-results.md)
+runs the scaled Linux legs on this artifact. `PGRUST_POOL_IDLE_TAIL=1` measures
+**1.238 MB/conn** at 5k idle (75 s) and **1.246 MB/conn** at 5k idle + 64
+active (45 s), down from W45 defaults 2.308/2.331 MB/conn (saving
+~1.07–1.09 MB/conn); `PGRUST_ALLOCATOR=mimalloc` measures **1.128 MB/conn** at
+5k idle. All legs had 0 errors/timeouts/cancels, and the reactivation latency
+probe found no measurable regression under idletail; the ≤1 MB/conn target
+remains unmet at 5k (~0.13–0.24 MB/conn over) pending long-soak/isolated-host
+gates.
+
 All "MB" values below are `KiB / 1024` (MiB), matching the W45 analyzer
 convention. Raw kernel units are KiB.
 
