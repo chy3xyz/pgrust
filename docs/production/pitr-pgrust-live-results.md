@@ -1124,7 +1124,8 @@ Gating/dry-run/offline checks on the same container/artifact:
   segment/part are covered negatively.
 - **Still not production PITR evidence.** Native PostgreSQL 18 remains the
   supported PITR path; pgrust is `v0.4-beta` and this `self-pitr` mode remains
-  gated/experimental and not wired into `live-smoke` or PR gates.
+  gated/experimental and not wired into `live-smoke` or PR gates. W134 adds a
+  separate opt-in experimental workflow (see addendum below).
 
 ### W126 cleanup
 
@@ -1133,6 +1134,53 @@ capturing evidence at
 `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w126-pitr/`; no host packages
 were installed, host `~/.cargo` was never mounted, and the main repository was
 not touched.
+
+## W134 addendum — experimental workflow wiring (2026-12-23)
+
+W134 adds `.github/workflows/experimental-live-drills.yml` (weekly Sunday
+04:37 UTC + `workflow_dispatch` inputs `self_pitr`/`replication`/`split_brain`
+default `true`), explicitly labeled experimental and not a PR/production gate.
+The `build-artifact` job builds `--profile fast-profile` with default features
+(`main_main`, `initdb`, `psql`, `pg_controldata_cli`, `pg_checksums_cli`,
+`pg_waldump_cli`) and uploads `pgrust-fast-profile-experimental` (binaries +
+staged `share/`). The `self-pitr` job downloads that artifact and runs in
+disposable `postgres:18` as non-root `postgres` (`--network none`, tmpfs
+`/tmp`, read-only repo/artifact, writable `/out`):
+
+1. offline `scripts/ops/test_pitr_drill.sh` (44/44);
+2. default gate `scripts/ci/live-pgrust-drills.sh --bin-dir /art --pg-bin
+   /usr/lib/postgresql/18/bin --modes self-pitr --timeout 60` (no experimental
+   flag), required to stay `PASS_WITH_SKIPS` with `self-pitr` SKIP / exit 3;
+3. explicit experimental `scripts/ci/live-pgrust-drills.sh --bin-dir /art
+   --pg-bin /usr/lib/postgresql/18/bin --modes self-pitr
+   --experimental-pgrust-pitr --timeout 60 --report /out/self-pitr-report.md
+   --json-report /out/self-pitr-report.json`, required to be `PASS` with 0
+   SKIP; failures fail the job.
+
+`scripts/ci/experimental_report.py self-pitr-gate` / `self-pitr` validates the
+JSON statuses, SKIP/PASS counts, and not-production-evidence markers, then
+appends an explicit `EXPERIMENTAL — not production evidence` summary. Reports
+and logs are uploaded as `experimental-self-pitr-report` (30 days). The cheap
+offline `scripts/ops/test_pitr_drill.sh` self-test is also wired into
+`scripts/ci/verify-all.sh --lane script-dry-runs` (nightly `script-gates`).
+
+Local validation (2026-12-23, W134): ran the workflow's `self-pitr` job run
+steps locally on macOS arm64 Docker `postgres:18` (digest
+`sha256:5bf055c7e002b432aea71501b03b09c53097f68e4456a87529efb48637fae579`)
+against the existing Linux arm64 `fast-profile` artifact
+(`/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w125-repl/bin`; local artifact
+has `postgres`/`initdb`/`psql`/`share`, so only its presence check for the
+three extra CLIs was relaxed and the build/upload actions were not run).
+Results: offline tests 44/44; default gate JSON `PASS_WITH_SKIPS` (3 PASS / 0
+FAIL / 1 SKIP, `self-pitr` SKIP with exit-3 gate detail); experimental
+`--modes self-pitr --experimental-pgrust-pitr` JSON `PASS` (4 PASS / 0 FAIL /
+0 SKIP, 26 s total, `self-pitr` step 25 s) with fresh/reused-backup,
+concurrent-writer, `pgrcolumnar`, extra-database/DDL/sequence, by-reference
+`pgrc_archive_parts`, and all expected negatives. Hosted GitHub Actions
+dispatch has **not** run yet; no hosted run ID/artifact is claimed. After
+merge, dispatch the workflow and record the run before treating the cadence as
+evidenced. This remains experimental small-scale evidence, not production
+PITR; native PostgreSQL 18 remains the supported PITR path.
 
 ## Related documents
 

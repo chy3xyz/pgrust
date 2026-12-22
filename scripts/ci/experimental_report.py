@@ -1,0 +1,209 @@
+#!/usr/bin/env python3
+"""Validate and summarize experimental live-drill JSON reports.
+
+Used by .github/workflows/experimental-live-drills.yml so the scheduled
+experimental jobs fail closed when a drill unexpectedly SKIPs, drops an
+experimental gate, or loses its "not production evidence" markers. The
+Markdown printed to stdout always labels the result as experimental.
+
+Usage:
+  scripts/ci/experimental_report.py <kind> <report.json>
+
+Kinds:
+  self-pitr-gate     gated default self-pitr run (no experimental flag)
+  self-pitr          experimental pgrust -> pgrust self-PITR run
+  replication-gate   gated default pgrust physical failover run
+  replication-tls    experimental TLS/SCRAM + pgrust promotion run
+  split-brain        experimental HA split-brain/fencing characterization
+
+Exit codes: 0 valid report and summary printed, 1 validation failure,
+2 usage error.
+"""
+
+import json
+import sys
+
+
+def fail(message):
+    print("experimental_report.py: error: %s" % message, file=sys.stderr)
+    raise SystemExit(1)
+
+
+def load_report(path):
+    try:
+        with open(path, encoding="utf-8") as handle:
+            report = json.load(handle)
+    except OSError as exc:
+        fail("cannot read report %s: %s" % (path, exc))
+    except json.JSONDecodeError as exc:
+        fail("report %s is not valid JSON: %s" % (path, exc))
+    if not isinstance(report, dict):
+        fail("report %s is not a JSON object" % path)
+    return report
+
+
+def step_by_name(report, name):
+    steps = report.get("steps")
+    if not isinstance(steps, list):
+        fail("report is missing a steps array")
+    for step in steps:
+        if isinstance(step, dict) and step.get("name") == name:
+            return step
+    fail("report is missing step %r" % name)
+
+
+def check(condition, message):
+    if not condition:
+        fail(message)
+
+
+def summary_header(title, path):
+    print("### %s (EXPERIMENTAL — not production evidence)" % title)
+    print("")
+    print("- Report: `%s`" % path)
+    print("- Status label: experimental disposable-cluster drill; **not** a production-support claim and not a PR/production gate.")
+
+
+def require_live_pgrust_report(report, label):
+    check(report.get("kind") == "live-pgrust-drills", "%s report has unexpected kind %r" % (label, report.get("kind")))
+    check(report.get("dry_run") is False, "%s report unexpectedly has dry_run=true" % label)
+
+
+def render_self_pitr_gate(report, path):
+    require_live_pgrust_report(report, "self-pitr gate")
+    check(report.get("status") == "PASS_WITH_SKIPS", "self-pitr gate status must be PASS_WITH_SKIPS, got %r" % report.get("status"))
+    check(report.get("fail") == 0, "self-pitr gate must have fail=0, got %r" % report.get("fail"))
+    check(report.get("skip") == 1, "self-pitr gate must have skip=1 (the gated drill), got %r" % report.get("skip"))
+    step = step_by_name(report, "self-pitr")
+    check(step.get("status") == "SKIP", "self-pitr gate step must be SKIP, got %r" % step.get("status"))
+    detail = str(step.get("detail", ""))
+    check("exit 3" in detail, "self-pitr gate detail does not record the exit-3 gate: %s" % detail)
+    check("not production evidence" in detail.lower(), "self-pitr gate detail lost the not-production-evidence marker")
+    summary_header("Self-PITR default gate (SKIP preserved)", path)
+    print("- Result: **PASS_WITH_SKIPS** (pass=%s fail=%s skip=%s); gated `self-pitr` step is **SKIP**, not PASS."
+          % (report.get("pass"), report.get("fail"), report.get("skip")))
+    print("- Gate detail: %s" % detail)
+
+
+def render_self_pitr(report, path):
+    require_live_pgrust_report(report, "experimental self-pitr")
+    check(report.get("status") == "PASS", "experimental self-pitr must be PASS with no SKIPs, got %r" % report.get("status"))
+    check(report.get("fail") == 0, "experimental self-pitr must have fail=0, got %r" % report.get("fail"))
+    check(report.get("skip") == 0, "experimental self-pitr must have skip=0, got %r" % report.get("skip"))
+    check((report.get("pass") or 0) >= 1, "experimental self-pitr reported no PASS steps")
+    step = step_by_name(report, "self-pitr")
+    check(step.get("status") == "PASS", "experimental self-pitr step must be PASS, got %r" % step.get("status"))
+    detail = str(step.get("detail", ""))
+    check("experimental pgrust self-PITR passed" in detail, "self-pitr detail lacks experimental pass marker: %s" % detail)
+    check("NOT production evidence" in detail, "self-pitr detail lost the NOT-production-evidence marker")
+    summary_header("Experimental pgrust -> pgrust self-PITR drill", path)
+    print("- Result: **PASS** (pass=%s fail=%s skip=%s, %ss); all experimental scenarios and expected negatives behaved as documented."
+          % (report.get("pass"), report.get("fail"), report.get("skip"), report.get("duration_seconds")))
+    print("- Scope marker: `%s`" % detail)
+
+
+def require_physical_report(report, label):
+    check(report.get("drill") == "physical_failover", "%s report has unexpected drill %r" % (label, report.get("drill")))
+    check(report.get("replica_flavor") == "pgrust", "%s must run with replica_flavor=pgrust, got %r" % (label, report.get("replica_flavor")))
+
+
+def render_replication_gate(report, path):
+    require_physical_report(report, "physical failover gate")
+    check(report.get("status") == "PASS_WITH_GATED_PROMOTE", "gated physical failover status must be PASS_WITH_GATED_PROMOTE, got %r" % report.get("status"))
+    check(report.get("exit_code") == 3, "gated physical failover must record exit_code=3, got %r" % report.get("exit_code"))
+    promotion = report.get("promotion", {})
+    check(promotion.get("gated") is True, "gated run must report promotion.gated=true")
+    check(promotion.get("performed") is False, "gated run must report promotion.performed=false")
+    check(promotion.get("experimental_pgrust_promote") is False, "gated run must not enable experimental pgrust promotion")
+    check(promotion.get("production_supported") is False, "gated run must report production_supported=false")
+    step = step_by_name(report, "promote")
+    check(step.get("status") == "GATED", "gated run promote step must be GATED, got %r" % step.get("status"))
+    summary_header("Physical failover default pgrust gate (exit 3 preserved)", path)
+    print("- Result: **PASS_WITH_GATED_PROMOTE** (exit_code=3); streaming/read-only checks passed and `promote` stayed **GATED** (`performed=false`, no `pg_promote()` call).")
+    print("- Step detail: %s" % step.get("detail", ""))
+
+
+def render_replication_tls(report, path):
+    require_physical_report(report, "TLS/SCRAM experimental promotion")
+    check(report.get("status") == "PASS", "experimental TLS/SCRAM promotion status must be PASS, got %r" % report.get("status"))
+    check(report.get("exit_code") == 0, "experimental TLS/SCRAM promotion must record exit_code=0, got %r" % report.get("exit_code"))
+    check(step_by_name(report, "promote").get("status") == "PASS", "experimental promotion step must be PASS")
+    promotion = report.get("promotion", {})
+    check(promotion.get("performed") is True, "experimental run must report promotion.performed=true")
+    check(promotion.get("gated") is False, "experimental run must report promotion.gated=false")
+    check(promotion.get("experimental_pgrust_promote") is True, "experimental run must report experimental_pgrust_promote=true")
+    check(promotion.get("production_supported") is False, "experimental run must report production_supported=false")
+    check(promotion.get("timeline_bumped") is True, "experimental run must verify the timeline bump")
+    tls = report.get("tls", {})
+    check(tls.get("enabled") is True, "TLS/SCRAM run must report tls.enabled=true")
+    check(tls.get("mode") == "self-signed-disposable", "TLS mode must be self-signed-disposable, got %r" % tls.get("mode"))
+    check(tls.get("auth") == "scram-sha-256", "TLS auth must be scram-sha-256, got %r" % tls.get("auth"))
+    check(tls.get("sslmode") == "verify-full", "TLS sslmode must be verify-full, got %r" % tls.get("sslmode"))
+    check(tls.get("nonssl_rejected") is True, "TLS run must reject non-SSL TCP")
+    check(tls.get("walsender_ssl") is True, "TLS run must observe an SSL walsender")
+    summary_header("Experimental TLS/SCRAM + pgrust promotion drill", path)
+    print("- Result: **PASS** (exit_code=0); `experimental_pgrust_promote=true`, `production_supported=false`; promotion/performed=true, timeline bump=%s (`%s` -> `%s`)."
+          % (promotion.get("timeline_bumped"), promotion.get("primary_timeline"), promotion.get("promoted_timeline")))
+    print("- TLS/SCRAM: enabled=%s mode=%s auth=%s sslmode=%s nonssl_rejected=%s client=%s replica=%s walsender=%s post_promote=%s."
+          % (tls.get("enabled"), tls.get("mode"), tls.get("auth"), tls.get("sslmode"),
+             tls.get("nonssl_rejected"), tls.get("client_ssl_version"),
+             tls.get("replica_client_ssl_version"), tls.get("walsender_tls_version"),
+             tls.get("post_promote_ssl_version")))
+
+
+def render_split_brain(report, path):
+    check(report.get("drill") == "ha_splitbrain_fencing", "split-brain report has unexpected drill %r" % report.get("drill"))
+    check(report.get("status") == "PASS", "HA split-brain status must be PASS, got %r" % report.get("status"))
+    check(report.get("exit_code") == 0, "HA split-brain must record exit_code=0, got %r" % report.get("exit_code"))
+    check(report.get("experimental_split_brain") is True, "HA split-brain must report experimental_split_brain=true")
+    check(report.get("production_supported") is False, "HA split-brain must report production_supported=false")
+    split = report.get("split_brain", {})
+    check(split.get("old_primary_writable_after_promote") is True, "HA drill should observe the unfenced old primary staying writable")
+    check(split.get("automatic_fencing") is False, "HA drill must observe no automatic fencing")
+    check(split.get("automatic_split_brain_resolution") is False, "HA drill must observe no automatic split-brain resolution")
+    check(split.get("divergence_detected") is True, "HA drill must observe timeline/data divergence")
+    check(split.get("timeline_history_present") is True, "HA drill must observe timeline history on the promoted node")
+    rpo_rto = report.get("rpo_rto", {})
+    check(rpo_rto.get("replication_gap_injected") is True, "HA drill should inject the simulated replication gap")
+    summary_header("Experimental HA split-brain/fencing characterization", path)
+    print("- Result: **PASS** (exit_code=0); `experimental_split_brain=true`, `production_supported=false`; this is characterization only, not automatic failover/fencing.")
+    print("- Observed split-brain: old_primary_writable_after_promote=%s automatic_fencing=%s automatic_split_brain_resolution=%s divergence_detected=%s timeline_history_present=%s."
+          % (split.get("old_primary_writable_after_promote"), split.get("automatic_fencing"),
+             split.get("automatic_split_brain_resolution"), split.get("divergence_detected"),
+             split.get("timeline_history_present")))
+    print("- Bounded RPO/RTO under injected gap: rows_lost_observed=%s lag_bytes_at_promote=%s rto_promote_call_ms=%s rto_write_probe_ms=%s."
+          % (rpo_rto.get("rows_lost_observed"), rpo_rto.get("lag_bytes_at_promote"),
+             rpo_rto.get("rto_promote_call_ms"), rpo_rto.get("rto_write_probe_ms")))
+
+
+RENDERERS = {
+    "self-pitr-gate": render_self_pitr_gate,
+    "self-pitr": render_self_pitr,
+    "replication-gate": render_replication_gate,
+    "replication-tls": render_replication_tls,
+    "split-brain": render_split_brain,
+}
+
+
+def usage():
+    print("usage: scripts/ci/experimental_report.py <%s> <report.json>" % "|".join(sorted(RENDERERS)), file=sys.stderr)
+
+
+def main(argv):
+    if len(argv) == 2 and argv[1] in ("-h", "--help"):
+        print(__doc__.strip())
+        return 0
+    if len(argv) != 3:
+        usage()
+        return 2
+    kind, path = argv[1], argv[2]
+    if kind not in RENDERERS:
+        usage()
+        return 2
+    report = load_report(path)
+    RENDERERS[kind](report, path)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))
