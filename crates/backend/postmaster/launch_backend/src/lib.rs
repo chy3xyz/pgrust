@@ -617,14 +617,19 @@ pub fn report_startup_failure_to_client(sock: i32, msg: &str) {
 ///
 /// - [`ipc::ProcExitThread`] `{ code }`  -> `code << 8`  (C `WIFEXITED`, exit code)
 /// - [`ipc::KilledBySignal`] `{ signo }` -> `signo`      (C `WTERMSIG`, signal death)
+/// - [`types_error::PanicExitThread`]    -> `SIGABRT`    (elog PANIC, C abort)
 /// - any other panic payload             -> `SIGABRT`    (the generic crash class)
 ///
-/// The reaper (`postmaster::process_pm_child_exit`) then treats a non-0/1
-/// status as a crash and runs the terminate-all + `ResetShmemAfterCrash`
-/// cycle, while status 0/1 is a clean/FATAL exit that only reclaims the slot.
-/// Extracted from `run_child_task` (its sole production caller) so the I-1
-/// invariant test can assert the mapping over the REAL production code rather
-/// than a copy.
+/// The [`types_error::PanicExitThread`] arm is explicit (not just the
+/// fallback) so the durability-law path stays pinned by tests: an elog PANIC
+/// must reach the reaper as SIGABRT and trigger the crash cycle, never be
+/// swallowed or demoted to a normal exit. The reaper
+/// (`postmaster::process_pm_child_exit`) then treats a non-0/1 status as a
+/// crash and runs the terminate-all + `ResetShmemAfterCrash` cycle, while
+/// status 0/1 is a clean/FATAL exit that only reclaims the slot. Extracted
+/// from `finish_child_task` (its sole production caller) so the I-1/startup/
+/// checkpointer invariant tests assert the mapping over the REAL production
+/// code rather than a copy.
 pub fn panic_payload_to_exit_status(payload: &(dyn std::any::Any + Send)) -> i32 {
     payload
         .downcast_ref::<ipc::ProcExitThread>()
@@ -633,6 +638,11 @@ pub fn panic_payload_to_exit_status(payload: &(dyn std::any::Any + Send)) -> i32
             payload
                 .downcast_ref::<ipc::KilledBySignal>()
                 .map(|k| k.signo)
+        })
+        .or_else(|| {
+            payload
+                .is::<types_error::PanicExitThread>()
+                .then_some(libc::SIGABRT)
         })
         .unwrap_or(procsignal::signums::SIGABRT)
 }
@@ -773,6 +783,20 @@ fn run_child_task(
     else {
         unreachable!("child main_fn returns !")
     };
+    finish_child_task(child_type, child_pid, client_sock, payload);
+}
+
+/// The child-thread top boundary after `main_fn` unwound: drain a clean
+/// proc_exit, or map any other payload (FATAL/PANIC/plain panic) to the C
+/// wait status and announce it to the postmaster. Extracted from
+/// `run_child_task` so tests can assert the startup/checkpointer PANIC
+/// announcement without running a real aux main.
+fn finish_child_task(
+    child_type: BackendType,
+    child_pid: pid_t,
+    client_sock: Option<ClientSocket>,
+    payload: Box<dyn std::any::Any + Send>,
+) {
     // proc_exit's deferred half: the unwind above ran the stack's Drop glue
     // with the session state still alive; the exit-callback stacks run here
     // at the thread top, in C's order. Crash payloads (exit_thread_raw,
@@ -805,7 +829,7 @@ fn run_child_task(
         unsafe { libc::close(cs.sock) };
     }
     // C wait status: ProcExitThread == WIFEXITED; KilledBySignal ==
-    // WTERMSIG(signo); other payloads == WTERMSIG(SIGABRT).
+    // WTERMSIG(signo); PanicExitThread and other payloads == WTERMSIG(SIGABRT).
     let exitstatus = panic_payload_to_exit_status(payload.as_ref());
     // Park in flight (wretain): the reaper must treat this announce as a
     // task end, not a thread end. Marked before the announce so the reaper
@@ -2356,6 +2380,58 @@ pub mod rtpool {
         true
     }
 
+    /// Top boundary for a runtime pool executor that unwound outside the
+    /// plain worker loop (the non-pooldb default posture) or out of the
+    /// pooldb glue's own prelude. PANIC-class and plain panics announce
+    /// SIGABRT so the postmaster's untracked-crash arm runs the full crash
+    /// cascade (durability law: never demote an fsync PANIC to a silent
+    /// worker respawn); the slot is respawned after the announce so the pool
+    /// does not shrink. A designed FATAL/clean exit only respawns; a
+    /// containment-eligible structured error is logged and respawned.
+    pub(super) fn handle_worker_boundary_panic(
+        pool: usize,
+        ordinal: usize,
+        child_pid: pid_t,
+        payload: Box<dyn std::any::Any + Send>,
+    ) {
+        if payload.is::<ipc::ProcExitThread>() {
+            respawn_pool_slot(pool, ordinal);
+            return;
+        }
+        let plain = !(payload.is::<parallel::standing::PoolRetireRaw>()
+            || parallel::standing::is_exit_unwind(payload.as_ref())
+            || parallel::standing::is_structured_error(payload.as_ref()));
+        if payload.is::<types_error::PanicExitThread>()
+            || payload.is::<ipc::KilledBySignal>()
+            || plain
+        {
+            if postmaster_seams::announce_child_exit::is_installed() {
+                let _ = elog::elog(
+                    types_error::WARNING,
+                    format!(
+                        "pool executor {ordinal} died on a PANIC-class unwind; requesting cluster crash-restart"
+                    ),
+                );
+                postmaster_seams::announce_child_exit::call(
+                    child_pid,
+                    super::panic_payload_to_exit_status(payload.as_ref()),
+                );
+                respawn_pool_slot(pool, ordinal);
+                return;
+            }
+            // Unit harness with no postmaster: do not swallow the exit
+            // payload or the crash class; let the thread die loudly as before.
+            std::panic::resume_unwind(payload);
+        }
+        if parallel::standing::is_structured_error(payload.as_ref()) {
+            let _ = elog::elog(
+                types_error::WARNING,
+                format!("pool executor {ordinal} died on a structured panic; respawning"),
+            );
+        }
+        respawn_pool_slot(pool, ordinal);
+    }
+
     /// Pool-db thread body: the process-local prelude (GUC bring-up,
     /// InitPostmasterChild, signal dispositions, synthetic bgworker entry,
     /// timeout machinery), then the ordinary worker loop under the rtgang
@@ -2770,12 +2846,21 @@ pub mod rtpool {
                 // work runs. Fail-open — a refused set degrades loud-once.
                 super::cpuaff::apply_rtworker_in(pool, ordinal);
                 // M2 inc-2: PGPROC-leasing identity + exit/respawn
-                // discipline around the loop (armed only; OFF = the plain
-                // executor body, byte-identical).
-                if pooldb_armed() {
-                    pooldb_thread_main(pool, ordinal, pid, body);
-                } else {
-                    body();
+                // discipline around the loop (armed only); the plain
+                // executor arm (default posture) still needs the same
+                // crash/PANIC boundary: a runtime worker that dies from an
+                // exit payload must announce the crash and be respawned,
+                // never silently shrink the pool.
+                // unwind-ok: worker-containment
+                let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    if pooldb_armed() {
+                        pooldb_thread_main(pool, ordinal, pid, body);
+                    } else {
+                        body();
+                    }
+                }));
+                if let Err(payload) = outcome {
+                    handle_worker_boundary_panic(pool, ordinal, pid, payload);
                 }
             }));
         match spawned {
@@ -3305,11 +3390,10 @@ pub mod rtgang {
 /// route, so the crash path is safe to try.
 fn log_or_stderr(level: types_error::ErrorLevel, msg: &str) {
     // unwind-ok: log-then-die
-    if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+    if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let _ = elog::elog(level, msg.to_string());
-    }))
-    .is_err()
-    {
+    })) {
+        elog::resume_if_exit_panic(payload);
         elog::write_stderr(&format!("{}:  {msg}\n", elog::error_severity(level)));
     }
 }

@@ -112,7 +112,7 @@ pub fn register_builtin_tables() {
 }
 
 pub fn init_all_with_transport(transport: Transport) {
-    install_panic_hook();
+    elog::install_panic_hook();
     parallel::standing::register_exit_payloads();
     detoast::init_seams();
     ruleutils::init_seams();
@@ -501,34 +501,9 @@ pub fn init_all_with_transport(transport: Transport) {
     seclabel::init();
 }
 
-// A PgError-payload panic is the ereport-through-infallible-C idiom (a sort
-// comparator error unwinding through qsort, etc.): caught at the nearest
-// catch_unwind boundary and re-raised as a client ERROR, matching C's
-// ereport/longjmp — never a crash. Suppress its default "panicked at" line so
-// crash gates don't misread the error path as a backend crash. Every other
-// payload (string panic!/unwrap/assert, PanicExitThread abort) keeps the loud
-// default hook.
-fn install_panic_hook() {
-    use std::sync::Once;
-    static ONCE: Once = Once::new();
-    ONCE.call_once(|| {
-        let default_hook = std::panic::take_hook();
-        std::panic::set_hook(Box::new(move |info| {
-            let p = info.payload();
-            if p.is::<elog::PgError>() || p.is::<Box<elog::PgError>>() {
-                return;
-            }
-            default_hook(info);
-            // The statement the backend was executing — the panic line alone
-            // is unactionable from a fuzz soak without it (r21 alter.rs:3954).
-            elog::with_debug_query_string(|q| {
-                if let Some(q) = q {
-                    eprintln!("panicking backend query: {q}");
-                }
-            });
-        }));
-    });
-}
+// The panic hook lives in elog (install_panic_hook): it needs the elog
+// payload classification and a panic-free debug-query reader. See
+// elog::install_panic_hook for what is suppressed and why.
 
 // memgrowth-discriminator (suspect-A census): one line over every raw-Rust
 // slot registry — thread-local Vec slabs invisible to the context ledger.

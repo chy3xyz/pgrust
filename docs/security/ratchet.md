@@ -589,15 +589,16 @@ missing) all passed. Baseline diff touches only `crates/gravity/fn`
 ## Current baseline snapshot (2026-12-22)
 
 Generated with `python3 scripts/ci/security_ratchet.py --update` on the
-merged baseline after W97-W100 (adds W97 `PGRUST_FORMAT` marker + W100
+merged baseline after W96-W100 (adds W97 `PGRUST_FORMAT` marker + W100
 instaux metrics files, W98 `execexpr` safety burndown, W99 `bufmgr` storage
-safety). Scanned: **4,442 files in 942 crate directories**.
+safety, W96 fatal/PANIC boundary hardening). Scanned:
+**4,442 files in 942 crate directories**.
 
 | Metric | Count |
 |---|---:|
 | `unsafe_count` | 16,028 |
 | `unwrap_expect` | 14,421 |
-| `panic` | 1,134 |
+| `panic` | 1,133 |
 | `unimplemented_todo` | 0 |
 
 Top offenders by crate (current snapshot):

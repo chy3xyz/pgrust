@@ -409,11 +409,9 @@ fn abort_cleanup(err: &PgError) {
     // section to PANIC, so C's sigsetjmp recovery block can never catch one.
     // Value-built errors (into_error) bypass that promotion; recovering here
     // would silently drop whatever the leaked section protected (e.g.
-    // drained-but-unremembered fsync requests), so crash-and-restart instead.
-    if g::CritSectionCount() > 0 {
-        elog::emit_error_report_for(err);
-        panic!("error escaped a critical section in the checkpointer");
-    }
+    // drained-but-unremembered fsync requests), so crash-and-restart as the
+    // elog PANIC class (PanicExitThread) instead.
+    elog::panic_on_crit_section_escape(err);
     g::SetInterruptHoldoffCount(0);
     g::SetCritSectionCount(0);
     g::HoldInterrupts();

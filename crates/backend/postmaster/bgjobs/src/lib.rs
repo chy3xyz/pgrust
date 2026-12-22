@@ -241,8 +241,18 @@ impl Dispatcher {
             rt,
         });
         let thread_shared = Arc::clone(&shared);
-        spawner(Box::new(move || dispatcher_loop(thread_shared)))
-            .expect("could not spawn bgjobs dispatcher thread");
+        spawner(Box::new(move || {
+            // unwind-ok: log-then-die
+            if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                dispatcher_loop(thread_shared)
+            })) {
+                // A PANIC exit payload on the postmaster-lifetime dispatcher
+                // must end the server generation (supervisor crash-restart),
+                // never silently leave the daemon jobs undriven.
+                elog::abort_on_exit_panic(payload);
+            }
+        }))
+        .expect("could not spawn bgjobs dispatcher thread");
         Dispatcher { shared }
     }
 
@@ -325,13 +335,20 @@ impl TaskSetWork for CycleWork {
         // harvest converts it into the job-crash leg (crashed() announce).
         let job = Arc::clone(&self.job);
         let reason = self.reason;
-        if let Ok(outcome) =
+        match
             // unwind-ok: worker-containment
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
                 job.run_cycle(reason)
             }))
         {
-            *self.outcome.lock().unwrap() = Some(outcome);
+            Ok(outcome) => *self.outcome.lock().unwrap() = Some(outcome),
+            Err(payload) => {
+                // Durability/exit law: a PANIC (PanicExitThread) or other
+                // designed exit must reach the thread boundary, not become an
+                // empty-outcome job crash. A plain job panic stays contained
+                // and is harvested as crashed() below.
+                elog::resume_if_exit_panic(payload);
+            }
         }
     }
 
@@ -621,9 +638,14 @@ fn dispatcher_loop(shared: Arc<Shared>) {
 /// virtual child wedges the postmaster's shutdown legs.
 fn contain<R>(job: &dyn BgJob, hook: &str, f: impl FnOnce() -> R) -> Option<R> {
     // unwind-ok: worker-containment
+    // unwind-ok: worker-containment
     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
         Ok(r) => Some(r),
-        Err(_) => {
+        Err(payload) => {
+            // Exit payloads (PanicExitThread / ProcExitThread / KilledBySignal)
+            // are thread-exit control flow, not a contained job panic: rethrow
+            // so the dispatcher boundary ends the generation as C abort() would.
+            elog::resume_if_exit_panic(payload);
             elog_report(&format!(
                 "bgjobs: job \"{}\" {hook} panicked; crash-retiring it",
                 job.name()
@@ -638,7 +660,11 @@ fn contain<R>(job: &dyn BgJob, hook: &str, f: impl FnOnce() -> R) -> Option<R> {
             // an abnormal status is a child crash).
             if hook != "crashed" {
                 // unwind-ok: worker-containment
-                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| job.crashed()));
+                if let Err(payload) =
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| job.crashed()))
+                {
+                    elog::resume_if_exit_panic(payload);
+                }
             }
             None
         }
@@ -649,11 +675,11 @@ fn contain<R>(job: &dyn BgJob, hook: &str, f: impl FnOnce() -> R) -> Option<R> {
 /// stderr if the error infrastructure is not up on this thread (tests).
 fn elog_report(msg: &str) {
     // unwind-ok: log-then-die
-    if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+    if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let _ = elog::elog(types_error::LOG, msg.to_string());
-    }))
-    .is_err()
-    {
-        eprintln!("[bgjobs] {msg}");
+    })) {
+        elog::resume_if_exit_panic(payload);
+        use std::io::Write as _;
+        let _ = writeln!(std::io::stderr().lock(), "[bgjobs] {msg}");
     }
 }

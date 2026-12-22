@@ -39,6 +39,59 @@ mod tests;
 
 pub use main_entry::PostmasterMain;
 
+/// The top-level process boundary's decision for an escaped panic payload
+/// (W96): the server binary's `main` catches the unwind, then calls
+/// [`finish_process_panic`]. Keeping the classification in this crate makes
+/// the postmaster/supervisor main-thread behavior unit-testable without
+/// spawning a server.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProcessPanicAction {
+    /// `ipc::proc_exit` — clean/FATAL thread exit carrying the C exit code.
+    Exit(i32),
+    /// Structured PgError escaped without a report handler: emit and exit 1.
+    ReportError,
+    /// PANIC (`PanicExitThread`), crash-injected signal death, other exit
+    /// payloads, or plain Rust panic: C's `abort()` (process SIGABRT, no Rust
+    /// panic-in-panic diagnostic). The supervisor sees a signal death and
+    /// runs its crash/startup-failure path.
+    Abort,
+}
+
+pub fn classify_process_panic(payload: &(dyn std::any::Any + Send)) -> ProcessPanicAction {
+    if let Some(p) = payload.downcast_ref::<ipc::ProcExitThread>() {
+        return ProcessPanicAction::Exit(p.code);
+    }
+    if payload.is::<types_error::PgError>() || payload.is::<Box<types_error::PgError>>() {
+        return ProcessPanicAction::ReportError;
+    }
+    // PanicExitThread, KilledBySignal, registered exit payloads, and every
+    // plain panic are C abort(): the default hook already printed a plain
+    // panic's diagnostic.
+    ProcessPanicAction::Abort
+}
+
+/// Terminate the process for an escaped top-level panic payload. Never
+/// returns. The postmaster main thread and the crash supervisor share this
+/// boundary: PANIC becomes a controlled SIGABRT death (the supervisor or
+/// OS wait status sees the crash) instead of Rust's uncaught-panic exit 101.
+pub fn finish_process_panic(payload: Box<dyn std::any::Any + Send>) -> ! {
+    match classify_process_panic(payload.as_ref()) {
+        ProcessPanicAction::Exit(code) => std::process::exit(code),
+        ProcessPanicAction::ReportError => {
+            if let Some(e) = payload.downcast_ref::<types_error::PgError>() {
+                elog::emit_unhandled_error_report(e);
+            } else if let Some(e) = payload.downcast_ref::<Box<types_error::PgError>>() {
+                elog::emit_unhandled_error_report(e);
+            }
+            std::process::exit(1)
+        }
+        ProcessPanicAction::Abort => {
+            drop(payload);
+            elog::abort_process_after_flush()
+        }
+    }
+}
+
 pub(crate) const SRC: &str = "src/backend/postmaster/postmaster.c";
 
 pub(crate) fn loc(line: i32, func: &'static str) -> ErrorLocation {

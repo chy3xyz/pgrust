@@ -3187,7 +3187,7 @@
     },
     "crates/backend/postmaster/checkpointer": {
       "files": 1,
-      "panic": 3,
+      "panic": 2,
       "unimplemented_todo": 0,
       "unsafe_count": 19,
       "unwrap_expect": 1
@@ -6608,7 +6608,7 @@
   "totals": {
     "crates": 942,
     "files": 4442,
-    "panic": 1134,
+    "panic": 1133,
     "unimplemented_todo": 0,
     "unsafe_count": 16028,
     "unwrap_expect": 14421

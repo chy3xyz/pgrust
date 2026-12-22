@@ -45,21 +45,57 @@ pub use sink::{
     FrontendRedirect, ServerLogDefer,
 };
 pub use stack::{
-    abort_on_plain_panic, apply_emit_context_callbacks_below, clear_emit_context_callbacks,
-    context_stack_mark, emit_error_report_for, emit_unhandled_error_report, ereport_msg,
-    err_generic_string, errbacktrace, errcode, errcode_for_file_access, errcode_for_socket_access,
-    errcontext_msg, errdetail, errdetail_internal, errdetail_log, errdetail_log_plural,
-    errdetail_plural, errfinish, errhidecontext, errhidestmt, errhint, errhint_internal,
-    errhint_plural, errmsg, errmsg_internal, errmsg_plural, error_stack_clean, errposition,
-    errsave_finish, errsave_start, errstart, errstart_cold, geterrcode, geterrposition,
-    getinternalerrposition, in_error_recursion_trouble, internalerrposition, internalerrquery,
+    abort_on_exit_panic, abort_on_plain_panic, abort_process_after_flush,
+    apply_emit_context_callbacks_below, clear_emit_context_callbacks, context_stack_mark,
+    emit_error_report_for, emit_unhandled_error_report, ereport_msg, err_generic_string,
+    errbacktrace, errcode, errcode_for_file_access, errcode_for_socket_access, errcontext_msg,
+    errdetail, errdetail_internal, errdetail_log, errdetail_log_plural, errdetail_plural,
+    errfinish, errhidecontext, errhidestmt, errhint, errhint_internal, errhint_plural, errmsg,
+    errmsg_internal, errmsg_plural, error_stack_clean, errposition, errsave_finish, errsave_start,
+    errstart, errstart_cold, geterrcode, geterrposition, getinternalerrposition,
+    in_error_recursion_trouble, internalerrposition, internalerrquery, is_silent_panic_payload,
     panic_on_crit_section_escape, pg_re_throw, pop_emit_context_callback, push_context_frame,
     push_context_frame_borrowed, push_emit_context_callback, reset_statement_suppressed,
-    set_errcontext_domain, suppress_statement, try_emit_error_report_for, CopyErrorData,
-    EmitErrorReport, FlushErrorState, FreeErrorData, GetErrorContextStack, ReThrowError,
-    ThrowErrorData, ERRORDATA_STACK_SIZE,
+    resume_if_exit_panic, set_errcontext_domain, suppress_statement, try_emit_error_report_for,
+    CopyErrorData, EmitErrorReport, FlushErrorState, FreeErrorData, GetErrorContextStack,
+    ReThrowError, ThrowErrorData, ERRORDATA_STACK_SIZE,
 };
 pub use syslog::write_syslog;
+
+/// Install the process panic hook (module doc of stack::is_silent_panic_payload).
+/// Idempotent and process-global. Structured PgError payloads and every
+/// designed exit payload (`PanicExitThread` / `ProcExitThread` / crash
+/// injection) are already reported by elog or are deliberate control flow:
+/// keep Rust's `panicked at ...: Box<dyn Any>` line out of the server log.
+/// Plain panics keep the loud default hook plus the executing query.
+///
+/// The query line is written with `writeln!` errors ignored (never
+/// `eprintln!`, which panics when stderr is a closed pipe / EIO device); a
+/// panic inside the hook would be Rust's "panicked while processing panic"
+/// double-panic abort of the whole server generation.
+pub fn install_panic_hook() {
+    use std::sync::Once;
+    static ONCE: Once = Once::new();
+    ONCE.call_once(|| {
+        let default_hook = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            let payload = info.payload();
+            if stack::is_silent_panic_payload(payload) {
+                return;
+            }
+            default_hook(info);
+            // The statement the backend was executing — the panic line alone
+            // is unactionable from a fuzz soak without it (r21 alter.rs:3954).
+            with_debug_query_string(|q| {
+                if let Some(q) = q {
+                    use std::io::Write as _;
+                    let mut stderr = std::io::stderr().lock();
+                    let _ = writeln!(stderr, "panicking backend query: {q}");
+                }
+            });
+        }));
+    });
+}
 
 pub fn init_seams() {
     use ::guc_tables::{hooks, vars, GucHookExtra, GucVarAccessors};

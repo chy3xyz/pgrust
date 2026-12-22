@@ -237,6 +237,107 @@ fault_injection_drill.sh: [FAIL] checkpoint_interrupt (8s) - failed with exit st
   directories and temp reports were removed; the w24 build tree was only read
   and never modified.
 
+## W96 follow-up (2026-12-23): fatal/PANIC path hardening (static + unit)
+
+Status: **static/unit validation only**; no new live pgrust drill was run in
+this follow-up. The historical W28/W44 live observations above remain the
+recorded live evidence and are unchanged.
+
+Root causes addressed:
+
+- **Panic hook produced spurious/default Rust diagnostics.** The process hook
+  (`seams_init::install_panic_hook`) suppressed only structured `PgError`
+  payloads, so every `PANIC` (`PanicExitThread`) fell through to Rust's default
+  hook and logged `thread 'pg:...' panicked at ... stack.rs:607: Box<dyn Any>`.
+  Its query diagnostic used `eprintln!`, which panics when stderr writes fail
+  (EIO / closed pipe / read-only log), turning a controlled PANIC into Rust's
+  `thread panicked while processing panic. aborting` (double-panic process
+  abort under EIO). The hook now lives in `elog::install_panic_hook`, classifies
+  structured errors and all designed exit payloads
+  (`PanicExitThread`/`ProcExitThread`/`KilledBySignal`/`PoolRetireRaw`) via
+  `types_error::is_exit_payload` as silent (elog already emitted the
+  `PANIC:`/`FATAL:` report), reads the query through a panic-free
+  `try_with`/`try_borrow` path, and writes the query line with ignored write
+  errors instead of panicking. Plain panics and their query remain loud.
+- **Postmaster/supervisor main-thread top boundary only handled
+  `ProcExitThread`.** A `PanicExitThread` on the main thread fell into
+  `resume_unwind`, producing an uncaught Rust panic (exit 101 / extra
+  diagnostics) instead of C-like crash handling. The bin `main` now delegates
+  to `postmaster::finish_process_panic`: `proc_exit` keeps its exit code,
+  structured `PgError` is reported (exit 1), and `PanicExitThread`, other
+  designed exits, and plain panics become `elog::abort_process_after_flush()`
+  (process SIGABRT after stdio flush), which the supervisor/crash-signal path
+  observes as a crash and restarts/fails per its normal state machine.
+- **Runtime pool executor default posture had no crash boundary.** The
+  non-pooldb rtpool worker closure ran `body()` without `catch_unwind`, so a
+  PANIC (e.g. an exit payload unwinding through a runtime task) killed one
+  executor thread without a postmaster announcement and silently shrank the
+  pool. `spawn_worker_in` now wraps both pooldb and plain worker arms;
+  `rtpool::handle_worker_boundary_panic` announces `PanicExitThread` /
+  `KilledBySignal` / plain panics with their C wait status (`SIGABRT` for
+  PANIC) so the reaper runs the crash cascade, then respawns the slot. The
+  status map now names `PanicExitThread -> SIGABRT` explicitly.
+- **Postmaster-lifetime threads swallowed exit payloads or had no boundary.**
+  Memory-service threads (`pg:memwatchdog`, `pg:memresident`, `pg:mempurge`,
+  `pg:memrelease`, `pg:memlog`), the instance-aux listener/connections, and the
+  bgjobs dispatcher/cycle rims used containment `catch_unwind(... let _ = ...)`
+  that could swallow `PanicExitThread` (against the fsync/durability law), or
+  could let a service thread die silently and leave a half-dead server. New
+  `elog::resume_if_exit_panic` re-raises designed exit payloads through inner
+  containment layers (plain panics stay contained where intended), and
+  `elog::abort_on_exit_panic` renders C abort for a designed exit that reaches
+  a postmaster-lifetime thread top (SIGABRT -> supervisor crash/restart).
+  bgjobs `contain` / `CycleWork` now rethrow exit payloads before their
+  job-crash fallback. `cpool` session-state containment and launch diagnostics
+  use the same rethrow guard.
+- **Checkpointer/background-writer recovery laundered leaked critical
+  sections.** `checkpointer` escalated a leaked critical section with a plain
+  string panic; `bgwriter`/`walwriter` reset `CritSectionCount` and recovered.
+  All three now route the error through `elog::panic_on_crit_section_escape`
+  (PANIC report + flush + `PanicExitThread`) before resetting state, preserving
+  the critical-section durability contract. This removed one `panic!` call in
+  `checkpointer`; the security ratchet baseline was refreshed for that real
+  reduction (panic 1156 -> 1155 workspace; checkpointer 3 -> 2).
+- **Startup/checkpointer child boundary made explicit/testable.**
+  `launch_backend::run_child_task`'s post-main boundary is extracted as
+  `finish_child_task`; unit tests drive startup and checkpointer PANIC
+  payloads through it and assert the real `announce_child_exit` seam receives
+  `WTERMSIG(SIGABRT)` with Drop glue completed and no process abort.
+
+Regression tests added/updated (all offline, local macOS arm64):
+
+- `elog --lib`: 67 passed (exit-payload containment rethrow + silent-payload
+  classification + panic-free query reader).
+- `launch_backend --lib`: 27 passed (startup/checkpointer/executor PANIC
+  announcement = `SIGABRT`, explicit `PanicExitThread` status mapping).
+- `postmaster --lib`: 51 passed (top-boundary classification; child-process
+  test proves `PanicExitThread` at the process top yields controlled `SIGABRT`
+  with the hook installed and no `panicked at` / `Box<dyn Any>` /
+  `panicked while processing panic` output).
+- `postmaster --test startup_failure`: 2 passed; `checkpointer --lib`: 12
+  passed; `bgwriter --lib`: 1 passed; `walwriter --lib`: 8 passed; `bgjobs
+  --lib`: 7 passed; `memruntime --lib`: 56 passed; `instaux --lib`: 15 passed.
+- `cargo clippy --locked --offline -p <changed crates> --lib --no-deps -- -D
+  warnings` and `main_main --bin postgres` passed; `cargo metadata --locked
+  --no-deps`; `security_ratchet.py --check` OK; `git diff --check` OK.
+
+Expected live-run deltas (to confirm on a current artifact, not yet claimed):
+`wal_truncate` should keep `PANIC: could not locate a valid checkpoint record`,
+announce the startup process terminated by signal 6, log `shutting down due to
+startup process failure`, and exit 1 without a Rust `panicked at ... Box<dyn
+Any>` line or double-panic abort; EIO backend PANIC should likewise announce
+signal 6 and let the supervisor run crash-restart without the hook-induced
+process abort. The `postmaster.pid` read-only APPEND failure during EIO crash
+restart is logged at LOG level by design (non-fatal; recovery can continue),
+but whether the supervisor stays queryable once the device is restored still
+requires live re-validation.
+
+What remains hardware/lab work: rerun `wal_truncate`, `wal_corruption`, and
+`eio` against a fresh Linux fast-profile artifact; exercise `postmaster.pid`
+EROFS/append failure paths live; `fsync` silent-failure/power-cut,
+`checkpoint_interrupt` product hook, release/x86_64 builds, and crash artifacts
+remain open as listed below.
+
 ## Still NEEDS-VERIFICATION
 
 - **`checkpoint_interrupt` on pgrust:** pending/mid-checkpoint crash injection
@@ -255,9 +356,11 @@ fault_injection_drill.sh: [FAIL] checkpoint_interrupt (8s) - failed with exit st
   builds (including columnar/`pgrcolumnar` data), Linux hosts, and staged
   release tarballs are unverified.
 - **WAL tail truncation and partial-record edge cases:** existing open gap;
-  `wal_truncate` intentionally cuts through the checkpoint record. The pgrust
-  startup Rust panic/abort after `PANIC` should be reviewed by pgrust owners as
-  a quality/observability issue even though startup correctly failed nonzero.
+  `wal_truncate` intentionally cuts through the checkpoint record. The W96
+  follow-up hardens the startup/checkpointer/postmaster PANIC path and adds
+  unit coverage for controlled `SIGABRT` announcements/exit (see the W96
+  section above); a fresh live rerun on a current Linux artifact is still
+  needed to confirm the old Rust panic/abort line is gone.
 - **Concurrency/workload scope:** small single-table workloads only; no large
   dirty-page checkpoint load, concurrent writers, or `fsync=on` power-loss
   durability measurement.

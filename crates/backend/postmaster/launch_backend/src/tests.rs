@@ -407,3 +407,92 @@ fn retired_standby_leaves_no_child_thread_or_reserved_pid() {
         .contains(&pid));
     wpool::retire_child_thread(pid);
 }
+
+// W96: startup/checkpointer (and every child main) PANIC exit payloads cross
+// the child-thread boundary as a controlled SIGABRT announcement, not a
+// swallowed panic or a Rust abort. Exercises the REAL `finish_child_task`
+// boundary and `panic_payload_to_exit_status` seam.
+#[test]
+fn startup_and_checkpointer_panic_exit_announce_sigabrt_cleanly() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Mutex, Once};
+
+    static ANNOUNCED: Mutex<Vec<(pid_t, i32)>> = Mutex::new(Vec::new());
+    static INSTALL: Once = Once::new();
+    INSTALL.call_once(|| {
+        postmaster_seams::announce_child_exit::set(|pid, exitstatus| {
+            ANNOUNCED
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push((pid, exitstatus));
+        });
+    });
+    static UNWOUND: AtomicBool = AtomicBool::new(false);
+    struct MarkDrop;
+    impl Drop for MarkDrop {
+        fn drop(&mut self) {
+            UNWOUND.store(true, Ordering::SeqCst);
+        }
+    }
+
+    let status_panic_exit = panic_payload_to_exit_status(&types_error::PanicExitThread);
+    assert_eq!(
+        status_panic_exit,
+        libc::SIGABRT,
+        "PanicExitThread must map to SIGABRT (C abort crash class)"
+    );
+
+    let panic_payload = || -> Box<dyn std::any::Any + Send> {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _mark = MarkDrop;
+            std::panic::panic_any(types_error::PanicExitThread);
+        }))
+        .expect_err("the PANIC payload must unwind with Drop glue intact")
+    };
+
+    // Startup process PANIC: caught at the child boundary, announced SIGABRT.
+    finish_child_task(BackendType::Startup, 9301, None, panic_payload());
+    // Checkpointer PANIC follows the same controlled path.
+    finish_child_task(BackendType::Checkpointer, 9302, None, panic_payload());
+    // Runtime pool executor boundary (default non-pooldb posture) announces
+    // the same SIGABRT crash status rather than letting the worker vanish.
+    rtpool::handle_worker_boundary_panic(0, 0, 9303, panic_payload());
+
+    assert!(
+        UNWOUND.load(Ordering::SeqCst),
+        "PANIC unwind must run normal Drop glue before the boundary"
+    );
+    let got = ANNOUNCED.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    assert_eq!(
+        got,
+        vec![
+            (9301, libc::SIGABRT),
+            (9302, libc::SIGABRT),
+            (9303, libc::SIGABRT)
+        ],
+        "startup/checkpointer/executor PANIC death must announce WTERMSIG(SIGABRT)"
+    );
+}
+
+// W96: plain panics and exit payloads stay distinguishable at the seam.
+#[test]
+fn panic_exit_thread_maps_explicitly_to_sigabrt() {
+    assert_eq!(
+        panic_payload_to_exit_status(&types_error::PanicExitThread),
+        libc::SIGABRT
+    );
+    assert_eq!(
+        panic_payload_to_exit_status(&ipc::ProcExitThread { code: 0 }),
+        0
+    );
+    assert_eq!(
+        panic_payload_to_exit_status(&ipc::ProcExitThread { code: 1 }),
+        1 << 8
+    );
+    assert_eq!(
+        panic_payload_to_exit_status(&ipc::KilledBySignal {
+            signo: libc::SIGSEGV
+        }),
+        libc::SIGSEGV
+    );
+}

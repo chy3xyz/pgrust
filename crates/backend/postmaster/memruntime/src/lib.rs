@@ -831,14 +831,13 @@ pub fn limit_at_start() -> (u64, &'static str) {
 fn warn_line(msg: &str, hint: &str, func: &'static str) {
     let line = format!("memory watchdog: {msg}");
     // unwind-ok: log-then-die
-    if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+    if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let _ = elog::ereport(types_error::WARNING)
             .errmsg(line.clone())
             .errhint(hint.to_string())
             .finish(types_error::ErrorLocation::new("memruntime", 0, func));
-    }))
-    .is_err()
-    {
+    })) {
+        elog::resume_if_exit_panic(payload);
         elog::write_stderr(&format!("WARNING:  {line}\nHINT:  {hint}\n"));
     }
 }
@@ -1201,11 +1200,10 @@ fn log_text(line: String) {
     // watchdog's thread elog hands the formatted line to `memlog` (written
     // by pg:memlog, never by this thread), so the pass never waits on the log.
     // unwind-ok: log-then-die
-    if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+    if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let _ = elog::elog(types_error::LOG, line.clone());
-    }))
-    .is_err()
-    {
+    })) {
+        elog::resume_if_exit_panic(payload);
         elog::write_stderr(&format!("LOG:  {line}\n"));
     }
 }
@@ -2461,7 +2459,10 @@ fn start_resident() {
         .spawn(pagegive::pinned(|| {
             // a memory thread: its lines (the residency report) never wait on the log either
             memlog::defer_here();
-            resident_loop();
+            // unwind-ok: log-then-die
+            if let Err(payload) = std::panic::catch_unwind(resident_loop) {
+                elog::abort_on_exit_panic(payload);
+            }
         }));
     if let Ok(h) = spawned {
         let _ = RESIDENT_THREAD.set(h.thread().clone());
@@ -2487,20 +2488,37 @@ fn resident_loop() {
         since_residency += ms;
         since_retained += ms;
         // unwind-ok: log-then-die
-        let _ = std::panic::catch_unwind(memledger::resident::refresh_hinted);
-        // unwind-ok: log-then-die
-        if !RESIDENCY_PASS.load(Ordering::Acquire).is_null()
-            && std::panic::catch_unwind(residency_period).is_ok_and(|p| since_residency >= p)
-        {
-            since_residency = 0;
+        if let Err(payload) = std::panic::catch_unwind(memledger::resident::refresh_hinted) {
+            elog::resume_if_exit_panic(payload);
+        }
+        if !RESIDENCY_PASS.load(Ordering::Acquire).is_null() {
             // unwind-ok: log-then-die
-            let _ = std::panic::catch_unwind(residency_pass);
-            RESIDENCY_AT.store(WATCH_MS.load(Ordering::Relaxed).max(1), Ordering::Relaxed);
-            RESIDENCY_PASSES.fetch_add(1, Ordering::Relaxed);
-            mcx::governor::note_residency_read();
+            let due = match std::panic::catch_unwind(residency_period) {
+                Ok(p) => since_residency >= p,
+                Err(payload) => {
+                    elog::resume_if_exit_panic(payload);
+                    false
+                }
+            };
+            if due {
+                since_residency = 0;
+                // unwind-ok: log-then-die
+                if let Err(payload) = std::panic::catch_unwind(residency_pass) {
+                    elog::resume_if_exit_panic(payload);
+                }
+                RESIDENCY_AT.store(WATCH_MS.load(Ordering::Relaxed).max(1), Ordering::Relaxed);
+                RESIDENCY_PASSES.fetch_add(1, Ordering::Relaxed);
+                mcx::governor::note_residency_read();
+            }
         }
         // unwind-ok: log-then-die
-        since_retained = std::panic::catch_unwind(|| retained_tick(since_retained)).unwrap_or(0);
+        since_retained = match std::panic::catch_unwind(|| retained_tick(since_retained)) {
+            Ok(v) => v,
+            Err(payload) => {
+                elog::resume_if_exit_panic(payload);
+                0
+            }
+        };
     }
 }
 
@@ -3428,79 +3446,115 @@ pub fn start(thread_init: impl FnOnce() + Send + 'static) {
             mcx::governor::set_dirty_probe(dirty_now);
             WATCHDOG_THREAD.with(|t| t.set(true));
             prefault();
-            let mut state = WatchState::default();
-            let mut high = HighWatch::default();
-            // D4290: the high watch's rate limit counts the loop's cadence (the watchdog reads no clock)
-            let mut clock_ms = 0u64;
-            let mut since_tick = 0i64;
-            let mut since_limit = BROKER_LIMIT_CADENCE_MS;
-            let mut broker_sec = 0u64;
-            let mut limit_due = false;
-            let mut since_decide = 0i64;
-            loop {
-                // C3: GOVERNOR_CADENCE_MS, or 10 ms under the projection rule while resident memory is past B / 2
-                // unwind-ok: log-then-die
-                let period = std::panic::catch_unwind(sample_period)
-                    .map_or(GOVERNOR_CADENCE_MS, |p| p as i64);
-                // the allocator's entry point (ALLOC-LADDER (c)): a take of mimalloc past the line ends the park at once
-                memledger::arena::park_ladder(period as u64);
-                let due = memledger::arena::take_ladder_due();
-                // `pgrust.memory_revoke` (PGC_SIGHUP) to the revoke registry: off asks nobody
-                mcx::revoke::set_enabled(guc_tables::backing::pgrust_memory_revoke());
-                // LEDGER2 step 4: `pgrust.memory_ledger_v2` (PGC_SIGHUP) to the cancel pick's rank
-                mcx::ledger2::set_on(guc_tables::backing::pgrust_memory_ledger_v2());
-                // unwind-ok: log-then-die
-                let _ = std::panic::catch_unwind(refresh_governor);
-                since_decide += period;
-                if due {
-                    since_decide = since_decide.max(GOVERNOR_CADENCE_MS);
-                }
-                if since_decide < GOVERNOR_CADENCE_MS {
-                    continue;
-                }
-                since_decide = 0;
-                // unwind-ok: log-then-die
-                let _ = std::panic::catch_unwind(decide_sample);
-                WATCH_MS.fetch_add(GOVERNOR_CADENCE_MS as u64, Ordering::Relaxed);
-                // LADDER-DESIGN 6a: a cache give-back's second purge, after the owners answered its collect ask
-                let _ = mcx::purge_after_ask();
-                // unwind-ok: log-then-die
-                let _ = std::panic::catch_unwind(pool_tick);
-                // D4812 part 2: the residency pass and the retained reading run on pg:memresident; here only their age
-                // unwind-ok: log-then-die
-                let _ = std::panic::catch_unwind(note_residency_age);
-                since_limit += GOVERNOR_CADENCE_MS;
-                if since_limit >= BROKER_LIMIT_CADENCE_MS || limit_due {
+            // unwind-ok: log-then-die
+            let watchdog = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let mut state = WatchState::default();
+                let mut high = HighWatch::default();
+                // D4290: the high watch's rate limit counts the loop's cadence (the watchdog reads no clock)
+                let mut clock_ms = 0u64;
+                let mut since_tick = 0i64;
+                let mut since_limit = BROKER_LIMIT_CADENCE_MS;
+                let mut broker_sec = 0u64;
+                let mut limit_due = false;
+                let mut since_decide = 0i64;
+                loop {
+                    // C3: GOVERNOR_CADENCE_MS, or 10 ms under the projection rule while resident memory is past B / 2
                     // unwind-ok: log-then-die
-                    limit_due = matches!(std::panic::catch_unwind(refresh_broker_limit), Ok(false));
-                }
-                if since_limit >= BROKER_LIMIT_CADENCE_MS {
-                    since_limit = 0;
-                    broker_sec += 1;
+                    let period = match std::panic::catch_unwind(sample_period) {
+                        Ok(p) => p as i64,
+                        Err(payload) => {
+                            elog::resume_if_exit_panic(payload);
+                            GOVERNOR_CADENCE_MS
+                        }
+                    };
+                    // the allocator's entry point (ALLOC-LADDER (c)): a take of mimalloc past the line ends the park at once
+                    memledger::arena::park_ladder(period as u64);
+                    let due = memledger::arena::take_ladder_due();
+                    // `pgrust.memory_revoke` (PGC_SIGHUP) to the revoke registry: off asks nobody
+                    mcx::revoke::set_enabled(guc_tables::backing::pgrust_memory_revoke());
+                    // LEDGER2 step 4: `pgrust.memory_ledger_v2` (PGC_SIGHUP) to the cancel pick's rank
+                    mcx::ledger2::set_on(guc_tables::backing::pgrust_memory_ledger_v2());
                     // unwind-ok: log-then-die
-                    let _ = std::panic::catch_unwind(|| broker_tick(broker_sec));
-                }
-                // cache_track's drain every governor sample (D4892: a fresh door's samples reach its tracker within 100 ms;
-                // the rate limit is still checked once a second, by the drain's own clock)
-                // unwind-ok: log-then-die
-                let _ = std::panic::catch_unwind(mempolicy::track::tick);
-                since_tick += GOVERNOR_CADENCE_MS;
-                clock_ms += GOVERNOR_CADENCE_MS as u64;
-                let ms = guc_tables::backing::pgrust_memory_watchdog_interval().clamp(100, 60_000);
-                if since_tick < ms as i64 && !state.store_due {
-                    continue;
-                }
-                since_tick = 0;
-                // The tick is written panic-free (no unwrap/index); the guard
-                // is defense in depth for unwinding builds.
-                // unwind-ok: log-then-die
-                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    tick(&mut state);
-                    // D4290: the kernel's throttling at a soft limit, whatever the watchdog's switch
-                    if let Some((msg, hint)) = high_tick(&mut high, &current_limit(), clock_ms) {
-                        warn_line(&msg, &hint, "high_tick");
+                    if let Err(payload) = std::panic::catch_unwind(refresh_governor) {
+                        elog::resume_if_exit_panic(payload);
                     }
-                }));
+                    since_decide += period;
+                    if due {
+                        since_decide = since_decide.max(GOVERNOR_CADENCE_MS);
+                    }
+                    if since_decide < GOVERNOR_CADENCE_MS {
+                        continue;
+                    }
+                    since_decide = 0;
+                    // unwind-ok: log-then-die
+                    if let Err(payload) = std::panic::catch_unwind(decide_sample) {
+                        elog::resume_if_exit_panic(payload);
+                    }
+                    WATCH_MS.fetch_add(GOVERNOR_CADENCE_MS as u64, Ordering::Relaxed);
+                    // LADDER-DESIGN 6a: a cache give-back's second purge, after the owners answered its collect ask
+                    let _ = mcx::purge_after_ask();
+                    // unwind-ok: log-then-die
+                    if let Err(payload) = std::panic::catch_unwind(pool_tick) {
+                        elog::resume_if_exit_panic(payload);
+                    }
+                    // D4812 part 2: the residency pass and the retained reading run on pg:memresident; here only their age
+                    // unwind-ok: log-then-die
+                    if let Err(payload) = std::panic::catch_unwind(note_residency_age) {
+                        elog::resume_if_exit_panic(payload);
+                    }
+                    since_limit += GOVERNOR_CADENCE_MS;
+                    if since_limit >= BROKER_LIMIT_CADENCE_MS || limit_due {
+                        // unwind-ok: log-then-die
+                        limit_due = match std::panic::catch_unwind(refresh_broker_limit) {
+                            Ok(v) => v,
+                            Err(payload) => {
+                                elog::resume_if_exit_panic(payload);
+                                false
+                            }
+                        };
+                    }
+                    if since_limit >= BROKER_LIMIT_CADENCE_MS {
+                        since_limit = 0;
+                        broker_sec += 1;
+                        // unwind-ok: log-then-die
+                        if let Err(payload) = std::panic::catch_unwind(|| broker_tick(broker_sec)) {
+                            elog::resume_if_exit_panic(payload);
+                        }
+                    }
+                    // cache_track's drain every governor sample (D4892: a fresh door's samples reach its tracker within 100 ms;
+                    // the rate limit is still checked once a second, by the drain's own clock)
+                    // unwind-ok: log-then-die
+                    if let Err(payload) = std::panic::catch_unwind(mempolicy::track::tick) {
+                        elog::resume_if_exit_panic(payload);
+                    }
+                    since_tick += GOVERNOR_CADENCE_MS;
+                    clock_ms += GOVERNOR_CADENCE_MS as u64;
+                    let ms =
+                        guc_tables::backing::pgrust_memory_watchdog_interval().clamp(100, 60_000);
+                    if since_tick < ms as i64 && !state.store_due {
+                        continue;
+                    }
+                    since_tick = 0;
+                    // The tick is written panic-free (no unwrap/index); the guard
+                    // is defense in depth for unwinding builds.
+                    // unwind-ok: log-then-die
+                    if let Err(payload) =
+                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            tick(&mut state);
+                            // D4290: the kernel's throttling at a soft limit, whatever the watchdog's switch
+                            if let Some((msg, hint)) =
+                                high_tick(&mut high, &current_limit(), clock_ms)
+                            {
+                                warn_line(&msg, &hint, "high_tick");
+                            }
+                        }))
+                    {
+                        elog::resume_if_exit_panic(payload);
+                    }
+                }
+            }));
+            if let Err(payload) = watchdog {
+                elog::abort_on_exit_panic(payload);
             }
         }));
 }

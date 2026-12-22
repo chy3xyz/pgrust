@@ -599,21 +599,14 @@ fn main() {
         // without a pgsync→backend dependency.
         pgsync::set_park_interrupt_probe(init_small::globals::InterruptPending);
     }
-    // ipc::proc_exit ends the process by unwinding a ProcExitThread payload
-    // rather than calling exit(2) — a thread must never _exit the shared
-    // process. Nothing used to catch it here, so Rust's default panic path
-    // turned even a CLEAN shutdown into exit code 101: `docker stop` and any
-    // k8s liveness/restart policy read that as a crash. Carry the intended
-    // code through instead. Real panics are re-raised untouched.
-    // unwind-ok: log-then-die
+    // W96: the process top boundary. ipc::proc_exit unwinds a ProcExitThread
+    // carrying the intended exit code; an escaped PANIC (`PanicExitThread`)
+    // or plain panic is C's abort() (SIGABRT crash, supervisor restart),
+    // never an uncaught Rust panic (exit 101 / double-panic diagnostics).
+    // unwind-ok: log-then-die (process top boundary)
     match std::panic::catch_unwind(run) {
         Ok(()) => {}
-        Err(payload) => {
-            if let Some(p) = payload.downcast_ref::<::ipc::ProcExitThread>() {
-                std::process::exit(p.code);
-            }
-            std::panic::resume_unwind(payload);
-        }
+        Err(payload) => postmaster::finish_process_panic(payload),
     }
 }
 

@@ -346,11 +346,10 @@ pub(crate) fn log_stopped() {
 /// One LOG line through elog (the postmaster's prefix, set on this thread at its start); raw stderr if reporting unwinds.
 fn write(line: &str) {
     // unwind-ok: log-then-die
-    if std::panic::catch_unwind(|| {
+    if let Err(payload) = std::panic::catch_unwind(|| {
         let _ = elog::elog(types_error::LOG, line.to_string());
-    })
-    .is_err()
-    {
+    }) {
+        elog::resume_if_exit_panic(payload);
         elog::write_stderr(&format!("LOG:  {line}\n"));
     }
 }

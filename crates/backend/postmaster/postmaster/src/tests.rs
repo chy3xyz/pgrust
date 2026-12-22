@@ -1197,3 +1197,87 @@ fn bgworker_restart_wait_rounds_a_fractional_millisecond_up() {
         60_000
     );
 }
+
+// W96: postmaster main-thread / supervisor top boundary classification and
+// process-abort behavior. The child-process arm proves a PANIC exit payload
+// ends in controlled SIGABRT with the elog hook installed and no Rust
+// `panicked at ... Box<dyn Any>` / double-panic diagnostic.
+#[test]
+fn process_panic_boundary_maps_exit_payloads_and_panics_to_abort() {
+    use types_error::PanicExitThread;
+    assert_eq!(
+        classify_process_panic(&PanicExitThread),
+        ProcessPanicAction::Abort
+    );
+    assert_eq!(
+        classify_process_panic(&::ipc::ProcExitThread { code: 0 }),
+        ProcessPanicAction::Exit(0)
+    );
+    assert_eq!(
+        classify_process_panic(&::ipc::ProcExitThread { code: 1 }),
+        ProcessPanicAction::Exit(1)
+    );
+    assert_eq!(
+        classify_process_panic(&::ipc::KilledBySignal {
+            signo: libc::SIGSEGV
+        }),
+        ProcessPanicAction::Abort
+    );
+    let structured = types_error::PgError::new(types_error::ERROR, "structured");
+    assert_eq!(
+        classify_process_panic(&structured),
+        ProcessPanicAction::ReportError
+    );
+    let plain: Box<dyn std::any::Any + Send> = Box::new("plain bug");
+    assert_eq!(
+        classify_process_panic(plain.as_ref()),
+        ProcessPanicAction::Abort,
+        "plain panic at the process top is C abort(), not exit 101"
+    );
+}
+
+#[cfg(not(target_family = "wasm"))]
+#[test]
+fn process_panic_abort_is_silent_sigabrt_in_child() {
+    const CHILD: &str = "PGRUST_W96_PANIC_CHILD";
+    if std::env::var_os(CHILD).is_some() {
+        elog::install_panic_hook();
+        let payload =
+            std::panic::catch_unwind(|| std::panic::panic_any(types_error::PanicExitThread))
+                .expect_err("PanicExitThread must unwind");
+        finish_process_panic(payload);
+    }
+    let exe = std::env::current_exe().expect("test binary path");
+    let out = std::process::Command::new(exe)
+        .args([
+            "--exact",
+            "tests::process_panic_abort_is_silent_sigabrt_in_child",
+            "--nocapture",
+        ])
+        .env(CHILD, "1")
+        .output()
+        .expect("spawn child test binary");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt;
+        assert_eq!(
+            out.status.signal(),
+            Some(libc::SIGABRT),
+            "PANIC at the process top must be SIGABRT, got {:?}; stderr:\n{stderr}",
+            out.status
+        );
+    }
+    assert!(
+        !stderr.contains("panicked at"),
+        "PANIC exit payload must not print a Rust panic line: {stderr}"
+    );
+    assert!(
+        !stderr.contains("Box<dyn Any>"),
+        "PANIC exit payload must not print Box<dyn Any>: {stderr}"
+    );
+    assert!(
+        !stderr.contains("panicked while processing panic"),
+        "must not double-panic abort: {stderr}"
+    );
+}
