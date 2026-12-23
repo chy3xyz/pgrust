@@ -928,3 +928,29 @@ attestation-bearing `release.yml`/`supply-chain.yml` workflows remains
 unexecuted; first hosted dry-run run URL and SBOM SHA-256 must be recorded in
 the release record. Container SBOM/provenance, macOS signing/notarization,
 remaining Action SHA pinning, and reproducible/container builds remain GA TODO.
+
+## 9. W157 local Linux release dry-run supply-chain/assembly evidence (2026-12-23)
+
+With hosted Actions disabled (`HTTP 422 Actions has been disabled for this
+repository`), W157 ran a local Linux aarch64 equivalent of the
+`release-dry-run.yml` packaging/SBOM/assembly/smoke path on clean commit
+`43a5936828ebf478f5c0d503d2e293335644fa85` (see
+[`release-artifact-validation.md`](release-artifact-validation.md) §9 and
+[`sbom-validation.md`](sbom-validation.md) §10). Results: dist-profile
+`main_main/full` six-binary build (359 s) and reproducible tarball
+`pgrust-0.4-beta-linux-aarch64.tar.gz` (SHA-256
+`05eceb3ac14a7f6dfb5819bb0ec45cdc688e2b9976edeee59e6aef9341604b7d`);
+all six binaries max `GLIBC_2.34`; required source SBOM generated/validated by
+`scripts/release/generate_sbom.sh` with `cargo-cyclonedx 0.5.10`
+(SHA-256 `b5845a3f5891006f2129aca3dcc3e009ca88cb30f8401482730d54bfe896d526`);
+`assemble_release_assets.sh` + `--verify-only` + `sha256sum -c SHA256SUMS`
+PASS with deterministic `SHA256SUMS`/`MANIFEST.txt`; unpacked-tarball smoke in
+`postgres:18 --network none --user postgres` PASS (`SMOKE_OK`, live
+SQL/columnar + `pg_controldata`/`pg_checksums`/`pg_waldump`). No release
+scripts required fixes, and no signature or attestation files were
+created/faked. `cargo-deny 0.22.3`/`cargo-audit 0.23.0` and syft inventory
+were not re-run in this W157 local dry-run (W52 baseline unchanged); the
+hosted supply-chain job, hosted dry-run dispatch, tag-triggered release,
+macOS signing/notarization, provenance attestation/verification, container
+SBOM, and Linux x86_64 validation remain hosted/open blockers. Evidence:
+`/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w157-release/`.

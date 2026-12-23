@@ -580,7 +580,14 @@ any production claim:
    columnar build/tests/e2e checks, and W11 reproducible benchmark baselines on
    pinned hardware.
 3. Dispatch `.github/workflows/release-dry-run.yml` from a branch as dry-run
-   evidence (no tag/release/signing/attestation), then validate the W93-wired
+   evidence (no tag/release/signing/attestation; Actions is currently disabled
+   with `HTTP 422`; W157 ran a local Linux aarch64 equivalent on clean
+   `43a5936828eb` — dist six-binary build, reproducible tarball SHA-256
+   `05eceb3ac14a7f6d...`, `cargo-cyclonedx 0.5.10` SBOM, deterministic
+   assembly/`--verify-only`, and `postgres:18 --network none` live smoke PASS
+   — recorded in `docs/release/release-artifact-validation.md` §9 and
+   `docs/release/sbom-validation.md` §10; Linux x86_64/macOS/hosted remain
+   pending), then validate the W93-wired
    release gates on a hosted draft tag run (required source SBOM +
    `SHA256SUMS`/`MANIFEST.txt` attachment + pinned provenance
    attestation/verification), wire remaining security/dependency checks

@@ -1594,6 +1594,25 @@ Details: `docs/production/soak-linux-results.md` (“W133 24h Linux soak
   errors/timeouts/cancels/sampler/server errors, but `pass=false` due slope
   +43.3 MB/h (R² 0.24) exceeding unchanged 1.0 MB/h threshold; expected
   completion 2026-12-23T23:02Z; `w139-soak-clean` worktree retained for mount.
+- **W157 local Linux release dry-run equivalent (2026-12-23):** with hosted
+  Actions disabled (`HTTP 422`), clean commit `43a5936828eb` ran the current
+  tree's release path locally in Docker (`rust@sha256:a339861...`/Debian 12 +
+  Rust 1.96.0, isolated cache/target under
+  `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w157-release/`): dist
+  `main_main/full` build of all six binaries (359 s, max `GLIBC_2.34` each),
+  reproducible `pgrust-0.4-beta-linux-aarch64.tar.gz` (33,784,480 bytes,
+  SHA-256 `05eceb3ac14a7f6dfb5819bb0ec45cdc688e2b9976edeee59e6aef9341604b7d`),
+  `generate_sbom.sh` with `cargo-cyclonedx 0.5.10` (CycloneDX 1.5, 1,046
+  components, SHA-256
+  `b5845a3f5891006f2129aca3dcc3e009ca88cb30f8401482730d54bfe896d526`),
+  `assemble_release_assets.sh` + `--verify-only` + `sha256sum -c SHA256SUMS`
+  deterministic PASS, and `smoke_release_tarball.sh` in `postgres:18
+  --network none --user postgres` PASS (`SMOKE_OK`, live SQL/columnar +
+  `pg_controldata`/`pg_checksums`/`pg_waldump`). No release script/smoke fix
+  needed. Dry-run/local evidence only: no tag/release, no signing or faked
+  attestations; hosted dry-run/release run URLs, Linux x86_64, macOS
+  build/smoke, provenance attestations, container SBOM/publish remain open
+  (Actions disabled).
 - **Local final verify on adac8d3110:** lanes `proofs-manifest`,
   `workspace-hygiene`, `script-lint`, `script-dry-runs`, `security-ratchet`,
   `doc-paths`, `gaps` all rc=0; tests `pg_checksums_cli` 47 CLI (13 unit),

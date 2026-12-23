@@ -619,3 +619,28 @@ as hosted release evidence.
    validation; remaining W1 proof/verification/sanitizer gaps.
 5. SBOM reproducibility path remap, all-features inventory SBOM, license
    review, and full CycloneDX schema validation.
+
+## 10. W157 current-tree local dry-run source SBOM (2026-12-23)
+
+Local Docker validation on branch `swarm/w157-local-release-dryrun` at clean
+commit `43a5936828ebf478f5c0d503d2e293335644fa85` (outside hosted Actions,
+which is disabled with `HTTP 422`). `scripts/release/generate_sbom.sh
+--mode cargo-cyclonedx --local --repo <checkout> --version 0.4-beta
+--source-date-epoch 1797991189 --output ...` ran with pinned
+`cargo-cyclonedx 0.5.10` (installed with `cargo install --locked
+cargo-cyclonedx --version 0.5.10` into an isolated Cargo cache; container
+source mounted read-only; throwaway workspace copy in `/tmp`). Validation
+passed: CycloneDX 1.5, root `main_main 0.1.0`, 1,046 components (916
+path/workspace + 130 registry), 148 licensed, all 1,046 in `Cargo.lock`
+(1,161 packages, SHA-256
+`eca614ee89e6023e83eb31ac839071bec1a7ecb9c5e53acf0c2de243c0bbf823`).
+Generated `pgrust-0.4-beta-source.cdx.json`: 1,942,100 bytes, SHA-256
+`b5845a3f5891006f2129aca3dcc3e009ca88cb30f8401482730d54bfe896d526`.
+`scripts/release/assemble_release_assets.sh` copied it into the dry-run bundle,
+listed it in `SHA256SUMS`/`MANIFEST.txt`, and `--verify-only` plus rerun
+determinism passed; no attestation was generated. Evidence:
+`/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w157-release/`
+(`sbom/`, `assembly/release/`, `logs/sbom-generate.log`,
+`logs/assemble-verify.log`). Not performed: hosted workflow dispatch, syft
+inventory scan, container SBOM, signing/attestation — see
+[`release-artifact-validation.md`](release-artifact-validation.md) §9.

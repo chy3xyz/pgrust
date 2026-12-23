@@ -54,6 +54,17 @@ release notes and checklist record.
       creates no GitHub Release, and does no signing/notarization or provenance
       attestation; it is **dry-run evidence only** and does not replace the
       tag-triggered `release.yml` draft run or `gh attestation verify` gate.
+      Local fallback while Actions is disabled (W157, 2026-12-23): a Linux
+      aarch64 local dry-run equivalent on clean `43a5936828eb` passed dist
+      build/package/source-SBOM/assemble/`--verify-only`/`postgres:18` smoke
+      (`pgrust-0.4-beta-linux-aarch64.tar.gz` SHA-256
+      `05eceb3ac14a7f6dfb5819bb0ec45cdc688e2b9976edeee59e6aef9341604b7d`,
+      SBOM SHA-256
+      `b5845a3f5891006f2129aca3dcc3e009ca88cb30f8401482730d54bfe896d526`;
+      evidence under
+      `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w157-release/`); this is
+      local-only evidence, and hosted dry-run + Linux x86_64 + macOS + tag
+      release remain pending.
 - [ ] Supply-chain audit: release workflow `supply-chain` job green with
       pinned **fail-closed** gates: `cargo deny check advisories bans
       licenses sources` (cargo-deny `0.22.3`), `cargo audit` (cargo-audit
@@ -230,6 +241,7 @@ build job; still independently verify the downloaded draft assets below.
 - CI run URL:
 - Nightly run URL:
 - Release dry-run run URL/report (`release-dry-run.yml`; evidence only, not a tag/release):
+- Local release dry-run fallback (W157 Linux aarch64, evidence only; no hosted run):
 - Supply-chain audit run URL/versions (cargo-deny / cargo-audit):
 - Gate waivers/known gaps:
 - Artifact checksums (SHA-256):
