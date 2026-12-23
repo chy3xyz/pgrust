@@ -15,7 +15,17 @@ workflow (`.github/workflows/release-dry-run.yml`) on branch
 `workflow_dispatch` to exercise the real dist build/package/SBOM/assemble/
 smoke/glibc flow without a tag, without creating a release, and without
 signing or faking attestations; it too has only local validation evidence
-until a hosted run is recorded.
+until a hosted run is recorded. W157 (2026-12-23) ran a **local Linux aarch64
+release dry-run equivalent** on clean commit `43a5936828eb` (dist build,
+reproducible six-binary tarball, source SBOM via `cargo-cyclonedx 0.5.10`,
+deterministic assembly/`--verify-only`, and `postgres:18 --network none`
+unpacked live smoke all PASS; artifact SHA-256 `05eceb3ac14a7f6d...`,
+evidence outside the repo under
+`/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w157-release/`). No release
+script change was needed; hosted Actions remains disabled (`HTTP 422`), so
+this is local-only dry-run evidence and does not replace a hosted dry-run or
+tag-triggered release run. See
+[`release-artifact-validation.md`](release-artifact-validation.md) §9.
 
 Related documents:
 
@@ -178,8 +188,9 @@ see §4):
    `pg_checksums`, and `pg_waldump` binaries, which have not been measured in
    a hosted/local `dist` build here) from a
    Debian 12 (`rust:1.96-bookworm`, glibc 2.36) `release`/`dist` aarch64
-   build; see
-   [`release-artifact-validation.md`](release-artifact-validation.md). W60
+   build; W157 (2026-12-23) measured all six current-tree `dist` binaries on
+   Linux aarch64 (max `GLIBC_2.34` each) from the same pinned image; see
+   [`release-artifact-validation.md`](release-artifact-validation.md) §9. W60
    moved the Linux release jobs from Ubuntu 24.04 runners (which needed
    `GLIBC_2.38`) into the digest-pinned Debian 12 container
    `rust@sha256:a339861ae23e9abb272cea45dfafde21760d2ce6577a70f8a926153677902663`
@@ -377,6 +388,22 @@ crates); a clean temporary git fixture exercised `build_release.sh`
 `assemble_release_assets.sh` + `--verify-only` + aggregate checksum
 verification (PASS, fixture-only binaries; no full dist build or live smoke
 run). Hosted dry-run execution and full dist build remain pending.
+
+W157 local equivalent (2026-12-23, no hosted dispatch): on clean
+`43a5936828eb` in Docker with the pinned Debian 12 image + Rust 1.96.0, the
+current-tree Linux **aarch64** path ran end-to-end: dist `main_main/full`
+build of all six binaries (359 s, max `GLIBC_2.34`), reproducible tarball
+packaging (`SHA-256 05eceb3ac14a7f6dfb5819bb0ec45cdc688e2b9976edeee59e6aef9341604b7d`),
+source SBOM (`cargo-cyclonedx 0.5.10`, `SHA-256
+b5845a3f5891006f2129aca3dcc3e009ca88cb30f8401482730d54bfe896d526`),
+`assemble_release_assets.sh` + `--verify-only` + `sha256sum -c SHA256SUMS`,
+and `smoke_release_tarball.sh` in `postgres:18 --network none --user
+postgres` (`SMOKE_OK`, live SQL/columnar + `pg_controldata`/`pg_checksums`/
+`pg_waldump`). No scripts needed fixes; no tag/release/signing/attestation
+was created. Evidence is outside the repo at
+`/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w157-release/`. Hosted
+dispatch, Linux x86_64, macOS smoke, and tag-triggered `release.yml`/
+attestation verification remain pending (Actions disabled, `HTTP 422`).
 
 ## 5. Artifact matrix
 
@@ -806,5 +833,5 @@ Release procedure (TODO to automate; manual until then):
 | PGO/tuned/universal/x86_64-macOS artifacts and missing PGO builder scripts | W11/W12 | Gap vs README v0.4-beta claims |
 | Resolve glibc 2.34 vs GLIBC_2.38 discrepancy; pin build container/toolchain digests | W12/release-eng | W60 workflow now builds Linux in digest-pinned Debian 12 `rust@sha256:a339861...` container with Rust 1.96.0 and fail-closed `<= GLIBC_2.34` check; x86_64 validation and hosted run remain |
 | Full unpacked initdb/start/psql smoke in release workflow | W12/release-eng | W60 added live SQL/columnar smoke to both workflow build jobs; local simulation PASS against W57 aarch64 release tarball; W137 added shared `scripts/release/smoke_release_tarball.sh` and dry-run workflow; hosted execution pending |
-| Hosted release dry-run workflow execution (`release-dry-run.yml`) | W137/release-eng | Workflow configured + locally validated only (actionlint, extracted bash -n, shellcheck, offline/fixture packaging+assembly); first hosted dry-run run/evidence pending — does not replace tag-triggered release.yml |
+| Hosted release dry-run workflow execution (`release-dry-run.yml`) | W137/release-eng | Workflow configured + locally validated only (actionlint, extracted bash -n, shellcheck, offline/fixture packaging+assembly); W157 ran a local Linux aarch64 equivalent (dist build/package/SBOM/assemble/smoke PASS on `43a5936828eb`, evidence outside repo); first hosted dry-run run/evidence pending — does not replace tag-triggered release.yml |
 | Repository tag protection, protected `release` environment, action SHA pinning | Maintainers | TODO |

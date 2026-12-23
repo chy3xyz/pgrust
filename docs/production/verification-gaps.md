@@ -1523,3 +1523,31 @@ not changed by W53.
   `docs/production/fault-injection-lab.md` §4.2,
   `docs/production/fault-injection-matrix.md`, and
   `docs/production/fault-injection-pgrust-results.md` ("W129 follow-up").
+
+### W157 local Linux release dry-run equivalent (2026-12-23)
+
+With GitHub Actions disabled for the repository (`HTTP 422 Actions has been
+disabled for this repository`), clean commit `43a5936828ebf478f5c0d503d2e293335644fa85`
+was validated locally in Docker with the digest-pinned Debian 12
+`rust@sha256:a339861...` image + Rust 1.96.0 and isolated caches under
+`/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w157-release/`: dist-profile
+`main_main/full` build of all six binaries (359 s; max `GLIBC_2.34` each),
+reproducible packaging
+`pgrust-0.4-beta-linux-aarch64.tar.gz` (33,784,480 bytes, SHA-256
+`05eceb3ac14a7f6dfb5819bb0ec45cdc688e2b9976edeee59e6aef9341604b7d`),
+`scripts/release/generate_sbom.sh` with `cargo-cyclonedx 0.5.10` (CycloneDX
+1.5, 1,046 components all in 1,161-package `Cargo.lock`, SHA-256
+`b5845a3f5891006f2129aca3dcc3e009ca88cb30f8401482730d54bfe896d526`),
+`assemble_release_assets.sh` + `--verify-only` + `sha256sum -c SHA256SUMS`
+(deterministic `SHA256SUMS`/`MANIFEST.txt`, no signature/attestation files),
+and `smoke_release_tarball.sh` in `postgres:18 --network none --user postgres`
+PASS (`SMOKE_OK`: checksums/layout, six-binary `--version`/`--help`, fresh
+`pg_controldata`/`pg_checksums`, live SQL/columnar server `build 43a5936`,
+bounded `pg_waldump`). No release script/smoke issue found. This is local
+dry-run evidence only: no tag/release, no signing/notarization, and no
+provenance attestations were created or verified; hosted release dry-run and
+tag-triggered `release.yml` runs remain blocked (Actions disabled), and Linux
+x86_64, macOS build/smoke, `cargo-deny`/`cargo-audit` rerun, container
+SBOM/Docker publish remain open. See
+`docs/release/release-artifact-validation.md` §9 and
+`docs/release/sbom-validation.md` §10.

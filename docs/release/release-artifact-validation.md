@@ -692,3 +692,93 @@ the first hosted draft tag run of `release.yml` including macOS
 signing/notarization (still unimplemented), provenance attestation/verification,
 container SBOM/provenance, Docker publishing/digest recording, and remaining
 Action SHA pinning.
+
+## 9. W157 local Linux release dry-run equivalent (2026-12-23)
+
+Status: **local Docker dry-run completed** on branch
+`swarm/w157-local-release-dryrun` at commit
+`43a5936828ebf478f5c0d503d2e293335644fa85` (clean worktree) on a macOS arm64
+host (Docker 29.8.2/OrbStack, linux/arm64 container). GitHub Actions is
+disabled for the repository (`HTTP 422 Actions has been disabled for this
+repository`), so this run locally exercises the current-tree
+`.github/workflows/release-dry-run.yml` flow for the Linux **aarch64** path:
+dist build, packaging, source SBOM, deterministic assembly/verification, and
+unpacked-tarball live smoke. It is **dry-run evidence only** (no tag, no
+GitHub Release, no signing/notarization, no provenance attestations); Linux
+x86_64, macOS, and hosted workflows remain pending. No release script or
+smoke change was needed — the scripts passed as-is.
+
+- Builder: local image built from digest-pinned
+  `rust@sha256:a339861ae23e9abb272cea45dfafde21760d2ce6577a70f8a926153677902663`
+  (Debian 12 bookworm, glibc 2.36) with `build-essential ca-certificates git
+  libre2-dev perl pkg-config python3 procps` and pinned
+  `rustc 1.96.0 (ac68faa20 2026-05-25)` / `cargo 1.96.0 (30a34c682
+  2026-05-25)`. Source and git metadata mounted read-only with an isolated
+  target/Cargo cache under
+  `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w157-release/` (outside the
+  repository; host `~/.cargo` not mounted writable).
+- Dist build command:
+  `CARGO_INCREMENTAL=0 TZ=UTC LC_ALL=C PGRUST_BUILD_ID=43a5936 cargo build
+  --profile dist --locked --target aarch64-unknown-linux-gnu -p main_main -p
+  initdb -p psql -p pg_controldata_cli -p pg_checksums_cli -p pg_waldump_cli
+  --features main_main/full` — **359 s**, producing all six binaries plus
+  staged `share/` (876 files).
+- Six-binary checks: `postgres`, `initdb`, `psql`, `pg_controldata`,
+  `pg_checksums`, `pg_waldump` all `--version` clean; `pg_controldata`,
+  `pg_checksums`, `pg_waldump` `--help` clean. `readelf -h`/`objdump -T`
+  report stripped ELF64 AArch64 PIE executables with max
+  **`GLIBC_2.34`** for all six (`postgres` links only
+  libstdc++/libgcc_s/libm/libc).
+- Packaging: `scripts/release/build_release.sh --version 0.4-beta --commit
+  43a5936828ebf478f5c0d503d2e293335644fa85 --target aarch64-unknown-linux-gnu
+  --platform linux-aarch64 --bin-dir <dist> --share-dir <dist>/share
+  --out-dir ... --profile dist --features main_main/full --source-date-epoch
+  1797991189 --rustc ... --cargo ...` from the clean tree (no
+  `--allow-dirty`; `dirty: false`). Tarball
+  `pgrust-0.4-beta-linux-aarch64.tar.gz` is 33,784,480 bytes, SHA-256
+  `05eceb3ac14a7f6dfb5819bb0ec45cdc688e2b9976edeee59e6aef9341604b7d`;
+  sidecar SHA-256
+  `743efddda5ad08bf592ef03c1c264697dad05e7dbd066b943f425ebe53714521`;
+  `BUILD_INFO.json` SHA-256
+  `5bfbc0fece1b9b6f5211d9043593ccf50a9d736df5b098858a20cb577fe9e7c0`.
+  A second packaging run produced a byte-identical tarball (same SHA-256).
+- Source SBOM: `scripts/release/generate_sbom.sh --mode cargo-cyclonedx
+  --local --repo <checkout> --version 0.4-beta --source-date-epoch 1797991189
+  --output ...` with pinned `cargo-cyclonedx 0.5.10` — `pgrust-0.4-beta-source.cdx.json`
+  is 1,942,100 bytes, SHA-256
+  `b5845a3f5891006f2129aca3dcc3e009ca88cb30f8401482730d54bfe896d526`
+  (CycloneDX 1.5, 1,046 components = 916 path/workspace + 130 registry, 148
+  licensed; all 1,046 present in `Cargo.lock`, 1,161 packages, SHA-256
+  `eca614ee89e6023e83eb31ac839071bec1a7ecb9c5e53acf0c2de243c0bbf823`).
+- Assembly: `scripts/release/assemble_release_assets.sh` + `--verify-only` +
+  `sha256sum -c SHA256SUMS` passed against the real tarball/sidecar/
+  `BUILD_INFO.json`/SBOM/Cargo.lock; rerun assembly produced byte-identical
+  `SHA256SUMS` (SHA-256
+  `b74d1d40802cb6ba013a840cb1cefd1f92943c086f22a1963514d6f4289320f2`)
+  and `MANIFEST.txt` (SHA-256
+  `002ad6e40ca0d5b42b8a8490e59b2cb760c49d4978f6432d8216262df6c81b62`),
+  with no `.sig`/attestation assets created.
+- Smoke: packaged `scripts/release/smoke_release_tarball.sh --tarball
+  pgrust-0.4-beta-linux-aarch64.tar.gz --version 0.4-beta --platform
+  linux-aarch64 --build-id 43a5936` in a disposable `postgres:18`
+  (`sha256:5bf055c7e002...`) container with `--network none --user postgres`
+  passed (`SMOKE_OK`): sidecar + 916 in-tarball checksums, layout/docs,
+  six-binary `--version`/`--help`, fresh `initdb`, `pg_controldata`
+  (`pg_control version number: 1800`, no stderr), `pg_checksums --check`
+  (0 bad, data checksum version 1), live server
+  `PostgreSQL 18.6 (pgrust 0.4-beta, build 43a5936) on
+  aarch64-unknown-linux-gnu, 64-bit` with SQL/columnar assertions, clean
+  SIGINT shutdown, and bounded `pg_waldump` first-record/`--stats --limit 25`
+  with no stderr. The root→`runuser` re-exec path also passed in the builder
+  container.
+- Evidence saved outside the repo under
+  `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w157-release/`
+  (`logs/dist-build.log`, `logs/verify-package.log`, `logs/sbom-generate.log`,
+  `logs/assemble-verify.log`, `logs/smoke.log`, `logs/smoke-root-reexec.log`,
+  `out/`, `sbom/`, `assembly/release/`).
+- Remaining blockers: hosted Actions disabled (`HTTP 422`), so no hosted
+  dry-run run URL/report; Linux x86_64 not locally built/glibc-checked/
+  live-smoked (host is arm64); macOS build/smoke not run; tag-triggered
+  `release.yml`, macOS Developer ID signing/notarization, provenance
+  attestations (`gh attestation verify`), and container SBOM/Docker publish
+  remain unexecuted.
