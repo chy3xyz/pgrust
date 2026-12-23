@@ -750,6 +750,18 @@ lane_script_dry_runs() {
     fi
     echo "script-dry-runs: scripts/ops/test_supervisor_live_drill.sh offline tests OK"
 
+    if ! out="$(bash scripts/ops/test_oom_coredump_drill.sh 2>&1)"; then
+        printf '%s\n' "$out" >&2
+        echo "FAIL: scripts/ops/test_oom_coredump_drill.sh failed" >&2
+        exit 1
+    fi
+    if ! grep -Eq '^test_oom_coredump_drill.sh: [0-9]+ passed, 0 failed$' <<< "$out"; then
+        printf '%s\n' "$out" >&2
+        echo "FAIL: scripts/ops/test_oom_coredump_drill.sh did not print its pass summary" >&2
+        exit 1
+    fi
+    echo "script-dry-runs: scripts/ops/test_oom_coredump_drill.sh offline tests OK"
+
     bash deploy/supervisor/pgrust-supervisor.sh --help >/dev/null
     local tmp
     tmp="$(mktemp -d "${TMPDIR:-/tmp}/pgrust-supervisor-check.XXXXXX")"

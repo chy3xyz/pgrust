@@ -1240,7 +1240,7 @@ verify. It is not a verification pass.
 | `regress/isolation-overlay/` | Runner present since W30 (`scripts/regress/run-isolation-overlay.sh`; specs/expected/schedule data + vendored harness); `verify-all --lane isolation-overlay` still exits 78 as a documented lane-wiring GAP. W50 Linux full 510-test schedule passed 510/510; W53 wires the scheduled `linux-regress.yml` lane (not yet run on Actions). | Explicit GAP for the old `verify-all` lane (exits 78, nightly annotates a warning); new scheduled Linux lane is wired in `.github/workflows/linux-regress.yml` but unexecuted on GitHub Actions. |
 | Existing workspace PR lanes | `xtask` hygiene and the 8-crate `ci.yml` test subset | Re-run nightly; full workspace tests/sanitizers **not wired** |
 | Concurrency quality gates (W69/W72/W73/W79/W83/W84) | `scripts/ci/concurrency-quality-gates.sh` + `scripts/pagepool-tsan.sh`: 104 loom + 6 shuttle tests (W79 unblocked latch/pg_barrier/pgrc_read/runtime fast subset/pgrc_write), Miri 27 tests (`types_error`+`pg_errno`+`pg_qsort`+`secure_zero`, ~402 s dominated by `pg_qsort`), Docker ASan 6 (`pg_qsort`) + 26 pass/1 ignored (`waiter`), TSan 26 pass/1 ignored (`waiter`), and W84 pagepool-tsan 34 default targets / 109 test executions passing (126 s fresh Docker container; W84 fixed W83-F1/F2 and promoted pagepool_suite_a/global_alloc) | W69 hosted run 51038179057 green with original lanes; W72-extended Miri/ASan lanes, W73 six-model shuttle lane, W79 104-test loom lane, and W84 pagepool-tsan lane not yet dispatched on GitHub Actions; 10 slow runtime loom models, slow pagepool loom tests, no Rust UBSan, and remaining pagepool TSan exclusions (`realloc_guard` >120 s; fault-count/fork tests ignored under `cfg(pagepool_tsan)`; mimalloc benchmarks gated) remain tracked in `docs/production/concurrency-quality-gates.md` |
-| Operational scripts (`scripts/ops`, `scripts/replication`, `scripts/soak`, `scripts/bench`, `scripts/release`, `deploy/**`) | Static lint + offline help/dry-run/plan smoke; W174/W177 add `native_pg_migrate.sh` + `--globals`/`--metadata` fidelity/tablespace-slot-subscription guards and now 38-case offline `test_native_pg_migrate.sh` (wired into `script-dry-runs`), locally live-validating native PG18.7 <-> pgrust 0.4 logical migration (preflight native source, non-UTF8 refusal, columnar fail-closed/`--convert-columnar-to-heap`, roles/DB/object metadata); W179 adds optional streaming OpenSSL encryption + verified `--offsite-dir`/manifest/retention in `backup_logical.sh`, encrypted-dump `--passphrase-file` restore validation in `restore_drill.sh`, and 39 offline `test_backup_encryption.sh` cases (wired into `script-dry-runs`), locally live-validated on native PG18 (`postgres:18 --network none`, 8/8 negatives) with no key/secret leak; W182 adds `backup_cadence.sh` scheduled verification/RPO/retention/recorded offsite restore RTO + JSON/Markdown/JSONL reports and 49 offline `test_backup_cadence.sh` cases (wired into `script-dry-runs`), `deploy/backup/` hardened systemd timers, locally live-validated on native PG18 (`postgres:18 --network none`, 9/9 negatives, RTO 4.518 s tiny fixture, `systemd-analyze verify` PASS); backup/restore/PITR and native-to-native replication drills run live in `native-pg18-drills` (Docker `postgres:18`); W111 experimental pgrust self-restore PITR passed live once on a Linux artifact; W116 added the gated `self-pitr` live harness mode (passed live on W109 Linux artifact incl missing-segment/archive-failure/early-target negatives; 29 offline `test_pitr_drill.sh` cases); W119 added concurrent-writer-during-basebackup and small `pgrcolumnar` DML/flush/compaction PITR scenarios (live PASS on W109; 38 offline cases; not CI-wired); W25/W125 recorded live pgrust logical subscriber, physical streaming, experimental Linux promotion/timeline/post-promote-write characterization, bounded reconnect/stress, and manual TLS/SCRAM; W127 added `--tls-scram` automated TLS/SCRAM promotion and gated split-brain/fencing characterization (unfenced old primary writable, timeline divergence, rebuild/cascade, injected-gap RPO 20 rows/3048 B + RTO ~126 ms; not production failover/fencing) and 13 offline `test_replication_drills.sh` cases; W140 added `sync_replication_drill.sh` and 6 more offline cases (19 total) with live sync-replication validation on a Linux artifact; W134 wires both offline test suites (`test_pitr_drill.sh` 79 cases now with W146, `test_replication_drills.sh` then-13 cases, now 34 with W142/W148/W150) into `script-dry-runs` and puts the experimental self-PITR / replication TLS-SCRAM promotion / HA split-brain drills in weekly+manual `.github/workflows/experimental-live-drills.yml` (W153 switches artifact build to `--features main_main/full` and self-PITR to `--require-library-extensions` with fail-closed report validation; local W153 workflow-step runs exit 0; hosted dispatch blocked by Actions disabled; not PR/production gates); W145 adds a bounded weekly+manual `.github/workflows/soak-ci.yml` lane (default 10m, 1k idle + 64 active, disposable `postgres:18` container, `soak_ci_report.py` report-only threshold policy by default; locally validated in Docker, hosted dispatch pending; explicitly not a 24h/72h replacement) | Gate: `script-lint` + `script-dry-runs` (now including both offline script test suites plus `test_soak_long.sh`/`soak_ci_report.py --self-test`) in nightly `script-gates`; native PG18 reference drills in `native-pg18-drills`; live pgrust drills in weekly `live-smoke` (`core,columnar,health,supervisor` only) plus experimental weekly `experimental-live-drills` (self-pitr, replication TLS/SCRAM promotion, split-brain; hosted run pending) and bounded weekly `soak-ci` (hosted run pending; not 24h/72h) |
+| Operational scripts (`scripts/ops`, `scripts/replication`, `scripts/soak`, `scripts/bench`, `scripts/release`, `deploy/**`) | Static lint + offline help/dry-run/plan smoke; W174/W177 add `native_pg_migrate.sh` + `--globals`/`--metadata` fidelity/tablespace-slot-subscription guards and now 38-case offline `test_native_pg_migrate.sh` (wired into `script-dry-runs`), locally live-validating native PG18.7 <-> pgrust 0.4 logical migration (preflight native source, non-UTF8 refusal, columnar fail-closed/`--convert-columnar-to-heap`, roles/DB/object metadata); W179 adds optional streaming OpenSSL encryption + verified `--offsite-dir`/manifest/retention in `backup_logical.sh`, encrypted-dump `--passphrase-file` restore validation in `restore_drill.sh`, and 39 offline `test_backup_encryption.sh` cases (wired into `script-dry-runs`), locally live-validated on native PG18 (`postgres:18 --network none`, 8/8 negatives) with no key/secret leak; W182 adds `backup_cadence.sh` scheduled verification/RPO/retention/recorded offsite restore RTO + JSON/Markdown/JSONL reports and 49 offline `test_backup_cadence.sh` cases (wired into `script-dry-runs`), `deploy/backup/` hardened systemd timers, locally live-validated on native PG18 (`postgres:18 --network none`, 9/9 negatives, RTO 4.518 s tiny fixture, `systemd-analyze verify` PASS); W184 adds `oom_coredump_drill.sh` + 55 offline `test_oom_coredump_drill.sh` cases (wired into `script-dry-runs`) and fixes `deploy/systemd/pgrust.service` `OOMPolicy=continue`; live local arm64 systemd 255 `--cgroupns=private` drill passed 48/0 (cgroup v2 memory controller, MemoryMax=384M/swap 0, default cancel guard 0.67 s no OOM, forced child OOM parent reinit 0.92 s, forced memory.oom.group=1 systemd restart 5.8 s, file core 0600 sparse 99GB/12MB removed, secret absent, pg_checksums 0 bad, healthcheck healthy, baseline restored; kernel systemd-coredump pipe refused in container namespaces and global sysctls restored/proved); backup/restore/PITR and native-to-native replication drills run live in `native-pg18-drills` (Docker `postgres:18`); W111 experimental pgrust self-restore PITR passed live once on a Linux artifact; W116 added the gated `self-pitr` live harness mode (passed live on W109 Linux artifact incl missing-segment/archive-failure/early-target negatives; 29 offline `test_pitr_drill.sh` cases); W119 added concurrent-writer-during-basebackup and small `pgrcolumnar` DML/flush/compaction PITR scenarios (live PASS on W109; 38 offline cases; not CI-wired); W25/W125 recorded live pgrust logical subscriber, physical streaming, experimental Linux promotion/timeline/post-promote-write characterization, bounded reconnect/stress, and manual TLS/SCRAM; W127 added `--tls-scram` automated TLS/SCRAM promotion and gated split-brain/fencing characterization (unfenced old primary writable, timeline divergence, rebuild/cascade, injected-gap RPO 20 rows/3048 B + RTO ~126 ms; not production failover/fencing) and 13 offline `test_replication_drills.sh` cases; W140 added `sync_replication_drill.sh` and 6 more offline cases (19 total) with live sync-replication validation on a Linux artifact; W134 wires both offline test suites (`test_pitr_drill.sh` 79 cases now with W146, `test_replication_drills.sh` then-13 cases, now 34 with W142/W148/W150) into `script-dry-runs` and puts the experimental self-PITR / replication TLS-SCRAM promotion / HA split-brain drills in weekly+manual `.github/workflows/experimental-live-drills.yml` (W153 switches artifact build to `--features main_main/full` and self-PITR to `--require-library-extensions` with fail-closed report validation; local W153 workflow-step runs exit 0; hosted dispatch blocked by Actions disabled; not PR/production gates); W145 adds a bounded weekly+manual `.github/workflows/soak-ci.yml` lane (default 10m, 1k idle + 64 active, disposable `postgres:18` container, `soak_ci_report.py` report-only threshold policy by default; locally validated in Docker, hosted dispatch pending; explicitly not a 24h/72h replacement) | Gate: `script-lint` + `script-dry-runs` (now including both offline script test suites plus `test_soak_long.sh`/`soak_ci_report.py --self-test`) in nightly `script-gates`; native PG18 reference drills in `native-pg18-drills`; live pgrust drills in weekly `live-smoke` (`core,columnar,health,supervisor` only) plus experimental weekly `experimental-live-drills` (self-pitr, replication TLS/SCRAM promotion, split-brain; hosted run pending) and bounded weekly `soak-ci` (hosted run pending; not 24h/72h) |
 
 ## (a) Referenced-but-missing files, scripts, and docs
 
@@ -2671,3 +2671,80 @@ reconnect behavior and the Unix-socket/plaintext paths intact.
   automation/monitoring, production-scale/large-archive RTO/RPO SLA, pgrust
   self-PITR cadence (gated/experimental; `--mode pgrust` rejected), history
   shipping/alerting integration, hosted CI/systemd timer firing/x86_64.
+
+
+## W184 cgroup-v2 OOM memory-pressure + core capture live drill (2026-12-23)
+
+Local Linux arm64 Docker drill (`ubuntu:24.04` + apt systemd 255.4,
+systemd-coredump, dbus, procps/psmisc, iproute2, util-linux, openssl, python3,
+postgresql-client-16; `--privileged --cgroupns=private --network none`) on the
+W168 pgrust 0.4-beta arm64 artifact (`f1f6ea6c2e`, tarball SHA-256
+`97b6218d...825ae`). New reusable `scripts/ops/oom_coredump_drill.sh`
+(**48 passed, 0 failed**, exit 0) + 55-case offline
+`scripts/ops/test_oom_coredump_drill.sh` (bash 3.2 + ShellCheck clean, wired
+into `verify-all.sh --lane script-dry-runs`). Evidence
+`/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w184-oom-coredump/`.
+
+- **Cgroup/OOM feasibility:** private cgroupns exposed delegated cgroup v2
+  controllers `cpuset cpu io memory pids` and writable
+  `/system.slice/pgrust.service` `memory.max/high/swap.max/oom.group/
+  memory.events` (no VM-global cgroup writes). Bounded drop-in
+  `MemoryMax=384M`, `MemorySwapMax=0`, `memory.high=max` (baseline fresh
+  cluster peak ~250 MB; `MemoryHigh=300M<384M` was probed and rejected:
+  1,490+ throttle events, 7–10 s SQL connect, ~114 s to OOM, pgrust warning
+  `Set MemoryHigh equal to MemoryMax`).
+- **Default pressure guard:** a 512 MB SQL allocation under `MemoryMax=384M`
+  with default `pgrust.memory_cancel_threshold=90` was cancelled with SQL
+  `out of memory ... memory_cancel_threshold canceled` in 0.67 s; no
+  `oom_kill` increment, same MainPID, service healthy, committed rows intact.
+- **Forced child-generation OOM:** with drill GUC override
+  `pgrust.memory_cancel_threshold=0`, a 512 MB query hit the cgroup max:
+  kernel OOM killed the server-generation child (unit `memory.events oom
+  0->1`, `oom_kill 0->1`, peak 402,644,992 vs 402,653,184 max); parent
+  postmaster reinitialized a new generation in **0.920 s** (systemd OOM
+  notice, pgrust signal 9/reinitializing, WAL automatic recovery, ready);
+  committed rows 1,2 survived, open uncommitted row 999 absent.
+- **Real unit fix:** with systemd default `OOMPolicy=stop`, child OOM caused
+  `deactivating/stop-sigterm`, full 90 s `TimeoutStopSec` timeout
+  (`State 'stop-sigterm' timed out. Killing.`), then SIGKILL + `RestartSec=5s`
+  (~95 s outage) despite fast internal recovery. `deploy/systemd/pgrust.service`
+  now sets `OOMPolicy=continue`; MainPID death still fails/restarts via
+  `Restart=on-failure`.
+- **Forced whole-unit OOM group:** setting drill cgroup `memory.oom.group=1`
+  and repeating the 512 MB query killed all unit processes (root
+  `memory.events oom_kill 6->9`, `oom_group_kill 1->2`; timeline captured unit
+  old-cgroup OOM counters); systemd logged OOM notice, `Main process exited,
+  code=killed, status=9/KILL`, `Failed with result 'signal'`, restarted
+  MainPID 6680->8413 ready in **5.798 s** (`NRestarts 0->1`), new cgroup still
+  `memory.max=402653184`, `memory.oom.group=0`; committed rows 1,2,3 intact,
+  uncommitted row 998 absent, WAL recovery clean.
+- **Core capture / blocker:** the privileged container installed
+  `systemd-coredump`; its `/usr/lib/sysctl.d/50-coredump.conf` set VM-global
+  OrbStack sysctls to pipe `systemd-coredump` and `fs.suid_dumpable=2` (W63
+  default `core`/`core_uses_pid=1`/`suid_dumpable=0`). Kernel refused the pipe
+  handler in container namespaces: `coredump: core_pattern handlers not
+  supported in namespaces`, `format_corename failed, aborting core`; despite
+  active `systemd-coredump.socket`/`coredumpctl`, list was empty and
+  `/var/lib/systemd/coredump` empty. Exact blocker recorded (not faked);
+  sysctls restored to `core`/1/0 and proved restored via fresh container after
+  removal. File-core path with restored `core_pattern=core` and drill
+  `LimitCORE=infinity`: SIGSEGV MainPID (3 attempts) -> systemd
+  `code=dumped, status=11/SEGV`/`Failed with result 'core-dump'`;
+  `/var/lib/pgrust/core.8413` ELF `7f454c46`, mode `0600`
+  `postgres:postgres`, logical 99,483,385,856 bytes (~92.7 GiB) but 12,120 KiB
+  allocated (sparse), head-4KiB SHA-256 `c7702029...bc2252`, unreadable by
+  `nobody`, deleted after metadata; secret-env sentinel absent from
+  journal/evidence; committed row survived; offline `pg_checksums --check` rc
+  0 (`Files scanned: 958`, `Blocks scanned: 2806`, `Bad checksums: 0`);
+  restarted SQL OK; `healthcheck.sh --json` exit 0 healthy; cleanup restored
+  baseline unit (`memory.max=max`, core soft 0/unlimited, no drop-in/env/core
+  files, rows intact).
+- **Supervisor boundary:** `pgrust-supervisor.sh` has no cgroup/memory cap;
+  run it under the systemd unit drop-in or a container `--memory`/cgroup
+  limit. No supervisor change was needed in W184.
+- **Remaining gaps:** local arm64 container only; real host/VM/hardware boot
+  and non-privileged systemd/AppArmor/SELinux untested; kernel pipe/
+  `systemd-coredump` capture blocked in container namespaces (file core
+  verified); x86_64/hosted CI; multi-node HA/quorum/fencing; native C
+  extension isolation; power-loss/torn-write/fsync matrix; long soak/scheduled
+  drills; no Rust changes.
