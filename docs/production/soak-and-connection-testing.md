@@ -2,9 +2,12 @@
 
 Status: W8 deliverable (2026-12-22). Harness and methodology for measuring
 connection memory, admission behavior, and long-run RSS stability. This is a
-measurement asset, not a claim that the known risks are closed. It is not yet
-wired into CI (see [Gaps and unknowns](#gaps-and-unknowns)). A live short-run
-harness validation on macOS arm64 (dev build) is recorded in
+measurement asset, not a claim that the known risks are closed. It is not
+wired into the 24–72h production gate (see
+[Gaps and unknowns](#gaps-and-unknowns)); W145 adds a bounded weekly+manual
+hosted CI lane (`.github/workflows/soak-ci.yml`, default 10m, 1k idle + 64
+active, NOT a 24h replacement) plus offline report/gate self-tests. A live
+short-run harness validation on macOS arm64 (dev build) is recorded in
 [`soak-live-results.md`](soak-live-results.md); first Linux aarch64
 fast-profile short runs (1k/5k idle and 5k idle + 64 active) are recorded in
 [`soak-linux-results.md`](soak-linux-results.md). Both are short holds, not a
@@ -71,6 +74,13 @@ Files:
 - `scripts/soak/linux_container_soak.sh` — in-container disposable-cluster
   launcher that runs `soak_long.sh` against a fresh `initdb`/server and
   records `container-meta.json`/`server.log` (W133).
+- `scripts/soak/soak_ci_report.py` — bounded-CI gate/report generator: reads
+  `container-meta.json`, `long-soak-meta.json`, `summary.json` and
+  `samples.csv`, enforces hard errors/timeouts/cadence/artifact checks, reports
+  analyzer threshold failures honestly under report-only or `--enforce-thresholds`
+  policy, and emits Markdown + JSON (W145).
+- `scripts/soak/test_soak_long.sh` — offline tests for the wrappers and CI
+  report (W139/W145).
 
 The driver assumes the server is already running. It never starts/stops the
 server, never edits `postgresql.conf`/GUCs/sysctls, never writes tables, and
@@ -330,9 +340,39 @@ Outputs added under `--output-dir`:
 
 `connection_soak.sh` server-process discovery filters out wrapper processes
 (`soak_long.sh`, `linux_container_soak.sh`) as well as `connection_soak.sh`/
-`psql`/`pgbench`/`pgrep` so that the `--pgrep-pattern` argument passed to a
-wrapper is not mistaken for a server process (verified in a short smoke:
-`server_processes=2`, `threads=49+108=157` for 100 idle + 8 active).
+`psql`/`pgbench`/`pgrep` and any command line carrying `--pgrep-pattern` so
+that the `--pgrep-pattern` argument passed to a wrapper is not mistaken for a
+server process (verified in a short smoke: `server_processes=2`,
+`threads=49+108=157` for 100 idle + 8 active).
+
+- **W145 hardening and bounded CI lane:** `soak_long.sh` now preserves the
+  driver log and writes `long-soak-meta.json` `status=aborted` even when the
+  driver fails before creating `samples.csv`, maps HUP to exit 129, and on
+  interruption bounds TERM→SIGKILL escalation with
+  `SOAK_LONG_KILL_GRACE_SECONDS` (default 30s) so a stuck driver cannot hang
+  the wrapper. `linux_container_soak.sh` cleanup no longer runs broad
+  `pkill -x postgres`; it signals only its own `SERVER_PID` and processes
+  matching `postgres -D <run-dir>/data` (supervisor + child), records
+  `stop_status`/`signaled_pids` in `server-stop.log`, and embeds
+  `soak_summary`/`long_soak_meta` digests (pass, MB/conn, slope, errors,
+  failed checks) in `container-meta.json`. `.github/workflows/soak-ci.yml`
+  adds a bounded hosted lane (Sunday 04:47 UTC + `workflow_dispatch`):
+  offline soak self-tests, a fast-profile artifact build, and a
+  `postgres:18` disposable-container run (default 10m, 1000 idle + 64 active
+  read-only clients, 4×5s ramp, 15s samples, 120s checkpoints, inputs capped at
+  30m / 1500 idle + 128 active). `soak_ci_report.py` gates on artifacts,
+  completed metadata/exit codes, zero client/admission/sampler/server errors
+  and cancels, server-alive samples, clean cadence (excluding the post-shutdown
+  sample), requested duration, achieved connection target and threshold
+  consistency; analyzer threshold failures are reported honestly and only fail
+  the job when dispatched with `enforce_thresholds=true` (default report-only
+  warning, explicitly not a green memory/slope result). Artifacts
+  `soak-report` include `soak-report.md/.json`, container log/rc, `samples.csv`,
+  `summary.json`, `run-meta.json`, `long-soak-meta.json`, `container-meta.json`,
+  `checkpoints/`, `server.log` and stop logs. This lane is **not** a 24h/72h
+  replacement; the hosted workflow is locally validated and not yet dispatched
+  on GitHub Actions (see [`soak-linux-results.md`](soak-linux-results.md) W145
+  section for local Docker evidence and exact commands).
 
 ### Honest long-soak pass/fail criteria
 
@@ -984,10 +1024,13 @@ client placement. Pin the comparison:
   checkout (`verification-gaps.md:45`); `docs/file-descriptors.md` referenced
   at `connection-scaling.md:383` is also absent. Historical numbers cited here
   are therefore documentation claims until reproduced by this harness.
-- **Not wired into CI**: W8 adds standalone scripts/docs; nightly/CI wiring
-  and a provisioned Linux soak host are follow-up (W1/W11). A verification
-  asset not wired into an automated gate does not count as evidence
-  (`GOALS.md:23`).
+- **Bounded CI lane added, 24–72h still requires a dedicated host**: W145
+  wires `.github/workflows/soak-ci.yml` (bounded 10m disposable-container lane,
+  weekly+manual, report-only threshold policy by default) and the offline
+  soak self-tests run in nightly `script-dry-runs`; the 24–72h soak matrix and
+  a provisioned/wake-locked Linux soak host remain separate required evidence
+  (`GOALS.md` G3/G8). A bounded CI lane or a report-only threshold pass does
+  not count as the 24–72h stability gate.
 - **No server lifecycle**: driver assumes an already-running server and does
   not restart, initialize, or configure it. `pgrust` has no native `pg_ctl`
   (`GOALS.md:41-43`); use the documented foreground start or an external

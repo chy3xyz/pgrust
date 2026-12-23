@@ -44,7 +44,8 @@ Lanes:
   script-dry-runs     --help/--dry-run/--plan/--check smoke checks for ops,
                       replication, soak, bench, release, healthcheck, supervisor,
                       plus offline self-tests for pitr_drill.sh, replication
-                      drills, soak_long/linux_container_soak, and soak_report.py
+                      drills, soak_long/linux_container_soak, soak_report.py,
+                      and soak_ci_report.py
   security-ratchet    static unsafe/panic token ratchet vs committed baseline
                       scripts/ci/security-baseline.json (Python 3)
   doc-paths           markdown repo-relative path-citation gate vs
@@ -90,8 +91,9 @@ plus the local-only concurrency-models lane):
                                       scripts/ops/test_pitr_drill.sh (44 cases),
                                       scripts/replication/test_replication_drills.sh
                                       (13 cases), scripts/soak/test_soak_long.sh
-                                      (dry-run/status/collect), and
-                                      scripts/soak/soak_report.py --self-test;
+                                      (dry-run/status/collect/interrupt/report),
+                                      scripts/soak/soak_report.py --self-test,
+                                      and scripts/soak/soak_ci_report.py --self-test;
                                       --dry-run on soak (connection_soak, soak_long,
                                       linux_container_soak); --plan on bench;
                                       --help on release/healthcheck/supervisor;
@@ -427,6 +429,18 @@ lane_script_dry_runs() {
         exit 1
     fi
     echo "script-dry-runs: scripts/soak/soak_report.py --self-test OK"
+
+    if ! out="$(python3 scripts/soak/soak_ci_report.py --self-test 2>&1)"; then
+        printf '%s\n' "$out" >&2
+        echo "FAIL: scripts/soak/soak_ci_report.py --self-test failed" >&2
+        exit 1
+    fi
+    if ! grep -Eq '^self-test OK: [0-9]+ cases passed$' <<< "$out"; then
+        printf '%s\n' "$out" >&2
+        echo "FAIL: scripts/soak/soak_ci_report.py --self-test did not print its pass summary" >&2
+        exit 1
+    fi
+    echo "script-dry-runs: scripts/soak/soak_ci_report.py --self-test OK"
 
     if ! out="$(bash scripts/soak/test_soak_long.sh 2>&1)"; then
         printf '%s\n' "$out" >&2

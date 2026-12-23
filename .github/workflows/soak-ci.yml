@@ -1,0 +1,416 @@
+name: Bounded soak CI
+
+# Bounded, honest hosted soak lane for the Linux container soak harness.
+#
+# This workflow is NOT a replacement for the 24-72h soak (or the G3 72h exit
+# gate). GitHub-hosted jobs are capped at ~6h, so this lane runs a bounded
+# disposable-cluster soak (default 10m, 1k idle + 64 active read-only clients,
+# 15s samples, 120s checkpoints) inside postgres:18 using the fast-profile
+# artifact built from this checkout. It exercises:
+#   - scripts/soak/linux_container_soak.sh (fresh initdb, server profile,
+#     launcher cleanup and container-meta.json capture),
+#   - scripts/soak/soak_long.sh (duration, periodic checkpoints, status/collect,
+#     interrupted/early-abort handling),
+#   - scripts/soak/connection_soak.sh + soak_report.py (CSV samples, RSS/PSS,
+#     errors/timeouts, analyzer checks),
+#   - scripts/soak/soak_ci_report.py (gate + Markdown/JSON report artifact).
+#
+# Honesty / threshold policy:
+#   - The analyzer thresholds stay at the documented defaults
+#     (--max-mb-per-conn 1.0, --max-slope-mb-per-hour 1.0, --max-errors 0,
+#     --max-timeouts 0); do not raise them to green a run.
+#   - Hard gate failures (always fail the job): missing/incomplete artifacts,
+#     timeout/SIGKILL/runtime exit codes, non-completed metadata, any client
+#     error/timeout/sampler/server error/query cancel, server death, sample
+#     cadence gaps, under-target connections, or short duration.
+#   - Analyzer threshold failures (e.g. the known ~1.08-1.21 MB/conn Linux
+#     floor above the 1.0 target) are always reported honestly. By default the
+#     threshold policy is report-only (the job warns and uploads the honest
+#     FAIL report); dispatch with enforce_thresholds=true to fail the job on
+#     analyzer threshold failures. A report-only pass is NOT a green
+#     memory/slope result.
+#
+# Triggers: weekly Sunday 04:47 UTC (offset from nightly 03:17, macos 03:47,
+# live-smoke 04:17, linux-regress 05:17, experimental-live-drills 04:37) plus
+# workflow_dispatch. Inputs are bounded/validated before running (max 30m
+# duration, <=1500 idle + <=128 active). No secrets are used.
+#
+# Status: validated locally (actionlint/shellcheck/offline self-tests and a
+# local Docker bounded soak); not yet dispatched on GitHub Actions. See
+# docs/production/soak-and-connection-testing.md and
+# docs/production/soak-linux-results.md for local evidence and the remaining
+# clean 24h/72h requirement.
+
+on:
+  schedule:
+    # Sunday 04:47 UTC weekly.
+    - cron: "47 4 * * 0"
+  workflow_dispatch:
+    inputs:
+      duration:
+        description: "Bounded hold duration (s/m/h suffix; max 30m, default 10m)"
+        required: false
+        default: "10m"
+        type: string
+      idle_conns:
+        description: "Idle connections (0..1500; default 1000)"
+        required: false
+        default: "1000"
+        type: string
+      active_conns:
+        description: "Active read-only connections (0..128; default 64)"
+        required: false
+        default: "64"
+        type: string
+      sample_interval:
+        description: "CSV sample interval seconds (1..300; default 15)"
+        required: false
+        default: "15"
+        type: string
+      checkpoint_interval:
+        description: "Checkpoint interval seconds (10..1800; default 120)"
+        required: false
+        default: "120"
+        type: string
+      max_mb_per_conn:
+        description: "Analyzer --max-mb-per-conn threshold (default 1.0; do not raise to green)"
+        required: false
+        default: "1.0"
+        type: string
+      max_slope_mb_per_hour:
+        description: "Analyzer --max-slope-mb-per-hour threshold (default 1.0)"
+        required: false
+        default: "1.0"
+        type: string
+      enforce_thresholds:
+        description: "Fail the job on analyzer threshold failures (default false: report-only warning)"
+        required: false
+        default: false
+        type: boolean
+
+concurrency:
+  group: soak-ci-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  soak-offline:
+    name: soak offline self-tests (dry-run/status/collect/report)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Ensure shellcheck (preinstalled on ubuntu-24.04; apt fallback)
+        shell: bash
+        run: |
+          if ! command -v shellcheck >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y shellcheck
+          fi
+          shellcheck --version | head -n 2
+
+      - name: Validate soak scripts syntax and shellcheck
+        shell: bash
+        run: |
+          set -euo pipefail
+          for f in scripts/soak/*.sh; do bash -n "$f"; done
+          shellcheck -S warning scripts/soak/*.sh
+          PYTHONPYCACHEPREFIX="$(mktemp -d)" python3 -m py_compile scripts/soak/*.py
+
+      - name: Run soak analyzer and report self-tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 scripts/soak/soak_report.py --self-test
+          python3 scripts/soak/soak_ci_report.py --self-test
+
+      - name: Run soak_long/linux_container_soak offline tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash scripts/soak/test_soak_long.sh
+
+  build-artifact:
+    name: build fast-profile artifact (binaries + share tree)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@1.96.0
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: soak-ci
+
+      - name: System dependencies (build-essential, pkg-config, libre2-dev, system OpenSSL)
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential pkg-config libre2-dev libssl-dev
+
+      - name: Build pgrust binaries (fast-profile, default features)
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo build --locked --profile fast-profile -p main_main -p initdb -p psql
+
+      - name: Stage artifact (bin/ + share/ layout expected by linux_container_soak.sh)
+        shell: bash
+        run: |
+          set -euo pipefail
+          built="target/fast-profile"
+          stage="$RUNNER_TEMP/pgrust-soak-artifact"
+          rm -rf "$stage"
+          mkdir -p "$stage/bin"
+          for bin in postgres initdb psql; do
+            test -x "$built/$bin"
+            cp "$built/$bin" "$stage/bin/$bin"
+          done
+          test -f "$built/share/postgres.bki"
+          cp -a "$built/share" "$stage/bin/share"
+          "$stage/bin/postgres" --version
+          "$stage/bin/initdb" --version
+          "$stage/bin/psql" --version
+          test -f "$stage/bin/share/postgres.bki"
+          test -d "$stage/bin/share/timezone"
+          (cd "$stage/bin" && sha256sum postgres initdb psql > SHA256SUMS)
+          chmod -R a+rX "$stage"
+          chmod a+rx "$stage/bin/postgres" "$stage/bin/initdb" "$stage/bin/psql"
+
+      - name: Upload fast-profile artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: pgrust-soak-binary
+          path: ${{ runner.temp }}/pgrust-soak-artifact
+          if-no-files-found: error
+          retention-days: 7
+
+  bounded-soak:
+    name: bounded container soak (1k idle + 64 active, 10m default, NOT 24h)
+    needs: build-artifact
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      SOAK_DURATION: ${{ github.event.inputs.duration || '10m' }}
+      SOAK_IDLE_CONNS: ${{ github.event.inputs.idle_conns || '1000' }}
+      SOAK_ACTIVE_CONNS: ${{ github.event.inputs.active_conns || '64' }}
+      SOAK_SAMPLE_INTERVAL: ${{ github.event.inputs.sample_interval || '15' }}
+      SOAK_CHECKPOINT_INTERVAL: ${{ github.event.inputs.checkpoint_interval || '120' }}
+      SOAK_MAX_MB_PER_CONN: ${{ github.event.inputs.max_mb_per_conn || '1.0' }}
+      SOAK_MAX_SLOPE_MB_PER_HOUR: ${{ github.event.inputs.max_slope_mb_per_hour || '1.0' }}
+      SOAK_ENFORCE_THRESHOLDS: ${{ github.event.inputs.enforce_thresholds || 'false' }}
+      SOAK_CONTAINER_TIMEOUT_SECONDS: "1500"
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: pgrust-soak-binary
+          path: ${{ runner.temp }}/pgrust-soak-artifact
+
+      - name: Validate bounded inputs and prepare artifact/output dirs
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import os
+          import re
+          import sys
+
+          def fail(msg):
+              print(f"ERROR: {msg}", file=sys.stderr)
+              sys.exit(1)
+
+          def duration(raw, name):
+              match = re.fullmatch(r"([0-9]+)([smhdSMHD])?", raw.strip())
+              if not match:
+                  fail(f"{name} must be integer seconds or s/m/h/d: {raw!r}")
+              mult = {"s": 1, "m": 60, "h": 3600, "d": 86400}.get(
+                  (match.group(2) or "s").lower(), 1)
+              return int(match.group(1)) * mult
+
+          duration_s = duration(os.environ["SOAK_DURATION"], "duration")
+          if not 1 <= duration_s <= 1800:
+              fail(f"duration must be <= 30m (1800s), got {duration_s}s")
+          try:
+              idle = int(os.environ["SOAK_IDLE_CONNS"])
+              active = int(os.environ["SOAK_ACTIVE_CONNS"])
+              sample = int(os.environ["SOAK_SAMPLE_INTERVAL"])
+              checkpoint = int(os.environ["SOAK_CHECKPOINT_INTERVAL"])
+          except ValueError as exc:
+              fail(f"connection/sample/checkpoint inputs must be integers: {exc}")
+          if not 0 <= idle <= 1500:
+              fail(f"idle_conns must be 0..1500, got {idle}")
+          if not 0 <= active <= 128:
+              fail(f"active_conns must be 0..128, got {active}")
+          if idle + active <= 0 or idle + active > 1500:
+              fail(f"idle+active must be 1..1500, got {idle + active}")
+          if not 1 <= sample <= 300:
+              fail(f"sample_interval must be 1..300, got {sample}")
+          if not 10 <= checkpoint <= 1800:
+              fail(f"checkpoint_interval must be 10..1800, got {checkpoint}")
+          if checkpoint < sample:
+              fail(f"checkpoint_interval ({checkpoint}) must be >= sample_interval ({sample})")
+          try:
+              max_mb = float(os.environ["SOAK_MAX_MB_PER_CONN"])
+              max_slope = float(os.environ["SOAK_MAX_SLOPE_MB_PER_HOUR"])
+          except ValueError as exc:
+              fail(f"threshold inputs must be numeric: {exc}")
+          if not max_mb > 0 or not max_slope >= 0:
+              fail(f"invalid thresholds: max_mb={max_mb} max_slope={max_slope}")
+          enforce = os.environ["SOAK_ENFORCE_THRESHOLDS"].strip().lower()
+          if enforce not in ("true", "false", "1", "0", "yes", "no"):
+              fail(f"enforce_thresholds must be boolean-like, got {enforce!r}")
+          timeout_s = int(os.environ["SOAK_CONTAINER_TIMEOUT_SECONDS"])
+          if timeout_s < duration_s + 180 or timeout_s > 2400:
+              fail(f"container timeout {timeout_s}s must cover duration+180s and be <=2400s")
+          print(f"validated: duration={duration_s}s idle={idle} active={active} "
+                f"sample={sample}s checkpoint={checkpoint}s "
+                f"max_mb={max_mb} max_slope={max_slope} enforce={enforce} timeout={timeout_s}s")
+          PY
+          art="$RUNNER_TEMP/pgrust-soak-artifact"
+          out="$RUNNER_TEMP/soak-out"
+          test -x "$art/bin/postgres" || { ls -la "$art"; exit 1; }
+          test -x "$art/bin/initdb"
+          test -x "$art/bin/psql"
+          test -f "$art/bin/share/postgres.bki"
+          chmod -R a+rX "$art"
+          chmod a+rx "$art/bin/postgres" "$art/bin/initdb" "$art/bin/psql"
+          rm -rf "$out"
+          mkdir -p "$out"
+          chmod 0777 "$out"
+          docker pull postgres:18
+
+      - name: Dry-run launcher plan (no files written, no server started)
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash scripts/soak/linux_container_soak.sh --dry-run \
+            --run-dir "$RUNNER_TEMP/soak-out/run" \
+            --artifact-dir "$RUNNER_TEMP/pgrust-soak-artifact" \
+            --repo-dir "$GITHUB_WORKSPACE" \
+            --duration "$SOAK_DURATION" \
+            --idle-conns "$SOAK_IDLE_CONNS" \
+            --active-conns "$SOAK_ACTIVE_CONNS" \
+            --ramp-steps 4 --ramp-interval 5 \
+            --sample-interval "$SOAK_SAMPLE_INTERVAL" \
+            --checkpoint-interval "$SOAK_CHECKPOINT_INTERVAL" \
+            -- --max-mb-per-conn "$SOAK_MAX_MB_PER_CONN" \
+               --max-slope-mb-per-hour "$SOAK_MAX_SLOPE_MB_PER_HOUR"
+
+      - name: Run bounded soak in disposable postgres:18 container
+        shell: bash
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/soak-out"
+          art="$RUNNER_TEMP/pgrust-soak-artifact"
+          set +e
+          timeout --signal=TERM --kill-after=30s "${SOAK_CONTAINER_TIMEOUT_SECONDS}s" \
+            docker run --rm --name pgrust-soak-ci \
+              --ulimit nofile=1048576:1048576 \
+              --sysctl net.core.somaxconn=8192 \
+              --sysctl net.ipv4.tcp_max_syn_backlog=8192 \
+              --sysctl "net.ipv4.ip_local_port_range=10000 65000" \
+              -e SOAK_COMMIT="${GITHUB_SHA:0:12}" \
+              -v "$GITHUB_WORKSPACE:/repo:ro" \
+              -v "$art:/artifacts:ro" \
+              -v "$out:/out:rw" \
+              -w /repo \
+              postgres:18 \
+              bash -c '
+                set -euo pipefail
+                export DEBIAN_FRONTEND=noninteractive
+                apt-get update -qq
+                apt-get install -y -qq --no-install-recommends python3 >/dev/null
+                exec /usr/sbin/runuser -u postgres -- \
+                  bash /repo/scripts/soak/linux_container_soak.sh \
+                    --run-dir /out/run --artifact-dir /artifacts --repo-dir /repo \
+                    --duration "$1" --idle-conns "$2" --active-conns "$3" \
+                    --ramp-steps 4 --ramp-interval 5 \
+                    --sample-interval "$4" --checkpoint-interval "$5" \
+                    -- --max-mb-per-conn "$6" --max-slope-mb-per-hour "$7"
+              ' _ "$SOAK_DURATION" "$SOAK_IDLE_CONNS" "$SOAK_ACTIVE_CONNS" \
+                  "$SOAK_SAMPLE_INTERVAL" "$SOAK_CHECKPOINT_INTERVAL" \
+                  "$SOAK_MAX_MB_PER_CONN" "$SOAK_MAX_SLOPE_MB_PER_HOUR" \
+              > "$out/container.log" 2>&1
+          rc=$?
+          set -e
+          docker rm -f pgrust-soak-ci >/dev/null 2>&1 || true
+          printf '%s\n' "$rc" > "$out/container-rc.txt"
+          tail -n 200 "$out/container.log" || true
+          echo "container_rc=$rc"
+          if [ "$rc" -ne 0 ] && [ "$rc" -ne 1 ]; then
+            echo "::warning title=Bounded soak container exited rc=$rc::Report step will fail closed with artifacts."
+          fi
+
+      - name: Evaluate bounded soak and publish report
+        if: always()
+        shell: bash
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/soak-out"
+          enforce=()
+          case "$(printf '%s' "$SOAK_ENFORCE_THRESHOLDS" | tr '[:upper:]' '[:lower:]')" in
+            true|1|yes) enforce=(--enforce-thresholds) ;;
+          esac
+          rc_arg=()
+          if [ -f "$out/container-rc.txt" ]; then
+            rc_arg=(--container-rc "$(cat "$out/container-rc.txt")")
+          fi
+          set +e
+          python3 scripts/soak/soak_ci_report.py \
+            --run-dir "$out/run" \
+            --markdown "$out/soak-report.md" \
+            --json "$out/soak-report.json" \
+            "${enforce[@]}" "${rc_arg[@]}" > "$out/soak-report.stdout.txt" 2>&1
+          report_rc=$?
+          set -e
+          cat "$out/soak-report.stdout.txt" || true
+          if [ -f "$out/soak-report.md" ]; then
+            cat "$out/soak-report.md" >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "::error title=Bounded soak report missing::soak_ci_report.py exited $report_rc without writing $out/soak-report.md"
+          fi
+          echo "soak_ci_report_rc=$report_rc"
+          exit "$report_rc"
+
+      - name: Cleanup disposable container
+        if: always()
+        shell: bash
+        run: docker rm -f pgrust-soak-ci >/dev/null 2>&1 || true
+
+      - name: Upload soak report and run artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: soak-report
+          path: |
+            ${{ runner.temp }}/soak-out/soak-report.md
+            ${{ runner.temp }}/soak-out/soak-report.json
+            ${{ runner.temp }}/soak-out/soak-report.stdout.txt
+            ${{ runner.temp }}/soak-out/container.log
+            ${{ runner.temp }}/soak-out/container-rc.txt
+            ${{ runner.temp }}/soak-out/run/container-meta.json
+            ${{ runner.temp }}/soak-out/run/initdb.log
+            ${{ runner.temp }}/soak-out/run/server.log
+            ${{ runner.temp }}/soak-out/run/server-stop.log
+            ${{ runner.temp }}/soak-out/run/soak-driver.stdout.log
+            ${{ runner.temp }}/soak-out/run/soak/samples.csv
+            ${{ runner.temp }}/soak-out/run/soak/summary.json
+            ${{ runner.temp }}/soak-out/run/soak/run-meta.json
+            ${{ runner.temp }}/soak-out/run/soak/long-soak-meta.json
+            ${{ runner.temp }}/soak-out/run/soak/long-soak-command.txt
+            ${{ runner.temp }}/soak-out/run/soak/soak-long.driver.log
+            ${{ runner.temp }}/soak-out/run/soak/checkpoints/checkpoints.log
+            ${{ runner.temp }}/soak-out/run/soak/checkpoints/latest.json
+            ${{ runner.temp }}/soak-out/run/soak/checkpoints/latest.txt
+            ${{ runner.temp }}/soak-out/run/soak/checkpoints/checkpoint-*.json
+          if-no-files-found: warn
+          retention-days: 14

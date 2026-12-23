@@ -410,6 +410,52 @@ try:
 except OSError:
     pass
 data["nproc"] = os.cpu_count()
+
+
+def read_json(path):
+    try:
+        with open(path, "r", encoding="utf-8") as handle:
+            value = json.load(handle)
+        return value if isinstance(value, dict) else None
+    except (OSError, ValueError):
+        return None
+
+
+run_dir = data.get("run_dir", "")
+soak_dir = os.path.join(run_dir, "soak")
+summary = read_json(os.path.join(soak_dir, "summary.json"))
+if summary is not None:
+    rss = summary.get("rss") or {}
+    checks = summary.get("checks") or []
+    data["soak_summary"] = {
+        "present": True,
+        "pass": summary.get("pass"),
+        "row_count": summary.get("row_count"),
+        "duration_s": summary.get("duration_s"),
+        "mb_per_conn": rss.get("mb_per_conn"),
+        "mb_per_conn_peak": rss.get("mb_per_conn_peak"),
+        "steady_mb": rss.get("steady_mb"),
+        "peak_mb": rss.get("peak_mb"),
+        "slope_mb_per_hour": rss.get("slope_mb_per_hour"),
+        "slope_r2": rss.get("slope_r2"),
+        "errors": summary.get("errors"),
+        "thresholds": summary.get("thresholds"),
+        "failed_checks": [
+            check.get("name") for check in checks
+            if isinstance(check, dict) and not check.get("passed")
+        ],
+    }
+else:
+    data["soak_summary"] = {"present": False}
+long_meta = read_json(os.path.join(soak_dir, "long-soak-meta.json"))
+if long_meta is not None:
+    data["long_soak_meta"] = {
+        "status": long_meta.get("status"),
+        "driver_rc": long_meta.get("driver_rc"),
+        "summary_file": long_meta.get("summary_file"),
+        "checkpoints_written": long_meta.get("checkpoints_written"),
+        "elapsed_s": long_meta.get("elapsed_s"),
+    }
 with open(out, "w", encoding="utf-8") as handle:
     json.dump(data, handle, indent=2, sort_keys=True)
     handle.write("\n")
@@ -422,22 +468,52 @@ cleanup() {
     local rc=$?
     trap - EXIT TERM INT HUP
     set +e
+    local own_pids=()
+    local pid pids pattern i any stop_status="none_running"
     if [ -n "$SERVER_PID" ] && kill -0 "$SERVER_PID" 2>/dev/null; then
-        kill -TERM "$SERVER_PID" 2>/dev/null || true
-        local i=0
+        own_pids+=("$SERVER_PID")
+    fi
+    # Stop only the cluster under this run dir (supervisor + server child).
+    # Never use a broad `pkill -x postgres`: a shared container or host may
+    # run other postgres instances that must not be touched.
+    if [ "$SERVER_STARTED" = "1" ] && [ -n "$DATA_DIR" ] && command -v pgrep >/dev/null 2>&1; then
+        pattern="postgres -D $DATA_DIR"
+        pids="$(pgrep -f "$pattern" 2>/dev/null || true)"
+        while IFS= read -r pid; do
+            [ -n "$pid" ] || continue
+            [ "$pid" = "$$" ] && continue
+            [ "$pid" = "$PPID" ] && continue
+            own_pids+=("$pid")
+        done <<< "$pids"
+    fi
+    if [ "${#own_pids[@]}" -gt 0 ]; then
+        stop_status="stopped"
+        for pid in "${own_pids[@]}"; do
+            kill -TERM "$pid" 2>/dev/null || true
+        done
+        i=0
         while [ "$i" -lt 40 ]; do
-            kill -0 "$SERVER_PID" 2>/dev/null || break
+            any=0
+            for pid in "${own_pids[@]}"; do
+                if kill -0 "$pid" 2>/dev/null; then
+                    any=1
+                    break
+                fi
+            done
+            [ "$any" = "0" ] && break
             sleep 0.25
             i=$((i + 1))
         done
-        kill -KILL "$SERVER_PID" 2>/dev/null || true
+        for pid in "${own_pids[@]}"; do
+            if kill -0 "$pid" 2>/dev/null; then
+                stop_status="forced_kill"
+                kill -KILL "$pid" 2>/dev/null || true
+            fi
+        done
     fi
-    pkill -TERM -x postgres 2>/dev/null || true
-    sleep 0.5
-    pkill -KILL -x postgres 2>/dev/null || true
     if [ "$SERVER_STARTED" = "1" ]; then
         {
-            echo "server_stopped_at=$(date -u +%Y-%m-%dT%H:%M:%SZ) cleanup_rc=$rc"
+            echo "server_stopped_at=$(date -u +%Y-%m-%dT%H:%M:%SZ) cleanup_rc=$rc stop_status=$stop_status signaled_pids=${#own_pids[@]}"
             if [ -f "$SERVER_LOG" ]; then
                 wc -l "$SERVER_LOG" 2>/dev/null || true
             fi

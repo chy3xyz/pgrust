@@ -4,9 +4,11 @@
 #
 # Covers --help/--dry-run side-effect freedom, --status cadence/delta
 # reporting, offline --collect (PASS, honest FAIL, refusal while running,
-# --force, missing samples), long-soak-meta fallback, and linux_container_soak
-# --status/--collect delegation. Uses temporary directories and synthetic CSV
-# rows only; no server, connection, or Docker image is required.
+# --force, missing samples), long-soak-meta fallback, linux_container_soak
+# --status/--collect delegation, interrupted/early-abort wrapper cleanup,
+# and soak_ci_report.py gate/threshold policy reporting. Uses temporary
+# directories and synthetic CSV rows only; no server, connection, or Docker
+# image is required.
 #
 # Bash 3.2 compatible. Requires python3 (used by soak_long/soak_report and to
 # assert summary JSON fields).
@@ -18,6 +20,7 @@ REPO_ROOT=$(cd -- "$SCRIPT_DIR/../.." && pwd -P)
 SOAK_LONG="$SCRIPT_DIR/soak_long.sh"
 CONTAINER_SOAK="$SCRIPT_DIR/linux_container_soak.sh"
 REPORT="$SCRIPT_DIR/soak_report.py"
+CI_REPORT="$SCRIPT_DIR/soak_ci_report.py"
 
 usage() {
     cat <<'EOF'
@@ -45,7 +48,7 @@ if ! command -v python3 >/dev/null 2>&1; then
     exit 1
 fi
 
-for f in "$SOAK_LONG" "$CONTAINER_SOAK" "$REPORT"; do
+for f in "$SOAK_LONG" "$CONTAINER_SOAK" "$REPORT" "$CI_REPORT"; do
     if [ ! -f "$f" ]; then
         printf '%s: error: missing script: %s\n' "$SCRIPT_NAME" "$f" >&2
         exit 1
@@ -448,6 +451,271 @@ make_meta "$FAIL_FWD" completed 0
 make_samples_fail "$FAIL_FWD"
 run_capture bash "$CONTAINER_SOAK" --collect --repo-dir "$REPO_ROOT" --run-dir "$FAIL_ROOT"
 check_rc 1 "linux_container_soak --collect propagates honest FAIL rc"
+
+
+# --- 9. Early driver abort preserves log/meta and exit code ---------------
+wait_for_file() {
+    local file="$1" i=0
+    while [ ! -e "$file" ] && [ "$i" -lt 100 ]; do
+        sleep 0.1
+        i=$((i + 1))
+    done
+    [ -e "$file" ]
+}
+
+make_stub_repo() {
+    local repo="$1" body="$2"
+    mkdir -p "$repo/scripts/soak"
+    cp "$SOAK_LONG" "$REPORT" "$CI_REPORT" "$repo/scripts/soak/"
+    cat > "$repo/scripts/soak/connection_soak.sh" <<EOF
+#!/usr/bin/env bash
+set -u
+out=""
+prev=""
+for a in "\$@"; do
+    if [ "\$prev" = "--output-dir" ]; then out="\$a"; fi
+    prev="\$a"
+done
+$body
+EOF
+    chmod +x "$repo/scripts/soak/connection_soak.sh"
+}
+
+ABORT_REPO="$TMPROOT/abort-repo"
+make_stub_repo "$ABORT_REPO" 'echo "stub driver failing before samples"; exit 3'
+ABORT_OUT="$TMPROOT/abort-out"
+run_capture bash "$ABORT_REPO/scripts/soak/soak_long.sh" \
+    --output-dir "$ABORT_OUT" --duration 5s --idle-conns 1 \
+    --sample-interval 1 --checkpoint-interval 2
+check_rc 3 "soak_long propagates early driver failure rc=3"
+if [ -f "$ABORT_OUT/soak-long.driver.log" ]; then
+    ok "soak_long preserves driver log on early abort"
+else
+    not_ok "soak_long lost driver log on early abort"
+fi
+check_contains "$ABORT_OUT/soak-long.driver.log" "stub driver failing before samples" "early-abort driver log has failure output"
+if [ -f "$ABORT_OUT/long-soak-meta.json" ] && python3 - "$ABORT_OUT/long-soak-meta.json" <<'PY'
+import json
+import sys
+with open(sys.argv[1], "r", encoding="utf-8") as handle:
+    meta = json.load(handle)
+assert meta.get("status") == "aborted", meta
+assert meta.get("driver_rc") == 3, meta
+assert meta.get("summary_file") == "none", meta
+PY
+then
+    ok "early abort records long-soak-meta status=aborted driver_rc=3"
+else
+    not_ok "early abort metadata missing/incorrect"
+fi
+if [ ! -e "$ABORT_OUT/summary.json" ] && [ ! -e "$ABORT_OUT/summary.partial.json" ]; then
+    ok "early abort does not fabricate summary.json"
+else
+    not_ok "early abort fabricated a summary file"
+fi
+
+# --- 10. Interrupted run: TERM forwarding, partial summary, rc=143 --------
+# The stub body intentionally contains literal "$out" expansions for the
+# generated stub script.
+# shellcheck disable=SC2016
+STUB_BODY='mkdir -p "$out"
+printf "%s\\n" "'"$CSV_HEADER"'" > "$out/samples.csv"
+printf "%s\\n" "t,1000,0,baseline,1,0,1,1,102400,100000,10,1,0,1,0,0,0,0,0" >> "$out/samples.csv"
+printf "%s\\n" "t,1001,1,hold,1,0,1,1,153600,150000,10,1,0,1,0,0,0,0,0" >> "$out/samples.csv"
+trap "exit 143" TERM
+while true; do sleep 1; done'
+INT_REPO="$TMPROOT/int-repo"
+make_stub_repo "$INT_REPO" "$STUB_BODY"
+INT_OUT="$TMPROOT/int-out"
+set +e
+SOAK_LONG_KILL_GRACE_SECONDS=5 bash "$INT_REPO/scripts/soak/soak_long.sh" \
+    --output-dir "$INT_OUT" --duration 60s --idle-conns 1 \
+    --sample-interval 1 --checkpoint-interval 5 >"$OUT" 2>"$ERR" &
+INT_PID=$!
+set -e
+if ! wait_for_file "$INT_OUT/long-soak-meta.json"; then
+    not_ok "interrupted run never wrote long-soak-meta.json"
+fi
+kill -TERM "$INT_PID" 2>/dev/null || true
+set +e
+wait "$INT_PID" 2>/dev/null
+RC=$?
+set -e
+check_rc 143 "soak_long exits 143 after TERM"
+if [ -f "$INT_OUT/summary.partial.json" ]; then
+    ok "interrupted run writes summary.partial.json"
+else
+    not_ok "interrupted run missing summary.partial.json"
+fi
+if python3 - "$INT_OUT/long-soak-meta.json" <<'PY'
+import json
+import sys
+with open(sys.argv[1], "r", encoding="utf-8") as handle:
+    meta = json.load(handle)
+assert meta.get("status") == "interrupted", meta
+assert meta.get("interrupted_signal") == "TERM", meta
+assert meta.get("driver_rc") == 143, meta
+PY
+then
+    ok "interrupted run records status=interrupted and signal"
+else
+    not_ok "interrupted run metadata incorrect"
+fi
+check_contains "$ERR" "received SIGTERM; stopping driver" "soak_long logs signal forwarding"
+if [ ! -e "$INT_OUT/soak-long.pid" ]; then
+    ok "interrupted run removes soak-long.pid on cleanup"
+else
+    not_ok "interrupted run left soak-long.pid behind"
+fi
+
+# --- 11. Stuck driver escalation: TERM -> KILL after grace ----------------
+# shellcheck disable=SC2016
+KILL_BODY='mkdir -p "$out"
+printf "%s\\n" "'"$CSV_HEADER"'" > "$out/samples.csv"
+printf "%s\\n" "t,1000,0,baseline,1,0,1,1,102400,100000,10,1,0,1,0,0,0,0,0" >> "$out/samples.csv"
+printf "%s\\n" "t,1001,1,hold,1,0,1,1,153600,150000,10,1,0,1,0,0,0,0,0" >> "$out/samples.csv"
+trap "" TERM
+while true; do sleep 1; done'
+KILL_REPO="$TMPROOT/kill-repo"
+make_stub_repo "$KILL_REPO" "$KILL_BODY"
+KILL_OUT="$TMPROOT/kill-out"
+set +e
+SOAK_LONG_KILL_GRACE_SECONDS=1 bash "$KILL_REPO/scripts/soak/soak_long.sh" \
+    --output-dir "$KILL_OUT" --duration 60s --idle-conns 1 \
+    --sample-interval 1 --checkpoint-interval 5 >"$OUT" 2>"$ERR" &
+KILL_PID=$!
+set -e
+if ! wait_for_file "$KILL_OUT/long-soak-meta.json"; then
+    not_ok "stuck-driver test never wrote long-soak-meta.json"
+fi
+kill -TERM "$KILL_PID" 2>/dev/null || true
+set +e
+wait "$KILL_PID" 2>/dev/null
+RC=$?
+set -e
+check_rc 143 "soak_long escalates stuck driver and exits 143"
+check_contains "$ERR" "sending SIGKILL" "soak_long logs SIGKILL escalation"
+if python3 - "$KILL_OUT/long-soak-meta.json" <<'PY'
+import json
+import sys
+with open(sys.argv[1], "r", encoding="utf-8") as handle:
+    meta = json.load(handle)
+assert meta.get("status") == "interrupted", meta
+PY
+then
+    ok "stuck-driver run records interrupted status"
+else
+    not_ok "stuck-driver metadata incorrect"
+fi
+
+# --- 12. soak_ci_report.py gate, threshold policy, cadence ---------------
+CI_PASS_ROOT="$TMPROOT/ci-pass"
+CI_PASS="$CI_PASS_ROOT/run"
+make_meta "$CI_PASS/soak" completed 0
+make_samples_stable "$CI_PASS/soak" 0
+python3 - "$CI_PASS/soak/long-soak-meta.json" <<'PY'
+import json
+import sys
+path = sys.argv[1]
+with open(path, "r", encoding="utf-8") as handle:
+    meta = json.load(handle)
+meta["duration_requested_s"] = 90
+meta["elapsed_s"] = 100
+meta["driver_rc"] = 0
+with open(path, "w", encoding="utf-8") as handle:
+    json.dump(meta, handle)
+PY
+run_capture bash "$SOAK_LONG" --collect --output-dir "$CI_PASS/soak"
+check_rc 0 "prepare ci-pass summary via collect"
+cat > "$CI_PASS/container-meta.json" <<'EOF'
+{"status": "completed", "soak_rc": 0, "commit": "testcommit"}
+EOF
+printf '0\n' > "$CI_PASS/container-rc.txt"
+run_capture python3 "$CI_REPORT" --run-dir "$CI_PASS" \
+    --markdown "$TMPROOT/ci-pass.md" --json "$TMPROOT/ci-pass.json"
+check_rc 0 "soak_ci_report passes stable bounded run"
+check_contains "$TMPROOT/ci-pass.md" "NOT a 24h/72h replacement" "ci report includes 24h caveat"
+check_contains "$TMPROOT/ci-pass.md" "## Gate: PASS" "ci report markdown says PASS"
+if python3 - "$TMPROOT/ci-pass.json" <<'PY'
+import json
+import sys
+with open(sys.argv[1], "r", encoding="utf-8") as handle:
+    report = json.load(handle)
+assert report["gate"]["passed"] is True, report["gate"]
+assert report["gate"]["threshold_pass"] is True, report["gate"]
+assert report["policy"]["threshold_policy"] == "report-only", report["policy"]
+assert report["cadence"]["missed_intervals"] == 0, report["cadence"]
+PY
+then
+    ok "ci report JSON records pass and clean cadence"
+else
+    not_ok "ci report JSON pass assertions failed"
+fi
+
+CI_FAIL_ROOT="$TMPROOT/ci-fail"
+CI_FAIL="$CI_FAIL_ROOT/run"
+make_meta "$CI_FAIL/soak" completed 0
+make_samples_fail "$CI_FAIL/soak"
+python3 - "$CI_FAIL/soak/long-soak-meta.json" <<'PY'
+import json
+import sys
+path = sys.argv[1]
+with open(path, "r", encoding="utf-8") as handle:
+    meta = json.load(handle)
+meta["duration_requested_s"] = 90
+meta["elapsed_s"] = 100
+meta["driver_rc"] = 1
+with open(path, "w", encoding="utf-8") as handle:
+    json.dump(meta, handle)
+PY
+run_capture bash "$SOAK_LONG" --collect --output-dir "$CI_FAIL/soak"
+check_rc 1 "prepare ci-fail summary via honest threshold FAIL"
+cat > "$CI_FAIL/container-meta.json" <<'EOF'
+{"status": "completed", "soak_rc": 1, "commit": "testcommit"}
+EOF
+printf '1\n' > "$CI_FAIL/container-rc.txt"
+run_capture python3 "$CI_REPORT" --run-dir "$CI_FAIL" --markdown "$TMPROOT/ci-fail.md"
+check_rc 0 "soak_ci_report report-only policy passes honest threshold FAIL"
+check_contains "$TMPROOT/ci-fail.md" "honest threshold/check failure" "ci report marks honest threshold FAIL"
+check_contains "$TMPROOT/ci-fail.md" "not** a green memory/slope result" "ci report warns report-only is not green memory evidence"
+run_capture python3 "$CI_REPORT" --run-dir "$CI_FAIL" --enforce-thresholds
+check_rc 1 "soak_ci_report --enforce-thresholds fails honest threshold FAIL"
+check_contains "$OUT" "## Gate: FAIL" "enforced threshold report says FAIL"
+
+CI_GAP_ROOT="$TMPROOT/ci-gap"
+CI_GAP="$CI_GAP_ROOT/run"
+make_meta "$CI_GAP/soak" completed 0
+make_samples_stable "$CI_GAP/soak" 1
+python3 - "$CI_GAP/soak/long-soak-meta.json" <<'PY'
+import json
+import sys
+path = sys.argv[1]
+with open(path, "r", encoding="utf-8") as handle:
+    meta = json.load(handle)
+meta["duration_requested_s"] = 90
+meta["elapsed_s"] = 220
+meta["driver_rc"] = 0
+with open(path, "w", encoding="utf-8") as handle:
+    json.dump(meta, handle)
+PY
+run_capture bash "$SOAK_LONG" --collect --output-dir "$CI_GAP/soak"
+check_rc 0 "prepare ci-gap summary"
+cat > "$CI_GAP/container-meta.json" <<'EOF'
+{"status": "completed", "soak_rc": 0, "commit": "testcommit"}
+EOF
+printf '0\n' > "$CI_GAP/container-rc.txt"
+run_capture python3 "$CI_REPORT" --run-dir "$CI_GAP"
+check_rc 1 "soak_ci_report fails sample cadence gap"
+check_contains "$OUT" "sample_cadence" "cadence failure is named in report"
+
+CI_MISSING="$TMPROOT/ci-missing/run"
+mkdir -p "$CI_MISSING"
+run_capture python3 "$CI_REPORT" --run-dir "$CI_MISSING"
+check_rc 1 "soak_ci_report fails closed on missing artifacts"
+check_contains "$OUT" "artifacts_present" "missing-artifacts failure is named in report"
+
+run_capture python3 "$CI_REPORT" --run-dir "$TMPROOT/does-not-exist"
+check_rc 2 "soak_ci_report rejects missing run dir with rc=2"
 
 printf '%s: %d passed, %d failed\n' "$SCRIPT_NAME" "$PASS" "$FAIL"
 if [ "$FAIL" -ne 0 ]; then

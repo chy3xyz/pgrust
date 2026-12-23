@@ -541,6 +541,7 @@ collect_server_pids() {
             *connection_soak.sh*) continue ;;
             *soak_long.sh*) continue ;;
             *linux_container_soak.sh*) continue ;;
+            *--pgrep-pattern*) continue ;;
             *"/pgbench "*|"pgbench "*|*"/psql "*|"psql "*) continue ;;
             pgrep[[:space:]]*|*/pgrep[[:space:]]*|ps[[:space:]]*|*/ps[[:space:]]*) continue ;;
         esac
