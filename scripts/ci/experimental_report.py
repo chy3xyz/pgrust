@@ -1810,6 +1810,151 @@ def render_ha_multicontainer(report, path):
           and blocked.get("local_only_row") == 902
           and blocked.get("local_commit_after_partition") is True,
           "HA multi-container blocked_sync characterization invalid: %r" % blocked)
+    st = report.get("syncrep_timeout")
+    check(isinstance(st, dict), "HA multi-container syncrep_timeout block must be an object")
+    if not isinstance(st, dict):
+        st = {}
+    check(st.get("status") == "PASS",
+          "HA multi-container syncrep_timeout.status must be PASS, got %r" % st.get("status"))
+    scenario = str(st.get("scenario", "")).lower()
+    check("sync" in scenario and "timeout" in scenario and "cancel" in scenario,
+          "HA multi-container syncrep_timeout.scenario must cite sync timeout/cancel: %r"
+          % st.get("scenario"))
+    check(st.get("standby_partitioned") is True,
+          "HA multi-container syncrep_timeout must record standby_partitioned=true")
+    check(isinstance(st.get("standby_container"), str) and st.get("standby_container"),
+          "HA multi-container syncrep_timeout.standby_container must be non-empty")
+    check(st.get("c_contract_verified") is True,
+          "HA multi-container syncrep_timeout must record c_contract_verified=true")
+    check(st.get("statement_timeout_commit_ignored") is True,
+          "HA multi-container syncrep_timeout must record statement_timeout_commit_ignored=true")
+    nsc = st.get("normal_sync_commit", {})
+    check(isinstance(nsc, dict), "HA multi-container syncrep_timeout.normal_sync_commit must be an object")
+    if not isinstance(nsc, dict):
+        nsc = {}
+    check(nsc.get("row") == 920 and nsc.get("statement_timeout_ms") == 500,
+          "HA multi-container syncrep_timeout normal commit row/timeout invalid: %r" % nsc)
+    observed = nsc.get("observed_ms")
+    check(isinstance(observed, int) and not isinstance(observed, bool)
+          and 1000 <= observed <= 10000,
+          "HA multi-container syncrep_timeout normal commit observed_ms must show timeout ignored (>1s): %r"
+          % observed)
+    check(nsc.get("timeout_ignored") is True and nsc.get("alive_after_1200ms") is True,
+          "HA multi-container syncrep_timeout normal commit must prove timeout ignored while blocked: %r"
+          % nsc)
+    check(nsc.get("wait_event") == "SyncRep",
+          "HA multi-container syncrep_timeout normal commit must wait on SyncRep: %r"
+          % nsc.get("wait_event"))
+    check(nsc.get("row_committed_before_release") is False,
+          "HA multi-container syncrep_timeout normal commit must not commit before release: %r"
+          % nsc.get("row_committed_before_release"))
+    check(nsc.get("release") == "pg_cancel_backend" and nsc.get("release_rc") == 0,
+          "HA multi-container syncrep_timeout normal commit release must be pg_cancel_backend rc=0: %r"
+          % nsc)
+    rel_ms = nsc.get("release_elapsed_ms")
+    check(isinstance(rel_ms, int) and not isinstance(rel_ms, bool) and 0 <= rel_ms <= 5000,
+          "HA multi-container syncrep_timeout normal commit release_elapsed_ms invalid: %r" % rel_ms)
+    check(nsc.get("warning") is True and nsc.get("local_commit") is True,
+          "HA multi-container syncrep_timeout normal commit cancel must warn + commit locally: %r"
+          % nsc)
+    cp = st.get("commit_prepared", {})
+    check(isinstance(cp, dict), "HA multi-container syncrep_timeout.commit_prepared must be an object")
+    if not isinstance(cp, dict):
+        cp = {}
+    iters = cp.get("iterations")
+    check(isinstance(iters, int) and not isinstance(iters, bool) and 5 <= iters <= 8,
+          "HA multi-container syncrep_timeout COMMIT PREPARED iterations must be 5..8, got %r"
+          % iters)
+    sav = cp.get("big_savepoints")
+    check(isinstance(sav, int) and not isinstance(sav, bool) and sav >= 4000,
+          "HA multi-container syncrep_timeout big_savepoints must be >=4000, got %r" % sav)
+    check(cp.get("statement_timeout_ms") == 1,
+          "HA multi-container syncrep_timeout COMMIT PREPARED statement_timeout_ms must be 1")
+    check(cp.get("all_rc_zero") is True and cp.get("all_warning") is True
+          and cp.get("all_local_commit") is True,
+          "HA multi-container syncrep_timeout COMMIT PREPARED iterations must all rc=0 warning+local commit: %r"
+          % cp)
+    check(cp.get("hang_detected") is False,
+          "HA multi-container syncrep_timeout must reject detected COMMIT PREPARED hang")
+    dmin, dmax = cp.get("duration_min_ms"), cp.get("duration_max_ms")
+    check(isinstance(dmin, int) and not isinstance(dmin, bool)
+          and isinstance(dmax, int) and not isinstance(dmax, bool)
+          and 0 < dmin <= dmax <= 2500,
+          "HA multi-container syncrep_timeout COMMIT PREPARED durations must be bounded 0<min<=max<=2500: %r/%r"
+          % (dmin, dmax))
+    check(cp.get("waiters_final") == 0 and cp.get("prepared_final") == 0,
+          "HA multi-container syncrep_timeout COMMIT PREPARED must leave waiters_final=0 prepared_final=0: %r"
+          % cp)
+    cp500 = cp.get("normal_500ms", {})
+    check(isinstance(cp500, dict), "HA multi-container syncrep_timeout commit_prepared.normal_500ms must be an object")
+    if not isinstance(cp500, dict):
+        cp500 = {}
+    e500 = cp500.get("elapsed_ms")
+    check(cp500.get("rc") == 0 and isinstance(e500, int) and not isinstance(e500, bool)
+          and 400 <= e500 <= 3000,
+          "HA multi-container syncrep_timeout COMMIT PREPARED 500ms rc/elapsed invalid: %r" % cp500)
+    check(cp500.get("warning") is True and cp500.get("local_commit") is True
+          and cp500.get("prepared_left") == 0,
+          "HA multi-container syncrep_timeout COMMIT PREPARED 500ms must warn+commit locally+consume prepared: %r"
+          % cp500)
+    cancel = st.get("cancel", {})
+    check(isinstance(cancel, dict), "HA multi-container syncrep_timeout.cancel must be an object")
+    if not isinstance(cancel, dict):
+        cancel = {}
+    ce = cancel.get("elapsed_ms")
+    check(cancel.get("row") == 927 and cancel.get("wait_event") == "SyncRep"
+          and cancel.get("rc") == 0 and isinstance(ce, int) and not isinstance(ce, bool)
+          and 0 <= ce <= 3000,
+          "HA multi-container syncrep_timeout.cancel row/wait/rc/elapsed invalid: %r" % cancel)
+    check(cancel.get("warning") is True and cancel.get("local_commit") is True,
+          "HA multi-container syncrep_timeout.cancel must warn+commit locally: %r" % cancel)
+    term = st.get("terminate", {})
+    check(isinstance(term, dict), "HA multi-container syncrep_timeout.terminate must be an object")
+    if not isinstance(term, dict):
+        term = {}
+    trc = term.get("rc")
+    te = term.get("elapsed_ms")
+    check(term.get("row") == 928 and term.get("wait_event") == "SyncRep"
+          and isinstance(trc, int) and not isinstance(trc, bool) and trc != 0
+          and isinstance(te, int) and not isinstance(te, bool) and 0 <= te <= 3000,
+          "HA multi-container syncrep_timeout.terminate row/wait/rc/elapsed invalid: %r" % term)
+    check(term.get("warning") is True and term.get("local_commit") is True
+          and term.get("backend_gone") is True and term.get("connection_lost") is True,
+          "HA multi-container syncrep_timeout.terminate must warn+local commit+backend gone+connection lost: %r"
+          % term)
+    disc = st.get("client_disconnect", {})
+    check(isinstance(disc, dict), "HA multi-container syncrep_timeout.client_disconnect must be an object")
+    if not isinstance(disc, dict):
+        disc = {}
+    check(disc.get("row") == 929 and disc.get("wait_event") == "SyncRep"
+          and disc.get("backend_still_waiting") is True
+          and disc.get("replicated_after_resume") is True,
+          "HA multi-container syncrep_timeout.client_disconnect invalid: %r" % disc)
+    check(st.get("primary_rows_before_resume") == 9
+          and st.get("standby_rows_before_resume") == 0,
+          "HA multi-container syncrep_timeout pre-resume local-only row state invalid: primary=%r standby=%r"
+          % (st.get("primary_rows_before_resume"), st.get("standby_rows_before_resume")))
+    check(st.get("restored") is True and st.get("replication_resumed") is True,
+          "HA multi-container syncrep_timeout must restore network and resume replication")
+    check(st.get("post_resume_sync_row") == 930 and st.get("post_resume_sync_ok") is True,
+          "HA multi-container syncrep_timeout must prove post-resume healthy sync row 930")
+    check(st.get("rows") == "920,921,922,923,924,925,926,927,928,929",
+          "HA multi-container syncrep_timeout rows changed: %r" % st.get("rows"))
+    rows_ck = str(st.get("rows_checksum", ""))
+    check(rows_ck.startswith("10:") and len(rows_ck) == 35
+          and all(c in "0123456789abcdef" for c in rows_ck[3:]),
+          "HA multi-container syncrep_timeout rows_checksum must be 10:<md5>: %r" % rows_ck)
+    pck = st.get("primary_checksum")
+    sck = st.get("standby_checksum")
+    check(isinstance(pck, str) and pck and pck == sck
+          and st.get("checksums_match") is True,
+          "HA multi-container syncrep_timeout primary/standby checksums must match: %r/%r"
+          % (pck, sck))
+    check(st.get("waiters_final") == 0 and st.get("prepared_final") == 0,
+          "HA multi-container syncrep_timeout final waiters/prepared must be 0: %r/%r"
+          % (st.get("waiters_final"), st.get("prepared_final")))
+    check(st.get("no_silent_sync_ack") is True,
+          "HA multi-container syncrep_timeout must prove no silent sync ack")
     nm = report.get("negative_minority", {})
     check(isinstance(nm, dict), "HA multi-container negative_minority must be an object")
     check(nm.get("injected") is True and bool(nm.get("scenario")),
@@ -1960,6 +2105,7 @@ def render_ha_multicontainer(report, path):
                  "positive_container_fence_promotion", "client_reconnect_retry",
                  "rebuild_rejoin_sync", "negative_minority_refusal",
                  "negative_fence_unconfirmed_refusal",
+                 "syncrep_timeout_semantics",
                  "ha_multicontainer_drill_complete"):
         check(step_status.get(name) == "PASS",
               "HA multi-container step %s must be PASS, got %r"
@@ -2007,6 +2153,19 @@ def render_ha_multicontainer(report, path):
              rejoin.get("received_tli"), rejoin.get("async_state"), rejoin.get("sync_state"),
              rejoin.get("new_sync_rows"), rejoin.get("final_checksum"),
              cleanup.get("performed")))
+    print("- SyncRep timeout/cancel (W186 C contract, single-host lab): normal commit statement_timeout=500ms ignored/blocked (observed_ms=%s wait_event=%s) then %s rc=%s; COMMIT PREPARED 500ms warning+local commit elapsed_ms=%s; big COMMIT PREPARED %sx%s savepoints statement_timeout=1ms rc_all_zero=%s warning=%s local=%s duration=%s..%s ms; cancel rc=%s warning=%s local=%s; terminate rc=%s warning=%s connection_lost=%s local=%s backend_gone=%s; client_disconnect backend_still_waiting=%s; pre-resume rows primary=%s standby=%s; restored=%s replication_resumed=%s post_resume_sync_ok=%s; rows_checksum=`%s` full checksum=`%s` matched=%s; waiters_final=%s prepared_final=%s; no_silent_sync_ack=%s."
+          % (nsc.get("observed_ms"), nsc.get("wait_event"), nsc.get("release"),
+             nsc.get("release_rc"), cp500.get("elapsed_ms"), iters, cp.get("big_savepoints"),
+             cp.get("all_rc_zero"), cp.get("all_warning"), cp.get("all_local_commit"),
+             cp.get("duration_min_ms"), cp.get("duration_max_ms"), cancel.get("rc"),
+             cancel.get("warning"), cancel.get("local_commit"), term.get("rc"),
+             term.get("warning"), term.get("connection_lost"), term.get("local_commit"),
+             term.get("backend_gone"), disc.get("backend_still_waiting"),
+             st.get("primary_rows_before_resume"), st.get("standby_rows_before_resume"),
+             st.get("restored"), st.get("replication_resumed"),
+             st.get("post_resume_sync_ok"), st.get("rows_checksum"), pck,
+             st.get("checksums_match"), st.get("waiters_final"), st.get("prepared_final"),
+             st.get("no_silent_sync_ack")))
 
 def render_netns_partition(report, path):
     # Fail-closed validation of the W167 experimental real kernel network

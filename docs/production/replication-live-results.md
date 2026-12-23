@@ -2107,6 +2107,88 @@ official tools from local `postgres:18` image (`psql 18.7`). Evidence:
   `synchronous_standby_names`), single-host Linux arm64 evidence only, no
   x86_64/release/hosted CI or multi-host network partition/soak.
 
+## W193 — SyncRep timeout/cancel semantics as repeatable multi-container HA drill gate (2026-12-24)
+
+Date: 2026-12-24. Host: macOS arm64 + Docker (linux/arm64, local `postgres:18` image, `psql 18.7`). Worktree branch `swarm/w193-syncrep-timeout-drill` based on main `371177bf51` (includes W186 `b22619a35f`); no pgrust Rust code changed. Fresh W186 Linux arm64 dist artifact tarball SHA-256 `b12554f36e31eac7dc7e67a443adfb1ad89707520bd70f551c28e49e46e97662` (`postgres` SHA-256 `c574af7fa7787aecd9fd0c0925f58c4c7847d279526d27240fb7148b007d99e7`). Evidence: `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w193-syncrep-timeout-drill/`.
+
+- **Repeatable gate stage:** `scripts/replication/ha_multicontainer_drill.sh` now
+  runs a tenth `syncrep_timeout_semantics` stage after rejoin and the negative
+  B/C scenarios (network already restored and sync standby streaming). It
+  prepares 6 two-phase transactions on the current primary while the sync
+  standby is connected (one normal prepared txn + `5x` prepared transactions
+  each with 8000 `SAVEPOINT`/`RELEASE SAVEPOINT` pairs), disconnects the
+  standby container (`docker network disconnect`) so SyncRep waits block, runs
+  a bounded C-contract matrix, reconnects the standby (`--alias primary`),
+  waits for sync reattachment/row catch-up, verifies checksums and a healthy
+  post-resume sync commit row 930, and cleans up. Every COMMIT PREPARED and
+  cancel/terminate client runs under a `timeout` guard (4s/3s/30s); the stage
+  fails closed on any hang, missing C warning/DETAIL, prepared leftover,
+  queued waiter, silent ack, or checksum mismatch.
+- **C-contract matrix observed (native PG18.7 reference from W186; fixed pgrust
+  artifact; all rows 920..929 local-only on primary and absent on the
+  partitioned standby before resume):**
+  - Normal sync commit row 920 with `SET statement_timeout='500ms'; SET
+    synchronous_commit=on; INSERT ...`: timeout ignored before commit (C
+    `finish_xact_command`), stayed blocked on `SyncRep` `observed_ms=1366`
+    (`> 1.2s`), `alive_after_1200ms=true`,
+    `row_committed_before_release=false`; released via `pg_cancel_backend`
+    `rc=0` in 53ms with the C WARNING `canceling wait for synchronous
+    replication due to user request` + DETAIL + local commit.
+  - `COMMIT PREPARED` row 921 with `statement_timeout='500ms'`: `rc=0`
+    `elapsed_ms=571`, C WARNING + DETAIL + `COMMIT PREPARED`, prepared state
+    consumed (`prepared_left=0`, waiters 0), local commit.
+  - Big `COMMIT PREPARED` rows 922..926 (`8000` savepoints,
+    `statement_timeout='1ms'`, repeated N=5): all `rc=0`, all emitted C
+    WARNING + DETAIL + `COMMIT PREPARED`, prompt durations `51..58 ms`
+    (`duration_min_ms=51`, `duration_max_ms=58`), `hang_detected=false`,
+    `waiters_final=0`, `prepared_final=0`, all 5 rows committed locally.
+  - `pg_cancel_backend` row 927: `wait_event=SyncRep`, `rc=0`
+    `elapsed_ms=63`, C WARNING + DETAIL + local commit.
+  - `pg_terminate_backend` row 928: `wait_event=SyncRep`, `rc=2`
+    `elapsed_ms=55`, C WARNING `canceling the wait for synchronous
+    replication and terminating connection due to administrator command` +
+    DETAIL + connection lost, local commit, `backend_gone=true`.
+  - Client disconnect row 929: killed client psql inside primary container;
+    backend remained `wait_event=SyncRep` (`backend_still_waiting=true`) and
+    committed/replicated only after standby resume
+    (`replicated_after_resume=true`).
+  - Before resume: `primary_rows_before_resume=9` (920..928),
+    `standby_rows_before_resume=0`; no silent sync ack. After reconnect: sync
+    standby reattached, rows 920..929 replicated, waiters drained, healthy sync
+    row 930 committed/replicated (`post_resume_sync_ok=true`), rows 920..929
+    checksum `10:fe4fcb72b2919deb7363f0e79e544b4e`, full-table checksum
+    `18:797825775d54c5b453bf260c8d792a04` identical primary=standby,
+    `waiters_final=0`, `prepared_final=0`.
+- **Report/validator/tests:** report adds top-level `syncrep_timeout` block
+  (`status`, `standby_partitioned`, `c_contract_verified`,
+  `statement_timeout_commit_ignored`, `normal_sync_commit`,
+  `commit_prepared` iterations/big_savepoints/durations/waiters_final/
+  prepared_final/normal_500ms, `cancel`, `terminate`, `client_disconnect`,
+  pre-resume row counts, restored/replication_resumed/post_resume_sync,
+  rows_checksum/primary_checksum/standby_checksum/checksums_match,
+  waiters_final/prepared_final, `no_silent_sync_ack`). Strict fail-closed
+  `scripts/ci/experimental_report.py ha-multicontainer` validation requires
+  the block and rejects hang/missing warning/nonzero waiters/prepared
+  leftovers/silent ack/checksum mismatch; old W181 reports lacking
+  `syncrep_timeout` are intentionally rejected (drill/report schema is
+  strict; synthetic fixture updated). Tests: `test_ha_multicontainer_report.py`
+  17 Python tests (+2), `test_replication_drills.sh` 114 passed/0 failed (+7),
+  `verify-all.sh` lane comments updated; no `.github/workflows` changes.
+- **Live full drill result:** `ha_multicontainer_drill.sh
+  --experimental-ha-multicontainer` on the W186 artifact PASS exit 0 in 32s
+  with all previous steps (initial lease, cluster sync acked, healthy
+  renewals, positive partition/fence/promote, client retry, rejoin, negative
+  B/C) plus `syncrep_timeout_semantics` PASS (6s); report validator PASS;
+  default cleanup removed containers/network/5 volumes (leftovers 0/0/0, no
+  host ports). Evidence
+  `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w193-syncrep-timeout-drill/`
+  (`report.json`, `drill-stdout.log`, `drill-stderr.log`,
+  `validator-summary.txt`, `validator-stderr.txt`, `README.md`).
+- **Remaining gaps:** same single Docker host/local bridge and single-host lab
+  scope as W181/W186; no x86_64/release/hosted CI or production HA; normal
+  synchronous commits still cannot be bounded by `statement_timeout` (C
+  semantics: use cancel/terminate/clear `synchronous_standby_names`).
+
 ## Related documents
 
 - `docs/runbooks/replication-failover.md`

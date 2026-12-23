@@ -45,7 +45,17 @@
 #      refuses with FENCE_UNCONFIRMED, performs no pg_promote, standby stays
 #      in recovery, timeline unchanged, old primary alive, no dual-writable
 #      accepted rows; restore network and verify replication resumes.
-#   7. Cleanup: remove drill containers, network, volumes and temp run dir on
+#   7. SyncRep timeout/cancel regression (W186 semantics, after network
+#      restore): standby container disconnected while the current primary
+#      runs a bounded C-contract matrix — normal sync commit with
+#      statement_timeout=500ms blocks (timeout ignored before commit) then
+#      cancels locally; COMMIT PREPARED with statement_timeout=500ms and
+#      5x(8000-savepoint, statement_timeout=1ms) emits the C WARNING and
+#      commits locally promptly (no hang, waiters=0, prepared consumed);
+#      pg_cancel_backend/pg_terminate_backend/client-disconnect warnings and
+#      local commit/backend behavior; all rows replicate and checksums match
+#      after the standby reconnects (no silent sync ack).
+#   8. Cleanup: remove drill containers, network, volumes and temp run dir on
 #      exit unless --keep; no published host ports.
 #
 # Honesty / scope:
@@ -281,6 +291,71 @@ POSITIVE_FENCE_COMPLETED_MS=0
 POSITIVE_PROMOTION_COMPLETED_MS=0
 FAILOVER_RTO_MS=0
 
+SYNCT_BG_PID=""
+SYNCT_STATUS="FAIL"
+SYNCT_PARTITIONED=0
+SYNCT_STANDBY_CONTAINER=""
+SYNCT_C_CONTRACT_VERIFIED=0
+SYNCT_STATEMENT_TIMEOUT_COMMIT_IGNORED=0
+SYNCT_NORMAL_ROW=920
+SYNCT_NORMAL_OBSERVED_MS=0
+SYNCT_NORMAL_ALIVE=0
+SYNCT_NORMAL_WAIT_EVENT=""
+SYNCT_NORMAL_ROW_BEFORE_RELEASE=1
+SYNCT_NORMAL_RELEASE=""
+SYNCT_NORMAL_RELEASE_RC=1
+SYNCT_NORMAL_RELEASE_MS=0
+SYNCT_NORMAL_WARNING=0
+SYNCT_NORMAL_LOCAL_COMMIT=0
+SYNCT_CP_ITERATIONS=0
+SYNCT_BIG_SAVEPOINTS=8000
+SYNCT_BIG_ITERATIONS=5
+SYNCT_CP_BIG_ALL_RC_ZERO=0
+SYNCT_CP_BIG_ALL_WARNING=0
+SYNCT_CP_BIG_ALL_LOCAL_COMMIT=0
+SYNCT_CP_BIG_DURATION_MIN_MS=0
+SYNCT_CP_BIG_DURATION_MAX_MS=0
+SYNCT_CP_HANG_DETECTED=0
+SYNCT_CP_WAITERS_FINAL=1
+SYNCT_CP_PREPARED_FINAL=1
+SYNCT_CP_500_RC=1
+SYNCT_CP_500_ELAPSED_MS=0
+SYNCT_CP_500_WARNING=0
+SYNCT_CP_500_LOCAL_COMMIT=0
+SYNCT_CP_500_PREPARED_LEFT=1
+SYNCT_CANCEL_ROW=927
+SYNCT_CANCEL_WAIT_EVENT=""
+SYNCT_CANCEL_RC=1
+SYNCT_CANCEL_ELAPSED_MS=0
+SYNCT_CANCEL_WARNING=0
+SYNCT_CANCEL_LOCAL_COMMIT=0
+SYNCT_TERMINATE_ROW=928
+SYNCT_TERMINATE_WAIT_EVENT=""
+SYNCT_TERMINATE_RC=0
+SYNCT_TERMINATE_ELAPSED_MS=0
+SYNCT_TERMINATE_WARNING=0
+SYNCT_TERMINATE_LOCAL_COMMIT=0
+SYNCT_TERMINATE_BACKEND_GONE=0
+SYNCT_TERMINATE_CONN_LOST=0
+SYNCT_DISCONNECT_ROW=929
+SYNCT_DISCONNECT_WAIT_EVENT=""
+SYNCT_DISCONNECT_BACKEND_STILL_WAITING=0
+SYNCT_DISCONNECT_REPLICATED=0
+SYNCT_PRIMARY_ROWS_BEFORE_RESUME=-1
+SYNCT_STANDBY_ROWS_BEFORE_RESUME=-1
+SYNCT_RESTORED=0
+SYNCT_REPLICATION_RESUMED=0
+SYNCT_POST_RESUME_ROW=930
+SYNCT_POST_RESUME_SYNC_OK=0
+SYNCT_ROWS="920,921,922,923,924,925,926,927,928,929"
+SYNCT_ROWS_CHECKSUM=""
+SYNCT_PRIMARY_CHECKSUM=""
+SYNCT_STANDBY_CHECKSUM=""
+SYNCT_CHECKSUMS_MATCH=0
+SYNCT_WAITERS_FINAL=1
+SYNCT_PREPARED_FINAL=1
+SYNCT_NO_SILENT_SYNC_ACK=0
+
 CLEANUP_PERFORMED=0
 CLEANUP_CONTAINERS_REMOVED=0
 CLEANUP_NETWORK_REMOVED=0
@@ -332,7 +407,11 @@ silent ack); majority promo quorum; automatic external container-stop fence
 confirmed + write-probe rejected BEFORE pg_promote; timeline 1->2; client
 retry to standby container IP; rebuild/rejoin via official pg_basebackup +
 pg_verifybackup; negative witness-minority NO_MAJORITY + stale-epoch refusal;
-negative injected container-stop fence failure FENCE_UNCONFIRMED refusal.
+negative injected container-stop fence failure FENCE_UNCONFIRMED refusal;
+SyncRep timeout/cancel C-contract regression (normal commit
+statement_timeout ignored; COMMIT PREPARED warning+local commit including
+8000-savepoint 1ms wakeup race iterations; cancel/terminate/disconnect;
+replicate + checksum after restore; no silent sync ack).
 
 Options:
   --experimental-ha-multicontainer
@@ -683,7 +762,8 @@ if [ "$CHECK_ONLY" -eq 1 ]; then
     printf 'quorum: voters=%s majority=%s epochs initial=%s positive=%s minority_attempt=%s stale=%s fence_failure=%s model=container-perl-tcp-witness-simulation\n' \
         "$QUORUM_VOTERS" "$QUORUM_MAJORITY" "$INITIAL_EPOCH" "$POSITIVE_EPOCH" "$MINORITY_EPOCH" "$STALE_EPOCH" "$FENCE_FAIL_EPOCH"
     printf 'fence: kind=container_stop scope=local_docker_daemon policy=automatic-container-stop stonith_proof=false production_fencing=false multi_host=false\n'
-    printf 'scenarios: positive-network-partition-container-fence-promote client-retry rebuild-rejoin-basebackup-verifybackup negative-witness-minority-no-majority stale-epoch-refusal negative-injected-fence-failure-unconfirmed\n'
+    printf 'scenarios: positive-network-partition-container-fence-promote client-retry rebuild-rejoin-basebackup-verifybackup negative-witness-minority-no-majority stale-epoch-refusal negative-injected-fence-failure-unconfirmed syncrep-timeout-commit-prepared-cancel-terminate\n'
+    printf 'syncrep_timeout: normal-commit-statement_timeout=ignored commit-prepared-timeout=warning+local-commit big-prepared=5x8000-savepoints-1ms cancel-terminate-disconnect=warning+local-commit bounded=true\n'
     if [ "$EXPERIMENTAL_HA_MULTICONTAINER" -eq 1 ]; then
         printf 'experimental_ha_multicontainer=1 (live Docker drill enabled; production_supported=false; multi_host=false; consensus_simulation=true)\n'
     else
@@ -912,6 +992,32 @@ write_report_to() {
         printf '  "no_dual_writable_rows": %s,\n' "$(json_bool "$NO_DUAL_WRITABLE_ROWS")"
         printf '  "blocked_sync": {"wait_event": "%s", "unacked_row": 903, "timeout_without_sync_ack": %s, "committed_after_timeout": %s, "local_only_row": 902, "local_commit_after_partition": true},\n' \
             "$(json_escape "$UNACKED_WAIT_EVENT")" "$(json_bool "$UNACKED_TIMEOUT")" "$(json_bool "$UNACKED_COMMITTED")"
+        printf '  "syncrep_timeout": {"status": "%s", "scenario": "sync standby container network-disconnected; real SyncRep timeout/cancel semantics checked against PostgreSQL 18 C contract", "standby_partitioned": %s, "standby_container": "%s", "c_contract_verified": %s, "statement_timeout_commit_ignored": %s, "normal_sync_commit": {"row": %s, "statement_timeout_ms": 500, "observed_ms": %s, "timeout_ignored": %s, "alive_after_1200ms": %s, "wait_event": "%s", "row_committed_before_release": %s, "release": "%s", "release_rc": %s, "release_elapsed_ms": %s, "warning": %s, "local_commit": %s}, "commit_prepared": {"iterations": %s, "big_savepoints": %s, "statement_timeout_ms": 1, "all_rc_zero": %s, "all_warning": %s, "all_local_commit": %s, "duration_min_ms": %s, "duration_max_ms": %s, "hang_detected": %s, "waiters_final": %s, "prepared_final": %s, "normal_500ms": {"rc": %s, "elapsed_ms": %s, "warning": %s, "local_commit": %s, "prepared_left": %s}}, "cancel": {"row": %s, "wait_event": "%s", "rc": %s, "elapsed_ms": %s, "warning": %s, "local_commit": %s}, "terminate": {"row": %s, "wait_event": "%s", "rc": %s, "elapsed_ms": %s, "warning": %s, "local_commit": %s, "backend_gone": %s, "connection_lost": %s}, "client_disconnect": {"row": %s, "wait_event": "%s", "backend_still_waiting": %s, "replicated_after_resume": %s}, "primary_rows_before_resume": %s, "standby_rows_before_resume": %s, "restored": %s, "replication_resumed": %s, "post_resume_sync_row": %s, "post_resume_sync_ok": %s, "rows": "%s", "rows_checksum": "%s", "primary_checksum": "%s", "standby_checksum": "%s", "checksums_match": %s, "waiters_final": %s, "prepared_final": %s, "no_silent_sync_ack": %s},\n' \
+            "$(json_escape "$SYNCT_STATUS")" "$(json_bool "$SYNCT_PARTITIONED")" "$(json_escape "$SYNCT_STANDBY_CONTAINER")" \
+            "$(json_bool "$SYNCT_C_CONTRACT_VERIFIED")" "$(json_bool "$SYNCT_STATEMENT_TIMEOUT_COMMIT_IGNORED")" \
+            "$SYNCT_NORMAL_ROW" "$SYNCT_NORMAL_OBSERVED_MS" "$(json_bool "$SYNCT_STATEMENT_TIMEOUT_COMMIT_IGNORED")" \
+            "$(json_bool "$SYNCT_NORMAL_ALIVE")" "$(json_escape "$SYNCT_NORMAL_WAIT_EVENT")" \
+            "$(json_bool "$SYNCT_NORMAL_ROW_BEFORE_RELEASE")" "$(json_escape "$SYNCT_NORMAL_RELEASE")" \
+            "$SYNCT_NORMAL_RELEASE_RC" "$SYNCT_NORMAL_RELEASE_MS" "$(json_bool "$SYNCT_NORMAL_WARNING")" "$(json_bool "$SYNCT_NORMAL_LOCAL_COMMIT")" \
+            "$SYNCT_CP_ITERATIONS" "$SYNCT_BIG_SAVEPOINTS" "$(json_bool "$SYNCT_CP_BIG_ALL_RC_ZERO")" \
+            "$(json_bool "$SYNCT_CP_BIG_ALL_WARNING")" "$(json_bool "$SYNCT_CP_BIG_ALL_LOCAL_COMMIT")" \
+            "$SYNCT_CP_BIG_DURATION_MIN_MS" "$SYNCT_CP_BIG_DURATION_MAX_MS" "$(json_bool "$SYNCT_CP_HANG_DETECTED")" \
+            "$SYNCT_CP_WAITERS_FINAL" "$SYNCT_CP_PREPARED_FINAL" \
+            "$SYNCT_CP_500_RC" "$SYNCT_CP_500_ELAPSED_MS" "$(json_bool "$SYNCT_CP_500_WARNING")" \
+            "$(json_bool "$SYNCT_CP_500_LOCAL_COMMIT")" "$SYNCT_CP_500_PREPARED_LEFT" \
+            "$SYNCT_CANCEL_ROW" "$(json_escape "$SYNCT_CANCEL_WAIT_EVENT")" "$SYNCT_CANCEL_RC" "$SYNCT_CANCEL_ELAPSED_MS" \
+            "$(json_bool "$SYNCT_CANCEL_WARNING")" "$(json_bool "$SYNCT_CANCEL_LOCAL_COMMIT")" \
+            "$SYNCT_TERMINATE_ROW" "$(json_escape "$SYNCT_TERMINATE_WAIT_EVENT")" "$SYNCT_TERMINATE_RC" "$SYNCT_TERMINATE_ELAPSED_MS" \
+            "$(json_bool "$SYNCT_TERMINATE_WARNING")" "$(json_bool "$SYNCT_TERMINATE_LOCAL_COMMIT")" \
+            "$(json_bool "$SYNCT_TERMINATE_BACKEND_GONE")" "$(json_bool "$SYNCT_TERMINATE_CONN_LOST")" \
+            "$SYNCT_DISCONNECT_ROW" "$(json_escape "$SYNCT_DISCONNECT_WAIT_EVENT")" \
+            "$(json_bool "$SYNCT_DISCONNECT_BACKEND_STILL_WAITING")" "$(json_bool "$SYNCT_DISCONNECT_REPLICATED")" \
+            "$SYNCT_PRIMARY_ROWS_BEFORE_RESUME" "$SYNCT_STANDBY_ROWS_BEFORE_RESUME" \
+            "$(json_bool "$SYNCT_RESTORED")" "$(json_bool "$SYNCT_REPLICATION_RESUMED")" \
+            "$SYNCT_POST_RESUME_ROW" "$(json_bool "$SYNCT_POST_RESUME_SYNC_OK")" "$(json_escape "$SYNCT_ROWS")" \
+            "$(json_escape "$SYNCT_ROWS_CHECKSUM")" "$(json_escape "$SYNCT_PRIMARY_CHECKSUM")" \
+            "$(json_escape "$SYNCT_STANDBY_CHECKSUM")" "$(json_bool "$SYNCT_CHECKSUMS_MATCH")" \
+            "$SYNCT_WAITERS_FINAL" "$SYNCT_PREPARED_FINAL" "$(json_bool "$SYNCT_NO_SILENT_SYNC_ACK")"
         printf '  "negative_minority": {"injected": true, "scenario": "stop witness containers w2/w3 (2/3 unavailable), attempt lease renewal and standby promotion", "failure_signal": "lease_renewal_majority_lost: grants=%s/3 code=%s; witnesses w2/w3 containers stopped", "refused": %s, "refusal_code": "%s", "grants": %s, "votes_required": %s, "fence_attempted": false, "fence_not_attempted": %s, "promotion_attempted": false, "promotion_not_attempted": %s, "standby_in_recovery": %s, "timeline_unchanged": %s, "stale_epoch_refused": %s, "stale_epoch_code": "%s", "stale_epoch_grants": %s, "stale_epoch_timeline_unchanged": %s, "stale_epoch_standby_in_recovery": %s},\n' \
             "$MINORITY_RENEWAL_GRANTS" "$(json_escape "$MINORITY_RENEWAL_CODE")" \
             "$(json_bool "$MINORITY_REFUSED")" "$(json_escape "$MINORITY_PROMO_CODE")" \
@@ -997,6 +1103,11 @@ docker_cleanup() {
         kill "$UNACKED_PID" 2>/dev/null || true
         wait "$UNACKED_PID" 2>/dev/null || true
         UNACKED_PID=""
+    fi
+    if [ -n "$SYNCT_BG_PID" ]; then
+        kill "$SYNCT_BG_PID" 2>/dev/null || true
+        wait "$SYNCT_BG_PID" 2>/dev/null || true
+        SYNCT_BG_PID=""
     fi
     if [ -n "$RUN_TOKEN" ]; then
         if [ "$KEEP" -eq 1 ]; then
@@ -1465,6 +1576,57 @@ client_retry_loop() {
         sleep 0.2
     done
     return 1
+}
+
+synct_waiting_pid() {
+    local note=$1 i=0 pid=""
+    while [ "$i" -lt 200 ]; do
+        pid=$(local_psql_primary "$STANDBY_C" -c "SELECT pid FROM pg_stat_activity WHERE query LIKE '%${note}%' AND pid <> pg_backend_pid() AND wait_event = 'SyncRep' LIMIT 1" 2>/dev/null || true)
+        if [ -n "$pid" ]; then
+            printf '%s\n' "$pid"
+            return 0
+        fi
+        i=$((i + 1))
+        sleep 0.05
+    done
+    return 1
+}
+
+# shellcheck disable=SC2329
+synct_wait_bg() {
+    local pid=$1 desc=$2 max_secs=$3 end rc=0
+    end=$(( $(date +%s) + max_secs ))
+    while kill -0 "$pid" 2>/dev/null; do
+        if [ "$(date +%s)" -ge "$end" ]; then
+            kill -KILL "$pid" 2>/dev/null || true
+            wait "$pid" 2>/dev/null || true
+            die "syncrep_timeout: $desc did not finish within ${max_secs}s bound (possible hang)"
+        fi
+        sleep 0.05
+    done
+    wait "$pid" || rc=$?
+    return "$rc"
+}
+
+# shellcheck disable=SC2329
+synct_primary_scalar() {
+    local sql=$1
+    local_psql_primary "$STANDBY_C" -c "$sql" 2>/dev/null || true
+}
+
+# shellcheck disable=SC2329
+synct_has_user_warning() {
+    grep -Eq 'WARNING:.*canceling wait for synchronous replication due to user request' "$1" 2>/dev/null
+}
+
+# shellcheck disable=SC2329
+synct_has_terminate_warning() {
+    grep -Eq 'WARNING:.*canceling the wait for synchronous replication and terminating connection due to administrator command' "$1" 2>/dev/null
+}
+
+# shellcheck disable=SC2329
+synct_has_detail() {
+    grep -Eq 'DETAIL:.*The transaction has already committed locally, but might not have been replicated to the standby' "$1" 2>/dev/null
 }
 
 # ---------------------------------------------------------------------------
@@ -2271,7 +2433,390 @@ fi
 FENCE_FAIL_RESTORED=1
 FENCE_FAIL_REPLICATION_RESUMED=1
 record_step "negative_fence_unconfirmed_refusal" "PASS" "current primary container network disconnected (probe=$FENCE_FAIL_PROBE) and container-stop command injected failure (target=$fence_missing_target rc=$fence_inject_rc error='$FENCE_FAIL_ERROR') with witness majority epoch $FENCE_FAIL_EPOCH grants=$FENCE_FAIL_QUORUM_GRANTS/3 granted; coordinator REFUSED promotion code=$FENCE_FAIL_CODE fence_confirmed=false; old primary container still running/alive; no pg_promote attempted; standby in recovery, timeline unchanged $NEW_TIMELINE and no timeline 3 history; standby rejected write row 907 (read-only) so no dual-writable accepted rows; restored network and replication sync state resumed" "$(( ($(now_ms) - t0) / 1000 ))"
-record_step "ha_multicontainer_drill_complete" "PASS" "EXPERIMENTAL single-Docker-host multi-container HA+quorum+container-fencing drill passed: separate containers on isolated bridge network (no published host ports), lease epochs $INITIAL_EPOCH->$POSITIVE_EPOCH, container-stop fence confirmed before pg_promote, timeline $OLD_TIMELINE->$NEW_TIMELINE, rejoin verified, negative NO_MAJORITY/stale-epoch/FENCE_UNCONFIRMED refusals; NOT multi-host/STONITH/production consensus/HA/SLA evidence" 0
+# --- Step 8: SyncRep timeout/cancel semantics regression (W186) -------------
+
+t0=$(now_ms)
+SYNCT_STATUS="FAIL"
+SYNCT_STANDBY_CONTAINER="$PRIMARY_C"
+info "syncrep_timeout: preparing 2PC transactions (500ms + ${SYNCT_BIG_ITERATIONS}x${SYNCT_BIG_SAVEPOINTS} savepoints) on current primary while sync standby connected"
+SYNCT_PREP_SQL="$RUN_DIR/syncrep-prepare-2pc.sql"
+{
+    printf "BEGIN;\nINSERT INTO sync_drill_items VALUES (921, 'w193_cp_timeout_500ms');\nPREPARE TRANSACTION 'w193_cp500';\n"
+    i=1
+    while [ "$i" -le "$SYNCT_BIG_ITERATIONS" ]; do
+        printf "BEGIN;\nINSERT INTO sync_drill_items VALUES (%d, 'w193_cp_timeout_1ms_big_%d');\n" "$((921 + i))" "$i"
+        # shellcheck disable=SC2016
+        "$PERL_BIN" -e 'my $n = shift; for my $j (1..$n) { print "SAVEPOINT s$j; RELEASE SAVEPOINT s$j;\n"; }' "$SYNCT_BIG_SAVEPOINTS"
+        printf "PREPARE TRANSACTION 'w193_big_%d';\n" "$i"
+        i=$((i + 1))
+    done
+} > "$SYNCT_PREP_SQL"
+if ! "$DOCKER_BIN" exec -i -u postgres "$STANDBY_C" timeout "$TIMEOUT" psql -X -w -q -v ON_ERROR_STOP=1 \
+    -h /var/run/postgresql -p "$PG_PORT" -U postgres -d postgres -At \
+    < "$SYNCT_PREP_SQL" >"$LOG_DIR/syncrep-prepare-2pc.log" 2>&1; then
+    die "syncrep_timeout: failed to prepare 2PC transactions: $(tr '\n\t\r' '   ' < "$LOG_DIR/syncrep-prepare-2pc.log")"
+fi
+synct_prep_count=$(synct_primary_scalar "SELECT count(*) FROM pg_prepared_xacts WHERE gid LIKE 'w193_%'")
+if [ "$synct_prep_count" != "6" ]; then
+    die "syncrep_timeout: expected 6 prepared transactions before partition, got '$synct_prep_count'"
+fi
+if ! "$DOCKER_BIN" network disconnect "$NET_NAME" "$PRIMARY_C" >/dev/null 2>&1; then
+    die "syncrep_timeout: failed to disconnect standby container $PRIMARY_C from bridge network"
+fi
+SYNCT_PARTITIONED=1
+info "syncrep_timeout: standby container $PRIMARY_C disconnected from $NET_NAME; running timeout/cancel matrix on current primary $STANDBY_C"
+
+# Normal sync commit with statement_timeout=500ms: C disables the timeout
+# before commit (finish_xact_command), so the commit must stay blocked on
+# SyncRep past 500ms until an external release (pg_cancel_backend).
+SYNCT_NORMAL_NOTE="w193_normal_timeout_ignored"
+SYNCT_NORMAL_SQL="$RUN_DIR/syncrep-normal.sql"
+SYNCT_NORMAL_OUT="$LOG_DIR/syncrep-normal.log"
+cat > "$SYNCT_NORMAL_SQL" <<'SQL'
+SET statement_timeout='500ms';
+SET synchronous_commit=on;
+INSERT INTO sync_drill_items VALUES (920, 'w193_normal_timeout_ignored');
+SQL
+SYNCT_NORMAL_START_MS=$(now_ms)
+"$DOCKER_BIN" exec -i -u postgres "$STANDBY_C" timeout 30 psql -X -w -v ON_ERROR_STOP=1 \
+    -h /var/run/postgresql -p "$PG_PORT" -U postgres -d postgres -At \
+    < "$SYNCT_NORMAL_SQL" > "$SYNCT_NORMAL_OUT" 2>&1 &
+SYNCT_BG_PID=$!
+if ! SYNCT_NORMAL_VPID=$(synct_waiting_pid "$SYNCT_NORMAL_NOTE"); then
+    kill "$SYNCT_BG_PID" 2>/dev/null || true
+    wait "$SYNCT_BG_PID" 2>/dev/null || true
+    SYNCT_BG_PID=""
+    die "syncrep_timeout: normal sync commit with statement_timeout=500ms did not enter SyncRep wait: $(tr '\n\t\r' '   ' < "$SYNCT_NORMAL_OUT")"
+fi
+sleep 1.2
+SYNCT_NORMAL_OBSERVED_MS=$(( $(now_ms) - SYNCT_NORMAL_START_MS ))
+if ! kill -0 "$SYNCT_BG_PID" 2>/dev/null; then
+    set +e
+    wait "$SYNCT_BG_PID"
+    early_rc=$?
+    set -e
+    SYNCT_BG_PID=""
+    die "syncrep_timeout: normal sync commit returned early rc=$early_rc despite statement_timeout=500ms while blocked (timeout must be ignored per C)"
+fi
+SYNCT_NORMAL_ALIVE=1
+SYNCT_NORMAL_WAIT_EVENT="SyncRep"
+normal_row_before=$(synct_primary_scalar "SELECT count(*) FROM sync_drill_items WHERE id = 920")
+if [ "$normal_row_before" != "0" ]; then
+    kill "$SYNCT_BG_PID" 2>/dev/null || true
+    wait "$SYNCT_BG_PID" 2>/dev/null || true
+    SYNCT_BG_PID=""
+    die "syncrep_timeout: normal sync commit row 920 committed before sync release (silent ack, count=$normal_row_before)"
+fi
+SYNCT_NORMAL_ROW_BEFORE_RELEASE=0
+SYNCT_NORMAL_RELEASE="pg_cancel_backend"
+synct_t_cancel=$(now_ms)
+if ! local_psql_primary "$STANDBY_C" -q -c "SELECT pg_cancel_backend($SYNCT_NORMAL_VPID)" >/dev/null 2>&1; then
+    die "syncrep_timeout: pg_cancel_backend($SYNCT_NORMAL_VPID) failed for normal sync commit"
+fi
+set +e
+synct_wait_bg "$SYNCT_BG_PID" "normal sync commit after pg_cancel_backend" 10
+synct_normal_rc=$?
+set -e
+SYNCT_BG_PID=""
+SYNCT_NORMAL_RELEASE_MS=$(( $(now_ms) - synct_t_cancel ))
+SYNCT_NORMAL_RELEASE_RC=$synct_normal_rc
+if [ "$synct_normal_rc" -ne 0 ]; then
+    die "syncrep_timeout: normal sync commit after cancel rc=$synct_normal_rc output=$(tr '\n\t\r' '   ' < "$SYNCT_NORMAL_OUT")"
+fi
+if ! synct_has_user_warning "$SYNCT_NORMAL_OUT" || ! synct_has_detail "$SYNCT_NORMAL_OUT"; then
+    die "syncrep_timeout: normal sync commit cancel missing C warning/DETAIL: $(tr '\n\t\r' '   ' < "$SYNCT_NORMAL_OUT")"
+fi
+SYNCT_NORMAL_WARNING=1
+if [ "$(synct_primary_scalar "SELECT count(*) FROM sync_drill_items WHERE id = 920")" != "1" ]; then
+    die "syncrep_timeout: normal sync commit row 920 not committed locally after cancel"
+fi
+SYNCT_NORMAL_LOCAL_COMMIT=1
+SYNCT_STATEMENT_TIMEOUT_COMMIT_IGNORED=1
+
+# COMMIT PREPARED with statement_timeout=500ms while standby partitioned:
+# statement timer stays armed through portal execution -> C WARNING +
+# local COMMIT PREPARED around 500ms, prepared state consumed.
+SYNCT_CP500_SQL="$RUN_DIR/syncrep-cp500.sql"
+SYNCT_CP500_OUT="$LOG_DIR/syncrep-cp500.log"
+cat > "$SYNCT_CP500_SQL" <<'SQL'
+SET statement_timeout='500ms';
+COMMIT PREPARED 'w193_cp500';
+SQL
+set +e
+synct_t_cp=$(now_ms)
+"$DOCKER_BIN" exec -i -u postgres "$STANDBY_C" timeout 4 psql -X -w -v ON_ERROR_STOP=1 \
+    -h /var/run/postgresql -p "$PG_PORT" -U postgres -d postgres -At \
+    < "$SYNCT_CP500_SQL" > "$SYNCT_CP500_OUT" 2>&1
+synct_cp_rc=$?
+SYNCT_CP_500_ELAPSED_MS=$(( $(now_ms) - synct_t_cp ))
+set -e
+SYNCT_CP_500_RC=$synct_cp_rc
+if [ "$synct_cp_rc" -ne 0 ]; then
+    SYNCT_CP_HANG_DETECTED=1
+    die "syncrep_timeout: COMMIT PREPARED statement_timeout=500ms failed/hung rc=$synct_cp_rc elapsed_ms=$SYNCT_CP_500_ELAPSED_MS output=$(tr '\n\t\r' '   ' < "$SYNCT_CP500_OUT")"
+fi
+if [ "$SYNCT_CP_500_ELAPSED_MS" -lt 400 ] || [ "$SYNCT_CP_500_ELAPSED_MS" -gt 3000 ]; then
+    die "syncrep_timeout: COMMIT PREPARED statement_timeout=500ms elapsed_ms=$SYNCT_CP_500_ELAPSED_MS outside bounded 400..3000ms range"
+fi
+if ! synct_has_user_warning "$SYNCT_CP500_OUT" || ! synct_has_detail "$SYNCT_CP500_OUT" || ! grep -q 'COMMIT PREPARED' "$SYNCT_CP500_OUT"; then
+    die "syncrep_timeout: COMMIT PREPARED statement_timeout=500ms missing C warning/DETAIL/COMMIT PREPARED: $(tr '\n\t\r' '   ' < "$SYNCT_CP500_OUT")"
+fi
+SYNCT_CP_500_WARNING=1
+if [ "$(synct_primary_scalar "SELECT count(*) FROM sync_drill_items WHERE id = 921")" != "1" ]; then
+    die "syncrep_timeout: COMMIT PREPARED 500ms row 921 not committed locally"
+fi
+SYNCT_CP_500_PREPARED_LEFT=$(synct_primary_scalar "SELECT count(*) FROM pg_prepared_xacts WHERE gid = 'w193_cp500'")
+if [ "$SYNCT_CP_500_PREPARED_LEFT" != "0" ]; then
+    die "syncrep_timeout: prepared transaction w193_cp500 left in pg_prepared_xacts after COMMIT PREPARED timeout"
+fi
+if [ "$(synct_primary_scalar "SELECT count(*) FROM pg_stat_activity WHERE wait_event = 'SyncRep'")" != "0" ]; then
+    die "syncrep_timeout: waiter left after COMMIT PREPARED 500ms timeout"
+fi
+SYNCT_CP_500_LOCAL_COMMIT=1
+
+# Large prepared transactions (8000 savepoints, statement_timeout=1ms)
+# repeated N iterations to exercise the W186 lost-timeout-wakeup race:
+# each must emit the C warning and complete locally promptly, never hang.
+synct_big_min=999999
+synct_big_max=0
+i=1
+while [ "$i" -le "$SYNCT_BIG_ITERATIONS" ]; do
+    gid="w193_big_$i"
+    row=$((921 + i))
+    sqlf="$RUN_DIR/syncrep-big-$i.sql"
+    outf="$LOG_DIR/syncrep-big-$i.log"
+    printf "SET statement_timeout='1ms';\nCOMMIT PREPARED '%s';\n" "$gid" > "$sqlf"
+    set +e
+    synct_t_i=$(now_ms)
+    "$DOCKER_BIN" exec -i -u postgres "$STANDBY_C" timeout 3 psql -X -w -v ON_ERROR_STOP=1 \
+        -h /var/run/postgresql -p "$PG_PORT" -U postgres -d postgres -At \
+        < "$sqlf" > "$outf" 2>&1
+    rci=$?
+    el=$(( $(now_ms) - synct_t_i ))
+    set -e
+    if [ "$el" -lt "$synct_big_min" ]; then synct_big_min=$el; fi
+    if [ "$el" -gt "$synct_big_max" ]; then synct_big_max=$el; fi
+    if [ "$rci" -ne 0 ] || [ "$el" -gt 2500 ]; then
+        SYNCT_CP_HANG_DETECTED=1
+        die "syncrep_timeout: big COMMIT PREPARED iteration $i (${SYNCT_BIG_SAVEPOINTS} savepoints, statement_timeout=1ms) rc=$rci elapsed_ms=$el exceeds prompt bound 2500ms; output=$(tr '\n\t\r' '   ' < "$outf")"
+    fi
+    if ! synct_has_user_warning "$outf" || ! synct_has_detail "$outf" || ! grep -q 'COMMIT PREPARED' "$outf"; then
+        die "syncrep_timeout: big COMMIT PREPARED iteration $i missing C warning/DETAIL/COMMIT PREPARED: $(tr '\n\t\r' '   ' < "$outf")"
+    fi
+    if [ "$(synct_primary_scalar "SELECT count(*) FROM sync_drill_items WHERE id = $row")" != "1" ]; then
+        die "syncrep_timeout: big COMMIT PREPARED iteration $i row $row not committed locally"
+    fi
+    if [ "$(synct_primary_scalar "SELECT count(*) FROM pg_prepared_xacts WHERE gid = '$gid'")" != "0" ]; then
+        die "syncrep_timeout: big COMMIT PREPARED iteration $i prepared state $gid not consumed"
+    fi
+    if [ "$(synct_primary_scalar "SELECT count(*) FROM pg_stat_activity WHERE wait_event = 'SyncRep'")" != "0" ]; then
+        die "syncrep_timeout: big COMMIT PREPARED iteration $i left SyncRep waiter queued"
+    fi
+    SYNCT_CP_ITERATIONS=$i
+    i=$((i + 1))
+done
+SYNCT_CP_BIG_DURATION_MIN_MS=$synct_big_min
+SYNCT_CP_BIG_DURATION_MAX_MS=$synct_big_max
+SYNCT_CP_BIG_ALL_RC_ZERO=1
+SYNCT_CP_BIG_ALL_WARNING=1
+SYNCT_CP_BIG_ALL_LOCAL_COMMIT=1
+SYNCT_CP_WAITERS_FINAL=$(synct_primary_scalar "SELECT count(*) FROM pg_stat_activity WHERE wait_event = 'SyncRep'")
+SYNCT_CP_PREPARED_FINAL=$(synct_primary_scalar "SELECT count(*) FROM pg_prepared_xacts WHERE gid LIKE 'w193_%'")
+if [ "$SYNCT_CP_WAITERS_FINAL" != "0" ] || [ "$SYNCT_CP_PREPARED_FINAL" != "0" ]; then
+    die "syncrep_timeout: prepared loop cleanup bad: waiters=$SYNCT_CP_WAITERS_FINAL prepared=$SYNCT_CP_PREPARED_FINAL"
+fi
+
+# pg_cancel_backend matrix: C WARNING + local commit, client rc=0.
+SYNCT_CANCEL_NOTE="w193_cancel"
+cat > "$RUN_DIR/syncrep-cancel.sql" <<'SQL'
+SET synchronous_commit=on;
+INSERT INTO sync_drill_items VALUES (927, 'w193_cancel');
+SQL
+SYNCT_CANCEL_OUT="$LOG_DIR/syncrep-cancel.log"
+"$DOCKER_BIN" exec -i -u postgres "$STANDBY_C" timeout 30 psql -X -w -v ON_ERROR_STOP=1 \
+    -h /var/run/postgresql -p "$PG_PORT" -U postgres -d postgres -At \
+    < "$RUN_DIR/syncrep-cancel.sql" > "$SYNCT_CANCEL_OUT" 2>&1 &
+SYNCT_BG_PID=$!
+if ! SYNCT_CANCEL_VPID=$(synct_waiting_pid "$SYNCT_CANCEL_NOTE"); then
+    kill "$SYNCT_BG_PID" 2>/dev/null || true
+    wait "$SYNCT_BG_PID" 2>/dev/null || true
+    SYNCT_BG_PID=""
+    die "syncrep_timeout: cancel test sync commit did not enter SyncRep wait"
+fi
+SYNCT_CANCEL_WAIT_EVENT="SyncRep"
+synct_t_cancel=$(now_ms)
+if ! local_psql_primary "$STANDBY_C" -q -c "SELECT pg_cancel_backend($SYNCT_CANCEL_VPID)" >/dev/null 2>&1; then
+    die "syncrep_timeout: pg_cancel_backend($SYNCT_CANCEL_VPID) failed for cancel test"
+fi
+set +e
+synct_wait_bg "$SYNCT_BG_PID" "cancel test commit after pg_cancel_backend" 10
+synct_cancel_rc=$?
+set -e
+SYNCT_BG_PID=""
+SYNCT_CANCEL_ELAPSED_MS=$(( $(now_ms) - synct_t_cancel ))
+SYNCT_CANCEL_RC=$synct_cancel_rc
+if [ "$synct_cancel_rc" -ne 0 ]; then
+    die "syncrep_timeout: cancel test rc=$synct_cancel_rc output=$(tr '\n\t\r' '   ' < "$SYNCT_CANCEL_OUT")"
+fi
+if ! synct_has_user_warning "$SYNCT_CANCEL_OUT" || ! synct_has_detail "$SYNCT_CANCEL_OUT"; then
+    die "syncrep_timeout: cancel test missing C warning/DETAIL: $(tr '\n\t\r' '   ' < "$SYNCT_CANCEL_OUT")"
+fi
+if [ "$(synct_primary_scalar "SELECT count(*) FROM sync_drill_items WHERE id = 927")" != "1" ]; then
+    die "syncrep_timeout: cancel test row 927 not committed locally"
+fi
+SYNCT_CANCEL_WARNING=1
+SYNCT_CANCEL_LOCAL_COMMIT=1
+
+# pg_terminate_backend matrix: C WARNING + connection lost; row committed
+# locally, backend gone.
+SYNCT_TERMINATE_NOTE="w193_terminate"
+cat > "$RUN_DIR/syncrep-terminate.sql" <<'SQL'
+SET synchronous_commit=on;
+INSERT INTO sync_drill_items VALUES (928, 'w193_terminate');
+SQL
+SYNCT_TERMINATE_OUT="$LOG_DIR/syncrep-terminate.log"
+"$DOCKER_BIN" exec -i -u postgres "$STANDBY_C" timeout 30 psql -X -w -v ON_ERROR_STOP=1 \
+    -h /var/run/postgresql -p "$PG_PORT" -U postgres -d postgres -At \
+    < "$RUN_DIR/syncrep-terminate.sql" > "$SYNCT_TERMINATE_OUT" 2>&1 &
+SYNCT_BG_PID=$!
+if ! SYNCT_TERMINATE_VPID=$(synct_waiting_pid "$SYNCT_TERMINATE_NOTE"); then
+    kill "$SYNCT_BG_PID" 2>/dev/null || true
+    wait "$SYNCT_BG_PID" 2>/dev/null || true
+    SYNCT_BG_PID=""
+    die "syncrep_timeout: terminate test sync commit did not enter SyncRep wait"
+fi
+SYNCT_TERMINATE_WAIT_EVENT="SyncRep"
+synct_t_term=$(now_ms)
+if ! local_psql_primary "$STANDBY_C" -q -c "SELECT pg_terminate_backend($SYNCT_TERMINATE_VPID)" >/dev/null 2>&1; then
+    die "syncrep_timeout: pg_terminate_backend($SYNCT_TERMINATE_VPID) failed for terminate test"
+fi
+set +e
+synct_wait_bg "$SYNCT_BG_PID" "terminate test commit after pg_terminate_backend" 10
+synct_term_rc=$?
+set -e
+SYNCT_BG_PID=""
+SYNCT_TERMINATE_ELAPSED_MS=$(( $(now_ms) - synct_t_term ))
+SYNCT_TERMINATE_RC=$synct_term_rc
+if [ "$synct_term_rc" -eq 0 ]; then
+    die "syncrep_timeout: terminate test unexpectedly succeeded rc=0; C requires connection loss"
+fi
+if ! synct_has_terminate_warning "$SYNCT_TERMINATE_OUT" || ! synct_has_detail "$SYNCT_TERMINATE_OUT"; then
+    die "syncrep_timeout: terminate test missing C warning/DETAIL: $(tr '\n\t\r' '   ' < "$SYNCT_TERMINATE_OUT")"
+fi
+if ! grep -Eq 'connection to server was lost|server closed the connection unexpectedly' "$SYNCT_TERMINATE_OUT"; then
+    die "syncrep_timeout: terminate test output missing connection loss: $(tr '\n\t\r' '   ' < "$SYNCT_TERMINATE_OUT")"
+fi
+SYNCT_TERMINATE_WARNING=1
+SYNCT_TERMINATE_CONN_LOST=1
+synct_gone=0
+j=0
+while [ "$j" -lt 40 ]; do
+    if [ "$(synct_primary_scalar "SELECT count(*) FROM pg_stat_activity WHERE pid = $SYNCT_TERMINATE_VPID")" = "0" ]; then
+        synct_gone=1
+        break
+    fi
+    j=$((j + 1))
+    sleep 0.05
+done
+if [ "$synct_gone" -ne 1 ]; then
+    die "syncrep_timeout: terminated backend pid $SYNCT_TERMINATE_VPID still present"
+fi
+SYNCT_TERMINATE_BACKEND_GONE=1
+if [ "$(synct_primary_scalar "SELECT count(*) FROM sync_drill_items WHERE id = 928")" != "1" ]; then
+    die "syncrep_timeout: terminate test row 928 not committed locally"
+fi
+SYNCT_TERMINATE_LOCAL_COMMIT=1
+
+# Client disconnect while waiting: backend stays in SyncRep until standby
+# resumes; row is not silently acked.
+SYNCT_DISCONNECT_NOTE="w193_disconnect"
+"$DOCKER_BIN" exec -u postgres "$STANDBY_C" bash -c '
+    rm -f /tmp/w193_disconnect.out /tmp/w193_disconnect.pid
+    psql -X -w -v ON_ERROR_STOP=1 -h /var/run/postgresql -p "$2" -U postgres -d postgres -At \
+      -c "$1" > /tmp/w193_disconnect.out 2>&1 &
+    echo $! > /tmp/w193_disconnect.pid
+' _ "SET synchronous_commit=on; INSERT INTO sync_drill_items VALUES (929, 'w193_disconnect');" "$PG_PORT"
+if ! SYNCT_DISCONNECT_VPID=$(synct_waiting_pid "$SYNCT_DISCONNECT_NOTE"); then
+    die "syncrep_timeout: client-disconnect sync commit did not enter SyncRep wait"
+fi
+SYNCT_DISCONNECT_WAIT_EVENT="SyncRep"
+synct_disc_cpid=$("$DOCKER_BIN" exec -u postgres "$STANDBY_C" cat /tmp/w193_disconnect.pid 2>/dev/null | tr -d '\r\n' || true)
+if [ -z "$synct_disc_cpid" ]; then
+    die "syncrep_timeout: could not read client psql pid for disconnect test"
+fi
+"$DOCKER_BIN" exec -u postgres "$STANDBY_C" bash -c "kill -KILL $synct_disc_cpid" >/dev/null 2>&1 || true
+sleep 0.3
+synct_still=$(synct_primary_scalar "SELECT count(*) FROM pg_stat_activity WHERE pid = $SYNCT_DISCONNECT_VPID AND wait_event = 'SyncRep'")
+if [ "$synct_still" != "1" ]; then
+    die "syncrep_timeout: client disconnect unexpectedly released SyncRep wait (still=$synct_still); C backend stays waiting until sync release"
+fi
+SYNCT_DISCONNECT_BACKEND_STILL_WAITING=1
+
+# Before restore: rows that locally completed (920..928 = 9 rows) are local
+# only; disconnected standby has none; client-disconnect row 929 not visible.
+SYNCT_PRIMARY_ROWS_BEFORE_RESUME=$(synct_primary_scalar "SELECT count(*) FROM sync_drill_items WHERE id BETWEEN 920 AND 929")
+if [ "$SYNCT_PRIMARY_ROWS_BEFORE_RESUME" != "9" ]; then
+    die "syncrep_timeout: expected 9 locally completed rows 920..928 before resume, got $SYNCT_PRIMARY_ROWS_BEFORE_RESUME"
+fi
+SYNCT_STANDBY_ROWS_BEFORE_RESUME=$(local_psql_primary "$PRIMARY_C" -c "SELECT count(*) FROM sync_drill_items WHERE id BETWEEN 920 AND 929" 2>/dev/null || true)
+if [ "$SYNCT_STANDBY_ROWS_BEFORE_RESUME" != "0" ]; then
+    die "syncrep_timeout: standby unexpectedly has rows 920..929 before resume (count=$SYNCT_STANDBY_ROWS_BEFORE_RESUME; silent ack?)"
+fi
+
+info "syncrep_timeout: restoring standby container $PRIMARY_C network; verifying replication and checksums"
+if ! "$DOCKER_BIN" network connect --alias primary "$NET_NAME" "$PRIMARY_C" >/dev/null 2>&1; then
+    die "syncrep_timeout: failed to reconnect standby container $PRIMARY_C to bridge network"
+fi
+SYNCT_RESTORED=1
+SYNCT_PRIMARY_NEW_IP=$(container_ip "$PRIMARY_C")
+if [ -z "$SYNCT_PRIMARY_NEW_IP" ] || [ "$SYNCT_PRIMARY_NEW_IP" = "$STANDBY_IP" ]; then
+    die "syncrep_timeout: invalid reconnected standby container IP '$SYNCT_PRIMARY_NEW_IP'"
+fi
+PRIMARY_IP=$SYNCT_PRIMARY_NEW_IP
+wait_psql_ready "syncrep_timeout reconnected standby" "primary" "$TIMEOUT" "$PRIMARY_C"
+wait_for_sql "syncrep_timeout sync standby reattached" standby \
+    "SELECT (SELECT count(*) FROM pg_stat_replication WHERE application_name = 'oldp' AND state = 'streaming' AND sync_priority = 1 AND sync_state = 'sync') = 1" \
+    "t" "$TIMEOUT"
+wait_for_sql "syncrep_timeout rows 920..929 replicated to standby" primary \
+    "SELECT count(*) FROM sync_drill_items WHERE id BETWEEN 920 AND 929" "10" "$TIMEOUT"
+wait_for_sql "syncrep_timeout waiters drained" standby \
+    "SELECT count(*) FROM pg_stat_activity WHERE wait_event = 'SyncRep'" "0" "$TIMEOUT"
+SYNCT_REPLICATION_RESUMED=1
+SYNCT_DISCONNECT_REPLICATED=1
+psql_coord standby -c "SET synchronous_commit=on; INSERT INTO sync_drill_items VALUES (930, 'w193_post_resume_sync_ok');" >/dev/null \
+    || die "syncrep_timeout: post-resume healthy synchronous commit row 930 failed"
+wait_for_sql "syncrep_timeout post-resume sync row 930 replicated" primary \
+    "SELECT count(*) FROM sync_drill_items WHERE id = 930" "1" "$TIMEOUT"
+SYNCT_POST_RESUME_SYNC_OK=1
+SYNCT_WAITERS_FINAL=$(synct_primary_scalar "SELECT count(*) FROM pg_stat_activity WHERE wait_event = 'SyncRep'")
+SYNCT_PREPARED_FINAL=$(synct_primary_scalar "SELECT count(*) FROM pg_prepared_xacts")
+if [ "$SYNCT_WAITERS_FINAL" != "0" ] || [ "$SYNCT_PREPARED_FINAL" != "0" ]; then
+    die "syncrep_timeout: final cleanup bad: waiters=$SYNCT_WAITERS_FINAL prepared=$SYNCT_PREPARED_FINAL"
+fi
+SYNCT_ROWS_SQL="SELECT count(*)::text || ':' || md5(coalesce(string_agg(id::text || ':' || note, ',' ORDER BY id),'')) FROM sync_drill_items WHERE id BETWEEN 920 AND 929"
+synct_rows_p=$(psql_coord standby -c "$SYNCT_ROWS_SQL" 2>/dev/null || true)
+synct_rows_s=$(psql_coord primary -c "$SYNCT_ROWS_SQL" 2>/dev/null || true)
+if [ -z "$synct_rows_p" ] || [ "$synct_rows_p" != "$synct_rows_s" ]; then
+    die "syncrep_timeout: rows 920..929 checksum mismatch primary='$synct_rows_p' standby='$synct_rows_s'"
+fi
+case "$synct_rows_p" in
+    10:*) ;;
+    *) die "syncrep_timeout: unexpected rows 920..929 checksum '$synct_rows_p' (expected 10:<md5>)" ;;
+esac
+SYNCT_ROWS_CHECKSUM=$synct_rows_p
+synct_full_p=$(psql_coord standby -c "$FULL_SQL" 2>/dev/null || true)
+synct_full_s=$(psql_coord primary -c "$FULL_SQL" 2>/dev/null || true)
+if [ -z "$synct_full_p" ] || [ "$synct_full_p" != "$synct_full_s" ]; then
+    die "syncrep_timeout: final full checksum mismatch primary='$synct_full_p' standby='$synct_full_s'"
+fi
+SYNCT_PRIMARY_CHECKSUM=$synct_full_p
+SYNCT_STANDBY_CHECKSUM=$synct_full_s
+SYNCT_CHECKSUMS_MATCH=1
+SYNCT_NO_SILENT_SYNC_ACK=1
+SYNCT_C_CONTRACT_VERIFIED=1
+SYNCT_STATUS="PASS"
+record_step "syncrep_timeout_semantics" "PASS" "standby container $PRIMARY_C network-disconnected: normal sync commit statement_timeout=500ms ignored/blocked >${SYNCT_NORMAL_OBSERVED_MS}ms wait_event=$SYNCT_NORMAL_WAIT_EVENT row_before_release=$SYNCT_NORMAL_ROW_BEFORE_RELEASE then pg_cancel_backend warning+local commit (rc=$SYNCT_NORMAL_RELEASE_RC ${SYNCT_NORMAL_RELEASE_MS}ms); COMMIT PREPARED statement_timeout=500ms warning+local COMMIT PREPARED ${SYNCT_CP_500_ELAPSED_MS}ms prepared_left=$SYNCT_CP_500_PREPARED_LEFT; big COMMIT PREPARED ${SYNCT_BIG_SAVEPOINTS} savepoints statement_timeout=1ms x${SYNCT_CP_ITERATIONS} all rc=0 warning+local commit min/max ${SYNCT_CP_BIG_DURATION_MIN_MS}/${SYNCT_CP_BIG_DURATION_MAX_MS}ms waiters=$SYNCT_CP_WAITERS_FINAL prepared=$SYNCT_CP_PREPARED_FINAL; cancel rc=$SYNCT_CANCEL_RC ${SYNCT_CANCEL_ELAPSED_MS}ms warning+local commit; terminate rc=$SYNCT_TERMINATE_RC ${SYNCT_TERMINATE_ELAPSED_MS}ms warning+connection_lost+local commit backend_gone=$SYNCT_TERMINATE_BACKEND_GONE; client_disconnect backend_still_waiting=$SYNCT_DISCONNECT_BACKEND_STILL_WAITING; before_resume primary_rows=$SYNCT_PRIMARY_ROWS_BEFORE_RESUME standby_rows=$SYNCT_STANDBY_ROWS_BEFORE_RESUME; restored network sync reattached row 930 healthy sync ok; rows 920..929 checksum=$SYNCT_ROWS_CHECKSUM full checksum=$SYNCT_PRIMARY_CHECKSUM matched; waiters_final=$SYNCT_WAITERS_FINAL prepared_final=$SYNCT_PREPARED_FINAL; no silent sync ack (W186 C contract verified)" "$(( ($(now_ms) - t0) / 1000 ))"
+record_step "ha_multicontainer_drill_complete" "PASS" "EXPERIMENTAL single-Docker-host multi-container HA+quorum+container-fencing drill passed: separate containers on isolated bridge network (no published host ports), lease epochs $INITIAL_EPOCH->$POSITIVE_EPOCH, container-stop fence confirmed before pg_promote, timeline $OLD_TIMELINE->$NEW_TIMELINE, rejoin verified, negative NO_MAJORITY/stale-epoch/FENCE_UNCONFIRMED refusals, SyncRep timeout/cancel C-contract regression verified; NOT multi-host/STONITH/production consensus/HA/SLA evidence" 0
 FINAL_STATUS="PASS"
 FINAL_EXIT=0
 exit 0

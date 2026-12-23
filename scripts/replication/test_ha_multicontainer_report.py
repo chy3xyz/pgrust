@@ -87,6 +87,7 @@ def valid_report():
                  "positive_container_fence_promotion", "client_reconnect_retry",
                  "rebuild_rejoin_sync", "negative_minority_refusal",
                  "negative_fence_unconfirmed_refusal",
+                 "syncrep_timeout_semantics",
                  "ha_multicontainer_drill_complete"):
         steps.append({"name": name, "status": "PASS", "seconds": 1, "detail": "synthetic"})
     return {
@@ -314,6 +315,86 @@ def valid_report():
             "local_only_row": 902,
             "local_commit_after_partition": True,
         },
+        "syncrep_timeout": {
+            "status": "PASS",
+            "scenario": "sync standby container network-disconnected; real SyncRep timeout/cancel semantics checked against PostgreSQL 18 C contract",
+            "standby_partitioned": True,
+            "standby_container": "w181-ha-demo-primary",
+            "c_contract_verified": True,
+            "statement_timeout_commit_ignored": True,
+            "normal_sync_commit": {
+                "row": 920,
+                "statement_timeout_ms": 500,
+                "observed_ms": 1200,
+                "timeout_ignored": True,
+                "alive_after_1200ms": True,
+                "wait_event": "SyncRep",
+                "row_committed_before_release": False,
+                "release": "pg_cancel_backend",
+                "release_rc": 0,
+                "release_elapsed_ms": 7,
+                "warning": True,
+                "local_commit": True,
+            },
+            "commit_prepared": {
+                "iterations": 5,
+                "big_savepoints": 8000,
+                "statement_timeout_ms": 1,
+                "all_rc_zero": True,
+                "all_warning": True,
+                "all_local_commit": True,
+                "duration_min_ms": 5,
+                "duration_max_ms": 12,
+                "hang_detected": False,
+                "waiters_final": 0,
+                "prepared_final": 0,
+                "normal_500ms": {
+                    "rc": 0,
+                    "elapsed_ms": 509,
+                    "warning": True,
+                    "local_commit": True,
+                    "prepared_left": 0,
+                },
+            },
+            "cancel": {
+                "row": 927,
+                "wait_event": "SyncRep",
+                "rc": 0,
+                "elapsed_ms": 6,
+                "warning": True,
+                "local_commit": True,
+            },
+            "terminate": {
+                "row": 928,
+                "wait_event": "SyncRep",
+                "rc": 2,
+                "elapsed_ms": 5,
+                "warning": True,
+                "local_commit": True,
+                "backend_gone": True,
+                "connection_lost": True,
+            },
+            "client_disconnect": {
+                "row": 929,
+                "wait_event": "SyncRep",
+                "backend_still_waiting": True,
+                "replicated_after_resume": True,
+            },
+            "primary_rows_before_resume": 9,
+            "standby_rows_before_resume": 0,
+            "restored": True,
+            "replication_resumed": True,
+            "post_resume_sync_row": 930,
+            "post_resume_sync_ok": True,
+            "rows": "920,921,922,923,924,925,926,927,928,929",
+            "rows_checksum": "10:0123456789abcdef0123456789abcdef",
+            "primary_checksum": "12:fedcba9876543210fedcba9876543210",
+            "standby_checksum": "12:fedcba9876543210fedcba9876543210",
+            "checksums_match": True,
+            "waiters_final": 0,
+            "prepared_final": 0,
+            "no_silent_sync_ack": True,
+        },
         "negative_minority": {
             "injected": True,
             "scenario": "stop witness containers w2/w3 (2/3 unavailable)",
@@ -444,6 +525,8 @@ class HaMulticontainerReportTest(unittest.TestCase):
         self.assertIn("not production", text.lower())
         self.assertIn("single Docker host", text)
         self.assertIn("container_stop", text)
+        self.assertIn("SyncRep timeout/cancel", text)
+        self.assertIn("no_silent_sync_ack=True", text)
 
     def test_rejects_flags_and_anti_production_claims(self):
         for field, value in (
@@ -697,6 +780,112 @@ class HaMulticontainerReportTest(unittest.TestCase):
             report = valid_report()
             report["blocked_sync"][field] = value
             self.assertTrue(render_fails(report), field)
+
+    def test_rejects_syncrep_timeout_hang_and_silent_ack(self):
+        report = valid_report()
+        del report["syncrep_timeout"]
+        self.assertTrue(render_fails(report), "missing block")
+        report = valid_report()
+        report["syncrep_timeout"]["commit_prepared"]["hang_detected"] = True
+        self.assertTrue(render_fails(report), "hang_detected")
+        report = valid_report()
+        report["syncrep_timeout"]["commit_prepared"]["duration_max_ms"] = 3500
+        self.assertTrue(render_fails(report), "duration bound")
+        report = valid_report()
+        report["syncrep_timeout"]["commit_prepared"]["all_rc_zero"] = False
+        self.assertTrue(render_fails(report), "rc")
+        report = valid_report()
+        report["syncrep_timeout"]["commit_prepared"]["all_warning"] = False
+        self.assertTrue(render_fails(report), "missing warning")
+        report = valid_report()
+        report["syncrep_timeout"]["commit_prepared"]["waiters_final"] = 1
+        self.assertTrue(render_fails(report), "waiters_final")
+        report = valid_report()
+        report["syncrep_timeout"]["commit_prepared"]["prepared_final"] = 1
+        self.assertTrue(render_fails(report), "prepared_final")
+        report = valid_report()
+        report["syncrep_timeout"]["commit_prepared"]["normal_500ms"]["prepared_left"] = 1
+        self.assertTrue(render_fails(report), "prepared_left")
+        report = valid_report()
+        report["syncrep_timeout"]["normal_sync_commit"]["row_committed_before_release"] = True
+        self.assertTrue(render_fails(report), "silent normal ack")
+        report = valid_report()
+        report["syncrep_timeout"]["no_silent_sync_ack"] = False
+        self.assertTrue(render_fails(report), "no_silent_sync_ack")
+        report = valid_report()
+        report["syncrep_timeout"]["standby_rows_before_resume"] = 9
+        self.assertTrue(render_fails(report), "pre-resume leak")
+        report = valid_report()
+        report["syncrep_timeout"]["waiters_final"] = 1
+        self.assertTrue(render_fails(report), "top-level waiters_final")
+        report = valid_report()
+        report["syncrep_timeout"]["prepared_final"] = 1
+        self.assertTrue(render_fails(report), "top-level prepared_final")
+
+    def test_rejects_syncrep_timeout_semantics_tampering(self):
+        for field, value in (("status", "FAIL"), ("scenario", "sync"),
+                             ("standby_partitioned", False),
+                             ("standby_container", ""),
+                             ("c_contract_verified", False),
+                             ("statement_timeout_commit_ignored", False),
+                             ("primary_rows_before_resume", 10),
+                             ("restored", False), ("replication_resumed", False),
+                             ("post_resume_sync_row", 931),
+                             ("post_resume_sync_ok", False),
+                             ("rows", "920,921"),
+                             ("rows_checksum", "9:0123456789abcdef0123456789abcdef"),
+                             ("primary_checksum", ""),
+                             ("checksums_match", False)):
+            report = valid_report()
+            report["syncrep_timeout"][field] = value
+            self.assertTrue(render_fails(report), field)
+        report = valid_report()
+        report["syncrep_timeout"]["standby_checksum"] = "12:00000000000000000000000000000000"
+        self.assertTrue(render_fails(report), "checksum mismatch")
+        for field, value in (("row", 921), ("statement_timeout_ms", 0),
+                             ("observed_ms", 200), ("timeout_ignored", False),
+                             ("alive_after_1200ms", False), ("wait_event", "IO"),
+                             ("release", "none"), ("release_rc", 1),
+                             ("release_elapsed_ms", -1), ("warning", False),
+                             ("local_commit", False)):
+            report = valid_report()
+            report["syncrep_timeout"]["normal_sync_commit"][field] = value
+            self.assertTrue(render_fails(report), "normal." + field)
+        for field, value in (("iterations", 4), ("iterations", 9),
+                             ("big_savepoints", 100), ("statement_timeout_ms", 500),
+                             ("all_local_commit", False), ("duration_min_ms", 0),
+                             ("duration_max_ms", 0), ("duration_min_ms", 20)):
+            report = valid_report()
+            report["syncrep_timeout"]["commit_prepared"][field] = value
+            self.assertTrue(render_fails(report), "cp." + field)
+        report = valid_report()
+        report["syncrep_timeout"]["commit_prepared"]["duration_min_ms"] = 20
+        report["syncrep_timeout"]["commit_prepared"]["duration_max_ms"] = 10
+        self.assertTrue(render_fails(report), "cp.min>max")
+        for field, value in (("rc", 1), ("elapsed_ms", 100), ("elapsed_ms", 3500),
+                             ("warning", False), ("local_commit", False)):
+            report = valid_report()
+            report["syncrep_timeout"]["commit_prepared"]["normal_500ms"][field] = value
+            self.assertTrue(render_fails(report), "cp500." + field)
+        for field, value in (("row", 928), ("wait_event", "IO"), ("rc", 1),
+                             ("elapsed_ms", 3500), ("warning", False),
+                             ("local_commit", False)):
+            report = valid_report()
+            report["syncrep_timeout"]["cancel"][field] = value
+            self.assertTrue(render_fails(report), "cancel." + field)
+        for field, value in (("row", 929), ("wait_event", "IO"), ("rc", 0),
+                             ("elapsed_ms", 3500), ("warning", False),
+                             ("local_commit", False), ("backend_gone", False),
+                             ("connection_lost", False)):
+            report = valid_report()
+            report["syncrep_timeout"]["terminate"][field] = value
+            self.assertTrue(render_fails(report), "terminate." + field)
+        for field, value in (("row", 930), ("wait_event", "IO"),
+                             ("backend_still_waiting", False),
+                             ("replicated_after_resume", False)):
+            report = valid_report()
+            report["syncrep_timeout"]["client_disconnect"][field] = value
+            self.assertTrue(render_fails(report), "disconnect." + field)
 
     def test_rejects_negative_minority_and_fence_failure_tampering(self):
         for field, value in (("injected", False), ("scenario", ""),

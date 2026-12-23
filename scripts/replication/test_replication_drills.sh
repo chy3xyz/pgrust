@@ -1487,6 +1487,82 @@ else
     not_ok "ha_multicontainer_drill artifact option validation" "$(cat "$ERR")"
 fi
 
+if run_expect 0 "ha_multicontainer help syncrep timeout" bash "$HA_MULTICONTAINER" --help \
+    && grep -q 'SyncRep timeout/cancel C-contract regression' "$OUT" \
+    && grep -q 'statement_timeout ignored' "$OUT" \
+    && grep -q 'COMMIT PREPARED warning+local commit' "$OUT" \
+    && grep -q 'no silent sync ack' "$OUT"; then
+    ok "ha_multicontainer_drill --help documents SyncRep timeout/cancel C-contract regression"
+else
+    not_ok "ha_multicontainer_drill --help syncrep timeout" "$(cat "$ERR")"
+fi
+
+if run_expect 0 "ha_multicontainer --check syncrep timeout plan" env DOCKER_BIN="$DOCKER_STUB" bash "$HA_MULTICONTAINER" --check \
+    --pgrust-bin "$PGRUST_BIN" --pgrust-share-dir "$PGRUST_BIN/share" --work-dir "$WORK" \
+    && grep -q 'syncrep-timeout-commit-prepared-cancel-terminate' "$OUT" \
+    && grep -q 'syncrep_timeout: normal-commit-statement_timeout=ignored commit-prepared-timeout=warning+local-commit big-prepared=5x8000-savepoints-1ms cancel-terminate-disconnect=warning+local-commit bounded=true' "$OUT"; then
+    ok "ha_multicontainer_drill --check advertises bounded SyncRep timeout/cancel stage without Docker"
+else
+    not_ok "ha_multicontainer_drill --check syncrep timeout plan" "$(cat "$ERR")"
+fi
+
+if grep -q 'SYNCT_BIG_ITERATIONS=5' "$HA_MULTICONTAINER" \
+    && grep -q 'SYNCT_BIG_SAVEPOINTS=8000' "$HA_MULTICONTAINER" \
+    && grep -q "SET statement_timeout='1ms';" "$HA_MULTICONTAINER" \
+    && grep -q "COMMIT PREPARED '%s';" "$HA_MULTICONTAINER" \
+    && grep -q 'timeout 3 psql' "$HA_MULTICONTAINER" \
+    && grep -q 'timeout 4 psql' "$HA_MULTICONTAINER"; then
+    ok "ha_multicontainer_drill bounds big COMMIT PREPARED wakeup-race iterations (5x8000 savepoints, 1ms, timeout guards)"
+else
+    not_ok "ha_multicontainer_drill syncrep timeout COMMIT PREPARED matrix markers"
+fi
+
+if grep -q "SET statement_timeout='500ms';" "$HA_MULTICONTAINER" \
+    && grep -q 'timeout must be ignored per C' "$HA_MULTICONTAINER" \
+    && grep -q 'SYNCT_NORMAL_ROW_BEFORE_RELEASE=0' "$HA_MULTICONTAINER" \
+    && grep -q 'SELECT pg_cancel_backend' "$HA_MULTICONTAINER" \
+    && grep -q 'canceling wait for synchronous replication due to user request' "$HA_MULTICONTAINER" \
+    && grep -q 'SYNCT_STATEMENT_TIMEOUT_COMMIT_IGNORED=1' "$HA_MULTICONTAINER"; then
+    ok "ha_multicontainer_drill enforces normal sync commit statement_timeout ignored + local cancel (C semantics)"
+else
+    not_ok "ha_multicontainer_drill normal commit timeout-ignored semantics"
+fi
+
+if grep -q 'SELECT pg_terminate_backend' "$HA_MULTICONTAINER" \
+    && grep -q 'canceling the wait for synchronous replication and terminating connection due to administrator command' "$HA_MULTICONTAINER" \
+    && grep -q 'SYNCT_TERMINATE_BACKEND_GONE=1' "$HA_MULTICONTAINER" \
+    && grep -q 'client_disconnect' "$HA_MULTICONTAINER" \
+    && grep -q 'SYNCT_DISCONNECT_BACKEND_STILL_WAITING=1' "$HA_MULTICONTAINER" \
+    && grep -q 'backend_still_waiting' "$HA_MULTICONTAINER"; then
+    ok "ha_multicontainer_drill checks cancel/terminate/client-disconnect warnings, local commit and backend state"
+else
+    not_ok "ha_multicontainer_drill cancel/terminate/disconnect matrix markers"
+fi
+
+if grep -q 'SYNCT_STANDBY_ROWS_BEFORE_RESUME' "$HA_MULTICONTAINER" \
+    && grep -q 'SYNCT_STANDBY_ROWS_BEFORE_RESUME" != "0"' "$HA_MULTICONTAINER" \
+    && grep -q 'SYNCT_REPLICATION_RESUMED=1' "$HA_MULTICONTAINER" \
+    && grep -q 'no_silent_sync_ack' "$HA_MULTICONTAINER" \
+    && grep -q 'SYNCT_WAITERS_FINAL' "$HA_MULTICONTAINER" \
+    && grep -q 'SYNCT_PREPARED_FINAL' "$HA_MULTICONTAINER"; then
+    ok "ha_multicontainer_drill rejects silent sync acks and verifies resume/checksums/waiters/prepared cleanup"
+else
+    not_ok "ha_multicontainer_drill no-silent-ack/resume contract markers"
+fi
+
+HMC_REPORT_PY="$SCRIPT_DIR/../ci/experimental_report.py"
+if grep -q '"syncrep_timeout": {' "$HA_MULTICONTAINER" \
+    && grep -q 'c_contract_verified' "$HA_MULTICONTAINER" \
+    && grep -q 'duration_max_ms' "$HA_MULTICONTAINER" \
+    && grep -q 'syncrep_timeout' "$HMC_REPORT_PY" \
+    && grep -q 'hang_detected' "$HMC_REPORT_PY" \
+    && grep -q 'no_silent_sync_ack' "$HMC_REPORT_PY" \
+    && grep -q 'syncrep_timeout_semantics' "$HMC_REPORT_PY"; then
+    ok "ha_multicontainer_drill report emits syncrep_timeout block and validator fails closed on it"
+else
+    not_ok "ha_multicontainer_drill syncrep_timeout report/validator markers"
+fi
+
 printf '\n%s: %d passed, %d failed\n' "$SCRIPT_NAME" "$PASS" "$FAIL"
 if [ "$FAIL" -ne 0 ]; then
     exit 1

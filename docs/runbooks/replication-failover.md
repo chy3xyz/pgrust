@@ -690,10 +690,21 @@ majority epoch 2; automatic external **container_stop** fencing
 bounded client retry to standby container IP; rebuild/rejoin via official
 `pg_basebackup` + `pg_verifybackup` async->sync; negative witness-minority
 `NO_MAJORITY` + stale epoch `STALE_EPOCH`; negative injected container-stop
-failure `FENCE_UNCONFIRMED` refusal with no promotion/dual-write. Default
-cleanup removes containers/network/volumes/temp dirs unless `--keep`. Report
-validation is fail-closed via `scripts/ci/experimental_report.py
-ha-multicontainer`. This is **single Docker host/local Docker daemon only**:
+failure `FENCE_UNCONFIRMED` refusal with no promotion/dual-write. After
+network restore it also runs the `syncrep_timeout_semantics` stage (W193):
+disconnect the standby container, verify normal sync commit
+`statement_timeout=500ms` is ignored/blocked per C then cancel locally;
+`COMMIT PREPARED` with `statement_timeout=500ms` and `5x` 8000-savepoint
+prepared transactions with `statement_timeout=1ms` emit C WARNING + local
+`COMMIT PREPARED` promptly (bounded timeout guards; fail on hang/leftover
+waiter/prepared state); `pg_cancel_backend`/`pg_terminate_backend`/client
+disconnect warnings and local commit/backend behavior; then reconnect, verify
+rows/checksums replicate, post-resume healthy sync, no silent ack. Report
+adds fail-closed-required `syncrep_timeout` block/step (old reports without it
+are rejected by the validator). Default cleanup removes
+containers/network/volumes/temp dirs unless `--keep`. Report validation is
+fail-closed via `scripts/ci/experimental_report.py ha-multicontainer`. This is
+**single Docker host/local Docker daemon only**:
 separate containers are not multi-host/physical failure domains, witnesses are
 a simplified consensus simulation, fencing is not STONITH/out-of-band/storage
 lease fencing (`multi_host=false`, `stonith_proof=false`,
@@ -787,7 +798,13 @@ Operational rules:
   `COMMIT PREPARED` on a large prepared txn with `statement_timeout=1ms`);
   keep watch-queue cleanup (`SyncRepCancelWait`) and compare against native
   PG18.7 with the matrix in `docs/production/replication-live-results.md`
-  (W186).
+  (W186). W193 wires this matrix into the repeatable multi-container HA drill
+  (`ha_multicontainer_drill.sh` `syncrep_timeout_semantics` stage:
+  standby-container partition, `5x` 8000-savepoint 1ms `COMMIT PREPARED`
+  iterations, cancel/terminate/disconnect, row/checksum/no-silent-ack checks)
+  and requires the verified `syncrep_timeout` report block in the fail-closed
+  validator; run it alongside the HA drill whenever SyncRep/latch code
+  changes.
 - After promoting a pgrust/native standby that inherited
   `synchronous_standby_names`, clear it and reload before new writes;
   `pg_stat_replication` should be empty (except any intentionally connected

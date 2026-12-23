@@ -2754,6 +2754,45 @@ reconnect behavior and the Unix-socket/plaintext paths intact.
   shipping/alerting integration, hosted CI/systemd timer firing/x86_64.
 
 
+### W193 update (2026-12-24): SyncRep timeout/cancel wired into multi-container HA drill gate
+
+- **Repeatable live stage:** `scripts/replication/ha_multicontainer_drill.sh`
+  now runs a `syncrep_timeout_semantics` stage on separate primary/standby
+  containers: prepares 6 two-phase transactions (one normal + `5x` 8000
+  savepoint), disconnects the standby container from the isolated bridge,
+  runs the W186 C-contract matrix, reconnects, verifies catch-up/checksums/no
+  silent ack, and records the strict `syncrep_timeout` report block. Full
+  live drill on the W186 arm64 artifact (tar SHA-256
+  `b12554f36e31eac7dc7e67a443adfb1ad89707520bd70f551c28e49e46e97662`) PASS
+  exit 0 (32s, 10 steps) with all prior W181 steps plus timeout stage PASS
+  (6s): normal sync commit `statement_timeout=500ms` ignored/blocked
+  `observed_ms=1366` on `SyncRep` (row absent before release) then
+  `pg_cancel_backend` WARNING+local commit 53ms; `COMMIT PREPARED` 500ms
+  WARNING+local `COMMIT PREPARED` 571ms `prepared_left=0`; `5x` 8000-savepoint
+  `COMMIT PREPARED` `statement_timeout=1ms` all rc=0 WARNING+local 51..58ms,
+  `hang_detected=false`, `waiters_final=0`, `prepared_final=0`;
+  `pg_cancel_backend` 63ms WARNING+local; `pg_terminate_backend` rc=2 55ms
+  WARNING+connection lost+local commit+backend gone; client disconnect
+  backend remains waiting on `SyncRep` then replicates; pre-resume primary 9
+  rows/standby 0; post-resume sync+healthy row 930; rows 920..929 checksum
+  `10:fe4fcb72b2919deb7363f0e79e544b4e`, full checksum
+  `18:797825775d54c5b453bf260c8d792a04` primary=standby, no silent ack.
+- **Fail-closed validator/tests:** `experimental_report.py ha-multicontainer`
+  now requires the `syncrep_timeout` block/step and rejects hang,
+  missing/nonzero warning/rc, nonzero waiters/prepared leftovers, silent ack,
+  pre-resume leakage, checksum mismatch; schema is strict (old reports
+  without `syncrep_timeout` rejected), synthetic fixtures updated.
+  `test_ha_multicontainer_report.py` 17 tests (+2),
+  `test_replication_drills.sh` 114 passed/0 failed (+7), `verify-all.sh`
+  comments updated; no workflow/Rust change; no pgrust bug reappeared.
+- **Evidence/gaps:** cleanup 0/0/0 leftovers, no host ports; evidence
+  `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w193-syncrep-timeout-drill/`
+  (`report.json`, `drill-stdout.log`, `drill-stderr.log`,
+  `validator-summary.txt`). Remaining: single Docker host/arm64 lab only, no
+  x86_64/release/hosted CI or production HA; `statement_timeout` cannot bound
+  a normal sync commit (C semantics; use cancel/terminate/clear
+  `synchronous_standby_names`).
+
 ### W186 update (2026-12-24): SyncRep wait timeout/interrupt lost-wakeup fix
 
 - **Root cause/fix:** `WaitLatch`/`WaitLatchOrSocket` drained deferred timeout

@@ -99,14 +99,14 @@ plus the local-only concurrency-models lane):
                                       scripts/replication/*.sh; offline self-tests
                                       scripts/ops/test_pitr_drill.sh (79 cases),
                                       scripts/replication/test_replication_drills.sh
-                                      (107 cases), scripts/replication/
+                                      (114 cases), scripts/replication/
                                       test_ha_quorum_report.py (13 cases),
                                       scripts/replication/
                                       test_netns_partition_report.py (10 cases),
                                       scripts/replication/
                                       test_ha_auto_failover_report.py (17 cases),
                                       scripts/replication/
-                                      test_ha_multicontainer_report.py (15 cases),
+                                      test_ha_multicontainer_report.py (17 cases),
                                       scripts/ops/test_preflight_upgrade.sh
                                       (PGRUST_FORMAT/CRC/v0.3 scan/legacy-current),
                                       scripts/ops/test_walgen_fault_repair_drill.sh
