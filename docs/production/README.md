@@ -1300,3 +1300,29 @@ long soak.
   paths compiled but not live-tested; `-W` prompts after conninfo resolution;
   Linux arm64 fast-profile psql only (no x86_64/release artifact or hosted
   CI); `sslcompression=1` runtime behavior beyond NO_COMPRESSION unverified.
+
+## W190 gated pgrust self-PITR cadence (2026-12-24)
+
+`scripts/ops/pitr_cadence.sh --mode pgrust --experimental-pgrust-pitr
+--pgrust-bin DIR` adds a gated experimental self-PITR cadence (exit 3
+without the gate; native PG18 mode remains the supported production path
+and is unchanged). It fail-closed validates the pgrust artifact/share
+(optional `--require-library-extensions`), plain basebackups with
+WALGEN/`manifest-*.pgrcm` stamp binding, and `.pgrc` archive parts, then
+optionally runs `pitr_drill.sh --offline --experimental-pgrust`
+pgrust->pgrust self-restore (offline pgrust flavors newly accepted; mixed
+flavors/source-mutating options rejected). Reports/history schema
+(`pgrust-pitr-cadence-report-v1`/`-history-v1`) gain
+`flavor`/`experimental`/`production_supported=false`/`gate`/`pgrust.*`
+fields. Offline: `test_pitr_cadence.sh` **130 passed**,
+`test_pitr_drill.sh` **89 cases** (bash/shellcheck clean). Live disposable
+`postgres:18 --network none` on the W168 arm64 full artifact (pgrust
+ordinary + `pgrcolumnar` source, official `pg_basebackup -X none`, WALGEN
+`2 756 / 3 756`, 5 segments, source stopped): gated check PASS,
+verify-only PASS (RPO 1 s), full drill PASS (marker=2/events=3,
+RTO 2 s/recovery 2 s) and early drill PASS (RTO 3 s), history preserved
+(0600), negatives PASS (missing gate rc=3, corrupt WAL, missing segment,
+WALGEN mismatch, wrong assertion); inline `.pgrc` parts = 0. Evidence
+`/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w190-self-pitr-cadence/`.
+Remaining: by-reference live cadence, scale RTO/RPO, offsite/encryption,
+x86_64/hosted/scheduled pgrust timers. Not production PITR evidence.

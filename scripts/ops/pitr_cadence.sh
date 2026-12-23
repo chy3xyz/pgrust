@@ -23,7 +23,15 @@
 #   - writes atomic mode-0600 JSON/Markdown reports and appends one fsynced
 #     JSONL history record (mode 0600, existing lines preserved).
 #
-# Exit codes: 0 PASS, 1 verification/drill failure, 2 usage error.
+# --mode pgrust is an explicitly gated, experimental self-PITR cadence
+# (requires --experimental-pgrust-pitr and --pgrust-bin DIR): it validates a
+# pgrust artifact, WALGEN generation stamps, pgrust archive .pgrc parts and a
+# pg_basebackup taken from pgrust, then optionally runs the experimental
+# pgrust-source -> pgrust-target offline self-restore via pitr_drill.sh. It is
+# never production PITR evidence; --mode native (official PostgreSQL 18) stays
+# the default and supported production path.
+#
+# Exit codes: 0 PASS, 1 verification/drill failure, 2 usage error, 3 gated.
 set -euo pipefail
 umask 077
 
@@ -38,6 +46,10 @@ WAL_ARCHIVE_INPUTS=()
 WAL_ARCHIVE_COUNT=0
 PG_BIN=${PG_BIN:-}
 MODE=${PITR_CADENCE_MODE:-native}
+EXPERIMENTAL_PGRUST_PITR=0
+PGRUST_BIN=${PITR_CADENCE_PGRUST_BIN:-}
+PGRUST_SHAREDIR=${PITR_CADENCE_PGRUST_SHAREDIR:-}
+REQUIRE_LIBRARY_EXTENSIONS=0
 MAX_AGE_SECONDS=${PITR_CADENCE_MAX_AGE_SECONDS:-86400}
 MAX_RPO_SECONDS=${PITR_CADENCE_MAX_RPO_SECONDS:-86400}
 MAX_RTO_SECONDS=${PITR_CADENCE_MAX_RTO_SECONDS:-}
@@ -71,6 +83,7 @@ EXPECT_CHECKSUM_COUNT=0
 VERIFY_SQLS=()
 VERIFY_SQL_COUNT=0
 GENERIC_SQL="SELECT current_setting('server_version_num')::int / 10000 = 18 AND (SELECT count(*) FROM pg_catalog.pg_class) > 0"
+PGRUST_GENERIC_SQL="SELECT current_setting('server_version_num')::int / 10000 = 18 AND (SELECT count(*) FROM pg_catalog.pg_class) > 0 AND (SELECT version() LIKE '%pgrust%')"
 
 NOW_EPOCH=""
 NOW_ISO=$(date -u +%Y-%m-%dT%H:%M:%SZ)
@@ -171,6 +184,26 @@ PG_POSTGRES_BIN=""
 TOOL_CHECKED=0
 TOOL_OK=1
 
+# Experimental pgrust self-PITR cadence state.
+PGRUST_BIN_RESOLVED=""
+PGRUST_SHAREDIR_RESOLVED=""
+PGRUST_ARTIFACT_OK=0
+PGRUST_ARTIFACT_VERSION=""
+PGRUST_SHAREDIR_SOURCE=""
+LIBRARY_EXTENSIONS_JSON="[]"
+WALGEN_COUNT=0
+WALGEN_MANIFEST_DIRS=0
+WALGEN_STAMPED_DIRS=0
+WALGEN_LEGACY_DIRS=0
+WALGEN_MANIFEST_FILES=0
+WALGEN_SHA=""
+WALGEN_FILES_JSON="[]"
+PGRC_NAMES=()
+PGRC_SHAS=()
+PGRC_COUNT=0
+PGRC_BYTES=0
+PGRC_SHA=""
+
 usage() {
     cat <<'EOF'
 Usage: pitr_cadence.sh --backup-dir DIR --wal-archive-dir DIR [options]
@@ -210,9 +243,28 @@ Cadence thresholds:
 PITR drill (enabled by default; skipped with --verify-only):
   --verify-only           Verify base backup, manifest, WAL archive, age/RPO,
                           and continuity only; do not restore.
-  --mode native           Native PostgreSQL 18 cadence mode (default). The
-                          experimental pgrust self-PITR path remains gated in
-                          pitr_drill.sh and is rejected here.
+  --mode native|pgrust    native (default): supported official PostgreSQL 18
+                          cadence path. pgrust: explicitly gated experimental
+                          pgrust self-PITR cadence (requires
+                          --experimental-pgrust-pitr and --pgrust-bin DIR;
+                          not production PITR evidence; validates WALGEN
+                          stamps, pgrust archive .pgrc parts, then optionally
+                          runs the experimental pgrust -> pgrust offline
+                          self-restore via pitr_drill.sh). Without
+                          --experimental-pgrust-pitr, --mode pgrust exits 3.
+  --experimental-pgrust-pitr
+                          Explicit acknowledgement for --mode pgrust. Rejected
+                          with --mode native. (--experimental-pgrust is
+                          accepted as an alias.)
+  --pgrust-bin DIR        pgrust artifact bin directory for --mode pgrust
+                          (postgres, psql, share/postgres.bki and share/
+                          timezone). Env: PITR_CADENCE_PGRUST_BIN.
+  --pgrust-sharedir DIR   pgrust share tree for --mode pgrust (default:
+                          <pgrust-bin>/share, or PGRUST_PGSHAREDIR).
+  --require-library-extensions
+                          With --mode pgrust: require pgcrypto/hstore/uuid-ossp
+                          extension controls in the pgrust share tree (full-
+                          feature artifact check; not a load test).
   --target-time TIME      Recovery target timestamp (for example
                           '2026-12-24 12:00:00+00'). Mutually exclusive with
                           --target-lsn. 'now' is rejected because cadence must
@@ -262,7 +314,7 @@ Planning/output:
                           PITR_CADENCE_NOW_EPOCH).
   -h, --help              Show this help.
 
-Exit codes: 0 PASS, 1 verification/drill failure, 2 usage error.
+Exit codes: 0 PASS, 1 verification/drill failure, 2 usage error, 3 gated.
 EOF
 }
 
@@ -270,6 +322,13 @@ usage_error() {
     printf '%s: error: %s\n' "$SCRIPT_NAME" "$*" >&2
     printf 'Try %s --help\n' "$SCRIPT_NAME" >&2
     exit 2
+}
+
+gate_error() {
+    printf '%s: error: %s\n' "$SCRIPT_NAME" "$*" >&2
+    printf '%s:        Experimental pgrust self-PITR cadence is NOT production PITR evidence; native PostgreSQL 18 (--mode native) remains the supported production path.\n' "$SCRIPT_NAME" >&2
+    printf '%s:        See docs/runbooks/backup-restore-pitr.md §5.5.\n' "$SCRIPT_NAME" >&2
+    exit 3
 }
 
 info() {
@@ -449,6 +508,32 @@ while [ $# -gt 0 ]; do
             ;;
         --mode=*)
             MODE=${1#*=}
+            shift
+            ;;
+        --experimental-pgrust-pitr|--experimental-pgrust)
+            EXPERIMENTAL_PGRUST_PITR=1
+            shift
+            ;;
+        --pgrust-bin|--target-pg-bin)
+            need_value "$1" "$#"
+            PGRUST_BIN=$2
+            shift 2
+            ;;
+        --pgrust-bin=*|--target-pg-bin=*)
+            PGRUST_BIN=${1#*=}
+            shift
+            ;;
+        --pgrust-sharedir|--target-pgrust-sharedir)
+            need_value "$1" "$#"
+            PGRUST_SHAREDIR=$2
+            shift 2
+            ;;
+        --pgrust-sharedir=*|--target-pgrust-sharedir=*)
+            PGRUST_SHAREDIR=${1#*=}
+            shift
+            ;;
+        --require-library-extensions)
+            REQUIRE_LIBRARY_EXTENSIONS=1
             shift
             ;;
         --target-time|--recovery-target-time)
@@ -653,11 +738,29 @@ done
 [ "$WAL_ARCHIVE_COUNT" -gt 0 ] || usage_error "missing --wal-archive-dir DIR (or --archive-dir DIR)"
 
 case "$MODE" in
-    native) ;;
-    pgrust)
-        usage_error "--mode pgrust is gated/experimental: pgrust self-PITR is not production-validated; use --mode native (native PG18 cadence) and the gated pitr_drill.sh --experimental-pgrust path for experimental drills"
+    native)
+        if [ "$EXPERIMENTAL_PGRUST_PITR" -eq 1 ]; then
+            usage_error "--experimental-pgrust-pitr requires --mode pgrust (native PG18 cadence needs no experimental acknowledgement)"
+        fi
+        if [ "$REQUIRE_LIBRARY_EXTENSIONS" -eq 1 ]; then
+            usage_error "--require-library-extensions requires --mode pgrust"
+        fi
+        if [ -n "$PGRUST_BIN" ]; then
+            usage_error "--pgrust-bin requires --mode pgrust"
+        fi
+        if [ -n "$PGRUST_SHAREDIR" ]; then
+            usage_error "--pgrust-sharedir requires --mode pgrust"
+        fi
         ;;
-    *) usage_error "--mode must be native (pgrust is not supported by cadence), got '$MODE'" ;;
+    pgrust)
+        if [ "$EXPERIMENTAL_PGRUST_PITR" -ne 1 ]; then
+            gate_error "--mode pgrust is gated/experimental: pgrust self-PITR is not production-validated; pass --mode pgrust --experimental-pgrust-pitr and --pgrust-bin DIR to run the experimental self-PITR cadence"
+        fi
+        if [ -z "$PGRUST_BIN" ]; then
+            usage_error "--mode pgrust requires --pgrust-bin DIR (pgrust artifact bin directory)"
+        fi
+        ;;
+    *) usage_error "--mode must be native or pgrust, got '$MODE'" ;;
 esac
 
 if ! is_uint "$MAX_AGE_SECONDS"; then
@@ -1079,6 +1182,117 @@ check_tool_major18() {
     return 0
 }
 
+resolve_pgrust_artifact() {
+    [ "$MODE" = pgrust ] || return 0
+    PGRUST_ARTIFACT_OK=0
+    if [ ! -d "$PGRUST_BIN" ]; then
+        fail_check "pgrust-bin" "pgrust artifact directory does not exist: $PGRUST_BIN"
+        return 0
+    fi
+    PGRUST_BIN_RESOLVED=$(cd "$PGRUST_BIN" && pwd -P) || {
+        fail_check "pgrust-bin" "cannot resolve pgrust artifact directory: $PGRUST_BIN"
+        return 0
+    }
+    local ppostgres="$PGRUST_BIN_RESOLVED/postgres" ppsql="$PGRUST_BIN_RESOLVED/psql"
+    local pver="" ppsqlver="" pmajor="" ppsqlmajor=""
+    if [ ! -x "$ppostgres" ]; then
+        fail_check "pgrust-bin" "pgrust artifact is missing executable postgres: $ppostgres"
+        return 0
+    fi
+    if [ ! -x "$ppsql" ]; then
+        fail_check "pgrust-bin" "pgrust artifact is missing executable psql: $ppsql"
+        return 0
+    fi
+    if ! pver=$("$ppostgres" --version 2>/dev/null); then
+        fail_check "pgrust-bin" "failed to run pgrust postgres --version: $ppostgres"
+        return 0
+    fi
+    case "$pver" in
+        *pgrust*|*PGRUST*) ;;
+        *)
+            fail_check "pgrust-bin" "artifact mismatch: pgrust postgres must report pgrust, got: $pver"
+            return 0
+            ;;
+    esac
+    pmajor=$(printf '%s\n' "$pver" | sed -n 's/.*PostgreSQL[^0-9]*\([0-9][0-9]*\).*/\1/p' | head -n 1)
+    if [ "$pmajor" != "18" ]; then
+        fail_check "pgrust-bin" "artifact mismatch: pgrust postgres must be PostgreSQL 18 compatible (major 18), got: $pver"
+        return 0
+    fi
+    if ! ppsqlver=$("$ppsql" --version 2>/dev/null); then
+        fail_check "pgrust-bin" "failed to run pgrust psql --version: $ppsql"
+        return 0
+    fi
+    case "$ppsqlver" in
+        *pgrust*|*PGRUST*) ;;
+        *)
+            fail_check "pgrust-bin" "artifact mismatch: pgrust psql must report pgrust, got: $ppsqlver"
+            return 0
+            ;;
+    esac
+    ppsqlmajor=$(printf '%s\n' "$ppsqlver" | sed -n 's/.*PostgreSQL[^0-9]*\([0-9][0-9]*\).*/\1/p' | head -n 1)
+    if [ "$ppsqlmajor" != "18" ]; then
+        fail_check "pgrust-bin" "artifact mismatch: pgrust psql must be PostgreSQL 18 compatible (major 18), got: $ppsqlver"
+        return 0
+    fi
+    local share=""
+    PGRUST_SHAREDIR_SOURCE=""
+    if [ -n "$PGRUST_SHAREDIR" ]; then
+        share=$PGRUST_SHAREDIR
+        PGRUST_SHAREDIR_SOURCE="--pgrust-sharedir"
+    elif [ -n "${PGRUST_PGSHAREDIR:-}" ]; then
+        share=$PGRUST_PGSHAREDIR
+        PGRUST_SHAREDIR_SOURCE="PGRUST_PGSHAREDIR"
+    else
+        share="$PGRUST_BIN_RESOLVED/share"
+        PGRUST_SHAREDIR_SOURCE="bin/share"
+    fi
+    if [ ! -d "$share" ]; then
+        fail_check "pgrust-sharedir" "pgrust share tree does not exist: $share (set --pgrust-sharedir or place share beside --pgrust-bin)"
+        return 0
+    fi
+    PGRUST_SHAREDIR_RESOLVED=$(cd "$share" && pwd -P) || {
+        fail_check "pgrust-sharedir" "cannot resolve pgrust share tree: $share"
+        return 0
+    }
+    if [ ! -f "$PGRUST_SHAREDIR_RESOLVED/postgres.bki" ]; then
+        fail_check "pgrust-sharedir" "pgrust share tree is missing postgres.bki: $PGRUST_SHAREDIR_RESOLVED"
+        return 0
+    fi
+    if [ ! -d "$PGRUST_SHAREDIR_RESOLVED/timezone" ]; then
+        fail_check "pgrust-sharedir" "pgrust share tree is missing timezone/: $PGRUST_SHAREDIR_RESOLVED"
+        return 0
+    fi
+    if [ "$REQUIRE_LIBRARY_EXTENSIONS" -eq 1 ]; then
+        local ext ext_ok=1 ext_json=""
+        local ext_checked=()
+        for ext in pgcrypto hstore uuid-ossp; do
+            if [ ! -r "$PGRUST_SHAREDIR_RESOLVED/extension/$ext.control" ] || [ ! -s "$PGRUST_SHAREDIR_RESOLVED/extension/$ext.control" ]; then
+                fail_check "pgrust-library-extensions" "required library-backed extension control missing/empty in pgrust share: extension/$ext.control"
+                ext_ok=0
+            else
+                ext_checked[${#ext_checked[@]}]=$ext
+            fi
+        done
+        local ei=0
+        ext_json="["
+        while [ "$ei" -lt "${#ext_checked[@]}" ]; do
+            if [ "$ei" -gt 0 ]; then ext_json="$ext_json, "; fi
+            ext_json="$ext_json$(json_q "${ext_checked[$ei]}")"
+            ei=$((ei + 1))
+        done
+        ext_json="$ext_json]"
+        LIBRARY_EXTENSIONS_JSON=$ext_json
+        if [ "$ext_ok" -eq 1 ]; then
+            pass_check "pgrust-library-extensions" "full-feature pgrust share contains pgcrypto/hstore/uuid-ossp extension controls (not a runtime load test)"
+        fi
+    fi
+    PGRUST_ARTIFACT_VERSION=$pver
+    PGRUST_ARTIFACT_OK=1
+    pass_check "pgrust-bin" "pgrust artifact validated: $pver (psql: $ppsqlver; share: $PGRUST_SHAREDIR_RESOLVED via $PGRUST_SHAREDIR_SOURCE)"
+    return 0
+}
+
 resolve_tools() {
     [ "$TOOL_CHECKED" -eq 1 ] && return 0
     TOOL_CHECKED=1
@@ -1107,23 +1321,36 @@ resolve_tools() {
         TOOL_OK=0
     fi
     if [ "$DRILL_REQUESTED" -eq 1 ]; then
-        if PG_BASEBACKUP_BIN=$(resolve_pg_tool pg_basebackup); then
-            check_tool_major18 pg_basebackup "$PG_BASEBACKUP_BIN" || { TOOL_OK=0; PG_BASEBACKUP_BIN=""; }
+        if [ "$MODE" = pgrust ]; then
+            if [ -z "$PG_VERIFYBACKUP_BIN" ]; then
+                fail_check "pg-verifybackup" "required official PostgreSQL 18 pg_verifybackup not found for pgrust self-restore drill; set --pg-bin/PG_BIN or PATH"
+                TOOL_OK=0
+            fi
+            if PG_PSQL_BIN=$(resolve_pg_tool psql); then
+                check_tool_major18 psql "$PG_PSQL_BIN" || { TOOL_OK=0; PG_PSQL_BIN=""; }
+            else
+                fail_check "psql" "required official PostgreSQL 18 psql not found; set --pg-bin/PG_BIN or PATH"
+                TOOL_OK=0
+            fi
         else
-            fail_check "pg-basebackup" "required pg_basebackup (PostgreSQL 18) not found; set --pg-bin/PG_BIN or PATH"
-            TOOL_OK=0
-        fi
-        if PG_PSQL_BIN=$(resolve_pg_tool psql); then
-            check_tool_major18 psql "$PG_PSQL_BIN" || { TOOL_OK=0; PG_PSQL_BIN=""; }
-        else
-            fail_check "psql" "required psql (PostgreSQL 18) not found; set --pg-bin/PG_BIN or PATH"
-            TOOL_OK=0
-        fi
-        if PG_POSTGRES_BIN=$(resolve_pg_tool postgres); then
-            check_tool_major18 postgres "$PG_POSTGRES_BIN" || { TOOL_OK=0; PG_POSTGRES_BIN=""; }
-        else
-            fail_check "postgres" "required postgres (PostgreSQL 18) not found; set --pg-bin/PG_BIN or PATH"
-            TOOL_OK=0
+            if PG_BASEBACKUP_BIN=$(resolve_pg_tool pg_basebackup); then
+                check_tool_major18 pg_basebackup "$PG_BASEBACKUP_BIN" || { TOOL_OK=0; PG_BASEBACKUP_BIN=""; }
+            else
+                fail_check "pg-basebackup" "required pg_basebackup (PostgreSQL 18) not found; set --pg-bin/PG_BIN or PATH"
+                TOOL_OK=0
+            fi
+            if PG_PSQL_BIN=$(resolve_pg_tool psql); then
+                check_tool_major18 psql "$PG_PSQL_BIN" || { TOOL_OK=0; PG_PSQL_BIN=""; }
+            else
+                fail_check "psql" "required psql (PostgreSQL 18) not found; set --pg-bin/PG_BIN or PATH"
+                TOOL_OK=0
+            fi
+            if PG_POSTGRES_BIN=$(resolve_pg_tool postgres); then
+                check_tool_major18 postgres "$PG_POSTGRES_BIN" || { TOOL_OK=0; PG_POSTGRES_BIN=""; }
+            else
+                fail_check "postgres" "required postgres (PostgreSQL 18) not found; set --pg-bin/PG_BIN or PATH"
+                TOOL_OK=0
+            fi
         fi
         if [ ! -f "$PITR_SCRIPT" ] || [ ! -r "$PITR_SCRIPT" ]; then
             fail_check "pitr-script" "PITR drill script is missing or unreadable: $PITR_SCRIPT"
@@ -1131,7 +1358,11 @@ resolve_tools() {
         fi
     fi
     if [ "$TOOL_OK" -eq 1 ]; then
-        pass_check "pg-tools" "PostgreSQL 18 tools resolved (pg_waldump${PG_VERIFYBACKUP_BIN:+ pg_verifybackup}${PG_BASEBACKUP_BIN:+ pg_basebackup psql postgres})"
+        if [ "$MODE" = pgrust ]; then
+            pass_check "pg-tools" "official PostgreSQL 18 tools resolved for pgrust cadence (pg_waldump${PG_VERIFYBACKUP_BIN:+ pg_verifybackup}${PG_PSQL_BIN:+ psql}; official pg_basebackup/native postgres not required for offline self-restore)"
+        else
+            pass_check "pg-tools" "PostgreSQL 18 tools resolved (pg_waldump${PG_VERIFYBACKUP_BIN:+ pg_verifybackup}${PG_BASEBACKUP_BIN:+ pg_basebackup psql postgres})"
+        fi
     fi
     return 0
 }
@@ -1525,6 +1756,205 @@ EOF
     fi
 }
 
+# --- Experimental pgrust WALGEN/stamp validation ----------------------------
+
+manifest_header_info() {
+    local file=$1 size
+    size=$(file_size "$file" 2>/dev/null) || return 1
+    [ "$size" -ge 72 ] || return 1
+    od -An -v -tu1 -N 72 "$file" | awk '
+        { for (i = 1; i <= NF; i++) b[n++] = $i }
+        function u32(o) { return b[o] + b[o+1]*256 + b[o+2]*65536 + b[o+3]*16777216 }
+        function u64(o) { return u32(o) + u32(o+4)*4294967296 }
+        END {
+            if (n < 72) { print "0 0 0 0 0 0"; exit }
+            magic = (b[40]==80 && b[41]==82 && b[42]==67 && b[43]==77)
+            printf "%d %d %d %.0f %.0f %.0f\n", magic, u32(44), u32(68), u64(0), u64(8), u64(16)
+        }'
+}
+
+walgen_parse_file() {
+    local file=$1 size
+    size=$(file_size "$file" 2>/dev/null) || return 1
+    [ "$size" -gt 0 ] && [ "$size" -le 65536 ] || return 1
+    awk '
+        BEGIN { ok = 1; n = 0 }
+        { if ($0 ~ /\r$/) ok = 0 }
+        NR == 1 { if ($0 != "pgrc-walgen 1") ok = 0; next }
+        {
+            if ($0 == "" || NF != 2 || $1 !~ /^[0-9]+$/ || $2 !~ /^[0-9]+$/) { ok = 0; next }
+            n++
+            g[n] = $1 + 0; x[n] = $2 + 0
+        }
+        END {
+            if (n < 1 || n > 2) ok = 0
+            if (n >= 1 && (g[1] == 0 || x[1] == 0)) ok = 0
+            if (n == 2 && (g[2] == 0 || x[2] == 0 || g[2] <= g[1])) ok = 0
+            if (n == 2) printf "%d %.0f %.0f %.0f %.0f %.0f\n", ok, g[2], x[2], n, g[1], x[1]
+            else if (n == 1) printf "%d %.0f %.0f %.0f 0 0\n", ok, g[1], x[1], n
+            else printf "0 0 0 0 0 0\n"
+        }' "$file"
+}
+
+validate_pgrc_part() {
+    local file=$1 size rec magic off len
+    size=$(file_size "$file" 2>/dev/null) || return 1
+    [ "$size" -ge 176 ] || return 1
+    if [ "$(head -c 8 "$file" 2>/dev/null || true)" != "PGRC2FMT" ]; then
+        return 1
+    fi
+    if [ "$(tail -c 4 "$file" 2>/dev/null || true)" != "PRC2" ]; then
+        return 1
+    fi
+    rec=$(od -An -v -tu1 -j $((size - 16)) -N 16 "$file" 2>/dev/null | awk '
+        { for (i = 1; i <= NF; i++) b[n++] = $i }
+        function u32(o) { return b[o] + b[o+1]*256 + b[o+2]*65536 + b[o+3]*16777216 }
+        function u64(o) { return u32(o) + u32(o+4)*4294967296 }
+        END {
+            if (n < 16) { print "0 0 0"; exit }
+            magic = (b[12]==80 && b[13]==82 && b[14]==67 && b[15]==50)
+            printf "%d %.0f %.0f\n", magic, u64(0), u32(8)
+        }')
+    magic=${rec%% *}
+    rec=${rec#* }
+    off=${rec%% *}
+    len=${rec#* }
+    [ "$magic" = "1" ] || return 1
+    [ "$len" = "96" ] || return 1
+    [ "$((off + 96 + 16))" -le "$size" ] || return 1
+    return 0
+}
+
+scan_pgrust_walgen() {
+    local root=$BASE_DIR tmp dir rel m base mrec mmagic mfmt mres mgen mpub
+    local walgen_path stamped any_m
+    local manifest_pairs="" gen_file
+    local wrec wok lgen lpub wcount bgen bpub
+    local sha_lines="" json_list="" first_json=1 stamp_rel stamp_sha
+    local dirs
+    if [ "$BASE_FORMAT" != "plain" ]; then
+        fail_check "pgrust-walgen" "pgrust cadence requires a plain-format basebackup for WALGEN/columnar inspection (found $BASE_FORMAT); extract the tar set or use a plain basebackup"
+        return 0
+    fi
+    tmp=$(find "$root" -name 'WALGEN.tmp' -print 2>/dev/null | LC_ALL=C sort)
+    if [ -n "$tmp" ]; then
+        fail_check "pgrust-walgen" "leftover WALGEN.tmp temp stamp present in basebackup: $(printf '%s' "$tmp" | head -n 1)"
+    fi
+    tmp=$(find "$root" -name 'WALGEN' -type l -print 2>/dev/null | head -n 1)
+    if [ -n "$tmp" ]; then
+        fail_check "pgrust-walgen" "symlinked WALGEN stamp not allowed in basebackup: $tmp"
+    fi
+    dirs=$(find "$root" -type f \( -name 'WALGEN' -o -name 'manifest-*.pgrcm' \) -print 2>/dev/null | sed 's#/[^/]*$##' | LC_ALL=C sort -u)
+    while IFS= read -r dir; do
+        [ -n "$dir" ] || continue
+        rel=${dir#"$root"/}
+        stamped=0
+        any_m=0
+        manifest_pairs=""
+        while IFS= read -r m; do
+            [ -n "$m" ] || continue
+            any_m=1
+            base=$(basename "$m")
+            case "$base" in
+                manifest-*.pgrcm) ;;
+                *) fail_check "pgrust-walgen" "unexpected pgrc manifest filename in basebackup: $m"; continue ;;
+            esac
+            gen_file=${base#manifest-}; gen_file=${gen_file%.pgrcm}
+            if ! is_uint "$gen_file"; then
+                fail_check "pgrust-walgen" "invalid pgrc manifest filename: $m"
+                continue
+            fi
+            if ! mrec=$(manifest_header_info "$m"); then
+                fail_check "pgrust-walgen" "pgrc manifest is truncated or unreadable: $m"
+                continue
+            fi
+            read -r mmagic mfmt mres mgen _ mpub <<EOF
+$mrec
+EOF
+            if [ "$mmagic" != "1" ]; then
+                fail_check "pgrust-walgen" "pgrc manifest magic is not PRCM: $m"
+                continue
+            fi
+            if [ "$mfmt" != "1" ]; then
+                fail_check "pgrust-walgen" "pgrc manifest format_version is not 1: $m"
+                continue
+            fi
+            if [ "$mgen" != "$gen_file" ]; then
+                fail_check "pgrust-walgen" "pgrc manifest filename generation ($gen_file) does not match header gen ($mgen): $m"
+            fi
+            if [ $((mres & 1)) -ne 0 ]; then
+                stamped=1
+            fi
+            manifest_pairs="$manifest_pairs $mgen:$mpub"
+            WALGEN_MANIFEST_FILES=$((WALGEN_MANIFEST_FILES + 1))
+        done <<EOF2
+$(find "$dir" -maxdepth 1 -type f -name 'manifest-*.pgrcm' -print 2>/dev/null | LC_ALL=C sort)
+EOF2
+        if [ "$any_m" -eq 1 ]; then
+            WALGEN_MANIFEST_DIRS=$((WALGEN_MANIFEST_DIRS + 1))
+            if [ "$stamped" -eq 1 ]; then
+                WALGEN_STAMPED_DIRS=$((WALGEN_STAMPED_DIRS + 1))
+            else
+                WALGEN_LEGACY_DIRS=$((WALGEN_LEGACY_DIRS + 1))
+            fi
+        fi
+        walgen_path="$dir/WALGEN"
+        if [ -e "$walgen_path" ] || [ -L "$walgen_path" ]; then
+            if [ -L "$walgen_path" ] || [ ! -f "$walgen_path" ] || [ ! -r "$walgen_path" ]; then
+                fail_check "pgrust-walgen" "WALGEN stamp is not a readable regular file: $walgen_path"
+                continue
+            fi
+            if ! wrec=$(walgen_parse_file "$walgen_path"); then
+                fail_check "pgrust-walgen" "WALGEN stamp is empty, oversized, or unreadable: $walgen_path"
+                continue
+            fi
+            read -r wok lgen lpub wcount bgen bpub <<EOF2
+$wrec
+EOF2
+            if [ "$wok" != "1" ]; then
+                fail_check "pgrust-walgen" "WALGEN stamp is corrupt/truncated or structurally invalid ($walgen_path): expected 'pgrc-walgen 1' plus 1-2 positive '<gen> <publisher>' entries with base < gen"
+                continue
+            fi
+            if [ "$any_m" -ne 1 ]; then
+                fail_check "pgrust-walgen" "WALGEN stamp exists without any pgrc manifest in directory: $walgen_path"
+                continue
+            fi
+            case " $manifest_pairs " in
+                *" $lgen:$lpub "*) ;;
+                *)
+                    fail_check "pgrust-walgen" "WALGEN latest entry ($lgen $lpub) does not match any pgrc manifest header in $rel (manifest gen:publisher:$manifest_pairs)"
+                    continue
+                    ;;
+            esac
+            if ! stamp_sha=$(sha256_file "$walgen_path"); then
+                fail_check "pgrust-walgen" "cannot hash WALGEN stamp: $walgen_path"
+                continue
+            fi
+            WALGEN_COUNT=$((WALGEN_COUNT + 1))
+            sha_lines="$sha_lines$(printf '%s/WALGEN %s\n' "$rel" "$stamp_sha")"
+            if [ -n "$bgen" ] && [ "$bgen" != "0" ]; then
+                stamp_rel="$rel/WALGEN:gen=$lgen,publisher=$lpub,entries=$wcount,base_gen=$bgen,base_publisher=$bpub"
+            else
+                stamp_rel="$rel/WALGEN:gen=$lgen,publisher=$lpub,entries=$wcount"
+            fi
+            if [ "$first_json" -eq 0 ]; then json_list="$json_list, "; fi
+            json_list="$json_list$(json_q "$stamp_rel")"
+            first_json=0
+        elif [ "$stamped" -eq 1 ]; then
+            fail_check "pgrust-walgen" "stamped pgrc manifest directory is missing WALGEN generation stamp (loader refusal): $rel"
+        fi
+    done <<EOF3
+$dirs
+EOF3
+    if [ "$WALGEN_COUNT" -eq 0 ]; then
+        fail_check "pgrust-walgen" "no WALGEN generation stamps found in basebackup (pgrust cadence requires at least one stamped pgrcolumnar directory)"
+        return 0
+    fi
+    WALGEN_FILES_JSON="[$json_list]"
+    WALGEN_SHA=$(printf '%s' "$sha_lines" | LC_ALL=C sort | sha256_stdin) || WALGEN_SHA=""
+    pass_check "pgrust-walgen" "validated $WALGEN_COUNT WALGEN stamp(s) in $WALGEN_STAMPED_DIRS stamped/$WALGEN_LEGACY_DIRS legacy manifest dir(s); latest entries match manifest headers (structural/loader consistency; full drill exercises pgrust loader acceptance)"
+}
+
 # --- WAL archive validation -------------------------------------------------
 
 SEGS_PER_LOG=$((4294967296 / WAL_SEGMENT_SIZE))
@@ -1642,6 +2072,7 @@ validate_wal_archive() {
     local tf_re='^[0-9A-F]{24}$'
     local hist_re='^[0-9A-F]{8}\.history$'
     local backup_re='^[0-9A-F]{24}(\.[0-9A-F]{8})?\.backup$'
+    local pgrc_re='^[0-9A-F]{24}\.[0-9A-F]{8}\.pgrc$'
     if [ "$WAL_DIR_COUNT" -eq 0 ]; then
         return 0
     fi
@@ -1747,7 +2178,48 @@ validate_wal_archive() {
                 BACKUP_LABEL_COUNT=$((BACKUP_LABEL_COUNT + 1))
                 continue
             fi
-            fail_check "wal-archive-files" "unrecognized file in WAL archive (expected 24-hex segment, .history, or .backup): $entry"
+            if [ "$MODE" = pgrust ] && [[ "$base" =~ $pgrc_re ]]; then
+                if [ ! -r "$entry" ]; then
+                    fail_check "wal-archive-pgrc" "pgrust .pgrc archive part is not readable: $entry"
+                    continue
+                fi
+                size=$(file_size "$entry") || size=0
+                if [ "$size" -le 0 ]; then
+                    fail_check "wal-archive-pgrc" "zero-length pgrust .pgrc archive part: $entry"
+                    continue
+                fi
+                if ! validate_pgrc_part "$entry"; then
+                    fail_check "wal-archive-pgrc" "pgrust .pgrc archive part is corrupt/truncated (expected PGRC2FMT header, PRC2 tail, valid 96-byte footer bounds): $entry"
+                    continue
+                fi
+                if ! mtime=$(file_mtime "$entry"); then
+                    fail_check "wal-archive-pgrc" "cannot stat pgrust .pgrc archive part mtime: $entry"
+                    continue
+                fi
+                if ! sha=$(sha256_file "$entry"); then
+                    fail_check "wal-archive-pgrc" "cannot hash pgrust .pgrc archive part: $entry"
+                    continue
+                fi
+                local pi=0 pexists=-1
+                while [ "$pi" -lt "$PGRC_COUNT" ]; do
+                    if [ "${PGRC_NAMES[$pi]}" = "$base" ]; then pexists=$pi; break; fi
+                    pi=$((pi + 1))
+                done
+                if [ "$pexists" -ge 0 ]; then
+                    if [ "${PGRC_SHAS[$pexists]}" != "$sha" ]; then
+                        fail_check "wal-archive-pgrc-conflict" "duplicate pgrust .pgrc archive part '$base' differs between archive directories"
+                    else
+                        warn_check "duplicate identical pgrust .pgrc part ignored across archives: $base"
+                    fi
+                    continue
+                fi
+                PGRC_NAMES[PGRC_COUNT]=$base
+                PGRC_SHAS[PGRC_COUNT]=$sha
+                PGRC_COUNT=$((PGRC_COUNT + 1))
+                PGRC_BYTES=$((PGRC_BYTES + size))
+                continue
+            fi
+            fail_check "wal-archive-files" "unrecognized file in WAL archive (expected 24-hex segment, .history, .backup, or pgrust <24hex>.<8hex>.pgrc part in pgrust mode): $entry"
         done <<EOF
 $files
 EOF
@@ -1864,6 +2336,35 @@ EOF
             pass_check "wal-archive-history" "timeline 1 archive requires no history file"
         fi
 
+        # pgrust by-reference columnar archive parts: validate naming/tail/header
+        # and that the WAL segment named by each part prefix is archived.
+        if [ "$MODE" = pgrust ] && [ "$PGRC_COUNT" -gt 0 ]; then
+            local pgrc_sha_lines="" pi=0 pname pprefix
+            while IFS= read -r pname; do
+                [ -n "$pname" ] || continue
+                pi=0
+                while [ "$pi" -lt "$PGRC_COUNT" ]; do
+                    if [ "${PGRC_NAMES[$pi]}" = "$pname" ]; then
+                        pgrc_sha_lines="$pgrc_sha_lines$(printf '%s %s\n' "$pname" "${PGRC_SHAS[$pi]}")"
+                        break
+                    fi
+                    pi=$((pi + 1))
+                done
+                pprefix=${pname%%.*}
+                if ! seg_index_of "$pprefix" >/dev/null; then
+                    fail_check "wal-archive-pgrc-segment" "pgrust .pgrc part '$pname' references WAL segment '$pprefix' missing from archive"
+                fi
+            done <<EOF_PGRC
+$(printf '%s\n' "${PGRC_NAMES[@]}" | LC_ALL=C sort)
+EOF_PGRC
+            PGRC_SHA=$(printf '%s' "$pgrc_sha_lines" | sha256_stdin 2>/dev/null || true)
+            if [ "$ERROR_COUNT" -eq 0 ]; then
+                pass_check "wal-archive-pgrc" "validated $PGRC_COUNT pgrust .pgrc archive part(s) ($PGRC_BYTES bytes) with PGRC2FMT/PRC2 structure and archived segment prefixes"
+            fi
+        elif [ "$MODE" = pgrust ]; then
+            pass_check "wal-archive-pgrc" "no pgrust .pgrc by-reference archive parts present (inline WAL parts mode or heap-only basebackup)"
+        fi
+
         # Basebackup start/end segment and manifest WAL ranges.
         if [ -n "$BASE_START_FILE" ]; then
             if ! seg_index_of "$BASE_START_FILE" >/dev/null; then
@@ -1972,12 +2473,16 @@ validate_base_age() {
 # --- Discover/validate artifacts --------------------------------------------
 
 resolve_tools
+resolve_pgrust_artifact
 
 if [ -n "$BACKUP_DIR_RESOLVED" ]; then
     if discover_basebackup "$BACKUP_DIR_RESOLVED"; then
         BASE_DISCOVERED=1
         pass_check "basebackup-discover" "newest base backup set: $BASE_DIR (manifest mtime=${BASE_MTIME:-computed})"
         validate_basebackup
+        if [ "$MODE" = pgrust ] && [ "$BASE_DISCOVERED" -eq 1 ]; then
+            scan_pgrust_walgen
+        fi
         if [ "$BASE_DISCOVERED" -eq 1 ]; then
             validate_base_age
         fi
@@ -2141,8 +2646,16 @@ run_drill() {
     else
         DRILL_VERIFY_MODE="explicit"
     fi
-    local drill_args=(--offline --basebackup "$DRILL_EFFECTIVE_BASE" --wal-archive "$DRILL_EFFECTIVE_ARCHIVE" \
-        "$target_arg_name" "$target_arg_value" --port "$PORT" --timeout "$TIMEOUT" --archive-wait "$ARCHIVE_WAIT")
+    local drill_args=()
+    if [ "$MODE" = pgrust ]; then
+        drill_args=(--offline --experimental-pgrust --source-flavor pgrust --target-flavor pgrust \
+            --target-pg-bin "$PGRUST_BIN_RESOLVED" --target-pgrust-sharedir "$PGRUST_SHAREDIR_RESOLVED" \
+            --basebackup "$DRILL_EFFECTIVE_BASE" --wal-archive "$DRILL_EFFECTIVE_ARCHIVE" \
+            "$target_arg_name" "$target_arg_value" --port "$PORT" --timeout "$TIMEOUT" --archive-wait "$ARCHIVE_WAIT")
+    else
+        drill_args=(--offline --basebackup "$DRILL_EFFECTIVE_BASE" --wal-archive "$DRILL_EFFECTIVE_ARCHIVE" \
+            "$target_arg_name" "$target_arg_value" --port "$PORT" --timeout "$TIMEOUT" --archive-wait "$ARCHIVE_WAIT")
+    fi
     if [ -n "$PG_BIN" ]; then
         drill_args+=(--pg-bin "$PG_BIN")
     fi
@@ -2173,7 +2686,11 @@ run_drill() {
         i=$((i + 1))
     done
     if [ "$DRILL_VERIFY_MODE" = "generic" ]; then
-        drill_args+=(--verify-sql "$GENERIC_SQL")
+        if [ "$MODE" = pgrust ]; then
+            drill_args+=(--verify-sql "$PGRUST_GENERIC_SQL")
+        else
+            drill_args+=(--verify-sql "$GENERIC_SQL")
+        fi
     fi
 
     DRILL_LOG="$WORK_DIR/pitr_drill.log"
@@ -2188,15 +2705,40 @@ run_drill() {
     DRILL_EXIT_CODE=$rc
     DRILL_RTO=$((end_epoch - start_epoch))
     if [ "$DRILL_RTO" -lt 0 ]; then DRILL_RTO=0; fi
-    if ! grep -q '^.*PITR_DRILL_OK ' "$DRILL_LOG" 2>/dev/null; then
-        fail_check "drill-pitr" "pitr_drill.sh exited rc=$rc without PITR_DRILL_OK marker (see log)"
-        DRILL_ERROR="pitr_drill.sh rc=$rc without PITR_DRILL_OK marker"
+    local drill_marker_ok=0
+    if [ "$MODE" = pgrust ]; then
+        if grep -q '^.*PITR_DRILL_OK .*source_flavor=pgrust .*target_flavor=pgrust' "$DRILL_LOG" 2>/dev/null && grep -q 'offline=1' "$DRILL_LOG" 2>/dev/null; then
+            drill_marker_ok=1
+        fi
+    else
+        if grep -q '^.*PITR_DRILL_OK ' "$DRILL_LOG" 2>/dev/null; then
+            drill_marker_ok=1
+        fi
+    fi
+    if [ "$drill_marker_ok" -ne 1 ]; then
+        if [ "$MODE" = pgrust ]; then
+            fail_check "drill-pitr" "pitr_drill.sh exited rc=$rc without PITR_DRILL_OK source_flavor=pgrust target_flavor=pgrust offline=1 marker (see log)"
+            DRILL_ERROR="pitr_drill.sh rc=$rc without PITR_DRILL_OK pgrust offline self-restore marker"
+        else
+            fail_check "drill-pitr" "pitr_drill.sh exited rc=$rc without PITR_DRILL_OK marker (see log)"
+            DRILL_ERROR="pitr_drill.sh rc=$rc without PITR_DRILL_OK marker"
+        fi
     elif [ "$rc" -ne 0 ]; then
         fail_check "drill-pitr" "pitr_drill.sh failed (rc=$rc)"
         DRILL_ERROR="pitr_drill.sh rc=$rc"
     else
         DRILL_VERIFIED=1
-        pass_check "drill-pitr" "PITR drill recovered and verified target ($DRILL_TARGET_MODE=$target_arg_value) in ${DRILL_RTO}s"
+        if [ "$MODE" = pgrust ]; then
+            pass_check "drill-pitr" "experimental pgrust self-restore PITR drill recovered and verified target ($DRILL_TARGET_MODE=$target_arg_value) in ${DRILL_RTO}s (not production evidence)"
+            if grep -Eq 'missing_generation|WALGEN is corrupt|WALGEN stamp is stale|disagrees with manifest' "$DRILL_LOG" 2>/dev/null; then
+                DRILL_VERIFIED=0
+                fail_check "pgrust-walgen-loader" "pgrust restored target log contains a WALGEN loader refusal/error; self-restore not accepted"
+            else
+                pass_check "pgrust-walgen-loader" "pgrust self-restore completed with no WALGEN missing/corrupt/stale/mismatch refusal in drill log (loader acceptance)"
+            fi
+        else
+            pass_check "drill-pitr" "PITR drill recovered and verified target ($DRILL_TARGET_MODE=$target_arg_value) in ${DRILL_RTO}s"
+        fi
     fi
     if [ "$rc" -ne 0 ]; then
         local tail_log
@@ -2235,8 +2777,14 @@ run_drill() {
 if [ "$DRY_RUN" -eq 1 ]; then
     if [ "$DRILL_REQUESTED" -eq 1 ]; then
         if [ "$ERROR_COUNT" -eq 0 ]; then
-            pass_check "dry-run-plan" "artifact/archive/RPO verification plus pitr_drill.sh full PITR drill (not started in --dry-run)"
-            info "dry-run: would run pitr_drill.sh --offline --basebackup $BASE_DIR --wal-archive ${WAL_DIR_RESOLVED[0]:-none} target=${TARGET_TIME:-${TARGET_LSN:-latest-archived-WAL-heuristic}}"
+            if [ "$MODE" = pgrust ]; then
+                pass_check "dry-run-plan" "experimental pgrust artifact/WALGEN/archive/RPO verification plus gated pitr_drill.sh offline pgrust self-restore drill (not started in --dry-run; NOT production evidence)"
+                info "dry-run: experimental pgrust self-PITR cadence (gate acknowledged; production_supported=false); target pgrust-bin=$PGRUST_BIN_RESOLVED sharedir=$PGRUST_SHAREDIR_RESOLVED"
+                info "dry-run: would run pitr_drill.sh --offline --experimental-pgrust --source-flavor pgrust --target-flavor pgrust --basebackup $BASE_DIR --wal-archive ${WAL_DIR_RESOLVED[0]:-none} target=${TARGET_TIME:-${TARGET_LSN:-latest-archived-WAL-heuristic}}"
+            else
+                pass_check "dry-run-plan" "artifact/archive/RPO verification plus pitr_drill.sh full PITR drill (not started in --dry-run)"
+                info "dry-run: would run pitr_drill.sh --offline --basebackup $BASE_DIR --wal-archive ${WAL_DIR_RESOLVED[0]:-none} target=${TARGET_TIME:-${TARGET_LSN:-latest-archived-WAL-heuristic}}"
+            fi
         fi
     else
         if [ "$ERROR_COUNT" -eq 0 ]; then
@@ -2244,8 +2792,13 @@ if [ "$DRY_RUN" -eq 1 ]; then
         fi
     fi
     if [ "$ERROR_COUNT" -eq 0 ] && [ "$TOOL_OK" -eq 1 ]; then
-        printf '%s: PITR_CADENCE_PLAN_OK mode=%s basebackup=%s wal_segments=%s base_age_seconds=%s archive_age_seconds=%s\n' \
-            "$SCRIPT_NAME" "$MODE_STR" "${BASE_DIR:-none}" "$SEG_COUNT" "${BASE_AGE_SECONDS:-unknown}" "${WAL_ARCHIVE_AGE:-unknown}"
+        if [ "$MODE" = pgrust ]; then
+            printf '%s: PITR_CADENCE_PLAN_OK mode=%s flavor=pgrust experimental=true production_supported=false basebackup=%s wal_segments=%s walgen_stamps=%s pgrc_parts=%s base_age_seconds=%s archive_age_seconds=%s\n' \
+                "$SCRIPT_NAME" "$MODE_STR" "${BASE_DIR:-none}" "$SEG_COUNT" "$WALGEN_COUNT" "$PGRC_COUNT" "${BASE_AGE_SECONDS:-unknown}" "${WAL_ARCHIVE_AGE:-unknown}"
+        else
+            printf '%s: PITR_CADENCE_PLAN_OK mode=%s basebackup=%s wal_segments=%s base_age_seconds=%s archive_age_seconds=%s\n' \
+                "$SCRIPT_NAME" "$MODE_STR" "${BASE_DIR:-none}" "$SEG_COUNT" "${BASE_AGE_SECONDS:-unknown}" "${WAL_ARCHIVE_AGE:-unknown}"
+        fi
         exit 0
     fi
     i=0
@@ -2292,6 +2845,28 @@ write_json_report() {
         printf '  "status": %s,\n' "$(json_q "$STATUS")"
         printf '  "exit_code": %s,\n' "$EXIT_CODE"
         printf '  "mode": %s,\n' "$(json_q "$MODE_STR")"
+        printf '  "flavor": %s,\n' "$(json_q "$MODE")"
+        printf '  "cadence_mode": %s,\n' "$(json_q "$MODE")"
+        printf '  "requested_mode": %s,\n' "$(json_q "$MODE")"
+        if [ "$MODE" = pgrust ]; then
+            printf '  "experimental": true,\n'
+            printf '  "production_supported": false,\n'
+            printf '  "gate": {\n'
+            printf '    "required_flag": %s,\n' "$(json_q "--experimental-pgrust-pitr")"
+            printf '    "acknowledged": true,\n'
+            printf '    "reason": %s,\n' "$(json_q "pgrust self-PITR cadence is experimental and not production-validated; native PostgreSQL 18 remains the supported production PITR path")"
+            printf '    "requirements": [%s]\n' "$(printf '"%s"' "pgrust artifact bin directory (--pgrust-bin) with postgres, psql, share/postgres.bki and share/timezone"; [ "$REQUIRE_LIBRARY_EXTENSIONS" -eq 1 ] && printf ', "%s"' 'library-backed extension controls pgcrypto/hstore/uuid-ossp')"
+            printf '  },\n'
+        else
+            printf '  "experimental": false,\n'
+            printf '  "production_supported": true,\n'
+            printf '  "gate": {\n'
+            printf '    "required_flag": null,\n'
+            printf '    "acknowledged": true,\n'
+            printf '    "reason": %s,\n' "$(json_q "native PostgreSQL 18 cadence is the supported production PITR path")"
+            printf '    "requirements": []\n'
+            printf '  },\n'
+        fi
         printf '  "dry_run": false,\n'
         printf '  "verify_only": %s,\n' "$(json_b "$VERIFY_ONLY")"
         printf '  "basebackup": {\n'
@@ -2332,6 +2907,10 @@ write_json_report() {
         printf '    "rpo_ok": %s,\n' "$(json_b "$WAL_RPO_OK")"
         printf '    "history_files": %s,\n' "$(json_string_array ${HIST_NAMES[@]+"${HIST_NAMES[@]}"})"
         printf '    "backup_label_files": %s,\n' "$(json_string_array ${BACKUP_LABELS[@]+"${BACKUP_LABELS[@]}"})"
+        printf '    "pgrc_part_count": %s,\n' "$PGRC_COUNT"
+        printf '    "pgrc_part_bytes": %s,\n' "$PGRC_BYTES"
+        printf '    "pgrc_part_files": %s,\n' "$(json_string_array ${PGRC_NAMES[@]+"${PGRC_NAMES[@]}"})"
+        printf '    "pgrc_parts_sha256": %s,\n' "$(json_nullable_q "$PGRC_SHA")"
         if [ -n "$TIMELINES_JSON" ]; then
             printf '    "timelines": %s,\n' "$TIMELINES_JSON"
         else
@@ -2343,6 +2922,53 @@ write_json_report() {
         printf '      "limit": %s,\n' "$MAX_WAL_SCAN"
         printf '      "tool": %s\n' "$(json_nullable_q "$PG_WALDUMP_BIN")"
         printf '    }\n'
+        printf '  },\n'
+        printf '  "pgrust": {\n'
+        if [ "$MODE" = pgrust ]; then
+            printf '    "mode": "pgrust",\n'
+            printf '    "enabled": true,\n'
+            printf '    "experimental": true,\n'
+            printf '    "production_supported": false,\n'
+            printf '    "artifact_bin": %s,\n' "$(json_nullable_q "$PGRUST_BIN_RESOLVED")"
+            printf '    "sharedir": %s,\n' "$(json_nullable_q "$PGRUST_SHAREDIR_RESOLVED")"
+            printf '    "artifact_version": %s,\n' "$(json_nullable_q "$PGRUST_ARTIFACT_VERSION")"
+            printf '    "artifact_valid": %s,\n' "$(json_b "$PGRUST_ARTIFACT_OK")"
+            printf '    "require_library_extensions": %s,\n' "$(json_b "$REQUIRE_LIBRARY_EXTENSIONS")"
+            printf '    "library_extensions": %s,\n' "$LIBRARY_EXTENSIONS_JSON"
+            printf '    "walgen_required": true,\n'
+            printf '    "walgen_stamps": %s,\n' "$WALGEN_COUNT"
+            printf '    "walgen_manifest_files": %s,\n' "$WALGEN_MANIFEST_FILES"
+            printf '    "walgen_manifest_dirs": %s,\n' "$WALGEN_MANIFEST_DIRS"
+            printf '    "walgen_stamped_dirs": %s,\n' "$WALGEN_STAMPED_DIRS"
+            printf '    "walgen_legacy_dirs": %s,\n' "$WALGEN_LEGACY_DIRS"
+            printf '    "walgen_files": %s,\n' "$WALGEN_FILES_JSON"
+            printf '    "walgen_sha256": %s,\n' "$(json_nullable_q "$WALGEN_SHA")"
+            printf '    "pgrc_archive_parts": %s,\n' "$PGRC_COUNT"
+            printf '    "pgrc_archive_bytes": %s,\n' "$PGRC_BYTES"
+            printf '    "pgrc_parts_sha256": %s\n' "$(json_nullable_q "$PGRC_SHA")"
+        else
+            printf '    "mode": "native",\n'
+            printf '    "enabled": false,\n'
+            printf '    "experimental": false,\n'
+            printf '    "production_supported": true,\n'
+            printf '    "artifact_bin": null,\n'
+            printf '    "sharedir": null,\n'
+            printf '    "artifact_version": null,\n'
+            printf '    "artifact_valid": false,\n'
+            printf '    "require_library_extensions": false,\n'
+            printf '    "library_extensions": [],\n'
+            printf '    "walgen_required": false,\n'
+            printf '    "walgen_stamps": 0,\n'
+            printf '    "walgen_manifest_files": 0,\n'
+            printf '    "walgen_manifest_dirs": 0,\n'
+            printf '    "walgen_stamped_dirs": 0,\n'
+            printf '    "walgen_legacy_dirs": 0,\n'
+            printf '    "walgen_files": [],\n'
+            printf '    "walgen_sha256": null,\n'
+            printf '    "pgrc_archive_parts": 0,\n'
+            printf '    "pgrc_archive_bytes": 0,\n'
+            printf '    "pgrc_parts_sha256": null\n'
+        fi
         printf '  },\n'
         printf '  "drill": {\n'
         printf '    "requested": %s,\n' "$(json_b "$DRILL_REQUESTED")"
@@ -2421,6 +3047,15 @@ write_markdown_report() {
         printf -- '- **Status:** %s\n' "$STATUS"
         printf -- '- **Generated (UTC):** %s\n' "$NOW_ISO"
         printf -- '- **Mode:** %s\n' "$MODE_STR"
+        printf -- '- **Flavor / cadence mode:** %s\n' "$MODE"
+        if [ "$MODE" = pgrust ]; then
+            printf -- '- **Experimental:** true\n'
+            printf -- '- **Production supported:** false (experimental pgrust self-PITR cadence; NOT production PITR evidence; native PG18 is the supported path)\n'
+            printf -- "- **Gate:** \`--experimental-pgrust-pitr\` acknowledged=true\n"
+        else
+            printf -- '- **Experimental:** false\n'
+            printf -- '- **Production supported:** true\n'
+        fi
         printf -- '- **Exit code:** %s\n' "$EXIT_CODE"
         printf -- "- **Base backup:** \`%s\` (%s)\n" "${BASE_DIR:-none}" "${BASE_FORMAT:-none}"
         printf -- "- **Manifest:** verified=%s by=%s\n" "$MANIFEST_VERIFIED" "${MANIFEST_VERIFIED_BY:-none}"
@@ -2433,6 +3068,18 @@ write_markdown_report() {
         printf -- '- **WAL history files:** %s\n' "$(json_string_array ${HIST_NAMES[@]+"${HIST_NAMES[@]}"})"
         printf -- '- **WAL decode checked:** %s (limit %s)\n' "$WAL_SCAN_CHECKED" "$MAX_WAL_SCAN"
         printf -- "- **Segments SHA-256:** \`%s\`\n\n" "${WAL_SEGMENTS_SHA:-unknown}"
+        if [ "$MODE" = pgrust ]; then
+            printf '## Experimental pgrust self-PITR checks\n\n'
+            printf "Experimental and **not production PITR evidence**. Requires \`--experimental-pgrust-pitr\` and \`--pgrust-bin DIR\`; native PostgreSQL 18 remains the supported production path.\n\n"
+            printf '| Field | Value |\n| --- | --- |\n'
+            printf '| pgrust artifact | %s |\n' "$(md_escape "${PGRUST_BIN_RESOLVED:-none}")"
+            printf '| pgrust share | %s |\n' "$(md_escape "${PGRUST_SHAREDIR_RESOLVED:-none}")"
+            printf '| pgrust version | %s |\n' "$(md_escape "${PGRUST_ARTIFACT_VERSION:-unknown}")"
+            printf '| Require library extensions | %s (%s) |\n' "$REQUIRE_LIBRARY_EXTENSIONS" "$(md_escape "$LIBRARY_EXTENSIONS_JSON")"
+            printf '| WALGEN stamps / manifest dirs / stamped / legacy | %s / %s / %s / %s |\n' "$WALGEN_COUNT" "$WALGEN_MANIFEST_DIRS" "$WALGEN_STAMPED_DIRS" "$WALGEN_LEGACY_DIRS"
+            printf "| WALGEN SHA-256 | \`%s\` |\n" "${WALGEN_SHA:-unknown}"
+            printf "| .pgrc archive parts / bytes / SHA-256 | %s / %s / \`%s\` |\n\n" "$PGRC_COUNT" "$PGRC_BYTES" "${PGRC_SHA:-none}"
+        fi
         printf '## PITR drill\n\n'
         printf '| Field | Value |\n| --- | --- |\n'
         printf '| Requested / performed | %s / %s |\n' "$DRILL_REQUESTED" "$DRILL_PERFORMED"
@@ -2491,13 +3138,26 @@ write_history_record() {
             need_newline=1
         fi
     fi
-    line=$(printf '{"schema":%s,"recorded_at_utc":%s,"recorded_at_epoch":%s,"status":%s,"exit_code":%s,"mode":%s,"basebackup_dir":%s,"basebackup_format":%s,"manifest_verified_by":%s,"basebackup_age_seconds":%s,"rpo_seconds":%s,"max_age_seconds":%s,"max_rpo_seconds":%s,"age_ok":%s,"rpo_ok":%s,"wal_segment_count":%s,"wal_segment_bytes":%s,"wal_oldest_segment":%s,"wal_newest_segment":%s,"archive_age_seconds":%s,"wal_scan_checked":%s,"drill_requested":%s,"drill_performed":%s,"drill_verified":%s,"target_mode":%s,"rto_seconds":%s,"recovery_seconds":%s,"rto_ok":%s,"max_rto_seconds":%s,"temp_clean":%s,"warnings":%s,"errors":%s}' \
+    line=$(printf '{"schema":%s,"recorded_at_utc":%s,"recorded_at_epoch":%s,"status":%s,"exit_code":%s,"mode":%s,"flavor":%s,"cadence_mode":%s,"requested_mode":%s,"experimental":%s,"production_supported":%s,"gate_acknowledged":%s,"pgrust_bin":%s,"walgen_stamps":%s,"walgen_manifest_dirs":%s,"walgen_stamped_dirs":%s,"pgrc_archive_parts":%s,"pgrc_archive_bytes":%s,"require_library_extensions":%s,"basebackup_dir":%s,"basebackup_format":%s,"manifest_verified_by":%s,"basebackup_age_seconds":%s,"rpo_seconds":%s,"max_age_seconds":%s,"max_rpo_seconds":%s,"age_ok":%s,"rpo_ok":%s,"wal_segment_count":%s,"wal_segment_bytes":%s,"wal_oldest_segment":%s,"wal_newest_segment":%s,"archive_age_seconds":%s,"wal_scan_checked":%s,"drill_requested":%s,"drill_performed":%s,"drill_verified":%s,"target_mode":%s,"rto_seconds":%s,"recovery_seconds":%s,"rto_ok":%s,"max_rto_seconds":%s,"temp_clean":%s,"warnings":%s,"errors":%s}' \
         "$(json_q "$HISTORY_SCHEMA")" \
         "$(json_q "$NOW_ISO")" \
         "$(json_nullable_num "$NOW_EPOCH")" \
         "$(json_q "$STATUS")" \
         "$EXIT_CODE" \
         "$(json_q "$MODE_STR")" \
+        "$(json_q "$MODE")" \
+        "$(json_q "$MODE")" \
+        "$(json_q "$MODE")" \
+        "$(if [ "$MODE" = pgrust ]; then printf true; else printf false; fi)" \
+        "$(if [ "$MODE" = pgrust ]; then printf false; else printf true; fi)" \
+        "$(if [ "$MODE" = pgrust ]; then printf true; else printf true; fi)" \
+        "$(json_nullable_q "${PGRUST_BIN_RESOLVED:-}")" \
+        "$WALGEN_COUNT" \
+        "$WALGEN_MANIFEST_DIRS" \
+        "$WALGEN_STAMPED_DIRS" \
+        "$PGRC_COUNT" \
+        "$PGRC_BYTES" \
+        "$(json_b "$REQUIRE_LIBRARY_EXTENSIONS")" \
         "$(json_nullable_q "$BASE_DIR")" \
         "$(json_nullable_q "$BASE_FORMAT")" \
         "$(json_nullable_q "$MANIFEST_VERIFIED_BY")" \
@@ -2564,14 +3224,16 @@ if [ "$EXIT_CODE" -ne 0 ]; then
         printf '%s: error: %s\n' "$SCRIPT_NAME" "${ERRORS[$i]}" >&2
         i=$((i + 1))
     done
-    printf '%s: PITR_CADENCE_FAIL status=%s mode=%s basebackup=%s wal_segments=%s base_age=%s archive_age=%s drill_performed=%s rto=%s errors=%s warnings=%s\n' \
-        "$SCRIPT_NAME" "$STATUS" "$MODE_STR" "${BASE_DIR:-none}" "$SEG_COUNT" \
+    printf '%s: PITR_CADENCE_FAIL status=%s mode=%s flavor=%s experimental=%s production_supported=%s basebackup=%s wal_segments=%s walgen_stamps=%s pgrc_parts=%s base_age=%s archive_age=%s drill_performed=%s rto=%s errors=%s warnings=%s\n' \
+        "$SCRIPT_NAME" "$STATUS" "$MODE_STR" "$MODE" "$([ "$MODE" = pgrust ] && printf true || printf false)" "$([ "$MODE" = pgrust ] && printf false || printf true)" \
+        "${BASE_DIR:-none}" "$SEG_COUNT" "$WALGEN_COUNT" "$PGRC_COUNT" \
         "${BASE_AGE_SECONDS:-unknown}" "${WAL_ARCHIVE_AGE:-unknown}" "$DRILL_PERFORMED" \
         "${DRILL_RTO:-n/a}" "$ERROR_COUNT" "$WARNING_COUNT"
     exit 1
 fi
-printf '%s: PITR_CADENCE_OK status=%s mode=%s basebackup=%s wal_segments=%s wal_bytes=%s base_age_seconds=%s archive_age_seconds=%s rpo_seconds=%s rto_seconds=%s recovery_seconds=%s drill_performed=%s warnings=%s\n' \
-    "$SCRIPT_NAME" "$STATUS" "$MODE_STR" "${BASE_DIR:-none}" "$SEG_COUNT" "$WAL_BYTES" \
+printf '%s: PITR_CADENCE_OK status=%s mode=%s flavor=%s experimental=%s production_supported=%s basebackup=%s wal_segments=%s wal_bytes=%s walgen_stamps=%s pgrc_parts=%s base_age_seconds=%s archive_age_seconds=%s rpo_seconds=%s rto_seconds=%s recovery_seconds=%s drill_performed=%s warnings=%s\n' \
+    "$SCRIPT_NAME" "$STATUS" "$MODE_STR" "$MODE" "$([ "$MODE" = pgrust ] && printf true || printf false)" "$([ "$MODE" = pgrust ] && printf false || printf true)" \
+    "${BASE_DIR:-none}" "$SEG_COUNT" "$WAL_BYTES" "$WALGEN_COUNT" "$PGRC_COUNT" \
     "${BASE_AGE_SECONDS:-unknown}" "${WAL_ARCHIVE_AGE:-unknown}" "${WAL_RPO_SECONDS:-unknown}" \
     "${DRILL_RTO:-n/a}" "${DRILL_RECOVERY_SECONDS:-n/a}" \
     "$([ "$DRILL_PERFORMED" -eq 1 ] && printf 'true' || printf 'false')" "$WARNING_COUNT"

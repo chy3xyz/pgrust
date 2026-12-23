@@ -3010,3 +3010,27 @@ into `verify-all.sh --lane script-dry-runs`). Evidence
   paths compiled but not live-tested; `-W` prompts after conninfo resolution;
   Linux arm64 fast-profile psql only (no x86_64/release artifact or hosted
   CI); `sslcompression=1` runtime behavior beyond NO_COMPRESSION unverified.
+
+- W190 update: gated pgrust self-PITR cadence added to
+  `scripts/ops/pitr_cadence.sh` (`--mode pgrust --experimental-pgrust-pitr
+  --pgrust-bin DIR`, exit 3 without the gate; native mode unchanged) with
+  artifact/share/library-extension validation, plain-only basebackup,
+  WALGEN stamp <-> `manifest-*.pgrcm` binding (missing/corrupt/`WALGEN.tmp`/
+  magic/mismatch fail closed), `.pgrc` archive-part structure/prefix
+  validation, and full drills via the newly flavor-matching
+  `pitr_drill.sh --offline` experimental pgrust self-restore. Reports/
+  history record `experimental=true`, `production_supported=false`, gate and
+  WALGEN/`.pgrc` hashes. Offline cadence tests 130 pass, drill tests 89
+  pass (bash/shellcheck clean). Live Linux arm64 Docker (`postgres:18
+  --network none`, W168 full artifact, pgrust ordinary+columnar source,
+  official `pg_basebackup -X none`, WALGEN `2 756 / 3 756`, 5 segments):
+  gated check/verify PASS (RPO 1 s), full drill PASS (RTO 2 s/recovery
+  2 s) + early drill PASS (RTO 3 s), history preserved at 0600, negatives
+  PASS (missing gate rc=3, corrupt WAL `pg_waldump` rejection, missing
+  segment, WALGEN mismatch, wrong assertion); inline `.pgrc` parts = 0.
+  Evidence `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w190-self-pitr-cadence/`.
+  Still open: by-reference `.pgrc` live cadence fixture (offline synthetic
+  only), production-scale/large-archive RTO/RPO SLA, external/immutable
+  offsite + encryption/HSM/KMS, archive retention automation, x86_64/
+  hosted CI and scheduled pgrust-mode timer firing; pgrust self-PITR
+  cadence remains gated/experimental and is not production evidence.

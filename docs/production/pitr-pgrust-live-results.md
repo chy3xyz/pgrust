@@ -2651,10 +2651,70 @@ partial `pg_subtrans` pages are not parsed; true power-loss/torn-write/dm-flakey
 lab, actual hot-standby shutdown, multi-node fencing/scale soak, x86_64/release
 and hosted Actions dispatch remain open.
 
+## W190 gated pgrust self-PITR cadence (2026-12-24)
+
+`scripts/ops/pitr_cadence.sh` gained a gated experimental pgrust mode:
+`--mode pgrust --experimental-pgrust-pitr --pgrust-bin DIR` (exit 3/refusal
+without the gate; gate/artifact options are usage errors with
+`--mode native`; native mode/tests unchanged). It validates the pgrust
+artifact (pgrust-reporting `postgres`/`psql`, PG18 major, share tree with
+`postgres.bki`/`timezone/`, optional `--require-library-extensions`
+pgcrypto/hstore/uuid-ossp controls), requires a plain basebackup with at
+least one WALGEN stamp matching a `manifest-<gen>.pgrcm` PRCM header
+(stamped-bit/`WALGEN.tmp`/symlink/corrupt/mismatch all fail closed), and
+structurally validates any by-reference `.pgrc` archive parts
+(`PGRC2FMT`/`PRC2`, prefix segment archived). Reports/history add
+`flavor`/`experimental=true`/`production_supported=false`/`gate` and a
+`pgrust.*` object (artifact, share, WALGEN counts/SHA-256, `.pgrc`
+counts/SHA-256). `scripts/ops/pitr_drill.sh --offline` now also accepts
+matching pgrust/pgrust flavors with `--experimental-pgrust`
+`--target-pg-bin DIR` (mixed flavors and source-mutating options rejected;
+offline mode no longer requires `pg_basebackup`).
+
+Live validation in disposable `postgres:18 --network none --user postgres`
+(official PG18.7) with the W168 arm64 full-feature artifact
+(`f1f6ea6c2e`, `pgrust 0.4-beta (PostgreSQL 18.6 compatible)`, mounted at
+`/art/bin`): pgrust source with ordinary `public.marker` (5 timeline rows)
+plus `pgrcolumnar` `public.events` (seed + `pgrc_flush`, before/after-target
+rows + flushes), official `pg_basebackup -X none` (plain; WALGEN
+`pgrc-walgen 1 / 2 756 / 3 756` with `manifest-1..3.pgrcm` in
+`base/5/pgrc_16393`), 5 archived segments (83,886,080 B), source stopped
+before cadence:
+
+- missing gate: exit 3;
+- gated `--check`: PASS (`PITR_CADENCE_PLAN_OK ... flavor=pgrust
+  experimental=true production_supported=false walgen_stamps=1 pgrc_parts=0`);
+- gated `--verify-only --require-library-extensions`: PASS (manifest by
+  `pg_verifybackup`, `pg_waldump` 5/5, RPO 1 s, library extensions recorded);
+- full drill to target time: PASS (`marker rows=2`, `events rows=3`,
+  before-target present / after-target absent both tables,
+  `PITR_DRILL_OK source_flavor=pgrust target_flavor=pgrust ... offline=1`;
+  RTO 2 s / recovery 2 s, RPO 1 s, temp clean);
+- early-target drill: PASS (marker rows=1; RTO 3 s / recovery 2 s, RPO 4 s);
+- history: mode 0600, pre-existing line preserved + PASS/PASS/PASS/FAIL
+  pgrust records (5 lines);
+- negatives 5/5 fail closed: corrupt WAL header (`pg_waldump rejected WAL
+  segment ...005`), missing segment `...0002`, WALGEN publisher mismatch
+  (`WALGEN latest entry (3 757) does not match any pgrc manifest header`),
+  wrong early-target assertion (drill FAIL + history FAIL), missing gate
+  exit 3 above. Inline parts mode: `pgrc_archive_parts=0`.
+
+Offline: `test_pitr_cadence.sh` **130 passed** and `test_pitr_drill.sh`
+**89 cases** pass on the host (bash -n/shellcheck clean), including gated
+pgrust artifact/WALGEN/manifest/`.pgrc`/tar/full-drill/LSN cases and the
+new offline pgrust dry-run cases. Evidence:
+`/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w190-self-pitr-cadence/`
+(`README.md`, `live_validation.sh`, `live-run.log`, `live/`, `offline/`).
+Remaining: by-reference `.pgrc` parts in a live cadence fixture (offline
+synthetic coverage only here), production-scale RTO/RPO, offsite/immutable
+transport + encryption, x86_64/hosted CI/scheduled pgrust-mode timers.
+Not production PITR evidence.
+
 ## Related documents
 
 - `scripts/ops/pitr_drill.sh` (harness fix in W43, pgrust target in W111, concurrent-writer/after-target options in W119, experimental source-session GUC in W126, timeline/promotion options in W141, tablespace-relocation and long-running-transaction options in W143, `--verify-extension` in W146)
-- `scripts/ops/test_pitr_drill.sh` (W111 offline tests, extended by W116, W119, W126, W141, W143 and W146 to 79 cases)
+- `scripts/ops/test_pitr_drill.sh` (W111 offline tests, extended by W116, W119, W126, W141, W143 and W146 to 79 cases; W190 offline pgrust self-restore cases bring it to 89)
+- `scripts/ops/pitr_cadence.sh` + `scripts/ops/test_pitr_cadence.sh` (W185 native cadence, 100 cases; W190 gated pgrust self-PITR mode, 130 cases)
 - `scripts/replication/walgen_lifecycle_drill.sh` (W152 WALGEN lifecycle/hot-standby/failover/recovery-negative drill with `--check`)
 - `scripts/replication/test_replication_drills.sh` (W152 adds 15 WALGEN drill offline cases; 49 total)
 - `scripts/ops/walgen_fault_shim.c` and `scripts/ops/test_walgen_fault_shim.sh` (W155/W158 one-shot LD_PRELOAD WALGEN publish fsync/rename/open/write/dir-fsync fault-injection shim + self-test)

@@ -177,13 +177,17 @@ Base backup / WAL:
   --basebackup DIR        Optional existing plain-format pg_basebackup directory
                           to copy into the disposable work dir and verify
                           instead of running a fresh pg_basebackup.
-  --offline               Artifact-only native PG18 drill: requires
-                          --basebackup DIR and skips the source connection
-                          (useful when the primary is unavailable). Rejects
-                          source-flavor pgrust, pgrust targets, and any
-                          source-mutating/querying option. Keeps max_*
-                          settings from the base backup instead of pinning
-                          them from a live source.
+  --offline               Artifact-only drill: requires --basebackup DIR and
+                          skips the source connection (useful when the
+                          primary is unavailable). Default native PG18
+                          target; with --experimental-pgrust plus
+                          --source-flavor pgrust --target-flavor pgrust
+                          --target-pg-bin DIR it runs the experimental
+                          pgrust self-restore from the supplied base backup
+                          and WAL archive (still not production evidence).
+                          Rejects mixed flavors and any source-mutating/
+                          querying option. Keeps max_* settings from the base
+                          backup instead of pinning them from a live source.
   --after-backup-sql SQL  Repeatable. Run SQL on the source after the base
                           backup (and before recovery) to generate post-backup
                           WAL/workload. Mutates the source: use only on a test
@@ -909,10 +913,14 @@ if [ "$OFFLINE" -eq 1 ]; then
     if [ -z "$BASEBACKUP_DIR" ]; then
         usage_error "--offline requires --basebackup DIR"
     fi
-    if [ "$SOURCE_FLAVOR" != native ] || [ "$TARGET_FLAVOR" != native ]; then
-        usage_error "--offline supports native source and native target flavors only"
-    fi
-    if [ "$EXPERIMENTAL_PGRUST" -eq 1 ]; then
+    if [ "$SOURCE_FLAVOR" = pgrust ] || [ "$TARGET_FLAVOR" = pgrust ]; then
+        if [ "$SOURCE_FLAVOR" != pgrust ] || [ "$TARGET_FLAVOR" != pgrust ]; then
+            usage_error "--offline requires matching source/target flavors: native/native or experimental pgrust/pgrust"
+        fi
+        if [ "$EXPERIMENTAL_PGRUST" -ne 1 ]; then
+            usage_error "--offline pgrust self-restore requires --experimental-pgrust"
+        fi
+    elif [ "$EXPERIMENTAL_PGRUST" -eq 1 ]; then
         usage_error "--offline cannot be combined with --experimental-pgrust"
     fi
     if [ "$AFTER_BACKUP_SQL_COUNT" -gt 0 ] || [ "$AFTER_TARGET_SQL_COUNT" -gt 0 ] || [ "$AFTER_PROMOTE_SQL_COUNT" -gt 0 ] || [ "$CONCURRENT_WRITER_SQL_COUNT" -gt 0 ] || [ "$LONG_TX_SQL_COUNT" -gt 0 ] || [ "$SOURCE_GUC_COUNT" -gt 0 ] || [ "$RELOCATE_TABLESPACES" -eq 1 ] || [ -n "$PROMOTE_ARCHIVE" ] || [ "$SWITCH_WAL" -eq 1 ]; then
@@ -1125,10 +1133,13 @@ check_pg_major() {
     fi
 }
 
-PG_BASEBACKUP_BIN=$(resolve_tool pg_basebackup)
+PG_BASEBACKUP_BIN=""
+if [ "$OFFLINE" -eq 0 ]; then
+    PG_BASEBACKUP_BIN=$(resolve_tool pg_basebackup)
+    check_pg_major pg_basebackup "$PG_BASEBACKUP_BIN"
+fi
 PG_VERIFYBACKUP_BIN=$(resolve_tool pg_verifybackup)
 PSQL_BIN=$(resolve_tool psql)
-check_pg_major pg_basebackup "$PG_BASEBACKUP_BIN"
 check_pg_major pg_verifybackup "$PG_VERIFYBACKUP_BIN"
 check_pg_major psql "$PSQL_BIN"
 
@@ -1221,6 +1232,12 @@ if [ "$OFFLINE" -eq 1 ]; then
     SOURCE_VERSION="offline-artifact-drill"
     SOURCE_WAL_LEVEL="offline"
     SOURCE_ARCHIVE_MODE="offline"
+    if [ "$SOURCE_FLAVOR" = pgrust ] || [ "$TARGET_FLAVOR" = pgrust ]; then
+        warn "experimental pgrust offline self-restore enabled: pgrust basebackup/PITR and pgrust self-restore are not production-validated"
+    fi
+    if [ "$TARGET_FLAVOR" = pgrust ]; then
+        warn "experimental pgrust restore target enabled: pgrust self-restore PITR with '$TARGET_POSTGRES_BIN' is not production-validated and is not evidence of production PITR readiness"
+    fi
 else
 SOURCE_META=""
 if ! SOURCE_META=$(source_psql -At -F '|' \
@@ -1324,14 +1341,16 @@ fi
 if [ "$DRY_RUN" -eq 1 ]; then
     info "dry-run: validation OK"
     if [ "$OFFLINE" -eq 1 ]; then
-        info "dry-run: source=offline basebackup=$BASEBACKUP_DIR wal_level=n/a archive_mode=n/a"
+        info "dry-run: source=offline basebackup=$BASEBACKUP_DIR wal_level=n/a archive_mode=n/a source_flavor=$SOURCE_FLAVOR target_flavor=$TARGET_FLAVOR"
     else
         info "dry-run: source=$SOURCE_FLAVOR $SOURCE_HOST:$SOURCE_PORT/$SOURCE_DB user=$SOURCE_USER wal_level=$SOURCE_WAL_LEVEL archive_mode=$SOURCE_ARCHIVE_MODE"
     fi
     if [ "$TARGET_FLAVOR" = pgrust ]; then
         info "dry-run: target_flavor=pgrust target_bin=$TARGET_POSTGRES_BIN target_psql=$TARGET_PSQL_BIN target_sharedir=$TARGET_PGRUST_SHAREDIR target_tzdir=$TARGET_PGRUST_TZDIR"
     fi
-    if [ -n "$BASEBACKUP_DIR" ]; then
+    if [ -n "$BASEBACKUP_DIR" ] && [ "$OFFLINE" -eq 1 ] && [ "$TARGET_FLAVOR" = pgrust ]; then
+        info "dry-run: would reuse existing basebackup and run experimental pgrust self-restore (no source connection): $BASEBACKUP_DIR"
+    elif [ -n "$BASEBACKUP_DIR" ]; then
         info "dry-run: would reuse and pg_verifybackup existing basebackup: $BASEBACKUP_DIR"
     else
         info "dry-run: would run pg_basebackup -X stream into a disposable data dir"
