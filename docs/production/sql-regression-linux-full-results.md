@@ -16,6 +16,90 @@ This is a bounded 112-test subset and does not run the complete upstream
 `parallel_schedule` corpus. No expected outputs or test SQL were modified.
 pgrust remains `v0.4-beta` and is not recommended for production use.
 
+## W175 fresh current-main run and semantic classification (2026-12-23)
+
+Status: W175 follow-up on branch `swarm/w175-sql-regression-semantic` based on
+main `c1b403aa53`. This reran the same unmodified nine-batch 112-test selection
+in Linux Docker (`postgres:18`, aarch64) and machine-checked every diff hunk
+against the expected outputs. No expected output, test SQL, or Rust source was
+edited.
+
+- **Fresh result: 112 unique tests -> 99 PASS / 13 FAIL / 0 unexpected / 0
+  conflicts / 0 missing / 0 error markers.** Raw evidence:
+  `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w175-sql-semantic/` (9 batches
+  under `sql/` with `pg_regress.log`, `regression.diffs`, preserved
+  `results/*.out`, logs and reports; policy summary generated
+  `2026-12-23T13:43:14Z` UTC). `scripts/ci/linux-full-regress.sh --modes sql
+  --semantic-report` returned 0 and the policy gate stayed PASS; the optional
+  semantic report is additional evidence and does not change the policy gate
+  allowlist/exit rules.
+- **Artifact provenance (honest profile note):** W175 reused the W168 arm64
+  `main_main/full` tarball built from clean commit
+  `f1f6ea6c2e23d1c32b43e26bc33e9bb0c806820b` (tarball SHA-256
+  `97b6218d0c84da25e627ee8958d7b70ed30c0198cf72b9e51327e8a3f28825ae`,
+  `BUILD_INFO.json` profile `dist`, features `main_main/full`, target
+  `aarch64-unknown-linux-gnu`). `git diff f1f6ea6c2e..c1b403aa53` changes only
+  docs, scripts, `.github/workflows/`, and `RELEASE_CHECKLIST.md` — no crates,
+  `Cargo.toml`, or `Cargo.lock` — so the server binary code is identical to
+  current main. Unpacked artifact binary SHA-256: `postgres`
+  `f360a12389b0e019cef2037310861f5752769146aaa9a391ec65490dedb01aa8`,
+  `initdb` `d7344798b67808588deb50d8ec556370f4647908d31a4d891f13079e7bec1bb7`,
+  `psql` `97231b94e06d0f8272a1a2e1e89fd4c31b51847cbfb73cd124725d30aab55d03`.
+  This is a `dist` artifact rather than the W49 `fast-profile` reference; SQL
+  outcomes matched 99/13, but future reference runs should rebuild
+  `fast-profile` with an isolated cache if profile parity is required.
+- **Semantic verifier:**
+  `scripts/regress/analyze_sql_divergences.py` (stdlib Python 3, unmodified
+  expected/SQL inputs) plus 23 offline synthetic-fixture tests
+  `scripts/regress/test_analyze_sql_divergences.py` wired into
+  `scripts/ci/verify-all.sh --lane script-dry-runs`. It parses expected/actual
+  psql table/diagnostic blocks (including psql alternate expected variants such
+  as `prepared_xacts_1.out`), verifies non-`EXPLAIN` result row multisets and
+  `ORDER BY` tie-key sequences, separates `EXPLAIN` plan-shape blocks, reports
+  the narrow `aggregates`/`sysviews` deltas explicitly, and fails closed on any
+  value/missing-row mismatch, added `ERROR`/`FATAL`/`PANIC` marker, missing
+  known test, or unclassified diff hunk.
+- **Classification of the fresh run:** 112 test statuses = 99
+  `result-equivalent`, 4 `tie-order`, 7 `plan-shape`, 2
+  `plan-dependent-architectural`, 0 `mismatch`. All **118** pg_regress diff
+  hunks classified, 0 unclassified hunks, 0 real result mismatches:
+  `explain-shape=105`, `tie-order=6`, `unordered-order=3`,
+  `explain-shape+unordered-order=2`,
+  `explain-shape+plan-dependent-balk=1`, `sysviews-caller-tuples=1`.
+  - Tie/unordered (`inet` 2 tie hunks; `geometry` 2 tie hunks; `create_index`
+    1 tie hunk in D and 1 in F4; `updatable_views` 1 unordered hunk for
+    `SELECT * FROM v1 WHERE b=8`): row multisets equal and `ORDER BY` key
+    sequences unchanged within tie groups.
+  - Planner shape (`select_distinct` 6 hunks incl. 1 mixed with unordered row
+    order; `select_distinct_on` 1; `subselect` 14; `union` 8 in this run;
+    `join` 53 incl. 1 unordered full-join result; `portals` 3; `btree_index`
+    6 incl. 1 unordered-plus-explain mixed): all non-`EXPLAIN` results
+    verified expected-equivalent; `EXPLAIN` text differences remain
+    plan-shape only.
+  - `aggregates` 19 hunks (18 `EXPLAIN` + hunk 16 with `EXPLAIN` and
+    `plan-dependent-balk`): ordinary aggregate results match; `SELECT
+    balk(hundred) FROM tenk1;` expected NULL vs actual `495000` is reported as
+    an explicit parallel/Gather plan-dependent semantic delta, not a full pass.
+  - `sysviews` 1 hunk: all other output matches; only `Caller tuples` expected
+    1 `Bump` row vs actual 0 rows is reported as the architectural delta.
+- **Run-to-run note:** two fresh W175 runs both produced 99 PASS / 13 FAIL / 0
+  unexpected. The unordered `union` query
+  `select x from (values (array[1, 2]), ...)` happened to match expected row
+  order in the archived run (8 hunks) and had swapped an unordered row in the
+  earlier run (9 hunks); the verifier classifies both as plan-shape with
+  non-`EXPLAIN` results multiset-equivalent. Archived report hashes:
+  semantic Markdown
+  `4ed56ea6c26a6b021ecd59014e498fd3630f3731fe239ce53fd461164190dd49`,
+  semantic JSON
+  `1b46a233a4ef9c11a52dcc53fed4776b333a325aabcb1d6621c570bab46f2519`,
+  policy summary
+  `4e0246e8e060490b8d1b9934222cd25da3b604d88d661e445270de9613c81491`.
+  The per-test full SHA-256 results and diff hashes are recorded in the
+  archived JSON report. Owner ratifications for plan-shape, parallel/Gather,
+  and `sysviews` remain pending (see
+  [`regression-divergence-policy.md`](regression-divergence-policy.md)); W175
+  does not ratify any carve.
+
 ## Environment
 
 | Item | Value |

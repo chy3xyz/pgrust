@@ -387,9 +387,15 @@ CI.
   SQL failures; W48 `main_main/full` closes `euc_kr` and documents
   `PGRUST_TEST_MODULES=1`; W49 Linux full-feature SQL regression is **99 PASS /
   13 FAIL** of 112; W50 full isolation schedule is **510/510** on the full +
-  test-module artifact. Owner rulings still needed for tie/plan-shape
+  test-module artifact. W175 reruns the 112-test SQL lane on current main
+  binary code in Linux Docker (**99 PASS / 13 FAIL / 0 unexpected**) and adds a
+  deterministic semantic divergence classifier + 23 offline tests: all 118
+  diff hunks classified with 0 real result mismatches / 0 unclassified hunks
+  (99 result-equivalent, 4 tie-order, 7 plan-shape, 2
+  plan-dependent-architectural). Owner rulings still needed for tie/plan-shape
   acceptance, `aggregates` parallel/Gather charter, and `sysviews` carve;
-  x86_64 Linux and GitHub Actions execution remain open.
+  x86_64 Linux, `fast-profile` rebuild of the reused W168 dist artifact, and
+  GitHub Actions execution remain open.
 - **G6 (partial, local evidence):** W42/W48 Linux arm64 `fast-profile` plain
   and full-feature builds + live smoke (11 PASS each) and saved artifacts
   exist; W53 adds `scripts/ci/linux-full-regress.sh` and
@@ -2240,3 +2246,45 @@ host `~/.cargo` not mounted writable):
   18.6 base), syft binary identification gap, native x86_64 host smoke, and
   existing macOS signing/notarization, Action SHA pinning, and PGO/tuned/
   universal artifact gaps.
+
+### Item 6 follow-up W175 (2026-12-23)
+
+- **W175 fresh SQL regression + machine-checked semantic divergence closure:**
+  ran the unmodified nine-batch 112-test SQL regression selection in Linux
+  Docker (`postgres:18`, aarch64) on current main binary code (`c1b403aa53`,
+  reusing the W168 arm64 `main_main/full` dist artifact built from
+  `f1f6ea6c2e`; no crate/Cargo lock changes between commits; tarball SHA-256
+  `97b6218d...825ae`; binary SHA-256 recorded in docs). Both fresh runs:
+  **112 unique, 99 PASS / 13 FAIL / 0 unexpected / 0 conflicts / 0 markers**;
+  policy gate PASS.
+- Added deterministic stdlib classifier `scripts/regress/analyze_sql_divergences.py`
+  and 23 offline synthetic-fixture tests
+  `scripts/regress/test_analyze_sql_divergences.py` wired into
+  `scripts/ci/verify-all.sh --lane script-dry-runs` (`script-lint`,
+  `doc-paths`, `security-ratchet` also validated). It parses expected/actual
+  psql output blocks, verifies tie/unordered results by row multiset + ORDER BY
+  key sequence, separates EXPLAIN plan shape, verifies ordinary results for
+  `aggregates`/`sysviews` while reporting the explicit `balk` (NULL vs 495000)
+  and `Caller tuples` (1 row vs 0) deltas, and fails closed on any value
+  mismatch, added error marker, missing known test, or unclassified hunk. It
+  never edits expected outputs/SQL.
+- Fresh-run classification (archived report under
+  `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w175-sql-semantic/reports/`):
+  112 statuses = 99 result-equivalent, 4 tie-order, 7 plan-shape, 2
+  plan-dependent-architectural, 0 mismatch; all 118 diff hunks classified
+  (`explain-shape=105`, `tie-order=6`, `unordered-order=3`,
+  `explain-shape+unordered-order=2`,
+  `explain-shape+plan-dependent-balk=1`, `sysviews-caller-tuples=1`), 0
+  unclassified hunks, 0 real result mismatches. The optional
+  `scripts/ci/linux-full-regress.sh --semantic-report` writes semantic
+  Markdown/JSON after the unchanged policy gate and preserves raw results/diffs.
+- Docs updated in `docs/production/sql-regression-linux-full-results.md`,
+  `docs/production/regression-divergence-policy.md`,
+  `docs/production/verification-gaps.md`, and `README.md`; raw evidence and
+  report hashes retained outside the repo. **Remaining owner decisions:** ratify
+  or reject result-neutral plan-shape acceptance (`select_distinct`,
+  `select_distinct_on`, `subselect`, `union`, `join`, `portals`,
+  `btree_index`), rule on `aggregates` parallel/Gather charter, ratify
+  `sysviews` carve, countersign tie-order register rows; rebuild the reference
+  `fast-profile` artifact (W175 reused W168 `dist`) and keep hosted/x86_64
+  checks open.

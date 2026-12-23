@@ -321,6 +321,16 @@ inherited sync-config reset) with trust, TLS+cert-rotation, and manual
 stop-policy live Linux PASS runs; still gated experimental single-host
 characterization, not production HA/fencing.
 
+Fresh W175 Linux Docker rerun of the 112-test SQL regression selection on
+current main binary code confirmed **99 PASS / 13 known divergences / 0
+unexpected**. A deterministic semantic verifier
+(`scripts/regress/analyze_sql_divergences.py`, 23 offline tests wired into
+`scripts/ci/verify-all.sh --lane script-dry-runs`) classified all 118 diff
+hunks with **0 real result mismatches / 0 unclassified hunks** (tie/unordered
+order, EXPLAIN plan shape, and explicit `aggregates`/`sysviews` deltas); owner
+ratifications for plan-shape acceptance, parallel/Gather semantics, and the
+`sysviews` carve remain pending (`docs/production/regression-divergence-policy.md`).
+
 - Start with the [production-readiness index](docs/production/README.md) and
   [goals/status](docs/production/GOALS.md).
 - Operational runbooks: [operations](docs/runbooks/operations.md),
