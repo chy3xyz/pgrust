@@ -1,7 +1,8 @@
 # Live pgrust replication drill results
 
 Status: W25 deliverable (2026-12-22), extended by W125 (2026-12-23), W127
-(2026-12-23), W140 (2026-12-23), and W142 (2026-12-23). First recorded live pgrust-target runs of the replication harness
+(2026-12-23), W140 (2026-12-23), W142 (2026-12-23), and W148 (2026-12-23).
+First recorded live pgrust-target runs of the replication harness
 in `scripts/replication/` were on macOS; W125 adds fresh Linux aarch64 evidence
 for the experimental pgrust promotion path (disposable native PG18.7 primary
 + pgrust standby, `pg_promote`, timeline bump, post-promote writes/reads,
@@ -933,6 +934,156 @@ no multi-host latency, x86_64/release/full-feature artifacts remain open, no
 pgrust primary -> native PG18 sync standby run, no pgrust cascading sync
 standby, no repeated timeline/failover chain, cert rotation/mTLS/credential
 stores unverified, and the new workflow job has not yet been dispatched hosted.
+`sync_replication_drill.sh` remains experimental/not a production HA claim;
+native PostgreSQL 18 remains the source of truth.
+
+## W148 follow-up (2026-12-23): bounded soak, standby pause/restart faults, cross-flavor native standby
+
+**Scope.** Extend synchronous-replication hardening with (a) a bounded
+sustained soak (`--soak-seconds`, default 30 s, 0 disables or 5..120;
+`--soak-workers`, default 4, 1..8) measuring per-commit latency
+p50/p95/p99, throughput, worker errors/timeouts, and verifying every
+acknowledged row on primary + sync standby, including standby pause
+(`SIGSTOP`) and kill/restart fault injection during the soak; and (b) a
+cross-flavor pgrust primary -> official PostgreSQL 18.7 synchronous standby
+drill (`--replica-flavor native`, same full matrix). Script/workflow/docs only:
+**no Rust change and no pgrust sync-rep/walsender/xact bug found.** This is
+still disposable single-host experimental evidence, **not** production
+HA/failover/fencing/quorum-manager or a production SLA/long-duration soak.
+
+**Artifact/host.** Reused the W140 Linux aarch64 `fast-profile` artifact
+copied to `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w148-syncrep/bin/`
+(no Rust changes since W140; `postgres` SHA-256
+`6c3e8077fe7f5a5dba000f1b99c91467a40e12e25a6ac102dadc09e2f63094c7`, `initdb`
+`3466cc16ca00930acc2ceeb735a82e379f1f61ff1c0490405ccb58cabbdf18e6`, `psql`
+`6f227769604a157a556ad1a96635f1ff5d9214c077d3a57abd42d8c552848f6a`;
+pgrust `0.4-beta`, PostgreSQL 18.6 compatible). Official PG18 tools/standby:
+`PostgreSQL 18.7 (Debian 18.7-1.pgdg13+5)` from `postgres:18` image
+`5bf055c7e002`. Lab containers ran `postgres:18` as user `postgres`,
+`--network none`, tmpfs `/tmp`, repo/artifact read-only, `/out` writable;
+host macOS arm64/Docker OrbStack Linux 7.2.12 aarch64. All run directories
+(including generated TLS key/cert/passfile) were removed after copying logs;
+`work/` is absent and evidence/logs are under
+`/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w148-syncrep/`.
+
+**Drill additions (`scripts/replication/sync_replication_drill.sh`).**
+
+- `soak_sync_faults`: continuous concurrent `synchronous_commit=on` workers
+  (persistent psql sessions over FIFOs with `\timing`; client wall-clock
+  per-commit latency) for the requested bounded duration. Aggregates min /
+  avg / p50 / p95 / p99 / max ms and throughput, fails on any worker error,
+  missing INSERT tag, or bounded timeout, and verifies the exact per-worker
+  acknowledged id ranges on primary and replay-verified sync standby with
+  matching count/checksum and `sync_state=sync`. During the soak it pauses the
+  sync standby (~25%, `SIGSTOP` all processes) and kills/restarts it (~55%),
+  requiring queued `SyncRep` waiters (`>=1`) while unavailable and complete
+  release after resume/reconnect. It also runs a `statement_timeout='200ms'`
+  commit probe while paused: it must remain blocked on `SyncRep` (C semantics:
+  statement timeout is disabled before commit), then commit on resume and
+  apply on the standby (row 450). Report adds `soak` fields
+  (`acked_commits`, `commits_per_second`, `latency_ms_min/avg/p50/p95/p99/max`,
+  `all_rows_present_primary/standby`, `sync_standby_state`, `worker_errors`,
+  `standby_pause_injected`, `standby_restart_injected`,
+  `queued_waiters_during_pause/restart`, `queued_released`,
+  `statement_timeout_ignored`) plus `replica_flavor`/`replica_version`.
+- `--replica-flavor native`: standbys are official PG18 `postgres` binaries
+  from `--pg-bin` instead of pgrust; `--check` validates the native binary and
+  prints `replica_flavor`, soak plan, and scenario names. Native recovery
+  settings are passed (`max_worker_processes=32`, `max_wal_senders=10`,
+  `max_replication_slots=10`, `max_prepared_transactions=10`) because the
+  pgrust primary's pg_control records `max_worker_processes=16` (native
+  default 8 refuses startup). Process-tree helpers now include descendants so
+  native child processes (which rewrite argv, e.g. `postgres: walreceiver`,
+  without the data-dir path) are actually paused/killed with the postmaster.
+- Offline tests extended to 30 cases (was 23; +7 for native flavor, soak
+  bounds/disable/plan, help/check). `.github/workflows/experimental-live-drills.yml`
+  sync-rep job adds a cross-flavor native standby run and a fail-closed soak /
+  cross-flavor evidence validation step; hosted dispatch remains blocked/not
+  run (GitHub Actions disabled). No Rust files changed; no Rust test/clippy
+  rerun was required (artifact unchanged).
+- Script-only fixes found during live validation: (1) native standby startup
+  recovery GUCs (above); (2) `pids_of` recursion for native child processes
+  (argv-only matching only SIGSTOPped the postmaster, so the walreceiver kept
+  acking and the paused-standby commit did not block); (3) soak marker escaping
+  (double-quoted `printf` turned `\echo` into ESC + `cho`, causing psql syntax
+  errors); (4) added the statement_timeout-during-SyncRep-wait assertion.
+
+**Live commands (inside disposable `postgres:18` containers, `--network none`, user `postgres`, repo/artifact read-only, `/out` writable):**
+
+```sh
+# Offline tests in postgres:18 (no server)
+bash scripts/replication/test_replication_drills.sh
+
+# Default trust path, default 30s soak x 4 workers
+bash /repo/scripts/replication/sync_replication_drill.sh \
+  --pg-bin /usr/lib/postgresql/18/bin --pgrust-bin /art --pgrust-share-dir /art/share \
+  --primary-port 55452 --replica1-port 55453 --replica2-port 55454 \
+  --work-dir /out/work --timeout 30 --keep --report /out/evidence/sync-rep-trust.json
+
+# TLS/SCRAM + 2PC + soak combined
+bash /repo/scripts/replication/sync_replication_drill.sh \
+  --pg-bin /usr/lib/postgresql/18/bin --pgrust-bin /art --pgrust-share-dir /art/share \
+  --tls-scram --primary-port 55472 --replica1-port 55473 --replica2-port 55474 \
+  --work-dir /out/work --timeout 30 --keep --report /out/evidence/sync-rep-tls.json
+
+# Cross-flavor: pgrust primary -> official PG18.7 synchronous standbys
+bash /repo/scripts/replication/sync_replication_drill.sh \
+  --pg-bin /usr/lib/postgresql/18/bin --pgrust-bin /art --pgrust-share-dir /art/share \
+  --replica-flavor native --primary-port 55492 --replica1-port 55493 --replica2-port 55494 \
+  --work-dir /out/work --timeout 30 --keep --report /out/evidence/sync-rep-native.json
+```
+
+**Results (W148, fresh runs on the reused artifact).**
+
+| Run | Result | Key evidence |
+|---|---|---|
+| Offline tests in `postgres:18 --network none` | PASS 30/30 (was 23) | `logs/test-replication-drills.log` |
+| Default trust sync drill (soak 30s x 4) | PASS exit 0, 11 steps | `evidence/sync-rep-trust.json`, `logs/final-sync-rep-trust.log` |
+| `--tls-scram` sync drill (soak 30s x 4, 2PC combined) | PASS exit 0, 12 steps | `evidence/sync-rep-tls.json`, `logs/final-sync-rep-tls.log` |
+| `--replica-flavor native` (pgrust primary -> PG18.7 standby, soak 30s x 4) | PASS exit 0, 11 steps | `evidence/sync-rep-native.json`, `logs/final-sync-rep-native.log` |
+| `experimental_report.py sync-rep` / `sync-rep-tls` validators | PASS (native report validated as sync-rep) | `logs/experimental-report.log` |
+
+Bounded soak measurements (client-observed persistent-psql commit latency;
+single-host localhost, max includes the injected ~1.5 s pause/restart window,
+**not** a production SLA/benchmark):
+
+| Run | Acked commits | Elapsed | Throughput | Latency ms min / avg / p50 / p95 / p99 / max | Checksum (primary=sync standby) |
+|---|---|---|---|---|---|
+| Trust (4 workers) | 21,976 | 29,195 ms | 752.7/s | 1.561 / 3.829 / 3.189 / 4.931 / 6.560 / 1536.407 | `21976:13d04245c26242cdd10bfe20f07311d1` |
+| TLS/SCRAM (4 workers) | 23,727 | 29,521 ms | 803.7/s | 1.534 / 3.597 / 2.971 / 4.757 / 6.245 / 1560.926 | `23727:49d22484471db0e63dd93aa7ec3a3434` |
+| Native PG18.7 standbys (4 workers) | 18,711 | 29,811 ms | 627.7/s | 1.642 / 4.654 / 3.767 / 7.185 / 9.567 / 1524.626 | `18711:228eb0060d67bc7c2cb3050e140ef76b` |
+
+All three runs: `worker_errors=0`, all acknowledged soak rows present on
+primary and sync standby, final `sync_standby_state=sync`; pause injection
+observed queued `SyncRep` waiters `5` and kill/restart injection observed `4`,
+both released; `statement_timeout=200ms` probe stayed blocked on `SyncRep`
+while paused, then committed and applied row 450 on resume;
+`queued_released=true` and `statement_timeout_ignored=true`. All prior
+scenarios still PASS in all runs (config validation, FIRST takeover, ANY1/ANY2,
+replay pause, cancel warning, 2PC waits/dead-standby boundary, 100-commit
+high-load: trust 59 ms / 1694.9/s p95 2.275 ms; TLS 63 ms / 1587.3/s p95
+2.216 ms; native 60 ms / 1666.7/s p95 2.428 ms, all 100 acked and checksum
+`100:6df89a1cf3906d84f616a01da2be22bf`; dead-standby block, promotion acked rows
+`[400,401,402,403]`, timeline `00000001->00000002`, empty
+`pg_stat_replication`, inherited sync-names block + clear). TLS run kept
+TLSv1.3 on primary/replica1/replica2 clients, both walsenders and
+post-promote, non-SSL rejected. Native run reports
+`replica_version=postgres (PostgreSQL) 18.7 (Debian 18.7-1.pgdg13+5)` and
+proves pgrust primary walsender + native PG18.7 standby streaming, sync
+wait/release, replay pause, 2PC sync waits, soak faults, and promotion all
+work cross-flavor. Cleanup verified: `/out/work` removed, no cert/key/passfile
+in evidence/logs.
+
+**Remaining gaps after W148.** Still disposable single-host experimental
+safety/semantics evidence, **not** production HA/failover or performance
+evidence: no fencing/quorum manager/leader election/automatic failover; no
+long-duration (hours/24-72h) soak, real network partition/netem latency,
+multi-host latency, or power-loss/fsync fault injection (bounded 30s soak with
+SIGSTOP/SIGKILL restart is not a substitute); x86_64/release/full-feature
+artifacts remain unverified; pgrust cascading synchronous standby and repeated
+timeline/failover chains remain unverified; cert rotation/mTLS/credential
+stores unverified; hosted `experimental-live-drills` `sync-rep` dispatch has
+still not run (GitHub Actions disabled; no hosted run ID claimed).
 `sync_replication_drill.sh` remains experimental/not a production HA claim;
 native PostgreSQL 18 remains the source of truth.
 

@@ -31,13 +31,25 @@
 #      per-commit latency/throughput, verify every acknowledged row is present
 #      on primary and replay-verified on the sync standby. This is a small
 #      disposable sanity load, not a production performance/soak gate.
+#  10. Bounded sustained soak (--soak-seconds, default 30; --soak-workers,
+#      default 4): continuous concurrent synchronous_commit=on workers for the
+#      requested duration, measuring per-commit latency p50/p95/p99 and
+#      throughput; every acknowledged row must be present on primary and
+#      replay-verified on the sync standby with zero worker errors/timeouts.
+#      During the soak the sync standby is paused (SIGSTOP) and then killed and
+#      restarted: queued commits must block on SyncRep, release when the
+#      standby resumes/reconnects, and no acknowledged row may be lost. This
+#      is a bounded disposable soak, not a long-duration production soak/SLA.
+#  11. --replica-flavor native: standbys are official PostgreSQL 18 servers
+#      (pgrust primary -> native PG18 synchronous standby cross-flavor mode);
+#      the same scenarios run against the native standby binaries.
 #
 # This is disposable-artifact validation of the synchronous-commit safety
 # property (an acknowledged commit has been flushed/applied by the synced
 # standby). It is NOT production HA/failover evidence: no fencing, no
-# automatic failover, no quorum manager, no soak/high-load run. pgrust
-# promotion remains gated/experimental; native PostgreSQL 18 stays the
-# source of truth.
+# automatic failover, no quorum manager, no long-duration soak/network
+# partition/power-loss run. pgrust promotion remains gated/experimental;
+# native PostgreSQL 18 stays the source of truth.
 #
 # Options:
 #   --pg-bin DIR             Official PostgreSQL 18 bin dir containing psql,
@@ -55,6 +67,11 @@
 #                            mode-0600 passfile, sslmode=verify-full).
 #   --load-workers N         Concurrent high-load commit workers (default 4).
 #   --load-commits N         Commits per worker in the high-load step (default 25).
+#   --soak-seconds N         Bounded sustained soak duration in seconds
+#                            (default 30; 0 disables; enabled range 5..120).
+#   --soak-workers N         Concurrent soak commit workers (default 4, 1..8).
+#   --replica-flavor FLAVOR  Standby server flavor: pgrust (default) or native
+#                            (official PG18 postgres binaries from --pg-bin).
 #   --keep                   Keep the run directory on exit.
 #   --check                  Validate tools/versions/ports/work dir and print
 #                            the planned scenarios; start no server, write
@@ -80,6 +97,10 @@ TLS_SCRAM=0
 LOAD_WORKERS=${REPL_LOAD_WORKERS:-4}
 LOAD_COMMITS=${REPL_LOAD_COMMITS:-25}
 LOAD_MAX_AVG_MS=2000
+SOAK_SECONDS=${REPL_SOAK_SECONDS:-30}
+SOAK_WORKERS=${REPL_SOAK_WORKERS:-4}
+SOAK_MAX_AVG_MS=5000
+REPLICA_FLAVOR=${REPL_REPLICA_FLAVOR:-pgrust}
 PRIMARY_PORT=55452
 REPLICA1_PORT=55453
 REPLICA2_PORT=55454
@@ -118,6 +139,27 @@ LOAD_ALL_PRIMARY=0
 LOAD_ALL_STANDBY=0
 LOAD_ACKED=0
 LOAD_SYNC_STATE=""
+SOAK_ENABLED=0
+SOAK_ACKED=0
+SOAK_ELAPSED_MS=0
+SOAK_COMMITS_PER_SEC="0"
+SOAK_MIN_MS="0"
+SOAK_AVG_MS="0"
+SOAK_P50_MS="0"
+SOAK_P95_MS="0"
+SOAK_P99_MS="0"
+SOAK_MAX_MS="0"
+SOAK_ALL_PRIMARY=0
+SOAK_ALL_STANDBY=0
+SOAK_SYNC_STATE=""
+SOAK_ERRORS=0
+SOAK_PAUSE_INJECTED=0
+SOAK_RESTART_INJECTED=0
+SOAK_PAUSE_WAITERS=0
+SOAK_RESTART_WAITERS=0
+SOAK_QUEUED_RELEASED=0
+SOAK_STATEMENT_TIMEOUT_IGNORED=0
+SOAK_PIDS=()
 
 PG_PSQL=""
 PG_BASEBACKUP=""
@@ -125,6 +167,8 @@ PG_VERIFYBACKUP=""
 PG_TOOLS_VERSION=""
 PGRUST_POSTGRES=""
 PGRUST_INITDB=""
+REPLICA_POSTGRES=""
+REPLICA_VERSION=""
 PGRUST_SHARE=""
 PGRUST_VERSION=""
 PGRUST_INITDB_VERSION=""
@@ -139,13 +183,15 @@ usage() {
     cat <<'EOF'
 Usage: sync_replication_drill.sh [options]
 
-Disposable live synchronous-replication drill: pgrust primary + two pgrust
-standbys covering synchronous_standby_names validation, FIRST priority
-takeover, ANY quorum, remote_apply vs on with replay paused, SyncRep cancel,
-dead-standby blocking, promotion RPO=0 for acked commits, clearing sync
-config on the promoted node, optional --tls-scram TLS/SCRAM verification,
-2PC (PREPARE/COMMIT PREPARED) sync waits, and a bounded concurrent high-load
-commit latency/throughput sanity check.
+Disposable live synchronous-replication drill: pgrust primary + two standbys
+(pgrust by default, or official PG18 with --replica-flavor native) covering
+synchronous_standby_names validation, FIRST priority takeover, ANY quorum,
+remote_apply vs on with replay paused, SyncRep cancel, dead-standby blocking,
+promotion RPO=0 for acked commits, clearing sync config on the promoted node,
+optional --tls-scram TLS/SCRAM verification, 2PC (PREPARE/COMMIT PREPARED)
+sync waits, a bounded concurrent high-load commit latency/throughput sanity
+check, and a bounded sustained soak with p50/p95/p99 latency plus standby
+pause/reconnect/restart fault injection.
 
 Options:
   --pg-bin DIR             Official PostgreSQL 18 bin dir with psql,
@@ -167,6 +213,16 @@ Options:
                            high-load sync step (default 4, range 1..8).
   --load-commits N         Commits per worker (default 25, range 1..200;
                            workers*commits <= 1000).
+  --soak-seconds N         Bounded sustained soak duration in seconds
+                           (default 30; 0 disables; enabled range 5..120).
+                           During the soak the sync standby is paused and then
+                           killed/restarted to verify queued commits block and
+                           release without losing acknowledged rows.
+  --soak-workers N         Concurrent soak commit workers (default 4, 1..8).
+  --replica-flavor FLAVOR  Standby flavor: pgrust (default) or native
+                           (official PostgreSQL 18 postgres from --pg-bin).
+                           native exercises pgrust primary -> native PG18
+                           synchronous standby cross-flavor streaming.
   --keep                   Keep the disposable run directory on exit.
   --check                  Validate tools/versions/ports/work dir and print
                            the planned scenarios without starting a server or
@@ -179,12 +235,15 @@ Notes:
   - pgrust promotion is experimental/gated elsewhere; this drill exercises it
     only on disposable clusters to verify synchronous-commit RPO=0 for acked
     commits and honest sync-state reset behavior. It is not production HA
-    evidence: no fencing, no automatic failover, no quorum manager, no soak.
+    evidence: no fencing, no automatic failover, no quorum manager, no
+    long-duration soak/network-partition/power-loss test. The bounded soak is
+    a disposable safety/latency sanity check, not a production SLA/soak gate.
   - By default no passwords are used; disposable clusters use trust on
     127.0.0.1. With --tls-scram a random disposable SCRAM password is
     generated and kept only in a mode-0600 passfile inside the run dir.
   - This is disposable safety/semantics validation, not production HA,
-    failover, fencing, quorum-manager, soak, or performance evidence.
+    failover, fencing, quorum-manager, long-duration soak, or performance
+    evidence.
 EOF
 }
 
@@ -322,6 +381,33 @@ while [ $# -gt 0 ]; do
             LOAD_COMMITS=${1#*=}
             shift
             ;;
+        --soak-seconds)
+            need_value "$1" "$#"
+            SOAK_SECONDS=$2
+            shift 2
+            ;;
+        --soak-seconds=*)
+            SOAK_SECONDS=${1#*=}
+            shift
+            ;;
+        --soak-workers)
+            need_value "$1" "$#"
+            SOAK_WORKERS=$2
+            shift 2
+            ;;
+        --soak-workers=*)
+            SOAK_WORKERS=${1#*=}
+            shift
+            ;;
+        --replica-flavor)
+            need_value "$1" "$#"
+            REPLICA_FLAVOR=$2
+            shift 2
+            ;;
+        --replica-flavor=*)
+            REPLICA_FLAVOR=${1#*=}
+            shift
+            ;;
         --keep)
             KEEP=1
             shift
@@ -361,6 +447,22 @@ fi
 if [ $((LOAD_WORKERS * LOAD_COMMITS)) -gt 1000 ]; then
     usage_error "--load-workers * --load-commits must be <= 1000"
 fi
+case "$SOAK_SECONDS" in
+    ''|*[!0-9]*) usage_error "--soak-seconds must be an integer" ;;
+esac
+if [ "$SOAK_SECONDS" -ne 0 ] && { [ "$SOAK_SECONDS" -lt 5 ] || [ "$SOAK_SECONDS" -gt 120 ]; }; then
+    usage_error "--soak-seconds must be 0 (disabled) or between 5 and 120"
+fi
+case "$SOAK_WORKERS" in
+    ''|*[!0-9]*) usage_error "--soak-workers must be an integer" ;;
+esac
+if [ "$SOAK_WORKERS" -lt 1 ] || [ "$SOAK_WORKERS" -gt 8 ]; then
+    usage_error "--soak-workers must be between 1 and 8"
+fi
+case "$REPLICA_FLAVOR" in
+    pgrust|native) ;;
+    *) usage_error "--replica-flavor must be pgrust or native" ;;
+esac
 if [ "$TLS_SCRAM" -eq 1 ]; then
     TLS_MODE="self-signed-disposable"
     TLS_AUTH="scram-sha-256"
@@ -457,12 +559,37 @@ if [ ! -d "$PGRUST_PGSHAREDIR" ] || [ ! -f "$PGRUST_PGSHAREDIR/postgres.bki" ]; 
 fi
 PGRUST_SHARE=$PGRUST_PGSHAREDIR
 
+if [ "$REPLICA_FLAVOR" = "native" ]; then
+    if [ -n "$PG_BIN" ]; then
+        REPLICA_POSTGRES="$PG_BIN/postgres"
+    else
+        REPLICA_POSTGRES=$(command -v postgres 2>/dev/null || true)
+    fi
+    if [ -z "$REPLICA_POSTGRES" ] || [ ! -f "$REPLICA_POSTGRES" ] || [ ! -x "$REPLICA_POSTGRES" ]; then
+        usage_error "native --replica-flavor requires official PG$REQUIRED_PG_MAJOR postgres binary (set --pg-bin/PG_BIN)"
+    fi
+    REPLICA_VERSION=$("$REPLICA_POSTGRES" --version 2>&1 || true)
+    case "$REPLICA_VERSION" in
+        *pgrust*|*PGRUST*) usage_error "native --replica-flavor postgres at $REPLICA_POSTGRES is a pgrust binary: $REPLICA_VERSION" ;;
+        *PostgreSQL*) ;;
+        *) usage_error "native --replica-flavor postgres version not recognized: $REPLICA_VERSION" ;;
+    esac
+    case "$REPLICA_VERSION" in
+        *" 18."*|*" 18 ") ;;
+        *) usage_error "native --replica-flavor requires PostgreSQL $REQUIRED_PG_MAJOR; got: $REPLICA_VERSION" ;;
+    esac
+else
+    REPLICA_POSTGRES=$PGRUST_POSTGRES
+    REPLICA_VERSION=$PGRUST_VERSION
+fi
+
 if [ "$CHECK_ONLY" -eq 1 ]; then
     printf 'sync_replication_drill: check OK\n'
     printf 'pg_tools: %s\n' "$PG_TOOLS_VERSION"
     printf 'pgrust: %s\n' "$PGRUST_VERSION"
     printf 'pgrust_initdb: %s\n' "$PGRUST_INITDB_VERSION"
     printf 'pgrust_share: %s\n' "$PGRUST_SHARE"
+    printf 'replica_flavor: %s (%s)\n' "$REPLICA_FLAVOR" "$REPLICA_VERSION"
     printf 'ports: primary=%s replica1=%s replica2=%s\n' "$PRIMARY_PORT" "$REPLICA1_PORT" "$REPLICA2_PORT"
     printf 'work_dir: %s\n' "$WORK_DIR"
     if [ "$TLS_SCRAM" -eq 1 ]; then
@@ -471,7 +598,12 @@ if [ "$CHECK_ONLY" -eq 1 ]; then
         printf 'tls: disabled (localhost trust)\n'
     fi
     printf 'load: workers=%s commits_per_worker=%s total=%s\n' "$LOAD_WORKERS" "$LOAD_COMMITS" "$((LOAD_WORKERS * LOAD_COMMITS))"
-    printf 'scenarios: config-validation priority-first-takeover quorum-any1-any2 remote-apply-replay-pause cancel-wait dead-standby promotion-rpo0 promoted-sync-reset tls-scram twophase-sync high-load-latency\n'
+    if [ "$SOAK_SECONDS" -eq 0 ]; then
+        printf 'soak: disabled\n'
+    else
+        printf 'soak: seconds=%s workers=%s fault_injection=pause+restart\n' "$SOAK_SECONDS" "$SOAK_WORKERS"
+    fi
+    printf 'scenarios: config-validation priority-first-takeover quorum-any1-any2 remote-apply-replay-pause cancel-wait dead-standby promotion-rpo0 promoted-sync-reset tls-scram twophase-sync high-load-latency soak-sync-faults cross-flavor-standby\n'
     exit 0
 fi
 
@@ -480,6 +612,7 @@ fi
 # ---------------------------------------------------------------------------
 
 info "sync_replication_drill: $PGRUST_VERSION / $PGRUST_INITDB_VERSION / $PG_TOOLS_VERSION"
+info "replica flavor: $REPLICA_FLAVOR ($REPLICA_VERSION)"
 info "ports: primary=$PRIMARY_PORT replica1=$REPLICA1_PORT replica2=$REPLICA2_PORT"
 if [ "$TLS_SCRAM" -eq 1 ]; then
     info "tls: enabled mode=$TLS_MODE auth=$TLS_AUTH sslmode=$TLS_SSLMODE (self-signed cert + generated passfile in disposable run dir; secret not printed)"
@@ -575,8 +708,117 @@ now_epoch_ms() {
     esac
 }
 
+now_ns() {
+    local ns
+    ns=$(date +%s%N 2>/dev/null || true)
+    case "$ns" in
+        ''|*[!0-9]*) printf '%s000000000\n' "$(date +%s)" ;;
+        *) printf '%s\n' "$ns" ;;
+    esac
+}
+
+soak_worker() {
+    local w=$1
+    local out=$2
+    local end_epoch=$3
+    local base=$(( 200000 + (w - 1) * 100000 ))
+    local seq=0 id t0 t1 line ready=0 tag_seen=0 done_seen=0
+    local in_fifo="$RUN_DIR/soak_w${w}.in"
+    local out_fifo="$RUN_DIR/soak_w${w}.out"
+    local psql_pid=""
+    mkfifo "$in_fifo" "$out_fifo" || return 1
+    if command -v stdbuf >/dev/null 2>&1; then
+        "${CLIENT_ENV[@]}" stdbuf -oL -eL "$PG_PSQL" -X -w -v ON_ERROR_STOP=1 -h 127.0.0.1 -p "$PRIMARY_PORT" -U "$CLIENT_USER" -d postgres -At <"$in_fifo" >"$out_fifo" 2>&1 &
+    else
+        "${CLIENT_ENV[@]}" "$PG_PSQL" -X -w -v ON_ERROR_STOP=1 -h 127.0.0.1 -p "$PRIMARY_PORT" -U "$CLIENT_USER" -d postgres -At <"$in_fifo" >"$out_fifo" 2>&1 &
+    fi
+    psql_pid=$!
+    printf '%s\n' "$psql_pid" > "$RUN_DIR/soak_w${w}.pid"
+    exec 3>"$in_fifo"
+    exec 4<"$out_fifo"
+    printf 'SET synchronous_commit=on;\n\\timing on\n\\echo __READY__\n' >&3
+    while IFS= read -r -t 30 line <&4; do
+        if [ "$line" = "__READY__" ]; then ready=1; break; fi
+    done
+    if [ "$ready" -ne 1 ]; then
+        printf 'ERROR worker %s init failed (last=%s)\n' "$w" "$line" >&2
+        exec 3>&- 2>/dev/null || true
+        kill "$psql_pid" 2>/dev/null || true
+        return 1
+    fi
+    while :; do
+        t0=$(now_ns)
+        if [ "$(date +%s)" -ge "$end_epoch" ]; then break; fi
+        seq=$((seq + 1))
+        id=$((base + seq))
+        printf "INSERT INTO sync_drill_items VALUES (%s, 'soak_w%s_i%s');\n" "$id" "$w" "$seq" >&3 || {
+            printf 'ERROR worker %s write failed seq=%s\n' "$w" "$seq" >&2
+            exec 3>&- 2>/dev/null || true
+            kill "$psql_pid" 2>/dev/null || true
+            return 1
+        }
+        printf '\\echo __DONE__\n' >&3 || {
+            printf 'ERROR worker %s marker write failed seq=%s\n' "$w" "$seq" >&2
+            exec 3>&- 2>/dev/null || true
+            kill "$psql_pid" 2>/dev/null || true
+            return 1
+        }
+        tag_seen=0
+        done_seen=0
+        while IFS= read -r -t 60 line <&4; do
+            case "$line" in
+                "__DONE__") done_seen=1; break ;;
+                "INSERT 0 1") tag_seen=1 ;;
+            esac
+        done
+        if [ "$done_seen" -ne 1 ] || [ "$tag_seen" -ne 1 ]; then
+            printf 'ERROR worker %s commit seq=%s failed (done=%s tag=%s last=%s)\n' "$w" "$seq" "$done_seen" "$tag_seen" "$line" >&2
+            exec 3>&- 2>/dev/null || true
+            kill "$psql_pid" 2>/dev/null || true
+            return 1
+        fi
+        t1=$(now_ns)
+        printf '%s\t%s\n' "$id" "$((t1 - t0))" >>"$out"
+    done
+    printf '\\q\n' >&3 2>/dev/null || true
+    exec 3>&- 2>/dev/null || true
+    wait "$psql_pid" 2>/dev/null || true
+    exec 4<&- 2>/dev/null || true
+    return 0
+}
+
 pids_of() {
-    ps -eo pid,args | awk -v d="$1" 'index($0, d) && $0 !~ /awk/ {print $1}'
+    # Match processes whose command line contains the data dir and all of
+    # their descendants (native PG children rewrite argv to e.g.
+    # "postgres: walreceiver ..." without the data dir path, so matching argv
+    # alone would only stop the postmaster and leave the walreceiver acking).
+    ps -eo pid,ppid,args | awk -v d="$1" '
+        {
+            n = NR
+            pid[n] = $1
+            ppid[n] = $2
+            line[n] = $0
+            par[$1] = $2
+        }
+        END {
+            for (i = 1; i <= n; i++) {
+                if (index(line[i], d) && line[i] !~ /awk/) {
+                    root[pid[i]] = 1
+                }
+            }
+            for (i = 1; i <= n; i++) {
+                p = pid[i]
+                steps = 0
+                while (p != "" && p != 0 && p != 1 && steps < 64) {
+                    if (p in root) {
+                        print pid[i]
+                        break
+                    }
+                    p = par[p]
+                    steps++
+                }
+            }
+        }'
 }
 stop_tree() {
     local p
@@ -645,6 +887,8 @@ write_report() {
         printf '  "pg_tools_version": "%s",\n' "$(json_escape "$PG_TOOLS_VERSION")"
         printf '  "pgrust_version": "%s",\n' "$(json_escape "$PGRUST_VERSION")"
         printf '  "primary_version_line": "%s",\n' "$(json_escape "${PRIMARY_VERSION_LINE:-}")"
+        printf '  "replica_flavor": "%s",\n' "$(json_escape "$REPLICA_FLAVOR")"
+        printf '  "replica_version": "%s",\n' "$(json_escape "$REPLICA_VERSION")"
         printf '  "production_supported": false,\n'
         printf '  "ports": {"primary": %s, "replica1": %s, "replica2": %s},\n' "$PRIMARY_PORT" "$REPLICA1_PORT" "$REPLICA2_PORT"
         printf '  "tls": {"enabled": %s, "mode": "%s", "auth": "%s", "sslmode": "%s", "nonssl_rejected": %s, "client_ssl_version": "%s", "replica1_client_ssl_version": "%s", "replica2_client_ssl_version": "%s", "walsender_ssl": %s, "walsender_tls_version": "%s", "post_promote_ssl_version": "%s"},\n' \
@@ -662,6 +906,14 @@ write_report() {
             "$LOAD_ELAPSED_MS" "$LOAD_COMMITS_PER_SEC" "$LOAD_MIN_MS" "$LOAD_AVG_MS" \
             "$LOAD_P95_MS" "$LOAD_MAX_MS" "$LOAD_MAX_AVG_MS" "$((TIMEOUT * 2))" \
             "$(json_bool "$LOAD_ALL_PRIMARY")" "$(json_bool "$LOAD_ALL_STANDBY")" "$(json_escape "$LOAD_SYNC_STATE")"
+        printf '  "soak": {"enabled": %s, "requested_seconds": %s, "workers": %s, "acked_commits": %s, "elapsed_ms": %s, "commits_per_second": %s, "latency_ms_min": %s, "latency_ms_avg": %s, "latency_ms_p50": %s, "latency_ms_p95": %s, "latency_ms_p99": %s, "latency_ms_max": %s, "avg_latency_threshold_ms": %s, "all_rows_present_primary": %s, "all_rows_present_standby": %s, "sync_standby_state": "%s", "worker_errors": %s, "standby_pause_injected": %s, "standby_restart_injected": %s, "queued_waiters_during_pause": %s, "queued_waiters_during_restart": %s, "queued_released": %s, "statement_timeout_ignored": %s},\n' \
+            "$(json_bool "$SOAK_ENABLED")" "$SOAK_SECONDS" "$SOAK_WORKERS" "$SOAK_ACKED" \
+            "$SOAK_ELAPSED_MS" "$SOAK_COMMITS_PER_SEC" "$SOAK_MIN_MS" "$SOAK_AVG_MS" \
+            "$SOAK_P50_MS" "$SOAK_P95_MS" "$SOAK_P99_MS" "$SOAK_MAX_MS" "$SOAK_MAX_AVG_MS" \
+            "$(json_bool "$SOAK_ALL_PRIMARY")" "$(json_bool "$SOAK_ALL_STANDBY")" "$(json_escape "$SOAK_SYNC_STATE")" \
+            "$SOAK_ERRORS" "$(json_bool "$SOAK_PAUSE_INJECTED")" "$(json_bool "$SOAK_RESTART_INJECTED")" \
+            "$SOAK_PAUSE_WAITERS" "$SOAK_RESTART_WAITERS" "$(json_bool "$SOAK_QUEUED_RELEASED")" \
+            "$(json_bool "$SOAK_STATEMENT_TIMEOUT_IGNORED")"
         printf '  "steps": [\n'
         if [ -f "$STEPS_FILE" ]; then
             while IFS='	' read -r s_status s_name s_detail s_secs; do
@@ -683,6 +935,20 @@ cleanup() {
     if [ -n "$PENDING_CLIENT_PID" ]; then
         kill "$PENDING_CLIENT_PID" 2>/dev/null || true
         wait "$PENDING_CLIENT_PID" 2>/dev/null || true
+    fi
+    for spid in "${SOAK_PIDS[@]:-}"; do
+        if [ -n "$spid" ]; then
+            kill "$spid" 2>/dev/null || true
+            wait "$spid" 2>/dev/null || true
+        fi
+    done
+    if [ -n "$RUN_DIR" ] && [ -d "$RUN_DIR" ]; then
+        for spidfile in "$RUN_DIR"/soak_w*.pid; do
+            if [ -f "$spidfile" ]; then
+                spid=$(cat "$spidfile" 2>/dev/null || true)
+                if [ -n "$spid" ]; then kill "$spid" 2>/dev/null || true; fi
+            fi
+        done
     fi
     if [ -n "$RUN_DIR" ]; then
         cont_tree "$R1_DATA" 2>/dev/null || true
@@ -821,15 +1087,22 @@ start_replica_process() {
     local log=$2
     local port=$3
     local conninfo=$4
-    local args=(-D "$data" -k "$SOCKET_DIR" -p "$port" \
-        -c listen_addresses=127.0.0.1 -c io_method=sync -c max_stack_depth=60000 \
-        -c "primary_conninfo=$conninfo")
+    local args=(-D "$data" -k "$SOCKET_DIR" -p "$port" -c listen_addresses=127.0.0.1)
+    if [ "$REPLICA_FLAVOR" = "pgrust" ]; then
+        args+=(-c io_method=sync -c max_stack_depth=60000)
+    else
+        # Native PG18 refuses to start on a data dir whose pg_control records
+        # higher recovery-required settings than the standby's defaults.
+        args+=(-c max_worker_processes=32 -c max_wal_senders=10 \
+            -c max_replication_slots=10 -c max_prepared_transactions=10)
+    fi
+    args+=(-c "primary_conninfo=$conninfo")
     if [ "$TLS_SCRAM" -eq 1 ]; then
         args+=(-c ssl=on -c "ssl_cert_file=$TLS_CERT" -c "ssl_key_file=$TLS_KEY" -c password_encryption=scram-sha-256)
     fi
     (
         cd "$RUN_DIR"
-        exec "$PGRUST_POSTGRES" "${args[@]}"
+        exec "$REPLICA_POSTGRES" "${args[@]}"
     ) >>"$log" 2>&1 &
 }
 
@@ -1464,6 +1737,213 @@ if awk -v avg="$LOAD_AVG_MS" -v lim="$LOAD_MAX_AVG_MS" 'BEGIN { exit !(avg > lim
     die "high-load average commit latency ${LOAD_AVG_MS}ms exceeded disposable sanity bound ${LOAD_MAX_AVG_MS}ms (not a production SLA)"
 fi
 record_step "high_load_sync" "PASS" "bounded load: workers=$LOAD_WORKERS commits_per_worker=$LOAD_COMMITS total=$LOAD_TOTAL acked=$LOAD_ACKED elapsed=${LOAD_ELAPSED_MS}ms throughput=${LOAD_COMMITS_PER_SEC}/s commit_latency_ms min=$LOAD_MIN_MS avg=$LOAD_AVG_MS p95=$LOAD_P95_MS max=$LOAD_MAX_MS (avg sanity bound ${LOAD_MAX_AVG_MS}ms, not production SLA); sync standby s1 state=$LOAD_SYNC_STATE; all acked rows present on primary+s1 checksum=$LOAD_PRIMARY_SUM" "$(( $(now_ms) - t0 ))"
+
+# --- Step 6d: bounded sustained soak + pause/restart faults ---------------
+
+if [ "$SOAK_SECONDS" -gt 0 ]; then
+    CURRENT_STEP="soak_sync_faults"
+    t0=$(now_ms)
+    reload_sync_names "s1"
+    wait_sync_state "s1 sync before soak" "s1" 1 "sync"
+    SOAK_ENABLED=1
+    SOAK_START_EPOCH=$(date +%s)
+    SOAK_START_MS=$(now_epoch_ms)
+    SOAK_END_EPOCH=$(( SOAK_START_EPOCH + SOAK_SECONDS ))
+    for w in $(seq 1 "$SOAK_WORKERS"); do
+        soak_worker "$w" "$RUN_DIR/soak_w${w}.tsv" "$SOAK_END_EPOCH" >"$RUN_DIR/soak_w${w}.err" 2>&1 &
+        SOAK_PIDS+=($!)
+    done
+    sleep 1
+    # Pause the sync standby (~25% into the soak): queued commits must block on
+    # SyncRep, then release after SIGCONT without losing acked rows.
+    pause_at=$(( SOAK_SECONDS / 4 ))
+    if [ "$pause_at" -lt 1 ]; then pause_at=1; fi
+    pause_target=$(( SOAK_START_EPOCH + pause_at ))
+    while [ "$(date +%s)" -lt "$pause_target" ]; do sleep 0.2; done
+    stop_tree "$R1_DATA"
+    sleep 0.5
+    # C semantics: statement_timeout does not interrupt a synchronous commit
+    # wait (finish_xact_command disables statement timeout before commit); the
+    # waiter must still block on SyncRep and release when the standby resumes.
+    SOAK_TIMEOUT_OUT="$RUN_DIR/soak_statement_timeout.out"
+    start_background_commit "$SOAK_TIMEOUT_OUT" "SET statement_timeout='200ms'; SET synchronous_commit=on; INSERT INTO sync_drill_items VALUES (450, 'soak_statement_timeout');"
+    sleep 1.0
+    if ! client_alive; then
+        cont_tree "$R1_DATA"
+        die "soak pause: statement_timeout interrupted the SyncRep wait (expected C semantics: still waiting)"
+    fi
+    soak_timeout_wait=$(p_sql -c "SELECT wait_event FROM pg_stat_activity WHERE query LIKE '%soak_statement_timeout%' AND pid <> pg_backend_pid() LIMIT 1" 2>/dev/null || true)
+    if [ "$soak_timeout_wait" != "SyncRep" ]; then
+        cont_tree "$R1_DATA"
+        die "soak pause: statement_timeout probe wait_event='$soak_timeout_wait' (expected SyncRep)"
+    fi
+    SOAK_STATEMENT_TIMEOUT_IGNORED=1
+    SOAK_PAUSE_WAITERS=$(p_sql -c "SELECT count(*) FROM pg_stat_activity WHERE wait_event = 'SyncRep'" 2>/dev/null || true)
+    case "$SOAK_PAUSE_WAITERS" in ''|*[!0-9]*) SOAK_PAUSE_WAITERS=0 ;; esac
+    if [ "$SOAK_PAUSE_WAITERS" -lt 1 ]; then
+        cont_tree "$R1_DATA"
+        die "soak pause: expected queued SyncRep waiters while s1 paused, got $SOAK_PAUSE_WAITERS"
+    fi
+    SOAK_PAUSE_INJECTED=1
+    cont_tree "$R1_DATA"
+    wait_client_complete "soak statement_timeout probe after s1 resume" "$TIMEOUT"
+    if ! grep -q "INSERT 0 1" "$SOAK_TIMEOUT_OUT"; then
+        die "soak statement_timeout probe output unexpected: $(cat "$SOAK_TIMEOUT_OUT")"
+    fi
+    if [ "$(p_sql -c "SELECT count(*) FROM sync_drill_items WHERE id = 450" 2>/dev/null || true)" != "1" ]; then
+        die "soak statement_timeout probe row 450 missing on primary"
+    fi
+    wait_for_r1_sql "soak statement_timeout probe row 450 applied on s1" "$TIMEOUT" \
+        "SELECT count(*) FROM sync_drill_items WHERE id = 450" "1"
+    soak_drain_end=$(( $(date +%s) + TIMEOUT ))
+    while :; do
+        soak_wc=$(p_sql -c "SELECT count(*) FROM pg_stat_activity WHERE wait_event = 'SyncRep'" 2>/dev/null || true)
+        case "$soak_wc" in ''|*[!0-9]*) soak_wc=-1 ;; esac
+        if [ "$soak_wc" = "0" ]; then break; fi
+        if [ "$(date +%s)" -ge "$soak_drain_end" ]; then
+            die "soak pause: queued SyncRep waiters did not release after s1 resume (count=$soak_wc)"
+        fi
+        sleep 0.2
+    done
+    # Kill and restart the sync standby (~55% into the soak): queued commits
+    # must block until the standby reconnects and acknowledges WAL.
+    restart_at=$(( SOAK_SECONDS * 55 / 100 ))
+    if [ "$restart_at" -le "$pause_at" ]; then restart_at=$(( pause_at + 1 )); fi
+    restart_target=$(( SOAK_START_EPOCH + restart_at ))
+    while [ "$(date +%s)" -lt "$restart_target" ]; do sleep 0.2; done
+    kill_tree "$R1_DATA"
+    sleep 1.0
+    SOAK_RESTART_WAITERS=$(p_sql -c "SELECT count(*) FROM pg_stat_activity WHERE wait_event = 'SyncRep'" 2>/dev/null || true)
+    case "$SOAK_RESTART_WAITERS" in ''|*[!0-9]*) SOAK_RESTART_WAITERS=0 ;; esac
+    if [ "$SOAK_RESTART_WAITERS" -lt 1 ]; then
+        die "soak restart: expected queued SyncRep waiters while sync standby s1 was killed, got $SOAK_RESTART_WAITERS"
+    fi
+    SOAK_RESTART_INJECTED=1
+    start_replica_process "$R1_DATA" "$R1_LOG" "$REPLICA1_PORT" "$R1_CONNINFO"
+    wait_ready_port "$REPLICA1_PORT" "restarted s1 during soak" "$R1_LOG" "$R1_DATA"
+    wait_for_sql "s1 reconnects streaming during soak" "$TIMEOUT" \
+        "SELECT (SELECT count(*) FROM pg_stat_replication WHERE application_name = 's1' AND state = 'streaming') = 1" "t"
+    wait_for_sql "s1 sync during soak" "$TIMEOUT" \
+        "SELECT (SELECT count(*) FROM pg_stat_replication WHERE application_name = 's1' AND sync_priority = 1 AND sync_state = 'sync') = 1" "t"
+    soak_drain_end=$(( $(date +%s) + TIMEOUT ))
+    while :; do
+        soak_wc=$(p_sql -c "SELECT count(*) FROM pg_stat_activity WHERE wait_event = 'SyncRep'" 2>/dev/null || true)
+        case "$soak_wc" in ''|*[!0-9]*) soak_wc=-1 ;; esac
+        if [ "$soak_wc" = "0" ]; then break; fi
+        if [ "$(date +%s)" -ge "$soak_drain_end" ]; then
+            die "soak restart: queued SyncRep waiters did not release after s1 reconnected (count=$soak_wc)"
+        fi
+        sleep 0.2
+    done
+    SOAK_QUEUED_RELEASED=1
+    soak_deadline=$(( $(date +%s) + TIMEOUT * 2 + SOAK_SECONDS ))
+    while :; do
+        soak_alive=0
+        for pid in "${SOAK_PIDS[@]}"; do
+            if kill -0 "$pid" 2>/dev/null; then soak_alive=1; fi
+        done
+        if [ "$soak_alive" -eq 0 ]; then break; fi
+        if [ "$(date +%s)" -ge "$soak_deadline" ]; then
+            for pid in "${SOAK_PIDS[@]}"; do kill "$pid" 2>/dev/null || true; done
+            for pid in "${SOAK_PIDS[@]}"; do wait "$pid" 2>/dev/null || true; done
+            die "soak workers exceeded bounded timeout"
+        fi
+        sleep 0.1
+    done
+    SOAK_END_MS=$(now_epoch_ms)
+    SOAK_ELAPSED_MS=$(( SOAK_END_MS - SOAK_START_MS ))
+    if [ "$SOAK_ELAPSED_MS" -lt 1 ]; then SOAK_ELAPSED_MS=1; fi
+    for pid in "${SOAK_PIDS[@]}"; do
+        if ! wait "$pid"; then SOAK_ERRORS=$((SOAK_ERRORS + 1)); fi
+    done
+    SOAK_PIDS=()
+    for w in $(seq 1 "$SOAK_WORKERS"); do
+        if [ -s "$RUN_DIR/soak_w${w}.err" ] && grep -q '^ERROR' "$RUN_DIR/soak_w${w}.err"; then
+            SOAK_ERRORS=$((SOAK_ERRORS + 1))
+        fi
+    done
+    if [ "$SOAK_ERRORS" -ne 0 ]; then
+        for w in $(seq 1 "$SOAK_WORKERS"); do
+            if [ -s "$RUN_DIR/soak_w${w}.err" ]; then
+                printf '%s: soak worker %s errors:\n' "$SCRIPT_NAME" "$w" >&2
+                tail -n 10 "$RUN_DIR/soak_w${w}.err" >&2 || true
+            fi
+        done
+        die "soak worker errors/timeouts: $SOAK_ERRORS"
+    fi
+    : > "$RUN_DIR/soak_timings.tsv"
+    soak_where_parts=()
+    SOAK_ACKED=0
+    for w in $(seq 1 "$SOAK_WORKERS"); do
+        soak_f="$RUN_DIR/soak_w${w}.tsv"
+        if [ -f "$soak_f" ]; then
+            cat "$soak_f" >> "$RUN_DIR/soak_timings.tsv"
+            soak_n=$(wc -l < "$soak_f" | tr -d ' ')
+        else
+            soak_n=0
+        fi
+        SOAK_ACKED=$(( SOAK_ACKED + soak_n ))
+        if [ "$soak_n" -gt 0 ]; then
+            soak_base=$(( 200000 + (w - 1) * 100000 ))
+            soak_where_parts+=("(id >= $((soak_base + 1)) AND id <= $((soak_base + soak_n)))")
+        fi
+    done
+    if [ "$SOAK_ACKED" -lt 1 ]; then
+        die "soak produced no acknowledged commits"
+    fi
+    soak_where=""
+    for soak_part in "${soak_where_parts[@]}"; do
+        if [ -z "$soak_where" ]; then
+            soak_where=$soak_part
+        else
+            soak_where="$soak_where OR $soak_part"
+        fi
+    done
+    SOAK_STATS=$(sort -k2,2n "$RUN_DIR/soak_timings.tsv" | awk -v n="$SOAK_ACKED" '
+        { a[NR] = $2; s += $2 }
+        END {
+            p50 = int((n * 50 + 99) / 100); if (p50 < 1) p50 = 1; if (p50 > n) p50 = n;
+            p95 = int((n * 95 + 99) / 100); if (p95 < 1) p95 = 1; if (p95 > n) p95 = n;
+            p99 = int((n * 99 + 99) / 100); if (p99 < 1) p99 = 1; if (p99 > n) p99 = n;
+            printf "%.3f %.3f %.3f %.3f %.3f %.3f", a[1]/1e6, (s/n)/1e6, a[p50]/1e6, a[p95]/1e6, a[p99]/1e6, a[n]/1e6
+        }')
+    read -r SOAK_MIN_MS SOAK_AVG_MS SOAK_P50_MS SOAK_P95_MS SOAK_P99_MS SOAK_MAX_MS <<EOF
+$SOAK_STATS
+EOF
+    SOAK_COMMITS_PER_SEC=$(awk -v n="$SOAK_ACKED" -v ms="$SOAK_ELAPSED_MS" 'BEGIN { printf "%.1f", (n * 1000.0) / ms }')
+    SOAK_PRIMARY_COUNT=$(p_sql -c "SELECT count(*) FROM sync_drill_items WHERE $soak_where" 2>/dev/null || true)
+    if [ "$SOAK_PRIMARY_COUNT" != "$SOAK_ACKED" ]; then
+        die "soak acked rows missing/extra on primary: count=$SOAK_PRIMARY_COUNT expected=$SOAK_ACKED"
+    fi
+    soak_checksum_sql="SELECT count(*)::text || ':' || md5(coalesce(string_agg(id::text || ':' || note, ',' ORDER BY id), '')) FROM sync_drill_items WHERE $soak_where"
+    SOAK_PRIMARY_SUM=$(p_sql -c "$soak_checksum_sql" 2>/dev/null || true)
+    soak_lsn=$(p_sql -c "SELECT pg_current_wal_lsn()" 2>/dev/null || true)
+    soak_end_wait=$(( $(date +%s) + TIMEOUT ))
+    SOAK_STANDBY_SUM=""
+    while :; do
+        soak_caught=$(r1_sql -c "SELECT (pg_last_wal_replay_lsn() >= '$soak_lsn'::pg_lsn)" 2>/dev/null || true)
+        SOAK_STANDBY_SUM=$(r1_sql -c "$soak_checksum_sql" 2>/dev/null || true)
+        if [ "$soak_caught" = "t" ] && [ "$SOAK_STANDBY_SUM" = "$SOAK_PRIMARY_SUM" ]; then
+            break
+        fi
+        if [ "$(date +%s)" -ge "$soak_end_wait" ]; then
+            die "soak acked rows did not replay/catch up on sync standby s1 within ${TIMEOUT}s (primary='$SOAK_PRIMARY_SUM' s1='$SOAK_STANDBY_SUM' lsn='$soak_lsn' caught='$soak_caught')"
+        fi
+        sleep 0.2
+    done
+    SOAK_ALL_PRIMARY=1
+    SOAK_ALL_STANDBY=1
+    SOAK_SYNC_STATE=$(p_sql -c "SELECT sync_state FROM pg_stat_replication WHERE application_name = 's1'" 2>/dev/null || true)
+    if [ "$SOAK_SYNC_STATE" != "sync" ]; then
+        die "soak sync standby state='$SOAK_SYNC_STATE' (expected sync)"
+    fi
+    if awk -v avg="$SOAK_AVG_MS" -v lim="$SOAK_MAX_AVG_MS" 'BEGIN { exit !(avg > lim) }'; then
+        die "soak average commit latency ${SOAK_AVG_MS}ms exceeded disposable sanity bound ${SOAK_MAX_AVG_MS}ms (not a production SLA)"
+    fi
+    record_step "soak_sync_faults" "PASS" "bounded soak: requested=${SOAK_SECONDS}s workers=$SOAK_WORKERS acked=$SOAK_ACKED elapsed=${SOAK_ELAPSED_MS}ms throughput=${SOAK_COMMITS_PER_SEC}/s commit_latency_ms min=$SOAK_MIN_MS avg=$SOAK_AVG_MS p50=$SOAK_P50_MS p95=$SOAK_P95_MS p99=$SOAK_P99_MS max=$SOAK_MAX_MS (avg sanity bound ${SOAK_MAX_AVG_MS}ms, not production SLA); worker_errors=$SOAK_ERRORS; sync standby pause injected with queued SyncRep waiters=$SOAK_PAUSE_WAITERS and released (statement_timeout=200ms ignored during SyncRep wait per C semantics, row 450 released/applied); kill/restart injected with queued SyncRep waiters=$SOAK_RESTART_WAITERS and released; all acked rows present on primary+s1 checksum=$SOAK_PRIMARY_SUM; s1 state=$SOAK_SYNC_STATE" "$(( $(now_ms) - t0 ))"
+else
+    info "soak: disabled (--soak-seconds 0)"
+fi
 
 # --- Step 7: dead standby, promotion RPO=0, promoted sync reset ------------
 

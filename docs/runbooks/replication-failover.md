@@ -53,9 +53,16 @@ config on the promoted node). W142 extended that drill with `--tls-scram`
 (TLS verify-full/SCRAM on clients, walsenders, and post-promote),
 prepared-transaction (`PREPARE TRANSACTION`/`COMMIT PREPARED`) SyncRep waits
 plus dead-standby boundary, a bounded concurrent high-load commit sanity check,
-and experimental CI wiring (`sync-rep` job). RPO=0 is the acknowledged-commit
-safety property under an active synchronous configuration; it is **not** a
-production HA or automatic-failover claim (see §6.4 and W140/W142 results in
+and experimental CI wiring (`sync-rep` job). W148 added a bounded sustained
+soak (`--soak-seconds` default 30, `--soak-workers` default 4; p50/p95/p99
+latency, throughput, acked-row verification on primary + sync standby, with
+SIGSTOP pause and kill/restart fault injection and a `statement_timeout`
+C-semantics probe) and `--replica-flavor native` for pgrust primary ->
+official PG18.7 synchronous standbys; live trust, TLS/SCRAM+2PC+soak, and
+cross-flavor native runs PASSed on the reused Linux aarch64 artifact (no Rust
+change/bug found). RPO=0 is the acknowledged-commit safety property under an
+active synchronous configuration; it is **not** a production HA or
+automatic-failover claim (see §6.4 and W140/W142/W148 results in
 `docs/production/replication-live-results.md`). Re-run the preflight matrix and drills against the
 exact pgrust binary and native PostgreSQL 18 build you deploy and archive the
 JSON reports as the evidence record.
@@ -382,11 +389,12 @@ for pgrust).
 
 ### 3.3 Optional synchronous replication (experimental operational mode)
 
-Synchronous replication works in both directions exercised by W140: native
-PG18 primary -> pgrust standby, and pgrust primary -> pgrust standby. It does
-**not** change the production posture: native PG18 remains the source of
-truth; pgrust promotion/failover remains gated/experimental and no automatic
-failover/fencing/quorum manager exists.
+Synchronous replication works in the directions exercised by W140/W148:
+native PG18 primary -> pgrust standby, pgrust primary -> pgrust standby, and
+pgrust primary -> official PG18.7 synchronous standbys (`--replica-flavor
+native`). It does **not** change the production posture: native PG18 remains
+the source of truth; pgrust promotion/failover remains gated/experimental and
+no automatic failover/fencing/quorum manager exists.
 
 Configure on the primary (reloadable, no restart):
 
@@ -430,8 +438,10 @@ Use the disposable two-standby sync drill (it validates `FIRST` takeover,
 standby blocking, promotion acked-commit preservation, timeline bump,
 clearing copied sync config on the promoted node, 2PC `PREPARE TRANSACTION`/
 `COMMIT PREPARED` SyncRep waits + dead-standby boundary, and a bounded
-concurrent high-load commit sanity check; `--tls-scram` adds disposable
-self-signed TLS/SCRAM with verify-full and pg_stat_ssl checks):
+concurrent high-load commit sanity check, and bounded sustained soak with
+standby pause/restart fault injection; `--tls-scram` adds disposable
+self-signed TLS/SCRAM with verify-full and pg_stat_ssl checks; `--replica-flavor
+native` runs the same matrix with official PG18 standby binaries):
 
 ```bash
 scripts/replication/sync_replication_drill.sh \
@@ -447,13 +457,28 @@ scripts/replication/sync_replication_drill.sh \
   --pgrust-share-dir "$PGRUST_PGSHAREDIR" --tls-scram \
   --primary-port 55472 --replica1-port 55473 --replica2-port 55474 \
   --timeout 30 --work-dir /tmp --report /tmp/pgrust-sync-rep-tls-report.json
+
+# Cross-flavor: pgrust primary -> official PG18 synchronous standbys
+# (--pg-bin must contain official postgres; the script passes native recovery
+# GUCs needed for the pgrust primary's pg_control settings):
+scripts/replication/sync_replication_drill.sh \
+  --pg-bin "$PG_BIN" --pgrust-bin "$PGRUST_BIN_DIR" \
+  --pgrust-share-dir "$PGRUST_PGSHAREDIR" --replica-flavor native \
+  --primary-port 55492 --replica1-port 55493 --replica2-port 55494 \
+  --timeout 30 --work-dir /tmp --report /tmp/pgrust-sync-rep-native-report.json
 ```
 
 The high-load step is bounded (`--load-workers` default 4, max 8;
 `--load-commits` default 25, max 200, total <=1000; timeout `2*--timeout`;
-average-latency sanity bound 2000 ms). Treat its latency/throughput numbers
-as a disposable localhost sanity check, not a production SLA or benchmark.
-`--check` validates the TLS/load plan without creating temp dirs.
+average-latency sanity bound 2000 ms). The soak step is also bounded
+(`--soak-seconds` default 30, 0 disables or 5..120; `--soak-workers` default
+4, max 8; average-latency sanity bound 5000 ms, max includes the injected
+pause/restart window; fails on any worker error or missing acked row). It
+pauses the sync standby and kills/restarts it mid-soak, requires queued
+`SyncRep` waiters to release, and asserts a `statement_timeout` commit probe
+still waits per C semantics. Treat all latency/throughput numbers as
+disposable localhost sanity checks, not production SLAs or benchmarks.
+`--check` validates the TLS/load/soak/flavor plan without creating temp dirs.
 
 Operational rules:
 
@@ -1020,12 +1045,15 @@ the following remain **NEEDS-VERIFICATION** (not claims):
   boundary, bounded concurrent high-load commit sanity check, and experimental
   workflow `sync-rep` wiring (23 offline replication tests; live trust/TLS
   runs PASS on the reused W140 Linux artifact; see
-  `docs/production/replication-live-results.md`). HA fencing/quorum manager/
-  automatic failover/split-brain prevention, long soak/network partitions/
-  power-loss, repeated multi-failover timeline chains, pgrust cascading
-  standbys, pgrust primary -> native PG18 sync standby, production high-load
-  and x86_64/release evidence, and hosted `sync-rep` CI dispatch remain
-  unverified;
+  `docs/production/replication-live-results.md`). W148 added bounded
+  sustained soak with pause/restart faults and cross-flavor pgrust primary ->
+  official PG18.7 sync standby live validation (trust, TLS/SCRAM+2PC+soak,
+  native standby; 30 offline tests; no Rust change/bug found). HA
+  fencing/quorum manager/automatic failover/split-brain prevention,
+  long-duration (hours/24-72h) soak, real network partitions/power-loss,
+  multi-host latency, repeated multi-failover timeline chains, pgrust
+  cascading sync standbys, production high-load and x86_64/release evidence,
+  and hosted `sync-rep` CI dispatch remain unverified;
 - any pgrust columnar-table target or advanced logical features (row filters,
   partitioned tables, generated columns, binary COPY) beyond the tablesync
   subset;

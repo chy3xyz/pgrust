@@ -287,7 +287,11 @@ plus archive-corruption scenarios, but they are not production PITR evidence.
 W145 adds a bounded weekly+manual soak CI lane (`.github/workflows/soak-ci.yml`,
 default 10m 1k idle + 64 active in a disposable `postgres:18` container); it is
 locally validated only (hosted dispatch pending) and is **not** a 24–72h soak
-replacement.
+replacement. W148 extends the experimental synchronous-replication drill with
+a bounded 30s soak (p50/p95/p99, acked-row verification, standby pause/restart
+fault injection) and cross-flavor pgrust primary -> official PG18.7 standby
+validation; it remains disposable safety/semantics evidence, not production HA
+or long-duration soak evidence.
 
 - Start with the [production-readiness index](docs/production/README.md) and
   [goals/status](docs/production/GOALS.md).

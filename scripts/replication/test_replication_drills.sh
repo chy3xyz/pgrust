@@ -183,7 +183,9 @@ fi
 
 if run_expect 0 "sync_replication --help" bash "$SYNCREP" --help \
     && grep -q -- '--check' "$OUT" && grep -q -- '--tls-scram' "$OUT" \
-    && grep -q -- '--load-workers' "$OUT" && grep -q 'sync_replication_drill' "$OUT"; then
+    && grep -q -- '--load-workers' "$OUT" && grep -q -- '--soak-seconds' "$OUT" \
+    && grep -q -- '--soak-workers' "$OUT" && grep -q -- '--replica-flavor' "$OUT" \
+    && grep -q 'sync_replication_drill' "$OUT"; then
     ok "sync_replication_drill --help documents options and scenarios"
 else
     not_ok "sync_replication_drill --help"
@@ -196,8 +198,10 @@ if run_expect 0 "sync_replication --check" bash "$SYNCREP" --check \
     --work-dir "$WORK" \
     && grep -q 'sync_replication_drill: check OK' "$OUT" \
     && grep -q 'tls: disabled (localhost trust)' "$OUT" \
+    && grep -q 'replica_flavor: pgrust' "$OUT" \
     && grep -q 'load: workers=4 commits_per_worker=25 total=100' "$OUT" \
-    && grep -q 'scenarios: config-validation priority-first-takeover quorum-any1-any2 remote-apply-replay-pause cancel-wait dead-standby promotion-rpo0 promoted-sync-reset tls-scram twophase-sync high-load-latency' "$OUT"; then
+    && grep -q 'soak: seconds=30 workers=4 fault_injection=pause+restart' "$OUT" \
+    && grep -q 'scenarios: config-validation priority-first-takeover quorum-any1-any2 remote-apply-replay-pause cancel-wait dead-standby promotion-rpo0 promoted-sync-reset tls-scram twophase-sync high-load-latency soak-sync-faults cross-flavor-standby' "$OUT"; then
     AFTER_SYNC_CHECK=$(find "$WORK" -mindepth 1 | wc -l | tr -d ' ')
     if [ "$BEFORE_SYNC_CHECK" = "$AFTER_SYNC_CHECK" ]; then
         ok "sync_replication_drill --check validates stubs/ports/work dir and creates no temp artifacts"
@@ -252,6 +256,73 @@ if run_expect 2 "sync_replication oversized load rejected" bash "$SYNCREP" --che
     ok "sync_replication_drill bounds total high-load commits"
 else
     not_ok "sync_replication_drill high-load total bound"
+fi
+
+if run_expect 0 "sync_replication --check --replica-flavor native" bash "$SYNCREP" --check \
+    --pg-bin "$PG_BIN" --pgrust-bin "$PGRUST_BIN" --pgrust-share-dir "$PGRUST_BIN/share" \
+    --replica-flavor native --primary-port 55692 --replica1-port 55693 --replica2-port 55694 \
+    --work-dir "$WORK" \
+    && grep -q 'replica_flavor: native (stub-tool (PostgreSQL) 18.7)' "$OUT"; then
+    ok "sync_replication_drill --check --replica-flavor native resolves official PG18 standby binary"
+else
+    not_ok "sync_replication_drill --check --replica-flavor native" "$(cat "$ERR")"
+fi
+
+if run_expect 2 "sync_replication bad replica-flavor rejected" bash "$SYNCREP" --check \
+    --pg-bin "$PG_BIN" --pgrust-bin "$PGRUST_BIN" --pgrust-share-dir "$PGRUST_BIN/share" \
+    --replica-flavor bogus --work-dir "$WORK" \
+    && grep -q -- '--replica-flavor must be pgrust or native' "$ERR"; then
+    ok "sync_replication_drill validates --replica-flavor"
+else
+    not_ok "sync_replication_drill --replica-flavor validation"
+fi
+
+if run_expect 0 "sync_replication --check --soak-seconds 0" bash "$SYNCREP" --check \
+    --pg-bin "$PG_BIN" --pgrust-bin "$PGRUST_BIN" --pgrust-share-dir "$PGRUST_BIN/share" \
+    --soak-seconds 0 --work-dir "$WORK" \
+    && grep -q 'soak: disabled' "$OUT"; then
+    ok "sync_replication_drill --soak-seconds 0 disables soak in --check"
+else
+    not_ok "sync_replication_drill --soak-seconds 0" "$(cat "$ERR")"
+fi
+
+if run_expect 0 "sync_replication --check soak+tls+native plan" bash "$SYNCREP" --check \
+    --pg-bin "$PG_BIN" --pgrust-bin "$PGRUST_BIN" --pgrust-share-dir "$PGRUST_BIN/share" \
+    --replica-flavor native --tls-scram --soak-seconds 10 --soak-workers 3 \
+    --primary-port 55702 --replica1-port 55703 --replica2-port 55704 \
+    --work-dir "$WORK" \
+    && grep -q 'soak: seconds=10 workers=3 fault_injection=pause+restart' "$OUT" \
+    && grep -q 'tls: enabled mode=self-signed-disposable auth=scram-sha-256 sslmode=verify-full' "$OUT"; then
+    ok "sync_replication_drill --check reports native+TLS+soak plan"
+else
+    not_ok "sync_replication_drill --check soak+tls+native plan" "$(cat "$ERR")"
+fi
+
+if run_expect 2 "sync_replication bad soak-seconds rejected" bash "$SYNCREP" --check \
+    --pg-bin "$PG_BIN" --pgrust-bin "$PGRUST_BIN" --pgrust-share-dir "$PGRUST_BIN/share" \
+    --soak-seconds 3 --work-dir "$WORK" \
+    && grep -q -- '--soak-seconds must be 0 (disabled) or between 5 and 120' "$ERR"; then
+    ok "sync_replication_drill validates --soak-seconds lower bound"
+else
+    not_ok "sync_replication_drill --soak-seconds lower-bound validation"
+fi
+
+if run_expect 2 "sync_replication oversized soak-seconds rejected" bash "$SYNCREP" --check \
+    --pg-bin "$PG_BIN" --pgrust-bin "$PGRUST_BIN" --pgrust-share-dir "$PGRUST_BIN/share" \
+    --soak-seconds 121 --work-dir "$WORK" \
+    && grep -q -- '--soak-seconds must be 0 (disabled) or between 5 and 120' "$ERR"; then
+    ok "sync_replication_drill validates --soak-seconds upper bound"
+else
+    not_ok "sync_replication_drill --soak-seconds upper-bound validation"
+fi
+
+if run_expect 2 "sync_replication bad soak-workers rejected" bash "$SYNCREP" --check \
+    --pg-bin "$PG_BIN" --pgrust-bin "$PGRUST_BIN" --pgrust-share-dir "$PGRUST_BIN/share" \
+    --soak-workers 0 --work-dir "$WORK" \
+    && grep -q -- '--soak-workers must be between 1 and 8' "$ERR"; then
+    ok "sync_replication_drill validates --soak-workers"
+else
+    not_ok "sync_replication_drill --soak-workers validation"
 fi
 
 if run_expect 2 "sync_replication 5432 rejected" bash "$SYNCREP" --check \
