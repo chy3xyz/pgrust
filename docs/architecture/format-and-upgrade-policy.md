@@ -37,7 +37,15 @@ rollback. Related documents: `README.md`, `docs/production/GOALS.md`,
   migration tool. There is no native `pg_upgrade`.
 - **`v0.3` → `v0.4` columnar data is a breaking format change.** pgrust v0.4
   refuses `v0.3.x` pgrcolumnar tables with a typed error; they must be dumped
-  with the v0.3 tooling and restored into a new v0.4 cluster.
+  from the v0.3 server with official PG18 `pg_dump` and restored into a new
+  v0.4 cluster. W173 live-validated this path with the real v0.3.1 artifact
+  (which shipped only `postgres`, no `initdb`/`psql`/`pg_dump`): v0.4 in-place
+  startup on a v0.3.1 data directory accepts ordinary tables/absent
+  `PGRUST_FORMAT` as legacy, but refuses v0.3 columnar reads/DML with SQLSTATE
+  `0A000` and `pg_checksums --check` refuses `V1_MAGIC` read-only; logical
+  `logical_upgrade.sh --all-databases` restored ordinary + v0.3 columnar data
+  into fresh v0.4 format with matching snapshots (see §2.4 and
+  `docs/production/upgrade-live-results.md`).
 - **Downgrade is not automatic.** Rolling back binaries in place is supported
   only while the data directory still matches the old format. After a
   format-changing upgrade, rollback means restoring the pre-upgrade stopped
@@ -291,12 +299,22 @@ proves more.
   requirement (`README.md:141-144,248-250,416`). No in-place reader or
   migration code for v0.3 columnar data exists in this tree.
 
-**Open question (v0.3 dump tooling):** README says to dump v0.3 columnar
-tables "with the v0.3 binary (`pg_dump`)" (`README.md:248-250`), while the
-v0.4 release documentation says tarballs carry `postgres`, `initdb`, and
-`psql` and not `pg_dump` (`README.md:56-59`); the W3 runbook repeats the
-uncertainty (`docs/runbooks/backup-restore-pitr.md:53,916-920`). Confirm which
-v0.3 artifact/tooling provides `pg_dump` before scheduling a v0.3 upgrade.
+**Resolved (W173 live v0.3.1 → v0.4 evidence):** real commit `1bc8065fa9`
+(`v0.3.1`) shipped only the `postgres` binary (no `initdb`, `psql`, or
+`pg_dump`); its README used official PostgreSQL 18 `initdb`/`psql`. Starting
+v0.3.1 on an official PG18.7 initdb cluster (`PG_VERSION=18`,
+`catalog_version_no=202506291`, no `PGRUST_FORMAT` marker) and using official
+PG18.7 `pg_dump -Fc`/`pg_restore` via `logical_upgrade.sh` successfully
+restored ordinary tables/constraints/indexes/views/sequences/jsonb/UTF-8 and
+a v0.3 `pgrcolumnar` table into a fresh v0.4 cluster (`PGRUST_FORMAT` valid,
+new per-table `pgrc_*` layout; source/target snapshots matched). Direct v0.4
+startup on a copy of the columnar-bearing v0.3.1 dir read ordinary tables and
+refused columnar SELECT/INSERT/UPDATE/DELETE with SQLSTATE `0A000` (`V1_MAGIC`
+hint); `pg_checksums --check` refused the old file read-only. Old v0.3.1
+`UPDATE`/`DELETE` on columnar were unsupported (`XX000 pgrcolumnar does not
+support system columns`) and no `pgrc_flush` SQL helper existed. Evidence:
+`docs/production/upgrade-live-results.md` (W173), artifact root
+`/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w173-upgrade/`.
 
 **Open question (format spec availability):** source comments cite
 `docs/design/pgrc-format.md`, `docs/design/pgrcolumnar-v2.md`,
@@ -501,7 +519,7 @@ Additional rules:
 | Same pgrust version, restart | Yes | Stop (`SIGINT`/`SIGTERM`) and start same binary/data dir | Normal crash/restart path; take backup first for risky maintenance | n/a |
 | pgrust patch/hotfix, format tuple unchanged | Yes | In-place binary + `share/` swap on gracefully stopped data dir | Verify `--version`, `initdb --version`, share tree, format tuple; release notes must state format unchanged | Stop, restore old binary tree + share, restart same data dir (if no new format state written) |
 | pgrust minor, format tuple unchanged | Yes (conditional) | In-place binary + `share/` swap | Only when preflight/release notes show all format identifiers unchanged; test new release on disposable copy first | Old binary rollback until a new-format feature is used; otherwise pre-upgrade snapshot |
-| pgrust N → N+1 with any format change (including v0.3 → v0.4 columnar) | Via logical dump/restore only | New data dir with target `initdb`/`postgres`; official PG18 `pg_dump -Fc` source; verify checksums; manual cutover (`scripts/ops/logical_upgrade.sh`) | No native `pg_upgrade`; v0.3 columnar requires v0.3 dump tooling; target UTF8; globals/roles/tablespaces not covered by per-DB script | Old data dir and old binary retained untouched; redirect service back; restore snapshot/dump if old dir was modified |
+| pgrust N → N+1 with any format change (including v0.3 → v0.4 columnar) | Via logical dump/restore only | New data dir with target `initdb`/`postgres`; official PG18 `pg_dump -Fc` from source server (W173 verified v0.3.1); verify checksums; manual cutover (`scripts/ops/logical_upgrade.sh`) | No native `pg_upgrade`; W173 verified v0.3.1 source (only `postgres` shipped; official PG18 initdb/psql/pg_dump) restores ordinary + v0.3 `pgrcolumnar` into fresh v0.4; in-place v0.4 refuses v0.3 columnar (`0A000`); target UTF8; globals/roles/tablespaces not covered by per-DB script | Old data dir and old binary retained untouched; W173 rollback restarted v0.3.1 on clean snapshot with data/columnar/role intact; restore snapshot/dump if old dir was modified |
 | Native PostgreSQL 18.6 → pgrust 0.4-beta | Base format claim; recommended logical dump/restore | Preferred: official PG18 `pg_dump`/`pg_restore` into pgrust `initdb` cluster. Possible in-place start on a **copy** of a stopped native cluster only after preflight/rehearsal | Only UTF8 databases connect; pgrust extensions are in-tree replacements (native C extensions unavailable); no pgrust-only objects before first start; pgrust will refuse non-UTF8 databases | Keep native data dir/server; pgrust is replica/query engine in current wedge; native PG18 remains source of truth |
 | pgrust 0.4-beta → native PostgreSQL 18.6 | Base layout claimed compatible; pgrust-specific data is not | Logical export (`pg_dump`/`COPY`) into native PG18, or `CREATE TABLE ... AS`/export for pgrcolumnar tables; then native PG18 import | Native PG18 has no `pgrcolumnar` AM, no pgrust extensions unless native equivalents installed, and no knowledge of `RM_PGRC_ID = 150` WAL; do not hand a pgrust data dir with pgrust objects to native PG18 | Keep pgrust data dir and exported dumps; rollback by returning to pgrust copy |
 | Any → any via logical dump/restore fallback | Yes, with caveats | `pg_dump -Fc` per database + `pg_restore` into new pgrust cluster; `pg_dumpall --globals-only` separately; verify counts/checksums | RPO = dump snapshot per database; dump/restore does not carry roles, tablespaces, slots, or WAL; pgrust-specific objects require rehearsal; maintenance window/quiesce writes for final cutover | Old data directory/binaries remain; always keep pre-upgrade snapshot and dumps until rollback window closes |
@@ -641,13 +659,21 @@ General rules:
    pgrust-only. Decide whether `pg_basebackup`/physical replication between
    native PG18 and pgrust is ever supported (current wedge says native PG18 is
    source of truth; pgrust basebackup/PITR is experimental and gated).
-5. **v0.3 → v0.4 tooling:** identify and document the v0.3 binary/tarball that
-   supplies `pg_dump`; add an end-to-end v0.3 columnar dump/restore drill and
-   verify every pgrcolumnar table type/reloption.
+5. **v0.3 → v0.4 tooling (resolved W173; remaining coverage):** v0.3.1
+   shipped only `postgres`; use official PG18 `initdb`/`psql`/`pg_dump` with
+   the v0.3.1 server and restore into a fresh v0.4 cluster (W173 verified
+   ordinary data and a v0.3 `pgrcolumnar` int/text/date table; counts,
+   checksums, sequences and views matched). Still rehearse additional
+   columnar reloptions/type combinations and large/multi-segment tables.
 6. **Logical upgrade drill:** exercise official PG18 `pg_dump`/`pg_restore` with
    pgrust source and target, including `CREATE ACCESS METHOD pgrcolumnar`,
    columnar table data, columnar indexes/`sorted_by` reloptions, extensions,
    and `pg_extension_update_paths`; record results and any unsupported objects.
+   W173 executed this for a real v0.3.1 → v0.4 `--all-databases` run
+   (ordinary + v0.3 columnar table/access method, checksum verification, dump
+   list, failed partial restore, rollback); remaining: extension version
+   changes, `sorted_by`/reloptions/large/multi-segment columnar, and native
+   PostgreSQL 18 source/target.
 7. **Binary upgrade decision:** pgrust has `-b`/`IsBinaryUpgrade` and
    `pg_upgrade_support` but no supported `pg_upgrade`; decide under GOAL G4
    whether to build/validate native or in-tree upgrade tooling, or explicitly

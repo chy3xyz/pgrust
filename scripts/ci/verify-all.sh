@@ -100,6 +100,8 @@ plus the local-only concurrency-models lane):
                                       test_netns_partition_report.py (10 cases),
                                       scripts/replication/
                                       test_ha_auto_failover_report.py (17 cases),
+                                      scripts/ops/test_preflight_upgrade.sh
+                                      (PGRUST_FORMAT/CRC/v0.3 scan/legacy-current),
                                       scripts/ops/test_walgen_fault_repair_drill.sh
                                       (23 cases), scripts/ops/test_walgen_fault_shim.sh
                                       (PASS on Linux with cc+/proc; explicit SKIP on
@@ -380,6 +382,18 @@ lane_script_dry_runs() {
         exit 1
     fi
     echo "script-dry-runs: scripts/ops/test_pitr_drill.sh offline tests OK"
+
+    if ! out="$(bash scripts/ops/test_preflight_upgrade.sh 2>&1)"; then
+        printf '%s\n' "$out" >&2
+        echo "FAIL: scripts/ops/test_preflight_upgrade.sh failed" >&2
+        exit 1
+    fi
+    if ! grep -q '^test_preflight_upgrade.sh: all preflight ' <<< "$out"; then
+        printf '%s\n' "$out" >&2
+        echo "FAIL: scripts/ops/test_preflight_upgrade.sh did not print its pass summary" >&2
+        exit 1
+    fi
+    echo "script-dry-runs: scripts/ops/test_preflight_upgrade.sh offline tests OK"
 
     if ! out="$(bash scripts/replication/test_replication_drills.sh 2>&1)"; then
         printf '%s\n' "$out" >&2

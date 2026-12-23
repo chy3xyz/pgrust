@@ -184,10 +184,13 @@ Target cluster / output:
 
 Prerequisites and gaps (read before production use):
   - No native pgrust pg_upgrade exists. This tool is a logical dump/restore.
-  - Source must be PostgreSQL 18 compatible (pgrust 0.4 or native PG18);
-    target is pgrust 18.6. v0.3 columnar tables cannot be dumped by this
-    script's official PG18 pg_dump path if the source refuses them; use the
-    v0.3 tooling documented in README/upgrade runbook.
+  - Source must be PostgreSQL 18 compatible (pgrust 0.3.x/0.4 or native
+    PG18); target is pgrust 18.6. pgrust v0.3.1 shipped only the server binary
+    (no initdb/psql/pg_dump): run this script against the live v0.3 server
+    with official PG18 pg_dump/pg_restore and it dumps/restores ordinary data
+    and v0.3 pgrcolumnar tables into the new v0.4 target (verified W173).
+    In-place v0.4 startup on a v0.3 columnar data directory still refuses
+    queries/DML with SQLSTATE 0A000; use logical dump/restore, not binary swap.
   - pgrust v0.4 accepts UTF8 databases only. Target databases are created as
     UTF8 from template0; non-UTF8 source data is transcoded by pg_dump and
     must be validated.

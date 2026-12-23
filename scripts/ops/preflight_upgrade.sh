@@ -135,6 +135,10 @@ Binaries (all version checks only run `--version`/`-V`):
                             PGRUST_BIN. pgrust release tarballs contain these.
   --current-pgrust-bin DIR  Optional currently deployed pgrust binaries for
                             comparison/rollback evidence, or CURRENT_PGRUST_BIN.
+                            v0.3.x releases shipped only the postgres binary
+                            (no initdb/psql); a missing current initdb is a WARN
+                            rather than FAIL, while the target --pgrust-bin
+                            still requires a pgrust initdb.
   --pg-bin DIR              Official PostgreSQL 18 client tools (pg_dump,
                             pg_restore, psql; pg_dumpall optional), or PG_BIN.
                             pgrust tarballs do NOT ship pg_dump/pg_restore.
@@ -222,8 +226,11 @@ Notes / known limits:
     PostgreSQL 18 / native or pre-marker pgrust data directories are accepted
     as the legacy PostgreSQL 18.6 baseline and are never modified. Malformed,
     unknown, newer, older, or mismatched markers are FAIL.
-  - Columnar format FORMAT_VERSION is 1 in v0.4; v0.3.x segment files are
-    refused by v0.4 and require dump with v0.3 tooling + restore.
+  - Columnar format FORMAT_VERSION is 1 in v0.4; v0.3.x main-fork segment
+    files (V1_MAGIC) are refused by v0.4 with SQLSTATE 0A000 and require a
+    logical dump from a running v0.3 server with official PG18 pg_dump plus
+    restore into a new v0.4 cluster. pgrust v0.3.1 shipped only postgres (no
+    pg_dump/initdb/psql); W173 validated that path with logical_upgrade.sh.
   - Online object checks (encodings, extensions, pgrcolumnar tables, roles,
     tablespaces, replication slots) require a reachable server and psql.
 EOF
@@ -959,7 +966,11 @@ check_pgrust_bin_pair() {
     fi
 
     if [ ! -x "$initdb" ]; then
-        record "binary.$label.initdb" FAIL "missing executable: $initdb"
+        if [ "$label" = "current" ]; then
+            record "binary.$label.initdb" WARN "missing executable: $initdb (older pgrust releases such as v0.3.x shipped only the server binary and used official PostgreSQL 18 initdb; current initdb version comparison skipped; target --pgrust-bin still requires pgrust initdb)"
+        else
+            record "binary.$label.initdb" FAIL "missing executable: $initdb"
+        fi
     else
         if ! out=$("$initdb" --version 2>&1); then
             record "binary.$label.initdb" FAIL "failed to run $initdb --version: $(first_line "$out")"

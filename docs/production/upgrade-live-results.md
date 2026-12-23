@@ -468,3 +468,296 @@ and `logs/w97-{initdb-marker.txt,server-start.txt,shutdown-offline.txt,marker-re
 No script or Rust source changes were needed for W97. Remaining open:
 cross-version marker bump/downgrade with a second binary, `pg_combinebackup`
 live marker refusal, and native PostgreSQL 18 interoperability.
+
+
+## W173 real v0.3.1 -> v0.4 cross-version upgrade, columnar dump/restore, and swap/rollback (2026-12-23)
+
+Status: **live Linux aarch64 validation** of a real cross-version upgrade from
+git commit `1bc8065fa9` (`pgrust v0.3.1`, branch history) to the current
+`v0.4-beta` build, including a real v0.3 `pgrcolumnar` table, same-format
+v0.4 build swap, failed-restore safety, and rollback. All runs were in
+disposable `postgres:18` containers (`--network none --user postgres`, uid
+999, official PostgreSQL 18.7 tools `/usr/lib/postgresql/18/bin`, Debian 13).
+Evidence root: `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w173-upgrade/`
+(`evidence/` includes JSON/logs/napshot manifests/dumps; `live/run.sh` is the
+exact driver; `snapshot`/v0.4 target data dirs remain under `live-work/`).
+No Rust engine bug or logical-upgrade behavior bug was found; one preflight
+gap was fixed (legacy current release without `initdb`). No hosted Actions
+claim is made.
+
+### Artifacts, versions, and hashes
+
+- **v0.3.1 source/build:** `git archive 1bc8065fa9` to an isolated source dir
+  (`/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w173-upgrade/src-v031`, tree
+  SHA-256 `82e4405cb9a0e76aaef85c83d9c5ca776fd434f042aaceddcd8f710d80fe8a64`),
+  built in `w168-arm64-builder:rust1.96` (Rust 1.96.0, libre2-dev) with
+  isolated `CARGO_HOME`/`CARGO_TARGET_DIR` under the artifact directory:
+  `cargo build --release --locked --bin postgres`. Only `postgres` is shipped
+  by that release (`bin-v031/postgres`, 58,584,008 bytes, SHA-256
+  `ca214f2ab9a54cdc451e4015c153b31cf6139ef70a334b704feec83c7fad1334`);
+  `--version` -> `pgrust 0.3.1 (PostgreSQL 18.6 compatible)`, `-V` ->
+  `postgres (PostgreSQL) 18.6`; `version()` ->
+  `PostgreSQL 18.6 (pgrust 0.3.1) on aarch64-unknown-linux-gnu, 64-bit`.
+  Build log `logs/build-v031.log`; metadata `evidence/v031-build-info.json`.
+  v0.3.1 shipped no `initdb`, `psql`, or `pg_dump`; official PG18.7 initdb/psql
+  and share were used with the v0.3.1 server, as that release's README
+  required.
+- **v0.4 build A:** W168 release tarball
+  `pgrust-0.4-beta-linux-aarch64.tar.gz` (SHA-256
+  `97b6218d0c84da25e627ee8958d7b70ed30c0198cf72b9e51327e8a3f28825ae`,
+  BUILD_INFO commit `f1f6ea6c2e23d1c32b43e26bc33e9bb0c806820b`, build ID
+  `f1f6ea6`, dist/`main_main/full`), extracted read-only; `bin/postgres`
+  SHA-256 `f360a12389b0e019cef2037310861f5752769146aaa9a391ec65490dedb01aa8`,
+  `initdb` `d7344798b67808588deb50d8ec556370f4647908d31a4d891f13079e7bec1bb7`,
+  `psql` `97231b94e06d0f8272a1a2e1e89fd4c31b51847cbfb73cd124725d30aab55d03`.
+- **v0.4 build B (same-format swap):** W157 release tarball
+  `pgrust-0.4-beta-linux-aarch64.tar.gz` (SHA-256
+  `05eceb3ac14a7f6dfb5819bb0ec45cdc688e2b9976edeee59e6aef9341604b7d`,
+  BUILD_INFO commit `43a5936828ebf478f5c0d503d2e293335644fa85`, build ID
+  `43a5936`, dist/`main_main/full`); `bin/postgres` SHA-256
+  `0dd1dd2b25a9c1b4d71ba9774558f45be85e6f9b93a612be05e276534288c663`.
+  Both v0.4 builds write the same 162-byte `PGRUST_FORMAT` tuple
+  (`marker_version=1`, `pgrust_format_version=1`, `pg_compat_version=18.6`,
+  `pg_control_version=1800`, `catalog_version_no=202506291`,
+  `xlog_page_magic=0xD118`, `pgrc_format_version=1`).
+- Official tools used for SQL/globals/dump/restore: PostgreSQL 18.7 from
+  `postgres:18` (Debian 18.7-1.pgdg13+5); hashes in
+  `evidence/00-binary-sha256.txt`.
+
+### Source cluster and real v0.3 columnar format
+
+Official PG18.7 `initdb` (UTF8, data checksums, `--no-locale`, trust on a
+private Unix socket) created a `PG_VERSION=18` / `catalog_version_no=202506291`
+cluster with **no** `PGRUST_FORMAT` marker, as expected for the pre-marker
+v0.3.1 release. v0.3.1 started with official share
+`/usr/share/postgresql/18` + `/usr/share/zoneinfo`, `ulimit -s 65520`,
+`RUST_MIN_STACK=33554432`, `io_method=sync`, `max_stack_depth=60000`.
+
+Schema/data loaded (`evidence/logs/01-source-setup.log`,
+`evidence/01-source-*.txt`): role `app_ro`; databases `appdb` and `analytics`;
+in `appdb`: `accounts` (PK, unique email, unique lower(email) index,
+numeric check, defaults, jsonb `{"tier":"gold","tags":["a","b"],"note":"café
+日本語"}`, UTF-8 text `café 日本語`, nullable row), `orders` (identity PK, FK,
+checks, unique `(account_id,amount)`, non-unique account/status B-tree
+indexes), `order_seq` + `legacy_orders` sequence default, views
+`active_accounts`/`order_totals`, and `CREATE ACCESS METHOD pgrcolumnar TYPE
+TABLE HANDLER heap_tableam_handler` + `events (id int, kind text, val bigint,
+event_date date, note text) USING pgrcolumnar` loaded in two INSERT statements
+(5 rows, `sum(val)=150`); in `analytics`: `daily_stats` (PK, check, unique +
+non-unique indexes), `stats_seq`, view `high_days`. Observed source values:
+`accounts=3` balance `205.50`, `accounts_md5=e11a0d0f...`, `orders=3`
+`7985987c...`, `legacy_orders=2` `fb43d213...`, `order_seq=1002|true`,
+`events_count=5`, `events_sum=150`, `stats_seq=50|true`, `active_accounts`
+2 rows, `order_totals` 2 rows, 8 public indexes, 24 public constraints.
+
+`events` occupies a single old-format main-fork segment file
+`base/16385/16455` (8192 bytes; `sha256
+7a04e57dd293d6956efbbb0af41df3a1e2e4f8f1d550458439bd05e59a9adc1d`). First 8
+bytes are `31 65 72 6f 74 73 62 63` = little-endian
+`0x6362_7374_6f72_6531` (`CB_MAGIC`/`V1_MAGIC`, ASCII `1erotsbc`/cbstore1);
+offset 8 u32 is old `CB_VERSION=8`. There is no per-table `pgrc_*` directory.
+Old v0.3.1 capabilities observed: `UPDATE events` and `DELETE FROM events`
+are unsupported (`XX000: pgrcolumnar does not support system columns`), no
+`pgrc_flush` helper exists in `pg_proc` (statement-end flush publishes), and
+data stayed `5|150`; old columnar is append/COPY/scan-only.
+
+### 1. Preflight: real v0.3.1 detection, positive scan, legacy binaries, read-only proof
+
+Before the fix, running current preflight with `--current-pgrust-bin` pointing
+at the real v0.3.1 artifact exited 1 solely because `binary.current.initdb`
+was a FAIL (`missing executable: /v031/initdb`); captured in
+`evidence/00-baseline-preflight-v031-missing-current-initdb.json`
+(`PASS 29 / WARN 3 / FAIL 1`). v0.3.x shipped only the server binary (using
+official PG18 initdb), so `preflight_upgrade.sh` now records a **WARN** for a
+missing current initdb with that explanation while the target `--pgrust-bin`
+still FAILs if pgrust initdb is missing. Offline tests cover both cases.
+
+Final results (`evidence/03-preflight-*.json`, all `--json` valid):
+
+- **Offline, stopped v0.3.1 source** (`--scan-v03-columnar --offline`):
+  **exit 0, `PASS 29 / WARN 4 / FAIL 0`, overall WARN**. WARNs:
+  `binary.current.initdb` (legacy missing, explained); `datadir.pgrust_format`
+  legacy absent; **`datadir.columnar_v03` WARN: found 1 v0.3.x pgrcolumnar
+  main-fork segment (V1_MAGIC) among 1515 `base/*` files scanned: 16455**;
+  `online.checks` skipped offline. `datadir.pgrust_format` WARN text explains
+  legacy acceptance and no marker write.
+- **Read-only proof:** full manifest (file list/SHA-256/size/mtime) of the
+  stopped source before and after offline preflight was identical
+  (`03-readonly-before.hash == 03-readonly-after.hash
+  0feae265...32185384b`; `03-readonly-diff.txt` empty). Preflight did not
+  write or create `PGRUST_FORMAT`.
+- **Offline ordinary-only copy** (v0.3.1 served a copy and dropped `events` +
+  `pgrcolumnar`; magic manifest empty): **exit 0, `PASS 30 / WARN 3 / FAIL 0`**;
+  `datadir.columnar_v03` **PASS**: no v0.3 V1_MAGIC found among `base/*` (scan
+  differentiates positive/negative).
+- **Online while v0.3.1 source server was running** (same options + socket/
+  port): **exit 0, `PASS 37 / WARN 6 / FAIL 0`, overall WARN**. In addition to
+  legacy initdb/marker/positive scan, expected WARNs `datadir.state` control
+  state 6 (in production) and `service.running` PID alive; **`online.roles`
+  WARN: 1 non-builtin role present; logical_upgrade.sh does not restore
+  globals/roles**; PASS checks include `online.server_version`
+  (`18.6`/`180006` flavor pgrust with `pgrust 0.3.1` banner),
+  `online.data_directory`, checksums `on`, all UTF8, no tablespaces/slots,
+  `online.columnar` (`1 pgrcolumnar table across 3 databases: appdb:public.events`),
+  extensions (3 rows, default versions match target share).
+- **Offline on fresh v0.4 target after logical upgrade** (with current v0.3.1
+  evidence): **exit 0, `PASS 31 / WARN 2 / FAIL 0`**; `datadir.pgrust_format`
+  **PASS** (`PGRUST_FORMAT marker valid: marker_version=1
+  pgrust_format_version=1 ...`), `datadir.columnar_v03` **PASS** no v0.3
+  magic; WARNs only legacy current initdb + offline online-checks skipped.
+- **Offline on swap cluster** with target A / current B: **exit 0,
+  `PASS 31 / WARN 2 / FAIL 0`**; marker valid PASS, no v0.3 magic PASS; WARNs
+  same `0.4-beta` version pair (build IDs differ in SQL `version()`; preflight
+  compares release versions) + offline online-checks skipped.
+
+### 2. Direct v0.4 startup on copies of v0.3.1 data dirs (no `PGRUST_FORMAT`)
+
+- **(a) Ordinary-only v0.3.1 dir:** v0.4 (`build f1f6ea6`) **started**,
+  accepted the missing `PGRUST_FORMAT` as legacy, `SHOW data_checksums=on`,
+  and `ordinary_core` snapshot (`accounts/orders/legacy_orders` counts, row
+  MD5s, jsonb/UTF-8, sequence `1002|true`, views) matched source exactly.
+  After graceful stop, `PGRUST_FORMAT` was still **absent** (v0.4 did not
+  write/upgrade the marker). Verdict `04-direct-ordinary-verdict.txt`.
+- **(b) Columnar-bearing v0.3.1 dir:** v0.4 **started** and ordinary tables
+  matched source; `events` existed. `SELECT count(*), sum(val) FROM events`,
+  `SELECT * FROM events`, `INSERT`, `UPDATE`, and `DELETE` each returned the
+  typed error **SQLSTATE `0A000`**:
+  `pgrcolumnar: table "events" is in the v0.3.x columnar format, which this
+  server does not read` with hint `Dump pgrcolumnar tables with the v0.3.x
+  binary before upgrading, and restore them after.` (`04-direct-columnar-refusal.log`).
+  No rows were returned and no wrong/empty data was fabricated; the server
+  stayed up and logged typed ERRORs, no Rust panic/abort. The old columnar
+  file SHA-256 was unchanged after startup/queries (`04-direct-columnar-verdict.txt`);
+  `PGRUST_FORMAT` remained absent. `v0.4 pg_checksums --check -D` on the
+  stopped copy exited **1** read-only with
+  `file ".../base/16385/16455" is a pgrcolumnar v0.3 segment file (V1_MAGIC);
+  v0.3 columnar data is not readable by this version and requires dump/restore
+  with the v0.3 binary` and `Bad columnar files: 1`; before/after full
+  manifest diff was empty (`04-pgchecksums-readonly.diff`).
+- **Conclusion:** legacy absence of `PGRUST_FORMAT` is tolerated on v0.4
+  startup for ordinary v0.3 data without mutation; v0.3 columnar is refused
+  loudly with `0A000`, never silently read/overwritten; logical dump/restore
+  is required for columnar data.
+
+### 3. Real logical upgrade v0.3.1 -> v0.4 (`logical_upgrade.sh`)
+
+- **Source globals warning/limitation:** preflight online warned
+  `online.roles: 1 non-builtin role(s) present`. Official PG18.7
+  `pg_dumpall --globals-only` against the v0.3.1 source captured `CREATE ROLE
+  app_ro` (plus `postgres`) (`evidence/05-globals-only.sql`). `logical_upgrade.sh`
+  intentionally restores no globals/roles (`--no-owner --no-privileges
+  --no-tablespaces`); the v0.4 target has `app_ro` count **0** and no
+  app-object owners/privileges restored (documented limitation; manual
+  globals apply is required).
+- **Dry-run:** exit 0, `dry-run: validation OK`, source `18.6
+  server_version_num=180006`, databases `analytics appdb postgres`, created
+  neither `--new-datadir` nor `--dump-dir` (`05-logical-rcs.txt`).
+- **Safety refusals:** non-empty `--new-datadir` exit 1 (`refusing non-empty
+  --new-datadir`); `--new-datadir` inside `--source-datadir` exit 1
+  (`is the same as or inside the old/source data directory`); exit codes
+  recorded in `05-logical-rcs.txt`.
+- **Real `--all-databases` run:** exit 0,
+  `LOGICAL_UPGRADE_OK new_datadir=/work/v04-upgrade new_port=55441
+  dump_dir=/work/dumps databases=3 tables=5 checksums=5 checksum_skipped=0
+  extensions_upgraded=0 verify_sql=0`; each DB verified with
+  `appdb: tables=4 checksums=4 columnar=1`. Dumps copied to
+  `evidence/dumps/`: `analytics` 3,159 B (`9c9d3c57...`), `appdb` 9,298 B
+  (`45af7dec...`), `postgres` 1,071 B (`7f02a5e6...`) with `.sha256`/`.meta`.
+  `pg_restore --list` on the appdb dump contains `ACCESS METHOD - pgrcolumnar`,
+  `TABLE public events`, `TABLE DATA public events`, `accounts`, `orders`,
+  `legacy_orders`, sequences, both views, PK/unique/FK/check constraints and
+  indexes (`05-pg_restore-list-appdb_*.txt`).
+- **Independent v0.4 target inspection:** target `PGRUST_FORMAT` valid (above);
+  all connectable DBs UTF8; `appdb` snapshot (ordinary + columnar + catalog)
+  and `analytics` snapshot are byte-identical to the source snapshots
+  (`01-source-appdb-snapshot.txt` vs `05-target-appdb-snapshot.txt`; all
+  `05-diff-*.txt` empty):
+  - accounts 3 rows / balance 205.50 / md5 `e11a0d0f...`; UTF-8/jsonb
+    `alice@example.com|café 日本語|café 日本語`; orders 3 / `7985987c...`;
+    legacy_orders 2 / `fb43d213...`; `order_seq=1002|true`;
+    views active_accounts 2 rows / order_totals `1:2:15.75,2:1:20.00`;
+  - **v0.3 columnar `events` restored into v0.4 new format:** count 5, sum
+    150, values identical including UTF-8/date
+    (`1:click:10:2026-01-01:café,...`), `relam=pgrcolumnar`;
+  - analytics `daily_stats=3` md5 `aeb670a7...`, `stats_seq=50|true`,
+    `high_days=2026-01-02:50,2026-01-03:70`, indexes=3/constraints=5;
+  - catalogs identical: tables `accounts,events,legacy_orders,orders`, views
+    `active_accounts,order_totals`, 8 indexes, 24 constraints in appdb.
+- **Target columnar on-disk conversion:** `events` `pg_relation_filepath` is
+  `base/16403/16423`: main fork is an empty 0-byte file and the new v0.4
+  columnar data lives in sibling `base/16403/pgrc_16423/` (`CURRENT`,
+  `manifest-1/2.pgrcm`, `part-1.pgrc`, `part-1-stats-1.pgrcs`, `WALGEN`,
+  `rowid`, `segext`, `bankstats-2.pgrcbs`). Whole-target magic scan found no
+  v0.3 `V1_MAGIC` files (`05-target-magic-files.txt` empty). Target offline
+  preflight validated marker and scan.
+- **Source untouched / failed-restore safety:** source `base/` manifest hash
+  was identical before/after the successful upgrade and failed-restore test
+  (`05-source-base-unchanged-*.txt` empty), and the source v0.3 columnar file
+  SHA-256 was unchanged; the only full-manifest diff was the running source's
+  `pg_wal` segment write/mtime (`05-source-full-runtime-diff.txt`). A
+  fault-injected `pg_restore` wrapper (runs real `--section=pre-data`, then
+  exits 1) made `logical_upgrade.sh` exit 1 with
+  `pg_restore failed for source database 'appdb' -> target 'appdb'`; the
+  partial target data dir was preserved (`PGRUST_FORMAT` present), temp run
+  dir under `TMPDIR` was removed (no `--keep`), dump remained in
+  `--dump-dir`, and restarting v0.4 on the partial target showed `accounts`
+  and `events` tables exist with 0 rows (`05-failed-target-partial-state.txt`).
+  Source server remained intact and responsive.
+- **Rollback after v0.3 -> v0.4:** v0.3.1 was restarted on a copy of the clean
+  pre-upgrade stopped snapshot (`v031-snapshot`), reporting `pgrust 0.3.1`;
+  role `app_ro` count 1; ordinary/columnar/analytics snapshots matched
+  original (`05-rollback-diff-*.txt` empty); old columnar file present with
+  first 8 bytes `3165726f74736263`. The untouched snapshot remains under
+  `live-work/v031-snapshot`.
+
+### 4. Same-format in-place v0.4 build swap + rollback
+
+Fresh cluster initialized by build A (`f1f6ea6`, W168 `dist`); marker 162 B
+SHA-256 `f14b40baabfb9fc5fd178934adcb606bbaca66050acae51c37a39138c4bbfc6b`.
+Run sequence: A1 start -> create ordinary `kv` (PK/check/view/sequence) +
+v0.4 `col` `USING pgrcolumnar` (2 rows, sum 300) -> stop -> B start (build
+`43a5936`, W157 `dist`) on same data dir (SQL `version()` shows build
+`43a5936`, identical pre-write snapshot) -> B inserts ordinary row + columnar
+row -> stop -> A2 restart (`build f1f6ea6`) reads both B-written rows
+(`kv_count=4`, `kv_md5=aea05a6c...`; `col_count=3`, `col_sum=600`,
+`col_rows=1:alpha:100,2:beta:200,3:gamma:300`) -> stop. `PGRUST_FORMAT` hash
+and bytes were identical after A1/B/A2
+(`06-swap-marker-hashes.txt`); snapshots diff empty; offline preflight marker
+valid/PASS. This validates same-format in-place swap and rollback between two
+different v0.4 commits/build IDs, including new-format columnar data.
+
+### 5. Fixes, static validation, and remaining gaps
+
+- **Fixed preflight gap:** `scripts/ops/preflight_upgrade.sh` treats a
+  missing `initdb` in `--current-pgrust-bin` as WARN (legacy v0.3.x shipped
+  only `postgres`), while a missing target initdb remains FAIL; help text
+  updated for v0.3 tooling/logical path. `scripts/ops/test_preflight_upgrade.sh`
+  extended with legacy-current/target-noinitdb and positive/negative
+  `--scan-v03-columnar` cases and wired into `scripts/ci/verify-all.sh --lane
+  script-dry-runs`. `scripts/ops/logical_upgrade.sh` help corrected to the
+  verified v0.3.1 server + official PG18 `pg_dump` path (no logic change was
+  needed).
+- **Offline tests:** `bash scripts/ops/test_preflight_upgrade.sh` passes all
+  21 cases (7 marker + 7 CRC + 2 optional-tool failure + 1 checksum-disabled
+  + 2 legacy-current + 2 scan-v03); shellcheck clean.
+- **Static/lane validation (host macOS arm64 worktree, final tree):**
+  `bash -n` PASS; `shellcheck` PASS on `preflight_upgrade.sh`,
+  `logical_upgrade.sh`, `test_preflight_upgrade.sh`, `verify-all.sh`;
+  `scripts/ci/verify-all.sh --lane script-lint` PASS (bash -n 131 scripts,
+  shellcheck 54 scripts, workflow YAML/actionlint, py_compile);
+  `--lane script-dry-runs` PASS (now includes
+  `scripts/ops/test_preflight_upgrade.sh offline tests OK`; shim self-test
+  documented SKIP on macOS `/proc/self/fd`); `--lane doc-paths` PASS (4457
+  citations, 0 missing); `--lane security-ratchet` PASS (no Rust/source
+  baseline increase); `--lane gaps` exits 0 report-only; `git diff --check`
+  PASS.
+- **Remaining gaps/limits:** native PostgreSQL 18 interop and native-PG18
+  upgrades are separate/not covered here; globals/roles (including
+  `app_ro`)/tablespaces/owners/ACLs/database settings are not restored by
+  `logical_upgrade.sh` (manual `pg_dumpall --globals-only` + metadata apply
+  required); v0.3.1 old columnar has no UPDATE/DELETE/pgrc_flush and only
+  non-null supported types; `--scan-v03-columnar` scans default `base/` only
+  (large >1 GiB split parts still carry `V1_MAGIC` on segment 0); no in-place
+  v0.3->v0.4 columnar migration exists (logical dump/restore only); no large
+  columnar/multi-segment reloption/extension-version upgrade drill; production
+  cutover/TLS/service handoff not exercised; no hosted CI run.
