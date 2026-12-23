@@ -223,6 +223,54 @@ def require_sync_report(report, label):
         if label.endswith("TLS/SCRAM"):
             check(chain.get("walsender_ssl") is True, "sync-rep-tls chain must observe TLS chain walsender")
             check(bool(chain.get("post_promote_ssl_version")), "sync-rep-tls chain must record post-promote TLS version")
+    proxy = report.get("partition_proxy", {})
+    if proxy.get("enabled") is True:
+        step = step_by_name(report, "partition_proxy")
+        check(step.get("status") == "PASS", "%s partition_proxy step must be PASS" % label)
+        check(proxy.get("streaming_through_proxy") is True, "%s must stream sync standby through partition proxy" % label)
+        check(proxy.get("freeze_injected") is True, "%s must inject proxy freeze" % label)
+        check(proxy.get("freeze_wait_event") == "SyncRep", "%s frozen-proxy commit must wait on SyncRep" % label)
+        check(proxy.get("freeze_blocked") is True and proxy.get("freeze_resumed") is True, "%s proxy freeze must block then resume" % label)
+        check(proxy.get("freeze_acked") is True and proxy.get("freeze_standby_ok") is True, "%s frozen-proxy acked row must reach standby" % label)
+        check(proxy.get("drop_injected") is True, "%s must inject proxy drop" % label)
+        check(proxy.get("drop_wait_event") == "SyncRep", "%s dropped-proxy commit must wait on SyncRep" % label)
+        check(proxy.get("drop_blocked") is True, "%s proxy drop must block sync commit" % label)
+        check(proxy.get("drop_local_acked") is True, "%s local commit should succeed during proxy partition" % label)
+        check(proxy.get("old_primary_writable_while_partitioned") is True, "%s must record unfenced old primary writable" % label)
+        check(proxy.get("standby_still_in_recovery") is True, "%s partitioned standby must stay in recovery" % label)
+        check(proxy.get("automatic_failover") is False, "%s must not claim automatic failover" % label)
+        check(proxy.get("automatic_fencing") is False, "%s must not claim automatic fencing" % label)
+        check(proxy.get("reconnected") is True and proxy.get("resume_acked") is True, "%s must reconnect and resume commits" % label)
+        check(proxy.get("drop_rows") == "500,510,511,512", "%s partition acked rows must be 500,510,511,512, got %r" % (label, proxy.get("drop_rows")))
+        check(bool(proxy.get("acked_checksum")), "%s partition must record acked-row checksum" % label)
+        check((proxy.get("connections_accepted") or 0) >= 2, "%s proxy must observe initial + reconnected connections" % label)
+        check((proxy.get("latency_commits") or 0) >= 1, "%s proxy latency must measure at least 1 commit" % label)
+        check((proxy.get("latency_ms_avg") or 0) > 0, "%s proxy latency average must be > 0" % label)
+        check((proxy.get("latency_ms_p99") or 0) >= (proxy.get("latency_ms_avg") or 0), "%s proxy p99 must be >= average" % label)
+        check((proxy.get("latency_ms_avg") or 0) <= (proxy.get("latency_sanity_bound_ms") or 0), "%s proxy latency exceeded sanity bound" % label)
+        check(bool(proxy.get("latency_rows_checksum")), "%s proxy latency rows checksum must be recorded" % label)
+        if label.endswith("TLS/SCRAM"):
+            check(proxy.get("tls_through_proxy") is True, "sync-rep-tls must verify TLS through proxy")
+            check(proxy.get("walsender_ssl") is True, "sync-rep-tls must observe TLS walsender through proxy")
+    rotation = report.get("cert_rotation", {})
+    if rotation.get("enabled") is True:
+        step = step_by_name(report, "tls_cert_rotation")
+        check(step.get("status") == "PASS", "%s tls_cert_rotation step must be PASS" % label)
+        check(bool(rotation.get("old_serial")) and bool(rotation.get("new_serial")), "%s cert rotation must record serials" % label)
+        check(rotation.get("old_serial") != rotation.get("new_serial"), "%s cert rotation serial must change" % label)
+        check(rotation.get("old_fingerprint_sha256") != rotation.get("new_fingerprint_sha256"), "%s cert rotation fingerprint must change" % label)
+        check(rotation.get("old_not_after") != rotation.get("new_not_after"), "%s cert rotation not_after must change" % label)
+        check(rotation.get("peer_new_serial") == rotation.get("new_serial"), "%s s_client must observe new peer cert serial" % label)
+        check(rotation.get("peer_new_fingerprint_sha256") == rotation.get("new_fingerprint_sha256"), "%s s_client must observe new peer fingerprint" % label)
+        check(rotation.get("peer_new_not_after") == rotation.get("new_not_after"), "%s s_client must observe new peer not_after" % label)
+        for key in ("reload_signaled", "old_connection_preserved", "old_connection_pid_same",
+                    "old_ca_rejected", "standbys_reloaded", "walsender_reconnected",
+                    "walsender_ssl", "sync_acked_after_rotation", "credential_rotated",
+                    "old_password_rejected", "new_password_accepted",
+                    "passfile_mode_0600", "secret_leak_checked"):
+            check(rotation.get(key) is True, "%s cert rotation must record %s=true" % (label, key))
+        check(rotation.get("secret_leak_found") is False, "%s cert rotation must not leak secrets" % label)
+        check(rotation.get("rows_after_rotation") == "480,481,482", "%s cert rotation acked rows must be 480,481,482, got %r" % (label, rotation.get("rows_after_rotation")))
     if label.endswith("TLS/SCRAM"):
         step = step_by_name(report, "tls_scram")
         check(step.get("status") == "PASS", "sync-rep-tls tls_scram step must be PASS")
@@ -270,6 +318,28 @@ def render_sync_rep(report, path):
                  chain.get("second_timeline"), chain.get("acked_rows"), chain.get("checksum"),
                  chain.get("sync_standby_state"), chain.get("copied_sync_blocked"),
                  chain.get("copied_sync_cleared"), chain.get("post_promote_rows")))
+    proxy = report.get("partition_proxy", {})
+    if proxy.get("enabled") is True:
+        print("- Partition proxy: streaming=%s freeze_waited=%s acked=%s drop_waited=%s old_primary_writable=%s standby_in_recovery=%s reconnected=%s rows=%s checksum=%s; latency commits=%s delay=%sms min/avg/p50/p95/p99/max=%s/%s/%s/%s/%s/%s ms (disposable, not production SLA)."
+              % (proxy.get("streaming_through_proxy"), proxy.get("freeze_wait_event"),
+                 proxy.get("freeze_acked"), proxy.get("drop_wait_event"),
+                 proxy.get("old_primary_writable_while_partitioned"),
+                 proxy.get("standby_still_in_recovery"), proxy.get("reconnected"),
+                 proxy.get("drop_rows"), proxy.get("acked_checksum"),
+                 proxy.get("latency_commits"), proxy.get("delay_ms"),
+                 proxy.get("latency_ms_min"), proxy.get("latency_ms_avg"),
+                 proxy.get("latency_ms_p50"), proxy.get("latency_ms_p95"),
+                 proxy.get("latency_ms_p99"), proxy.get("latency_ms_max")))
+    rotation = report.get("cert_rotation", {})
+    if rotation.get("enabled") is True:
+        print("- Cert rotation: serial %s->%s, not_after %s->%s, old_connection_preserved=%s old_ca_rejected=%s standbys_reloaded=%s walsender_reconnected=%s credential_rotated=%s old_password_rejected=%s new_password_accepted=%s rows=%s secret_leak=%s."
+              % (rotation.get("old_serial"), rotation.get("peer_new_serial"),
+                 rotation.get("old_not_after"), rotation.get("peer_new_not_after"),
+                 rotation.get("old_connection_preserved"), rotation.get("old_ca_rejected"),
+                 rotation.get("standbys_reloaded"), rotation.get("walsender_reconnected"),
+                 rotation.get("credential_rotated"), rotation.get("old_password_rejected"),
+                 rotation.get("new_password_accepted"), rotation.get("rows_after_rotation"),
+                 rotation.get("secret_leak_found")))
 
 
 def render_sync_rep_tls(report, path):
@@ -307,6 +377,28 @@ def render_sync_rep_tls(report, path):
                  chain.get("sync_standby_state"), chain.get("copied_sync_blocked"),
                  chain.get("copied_sync_cleared"), chain.get("post_promote_rows"),
                  chain.get("walsender_ssl"), chain.get("post_promote_ssl_version")))
+    proxy = report.get("partition_proxy", {})
+    if proxy.get("enabled") is True:
+        print("- Partition proxy: TLS through proxy=%s walsender_ssl=%s freeze_waited=%s acked=%s drop_waited=%s old_primary_writable=%s standby_in_recovery=%s reconnected=%s rows=%s checksum=%s; latency commits=%s delay=%sms min/avg/p50/p95/p99/max=%s/%s/%s/%s/%s/%s ms (disposable, not production SLA)."
+              % (proxy.get("tls_through_proxy"), proxy.get("walsender_ssl"),
+                 proxy.get("freeze_wait_event"), proxy.get("freeze_acked"),
+                 proxy.get("drop_wait_event"), proxy.get("old_primary_writable_while_partitioned"),
+                 proxy.get("standby_still_in_recovery"), proxy.get("reconnected"),
+                 proxy.get("drop_rows"), proxy.get("acked_checksum"),
+                 proxy.get("latency_commits"), proxy.get("delay_ms"),
+                 proxy.get("latency_ms_min"), proxy.get("latency_ms_avg"),
+                 proxy.get("latency_ms_p50"), proxy.get("latency_ms_p95"),
+                 proxy.get("latency_ms_p99"), proxy.get("latency_ms_max")))
+    rotation = report.get("cert_rotation", {})
+    if rotation.get("enabled") is True:
+        print("- Cert rotation: serial %s->%s, not_after %s->%s, old_connection_preserved=%s old_ca_rejected=%s standbys_reloaded=%s walsender_reconnected=%s credential_rotated=%s old_password_rejected=%s new_password_accepted=%s rows=%s secret_leak=%s."
+              % (rotation.get("old_serial"), rotation.get("peer_new_serial"),
+                 rotation.get("old_not_after"), rotation.get("peer_new_not_after"),
+                 rotation.get("old_connection_preserved"), rotation.get("old_ca_rejected"),
+                 rotation.get("standbys_reloaded"), rotation.get("walsender_reconnected"),
+                 rotation.get("credential_rotated"), rotation.get("old_password_rejected"),
+                 rotation.get("new_password_accepted"), rotation.get("rows_after_rotation"),
+                 rotation.get("secret_leak_found")))
 
 
 def render_split_brain(report, path):

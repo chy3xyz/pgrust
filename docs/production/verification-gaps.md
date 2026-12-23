@@ -837,6 +837,36 @@ verify. It is not a verification pass.
   partitions/netem/multi-host latency, power-loss/fsync faults,
   x86_64/release/full-feature artifacts, arbitrary-length promotion chains,
   cert rotation/mTLS/credential stores, hosted `sync-rep` dispatch.
+- W156 update: extended `scripts/replication/sync_replication_drill.sh` with
+  `--partition-proxy` (Perl-core disposable TCP proxy
+  `scripts/replication/tcp_partition_proxy.pl`; SIGSTOP freeze, SIGUSR1 drop/
+  reject, SIGUSR2 resume, per-direction delay; no kernel privileges, works
+  under `postgres:18 --network none`, TLS end-to-end) and `--cert-rotation`
+  (requires `--tls-scram`; disposable CA/leaf/client trust bundle rotation via
+  `pg_reload_conf`/SIGHUP + `openssl s_client -starttls postgres` serial/
+  fingerprint/not_after verification, old-session survival, old-CA rejection,
+  walsender reconnect, SCRAM password/passfile rotation with old-password
+  rejection and log secret scan). Live on reused W140/W150 Linux aarch64
+  artifact (`/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w156-syncrep/`,
+  official PG18.7, no pgrust Rust bug found; TLS reload works and preserves
+  established sessions): offline tests **60/60**; trust 20 ms proxy +
+  cascade/chain + 10 s soak PASS (15 steps, proxy acked rows
+  `500,510,511,512` checksum `4:269fb4092f6d6c114573d317eac20ecf`, freeze/drop
+  commits blocked on `SyncRep`, old primary local row 511 writable while s1
+  stayed in recovery with `automatic_failover=false`/`automatic_fencing=false`,
+  reconnect/catch-up/resume PASS, latency 20 commits p99 88.294 ms, soak 237
+  acked/0 errors); TLS/SCRAM 50 ms proxy + cert rotation + cascade/chain + 10 s
+  soak PASS (17 steps, cert serial `1001->2002`, old CA rejected, old session
+  same backend pid preserved/row 480, walsender reconnect TLSv1.3, SCRAM old
+  rejected/new accepted, passfile mode 0600, acked rows `480,481,482`, proxy
+  latency p99 152.191 ms, soak 91 acked/0 errors, no secret in logs). Report add
+  `partition_proxy`/`cert_rotation` fields; `experimental_report.py` and
+  workflow sync-rep TLS run fail-closed on them. Script-only fixes: passfile
+  proxy-port entry, credential DDL statement-log suppression, soak drain
+  monitor under continuous delayed workers. Remaining: HA fencing/quorum/
+  auto-failover, hours/24-72h soak, real multi-host/netem network, power-loss/
+  fsync faults, external PKI/HSM/mTLS/credential stores, x86_64/release/full
+  features, arbitrary chain lengths, hosted `sync-rep` dispatch.
 - W140 update: live-validated synchronous replication on a fresh Linux
   aarch64 `fast-profile` artifact (official PG18.7 tools, artifact under
   `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w140-syncrep/`): pgrust

@@ -307,6 +307,13 @@ reconstruction; typed no-write refusals for ambiguous/missing chains); live
 Linux evidence passed (5 fault cases, 4 repair positives, 4 refusals, W152
 lifecycle regression), but true power-loss/ENOSPC filesystem labs, multi-node
 fencing/partition, scale soak, x86_64/release, and CI wiring remain open.
+W156 extends the experimental synchronous-
+replication drill with a privilege-free TCP partition/delay proxy (freeze/drop/
+reconnect, bounded latency) and disposable TLS CA/leaf + SCRAM credential
+rotation (reload, new cert serial/fingerprint/not_after, old-session survival,
+old password rejected); live Linux trust/TLS runs passed, but it remains
+single-host experimental evidence (no fencing/quorum/auto-failover, long soak,
+real multi-host network, power-loss, or external PKI/HSM/mTLS).
 
 - Start with the [production-readiness index](docs/production/README.md) and
   [goals/status](docs/production/GOALS.md).
