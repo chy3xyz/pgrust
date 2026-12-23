@@ -92,8 +92,10 @@ plus the local-only concurrency-models lane):
                                       scripts/replication/*.sh; offline self-tests
                                       scripts/ops/test_pitr_drill.sh (79 cases),
                                       scripts/replication/test_replication_drills.sh
-                                      (75 cases), scripts/replication/
+                                      (86 cases), scripts/replication/
                                       test_ha_quorum_report.py (13 cases),
+                                      scripts/replication/
+                                      test_netns_partition_report.py (10 cases),
                                       scripts/ops/test_walgen_fault_repair_drill.sh
                                       (23 cases), scripts/ops/test_walgen_fault_shim.sh
                                       (PASS on Linux with cc+/proc; explicit SKIP on
@@ -394,6 +396,18 @@ lane_script_dry_runs() {
     fi
     echo "script-dry-runs: scripts/replication/test_ha_quorum_report.py tests OK"
 
+    if ! out="$(python3 scripts/replication/test_netns_partition_report.py 2>&1)"; then
+        printf '%s\n' "$out" >&2
+        echo "FAIL: scripts/replication/test_netns_partition_report.py failed" >&2
+        exit 1
+    fi
+    if ! grep -Eq '^Ran [0-9]+ tests? in ' <<< "$out" || ! grep -q '^OK$' <<< "$out"; then
+        printf '%s\n' "$out" >&2
+        echo "FAIL: scripts/replication/test_netns_partition_report.py did not print its pass summary" >&2
+        exit 1
+    fi
+    echo "script-dry-runs: scripts/replication/test_netns_partition_report.py tests OK"
+
     if ! out="$(bash scripts/ops/test_walgen_fault_repair_drill.sh 2>&1)"; then
         printf '%s\n' "$out" >&2
         echo "FAIL: scripts/ops/test_walgen_fault_repair_drill.sh failed" >&2
@@ -629,7 +643,7 @@ NOT A PASS — tracked verification gaps (docs/production/verification-gaps.md):
   - proofs full suite: serial 6 GiB protocol; per-commit rows alone have 15,695.7s (~4.36h) documented known time + 95 "?" rows
   - proofs harness-name check: needs `cargo kani list` across 75 families (compiles every family)
   - crash-simulator/fuzzgen live-server modes: need a DUT or two servers; nightly runs only offline tests, profile CLI, and sitediff dry-run
-  - live pgrust drills: ops/replication/soak/bench/healthcheck/supervisor scripts are linted and dry-run smoke-tested in nightly (plus offline test_pitr_drill.sh/test_replication_drills.sh/test_walgen_fault_shim.sh/test_walgen_fault_repair_drill.sh/test_filesystem_fault_drill.sh); nightly native-pg18-drills runs native PG18 reference paths only; experimental gated self-PITR/replication/HA/WALGEN fault+repair drills are wired in weekly experimental-live-drills.yml (not a production/PR gate; hosted run pending); the W161 privileged loop/dm/ext4 filesystem fault drill is locally validated in privileged Docker, its offline tests are wired here and in the experimental walgen job, and its live privileged-Docker job is not wired
+  - live pgrust drills: ops/replication/soak/bench/healthcheck/supervisor scripts are linted and dry-run smoke-tested in nightly (plus offline test_pitr_drill.sh/test_replication_drills.sh/test_ha_quorum_report.py/test_netns_partition_report.py/test_walgen_fault_shim.sh/test_walgen_fault_repair_drill.sh/test_filesystem_fault_drill.sh); nightly native-pg18-drills runs native PG18 reference paths only; experimental gated self-PITR/replication/HA/WALGEN fault+repair drills are wired in weekly experimental-live-drills.yml (not a production/PR gate; hosted run pending); the W161 privileged loop/dm/ext4 filesystem fault drill is locally validated in privileged Docker, its offline tests are wired here and in the experimental walgen job, and its live privileged-Docker job is not wired
   - missing referenced docs/scripts: scripts/pg-regress-fast.sh, docs/verification/, notes/, crates/context/, proofs/TRIAGE.md, etc.; doc-path drift is gated by `doc-paths` with intentional documented-absent entries in scripts/ci/doc_path_allowlist.txt
   - scripts/check.sh is present as a shim over scripts/ci/verify-all.sh (no duplicate lane logic)
   - stale docs: proofs/README.md headline stats (corrected minimally); crates/README.md context/ refs; PG 18.3 vs locked 18.6 proof-target drift
