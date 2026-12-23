@@ -1964,11 +1964,13 @@ host `~/.cargo` not mounted writable):
   back to the effective committed generation (using replayed
   `TABLE_DIR_GEN` stamps recorded by `storage_xlog` redo, or the base
   manifest fallback), so `WALGEN/CURRENT` agree after recovery (normalized
-  `pgrc-walgen 1|14 763|15 763|` at gen 15 vs pre-fix stale gen 18); offline
-  `--check --wal-dir` still conservatively refuses the aborted WAL publish
-  record typed (`missing_generation` WAL generation record ahead),
-  `--repair-walgen` refuses exit 1 changing no files, and a committed retry
-  publish (gen 18) makes `--check` pass. Tests: pgrc_write 317/1 ignored,
+  `pgrc-walgen 1|14 763|15 763|` at gen 15 vs pre-fix stale gen 18). At W161
+  time offline `--check --wal-dir` conservatively refused the aborted WAL
+  publish record typed (`missing_generation`); W165 subsequently added
+  stopped-primary `pg_xact`+`pg_control` commit-status awareness so provably
+  aborted ahead records are ignored/counted and check passes, repair is a
+  no-op exit 0, committed/in-progress/unknown/prepared remain refuse-exit-1,
+  and a committed retry publish (gen 18) still makes `--check` pass. Tests: pgrc_write 317/1 ignored,
   pgrc_wal 22, pgrc_am 223/6 ignored, storage_xlog 3, pgrc_qa suite 46; new
   cleanup regression tests in `pgrc_qa/tests/clog_fence.rs`. Offline tests
   wired into `verify-all.sh --lane script-dry-runs` and the experimental

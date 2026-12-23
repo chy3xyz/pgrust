@@ -32,10 +32,10 @@
 #     the block device is detached/re-attached and ext4 remounted, pgrust
 #     restarts, committed rows survive, the uncommitted row is absent, and
 #     WALGEN/CURRENT agree after recovery. Aborted publish WAL records remain
-#     in WAL, so offline `--check --wal-dir` is expected to refuse typed
-#     (missing_generation of the uncommitted WAL record) and
-#     `--repair-walgen` refuses with no file changes; a subsequent committed
-#     publish makes `--check --wal-dir` pass.
+#     in WAL; offline `--check --wal-dir` ignores them as provably aborted
+#     (counted in the summary) and passes, and `--repair-walgen` exits 0
+#     as a no-op (WALGEN already valid) changing no files; a subsequent
+#     committed publish advances the generation and `--check` still passes.
 #
 # Honesty boundary: these are real filesystem/block-device error returns,
 # real ENOSPC, and real process SIGKILL + filesystem detach/remount on loop
@@ -154,8 +154,9 @@ Scenarios (experimental; not true power-loss):
                          transaction that published uncommitted columnar gen;
                          detach/reattach loop+dm and remount ext4; committed
                          rows survive, uncommitted row absent, WALGEN/CURRENT
-                         agree; conservative offline typed refusal recorded,
-                         then committed retry publish makes --check pass
+                         agree; offline --check ignores provably aborted WAL
+                         generation records and passes, repair is a no-op;
+                         committed retry publish/check passes
 
 Options:
   --artifact-dir DIR     pgrust artifact dir (or ARTIFACT_DIR/ART; default /art)
@@ -895,35 +896,37 @@ EOSQL
     CK_RC=$?
     set -e
     local CK_OFFLINE_NOTE=""
-    if [ "$CK_RC" -eq 0 ]; then
-        grep -q 'Bad checksums:  0' "$CK_RECOVER_OUT" || die "crash-kill9: check pass lacked Bad checksums: 0"
-        cp "$CK_RECOVER_OUT" "$EVID/crash-recovery-check.out"
-        CK_OFFLINE_NOTE="offline --check passed"
-    else
-        grep -q 'missing_generation:.*WAL generation record gen .* ahead of live effective generation' "${CK_RECOVER_OUT}.err" || {
-            cat "${CK_RECOVER_OUT}.err" >&2
-            die "crash-kill9: unexpected offline --check failure after recovery"
-        }
-        grep -q 'WALGEN stamp names generation' "${CK_RECOVER_OUT}.err" && {
-            cat "${CK_RECOVER_OUT}.err" >&2
-            die "crash-kill9: WALGEN still disagrees with CURRENT after recovery"
-        }
-        cp "${CK_RECOVER_OUT}.err" "$EVID/crash-recovery-check.err"
-        local CK_REPAIR_RC=0
-        set +e
-        "$PG_CHECKSUMS" --repair-walgen --wal-dir "$BLK_ARCH" --wal-dir "$BLK_DATA/pg_wal" -D "$BLK_DATA" \
-            >"$LOGS/crash-recovery-repair.out" 2>"$LOGS/crash-recovery-repair.err"
-        CK_REPAIR_RC=$?
-        set -e
-        [ "$CK_REPAIR_RC" -eq 1 ] || die "crash-kill9: expected conservative --repair-walgen refusal exit 1, got $CK_REPAIR_RC"
-        grep -q 'WALGEN repair refused (no files changed)' "$LOGS/crash-recovery-repair.err" || {
-            cat "$LOGS/crash-recovery-repair.err" >&2
-            die "crash-kill9: conservative repair refusal missing no-files-changed headline"
-        }
-        [ "$(hash_tree "$BLK_DATA")" = "$CK_HASH_BEFORE_CHECK" ] || die "crash-kill9: refused repair/check changed files"
-        cp "$LOGS/crash-recovery-repair.err" "$EVID/crash-recovery-repair-refuse.err"
-        CK_OFFLINE_NOTE="WALGEN/CURRENT agree; offline --check refused typed for aborted WAL publish record (no WALGEN mismatch); --repair-walgen refused exit 1 changing no files"
-    fi
+    [ "$CK_RC" -eq 0 ] || {
+        cat "$CK_RECOVER_OUT" "${CK_RECOVER_OUT}.err" >&2
+        die "crash-kill9: offline --check failed after recovery (rc=$CK_RC)"
+    }
+    grep -q 'Bad checksums:  0' "$CK_RECOVER_OUT" || die "crash-kill9: check pass lacked Bad checksums: 0"
+    grep -q 'Bad columnar WAL generations: 0' "$CK_RECOVER_OUT" || die "crash-kill9: check pass lacked Bad columnar WAL generations: 0"
+    grep -q 'Columnar WAL aborted generation records ignored: [1-9]' "$CK_RECOVER_OUT" || {
+        cat "$CK_RECOVER_OUT" >&2
+        die "crash-kill9: offline --check did not count the aborted WAL generation record"
+    }
+    cp "$CK_RECOVER_OUT" "$EVID/crash-recovery-check.out"
+    local CK_REPAIR_RC=0
+    set +e
+    "$PG_CHECKSUMS" --repair-walgen --wal-dir "$BLK_ARCH" --wal-dir "$BLK_DATA/pg_wal" -D "$BLK_DATA" \
+        >"$LOGS/crash-recovery-repair.out" 2>"$LOGS/crash-recovery-repair.err"
+    CK_REPAIR_RC=$?
+    set -e
+    [ "$CK_REPAIR_RC" -eq 0 ] || {
+        cat "$LOGS/crash-recovery-repair.out" "$LOGS/crash-recovery-repair.err" >&2
+        die "crash-kill9: expected no-op --repair-walgen exit 0, got $CK_REPAIR_RC"
+    }
+    grep -q 'WALGEN aborted WAL generation records ignored: [1-9]' "$LOGS/crash-recovery-repair.out" || {
+        cat "$LOGS/crash-recovery-repair.out" >&2
+        die "crash-kill9: repair no-op did not count the aborted WAL generation record"
+    }
+    grep -q 'WALGEN already valid: 1' "$LOGS/crash-recovery-repair.out" || {
+        cat "$LOGS/crash-recovery-repair.out" >&2
+        die "crash-kill9: repair no-op did not report the normalized stamp valid"
+    }
+    cp "$LOGS/crash-recovery-repair.out" "$EVID/crash-recovery-repair-noop.out"
+    CK_OFFLINE_NOTE="WALGEN/CURRENT agree; offline --check ignored provably aborted WAL publish record(s) and passed; --repair-walgen exited 0 as a no-op (WALGEN already valid) leaving PGDATA unchanged"
     [ "$(hash_tree "$BLK_DATA")" = "$CK_HASH_BEFORE_CHECK" ] || die "crash-kill9: offline check modified PGDATA"
     start_or_die "$BLK_DATA" "$BLK_SOCK" "$PORT" "$LOGS/blk-crash-retry.log" "$BLK_ARCH" "block crash retry"
     sql_run d -c "INSERT INTO t VALUES (2021,'retry-after-kill9'); SELECT pgrc_flush('t');" >/dev/null

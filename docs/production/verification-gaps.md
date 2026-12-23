@@ -1917,11 +1917,12 @@ provenance attestations; hosted dry-run/tag release unexecuted. Evidence:
 - Remaining limits: **no true power-loss** (no power cut/VM discard), **no
   dropped/torn unflushed block writes** (`dm-flakey`/`dm-delay` absent on this
   OrbStack kernel), no actual container-kill/restart (process-group SIGKILL +
-  lossless ext4 detach/remount), no hardware/NVMe/dm-flakey lab; offline
-  `pg_checksums --check --wal-dir` still conservatively refuses aborted
-  publish WAL records ahead of effective generation (typed
-  `missing_generation`; `--repair-walgen` refuses exit 1 without changes;
-  a subsequent committed publish makes `--check` pass) because the offline
-  tool cannot distinguish an aborted WAL publish from a committed WAL publish
-  whose files are missing. Evidence:
+  lossless ext4 detach/remount), no hardware/NVMe/dm-flakey lab. At W161 time
+  offline `pg_checksums --check --wal-dir` conservatively refused aborted
+  publish WAL records ahead of effective generation; W165 added offline
+  commit-status awareness (`xact.rs`: stopped-primary `pg_xact`+`pg_control`)
+  so provably aborted ahead records are ignored/counted and check passes with
+  repair no-op exit 0, while committed/in-progress/unknown/prepared remain
+  conservative refusals; the W161 filesystem drill was updated accordingly.
+  Evidence:
   `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w161-powerloss/`.

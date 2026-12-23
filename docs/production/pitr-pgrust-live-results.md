@@ -2419,10 +2419,13 @@ disabled, no hosted run claimed).
 
 Remaining: true power-loss / dropped-write / torn-sector lab needs a Linux
 host/VM with `dm-flakey`/`dm-delay` and a controlled power-cut/VM discard
-harness; offline `--check --wal-dir` still conservatively refuses aborted
-publish WAL records ahead of effective (offline tool cannot distinguish them
-from a committed publish with missing files; repair refuses safely; next
-committed publish clears); multi-node partition/fencing, scale soak,
+harness; at W161 time offline `--check --wal-dir` conservatively refused
+aborted publish WAL records ahead of effective, which W165 closed via
+stopped-primary `pg_xact`+`pg_control` commit-status awareness (provably
+aborted ahead records ignored/counted and check passes, repair no-op exit 0;
+committed/in-progress/unknown/prepared remain conservative refusals); the W161
+filesystem drill was updated to assert the W165 aborted-ignore pass/no-op.
+Multi-node partition/fencing, scale soak,
 x86_64/release, archive/offsite/encryption, automatic repair remain open.
 Evidence: `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w161-powerloss/`
 (`README.md`, `env.txt`, `live-run.log`, `live-out/`, `logs/`).
