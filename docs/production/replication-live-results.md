@@ -1509,6 +1509,153 @@ artifacts and hosted `experimental-live-drills` `sync-rep` dispatch remain
 unverified; pgrust promotion remains gated/experimental. Native PostgreSQL 18
 remains the source of truth.
 
+## W163 — experimental single-host quorum+fencing coordinator characterization (Linux aarch64)
+
+Date: 2026-12-23 UTC. Scope: disposable single-host safety-property
+characterization of a **quorum-gated, manually fenced promotion coordinator**
+around synchronous replication. No pgrust Rust change/bug was found; no Rust
+files changed. This is **NOT** a production HA manager, consensus protocol,
+fencing system, or STONITH/quorum implementation: the three witnesses are
+independent localhost TCP processes (`scripts/replication/quorum_witness.pl`)
+with per-witness file-backed state, a single-host shared-localhost simulation
+(no Byzantine/Raft/Paxos consensus, no network-partition/multi-host model, no
+hardware fencing, no production lease service/SLA/RTO claim). Native
+PostgreSQL 18 remains the source of truth.
+
+### Script / test / workflow changes
+
+- `scripts/replication/ha_quorum_drill.sh` (gated: live execution requires
+  `--experimental-ha-quorum`, otherwise exit 3 without creating temp dirs;
+  `--check`/`--dry-run` validates tools/ports/work dir and starts nothing):
+  starts 3 localhost TCP witness servers, acquires lease epoch 1 for the
+  primary from 3/3 voters, starts a disposable pgrust primary + synchronous
+  standby (`s1` streamed through the existing deterministic TCP partition
+  proxy), and commits acked sync rows `900` (`synchronous_commit=on`) and
+  `901` (`remote_apply`) verified on both with checksum
+  `2:c98bcffbbdfddb8ec06ffa9bb4e2b0e0`. Kills witnesses w2/w3 (minority 1/3)
+  and drops the proxy: primary lease epoch 1 renewal gets 1/3 grants
+  (`NO_MAJORITY`) and fails; standby promotion request at epoch 2 gets 1/3
+  grants and is refused (`NO_MAJORITY`); the gate does not call `pg_promote`
+  (standby stays in recovery, no timeline 2 history). A proxy-blocked sync
+  commit row `902` waits on `SyncRep`, is canceled with the C warning, and is
+  characterized as an unacknowledged local-only old-primary commit. Restores
+  w2/w3 and attempts stale epoch 1 promotion for the standby: all 3 witnesses
+  refuse with `code=STALE_EPOCH` (0/3 grants); promotion remains gated and no
+  new timeline is created. With 2/3 majority (w1+w2; w3 killed), epoch 2 is
+  granted for the standby; the coordinator then manually SIGSTOP-fences the
+  old-primary process tree (`policy=manual-sigstop`, 2/2 processes stopped)
+  **before** promotion and probes writes (rows 903/905 rejected/timeout or
+  connection failed; fenced old primary accepts no new writes). Only then
+  `pg_promote(true, 90)` runs: timeline `1 -> 2`, acked rows `900,901` +
+  checksum preserved on promoted, local-only row `902` absent, copied
+  `synchronous_standby_names='s1'` cleared, post-promotion row `904`
+  committed; post-promotion write probe to the fenced old primary also
+  rejected (`no_dual_writable_rows=true`). Old primary is stopped, wiped and
+  rebuilt from the promoted node via official `pg_basebackup` +
+  `pg_verifybackup`, rejoins async (received timeline 2, local-only row 902
+  excluded, acked rows 900/901 checksum preserved), then sync as `oldp`; new
+  sync rows `910,911,912` replicate with checksum
+  `3:16254b4e3416482fcc2b546713de3462`, full checksum
+  `7:36c7b3396567e6233ed99c16103165e7` matches. Report records `drill`,
+  `lease_epochs`, `quorum_votes`, `fence`, `promotion` allowed/refused
+  reasons, old/new timeline, acked/local-only rows, `automatic_failover=false`,
+  `automatic_fencing=false`, `production_supported=false`, topology marker,
+  and PASS/FAIL status.
+- `scripts/replication/quorum_witness.pl`: small Perl core-module witness
+  (`PING`/`STATUS`/`VOTE <term> <candidate> <ttl_ms>`) with atomic state-file
+  persistence; grants strictly increasing terms or same-holder renewal, and
+  refuses older terms or a different holder at an already-voted term with
+  `STALE_EPOCH`. Simulation helper only; killed witnesses simulate
+  unavailability.
+- `scripts/ci/experimental_report.py` adds fail-closed `ha-quorum` validator
+  (requires PASS/exit 0; gated semantics `--experimental-ha-quorum` default
+  exit 3/manual gated promotion; 3 voters majority 2; majority initial lease
+  and majority promotion; minority renewal/promotion refusal with
+  `NO_MAJORITY`; stale epoch refusal with `STALE_EPOCH` and 0/3 grants;
+  fence-before-promote with manual SIGSTOP and no accepted old-primary writes;
+  `production_supported=false`, `automatic_failover=false`,
+  `automatic_fencing=false`, consensus-simulation/topology marker; acked rows
+  preserved/local-only excluded/no dual-writable; rebuild/rejoin and new sync
+  checks). Rejects tampered reports.
+- `scripts/replication/test_ha_quorum_report.py` adds 13 Python report
+  validator tests (valid synthetic report + per-field tamper rejection).
+  `scripts/replication/test_replication_drills.sh` adds 10 offline cases for
+  the new drill (help, witness syntax + vote/stale/persistence smoke,
+  `--check`, gate dry-run, default exit 3 with no temp dirs, ports/timeout
+  validation), now **75 offline tests**. `.github/workflows/
+  experimental-live-drills.yml` adds gated `ha_quorum` dispatch input (default
+  true), syntax/witness/Python-test build checks, and an experimental
+  `ha-quorum` job (postgres:18 `--network none`, artifact/repo read-only,
+  fail-closed report validation + tamper-rejection host check, artifact
+  upload); actionlint local PASS.
+
+### Commands / results (reused W140 Linux aarch64 artifact, official PG18.7 tools, `postgres:18 --network none`)
+
+```sh
+# Offline tests in postgres:18 --network none (no python3 in image)
+bash scripts/replication/test_replication_drills.sh
+
+# Live gated single-host quorum+fencing coordinator drill
+bash /repo/scripts/replication/ha_quorum_drill.sh \
+  --experimental-ha-quorum \
+  --pg-bin /usr/lib/postgresql/18/bin \
+  --pgrust-bin /art --pgrust-share-dir /art/share \
+  --primary-port 55452 --standby-port 55453 --proxy-port 55456 \
+  --witness1-port 55461 --witness2-port 55462 --witness3-port 55463 \
+  --work-dir /out/work --report /out/evidence/ha-quorum.json \
+  --timeout 90 --keep
+
+# Host report validation + Python validator/tamper tests
+python3 scripts/ci/experimental_report.py ha-quorum \
+  /Users/nx3/ws_outrepo/pgrust-linux-artifacts/w163-ha-quorum/evidence/ha-quorum.json
+python3 scripts/replication/test_ha_quorum_report.py
+```
+
+Evidence: `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w163-ha-quorum/`
+(`evidence/ha-quorum.json`, `logs/`, `README.md`). Reused artifact
+`bin/postgres` SHA-256
+`6c3e8077fe7f5a5dba000f1b99c91467a40e12e25a6ac102dadc09e2f63094c7`;
+container ran `--user postgres --network none`, tmpfs `/tmp`, repo/artifact
+read-only, `/out` writable; container/run dirs cleaned.
+
+| Run | Result | Evidence |
+|---|---|---|
+| Offline tests in `postgres:18 --network none` | PASS 75/75 (+10) | `logs/offline-tests.log` |
+| Offline tests on host | PASS 75/75 | `logs/offline-tests-host.log` |
+| Python `ha-quorum` validator tests (host) | PASS 13/13 | `logs/python-report-tests.log` |
+| Live quorum+fencing drill (`--experimental-ha-quorum`) | PASS exit 0, 8 steps | `evidence/ha-quorum.json`, `logs/ha-quorum-trust.log`, `logs/quorum-*.log` |
+| `experimental_report.py ha-quorum` on live report | PASS | `logs/experimental-report-ha-quorum.log` |
+| Tamper rejection (8 mutations of live report) | all exit 1 rejected | `logs/tamper-tests.log` |
+
+Highlights: witnesses w1+w2+w3 grant epoch 1 (3/3); primary minority renewal
+1/3 (`NO_MAJORITY`); minority standby epoch 2 grant 1/3 (`NO_MAJORITY`),
+promotion gated/standby still in recovery; stale epoch 1 refused by all three
+witnesses (`STALE_EPOCH`, 0/3 grants), no new timeline; majority epoch 2 grant
+2/3 (w1 renewal + w2 new term; w3 unavailable); manual SIGSTOP fence 2/2
+processes, post-fence/post-promotion write probes rejected; `pg_promote=t`,
+timeline `1->2`, acked rows `900,901` checksum
+`2:c98bcffbbdfddb8ec06ffa9bb4e2b0e0` preserved, local-only row `902` absent,
+copied sync names cleared, post-promotion row `904`; rebuild/rejoin basebackup
++ verifybackup, received timeline 2, local-only excluded, acked preserved,
+async then sync `oldp`, new sync rows `910,911,912` checksum
+`3:16254b4e3416482fcc2b546713de3462`, final checksum
+`7:36c7b3396567e6233ed99c16103165e7`. Report labels
+`experimental_ha_quorum=true`, `production_supported=false`,
+`automatic_failover=false`, `automatic_fencing=false`,
+`consensus_simulation=true`.
+
+**Remaining gaps after W163.** Still a disposable single-host safety-property
+simulation harness, **not** production HA: no real multi-host network/quorum
+or network-partition consensus (single-host localhost TCP witnesses backed by
+files; killing the process is the only unavailable/failure model), no
+Byzantine/Raft/Paxos/leader-election/lease service, no STONITH/IPMI/PDU/cloud
+fencing or fencing hardware, no automatic failover/fencing/quorum manager, no
+true power-loss/fsync/pg_control/disk fault injection, no hours/24-72h soak, no
+multi-host latency/netem, no external PKI/HSM/mTLS, no arbitrary-length
+promotion chain or x86_64/release/hosted workflow dispatch evidence; pgrust
+promotion/failover remains gated/experimental. Native PostgreSQL 18 remains
+the source of truth.
+
 ## Related documents
 
 - `docs/runbooks/replication-failover.md`

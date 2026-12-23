@@ -899,6 +899,36 @@ verify. It is not a verification pass.
   auto-failover, hours/24-72h soak, real multi-host/netem network, power-loss/
   fsync faults, external PKI/HSM/mTLS/credential stores, x86_64/release/full
   features, arbitrary chain lengths, hosted `sync-rep` dispatch.
+- W163 update: added `scripts/replication/ha_quorum_drill.sh` (gated
+  `--experimental-ha-quorum`, default exit 3, `--check`) and
+  `scripts/replication/quorum_witness.pl` for experimental single-host
+  quorum+fencing coordinator characterization: 3 localhost TCP witnesses with
+  file-backed state (not Byzantine/network-partition consensus), lease epoch 1
+  majority + sync acked rows 900/901, proxy partition + witness minority 1/3
+  refusing primary renewal and epoch 2 promotion (`NO_MAJORITY`, gated, no new
+  timeline), stale epoch 1 refused by all witnesses (`STALE_EPOCH`, 0/3, no
+  new timeline), 2/3 majority epoch 2 grant, manual SIGSTOP fence of old
+  primary before `pg_promote` with fenced write probes rejected (no
+  dual-writable accepted rows), timeline 1->2 preserving acked rows/checksum
+  and excluding canceled SyncRep local-only row 902, clearing copied sync
+  names, and rebuild/rejoin via official `pg_basebackup`+`pg_verifybackup`
+  async->sync with new sync rows 910/911/912 + final checksum matched. Report
+  adds lease epochs/quorum votes/fence/promotion reasons/old-new timeline/
+  acked-local rows with `automatic_failover=false`,
+  `automatic_fencing=false`, `production_supported=false`;
+  `scripts/ci/experimental_report.py ha-quorum` fail-closed validator +
+  `scripts/replication/test_ha_quorum_report.py` 13 Python tests (tamper
+  rejection); `test_replication_drills.sh` 75 offline tests (+10);
+  experimental workflow adds gated `ha_quorum` input/job (actionlint PASS).
+  Live on reused W140 Linux aarch64 artifact in `postgres:18 --network none`
+  (`/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w163-ha-quorum/`): live drill
+  PASS exit 0 (8 steps), report validator PASS, 8 tampered live-report
+  mutations rejected exit 1, offline 75/75 host+container, Python 13/13; no
+  pgrust Rust bug/fix. Remaining production gap unchanged: single-host
+  simulation only, no multi-host network/quorum consensus, no STONITH/hardware
+  fencing/automatic failover/quorum manager, no power-loss/fsync faults,
+  hours/24-72h soak, real multi-host latency, external PKI/HSM/mTLS,
+  x86_64/release or hosted workflow dispatch.
 - W159 update: extended `scripts/replication/sync_replication_drill.sh` with
   `--partition-failover` (requires `--partition-proxy`) and
   `--failover-fence-policy unfenced|stop`: fresh partition-triggered
