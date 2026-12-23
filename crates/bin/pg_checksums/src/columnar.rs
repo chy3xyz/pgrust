@@ -77,16 +77,26 @@ pub(crate) enum FileCheck {
     Skipped(&'static str),
 }
 
-struct ManifestMeta {
-    manifest: Manifest,
-    crc: u32,
+#[derive(Clone, Debug)]
+pub(crate) struct ManifestMeta {
+    pub(crate) manifest: Manifest,
+    pub(crate) crc: u32,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct FileFingerprint {
+    pub(crate) len: u64,
+    pub(crate) crc: u32,
 }
 
 /// Per-directory validation state carried across files (manifests supply
 /// sections/run bindings; sorted traversal visits manifests first).
 pub(crate) struct DirState {
-    manifests: BTreeMap<u64, ManifestMeta>,
-    run_refs: BTreeMap<(u64, u32), RunRef>,
+    pub(crate) manifests: BTreeMap<u64, ManifestMeta>,
+    pub(crate) run_refs: BTreeMap<(u64, u32), RunRef>,
+    pub(crate) current: Option<CommitPointer>,
+    pub(crate) current_valid: bool,
+    pub(crate) files: BTreeMap<String, FileFingerprint>,
 }
 
 impl DirState {
@@ -94,7 +104,20 @@ impl DirState {
         DirState {
             manifests: BTreeMap::new(),
             run_refs: BTreeMap::new(),
+            current: None,
+            current_valid: false,
+            files: BTreeMap::new(),
         }
+    }
+
+    pub(crate) fn record_file(&mut self, name: &str, bytes: &[u8]) {
+        self.files.insert(
+            name.to_string(),
+            FileFingerprint {
+                len: bytes.len() as u64,
+                crc: crc32c(bytes),
+            },
+        );
     }
 }
 
@@ -124,7 +147,10 @@ pub(crate) fn validate_file(
         FileClass::RunTmp(_, _) => Ok(FileCheck::Skipped("staging stats run")),
         FileClass::BankStatsTmp(_) => Ok(FileCheck::Skipped("staging bank stats plane")),
         FileClass::Current => {
+            let pointer = decode_current_pointer(bytes)?;
+            state.current = Some(pointer);
             validate_current(dir_path, bytes)?;
+            state.current_valid = true;
             Ok(FileCheck::Verified("commit pointer"))
         }
         FileClass::Manifest(gen) => {
@@ -180,7 +206,7 @@ fn decode_current_pointer(bytes: &[u8]) -> Result<CommitPointer, String> {
     Ok(p)
 }
 
-fn validate_current(dir_path: &str, bytes: &[u8]) -> Result<(), String> {
+fn validate_current(dir_path: &str, bytes: &[u8]) -> Result<CommitPointer, String> {
     let p = decode_current_pointer(bytes)?;
     let manifest_name = pgrc_format::dirlayout::manifest_file_name(p.gen);
     let manifest_path = format!("{dir_path}/{manifest_name}");
@@ -205,7 +231,7 @@ fn validate_current(dir_path: &str, bytes: &[u8]) -> Result<(), String> {
             p.manifest_crc
         ));
     }
-    Ok(())
+    Ok(p)
 }
 
 fn validate_manifest(

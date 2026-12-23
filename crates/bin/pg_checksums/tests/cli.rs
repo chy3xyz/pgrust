@@ -18,7 +18,8 @@ use pgrc_format::facts::{FactsHeader, FactsImage};
 use pgrc_format::geom::{band_count, granule_count, GranuleGrain};
 use pgrc_format::manifest::{
     ext_records, stats_ref, with_stats_ref, CommitPointer, Manifest, ManifestHeader, PartRecord,
-    COMMIT_POINTER_LEN, MANIFEST_MAGIC,
+    COMMIT_POINTER_LEN, MANIFEST_MAGIC, PART_FLAG_ROWMAP, PART_ROWMAP_FORM_SHIFT,
+    PART_ROWMAP_GRANULES,
 };
 use pgrc_format::part::{
     FooterFixed, PartHeader, PartTail, SectionEntry, SectionKind, FOOTER_MAGIC,
@@ -191,7 +192,7 @@ fn minimal_pgrc_part(part_no: u32, relfilenumber: u64) -> (Vec<u8>, u64) {
 
 fn minimal_pgrc_part_with_body(part_no: u32, relfilenumber: u64, body: &[u8]) -> (Vec<u8>, u64) {
     let schema_fingerprint = 0x1122_3344_5566_7788u64;
-    let header = PartHeader::new(part_no, schema_fingerprint, 0, 5, relfilenumber);
+    let header = PartHeader::new(part_no, schema_fingerprint, 1663, 5, relfilenumber);
     let mut out = Vec::new();
     header.encode_into(&mut out);
     assert_eq!(out.len(), pgrc_format::part::PART_HEADER_LEN);
@@ -310,7 +311,7 @@ fn write_minimal_pgrc_dir(dir: &Path, relfilenumber: u64, with_run: bool) -> (i6
         schema_fingerprint,
         magic: MANIFEST_MAGIC,
         format_version: FORMAT_VERSION,
-        spc: 0,
+        spc: 1663,
         db: 5,
         part_count: 1,
         next_part_no: 1,
@@ -324,7 +325,7 @@ fn write_minimal_pgrc_dir(dir: &Path, relfilenumber: u64, with_run: bool) -> (i6
         dv_gen: 0,
         dv_len: 0,
         part_no: 0,
-        flags: 0,
+        flags: PART_FLAG_ROWMAP | (PART_ROWMAP_GRANULES << PART_ROWMAP_FORM_SHIFT),
         granule_count: granule_count(rows),
         band_count: band_count(rows),
         dv_crc: 0,
@@ -1929,10 +1930,6 @@ fn check_validates_archived_parts_and_skips_non_columnar_files() {
     let seg = "000000010000000000000001";
     let mut archive_names =
         populate_archive_from_dir(&dir.path().join("base/5/pgrc_16393"), &archive, seg);
-    // Synthetic runrev image is recognized by content even under an archive name.
-    let runrev_name = format!("{seg}.{:08X}.pgrc", 0x9000);
-    write_file(&archive.join(&runrev_name), &runrev_image(42));
-    archive_names.push(runrev_name);
     // Non-columnar files in the archive directory must be ignored (no false failures).
     write_file(
         &archive.join("000000010000000000000001"),
@@ -1976,9 +1973,12 @@ fn check_validates_archived_parts_and_skips_non_columnar_files() {
              Columnar files skipped: 0\n\
              Columnar archive files scanned: {expected_archive}\n\
              Columnar archive files skipped: 0\n\
+             Columnar table manifest bindings: 1\n\
+             Columnar archive manifest bindings: {expected_archive}\n\
              Bad checksums:  0\n\
              Bad columnar files: 0\n\
              Bad columnar archive files: 0\n\
+             Bad columnar manifest bindings: 0\n\
              Data checksum version: 1\n"
         )
     );
@@ -1990,7 +1990,6 @@ fn check_validates_archived_parts_and_skips_non_columnar_files() {
         "sidecar",
         "bankstats",
         "stats run",
-        "run reverse",
         "rowid",
         "segext",
     ] {
@@ -2007,7 +2006,9 @@ fn check_validates_archived_parts_and_skips_non_columnar_files() {
         "--check must not modify archive files"
     );
 
-    // An archive directory containing only non-columnar files must not fail.
+    // Without a PGDATA columnar table directory, archive validation stays
+    // standalone: run reverse content is still recognized/validated, and
+    // non-columnar files are ignored.
     let other = simple_valid_cluster("pgrc-archive-noncolumnar");
     let only_wal = other.path().join("wal_archive");
     write_file(
@@ -2015,21 +2016,30 @@ fn check_validates_archived_parts_and_skips_non_columnar_files() {
         b"WAL segment bytes",
     );
     write_file(&only_wal.join("notes.txt"), b"not columnar");
+    write_file(
+        &only_wal.join(format!("{seg}.{:08X}.pgrc", 0x9000)),
+        &runrev_image(42),
+    );
     let (stdout, stderr, code) = run(&[
         "--check",
+        "--verbose",
         "--pgrc-archive",
         only_wal.to_str().expect("archive path"),
         other.path_str(),
     ]);
     assert_eq!(code, 0, "{stderr}");
-    assert_eq!(stderr, "");
+    assert!(stderr.contains("verified (run reverse)"), "{stderr}");
     assert!(
-        stdout.contains("Columnar archive files scanned: 0\n"),
+        stdout.contains("Columnar archive files scanned: 1\n"),
         "{stdout}"
     );
     assert!(
         stdout.contains("Bad columnar archive files: 0\n"),
         "{stdout}"
+    );
+    assert!(
+        !stdout.contains("manifest bindings"),
+        "standalone archive check without PGDATA columnar dirs must not report binding: {stdout}"
     );
 }
 
@@ -2064,9 +2074,12 @@ fn corrupt_or_truncated_archived_parts_fail_with_clear_paths() {
              Columnar files skipped: 0\n\
              Columnar archive files scanned: 1\n\
              Columnar archive files skipped: 0\n\
+             Columnar table manifest bindings: 1\n\
+             Columnar archive manifest bindings: 0\n\
              Bad checksums:  0\n\
              Bad columnar files: 0\n\
              Bad columnar archive files: 1\n\
+             Bad columnar manifest bindings: 0\n\
              Data checksum version: 1\n"
         )
     );
@@ -2784,5 +2797,391 @@ fn wal_assisted_scans_multiple_segments_and_timelines_and_dedupes_dirs() {
     assert!(
         stdout.contains("Columnar WAL references bound: 3\n"),
         "{stdout}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Live manifest/generation binding tests (PGDATA columnar dir + archive/WAL).
+// ---------------------------------------------------------------------------
+
+fn write_binding_cluster(label: &str) -> (TempDir, Vec<u8>) {
+    let dir = simple_valid_cluster(label);
+    let (_, _) = write_minimal_pgrc_dir(&dir.path().join("base/5/pgrc_16393"), 16393, true);
+    let part = copy_file_bytes(&dir.path().join("base/5/pgrc_16393/part-0.pgrc"));
+    (dir, part)
+}
+
+#[test]
+fn manifest_binding_clean_archive_and_wal_passes() {
+    let (dir, part) = write_binding_cluster("manifest-binding-clean");
+    let rowmap = copy_file_bytes(&dir.path().join("base/5/pgrc_16393/part-0-rowmap-1.pgrcs"));
+    let wal_dir = dir.path().join("wal_input");
+    std::fs::create_dir_all(&wal_dir).expect("create wal_input");
+    let mut seg = TestWalSeg::new(1, 1);
+    let (lsn1, _) = append_ref_record(&mut seg, REF_DIR, "part-0.pgrc", &part);
+    let (lsn2, _) = append_ref_record(&mut seg, REF_DIR, "tmp-7-0.pgrct", &rowmap);
+    let seg_name = write_wal_segment(&wal_dir, 1, 1, &seg);
+    let archive = dir.path().join("wal_archive");
+    write_file(
+        &archive.join(archive_name(&seg_name, lsn1, T_WAL_SEG_SIZE_U64)),
+        &part,
+    );
+    write_file(
+        &archive.join(archive_name(&seg_name, lsn2, T_WAL_SEG_SIZE_U64)),
+        &rowmap,
+    );
+    let before = snapshot_tree(dir.path());
+    let (stdout, stderr, code) = run(&[
+        "--check",
+        "--pgrc-archive",
+        archive.to_str().expect("archive path"),
+        "--wal-dir",
+        wal_dir.to_str().expect("wal path"),
+        dir.path_str(),
+    ]);
+    assert_eq!(code, 0, "{stderr}");
+    assert_eq!(stderr, "");
+    assert!(
+        stdout.contains("Columnar table manifest bindings: 1\n"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("Columnar archive manifest bindings: 2\n"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("Bad columnar manifest bindings: 0\n"),
+        "{stdout}"
+    );
+    assert!(stdout.contains("Columnar WAL references: 2\n"), "{stdout}");
+    assert!(
+        stdout.contains("Columnar WAL references bound: 2\n"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("Columnar WAL references missing: 0\n"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("Bad columnar WAL references: 0\n"),
+        "{stdout}"
+    );
+    assert_eq!(
+        before,
+        snapshot_tree(dir.path()),
+        "manifest binding check must be read-only"
+    );
+
+    let (stdout, stderr, code) = run(&[
+        "--check",
+        "--verbose",
+        "--pgrc-archive",
+        archive.to_str().expect("archive path"),
+        "--wal-dir",
+        wal_dir.to_str().expect("wal path"),
+        dir.path_str(),
+    ]);
+    assert_eq!(code, 0, "{stderr}");
+    assert!(
+        stderr.contains("columnar table directory")
+            && stderr.contains("bound to CURRENT manifest-1"),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("bound to table") && stderr.contains("CURRENT manifest-1 -> part-0.pgrc"),
+        "{stderr}"
+    );
+    assert!(stderr.contains("bound to live manifest chain"), "{stderr}");
+    assert!(stdout.contains("Columnar archive manifest bindings: 2\n"));
+}
+
+#[test]
+fn manifest_binding_binds_spool_and_wal_reference_to_current_manifest() {
+    let (dir, part) = write_binding_cluster("manifest-binding-spool");
+    let spool = dir.path().join("pg_pgrc_spool");
+    let wal_dir = dir.path().join("wal_input");
+    std::fs::create_dir_all(&wal_dir).expect("create wal_input");
+    let mut seg = TestWalSeg::new(1, 1);
+    let (lsn, _) = append_ref_record(&mut seg, REF_DIR, "part-0.pgrc", &part);
+    let _ = write_wal_segment(&wal_dir, 1, 1, &seg);
+    write_file(&spool.join(spool_name(lsn)), &part);
+    let (stdout, stderr, code) = run(&[
+        "--check",
+        "--wal-dir",
+        wal_dir.to_str().expect("wal path"),
+        dir.path_str(),
+    ]);
+    assert_eq!(code, 0, "{stderr}");
+    assert_eq!(stderr, "");
+    assert!(
+        stdout.contains("Columnar table manifest bindings: 1\n"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("Columnar archive manifest bindings: 1\n"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("Columnar WAL references bound: 1\n"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("Bad columnar manifest bindings: 0\n"),
+        "{stdout}"
+    );
+}
+
+#[test]
+fn manifest_binding_detects_missing_stale_and_corrupt_commit_pointer_and_manifest() {
+    let archive_empty = |dir: &TempDir| {
+        let a = dir.path().join("wal_archive");
+        std::fs::create_dir_all(&a).expect("create archive");
+        a
+    };
+
+    // Missing CURRENT.
+    let (dir, _) = write_binding_cluster("binding-missing-current");
+    std::fs::remove_file(dir.path().join("base/5/pgrc_16393/CURRENT")).expect("remove CURRENT");
+    let archive = archive_empty(&dir);
+    let (stdout, stderr, code) = run(&[
+        "--check",
+        "--pgrc-archive",
+        archive.to_str().expect("archive path"),
+        dir.path_str(),
+    ]);
+    assert_eq!(code, 1);
+    assert!(
+        stderr.contains("failed manifest binding: CURRENT commit pointer is missing"),
+        "{stderr}"
+    );
+    assert!(
+        !stdout.contains("Bad columnar manifest bindings: 0\n"),
+        "{stdout}"
+    );
+
+    // Corrupt CURRENT.
+    let (dir, _) = write_binding_cluster("binding-corrupt-current");
+    let current = dir.path().join("base/5/pgrc_16393/CURRENT");
+    let mut bytes = copy_file_bytes(&current);
+    bytes[0] ^= 0x40;
+    write_file(&current, &bytes);
+    let archive = archive_empty(&dir);
+    let (stdout, stderr, code) = run(&[
+        "--check",
+        "--pgrc-archive",
+        archive.to_str().expect("archive path"),
+        dir.path_str(),
+    ]);
+    assert_eq!(code, 1);
+    assert!(stdout.contains("Bad columnar files: 1\n"), "{stdout}");
+    assert!(
+        stderr.contains("columnar file")
+            && stderr.contains("CURRENT")
+            && stderr.contains("failed integrity check"),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("CURRENT commit pointer is invalid/corrupted"),
+        "{stderr}"
+    );
+    assert!(
+        !stdout.contains("Bad columnar manifest bindings: 0\n"),
+        "{stdout}"
+    );
+
+    // Stale CURRENT: a valid newer manifest-2 exists but CURRENT still names gen 1.
+    let (dir, _) = write_binding_cluster("binding-stale-current");
+    let mdir = dir.path().join("base/5/pgrc_16393");
+    let m1 = copy_file_bytes(&mdir.join("manifest-1.pgrcm"));
+    let mut manifest = Manifest::decode(&m1).expect("decode manifest-1");
+    manifest.header.gen = 2;
+    manifest.header.prev_gen = 1;
+    write_file(&mdir.join("manifest-2.pgrcm"), &manifest.encode());
+    let archive = archive_empty(&dir);
+    let (stdout, stderr, code) = run(&[
+        "--check",
+        "--pgrc-archive",
+        archive.to_str().expect("archive path"),
+        dir.path_str(),
+    ]);
+    assert_eq!(code, 1);
+    assert!(
+        stderr.contains("CURRENT points to generation 1 but newer manifest-2.pgrcm is present (stale commit pointer)"),
+        "{stderr}"
+    );
+    assert!(
+        !stdout.contains("Bad columnar manifest bindings: 0\n"),
+        "{stdout}"
+    );
+
+    // Missing manifest referenced by CURRENT.
+    let (dir, _) = write_binding_cluster("binding-missing-manifest");
+    std::fs::remove_file(dir.path().join("base/5/pgrc_16393/manifest-1.pgrcm"))
+        .expect("remove manifest-1");
+    let archive = archive_empty(&dir);
+    let (stdout, stderr, code) = run(&[
+        "--check",
+        "--pgrc-archive",
+        archive.to_str().expect("archive path"),
+        dir.path_str(),
+    ]);
+    assert_eq!(code, 1);
+    assert!(stdout.contains("Bad columnar files: 1\n"), "{stdout}");
+    assert!(
+        stderr.contains("manifest-1.pgrcm") && stderr.contains("CURRENT"),
+        "{stderr}"
+    );
+    assert!(
+        !stdout.contains("Bad columnar manifest bindings: 0\n"),
+        "{stdout}"
+    );
+
+    // Corrupted manifest bytes referenced by CURRENT.
+    let (dir, _) = write_binding_cluster("binding-corrupt-manifest");
+    let m1_path = dir.path().join("base/5/pgrc_16393/manifest-1.pgrcm");
+    let mut m1 = copy_file_bytes(&m1_path);
+    let mid = m1.len() / 2;
+    m1[mid] ^= 0x20;
+    write_file(&m1_path, &m1);
+    let archive = archive_empty(&dir);
+    let (stdout, stderr, code) = run(&[
+        "--check",
+        "--pgrc-archive",
+        archive.to_str().expect("archive path"),
+        dir.path_str(),
+    ]);
+    assert_eq!(code, 1);
+    assert!(stdout.contains("Bad columnar files: 1\n"), "{stdout}");
+    assert!(
+        stderr.contains("manifest-1.pgrcm")
+            && (stderr.contains("failed integrity check") || stderr.contains("crc mismatch")),
+        "{stderr}"
+    );
+    assert!(
+        !stdout.contains("Bad columnar manifest bindings: 0\n"),
+        "{stdout}"
+    );
+}
+
+#[test]
+fn manifest_binding_detects_swapped_manifest_and_part_and_extra_archive_part() {
+    // Swapped manifest-1/manifest-2 contents (both valid manifests, wrong generations).
+    let (dir, _) = write_binding_cluster("binding-swapped-manifest");
+    let mdir = dir.path().join("base/5/pgrc_16393");
+    let m1 = copy_file_bytes(&mdir.join("manifest-1.pgrcm"));
+    let mut manifest = Manifest::decode(&m1).expect("decode manifest-1");
+    manifest.header.gen = 2;
+    manifest.header.prev_gen = 1;
+    let m2 = manifest.encode();
+    write_file(&mdir.join("manifest-1.pgrcm"), &m2);
+    write_file(&mdir.join("manifest-2.pgrcm"), &m1);
+    let archive = dir.path().join("wal_archive");
+    std::fs::create_dir_all(&archive).expect("create archive");
+    let (stdout, stderr, code) = run(&[
+        "--check",
+        "--pgrc-archive",
+        archive.to_str().expect("archive path"),
+        dir.path_str(),
+    ]);
+    assert_eq!(code, 1);
+    assert!(
+        stderr.contains("manifest-1.pgrcm") || stderr.contains("CURRENT"),
+        "{stderr}"
+    );
+    assert!(
+        !stdout.contains("Bad columnar manifest bindings: 0\n"),
+        "{stdout}"
+    );
+
+    // Swapped part: a valid part from another relation replaces part-0.pgrc.
+    let (dir, _) = write_binding_cluster("binding-swapped-part");
+    let swapped = minimal_pgrc_part(0, 16394).0;
+    write_file(&dir.path().join("base/5/pgrc_16393/part-0.pgrc"), &swapped);
+    let archive = dir.path().join("wal_archive");
+    std::fs::create_dir_all(&archive).expect("create archive");
+    let (stdout, stderr, code) = run(&[
+        "--check",
+        "--pgrc-archive",
+        archive.to_str().expect("archive path"),
+        dir.path_str(),
+    ]);
+    assert_eq!(code, 1);
+    assert!(
+        stderr.contains("manifest-1.pgrcm part \"part-0.pgrc\" does not match live part file")
+            && stderr.contains("part header locator"),
+        "{stderr}"
+    );
+    assert!(
+        !stdout.contains("Bad columnar manifest bindings: 0\n"),
+        "{stdout}"
+    );
+
+    // Unreferenced/extra valid archive part (no matching live table/manifest).
+    let (dir, part) = write_binding_cluster("binding-extra-archive");
+    let archive = dir.path().join("wal_archive");
+    let seg = "000000010000000000000001";
+    write_file(&archive.join(format!("{seg}.00001000.pgrc")), &part);
+    let extra = minimal_pgrc_part(0, 16394).0;
+    write_file(&archive.join(format!("{seg}.00002000.pgrc")), &extra);
+    let (stdout, stderr, code) = run(&[
+        "--check",
+        "--pgrc-archive",
+        archive.to_str().expect("archive path"),
+        dir.path_str(),
+    ]);
+    assert_eq!(code, 1);
+    assert!(
+        stdout.contains("Columnar archive manifest bindings: 1\n"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("Bad columnar manifest bindings: 1\n"),
+        "{stdout}"
+    );
+    assert!(
+        stderr.contains("is not bound to the live manifest generation chain")
+            && stderr.contains("no live pgrcolumnar table directory"),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn manifest_binding_wal_reference_must_match_referenced_table_manifest() {
+    let (dir, part) = write_binding_cluster("binding-wal-wrong-dir");
+    let wal_dir = dir.path().join("wal_input");
+    std::fs::create_dir_all(&wal_dir).expect("create wal_input");
+    let mut seg = TestWalSeg::new(1, 1);
+    let wrong_dir = DirLoc {
+        relnumber: 16394,
+        ..REF_DIR
+    };
+    let (lsn, _) = append_ref_record(&mut seg, wrong_dir, "part-0.pgrc", &part);
+    let seg_name = write_wal_segment(&wal_dir, 1, 1, &seg);
+    let archive = dir.path().join("wal_archive");
+    write_file(
+        &archive.join(archive_name(&seg_name, lsn, T_WAL_SEG_SIZE_U64)),
+        &part,
+    );
+    let (stdout, stderr, code) = run(&[
+        "--check",
+        "--pgrc-archive",
+        archive.to_str().expect("archive path"),
+        "--wal-dir",
+        wal_dir.to_str().expect("wal path"),
+        dir.path_str(),
+    ]);
+    assert_eq!(code, 1);
+    assert!(
+        stdout.contains("Columnar WAL references bound: 0\n"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("Bad columnar WAL references: 1\n"),
+        "{stdout}"
+    );
+    assert!(
+        stderr.contains("not bound to the live manifest generation chain")
+            && stderr.contains("16394"),
+        "{stderr}"
     );
 }
