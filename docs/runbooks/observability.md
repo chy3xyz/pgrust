@@ -78,7 +78,10 @@ Owned elsewhere (handoff pointers, not duplicated here):
 > `instance_aux` mTLS bridge; results and exact commands are in
 > `docs/production/observability-live-results.md`. The W100 native `/metrics`
 > endpoint is covered by local Rust unit tests and compiled e2e tests
-> (`crates/backend/postmaster/instaux`), not yet by a live Prometheus scrape.
+> (`crates/backend/postmaster/instaux`); W178 additionally live-validated it
+> with a real Prometheus 3.17.0 mTLS scrape (26 gauges, stability window,
+> 39 rules loaded/unit-tested) in a disposable Docker drill. See §9/§10 and
+> the W178 section of the live results doc.
 > Still run `deploy/monitoring/queries.sql`/`metrics_queries.sql` on your own
 > scratch server before depending on optional views/extensions or replication.
 
@@ -264,7 +267,15 @@ time and `up`); the bridge remains supported for `node_exporter` textfile
 deployments and `/v1/status` JSON consumers. A native scrape failure shows up
 as Prometheus `up == 0`/stale samples, while `PgrustInstanceAuxNotReady` keys
 off `pgrust_instance_aux_ready`; add an `up` alert for the native aux job if
-you rely on it for liveness.
+you rely on it for liveness. Prometheus reserves the `instance` label: with
+default `honor_labels: false`, `pgrust_instance_aux_identity_info{instance=...}`
+is stored with `exported_instance`; set `honor_labels: true` on the
+`pgrust-aux` scrape job to preserve the identity label (validated W178 with
+Prometheus 3.17.0). W178 live-validated this mTLS `/metrics` scrape (26
+gauges, six scrapes over 10 s, target up, 0 alerts), rejected missing/foreign
+client certs, wrong CA and plaintext HTTP, confirmed POST returns 405, and
+verified a fresh default cluster has `pgrust.instance_aux=off` with no aux
+listener on port 9432.
 
 `/v1/status` includes (from `crates/backend/postmaster/instaux/src/status.rs`
 and `sample.rs`):
@@ -1212,8 +1223,13 @@ or standard `node_exporter`/`up` metrics; see `deploy/monitoring/README.md` §4.
   version still supports it. Live validation covered one primary; real
   standby replication metrics, external node_exporter scrape, alert
   notification, and dashboards remain to verify in deployment. The W100 native
-  `/metrics` endpoint has local Rust unit/compiled-e2e coverage but no live
-  Prometheus scrape evidence yet.
+  `/metrics` endpoint has local Rust unit/compiled-e2e coverage and W178 live
+  Prometheus 3.17.0 mTLS scrape evidence (26 gauges, stability window,
+  rejection paths, default-off behavior; see
+  `docs/production/observability-live-results.md`). W178 also live-validated
+  healthcheck (healthy and exit 2 after stop), watcher output,
+  `postgres_exporter` custom queries ingested by Prometheus, and promtool unit
+  tests for all 39 alert rules.
 - **No default HTTP health endpoint.** Cross-reference:
   `docs/runbooks/operations.md` §9 states there is no built-in HTTP health
   endpoint; that is true for default config. `pgrust.instance_aux` is opt-in,
@@ -1313,7 +1329,12 @@ or standard `node_exporter`/`up` metrics; see `deploy/monitoring/README.md` §4.
   or bash `/dev/tcp`; hard timeout requires `timeout`/`gtimeout` (pgrust's own
   psql port does not support `-w`, `PGCONNECT_TIMEOUT`, or `PGOPTIONS`). It
   intentionally does not verify backup freshness, checksum details, or
-  replication byte lag on standbys.
+  replication byte lag on standbys. W178 fixed the `pgrep` process fallback to
+  scan candidates for an accessible non-zombie process whose comm matches
+  `--process-name`, skipping launcher/wrapper PIDs (e.g. root-owned `su ...
+  -D PGDATA`) that previously caused a false process-critical failure when
+  healthcheck ran as `postgres`; regression test added in
+  `deploy/monitoring/tests/test_monitoring.py`.
 - **Validation scope differs by component**: W5/W13/W20 validated SQL,
   watcher, and bridge with source/catalog review, syntax/parse checks, fixture
   tests, synthetic temp-dir artifacts, and a local temporary mTLS mock HTTPS
@@ -1321,8 +1342,11 @@ or standard `node_exporter`/`up` metrics; see `deploy/monitoring/README.md` §4.
   0.21.1, Prometheus 3.17.0, and the bridge against a real pgrust 0.4-beta
   primary (see `docs/production/observability-live-results.md`). W100's native
   aux `/metrics` endpoint is validated locally with Rust unit tests and
-  compiled e2e tests; its live Prometheus scrape is not yet recorded, and the
-  e2e test requires a built pgrust binary (`PGRUST_BIN`/`PGBIN`). Verify
+  compiled e2e tests (e2e requires built pgrust binaries,
+  `PGRUST_BIN`/`PGBIN`); W178 live-validated it with Prometheus 3.17.0 over
+  mTLS in a disposable Docker drill, including promtool check
+  config/rules/test-rules/metrics and healthcheck/watcher/exporter live
+  paths. Verify
   optional views/extensions and counter semantics on a scratch server; values
   that depend on disabled GUCs (`track_io_timing`, `track_functions`,
   `track_wal_io_timing`) or disabled/absent features (replication, slots,
@@ -1361,10 +1385,14 @@ or standard `node_exporter`/`up` metrics; see `deploy/monitoring/README.md` §4.
    want budget/ladder panels. Avoid `log_statement=all`.
 8. Optionally enable `pgrust.instance_aux` with mTLS and either scrape its
    native read-only `GET /metrics` directly with Prometheus `tls_config`
-   client certs or deploy `deploy/monitoring/pgrust_aux_bridge.sh`/`.py` +
+   client certs (set `honor_labels: true` on the `pgrust-aux` job to preserve
+   `identity_info{instance}`, else it is stored as `exported_instance`) or
+   deploy `deploy/monitoring/pgrust_aux_bridge.sh`/`.py` +
    `pgrust-aux-bridge.service`/`.timer` for `pgrust_instance_aux_*`
    alerts/metrics; restrict `instance_aux_admin_identities` and do not expose
-   mutating routes or the listener to untrusted networks.
+   mutating routes or the listener to untrusted networks. For a disposable
+   end-to-end validation, run `deploy/monitoring/live_observability_drill.sh`
+   (W178 evidence in `docs/production/observability-live-results.md`).
 9. Schedule `psql -X -q -A -t -c 'pgrust: admission stats'` periodically into a
    watched log/journal for `pgrust_connection_queue_depth`/active-query gauges
    (`deploy/monitoring/README.md` §3.6); verify

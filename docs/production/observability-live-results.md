@@ -514,3 +514,146 @@ No Rust or test changes were needed. Remaining open: a live Prometheus server
 scrape/rule evaluation of the native `/metrics` endpoint (W58 covered the
 bridge/exporter scrape path), and `_ms` naming contract lint cleanup if a
 future metric-name contract bump is planned.
+
+## W178 live observability/metrics/alert validation (2026-12-23)
+
+Status: **live Linux aarch64 Docker validation of the complete local
+observability path**, including the W100 native opt-in
+`pgrust.instance_aux` `GET /metrics` endpoint scraped by a real Prometheus
+3.17.0 server over mTLS. This closes the remaining "live Prometheus scrape of
+native `/metrics`" gap from W100/W101. No Rust source changed.
+
+| Item | Value |
+|---|---|
+| pgrust artifact | W168 release tarball `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w168-container/out/arm64/pgrust-0.4-beta-linux-aarch64.tar.gz` (commit `f1f6ea6c2e`, SHA-256 `97b6218d0c84da25e627ee8958d7b70ed30c0198cf72b9e51327e8a3f28825ae`, `pgrust 0.4-beta` / PostgreSQL 18.6 compatible, build `f1f6ea6`) |
+| Runtime container | `rust@sha256:a339861ae23e9abb272cea45dfafde21760d2ce6577a70f8a926153677902663` (Debian bookworm; pgrust runs non-root as uid/gid 65534 `nobody`; `--network none`) |
+| Prometheus / promtool | `prom/prometheus@sha256:a6f2ddb4d32d78318cb4b13444db5bc15121785be19b74599ae1067a9a20761c` (3.17.0) |
+| postgres_exporter | `prometheuscommunity/postgres-exporter@sha256:3b8e05a84282cd1199ad2fb6c66f362738bf4c68c1547d8f4226a34a7dd6d8d7` (0.21.1) |
+| Isolation | pgrust container `--network none`, no published host ports; Prometheus and exporter share pgrust's private loopback network namespace (`--network container:<pgrust>`); all listeners on 127.0.0.1 (aux 9432, exporter 19187, Prometheus 19090) |
+| Disposable PKI | OpenSSL 3.0.20 in-container test CA + server (`CN=localhost`, SAN `DNS:localhost,IP:127.0.0.1`, serverAuth) + `w178-monitor`/`w178-admin` client certs + foreign CA/client (365-day test certs in temporary dir, removed; no key material in evidence/logs) |
+| Reusable drill | `deploy/monitoring/live_observability_drill.sh` + `deploy/monitoring/live_observability_check.sh`; offline tests `scripts/ops/test_observability_live_drill.sh` (8/8) and `deploy/monitoring/tests/alerts_unit_tests.yml` |
+| Evidence | `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w178-observability/` (`README.md`, `env.txt`, `summary.txt`, `config/prometheus.yml`, `evidence/`, `logs/`, `console.log`) |
+
+### Exact live command
+
+```bash
+bash deploy/monitoring/live_observability_drill.sh \
+  --artifact-dir /Users/nx3/ws_outrepo/pgrust-linux-artifacts/w168-container/out/arm64 \
+  --evidence-dir /Users/nx3/ws_outrepo/pgrust-linux-artifacts/w178-observability \
+  --observe-seconds 10
+```
+
+The same script supports `--help`, `--check` (no containers, verifies pinned
+local images + artifact SHA + host tools), `--dry-run` (prints plan, writes
+nothing), `--allow-pull` for exact-digest pulls when an image is absent, and
+`--keep` for debugging. It uses no unpinned image tags and installs no host
+packages.
+
+### What was validated live (all PASS)
+
+| Area | Result |
+|---|---|
+| Default opt-in behavior | Fresh cluster without aux GUCs: `SHOW pgrust.instance_aux` = **off**, `healthcheck.sh --json` exit **0** status healthy, both `http://127.0.0.1:9432/metrics` and `https://...` fail rc=7 (`http_code=000`, connection refused); no listener on 9432. |
+| Opt-in live workload | `pgrust.instance_aux=on` with test mTLS PKI on 127.0.0.1:9432, port 55432, max_connections=100, `io_method=sync`. Workload created `pgrust_monitor` + `pg_read_all_stats`, `obs_probe` table, inserts, transaction rollback, intentional division-by-zero and missing-relation errors, 12+ statements, `CHECKPOINT`, and `pgrcolumnar` access method/table/insert/select/CHECKPOINT (**PASS**). Admission-stats NOTICE captured (`active=0 waiters=0 ... queued=0 ...`). |
+| `healthcheck.sh --json` (healthy) | Exit **0**, `status=healthy`, critical=0 warning=0; process/transport/sql/data_dir/disk_used/replication/ssl_cert ok; archiver skip (`archive_mode=off`); 365-day test cert ok. |
+| Watcher live | `pgrust_metrics_watcher.sh --once` exit 0; `pgrust_healthcheck_exit_code 0`, `pgrust_connection_queue_depth 0` (admission NOTICE parsed; alias/admission gauges present), `pgrust_slow_query_log_events_total{source="server_log"} > 10`, TLS expiry + disk gauges present, watcher timestamp fresh. |
+| Native mTLS `/metrics` & `/v1/status` | HTTP **200**, `Content-Type: text/plain; version=0.0.4; charset=utf-8`, `Cache-Control: no-store`, 4925 bytes, 26 families/26 samples (all `pgrust_instance_aux_*`): `up=1`, `ready=1`, startup/live probes=1, `fenced=0`, `crash_restart=0`, `write_wedged=0`, `role_info{role="primary"}=1`, `server_state_info{server_state="run"}=1`, `identity_info{cluster="w178-main",instance="w178-main-1",incarnation="1"}=1`, `timeline=1`, `connections_max=100`, `wal_budget_bytes>0`, disk data/wal used=`total-avail`, `tls_not_after_timestamp_seconds{cert="aux"}>now`, no `cert="server"` (`ssl=off`). `/v1/status` schema `pgrust.instance_aux.status/v1` all expected fields match. |
+| mTLS/HTTP rejection | No client cert: TLS handshake failure rc=56 no HTTP (`tlsv13 alert certificate required`); foreign client cert: rc=56 no HTTP (`tlsv1 alert unknown ca`); wrong CA trust: rc=60 no HTTP; plaintext HTTP: rc=56 no HTTP; `POST /metrics` with admin cert: HTTP **405** JSON `{"error":"method_not_allowed","message":"/metrics expects GET"}`. No response body/key material leaked. |
+| postgres_exporter | `pg_up 1`, `pg_exporter_user_queries_load_error 0`; 10 `pgrust_*` samples / 8 names (`connections_current=2`, `connections_max=100`, checksum failures 0 for 3 DBs, active queries 0, admission waiters 0, replication streaming/expected 0, archiver failing 0); primary omits `pgrust_wal_receiver_connected` and `pgrust_replication_lag_seconds` as designed. |
+| Prometheus live scrape/query | Both targets up (`pgrust-aux` direct mTLS `/metrics`, `pgrust` exporter); `/api/v1/query` returns all **26 native** `pgrust_instance_aux_*` series with expected values and the **10 SQL/exporter contract names** (`pgrust_*`, `pg_up`, `pg_exporter_user_queries_load_error`); identity_info keeps `instance="w178-main-1"` (`honor_labels: true`); `/api/v1/rules` has **39 alerting rules in 7 groups**, all health ok; `/api/v1/alerts` empty. |
+| Scrape stability | 10 s observation window: **6 aux scrapes + 6 exporter scrapes** in 2m window, both targets still up, `pgrust_instance_aux_liveness_seq` advanced `1798036410894 -> 1798036410903`, 0 alerts. |
+| promtool | `check config` PASS (1 rule file); `check rules alerts.yml` `SUCCESS: 39 rules found`; `test rules deploy/monitoring/tests/alerts_unit_tests.yml` **SUCCESS** (39 firing expression/label/severity/annotation cases + healthy no-fire baseline); `check metrics --lint=none --extended` exit 0 (26 metrics); default `check metrics` exits 3 only for the two known `_ms` naming lints (`sample_age_ms`, `liveness_commit_age_ms`). |
+| Down/fault state | After SIGINT shutdown: aux `/metrics` rc=7/`http_code=000`; `healthcheck.sh --json` exit **2** status unhealthy (`process`, `transport`, `sql` critical); watcher writes `pgrust_healthcheck_exit_code 2`; after stopping exporter, Prometheus `up{job="pgrust"}=0`, `up{job="pgrust-aux"}=0`, expression `up{job="pgrust"} == 0` matches one series, `/api/v1/alerts` shows `PgrustInstanceDown` **pending** (shipped `for: 2m`; firing transition verified in promtool unit tests). |
+| Alert rules | All 39 alerts (including every critical rule) have promtool unit tests checking expressions, labels, severity and annotations; healthy baseline asserts no alerts fire for representative normal metrics. |
+
+### Config used by the live Prometheus drill
+
+```yaml
+global:
+  scrape_interval: 2s
+  scrape_timeout: 1500ms
+  evaluation_interval: 2s
+rule_files:
+  - /repo/deploy/monitoring/alerts.yml
+scrape_configs:
+  - job_name: pgrust-aux
+    honor_labels: true
+    scheme: https
+    metrics_path: /metrics
+    static_configs:
+      - targets: ['127.0.0.1:9432']
+    tls_config:
+      ca_file: /certs/ca.crt
+      cert_file: /certs/client.crt
+      key_file: /certs/client.key
+      server_name: localhost
+  - job_name: pgrust
+    static_configs:
+      - targets: ['127.0.0.1:19187']
+```
+
+`honor_labels: true` is recommended for the native aux job: with Prometheus's
+default `honor_labels: false`, the scraped `instance` label on
+`pgrust_instance_aux_identity_info` conflicts with Prometheus's target
+`instance` label and is stored as `exported_instance`. The `up` series still
+uses the target address with `honor_labels: true`. This setting and the
+Prometheus direct-scrape example are documented in `deploy/monitoring/README.md`
+§3.5 and `docs/runbooks/observability.md` §1.4.
+
+### Fixes applied
+
+- **`deploy/monitoring/healthcheck.sh` (real script bug):** process detection
+  via `pgrep -f -- "-D $DATA_DIR" | head -n1` could pick a root-owned
+  `su ... -D PGDATA` launcher wrapper when healthcheck ran as `postgres`;
+  `kill -0` then failed with EPERM and reported a false critical
+  `pid <wrapper> is not running` even though `SELECT 1` was healthy. Fixed by
+  scanning `pgrep` candidates for the first accessible non-zombie process whose
+  `comm` matches `--process-name` (or falling back safely when `ps` is
+  unavailable), with regression test
+  `HealthcheckProcessSelectionTests.test_skips_unusable_first_pgrep_candidate`
+  in `deploy/monitoring/tests/test_monitoring.py` (12 unittest tests pass).
+- **Docs/example config:** added `honor_labels: true` to the direct native aux
+  scrape example and documented Prometheus's reserved `instance` label
+  behavior. No SQL, alert expression, watcher, bridge, Cargo, or Rust source
+  changes were needed; no Rust bug was found.
+- **New tooling/tests:** `deploy/monitoring/live_observability_drill.sh`,
+  `deploy/monitoring/live_observability_check.sh`,
+  `deploy/monitoring/tests/alerts_unit_tests.yml`,
+  `scripts/ops/test_observability_live_drill.sh` (8 checks; wired into
+  `scripts/ci/verify-all.sh --lane script-dry-runs` together with the
+  `deploy/monitoring/tests` unittest suite).
+
+### Repository checks run for W178
+
+- `bash scripts/ops/test_observability_live_drill.sh` — **8 passed, 0 failed**
+- `python3 -m unittest discover -s deploy/monitoring/tests -p 'test_*.py' -v` —
+  **12 tests OK** (includes healthcheck process-selection regression)
+- `bash -n` + `shellcheck` on changed/new shell scripts — clean
+- `scripts/ci/verify-all.sh --lane script-dry-runs` — **PASS**
+- `scripts/ci/verify-all.sh --lane doc-paths` — **PASS**
+- `scripts/ci/verify-all.sh --lane security-ratchet` — **PASS**
+- `git diff --check` — clean
+
+### Remaining gaps
+
+- Only one disposable Linux aarch64 **primary** was exercised; real standby
+  replication metrics (`pgrust_replication_lag_seconds`,
+  `pgrust_wal_receiver_connected`), archiver failure values, and a live
+  two-node topology remain unvalidated locally (covered by synthetic promtool
+  rule tests only for expressions).
+- Watcher textfile metrics were validated directly and by promtool unit tests,
+  not scraped through an actual `node_exporter` textfile collector; alert
+  expressions for log/drill/healthcheck/watcher metrics are unit-tested with
+  synthetic series rather than fired end-to-end through Alertmanager. Live
+  Prometheus ingestion covered the native aux endpoint and the SQL exporter.
+- `PgrustInstanceDown` was observed live as `pending` (the shipped rule has
+  `for: 2m`); firing after 2m and `for` durations are verified in promtool
+  rule unit tests, not by waiting 2m in the drill or sending notifications.
+- No bundled dashboards/recording rules; optional `queries.sql` sections
+  (`pg_stat_statements`, memory broker views) were not run because they require
+  preload/on-demand setup.
+- `promtool check metrics` default lint still reports the two pre-existing
+  `_ms` metric-name warnings (unchanged contract names); `_ms` rename would be
+  a metrics-contract change.
+- Local Docker validation only (no hosted GitHub Actions run / x86_64); no
+  clean-host systemd/supervisor deployment or node_exporter runtime check.
