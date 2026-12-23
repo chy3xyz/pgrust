@@ -1272,3 +1272,53 @@ Details: `docs/production/soak-linux-results.md` (“W133 24h Linux soak
   security-ratchet}`, `git diff --check`. Remaining: first hosted dispatch of
   `soak-ci.yml`; clean 24h W139 completion/collection and 72h G3 soak still
   pending; 5m bounded lane does not establish long-term stability/memory gate.
+
+### Item 6 follow-up W142–W145 (2026-12-23)
+
+- **W142 sync-rep TLS/SCRAM + 2PC + high-load + CI:** `sync_replication_drill.sh
+  --tls-scram` (self-signed cert, hostssl/scram-sha-256/verify-full, hostnossl
+  rejected, TLS on clients/replicas/walsenders/promoted node, no secrets),
+  `twophase_sync` (paused standby blocks PREPARE TRANSACTION and COMMIT
+  PREPARED on SyncRep; dead standby boundary), `high_load_sync` (4x25=100
+  concurrent commits, all acked rows verified, 100 commits in 60-64 ms,
+  ~1.6k/s); live trust and TLS+SCRAM runs PASS (11 steps, cleanup LEFTOVER=0);
+  replication offline tests 23; `experimental-live-drills.yml` gets `sync-rep`
+  job + validator + dispatch input (hosted dispatch pending).
+- **W143 PITR objects/lifecycle:** self-PITR now exercises extension `intagg`,
+  large objects (`lo_create`/`lo_put`/`lo_get`, multi-page, post-target
+  excluded), long transactions (`abort`/`commit-before-target`/
+  `commit-after-target` via new `--long-transaction-sql`/
+  `--long-transaction-outcome`), tablespaces (`--relocate-tablespaces` with
+  `pg_basebackup -T` mapping); fresh W143 artifact live `self-pitr` PASS
+  4/0/0 (72 s), default gate PASS_WITH_SKIPS/exit 3, dry-run OK, offline tests
+  **71 cases**, no Rust fix needed.
+- **W144 archived columnar checksums:** `pg_checksums --check` adds
+  `--pgrc-archive DIR` and `--pgrc-spool DIR` (repeatable; auto-scans
+  `PGDATA/pg_pgrc_spool`), validates archived `.pgrc`/manifest/sidecars/
+  bankstats/sections/run files/runrev/rowid/segext/commit-pointer and spool
+  entries through `pgrc_format` CRC chains, skips non-columnar/staging files,
+  refuses v0.3, never mutates archive/spool in enable/disable; 39 tests;
+  live PASS default (994 files/2915 blocks/91 columnar/0 bad), archive 7 parts
+  + spool 7 entries PASS, corrupt/truncated/v0.3 negatives exit 1, disable/
+  enable round-trip preserves 91 pgrc + archive files.
+- **W145 soak CI hardening:** new `.github/workflows/soak-ci.yml` (weekly +
+  manual bounded soak, default 10m/1000 idle+64 active, 30m/1500 cap,
+  postgres:18 disposable container, report-only analyzer thresholds by default,
+  `enforce_thresholds` option, artifacts always uploaded, never a 24h/72h
+  replacement); `soak_ci_report.py` 6-case self-test, `soak_long.sh`/
+  `linux_container_soak.sh` interrupted/cleanup hardening, `test_soak_long.sh`
+  **101 checks**, wired into `script-dry-runs`; local Docker 5m 1000+64 run
+  PASS 0 errors/cadence gaps, 0.9888 MB/conn (short-window).
+- **W139 clean soak status:** still running (`w139-soak-24h-clean`, Up ~1h at
+  00:16Z; latest checkpoint elapsed 4500s pass=true **0.9739 MB/conn**, slope
+  -37 MB/h R² 0.03, 151 rows, 0 errors/timeouts/cancels; expected completion
+  2026-12-23T23:02Z; worktree w139-soak-clean kept for mount).
+- **Hosted final gate blocker:** GitHub Actions dispatch/push runs for commits
+  after c59b1b4758 were rejected/absent (`HTTP 422 Actions has been disabled
+  for this repository` from workflow_dispatch; repo permissions API still says
+  enabled=true). Last green hosted evidence remains CI/QG/Wasm/Release dry-run
+  on 3728868c12 (runs 51198664451, 51198760908, 51198766958, 51198755039) and
+  earlier experimental-live-drills run 51173102611; final W142-W145 tree still
+  passes local script-lint/script-dry-runs/doc-paths/security-ratchet, 71 PITR
+  tests, 23 replication tests, 39 pg_checksums tests, 101 soak tests. Hosted
+  rerun needs Actions re-enabled by repository owner/GitHub (external blocker).
