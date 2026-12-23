@@ -196,7 +196,11 @@ suite checks the string/numeric agreement.
   reporting; W147 adds optional read-only WAL-assisted binding
   (`--wal-dir=DIR`, repeatable) that scans `FILE_REF` records to require and
   verify every referenced archive/spool entry by name, length, and masked CRC
-  and to report missing referenced entries; see §6 item 10.
+  and to report missing referenced entries; W151 adds live manifest/generation
+  binding when a PGDATA pgrcolumnar table directory is scanned with
+  `--pgrc-archive`/`--wal-dir` (`CURRENT`/manifest/part/sidecar binding,
+  archive/spool-to-live-file binding, stale/missing/corrupt pointer and
+  unreferenced-extra-archive errors); see §6 item 10.
 - UTF8 is the only accepted server encoding in v0.4; non-UTF8 databases are
   refused at `CREATE DATABASE` and connect time
   (`docs/design/carve-ratifications.md:362-393`). A stock PG 18 data directory
@@ -791,6 +795,57 @@ General rules:
     without `--pgrc-archive` bound 7/7, and `--enable`/`--disable` with
     `--wal-dir` exited 1 with archive hashes unchanged. Evidence:
     `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w147-pgchecksums-wal/`.
+    W151 added live manifest/generation binding to `pg_checksums --check`
+    without new options: when a PGDATA pgrcolumnar table directory is scanned
+    together with `--pgrc-archive` or `--wal-dir`, `--check` validates that
+    table directory's `CURRENT` commit pointer, manifest generation chain and
+    part/sidecar references read-only: `CURRENT` must exist/decode and name
+    the newest `manifest-<gen>.pgrcm` present (missing, stale or corrupted
+    commit pointer/manifest errors); every manifest present must reference
+    existing `part-<n>.pgrc` files whose length, footer offset, rows,
+    granule/band geometry, grain, schema fingerprint and `(spc, db,
+    relfilenumber)` agree with the part header/footer; manifest DV
+    `(dv_gen, dv_len, dv_crc)` triples must match the DV sidecar payload;
+    every live part must be referenced by a manifest present; bankstats,
+    sections, stats runs and run reverses must tie to a manifest/generation
+    or its extension references. Every archived/spooled columnar file that
+    validates must then bind to a live table file and the manifest chain:
+    parts bind by identity/geometry plus publish-patch-aware content
+    comparison (allowing pre-publish `part_no = 0` header/footer images, i.e.
+    archive rename/publish patch consistency), other files bind by exact
+    content plus filename/manifest reference, and unreferenced/extra columnar
+    archive/spool files (for example a valid part for a table with no live
+    directory) are errors (non-columnar archive files stay ignored; a
+    duplicate copy of a referenced live file binds as redundant). With
+    `--wal-dir`, each `FILE_REF` is also bound to a live file in the table
+    directory named by its `(spc, db, relnumber)` using the record's
+    publish-time masks, and that live file must be referenced by the manifest
+    chain. Summary adds `Columnar table manifest bindings`, `Columnar archive
+    manifest bindings`, and `Bad columnar manifest bindings` when binding is
+    active; any binding error logs a clear per-table/per-file error and exits
+    1. Without PGDATA pgrcolumnar table directories (or without
+    `--pgrc-archive`/`--wal-dir`) W144/W147 standalone behavior is unchanged.
+    Archived `.partial` WAL segments remain ignored by `--wal-dir` (not
+    scanned; a directory containing only `.partial`/non-segment files is
+    cleanly rejected as having no WAL segment). W151 live validation on the
+    W128 Linux arm64 artifact (release `pg_checksums`): clean reference-table
+    cluster with 7 archived `.pgrc` files + 7 `FILE_REF` records PASSed with
+    `table manifest bindings: 1`, `archive manifest bindings: 7`, WAL
+    `7/7` bound and 0 bad (verbose logged all 7 archive and 7 WAL bindings),
+    live spool+WAL without archive PASSed with `7/7` archive/WAL bindings,
+    missing CURRENT, corrupt CURRENT, stale CURRENT (newer `manifest-7`),
+    missing `manifest-6`, swapped `manifest-5`/`manifest-6`, swapped live
+    `part-0`/`part-1`, and a valid unreferenced extra archive part for a
+    nonexistent table (rel 999999) each exited 1 with clear errors
+    (`Bad columnar manifest bindings`/`Bad columnar WAL references`), ignored
+    `.partial`/`.history`/`.backup` files did not affect the clean pass, and
+    `--enable`/`--disable` with `--wal-dir` still exited 1 with archive
+    SHA-256 unchanged. Evidence:
+    `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w151-pgchecksums-manifest/`.
+    Limits: no repair, full column decode, streaming validation, WAL replay,
+    or `.partial` segment scanning; archive/spool files for dropped/retired
+    tables or no-longer-held generations fail the live manifest binding by
+    design; `--wal-dir` still ignores segments not provided.
     W124 live validation on the W109 Linux
     arm64 artifact with rebuilt tools: fresh `initdb` `pg_checksums --check`
     PASS (950 files, 2875 blocks, 0 bad, checksum version 1); after starting

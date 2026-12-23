@@ -342,9 +342,53 @@ verify. It is not a verification pass.
   without archive bound 7/7, and `--enable`/`--disable` with `--wal-dir`
   exited 1 with archive SHA-256 unchanged. Remaining limits: WAL-assisted
   binding verifies file identity/availability, not full WAL replay, semantic
-  WAL record validation, live table-manifest binding, `.partial` segment
-  scanning, inference of references from absent WAL segments, repair, or full
-  column decode/streaming.
+  WAL record validation, `.partial` segment scanning, inference of references
+  from absent WAL segments, repair, or full column decode/streaming.
+- W151 update: closed the W147 live table-manifest binding gap with read-only
+  manifest/generation binding in `pg_checksums --check` (no new options; active
+  when a PGDATA pgrcolumnar table dir is scanned with `--pgrc-archive` or
+  `--wal-dir`, preserving W144/W147 standalone behavior otherwise). Table
+  binding requires `CURRENT` to exist/decode and name the newest
+  `manifest-<gen>.pgrcm` present (missing, stale or corrupt commit pointer/
+  manifest errors), validates every manifest present against live
+  `part-<n>.pgrc` files (filename, length, footer offset, rows, granule/band
+  geometry, grain, schema fingerprint, `(spc, db, relfilenumber)`), checks DV
+  `(dv_gen, dv_len, dv_crc)` payload binding, requires every live part to be
+  referenced, and ties bankstats/sections/stats runs/run reverses to manifests
+  and extension references. Every validated archived/spooled columnar file
+  must bind to a live table file and manifest chain (parts by identity/
+  geometry plus publish-patch-aware header/footer comparison allowing
+  pre-publish `part_no = 0`; other files exact content + filename/manifest
+  reference; unreferenced extra columnar archive parts fail while non-columnar
+  archive files stay ignored and duplicate copies of referenced live content
+  bind as redundant); WAL `FILE_REF`s are additionally bound to a live file in
+  the referenced table directory using the record masks and must be
+  referenced by the manifest chain. Summary adds `Columnar table manifest
+  bindings`, `Columnar archive manifest bindings`, and `Bad columnar manifest
+  bindings`; errors are per-table/per-file and exit 1. Synthetic tests cover
+  clean archive+WAL and spool+WAL binding, missing/corrupt/stale CURRENT,
+  missing/corrupt manifest, swapped manifest/part, unreferenced extra archive
+  part, WAL reference table-dir mismatch, and pre-publish part patch
+  consistency. Live validation on the W128 Linux arm64 artifact (release
+  `pg_checksums`, script/evidence in
+  `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w151-pgchecksums-manifest/`):
+  clean reference-table cluster with 7 archived `.pgrc` files and 7 `FILE_REF`
+  records PASSed (966 files/2886 blocks/14 columnar files/7 archive files,
+  table manifest bindings 1, archive manifest bindings 7, WAL references 7
+  bound 7 missing 0, bad manifest/WAL refs 0, verbose logged all 7 archive and
+  7 WAL bindings), live spool+WAL without archive PASSed (7/7), ignored
+  `.partial`/`.history`/`.backup` files did not affect the clean pass, missing
+  CURRENT, corrupt CURRENT, stale CURRENT (manifest-7 present), missing
+  manifest-6, swapped manifest-5/6, swapped live part-0/part-1, and a valid
+  unreferenced extra archive part for nonexistent rel 999999 each exited 1
+  with clear binding errors (`Bad columnar manifest bindings`/`Bad columnar
+  WAL references`), and `--enable`/`--disable` with `--wal-dir` exited 1 with
+  archive SHA-256 unchanged. Remaining limits: no repair, no full column
+  decode, no streaming validation, no WAL replay; archived `.partial` WAL
+  segments remain ignored by `--wal-dir` (a directory with only `.partial`
+  files is cleanly rejected as having no WAL segment); archive/spool entries
+  for dropped/retired tables or no-longer-held generations fail the strict
+  live manifest binding by design; WAL segments not provided are not inferred.
 - W124 update: fixed two offline-tool correctness gaps and re-ran the W120 live
   Linux validation with rebuilt workspace binaries on the W109 arm64 artifact:
   `pg_checksums` now skips pgrust `pgrcolumnar` per-table directories

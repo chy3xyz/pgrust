@@ -34,6 +34,7 @@
 //! - No unsafe code or libc calls are used; OS error text is derived from
 //!   `std::io::Error` with Rust's ` (os error N)` suffix removed.
 
+mod binding;
 mod columnar;
 mod wal;
 
@@ -91,6 +92,10 @@ struct Stats {
     wal_refs_missing: i64,
     bad_wal_refs: i64,
     saw_wal: bool,
+    manifest_table_bindings: i64,
+    archive_manifest_bindings: i64,
+    bad_manifest_bindings: i64,
+    saw_manifest_binding: bool,
     total_size: i64,
     current_size: i64,
     last_progress_report: i64,
@@ -103,6 +108,8 @@ struct Context {
     verbose: bool,
     data_checksum_version: u32,
     stats: Stats,
+    manifest_binding_requested: bool,
+    tables: Vec<binding::TableBinding>,
 }
 
 struct ParsedOptions {
@@ -852,6 +859,24 @@ fn scan_pgrc_archive_dir(ctx: &mut Context, dir_path: &str, sizeonly: bool) -> i
                         "columnar archive file \"{path}\" verified ({kind})"
                     ));
                 }
+                if ctx.stats.saw_manifest_binding {
+                    match binding::bind_archived_to_tables(&ctx.tables, kind, &bytes) {
+                        Ok(desc) => {
+                            ctx.stats.archive_manifest_bindings += 1;
+                            if ctx.verbose {
+                                log_info(&format!(
+                                    "columnar archive file \"{path}\" bound to {desc}"
+                                ));
+                            }
+                        }
+                        Err(msg) => {
+                            ctx.stats.bad_manifest_bindings += 1;
+                            log_error(&format!(
+                                "columnar archive file \"{path}\" is not bound to the live manifest generation chain: {msg}"
+                            ));
+                        }
+                    }
+                }
             }
             Ok(columnar::FileCheck::Skipped(reason)) => {
                 ctx.stats.archive_files_skipped += 1;
@@ -987,6 +1012,24 @@ fn scan_pgrc_spool_dir(ctx: &mut Context, dir_path: &str, sizeonly: bool) -> i64
                 ctx.stats.archive_files_scanned += 1;
                 if ctx.verbose {
                     log_info(&format!("columnar spool file \"{path}\" verified ({kind})"));
+                }
+                if ctx.stats.saw_manifest_binding {
+                    match binding::bind_archived_to_tables(&ctx.tables, kind, &bytes) {
+                        Ok(desc) => {
+                            ctx.stats.archive_manifest_bindings += 1;
+                            if ctx.verbose {
+                                log_info(&format!(
+                                    "columnar spool file \"{path}\" bound to {desc}"
+                                ));
+                            }
+                        }
+                        Err(msg) => {
+                            ctx.stats.bad_manifest_bindings += 1;
+                            log_error(&format!(
+                                "columnar spool file \"{path}\" is not bound to the live manifest generation chain: {msg}"
+                            ));
+                        }
+                    }
                 }
             }
             Ok(columnar::FileCheck::Skipped(reason)) => {
@@ -1138,9 +1181,13 @@ fn bind_wal_references(
         }
 
         let mut any_bad = false;
+        let mut verified_path: Option<String> = None;
         for (kind, path) in &sources {
             match wal::verify_reference_file(path, reference) {
                 Ok(()) => {
+                    if verified_path.is_none() {
+                        verified_path = Some(path.clone());
+                    }
                     if ctx.verbose {
                         log_info(&format!(
                             "columnar WAL reference at LSN {} bound to {kind} \"{path}\" ({})",
@@ -1203,6 +1250,45 @@ fn bind_wal_references(
             }
             continue;
         }
+        if ctx.stats.saw_manifest_binding {
+            let Some(path) = verified_path.as_deref() else {
+                ctx.stats.bad_wal_refs += 1;
+                log_error(&format!(
+                    "columnar WAL reference at LSN {lsn_text} has no verified archive/spool file to bind to the live manifest generation chain"
+                ));
+                continue;
+            };
+            let bytes = match std::fs::read(path) {
+                Ok(b) => b,
+                Err(e) => {
+                    ctx.stats.bad_wal_refs += 1;
+                    log_error(&format!(
+                        "columnar WAL reference at LSN {lsn_text}: could not re-read verified file \"{path}\" for manifest binding: {}",
+                        os_error(&e)
+                    ));
+                    continue;
+                }
+            };
+            match binding::bind_wal_reference_to_tables(&ctx.tables, reference, &bytes) {
+                Ok(desc) => {
+                    if ctx.verbose {
+                        log_info(&format!(
+                            "columnar WAL reference at LSN {} bound to live manifest chain: {desc}",
+                            lsn_text
+                        ));
+                    }
+                }
+                Err(msg) => {
+                    ctx.stats.bad_wal_refs += 1;
+                    log_error(&format!(
+                        "columnar WAL reference at LSN {lsn_text} (timeline {}) for {} is not bound to the live manifest generation chain: {msg}",
+                        reference.timeline,
+                        reference.identity_text()
+                    ));
+                    continue;
+                }
+            }
+        }
         ctx.stats.wal_refs_bound += 1;
     }
 }
@@ -1211,7 +1297,12 @@ fn bind_wal_references(
 /// for the --progress total pass). Called only for `--check`; never opens
 /// files for write. Files are visited in name order so manifests are parsed
 /// before the sections/stats-run files that bind to them.
-fn scan_pgrcolumnar_directory(ctx: &mut Context, dir_path: &str, sizeonly: bool) -> i64 {
+fn scan_pgrcolumnar_directory(
+    ctx: &mut Context,
+    dir_path: &str,
+    relfilenumber: u64,
+    sizeonly: bool,
+) -> i64 {
     let entries = match std::fs::read_dir(dir_path) {
         Ok(d) => d,
         Err(e) => pg_fatal(&format!(
@@ -1263,6 +1354,7 @@ fn scan_pgrcolumnar_directory(ctx: &mut Context, dir_path: &str, sizeonly: bool)
         let len = bytes.len() as i64;
         ctx.stats.current_size += len;
         total += len;
+        state.record_file(&name, &bytes);
         match columnar::validate_file(&mut state, dir_path, &name, &bytes) {
             Ok(columnar::FileCheck::Verified(kind)) => {
                 ctx.stats.columnar_files_scanned += 1;
@@ -1286,6 +1378,33 @@ fn scan_pgrcolumnar_directory(ctx: &mut Context, dir_path: &str, sizeonly: bool)
         }
         if ctx.showprogress {
             progress_report(&mut ctx.stats, false);
+        }
+    }
+    if ctx.manifest_binding_requested {
+        ctx.stats.saw_manifest_binding = true;
+        match binding::validate_table_binding(&state, dir_path, relfilenumber) {
+            Ok(table) => {
+                ctx.stats.manifest_table_bindings += 1;
+                if ctx.verbose {
+                    log_info(&format!(
+                        "columnar table directory \"{dir_path}\" bound to CURRENT manifest-{} ({} parts, {} manifests)",
+                        table.current.gen,
+                        table.manifests
+                            .get(&table.current.gen)
+                            .map_or(0, |(m, _)| m.parts.len()),
+                        table.manifests.len()
+                    ));
+                }
+                ctx.tables.push(table);
+            }
+            Err(errors) => {
+                for msg in errors {
+                    ctx.stats.bad_manifest_bindings += 1;
+                    log_error(&format!(
+                        "columnar table directory \"{dir_path}\" failed manifest binding: {msg}"
+                    ));
+                }
+            }
         }
     }
     total
@@ -1378,7 +1497,7 @@ fn scan_directory(ctx: &mut Context, basedir: &str, subdir: &str, sizeonly: bool
                 };
                 if ctx.mode == Mode::Check && selected {
                     ctx.stats.saw_columnar = true;
-                    dirsize += scan_pgrcolumnar_directory(ctx, &fn_path, sizeonly);
+                    dirsize += scan_pgrcolumnar_directory(ctx, &fn_path, relfilenumber, sizeonly);
                 }
                 continue;
             }
@@ -1616,11 +1735,15 @@ fn main() {
         verbose: opt.verbose,
         data_checksum_version: cf.data_checksum_version,
         stats: Stats::default(),
+        manifest_binding_requested: false,
+        tables: Vec::new(),
     };
 
     let pgrc_archives = opt.pgrc_archives;
     let mut pgrc_spools = opt.pgrc_spools;
     let wal_dirs = opt.wal_dirs;
+    ctx.manifest_binding_requested =
+        ctx.mode == Mode::Check && (!pgrc_archives.is_empty() || !wal_dirs.is_empty());
     if ctx.mode == Mode::Check {
         let default_spool = format!("{datadir}/{SPOOL_DIR}");
         if std::path::Path::new(&default_spool).is_dir() {
@@ -1703,6 +1826,16 @@ fn main() {
                 ctx.stats.archive_files_skipped
             );
         }
+        if ctx.stats.saw_manifest_binding {
+            println!(
+                "Columnar table manifest bindings: {}",
+                ctx.stats.manifest_table_bindings
+            );
+            println!(
+                "Columnar archive manifest bindings: {}",
+                ctx.stats.archive_manifest_bindings
+            );
+        }
         if ctx.stats.saw_wal {
             println!("Columnar WAL references: {}", ctx.stats.wal_refs);
             println!(
@@ -1722,6 +1855,12 @@ fn main() {
             if ctx.stats.saw_archive {
                 println!("Bad columnar archive files: {}", ctx.stats.bad_archive);
             }
+            if ctx.stats.saw_manifest_binding {
+                println!(
+                    "Bad columnar manifest bindings: {}",
+                    ctx.stats.bad_manifest_bindings
+                );
+            }
             if ctx.stats.saw_wal {
                 println!("Bad columnar WAL references: {}", ctx.stats.bad_wal_refs);
             }
@@ -1730,6 +1869,7 @@ fn main() {
                 || ctx.stats.bad_columnar > 0
                 || ctx.stats.bad_archive > 0
                 || ctx.stats.bad_wal_refs > 0
+                || ctx.stats.bad_manifest_bindings > 0
                 || ctx.stats.wal_refs_missing > 0
             {
                 std::process::exit(1);
