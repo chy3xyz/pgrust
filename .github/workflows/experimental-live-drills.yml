@@ -6,7 +6,11 @@ name: Experimental live pgrust drills
 # Weekly + manual workflow that wires the gated experimental pgrust live
 # drills that live-smoke.yml intentionally leaves out:
 #   - self-pitr: experimental pgrust source -> pgrust target self-restore PITR
-#     (--modes self-pitr --experimental-pgrust-pitr; W111/W116/W119/W126)
+#     (--modes self-pitr --experimental-pgrust-pitr; W111/W116/W119/W126);
+#     W153 builds the shared fast-profile artifact with --features
+#     main_main/full and runs self-pitr with --require-library-extensions so
+#     pgcrypto/hstore/uuid-ossp library-backed extension PITR must execute
+#     (fail-closed if the artifact lacks contrib runtime builtins)
 #   - replication: offline scripts/replication/test_replication_drills.sh plus
 #     physical failover with --replica-flavor pgrust --experimental-pgrust-promote
 #     --tls-scram (W125/W127), and a separate gated-default exit-3 check
@@ -84,7 +88,7 @@ env:
 
 jobs:
   build-artifact:
-    name: build fast-profile artifact (binaries + share tree)
+    name: build full-feature fast-profile artifact (binaries + share tree)
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     steps:
@@ -114,16 +118,19 @@ jobs:
           bash -n scripts/replication/test_replication_drills.sh
           python3 -m py_compile scripts/ci/experimental_report.py
 
-      - name: Build pgrust binaries (fast-profile, default features)
+      - name: Build pgrust binaries (fast-profile, --features main_main/full)
         shell: bash
         run: |
           set -euo pipefail
-          # Same fast-profile/default-features build as live-smoke.yml, plus
-          # the read-only pg_controldata / pg_checksums / pg_waldump CLIs so
-          # the experimental artifact carries the documented tool set.
+          # Full-feature fast-profile build (W153): --features main_main/full
+          # enables contrib runtime builtins (pgcrypto/hstore/uuid-ossp, ...)
+          # required by self-PITR library-backed extension coverage; also
+          # include the read-only pg_controldata / pg_checksums / pg_waldump
+          # CLIs so the experimental artifact carries the documented tool set.
           cargo build --locked --profile fast-profile \
             -p main_main -p initdb -p psql \
-            -p pg_controldata_cli -p pg_checksums_cli -p pg_waldump_cli
+            -p pg_controldata_cli -p pg_checksums_cli -p pg_waldump_cli \
+            --features main_main/full
 
       - name: Stage artifact (binaries + staged share tree)
         shell: bash
@@ -138,6 +145,11 @@ jobs:
             cp "$built/$bin" "$stage/$bin"
           done
           test -f "$built/share/postgres.bki"
+          # Fail closed if the full-feature build did not stage the extension
+          # controls required by self-PITR --require-library-extensions.
+          for ext in pgcrypto hstore uuid-ossp intagg; do
+            test -f "$built/share/extension/$ext.control"
+          done
           cp -a "$built/share" "$stage/share"
           "$stage/postgres" --version
           "$stage/initdb" --version
@@ -147,11 +159,14 @@ jobs:
           "$stage/pg_waldump" --version
           test -f "$stage/share/postgres.bki"
           test -d "$stage/share/timezone"
+          for ext in pgcrypto hstore uuid-ossp intagg; do
+            test -f "$stage/share/extension/$ext.control"
+          done
           chmod -R a+rX "$stage"
           chmod a+rx "$stage/postgres" "$stage/initdb" "$stage/psql" \
             "$stage/pg_controldata" "$stage/pg_checksums" "$stage/pg_waldump"
 
-      - name: Upload fast-profile artifact
+      - name: Upload fast-profile full-feature artifact
         uses: actions/upload-artifact@v4
         with:
           name: pgrust-fast-profile-experimental
@@ -257,7 +272,7 @@ jobs:
           python3 scripts/ci/experimental_report.py self-pitr-gate \
             "$out/self-pitr-gate.json" | tee -a "$GITHUB_STEP_SUMMARY"
 
-      - name: Run experimental self-PITR drill (explicit --experimental-pgrust-pitr)
+      - name: Run experimental self-PITR drill (explicit --experimental-pgrust-pitr --require-library-extensions)
         shell: bash
         run: |
           set -euo pipefail
@@ -280,6 +295,7 @@ jobs:
             --pg-bin /usr/lib/postgresql/18/bin \
             --modes self-pitr \
             --experimental-pgrust-pitr \
+            --require-library-extensions \
             --timeout 60 \
             --report /out/self-pitr-report.md \
             --json-report /out/self-pitr-report.json

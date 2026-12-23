@@ -784,7 +784,9 @@ Gating and SKIP behavior:
   `uuid_generate_v5` checks). On a non-full artifact this scenario records an
   explicit SKIP detail with the exact `could not access file` error; pass
   `--require-library-extensions` (requires `--experimental-pgrust-pitr`) to
-  make missing contrib runtime a hard FAIL; (9) a large-object scenario
+  make missing contrib runtime a hard FAIL (W153 wires the experimental
+  workflow's artifact to `--features main_main/full` and passes this flag);
+  (9) a large-object scenario
   (`lo_create`/`lo_put`/`lo_get`/`lo_from_bytea`, multi-page pre-backup bytes,
   post-backup append and new LO, post-target LO excluded, references table and
   `pg_largeobject_metadata` verified); (10) long-running transaction scenarios:
@@ -821,7 +823,7 @@ Gating and SKIP behavior:
   cases, `--relocate-tablespaces` conflict/dry-run mapping, long-transaction
   gating/outcome/conflict/dry-run validation, `--verify-extension`
   validation/dry-run cases, and unsupported flags. W116, W119, W126, W141,
-  W143 and W146 live results are recorded in
+  W143, W146, W149 and W153 live results are recorded in
   `docs/production/pitr-pgrust-live-results.md`.
 
 ### 5.3 pgrust-specific PITR path is gated
@@ -872,8 +874,13 @@ Both the pgrust source and pgrust target paths are gated:
   missing-generation check unwired at that time; W149 wired the publish
   producer (`XLOG_SMGR_TABLE_DIR_GEN` + `WALGEN`) and catalog loader, and
   live-validated preserve/rebuild plus removed/truncated/missing-generation/
-  removed-part negatives on a fresh fast-profile artifact (still experimental,
-  not production PITR). See `docs/production/pitr-pgrust-live-results.md`. These are experimental
+  removed-part negatives on a fresh fast-profile artifact; W153 reran the
+  full-feature library-extension self-PITR with `--require-library-extensions`
+  on a fresh current `main_main/full` artifact built from W149+ code (WALGEN
+  stamps present in source/basebackups and columnar PITR recovered them) and
+  wired the experimental workflow to build/use that full-feature artifact with
+  the fail-closed flag (still experimental, not production PITR). See
+  `docs/production/pitr-pgrust-live-results.md`. These are experimental
   small-scale results, not production PITR evidence.
 - If the source reports a pgrust server version while `--source-flavor native`
   is selected, the script refuses to proceed. Point at a native PostgreSQL 18
@@ -889,10 +896,11 @@ native PostgreSQL 18 as source of truth), run PITR drills against the native
 PostgreSQL 18 primary. Do not claim production pgrust PITR or self-restore
 capability based on the experimental cross-check/self-restore drills; larger
 scale, other/`shared_preload_libraries` extensions (for example `pg_cron`/
-`pg_stat_statements`), high-volume/MVCC/columnar workloads, WALGEN-stamp
-missing-generation checks (unwired mechanism in this tree), fsync/power loss,
-offsite/encryption, archive retention/backlog monitoring, supported native
-tooling, and scheduled CI drills remain open. The `self-pitr` harness mode
+`pg_stat_statements`), high-volume/MVCC/columnar workloads, WALGEN
+hot-standby/streaming-failover/multi-table/DDL/power-loss/scale validation,
+fsync/power loss, offsite/encryption, archive retention/backlog monitoring,
+supported native tooling, and hosted CI execution (Actions disabled; local
+workflow validation only) remain open. The `self-pitr` harness mode
 covers small-table heap time/LSN, a small concurrent-writer window, a small
 `pgrcolumnar` DML/flush/compaction table, a small extra database with
 schema/sequence and DDL during/after backup, a small `pgrcolumnar` by-reference
@@ -1180,10 +1188,14 @@ Rules for every branch:
   tablespace scenario, live-passing on a fresh W143 fast-profile artifact; W146
   added library-backed extension PITR (`pgcrypto`/`hstore`/`uuid-ossp`) with
   `--verify-extension`/`--require-library-extensions`, live-passing on a fresh
-  `main_main/full` fast-profile artifact (`docs/production/pitr-pgrust-live-results.md`).
-  Those remain experimental small-scale runs, not production PITR readiness or
-  scale/other-extension/high-volume-MVCC/WALGEN-hot-standby-or-scale/fsync/
-  offsite validation, and the mode is not wired into the weekly CI job.
+  `main_main/full` fast-profile artifact; W153 reran it with
+  `--require-library-extensions` on a fresh current W149+ (WALGEN) full-feature
+  artifact and wired the experimental workflow to build/use that full-feature
+  artifact with the fail-closed flag
+  (`docs/production/pitr-pgrust-live-results.md`). Those remain experimental
+  small-scale runs, not production PITR readiness or scale/other-extension/
+  high-volume-MVCC/WALGEN-hot-standby-or-scale/fsync/offsite validation, and
+  hosted CI execution remains blocked/pending (Actions disabled).
   pgrust v0.4-beta is not recommended as a production primary; keep native
   PostgreSQL 18 as source of truth for data you cannot afford to lose.
 - **Logical dump/restore compatibility caveats.** `restore_drill.sh` targets a
