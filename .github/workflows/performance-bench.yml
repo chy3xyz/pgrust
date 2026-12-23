@@ -1,0 +1,273 @@
+name: Performance benchmark gate (bounded smoke)
+
+# Bounded, reproducible pgrust benchmark gate (W189).
+#
+# This workflow is NOT ClickBench / TPC-H / TPC-DS / TPC-C and NOT a production
+# SLA. It builds a fast-profile Linux artifact from this checkout, runs the
+# deterministic synthetic analytics fixture (200,000 events + 2,000 tenants;
+# 8 queries on pgrcolumnar and heap) plus official pgbench tpcb-like OLTP
+# (scale 1, 1 client, 1 thread) inside a digest-pinned, network-disabled,
+# non-root postgres:18 container via scripts/bench/bench_gate.sh, verifies
+# exact query result checksums/row counts and raw timed outputs, and uploads
+# the report + raw logs.
+#
+# Fail-closed policy:
+#   - Any missing/erroring workload, query digest/row/timed-output mismatch,
+#     client error, failed transaction, malformed/missing required baseline,
+#     artifact/image/options error, or timeout fails the job.
+#   - The checked-in benchmarks/baselines/linux-arm64-smoke.json is local
+#     Observed reference evidence from a shared arm64 host, not a universal
+#     threshold. On this workflow's Ubuntu x86_64 runner the baseline is still
+#     validated (format/checksums) but performance comparison is reported as
+#     incomparable/skipped unless a matching arm64 self-hosted runner is used.
+#   - Performance regression enforcement is report-only by default; set
+#     enforce_regression=true only on a dedicated pinned runner after review.
+#
+# Triggers: weekly Sunday 05:47 UTC (offset from nightly 03:17, macos 03:47,
+# live-smoke 04:17, experimental-live-drills 04:37, soak-ci 04:47) plus
+# workflow_dispatch. Inputs are bounded/validated before running. No secrets
+# used. Hosted GitHub Actions dispatch remains pending (Actions disabled in
+# this environment); local validation only. See docs/production/
+# performance-gates.md and benchmark-baseline-results.md (W189 addendum).
+
+on:
+  schedule:
+    # Sunday 05:47 UTC weekly.
+    - cron: "47 5 * * 0"
+  workflow_dispatch:
+    inputs:
+      iterations:
+        description: "Timed repetitions per query/workload (1..10; default 5)"
+        required: false
+        default: "5"
+        type: string
+      warmup:
+        description: "Untimed warmups per query/workload (0..5; default 2)"
+        required: false
+        default: "2"
+        type: string
+      transactions:
+        description: "pgbench transactions per client per run (100..2000; default 500)"
+        required: false
+        default: "500"
+        type: string
+      duration_seconds:
+        description: "Bounded container timeout seconds (30..600; default 300)"
+        required: false
+        default: "300"
+        type: string
+      enforce_regression:
+        description: "Fail on confirmed non-noisy comparable regression (default false: report-only)"
+        required: false
+        default: false
+        type: boolean
+
+concurrency:
+  group: performance-bench-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  bench-offline:
+    name: benchmark gate offline tests (no Docker/PostgreSQL)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Validate bench scripts syntax and shellcheck
+        shell: bash
+        run: |
+          set -euo pipefail
+          for f in scripts/bench/*.sh; do bash -n "$f"; done
+          shellcheck scripts/bench/*.sh
+          PYTHONPYCACHEPREFIX="$(mktemp -d)" python3 -m py_compile scripts/bench/*.py
+
+      - name: Run bench_gate --check and --dry-run (no Docker contacted)
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash scripts/bench/bench_gate.sh --check
+          out="$(bash scripts/bench/bench_gate.sh --dry-run)"
+          printf '%s\n' "$out"
+          grep -q -- '--network none' <<< "$out"
+          grep -q -- '--user postgres' <<< "$out"
+          grep -q -- 'no files written' <<< "$out"
+
+      - name: Run bench gate offline self-tests (fixtures/stubs)
+        shell: bash
+        run: |
+          set -euo pipefail
+          out="$(bash scripts/bench/test_bench_gate.sh 2>&1)"
+          printf '%s\n' "$out"
+          grep -Eq '^test_bench_gate.sh: [0-9]+ passed, 0 failed$' <<< "$out"
+
+  build-artifact:
+    name: build fast-profile artifact (binaries + share tree)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@1.96.0
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: performance-bench
+
+      - name: System dependencies (build-essential, pkg-config, libre2-dev, system OpenSSL)
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential pkg-config libre2-dev libssl-dev
+
+      - name: Build pgrust binaries (fast-profile, default features)
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo build --locked --profile fast-profile -p main_main -p initdb -p psql
+          ls -l target/fast-profile/postgres target/fast-profile/initdb target/fast-profile/psql
+          test -f target/fast-profile/share/postgres.bki
+
+      - name: Stage artifact (bin/ + share/ layout expected by bench_gate.sh)
+        shell: bash
+        run: |
+          set -euo pipefail
+          built="target/fast-profile"
+          stage="$RUNNER_TEMP/pgrust-bench-artifact"
+          rm -rf "$stage"
+          mkdir -p "$stage/bin"
+          for bin in postgres initdb psql; do
+            test -x "$built/$bin"
+            cp "$built/$bin" "$stage/bin/$bin"
+          done
+          test -f "$built/share/postgres.bki"
+          cp -a "$built/share" "$stage/bin/share"
+          "$stage/bin/postgres" --version
+          "$stage/bin/initdb" --version
+          "$stage/bin/psql" --version
+          test -f "$stage/bin/share/postgres.bki"
+          test -d "$stage/bin/share/timezone"
+          (cd "$stage/bin" && sha256sum postgres initdb psql > SHA256SUMS)
+          chmod -R a+rX "$stage"
+          chmod a+rx "$stage/bin/postgres" "$stage/bin/initdb" "$stage/bin/psql"
+          cat > "$stage/BUILD_INFO.json" <<EOF
+          {"schema_version":1,"name":"pgrust","version":"0.4-beta","commit":"${GITHUB_SHA}","target":"x86_64-unknown-linux-gnu","profile":"fast-profile","features":"default","dirty":false,"workflow":"performance-bench"}
+          EOF
+          chmod a+r "$stage/BUILD_INFO.json"
+
+      - name: Upload fast-profile artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: pgrust-bench-artifact
+          path: ${{ runner.temp }}/pgrust-bench-artifact
+          if-no-files-found: error
+          retention-days: 7
+
+  benchmark:
+    name: bounded benchmark gate (synthetic analytics + pgbench OLTP, NOT ClickBench)
+    needs: build-artifact
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      BENCH_ITERATIONS: ${{ github.event.inputs.iterations || '5' }}
+      BENCH_WARMUP: ${{ github.event.inputs.warmup || '2' }}
+      BENCH_TRANSACTIONS: ${{ github.event.inputs.transactions || '500' }}
+      BENCH_DURATION_SECONDS: ${{ github.event.inputs.duration_seconds || '300' }}
+      BENCH_ENFORCE_REGRESSION: ${{ github.event.inputs.enforce_regression || 'false' }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: pgrust-bench-artifact
+          path: ${{ runner.temp }}/pgrust-bench-artifact
+
+      - name: Validate bounded inputs and prepare artifact/evidence dirs
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import os
+          import sys
+
+          def fail(msg):
+              print(f"ERROR: {msg}", file=sys.stderr)
+              sys.exit(1)
+
+          try:
+              iterations = int(os.environ["BENCH_ITERATIONS"])
+              warmup = int(os.environ["BENCH_WARMUP"])
+              transactions = int(os.environ["BENCH_TRANSACTIONS"])
+              duration = int(os.environ["BENCH_DURATION_SECONDS"])
+          except ValueError as exc:
+              fail(f"numeric inputs required: {exc}")
+          if not 1 <= iterations <= 10:
+              fail(f"iterations must be 1..10, got {iterations}")
+          if not 0 <= warmup <= 5:
+              fail(f"warmup must be 0..5, got {warmup}")
+          if not 100 <= transactions <= 2000:
+              fail(f"transactions must be 100..2000, got {transactions}")
+          if not 30 <= duration <= 600:
+              fail(f"duration_seconds must be 30..600, got {duration}")
+          enforce = os.environ["BENCH_ENFORCE_REGRESSION"].strip().lower()
+          if enforce not in ("true", "false", "1", "0", "yes", "no"):
+              fail(f"enforce_regression must be boolean-like, got {enforce!r}")
+          print(f"validated: iterations={iterations} warmup={warmup} "
+                f"transactions={transactions} duration={duration}s enforce={enforce}")
+          PY
+          art="$RUNNER_TEMP/pgrust-bench-artifact"
+          test -x "$art/bin/postgres" || { ls -la "$art"; exit 1; }
+          test -x "$art/bin/initdb"
+          test -x "$art/bin/psql"
+          test -f "$art/bin/share/postgres.bki"
+          chmod -R a+rX "$art"
+          chmod a+rx "$art/bin/postgres" "$art/bin/initdb" "$art/bin/psql"
+          rm -rf "$RUNNER_TEMP/bench-evidence"
+          mkdir -p "$RUNNER_TEMP/bench-evidence"
+          image="postgres@sha256:5bf055c7e002b432aea71501b03b09c53097f68e4456a87529efb48637fae579"
+          docker pull "$image"
+
+      - name: Run bounded benchmark gate in digest-pinned container
+        shell: bash
+        run: |
+          set -euo pipefail
+          enforce=()
+          case "$(printf '%s' "$BENCH_ENFORCE_REGRESSION" | tr '[:upper:]' '[:lower:]')" in
+            true|1|yes) enforce=(--enforce-regression) ;;
+          esac
+          set +e
+          bash scripts/bench/bench_gate.sh \
+            --artifact-dir "$RUNNER_TEMP/pgrust-bench-artifact" \
+            --evidence-dir "$RUNNER_TEMP/bench-evidence" \
+            --iterations "$BENCH_ITERATIONS" \
+            --warmup "$BENCH_WARMUP" \
+            --transactions "$BENCH_TRANSACTIONS" \
+            --duration "$BENCH_DURATION_SECONDS" \
+            --baseline benchmarks/baselines/linux-arm64-smoke.json \
+            --require-baseline \
+            --history "$RUNNER_TEMP/bench-evidence/history.jsonl" \
+            "${enforce[@]}"
+          rc=$?
+          set -e
+          echo "bench_gate_rc=$rc"
+          if [ -f "$RUNNER_TEMP/bench-evidence/report.md" ]; then
+            cat "$RUNNER_TEMP/bench-evidence/report.md" >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "::error title=Benchmark report missing::bench_gate.sh exited $rc without writing report.md"
+          fi
+          exit "$rc"
+
+      - name: Upload benchmark report and raw artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: performance-bench-report
+          path: ${{ runner.temp }}/bench-evidence
+          if-no-files-found: warn
+          retention-days: 14

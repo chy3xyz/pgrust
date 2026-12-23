@@ -52,8 +52,9 @@ Lanes:
                       and logical_upgrade non-UTF8 guard offline tests (26
                       cases), container image build/SBOM/smoke offline tests
                       (W168), SQL divergence classifier synthetic fixtures
-                      (23 cases, W175), and backup cadence cadence-verification
-                      offline tests (49 cases, W182)
+                      (23 cases, W175), backup cadence cadence-verification
+                      offline tests (49 cases, W182), and benchmark gate
+                      check/dry-run + offline fixtures/stubs self-tests (W189)
   security-ratchet    static unsafe/panic token ratchet vs committed baseline
                       scripts/ci/security-baseline.json (Python 3)
   doc-paths           markdown repo-relative path-citation gate vs
@@ -140,6 +141,8 @@ plus the local-only concurrency-models lane):
                                       and scripts/soak/soak_ci_report.py --self-test;
                                       --dry-run on soak (connection_soak, soak_long,
                                       linux_container_soak); --plan on bench;
+                                      bench_gate --check/--dry-run + offline
+                                      benchmark gate self-tests (W189);
                                       --help on release/healthcheck/supervisor and
                                       container smoke/SBOM scripts;
                                       scripts/release/test_build_container_image.sh
@@ -691,6 +694,30 @@ lane_script_dry_runs() {
         exit 1
     fi
     echo "script-dry-runs: scripts/bench/reproducible_bench.sh --plan OK"
+
+    out="$(bash scripts/bench/bench_gate.sh --check)"
+    if ! grep -q 'check OK (offline' <<< "$out"; then
+        echo "FAIL: bench_gate.sh --check did not report offline check OK" >&2
+        exit 1
+    fi
+    out="$(bash scripts/bench/bench_gate.sh --dry-run)"
+    if ! grep -q 'no files written, no server started, no Docker run' <<< "$out" ||
+        ! grep -q -- '--network none' <<< "$out" ||
+        ! grep -q -- '--user postgres' <<< "$out"; then
+        echo "FAIL: bench_gate.sh --dry-run did not report bounded Docker plan" >&2
+        exit 1
+    fi
+    if ! out="$(bash scripts/bench/test_bench_gate.sh 2>&1)"; then
+        printf '%s\n' "$out" >&2
+        echo "FAIL: scripts/bench/test_bench_gate.sh failed" >&2
+        exit 1
+    fi
+    if ! grep -Eq '^test_bench_gate.sh: [0-9]+ passed, 0 failed$' <<< "$out"; then
+        printf '%s\n' "$out" >&2
+        echo "FAIL: scripts/bench/test_bench_gate.sh did not print its pass summary" >&2
+        exit 1
+    fi
+    echo "script-dry-runs: scripts/bench/bench_gate.sh --check/--dry-run + test_bench_gate.sh offline tests OK"
 
     bash scripts/release/build_release.sh --help >/dev/null
     echo "script-dry-runs: scripts/release/build_release.sh --help OK"

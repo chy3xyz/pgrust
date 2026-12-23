@@ -1,0 +1,45 @@
+{
+  "fixture": {
+    "events_rows": 200000,
+    "tenants_rows": 2000
+  },
+  "notes": "Golden psql -At outputs from benchmarks/queries/fixture.sql (scale=1, seed=w11-v1) and queries/*.sql. Digests also matched native PostgreSQL 18.7 heap and pgrust heap/columnar in W46 and local W189 runs. Used to fail-closed on wrong/missing results.",
+  "queries": {
+    "q01_scan_window": {
+      "result_sha256": "a59dd70a0fc8b26a829852fbd80b8bb06389186e23f6177a70b6daf57bf22e83",
+      "rows": 1
+    },
+    "q02_group_aggregate": {
+      "result_sha256": "d11ec24df0721f435460b6b1010336b2c90500693991a85972d32b6959a067bc",
+      "rows": 20
+    },
+    "q03_join_aggregate": {
+      "result_sha256": "8139a9de1ed22c9f6a22cb41bc2f6a827d0aa03f15a142226ced8a90e89e36bf",
+      "rows": 20
+    },
+    "q04_topn_sort_limit": {
+      "result_sha256": "1aadd7a5347465dede950bc66adab53e6b16a494202d03aa13da0c7839c2df1f",
+      "rows": 10
+    },
+    "q05_string_expressions": {
+      "result_sha256": "78852c6f35202a6dd56cef6c4b842922dfb1f2cb1973d7421ac68e92910a5c19",
+      "rows": 12
+    },
+    "q06_date_expressions": {
+      "result_sha256": "c68875b61031efa669929d317805af63c684870a5be3eee5a096e598cfb1072f",
+      "rows": 21
+    },
+    "q07_selective_scan": {
+      "result_sha256": "3e958b8fa40d0e515d445cf51b95351eabd70b2afd1234a9a61fa5e0a61dc056",
+      "rows": 1
+    },
+    "q08_count_distinct_topn": {
+      "result_sha256": "839d7c400dabb0e2e2df0f69517217b6db98ed5718043c7071a399a071bd06be",
+      "rows": 10
+    }
+  },
+  "scale": 1,
+  "schema_version": 1,
+  "seed": "w11-v1",
+  "workload": "w11-synthetic-analytics-v1"
+}

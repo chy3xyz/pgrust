@@ -21,7 +21,7 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
 QUERIES_DIR="$PROJECT_ROOT/benchmarks/queries"
-DRIVER_VERSION="1.0"
+DRIVER_VERSION="1.1"
 
 usage() {
     cat <<'EOF'
@@ -592,7 +592,7 @@ EOF
 }
 
 stats_of_sorted() {
-    # Print: min mean p50 p95 max stdev (nearest-rank percentiles).
+    # Print: min mean p50 p95 p99 max stdev (nearest-rank percentiles).
     awk '
         {
             v = $1 + 0
@@ -617,13 +617,16 @@ stats_of_sorted() {
             p95i = int((95 * n + 99) / 100)
             if (p95i < 1) p95i = 1
             if (p95i > n) p95i = n
-            printf "%.6f %.6f %.6f %.6f %.6f %.6f\n", min, mean, a[p50i], a[p95i], max, sd
+            p99i = int((99 * n + 99) / 100)
+            if (p99i < 1) p99i = 1
+            if (p99i > n) p99i = n
+            printf "%.6f %.6f %.6f %.6f %.6f %.6f %.6f\n", min, mean, a[p50i], a[p95i], a[p99i], max, sd
         }
     ' "$1"
 }
 
 stats_json_from_file() {
-    # Print {"samples":[...],"stats":{"min":..,"mean":..,"p50":..,"p95":..,"max":..,"stdev":..}}
+    # Print {"samples":[...],"stats":{"min":..,"mean":..,"p50":..,"p95":..,"p99":..,"max":..,"stdev":..}}
     local file="$1"
     local sorted stats samples
     sorted="${file}.sorted"
@@ -632,8 +635,8 @@ stats_json_from_file() {
     samples="$(json_num_array "$file")"
     # shellcheck disable=SC2086
     set -- $stats
-    printf '{"samples":%s,"stats":{"min":%s,"mean":%s,"p50":%s,"p95":%s,"max":%s,"stdev":%s}}' \
-        "$samples" "$1" "$2" "$3" "$4" "$5" "$6"
+    printf '{"samples":%s,"stats":{"min":%s,"mean":%s,"p50":%s,"p95":%s,"p99":%s,"max":%s,"stdev":%s}}' \
+        "$samples" "$1" "$2" "$3" "$4" "$5" "$6" "$7"
 }
 
 csv_add() {
@@ -827,6 +830,8 @@ cat > "$OUTPUT_DIR/metadata.json" <<EOF
   "workload": {
     "suite": "$SUITE",
     "storage": "$STORAGE",
+    "analytics_storage": "$STORAGE",
+    "oltp_storage": "heap",
     "scale": $SCALE,
     "seed": "$J_SEED",
     "warmups": $WARMUPS,
@@ -885,6 +890,7 @@ run_analytics() {
             die "analytics query $qname failed"
         fi
         result_sha="$(sha256_file "$OUTPUT_DIR/raw/$qname.result")"
+        result_rows="$(wc -l < "$OUTPUT_DIR/raw/$qname.result" | tr -d ' ')"
 
         timed_sql="$OUTPUT_DIR/raw/$qname.timed.sql"
         {
@@ -916,13 +922,29 @@ run_analytics() {
         if [ "$got_lines" -ne "$expected" ]; then
             die "query $qname produced $got_lines timing lines, expected $expected (is the query file exactly one statement?)"
         fi
+
+        # Every timed execution must return the same result as the reference
+        # run; stripping psql's "Time: ..." lines must leave the reference
+        # result repeated $expected times. This rejects fast-but-wrong answers.
+        expected_timed_sha="$(
+            idx=0
+            while [ "$idx" -lt "$expected" ]; do
+                cat "$OUTPUT_DIR/raw/$qname.result"
+                idx=$((idx + 1))
+            done | sha256_stream
+        )"
+        actual_timed_sha="$(awk '!/^Time: /' "$OUTPUT_DIR/raw/$qname.timed.out" | sha256_stream)"
+        if [ "$expected_timed_sha" != "$actual_timed_sha" ]; then
+            die "query $qname timed output differs from reference result (expected $expected copies of result sha256 $result_sha); refusing to report timings"
+        fi
+
         tail -n "$REPS" "$OUTPUT_DIR/raw/$qname.times.all" > "$OUTPUT_DIR/raw/$qname.times"
         sort -n "$OUTPUT_DIR/raw/$qname.times" > "$OUTPUT_DIR/raw/$qname.times.sorted"
 
         stats="$(stats_of_sorted "$OUTPUT_DIR/raw/$qname.times.sorted")"
         # shellcheck disable=SC2086
         set -- $stats
-        stat_min="$1"; stat_mean="$2"; stat_p50="$3"; stat_p95="$4"; stat_max="$5"; stat_sd="$6"
+        stat_min="$1"; stat_mean="$2"; stat_p50="$3"; stat_p95="$4"; stat_p99="$5"; stat_max="$6"; stat_sd="$7"
 
         rep=1
         while IFS= read -r sample; do
@@ -932,10 +954,10 @@ run_analytics() {
         done < "$OUTPUT_DIR/raw/$qname.times"
 
         metrics_json="{\"elapsed_ms\":$(stats_json_from_file "$OUTPUT_DIR/raw/$qname.times")}"
-        json_item_add "$(printf '{"suite":"analytics","workload":"%s","status":"ok","unit":"ms","storage":"%s","scale":%s,"seed":"%s","warmups":%s,"reps":%s,"result_sha256":"%s","metrics":%s}' \
-            "$qname" "$STORAGE" "$SCALE" "$J_SEED" "$WARMUPS" "$REPS" "$result_sha" "$metrics_json")"
+        json_item_add "$(printf '{"suite":"analytics","workload":"%s","status":"ok","unit":"ms","storage":"%s","scale":%s,"seed":"%s","warmups":%s,"reps":%s,"result_sha256":"%s","rows":%s,"metrics":%s}' \
+            "$qname" "$STORAGE" "$SCALE" "$J_SEED" "$WARMUPS" "$REPS" "$result_sha" "$result_rows" "$metrics_json")"
 
-        note "analytics $qname: p50=${stat_p50} ms p95=${stat_p95} ms min=${stat_min} ms mean=${stat_mean} ms max=${stat_max} ms stdev=${stat_sd} ms"
+        note "analytics $qname: p50=${stat_p50} ms p95=${stat_p95} ms p99=${stat_p99} ms min=${stat_min} ms mean=${stat_mean} ms max=${stat_max} ms stdev=${stat_sd} ms"
     done
 }
 
@@ -962,10 +984,12 @@ run_oltp() {
     lat_file="$raw/oltp_latency_avg_samples.txt"
     p50_file="$raw/oltp_latency_p50_samples.txt"
     p95_file="$raw/oltp_latency_p95_samples.txt"
+    p99_file="$raw/oltp_latency_p99_samples.txt"
     : > "$tps_file"
     : > "$lat_file"
     : > "$p50_file"
     : > "$p95_file"
+    : > "$p99_file"
 
     total=$((WARMUPS + REPS))
     idx=1
@@ -1022,14 +1046,17 @@ run_oltp() {
             set -- $log_stats
             log_p50="$3"
             log_p95="$4"
+            log_p99="$5"
             printf '%s\n' "$log_p50" >> "$p50_file"
             printf '%s\n' "$log_p95" >> "$p95_file"
+            printf '%s\n' "$log_p99" >> "$p99_file"
 
             csv_add "oltp" "pgbench:$OLTP_WORKLOAD" "$rep" "tps" "$tps" "transactions/s" ""
             csv_add "oltp" "pgbench:$OLTP_WORKLOAD" "$rep" "latency_avg_ms" "$lat" "ms" ""
             csv_add "oltp" "pgbench:$OLTP_WORKLOAD" "$rep" "latency_p50_ms" "$log_p50" "ms" ""
             csv_add "oltp" "pgbench:$OLTP_WORKLOAD" "$rep" "latency_p95_ms" "$log_p95" "ms" ""
-            note "oltp rep $rep: tps=$tps latency_avg=${lat} ms p50=${log_p50} ms p95=${log_p95} ms"
+            csv_add "oltp" "pgbench:$OLTP_WORKLOAD" "$rep" "latency_p99_ms" "$log_p99" "ms" ""
+            note "oltp rep $rep: tps=$tps latency_avg=${lat} ms p50=${log_p50} ms p95=${log_p95} ms p99=${log_p99} ms"
         fi
         idx=$((idx + 1))
     done
@@ -1038,9 +1065,10 @@ run_oltp() {
     lat_metrics="$(stats_json_from_file "$lat_file")"
     p50_metrics="$(stats_json_from_file "$p50_file")"
     p95_metrics="$(stats_json_from_file "$p95_file")"
-    json_item_add "$(printf '{"suite":"oltp","workload":"pgbench:%s","status":"ok","unit":"mixed","storage":"heap","config":{"scale":%s,"clients":%s,"threads":%s,"transactions_per_client":%s,"protocol":"%s","random_seed":%s,"warmups":%s,"reps":%s},"metrics":{"tps":%s,"latency_avg_ms":%s,"latency_p50_ms":%s,"latency_p95_ms":%s}}' \
+    p99_metrics="$(stats_json_from_file "$p99_file")"
+    json_item_add "$(printf '{"suite":"oltp","workload":"pgbench:%s","status":"ok","unit":"mixed","storage":"heap","config":{"scale":%s,"clients":%s,"threads":%s,"transactions_per_client":%s,"protocol":"%s","random_seed":%s,"warmups":%s,"reps":%s},"metrics":{"tps":%s,"latency_avg_ms":%s,"latency_p50_ms":%s,"latency_p95_ms":%s,"latency_p99_ms":%s}}' \
         "$OLTP_WORKLOAD" "$SCALE" "$CLIENTS" "$THREADS" "$TRANSACTIONS" "$PROTOCOL" "$RANDOM_SEED" "$WARMUPS" "$REPS" \
-        "$tps_metrics" "$lat_metrics" "$p50_metrics" "$p95_metrics")"
+        "$tps_metrics" "$lat_metrics" "$p50_metrics" "$p95_metrics" "$p99_metrics")"
 }
 
 # ---- run selected suites ---------------------------------------------------
