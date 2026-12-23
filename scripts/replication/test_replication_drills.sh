@@ -1,7 +1,11 @@
 #!/usr/bin/env bash
 # Offline tests for scripts/replication/physical_failover_drill.sh (--tls-scram
-# option/dry-run/gating) and scripts/replication/ha_splitbrain_drill.sh
-# (gated split-brain/fencing option validation and --check dry-run).
+# option/dry-run/gating), scripts/replication/ha_splitbrain_drill.sh
+# (gated split-brain/fencing option validation and --check dry-run),
+# scripts/replication/sync_replication_drill.sh (sync/cascade/promotion
+# option validation and --check), and
+# scripts/replication/walgen_lifecycle_drill.sh (WALGEN lifecycle/hot-standby
+# option validation and --check).
 # Uses stub binaries and temporary directories; no server, connection, or
 # Docker image is required.
 set -euo pipefail
@@ -11,6 +15,7 @@ SCRIPT_DIR=$(cd -- "$(dirname -- "$0")" && pwd -P)
 PHYSICAL="$SCRIPT_DIR/physical_failover_drill.sh"
 SPLITBRAIN="$SCRIPT_DIR/ha_splitbrain_drill.sh"
 SYNCREP="$SCRIPT_DIR/sync_replication_drill.sh"
+WALGEN="$SCRIPT_DIR/walgen_lifecycle_drill.sh"
 
 usage() {
     cat <<'EOF'
@@ -44,11 +49,17 @@ if [ ! -f "$SYNCREP" ]; then
     printf '%s: error: missing script: %s\n' "$SCRIPT_NAME" "$SYNCREP" >&2
     exit 1
 fi
+if [ ! -f "$WALGEN" ]; then
+    printf '%s: error: missing script: %s\n' "$SCRIPT_NAME" "$WALGEN" >&2
+    exit 1
+fi
 
 unset PG_BIN PGHOST PGPORT PGUSER PGDATABASE PGPASSWORD PGPASSFILE
 unset PGRUST_BIN_DIR PGRUST_POSTGRES PGRUST_PGSHAREDIR PGRUST_BIN
 unset PHYSICAL_REPLICA_FLAVOR REPL_PRIMARY_MODE REPL_WORK_DIR REPL_REPORT_FILE
 unset SB_WORK_DIR SB_REPORT_FILE SB_SCHEMA SB_TIMEOUT
+unset ARTIFACT_DIR ART WALGEN_WORK_DIR WALGEN_EVIDENCE_DIR WALGEN_PRIMARY_PORT
+unset WALGEN_STANDBY_PORT WALGEN_ITERATIONS WALGEN_TIMEOUT
 
 TMPROOT=$(mktemp -d "${TMPDIR:-/tmp}/pgrust-repl-drill-test.XXXXXX")
 trap 'rm -rf "$TMPROOT"' EXIT HUP INT TERM
@@ -110,6 +121,16 @@ echo "stub pgrust initdb must not run live" >&2
 exit 1
 EOF
 chmod +x "$PGRUST_BIN/initdb"
+cat > "$PGRUST_BIN/pg_waldump" <<'EOF'
+#!/usr/bin/env bash
+if [ "${1:-}" = "--version" ]; then
+    echo "pg_waldump (PostgreSQL) 18.6 (pgrust)"
+    exit 0
+fi
+echo "stub pgrust pg_waldump must not run live" >&2
+exit 1
+EOF
+chmod +x "$PGRUST_BIN/pg_waldump"
 : > "$PGRUST_BIN/share/postgres.bki"
 
 OUT="$TMPROOT/out"
@@ -468,6 +489,182 @@ if run_expect 2 "ha_splitbrain bad load batch rejected" bash "$SPLITBRAIN" --che
     ok "ha_splitbrain_drill validates --load-batch"
 else
     not_ok "ha_splitbrain_drill --load-batch validation"
+fi
+
+# --- walgen_lifecycle_drill.sh ---------------------------------------------
+
+if run_expect 0 "walgen --help" bash "$WALGEN" --help \
+    && grep -q -- '--experimental-pgrust-promote' "$OUT" \
+    && grep -q -- '--no-promote' "$OUT" \
+    && grep -q -- '--artifact-dir' "$OUT" \
+    && grep -q -- '--evidence-dir' "$OUT" \
+    && grep -q -- '--iterations' "$OUT" \
+    && grep -q -- '--check' "$OUT" \
+    && grep -q 'walgen-negatives' "$OUT"; then
+    ok "walgen_lifecycle_drill --help documents options and scenarios"
+else
+    not_ok "walgen_lifecycle_drill --help"
+fi
+
+BEFORE_WALGEN_CHECK=$(find "$WORK" -mindepth 1 | wc -l | tr -d ' ')
+if run_expect 0 "walgen --check" bash "$WALGEN" --check \
+    --artifact-dir "$PGRUST_BIN" --pg-bin "$PG_BIN" \
+    --primary-port 55802 --standby-port 55803 --work-dir "$WORK" \
+    && grep -q 'check OK' "$ERR" \
+    && grep -q 'ports: primary=55802 standby=55803' "$ERR" \
+    && grep -q 'iterations=4 timeout=90' "$ERR" \
+    && grep -q 'promotion: GATED' "$ERR" \
+    && grep -q 'setup-multitable' "$ERR" \
+    && grep -q 'hot-standby-stream' "$ERR" \
+    && grep -q 'walgen-negatives' "$ERR" \
+    && grep -q 'promote-walgen' "$ERR"; then
+    AFTER_WALGEN_CHECK=$(find "$WORK" -mindepth 1 | wc -l | tr -d ' ')
+    if [ "$BEFORE_WALGEN_CHECK" = "$AFTER_WALGEN_CHECK" ]; then
+        ok "walgen --check validates stubs/ports and creates no temp artifacts"
+    else
+        not_ok "walgen --check created temp artifacts"
+    fi
+else
+    not_ok "walgen --check" "$(cat "$ERR")"
+fi
+
+if run_expect 0 "walgen --check --no-promote" bash "$WALGEN" --check \
+    --artifact-dir "$PGRUST_BIN" --pg-bin "$PG_BIN" --no-promote --work-dir "$WORK" \
+    && grep -q 'promotion: skipped (--no-promote)' "$ERR"; then
+    ok "walgen --check --no-promote reports skipped promotion"
+else
+    not_ok "walgen --check --no-promote" "$(cat "$ERR")"
+fi
+
+if run_expect 0 "walgen --check --experimental-pgrust-promote" bash "$WALGEN" --check \
+    --artifact-dir "$PGRUST_BIN" --pg-bin "$PG_BIN" \
+    --timeout 25 --iterations 2 --experimental-pgrust-promote --work-dir "$WORK" \
+    && grep -q 'iterations=2 timeout=25' "$ERR" \
+    && grep -q 'promotion: would run pg_promote(true, 25)' "$ERR"; then
+    ok "walgen --check reports experimental promotion + loop/timeout plan"
+else
+    not_ok "walgen --check --experimental-pgrust-promote" "$(cat "$ERR")"
+fi
+
+if run_expect 0 "walgen --check evidence-dir not created" bash "$WALGEN" --check \
+    --artifact-dir "$PGRUST_BIN" --pg-bin "$PG_BIN" \
+    --evidence-dir "$WORK/walgen-ev-not-created" --work-dir "$WORK"; then
+    if [ ! -e "$WORK/walgen-ev-not-created" ]; then
+        ok "walgen --check does not create the evidence directory"
+    else
+        not_ok "walgen --check created evidence directory"
+    fi
+else
+    not_ok "walgen --check evidence-dir" "$(cat "$ERR")"
+fi
+
+if run_expect 2 "walgen 5432 rejected" bash "$WALGEN" --check \
+    --artifact-dir "$PGRUST_BIN" --pg-bin "$PG_BIN" \
+    --primary-port 5432 --work-dir "$WORK" \
+    && grep -q '5432 is reserved' "$ERR"; then
+    ok "walgen_lifecycle_drill refuses port 5432"
+else
+    not_ok "walgen_lifecycle_drill 5432 rejection"
+fi
+
+if run_expect 2 "walgen duplicate ports rejected" bash "$WALGEN" --check \
+    --artifact-dir "$PGRUST_BIN" --pg-bin "$PG_BIN" \
+    --primary-port 55812 --standby-port 55812 --work-dir "$WORK" \
+    && grep -q 'must be distinct' "$ERR"; then
+    ok "walgen_lifecycle_drill rejects duplicate ports"
+else
+    not_ok "walgen_lifecycle_drill duplicate port rejection"
+fi
+
+if run_expect 2 "walgen bad port rejected" bash "$WALGEN" --check \
+    --artifact-dir "$PGRUST_BIN" --pg-bin "$PG_BIN" \
+    --primary-port 99999 --work-dir "$WORK" \
+    && grep -q 'integer in 1024..65535' "$ERR"; then
+    ok "walgen_lifecycle_drill validates port format/range"
+else
+    not_ok "walgen_lifecycle_drill port validation"
+fi
+
+if run_expect 2 "walgen bad iterations rejected" bash "$WALGEN" --check \
+    --artifact-dir "$PGRUST_BIN" --pg-bin "$PG_BIN" \
+    --iterations 21 --work-dir "$WORK" \
+    && grep -q -- '--iterations must be between 1 and 20' "$ERR"; then
+    ok "walgen_lifecycle_drill validates --iterations"
+else
+    not_ok "walgen_lifecycle_drill --iterations validation"
+fi
+
+if run_expect 2 "walgen bad timeout rejected" bash "$WALGEN" --check \
+    --artifact-dir "$PGRUST_BIN" --pg-bin "$PG_BIN" \
+    --timeout 0 --work-dir "$WORK" \
+    && grep -q -- '--timeout must be between 1 and 3600' "$ERR"; then
+    ok "walgen_lifecycle_drill validates --timeout"
+else
+    not_ok "walgen_lifecycle_drill --timeout validation"
+fi
+
+if run_expect 2 "walgen conflicting promote options rejected" bash "$WALGEN" --check \
+    --artifact-dir "$PGRUST_BIN" --pg-bin "$PG_BIN" \
+    --no-promote --experimental-pgrust-promote --work-dir "$WORK" \
+    && grep -q 'mutually exclusive' "$ERR"; then
+    ok "walgen_lifecycle_drill rejects conflicting promotion flags"
+else
+    not_ok "walgen_lifecycle_drill conflicting promotion flags"
+fi
+
+if run_expect 2 "walgen unknown option rejected" bash "$WALGEN" --check \
+    --artifact-dir "$PGRUST_BIN" --pg-bin "$PG_BIN" --bogus --work-dir "$WORK" \
+    && grep -q 'unknown option: --bogus' "$ERR"; then
+    ok "walgen_lifecycle_drill rejects unknown option"
+else
+    not_ok "walgen_lifecycle_drill unknown option"
+fi
+
+if run_expect 1 "walgen missing artifact rejected" bash "$WALGEN" --check \
+    --artifact-dir "$TMPROOT/no-such-artifact" --pg-bin "$PG_BIN" --work-dir "$WORK" \
+    && grep -q 'missing or non-executable pgrust postgres' "$ERR"; then
+    ok "walgen_lifecycle_drill refuses missing artifact binaries"
+else
+    not_ok "walgen_lifecycle_drill missing artifact validation" "$(cat "$ERR")"
+fi
+
+PG_PGRUST_TOOL_BIN="$TMPROOT/pgbin-pgrust-tool"
+PG17_BIN="$TMPROOT/pgbin17"
+mkdir -p "$PG_PGRUST_TOOL_BIN" "$PG17_BIN"
+for tool in psql pg_basebackup pg_verifybackup; do
+    cat > "$PG_PGRUST_TOOL_BIN/$tool" <<'EOF'
+#!/usr/bin/env bash
+if [ "${1:-}" = "--version" ]; then
+    echo "psql (PostgreSQL) 18.7 (pgrust)"
+    exit 0
+fi
+exit 1
+EOF
+    cat > "$PG17_BIN/$tool" <<'EOF'
+#!/usr/bin/env bash
+if [ "${1:-}" = "--version" ]; then
+    echo "psql (PostgreSQL) 17.5 (Debian 17.5-1)"
+    exit 0
+fi
+exit 1
+EOF
+    chmod +x "$PG_PGRUST_TOOL_BIN/$tool" "$PG17_BIN/$tool"
+done
+
+if run_expect 1 "walgen pgrust official tool rejected" bash "$WALGEN" --check \
+    --artifact-dir "$PGRUST_BIN" --pg-bin "$PG_PGRUST_TOOL_BIN" --work-dir "$WORK" \
+    && grep -q 'reports pgrust, not official PostgreSQL 18' "$ERR"; then
+    ok "walgen_lifecycle_drill refuses pgrust binary in --pg-bin"
+else
+    not_ok "walgen_lifecycle_drill pg-bin pgrust rejection" "$(cat "$ERR")"
+fi
+
+if run_expect 1 "walgen pg17 tool rejected" bash "$WALGEN" --check \
+    --artifact-dir "$PGRUST_BIN" --pg-bin "$PG17_BIN" --work-dir "$WORK" \
+    && grep -q 'must be official PostgreSQL 18' "$ERR"; then
+    ok "walgen_lifecycle_drill requires official PostgreSQL 18 tools"
+else
+    not_ok "walgen_lifecycle_drill pg-bin major validation" "$(cat "$ERR")"
 fi
 
 printf '\n%s: %d passed, %d failed\n' "$SCRIPT_NAME" "$PASS" "$FAIL"

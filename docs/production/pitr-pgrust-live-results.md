@@ -1873,10 +1873,126 @@ Recovery results (all in `out/live-run/`):
   remain open. WALGEN checks are experimental fail-loud validation, not a
   repair path.
 
+## W152 addendum — WALGEN lifecycle, hot-standby streaming, failover and recovery negatives (2026-12-23)
+
+Status: W152 added `scripts/replication/walgen_lifecycle_drill.sh` (disposable
+pgrust WALGEN lifecycle/hot-standby/failover drill) with `--check`/validation
+cases in `scripts/replication/test_replication_drills.sh` (49 offline cases
+total, 15 new) and ran it live on Linux **aarch64** against the existing W149
+fast-profile artifact (`postgres` SHA-256 `7ed600e6...`; the binary includes
+the WALGEN producer/loader code). All 18 live stages **PASS**; the default
+gated run exits 3 and `--no-promote` exits 0 as documented. **No pgrust
+WALGEN/hot-standby/DDL/reclaim bug was found and no Rust change was needed.**
+This is experimental small-scale fail-loud evidence, **not** production PITR;
+fsync/EIO/ENOSPC/power-loss fault injection remains open (the crash stage is
+SIGQUIT recovery, not fsync fault injection).
+
+### Live validation (W152)
+
+| Item | Value |
+|---|---|
+| Worktree / base | `/Users/nx3/ws_outrepo/pgrust-wt/w152-walgen-lifecycle`, branch `swarm/w152-walgen-lifecycle`, base `afc16a8350` (includes W149 `83422fa510`) |
+| Artifact | `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w152-walgen/bin` (copied from the W149 artifact; `sha256sum -c SHA256SUMS` OK): `postgres` `7ed600e63aebb7cb482f6c3fd05e4b5605e34d87ba9146616f935f7db0a6edd4`, `initdb` `ada3506b...eef95ab`, `psql` `0b23fd73...e777a`, `pg_waldump` `17133312...87db` |
+| Live runtime | `postgres:18` image (`5bf055c7e002...`), official PG18.7 tools `/usr/lib/postgresql/18/bin` (`psql`/`pg_basebackup`/`pg_verifybackup`), non-root `postgres` user, `io_method=sync`, `max_stack_depth=60000`, ports `55481`/`55482` |
+| Command | `docker run --rm --user postgres --name w152-live -v /Users/nx3/ws_outrepo/pgrust-wt/w152-walgen-lifecycle:/repo:ro -v /Users/nx3/ws_outrepo/pgrust-linux-artifacts/w152-walgen/bin:/art:ro -v /Users/nx3/ws_outrepo/pgrust-linux-artifacts/w152-walgen/out:/out -e ART=/art postgres:18 bash -c 'bash /repo/scripts/replication/walgen_lifecycle_drill.sh --artifact-dir /art --pg-bin /usr/lib/postgresql/18/bin --work-dir /tmp --evidence-dir /out/live-run --experimental-pgrust-promote > /out/live-console.log 2>&1'` |
+| Evidence | `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w152-walgen/` (`README.md`, `env.txt`, `out/live-console.log`, `out/live-run/`, `out/live-gated.log` + `live-gated/`, `out/live-no-promote.log` + `live-no-promote/`, `out/live-walgen-lifecycle.sh`) |
+| Live result | `ALL WALGEN LIFECYCLE CHECKS PASSED` (exit 0); 18 PASS lines in `out/live-run/summary.txt` |
+
+Live stages (all seconds/values from `out/live-run/summary.txt`):
+
+- **Multi-table setup:** 5 `pgrcolumnar` tables (`events`, `metrics`,
+  `ddl_t`, `rewrite_t`, `drop_me`) published with WALGEN aligned to `CURRENT`
+  (`events=6:21:210`, `metrics=2`, `ddl_t=2`, `rewrite_t=3`, `drop_me=1`).
+- **DDL:** `ALTER TABLE ADD COLUMN` (fastadd metadata publish, gen advanced),
+  `DROP COLUMN`, `RENAME COLUMN`, with insert/flush after each; `ddl_t=5:15`
+  with `label='five'` and final WALGEN `(13 764, 14 764)`.
+- **TRUNCATE relfilenumber change:** `metrics` `base/16384/16400 ->
+  base/16384/16490`; old directory removed; new directory stamped WALGEN
+  `(2 766, 3 766)`; repopulated `2:21:2100`.
+- **Rewrite/rename:** `ALTER COLUMN TYPE` rewrote `rewrite_t`
+  `base/16384/16422 -> base/16384/16495` (old dir removed); `VACUUM FULL`
+  advanced gen 4 -> 6 with WALGEN `(5 770, 6 771)`.
+- **Reclaim/drop:** `DELETE` + compact, then 4 insert/flush/compact rounds;
+  `events=21` WALGEN `(23 778, 24 778)` latest == `CURRENT`, base entry
+  preserved; `DROP TABLE drop_me` removed `base/16384/pgrc_16432`.
+- **Clean restart:** catalog reloaded from disk; all active-table checksums
+  and WALGEN aligned.
+- **Crash recovery (SIGQUIT):** published `ddl_t` row 6, stopped immediately,
+  removed `ddl_t/WALGEN` before restart; `XLOG_SMGR_TABLE_DIR_GEN` redo
+  rebuilt WALGEN `(17 780, 18 780)` and `ddl_t=6:21` (crash recovery, not
+  fsync/power-loss injection).
+- **`pg_waldump`:** archived WAL segment `000000010000000000000002` has 60
+  `rmgr: Storage ... TABLE_DIR_GEN` records across 7 table directories; the
+  last `events` record `gen 24 publisher 778 base 23 base publisher 778`
+  matches its `WALGEN` entries (`out/live-run/pg_waldump-table-dir-gen.txt`).
+- **Basebackup:** official PG18.7 `pg_basebackup -X stream -c fast` +
+  `pg_verifybackup` OK with 4 active tables; WALGEN files match primary; no
+  dropped/old directories.
+- **Hot standby streaming:** pgrust standby (`standby.signal` +
+  `primary_conninfo`) in recovery; checksums match all 4 tables; writes
+  rejected read-only. Post-basebackup DDL (`ADD COLUMN note`), `TRUNCATE
+  metrics`, `ALTER TYPE` rewrite of new `stream_rw`, `VACUUM FULL`,
+  create/publish/drop `drop_stream`, delete+compact streamed to LSN
+  `0/506F6B8`; standby checksums and WALGEN match primary, old/dropped dirs
+  absent, unaffected tables readable.
+- **Pause/resume:** `pg_wal_replay_pause()` held back a new events generation
+  (LSN `0/5071948`) while queries stayed at the old count; resume caught up
+  with matching checksums/WALGEN.
+- **Kill/restart:** replay paused, events row published, standby killed with
+  `SIGKILL` (LSN `0/5073D28`), restarted and caught up with matching
+  checksums/WALGEN.
+- **WALGEN negatives (recovery standby):** fresh post-`CHECKPOINT`
+  `pg_basebackup` copy, primary stopped before restart so no newer
+  `TABLE_DIR_GEN` redo can rewrite the mutated stamp; each returned psql exit
+  1 with the typed refusal while `metrics` still read `2:6100`, then recovered
+  after restoring WALGEN and restarting:
+  - corrupt/truncated: `WALGEN is corrupt or truncated`;
+  - removed: `missing_generation: ... has no WALGEN stamp for its stamped generation 35`;
+  - stale (base entry only): `WALGEN is stale: newest entry generation 34 is below effective generation 35`;
+  - missing generation (committed gen 36 above effective 35):
+    `missing_generation: ... names committed generation 36 above effective generation 35; its files are missing`.
+- **Promotion (experimental):** `pg_promote(true, 90)` returned `t`, timeline
+  `00000001 -> 00000002`, promoted checksums and WALGEN valid; post-promote
+  events publish (WALGEN `(37 795, 38 795)`) and new `promoted_t` (WALGEN
+  `(2 796, 3 796)`) persisted across a clean restart.
+- **Gating paths:** default run exited 3 (`GATED`, `out/live-gated.log`),
+  `--no-promote` exited 0 after streaming/negatives
+  (`out/live-no-promote.log`).
+
+Negative-path nuance: when a standby restarts from a backup checkpoint whose
+WAL range still contains `TABLE_DIR_GEN` records (for example after a SIGKILL
+restart or if newer publishes were streamed after the backup), redo replays
+those records and rewrites a mutated `WALGEN` from WAL — the WAL is
+authoritative, not a silent stale read. The drill therefore runs the loader
+negatives on a fresh post-`CHECKPOINT` recovery copy with the primary stopped,
+which isolates the catalog load refusal deterministically. No Rust change was
+made.
+
+### Offline verification and remaining gaps (W152)
+
+- `scripts/replication/test_replication_drills.sh`: 49 passed / 0 failed
+  (15 new WALGEN drill cases: `--help`, `--check` plan/ports/no temp/evidence
+  artifacts, gating flags, option validation, missing artifact, pgrust binary
+  in `--pg-bin`, wrong PG major). `bash -n` and ShellCheck 0.12.0 clean on
+  `scripts/replication/walgen_lifecycle_drill.sh` and
+  `scripts/replication/test_replication_drills.sh`. Local lanes
+  `script-dry-runs`, `script-lint`, `doc-paths`, `security-ratchet` and
+  `git diff --check` passed; no Rust source changed so no crate test/ratchet
+  delta.
+- **Remaining gaps:** fsync/EIO/ENOSPC/power-loss fault injection (still open;
+  the SIGQUIT crash step is not fsync/power-loss evidence); multi-node
+  network-partition/fencing/quorum/automatic failover; larger-scale multi-table
+  WALGEN soak; x86_64/release artifact runs; scheduled CI wiring for this
+  drill; WALGEN repair path (still fail-loud); the artifact is the reused W149
+  fast-profile build (which includes the WALGEN code but not unrelated
+  W150/W151 changes).
+
 ## Related documents
 
 - `scripts/ops/pitr_drill.sh` (harness fix in W43, pgrust target in W111, concurrent-writer/after-target options in W119, experimental source-session GUC in W126, timeline/promotion options in W141, tablespace-relocation and long-running-transaction options in W143, `--verify-extension` in W146)
 - `scripts/ops/test_pitr_drill.sh` (W111 offline tests, extended by W116, W119, W126, W141, W143 and W146 to 79 cases)
+- `scripts/replication/walgen_lifecycle_drill.sh` (W152 WALGEN lifecycle/hot-standby/failover/recovery-negative drill with `--check`)
+- `scripts/replication/test_replication_drills.sh` (W152 adds 15 WALGEN drill offline cases; 49 total)
 - `scripts/ci/live-pgrust-drills.sh` (live harness; W116 `self-pitr` mode, W119 concurrent-writer and pgrcolumnar scenarios, W126 extra-database/DDL/sequence and pgrcolumnar by-reference scenarios, W141 multi-promotion timeline history and archive-corruption negatives, W143 extension/large-object/long-transaction/tablespace scenarios, W146 library-backed extension scenario and `--require-library-extensions`)
 - `docs/runbooks/backup-restore-pitr.md`
 - `docs/production/GOALS.md` (G1, G7)
