@@ -1,0 +1,485 @@
+#!/usr/bin/env bash
+# Offline tests for scripts/ops/native_pg_migrate.sh and the logical_upgrade.sh
+# non-UTF8 source-refusal guard. Uses stub official-pgrust/PG18 binaries and
+# fake psql query responses; no server, network, or PostgreSQL install needed.
+# Compatible with macOS bash 3.2 and Linux bash.
+set -euo pipefail
+
+SCRIPT_NAME=$(basename "$0")
+SCRIPT_DIR=$(cd -- "$(dirname -- "$0")" && pwd -P)
+MIGRATE="$SCRIPT_DIR/native_pg_migrate.sh"
+LOGICAL="$SCRIPT_DIR/logical_upgrade.sh"
+
+if [ "${1:-}" = "--help" ] || [ "${1:-}" = "-h" ]; then
+    echo "Usage: $SCRIPT_NAME"
+    echo "Run offline native_pg_migrate.sh / logical_upgrade.sh guard tests (stub binaries, temp dirs only)."
+    exit 0
+fi
+
+TMPROOT=$(mktemp -d "${TMPDIR:-/tmp}/pgrust-native-migrate-test.XXXXXX")
+trap 'rm -rf "$TMPROOT"' EXIT HUP INT TERM
+
+PASS_COUNT=0
+FAIL_COUNT=0
+
+pass() {
+    PASS_COUNT=$((PASS_COUNT + 1))
+    printf 'PASS case=%s\n' "$1"
+}
+
+fail() {
+    printf '%s: FAIL case=%s: %s\n' "$SCRIPT_NAME" "$1" "$2" >&2
+    if [ -n "${3:-}" ]; then
+        printf '%s\n' "$3" >&2
+    fi
+    exit 1
+}
+
+assert_no_path() {
+    local case_name=$1
+    shift
+    local p
+    for p in "$@"; do
+        if [ -e "$p" ]; then
+            fail "$case_name" "unexpected path was created: $p"
+        fi
+    done
+}
+
+# --- Stub official PostgreSQL 18 tools --------------------------------------
+
+PGROOT="$TMPROOT/pg"
+PG_BIN="$PGROOT/bin"
+PGRUST_PG="$TMPROOT/pgrust-pg/bin"
+PG17_BIN="$TMPROOT/pg17/bin"
+PG_MISSING="$TMPROOT/pgmissing/bin"
+PG_MISSING_DUMPALL="$TMPROOT/pgmissingdumpall/bin"
+mkdir -p "$PG_BIN" "$PGROOT/share/postgresql/18/extension" \
+    "$PGRUST_PG" "$PG17_BIN" "$PG_MISSING" "$PG_MISSING_DUMPALL"
+printf 'default_version = '\''1.0'\''\n' > "$PGROOT/share/postgresql/18/extension/plpgsql.control"
+
+write_official_tool() {
+    local dir=$1 tool=$2
+    cat > "$dir/$tool" <<EOF
+#!/usr/bin/env bash
+case "\${1:-}" in
+    --version) echo "$tool (PostgreSQL) 18.7 (Debian 18.7-1.pgdg13+5)"; exit 0 ;;
+    -V) echo "$tool (PostgreSQL) 18.7 (Debian 18.7-1.pgdg13+5)"; exit 0 ;;
+    *) exit 1 ;;
+esac
+EOF
+    chmod +x "$dir/$tool"
+}
+
+write_pgrust_tool() {
+    local dir=$1 tool=$2
+    cat > "$dir/$tool" <<'EOF'
+#!/usr/bin/env bash
+case "${1:-}" in
+    --version)
+        case "$(basename "$0")" in
+            postgres) echo "pgrust 0.4-beta (PostgreSQL 18.6 compatible)" ;;
+            initdb) echo "initdb (pgrust) 18.6" ;;
+            *) echo "$(basename "$0") (pgrust) 18.6" ;;
+        esac
+        exit 0
+        ;;
+    -V) echo "postgres (PostgreSQL) 18.6"; exit 0 ;;
+    *) exit 1 ;;
+esac
+EOF
+    chmod +x "$dir/$tool"
+}
+
+write_pg17_tool() {
+    local dir=$1 tool=$2
+    cat > "$dir/$tool" <<EOF
+#!/usr/bin/env bash
+if [ "\${1:-}" = "--version" ] || [ "\${1:-}" = "-V" ]; then
+    echo "$tool (PostgreSQL) 17.2 (Debian 17.2-1)"
+    exit 0
+fi
+exit 1
+EOF
+    chmod +x "$dir/$tool"
+}
+
+# Official 18.7 tool versions for all required tools.
+for tool in postgres initdb pg_dump pg_restore psql pg_dumpall; do
+    if [ "$tool" = "psql" ]; then
+        cat > "$PG_BIN/psql" <<'EOF'
+#!/usr/bin/env bash
+if [ "${1:-}" = "--version" ]; then
+    echo "psql (PostgreSQL) 18.7 (Debian 18.7-1.pgdg13+5)"
+    exit 0
+fi
+if [ "${STUB_CONNECT_FAIL:-0}" = "1" ]; then
+    exit 1
+fi
+sql=""
+while [ $# -gt 0 ]; do
+    case "${1:-}" in
+        -c) shift; sql=${1:-} ;;
+        -d) shift ;;
+        -h) shift ;;
+        -p) shift ;;
+        -U) shift ;;
+    esac
+    shift
+done
+case "$sql" in
+    *"SELECT current_setting('server_version_num')"*)
+        printf '%s\n' "${STUB_SERVER_VERSION_NUM:-180006}" ;;
+    *"SELECT current_setting('server_version')"*)
+        printf '%s\n' "${STUB_SERVER_VERSION:-18.6}" ;;
+    *"SELECT version()"*)
+        printf '%s\n' "${STUB_BANNER:-PostgreSQL 18.6 (pgrust 0.4-beta, build stub) on aarch64-unknown-linux-gnu, 64-bit}" ;;
+    *"SELECT 1"*)
+        printf '1\n' ;;
+    *datallowconn*)
+        printf '%s\n' "${STUB_DBLIST:-appdb
+analytics
+postgres}" ;;
+    *pg_encoding_to_char*)
+        printf '%s\n' "${STUB_ENCODING:-UTF8}" ;;
+    *pgrcolumnar*)
+        printf '%s\n' "${STUB_COLUMNAR:-}" ;;
+    *pg_extension*)
+        printf '%s\n' "${STUB_EXTENSIONS:-plpgsql|1.0}" ;;
+    *"SHOW data_directory"*)
+        printf '%s\n' "${STUB_DATADIR:-}" ;;
+    *)
+        exit 1 ;;
+esac
+EOF
+        chmod +x "$PG_BIN/psql"
+    else
+        write_official_tool "$PG_BIN" "$tool"
+    fi
+done
+# postgres -V / --version stubs both handled by write_official_tool.
+# Replace postgres stub to emit the real -V shape too.
+cat > "$PG_BIN/postgres" <<'EOF'
+#!/usr/bin/env bash
+case "${1:-}" in
+    --version) echo "postgres (PostgreSQL) 18.7 (Debian 18.7-1.pgdg13+5)"; exit 0 ;;
+    -V) echo "postgres (PostgreSQL) 18.7 (Debian 18.7-1.pgdg13+5)"; exit 0 ;;
+    *) exit 1 ;;
+esac
+EOF
+chmod +x "$PG_BIN/postgres"
+cat > "$PG_BIN/initdb" <<'EOF'
+#!/usr/bin/env bash
+if [ "${1:-}" = "--version" ]; then echo "initdb (PostgreSQL) 18.7 (Debian 18.7-1.pgdg13+5)"; exit 0; fi
+exit 1
+EOF
+chmod +x "$PG_BIN/initdb"
+
+for tool in postgres initdb pg_dump pg_restore psql pg_dumpall; do
+    write_pgrust_tool "$PGRUST_PG" "$tool"
+    write_pg17_tool "$PG17_BIN" "$tool"
+done
+for tool in postgres initdb pg_dump psql; do
+    cp "$PG_BIN/$tool" "$PG_MISSING/$tool"
+done
+for tool in postgres initdb pg_dump pg_restore psql; do
+    cp "$PG_BIN/$tool" "$PG_MISSING_DUMPALL/$tool"
+done
+
+# --- Fixture helpers --------------------------------------------------------
+
+SRC_DATADIR="$TMPROOT/source-datadir"
+mkdir -p "$SRC_DATADIR"
+export STUB_DATADIR="$SRC_DATADIR"
+
+CASE_COUNT=0
+BASE_ARGS=()
+build_base_args() {
+    BASE_ARGS=(
+        --new-pg-bin "$PG_BIN"
+        --host "$TMPROOT/source-sock" --port 55440 --user postgres
+        --db appdb
+        --source-datadir "$SRC_DATADIR"
+        --new-datadir "$NEWDATA"
+        --dump-dir "$DUMPDIR"
+        --new-port 55450
+    )
+}
+new_case() {
+    CASE_COUNT=$((CASE_COUNT + 1))
+    CASE_DIR="$TMPROOT/case${CASE_COUNT}-$1"
+    mkdir -p "$CASE_DIR"
+    NEWDATA="$CASE_DIR/newdata"
+    DUMPDIR="$CASE_DIR/dumps"
+    build_base_args
+}
+
+# Run a command expecting an exit code and a substring in combined output.
+# Usage: run_expect CASE_NAME EXPECT_EXIT EXPECT_SUBSTR -- CMD [ARGS...]
+run_expect() {
+    local name=$1 exp_rc=$2 substr=$3
+    shift 3
+    [ "${1:-}" = "--" ] && shift
+    local out rc
+    set +e
+    out=$("$@" 2>&1)
+    rc=$?
+    set -e
+    if [ "$rc" -ne "$exp_rc" ]; then
+        fail "$name" "exit=$rc expected=$exp_rc output: $out"
+    fi
+    case "$out" in
+        *"$substr"*) ;;
+        *) fail "$name" "output missing '$substr': $out" ;;
+    esac
+    pass "$name"
+}
+
+# --- Tests: help and argument guards ---------------------------------------
+
+out=$(bash "$MIGRATE" --help)
+case "$out" in
+    *"Usage: native_pg_migrate.sh"*) ;;
+    *) fail "help" "missing Usage header" ;;
+esac
+case "$out" in
+    *"--convert-columnar-to-heap"*) ;;
+    *) fail "help" "missing --convert-columnar-to-heap" ;;
+esac
+case "$out" in
+    *"--globals"*) ;;
+    *) fail "help" "missing --globals" ;;
+esac
+pass "help"
+
+new_case "usage"
+run_expect "missing-db" 2 "missing --db DB" -- \
+    "$MIGRATE" --new-pg-bin "$PG_BIN" --new-datadir "$NEWDATA" --dump-dir "$DUMPDIR"
+run_expect "port-5432-refused" 2 "must not be 5432" -- \
+    "$MIGRATE" "${BASE_ARGS[@]}" --new-port 5432 --dry-run
+run_expect "new-port-equals-source" 2 "must differ from source --port" -- \
+    "$MIGRATE" "${BASE_ARGS[@]}" --new-port 55440 --dry-run
+assert_no_path "usage" "$NEWDATA" "$DUMPDIR"
+
+# --- Tests: target tool validation -----------------------------------------
+
+new_case "pgrust-target"
+run_expect "pgrust-target-refused" 1 "must be official PostgreSQL 18, not pgrust" -- \
+    env NEW_PG_BIN="$PGRUST_PG" "$MIGRATE" \
+    --host "$TMPROOT/source-sock" --port 55440 --user postgres --db appdb \
+    --source-datadir "$SRC_DATADIR" --new-datadir "$NEWDATA" --dump-dir "$DUMPDIR" --dry-run
+assert_no_path "pgrust-target" "$NEWDATA" "$DUMPDIR"
+
+new_case "wrong-major"
+run_expect "wrong-major-refused" 1 "major version 17 is not supported" -- \
+    "$MIGRATE" --new-pg-bin "$PG17_BIN" \
+    --host "$TMPROOT/source-sock" --port 55440 --user postgres --db appdb \
+    --source-datadir "$SRC_DATADIR" --new-datadir "$NEWDATA" --dump-dir "$DUMPDIR" --dry-run
+assert_no_path "wrong-major" "$NEWDATA" "$DUMPDIR"
+
+new_case "missing-tool"
+run_expect "missing-pg-restore-refused" 1 "required official PostgreSQL 18 tool 'pg_restore' not found" -- \
+    "$MIGRATE" --new-pg-bin "$PG_MISSING" \
+    --host "$TMPROOT/source-sock" --port 55440 --user postgres --db appdb \
+    --source-datadir "$SRC_DATADIR" --new-datadir "$NEWDATA" --dump-dir "$DUMPDIR" --dry-run
+assert_no_path "missing-tool" "$NEWDATA" "$DUMPDIR"
+
+new_case "globals-missing-pg-dumpall"
+run_expect "globals-requires-pg-dumpall" 1 "tool 'pg_dumpall' not found" -- \
+    "$MIGRATE" --new-pg-bin "$PG_MISSING_DUMPALL" \
+    --host "$TMPROOT/source-sock" --port 55440 --user postgres --db appdb \
+    --source-datadir "$SRC_DATADIR" --new-datadir "$NEWDATA" --dump-dir "$DUMPDIR" \
+    --globals --dry-run
+assert_no_path "globals-missing-pg-dumpall" "$NEWDATA" "$DUMPDIR"
+
+# --- Tests: target path safety ---------------------------------------------
+
+new_case "nonempty-datadir"
+mkdir -p "$NEWDATA"
+printf 'sentinel\n' > "$NEWDATA/keep-me.txt"
+run_expect "non-empty-datadir-refused" 1 "refusing non-empty --new-datadir" -- \
+    "$MIGRATE" "${BASE_ARGS[@]}" --dry-run
+if [ "$(cat "$NEWDATA/keep-me.txt" 2>/dev/null || true)" != "sentinel" ]; then
+    fail "non-empty-datadir-refused" "existing sentinel file changed"
+fi
+assert_no_path "non-empty-datadir-refused" "$DUMPDIR"
+
+new_case "datadir-inside-source"
+NEWDATA="$SRC_DATADIR/newchild"
+build_base_args
+run_expect "new-datadir-inside-source-refused" 1 "is the same as or inside the old/source data directory" -- \
+    "$MIGRATE" "${BASE_ARGS[@]}" --dry-run
+assert_no_path "new-datadir-inside-source-refused" "$NEWDATA" "$DUMPDIR"
+
+new_case "connected-source-overlap"
+NEWDATA="$SRC_DATADIR/connected-child"
+run_expect "connected-source-datadir-overlap-refused" 1 "overlaps the connected source server's data_directory" -- \
+    "$MIGRATE" --new-pg-bin "$PG_BIN" \
+    --host "$TMPROOT/source-sock" --port 55440 --user postgres --db appdb \
+    --new-datadir "$NEWDATA" --dump-dir "$DUMPDIR" --new-port 55450 --dry-run
+assert_no_path "connected-source-datadir-overlap-refused" "$NEWDATA" "$DUMPDIR"
+
+# --- Tests: source validation ----------------------------------------------
+
+new_case "source-connect-fail"
+run_expect "source-connect-failure" 1 "cannot connect to source database" -- \
+    env STUB_CONNECT_FAIL=1 "$MIGRATE" "${BASE_ARGS[@]}" --dry-run
+assert_no_path "source-connect-failure" "$NEWDATA" "$DUMPDIR"
+
+new_case "source-non-utf8"
+run_expect "non-utf8-source-refused" 1 "refusing non-UTF8 source database 'appdb'" -- \
+    env STUB_ENCODING=LATIN1 "$MIGRATE" "${BASE_ARGS[@]}" --dry-run
+assert_no_path "non-utf8-source-refused" "$NEWDATA" "$DUMPDIR"
+
+new_case "source-wrong-major"
+run_expect "source-wrong-major-refused" 1 "connected source is not PostgreSQL 18 compatible" -- \
+    env STUB_SERVER_VERSION_NUM=170002 STUB_BANNER="PostgreSQL 17.2" "$MIGRATE" "${BASE_ARGS[@]}" --dry-run
+
+# --- Tests: dry-run / --check ----------------------------------------------
+
+new_case "dryrun"
+run_expect "ordinary-dry-run" 0 "dry-run: validation OK" -- \
+    "$MIGRATE" "${BASE_ARGS[@]}" --dry-run
+out=$(env STUB_DATADIR="$SRC_DATADIR" "$MIGRATE" "${BASE_ARGS[@]}" --dry-run 2>&1)
+case "$out" in *"dry-run: columnar=none"*) ;; *) fail "ordinary-dry-run" "missing columnar=none: $out" ;; esac
+case "$out" in *"dry-run: globals=disabled"*) ;; *) fail "ordinary-dry-run" "missing globals=disabled warning: $out" ;; esac
+case "$out" in *"dry-run: extensions=verified available"*) ;; *) fail "ordinary-dry-run" "missing extensions verified: $out" ;; esac
+assert_no_path "ordinary-dry-run" "$NEWDATA" "$DUMPDIR"
+
+new_case "check-alias"
+run_expect "check-alias-dry-run" 0 "dry-run: validation OK" -- \
+    "$MIGRATE" "${BASE_ARGS[@]}" --check
+assert_no_path "check-alias-dry-run" "$NEWDATA" "$DUMPDIR"
+
+new_case "all-databases-dryrun"
+run_expect "all-databases-dry-run" 0 "dry-run: databases (3): appdb analytics postgres" -- \
+    env STUB_DBLIST="$(printf 'appdb\nanalytics\npostgres')" "$MIGRATE" \
+    --new-pg-bin "$PG_BIN" \
+    --host "$TMPROOT/source-sock" --port 55440 --user postgres \
+    --all-databases --source-datadir "$SRC_DATADIR" \
+    --new-datadir "$NEWDATA" --dump-dir "$DUMPDIR" --new-port 55450 --dry-run
+assert_no_path "all-databases-dry-run" "$NEWDATA" "$DUMPDIR"
+
+# --- Tests: columnar policy ------------------------------------------------
+
+new_case "columnar-refusal"
+run_expect "columnar-default-refusal-real" 1 "refusing migration: source contains pgrcolumnar table(s)" -- \
+    env STUB_COLUMNAR="public.events||r" "$MIGRATE" "${BASE_ARGS[@]}"
+assert_no_path "columnar-default-refusal-real" "$NEWDATA" "$DUMPDIR"
+
+new_case "columnar-refusal-dryrun"
+out=$(env STUB_COLUMNAR="public.events||r" "$MIGRATE" "${BASE_ARGS[@]}" --dry-run 2>&1) && \
+    fail "columnar-default-refusal-dry-run" "expected non-zero exit"
+case "$out" in *"appdb:public.events"*) ;; *) fail "columnar-default-refusal-dry-run" "missing table list: $out" ;; esac
+case "$out" in *"--convert-columnar-to-heap"*) ;; *) fail "columnar-default-refusal-dry-run" "missing remediation: $out" ;; esac
+pass "columnar-default-refusal-dry-run"
+assert_no_path "columnar-default-refusal-dry-run" "$NEWDATA" "$DUMPDIR"
+
+new_case "columnar-convert-dryrun"
+run_expect "columnar-convert-dry-run" 0 "columnar=convert-to-heap (1 table(s): appdb:public.events" -- \
+    env STUB_COLUMNAR="public.events||r" "$MIGRATE" "${BASE_ARGS[@]}" --convert-columnar-to-heap --dry-run
+assert_no_path "columnar-convert-dry-run" "$NEWDATA" "$DUMPDIR"
+
+new_case "columnar-reloptions"
+run_expect "columnar-convert-reloptions-refused" 1 "cannot safely convert pgrcolumnar table(s)" -- \
+    env STUB_COLUMNAR="public.events|sorted_by=kind|r" "$MIGRATE" "${BASE_ARGS[@]}" --convert-columnar-to-heap --dry-run
+out=$(env STUB_COLUMNAR="public.events|sorted_by=kind|r" "$MIGRATE" "${BASE_ARGS[@]}" --convert-columnar-to-heap --dry-run 2>&1 || true)
+case "$out" in *"reloptions=sorted_by=kind"*) ;; *) fail "columnar-convert-reloptions-refused" "missing reloptions detail: $out" ;; esac
+assert_no_path "columnar-convert-reloptions-refused" "$NEWDATA" "$DUMPDIR"
+
+new_case "columnar-partitioned"
+run_expect "columnar-convert-partition-refused" 1 "relkind=p" -- \
+    env STUB_COLUMNAR="public.events||p" "$MIGRATE" "${BASE_ARGS[@]}" --convert-columnar-to-heap --dry-run
+
+# --- Tests: extension policy -----------------------------------------------
+
+new_case "ext-unsupported"
+run_expect "unsupported-extension-refused" 1 "refusing migration: source extension(s) are not available" -- \
+    env STUB_EXTENSIONS="$(printf 'plpgsql|1.0\npgcrypto|1.4')" "$MIGRATE" "${BASE_ARGS[@]}" --dry-run
+out=$(env STUB_EXTENSIONS="$(printf 'plpgsql|1.0\npgcrypto|1.4')" "$MIGRATE" "${BASE_ARGS[@]}" --dry-run 2>&1 || true)
+case "$out" in *"appdb:pgcrypto=1.4"*) ;; *) fail "unsupported-extension-refused" "missing extension name: $out" ;; esac
+assert_no_path "unsupported-extension-refused" "$NEWDATA" "$DUMPDIR"
+
+new_case "ext-supported"
+EXTDIR="$CASE_DIR/extensions"
+mkdir -p "$EXTDIR"
+printf 'default_version = '\''1.0'\''\n' > "$EXTDIR/plpgsql.control"
+printf 'default_version = '\''1.4'\''\n' > "$EXTDIR/pgcrypto.control"
+run_expect "supported-extension-dry-run" 0 "dry-run: validation OK" -- \
+    env STUB_EXTENSIONS="$(printf 'plpgsql|1.0\npgcrypto|1.4')" "$MIGRATE" "${BASE_ARGS[@]}" \
+    --extension-dir "$EXTDIR" --dry-run
+assert_no_path "supported-extension-dry-run" "$NEWDATA" "$DUMPDIR"
+
+new_case "globals-enabled"
+run_expect "globals-enabled-dry-run" 0 "globals=enabled" -- \
+    "$MIGRATE" "${BASE_ARGS[@]}" --globals --dry-run
+assert_no_path "globals-enabled-dry-run" "$NEWDATA" "$DUMPDIR"
+
+# --- Tests: logical_upgrade.sh non-UTF8 refusal guard -----------------------
+
+LG_PG="$TMPROOT/lg-pg/bin"
+LG_PGRUST="$TMPROOT/lg-pgrust/bin"
+mkdir -p "$LG_PG" "$LG_PGRUST/share/extension"
+for tool in pg_dump pg_restore; do
+    cat > "$LG_PG/$tool" <<EOF
+#!/usr/bin/env bash
+if [ "\${1:-}" = "--version" ]; then echo "$tool (PostgreSQL) 18.7 (Debian 18.7-1.pgdg13+5)"; exit 0; fi
+exit 1
+EOF
+    chmod +x "$LG_PG/$tool"
+done
+cat > "$LG_PG/psql" <<'EOF'
+#!/usr/bin/env bash
+if [ "${1:-}" = "--version" ]; then echo "psql (PostgreSQL) 18.7 (Debian 18.7-1.pgdg13+5)"; exit 0; fi
+sql=""
+while [ $# -gt 0 ]; do
+    case "${1:-}" in
+        -c) shift; sql=${1:-} ;;
+        -h) shift ;;
+        -p) shift ;;
+        -U) shift ;;
+        -d) shift ;;
+    esac
+    shift
+done
+case "$sql" in
+    *"current_setting('server_version_num'), current_setting('server_version')"*)
+        printf '180007|18.7\n' ;;
+    *"SELECT 1"*)
+        printf '1\n' ;;
+    *pg_encoding_to_char*)
+        printf 'LATIN1\n' ;;
+    *"SHOW data_directory"*)
+        printf '%s\n' "${STUB_DATADIR:-}" ;;
+    *)
+        exit 1 ;;
+esac
+EOF
+chmod +x "$LG_PG/psql"
+cat > "$LG_PGRUST/postgres" <<'EOF'
+#!/usr/bin/env bash
+case "${1:-}" in
+    --version) echo "pgrust 0.4-beta (PostgreSQL 18.6 compatible)"; exit 0 ;;
+    -V) echo "postgres (PostgreSQL) 18.6"; exit 0 ;;
+    *) exit 1 ;;
+esac
+EOF
+cat > "$LG_PGRUST/initdb" <<'EOF'
+#!/usr/bin/env bash
+if [ "${1:-}" = "--version" ]; then echo "initdb (pgrust) 18.6"; exit 0; fi
+exit 1
+EOF
+chmod +x "$LG_PGRUST/postgres" "$LG_PGRUST/initdb"
+printf 'kspell\n' > "$LG_PGRUST/share/postgres.bki"
+printf 'default_version = '\''1.0'\''\n' > "$LG_PGRUST/share/extension/plpgsql.control"
+
+new_case "logical-nonutf8"
+run_expect "logical-non-utf8-refused" 1 "refusing non-UTF8 source database(s): latin1db=LATIN1" -- \
+    bash "$LOGICAL" \
+    --pg-bin "$LG_PG" --new-pgrust-bin "$LG_PGRUST" --share-dir "$LG_PGRUST/share" \
+    --host "$TMPROOT/source-sock" --port 55440 --user postgres \
+    --db latin1db --source-datadir "$SRC_DATADIR" \
+    --new-datadir "$NEWDATA" --dump-dir "$DUMPDIR" --new-port 55434 --dry-run
+assert_no_path "logical-non-utf8-refused" "$NEWDATA" "$DUMPDIR"
+
+printf '%s: %s passed, %s failed\n' "$SCRIPT_NAME" "$PASS_COUNT" "$FAIL_COUNT"

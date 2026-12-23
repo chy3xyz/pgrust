@@ -189,8 +189,12 @@ Prerequisites and gaps (read before production use):
     script's official PG18 pg_dump path if the source refuses them; use the
     v0.3 tooling documented in README/upgrade runbook.
   - pgrust v0.4 accepts UTF8 databases only. Target databases are created as
-    UTF8 from template0; non-UTF8 source data is transcoded by pg_dump and
-    must be validated.
+    UTF8 from template0. Non-UTF8 source databases (e.g. LATIN1) are refused
+    before any dump/target creation (including in --dry-run) because automatic
+    table checksums hash server-encoding bytes; convert them to UTF8 first
+    (for example into a UTF8 source database using pg_dump -E UTF8 and verify)
+    and rerun into a fresh target. SQL_ASCII is never safe to transcode
+    implicitly.
   - pg_restore runs with --exit-on-error --no-owner --no-privileges
     --no-tablespaces. Roles/globals, tablespaces, database-level owners/ACLs/
     settings, replication slots/subscriptions, and cross-database snapshot
@@ -1041,6 +1045,7 @@ case "$SOURCE_VERSION_NUM" in
 esac
 SOURCE_VERSION_LINE="$SOURCE_VERSION (server_version_num=$SOURCE_VERSION_NUM)"
 
+NON_UTF8_SOURCE_LIST=""
 i=0
 while [ "$i" -lt "$DB_COUNT" ]; do
     db=${DBS[$i]}
@@ -1050,8 +1055,20 @@ while [ "$i" -lt "$DB_COUNT" ]; do
     if ! source_psql "$db" -c "SELECT 1" >/dev/null 2>&1; then
         die "cannot connect to source database '$db' (check permissions/credentials)"
     fi
+    if ! db_enc=$(source_psql "$db" -c "SELECT pg_encoding_to_char(encoding) FROM pg_database WHERE datname = current_database()" 2>&1); then
+        die "could not query source database encoding for '$db': $(first_line "$db_enc")"
+    fi
+    db_enc=$(printf '%s' "$db_enc" | tr -d '[:space:]')
+    case "$db_enc" in
+        UTF8) ;;
+        '') die "could not determine source database encoding for '$db'" ;;
+        *) NON_UTF8_SOURCE_LIST="$NON_UTF8_SOURCE_LIST $db=$db_enc" ;;
+    esac
     i=$((i + 1))
 done
+if [ -n "$NON_UTF8_SOURCE_LIST" ]; then
+    die "refusing non-UTF8 source database(s):$NON_UTF8_SOURCE_LIST; pgrust v0.4 target accepts UTF8 only and automatic table checksums compare server-encoding bytes (pg_dump also emits source-encoding COPY data). Convert each source database to UTF8 first (e.g. create a UTF8 database from template0, load pg_dump -E UTF8 output, verify) and rerun into a fresh --new-datadir; no dump or target was created by this run"
+fi
 
 if src_data_dir=$(source_psql "${DBS[0]}" -c "SHOW data_directory" 2>/dev/null); then
     src_data_dir=$(printf '%s' "$src_data_dir" | tr -d '\r\n')

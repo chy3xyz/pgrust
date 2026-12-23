@@ -16,10 +16,11 @@ Related documents:
 
 - `docs/architecture/format-and-upgrade-policy.md` — format versions, upgrade
   path matrix, downgrade stance, open questions.
-- `docs/production/upgrade-live-results.md` — live macOS validation of
-  `preflight_upgrade.sh` and `logical_upgrade.sh` (same-release pgrust 0.4
-  round-trip; cross-version, downgrade, and native PG18 paths still
-  NEEDS-VERIFICATION).
+- `docs/production/upgrade-live-results.md` — live validation of
+  `preflight_upgrade.sh` and `logical_upgrade.sh` (W26 same-release pgrust 0.4
+  macOS round-trip; W174 local Linux Docker native PG18.7 -> pgrust 0.4 and
+  pgrust 0.4 -> native PG18.7 drills with `native_pg_migrate.sh`; cross-version
+  pgrust and production cutover still NEEDS-VERIFICATION).
 - `docs/runbooks/backup-restore-pitr.md` — logical backup, restore drill, PITR,
   rollback decision tree and drill log template.
 - `docs/runbooks/operations.md` — runtime baseline, systemd/supervisor,
@@ -66,7 +67,13 @@ Related documents:
    document §3.1 for exact tuple fields and bump rules.
 5. **UTF8 only in v0.4.** pgrust refuses non-UTF8 databases at create/connect
    time. Target databases in `logical_upgrade.sh` are created UTF8 from
-   `template0`; validate transcoding for native PG18 non-UTF8 sources.
+   `template0`. Native PG18 non-UTF8 source databases (for example LATIN1) are
+   refused by `logical_upgrade.sh` before any dump/target creation (including
+   `--dry-run`) and reported as a WARN by preflight; convert them to a UTF8
+   database first (for example create a UTF8 database from `template0`, load
+   `pg_dump -E UTF8` output, verify data) and rerun into a fresh target.
+   SQL_ASCII is never safe to transcode implicitly. `native_pg_migrate.sh`
+   similarly refuses non-UTF8 source databases.
 6. **Checksums on by default.** pgrust `initdb` enables data page checksums by
    default (`data_checksum_version = 1`), and `logical_upgrade.sh` initializes
    the target with `--data-checksums`. The packaged `pg_checksums` CLI
@@ -95,7 +102,8 @@ Related documents:
 | `pg_controldata` (`bin/pg_controldata` in release tarballs; workspace package `pg_controldata_cli`) | Read-only control-file CRC/WAL-segment validation, PG18 `pg_controldata` fields, and `PGRUST_FORMAT` marker status. Exits 0 even on CRC mismatch with a warning on stderr, which preflight treats as `FAIL`. |
 | `pg_checksums` (`bin/pg_checksums` in release tarballs; workspace package `pg_checksums_cli`) | Offline `--check` (read-only default), `--enable`, and `--disable` of PG18 data page checksums on a shut-down cluster, with `--filenode`, `--verbose`, `--progress`, and `--no-sync`; validates `global/pg_control`, scans `global/`, `base/`, and `pg_tblspc/`, validates pgrcolumnar per-table directories (`pgrc_*`) read-only through the columnar format's own CRCs/structure (CURRENT/manifest/parts/sections/sidecars/bankstats/stats runs/runrev/rowid/segext), counts/skips recognized staging or unrecognized auxiliary files without completed CRCs, explicitly refuses v0.3 `V1_MAGIC` segment main-fork files (dump/restore required), and exits nonzero on corrupt or mis-sized heap/index blocks or any bad columnar file; W144 adds read-only `--pgrc-archive=DIR` (repeatable; archived `<segment>.<off>.pgrc` parts, ignoring non-columnar archive files) and `--pgrc-spool=DIR` (repeatable; final/pending spool entries, skipping `.recv`/aux) plus automatic `PGDATA/pg_pgrc_spool` scan in `--check`, with `Columnar archive files scanned/skipped` and `Bad columnar archive files`; W147 adds read-only WAL-assisted binding via repeatable `--wal-dir=DIR` (`--check` only): scans exact `<24-hex>` WAL segments (all timelines, contiguous segment runs, clean zeroed tails; `.partial`/`.history`/`.backup` ignored) through `xlogreader`, decodes only `pgrc` `FILE_REF` records, requires/verifies matching archive parts (when `--pgrc-archive` is given) or final/pending spool entries (otherwise) by expected name, length, and masked CRC, reports missing/mismatched references and exits 1, and adds `Columnar WAL references`/`bound`/`missing` + `Bad columnar WAL references` summary lines; `--enable`/`--disable` reject archive/spool/WAL options and never mutate columnar, archived, or spooled files; W151 adds live manifest/generation binding when PGDATA pgrcolumnar table dirs are scanned with `--pgrc-archive`/`--wal-dir` (validates CURRENT commit pointer/newest manifest/part lengths+geometry+locator+DV triples and binds archived/spooled files/WAL `FILE_REF`s to live table files and the CURRENT/held manifest chain, with missing/stale/corrupt pointer and unreferenced-extra-archive errors, adding `Columnar table manifest bindings`/`Columnar archive manifest bindings`/`Bad columnar manifest bindings`; standalone behavior without PGDATA columnar dirs or without archive/WAL options unchanged; W154 adds WAL-scanned `RM_SMGR` `XLOG_SMGR_TABLE_DIR_GEN` (0x80, 12-byte locator + 32-byte `WalGen`) binding to live `dir/WALGEN` stamps and CURRENT/manifest generation chains (missing/stale/tampered/corrupt `WALGEN`, `MANIFEST_RESERVED_WALGEN`/stamped-generation checks, WAL generation ahead/behind/base/publisher/chain mismatch and missing intermediate generation errors, legacy unstamped with no stamp/records allowed, other resource managers/info skipped, malformed record errors, summary `Columnar WAL generation records`/`Columnar WAL generations bound`/`Columnar WAL generations missing`/`Bad columnar WAL generations`; scanner also handles recycled stale tail pages and resumes later initialized contiguous segments after a zero tail). Does not repair corruption, decode full column data, stream files, replay WAL, scan `.partial` segments, or infer references from WAL segments not provided. |
 | `pg_waldump` (`bin/pg_waldump` in release tarballs; workspace package `pg_waldump_cli`) | Offline read-only PG18-compatible WAL record/statistics decode/display (`--path`/`-p`, `-D/--pgdata`, `--start`/`--end`/`--limit`, `--rmgr`, `--xid`, `--relation`/`--block`/`--fork`, `--fullpage`, `--bkp-details`, `--quiet`, `--timeline`, `--follow`, `--stats[=record|rmgr]`, `--save-fullpage`); supports pgrust `pgrc` WAL descriptions and stops cleanly at an all-zero WAL tail (exit 0) while still erroring on nonzero/corrupt tail bytes. Does not verify WAL consistency or replay. |
-| `scripts/ops/logical_upgrade.sh` | Dump source databases with official PG18 `pg_dump -Fc` + SHA-256, create new pgrust data dir with pgrust `initdb`, start on private socket/new port, restore with PG18 `pg_restore`, verify, stop temporary server. Never performs switchover or deletes old/new data dirs. |
+| `scripts/ops/logical_upgrade.sh` | Logical upgrade/migration into a new pgrust data dir from pgrust 0.4 or native PG18 UTF8 source: dump source databases with official PG18 `pg_dump -Fc` + SHA-256, refuse non-UTF8 source databases, create new pgrust data dir with pgrust `initdb`, start on private socket/new port, restore with PG18 `pg_restore`, verify, stop temporary server. Never performs switchover or deletes old/new data dirs. Live-validated for native PG18.7 -> pgrust 0.4 in W174 (UTF8 DBs + non-UTF8 refusal). |
+| `scripts/ops/native_pg_migrate.sh` (W174) | Logical migration from pgrust 0.4 (or PostgreSQL 18 compatible source) to a brand-new official native PostgreSQL 18 target: official PG18 `pg_dump -Fc` + SHA-256, optional `--globals` (`pg_dumpall --globals-only`), native `initdb`/`postgres` on private socket/new port, `pg_restore` (or converted heap plain SQL for `--convert-columnar-to-heap`), verify tables/row counts/MD5 checksums/views/sequences/indexes/constraints/extensions/LOs/roles, stop target. Fails closed on `pgrcolumnar` tables by default (lists them and remediation), unsupported target extensions, non-UTF8/non-PG18 source, non-empty/symlink/overlapping target dirs. Never switches over or deletes old/new data dirs. Offline tests: `scripts/ops/test_native_pg_migrate.sh` (wired into `verify-all.sh --lane script-dry-runs`). |
 | `scripts/ops/backup_logical.sh` (W3) | Daily per-database logical backup with `.sha256`/`.meta`; used for pre-upgrade backups. |
 | `scripts/ops/restore_drill.sh` (W3) | Disposable PG18 restore drill proving a custom-format dump restores and verifies. |
 | `scripts/ops/pitr_drill.sh` (W3) | Native PG18 PITR drill; pgrust source path is gated/experimental and not production evidence. |
@@ -336,6 +344,13 @@ Notes and interpretation:
   and offline PASS/WARN/FAIL plus JSON output, and an offline preflight left
   the stopped data directory byte-, size-, and mtime-identical; see
   `docs/production/upgrade-live-results.md` for exact commands and results.
+  W174 extended this live to a native PostgreSQL 18.7 data directory/cluster
+  on Linux arm64 Docker: online preflight `PASS 36 / WARN 7 / FAIL 0`
+  (`online.flavor` native-or-unknown PASS, missing `PGRUST_FORMAT` marker
+  WARN, server version 18.7 vs 18.6 baseline WARN, LATIN1 DB and roles WARN),
+  offline `PASS 30 / WARN 3 / FAIL 0` with the stopped data directory
+  path/size/mode/mtime/SHA-256 manifest byte-identical before/after runs and
+  metadata `pgrust_format_status=legacy-absent`.
 
 ## 5. Choose the upgrade path
 
@@ -411,8 +426,14 @@ release notes and preflight show all format identifiers unchanged.
      README and the format policy (v0.4 refuses v0.3 columnar tables). Do not
      assume this script replaces v0.3 tooling; rehearse separately.
    - for native PG18 non-UTF8 databases: pgrust accepts UTF8 only; target
-     databases are created UTF8 from `template0`. Validate transcoding and
-     application behavior in rehearsal.
+     databases are created UTF8 from `template0`. `logical_upgrade.sh`
+     refuses non-UTF8 source databases before dumping or writing the target
+     (also in `--dry-run`); convert them to UTF8 first (for example
+     `CREATE DATABASE ... TEMPLATE template0 ENCODING 'UTF8'` and load
+     `pg_dump -E UTF8` output, then verify) and rerun into a fresh target.
+     Do not rely on implicit pg_dump transcoding (W174 showed checksum
+     verification compares server-encoding bytes and catches the mismatch
+     only after expensive work).
 6. Credentials: prefer `PGPASSFILE` (mode `0600`) or `--password-file` over
    `PGPASSWORD` in shell history/wrappers. Never pass passwords on the command
    line that is logged or stored in the ticket; the script never prints them.
@@ -534,6 +555,118 @@ staging rehearsal:
   application/release notes require it and the target default version differs;
 - reconfigure `pg_cron`/background worker settings (`pg_cron` 1.6 requires its
   documented preload/config if used; review extension docs).
+
+### 7.5 pgrust 0.4 -> native PostgreSQL 18 (`native_pg_migrate.sh`)
+
+Use `scripts/ops/native_pg_migrate.sh` when exporting a pgrust v0.4 cluster
+(ordinary tables, sequences, views, constraints, indexes, FKs, JSON/UTF8,
+large objects, compatible extensions) into a brand-new official native
+PostgreSQL 18 data directory. It is a logical dump/restore (no native
+`pg_upgrade`, no hand-off of a pgrust data directory). Live-validated in W174
+on Linux arm64 Docker `postgres:18` (`18.7` tools/target) with a W168 pgrust
+0.4 arm64 artifact; see `docs/production/upgrade-live-results.md` W174.
+
+Before the window:
+
+- install official PG18 binaries containing `postgres`, `initdb`, `pg_dump`,
+  `pg_restore`, `psql` (and `pg_dumpall` for `--globals`); pgrust tarballs do
+  NOT satisfy `--new-pg-bin` and are refused;
+- install native extension control/library files for every source extension
+  (`pgcrypto`, `hstore`, `uuid-ossp`, ...); unsupported pgrust-only extensions
+  fail closed before dump/target creation;
+- decide columnar handling (see below), globals (`--globals`), and manual
+  database-level metadata/settings/tablespaces/ACLs/slots;
+- choose a new/empty `--new-datadir` outside the source data dir and a free
+  `--new-port` not 5432 and not the source port; private Unix socket only.
+
+Dry run, then real migration (same arguments without `--dry-run`):
+
+```bash
+export NEW_PG_BIN=/usr/lib/postgresql/18/bin
+export PGPASSFILE=/etc/pgrust-backup/pgpass
+TS=$(date -u +%Y%m%dT%H%M%SZ)
+
+scripts/ops/native_pg_migrate.sh \
+  --new-pg-bin "$NEW_PG_BIN" \
+  --host db-primary.example.internal --port 5432 --user pgrust_upgrade \
+  --db appdb --db analytics \
+  --source-datadir /var/lib/pgrust \
+  --new-datadir /var/lib/postgresql/18/main-new \
+  --dump-dir "/var/backups/pgrust/native-$TS" \
+  --new-port 55435 --globals --dry-run
+
+scripts/ops/native_pg_migrate.sh \
+  --new-pg-bin "$NEW_PG_BIN" \
+  --host db-primary.example.internal --port 5432 --user pgrust_upgrade \
+  --db appdb --db analytics \
+  --source-datadir /var/lib/pgrust \
+  --new-datadir /var/lib/postgresql/18/main-new \
+  --dump-dir "/var/backups/pgrust/native-$TS" \
+  --new-port 55435 --globals --keep
+```
+
+Behavior and verification:
+
+1. **Preflight/fail-closed checks (before dump/target writes):** official
+   PG18 tool versions and non-pgrust target; target path safety/non-empty/
+   symlink/overlap with `--source-datadir`, `PGDATA`, and the connected
+   source `data_directory`; source PostgreSQL 18 compatible + UTF8 database
+   encodings; source extension availability in the native extension dir;
+   `pgrcolumnar` policy; `--globals` requires `pg_dumpall`.
+2. **Dump:** one official `pg_dump -Fc` per database into `--dump-dir`
+   (`<db>_<UTC>.dump`, mode `0600`) with SHA-256 self-check, `.sha256`,
+   `.meta`; existing dumps never overwritten. With `--globals`, official
+   `pg_dumpall --globals-only` writes `globals_<UTC>.sql`/`.sha256`/`.meta`
+   (mode `0600`; contents never printed). Without `--globals` a warning says
+   roles/globals are not migrated.
+3. **Target init/start/restore:** official native `initdb -n ... --no-locale
+   --encoding=UTF8 -A trust --data-checksums --no-instructions`, start native
+   `postgres` on private Unix socket + `--new-port`, verify official
+   version/UTF8/checksums/data_directory. Restore `pg_restore --exit-on-error
+   --no-owner --no-privileges --no-tablespaces`. With `--globals`, restore
+   filtered globals (skip only bootstrap superuser `CREATE/ALTER ROLE`)
+   before database restore.
+4. **`pgrcolumnar` handling (never silently dropped):** default **fail
+   closed** before any dump/target write if selected databases contain
+   `pgrcolumnar` tables; the error lists the tables and remediation. The
+   columnar AM does not exist on native PG18. For plain columnar tables
+   (no storage parameters/reloptions, not partitioned) pass
+   **`--convert-columnar-to-heap`**: the tool renders the custom archive to
+   plain SQL with `pg_restore --no-owner --no-privileges --no-tablespaces`,
+   removes `CREATE ACCESS METHOD pgrcolumnar` / pgrcolumnar
+   `default_table_access_method` DDL, restores as ordinary native heap, and
+   verifies every converted table's target AM is `heap`, no `pgrcolumnar`
+   access method remains, and row counts/checksums match. Columnar tables
+   with reloptions (e.g., `sorted_by`), partitioned columnar tables, or
+   unsupported objects are refused; export those manually
+   (`COPY`/`CREATE TABLE AS` into native heap) and rehearse separately.
+5. **Verify:** target UTF8 and no `pgrcolumnar` AM/tables; table lists and
+   access-method lists (source `pgrcolumnar` expected as target `heap`);
+   row counts for every user table; deterministic MD5 table checksums
+   (`--no-checksums`/`--checksum-row-limit N` to limit); view names + view row
+   counts; sequence names + `last_value::text || '|' || is_called::text`;
+   index and constraint (PK/unique/FK/check/exclusion) lists; extension
+   names/versions (version change allowed only to target control
+   `default_version`); large-object content hash multiset; restored globals
+   role names/attributes/settings when `--globals` is used.
+6. **Stop and retain:** stop the temporary native server gracefully; scan its
+   log for ERROR/FATAL/PANIC severity lines (excluding normal shutdown
+   `terminating connection due to administrator command`) and warn; print
+   `NATIVE_PG_MIGRATE_OK ...` and manual cutover steps. The target data dir
+   and dumps remain; old pgrust data dir/binaries are untouched. Failure
+   leaves the new target for inspection (do not delete old data); fix and
+   rerun into a fresh empty `--new-datadir`.
+
+Limitations (not migrated by per-database dumps; recreate manually):
+database-level owners/ACLs/comments/settings, user tablespaces, replication
+slots/subscriptions, cross-database snapshot consistency, pgrust-specific
+columnar reloptions/partitioning (refused), unsupported extensions (refused),
+and role password management (globals file mode `0600`, never print).
+Temporary target uses trust auth on a private socket; install production
+config/auth and perform the Section 8 cutover manually. Rollback before
+cutover: keep serving from the old pgrust server/data dir; after cutover:
+stop the native server, point config back to the old pgrust data dir/binary,
+verify, and redirect clients (or restore the pre-upgrade backup).
 
 ## 8. Cutover (explicit manual step)
 

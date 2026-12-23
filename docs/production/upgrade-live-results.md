@@ -468,3 +468,359 @@ and `logs/w97-{initdb-marker.txt,server-start.txt,shutdown-offline.txt,marker-re
 No script or Rust source changes were needed for W97. Remaining open:
 cross-version marker bump/downgrade with a second binary, `pg_combinebackup`
 live marker refusal, and native PostgreSQL 18 interoperability.
+
+## W174 native PostgreSQL 18 <-> pgrust live interoperability (2026-12-23)
+
+Status: live validation record for bidirectional logical migration between a
+native PostgreSQL 18 cluster and pgrust `v0.4-beta` on Linux arm64 (Docker
+`postgres:18`, `--network none`, non-root `postgres` uid 999, disposable
+clusters/sockets/dumps removed/archived after the drill). It proves logical
+dump/restore interop with official PG18.7 tools on a representative fixture;
+it is not a production certification, cross-version pgrust upgrade, or
+in-place native PG18 data-dir handoff. Evidence is under
+`/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w174-native-pg/`.
+
+### Environment, artifacts, and tools
+
+- Host: macOS arm64 (Darwin 26) driving Docker/OrbStack
+  `postgres:18` (`5bf055c7e002`, Debian 13 trixie, official PostgreSQL
+  `18.7-1.pgdg13+5`) with `--network none`; all commands ran inside the
+  container as `postgres` (uid 999).
+- Official PG18 tools: `/usr/lib/postgresql/18/bin`
+  (`postgres`, `initdb`, `pg_ctl`, `pg_dump`, `pg_restore`, `psql`,
+  `pg_dumpall`, `pg_config` all `18.7`); target extension dir
+  `/usr/share/postgresql/18/extension` (`pgcrypto 1.4`, `hstore 1.8`,
+  `uuid-ossp 1.1` available).
+- pgrust source/target artifact: reused W168 Linux arm64 dist tarball
+  `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w168-container/out/arm64-rerun/pgrust-0.4-beta-linux-aarch64.tar.gz`
+  SHA-256 `97b6218d0c84da25e627ee8958d7b70ed30c0198cf72b9e51327e8a3f28825ae`,
+  source commit `f1f6ea6c2e23d1c32b43e26bc33e9bb0c806820b` (`0.4-beta`,
+  `main_main/full`, includes W165); extracted to
+  `/work/pgrust/pgrust-0.4-beta-linux-aarch64/bin` (`postgres --version` ->
+  `pgrust 0.4-beta (PostgreSQL 18.6 compatible)`, `postgres -V` -> `postgres
+  (PostgreSQL) 18.6`, `initdb --version` -> `initdb (pgrust) 18.6`, 228
+  extension files / 48 `*.control`).
+- No pgrust Rust code or `Cargo.lock` changed; script/docs only.
+
+### Fixture clusters and representative data
+
+**Native PG18 source** `/work/run/native-data` created with official
+`initdb -n -D /work/run/native-data --no-locale --encoding=UTF8 -U postgres
+-A trust --data-checksums --no-instructions`, started with `pg_ctl` on
+`/work/run/native-sock:55432` (private Unix socket, `listen_addresses=''`):
+
+- databases `appdb` (UTF8), `analytics` (UTF8), `postgres` (UTF8),
+  `latin1db` (`TEMPLATE template0 ENCODING 'LATIN1' LC_COLLATE 'C'
+  LC_CTYPE 'C'`, table `public.latin1_notes` with `café`/`naïve` stored in
+  LATIN1 bytes `caf e9`/`na ef 76 65`), plus template0/template1;
+- roles `app_owner LOGIN`, `app_ro LOGIN` with `ALTER ROLE app_ro SET
+  statement_timeout = '30s'`, role comment on `app_owner`; database comment
+  on `appdb` and `ALTER DATABASE appdb SET work_mem='8MB'`;
+- `appdb`: schema `app`; enum `app.mood`; domain `app.positive_amount`;
+  tables `accounts` (PK, unique email, check/domain, JSONB, text[], UTF-8
+  `café 日本語 😀`, table/column comments), `orders` (identity PK, FK to
+  accounts, check, 2 indexes incl unique), `legacy_orders` +
+  `order_seq` (last_value 1002/is_called t), `journal` (enum, bytea, int[],
+  jsonb, date), `settings` (PK + `hstore`), `blobs` (large object oid;
+  `lo_from_bytea` + `lo_put`, 43 bytes `native patched-ject payload café
+  日本語`); views `active_accounts` (2 rows), `order_totals` (3 rows);
+  extensions `pgcrypto 1.4`, `hstore 1.8`, `uuid-ossp 1.1`; 9 app indexes,
+  33 app constraints; `digest('hello-world','sha256')` =
+  `afa27b44...e286d`, `uuid_generate_v5(uuid_ns_url(),...)` =
+  `68b3e694-dd08-51de-a943-be8a0428e088`;
+- `analytics`: `daily_stats` (3 rows, check/index/array), `daily_log`
+  (2 rows, sequence default), `stats_seq` (50/t), view `high_days` (2 rows);
+- `postgres`: `server_notes` (2 rows), view `server_notes_v` (2 rows).
+
+**pgrust 0.4 source** `/work/run/pgrust-source` created with pgrust `initdb
+-n -D ... --no-locale --encoding=UTF8 -U postgres -A trust --data-checksums
+--no-instructions` (`PGRUST_PGSHAREDIR=<bin>/share`,
+`RUST_MIN_STACK=33554432`, `ulimit -s 65520`, `io_method=sync`,
+`max_stack_depth=60000`), started on `/work/run/pgrust-source-sock:55440`:
+
+- databases `plaindb` (rich ordinary-only fixture: same schema/type/jsonb/
+  array/sequence/view/FK/check/index/comment/role/extension/LO shape as
+  native `appdb` with LO text `pgrust patched-ject payload café 日本語`),
+  `analytics` (3/2/2 rows, `stats_seq` 50/t), `postgres` (`server_notes` 2
+  rows + view), `appdb` (`CREATE ACCESS METHOD pgrcolumnar TYPE TABLE
+  HANDLER heap_tableam_handler; CREATE TABLE public.events (id, kind, val)
+  USING pgrcolumnar;` with index `events_kind_idx`, insert/update/delete
+  leaving 3 rows `1:alpha:1.5, 2:beta:2.5, 4:delta:5.0` sum 9, view
+  `event_totals`, ordinary `event_categories`/`event_notes` with FK);
+- roles `app_owner`/`app_ro` with `statement_timeout=30s` and role comment;
+  `plaindb` comment and `ALTER DATABASE plaindb SET work_mem='8MB'`.
+
+### 1. Native PG18 source -> pgrust target
+
+#### Preflight against native cluster
+
+Online (source running):
+
+```bash
+/scripts/preflight_upgrade.sh \
+  --data-dir /work/run/native-data \
+  --pgrust-bin /work/pgrust/pgrust-0.4-beta-linux-aarch64/bin \
+  --current-pgrust-bin /work/pgrust/pgrust-0.4-beta-linux-aarch64/bin \
+  --pg-bin /usr/lib/postgresql/18/bin \
+  --share-dir /work/pgrust/pgrust-0.4-beta-linux-aarch64/bin/share \
+  --host /work/run/native-sock --port 55432 --user postgres --db postgres \
+  --target-dir /work/run --scan-v03-columnar --json
+```
+
+Result: **exit 0**, valid JSON, `PASS 36 / WARN 7 / FAIL 0`, overall
+`WARN`; human run identical. Native flavor handling observed: `online.flavor`
+PASS `flavor=native-or-unknown`; `datadir.control*`/geometry/checksums CRC
+PASS (`pg_control_version=1800 catalog_version_no=202506291
+maxAlign=8 blcksz=8192 xlog_seg_size=16777216`); `datadir.pgrust_format`
+WARN missing marker (accepted legacy native baseline, no write);
+`online.server_version` WARN `18.7 (Debian 18.7-1.pgdg13+5)` vs policy
+baseline 18.6; `online.encoding` WARN `latin1db=LATIN1`; `online.roles` WARN
+2 non-builtin roles; `online.extensions` PASS 7 rows all matching target
+control `default_version`; `online.columnar` PASS none across 4 connectable
+databases; expected `binary.upgrade_pair`/`datadir.state`/`service.running`
+WARNs.
+
+Offline after graceful `pg_ctl stop -m fast` with two preflight runs
+(`--offline --scan-v03-columnar --json` and human): **exit 0** each,
+`PASS 30 / WARN 3 / FAIL 0` (`datadir.pgrust_format`, `datadir.state` PASS
+state=1, `datadir.controldata_tool` PASS via packaged pgrust
+`pg_controldata` on the native data dir, `datadir.columnar_v03` PASS no
+`V1_MAGIC` among 1837 files, `online.checks` skipped WARN). A full
+path/size/mode/mtime/SHA-256 manifest of `/work/run/native-data` was
+byte-identical before and after both offline runs
+(`ee15d235ea48188b644da3a8f7c911b6144f94f6346ad4de25cfb8340e30a228` both).
+
+#### Logical upgrade dry-run and real run
+
+```bash
+TMPDIR=/work/run /scripts/logical_upgrade.sh \
+  --pg-bin /usr/lib/postgresql/18/bin \
+  --new-pgrust-bin /work/pgrust/pgrust-0.4-beta-linux-aarch64/bin \
+  --share-dir /work/pgrust/pgrust-0.4-beta-linux-aarch64/bin/share \
+  --host /work/run/native-sock --port 55432 --user postgres \
+  --db appdb --db analytics --db postgres \
+  --source-datadir /work/run/native-data \
+  --new-datadir /work/run/pgrust-target-native-1 \
+  --dump-dir /work/run/dumps-native-to-pgrust --new-port 55434 --dry-run
+```
+
+Result: **exit 0**, `dry-run: validation OK`, source `18.7
+(server_version_num=180007)`, databases `(3): appdb analytics postgres`;
+no target/dump directories created. The same dry-run with
+`--all-databases` listed `(4): analytics appdb latin1db postgres` (before
+the non-UTF8 guard; see below).
+
+Real run (same arguments without `--dry-run`, with `--keep`): **exit 0**,
+`LOGICAL_UPGRADE_OK new_datadir=/work/run/pgrust-target-native-1
+new_port=55434 dump_dir=/work/run/dumps-native-to-pgrust databases=3
+tables=9 checksums=9 checksum_skipped=0 extensions_upgraded=0 verify_sql=0`.
+
+- Dumps (custom format, SHA-256 self-verified): `appdb`
+  15,865 B `2ba289f5...029810`, `analytics` 4,344 B
+  `69c09106...3900c0f`, `postgres` 2,235 B `c2badf6b...7a284`;
+  `.sha256`/`.meta` written, `pg_restore --list` readable.
+- pgrust target initialized UTF8/checksums (`SHOW data_checksums=on`,
+  `data_directory` matches), server ready
+  `18.6 (PostgreSQL 18.6 (pgrust 0.4-beta, build f1f6ea6) on
+  aarch64-unknown-linux-gnu, 64-bit)`; `pg_restore --exit-on-error
+  --no-owner --no-privileges --no-tablespaces` exit 0 for all three
+  databases (source `postgres` reused the fresh cluster's `postgres`).
+- Verification: `appdb` tables=6 checksums=6 columnar=0; `analytics`
+  tables=2 checksums=2; `postgres` tables=1 checksums=1; extension names/
+  versions match (`hstore 1.8`, `pgcrypto 1.4`, `plpgsql 1.0`,
+  `uuid-ossp 1.1` in appdb); no false ERROR/FATAL log warning (post-edit
+  rerun into `/work/run/pgrust-target-native-2`, dump dir
+  `/work/run/dumps-native-to-pgrust-2`, port 55437 also exit 0 with
+  identical 3/9/9 counts and clean server log).
+- Independent post-restore inspection (started the target data dir on a
+  private socket, then stopped; log clean): databases
+  `analytics|UTF8 appdb|UTF8 postgres|UTF8`; `appdb` counts accounts=3,
+  orders=4, legacy_orders=2, journal=2, settings=2, blobs=1,
+  active_accounts=2, order_totals=3; `order_seq=1002/true`; UTF-8 note
+  `café 日本語 😀`; JSONB `{"tier": "gold", "langs": ["en", "ja"]}`;
+  tags `vip,beta`; enum/array `mood=happy nums={1,2,3}`; hstore
+  `"name"=>"café"`; LO 43 bytes identical (`native patched-ject payload
+  café 日本語`); table/column comments preserved; `pgrust_am_count=0`;
+  app indexes=9, constraints=33; sequences in analytics `stats_seq=50/true`,
+  view `high_days=2`; `postgres` server_notes=2/server_notes_v=2.
+  Extensions/digest/uuid values match source; enum/domain types present
+  (`mood|e`, `positive_amount|d`). **Not migrated (documented limits):**
+  non-builtin roles `roles_present=0`, database comment `<null>`,
+  database-level `work_mem=4096` (source 8MB), user tablespaces/slots/ACLs
+  (none in fixture except LIMIT).
+
+#### Non-UTF8 native source handling (new early refusal)
+
+Live negative with `latin1db` (`--db latin1db --new-datadir
+/work/run/pgrust-target-latin1 --dump-dir /work/run/dumps-latin1 --new-port
+55436`): before the guard, `pg_dump` emitted source-encoding LATIN1 COPY
+bytes (`caf e9`), pgrust restored transcoded UTF-8 content (`caf c3 a9`),
+but automatic table checksum verification failed (`source=d24eec...,
+target=e9454c...`) after creating the dump/target (exit 1, no silent
+success). Fix in `scripts/ops/logical_upgrade.sh`: query each source
+database encoding during validation (before dry-run exit/dump/initdb) and
+refuse non-UTF8/unknown encodings with a clear remediation message; no
+dump or target is created. Re-verified live after the fix:
+
+- `--db latin1db --dry-run`: **exit 1**
+  `logical_upgrade.sh: error: refusing non-UTF8 source database(s):
+  latin1db=LATIN1; ...Convert each source database to UTF8 first ... no dump
+  or target was created by this run`; no directories created.
+- `--all-databases` real run: **exit 1**, same refusal naming
+  `latin1db=LATIN1`; no dumps/target created.
+- Offline coverage added to `scripts/ops/test_native_pg_migrate.sh`
+  (`logical-non-utf8-refused`), wired into `verify-all.sh
+  --lane script-dry-runs`.
+
+### 2. pgrust 0.4 source -> native PostgreSQL 18 target
+
+New tool `scripts/ops/native_pg_migrate.sh` (official PG18
+`pg_dump`/`pg_restore`/`psql`/`initdb`/`postgres`, optional `--globals` via
+`pg_dumpall`, private socket/new port, empty/new `--new-datadir`,
+SHA-256 dumps, manual cutover only). Offline tests:
+`scripts/ops/test_native_pg_migrate.sh` (26 cases).
+
+```bash
+# ordinary-only + globals + columnar refusal/conversion examples
+TMPDIR=/work/run /scripts/native_pg_migrate.sh \
+  --new-pg-bin /usr/lib/postgresql/18/bin \
+  --host /work/run/pgrust-source-sock --port 55440 --user postgres \
+  --db plaindb --db analytics --db postgres \
+  --source-datadir /work/run/pgrust-source \
+  --new-datadir /work/run/native-target-plain-1 \
+  --dump-dir /work/run/dumps-pgrust-to-native-plain \
+  --new-port 55450 --globals --keep
+```
+
+- Dry-run (`--dry-run`, no `--globals`): **exit 0**, validation OK, target
+  official `postgres`/`initdb` `18.7`, source `18.6 (180006)
+  flavor=pgrust`, databases `(3)`, `columnar=none`,
+  `extensions=verified available in /usr/share/postgresql/18/extension`,
+  `globals=disabled` warning, no target/dump dirs created.
+- Invalid targets/safety (all exit 1 before target/dump writes): pgrust
+  binaries as `--new-pg-bin` -> `required 'postgres' must be official
+  PostgreSQL 18, not pgrust: pgrust 0.4-beta (PostgreSQL 18.6
+  compatible)`; non-empty `--new-datadir` refused and sentinel file
+  SHA-256 unchanged, dump dir absent; columnar default refusal with
+  pre-existing empty target dir leaves it empty and dump dir absent;
+  unsupported extension (`--extension-dir` with only `plpgsql.control`)
+  refused listing `plaindb:hstore=1.8 plaindb:pgcrypto=1.4
+  plaindb:uuid-ossp=1.1`, no dirs created.
+- Ordinary-only real run + `--globals` (command above): **exit 0**,
+  `NATIVE_PG_MIGRATE_OK ... databases=3 tables=9 checksums=9
+  checksum_skipped=0 views=4 sequences=4 indexes=14 constraints=16
+  large_objects=1 extensions_upgraded=0 columnar_converted=0 globals=1`.
+  Dumps: `plaindb` 15,865 B `e2e9876d...6f9b54`, `analytics` 4,106 B
+  `8ec04d45...a9d1d`, `postgres` 2,217 B
+  `68325310...881bae`; globals SQL
+  `36815758...c463` (mode 0600, content never logged). Target native
+  PG18.7 `data_checksums=on`, `version=180007`; `pg_restore` exit 0 for
+  all three databases; globals filtered only bootstrap superuser
+  `CREATE/ALTER ROLE postgres` and restored roles/settings. Verification
+  passed: table lists/access methods, row counts + MD5 checksums, views
+  names + row counts, sequence lists + `last_value/is_called`, index and
+  constraint lists, extensions, large-object content hashes, and role
+  list/attributes/settings match source.
+- Independent native target inspection (started data dir, then stopped):
+  UTF8; extensions `hstore|1.8,pgcrypto|1.4,plpgsql|1.0,uuid-ossp|1.1`;
+  `plaindb` accounts=3 orders=4 legacy_orders=2 journal=2 settings=2
+  blobs=1 active_accounts=2 order_totals=3; `order_seq=1002/true`;
+  `café 日本語 😀`; JSONB/array/enum/hstore values match; LO text
+  `pgrust patched-ject payload café 日本語` (43 B); table/column comments
+  preserved; accounts AM `heap`; indexes=9 constraints=33; roles
+  `app_owner`, `app_ro` (with `statement_timeout=30s`) restored
+  (`roles_present=2`); `analytics` daily_stats=3 daily_log=2 high_days=2
+  stats_seq=50/true; `postgres` server_notes=2/server_notes_v=2.
+  Documented limits observed: `plaindb` database comment `<null>` and
+  `work_mem=4096` (source 8MB) not migrated; tablespaces/slots/ACLs not
+  migrated.
+
+#### Columnar handling: default fail-closed + explicit conversion
+
+- Default refusal (`--db appdb`, no conversion flag, real and dry-run):
+  **exit 1**, no dump/target created, message lists
+  `appdb:public.events` and remediation `--convert-columnar-to-heap` or
+  manual SQL/COPY/CREATE TABLE AS export; "pgrcolumnar data is never
+  silently dropped."
+- Conversion dry-run (`--convert-columnar-to-heap --dry-run`): **exit 0**,
+  `columnar=convert-to-heap (1 table(s): appdb:public.events; explicit
+  conversion removes pgrcolumnar access method)`. Columnar tables with
+  reloptions (`sorted_by=kind`) or partitioned (`relkind=p`) are refused
+  (offline tests).
+- Conversion real run:
+
+```bash
+TMPDIR=/work/run /scripts/native_pg_migrate.sh \
+  --new-pg-bin /usr/lib/postgresql/18/bin \
+  --host /work/run/pgrust-source-sock --port 55440 --user postgres \
+  --db appdb --source-datadir /work/run/pgrust-source \
+  --new-datadir /work/run/native-target-columnar-converted \
+  --dump-dir /work/run/dumps-pgrust-to-native-columnar \
+  --new-port 55451 --globals --convert-columnar-to-heap --keep
+```
+
+  **exit 0**, `NATIVE_PG_MIGRATE_OK ... databases=1 tables=3 checksums=3
+  views=1 sequences=0 indexes=3 constraints=3 large_objects=0
+  extensions_upgraded=0 columnar_converted=1 globals=1`; `pg_restore
+  --no-owner --no-privileges --no-tablespaces -f -` plain SQL transformed
+  to remove `CREATE ACCESS METHOD pgrcolumnar` and restore
+  `default_table_access_method=heap`; converted SQL SHA-256
+  `5a2ef2f3...4cf4ac`; psql restore exit 0; table AM comparison verified
+  every source table is `heap` on target and `pg_am` has no
+  `pgrcolumnar`. Independent native target inspection: `events_rows=3
+  sum=9`, `events_values=1:alpha:1.5,2:beta:2.5,4:delta:5`,
+  `events_am=heap`, `events_kind_idx=1`,
+  `event_totals=alpha:1.5,beta:2.5,delta:5`, `event_categories=2`,
+  `event_notes=2`, `fk_count=1`, `pgrust_am_count=0`, roles restored incl
+  `statement_timeout=30s`.
+
+Note: native PG18 technically re-creates `pgrcolumnar` as a user access
+method wrapping `heap_tableam_handler` if restored directly; the tool does
+not rely on that and defaults to fail-closed. `--convert-columnar-to-heap`
+produces ordinary heap tables and verifies the AM is `heap` on the native
+target. Still unrequested/unsupported: columnar `sorted_by`/reloptions
+conversion (refused), partitioned columnar conversion (refused), manual
+export path for those, and large-scale/columnar-differential validation.
+
+### 3. Static tests and validation (2026-12-23)
+
+| Check | Result |
+|---|---|
+| `bash scripts/ops/test_native_pg_migrate.sh` | **26 passed, 0 failed** (bash 3.2.57 on macOS host; help/guards/dry-run/columnar refusal+conversion/extension/globals/non-UTF8 logical guard) |
+| `bash scripts/ops/test_preflight_upgrade.sh` | **PASS** (7 marker + 7 CRC + 2 optional-tool failure + 1 checksum-disabled; preflight unchanged) |
+| `bash -n` / `shellcheck` changed scripts | **PASS** (`native_pg_migrate.sh`, `test_native_pg_migrate.sh`, `logical_upgrade.sh`, `verify-all.sh`) |
+| `scripts/ci/verify-all.sh --lane script-dry-runs` | **PASS** (includes new `test_native_pg_migrate.sh` block) |
+| `scripts/ci/verify-all.sh --lane doc-paths` | **PASS** |
+| `git diff --check` | **PASS** |
+
+### 4. Proven vs remaining gaps (W174)
+
+Proven live (local Linux arm64 Docker, one disposable fixture):
+native PG18.7 UTF8 source (multiple DBs, types/enum/domain/JSONB/arrays/
+bytea, sequences, views, FKs/checks/indexes, pgcrypto/hstore/uuid-ossp,
+large object, comments, roles, LATIN1 negative) -> pgrust 0.4 via
+preflight online/offline (read-only manifest unchanged), `logical_upgrade.sh
+--dry-run`/real all UTF8 DBs; pgrust 0.4 source (ordinary + pgrcolumnar) ->
+native PG18.7 target via `native_pg_migrate.sh` dry-run/real with globals,
+columnar default refusal, explicit `--convert-columnar-to-heap` conversion
+and heap AM/data verification, unsupported-extension/guard refusals, and
+independent target queries. Logical upgrade non-UTF8 early refusal fixed
+and tested; no pgrust Rust bug fixed (script/docs only). Evidence:
+`/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w174-native-pg/`.
+
+Still NEEDS-VERIFICATION / not claimed:
+- production cutover/rollback drill, service config (`pg_hba.conf`/
+  `postgresql.conf`), TLS/SCRAM, long-running/large-data dump+restore timing
+  and space, x86_64/release artifact, hosted CI wiring;
+- database-level owners/ACLs/comments/settings, tablespaces, replication
+  slots/subscriptions, cross-database snapshot consistency remain manual
+  (observed not migrated both directions); pgrust->native globals require
+  `--globals` (implemented/tested live) and role password hashes remain in
+  mode-0600 dump files; pgrust->native does not migrate `--globals`
+  automatically without the flag (warning printed);
+- columnar conversion with reloptions/partitioning/other pgrust-only
+  objects (refused), large-scale/compaction/sorted_by columnar conversion,
+  view dependency edge cases, and native->pgrust non-UTF8 conversion
+  (refused by design; manual UTF8 conversion path untested here);
+- v0.3 -> v0.4 pgrust upgrade and cross-version pgrust marker/catalog
+  bumps remain separate open work.
