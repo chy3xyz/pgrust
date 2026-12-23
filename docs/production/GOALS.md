@@ -1976,6 +1976,40 @@ host `~/.cargo` not mounted writable):
   Actions disabled). Evidence under
   `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w161-powerloss/`. Remaining:
   true power-loss/dropped/torn block writes need a Linux host/VM with
-  dm-flakey+power-cut harness, plus offline commit-status awareness for
-  aborted WAL publish records, multi-node partition/fencing, scale soak,
+  dm-flakey+power-cut harness, multi-node partition/fencing, scale soak,
   hosted workflow dispatch.
+
+
+### Item 6 follow-up W165 (2026-12-23)
+
+- **W165 offline pg_checksums commit-status awareness for aborted publish WAL
+  records:** added `crates/bin/pg_checksums/src/xact.rs` and integrated it
+  into `walgen.rs`/`repair.rs`/`main.rs`. Offline evidence is the stopped
+  primary's `pg_xact` CLOG SLRU (2 bits/xid, full `BLCKSZ` page required;
+  missing/truncated = unknown) plus shutdown `pg_control`
+  `checkPointCopy.nextXid` full-xid reconstruction (`fxid < nextXid`, epoch
+  matches current/previous window). CLOG `ABORTED` is aborted; `IN_PROGRESS`
+  is crash-implicit aborted only for clean primary `DB_SHUTDOWNED` shutdown
+  with no matching `pg_twophase` file (standby/PITR
+  `DB_SHUTDOWNED_IN_RECOVERY`, prepared transactions, subcommitted, recycled
+  epochs, and missing evidence stay fail-closed). Ahead-of-effective
+  `TABLE_DIR_GEN` records from provably aborted publishers are ignored and
+  counted (`Columnar WAL aborted generation records ignored`,
+  `WALGEN aborted WAL generation records ignored`, verbose per-table note);
+  committed/in-progress/prepared/unknown ahead still fail typed
+  `missing_generation` with status reason, malformed/conflicting duplicates
+  still fail, and `WALGEN`/CURRENT stamp binding is unchanged. `--repair-walgen`
+  plans with the same evidence (valid no-op/missing/corrupt safe rebuild;
+  unproven ahead refusal zero writes). Tests: `pg_checksums_cli` **60 CLI +
+  17 unit** macOS (**61 CLI + 17 unit** Linux incl. cfg shim; was 55/56+13),
+  fmt/clippy/security-ratchet pass. Live Linux arm64 Docker
+  (`postgres:18 --network none`) on the W161 pgrust artifact: real
+  crash-killed uncommitted publish above effective (gen 4..6 publisher 758
+  vs effective 3, `pg_xact` status 0 in-progress) after recovery -> offline
+  `--check --wal-dir` PASS read-only with 3 aborted ignored/3 bound/0
+  missing/0 bad; `--repair-walgen` exit 0 no-op ignored 3; committed/prepared/
+  unknown negatives exit 1 typed ignored 0; committed retry gen 6 PASS.
+  Evidence `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w165-walgen-offline/`.
+  Remaining: true power-loss/dm-flakey lab, WAL commit/abort epoch
+  correlation for PITR/standby in-progress, `pg_subtrans` offline resolution,
+  multi-node fencing/scale soak/x86_64/release, hosted Actions dispatch.

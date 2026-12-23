@@ -127,13 +127,29 @@ during publish/`--repair-walgen`, real block-layer EIO during publish and
 CHECKPOINT with offline `e2fsck -fy`/remount, SIGKILL of the pgrust process
 group with uncommitted publish flush + loop/dm detach/remount). It exposed
 and fixed recovery cleanup leaving `WALGEN` naming an aborted generation
-above effective `CURRENT`; after recovery `WALGEN/CURRENT` agree, but offline
-`pg_checksums --check --wal-dir` conservatively refuses aborted publish WAL
-records ahead of effective (`--repair-walgen` refuses exit 1 changing no
-files; the next committed publish makes `--check` pass). True power-loss
-/dropped/torn writes are not simulated: `dmsetup targets` on this host lacks
-`dm-flakey`/`dm-delay`; evidence is under
+above effective `CURRENT`; after recovery `WALGEN/CURRENT` agree. True
+power-loss/dropped/torn writes are not simulated: `dmsetup targets` on this
+host lacks `dm-flakey`/`dm-delay`; evidence is under
 `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w161-powerloss/`.
+
+W165 note: offline `pg_checksums --check --wal-dir` / `--repair-walgen`
+now uses the stopped primary's `pg_xact` CLOG plus shutdown `pg_control`
+`nextXid` to classify publisher transactions conservatively. Ahead-of-effective
+`TABLE_DIR_GEN` records whose publisher is provably aborted (CLOG `ABORTED`,
+or clean-primary `DB_SHUTDOWNED` crash-implicit in-progress with no prepared
+transaction state) are ignored and counted (`Columnar WAL aborted generation
+records ignored`); repair plans safely around them (valid stamp no-op,
+missing/corrupt stamp rebuilt from the effective chain). Committed ahead
+records still fail `missing_generation` (`publisher fxid ... status
+committed`); in-progress in a recovery/standby image (`DB_SHUTDOWNED_IN_RECOVERY`),
+prepared transactions, subcommitted/unknown/epoch-aliased/missing or
+truncated `pg_xact`, malformed/conflicting records, and `WALGEN`/CURRENT
+stamp mismatches still fail closed with no writes on repair refusal. Live
+validation on a real crash-killed pgrust PGDATA (`postgres:18 --network
+none`, W161 artifact + fresh `pg_checksums`): check PASS read-only with 3
+aborted ignored, repair no-op exit 0 ignored 3, committed/prepared/unknown
+copies exit 1, committed retry check PASS; tests 60/61 CLI + 17 unit;
+evidence under `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w165-walgen-offline/`.
 
 ## 3. Daily logical backup
 

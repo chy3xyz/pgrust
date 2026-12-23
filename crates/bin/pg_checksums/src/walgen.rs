@@ -32,6 +32,13 @@
 //!   effective manifest's publisher/`prev_gen` and `MANIFEST_RESERVED_WALGEN`
 //!   bit, and the live `WALGEN` entries must equal the newest record's
 //!   `WalGen` chain exactly.
+//! - WAL generation records ahead of the effective generation whose
+//!   `publisher_fxid` is provably aborted from offline `pg_xact`/shutdown
+//!   `pg_control` evidence (see [`crate::xact`]) are ignored and counted;
+//!   committed, prepared, in-progress, unknown, or ambiguous publishers still
+//!   fail `missing_generation`. Malformed/conflicting records are rejected by
+//!   the WAL scanner before this binding runs, and the live `WALGEN` stamp is
+//!   still validated unchanged against CURRENT.
 //!
 //! Records for locators with no live pgrcolumnar table directory are ignored
 //! (dropped tables can leave older records in retained WAL segments). All
@@ -44,11 +51,15 @@ use pgrc_format::wal::{WalGen, WALGEN_FILE_NAME};
 
 use crate::binding::TableBinding;
 use crate::wal::WalGenRecord;
+use crate::xact::XactStatusOracle;
 
 #[derive(Default)]
 pub(crate) struct WalGenOutcome {
     /// Decoded WAL generation records validated against a live table chain.
     pub(crate) bound: i64,
+    /// Ahead-of-effective WAL generation records ignored because their
+    /// publisher transaction is provably aborted from offline evidence.
+    pub(crate) aborted_ignored: i64,
     /// Missing-stamp / missing-generation diagnostics.
     pub(crate) missing: i64,
     /// All generation binding errors (including `missing` ones).
@@ -114,8 +125,72 @@ fn read_stamp(table: &TableBinding) -> Result<Option<Vec<u8>>, String> {
     Ok(Some(bytes))
 }
 
-fn bind_table(table: &TableBinding, records: &[&WalGenRecord]) -> (Vec<Issue>, Vec<String>, usize) {
-    bind_table_with_stamp(table, records, None)
+fn bind_table(
+    table: &TableBinding,
+    records: &[&WalGenRecord],
+    oracle: &XactStatusOracle,
+) -> (Vec<Issue>, Vec<String>, usize, usize) {
+    bind_table_with_stamp(table, records, None, oracle)
+}
+
+/// Split records into active records and ahead-of-effective records whose
+/// publisher is provably aborted from offline evidence. Only provably aborted
+/// records at a generation above `effective` are returned as ignorable; every
+/// other record stays active (committed/in-progress/unknown ahead records must
+/// keep failing) and malformed/conflicting records were already rejected by
+/// the WAL scanner.
+pub(crate) fn partition_aborted_ahead<'a>(
+    records: &[&'a WalGenRecord],
+    effective: u64,
+    oracle: &XactStatusOracle,
+) -> (Vec<&'a WalGenRecord>, Vec<&'a WalGenRecord>) {
+    let mut active = Vec::with_capacity(records.len());
+    let mut ignored = Vec::new();
+    for rec in records {
+        if rec.stamp.gen > effective && oracle.verdict(rec.stamp.publisher_fxid).is_aborted() {
+            ignored.push(*rec);
+        } else {
+            active.push(*rec);
+        }
+    }
+    (active, ignored)
+}
+
+/// Build the verbose diagnostic explanation for ignored aborted ahead WAL
+/// generation records.
+pub(crate) fn ignored_aborted_note(
+    table_dir: &str,
+    locator: &str,
+    effective: u64,
+    ignored: &[&WalGenRecord],
+) -> String {
+    let list = ignored
+        .iter()
+        .map(|rec| {
+            format!(
+                "gen {} publisher fxid {} (LSN {}, timeline {})",
+                rec.stamp.gen,
+                rec.stamp.publisher_fxid,
+                rec.lsn_text(),
+                rec.timeline
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!(
+        "table \"{table_dir}\" (locator {locator}) ignored {} TABLE_DIR_GEN WAL record(s) from provably aborted publisher(s) ahead of effective generation {effective}: {list}",
+        ignored.len()
+    )
+}
+
+fn publisher_status_text(oracle: Option<&XactStatusOracle>, fxid: u64) -> String {
+    match oracle {
+        Some(oracle) => format!(
+            "publisher fxid {fxid} status {}",
+            oracle.verdict(fxid).describe()
+        ),
+        None => format!("publisher fxid {fxid} status unavailable"),
+    }
 }
 
 /// Validate a candidate on-disk `WALGEN` image against the same binding rules
@@ -124,8 +199,9 @@ pub(crate) fn check_candidate_stamp(
     table: &TableBinding,
     records: &[&WalGenRecord],
     bytes: &[u8],
+    oracle: &XactStatusOracle,
 ) -> Result<(), Vec<String>> {
-    let (issues, _, _) = bind_table_with_stamp(table, records, Some(bytes));
+    let (issues, _, _, _) = bind_table_with_stamp(table, records, Some(bytes), oracle);
     if issues.is_empty() {
         Ok(())
     } else {
@@ -152,7 +228,8 @@ fn bind_table_with_stamp(
     table: &TableBinding,
     records: &[&WalGenRecord],
     stamp_override: Option<&[u8]>,
-) -> (Vec<Issue>, Vec<String>, usize) {
+    oracle: &XactStatusOracle,
+) -> (Vec<Issue>, Vec<String>, usize, usize) {
     let mut issues: Vec<Issue> = Vec::new();
     let mut notes: Vec<String> = Vec::new();
     let locator = format!("{}/{}/{}", table.spc, table.db, table.relfilenumber);
@@ -162,13 +239,15 @@ fn bind_table_with_stamp(
             "table \"{}\" has no CURRENT manifest-{effective}.pgrcm for WAL generation binding",
             table.dir_path
         )));
-        return (issues, notes, 0);
+        return (issues, notes, 0, 0);
     };
     let stamped = table
         .manifests
         .values()
         .any(|(m, _)| m.header.reserved & MANIFEST_RESERVED_WALGEN != 0);
     let has_records = !records.is_empty();
+    let (active_records, ignored_aborted) = partition_aborted_ahead(records, effective, oracle);
+    let has_active_records = !active_records.is_empty();
 
     // Live WALGEN stamp: shape and manifest agreement. In repair/candidate
     // mode the supplied bytes stand in for the live stamp file.
@@ -276,7 +355,7 @@ fn bind_table_with_stamp(
     // effective manifest when the newest generation is live); off-chain
     // records are abandoned aborted-publish branches and are not bound.
     let mut by_gen_all: BTreeMap<u64, Vec<&WalGenRecord>> = BTreeMap::new();
-    for rec in records {
+    for rec in &active_records {
         by_gen_all.entry(rec.stamp.gen).or_default().push(*rec);
     }
     let mut by_gen: BTreeMap<u64, &WalGenRecord> = BTreeMap::new();
@@ -358,10 +437,11 @@ fn bind_table_with_stamp(
             let latest_stamp = latest.stamp;
             if latest_gen > effective {
                 issues.push(missing_err(format!(
-                "missing_generation: table \"{}\" WAL generation record gen {latest_gen} (LSN {}, timeline {}) is ahead of live effective generation {effective}; its published files are missing",
+                "missing_generation: table \"{}\" WAL generation record gen {latest_gen} (LSN {}, timeline {}) is ahead of live effective generation {effective}; its published files are missing ({})",
                 table.dir_path,
                 latest.lsn_text(),
-                latest.timeline
+                latest.timeline,
+                publisher_status_text(Some(oracle), latest_stamp.publisher_fxid)
             )));
             } else if latest_gen < effective {
                 issues.push(err(format!(
@@ -467,10 +547,18 @@ fn bind_table_with_stamp(
         }
     }
 
-    if issues.is_empty() && has_records {
+    if !ignored_aborted.is_empty() {
+        notes.push(ignored_aborted_note(
+            &table.dir_path,
+            &locator,
+            effective,
+            &ignored_aborted,
+        ));
+    }
+    if issues.is_empty() && has_active_records {
         let min = by_gen.keys().next().copied().unwrap_or(0);
         let max = by_gen.keys().next_back().copied().unwrap_or(0);
-        let ignored = records.len().saturating_sub(by_gen.len());
+        let ignored = active_records.len().saturating_sub(by_gen.len());
         let mut note = format!(
             "table \"{}\" (locator {locator}) WAL generations {min}..={max} bound to WALGEN stamp and CURRENT manifest-{effective}",
             table.dir_path
@@ -481,8 +569,14 @@ fn bind_table_with_stamp(
             ));
         }
         notes.push(note);
+    } else if issues.is_empty() && has_records && !ignored_aborted.is_empty() {
+        notes.push(format!(
+            "table \"{}\" (locator {locator}) has no active WAL generation records after ignoring {} provably aborted ahead record(s)",
+            table.dir_path,
+            ignored_aborted.len()
+        ));
     }
-    (issues, notes, by_gen.len())
+    (issues, notes, by_gen.len(), ignored_aborted.len())
 }
 
 /// Bind decoded `XLOG_SMGR_TABLE_DIR_GEN` records to live table directories'
@@ -490,6 +584,7 @@ fn bind_table_with_stamp(
 pub(crate) fn bind_wal_generations(
     tables: &[TableBinding],
     records: &[WalGenRecord],
+    oracle: &XactStatusOracle,
 ) -> WalGenOutcome {
     let mut outcome = WalGenOutcome::default();
     let mut by_locator: BTreeMap<(u32, u32, u64), Vec<&WalGenRecord>> = BTreeMap::new();
@@ -520,8 +615,9 @@ pub(crate) fn bind_wal_generations(
             ));
             continue;
         }
-        let (issues, notes, bound) = bind_table(table, recs);
+        let (issues, notes, bound, aborted_ignored) = bind_table(table, recs, oracle);
         outcome.notes.extend(notes);
+        outcome.aborted_ignored += aborted_ignored as i64;
         if issues.is_empty() {
             outcome.bound += bound as i64;
         } else {
