@@ -298,6 +298,53 @@ verify. It is not a verification pass.
   manifest/table-dir binding); missing archive/spool entries cannot be inferred
   without a WAL scan; each columnar file is read whole into memory (no
   streaming validation).
+- W147 update: added optional WAL-assisted archive/spool binding to
+  `pg_checksums --check` via repeatable `--wal-dir=DIR` (`--check` only;
+  `--enable`/`--disable` reject it, read-only). It scans exact `<24-hex>` WAL
+  segment files directly in the given directories (ignoring `.history`,
+  `.backup`, `.partial`, `archive_status` and arbitrary files), groups by
+  timeline and contiguous segment runs, handles clean zeroed tails, and
+  decodes only `pgrc` `FILE_REF` records (`RM_PGRC_ID`, masked info `0xA0`)
+  via `pgrc_format::wal::FileRefRec::decode`; all other PostgreSQL/`pgrc`
+  records are skipped. For every reference the expected archive part name is
+  derived from `(timeline, lsn, seg_size)` and the spool name from the
+  16-hex LSN; matching archive parts (recursive basename lookup) and
+  final/pending spool entries are verified by `(spc, db, relnumber, file)`
+  via exact length and masked CRC with the record's publish-time patch
+  masks (`checked_masked_crc`). With `--pgrc-archive`, each referenced
+  archive part must exist and match there (present spool entries are also
+  verified but optional; spool entries are cleaned by checkpoint/shutdown);
+  without `--pgrc-archive`, each reference must have a matching final or
+  pending spool entry. Any present candidate that fails identity fails the
+  check; unreferenced extra archive/spool files remain standalone-validated
+  and ignored by binding. Summary adds `Columnar WAL references`, `bound`,
+  `missing`, and `Bad columnar WAL references`; errors include LSN, timeline,
+  table locator/file, length, masked CRC, and expected archive/spool names.
+  Synthetic tests cover clean archive+WAL, clean spool final/pending, missing
+  archive part (including when a spare spool entry exists), missing spool
+  entry, wrong valid archive identity/masked CRC, corrupted part byte,
+  unreferenced extra archive file, non-columnar/other-pgrc WAL records,
+  multi-segment/gap/multi-timeline/duplicate `--wal-dir`, read-only snapshots,
+  and option validation/help. Live validation on the W128 Linux arm64
+  artifact (release `pg_checksums`, script/evidence in
+  `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w147-pgchecksums-wal/`):
+  by-reference `pgrc_archive_parts` cluster (`reference`/`on`/`min_bytes=1`)
+  produced 7 archived `.pgrc` parts (all referenced by 7 `FILE_REF` records
+  in archived WAL segment `000000010000000000000001`) and 7 live spool
+  entries; clean `--check --pgrc-archive --wal-dir` PASS (966 files/2886
+  blocks/14 columnar files/7 archive files, `Columnar WAL references: 7`,
+  `bound: 7`, `missing: 0`, `Bad columnar WAL references: 0`, verbose logged
+  all 7 bindings), shutdown `pg_wal` scan exited 0 with 0 references
+  (zeroed tail handled), unreferenced extra valid `.pgrc` standalone-validated
+  without failing, missing referenced part exited 1 (`missing: 1`, bad WAL
+  refs 1), swapped valid archive files exited 1 with length mismatch, corrupt
+  archived part byte exited 1 with standalone+WAL failures, live spool+WAL
+  without archive bound 7/7, and `--enable`/`--disable` with `--wal-dir`
+  exited 1 with archive SHA-256 unchanged. Remaining limits: WAL-assisted
+  binding verifies file identity/availability, not full WAL replay, semantic
+  WAL record validation, live table-manifest binding, `.partial` segment
+  scanning, inference of references from absent WAL segments, repair, or full
+  column decode/streaming.
 - W124 update: fixed two offline-tool correctness gaps and re-ran the W120 live
   Linux validation with rebuilt workspace binaries on the W109 arm64 artifact:
   `pg_checksums` now skips pgrust `pgrcolumnar` per-table directories

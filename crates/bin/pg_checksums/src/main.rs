@@ -35,13 +35,17 @@
 //!   `std::io::Error` with Rust's ` (os error N)` suffix removed.
 
 mod columnar;
+mod wal;
 
+use std::collections::BTreeMap;
 use std::fs::{File, OpenOptions};
 use std::io::{self, IsTerminal, Read, Seek, SeekFrom, Write};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use controldata_utils::{DB_SHUTDOWNED, DB_SHUTDOWNED_IN_RECOVERY, PG_CONTROL_VERSION};
-use pgrc_format::spool::{parse_archive_name, parse_pending_name, parse_spool_name, SPOOL_DIR};
+use pgrc_format::spool::{
+    parse_archive_name, parse_pending_name, parse_spool_name, pending_name, SPOOL_DIR,
+};
 use types_core::BLCKSZ;
 
 /// The pg_checksums version whose behavior this port tracks.
@@ -82,6 +86,11 @@ struct Stats {
     archive_files_skipped: i64,
     bad_archive: i64,
     saw_archive: bool,
+    wal_refs: i64,
+    wal_refs_bound: i64,
+    wal_refs_missing: i64,
+    bad_wal_refs: i64,
+    saw_wal: bool,
     total_size: i64,
     current_size: i64,
     last_progress_report: i64,
@@ -105,6 +114,7 @@ struct ParsedOptions {
     verbose: bool,
     pgrc_archives: Vec<String>,
     pgrc_spools: Vec<String>,
+    wal_dirs: Vec<String>,
     operands: Vec<String>,
 }
 
@@ -168,6 +178,8 @@ Options:
   -f, --filenode=FILENODE  check only relation with specified filenode
       --pgrc-archive=DIR   check archived pgrcolumnar parts under DIR (repeatable)
       --pgrc-spool=DIR     check pgrcolumnar spool entries under DIR (repeatable)
+      --wal-dir=DIR        bind pgrcolumnar archive/spool files to FILE_REF
+                           WAL records under DIR (repeatable)
   -N, --no-sync            do not wait for changes to be written safely to disk
   -P, --progress           show progress information
   -v, --verbose            output verbose messages
@@ -176,7 +188,7 @@ Options:
 
 If no data directory (DATADIR) is specified, the environment variable PGDATA
 is used. --check also validates PGDATA/pg_pgrc_spool when that directory exists;
---pgrc-archive/--pgrc-spool are read-only and only valid with --check.
+--pgrc-archive/--pgrc-spool/--wal-dir are read-only and only valid with --check.
 
 Report bugs to <pgsql-bugs@lists.postgresql.org>.
 PostgreSQL home page: <https://www.postgresql.org/>
@@ -376,6 +388,7 @@ fn parse_options(args: &[String]) -> ParsedOptions {
         verbose: false,
         pgrc_archives: Vec::new(),
         pgrc_spools: Vec::new(),
+        wal_dirs: Vec::new(),
         operands: Vec::new(),
     };
     let mut i = 1usize;
@@ -462,7 +475,7 @@ fn parse_options(args: &[String]) -> ParsedOptions {
                         std::process::exit(1);
                     }
                 }
-                "pgrc-archive" | "pgrc-spool" => {
+                "pgrc-archive" | "pgrc-spool" | "wal-dir" => {
                     let value = if let Some(v) = inline_val {
                         v
                     } else {
@@ -472,10 +485,10 @@ fn parse_options(args: &[String]) -> ParsedOptions {
                         }
                         args[i].clone()
                     };
-                    if name == "pgrc-archive" {
-                        opt.pgrc_archives.push(value);
-                    } else {
-                        opt.pgrc_spools.push(value);
+                    match name {
+                        "pgrc-archive" => opt.pgrc_archives.push(value),
+                        "pgrc-spool" => opt.pgrc_spools.push(value),
+                        _ => opt.wal_dirs.push(value),
                     }
                 }
                 _ => {
@@ -999,6 +1012,201 @@ fn scan_pgrc_spool_dir(ctx: &mut Context, dir_path: &str, sizeonly: bool) -> i64
     total
 }
 
+/// Archive files under the provided archive directories, keyed by archive
+/// basename (`<24-hex-segment>.<8-hex-offset>.pgrc`). Nested subdirectories are
+/// included, matching `scan_pgrc_archive_dir`.
+fn archive_candidate_map(dirs: &[String]) -> BTreeMap<String, Vec<String>> {
+    let mut files: Vec<(String, u64)> = Vec::new();
+    for dir in dirs {
+        collect_pgrc_archive_files(dir, &mut files);
+    }
+    let mut map: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for (path, _len) in files {
+        let base = path.rsplit('/').next().unwrap_or(path.as_str()).to_string();
+        map.entry(base).or_default().push(path);
+    }
+    map
+}
+
+struct SpoolCandidateMap {
+    final_entries: BTreeMap<u64, Vec<String>>,
+    pending_entries: BTreeMap<String, Vec<String>>,
+}
+
+/// Final (`<16-hex LSN>`) and pending (`pending-...`) spool entry paths under
+/// the provided spool directories, top-level files only like
+/// `scan_pgrc_spool_dir`. `.recv`/auxiliary names are ignored.
+fn spool_candidate_map(dirs: &[String]) -> SpoolCandidateMap {
+    let mut map = SpoolCandidateMap {
+        final_entries: BTreeMap::new(),
+        pending_entries: BTreeMap::new(),
+    };
+    for dir in dirs {
+        let entries = match std::fs::read_dir(dir) {
+            Ok(d) => d,
+            Err(e) => pg_fatal(&format!(
+                "could not open directory \"{dir}\": {}",
+                os_error(&e)
+            )),
+        };
+        for entry_res in entries {
+            let entry = match entry_res {
+                Ok(e) => e,
+                Err(e) => pg_fatal(&format!(
+                    "could not read directory \"{dir}\": {}",
+                    os_error(&e)
+                )),
+            };
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if !matches!(
+                classify_spool_entry(&name),
+                SpoolEntry::Final | SpoolEntry::Pending(_)
+            ) {
+                continue;
+            }
+            let path = format!("{dir}/{name}");
+            let meta = match std::fs::symlink_metadata(&path) {
+                Ok(m) => m,
+                Err(e) => pg_fatal(&format!("could not stat file \"{path}\": {}", os_error(&e))),
+            };
+            if !meta.file_type().is_file() {
+                continue;
+            }
+            if let Some(lsn) = parse_spool_name(&name) {
+                map.final_entries.entry(lsn).or_default().push(path);
+            } else if parse_pending_name(&name).is_some() {
+                map.pending_entries.entry(name).or_default().push(path);
+            }
+        }
+    }
+    map
+}
+
+/// Bind every scanned `FILE_REF` WAL record to the archived `.pgrc` part
+/// and/or spool entry it names. Read-only.
+///
+/// Semantics:
+/// - Every matching archive part / spool entry (final LSN name or pending
+///   `pending-<spc>-<db>-<rel>-<file>` name) that exists is verified for the
+///   record's exact length and masked CRC (`pgrc_format::spool::masked_crc`
+///   with the record's publish-time patch masks).
+/// - When one or more `--pgrc-archive` directories are given, every WAL
+///   reference must have its expected archive part present and valid in one
+///   of them; a spool entry is optional extra evidence (spool entries are
+///   transient and normally removed after checkpoints/shutdown).
+/// - When no `--pgrc-archive` directory is given, every WAL reference must
+///   have a matching final or pending spool entry present and valid.
+/// - Any present but mismatching candidate is an error even if another
+///   candidate matched.
+fn bind_wal_references(
+    ctx: &mut Context,
+    references: &[wal::WalRef],
+    archive_dirs: &[String],
+    spool_dirs: &[String],
+) {
+    let archives = archive_candidate_map(archive_dirs);
+    let spool = spool_candidate_map(spool_dirs);
+    let have_archive_dirs = !archive_dirs.is_empty();
+    for reference in references {
+        let lsn_text = reference.lsn_text();
+        let archive_paths = archives
+            .get(&reference.archive_name)
+            .cloned()
+            .unwrap_or_default();
+        let mut spool_paths = spool
+            .final_entries
+            .get(&reference.lsn)
+            .cloned()
+            .unwrap_or_default();
+        let pending_key = pending_name(reference.dir, &reference.file_name);
+        if let Some(pending) = spool.pending_entries.get(&pending_key) {
+            spool_paths.extend(pending.iter().cloned());
+        }
+
+        let mut sources: Vec<(&'static str, String)> = Vec::new();
+        for path in &archive_paths {
+            sources.push(("archive part", path.clone()));
+        }
+        for path in &spool_paths {
+            let name = path.rsplit('/').next().unwrap_or(path.as_str());
+            let kind = if parse_spool_name(name).is_some() {
+                "spool entry"
+            } else {
+                "pending spool entry"
+            };
+            sources.push((kind, path.clone()));
+        }
+
+        let mut any_bad = false;
+        for (kind, path) in &sources {
+            match wal::verify_reference_file(path, reference) {
+                Ok(()) => {
+                    if ctx.verbose {
+                        log_info(&format!(
+                            "columnar WAL reference at LSN {} bound to {kind} \"{path}\" ({})",
+                            lsn_text,
+                            reference.identity_text()
+                        ));
+                    }
+                }
+                Err(reason) => {
+                    any_bad = true;
+                    log_error(&format!(
+                        "columnar WAL reference at LSN {lsn_text} (timeline {}) for {} ({} bytes, masked crc {:08X}) does not match {kind} file \"{path}\": {reason}",
+                        reference.timeline,
+                        reference.identity_text(),
+                        reference.len,
+                        reference.crc
+                    ));
+                }
+            }
+        }
+        if any_bad {
+            ctx.stats.bad_wal_refs += 1;
+            continue;
+        }
+
+        let have_source = if have_archive_dirs {
+            !archive_paths.is_empty()
+        } else {
+            !spool_paths.is_empty()
+        };
+        if !have_source {
+            ctx.stats.wal_refs_missing += 1;
+            ctx.stats.bad_wal_refs += 1;
+            if have_archive_dirs {
+                let spool_note = if spool_paths.is_empty() {
+                    format!(" (spool entry \"{}\" is also absent)", reference.spool_name)
+                } else {
+                    format!(
+                        " (a matching spool entry exists: {})",
+                        spool_paths.join(", ")
+                    )
+                };
+                log_error(&format!(
+                    "columnar WAL reference at LSN {lsn_text} (timeline {}) for {} ({} bytes, masked crc {:08X}) is missing: expected archive part \"{}\" was not found in the provided archive directories{spool_note}",
+                    reference.timeline,
+                    reference.identity_text(),
+                    reference.len,
+                    reference.crc,
+                    reference.archive_name
+                ));
+            } else {
+                log_error(&format!(
+                    "columnar WAL reference at LSN {lsn_text} (timeline {}) for {} ({} bytes, masked crc {:08X}) is missing: expected spool entry \"{}\" (or pending \"{pending_key}\") was not found in the provided spool directories (no --pgrc-archive directory was given)",
+                    reference.timeline,
+                    reference.identity_text(),
+                    reference.len,
+                    reference.crc,
+                    reference.spool_name
+                ));
+            }
+            continue;
+        }
+        ctx.stats.wal_refs_bound += 1;
+    }
+}
+
 /// Validate one pgrcolumnar per-table directory (or only sum its file sizes
 /// for the --progress total pass). Called only for `--check`; never opens
 /// files for write. Files are visited in name order so manifests are parsed
@@ -1356,6 +1564,7 @@ fn main() {
         for (name, paths) in [
             ("--pgrc-archive", &opt.pgrc_archives),
             ("--pgrc-spool", &opt.pgrc_spools),
+            ("--wal-dir", &opt.wal_dirs),
         ] {
             if !paths.is_empty() {
                 log_error(&format!("option {name} can only be used with --check"));
@@ -1411,6 +1620,7 @@ fn main() {
 
     let pgrc_archives = opt.pgrc_archives;
     let mut pgrc_spools = opt.pgrc_spools;
+    let wal_dirs = opt.wal_dirs;
     if ctx.mode == Mode::Check {
         let default_spool = format!("{datadir}/{SPOOL_DIR}");
         if std::path::Path::new(&default_spool).is_dir() {
@@ -1421,6 +1631,18 @@ fn main() {
             }
         }
     }
+    let wal_references = if ctx.mode == Mode::Check && !wal_dirs.is_empty() {
+        match wal::scan_wal_dirs(&wal_dirs) {
+            Ok(refs) => {
+                ctx.stats.saw_wal = true;
+                ctx.stats.wal_refs = refs.len() as i64;
+                refs
+            }
+            Err(msg) => pg_fatal(&msg),
+        }
+    } else {
+        Vec::new()
+    };
 
     /* Operate on all files if checking or enabling checksums. */
     if ctx.mode == Mode::Check || ctx.mode == Mode::Enable {
@@ -1450,6 +1672,9 @@ fn main() {
             ctx.stats.saw_archive = true;
             scan_pgrc_spool_dir(&mut ctx, dir, false);
         }
+        if ctx.stats.saw_wal {
+            bind_wal_references(&mut ctx, &wal_references, &pgrc_archives, &pgrc_spools);
+        }
 
         if ctx.showprogress {
             progress_report(&mut ctx.stats, true);
@@ -1478,6 +1703,17 @@ fn main() {
                 ctx.stats.archive_files_skipped
             );
         }
+        if ctx.stats.saw_wal {
+            println!("Columnar WAL references: {}", ctx.stats.wal_refs);
+            println!(
+                "Columnar WAL references bound: {}",
+                ctx.stats.wal_refs_bound
+            );
+            println!(
+                "Columnar WAL references missing: {}",
+                ctx.stats.wal_refs_missing
+            );
+        }
         if ctx.mode == Mode::Check {
             println!("Bad checksums:  {}", ctx.stats.badblocks);
             if ctx.stats.saw_columnar {
@@ -1486,8 +1722,16 @@ fn main() {
             if ctx.stats.saw_archive {
                 println!("Bad columnar archive files: {}", ctx.stats.bad_archive);
             }
+            if ctx.stats.saw_wal {
+                println!("Bad columnar WAL references: {}", ctx.stats.bad_wal_refs);
+            }
             println!("Data checksum version: {}", cf.data_checksum_version);
-            if ctx.stats.badblocks > 0 || ctx.stats.bad_columnar > 0 || ctx.stats.bad_archive > 0 {
+            if ctx.stats.badblocks > 0
+                || ctx.stats.bad_columnar > 0
+                || ctx.stats.bad_archive > 0
+                || ctx.stats.bad_wal_refs > 0
+                || ctx.stats.wal_refs_missing > 0
+            {
                 std::process::exit(1);
             }
         } else if ctx.mode == Mode::Enable {
