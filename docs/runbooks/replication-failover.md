@@ -653,6 +653,50 @@ reconciliation, SLA/RTO/RPO guarantee, or auto-failover production support;
 lab RTO/RPO numbers are single-host disposable observations only. Keep
 promotion gated and native PostgreSQL 18 as the source of truth.
 
+Experimental multi-container Docker HA/quorum/container-stop fencing drill
+(disposable single Docker host, opt-in, separate gated script; NOT
+multi-host/STONITH/production consensus/HA evidence):
+
+```bash
+# Live requires --experimental-ha-multicontainer (without it exit 3 GATED, no
+# temp dirs/containers/networks/volumes). Does not publish host ports.
+scripts/replication/ha_multicontainer_drill.sh --experimental-ha-multicontainer \
+  --pgrust-artifact-tar /path/to/pgrust-linux-aarch64.tar.gz \
+  --pgrust-sha256 <sha256> --pg-image postgres:18 \
+  --lease-ms 2000 --renew-ms 200 --failure-timeout-ms 500 --timeout 30 \
+  --work-dir /tmp --report /tmp/pgrust-ha-multicontainer-report.json
+
+# Validate artifact/options plan without contacting Docker, or test the gate:
+scripts/replication/ha_multicontainer_drill.sh --check ...
+scripts/replication/ha_multicontainer_drill.sh ...   # exits 3 GATED
+```
+
+`ha_multicontainer_drill.sh` (+ `ha_multicontainer_node.sh`) creates an
+isolated user-defined Docker bridge network with separate containers/PID/
+network namespaces for a pgrust primary, pgrust sync standby, three independent
+Perl TCP witness containers (`quorum_witness.pl` with persistent state volumes),
+and a coordinator/tooling container on official `postgres:18` (servers drop to
+`postgres`, pgrust binaries mounted read-only, data in container-local named
+volumes, no published host ports). It exercises lease epoch 1 + healthy
+renewals; real container `docker network disconnect` failure injection;
+local-only row + bounded SyncRep client timeout with no silent ack; witness
+majority epoch 2; automatic external **container_stop** fencing
+(`docker stop`, container not running + write-probe rejected) **before**
+`pg_promote`; timeline 1->2; acked checksum preserved/local-only excluded;
+bounded client retry to standby container IP; rebuild/rejoin via official
+`pg_basebackup` + `pg_verifybackup` async->sync; negative witness-minority
+`NO_MAJORITY` + stale epoch `STALE_EPOCH`; negative injected container-stop
+failure `FENCE_UNCONFIRMED` refusal with no promotion/dual-write. Default
+cleanup removes containers/network/volumes/temp dirs unless `--keep`. Report
+validation is fail-closed via `scripts/ci/experimental_report.py
+ha-multicontainer`. This is **single Docker host/local Docker daemon only**:
+separate containers are not multi-host/physical failure domains, witnesses are
+a simplified consensus simulation, fencing is not STONITH/out-of-band/storage
+lease fencing (`multi_host=false`, `stonith_proof=false`,
+`production_fencing=false`, `consensus_simulation=true`), and lab RTO/RPO are
+not production SLA. Keep promotion gated and native PostgreSQL 18 as source of
+truth.
+
 Experimental real kernel network-namespace/netem/iptables partition drill
 (disposable privileged container, opt-in, separate gated script; NOT
 multi-host/production HA/fencing evidence):

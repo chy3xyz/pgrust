@@ -2084,6 +2084,71 @@ provenance attestations; hosted dry-run/tag release unexecuted. Evidence:
   x86_64/release, hosted workflow dispatch, and pgrust promotion/failover
   remains gated/experimental (native PG18 is source of truth).
 
+### W181 update (2026-12-23): experimental multi-container HA/quorum/container-stop fencing drill
+
+- Added `scripts/replication/ha_multicontainer_drill.sh` + helper
+  `scripts/replication/ha_multicontainer_node.sh` (gated
+  `--experimental-ha-multicontainer`, default exit 3 no temp dirs/containers/
+  networks/volumes; `--check`/`--dry-run` validates artifact/options without
+  Docker; bounded `--lease-ms`/`--renew-ms`/`--failure-timeout-ms`/`--timeout`;
+  `--report`, `--keep`; container-internal ports 5432 refused; no published
+  host ports). Creates an isolated user-defined Docker bridge network with
+  separate containers/PID/network namespaces: pgrust primary, pgrust sync
+  standby (`s1`), 3 independent Perl TCP witness containers with persistent
+  per-witness state volumes, coordinator/tooling container on official local
+  `postgres:18` (pgrust artifact bind-mounted read-only; data in 5 named
+  container-local volumes; database processes drop to `postgres`).
+- Live validation on reused W168 Linux arm64 artifact (`f1f6ea6c2e`,
+  tarball SHA-256 `97b6218d...825ae`) with local `postgres:18` image
+  (`psql 18.7`): PASS exit 0 (9 steps), validator PASS.
+  Positive: epoch 1 3/3, acked rows 900/901 checksum
+  `2:630ae183...` timeline 1, healthy renewals; real `docker network
+  disconnect` container failure injection -> bounded SQL probe `timeout`;
+  local-only row 902; synchronous row 903 waited on `SyncRep` and bounded
+  client timeout with no ack and no commit; failure window + lease expiry;
+  witness majority epoch 2 3/3; automatic external container-stop fence
+  (`docker stop --timeout 5`, running true->false exit 0, post-fence write
+  probe rejected `connect_failed_rc=2`) confirmed before
+  `pg_promote(true, 30)=t`; timeline 1->2; acked checksum preserved;
+  local-only 902 absent; copied sync names cleared; post-promote row 904;
+  bounded client retry to standby container IP succeeded attempt 2 (1 failed
+  readonly, 1686 ms); lab failover RTO 6326 ms (single-Docker-host observation
+  only, not SLA). Rejoin removed old primary container/volume, rebuilt from
+  promoted via official `pg_basebackup` + `pg_verifybackup`, async->sync
+  (`received_tli=2`, full checksum `4:9be9392b...`, new sync rows 910..912
+  checksum `3:f1304511...`, final checksum `7:5875c2f0...`). Negative B stopped
+  witness containers w2/w3: renewal and epoch 3 promotion 1/3 `NO_MAJORITY`
+  refused (no fence/promote, standby recovery, timeline unchanged); stale
+  epoch 1 0/3 `STALE_EPOCH`. Negative C network disconnect + injected
+  container-stop failure (nonexistent target rc=1) with majority epoch 4 3/3:
+  `FENCE_UNCONFIRMED` refusal, no promote, old primary alive, standby rejects
+  write row 907, timeline unchanged, restore resumes sync replication.
+  Flags: `experimental_ha_multicontainer=true`, `production_supported=false`,
+  `automatic_failover=true` (exercised), `automatic_fencing=true`,
+  `fencing_kind=container_stop`, `fencing_scope=local_docker_daemon`,
+  `multi_host=false`, `consensus_simulation=true`, `stonith_proof=false`,
+  `production_fencing=false`.
+- Added `scripts/ci/experimental_report.py ha-multicontainer` fail-closed
+  validator + `scripts/replication/test_ha_multicontainer_report.py` (15
+  Python report tests, synthetic valid + tamper rejection for flags/topology/
+  quorum/fence-before-promote/no-silent-ack/checksums/negatives/rejoin/RTO/
+  cleanup), extended `scripts/replication/test_replication_drills.sh` (+10;
+  now 107 passed/0 failed), wired new Python report tests into
+  `scripts/ci/verify-all.sh --lane script-dry-runs`. Default cleanup removed
+  all containers/network/5 volumes (leftovers 0/0/0; no host ports). Evidence:
+  `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w181-ha-multicontainer/`
+  (`report.json`, `drill-stdout.log`, `drill-stderr.log`,
+  `validator-summary.txt`); no pgrust Rust bug/fix.
+- Remaining: single Docker host/local Docker daemon only (containers on one
+  bridge are not multi-host or physical failure domains), simplified witness
+  consensus simulation (no Raft/Paxos/Byzantine or production lease service),
+  container_stop fencing only (no STONITH/out-of-band power/network/storage
+  fencing or storage-level lease enforcement), no production failure detector
+  or guaranteed RTO/RPO/SLA, no autonomous continuous reconciliation/automatic
+  rejoin, no multi-failover long soak or power-loss/fsync faults, x86_64/
+  hosted workflow dispatch pending; pgrust promotion/failover remains
+  gated/experimental and native PG18 remains source of truth.
+
 ## W169 host-awake guard / W139 gap root cause update (2026-12-23)
 
 - **W139 Clamshell Sleep root cause:** saved `pmset -g log` capture
