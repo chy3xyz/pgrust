@@ -386,3 +386,76 @@ real host/VM/ non-privileged systemd/AppArmor/SELinux, x86_64/hosted CI,
 OOM-killer/cgroup memory pressure, power loss/torn writes, systemd-coredump
 pipe capture (file-core in W63), local-container-only single host, HA/fencing
 and native extension isolation.
+
+---
+
+## W184 update (2026-12-23): cgroup-v2 OOM memory pressure + core capture
+
+W184 ran `scripts/ops/oom_coredump_drill.sh` (**48 passed, 0 failed**) in a
+fresh privileged Ubuntu 24.04 arm64 container with systemd 255.4 PID 1 and
+`--cgroupns=private --network none`, using the same W168 pgrust 0.4-beta arm64
+artifact (`f1f6ea6c2e`, tarball SHA-256 `97b6218d...825ae`) and clean-host
+layout (`/opt/pgrust`, postgres uid 996 here, PG16 apt psql client for SQL).
+The private cgroup namespace exposed a writable delegated cgroup v2 memory
+controller (`cpuset cpu io memory pids`), `/system.slice/pgrust.service`
+`memory.max/high/swap.max/oom.group/memory.events`, with no VM-global cgroup
+writes.
+
+- Bounded drop-in: `MemoryMax=384M` (fresh-cluster status peak ~250 MB; 256M
+  is tight), `MemorySwapMax=0`, `memory.high=max` (default unset).
+  `MemoryHigh=300M < MemoryMax=384M` was probed and rejected by the drill:
+  pgrust warned `Set MemoryHigh equal to MemoryMax` and the kernel throttled
+  (`memory.events high` 1,490+, 7–10 s SQL connect, ~114 s to reach OOM).
+- Default pressure guard: a 512 MB SQL allocation under `MemoryMax=384M` and
+  default `pgrust.memory_cancel_threshold=90` was cancelled with SQL
+  `ERROR: out of memory ... memory_cancel_threshold canceled` in 0.67 s, no
+  `oom_kill` increment, same MainPID, committed rows intact.
+- Forced child-generation OOM (`pgrust.memory_cancel_threshold=0` drill
+  override): kernel killed the server-generation child (unit `memory.events`
+  `oom 0->1`, `oom_kill 0->1`, peak 402,644,992 / max 402,653,184 bytes); the
+  postmaster parent reinitialized a new generation in **0.920 s** under the
+  same MainPID; systemd logged the OOM notice; pgrust logged signal 9 child
+  termination, `reinitializing`, WAL `automatic recovery`, ready. Committed
+  rows 1,2 survived; open uncommitted row id 999 absent.
+- Real unit fix: with systemd's default `OOMPolicy=stop`, that child OOM made
+  systemd enter `deactivating/stop-sigterm`, wait the full 90 s
+  `TimeoutStopSec` (`State 'stop-sigterm' timed out. Killing.`), then SIGKILL
+  + 5 s `RestartSec` (~95 s outage) even though pgrust recovered internally.
+  `deploy/systemd/pgrust.service` now sets `OOMPolicy=continue`, keeping the
+  unit active for internal generation recovery while MainPID death still
+  triggers `Restart=on-failure`.
+- Forced whole-unit cgroup OOM (`memory.oom.group=1`): root `memory.events`
+  `oom_kill 6->9`, `oom_group_kill 1->2`; systemd recorded
+  `Main process exited, code=killed, status=9/KILL` / `Failed with result
+  'signal'` and restarted MainPID 6680->8413, ready in **5.798 s**,
+  `NRestarts 0->1`; new cgroup still `memory.max=402653184`,
+  `memory.oom.group=0`. Committed rows 1,2,3 survived; uncommitted id 998
+  absent; WAL recovery clean.
+- Coredump: the container installed `systemd-coredump`; its sysctl snippet
+  changed shared OrbStack VM-global sysctls to pipe `systemd-coredump`
+  (`fs.suid_dumpable=2`), but the kernel refused the pipe helper in container
+  namespaces (`coredump: core_pattern handlers not supported in namespaces` /
+  `format_corename failed, aborting core`), so `coredumpctl list` was empty
+  and `/var/lib/systemd/coredump` empty — exact blocker recorded, not faked.
+  Sysctls were restored (`core`, `core_uses_pid=1`, `suid_dumpable=0`) and
+  proved via a fresh container after removal. File-core path (restored
+  `core_pattern=core`, drill `LimitCORE=infinity`): SIGSEGV MainPID (3 signal
+  attempts) -> `code=dumped, status=11/SEGV` / `Failed with result
+  'core-dump'`; `/var/lib/pgrust/core.8413`, ELF `7f454c46`, mode `0600`
+  `postgres:postgres`, logical 99,483,385,856 bytes / 12,120 KiB allocated
+  (sparse), head-4KiB SHA-256
+  `c77020291c3f0bfbc2e6cfe5b749887e3d32b7a8f5809a515699d55c67bc2252`; unreadable
+  by `nobody`; removed after metadata; secret sentinel absent; committed row
+  survived; offline `pg_checksums --check` rc 0 (`Files scanned: 958`,
+  `Blocks scanned: 2806`, `Bad checksums: 0`); restarted SQL OK; healthcheck
+  healthy; cleanup restored baseline unit (`memory.max=max`, core soft 0).
+- `systemd-analyze verify` exit 0 and `systemd-analyze security --offline=yes`
+  **4.1 OK** on the updated unit. New reusable drill
+  `scripts/ops/oom_coredump_drill.sh` + 55-case offline
+  `scripts/ops/test_oom_coredump_drill.sh` (wired into `script-dry-runs`).
+  Evidence `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w184-oom-coredump/`
+  (`README.md`, `env.txt`, `live/`, `logs/`); details in
+  `docs/runbooks/operations.md` §14. Remaining: real host/VM and
+  non-privileged systemd/AppArmor/SELinux, kernel pipe/systemd-coredump
+  capture (blocked in container namespaces), x86_64/hosted CI, power loss/fsync,
+  multi-node HA/fencing, native extension isolation and long soak.

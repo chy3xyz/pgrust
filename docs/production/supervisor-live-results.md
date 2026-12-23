@@ -332,3 +332,31 @@ rollback are in `docs/runbooks/operations.md` §13; evidence
 single-container arm64 evidence; open gaps include real host/VM/OOM/power-loss,
 core dumps/systemd-coredump, HA/fencing, extension isolation, x86_64/hosted CI
 and release-tarball docs packaging.
+
+---
+
+## W184 update (2026-12-23): cgroup OOM/core capture and supervisor memory note
+
+W184 exercised cgroup v2 OOM and core capture through the systemd unit path
+(`docs/runbooks/operations.md` §14; `docs/production/systemd-live-results.md`
+W184 update; 48/48 live checks, 55/55 offline `test_oom_coredump_drill.sh`),
+not through `pgrust-supervisor.sh`. Observed: pgrust's default memory guard
+cancelled a 512 MB query under `MemoryMax=384M` in 0.67 s without OOM;
+forced child-generation OOM (`memory_cancel_threshold=0`) recovered in 0.92 s
+via postmaster parent reinit and forced whole-unit OOM group restart took
+5.8 s via systemd; file core `core.8413` (mode 0600, sparse 99.48 GB logical /
+12.1 MiB allocated) was captured under `/var/lib/pgrust`; kernel
+`systemd-coredump` pipe capture was refused in container namespaces (exact
+blocker recorded, sysctls restored). No supervisor bug was found or change
+needed in W184.
+
+Important operational boundary: `pgrust-supervisor.sh` is a process
+watchdog/crash-artifact wrapper and does **not** create a cgroup, set
+`memory.max`/`memory.high`, or otherwise cap RSS (a shell `ulimit` is not a
+reliable memory ceiling for pgrust's threads/JIT). Run the supervisor under
+the `deploy/systemd/pgrust.service` memory drop-in (`MemoryMax=`, swap 0,
+leave `MemoryHigh` unset or equal to `MemoryMax`) or inside a container with
+a `--memory`/cgroup v2 limit; do not rely on the supervisor alone for OOM
+containment. Remaining gaps unchanged: real host/VM/non-privileged
+systemd/AppArmor/SELinux, kernel pipe/systemd-coredump capture, x86_64/hosted
+CI, multi-node HA/fencing, extension isolation and long soak.

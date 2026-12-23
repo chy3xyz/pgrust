@@ -97,6 +97,15 @@ ExecStart=/usr/bin/env RUST_MIN_STACK=33554432 ${PGRUST_BIN} -D ${PGDATA} -c io_
 Restart=on-failure
 RestartSec=5s
 
+# If the kernel OOM killer selects a child server generation, pgrust's own
+# postmaster crash-supervisor parent reinitializes it in-place within ~100 ms.
+# systemd's default OOMPolicy=stop for services would instead stop the whole
+# unit on any OOM-killed process (observed: 90 s TimeoutStopSec wait before
+# SIGKILL, then RestartSec); keep the unit running so the internal recovery
+# wins. If the postmaster (MainPID) itself is OOM-killed the unit still fails
+# with result 'oom-kill' and Restart=on-failure restarts it after RestartSec.
+OOMPolicy=continue
+
 # SIGHUP reloads postgresql.conf/pg_hba.conf (pgrust's postmaster forwards it
 # to the server generation; SIGHUP-scoped GUCs take effect without a restart).
 ExecReload=/bin/kill -HUP $MAINPID
