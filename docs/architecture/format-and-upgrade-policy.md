@@ -200,7 +200,10 @@ suite checks the string/numeric agreement.
   binding when a PGDATA pgrcolumnar table directory is scanned with
   `--pgrc-archive`/`--wal-dir` (`CURRENT`/manifest/part/sidecar binding,
   archive/spool-to-live-file binding, stale/missing/corrupt pointer and
-  unreferenced-extra-archive errors); see §6 item 10.
+  unreferenced-extra-archive errors); W154 extends `--wal-dir` with WAL
+  `XLOG_SMGR_TABLE_DIR_GEN` / live `WALGEN` generation-stamp binding
+  (generation chain/base/publisher/manifest stamped-bit checks and missing/
+  stale/tampered/corrupt stamp errors); see §6 item 10.
 - UTF8 is the only accepted server encoding in v0.4; non-UTF8 databases are
   refused at `CREATE DATABASE` and connect time
   (`docs/design/carve-ratifications.md:362-393`). A stock PG 18 data directory
@@ -861,6 +864,57 @@ General rules:
     or `.partial` segment scanning; archive/spool files for dropped/retired
     tables or no-longer-held generations fail the live manifest binding by
     design; `--wal-dir` still ignores segments not provided.
+    W154 extends `pg_checksums --check --wal-dir` with live WAL generation
+    binding for columnar table directories: the WAL scanner additionally
+    decodes `RM_SMGR_ID` records whose masked info byte is
+    `XLOG_SMGR_TABLE_DIR_GEN` (`0x80`: 12-byte native-endian relation locator
+    plus 32-byte little-endian `WalGen` payload; other resource managers and
+    other `smgr` info bytes are skipped without decoding). Malformed/short
+    or structurally invalid payloads (`WalGen` shape/publisher/base rules)
+    are reported as malformed records. Each live table locator's decoded
+    records must form a consistent base/publisher chain (conflicting
+    duplicate generations, base-publisher disagreement with the base record
+    or held manifest, and a referenced base generation missing inside the
+    observed WAL range are `missing_generation` errors; a base older than the
+    oldest provided WAL segment is allowed because older WAL segments can be
+    recycled/reclaimed). The newest WAL generation must equal the live
+    effective (CURRENT) manifest generation (ahead = published files missing,
+    behind = supplied WAL does not cover the newest publish), agree with the
+    manifest's publisher and `prev_gen`, and a held manifest carrying WAL
+    evidence must carry `MANIFEST_RESERVED_WALGEN` (`1`). The live
+    `dir/WALGEN` text (validated standalone by `columnar.rs` too) must decode
+    (`WalGen::decode_entries`/`check_entries`), its entries must agree with
+    the matching held manifests, a stamped directory (any manifest with
+    `MANIFEST_RESERVED_WALGEN`) must have `WALGEN`, a stamp naming a
+    generation above the effective one is `missing_generation`, a stamp below
+    it is stale (for stamped/WAL-backed tables), its base generation must
+    match the effective manifest's `prev_gen`/base publisher, and its entries
+    must equal the newest WAL record's `WalGen` exactly. Legacy unstamped
+    directories with neither `WALGEN` nor generation records remain legal
+    (W149 legacy policy). Records for locators without a live columnar table
+    directory are ignored (dropped tables can leave older records in retained
+    WAL). Summary adds `Columnar WAL generation records`, `Columnar WAL
+    generations bound`, `Columnar WAL generations missing`, and `Bad columnar
+    WAL generations` when generation binding is active; clear per-table
+    errors exit 1. The WAL scanner's clean zero-tail handling now accepts a
+    zero record boundary within the current page followed by untouched
+    recycled stale pages (a valid WAL page header for another absolute page
+    address) and resumes at later contiguous initialized segments after a
+    zero tail, while still rejecting nonzero bytes in the current page;
+    necessary for real archived + `pg_wal` WAL sets produced across shutdown
+    checkpoints/segment switches. W154 live validation on the W149 Linux arm64
+    artifact: 14 `TABLE_DIR_GEN` records (gen 1..14) bound to live `WALGEN`
+    gen14/base13 and CURRENT `manifest-14`, PGDATA unchanged; removing
+    `WALGEN`, a stale genA stamp, tampered publisher, corrupt stamp text,
+    WAL generations ahead of live PGDATA, and WAL generations behind live
+    PGDATA each exited 1 with clear errors and nonzero
+    missing/bad counters; `--enable`/`--disable --wal-dir` still rejected
+    with files unchanged. Evidence:
+    `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w154-pgchecksums-walgen/`.
+    Limits: no WAL replay, commit-status inference across all publishers,
+    repair, full column decode, or `.partial` segment scanning; base links
+    older than provided WAL and records for absent locators stay ignored;
+    summary counts are generation records, not tables.
     W124 live validation on the W109 Linux
     arm64 artifact with rebuilt tools: fresh `initdb` `pg_checksums --check`
     PASS (950 files, 2875 blocks, 0 bad, checksum version 1); after starting

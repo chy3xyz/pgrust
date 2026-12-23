@@ -18,8 +18,8 @@ use pgrc_format::facts::{FactsHeader, FactsImage};
 use pgrc_format::geom::{band_count, granule_count, GranuleGrain};
 use pgrc_format::manifest::{
     ext_records, stats_ref, with_stats_ref, CommitPointer, Manifest, ManifestHeader, PartRecord,
-    COMMIT_POINTER_LEN, MANIFEST_MAGIC, PART_FLAG_ROWMAP, PART_ROWMAP_FORM_SHIFT,
-    PART_ROWMAP_GRANULES,
+    COMMIT_POINTER_LEN, MANIFEST_MAGIC, MANIFEST_RESERVED_WALGEN, PART_FLAG_ROWMAP,
+    PART_ROWMAP_FORM_SHIFT, PART_ROWMAP_GRANULES,
 };
 use pgrc_format::part::{
     FooterFixed, PartHeader, PartTail, SectionEntry, SectionKind, FOOTER_MAGIC,
@@ -34,7 +34,8 @@ use pgrc_format::sidecar::{encode_stats_payload, SidecarFileHeader, SidecarKind,
 use pgrc_format::spool::{archive_name, masked_crc, parse_pending_name, pending_name, spool_name};
 use pgrc_format::statsrun::{encode_run, RunImage, RunRef};
 use pgrc_format::wal::{
-    DirLoc, FileRefRec, SmallMasks, XLOG_PGRC_FILE_REF, XLOG_PGRC_ROWID_RESERVE,
+    DirLoc, FileRefRec, SmallMasks, WalGen, WALGEN_FILE_NAME, XLOG_PGRC_FILE_REF,
+    XLOG_PGRC_ROWID_RESERVE,
 };
 use pgrc_format::wire::crc32c;
 use pgrc_format::FORMAT_VERSION;
@@ -3182,6 +3183,720 @@ fn manifest_binding_wal_reference_must_match_referenced_table_manifest() {
     assert!(
         stderr.contains("not bound to the live manifest generation chain")
             && stderr.contains("16394"),
+        "{stderr}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// WAL-assisted WALGEN generation-stamp binding tests (`--wal-dir` over a
+// stamped PGDATA columnar table directory).
+// ---------------------------------------------------------------------------
+
+const SMGR_RMID: u8 = 2;
+const SMGR_TABLE_DIR_GEN: u8 = 0x80;
+const SMGR_CREATE_TABLE_DIR: u8 = 0x70;
+
+fn append_table_dir_gen(seg: &mut TestWalSeg, dir: DirLoc, stamp: &WalGen) -> u64 {
+    let mut payload = Vec::new();
+    payload.extend_from_slice(&dir.spc.to_ne_bytes());
+    payload.extend_from_slice(&dir.db.to_ne_bytes());
+    payload.extend_from_slice(&dir.relnumber.to_ne_bytes());
+    payload.extend_from_slice(&stamp.payload());
+    // Include XLR_SPECIAL_REL_UPDATE (0x01 in the low info nibble) to verify
+    // the scanner masks the info nibble like storage_xlog/smgr_redo.
+    seg.append(
+        SMGR_RMID,
+        SMGR_TABLE_DIR_GEN | 0x01,
+        0,
+        &wal_main_data_body(&payload),
+    )
+}
+
+fn append_raw_table_dir_gen(seg: &mut TestWalSeg, payload: &[u8]) -> u64 {
+    seg.append(
+        SMGR_RMID,
+        SMGR_TABLE_DIR_GEN,
+        0,
+        &wal_main_data_body(payload),
+    )
+}
+
+fn write_walgen_stamp(dir: &Path, stamp: &WalGen) {
+    write_file(&dir.join(WALGEN_FILE_NAME), stamp.encode().as_bytes());
+}
+
+/// Rewrite `manifest-<gen>.pgrcm` with a stamped header, refresh `sections`
+/// and `CURRENT` to name it, and write a matching `WALGEN` stamp.
+fn write_walgen_generation(
+    mdir: &Path,
+    template_manifest: &[u8],
+    gen: u64,
+    prev_gen: u64,
+    publisher: u64,
+    base_publisher: u64,
+) {
+    let mut manifest = Manifest::decode(template_manifest).expect("decode template manifest");
+    manifest.header.gen = gen;
+    manifest.header.prev_gen = prev_gen;
+    manifest.header.publisher_fxid = publisher;
+    manifest.header.reserved |= MANIFEST_RESERVED_WALGEN;
+    let bytes = manifest.encode();
+    let mcrc = manifest_crc(&bytes);
+    write_file(&mdir.join(format!("manifest-{gen}.pgrcm")), &bytes);
+    let sections = assemble(&manifest, mcrc, &[]).expect("assemble sections");
+    write_file(&mdir.join(format!("sections-{gen}.pgrcx")), &sections);
+    let current = CommitPointer::new(gen, bytes.len() as u64, mcrc).encode();
+    write_file(&mdir.join("CURRENT"), &current);
+    write_walgen_stamp(
+        mdir,
+        &WalGen {
+            gen,
+            publisher_fxid: publisher,
+            base_gen: prev_gen,
+            base_publisher_fxid: base_publisher,
+        },
+    );
+}
+
+struct WalGenFixture {
+    dir: TempDir,
+    mdir: PathBuf,
+    wal_dir: PathBuf,
+}
+
+/// Stamped 3-generation columnar table directory (gen1 publisher 7, gen2
+/// publisher 8, gen3 publisher 9) with matching WAL TABLE_DIR_GEN records.
+fn walgen_fixture(label: &str, with_wal_records: bool) -> WalGenFixture {
+    let dir = simple_valid_cluster(label);
+    let mdir = dir.path().join("base/5/pgrc_16393");
+    write_minimal_pgrc_dir(&mdir, 16393, true);
+    let template = copy_file_bytes(&mdir.join("manifest-1.pgrcm"));
+    write_walgen_generation(&mdir, &template, 1, 0, 7, 0);
+    write_walgen_generation(&mdir, &template, 2, 1, 8, 7);
+    write_walgen_generation(&mdir, &template, 3, 2, 9, 8);
+    let wal_dir = dir.path().join("wal_input");
+    std::fs::create_dir_all(&wal_dir).expect("create wal_input");
+    let mut seg = TestWalSeg::new(1, 1);
+    if with_wal_records {
+        let _ = append_table_dir_gen(
+            &mut seg,
+            REF_DIR,
+            &WalGen {
+                gen: 1,
+                publisher_fxid: 7,
+                base_gen: 0,
+                base_publisher_fxid: 0,
+            },
+        );
+        let _ = append_table_dir_gen(
+            &mut seg,
+            REF_DIR,
+            &WalGen {
+                gen: 2,
+                publisher_fxid: 8,
+                base_gen: 1,
+                base_publisher_fxid: 7,
+            },
+        );
+        let _ = append_table_dir_gen(
+            &mut seg,
+            REF_DIR,
+            &WalGen {
+                gen: 3,
+                publisher_fxid: 9,
+                base_gen: 2,
+                base_publisher_fxid: 8,
+            },
+        );
+    } else {
+        let _ = seg.append(0, 0x30, 0, &wal_main_data_body(&1u32.to_ne_bytes()));
+    }
+    let _ = write_wal_segment(&wal_dir, 1, 1, &seg);
+    WalGenFixture { dir, mdir, wal_dir }
+}
+
+fn run_walgen_check(fx: &WalGenFixture) -> (String, String, i32) {
+    run(&[
+        "--check",
+        "--wal-dir",
+        fx.wal_dir.to_str().expect("wal path"),
+        fx.dir.path_str(),
+    ])
+}
+
+#[test]
+fn walgen_check_binds_clean_multi_generation_chain_and_is_read_only() {
+    let fx = walgen_fixture("walgen-clean", true);
+    let before = snapshot_tree(fx.dir.path());
+    let (stdout, stderr, code) = run_walgen_check(&fx);
+    assert_eq!(code, 0, "{stderr}");
+    assert_eq!(stderr, "");
+    assert!(
+        stdout.contains("Columnar WAL generation records: 3\n"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("Columnar WAL generations bound: 3\n"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("Columnar WAL generations missing: 0\n"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("Bad columnar WAL generations: 0\n"),
+        "{stdout}"
+    );
+    assert_eq!(
+        before,
+        snapshot_tree(fx.dir.path()),
+        "WAL generation binding check must be read-only"
+    );
+
+    let (stdout, stderr, code) = run(&[
+        "--check",
+        "--verbose",
+        "--wal-dir",
+        fx.wal_dir.to_str().expect("wal path"),
+        fx.dir.path_str(),
+    ]);
+    assert_eq!(code, 0, "{stderr}");
+    assert!(stdout.contains("Columnar WAL generations bound: 3\n"));
+    assert!(
+        stderr.contains("WAL generations 1..=3 bound to WALGEN stamp and CURRENT manifest-3"),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn walgen_check_detects_missing_stamped_walgen_with_and_without_wal_records() {
+    // Missing WALGEN even when the provided WAL has no TABLE_DIR_GEN records.
+    let fx = walgen_fixture("walgen-missing-no-records", false);
+    std::fs::remove_file(fx.mdir.join(WALGEN_FILE_NAME)).expect("remove WALGEN");
+    let (stdout, stderr, code) = run_walgen_check(&fx);
+    assert_eq!(code, 1);
+    assert!(
+        stderr.contains("missing_generation")
+            && stderr.contains("has no WALGEN stamp for its stamped effective generation 3")
+            && stderr.contains("MANIFEST_RESERVED_WALGEN"),
+        "{stderr}"
+    );
+    assert!(
+        stdout.contains("Columnar WAL generation records: 0\n"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("Columnar WAL generations missing: 1\n"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("Bad columnar WAL generations: 1\n"),
+        "{stdout}"
+    );
+
+    // Missing WALGEN with matching WAL records.
+    let fx = walgen_fixture("walgen-missing-with-records", true);
+    std::fs::remove_file(fx.mdir.join(WALGEN_FILE_NAME)).expect("remove WALGEN");
+    let (stdout, stderr, code) = run_walgen_check(&fx);
+    assert_eq!(code, 1);
+    assert!(
+        stderr.contains("has no WALGEN stamp for its stamped effective generation 3"),
+        "{stderr}"
+    );
+    assert!(stdout.contains("Columnar WAL generation records: 3\n"));
+    assert!(
+        stdout.contains("Columnar WAL generations missing: 1\n"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("Bad columnar WAL generations: 1\n"),
+        "{stdout}"
+    );
+}
+
+#[test]
+fn walgen_check_detects_tampered_or_stale_walgen_stamp() {
+    // Stale WALGEN (gen2) against effective manifest/MANIFEST and WAL gen3.
+    let fx = walgen_fixture("walgen-stale-stamp", true);
+    write_walgen_stamp(
+        &fx.mdir,
+        &WalGen {
+            gen: 2,
+            publisher_fxid: 8,
+            base_gen: 1,
+            base_publisher_fxid: 7,
+        },
+    );
+    let (stdout, stderr, code) = run_walgen_check(&fx);
+    assert_eq!(code, 1);
+    assert!(
+        stderr.contains(
+            "WALGEN stamp is stale: newest entry generation 2 is below effective generation 3"
+        ),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("do not match latest WAL generation record gen 3"),
+        "{stderr}"
+    );
+    assert!(
+        stdout.contains("Bad columnar WAL generations: 2\n"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("Columnar WAL generations bound: 0\n"),
+        "{stdout}"
+    );
+
+    // Tampered publisher in an otherwise well-formed stamp.
+    let fx = walgen_fixture("walgen-tampered-publisher", true);
+    write_walgen_stamp(
+        &fx.mdir,
+        &WalGen {
+            gen: 3,
+            publisher_fxid: 99,
+            base_gen: 2,
+            base_publisher_fxid: 8,
+        },
+    );
+    let (stdout, stderr, code) = run_walgen_check(&fx);
+    assert_eq!(code, 1);
+    assert!(
+        stderr.contains(
+            "WALGEN entry generation 3 publisher 99 disagrees with manifest-3.pgrcm publisher 9"
+        ),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("do not match latest WAL generation record gen 3 publisher 9"),
+        "{stderr}"
+    );
+    assert!(!stdout.contains("Bad columnar WAL generations: 0\n"));
+
+    // Corrupt stamp text.
+    let fx = walgen_fixture("walgen-corrupt-stamp", true);
+    write_file(&fx.mdir.join(WALGEN_FILE_NAME), b"pgrc-walgen 1\n3");
+    let (_, stderr, code) = run_walgen_check(&fx);
+    assert_eq!(code, 1);
+    assert!(
+        stderr.contains("WALGEN generation stamp is corrupt or truncated")
+            && stderr.contains("WALGEN stamp")
+            && stderr.contains("corrupt or truncated"),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn walgen_check_detects_wal_generation_ahead_behind_base_and_publisher_mismatch() {
+    // WAL behind live manifest: only gens 1-2 supplied for effective gen3.
+    let fx = walgen_fixture("walgen-wal-behind", true);
+    let wal_dir2 = fx.dir.path().join("wal_behind");
+    std::fs::create_dir_all(&wal_dir2).expect("create wal_behind");
+    let mut seg = TestWalSeg::new(1, 1);
+    let _ = append_table_dir_gen(
+        &mut seg,
+        REF_DIR,
+        &WalGen {
+            gen: 1,
+            publisher_fxid: 7,
+            base_gen: 0,
+            base_publisher_fxid: 0,
+        },
+    );
+    let _ = append_table_dir_gen(
+        &mut seg,
+        REF_DIR,
+        &WalGen {
+            gen: 2,
+            publisher_fxid: 8,
+            base_gen: 1,
+            base_publisher_fxid: 7,
+        },
+    );
+    let _ = write_wal_segment(&wal_dir2, 1, 1, &seg);
+    let (stdout, stderr, code) = run(&[
+        "--check",
+        "--wal-dir",
+        wal_dir2.to_str().expect("wal path"),
+        fx.dir.path_str(),
+    ]);
+    assert_eq!(code, 1);
+    assert!(
+        stderr.contains("latest WAL generation record gen 2")
+            && stderr.contains("is behind live effective generation 3"),
+        "{stderr}"
+    );
+    assert!(!stdout.contains("Bad columnar WAL generations: 0\n"));
+
+    // WAL ahead of live effective generation 3 (gen4 base3 record).
+    let fx = walgen_fixture("walgen-wal-ahead", true);
+    let wal_dir2 = fx.dir.path().join("wal_ahead");
+    std::fs::create_dir_all(&wal_dir2).expect("create wal_ahead");
+    let mut seg = TestWalSeg::new(1, 1);
+    for (gen, pub_, base, base_pub) in [(1, 7, 0, 0), (2, 8, 1, 7), (3, 9, 2, 8), (4, 10, 3, 9)] {
+        let _ = append_table_dir_gen(
+            &mut seg,
+            REF_DIR,
+            &WalGen {
+                gen,
+                publisher_fxid: pub_,
+                base_gen: base,
+                base_publisher_fxid: base_pub,
+            },
+        );
+    }
+    let _ = write_wal_segment(&wal_dir2, 1, 1, &seg);
+    let (stdout, stderr, code) = run(&[
+        "--check",
+        "--wal-dir",
+        wal_dir2.to_str().expect("wal path"),
+        fx.dir.path_str(),
+    ]);
+    assert_eq!(code, 1);
+    assert!(
+        stderr.contains("missing_generation")
+            && stderr.contains("gen 4")
+            && stderr.contains("is ahead of live effective generation 3"),
+        "{stderr}"
+    );
+    assert!(
+        stdout.contains("Columnar WAL generations missing: 1\n"),
+        "{stdout}"
+    );
+    assert!(!stdout.contains("Bad columnar WAL generations: 0\n"));
+
+    // Dispatching publisher/base mismatch against the live manifest.
+    let fx = walgen_fixture("walgen-mismatch-base", true);
+    // Rewrite stamp and manifest-3 to a wrong base (gen1 instead of gen2),
+    // keeping the WAL record at the canonical gen3 base2.
+    write_walgen_stamp(
+        &fx.mdir,
+        &WalGen {
+            gen: 3,
+            publisher_fxid: 9,
+            base_gen: 1,
+            base_publisher_fxid: 7,
+        },
+    );
+    let (_, stderr, code) = run_walgen_check(&fx);
+    assert_eq!(code, 1);
+    assert!(
+        stderr.contains("WALGEN base generation 1 disagrees with manifest-3.pgrcm prev_gen 2"),
+        "{stderr}"
+    );
+
+    // Base publisher disagreeing with the base WAL record.
+    let fx = walgen_fixture("walgen-wrong-base-publisher", true);
+    let wal_dir2 = fx.dir.path().join("wal_bad_base_pub");
+    std::fs::create_dir_all(&wal_dir2).expect("create wal_bad_base_pub");
+    let mut seg = TestWalSeg::new(1, 1);
+    for (gen, pub_, base, base_pub) in [(1, 7, 0, 0), (2, 8, 1, 7), (3, 9, 2, 999)] {
+        let _ = append_table_dir_gen(
+            &mut seg,
+            REF_DIR,
+            &WalGen {
+                gen,
+                publisher_fxid: pub_,
+                base_gen: base,
+                base_publisher_fxid: base_pub,
+            },
+        );
+    }
+    let _ = write_wal_segment(&wal_dir2, 1, 1, &seg);
+    let (_, stderr, code) = run(&[
+        "--check",
+        "--wal-dir",
+        wal_dir2.to_str().expect("wal path"),
+        fx.dir.path_str(),
+    ]);
+    assert_eq!(code, 1);
+    assert!(
+        stderr.contains("WAL generation 3 base generation 2 publisher 999 disagrees with WAL generation 2 publisher 8"),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn walgen_check_detects_missing_intermediate_generation_in_wal_chain() {
+    let fx = walgen_fixture("walgen-missing-intermediate", true);
+    let wal_dir2 = fx.dir.path().join("wal_gap");
+    std::fs::create_dir_all(&wal_dir2).expect("create wal_gap");
+    let mut seg = TestWalSeg::new(1, 1);
+    let _ = append_table_dir_gen(
+        &mut seg,
+        REF_DIR,
+        &WalGen {
+            gen: 1,
+            publisher_fxid: 7,
+            base_gen: 0,
+            base_publisher_fxid: 0,
+        },
+    );
+    // gen2 is omitted; gen3 chains on base gen2, which is inside the observed
+    // WAL range -> missing intermediate generation.
+    let _ = append_table_dir_gen(
+        &mut seg,
+        REF_DIR,
+        &WalGen {
+            gen: 3,
+            publisher_fxid: 9,
+            base_gen: 2,
+            base_publisher_fxid: 8,
+        },
+    );
+    let _ = write_wal_segment(&wal_dir2, 1, 1, &seg);
+    let (stdout, stderr, code) = run(&[
+        "--check",
+        "--wal-dir",
+        wal_dir2.to_str().expect("wal path"),
+        fx.dir.path_str(),
+    ]);
+    assert_eq!(code, 1);
+    assert!(
+        stderr.contains("missing_generation")
+            && stderr.contains("chains on base generation 2 which is missing from the provided WAL generation chain"),
+        "{stderr}"
+    );
+    assert!(
+        stdout.contains("Columnar WAL generations missing: 1\n"),
+        "{stdout}"
+    );
+    assert!(!stdout.contains("Bad columnar WAL generations: 0\n"));
+}
+
+#[test]
+fn walgen_check_allows_legacy_unstamped_and_skips_other_records() {
+    // Legacy directory: manifest reserved=0, no WALGEN, no TABLE_DIR_GEN.
+    let dir = simple_valid_cluster("walgen-legacy");
+    let mdir = dir.path().join("base/5/pgrc_16393");
+    write_minimal_pgrc_dir(&mdir, 16393, true);
+    assert!(!mdir.join(WALGEN_FILE_NAME).exists());
+    let wal_dir = dir.path().join("wal_input");
+    std::fs::create_dir_all(&wal_dir).expect("create wal_input");
+    let mut seg = TestWalSeg::new(1, 1);
+    // Other SMGR info (CREATE_TABLE_DIR 0x70) and other RM at info 0x80 with
+    // garbage payloads must be skipped without decoding.
+    let _ = seg.append(
+        SMGR_RMID,
+        SMGR_CREATE_TABLE_DIR,
+        0,
+        &wal_main_data_body(b"garbage"),
+    );
+    let _ = seg.append(150, 0x80, 0, &wal_main_data_body(b"not a bulk rows record"));
+    let _ = write_wal_segment(&wal_dir, 1, 1, &seg);
+    let (stdout, stderr, code) = run(&[
+        "--check",
+        "--wal-dir",
+        wal_dir.to_str().expect("wal path"),
+        dir.path_str(),
+    ]);
+    assert_eq!(code, 0, "{stderr}");
+    assert_eq!(stderr, "");
+    assert!(
+        stdout.contains("Columnar WAL generation records: 0\n"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("Columnar WAL generations missing: 0\n"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("Bad columnar WAL generations: 0\n"),
+        "{stdout}"
+    );
+
+    // Clean stamped table with unrelated SMGR/other-RM records appended still
+    // binds only its three real TABLE_DIR_GEN records.
+    let fx = walgen_fixture("walgen-unrelated", true);
+    let wal_dir2 = fx.dir.path().join("wal_unrelated");
+    std::fs::create_dir_all(&wal_dir2).expect("create wal_unrelated");
+    let mut seg = TestWalSeg::new(1, 1);
+    let _ = seg.append(
+        SMGR_RMID,
+        SMGR_CREATE_TABLE_DIR,
+        0,
+        &wal_main_data_body(b"garbage"),
+    );
+    let _ = seg.append(0, SMGR_TABLE_DIR_GEN, 0, &wal_main_data_body(b"other rm"));
+    for (gen, pub_, base, base_pub) in [(1, 7, 0, 0), (2, 8, 1, 7), (3, 9, 2, 8)] {
+        let _ = append_table_dir_gen(
+            &mut seg,
+            REF_DIR,
+            &WalGen {
+                gen,
+                publisher_fxid: pub_,
+                base_gen: base,
+                base_publisher_fxid: base_pub,
+            },
+        );
+    }
+    let _ = write_wal_segment(&wal_dir2, 1, 1, &seg);
+    let (stdout, stderr, code) = run(&[
+        "--check",
+        "--wal-dir",
+        wal_dir2.to_str().expect("wal path"),
+        fx.dir.path_str(),
+    ]);
+    assert_eq!(code, 0, "{stderr}");
+    assert_eq!(stderr, "");
+    assert!(
+        stdout.contains("Columnar WAL generation records: 3\n"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("Columnar WAL generations bound: 3\n"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("Bad columnar WAL generations: 0\n"),
+        "{stdout}"
+    );
+}
+
+#[test]
+fn walgen_check_rejects_malformed_and_structurally_invalid_records() {
+    // Truncated payload (10 bytes instead of 44).
+    let fx = walgen_fixture("walgen-malformed-short", true);
+    let wal_dir2 = fx.dir.path().join("wal_short");
+    std::fs::create_dir_all(&wal_dir2).expect("create wal_short");
+    let mut seg = TestWalSeg::new(1, 1);
+    let _ = append_raw_table_dir_gen(&mut seg, &[0xAB; 10]);
+    let _ = write_wal_segment(&wal_dir2, 1, 1, &seg);
+    let (stdout, stderr, code) = run(&[
+        "--check",
+        "--wal-dir",
+        wal_dir2.to_str().expect("wal path"),
+        fx.dir.path_str(),
+    ]);
+    assert_eq!(code, 1);
+    assert!(
+        stderr.contains("malformed SMGR TABLE_DIR_GEN record at LSN ")
+            && stderr.contains("payload is 10 bytes (expected 44"),
+        "{stderr}"
+    );
+    assert!(
+        stdout.contains("Columnar WAL generation records: 1\n"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("Bad columnar WAL generations: 1\n"),
+        "{stdout}"
+    );
+
+    // Structurally invalid WalGen payload (generation 0, publisher 0).
+    let fx = walgen_fixture("walgen-malformed-gen0", true);
+    let wal_dir2 = fx.dir.path().join("wal_gen0");
+    std::fs::create_dir_all(&wal_dir2).expect("create wal_gen0");
+    let mut seg = TestWalSeg::new(1, 1);
+    let mut payload = Vec::new();
+    payload.extend_from_slice(&REF_DIR.spc.to_ne_bytes());
+    payload.extend_from_slice(&REF_DIR.db.to_ne_bytes());
+    payload.extend_from_slice(&REF_DIR.relnumber.to_ne_bytes());
+    payload.extend_from_slice(
+        &WalGen {
+            gen: 0,
+            publisher_fxid: 7,
+            base_gen: 0,
+            base_publisher_fxid: 0,
+        }
+        .payload(),
+    );
+    let _ = append_raw_table_dir_gen(&mut seg, &payload);
+    let _ = write_wal_segment(&wal_dir2, 1, 1, &seg);
+    let (stdout, stderr, code) = run(&[
+        "--check",
+        "--wal-dir",
+        wal_dir2.to_str().expect("wal path"),
+        fx.dir.path_str(),
+    ]);
+    assert_eq!(code, 1);
+    assert!(
+        stderr.contains("malformed SMGR TABLE_DIR_GEN record at LSN ")
+            && stderr.contains("generation 0"),
+        "{stderr}"
+    );
+    assert!(
+        stdout.contains("Bad columnar WAL generations: 1\n"),
+        "{stdout}"
+    );
+    // The stamped table has no valid WAL records to bind but still validates
+    // its own WALGEN/manifest chain cleanly (zero bound, no extra errors).
+    assert!(
+        stdout.contains("Columnar WAL generations bound: 0\n"),
+        "{stdout}"
+    );
+}
+
+#[test]
+fn wal_scan_handles_zero_tail_with_recycled_stale_pages_and_resumes_next_segment() {
+    let dir = simple_valid_cluster("wal-recycled-tail");
+    let part = minimal_pgrc_part(0, 16393).0;
+    let wal_dir = dir.path().join("wal_input");
+    std::fs::create_dir_all(&wal_dir).expect("create wal_input");
+
+    // Segment 1 has one non-pgrc record and then a clean zero record boundary
+    // in the first page. Page 2 holds stale bytes from an older recycled
+    // segment: a valid WAL page header naming a different absolute address.
+    let mut seg1 = TestWalSeg::new(1, 1);
+    let _ = seg1.append(0, 0x30, 0, &wal_main_data_body(&1u32.to_ne_bytes()));
+    let mut seg1_bytes = seg1.bytes().to_vec();
+    let stale_pageaddr = 0x1000_2000u64;
+    assert_ne!(stale_pageaddr, T_WAL_SEG_SIZE_U64 + T_WAL_PAGE_SIZE as u64);
+    seg1_bytes[T_WAL_PAGE_SIZE..T_WAL_PAGE_SIZE + 2]
+        .copy_from_slice(&T_XLOG_PAGE_MAGIC.to_ne_bytes());
+    seg1_bytes[T_WAL_PAGE_SIZE + 8..T_WAL_PAGE_SIZE + 16]
+        .copy_from_slice(&stale_pageaddr.to_ne_bytes());
+    seg1_bytes[T_WAL_PAGE_SIZE + 24] = 0x5A;
+    write_file(&wal_dir.join(test_seg_file_name(1, 1)), &seg1_bytes);
+
+    // Contiguous segment 2 carries a real pgrc FILE_REF record; the scanner
+    // must resume after segment 1's zeroed record boundary.
+    let mut seg2 = TestWalSeg::new(1, 2);
+    let (lsn2, _) = append_ref_record(&mut seg2, REF_DIR, "part-0.pgrc", &part);
+    let name2 = write_wal_segment(&wal_dir, 1, 2, &seg2);
+    let archive = dir.path().join("wal_archive");
+    write_file(
+        &archive.join(archive_name(&name2, lsn2, T_WAL_SEG_SIZE_U64)),
+        &part,
+    );
+
+    let (stdout, stderr, code) = run(&[
+        "--check",
+        "--pgrc-archive",
+        archive.to_str().expect("archive path"),
+        "--wal-dir",
+        wal_dir.to_str().expect("wal path"),
+        dir.path_str(),
+    ]);
+    assert_eq!(code, 0, "{stderr}");
+    assert_eq!(stderr, "");
+    assert!(stdout.contains("Columnar WAL references: 1\n"), "{stdout}");
+    assert!(
+        stdout.contains("Columnar WAL references bound: 1\n"),
+        "{stdout}"
+    );
+
+    // A nonzero byte in the remainder of the current page after the clean
+    // record boundary is still corruption and must not be masked as a tail.
+    let dir = simple_valid_cluster("wal-corrupt-current-page-tail");
+    let wal_dir = dir.path().join("wal_input");
+    std::fs::create_dir_all(&wal_dir).expect("create wal_input");
+    let mut seg = TestWalSeg::new(1, 1);
+    let _ = seg.append(0, 0x30, 0, &wal_main_data_body(&1u32.to_ne_bytes()));
+    let mut bytes = seg.bytes().to_vec();
+    let tail_off = (seg.insert - seg.base) as usize;
+    assert_eq!(bytes[tail_off], 0);
+    bytes[tail_off + 5] = 0x7F;
+    write_file(&wal_dir.join(test_seg_file_name(1, 1)), &bytes);
+    let (_, stderr, code) = run(&[
+        "--check",
+        "--wal-dir",
+        wal_dir.to_str().expect("wal path"),
+        dir.path_str(),
+    ]);
+    assert_eq!(code, 1);
+    assert!(
+        stderr.contains("error in WAL record at ") && stderr.contains("invalid record length at "),
         "{stderr}"
     );
 }

@@ -1,12 +1,19 @@
-//! Read-only WAL scan for pgrust `pgrcolumnar` `FILE_REF` records.
+//! Read-only WAL scan for pgrust `pgrcolumnar` records used by
+//! `pg_checksums --check --wal-dir=DIR`.
 //!
-//! `pg_checksums --check --wal-dir=DIR` uses the referenced file identity
-//! carried by `FILE_REF` WAL records to bind archived `.pgrc` parts and
-//! `pg_pgrc_spool` entries to the table file they hold and to detect missing
-//! archived/spooled references. Only WAL records from the compiled-in `pgrc`
-//! resource manager (`RM_PGRC_ID`) whose masked info byte is
-//! `XLOG_PGRC_FILE_REF` are decoded; every other record (builtin PostgreSQL
-//! records, other `pgrc` record kinds) is skipped without inspecting its
+//! Two record kinds are decoded:
+//! - `RM_PGRC_ID` records whose masked info byte is `XLOG_PGRC_FILE_REF`
+//!   carry referenced file identity, used to bind archived `.pgrc` parts and
+//!   `pg_pgrc_spool` entries to the table file they hold and detect missing
+//!   archived/spooled references.
+//! - `RM_SMGR_ID` records whose masked info byte is `0x80`
+//!   (`storage_xlog::XLOG_SMGR_TABLE_DIR_GEN`) carry a 12-byte relation
+//!   locator plus the 32-byte `WalGen` chain stamp (generation, publisher,
+//!   base generation, base publisher), used to bind WAL publishes to the live
+//!   `dir/WALGEN` stamp and manifest generation chain.
+//!
+//! Every other record (builtin PostgreSQL records, other resource managers,
+//! other `pgrc`/`smgr` record kinds) is skipped without inspecting its
 //! payload.
 //!
 //! Supported WAL scope: exact `<24-hex>` segment file names directly in each
@@ -24,8 +31,8 @@ use std::path::Path;
 use mcx::MemoryContext;
 use pgrc_format::spool::checked_masked_crc;
 use pgrc_format::spool::{archive_name, spool_name};
-use pgrc_format::wal::{DirLoc, FileRefRec, SmallMasks, XLOG_PGRC_FILE_REF};
-use types_core::{RmgrId, TimeLineID, XLogRecPtr, XLogSegNo, RM_PGRC_ID};
+use pgrc_format::wal::{DirLoc, FileRefRec, SmallMasks, WalGen, XLOG_PGRC_FILE_REF};
+use types_core::{RmgrId, RmgrIds, TimeLineID, XLogRecPtr, XLogSegNo, RM_PGRC_ID};
 use types_error::{PgError, PgResult};
 use xlogreader::{
     XLogFileName, XLogReaderRoutine, XLogReaderState, XLogSegmentRoutine, XLOG_PAGE_MAGIC,
@@ -37,6 +44,11 @@ const WAL_SEG_MIN_SIZE: u32 = 1024 * 1024;
 const WAL_SEG_MAX_SIZE: u32 = 1024 * 1024 * 1024;
 /// `XLR_INFO_MASK` in xlogrecord.h: the high nibble carries the rmgr info id.
 const XLR_INFO_MASK: u8 = 0x0F;
+/// `storage_xlog::XLOG_SMGR_TABLE_DIR_GEN` (`pgrc_am::walgen::SMGR_INFO`):
+/// the pgrust-only RM_SMGR record carrying a columnar publish's generation
+/// stamp. Payload: 12-byte native-endian relation locator + 32-byte `WalGen`.
+const XLOG_SMGR_TABLE_DIR_GEN: u8 = 0x80;
+const SMGR_TABLE_DIR_GEN_PAYLOAD_LEN: usize = 12 + WalGen::PAYLOAD_LEN;
 
 fn io_error(e: &io::Error) -> String {
     let s = e.to_string();
@@ -67,6 +79,33 @@ pub(crate) struct WalRef {
     pub len: u64,
     pub crc: u32,
     pub masks: SmallMasks,
+}
+
+/// One decoded `RM_SMGR_ID` `XLOG_SMGR_TABLE_DIR_GEN` record: a columnar
+/// publish's generation stamp for a table locator.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct WalGenRecord {
+    pub timeline: TimeLineID,
+    pub lsn: XLogRecPtr,
+    pub dir: DirLoc,
+    pub stamp: WalGen,
+}
+
+impl WalGenRecord {
+    pub(crate) fn lsn_text(&self) -> String {
+        format!("{:X}/{:08X}", (self.lsn >> 32) as u32, self.lsn as u32)
+    }
+}
+
+/// Result of scanning the provided WAL directories: deduplicated `FILE_REF`
+/// records plus decoded `TABLE_DIR_GEN` records and any malformed generation
+/// record diagnostics (decoded payloads are validated structurally here; the
+/// live table/stamp binding happens later).
+#[derive(Default)]
+pub(crate) struct WalScan {
+    pub references: Vec<WalRef>,
+    pub generations: Vec<WalGenRecord>,
+    pub malformed_generations: Vec<String>,
 }
 
 impl WalRef {
@@ -175,49 +214,129 @@ struct WalRunSource {
     endptr: XLogRecPtr,
 }
 
+fn read_zero_range(file: &mut File, off: u64, len: u64) -> bool {
+    if file.seek(SeekFrom::Start(off)).is_err() {
+        return false;
+    }
+    let mut buf = [0u8; 64 * 1024];
+    let mut remaining = len;
+    while remaining > 0 {
+        let want = remaining.min(buf.len() as u64) as usize;
+        match file.read(&mut buf[..want]) {
+            Ok(0) => return false,
+            Ok(n) => {
+                if buf[..n].iter().any(|&b| b != 0) {
+                    return false;
+                }
+                remaining -= n as u64;
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => return false,
+        }
+    }
+    true
+}
+
 impl WalRunSource {
-    /// True when every byte from `from` to the end of its WAL segment (or
-    /// `endptr` if earlier) is zero. The zeroed tail left by a clean shutdown
-    /// ends the scan of a segment run: later contiguous segments are recycled
-    /// or future segments, not newer records after a zero gap. A missing or
-    /// unreadable segment returns false so the reader's error is preserved.
+    /// True when `from` starts a clean zeroed stop tail inside its WAL
+    /// segment: the rest of the current 8 KiB page from `from` is zero, and
+    /// every later page in the segment is zero or an untouched recycled page
+    /// carrying a valid WAL page header for a different absolute page
+    /// address (recycled segment files keep stale pages beyond the written
+    /// prefix). A missing/unreadable segment, a nonzero byte in the current
+    /// page, or a page header naming this segment's own address returns
+    /// false so the reader's error is preserved.
     fn is_zero_tail(&self, from: XLogRecPtr) -> bool {
         if from == 0 || from >= self.endptr {
             return false;
         }
         let seg_size = self.seg_size as u64;
         let segno = from / seg_size;
-        let range_end = self.endptr.min((segno + 1) * seg_size);
-        if range_end <= from {
+        let seg_base = segno * seg_size;
+        let seg_end = self.endptr.min((segno + 1) * seg_size);
+        if seg_end <= from {
             return false;
         }
-        let off = from % seg_size;
+        let off = from - seg_base;
+        let seg_len = seg_end - seg_base;
+        let page_size = XLOG_BLCKSZ as u64;
+        let page_start = off / page_size * page_size;
+        let current_page_end = (page_start + page_size).min(seg_len);
         let fname = XLogFileName(self.timeline, segno, self.seg_size);
         let path = format!("{}/{}", self.dir, fname);
         let mut file = match File::open(&path) {
             Ok(f) => f,
             Err(_) => return false,
         };
-        if file.seek(SeekFrom::Start(off)).is_err() {
+        if !read_zero_range(&mut file, off, current_page_end - off) {
             return false;
         }
-        let mut buf = [0u8; 64 * 1024];
-        let mut remaining = (range_end - from) as usize;
-        while remaining > 0 {
-            let want = remaining.min(buf.len());
-            match file.read(&mut buf[..want]) {
-                Ok(0) => return false,
-                Ok(n) => {
-                    if buf[..n].iter().any(|&b| b != 0) {
-                        return false;
-                    }
-                    remaining -= n;
+        let mut p = current_page_end;
+        let mut hdr = [0u8; 40];
+        while p < seg_len {
+            let plen = (seg_len - p).min(hdr.len() as u64) as usize;
+            if file.seek(SeekFrom::Start(p)).is_err() {
+                return false;
+            }
+            let mut got = 0usize;
+            while got < plen {
+                match file.read(&mut hdr[got..plen]) {
+                    Ok(0) => return false,
+                    Ok(n) => got += n,
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(_) => return false,
                 }
+            }
+            if hdr[..plen].iter().all(|&b| b == 0) {
+                p += page_size;
+                continue;
+            }
+            if plen < 16 {
+                return false;
+            }
+            let magic = u16::from_ne_bytes([hdr[0], hdr[1]]);
+            let mut pa = [0u8; 8];
+            pa.copy_from_slice(&hdr[8..16]);
+            let pageaddr = u64::from_ne_bytes(pa);
+            let expected = seg_base + p;
+            if magic != XLOG_PAGE_MAGIC
+                || pageaddr == expected
+                || pageaddr == 0
+                || pageaddr % page_size != 0
+            {
+                return false;
+            }
+            p += page_size;
+        }
+        true
+    }
+
+    /// True when the segment's first page carries this timeline's long page
+    /// header for exactly this segment number (not an untouched recycled
+    /// page from an older segment or an all-zero unused file).
+    fn segment_header_matches(&self, segno: XLogSegNo) -> bool {
+        let seg_base = segno * self.seg_size as u64;
+        let fname = XLogFileName(self.timeline, segno, self.seg_size);
+        let path = format!("{}/{}", self.dir, fname);
+        let mut file = match File::open(&path) {
+            Ok(f) => f,
+            Err(_) => return false,
+        };
+        let mut hdr = [0u8; 16];
+        let mut got = 0usize;
+        while got < hdr.len() {
+            match file.read(&mut hdr[got..]) {
+                Ok(0) => return false,
+                Ok(n) => got += n,
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                 Err(_) => return false,
             }
         }
-        true
+        let magic = u16::from_ne_bytes([hdr[0], hdr[1]]);
+        let mut pa = [0u8; 8];
+        pa.copy_from_slice(&hdr[8..16]);
+        let pageaddr = u64::from_ne_bytes(pa);
+        magic == XLOG_PAGE_MAGIC && pageaddr == seg_base
     }
 
     fn open_segment(&mut self, v: &mut ReaderView, segno: XLogSegNo) -> PgResult<()> {
@@ -322,6 +441,7 @@ impl XLogReaderRoutine for WalRunSource {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn scan_run(
     dir: &str,
     seg_size: i32,
@@ -330,6 +450,8 @@ fn scan_run(
     last_segno: XLogSegNo,
     ctx: &'static MemoryContext,
     refs: &mut BTreeMap<(TimeLineID, XLogRecPtr), WalRef>,
+    gens: &mut BTreeMap<(TimeLineID, XLogRecPtr), WalGenRecord>,
+    malformed_gens: &mut Vec<String>,
 ) -> Result<(), String> {
     let startptr = first_segno * seg_size as u64;
     let endptr = (last_segno + 1) * seg_size as u64;
@@ -366,7 +488,7 @@ fn scan_run(
         ));
     }
 
-    loop {
+    'records: loop {
         match reader.XLogReadRecord(&mut src) {
             Ok(Some(_)) => {}
             Ok(None) => {
@@ -376,6 +498,40 @@ fn scan_run(
                     Some(msg) => {
                         let end = reader.v.EndRecPtr;
                         if src.is_zero_tail(end) {
+                            // A zeroed stop tail can sit at the end of a
+                            // switched/checkpointed segment while the next
+                            // contiguous segment carries newer records (or be
+                            // followed by an untouched recycled segment).
+                            // Resume only at a later segment whose first page
+                            // is initialized for that exact segment number.
+                            let mut next_segno = end / seg_size as u64 + 1;
+                            let mut resumed = false;
+                            while next_segno <= last_segno {
+                                if !src.segment_header_matches(next_segno) {
+                                    break;
+                                }
+                                let nextptr = next_segno * seg_size as u64;
+                                match reader.XLogFindNextRecord(&mut src, nextptr) {
+                                    Ok(0) => {
+                                        next_segno += 1;
+                                    }
+                                    Ok(_) => {
+                                        resumed = true;
+                                        break;
+                                    }
+                                    Err(e) => {
+                                        return Err(format!(
+                                            "could not find a valid WAL record after {:X}/{:X}: {}",
+                                            (nextptr >> 32) as u32,
+                                            nextptr as u32,
+                                            e.message()
+                                        ));
+                                    }
+                                }
+                            }
+                            if resumed {
+                                continue 'records;
+                            }
                             break;
                         }
                         let lsn = reader.v.ReadRecPtr;
@@ -393,54 +549,129 @@ fn scan_run(
         }
 
         let rmid: RmgrId = reader.XLogRecGetRmid();
-        if rmid != RM_PGRC_ID {
-            continue;
-        }
         let info = reader.XLogRecGetInfo();
-        if info & !XLR_INFO_MASK != XLOG_PGRC_FILE_REF {
-            continue;
-        }
-        let lsn = reader.v.ReadRecPtr;
-        let lsn_text = format!("{:X}/{:08X}", (lsn >> 32) as u32, lsn as u32);
-        let data = reader.XLogRecGetData();
-        let rec = FileRefRec::decode(data).map_err(|e| {
-            format!("could not decode pgrc FILE_REF record at LSN {lsn_text} in \"{dir}\": {e}")
-        })?;
-        let segno = lsn / seg_size as u64;
-        let seg_file_name = XLogFileName(timeline, segno, seg_size);
-        let new_ref = WalRef {
-            timeline,
-            lsn,
-            archive_name: archive_name(&seg_file_name, lsn, seg_size as u64),
-            spool_name: spool_name(lsn),
-            dir: rec.dir,
-            file_name: rec.name.to_string(),
-            len: rec.len,
-            crc: rec.crc,
-            masks: rec.masks,
-        };
-        let key = (timeline, lsn);
-        match refs.get(&key) {
-            Some(prev) if prev != &new_ref => {
-                return Err(format!(
-                    "conflicting duplicate pgrc FILE_REF record at LSN {lsn_text} timeline {timeline} in \"{dir}\""
+        if rmid == RM_PGRC_ID && info & !XLR_INFO_MASK == XLOG_PGRC_FILE_REF {
+            let lsn = reader.v.ReadRecPtr;
+            let lsn_text = format!("{:X}/{:08X}", (lsn >> 32) as u32, lsn as u32);
+            let data = reader.XLogRecGetData();
+            let rec = FileRefRec::decode(data).map_err(|e| {
+                format!("could not decode pgrc FILE_REF record at LSN {lsn_text} in \"{dir}\": {e}")
+            })?;
+            let segno = lsn / seg_size as u64;
+            let seg_file_name = XLogFileName(timeline, segno, seg_size);
+            let new_ref = WalRef {
+                timeline,
+                lsn,
+                archive_name: archive_name(&seg_file_name, lsn, seg_size as u64),
+                spool_name: spool_name(lsn),
+                dir: rec.dir,
+                file_name: rec.name.to_string(),
+                len: rec.len,
+                crc: rec.crc,
+                masks: rec.masks,
+            };
+            let key = (timeline, lsn);
+            match refs.get(&key) {
+                Some(prev) if prev != &new_ref => {
+                    return Err(format!(
+                        "conflicting duplicate pgrc FILE_REF record at LSN {lsn_text} timeline {timeline} in \"{dir}\""
+                    ));
+                }
+                Some(_) => {}
+                None => {
+                    refs.insert(key, new_ref);
+                }
+            }
+        } else if rmid == RmgrIds::RM_SMGR_ID as RmgrId
+            && info & !XLR_INFO_MASK == XLOG_SMGR_TABLE_DIR_GEN
+        {
+            let lsn = reader.v.ReadRecPtr;
+            let lsn_text = format!("{:X}/{:08X}", (lsn >> 32) as u32, lsn as u32);
+            let data = reader.XLogRecGetData();
+            if data.len() != SMGR_TABLE_DIR_GEN_PAYLOAD_LEN {
+                malformed_gens.push(format!(
+                    "malformed SMGR TABLE_DIR_GEN record at LSN {lsn_text} timeline {timeline} in \"{dir}\": payload is {} bytes (expected {SMGR_TABLE_DIR_GEN_PAYLOAD_LEN}: 12-byte locator + 32-byte WalGen)",
+                    data.len()
                 ));
+                continue;
             }
-            Some(_) => {}
-            None => {
-                refs.insert(key, new_ref);
+            let u32_at = |at: usize| {
+                u32::from_ne_bytes([data[at], data[at + 1], data[at + 2], data[at + 3]])
+            };
+            let dir_loc = DirLoc {
+                spc: u32_at(0),
+                db: u32_at(4),
+                relnumber: u32_at(8),
+            };
+            let Some(stamp) = WalGen::from_payload(&data[12..]) else {
+                malformed_gens.push(format!(
+                    "malformed SMGR TABLE_DIR_GEN record at LSN {lsn_text} timeline {timeline} in \"{dir}\" for {}/{}/{}: invalid WalGen payload",
+                    dir_loc.spc, dir_loc.db, dir_loc.relnumber
+                ));
+                continue;
+            };
+            let entries: Vec<(u64, u64)> = if stamp.base_gen == 0 {
+                if stamp.base_publisher_fxid != 0 {
+                    malformed_gens.push(format!(
+                        "malformed SMGR TABLE_DIR_GEN record at LSN {lsn_text} timeline {timeline} in \"{dir}\" for {}/{}/{}: generation {} has base generation 0 with non-zero base publisher {}",
+                        dir_loc.spc, dir_loc.db, dir_loc.relnumber, stamp.gen, stamp.base_publisher_fxid
+                    ));
+                    continue;
+                }
+                vec![(stamp.gen, stamp.publisher_fxid)]
+            } else {
+                vec![
+                    (stamp.base_gen, stamp.base_publisher_fxid),
+                    (stamp.gen, stamp.publisher_fxid),
+                ]
+            };
+            if let Err(why) = WalGen::check_entries(&entries) {
+                malformed_gens.push(format!(
+                    "malformed SMGR TABLE_DIR_GEN record at LSN {lsn_text} timeline {timeline} in \"{dir}\" for {}/{}/{} (gen {}, publisher {}, base {}, base publisher {}): {why}",
+                    dir_loc.spc,
+                    dir_loc.db,
+                    dir_loc.relnumber,
+                    stamp.gen,
+                    stamp.publisher_fxid,
+                    stamp.base_gen,
+                    stamp.base_publisher_fxid
+                ));
+                continue;
             }
+            let new_gen = WalGenRecord {
+                timeline,
+                lsn,
+                dir: dir_loc,
+                stamp,
+            };
+            let key = (timeline, lsn);
+            match gens.get(&key) {
+                Some(prev) if prev != &new_gen => {
+                    return Err(format!(
+                        "conflicting duplicate SMGR TABLE_DIR_GEN record at LSN {lsn_text} timeline {timeline} in \"{dir}\""
+                    ));
+                }
+                Some(_) => {}
+                None => {
+                    gens.insert(key, new_gen);
+                }
+            }
+        } else {
+            continue;
         }
     }
     Ok(())
 }
 
 /// Scan every exact `<24-hex>` WAL segment file in each given directory and
-/// return the deduplicated `FILE_REF` records in `(timeline, lsn)` order.
-pub(crate) fn scan_wal_dirs(dirs: &[String]) -> Result<Vec<WalRef>, String> {
+/// return the deduplicated `FILE_REF` and `TABLE_DIR_GEN` records in
+/// `(timeline, lsn)` order plus any malformed generation-record diagnostics.
+pub(crate) fn scan_wal_dirs(dirs: &[String]) -> Result<WalScan, String> {
     let ctx: &'static MemoryContext =
         Box::leak(Box::new(MemoryContext::new("pg_checksums WAL scan")));
     let mut refs: BTreeMap<(TimeLineID, XLogRecPtr), WalRef> = BTreeMap::new();
+    let mut gens: BTreeMap<(TimeLineID, XLogRecPtr), WalGenRecord> = BTreeMap::new();
+    let mut malformed_gens: Vec<String> = Vec::new();
     let mut global_seg_size: Option<u32> = None;
 
     for dir in dirs {
@@ -499,16 +730,40 @@ pub(crate) fn scan_wal_dirs(dirs: &[String]) -> Result<Vec<WalRef>, String> {
             let mut prev = segnos[0];
             for &segno in segnos.iter().skip(1) {
                 if segno != prev + 1 {
-                    scan_run(dir, seg_size_i32, tli, run_start, prev, ctx, &mut refs)?;
+                    scan_run(
+                        dir,
+                        seg_size_i32,
+                        tli,
+                        run_start,
+                        prev,
+                        ctx,
+                        &mut refs,
+                        &mut gens,
+                        &mut malformed_gens,
+                    )?;
                     run_start = segno;
                 }
                 prev = segno;
             }
-            scan_run(dir, seg_size_i32, tli, run_start, prev, ctx, &mut refs)?;
+            scan_run(
+                dir,
+                seg_size_i32,
+                tli,
+                run_start,
+                prev,
+                ctx,
+                &mut refs,
+                &mut gens,
+                &mut malformed_gens,
+            )?;
         }
     }
 
-    Ok(refs.into_values().collect())
+    Ok(WalScan {
+        references: refs.into_values().collect(),
+        generations: gens.into_values().collect(),
+        malformed_generations: malformed_gens,
+    })
 }
 
 #[cfg(test)]

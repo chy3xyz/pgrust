@@ -38,6 +38,9 @@
 //!   table's longer tail is ignored by the format).
 //! - `bankstats-<gen>.pgrcbs`: `decode_meta` (header/meta CRC), generation
 //!   echo, and every column payload CRC/shape through `ColPayloadRef::new`.
+//! - `WALGEN`: generation-stamp text (`WalGen::decode_entries` and
+//!   `WalGen::check_entries`); cross-checking against WAL records, live
+//!   manifests and `MANIFEST_RESERVED_WALGEN` happens in `walgen.rs`.
 
 use std::collections::BTreeMap;
 use std::fmt::Display;
@@ -65,6 +68,7 @@ use pgrc_format::sidecar::{
     decode_stats_payload, SidecarFileHeader, SidecarKind, SIDECAR_FILE_HEADER_LEN, SIDECAR_MAGIC,
 };
 use pgrc_format::statsrun::{RunFile, RunRef, RUN_MAGIC, RUN_VERSION, SECTION_RUN_PARTS};
+use pgrc_format::wal::{WalGen, WALGEN_FILE_NAME};
 use pgrc_format::wire::{crc32c, Cur};
 
 /// Result of inspecting one file inside a pgrcolumnar table directory.
@@ -138,6 +142,13 @@ pub(crate) fn validate_file(
     name: &str,
     bytes: &[u8],
 ) -> Result<FileCheck, String> {
+    if name == WALGEN_FILE_NAME {
+        let entries = WalGen::decode_entries(bytes)
+            .ok_or_else(|| "WALGEN generation stamp is corrupt or truncated".to_string())?;
+        WalGen::check_entries(&entries)
+            .map_err(|why| format!("WALGEN generation stamp is corrupt: {why}"))?;
+        return Ok(FileCheck::Verified("generation stamp"));
+    }
     let Some(class) = classify(name) else {
         return Ok(FileCheck::Skipped("unrecognized auxiliary file"));
     };

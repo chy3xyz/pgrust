@@ -37,6 +37,7 @@
 mod binding;
 mod columnar;
 mod wal;
+mod walgen;
 
 use std::collections::BTreeMap;
 use std::fs::{File, OpenOptions};
@@ -92,6 +93,11 @@ struct Stats {
     wal_refs_missing: i64,
     bad_wal_refs: i64,
     saw_wal: bool,
+    wal_gen_records: i64,
+    wal_gen_bound: i64,
+    wal_gen_missing: i64,
+    bad_wal_generations: i64,
+    saw_wal_generations: bool,
     manifest_table_bindings: i64,
     archive_manifest_bindings: i64,
     bad_manifest_bindings: i64,
@@ -1754,17 +1760,19 @@ fn main() {
             }
         }
     }
-    let wal_references = if ctx.mode == Mode::Check && !wal_dirs.is_empty() {
+    let wal_scan = if ctx.mode == Mode::Check && !wal_dirs.is_empty() {
         match wal::scan_wal_dirs(&wal_dirs) {
-            Ok(refs) => {
+            Ok(scan) => {
                 ctx.stats.saw_wal = true;
-                ctx.stats.wal_refs = refs.len() as i64;
-                refs
+                ctx.stats.wal_refs = scan.references.len() as i64;
+                ctx.stats.wal_gen_records =
+                    (scan.generations.len() + scan.malformed_generations.len()) as i64;
+                Some(scan)
             }
             Err(msg) => pg_fatal(&msg),
         }
     } else {
-        Vec::new()
+        None
     };
 
     /* Operate on all files if checking or enabling checksums. */
@@ -1795,8 +1803,30 @@ fn main() {
             ctx.stats.saw_archive = true;
             scan_pgrc_spool_dir(&mut ctx, dir, false);
         }
-        if ctx.stats.saw_wal {
-            bind_wal_references(&mut ctx, &wal_references, &pgrc_archives, &pgrc_spools);
+        if let Some(scan) = wal_scan.as_ref() {
+            bind_wal_references(&mut ctx, &scan.references, &pgrc_archives, &pgrc_spools);
+            for msg in &scan.malformed_generations {
+                ctx.stats.bad_wal_generations += 1;
+                log_error(msg);
+            }
+            if ctx.stats.saw_manifest_binding
+                || !scan.generations.is_empty()
+                || !scan.malformed_generations.is_empty()
+            {
+                ctx.stats.saw_wal_generations = true;
+                let outcome = walgen::bind_wal_generations(&ctx.tables, &scan.generations);
+                ctx.stats.wal_gen_bound += outcome.bound;
+                ctx.stats.wal_gen_missing += outcome.missing;
+                ctx.stats.bad_wal_generations += outcome.bad;
+                for msg in outcome.errors {
+                    log_error(&msg);
+                }
+                if ctx.verbose {
+                    for note in outcome.notes {
+                        log_info(&note);
+                    }
+                }
+            }
         }
 
         if ctx.showprogress {
@@ -1847,6 +1877,20 @@ fn main() {
                 ctx.stats.wal_refs_missing
             );
         }
+        if ctx.stats.saw_wal_generations {
+            println!(
+                "Columnar WAL generation records: {}",
+                ctx.stats.wal_gen_records
+            );
+            println!(
+                "Columnar WAL generations bound: {}",
+                ctx.stats.wal_gen_bound
+            );
+            println!(
+                "Columnar WAL generations missing: {}",
+                ctx.stats.wal_gen_missing
+            );
+        }
         if ctx.mode == Mode::Check {
             println!("Bad checksums:  {}", ctx.stats.badblocks);
             if ctx.stats.saw_columnar {
@@ -1864,11 +1908,19 @@ fn main() {
             if ctx.stats.saw_wal {
                 println!("Bad columnar WAL references: {}", ctx.stats.bad_wal_refs);
             }
+            if ctx.stats.saw_wal_generations {
+                println!(
+                    "Bad columnar WAL generations: {}",
+                    ctx.stats.bad_wal_generations
+                );
+            }
             println!("Data checksum version: {}", cf.data_checksum_version);
             if ctx.stats.badblocks > 0
                 || ctx.stats.bad_columnar > 0
                 || ctx.stats.bad_archive > 0
                 || ctx.stats.bad_wal_refs > 0
+                || ctx.stats.bad_wal_generations > 0
+                || ctx.stats.wal_gen_missing > 0
                 || ctx.stats.bad_manifest_bindings > 0
                 || ctx.stats.wal_refs_missing > 0
             {
