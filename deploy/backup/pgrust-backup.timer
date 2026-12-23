@@ -1,0 +1,19 @@
+# /etc/systemd/system/pgrust-backup.timer
+#
+# Daily backup + cadence verification. Persistent=true catches up after a
+# reboot/maintenance window (missed runs execute once after boot). Adjust the
+# calendar/timezone to the maintenance window; systemd uses the host local
+# timezone unless a timezone suffix is supported/approved by your systemd.
+[Unit]
+Description=Daily pgrust logical backup and cadence verification
+Documentation=file:/opt/pgrust/docs/runbooks/backup-restore-pitr.md
+
+[Timer]
+OnCalendar=*-*-* 02:15:00
+RandomizedDelaySec=5m
+AccuracySec=1m
+Persistent=true
+Unit=pgrust-backup.service
+
+[Install]
+WantedBy=timers.target

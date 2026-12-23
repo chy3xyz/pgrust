@@ -51,8 +51,9 @@ Lanes:
                       fault/repair drill (23 cases), native_pg_migrate.sh
                       and logical_upgrade non-UTF8 guard offline tests (26
                       cases), container image build/SBOM/smoke offline tests
-                      (W168), and SQL divergence classifier synthetic fixtures
-                      (23 cases, W175)
+                      (W168), SQL divergence classifier synthetic fixtures
+                      (23 cases, W175), and backup cadence cadence-verification
+                      offline tests (49 cases, W182)
   security-ratchet    static unsafe/panic token ratchet vs committed baseline
                       scripts/ci/security-baseline.json (Python 3)
   doc-paths           markdown repo-relative path-citation gate vs
@@ -119,6 +120,12 @@ plus the local-only concurrency-models lane):
                                       (39 cases; encrypted streaming backup,
                                       offsite replication/retention, encrypted
                                       restore validation and negatives),
+                                      scripts/ops/test_backup_cadence.sh
+                                      (49 cases; backup cadence verification,
+                                      offsite/manifest/retention/RPO/checksum/
+                                      metadata negatives, recorded restore RTO,
+                                      JSON/Markdown/JSONL history, secret
+                                      redaction),
                                       scripts/soak/test_soak_long.sh
                                       (dry-run/status/collect/interrupt/report),
                                       scripts/soak/test_host_wake_guard.sh
@@ -420,6 +427,18 @@ lane_script_dry_runs() {
         exit 1
     fi
     echo "script-dry-runs: scripts/ops/test_backup_encryption.sh offline tests OK"
+
+    if ! out="$(bash scripts/ops/test_backup_cadence.sh 2>&1)"; then
+        printf '%s\n' "$out" >&2
+        echo "FAIL: scripts/ops/test_backup_cadence.sh failed" >&2
+        exit 1
+    fi
+    if ! grep -Eq '^test_backup_cadence.sh: [0-9]+ passed, 0 failed$' <<< "$out"; then
+        printf '%s\n' "$out" >&2
+        echo "FAIL: scripts/ops/test_backup_cadence.sh did not print its pass summary" >&2
+        exit 1
+    fi
+    echo "script-dry-runs: scripts/ops/test_backup_cadence.sh offline tests OK"
 
     if ! out="$(bash scripts/ops/test_preflight_upgrade.sh 2>&1)"; then
         printf '%s\n' "$out" >&2

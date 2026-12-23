@@ -1,0 +1,19 @@
+# /etc/systemd/system/pgrust-restore-verify.timer
+#
+# Weekly recorded restore drill (Sunday 04:30 local time by default).
+# Persistent=true runs a missed drill once after boot/maintenance. Operators
+# may add a second daily --verify-only timer/drop-in; this timer performs the
+# full disposable restore and records RTO/RPO in cadence-history.jsonl.
+[Unit]
+Description=Weekly pgrust recorded restore drill and cadence verification
+Documentation=file:/opt/pgrust/docs/runbooks/backup-restore-pitr.md
+
+[Timer]
+OnCalendar=Sun *-*-* 04:30:00
+RandomizedDelaySec=10m
+AccuracySec=1m
+Persistent=true
+Unit=pgrust-restore-verify.service
+
+[Install]
+WantedBy=timers.target

@@ -2556,3 +2556,56 @@ host `~/.cargo` not mounted writable):
   promtool synthetic series rather than Alertmanager notification or 2m live
   firing wait, no dashboards, optional `queries.sql` ext sections not run,
   pre-existing `_ms` metric naming lints, local Docker only (no hosted/x86_64).
+
+
+### Item 6 follow-up W182 (2026-12-23)
+
+- **W182 scheduled backup cadence verification + recorded restore RTO/RPO:**
+  new reusable `scripts/ops/backup_cadence.sh` (`--help`/`--check`/`--dry-run`/
+  `--verify-only`/`--no-restore`, `--backup-dir`/`--offsite-dir`,
+  `--passphrase-file`/env, `--require-encryption`, `--max-age-seconds`/
+  `--max-rpo-seconds` default 86400, `--min-keep`/`--max-keep`,
+  `--report-json`/`--report-markdown`/`--output`, `--history-file`,
+  `--work-dir`/`--keep-work`, restore `--pg-bin`/`--mode`/`--docker-image`/
+  `--table`/`--expect-rows`/`--expect-checksum`/`--verify-sql`,
+  `--max-rto-seconds`, `--now-epoch`) verifies newest local/offsite backup
+  set discovery (including `_N` collision suffix), checksum sidecar format,
+  mode/ownership, metadata consistency, offsite byte/SHA-256/sidecar equality
+  and `offsite-manifest.tsv` `status=verified`, RPO age, retention counts,
+  plaintext/encryption policy, and runs `scripts/ops/restore_drill.sh` from the
+  offsite copy when configured to measure wall-clock RTO. Emits deterministic
+  `pgrust-backup-cadence-report-v1` JSON, Markdown summary, and append-only
+  `pgrust-backup-cadence-history-v1` JSONL (fsynced, no overwrite); never logs/
+  reports/argv passphrases; fails closed with exit 1 on stale/missing/mismatch/
+  wrong-key/assertion/temp-leftover/secret-leak conditions. New hardened
+  `deploy/backup/` examples (`pgrust-backup.service` + `.timer` daily
+  02:15 `OnCalendar=*-*-* 02:15:00`, `pgrust-restore-verify.service` + `.timer`
+  weekly `Sun *-*-* 04:30:00`, both `Persistent=true`, `User=postgres`,
+  `ProtectSystem=strict`/`ReadWritePaths`/`PrivateTmp`/`NoNewPrivileges`,
+  non-secret env file/key pointer only), cron examples and report/RPO/RTO/
+  retention/systemd/cadence docs in `docs/runbooks/backup-restore-pitr.md`
+  §2/§4.5–§4.6/§6/§9. Offline `scripts/ops/test_backup_cadence.sh` **49 passed,
+  0 failed** wired into `scripts/ci/verify-all.sh --lane script-dry-runs`.
+- **Live validation:** disposable `postgres:18 --network none` non-root
+  `postgres` arm64 run with official PG18.7 + OpenSSL 3.5.10 on a native PG18
+  fixture (`public.items` 42 rows + `public.events` 5 rows/checksums): three
+  encrypted gzip:6 backups with `--keep 2 --offsite-keep 2` (2->2 complete sets
+  each, oldest pruned, newest/sidecars/manifest intact), `--verify-only` PASS
+  schema `pgrust-backup-cadence-report-v1` (RPO age 0 s, retention 2/2, history
+  line), full recorded restore from offsite copy PASS (explicit 2 tables/2
+  checksums/1 SQL assertion; `restore_seconds=rto_seconds=4.518`, internal
+  restore_drill 0 s tiny fixture; RPO `0 s`; history total 2 JSONL lines; temp
+  cleaned; no secret/plaintext leak), 9/9 negatives fail closed with exit 1
+  (stale max-age, tamper local, tamper offsite, missing checksum, missing
+  meta, missing offsite, manifest unverified, wrong passphrase restore,
+  restore row-count assertion failure). `systemd-analyze verify` PASS with no
+  warnings in disposable Debian bookworm (systemd 252.39) container; units not
+  installed/enabled/timer-fired. Evidence
+  `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w182-backup-cadence/`.
+- **Remaining gaps:** external/versioned/immutable offsite transport
+  (S3/object lock/air-gap sync/monitoring), PITR/WAL-archive cadence and
+  RTO/RPO history (`pitr_drill.sh` remains manual), HSM/KMS/envelope + key
+  rotation/AEAD, WAL archive/basebackup/globals encryption/offsite,
+  production-scale restore timing, history shipping/alerting integration,
+  hosted CI/systemd timer execution, x86_64; scripts/deploy/docs only, no
+  pgrust Rust change needed.
