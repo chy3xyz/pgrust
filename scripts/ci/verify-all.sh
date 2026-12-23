@@ -45,6 +45,7 @@ Lanes:
                       replication, soak, bench, release, healthcheck, supervisor,
                       plus offline self-tests for pitr_drill.sh (79 cases),
                       replication drills (65), soak_long/linux_container_soak,
+                      host_wake_guard.sh (preflight/watch/verify-log fixtures),
                       soak_report.py, soak_ci_report.py, WALGEN fault shim
                       (SKIP when /proc/self/fd or cc is unavailable) and WALGEN
                       fault/repair drill (23 cases)
@@ -105,6 +106,8 @@ plus the local-only concurrency-models lane):
                                       privileged-Docker experimental only),
                                       scripts/soak/test_soak_long.sh
                                       (dry-run/status/collect/interrupt/report),
+                                      scripts/soak/test_host_wake_guard.sh
+                                      (preflight/watch/verify-log fixtures),
                                       scripts/soak/soak_report.py --self-test,
                                       and scripts/soak/soak_ci_report.py --self-test;
                                       --dry-run on soak (connection_soak, soak_long,
@@ -537,6 +540,18 @@ lane_script_dry_runs() {
         exit 1
     fi
     echo "script-dry-runs: scripts/soak/test_soak_long.sh offline tests OK"
+
+    if ! out="$(bash scripts/soak/test_host_wake_guard.sh 2>&1)"; then
+        printf '%s\n' "$out" >&2
+        echo "FAIL: scripts/soak/test_host_wake_guard.sh failed" >&2
+        exit 1
+    fi
+    if ! grep -Eq '^test_host_wake_guard.sh: [0-9]+ passed, 0 failed$' <<< "$out"; then
+        printf '%s\n' "$out" >&2
+        echo "FAIL: scripts/soak/test_host_wake_guard.sh did not print its pass summary" >&2
+        exit 1
+    fi
+    echo "script-dry-runs: scripts/soak/test_host_wake_guard.sh offline tests OK"
 
     out="$(bash scripts/bench/reproducible_bench.sh --plan --database bench_test --schema w11_bench)"
     if ! grep -q 'no server contacted and no files written' <<< "$out"; then

@@ -316,7 +316,7 @@ wiring remain open/NEEDS-VERIFICATION; evidence outside repo under
 | **W5** | `deploy/monitoring/healthcheck.sh`, `deploy/monitoring/alerts.yml`, `deploy/monitoring/queries.sql`, `docs/runbooks/observability.md` | No live server run; contract metrics need external exporter/textfile/log watcher; no built-in metrics/health HTTP endpoint (optional off-by-default mTLS JSON `pgrust.instance_aux` only). |
 | **W6** | `scripts/replication/preflight.sh`, `scripts/replication/logical_drill.sh`, `scripts/replication/physical_failover_drill.sh`, `scripts/replication/ha_splitbrain_drill.sh`, `scripts/replication/sync_replication_drill.sh`, `scripts/replication/test_replication_drills.sh`, `docs/runbooks/replication-failover.md`, `docs/production/replication-live-results.md` (W25/W125/W127/W140/W142/W148/W150) | Live macOS W25 and Linux W125/W127/W140/W142/W148/W150 results recorded: logical subscriber, physical streaming, experimental pgrust promotion/timeline bump/post-promote writes+checksums, bounded reconnect/stress, automated TLS/SCRAM drill, gated split-brain/fencing characterization, and synchronous replication (priority/quorum, on/remote_write/remote_apply, replay pause, SyncRep cancel, dead standby blocking, acked-commit RPO=0 across promotion, native PG18 primary -> pgrust sync standby, bounded sustained soak with pause/restart faults, pgrust primary -> native PG18.7 sync standby, W150 cascading async-only sync standby + repeated timeline 1->2->3 promotion chain, 120 s trust / 60 s TLS soak, W163 single-host quorum+fencing simulation, W167 real kernel netns/veth/tc netem/iptables DROP partition drill with live PASS in privileged disposable container); promotion/failover remains gated/experimental, HA fencing/quorum manager/automatic failover/production sync HA/multi-host network load/long-duration soak/release/x86_64/CI wiring and advanced logical features remain open; native PG18 remains source of truth. |
 | **W7** | `docs/architecture/format-and-upgrade-policy.md`, `docs/runbooks/upgrade.md`, `scripts/ops/preflight_upgrade.sh`, `scripts/ops/logical_upgrade.sh` | Policy has open questions (explicit format marker, constant drift, v0.3 tooling, extension lifecycle); no upgrade drills executed; pgrust-side upgrade runtime **NEEDS-VERIFICATION**. |
-| **W8** | `scripts/soak/connection_soak.sh`, `scripts/soak/soak_report.py`, `scripts/soak/soak_long.sh`, `scripts/soak/linux_container_soak.sh`, `scripts/soak/soak_ci_report.py`, `scripts/soak/test_soak_long.sh`, `.github/workflows/soak-ci.yml`, `docs/production/soak-and-connection-testing.md` | Harness/methodology + offline dry-run/status/collect/interrupt/report self-tests; W145 adds bounded weekly+manual hosted soak lane (10m default, 1k idle + 64 active, disposable `postgres:18`, report-only thresholds by default, `soak-report` artifacts; local Docker validation only, hosted dispatch pending; NOT a 24h/72h replacement); W133 added `soak_long.sh`/`linux_container_soak.sh` and started a detached 24h Linux 5k-idle soak, which was gap-tainted (960s host/VM suspend) and ended early (~1h30m) when OrbStack VM slept/restarted (output preserved under `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w133-soak/`); W139 hardened the wrappers, wired offline tests into `script-dry-runs`, and started clean wake-locked run `w139-soak-24h-clean` under host `caffeinate` (in progress; not a clean 24h PASS); no completed clean 24–72h result; 5k Linux and 24–72h gates open; ≤1 MB target and RSS creep open. |
+| **W8** | `scripts/soak/connection_soak.sh`, `scripts/soak/soak_report.py`, `scripts/soak/soak_long.sh`, `scripts/soak/linux_container_soak.sh`, `scripts/soak/soak_ci_report.py`, `scripts/soak/test_soak_long.sh`, `.github/workflows/soak-ci.yml`, `docs/production/soak-and-connection-testing.md` | Harness/methodology + offline dry-run/status/collect/interrupt/report self-tests; W145 adds bounded weekly+manual hosted soak lane (10m default, 1k idle + 64 active, disposable `postgres:18`, report-only thresholds by default, `soak-report` artifacts; local Docker validation only, hosted dispatch pending; NOT a 24h/72h replacement); W133 added `soak_long.sh`/`linux_container_soak.sh` and started a detached 24h Linux 5k-idle soak, which was gap-tainted (960s host/VM suspend) and ended early (~1h30m) when OrbStack VM slept/restarted (output preserved under `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w133-soak/`); W139 hardened the wrappers, wired offline tests into `script-dry-runs`, and started run `w139-soak-24h-clean` under host `caffeinate`, which `pmset -g log` later showed was gap-tainted by Clamshell Sleep at 02:39:34Z–06:22:43Z (13,389s sleep episode; `max_gap_s=13349`) despite caffeinate; W169 adds `host_wake_guard.sh` preflight/watch/verify-log and offline `test_host_wake_guard.sh` wired into `script-dry-runs` (owner must fix lid/AC or use dedicated wake-safe host before clean rerun); no completed clean 24–72h result; 5k Linux and 24–72h gates open; ≤1 MB target and RSS creep open. |
 | **W9** | `docs/production/columnar-readiness.md`, `docs/production/columnar-test-plan.md`, `crates/backend/access/pgrcolumnar/pgrc_qa/tests/dml_compaction.rs`, `crates/backend/access/pgrcolumnar/pgrc_qa/tests/pgrc_qa_suite.rs` | Not compiled/executed in this checkout; runtime/columnar e2e/backup/PITR/replication/soak paths **NEEDS-VERIFICATION**; ON CONFLICT/MERGE unsupported. |
 | **W10** | `docs/architecture/extension-and-compatibility-adr.md`, `docs/compatibility-matrix.md`, `docs/production/ecosystem-gap-analysis.md` | ADR Option B proposed pending ratification; bundled extension catalog/per-extension maturity not built; matrix retains `To verify` where no live run exists. |
 | **W11** | `scripts/bench/reproducible_bench.sh`, `benchmarks/queries/README.md`, `benchmarks/queries/fixture.sql`, `benchmarks/queries/queries/`, `benchmarks/README.md`, `docs/production/performance-gates.md` | No benchmark CI lane/baselines/results; README performance claims unverified; pgrust benchmark runtime **NEEDS-VERIFICATION**. |
@@ -2060,3 +2060,56 @@ host `~/.cargo` not mounted writable):
   Remaining: true power-loss/dm-flakey lab, WAL commit/abort epoch
   correlation for PITR/standby in-progress, `pg_subtrans` offline resolution,
   multi-node fencing/scale soak/x86_64/release, hosted Actions dispatch.
+
+### Item 6 follow-up W169 (2026-12-23)
+
+- **W139 gap root cause confirmed (Clamshell Sleep) + W169 host-awake guard:**
+  `pmset -g log` evidence saved as
+  `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w139-soak/pmset-sleep-wake-2026-12-23.log`
+  shows the macOS host entered Clamshell Sleep at `2026-12-23 10:39:34 +0800`
+  (`02:39:34Z`, DarkWake due to `'Clamshell Sleep'` on AC 53%), entered Sleep
+  at `10:39:39 +0800` due to `'Clamshell Sleep'` using battery (53%), cycled
+  through DarkWake/Maintenance Sleep until `14:22:43 +0800` (`06:22:43Z`)
+  `Wake from Deep Idle ... Using BATT (53%)`. `--verify-log` reports a
+  continuous 13,389s (3h43m09s) sleep episode, 13,329s total sleep-state time,
+  2 clamshell events, 12 darkwake events and 1 full wake; the 06:33:43Z status
+  snapshot (`w139-soak/status-gap-check-0635z.txt`) shows `max_gap_s=13349
+  missed_intervals~453`. Host `caffeinate -dimsu -t 120000` (PID 23344) was
+  asserting `PreventSystemSleep`/`PreventUserIdleSystemSleep`/display/disk
+  assertions but **cannot override clamshell/lid-close sleep**. W139
+  (`w139-soak-24h-clean`) is therefore **gap-tainted/incomplete evidence, not
+  a clean 24h PASS**; analyzer/soak thresholds remain unchanged and must not be
+  relaxed to hide host gaps.
+  Implemented `scripts/soak/host_wake_guard.sh` (+ `host_wake_guard.py`) and
+  offline `scripts/soak/test_host_wake_guard.sh`: `--check`/`--preflight-file`
+  fail by default on battery/discharging or closed lid/clamshell and missing
+  caffeinate on macOS (Linux: sysfs power/lid + systemd-inhibit sleep/idle
+  block), warn on historical pmset sleep only; `--watch`/`--start` records
+  `host-wake-guard.{json,log,pid}` (start/end, max wall gap, power/lid/
+  caffeinate, pmset counts) and fails fast on battery (unless explicit
+  non-gated `--allow-battery`), closed lid, lost caffeinate, wall gap over
+  `--max-gap` (default interval+5s), or pmset sleep/clamshell in window;
+  `--status` reports live/stale/final state; `--verify-log` parses saved
+  `pmset -g log` or `host-wake-guard.log` and fails on any sleep interval over
+  `--max-sleep-s` (default 0), any Clamshell Sleep, or incomplete sleep.
+  Offline tests (146 checks, cross-platform PATH shims/synthetic W139 fixture,
+  clean/gap/lid/battery/TERM/status cases) pass locally and are wired into
+  `scripts/ci/verify-all.sh --lane script-dry-runs`; docs updated in
+  `docs/runbooks/soak-host-wake-guard.md` and
+  `docs/production/soak-and-connection-testing.md`.
+  **Owner requirements for the next clean 24h/72h run:** keep the lid open on
+  AC power with `caffeinate -dimsu -t` covering hold+margin, or have the owner
+  run `sudo pmset -a disablesleep 1` manually (restore `disablesleep 0` after
+  collection), or use a dedicated Linux host/VM with never-suspend and
+  systemd sleep/idle inhibit. Guard never runs sudo, never changes pmset, and
+  never touches soak containers/servers. Runbook flow: preflight
+  (`--check --evidence-dir` + `--preflight-file`) -> start `--watch` before
+  the soak with `--duration` >= hold+ramp+margin -> existing detached
+  `linux_container_soak.sh`/`soak_long.sh` -> `--status` and `--verify-log` on
+  both the guard log and saved `pmset -g log --since <started_epoch>` -> only
+  report a clean 24h/72h result if guard status is clean and both verifies
+  exit 0; any violation means gap-tainted evidence (preserve/collect partial
+  honestly, rerun in a fresh output directory). W169 local validation evidence
+  (actual-host preflight, short clean watch dry-run, W139 saved-log verification
+  FAIL, offline test output) is under
+  `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w169-soak-guard/`.

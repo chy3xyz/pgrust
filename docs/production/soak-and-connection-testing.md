@@ -19,11 +19,22 @@ slept and was restarted to recover Docker, so it is incomplete evidence only
 (preserved under `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w133-soak/out-24h/`
 and `out-24h-gap-tainted/`). W139 hardened the wrapper and added offline
 `--dry-run`/`--status`/`--collect` self-tests wired into
-`scripts/ci/verify-all.sh --lane script-dry-runs`, then started a clean
-wake-locked 24h run (`w139-soak-24h-clean`) under host `caffeinate`; it is
-**still in progress** (not a clean 24h PASS). See the W133/W139 sections of
-[`soak-linux-results.md`](soak-linux-results.md) for status and collection
-commands. Do not quote either run as a completed clean 24h/72h result.
+`scripts/ci/verify-all.sh --lane script-dry-runs`, then started a 24h run
+(`w139-soak-24h-clean`) under host `caffeinate` (PID 23344). On 2026-12-23
+`pmset -g log` proved the host entered **Clamshell Sleep** at 02:39:34Z and
+only woke at 06:22:43Z despite `caffeinate` (`caffeinate` cannot override
+lid-close sleep): `--status` showed `max_gap_s=13349 missed_intervals~453`,
+and the saved pmset log verifies as a 13,389s/3h43m max sleep episode with 2
+clamshell events. W139 is therefore **gap-tainted/incomplete evidence, not a
+clean 24h result** (evidence under
+`/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w139-soak/`). W169 adds
+`scripts/soak/host_wake_guard.sh` preflight/watch/saved-log verification and
+offline `scripts/soak/test_host_wake_guard.sh` (wired into `script-dry-runs`)
+so the next 24h/72h rerun fails closed on battery, closed lid/clamshell,
+missing wake-lock, or any host suspend gap; see the host wake-guard section
+and [`docs/runbooks/soak-host-wake-guard.md`](../runbooks/soak-host-wake-guard.md).
+Do not quote either W133 or W139 as a completed clean 24h/72h result; analyzer
+thresholds are unchanged and must not be relaxed to hide host gaps.
 
 ## Why this exists
 
@@ -81,6 +92,12 @@ Files:
   policy, and emits Markdown + JSON (W145).
 - `scripts/soak/test_soak_long.sh` — offline tests for the wrappers and CI
   report (W139/W145).
+- `scripts/soak/host_wake_guard.sh` (+ `host_wake_guard.py`) — host-awake
+  preflight (`--check`/`--preflight-file`), background `--watch`/`--start`
+  monitor with gap/lid/power/caffeinate checks, `--status`, and
+  pmset/monitor `--verify-log` for clean 24h/72h host windows (W169).
+- `scripts/soak/test_host_wake_guard.sh` — offline shim/fixture tests for
+  `host_wake_guard.sh` (W169).
 
 The driver assumes the server is already running. It never starts/stops the
 server, never edits `postgresql.conf`/GUCs/sysctls, never writes tables, and
@@ -519,14 +536,19 @@ tail -n 20 "$OUT/run/soak/checkpoints/checkpoints.log"
 bash scripts/soak/soak_long.sh --collect --output-dir "$OUT/run/soak"
 ```
 
-### Host wake-lock and OrbStack sleep guard (W139)
+### Host wake-lock and OrbStack sleep guard (W139/W169)
 
-On macOS/OrbStack, host idle sleep pauses the Docker VM: the soak sampler and
+On macOS/OrbStack, host sleep pauses the Docker VM: the soak sampler and
 container freeze, `soak_long.sh --status` later reports a `max_gap_s` gap /
 `missed_intervals>0`, and the Docker socket can hang on wake (W133 lost its
-run this way at ~1h30m, after an earlier 960s gap). Before starting any
-detached multi-hour soak from the macOS host, hold an explicit wake-lock that
-outlives the planned hold plus margin, and confirm it is asserting:
+run this way at ~1h30m, after an earlier 960s gap). **Caffeinate is necessary
+but not sufficient:** W139's host still entered Clamshell Sleep on battery
+with the lid closed at 02:39:34Z–06:22:43Z; `caffeinate -dimsu` cannot
+override clamshell/lid-close sleep. Before starting any detached multi-hour
+soak from the macOS host, keep the lid open on AC power (or have the owner
+run `sudo pmset -a disablesleep 1` manually and restore it afterward, or use a
+dedicated Linux host/VM configured never to suspend), hold an explicit
+wake-lock that outlives the planned hold plus margin, and confirm it asserts:
 
 ```bash
 ART=/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w139-soak
@@ -544,9 +566,62 @@ or the container restarts anyway, preserve the output as gap-tainted/
 incomplete (`--collect --force` writes `summary.json` from complete rows) and
 rerun cleanly on a fresh output directory. Confirm cadence early and at
 completion: `--status` should report `max_gap_s` ≈ sample interval and
-`missed_intervals~0`. W139's clean run (`w139-soak-24h-clean`) records the
-exact host `caffeinate` PID/command and artifact hashes in
-[`soak-linux-results.md`](soak-linux-results.md).
+`missed_intervals~0`. W139's run (`w139-soak-24h-clean`) is **gap-tainted**
+despite `caffeinate` (see intro/W139 result above and
+[`soak-host-wake-guard.md`](../runbooks/soak-host-wake-guard.md)); do not start
+the next 24h/72h clean run without the W169 preflight and guard below.
+
+#### Host-awake preflight + guard (W169)
+
+`scripts/soak/host_wake_guard.sh` is a local, read-only host check/monitor; it
+never changes `pmset`/sysfs settings, never requires sudo, never stops or
+modifies a soak container/server, and does not change analyzer thresholds.
+
+```bash
+ART=/Users/nx3/ws_outrepo/pgrust-linux-artifacts/<new-clean-run>
+GUARD=scripts/soak/host_wake_guard.sh
+
+# Preflight: macOS fails on battery/discharging (unless --allow-battery, an
+# explicit non-gated warning override), closed clamshell, or missing active
+# caffeinate PreventSystemSleep assertion; warns on recent pmset sleep history.
+# Linux checks sysfs AC/battery, ACPI lid if present, and systemd-inhibit.
+bash "$GUARD" --check --evidence-dir "$ART/host-wake-guard"
+bash "$GUARD" --preflight-file "$ART/host-wake-guard/host-wake-guard-preflight.json"
+
+# Start guard before the soak (duration >= hold+ramp+margin; 0 = until TERM):
+nohup bash "$GUARD" --watch --evidence-dir "$ART/host-wake-guard" \
+  --duration 25h --interval 30 > "$ART/host-wake-guard/watch.stdout" 2>&1 &
+
+# While running: read-only status; fails/stops on wall clock gap > --max-gap
+# (default interval+5s), closed lid, battery/discharging, or lost caffeinate.
+bash "$GUARD" --status --evidence-dir "$ART/host-wake-guard"
+
+# After completion/collect: verify guard log and saved pmset log (default
+# --max-sleep-s 0; any clamshell or sleep episode fails with exit 1).
+bash "$GUARD" --verify-log "$ART/host-wake-guard/host-wake-guard.log" \
+  --evidence-dir "$ART/host-wake-guard"
+pmset -g log > "$ART/pmset-at-end.log"
+START_EPOCH="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["started_epoch"])' \
+  "$ART/host-wake-guard/host-wake-guard.json")"
+bash "$GUARD" --verify-log "$ART/pmset-at-end.log" \
+  --since "$START_EPOCH" --evidence-dir "$ART/host-wake-guard-pmset-verify"
+```
+
+Exit codes: 0 clean/pass, 1 fail/violation, 2 usage, 3 prerequisite/missing
+file. Evidence: `host-wake-guard-preflight.{json,txt}`,
+`host-wake-guard.{json,log,pid}`, `host-wake-guard-verify.{json,txt}` under
+`--evidence-dir`. Owner requirements and exact W139 incident details are in
+[`docs/runbooks/soak-host-wake-guard.md`](../runbooks/soak-host-wake-guard.md).
+`scripts/soak/test_host_wake_guard.sh` covers clean/dirty preflight, minimal
+Linux checks, W139 clamshell-gap/idle/incomplete pmset fixtures, window
+filters, and short clean/gap/lid/battery/TERM watch runs with PATH shims; it
+is wired into `scripts/ci/verify-all.sh --lane script-dry-runs`. Next clean
+24h/72h rerun plan: resolve host wake safety per the runbook (lid open+AC or
+owner `sudo pmset -a disablesleep 1` or dedicated Linux host), pass preflight,
+run the guard over the full soak window, collect with existing commands, and
+require clean status + both `--verify-log` exits 0 before calling the run
+clean. W169 local validation evidence is outside the repo under
+`/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w169-soak-guard/`.
 
 Do not kill the detached container before the hold ends; if it dies early
 (`long-soak-meta.json` still `status=running` and samples stop advancing),
