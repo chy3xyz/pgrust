@@ -193,7 +193,10 @@ suite checks the string/numeric agreement.
   (`--pgrc-spool=DIR`, repeatable; `PGDATA/pg_pgrc_spool` is also scanned
   automatically when present) with the same decoders/CRC chains and
   `Columnar archive files scanned/skipped` + `Bad columnar archive files`
-  reporting; see §6 item 10.
+  reporting; W147 adds optional read-only WAL-assisted binding
+  (`--wal-dir=DIR`, repeatable) that scans `FILE_REF` records to require and
+  verify every referenced archive/spool entry by name, length, and masked CRC
+  and to report missing referenced entries; see §6 item 10.
 - UTF8 is the only accepted server encoding in v0.4; non-UTF8 databases are
   refused at `CREATE DATABASE` and connect time
   (`docs/design/carve-ratifications.md:362-393`). A stock PG 18 data directory
@@ -738,6 +741,56 @@ General rules:
     validated standalone (an archive `.pgrc` name carries no table/part
     identity, so it is not bound to a live manifest or table directory, and
     a missing archive/spool entry cannot be inferred without WAL scan).
+    W147 added optional WAL-assisted binding to `pg_checksums --check`:
+    repeatable `--wal-dir=DIR` (read-only, `--check` only; `--enable`/
+    `--disable` reject it) scans every exact `<24-hex>` WAL segment file
+    directly in the given directories (ignoring `.history`, `.backup`,
+    `.partial`, `archive_status` and arbitrary files), groups segments by
+    timeline and scans contiguous segment-number runs through the shared
+    `xlogreader` (handling multi-segment records and clean zeroed tails; all
+    timelines present are scanned). Only `pgrc` records (`RM_PGRC_ID = 150`)
+    whose masked info byte is `XLOG_PGRC_FILE_REF` (`0xA0`) are decoded with
+    `pgrc_format::wal::FileRefRec::decode`; all other PostgreSQL/`pgrc`
+    record kinds are skipped without decoding payloads. For each reference
+    the expected archive part name is
+    `archive_name(segment_file_name(timeline, lsn), lsn, seg_size)` and the
+    expected spool name is the 16-hex LSN; matching archive parts (recursive,
+    basename) and final/pending spool entries are verified against the
+    record's `(spc, db, relnumber, file)`, exact length, and masked CRC
+    (`pgrc_format::spool::checked_masked_crc` with the record's publish-time
+    patch masks). With one or more `--pgrc-archive` directories, every
+    referenced archive part must exist and match in those directories (a
+    present spool entry is still verified but optional because spool entries
+    are transient/cleaned after shutdown); without `--pgrc-archive`, every
+    reference must have a matching final or pending spool entry. Any present
+    candidate that fails length/masked-CRC identity is an error; unreferenced
+    extra archive/spool files are still standalone-validated/skipped as
+    before and do not fail binding. Dirty/malformed WAL, duplicate conflicting
+    `FILE_REF` records, or missing WAL segments produce clear errors and exit
+    1. Summary adds `Columnar WAL references`, `Columnar WAL references
+    bound`, `Columnar WAL references missing`, and `Bad columnar WAL
+    references`; errors report LSN, timeline, table locator/file, length,
+    masked CRC, and expected archive/spool names. Limits: WAL-assisted
+    binding verifies referenced file identity/availability, not full WAL
+    replay or that archive contents match a live table manifest; it does not
+    deduce `FILE_REF` records whose WAL segments are not provided, validate
+    WAL record semantic consistency, or scan `.partial` segments. W147 live
+    validation on the W128 Linux arm64 artifact (release `pg_checksums`):
+    by-reference `pgrc_archive_parts` cluster (`reference`/`on`/
+    `min_bytes=1`) archived 7 `.pgrc` parts (all referenced by 7 `FILE_REF`
+    records in archived WAL segment `000000010000000000000001`) and left 7
+    live spool entries; clean `--check --pgrc-archive --wal-dir` bound 7/7
+    (archive `Bad columnar archive files: 0`, `Bad columnar WAL references:
+    0`), verbose logged all 7 LSN bindings, shutdown `pg_wal` scan exited 0
+    with 0 references (zeroed tail handled), an unreferenced extra valid
+    `.pgrc` was standalone-validated without failing (7 refs bound), removing
+    one referenced `.pgrc` exited 1 (`missing: 1`, `Bad columnar WAL
+    references: 1`), swapping two valid archived parts exited 1 with
+    length/masked-CRC mismatch, corrupting a referenced part byte exited 1
+    with both standalone and WAL binding failures, live spool+WAL binding
+    without `--pgrc-archive` bound 7/7, and `--enable`/`--disable` with
+    `--wal-dir` exited 1 with archive hashes unchanged. Evidence:
+    `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w147-pgchecksums-wal/`.
     W124 live validation on the W109 Linux
     arm64 artifact with rebuilt tools: fresh `initdb` `pg_checksums --check`
     PASS (950 files, 2875 blocks, 0 bad, checksum version 1); after starting

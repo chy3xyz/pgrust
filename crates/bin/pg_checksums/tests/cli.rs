@@ -30,7 +30,11 @@ use pgrc_format::sections::{
     SECTION_ENTRY_LEN,
 };
 use pgrc_format::sidecar::{encode_stats_payload, SidecarFileHeader, SidecarKind, SIDECAR_MAGIC};
+use pgrc_format::spool::{archive_name, masked_crc, parse_pending_name, pending_name, spool_name};
 use pgrc_format::statsrun::{encode_run, RunImage, RunRef};
+use pgrc_format::wal::{
+    DirLoc, FileRefRec, SmallMasks, XLOG_PGRC_FILE_REF, XLOG_PGRC_ROWID_RESERVE,
+};
 use pgrc_format::wire::crc32c;
 use pgrc_format::FORMAT_VERSION;
 use types_core::BLCKSZ;
@@ -182,8 +186,11 @@ fn write_file(path: &Path, bytes: &[u8]) {
 /// section table whose CRC is recorded in the footer, and header/footer/tail
 /// magic+CRC fields matching the format crate.
 fn minimal_pgrc_part(part_no: u32, relfilenumber: u64) -> (Vec<u8>, u64) {
+    minimal_pgrc_part_with_body(part_no, relfilenumber, b"columnar-test-payload")
+}
+
+fn minimal_pgrc_part_with_body(part_no: u32, relfilenumber: u64, body: &[u8]) -> (Vec<u8>, u64) {
     let schema_fingerprint = 0x1122_3344_5566_7788u64;
-    let body = b"columnar-test-payload";
     let header = PartHeader::new(part_no, schema_fingerprint, 0, 5, relfilenumber);
     let mut out = Vec::new();
     header.encode_into(&mut out);
@@ -432,6 +439,190 @@ fn populate_archive_from_dir(source_dir: &Path, archive_dir: &Path, seg: &str) -
     out
 }
 
+// ---------------------------------------------------------------------------
+// Minimal synthetic PG18 WAL segment builder for `--wal-dir` tests (same page
+// layout/CRC framing as pg_waldump/tests/common, size 1 MB).
+// ---------------------------------------------------------------------------
+
+const T_WAL_SEG_SIZE: usize = 1024 * 1024;
+const T_WAL_SEG_SIZE_U64: u64 = T_WAL_SEG_SIZE as u64;
+const T_WAL_PAGE_SIZE: usize = 8192;
+const T_REC_HDR: usize = 24;
+const T_LONG_HDR: usize = 40;
+const T_SHORT_HDR: usize = 24;
+const T_SYS_ID: u64 = 0x1122_3344_5566_7788;
+const T_XLOG_PAGE_MAGIC: u16 = 0xD118;
+const T_XLP_FIRST_IS_CONTRECORD: u16 = 0x0001;
+const T_XLP_LONG_HEADER: u16 = 0x0002;
+
+struct TestWalSeg {
+    base: u64,
+    tli: u32,
+    buf: Vec<u8>,
+    insert: u64,
+    prev: u64,
+}
+
+impl TestWalSeg {
+    fn new(tli: u32, segno: u64) -> Self {
+        let base = segno * T_WAL_SEG_SIZE_U64;
+        let mut seg = TestWalSeg {
+            base,
+            tli,
+            buf: vec![0u8; T_WAL_SEG_SIZE],
+            insert: base,
+            prev: 0,
+        };
+        seg.page_init(base, 0);
+        seg.insert = base + T_LONG_HDR as u64;
+        seg
+    }
+
+    fn off(&self, lsn: u64) -> usize {
+        (lsn - self.base) as usize
+    }
+
+    fn header_size_at(lsn: u64) -> u64 {
+        if lsn.is_multiple_of(T_WAL_SEG_SIZE_U64) {
+            T_LONG_HDR as u64
+        } else {
+            T_SHORT_HDR as u64
+        }
+    }
+
+    fn page_init(&mut self, pageaddr: u64, rem_len: u32) {
+        let long = pageaddr.is_multiple_of(T_WAL_SEG_SIZE_U64);
+        let mut info: u16 = 0;
+        if long {
+            info |= T_XLP_LONG_HEADER;
+        }
+        if rem_len > 0 {
+            info |= T_XLP_FIRST_IS_CONTRECORD;
+        }
+        let o = self.off(pageaddr);
+        self.buf[o..o + 2].copy_from_slice(&T_XLOG_PAGE_MAGIC.to_ne_bytes());
+        self.buf[o + 2..o + 4].copy_from_slice(&info.to_ne_bytes());
+        self.buf[o + 4..o + 8].copy_from_slice(&self.tli.to_ne_bytes());
+        self.buf[o + 8..o + 16].copy_from_slice(&pageaddr.to_ne_bytes());
+        self.buf[o + 16..o + 20].copy_from_slice(&rem_len.to_ne_bytes());
+        if long {
+            self.buf[o + 24..o + 32].copy_from_slice(&T_SYS_ID.to_ne_bytes());
+            self.buf[o + 32..o + 36].copy_from_slice(&(T_WAL_SEG_SIZE as u32).to_ne_bytes());
+            self.buf[o + 36..o + 40].copy_from_slice(&(T_WAL_PAGE_SIZE as u32).to_ne_bytes());
+        }
+    }
+
+    fn append(&mut self, rmid: u8, info: u8, xid: u32, body: &[u8]) -> u64 {
+        if self.insert.is_multiple_of(T_WAL_PAGE_SIZE as u64) {
+            self.page_init(self.insert, 0);
+            self.insert += Self::header_size_at(self.insert);
+        }
+        let start = self.insert;
+        let tot_len = (T_REC_HDR + body.len()) as u32;
+        let mut rec = Vec::with_capacity(tot_len as usize);
+        rec.extend_from_slice(&tot_len.to_ne_bytes());
+        rec.extend_from_slice(&xid.to_ne_bytes());
+        rec.extend_from_slice(&self.prev.to_ne_bytes());
+        rec.push(info);
+        rec.push(rmid);
+        rec.extend_from_slice(&[0u8, 0u8]);
+        rec.extend_from_slice(&[0u8; 4]);
+        rec.extend_from_slice(body);
+        let mut crc = crc32c::CRC32C_INIT;
+        crc = crc32c::pg_comp_crc32c(crc, &rec[T_REC_HDR..]);
+        crc = crc32c::pg_comp_crc32c(crc, &rec[..20]);
+        let crc = crc32c::fin_crc32c(crc);
+        rec[20..24].copy_from_slice(&crc.to_ne_bytes());
+
+        let mut pos = start;
+        let mut written = 0usize;
+        while written < rec.len() {
+            if pos.is_multiple_of(T_WAL_PAGE_SIZE as u64) {
+                self.page_init(pos, (rec.len() - written) as u32);
+                pos += Self::header_size_at(pos);
+            }
+            let page_off = (pos % T_WAL_PAGE_SIZE as u64) as usize;
+            let page_free = T_WAL_PAGE_SIZE - page_off;
+            let take = page_free.min(rec.len() - written);
+            let o = self.off(pos);
+            self.buf[o..o + take].copy_from_slice(&rec[written..written + take]);
+            pos += take as u64;
+            written += take;
+        }
+        self.prev = start;
+        self.insert = ((pos as usize + 7) & !7) as u64;
+        start
+    }
+
+    fn bytes(&self) -> &[u8] {
+        &self.buf
+    }
+}
+
+fn wal_main_data_body(data: &[u8]) -> Vec<u8> {
+    let mut b = Vec::new();
+    if data.len() <= 255 {
+        b.push(255);
+        b.push(data.len() as u8);
+    } else {
+        b.push(254);
+        b.extend_from_slice(&(data.len() as u32).to_ne_bytes());
+    }
+    b.extend_from_slice(data);
+    b
+}
+
+fn test_seg_file_name(tli: u32, segno: u64) -> String {
+    let per = 0x1_0000_0000u64 / T_WAL_SEG_SIZE_U64;
+    format!("{tli:08X}{:08X}{:08X}", segno / per, segno % per)
+}
+
+const REF_DIR: DirLoc = DirLoc {
+    spc: 1663,
+    db: 5,
+    relnumber: 16393,
+};
+
+fn test_ref_masks(len: usize) -> SmallMasks {
+    assert!(len > 68);
+    [(0, 64), ((len - 4) as u64, 4)]
+}
+
+/// Append a `pgrc` FILE_REF record for `file_bytes` to `seg` and return
+/// `(record_lsn, encoded_file_ref_payload_crc)`.
+fn append_ref_record(
+    seg: &mut TestWalSeg,
+    dir: DirLoc,
+    name: &str,
+    file_bytes: &[u8],
+) -> (u64, u32) {
+    let masks = test_ref_masks(file_bytes.len());
+    let crc = masked_crc(file_bytes, &masks);
+    let mut payload = Vec::new();
+    FileRefRec {
+        dir,
+        name,
+        len: file_bytes.len() as u64,
+        crc,
+        masks,
+    }
+    .encode(&mut payload)
+    .expect("encode FILE_REF");
+    let lsn = seg.append(
+        150,
+        XLOG_PGRC_FILE_REF | 0x01,
+        7,
+        &wal_main_data_body(&payload),
+    );
+    (lsn, crc)
+}
+
+fn write_wal_segment(wal_dir: &Path, tli: u32, segno: u64, seg: &TestWalSeg) -> String {
+    let name = test_seg_file_name(tli, segno);
+    write_file(&wal_dir.join(&name), seg.bytes());
+    name
+}
+
 fn run(args: &[&str]) -> (String, String, i32) {
     run_with(args, None)
 }
@@ -497,6 +688,8 @@ Options:
   -f, --filenode=FILENODE  check only relation with specified filenode
       --pgrc-archive=DIR   check archived pgrcolumnar parts under DIR (repeatable)
       --pgrc-spool=DIR     check pgrcolumnar spool entries under DIR (repeatable)
+      --wal-dir=DIR        bind pgrcolumnar archive/spool files to FILE_REF
+                           WAL records under DIR (repeatable)
   -N, --no-sync            do not wait for changes to be written safely to disk
   -P, --progress           show progress information
   -v, --verbose            output verbose messages
@@ -505,7 +698,7 @@ Options:
 
 If no data directory (DATADIR) is specified, the environment variable PGDATA
 is used. --check also validates PGDATA/pg_pgrc_spool when that directory exists;
---pgrc-archive/--pgrc-spool are read-only and only valid with --check.
+--pgrc-archive/--pgrc-spool/--wal-dir are read-only and only valid with --check.
 
 Report bugs to <pgsql-bugs@lists.postgresql.org>.
 PostgreSQL home page: <https://www.postgresql.org/>
@@ -1658,6 +1851,7 @@ fn pgrc_archive_and_spool_options_validate() {
     for (flag, opt) in [
         ("--pgrc-archive", "--pgrc-archive"),
         ("--pgrc-spool", "--pgrc-spool"),
+        ("--wal-dir", "--wal-dir"),
     ] {
         let (stdout, stderr, code) = run(&[flag]);
         assert_eq!(code, 1, "{flag}");
@@ -1670,7 +1864,11 @@ fn pgrc_archive_and_spool_options_validate() {
         );
     }
     for mode in ["--enable", "--disable"] {
-        for opt in ["--pgrc-archive=/tmp/archive", "--pgrc-spool=/tmp/spool"] {
+        for opt in [
+            "--pgrc-archive=/tmp/archive",
+            "--pgrc-spool=/tmp/spool",
+            "--wal-dir=/tmp/wal",
+        ] {
             let (stdout, stderr, code) = run(&[mode, opt, "-D", "x"]);
             assert_eq!(code, 1, "{mode} {opt}");
             assert_eq!(stdout, "", "{mode} {opt}");
@@ -1689,11 +1887,14 @@ fn pgrc_archive_and_spool_options_validate() {
     for opt in [
         format!("{}/no-such-archive", dir.path_str()),
         format!("{}/no-such-spool", dir.path_str()),
+        format!("{}/no-such-wal", dir.path_str()),
     ] {
         let flag = if opt.contains("archive") {
             "--pgrc-archive"
-        } else {
+        } else if opt.contains("spool") {
             "--pgrc-spool"
+        } else {
+            "--wal-dir"
         };
         let (stdout, stderr, code) = run(&["--check", flag, &opt, dir.path_str()]);
         assert_eq!(code, 1, "{opt}");
@@ -1705,6 +1906,19 @@ fn pgrc_archive_and_spool_options_validate() {
             "{opt}: {stderr}"
         );
     }
+    // An existing but empty WAL directory is rejected explicitly.
+    let empty_wal = dir.path().join("empty_wal");
+    std::fs::create_dir_all(&empty_wal).expect("create empty wal dir");
+    let empty_wal_str = empty_wal.to_str().expect("empty wal path");
+    let (stdout, stderr, code) = run(&["--check", "--wal-dir", empty_wal_str, dir.path_str()]);
+    assert_eq!(code, 1);
+    assert_eq!(stdout, "");
+    assert_eq!(
+        stderr,
+        format!(
+            "pg_checksums: error: could not find any WAL segment file in directory \"{empty_wal_str}\"\n"
+        )
+    );
 }
 
 #[test]
@@ -2089,5 +2303,486 @@ fn enable_and_disable_never_mutate_archived_parts_or_spool_entries() {
         before,
         snap(&dir),
         "--disable must not touch archived/spooled parts"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// WAL-assisted archive/spool binding tests (`--wal-dir`).
+// ---------------------------------------------------------------------------
+
+struct WalRefFixture {
+    dir: TempDir,
+    part: Vec<u8>,
+    lsn: u64,
+    seg_name: String,
+    archive_name: String,
+    spool_name: String,
+    pending_name: String,
+    wal_dir: PathBuf,
+}
+
+fn wal_ref_fixture(label: &str) -> WalRefFixture {
+    let dir = simple_valid_cluster(label);
+    let part = minimal_pgrc_part(0, 16393).0;
+    let wal_dir = dir.path().join("wal_input");
+    std::fs::create_dir_all(&wal_dir).expect("create wal_input");
+    let mut seg = TestWalSeg::new(1, 1);
+    // Non-columnar WAL records and a different `pgrc` record kind must be
+    // ignored without attempting to decode their payloads.
+    let _ = seg.append(0, 0x30, 0, &wal_main_data_body(&42u32.to_ne_bytes()));
+    let _ = seg.append(
+        150,
+        XLOG_PGRC_ROWID_RESERVE,
+        0,
+        &wal_main_data_body(&[0xAB; 20]),
+    );
+    let (lsn, _crc) = append_ref_record(&mut seg, REF_DIR, "part-0.pgrc", &part);
+    let _ = seg.append(0, 0x30, 0, &wal_main_data_body(&7u32.to_ne_bytes()));
+    let seg_name = write_wal_segment(&wal_dir, 1, 1, &seg);
+    let archive_name = archive_name(&seg_name, lsn, T_WAL_SEG_SIZE_U64);
+    let spool_name = spool_name(lsn);
+    let pending_name = pending_name(REF_DIR, "part-0.pgrc");
+    assert_eq!(
+        parse_pending_name(&pending_name).map(|(d, f)| (d, f.to_string())),
+        Some((REF_DIR, "part-0.pgrc".to_string()))
+    );
+    WalRefFixture {
+        dir,
+        part,
+        lsn,
+        seg_name,
+        archive_name,
+        spool_name,
+        pending_name,
+        wal_dir,
+    }
+}
+
+#[test]
+fn wal_assisted_binds_clean_archive_and_ignores_other_records_and_extra_files() {
+    let fx = wal_ref_fixture("wal-clean");
+    let archive = fx.dir.path().join("wal_archive");
+    write_file(&archive.join(&fx.archive_name), &fx.part);
+    // An extra, unreferenced but valid archived part is still standalone
+    // validated and is not an error (old WAL range / other timeline).
+    let extra = minimal_pgrc_part(0, 16394).0;
+    write_file(
+        &archive.join(format!("{}.0000F000.pgrc", fx.seg_name)),
+        &extra,
+    );
+    // Non-columnar files are ignored by the WAL scanner and archive scanner.
+    write_file(&fx.wal_dir.join("00000002.history"), b"1\t0/0\tx\n");
+    write_file(
+        &fx.wal_dir.join("000000010000000000000001.00000028.backup"),
+        b"backup",
+    );
+    write_file(
+        &fx.wal_dir.join("000000010000000000000001.partial"),
+        b"not a segment",
+    );
+
+    let before = snapshot_tree(fx.dir.path());
+    let archive_str = archive.to_str().expect("archive path");
+    let wal_str = fx.wal_dir.to_str().expect("wal path");
+    let dir_str = fx.dir.path_str();
+    let (stdout, stderr, code) = run(&[
+        "--check",
+        "--pgrc-archive",
+        archive_str,
+        "--wal-dir",
+        wal_str,
+        dir_str,
+    ]);
+    assert_eq!(code, 0, "{stderr}");
+    assert_eq!(stderr, "");
+    assert_eq!(
+        stdout,
+        "Checksum operation completed\n\
+         Files scanned:   1\n\
+         Blocks scanned:  1\n\
+         Columnar archive files scanned: 2\n\
+         Columnar archive files skipped: 0\n\
+         Columnar WAL references: 1\n\
+         Columnar WAL references bound: 1\n\
+         Columnar WAL references missing: 0\n\
+         Bad checksums:  0\n\
+         Bad columnar archive files: 0\n\
+         Bad columnar WAL references: 0\n\
+         Data checksum version: 1\n"
+    );
+    assert_eq!(
+        before,
+        snapshot_tree(fx.dir.path()),
+        "--check --wal-dir must not modify files"
+    );
+
+    let (stdout, stderr, code) = run(&[
+        "--check",
+        "--verbose",
+        "--pgrc-archive",
+        archive_str,
+        "--wal-dir",
+        wal_str,
+        dir_str,
+    ]);
+    assert_eq!(code, 0, "{stderr}");
+    assert!(stdout.contains("Columnar WAL references bound: 1\n"));
+    assert!(
+        stderr.contains("columnar WAL reference at LSN ")
+            && stderr.contains("bound to archive part \"")
+            && stderr.contains(&fx.archive_name),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains(&format!(
+            "columnar archive file \"{}\" verified (part)",
+            archive.join(&fx.archive_name).display()
+        )),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn wal_assisted_binds_final_and_pending_spool_entries_without_archive() {
+    let fx = wal_ref_fixture("wal-spool-clean");
+    let spool = fx.dir.path().join("pg_pgrc_spool");
+    write_file(&spool.join(&fx.spool_name), &fx.part);
+
+    let wal_str = fx.wal_dir.to_str().expect("wal path");
+    let dir_str = fx.dir.path_str();
+    let (stdout, stderr, code) = run(&["--check", "--wal-dir", wal_str, dir_str]);
+    assert_eq!(code, 0, "{stderr}");
+    assert_eq!(stderr, "");
+    assert_eq!(
+        stdout,
+        "Checksum operation completed\n\
+         Files scanned:   1\n\
+         Blocks scanned:  1\n\
+         Columnar archive files scanned: 1\n\
+         Columnar archive files skipped: 0\n\
+         Columnar WAL references: 1\n\
+         Columnar WAL references bound: 1\n\
+         Columnar WAL references missing: 0\n\
+         Bad checksums:  0\n\
+         Bad columnar archive files: 0\n\
+         Bad columnar WAL references: 0\n\
+         Data checksum version: 1\n"
+    );
+
+    // A crash-left pending link is also a valid bound source; final missing
+    // is fine because no --pgrc-archive directory was requested.
+    std::fs::remove_file(spool.join(&fx.spool_name)).expect("remove final spool entry");
+    write_file(&spool.join(&fx.pending_name), &fx.part);
+    let (stdout, stderr, code) = run(&["--check", "--verbose", "--wal-dir", wal_str, dir_str]);
+    assert_eq!(code, 0, "{stderr}");
+    assert_eq!(
+        stdout,
+        "Checksum operation completed\n\
+         Files scanned:   1\n\
+         Blocks scanned:  1\n\
+         Columnar archive files scanned: 1\n\
+         Columnar archive files skipped: 0\n\
+         Columnar WAL references: 1\n\
+         Columnar WAL references bound: 1\n\
+         Columnar WAL references missing: 0\n\
+         Bad checksums:  0\n\
+         Bad columnar archive files: 0\n\
+         Bad columnar WAL references: 0\n\
+         Data checksum version: 1\n"
+    );
+    assert!(
+        stderr.contains("bound to pending spool entry \"") && stderr.contains(&fx.pending_name),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn wal_assisted_reports_missing_archive_part_and_missing_spool_entry() {
+    let fx = wal_ref_fixture("wal-missing");
+    let archive = fx.dir.path().join("wal_archive");
+    std::fs::create_dir_all(&archive).expect("create empty archive");
+    let archive_str = archive.to_str().expect("archive path");
+    let wal_str = fx.wal_dir.to_str().expect("wal path");
+    let dir_str = fx.dir.path_str();
+    let lsn_text = format!("{:X}/{:08X}", (fx.lsn >> 32) as u32, fx.lsn as u32);
+    let before = snapshot_tree(fx.dir.path());
+
+    let (stdout, stderr, code) = run(&[
+        "--check",
+        "--pgrc-archive",
+        archive_str,
+        "--wal-dir",
+        wal_str,
+        dir_str,
+    ]);
+    assert_eq!(code, 1);
+    assert_eq!(
+        stdout,
+        "Checksum operation completed\n\
+         Files scanned:   1\n\
+         Blocks scanned:  1\n\
+         Columnar archive files scanned: 0\n\
+         Columnar archive files skipped: 0\n\
+         Columnar WAL references: 1\n\
+         Columnar WAL references bound: 0\n\
+         Columnar WAL references missing: 1\n\
+         Bad checksums:  0\n\
+         Bad columnar archive files: 0\n\
+         Bad columnar WAL references: 1\n\
+         Data checksum version: 1\n"
+    );
+    assert!(
+        stderr.contains(&format!(
+            "pg_checksums: error: columnar WAL reference at LSN {lsn_text} (timeline 1) for 1663/5/16393/part-0.pgrc"
+        )),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains(&format!(
+            "is missing: expected archive part \"{}\" was not found in the provided archive directories (spool entry \"{}\" is also absent)",
+            fx.archive_name, fx.spool_name
+        )),
+        "{stderr}"
+    );
+    assert_eq!(
+        before,
+        snapshot_tree(fx.dir.path()),
+        "--check --wal-dir must not modify files"
+    );
+
+    // A matching pending spool entry does not excuse a missing archive part
+    // when --pgrc-archive is requested.
+    let spool = fx.dir.path().join("pg_pgrc_spool");
+    write_file(&spool.join(&fx.pending_name), &fx.part);
+    let (stdout, stderr, code) = run(&[
+        "--check",
+        "--pgrc-archive",
+        archive_str,
+        "--wal-dir",
+        wal_str,
+        dir_str,
+    ]);
+    assert_eq!(code, 1);
+    assert!(stdout.contains("Columnar WAL references missing: 1\n"));
+    assert!(stdout.contains("Bad columnar WAL references: 1\n"));
+    assert!(
+        stderr.contains("(a matching spool entry exists:"),
+        "{stderr}"
+    );
+
+    // Without --pgrc-archive, the auto-scanned PGDATA/pg_pgrc_spool entry
+    // satisfies every reference.
+    let (stdout, stderr, code) = run(&["--check", "--wal-dir", wal_str, dir_str]);
+    assert_eq!(code, 0, "{stderr}");
+    assert_eq!(stderr, "");
+    assert!(stdout.contains("Columnar WAL references bound: 1\n"));
+    assert!(stdout.contains("Columnar WAL references missing: 0\n"));
+
+    // Removing the spool entry with no archive source reports the missing
+    // spool entry clearly and exits 1.
+    std::fs::remove_file(spool.join(&fx.pending_name)).expect("remove pending spool entry");
+    let (stdout, stderr, code) = run(&["--check", "--wal-dir", wal_str, dir_str]);
+    assert_eq!(code, 1);
+    assert!(stdout.contains("Columnar WAL references missing: 1\n"));
+    assert!(stdout.contains("Bad columnar WAL references: 1\n"));
+    assert!(
+        stderr.contains(&format!(
+            "is missing: expected spool entry \"{}\" (or pending \"{}\") was not found in the provided spool directories (no --pgrc-archive directory was given)",
+            fx.spool_name, fx.pending_name
+        )),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn wal_assisted_rejects_wrong_archive_identity_and_corrupted_part() {
+    let fx = wal_ref_fixture("wal-mismatch");
+    let archive = fx.dir.path().join("wal_archive");
+    let archive_str = archive.to_str().expect("archive path");
+    let wal_str = fx.wal_dir.to_str().expect("wal path");
+    let dir_str = fx.dir.path_str();
+    let archive_path = archive.join(&fx.archive_name);
+    let archive_path_str = archive_path.to_str().expect("archive file path");
+
+    // A different but internally valid minimal part under the expected
+    // archive name: standalone format validation passes, WAL masked CRC
+    // binding must fail.
+    let mut altered_body = b"columnar-test-payload".to_vec();
+    altered_body[0] = b'X';
+    let wrong = minimal_pgrc_part_with_body(0, 16393, &altered_body).0;
+    assert_eq!(wrong.len(), fx.part.len());
+    assert_ne!(wrong, fx.part);
+    write_file(&archive_path, &wrong);
+    let (stdout, stderr, code) = run(&[
+        "--check",
+        "--pgrc-archive",
+        archive_str,
+        "--wal-dir",
+        wal_str,
+        dir_str,
+    ]);
+    assert_eq!(code, 1);
+    assert!(stdout.contains("Columnar archive files scanned: 1\n"));
+    assert!(stdout.contains("Bad columnar archive files: 0\n"));
+    assert!(stdout.contains("Columnar WAL references bound: 0\n"));
+    assert!(stdout.contains("Columnar WAL references missing: 0\n"));
+    assert!(stdout.contains("Bad columnar WAL references: 1\n"));
+    assert!(
+        stderr.contains(&format!(
+            "does not match archive part file \"{archive_path_str}\": masked crc "
+        )),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains(&format!(
+            "{:08X}",
+            masked_crc(&fx.part, &test_ref_masks(fx.part.len()))
+        )),
+        "{stderr}"
+    );
+
+    // Corrupt a byte outside the masked publish-time regions: both the
+    // standalone format check and the WAL binding report failures.
+    let mut corrupt = fx.part.clone();
+    corrupt[70] ^= 0x40;
+    write_file(&archive_path, &corrupt);
+    let before = snapshot_tree(fx.dir.path());
+    let (stdout, stderr, code) = run(&[
+        "--check",
+        "--pgrc-archive",
+        archive_str,
+        "--wal-dir",
+        wal_str,
+        dir_str,
+    ]);
+    assert_eq!(code, 1);
+    assert!(stdout.contains("Bad columnar archive files: 1\n"));
+    assert!(stdout.contains("Bad columnar WAL references: 1\n"));
+    assert!(
+        stderr.contains(&format!(
+            "columnar archive file \"{archive_path_str}\" failed integrity check:"
+        )),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains(&format!(
+            "does not match archive part file \"{archive_path_str}\": masked crc "
+        )),
+        "{stderr}"
+    );
+    assert_eq!(before, snapshot_tree(fx.dir.path()));
+}
+
+#[test]
+fn wal_assisted_scans_multiple_segments_and_timelines_and_dedupes_dirs() {
+    let dir = simple_valid_cluster("wal-multi");
+    let wal_a = dir.path().join("wal_a");
+    let wal_b = dir.path().join("wal_b");
+    std::fs::create_dir_all(&wal_a).expect("create wal_a");
+    std::fs::create_dir_all(&wal_b).expect("create wal_b");
+    let part1 = minimal_pgrc_part(0, 16393).0;
+    let part2 = minimal_pgrc_part(0, 16394).0;
+    let part3 = minimal_pgrc_part(0, 16395).0;
+
+    // Timeline 1, segment 1 (in wal_a).
+    let mut seg1 = TestWalSeg::new(1, 1);
+    let _ = seg1.append(0, 0x30, 0, &wal_main_data_body(&1u32.to_ne_bytes()));
+    let (lsn1, _) = append_ref_record(&mut seg1, REF_DIR, "part-0.pgrc", &part1);
+    let name1 = write_wal_segment(&wal_a, 1, 1, &seg1);
+    // Timeline 1, segment 3 (segment 2 absent: split run; in wal_b).
+    let mut seg2 = TestWalSeg::new(1, 3);
+    let _ = seg2.append(0, 0x30, 0, &wal_main_data_body(&2u32.to_ne_bytes()));
+    let (lsn2, _) = append_ref_record(
+        &mut seg2,
+        DirLoc {
+            relnumber: 16394,
+            ..REF_DIR
+        },
+        "part-0.pgrc",
+        &part2,
+    );
+    let name2 = write_wal_segment(&wal_b, 1, 3, &seg2);
+    // Timeline 2, segment 1 (in wal_b); archive names include timeline 2.
+    let mut seg3 = TestWalSeg::new(2, 1);
+    let _ = seg3.append(0, 0x30, 0, &wal_main_data_body(&3u32.to_ne_bytes()));
+    let (lsn3, _) = append_ref_record(
+        &mut seg3,
+        DirLoc {
+            relnumber: 16395,
+            ..REF_DIR
+        },
+        "part-0.pgrc",
+        &part3,
+    );
+    let name3 = write_wal_segment(&wal_b, 2, 1, &seg3);
+    assert!(name1.starts_with("00000001"));
+    assert!(name2.starts_with("00000001"));
+    assert!(name3.starts_with("00000002"));
+
+    let archive = dir.path().join("wal_archive");
+    for (seg_name, lsn, bytes) in [
+        (&name1, lsn1, &part1),
+        (&name2, lsn2, &part2),
+        (&name3, lsn3, &part3),
+    ] {
+        write_file(
+            &archive.join(archive_name(seg_name, lsn, T_WAL_SEG_SIZE_U64)),
+            bytes,
+        );
+    }
+
+    let dir_str = dir.path_str();
+    let archive_str = archive.to_str().expect("archive path");
+    let wal_a_str = wal_a.to_str().expect("wal_a path");
+    let wal_b_str = wal_b.to_str().expect("wal_b path");
+    let (stdout, stderr, code) = run(&[
+        "--check",
+        "--pgrc-archive",
+        archive_str,
+        "--wal-dir",
+        wal_a_str,
+        "--wal-dir",
+        wal_b_str,
+        dir_str,
+    ]);
+    assert_eq!(code, 0, "{stderr}");
+    assert_eq!(stderr, "");
+    assert!(
+        stdout.contains("Columnar archive files scanned: 3\n"),
+        "{stdout}"
+    );
+    assert!(stdout.contains("Columnar WAL references: 3\n"), "{stdout}");
+    assert!(
+        stdout.contains("Columnar WAL references bound: 3\n"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("Columnar WAL references missing: 0\n"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("Bad columnar WAL references: 0\n"),
+        "{stdout}"
+    );
+
+    // Passing the same WAL directory twice deduplicates identical references.
+    let (stdout, stderr, code) = run(&[
+        "--check",
+        "--pgrc-archive",
+        archive_str,
+        "--wal-dir",
+        wal_a_str,
+        "--wal-dir",
+        wal_a_str,
+        "--wal-dir",
+        wal_b_str,
+        dir_str,
+    ]);
+    assert_eq!(code, 0, "{stderr}");
+    assert_eq!(stderr, "");
+    assert!(stdout.contains("Columnar WAL references: 3\n"), "{stdout}");
+    assert!(
+        stdout.contains("Columnar WAL references bound: 3\n"),
+        "{stdout}"
     );
 }

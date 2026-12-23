@@ -13465,8 +13465,13 @@ name = "pg_checksums_cli"
 version = "0.1.0"
 dependencies = [
  "controldata_utils",
+ "crc32c",
+ "mcx",
  "pgrc_format",
  "types_core",
+ "types_error",
+ "xlogreader",
+ "xlogreader_seams",
 ]
 
 [[package]]
