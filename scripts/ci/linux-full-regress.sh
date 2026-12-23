@@ -51,6 +51,7 @@ DOCKER_BIN="${DOCKER:-docker}"
 # Keep this list in lock-step with docs/production/regression-divergence-policy.md.
 SQL_BASELINE_TESTS_TOTAL=112
 KNOWN_DIVERGENCES="inet geometry create_index updatable_views select_distinct select_distinct_on subselect union join aggregates portals btree_index sysviews"
+SEMANTIC_REPORT=0
 
 DO_BUILD=0
 DO_SMOKE=0
@@ -116,6 +117,13 @@ Options:
   --force-build           Rebuild even when reusable artifacts are present.
   --keep-build-target     Keep DIR/cargo-target after a successful build
                           (default: removed after build to save CI disk).
+  --semantic-report       After the SQL policy gate, also run
+                          scripts/regress/analyze_sql_divergences.py against
+                          the preserved raw batch results/diffs and write
+                          DIR/reports/sql-semantic-report.{md,json}. This does
+                          not change the policy gate allowlist or raw evidence;
+                          the optional semantic classification fails closed on
+                          a real result mismatch or unclassified diff hunk.
   --dry-run               Validate options/paths and print the planned Docker
                           commands and container scripts without running
                           Docker, building, or starting tests.
@@ -219,6 +227,10 @@ while [ "$#" -gt 0 ]; do
             ;;
         --force-build)
             FORCE_BUILD=1
+            shift
+            ;;
+        --semantic-report)
+            SEMANTIC_REPORT=1
             shift
             ;;
         --keep-build-target)
@@ -644,6 +656,7 @@ run_batch() {
   rc=$?
   printf '%s\n' "$rc" > "/out/$name/exit_code"
   cp -f "/tmp/pgrust-sql/$name/out/regression.diffs" "/out/$name/regression.diffs" 2>/dev/null || true
+  cp -R "/tmp/pgrust-sql/$name/out/results" "/out/$name/results" 2>/dev/null || true
   cp -f "/tmp/pgrust-sql/$name/logs/pg_regress.log" "/out/$name/pg_regress.log" 2>/dev/null || true
   cp -f "/tmp/pgrust-sql/$name/logs/server.log" "/out/$name/server.log" 2>/dev/null || true
   cp -f "/tmp/pgrust-sql/$name/logs/setup.log" "/out/$name/setup.log" 2>/dev/null || true
@@ -1041,6 +1054,43 @@ sql_policy_summary() {
     return 1
 }
 
+sql_semantic_report() {
+    local report_md="$ARTIFACTS_DIR/reports/sql-semantic-report.md"
+    local report_json="$ARTIFACTS_DIR/reports/sql-semantic-report.json"
+    local classifier="$REPO_DIR/scripts/regress/analyze_sql_divergences.py"
+    if [ ! -f "$classifier" ]; then
+        printf '%s: error: semantic classifier missing: %s\n' "$SCRIPT_NAME" "$classifier" >&2
+        return 1
+    fi
+    if [ "$DRY_RUN" -eq 1 ]; then
+        printf '  # semantic report: python3 %s --artifacts-dir %s --repo-dir %s --json-out %s --report %s\n' \
+            "$classifier" "$ARTIFACTS_DIR" "$REPO_DIR" "$report_json" "$report_md"
+        return 0
+    fi
+    command -v python3 >/dev/null 2>&1 || {
+        printf '%s: error: python3 is required for --semantic-report\n' "$SCRIPT_NAME" >&2
+        return 1
+    }
+    info "running semantic SQL divergence classifier (report-only; policy gate/allowlist unchanged)"
+    local rc=0
+    set +e
+    python3 "$classifier" \
+        --artifacts-dir "$ARTIFACTS_DIR" \
+        --repo-dir "$REPO_DIR" \
+        --expected-total "$SQL_BASELINE_TESTS_TOTAL" \
+        --json-out "$report_json" \
+        --report "$report_md" >/dev/null
+    rc=$?
+    set -e
+    if [ "$rc" -ne 0 ]; then
+        printf '%s: error: semantic SQL divergence report failed (exit %s); see %s and %s\n' \
+            "$SCRIPT_NAME" "$rc" "$report_md" "$report_json" >&2
+        return 1
+    fi
+    info "semantic SQL divergence report: PASS ($report_md, $report_json)"
+    return 0
+}
+
 run_sql_phase() {
     local artifact="$FULL_ARTIFACT"
     if [ -z "$artifact" ]; then
@@ -1061,6 +1111,9 @@ run_sql_phase() {
         printf ' %s bash -c %q\n' "$POSTGRES_IMAGE" "<inline script below>"
         printf '  # batches (W49):\n'
         sql_batches_spec | sed 's/^/    /'
+        if [ "$SEMANTIC_REPORT" -eq 1 ]; then
+            sql_semantic_report
+        fi
         printf '  # container script:\n'
         sql_container_script | sed 's/^/    /'
         return 0
@@ -1069,15 +1122,29 @@ run_sql_phase() {
     mkdir -p "$ARTIFACTS_DIR/sql"
     chmod 0777 "$ARTIFACTS_DIR/sql" 2>/dev/null || true
     rm -f "$ARTIFACTS_DIR/reports/sql-summary.md" "$ARTIFACTS_DIR/reports/sql-results.tsv" \
-        "$ARTIFACTS_DIR/reports/sql-policy-errors.txt" "$ARTIFACTS_DIR/reports/sql-unexpected-markers.txt"
+        "$ARTIFACTS_DIR/reports/sql-policy-errors.txt" "$ARTIFACTS_DIR/reports/sql-unexpected-markers.txt" \
+        "$ARTIFACTS_DIR/reports/sql-semantic-report.md" "$ARTIFACTS_DIR/reports/sql-semantic-report.json"
     info "running 112-test SQL regression batches in $POSTGRES_IMAGE against $artifact"
     if ! run_phase "sql" "$PHASE_TIMEOUT" "$ARTIFACTS_DIR/reports/sql-phase.log" \
         "${args[@]}" "$POSTGRES_IMAGE" bash -c "$(sql_container_script)"; then
         # Preserve and summarize whatever raw results exist before failing.
         sql_policy_summary "$ARTIFACTS_DIR/sql" || true
+        if [ "$SEMANTIC_REPORT" -eq 1 ]; then
+            sql_semantic_report || true
+        fi
         return 1
     fi
+    local policy_rc=0
     if ! sql_policy_summary "$ARTIFACTS_DIR/sql"; then
+        policy_rc=1
+    fi
+    local semantic_rc=0
+    if [ "$SEMANTIC_REPORT" -eq 1 ]; then
+        if ! sql_semantic_report; then
+            semantic_rc=1
+        fi
+    fi
+    if [ "$policy_rc" -ne 0 ] || [ "$semantic_rc" -ne 0 ]; then
         return 1
     fi
     return 0

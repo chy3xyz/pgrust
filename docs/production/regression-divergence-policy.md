@@ -206,6 +206,42 @@ to the unmodified raw `pg_regress` output:
    comparator must still preserve raw results, fail on unknown hunks/value
    changes, and never edit expected files.
 
+### W175 machine-checked semantic classification (evidence, not ratification)
+
+W175 adds `scripts/regress/analyze_sql_divergences.py` (Python 3 stdlib; no
+expected-output/SQL edits) and 23 offline synthetic-fixture tests
+`scripts/regress/test_analyze_sql_divergences.py` wired into
+`scripts/ci/verify-all.sh --lane script-dry-runs`. The classifier reads raw
+`results/*.out` plus `regression.diffs` from the 9 W49 batches and verifies:
+tie/unordered tests by row multiset + `ORDER BY` key sequences (`inet`,
+`geometry`, `create_index`, `updatable_views`); mixed planner tests by checking
+all non-`EXPLAIN` results are expected-equivalent while reporting `EXPLAIN`
+shape hunks separately (`select_distinct`, `select_distinct_on`, `subselect`,
+`union`, `join`, `portals`, `btree_index`); `aggregates` ordinary results equal
+with explicit `plan-dependent-balk` delta (expected NULL, actual `495000`); and
+`sysviews` all other output exact with explicit `Caller tuples` row delta. It
+fails closed (exit 1) on any value/missing-row mismatch, added
+`ERROR`/`FATAL`/`PANIC` marker, missing known test, unexpected failing test, or
+unclassified hunk.
+
+Fresh W175 Linux Docker run on current main binary code (`c1b403aa53`; reused
+W168 `main_main/full` aarch64 dist artifact from `f1f6ea6c2e`, binary SHA-256
+recorded in
+[`sql-regression-linux-full-results.md`](sql-regression-linux-full-results.md))
+reconfirmed **112 unique: 99 PASS / 13 FAIL / 0 unexpected**, with all **118**
+diff hunks classified and **0 real result mismatches / 0 unclassified hunks**:
+99 `result-equivalent`, 4 `tie-order`, 7 `plan-shape`, 2
+`plan-dependent-architectural`, 0 `mismatch`. `scripts/ci/linux-full-regress.sh
+--semantic-report` optionally generates the semantic Markdown/JSON report after
+the unchanged policy gate; default policy-gate exit/allowlist behavior and raw
+evidence preservation are unchanged. This classification is evidence only:
+the tie-ordering baseline is ratified, while plan-shape acceptance remains
+**proposed — needs maintainer ratification**, `aggregates` parallel/Gather
+remains a **charter decision required**, and `sysviews` `Caller tuples`
+remains an **architectural divergence requiring a carve entry**. None of the 13
+items is newly ratified by W175; expected outputs and SQL remain unmodified
+and the 13-name CI allowance remains the interim baseline.
+
 ### Tie-normalized comparison guidance
 
 Per `docs/conformance/tie-ordering.md`, the guaranteed surfaces are key order

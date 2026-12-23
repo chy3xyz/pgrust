@@ -50,8 +50,9 @@ Lanes:
                       (SKIP when /proc/self/fd or cc is unavailable), WALGEN
                       fault/repair drill (23 cases), native_pg_migrate.sh
                       and logical_upgrade non-UTF8 guard offline tests (26
-                      cases), and container image build/SBOM/smoke offline
-                      tests (W168)
+                      cases), container image build/SBOM/smoke offline tests
+                      (W168), and SQL divergence classifier synthetic fixtures
+                      (23 cases, W175)
   security-ratchet    static unsafe/panic token ratchet vs committed baseline
                       scripts/ci/security-baseline.json (Python 3)
   doc-paths           markdown repo-relative path-citation gate vs
@@ -124,6 +125,10 @@ plus the local-only concurrency-models lane):
                                       container smoke/SBOM scripts;
                                       scripts/release/test_build_container_image.sh
                                       offline container packaging tests;
+                                      scripts/regress/
+                                      test_analyze_sql_divergences.py synthetic
+                                      SQL divergence classifier fixtures (23
+                                      cases, W175);
                                       supervisor temp --check (no server or
                                       PostgreSQL client needed)
   security-ratchet   [gate]           python3 scripts/ci/security_ratchet.py
@@ -421,6 +426,18 @@ lane_script_dry_runs() {
         exit 1
     fi
     echo "script-dry-runs: scripts/replication/test_ha_quorum_report.py tests OK"
+
+    if ! out="$(python3 scripts/regress/test_analyze_sql_divergences.py 2>&1)"; then
+        printf '%s\n' "$out" >&2
+        echo "FAIL: scripts/regress/test_analyze_sql_divergences.py failed" >&2
+        exit 1
+    fi
+    if ! grep -Eq '^Ran [0-9]+ tests? in ' <<< "$out" || ! grep -q '^OK$' <<< "$out"; then
+        printf '%s\n' "$out" >&2
+        echo "FAIL: scripts/regress/test_analyze_sql_divergences.py did not print its pass summary" >&2
+        exit 1
+    fi
+    echo "script-dry-runs: scripts/regress/test_analyze_sql_divergences.py tests OK"
 
     if ! out="$(python3 scripts/replication/test_netns_partition_report.py 2>&1)"; then
         printf '%s\n' "$out" >&2

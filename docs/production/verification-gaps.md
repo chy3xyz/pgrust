@@ -1137,6 +1137,19 @@ verify. It is not a verification pass.
   yet executed on GitHub Actions**; local evidence remains W42/W48/W49/W50
   (Linux arm64 Docker only). Linux x86_64, runner disk/time limits, and the
   moving `postgres:18` tag vs the exact PGDG `libpq` pin remain unvalidated.
+- W175 update: reran the unmodified 112-test SQL selection in Linux Docker on
+  current main binary code (reused W168 arm64 `main_main/full` dist artifact
+  from `f1f6ea6c2e`; no crate changes to `c1b403aa53`): **99 PASS / 13 FAIL /
+  0 unexpected**, policy gate PASS. Added deterministic semantic classifier
+  `scripts/regress/analyze_sql_divergences.py` + 23 offline synthetic tests
+  `scripts/regress/test_analyze_sql_divergences.py` wired into `script-dry-runs`;
+  all 118 diff hunks classified with 0 real result mismatches / 0 unclassified
+  hunks (99 result-equivalent, 4 tie-order, 7 plan-shape, 2
+  plan-dependent-architectural). `linux-full-regress.sh --semantic-report`
+  optionally writes semantic Markdown/JSON without changing policy-gate
+  allowlist/exit behavior; raw `results/*.out` now also preserved. Owner
+  ratifications for plan-shape, `aggregates` parallel/Gather, and `sysviews`
+  remain pending; this is local arm64 Docker evidence, not hosted/x86_64 proof.
 - W69 update: `scripts/ci/concurrency-quality-gates.sh` wires validated
   loom/shuttle gates (41 loom + W69-baseline 5 shuttle tests: waiter, fdnb,
   pgrc_marks, fast pagepool subset, pagepool shuttle models), a passing Miri lane
@@ -1610,7 +1623,14 @@ feature policy (`main_main/full`, `PGRUST_TEST_MODULES=1`).
 `--save-artifacts`, `--dry-run`, `--help`) using `rust:1.96-bookworm` for
 fast-profile full and full+test-module builds and `postgres:18` for smoke, the
 9-batch 112-test SQL policy gate, and the full 510-test isolation schedule. It
-never installs host packages and removes only containers it created.
+never installs host packages and removes only containers it created. W175 adds
+optional `--semantic-report` (runs
+`scripts/regress/analyze_sql_divergences.py` after the unchanged policy gate
+and writes `reports/sql-semantic-report.{md,json}`; raw batch `results/*.out`
+are now preserved alongside logs/diffs). The 23 offline classifier tests are
+wired into `verify-all.sh --lane script-dry-runs`; the classifier fails closed
+on value mismatches, added error markers, missing known tests, or unclassified
+hunks and does not alter the policy gate allowlist/exit behavior.
 
 `.github/workflows/linux-regress.yml` schedules the lane weekly (Sunday 05:17
 UTC) plus `workflow_dispatch`, with `contents: read` and split jobs sharing
