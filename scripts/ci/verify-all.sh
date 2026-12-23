@@ -48,8 +48,10 @@ Lanes:
                       host_wake_guard.sh (preflight/watch/verify-log fixtures),
                       soak_report.py, soak_ci_report.py, WALGEN fault shim
                       (SKIP when /proc/self/fd or cc is unavailable), WALGEN
-                      fault/repair drill (23 cases), and container image
-                      build/SBOM/smoke offline tests (W168)
+                      fault/repair drill (23 cases), native_pg_migrate.sh
+                      and logical_upgrade non-UTF8 guard offline tests (26
+                      cases), and container image build/SBOM/smoke offline
+                      tests (W168)
   security-ratchet    static unsafe/panic token ratchet vs committed baseline
                       scripts/ci/security-baseline.json (Python 3)
   doc-paths           markdown repo-relative path-citation gate vs
@@ -107,6 +109,9 @@ plus the local-only concurrency-models lane):
                                       scripts/ops/test_filesystem_fault_drill.sh
                                       (23 cases; loop/dm/ext4 live drill is
                                       privileged-Docker experimental only),
+                                      scripts/ops/test_native_pg_migrate.sh
+                                      (26 cases; native_pg_migrate.sh +
+                                      logical_upgrade non-UTF8 refusal),
                                       scripts/soak/test_soak_long.sh
                                       (dry-run/status/collect/interrupt/report),
                                       scripts/soak/test_host_wake_guard.sh
@@ -380,6 +385,18 @@ lane_script_dry_runs() {
         exit 1
     fi
     echo "script-dry-runs: scripts/ops/test_pitr_drill.sh offline tests OK"
+
+    if ! out="$(bash scripts/ops/test_native_pg_migrate.sh 2>&1)"; then
+        printf '%s\n' "$out" >&2
+        echo "FAIL: scripts/ops/test_native_pg_migrate.sh failed" >&2
+        exit 1
+    fi
+    if ! grep -Eq '^test_native_pg_migrate.sh: [0-9]+ passed, 0 failed$' <<< "$out"; then
+        printf '%s\n' "$out" >&2
+        echo "FAIL: scripts/ops/test_native_pg_migrate.sh did not print its pass summary" >&2
+        exit 1
+    fi
+    echo "script-dry-runs: scripts/ops/test_native_pg_migrate.sh offline tests OK"
 
     if ! out="$(bash scripts/replication/test_replication_drills.sh 2>&1)"; then
         printf '%s\n' "$out" >&2
