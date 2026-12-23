@@ -394,6 +394,45 @@ fsync/power loss, archive retention/offsite/encryption, x86_64/release builds,
 hosted CI wiring, and RTO/RPO policy. See
 `docs/production/pitr-pgrust-live-results.md` (W141 addendum).
 
+### W146 full-feature library-backed extension PITR validation (Linux arm64 Docker, 2026-12-23)
+
+W146 built a fresh Linux arm64 fast-profile artifact with
+`--features main_main/full` (Docker `rust:1.96-bookworm`, `rustc 1.96.0`,
+106 s, `postgres` SHA-256
+`bd9fc67302207ae4223bae64fc205512d6a8a151f3a842335435fd5dfac910ea`, 48 staged
+extension controls) and re-ran the experimental `self-pitr` harness with the
+new library-backed extension scenario and `--require-library-extensions`
+(evidence outside the repo at
+`/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w146-pitr-full/`). Results (all
+exit 0): experimental run JSON `status=PASS`, 4 PASS / 0 FAIL / 0 SKIP, 79 s
+(`self-pitr` 78 s); default gate `PASS_WITH_SKIPS` (3/0/1, `self-pitr` gate
+exit 3); dry-run `DRY_RUN`; full `core,columnar,health,supervisor` smoke PASS
+11/0/0; offline `scripts/ops/test_pitr_drill.sh` **79/79** (host and
+container). New Scenario 12 created `pgcrypto` 1.4, `hstore` 1.8, and
+`uuid-ossp` 1.1, a table with `hstore`/`uuid`/`bytea` columns, a custom SQL
+wrapper function, btree + GIN `hstore` indexes, post-backup row/index/table,
+and post-target rows; pgrust PITR recovery verified extension versions via new
+`--verify-extension NAME[=VERSION]` (`extensions=3` in `PITR_DRILL_OK`),
+digest/hmac/AES decrypt/hstore operators/`uuid_generate_v5`, both tables, all
+indexes, and post-target exclusion. No pgrust Rust fix was needed.
+
+On the default-feature W143 artifact (no `--require-library-extensions`),
+`self-pitr` still passed with explicit detail
+`library-backed extension PITR skipped (artifact lacks contrib runtime
+builtins: ERROR: could not access file "pgcrypto": No such file or directory
+...)`; `--require-library-extensions` requires `--experimental-pgrust-pitr`
+and fails closed when contrib runtime is missing. W146 also investigated the
+WALGEN missing-generation negative: `WalGen`/`missing_generation` and
+`XLOG_SMGR_TABLE_DIR_GEN` redo/description exist, but no code emits the publish
+record or reads `WALGEN` at catalog load, so the mechanism is currently
+unwired/dead code and the live negative remains open. Remaining gaps: WALGEN
+producer/loader wiring, other/`shared_preload_libraries` extensions, multiple/
+large tablespaces, multi-GB/import-export LOs, high-volume/MVCC/columnar
+scale, WALGEN/fsync/power loss, archive retention/offsite/encryption,
+x86_64/release builds, hosted CI wiring (weekly workflow still uses the
+default-feature artifact), and RTO/RPO policy. See
+`docs/production/pitr-pgrust-live-results.md` (W146 addendum).
+
 ## Integration status
 
 - Workflow: `.github/workflows/live-smoke.yml` (W29; weekly Sunday 04:17 UTC +
@@ -572,9 +611,14 @@ does **not** close these gaps:
   by-reference `pgrc_archive_parts` scenarios with a missing-archive-part
   negative; W141 added multi-promotion timeline history (1 -> 2 -> 3) and
   corrupted `.pgrc` archive-part, truncated/garbage WAL-segment, and
-  missing-timeline-history negatives, also live-passed on the W109 artifact.
-  Larger scale, extensions/tablespaces/large objects/long transactions,
-  WALGEN-stamp missing-generation negative, fsync/power loss, archive
+  missing-timeline-history negatives, also live-passed on the W109 artifact;
+  W143 added SQL-only extension `intagg`, large objects, long transactions,
+  and a relocated tablespace on a fresh default-feature artifact; W146 added
+  library-backed extension PITR (`pgcrypto`/`hstore`/`uuid-ossp`,
+  `--verify-extension`, `--require-library-extensions`) on a fresh
+  `main_main/full` artifact and found the WALGEN missing-generation mechanism
+  is unwired in this tree. Larger scale, other/`shared_preload_libraries`
+  extensions, WALGEN producer/loader, fsync/power loss, archive
   retention/offsite/encryption and scheduled CI wiring remain open. No upgrade
   drill from a prior pgrust release or native PG18 is run.
 - **Columnar depth:** only a small `pgrcolumnar` access-method and

@@ -23,8 +23,9 @@
 #                    experimental drill plus concurrent-writer-during-basebackup,
 #                    pgrcolumnar-table, extra-database/DDL/sequence,
 #                    pgrcolumnar-by-reference/pgrc_archive_parts, multi-promotion
-#                    timeline history, in-tree SQL-only extension, large object,
-#                    long-running transaction, and tablespace-relocation
+#                    timeline history, in-tree SQL-only extension, library-backed
+#                    extensions (pgcrypto/hstore/uuid-ossp on full builds), large
+#                    object, long-running transaction, and tablespace-relocation
 #                    scenarios and archive-failure/missing-segment/early-target/
 #                    missing-archive-part/corrupted-part/truncated-segment/
 #                    garbage-segment/missing-timeline-history negatives (not
@@ -68,6 +69,7 @@ REPORT_FILE="${PGRUST_LIVE_REPORT:-}"
 JSON_REPORT_FILE="${PGRUST_LIVE_JSON_REPORT:-}"
 REPORT_APPEND=0
 EXPERIMENTAL_PGRUST_PITR=0
+REQUIRE_LIBRARY_EXTENSIONS=0
 
 # Repository scripts.
 HEALTHCHECK_SCRIPT="$ROOT_DIR/deploy/monitoring/healthcheck.sh"
@@ -177,13 +179,23 @@ Options:
                           concurrent-writer-during-basebackup, pgrcolumnar
                           table, extra-database/DDL/sequence, by-reference
                           pgrc_archive_parts, multi-promotion timeline history,
-                          in-tree SQL-only extension intagg, large object,
-                          long-running transaction (abort/commit-before/after
-                          target), and tablespace-relocation scenarios plus
-                          archive-failure/missing-segment/early-target/
-                          missing-archive-part/corrupted-part/truncated-segment/
-                          garbage-segment/missing-timeline-history negatives.
-                          Not production evidence.
+                          in-tree SQL-only extension intagg, library-backed
+                          extensions (pgcrypto/hstore/uuid-ossp; skipped with
+                          the exact load error on builds without the contrib
+                          runtime builtins unless --require-library-extensions
+                          is set), large object, long-running transaction
+                          (abort/commit-before/after target), and
+                          tablespace-relocation scenarios plus archive-failure/
+                          missing-segment/early-target/missing-archive-part/
+                          corrupted-part/truncated-segment/garbage-segment/
+                          missing-timeline-history negatives. Not production
+                          evidence.
+  --require-library-extensions
+                          With --experimental-pgrust-pitr, FAIL instead of
+                          skipping the library-backed extension PITR scenario
+                          (pgcrypto/hstore/uuid-ossp) when the artifact lacks
+                          contrib runtime builtins. Use a --features
+                          main_main/full artifact for full extension coverage.
   --report FILE           Markdown report path (default:
                           $PGRUST_LIVE_REPORT, else $GITHUB_STEP_SUMMARY with
                           append mode when set, else
@@ -311,6 +323,10 @@ while [ $# -gt 0 ]; do
             EXPERIMENTAL_PGRUST_PITR=1
             shift
             ;;
+        --require-library-extensions)
+            REQUIRE_LIBRARY_EXTENSIONS=1
+            shift
+            ;;
         --report)
             need_value "$1" "$#"
             REPORT_FILE="$2"
@@ -350,6 +366,9 @@ done
 
 if ! is_uint "$TIMEOUT" || [ "$TIMEOUT" -lt 1 ]; then
     usage_error "--timeout must be a positive integer (got '$TIMEOUT')"
+fi
+if [ "$REQUIRE_LIBRARY_EXTENSIONS" -eq 1 ] && [ "$EXPERIMENTAL_PGRUST_PITR" -ne 1 ]; then
+    usage_error "--require-library-extensions requires --experimental-pgrust-pitr"
 fi
 
 # ---------------------------------------------------------------------------
@@ -1711,6 +1730,7 @@ step_self_pitr() {
     local src_port="" target_port="" early_port="" fail_port="" fail_target_port=""
     local conc_port="" col_port="" ddl_port="" byref_port="" byref_fail_port=""
     local ext_port="" lo_port="" ltx_abort_port="" ltx_before_port="" ltx_after_port="" ts_port=""
+    local libext_port="" libext_note="library-backed extension PITR not run"
     local ts_source="$sp_root/tablespace-src"
     local timeline_base="$sp_root/timeline-base" timeline_arch="$sp_root/timeline-promote-archive"
     local timeline_merged="$sp_root/timeline-merged-archive" timeline_no_history="$sp_root/timeline-no-history"
@@ -2775,6 +2795,111 @@ step_self_pitr() {
         return 1
     fi
 
+    # --- Scenario 12: library-backed in-tree extensions (full-feature artifact) ---
+    # pgcrypto/hstore/uuid-ossp require contrib runtime builtins compiled under
+    # main_main/full. Probe/seed on the source; if this artifact is a plain
+    # default build, skip with the exact load error unless the caller required
+    # full extension coverage with --require-library-extensions.
+    local libext_seed="$sp_root/libext-seed.sql"
+    cat > "$libext_seed" <<'SQL'
+CREATE EXTENSION pgcrypto;
+CREATE EXTENSION hstore;
+CREATE EXTENSION "uuid-ossp";
+CREATE TABLE public.self_pitr_libext_items (
+    id bigint PRIMARY KEY,
+    phase text NOT NULL,
+    digest_hex text NOT NULL,
+    hmac_hex text NOT NULL,
+    attrs hstore NOT NULL,
+    uid uuid NOT NULL,
+    cipher bytea NOT NULL
+);
+CREATE INDEX self_pitr_libext_items_digest_idx ON public.self_pitr_libext_items (digest_hex);
+CREATE INDEX self_pitr_libext_items_attrs_gin ON public.self_pitr_libext_items USING gin (attrs);
+CREATE FUNCTION public.self_pitr_libext_hmac(t text) RETURNS text
+    LANGUAGE sql IMMUTABLE STRICT
+    AS 'SELECT encode(hmac(t, ''self-pitr-key'', ''sha256''), ''hex'')';
+INSERT INTO public.self_pitr_libext_items
+    (id, phase, digest_hex, hmac_hex, attrs, uid, cipher)
+VALUES
+    (1, 'seed-before',
+     encode(digest('seed-before', 'sha256'), 'hex'),
+     public.self_pitr_libext_hmac('seed-before'),
+     hstore(ARRAY['phase', 'k1'], ARRAY['seed-before', 'v1']),
+     uuid_generate_v5(uuid_ns_url(), 'https://example.test/seed-before'),
+     encrypt(convert_to('secret-before', 'UTF8'), convert_to('self-pitr-key', 'UTF8'), 'aes-cbc'));
+SQL
+    if ! out=$(PGCONNECT_TIMEOUT=5 "$PSQL_BIN" -X -q -v ON_ERROR_STOP=1 \
+            -h "$src_sock" -p "$src_port" -U postgres -d postgres \
+            -f "$libext_seed" 2>&1); then
+        case "$out" in
+            *"could not access file"*|*"is not available"*)
+                if [ "$REQUIRE_LIBRARY_EXTENSIONS" -eq 1 ]; then
+                    tail -n 40 "$src_log" >&2 || true
+                    CURRENT_DETAIL="experimental self-PITR library-backed extension scenario required (--require-library-extensions) but extensions are unavailable on this artifact: $(one_line "$out")"
+                    return 1
+                fi
+                printf 'library-backed extension scenario skipped: %s\n' "$(one_line "$out")" >"$sp_root/self-pitr-library-extensions-skipped.log"
+                libext_note="library-backed extension PITR skipped (artifact lacks contrib runtime builtins: $(one_line "$out"))"
+                ;;
+            *)
+                tail -n 40 "$src_log" >&2 || true
+                CURRENT_DETAIL="experimental self-PITR library-backed extension source seed/create failed: $(one_line "$out")"
+                return 1
+                ;;
+        esac
+    else
+        if ! libext_port=$(choose_other_port "$src_port" "${RESTORE_PORT:-}"); then
+            CURRENT_DETAIL="could not choose a free port for experimental self-PITR library-backed extension target"
+            return 1
+        fi
+        rc=0
+        bash "$PITR_SCRIPT" --pg-bin "$SELF_PITR_PG_BIN" \
+            --source-host "$src_sock" --source-port "$src_port" \
+            --source-user postgres --source-db postgres \
+            --source-flavor pgrust --target-flavor pgrust --experimental-pgrust \
+            --target-pg-bin "$BIN_DIR" --target-pgrust-sharedir "$SHARE_DIR" \
+            --wal-archive "$wal_now" \
+            --after-backup-sql "INSERT INTO public.self_pitr_libext_items (id, phase, digest_hex, hmac_hex, attrs, uid, cipher) VALUES (2, 'after-backup', encode(digest('after-backup', 'sha256'), 'hex'), public.self_pitr_libext_hmac('after-backup'), hstore(ARRAY['phase', 'k2'], ARRAY['after-backup', 'v2']), uuid_generate_v5(uuid_ns_url(), 'https://example.test/after-backup'), encrypt(convert_to('secret-after', 'UTF8'), convert_to('self-pitr-key', 'UTF8'), 'aes-cbc')); CREATE INDEX self_pitr_libext_items_uid_idx ON public.self_pitr_libext_items (uid); CREATE TABLE public.self_pitr_libext_after (id bigint PRIMARY KEY, digest_hex text NOT NULL, uid uuid NOT NULL); INSERT INTO public.self_pitr_libext_after (id, digest_hex, uid) VALUES (1, encode(digest('after-table', 'sha256'), 'hex'), uuid_generate_v5(uuid_ns_dns(), 'example.test'));" \
+            --after-target-sql "INSERT INTO public.self_pitr_libext_items (id, phase, digest_hex, hmac_hex, attrs, uid, cipher) VALUES (3, 'after-target', encode(digest('after-target', 'sha256'), 'hex'), public.self_pitr_libext_hmac('after-target'), hstore(ARRAY['phase'], ARRAY['after-target']), uuid_generate_v5(uuid_ns_url(), 'https://example.test/after-target'), encrypt(convert_to('secret-target', 'UTF8'), convert_to('self-pitr-key', 'UTF8'), 'aes-cbc')); INSERT INTO public.self_pitr_libext_after (id, digest_hex, uid) VALUES (2, encode(digest('after-target-table', 'sha256'), 'hex'), uuid_generate_v5(uuid_ns_dns(), 'after-target.example.test'));" \
+            --switch-wal --archive-wait "$TIMEOUT" --target-time now \
+            --verify-extension pgcrypto=1.4 --verify-extension hstore=1.8 --verify-extension uuid-ossp=1.1 \
+            --table public.self_pitr_libext_items --expect-rows public.self_pitr_libext_items=2 \
+            --table public.self_pitr_libext_after --expect-rows public.self_pitr_libext_after=1 \
+            --verify-sql "SELECT count(*) = 3 FROM pg_extension WHERE extname IN ('pgcrypto', 'hstore', 'uuid-ossp')" \
+            --verify-sql "SELECT encode(digest('abc', 'sha256'), 'hex') = 'ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad'" \
+            --verify-sql "SELECT public.self_pitr_libext_hmac('abc') = encode(hmac('abc', 'self-pitr-key', 'sha256'), 'hex')" \
+            --verify-sql "SELECT (attrs -> 'phase') = 'seed-before' AND (attrs -> 'k1') = 'v1' FROM public.self_pitr_libext_items WHERE id = 1" \
+            --verify-sql "SELECT convert_from(decrypt(cipher, convert_to('self-pitr-key', 'UTF8'), 'aes-cbc'), 'UTF8') = 'secret-before' FROM public.self_pitr_libext_items WHERE id = 1" \
+            --verify-sql "SELECT count(*) = 1 FROM public.self_pitr_libext_items WHERE id = 2 AND phase = 'after-backup' AND attrs @> 'phase=>after-backup'::hstore AND uid = uuid_generate_v5(uuid_ns_url(), 'https://example.test/after-backup') AND convert_from(decrypt(cipher, convert_to('self-pitr-key', 'UTF8'), 'aes-cbc'), 'UTF8') = 'secret-after'" \
+            --verify-sql "SELECT count(*) = 0 FROM public.self_pitr_libext_items WHERE id = 3 OR phase = 'after-target'" \
+            --verify-sql "SELECT count(*) = 1 FROM public.self_pitr_libext_after WHERE id = 1 AND digest_hex = encode(digest('after-table', 'sha256'), 'hex') AND uid = uuid_generate_v5(uuid_ns_dns(), 'example.test')" \
+            --verify-sql "SELECT count(*) = 0 FROM public.self_pitr_libext_after WHERE id = 2" \
+            --verify-sql "SELECT to_regclass('public.self_pitr_libext_items_digest_idx') IS NOT NULL AND to_regclass('public.self_pitr_libext_items_attrs_gin') IS NOT NULL AND to_regclass('public.self_pitr_libext_items_uid_idx') IS NOT NULL" \
+            --verify-sql "SELECT count(*) = 1 FROM pg_proc WHERE proname = 'self_pitr_libext_hmac'" \
+            --verify-sql "SELECT count(*) = 1 FROM public.self_pitr_libext_items WHERE attrs @> 'k2=>v2'::hstore" \
+            --port "$libext_port" --timeout "$TIMEOUT" \
+            >"$sp_root/self-pitr-library-extensions.log" 2>&1 || rc=$?
+        if [ "$rc" -ne 0 ]; then
+            tail -n 120 "$sp_root/self-pitr-library-extensions.log" >&2 || true
+            CURRENT_DETAIL="experimental pgrust self-PITR library-backed extension scenario failed (rc=$rc; log: $sp_root/self-pitr-library-extensions.log)"
+            return 1
+        fi
+        if ! grep -q 'PITR_DRILL_OK source_flavor=pgrust target_flavor=pgrust' "$sp_root/self-pitr-library-extensions.log" || \
+                ! grep -q 'basebackup=fresh' "$sp_root/self-pitr-library-extensions.log" || \
+                ! grep -q 'extensions=3' "$sp_root/self-pitr-library-extensions.log" || \
+                ! grep -q 'extension pgcrypto: version 1.4 (expected OK)' "$sp_root/self-pitr-library-extensions.log" || \
+                ! grep -q 'extension hstore: version 1.8 (expected OK)' "$sp_root/self-pitr-library-extensions.log" || \
+                ! grep -q 'extension uuid-ossp: version 1.1 (expected OK)' "$sp_root/self-pitr-library-extensions.log" || \
+                ! grep -q 'after_target_sql=1' "$sp_root/self-pitr-library-extensions.log" || \
+                ! grep -q 'pg_verifybackup OK' "$sp_root/self-pitr-library-extensions.log"; then
+            tail -n 120 "$sp_root/self-pitr-library-extensions.log" >&2 || true
+            CURRENT_DETAIL="experimental pgrust self-PITR library-backed extension log missing expected markers (log: $sp_root/self-pitr-library-extensions.log)"
+            return 1
+        fi
+        libext_note="library-backed extensions pgcrypto=1.4/hstore=1.8/uuid-ossp=1.1 with table/custom function/btree+GIN indexes and post-target exclusion"
+    fi
+
     # --- Scenario 11: tablespace with pg_basebackup -T relocation + target recovery ---
     rm -rf -- "$ts_source"
     mkdir -p -- "$ts_source" || {
@@ -2918,7 +3043,7 @@ step_self_pitr() {
         return 1
     fi
 
-    CURRENT_DETAIL="experimental pgrust self-PITR passed: fresh time-now rows=3; reused-basebackup target-lsn rows=2; concurrent-writer-during-basebackup fresh time-now with post-target row excluded; pgrcolumnar table DML/flush/concat-compaction time-now rows=5 with post-target row excluded; extra database/schema/sequence + concurrent and post-backup DDL with post-target exclusion; pgrcolumnar by-reference pgrc_archive_parts PITR with archived .pgrc parts; multi-promotion timeline history 1->2->3 (promote 1 archived 00000002.history + timeline-2 WAL and promoted_lsn=$timeline_lsn, second restore via merged archive promoted to timeline 3 with parent/current history files); in-tree SQL-only extension intagg create/use (aggregate+enum view, before/after backup and post-target exclusion); large object create/put/append/from_bytea with pre/post-backup bytes and post-target LO excluded; long-running transactions (uncommitted insert+DDL held across backup/target and rolled back after verification excluded; commit-before-target present; commit-after-target excluded); tablespace self_pitr_ts on table+index with pg_basebackup -T relocation under disposable run dir and pgrust target recovery verifying pg_tblspc filepaths + rows; negatives exited 1 as expected (missing-segment recovery failure, early-target row-count mismatch, failing archive_command wait timeout, missing-archive-part, corrupted-archive-part bytes, truncated WAL segment wrong-size, garbage WAL segment FATAL/PANIC, missing timeline history for explicit --target-timeline 2) (NOT production evidence)"
+    CURRENT_DETAIL="experimental pgrust self-PITR passed: fresh time-now rows=3; reused-basebackup target-lsn rows=2; concurrent-writer-during-basebackup fresh time-now with post-target row excluded; pgrcolumnar table DML/flush/concat-compaction time-now rows=5 with post-target row excluded; extra database/schema/sequence + concurrent and post-backup DDL with post-target exclusion; pgrcolumnar by-reference pgrc_archive_parts PITR with archived .pgrc parts; multi-promotion timeline history 1->2->3 (promote 1 archived 00000002.history + timeline-2 WAL and promoted_lsn=$timeline_lsn, second restore via merged archive promoted to timeline 3 with parent/current history files); in-tree SQL-only extension intagg create/use (aggregate+enum view, before/after backup and post-target exclusion); ${libext_note}; large object create/put/append/from_bytea with pre/post-backup bytes and post-target LO excluded; long-running transactions (uncommitted insert+DDL held across backup/target and rolled back after verification excluded; commit-before-target present; commit-after-target excluded); tablespace self_pitr_ts on table+index with pg_basebackup -T relocation under disposable run dir and pgrust target recovery verifying pg_tblspc filepaths + rows; negatives exited 1 as expected (missing-segment recovery failure, early-target row-count mismatch, failing archive_command wait timeout, missing-archive-part, corrupted-archive-part bytes, truncated WAL segment wrong-size, garbage WAL segment FATAL/PANIC, missing timeline history for explicit --target-timeline 2) (NOT production evidence)"
     return 0
 }
 
@@ -2977,7 +3102,7 @@ run_dry_run() {
     if mode_enabled self-pitr; then
         if [ "$EXPERIMENTAL_PGRUST_PITR" -eq 1 ]; then
             if [ "$SELF_PITR_PG_TOOLS_OK" -eq 1 ]; then
-                record_step "self-pitr" "SKIP" "dry-run: would attempt experimental pgrust self-PITR (pgrust source -> pgrust target, fresh --target-time now + reused-basebackup --target-lsn + concurrent-writer-during-basebackup + pgrcolumnar DML/compaction + extra-database/DDL-during-backup/sequence + pgrcolumnar by-reference pgrc_archive_parts + multi-promotion timeline history 1->2->3 via --promote-archive/--expect-timeline + in-tree SQL-only extension intagg + large object create/write/append + long-running transactions (abort/commit-before-target/commit-after-target) + tablespace with --relocate-tablespaces pg_basebackup -T mapping and target recovery, plus missing-segment/early-target/archive-failure/missing-archive-part/corrupted-archive-part/truncated-segment/garbage-segment/missing-timeline-history negatives) via pitr_drill.sh --source-flavor pgrust --target-flavor pgrust --experimental-pgrust using $SELF_PITR_PG_BIN (not production evidence)" 0 ""
+                record_step "self-pitr" "SKIP" "dry-run: would attempt experimental pgrust self-PITR (pgrust source -> pgrust target, fresh --target-time now + reused-basebackup --target-lsn + concurrent-writer-during-basebackup + pgrcolumnar DML/compaction + extra-database/DDL-during-backup/sequence + pgrcolumnar by-reference pgrc_archive_parts + multi-promotion timeline history 1->2->3 via --promote-archive/--expect-timeline + in-tree SQL-only extension intagg + library-backed extensions pgcrypto/hstore/uuid-ossp via --verify-extension (skipped with exact load error on non-full artifacts unless --require-library-extensions) + large object create/write/append + long-running transactions (abort/commit-before-target/commit-after-target) + tablespace with --relocate-tablespaces pg_basebackup -T mapping and target recovery, plus missing-segment/early-target/archive-failure/missing-archive-part/corrupted-archive-part/truncated-segment/garbage-segment/missing-timeline-history negatives) via pitr_drill.sh --source-flavor pgrust --target-flavor pgrust --experimental-pgrust using $SELF_PITR_PG_BIN (not production evidence)" 0 ""
             else
                 record_step "self-pitr" "SKIP" "dry-run: would SKIP experimental self-PITR because official PostgreSQL 18 tools (pg_basebackup, pg_verifybackup, psql) are unavailable: $SELF_PITR_PG_TOOLS_REASON" 0 ""
             fi
