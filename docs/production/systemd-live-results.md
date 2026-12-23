@@ -339,3 +339,50 @@ The test container (`w63-sd`), committed test image (`w63-systemd-ubuntu`),
 in-container clusters, logs, sockets, crash artifact dirs and all `core.*`
 files were removed after capturing the evidence above. Only repository doc/unit
 changes were committed; no Rust source or other files were touched.
+
+---
+
+## W180 update (2026-12-23): clean-host real systemd 255 re-validation
+
+W180 revalidated `deploy/systemd/pgrust.service` unchanged under real systemd
+255.4-1ubuntu8.19 PID 1 in a fresh privileged `--network none` Ubuntu 24.04
+arm64 container installed with the W168 pgrust 0.4-beta arm64 artifact
+(`f1f6ea6c2e`, tarball SHA-256 `97b6218d...825ae`) and the
+`deploy/security` hardening templates (TLSv1.3 + SCRAM, local peer socket).
+
+- `systemd-analyze verify /etc/systemd/system/pgrust.service` exit 0 with no
+  diagnostics; `systemd-analyze security --offline=yes` **4.1 OK**
+  (`MemoryDenyWriteExecute=false` intentional for Gravity JIT).
+- `systemctl enable --now pgrust`: active/running, journald capture; uid 997
+  `postgres`, stack 67092480/67092480 bytes, NOFILE 131072, core soft 0/hard
+  unlimited, NoNewPrivs=1, all caps zero, Seccomp=2, UMask=0077,
+  oom_score_adj=-500, TasksMax=65536, ProtectSystem=strict with writable
+  probes only `/var/lib/pgrust`, `/var/log/pgrust`, `/run/pgrust` (denied
+  `/opt/pgrust`, `/etc/pgrust`, `/var/lib`, `/home`), Restart=on-failure/
+  RestartSec=5s/StartLimitBurst=10/KillMode=mixed/KillSignal=SIGINT;
+  `RUST_MIN_STACK=33554432`; SQL/TLSv1.3+SCRAM positive, plaintext TCP and
+  wrong password rejected.
+- `systemctl reload pgrust`: exit 0, MainPID unchanged, journal `received
+  SIGHUP, reloading configuration files`.
+- `kill -9` MainPID -> `code=killed, status=9/KILL`/result `signal`, restart
+  after 5s (`NRestarts=1`, `ExecMainStatus=0`), WAL recovery, committed row
+  intact. Nine additional SIGKILLs hit StartLimit (restart counter 10,
+  `Start request repeated too quickly`, ActiveState=failed/SubState=failed,
+  `NRestarts=10`, `Result=signal`); `systemctl reset-failed pgrust` +
+  `systemctl start pgrust` recovered active/running with the row intact.
+- `systemctl stop pgrust`: `received fast shutdown request` ->
+  `database system is shut down` -> `Deactivated successfully`; inactive/dead,
+  `ExecMainStatus=0`, MainPID 0, socket removed, no pgrust processes left.
+  The same benign container journal note `Unit process ... remains running
+  after unit stopped` seen in W63 appeared during SIGKILL recovery; process
+  table/socket checks after transitions were clean.
+
+No unit/env/security template change was required. Evidence
+`/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w180-supervisor/` (`logs/
+systemd-analyze.log`, `logs/systemd-live-validation.log`,
+`logs/systemd-journal.log`, `systemd-live-validation.sh`, `README.md`);
+details/commands/limitations in `docs/runbooks/operations.md` §13. Remaining:
+real host/VM/ non-privileged systemd/AppArmor/SELinux, x86_64/hosted CI,
+OOM-killer/cgroup memory pressure, power loss/torn writes, systemd-coredump
+pipe capture (file-core in W63), local-container-only single host, HA/fencing
+and native extension isolation.

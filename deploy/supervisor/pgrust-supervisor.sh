@@ -131,8 +131,13 @@ Behavior:
     <log-dir>/supervisor.log.
   * SIGTERM/SIGINT received by the supervisor are forwarded to the child;
     the supervisor waits for the child and exits 0 without restarting. If the
-    child does not exit within --stop-timeout, SIGKILL is sent. SIGHUP is
-    forwarded to the child (configuration reload) without stopping.
+    child does not exit within --stop-timeout, SIGKILL is sent to the child and
+    its descendant processes. SIGHUP is forwarded to the child (configuration
+    reload) without stopping.
+  * The PID file is acquired with an exclusive create. A stale PID file whose
+    process is gone is removed with a log warning; a PID file that names a
+    live process makes the supervisor refuse to start (exit 2) instead of
+    clobbering another instance's PID/log/current.log state.
   * A non-zero exit or signal crash writes
     <artifact-dir>/crash-<UTC-timestamp>-run<N>.json and appends a line to
     <artifact-dir>/crashes.jsonl, including exit code, signal name, uptime,
@@ -599,12 +604,96 @@ cleanup() {
   fi
   if [ -n "${stop_timer_pid:-}" ]; then
     kill "$stop_timer_pid" 2>/dev/null || true
+    wait "$stop_timer_pid" 2>/dev/null || true
+    stop_timer_pid=""
   fi
   if [ -n "${PGRUST_PID_FILE:-}" ] && [ -f "$PGRUST_PID_FILE" ]; then
     if [ "$(cat "$PGRUST_PID_FILE" 2>/dev/null || true)" = "$$" ]; then
       rm -f "$PGRUST_PID_FILE" 2>/dev/null || true
     fi
   fi
+}
+
+# Refuse to clobber a live supervisor's PID file, recover a stale one left by
+# an unclean exit, and publish our PID atomically (hard link fails if another
+# supervisor raced us to create the file).
+acquire_pid_file() {
+  local pid_file="$PGRUST_PID_FILE"
+  local existing="" tmp_pid_file=""
+
+  if [ -e "$pid_file" ]; then
+    if [ ! -f "$pid_file" ]; then
+      printf '%s: error: PID file exists but is not a regular file: %s\n' "$SCRIPT_NAME" "$pid_file" >&2
+      exit 2
+    fi
+    existing="$(cat "$pid_file" 2>/dev/null || true)"
+    existing="$(printf '%s' "$existing" | tr -d '[:space:]')"
+    case "$existing" in
+      ''|*[!0-9]*)
+        printf '%s: error: PID file contains an invalid PID (%s): %s; confirm no supervisor is running and remove it\n' \
+          "$SCRIPT_NAME" "${existing:-empty}" "$pid_file" >&2
+        exit 2
+        ;;
+    esac
+    if [ "$existing" != "$$" ] && kill -0 "$existing" 2>/dev/null; then
+      printf '%s: error: another supervisor appears to be running (pid %s from %s); refusing duplicate instance\n' \
+        "$SCRIPT_NAME" "$existing" "$pid_file" >&2
+      exit 2
+    fi
+    log "removing stale PID file $pid_file (pid ${existing:-unknown} is not running)"
+    if ! rm -f "$pid_file" 2>/dev/null; then
+      printf '%s: error: cannot remove stale PID file: %s\n' "$SCRIPT_NAME" "$pid_file" >&2
+      exit 2
+    fi
+  fi
+
+  tmp_pid_file="${pid_file}.tmp.$$"
+  if ! ( umask 077; printf '%s\n' "$$" > "$tmp_pid_file" ) 2>/dev/null; then
+    printf '%s: error: cannot write temporary PID file: %s\n' "$SCRIPT_NAME" "$tmp_pid_file" >&2
+    exit 2
+  fi
+  if ! ln "$tmp_pid_file" "$pid_file" 2>/dev/null; then
+    rm -f "$tmp_pid_file" 2>/dev/null || true
+    printf '%s: error: another supervisor created %s concurrently; refusing duplicate instance\n' "$SCRIPT_NAME" "$pid_file" >&2
+    exit 2
+  fi
+  rm -f "$tmp_pid_file" 2>/dev/null || true
+}
+
+# List all descendant PIDs of a process (best effort via ps; used so the
+# stop-timeout SIGKILL also terminates forked server generations/backends
+# instead of orphaning them).
+list_descendants() {
+  local root="$1" ps_out="" frontier="" next="" p="" ppid="" all=""
+  if ! command -v ps >/dev/null 2>&1; then
+    return 0
+  fi
+  ps_out="$(ps -A -o pid= -o ppid= 2>/dev/null || ps -ax -o pid= -o ppid= 2>/dev/null || true)"
+  if [ -z "$ps_out" ]; then
+    return 0
+  fi
+  frontier="$root"
+  while [ -n "$frontier" ]; do
+    next=""
+    while read -r p ppid; do
+      [ -n "$p" ] || continue
+      case " $frontier " in
+        *" $ppid "*)
+          case " $all " in
+            *" $p "*) ;;
+            *)
+              all="${all:+$all }$p"
+              next="${next:+$next }$p"
+              ;;
+          esac
+          ;;
+      esac
+    done <<EOF
+$ps_out
+EOF
+    frontier="$next"
+  done
+  printf '%s' "$all"
 }
 
 start_stop_timer() {
@@ -615,12 +704,28 @@ start_stop_timer() {
   local marker="${running_marker:-}"
   local pid="${child_pid:-}"
   local log_path="$PGRUST_LOG_DIR/supervisor.log"
+  local timer_sleep_pid=""
   (
-    sleep "$timeout"
+    timer_sleep_pid=""
+    # shellcheck disable=SC2154
+    trap 'kill "$timer_sleep_pid" 2>/dev/null || true; for jp in $(jobs -p 2>/dev/null || true); do kill "$jp" 2>/dev/null || true; done; exit 0' TERM INT HUP
+    sleep "$timeout" &
+    timer_sleep_pid=$!
+    wait "$timer_sleep_pid" 2>/dev/null || true
+    timer_sleep_pid=""
     if [ -n "$marker" ] && [ -f "$marker" ] && [ -n "$pid" ]; then
+      local descendants="" d="" desc_display=""
+      descendants="$(list_descendants "$pid")"
       kill -KILL "$pid" 2>/dev/null || true
+      for d in $descendants; do
+        kill -KILL "$d" 2>/dev/null || true
+        desc_display="${desc_display:+$desc_display,}$d"
+      done
       local msg=""
       msg="$(date -u +%Y-%m-%dT%H:%M:%SZ) [pgrust-supervisor] stop timeout (${timeout}s) elapsed; sent SIGKILL to child pid ${pid}"
+      if [ -n "$desc_display" ]; then
+        msg="${msg} and descendant(s) ${desc_display}"
+      fi
       printf '%s\n' "$msg" >> "$log_path" 2>/dev/null || true
       printf '%s\n' "$msg" >&2
     fi
@@ -897,7 +1002,7 @@ trap 'handle_signal TERM' TERM
 trap 'handle_signal INT' INT
 trap 'handle_hup' HUP
 
-printf '%s\n' "$$" > "$PGRUST_PID_FILE"
+acquire_pid_file
 log "starting pgrust-supervisor pid=$$ binary=$PGRUST_BIN data_dir=$PGDATA log_dir=$PGRUST_LOG_DIR artifact_dir=$PGRUST_ARTIFACT_DIR"
 log "restart policy: base=${PGRUST_RESTART_BASE_DELAY}s max=${PGRUST_RESTART_MAX_DELAY}s max_restarts=${PGRUST_MAX_RESTARTS} window=${PGRUST_RESTART_WINDOW}s stable_uptime=${PGRUST_STABLE_UPTIME}s stop_timeout=${PGRUST_STOP_TIMEOUT}s"
 log "runtime settings: RUST_MIN_STACK=$RUST_MIN_STACK stack_limit=${PGRUST_STACK_LIMIT_KB}KiB io_method=sync max_stack_depth=60000"
