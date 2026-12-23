@@ -750,7 +750,107 @@ Tarball SHA-256s verified unchanged before scanning (`05eceb3ac14a...` W157,
 **Finding:** stripped binary-only release tarballs contain no OS package
 database or embedded package metadata recognized by syft 1.58.0, so syft
 reports 0 components. The source SBOM remains the shipped-dependency source
-of record; a container-image SBOM (`syft` on the published image digest) is
-still needed once Docker multi-arch publish exists, and `generate_sbom.sh`
-needs no fix. Hosted Actions execution, container SBOM/provenance, Docker
-publish/digests, and macOS signing/notarization remain GA blockers.
+of record; W168 locally generated a container-image SBOM from locally built
+OCI archives (see §13), while scanning the eventual registry-published
+immutable digest and attaching/attesting the container SBOM still requires
+Docker publish; `generate_sbom.sh` needs no fix. Hosted Actions execution,
+container SBOM/provenance publish, Docker publish/digests, and macOS
+signing/notarization remain GA blockers.
+
+## 13. W168 container image SBOM validation (2026-12-23)
+
+Local Docker validation on branch `swarm/w168-container-release` based on
+current main commit `f1f6ea6c2e23d1c32b43e26bc33e9bb0c806820b` (clean base;
+binary artifacts built from that commit; `Cargo.lock` SHA-256
+`eca614ee89e6023e83eb31ac839071bec1a7ecb9c5e53acf0c2de243c0bbf823`, 1,161
+packages). No registry push, tag, release, signature, or provenance
+attestation was created; hosted Actions remains disabled (`HTTP 422`).
+Evidence under
+`/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w168-container/`.
+
+### 13.1 Container images scanned
+
+`scripts/release/build_container_image.sh` packaged the freshly built
+six-binary dist tarballs for Linux aarch64 and x86_64 into local images on
+digest-pinned `postgres@sha256:5bf055c7e002b432aea71501b03b09c53097f68e4456a87529efb48637fae579`
+(PostgreSQL 18.7-1.pgdg13+5, Debian 13.8) with non-root `USER postgres` and
+OCI `rewrite-timestamp=true`. The canonical OCI archives were scanned
+read-only with pinned:
+
+```
+anchore/syft@sha256:1be4f32a53fdf0e20751603b88a26853044648089a017cc5cad7f5778a9fda03
+# syft 1.58.0, linux/arm64; syft outputs CycloneDX 1.7 JSON
+```
+
+Command (same shape for each arch):
+
+```bash
+scripts/release/generate_container_sbom.sh \
+  --archive /Users/nx3/ws_outrepo/pgrust-linux-artifacts/w168-container/image/arm64/pgrust-0.4-beta-linux-aarch64.oci.tar \
+  --archive-format oci --version 0.4-beta \
+  --output /Users/nx3/ws_outrepo/pgrust-linux-artifacts/w168-container/sbom/pgrust-0.4-beta-container-linux-aarch64.cdx.json \
+  --source-sbom /Users/nx3/ws_outrepo/pgrust-linux-artifacts/w168-container/sbom/pgrust-0.4-beta-source.cdx.json
+```
+
+The script runs syft in Docker as the host uid with `--tmpfs /tmp` (mode
+1777) and `--select-catalogers=-file`, validates CycloneDX JSON/tool
+version/root component/non-empty OS package set, and compares optional
+source SBOM coverage.
+
+### 13.2 Results
+
+| Arch | Image OCI archive SHA-256 | Container SBOM file | Bytes | SBOM SHA-256 | Components |
+| --- | --- | --- | ---: | --- | ---: |
+| aarch64 | `083f74d12a7764913daa4cf8e8e8838bfb6ef753462ad2439996212587fba9c1` | `sbom/pgrust-0.4-beta-container-linux-aarch64.cdx.json` | 400,105 | `3fc83d0dec82d644e9c796561908024905d5bd25443ae20285e4c6d0b7fda86f` | 153 |
+| x86_64 | `151fbc711ae9ba48eb5f3a4b19fbdcab7f7242cd400a15c3ac971f97a348c53c` | `sbom/pgrust-0.4-beta-container-linux-x86_64.cdx.json` | 399,774 | `14ed985fe613b521821ab39b96b095ac38fe4f4eb80e2c7ff3a3737d84bd6670` | 153 |
+
+Both SBOMs validate as:
+
+- CycloneDX 1.7 JSON, generator `syft 1.58.0`, root component
+  `pgrust 0.4-beta` (`type: container`).
+- **153 components**: **148 `pkg:deb` Debian OS packages** (postgresql-18/
+  client/runtime packages from the base), 1 operating-system component
+  (`debian 13.8`), and 4 Go library components (`gosu`/`github.com/tianon/gosu
+  v1.20.0`, `github.com/moby/sys/user v0.4.1`, `golang.org/x/sys v0.1.0`,
+  `stdlib go1.24.6`).
+- `pgrust` binary package components: **not identified by syft** (stripped
+  Rust ELF binaries without cargo-auditable metadata; known gap, reported
+  honestly by the script). Identity/version is in the SBOM root component,
+  OCI labels (`org.opencontainers.image.version/revision/created` and
+  `dev.pgrust.build.*`), and `/usr/share/doc/pgrust/BUILD_INFO.json`.
+- No `pgrc` Rust dependency components are expected in the container SBOM;
+  the source SBOM is the dependency graph of record.
+
+Source SBOM comparison (freshly generated on current commit
+`f1f6ea6c2e` with `cargo-cyclonedx 0.5.10` inside the pinned arm64 builder,
+`logs/source-sbom-generate.log`, 27 s):
+
+- `sbom/pgrust-0.4-beta-source.cdx.json`: CycloneDX 1.5, root
+  `main_main 0.1.0`, **1,046 components** (916 path/workspace + 130
+  registry), 148 licensed, all 1,046 present in 1,161-package `Cargo.lock`;
+  1,942,100 bytes, SHA-256
+  `909f50e74935b1a411dab65d6743da048824daf51d1c1a399e8c363173527a7a`.
+- Overlap with container SBOM `(name, version)` pairs: **0** (expected:
+  Rust workspace/registry crates vs Debian OS packages/client tools).
+  Component counts differ by design; neither SBOM replaces the other.
+
+### 13.3 Caveats and remaining blockers
+
+- Syft 1.58.0 output includes a per-run `serialNumber` UUID and metadata
+  timestamp, so container SBOM bytes/SHA-256 change between runs (verified
+  rerun in `logs/arm64-container-sbom-rerun.log`: component set identical
+  (153 components, 148 OS packages), serial/timestamp changed, rerun hash
+  `be689b52c7ecf1b703031a25fcce8c4d6250e03b9946a29907aa6fbf24e2c11e`, stored
+  file `3fc83d0d...b7fda86f`). The stored file hash is recorded above;
+  component inventory is stable.
+- Only local OCI archives were scanned; the eventual registry-published
+  immutable digest is not yet built/pushed, and container SBOM upload,
+  signing, attestation (`actions/attest-build-provenance` or cosign), and
+  `gh attestation verify` were not performed.
+- Hosted Actions remains disabled (`HTTP 422`); no workflow run evidence.
+  x86_64 image/SBOM was built/scanned on an arm64 Docker host (x86_64 image
+  smoke under emulation; syft scanning archive layers is arch-independent).
+- Version 18.7 base image client/superstructure vs pgrust's reported
+  PostgreSQL 18.6 compatibility is documented in
+  [`release-artifact-validation.md`](release-artifact-validation.md) §12;
+  decide/pin base policy before GA.

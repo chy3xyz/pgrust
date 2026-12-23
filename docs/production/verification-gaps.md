@@ -2060,3 +2060,54 @@ provenance attestations; hosted dry-run/tag release unexecuted. Evidence:
   violation/gap means preserve/collect partial evidence honestly and rerun in
   a fresh output directory. Bounded hosted soak lane still does not replace
   24–72h host evidence.
+
+### W168 local container image packaging/SBOM validation (2026-12-23)
+
+- Added and locally validated a production-oriented prebuilt-tarball
+  container path: `scripts/release/build_container_image.sh`,
+  `scripts/release/container/Dockerfile`,
+  `scripts/release/container/entrypoint-wrapper.sh`,
+  `scripts/release/smoke_container_image.sh`,
+  `scripts/release/generate_container_sbom.sh`,
+  `scripts/release/test_build_container_image.sh` (40 hermetic offline
+  checks; wired into `verify-all.sh --lane script-dry-runs`). No crates,
+  `Cargo.lock`, `deny.toml`, or existing root `Dockerfile`/`scripts/build-image.sh`
+  changed.
+- Fresh current-commit artifacts (clean base `f1f6ea6c2e`, includes W165
+  pg_checksums) built in digest-pinned Debian 12 builders with Rust 1.96.0:
+  arm64 dist 9m03s / x86_64 emulated 15m10s; all six max `GLIBC_2.34`;
+  deterministic tarballs `97b6218d...825ae` (aarch64, 33,809,557 B) and
+  `6b351668...75cb9` (x86_64, 36,500,462 B); fresh source SBOM 1,046
+  components SHA-256 `909f50e7...27a7a`.
+- Container packaging uses digest-pinned
+  `postgres@sha256:5bf055c7...` (PostgreSQL 18.7-1.pgdg13+5, Debian 13.8),
+  rootless `USER postgres` (uid 999), all six pgrust binaries + share + docs,
+  OCI labels, `pg_isready` healthcheck, PG18 PGDATA layout, and an entrypoint
+  wrapper fixing pgrust `psql`'s `/var/run/postgresql` socket host. Local
+  build-only, no push: byte-identical rerun OCI archives arm64
+  `083f74d1...ba9c1` (202,885,120 B, manifest
+  `sha256:ea26eb2a...c1e5`, config `sha256:7c3c5d8c...42c2d`) and x86_64
+  `151fbc71...8c53c` (206,508,032 B, manifest `sha256:b358e83e...a7fd`,
+  config `sha256:2473a153...3263`); live non-root + detached
+  entrypoint/initdb/psql/`pg_isready`/SIGINT smoke PASS both arch (x86_64
+  emulated under QEMU on arm64 Docker, no host mounts/network, cleanup).
+- Container SBOMs with pinned `anchore/syft@sha256:1be4f32a...` (1.58.0):
+  153 components each (148 Debian `pkg:deb` OS packages, Debian 13.8 OS, 4
+  gosu Go modules), root `pgrust 0.4-beta`; stored SHA-256 arm64
+  `3fc83d0d...da86f`, x86_64 `14ed985f...d6670`; syft did not identify
+  pgrust binaries as package components (documented gap; labels/BUILD_INFO
+  cover identity); source SBOM overlap `(name,version)` = 0; syft
+  serial/timestamp makes SBOM SHA-256 run-dependent.
+- Evidence: `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w168-container/`
+  (`README.md`, `logs/`, `out/`, `image/`, `sbom/`); docs recorded in
+  `docs/release/release-artifact-validation.md` §12,
+  `docs/release/sbom-validation.md` §13,
+  `docs/release/supply-chain-baseline.md` §14.
+- Remaining gaps/blockers: no registry publish or published immutable digest
+  recording; hosted Actions disabled (`HTTP 422`) so no hosted workflow
+  container job/run evidence; no cosign/notation image signature or
+  provenance/SBOM attestation/upload/`gh attestation verify`; base-image 18.7
+  client tools vs pgrust 18.6 compatibility/base policy review; root source
+  `Dockerfile` still tag-pinned `RUST_IMAGE`/old 18.6 base; syft binary
+  identification gap; x86_64 smoke emulated not native; existing macOS
+  signing/notarization, Action SHA pinning, and PGO/tuned/universal gaps.

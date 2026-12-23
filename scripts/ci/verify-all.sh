@@ -47,8 +47,9 @@ Lanes:
                       replication drills (97), soak_long/linux_container_soak,
                       host_wake_guard.sh (preflight/watch/verify-log fixtures),
                       soak_report.py, soak_ci_report.py, WALGEN fault shim
-                      (SKIP when /proc/self/fd or cc is unavailable) and WALGEN
-                      fault/repair drill (23 cases)
+                      (SKIP when /proc/self/fd or cc is unavailable), WALGEN
+                      fault/repair drill (23 cases), and container image
+                      build/SBOM/smoke offline tests (W168)
   security-ratchet    static unsafe/panic token ratchet vs committed baseline
                       scripts/ci/security-baseline.json (Python 3)
   doc-paths           markdown repo-relative path-citation gate vs
@@ -114,7 +115,10 @@ plus the local-only concurrency-models lane):
                                       and scripts/soak/soak_ci_report.py --self-test;
                                       --dry-run on soak (connection_soak, soak_long,
                                       linux_container_soak); --plan on bench;
-                                      --help on release/healthcheck/supervisor;
+                                      --help on release/healthcheck/supervisor and
+                                      container smoke/SBOM scripts;
+                                      scripts/release/test_build_container_image.sh
+                                      offline container packaging tests;
                                       supervisor temp --check (no server or
                                       PostgreSQL client needed)
   security-ratchet   [gate]           python3 scripts/ci/security_ratchet.py
@@ -576,6 +580,22 @@ lane_script_dry_runs() {
 
     bash scripts/release/build_release.sh --help >/dev/null
     echo "script-dry-runs: scripts/release/build_release.sh --help OK"
+
+    bash scripts/release/smoke_container_image.sh --help >/dev/null
+    bash scripts/release/generate_container_sbom.sh --help >/dev/null
+    echo "script-dry-runs: container image smoke/SBOM scripts --help OK"
+
+    if ! out="$(bash scripts/release/test_build_container_image.sh 2>&1)"; then
+        printf '%s\n' "$out" >&2
+        echo "FAIL: scripts/release/test_build_container_image.sh failed" >&2
+        exit 1
+    fi
+    if ! grep -q '^test_build_container_image.sh: OK$' <<< "$out"; then
+        printf '%s\n' "$out" >&2
+        echo "FAIL: scripts/release/test_build_container_image.sh did not print its pass summary" >&2
+        exit 1
+    fi
+    echo "script-dry-runs: scripts/release/test_build_container_image.sh offline tests OK"
 
     bash deploy/monitoring/healthcheck.sh --help >/dev/null
     echo "script-dry-runs: deploy/monitoring/healthcheck.sh --help OK"

@@ -1161,3 +1161,124 @@ host package installs:
   `release.yml` draft run + provenance attestation verification, container
   SBOM/Docker publish, remaining Action SHA pinning, macOS x86_64/universal/
   PGO artifacts.
+
+## 14. W168 local container image packaging + container SBOM evidence (2026-12-23)
+
+With hosted GitHub Actions still disabled (`HTTP 422`) and no registry
+credentials used, W168 added a local prebuilt-tarball container packaging
+path on branch `swarm/w168-container-release` based on clean current-main
+commit `f1f6ea6c2e23d1c32b43e26bc33e9bb0c806820b` (`Cargo.lock` SHA-256
+`eca614ee89e6023e83eb31ac839071bec1a7ecb9c5e53acf0c2de243c0bbf823`, 1,161
+packages). New files:
+`scripts/release/build_container_image.sh`,
+`scripts/release/container/Dockerfile`,
+`scripts/release/container/entrypoint-wrapper.sh`,
+`scripts/release/smoke_container_image.sh`,
+`scripts/release/generate_container_sbom.sh`,
+`scripts/release/test_build_container_image.sh`; offline tests/help wired
+into `scripts/ci/verify-all.sh --lane script-dry-runs`. No crates,
+`Cargo.lock`, `deny.toml`, or existing root `Dockerfile`/`scripts/build-image.sh`
+were changed. No GitHub tag/release, signing, provenance attestation,
+registry push, or `cosign`/attestation action was performed.
+
+### 14.1 Source artifacts and builder pins
+
+Fresh Linux dist artifacts for both architectures were built from a clean
+`git archive` snapshot of `f1f6ea6c2e` (includes W165 `pg_checksums` behavior;
+unlike the older W157/W160 binaries) in digest-pinned Debian 12 builder
+images with Rust `rustc 1.96.0 (ac68faa20 2026-05-25)` / `cargo 1.96.0
+(30a34c682 2026-05-25)` and `--profile dist --locked --offline --features
+main_main/full`:
+
+- arm64 builder `w168-arm64-builder:rust1.96` (built from
+  `rust@sha256:a339861ae23e9abb272cea45dfafde21760d2ce6577a70f8a926153677902663`,
+  image ID `sha256:50985ea8dd727acc7e8bf48c38761656fd9fc516f716fa242b8bc2c388e29912`):
+  9m03s.
+- x86_64 builder `w160-x86-builder:rust1.96` (existing W160 builder from the
+  same pinned rust base, image ID
+  `sha256:b9238145198e7778b7ca9d5e78d5219645b483b66e693bb9036713b5e12743fe`):
+  15m10s under emulation.
+- All six binaries per arch max `GLIBC_2.34`; packaged from a clean clone
+  (`dirty: false`, `source_date_epoch: 1798023154`, tag `v0.4-beta`) with
+  byte-identical reruns:
+  - `pgrust-0.4-beta-linux-aarch64.tar.gz`: 33,809,557 B, SHA-256
+    `97b6218d0c84da25e627ee8958d7b70ed30c0198cf72b9e51327e8a3f28825ae`.
+  - `pgrust-0.4-beta-linux-x86_64.tar.gz`: 36,500,462 B, SHA-256
+    `6b35166893e621feab67c211ea6c9fa007c30fcf8361a643eb4e2677db575cb9`.
+- Fresh source SBOM (`cargo-cyclonedx 0.5.10`, local arm64 builder, 27 s):
+  CycloneDX 1.5, root `main_main 0.1.0`, 1,046 components (916 path + 130
+  registry) all in 1,161-package `Cargo.lock`, SHA-256
+  `909f50e74935b1a411dab65d6743da048824daf51d1c1a399e8c363173527a7a`
+  (`sbom/pgrust-0.4-beta-source.cdx.json`).
+
+### 14.2 Image build design, digests, reproducibility
+
+`scripts/release/build_container_image.sh` validates tarball sidecar/internal
+SHA256SUMS/BUILD_INFO/layout/six ELF64 binaries/share tree, stages a
+minimal deterministic context (normalized modes/mtimes), and runs buildx
+against `scripts/release/container/Dockerfile` with pinned runtime base
+`postgres@sha256:5bf055c7e002b432aea71501b03b09c53097f68e4456a87529efb48637fae579`
+(PostgreSQL `18.7-1.pgdg13+5`, Debian 13.8 trixie, glibc 2.41). The image
+ships all six pgrust binaries + share tree + docs/BUILD_INFO/SHA256SUMS,
+removes conflicting stock binaries, sets OCI/`dev.pgrust.build.*` labels,
+`USER postgres` (uid 999), `pg_isready` healthcheck, PG18
+`PGDATA=/var/lib/postgresql/18/docker` / `VOLUME /var/lib/postgresql`, and
+uses `entrypoint-wrapper.sh` (sources unmodified `docker/entrypoint.sh`,
+overrides internal SQL helper with `PGHOST=/var/run/postgresql` because
+pgrust `psql` defaults to `/tmp` for bare sockets). No push path exists;
+`--push` is rejected.
+
+| Item | linux/arm64 | linux/amd64 (emulated Docker) |
+| --- | --- | --- |
+| local tag | `pgrust-local:0.4-beta-arm64` | `pgrust-local:0.4-beta-amd64` |
+| build duration | 9 s | 11 s |
+| OCI archive bytes | 202,885,120 | 206,508,032 |
+| OCI archive SHA-256 | `083f74d12a7764913daa4cf8e8e8838bfb6ef753462ad2439996212587fba9c1` | `151fbc711ae9ba48eb5f3a4b19fbdcab7f7242cd400a15c3ac971f97a348c53c` |
+| manifest/image ID digest | `sha256:ea26eb2a18d7a029168a3e567b11a484e32ce66bee20c7e11291ace3e4e2c1e5` | `sha256:b358e83eb736dd16f3338c4d57f1645aad26af17a99a4b81f4d3ea89d5c9a7fd` |
+| config digest | `sha256:7c3c5d8c93676b1f0250c398a26615a3103ede115f647d0e31cef4a523f42c2d` | `sha256:2473a153e0a2bac5ce626cd394da276e49fb3e447386accb661dc4e94dc53263` |
+| uncompressed image bytes / layers | 806,186,378 / 17 | 793,818,782 / 17 |
+| rerun OCI | byte-identical (`cmp`) | byte-identical (`cmp`) |
+
+Both OCI exports use `rewrite-timestamp=true` and `SOURCE_DATE_EPOCH=1798023154`;
+two builds per arch matched archive bytes, manifest digest, and config digest.
+`--docker-archive` was additionally exercised for arm64 (docker-save 202,887,168
+B, SHA-256 `8fd0532b...8fb8`; OCI remains canonical/reproducible). Smoke:
+`scripts/release/smoke_container_image.sh` PASS on both arch (`uid=999
+postgres`, six-binary versions/help, fresh initdb, pg_controldata 1800,
+pg_checksums 0 bad/version 1, live SQL/columnar server build `f1f6ea6`,
+bounded pg_waldump, clean SIGINT; detached default entrypoint with
+POSTGRES_PASSWORD, PG18 PGDATA layout, psql SQL, pg_isready, clean stop exit
+0; `--network none`, no host mounts, temp containers removed).
+
+### 14.3 Container SBOM results
+
+Scanned the OCI archives with pinned
+`anchore/syft@sha256:1be4f32a53fdf0e20751603b88a26853044648089a017cc5cad7f5778a9fda03`
+(syft 1.58.0) via `scripts/release/generate_container_sbom.sh`:
+
+- aarch64 SBOM 400,105 B, SHA-256
+  `3fc83d0dec82d644e9c796561908024905d5bd25443ae20285e4c6d0b7fda86f`.
+- x86_64 SBOM 399,774 B, SHA-256
+  `14ed985fe613b521821ab39b96b095ac38fe4f4eb80e2c7ff3a3737d84bd6670`.
+- Both CycloneDX 1.7, root `pgrust 0.4-beta`, **153 components** = 148
+  `pkg:deb` OS packages + Debian 13.8 OS component + 4 gosu Go modules.
+  syft did not identify pgrust binaries as package components (documented
+  gap; labels/BUILD_INFO/root carry identity). Comparison to fresh source
+  SBOM (1,046 components): `(name, version)` overlap 0, expected. Syft output
+  serial/timestamp makes SBOM SHA-256 run-dependent; stored file hash
+  recorded. Full details in `docs/release/sbom-validation.md` §13.
+
+### 14.4 Remaining blockers after W168
+
+No registry push/published immutable image digest/multi-arch manifest tag
+promotion or registry digest recording exists; no hosted workflow job or
+GitHub Actions run evidence (`HTTP 422`); no cosign/notation image signature,
+SLSA/provenance attestation, or container SBOM attestation/upload/verification;
+`syft 1.58.0` does not identify pgrust binaries as package components; base
+image 18.7 client tools vs pgrust 18.6 compatibility should be reviewed/pinned
+before GA; root source-build `Dockerfile` still has tag-pinned `RUST_IMAGE`
+and old 18.6 base; x86_64 image smoke ran under QEMU emulation on arm64 host;
+existing macOS signing/notarization, tag-triggered release run, Action SHA
+pinning, and tuned/PGO/universal blockers remain. Evidence:
+`/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w168-container/` (`README.md`,
+`logs/`, `out/`, `image/`, `sbom/`).
