@@ -313,7 +313,13 @@ reconnect, bounded latency) and disposable TLS CA/leaf + SCRAM credential
 rotation (reload, new cert serial/fingerprint/not_after, old-session survival,
 old password rejected); live Linux trust/TLS runs passed, but it remains
 single-host experimental evidence (no fencing/quorum/auto-failover, long soak,
-real multi-host network, power-loss, or external PKI/HSM/mTLS).
+real multi-host network, power-loss, or external PKI/HSM/mTLS). W159 adds
+`--partition-failover` (partition-triggered sync-replication failover,
+unfenced split-brain characterization, old-primary rebuild/rejoin from promoted
+timeline 2 via official pg_basebackup, second promotion timeline 3, and
+inherited sync-config reset) with trust, TLS+cert-rotation, and manual
+stop-policy live Linux PASS runs; still gated experimental single-host
+characterization, not production HA/fencing.
 
 - Start with the [production-readiness index](docs/production/README.md) and
   [goals/status](docs/production/GOALS.md).

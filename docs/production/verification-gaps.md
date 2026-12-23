@@ -867,6 +867,34 @@ verify. It is not a verification pass.
   auto-failover, hours/24-72h soak, real multi-host/netem network, power-loss/
   fsync faults, external PKI/HSM/mTLS/credential stores, x86_64/release/full
   features, arbitrary chain lengths, hosted `sync-rep` dispatch.
+- W159 update: extended `scripts/replication/sync_replication_drill.sh` with
+  `--partition-failover` (requires `--partition-proxy`) and
+  `--failover-fence-policy unfenced|stop`: fresh partition-triggered
+  failover/split-brain/rejoin/rebuild chain under synchronous replication.
+  Proxy drop blocks a sync commit on `SyncRep` (canceled; C cancel completes
+  row 802 locally without sync ack), old primary accepts local-only rows
+  810/811 (unfenced) or is manually SIGSTOPped with `stop` (manual drill
+  policy, not automatic fencing); s1 promotes to TLI2 while old primary stays
+  TLI1; acked rows 800/801 checksum preserved on promoted, local-only rows
+  absent; copied `synchronous_standby_names` blocks/cancels row 803 until
+  cleared; old primary wiped and rebuilt from promoted s1 via official
+  `pg_basebackup`+`pg_verifybackup`, rejoins async then sync with divergence
+  excluded and full checksum matched; new sync rows 820..822; second
+  promotion to TLI3 preserves acked rows 800/801/820/821/822 + checksum and
+  clears copied sync names on rebuilt node (row 823 cancel-local, post rows
+  824/825). Live on reused W140/W150 Linux aarch64 artifact
+  (`/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w159-syncrep/`, official
+  PG18.7, no Rust bug found): offline tests **65/65**; trust 20 ms proxy +
+  partition-failover + cascade/chain + 10 s soak PASS 16 steps; TLS/SCRAM +
+  cert rotation + 50 ms proxy + partition-failover + cascade/chain + 10 s soak
+  PASS 18 steps (rejoin walsender + second-promote client TLSv1.3, no secret
+  leak); stop-policy trust run PASS 12 steps. Report adds fail-closed
+  `partition_failover` block; `experimental_report.py` and workflow sync-rep
+  trust/TLS runs updated; native run unchanged. Remaining: automatic
+  fencing/quorum/leader election/auto-failover, hours/24-72h soak, true
+  power-loss/fsync faults, real multi-host network/netem latency, arbitrary
+  chain lengths, external PKI/HSM/mTLS credential stores, x86_64/release/CI
+  dispatch.
 - W140 update: live-validated synchronous replication on a fresh Linux
   aarch64 `fast-profile` artifact (official PG18.7 tools, artifact under
   `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w140-syncrep/`): pgrust
