@@ -3048,3 +3048,22 @@ TLS client options.
   paths compiled but not live-tested; `-W` prompts after conninfo resolution;
   Linux arm64 fast-profile psql only (no x86_64/release artifact or hosted
   CI); `sslcompression=1` runtime behavior beyond NO_COMPRESSION unverified.
+
+### W139 clean 24h soak final collect (2026-12-23)
+
+- **Final collect (old worktree scripts):** `long-soak-meta.json status=completed`;
+  `soak_long.sh --collect` rc=0, `summary.json`: rows=2089, duration_s=86465,
+  steady RSS 5353.598 MB, `mb_per_conn=0.9834` (peak-delta 1.0089),
+  slope +0.0697 MB/h (R² 0.0002), 0 errors/timeouts/sampler/server/query-cancel
+  errors; old analyzer reports PASS on memory/slope/errors.
+- **Gap caveat (must not be called clean PASS):** host Clamshell Sleep
+  02:39:34Z-06:22:43Z (pmset evidence
+  `w139-soak/pmset-sleep-wake-2026-12-23.log`) produced cadence
+  `expected_interval_s=30 max_gap_s=13349 missed_intervals=799 gaps=4`.
+  The W171 cadence-gated analyzer run on a read-only copy in `/tmp` exits 1
+  with `[FAIL] sample_cadence actual=799 limit=0` (all other checks PASS);
+  evidence: `w139-soak/collect-final-2026-12-23.txt`,
+  `collect-gated-copy-2026-12-23.txt`, `status-final-2026-12-23.txt`.
+  Thresholds unchanged. A clean 24h/72h rerun on a wake-safe host
+  (lid open + AC, or owner-run `sudo pmset -a disablesleep 1`, or dedicated
+  Linux host) with the W169 host wake guard is still required.

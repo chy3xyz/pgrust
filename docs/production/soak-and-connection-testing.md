@@ -1202,3 +1202,7 @@ client placement. Pin the comparison:
 - **`io_method`**: only `sync` and `worker`; `io_uring` is unlisted pending its
   lane (`carve-ratifications.md:166-195`). Soak results are for the chosen
   method; record it.
+
+## W139 final collect (2026-12-23)
+
+Final `--collect` (old worktree analyzer) rc=0: rows=2089, duration 86465s, 0.9834 MB/conn, slope +0.0697 MB/h, 0 errors. This run is **gap-tainted**, not a clean PASS: host Clamshell Sleep 02:39:34Z-06:22:43Z gave `max_gap_s=13349 missed_intervals=799 gaps=4`; the W171 cadence-gated analyzer on a read-only copy exits 1 with `[FAIL] sample_cadence`. Thresholds unchanged; clean rerun requires wake-safe host + W169 host wake guard. Evidence under `w139-soak/collect-final-2026-12-23.txt`, `collect-gated-copy-2026-12-23.txt`, `status-final-2026-12-23.txt`.
