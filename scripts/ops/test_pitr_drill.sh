@@ -55,12 +55,16 @@ WAL_EMPTY="$TMPROOT/wal-empty"
 WAL_FILE="$TMPROOT/wal-file"
 PROMOTE_ARCH="$TMPROOT/promote-archive"
 BASEBAD="$TMPROOT/basebackup-bad"
+BASEOK="$TMPROOT/basebackup-ok"
 mkdir -p "$PG_BIN" "$PGRUST_BIN/share/timezone" "$PGRUST_NOSHARE_BIN" \
-    "$NATIVE_TARGET_BIN" "$WAL" "$WAL_EMPTY" "$PROMOTE_ARCH" "$BASEBAD"
+    "$NATIVE_TARGET_BIN" "$WAL" "$WAL_EMPTY" "$PROMOTE_ARCH" "$BASEBAD" "$BASEOK"
 : > "$WAL/000000010000000000000001"
 : > "$WAL_FILE"
 : > "$BASEBAD/PG_VERSION"
 : > "$BASEBAD/backup_label"
+: > "$BASEOK/PG_VERSION"
+: > "$BASEOK/backup_label"
+: > "$BASEOK/backup_manifest"
 : > "$PGRUST_BIN/share/postgres.bki"
 : > "$PGRUST_BIN/share/timezone/UTC"
 
@@ -227,6 +231,45 @@ run_case pgrust-target-explicit-sharedir 0 "dry-run: validation OK" \
     --target-pg-bin "$PGRUST_NOSHARE_BIN" \
     --target-pgrust-sharedir "$PGRUST_BIN/share" \
     --pg-bin "$PG_BIN" "${COMMON_ARGS[@]}" --dry-run
+
+# --- Offline artifact-only drill (native and experimental pgrust self-restore) ---
+OFFLINE_COMMON=(
+    --offline
+    --basebackup "$BASEOK"
+    --wal-archive "$WAL"
+    --target-time "2026-12-23 12:00:00+00"
+    --verify-sql "SELECT true"
+    --dry-run
+)
+run_case help-offline 0 "pgrust self-restore" --help
+run_case offline-native-dry-run 0 "source=offline" \
+    --pg-bin "$PG_BIN" "${OFFLINE_COMMON[@]}"
+run_case offline-pgrust-gate 3 "pgrust restore target is gated" \
+    --source-flavor pgrust --target-flavor pgrust \
+    --target-pg-bin "$PGRUST_BIN" --pg-bin "$PG_BIN" "${OFFLINE_COMMON[@]}"
+run_case offline-pgrust-dry-run 0 "run experimental pgrust self-restore" \
+    --source-flavor pgrust --target-flavor pgrust --experimental-pgrust \
+    --target-pg-bin "$PGRUST_BIN" --pg-bin "$PG_BIN" "${OFFLINE_COMMON[@]}"
+run_case offline-pgrust-marker-dry-run 0 "source_flavor=pgrust target_flavor=pgrust" \
+    --source-flavor pgrust --target-flavor pgrust --experimental-pgrust \
+    --target-pg-bin "$PGRUST_BIN" --pg-bin "$PG_BIN" "${OFFLINE_COMMON[@]}"
+run_case offline-mixed-flavors-rejected 2 "matching source/target flavors" \
+    --source-flavor pgrust --target-flavor native --experimental-pgrust \
+    --pg-bin "$PG_BIN" "${OFFLINE_COMMON[@]}"
+run_case offline-experimental-native-rejected 2 "requires --source-flavor pgrust" \
+    --experimental-pgrust --pg-bin "$PG_BIN" "${OFFLINE_COMMON[@]}"
+run_case offline-requires-basebackup 2 "--offline requires --basebackup DIR" \
+    --source-flavor pgrust --target-flavor pgrust --experimental-pgrust \
+    --target-pg-bin "$PGRUST_BIN" --pg-bin "$PG_BIN" --offline \
+    --wal-archive "$WAL" --target-time "2026-12-23 12:00:00+00" \
+    --verify-sql "SELECT true" --dry-run
+run_case offline-pgrust-missing-target-bin 2 "requires --target-pg-bin DIR" \
+    --source-flavor pgrust --target-flavor pgrust --experimental-pgrust \
+    --pg-bin "$PG_BIN" "${OFFLINE_COMMON[@]}"
+run_case offline-pgrust-source-mutating-rejected 2 "--offline cannot be combined with source-querying or source-mutating options" \
+    --source-flavor pgrust --target-flavor pgrust --experimental-pgrust \
+    --target-pg-bin "$PGRUST_BIN" --pg-bin "$PG_BIN" "${OFFLINE_COMMON[@]}" \
+    --switch-wal
 
 # --- Unsupported/invalid flags and option combinations ---------------------
 run_case unknown-option 2 "unknown option: --bogus-flag" \

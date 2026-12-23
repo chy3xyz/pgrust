@@ -3047,3 +3047,32 @@ TLS client options.
   paths compiled but not live-tested; `-W` prompts after conninfo resolution;
   Linux arm64 fast-profile psql only (no x86_64/release artifact or hosted
   CI); `sslcompression=1` runtime behavior beyond NO_COMPRESSION unverified.
+
+### Item 6 follow-up W190 (2026-12-24)
+
+- **W190 gated pgrust self-PITR cadence:** `scripts/ops/pitr_cadence.sh`
+  `--mode pgrust --experimental-pgrust-pitr --pgrust-bin DIR` (exit 3 without
+  the gate; gate/artifact options are usage errors with `--mode native`;
+  native mode unchanged) validates the pgrust artifact/share (optional
+  `--require-library-extensions`), requires a plain basebackup with matching
+  WALGEN/`manifest-*.pgrcm` stamps, structurally validates `.pgrc` archive
+  parts, and in full mode runs `pitr_drill.sh --offline` experimental
+  pgrust->pgrust self-restore (new: matching pgrust flavors accepted offline,
+  mixed/source-mutating rejected, official `pg_verifybackup`/`psql` still
+  required, no `pg_basebackup` needed offline). Reports/history record
+  `experimental=true`/`production_supported=false`/`gate`/`pgrust.*`
+  (WALGEN/`.pgrc` counts and hashes); never production PITR evidence.
+  Offline `test_pitr_cadence.sh` **130 passed**, `test_pitr_drill.sh`
+  **89 cases** (bash/shellcheck clean). Live `postgres:18 --network none`
+  on the W168 arm64 full artifact: pgrust ordinary+`pgrcolumnar` source,
+  official `pg_basebackup -X none` with WALGEN `2 756 / 3 756`, 5 segments;
+  gated check/verify PASS (RPO 1 s), full + early drills PASS
+  (marker/events before-target present, after-target absent; RTO 2 s/3 s,
+  recovery 2 s), history preserved (0600, PASS+FAIL pgrust records),
+  negatives PASS (missing gate exit 3, corrupt WAL, missing segment,
+  WALGEN mismatch, wrong assertion). Evidence
+  `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w190-self-pitr-cadence/`;
+  details in `docs/production/pitr-pgrust-live-results.md` (W190) and
+  runbook backup-restore-pitr.md §5.5. Still open: by-reference `.pgrc`
+  live cadence fixture, production-scale RTO/RPO, offsite/immutable +
+  encryption, x86_64/hosted CI/scheduled pgrust-mode timers.

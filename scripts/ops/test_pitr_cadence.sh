@@ -44,6 +44,7 @@ unset PG_BIN PITR_CADENCE_BACKUP_DIR PITR_CADENCE_WAL_ARCHIVE_DIR
 unset PITR_CADENCE_MODE PITR_CADENCE_MAX_AGE_SECONDS PITR_CADENCE_MAX_RPO_SECONDS
 unset PITR_CADENCE_MAX_RTO_SECONDS PITR_CADENCE_MAX_WAL_SCAN PITR_CADENCE_WAL_SEGMENT_SIZE
 unset PITR_CADENCE_PORT PITR_CADENCE_TIMEOUT PITR_CADENCE_ARCHIVE_WAIT PITR_CADENCE_NOW_EPOCH
+unset PITR_CADENCE_PGRUST_BIN PITR_CADENCE_PGRUST_SHAREDIR PGRUST_PGSHAREDIR
 unset STUB_VERIFYBACKUP_FAIL STUB_VERIFY_DELAY STUB_LEAK_TMP STUB_WALDUMP_FAIL_SEG
 unset STUB_SQL_FAIL STUB_ITEMS_ROWS STUB_ITEMS_CHECKSUM STUB_POSTGRES_SLEEP
 
@@ -160,6 +161,7 @@ import hashlib
 import io
 import json
 import os
+import struct
 import sys
 import tarfile
 import time
@@ -271,6 +273,56 @@ def cmd_setfile(path, text):
         fh.write(text.encode("utf-8"))
 
 
+def cmd_walgen_manifest(path, gen, pub, reserved):
+    gen = int(gen)
+    pub = int(pub)
+    reserved = int(reserved)
+    hdr = struct.pack(
+        "<QQQQQIIIIIIII",
+        gen,
+        gen - 1 if gen > 1 else 0,
+        pub,
+        16384,
+        999,
+        0x4D435250,
+        1,
+        1664,
+        5,
+        1,
+        1,
+        0,
+        reserved,
+    )
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "wb") as fh:
+        fh.write(hdr)
+
+
+def cmd_pgrc_part(path, mode, size=256):
+    size = int(size)
+    data = bytearray(size)
+    data[0:8] = b"PGRC2FMT"
+    data[8:12] = struct.pack("<I", 1)
+    data[12:16] = struct.pack("<I", 64)
+    off = size - 112
+    if off < 64:
+        raise SystemExit("size too small")
+    data[off:off + 4] = b"PRCF"
+    data[off + 4:off + 8] = struct.pack("<I", 1)
+    data[-16:] = struct.pack("<QII", off, 96, 0x32435250)
+    if mode == "badmagic":
+        data[0:8] = b"BADMAGIC"
+    elif mode == "badtail":
+        data[-4:] = b"XXXX"
+    elif mode == "truncated":
+        data = data[:96]
+    elif mode != "valid":
+        raise SystemExit("unknown pgrc mode")
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "wb") as fh:
+        fh.write(data)
+
+
 if __name__ == "__main__":
     mode = sys.argv[1]
     if mode == "plain":
@@ -281,6 +333,10 @@ if __name__ == "__main__":
         cmd_mtime(sys.argv[2], sys.argv[3])
     elif mode == "setfile":
         cmd_setfile(sys.argv[2], sys.argv[3])
+    elif mode == "walgen-manifest":
+        cmd_walgen_manifest(sys.argv[2], sys.argv[3], sys.argv[4], sys.argv[5])
+    elif mode == "pgrc-part":
+        cmd_pgrc_part(sys.argv[2], sys.argv[3])
     else:
         raise SystemExit("unknown mode")
 PY
@@ -303,6 +359,19 @@ make_wal() {
 
 set_mtime() {
     python3 "$MIG" mtime "$1" "$2"
+}
+
+make_pgrust_backup() {
+    local dir=$1 gen=${2:-3} pub=${3:-101} reserved=${4:-1}
+    make_backup "$dir" plain
+    mkdir -p "$dir/base/5/pgrc_16384"
+    python3 "$MIG" walgen-manifest "$dir/base/5/pgrc_16384/manifest-${gen}.pgrcm" "$gen" "$pub" "$reserved"
+    printf 'pgrc-walgen 1\n%d %d\n%d %d\n' "$((gen - 1))" "$((pub - 1))" "$gen" "$pub" > "$dir/base/5/pgrc_16384/WALGEN"
+}
+
+make_pgrc_part() {
+    local path=$1 mode=${2:-valid}
+    python3 "$MIG" pgrc-part "$path" "$mode"
 }
 
 # --- Stub PostgreSQL 18 tools ----------------------------------------------
@@ -446,6 +515,107 @@ chmod +x "$PG_BIN_NO_VB/pg_waldump"
 cp "$TMPROOT/stub_pg_verifybackup" "$PG_BIN_NO_WALDUMP/pg_verifybackup"
 chmod +x "$PG_BIN_NO_WALDUMP/pg_verifybackup"
 
+# --- Experimental pgrust artifact stubs ------------------------------------
+PGRUST_BIN="$TMPROOT/pgrustbin"
+PGRUST_NATIVE_BIN="$TMPROOT/pgrust-native-only"
+PGRUST_NOSHARE_BIN="$TMPROOT/pgrust-noshare"
+PGRUST_NOLIB_BIN="$TMPROOT/pgrust-nolib"
+mkdir -p "$PGRUST_BIN/share/timezone" "$PGRUST_BIN/share/extension" \
+    "$PGRUST_NATIVE_BIN/share/timezone" "$PGRUST_NATIVE_BIN/share/extension" \
+    "$PGRUST_NOSHARE_BIN" "$PGRUST_NOLIB_BIN/share/timezone"
+: > "$PGRUST_BIN/share/postgres.bki"
+: > "$PGRUST_BIN/share/timezone/UTC"
+: > "$PGRUST_NATIVE_BIN/share/postgres.bki"
+: > "$PGRUST_NATIVE_BIN/share/timezone/UTC"
+for ext in pgcrypto hstore uuid-ossp; do
+    printf "comment = '%s'\n" "$ext" > "$PGRUST_BIN/share/extension/$ext.control"
+done
+cat > "$PGRUST_BIN/postgres" <<'EOF'
+#!/usr/bin/env bash
+if [ "${1:-}" = "--version" ]; then
+    echo "pgrust 0.4-beta (PostgreSQL 18.6 compatible)"
+    exit 0
+fi
+trap 'exit 0' INT TERM
+sleep "${STUB_POSTGRES_SLEEP:-0.1}"
+exit 0
+EOF
+cat > "$PGRUST_BIN/psql" <<'EOF'
+#!/usr/bin/env bash
+if [ "${1:-}" = "--version" ]; then
+    echo "psql (PostgreSQL) 18.6 (pgrust)"
+    exit 0
+fi
+sql=""
+prev=""
+for a in "$@"; do
+    if [ "$prev" = "-c" ]; then
+        sql=$a
+    fi
+    prev=$a
+done
+case "$sql" in
+    *pg_is_in_recovery*)
+        echo f
+        exit 0
+        ;;
+    *"version() LIKE"*)
+        echo "${STUB_VERSION_LIKE:-t}"
+        exit 0
+        ;;
+    *"SELECT version()"*)
+        echo "PostgreSQL 18.6 (pgrust 0.4-beta)"
+        exit 0
+        ;;
+    *pg_walfile_name*)
+        echo "${STUB_WALFILE:-000000010000000000000003}"
+        exit 0
+        ;;
+    *pg_current_wal_lsn*)
+        echo "0/3000100"
+        exit 0
+        ;;
+    *'FROM "public"."items"'*)
+        case "$sql" in
+            *"count(*)"*)
+                echo "${STUB_ITEMS_ROWS:-2}"
+                exit 0
+                ;;
+            *"md5("*)
+                echo "${STUB_ITEMS_CHECKSUM:-0123456789abcdef0123456789abcdef}"
+                exit 0
+                ;;
+        esac
+        ;;
+    *false*|*FALSE*)
+        echo f
+        exit 0
+        ;;
+esac
+echo t
+exit 0
+EOF
+chmod +x "$PGRUST_BIN/postgres" "$PGRUST_BIN/psql"
+cp "$PGRUST_BIN/postgres" "$PGRUST_NOSHARE_BIN/postgres"
+cp "$PGRUST_BIN/psql" "$PGRUST_NOSHARE_BIN/psql"
+cp "$PGRUST_BIN/postgres" "$PGRUST_NOLIB_BIN/postgres"
+cp "$PGRUST_BIN/psql" "$PGRUST_NOLIB_BIN/psql"
+cp -R "$PGRUST_BIN/share/." "$PGRUST_NOLIB_BIN/share/"
+rm -rf "$PGRUST_NOLIB_BIN/share/extension"
+mkdir -p "$PGRUST_NOLIB_BIN/share/extension"
+chmod +x "$PGRUST_NOSHARE_BIN/postgres" "$PGRUST_NOSHARE_BIN/psql" \
+    "$PGRUST_NOLIB_BIN/postgres" "$PGRUST_NOLIB_BIN/psql"
+cat > "$PGRUST_NATIVE_BIN/postgres" <<'EOF'
+#!/usr/bin/env bash
+if [ "${1:-}" = "--version" ]; then
+    echo "postgres (PostgreSQL) 18.7)"
+    exit 0
+fi
+exit 1
+EOF
+cp "$PGRUST_NATIVE_BIN/postgres" "$PGRUST_NATIVE_BIN/psql"
+chmod +x "$PGRUST_NATIVE_BIN/postgres" "$PGRUST_NATIVE_BIN/psql"
+
 # --- Standard fixture -------------------------------------------------------
 
 BASE_ROOT="$TMPROOT/fixtures"
@@ -504,7 +674,7 @@ expect_fail_rc_substr target-time-lsn-exclusive 2 "mutually exclusive"
 run_std --target-lsn not-an-lsn
 expect_fail_rc_substr invalid-target-lsn 2 "--target-lsn must look like X/Y"
 run_std --mode pgrust
-expect_fail_rc_substr mode-pgrust-gated 2 "pgrust self-PITR is not"
+expect_fail_rc_substr mode-pgrust-gated 3 "pgrust self-PITR is not"
 run_std --mode bogus
 expect_fail_rc_substr invalid-mode 2 "--mode must be native"
 run_std --expect-rows badspec
@@ -997,6 +1167,235 @@ OUT_MD="$TMPROOT/alias-output.md"
 run_std --verify-only --output "$OUT_MD"
 expect_ok output-alias-markdown
 assert_file_contains output-alias-content "$OUT_MD" "# PITR cadence verification report"
+
+# --- Experimental gated pgrust self-PITR cadence ----------------------------
+
+run_pgrust() {
+    local bak=$1 wal=$2
+    shift 2
+    run_cmd bash "$CADENCE" --mode pgrust --experimental-pgrust-pitr \
+        --pgrust-bin "$PGRUST_BIN" --backup-dir "$bak" --wal-archive-dir "$wal" \
+        --pg-bin "$PG_BIN" --now-epoch "$NOW_EPOCH" "$@"
+}
+
+new_pgrust_case() {
+    CASE_SEQ=$((CASE_SEQ + 1))
+    CASE_DIR="$TMPROOT/cases/p$CASE_SEQ"
+    mkdir -p "$CASE_DIR/backups"
+    make_pgrust_backup "$CASE_DIR/backups/b1"
+    make_wal "$CASE_DIR/wal" $((FIXED_EPOCH + 50)) "$SEG2" "$SEG3"
+}
+
+# Help/gate/validation.
+run_cmd bash "$CADENCE" --help
+expect_ok help-pgrust
+case "$LAST_OUT" in
+    *--experimental-pgrust-pitr*--pgrust-bin*--pgrust-sharedir*--require-library-extensions*) pass help-pgrust-options ;;
+    *) fail help-pgrust-options "help output missing pgrust options" "$LAST_OUT" ;;
+esac
+run_std --experimental-pgrust-pitr
+expect_fail_rc_substr experimental-flag-native-rejected 2 "requires --mode pgrust"
+run_std --require-library-extensions
+expect_fail_rc_substr require-library-native-rejected 2 "requires --mode pgrust"
+run_std --mode pgrust --experimental-pgrust-pitr
+expect_fail_rc_substr pgrust-mode-requires-bin 2 "--mode pgrust requires --pgrust-bin"
+
+new_pgrust_case
+PG_CASE="$CASE_DIR"
+run_cmd bash "$CADENCE" --mode pgrust --experimental-pgrust-pitr \
+    --pgrust-bin "$TMPROOT/no-such-pgrust" --backup-dir "$PG_CASE/backups" \
+    --wal-archive-dir "$PG_CASE/wal" --pg-bin "$PG_BIN" --now-epoch "$NOW_EPOCH" --verify-only
+expect_fail_rc_substr pgrust-artifact-missing 1 "pgrust artifact directory does not exist"
+run_cmd bash "$CADENCE" --mode pgrust --experimental-pgrust-pitr \
+    --pgrust-bin "$PGRUST_NATIVE_BIN" --backup-dir "$PG_CASE/backups" \
+    --wal-archive-dir "$PG_CASE/wal" --pg-bin "$PG_BIN" --now-epoch "$NOW_EPOCH" --verify-only
+expect_fail_rc_substr pgrust-artifact-native-mismatch 1 "must report pgrust"
+run_cmd bash "$CADENCE" --mode pgrust --experimental-pgrust-pitr \
+    --pgrust-bin "$PGRUST_NOSHARE_BIN" --backup-dir "$PG_CASE/backups" \
+    --wal-archive-dir "$PG_CASE/wal" --pg-bin "$PG_BIN" --now-epoch "$NOW_EPOCH" --verify-only
+expect_fail_rc_substr pgrust-artifact-share-missing 1 "pgrust share tree does not exist"
+run_cmd bash "$CADENCE" --mode pgrust --experimental-pgrust-pitr \
+    --pgrust-bin "$PGRUST_NOLIB_BIN" --backup-dir "$PG_CASE/backups" \
+    --wal-archive-dir "$PG_CASE/wal" --pg-bin "$PG_BIN" --now-epoch "$NOW_EPOCH" \
+    --verify-only --require-library-extensions
+expect_fail_rc_substr pgrust-library-extensions-missing 1 "required library-backed extension control missing/empty"
+
+# Dry-run/check writes nothing and prints the gated plan.
+PG_DRY_JSON="$TMPROOT/pg-dry.json"
+PG_DRY_HIST="$TMPROOT/pg-dry.jsonl"
+PG_DRY_WORK="$TMPROOT/pg-dry-work"
+run_pgrust "$PG_CASE/backups" "$PG_CASE/wal" --dry-run --verify-only \
+    --report-json "$PG_DRY_JSON" --history-file "$PG_DRY_HIST" --work-dir "$PG_DRY_WORK"
+expect_ok pgrust-dry-run-pass
+case "$LAST_OUT" in
+    *PITR_CADENCE_PLAN_OK*mode=dry-run*flavor=pgrust*experimental=true*production_supported=false*walgen_stamps=1*) pass pgrust-dry-run-plan ;;
+    *) fail pgrust-dry-run-plan "missing pgrust gated plan marker" "$LAST_OUT" ;;
+esac
+assert_no_path pgrust-dry-run-no-writes "$PG_DRY_JSON" "$PG_DRY_HIST" "$PG_DRY_WORK"
+run_pgrust "$PG_CASE/backups" "$PG_CASE/wal" --dry-run --target-time "2026-12-23 12:00:30+00" --verify-sql "SELECT true"
+expect_ok pgrust-full-dry-run
+case "$LAST_OUT" in
+    *"pitr_drill.sh --offline --experimental-pgrust --source-flavor pgrust --target-flavor pgrust"*) pass pgrust-full-dry-run-plan ;;
+    *) fail pgrust-full-dry-run-plan "missing pgrust self-restore plan line" "$LAST_OUT" ;;
+esac
+
+# Verify-only report/history schema and 0600 modes.
+new_pgrust_case
+PG_CASE="$CASE_DIR"
+make_pgrc_part "$PG_CASE/wal/${SEG2}.00000028.pgrc" valid
+set_mtime "$PG_CASE/wal" $((FIXED_EPOCH + 50))
+PG_REPORT="$TMPROOT/pgrust-verify.json"
+PG_MD="$TMPROOT/pgrust-verify.md"
+PG_HIST="$TMPROOT/pgrust-verify.jsonl"
+run_cmd bash "$CADENCE" --mode pgrust --experimental-pgrust-pitr \
+    --pgrust-bin "$PGRUST_BIN" --backup-dir "$PG_CASE/backups" \
+    --wal-archive-dir "$PG_CASE/wal" --pg-bin "$PG_BIN" --now-epoch "$NOW_EPOCH" \
+    --verify-only --require-library-extensions \
+    --report-json "$PG_REPORT" --report-markdown "$PG_MD" --history-file "$PG_HIST"
+expect_ok pgrust-verify-only-pass
+assert_mode_600 pgrust-verify-report-mode "$PG_REPORT"
+assert_mode_600 pgrust-verify-md-mode "$PG_MD"
+assert_mode_600 pgrust-verify-history-mode "$PG_HIST"
+assert_file_contains pgrust-verify-md-experimental "$PG_MD" "**Experimental:** true"
+assert_file_contains pgrust-verify-md-not-production "$PG_MD" "Experimental and **not production PITR evidence**"
+assert_file_contains pgrust-verify-history-flavor "$PG_HIST" '"flavor":"pgrust"'
+assert_file_contains pgrust-verify-history-experimental "$PG_HIST" '"experimental":true'
+assert_file_contains pgrust-verify-history-production "$PG_HIST" '"production_supported":false'
+assert_file_contains pgrust-verify-history-walgen "$PG_HIST" '"walgen_stamps":1'
+json_check pgrust-verify-fields "$PG_REPORT" 'd["schema"] == "pgrust-pitr-cadence-report-v1" and d["status"] == "PASS" and d["mode"] == "verify-only" and d["flavor"] == "pgrust" and d["cadence_mode"] == "pgrust" and d["requested_mode"] == "pgrust" and d["experimental"] is True and d["production_supported"] is False and d["gate"]["required_flag"] == "--experimental-pgrust-pitr" and d["gate"]["acknowledged"] is True and d["gate"]["requirements"] and d["pgrust"]["mode"] == "pgrust" and d["pgrust"]["enabled"] is True and d["pgrust"]["experimental"] is True and d["pgrust"]["production_supported"] is False and d["pgrust"]["artifact_valid"] is True and d["pgrust"]["require_library_extensions"] is True and d["pgrust"]["library_extensions"] == ["pgcrypto", "hstore", "uuid-ossp"] and d["pgrust"]["walgen_required"] is True and d["pgrust"]["walgen_stamps"] == 1 and d["pgrust"]["walgen_manifest_dirs"] == 1 and d["pgrust"]["walgen_stamped_dirs"] == 1 and len(d["pgrust"]["walgen_files"]) == 1 and d["pgrust"]["walgen_sha256"] and d["pgrust"]["pgrc_archive_parts"] == 1 and d["pgrust"]["pgrc_archive_bytes"] == 256 and d["pgrust"]["pgrc_parts_sha256"] and d["wal_archive"]["pgrc_part_count"] == 1 and d["wal_archive"]["pgrc_part_bytes"] == 256 and d["wal_archive"]["pgrc_part_files"] == ["000000010000000000000002.00000028.pgrc"] and d["drill"]["performed"] is False'
+# Native report stays non-experimental / production supported.
+NATIVE_PROD_JSON="$TMPROOT/native-prod.json"
+run_std --verify-only --report-json "$NATIVE_PROD_JSON"
+expect_ok native-report-production-fields
+json_check native-report-production "$NATIVE_PROD_JSON" 'd["experimental"] is False and d["production_supported"] is True and d["flavor"] == "native" and d["pgrust"]["enabled"] is False and d["pgrust"]["production_supported"] is True and d["pgrust"]["walgen_stamps"] == 0'
+
+# WALGEN fail-closed negatives.
+new_case
+run_pgrust "$CASE_DIR/backups" "$CASE_DIR/wal" --verify-only
+expect_fail_rc_substr pgrust-no-walgen 1 "no WALGEN generation stamps"
+
+new_pgrust_case
+rm "$CASE_DIR/backups/b1/base/5/pgrc_16384/WALGEN"
+run_pgrust "$CASE_DIR/backups" "$CASE_DIR/wal" --verify-only
+expect_fail_rc_substr pgrust-missing-walgen-stamped 1 "missing WALGEN generation stamp"
+
+new_pgrust_case
+printf 'pgrc-walgen 1\n3\n' > "$CASE_DIR/backups/b1/base/5/pgrc_16384/WALGEN"
+run_pgrust "$CASE_DIR/backups" "$CASE_DIR/wal" --verify-only
+expect_fail_rc_substr pgrust-corrupt-walgen 1 "WALGEN stamp is corrupt/truncated"
+
+new_pgrust_case
+printf 'pgrc-walgen 1\n2 100\n3 999\n' > "$CASE_DIR/backups/b1/base/5/pgrc_16384/WALGEN"
+run_pgrust "$CASE_DIR/backups" "$CASE_DIR/wal" --verify-only
+expect_fail_rc_substr pgrust-walgen-manifest-mismatch 1 "does not match any pgrc manifest"
+
+new_pgrust_case
+: > "$CASE_DIR/backups/b1/base/5/pgrc_16384/WALGEN.tmp"
+run_pgrust "$CASE_DIR/backups" "$CASE_DIR/wal" --verify-only
+expect_fail_rc_substr pgrust-walgen-tmp-leftover 1 "WALGEN.tmp"
+
+new_pgrust_case
+printf 'NOPE' | dd of="$CASE_DIR/backups/b1/base/5/pgrc_16384/manifest-3.pgrcm" bs=1 seek=40 conv=notrunc 2>/dev/null
+run_pgrust "$CASE_DIR/backups" "$CASE_DIR/wal" --verify-only
+expect_fail_rc_substr pgrust-manifest-magic-corrupt 1 "manifest magic is not PRCM"
+
+# .pgrc archive part fail-closed negatives.
+new_pgrust_case
+make_pgrc_part "$CASE_DIR/wal/${SEG2}.00000028.pgrc" badmagic
+set_mtime "$CASE_DIR/wal" $((FIXED_EPOCH + 50))
+run_pgrust "$CASE_DIR/backups" "$CASE_DIR/wal" --verify-only
+expect_fail_rc_substr pgrust-pgrc-badmagic 1 "corrupt/truncated"
+
+new_pgrust_case
+make_pgrc_part "$CASE_DIR/wal/${SEG2}.00000028.pgrc" truncated
+set_mtime "$CASE_DIR/wal" $((FIXED_EPOCH + 50))
+run_pgrust "$CASE_DIR/backups" "$CASE_DIR/wal" --verify-only
+expect_fail_rc_substr pgrust-pgrc-truncated 1 "corrupt/truncated"
+
+new_pgrust_case
+make_pgrc_part "$CASE_DIR/wal/${SEG4}.00000028.pgrc" valid
+set_mtime "$CASE_DIR/wal" $((FIXED_EPOCH + 50))
+run_pgrust "$CASE_DIR/backups" "$CASE_DIR/wal" --verify-only
+expect_fail_rc_substr pgrust-pgrc-missing-segment 1 "references WAL segment '$SEG4' missing"
+
+# Tar pgrust basebackup is rejected closed.
+PGRUST_TAR="$TMPROOT/pgrust-tar"
+make_backup "$PGRUST_TAR" tar
+run_pgrust "$PGRUST_TAR" "$STD_WAL" --verify-only
+expect_fail_rc_substr pgrust-tar-rejected 1 "requires a plain-format basebackup for WALGEN"
+
+# Full experimental offline pgrust self-restore drill + reports/history.
+new_pgrust_case
+DRILL_PG="$CASE_DIR"
+make_pgrc_part "$DRILL_PG/wal/${SEG2}.00000028.pgrc" valid
+set_mtime "$DRILL_PG/wal" $((FIXED_EPOCH + 50))
+PG_DRILL_WORK="$DRILL_PG/work"
+PG_DRILL_JSON="$DRILL_PG/report.json"
+PG_DRILL_MD="$DRILL_PG/report.md"
+PG_DRILL_HIST="$DRILL_PG/history.jsonl"
+printf '%s\n' '{"schema":"pre-existing","note":"preserve-pgrust"}' > "$PG_DRILL_HIST"
+run_cmd bash "$CADENCE" --mode pgrust --experimental-pgrust-pitr \
+    --pgrust-bin "$PGRUST_BIN" --backup-dir "$DRILL_PG/backups" \
+    --wal-archive-dir "$DRILL_PG/wal" --pg-bin "$PG_BIN" --now-epoch "$NOW_EPOCH" \
+    --target-time "2026-12-23 12:00:30+00" \
+    --table public.items --expect-rows public.items=2 \
+    --expect-checksum public.items=0123456789abcdef0123456789abcdef \
+    --verify-sql "SELECT count(*) = 1 FROM public.items" --verify-sql "SELECT true" \
+    --work-dir "$PG_DRILL_WORK" --report-json "$PG_DRILL_JSON" \
+    --report-markdown "$PG_DRILL_MD" --history-file "$PG_DRILL_HIST"
+expect_ok pgrust-full-drill-pass
+assert_file_contains pgrust-full-drill-log-marker "$PG_DRILL_WORK/pitr_drill.log" "PITR_DRILL_OK source_flavor=pgrust target_flavor=pgrust"
+assert_file_contains pgrust-full-drill-log-offline "$PG_DRILL_WORK/pitr_drill.log" "offline=1"
+assert_file_contains pgrust-full-drill-log-target "$PG_DRILL_WORK/pitr_drill.log" "target_flavor=pgrust"
+assert_file_contains pgrust-full-drill-log-not-production "$PG_DRILL_WORK/pitr_drill.log" "not production-validated"
+assert_file_contains pgrust-full-drill-md-not-production "$PG_DRILL_MD" "Experimental and **not production PITR evidence**"
+if [ -n "$(find "$PG_DRILL_WORK/tmp" -mindepth 1 -print 2>/dev/null)" ]; then
+    fail pgrust-full-drill-temp-clean "work tmp not clean" "$(find "$PG_DRILL_WORK/tmp" -print)"
+fi
+pass pgrust-full-drill-temp-clean
+assert_mode_600 pgrust-full-drill-report-mode "$PG_DRILL_JSON"
+assert_mode_600 pgrust-full-drill-md-mode "$PG_DRILL_MD"
+assert_mode_600 pgrust-full-drill-history-mode "$PG_DRILL_HIST"
+json_check pgrust-full-drill-fields "$PG_DRILL_JSON" 'd["status"] == "PASS" and d["mode"] == "full" and d["flavor"] == "pgrust" and d["experimental"] is True and d["production_supported"] is False and d["drill"]["requested"] is True and d["drill"]["performed"] is True and d["drill"]["verified"] is True and d["drill"]["target_mode"] == "time" and d["drill"]["rto_seconds"] is not None and d["drill"]["recovery_seconds"] is not None and d["drill"]["temp_clean"] is True and d["drill"]["exit_code"] == 0 and d["pgrust"]["walgen_stamps"] == 1 and d["pgrust"]["pgrc_archive_parts"] == 1 and d["wal_archive"]["pgrc_part_count"] == 1 and d["checks"] and any(c["name"] == "pgrust-walgen-loader" and c["status"] == "PASS" for c in d["checks"])'
+if ! python3 - "$PG_DRILL_HIST" <<'PYCHECK'
+import json, sys
+lines = [ln for ln in open(sys.argv[1], encoding="utf-8").read().splitlines() if ln.strip()]
+assert len(lines) == 2, lines
+assert lines[0] == '{"schema":"pre-existing","note":"preserve-pgrust"}'
+rec = json.loads(lines[1])
+assert rec["schema"] == "pgrust-pitr-cadence-history-v1"
+assert rec["status"] == "PASS" and rec["flavor"] == "pgrust" and rec["cadence_mode"] == "pgrust"
+assert rec["experimental"] is True and rec["production_supported"] is False
+assert rec["gate_acknowledged"] is True and rec["walgen_stamps"] == 1
+assert rec["pgrc_archive_parts"] == 1 and rec["drill_verified"] is True
+PYCHECK
+then
+    fail pgrust-full-drill-history-lines "pgrust history preserve/fields invalid" "$(cat "$PG_DRILL_HIST")"
+fi
+pass pgrust-full-drill-history-lines
+
+# Full pgrust drill failure records FAIL honestly.
+PG_FAIL_JSON="$DRILL_PG/fail.json"
+PG_FAIL_HIST="$DRILL_PG/fail-history.jsonl"
+PG_FAIL_WORK="$DRILL_PG/work-fail"
+run_cmd bash "$CADENCE" --mode pgrust --experimental-pgrust-pitr \
+    --pgrust-bin "$PGRUST_BIN" --backup-dir "$DRILL_PG/backups" \
+    --wal-archive-dir "$DRILL_PG/wal" --pg-bin "$PG_BIN" --now-epoch "$NOW_EPOCH" \
+    --target-time "2026-12-23 12:00:30+00" --verify-sql "SELECT false" \
+    --work-dir "$PG_FAIL_WORK" --report-json "$PG_FAIL_JSON" --history-file "$PG_FAIL_HIST"
+expect_fail_rc_substr pgrust-full-drill-assertion-fail 1 "PITR_DRILL_OK"
+json_check pgrust-full-drill-fail-report "$PG_FAIL_JSON" 'd["status"] == "FAIL" and d["exit_code"] == 1 and d["flavor"] == "pgrust" and d["experimental"] is True and d["production_supported"] is False and d["drill"]["performed"] is True and d["drill"]["verified"] is False and d["errors"]'
+assert_file_contains pgrust-full-drill-fail-history "$PG_FAIL_HIST" '"status":"FAIL"'
+assert_file_contains pgrust-full-drill-fail-history-exp "$PG_FAIL_HIST" '"experimental":true'
+
+# Generic and LSN targets also work in gated pgrust cadence.
+run_cmd bash "$CADENCE" --mode pgrust --experimental-pgrust-pitr \
+    --pgrust-bin "$PGRUST_BIN" --backup-dir "$DRILL_PG/backups" \
+    --wal-archive-dir "$DRILL_PG/wal" --pg-bin "$PG_BIN" --now-epoch "$NOW_EPOCH" \
+    --target-lsn 0/3000120 --work-dir "$DRILL_PG/work-lsn" \
+    --report-json "$DRILL_PG/lsn.json"
+expect_ok pgrust-full-drill-lsn-pass
+json_check pgrust-full-drill-lsn-fields "$DRILL_PG/lsn.json" 'd["drill"]["target_mode"] == "lsn" and d["drill"]["target_lsn"] == "0/3000120" and d["drill"]["verification_mode"] == "generic" and d["drill"]["verified"] is True'
 
 printf '%s: %s passed, %s failed\n' "$SCRIPT_NAME" "$PASS_COUNT" "$FAIL_COUNT"
 exit 0
