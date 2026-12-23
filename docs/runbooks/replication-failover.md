@@ -199,10 +199,14 @@ standbys are lost commits can block indefinitely (PostgreSQL semantics; see
   no fencing, automatic failover, leader election, or quorum manager. Commits
   with `synchronous_commit=on/remote_write/remote_apply` **can block
   indefinitely** if the configured sync standbys die/disconnect (C/PostgreSQL
-  semantics; `statement_timeout` is disabled before commit, so cancel with
+  semantics; `statement_timeout` is disabled before normal commit
+  (`finish_xact_command`), so cancel with
   `pg_cancel_backend`/connection termination or explicitly alter/reset
   `synchronous_standby_names` and reload to wake waiters, which commits those
-  waiters locally with reduced durability). A standby cloned from a primary
+  waiters locally with reduced durability; for `COMMIT PREPARED`/
+  `ROLLBACK PREPARED` the portal keeps the statement timer armed, so a
+  timeout emits the C WARNING and completes locally rather than raising
+  ERROR — see replication-live-results W186 for the verified PG18.7 matrix). A standby cloned from a primary
   that had `synchronous_standby_names` in its config inherits that setting:
   after promotion, clear it (`ALTER SYSTEM SET synchronous_standby_names = ''`
   or edit the config + reload) before writing, or new sync commits wait for
@@ -769,6 +773,21 @@ Operational rules:
   `canceling wait for synchronous replication due to user request`, commits
   locally, and may or may not reach the standby; check the warning rather than
   assuming synchronous durability.
+- **SyncRep wait timeout/interrupt semantics (W186):** `statement_timeout` is
+  disabled before a normal commit (`finish_xact_command`, C behavior), so it
+  cannot bound a normal synchronous commit wait — use
+  `pg_cancel_backend`/`pg_terminate_backend`/client timeout or clear
+  `synchronous_standby_names` and reload. For `COMMIT PREPARED`/
+  `ROLLBACK PREPARED` the statement timer remains armed through portal
+  execution, so it can fire during the SyncRep wait: PostgreSQL/pgrust emit
+  WARNING `canceling wait for synchronous replication due to user request`
+  and complete the prepared transaction locally (already-flushed local
+  commit; not an ERROR abort). W186 fixed a pgrust lost timeout wakeup where
+  a timeout posted before `ResetLatch` could hang the wait (repro:
+  `COMMIT PREPARED` on a large prepared txn with `statement_timeout=1ms`);
+  keep watch-queue cleanup (`SyncRepCancelWait`) and compare against native
+  PG18.7 with the matrix in `docs/production/replication-live-results.md`
+  (W186).
 - After promoting a pgrust/native standby that inherited
   `synchronous_standby_names`, clear it and reload before new writes;
   `pg_stat_replication` should be empty (except any intentionally connected

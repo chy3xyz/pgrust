@@ -2035,6 +2035,78 @@ autonomous continuous reconciliation/automatic rejoin, no multi-failover long
 soak, no power-loss/fsync faults. pgrust promotion/failover remains
 gated/experimental; native PostgreSQL 18 remains the source of truth.
 
+## W186 — SyncRep wait timeout/interrupt handling fix (2026-12-24)
+
+Date: 2026-12-24. Host: macOS arm64 + OrbStack Docker 29.8.2 (linux/arm64).
+Worktree branch `swarm/w186-syncrep-timeout` based on main `053db1289d`;
+fresh Linux arm64 `main_main/full` dist build from this worktree (`postgres`
+SHA-256 `c574af7fa7787aecd9fd0c0925f58c4c7847d279526d27240fb7148b007d99e7`,
+`initdb` `d7344798b67808588deb50d8ec556370f4647908d31a4d891f13079e7bec1bb7`,
+artifact tar SHA-256 `b12554f36e31eac7dc7e67a443adfb1ad89707520bd70f551c28e49e46e97662`);
+official tools from local `postgres:18` image (`psql 18.7`). Evidence:
+`/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w186-syncrep-timeout/`.
+
+- **Bug / root cause (reproduced on old W168 artifact):** in pgrust's
+  thread model, timeout handlers run at a deferred `ProcessTimeoutInterrupt`
+  drain, while `WaitLatch`/`WaitLatchOrSocket` drained timeouts only *after*
+  the wait returned. C's SIGALRM handler runs at delivery, setting handler
+  state (e.g. `QueryCancelPending`) before the waiter's next check. If a
+  timeout post landed before the caller's `ResetLatch()`, the reset cleared
+  the only latch wake; `SyncRepWaitForLSN` then parked in
+  `WaitLatch(..., WL_LATCH_SET|WL_POSTMASTER_DEATH, -1)` without running the
+  timeout handler until an unrelated wake. This is exposed by
+  `COMMIT PREPARED`/`ROLLBACK PREPARED`: unlike normal `finish_xact_command`,
+  portal execution keeps `statement_timeout` armed through
+  `FinishPreparedTransaction` (interrupts held), and a timeout firing while
+  processing a large prepared transaction (8000 savepoints, timeout 1ms)
+  before the SyncRep wait entry could hang until the standby resumed or an
+  external cancel. Old artifact: 1/8 runs hung with client `timeout 3`
+  rc=124 / elapsed 2003ms, `waiters=1`, row absent, prepared txn left; native
+  PG18.7 warns and completes locally in ~11ms. Fix:
+  `WaitLatch`/`WaitLatchOrSocket` now drain pending timeout interrupts (then
+  thread signals, so `StatementTimeoutHandler`'s self-SIGINT is delivered
+  before parking) at entry; `SyncRepWaitForLSN` also best-effort
+  `SyncRepCancelWait`-unlinks on any `WaitLatch`/handler error so no queued
+  PGPROC can remain in `SyncRepQueue`. Added Rust regression test
+  `latch::tests::wait_latch_drains_timeout_delivered_before_reset_latch`
+  (also covers `WaitLatchOrSocket` entry drain).
+
+- **C vs pgrust behavior matrix (verified against native PostgreSQL 18.7 in
+  `postgres:18 --network none`, same SQL with sync standby `s1` stopped):**
+
+  | Scenario (sync standby down) | Native PG18.7 | pgrust before W186 | pgrust after W186 |
+  |---|---|---|---|
+  | Normal `INSERT` with `statement_timeout=500ms`, `synchronous_commit=on` | Timeout ignored (disabled before `CommitTransactionCommand`); blocks on `SyncRep` >1.2s, commits after release | Same (matches C) | Same |
+  | `pg_cancel_backend` on waiter | WARNING `canceling wait for synchronous replication due to user request` + local `INSERT 0 1`; row replicated after release | Same (~26ms) | Same (~5-6ms) |
+  | `pg_terminate_backend` on waiter | WARNING `canceling the wait ... administrator command` + connection lost; row committed locally, backend gone | Same (~9ms) | Same (~5-7ms) |
+  | Client disconnect while waiting | Backend stays `wait_event=SyncRep`; commits locally/replicates after release | Same | Same |
+  | `COMMIT PREPARED` with `statement_timeout=500ms` | Timeout armed; WARNING user request + local `COMMIT PREPARED`, prepared state consumed; replicates after release (~512ms) | Same (~509ms) | Same (~508ms) |
+  | Large `COMMIT PREPARED` (8000 savepoints) `statement_timeout=1ms` (fires before wait entry) | WARNING user request + local `COMMIT PREPARED` (~11ms) | **Hangs** until client/wake (1/8 runs rc=124, waiter queued, prepared left) | WARNING + local `COMMIT PREPARED`, 8/8 (~5-10ms), `waiters=0`, `prepared_left=0` |
+  | `statement_timeout=0` (disabled) + sync commit | Blocks until cancel; cancel warning then local commit | Same | Same |
+
+  All rows committed in the fixed/native matrix: primary=standby checksum
+  `7:c7c1a24dd67927e4f4d201563fad0fb4` (rows `1..7`); `waiters_final=0`,
+  `prepared_final=0`. No silent sync ack: a canceled/terminated/timed-out
+  wait emits the C WARNING, commits only locally, and the row reaches the
+  standby only after resume; normal sync commits still wait for standby
+  flush/release (RPO=0 acked invariant unchanged).
+- **Commands / logs** (all under
+  `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w186-syncrep-timeout/`):
+  `logs/build.log` (BUILD_RC=0), `logs/native-matrix-v2.log`,
+  `logs/pgrust-matrix-oldart-v2.log`, `logs/pgrust-matrix-fixed.log`,
+  `logs/pgrust-timeout-wakeup-oldart-8x.log`,
+  `logs/pgrust-timeout-wakeup-fixed-8x.log`; scripts in `scripts/`; fresh
+  artifact in `artifact/`. Cargo tests: `cargo test -p latch -p syncrep
+  --lib --locked` 27 + 10 passed; `cargo check -p main_main --locked
+  --offline` passed; `scripts/ci/verify-all.sh --lane security-ratchet`
+  passed (also doc-paths/script-lint/script-dry-runs checked).
+- **Remaining HA gaps:** no production HA/fencing/quorum/failover; this
+  confirms pgrust matches C SyncRep interrupt/timeout semantics (including
+  that `statement_timeout` cannot bound a normal sync commit — use
+  `pg_cancel_backend`/`pg_terminate_backend`/connection close or clear
+  `synchronous_standby_names`), single-host Linux arm64 evidence only, no
+  x86_64/release/hosted CI or multi-host network partition/soak.
+
 ## Related documents
 
 - `docs/runbooks/replication-failover.md`

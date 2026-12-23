@@ -324,60 +324,80 @@ pub fn SyncRepWaitForLSN(lsn: XLogRecPtr, commit: bool) -> PgResult<()> {
     }
 
     // Wait for the specified LSN to be confirmed (own-latch loop).
-    loop {
-        latch::ResetLatch(init_small::globals::MyLatch().expect("SyncRepWaitForLSN: no MyLatch"));
+    //
+    // C's SIGINT/SIGALRM handlers run at delivery, so ProcDiePending /
+    // QueryCancelPending are already visible here; in the thread model the
+    // timeout and signal handlers are drained inside WaitLatch (at entry as
+    // well as after the wake), so a timeout that fired before ResetLatch is
+    // still observed immediately rather than parking until an unrelated
+    // release. Any error path (e.g. a WaitLatch drain returning a fatal
+    // signal error) must still unlink us from SyncRepQueue before returning:
+    // a stale queued PGPROC would later be woken by a walsender.
+    let wait_result: PgResult<()> = (|| {
+        loop {
+            latch::ResetLatch(
+                init_small::globals::MyLatch().expect("SyncRepWaitForLSN: no MyLatch"),
+            );
 
-        // SAFETY: [SRL] serialized by SyncRepLock
-        if unsafe { proc.syncRepState.get() } == SYNC_REP_WAIT_COMPLETE {
-            break;
+            // SAFETY: [SRL] serialized by SyncRepLock
+            if unsafe { proc.syncRepState.get() } == SYNC_REP_WAIT_COMPLETE {
+                break;
+            }
+
+            if g::ProcDiePending() {
+                // The transaction has already committed locally; we can neither
+                // ack the commit nor raise ERROR/FATAL. WARN and shut off output.
+                ereport(WARNING)
+                    .errcode(ERRCODE_ADMIN_SHUTDOWN)
+                    .errmsg(
+                        "canceling the wait for synchronous replication and terminating \
+                         connection due to administrator command",
+                    )
+                    .errdetail(
+                        "The transaction has already committed locally, but might not \
+                         have been replicated to the standby.",
+                    )
+                    .finish(loc(305, "SyncRepWaitForLSN"))?;
+                elog::config::set_where_to_send_output(types_dest::CommandDest::None);
+                SyncRepCancelWait(procno)?;
+                break;
+            }
+
+            if g::QueryCancelPending() {
+                g::ClearQueryCancelPending(); // D334: with its abort-class byte
+                ereport(WARNING)
+                    .errmsg("canceling wait for synchronous replication due to user request")
+                    .errdetail(
+                        "The transaction has already committed locally, but might not \
+                         have been replicated to the standby.",
+                    )
+                    .finish(loc(322, "SyncRepWaitForLSN"))?;
+                SyncRepCancelWait(procno)?;
+                break;
+            }
+
+            let rc = latch::WaitLatch(
+                init_small::globals::MyLatch(),
+                WL_LATCH_SET | WL_POSTMASTER_DEATH,
+                -1,
+                WAIT_EVENT_SYNC_REP,
+            )?;
+
+            if rc & WL_POSTMASTER_DEATH != 0 {
+                // All walsenders exit with the postmaster: no ack will ever come.
+                g::SetProcDiePending(true);
+                elog::config::set_where_to_send_output(types_dest::CommandDest::None);
+                SyncRepCancelWait(procno)?;
+                break;
+            }
         }
+        Ok(())
+    })();
 
-        if g::ProcDiePending() {
-            // The transaction has already committed locally; we can neither
-            // ack the commit nor raise ERROR/FATAL. WARN and shut off output.
-            ereport(WARNING)
-                .errcode(ERRCODE_ADMIN_SHUTDOWN)
-                .errmsg(
-                    "canceling the wait for synchronous replication and terminating \
-                     connection due to administrator command",
-                )
-                .errdetail(
-                    "The transaction has already committed locally, but might not \
-                     have been replicated to the standby.",
-                )
-                .finish(loc(305, "SyncRepWaitForLSN"))?;
-            elog::config::set_where_to_send_output(types_dest::CommandDest::None);
-            SyncRepCancelWait(procno)?;
-            break;
-        }
-
-        if g::QueryCancelPending() {
-            g::ClearQueryCancelPending(); // D334: with its abort-class byte
-            ereport(WARNING)
-                .errmsg("canceling wait for synchronous replication due to user request")
-                .errdetail(
-                    "The transaction has already committed locally, but might not \
-                     have been replicated to the standby.",
-                )
-                .finish(loc(322, "SyncRepWaitForLSN"))?;
-            SyncRepCancelWait(procno)?;
-            break;
-        }
-
-        let rc = latch::WaitLatch(
-            init_small::globals::MyLatch(),
-            WL_LATCH_SET | WL_POSTMASTER_DEATH,
-            -1,
-            WAIT_EVENT_SYNC_REP,
-        )?;
-
-        if rc & WL_POSTMASTER_DEATH != 0 {
-            // All walsenders exit with the postmaster: no ack will ever come.
-            g::SetProcDiePending(true);
-            elog::config::set_where_to_send_output(types_dest::CommandDest::None);
-            SyncRepCancelWait(procno)?;
-            break;
-        }
+    if wait_result.is_err() {
+        // Best-effort unlink on a WaitLatch/handler error path; normal
+        // cancellation and release already detached the node under the lock.
+        let _ = SyncRepCancelWait(procno);
     }
 
     // The walsender removed us from the queue (or we canceled). Reset state.
@@ -391,6 +411,7 @@ pub fn SyncRepWaitForLSN(lsn: XLogRecPtr, commit: bool) -> PgResult<()> {
     if guc_tables::vars::update_process_title.read() {
         ps_status_seams::set_ps_display_remove_suffix::call();
     }
+    wait_result?;
     Ok(())
 }
 

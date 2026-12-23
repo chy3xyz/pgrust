@@ -361,6 +361,7 @@ and the release/signing workflow still have no executed-run evidence here.
 | W183 | Bundled psql client TLS/sslmode/conninfo/URI support: new `secure.rs` (safe rust-openssl `SslStream`, SSLRequest/direct ALPN, CA/CRL/cert/key/SNI, verify-full host/hostaddr name checks), `conninfo.rs` (libpq keyword/URI/service/env defaults + validation), SCRAM-SHA-256-PLUS/channel binding and sslcertmode=require; 4 new TLS integration tests + 123 unit/109 integration psql tests; Linux arm64 fast-profile psql validated **45/45** against W168 pgrust arm64 TLS server and **45/45** against official PG18.7 in `postgres:18 --network none` (COPY/pipeline/\dt/\d/\c reconnect, negatives); security ratchet clean; evidence `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w183-psql-tls/`; gaps `.pgpass`, GSSAPI/require_auth/multi-host, x86_64/release |
 | W187 | Bundled psql client completeness: `.pgpass`/`passfile`/`PGPASSFILE` lookup with escapes/wildcards/0600 perms/precedence/`\c`; `-W`/server-request/`-w` prompting (pty echo-off), encrypted-key `sslpassword` prompt/fail-closed; CRL revocation live negative; `sslkeylogfile` 0600 NSS output; `\conninfo` TLS detail rows; multi-host lists/`connect_timeout`/keepalives/`target_session_attrs`; 127 unit + 116 integration psql tests; Linux arm64 fast-profile psql validated **61/61** new checks + **4/4** pty checks + W183 **45/45** against W168 pgrust arm64 TLS server and official PG18.7 in `postgres:18 --network none`; security ratchet clean; evidence `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w187-psql-client/`; gaps require_auth/requirepeer/GSSAPI/OAuth, load_balance_hosts=random, real standby live fixture, x86_64/release |
 | W184 | Systemd cgroup-v2 OOM memory-pressure + core-capture live drill on 0.4-beta arm64 artifact: private cgroupns writable delegated memory controller; MemoryMax=384M/MemorySwapMax=0 (MemoryHigh<max rejected after observing kernel throttling + pgrust warning); default 90% cancel guard rejected 512MB query in 0.67s with no OOM; forced child-generation kernel OOM (oom/oom_kill 0->1, peak 402,644,992/402,653,184) recovered via postmaster reinit in 0.92s with committed rows and no uncommitted row; fixed unit OOMPolicy=continue (default stop caused 90s TimeoutStopSec outage); forced memory.oom.group=1 whole-unit OOM restarted via systemd in 5.8s/NRestarts 0->1 with bounded cgroup + WAL recovery; file core `core.8413` mode 0600 sparse 99,483,385,856/12,120 KiB ELF removed after metadata, secret sentinel absent, pg_checksums 0 bad, healthcheck healthy, baseline restored; kernel `systemd-coredump` pipe blocked by container namespace (`core_pattern handlers not supported in namespaces`; sysctls restored/proved); new `oom_coredump_drill.sh` + 55 offline tests wired into `script-dry-runs`; evidence `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w184-oom-coredump/`; remaining real host/VM/non-privileged systemd/AppArmor/SELinux, pipe systemd-coredump, x86_64/hosted CI, HA/fencing/extension isolation/power-loss/long soak |
+| W186 | SyncRep wait timeout/interrupt lost-wakeup fix: `WaitLatch`/`WaitLatchOrSocket` drain pending timeout handlers at entry before parking (old artifact 1/8 hang on 8000-savepoint `COMMIT PREPARED` `statement_timeout=1ms` with sync standby down; fixed 8/8 ~5-10ms), `SyncRepWaitForLSN` cancel cleanup on error; native PG18.7 vs pgrust matrix (normal commit statement_timeout ignored; cancel/terminate/disconnect/2PC timeout WARNING+local commit; timeout=0 blocks; checksum `7:c7c1a24dd67927e4f4d201563fad0fb4`); 27 latch + 10 syncrep tests, fresh arm64 dist artifact `c574af7f...d99e7`, main_main check/security-ratchet/doc-paths/script gates; evidence `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w186-syncrep-timeout/`; single-host arm64 only, no x86_64/hosted CI/production HA |
 | W177 | Migration metadata closure: `logical_upgrade.sh`/`native_pg_migrate.sh` `--globals`/`--metadata` roles + DB/object owners/ACLs/comments/settings/publications live-validated both directions, secret-safe globals mode `0600`, fail-closed tablespace/slot/subscription guards; 38 offline tests; evidence `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w177-migration-metadata/` (`docs/production/upgrade-live-results.md` W177) |
 | W173 | Real v0.3.1 → v0.4 cross-version upgrade drill: built v0.3.1 `1bc8065fa9` `postgres` (SHA-256 `ca214f2a...fad1334`), live `postgres:18 --network none` preflight positive V1_MAGIC scan + read-only proof, direct v0.4 startup (legacy absent `PGRUST_FORMAT` accepted on ordinary data; v0.3 columnar refused `0A000`; pg_checksums refuses V1_MAGIC), `logical_upgrade.sh --all-databases` restored 3 DBs incl. v0.3 `pgrcolumnar` into fresh v0.4 (identical snapshots/sequences/views, new `pgrc_*` layout), failed partial-restore safety, v0.3.1 snapshot rollback, and same-format swap f1f6ea6 ↔ 43a5936 preserving marker/data; preflight legacy current-initdb WARN fix + offline tests wired into `script-dry-runs`; evidence `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w173-upgrade/` (`docs/production/upgrade-live-results.md`) |
 | W27 | Live short connection soak validation + child log-flush fix (`docs/production/soak-live-results.md`) |
@@ -976,6 +977,48 @@ offsite transport, PITR/WAL-archive cadence + RTO/RPO history, HSM/KMS/envelope
 + key rotation/AEAD, WAL/basebackup/globals encryption/offsite, production-
 scale restore timing, central history shipping/alerting, hosted/x86_64 and
 timer execution; scripts/deploy/docs only, no pgrust Rust change needed.
+
+## W186 SyncRep wait timeout/interrupt handling fix (2026-12-24)
+
+Fixed a lost-timeout wakeup in pgrust's thread model: `WaitLatch` and
+`WaitLatchOrSocket` drained timeout handlers only after the wait returned,
+while C's SIGALRM handler runs at delivery. A timeout post landing before the
+caller's `ResetLatch` had its latch cleared, letting `SyncRepWaitForLSN` park
+without running the timeout handler. Exposed by `COMMIT PREPARED`/`ROLLBACK
+PREPARED` (portal keeps `statement_timeout` armed through
+`FinishPreparedTransaction` while interrupts are held): on old W168 artifact
+an 8000-savepoint prepared transaction with `statement_timeout=1ms` and the
+sync standby stopped hung on 1/8 runs (client timeout rc=124/2003ms,
+`waiters=1`, row absent, prepared txn left, no warning); fixed 8/8 runs emit
+the C WARNING and complete locally in 5-10ms. `SyncRepWaitForLSN` also
+best-effort unlinks via `SyncRepCancelWait` on `WaitLatch`/handler errors.
+Added Rust regression test
+`latch::tests::wait_latch_drains_timeout_delivered_before_reset_latch`
+(plus `WaitLatchOrSocket` entry-drain assertion).
+
+Live native PG18.7 vs pgrust matrix in disposable `postgres:18 --network
+none` (sync standby `s1` stopped): normal sync `INSERT` with
+`statement_timeout=500ms` is ignored per C (`finish_xact_command` disables
+the timer before commit; blocks >1.2s then commits after release);
+`pg_cancel_backend` => WARNING `canceling wait for synchronous replication
+due to user request` + local `INSERT 0 1` (row reaches standby after
+release; no silent sync ack); `pg_terminate_backend` => WARNING admin
+shutdown + connection lost, row committed locally, backend gone;
+client disconnect => backend remains waiting on `SyncRep` then commits
+after release; `COMMIT PREPARED` with `statement_timeout=500ms` =>
+WARNING + local `COMMIT PREPARED` (~508-512ms, prepared state consumed);
+`statement_timeout=0` blocks until cancel. Fixed matrix all rows
+`1..7` primary=standby checksum `7:c7c1a24dd67927e4f4d201563fad0fb4`,
+`waiters_final=0`, `prepared_final=0`. Built fresh Linux arm64 dist
+`main_main/full` artifact from this worktree (`postgres` SHA-256
+`c574af7fa7787aecd9fd0c0925f58c4c7847d279526d27240fb7148b007d99e7`;
+tar `b12554f36e31eac7dc7e67a443adfb1ad89707520bd70f551c28e49e46e97662`);
+`cargo test -p latch -p syncrep --lib --locked` 27+10 passed; `cargo check
+-p main_main --locked --offline` and security-ratchet/doc-paths/script gates
+pass. Evidence `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w186-syncrep-timeout/`
+(`logs/`, `scripts/`, `artifact/`, `README.md`). Remaining: no production
+HA/fencing/quorum, single-host arm64 only, no x86_64/release/hosted CI;
+`statement_timeout` still cannot bound a normal sync commit (C semantics).
 
 ## W185 PITR/WAL-archive cadence verification + recorded PITR RTO/RPO (2026-12-24)
 

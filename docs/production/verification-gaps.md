@@ -2754,6 +2754,45 @@ reconnect behavior and the Unix-socket/plaintext paths intact.
   shipping/alerting integration, hosted CI/systemd timer firing/x86_64.
 
 
+### W186 update (2026-12-24): SyncRep wait timeout/interrupt lost-wakeup fix
+
+- **Root cause/fix:** `WaitLatch`/`WaitLatchOrSocket` drained deferred timeout
+  handlers only after returning from the wait; C's SIGALRM handler runs at
+  delivery. A timeout posted before a caller's `ResetLatch` had its latch
+  cleared, so `SyncRepWaitForLSN` could park with no handler run. Fixed by
+  draining timeout interrupts (then thread signals) at wait entry before
+  parking in `crates/backend/storage/ipc/latch/src/lib.rs`; added
+  `SyncRepWaitForLSN` best-effort `SyncRepCancelWait` cleanup on
+  `WaitLatch`/handler error in `crates/backend/replication/syncrep/src/lib.rs`
+  so a queued PGPROC cannot leak. Regression test
+  `latch::tests::wait_latch_drains_timeout_delivered_before_reset_latch`
+  (`cargo test -p latch -p syncrep --lib --locked`: 27+10 pass).
+- **Reproduction:** old W168 arm64 artifact, sync standby stopped, 8000
+  savepoint prepared transaction with `SET statement_timeout='1ms'; COMMIT
+  PREPARED`: 1/8 runs hung (`rc=124`, 2003ms, `waiters=1`, row absent,
+  `prepared_left=1`, no warning); fresh fixed arm64 dist artifact (postgres
+  SHA-256 `c574af7f...d99e7`, tar `b12554f3...e97662`) 8/8 warned + local
+  committed in 5-10ms, `waiters=0`, `prepared_left=0`.
+- **Native PG18.7 matrix (`postgres:18 --network none`):** normal sync
+  commit ignores `statement_timeout` (disabled before commit; blocks >1.2s
+  then commits after release; pgrust matches); `pg_cancel_backend` =>
+  WARNING user request + local `INSERT 0 1`; `pg_terminate_backend` =>
+  WARNING admin shutdown + connection lost, local row, backend gone; client
+  disconnect stays waiting then commits on release; `COMMIT PREPARED`
+  timeout=500ms => WARNING user request + local `COMMIT PREPARED` (~508-512ms);
+  timeout=0 blocks until cancel. Fixed matrix rows 1..7 primary=standby
+  checksum `7:c7c1a24dd67927e4f4d201563fad0fb4`, no waiters/prepared left,
+  no silent sync ack; normal acked RPO=0 wait unchanged.
+- **Validation/docs/evidence:** `cargo check -p main_main --locked --offline`
+  and security-ratchet/doc-paths/script gates pass; updated
+  `docs/runbooks/replication-failover.md`,
+  `docs/production/replication-live-results.md`, `GOALS.md`, `README.md`, and
+  this file. Evidence + commands/logs/fresh artifact under
+  `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w186-syncrep-timeout/`.
+  Remaining: single-host arm64 only, no x86_64/release/hosted CI; no
+  production HA/fencing/quorum; `statement_timeout` still not a normal sync
+  commit bound (C semantics).
+
 ## W184 cgroup-v2 OOM memory-pressure + core capture live drill (2026-12-23)
 
 Local Linux arm64 Docker drill (`ubuntu:24.04` + apt systemd 255.4,

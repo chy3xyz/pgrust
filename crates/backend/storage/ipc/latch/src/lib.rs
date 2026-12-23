@@ -291,8 +291,12 @@ pub fn WaitLatch(
         None
     };
 
-    // C's handler ran at delivery; a signal that landed before the caller's
-    // ResetLatch must run here, before parking, or its SetLatch is lost.
+    // C's handlers run at delivery: a signal or timeout that landed before
+    // the caller's ResetLatch must run here, before parking, or its SetLatch
+    // is swallowed by the reset and the wait parks forever. Timeout first:
+    // StatementTimeoutHandler sends SIGINT to this thread, which the signal
+    // drain immediately below then delivers.
+    drain_timeout_interrupt();
     drain_thread_signals()?;
 
     // Guarded like the drain seams below: pgstat wait reporting is
@@ -409,6 +413,12 @@ fn park_until_due(remaining_ms: i64) -> waiter::ParkResult {
     parked
 }
 
+// The timeout/SIGALRM rendering: C's SIGALRM handler runs at delivery and
+// sets the armed timeout's indicator/flags (e.g. StatementCancelHandler's
+// QueryCancelPending) before the waiter's next check; the thread model's
+// timer thread only posts a wake and SetLatch, so the pending timeout must be
+// drained both before parking (a post landing before ResetLatch would
+// otherwise be swallowed by the reset) and after the wake.
 fn drain_timeout_interrupt() {
     if timeout_seams::process_timeout_interrupt::is_installed() {
         timeout_seams::process_timeout_interrupt::call();
@@ -454,6 +464,9 @@ fn wait_latch_or_socket(
         timeout = -1;
     }
 
+    // The timeout/SIGALRM rendering and signal that landed before the
+    // caller's ResetLatch must run before parking (see WaitLatch).
+    drain_timeout_interrupt();
     drain_thread_signals()?;
 
     if wakeEvents & WL_LATCH_SET != 0 {

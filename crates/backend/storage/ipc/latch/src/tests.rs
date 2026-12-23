@@ -634,6 +634,76 @@ fn wait_latch_drains_signal_delivered_before_reset_latch() {
     SetMyLatch(None);
 }
 
+// The timeout/SIGALRM analog of the signal-before-ResetLatch test above: in
+// C handle_sig_alarm runs at timer delivery and its handler (e.g.
+// StatementTimeoutHandler -> StatementCancelHandler) sets QueryCancelPending
+// and SetLatch before the caller's next check. In the thread model the timer
+// thread only posts + SetLatch; if the post lands before the caller's
+// ResetLatch, the reset clears that latch and the deferred handler must run
+// at WaitLatch entry (before parking), or a SyncRep/lock/other wait loops
+// forever despite an expired statement_timeout.
+static TIMEOUT_DRAINS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static TIMEOUT_PENDING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static TIMEOUT_FLAG: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn install_timeout_drain_seam() {
+    static INSTALL: Once = Once::new();
+    INSTALL.call_once(|| {
+        timeout_seams::process_timeout_interrupt::set(|| {
+            TIMEOUT_DRAINS.fetch_add(1, SeqCst);
+            if TIMEOUT_PENDING.swap(false, SeqCst) {
+                // C's timeout handler runs before the waiter re-checks:
+                // set its own flag and wake the latch.
+                TIMEOUT_FLAG.store(true, SeqCst);
+                SetLatch(MyLatch().expect("MyLatch"));
+            }
+        });
+    });
+}
+
+#[test]
+fn wait_latch_drains_timeout_delivered_before_reset_latch() {
+    let _g = TEST_LOCK.lock().unwrap();
+    install_mock();
+    SetMyProcPid(46);
+    SetIsUnderPostmaster(false);
+    install_timeout_drain_seam();
+
+    let h = fresh_latch();
+    InitLatch(h);
+    SetMyLatch(Some(h));
+    InitializeLatchWaitSet().unwrap();
+
+    TIMEOUT_FLAG.store(false, SeqCst);
+    TIMEOUT_PENDING.store(true, SeqCst);
+    SetLatch(h);
+    ResetLatch(h);
+    assert!(!TIMEOUT_FLAG.load(SeqCst));
+    let start = std::time::Instant::now();
+    let rc = WaitLatch(Some(h), WL_LATCH_SET | WL_TIMEOUT, 2000, 0).unwrap();
+    assert_eq!(rc, WL_LATCH_SET);
+    assert!(TIMEOUT_FLAG.load(SeqCst));
+    assert!(
+        start.elapsed() < core::time::Duration::from_millis(500),
+        "pending timeout must be drained at WaitLatch entry, not after the caller timeout (took {:?})",
+        start.elapsed()
+    );
+    ResetLatch(h);
+
+    // WaitLatchOrSocket drains at entry too: the mocked wait errors before
+    // the exit drain, so only the entry drain can observe the pending timeout.
+    TIMEOUT_FLAG.store(false, SeqCst);
+    TIMEOUT_PENDING.store(true, SeqCst);
+    with_mock(|m| m.wait_result = Err(String::from("wait failed")));
+    let before = TIMEOUT_DRAINS.load(SeqCst);
+    assert!(WaitLatchOrSocket(Some(h), WL_LATCH_SET | WL_TIMEOUT, PGINVALID_SOCKET, 1, 0).is_err());
+    assert!(TIMEOUT_FLAG.load(SeqCst));
+    assert_eq!(TIMEOUT_DRAINS.load(SeqCst), before + 1);
+    with_mock(|m| m.wait_result = Ok(None));
+
+    SetMyLatch(None);
+}
+
 // audit-18.6 w2-013: C's LocalLatchData is per-process storage, so every
 // backend a max_connections up to MAX_BACKENDS admits owns a latch; the local
 // slab must scale with the configured backend count instead of refusing the
