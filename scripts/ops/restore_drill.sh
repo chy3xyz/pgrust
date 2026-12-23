@@ -25,6 +25,12 @@ PG_BIN=${PG_BIN:-}
 DUMP_FILE=""
 CHECKSUM_FILE=""
 REQUIRE_CHECKSUM=0
+PASSPHRASE_FILE=${BACKUP_ENCRYPT_PASSPHRASE_FILE:-}
+OPENSSL_BIN=${OPENSSL_BIN:-}
+IS_ENCRYPTED=0
+DECRYPT_DIR=""
+DECRYPT_FILE=""
+RESTORE_DUMP=""
 MODE=${RESTORE_DRILL_MODE:-local}
 DOCKER_IMAGE=${RESTORE_DRILL_IMAGE:-postgres:18}
 USER_DATA_DIR=""
@@ -67,7 +73,16 @@ Required:
 Dump integrity:
   --checksum-file FILE    SHA-256 file to verify (default: FILE.sha256 if it
                           exists). Format: "<64 hex>  <basename>".
-  --require-checksum      Fail if no checksum file is found.
+  --require-checksum      Fail if no checksum file is found. Required
+                          automatically for encrypted dumps.
+  --passphrase-file FILE  Decryption passphrase (first line) for encrypted
+                          dumps (<base>.dump.enc, or .meta encryption=). Also
+                          reads BACKUP_ENCRYPT_PASSPHRASE_FILE. The passphrase
+                          is never printed or passed in argv (OpenSSL reads
+                          -pass file:<path>). The ciphertext SHA-256 is
+                          verified before decryption, and the decrypted dump
+                          is written only to a private 0700 temporary directory
+                          that is removed on exit even with --keep.
 
 Target / mode:
   --mode local|docker     local (default): initdb + postgres on a non-default
@@ -247,6 +262,15 @@ while [ $# -gt 0 ]; do
             ;;
         --require-checksum)
             REQUIRE_CHECKSUM=1
+            shift
+            ;;
+        --passphrase-file)
+            need_value "$1" "$#"
+            PASSPHRASE_FILE=$2
+            shift 2
+            ;;
+        --passphrase-file=*)
+            PASSPHRASE_FILE=${1#*=}
             shift
             ;;
         --mode)
@@ -569,50 +593,6 @@ check_local_target_dir() {
     fi
 }
 
-# --- Resolve tools / preflight ---------------------------------------------
-
-if [ "$MODE" = local ]; then
-    INITDB_BIN=$(resolve_local_tool initdb)
-    POSTGRES_BIN=$(resolve_local_tool postgres)
-    PG_RESTORE_BIN=$(resolve_local_tool pg_restore)
-    PSQL_BIN=$(resolve_local_tool psql)
-    check_pg_major initdb "$INITDB_BIN"
-    check_pg_major postgres "$POSTGRES_BIN"
-    check_pg_major pg_restore "$PG_RESTORE_BIN"
-    check_pg_major psql "$PSQL_BIN"
-
-    if ! "$PG_RESTORE_BIN" --list "$DUMP_FILE" >/dev/null 2>&1; then
-        die "dump does not look like a readable pg_dump custom-format archive: $DUMP_FILE"
-    fi
-
-    if [ -n "$USER_DATA_DIR" ]; then
-        check_local_target_dir "$USER_DATA_DIR"
-    fi
-else
-    if ! command -v docker >/dev/null 2>&1; then
-        die "--mode docker requires the docker CLI on PATH"
-    fi
-    if ! docker image inspect "$DOCKER_IMAGE" >/dev/null 2>&1; then
-        die "Docker image '$DOCKER_IMAGE' is not available locally; pull it first (docker pull $DOCKER_IMAGE) or pass --docker-image. The script never pulls images automatically."
-    fi
-fi
-
-verify_dump_checksum "$DUMP_FILE"
-
-if [ "$TABLE_COUNT" -eq 0 ] && [ "$VERIFY_SQL_COUNT" -eq 0 ]; then
-    warn "no --table or --verify-sql verification supplied; only the restore exit code will be verified"
-fi
-
-if [ "$DRY_RUN" -eq 1 ]; then
-    info "dry-run: validation OK (mode=$MODE, dump=$DUMP_FILE, target_db=$TARGET_DB, tables=$TABLE_COUNT, verify_sql=$VERIFY_SQL_COUNT)"
-    if [ "$MODE" = local ]; then
-        info "dry-run: would initdb a checksummed UTF8 cluster on port $PORT and restore into disposable target"
-    else
-        info "dry-run: would start disposable container from $DOCKER_IMAGE (no published ports) and restore into target"
-    fi
-    exit 0
-fi
-
 # --- Cleanup ----------------------------------------------------------------
 
 # shellcheck disable=SC2329
@@ -641,6 +621,9 @@ cleanup() {
     local status=$?
     trap - EXIT INT TERM
     set +e
+    if [ -n "${DECRYPT_DIR:-}" ] && [ -d "$DECRYPT_DIR" ]; then
+        rm -rf -- "$DECRYPT_DIR"
+    fi
     if [ "$MODE" = local ]; then
         stop_local_server
         if [ -n "${DATA_DIR:-}" ] && [ -f "$DATA_DIR/.pgrust_restore_drill_owned" ]; then
@@ -672,6 +655,143 @@ cleanup() {
 trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
+
+# --- Resolve tools / preflight ---------------------------------------------
+
+if [ "$MODE" = local ]; then
+    INITDB_BIN=$(resolve_local_tool initdb)
+    POSTGRES_BIN=$(resolve_local_tool postgres)
+    PG_RESTORE_BIN=$(resolve_local_tool pg_restore)
+    PSQL_BIN=$(resolve_local_tool psql)
+    check_pg_major initdb "$INITDB_BIN"
+    check_pg_major postgres "$POSTGRES_BIN"
+    check_pg_major pg_restore "$PG_RESTORE_BIN"
+    check_pg_major psql "$PSQL_BIN"
+else
+    if ! command -v docker >/dev/null 2>&1; then
+        die "--mode docker requires the docker CLI on PATH"
+    fi
+    if ! docker image inspect "$DOCKER_IMAGE" >/dev/null 2>&1; then
+        die "Docker image '$DOCKER_IMAGE' is not available locally; pull it first (docker pull $DOCKER_IMAGE) or pass --docker-image. The script never pulls images automatically."
+    fi
+fi
+
+# --- Detect and decrypt encrypted dumps ------------------------------------
+
+META_FILE="${DUMP_FILE}.meta"
+META_ENCRYPTION=""
+if [ -e "$META_FILE" ]; then
+    [ -f "$META_FILE" ] || die "dump metadata path is not a regular file: $META_FILE"
+    [ -r "$META_FILE" ] || die "dump metadata file is not readable: $META_FILE"
+    META_ENCRYPTION=$(sed -n 's/^encryption=//p' "$META_FILE" | head -n 1 | tr -d '\r')
+fi
+case "$DUMP_FILE" in
+    *.enc) IS_ENCRYPTED=1 ;;
+esac
+if [ -n "$META_ENCRYPTION" ]; then
+    case "$META_ENCRYPTION" in
+        none)
+            if [ "$IS_ENCRYPTED" -eq 1 ]; then
+                die "dump filename ends in .enc but metadata says encryption=none: $META_FILE"
+            fi
+            ;;
+        openssl-aes-256-cbc)
+            IS_ENCRYPTED=1
+            ;;
+        *)
+            die "unsupported dump encryption '$META_ENCRYPTION' in $META_FILE"
+            ;;
+    esac
+fi
+if [ "$IS_ENCRYPTED" -eq 1 ] && [ -e "$META_FILE" ]; then
+    META_CIPHER=$(sed -n 's/^cipher=//p' "$META_FILE" | head -n 1 | tr -d '\r')
+    META_KDF=$(sed -n 's/^kdf=//p' "$META_FILE" | head -n 1 | tr -d '\r')
+    META_KDF_ITER=$(sed -n 's/^kdf_iter=//p' "$META_FILE" | head -n 1 | tr -d '\r')
+    META_KDF_DIGEST=$(sed -n 's/^kdf_digest=//p' "$META_FILE" | head -n 1 | tr -d '\r')
+    if [ -n "$META_CIPHER" ] && [ "$META_CIPHER" != aes-256-cbc ]; then
+        die "unsupported dump cipher '$META_CIPHER' in $META_FILE"
+    fi
+    if [ -n "$META_KDF" ] && [ "$META_KDF" != pbkdf2 ]; then
+        die "unsupported dump kdf '$META_KDF' in $META_FILE"
+    fi
+    if [ -n "$META_KDF_ITER" ] && [ "$META_KDF_ITER" != 200000 ]; then
+        die "unsupported dump kdf_iter '$META_KDF_ITER' in $META_FILE (expected 200000)"
+    fi
+    if [ -n "$META_KDF_DIGEST" ] && [ "$META_KDF_DIGEST" != sha256 ]; then
+        die "unsupported dump kdf_digest '$META_KDF_DIGEST' in $META_FILE (expected sha256)"
+    fi
+fi
+
+if [ "$IS_ENCRYPTED" -eq 1 ]; then
+    if [ -z "$PASSPHRASE_FILE" ]; then
+        die "encrypted dump requires --passphrase-file FILE or BACKUP_ENCRYPT_PASSPHRASE_FILE: $DUMP_FILE"
+    fi
+    [ -e "$PASSPHRASE_FILE" ] || die "passphrase file does not exist: $PASSPHRASE_FILE"
+    [ -f "$PASSPHRASE_FILE" ] || die "passphrase file is not a regular file: $PASSPHRASE_FILE"
+    [ -r "$PASSPHRASE_FILE" ] || die "passphrase file is not readable: $PASSPHRASE_FILE"
+    IFS= read -r PASSPHRASE_FIRST_LINE < "$PASSPHRASE_FILE" || true
+    if [ -z "${PASSPHRASE_FIRST_LINE:-}" ]; then
+        die "passphrase file first line is empty: $PASSPHRASE_FILE"
+    fi
+    unset PASSPHRASE_FIRST_LINE
+    if [ -n "$OPENSSL_BIN" ]; then
+        [ -x "$OPENSSL_BIN" ] || die "OPENSSL_BIN is not executable: $OPENSSL_BIN"
+    else
+        if ! OPENSSL_BIN=$(command -v openssl 2>/dev/null) || [ -z "$OPENSSL_BIN" ]; then
+            die "openssl not found on PATH; install OpenSSL or set OPENSSL_BIN to restore an encrypted dump"
+        fi
+    fi
+    REQUIRE_CHECKSUM=1
+elif [ -n "$PASSPHRASE_FILE" ]; then
+    warn "passphrase file supplied but dump is not encrypted; ignoring"
+fi
+
+verify_dump_checksum "$DUMP_FILE"
+
+if [ "$IS_ENCRYPTED" -eq 1 ]; then
+    DECRYPT_DIR=$(mktemp -d "${TMPDIR:-/tmp}/pgrust-restore-decrypt.XXXXXX") || die "cannot create temporary decryption directory"
+    chmod 700 "$DECRYPT_DIR" || die "cannot secure temporary decryption directory"
+    DECRYPT_FILE="$DECRYPT_DIR/decrypted.dump"
+    if ! "$OPENSSL_BIN" enc -d -aes-256-cbc -pbkdf2 -iter 200000 -md sha256 \
+            -pass "file:$PASSPHRASE_FILE" -in "$DUMP_FILE" -out "$DECRYPT_FILE" \
+            >/dev/null 2>"$DECRYPT_DIR/openssl.log"; then
+        die "failed to decrypt backup (wrong passphrase or corrupt ciphertext): $DUMP_FILE"
+    fi
+    chmod 600 "$DECRYPT_FILE" 2>/dev/null || true
+    if [ ! -s "$DECRYPT_FILE" ]; then
+        die "decrypted dump is empty: $DUMP_FILE"
+    fi
+    RESTORE_DUMP=$DECRYPT_FILE
+    info "decrypted encrypted dump in private temporary directory (ciphertext checksum OK)"
+else
+    RESTORE_DUMP=$DUMP_FILE
+fi
+
+if [ "$MODE" = local ]; then
+    if ! "$PG_RESTORE_BIN" --list "$RESTORE_DUMP" >/dev/null 2>&1; then
+        die "dump does not look like a readable pg_dump custom-format archive: $DUMP_FILE"
+    fi
+    if [ -n "$USER_DATA_DIR" ]; then
+        check_local_target_dir "$USER_DATA_DIR"
+    fi
+fi
+
+if [ "$TABLE_COUNT" -eq 0 ] && [ "$VERIFY_SQL_COUNT" -eq 0 ]; then
+    warn "no --table or --verify-sql verification supplied; only the restore exit code will be verified"
+fi
+
+if [ "$DRY_RUN" -eq 1 ]; then
+    info "dry-run: validation OK (mode=$MODE, dump=$DUMP_FILE, target_db=$TARGET_DB, tables=$TABLE_COUNT, verify_sql=$VERIFY_SQL_COUNT)"
+    if [ "$IS_ENCRYPTED" -eq 1 ]; then
+        info "dry-run: encrypted=yes (ciphertext sha256 verified before decryption)"
+    fi
+    if [ "$MODE" = local ]; then
+        info "dry-run: would initdb a checksummed UTF8 cluster on port $PORT and restore into disposable target"
+    else
+        info "dry-run: would start disposable container from $DOCKER_IMAGE (no published ports) and restore into target"
+    fi
+    exit 0
+fi
 
 # --- Connection helpers -----------------------------------------------------
 
@@ -811,19 +931,21 @@ if [ "$MODE" = local ]; then
     RESTORE_LOG="$RUN_DIR/pg_restore.log"
     if ! "$PG_RESTORE_BIN" --exit-on-error --no-owner --no-privileges --no-tablespaces \
             -w -h "$SOCKET_DIR" -p "$PORT" -U postgres -d "$TARGET_DB" \
-            "$DUMP_FILE" >"$RESTORE_LOG" 2>&1; then
+            "$RESTORE_DUMP" >"$RESTORE_LOG" 2>&1; then
         tail -n 80 "$RESTORE_LOG" >&2 || true
         die "pg_restore failed"
     fi
 else
-    if ! docker cp "$DUMP_FILE" "$CONTAINER_NAME:/tmp/restore-drill.dump" >/dev/null; then
+    if ! docker cp "$RESTORE_DUMP" "$CONTAINER_NAME:/tmp/restore-drill.dump" >/dev/null; then
         die "failed to copy dump into disposable container"
     fi
     if ! docker exec "$CONTAINER_NAME" pg_restore --exit-on-error --no-owner \
             --no-privileges --no-tablespaces -w -h 127.0.0.1 -p 5432 \
             -U postgres -d "$TARGET_DB" /tmp/restore-drill.dump >/dev/null; then
+        docker exec "$CONTAINER_NAME" rm -f /tmp/restore-drill.dump >/dev/null 2>&1 || true
         die "pg_restore failed in disposable container"
     fi
+    docker exec "$CONTAINER_NAME" rm -f /tmp/restore-drill.dump >/dev/null 2>&1 || true
 fi
 RESTORE_END=$(date +%s)
 RESTORE_SECONDS=$((RESTORE_END - RESTORE_START))
@@ -911,6 +1033,9 @@ done
 DRILL_END=$(date +%s)
 DRILL_SECONDS=$((DRILL_END - RESTORE_START))
 info "target_server=$SERVER_VERSION"
+if [ "$IS_ENCRYPTED" -eq 1 ]; then
+    info "encrypted_backup=yes (ciphertext checksum verified; plaintext temp removed on exit)"
+fi
 info "RESTORE_DRILL_OK mode=$MODE dump=$(basename "$DUMP_FILE") target_db=$TARGET_DB tables=$TABLE_COUNT verify_sql=$VERIFY_SQL_COUNT restore_seconds=$RESTORE_SECONDS total_seconds=$DRILL_SECONDS"
 
 exit 0

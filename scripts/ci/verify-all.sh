@@ -115,6 +115,10 @@ plus the local-only concurrency-models lane):
                                       scripts/ops/test_native_pg_migrate.sh
                                       (26 cases; native_pg_migrate.sh +
                                       logical_upgrade non-UTF8 refusal),
+                                      scripts/ops/test_backup_encryption.sh
+                                      (39 cases; encrypted streaming backup,
+                                      offsite replication/retention, encrypted
+                                      restore validation and negatives),
                                       scripts/soak/test_soak_long.sh
                                       (dry-run/status/collect/interrupt/report),
                                       scripts/soak/test_host_wake_guard.sh
@@ -404,6 +408,18 @@ lane_script_dry_runs() {
         exit 1
     fi
     echo "script-dry-runs: scripts/ops/test_native_pg_migrate.sh offline tests OK"
+
+    if ! out="$(bash scripts/ops/test_backup_encryption.sh 2>&1)"; then
+        printf '%s\n' "$out" >&2
+        echo "FAIL: scripts/ops/test_backup_encryption.sh failed" >&2
+        exit 1
+    fi
+    if ! grep -Eq '^test_backup_encryption.sh: [0-9]+ passed, 0 failed$' <<< "$out"; then
+        printf '%s\n' "$out" >&2
+        echo "FAIL: scripts/ops/test_backup_encryption.sh did not print its pass summary" >&2
+        exit 1
+    fi
+    echo "script-dry-runs: scripts/ops/test_backup_encryption.sh offline tests OK"
 
     if ! out="$(bash scripts/ops/test_preflight_upgrade.sh 2>&1)"; then
         printf '%s\n' "$out" >&2

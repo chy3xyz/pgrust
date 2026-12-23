@@ -22,8 +22,21 @@ KEEP=${BACKUP_KEEP:-}
 PRUNE=0
 DRY_RUN=0
 PASSWORD_FILE=""
+ENCRYPT_MODE=${BACKUP_ENCRYPT:-none}
+PASSPHRASE_FILE=${BACKUP_ENCRYPT_PASSPHRASE_FILE:-}
+OFFSITE_DIR=${BACKUP_OFFSITE_DIR:-}
+OFFSITE_KEEP=${BACKUP_OFFSITE_KEEP:-}
+OFFSITE_PRUNE=0
+OFFSITE_OUT_DIR=""
+RESOLVED_ENCRYPT=none
+OPENSSL_BIN=${OPENSSL_BIN:-}
+ENC_KDF_ITER=200000
+ENC_KDF_DIGEST=sha256
+ENCRYPT_ARG_SET=0
+PASSPHRASE_ARG_SET=0
 
 PARTIAL_FILE=""
+OFFSITE_PARTIAL_FILE=""
 
 usage() {
     cat <<'EOF'
@@ -61,23 +74,58 @@ Backup options:
   --prune                 Explicitly enable pruning; requires --keep N (or
                           BACKUP_KEEP). Pruning only considers files directly
                           inside --output-dir matching this database's
-                          timestamped .dump names, plus their .sha256/.meta
-                          sidecars. Nothing outside --output-dir is touched.
+                          timestamped .dump or .dump.enc names, plus their
+                          .sha256/.meta sidecars. Nothing outside --output-dir
+                          is touched.
   --dry-run               Validate tools, arguments, connection and output
                           directory, then exit without dumping or pruning.
   -h, --help              Show this help.
 
+Encryption (optional; plain backups remain the default):
+  --encrypt MODE          none (default), openssl-aes-256-cbc, or auto.
+                          auto resolves to openssl-aes-256-cbc when a
+                          passphrase file is configured and fails if none is.
+                          openssl-aes-256-cbc streams pg_dump -Fc through
+                          OpenSSL AES-256-CBC with salted PBKDF2-HMAC-SHA256
+                          (200000 iterations) into <base>.dump.enc; no
+                          unencrypted dump is written to disk. The .sha256 and
+                          .meta sidecars cover the ciphertext.
+  --passphrase-file FILE  Read the encryption passphrase (first line) from
+                          FILE (or BACKUP_ENCRYPT_PASSPHRASE_FILE). Required
+                          when encryption is enabled. The passphrase is never
+                          placed in argv, logs, or .meta; keep the file mode
+                          0600 and store it separately from backups. OpenSSL
+                          reads it via -pass file:<path> (only the path is in
+                          argv). OPENSSL_BIN selects the openssl binary.
+
+Offsite copy (optional):
+  --offsite-dir DIR       Copy the published dump and its .sha256/.meta
+                          sidecars into DIR (or BACKUP_OFFSITE_DIR). Each file
+                          is staged in DIR, fsynced, SHA-256 verified, then
+                          atomically renamed; an existing differing file is
+                          never overwritten. A verified replication record is
+                          appended to DIR/offsite-manifest.tsv. The offsite
+                          directory must differ from --output-dir.
+  --offsite-keep N        Keep the N newest backups for this database in
+                          --offsite-dir and prune older ones after a
+                          successful verified replication (or
+                          BACKUP_OFFSITE_KEEP). Requires --offsite-dir.
+
 Environment:
   PG_BIN, PGHOST, PGPORT, PGUSER, PGDATABASE, PGPASSWORD, PGPASSFILE,
-  BACKUP_DIR, BACKUP_COMPRESS, BACKUP_KEEP are honored.
-  The connection password is never printed. Set PGPASSFILE (mode 0600) or
-  PGPASSWORD, or use --password-file.
+  BACKUP_DIR, BACKUP_COMPRESS, BACKUP_KEEP, BACKUP_ENCRYPT,
+  BACKUP_ENCRYPT_PASSPHRASE_FILE, BACKUP_OFFSITE_DIR, BACKUP_OFFSITE_KEEP,
+  OPENSSL_BIN are honored.
+  The connection password and encryption passphrase are never printed. Set
+  PGPASSFILE (mode 0600) or PGPASSWORD, or use --password-file.
 
 Notes:
   - Requires PostgreSQL 18 pg_dump (major version mismatch is refused).
   - Dumps one database; cluster roles/globals are not included. Use official
     PostgreSQL 18 pg_dumpall --globals-only separately if needed.
   - Dump files contain sensitive data; umask 077 makes new files 0600.
+  - Encryption is passphrase-based (OpenSSL pbkdf2); it is not a substitute
+    for key management, separate key storage, or offsite transport tooling.
 EOF
 }
 
@@ -103,6 +151,9 @@ cleanup() {
     set +e
     if [ -n "${PARTIAL_FILE:-}" ] && [ -e "$PARTIAL_FILE" ]; then
         rm -f -- "$PARTIAL_FILE"
+    fi
+    if [ -n "${OFFSITE_PARTIAL_FILE:-}" ] && [ -e "$OFFSITE_PARTIAL_FILE" ]; then
+        rm -f -- "$OFFSITE_PARTIAL_FILE"
     fi
     exit "$status"
 }
@@ -194,6 +245,48 @@ while [ $# -gt 0 ]; do
             PRUNE=1
             shift
             ;;
+        --encrypt)
+            need_value "$1" "$#"
+            ENCRYPT_MODE=$2
+            ENCRYPT_ARG_SET=1
+            shift 2
+            ;;
+        --encrypt=*)
+            ENCRYPT_MODE=${1#*=}
+            ENCRYPT_ARG_SET=1
+            shift
+            ;;
+        --passphrase-file)
+            need_value "$1" "$#"
+            PASSPHRASE_FILE=$2
+            PASSPHRASE_ARG_SET=1
+            shift 2
+            ;;
+        --passphrase-file=*)
+            PASSPHRASE_FILE=${1#*=}
+            PASSPHRASE_ARG_SET=1
+            shift
+            ;;
+        --offsite-dir)
+            need_value "$1" "$#"
+            OFFSITE_DIR=$2
+            shift 2
+            ;;
+        --offsite-dir=*)
+            OFFSITE_DIR=${1#*=}
+            shift
+            ;;
+        --offsite-keep)
+            need_value "$1" "$#"
+            OFFSITE_KEEP=$2
+            OFFSITE_PRUNE=1
+            shift 2
+            ;;
+        --offsite-keep=*)
+            OFFSITE_KEEP=${1#*=}
+            OFFSITE_PRUNE=1
+            shift
+            ;;
         --dry-run|--check)
             DRY_RUN=1
             shift
@@ -253,6 +346,73 @@ fi
 
 if [ "$PRUNE" -eq 1 ] && [ -z "$KEEP" ]; then
     usage_error "--prune requires --keep N (or BACKUP_KEEP)"
+fi
+
+if [ -n "$OFFSITE_KEEP" ]; then
+    OFFSITE_PRUNE=1
+    case "$OFFSITE_KEEP" in
+        ''|*[!0-9]*) usage_error "--offsite-keep must be a positive integer" ;;
+    esac
+    if [ "$OFFSITE_KEEP" -lt 1 ]; then
+        usage_error "--offsite-keep must be >= 1"
+    fi
+fi
+
+if [ "$OFFSITE_PRUNE" -eq 1 ] && [ -z "$OFFSITE_DIR" ]; then
+    usage_error "--offsite-keep requires --offsite-dir DIR (or BACKUP_OFFSITE_DIR)"
+fi
+
+case "$ENCRYPT_MODE" in
+    none)
+        if [ "$PASSPHRASE_ARG_SET" -eq 1 ]; then
+            usage_error "--passphrase-file is only valid with --encrypt openssl-aes-256-cbc or auto"
+        fi
+        if [ -n "$PASSPHRASE_FILE" ] && [ "$ENCRYPT_ARG_SET" -eq 0 ]; then
+            usage_error "BACKUP_ENCRYPT_PASSPHRASE_FILE is set but encryption is disabled; set --encrypt openssl-aes-256-cbc or auto (or BACKUP_ENCRYPT)"
+        fi
+        RESOLVED_ENCRYPT=none
+        ;;
+    auto)
+        if [ -z "$PASSPHRASE_FILE" ]; then
+            die "--encrypt auto requires --passphrase-file FILE or BACKUP_ENCRYPT_PASSPHRASE_FILE"
+        fi
+        RESOLVED_ENCRYPT=openssl-aes-256-cbc
+        ;;
+    openssl-aes-256-cbc)
+        if [ -z "$PASSPHRASE_FILE" ]; then
+            die "--encrypt openssl-aes-256-cbc requires --passphrase-file FILE or BACKUP_ENCRYPT_PASSPHRASE_FILE"
+        fi
+        RESOLVED_ENCRYPT=openssl-aes-256-cbc
+        ;;
+    *)
+        usage_error "--encrypt must be one of: none, auto, openssl-aes-256-cbc"
+        ;;
+esac
+
+if [ "$RESOLVED_ENCRYPT" != none ]; then
+    [ -e "$PASSPHRASE_FILE" ] || die "passphrase file does not exist: $PASSPHRASE_FILE"
+    [ -f "$PASSPHRASE_FILE" ] || die "passphrase file is not a regular file: $PASSPHRASE_FILE"
+    [ -r "$PASSPHRASE_FILE" ] || die "passphrase file is not readable: $PASSPHRASE_FILE"
+    IFS= read -r PASSPHRASE_FIRST_LINE < "$PASSPHRASE_FILE" || true
+    if [ -z "${PASSPHRASE_FIRST_LINE:-}" ]; then
+        die "passphrase file first line is empty: $PASSPHRASE_FILE"
+    fi
+    unset PASSPHRASE_FIRST_LINE
+    KEY_MODE=""
+    if stat -c '%a' "$PASSPHRASE_FILE" >/dev/null 2>&1; then
+        KEY_MODE=$(stat -c '%a' "$PASSPHRASE_FILE" 2>/dev/null || true)
+    elif stat -f '%Lp' "$PASSPHRASE_FILE" >/dev/null 2>&1; then
+        KEY_MODE=$(stat -f '%Lp' "$PASSPHRASE_FILE" 2>/dev/null || true)
+    fi
+    if [ -n "$KEY_MODE" ]; then
+        case "$KEY_MODE" in
+            *00) ;;
+            *)
+                printf '%s: warning: passphrase file permissions are %s (recommended 0600): %s\n' \
+                    "$SCRIPT_NAME" "$KEY_MODE" "$PASSPHRASE_FILE" >&2
+                ;;
+        esac
+    fi
 fi
 
 if [ -n "$COMPRESS" ]; then
@@ -323,6 +483,16 @@ if [ -n "$PSQL_MAJOR" ] && [ "$PSQL_MAJOR" != "$REQUIRED_PG_MAJOR" ]; then
     die "psql major version $PSQL_MAJOR does not match PostgreSQL $REQUIRED_PG_MAJOR: $PSQL_VERSION_LINE"
 fi
 
+if [ "$RESOLVED_ENCRYPT" != none ]; then
+    if [ -n "$OPENSSL_BIN" ]; then
+        [ -x "$OPENSSL_BIN" ] || die "OPENSSL_BIN is not executable: $OPENSSL_BIN"
+    else
+        if ! OPENSSL_BIN=$(command -v openssl 2>/dev/null) || [ -z "$OPENSSL_BIN" ]; then
+            die "openssl not found on PATH; install OpenSSL or set OPENSSL_BIN, or use --encrypt none"
+        fi
+    fi
+fi
+
 # --- Prepare output directory ----------------------------------------------
 
 if [ -e "$OUTPUT_DIR" ] && [ ! -d "$OUTPUT_DIR" ]; then
@@ -346,6 +516,32 @@ fi
 
 if [ "$DRY_RUN" -eq 0 ] && [ ! -w "$OUT_DIR" ]; then
     die "output directory is not writable: $OUT_DIR"
+fi
+
+if [ -n "$OFFSITE_DIR" ]; then
+    if [ -e "$OFFSITE_DIR" ] && [ ! -d "$OFFSITE_DIR" ]; then
+        die "offsite path exists but is not a directory: $OFFSITE_DIR"
+    fi
+    if [ ! -d "$OFFSITE_DIR" ]; then
+        if [ "$DRY_RUN" -eq 1 ]; then
+            info "dry-run: would create offsite directory: $OFFSITE_DIR"
+            OFFSITE_OUT_DIR=$OFFSITE_DIR
+        else
+            mkdir -p -- "$OFFSITE_DIR" || die "cannot create offsite directory: $OFFSITE_DIR"
+            OFFSITE_OUT_DIR=$(cd "$OFFSITE_DIR" && pwd -P) || die "cannot resolve offsite directory: $OFFSITE_DIR"
+        fi
+    else
+        OFFSITE_OUT_DIR=$(cd "$OFFSITE_DIR" && pwd -P) || die "cannot resolve offsite directory: $OFFSITE_DIR"
+        if [ "$DRY_RUN" -eq 0 ] && [ ! -w "$OFFSITE_OUT_DIR" ]; then
+            die "offsite directory is not writable: $OFFSITE_OUT_DIR"
+        fi
+    fi
+    if [ "$DRY_RUN" -eq 0 ] && [ ! -w "$OFFSITE_OUT_DIR" ]; then
+        die "offsite directory is not writable: $OFFSITE_OUT_DIR"
+    fi
+    if [ "$OFFSITE_OUT_DIR" = "$OUT_DIR" ]; then
+        die "offsite directory must differ from output directory: $OFFSITE_DIR"
+    fi
 fi
 
 # --- Build connection arguments --------------------------------------------
@@ -388,10 +584,14 @@ if [ -z "$SAFE_DB" ]; then
 fi
 
 TS=$(date -u +%Y%m%dT%H%M%SZ)
-BASE="${SAFE_DB}_${TS}.dump"
+DUMP_SUFFIX=".dump"
+if [ "$RESOLVED_ENCRYPT" != none ]; then
+    DUMP_SUFFIX=".dump.enc"
+fi
+BASE="${SAFE_DB}_${TS}${DUMP_SUFFIX}"
 n=1
 while [ -e "$OUT_DIR/$BASE" ] || [ -e "$OUT_DIR/$BASE.sha256" ] || [ -e "$OUT_DIR/$BASE.meta" ]; do
-    BASE="${SAFE_DB}_${TS}_${n}.dump"
+    BASE="${SAFE_DB}_${TS}_${n}${DUMP_SUFFIX}"
     n=$((n + 1))
 done
 DUMP_PATH="$OUT_DIR/$BASE"
@@ -403,8 +603,20 @@ if [ "$DRY_RUN" -eq 1 ]; then
     if [ -n "$COMPRESS" ]; then
         info "dry-run: compression=$COMPRESS"
     fi
+    if [ "$RESOLVED_ENCRYPT" != none ]; then
+        info "dry-run: encryption=$RESOLVED_ENCRYPT cipher=aes-256-cbc kdf=pbkdf2 kdf_iter=$ENC_KDF_ITER kdf_digest=$ENC_KDF_DIGEST (streamed to ciphertext; passphrase file configured, value not printed)"
+    fi
+    if [ -n "$OFFSITE_DIR" ]; then
+        info "dry-run: would replicate verified backup ($BASE + .sha256, .meta) to offsite directory: $OFFSITE_OUT_DIR"
+        if [ "$RESOLVED_ENCRYPT" = none ]; then
+            info "dry-run: warning: offsite copy would be unencrypted (use --encrypt openssl-aes-256-cbc)"
+        fi
+    fi
     if [ "$PRUNE" -eq 1 ]; then
         info "dry-run: would keep $KEEP backup(s) for database prefix '$SAFE_DB' in $OUT_DIR and prune older ones"
+    fi
+    if [ "$OFFSITE_PRUNE" -eq 1 ]; then
+        info "dry-run: would keep $OFFSITE_KEEP backup(s) for database prefix '$SAFE_DB' in $OFFSITE_OUT_DIR and prune older ones"
     fi
     exit 0
 fi
@@ -427,18 +639,39 @@ STARTED_AT=$(date -u +%Y-%m-%dT%H:%M:%SZ)
 
 PARTIAL_FILE=$(mktemp "$OUT_DIR/.${BASE}.partial.XXXXXX") || die "cannot create temporary file in $OUT_DIR"
 
-DUMP_ARGS=(-Fc -w -f "$PARTIAL_FILE" ${CONN_ARGS[@]+"${CONN_ARGS[@]}"} -d "$DB")
-if [ -n "$COMPRESS" ]; then
-    DUMP_ARGS=(--compress="$COMPRESS" "${DUMP_ARGS[@]}")
-fi
-
-info "dumping database '$DB' to $DUMP_PATH"
-if ! "$PG_DUMP" "${DUMP_ARGS[@]}"; then
-    die "pg_dump failed; partial dump removed"
-fi
-
-if [ ! -s "$PARTIAL_FILE" ]; then
-    die "pg_dump produced an empty dump; aborting"
+if [ "$RESOLVED_ENCRYPT" = none ]; then
+    DUMP_ARGS=(-Fc -w -f "$PARTIAL_FILE" ${CONN_ARGS[@]+"${CONN_ARGS[@]}"} -d "$DB")
+    if [ -n "$COMPRESS" ]; then
+        DUMP_ARGS=(--compress="$COMPRESS" "${DUMP_ARGS[@]}")
+    fi
+    info "dumping database '$DB' to $DUMP_PATH"
+    if ! "$PG_DUMP" "${DUMP_ARGS[@]}"; then
+        die "pg_dump failed; partial dump removed"
+    fi
+    if [ ! -s "$PARTIAL_FILE" ]; then
+        die "pg_dump produced an empty dump; aborting"
+    fi
+else
+    DUMP_ARGS=(-Fc -w ${CONN_ARGS[@]+"${CONN_ARGS[@]}"} -d "$DB")
+    if [ -n "$COMPRESS" ]; then
+        DUMP_ARGS=(--compress="$COMPRESS" "${DUMP_ARGS[@]}")
+    fi
+    info "dumping database '$DB' to $DUMP_PATH (encrypted: $RESOLVED_ENCRYPT)"
+    set +e
+    "$PG_DUMP" "${DUMP_ARGS[@]}" | "$OPENSSL_BIN" enc -aes-256-cbc -salt \
+        -pbkdf2 -iter "$ENC_KDF_ITER" -md "$ENC_KDF_DIGEST" \
+        -pass "file:$PASSPHRASE_FILE" -out "$PARTIAL_FILE"
+    pipe_status=("${PIPESTATUS[@]}")
+    set -e
+    if [ "${pipe_status[0]}" -ne 0 ]; then
+        die "pg_dump failed; partial encrypted dump removed"
+    fi
+    if [ "${pipe_status[1]}" -ne 0 ]; then
+        die "encryption failed; partial encrypted dump removed"
+    fi
+    if [ ! -s "$PARTIAL_FILE" ]; then
+        die "encryption produced an empty encrypted dump; aborting"
+    fi
 fi
 
 SHA256=$(sha256_file "$PARTIAL_FILE") || die "failed to compute sha256 of dump"
@@ -480,17 +713,135 @@ DURATION=$((END_EPOCH - START_EPOCH))
     printf 'compress=%s\n' "${COMPRESS:-default}"
     printf 'dump_bytes=%s\n' "$DUMP_BYTES"
     printf 'sha256=%s\n' "$SHA256"
+    if [ "$RESOLVED_ENCRYPT" != none ]; then
+        printf 'encryption=%s\n' "$RESOLVED_ENCRYPT"
+        printf 'cipher=aes-256-cbc\n'
+        printf 'kdf=pbkdf2\n'
+        printf 'kdf_iter=%s\n' "$ENC_KDF_ITER"
+        printf 'kdf_digest=%s\n' "$ENC_KDF_DIGEST"
+        printf 'salted=yes\n'
+        printf 'plaintext_format=pg_dump-custom\n'
+    fi
 } > "$DUMP_PATH.meta" || die "cannot write metadata file"
 
 info "backup complete: $DUMP_PATH"
+if [ "$RESOLVED_ENCRYPT" != none ]; then
+    info "encryption=$RESOLVED_ENCRYPT cipher=aes-256-cbc kdf=pbkdf2 kdf_iter=$ENC_KDF_ITER kdf_digest=$ENC_KDF_DIGEST (sha256 over ciphertext)"
+fi
 info "sha256=$SHA256 bytes=$DUMP_BYTES duration=${DURATION}s"
+
+# --- Optional verified offsite replication ---------------------------------
+
+fsync_path() {
+    local path=$1
+    if command -v python3 >/dev/null 2>&1; then
+        python3 - "$path" <<'PY' || return 1
+import os
+import sys
+
+path = sys.argv[1]
+flags = os.O_RDONLY
+if hasattr(os, "O_DIRECTORY") and os.path.isdir(path):
+    flags |= os.O_DIRECTORY
+fd = os.open(path, flags)
+try:
+    os.fsync(fd)
+finally:
+    os.close(fd)
+PY
+    elif command -v sync >/dev/null 2>&1; then
+        sync >/dev/null 2>&1 || return 1
+    fi
+    return 0
+}
+
+offsite_copy_verified() {
+    local src=$1 dest=$2 expected_sha=$3 label=$4 tmp actual
+    if [ -e "$dest" ] || [ -L "$dest" ]; then
+        if [ ! -f "$dest" ] || [ -L "$dest" ]; then
+            die "refusing to overwrite non-regular offsite path: $dest"
+        fi
+        if cmp -s "$src" "$dest"; then
+            info "offsite $label already present and identical; not overwriting: $dest"
+            return 0
+        fi
+        die "refusing to overwrite existing differing offsite file: $dest"
+    fi
+    tmp=$(mktemp "$OFFSITE_OUT_DIR/.$(basename "$dest").partial.XXXXXX") || die "cannot create temporary file in offsite directory: $OFFSITE_OUT_DIR"
+    OFFSITE_PARTIAL_FILE=$tmp
+    cp -- "$src" "$tmp" || die "failed to copy $label to offsite staging file"
+    fsync_path "$tmp" || die "failed to fsync offsite staging file for $label"
+    if ! actual=$(sha256_file "$tmp"); then
+        die "failed to compute sha256 of staged offsite $label"
+    fi
+    if [ "$actual" != "$expected_sha" ]; then
+        rm -f -- "$tmp"
+        OFFSITE_PARTIAL_FILE=""
+        die "offsite $label checksum mismatch while staging: expected $expected_sha, got $actual"
+    fi
+    if [ -e "$dest" ] || [ -L "$dest" ]; then
+        if [ -f "$dest" ] && cmp -s "$src" "$dest"; then
+            rm -f -- "$tmp"
+            OFFSITE_PARTIAL_FILE=""
+            info "offsite $label already present and identical; not overwriting: $dest"
+            return 0
+        fi
+        rm -f -- "$tmp"
+        OFFSITE_PARTIAL_FILE=""
+        die "refusing to overwrite existing differing offsite file: $dest"
+    fi
+    mv -- "$tmp" "$dest" || {
+        rm -f -- "$tmp"
+        OFFSITE_PARTIAL_FILE=""
+        die "failed to publish offsite $label: $dest"
+    }
+    OFFSITE_PARTIAL_FILE=""
+    if ! actual=$(sha256_file "$dest"); then
+        die "failed to compute sha256 of offsite $label after publish"
+    fi
+    if [ "$actual" != "$expected_sha" ]; then
+        rm -f -- "$dest"
+        die "offsite $label checksum verification failed after publish: expected $expected_sha, got $actual"
+    fi
+    fsync_path "$(dirname "$dest")" || die "failed to fsync offsite directory after publishing $label"
+}
+
+if [ -n "$OFFSITE_DIR" ]; then
+    if [ "$RESOLVED_ENCRYPT" = none ]; then
+        printf '%s: warning: offsite copy is unencrypted; consider --encrypt openssl-aes-256-cbc\n' "$SCRIPT_NAME" >&2
+    fi
+    info "replicating backup to offsite directory: $OFFSITE_OUT_DIR"
+    SHA_SIDECAR_SHA=$(sha256_file "$DUMP_PATH.sha256") || die "failed to compute sha256 of checksum sidecar"
+    META_SIDECAR_SHA=$(sha256_file "$DUMP_PATH.meta") || die "failed to compute sha256 of metadata sidecar"
+    offsite_copy_verified "$DUMP_PATH" "$OFFSITE_OUT_DIR/$BASE" "$SHA256" "backup file"
+    offsite_copy_verified "$DUMP_PATH.sha256" "$OFFSITE_OUT_DIR/$BASE.sha256" "$SHA_SIDECAR_SHA" "checksum sidecar"
+    offsite_copy_verified "$DUMP_PATH.meta" "$OFFSITE_OUT_DIR/$BASE.meta" "$META_SIDECAR_SHA" "metadata sidecar"
+    if [ "$(sha256_file "$OFFSITE_OUT_DIR/$BASE")" != "$SHA256" ]; then
+        die "offsite backup checksum verification failed: $OFFSITE_OUT_DIR/$BASE"
+    fi
+    VERIFIED_AT=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+    MANIFEST="$OFFSITE_OUT_DIR/offsite-manifest.tsv"
+    if [ ! -e "$MANIFEST" ]; then
+        {
+            printf '# format=pgrust-offsite-manifest-v1\n'
+            printf '# verified_at_utc\tbackup_file\tsha256\tbytes\tencryption\tstatus\tsource_dir\n'
+        } > "$MANIFEST" || die "cannot create offsite manifest: $MANIFEST"
+    fi
+    printf '%s\t%s\t%s\t%s\t%s\tverified\t%s\n' \
+        "$VERIFIED_AT" "$BASE" "$SHA256" "$DUMP_BYTES" "$RESOLVED_ENCRYPT" "$OUT_DIR" >> "$MANIFEST" \
+        || die "cannot record offsite replication status in manifest: $MANIFEST"
+    fsync_path "$MANIFEST" || die "failed to fsync offsite manifest: $MANIFEST"
+    info "offsite copy verified: $OFFSITE_OUT_DIR/$BASE (sha256=$SHA256 bytes=$DUMP_BYTES encryption=$RESOLVED_ENCRYPT status=verified)"
+fi
 
 # --- Optional retention pruning --------------------------------------------
 
-if [ "$PRUNE" -eq 1 ]; then
-    [ -n "$KEEP" ] || die "internal error: prune enabled without keep"
-    LIST=$(find "$OUT_DIR" -maxdepth 1 -type f -name "${SAFE_DB}_*.dump" -print | LC_ALL=C sort -r) || die "failed to enumerate backups for pruning"
-    COUNT=0
+prune_backups() {
+    local dir=$1 keep=$2 label=$3
+    local list candidate base candidate_dir count=0
+    list=$(find "$dir" -maxdepth 1 -type f \
+        \( -name "${SAFE_DB}_*.dump" -o -name "${SAFE_DB}_*.dump.enc" \) \
+        -print | LC_ALL=C sort -r) || die "failed to enumerate backups for pruning in $dir"
     while IFS= read -r candidate; do
         [ -n "$candidate" ] || continue
         base=$(basename "$candidate")
@@ -499,27 +850,45 @@ if [ "$PRUNE" -eq 1 ]; then
             "${SAFE_DB}_"[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]T[0-9][0-9][0-9][0-9][0-9][0-9]Z.dump)
                 MATCH=1
                 ;;
-        esac
-        case "$base" in
             "${SAFE_DB}_"[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]T[0-9][0-9][0-9][0-9][0-9][0-9]Z_[0-9]*.dump)
+                MATCH=1
+                ;;
+            "${SAFE_DB}_"[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]T[0-9][0-9][0-9][0-9][0-9][0-9]Z.dump.enc)
+                MATCH=1
+                ;;
+            "${SAFE_DB}_"[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]T[0-9][0-9][0-9][0-9][0-9][0-9]Z_[0-9]*.dump.enc)
                 MATCH=1
                 ;;
         esac
         if [ "$MATCH" -ne 1 ]; then
             continue
         fi
-        COUNT=$((COUNT + 1))
-        if [ "$COUNT" -gt "$KEEP" ]; then
+        count=$((count + 1))
+        if [ "$count" -gt "$keep" ]; then
             candidate_dir=$(cd "$(dirname "$candidate")" && pwd -P) || die "cannot resolve candidate directory for $candidate"
-            if [ "$candidate_dir" != "$OUT_DIR" ]; then
+            if [ "$candidate_dir" != "$dir" ]; then
                 die "refusing to prune file outside backup directory: $candidate"
             fi
             rm -f -- "$candidate" "${candidate}.sha256" "${candidate}.meta" || die "failed to prune $candidate"
-            info "pruned $base"
+            if [ "$label" = local ]; then
+                info "pruned $base"
+            else
+                info "pruned $label $base"
+            fi
         fi
     done <<EOF
-$LIST
+$list
 EOF
+}
+
+if [ "$PRUNE" -eq 1 ]; then
+    [ -n "$KEEP" ] || die "internal error: prune enabled without keep"
+    prune_backups "$OUT_DIR" "$KEEP" local
+fi
+
+if [ "$OFFSITE_PRUNE" -eq 1 ]; then
+    [ -n "$OFFSITE_KEEP" ] || die "internal error: offsite prune enabled without offsite keep"
+    prune_backups "$OFFSITE_OUT_DIR" "$OFFSITE_KEEP" offsite
 fi
 
 exit 0
