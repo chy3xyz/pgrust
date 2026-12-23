@@ -1665,3 +1665,69 @@ Details: `docs/production/soak-linux-results.md` (“W133 24h Linux soak
   been disabled for this repository`); last green hosted evidence remains
   3728868c12 (CI 51198664451, QG 51198760908, Wasm 51198766958, Release
   dry-run 51198755039) and experimental-live-drills 51173102611.
+
+### Item 6 follow-up W155–W157 (2026-12-23)
+
+- **W155 WALGEN fault injection + explicit repair:** added `scripts/ops/
+  walgen_fault_shim.c` + `test_walgen_fault_shim.sh` (one-shot LD_PRELOAD
+  EIO/ENOSPC/EACCES on WALGEN tmp fsync/open, rename tmp->WALGEN, table-dir
+  fsync), `walgen_fault_repair_drill.sh` live Linux arm64 `postgres:18` **16
+  PASS stages** (fsync_tmp EIO/ENOSPC, rename EIO, fsync_dir EIO, open_tmp
+  EACCES: SQL rc2 PANIC, old stamp preserved except uncommitted gen 13 after
+  dir-fsync EIO which loader treats uncommitted and retry gen 15 replaces;
+  retries/recovery/clean restart aligned; final `pg_checksums --check
+  --wal-dir` 18 WAL generations bound/0 missing/bad/0 bad columnar; W152
+  lifecycle regression 16 PASS), 19/19 offline drill tests. Added explicit
+  offline `pg_checksums --repair-walgen --wal-dir` (`repair.rs`): stopped
+  cluster + >=1 WAL dir, plan-all-before-write, reconstruct only provable
+  missing/corrupt/stale/tampered WALGEN via tmp+fsync+rename+dir-fsync, refuses
+  WAL ahead/behind, conflicts, missing intermediate/base evidence, broken
+  CURRENT/manifest, legacy-with-records (exit 1, zero writes); live repaired
+  stamps pass `--check --wal-dir` and server reload rows=5. `pg_checksums_cli`
+  **51 CLI + 13 unit** tests pass; error-return shim only, true power-loss/
+  torn-sector hardware/VM lab and automatic repair remain open.
+- **W156 sync-rep network partition proxy + TLS cert/credential rotation:**
+  added `scripts/replication/tcp_partition_proxy.pl` (Perl core TCP proxy,
+  works `--network none`, no privileges, TLS end-to-end) and
+  `--partition-proxy` (`SIGSTOP` freeze -> sync commit blocks on SyncRep;
+  `SIGUSR1` drop -> walsender gone/sync commit blocks, old primary local row
+  511 commits while s1 in recovery `automatic_failover/fencing=false`;
+  `SIGUSR2` resume reconnect/catch-up/releases blocked row, checksum verified;
+  per-direction delay latency) and `--cert-rotation` (requires `--tls-scram`:
+  rotate CA/leaf/client trust bundle via pg_reload_conf, new serial 1001->2002
+  fingerprint/not_after, old CA rejected, established TLS session survives
+  same pid, walsenders reconnect TLSv1.3 with new cert, SCRAM passfile/password
+  rotation mode0600 old rejected/new accepted, no secret leak). Live Linux
+  arm64 `postgres:18` on W140 artifact: trust+proxy 20ms+chain+10s soak PASS
+  15 steps, proxy acked rows 500/510/511/512 checksum match, 20 commits p99
+  88.294ms/avg 49.943ms, soak 237 acked/0 errors; TLS+cert-rotation+proxy
+  50ms+chain+10s soak PASS 17 steps, rows 480/481/482, 20 commits p99
+  152.191ms/avg 115.970ms, soak 91 acked/0 errors; 60 offline tests.
+- **W157 local Linux release dry-run equivalent:** built current 43a5936828
+  Linux arm64 **dist** six-binary `main_main/full` artifact in digest-pinned
+  Debian 12 `rust@sha256:a339861...` (359 s; 876-file share); all six
+  stripped ELF64 AArch64 PIE max **GLIBC_2.34**; `build_release.sh` clean tree
+  (dirty:false) two runs byte-identical; CycloneDX 1.5 SBOM via pinned
+  cargo-cyclonedx 0.5.10 (1,046 components, 1,161 lock packages); assemble +
+  `--verify-only` + SHA256SUMS PASS; `smoke_release_tarball.sh` in `postgres:18
+  --network none --user postgres` SMOKE_OK (six binaries version/help, fresh
+  initdb, pg_controldata 1800, pg_checksums 0 bad/version1, live SQL/columnar
+  PostgreSQL 18.6 pgrust 0.4-beta build 43a5936, clean SIGINT, bounded
+  pg_waldump, root->runuser re-exec); tarball 33,784,480 B SHA-256
+  `05eceb3a...04b7d`, evidence under `w157-release/`; no release script/smoke
+  fix needed; Linux x86_64/macOS/cargo-deny-audit/SBOM-syft not rerun locally.
+- **W139 soak status (06:26Z):** `w139-soak-24h-clean` Up 7h; sample cadence
+  shows a large host/VM suspend gap between 02:36Z and 06:22Z (~3.7h, rows
+  frozen at 423 until wake despite host caffeinate PID 23344—likely lid
+  close/forced sleep/OrbStack pause); latest checkpoint elapsed 26700s/440
+  rows `mb_per_conn=0.9781`, 0 errors/timeouts/cancels/sampler/server errors,
+  `pass=false` due slope +26.2 MB/h R² 0.23; even after wall completion
+  23:02Z this run is gap-tainted and needs awake/lid-open dedicated Linux
+  rerun for clean 24h/72h G3 evidence.
+- **Local verification (b564ba929c):** `verify-all.sh` lanes `proofs-manifest`,
+  `workspace-hygiene`, `script-lint`, `script-dry-runs`, `security-ratchet`,
+  `doc-paths`, `gaps` pass; `pg_checksums_cli` 51 CLI+13 unit, `test_walgen_
+  fault_repair_drill.sh` 19, `test_replication_drills.sh` 60, `pgrc_am` 223,
+  `pgrc_wal` 22, `test_pitr_drill.sh` 79, `test_soak_long.sh` 101 pass.
+  Hosted Actions still disabled (HTTP 422); last green hosted remains
+  3728868c12.
