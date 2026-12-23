@@ -94,6 +94,20 @@ release notes and checklist record.
       `gh attestation verify`). **GA blockers still open:** first hosted
       draft tag run evidence, container SBOM/provenance, pinning remaining
       Actions by commit SHA, macOS signing/notarization, Docker publish.
+      Local fallback while Actions is disabled (W162, 2026-12-23):
+      `scripts/release/supply_chain_audit.sh --full` in digest-pinned
+      `rust@sha256:a339861...` passed with pinned `cargo-deny 0.22.3` +
+      `cargo-audit 0.23.0` against current 1,161-package `Cargo.lock` (0
+      advisories/vulnerabilities/unmaintained/yanked/license/source findings;
+      only 4 non-failing duplicate-version warnings; `deny.toml` unchanged;
+      1,688 advisories loaded), and pinned `syft 1.58.0`
+      (`anchore/syft@sha256:1be4f32a...`) repo inventory validated
+      (17,234 components, 1,161/1,161 root lock packages covered; W157/W160
+      extracted tarballs/archive scanned 0 components — binary-only artifacts
+      have no OS package DB/embedded metadata syft recognizes). Evidence under
+      `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w162-supplychain/`. This
+      is local-only audit evidence; hosted Actions remains disabled (`HTTP
+      422`), no tag/signing/attestation/container SBOM/Docker publish exists.
 - [ ] GA-only gates confirmed before a non-prerelease tag: full release-gate
       proofs, live crash/fuzz drills, broader tests/sanitizers, macOS
       Developer ID signing + notarization, hosted draft validation of SBOM +
@@ -255,6 +269,7 @@ build job; still independently verify the downloaded draft assets below.
 - Local release dry-run fallback (W157 Linux aarch64, evidence only; no hosted run):
 - Local release dry-run fallback (W160 Linux x86_64, evidence only; no hosted run):
 - Supply-chain audit run URL/versions (cargo-deny / cargo-audit):
+- Local supply-chain audit fallback (W162, evidence only; no hosted run):
 - Gate waivers/known gaps:
 - Artifact checksums (SHA-256):
 - Docker digest(s):

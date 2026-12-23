@@ -465,6 +465,15 @@ required step and added attachment/attestation; see §9):
    `Swatinem/rust-cache`, and `dtolnay/rust-toolchain` still use tags, and
    Dependabot/Renovate is not configured. Pin all actions by SHA before GA.
 
+**W162 syft rerun (2026-12-23):** whole-checkout `syft 1.58.0` inventory was
+rerun against current 1,161-package `Cargo.lock` and validated
+(`17,234` components, `1,161/1,161` root lock packages covered, CycloneDX
+1.7); scans of the W157/W160 extracted tarballs and tarball archive yielded
+`0` components. Source SBOM (W157/W160 `cargo-cyclonedx 0.5.10`, 1,046
+components) remains unchanged and valid against the lock. Container image
+SBOM/provenance and Docker publish remain open, and hosted Actions is still
+disabled (`HTTP 422`). See §12.
+
 ## 8. Next steps
 
 1. **Run a draft hosted workflow** from a test tag/ref and verify the new
@@ -670,3 +679,78 @@ Evidence under `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w160-x86/`
 performed: hosted workflow dispatch, syft inventory scan, container SBOM,
 signing/attestation, and macOS build/smoke — see
 [`release-artifact-validation.md`](release-artifact-validation.md) §10.
+
+## 12. W162 syft inventory and release-artifact scans (2026-12-23)
+
+Reran pinned `syft 1.58.0` locally on current tree (`swarm/w162-supplychain-audit`
+based on main `04a139e287`; `Cargo.lock` SHA-256
+`eca614ee89e6023e83eb31ac839071bec1a7ecb9c5e53acf0c2de243c0bbf823`, 1,161
+packages = 949 path/workspace + 212 crates.io + 0 git), repo/artifacts mounted
+read-only, host `~/.cargo` untouched, evidence under
+`/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w162-supplychain/`. Hosted
+GitHub Actions remains disabled (`HTTP 422`); no tag/release/signing/
+attestation or container image build/publish was performed.
+
+### 12.1 Inventory scan via validated script
+
+Image: `anchore/syft@sha256:1be4f32a53fdf0e20751603b88a26853044648089a017cc5cad7f5778a9fda03`
+(syft 1.58.0, BuildDate `2026-12-16T19:32:41Z`, GitCommit
+`0849d9ac0695f61ecbfa508ae7371db90d35ddea`, linux/arm64, Go 1.27.5,
+SchemaVersion 16.1.13).
+
+```bash
+scripts/release/generate_sbom.sh --mode syft --version 0.4-beta \
+  --output /Users/nx3/ws_outrepo/pgrust-linux-artifacts/w162-supplychain/out/pgrust-0.4-beta-inventory.cdx.json
+```
+
+Exited **0** in **7.921 s**, printed `SBOM validation OK (syft)`:
+
+- Output `out/pgrust-0.4-beta-inventory.cdx.json`: CycloneDX 1.7 JSON,
+  20,781,834 bytes, SHA-256
+  `20ccb7233d5b2f1024cc2e0b270231a3cc4e467ea5916f520f11bbcb4b4ca727`.
+- Root component `pgrust 0.4-beta`; generator `syft 1.58.0`; **17,234
+  components** (1,710 unique name/version), **2 licensed**, all
+  **1,161/1,161** root `Cargo.lock` packages covered.
+- Scope is a whole-checkout superset, not the shipped graph: 14,024 entries
+  have no purl and 3,210 have purl (`3,153 pkg:cargo`, `55 pkg:github`
+  GitHub Actions, `2 pkg:vcpkg`); 549 unique name/version pairs are outside
+  the root lock (nested proof/fixture workspace crates at other versions or
+  `0.0.0`, plus Actions/other ecosystems). Syft licensed output remains
+  sparse (2); use cargo-cyclonedx license expressions for review.
+
+### 12.2 Cross-check of existing source SBOMs
+
+Without modifying prior W157/W160 evidence, both source SBOMs revalidated
+against the current 1,161-package `Cargo.lock`: CycloneDX 1.5, root
+`main_main 0.1.0`, 1,046 components (916 path/workspace + 130 registry), 148
+licensed, all 1,046 present in the lock. SHA-256:
+`b5845a3f5891006f2129aca3dcc3e009ca88cb30f8401482730d54bfe896d526`
+(W157 aarch64) and
+`bae53c94efb64576fa5887cb88c38eb6f3d0d336952ec6b2f16685ef6afe07e7`
+(W160 x86_64). No re-generation script change was needed.
+
+### 12.3 Real release-artifact scans
+
+Scanned W157 aarch64 and W160 x86_64 release tarballs with the same pinned
+syft image (`--select-catalogers=-file`, `--source-name
+pgrust-release-artifact --source-version 0.4-beta`, artifacts read-only;
+archive extraction required container root for writable `/tmp`, not a script
+issue since the script's syft mode scans directories without that flag):
+
+| Target | Output | Components | Result |
+| --- | --- | --- | --- |
+| W157 aarch64 tarball extracted tree | `out/syft-archive-results/w157-arm64-extracted.cdx.json` | 0 | exit 0, 3 s, CycloneDX 1.7, 440 B, SHA-256 `bf789cd022a12d160a63de1ccc94813f502b02747a982eb90da31881ffa5bf1d` |
+| W160 x86_64 tarball extracted tree | `out/syft-archive-results/w160-x86-extracted.cdx.json` | 0 | exit 0, 3 s, CycloneDX 1.7, 440 B, SHA-256 `79bd116a7bbfb59809a9ec1083296267ed457dea992cdf0477e6aaea6c24cf46` |
+| W160 x86_64 tarball archive | `out/syft-archive-results/w160-x86-tarball.cdx.json` | 0 | exit 0, 4 s, CycloneDX 1.7, 439 B, SHA-256 `2ed65d8b5292af7a0c01fdf9592cf11320cdaf0a3fac3b277d94bb095deddd02` |
+
+Tarball SHA-256s verified unchanged before scanning (`05eceb3ac14a...` W157,
+`4212f691b306...d855c` W160); evidence README at
+`/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w162-supplychain/README.md`.
+
+**Finding:** stripped binary-only release tarballs contain no OS package
+database or embedded package metadata recognized by syft 1.58.0, so syft
+reports 0 components. The source SBOM remains the shipped-dependency source
+of record; a container-image SBOM (`syft` on the published image digest) is
+still needed once Docker multi-arch publish exists, and `generate_sbom.sh`
+needs no fix. Hosted Actions execution, container SBOM/provenance, Docker
+publish/digests, and macOS signing/notarization remain GA blockers.

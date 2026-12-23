@@ -1856,3 +1856,43 @@ Details: `docs/production/soak-linux-results.md` (“W133 24h Linux soak
   torn-write/ENOSPC filesystem lab, multi-node partition/fencing/auto-
   failover, scale soak, x86_64/release, offsite/encryption, automatic repair
   (intentionally unimplemented), hosted workflow dispatch.
+
+### W162 local supply-chain audit rerun + syft inventory (2026-12-23)
+
+With hosted GitHub Actions still disabled (`HTTP 422`), reran the online
+supply-chain gates and syft inventory locally on current tree
+(`swarm/w162-supplychain-audit` based on main `04a139e287`; `Cargo.lock`
+SHA-256 `eca614ee89e6023e83eb31ac839071bec1a7ecb9c5e53acf0c2de243c0bbf823`,
+1,161 packages = 949 path/workspace + 212 crates.io + 0 git; repo/artifacts
+read-only and caches under `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w162-supplychain/`;
+host `~/.cargo` not mounted writable):
+
+- `scripts/release/supply_chain_audit.sh --full` in digest-pinned
+  `rust@sha256:a339861...` installed `cargo-deny 0.22.3` and `cargo-audit
+  0.23.0` into isolated cache (`cargo install --locked`): exit **0** in
+  **1:50.85** wall (including tool installs). `cargo deny check advisories
+  bans licenses sources` and full `cargo deny check` both exited **0**
+  (`advisories ok, bans ok, licenses ok, sources ok`; 0 advisory/yanked/
+  unmaintained/license/source/bans errors; only 4 non-failing duplicate
+  warnings `getrandom`, `hashbrown`, `syn`, `windows-sys`; `ignore = []`
+  and `deny.toml` unchanged). `cargo audit` exited **0** (1,688 RustSec
+  advisories loaded, 1,161 lockfile crates scanned, 0 vulnerabilities/
+  warnings). `cargo metadata --locked --no-deps` exited 0 (947 workspace
+  members/packages). No dependency/lockfile change was needed.
+- Pinned `syft 1.58.0` (`anchore/syft@sha256:1be4f32a...`) whole-checkout
+  scan via `scripts/release/generate_sbom.sh --mode syft --version 0.4-beta`
+  exited 0 in 7.921 s: CycloneDX 1.7, 17,234 components (1,710 unique
+  name/version), 2 licensed, 1,161/1,161 root `Cargo.lock` packages covered,
+  SHA-256 `20ccb7233d5b2f1024cc2e0b270231a3cc4e467ea5916f520f11bbcb4b4ca727`
+  (whole-checkout superset: 549 unique pairs outside root lock from nested
+  proof/workspace crates/GitHub Actions; 3,210 with purl incl. 55 GitHub
+  Actions). Existing W157/W160 cargo-cyclonedx 0.5.10 source SBOMs still
+  revalidate (1,046 components all in lock, 148 licensed, hashes unchanged).
+  Syft scans of W157 aarch64 and W160 x86_64 extracted tarballs and the W160
+  tarball archive yielded **0 components** (stripped binary-only artifacts
+  have no OS package DB/embedded metadata syft recognizes); source SBOM +
+  container image SBOM remain the required evidence. No release script fix
+  needed; no tag/signing/attestation/container SBOM/Docker publish created.
+  Evidence: `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w162-supplychain/`,
+  `docs/release/supply-chain-baseline.md` §12,
+  `docs/release/sbom-validation.md` §12.

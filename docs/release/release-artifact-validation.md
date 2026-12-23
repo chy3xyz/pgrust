@@ -896,3 +896,17 @@ attestations).
   build/smoke and Developer ID signing/notarization not run; tag-triggered
   `release.yml`, `cargo-deny 0.22.3`/`cargo-audit 0.23.0`/syft rerun,
   container SBOM/Docker publish remain open.
+
+**W162 follow-up (2026-12-23):** with hosted Actions still disabled
+(`HTTP 422`), W162 locally reran the pinned `cargo-deny 0.22.3` +
+`cargo-audit 0.23.0` gates on current 1,161-package `Cargo.lock` (all green,
+0 findings, only 4 non-failing duplicate warnings, 1,688 RustSec advisories
+loaded; `deny.toml` unchanged) and pinned `syft 1.58.0` whole-checkout
+inventory (17,234 components, 1,161/1,161 root lock coverage); W157/W160
+extracted tarballs/archive yield 0 syft components. Source SBOM validation
+remains green; no release script fix was needed. Remaining blockers are
+unchanged: hosted workflow/dispatch evidence, container SBOM/provenance,
+Docker publish/digests, remaining Action SHA pinning, and macOS build/signing/
+notarization. See `docs/release/supply-chain-baseline.md` §12,
+`docs/release/sbom-validation.md` §12, and
+`/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w162-supplychain/`.

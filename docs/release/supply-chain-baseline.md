@@ -47,6 +47,16 @@ now stage `bin/pg_controldata` (W108), `bin/pg_checksums` (W117), and
 contract. This changes no dependency, lockfile, SBOM generation, or provenance
 policy. Hosted workflow execution is still pending.
 
+**W162 local Docker rerun (2026-12-23):** pinned `cargo-deny 0.22.3` and
+`cargo-audit 0.23.0` were rerun online in digest-pinned `rust@sha256:a339861...`
+against current 1,161-package `Cargo.lock` and **all checks remain green**
+(0 advisories/vulnerabilities/unmaintained/yanked/license/source findings,
+only 4 non-failing duplicate-version warnings; `deny.toml` unchanged); pinned
+`syft 1.58.0` whole-checkout inventory also validated (17,234 components,
+1,161/1,161 root lock packages covered). Hosted Actions remains disabled
+(`HTTP 422`); no tag, signing, attestation, container SBOM, or Docker publish
+was performed. See §12.
+
 Read this together with:
 
 - [`docs/release/supply-chain.md`](supply-chain.md) — ongoing policy and
@@ -990,3 +1000,101 @@ or attestation files were created/faked. `cargo-deny 0.22.3`/`cargo-audit
 baseline unchanged); the hosted supply-chain/dry-run/tag release jobs,
 provenance attestation/verification, macOS build/signing/notarization,
 container SBOM, and Docker publish remain hosted/open blockers.
+
+## 12. W162 local Docker supply-chain audit rerun (2026-12-23)
+
+With hosted GitHub Actions still disabled (`HTTP 422`) and no tag/release/
+signing/attestation created, W162 reran the online supply-chain gates and
+syft inventory locally on current tree (`swarm/w162-supplychain-audit`
+branch based on main commit `04a139e287`; `Cargo.lock` SHA-256
+`eca614ee89e6023e83eb31ac839071bec1a7ecb9c5e53acf0c2de243c0bbf823`; 1,161
+packages = 949 path/workspace [947 workspace members + 2 vendored
+`[patch.crates-io]` path crates] + 212 crates.io + 0 git). Repo mounted
+read-only; all caches/outputs under
+`/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w162-supplychain/` outside the
+repo; host `~/.cargo` not mounted writable.
+
+### 12.1 Pinned tools and exact commands
+
+- Image: `rust@sha256:a339861ae23e9abb272cea45dfafde21760d2ce6577a70f8a926153677902663`
+  (`rust:1.96-bookworm`, Debian 12 linux/arm64; image `rustc`/`cargo` 1.96.1,
+  used only to build/run the audit tools, which read `Cargo.lock`/`deny.toml`).
+- Tools installed with `cargo install --locked --version ... --root
+  /cache/install` into the isolated cache:
+  `cargo-deny 0.22.3` (`cargo-deny 0.22.3`) and `cargo-audit 0.23.0`
+  (`cargo-audit-audit 0.23.0`). Binaries SHA-256:
+  `6add7f6de9acfd2db66a00a2fe9628bca46ebdad58ebeb70d954ddbf0045229b`
+  (cargo-deny) and
+  `18a8aef2cbb26643f7f7800acb1aaa9b8f41d3ed8f57a86c78554781d5d1c474`
+  (cargo-audit).
+- Audit command (wall **1:50.85** including first-time tool installs, exit
+  **0**):
+
+```bash
+PGRUST_SUPPLY_CHAIN_CACHE_DIR=/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w162-supplychain/cache \
+PGRUST_SUPPLY_CHAIN_DOCKER_IMAGE=rust@sha256:a339861ae23e9abb272cea45dfafde21760d2ce6577a70f8a926153677902663 \
+scripts/release/supply_chain_audit.sh --full
+```
+
+- Lock sanity: `cargo metadata --locked --no-deps --format-version 1` in the
+  same pinned image (repo read-only) exited **0**: 947 workspace members,
+  947 packages; combined with the 2 vendored path crates and 212 crates.io
+  entries gives the 1,161 `Cargo.lock` packages.
+
+### 12.2 Results (log `logs/supply-chain-audit.log`, 17,290,301 bytes)
+
+```text
+cargo-deny 0.22.3
+cargo-audit-audit 0.23.0
+=== cargo deny check advisories bans licenses sources ===
+advisories ok, bans ok, licenses ok, sources ok
+EXIT: 0
+=== cargo deny check ===
+advisories ok, bans ok, licenses ok, sources ok
+EXIT: 0
+=== cargo audit ===
+    Fetching advisory database from `https://github.com/RustSec/advisory-db.git`
+    Loaded 1688 security advisories
+    Updating crates.io index
+    Scanning Cargo.lock for vulnerabilities (1161 crate dependencies)
+EXIT: 0
+== supply-chain audit finished (status=0) ==
+```
+
+- `cargo-deny`: **green** on both the release-check subset and full `cargo
+  deny check`; 0 vulnerability, yanked, unmaintained, license, source, or bans
+  errors. Only the 4 existing non-failing duplicate-version warnings
+  (`getrandom`, `hashbrown`, `syn`, `windows-sys`; two entries each) remain.
+  No `deny.toml` ignore/license/bans-skip exceptions were added or changed
+  (`ignore = []`).
+- `cargo-audit`: **green**; 1,688 RustSec advisories loaded, 1,161 lockfile
+  crates scanned, 0 vulnerabilities and 0 warnings.
+- Tool-install output contained crates.io yanked warnings for the audit
+  tools' own locked build dependencies (`serde`/`serde_core`/`serde_derive`
+  1.0.229, `pin-project-lite` 0.2.17); these are tool-build dependencies, not
+  pgrust findings.
+- **No Cargo.lock/dependency/`deny.toml` changes were needed.**
+
+### 12.3 Syft inventory and real-artifact scans
+
+See [`sbom-validation.md`](sbom-validation.md) §12: pinned
+`anchore/syft@sha256:1be4f32a...` (syft 1.58.0) whole-checkout inventory via
+`scripts/release/generate_sbom.sh --mode syft --version 0.4-beta --output ...`
+exited 0 in 7.921 s and validated: CycloneDX 1.7, 17,234 components (1,710
+unique name/version), 2 licensed, 1,161/1,161 root `Cargo.lock` packages
+covered, SHA-256
+`20ccb7233d5b2f1024cc2e0b270231a3cc4e467ea5916f520f11bbcb4b4ca727`.
+Scans of W157 aarch64 and W160 x86_64 extracted tarballs and the W160
+tarball archive each yielded 0 components (stripped binary-only artifacts
+without OS package DB/embedded metadata recognized by syft).
+
+### 12.4 Remaining blockers after W162
+
+Hosted GitHub Actions (`release.yml`, `release-dry-run.yml`,
+`supply-chain.yml`) is still disabled (`HTTP 422`) and unexecuted; no tag,
+release, signing/notarization, provenance attestation/verification, container
+image SBOM, or Docker publish exists; remaining Actions are still tag-pinned;
+macOS build/smoke/signing and container runtime SBOM/provenance remain GA
+blockers. W162 evidence:
+`/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w162-supplychain/` (`README.md`,
+`logs/`, `out/`, `out/syft-archive-results/`, `cache/`).
