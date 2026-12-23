@@ -1777,3 +1777,44 @@ Details: `docs/production/soak-linux-results.md` (“W133 24h Linux soak
   `pgrc_wal` 22, `test_pitr_drill.sh` 79, `test_soak_long.sh` 101 pass.
   Hosted Actions still disabled (HTTP 422); last green hosted remains
   3728868c12.
+
+
+### W160 local Linux x86_64 release dry-run equivalent (2026-12-23)
+
+- **W160 local Linux x86_64 release dry-run equivalent:** with hosted Actions
+  still disabled (`HTTP 422`), clean current-main commit `f781be701d` was
+  validated locally in Docker `--platform linux/amd64` (Rosetta/VirtualApple
+  emulation) with digest-pinned Debian 12 `rust@sha256:a339861...` + exact
+  Rust 1.96.0 and isolated caches under
+  `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w160-x86/` (host `~/.cargo`
+  not mounted writable; W157 registry cache copied read-only into isolated
+  cache). Dist six-binary `main_main/full` build took **950.52 s** under
+  emulation (`BUILD_RC=0`, 876-file share); all six binaries are stripped
+  ELF64 x86-64 PIE with max **`GLIBC_2.34`** (`objdump -T` and `readelf
+  --version-info` agree), six-binary `--version`/`--help` pass. Packaging
+  `pgrust-0.4-beta-linux-x86_64.tar.gz` (36,493,132 B, SHA-256
+  `4212f691b3060c9a7206fe77a42721f8a38074b955b9fab3b8de51e98efd855c`,
+  `dirty: false`, clean-tree) was byte-identical on rerun (916 members = 888
+  checksums + SHA256SUMS + 27 dirs). Source SBOM via pinned
+  `cargo-cyclonedx 0.5.10` (CycloneDX 1.5, 1,046 components all in
+  1,161-package `Cargo.lock`, SHA-256
+  `bae53c94efb64576fa5887cb88c38eb6f3d0d336952ec6b2f16685ef6afe07e7`);
+  `assemble_release_assets.sh` + deterministic rerun + `--verify-only` +
+  `sha256sum -c SHA256SUMS` PASS (`SHA256SUMS` SHA-256
+  `e144e024db7717c37d4676d9a88cc30bfca5cf9cd81e1cc3092d10a988631528`,
+  `MANIFEST.txt` SHA-256
+  `76d8e99843bf10d6f10d01ba18246af61b2d60d56e4b916be89a0841d0d2f9aa`); no
+  signature/attestation assets created. `smoke_release_tarball.sh` in amd64
+  `postgres@sha256:5bf055c7e002... --network none --user postgres` PASS
+  (`SMOKE_OK` 6.88 s: sidecar + 888 internal checksums, six-binary
+  version/help, fresh `initdb`, `pg_controldata` 1800 no stderr,
+  `pg_checksums` 0 bad/version 1, live SQL/columnar server `PostgreSQL 18.6
+  (pgrust 0.4-beta, build f781be7) on x86_64-unknown-linux-gnu, 64-bit`, clean
+  SIGINT, bounded `pg_waldump`; root→`runuser` re-exec PASS 5.61 s). No
+  release script/smoke fix needed. Remaining: hosted Actions dry-run/tag
+  `release.yml` remains disabled (`HTTP 422`); macOS build/smoke and Developer
+  ID signing/notarization not run; provenance attestation/`gh attestation
+  verify` unexecuted; `cargo-deny`/`cargo-audit`/syft rerun, container
+  SBOM/Docker publish still open. Evidence:
+  `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w160-x86/` and
+  `docs/release/release-artifact-validation.md` §10.

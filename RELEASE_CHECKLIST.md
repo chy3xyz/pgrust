@@ -62,9 +62,19 @@ release notes and checklist record.
       SBOM SHA-256
       `b5845a3f5891006f2129aca3dcc3e009ca88cb30f8401482730d54bfe896d526`;
       evidence under
-      `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w157-release/`); this is
-      local-only evidence, and hosted dry-run + Linux x86_64 + macOS + tag
-      release remain pending.
+      `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w157-release/`).
+      W160 (2026-12-23) added the local Linux **x86_64** equivalent on clean
+      current-main `f781be701d` under Docker `--platform linux/amd64`
+      (dist six-binary build 950.52 s under emulation, all six max
+      `GLIBC_2.34`, `pgrust-0.4-beta-linux-x86_64.tar.gz` SHA-256
+      `4212f691b3060c9a7206fe77a42721f8a38074b955b9fab3b8de51e98efd855c`,
+      SBOM SHA-256
+      `bae53c94efb64576fa5887cb88c38eb6f3d0d336952ec6b2f16685ef6afe07e7`,
+      deterministic assembly/`--verify-only`, and `postgres:18 --network none`
+      live smoke PASS; evidence under
+      `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w160-x86/`). This is
+      local-only evidence; hosted dry-run + tag release, macOS
+      build/signing, and provenance attestations remain pending.
 - [ ] Supply-chain audit: release workflow `supply-chain` job green with
       pinned **fail-closed** gates: `cargo deny check advisories bans
       licenses sources` (cargo-deny `0.22.3`), `cargo audit` (cargo-audit
@@ -191,8 +201,9 @@ build job; still independently verify the downloaded draft assets below.
       `objdump -T bin/postgres | grep GLIBC_`; confirm it matches README's
       glibc claim (`<= GLIBC_2.34`, matching the workflow's fail-closed
       check). The discrepancy with the old Ubuntu-24.04 runner builds
-      (`GLIBC_2.38`) is addressed by the pinned Debian 12 container; x86_64
-      still needs validation evidence before GA.
+      (`GLIBC_2.38`) is addressed by the pinned Debian 12 container; W160
+      locally verified all six x86_64 `dist` binaries max `GLIBC_2.34`
+      (hosted/oldest-distro runtime test still pending).
 - [ ] macOS: check `codesign -dv --verbose=4`/`spctl` status; for beta,
       confirm release notes document ad-hoc signing + Gatekeeper quarantine
       workaround; for GA, confirm Developer ID signing + notarization passed
@@ -242,6 +253,7 @@ build job; still independently verify the downloaded draft assets below.
 - Nightly run URL:
 - Release dry-run run URL/report (`release-dry-run.yml`; evidence only, not a tag/release):
 - Local release dry-run fallback (W157 Linux aarch64, evidence only; no hosted run):
+- Local release dry-run fallback (W160 Linux x86_64, evidence only; no hosted run):
 - Supply-chain audit run URL/versions (cargo-deny / cargo-audit):
 - Gate waivers/known gaps:
 - Artifact checksums (SHA-256):

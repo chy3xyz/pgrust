@@ -1642,3 +1642,40 @@ x86_64, macOS build/smoke, `cargo-deny`/`cargo-audit` rerun, container
 SBOM/Docker publish remain open. See
 `docs/release/release-artifact-validation.md` §9 and
 `docs/release/sbom-validation.md` §10.
+
+
+### W160 local Linux x86_64 release dry-run equivalent (2026-12-23)
+
+With GitHub Actions disabled (`HTTP 422 Actions has been disabled for this
+repository`), clean current-main commit
+`f781be701d7086bc59bc558d45647dec6be47368` was validated locally in Docker
+`--platform linux/amd64` (Rosetta/VirtualApple emulation) using the
+digest-pinned Debian 12 `rust@sha256:a339861...` image + exact Rust 1.96.0
+with isolated caches/target under
+`/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w160-x86/` (host `~/.cargo` not
+mounted writable): dist-profile `main_main/full` build of all six binaries
+(950.52 s; 876-file share), all six stripped ELF64 x86-64 PIE max
+`GLIBC_2.34` (`objdump -T`/`readelf --version-info` agree), reproducible
+packaging `pgrust-0.4-beta-linux-x86_64.tar.gz` (36,493,132 bytes, SHA-256
+`4212f691b3060c9a7206fe77a42721f8a38074b955b9fab3b8de51e98efd855c`, second
+run byte-identical, `dirty: false`), source SBOM via
+`scripts/release/generate_sbom.sh` with pinned `cargo-cyclonedx 0.5.10`
+(CycloneDX 1.5, 1,046 components all in 1,161-package `Cargo.lock`, SHA-256
+`bae53c94efb64576fa5887cb88c38eb6f3d0d336952ec6b2f16685ef6afe07e7`),
+`assemble_release_assets.sh` + deterministic rerun + `--verify-only` +
+`sha256sum -c SHA256SUMS` PASS (`SHA256SUMS` SHA-256
+`e144e024db7717c37d4676d9a88cc30bfca5cf9cd81e1cc3092d10a988631528`,
+`MANIFEST.txt` SHA-256
+`76d8e99843bf10d6f10d01ba18246af61b2d60d56e4b916be89a0841d0d2f9aa`; no
+signature/attestation files), and `smoke_release_tarball.sh` in amd64
+`postgres@sha256:5bf055c7e002... --network none --user postgres` PASS
+(`SMOKE_OK`: sidecar + 888 internal checksums, six-binary `--version`/`--help`,
+fresh `pg_controldata`/`pg_checksums`, live SQL/columnar server `PostgreSQL
+18.6 (pgrust 0.4-beta, build f781be7) on x86_64-unknown-linux-gnu, 64-bit`,
+clean SIGINT, bounded `pg_waldump`; root→`runuser` re-exec also PASS). No
+release script/smoke issue found. This is local dry-run evidence only: no
+tag/release, no signing/notarization, and no provenance attestations were
+created or verified; hosted release dry-run and tag-triggered `release.yml`
+remain blocked (Actions disabled), and macOS build/smoke/signing,
+`cargo-deny`/`cargo-audit` rerun, container SBOM/Docker publish remain open.
+See `docs/release/release-artifact-validation.md` §10.

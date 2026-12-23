@@ -586,7 +586,16 @@ any production claim:
    `05eceb3ac14a7f6d...`, `cargo-cyclonedx 0.5.10` SBOM, deterministic
    assembly/`--verify-only`, and `postgres:18 --network none` live smoke PASS
    — recorded in `docs/release/release-artifact-validation.md` §9 and
-   `docs/release/sbom-validation.md` §10; Linux x86_64/macOS/hosted remain
+   `docs/release/sbom-validation.md` §10; W160 added the local Linux x86_64
+   equivalent on clean current-main `f781be701d` under Docker
+   `--platform linux/amd64` — dist six-binary build 950.52 s under emulation,
+   all six max `GLIBC_2.34`, tarball SHA-256
+   `4212f691b3060c9a7206fe77a42721f8a38074b955b9fab3b8de51e98efd855c`, SBOM
+   SHA-256 `bae53c94efb64576fa5887cb88c38eb6f3d0d336952ec6b2f16685ef6afe07e7`,
+   deterministic assembly/`--verify-only` and amd64 `postgres:18` live smoke
+   PASS — recorded in `docs/release/release-artifact-validation.md` §10 and
+   `docs/release/sbom-validation.md` §11; hosted dry-run/tag release, macOS
+   build/signing, provenance attestations, and container SBOM/publish remain
    pending), then validate the W93-wired
    release gates on a hosted draft tag run (required source SBOM +
    `SHA256SUMS`/`MANIFEST.txt` attachment + pinned provenance

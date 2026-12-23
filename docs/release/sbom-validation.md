@@ -644,3 +644,29 @@ determinism passed; no attestation was generated. Evidence:
 `logs/assemble-verify.log`). Not performed: hosted workflow dispatch, syft
 inventory scan, container SBOM, signing/attestation — see
 [`release-artifact-validation.md`](release-artifact-validation.md) §9.
+
+
+## 11. W160 current-tree local dry-run source SBOM for Linux x86_64 artifact (2026-12-23)
+
+Local Docker validation on branch `swarm/w160-x86-release` at clean commit
+`f781be701d7086bc59bc558d45647dec6be47368` (current main including
+W155–W157), outside hosted Actions (disabled with `HTTP 422`). Because the
+source SBOM is target-independent, `scripts/release/generate_sbom.sh --mode
+cargo-cyclonedx --local --repo <checkout> --version 0.4-beta
+--source-date-epoch 1798007388 --output ...` reused the pinned
+`cargo-cyclonedx 0.5.10` tool and isolated Cargo cache from W157 while the x86_64
+dist build ran under `--platform linux/amd64`. Validation passed: CycloneDX
+1.5, root `main_main 0.1.0`, 1,046 components (916 path/workspace + 130
+registry), 148 licensed, all 1,046 present in `Cargo.lock` (1,161 packages,
+SHA-256
+`eca614ee89e6023e83eb31ac839071bec1a7ecb9c5e53acf0c2de243c0bbf823`).
+Generated `pgrust-0.4-beta-source.cdx.json`: 1,942,100 bytes, SHA-256
+`bae53c94efb64576fa5887cb88c38eb6f3d0d336952ec6b2f16685ef6afe07e7`.
+`scripts/release/assemble_release_assets.sh` copied it into the x86_64
+dry-run bundle (`SHA256SUMS` and `MANIFEST.txt` include it; deterministic
+rerun and `--verify-only` passed); no signature/attestation was generated.
+Evidence under `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w160-x86/`
+(`sbom/`, `logs/sbom-generate.log`, `logs/assemble-verify.log`). Not
+performed: hosted workflow dispatch, syft inventory scan, container SBOM,
+signing/attestation, and macOS build/smoke — see
+[`release-artifact-validation.md`](release-artifact-validation.md) §10.

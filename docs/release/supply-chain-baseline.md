@@ -954,3 +954,39 @@ hosted supply-chain job, hosted dry-run dispatch, tag-triggered release,
 macOS signing/notarization, provenance attestation/verification, container
 SBOM, and Linux x86_64 validation remain hosted/open blockers. Evidence:
 `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w157-release/`.
+
+
+## 10. W160 local Linux x86_64 release dry-run supply-chain/assembly evidence (2026-12-23)
+
+With hosted Actions disabled (`HTTP 422`), W160 ran the local Linux
+**x86_64** equivalent of the release dry-run packaging/SBOM/assembly/smoke
+path on clean current-main commit `f781be701d7086bc59bc558d45647dec6be47368`
+under Docker `--platform linux/amd64` using digest-pinned Debian 12
+`rust@sha256:a339861...` + Rust 1.96.0 and isolated caches under
+`/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w160-x86/` (host `~/.cargo` not
+mounted writable; evidence outside repo). Results: dist-profile
+`main_main/full` six-binary build (950.52 s under emulation); all six
+stripped ELF64 x86-64 PIE binaries max **`GLIBC_2.34`**; reproducible
+`pgrust-0.4-beta-linux-x86_64.tar.gz` (36,493,132 bytes, SHA-256
+`4212f691b3060c9a7206fe77a42721f8a38074b955b9fab3b8de51e98efd855c`,
+second run byte-identical, `dirty: false`); source SBOM via
+`scripts/release/generate_sbom.sh` with pinned `cargo-cyclonedx 0.5.10`
+(CycloneDX 1.5, 1,046 components all in 1,161-package `Cargo.lock`, SHA-256
+`bae53c94efb64576fa5887cb88c38eb6f3d0d336952ec6b2f16685ef6afe07e7`);
+`assemble_release_assets.sh` + deterministic rerun + `--verify-only` +
+`sha256sum -c SHA256SUMS` PASS (`SHA256SUMS` SHA-256
+`e144e024db7717c37d4676d9a88cc30bfca5cf9cd81e1cc3092d10a988631528`,
+`MANIFEST.txt` SHA-256
+`76d8e99843bf10d6f10d01ba18246af61b2d60d56e4b916be89a0841d0d2f9aa`); and
+unpacked-tarball smoke in amd64
+`postgres@sha256:5bf055c7e002... --network none --user postgres` PASS
+(`SMOKE_OK`: sidecar + 888 internal checksums, six-binary version/help, fresh
+`initdb`, `pg_controldata` 1800, `pg_checksums` 0 bad/version 1, live
+SQL/columnar server `PostgreSQL 18.6 (pgrust 0.4-beta, build f781be7) on
+x86_64-unknown-linux-gnu, 64-bit`, clean SIGINT, bounded `pg_waldump`,
+root→`runuser` re-exec). No release scripts required fixes, and no signature
+or attestation files were created/faked. `cargo-deny 0.22.3`/`cargo-audit
+0.23.0` and syft inventory were not re-run in this W160 local dry-run (W52
+baseline unchanged); the hosted supply-chain/dry-run/tag release jobs,
+provenance attestation/verification, macOS build/signing/notarization,
+container SBOM, and Docker publish remain hosted/open blockers.
