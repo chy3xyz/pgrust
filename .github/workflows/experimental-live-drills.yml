@@ -25,6 +25,13 @@ name: Experimental live pgrust drills
 #   - split-brain: experimental HA split-brain/fencing characterization with
 #     scripts/replication/ha_splitbrain_drill.sh --experimental-split-brain
 #     (W127)
+#   - walgen: WALGEN publish fault-injection + offline repair drill
+#     (scripts/ops/walgen_fault_repair_drill.sh, W155/W158) plus offline shim/
+#     drill tests and W152 WALGEN lifecycle regression (--no-promote); the
+#     build artifact carries the compiled one-shot LD_PRELOAD fault shim, and
+#     scripts/ci/experimental_report.py walgen-fault-repair validates the JSON
+#     summary fail-closed (22 PASS stages, exact fault/repair case lists,
+#     experimental/error-return-only markers)
 #
 # Honesty/gating policy:
 #   - This workflow is opt-in/experimental: failures fail their job, and the
@@ -75,6 +82,11 @@ on:
         required: false
         default: true
         type: boolean
+      walgen_fault_repair:
+        description: "Run WALGEN fault injection/repair drill + offline tests + lifecycle regression"
+        required: false
+        default: true
+        type: boolean
 
 concurrency:
   group: experimental-live-drills-${{ github.ref }}
@@ -116,6 +128,9 @@ jobs:
           bash -n scripts/replication/ha_splitbrain_drill.sh
           bash -n scripts/replication/sync_replication_drill.sh
           bash -n scripts/replication/test_replication_drills.sh
+          bash -n scripts/ops/walgen_fault_repair_drill.sh
+          bash -n scripts/ops/test_walgen_fault_repair_drill.sh
+          bash -n scripts/ops/test_walgen_fault_shim.sh
           python3 -m py_compile scripts/ci/experimental_report.py
 
       - name: Build pgrust binaries (fast-profile, --features main_main/full)
@@ -151,6 +166,13 @@ jobs:
             test -f "$built/share/extension/$ext.control"
           done
           cp -a "$built/share" "$stage/share"
+          # W158: stage the one-shot WALGEN publish/repair fault shim built
+          # from the same checkout so the postgres:18 drill job needs no
+          # compiler inside the official PG18 image.
+          cc -shared -fPIC -O2 -Wall -Wextra \
+            -o "$stage/walgen_fault_shim.so" \
+            scripts/ops/walgen_fault_shim.c -ldl
+          test -s "$stage/walgen_fault_shim.so"
           "$stage/postgres" --version
           "$stage/initdb" --version
           "$stage/psql" --version
@@ -165,6 +187,7 @@ jobs:
           chmod -R a+rX "$stage"
           chmod a+rx "$stage/postgres" "$stage/initdb" "$stage/psql" \
             "$stage/pg_controldata" "$stage/pg_checksums" "$stage/pg_waldump"
+          chmod a+r "$stage/walgen_fault_shim.so"
 
       - name: Upload fast-profile full-feature artifact
         uses: actions/upload-artifact@v4
@@ -173,6 +196,163 @@ jobs:
           path: ${{ runner.temp }}/pgrust-fast-profile-artifact
           if-no-files-found: error
           retention-days: 14
+
+  walgen:
+    name: WALGEN publish fault-injection + offline repair + lifecycle regression (postgres:18, experimental)
+    needs: build-artifact
+    if: ${{ github.event_name != 'workflow_dispatch' || inputs.walgen_fault_repair }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: pgrust-fast-profile-experimental
+          path: ${{ runner.temp }}/pgrust-artifact
+
+      - name: Prepare artifact permissions, shim and disposable output directories
+        shell: bash
+        run: |
+          set -euo pipefail
+          art="$RUNNER_TEMP/pgrust-artifact"
+          out="$RUNNER_TEMP/walgen-out"
+          for bin in postgres initdb psql pg_controldata pg_checksums pg_waldump; do
+            test -f "$art/$bin"
+            chmod a+rx "$art/$bin"
+          done
+          test -f "$art/share/postgres.bki"
+          test -s "$art/walgen_fault_shim.so"
+          chmod a+r "$art/walgen_fault_shim.so"
+          chmod -R a+rX "$art"
+          rm -rf "$out"
+          mkdir -p "$out/work" "$out/logs"
+          chmod 0777 "$out" "$out/work"
+          docker pull postgres:18
+
+      - name: Run offline WALGEN fault shim self-test (compiler available)
+        shell: bash
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/walgen-out"
+          bash scripts/ops/test_walgen_fault_shim.sh >"$out/test-walgen-fault-shim.log" 2>&1
+          cat "$out/test-walgen-fault-shim.log"
+          grep -q '^PASS: walgen_fault_shim' "$out/test-walgen-fault-shim.log"
+          echo "offline WALGEN fault shim self-test passed"
+
+      - name: Run offline WALGEN fault/repair drill tests in postgres:18 (no server)
+        shell: bash
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/walgen-out"
+          set +e
+          docker run --rm -i \
+            --user postgres \
+            --network none \
+            --tmpfs /tmp:rw,exec,nosuid,nodev,size=512m \
+            -e HOME=/tmp \
+            -e TMPDIR=/tmp \
+            -v "$GITHUB_WORKSPACE:/repo:ro" \
+            -w /repo \
+            postgres:18 \
+            bash scripts/ops/test_walgen_fault_repair_drill.sh \
+            >"$out/test-walgen-fault-repair-drill.log" 2>&1
+          rc=$?
+          set -e
+          cat "$out/test-walgen-fault-repair-drill.log"
+          if [ "$rc" -ne 0 ]; then
+            echo "::error title=Offline WALGEN drill tests failed::test_walgen_fault_repair_drill.sh exited $rc in postgres:18"
+            exit "$rc"
+          fi
+          grep -Eq '^test_walgen_fault_repair_drill.sh: 23 passed, 0 failed$' "$out/test-walgen-fault-repair-drill.log"
+          echo "offline WALGEN fault/repair drill tests passed in postgres:18"
+
+      - name: Run live WALGEN publish fault-injection + offline repair drill (postgres:18)
+        shell: bash
+        run: |
+          set -euo pipefail
+          art="$RUNNER_TEMP/pgrust-artifact"
+          out="$RUNNER_TEMP/walgen-out"
+          set +e
+          docker run --rm -i \
+            --user postgres \
+            --network none \
+            --tmpfs /tmp:rw,exec,nosuid,nodev,size=2g \
+            -e HOME=/tmp \
+            -e TMPDIR=/tmp \
+            -v "$GITHUB_WORKSPACE:/repo:ro" \
+            -v "$art:/art:ro" \
+            -v "$out:/out:rw" \
+            -w /repo \
+            postgres:18 bash /repo/scripts/ops/walgen_fault_repair_drill.sh \
+              --artifact-dir /art \
+              --pg-checksums /art/pg_checksums \
+              --shim /art/walgen_fault_shim.so \
+              --work-dir /out/work \
+              --evidence-dir /out/live \
+              --json-report /out/walgen-fault-repair.json \
+              --port 55831 >"$out/walgen-fault-repair.log" 2>&1
+          rc=$?
+          set -e
+          cat "$out/walgen-fault-repair.log"
+          if [ "$rc" -ne 0 ]; then
+            echo "::error title=Experimental WALGEN fault/repair drill failed::walgen_fault_repair_drill.sh exited $rc"
+            exit "$rc"
+          fi
+          test -f "$out/walgen-fault-repair.json"
+          test -f "$out/live/summary.txt"
+          test "$(grep -c '^PASS ' "$out/live/summary.txt")" -eq 22
+          grep -q '^WALGEN_FAULT_DRILL_RESULT: PASS$' "$out/live/summary.txt"
+          python3 scripts/ci/experimental_report.py walgen-fault-repair \
+            "$out/walgen-fault-repair.json" | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Run WALGEN lifecycle drill regression in postgres:18 (--no-promote)
+        shell: bash
+        run: |
+          set -euo pipefail
+          art="$RUNNER_TEMP/pgrust-artifact"
+          out="$RUNNER_TEMP/walgen-out"
+          rm -rf "$out/work-lifecycle"
+          mkdir -p "$out/work-lifecycle"
+          chmod 0777 "$out/work-lifecycle"
+          set +e
+          docker run --rm -i \
+            --user postgres \
+            --network none \
+            --tmpfs /tmp:rw,exec,nosuid,nodev,size=2g \
+            -e HOME=/tmp \
+            -e TMPDIR=/tmp \
+            -v "$GITHUB_WORKSPACE:/repo:ro" \
+            -v "$art:/art:ro" \
+            -v "$out:/out:rw" \
+            -w /repo \
+            postgres:18 bash /repo/scripts/replication/walgen_lifecycle_drill.sh \
+              --artifact-dir /art \
+              --pg-bin /usr/lib/postgresql/18/bin \
+              --work-dir /out/work-lifecycle \
+              --evidence-dir /out/w152-lifecycle \
+              --primary-port 55481 \
+              --no-promote >"$out/walgen-lifecycle.log" 2>&1
+          rc=$?
+          set -e
+          cat "$out/walgen-lifecycle.log"
+          if [ "$rc" -ne 0 ]; then
+            echo "::error title=WALGEN lifecycle regression failed::walgen_lifecycle_drill.sh exited $rc"
+            exit "$rc"
+          fi
+          test -f "$out/w152-lifecycle/summary.txt"
+          test "$(grep -c '^PASS ' "$out/w152-lifecycle/summary.txt")" -eq 16
+          grep -q '^WALGEN_DRILL_RESULT: PASS (promotion skipped by --no-promote)$' "$out/w152-lifecycle/summary.txt"
+          echo "WALGEN lifecycle drill regression passed (16 PASS stages, --no-promote; experimental W152 artifact coverage)"
+
+      - name: Upload WALGEN experimental reports and logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: experimental-walgen-report
+          path: ${{ runner.temp }}/walgen-out
+          if-no-files-found: warn
+          retention-days: 30
 
   self-pitr:
     name: self-PITR experimental drill (postgres:18, gated)

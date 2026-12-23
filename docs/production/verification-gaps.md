@@ -463,9 +463,41 @@ verify. It is not a verification pass.
   pass; W152 lifecycle regression PASS (16 stages, `--no-promote`).
   Remaining limits: error-return shim only (no true power-loss/torn-sector/
   reordered-write/filesystem ENOSPC/dm-error lab), no multi-node partition/
-  fencing/quorum/auto-failover, no scale soak/x86_64/release, new tests/drill
-  not yet wired into scheduled CI, no automatic repair, and repair cannot
-  infer commit status or reconstruct missing manifests/parts.
+  fencing/quorum/auto-failover, no scale soak/x86_64/release, no automatic
+  repair, and repair cannot infer commit status or reconstruct missing
+  manifests/parts. (W158 later wired the offline tests/drill into CI below.)
+- W158 update: hardened offline `pg_checksums --repair-walgen` write failures
+  (`crates/bin/pg_checksums/src/{repair,main}.rs`): `WALGEN.tmp` created with
+  `create_new`, pre-rename failures preserve old `WALGEN` and remove tmp (or
+  report cleanup failure loud), post-rename directory-fsync failure reports the
+  replaced stamp and reruns idempotently, pre-existing `WALGEN.tmp` is refused
+  at planning with zero writes, and `RepairError` separates planning refusal
+  from write failure (headline no longer claims "no files changed" after a
+  write failure). Also fixed `walgen.rs` WAL-generation binding to select the
+  canonical chain from newest record downward and ignore off-chain duplicate
+  `TABLE_DIR_GEN` records from abandoned/aborted publish attempts (real
+  false-positive conflict exposed when the live fault drill retried a failed
+  publish with a new publisher fxid; bound count now reflects chain gens and
+  verbose notes report ignored records). The shim adds one-shot `write_tmp`
+  partial-write injection (`test_walgen_fault_shim.sh` Linux PASS), CLI tests
+  add stale-tmp/running-cluster/multi-table-plan-abort/permission failures,
+  abandoned-duplicate chain binding, and Linux LD_PRELOAD repair write faults
+  (`open_tmp` EACCES, `write_tmp` EIO, `fsync_tmp` ENOSPC, `rename` EIO,
+  `fsync_dir` EIO), and the live repair drill adds the same six
+  repair-fault/stale-tmp stages + `--json-report` validated fail-closed by
+  `scripts/ci/experimental_report.py walgen-fault-repair` (22 PASS stages;
+  offline drill tests 23). `scripts/ci/verify-all.sh --lane script-dry-runs`
+  runs `test_walgen_fault_repair_drill.sh` (23) and
+  `test_walgen_fault_shim.sh` (explicit SKIP on macOS without `/proc/self/fd`);
+  `.github/workflows/experimental-live-drills.yml` adds gated `walgen` job
+  (`walgen_fault_repair` input) with staged shim, offline self-tests, live
+  drill + JSON validation, and W152 lifecycle regression (--no-promote).
+  `pg_checksums_cli` 56 CLI + 13 unit tests on Linux (55 CLI + 13 unit on
+  macOS, Linux shim test cfg-excluded). Local Linux arm64 Docker equivalent
+  (`postgres:18 --network none`): live drill 22 PASS stages (three consecutive
+  runs), W152 16 PASS stages, JSON report PASS; evidence under
+  `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w158-walgen-ci/`. Hosted CI
+  Actions remain disabled (HTTP 422); no hosted run claimed.
 - W124 update: fixed two offline-tool correctness gaps and re-ran the W120 live
   Linux validation with rebuilt workspace binaries on the W109 arm64 artifact:
   `pg_checksums` now skips pgrust `pgrcolumnar` per-table directories
@@ -1614,3 +1646,37 @@ x86_64, macOS build/smoke, `cargo-deny`/`cargo-audit` rerun, container
 SBOM/Docker publish remain open. See
 `docs/release/release-artifact-validation.md` §9 and
 `docs/release/sbom-validation.md` §10.
+
+### W158 WALGEN repair-fault hardening + CI wiring (2026-12-23)
+
+Offline repair write-path hardening plus cheap/experimental CI wiring,
+validated locally on Linux arm64 Docker (`postgres:18 --network none --user
+postgres`, reused W149 `postgres` artifact, fresh `pg_checksums`
+`f2d0c252...`, fresh shim `7f4f0065...`) with evidence under
+`/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w158-walgen-ci/`:
+
+- `scripts/ops/walgen_fault_shim.c` adds one-shot `write_tmp` (partial real
+  write then error); shim self-test Linux PASS.
+- `crates/bin/pg_checksums/src/{repair,main}.rs` harden `WALGEN.tmp`
+  `create_new`/cleanup/loud stale-tmp refusal/post-rename fsync error
+  semantics and distinguish refusal vs write failure; `walgen.rs` selects the
+  canonical WAL generation chain from newest record downward and ignores
+  off-chain duplicates from aborted/retried publishes; `crates/bin/pg_checksums/
+  tests/cli.rs` adds stale-tmp, non-shutdown, multi-table plan-abort,
+  permission-failure, duplicate-chain, and (Linux) shim-injected `open_tmp`
+  EACCES / `write_tmp` EIO / `fsync_tmp` ENOSPC / `rename` EIO / `fsync_dir`
+  EIO cases. Linux `cargo test --locked --offline --release -p
+  pg_checksums_cli`: **56 CLI + 13 unit** passed (macOS: 55 CLI + 13 unit).
+- `scripts/ops/walgen_fault_repair_drill.sh` adds six repair-fault/stale-tmp
+  stages + `--json-report`; offline drill test **23 passed**;
+  `scripts/ci/experimental_report.py walgen-fault-repair` validates 22 stages
+  and exact case lists fail-closed.
+- `scripts/ci/verify-all.sh --lane script-dry-runs` runs the new offline
+  WALGEN tests (shim self-test PASS on Linux, explicit SKIP on macOS without
+  `/proc/self/fd`); counts corrected (PITR 79, replication 60, WALGEN 23).
+- `.github/workflows/experimental-live-drills.yml` stages the compiled shim
+  in the build artifact and adds the gated `walgen` job (offline tests, live
+  fault/repair drill + JSON validation, W152 lifecycle `--no-promote`
+  regression; actionlint/YAML local PASS). Local Docker equivalent live drill
+  **22 PASS stages** (three consecutive runs) and W152 **16 PASS stages**;
+  hosted dispatch remains blocked by Actions disabled (HTTP 422).

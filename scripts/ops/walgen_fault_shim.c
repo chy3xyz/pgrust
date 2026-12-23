@@ -19,6 +19,11 @@
  *                              rename        rename(.../WALGEN.tmp, .../WALGEN)
  *                              open_tmp      open/openat(.../WALGEN.tmp)
  *                              open_target   open/openat(.../WALGEN)
+ *                              write_tmp     write(2) to .../WALGEN.tmp; write
+ *                                            half the buffer (when >1 byte)
+ *                                            via the real syscall first, then
+ *                                            return -1 errno to model a torn/
+ *                                            partial tmp write cleanup path
  *   WALGEN_FAULT_ERRNO       EIO (default), ENOSPC, EACCES, or a positive
  *                            numeric errno
  *   WALGEN_FAULT_PATH_MATCH  optional path substring; when set the operation's
@@ -53,6 +58,7 @@ typedef int (*openat_fn)(int, const char *, int, ...);
 typedef int (*rename_fn)(const char *, const char *);
 typedef int (*renameat_fn)(int, const char *, int, const char *);
 typedef int (*renameat2_fn)(int, const char *, int, const char *, unsigned int);
+typedef ssize_t (*write_fn)(int, const void *, size_t);
 
 static fsync_fn real_fsync_ptr;
 static fsync_fn real_fdatasync_ptr;
@@ -63,6 +69,7 @@ static openat_fn real_openat64_ptr;
 static rename_fn real_rename_ptr;
 static renameat_fn real_renameat_ptr;
 static renameat2_fn real_renameat2_ptr;
+static write_fn real_write_ptr;
 
 static int configured_errno(void)
 {
@@ -306,6 +313,32 @@ static int maybe_open_path(const char *path)
     return 0;
 }
 
+static int maybe_write_fd(int fd, const void *buf, size_t count)
+{
+    const char *configured = getenv("WALGEN_FAULT_OP");
+    char target[PATH_MAX];
+    size_t partial;
+
+    if (configured == NULL || strcmp(configured, "write_tmp") != 0) {
+        return 0;
+    }
+    if (!trigger_armed() || !fd_path(fd, target, sizeof(target))) {
+        return 0;
+    }
+    if (!basename_is(target, "WALGEN.tmp")) {
+        return 0;
+    }
+    if (!inject_once("write_tmp", target)) {
+        return 0;
+    }
+    partial = count > 1 ? count / 2 : 0;
+    if (partial > 0 && buf != NULL) {
+        /* Bypass libc so the partial torn write is not re-intercepted. */
+        (void)syscall(SYS_write, fd, buf, partial);
+    }
+    return 1;
+}
+
 static int maybe_rename_paths(const char *from, const char *to)
 {
     const char *configured = getenv("WALGEN_FAULT_OP");
@@ -468,6 +501,25 @@ static renameat_fn resolve_renameat(const char *name, renameat_fn *cache)
     }
     __atomic_store_n(cache, fn, __ATOMIC_RELEASE);
     return fn;
+}
+
+ssize_t write(int fd, const void *buf, size_t count)
+{
+    write_fn fn;
+
+    if (maybe_write_fd(fd, buf, count)) {
+        return -1;
+    }
+    fn = (write_fn)__atomic_load_n(&real_write_ptr, __ATOMIC_ACQUIRE);
+    if (fn == NULL) {
+        fn = (write_fn)dlsym(RTLD_NEXT, "write");
+        if (fn == NULL) {
+            errno = ENOSYS;
+            return -1;
+        }
+        __atomic_store_n(&real_write_ptr, fn, __ATOMIC_RELEASE);
+    }
+    return fn(fd, buf, count);
 }
 
 int rename(const char *oldpath, const char *newpath)
