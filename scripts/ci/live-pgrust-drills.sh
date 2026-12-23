@@ -21,10 +21,14 @@
 #                    default is an explicit SKIP after checking the target gate
 #                    exits 3; --experimental-pgrust-pitr opts into the
 #                    experimental drill plus concurrent-writer-during-basebackup,
-#                    pgrcolumnar-table, extra-database/DDL/sequence, and
-#                    pgrcolumnar-by-reference/pgrc_archive_parts scenarios and
-#                    archive-failure/missing-segment/early-target/
-#                    missing-archive-part negatives (not production evidence)
+#                    pgrcolumnar-table, extra-database/DDL/sequence,
+#                    pgrcolumnar-by-reference/pgrc_archive_parts, multi-promotion
+#                    timeline history, in-tree SQL-only extension, large object,
+#                    long-running transaction, and tablespace-relocation
+#                    scenarios and archive-failure/missing-segment/early-target/
+#                    missing-archive-part/corrupted-part/truncated-segment/
+#                    garbage-segment/missing-timeline-history negatives (not
+#                    production evidence)
 #   supervisor       deploy/supervisor/pgrust-supervisor.sh --check only
 #   soak             explicitly SKIPped: long connection/RSS soak is not a
 #                    cheap smoke check; use scripts/soak/connection_soak.sh
@@ -171,10 +175,15 @@ Options:
                           native PG18 target; `self-pitr` runs a pgrust
                           source -> pgrust target self-restore drill plus
                           concurrent-writer-during-basebackup, pgrcolumnar
-                          table, extra-database/DDL/sequence, and by-reference
-                          pgrc_archive_parts scenarios plus archive-failure/
-                          missing-segment/early-target/missing-archive-part
-                          negatives. Not production evidence.
+                          table, extra-database/DDL/sequence, by-reference
+                          pgrc_archive_parts, multi-promotion timeline history,
+                          in-tree SQL-only extension intagg, large object,
+                          long-running transaction (abort/commit-before/after
+                          target), and tablespace-relocation scenarios plus
+                          archive-failure/missing-segment/early-target/
+                          missing-archive-part/corrupted-part/truncated-segment/
+                          garbage-segment/missing-timeline-history negatives.
+                          Not production evidence.
   --report FILE           Markdown report path (default:
                           $PGRUST_LIVE_REPORT, else $GITHUB_STEP_SUMMARY with
                           append mode when set, else
@@ -1701,6 +1710,8 @@ step_self_pitr() {
     local byref_base="$sp_root/byref-basebackup"
     local src_port="" target_port="" early_port="" fail_port="" fail_target_port=""
     local conc_port="" col_port="" ddl_port="" byref_port="" byref_fail_port=""
+    local ext_port="" lo_port="" ltx_abort_port="" ltx_before_port="" ltx_after_port="" ts_port=""
+    local ts_source="$sp_root/tablespace-src"
     local timeline_base="$sp_root/timeline-base" timeline_arch="$sp_root/timeline-promote-archive"
     local timeline_merged="$sp_root/timeline-merged-archive" timeline_no_history="$sp_root/timeline-no-history"
     local timeline_port1="" timeline_port2="" timeline_neg_port=""
@@ -2526,6 +2537,303 @@ step_self_pitr() {
         return 1
     fi
 
+    # --- Scenario 8: in-tree SQL-only extension (intagg) create/use PITR ---
+    if ! out=$(PGCONNECT_TIMEOUT=5 "$PSQL_BIN" -X -q -v ON_ERROR_STOP=1 \
+            -h "$src_sock" -p "$src_port" -U postgres -d postgres \
+            -c "CREATE EXTENSION intagg; CREATE TABLE public.self_pitr_ext_items (id bigint PRIMARY KEY, tag text NOT NULL, nums integer[] NOT NULL); INSERT INTO public.self_pitr_ext_items (id, tag, nums) SELECT 1, 'seed-before', int_array_aggregate(x) FROM generate_series(1, 3) AS g(x); CREATE VIEW public.self_pitr_ext_view AS SELECT id, tag, nums, int_array_enum(nums) AS elem FROM public.self_pitr_ext_items;" 2>&1); then
+        tail -n 40 "$src_log" >&2 || true
+        CURRENT_DETAIL="experimental self-PITR extension intagg source seed/create failed: $(one_line "$out")"
+        return 1
+    fi
+    if ! ext_port=$(choose_other_port "$src_port" "${RESTORE_PORT:-}"); then
+        CURRENT_DETAIL="could not choose a free port for experimental self-PITR extension target"
+        return 1
+    fi
+    rc=0
+    bash "$PITR_SCRIPT" --pg-bin "$SELF_PITR_PG_BIN" \
+        --source-host "$src_sock" --source-port "$src_port" \
+        --source-user postgres --source-db postgres \
+        --source-flavor pgrust --target-flavor pgrust --experimental-pgrust \
+        --target-pg-bin "$BIN_DIR" --target-pgrust-sharedir "$SHARE_DIR" \
+        --wal-archive "$wal_now" \
+        --after-backup-sql "INSERT INTO public.self_pitr_ext_items (id, tag, nums) SELECT 2, 'after-backup', int_array_aggregate(x) FROM generate_series(4, 5) AS g(x); CREATE TABLE public.self_pitr_ext_after (id bigint PRIMARY KEY, ids integer[] NOT NULL); INSERT INTO public.self_pitr_ext_after (id, ids) SELECT 1, int_array_aggregate(x) FROM generate_series(7, 9) AS g(x);" \
+        --after-target-sql "INSERT INTO public.self_pitr_ext_items (id, tag, nums) SELECT 3, 'after-target', int_array_aggregate(x) FROM generate_series(9, 10) AS g(x);" \
+        --switch-wal --archive-wait "$TIMEOUT" --target-time now \
+        --table public.self_pitr_ext_items --expect-rows public.self_pitr_ext_items=2 \
+        --table public.self_pitr_ext_after --expect-rows public.self_pitr_ext_after=1 \
+        --verify-sql "SELECT count(*) = 1 FROM pg_extension WHERE extname = 'intagg' AND extversion = '1.1'" \
+        --verify-sql "SELECT (SELECT int_array_aggregate(x) FROM generate_series(1, 3) AS g(x)) = ARRAY[1, 2, 3]" \
+        --verify-sql "SELECT count(*) = 2 FROM int_array_enum(ARRAY[4, 5]) AS e(v)" \
+        --verify-sql "SELECT count(*) = 1 FROM pg_proc WHERE proname = 'int_array_aggregate'" \
+        --verify-sql "SELECT count(*) = 5 FROM public.self_pitr_ext_view" \
+        --verify-sql "SELECT count(*) = 1 FROM public.self_pitr_ext_items WHERE id = 2 AND tag = 'after-backup' AND nums = ARRAY[4, 5]" \
+        --verify-sql "SELECT count(*) = 0 FROM public.self_pitr_ext_items WHERE id = 3 OR tag = 'after-target'" \
+        --verify-sql "SELECT count(*) = 1 FROM public.self_pitr_ext_after WHERE id = 1 AND ids = ARRAY[7, 8, 9]" \
+        --port "$ext_port" --timeout "$TIMEOUT" \
+        >"$sp_root/self-pitr-extension.log" 2>&1 || rc=$?
+    if [ "$rc" -ne 0 ]; then
+        tail -n 100 "$sp_root/self-pitr-extension.log" >&2 || true
+        CURRENT_DETAIL="experimental pgrust self-PITR in-tree extension intagg scenario failed (rc=$rc; log: $sp_root/self-pitr-extension.log)"
+        return 1
+    fi
+    if ! grep -q 'PITR_DRILL_OK source_flavor=pgrust target_flavor=pgrust' "$sp_root/self-pitr-extension.log" || \
+            ! grep -q 'basebackup=fresh' "$sp_root/self-pitr-extension.log" || \
+            ! grep -q 'after_target_sql=1' "$sp_root/self-pitr-extension.log" || \
+            ! grep -q 'pg_verifybackup OK' "$sp_root/self-pitr-extension.log"; then
+        tail -n 100 "$sp_root/self-pitr-extension.log" >&2 || true
+        CURRENT_DETAIL="experimental pgrust self-PITR extension log missing expected markers (log: $sp_root/self-pitr-extension.log)"
+        return 1
+    fi
+
+    # --- Scenario 9: large object create/write/append/import PITR ---
+    if ! out=$(PGCONNECT_TIMEOUT=5 "$PSQL_BIN" -X -q -v ON_ERROR_STOP=1 \
+            -h "$src_sock" -p "$src_port" -U postgres -d postgres \
+            -c "CREATE TABLE public.self_pitr_lo_refs (id bigint PRIMARY KEY, loid oid NOT NULL); SELECT lo_create(4242); SELECT lo_put(4242, 0, convert_to(repeat('LO-BEFORE-', 300), 'UTF8')); INSERT INTO public.self_pitr_lo_refs (id, loid) VALUES (1, 4242);" 2>&1); then
+        tail -n 40 "$src_log" >&2 || true
+        CURRENT_DETAIL="experimental self-PITR large-object source seed failed: $(one_line "$out")"
+        return 1
+    fi
+    if ! lo_port=$(choose_other_port "$src_port" "${RESTORE_PORT:-}"); then
+        CURRENT_DETAIL="could not choose a free port for experimental self-PITR large-object target"
+        return 1
+    fi
+    rc=0
+    bash "$PITR_SCRIPT" --pg-bin "$SELF_PITR_PG_BIN" \
+        --source-host "$src_sock" --source-port "$src_port" \
+        --source-user postgres --source-db postgres \
+        --source-flavor pgrust --target-flavor pgrust --experimental-pgrust \
+        --target-pg-bin "$BIN_DIR" --target-pgrust-sharedir "$SHARE_DIR" \
+        --wal-archive "$wal_now" \
+        --after-backup-sql "SELECT lo_put(4242, 3000, convert_to('LO-AFTER', 'UTF8')); SELECT lo_from_bytea(4243, convert_to('LO-AFTER-BACKUP', 'UTF8')); INSERT INTO public.self_pitr_lo_refs (id, loid) VALUES (2, 4243);" \
+        --after-target-sql "SELECT lo_from_bytea(4244, convert_to('LO-AFTER-TARGET', 'UTF8')); INSERT INTO public.self_pitr_lo_refs (id, loid) VALUES (3, 4244);" \
+        --switch-wal --archive-wait "$TIMEOUT" --target-time now \
+        --table public.self_pitr_lo_refs --expect-rows public.self_pitr_lo_refs=2 \
+        --verify-sql "SELECT count(*) = 1 FROM pg_largeobject_metadata WHERE oid = 4242" \
+        --verify-sql "SELECT convert_from(lo_get(4242), 'UTF8') = repeat('LO-BEFORE-', 300) || 'LO-AFTER'" \
+        --verify-sql "SELECT convert_from(lo_get(4243), 'UTF8') = 'LO-AFTER-BACKUP'" \
+        --verify-sql "SELECT count(*) = 0 FROM pg_largeobject_metadata WHERE oid = 4244" \
+        --verify-sql "SELECT count(*) = 0 FROM public.self_pitr_lo_refs WHERE id = 3" \
+        --verify-sql "SELECT count(*) = 2 FROM public.self_pitr_lo_refs r JOIN pg_largeobject_metadata m ON m.oid = r.loid" \
+        --port "$lo_port" --timeout "$TIMEOUT" \
+        >"$sp_root/self-pitr-large-object.log" 2>&1 || rc=$?
+    if [ "$rc" -ne 0 ]; then
+        tail -n 100 "$sp_root/self-pitr-large-object.log" >&2 || true
+        CURRENT_DETAIL="experimental pgrust self-PITR large-object scenario failed (rc=$rc; log: $sp_root/self-pitr-large-object.log)"
+        return 1
+    fi
+    if ! grep -q 'PITR_DRILL_OK source_flavor=pgrust target_flavor=pgrust' "$sp_root/self-pitr-large-object.log" || \
+            ! grep -q 'basebackup=fresh' "$sp_root/self-pitr-large-object.log" || \
+            ! grep -q 'after_target_sql=1' "$sp_root/self-pitr-large-object.log" || \
+            ! grep -q 'pg_verifybackup OK' "$sp_root/self-pitr-large-object.log"; then
+        tail -n 100 "$sp_root/self-pitr-large-object.log" >&2 || true
+        CURRENT_DETAIL="experimental pgrust self-PITR large-object log missing expected markers (log: $sp_root/self-pitr-large-object.log)"
+        return 1
+    fi
+
+    # --- Scenario 10a: long-running transaction held uncommitted across backup/target ---
+    if ! out=$(PGCONNECT_TIMEOUT=5 "$PSQL_BIN" -X -q -v ON_ERROR_STOP=1 \
+            -h "$src_sock" -p "$src_port" -U postgres -d postgres \
+            -c "CREATE TABLE public.self_pitr_longtx (id bigint PRIMARY KEY, note text NOT NULL); INSERT INTO public.self_pitr_longtx (id, note) VALUES (1, 'seed-1'), (2, 'seed-2'); CREATE TABLE public.self_pitr_longtx_ddl_target (id int);" 2>&1); then
+        tail -n 40 "$src_log" >&2 || true
+        CURRENT_DETAIL="experimental self-PITR long-transaction abort source seed failed: $(one_line "$out")"
+        return 1
+    fi
+    if ! ltx_abort_port=$(choose_other_port "$src_port" "${RESTORE_PORT:-}"); then
+        CURRENT_DETAIL="could not choose a free port for experimental self-PITR long-transaction abort target"
+        return 1
+    fi
+    rc=0
+    bash "$PITR_SCRIPT" --pg-bin "$SELF_PITR_PG_BIN" \
+        --source-host "$src_sock" --source-port "$src_port" \
+        --source-user postgres --source-db postgres \
+        --source-flavor pgrust --target-flavor pgrust --experimental-pgrust \
+        --target-pg-bin "$BIN_DIR" --target-pgrust-sharedir "$SHARE_DIR" \
+        --wal-archive "$wal_now" \
+        --long-transaction-sql "INSERT INTO public.self_pitr_longtx (id, note) VALUES (901, 'uncommitted-row');" \
+        --long-transaction-sql "ALTER TABLE public.self_pitr_longtx_ddl_target ADD COLUMN uncommitted_col text; CREATE TABLE public.self_pitr_longtx_uncommitted (id int); INSERT INTO public.self_pitr_longtx_uncommitted VALUES (1);" \
+        --long-transaction-outcome abort \
+        --after-backup-sql "INSERT INTO public.self_pitr_longtx (id, note) VALUES (3, 'after-backup');" \
+        --after-target-sql "INSERT INTO public.self_pitr_longtx (id, note) VALUES (4, 'after-target');" \
+        --switch-wal --archive-wait "$TIMEOUT" --target-time now \
+        --table public.self_pitr_longtx --expect-rows public.self_pitr_longtx=3 \
+        --verify-sql "SELECT count(*) = 0 FROM public.self_pitr_longtx WHERE id = 901" \
+        --verify-sql "SELECT count(*) = 0 FROM information_schema.columns WHERE table_schema = 'public' AND table_name = 'self_pitr_longtx_ddl_target' AND column_name = 'uncommitted_col'" \
+        --verify-sql "SELECT to_regclass('public.self_pitr_longtx_uncommitted') IS NULL" \
+        --verify-sql "SELECT count(*) = 1 FROM public.self_pitr_longtx WHERE id = 3 AND note = 'after-backup'" \
+        --verify-sql "SELECT count(*) = 0 FROM public.self_pitr_longtx WHERE id = 4" \
+        --port "$ltx_abort_port" --timeout "$TIMEOUT" \
+        >"$sp_root/self-pitr-longtx-abort.log" 2>&1 || rc=$?
+    if [ "$rc" -ne 0 ]; then
+        tail -n 120 "$sp_root/self-pitr-longtx-abort.log" >&2 || true
+        CURRENT_DETAIL="experimental pgrust self-PITR long-running transaction abort scenario failed (rc=$rc; log: $sp_root/self-pitr-longtx-abort.log)"
+        return 1
+    fi
+    if ! grep -q 'PITR_DRILL_OK source_flavor=pgrust target_flavor=pgrust' "$sp_root/self-pitr-longtx-abort.log" || \
+            ! grep -q 'basebackup=fresh' "$sp_root/self-pitr-longtx-abort.log" || \
+            ! grep -q 'long_transaction_sql=2' "$sp_root/self-pitr-longtx-abort.log" || \
+            ! grep -q 'long_transaction_outcome=abort' "$sp_root/self-pitr-longtx-abort.log" || \
+            ! grep -q 'holding uncommitted long-running transaction open on source' "$sp_root/self-pitr-longtx-abort.log" || \
+            ! grep -q 'rolled back uncommitted long-running transaction on source after verification' "$sp_root/self-pitr-longtx-abort.log" || \
+            ! grep -q 'pg_verifybackup OK' "$sp_root/self-pitr-longtx-abort.log"; then
+        tail -n 120 "$sp_root/self-pitr-longtx-abort.log" >&2 || true
+        CURRENT_DETAIL="experimental pgrust self-PITR long-running transaction abort log missing expected markers (log: $sp_root/self-pitr-longtx-abort.log)"
+        return 1
+    fi
+
+    # --- Scenario 10b: long-running transaction committed before target ---
+    if ! out=$(PGCONNECT_TIMEOUT=5 "$PSQL_BIN" -X -q -v ON_ERROR_STOP=1 \
+            -h "$src_sock" -p "$src_port" -U postgres -d postgres \
+            -c "CREATE TABLE public.self_pitr_longtx_before (id bigint PRIMARY KEY, note text NOT NULL); INSERT INTO public.self_pitr_longtx_before (id, note) VALUES (1, 'seed-before');" 2>&1); then
+        tail -n 40 "$src_log" >&2 || true
+        CURRENT_DETAIL="experimental self-PITR long-transaction commit-before-target source seed failed: $(one_line "$out")"
+        return 1
+    fi
+    if ! ltx_before_port=$(choose_other_port "$src_port" "${RESTORE_PORT:-}"); then
+        CURRENT_DETAIL="could not choose a free port for experimental self-PITR long-transaction commit-before-target target"
+        return 1
+    fi
+    rc=0
+    bash "$PITR_SCRIPT" --pg-bin "$SELF_PITR_PG_BIN" \
+        --source-host "$src_sock" --source-port "$src_port" \
+        --source-user postgres --source-db postgres \
+        --source-flavor pgrust --target-flavor pgrust --experimental-pgrust \
+        --target-pg-bin "$BIN_DIR" --target-pgrust-sharedir "$SHARE_DIR" \
+        --wal-archive "$wal_now" \
+        --long-transaction-sql "INSERT INTO public.self_pitr_longtx_before (id, note) VALUES (2, 'long-tx-before-target');" \
+        --long-transaction-sql "ALTER TABLE public.self_pitr_longtx_before ADD COLUMN committed_before_col text DEFAULT 'yes';" \
+        --long-transaction-outcome commit-before-target \
+        --after-backup-sql "INSERT INTO public.self_pitr_longtx_before (id, note) VALUES (3, 'after-backup');" \
+        --after-target-sql "INSERT INTO public.self_pitr_longtx_before (id, note) VALUES (4, 'after-target');" \
+        --switch-wal --archive-wait "$TIMEOUT" --target-time now \
+        --table public.self_pitr_longtx_before --expect-rows public.self_pitr_longtx_before=3 \
+        --verify-sql "SELECT count(*) = 1 FROM public.self_pitr_longtx_before WHERE id = 2 AND note = 'long-tx-before-target' AND committed_before_col = 'yes'" \
+        --verify-sql "SELECT count(*) = 1 FROM information_schema.columns WHERE table_schema = 'public' AND table_name = 'self_pitr_longtx_before' AND column_name = 'committed_before_col'" \
+        --verify-sql "SELECT count(*) = 1 FROM public.self_pitr_longtx_before WHERE id = 3 AND note = 'after-backup'" \
+        --verify-sql "SELECT count(*) = 0 FROM public.self_pitr_longtx_before WHERE id = 4" \
+        --port "$ltx_before_port" --timeout "$TIMEOUT" \
+        >"$sp_root/self-pitr-longtx-commit-before.log" 2>&1 || rc=$?
+    if [ "$rc" -ne 0 ]; then
+        tail -n 120 "$sp_root/self-pitr-longtx-commit-before.log" >&2 || true
+        CURRENT_DETAIL="experimental pgrust self-PITR long-running transaction commit-before-target scenario failed (rc=$rc; log: $sp_root/self-pitr-longtx-commit-before.log)"
+        return 1
+    fi
+    if ! grep -q 'PITR_DRILL_OK source_flavor=pgrust target_flavor=pgrust' "$sp_root/self-pitr-longtx-commit-before.log" || \
+            ! grep -q 'basebackup=fresh' "$sp_root/self-pitr-longtx-commit-before.log" || \
+            ! grep -q 'long_transaction_sql=2' "$sp_root/self-pitr-longtx-commit-before.log" || \
+            ! grep -q 'long_transaction_outcome=commit-before-target' "$sp_root/self-pitr-longtx-commit-before.log" || \
+            ! grep -q 'committed long-running transaction on source before target capture' "$sp_root/self-pitr-longtx-commit-before.log" || \
+            ! grep -q 'pg_verifybackup OK' "$sp_root/self-pitr-longtx-commit-before.log"; then
+        tail -n 120 "$sp_root/self-pitr-longtx-commit-before.log" >&2 || true
+        CURRENT_DETAIL="experimental pgrust self-PITR long-running transaction commit-before-target log missing expected markers (log: $sp_root/self-pitr-longtx-commit-before.log)"
+        return 1
+    fi
+
+    # --- Scenario 10c: long-running transaction committed after target (excluded) ---
+    if ! out=$(PGCONNECT_TIMEOUT=5 "$PSQL_BIN" -X -q -v ON_ERROR_STOP=1 \
+            -h "$src_sock" -p "$src_port" -U postgres -d postgres \
+            -c "CREATE TABLE public.self_pitr_longtx_after (id bigint PRIMARY KEY, note text NOT NULL); INSERT INTO public.self_pitr_longtx_after (id, note) VALUES (1, 'seed-before');" 2>&1); then
+        tail -n 40 "$src_log" >&2 || true
+        CURRENT_DETAIL="experimental self-PITR long-transaction commit-after-target source seed failed: $(one_line "$out")"
+        return 1
+    fi
+    if ! ltx_after_port=$(choose_other_port "$src_port" "${RESTORE_PORT:-}"); then
+        CURRENT_DETAIL="could not choose a free port for experimental self-PITR long-transaction commit-after-target target"
+        return 1
+    fi
+    rc=0
+    bash "$PITR_SCRIPT" --pg-bin "$SELF_PITR_PG_BIN" \
+        --source-host "$src_sock" --source-port "$src_port" \
+        --source-user postgres --source-db postgres \
+        --source-flavor pgrust --target-flavor pgrust --experimental-pgrust \
+        --target-pg-bin "$BIN_DIR" --target-pgrust-sharedir "$SHARE_DIR" \
+        --wal-archive "$wal_now" \
+        --long-transaction-sql "INSERT INTO public.self_pitr_longtx_after (id, note) VALUES (2, 'long-tx-after-target');" \
+        --long-transaction-sql "CREATE TABLE public.self_pitr_longtx_after_table (id int); INSERT INTO public.self_pitr_longtx_after_table VALUES (1);" \
+        --long-transaction-outcome commit-after-target \
+        --after-backup-sql "INSERT INTO public.self_pitr_longtx_after (id, note) VALUES (3, 'after-backup');" \
+        --after-target-sql "INSERT INTO public.self_pitr_longtx_after (id, note) VALUES (4, 'after-target');" \
+        --switch-wal --archive-wait "$TIMEOUT" --target-time now \
+        --table public.self_pitr_longtx_after --expect-rows public.self_pitr_longtx_after=2 \
+        --verify-sql "SELECT count(*) = 0 FROM public.self_pitr_longtx_after WHERE id = 2 OR id = 4" \
+        --verify-sql "SELECT count(*) = 1 FROM public.self_pitr_longtx_after WHERE id = 3 AND note = 'after-backup'" \
+        --verify-sql "SELECT to_regclass('public.self_pitr_longtx_after_table') IS NULL" \
+        --port "$ltx_after_port" --timeout "$TIMEOUT" \
+        >"$sp_root/self-pitr-longtx-commit-after.log" 2>&1 || rc=$?
+    if [ "$rc" -ne 0 ]; then
+        tail -n 120 "$sp_root/self-pitr-longtx-commit-after.log" >&2 || true
+        CURRENT_DETAIL="experimental pgrust self-PITR long-running transaction commit-after-target scenario failed (rc=$rc; log: $sp_root/self-pitr-longtx-commit-after.log)"
+        return 1
+    fi
+    if ! grep -q 'PITR_DRILL_OK source_flavor=pgrust target_flavor=pgrust' "$sp_root/self-pitr-longtx-commit-after.log" || \
+            ! grep -q 'basebackup=fresh' "$sp_root/self-pitr-longtx-commit-after.log" || \
+            ! grep -q 'long_transaction_sql=2' "$sp_root/self-pitr-longtx-commit-after.log" || \
+            ! grep -q 'long_transaction_outcome=commit-after-target' "$sp_root/self-pitr-longtx-commit-after.log" || \
+            ! grep -q 'committed long-running transaction on source after target capture' "$sp_root/self-pitr-longtx-commit-after.log" || \
+            ! grep -q 'pg_verifybackup OK' "$sp_root/self-pitr-longtx-commit-after.log"; then
+        tail -n 120 "$sp_root/self-pitr-longtx-commit-after.log" >&2 || true
+        CURRENT_DETAIL="experimental pgrust self-PITR long-running transaction commit-after-target log missing expected markers (log: $sp_root/self-pitr-longtx-commit-after.log)"
+        return 1
+    fi
+
+    # --- Scenario 11: tablespace with pg_basebackup -T relocation + target recovery ---
+    rm -rf -- "$ts_source"
+    mkdir -p -- "$ts_source" || {
+        CURRENT_DETAIL="cannot create experimental self-PITR source tablespace directory $ts_source"
+        return 1
+    }
+    if ! out=$(PGCONNECT_TIMEOUT=5 "$PSQL_BIN" -X -q -v ON_ERROR_STOP=1 \
+            -h "$src_sock" -p "$src_port" -U postgres -d postgres \
+            -c "CREATE TABLESPACE self_pitr_ts LOCATION '$ts_source';" 2>&1); then
+        tail -n 40 "$src_log" >&2 || true
+        CURRENT_DETAIL="experimental self-PITR tablespace CREATE TABLESPACE failed: $(one_line "$out")"
+        return 1
+    fi
+    if ! out=$(PGCONNECT_TIMEOUT=5 "$PSQL_BIN" -X -q -v ON_ERROR_STOP=1 \
+            -h "$src_sock" -p "$src_port" -U postgres -d postgres \
+            -c "CREATE TABLE public.self_pitr_ts_items (id bigint NOT NULL, note text NOT NULL) TABLESPACE self_pitr_ts; CREATE INDEX self_pitr_ts_items_id_idx ON public.self_pitr_ts_items (id) TABLESPACE self_pitr_ts; INSERT INTO public.self_pitr_ts_items (id, note) VALUES (1, 'seed-in-tablespace');" 2>&1); then
+        tail -n 40 "$src_log" >&2 || true
+        CURRENT_DETAIL="experimental self-PITR tablespace table/index seed failed: $(one_line "$out")"
+        return 1
+    fi
+    if ! ts_port=$(choose_other_port "$src_port" "${RESTORE_PORT:-}"); then
+        CURRENT_DETAIL="could not choose a free port for experimental self-PITR tablespace target"
+        return 1
+    fi
+    rc=0
+    bash "$PITR_SCRIPT" --pg-bin "$SELF_PITR_PG_BIN" \
+        --source-host "$src_sock" --source-port "$src_port" \
+        --source-user postgres --source-db postgres \
+        --source-flavor pgrust --target-flavor pgrust --experimental-pgrust \
+        --target-pg-bin "$BIN_DIR" --target-pgrust-sharedir "$SHARE_DIR" \
+        --wal-archive "$wal_now" --relocate-tablespaces \
+        --after-backup-sql "INSERT INTO public.self_pitr_ts_items (id, note) VALUES (2, 'after-backup-in-tablespace');" \
+        --after-target-sql "INSERT INTO public.self_pitr_ts_items (id, note) VALUES (3, 'after-target-in-tablespace');" \
+        --switch-wal --archive-wait "$TIMEOUT" --target-time now \
+        --table public.self_pitr_ts_items --expect-rows public.self_pitr_ts_items=2 \
+        --verify-sql "SELECT count(*) = 1 FROM pg_tablespace WHERE spcname = 'self_pitr_ts'" \
+        --verify-sql "SELECT pg_tablespace_location((SELECT oid FROM pg_tablespace WHERE spcname = 'self_pitr_ts')) LIKE '%/tablespaces/%'" \
+        --verify-sql "SELECT pg_relation_filepath('public.self_pitr_ts_items') LIKE 'pg_tblspc/%'" \
+        --verify-sql "SELECT pg_relation_filepath('public.self_pitr_ts_items_id_idx') LIKE 'pg_tblspc/%'" \
+        --verify-sql "SELECT count(*) = 2 AND sum(id) = 3 AND string_agg(note, ',' ORDER BY id) = 'seed-in-tablespace,after-backup-in-tablespace' FROM public.self_pitr_ts_items" \
+        --verify-sql "SELECT count(*) = 0 FROM public.self_pitr_ts_items WHERE id = 3" \
+        --port "$ts_port" --timeout "$TIMEOUT" \
+        >"$sp_root/self-pitr-tablespace.log" 2>&1 || rc=$?
+    if [ "$rc" -ne 0 ]; then
+        tail -n 120 "$sp_root/self-pitr-tablespace.log" >&2 || true
+        CURRENT_DETAIL="experimental pgrust self-PITR tablespace scenario failed (rc=$rc; log: $sp_root/self-pitr-tablespace.log)"
+        return 1
+    fi
+    if ! grep -q 'PITR_DRILL_OK source_flavor=pgrust target_flavor=pgrust' "$sp_root/self-pitr-tablespace.log" || \
+            ! grep -q 'basebackup=fresh' "$sp_root/self-pitr-tablespace.log" || \
+            ! grep -q 'tablespaces=1' "$sp_root/self-pitr-tablespace.log" || \
+            ! grep -q 'tablespace map: source=.*/tablespace-src target=.*/tablespaces/' "$sp_root/self-pitr-tablespace.log" || \
+            ! grep -q 'after_target_sql=1' "$sp_root/self-pitr-tablespace.log" || \
+            ! grep -q 'pg_verifybackup OK' "$sp_root/self-pitr-tablespace.log"; then
+        tail -n 120 "$sp_root/self-pitr-tablespace.log" >&2 || true
+        CURRENT_DETAIL="experimental pgrust self-PITR tablespace log missing expected markers (log: $sp_root/self-pitr-tablespace.log)"
+        return 1
+    fi
+
     stop_pitr_server
 
     # --- Negative: failing archive_command times out archive wait (exit 1) ---
@@ -2610,7 +2918,7 @@ step_self_pitr() {
         return 1
     fi
 
-    CURRENT_DETAIL="experimental pgrust self-PITR passed: fresh time-now rows=3; reused-basebackup target-lsn rows=2; concurrent-writer-during-basebackup fresh time-now with post-target row excluded; pgrcolumnar table DML/flush/concat-compaction time-now rows=5 with post-target row excluded; extra database/schema/sequence + concurrent and post-backup DDL with post-target exclusion; pgrcolumnar by-reference pgrc_archive_parts PITR with archived .pgrc parts; multi-promotion timeline history 1->2->3 (promote 1 archived 00000002.history + timeline-2 WAL and promoted_lsn=$timeline_lsn, second restore via merged archive promoted to timeline 3 with parent/current history files); negatives exited 1 as expected (missing-segment recovery failure, early-target row-count mismatch, failing archive_command wait timeout, missing-archive-part, corrupted-archive-part bytes, truncated WAL segment wrong-size, garbage WAL segment FATAL/PANIC, missing timeline history for explicit --target-timeline 2) (NOT production evidence)"
+    CURRENT_DETAIL="experimental pgrust self-PITR passed: fresh time-now rows=3; reused-basebackup target-lsn rows=2; concurrent-writer-during-basebackup fresh time-now with post-target row excluded; pgrcolumnar table DML/flush/concat-compaction time-now rows=5 with post-target row excluded; extra database/schema/sequence + concurrent and post-backup DDL with post-target exclusion; pgrcolumnar by-reference pgrc_archive_parts PITR with archived .pgrc parts; multi-promotion timeline history 1->2->3 (promote 1 archived 00000002.history + timeline-2 WAL and promoted_lsn=$timeline_lsn, second restore via merged archive promoted to timeline 3 with parent/current history files); in-tree SQL-only extension intagg create/use (aggregate+enum view, before/after backup and post-target exclusion); large object create/put/append/from_bytea with pre/post-backup bytes and post-target LO excluded; long-running transactions (uncommitted insert+DDL held across backup/target and rolled back after verification excluded; commit-before-target present; commit-after-target excluded); tablespace self_pitr_ts on table+index with pg_basebackup -T relocation under disposable run dir and pgrust target recovery verifying pg_tblspc filepaths + rows; negatives exited 1 as expected (missing-segment recovery failure, early-target row-count mismatch, failing archive_command wait timeout, missing-archive-part, corrupted-archive-part bytes, truncated WAL segment wrong-size, garbage WAL segment FATAL/PANIC, missing timeline history for explicit --target-timeline 2) (NOT production evidence)"
     return 0
 }
 
@@ -2669,7 +2977,7 @@ run_dry_run() {
     if mode_enabled self-pitr; then
         if [ "$EXPERIMENTAL_PGRUST_PITR" -eq 1 ]; then
             if [ "$SELF_PITR_PG_TOOLS_OK" -eq 1 ]; then
-                record_step "self-pitr" "SKIP" "dry-run: would attempt experimental pgrust self-PITR (pgrust source -> pgrust target, fresh --target-time now + reused-basebackup --target-lsn + concurrent-writer-during-basebackup + pgrcolumnar DML/compaction + extra-database/DDL-during-backup/sequence + pgrcolumnar by-reference pgrc_archive_parts + multi-promotion timeline history 1->2->3 via --promote-archive/--expect-timeline, plus missing-segment/early-target/archive-failure/missing-archive-part/corrupted-archive-part/truncated-segment/garbage-segment/missing-timeline-history negatives) via pitr_drill.sh --source-flavor pgrust --target-flavor pgrust --experimental-pgrust using $SELF_PITR_PG_BIN (not production evidence)" 0 ""
+                record_step "self-pitr" "SKIP" "dry-run: would attempt experimental pgrust self-PITR (pgrust source -> pgrust target, fresh --target-time now + reused-basebackup --target-lsn + concurrent-writer-during-basebackup + pgrcolumnar DML/compaction + extra-database/DDL-during-backup/sequence + pgrcolumnar by-reference pgrc_archive_parts + multi-promotion timeline history 1->2->3 via --promote-archive/--expect-timeline + in-tree SQL-only extension intagg + large object create/write/append + long-running transactions (abort/commit-before-target/commit-after-target) + tablespace with --relocate-tablespaces pg_basebackup -T mapping and target recovery, plus missing-segment/early-target/archive-failure/missing-archive-part/corrupted-archive-part/truncated-segment/garbage-segment/missing-timeline-history negatives) via pitr_drill.sh --source-flavor pgrust --target-flavor pgrust --experimental-pgrust using $SELF_PITR_PG_BIN (not production evidence)" 0 ""
             else
                 record_step "self-pitr" "SKIP" "dry-run: would SKIP experimental self-PITR because official PostgreSQL 18 tools (pg_basebackup, pg_verifybackup, psql) are unavailable: $SELF_PITR_PG_TOOLS_REASON" 0 ""
             fi

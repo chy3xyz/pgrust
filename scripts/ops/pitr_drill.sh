@@ -56,6 +56,20 @@ CONCURRENT_WRITER_SQLS=()
 CONCURRENT_WRITER_SQL_COUNT=0
 CONCURRENT_WRITER_INTERVAL=0.02
 CONCURRENT_WRITER_MAX=200
+RELOCATE_TABLESPACES=0
+TS_COUNT=0
+TS_OIDS=()
+TS_LOCS=()
+LONG_TX_SQLS=()
+LONG_TX_SQL_COUNT=0
+LONG_TX_OUTCOME=abort
+LONG_TX_OUTCOME_SET=0
+LONG_TX_FIFO=""
+LONG_TX_PID=""
+LONG_TX_LOG=""
+LONG_TX_FD_OPEN=0
+LONG_TX_APPNAME=pitr_drill_long_tx
+LONG_TX_READY_MARKER=pitr_drill_long_tx_ready
 
 TABLES=()
 TABLE_COUNT=0
@@ -172,6 +186,29 @@ Base backup / WAL:
                           0.02; fractional seconds allowed).
   --concurrent-writer-max N
                           Maximum concurrent writer iterations (default 200).
+  --relocate-tablespaces  Query source user tablespaces and pass
+                          pg_basebackup -T LOCATION=DIR for each, relocating
+                          their data under the disposable run dir. Recovered
+                          tablespace symlinks then resolve inside the run dir,
+                          which is removed on cleanup. Requires a fresh
+                          pg_basebackup (not --basebackup).
+  --long-transaction-sql SQL
+                          Experimental (requires --experimental-pgrust; not
+                          valid with --basebackup). Repeatable. Open one
+                          background source psql session, run BEGIN plus these
+                          SQL statements before pg_basebackup, and hold the
+                          transaction open across backup and target capture.
+                          --long-transaction-outcome controls its fate. Fails
+                          if the session does not reach idle-in-transaction.
+  --long-transaction-outcome MODE
+                          abort (default), commit-before-target, or
+                          commit-after-target. Requires --long-transaction-sql.
+                          abort rolls back after verification (uncommitted
+                          changes must be absent after PITR);
+                          commit-before-target commits after a fresh backup and
+                          before target capture (changes present);
+                          commit-after-target commits after target capture
+                          (changes excluded).
   --after-target-sql SQL  Experimental (requires --experimental-pgrust).
                           Repeatable. Run SQL on the source after the recovery
                           target is captured (after --target-time now's target
@@ -251,6 +288,17 @@ Notes:
     sets the named GUC for source psql sessions only (including post-target
     marker/target clocks); it is intended for experimental pgrust session
     options such as columnar by-reference archive parts.
+  - --relocate-tablespaces maps every source tablespace with a non-empty
+    location to <run-dir>/tablespaces/<oid> via pg_basebackup -T. This avoids
+    pg_basebackup's refusal to reuse a live tablespace directory and keeps the
+    restored tablespace copy disposable; pg_tablespace_location() on the
+    recovered target reports the mapped directory. The source catalogue still
+    records the original location, as in stock PostgreSQL base backups.
+  - --long-transaction-sql uses a background psql session connected over the
+    source socket/TCP with application_name=pitr_drill_long_tx. The script
+    waits for pg_stat_activity state 'idle in transaction' at a marker query
+    before starting pg_basebackup, then commits/rolls back via a FIFO. Cleanup
+    terminates the session if the drill fails, aborting any open transaction.
 EOF
 }
 
@@ -381,6 +429,14 @@ add_concurrent_writer_sql() {
     fi
     CONCURRENT_WRITER_SQLS[CONCURRENT_WRITER_SQL_COUNT]=$1
     CONCURRENT_WRITER_SQL_COUNT=$((CONCURRENT_WRITER_SQL_COUNT + 1))
+}
+
+add_long_transaction_sql() {
+    if [ -z "$1" ]; then
+        usage_error "--long-transaction-sql requires a non-empty SQL statement"
+    fi
+    LONG_TX_SQLS[LONG_TX_SQL_COUNT]=$1
+    LONG_TX_SQL_COUNT=$((LONG_TX_SQL_COUNT + 1))
 }
 
 add_source_guc() {
@@ -679,6 +735,30 @@ while [ $# -gt 0 ]; do
             add_concurrent_writer_sql "${1#*=}"
             shift
             ;;
+        --relocate-tablespaces)
+            RELOCATE_TABLESPACES=1
+            shift
+            ;;
+        --long-transaction-sql)
+            need_value "$1" "$#"
+            add_long_transaction_sql "$2"
+            shift 2
+            ;;
+        --long-transaction-sql=*)
+            add_long_transaction_sql "${1#*=}"
+            shift
+            ;;
+        --long-transaction-outcome)
+            need_value "$1" "$#"
+            LONG_TX_OUTCOME=$2
+            LONG_TX_OUTCOME_SET=1
+            shift 2
+            ;;
+        --long-transaction-outcome=*)
+            LONG_TX_OUTCOME=${1#*=}
+            LONG_TX_OUTCOME_SET=1
+            shift
+            ;;
         --concurrent-writer-interval)
             need_value "$1" "$#"
             CONCURRENT_WRITER_INTERVAL=$2
@@ -763,13 +843,26 @@ elif [ "$EXPERIMENTAL_PGRUST" -eq 1 ]; then
     usage_error "--experimental-pgrust requires --source-flavor pgrust and/or --target-flavor pgrust"
 fi
 
-if [ "$CONCURRENT_WRITER_SQL_COUNT" -gt 0 ] || [ "$AFTER_TARGET_SQL_COUNT" -gt 0 ] || [ "$AFTER_PROMOTE_SQL_COUNT" -gt 0 ] || [ -n "$PROMOTE_ARCHIVE" ] || [ "$SOURCE_GUC_COUNT" -gt 0 ]; then
+if [ "$CONCURRENT_WRITER_SQL_COUNT" -gt 0 ] || [ "$AFTER_TARGET_SQL_COUNT" -gt 0 ] || [ "$AFTER_PROMOTE_SQL_COUNT" -gt 0 ] || [ -n "$PROMOTE_ARCHIVE" ] || [ "$SOURCE_GUC_COUNT" -gt 0 ] || [ "$LONG_TX_SQL_COUNT" -gt 0 ] || [ "$LONG_TX_OUTCOME_SET" -eq 1 ]; then
     if [ "$EXPERIMENTAL_PGRUST" -ne 1 ]; then
-        usage_error "--concurrent-writer-sql/--after-target-sql/--after-promote-sql/--promote-archive/--source-guc are experimental and require --experimental-pgrust with a pgrust source/target"
+        usage_error "--concurrent-writer-sql/--after-target-sql/--after-promote-sql/--promote-archive/--source-guc/--long-transaction-sql/--long-transaction-outcome are experimental and require --experimental-pgrust with a pgrust source/target"
     fi
 fi
 if [ "$CONCURRENT_WRITER_SQL_COUNT" -gt 0 ] && [ -n "$BASEBACKUP_DIR" ]; then
     usage_error "--concurrent-writer-sql requires a fresh pg_basebackup and cannot be combined with --basebackup"
+fi
+if [ "$RELOCATE_TABLESPACES" -eq 1 ] && [ -n "$BASEBACKUP_DIR" ]; then
+    usage_error "--relocate-tablespaces requires a fresh pg_basebackup and cannot be combined with --basebackup"
+fi
+case "$LONG_TX_OUTCOME" in
+    abort|commit-before-target|commit-after-target) ;;
+    *) usage_error "--long-transaction-outcome must be abort, commit-before-target, or commit-after-target, got '$LONG_TX_OUTCOME'" ;;
+esac
+if [ "$LONG_TX_OUTCOME_SET" -eq 1 ] && [ "$LONG_TX_SQL_COUNT" -eq 0 ]; then
+    usage_error "--long-transaction-outcome requires --long-transaction-sql"
+fi
+if [ "$LONG_TX_SQL_COUNT" -gt 0 ] && [ -n "$BASEBACKUP_DIR" ]; then
+    usage_error "--long-transaction-sql requires a fresh pg_basebackup and cannot be combined with --basebackup"
 fi
 interval_re='^[0-9]+(\.[0-9]+)?$'
 if [[ ! "$CONCURRENT_WRITER_INTERVAL" =~ $interval_re ]]; then
@@ -1125,6 +1218,31 @@ if [ "$TARGET_FLAVOR" = pgrust ]; then
     warn "experimental pgrust restore target enabled: pgrust self-restore PITR with '$TARGET_POSTGRES_BIN' is not production-validated and is not evidence of production PITR readiness"
 fi
 
+if [ "$RELOCATE_TABLESPACES" -eq 1 ]; then
+    if ! TS_LIST_OUT=$(source_psql -At -F '|' \
+            -c "SELECT oid, pg_tablespace_location(oid) FROM pg_tablespace WHERE pg_tablespace_location(oid) <> '' ORDER BY oid" 2>/dev/null); then
+        die "failed to query source tablespaces for --relocate-tablespaces"
+    fi
+    if [ -n "$TS_LIST_OUT" ]; then
+        while IFS='|' read -r ts_oid ts_loc; do
+            [ -n "$ts_oid" ] || continue
+            case "$ts_oid" in
+                ''|*[!0-9]*) die "source returned non-numeric tablespace oid: '$ts_oid'" ;;
+            esac
+            [ -n "$ts_loc" ] || continue
+            case "$ts_loc" in
+                /*) ;;
+                *) die "source tablespace $ts_oid location is not absolute: '$ts_loc'" ;;
+            esac
+            TS_OIDS[TS_COUNT]=$ts_oid
+            TS_LOCS[TS_COUNT]=$ts_loc
+            TS_COUNT=$((TS_COUNT + 1))
+        done <<EOF
+$TS_LIST_OUT
+EOF
+    fi
+fi
+
 if [ "$DRY_RUN" -eq 1 ]; then
     info "dry-run: validation OK"
     info "dry-run: source=$SOURCE_FLAVOR $SOURCE_HOST:$SOURCE_PORT/$SOURCE_DB user=$SOURCE_USER wal_level=$SOURCE_WAL_LEVEL archive_mode=$SOURCE_ARCHIVE_MODE"
@@ -1163,6 +1281,17 @@ if [ "$DRY_RUN" -eq 1 ]; then
     fi
     if [ "$AFTER_TARGET_SQL_COUNT" -gt 0 ]; then
         info "dry-run: would run $AFTER_TARGET_SQL_COUNT --after-target-sql statement(s) on source after target capture (not run in dry-run)"
+    fi
+    if [ "$RELOCATE_TABLESPACES" -eq 1 ]; then
+        info "dry-run: would relocate $TS_COUNT source tablespace(s) under the disposable run dir via pg_basebackup -T"
+        i=0
+        while [ "$i" -lt "$TS_COUNT" ]; do
+            info "dry-run: tablespace ${TS_OIDS[$i]} ${TS_LOCS[$i]} -> <run-dir>/tablespaces/${TS_OIDS[$i]}"
+            i=$((i + 1))
+        done
+    fi
+    if [ "$LONG_TX_SQL_COUNT" -gt 0 ]; then
+        info "dry-run: would hold $LONG_TX_SQL_COUNT long-running transaction SQL statement(s) in a background source session across pg_basebackup (outcome=$LONG_TX_OUTCOME; not run in dry-run)"
     fi
     if [ "$AFTER_PROMOTE_SQL_COUNT" -gt 0 ]; then
         info "dry-run: would run $AFTER_PROMOTE_SQL_COUNT --after-promote-sql statement(s) on the recovered target after promotion (not run in dry-run)"
@@ -1227,6 +1356,107 @@ stop_concurrent_writer() {
     fi
 }
 
+# shellcheck disable=SC2329
+stop_long_transaction() {
+    local i=0
+    if [ "${LONG_TX_FD_OPEN:-0}" -eq 1 ]; then
+        exec 9>&- 2>/dev/null || true
+        LONG_TX_FD_OPEN=0
+    fi
+    if [ -n "${LONG_TX_PID:-}" ]; then
+        while kill -0 "$LONG_TX_PID" 2>/dev/null && [ "$i" -lt 20 ]; do
+            sleep 0.1
+            i=$((i + 1))
+        done
+        if kill -0 "$LONG_TX_PID" 2>/dev/null; then
+            kill -TERM "$LONG_TX_PID" 2>/dev/null || true
+            sleep 0.2
+        fi
+        if kill -0 "$LONG_TX_PID" 2>/dev/null; then
+            kill -KILL "$LONG_TX_PID" 2>/dev/null || true
+        fi
+        wait "$LONG_TX_PID" 2>/dev/null || true
+        LONG_TX_PID=""
+    fi
+}
+
+wait_long_tx_state() {
+    local expect=$1 desc=$2 i=0 state max
+    max=$((TIMEOUT * 5))
+    while [ "$i" -lt "$max" ]; do
+        if ! kill -0 "$LONG_TX_PID" 2>/dev/null; then
+            tail -n 40 "$LONG_TX_LOG" >&2 || true
+            die "long-running transaction session exited before $desc"
+        fi
+        state=$(source_psql -At -c "SELECT coalesce(state, '') || '|' || coalesce(query, '') FROM pg_stat_activity WHERE application_name = '$LONG_TX_APPNAME' ORDER BY pid LIMIT 1" 2>/dev/null || true)
+        case "$state" in
+            *"$expect"*)
+                return 0
+                ;;
+        esac
+        sleep 0.2
+        i=$((i + 1))
+    done
+    tail -n 40 "$LONG_TX_LOG" >&2 || true
+    die "timed out waiting for long-running transaction session to reach: $desc"
+}
+
+start_long_transaction() {
+    local fifo="$RUN_DIR/long-transaction.fifo" log="$RUN_DIR/long-transaction.log" i=0
+    LONG_TX_FIFO=$fifo
+    LONG_TX_LOG=$log
+    rm -f -- "$LONG_TX_FIFO"
+    if ! mkfifo -- "$LONG_TX_FIFO"; then
+        die "cannot create long-running transaction fifo: $LONG_TX_FIFO"
+    fi
+    (
+        PGAPPNAME="$LONG_TX_APPNAME" source_psql -X -A -t -v ON_ERROR_STOP=1 -f - <"$LONG_TX_FIFO"
+    ) >"$LONG_TX_LOG" 2>&1 &
+    LONG_TX_PID=$!
+    if ! exec 9>"$LONG_TX_FIFO"; then
+        die "cannot open long-running transaction fifo for writing: $LONG_TX_FIFO"
+    fi
+    LONG_TX_FD_OPEN=1
+    printf 'BEGIN;\n' >&9
+    while [ "$i" -lt "$LONG_TX_SQL_COUNT" ]; do
+        printf '%s\n' "${LONG_TX_SQLS[$i]}" >&9
+        i=$((i + 1))
+    done
+    printf "SELECT '%s';\n" "$LONG_TX_READY_MARKER" >&9
+    wait_long_tx_state "idle in transaction|SELECT '$LONG_TX_READY_MARKER'" "idle in transaction after running $LONG_TX_SQL_COUNT SQL statement(s)"
+    info "holding uncommitted long-running transaction open on source ($LONG_TX_SQL_COUNT SQL statement(s), outcome=$LONG_TX_OUTCOME)"
+}
+
+send_long_transaction_command() {
+    local cmd=$1 desc=$2
+    printf '%s;\n' "$cmd" >&9
+    wait_long_tx_state "idle|$cmd" "$desc"
+}
+
+close_long_transaction() {
+    local i=0
+    if [ "${LONG_TX_FD_OPEN:-0}" -eq 1 ]; then
+        printf '\\q\n' >&9 2>/dev/null || true
+        exec 9>&- 2>/dev/null || true
+        LONG_TX_FD_OPEN=0
+    fi
+    if [ -n "${LONG_TX_PID:-}" ]; then
+        while kill -0 "$LONG_TX_PID" 2>/dev/null && [ "$i" -lt 30 ]; do
+            sleep 0.1
+            i=$((i + 1))
+        done
+        if kill -0 "$LONG_TX_PID" 2>/dev/null; then
+            kill -TERM "$LONG_TX_PID" 2>/dev/null || true
+            sleep 0.2
+        fi
+        if kill -0 "$LONG_TX_PID" 2>/dev/null; then
+            kill -KILL "$LONG_TX_PID" 2>/dev/null || true
+        fi
+        wait "$LONG_TX_PID" 2>/dev/null || true
+        LONG_TX_PID=""
+    fi
+}
+
 start_concurrent_writer() {
     local interval=$1
     WRITER_STOP_FILE="$RUN_DIR/concurrent-writer.stop"
@@ -1265,6 +1495,7 @@ cleanup() {
     trap - EXIT INT TERM
     set +e
     stop_concurrent_writer
+    stop_long_transaction
     stop_local_server
     if [ -n "${RUN_DIR:-}" ]; then
         if [ "$KEEP" -eq 1 ]; then
@@ -1287,6 +1518,11 @@ DATA_DIR="$RUN_DIR/data"
 SOCKET_DIR="$RUN_DIR/socket"
 SERVER_LOG="$RUN_DIR/postgres.log"
 mkdir -p -- "$SOCKET_DIR" || die "cannot create socket directory"
+
+if [ "$LONG_TX_SQL_COUNT" -gt 0 ]; then
+    info "starting background long-running transaction on source ($LONG_TX_SQL_COUNT SQL statement(s), outcome=$LONG_TX_OUTCOME)"
+    start_long_transaction
+fi
 
 if [ -n "$BASEBACKUP_DIR" ]; then
     info "copying existing base backup into disposable work dir"
@@ -1328,9 +1564,19 @@ else
         WRITER_COUNT_BEFORE=$writer_count_now
         info "concurrent writer committed $WRITER_COUNT_BEFORE iteration(s) before pg_basebackup started"
     fi
+    BASEBACKUP_CMD=("$PG_BASEBACKUP_BIN" -h "$SOURCE_HOST" -p "$SOURCE_PORT" -U "$SOURCE_USER" \
+        -w -D "$DATA_DIR" -X stream -c fast)
+    if [ "$TS_COUNT" -gt 0 ]; then
+        mkdir -p -- "$RUN_DIR/tablespaces" || die "cannot create disposable tablespace directory"
+        ts_i=0
+        while [ "$ts_i" -lt "$TS_COUNT" ]; do
+            BASEBACKUP_CMD+=(-T "${TS_LOCS[$ts_i]}=$RUN_DIR/tablespaces/${TS_OIDS[$ts_i]}")
+            info "tablespace map: source=${TS_LOCS[$ts_i]} target=$RUN_DIR/tablespaces/${TS_OIDS[$ts_i]}"
+            ts_i=$((ts_i + 1))
+        done
+    fi
     info "running pg_basebackup from $SOURCE_HOST:$SOURCE_PORT (streaming WAL)"
-    if ! "$PG_BASEBACKUP_BIN" -h "$SOURCE_HOST" -p "$SOURCE_PORT" -U "$SOURCE_USER" \
-            -w -D "$DATA_DIR" -X stream -c fast; then
+    if ! "${BASEBACKUP_CMD[@]}"; then
         die "pg_basebackup failed"
     fi
     BASEBACKUP_END=$(date +%s)
@@ -1360,6 +1606,12 @@ if ! "$PG_VERIFYBACKUP_BIN" "$DATA_DIR" >"$RUN_DIR/verifybackup.log" 2>&1; then
     die "pg_verifybackup failed"
 fi
 info "pg_verifybackup OK"
+
+if [ "$LONG_TX_SQL_COUNT" -gt 0 ] && [ "$LONG_TX_OUTCOME" = commit-before-target ]; then
+    send_long_transaction_command COMMIT "idle after COMMIT"
+    info "committed long-running transaction on source before target capture"
+    close_long_transaction
+fi
 
 # --- Post-backup source workload / WAL switch ------------------------------
 
@@ -1394,6 +1646,12 @@ while [ "$i" -lt "$AFTER_TARGET_SQL_COUNT" ]; do
     info "executed --after-target-sql #$((i + 1)) on source"
     i=$((i + 1))
 done
+
+if [ "$LONG_TX_SQL_COUNT" -gt 0 ] && [ "$LONG_TX_OUTCOME" = commit-after-target ]; then
+    send_long_transaction_command COMMIT "idle after COMMIT"
+    info "committed long-running transaction on source after target capture (must be excluded by recovery)"
+    close_long_transaction
+fi
 
 if [ "$SWITCH_WAL" -eq 1 ]; then
     if ! OLD_WAL=$(source_psql -At -c "SELECT pg_walfile_name(pg_current_wal_lsn())"); then
@@ -1749,6 +2007,12 @@ while [ "$i" -lt "$VERIFY_SQL_COUNT" ]; do
     i=$((i + 1))
 done
 
+if [ "$LONG_TX_SQL_COUNT" -gt 0 ] && [ "$LONG_TX_OUTCOME" = abort ]; then
+    send_long_transaction_command ROLLBACK "idle after ROLLBACK"
+    info "rolled back uncommitted long-running transaction on source after verification"
+    close_long_transaction
+fi
+
 DRILL_END=$(date +%s)
 DRILL_SECONDS=$((DRILL_END - RECOVERY_START))
 if [ -n "$TARGET_LSN" ]; then
@@ -1757,7 +2021,10 @@ else
     TARGET_DESC="time:$TARGET_TIME"
 fi
 info "recovered_server=$RECOVERED_VERSION"
-PITR_EXTRA="timeline=$ACTUAL_TIMELINE after_promote_sql=$AFTER_PROMOTE_SQL_COUNT"
+PITR_EXTRA="timeline=$ACTUAL_TIMELINE after_promote_sql=$AFTER_PROMOTE_SQL_COUNT tablespaces=$TS_COUNT long_transaction_sql=$LONG_TX_SQL_COUNT"
+if [ "$LONG_TX_SQL_COUNT" -gt 0 ]; then
+    PITR_EXTRA="$PITR_EXTRA long_transaction_outcome=$LONG_TX_OUTCOME"
+fi
 if [ -n "$TARGET_TIMELINE" ]; then
     PITR_EXTRA="$PITR_EXTRA target_timeline=$TARGET_TIMELINE"
 fi

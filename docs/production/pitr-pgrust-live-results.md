@@ -1,8 +1,9 @@
 # Experimental pgrust PITR/basebackup live results (W43)
 
 Status: W43 deliverable plus W111 self-restore, W116 repeatable-mode, W119
-concurrent-writer/columnar, W126 extra-database/DDL/by-reference, and W141
-multi-promotion timeline-history/archive-corruption addenda (2026-12-22/23). Live Linux **aarch64**
+concurrent-writer/columnar, W126 extra-database/DDL/by-reference, W141
+multi-promotion timeline-history/archive-corruption, and W143
+extension/large-object/long-transaction/tablespace addenda (2026-12-22/23). Live Linux **aarch64**
 container attempt of the gated experimental pgrust PITR/basebackup path in
 `scripts/ops/pitr_drill.sh --source-flavor pgrust --experimental-pgrust`,
 using the W42 fast-profile pgrust binaries
@@ -1349,11 +1350,227 @@ capturing evidence at
 were installed, host `~/.cargo` was never mounted, and the main repository was
 not touched.
 
+## W143 addendum — extensions, large objects, long-running transactions, and tablespaces (2026-12-23)
+
+Status: W143 extends the experimental `self-pitr` drill to **in-tree SQL-only
+extensions, large objects, long-running transactions, and tablespaces**, live
+validated on Linux **aarch64** Docker `postgres:18` with a fresh W143
+fast-profile artifact built from the current tree (`c59b1b4758` plus W143
+script/doc changes; no Rust source changes). Result: **PASS** for the full
+experimental suite (4 PASS / 0 FAIL / 0 SKIP, 72 s total, `self-pitr` 70 s),
+default gate **PASS_WITH_SKIPS** (3 PASS / 0 FAIL / 1 SKIP, `self-pitr` gate
+exit 3), dry-run `DRY_RUN`, and offline `scripts/ops/test_pitr_drill.sh`
+**71/71** cases (host and container). **No pgrust recovery/archive/LO/
+tablespace/extension/long-transaction bug was found and no Rust fix was
+required.** This remains experimental small-scale evidence and **not**
+production PITR.
+
+### Harness additions
+
+- `scripts/ops/pitr_drill.sh` adds:
+  - `--relocate-tablespaces` (fresh basebackup only; rejected with
+    `--basebackup`): queries source user tablespaces with non-empty locations
+    and passes `pg_basebackup -T LOCATION=<run-dir>/tablespaces/<oid>` for each.
+    `--dry-run` lists each mapping; logs `tablespace map: source=... target=...`
+    and reports `tablespaces=N` in `PITR_DRILL_OK`. The restored
+    `pg_tblspc/<oid>` symlink resolves to the mapped disposable directory
+    (removed with the run dir), while the `pg_tablespace` catalog keeps the
+    original source location as in stock PostgreSQL base backups.
+  - `--long-transaction-sql SQL` (repeatable, experimental, fresh basebackup
+    only) and `--long-transaction-outcome abort|commit-before-target|
+    commit-after-target` (default `abort`). `pitr_drill.sh` opens a background
+    source `psql` session over a FIFO (`application_name=pitr_drill_long_tx`),
+    sends `BEGIN` plus the SQL statements before `pg_basebackup`, and waits for
+    `pg_stat_activity` state `idle in transaction` at a marker query before
+    starting the backup. `abort` rolls back after verification (uncommitted
+    rows/DDL must be absent after PITR); `commit-before-target` commits after a
+    fresh backup/verify and before post-backup SQL/target capture (changes
+    present); `commit-after-target` commits after target capture (changes
+    excluded). Cleanup terminates the session and aborts any open transaction
+    if the drill fails. `--dry-run` reports the planned statements/outcome and
+    `PITR_DRILL_OK` reports `long_transaction_sql=N` plus
+    `long_transaction_outcome=MODE`.
+- `scripts/ci/live-pgrust-drills.sh --modes self-pitr` adds:
+  - **Scenario 8 (in-tree SQL-only extension):** `CREATE EXTENSION intagg`,
+    table `self_pitr_ext_items` seeded through `int_array_aggregate`, enum view
+    `self_pitr_ext_view` using `int_array_enum`; post-backup insert/table
+    `self_pitr_ext_after`, post-target row; recovery asserts extension version
+    `1.1`, aggregate/enum functions usable, view rows=5, table rows 2/1, and
+    post-target row excluded. `intagg` is the staged extension with no
+    `module_pathname`/`LANGUAGE C` (pure SQL + internal builtins); library
+    extensions such as `pgcrypto`/`hstore`/`uuid-ossp` are unavailable in this
+    default fast-profile build (`could not access file`), because contrib
+    runtime builtins are only compiled under `main_main/full`.
+  - **Scenario 9 (large object):** creates LO 4242 with 3000 bytes
+    (`repeat('LO-BEFORE-', 300)`, spanning multiple LO pages), appends
+    `LO-AFTER` after backup plus creates LO 4243 via `lo_from_bytea`, and
+    creates post-target LO 4244; recovery asserts exact `lo_get` bytes for
+    4242/4243, post-target 4244 absent, references table rows=2, and join to
+    `pg_largeobject_metadata`.
+  - **Scenario 10a/10b/10c (long-running transactions):** separate fresh
+    basebackups per outcome. `abort`: uncommitted insert plus DDL (ALTER on a
+    separate pre-existing table and CREATE TABLE) held across `pg_basebackup`,
+    target capture, recovery, and verification, then rolled back; recovery
+    asserts rows=3 (no uncommitted row/column/table) and post-target row absent.
+    `commit-before-target`: long transaction inserts row 2 and adds column
+    `committed_before_col` after backup/verify and before target capture;
+    recovery asserts it is present alongside post-backup row 3 and post-target
+    row 4 excluded. `commit-after-target`: long transaction inserts row 2 and
+    creates a table after target capture; recovery asserts row 2 and the table
+    are excluded while post-backup row 3 is present.
+  - **Scenario 11 (tablespace):** `CREATE TABLESPACE self_pitr_ts LOCATION
+    <run-dir>/self-pitr/tablespace-src` and table+index in that tablespace;
+    drill runs fresh `pg_basebackup` with `--relocate-tablespaces` mapping to
+    `<pitr-run-dir>/tablespaces/16613`; recovery asserts table rows=2 with
+    expected notes, post-target row excluded, `pg_tablespace` row exists,
+    `pg_tablespace_location` is under `/tablespaces/`, and both table and index
+    `pg_relation_filepath` start with `pg_tblspc/`.
+- `scripts/ops/test_pitr_drill.sh` now runs **71 cases** (was 58): adds 13
+  cases for `--relocate-tablespaces` basebackup conflict/dry-run/mapping,
+  `--long-transaction-sql` experimental gating/empty SQL/outcome validation/
+  missing outcome SQL/basebackup conflict/dry-run outcomes; stub psql handles
+  `pg_tablespace_location`.
+
+### Live validation (fresh W143 artifact, Linux arm64 Docker)
+
+| Item | Value |
+|---|---|
+| Date (UTC) | 2026-12-23T00:13:31Z–00:14:44Z (full run 72 s, `self-pitr` 70 s; gate 1 s) |
+| Host / container | Docker 29.8.2 on macOS arm64, `postgres:18` image `sha256:5bf055c7e002b432aea71501b03b09c53097f68e4456a87529efb48637fae579` (Debian 13 trixie, official PG18.7 tools), non-root `postgres` |
+| pgrust artifact | Fresh W143 fast-profile build in Docker `rust:1.96-bookworm` (`rustc 1.96.0`), `cargo build --locked --profile fast-profile -p main_main -p initdb -p psql -j 12` -> `BUILD_RC=0`, 88 s (`Finished ... in 1m 27s`); isolated cargo volume, host `~/.cargo` not mounted. Artifact at `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w143-pitr/bin` mounted read-only at `/art`; 48 staged extension controls |
+| Artifact hashes | `postgres` SHA-256 `50cd2ec2d78277c994c9ebaf8585a0d03cbb96cfa731fcf44de7ed2086ed318f`; `initdb` `3466cc16ca00930acc2ceeb735a82e379f1f61ff1c0490405ccb58cabbdf18e6`; `psql` `6f227769604a157a556ad1a96635f1ff5d9214c077d3a57abd42d8c552848f6a` (`bin/SHA256SUMS`) |
+| Official PG18 tools | `/usr/lib/postgresql/18/bin` (`postgres`, `pg_basebackup`, `pg_verifybackup`, `psql` 18.7 Debian 18.7-1.pgdg13+5) |
+| Repository state | worktree `/Users/nx3/ws_outrepo/pgrust-wt/w143-pitr-objects`, branch `swarm/w143-pitr-objects`, base `c59b1b4758`, W143 script/test/doc edits only (no Rust edits) |
+| Evidence outside repo | `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w143-pitr/` (`env.txt`, `log-excerpts.txt`, `README.md`, `logs/build.log`, `out/` reports/JSON/logs, `out/self-pitr-rundir/` kept run logs) |
+
+Exact commands in the container (worktree/artifact read-only, reports in
+`/out`):
+
+```bash
+docker exec w143-pitr-lab bash -lc 'cd /repo && bash scripts/ops/test_pitr_drill.sh'
+docker exec w143-pitr-lab bash -lc 'cd /repo && bash scripts/ci/live-pgrust-drills.sh \
+  --bin-dir /art --pg-bin /usr/lib/postgresql/18/bin --modes self-pitr \
+  --experimental-pgrust-pitr --timeout 60 --keep \
+  --report /out/self-pitr-report.md --json-report /out/self-pitr-report.json'
+docker exec w143-pitr-lab bash -lc 'cd /repo && bash scripts/ci/live-pgrust-drills.sh \
+  --bin-dir /art --pg-bin /usr/lib/postgresql/18/bin --modes self-pitr \
+  --timeout 60 --report /out/self-pitr-gate.md --json-report /out/self-pitr-gate.json'
+docker exec w143-pitr-lab bash -lc 'cd /repo && bash scripts/ci/live-pgrust-drills.sh \
+  --bin-dir /art --pg-bin /usr/lib/postgresql/18/bin --modes self-pitr \
+  --experimental-pgrust-pitr --dry-run --report /out/self-pitr-dry-run.md \
+  --json-report /out/self-pitr-dry-run.json'
+```
+
+Results (all exit 0): offline **71/71** host and container; full run JSON
+`status=PASS`, 4 PASS / 0 FAIL / 0 SKIP, 72 s (`self-pitr` 70 s); gate JSON
+`status=PASS_WITH_SKIPS`, 3 PASS / 0 FAIL / 1 SKIP with `self-pitr` SKIP detail
+`pitr_drill.sh (exit 3)`; dry-run JSON `status=DRY_RUN` (1 PASS / 0 FAIL /
+3 SKIP) listing the new extension/large-object/long-transaction/tablespace
+scenarios.
+
+Exact new sub-log highlights (kept under `w143-pitr/out/self-pitr-rundir/self-pitr/`):
+
+```text
+self-pitr-extension.log:
+  table public.self_pitr_ext_items: rows=2 (expected OK)
+  table public.self_pitr_ext_after: rows=1 (expected OK)
+  --verify-sql #1..#8: OK
+  PITR_DRILL_OK ... tables=2 verify_sql=8 ... after_target_sql=1 tablespaces=0 long_transaction_sql=0 recovery_seconds=1 total_seconds=1
+
+self-pitr-large-object.log:
+  table public.self_pitr_lo_refs: rows=2 (expected OK)
+  --verify-sql #1..#6: OK
+  PITR_DRILL_OK ... tables=1 verify_sql=6 ... after_target_sql=1 tablespaces=0 long_transaction_sql=0 recovery_seconds=1 total_seconds=1
+
+self-pitr-longtx-abort.log:
+  holding uncommitted long-running transaction open on source (2 SQL statement(s), outcome=abort)
+  recovery promoted after 1s (pg_is_in_recovery=false)
+  table public.self_pitr_longtx: rows=3 (expected OK)
+  --verify-sql #1..#5: OK
+  rolled back uncommitted long-running transaction on source after verification
+  PITR_DRILL_OK ... long_transaction_sql=2 long_transaction_outcome=abort recovery_seconds=1 total_seconds=2
+
+self-pitr-longtx-commit-before.log:
+  committed long-running transaction on source before target capture
+  table public.self_pitr_longtx_before: rows=3 (expected OK)
+  --verify-sql #1..#4: OK
+  PITR_DRILL_OK ... long_transaction_sql=2 long_transaction_outcome=commit-before-target recovery_seconds=1 total_seconds=1
+
+self-pitr-longtx-commit-after.log:
+  committed long-running transaction on source after target capture (must be excluded by recovery)
+  table public.self_pitr_longtx_after: rows=2 (expected OK)
+  --verify-sql #1..#3: OK
+  PITR_DRILL_OK ... long_transaction_sql=2 long_transaction_outcome=commit-after-target recovery_seconds=1 total_seconds=1
+
+self-pitr-tablespace.log:
+  tablespace map: source=/tmp/pgrust-live-drills.6SvGK8/self-pitr/tablespace-src target=/tmp/pgrust-pitr-drill.KIjUdL/tablespaces/16613
+  pg_verifybackup OK
+  recovery promoted after 1s (pg_is_in_recovery=false)
+  table public.self_pitr_ts_items: rows=2 (expected OK)
+  --verify-sql #1..#6: OK
+  PITR_DRILL_OK ... tables=1 verify_sql=6 ... after_target_sql=1 tablespaces=1 long_transaction_sql=0 recovery_seconds=1 total_seconds=1
+```
+
+### Findings, non-blockers, and remaining gaps (W143)
+
+- **No pgrust blocker found; no Rust fix required.** pgrust restored
+  in-tree SQL-only extension objects, large-object bytes (including multi-page
+  LO 4242 plus post-backup LO 4243 and post-target exclusion), all three
+  long-running-transaction outcomes with pg_stat_activity/FIFO coordination,
+  and a relocated tablespace with table/index filepaths under `pg_tblspc` and
+  rows present. Existing W43/W111/W116/W119/W126/W141 scenarios and negatives
+  remained green.
+- **Tablespace mapping is required for stock `pg_basebackup`:** with a live
+  tablespace directory, plain `pg_basebackup -D` failed with `directory
+  ".../tablespace-src" exists but is not empty`; `--relocate-tablespaces`
+  passes `-T source=<run-dir>/tablespaces/<oid>` and both `pg_verifybackup` and
+  pgrust recovery succeed. This is standard PostgreSQL basebackup behavior
+  handled by the harness, not a pgrust recovery bug. The recovered catalog
+  still records the original source location; only the `pg_tblspc` symlink
+  resolves to the mapped disposable directory.
+- **Extension coverage is SQL-only by design in this default build:** the
+  fast-profile artifact stages 48 controls but `CREATE EXTENSION pgcrypto` /
+  `hstore` / `uuid-ossp` fail with `could not access file` because the contrib
+  runtime builtins are feature-gated under `main_main/full`; `intagg` works
+  because it is pure SQL + internal builtins. PITR of library-backed extensions
+  (`pgcrypto`/`hstore`/etc.) remains untested here (W48 validated extension
+  creation/use on a full-feature binary, not PITR); use a `--features
+  main_main/full` artifact for that follow-up.
+- **Harness lessons (not pgrust defects):** pgrust (like PostgreSQL) rejects
+  `CREATE TABLESPACE` inside a multi-statement `psql -c` implicit transaction
+  block, so the harness issues it as a separate command; an initial long-tx
+  abort scenario ran `ALTER TABLE` on the same table a post-backup insert
+  targeted, blocking on the expected `AccessExclusiveLock`, so the scenario
+  alters a separate table. The commit-before-target hook runs immediately after
+  basebackup/verify (before post-backup SQL) so committed DDL is visible to
+  subsequent source SQL.
+- **Still untested (remaining gaps):** library-backed extension PITR
+  (`pgcrypto`/`hstore`/etc. on a full-feature build), multiple tablespaces or
+  `CREATE TABLESPACE` after backup, very large/multi-GB LOs or `lo_import`/
+  `lo_export` filesystem paths, WALGEN-stamp missing-generation negative (the
+  archived `.pgrc` part corruption covers corrupt part content, not the
+  WALGEN generation-stamp check), high-volume/MVCC/columnar scale, prepared/
+  two-phase xacts or error-injected long transactions, archive retention/
+  pruning/backlog monitoring, ENOSPC/EIO/fsync/power loss, offsite/encryption,
+  x86_64/release builds, hosted CI wiring (workflow/verify-all comments still
+  mention older case counts), and RTO/RPO policy.
+- **Still not production PITR evidence.** Native PostgreSQL 18 remains the
+  supported PITR path; pgrust is `v0.4-beta` and the `self-pitr` mode remains
+  gated/experimental.
+
+### W143 cleanup
+
+The `w143-pitr-lab` and `w143-build` containers, isolated cargo volume, and
+all `/tmp` state inside containers were removed after capturing evidence at
+`/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w143-pitr/`; no host packages
+were installed, host `~/.cargo` was never mounted, and the main repository was
+not touched.
+
 ## Related documents
 
-- `scripts/ops/pitr_drill.sh` (harness fix in W43, pgrust target in W111, concurrent-writer/after-target options in W119, experimental source-session GUC in W126, timeline/promotion options in W141)
-- `scripts/ops/test_pitr_drill.sh` (W111 offline tests, extended by W116, W119, W126 and W141 to 58 cases)
-- `scripts/ci/live-pgrust-drills.sh` (live harness; W116 `self-pitr` mode, W119 concurrent-writer and pgrcolumnar scenarios, W126 extra-database/DDL/sequence and pgrcolumnar by-reference scenarios, W141 multi-promotion timeline history and archive-corruption negatives)
+- `scripts/ops/pitr_drill.sh` (harness fix in W43, pgrust target in W111, concurrent-writer/after-target options in W119, experimental source-session GUC in W126, timeline/promotion options in W141, tablespace-relocation and long-running-transaction options in W143)
+- `scripts/ops/test_pitr_drill.sh` (W111 offline tests, extended by W116, W119, W126, W141 and W143 to 71 cases)
+- `scripts/ci/live-pgrust-drills.sh` (live harness; W116 `self-pitr` mode, W119 concurrent-writer and pgrcolumnar scenarios, W126 extra-database/DDL/sequence and pgrcolumnar by-reference scenarios, W141 multi-promotion timeline history and archive-corruption negatives, W143 extension/large-object/long-transaction/tablespace scenarios)
 - `docs/runbooks/backup-restore-pitr.md`
 - `docs/production/GOALS.md` (G1, G7)
 - `docs/production/linux-build-live-results.md`

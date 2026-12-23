@@ -88,7 +88,7 @@ Details and caveats:
 | `scripts/ops/restore_drill.sh` (`--mode local`) | `initdb`, `postgres`, `pg_restore`, `psql` | Official PostgreSQL 18 server+client tools via `PG_BIN`/`--pg-bin` or `PATH`; major 18 is enforced |
 | `scripts/ops/restore_drill.sh` (`--mode docker`) | Docker CLI and a locally present `postgres:18` image | The image must be pre-pulled/preloaded; the script never pulls images |
 | `scripts/ops/pitr_drill.sh` | `pg_basebackup`, `pg_verifybackup`, `psql`; native target also `postgres`; pgrust target uses pgrust `postgres` (optional `psql`) and share tree via `--target-pg-bin`/`--target-pgrust-sharedir` | Official PostgreSQL 18 tools via `PG_BIN`/`--pg-bin` or `PATH` for backup/verify/client; major 18 is enforced for native and pgrust target binaries |
-| `scripts/ci/live-pgrust-drills.sh --modes self-pitr --experimental-pgrust-pitr` | Built pgrust `postgres`/`initdb`/`psql` + share tree; official PG18 `pg_basebackup`, `pg_verifybackup`, `psql` | Experimental repeatable self-PITR harness (W119 adds concurrent-writer-during-basebackup and `pgrcolumnar` DML/flush/compaction scenarios; W126 adds extra-database/schema/sequence+DDL-during/after-backup and `pgrcolumnar` by-reference `pgrc_archive_parts` + missing-archive-part negative; W141 adds multi-promotion timeline history 1->2->3 via `--promote-archive`/`--target-timeline`/`--expect-timeline` plus corrupted `.pgrc` part, truncated/garbage WAL segment, and missing-timeline-history negatives); requires `--bin-dir` (artifact) and `--pg-bin`/`PG_BIN` (or PG18 tools on `PATH`); default without `--experimental-pgrust-pitr` only checks the gate and SKIPs, and missing PG18 tools SKIP the experimental step with an explicit reason |
+| `scripts/ci/live-pgrust-drills.sh --modes self-pitr --experimental-pgrust-pitr` | Built pgrust `postgres`/`initdb`/`psql` + share tree; official PG18 `pg_basebackup`, `pg_verifybackup`, `psql` | Experimental repeatable self-PITR harness (W119 adds concurrent-writer-during-basebackup and `pgrcolumnar` DML/flush/compaction scenarios; W126 adds extra-database/schema/sequence+DDL-during/after-backup and `pgrcolumnar` by-reference `pgrc_archive_parts` + missing-archive-part negative; W141 adds multi-promotion timeline history 1->2->3 via `--promote-archive`/`--target-timeline`/`--expect-timeline` plus corrupted `.pgrc` part, truncated/garbage WAL segment, and missing-timeline-history negatives; W143 adds in-tree SQL-only extension `intagg` create/use, large-object `lo_*` create/put/append, long-running transaction abort/commit-before-target/commit-after-target scenarios via `--long-transaction-sql`/`--long-transaction-outcome`, and a tablespace scenario with `--relocate-tablespaces` `pg_basebackup -T` mapping); requires `--bin-dir` (artifact) and `--pg-bin`/`PG_BIN` (or PG18 tools on `PATH`); default without `--experimental-pgrust-pitr` only checks the gate and SKIPs, and missing PG18 tools SKIP the experimental step with an explicit reason |
 
 Common prerequisites: bash (the scripts are compatible with bash 3.2+), standard
 POSIX utilities (`find`, `awk`, `sed`, `mktemp`, `date`, `cp`, `rm`), and either
@@ -631,6 +631,31 @@ Target-time/target-LSN semantics and source mutations:
   `pgrust.pgrc_ref_min_bytes=1` to exercise columnar by-reference WAL/archive
   parts. `--dry-run` reports each setting and `PITR_DRILL_OK` includes
   `source_gucs=N`.
+- `--relocate-tablespaces` queries source user tablespaces with a non-empty
+  location and passes `pg_basebackup -T LOCATION=<run-dir>/tablespaces/<oid>`
+  for each on a fresh base backup (rejected with `--basebackup`). This avoids
+  stock `pg_basebackup` refusing an existing non-empty tablespace directory and
+  keeps the restored tablespace copy under the disposable run directory, which
+  cleanup removes. On the recovered target the `pg_tblspc/<oid>` symlink
+  resolves to the mapped directory (`pg_tablespace_location()` reports it),
+  while the `pg_tablespace` catalog still records the source location as in
+  stock PostgreSQL base backups. `--dry-run` lists each mapping and
+  `PITR_DRILL_OK` reports `tablespaces=N`.
+- `--long-transaction-sql SQL` (repeatable; experimental, requires
+  `--experimental-pgrust` and a fresh base backup, not `--basebackup`) opens a
+  background source `psql` session over a FIFO with
+  `application_name=pitr_drill_long_tx`, runs `BEGIN` plus the SQL statements
+  before `pg_basebackup`, and waits for `pg_stat_activity` state
+  `idle in transaction` at a marker query before starting the backup.
+  `--long-transaction-outcome MODE` selects `abort` (default; roll back after
+  verification so uncommitted rows/DDL must be absent after PITR),
+  `commit-before-target` (commit after a fresh base backup/verify and before
+  post-backup SQL/target capture, so changes must be present), or
+  `commit-after-target` (commit after target capture, so changes must be
+  excluded). Cleanup terminates the session and aborts any open transaction if
+  the drill fails. `--dry-run` reports the planned statements/outcome and
+  `PITR_DRILL_OK` reports `long_transaction_sql=N` and
+  `long_transaction_outcome=MODE`.
 - `--concurrent-writer-sql SQL` (repeatable; experimental, requires
   `--experimental-pgrust` and a fresh base backup, not `--basebackup`) runs SQL
   on the source in a background commit loop while `pg_basebackup` runs, then
@@ -738,31 +763,51 @@ Gating and SKIP behavior:
   `--promote-archive` writing `00000002.history` + timeline-2 WAL, then restore
   from the same base backup + merged archive to `--target-lsn <promoted_lsn>`
   with `--target-timeline latest --expect-timeline 3`, verifying rows at both
-  stages and parent/current history files); (8) a missing-segment negative
-  (removes the target WAL segment from a copied archive; recovery must fail,
-  exit 1); (9) an early-target negative (`--target-time '2000-01-01
-  00:00:00+00'`; promotion alone is not success, so the strict row assertion
-  must fail, exit 1); (10) a failing-archive negative (`archive_command=false`,
-  `--archive-wait 2`; wait timeout exits 1); (11) a missing-archive-part
-  negative (removes `.pgrc` parts from a copied archive; recovery must exit 1
-  with the fail-loud `FILE_REF ... is not available` error); (12) a
-  corrupted-archive-part negative (garbage bytes in archived `.pgrc` parts;
-  exit 1 with `does not hold the referenced bytes`); (13) truncated and
-  garbage archived WAL segment negatives (exit 1 with wrong-size or invalid
-  magic/FATAL); and (14) a missing-timeline-history negative (explicit
-  `--target-timeline 2` without `00000002.history`; exit 1 with `recovery
-  target timeline 2 does not exist`). Any unexpected success or wrong exit code
-  is a FAIL.
+  stages and parent/current history files); (8) an in-tree SQL-only extension
+  scenario (`CREATE EXTENSION intagg`, aggregate/enum view, table data/DDL
+  before and after backup, post-target row excluded, extension version and
+  functions usable after restore); this default fast-profile build stages
+  `intagg` without `module_pathname`/`LANGUAGE C`, while library-backed
+  extensions such as `pgcrypto`, `hstore`, and `uuid-ossp` fail with
+  `could not access file` because contrib runtime builtins are only compiled
+  under the `full` feature build; (9) a large-object scenario
+  (`lo_create`/`lo_put`/`lo_get`/`lo_from_bytea`, multi-page pre-backup bytes,
+  post-backup append and new LO, post-target LO excluded, references table and
+  `pg_largeobject_metadata` verified); (10) long-running transaction scenarios:
+  uncommitted insert + DDL held open across `pg_basebackup`, target capture and
+  recovery, rolled back after verification (uncommitted row/column/table
+  absent); committed long transaction before target present (row + added
+  column); committed long transaction after target excluded (row + created
+  table); (11) a tablespace scenario (`CREATE TABLESPACE ... LOCATION` under
+  the run dir, table and index in that tablespace, fresh `pg_basebackup` with
+  `--relocate-tablespaces` mapping via `-T`, recovered rows and
+  `pg_tblspc/<oid>` table/index filepaths, mapped `pg_tablespace_location`,
+  post-target row excluded); (12) a missing-segment negative (removes the
+  target WAL segment from a copied archive; recovery must fail, exit 1); (13)
+  an early-target negative (`--target-time '2000-01-01 00:00:00+00'`; promotion
+  alone is not success, so the strict row assertion must fail, exit 1); (14) a
+  failing-archive negative (`archive_command=false`, `--archive-wait 2`; wait
+  timeout exits 1); (15) a missing-archive-part negative (removes `.pgrc`
+  parts from a copied archive; recovery must exit 1 with the fail-loud
+  `FILE_REF ... is not available` error); (16) a corrupted-archive-part
+  negative (garbage bytes in archived `.pgrc` parts; exit 1 with `does not
+  hold the referenced bytes`); (17) truncated and garbage archived WAL segment
+  negatives (exit 1 with wrong-size or invalid magic/FATAL); and (18) a
+  missing-timeline-history negative (explicit `--target-timeline 2` without
+  `00000002.history`; exit 1 with `recovery target timeline 2 does not exist`).
+  Any unexpected success or wrong exit code is a FAIL.
 - The mode is **experimental and not production evidence**. It is intentionally
   not wired into the weekly `live-smoke` workflow or PR mandatory gates (the
   `ubuntu-24.04` job does not install official PG18 tools); run it locally or
   in an explicit `postgres:18` container with a built artifact. Offline
-  `scripts/ops/test_pitr_drill.sh` covers 58 option/validation/stub-failure
+  `scripts/ops/test_pitr_drill.sh` covers 71 option/validation/stub-failure
   cases including missing/empty archive validation, concurrent-writer,
   after-promote/promote-archive and source-GUC gating/validation, timeline
   validation/dry-run, extra-database/verify-db and post-backup DDL dry-run
-  cases, and unsupported flags. W116, W119, W126 and W141 live results are
-  recorded in `docs/production/pitr-pgrust-live-results.md`.
+  cases, `--relocate-tablespaces` conflict/dry-run mapping, long-transaction
+  gating/outcome/conflict/dry-run validation, and unsupported flags. W116,
+  W119, W126, W141 and W143 live results are recorded in
+  `docs/production/pitr-pgrust-live-results.md`.
 
 ### 5.3 pgrust-specific PITR path is gated
 
@@ -799,8 +844,13 @@ Both the pgrust source and pgrust target paths are gated:
   timeline-2 WAL recovered from the timeline-1 base backup) plus corrupted
   `.pgrc` archive-part, truncated/garbage WAL-segment, and missing-timeline-
   history negatives, live-passing on the same artifact (no pgrust Rust change
-  needed). See `docs/production/pitr-pgrust-live-results.md`. These are
-  experimental small-scale results, not production PITR evidence.
+  needed); W143 added in-tree SQL-only extension `intagg` create/use, large
+  objects (`lo_*`), long-running transactions (abort/commit-before-target/
+  commit-after-target via `--long-transaction-sql`/`--long-transaction-outcome`),
+  and tablespace relocation via `--relocate-tablespaces`, live-passing on a
+  fresh W143 fast-profile artifact (again no pgrust Rust change needed). See
+  `docs/production/pitr-pgrust-live-results.md`. These are experimental
+  small-scale results, not production PITR evidence.
 - If the source reports a pgrust server version while `--source-flavor native`
   is selected, the script refuses to proceed. Point at a native PostgreSQL 18
   source for the reference drill, or use the explicitly gated experimental
@@ -814,16 +864,18 @@ For the current wedge (pgrust as read-only analytical replica/query engine with
 native PostgreSQL 18 as source of truth), run PITR drills against the native
 PostgreSQL 18 primary. Do not claim production pgrust PITR or self-restore
 capability based on the experimental cross-check/self-restore drills; larger
-scale, extensions/tablespaces, large objects, long transactions, high-volume/
-MVCC workloads, WALGEN-stamp missing-generation checks, high-volume/concurrent
-columnar DML/compaction, fsync/power loss, offsite/encryption, archive
-retention/backlog monitoring, supported native tooling, and scheduled CI
-drills remain open. The `self-pitr` harness mode covers only small-table heap
-time/LSN, a small concurrent-writer window, a small `pgrcolumnar`
-DML/flush/compaction table, a small extra database with schema/sequence and
-DDL during/after backup, a small `pgrcolumnar` by-reference
-`pgrc_archive_parts` table, a small two-promotion timeline-history chain
-(timeline 1 -> 2 -> 3), and the archive-failure/missing-segment/early-target/
+scale, library-backed extension runtime code requiring a `full` feature build
+(for example `pgcrypto`/`hstore`/`uuid-ossp`, not merely SQL-only `intagg`),
+high-volume/MVCC/columnar workloads, WALGEN-stamp missing-generation checks,
+fsync/power loss, offsite/encryption, archive retention/backlog monitoring,
+supported native tooling, and scheduled CI drills remain open. The `self-pitr`
+harness mode covers small-table heap time/LSN, a small concurrent-writer
+window, a small `pgrcolumnar` DML/flush/compaction table, a small extra
+database with schema/sequence and DDL during/after backup, a small
+`pgrcolumnar` by-reference `pgrc_archive_parts` table, a small two-promotion
+timeline-history chain (timeline 1 -> 2 -> 3), a small SQL-only extension,
+large objects, three bounded long-running-transaction outcomes, a single
+relocated tablespace, and the archive-failure/missing-segment/early-target/
 missing-archive-part/corrupted-archive-part/truncated-segment/garbage-segment/
 missing-timeline-history negatives.
 
@@ -1097,11 +1149,13 @@ Rules for every branch:
   scenarios with a missing-archive-part negative; W141 added multi-promotion
   timeline history (timeline 1 -> 2 -> 3) and corrupted archive-part,
   truncated/garbage WAL-segment, and missing-timeline-history negatives, also
-  live-passing on the same artifact
+  live-passing on the same artifact; W143 added in-tree SQL-only extension
+  `intagg`, large objects, long-running transactions, and a relocated
+  tablespace scenario, live-passing on a fresh W143 fast-profile artifact
   (`docs/production/pitr-pgrust-live-results.md`). Those remain experimental
-  small-scale runs, not production PITR readiness or
-  scale/extension/tablespace/large-object/long-transaction/WALGEN-stamp/
-  fsync/offsite validation, and the mode is not wired into the weekly CI job.
+  small-scale runs, not production PITR readiness or scale/library-extension/
+  high-volume-MVCC/WALGEN-stamp/fsync/offsite validation, and the mode is not
+  wired into the weekly CI job.
   pgrust v0.4-beta is not recommended as a production primary; keep native
   PostgreSQL 18 as source of truth for data you cannot afford to lose.
 - **Logical dump/restore compatibility caveats.** `restore_drill.sh` targets a
@@ -1144,9 +1198,10 @@ Rules for every branch:
 - **Drills are disposable-target tools, not production failover.** Neither
   `restore_drill.sh` nor `pitr_drill.sh` modifies production data by design
   (except explicitly requested `--after-backup-sql`, `--after-target-sql`,
-  `--concurrent-writer-sql`, `--source-guc`, `--switch-wal`, and
-  `--target-time now` on the source in `pitr_drill.sh`). Follow the production
-  recovery outline in Section 5.4 with change approval for real incidents.
+  `--concurrent-writer-sql`, `--source-guc`, `--long-transaction-sql`,
+  `--switch-wal`, and `--target-time now` on the source in `pitr_drill.sh`).
+  Follow the production recovery outline in Section 5.4 with change approval
+  for real incidents.
 - **Tooling environment.** The scripts require bash 3.2+ and either
   `sha256sum` or `shasum`; official PostgreSQL 18 binary major version is
   enforced. `restore_drill.sh --mode docker` requires a local Docker daemon and
