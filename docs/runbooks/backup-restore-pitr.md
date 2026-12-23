@@ -103,6 +103,7 @@ POSIX utilities (`find`, `awk`, `sed`, `mktemp`, `date`, `cp`, `rm`), and either
 |---|---|---|---|
 | `backup_logical.sh` | Consistent custom-format logical dump of one database, plus `.sha256` and `.meta`, optional compression, streaming OpenSSL AES-256-CBC encryption (`.dump.enc`), verified offsite directory replication/manifest, and local/offsite retention pruning | `--dry-run` / `--check`: validates arguments, tools, connection, server version, and output directory; no dump or prune | `0` success, `1` runtime/validation error, `2` usage error |
 | `restore_drill.sh` | Restore a custom-format dump (including encrypted `.dump.enc` with `--passphrase-file`; ciphertext checksum verified before decrypting into a private 0700 temp dir) into a brand-new disposable PostgreSQL 18 cluster (local or Docker), verify integrity/counts/checksums/SQL, then clean up | `--dry-run` / `--check`: validates arguments, tools, dump/checksum, and target safety; no server start | `0` success, `1` runtime/validation error, `2` usage error |
+| `backup_cadence.sh` | Scheduled/frequent cadence verification: discovers newest local/offsite backup set, verifies sidecar format/security/ownership, metadata, checksum, offsite byte/SHA-256/sidecar equality and `offsite-manifest.tsv` `status=verified`, age/RPO, retention counts, plaintext/encryption policy, then optionally runs `restore_drill.sh` (offsite preferred) to measure wall-clock RTO and emits JSON/Markdown reports plus append-only JSONL history | `--dry-run` / `--check`: validates artifacts/RPO/retention and (in full mode) `restore_drill.sh --dry-run`; no server, reports, history, or work dir; `--verify-only`/`--no-restore` skips the restore | `0` PASS, `1` verification/restore failure, `2` usage error |
 | `pitr_drill.sh` | PITR drill: base backup plus archived WAL recovered to a target time or LSN in a disposable cluster, verify, then clean up. Default target is native PostgreSQL 18; experimental `--target-flavor pgrust --target-pg-bin DIR` recovers into pgrust itself | `--dry-run` / `--check`: validates arguments, tools, source connection, WAL archive, basebackup directory, target flavor/binaries/share, and target settings; no base backup, source SQL, recovery, or temp dirs | `0` success, `1` runtime/validation error, `2` usage error, `3` pgrust source/target path gated |
 | `walgen_lifecycle_drill.sh` | Disposable pgrcolumnar WALGEN lifecycle, hot-standby streaming, pause/SIGKILL failover and recovery-negative drill (official PG18 `pg_basebackup`/`pg_verifybackup` + pgrust standby); gated promotion via `--experimental-pgrust-promote` | `--check`/`--dry-run`: validates artifact/PG18 tools/versions/ports/work dir and prints plan; no server, writes nothing | `0` success (or `--check`/`--no-promote`), `1` runtime/validation error, `2` usage error, `3` promotion gated |
 | `walgen_fault_repair_drill.sh` | Disposable pgrust WALGEN publish fault-injection + offline `--repair-walgen` drill (fault shim one-shot errors; old stamp preserved pre-rename, tmp cleanup/stale-tmp refusal, post-rename dir-fsync rerun idempotent; JSON report validated fail-closed) | `--check`/`--dry-run`: validates options/artifact/pg_checksums `--repair-walgen`/shim/ports/work dir/JSON report path and prints plan; no server, writes nothing | `0` success (or `--check`), `1` runtime/validation failure, `2` usage error |
@@ -596,9 +597,10 @@ restore_drill.sh: RESTORE_DRILL_OK mode=local dump=appdb_20261222T020000Z.dump t
 Record the drill result, backup artifact/checksum, verification assertions, and
 measured RTO in the drill log template in Section 7. Encrypted restores also log
 `decrypted encrypted dump in private temporary directory (ciphertext checksum
-OK)` and `encrypted_backup=yes`. This runbook provides manual commands and
-recording guidance only; a scheduled/automated restore-drill RTO/RPO cadence
-and historical record are not wired in this checkout. If the drill fails:
+OK)` and `encrypted_backup=yes`. For scheduled/automated verification and
+recorded RTO/RPO history use `backup_cadence.sh` (Section 4.6), which wraps
+`restore_drill.sh` and writes JSON/Markdown/JSONL cadence records. If the drill
+fails:
 
 1. Re-run with `--keep` (and a fresh empty `--data-dir` or default temp dir) to
    preserve logs and the disposable data directory.
@@ -609,6 +611,176 @@ and historical record are not wired in this checkout. If the drill fails:
 3. Treat a failed scheduled restore drill as a backup incident: alert, preserve
    the failing artifact, try the next newest verified backup, and record the
    incident and recovery-point gap.
+
+### 4.6 Scheduled cadence verification and recorded RTO/RPO history
+
+`scripts/ops/backup_cadence.sh` turns the manual backup/restore drill into a
+schedulable, fail-closed cadence check. It is intentionally read-only with
+respect to backup artifacts and disposable for restore targets. Typical runs:
+
+- **Daily backup + verification** (`--verify-only`): after
+  `backup_logical.sh` finishes, verify the newest local and offsite set
+  (sidecars, metadata, SHA-256, offsite equality, manifest, encryption policy,
+  RPO age, retention counts) and append a PASS/FAIL record. This is what
+  `deploy/backup/pgrust-backup.service` runs after the dump.
+- **Weekly recorded restore drill** (default full mode): restore the newest set
+  from the verified offsite copy when `--offsite-dir` is configured (otherwise
+  the local copy) into a disposable official PostgreSQL 18 target using
+  `restore_drill.sh`, verify rows/checksums/SQL, measure restore wall time/RTO,
+  and append the result. This is what
+  `deploy/backup/pgrust-restore-verify.service` runs.
+
+Core options (run `scripts/ops/backup_cadence.sh --help` for the full list):
+
+| Option | Meaning |
+|---|---|
+| `--backup-dir DIR` / `--offsite-dir DIR` | Local and/or offsite directory (`BACKUP_DIR` / `BACKUP_OFFSITE_DIR` env). At least one is required; when both are given the offsite copy must match the newest local set and is preferred for restore. |
+| `--passphrase-file FILE` | Decryption key file pointer (`BACKUP_ENCRYPT_PASSPHRASE_FILE` env); first line read by OpenSSL/`restore_drill.sh` via `-pass file:<path>`. The file must be mode `0600`/`0400`; the value is never placed in argv, logs, reports, or history. |
+| `--require-encryption` | Fail if the newest set is plaintext or any plaintext `*.dump` artifact exists in the configured backup directories (`BACKUP_CADENCE_REQUIRE_ENCRYPTION=1`). |
+| `--max-age-seconds N` / `--max-rpo-seconds N` | Fail if newest backup age exceeds `N` seconds (default `86400`). `age.rpo_seconds` is recorded in reports/history. |
+| `--min-keep N` / `--max-keep N` | Retention verification: require at least `N` complete sets (dump + `.sha256` + `.meta`; default `1`, `0` disables) and optionally fail if a directory has more than `N` timestamped sets. |
+| `--pg-bin DIR`, `--mode local|docker`, `--docker-image IMAGE`, `--timeout`, `--port`, `--target-db` | Passed to `restore_drill.sh` (see §4.3–§4.4). `--mode docker` never pulls images. |
+| `--table`, `--expect-rows`, `--expect-checksum`, `--verify-sql` | Repeatable restore assertions passed to `restore_drill.sh`. `--expect-rows`/`--expect-checksum` imply `--table`. If none are supplied, `restore.verification_mode=generic` records restore exit status plus a PostgreSQL 18 catalog/SQL reachability check; production schedules should supply explicit table/checksum/SQL assertions. |
+| `--verify-only` / `--no-restore` | Verify artifacts/RPO/retention only; report `restore.performed=false` and `restore.skipped_reason=verify-only`. Encrypted ciphertext metadata/checksum is verified without decrypting (no key required). |
+| `--dry-run` / `--check` | Validate options, artifacts, RPO/retention, and (in full mode) run `restore_drill.sh --dry-run` (checksum/decrypt/tool validation), then exit without starting a server, creating a work dir, or writing reports/history. |
+| `--report-json FILE`, `--report-markdown FILE` (`--output` alias), `--history-file FILE` | Atomic mode-`0600` JSON/Markdown reports and append-only JSONL cadence history (existing lines are never rewritten; a single record is appended and fsynced). |
+| `--work-dir DIR`, `--keep-work` | Private work dir for restore logs/isolated `TMPDIR`; explicit `--work-dir` must be empty/new and is kept, auto-created temp dirs are removed unless `--keep-work`. Restore decrypt/temp leftovers fail the run. |
+| `--max-rto-seconds N` | Optional fail-closed restore wall-time/RTO budget (RTO is always recorded). |
+| `--now-epoch E` | Verification/replay/test override for current Unix time (`BACKUP_CADENCE_NOW_EPOCH` env); defaults to wall clock. |
+
+What fails closed (exit `1`): missing local/offsite directory or backup set,
+missing `.sha256`/`.meta`, malformed checksum sidecar (must be one line
+`<64 hex>  <basename>`), SHA-256 mismatch between dump/sidecar/meta, metadata
+format/backup_file/dump_bytes/encryption/KDF mismatch, symlinked/non-regular
+artifacts, group/other-accessible dump/sidecar/meta or group/world-writable
+manifest, unexpected file ownership, missing offsite copy, local/offsite newest
+or byte/sidecar mismatch, `offsite-manifest.tsv` row not `status=verified` or
+SHA-256/encryption mismatch, plaintext when encryption is required, missing
+passphrase for a full encrypted restore, stale backup beyond `--max-age-seconds`
+or future timestamp, retention min/max violation, restore failure/wrong key,
+row/checksum/SQL assertion mismatch, RTO budget violation, temp/decrypt
+leftovers, or passphrase value detected in metadata/logs/reports/history.
+Older incomplete sets, orphan sidecars, stray partial staging files, and an
+absent offsite manifest are reported as warnings (the newest set must still be
+complete/valid).
+
+Reports are deterministic JSON (`schema:
+pgrust-backup-cadence-report-v1`) with sections: `backup` (base, path,
+sha256, bytes, encryption, created_at/database, restore_source), `age`
+(`backup_age_seconds`, `rpo_seconds`, `max_age_seconds`, `max_rpo_seconds`,
+`stale`, `rpo_ok`), `local`/`offsite` (configured/dir/exists/newest/set counts/
+complete/incomplete/orphans/partials/verified; offsite adds `matches_local`,
+`manifest_present`, `manifest_status`, `manifest_ok`), `integrity`
+(checksum/format/metadata/permissions/ownership/plaintext/require_encryption/
+manifest/offsite_match/evidenced), `retention` (`ok`, `min_keep`, `max_keep`,
+local/offsite set counts), `restore` (`requested`, `performed`,
+`skipped_reason`, `source`, `verified`, `restore_seconds`, `rto_seconds`,
+`rto_ok`, `max_rto_seconds`, `verification_mode`, `tables`, `expect_rows`,
+`expect_checksums`, `verify_sql_count`, `restore_drill_restore_seconds`,
+`restore_drill_total_seconds`, `temp_clean`, `error`), `checks`, `warnings`,
+`errors`, and `reports`. `restore_seconds`/`rto_seconds` are the measured
+wall-clock duration of the whole `restore_drill.sh` invocation (decrypt +
+disposable target init + `pg_restore` + verification); the internal
+`restore_drill_restore_seconds` and `restore_drill_total_seconds` fields are
+also preserved. The Markdown summary mirrors status, RPO, RTO, retention, and
+each check/error. History lines use `pgrust-backup-cadence-history-v1` with the
+same status/backup/RPO/RTO/retention summary and are appended even for FAIL
+runs so cadence gaps are auditable. Reports/history should be shipped to
+central logging/alerting; a non-zero exit and stale/failed cadence record should
+alert.
+
+Example commands:
+
+```bash
+export PG_BIN=/usr/lib/postgresql/18/bin
+export BACKUP_DIR=/var/backups/pgrust/logical
+export BACKUP_OFFSITE_DIR=/var/backups/pgrust/offsite
+export BACKUP_ENCRYPT_PASSPHRASE_FILE=/etc/pgrust-backup/backup-passphrase
+
+# Validate plan/artifacts/key without restoring or writing reports
+scripts/ops/backup_cadence.sh --backup-dir "$BACKUP_DIR" --offsite-dir "$BACKUP_OFFSITE_DIR" \
+  --require-encryption --passphrase-file "$BACKUP_ENCRYPT_PASSPHRASE_FILE" \
+  --pg-bin "$PG_BIN" --verify-sql "SELECT count(*) = 42 FROM public.items" --dry-run
+
+# Daily post-backup cadence check (no restore)
+scripts/ops/backup_cadence.sh --backup-dir "$BACKUP_DIR" --offsite-dir "$BACKUP_OFFSITE_DIR" \
+  --require-encryption --verify-only --max-age-seconds 90000 --min-keep 14 \
+  --report-json /var/lib/pgrust-backup/cadence-latest.json \
+  --report-markdown /var/lib/pgrust-backup/cadence-latest.md \
+  --history-file /var/lib/pgrust-backup/cadence-history.jsonl
+
+# Weekly recorded restore drill from the offsite copy (explicit verification)
+scripts/ops/backup_cadence.sh --backup-dir "$BACKUP_DIR" --offsite-dir "$BACKUP_OFFSITE_DIR" \
+  --require-encryption --passphrase-file "$BACKUP_ENCRYPT_PASSPHRASE_FILE" \
+  --pg-bin "$PG_BIN" --max-age-seconds 90000 --min-keep 14 \
+  --table public.items --expect-rows public.items=42 \
+  --expect-checksum public.items=0123456789abcdef0123456789abcdef \
+  --verify-sql "SELECT count(*) = 42 FROM public.items" \
+  --report-json /var/lib/pgrust-backup/restore-latest.json \
+  --report-markdown /var/lib/pgrust-backup/restore-latest.md \
+  --history-file /var/lib/pgrust-backup/cadence-history.jsonl
+```
+
+**Retention verification procedure.** Run `backup_logical.sh --keep N
+--offsite-keep N` as usual, then run `backup_cadence.sh --verify-only
+--min-keep N` (and optionally `--max-keep N`) after a retention/prune run. It
+counts complete sets in both directories, verifies the newest surviving set's
+checksum/meta/offsite copy, and flags incomplete sets/orphan sidecars/partial
+staging files. The live W182 drill ran three encrypted backups with
+`--keep 2 --offsite-keep 2` and confirmed both directories went from 2 to 2
+sets (oldest pruned, newest + sidecars intact, manifest retained) before the
+cadence PASS.
+
+**Scheduled operation (systemd).** Example hardened units live under
+`deploy/backup/`: `pgrust-backup.service` + `pgrust-backup.timer` (daily
+`OnCalendar=*-*-* 02:15:00`, `Persistent=true`, runs `backup_logical.sh` then
+`backup_cadence.sh --verify-only`), and `pgrust-restore-verify.service` +
+`pgrust-restore-verify.timer` (weekly `OnCalendar=Sun *-*-* 04:30:00`,
+`Persistent=true`, runs the full recorded offsite restore drill). Both use
+`User=postgres`, `ProtectSystem=strict`, `ProtectHome=true`, `PrivateTmp=true`,
+`NoNewPrivileges=true`, an empty capability set, `UMask=0077`, and non-secret
+`EnvironmentFile=-/etc/pgrust/backup.env` (see
+`deploy/backup/pgrust-backup.env.example`) plus separate `0400`/`0600` key and
+pgpass files pointed to by path only — never secret values in units. Update
+`ReadWritePaths`/`RequiresMountsFor` if relocating backup directories, and set
+explicit assertions through `CADENCE_RESTORE_ARGS` in `/etc/pgrust/backup.env`.
+Install/enable them with `systemctl daemon-reload && systemctl enable --now
+pgrust-backup.timer pgrust-restore-verify.timer` after creating the key/pgpass
+files and directories as documented in the env example. W182 statically
+validated the units with `systemd-analyze verify` in a disposable Debian
+bookworm container (no warnings); the units were not installed/enabled on a
+host and timer firing was not waited on.
+
+**Cron example (if systemd timers are not used).** Use a root-owned wrapper
+or `crontab -u postgres` with `umask 077`, no `set -x`, and key/credential
+pointers via environment file (never passphrase/DB password in the crontab or
+argv). Example crontab entries for the `postgres` user:
+
+```cron
+SHELL=/bin/bash
+PATH=/usr/lib/postgresql/18/bin:/usr/local/bin:/usr/bin:/bin
+BACKUP_DIR=/var/backups/pgrust/logical
+BACKUP_OFFSITE_DIR=/var/backups/pgrust/offsite
+BACKUP_ENCRYPT=openssl-aes-256-cbc
+BACKUP_ENCRYPT_PASSPHRASE_FILE=/etc/pgrust-backup/backup-passphrase
+PGPASSFILE=/etc/pgrust-backup/pgpass
+PGDATABASE=appdb
+# Daily 02:15 backup + verify-only cadence record
+15 2 * * * umask 077; /opt/pgrust/scripts/ops/backup_logical.sh >>/var/lib/pgrust-backup/backup.log 2>&1 && /opt/pgrust/scripts/ops/backup_cadence.sh --verify-only --require-encryption --report-json /var/lib/pgrust-backup/cadence-latest.json --report-markdown /var/lib/pgrust-backup/cadence-latest.md --history-file /var/lib/pgrust-backup/cadence-history.jsonl >>/var/lib/pgrust-backup/cadence.log 2>&1
+# Weekly Sunday 04:30 full restore drill from offsite copy
+30 4 * * 0 umask 077; /opt/pgrust/scripts/ops/backup_cadence.sh --require-encryption --pg-bin /usr/lib/postgresql/18/bin --table public.items --expect-rows public.items=42 --verify-sql "SELECT count(*) = 42 FROM public.items" --report-json /var/lib/pgrust-backup/restore-latest.json --report-markdown /var/lib/pgrust-backup/restore-latest.md --history-file /var/lib/pgrust-backup/cadence-history.jsonl >>/var/lib/pgrust-backup/restore.log 2>&1
+```
+
+Notes/limitations: `backup_cadence.sh` verifies logical backup sets and
+offsite staging directories only; it does not provide external immutable/object
+lock transport, HSM/KMS/key rotation, or WAL archive/PITR cadence recording (see
+§9). It measures RTO/RPO for the logical dump snapshot (not full-service PITR)
+and its `--now-epoch` override is for replay/tests; production runs use wall
+clock. History append uses O_APPEND plus fsync on a single local file — schedule
+one writer per history file or ship records to central storage rather than
+relying on cross-host locking. Hosted/systemd timer execution is not installed
+or claimed by this repository; see `docs/production/verification-gaps.md` for
+the exact local validation scope.
 
 ## 5. PITR procedure and drills
 
@@ -1148,13 +1320,28 @@ or base backup after the fault is understood.
   verify service, and the **measured** elapsed time from recovery decision/start
   to a verified, usable restored database. `restore_drill.sh` reports
   `restore_seconds` and `total_seconds`; `pitr_drill.sh` reports
-  `recovery_seconds` and `total_seconds`. Use the total end-to-end drill time
-  (including locating/decrypting the backup and verifying assertions) when
-  assessing RTO, and record it for every drill.
+  `recovery_seconds` and `total_seconds`; `backup_cadence.sh` records
+  `restore.restore_seconds`/`restore.rto_seconds` as the measured wall-clock
+  duration of the full `restore_drill.sh` invocation (decrypt + disposable
+  target init + `pg_restore` + verification) and preserves the internal
+  `restore_drill_restore_seconds`/`restore_drill_total_seconds` fields. Use the
+  total end-to-end drill time (including locating/decrypting the backup and
+  verifying assertions) when assessing RTO, and record it for every drill.
+- **Cadence RPO/RTO record:** `backup_cadence.sh` records
+  `age.backup_age_seconds`/`age.rpo_seconds` (seconds between the newest
+  selected backup timestamp and verification time; compare with
+  `max_age_seconds`/`max_rpo_seconds`, default 86400) and the restore
+  `restore_seconds`/`rto_seconds` in `pgrust-backup-cadence-report-v1`
+  JSON/Markdown plus append-only `pgrust-backup-cadence-history-v1` JSONL.
+  A logical backup's RPO is bounded by its backup interval plus the measured
+  age; this does not measure PITR/WAL-archive RPO, which needs its own cadence
+  record.
 
 Agree explicit RPO/RTO targets with the service owner and record them alongside
 measured values; do not claim a target is met without a recent passing drill.
-Suggested baseline cadence: daily logical backups, weekly restore drills,
+Suggested baseline cadence: daily logical backups with post-backup verify-only
+cadence verification, weekly full restore drills from the offsite copy (both
+schedulable via `deploy/backup/` systemd units or the cron example in §4.6),
 quarterly (or after significant configuration/version changes) PITR drills, and
 a PITR drill whenever WAL archiving or base-backup tooling changes.
 
@@ -1401,10 +1588,15 @@ Rules for every branch:
   backups have an RPO up to the backup interval and do not capture changes
   after the dump snapshot.
 - **Encryption, offsite replication, immutability, and key management are
-  operator responsibilities.** The scripts write local files only (with mode
-  `0600` via `umask 077`); they do not encrypt, upload, or enforce 3-2-1
-  retention. Implement encryption and offsite/versioned storage before relying
-  on a backup for disaster recovery.
+  operator responsibilities.** `backup_logical.sh` can stream-encrypt dumps and
+  replicate a verified copy into a second local `--offsite-dir` with a
+  manifest, and `backup_cadence.sh` verifies that staging copy plus RPO/RTO and
+  retention cadence, but the scripts do not upload to remote object storage,
+  enforce immutability/object lock, manage/rotate keys or HSM/KMS enrollment,
+  or encrypt/replicate WAL archives/base backups. Add an external
+  versioned/immutable offsite transport and key-rotation policy before relying
+  on a backup for disaster recovery; `backup_cadence.sh` reports/history are
+  local files unless shipped to central alerting/logging.
 - **Local pruning is irreversible.** `--keep N` (which enables pruning) or
   `--prune --keep N` deletes older matching dumps and sidecars in the output
   directory after a successful backup. Ensure offsite copies and checksums are

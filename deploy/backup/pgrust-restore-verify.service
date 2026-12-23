@@ -1,0 +1,89 @@
+# /etc/systemd/system/pgrust-restore-verify.service
+#
+# Weekly recorded restore drill: verifies the newest local/offsite backup set,
+# restores from the offsite copy when BACKUP_OFFSITE_DIR is configured
+# (otherwise local) into a disposable PostgreSQL 18 target via
+# scripts/ops/restore_drill.sh, measures wall-clock RTO and RPO age, and
+# appends the result to the cadence history JSONL. Fails closed on wrong key,
+# corrupt/checksum-mismatched dump, missing offsite copy, or failed assertions.
+#
+# Install from deploy/backup/ (see pgrust-backup.env.example):
+#   install -m 0644 deploy/backup/pgrust-restore-verify.service /etc/systemd/system/
+#   install -m 0644 deploy/backup/pgrust-restore-verify.timer /etc/systemd/system/
+#   systemctl daemon-reload
+#   systemctl enable --now pgrust-restore-verify.timer
+#
+# Provide table/checksum assertions in /etc/pgrust/backup.env via
+# CADENCE_RESTORE_ARGS (for example --table public.items --expect-rows
+# public.items=42 --verify-sql "SELECT count(*) = 42 FROM public.items").
+# Without explicit assertions, verification_mode=generic checks restore exit
+# status and PostgreSQL 18 catalog reachability only.
+
+[Unit]
+Description=pgrust recorded restore drill and RTO/RPO cadence verification
+Documentation=file:/opt/pgrust/docs/runbooks/backup-restore-pitr.md
+After=network-online.target local-fs.target pgrust-backup.service
+Wants=network-online.target
+RequiresMountsFor=/var/backups/pgrust /var/lib/pgrust-backup
+
+[Service]
+Type=oneshot
+User=postgres
+Group=postgres
+
+# Non-secret defaults; /etc/pgrust/backup.env overrides them. Key/pgpass
+# values are file pointers only (0400/0600 files owned by postgres).
+Environment=PG_BIN=/usr/lib/postgresql/18/bin
+Environment=PGDATABASE=appdb
+Environment=PGPASSFILE=/etc/pgrust-backup/pgpass
+Environment=BACKUP_DIR=/var/backups/pgrust/logical
+Environment=BACKUP_OFFSITE_DIR=/var/backups/pgrust/offsite
+Environment=BACKUP_ENCRYPT_PASSPHRASE_FILE=/etc/pgrust-backup/backup-passphrase
+Environment=BACKUP_CADENCE_REQUIRE_ENCRYPTION=1
+Environment=BACKUP_CADENCE_MAX_AGE_SECONDS=90000
+Environment=BACKUP_CADENCE_MIN_KEEP=1
+EnvironmentFile=-/etc/pgrust/backup.env
+
+StateDirectory=pgrust-backup
+StateDirectoryMode=0700
+WorkingDirectory=/var/lib/pgrust-backup
+UMask=0077
+
+# Full restore drill (mode defaults to local; restore_drill.sh creates a
+# private disposable PG18 cluster/data dir and cleans up on exit). Restore
+# prefers BACKUP_OFFSITE_DIR when both directories are configured.
+ExecStart=/opt/pgrust/scripts/ops/backup_cadence.sh --require-encryption --report-json /var/lib/pgrust-backup/restore-latest.json --report-markdown /var/lib/pgrust-backup/restore-latest.md --history-file /var/lib/pgrust-backup/cadence-history.jsonl $CADENCE_RESTORE_ARGS
+
+TimeoutStartSec=4h
+Nice=10
+IOSchedulingClass=best-effort
+IOSchedulingPriority=7
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=pgrust-restore-verify
+
+# Hardening baseline. Restore only needs to read backups and write
+# reports/history under StateDirectory plus PrivateTmp for the disposable
+# cluster; backups are read-only here.
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+ReadWritePaths=/var/lib/pgrust-backup
+NoNewPrivileges=true
+CapabilityBoundingSet=
+AmbientCapabilities=
+RestrictSUIDSGID=true
+RestrictRealtime=true
+LockPersonality=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
+ProtectControlGroups=true
+ProtectClock=true
+ProtectHostname=true
+SystemCallArchitectures=native
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+
+[Install]
+WantedBy=multi-user.target

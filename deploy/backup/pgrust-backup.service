@@ -1,0 +1,99 @@
+# /etc/systemd/system/pgrust-backup.service
+#
+# Daily logical backup followed by cadence verification of the newest local +
+# verified offsite backup set (artifacts/checksum/metadata/manifest/offsite
+# equality, RPO age, retention counts, plaintext/encryption policy). This
+# service does NOT restore; pgrust-restore-verify.service performs the recorded
+# restore drill/RTO measurement on its own timer.
+#
+# Install from deploy/backup/ (see pgrust-backup.env.example):
+#   install -m 0644 deploy/backup/pgrust-backup.service /etc/systemd/system/
+#   install -m 0644 deploy/backup/pgrust-backup.timer /etc/systemd/system/
+#   install -d -m 0750 -o root -g postgres /etc/pgrust
+#   install -m 0640 -o root -g postgres deploy/backup/pgrust-backup.env.example /etc/pgrust/backup.env
+#   # create /etc/pgrust-backup/{backup-passphrase,pgpass} owned by postgres
+#   systemctl daemon-reload
+#   systemctl enable --now pgrust-backup.timer
+#
+# See docs/runbooks/backup-restore-pitr.md for policy, key handling, cron
+# equivalents, report schema, and validation notes.
+
+[Unit]
+Description=pgrust logical backup + backup cadence verification
+Documentation=file:/opt/pgrust/docs/runbooks/backup-restore-pitr.md
+After=network-online.target local-fs.target
+Wants=network-online.target
+RequiresMountsFor=/var/backups/pgrust /var/lib/pgrust-backup
+
+[Service]
+Type=oneshot
+User=postgres
+Group=postgres
+
+# Non-secret defaults; /etc/pgrust/backup.env overrides them. Secret values
+# (passphrase, DB password) live only in separate mode-0400/0600 files pointed
+# to by BACKUP_ENCRYPT_PASSPHRASE_FILE / PGPASSFILE, never in this unit.
+Environment=PG_BIN=/usr/lib/postgresql/18/bin
+Environment=PGDATABASE=appdb
+Environment=PGPASSFILE=/etc/pgrust-backup/pgpass
+Environment=BACKUP_DIR=/var/backups/pgrust/logical
+Environment=BACKUP_OFFSITE_DIR=/var/backups/pgrust/offsite
+Environment=BACKUP_COMPRESS=gzip:6
+Environment=BACKUP_KEEP=14
+Environment=BACKUP_OFFSITE_KEEP=14
+Environment=BACKUP_ENCRYPT=openssl-aes-256-cbc
+Environment=BACKUP_ENCRYPT_PASSPHRASE_FILE=/etc/pgrust-backup/backup-passphrase
+Environment=BACKUP_CADENCE_REQUIRE_ENCRYPTION=1
+Environment=BACKUP_CADENCE_MAX_AGE_SECONDS=90000
+Environment=BACKUP_CADENCE_MIN_KEEP=1
+EnvironmentFile=-/etc/pgrust/backup.env
+
+# StateDirectory creates /var/lib/pgrust-backup (0700) for cadence reports and
+# history; backup_logical.sh writes /var/backups/pgrust (ReadWritePaths).
+StateDirectory=pgrust-backup
+StateDirectoryMode=0700
+WorkingDirectory=/var/lib/pgrust-backup
+UMask=0077
+
+# Step 1: encrypted streaming backup + verified offsite copy + retention.
+# Environment variables (PG_BIN, PGDATABASE, PGPASSFILE, BACKUP_DIR, ...) are
+# read by backup_logical.sh; no secrets are placed in argv.
+ExecStart=/opt/pgrust/scripts/ops/backup_logical.sh
+
+# Step 2: verify the newest local/offsite set and record cadence JSON/MD/JSONL.
+# --verify-only avoids starting a disposable restore target here; the weekly
+# pgrust-restore-verify.service performs the full offsite restore drill.
+ExecStart=/opt/pgrust/scripts/ops/backup_cadence.sh --verify-only --require-encryption --report-json /var/lib/pgrust-backup/cadence-latest.json --report-markdown /var/lib/pgrust-backup/cadence-latest.md --history-file /var/lib/pgrust-backup/cadence-history.jsonl $CADENCE_VERIFY_ARGS
+
+TimeoutStartSec=6h
+Nice=10
+IOSchedulingClass=best-effort
+IOSchedulingPriority=7
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=pgrust-backup
+
+# Hardening baseline. Keep ReadWritePaths aligned with BACKUP_DIR /
+# BACKUP_OFFSITE_DIR (and RequiresMountsFor) if you relocate them.
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+ReadWritePaths=/var/backups/pgrust /var/lib/pgrust-backup
+NoNewPrivileges=true
+CapabilityBoundingSet=
+AmbientCapabilities=
+RestrictSUIDSGID=true
+RestrictRealtime=true
+LockPersonality=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
+ProtectControlGroups=true
+ProtectClock=true
+ProtectHostname=true
+SystemCallArchitectures=native
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+
+[Install]
+WantedBy=multi-user.target
