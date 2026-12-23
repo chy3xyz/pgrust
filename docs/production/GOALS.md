@@ -2075,6 +2075,46 @@ host `~/.cargo` not mounted writable):
   multi-node fencing/scale soak/x86_64/release, hosted Actions dispatch.
 
 
+### Item 6 follow-up W188 (2026-12-24)
+
+- **W188 offline pg_checksums publisher status beyond stopped-primary CLOG:**
+  extended `crates/bin/pg_checksums/src/{xact,wal,walgen,repair,main}.rs`:
+  `DB_SHUTDOWNED_IN_RECOVERY` trusts explicit complete `pg_xact` committed/
+  aborted statuses but keeps in-progress recovery publishers fail-closed;
+  `RM_XACT_ID` `COMMIT`/`ABORT`/`PREPARE`/`COMMIT_PREPARED`/`ABORT_PREPARED`
+  records are decoded/validated during WAL scan (malformed records fail check
+  with `Bad WAL transaction records` and refuse repair) and correlated to the
+  64-bit publisher fxid only inside the `nextXid`/`oldestXid` full-xid window,
+  after the publisher's `TABLE_DIR_GEN` LSN and (clean primary) at/before the
+  shutdown checkpoint; terminal WAL records supplement missing/truncated CLOG
+  and resolve prepared files while CLOG-vs-WAL or WAL self-conflicts fail
+  closed; complete `pg_subtrans` pages resolve `SUB_COMMITTED` parent chains
+  (committed/aborted/crash-aborted; missing/truncated/cycle/invalid unknown);
+  all verdicts/errors/verbose ignored notes report `[evidence: CLOG|WAL|
+  CLOG+WAL|prepared-file|none]`; WALGEN/CURRENT binding, committed/in-progress/
+  prepared/unknown refusals and zero-write repair safety unchanged. Tests:
+  `pg_checksums_cli` **68 CLI + 25 unit** macOS (**69 CLI + 25 unit** Linux
+  incl. shim; was 60/61 + 17), fmt/clippy/security-ratchet pass. Live Linux
+  arm64 Docker (`postgres:18 --network none`, W161 pgrust artifact + fresh
+  `pg_checksums` SHA-256
+  `45fbd59e491351fe2d59407f185735bf7b2797a3833f9bcd3dcede40510186f5`):
+  real crash-killed uncommitted fixture (publisher 757, oldest 745/next 758,
+  CLOG 0) check read-only PASS 3 ignored `[evidence: CLOG]` + repair no-op;
+  recovery-state copies in-progress refusal/aborted ignored+repair no-op/
+  committed refusal+zero-write repair; synthetic prepared fail-closed check+
+  repair zero writes; synthetic pg_subtrans committed refusal/aborted ignored/
+  missing unknown; fresh explicit-rollback fixture real WAL abort record
+  proved aborted with missing and truncated `pg_xact` (`[evidence: WAL]`),
+  CLOG committed vs WAL abort conflict failed closed, WAL-only repair restored
+  byte-identical effective `WALGEN`; `W188_LIVE_RESULT: PASS`, evidence
+  `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w188-pgchecksums-xact/`.
+  Remaining: recovery/standby evidence used state-patched real PGDATA copies
+  (no separately built live standby stop), in-progress recovery stays
+  fail-closed, WAL epoch correlation relies on `nextXid`/`oldestXid` + LSN
+  ordering (no full xid in WAL), prepared contents/partial pg_subtrans not
+  parsed, true power-loss/dm-flakey, multi-node fencing/scale soak, x86_64/
+  release and hosted Actions dispatch open.
+
 ### Item 6 follow-up W171 (2026-12-23)
 
 - **W171 long-soak final report cadence gap gate:** wired sample-cadence

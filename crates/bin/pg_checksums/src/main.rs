@@ -101,6 +101,7 @@ struct Stats {
     wal_gen_missing: i64,
     wal_gen_aborted_ignored: i64,
     bad_wal_generations: i64,
+    bad_wal_xacts: i64,
     saw_wal_generations: bool,
     manifest_table_bindings: i64,
     archive_manifest_bindings: i64,
@@ -1884,12 +1885,21 @@ fn main() {
                 ctx.stats.bad_wal_generations += 1;
                 log_error(msg);
             }
+            for msg in &scan.malformed_xacts {
+                ctx.stats.bad_wal_xacts += 1;
+                log_error(msg);
+            }
             if ctx.stats.saw_manifest_binding
                 || !scan.generations.is_empty()
                 || !scan.malformed_generations.is_empty()
             {
                 ctx.stats.saw_wal_generations = true;
-                let oracle = xact::XactStatusOracle::new(&datadir, &cf);
+                let oracle = xact::XactStatusOracle::with_wal(
+                    &datadir,
+                    &cf,
+                    &scan.xact,
+                    &scan.publisher_lsns,
+                );
                 let outcome = walgen::bind_wal_generations(&ctx.tables, &scan.generations, &oracle);
                 ctx.stats.wal_gen_bound += outcome.bound;
                 ctx.stats.wal_gen_missing += outcome.missing;
@@ -1995,12 +2005,16 @@ fn main() {
                     ctx.stats.bad_wal_generations
                 );
             }
+            if ctx.stats.bad_wal_xacts > 0 {
+                println!("Bad WAL transaction records: {}", ctx.stats.bad_wal_xacts);
+            }
             println!("Data checksum version: {}", cf.data_checksum_version);
             if ctx.stats.badblocks > 0
                 || ctx.stats.bad_columnar > 0
                 || ctx.stats.bad_archive > 0
                 || ctx.stats.bad_wal_refs > 0
                 || ctx.stats.bad_wal_generations > 0
+                || ctx.stats.bad_wal_xacts > 0
                 || ctx.stats.wal_gen_missing > 0
                 || ctx.stats.bad_manifest_bindings > 0
                 || ctx.stats.wal_refs_missing > 0

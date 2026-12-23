@@ -28,6 +28,7 @@ use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};
 use std::path::Path;
 
+use crate::xact::{decode_xact_wal_record, XactWalEvidence, XACT_RMID};
 use mcx::MemoryContext;
 use pgrc_format::spool::checked_masked_crc;
 use pgrc_format::spool::{archive_name, spool_name};
@@ -106,6 +107,13 @@ pub(crate) struct WalScan {
     pub references: Vec<WalRef>,
     pub generations: Vec<WalGenRecord>,
     pub malformed_generations: Vec<String>,
+    /// Decoded standard `RM_XACT_ID` commit/abort/prepare evidence.
+    pub xact: XactWalEvidence,
+    /// Malformed standard `RM_XACT_ID` record diagnostics.
+    pub malformed_xacts: Vec<String>,
+    /// Latest `TABLE_DIR_GEN` record LSN per publisher fxid, used to reject
+    /// older-epoch WAL records with the same low 32-bit xid.
+    pub publisher_lsns: BTreeMap<u64, XLogRecPtr>,
 }
 
 impl WalRef {
@@ -452,6 +460,8 @@ fn scan_run(
     refs: &mut BTreeMap<(TimeLineID, XLogRecPtr), WalRef>,
     gens: &mut BTreeMap<(TimeLineID, XLogRecPtr), WalGenRecord>,
     malformed_gens: &mut Vec<String>,
+    xact_events: &mut XactWalEvidence,
+    malformed_xacts: &mut Vec<String>,
 ) -> Result<(), String> {
     let startptr = first_segno * seg_size as u64;
     let endptr = (last_segno + 1) * seg_size as u64;
@@ -550,7 +560,22 @@ fn scan_run(
 
         let rmid: RmgrId = reader.XLogRecGetRmid();
         let info = reader.XLogRecGetInfo();
-        if rmid == RM_PGRC_ID && info & !XLR_INFO_MASK == XLOG_PGRC_FILE_REF {
+        if rmid == XACT_RMID {
+            let lsn = reader.v.ReadRecPtr;
+            let lsn_text = format!("{:X}/{:08X}", (lsn >> 32) as u32, lsn as u32);
+            match decode_xact_wal_record(info, reader.XLogRecGetXid(), reader.XLogRecGetData()) {
+                Ok(Some(decoded)) => {
+                    xact_events.record(decoded.xid, timeline, lsn, decoded.kind);
+                    for subxact in decoded.subxacts {
+                        xact_events.record(subxact, timeline, lsn, decoded.kind);
+                    }
+                }
+                Ok(None) => {}
+                Err(why) => malformed_xacts.push(format!(
+                    "malformed RM_XACT record at LSN {lsn_text} timeline {timeline} in \"{dir}\": {why}"
+                )),
+            }
+        } else if rmid == RM_PGRC_ID && info & !XLR_INFO_MASK == XLOG_PGRC_FILE_REF {
             let lsn = reader.v.ReadRecPtr;
             let lsn_text = format!("{:X}/{:08X}", (lsn >> 32) as u32, lsn as u32);
             let data = reader.XLogRecGetData();
@@ -672,6 +697,8 @@ pub(crate) fn scan_wal_dirs(dirs: &[String]) -> Result<WalScan, String> {
     let mut refs: BTreeMap<(TimeLineID, XLogRecPtr), WalRef> = BTreeMap::new();
     let mut gens: BTreeMap<(TimeLineID, XLogRecPtr), WalGenRecord> = BTreeMap::new();
     let mut malformed_gens: Vec<String> = Vec::new();
+    let mut xact_events = XactWalEvidence::default();
+    let mut malformed_xacts: Vec<String> = Vec::new();
     let mut global_seg_size: Option<u32> = None;
 
     for dir in dirs {
@@ -740,6 +767,8 @@ pub(crate) fn scan_wal_dirs(dirs: &[String]) -> Result<WalScan, String> {
                         &mut refs,
                         &mut gens,
                         &mut malformed_gens,
+                        &mut xact_events,
+                        &mut malformed_xacts,
                     )?;
                     run_start = segno;
                 }
@@ -755,14 +784,28 @@ pub(crate) fn scan_wal_dirs(dirs: &[String]) -> Result<WalScan, String> {
                 &mut refs,
                 &mut gens,
                 &mut malformed_gens,
+                &mut xact_events,
+                &mut malformed_xacts,
             )?;
         }
     }
 
+    let mut publisher_lsns: BTreeMap<u64, XLogRecPtr> = BTreeMap::new();
+    for rec in gens.values() {
+        let slot = publisher_lsns
+            .entry(rec.stamp.publisher_fxid)
+            .or_insert(rec.lsn);
+        if rec.lsn > *slot {
+            *slot = rec.lsn;
+        }
+    }
     Ok(WalScan {
         references: refs.into_values().collect(),
         generations: gens.into_values().collect(),
         malformed_generations: malformed_gens,
+        xact: xact_events,
+        malformed_xacts,
+        publisher_lsns,
     })
 }
 

@@ -2525,6 +2525,132 @@ True power-loss/dropped/torn block writes (dm-flakey absent), multi-node
 partition/fencing, scale soak, x86_64/release, archive/offsite/encryption,
 and hosted Actions dispatch remain open.
 
+## W188 addendum — offline pg_checksums recovery-state, RM_XACT WAL, pg_subtrans and prepared resolution (2026-12-24)
+
+Status: W188 extended the W165 offline publisher commit-status oracle
+(`crates/bin/pg_checksums/src/{xact,wal,walgen,repair,main}.rs`) without
+weakening fail-closed behavior. The oracle now combines CLOG (`pg_xact`),
+full-xid/control-window validation, correlated standard `RM_XACT_ID` WAL
+records, complete `pg_subtrans` parent chains, and `pg_twophase` state files.
+Every verdict reports its evidence source
+(`[evidence: CLOG|WAL|CLOG+WAL|prepared-file|none]`); verbose ignored notes and
+errors include the per-record
+status/reason/source. Ahead `TABLE_DIR_GEN` records are still ignored only when
+the publisher is provably aborted, and repair still writes nothing on any
+unproven/refused status.
+
+Classification matrix (all sources read-only):
+
+- **Publisher fxid validation (all sources):** normal 32-bit xid; `fxid <
+  checkPointCopy.nextXid`; `fxid == FullTransactionIdFromAllowableAt(nextXid,
+  xid)`; when checkpoint `oldestXid` is a normal xid, its reconstructed full
+  xid must not exceed `nextXid` and `fxid >= oldest_full` (rejects future,
+  epoch-aliased/older-epoch, truncated/frozen/recycled slots and inconsistent
+  control windows as `unknown`). `pg_control` state must be `DB_SHUTDOWNED` or
+  `DB_SHUTDOWNED_IN_RECOVERY`.
+- **`pg_xact` CLOG (full `BLCKSZ` page required; missing/truncated =
+  unavailable, never guessed):** `COMMITTED` -> committed, `ABORTED` ->
+  aborted. In `DB_SHUTDOWNED_IN_RECOVERY` (standby/PITR) these explicit
+  terminal statuses are trusted (`committed` still refuses ahead records,
+  `aborted` can prove an ahead record aborted); `IN_PROGRESS` in recovery stays
+  `in-progress` because the publisher could still commit upstream.
+  `IN_PROGRESS` is a crash-implicit abort only for clean primary
+  `DB_SHUTDOWNED` shutdown with in-window fxid and no matching prepared file
+  (nor a WAL `PREPARE` record).
+- **`RM_XACT_ID` WAL correlation:** `wal.rs` decodes and validates standard
+  `COMMIT`/`ABORT`/`COMMIT_PREPARED`/`ABORT_PREPARED`/`PREPARE` records
+  (PG18 `xl_xact_commit`/`xl_xact_abort` xinfo/xinfo payloads, prepared
+  `twophase_xid` from `xl_xact_twophase`, 72-byte `xl_xact_prepare` header
+  magic/xid/gid/layout validation, subxact lists; `ASSIGNMENT`/`INVALIDATIONS`
+  skipped). Malformed/truncated/negative-count/unknown-opcode records are
+  reported (`Bad WAL transaction records: N`, exit 1) and refuse repair before
+  writes. Because WAL carries only the bare 32-bit xid, an event is correlated
+  to a publisher fxid only after the full-xid/`oldestXid` validation above,
+  and only when its LSN is after the latest `TABLE_DIR_GEN` record for that
+  publisher fxid (rejecting older-epoch WAL with the same low 32 bits); for
+  clean primary `DB_SHUTDOWNED`, events beyond the non-zero shutdown
+  checkpoint LSN are ignored (not applied to this image). Terminal WAL
+  records may supplement missing/truncated CLOG (`[evidence: WAL]`); WAL
+  `PREPARE` alone stays `in-progress`; `COMMIT_PREPARED`/`ABORT_PREPARED`
+  resolve a prepared file. WAL records containing subxacts also map those
+  child xids to the tree's terminal/prepared status.
+- **Conflicts / precedence:** CLOG terminal + WAL same terminal -> terminal
+  (`CLOG+WAL`); CLOG terminal vs opposite WAL terminal -> `unknown` with
+  explicit conflict diagnostic (`CLOG+WAL`); CLOG `IN_PROGRESS` + WAL
+  terminal -> WAL terminal (`CLOG+WAL`); CLOG missing/truncated + WAL
+  terminal/prepared -> WAL; prepared file only -> `in-progress`
+  (`prepared-file`); WAL commit+abort for one xid, or a WAL `PREPARE` after a
+  terminal record, -> `unknown` conflict. No ambiguous/conflicting evidence
+  ever ignores an ahead record.
+- **`pg_subtrans` SUB_COMMITTED resolution:** a complete `pg_subtrans` SLRU
+  page is read (4-byte parent per xid, 2 KiB xids/page x 32 pages/segment,
+  missing/truncated = unavailable); the parent must be normal, older than the
+  child in full-xid order, inside the validated window, and itself resolved
+  (bounded 1024-link chain, cycle detection). Parent committed/aborted ->
+  child committed/aborted; clean-primary parent in-progress without prepared
+  file -> crash-aborted; recovery/prepared in-progress -> `in-progress`;
+  missing/invalid/truncated chain -> `unknown`.
+- **Prepared files:** `pg_twophase/<epoch:08X><xid:08X>` presence keeps
+  missing-CLOG or in-progress publishers `in-progress` unless a correlated
+  terminal WAL record resolves them; file contents are not parsed.
+
+Tests: `cargo test --locked --offline -p pg_checksums_cli` on macOS:
+**68 CLI + 25 unit** pass (Linux cfg adds the Linux-only shim CLI test:
+**69 CLI + 25 unit**; was 60/61 + 17). New tests cover recovery-state
+committed/aborted/in-progress, real/synthetic WAL commit/abort/prepare/
+prepared records and epoch/LSN/checkpoint filtering, CLOG-vs-WAL and WAL
+self-conflicts, missing/truncated CLOG with/without WAL, `pg_subtrans`
+committed/aborted/missing/truncated/cycle/invalid-parent, prepared-file
+resolution/fail-closed, oldest/future/recycled fxid windows, malformed XACT
+records (check exit 1 + repair refusal zero writes), WAL-proven/recovery
+repair rebuilds, and unchanged legacy/WALGEN binding. `cargo fmt -p
+pg_checksums_cli -- --check` and `cargo clippy --locked --offline -p
+pg_checksums_cli --all-targets -- -D warnings` pass.
+
+Live validation in disposable `postgres:18 --network none --user postgres`
+using the W161 Linux arm64 pgrust artifact read-only and a fresh fast-profile
+`pg_checksums` built from this worktree in `rust:1.96-bookworm` (SHA-256
+`45fbd59e491351fe2d59407f185735bf7b2797a3833f9bcd3dcede40510186f5`):
+- Real crash-killed uncommitted publish (publisher fxid 757, xid 757;
+  checkpoint oldest 745/next 758; CLOG status 0): `--check --verbose --wal-dir`
+  exit 0 read-only, 3 ahead records ignored with `[evidence: CLOG]`,
+  `Bad columnar WAL generations: 0`, no malformed RM_XACT on real WAL;
+  `--repair-walgen` no-op exit 0 unchanged files.
+- `DB_SHUTDOWNED_IN_RECOVERY` copies (real stopped PGDATA with control state
+  patched + CRC recomputed): in-progress -> exit 1 `status in-progress`/not a
+  clean primary, ignored 0; explicit CLOG aborted -> exit 0 ignored 3
+  (`[evidence: CLOG]`), repair no-op; explicit CLOG committed -> exit 1
+  `status committed`, ignored 0, repair refused zero writes.
+- Synthetic prepared file on the crash fixture -> exit 1 `status in-progress`
+  + prepared-file detail, ignored 0; repair refused with hash unchanged.
+- Synthetic `pg_subtrans` complete page: committed parent -> exit 1 committed
+  (resolved parent detail); aborted parent -> exit 0 ignored 3
+  (`[evidence: CLOG]`); missing/truncated `pg_subtrans` -> exit 1 unknown
+  fail-closed ignored 0.
+- Fresh cluster explicit `ROLLBACK` publish fixture (real WAL `RM_XACT ABORT`
+  record, clean-stop CLOG status 2; baseline effective table dir restored so
+  the rollback publishes are ahead): base check exit 0 ignored 3; removed
+  `pg_xact` -> exit 0 ignored 3 with `WAL RM_XACT abort record ... proves
+  aborted [evidence: WAL]`; truncated `pg_xact/0000` -> same WAL-proven pass;
+  CLOG committed override + real WAL abort -> exit 1 `status unknown`
+  conflict ignored 0; `--repair-walgen` with missing `pg_xact`+missing
+  `WALGEN` -> `WALGEN repaired: 1`, ignored 3, restored byte-identical
+  effective stamp and follow-up check exit 0.
+Result `W188_LIVE_RESULT: PASS`; evidence
+`/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w188-pgchecksums-xact/`
+(`README.md`, `env.txt`, `logs/`, `out/pg_checksums`, `live/run.sh`,
+`evidence/`). Containers/temp were removed; no host packages installed.
+
+Remaining limits: the recovery/standby checks used `DB_SHUTDOWNED_IN_RECOVERY`
+state-patched copies of a real stopped PGDATA, not a separately built live
+hot-standby/PITR stop; recovery in-progress still fails closed (upstream could
+commit); WAL epochs are correlated conservatively via `nextXid`/`oldestXid` +
+post-`TABLE_DIR_GEN` LSN (+ primary checkpoint bound) because WAL carries no
+full xid, so any remaining ambiguity stays unknown; prepared-file contents and
+partial `pg_subtrans` pages are not parsed; true power-loss/torn-write/dm-flakey
+lab, actual hot-standby shutdown, multi-node fencing/scale soak, x86_64/release
+and hosted Actions dispatch remain open.
+
 ## Related documents
 
 - `scripts/ops/pitr_drill.sh` (harness fix in W43, pgrust target in W111, concurrent-writer/after-target options in W119, experimental source-session GUC in W126, timeline/promotion options in W141, tablespace-relocation and long-running-transaction options in W143, `--verify-extension` in W146)
@@ -2534,7 +2660,7 @@ and hosted Actions dispatch remain open.
 - `scripts/ops/walgen_fault_shim.c` and `scripts/ops/test_walgen_fault_shim.sh` (W155/W158 one-shot LD_PRELOAD WALGEN publish fsync/rename/open/write/dir-fsync fault-injection shim + self-test)
 - `scripts/ops/walgen_fault_repair_drill.sh` and `scripts/ops/test_walgen_fault_repair_drill.sh` (W155/W158 live publish/repair-fault drill with `--check`/`--json-report` + 23 offline cases)
 - `scripts/ops/filesystem_fault_drill.sh`, `scripts/ops/test_filesystem_fault_drill.sh` and `scripts/ops/filesystem_fault_drill.Dockerfile` (W161 privileged-Docker loop/dm-linear/dm-error ext4 ENOSPC + block EIO + SIGKILL/detach-remount drill, 23 offline cases; WALGEN aborted-publish recovery normalization fix)
-- `crates/bin/pg_checksums/src/{main,repair,walgen,wal,xact}.rs` (W154/W155/W158/W165 WALGEN binding, `--repair-walgen` offline repair mode/write-fault hardening, offline `pg_xact`+`pg_control` aborted-publisher classification)
+- `crates/bin/pg_checksums/src/{main,repair,walgen,wal,xact}.rs` (W154/W155/W158/W165/W188 WALGEN binding, `--repair-walgen` offline repair mode/write-fault hardening, offline `pg_xact`/`pg_subtrans`/`pg_twophase` + correlated RM_XACT WAL aborted-publisher classification)
 - `scripts/ci/live-pgrust-drills.sh` (live harness; W116 `self-pitr` mode, W119 concurrent-writer and pgrcolumnar scenarios, W126 extra-database/DDL/sequence and pgrcolumnar by-reference scenarios, W141 multi-promotion timeline history and archive-corruption negatives, W143 extension/large-object/long-transaction/tablespace scenarios, W146 library-backed extension scenario and `--require-library-extensions`)
 - `scripts/ci/experimental_report.py` (W134 workflow report validators; W153 `self-pitr` full-feature library-extension coverage fail-closed check; W158 `walgen-fault-repair` report validator)
 - `docs/runbooks/backup-restore-pitr.md`
