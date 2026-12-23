@@ -444,6 +444,21 @@ written by pgrust `initdb` and checked by the server, preflight, and
   `pg_control_*` functions and no cross-version marker-bump drill has been run
   yet; the logical upgrade runbook still relies on preflight as the source
   compatibility gate.
+- **D3150 `WALGEN` generation stamp (additive, no format-version bump):**
+  `ManifestHeader::reserved` bit 1 (`MANIFEST_RESERVED_WALGEN`, currently
+  written by logged publishers; older binaries ignore the reserved field) marks
+  a generation whose publish emitted `XLOG_SMGR_TABLE_DIR_GEN` and wrote
+  `dir/WALGEN`. The loader requires and validates `WALGEN` (shape, committed
+  generations present against manifests/parts, publisher/base chain, stale
+  stamp) for any directory whose manifests carry that bit; a missing/corrupt/
+  mismatched stamp is a typed `ERRCODE_DATA_CORRUPTED` load refusal. Legacy
+  pre-D3150 directories (bit clear, including unlogged/no-WAL publishes) keep
+  `WALGEN` optional so existing v0.4 data directories remain readable without
+  a migration. Removing `WALGEN` from a stamped directory is detected; the bit
+  is inherited by later publishes. No persisted format tuple member changes
+  (reserved field was already on the wire), so no `PGRUST_FORMAT` bump is
+  required; a future change to the bit's semantics or stamp encoding would
+  need the normal format-version review.
 
 ### 3.2 What patch / minor / major may change
 

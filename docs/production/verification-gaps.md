@@ -451,8 +451,9 @@ verify. It is not a verification pass.
   x86_64/release, and scheduled CI drills remain open (W141 later closed the
   multi-promotion/timeline-history and corrupted-part/truncated+garbage-WAL
   gaps and extended offline tests to 58 cases; WALGEN-stamp missing-generation
-  remains open and W143/W146 later closed the objects/tablespace/long-tx and
-  full-feature library-extension gaps and extended offline tests to 79 cases);
+  remained open until W149 wired/live-validated it, and W143/W146 later closed
+  the objects/tablespace/long-tx and full-feature library-extension gaps and
+  extended offline tests to 79 cases);
   see `docs/production/pitr-pgrust-live-results.md`.
 - W141 update: extended `scripts/ops/pitr_drill.sh` with `--target-timeline
   latest|N`, `--expect-timeline N` (verifies promoted timeline via
@@ -492,16 +493,34 @@ verify. It is not a verification pass.
   `core,columnar,health,supervisor` smoke PASS 11/0/0, offline tests **79/79**
   (host and container); no pgrust Rust fix needed. W146 also investigated the
   WALGEN-stamp missing-generation negative and found `WalGen`/
-  `missing_generation` + `XLOG_SMGR_TABLE_DIR_GEN` redo/description exist but
-  no publish producer emits the record and no catalog loader reads `WALGEN`,
-  so the fail-loud check is unwired/dead code in this tree and the live
-  negative remains open. Still experimental small-scale evidence, not
-  production PITR: other/`shared_preload_libraries` extensions, multiple/large
-  tablespaces, multi-GB/import-export LOs, WALGEN producer/loader wiring,
-  high-volume/MVCC/columnar scale, fsync/power loss, archive retention/
-  offsite/encryption, x86_64/release, hosted CI wiring (weekly experimental
-  workflow still default-feature artifact), and RTO/RPO remain open; see
-  `docs/production/pitr-pgrust-live-results.md` (W143/W146 addenda).
+  `missing_generation` + `XLOG_SMGR_TABLE_DIR_GEN` redo/description existed
+  but no publish producer emitted the record and no catalog loader read
+  `WALGEN` (subsequently wired by W149; see below). Still experimental
+  small-scale evidence, not production PITR: other/`shared_preload_libraries`
+  extensions, multiple/large tablespaces, multi-GB/import-export LOs, WALGEN
+  hot-standby/scale validation, high-volume/MVCC/columnar scale, fsync/power
+  loss, archive retention/offsite/encryption, x86_64/release, hosted CI
+  wiring (weekly experimental workflow still default-feature artifact), and
+  RTO/RPO remain open; see `docs/production/pitr-pgrust-live-results.md`
+  (W143/W146/W149 addenda).
+- W149 update: wired the D3150 `WALGEN` generation stamp end to end: logged
+  columnar publishes emit `XLOG_SMGR_TABLE_DIR_GEN` (`RM_SMGR`, info 0x80,
+  `WalGen` payload) and write/replace `dir/WALGEN` via tmp + durable rename;
+  catalog load validates `WALGEN` against manifests/parts/chain and fails
+  loudly with typed `ERRCODE_DATA_CORRUPTED` (`missing_generation`, corrupt/
+  truncated stamp, publisher/base mismatch). Legacy directories (manifests
+  without `MANIFEST_RESERVED_WALGEN`, no format-version bump) keep `WALGEN`
+  optional; stamped publishes require it. Unit coverage added in
+  `pgrc_write`/`pgrc_wal`/`pgrc_am`/QA model. Live on a fresh Linux arm64
+  fast-profile artifact: `pg_waldump` showed 10 `TABLE_DIR_GEN` records;
+  `pg_basebackup` + PITR preserved `WALGEN` and a deleted `WALGEN` was
+  rebuilt by redo; removed/truncated/missing-generation/removed-part
+  negatives exited 1 with the typed refusals; existing `columnar,self-pitr`
+  harness PASS 5/0/0 (70s). Experimental small-scale evidence, not production
+  PITR: no live hot-standby/failover drill, no multi-table/DDL/TRUNCATE/
+  power-loss soak, no repair path, and broader scale/extension/tablespace/
+  archive/CI gaps remain; see
+  `docs/production/pitr-pgrust-live-results.md` (W149 addendum).
 - W125 update: extended `scripts/replication/physical_failover_drill.sh` to
   verify `data_checksums=on` on primary/replica, record replica
   `pg_stat_wal_receiver` fields on success, and verify the post-promotion

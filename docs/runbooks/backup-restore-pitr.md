@@ -869,9 +869,11 @@ Both the pgrust source and pgrust target paths are gated:
   `--require-library-extensions`, live-passing on a fresh
   `--features main_main/full` fast-profile artifact (79 offline cases; no
   pgrust Rust fix needed). W146 also found the documented WALGEN
-  missing-generation check is not wired end-to-end in this tree (no publish
-  record producer and no `WALGEN` loader check). See
-  `docs/production/pitr-pgrust-live-results.md`. These are experimental
+  missing-generation check unwired at that time; W149 wired the publish
+  producer (`XLOG_SMGR_TABLE_DIR_GEN` + `WALGEN`) and catalog loader, and
+  live-validated preserve/rebuild plus removed/truncated/missing-generation/
+  removed-part negatives on a fresh fast-profile artifact (still experimental,
+  not production PITR). See `docs/production/pitr-pgrust-live-results.md`. These are experimental
   small-scale results, not production PITR evidence.
 - If the source reports a pgrust server version while `--source-flavor native`
   is selected, the script refuses to proceed. Point at a native PostgreSQL 18
@@ -1180,8 +1182,8 @@ Rules for every branch:
   `--verify-extension`/`--require-library-extensions`, live-passing on a fresh
   `main_main/full` fast-profile artifact (`docs/production/pitr-pgrust-live-results.md`).
   Those remain experimental small-scale runs, not production PITR readiness or
-  scale/other-extension/high-volume-MVCC/WALGEN-stamp/fsync/offsite
-  validation, and the mode is not wired into the weekly CI job.
+  scale/other-extension/high-volume-MVCC/WALGEN-hot-standby-or-scale/fsync/
+  offsite validation, and the mode is not wired into the weekly CI job.
   pgrust v0.4-beta is not recommended as a production primary; keep native
   PostgreSQL 18 as source of truth for data you cannot afford to lose.
 - **Logical dump/restore compatibility caveats.** `restore_drill.sh` targets a

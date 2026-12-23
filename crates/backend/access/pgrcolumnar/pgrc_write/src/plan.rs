@@ -86,6 +86,7 @@ impl PublishPlan {
             described: Vec::new(),
             ranges: Vec::new(),
             repoint: Vec::new(),
+            walgen: false,
         }
     }
 
@@ -137,6 +138,9 @@ pub struct PlanBuilder<'b> {
     /// SORTRUNS-E0: run members this plan rewrites in place, `(retired member, its replacement)`
     /// ([`PlanBuilder::repoint_member`]).
     repoint: Vec<(u32, u32)>,
+    /// D3150: the publish is logged and writes a `WALGEN` stamp, so its manifest carries
+    /// [`MANIFEST_RESERVED_WALGEN`](pgrc_format::manifest::MANIFEST_RESERVED_WALGEN).
+    walgen: bool,
 }
 
 impl PlanBuilder<'_> {
@@ -293,6 +297,13 @@ impl PlanBuilder<'_> {
         self.next_part_no - 1
     }
 
+    /// D3150: this publish runs through a logging sink and writes `WALGEN`; the manifest's reserved bit records that
+    /// a loader must require and validate the stamp (inherited from the base once set, so a WAL-skipping publish over
+    /// a stamped generation does not silently downgrade the directory).
+    pub fn stamp_walgen(&mut self, on: bool) {
+        self.walgen = on;
+    }
+
     pub fn finish(mut self) -> WriteResult<PublishPlan> {
         let spec = self.spec;
         if let Some(b) = self.base {
@@ -343,7 +354,12 @@ impl PlanBuilder<'_> {
             part_count: parts.len() as u32,
             next_part_no: self.next_part_no,
             flags: 0,
-            reserved: 0,
+            reserved: self.base.map_or(0, |b| b.header.reserved)
+                | if self.walgen {
+                    pgrc_format::manifest::MANIFEST_RESERVED_WALGEN
+                } else {
+                    0
+                },
         };
         let manifest = Manifest::new(header, parts).with_ext(self.ext.clone());
         if runs {
@@ -551,6 +567,24 @@ fn write_pointer(vfs: &mut dyn WriteVfs, dir: &str, cp: CommitPointer) -> WriteR
     let tmp = path(dir, CURRENT_TMP_FILE_NAME);
     write_whole(vfs, &tmp, &cp.encode())?;
     vfs.rename_path(&tmp, &path(dir, CURRENT_FILE_NAME))
+}
+
+/// D3150: write/replace `dir/WALGEN` through `WALGEN.tmp` and a durable rename (fsync the tmp file, rename, fsync
+/// the directory), the same effect `XLOG_SMGR_TABLE_DIR_GEN` redo produces (storage_xlog).
+pub fn write_dir_gen(
+    vfs: &mut dyn WriteVfs,
+    dir: &str,
+    stamp: &pgrc_format::wal::WalGen,
+) -> WriteResult<()> {
+    let tmp = path(dir, pgrc_format::wal::WALGEN_TMP_FILE_NAME);
+    let target = path(dir, pgrc_format::wal::WALGEN_FILE_NAME);
+    let bytes = stamp.encode();
+    let fd = vfs.create_rw(&tmp)?;
+    vfs.pwrite_at(&fd, 0, bytes.as_bytes())?;
+    vfs.fsync_file(&fd)?;
+    vfs.close_file(fd)?;
+    vfs.rename_path(&tmp, &target)?;
+    vfs.fsync_dir(dir)
 }
 
 /// Whether the file at `p` is this install's part: its footer is the sealed image, patched or not. A tmp name

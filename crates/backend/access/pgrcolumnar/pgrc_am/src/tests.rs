@@ -414,6 +414,36 @@ pub(crate) mod catalog_load {
         dir
     }
 
+    /// D3150: mark the manifest of `gen` as published by a stamp-writing (logged) publish and repoint CURRENT if it
+    /// names that generation.
+    fn stamp_manifest_file(dir: &str, gen: u64) {
+        use pgrc_format::manifest::{CommitPointer, Manifest, MANIFEST_RESERVED_WALGEN};
+        let path = format!("{dir}/{}", pgrc_format::dirlayout::manifest_file_name(gen));
+        let raw = std::fs::read(&path).expect("manifest bytes");
+        let mut m = Manifest::decode(&raw).expect("manifest decodes");
+        m.header.reserved |= MANIFEST_RESERVED_WALGEN;
+        let bytes = m.encode();
+        std::fs::write(&path, &bytes).expect("write manifest");
+        let cpath = format!("{dir}/CURRENT");
+        let cp = CommitPointer::decode(&std::fs::read(&cpath).expect("CURRENT")).expect("pointer");
+        if cp.gen == gen {
+            let cp = CommitPointer::new(
+                gen,
+                bytes.len() as u64,
+                pgrc_format::sections::manifest_crc(&bytes),
+            );
+            std::fs::write(&cpath, cp.encode()).expect("write CURRENT");
+        }
+    }
+
+    fn write_walgen(dir: &str, stamp: &pgrc_format::wal::WalGen) {
+        std::fs::write(
+            format!("{dir}/{}", pgrc_format::wal::WALGEN_FILE_NAME),
+            stamp.encode(),
+        )
+        .expect("write WALGEN");
+    }
+
     fn snapshot(dir: &str) -> Vec<(String, Vec<u8>)> {
         let mut v: Vec<(String, Vec<u8>)> = std::fs::read_dir(dir)
             .expect("list")
@@ -604,6 +634,167 @@ pub(crate) mod catalog_load {
         assert_eq!((g.gen, g.manifest.parts.len()), (1, 1));
         catalog::remove_dir(&dir);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// D3150: legacy directories (no manifest stamped, no `WALGEN`) still load; a stamped generation requires the
+    /// stamp, a missing stamp is `missing_generation`, and corrupt/truncated/mismatched/missing-generation stamps are
+    /// typed data corruption.
+    #[test]
+    fn walgen_stamp_is_validated_and_legacy_absent_stays_optional() {
+        use pgrc_format::wal::WalGen;
+        let slot: catalog::RelSlot = (1663, 5, 793);
+        let no_fold = |_: &catalog::Generation| panic!("the stats serve");
+        let no_serve = |_: &catalog::Generation| Ok(None);
+
+        // Legacy directory without WALGEN: loads (the pre-D3150 cluster path).
+        let legacy = committed_dir("walgen_legacy", 793);
+        assert!(
+            !std::path::Path::new(&format!("{legacy}/WALGEN")).exists(),
+            "fixture is a legacy directory"
+        );
+        catalog::remove_dir(&legacy);
+        catalog::load_dir_with(slot, &legacy, &CommittedProbe, &no_fold, &no_serve)
+            .expect("legacy directory loads without a stamp");
+        catalog::remove_dir(&legacy);
+        let _ = std::fs::remove_dir_all(&legacy);
+
+        // Stamped manifest with no WALGEN: missing_generation.
+        let missing = committed_dir("walgen_missing", 793);
+        stamp_manifest_file(&missing, 1);
+        catalog::remove_dir(&missing);
+        let err = catalog::load_dir_with(slot, &missing, &CommittedProbe, &no_fold, &no_serve)
+            .expect_err("stamped directory requires WALGEN");
+        assert_eq!(err.sqlstate(), types_error::ERRCODE_DATA_CORRUPTED);
+        assert!(
+            err.message().contains("missing_generation") && err.message().contains("WALGEN"),
+            "{}",
+            err.message()
+        );
+        assert!(!catalog::contains(slot));
+        let _ = std::fs::remove_dir_all(&missing);
+
+        // Stamped manifest with a matching WALGEN: loads.
+        let good = committed_dir("walgen_good", 793);
+        stamp_manifest_file(&good, 1);
+        write_walgen(
+            &good,
+            &WalGen {
+                gen: 1,
+                publisher_fxid: 42,
+                base_gen: 0,
+                base_publisher_fxid: 0,
+            },
+        );
+        catalog::remove_dir(&good);
+        catalog::load_dir_with(slot, &good, &CommittedProbe, &no_fold, &no_serve)
+            .expect("matching WALGEN loads");
+        catalog::remove_dir(&good);
+        let _ = std::fs::remove_dir_all(&good);
+
+        // Truncated/garbage WALGEN: typed corruption.
+        for (tag, body) in [
+            ("walgen_trunc", &b"pgrc-walgen 1\n1"[..]),
+            ("walgen_garbage", &b"not a stamp\n"[..]),
+            ("walgen_order", &b"pgrc-walgen 1\n2 43\n2 44\n"[..]),
+        ] {
+            let dir = committed_dir(tag, 793);
+            std::fs::write(format!("{dir}/WALGEN"), body).expect("write WALGEN");
+            catalog::remove_dir(&dir);
+            let err = catalog::load_dir_with(slot, &dir, &CommittedProbe, &no_fold, &no_serve)
+                .expect_err("corrupt WALGEN refuses");
+            assert_eq!(err.sqlstate(), types_error::ERRCODE_DATA_CORRUPTED);
+            assert!(err.message().contains("WALGEN"), "{}", err.message());
+            assert!(!catalog::contains(slot));
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        // A committed generation named above the effective one: missing_generation.
+        let missing_gen = committed_dir("walgen_missing_gen", 793);
+        write_walgen(
+            &missing_gen,
+            &WalGen {
+                gen: 2,
+                publisher_fxid: 43,
+                base_gen: 1,
+                base_publisher_fxid: 42,
+            },
+        );
+        catalog::remove_dir(&missing_gen);
+        let err = catalog::load_dir_with(slot, &missing_gen, &CommittedProbe, &no_fold, &no_serve)
+            .expect_err("missing generation refuses");
+        assert_eq!(err.sqlstate(), types_error::ERRCODE_DATA_CORRUPTED);
+        assert!(
+            err.message().contains("missing_generation") && err.message().contains('2'),
+            "{}",
+            err.message()
+        );
+        let _ = std::fs::remove_dir_all(&missing_gen);
+
+        // Publisher disagreement with the manifest.
+        let mismatch = committed_dir("walgen_mismatch", 793);
+        write_walgen(
+            &mismatch,
+            &WalGen {
+                gen: 1,
+                publisher_fxid: 999,
+                base_gen: 0,
+                base_publisher_fxid: 0,
+            },
+        );
+        catalog::remove_dir(&mismatch);
+        let err = catalog::load_dir_with(slot, &mismatch, &CommittedProbe, &no_fold, &no_serve)
+            .expect_err("publisher mismatch refuses");
+        assert_eq!(err.sqlstate(), types_error::ERRCODE_DATA_CORRUPTED);
+        assert!(
+            err.message().contains("disagrees with manifest publisher"),
+            "{}",
+            err.message()
+        );
+        let _ = std::fs::remove_dir_all(&mismatch);
+
+        // A two-generation chain: base generation checked against the loaded base manifest.
+        let chain = temp_dir("walgen_chain");
+        {
+            let mut d = Dir::new(793);
+            d.publish(42, &[1], 1, pgrc_write::publish::BaseStats::None);
+            let g1 = d.publish(43, &[2], 1, pgrc_write::publish::BaseStats::None);
+            assert_eq!((g1.gen, g1.manifest.header.prev_gen), (2, 1));
+            d.copy_to(&chain);
+        }
+        stamp_manifest_file(&chain, 2);
+        write_walgen(
+            &chain,
+            &WalGen {
+                gen: 2,
+                publisher_fxid: 43,
+                base_gen: 1,
+                base_publisher_fxid: 999,
+            },
+        );
+        catalog::remove_dir(&chain);
+        let err = catalog::load_dir_with(slot, &chain, &CommittedProbe, &no_fold, &no_serve)
+            .expect_err("base publisher mismatch refuses");
+        assert_eq!(err.sqlstate(), types_error::ERRCODE_DATA_CORRUPTED);
+        assert!(
+            err.message().contains("publisher 999")
+                && err.message().contains("disagrees with manifest publisher"),
+            "{}",
+            err.message()
+        );
+        // Correct base publisher loads.
+        write_walgen(
+            &chain,
+            &WalGen {
+                gen: 2,
+                publisher_fxid: 43,
+                base_gen: 1,
+                base_publisher_fxid: 42,
+            },
+        );
+        catalog::load_dir_with(slot, &chain, &CommittedProbe, &no_fold, &no_serve)
+            .expect("matching generation chain loads");
+        catalog::remove_dir(&chain);
+        let _ = std::fs::remove_dir_all(&chain);
     }
 
     /// A probe for which `fxid` is in progress and every other transaction committed.

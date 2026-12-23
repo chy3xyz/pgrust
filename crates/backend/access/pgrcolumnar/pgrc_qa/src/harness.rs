@@ -289,6 +289,7 @@ pub fn check_dir(
     }
     allowed.extend(required.iter().cloned());
     allowed.insert(CURRENT_FILE_NAME.to_string());
+    allowed.insert(pgrc_format::wal::WALGEN_FILE_NAME.to_string());
     if let Some(m) = &eff {
         allowed.extend((1..=m.header.gen).map(pgrc_format::dirlayout::sections_file_name));
         allowed.extend(m.parts.iter().map(|p| {
@@ -364,6 +365,13 @@ pub fn check_dir(
     for n in &after {
         if !allowed.contains(n) {
             return Err(format!("residue survived cleanup: {n}"));
+        }
+    }
+    if let Some(m) = &eff {
+        if m.header.reserved & pgrc_format::manifest::MANIFEST_RESERVED_WALGEN != 0
+            && !after.contains(pgrc_format::wal::WALGEN_FILE_NAME)
+        {
+            return Err("live file missing after cleanup: WALGEN".to_string());
         }
     }
     for n in &required {

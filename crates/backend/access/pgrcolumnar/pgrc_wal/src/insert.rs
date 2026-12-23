@@ -44,6 +44,27 @@ fn insert(info: u8, data: &[&[u8]]) -> PgResult<XLogRecPtr> {
     xloginsert::insert_record(RM_PGRC_ID, info, 0, data, &[])
 }
 
+/// RM_SMGR_ID (`storage_xlog`): the publish generation stamp record.
+const RM_SMGR_ID: u8 = 2;
+
+fn insert_smgr(info: u8, data: &[&[u8]]) -> PgResult<XLogRecPtr> {
+    xloginsert::insert_record(RM_SMGR_ID, info, 0, data, &[])
+}
+
+/// D3150: `XLOG_SMGR_TABLE_DIR_GEN`'s payload: the relation locator (native-endian, as storage_xlog redo reads
+/// `xl_smgr_*`), then the stamp's four little-endian u64.
+pub(crate) fn table_dir_gen_payload(
+    loc: DirLoc,
+    stamp: pgrc_format::wal::WalGen,
+) -> [u8; 12 + pgrc_format::wal::WalGen::PAYLOAD_LEN] {
+    let mut b = [0u8; 12 + pgrc_format::wal::WalGen::PAYLOAD_LEN];
+    b[0..4].copy_from_slice(&loc.spc.to_ne_bytes());
+    b[4..8].copy_from_slice(&loc.db.to_ne_bytes());
+    b[8..12].copy_from_slice(&loc.relnumber.to_ne_bytes());
+    b[12..].copy_from_slice(&stamp.payload());
+    b
+}
+
 struct DelayChkpt(ProcNumber);
 
 impl DelayChkpt {
@@ -187,6 +208,40 @@ impl WalSink for XlogSink {
         let mut b = Vec::new();
         rec.encode(&mut b)?;
         self.logged(XLOG_PGRC_PUBLISH, &b, publish_touched(rec), apply)
+    }
+
+    /// D3150: insert `XLOG_SMGR_TABLE_DIR_GEN` (RM_SMGR), then write/replace `WALGEN` and register it, all inside one
+    /// `DELAY_CHKPT_START` window. A no-xid publisher flushes the record first, as its PUBLISH is flushed (a commit has
+    /// no record to carry it); with an xid the commit flushes the record before the generation becomes effective.
+    fn publish_gen(
+        &mut self,
+        stamp: pgrc_format::wal::WalGen,
+        apply: Apply<'_>,
+    ) -> WriteResult<()> {
+        let payload = table_dir_gen_payload(self.loc, stamp);
+        let _delay = DelayChkpt::start();
+        let lsn = insert_smgr(
+            pgrc_am::walgen::SMGR_INFO | XLR_SPECIAL_REL_UPDATE,
+            &[&payload],
+        )
+        .map_err(stash)?;
+        let no_xid = !xact::GetTopFullTransactionIdIfAny().is_valid();
+        init_small::globals::StartCriticalSection();
+        let flushed = if no_xid {
+            transam_xlog::XLogFlush(lsn)
+        } else {
+            Ok(())
+        };
+        let critical = flushed
+            .and_then(|()| apply().map_err(pgrc_am::write_error))
+            .and_then(|()| {
+                crate::sync::register(self.loc, [pgrc_format::wal::WALGEN_FILE_NAME.to_string()])
+            });
+        if let Err(err) = &critical {
+            elog::panic_on_crit_section_escape(err);
+        }
+        init_small::globals::EndCriticalSection();
+        critical.map_err(stash)
     }
 
     fn install(&mut self, rec: &InstallRec, apply: Apply<'_>) -> WriteResult<()> {
@@ -457,6 +512,10 @@ impl WalSink for UnloggedSink {
     fn publish(&mut self, rec: &PublishRec, apply: Apply<'_>) -> WriteResult<()> {
         apply()?;
         self.note(publish_touched(rec))
+    }
+
+    fn publish_gen(&mut self, _: pgrc_format::wal::WalGen, apply: Apply<'_>) -> WriteResult<()> {
+        apply()
     }
 
     fn install(&mut self, rec: &InstallRec, apply: Apply<'_>) -> WriteResult<()> {

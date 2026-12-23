@@ -109,6 +109,9 @@ impl WalSink for RegisterSink {
     fn publish(&mut self, _: &PublishRec, _: Apply<'_>) -> WriteResult<()> {
         not_logged()
     }
+    fn publish_gen(&mut self, _: pgrc_format::wal::WalGen, _: Apply<'_>) -> WriteResult<()> {
+        not_logged()
+    }
     fn install(&mut self, _: &InstallRec, _: Apply<'_>) -> WriteResult<()> {
         not_logged()
     }

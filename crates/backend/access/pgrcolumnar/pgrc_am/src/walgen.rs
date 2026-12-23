@@ -9,82 +9,16 @@
 //! table are serialized, so the newer record's base supersedes every older entry. At load the catalog judges the stamp
 //! against the files: an entry whose publisher committed and whose generation is above the directory's effective one
 //! names a generation this node replayed and has no files for.
+//!
+//! Legacy policy: a directory whose manifests predate D3150 (no generation carries [`MANIFEST_RESERVED_WALGEN`]) may
+//! have no `WALGEN` file and still loads; once a logged publish writes the stamp, the manifest bit requires the file
+//! and a removed or corrupt `WALGEN` fails the load.
+
+pub use pgrc_format::wal::{WalGen, WALGEN_FILE_NAME, WALGEN_TMP_FILE_NAME};
 
 /// The record's info byte under RM_SMGR_ID (storage_xlog's `XLOG_SMGR_TABLE_DIR_GEN`; pgrust-only, beside 0x70
 /// CREATE_TABLE_DIR). The publisher (pgrc_am) and redo (storage_xlog) both read it from here.
 pub const SMGR_INFO: u8 = 0x80;
-
-/// The stamp's file in a table directory.
-pub const WALGEN_FILE_NAME: &str = "WALGEN";
-/// Its rename source.
-pub const WALGEN_TMP_FILE_NAME: &str = "WALGEN.tmp";
-
-const MAGIC: &str = "pgrc-walgen 1";
-
-/// One stamp: the published generation and its publisher, then the base it chained on and the base's publisher
-/// (`base_gen` 0 = the first generation of the table).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct WalGen {
-    pub gen: u64,
-    pub publisher_fxid: u64,
-    pub base_gen: u64,
-    pub base_publisher_fxid: u64,
-}
-
-impl WalGen {
-    /// The record's payload after the relation locator: four little-endian u64.
-    pub const PAYLOAD_LEN: usize = 32;
-
-    pub fn payload(&self) -> [u8; Self::PAYLOAD_LEN] {
-        let mut b = [0u8; Self::PAYLOAD_LEN];
-        b[0..8].copy_from_slice(&self.gen.to_le_bytes());
-        b[8..16].copy_from_slice(&self.publisher_fxid.to_le_bytes());
-        b[16..24].copy_from_slice(&self.base_gen.to_le_bytes());
-        b[24..32].copy_from_slice(&self.base_publisher_fxid.to_le_bytes());
-        b
-    }
-
-    pub fn from_payload(b: &[u8]) -> Option<WalGen> {
-        if b.len() < Self::PAYLOAD_LEN {
-            return None;
-        }
-        let u = |i: usize| u64::from_le_bytes(b[i..i + 8].try_into().unwrap());
-        Some(WalGen {
-            gen: u(0),
-            publisher_fxid: u(8),
-            base_gen: u(16),
-            base_publisher_fxid: u(24),
-        })
-    }
-
-    /// The file's text: the magic line, then one `<gen> <publisher fxid>` line per entry (the base first, when any).
-    pub fn encode(&self) -> String {
-        let mut s = String::with_capacity(64); // alloc: Cold
-        s.push_str(MAGIC);
-        s.push('\n');
-        if self.base_gen != 0 {
-            s.push_str(&format!("{} {}\n", self.base_gen, self.base_publisher_fxid));
-            // alloc: Cold
-        }
-        s.push_str(&format!("{} {}\n", self.gen, self.publisher_fxid)); // alloc: Cold
-        s
-    }
-
-    /// The `(generation, publisher fxid)` entries of a stamp file; `None` for bytes that are not one.
-    pub fn decode_entries(bytes: &[u8]) -> Option<Vec<(u64, u64)>> {
-        let text = std::str::from_utf8(bytes).ok()?;
-        let mut lines = text.lines();
-        if lines.next()? != MAGIC {
-            return None;
-        }
-        let mut out = Vec::new(); // alloc: Cold
-        for l in lines {
-            let (g, x) = l.split_once(' ')?;
-            out.push((g.parse().ok()?, x.parse().ok()?));
-        }
-        Some(out)
-    }
-}
 
 /// The generation an entry list says this directory lacks: the highest `gen` among entries whose publisher
 /// `committed`, when it is above `effective` (the directory's newest committed generation, 0 = none).
@@ -129,6 +63,18 @@ mod tests {
         );
         assert_eq!(WalGen::decode_entries(b"garbage\n1 2\n"), None);
         assert_eq!(WalGen::from_payload(&[0u8; 31]), None);
+    }
+
+    #[test]
+    fn stamp_entries_are_structurally_checked() {
+        assert_eq!(WalGen::check_entries(&[(1, 740)]), Ok(()));
+        assert_eq!(WalGen::check_entries(&[(6, 850), (7, 900)]), Ok(()));
+        assert!(WalGen::check_entries(&[]).is_err());
+        assert!(WalGen::check_entries(&[(0, 740)]).is_err());
+        assert!(WalGen::check_entries(&[(1, 0)]).is_err());
+        assert!(WalGen::check_entries(&[(7, 850), (7, 900)]).is_err());
+        assert!(WalGen::check_entries(&[(8, 850), (7, 900)]).is_err());
+        assert!(WalGen::check_entries(&[(1, 2), (2, 3), (3, 4)]).is_err());
     }
 
     #[test]

@@ -887,7 +887,7 @@
       "panic": 0,
       "unimplemented_todo": 0,
       "unsafe_count": 25,
-      "unwrap_expect": 35
+      "unwrap_expect": 34
     },
     "crates/backend/access/pgrcolumnar/pgrc_batch": {
       "files": 11,
@@ -6632,6 +6632,6 @@
     "panic": 1130,
     "unimplemented_todo": 0,
     "unsafe_count": 14076,
-    "unwrap_expect": 13968
+    "unwrap_expect": 13967
   }
 }

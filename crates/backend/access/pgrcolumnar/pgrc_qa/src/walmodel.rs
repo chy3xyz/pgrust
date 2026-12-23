@@ -189,6 +189,11 @@ pub fn encode_frame(r: &WalRecord, out: &mut Vec<u8>) -> WriteResult<()> {
             put_str(&mut p, dir);
             rec.encode(&mut p)?;
         }
+        WalRecord::TableDirGen { dir, stamp } => {
+            p.push(7);
+            put_str(&mut p, dir);
+            p.extend_from_slice(&stamp.payload());
+        }
         WalRecord::Install { dir, rec } => {
             p.push(3);
             put_str(&mut p, dir);
@@ -282,6 +287,15 @@ fn decode_payload(mut p: &[u8]) -> WriteResult<WalRecord> {
             dir,
             rec: PublishRec::decode(p)?,
         },
+        7 => {
+            if p.len() != pgrc_format::wal::WalGen::PAYLOAD_LEN {
+                return Err(bad());
+            }
+            WalRecord::TableDirGen {
+                dir,
+                stamp: pgrc_format::wal::WalGen::from_payload(p).ok_or_else(bad)?,
+            }
+        }
         3 => WalRecord::Install {
             dir,
             rec: InstallRec::decode(p)?,

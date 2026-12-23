@@ -422,16 +422,21 @@ On the default-feature W143 artifact (no `--require-library-extensions`),
 builtins: ERROR: could not access file "pgcrypto": No such file or directory
 ...)`; `--require-library-extensions` requires `--experimental-pgrust-pitr`
 and fails closed when contrib runtime is missing. W146 also investigated the
-WALGEN missing-generation negative: `WalGen`/`missing_generation` and
-`XLOG_SMGR_TABLE_DIR_GEN` redo/description exist, but no code emits the publish
-record or reads `WALGEN` at catalog load, so the mechanism is currently
-unwired/dead code and the live negative remains open. Remaining gaps: WALGEN
-producer/loader wiring, other/`shared_preload_libraries` extensions, multiple/
-large tablespaces, multi-GB/import-export LOs, high-volume/MVCC/columnar
-scale, WALGEN/fsync/power loss, archive retention/offsite/encryption,
-x86_64/release builds, hosted CI wiring (weekly workflow still uses the
-default-feature artifact), and RTO/RPO policy. See
-`docs/production/pitr-pgrust-live-results.md` (W146 addendum).
+WALGEN missing-generation negative and found `WalGen`/`missing_generation` and
+`XLOG_SMGR_TABLE_DIR_GEN` redo/description present but unwired. **W149 wired
+the producer and loader and live-validated it:** every logged publish emits
+`TABLE_DIR_GEN` and writes `WALGEN`; catalog load validates manifests/parts/
+chain; BASE1 PITR preserved `WALGEN`, BASE1 with `WALGEN` deleted rebuilt it by
+redo, and removed/truncated/missing-generation/removed-part negatives exited 1
+with typed refusals (fresh Linux arm64 fast-profile artifact; evidence at
+`/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w149-walgen/`). Remaining gaps:
+WALGEN hot-standby/streaming-failover/multi-table/DDL/power-loss/scale
+validation, other/`shared_preload_libraries` extensions, multiple/large
+tablespaces, multi-GB/import-export LOs, high-volume/MVCC/columnar scale,
+fsync/power loss, archive retention/offsite/encryption, x86_64/release builds,
+hosted CI wiring (weekly workflow still uses the default-feature artifact),
+and RTO/RPO policy. See `docs/production/pitr-pgrust-live-results.md` (W146
+and W149 addenda).
 
 ## Integration status
 
@@ -616,9 +621,12 @@ does **not** close these gaps:
   and a relocated tablespace on a fresh default-feature artifact; W146 added
   library-backed extension PITR (`pgcrypto`/`hstore`/`uuid-ossp`,
   `--verify-extension`, `--require-library-extensions`) on a fresh
-  `main_main/full` artifact and found the WALGEN missing-generation mechanism
-  is unwired in this tree. Larger scale, other/`shared_preload_libraries`
-  extensions, WALGEN producer/loader, fsync/power loss, archive
+  `main_main/full` artifact, and found the WALGEN missing-generation mechanism
+  unwired at that time; W149 then wired the publish producer and catalog
+  loader (`WALGEN` written/validated, preserved/rebuilt through PITR, typed
+  fail-loud negatives) on a fresh fast-profile artifact. Larger scale,
+  other/`shared_preload_libraries` extensions, WALGEN hot-standby/streaming-
+  failover/multi-table/DDL/power-loss validation, fsync/power loss, archive
   retention/offsite/encryption and scheduled CI wiring remain open. No upgrade
   drill from a prior pgrust release or native PG18 is run.
 - **Columnar depth:** only a small `pgrcolumnar` access-method and

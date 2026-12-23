@@ -114,6 +114,11 @@ pub trait WalSink {
         fsync: &mut dyn FnMut() -> WriteResult<()>,
     ) -> WriteResult<()>;
     fn publish(&mut self, rec: &PublishRec, apply: Apply<'_>) -> WriteResult<()>;
+    /// D3150: log one publish's `XLOG_SMGR_TABLE_DIR_GEN` (RM_SMGR) and run `apply` to write/replace the directory's
+    /// `WALGEN` stamp. Called once after a publish's `publish` when the sink logs; the sink registers the file for the
+    /// next checkpoint as `register` does.
+    fn publish_gen(&mut self, stamp: pgrc_format::wal::WalGen, apply: Apply<'_>)
+        -> WriteResult<()>;
     fn install(&mut self, rec: &InstallRec, apply: Apply<'_>) -> WriteResult<()>;
     fn reclaim(&mut self, rec: &ReclaimRec, apply: Apply<'_>) -> WriteResult<()>;
     /// Register a name changed without a record (end-of-recovery cleanup) for the next checkpoint. D4711: a sync
@@ -160,6 +165,13 @@ impl WalSink for BytesOnly {
     fn publish(&mut self, rec: &PublishRec, apply: Apply<'_>) -> WriteResult<()> {
         self.0.publish(rec, apply)
     }
+    fn publish_gen(
+        &mut self,
+        stamp: pgrc_format::wal::WalGen,
+        apply: Apply<'_>,
+    ) -> WriteResult<()> {
+        self.0.publish_gen(stamp, apply)
+    }
     fn install(&mut self, rec: &InstallRec, apply: Apply<'_>) -> WriteResult<()> {
         self.0.install(rec, apply)
     }
@@ -198,6 +210,9 @@ impl WalSink for NoWal {
         Ok(())
     }
     fn publish(&mut self, _: &PublishRec, apply: Apply<'_>) -> WriteResult<()> {
+        apply()
+    }
+    fn publish_gen(&mut self, _: pgrc_format::wal::WalGen, apply: Apply<'_>) -> WriteResult<()> {
         apply()
     }
     fn install(&mut self, _: &InstallRec, apply: Apply<'_>) -> WriteResult<()> {
@@ -630,6 +645,11 @@ impl WalSink for ForwardSink {
         Ok(())
     }
     fn publish(&mut self, _: &PublishRec, _: Apply<'_>) -> WriteResult<()> {
+        Err(WriteError::Contract {
+            detail: "a parallel worker never publishes",
+        })
+    }
+    fn publish_gen(&mut self, _: pgrc_format::wal::WalGen, _: Apply<'_>) -> WriteResult<()> {
         Err(WriteError::Contract {
             detail: "a parallel worker never publishes",
         })

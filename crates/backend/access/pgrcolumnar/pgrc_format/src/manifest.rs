@@ -54,6 +54,11 @@ pub const MANIFESTF_ROWMAP2: u32 = 16;
 /// cleanup rule (d) then refuses the directory and changes nothing) instead of finding no home for the IDs a run
 /// homes, whose members have no [`EXT_RANGES`] entry.
 pub const MANIFESTF_RUNS: u32 = 32;
+/// `ManifestHeader::reserved` bit (D3150): this generation was published by a binary that writes the `WALGEN`
+/// generation stamp (`XLOG_SMGR_TABLE_DIR_GEN`); a loader requires and validates `WALGEN` for such a directory.
+/// Older binaries ignore the reserved field; a legacy generation (bit clear) keeps `WALGEN` optional so pre-existing
+/// v0.4 directories remain readable.
+pub const MANIFEST_RESERVED_WALGEN: u32 = 1;
 pub const PART_RECORD_LEN: usize = 64;
 /// `PartRecord::flags`: the part's RowIdentMap sidecar is authoritative (OC-5); set and absent is corruption.
 pub const PART_FLAG_ROWMAP: u32 = 1;

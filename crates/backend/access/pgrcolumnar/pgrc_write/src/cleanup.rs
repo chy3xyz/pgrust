@@ -364,7 +364,8 @@ pub fn cleanup_dir_keeping(
             !manifest_names.contains(&manifest_file_name(g))
                 || (g > eff_gen && !in_progress(vfs, g))
         } else {
-            name.ends_with(".pgrcf")
+            name == pgrc_format::wal::WALGEN_TMP_FILE_NAME
+                || name.ends_with(".pgrcf")
                 || name.ends_with(".pgrcx.tmp")
                 || name == CURRENT_TMP_FILE_NAME
                 || name.ends_with(".pgrcbs.tmp")
