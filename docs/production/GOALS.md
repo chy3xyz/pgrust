@@ -1344,3 +1344,50 @@ Details: `docs/production/soak-linux-results.md` (“W133 24h Linux soak
   passes local script-lint/script-dry-runs/doc-paths/security-ratchet, 79 PITR
   tests, 23 replication tests, 39 pg_checksums tests, 101 soak tests. Hosted
   rerun needs Actions re-enabled by repository owner/GitHub (external blocker).
+
+### Item 6 follow-up W146–W148 (2026-12-23)
+
+- **W146 full-feature extension PITR:** built fresh `main_main/full` fast-profile
+  Linux artifact (`postgres` SHA-256 `bd9fc673...`, 48 extended controls);
+  `pitr_drill.sh` adds `--verify-extension`; self-PITR live-validated
+  `pgcrypto`/`hstore`/`uuid-ossp` with tables/hstore+GIN/custom HMAC/AES/
+  `uuid_generate_v5`, post-backup/post-target rows/indexes/functions, recovery
+  extension versions and data; fail-closed `--require-library-extensions`
+  (default-feature artifact skips with explicit `could not access file
+  "pgcrypto"`, require mode exits 1); full live self-PITR PASS 4/0/0 (79s),
+  default gate PASS_WITH_SKIPS/exit 3, full smoke PASS 11/0/0; offline tests
+  **79**. WALGEN finding: `WalGen`/generation redo exists but no publish
+  producer emits it and no catalog loader reads WALGEN; missing-generation
+  negative remains open/unwired.
+- **W147 pg_checksums WAL-assisted archive binding:** `--wal-dir=DIR`
+  (repeatable, `--check` only) scans exact `<24-hex>` WAL segments via shared
+  xlogreader, decodes pgrc `FILE_REF` records only, derives archive/spool names
+  from timeline/LSN/segment size, verifies locator/length/masked CRC; missing
+  or mismatched references exit 1 (summary Columnar WAL references/bound/
+  missing/bad); `--enable/--disable` reject `--wal-dir`; 46 tests; live W128
+  artifact PASS 7/7 archive + 7/7 spool bindings, unreferenced extra okay,
+  missing/swapped/corrupt archive negatives exit 1 (swapped valid archive fails
+  binding despite standalone pass).
+- **W148 sync-rep high-load soak + cross-flavor:** `sync_replication_drill.sh`
+  gains `soak_sync_faults` (bounded continuous `synchronous_commit=on`
+  workers, per-commit latency p50/p95/p99, acked-id verification primary+sync
+  standby, mid-soak standby SIGSTOP pause/restart waiters release, C
+  statement_timeout semantics) and `--replica-flavor native` (pgrust primary ->
+  official PG18.7 sync standbys). Live PASS: trust 30s x4 **21,976 acked,
+  752.7/s, p99 6.56ms**; TLS/SCRAM+2PC+soak **23,727 acked, 803.7/s, p99
+  6.25ms**; native PG18.7 standbys **18,711 acked, 627.7/s, p99 9.57ms**;
+  0 errors/timeouts, all acked rows on primary+standby sync_state=sync,
+  queued waiters 5/4 released, statement_timeout ignored, promotion timeline
+  1->2; offline tests **30**; workflow sync-rep job updated for cross-flavor
+  + soak validation. No Rust changes needed.
+- **W139 clean 24h soak ongoing:** at 00:41Z Up 2h, 202 samples, checkpoint
+  elapsed 6000s pass=true **0.9735 MB/conn**, slope -22.1 MB/h R² 0.023,
+  0 errors/timeouts/cancels/sampler/server errors; expected completion
+  2026-12-23T23:02Z; `w139-soak-clean` worktree kept for mount.
+- **Hosted blocker persists:** `gh workflow run wasm.yml` still returns HTTP
+  422 `Actions has been disabled for this repository`; no hosted runs for
+  commits after c59b1b4758. Final local lanes on 2b2a0b9b68 pass (doc-paths,
+  script-lint, script-dry-runs, security-ratchet; 79 PITR / 30 replication /
+  46 pg_checksums / 101 soak tests). Owner/GitHub must re-enable Actions before
+  hosted CI/Wasm/Quality-gates/Release dry-run/Experimental live drills/Soak CI
+  can run on the final commit.
