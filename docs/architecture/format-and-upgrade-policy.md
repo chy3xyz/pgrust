@@ -187,8 +187,13 @@ suite checks the string/numeric agreement.
   `pgrcolumnar` DML/`pgrc_flush` clean-shutdown cluster (960 files/2884
   blocks/0 bad); W135 then extended `--check` to validate pgrcolumnar format
   CRCs/structure (manifests, parts, sections, sidecars, bankstats, stats
-  runs, run reverses, rowid/segext) and reject v0.3 `V1_MAGIC` files; see §6
-  item 10.
+  runs, run reverses, rowid/segext) and reject v0.3 `V1_MAGIC` files; W144
+  added read-only validation of archived `.pgrc` parts
+  (`--pgrc-archive=DIR`, repeatable) and the `pg_pgrc_spool` directory
+  (`--pgrc-spool=DIR`, repeatable; `PGDATA/pg_pgrc_spool` is also scanned
+  automatically when present) with the same decoders/CRC chains and
+  `Columnar archive files scanned/skipped` + `Bad columnar archive files`
+  reporting; see §6 item 10.
 - UTF8 is the only accepted server encoding in v0.4; non-UTF8 databases are
   refused at `CREATE DATABASE` and connect time
   (`docs/design/carve-ratifications.md:362-393`). A stock PG 18 data directory
@@ -710,11 +715,30 @@ General rules:
     8-byte `V1_MAGIC` and refused with a clear error requiring dump/restore
     (never silently accepted; `--enable` refuses too without updating the
     control file). `--enable`/`--disable` still never mutate columnar files.
-    Not covered: full column-space decode, archived `.pgrc` parts outside
-    `PGDATA`, `pg_pgrc_spool`, full structural validation of every derived
-    sidecar payload beyond its CRC/envelope (stats/rowmap/DV are also
-    structurally checked), repair, and streaming validation (each columnar
-    file is read whole into memory). W124 live validation on the W109 Linux
+    W144 added read-only archive/spool validation: repeatable
+    `--pgrc-archive=DIR` scans archive directories (recursively) for
+    `<24-hex-segment>.<8-hex-offset>.pgrc` archive-part names and ignores
+    non-columnar files (WAL segments, history/backup files, arbitrary
+    files); repeatable `--pgrc-spool=DIR` scans final `<16-hex-LSN>` links
+    and `pending-<spc>-<db>-<rel>-<file>` links, skips in-progress
+    `<16-hex>.recv` staging and unrecognized auxiliary files, and
+    `PGDATA/pg_pgrc_spool` is scanned automatically in `--check` when that
+    directory exists. Archived/spooled bytes are recognized by the format's
+    own headers (part/manifest/sidecar/bankstats/sections/stats-run/runrev/
+    rowid/segext/commit-pointer) and validated through the same
+    `pgrc_format` decoders/CRC chains (archived part headers/footers may
+    carry pre-publish `part_no = 0`); corrupt, truncated, or unrecognized
+    referenced bytes report the file path + typed error and exit 1, while
+    non-columnar archive-directory files are ignored. `--enable`/`--disable`
+    reject these options (exit 1) and never mutate archived/spooled files.
+    Not covered: full column-space decode, full structural validation of
+    every derived sidecar payload beyond its CRC/envelope (stats/rowmap/DV
+    are also structurally checked), repair, and streaming validation (each
+    columnar file is read whole into memory); archived/spooled files are
+    validated standalone (an archive `.pgrc` name carries no table/part
+    identity, so it is not bound to a live manifest or table directory, and
+    a missing archive/spool entry cannot be inferred without WAL scan).
+    W124 live validation on the W109 Linux
     arm64 artifact with rebuilt tools: fresh `initdb` `pg_checksums --check`
     PASS (950 files, 2875 blocks, 0 bad, checksum version 1); after starting
     the server, creating heap table/index and a `pgrcolumnar` table, inserting
@@ -733,9 +757,29 @@ General rules:
     columnar files: 1`; a copy with a v0.3 `V1_MAGIC` main-fork file exited 1
     with the explicit v0.3 message; disable/enable on a copy rewrote 0 blocks
     and left all 34 `pgrc_*` files SHA-256-identical (7 archived `.pgrc` parts
-    were created in the WAL archive, outside the PGDATA scan). The release
-    workflow includes a fresh-cluster `pg_checksums --check` smoke on the
-    packaged binary, but the hosted workflow has not run yet.
+    were created in the WAL archive, outside the PGDATA scan). W144 live
+    validation on the W128 Linux arm64 artifact (release `pg_checksums`,
+    current branch): cluster with heap+index, `pgrcolumnar` DML/flush/concat
+    compaction, by-reference `pgrc_archive_parts` table
+    (`reference`/`on`/`min_bytes=1`), and a `sorted_by`/`sort_runs=on` table
+    (16 parts + `pgrc_compact(...,'runpass')`, test knob
+    `PGRUST_PGRC_TEST_RUN=target=100`) produced 91 columnar files including
+    `srun-47-0.pgrcr`, `runrev-49.pgrcv`, and `part-*-stats-1.pgrcs` sidecars
+    (no `sections-*.pgrcx` is emitted by the current server; synthetic tests
+    cover it), 7 archived `.pgrc` parts (part/bankstats/sidecar images) and 7
+    live `pg_pgrc_spool` entries (cleaned by the shutdown checkpoint). Checks
+    PASSed: default `--check` (994 files/2915 blocks/91 columnar/0 bad);
+    `--check --verbose --pgrc-archive` (7 archive files verified, all 91
+    columnar files verified including stats run/run reverse); `--check
+    --progress --pgrc-archive` (22/22 MB); live spool entries replayed into a
+    copy verified 7/7. Corrupting or truncating an archived part and
+    corrupting a live spool entry each exited 1 with the path + error and
+    `Bad columnar archive files: 1`; `--enable`/`--disable` with
+    `--pgrc-archive` exited 1; disable/enable on a copy rewrote 0 blocks and
+    left all 91 `pgrc_*` files and archive files SHA-256-identical. Evidence:
+    `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w144-pgchecksums/`.
+    The release workflow includes a fresh-cluster `pg_checksums --check` smoke
+    on the packaged binary, but the hosted workflow has not run yet.
     The packaged `pg_waldump` CLI (`crates/bin/pg_waldump`; package
     `pg_waldump_cli`, built with `cargo build --locked -p pg_waldump_cli`)
     provides PG18-compatible WAL decoding/display over the landed
