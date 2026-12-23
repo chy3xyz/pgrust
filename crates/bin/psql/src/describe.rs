@@ -3416,9 +3416,16 @@ pub fn conninfo(st: &mut PsqlState) {
     rows.push(("Database".into(), p.dbname.clone()));
     rows.push(("Client User".into(), p.user.clone()));
     if p.host.starts_with('/') {
-        rows.push(("Socket Directory".into(), p.host.clone()));
+        if !p.hostaddr.is_empty() {
+            rows.push(("Host Address".into(), p.hostaddr.clone()));
+        } else {
+            rows.push(("Socket Directory".into(), p.host.clone()));
+        }
     } else {
         rows.push(("Host".into(), p.host.clone()));
+        if !p.hostaddr.is_empty() && p.hostaddr != p.host {
+            rows.push(("Host Address".into(), p.hostaddr.clone()));
+        }
     }
     rows.push(("Server Port".into(), p.port.clone()));
     rows.push(("Options".into(), String::new()));
@@ -3433,6 +3440,20 @@ pub fn conninfo(st: &mut PsqlState) {
         "SSL Connection".into(),
         if conn.ssl_in_use() { "true" } else { "false" }.into(),
     ));
+    if let Some(info) = conn.ssl_info() {
+        rows.push(("SSL Library".into(), info.library.to_string()));
+        rows.push(("SSL Protocol".into(), info.protocol));
+        rows.push(("SSL Key Bits".into(), info.key_bits));
+        rows.push(("SSL Cipher".into(), info.cipher));
+        rows.push((
+            "SSL Compression".into(),
+            if info.compression { "true" } else { "false" }.into(),
+        ));
+        rows.push((
+            "ALPN".into(),
+            info.alpn.unwrap_or_else(|| "none".to_string()),
+        ));
+    }
     rows.push((
         "Superuser".into(),
         conn.parameter_status("is_superuser")

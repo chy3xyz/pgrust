@@ -19,8 +19,11 @@ use openssl::hash::MessageDigest;
 use openssl::nid::Nid;
 use openssl::pkey::{PKey, Private};
 use openssl::ssl::{SslAcceptor, SslMethod, SslVerifyMode};
-use openssl::x509::extension::{BasicConstraints, ExtendedKeyUsage, SubjectAlternativeName};
-use openssl::x509::{X509Name, X509NameBuilder, X509};
+use openssl::symm::Cipher;
+use openssl::x509::extension::{
+    AuthorityKeyIdentifier, BasicConstraints, CrlNumber, ExtendedKeyUsage, SubjectAlternativeName,
+};
+use openssl::x509::{X509CrlBuilder, X509Name, X509NameBuilder, X509RevokedBuilder, X509};
 
 const SSL_REQUEST_CODE: u32 = 80_877_103;
 
@@ -111,6 +114,10 @@ struct Certs {
     client_key: PathBuf,
     client_key_open: PathBuf,
     client_key_mismatch: PathBuf,
+    client_key_enc: PathBuf,
+    ca_key: PKey<Private>,
+    ca_x509: X509,
+    server_x509: X509,
 }
 
 fn gen_certs(dir: &Path) -> Certs {
@@ -147,6 +154,10 @@ fn gen_certs(dir: &Path) -> Certs {
         client_key: dir.join("client.key"),
         client_key_open: dir.join("client-open.key"),
         client_key_mismatch: dir.join("other.key"),
+        client_key_enc: dir.join("client-enc.key"),
+        ca_key,
+        ca_x509: ca.clone(),
+        server_x509: srv.clone(),
     };
     write_mode(&c.ca, &ca.to_pem().unwrap(), 0o644);
     write_mode(&c.wrong_ca, &wrong.to_pem().unwrap(), 0o644);
@@ -172,7 +183,50 @@ fn gen_certs(dir: &Path) -> Certs {
         &other_key.private_key_to_pem_pkcs8().unwrap(),
         0o600,
     );
+    write_mode(
+        &c.client_key_enc,
+        &cli_key
+            .private_key_to_pem_pkcs8_passphrase(Cipher::aes_256_cbc(), b"keypass")
+            .unwrap(),
+        0o600,
+    );
     c
+}
+
+fn build_crl(certs: &Certs, revoke_server: bool) -> Vec<u8> {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    let mut b = X509CrlBuilder::new().unwrap();
+    b.set_issuer_name(certs.ca_x509.subject_name()).unwrap();
+    b.set_last_update(&Asn1Time::from_unix(now - 3600).unwrap())
+        .unwrap();
+    b.set_next_update(&Asn1Time::from_unix(now + 86400).unwrap())
+        .unwrap();
+    let dummy = X509::builder().unwrap();
+    let ctx = dummy.x509v3_context(Some(certs.ca_x509.as_ref()), None);
+    let aki = AuthorityKeyIdentifier::new()
+        .issuer(true)
+        .build(&ctx)
+        .unwrap();
+    b.append_extension(aki).unwrap();
+    let num = CrlNumber::new(BigNum::from_u32(1).unwrap())
+        .unwrap()
+        .build()
+        .unwrap();
+    b.append_extension(num).unwrap();
+    if revoke_server {
+        let mut r = X509RevokedBuilder::new().unwrap();
+        r.set_revocation_date(&Asn1Time::from_unix(now - 60).unwrap())
+            .unwrap();
+        r.set_serial_number(certs.server_x509.serial_number())
+            .unwrap();
+        b.add_revoked(r.build()).unwrap();
+        b.sort().unwrap();
+    }
+    b.sign(&certs.ca_key, MessageDigest::sha256()).unwrap();
+    b.build().unwrap().to_pem().unwrap()
 }
 
 fn work_dir(tag: &str) -> PathBuf {
@@ -678,6 +732,18 @@ struct RunResult {
 
 fn run_psql(args: &[String], envs: &[(&str, &str)], stdin: Option<&str>, home: &Path) -> RunResult {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_psql"));
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        // SAFETY: setsid() is async-signal-safe and only detaches the
+        // controlling terminal so /dev/tty prompts do not block tests.
+        unsafe {
+            cmd.pre_exec(|| {
+                libc::setsid();
+                Ok(())
+            });
+        }
+    }
     cmd.env_clear();
     cmd.env("HOME", home);
     cmd.env("PSQL_INTERACTIVE", "0");
@@ -1166,6 +1232,168 @@ fn scram_plus_channel_binding_and_wrong_password() {
 
     drop(no_plus);
     drop(plain);
+    drop(srv);
+    let _ = std::fs::remove_dir_all(&work);
+}
+
+#[test]
+fn crl_revocation_keylogfile_and_conninfo_details() {
+    let work = work_dir("crl-keylog");
+    let certs = gen_certs(&work.join("certs"));
+    let home = work.join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    let ca = certs.ca.to_string_lossy().into_owned();
+    let srv = start_server(&work, &certs, true, AuthMode::Trust, "", false).unwrap();
+    let p = srv.port;
+    let base = format!(
+        "host=127.0.0.1 port={p} user=u dbname=postgres sslmode=verify-full sslrootcert={ca}"
+    );
+
+    let empty_crl = work.join("empty.crl");
+    write_mode(&empty_crl, &build_crl(&certs, false), 0o644);
+    let r = query_ssl(
+        &format!("{base} sslcrl={}", empty_crl.display()),
+        &[],
+        &home,
+    );
+    assert_eq!(r.rc, 0, "empty CRL: {}", r.err);
+    assert_eq!(r.out, "t\n");
+
+    let revoked_crl = work.join("revoked.crl");
+    write_mode(&revoked_crl, &build_crl(&certs, true), 0o644);
+    let r = query_ssl(
+        &format!("{base} sslcrl={}", revoked_crl.display()),
+        &[],
+        &home,
+    );
+    assert_eq!(r.rc, 2, "revoked CRL must fail: {}", r.out);
+    assert!(
+        r.err.contains("certificate revoked") || r.err.contains("certificate verify failed"),
+        "{}",
+        r.err
+    );
+    assert!(r.out.is_empty(), "{}", r.out);
+
+    // Missing CRL location is silently ignored (libpq does not require CRL
+    // unless it can be loaded).
+    let r = query_ssl(
+        &format!("{base} sslcrl={}", work.join("missing.crl").display()),
+        &[],
+        &home,
+    );
+    assert_eq!(r.rc, 0, "missing CRL should be ignored: {}", r.err);
+    assert_eq!(r.out, "t\n");
+
+    // sslkeylogfile creates a 0600 NSS keylog file.
+    let keylog = work.join("keylog.txt");
+    let r = query_ssl(
+        &format!("{base} sslkeylogfile={}", keylog.display()),
+        &[],
+        &home,
+    );
+    assert_eq!(r.rc, 0, "keylogfile: {}", r.err);
+    let bytes = std::fs::read(&keylog).unwrap();
+    let text = String::from_utf8_lossy(&bytes);
+    assert!(
+        text.contains("CLIENT_HANDSHAKE_TRAFFIC_SECRET")
+            || text.contains("SERVER_TRAFFIC_SECRET_0")
+            || text.contains("CLIENT_TRAFFIC_SECRET_0"),
+        "keylog content: {text}"
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&keylog).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "keylog mode {:o}", mode);
+    }
+    // A bad keylog path only warns; connection still succeeds.
+    let bad_log = work.join("no-such-dir/keylog.txt");
+    let r = query_ssl(
+        &format!("{base} sslkeylogfile={}", bad_log.display()),
+        &[],
+        &home,
+    );
+    assert_eq!(r.rc, 0, "bad keylog path: {}", r.err);
+    assert!(
+        r.err.contains("could not open SSL key logging file"),
+        "{}",
+        r.err
+    );
+
+    // \conninfo shows libpq's six TLS detail rows.
+    let r = run_psql(
+        &[base.clone(), "-X".into(), "-c".into(), "\\conninfo".into()],
+        &[],
+        None,
+        &home,
+    );
+    assert_eq!(r.rc, 0, "conninfo: {}", r.err);
+    for key in [
+        "SSL Connection",
+        "SSL Library",
+        "OpenSSL",
+        "SSL Protocol",
+        "TLSv1.",
+        "SSL Key Bits",
+        "SSL Cipher",
+        "SSL Compression",
+        "ALPN",
+    ] {
+        assert!(
+            r.out.contains(key),
+            "missing {key} in \\conninfo:\n{}",
+            r.out
+        );
+    }
+
+    drop(srv);
+    let _ = std::fs::remove_dir_all(&work);
+}
+
+#[test]
+fn encrypted_client_key_sslpassword_and_fail_closed_prompt() {
+    let work = work_dir("enckey");
+    let certs = gen_certs(&work.join("certs"));
+    let home = work.join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    let ca = certs.ca.to_string_lossy().into_owned();
+    let cert = certs.client_crt.to_string_lossy().into_owned();
+    let enc_key = certs.client_key_enc.to_string_lossy().into_owned();
+    let srv = start_server(&work, &certs, true, AuthMode::Trust, "", true).unwrap();
+    let p = srv.port;
+    let ci = format!(
+        "host=127.0.0.1 port={p} user=certuser dbname=postgres sslmode=verify-full sslrootcert={ca} sslcert={cert} sslkey={enc_key}"
+    );
+
+    // Correct sslpassword via conninfo works.
+    let r = query_ssl(&format!("{ci} sslpassword=keypass"), &[], &home);
+    assert_eq!(r.rc, 0, "sslpassword conninfo: {}", r.err);
+    assert_eq!(r.out, "t\n");
+
+    // Wrong sslpassword fails without leaking it.
+    let r = query_ssl(&format!("{ci} sslpassword=wrong-keypass"), &[], &home);
+    assert_eq!(r.rc, 2);
+    assert!(
+        r.err.contains("could not load private key file"),
+        "{}",
+        r.err
+    );
+    assert!(!r.err.contains("wrong-keypass"));
+
+    // No sslpassword and no terminal: fail closed with a clear error, and
+    // .pgpass is never consulted for the key passphrase.
+    let pgpass = home.join(".pgpass");
+    write_mode(&pgpass, b"*:*:*:*:keypass\n", 0o600);
+    let r = query_ssl(&ci, &[], &home);
+    assert_eq!(r.rc, 2, "no tty encrypted key: {}", r.out);
+    assert!(
+        r.err
+            .contains("key file is encrypted and no sslpassword was provided"),
+        "{}",
+        r.err
+    );
+    assert!(!r.err.contains("keypass"));
+
     drop(srv);
     let _ = std::fs::remove_dir_all(&work);
 }

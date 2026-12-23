@@ -27,7 +27,7 @@ use openssl::x509::verify::X509VerifyFlags;
 use openssl::x509::X509;
 
 use crate::conninfo::opt;
-use crate::proto::Transport;
+use crate::proto::{SslInfo, Transport};
 
 const ALPN_PROTOS: &[u8] = b"\x0apostgresql";
 const PG_ALPN_PROTOCOL: &[u8] = b"postgresql";
@@ -141,6 +141,39 @@ impl Transport for ClientTls {
     fn peer_cert_hash(&self) -> Result<Vec<u8>, String> {
         self.peer_certificate_hash()
     }
+    fn ssl_info(&self) -> Option<SslInfo> {
+        let ssl = self.stream.ssl();
+        let cipher = ssl.current_cipher();
+        Some(SslInfo {
+            library: "OpenSSL",
+            protocol: ssl.version_str().to_string(),
+            key_bits: cipher
+                .map(|c| c.bits().secret.to_string())
+                .unwrap_or_else(|| "0".to_string()),
+            cipher: cipher
+                .map(|c| c.name().to_string())
+                .unwrap_or_else(|| "unknown".to_string()),
+            compression: false,
+            alpn: ssl
+                .selected_alpn_protocol()
+                .map(|p| String::from_utf8_lossy(p).into_owned())
+                .filter(|p| !p.is_empty()),
+        })
+    }
+    fn set_timeouts(&mut self, timeout: Option<std::time::Duration>) {
+        let stream = self.stream.get_ref();
+        let _ = stream.set_read_timeout(timeout);
+        let _ = stream.set_write_timeout(timeout);
+    }
+    fn clear_timeouts(&mut self) {
+        let stream = self.stream.get_ref();
+        let _ = stream.set_read_timeout(None);
+        let _ = stream.set_write_timeout(None);
+    }
+}
+
+fn pem_looks_encrypted(bytes: &[u8]) -> bool {
+    bytes.windows(b"ENCRYPTED".len()).any(|w| w == b"ENCRYPTED")
 }
 
 fn errmessage(stack: &ErrorStack) -> String {
@@ -279,20 +312,30 @@ fn initialize(opts: &[(String, String)], host: &str) -> Result<Pending, String> 
             (f, d, _) => (f, d),
         };
         if fname.is_some() || dname.is_some() {
+            let mut loaded_crl = false;
             if let Some(f) = fname {
                 if let Ok(l) = ctx.cert_store_mut().add_lookup(X509Lookup::file()) {
-                    let _ = l.load_crl_file(f, SslFiletype::PEM);
+                    if matches!(l.load_crl_file(f, SslFiletype::PEM), Ok(n) if n > 0) {
+                        loaded_crl = true;
+                    }
                 }
             }
             if let Some(d) = dname {
-                let lookup = ctx.cert_store_mut().add_lookup(X509Lookup::hash_dir());
-                if let Ok(l) = lookup {
-                    let _ = l.add_dir(d, SslFiletype::PEM);
+                if path_exists(d) {
+                    if let Ok(lookup) = ctx.cert_store_mut().add_lookup(X509Lookup::hash_dir()) {
+                        if lookup.add_dir(d, SslFiletype::PEM).is_ok() {
+                            loaded_crl = true;
+                        }
+                    }
                 }
             }
-            let _ = ctx
-                .cert_store_mut()
-                .set_flags(X509VerifyFlags::CRL_CHECK | X509VerifyFlags::CRL_CHECK_ALL);
+            // libpq only enables CRL verification if the CRL locations
+            // could actually be loaded; missing CRLs are silently ignored.
+            if loaded_crl {
+                let _ = ctx
+                    .cert_store_mut()
+                    .set_flags(X509VerifyFlags::CRL_CHECK | X509VerifyFlags::CRL_CHECK_ALL);
+            }
         }
         true
     } else {
@@ -347,12 +390,26 @@ fn initialize(opts: &[(String, String)], host: &str) -> Result<Pending, String> 
     if let Some(keylog) = nonempty(opts, "sslkeylogfile") {
         let path = keylog.to_string();
         ctx.set_keylog_callback(move |_, line| {
-            if let Ok(mut f) = std::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(&path)
+            let mut oo = std::fs::OpenOptions::new();
+            oo.create(true).append(true);
+            #[cfg(unix)]
             {
-                let _ = writeln!(f, "{line}");
+                use std::os::unix::fs::OpenOptionsExt;
+                oo.mode(0o600);
+            }
+            match oo.open(&path) {
+                Ok(mut f) => {
+                    if let Err(e) = writeln!(f, "{line}") {
+                        eprintln!(
+                            "WARNING: could not write to SSL key logging file \"{path}\": {}",
+                            io_err_text(&e)
+                        );
+                    }
+                }
+                Err(e) => eprintln!(
+                    "WARNING: could not open SSL key logging file \"{path}\": {}",
+                    io_err_text(&e)
+                ),
             }
         });
     }
@@ -402,7 +459,32 @@ fn initialize(opts: &[(String, String)], host: &str) -> Result<Pending, String> 
         let sslpassword = nonempty(opts, "sslpassword");
         let pem = match sslpassword {
             Some(pw) => PKey::private_key_from_pem_passphrase(&bytes, pw.as_bytes()),
-            None => PKey::private_key_from_pem_callback(&bytes, |_| Ok(0)),
+            None => {
+                let encrypted = pem_looks_encrypted(&bytes);
+                let can_prompt = crate::prompt::have_tty();
+                let mut prompted = false;
+                let res = PKey::private_key_from_pem_callback(&bytes, |buf| {
+                    if prompted || !can_prompt {
+                        return Ok(0);
+                    }
+                    prompted = true;
+                    let pw = crate::prompt::simple_prompt("Enter PEM pass phrase: ", false);
+                    if pw.is_empty() || pw.len() > buf.len() {
+                        return Ok(0);
+                    }
+                    buf[..pw.len()].copy_from_slice(pw.as_bytes());
+                    Ok(pw.len())
+                });
+                match res {
+                    Ok(k) => Ok(k),
+                    Err(_) if encrypted && !can_prompt => {
+                        return Err(format!(
+                            "could not load private key file \"{keyfile}\": key file is encrypted and no sslpassword was provided (and no terminal is available)"
+                        ))
+                    }
+                    Err(e) => Err(e),
+                }
+            }
         };
         let pkey = match pem {
             Ok(k) => k,

@@ -1,5 +1,7 @@
 #[path = "argv.rs"]
 mod t_argv;
+#[path = "client.rs"]
+mod t_client;
 #[path = "copy_watch.rs"]
 mod t_copy_watch;
 #[path = "describe_cmds.rs"]

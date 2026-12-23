@@ -758,30 +758,60 @@ fn check_supported_options(opts: &[(String, String)]) -> Result<(), String> {
             ));
         }
     }
-    if let Some(v) = opt(opts, "load_balance_hosts") {
-        if !v.is_empty() && v != "disable" {
-            return Err(format!(
-                "load_balance_hosts value \"{v}\" is not supported by this psql port"
-            ));
+    if let Some(v) = opt(opts, "target_session_attrs") {
+        match v {
+            "" | "any" | "read-write" | "read-only" | "primary" | "standby" | "prefer-standby" => {}
+            other => return Err(format!("invalid target_session_attrs value: \"{other}\"")),
         }
     }
-    if let Some(v) = opt(opts, "target_session_attrs") {
-        if !v.is_empty() && v != "any" {
-            return Err(format!(
-                "target_session_attrs value \"{v}\" is not supported by this psql port"
-            ));
+    if let Some(v) = opt(opts, "load_balance_hosts") {
+        if !v.is_empty() && v != "disable" {
+            if v == "random" {
+                return Err(
+                    "load_balance_hosts value \"random\" is not supported by this psql port".into(),
+                );
+            }
+            return Err(format!("invalid load_balance_hosts value: \"{v}\""));
         }
     }
     if opt(opts, "replication").is_some_and(|v| !v.is_empty()) {
         return Err("replication connections are not supported by this psql port".into());
     }
-    if ["host", "hostaddr", "port"]
-        .iter()
-        .any(|k| opt(opts, k).is_some_and(|v| v.contains(',')))
-    {
-        return Err("multi-host connection lists are not supported by this psql port".into());
-    }
     Ok(())
+}
+
+/// fe-connect.c `pqParseIntParam`: base-10 signed int with optional leading
+/// and trailing C-locale whitespace, rejecting overflow/garbage with libpq's
+/// message.
+pub(crate) fn parse_int_param(value: &str, context: &str) -> Result<i32, String> {
+    let err = || format!("invalid integer value \"{value}\" for connection option \"{context}\"");
+    let b = value.as_bytes();
+    let mut i = 0usize;
+    while i < b.len() && isspace_c_locale(b[i]) {
+        i += 1;
+    }
+    let start = i;
+    if i < b.len() && (b[i] == b'+' || b[i] == b'-') {
+        i += 1;
+    }
+    let digits = i;
+    while i < b.len() && b[i].is_ascii_digit() {
+        i += 1;
+    }
+    if i == digits {
+        return Err(err());
+    }
+    let num: i64 = value[start..i].parse().map_err(|_| err())?;
+    while i < b.len() && isspace_c_locale(b[i]) {
+        i += 1;
+    }
+    if i != b.len() {
+        return Err(err());
+    }
+    if num < i32::MIN as i64 || num > i32::MAX as i64 {
+        return Err(err());
+    }
+    Ok(num as i32)
 }
 
 /// connectOptions2's transport-security validation in libpq's order.
@@ -929,8 +959,29 @@ mod tests {
             "connection option \"requirepeer\" is not supported by this psql port"
         );
         assert_eq!(
-            check_transport_options(&o("host", "a,b")).unwrap_err(),
-            "multi-host connection lists are not supported by this psql port"
+            check_transport_options(&o("host", "a,b")),
+            Ok(ChannelBinding::Prefer)
+        );
+        assert_eq!(
+            check_transport_options(&o("target_session_attrs", "read-write")),
+            Ok(ChannelBinding::Prefer)
+        );
+        assert_eq!(
+            check_transport_options(&o("target_session_attrs", "bogus")).unwrap_err(),
+            "invalid target_session_attrs value: \"bogus\""
+        );
+        assert_eq!(
+            check_transport_options(&o("load_balance_hosts", "bogus")).unwrap_err(),
+            "invalid load_balance_hosts value: \"bogus\""
+        );
+        assert_eq!(
+            check_transport_options(&o("load_balance_hosts", "random")).unwrap_err(),
+            "load_balance_hosts value \"random\" is not supported by this psql port"
+        );
+        assert_eq!(parse_int_param(" 42 ", "connect_timeout"), Ok(42));
+        assert_eq!(
+            parse_int_param("4x", "connect_timeout").unwrap_err(),
+            "invalid integer value \"4x\" for connection option \"connect_timeout\""
         );
     }
 

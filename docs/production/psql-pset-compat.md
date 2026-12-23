@@ -1,6 +1,6 @@
 # psql `\pset` and output-format CLI compatibility
 
-Status: W36 deliverable (2026-12-22), extended by W59 (2026-12-22), W61 (2026-12-22), W62 (2026-12-22), W65 (2026-12-22), W67 (2026-12-22), W75 (2026-12-22), W81 (2026-12-22), W88 (2026-12-22), W90 (2026-12-22), and W183 (2026-12-23).
+Status: W36 deliverable (2026-12-22), extended by W59 (2026-12-22), W61 (2026-12-22), W62 (2026-12-22), W65 (2026-12-22), W67 (2026-12-22), W75 (2026-12-22), W81 (2026-12-22), W88 (2026-12-22), W90 (2026-12-22), W183 (2026-12-23), and W187 (2026-12-24).
 This documents the `\pset` meta-command and the output-format CLI flags
 implemented in the pgrust `psql` port
 (`crates/bin/psql/src/{args.rs,commands.rs,print.rs,main.rs}`), what they
@@ -221,10 +221,10 @@ unaligned output).
 | `-z, --field-separator-zero` | Sets zero-byte field separator; later `-F` restores an explicit separator. |
 | `-0, --record-separator-zero` | Sets zero-byte record separator; later `-R` restores an explicit separator. |
 | `--csv` | Sets `format csv`. |
-| `-w, --no-password` | Accepted as a no-op: C sets `getPassword = TRI_NO`; this port never prompts for a password, so behavior is equivalent. |
+| `-w, --no-password` | Sets `getPassword = TRI_NO`: never prompt for a DB password (server password requests fail with `fe_sendauth: no password supplied`); a later `-W` overrides it in argv order like C. |
 | `-T, --table-attr=TEXT` | Implemented in argv order (`popt.tableattr = TEXT`), stored/reported by `\pset tableattr`, applied to HTML output and `latex-longtable` column widths; other formats ignore it. |
 | `-H, --html` | Selects the HTML output format; like C it can be overridden by a later `-P format=...`, `-A`, or `--csv` (and overrides an earlier format option). Script `\H`/`\html` toggles after argv parsing. |
-| `-W, --password` | Parsed and evaluated after all options so a later `-w` overrides it like C; if still active it exits 1 with `psql: error: -W/--password prompting is not supported by this psql port (set PGPASSWORD instead)`. |
+| `-W, --password` | Sets `getPassword = TRI_YES`: prompts `Password: ` (echo off on a tty, line from stdin otherwise) before connecting and uses that password for the connection; evaluated in argv order so a later `-w` overrides it like C. |
 
 `--help`/`-?` text lists these output-format and connection options
 (including `-T`, `-H` and `-W`) and the supported `\pset` formats
@@ -233,8 +233,6 @@ line styles, and `xheader_width` values.
 
 ## Explicitly unsupported (clear errors, no silent wrong output)
 
-- `-W/--password` without a later `-w` returns the clear prompting-unsupported
-  error above (exit 1 before connecting).
 - Pager options are parsed/stored only; this port has no pager (`pager`/`pager_min_lines` have no rendering effect).
 - Unknown options return `\pset: unknown option: <param>`; invalid
   format/booleans/numbers/csv separators/xheader widths/line styles return
@@ -1266,29 +1264,152 @@ COPY IN/OUT + error + pipeline + `\dt`/`\d` + `\conninfo` + `\c` reconnect
 script. Evidence lives outside the repo under
 `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w183-psql-tls/`.
 
-Remaining gaps: `.pgpass`/`passfile` lookup is not implemented (password
-must come from `PGPASSWORD`/conninfo/URI); interactive `-W`/password and
-encrypted-key prompting are still unsupported/clear-error (use env or
-conninfo/service file); GSSAPI/SSPI/OAuth/`require_auth`/pass-through SCRAM
-keys and multi-host/`connect_timeout`/keepalive/target-session options are
-not implemented (security-relevant explicit ones fail closed); CRL revocation
-live negative (revoked cert) and `sslkeylogfile` output were not live-tested
-(valid file/dir CRL loading was); no x86_64/release artifact build or hosted
-CI run for this branch (psql was built and live-tested on Linux arm64
-fast-profile only, server artifact reused from W168); `\conninfo` TLS detail
-rows and `sslcompression` runtime behavior beyond disabling compression
-remain unverified.
+Remaining gaps (W183 historical; W187 below closes `.pgpass`/`passfile`
+lookup, interactive `-W`/password and encrypted-key prompting, CRL revocation
+live negative, `sslkeylogfile` output, multi-host/`connect_timeout`/keepalive/
+`target_session_attrs`, and `\conninfo` TLS detail rows): GSSAPI/SSPI/OAuth/
+`require_auth`/pass-through SCRAM keys and `load_balance_hosts=random` remain
+unimplemented/fail-closed; `sslcompression` runtime behavior beyond disabling
+compression remains unverified.
+
+## Client completeness: passfile, prompts, CRL, keylog, multi-host (W187)
+
+W187 closes the remaining bundled-psql client gaps on top of W183:
+
+- **`.pgpass` / `passfile` (new `crates/bin/psql/src/passfile.rs`)**:
+  libpq `passwordFromFile` / `pwdfMatchesString` semantics. `passfile`
+  (conninfo/URI/service), `PGPASSFILE`, and default `~/.pgpass` on Unix
+  (`%APPDATA%\postgresql\pgpass.conf` on Windows when `home_dir` is
+  available) are supported. Lines are
+  `host:port:database:user:password`, `#` comments, CRLF stripping, `\:`
+  and `\\` escapes, `*` wildcards on the first four fields, first match
+  wins, and unescaped colons terminate the password field like libpq. Host
+  lookup uses `host` when set else `hostaddr` else `localhost` (a Unix
+  socket path equal to the psql default socket directory matches
+  `localhost`, other socket paths match literally). Missing files are
+  silently non-fatal; non-regular files emit
+  `WARNING: password file "..." is not a plain file`; Unix group/world
+  access emits libpq's
+  `WARNING: password file "..." has group or world access; permissions should be u=rw (0600) or less`
+  and ignores the file. Precedence matches libpq: explicit password
+  (conninfo/URI/service) > `PGPASSWORD` > passfile; `sslpassword` is never
+  read from passfile. Wrong passfile passwords append
+  `password retrieved from file "<path>"` on 28P01 auth failures (path only;
+  passwords are never printed/logged or put on argv). Lookup happens per
+  host target on every `do_connect`, so `\c` reconnects and multi-host
+  targets use passfile as well. Selected passwords feed the existing
+  cleartext/MD5/SCRAM auth paths.
+- **Interactive prompting (new `crates/bin/psql/src/prompt.rs`)**:
+  `simple_prompt`/`simple_prompt_extended` port: prompt/read `/dev/tty` when
+  available, else prompt on stderr and read stdin; disable terminal echo via
+  termios while reading a password, restore echo and emit newline, strip
+  CRLF, empty string on EOF. `-W/--password` (getPassword = TRI_YES) prompts
+  `Password: ` before connecting; a server cleartext/MD5/SASL request with
+  no supplied password prompts `Password for user <resolved-user>: ` once
+  and retries the connection; `-w` (TRI_NO) never prompts and fails with
+  `fe_sendauth: no password supplied`; later `-w`/`-W` wins in argv order.
+  `-W` and server-triggered prompts work for startup and `\c`. A server
+  request when a password was already supplied (including from passfile)
+  fails directly without re-prompting, matching psql's `PQconnectionNeedsPassword`
+  logic. Encrypted client keys with no `sslpassword` now prompt
+  `Enter PEM pass phrase: ` on a controlling tty (echo off) and fail closed
+  with a clear error (`key file is encrypted and no sslpassword was
+  provided (and no terminal is available)`) when no tty exists; `.pgpass`
+  is never consulted for the key passphrase. Prompted secrets are never
+  echoed or logged.
+- **`sslkeylogfile`**: callback now creates NSS keylog files with mode 0600
+  on Unix (`O_APPEND|O_CREAT`) and emits libpq's
+  `WARNING: could not open/write to SSL key logging file "...": ...` on
+  errors while still establishing the connection; no env var is added
+  (libpq exposes it only as a conninfo/service/URI option).
+- **CRL revocation and `\conninfo`**: CRL check flags are enabled only when
+  the CRL file/dir actually loaded (missing CRLs are silently ignored like
+  libpq). Live negative tests revoke the server certificate in a CA database
+  and confirm `sslcrl`/`sslcrldir` reject it (`certificate verify failed`,
+  same stderr as official PG18.7) while empty CRL file/dir succeeds.
+  `\conninfo` now emits libpq's extra TLS rows: `SSL Library` (OpenSSL),
+  `SSL Protocol`, `SSL Key Bits`, `SSL Cipher`, `SSL Compression`, `ALPN`,
+  plus `Host Address` when `hostaddr` differs from `host` (or is supplied
+  with a socket).
+- **Multi-host / timeout / keepalive / target_session_attrs
+  (`main.rs`, `conninfo.rs`)**: `host`/`hostaddr`/`port` comma lists follow
+  `connectOptions2` (mismatched arity errors `could not match N host names
+  to M hostaddr values` / `could not match N port numbers to M hosts`; a
+  single port applies to all hosts; per-target host/hostaddr/port and
+  active-target `\conninfo`/`\c` display). Hosts are tried in order;
+  failures accumulate libpq-shaped prefixes and the next host is attempted.
+  `connect_timeout` parses with libpq `pqParseIntParam` rules and bounds TCP
+  connect plus TLS/startup/target queries via socket timeouts (timed-out
+  targets report `timeout expired` and advance). `keepalives`,
+  `keepalives_idle`, `keepalives_interval`, `keepalives_count` and
+  `tcp_user_timeout` are validated with libpq messages and applied via
+  `setsockopt` on Unix TCP sockets (idle option uses `TCP_KEEPIDLE` on
+  Linux and `TCP_KEEPALIVE` on macOS; unsupported platforms ignore).
+  `target_session_attrs=any|read-write|read-only|primary|standby|prefer-standby`
+  is enforced after startup via `SHOW transaction_read_only` and
+  `SELECT pg_catalog.pg_is_in_recovery()`; mismatches terminate and advance
+  to the next host with libpq's messages (`session is read-only`, `session
+  is not read-only`, `server is in hot standby mode`, `server is not in hot
+  standby mode`); `prefer-standby` does the libpq two-pass retry; invalid
+  values fail before dialing. `load_balance_hosts=random` remains a clear
+  unsupported fail-closed error (`bogus` gets libpq's
+  `invalid load_balance_hosts value: "bogus"`). `require_auth`,
+  `requirepeer`, SCRAM pass-through keys and `replication` still fail closed.
+
+Validation (W187): 4 new unit tests in `passfile.rs` and 5 new integration
+tests in `crates/bin/psql/tests/client.rs` (passfile format/escapes/wildcards/
+permissions/precedence/`\c`, password prompts via pipes and a pty with echo
+off, multi-host failover/arity, target attrs, connect_timeout stall,
+keepalives) plus 2 new TLS tests in `tests/tls.rs` (CRL revocation, keylog
+file mode/content/warning, `\conninfo` TLS rows, encrypted-key sslpassword/
+fail-closed) and updated `-W` argv expectations; total **127 unit + 116
+integration** tests pass (`cargo test --offline --locked -p psql`). Linux
+arm64 `fast-profile` bundled psql was validated in disposable
+`postgres:18 --network none` containers as `postgres` against both the W168
+pgrust 0.4-beta arm64 TLS server and official PostgreSQL 18.7:
+**61/61 checks pass on each** (`validate_in_container.sh`), **4/4 pty prompt
+checks pass** across bundled/official psql on both servers
+(`validate_pty_in_container.sh` + host `host_pty_validate.py`), and the W183
+**45/45 regression passes on each** server with the new binary. Evidence lives
+under `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w187-psql-client/`
+(`README.md`, `env.txt`, `validate_in_container.sh`,
+`validate_pty_in_container.sh`, `host_pty_validate.py`, `pty_driver.c`,
+`validate_w183_compat.sh`, `logs/`, `build/out/psql`, `build/out/pty_driver`).
+`psql` clippy has no new warnings in added code beyond pre-existing ones;
+security ratchet passes (unsafe count 20 at baseline, psql unwrap/panic
+unchanged).
+
+Remaining W187 gaps: `require_auth`/`requirepeer`, GSSAPI/SSPI/OAuth and
+pass-through SCRAM keys remain fail-closed unimplemented; `load_balance_hosts`
+supports only `disable` (random rejected); no real streaming-standby fixture
+was started live (two-server live fixture is primary + read-only-session
+server; `standby` positive is covered by the fake-server integration test and
+`standby` rejection by live primary); `connect_timeout` applies to all
+attempt stages via per-socket read/write timeouts rather than libpq's
+async poll timer (DNS resolution itself is not bounded by it); multi-host
+`\c` after reconnecting uses the active host rather than re-expanding the
+original list; `sslpassword` prompt has one attempt without OpenSSL's retry
+loop; Windows `pgpass.conf` path/keepalive setsockopt paths and wasm prompt
+behavior are compiled but not live-tested; `-W` prompt happens after
+conninfo resolution (so invalid conninfo fails before prompting); Linux
+arm64 fast-profile psql only (no x86_64/release artifact or hosted CI);
+`\conninfo` protocol version remains the psql port's existing constant and
+`sslcompression=1` runtime behavior beyond NO_COMPRESSION is unverified.
 
 ## Remaining psql compatibility gaps
 
-- `-W/--password` is parsed with a clear unsupported error (interactive
-  password prompting is not implemented). W183 TLS/sslmode support has its
-  own remaining gaps documented in the W183 section above (client TLS,
-  conninfo/URI, cert/key/CRL/channel binding and direct negotiation are
-  implemented and live-validated). No pager is implemented (pager
-  options are stored only); terminal `$COLUMNS`/ioctl width detection is not
-  implemented (only `\pset columns` drives widths; `\h` no-arg listing uses
-  the captured 80-column layout).
+- W183/W187 client compatibility: W183 TLS/sslmode/conninfo/CRL/channel
+  binding and W187 `.pgpass`/passfile, interactive password and
+  encrypted-key prompting (`-W`/server request/`-w`), CRL revocation,
+  `sslkeylogfile`, `\conninfo` TLS detail rows, multi-host lists,
+  `connect_timeout`, keepalives and `target_session_attrs` are implemented
+  and live-validated; remaining client gaps are listed in the W187 section
+  above (`require_auth`/`requirepeer` and GSSAPI/SSPI/OAuth/SCRAM pass-through
+  keys fail closed, `load_balance_hosts=random` unsupported, real live
+  standby fixture not run, etc.). No pager is implemented (pager options are
+  stored only); terminal `$COLUMNS`/ioctl width detection is not implemented
+  (only `\pset columns` drives widths; `\h` no-arg listing uses the captured
+  80-column layout).
 - Still unimplemented/deliberately unsupported: `\e`/`\edit`, `\ef`, `\ev`
   and `\password` (editor/password prompt subsystems; now clear unsupported
   errors), `\d` families beyond the current `describe.c` subset plus
@@ -1354,6 +1475,8 @@ remain unverified.
   (`\d*` family including `\dp`/`\z`, `\sf`/`\sv` are now done) and
   `crosstabview` so upstream `psql.sql` scripts run directly, then decide
   whether to implement external-editor (`\e`/`\ef`/`\ev`), large objects,
-  pager integration, and `-W` prompting (currently clear unsupported
-  policies). The extended-query/pipeline family is implemented and validated
-  in W81; small meta-commands are implemented and validated in W88.
+  pager integration, and the remaining client fail-closed options
+  (`require_auth`/`requirepeer`, GSSAPI/OAuth, `load_balance_hosts=random`).
+  The extended-query/pipeline family is implemented and validated in W81;
+  small meta-commands are implemented and validated in W88; client TLS and
+  client completeness are implemented and live-validated in W183/W187.
