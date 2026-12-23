@@ -22,6 +22,16 @@ const MAX_MESSAGE_LEN: i32 = 0x3FFF_FFFF;
 
 // ---------------------------------------------------------------- transport
 
+/// TLS session details reported by \conninfo (PQsslAttribute equivalents).
+pub struct SslInfo {
+    pub library: &'static str,
+    pub protocol: String,
+    pub key_bits: String,
+    pub cipher: String,
+    pub compression: bool,
+    pub alpn: Option<String>,
+}
+
 /// Blocking byte transport carrying the wire protocol. Implementations:
 /// [`TcpTransport`], [`UnixTransport`] (native), [`FdTransport`] (raw fd
 /// pair; the wasm arm where the host cross-connects psql to the server).
@@ -42,6 +52,14 @@ pub trait Transport {
     fn peer_cert_hash(&self) -> Result<Vec<u8>, String> {
         Err("channel binding not supported by this build".into())
     }
+    /// TLS detail attributes for \conninfo (None when not using TLS).
+    fn ssl_info(&self) -> Option<SslInfo> {
+        None
+    }
+    /// Set read/write timeouts while the connection is being established.
+    fn set_timeouts(&mut self, _timeout: Option<std::time::Duration>) {}
+    /// Clear connect-time read/write timeouts once the session is ready.
+    fn clear_timeouts(&mut self) {}
 }
 
 pub struct TcpTransport(pub std::net::TcpStream);
@@ -52,6 +70,14 @@ impl Transport for TcpTransport {
     }
     fn write_all(&mut self, buf: &[u8]) -> std::io::Result<()> {
         self.0.write_all(buf)
+    }
+    fn set_timeouts(&mut self, timeout: Option<std::time::Duration>) {
+        let _ = self.0.set_read_timeout(timeout);
+        let _ = self.0.set_write_timeout(timeout);
+    }
+    fn clear_timeouts(&mut self) {
+        let _ = self.0.set_read_timeout(None);
+        let _ = self.0.set_write_timeout(None);
     }
 }
 
@@ -65,6 +91,14 @@ impl Transport for UnixTransport {
     }
     fn write_all(&mut self, buf: &[u8]) -> std::io::Result<()> {
         self.0.write_all(buf)
+    }
+    fn set_timeouts(&mut self, timeout: Option<std::time::Duration>) {
+        let _ = self.0.set_read_timeout(timeout);
+        let _ = self.0.set_write_timeout(timeout);
+    }
+    fn clear_timeouts(&mut self) {
+        let _ = self.0.set_read_timeout(None);
+        let _ = self.0.set_write_timeout(None);
     }
 }
 
@@ -314,6 +348,13 @@ pub struct Conn {
     pub notice_hook: Box<dyn FnMut(&ErrorFields)>,
     /// PQconnectionUsedPassword.
     pub used_password: bool,
+    /// True once the server sent a password/MD5/SASL auth request
+    /// (libpq password_needed); used to decide whether psql should prompt.
+    pub password_requested: bool,
+    /// Active host/port for \conninfo / \c display (set by do_connect).
+    pub conn_host: String,
+    pub conn_hostaddr: String,
+    pub conn_port: String,
     /// True once a query is sent and ReadyForQuery not yet consumed.
     busy: bool,
     /// Inside a COPY (either direction).
@@ -353,6 +394,10 @@ impl Conn {
             notifies: VecDeque::new(),
             notice_hook: Box::new(|_| {}),
             used_password: false,
+            password_requested: false,
+            conn_host: String::new(),
+            conn_hostaddr: String::new(),
+            conn_port: String::new(),
             busy: false,
             in_copy: false,
             active_kind: None,
@@ -378,6 +423,18 @@ impl Conn {
 
     pub(crate) fn peer_certificate_hash(&self) -> Result<Vec<u8>, String> {
         self.t.peer_cert_hash()
+    }
+
+    pub fn ssl_info(&self) -> Option<SslInfo> {
+        self.t.ssl_info()
+    }
+
+    pub fn set_timeouts(&mut self, timeout: Option<std::time::Duration>) {
+        self.t.set_timeouts(timeout);
+    }
+
+    pub fn clear_timeouts(&mut self) {
+        self.t.clear_timeouts();
     }
 
     pub fn parameter_status(&self, name: &str) -> Option<&str> {

@@ -14,14 +14,18 @@ mod errmsg;
 mod help;
 mod input;
 mod lexer;
+mod passfile;
 mod print;
+mod prompt;
 mod proto;
 #[cfg(not(target_family = "wasm"))]
 mod secure;
 
 use std::collections::HashMap;
 use std::io::{IsTerminal, Read, Write};
+use std::net::ToSocketAddrs;
 use std::process::{Child, ChildStdout, Command, Stdio};
+use std::time::{Duration, Instant};
 
 use lexer::{ScanItem, ScanSnapshot, ScanState};
 use print::PrintOptions;
@@ -30,7 +34,19 @@ use proto::{Conn, ExecStatus, PipelineStatus, QueryResult};
 /// The psql version whose behavior this port tracks.
 pub const PSQL_VERSION: &str = "18.6";
 
+#[derive(Clone, Debug)]
+pub struct HostTarget {
+    /// host slot (verbatim, or DEFAULT_PGSOCKET_DIR when both host and
+    /// hostaddr were empty for this slot).
+    pub host: String,
+    pub hostaddr: String,
+    pub port: String,
+}
+
+#[derive(Clone)]
 pub struct ConnParams {
+    /// Active/display host: first slot's host, or hostaddr when host is
+    /// absent (updated after a multi-host connect picks a target).
     pub host: String,
     /// hostaddr= option: dial this address while keeping `host` for SNI /
     /// verify-full name matching (libpq fe-connect.c).
@@ -44,6 +60,60 @@ pub struct ConnParams {
     /// Resolved libpq connection options (explicit > service > env >
     /// compiled defaults), including TLS settings for reconnect (\c).
     pub opts: Vec<(String, String)>,
+    /// Parsed host/hostaddr/port list (connectOptions2's connhost[]).
+    pub hosts: Vec<HostTarget>,
+}
+
+/// psql's getPassword trivalue: default prompts only when the server asks,
+/// -W forces a pre-connect prompt, -w never prompts.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum GetPassword {
+    Default,
+    Yes,
+    No,
+}
+
+#[derive(Debug)]
+pub struct ConnectError {
+    pub message: String,
+    pub needs_password: bool,
+}
+
+impl ConnectError {
+    fn new(message: String) -> Self {
+        ConnectError {
+            message,
+            needs_password: false,
+        }
+    }
+}
+
+impl std::fmt::Display for ConnectError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+struct HostAttemptError {
+    message: String,
+    needs_password: bool,
+}
+
+impl HostAttemptError {
+    fn msg(message: String) -> Self {
+        HostAttemptError {
+            message,
+            needs_password: false,
+        }
+    }
+}
+
+struct KeepAliveCfg {
+    enable: bool,
+    idle: Option<i32>,
+    interval: Option<i32>,
+    count: Option<i32>,
+    user_timeout: Option<i32>,
 }
 
 /// Query result output stream selected by \o (and closed/swapped on each \o).
@@ -239,6 +309,8 @@ pub struct PsqlState {
     pub interactive: bool,
     /// stdin is a terminal (PSQL_INTERACTIVE overrides the fd report).
     pub stdin_is_tty: bool,
+    /// getPassword trivalue (-w = No, -W = Yes, default prompts on demand).
+    pub get_password: GetPassword,
     pub last_error: bool,
     /// Current client encoding name (pset.encoding / ENCODING variable).
     pub encoding: String,
@@ -299,6 +371,77 @@ pub(crate) fn os_user() -> String {
     env_or("USER", "postgres")
 }
 
+/// Parse host/hostaddr/port comma lists into libpq connhost[] slots.
+fn build_hosts(opts: &[(String, String)]) -> Result<Vec<HostTarget>, String> {
+    let host_raw = conninfo::opt(opts, "host").unwrap_or("").to_string();
+    let hostaddr_raw = conninfo::opt(opts, "hostaddr").unwrap_or("").to_string();
+    let n = if !hostaddr_raw.is_empty() {
+        hostaddr_raw.split(',').count()
+    } else if !host_raw.is_empty() {
+        host_raw.split(',').count()
+    } else {
+        1
+    };
+    let mut hosts = vec![
+        HostTarget {
+            host: String::new(),
+            hostaddr: String::new(),
+            port: String::new(),
+        };
+        n
+    ];
+    if !hostaddr_raw.is_empty() {
+        for (i, part) in hostaddr_raw.split(',').enumerate() {
+            hosts[i].hostaddr = part.to_string();
+        }
+    }
+    if !host_raw.is_empty() {
+        let parts: Vec<&str> = host_raw.split(',').collect();
+        if parts.len() != n {
+            return Err(format!(
+                "could not match {} host names to {} hostaddr values",
+                parts.len(),
+                n
+            ));
+        }
+        for (i, part) in parts.into_iter().enumerate() {
+            hosts[i].host = part.to_string();
+        }
+    }
+    for h in &mut hosts {
+        if h.hostaddr.is_empty() && h.host.is_empty() {
+            h.host = DEFAULT_PGSOCKET_DIR.to_string();
+        }
+    }
+    let port_raw = conninfo::opt(opts, "port").unwrap_or("").to_string();
+    let ports: Vec<String> = if port_raw.is_empty() {
+        vec![String::new(); n]
+    } else {
+        let parts: Vec<&str> = port_raw.split(',').collect();
+        if parts.len() == 1 && n > 1 {
+            vec![parts[0].to_string(); n]
+        } else if parts.len() == n {
+            parts.iter().map(|s| s.to_string()).collect()
+        } else {
+            return Err(format!(
+                "could not match {} port numbers to {} hosts",
+                parts.len(),
+                n
+            ));
+        }
+    };
+    for (h, p) in hosts.iter_mut().zip(ports) {
+        h.port = if p.is_empty() { "5432".to_string() } else { p };
+    }
+    for h in &hosts {
+        let v: i32 = conninfo::parse_int_param(&h.port, "port")?;
+        if !(1..=65535).contains(&v) {
+            return Err(format!("invalid port number: \"{}\"", h.port));
+        }
+    }
+    Ok(hosts)
+}
+
 /// Build ConnParams from a resolved option array (after validation). Shared
 /// by the CLI startup path and \connect so \c keeps TLS options / re-resolves
 /// conninfo strings the same way.
@@ -307,24 +450,17 @@ pub(crate) fn params_from_resolved(
     progname: String,
 ) -> Result<ConnParams, String> {
     conninfo::check_transport_options(&opts)?;
-    let host_raw = conninfo::opt(&opts, "host").unwrap_or("").to_string();
-    let hostaddr = conninfo::opt(&opts, "hostaddr").unwrap_or("").to_string();
-    let host = if host_raw.is_empty() && hostaddr.is_empty() {
-        DEFAULT_PGSOCKET_DIR.to_string()
+    let hosts = build_hosts(&opts)?;
+    let first = &hosts[0];
+    let host = if !first.host.is_empty() {
+        first.host.clone()
+    } else if !first.hostaddr.is_empty() {
+        first.hostaddr.clone()
     } else {
-        host_raw
+        first.host.clone()
     };
-    let port_raw = conninfo::opt(&opts, "port").unwrap_or("5432");
-    let port = if port_raw.is_empty() {
-        "5432".to_string()
-    } else {
-        port_raw.to_string()
-    };
-    if port.parse::<u16>().is_err() {
-        return Err(format!(
-            "invalid integer value \"{port}\" for connection option \"port\""
-        ));
-    }
+    let hostaddr = first.hostaddr.clone();
+    let port = first.port.clone();
     let user = conninfo::opt(&opts, "user")
         .filter(|v| !v.is_empty())
         .map(str::to_string)
@@ -345,6 +481,7 @@ pub(crate) fn params_from_resolved(
         password,
         progname,
         opts,
+        hosts,
     })
 }
 
@@ -382,31 +519,110 @@ fn attach_notice_hook(conn: &mut Conn) {
     });
 }
 
-fn run_startup(
-    mut conn: Conn,
+fn display_host_for(h: &HostTarget) -> &str {
+    if !h.host.is_empty() {
+        &h.host
+    } else {
+        &h.hostaddr
+    }
+}
+
+/// Connect with psql's getPassword behavior: -W prompts before connecting,
+/// and a server password request with no password supplied prompts once
+/// (unless -w) and retries. `connect_with_password_prompt` never logs or
+/// stores the prompted password in argv/options.
+pub(crate) fn connect_with_password_prompt(
+    st: &PsqlState,
     p: &ConnParams,
-    channel_binding: conninfo::ChannelBinding,
-    sslcertmode_require: bool,
-    prefix: &str,
-) -> Result<Conn, String> {
-    attach_notice_hook(&mut conn);
-    let params = startup_params(p);
-    conn.startup(
-        &params,
-        &p.user,
-        p.password.as_deref(),
-        channel_binding,
-        sslcertmode_require,
-    )
-    .map_err(|e| format!("{prefix}{e}"))?;
-    Ok(conn)
+) -> Result<Conn, ConnectError> {
+    let mut prompted_password: Option<String> = None;
+    if st.get_password == GetPassword::Yes {
+        prompted_password = Some(prompt::simple_prompt("Password: ", false));
+    }
+    loop {
+        let mut attempt = p.clone();
+        if let Some(pw) = &prompted_password {
+            attempt.password = if pw.is_empty() {
+                None
+            } else {
+                Some(pw.clone())
+            };
+        }
+        match do_connect(st, &attempt) {
+            Ok(c) => return Ok(c),
+            Err(e) => {
+                if e.needs_password
+                    && prompted_password.is_none()
+                    && st.get_password != GetPassword::No
+                {
+                    let label = if attempt.user.is_empty() {
+                        "Password: ".to_string()
+                    } else {
+                        format!("Password for user {}: ", attempt.user)
+                    };
+                    prompted_password = Some(prompt::simple_prompt(&label, false));
+                    continue;
+                }
+                return Err(e);
+            }
+        }
+    }
 }
 
 /// Open a transport + TLS negotiate (when enabled) + run startup for the
 /// given params. Returns the live conn or a libpq-shaped error message.
-pub fn do_connect(st: &PsqlState, p: &ConnParams) -> Result<Conn, String> {
-    let channel_binding = conninfo::check_transport_options(&p.opts)?;
+pub fn do_connect(st: &PsqlState, p: &ConnParams) -> Result<Conn, ConnectError> {
+    let channel_binding = conninfo::check_transport_options(&p.opts).map_err(ConnectError::new)?;
     let sslcertmode_require = conninfo::opt(&p.opts, "sslcertmode") == Some("require");
+
+    let connect_timeout: Option<Duration> = match conninfo::opt(&p.opts, "connect_timeout") {
+        Some(v) => {
+            let secs =
+                conninfo::parse_int_param(v, "connect_timeout").map_err(ConnectError::new)?;
+            if secs > 0 {
+                Some(Duration::from_secs(secs as u64))
+            } else {
+                None
+            }
+        }
+        None => None,
+    };
+    let target = conninfo::opt(&p.opts, "target_session_attrs")
+        .filter(|v| !v.is_empty())
+        .unwrap_or("any")
+        .to_string();
+
+    // A non-empty explicit password (conninfo/env/service/URI) wins over
+    // passfile. Only load/lookup .pgpass when no password was supplied.
+    let explicit_pw = p
+        .password
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let passfile_path = if explicit_pw.is_none() {
+        passfile::resolve_path(&p.opts)
+    } else {
+        None
+    };
+    let passfile = passfile_path.as_deref().and_then(passfile::PassFile::load);
+
+    let hosts = if p.hosts.is_empty() {
+        vec![HostTarget {
+            host: if p.host.is_empty() {
+                DEFAULT_PGSOCKET_DIR.to_string()
+            } else {
+                p.host.clone()
+            },
+            hostaddr: p.hostaddr.clone(),
+            port: if p.port.is_empty() {
+                "5432".to_string()
+            } else {
+                p.port.clone()
+            },
+        }]
+    } else {
+        p.hosts.clone()
+    };
 
     if let Some((rfd, wfd)) = st.fd_transport {
         let conn = Conn::new(Box::new(proto::FdTransport::new(rfd, wfd)));
@@ -423,118 +639,516 @@ pub fn do_connect(st: &PsqlState, p: &ConnParams) -> Result<Conn, String> {
         };
         return run_startup(conn, p, channel_binding, sslcertmode_require, &prefix);
     }
-    if p.host.starts_with('/') {
-        #[cfg(unix)]
-        {
-            let path = format!("{}/.s.PGSQL.{}", p.host, p.port);
-            match std::os::unix::net::UnixStream::connect(&path) {
-                Ok(s) => {
-                    let conn = Conn::new(Box::new(proto::UnixTransport(s)));
-                    let prefix = format!("connection to server on socket \"{path}\" failed: ");
-                    return run_startup(conn, p, channel_binding, sslcertmode_require, &prefix);
+
+    let prefer_standby = target == "prefer-standby";
+    let mut errors: Vec<String> = Vec::new();
+    let mut any_needs_password = false;
+    let mut pass = 0u8;
+    loop {
+        let effective_target = if pass == 0 { target.as_str() } else { "any" };
+        for h in &hosts {
+            let host_pw = explicit_pw.clone().or_else(|| {
+                passfile
+                    .as_ref()
+                    .and_then(|pf| pf.lookup(&h.host, &h.hostaddr, &h.port, &p.dbname, &p.user))
+            });
+            let used_passfile = explicit_pw.is_none() && host_pw.is_some();
+            let res = try_host(
+                p,
+                h,
+                host_pw.as_deref(),
+                used_passfile,
+                passfile_path.as_deref(),
+                effective_target,
+                connect_timeout,
+                channel_binding,
+                sslcertmode_require,
+            );
+            match res {
+                Ok(mut conn) => {
+                    conn.conn_host = display_host_for(h).to_string();
+                    conn.conn_hostaddr = h.hostaddr.clone();
+                    conn.conn_port = if h.port.is_empty() {
+                        "5432".to_string()
+                    } else {
+                        h.port.clone()
+                    };
+                    return Ok(conn);
                 }
                 Err(e) => {
-                    return Err(format!(
-                        "connection to server on socket \"{path}\" failed: {e}"
-                    ))
+                    if e.needs_password {
+                        any_needs_password = true;
+                    }
+                    errors.push(e.message);
                 }
             }
         }
+        if prefer_standby && pass == 0 {
+            pass = 1;
+            continue;
+        }
+        break;
+    }
+    let message = if errors.is_empty() {
+        "could not establish connection".to_string()
+    } else {
+        errors.join("\n")
+    };
+    Err(ConnectError {
+        message,
+        needs_password: any_needs_password,
+    })
+}
+
+fn run_startup(
+    mut conn: Conn,
+    p: &ConnParams,
+    channel_binding: conninfo::ChannelBinding,
+    sslcertmode_require: bool,
+    prefix: &str,
+) -> Result<Conn, ConnectError> {
+    attach_notice_hook(&mut conn);
+    let params = startup_params(p);
+    let password = p.password.as_deref().filter(|s| !s.is_empty());
+    let pw_absent = password.is_none();
+    let res = conn.startup(
+        &params,
+        &p.user,
+        password,
+        channel_binding,
+        sslcertmode_require,
+    );
+    match res {
+        Ok(()) => Ok(conn),
+        Err(e) => Err(ConnectError {
+            message: format!("{prefix}{e}"),
+            needs_password: pw_absent && conn.password_requested,
+        }),
+    }
+}
+
+fn parse_keepalives(opts: &[(String, String)]) -> Result<KeepAliveCfg, String> {
+    let enable = match conninfo::opt(opts, "keepalives") {
+        Some(v) => conninfo::parse_int_param(v, "keepalives")? != 0,
+        None => true,
+    };
+    if !enable {
+        return Ok(KeepAliveCfg {
+            enable: false,
+            idle: None,
+            interval: None,
+            count: None,
+            user_timeout: None,
+        });
+    }
+    let int_opt = |name: &str| -> Result<Option<i32>, String> {
+        match conninfo::opt(opts, name) {
+            Some(v) => Ok(Some(conninfo::parse_int_param(v, name)?.max(0))),
+            None => Ok(None),
+        }
+    };
+    Ok(KeepAliveCfg {
+        enable: true,
+        idle: int_opt("keepalives_idle")?,
+        interval: int_opt("keepalives_interval")?,
+        count: int_opt("keepalives_count")?,
+        user_timeout: int_opt("tcp_user_timeout")?,
+    })
+}
+
+#[cfg(unix)]
+fn setsockopt_int(fd: i32, level: i32, opt: i32, val: i32, name: &str) -> Result<(), String> {
+    // SAFETY: fd is a live TCP socket borrowed from the caller; &val is a
+    // valid c_int for the duration of the setsockopt call.
+    let rc = unsafe {
+        libc::setsockopt(
+            fd,
+            level,
+            opt,
+            (&val as *const libc::c_int).cast(),
+            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+        )
+    };
+    if rc != 0 {
+        Err(format!(
+            "setsockopt({name}) failed: {}",
+            std::io::Error::last_os_error()
+        ))
+    } else {
+        Ok(())
+    }
+}
+
+fn apply_keepalives(stream: &std::net::TcpStream, cfg: &KeepAliveCfg) -> Result<(), String> {
+    if !cfg.enable {
+        return Ok(());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsRawFd;
+        let fd = stream.as_raw_fd();
+        setsockopt_int(fd, libc::SOL_SOCKET, libc::SO_KEEPALIVE, 1, "SO_KEEPALIVE")?;
+        if let Some(v) = cfg.idle {
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            setsockopt_int(fd, libc::IPPROTO_TCP, libc::TCP_KEEPIDLE, v, "TCP_KEEPIDLE")?;
+            #[cfg(any(target_os = "macos", target_os = "ios"))]
+            setsockopt_int(
+                fd,
+                libc::IPPROTO_TCP,
+                libc::TCP_KEEPALIVE,
+                v,
+                "TCP_KEEPALIVE",
+            )?;
+        }
+        if let Some(v) = cfg.interval {
+            #[cfg(any(
+                target_os = "linux",
+                target_os = "android",
+                target_os = "macos",
+                target_os = "ios"
+            ))]
+            setsockopt_int(
+                fd,
+                libc::IPPROTO_TCP,
+                libc::TCP_KEEPINTVL,
+                v,
+                "TCP_KEEPINTVL",
+            )?;
+        }
+        if let Some(v) = cfg.count {
+            #[cfg(any(
+                target_os = "linux",
+                target_os = "android",
+                target_os = "macos",
+                target_os = "ios"
+            ))]
+            setsockopt_int(fd, libc::IPPROTO_TCP, libc::TCP_KEEPCNT, v, "TCP_KEEPCNT")?;
+        }
+        if let Some(v) = cfg.user_timeout {
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            setsockopt_int(
+                fd,
+                libc::IPPROTO_TCP,
+                libc::TCP_USER_TIMEOUT,
+                v,
+                "TCP_USER_TIMEOUT",
+            )?;
+            #[cfg(not(any(target_os = "linux", target_os = "android")))]
+            let _ = v;
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = (stream, cfg);
+    Ok(())
+}
+
+fn tcp_connect(
+    dial_host: &str,
+    port: &str,
+    timeout: Option<Duration>,
+) -> Result<std::net::TcpStream, String> {
+    let port_num: u16 = port
+        .parse()
+        .map_err(|_| format!("invalid port number: \"{port}\""))?;
+    let addrs: Vec<std::net::SocketAddr> = (dial_host, port_num)
+        .to_socket_addrs()
+        .map_err(|e| e.to_string())?
+        .collect();
+    if addrs.is_empty() {
+        return Err(format!(
+            "could not translate host name \"{dial_host}\" to address: no addresses"
+        ));
+    }
+    let mut last: Option<std::io::Error> = None;
+    match timeout {
+        Some(t) if !t.is_zero() => {
+            for addr in addrs {
+                match std::net::TcpStream::connect_timeout(&addr, t) {
+                    Ok(s) => return Ok(s),
+                    Err(e)
+                        if e.kind() == std::io::ErrorKind::TimedOut
+                            || e.kind() == std::io::ErrorKind::WouldBlock =>
+                    {
+                        return Err("timeout expired".into())
+                    }
+                    Err(e) => last = Some(e),
+                }
+            }
+        }
+        _ => {
+            for addr in addrs {
+                match std::net::TcpStream::connect(addr) {
+                    Ok(s) => return Ok(s),
+                    Err(e) => last = Some(e),
+                }
+            }
+        }
+    }
+    Err(last
+        .map(|e| e.to_string())
+        .unwrap_or_else(|| "could not connect".to_string()))
+}
+
+fn set_tcp_timeout(stream: &std::net::TcpStream, timeout: Option<Duration>) {
+    let _ = stream.set_read_timeout(timeout);
+    let _ = stream.set_write_timeout(timeout);
+}
+
+fn remaining_time(deadline: Option<Instant>) -> Option<Duration> {
+    deadline.map(|d| d.saturating_duration_since(Instant::now()))
+}
+
+fn add_method_error(errs: &mut String, msg: &str, more: bool) -> bool {
+    if !errs.is_empty() {
+        errs.push('\n');
+    }
+    errs.push_str(msg);
+    more
+}
+
+fn verify_target_session_attrs(conn: &mut Conn, target: &str) -> Result<(), String> {
+    if target.is_empty() || target == "any" {
+        return Ok(());
+    }
+    if target == "read-write" || target == "read-only" {
+        let val = query_single_value(conn, "SHOW transaction_read_only")?;
+        let read_only = val.eq_ignore_ascii_case("on");
+        if target == "read-write" && read_only {
+            return Err("session is read-only".into());
+        }
+        if target == "read-only" && !read_only {
+            return Err("session is not read-only".into());
+        }
+        return Ok(());
+    }
+    let val = query_single_value(conn, "SELECT pg_catalog.pg_is_in_recovery()")?;
+    let in_recovery = val.starts_with('t') || val.starts_with('T');
+    match target {
+        "primary" => {
+            if in_recovery {
+                return Err("server is in hot standby mode".into());
+            }
+        }
+        "standby" | "prefer-standby" if !in_recovery => {
+            return Err("server is not in hot standby mode".into());
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+fn query_single_value(conn: &mut Conn, sql: &str) -> Result<String, String> {
+    conn.send_query(sql)
+        .map_err(|_| format!("\"{sql}\" failed"))?;
+    let mut value: Option<String> = None;
+    loop {
+        match conn.get_result() {
+            Ok(Some(r)) => {
+                if r.status == ExecStatus::Error {
+                    let failed = format!("\"{sql}\" failed");
+                    while matches!(conn.get_result(), Ok(Some(_))) {}
+                    return Err(failed);
+                }
+                if r.status == ExecStatus::TuplesOk && r.rows.len() == 1 {
+                    if let Some(Some(cell)) = r.rows[0].first() {
+                        value = Some(String::from_utf8_lossy(cell).into_owned());
+                    }
+                }
+            }
+            Ok(None) => break,
+            Err(_) => return Err(format!("\"{sql}\" failed")),
+        }
+    }
+    value.ok_or_else(|| format!("\"{sql}\" failed"))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn try_host(
+    p: &ConnParams,
+    h: &HostTarget,
+    password: Option<&str>,
+    used_passfile: bool,
+    passfile_path: Option<&str>,
+    target: &str,
+    connect_timeout: Option<Duration>,
+    channel_binding: conninfo::ChannelBinding,
+    sslcertmode_require: bool,
+) -> Result<Conn, HostAttemptError> {
+    let disp_port = if h.port.is_empty() { "5432" } else { &h.port };
+    let params = startup_params(p);
+    let pw_absent = password.is_none();
+
+    if h.hostaddr.is_empty() && h.host.starts_with('/') {
+        #[cfg(unix)]
+        {
+            let path = format!("{}/.s.PGSQL.{}", h.host, disp_port);
+            let prefix = format!("connection to server on socket \"{path}\" failed: ");
+            let deadline = connect_timeout.map(|t| Instant::now() + t);
+            let stream = match std::os::unix::net::UnixStream::connect(&path) {
+                Ok(s) => s,
+                Err(e) => return Err(HostAttemptError::msg(format!("{prefix}{e}"))),
+            };
+            if let Some(rem) = remaining_time(deadline) {
+                if rem.is_zero() {
+                    return Err(HostAttemptError::msg(format!("{prefix}timeout expired")));
+                }
+                let _ = stream.set_read_timeout(Some(rem));
+                let _ = stream.set_write_timeout(Some(rem));
+            }
+            let mut conn = Conn::new(Box::new(proto::UnixTransport(stream)));
+            attach_notice_hook(&mut conn);
+            if let Some(rem) = remaining_time(deadline) {
+                conn.set_timeouts(Some(rem));
+            }
+            match conn.startup(
+                &params,
+                &p.user,
+                password,
+                channel_binding,
+                sslcertmode_require,
+            ) {
+                Ok(()) => {}
+                Err(e) => {
+                    if deadline.is_some_and(|d| Instant::now() >= d) {
+                        return Err(HostAttemptError::msg(format!("{prefix}timeout expired")));
+                    }
+                    let mut msg = format!("{prefix}{e}");
+                    if used_passfile && e.contains("password authentication failed") {
+                        if let Some(pf) = passfile_path {
+                            msg.push_str(&format!("\npassword retrieved from file \"{pf}\""));
+                        }
+                    }
+                    return Err(HostAttemptError {
+                        message: msg,
+                        needs_password: pw_absent && conn.password_requested,
+                    });
+                }
+            }
+            if let Err(e) = verify_target_session_attrs(&mut conn, target) {
+                conn.terminate();
+                if deadline.is_some_and(|d| Instant::now() >= d) {
+                    return Err(HostAttemptError::msg(format!("{prefix}timeout expired")));
+                }
+                return Err(HostAttemptError::msg(format!("{prefix}{e}")));
+            }
+            conn.clear_timeouts();
+            return Ok(conn);
+        }
         #[cfg(not(unix))]
         {
-            return Err("unix-domain sockets are not supported on this platform".into());
+            return Err(HostAttemptError::msg(
+                "unix-domain sockets are not supported on this platform".into(),
+            ));
         }
     }
 
+    let display_host = if !h.host.is_empty() {
+        &h.host
+    } else {
+        &h.hostaddr
+    };
+    let prefix = format!("connection to server at \"{display_host}\", port {disp_port} failed: ");
+    let keepalive =
+        parse_keepalives(&p.opts).map_err(|e| HostAttemptError::msg(format!("{prefix}{e}")))?;
     let methods = conninfo::encryption_methods(&p.opts, false);
-    let port: u16 = p.port.parse().unwrap_or(5432u16);
-    let dial_host = if !p.hostaddr.is_empty() {
-        p.hostaddr.as_str()
+    let dial_host = if !h.hostaddr.is_empty() {
+        h.hostaddr.as_str()
     } else {
-        p.host.as_str()
+        h.host.as_str()
     };
-    let display_host = if !p.host.is_empty() {
-        p.host.as_str()
-    } else {
-        p.hostaddr.as_str()
-    };
-    let prefix = format!(
-        "connection to server at \"{display_host}\", port {} failed: ",
-        p.port
-    );
     let direct = conninfo::opt(&p.opts, "sslnegotiation") == Some("direct");
+    let deadline = connect_timeout.map(|t| Instant::now() + t);
     let mut errs = String::new();
+    let mut any_password_missing = false;
     let mut idx = 0usize;
     while idx < methods.len() {
         let method = methods[idx];
         idx += 1;
-        let mut stream = match std::net::TcpStream::connect((dial_host, port)) {
+        let rem = remaining_time(deadline);
+        if rem.is_some_and(|t| t.is_zero()) || (connect_timeout.is_some() && rem.is_none()) {
+            return Err(HostAttemptError::msg(format!("{prefix}timeout expired")));
+        }
+        let mut stream = match tcp_connect(dial_host, disp_port, rem) {
             Ok(s) => s,
             Err(e) => {
                 let msg = format!("{prefix}{e}");
-                if errs.is_empty() {
-                    return Err(msg);
-                }
-                errs.push('\n');
-                errs.push_str(&msg);
-                return Err(errs);
+                add_method_error(&mut errs, &msg, false);
+                return Err(HostAttemptError {
+                    message: errs,
+                    needs_password: any_password_missing,
+                });
             }
         };
         let _ = stream.set_nodelay(true);
+        if let Err(e) = apply_keepalives(&stream, &keepalive) {
+            let msg = format!("{prefix}{e}");
+            return Err(HostAttemptError::msg(msg));
+        }
+        set_tcp_timeout(&stream, remaining_time(deadline));
         let mut use_tls = false;
         #[cfg(not(target_family = "wasm"))]
         if method == conninfo::Encryption::Ssl {
             if !direct {
                 let req: [u8; 8] = [0, 0, 0, 8, 0x04, 0xd2, 0x16, 0x2f];
                 if let Err(e) = stream.write_all(&req) {
-                    let msg = format!("{prefix}could not send SSL negotiation packet: {e}");
-                    if errs.is_empty() {
-                        return Err(msg);
+                    if deadline.is_some_and(|d| Instant::now() >= d) {
+                        return Err(HostAttemptError::msg(format!("{prefix}timeout expired")));
                     }
-                    errs.push('\n');
-                    errs.push_str(&msg);
-                    return Err(errs);
+                    let msg = format!("{prefix}could not send SSL negotiation packet: {e}");
+                    let more = add_method_error(&mut errs, &msg, idx < methods.len());
+                    if more {
+                        continue;
+                    }
+                    return Err(HostAttemptError {
+                        message: errs,
+                        needs_password: any_password_missing,
+                    });
                 }
                 let mut response = [0u8; 1];
                 if let Err(e) = stream.read_exact(&mut response) {
-                    let msg = format!("{prefix}{e}");
-                    if errs.is_empty() {
-                        return Err(msg);
+                    if deadline.is_some_and(|d| Instant::now() >= d) {
+                        return Err(HostAttemptError::msg(format!("{prefix}timeout expired")));
                     }
-                    errs.push('\n');
-                    errs.push_str(&msg);
-                    return Err(errs);
+                    let msg = format!("{prefix}{e}");
+                    let more = add_method_error(&mut errs, &msg, idx < methods.len());
+                    if more {
+                        continue;
+                    }
+                    return Err(HostAttemptError {
+                        message: errs,
+                        needs_password: any_password_missing,
+                    });
                 }
                 match response[0] {
                     b'S' => use_tls = true,
                     b'N' => {
                         if methods.get(idx) == Some(&conninfo::Encryption::Plain) {
-                            // Fall back to plaintext on the same connection
-                            // (prefer: server said no to SSLRequest).
                             idx += 1;
                             use_tls = false;
                         } else {
                             let msg = format!(
                                 "{prefix}server does not support SSL, but SSL was required"
                             );
-                            if errs.is_empty() {
-                                return Err(msg);
+                            let more = add_method_error(&mut errs, &msg, idx < methods.len());
+                            if more {
+                                continue;
                             }
-                            errs.push('\n');
-                            errs.push_str(&msg);
-                            return Err(errs);
+                            return Err(HostAttemptError {
+                                message: errs,
+                                needs_password: any_password_missing,
+                            });
                         }
                     }
                     b'E' => {
-                        return Err(format!(
+                        return Err(HostAttemptError::msg(format!(
                             "{prefix}server sent an error response during SSL exchange"
-                        ))
+                        )))
                     }
                     other => {
-                        return Err(format!(
+                        return Err(HostAttemptError::msg(format!(
                             "{prefix}received invalid response to SSL negotiation: {}",
                             other as char
-                        ))
+                        )))
                     }
                 }
             } else {
@@ -543,33 +1157,34 @@ pub fn do_connect(st: &PsqlState, p: &ConnParams) -> Result<Conn, String> {
         }
         #[cfg(target_family = "wasm")]
         let _ = method;
+        set_tcp_timeout(&stream, remaining_time(deadline));
 
         let transport: Box<dyn proto::Transport> = if use_tls {
             #[cfg(not(target_family = "wasm"))]
             {
-                match secure::connect(stream, &p.opts, &p.host, direct) {
+                match secure::connect(stream, &p.opts, &h.host, direct) {
                     Ok(t) => Box::new(t),
                     Err(e) => {
+                        if deadline.is_some_and(|d| Instant::now() >= d) {
+                            return Err(HostAttemptError::msg(format!("{prefix}timeout expired")));
+                        }
                         let msg = format!("{prefix}{e}");
-                        if idx < methods.len() {
-                            if !errs.is_empty() {
-                                errs.push('\n');
-                            }
-                            errs.push_str(&msg);
+                        let more = add_method_error(&mut errs, &msg, idx < methods.len());
+                        if more {
                             continue;
                         }
-                        if errs.is_empty() {
-                            return Err(msg);
-                        }
-                        errs.push('\n');
-                        errs.push_str(&msg);
-                        return Err(errs);
+                        return Err(HostAttemptError {
+                            message: errs,
+                            needs_password: any_password_missing,
+                        });
                     }
                 }
             }
             #[cfg(target_family = "wasm")]
             {
-                return Err("TLS is not supported on this platform".into());
+                return Err(HostAttemptError::msg(
+                    "TLS is not supported on this platform".into(),
+                ));
             }
         } else {
             Box::new(proto::TcpTransport(stream))
@@ -577,37 +1192,64 @@ pub fn do_connect(st: &PsqlState, p: &ConnParams) -> Result<Conn, String> {
 
         let mut conn = Conn::new(transport);
         attach_notice_hook(&mut conn);
-        let params = startup_params(p);
+        if let Some(rem) = remaining_time(deadline) {
+            conn.set_timeouts(Some(rem));
+        }
         match conn.startup(
             &params,
             &p.user,
-            p.password.as_deref(),
+            password,
             channel_binding,
             sslcertmode_require,
         ) {
-            Ok(()) => return Ok(conn),
-            Err(e) => {
-                let msg = format!("{prefix}{e}");
-                if idx < methods.len() {
-                    if !errs.is_empty() {
-                        errs.push('\n');
+            Ok(()) => {
+                if let Some(rem) = remaining_time(deadline) {
+                    conn.set_timeouts(Some(rem));
+                }
+                if let Err(e) = verify_target_session_attrs(&mut conn, target) {
+                    conn.terminate();
+                    if deadline.is_some_and(|d| Instant::now() >= d) {
+                        return Err(HostAttemptError::msg(format!("{prefix}timeout expired")));
                     }
-                    errs.push_str(&msg);
+                    return Err(HostAttemptError::msg(format!("{prefix}{e}")));
+                }
+                conn.clear_timeouts();
+                return Ok(conn);
+            }
+            Err(e) => {
+                let needs = pw_absent && conn.password_requested;
+                if needs {
+                    any_password_missing = true;
+                }
+                if deadline.is_some_and(|d| Instant::now() >= d) {
+                    return Err(HostAttemptError::msg(format!("{prefix}timeout expired")));
+                }
+                let mut msg = format!("{prefix}{e}");
+                if used_passfile && e.contains("password authentication failed") {
+                    if let Some(pf) = passfile_path {
+                        msg.push_str(&format!("\npassword retrieved from file \"{pf}\""));
+                    }
+                }
+                let more = add_method_error(&mut errs, &msg, idx < methods.len());
+                if more {
                     continue;
                 }
-                if errs.is_empty() {
-                    return Err(msg);
-                }
-                errs.push('\n');
-                errs.push_str(&msg);
-                return Err(errs);
+                return Err(HostAttemptError {
+                    message: errs,
+                    needs_password: any_password_missing,
+                });
             }
         }
     }
     if errs.is_empty() {
-        Err(format!("{prefix}could not establish connection"))
+        Err(HostAttemptError::msg(format!(
+            "{prefix}could not establish connection"
+        )))
     } else {
-        Err(errs)
+        Err(HostAttemptError {
+            message: errs,
+            needs_password: any_password_missing,
+        })
     }
 }
 
@@ -2198,7 +2840,7 @@ fn main() {
     let mut echo_all = false;
     let mut set_vars: Vec<(String, String)> = Vec::new();
     let mut popt = PrintOptions::default();
-    let mut password_prompt = false;
+    let mut get_password = GetPassword::Default;
     let mut fd_transport: Option<(i32, i32)> = None;
     let mut positional: Vec<String> = Vec::new();
     let mut cli_output: Option<QueryOutput> = None;
@@ -2276,13 +2918,13 @@ fn main() {
                 }
             }
             "-w" | "--no-password" => {
-                // C sets getPassword = TRI_NO; this port never prompts.
-                password_prompt = false;
+                // C sets getPassword = TRI_NO; a later -W overrides it.
+                get_password = GetPassword::No;
             }
             "-W" | "--password" => {
                 // C sets getPassword = TRI_YES and prompts before connecting;
-                // evaluated after all options so a later -w can override it.
-                password_prompt = true;
+                // a later -w overrides it in argv order.
+                get_password = GetPassword::Yes;
             }
             "-v" | "--set" | "--variable" => {
                 let kv = need();
@@ -2330,7 +2972,7 @@ Connection options:\n\
   -p, --port=PORT          database server port\n\
   -U, --username=USERNAME  database user name\n\
   -w, --no-password        never prompt for password\n\
-  -W, --password           force password prompt (unsupported; use PGPASSWORD)\n\n\
+  -W, --password           force password prompt (before connecting)\n\n\
 \\pset supported options: border (0-2), columns, csv_fieldsep, expanded\n\
 (on|off|auto), fieldsep, fieldsep_zero, footer, format (aligned|asciidoc|csv|html|\n\
 latex|latex-longtable|troff-ms|unaligned|wrapped), linestyle (ascii|old-ascii|unicode),\n\
@@ -2352,13 +2994,6 @@ title, tuples_only, unicode_*_linestyle, xheader_width (full|column|page|N)."
     }
     if let Some(p) = positional.get(1) {
         cli_user = Some(p.clone());
-    }
-
-    if password_prompt {
-        eprintln!(
-            "psql: error: -W/--password prompting is not supported by this psql port (set PGPASSWORD instead)"
-        );
-        std::process::exit(1);
     }
 
     // wasm32-wasip1 has no sockets: default to the raw-fd transport on
@@ -2443,6 +3078,7 @@ title, tuples_only, unicode_*_linestyle, xheader_width (full|column|page|N)."
         echo_all,
         interactive,
         stdin_is_tty: tty,
+        get_password,
         last_error: false,
         encoding: String::new(),
         last_error_diag: None,
@@ -2470,13 +3106,16 @@ title, tuples_only, unicode_*_linestyle, xheader_width (full|column|page|N)."
         st.vars.insert(k, v);
     }
 
-    match do_connect(&st, &st.cparams) {
+    match connect_with_password_prompt(&st, &st.cparams) {
         Ok(c) => {
+            st.cparams.host = c.conn_host.clone();
+            st.cparams.hostaddr = c.conn_hostaddr.clone();
+            st.cparams.port = c.conn_port.clone();
             st.conn = Some(c);
             sync_connection_encoding(&mut st);
         }
         Err(e) => {
-            eprintln!("psql: error: {e}");
+            eprintln!("psql: error: {}", e.message);
             std::process::exit(2);
         }
     }

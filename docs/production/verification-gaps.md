@@ -2621,17 +2621,16 @@ reconnect behavior and the Unix-socket/plaintext paths intact.
   (`README.md`, `env.txt`, `validate_in_container.sh`, `logs/` with builder,
   runtime-check, live-pgrust and live-pg18 transcripts, `build/out/psql`,
   `server-bin/` extracted W168 artifact); containers removed.
-- **Remaining gaps (not claimed):** `.pgpass`/`passfile` lookup not
-  implemented; interactive `-W`/password or encrypted-key prompting not
-  implemented (`PGPASSWORD`/conninfo/service file only); GSSAPI/SSPI/OAuth,
-  `require_auth`, `requirepeer` and SCRAM pass-through keys unimplemented
-  (explicit security requests fail closed with clear errors); multi-host
-  comma lists/`connect_timeout`/keepalives/`target_session_attrs` not
-  implemented (explicit non-default/multi-host rejected); no live CRL
-  revocation negative or `sslkeylogfile` output check; `\conninfo` lacks
-  libpq's extra TLS detail rows; Linux arm64 fast-profile psql only (no
-  x86_64/release artifact build and no hosted CI execution for this branch;
-  server artifact reused from W168); `.github/workflows` and scripts untouched.
+- **Remaining gaps (not claimed; W187 below closes `.pgpass`/`passfile`,
+  interactive `-W`/password and encrypted-key prompting, CRL revocation live
+  negative, `sslkeylogfile`, multi-host/`connect_timeout`/keepalive/
+  `target_session_attrs`, and `\conninfo` TLS detail rows):** GSSAPI/SSPI/
+  OAuth, `require_auth`, `requirepeer` and SCRAM pass-through keys
+  unimplemented (explicit security requests fail closed with clear errors);
+  `load_balance_hosts=random` rejected; Linux arm64 fast-profile psql only
+  (no x86_64/release artifact build and no hosted CI execution for this
+  branch; server artifact reused from W168); `.github/workflows` and scripts
+  untouched.
 
 - W185 update: added `scripts/ops/pitr_cadence.sh` for scheduled
   PITR/WAL-archive cadence verification + recorded PITR drill RTO/RPO with
@@ -2748,3 +2747,69 @@ into `verify-all.sh --lane script-dry-runs`). Evidence
   verified); x86_64/hosted CI; multi-node HA/quorum/fencing; native C
   extension isolation; power-loss/torn-write/fsync matrix; long soak/scheduled
   drills; no Rust changes.
+
+## W187 bundled psql client completeness (2026-12-24)
+
+- **Bundled psql client completeness:** new `crates/bin/psql/src/passfile.rs`
+  implements libpq `.pgpass`/`passfile`/`PGPASSFILE` lookup (host/port/db/user
+  wildcards, `\:`/`\\` escapes, first match, Unix 0600 permission warning and
+  ignore, missing-file nonfatal, explicit/PGPASSWORD precedence, per-host
+  lookup so `\c`/multi-host use it, wrong-password file mention without
+  leaking secrets); new `crates/bin/psql/src/prompt.rs` ports
+  `simple_prompt` (/dev/tty else stdin/stderr, termios echo off/restore, CRLF
+  strip) and wires psql getPassword trivalue: `-W/--password` pre-connect
+  prompt, server password-request prompt with `Password for user <user>:`
+  retry, `-w` fail-closed, argv-order override, plus encrypted-key
+  `Enter PEM pass phrase:` prompt when a tty is available and clear
+  fail-closed error without tty/sslpassword. `main.rs`/`conninfo.rs` add
+  comma-separated `host`/`hostaddr`/`port` lists with libpq arity/active
+  target semantics, `connect_timeout` (bounded TCP/TLS/startup/target
+  queries, `timeout expired`), keepalives/`tcp_user_timeout` validation and
+  setsockopt application, `target_session_attrs=any|read-write|read-only|
+  primary|standby|prefer-standby` enforcement via `SHOW
+  transaction_read_only` / `SELECT pg_catalog.pg_is_in_recovery()` with
+  libpq mismatch messages, and `load_balance_hosts` invalid/random
+  fail-closed behavior. `secure.rs` enables CRL flags only when CRL
+  file/dir loaded, creates `sslkeylogfile` with mode 0600 and warnings, and
+  supports encrypted-key prompting; `describe.rs` adds `\conninfo` TLS
+  library/protocol/key-bits/cipher/compression/ALPN rows and Host Address.
+- **Validation:** psql passes **127 unit + 116 integration** tests
+  (`cargo test --offline --locked -p psql`), including 4 new `passfile.rs`
+  unit tests, 5 new `crates/bin/psql/tests/client.rs` integration tests
+  (passfile escapes/perms/precedence/`\c`, prompts via pipe+pty echo-off,
+  multi-host/target attrs/timeout stall/keepalive), 2 new TLS tests in
+  `crates/bin/psql/tests/tls.rs` (CRL revocation/keylog/`\conninfo` TLS
+  details, encrypted-key sslpassword/fail-closed), and updated `-W` argv
+  expectations. `psql` clippy has no new warnings in added code beyond
+  pre-existing ones; security ratchet passes (unsafe count 20 at baseline,
+  psql unwrap/panic unchanged). Linux arm64 fast-profile bundled psql
+  (SHA-256 `2c77fac921da143655ef4394f08cac1dd003ef3b561f27d61822402c986e0f15`)
+  validated in disposable `postgres:18 --network none` containers as
+  `postgres` against both the W168 pgrust 0.4-beta arm64 TLS server
+  (`f1f6ea6c2e`) and official PostgreSQL 18.7: **61/61 checks pass on each**
+  (`validate_in_container.sh`: passfile default/env/option/escaped/precedence/
+  loose perms/missing/wrong/`\c`, -W/server/eof/-w prompts, CRL empty/revoked
+  file+dir/missing, sslkeylogfile 0600/NSS/warning, conninfo TLS rows,
+  encrypted-key fail-closed/sslpassword, multi-host failover/arity,
+  read-write/read-only/primary/standby-negative target attrs, connect_timeout
+  stall bounded 1s, keepalive valid/invalid), **4/4 pty prompt checks pass**
+  across bundled+official psql on both servers (`validate_pty_in_container.sh`
+  + host `host_pty_validate.py`, echo off and no secret in transcript for DB
+  password and encrypted key), and the W183 **45/45 regression passes on
+  each** server with the new binary (`validate_w183_compat.sh`).
+- **Evidence:** `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w187-psql-client/`
+  (`README.md`, `env.txt`, `validate_in_container.sh`,
+  `validate_pty_in_container.sh`, `host_pty_validate.py`, `pty_driver.c`,
+  `validate_w183_compat.sh`, `logs/`, `build/out/psql`,
+  `build/out/pty_driver`); containers removed, no host `~/.cargo` mounted.
+- **Remaining gaps:** `require_auth`/`requirepeer`, GSSAPI/SSPI/OAuth and
+  pass-through SCRAM keys remain fail-closed unimplemented;
+  `load_balance_hosts=random` rejected; live two-server fixture is primary +
+  read-only-session server (real streaming standby positive not live-started;
+  standby positive in fake-server tests, standby rejection live);
+  `connect_timeout` uses socket read/write timeouts rather than libpq async
+  poll timer and does not bound DNS resolution; `sslpassword` prompt has a
+  single attempt; Windows/macOS pty and Windows `pgpass.conf`/keepalive
+  paths compiled but not live-tested; `-W` prompts after conninfo resolution;
+  Linux arm64 fast-profile psql only (no x86_64/release artifact or hosted
+  CI); `sslcompression=1` runtime behavior beyond NO_COMPRESSION unverified.

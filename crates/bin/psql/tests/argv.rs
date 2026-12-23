@@ -356,20 +356,47 @@ fn output_format_and_password_flags_are_accepted_before_connect() {
     }
 }
 
+fn psql_without_tty(args: &[&str]) -> (i32, String, String) {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_psql"));
+    cmd.args(args)
+        .env_remove("PGPASSWORD")
+        .env_remove("PGPASSFILE")
+        .env("PSQL_INTERACTIVE", "0")
+        .stdin(Stdio::null());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        // SAFETY: setsid() is async-signal-safe and only detaches the
+        // controlling terminal for this child process.
+        unsafe {
+            cmd.pre_exec(|| {
+                libc::setsid();
+                Ok(())
+            });
+        }
+    }
+    let out = cmd.output().expect("run psql");
+    (
+        out.status.code().unwrap_or(-1),
+        String::from_utf8_lossy(&out.stdout).into_owned(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+    )
+}
+
 #[test]
-fn html_flags_are_accepted_and_password_flags_report_unsupported_errors() {
+fn html_flags_are_accepted_and_password_flags_prompt_before_connect() {
     for flag in ["-H", "--html"] {
         let (rc, out, err) = psql(&["-X", flag, "-h", NOSOCK, "-p", "1"]);
         assert_eq!(rc, 2, "{flag}: expected connect failure, stderr: {err}");
         assert_eq!(out, "", "{flag}");
         assert!(!err.contains("not supported"), "{flag}: {err}");
     }
-    let pw_err = "psql: error: -W/--password prompting is not supported by this psql port (set PGPASSWORD instead)\n";
     for flag in ["-W", "--password"] {
-        let (rc, out, err) = psql(&["-X", flag, "-h", NOSOCK, "-p", "1"]);
-        assert_eq!(rc, 1, "{flag}");
+        let (rc, out, err) = psql_without_tty(&["-X", flag, "-h", NOSOCK, "-p", "1"]);
+        assert_eq!(rc, 2, "{flag}: expected connect failure, stderr: {err}");
         assert_eq!(out, "", "{flag}");
-        assert_eq!(err, pw_err, "{flag}");
+        assert!(err.starts_with("Password: \n"), "{flag}: {err}");
+        assert!(!err.contains("not supported"), "{flag}: {err}");
     }
 }
 

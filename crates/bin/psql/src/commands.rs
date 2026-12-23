@@ -15,7 +15,7 @@ use std::process::Command;
 use crate::input::InputStack;
 use crate::lexer::ScanState;
 use crate::proto::{self, PipelineStatus};
-use crate::{describe, do_connect, help, print, ConnParams, PsqlState, SendMode};
+use crate::{describe, help, print, ConnParams, PsqlState, SendMode};
 
 /// One parsed option token, with psql's OT_NORMAL quoting: single quotes
 /// stripped (with escape processing), double quotes KEPT (patterns need
@@ -3267,11 +3267,15 @@ fn do_connect_meta(st: &mut PsqlState, opts: &[String]) {
         }
     };
     let host_changed = newp.host != cur.host || newp.port != cur.port;
-    match do_connect(st, &newp) {
+    match crate::connect_with_password_prompt(st, &newp) {
         Ok(conn) => {
             if let Some(mut old) = st.conn.take() {
                 old.terminate();
             }
+            let mut newp = newp;
+            newp.host = conn.conn_host.clone();
+            newp.hostaddr = conn.conn_hostaddr.clone();
+            newp.port = conn.conn_port.clone();
             st.conn = Some(conn);
             st.cparams = newp;
             crate::sync_connection_encoding(st);
@@ -3297,7 +3301,7 @@ fn do_connect_meta(st: &mut PsqlState, opts: &[String]) {
             }
         }
         Err(e) => {
-            eprintln!("\\connect: {e}");
+            eprintln!("\\connect: {}", e.message);
             st.last_error = true;
             if !st.interactive {
                 // Non-interactive \connect failure is fatal, exit status 2
@@ -3321,13 +3325,14 @@ fn do_connect_meta(st: &mut PsqlState, opts: &[String]) {
                     password: st.cparams.password.clone(),
                     progname: st.cparams.progname.clone(),
                     opts: st.cparams.opts.clone(),
+                    hosts: st.cparams.hosts.clone(),
                 };
-                match do_connect(st, &orig) {
+                match crate::connect_with_password_prompt(st, &orig) {
                     Ok(conn) => {
                         st.conn = Some(conn);
                         eprintln!("Previous connection kept");
                     }
-                    Err(e2) => eprintln!("\\connect: {e2}"),
+                    Err(e2) => eprintln!("\\connect: {}", e2.message),
                 }
             } else {
                 eprintln!("Previous connection kept");

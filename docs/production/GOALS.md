@@ -315,6 +315,7 @@ wiring remain open/NEEDS-VERIFICATION; evidence outside repo under
 | **W179** | `scripts/ops/backup_logical.sh` encryption/offsite/retention; `scripts/ops/restore_drill.sh` encrypted restore; `scripts/ops/test_backup_encryption.sh`; `docs/runbooks/backup-restore-pitr.md` | 39/39 offline cases wired into `script-dry-runs`; one native PG18 live roundtrip/offsite/retention/restore + 8 negatives PASS (`/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w179-backup/`); scheduled RTO/RPO cadence, external/immutable offsite transport, HSM/KMS/key rotation/AEAD, WAL archive encryption/offsite remain **NEEDS-VERIFICATION** |
 | **W180** | `deploy/supervisor/pgrust-supervisor.sh` (PID guard + descendant/timeout kill fixes), `scripts/ops/supervisor_live_drill.sh`, `scripts/ops/test_supervisor_live_drill.sh`, `docs/runbooks/operations.md` §13, `docs/production/{supervisor-live-results,systemd-live-results}.md` | Clean-host validation + 37/37 supervisor live checks + real systemd 255 PID1 lifecycle on 0.4-beta arm64 artifact PASS; 20 offline tests wired into `script-dry-runs`; evidence `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w180-supervisor/`; single local container, no real host/VM/OOM/power-loss/HA/fencing/extension-isolation/x86_64/hosted CI |
 | **W184** | `deploy/systemd/pgrust.service` (`OOMPolicy=continue`), `scripts/ops/oom_coredump_drill.sh`, `scripts/ops/test_oom_coredump_drill.sh`, `docs/runbooks/operations.md` §3/§7/§14, `docs/production/{supervisor-live-results,systemd-live-results,GOALS,README,verification-gaps}.md` | Systemd cgroup-v2 OOM memory-pressure + core capture live drill PASS 48/0 on 0.4-beta arm64 artifact: private cgroupns writable memory controller; MemoryMax=384M/MemorySwapMax=0 (memory.high<max throttling probed/rejected); default 90% cancel guard rejected 512MB query in 0.67s with no OOM; forced child-generation OOM (oom/oom_kill 0->1, peak 402,644,992/402,653,184) recovered via postmaster reinit in 0.92s with rows/uncommitted check; unit `OOMPolicy=continue` fix avoided 90s systemd stop-timeout outage; forced memory.oom.group=1 whole-unit OOM restarted via systemd in 5.8s/NRestarts 0->1 bounded cgroup + WAL recovery; file core mode 0600 sparse 99.48GB/12.1MB ELF removed after metadata, secret absent, pg_checksums 0 bad, healthcheck healthy, baseline restored; kernel systemd-coredump pipe blocked in container namespaces (`core_pattern handlers not supported in namespaces`), sysctls restored/proved; 55 offline tests wired into `script-dry-runs`; evidence `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w184-oom-coredump/`; single local container, no real host/VM/non-privileged systemd/AppArmor/SELinux, pipe systemd-coredump, x86_64/hosted CI, HA/fencing/extension-isolation/power-loss/long-soak |
+| **W187** | `crates/bin/psql/src/{passfile.rs,prompt.rs,main.rs,conninfo.rs,secure.rs,proto.rs,describe.rs,auth.rs,commands.rs}`, `crates/bin/psql/tests/{client.rs,tls.rs,argv.rs,psql_suite.rs}`, `docs/production/psql-pset-compat.md`, `docs/production/{GOALS,README,verification-gaps}.md` | Bundled psql client completeness: `.pgpass`/`passfile`/`PGPASSFILE` (escapes/wildcards/perms/precedence/`\c`), `-W`/server-request/`-w` prompting with pty echo-off, encrypted-key sslpassword prompt/fail-closed, CRL revocation live negative, `sslkeylogfile` 0600 NSS output, `\conninfo` TLS detail rows, multi-host lists/`connect_timeout`/keepalives/`target_session_attrs`; 127 unit + 116 integration tests; live **61/61** + pty **4/4** + W183 **45/45** on each of W168 pgrust arm64 and official PG18.7 in `postgres:18 --network none`; evidence `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w187-psql-client/`; gaps require_auth/requirepeer/GSSAPI/OAuth, load_balance_hosts=random, real standby live fixture, x86_64/release |
 | **W4** | `SECURITY.md`, `deny.toml`, `docs/security/threat-model.md`, `docs/security/hardening.md`, `deploy/security/pg_hba.conf.template`, `deploy/security/postgresql.hardening.conf` | Static baseline; fill SECURITY.md placeholders; run online cargo-deny/cargo-audit; live TLS/auth/hardening validation; external audit absent. |
 | **W5** | `deploy/monitoring/healthcheck.sh`, `deploy/monitoring/alerts.yml`, `deploy/monitoring/queries.sql`, `docs/runbooks/observability.md`; W178 `live_observability_drill.sh`, `live_observability_check.sh`, `tests/alerts_unit_tests.yml`, `scripts/ops/test_observability_live_drill.sh` | Live Linux Docker validation W58/W101/W178 (healthcheck/watcher/exporter/Prometheus/mTLS native `/metrics`, 39 promtool alert unit tests); contract metrics still need external exporter/textfile/log pipeline at runtime, no always-on built-in metrics/health HTTP endpoint (optional off-by-default mTLS `instance_aux` only); watcher textfile/Alertmanager/real standby/dashboards/hosted CI open. |
 | **W6** | `scripts/replication/preflight.sh`, `scripts/replication/logical_drill.sh`, `scripts/replication/physical_failover_drill.sh`, `scripts/replication/ha_splitbrain_drill.sh`, `scripts/replication/sync_replication_drill.sh`, `scripts/replication/test_replication_drills.sh`, `docs/runbooks/replication-failover.md`, `docs/production/replication-live-results.md` (W25/W125/W127/W140/W142/W148/W150) | Live macOS W25 and Linux W125/W127/W140/W142/W148/W150 results recorded: logical subscriber, physical streaming, experimental pgrust promotion/timeline bump/post-promote writes+checksums, bounded reconnect/stress, automated TLS/SCRAM drill, gated split-brain/fencing characterization, and synchronous replication (priority/quorum, on/remote_write/remote_apply, replay pause, SyncRep cancel, dead standby blocking, acked-commit RPO=0 across promotion, native PG18 primary -> pgrust sync standby, bounded sustained soak with pause/restart faults, pgrust primary -> native PG18.7 sync standby, W150 cascading async-only sync standby + repeated timeline 1->2->3 promotion chain, 120 s trust / 60 s TLS soak, W163 single-host quorum+fencing simulation, W167 real kernel netns/veth/tc netem/iptables DROP partition drill with live PASS in privileged disposable container, W170 experimental automatic failover state machine with local process-stop fencing only: positive fence-confirmed-before-promote, NO_MAJORITY/stale-epoch/FENCE_UNCONFIRMED refusals, rebuild/rejoin, live PASS; W181 multi-container Docker HA/quorum/container-stop fencing drill with real container network partition, container_stop fence confirmed before promote, client retry, rebuild/rejoin and NO_MAJORITY/STALE_EPOCH/FENCE_UNCONFIRMED refusals, live PASS single Docker host only); promotion/failover remains gated/experimental, HA fencing/quorum manager/automatic failover/production sync HA/multi-host network load/long-duration soak/release/x86_64/CI wiring and advanced logical features remain open; native PG18 remains source of truth. |
@@ -2902,3 +2903,69 @@ TLS client options.
   multi-node HA/quorum/fencing; native C extension isolation;
   power-loss/torn-write/fsync matrix; long soak/scheduled drills. No Rust
   source changes needed.
+
+### Item 6 follow-up W187 (2026-12-24)
+
+- **Bundled psql client completeness:** new `crates/bin/psql/src/passfile.rs`
+  implements libpq `.pgpass`/`passfile`/`PGPASSFILE` lookup (host/port/db/user
+  wildcards, `\:`/`\\` escapes, first match, Unix 0600 permission warning and
+  ignore, missing-file nonfatal, explicit/PGPASSWORD precedence, per-host
+  lookup so `\c`/multi-host use it, wrong-password file mention without
+  leaking secrets); new `crates/bin/psql/src/prompt.rs` ports
+  `simple_prompt` (/dev/tty else stdin/stderr, termios echo off/restore, CRLF
+  strip) and wires psql getPassword trivalue: `-W/--password` pre-connect
+  prompt, server password-request prompt with `Password for user <user>:`
+  retry, `-w` fail-closed, argv-order override, plus encrypted-key
+  `Enter PEM pass phrase:` prompt when a tty is available and clear
+  fail-closed error without tty/sslpassword. `main.rs`/`conninfo.rs` add
+  comma-separated `host`/`hostaddr`/`port` lists with libpq arity/active
+  target semantics, `connect_timeout` (bounded TCP/TLS/startup/target
+  queries, `timeout expired`), keepalives/`tcp_user_timeout` validation and
+  setsockopt application, `target_session_attrs=any|read-write|read-only|
+  primary|standby|prefer-standby` enforcement via `SHOW
+  transaction_read_only` / `SELECT pg_catalog.pg_is_in_recovery()` with
+  libpq mismatch messages, and `load_balance_hosts` invalid/random
+  fail-closed behavior. `secure.rs` enables CRL flags only when CRL
+  file/dir loaded, creates `sslkeylogfile` with mode 0600 and warnings, and
+  supports encrypted-key prompting; `describe.rs` adds `\conninfo` TLS
+  library/protocol/key-bits/cipher/compression/ALPN rows and Host Address.
+- **Validation:** psql passes **127 unit + 116 integration** tests
+  (`cargo test --offline --locked -p psql`), including 4 new `passfile.rs`
+  unit tests, 5 new `crates/bin/psql/tests/client.rs` integration tests
+  (passfile escapes/perms/precedence/`\c`, prompts via pipe+pty echo-off,
+  multi-host/target attrs/timeout stall/keepalive), 2 new TLS tests in
+  `crates/bin/psql/tests/tls.rs` (CRL revocation/keylog/`\conninfo` TLS
+  details, encrypted-key sslpassword/fail-closed), and updated `-W` argv
+  expectations. `psql` clippy has no new warnings in added code beyond
+  pre-existing ones; security ratchet passes (unsafe count 20 at baseline,
+  psql unwrap/panic unchanged). Linux arm64 fast-profile bundled psql
+  (SHA-256 `2c77fac921da143655ef4394f08cac1dd003ef3b561f27d61822402c986e0f15`)
+  validated in disposable `postgres:18 --network none` containers as
+  `postgres` against both the W168 pgrust 0.4-beta arm64 TLS server
+  (`f1f6ea6c2e`) and official PostgreSQL 18.7: **61/61 checks pass on each**
+  (`validate_in_container.sh`: passfile default/env/option/escaped/precedence/
+  loose perms/missing/wrong/`\c`, -W/server/eof/-w prompts, CRL empty/revoked
+  file+dir/missing, sslkeylogfile 0600/NSS/warning, conninfo TLS rows,
+  encrypted-key fail-closed/sslpassword, multi-host failover/arity,
+  read-write/read-only/primary/standby-negative target attrs, connect_timeout
+  stall bounded 1s, keepalive valid/invalid), **4/4 pty prompt checks pass**
+  across bundled+official psql on both servers (`validate_pty_in_container.sh`
+  + host `host_pty_validate.py`, echo off and no secret in transcript for DB
+  password and encrypted key), and the W183 **45/45 regression passes on
+  each** server with the new binary (`validate_w183_compat.sh`).
+- **Evidence:** `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w187-psql-client/`
+  (`README.md`, `env.txt`, `validate_in_container.sh`,
+  `validate_pty_in_container.sh`, `host_pty_validate.py`, `pty_driver.c`,
+  `validate_w183_compat.sh`, `logs/`, `build/out/psql`,
+  `build/out/pty_driver`); containers removed, no host `~/.cargo` mounted.
+- **Remaining gaps:** `require_auth`/`requirepeer`, GSSAPI/SSPI/OAuth and
+  pass-through SCRAM keys remain fail-closed unimplemented;
+  `load_balance_hosts=random` rejected; live two-server fixture is primary +
+  read-only-session server (real streaming standby positive not live-started;
+  standby positive in fake-server tests, standby rejection live);
+  `connect_timeout` uses socket read/write timeouts rather than libpq async
+  poll timer and does not bound DNS resolution; `sslpassword` prompt has a
+  single attempt; Windows/macOS pty and Windows `pgpass.conf`/keepalive
+  paths compiled but not live-tested; `-W` prompts after conninfo resolution;
+  Linux arm64 fast-profile psql only (no x86_64/release artifact or hosted
+  CI); `sslcompression=1` runtime behavior beyond NO_COMPRESSION unverified.

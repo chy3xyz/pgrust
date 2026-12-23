@@ -27,6 +27,9 @@ pub(crate) fn handshake(
     channel_binding: ChannelBinding,
     sslcertmode_require: bool,
 ) -> Result<(), String> {
+    // libpq treats an empty password as absent (falls back to passfile and
+    // reports "no password supplied" when the server asks for one).
+    let password = password.filter(|p| !p.is_empty());
     let mut channel_bound = false;
     loop {
         let (t, mbody) = conn.read_message()?;
@@ -38,6 +41,7 @@ pub(crate) fn handshake(
                 let authtype = be_i32(&mbody[0..4]);
                 if matches!(authtype, 3 | 5 | 10) {
                     conn.used_password = true;
+                    conn.password_requested = true;
                 }
                 // fe-auth.c check_expected_areq: channel_binding=require must
                 // never answer a non-SASL request (which could leak a
