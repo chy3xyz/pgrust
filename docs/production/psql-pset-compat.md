@@ -1,6 +1,6 @@
 # psql `\pset` and output-format CLI compatibility
 
-Status: W36 deliverable (2026-12-22), extended by W59 (2026-12-22), W61 (2026-12-22), W62 (2026-12-22), W65 (2026-12-22), W67 (2026-12-22), W75 (2026-12-22), W81 (2026-12-22), W88 (2026-12-22), and W90 (2026-12-22).
+Status: W36 deliverable (2026-12-22), extended by W59 (2026-12-22), W61 (2026-12-22), W62 (2026-12-22), W65 (2026-12-22), W67 (2026-12-22), W75 (2026-12-22), W81 (2026-12-22), W88 (2026-12-22), W90 (2026-12-22), and W183 (2026-12-23).
 This documents the `\pset` meta-command and the output-format CLI flags
 implemented in the pgrust `psql` port
 (`crates/bin/psql/src/{args.rs,commands.rs,print.rs,main.rs}`), what they
@@ -1191,10 +1191,101 @@ quiet variants where relevant, `PSQL_INTERACTIVE=0`, `LC_ALL=C`, `TZ=UTC`,
   history output was smoke-tested separately (banner/prompt mode differs from
   official noninteractive runs).
 
+## Client TLS / sslmode / conninfo compatibility (W183)
+
+The bundled `psql` now connects to pgrust and native PostgreSQL 18 servers
+with client TLS and the libpq `sslmode` ladder. The psql wire protocol,
+query/extended/pipeline paths, COPY framing, error rendering, and `\c`
+reconnect path are unchanged: TLS is a `Transport` (`crates/bin/psql/src/secure.rs`)
+and authentication adds channel binding (`crates/bin/psql/src/auth.rs`).
+
+Implementation (adapted from `crates/interfaces/pgclient/src/secure.rs` and
+`crates/interfaces/pgclient/src/conninfo.rs`, without making psql depend on
+the server-side pgclient crate):
+
+- `crates/bin/psql/src/conninfo.rs`: libpq conninfo keyword=value and
+  `postgresql://` / `postgres://` URI parser, service file
+  (`PGSERVICE`/`PGSERVICEFILE`/`PGSYSCONFDIR`), defaults ladder
+  (explicit > service > environment > compiled default), `PGREQUIRESSL`,
+  dbname/user defaults, and libpq-order transport option validation.
+  `-d`/positional `DBNAME` and `\c` accept conninfo/URI strings; conninfo
+  fields override `-h/-p/-U`, while unset fields fall back to those CLI
+  options and then the environment. `\c db user host port` keeps the
+  previous resolved options (including TLS settings).
+- `crates/bin/psql/src/secure.rs`: safe rust-openssl `SslStream` client
+  with SSLRequest/`N`/`S` negotiation and `sslnegotiation=direct` ALPN
+  (`postgresql`) check; TLSv1.2+ default and `ssl_min/max_protocol_version`;
+  `sslmode=disable|allow|prefer|require|verify-ca|verify-full` (allow tries
+  plaintext then TLS on a server auth rejection; prefer tries TLS then
+  plaintext after `N` or a retryable failure; require/verify-* never fall
+  back); root CA file or `sslrootcert=system`; `sslcrl`/`sslcrldir`;
+  `sslcert`/`sslkey`/`sslcertmode=disable|allow|require`; 0600-style key
+  permission checks; encrypted keys via `sslpassword` (conninfo or service
+  file, never required on argv); SNI (disabled by `sslsni=0`); ALPN;
+  `verify-full` SAN/CN matching with `host` vs `hostaddr` (and IP
+  detection including `inet_aton` shorthand), wildcard names, and the
+  peer certificate hash for `channel_binding`.
+- `crates/bin/psql/src/auth.rs`: SCRAM-SHA-256-PLUS (`tls-server-end-point`)
+  selection and proof over TLS, `channel_binding=require|prefer|disable`
+  enforcement (require refuses non-SASL auth requests, cleartext transport,
+  and non-PLUS server selections without sending a password), and
+  `sslcertmode=require` server-certificate-request enforcement.
+- `\conninfo` reports `SSL Connection | true` on TLS sessions; the concise
+  row set is not yet expanded to libpq's TLS library/protocol/cipher/ALPN
+  detail rows.
+
+Supported connection options/env: `host`, `hostaddr`, `port`, `user`,
+`password`, `dbname`, `application_name`, `fallback_application_name`,
+`client_encoding`, `options`, `service` and the TLS options above
+(`PGSSLMODE`, `PGREQUIRESSL`, `PGSSLROOTCERT`, `PGSSLCERT`, `PGSSLKEY`,
+`PGSSLCERTMODE`, `PGSSLCRL`, `PGSSLCRLDIR`, `PGSSLSNI`, `PGSSLNEGOTIATION`,
+`PGCHANNELBINDING`, `PGSSLCOMPRESSION`, `PGSSLMINPROTOCOLVERSION`,
+`PGSSLMAXPROTOCOLVERSION`; `sslpassword` and `sslkeylogfile` via conninfo/
+service file). The wasm build keeps no-TLS behavior and rejects
+SSL-requiring modes/options cleanly. Unimplemented security/connection
+options fail closed when explicitly requested (`require_auth`, `requirepeer`,
+`scram_client_key`/`scram_server_key`, `replication`, non-default
+`load_balance_hosts`/`target_session_attrs`, multi-host comma lists, invalid
+ports).
+
+Validation (W183): 4 new TLS integration tests in
+`crates/bin/psql/tests/tls.rs` (sslmode matrix/negative paths,
+CA/hostname/hostaddr verification, client certs + key permissions, full
+SCRAM-SHA-256-PLUS exchange and channel binding) plus psql unit tests
+(123 unit + 109 integration pass; `psql` clippy and security ratchet clean,
+unsafe count decreased). Linux arm64 `fast-profile` bundled psql
+(SHA-256 `2d157d841ce3693d1fb27bf99052d23fc7caef07447e4441c758cc166dfa7a3f`)
+was validated inside disposable `postgres:18 --network none` containers
+against both the W168 pgrust 0.4-beta arm64 TLS server (`f1f6ea6c2e`) and
+official PostgreSQL 18.7: **45/45 checks pass for each server**, comparing
+bundled vs official psql stdout/exit behavior and exercising verify-full/
+verify-ca/require/allow/prefer/disable, direct negotiation, TLSv1.3 bounds,
+CA/CRL/CRL-dir, cert auth/sslpassword service file/key permissions, SCRAM
+PLUS/channel binding, plaintext reject/fail-closed paths, and a combined
+COPY IN/OUT + error + pipeline + `\dt`/`\d` + `\conninfo` + `\c` reconnect
+script. Evidence lives outside the repo under
+`/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w183-psql-tls/`.
+
+Remaining gaps: `.pgpass`/`passfile` lookup is not implemented (password
+must come from `PGPASSWORD`/conninfo/URI); interactive `-W`/password and
+encrypted-key prompting are still unsupported/clear-error (use env or
+conninfo/service file); GSSAPI/SSPI/OAuth/`require_auth`/pass-through SCRAM
+keys and multi-host/`connect_timeout`/keepalive/target-session options are
+not implemented (security-relevant explicit ones fail closed); CRL revocation
+live negative (revoked cert) and `sslkeylogfile` output were not live-tested
+(valid file/dir CRL loading was); no x86_64/release artifact build or hosted
+CI run for this branch (psql was built and live-tested on Linux arm64
+fast-profile only, server artifact reused from W168); `\conninfo` TLS detail
+rows and `sslcompression` runtime behavior beyond disabling compression
+remain unverified.
+
 ## Remaining psql compatibility gaps
 
 - `-W/--password` is parsed with a clear unsupported error (interactive
-  password prompting is not implemented). No pager is implemented (pager
+  password prompting is not implemented). W183 TLS/sslmode support has its
+  own remaining gaps documented in the W183 section above (client TLS,
+  conninfo/URI, cert/key/CRL/channel binding and direct negotiation are
+  implemented and live-validated). No pager is implemented (pager
   options are stored only); terminal `$COLUMNS`/ioctl width detection is not
   implemented (only `\pset columns` drives widths; `\h` no-arg listing uses
   the captured 80-column layout).

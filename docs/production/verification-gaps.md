@@ -2577,3 +2577,58 @@ with official PostgreSQL 18.7 psql (from `postgres:18` + libs) for SQL/TLS.
   from repo); pgrust bundled psql lacks TLS client `sslmode` support (official
   PG18 psql used); supervisor PID guard is per shared PID file while
   postmaster.pid still guards data-dir bind conflicts.
+
+## W183 bundled psql TLS/sslmode support (2026-12-23)
+
+Previously the bundled pgrust `psql` opened only a raw TCP/Unix socket and
+could not connect with client TLS/`sslmode` (the W180 clean-host drill used
+official PG18 psql for TLS/SCRAM). W183 adds client TLS to
+`crates/bin/psql/src/secure.rs`, libpq conninfo/URI/env/service parsing and
+validation in `crates/bin/psql/src/conninfo.rs`, SCRAM-SHA-256-PLUS/channel
+binding and `sslcertmode=require` in `crates/bin/psql/src/auth.rs`, and
+threads the TLS transport/options through `main.rs`, `proto.rs`, `commands.rs`
+and `\conninfo` in `describe.rs` while leaving psql protocol/COPY/pipeline/
+reconnect behavior and the Unix-socket/plaintext paths intact.
+
+- **Automated:** 4 TLS integration tests in `crates/bin/psql/tests/tls.rs`
+  (sslmode matrix/negative paths and validation-before-dial, verify-full
+  host/hostaddr and wrong CA, client cert/key permission and mismatch,
+  full SCRAM-SHA-256-PLUS/channel binding and wrong password). The existing
+  psql fake servers now answer the default `SSLRequest` with `N`. `cargo test
+  --offline --locked -p psql` passes 123 unit + 109 integration tests
+  (4 new TLS); psql clippy has only pre-existing warnings; security ratchet
+  passes and psql unsafe tokens decrease. `pgclient` was unchanged; its suite
+  has 113/114 passing with one unrelated environment DNS test failure
+  (`cancel_dials_the_connected_peer_not_a_fresh_lookup` for
+  `no-such-host.invalid`).
+- **Live:** built current-worktree Linux arm64 fast-profile `psql` (SHA-256
+  `2d157d841ce3693d1fb27bf99052d23fc7caef07447e4441c758cc166dfa7a3f`) in a
+  disposable builder and ran a 45-check validation script inside disposable
+  `postgres:18 --network none` containers as `postgres` against both the W168
+  pgrust 0.4-beta arm64 TLS server (`f1f6ea6c2e`) and official PG18.7:
+  **45/45 pass on each**, comparing bundled vs official psql for verify-full,
+  verify-ca, require, allow fallback, prefer, disable rejection, URI query
+  params, `PGSSLMODE`/`PGSSLROOTCERT`/`PGREQUIRESSL`/`PGSSLCRL`, direct
+  negotiation, TLSv1.3 bounds, `sslrootcert=system` rejection, wrong CA,
+  hostname mismatch, hostaddr-without-host, missing root cert, cert auth,
+  `sslcertmode=require` with/without cert, cert key 0644/missing rejection,
+  encrypted key with `sslpassword` via 0600 service file, SCRAM-PLUS
+  `channel_binding=require/disable`, wrong password, invalid options before
+  dial, CRL file/dir loading, plaintext server fallback/fail-closed tests,
+  and a combined COPY IN/OUT + error + pipeline + `\dt`/`\d` + `\conninfo` +
+  `\c` reconnect script over TLS.
+- **Evidence:** `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w183-psql-tls/`
+  (`README.md`, `env.txt`, `validate_in_container.sh`, `logs/` with builder,
+  runtime-check, live-pgrust and live-pg18 transcripts, `build/out/psql`,
+  `server-bin/` extracted W168 artifact); containers removed.
+- **Remaining gaps (not claimed):** `.pgpass`/`passfile` lookup not
+  implemented; interactive `-W`/password or encrypted-key prompting not
+  implemented (`PGPASSWORD`/conninfo/service file only); GSSAPI/SSPI/OAuth,
+  `require_auth`, `requirepeer` and SCRAM pass-through keys unimplemented
+  (explicit security requests fail closed with clear errors); multi-host
+  comma lists/`connect_timeout`/keepalives/`target_session_attrs` not
+  implemented (explicit non-default/multi-host rejected); no live CRL
+  revocation negative or `sslkeylogfile` output check; `\conninfo` lacks
+  libpq's extra TLS detail rows; Linux arm64 fast-profile psql only (no
+  x86_64/release artifact build and no hosted CI execution for this branch;
+  server artifact reused from W168); `.github/workflows` and scripts untouched.

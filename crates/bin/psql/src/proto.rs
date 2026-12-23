@@ -28,6 +28,20 @@ const MAX_MESSAGE_LEN: i32 = 0x3FFF_FFFF;
 pub trait Transport {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize>;
     fn write_all(&mut self, buf: &[u8]) -> std::io::Result<()>;
+    /// Whether this transport is an established TLS session.
+    fn ssl_in_use(&self) -> bool {
+        false
+    }
+    /// (server requested a client certificate during the TLS handshake,
+    /// a client certificate was actually sent) for sslcertmode=require.
+    fn cert_state(&self) -> (bool, bool) {
+        (false, false)
+    }
+    /// tls-server-end-point channel binding data (SHA-256 of the server
+    /// certificate, RFC 5929).
+    fn peer_cert_hash(&self) -> Result<Vec<u8>, String> {
+        Err("channel binding not supported by this build".into())
+    }
 }
 
 pub struct TcpTransport(pub std::net::TcpStream);
@@ -354,6 +368,18 @@ impl Conn {
         self.dead
     }
 
+    pub fn ssl_in_use(&self) -> bool {
+        self.t.ssl_in_use()
+    }
+
+    pub(crate) fn ssl_cert_state(&self) -> (bool, bool) {
+        self.t.cert_state()
+    }
+
+    pub(crate) fn peer_certificate_hash(&self) -> Result<Vec<u8>, String> {
+        self.t.peer_cert_hash()
+    }
+
     pub fn parameter_status(&self, name: &str) -> Option<&str> {
         self.params
             .iter()
@@ -502,11 +528,13 @@ impl Conn {
 
     /// Send StartupMessage. `params` = (user, database, application_name,
     /// client_encoding, ...).
-    pub fn startup(
+    pub(crate) fn startup(
         &mut self,
         params: &[(&str, &str)],
         user: &str,
         password: Option<&str>,
+        channel_binding: crate::conninfo::ChannelBinding,
+        sslcertmode_require: bool,
     ) -> Result<(), String> {
         let mut body = Vec::new();
         body.extend_from_slice(&PG_PROTOCOL_3_0.to_be_bytes());
@@ -521,7 +549,7 @@ impl Conn {
         pkt.extend_from_slice(&((body.len() as u32 + 4).to_be_bytes()));
         pkt.extend_from_slice(&body);
         self.send_all(&pkt)?;
-        crate::auth::handshake(self, user, password)
+        crate::auth::handshake(self, user, password, channel_binding, sslcertmode_require)
     }
 
     // -------------------------------------------------------- simple query

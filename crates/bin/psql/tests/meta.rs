@@ -179,9 +179,23 @@ fn start_fake_pg() -> (
             }
         };
         stream.set_nonblocking(false)?;
-        let mut len_buf = [0u8; 4];
-        stream.read_exact(&mut len_buf)?;
-        let len = u32::from_be_bytes(len_buf) as usize;
+        // Plain fake server: refuse the optional SSLRequest so psql's
+        // default sslmode=prefer falls back to plaintext on the same socket.
+        let len = loop {
+            let mut len_buf = [0u8; 4];
+            stream.read_exact(&mut len_buf)?;
+            let len = u32::from_be_bytes(len_buf) as usize;
+            if len == 8 {
+                let mut code = [0u8; 4];
+                stream.read_exact(&mut code)?;
+                if u32::from_be_bytes(code) == 80_877_103 {
+                    stream.write_all(b"N")?;
+                    stream.flush()?;
+                    continue;
+                }
+            }
+            break len;
+        };
         let mut startup = vec![0u8; len - 4];
         stream.read_exact(&mut startup)?;
 

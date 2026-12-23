@@ -1,11 +1,12 @@
-//! Client-side auth ladder: trust, cleartext password, md5, SCRAM-SHA-256
-//! (RFC 5802, no channel binding), then ParameterStatus/BackendKeyData
+//! Client-side auth ladder: trust, cleartext password, md5, SCRAM-SHA-256 /
+//! SCRAM-SHA-256-PLUS (channel binding), then ParameterStatus/BackendKeyData
 //! collection up to ReadyForQuery. Cribbed from crates/interfaces/pgclient
 //! (which mirrors libpq fe-auth.c / fe-auth-scram.c), retargeted at psql's
 //! own blocking Conn.
 
 use timingsafe_bcmp::timingsafe_bcmp;
 
+use crate::conninfo::ChannelBinding;
 use crate::proto::{be_i32, cstr_at, msg, parse_diag, Conn};
 
 fn error_text(f: &crate::proto::ErrorFields) -> String {
@@ -19,7 +20,14 @@ fn error_text(f: &crate::proto::ErrorFields) -> String {
     out
 }
 
-pub(crate) fn handshake(conn: &mut Conn, user: &str, password: Option<&str>) -> Result<(), String> {
+pub(crate) fn handshake(
+    conn: &mut Conn,
+    user: &str,
+    password: Option<&str>,
+    channel_binding: ChannelBinding,
+    sslcertmode_require: bool,
+) -> Result<(), String> {
+    let mut channel_bound = false;
     loop {
         let (t, mbody) = conn.read_message()?;
         match t {
@@ -30,6 +38,38 @@ pub(crate) fn handshake(conn: &mut Conn, user: &str, password: Option<&str>) -> 
                 let authtype = be_i32(&mbody[0..4]);
                 if matches!(authtype, 3 | 5 | 10) {
                     conn.used_password = true;
+                }
+                // fe-auth.c check_expected_areq: channel_binding=require must
+                // never answer a non-SASL request (which could leak a
+                // password) and must not accept an un-bound AuthenticationOk.
+                if channel_binding == ChannelBinding::Require {
+                    match authtype {
+                        10..=12 => {}
+                        0 if channel_bound => {}
+                        0 => {
+                            return Err(
+                                "channel binding required, but server authenticated client without channel binding"
+                                    .into(),
+                            )
+                        }
+                        _ => {
+                            return Err(
+                                "channel binding required but not supported by server's authentication request"
+                                    .into(),
+                            )
+                        }
+                    }
+                }
+                if sslcertmode_require && authtype == 0 {
+                    let (requested, sent) = conn.ssl_cert_state();
+                    if !requested {
+                        return Err("server did not request an SSL certificate".into());
+                    }
+                    if !sent {
+                        return Err(
+                            "server accepted connection without a valid SSL certificate".into()
+                        );
+                    }
                 }
                 match authtype {
                     0 => {}
@@ -58,6 +98,10 @@ pub(crate) fn handshake(conn: &mut Conn, user: &str, password: Option<&str>) -> 
                         conn_send(conn, &msg(b'p', &b))?;
                     }
                     10 => {
+                        let ssl_in_use = conn.ssl_in_use();
+                        if channel_binding == ChannelBinding::Require && !ssl_in_use {
+                            return Err("channel binding required, but SSL not in use".into());
+                        }
                         let Some(pw) = password else {
                             return Err("fe_sendauth: no password supplied".into());
                         };
@@ -68,13 +112,41 @@ pub(crate) fn handshake(conn: &mut Conn, user: &str, password: Option<&str>) -> 
                             mechs.push(m);
                             p = next;
                         }
-                        if !mechs.iter().any(|m| m == scram_common::SCRAM_SHA_256_NAME) {
+                        // fe-auth.c pg_SASL_init mechanism choice: prefer
+                        // SCRAM-SHA-256-PLUS over TLS unless disabled; a
+                        // PLUS offer in cleartext is a stripped-TLS symptom.
+                        let mut selected: Option<&'static str> = None;
+                        for m in &mechs {
+                            if m == scram_common::SCRAM_SHA_256_PLUS_NAME {
+                                if !ssl_in_use {
+                                    return Err(
+                                        "server offered SCRAM-SHA-256-PLUS authentication over a non-SSL connection"
+                                            .into(),
+                                    );
+                                }
+                                if channel_binding != ChannelBinding::Disable {
+                                    selected = Some(scram_common::SCRAM_SHA_256_PLUS_NAME);
+                                }
+                            } else if m == scram_common::SCRAM_SHA_256_NAME && selected.is_none() {
+                                selected = Some(scram_common::SCRAM_SHA_256_NAME);
+                            }
+                        }
+                        let Some(mechanism) = selected else {
                             return Err(format!(
                                 "none of the server's SASL authentication mechanisms are supported (offered: {})",
                                 mechs.join(", ")
                             ));
+                        };
+                        if channel_binding == ChannelBinding::Require
+                            && mechanism != scram_common::SCRAM_SHA_256_PLUS_NAME
+                        {
+                            return Err(
+                                "channel binding is required, but server did not offer an authentication method that supports channel binding"
+                                    .into(),
+                            );
                         }
-                        scram_exchange(conn, pw)?;
+                        scram_exchange(conn, pw, mechanism, channel_binding, ssl_in_use)?;
+                        channel_bound = mechanism == scram_common::SCRAM_SHA_256_PLUS_NAME;
                     }
                     other => return Err(format!("authentication method {other} not supported")),
                 }
@@ -154,8 +226,38 @@ fn random_nonce() -> Result<[u8; scram_common::SCRAM_RAW_NONCE_LEN], String> {
     Ok(raw)
 }
 
-// SCRAM-SHA-256 client exchange, no channel binding (gs2 = "n,,").
-fn scram_exchange(conn: &mut Conn, password: &str) -> Result<(), String> {
+// SCRAM-SHA-256 / SCRAM-SHA-256-PLUS client exchange. The gs2 header
+// (fe-auth-scram.c:396) is "p=tls-server-end-point" for -PLUS, "y" when the
+// client could bind but the server offered no -PLUS, else "n"; the
+// client-final c= carries the same flag plus the peer certificate hash for
+// -PLUS (tls-server-end-point).
+fn scram_exchange(
+    conn: &mut Conn,
+    password: &str,
+    mechanism: &str,
+    channel_binding: ChannelBinding,
+    ssl_in_use: bool,
+) -> Result<(), String> {
+    let plus = mechanism == scram_common::SCRAM_SHA_256_PLUS_NAME;
+    let could_bind = channel_binding != ChannelBinding::Disable && ssl_in_use;
+    let gs2 = if plus {
+        "p=tls-server-end-point,,"
+    } else if could_bind {
+        "y,,"
+    } else {
+        "n,,"
+    };
+    let cbind = if plus {
+        let hash = conn.peer_certificate_hash()?;
+        let mut input = gs2.as_bytes().to_vec();
+        input.extend_from_slice(&hash);
+        b64(&input)
+    } else if could_bind {
+        "eSws".to_string()
+    } else {
+        "biws".to_string()
+    };
+
     let scratch = mcx::MemoryContext::new("psql scram");
     let prep = saslprep::pg_saslprep(scratch.mcx(), password.as_bytes())
         .ok()
@@ -168,9 +270,9 @@ fn scram_exchange(conn: &mut Conn, password: &str) -> Result<(), String> {
     let client_first_bare = format!("n=,r={client_nonce}");
 
     let mut body = Vec::new();
-    body.extend_from_slice(scram_common::SCRAM_SHA_256_NAME.as_bytes());
+    body.extend_from_slice(mechanism.as_bytes());
     body.push(0);
-    let initial = format!("n,,{client_first_bare}");
+    let initial = format!("{gs2}{client_first_bare}");
     body.extend_from_slice(&((initial.len() as u32).to_be_bytes()));
     body.extend_from_slice(initial.as_bytes());
     conn.send_raw(&msg(b'p', &body))?;
@@ -203,7 +305,7 @@ fn scram_exchange(conn: &mut Conn, password: &str) -> Result<(), String> {
     let client_key = scram_common::scram_client_key(&salted);
     let stored_key = scram_common::scram_h(&client_key);
 
-    let client_final_wo_proof = format!("c=biws,r={server_nonce}");
+    let client_final_wo_proof = format!("c={cbind},r={server_nonce}");
     let auth_message = format!("{client_first_bare},{server_first},{client_final_wo_proof}");
     let client_sig = pg_hmac::hmac_sha256(&stored_key, auth_message.as_bytes());
     let mut proof = client_key;
