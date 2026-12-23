@@ -610,6 +610,7 @@ static THP_PARTIAL: AtomicU8 = AtomicU8::new(0);
 pub(crate) const THP_KEEP: u8 = 1;
 /// 2: split first. A MADV_COLD over one page of each partly given-back superpage splits its folio
 /// (`os::split_partial`), then the give-back as before frees and uncharges the pages.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(crate) const THP_SPLIT: u8 = 2;
 /// 3 (pppress card 8): split only cold superpages. The purger's age passes (`pool_lazy_decay_ms`) give back the free and
 /// dead runs of a superpage in use, split first as 2 does, only once nothing was taken from, given back to or committed
