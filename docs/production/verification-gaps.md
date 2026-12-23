@@ -1745,3 +1745,31 @@ postgres`, reused W149 `postgres` artifact, fresh `pg_checksums`
   regression; actionlint/YAML local PASS). Local Docker equivalent live drill
   **22 PASS stages** (three consecutive runs) and W152 **16 PASS stages**;
   hosted dispatch remains blocked by Actions disabled (HTTP 422).
+
+### W162 local supply-chain audit rerun + syft inventory (2026-12-23)
+
+With hosted Actions still disabled (`HTTP 422`), current tree
+(`swarm/w162-supplychain-audit` based on `04a139e287`; `Cargo.lock` SHA-256
+`eca614ee89e6023e83eb31ac839071bec1a7ecb9c5e53acf0c2de243c0bbf823`, 1,161
+packages = 949 path/workspace + 212 crates.io + 0 git) was audited locally:
+`scripts/release/supply_chain_audit.sh --full` in digest-pinned
+`rust@sha256:a339861...` exited **0** in **1:50.85** with pinned `cargo-deny
+0.22.3` (subset + full check: `advisories ok, bans ok, licenses ok, sources
+ok`; 0 findings; 4 non-failing duplicate warnings; `deny.toml` unchanged) and
+`cargo-audit 0.23.0` (1,688 advisories loaded, 1,161 crates scanned, 0
+vulnerabilities/warnings); `cargo metadata --locked --no-deps` exit 0 (947
+workspace members). Pinned `syft 1.58.0`
+(`anchore/syft@sha256:1be4f32a...`) repo inventory via
+`scripts/release/generate_sbom.sh --mode syft --version 0.4-beta` exited 0 in
+7.921 s: CycloneDX 1.7, 17,234 components (1,710 unique), 2 licensed,
+1,161/1,161 root lock packages covered, SHA-256
+`20ccb7233d5b2f1024cc2e0b270231a3cc4e467ea5916f520f11bbcb4b4ca727`.
+W157/W160 source SBOMs still validate (1,046 components, 148 licensed, all in
+lock); syft scans of W157/W160 extracted tarballs/archive yielded 0 components
+(binary-only artifacts lack OS package DB/embedded metadata). No script/fix
+needed. Remaining: hosted Actions execution (`HTTP 422`), container
+SBOM/provenance, Docker publish/digests, macOS signing/notarization,
+provenance attestations; hosted dry-run/tag release unexecuted. Evidence:
+`/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w162-supplychain/`,
+`docs/release/supply-chain-baseline.md` §12,
+`docs/release/sbom-validation.md` §12.

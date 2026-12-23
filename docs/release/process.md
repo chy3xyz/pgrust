@@ -33,7 +33,14 @@ SHA-256 `4212f691...d855c`, SBOM SHA-256 `bae53c94...07e7`, assembly and
 `postgres:18 --network none` smoke PASS; evidence under
 `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w160-x86/`, see
 [`release-artifact-validation.md`](release-artifact-validation.md) §10). No
-script fix was needed; hosted Actions remains disabled (`HTTP 422`).
+script fix was needed; hosted Actions remains disabled (`HTTP 422`). W162
+(2026-12-23) locally reran the pinned `cargo-deny 0.22.3` + `cargo-audit
+0.23.0` gates (all green, 0 findings, 1,688 advisories loaded) and `syft
+1.58.0` repo inventory (17,234 components, 1,161/1,161 root lock coverage)
+on current tree with no Cargo.lock/script changes; hosted execution,
+container SBOM/provenance, Docker publish, and macOS signing remain open
+(`docs/release/supply-chain-baseline.md` §12,
+`docs/release/sbom-validation.md` §12).
 
 Related documents:
 
@@ -324,9 +331,15 @@ Notes:
 - Supply-chain tooling/network: `cargo deny` and `cargo audit` need the
   RustSec advisory database (network access in CI) and a resolved dependency
   graph. The online baseline was executed locally/in Docker (W47, W52) and
-  is green; the release/scheduled workflows are wired fail-closed (W54) but
-  have not yet run on GitHub Actions (see `docs/release/supply-chain.md` and
-  `docs/release/supply-chain-baseline.md`). A failure is a release blocker
+  is green; W162 (2026-12-23) locally reran pinned `cargo-deny 0.22.3` +
+  `cargo-audit 0.23.0` in digest-pinned `rust@sha256:a339861...` against the
+  current 1,161-package `Cargo.lock` (all green, 0 findings, 1,688 advisories
+  loaded; `deny.toml` unchanged) and pinned `syft 1.58.0` repo inventory
+  (17,234 components, 1,161/1,161 root lock packages covered); the
+  release/scheduled workflows are wired fail-closed (W54) but have not yet
+  run on GitHub Actions (see `docs/release/supply-chain.md`,
+  `docs/release/supply-chain-baseline.md` §12, and
+  `docs/release/sbom-validation.md` §12). A failure is a release blocker
   unless triaged and documented.
 
 ### 4.1 Release dry-run workflow (hosted `workflow_dispatch`, no tag)
@@ -855,7 +868,7 @@ Release procedure (TODO to automate; manual until then):
 | macOS Developer ID signing + notarization automation + Apple secrets | W12/release-eng | TODO, blocking for GA (and for removing README Gatekeeper caveat) |
 | SBOM (CycloneDX via pinned cargo-cyclonedx/syft) + attachment | W12/release-eng | W93 wired required source SBOM (`source-sbom`), deterministic `assemble_release_assets.sh`, SBOM in `SHA256SUMS`/`MANIFEST.txt`, and draft-release attachment (locally validated only; hosted draft run pending); container SBOM/all-features SBOM/reproducibility path remain TODO, blocking GA |
 | SLSA-style provenance / Sigstore attestations | W12/release-eng | W93 wired least-privilege `attest` job (pinned `actions/attest-build-provenance`, exact 12 subjects) + fail-closed `gh attestation verify` in `release` job (locally validated only; hosted draft verification pending); existing Actions still major-tag pinned; container provenance TODO, blocking GA |
-| Pinned `cargo-audit` gate and scheduled online audit workflow | W12/W4/W54 | Online baseline green (W47/W52); fail-closed workflow config wired (W54); GitHub Actions run evidence pending |
+| Pinned `cargo-audit` gate and scheduled online audit workflow | W12/W4/W54 | Online baseline green (W47/W52); W162 locally reran pinned cargo-deny 0.22.3 + cargo-audit 0.23.0 on current 1,161-package lockfile, green (0 findings); fail-closed workflow config wired (W54); GitHub Actions run evidence pending |
 | Docker multi-arch build/publish workflow, digest recording, container SBOM/provenance | W12/release-eng | TODO; local release-profile image build/smoke PASS (W57), PG18 PGDATA/volume docs corrected (W60) |
 | PGO/tuned/universal/x86_64-macOS artifacts and missing PGO builder scripts | W11/W12 | Gap vs README v0.4-beta claims |
 | Resolve glibc 2.34 vs GLIBC_2.38 discrepancy; pin build container/toolchain digests | W12/release-eng | W60 workflow now builds Linux in digest-pinned Debian 12 `rust@sha256:a339861...` container with Rust 1.96.0 and fail-closed `<= GLIBC_2.34` check; W157/W160 local aarch64/x86_64 dry-runs PASS (all six max `GLIBC_2.34`), hosted run remains |

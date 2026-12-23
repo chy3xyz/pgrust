@@ -126,7 +126,14 @@ NEEDS-VERIFICATION.
   audits; W76 validated source SBOM generation; W93 made source SBOM required
   and wired SBOM attachment + keyless provenance attestations/verification
   into `release.yml` config (locally validated only; hosted release workflow
-  still unexecuted).
+  still unexecuted). W162 (2026-12-23) locally reran pinned `cargo-deny
+  0.22.3` + `cargo-audit 0.23.0` in digest-pinned `rust@sha256:a339861...`
+  (all green, 0 findings, 1,688 advisories loaded) and pinned `syft 1.58.0`
+  repo inventory (17,234 components, 1,161/1,161 root lock packages covered;
+  W157/W160 release tarballs yield 0 syft components — binary-only, no OS
+  package DB); hosted Actions remains disabled (`HTTP 422`), container SBOM/
+  Docker publish/provenance still open (`docs/release/supply-chain-baseline.md`
+  §12, `docs/release/sbom-validation.md` §12).
 
 ## GitHub Actions execution evidence (2026-12-22)
 
@@ -603,6 +610,17 @@ any production claim:
    (`cargo deny`, pinned `cargo audit`, container SBOM/provenance,
    signing/notarization, remaining Action SHA pinning) and close W4/W12
    placeholders before any GA claim.
+4. Rerun supply-chain/SBOM evidence after dependency changes: W162
+   (2026-12-23) locally reran pinned `cargo-deny 0.22.3` + `cargo-audit
+   0.23.0` in digest-pinned `rust@sha256:a339861...` (all green, 0 findings,
+   1,688 advisories loaded, `Cargo.lock` unchanged) and pinned `syft 1.58.0`
+   whole-checkout inventory (17,234 components, 1,161/1,161 root lock
+   packages covered; W157/W160 binary-only tarballs yield 0 syft components)
+   — recorded in `docs/release/supply-chain-baseline.md` §12 and
+   `docs/release/sbom-validation.md` §12, evidence under
+   `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w162-supplychain/`. Hosted
+   Actions remains disabled (`HTTP 422`); container-image SBOM/provenance,
+   Docker publish, signing/notarization, and hosted run evidence remain open.
 
 Repository-relative paths in this index were checked to exist in this checkout
 as part of the W14 docs sync; see `docs/production/verification-gaps.md` for
