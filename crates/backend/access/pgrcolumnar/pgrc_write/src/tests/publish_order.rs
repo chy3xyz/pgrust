@@ -126,6 +126,14 @@ impl WalSink for TraceSink {
         push(&self.trace, "REGISTERED".into());
         r
     }
+    fn publish_gen(
+        &mut self,
+        stamp: pgrc_format::wal::WalGen,
+        apply: Apply<'_>,
+    ) -> WriteResult<()> {
+        push(&self.trace, format!("TABLE_DIR_GEN {}", stamp.gen));
+        self.inner.publish_gen(stamp, apply)
+    }
     fn install(&mut self, rec: &InstallRec, apply: Apply<'_>) -> WriteResult<()> {
         self.inner.install(rec, apply)
     }
@@ -188,14 +196,14 @@ fn wal_first_ordering_holds_and_clog_fence_present() {
     ));
 
     let t = lock(&trace).clone();
-    assert!(
-        !t.iter().any(|l| l.starts_with("fsync")),
-        "no fsync anywhere in seal + publish: {t:#?}"
-    );
     let publish = idx(&t, "PUBLISH 1");
     let (apply, applied, registered) =
         (idx(&t, "APPLY"), idx(&t, "APPLIED"), idx(&t, "REGISTERED"));
     assert!(publish < apply && apply < applied && applied < registered);
+    assert!(
+        !t[..publish].iter().any(|l| l.starts_with("fsync")),
+        "no fsync before the PUBLISH record: {t:#?}"
+    );
 
     // Before the record: every staged file created, logged and finished; no namespace change.
     // P-1 L2: no sections file; one part is loose, so no stats run either
@@ -222,11 +230,30 @@ fn wal_first_ordering_holds_and_clog_fence_present() {
     assert!(
         apply < part && part < plane && plane < manifest && manifest < current && current < applied
     );
-    assert!(t[applied..]
+    assert!(t[applied..registered]
         .iter()
         .all(|l| l == "APPLIED" || l == "REGISTERED"));
 
-    // The log: the part's bytes, the record last, and the registration covers what the apply wrote.
+    // D3150: after PUBLISH, the generation stamp record and its tmp+durable rename apply.
+    let stamp = idx(&t, "TABLE_DIR_GEN 1");
+    let sweep = idx(&t, "create WALGEN.tmp");
+    let sweep_fsync = idx(&t, "fsync WALGEN.tmp");
+    let sweep_rename = idx(&t, "rename WALGEN.tmp -> WALGEN");
+    let sweep_dir = t
+        .iter()
+        .position(|l| l == &format!("fsyncdir {DIR}"))
+        .expect("WALGEN directory fsync");
+    assert!(
+        registered < stamp
+            && stamp < sweep
+            && sweep < sweep_fsync
+            && sweep_fsync < sweep_rename
+            && sweep_rename < sweep_dir,
+        "{t:#?}"
+    );
+
+    // The log: the part's bytes, PUBLISH then the generation stamp last, and the registration covers what the apply
+    // wrote.
     let g = lock(&log);
     let part_bytes: usize = g
         .records
@@ -237,8 +264,30 @@ fn wal_first_ordering_holds_and_clog_fence_present() {
         })
         .sum();
     assert_eq!(part_bytes as u64, out.manifest.parts[0].file_len);
-    let Some(WalRecord::Publish { rec, .. }) = g.records.last() else {
-        panic!("PUBLISH is the last record")
+    let Some(WalRecord::TableDirGen { dir, stamp: walgen }) = g.records.last() else {
+        panic!("TABLE_DIR_GEN is the last record")
+    };
+    assert_eq!(dir, DIR);
+    assert_eq!(
+        *walgen,
+        pgrc_format::wal::WalGen {
+            gen: 1,
+            publisher_fxid: 7,
+            base_gen: 0,
+            base_publisher_fxid: 0,
+        }
+    );
+    let Some(WalRecord::Publish { rec, .. }) = g.records.iter().rev().find_map(|r| match r {
+        WalRecord::Publish { rec, .. } => {
+            let _ = &rec;
+            Some(WalRecord::Publish {
+                dir: DIR.to_string(),
+                rec: rec.clone(),
+            })
+        }
+        _ => None,
+    }) else {
+        panic!("the publish record is in the log")
     };
     assert_eq!(rec.installs.len(), 1);
     for name in [
@@ -246,6 +295,7 @@ fn wal_first_ordering_holds_and_clog_fence_present() {
         "manifest-1.pgrcm",
         "CURRENT",
         "bankstats-1.pgrcbs",
+        "WALGEN",
     ] {
         assert!(g.dirty[DIR].contains(name), "{name} registered");
     }
@@ -263,6 +313,16 @@ fn wal_first_ordering_holds_and_clog_fence_present() {
         (7, 0, 1, 1)
     );
     assert_eq!(m.parts[0].rows, 1000);
+    assert_ne!(
+        m.header.reserved & pgrc_format::manifest::MANIFEST_RESERVED_WALGEN,
+        0,
+        "the logged publish stamps the manifest bit"
+    );
+    let walgen = vfs.read_full(&format!("{DIR}/WALGEN")).expect("WALGEN");
+    assert_eq!(
+        pgrc_format::wal::WalGen::decode_entries(&walgen),
+        Some(vec![(1, 7)])
+    );
     let cp = pgrc_format::manifest::CommitPointer::decode(
         &vfs.read_full(&format!("{DIR}/CURRENT")).expect("CURRENT"),
     )
@@ -297,11 +357,97 @@ fn wal_first_ordering_holds_and_clog_fence_present() {
     );
 }
 
+/// D3150: logged publishes write a `WALGEN` stamp (gen, publisher, base gen/publisher) after `PUBLISH`, stamp the
+/// manifest's reserved bit, and chain the next generation's base fields.
+#[test]
+fn logged_publishes_stamp_walgen_with_the_generation_chain() {
+    let mut vfs = mem_with_dir();
+    let mut kit = Kit::new();
+    let log = WalLog::shared();
+    let probe = Probe::new(TxnVerdict::Committed);
+
+    let mut w1 = logged_writer(vec![int8_col(1)], stamp(7, 1), &log);
+    append_int8_rows(&mut w1, &mut vfs, &mut kit, 100, |i| Some(i as i64));
+    let o1 = finish_and_publish(&mut w1, &mut vfs, &mut kit, &probe);
+    assert_eq!(o1.gen, 1);
+
+    let mut w2 = logged_writer(vec![int8_col(1)], stamp(8, 1), &log);
+    append_int8_rows(&mut w2, &mut vfs, &mut kit, 100, |i| Some(i as i64 * 2));
+    let o2 = finish_and_publish(&mut w2, &mut vfs, &mut kit, &probe);
+    assert_eq!(o2.gen, 2);
+
+    let stamps: Vec<(String, pgrc_format::wal::WalGen)> = lock(&log)
+        .records
+        .iter()
+        .filter_map(|r| match r {
+            WalRecord::TableDirGen { dir, stamp } => Some((dir.clone(), *stamp)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        stamps,
+        vec![
+            (
+                DIR.to_string(),
+                pgrc_format::wal::WalGen {
+                    gen: 1,
+                    publisher_fxid: 7,
+                    base_gen: 0,
+                    base_publisher_fxid: 0,
+                }
+            ),
+            (
+                DIR.to_string(),
+                pgrc_format::wal::WalGen {
+                    gen: 2,
+                    publisher_fxid: 8,
+                    base_gen: 1,
+                    base_publisher_fxid: 7,
+                }
+            ),
+        ]
+    );
+    let g = lock(&log);
+    let tail: Vec<u8> = g
+        .records
+        .iter()
+        .rev()
+        .take(2)
+        .map(|r| match r {
+            WalRecord::TableDirGen { .. } => 2,
+            WalRecord::Publish { .. } => 1,
+            _ => 0,
+        })
+        .collect();
+    assert_eq!(tail, vec![2, 1], "PUBLISH then TABLE_DIR_GEN, per publish");
+    drop(g);
+    let walgen = vfs.read_full(&format!("{DIR}/WALGEN")).expect("WALGEN");
+    assert_eq!(
+        pgrc_format::wal::WalGen::decode_entries(&walgen),
+        Some(vec![(1, 7), (2, 8)])
+    );
+    let m1 = read_manifest(&mut vfs, 1);
+    assert_ne!(
+        m1.header.reserved & pgrc_format::manifest::MANIFEST_RESERVED_WALGEN,
+        0
+    );
+    let m2 = read_manifest(&mut vfs, 2);
+    assert_ne!(
+        m2.header.reserved & pgrc_format::manifest::MANIFEST_RESERVED_WALGEN,
+        0
+    );
+}
+
 fn rec_crc(log: &Arc<Mutex<WalLog>>) -> u32 {
-    match lock(log).records.last() {
-        Some(WalRecord::Publish { rec, .. }) => rec.manifest_crc,
-        _ => unreachable!(),
-    }
+    lock(log)
+        .records
+        .iter()
+        .rev()
+        .find_map(|r| match r {
+            WalRecord::Publish { rec, .. } => Some(rec.manifest_crc),
+            _ => None,
+        })
+        .expect("a PUBLISH record")
 }
 
 /// Generation chaining: a second committed publish chains prev_gen and carries the base's parts forward;

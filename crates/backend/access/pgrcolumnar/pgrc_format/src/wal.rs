@@ -37,6 +37,112 @@ pub const XLOG_PGRC_ROWID_EXTENTS: u8 = 0xC0;
 pub const XLOG_PGRC_ROWID_SET: u8 = 0xD0;
 pub const XLOG_PGRC_OPMASK: u8 = 0xF0;
 
+/// D3150: the generation-stamp file in a table directory (`pgrc_am::walgen`; redo writes it).
+pub const WALGEN_FILE_NAME: &str = "WALGEN";
+/// Its rename source (tmp + durable rename, as redo).
+pub const WALGEN_TMP_FILE_NAME: &str = "WALGEN.tmp";
+
+/// D3150: one generation stamp (`XLOG_SMGR_TABLE_DIR_GEN`'s payload after the relation locator, and the
+/// `WALGEN` file's entries): the published generation and its publisher, then the base it chained on and the
+/// base's publisher (`base_gen` 0 = the first generation of the table).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WalGen {
+    pub gen: u64,
+    pub publisher_fxid: u64,
+    pub base_gen: u64,
+    pub base_publisher_fxid: u64,
+}
+
+const WALGEN_MAGIC: &str = "pgrc-walgen 1";
+
+impl WalGen {
+    /// The record's payload after the relation locator: four little-endian u64.
+    pub const PAYLOAD_LEN: usize = 32;
+
+    pub fn payload(&self) -> [u8; Self::PAYLOAD_LEN] {
+        let mut b = [0u8; Self::PAYLOAD_LEN];
+        b[0..8].copy_from_slice(&self.gen.to_le_bytes());
+        b[8..16].copy_from_slice(&self.publisher_fxid.to_le_bytes());
+        b[16..24].copy_from_slice(&self.base_gen.to_le_bytes());
+        b[24..32].copy_from_slice(&self.base_publisher_fxid.to_le_bytes());
+        b
+    }
+
+    pub fn from_payload(b: &[u8]) -> Option<WalGen> {
+        if b.len() < Self::PAYLOAD_LEN {
+            return None;
+        }
+        let u = |i: usize| {
+            let mut a = [0u8; 8];
+            a.copy_from_slice(&b[i..i + 8]);
+            u64::from_le_bytes(a)
+        };
+        Some(WalGen {
+            gen: u(0),
+            publisher_fxid: u(8),
+            base_gen: u(16),
+            base_publisher_fxid: u(24),
+        })
+    }
+
+    /// The file's text: the magic line, then one `<gen> <publisher fxid>` line per entry (the base first, when any).
+    pub fn encode(&self) -> String {
+        let mut s = String::with_capacity(64); // alloc: Cold
+        s.push_str(WALGEN_MAGIC);
+        s.push('\n');
+        if self.base_gen != 0 {
+            s.push_str(&format!("{} {}\n", self.base_gen, self.base_publisher_fxid));
+            // alloc: Cold
+        }
+        s.push_str(&format!("{} {}\n", self.gen, self.publisher_fxid)); // alloc: Cold
+        s
+    }
+
+    /// The `(generation, publisher fxid)` entries of a stamp file; `None` for bytes that are not one.
+    pub fn decode_entries(bytes: &[u8]) -> Option<Vec<(u64, u64)>> {
+        let text = std::str::from_utf8(bytes).ok()?;
+        let mut lines = text.lines();
+        if lines.next()? != WALGEN_MAGIC {
+            return None;
+        }
+        let mut out = Vec::new(); // alloc: Cold
+        for l in lines {
+            let (g, x) = l.split_once(' ')?;
+            out.push((g.parse().ok()?, x.parse().ok()?));
+        }
+        Some(out)
+    }
+
+    /// D3150: structural checks on decoded `WALGEN` entries (1 or 2 entries, positive generation/publisher, base
+    /// below the published generation). The legacy absence rule is the caller's.
+    pub fn check_entries(entries: &[(u64, u64)]) -> Result<(), &'static str> {
+        match entries {
+            [(g, x)] => {
+                if *g == 0 {
+                    return Err("generation 0");
+                }
+                if *x == 0 {
+                    return Err("publisher 0");
+                }
+            }
+            [(bg, bx), (g, x)] => {
+                if *bg == 0 || *g == 0 {
+                    return Err("generation 0");
+                }
+                if *bx == 0 || *x == 0 {
+                    return Err("publisher 0");
+                }
+                if *g <= *bg {
+                    return Err("base generation is not below the published generation");
+                }
+            }
+            [] => return Err("no entries"),
+            _ => return Err("more than two entries"),
+        }
+        Ok(())
+    }
+}
+
 /// The largest `FILE_WRITE` payload; a longer write is split.
 pub const FILE_WRITE_MAX_CHUNK: usize = 256 * 1024;
 

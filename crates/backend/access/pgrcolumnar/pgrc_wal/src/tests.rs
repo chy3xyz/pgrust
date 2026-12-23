@@ -83,6 +83,10 @@ fn encoded_at(loc: DirLoc, r: &WalRecord) -> Option<(u8, Vec<u8>)> {
             rec.encode(&mut b).expect("encode");
             XLOG_PGRC_PUBLISH
         }
+        WalRecord::TableDirGen { stamp, .. } => {
+            b.extend_from_slice(&crate::insert::table_dir_gen_payload(loc, *stamp));
+            pgrc_am::walgen::SMGR_INFO
+        }
         WalRecord::Install { rec, .. } => {
             rec.encode(&mut b).expect("encode");
             XLOG_PGRC_INSTALL
@@ -130,6 +134,53 @@ fn here(loc: DirLoc) -> types_error::PgResult<Option<String>> {
     Ok(Some(DIR.to_string()))
 }
 
+/// Apply one encoded model record: `TableDirGen` is the RM_SMGR generation stamp (the real redo lives in
+/// storage_xlog); every other kind is a pgrc redo op.
+fn redo_any(
+    vfs: &mut dyn WriteVfs,
+    info: u8,
+    data: &[u8],
+    dir_of: &dyn Fn(DirLoc) -> types_error::PgResult<Option<String>>,
+) -> types_error::PgResult<Option<crate::redo::Applied>> {
+    if info == pgrc_am::walgen::SMGR_INFO {
+        if data.len() < 12 + pgrc_am::walgen::WalGen::PAYLOAD_LEN {
+            return Err(pgrc_am::corrupt("short TABLE_DIR_GEN record"));
+        }
+        let loc = DirLoc {
+            spc: u32::from_ne_bytes(data[0..4].try_into().unwrap()),
+            db: u32::from_ne_bytes(data[4..8].try_into().unwrap()),
+            relnumber: u32::from_ne_bytes(data[8..12].try_into().unwrap()),
+        };
+        let Some(dir) = dir_of(loc)? else {
+            return Ok(None);
+        };
+        let stamp = pgrc_am::walgen::WalGen::from_payload(&data[12..])
+            .expect("TABLE_DIR_GEN payload length checked");
+        pgrc_write::plan::write_dir_gen(vfs, &dir, &stamp).map_err(pgrc_am::write_error)?;
+        return Ok(None);
+    }
+    redo_op(vfs, info, data, dir_of)
+}
+
+/// D3150: the RM_SMGR `TABLE_DIR_GEN` payload is the 12-byte relation locator (native-endian, as storage_xlog redo
+/// reads xl_smgr_*) followed by the stamp's 32 bytes.
+#[test]
+fn table_dir_gen_payload_matches_the_storage_xlog_layout() {
+    let stamp = pgrc_am::walgen::WalGen {
+        gen: 9,
+        publisher_fxid: 0x0102_0304_0506_0708,
+        base_gen: 8,
+        base_publisher_fxid: 0x1112_1314_1516_1718,
+    };
+    let b = crate::insert::table_dir_gen_payload(LOC, stamp);
+    assert_eq!(b.len(), 12 + pgrc_am::walgen::WalGen::PAYLOAD_LEN);
+    assert_eq!(&b[0..4], &LOC.spc.to_ne_bytes());
+    assert_eq!(&b[4..8], &LOC.db.to_ne_bytes());
+    assert_eq!(&b[8..12], &LOC.relnumber.to_ne_bytes());
+    assert_eq!(&b[12..], &stamp.payload());
+    assert_eq!(pgrc_am::walgen::WalGen::from_payload(&b[12..]), Some(stamp));
+}
+
 #[test]
 fn redo_of_the_encoded_log_rebuilds_the_primary_directory() {
     seams();
@@ -175,7 +226,7 @@ fn redo_of_the_encoded_log_rebuilds_the_primary_directory() {
     }
     let mut replica = mem_with_dir();
     for (info, data) in &records {
-        redo_op(&mut replica, *info, data, &here).expect("redo");
+        redo_any(&mut replica, *info, data, &here).expect("redo");
     }
     let want = image(&mut vfs);
     assert!(
@@ -186,7 +237,7 @@ fn redo_of_the_encoded_log_rebuilds_the_primary_directory() {
     assert_eq!(image(&mut replica), want);
 
     for (info, data) in &records {
-        redo_op(&mut replica, *info, data, &here).expect("second redo");
+        redo_any(&mut replica, *info, data, &here).expect("second redo");
     }
     assert_eq!(image(&mut replica), want, "redo is idempotent");
     let (names, overflow) = dirty_names(LOC).expect("redo registers");
@@ -235,7 +286,7 @@ fn redo_keeps_a_live_catalog_current() {
     let slot = (SPC, DB, RELFILENUMBER);
     pgrc_am::catalog::remove_dir(&dir);
     for (info, data) in &records {
-        if let Some(a) = redo_op(&mut RealVfs, *info, data, &at).expect("redo") {
+        if let Some(a) = redo_any(&mut RealVfs, *info, data, &at).expect("redo") {
             keep_catalog(a);
         }
     }
@@ -250,7 +301,7 @@ fn redo_keeps_a_live_catalog_current() {
         .iter()
         .all(|g| g.image().is_some() && g.answers().is_some()));
     for (info, data) in &records {
-        if let Some(a) = redo_op(&mut RealVfs, *info, data, &at).expect("second redo") {
+        if let Some(a) = redo_any(&mut RealVfs, *info, data, &at).expect("second redo") {
             keep_catalog(a);
         }
     }
@@ -345,7 +396,7 @@ fn genid2_a_standby_unlinks_a_rolled_back_part_and_forgets_it() {
     let slot = (SPC, DB, REL as u64);
     pgrc_am::catalog::remove_dir(&dir);
     for (info, data) in &records {
-        if let Some(a) = redo_op(&mut RealVfs, *info, data, &at).expect("redo") {
+        if let Some(a) = redo_any(&mut RealVfs, *info, data, &at).expect("redo") {
             keep_catalog(a);
         }
     }

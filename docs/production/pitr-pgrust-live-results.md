@@ -1695,10 +1695,11 @@ the repository emits `XLOG_SMGR_TABLE_DIR_GEN` on publish (the `pgrc_am`
 Cargo comment references a `standby.rs log_published_generation` that is not
 present) and no catalog loader reads `WALGEN` or calls `missing_generation`.
 A live full-feature run with published `pgrcolumnar` tables left no `WALGEN`
-file under the source data directory. Therefore the documented fail-loud
-missing-generation check is currently **dead/unwired code**, and the negative
-remains open (a real follow-up would need producer + loader wiring plus a
-unit/live test); no Rust change was made in W146.
+file under the source data directory. The W149 follow-up then wired the publish producer and catalog loader:
+logged publishes emit `XLOG_SMGR_TABLE_DIR_GEN` and write `WALGEN`, the loader
+validates it against manifests/parts, and live recovery preserves/rebuilds it
+while removed/truncated/missing-generation/mismatched stamps fail loudly.
+See `docs/production/pitr-pgrust-live-results.md` W149 addendum.
 
 ### Findings, non-blockers, and remaining gaps (W146)
 
@@ -1738,6 +1739,139 @@ after capturing evidence at
 `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w146-pitr-full/`; no host
 packages were installed, host `~/.cargo` was never mounted, and the main
 repository was not touched.
+
+## W149 addendum — WALGEN publication/loader wiring and live PITR negatives (2026-12-23)
+
+Status: W149 wired the documented D3150 `WALGEN` generation stamp end to end:
+every logged columnar publish emits `XLOG_SMGR_TABLE_DIR_GEN` (`RM_SMGR`,
+info `0x80`) with the `WalGen` payload and writes/replaces `dir/WALGEN`
+through `WALGEN.tmp` + durable rename; catalog load reads and validates the
+stamp against manifests/parts, failing loudly (typed `ERRCODE_DATA_CORRUPTED`)
+on missing/corrupt/missing-generation/mismatched stamps. Result on a fresh
+Linux **aarch64** fast-profile artifact (`main_main`, `initdb`, `psql`,
+`pg_waldump_cli`; default features): all live WALGEN checks **PASS**,
+existing `columnar,self-pitr` harness **PASS 5/0/0** (85 s), and unit/offline
+suites green. Experimental small-scale evidence, **not** production PITR.
+
+### Implementation and legacy policy
+
+- **Producer** (`pgrc_write::publish::publish_with_files` + `WalSink::publish_gen`):
+  after the `PUBLISH` record/apply and only for a WAL-logging sink
+  (`sink.logs()`), the publisher inserts `XLOG_SMGR_TABLE_DIR_GEN`
+  (`pgrc_wal::insert::XlogSink`, `RM_SMGR_ID = 2`,
+  `XLOG_SMGR_TABLE_DIR_GEN | XLR_SPECIAL_REL_UPDATE`) and runs the stamp
+  write inside one `DELAY_CHKPT_START` critical section; a no-xid publisher
+  flushes the SMGR record before applying, like its PUBLISH record. Payload is
+  the 12-byte relation locator (native-endian, matching `storage_xlog` redo)
+  followed by `WalGen`'s 32-byte little-endian `(gen, publisher_fxid,
+  base_gen, base_publisher_fxid)`; the base publisher comes from the base
+  manifest. `pgrc_write::plan::write_dir_gen` writes `WALGEN.tmp`, fsyncs it,
+  renames to `WALGEN` and fsyncs the directory (the same effect as
+  `storage_xlog::redo_table_dir_gen`). `WALGEN.tmp` is removed by
+  end-of-recovery cleanup; `WALGEN` is preserved and carried by the normal
+  directory copy/basebackup paths.
+- **Stamp type** moved to `pgrc_format::wal::WalGen` (re-exported from
+  `pgrc_am::walgen` so existing paths remain), with structural validation
+  (`check_entries`: 1-2 entries, positive gen/publisher, base below latest).
+- **Legacy policy** (`MANIFEST_RESERVED_WALGEN = 1` in
+  `ManifestHeader::reserved`, no format-version bump): logged publishers set
+  the bit and inherit it from their base. A directory whose manifests carry
+  the bit requires a present, valid `WALGEN`; pre-existing/seldom-used
+  directories with no stamped manifest (legacy v0.4/pre-D3150, or unlogged/
+  no-WAL sinks) may omit it and still load. Removing `WALGEN` after a stamped
+  publish is therefore detected, while untouched legacy directories remain
+  readable. Older binaries ignore the reserved field; format policy documented
+  in `docs/architecture/format-and-upgrade-policy.md`.
+- **Loader** (`pgrc_am::catalog::load_dir_with`): reads `WALGEN` (absent is
+  allowed only when no kept manifest has the reserved bit), rejects malformed
+  or structurally invalid stamps, calls `missing_generation(entries,
+  effective_committed_gen, committed)` so a committed entry above the
+  effective generation fails with `missing_generation` (missing files), and
+  cross-checks entry generation/publisher against loaded manifests (and an
+  existing on-disk base/earlier manifest), the effective manifest's
+  `prev_gen`/base chain, and checks a stale stamp when the effective manifest
+  is stamped. A load refusal keeps the existing server startup-loudness
+  contract: `prime_columnar` records the typed error, logs a WARNING, and any
+  statement resolving the relation fails with that error (`missing_generation`
+  / `WALGEN is corrupt or truncated` / mismatch), never an empty/stale table.
+- **Tests added:** `pgrc_write` producer/order and WALGEN chain asserts
+  (including `PUBLISH` then `TABLE_DIR_GEN` per publish and stamped manifests);
+  `pgrc_wal` payload layout and model redo of the stamp; `pgrc_am` loader
+  validation matrix (legacy optional, stamped missing/corrupt/truncated,
+  missing generation, publisher/base-chain mismatch, matching chain load);
+  `storage_xlog`/`rmgrdesc` redo and description paths retained and live
+  exercised; QA model (`walmodel`) carries the stamp through crash/replay and
+  residue checks require it for stamped generations.
+
+### Live validation (fresh W149 fast-profile artifact, Linux arm64 Docker)
+
+| Item | Value |
+|---|---|
+| Build | Docker `rust:1.96-bookworm` (image `rustc 1.96.1`, offline cargo registry snapshot); `cargo build --locked --profile fast-profile -p main_main -p initdb -p psql -j 12` `BUILD_RC=0` (1m 23s) + `-p pg_waldump_cli` `PGWDUMP_RC=0` (18.86s) |
+| Worktree / base | `/Users/nx3/ws_outrepo/pgrust-wt/w149-walgen-wiring`, branch `swarm/w149-walgen-wiring`, base `cefe243c0a` |
+| Artifact | `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w149-walgen/bin`: `postgres` `7ed600e63aebb7cb482f6c3fd05e4b5605e34d87ba9146616f935f7db0a6edd4`, `initdb` `ada3506b...eef95ab`, `psql` `0b23fd73...e777a`, `pg_waldump` `17133312...87db` (`SHA256SUMS`); incremental rebuild log `build-revalidate.log` |
+| Live runtime | `postgres:18` official tools 18.7; `initdb -D ... --no-locale --encoding UTF8 -U postgres -A trust`; source `wal_level=logical archive_mode=on`, Unix socket only; `/art/pg_waldump` |
+| Evidence | `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w149-walgen/` (`env.txt`, `README.md`, `logs/build.log`, `out/live-walgen.sh`, `out/live-console.log`, `out/live-run/`, `out/live-smoke/`) |
+
+Live sequence: created `public.walgen_t` `USING pgrcolumnar`, inserted 5 rows
+with `pgrc_flush` and `pgrc_compact` (WALGEN ended at generations 6/7,
+publishers 759), took BASE1 (`pg_basebackup -X stream -c fast`,
+`pg_verifybackup` OK; WALGEN `(6 759, 7 759)`), published post-backup row 6
+(generation 10, WALGEN `(9 760, 10 760)`), archived WAL via `pg_switch_wal`,
+and took BASE2. `pg_waldump` over archived WAL showed 10 `Storage`
+`TABLE_DIR_GEN` records with full chain fields, e.g.:
+
+```text
+rmgr: Storage len (rec/tot): 70/70, tx: 757, lsn: 0/01BACA38, prev 0/01BAC988,
+  desc: TABLE_DIR_GEN base/16384/pgrc_16388 gen 1 publisher 757 base 0 base publisher 0
+rmgr: Storage len (rec/tot): 70/70, tx: 760, lsn: 0/03006708, prev 0/03006600,
+  desc: TABLE_DIR_GEN base/16384/pgrc_16388 gen 10 publisher 760 base 9 base publisher 760
+```
+
+Recovery results (all in `out/live-run/`):
+
+- **Positive preserve (BASE1 + archived WAL to target time):** promoted,
+  rows=6:21, `WALGEN` preserved `(9 760, 10 760)`.
+- **Positive rebuild (BASE1 with table-dir `WALGEN` deleted before restore):**
+  promoted, rows=6:21, redo of `XLOG_SMGR_TABLE_DIR_GEN` recreated `WALGEN`
+  with `(9 760, 10 760)`. (At the hot-standby consistency point before redo
+  reached the post-backup stamp the loader logged the expected refusal; the
+  post-promotion catalog served the relation and the redo-rebuilt stamp.)
+- **Negatives (BASE2 copy; no post-backup `TABLE_DIR_GEN` to replay), each
+  psql exit 1 with the typed catalog refusal:**
+  - `WALGEN` removed: `missing_generation: ... has no WALGEN stamp for its
+    stamped generation 10`.
+  - `WALGEN` truncated: `.../WALGEN is corrupt or truncated`.
+  - `WALGEN` rewritten to name committed generation 11 above effective 10:
+    `missing_generation: ... names committed generation 11 above effective
+    generation 10; its files are missing`.
+  - one `part-*.pgrc` removed: `pgrc read: io error at part open (errno 2)`.
+- **Normal harness:** `scripts/ci/live-pgrust-drills.sh --modes
+  columnar,self-pitr --experimental-pgrust-pitr` on the same artifact:
+  `PASS 5/0/0` in 85 s (`self-pitr` 83 s; default artifact explicitly skipped
+  library-backed extensions), `out/live-smoke/report.{md,json}`.
+
+### Offline verification and remaining gaps (W149)
+
+- Offline: `pgrc_write` 317 passed / 1 ignored, `pgrc_am` 223 passed / 6
+  ignored, `pgrc_wal` 22 passed, `pgrc_qa_suite` 43 passed, `pgrc_format` 174
+  passed / 3 ignored; `storage_xlog` 3, `rmgrdesc` 6 + `rmgr` 2,
+  `catalog_storage` 8 lib + 1 integration passed; `cargo fmt --all -- --check`
+  passed for changed files; `cargo clippy --no-deps --lib -- -D warnings` on
+  changed crates passed (pre-existing unrelated `pgrc_qa` test clippy lint
+  `needless_range_loop` in `dml_compaction.rs` remains); `cargo metadata
+  --no-deps --locked` OK; `git diff --check` OK.
+- **Remaining gaps:** no live hot-standby streaming/failover drill for
+  WALGEN (only recovery/PITR); no multi-table/DDL/TRUNCATE/rewrite/POWER-LOSS/
+  fsync-fault WALGEN soak; `WALGEN` is not emitted by `NoWal`/unlogged sinks
+  (legacy optional policy); artifact build used container `rustc 1.96.1`
+  rather than pinned 1.96.0 (code/tests also run on host pinned toolchain);
+  full-feature extension PITR was not rerun on this W149 artifact (W146
+  artifact/full-feature coverage remains separate); same broader PITR gaps
+  (scale, `shared_preload_libraries`, multi-GB LOs, tablespaces, x86_64/
+  release, archive retention/offsite/encryption, scheduled CI, RTO/RPO)
+  remain open. WALGEN checks are experimental fail-loud validation, not a
+  repair path.
 
 ## Related documents
 

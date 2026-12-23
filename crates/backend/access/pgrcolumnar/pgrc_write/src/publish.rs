@@ -1924,6 +1924,7 @@ fn publish_with_files(
     // SEAL-OFFHEAD: the tags this generation carries and the parts of rolled-back creators it drops
     let (keep, dead) = under_plan(base.as_deref(), run, probe, fxid)?;
     let mut b = PublishPlan::build(base.as_deref(), spec, fxid, kind);
+    b.stamp_walgen(sink.logs());
     b.number_above(probe.used_numbers(dir));
     edit(base.as_deref(), &mut b)?;
     if keep
@@ -2125,6 +2126,26 @@ fn publish_with_files(
     sink.publish(&rec, &mut || {
         apply_planned(&mut *vfs, dir, base, &rec, &bytes)
     })?;
+    if sink.logs() {
+        let base_publisher_fxid = match (rec.header.prev_gen, base) {
+            (0, _) => 0,
+            (prev, Some(b)) if b.header.gen == prev => b.header.publisher_fxid,
+            (_, _) => {
+                return Err(WriteError::Contract {
+                    detail: "publish generation stamp without its base generation",
+                })
+            }
+        };
+        let stamp = pgrc_format::wal::WalGen {
+            gen: rec.header.gen,
+            publisher_fxid: rec.header.publisher_fxid,
+            base_gen: rec.header.prev_gen,
+            base_publisher_fxid,
+        };
+        sink.publish_gen(stamp, &mut || {
+            crate::plan::write_dir_gen(&mut *vfs, dir, &stamp)
+        })?;
+    }
     let mut enc = Vec::new();
     let rec_bytes = rec.encode(&mut enc).map_or(0, |()| enc.len() as u64);
     // the `births` column (its name kept for the scripts that read the counters by position): the row-ID directory's

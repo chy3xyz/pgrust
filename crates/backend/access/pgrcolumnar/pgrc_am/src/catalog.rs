@@ -3459,6 +3459,117 @@ pub(crate) fn load_dir_with(
         Ok(link)
     })?;
     keep.reverse();
+    // D3150: the generation stamp (WALGEN) is written by every logged publish and by XLOG_SMGR_TABLE_DIR_GEN redo.
+    // Legacy directories (no manifest carries MANIFEST_RESERVED_WALGEN) may lack it; a stamped directory must have a
+    // valid stamp, every entry whose publisher committed must be present (missing_generation), and a referenced
+    // generation/base must agree with the manifest that is loaded.
+    let effective = keep
+        .iter()
+        .rev()
+        .find(|g| {
+            manifests.get(g).is_some_and(|(m, _)| {
+                probe.verdict(m.header.publisher_fxid) == TxnVerdict::Committed
+            })
+        })
+        .copied()
+        .unwrap_or(0);
+    let stamped = manifests
+        .values()
+        .any(|(m, _)| m.header.reserved & pgrc_format::manifest::MANIFEST_RESERVED_WALGEN != 0);
+    let stamp_path = format!("{dir}/{}", crate::walgen::WALGEN_FILE_NAME);
+    let stamp_bytes = match vfs.read_full(&stamp_path) {
+        Ok(b) => Some(b),
+        Err(pgrc_write::WriteError::Io {
+            errno: libc::ENOENT,
+            ..
+        }) => None,
+        Err(e) => return Err(crate::write_error(e)),
+    };
+    match stamp_bytes {
+        None => {
+            if stamped {
+                return Err(crate::corrupt(&format!(
+                    "missing_generation: {dir} has no WALGEN stamp for its stamped generation {effective}"
+                )));
+            }
+        }
+        Some(bytes) => {
+            let entries = crate::walgen::WalGen::decode_entries(&bytes)
+                .ok_or_else(|| crate::corrupt(&format!("{stamp_path} is corrupt or truncated")))?;
+            crate::walgen::WalGen::check_entries(&entries)
+                .map_err(|why| crate::corrupt(&format!("{stamp_path} is corrupt: {why}")))?;
+            if let Some(missing) = crate::walgen::missing_generation(&entries, effective, &|x| {
+                probe.verdict(x) == TxnVerdict::Committed
+            }) {
+                return Err(crate::corrupt(&format!(
+                    "missing_generation: {stamp_path} names committed generation {missing} above effective generation {effective}; its files are missing"
+                )));
+            }
+            for &(g, publisher) in &entries {
+                if let Some((m, _)) = manifests.get(&g) {
+                    if m.header.gen != g || m.header.publisher_fxid != publisher {
+                        return Err(crate::corrupt(&format!(
+                            "{stamp_path} entry generation {g} publisher {publisher} disagrees with manifest publisher {}",
+                            m.header.publisher_fxid
+                        )));
+                    }
+                } else {
+                    // A base or earlier generation outside the loaded kept chain: validate the manifest file when it
+                    // still exists (an older generation reclaimed is absent and legal below the effective one).
+                    let path = format!("{dir}/{}", manifest_file_name(g));
+                    match vfs.read_full(&path) {
+                        Ok(bytes) => {
+                            let m = Manifest::decode(&bytes)
+                                .map_err(|e| crate::read_error(pgrc_read::ReadError::Format(e)))?;
+                            if m.header.gen != g || m.header.publisher_fxid != publisher {
+                                return Err(crate::corrupt(&format!(
+                                    "{stamp_path} entry generation {g} publisher {publisher} disagrees with manifest publisher {}",
+                                    m.header.publisher_fxid
+                                )));
+                            }
+                        }
+                        Err(pgrc_write::WriteError::Io {
+                            errno: libc::ENOENT,
+                            ..
+                        }) => {}
+                        Err(e) => return Err(crate::write_error(e)),
+                    }
+                }
+            }
+            if let Some((eff_m, _)) = manifests.get(&effective) {
+                if let Some(&(latest_gen, _)) = entries.last() {
+                    if latest_gen == effective {
+                        let base_gen = if entries.len() == 2 { entries[0].0 } else { 0 };
+                        if eff_m.header.prev_gen != base_gen {
+                            return Err(crate::corrupt(&format!(
+                                "{stamp_path} base generation {base_gen} disagrees with manifest {effective} prev_gen {}",
+                                eff_m.header.prev_gen
+                            )));
+                        }
+                        if entries.len() == 2 {
+                            let (base_gen, base_publisher) = entries[0];
+                            if let Some((base_m, _)) = manifests.get(&base_gen) {
+                                if base_m.header.publisher_fxid != base_publisher {
+                                    return Err(crate::corrupt(&format!(
+                                        "{stamp_path} base generation {base_gen} publisher {base_publisher} disagrees with manifest publisher {}",
+                                        base_m.header.publisher_fxid
+                                    )));
+                                }
+                            }
+                        }
+                    }
+                }
+                if eff_m.header.reserved & pgrc_format::manifest::MANIFEST_RESERVED_WALGEN != 0 {
+                    let newest_entry = entries.iter().map(|&(g, _)| g).max().unwrap_or(0);
+                    if newest_entry < effective {
+                        return Err(crate::corrupt(&format!(
+                            "{stamp_path} is stale: newest entry generation {newest_entry} is below effective generation {effective}"
+                        )));
+                    }
+                }
+            }
+        }
+    }
     // GENID: every number the directory shows, a rolled-back generation's too (CURRENT can name one)
     let used = manifests.values().fold((head, 0u32), |u, (m, _)| {
         (u.0.max(m.header.gen), u.1.max(m.header.next_part_no))

@@ -28,6 +28,11 @@ pub enum WalRecord {
         dir: String,
         rec: PublishRec,
     },
+    /// `XLOG_SMGR_TABLE_DIR_GEN`: the publish's generation stamp (written to `dir/WALGEN`).
+    TableDirGen {
+        dir: String,
+        stamp: pgrc_format::wal::WalGen,
+    },
     Install {
         dir: String,
         rec: InstallRec,
@@ -376,6 +381,10 @@ impl WalLog {
                         continue;
                     }
                 },
+                WalRecord::TableDirGen { dir, stamp } => {
+                    plan::write_dir_gen(vfs, &dir, &stamp)?;
+                    (dir, vec![pgrc_format::wal::WALGEN_FILE_NAME.to_string()])
+                }
                 WalRecord::Install { dir, rec } => {
                     plan::apply_install(vfs, &dir, &rec, ApplyMode::Redo)?;
                     (dir, rec.renames.iter().map(|(_, to)| to.clone()).collect())
@@ -493,6 +502,22 @@ impl WalSink for RecordingSink {
             rec: rec.clone(),
         };
         self.logged(rec_, plan::publish_touched(rec), apply)
+    }
+
+    fn publish_gen(
+        &mut self,
+        stamp: pgrc_format::wal::WalGen,
+        apply: Apply<'_>,
+    ) -> WriteResult<()> {
+        let rec_ = WalRecord::TableDirGen {
+            dir: self.dir.clone(),
+            stamp,
+        };
+        self.logged(
+            rec_,
+            vec![pgrc_format::wal::WALGEN_FILE_NAME.to_string()],
+            apply,
+        )
     }
 
     fn install(&mut self, rec: &InstallRec, apply: Apply<'_>) -> WriteResult<()> {

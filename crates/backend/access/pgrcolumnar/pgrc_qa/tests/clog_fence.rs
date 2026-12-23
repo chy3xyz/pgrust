@@ -260,9 +260,9 @@ fn all_uncommitted_is_an_empty_table_and_fully_reclaimed() {
     .expect("recover");
     let after = vfs.list_dir(&fx.dir).expect("listdir");
     for n in &after {
-        assert_eq!(
-            n,
-            pgrc_format::dirlayout::CURRENT_FILE_NAME,
+        assert!(
+            n == pgrc_format::dirlayout::CURRENT_FILE_NAME
+                || n == pgrc_format::wal::WALGEN_FILE_NAME,
             "residue survived full reclaim: {n}"
         );
     }

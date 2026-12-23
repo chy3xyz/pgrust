@@ -173,6 +173,7 @@ fn residue_check(
         .collect();
     let mut allowed: BTreeSet<String> = BTreeSet::new();
     allowed.insert(CURRENT_FILE_NAME.to_string());
+    allowed.insert(pgrc_format::wal::WALGEN_FILE_NAME.to_string());
     if let Some(m) = eff {
         for p in &m.parts {
             allowed.insert(part_file_name(p.part_no));
@@ -214,6 +215,13 @@ fn residue_check(
     for f in &after {
         if !allowed.contains(f) {
             return Err(format!("{label}: residue survived recovery: {f}"));
+        }
+    }
+    if let Some(m) = eff {
+        if m.header.reserved & pgrc_format::manifest::MANIFEST_RESERVED_WALGEN != 0
+            && !after.contains(pgrc_format::wal::WALGEN_FILE_NAME)
+        {
+            return Err(format!("{label}: stamped generation has no WALGEN"));
         }
     }
     Ok(())

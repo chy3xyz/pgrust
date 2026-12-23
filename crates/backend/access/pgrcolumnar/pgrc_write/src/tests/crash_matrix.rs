@@ -83,6 +83,7 @@ fn image(vfs: &mut MemVfs) -> BTreeMap<String, Vec<u8>> {
 fn allowed(gen: u64, name: &str) -> bool {
     let g1 = [
         "CURRENT",
+        "WALGEN",
         "manifest-1.pgrcm",
         "part-0.pgrc",
         "sections-1.pgrcx",
