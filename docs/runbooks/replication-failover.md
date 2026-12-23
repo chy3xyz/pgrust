@@ -81,13 +81,25 @@ reconnect). Live trust 20 ms-delay proxy run (acked rows 500..512, latency p99
 88.3 ms, 10 s soak 237 acked) and TLS/SCRAM 50 ms-delay cert-rotation+proxy run
 (serial 1001->2002, old connection preserved, old CA rejected, old password
 rejected/new accepted, 10 s soak 91 acked, latency p99 152.2 ms) PASS on the
-reused Linux aarch64 artifact; 60 offline tests. Still disposable
-single-host experimental evidence, not production HA/fencing/SLA, real
-multi-host network emulation, long soak, or external PKI/HSM/mTLS credential
-stores.
+reused Linux aarch64 artifact; 60 offline tests. W159 adds
+`--partition-failover` (requires `--partition-proxy`; `--failover-fence-policy
+unfenced|stop`): fresh partition-triggered failover chain with proxy drop
+blocking a sync commit on `SyncRep` (canceled; C cancel completes locally
+without sync ack), old primary local-only rows while unfenced or manually
+SIGSTOPped with `stop`, s1 promoted to TLI2 while old primary stays TLI1,
+acked rows/checksum preserved on promoted and local-only rows excluded,
+inherited `synchronous_standby_names` cleared, old primary wiped and
+rebuilt/rejoined from promoted s1 via official `pg_basebackup`/`pg_verifybackup`
+(async then sync), new sync rows replicated, and second promotion to TLI3
+preserving acked rows/checksum with copied sync names cleared. Live trust,
+TLS/SCRAM+cert-rotation and stop-policy runs PASS (65 offline tests;
+16/18/12 steps); no Rust bug found. Still disposable single-host experimental
+evidence, not production HA/fencing/SLA, real multi-host network emulation,
+long soak, power-loss/fsync, arbitrary chain lengths, or external PKI/HSM/mTLS
+credential stores.
 RPO=0 is the acknowledged-commit safety property under an active synchronous
 configuration; it is **not** a production HA or automatic-failover claim (see
-§6.4 and W140/W142/W148/W150/W156 results in
+§6.4 and W140/W142/W148/W150/W156/W159 results in
 `docs/production/replication-live-results.md`). Re-run the preflight matrix and drills against the
 exact pgrust binary and native PostgreSQL 18 build you deploy and archive the
 JSON reports as the evidence record.
@@ -543,7 +555,14 @@ automatic failover. `--cert-rotation` uses disposable self-signed CA/leaf and
 SCRAM passfile files under the run dir (removed with the run dir unless
 `--keep`); it verifies reload semantics, not an external PKI/HSM or production
 credential store. Credential DDL in the drill suppresses statement logging so
-disposable secrets do not leak into kept debug logs.
+disposable secrets do not leak into kept debug logs. `--partition-failover`
+(requires `--partition-proxy`) adds a fresh partition-triggered failover,
+unfenced split-brain, rebuild/rejoin and second-promotion timeline 1->2->3
+chain; `--failover-fence-policy stop` manually SIGSTOPs the old primary before
+promotion (still a manual drill policy, not automatic fencing). It is
+characterization only: no automatic failover/fencing/quorum manager, and
+canceling a `SyncRep` wait completes the already-flushed commit locally without
+sync ack (those local-only rows are verified absent after rebuild).
 
 The high-load step is bounded (`--load-workers` default 4, max 8;
 `--load-commits` default 25, max 200, total <=1000; timeout `2*--timeout`;

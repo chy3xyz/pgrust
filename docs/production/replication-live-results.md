@@ -1368,6 +1368,147 @@ artifacts and hosted `experimental-live-drills` `sync-rep` dispatch remain
 unverified; pgrust promotion remains gated/experimental. Native PostgreSQL 18
 remains the source of truth.
 
+## W159 — partition-triggered failover, split-brain characterization, rejoin/rebuild chain under sync replication (Linux aarch64)
+
+Date: 2026-12-23 UTC. Scope: disposable single-host experimental drill of
+**partition-triggered failover + split-brain + rejoin/rebuild + second
+promotion** under synchronous replication. No pgrust Rust change/bug was found;
+no Rust files changed. This is **NOT** production HA/fencing/quorum/automatic
+failover evidence; the old primary remains unfenced (or manually SIGSTOPped
+with `--failover-fence-policy stop`, which is still a manual drill policy, not
+fencing). Native PostgreSQL 18 remains the source of truth.
+
+### Script / test / workflow changes
+
+- `scripts/replication/sync_replication_drill.sh` adds `--partition-failover`
+  (requires `--partition-proxy`) and `--failover-fence-policy
+  unfenced|stop` (default `unfenced`). After the existing steps it starts a
+  fresh disposable primary+s1 pair (same ports; TLS/passfile reused when
+  `--tls-scram`/`--cert-rotation` active): s1 streams via the proxy and is
+  sync; acked `synchronous_commit=on` row 800 and `remote_apply` row 801 are
+  verified on both with checksum `2:d68a7d8eb9e27ddb653cfd441aeeb554`.
+  `SIGUSR1` drops the proxy; a sync commit row 802 blocks on `SyncRep` (no
+  silent ack), is canceled with the C warning (characterized correctly: C
+  cancel completes the already-flushed commit locally without sync ack, row
+  802 is local-only), and old primary accepts explicit local-only row 810
+  (and row 811 after promotion when unfenced). s1 is promoted with
+  `pg_promote(true, timeout)` while old primary stays TL1/running (unfenced)
+  or was manually SIGSTOPped first (`stop`); promoted s1 is TL2 with acked
+  rows/checksum preserved, local-only rows `802,810[,811]` absent, copied
+  `synchronous_standby_names='s1'` blocks a commit (row 803 canceled -> local
+  commit per C) until cleared via `ALTER SYSTEM`/reload. Old primary is
+  stopped, its diverged data dir wiped, and rebuilt as a standby from
+  promoted s1 via official `pg_basebackup` + `pg_verifybackup`; it rejoins
+  async (old primary timeout/timeline check), catches up to promoted full
+  checksum `4:801082725adfdc67c85a99d2314efd74` with local-only rows absent,
+  becomes the sync standby `oldp` (`sync_state=sync`), receives new sync rows
+  `820,821,822` (checksum `3:20d04cf83c1b47c7f6cdfb2f55006e2b`), then after
+  killing promoted s1 is promoted to timeline 3 (preserving acked rows
+  `800,801,820,821,822`, checksum
+  `7:5573b3d2dc130a0ae42ac3dcbfae3283`, empty `pg_stat_replication`, local-only
+  rows absent); copied `synchronous_standby_names='s1'` on the rebuilt node
+  blocks row 823 until cleared (row 823 canceled -> local commit per C), then
+  post-promotion rows 824/825 commit. `--tls-scram` verifies the rejoin sync
+  walsender and second-promote client over TLS.
+- Report adds a fail-closed `partition_failover` block; `scripts/ci/
+  experimental_report.py` sync-rep/sync-rep-tls validators and
+  `.github/workflows/experimental-live-drills.yml` sync-rep trust/TLS runs
+  (now with `--partition-proxy --partition-failover`) check it; native run
+  remains without partition-failover. `test_replication_drills.sh` adds 5
+  offline cases (65 total).
+
+### Commands / results (reused W140/W150 Linux aarch64 artifact, official PG18.7 tools, `postgres:18 --network none`)
+
+```sh
+# Offline tests in postgres:18 --network none
+bash scripts/replication/test_replication_drills.sh
+
+# Trust + 20 ms proxy + partition failover + 10 s soak + cascade/chain
+bash /repo/scripts/replication/sync_replication_drill.sh \
+  --pg-bin /usr/lib/postgresql/18/bin --pgrust-bin /art --pgrust-share-dir /art/share \
+  --partition-proxy --proxy-delay-ms 20 --proxy-commits 10 \
+  --partition-failover --soak-seconds 10 --soak-workers 2 \
+  --cascade --promotion-chain --cascade-port 55455 \
+  --primary-port 55452 --replica1-port 55453 --replica2-port 55454 \
+  --work-dir /out/work --timeout 90 --keep \
+  --report /out/evidence/sync-rep-trust-partition-failover-10s.json
+
+# TLS/SCRAM + cert rotation + 50 ms proxy + partition failover + 10 s soak + cascade/chain
+bash /repo/scripts/replication/sync_replication_drill.sh \
+  --pg-bin /usr/lib/postgresql/18/bin --pgrust-bin /art --pgrust-share-dir /art/share \
+  --tls-scram --cert-rotation \
+  --partition-proxy --proxy-delay-ms 50 --proxy-commits 10 \
+  --partition-failover --soak-seconds 10 --soak-workers 2 \
+  --cascade --promotion-chain --cascade-port 55475 \
+  --primary-port 55472 --replica1-port 55473 --replica2-port 55474 \
+  --work-dir /out/work --timeout 90 --keep \
+  --report /out/evidence/sync-rep-tls-partition-failover-10s.json
+
+# Stop-policy variant (manual SIGSTOP before promote; no cascade/chain; soak off)
+bash /repo/scripts/replication/sync_replication_drill.sh \
+  --pg-bin /usr/lib/postgresql/18/bin --pgrust-bin /art --pgrust-share-dir /art/share \
+  --partition-proxy --proxy-delay-ms 20 --proxy-commits 5 \
+  --partition-failover --failover-fence-policy stop \
+  --soak-seconds 0 --load-workers 2 --load-commits 5 \
+  --primary-port 55482 --replica1-port 55483 --replica2-port 55484 \
+  --proxy-port 55486 --work-dir /out/work --timeout 90 --keep \
+  --report /out/evidence/sync-rep-trust-partition-failover-stop-policy.json
+```
+
+Evidence: `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w159-syncrep/`
+(`evidence/`, `logs/`, `README.md`). Reused artifact `bin/postgres` SHA-256
+`6c3e8077fe7f5a5dba000f1b99c91467a40e12e25a6ac102dadc09e2f63094c7`;
+containers ran `--user postgres --network none`, tmpfs `/tmp`, repo/artifact
+read-only, `/out` writable; all containers/run dirs cleaned.
+
+| Run | Result | Evidence |
+|---|---|---|
+| Offline tests in `postgres:18 --network none` | PASS 65/65 (+5) | `logs/offline-tests.log` |
+| Trust + proxy + partition failover + 10 s soak + cascade/chain | PASS exit 0, 16 steps | `evidence/sync-rep-trust-partition-failover-10s.json`, `logs/trust-partition-failover.log`, `logs/trust-run/` |
+| TLS/SCRAM + cert rotation + proxy + partition failover + 10 s soak + cascade/chain | PASS exit 0, 18 steps | `evidence/sync-rep-tls-partition-failover-10s.json`, `logs/tls-partition-failover.log`, `logs/tls-run/` |
+| Stop policy (`--failover-fence-policy stop`) | PASS exit 0, 12 steps | `evidence/sync-rep-trust-partition-failover-stop-policy.json`, `logs/trust-partition-failover-stop-policy.log`, `logs/stop-run/` |
+| `experimental_report.py` sync-rep / sync-rep-tls on all reports | PASS | `logs/experimental-report-*.log` |
+
+Partition-failover highlights (trust/unfenced; TLS identical chain plus
+TLSv1.3 rejoin walsender and second-promote client; stop policy has
+`old_primary_stopped_before_promotion=true`, `old_primary_writable_after_promote=false`,
+local-only rows `802,810`):
+
+- Proxy drop blocked row 802 sync commit on `SyncRep` until canceled; C cancel
+  warning emitted and row 802 completed **locally without sync ack**; old
+  primary accepted local-only rows 810 (during partition) and 811 (after
+  promotion, unfenced). `automatic_failover=false`, `automatic_fencing=false`.
+- Promoted s1 moved TLI `1 -> 2` while unfenced old primary stayed TLI 1
+  (`timeline_diverged=true`); acked rows `800,801` checksum
+  `2:d68a7d8eb9e27ddb653cfd441aeeb554` preserved on promoted; local-only rows
+  `802,810,811` absent there. Copied `synchronous_standby_names='s1'` blocked
+  row 803 on `SyncRep` until cleared (canceled -> local commit characterized).
+- Rebuild from promoted s1 via official `pg_basebackup` + `pg_verifybackup`
+  (old data dir wiped); rejoin async (`sync_priority=0`, `sync_state=async`,
+  `received_tli=2`), local-only rows `802,810,811` excluded, full checksum
+  `4:801082725adfdc67c85a99d2314efd74` matched; became sync standby with
+  post-rejoin sync rows `820,821,822` checksum
+  `3:20d04cf83c1b47c7f6cdfb2f55006e2b`.
+- Second promotion `2 -> 3` preserved acked rows `800,801,820,821,822`
+  checksum `7:5573b3d2dc130a0ae42ac3dcbfae3283`, empty
+  `pg_stat_replication`, local-only rows absent; copied sync names blocked row
+  823 until cleared (canceled -> local commit characterized), then post-promote
+  rows 824/825 committed. TLS run: cert rotation still PASS, fresh phase role
+  and passfile reused, rejoin walsender `TLSv1.3`, second-promote client
+  `TLSv1.3`, no secret leak.
+
+**Remaining gaps after W159.** Still disposable single-host experimental
+safety/semantics evidence, **not** production HA/failover/SLA: no automatic
+fencing/quorum manager/leader election/automatic failover (manual `stop`
+policy only); no hours/24-72h soak; no true power-loss/fsync/pg_control or
+disk fault injection; no real multi-host network/netem/cross-host latency
+(proxy is localhost deterministic TCP fault injection); no external
+PKI/HSM/mTLS client-certificate auth or credential-store integration; no
+arbitrary-length promotion chains beyond TLI3; x86_64/release/full-feature
+artifacts and hosted `experimental-live-drills` `sync-rep` dispatch remain
+unverified; pgrust promotion remains gated/experimental. Native PostgreSQL 18
+remains the source of truth.
+
 ## Related documents
 
 - `docs/runbooks/replication-failover.md`

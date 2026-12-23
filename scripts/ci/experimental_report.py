@@ -252,6 +252,55 @@ def require_sync_report(report, label):
         if label.endswith("TLS/SCRAM"):
             check(proxy.get("tls_through_proxy") is True, "sync-rep-tls must verify TLS through proxy")
             check(proxy.get("walsender_ssl") is True, "sync-rep-tls must observe TLS walsender through proxy")
+    pf = report.get("partition_failover", {})
+    if pf.get("enabled") is True:
+        step = step_by_name(report, "partition_failover")
+        check(step.get("status") == "PASS", "%s partition_failover step must be PASS" % label)
+        check(pf.get("fence_policy") in ("unfenced", "stop"), "%s partition failover fence_policy must be unfenced/stop, got %r" % (label, pf.get("fence_policy")))
+        check(pf.get("automatic_failover") is False, "%s partition failover must not claim automatic failover" % label)
+        check(pf.get("automatic_fencing") is False, "%s partition failover must not claim automatic fencing" % label)
+        check(pf.get("old_primary_writable_while_partitioned") is True, "%s old primary must accept local-only commit during partition" % label)
+        if pf.get("fence_policy") == "stop":
+            check(pf.get("old_primary_stopped_before_promotion") is True, "%s stop policy must record manual SIGSTOP before promotion" % label)
+        if pf.get("fence_policy") == "unfenced":
+            check(pf.get("old_primary_writable_after_promote") is True, "%s unfenced old primary must record post-promotion local write" % label)
+        check(pf.get("blocked_wait_event") == "SyncRep", "%s partition-failover blocked commit wait event must be SyncRep" % label)
+        check(pf.get("blocked_canceled") is True, "%s partition-failover blocked commit must be canceled without silent ack" % label)
+        check(pf.get("blocked_local_commit_after_cancel") is True, "%s canceled SyncRep wait must characterize local commit without sync ack" % label)
+        check(pf.get("old_primary_timeline") == 1, "%s partition-failover old primary must stay on timeline 1" % label)
+        check((pf.get("promoted_timeline") or 0) == 2, "%s partition-failover promoted timeline must be 2" % label)
+        check(pf.get("timeline_diverged") is True, "%s partition-failover timelines must diverge" % label)
+        check(pf.get("acked_rows") == "800,801", "%s partition-failover acked rows must be 800,801, got %r" % (label, pf.get("acked_rows")))
+        check(bool(pf.get("acked_checksum")), "%s partition-failover must record acked checksum" % label)
+        check(pf.get("promoted_acked_ok") is True, "%s promoted node must preserve acked rows/checksum" % label)
+        check(bool(pf.get("local_only_rows")), "%s partition-failover must record old-primary local-only rows" % label)
+        check(pf.get("local_only_absent_on_promoted") is True, "%s local-only rows must be absent on promoted node" % label)
+        check(pf.get("copied_sync_names") == "s1", "%s promoted node must inherit copied sync names=s1" % label)
+        check(pf.get("copied_sync_blocked") is True, "%s copied sync names on promoted node must block until cleared" % label)
+        check(pf.get("copied_sync_cleared") is True, "%s copied sync names on promoted node must be cleared" % label)
+        check(pf.get("copied_sync_local_commit_after_cancel") is True, "%s canceled copied-sync wait must be characterized as local commit" % label)
+        check(pf.get("rebuild_basebackup") is True and pf.get("rebuild_verifybackup") is True, "%s old primary rebuild must use pg_basebackup + pg_verifybackup" % label)
+        check(pf.get("rejoin_async_state") == "async", "%s rebuilt old primary must first rejoin async" % label)
+        check(pf.get("rejoin_timeline_replaced") is True, "%s rebuilt old primary must receive promoted timeline" % label)
+        check(pf.get("rejoin_caught_up") is True, "%s rebuilt old primary must catch up" % label)
+        check(bool(pf.get("rejoin_checksum")), "%s rebuild must record full-table checksum" % label)
+        check(pf.get("rejoin_sync_state") == "sync", "%s rebuilt old primary must become sync standby" % label)
+        check(pf.get("rejoin_sync_rows") == "820,821,822", "%s post-rejoin sync rows must be 820,821,822, got %r" % (label, pf.get("rejoin_sync_rows")))
+        check(bool(pf.get("rejoin_sync_checksum")), "%s post-rejoin sync rows checksum must be recorded" % label)
+        check((pf.get("second_promotion_timeline") or 0) == 3, "%s second promotion timeline must be 3, got %r" % (label, pf.get("second_promotion_timeline")))
+        check(pf.get("second_acked_rows") == "800,801,820,821,822", "%s second promotion acked rows mismatch: %r" % (label, pf.get("second_acked_rows")))
+        check(pf.get("second_promoted_acked_ok") is True, "%s second promotion must preserve acked rows" % label)
+        check(bool(pf.get("second_promoted_checksum")), "%s second promotion must preserve full checksum" % label)
+        check((pf.get("second_post_promote_rows") or 0) >= 1, "%s second promoted node must commit post-promotion rows" % label)
+        check(pf.get("second_local_only_absent") is True, "%s second promoted node must not contain local-only rows" % label)
+        if pf.get("second_copied_sync_names"):
+            check(pf.get("second_copied_sync_blocked") is True, "%s second copied sync names must block until cleared" % label)
+            check(pf.get("second_copied_sync_cleared") is True, "%s second copied sync names must be cleared" % label)
+            check(pf.get("second_copied_sync_local_commit_after_cancel") is True, "%s second canceled copied-sync wait must be characterized as local commit" % label)
+        if label.endswith("TLS/SCRAM"):
+            check(pf.get("rejoin_walsender_ssl") is True, "sync-rep-tls partition failover must observe TLS rejoin walsender")
+            check(bool(pf.get("rejoin_catchup_tls_version")), "sync-rep-tls partition failover must record rejoin TLS version")
+            check(bool(pf.get("second_promote_post_tls_version")), "sync-rep-tls partition failover must record second-promote client TLS version")
     rotation = report.get("cert_rotation", {})
     if rotation.get("enabled") is True:
         step = step_by_name(report, "tls_cert_rotation")
@@ -330,6 +379,22 @@ def render_sync_rep(report, path):
                  proxy.get("latency_ms_min"), proxy.get("latency_ms_avg"),
                  proxy.get("latency_ms_p50"), proxy.get("latency_ms_p95"),
                  proxy.get("latency_ms_p99"), proxy.get("latency_ms_max")))
+    pf = report.get("partition_failover", {})
+    if pf.get("enabled") is True:
+        print("- Partition failover (experimental split-brain/rejoin characterization): policy=%s automatic_failover=%s automatic_fencing=%s; blocked_wait=%s canceled_without_ack=%s; old TLI%s vs promoted TLI%s diverged=%s; acked_rows=%s checksum=%s preserved=%s; local_only_rows=%s absent_on_promoted=%s; copied_sync_names=%s blocked=%s cleared=%s; rebuild basebackup=%s verify=%s; rejoin async=%s sync=%s timeline_replaced=%s caught_up=%s full_checksum=%s; post-rejoin sync_rows=%s checksum=%s; second_promotion TLI%s acked_rows=%s acked_ok=%s checksum=%s post_rows=%s local_only_absent=%s."
+              % (pf.get("fence_policy"), pf.get("automatic_failover"), pf.get("automatic_fencing"),
+                 pf.get("blocked_wait_event"), pf.get("blocked_canceled"),
+                 pf.get("old_primary_timeline"), pf.get("promoted_timeline"), pf.get("timeline_diverged"),
+                 pf.get("acked_rows"), pf.get("acked_checksum"), pf.get("promoted_acked_ok"),
+                 pf.get("local_only_rows"), pf.get("local_only_absent_on_promoted"),
+                 pf.get("copied_sync_names"), pf.get("copied_sync_blocked"), pf.get("copied_sync_cleared"),
+                 pf.get("rebuild_basebackup"), pf.get("rebuild_verifybackup"),
+                 pf.get("rejoin_async_state"), pf.get("rejoin_sync_state"),
+                 pf.get("rejoin_timeline_replaced"), pf.get("rejoin_caught_up"), pf.get("rejoin_checksum"),
+                 pf.get("rejoin_sync_rows"), pf.get("rejoin_sync_checksum"),
+                 pf.get("second_promotion_timeline"), pf.get("second_acked_rows"),
+                 pf.get("second_promoted_acked_ok"), pf.get("second_promoted_checksum"),
+                 pf.get("second_post_promote_rows"), pf.get("second_local_only_absent")))
     rotation = report.get("cert_rotation", {})
     if rotation.get("enabled") is True:
         print("- Cert rotation: serial %s->%s, not_after %s->%s, old_connection_preserved=%s old_ca_rejected=%s standbys_reloaded=%s walsender_reconnected=%s credential_rotated=%s old_password_rejected=%s new_password_accepted=%s rows=%s secret_leak=%s."
@@ -389,6 +454,24 @@ def render_sync_rep_tls(report, path):
                  proxy.get("latency_ms_min"), proxy.get("latency_ms_avg"),
                  proxy.get("latency_ms_p50"), proxy.get("latency_ms_p95"),
                  proxy.get("latency_ms_p99"), proxy.get("latency_ms_max")))
+    pf = report.get("partition_failover", {})
+    if pf.get("enabled") is True:
+        print("- Partition failover (experimental split-brain/rejoin characterization): policy=%s automatic_failover=%s automatic_fencing=%s; blocked_wait=%s canceled_without_ack=%s; old TLI%s vs promoted TLI%s diverged=%s; acked_rows=%s checksum=%s preserved=%s; local_only_rows=%s absent_on_promoted=%s; copied_sync_names=%s blocked=%s cleared=%s; rebuild basebackup=%s verify=%s; rejoin async=%s sync=%s timeline_replaced=%s caught_up=%s full_checksum=%s; post-rejoin sync_rows=%s checksum=%s; second_promotion TLI%s acked_rows=%s acked_ok=%s checksum=%s post_rows=%s local_only_absent=%s; rejoin_walsender_ssl=%s rejoin_tls=%s second_promote_tls=%s."
+              % (pf.get("fence_policy"), pf.get("automatic_failover"), pf.get("automatic_fencing"),
+                 pf.get("blocked_wait_event"), pf.get("blocked_canceled"),
+                 pf.get("old_primary_timeline"), pf.get("promoted_timeline"), pf.get("timeline_diverged"),
+                 pf.get("acked_rows"), pf.get("acked_checksum"), pf.get("promoted_acked_ok"),
+                 pf.get("local_only_rows"), pf.get("local_only_absent_on_promoted"),
+                 pf.get("copied_sync_names"), pf.get("copied_sync_blocked"), pf.get("copied_sync_cleared"),
+                 pf.get("rebuild_basebackup"), pf.get("rebuild_verifybackup"),
+                 pf.get("rejoin_async_state"), pf.get("rejoin_sync_state"),
+                 pf.get("rejoin_timeline_replaced"), pf.get("rejoin_caught_up"), pf.get("rejoin_checksum"),
+                 pf.get("rejoin_sync_rows"), pf.get("rejoin_sync_checksum"),
+                 pf.get("second_promotion_timeline"), pf.get("second_acked_rows"),
+                 pf.get("second_promoted_acked_ok"), pf.get("second_promoted_checksum"),
+                 pf.get("second_post_promote_rows"), pf.get("second_local_only_absent"),
+                 pf.get("rejoin_walsender_ssl"), pf.get("rejoin_catchup_tls_version"),
+                 pf.get("second_promote_post_tls_version")))
     rotation = report.get("cert_rotation", {})
     if rotation.get("enabled") is True:
         print("- Cert rotation: serial %s->%s, not_after %s->%s, old_connection_preserved=%s old_ca_rejected=%s standbys_reloaded=%s walsender_reconnected=%s credential_rotated=%s old_password_rejected=%s new_password_accepted=%s rows=%s secret_leak=%s."

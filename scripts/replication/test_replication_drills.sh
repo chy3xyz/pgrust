@@ -522,6 +522,54 @@ else
     not_ok "sync_replication_drill proxy/cascade collision rejection"
 fi
 
+if grep -q -- '--partition-failover' <<< "$(bash "$SYNCREP" --help)" \
+    && grep -q -- '--failover-fence-policy' <<< "$(bash "$SYNCREP" --help)"; then
+    ok "sync_replication_drill --help documents --partition-failover/--failover-fence-policy"
+else
+    not_ok "sync_replication_drill --help partition failover options"
+fi
+
+if run_expect 0 "sync_replication --check --partition-proxy --partition-failover" bash "$SYNCREP" --check \
+    --pg-bin "$PG_BIN" --pgrust-bin "$PGRUST_BIN" --pgrust-share-dir "$PGRUST_BIN/share" \
+    --partition-proxy --partition-failover --proxy-port 55761 --proxy-delay-ms 20 --proxy-commits 5 \
+    --primary-port 55762 --replica1-port 55763 --replica2-port 55764 \
+    --work-dir "$WORK" \
+    && grep -q 'partition_failover: enabled fence_policy=unfenced requires_partition_proxy=1 rebuild_sync_rejoin=1 second_promotion_timeline=3' "$OUT" \
+    && grep -q 'cross-flavor-standby partition-proxy partition-failover' "$OUT"; then
+    ok "sync_replication_drill --check plans partition failover scenario (no server)"
+else
+    not_ok "sync_replication_drill --check --partition-proxy --partition-failover" "$(cat "$ERR")"
+fi
+
+if run_expect 0 "sync_replication --check --failover-fence-policy stop" bash "$SYNCREP" --check \
+    --pg-bin "$PG_BIN" --pgrust-bin "$PGRUST_BIN" --pgrust-share-dir "$PGRUST_BIN/share" \
+    --partition-proxy --partition-failover --failover-fence-policy stop \
+    --work-dir "$WORK" \
+    && grep -q 'partition_failover: enabled fence_policy=stop' "$OUT"; then
+    ok "sync_replication_drill --check plans failover fence policy stop"
+else
+    not_ok "sync_replication_drill --check --failover-fence-policy stop" "$(cat "$ERR")"
+fi
+
+if run_expect 2 "sync_replication partition-failover requires proxy" bash "$SYNCREP" --check \
+    --pg-bin "$PG_BIN" --pgrust-bin "$PGRUST_BIN" --pgrust-share-dir "$PGRUST_BIN/share" \
+    --partition-failover --work-dir "$WORK" \
+    && grep -q -- '--partition-failover requires --partition-proxy' "$ERR"; then
+    ok "sync_replication_drill rejects --partition-failover without --partition-proxy"
+else
+    not_ok "sync_replication_drill partition-failover gating"
+fi
+
+if run_expect 2 "sync_replication bad failover fence policy rejected" bash "$SYNCREP" --check \
+    --pg-bin "$PG_BIN" --pgrust-bin "$PGRUST_BIN" --pgrust-share-dir "$PGRUST_BIN/share" \
+    --partition-proxy --partition-failover --failover-fence-policy bogus \
+    --work-dir "$WORK" \
+    && grep -q -- '--failover-fence-policy must be unfenced or stop' "$ERR"; then
+    ok "sync_replication_drill validates --failover-fence-policy"
+else
+    not_ok "sync_replication_drill --failover-fence-policy validation"
+fi
+
 if run_expect 0 "partition proxy syntax check" perl -c "$PROXY_SCRIPT"; then
     ok "tcp_partition_proxy.pl compiles under perl"
 else

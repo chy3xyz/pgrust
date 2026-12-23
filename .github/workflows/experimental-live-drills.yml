@@ -21,7 +21,9 @@ name: Experimental live pgrust drills
 #     bounded sustained soak with p50/p95/p99 and standby pause/restart faults;
 #     W150: --cascade primary->s1->s3 cascading walsender async-only boundary
 #     and --promotion-chain rebuild from promoted timeline 2 -> promote to
-#     timeline 3 with copied sync-config reset)
+#     timeline 3 with copied sync-config reset; W159: --partition-proxy and
+#     --partition-failover partition-triggered failover/split-brain/rejoin/
+#     rebuild chain on trust+TLS paths)
 #   - split-brain: experimental HA split-brain/fencing characterization with
 #     scripts/replication/ha_splitbrain_drill.sh --experimental-split-brain
 #     (W127)
@@ -66,7 +68,7 @@ on:
         default: true
         type: boolean
       sync_rep:
-        description: "Run synchronous replication live drill (trust + TLS/SCRAM + native standby, 2PC, high-load, bounded soak, cascade, promotion chain)"
+        description: "Run synchronous replication live drill (trust + TLS/SCRAM + native standby, 2PC, high-load, bounded soak, cascade, promotion chain, partition failover)"
         required: false
         default: true
         type: boolean
@@ -582,6 +584,8 @@ jobs:
             --pg-bin /usr/lib/postgresql/18/bin \
             --pgrust-bin /art \
             --pgrust-share-dir /art/share \
+            --partition-proxy --proxy-delay-ms 20 --proxy-commits 10 \
+            --partition-failover \
             --cascade --promotion-chain --cascade-port 55455 \
             --primary-port 55452 \
             --replica1-port 55453 \
@@ -640,6 +644,7 @@ jobs:
             --pgrust-share-dir /art/share \
             --tls-scram --cert-rotation \
             --partition-proxy --proxy-delay-ms 20 --proxy-commits 10 \
+            --partition-failover \
             --cascade --promotion-chain --cascade-port 55475 \
             --primary-port 55472 \
             --replica1-port 55473 \
@@ -828,6 +833,40 @@ jobs:
               if label == "tls":
                   assert chain.get("walsender_ssl") is True, label
                   assert chain.get("post_promote_ssl_version"), label
+              pf = report.get("partition_failover", {})
+              if label in ("trust", "tls"):
+                  assert pf.get("enabled") is True, label
+                  assert pf.get("fence_policy") == "unfenced", label
+                  assert pf.get("automatic_failover") is False, label
+                  assert pf.get("automatic_fencing") is False, label
+                  assert pf.get("blocked_wait_event") == "SyncRep", label
+                  assert pf.get("blocked_canceled") is True, label
+                  assert pf.get("blocked_local_commit_after_cancel") is True, label
+                  assert pf.get("old_primary_timeline") == 1, label
+                  assert pf.get("promoted_timeline") == 2, label
+                  assert pf.get("timeline_diverged") is True, label
+                  assert pf.get("acked_rows") == "800,801", label
+                  assert pf.get("promoted_acked_ok") is True, label
+                  assert pf.get("local_only_rows") == "802,810,811", label
+                  assert pf.get("local_only_absent_on_promoted") is True, label
+                  assert pf.get("copied_sync_blocked") is True, label
+                  assert pf.get("copied_sync_cleared") is True, label
+                  assert pf.get("rebuild_basebackup") is True and pf.get("rebuild_verifybackup") is True, label
+                  assert pf.get("rejoin_async_state") == "async", label
+                  assert pf.get("rejoin_timeline_replaced") is True and pf.get("rejoin_caught_up") is True, label
+                  assert pf.get("rejoin_sync_state") == "sync", label
+                  assert pf.get("rejoin_sync_rows") == "820,821,822", label
+                  assert pf.get("second_promotion_timeline") == 3, label
+                  assert pf.get("second_acked_rows") == "800,801,820,821,822", label
+                  assert pf.get("second_promoted_acked_ok") is True, label
+                  assert pf.get("second_post_promote_rows") == 2, label
+                  assert pf.get("second_local_only_absent") is True, label
+                  if label == "tls":
+                      assert pf.get("rejoin_walsender_ssl") is True, label
+                      assert pf.get("rejoin_catchup_tls_version"), label
+                      assert pf.get("second_promote_post_tls_version"), label
+              else:
+                  assert pf.get("enabled") is False, label
               extra = ""
               if label == "tls":
                   proxy = report.get("partition_proxy", {})

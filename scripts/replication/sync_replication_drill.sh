@@ -82,6 +82,22 @@
 #      new one; logs are checked for secret leakage. This is disposable
 #      self-signed CA/leaf rotation, not an external PKI/HSM/credential-store
 #      integration.
+#  16. --partition-failover (requires --partition-proxy; optional
+#      --failover-fence-policy unfenced|stop): fresh disposable split-brain/
+#      rejoin chain. Streams s1 through the proxy, writes/verifies acked sync
+#      rows, then drops the proxy so a sync commit blocks on SyncRep (canceled
+#      with no silent ack) while the old primary accepts a local-only row.
+#      Promotes s1 via pg_promote while the old primary is still running (or
+#      manually SIGSTOP-fenced with policy=stop), verifies diverged timelines
+#      old TLI1 vs promoted TLI2, acked rows/checksum preserved on promoted,
+#      local-only rows absent there, clears inherited synchronous_standby_names
+#      on promoted (blocked SyncRep commit until cleared), and rebuilds/rejoins
+#      the old primary as a fresh standby from promoted s1 via official
+#      pg_basebackup/pg_verifybackup (diverged local-only data wiped; timeline
+#      replaced; async then synchronous catch-up), then writes new sync rows
+#      and promotes the rebuilt node to timeline 3 preserving all acked rows.
+#      Unfenced split-brain is characterized, not resolved; no automatic
+#      failover/fencing/quorum claim.
 #
 # This is disposable-artifact validation of the synchronous-commit safety
 # property (an acknowledged commit has been flushed/applied by the synced
@@ -133,6 +149,19 @@
 #                            cert+key, reload and verify new serial/fingerprint/
 #                            not_after, old sessions, walsender reconnect, and
 #                            SCRAM password/passfile rotation.
+#   --partition-failover     Requires --partition-proxy: add a fresh
+#                            partition-triggered failover/split-brain/rejoin
+#                            chain (old primary TLI1 vs promoted s1 TLI2,
+#                            acked sync rows preserved, local-only row absent
+#                            on promoted, clear inherited sync names, rebuild
+#                            old primary from promoted s1 via pg_basebackup,
+#                            async then sync rejoin, second promotion TLI3).
+#   --failover-fence-policy POLICY
+#                            Old-primary policy for --partition-failover:
+#                            unfenced (default; stays running/writable during
+#                            promotion, documenting split-brain) or stop
+#                            (manually SIGSTOP old primary before promotion;
+#                            a manual policy, not automatic fencing).
 #   --keep                   Keep the run directory on exit.
 #   --check                  Validate tools/versions/ports/work dir and print
 #                            the planned scenarios; start no server, write
@@ -328,6 +357,54 @@ CHAIN_POST_PROMOTE_ROWS=0
 CHAIN_POST_PROMOTE_SSL_VERSION=""
 CHAIN_WALSENDER_SSL=0
 
+PARTITION_FAILOVER=0
+FAILOVER_FENCE_POLICY=${REPL_FAILOVER_FENCE_POLICY:-unfenced}
+PARTITION_FAILOVER_ENABLED=0
+TLS_CURRENT_PASSWORD=""
+PF_FENCE_POLICY_ACTIVE=""
+PF_OLD_PRIMARY_WRITABLE_WHILE_PARTITIONED=0
+PF_OLD_PRIMARY_STOPPED_BEFORE_PROMOTION=0
+PF_OLD_PRIMARY_WRITABLE_AFTER_PROMOTE=0
+PF_LOCAL_ONLY_ROWS=""
+PF_BLOCKED_WAIT_EVENT=""
+PF_BLOCKED_CANCELED=0
+PF_BLOCKED_LOCAL_COMMIT=0
+PF_OLD_PRIMARY_TIMELINE=0
+PF_PROMOTED_TIMELINE=0
+PF_TIMELINE_DIVERGED=0
+PF_ACKED_ROWS=""
+PF_ACKED_CHECKSUM=""
+PF_PROMOTED_ACKED_OK=0
+PF_LOCAL_ONLY_ABSENT_ON_PROMOTED=0
+PF_COPIED_SYNC_NAMES=""
+PF_COPIED_SYNC_BLOCKED=0
+PF_COPIED_SYNC_CLEARED=0
+PF_COPIED_SYNC_LOCAL_COMMIT=0
+PF_REBUILD_BASEBACKUP=0
+PF_REBUILD_VERIFYBACKUP=0
+PF_REJOIN_ASYNC_STATE=""
+PF_REJOIN_TIMELINE_REPLACED=0
+PF_REJOIN_CAUGHT_UP=0
+PF_REJOIN_CHECKSUM=""
+PF_REJOIN_SYNC_STATE=""
+PF_REJOIN_SYNC_ROWS=""
+PF_REJOIN_SYNC_CHECKSUM=""
+PF_REJOIN_WALSENDER_SSL=0
+PF_REJOIN_CATCHUP_TLS_VERSION=""
+PF_SECOND_PROMOTION_TIMELINE=0
+PF_SECOND_ACKED_ROWS=""
+PF_SECOND_PROMOTED_ACKED_OK=0
+PF_SECOND_PROMOTED_CHECKSUM=""
+PF_SECOND_POST_PROMOTE_ROWS=0
+PF_SECOND_LOCAL_ONLY_ABSENT=0
+PF_SECOND_COPIED_SYNC_NAMES=""
+PF_SECOND_COPIED_SYNC_BLOCKED=0
+PF_SECOND_COPIED_SYNC_CLEARED=0
+PF_SECOND_COPIED_SYNC_LOCAL_COMMIT=0
+PF_SECOND_PROMOTE_POST_TLS_VERSION=""
+PF_AUTOMATIC_FAILOVER=0
+PF_AUTOMATIC_FENCING=0
+
 PG_PSQL=""
 PG_BASEBACKUP=""
 PG_VERIFYBACKUP=""
@@ -420,6 +497,21 @@ Options:
                            pg_reload_conf/SIGHUP, verify new serial/fingerprint/
                            not_after, old established sessions, walsender
                            reconnect, and SCRAM password/passfile rotation.
+  --partition-failover     Requires --partition-proxy: add a fresh
+                           partition-triggered failover/split-brain/rejoin
+                           chain: acked sync rows preserved on promoted TLI2,
+                           local-only old-primary rows excluded, inherited
+                           sync names cleared, old primary rebuilt from
+                           promoted s1 via official pg_basebackup, async then
+                           sync rejoin, new sync rows, and second promotion
+                           to timeline 3. Unfenced old-primary split-brain is
+                           characterized, not resolved (no automatic
+                           failover/fencing claim).
+  --failover-fence-policy POLICY
+                           Old-primary policy for --partition-failover:
+                           unfenced (default; remains running/writable during
+                           promotion) or stop (manually SIGSTOP before
+                           promotion; manual policy, not automatic fencing).
   --keep                   Keep the disposable run directory on exit.
   --check                  Validate tools/versions/ports/work dir and print
                            the planned scenarios without starting a server or
@@ -660,6 +752,19 @@ while [ $# -gt 0 ]; do
             CERT_ROTATION=1
             shift
             ;;
+        --partition-failover)
+            PARTITION_FAILOVER=1
+            shift
+            ;;
+        --failover-fence-policy)
+            need_value "$1" "$#"
+            FAILOVER_FENCE_POLICY=$2
+            shift 2
+            ;;
+        --failover-fence-policy=*)
+            FAILOVER_FENCE_POLICY=${1#*=}
+            shift
+            ;;
         --keep)
             KEEP=1
             shift
@@ -735,6 +840,13 @@ fi
 if [ "$CERT_ROTATION" -eq 1 ] && [ "$TLS_SCRAM" -ne 1 ]; then
     usage_error "--cert-rotation requires --tls-scram"
 fi
+if [ "$PARTITION_FAILOVER" -eq 1 ] && [ "$PARTITION_PROXY" -ne 1 ]; then
+    usage_error "--partition-failover requires --partition-proxy"
+fi
+case "$FAILOVER_FENCE_POLICY" in
+    unfenced|stop) ;;
+    *) usage_error "--failover-fence-policy must be unfenced or stop" ;;
+esac
 case "$PROXY_DELAY_MS" in
     ''|*[!0-9]*) usage_error "--proxy-delay-ms must be an integer" ;;
 esac
@@ -927,6 +1039,11 @@ if [ "$CHECK_ONLY" -eq 1 ]; then
     else
         printf 'partition_proxy: disabled\n'
     fi
+    if [ "$PARTITION_FAILOVER" -eq 1 ]; then
+        printf 'partition_failover: enabled fence_policy=%s requires_partition_proxy=1 rebuild_sync_rejoin=1 second_promotion_timeline=3\n' "$FAILOVER_FENCE_POLICY"
+    else
+        printf 'partition_failover: disabled\n'
+    fi
     if [ "$CERT_ROTATION" -eq 1 ]; then
         printf 'cert_rotation: enabled ca_leaf_rotation=reload scram_password_passfile_rotation=reload\n'
     else
@@ -934,6 +1051,7 @@ if [ "$CHECK_ONLY" -eq 1 ]; then
     fi
     scenarios='config-validation priority-first-takeover quorum-any1-any2 remote-apply-replay-pause cancel-wait dead-standby promotion-rpo0 promoted-sync-reset tls-scram twophase-sync high-load-latency soak-sync-faults cross-flavor-standby'
     if [ "$PARTITION_PROXY" -eq 1 ]; then scenarios="$scenarios partition-proxy"; fi
+    if [ "$PARTITION_FAILOVER" -eq 1 ]; then scenarios="$scenarios partition-failover"; fi
     if [ "$CERT_ROTATION" -eq 1 ]; then scenarios="$scenarios tls-cert-rotation"; fi
     if [ "$CASCADE" -eq 1 ]; then scenarios="$scenarios cascade-sync"; fi
     if [ "$PROMOTION_CHAIN" -eq 1 ]; then scenarios="$scenarios promotion-chain"; fi
@@ -1138,6 +1256,9 @@ fi
 if [ "$PARTITION_PROXY" -eq 1 ]; then
     info "partition proxy: s1 upstream 127.0.0.1:$PROXY_PORT -> 127.0.0.1:$PRIMARY_PORT delay=${PROXY_DELAY_MS}ms/direction (perl core TCP proxy; no kernel privileges)"
 fi
+if [ "$PARTITION_FAILOVER" -eq 1 ]; then
+    info "partition failover: fresh split-brain/rejoin phase fence_policy=$FAILOVER_FENCE_POLICY (unfenced split-brain characterization; no automatic failover/fencing)"
+fi
 if [ "$CERT_ROTATION" -eq 1 ]; then
     info "cert rotation: disposable CA/leaf + SCRAM passfile rotation via pg_reload_conf/SIGHUP"
 fi
@@ -1178,6 +1299,7 @@ if [ "$TLS_SCRAM" -eq 1 ]; then
         die "openssl failed to generate disposable TLS server certificate"
     fi
     TLS_PASSWORD=$("$OPENSSL_BIN" rand -hex 16) || die "cannot generate disposable TLS/SCRAM password"
+    TLS_CURRENT_PASSWORD=$TLS_PASSWORD
     if [ "$CERT_ROTATION" -eq 1 ]; then
         TLS_OLD_PASSWORD=$TLS_PASSWORD
     fi
@@ -1467,6 +1589,35 @@ write_report() {
             "$PROXY_LATENCY_AVG_MS" "$PROXY_LATENCY_P50_MS" "$PROXY_LATENCY_P95_MS" \
             "$PROXY_LATENCY_P99_MS" "$PROXY_LATENCY_MAX_MS" "$PROXY_MAX_AVG_MS" \
             "$(json_escape "$PROXY_LATENCY_SUM")"
+        printf '  "partition_failover": {"enabled": %s, "fence_policy": "%s", "automatic_failover": %s, "automatic_fencing": %s, "old_primary_writable_while_partitioned": %s, "old_primary_stopped_before_promotion": %s, "old_primary_writable_after_promote": %s, "local_only_rows": "%s", "blocked_wait_event": "%s", "blocked_canceled": %s, "blocked_local_commit_after_cancel": %s, "old_primary_timeline": %s, "promoted_timeline": %s, "timeline_diverged": %s, "acked_rows": "%s", "acked_checksum": "%s", "promoted_acked_ok": %s, "local_only_absent_on_promoted": %s, "copied_sync_names": "%s", "copied_sync_blocked": %s, "copied_sync_cleared": %s, "copied_sync_local_commit_after_cancel": %s, "rebuild_basebackup": %s, "rebuild_verifybackup": %s, "rejoin_async_state": "%s", "rejoin_timeline_replaced": %s, "rejoin_caught_up": %s, "rejoin_checksum": "%s", "rejoin_sync_state": "%s", "rejoin_sync_rows": "%s", "rejoin_sync_checksum": "%s", "rejoin_walsender_ssl": %s, "rejoin_catchup_tls_version": "%s", "second_promotion_timeline": %s, "second_acked_rows": "%s", "second_promoted_acked_ok": %s, "second_promoted_checksum": "%s", "second_post_promote_rows": %s, "second_local_only_absent": %s, "second_copied_sync_names": "%s", "second_copied_sync_blocked": %s, "second_copied_sync_cleared": %s, "second_copied_sync_local_commit_after_cancel": %s, "second_promote_post_tls_version": "%s"},\n' \
+            "$(json_bool "$PARTITION_FAILOVER_ENABLED")" "$(json_escape "$PF_FENCE_POLICY_ACTIVE")" \
+            "$(json_bool "$PF_AUTOMATIC_FAILOVER")" "$(json_bool "$PF_AUTOMATIC_FENCING")" \
+            "$(json_bool "$PF_OLD_PRIMARY_WRITABLE_WHILE_PARTITIONED")" \
+            "$(json_bool "$PF_OLD_PRIMARY_STOPPED_BEFORE_PROMOTION")" \
+            "$(json_bool "$PF_OLD_PRIMARY_WRITABLE_AFTER_PROMOTE")" \
+            "$(json_escape "$PF_LOCAL_ONLY_ROWS")" "$(json_escape "$PF_BLOCKED_WAIT_EVENT")" \
+            "$(json_bool "$PF_BLOCKED_CANCELED")" "$(json_bool "$PF_BLOCKED_LOCAL_COMMIT")" \
+            "$PF_OLD_PRIMARY_TIMELINE" \
+            "$PF_PROMOTED_TIMELINE" "$(json_bool "$PF_TIMELINE_DIVERGED")" \
+            "$(json_escape "$PF_ACKED_ROWS")" "$(json_escape "$PF_ACKED_CHECKSUM")" \
+            "$(json_bool "$PF_PROMOTED_ACKED_OK")" "$(json_bool "$PF_LOCAL_ONLY_ABSENT_ON_PROMOTED")" \
+            "$(json_escape "$PF_COPIED_SYNC_NAMES")" "$(json_bool "$PF_COPIED_SYNC_BLOCKED")" \
+            "$(json_bool "$PF_COPIED_SYNC_CLEARED")" "$(json_bool "$PF_COPIED_SYNC_LOCAL_COMMIT")" \
+            "$(json_bool "$PF_REBUILD_BASEBACKUP")" \
+            "$(json_bool "$PF_REBUILD_VERIFYBACKUP")" "$(json_escape "$PF_REJOIN_ASYNC_STATE")" \
+            "$(json_bool "$PF_REJOIN_TIMELINE_REPLACED")" "$(json_bool "$PF_REJOIN_CAUGHT_UP")" \
+            "$(json_escape "$PF_REJOIN_CHECKSUM")" "$(json_escape "$PF_REJOIN_SYNC_STATE")" \
+            "$(json_escape "$PF_REJOIN_SYNC_ROWS")" "$(json_escape "$PF_REJOIN_SYNC_CHECKSUM")" \
+            "$(json_bool "$PF_REJOIN_WALSENDER_SSL")" "$(json_escape "$PF_REJOIN_CATCHUP_TLS_VERSION")" \
+            "$PF_SECOND_PROMOTION_TIMELINE" "$(json_escape "$PF_SECOND_ACKED_ROWS")" \
+            "$(json_bool "$PF_SECOND_PROMOTED_ACKED_OK")" \
+            "$(json_escape "$PF_SECOND_PROMOTED_CHECKSUM")" "$PF_SECOND_POST_PROMOTE_ROWS" \
+            "$(json_bool "$PF_SECOND_LOCAL_ONLY_ABSENT")" \
+            "$(json_escape "$PF_SECOND_COPIED_SYNC_NAMES")" \
+            "$(json_bool "$PF_SECOND_COPIED_SYNC_BLOCKED")" \
+            "$(json_bool "$PF_SECOND_COPIED_SYNC_CLEARED")" \
+            "$(json_bool "$PF_SECOND_COPIED_SYNC_LOCAL_COMMIT")" \
+            "$(json_escape "$PF_SECOND_PROMOTE_POST_TLS_VERSION")"
         printf '  "cert_rotation": {"enabled": %s, "old_serial": "%s", "old_fingerprint_sha256": "%s", "old_not_after": "%s", "new_serial": "%s", "new_fingerprint_sha256": "%s", "new_not_after": "%s", "old_ca_fingerprint_sha256": "%s", "new_ca_fingerprint_sha256": "%s", "peer_old_serial": "%s", "peer_new_serial": "%s", "peer_new_fingerprint_sha256": "%s", "peer_new_not_after": "%s", "reload_signaled": %s, "old_connection_preserved": %s, "old_connection_pid_same": %s, "old_ca_rejected": %s, "standbys_reloaded": %s, "walsender_reconnected": %s, "walsender_ssl": %s, "sync_acked_after_rotation": %s, "rows_after_rotation": "%s", "credential_rotated": %s, "old_password_rejected": %s, "new_password_accepted": %s, "passfile_mode_0600": %s, "secret_leak_checked": %s, "secret_leak_found": %s},\n' \
             "$(json_bool "$CERT_ROTATION_ENABLED")" "$(json_escape "$CERT_OLD_SERIAL")" \
             "$(json_escape "$CERT_OLD_FINGERPRINT")" "$(json_escape "$CERT_OLD_NOT_AFTER")" \
@@ -2176,6 +2327,7 @@ EOF
     fi
     chmod 600 "$TLS_PASSFILE.new"
     mv "$TLS_PASSFILE.new" "$TLS_PASSFILE" || { unset CERT_NEW_PASSWORD; die "cannot install rotated disposable passfile"; }
+    TLS_CURRENT_PASSWORD=$CERT_NEW_PASSWORD
     printf '127.0.0.1:%s:*:%s:%s\n127.0.0.1:%s:*:%s:%s\n127.0.0.1:%s:*:%s:%s\n127.0.0.1:%s:*:%s:%s\n' \
         "$PRIMARY_PORT" "$TLS_ROLE" "$TLS_OLD_PASSWORD" \
         "$REPLICA1_PORT" "$TLS_ROLE" "$TLS_OLD_PASSWORD" \
@@ -3489,6 +3641,534 @@ if [ "$PROMOTION_CHAIN" -eq 1 ]; then
         fi
     fi
     record_step "promotion_chain" "PASS" "repeated chain: rebuilt s3 from promoted s1 via official pg_basebackup (pg_verifybackup PASS); s3 became sync standby (state=$CHAIN_SYNC_STATE); acked rows=[$CHAIN_ACKED_ROWS] and full-table checksum=$CHAIN_CHECKSUM matched on s1+s3; promoted s3 timeline $CHAIN_FIRST_TIMELINE->$CHAIN_SECOND_TIMELINE; acked rows+checksum preserved; pg_stat_replication empty; copied synchronous_standby_names='s3' blocked row 704 on SyncRep until cleared, then rows 704/705 committed${CHAIN_POST_PROMOTE_SSL_VERSION:+; chain walsender/client TLS=$CHAIN_POST_PROMOTE_SSL_VERSION}" "$(( $(now_ms) - t0 ))"
+fi
+
+# --- Step 8: optional partition-triggered failover/split-brain/rejoin ------
+
+if [ "$PARTITION_FAILOVER" -eq 1 ]; then
+    CURRENT_STEP="partition_failover"
+    t0=$(now_ms)
+    PARTITION_FAILOVER_ENABLED=1
+    PF_FENCE_POLICY_ACTIVE=$FAILOVER_FENCE_POLICY
+    PF_AUTOMATIC_FAILOVER=0
+    PF_AUTOMATIC_FENCING=0
+    info "partition failover: stopping prior disposable nodes and starting fresh split-brain/rejoin cluster (policy=$FAILOVER_FENCE_POLICY)"
+    term_tree "$R3_DATA" 2>/dev/null || true
+    term_tree "$R2_DATA" 2>/dev/null || true
+    term_tree "$R1_DATA" 2>/dev/null || true
+    term_tree "$PRIMARY_DATA" 2>/dev/null || true
+    sleep 0.5
+    PRIMARY_DATA="$RUN_DIR/pf-primary"
+    R1_DATA="$RUN_DIR/pf-r1"
+    R2_DATA="$RUN_DIR/pf-unused-r2"
+    R3_DATA="$RUN_DIR/pf-unused-r3"
+    PRIMARY_LOG="$LOG_DIR/pf-primary.log"
+    R1_LOG="$LOG_DIR/pf-r1.log"
+    rm -rf "$PRIMARY_DATA" "$R1_DATA"
+    mkdir -p "$PRIMARY_DATA" "$R1_DATA"
+    if [ "$TLS_SCRAM" -eq 1 ]; then
+        "$PGRUST_INITDB" -D "$PRIMARY_DATA" --no-locale --encoding=UTF8 \
+            -U postgres --auth-local=trust --auth-host=scram-sha-256 --data-checksums >"$LOG_DIR/pf-primary-initdb.log" 2>&1 \
+            || die "partition-failover pgrust initdb failed (see $LOG_DIR/pf-primary-initdb.log)"
+        if [ -z "$TLS_CURRENT_PASSWORD" ]; then
+            die "partition-failover TLS current passfile secret unavailable"
+        fi
+    else
+        "$PGRUST_INITDB" -D "$PRIMARY_DATA" --no-locale --encoding=UTF8 \
+            -U postgres -A trust --data-checksums >"$LOG_DIR/pf-primary-initdb.log" 2>&1 \
+            || die "partition-failover pgrust initdb failed (see $LOG_DIR/pf-primary-initdb.log)"
+    fi
+    cat >> "$PRIMARY_DATA/postgresql.conf" <<EOF
+listen_addresses = '127.0.0.1'
+port = $PRIMARY_PORT
+unix_socket_directories = '$SOCKET_DIR'
+wal_level = replica
+max_wal_senders = 10
+max_replication_slots = 10
+max_prepared_transactions = 10
+hot_standby = on
+wal_receiver_status_interval = 1
+log_min_messages = debug1
+EOF
+    if [ "$TLS_SCRAM" -eq 1 ]; then
+        cat > "$PRIMARY_DATA/pg_hba.conf" <<'EOF'
+local all all trust
+hostssl replication all 127.0.0.1/32 scram-sha-256
+hostssl all all 127.0.0.1/32 scram-sha-256
+hostnossl all all 127.0.0.1/32 reject
+hostnossl replication all 127.0.0.1/32 reject
+EOF
+    else
+        cat > "$PRIMARY_DATA/pg_hba.conf" <<EOF
+local all all trust
+host all all 127.0.0.1/32 trust
+host replication all 127.0.0.1/32 trust
+EOF
+    fi
+    pf_p_args=(-D "$PRIMARY_DATA" -k "$SOCKET_DIR" -p "$PRIMARY_PORT" \
+        -c listen_addresses=127.0.0.1 -c io_method=sync -c max_stack_depth=60000)
+    if [ "$TLS_SCRAM" -eq 1 ]; then
+        pf_p_args+=(-c ssl=on -c "ssl_cert_file=$TLS_CERT" -c "ssl_key_file=$TLS_KEY" -c password_encryption=scram-sha-256)
+    fi
+    (
+        cd "$RUN_DIR"
+        exec "$PGRUST_POSTGRES" "${pf_p_args[@]}"
+    ) >"$PRIMARY_LOG" 2>&1 &
+    wait_ready_port "$PRIMARY_PORT" "partition-failover primary" "$PRIMARY_LOG" "$PRIMARY_DATA"
+    if [ "$TLS_SCRAM" -eq 1 ]; then
+        if ! printf "SET log_min_error_statement = 'panic';\nCREATE ROLE %s LOGIN SUPERUSER REPLICATION PASSWORD %s;\n" \
+            "$TLS_ROLE" "'$TLS_CURRENT_PASSWORD'" \
+            | socket_psql "$PRIMARY_PORT" -q >"$RUN_DIR/pf-role-setup.out" 2>&1; then
+            tail -n 20 "$RUN_DIR/pf-role-setup.out" >&2 || true
+            die "partition-failover failed to create disposable TLS/SCRAM role"
+        fi
+    fi
+    p_sql -c "CREATE TABLE sync_drill_items (id int PRIMARY KEY, note text); INSERT INTO sync_drill_items VALUES (0, 'seed');" >/dev/null \
+        || die "partition-failover failed to seed fresh primary table"
+    p_sql -c "ALTER SYSTEM SET synchronous_standby_names = 's1';" >/dev/null \
+        || die "partition-failover failed to configure synchronous_standby_names=s1"
+    p_sql -c "SELECT pg_reload_conf();" >/dev/null \
+        || die "partition-failover failed to reload synchronous_standby_names=s1"
+    if [ "$(p_sql -c "SHOW synchronous_standby_names" 2>/dev/null || true)" != "s1" ]; then
+        die "partition-failover primary synchronous_standby_names was not set to s1"
+    fi
+    info "partition failover: basebackup s1 from fresh primary via official pg_basebackup"
+    if [ "$TLS_SCRAM" -eq 1 ]; then
+        if ! PGPASSFILE="$TLS_PASSFILE" PGSSLMODE=verify-full PGSSLROOTCERT="$TLS_CA" \
+            "$PG_BASEBACKUP" -h 127.0.0.1 -p "$PRIMARY_PORT" -U "$CLIENT_USER" -D "$R1_DATA" \
+            -X stream -c fast -w >"$LOG_DIR/pf-r1-basebackup.log" 2>&1; then
+            tail -n 40 "$LOG_DIR/pf-r1-basebackup.log" >&2 || true
+            die "partition-failover pg_basebackup for s1 failed"
+        fi
+    else
+        if ! "$PG_BASEBACKUP" -h 127.0.0.1 -p "$PRIMARY_PORT" -U postgres -D "$R1_DATA" \
+            -X stream -c fast -w >"$LOG_DIR/pf-r1-basebackup.log" 2>&1; then
+            tail -n 40 "$LOG_DIR/pf-r1-basebackup.log" >&2 || true
+            die "partition-failover pg_basebackup for s1 failed"
+        fi
+    fi
+    "$PG_VERIFYBACKUP" "$R1_DATA" >"$LOG_DIR/pf-r1-verifybackup.log" 2>&1 \
+        || die "partition-failover pg_verifybackup for s1 failed"
+    if [ "$TLS_SCRAM" -eq 1 ]; then
+        cat > "$R1_DATA/pg_hba.conf" <<'EOF'
+local all all trust
+hostssl replication all 127.0.0.1/32 scram-sha-256
+hostssl all all 127.0.0.1/32 scram-sha-256
+hostnossl all all 127.0.0.1/32 reject
+hostnossl replication all 127.0.0.1/32 reject
+EOF
+        pf_r1_conninfo="host=127.0.0.1 port=$PROXY_PORT user=$TLS_ROLE application_name=s1 connect_timeout=10 passfile=$(conninfo_value "$TLS_PASSFILE") sslmode=verify-full sslrootcert=$(conninfo_value "$TLS_CA")"
+    else
+        cat > "$R1_DATA/pg_hba.conf" <<EOF
+local all all trust
+host all all 127.0.0.1/32 trust
+host replication all 127.0.0.1/32 trust
+EOF
+        pf_r1_conninfo="host=127.0.0.1 port=$PROXY_PORT user=postgres application_name=s1 connect_timeout=10"
+    fi
+    cat >> "$R1_DATA/postgresql.conf" <<EOF
+listen_addresses = '127.0.0.1'
+port = $REPLICA1_PORT
+unix_socket_directories = '$SOCKET_DIR'
+hot_standby = on
+max_prepared_transactions = 10
+wal_receiver_status_interval = 1
+wal_retrieve_retry_interval = 1
+synchronous_standby_names = 's1'
+log_min_messages = debug1
+EOF
+    : > "$R1_DATA/standby.signal"
+    if [ -z "$PROXY_PID" ] || ! kill -0 "$PROXY_PID" 2>/dev/null; then
+        die "partition-failover requires the running partition proxy"
+    fi
+    if ! kill -USR2 "$PROXY_PID" 2>/dev/null; then
+        die "partition-failover could not resume partition proxy pid $PROXY_PID"
+    fi
+    start_replica_process "$R1_DATA" "$R1_LOG" "$REPLICA1_PORT" "$pf_r1_conninfo"
+    wait_ready_port "$REPLICA1_PORT" "partition-failover s1" "$R1_LOG" "$R1_DATA"
+    if [ "$(r1_sql -c "SELECT pg_is_in_recovery()" 2>/dev/null || true)" != "t" ]; then
+        die "partition-failover s1 is not in recovery"
+    fi
+    wait_for_sql "partition-failover s1 streaming sync through proxy" "$TIMEOUT" \
+        "SELECT (SELECT count(*) FROM pg_stat_replication WHERE application_name = 's1' AND state = 'streaming' AND sync_priority = 1 AND sync_state = 'sync') = 1" "t"
+    p_sql -c "SET synchronous_commit=on; INSERT INTO sync_drill_items VALUES (800, 'pf_acked_sync');" >/dev/null \
+        || die "partition-failover pre-failover sync commit row 800 failed"
+    p_sql -c "SET synchronous_commit=remote_apply; INSERT INTO sync_drill_items VALUES (801, 'pf_acked_apply');" >/dev/null \
+        || die "partition-failover pre-failover remote_apply commit row 801 failed"
+    wait_for_r1_sql "partition-failover acked rows 800,801 on s1" "$TIMEOUT" \
+        "SELECT count(*) FROM sync_drill_items WHERE id IN (800, 801)" "2"
+    PF_ACKED_ROWS="800,801"
+    pf_acked_sql="SELECT count(*)::text || ':' || md5(coalesce(string_agg(id::text || ':' || note, ',' ORDER BY id), '')) FROM sync_drill_items WHERE id IN (800, 801)"
+    PF_ACKED_CHECKSUM=$(p_sql -c "$pf_acked_sql" 2>/dev/null || true)
+    pf_r1_acked_sum=$(r1_sql -c "$pf_acked_sql" 2>/dev/null || true)
+    if [ -z "$PF_ACKED_CHECKSUM" ] || [ "$PF_ACKED_CHECKSUM" != "$pf_r1_acked_sum" ]; then
+        die "partition-failover pre-failover acked checksum mismatch primary='$PF_ACKED_CHECKSUM' s1='$pf_r1_acked_sum'"
+    fi
+    pf_old_tli_hex=$(p_sql -c "SELECT substr(pg_walfile_name(pg_current_wal_lsn()), 1, 8)" 2>/dev/null || true)
+    case "$pf_old_tli_hex" in
+        [0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f]) ;;
+        *) die "partition-failover unexpected old-primary timeline hex '$pf_old_tli_hex'" ;;
+    esac
+    PF_OLD_PRIMARY_TIMELINE=$((16#$pf_old_tli_hex))
+    if [ "$PF_OLD_PRIMARY_TIMELINE" -ne 1 ]; then
+        die "partition-failover expected fresh primary timeline 1, got $PF_OLD_PRIMARY_TIMELINE"
+    fi
+
+    info "partition failover: dropping proxy connections (SIGUSR1) to trigger split-brain fence probe and promotion"
+    if ! kill -USR1 "$PROXY_PID" 2>/dev/null; then
+        die "partition-failover could not signal partition proxy drop (SIGUSR1) pid $PROXY_PID"
+    fi
+    wait_for_sql "partition-failover s1 walsender gone after proxy drop" "$TIMEOUT" \
+        "SELECT (SELECT count(*) FROM pg_stat_replication WHERE application_name = 's1') = 0" "t"
+    PF_BLOCKED_OUT="$RUN_DIR/pf_blocked_sync.out"
+    start_background_commit "$PF_BLOCKED_OUT" \
+        "SET synchronous_commit=on; INSERT INTO sync_drill_items VALUES (802, 'pf_blocked_sync');"
+    sleep 1.5
+    if ! client_alive; then
+        die "partition-failover sync commit completed while proxy was partitioned (silent ack risk)"
+    fi
+    PF_BLOCKED_WAIT_EVENT=$(p_sql -c "SELECT wait_event FROM pg_stat_activity WHERE query LIKE '%pf_blocked_sync%' AND pid <> pg_backend_pid() LIMIT 1" 2>/dev/null || true)
+    if [ "$PF_BLOCKED_WAIT_EVENT" != "SyncRep" ]; then
+        die "partition-failover partitioned sync commit wait_event='$PF_BLOCKED_WAIT_EVENT' (expected SyncRep)"
+    fi
+    pf_blocked_victim=$(p_sql -c "SELECT pid FROM pg_stat_activity WHERE query LIKE '%pf_blocked_sync%' AND pid <> pg_backend_pid() LIMIT 1" 2>/dev/null || true)
+    if [ -z "$pf_blocked_victim" ]; then
+        die "partition-failover could not find partitioned sync waiter backend"
+    fi
+    p_sql -c "SELECT pg_cancel_backend($pf_blocked_victim)" >/dev/null 2>&1 \
+        || die "partition-failover pg_cancel_backend on partitioned sync waiter failed"
+    wait_client_complete "partition-failover canceled partitioned sync commit" "$TIMEOUT"
+    if ! grep -q "canceling wait for synchronous replication due to user request" "$PF_BLOCKED_OUT"; then
+        die "partition-failover canceled sync commit missing C warning: $(cat "$PF_BLOCKED_OUT")"
+    fi
+    if [ "$(p_sql -c "SELECT count(*) FROM sync_drill_items WHERE id = 802" 2>/dev/null || true)" != "1" ]; then
+        die "partition-failover canceled partitioned sync row 802 was not committed locally per C SyncRep cancel semantics"
+    fi
+    # C semantics: canceling a commit waiting on SyncRep emits the warning
+    # and lets the already-flushed commit complete locally without sync ack.
+    # Characterize row 802 as an unacknowledged split-brain local commit.
+    PF_BLOCKED_CANCELED=1
+    PF_BLOCKED_LOCAL_COMMIT=1
+    p_sql -c "SET synchronous_commit=local; INSERT INTO sync_drill_items VALUES (810, 'pf_local_only');" >/dev/null 2>&1 \
+        || die "partition-failover local-only old-primary commit row 810 failed during partition"
+    PF_OLD_PRIMARY_WRITABLE_WHILE_PARTITIONED=1
+    PF_LOCAL_ONLY_ROWS="802,810"
+
+    if [ "$FAILOVER_FENCE_POLICY" = "stop" ]; then
+        info "partition failover: policy=stop -> manually SIGSTOP old primary process tree before promoting s1 (manual policy, not automatic fencing)"
+        stop_tree "$PRIMARY_DATA"
+        PF_OLD_PRIMARY_STOPPED_BEFORE_PROMOTION=1
+    fi
+    if [ "$(r1_sql -c "SELECT pg_is_in_recovery()" 2>/dev/null || true)" != "t" ]; then
+        die "partition-failover s1 unexpectedly left recovery before promotion"
+    fi
+    pf_promote_out=$(r1_sql -c "SELECT pg_promote(true, $TIMEOUT)" 2>&1 || true)
+    if [ "$pf_promote_out" != "t" ]; then
+        if [ "$FAILOVER_FENCE_POLICY" = "stop" ]; then cont_tree "$PRIMARY_DATA"; fi
+        die "partition-failover pg_promote on s1 failed: $pf_promote_out"
+    fi
+    wait_for_r1_sql "partition-failover promoted s1 out of recovery" "$TIMEOUT" "SELECT NOT pg_is_in_recovery()" "t"
+    pf_r1_tli_hex=$(r1_sql -c "SELECT substr(pg_walfile_name(pg_current_wal_lsn()), 1, 8)" 2>/dev/null || true)
+    case "$pf_r1_tli_hex" in
+        [0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f]) ;;
+        *) die "partition-failover unexpected promoted timeline hex '$pf_r1_tli_hex'" ;;
+    esac
+    PF_PROMOTED_TIMELINE=$((16#$pf_r1_tli_hex))
+    if [ "$PF_PROMOTED_TIMELINE" -ne $((PF_OLD_PRIMARY_TIMELINE + 1)) ]; then
+        die "partition-failover promoted timeline did not bump: old=$PF_OLD_PRIMARY_TIMELINE promoted=$PF_PROMOTED_TIMELINE"
+    fi
+    pf_prom_acked_sum=$(r1_sql -c "$pf_acked_sql" 2>/dev/null || true)
+    if [ "$pf_prom_acked_sum" != "$PF_ACKED_CHECKSUM" ]; then
+        die "partition-failover acked rows lost on promoted node: expected '$PF_ACKED_CHECKSUM' got '$pf_prom_acked_sum'"
+    fi
+    PF_PROMOTED_ACKED_OK=1
+    PF_COPIED_SYNC_NAMES=$(r1_sql -c "SHOW synchronous_standby_names" 2>/dev/null || true)
+    if [ "$PF_COPIED_SYNC_NAMES" != "s1" ]; then
+        die "partition-failover promoted node did not inherit copied synchronous_standby_names='s1' (got '$PF_COPIED_SYNC_NAMES')"
+    fi
+    start_background_commit_port "$REPLICA1_PORT" "$RUN_DIR/pf_copied_sync.out" \
+        "SET synchronous_commit=on; INSERT INTO sync_drill_items VALUES (803, 'pf_copied_sync');"
+    sleep 1.2
+    if ! client_alive; then
+        die "partition-failover promoted commit with copied sync names did not block"
+    fi
+    pf_copied_wait=$(r1_sql -c "SELECT wait_event FROM pg_stat_activity WHERE query LIKE '%pf_copied_sync%' AND pid <> pg_backend_pid() LIMIT 1" 2>/dev/null || true)
+    if [ "$pf_copied_wait" != "SyncRep" ]; then
+        die "partition-failover promoted copied-sync wait_event='$pf_copied_wait' (expected SyncRep)"
+    fi
+    pf_copied_victim=$(r1_sql -c "SELECT pid FROM pg_stat_activity WHERE query LIKE '%pf_copied_sync%' AND pid <> pg_backend_pid() LIMIT 1" 2>/dev/null || true)
+    if [ -z "$pf_copied_victim" ]; then
+        die "partition-failover could not find promoted copied-sync waiter backend"
+    fi
+    r1_sql -c "SELECT pg_cancel_backend($pf_copied_victim)" >/dev/null 2>&1 \
+        || die "partition-failover pg_cancel_backend on promoted copied-sync waiter failed"
+    wait_client_complete "partition-failover canceled promoted copied-sync commit" "$TIMEOUT"
+    if ! grep -q "canceling wait for synchronous replication due to user request" "$RUN_DIR/pf_copied_sync.out"; then
+        die "partition-failover canceled promoted sync commit missing C warning: $(cat "$RUN_DIR/pf_copied_sync.out")"
+    fi
+    if [ "$(r1_sql -c "SELECT count(*) FROM sync_drill_items WHERE id = 803" 2>/dev/null || true)" != "1" ]; then
+        die "partition-failover canceled copied-sync row 803 was not committed locally per C SyncRep cancel semantics"
+    fi
+    PF_COPIED_SYNC_LOCAL_COMMIT=1
+    PF_COPIED_SYNC_BLOCKED=1
+    r1_sql -c "ALTER SYSTEM SET synchronous_standby_names = '';" >/dev/null \
+        || die "partition-failover failed to clear promoted synchronous_standby_names"
+    r1_sql -c "SELECT pg_reload_conf();" >/dev/null || die "partition-failover pg_reload_conf on promoted node failed"
+    wait_for_r1_sql "partition-failover promoted sync names cleared" "$TIMEOUT" \
+        "SELECT current_setting('synchronous_standby_names')" ""
+    PF_COPIED_SYNC_CLEARED=1
+
+    if [ "$FAILOVER_FENCE_POLICY" = "stop" ]; then
+        cont_tree "$PRIMARY_DATA"
+        sleep 0.3
+    else
+        if ! p_sql -c "SET synchronous_commit=local; INSERT INTO sync_drill_items VALUES (811, 'pf_splitbrain_local');" >/dev/null 2>&1; then
+            die "partition-failover unfenced old primary did not accept post-promotion local row 811"
+        fi
+        PF_OLD_PRIMARY_WRITABLE_AFTER_PROMOTE=1
+        PF_LOCAL_ONLY_ROWS="802,810,811"
+    fi
+    pf_old_tli_hex_after=$(p_sql -c "SELECT substr(pg_walfile_name(pg_current_wal_lsn()), 1, 8)" 2>/dev/null || true)
+    case "$pf_old_tli_hex_after" in
+        [0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f]) ;;
+        *) die "partition-failover unexpected old-primary post-promotion timeline hex '$pf_old_tli_hex_after'" ;;
+    esac
+    if [ "$((16#$pf_old_tli_hex_after))" -ne "$PF_OLD_PRIMARY_TIMELINE" ]; then
+        die "partition-failover old primary timeline changed unexpectedly ($PF_OLD_PRIMARY_TIMELINE -> $((16#$pf_old_tli_hex_after)))"
+    fi
+    PF_TIMELINE_DIVERGED=1
+    pf_expected_old_local=2
+    if [ "$FAILOVER_FENCE_POLICY" = "unfenced" ]; then pf_expected_old_local=3; fi
+    if [ "$(p_sql -c "SELECT count(*) FROM sync_drill_items WHERE id IN (802, 810, 811)" 2>/dev/null || true)" != "$pf_expected_old_local" ]; then
+        die "partition-failover old primary local-only row count unexpected (expected $pf_expected_old_local)"
+    fi
+    if [ "$(p_sql -c "$pf_acked_sql" 2>/dev/null || true)" != "$PF_ACKED_CHECKSUM" ]; then
+        die "partition-failover old primary diverged from expected pre-partition acked rows"
+    fi
+    if [ "$(r1_sql -c "SELECT count(*) FROM sync_drill_items WHERE id IN (802, 810, 811)" 2>/dev/null || true)" != "0" ]; then
+        die "partition-failover local-only old-primary rows 802/810/811 leaked onto promoted node"
+    fi
+    PF_LOCAL_ONLY_ABSENT_ON_PROMOTED=1
+
+    info "partition failover: stopping old primary, wiping its diverged data dir, and rebuilding from promoted s1 via official pg_basebackup"
+    term_tree "$PRIMARY_DATA" 2>/dev/null || true
+    kill_tree "$PRIMARY_DATA" 2>/dev/null || true
+    sleep 0.5
+    rm -rf "$PRIMARY_DATA"
+    mkdir -p "$PRIMARY_DATA"
+    if [ "$TLS_SCRAM" -eq 1 ]; then
+        if ! PGPASSFILE="$TLS_PASSFILE" PGSSLMODE=verify-full PGSSLROOTCERT="$TLS_CA" \
+            "$PG_BASEBACKUP" -h 127.0.0.1 -p "$REPLICA1_PORT" -U "$CLIENT_USER" -D "$PRIMARY_DATA" \
+            -X stream -c fast -w >"$LOG_DIR/pf-rebuild-oldp-basebackup.log" 2>&1; then
+            tail -n 40 "$LOG_DIR/pf-rebuild-oldp-basebackup.log" >&2 || true
+            die "partition-failover rebuild pg_basebackup from promoted s1 failed"
+        fi
+    else
+        if ! "$PG_BASEBACKUP" -h 127.0.0.1 -p "$REPLICA1_PORT" -U postgres -D "$PRIMARY_DATA" \
+            -X stream -c fast -w >"$LOG_DIR/pf-rebuild-oldp-basebackup.log" 2>&1; then
+            tail -n 40 "$LOG_DIR/pf-rebuild-oldp-basebackup.log" >&2 || true
+            die "partition-failover rebuild pg_basebackup from promoted s1 failed"
+        fi
+    fi
+    PF_REBUILD_BASEBACKUP=1
+    "$PG_VERIFYBACKUP" "$PRIMARY_DATA" >"$LOG_DIR/pf-rebuild-oldp-verifybackup.log" 2>&1 \
+        || die "partition-failover rebuild pg_verifybackup failed"
+    PF_REBUILD_VERIFYBACKUP=1
+    if [ "$TLS_SCRAM" -eq 1 ]; then
+        cat > "$PRIMARY_DATA/pg_hba.conf" <<'EOF'
+local all all trust
+hostssl replication all 127.0.0.1/32 scram-sha-256
+hostssl all all 127.0.0.1/32 scram-sha-256
+hostnossl all all 127.0.0.1/32 reject
+hostnossl replication all 127.0.0.1/32 reject
+EOF
+        pf_old_conninfo="host=127.0.0.1 port=$REPLICA1_PORT user=$TLS_ROLE application_name=oldp connect_timeout=10 passfile=$(conninfo_value "$TLS_PASSFILE") sslmode=verify-full sslrootcert=$(conninfo_value "$TLS_CA")"
+    else
+        cat > "$PRIMARY_DATA/pg_hba.conf" <<EOF
+local all all trust
+host all all 127.0.0.1/32 trust
+host replication all 127.0.0.1/32 trust
+EOF
+        pf_old_conninfo="host=127.0.0.1 port=$REPLICA1_PORT user=postgres application_name=oldp connect_timeout=10"
+    fi
+    rm -f "$PRIMARY_DATA/postgresql.auto.conf"
+    cat >> "$PRIMARY_DATA/postgresql.conf" <<EOF
+listen_addresses = '127.0.0.1'
+port = $PRIMARY_PORT
+unix_socket_directories = '$SOCKET_DIR'
+hot_standby = on
+max_prepared_transactions = 10
+wal_receiver_status_interval = 1
+wal_retrieve_retry_interval = 1
+log_min_messages = debug1
+EOF
+    : > "$PRIMARY_DATA/standby.signal"
+    start_replica_process "$PRIMARY_DATA" "$PRIMARY_LOG" "$PRIMARY_PORT" "$pf_old_conninfo"
+    wait_ready_port "$PRIMARY_PORT" "partition-failover rebuilt old primary standby" "$PRIMARY_LOG" "$PRIMARY_DATA"
+    if [ "$(p_sql -c "SELECT pg_is_in_recovery()" 2>/dev/null || true)" != "t" ]; then
+        die "partition-failover rebuilt old primary is not in recovery"
+    fi
+    wait_for_r1_sql "partition-failover rebuilt old primary async streaming on promoted s1" "$TIMEOUT" \
+        "SELECT (SELECT count(*) FROM pg_stat_replication WHERE application_name = 'oldp' AND state = 'streaming' AND sync_priority = 0 AND sync_state = 'async') = 1" "t"
+    PF_REJOIN_ASYNC_STATE="async"
+    wait_for_sql "partition-failover rebuilt old primary received timeline $PF_PROMOTED_TIMELINE" "$TIMEOUT" \
+        "SELECT received_tli FROM pg_stat_wal_receiver LIMIT 1" "$PF_PROMOTED_TIMELINE"
+    PF_REJOIN_TIMELINE_REPLACED=1
+    pf_full_sql="SELECT count(*)::text || ':' || md5(coalesce(string_agg(id::text || ':' || note, ',' ORDER BY id), '')) FROM sync_drill_items"
+    pf_prom_full=$(r1_sql -c "$pf_full_sql" 2>/dev/null || true)
+    wait_for_sql "partition-failover rebuilt old primary caught up to promoted full checksum" "$TIMEOUT" \
+        "$pf_full_sql" "$pf_prom_full"
+    if [ "$(p_sql -c "SELECT count(*) FROM sync_drill_items WHERE id IN (802, 810, 811)" 2>/dev/null || true)" != "0" ]; then
+        die "partition-failover rebuilt old primary retained diverged local-only rows"
+    fi
+    if [ "$(p_sql -c "SELECT count(*) FROM sync_drill_items WHERE id IN (800, 801)" 2>/dev/null || true)" != "2" ]; then
+        die "partition-failover rebuilt old primary missing acked rows 800,801"
+    fi
+    PF_REJOIN_CHECKSUM=$pf_prom_full
+    PF_REJOIN_CAUGHT_UP=1
+
+    r1_sql -c "ALTER SYSTEM SET synchronous_standby_names = 'oldp';" >/dev/null \
+        || die "partition-failover failed to configure synchronous_standby_names=oldp on promoted s1"
+    r1_sql -c "SELECT pg_reload_conf();" >/dev/null || die "partition-failover pg_reload_conf for oldp failed"
+    wait_for_r1_sql "partition-failover rebuilt old primary becomes sync standby" "$TIMEOUT" \
+        "SELECT (SELECT count(*) FROM pg_stat_replication WHERE application_name = 'oldp' AND state = 'streaming' AND sync_priority = 1 AND sync_state = 'sync') = 1" "t"
+    PF_REJOIN_SYNC_STATE="sync"
+    if [ "$TLS_SCRAM" -eq 1 ]; then
+        pf_ws_row=$(r1_sql -F '|' -c "SELECT count(*), coalesce(max(s.version), '') FROM pg_stat_replication a JOIN pg_stat_ssl s ON s.pid = a.pid WHERE a.application_name = 'oldp' AND s.ssl" 2>&1) \
+            || die "partition-failover cannot inspect oldp TLS walsender state"
+        pf_ws_count=${pf_ws_row%%|*}
+        PF_REJOIN_CATCHUP_TLS_VERSION=${pf_ws_row#*|}
+        if [ "$pf_ws_count" != "1" ] || [ -z "$PF_REJOIN_CATCHUP_TLS_VERSION" ]; then
+            die "partition-failover expected 1 TLS oldp walsender, got count='$pf_ws_count' (row='$pf_ws_row')"
+        fi
+        PF_REJOIN_WALSENDER_SSL=1
+    fi
+    r1_sql -c "SET synchronous_commit=on; INSERT INTO sync_drill_items VALUES (820, 'pf_rejoin_on');" >/dev/null \
+        || die "partition-failover post-rejoin sync commit row 820 failed"
+    r1_sql -c "SET synchronous_commit=remote_write; INSERT INTO sync_drill_items VALUES (821, 'pf_rejoin_write');" >/dev/null \
+        || die "partition-failover post-rejoin remote_write commit row 821 failed"
+    r1_sql -c "SET synchronous_commit=remote_apply; INSERT INTO sync_drill_items VALUES (822, 'pf_rejoin_apply');" >/dev/null \
+        || die "partition-failover post-rejoin remote_apply commit row 822 failed"
+    wait_for_sql "partition-failover post-rejoin sync rows 820..822 on rebuilt old primary" "$TIMEOUT" \
+        "SELECT count(*) FROM sync_drill_items WHERE id BETWEEN 820 AND 822" "3"
+    PF_REJOIN_SYNC_ROWS="820,821,822"
+    pf_rejoin_sync_sql="SELECT count(*)::text || ':' || md5(coalesce(string_agg(id::text || ':' || note, ',' ORDER BY id), '')) FROM sync_drill_items WHERE id BETWEEN 820 AND 822"
+    PF_REJOIN_SYNC_CHECKSUM=$(r1_sql -c "$pf_rejoin_sync_sql" 2>/dev/null || true)
+    if [ -z "$PF_REJOIN_SYNC_CHECKSUM" ] || [ "$PF_REJOIN_SYNC_CHECKSUM" != "$(p_sql -c "$pf_rejoin_sync_sql" 2>/dev/null || true)" ]; then
+        die "partition-failover post-rejoin sync checksum mismatch"
+    fi
+    PF_SECOND_ACKED_ROWS="800,801,820,821,822"
+    pf_second_acked_sql="SELECT count(*)::text || ':' || md5(coalesce(string_agg(id::text || ':' || note, ',' ORDER BY id), '')) FROM sync_drill_items WHERE id IN (800, 801, 820, 821, 822)"
+    pf_second_expected=$(r1_sql -c "$pf_second_acked_sql" 2>/dev/null || true)
+    if [ -z "$pf_second_expected" ] || [ "$pf_second_expected" != "$(p_sql -c "$pf_second_acked_sql" 2>/dev/null || true)" ]; then
+        die "partition-failover pre-second-promotion acked checksum mismatch"
+    fi
+    pf_full_before_second=$(r1_sql -c "$pf_full_sql" 2>/dev/null || true)
+    if [ -z "$pf_full_before_second" ] || [ "$pf_full_before_second" != "$(p_sql -c "$pf_full_sql" 2>/dev/null || true)" ]; then
+        die "partition-failover pre-second-promotion full checksum mismatch"
+    fi
+
+    info "partition failover: second promotion timeline $PF_PROMOTED_TIMELINE -> $((PF_PROMOTED_TIMELINE + 1)) (kill promoted s1, promote rebuilt old primary)"
+    kill_tree "$R1_DATA"
+    sleep 1
+    pf_second_promote_out=$(p_sql -c "SELECT pg_promote(true, $TIMEOUT)" 2>&1 || true)
+    if [ "$pf_second_promote_out" != "t" ]; then
+        die "partition-failover second pg_promote on rebuilt old primary failed: $pf_second_promote_out"
+    fi
+    wait_for_sql "partition-failover second promoted node out of recovery" "$TIMEOUT" "SELECT NOT pg_is_in_recovery()" "t"
+    pf_second_tli_hex=$(p_sql -c "SELECT substr(pg_walfile_name(pg_current_wal_lsn()), 1, 8)" 2>/dev/null || true)
+    case "$pf_second_tli_hex" in
+        [0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f]) ;;
+        *) die "partition-failover unexpected second-promotion timeline hex '$pf_second_tli_hex'" ;;
+    esac
+    PF_SECOND_PROMOTION_TIMELINE=$((16#$pf_second_tli_hex))
+    if [ "$PF_SECOND_PROMOTION_TIMELINE" -ne $((PF_PROMOTED_TIMELINE + 1)) ]; then
+        die "partition-failover second promotion timeline did not bump: $PF_PROMOTED_TIMELINE -> $PF_SECOND_PROMOTION_TIMELINE"
+    fi
+    if [ "$(p_sql -c "SELECT count(*) FROM pg_stat_replication" 2>/dev/null || true)" != "0" ]; then
+        die "partition-failover second promoted node pg_stat_replication not empty"
+    fi
+    pf_second_actual=$(p_sql -c "$pf_second_acked_sql" 2>/dev/null || true)
+    if [ "$pf_second_actual" != "$pf_second_expected" ]; then
+        die "partition-failover acked rows lost on second promotion: expected '$pf_second_expected' got '$pf_second_actual'"
+    fi
+    pf_second_rows=$(p_sql -c "SELECT string_agg(id::text, ',' ORDER BY id) FROM sync_drill_items WHERE id IN (800, 801, 820, 821, 822)" 2>/dev/null || true)
+    if [ "$pf_second_rows" != "$PF_SECOND_ACKED_ROWS" ]; then
+        die "partition-failover second promoted acked row set unexpected: '$pf_second_rows'"
+    fi
+    PF_SECOND_PROMOTED_ACKED_OK=1
+    pf_full_after_second=$(p_sql -c "$pf_full_sql" 2>/dev/null || true)
+    if [ "$pf_full_after_second" != "$pf_full_before_second" ]; then
+        die "partition-failover full checksum lost on second promotion: expected '$pf_full_before_second' got '$pf_full_after_second'"
+    fi
+    PF_SECOND_PROMOTED_CHECKSUM=$pf_full_after_second
+    if [ "$(p_sql -c "SELECT count(*) FROM sync_drill_items WHERE id IN (802, 810, 811)" 2>/dev/null || true)" != "0" ]; then
+        die "partition-failover local-only rows present on second promoted node"
+    fi
+    PF_SECOND_LOCAL_ONLY_ABSENT=1
+    PF_SECOND_COPIED_SYNC_NAMES=$(p_sql -c "SHOW synchronous_standby_names" 2>/dev/null || true)
+    if [ -n "$PF_SECOND_COPIED_SYNC_NAMES" ]; then
+        start_background_commit "$RUN_DIR/pf_second_copied_sync.out" \
+            "SET synchronous_commit=on; INSERT INTO sync_drill_items VALUES (823, 'pf_second_copied_sync');"
+        sleep 1.2
+        if ! client_alive; then
+            die "partition-failover second promoted commit with copied sync names did not block"
+        fi
+        pf_second_copied_wait=$(p_sql -c "SELECT wait_event FROM pg_stat_activity WHERE query LIKE '%pf_second_copied_sync%' AND pid <> pg_backend_pid() LIMIT 1" 2>/dev/null || true)
+        if [ "$pf_second_copied_wait" != "SyncRep" ]; then
+            die "partition-failover second copied-sync wait_event='$pf_second_copied_wait' (expected SyncRep)"
+        fi
+        pf_second_copied_victim=$(p_sql -c "SELECT pid FROM pg_stat_activity WHERE query LIKE '%pf_second_copied_sync%' AND pid <> pg_backend_pid() LIMIT 1" 2>/dev/null || true)
+        if [ -z "$pf_second_copied_victim" ]; then
+            die "partition-failover could not find second copied-sync waiter backend"
+        fi
+        p_sql -c "SELECT pg_cancel_backend($pf_second_copied_victim)" >/dev/null 2>&1 \
+            || die "partition-failover pg_cancel_backend on second copied-sync waiter failed"
+        wait_client_complete "partition-failover canceled second copied-sync commit" "$TIMEOUT"
+        if ! grep -q "canceling wait for synchronous replication due to user request" "$RUN_DIR/pf_second_copied_sync.out"; then
+            die "partition-failover canceled second copied-sync commit missing C warning: $(cat "$RUN_DIR/pf_second_copied_sync.out")"
+        fi
+        if [ "$(p_sql -c "SELECT count(*) FROM sync_drill_items WHERE id = 823" 2>/dev/null || true)" != "1" ]; then
+            die "partition-failover canceled second copied-sync row 823 was not committed locally per C SyncRep cancel semantics"
+        fi
+        PF_SECOND_COPIED_SYNC_LOCAL_COMMIT=1
+        PF_SECOND_COPIED_SYNC_BLOCKED=1
+        p_sql -c "ALTER SYSTEM SET synchronous_standby_names = '';" >/dev/null \
+            || die "partition-failover failed to clear second-promoted synchronous_standby_names"
+        p_sql -c "SELECT pg_reload_conf();" >/dev/null || die "partition-failover pg_reload_conf on second-promoted node failed"
+        wait_for_sql "partition-failover second-promoted sync names cleared" "$TIMEOUT" \
+            "SELECT current_setting('synchronous_standby_names')" ""
+        PF_SECOND_COPIED_SYNC_CLEARED=1
+    fi
+    p_sql -c "SET synchronous_commit=on; INSERT INTO sync_drill_items VALUES (824, 'pf_second_promoted_1');" >/dev/null \
+        || die "partition-failover second-promoted sync commit row 824 failed"
+    p_sql -c "SET synchronous_commit=local; INSERT INTO sync_drill_items VALUES (825, 'pf_second_promoted_2');" >/dev/null \
+        || die "partition-failover second-promoted local commit row 825 failed"
+    if [ "$(p_sql -c "SELECT count(*) FROM sync_drill_items WHERE id IN (824, 825)" 2>/dev/null || true)" != "2" ]; then
+        die "partition-failover second-promoted post-promote rows 824/825 missing"
+    fi
+    PF_SECOND_POST_PROMOTE_ROWS=2
+    if [ "$TLS_SCRAM" -eq 1 ]; then
+        pf_second_client_row=$(p_sql -F '|' -c "SELECT ssl, version FROM pg_stat_ssl WHERE pid = pg_backend_pid()" 2>&1) \
+            || die "partition-failover cannot inspect second-promoted client TLS state"
+        pf_second_client_ssl=${pf_second_client_row%%|*}
+        PF_SECOND_PROMOTE_POST_TLS_VERSION=${pf_second_client_row#*|}
+        if [ "$pf_second_client_ssl" != "t" ] || [ -z "$PF_SECOND_PROMOTE_POST_TLS_VERSION" ]; then
+            die "partition-failover second-promoted client connection is not using TLS (got '$pf_second_client_row')"
+        fi
+    fi
+    pf_second_copied_detail=""
+    if [ -n "$PF_SECOND_COPIED_SYNC_NAMES" ]; then
+        pf_second_copied_detail="; second copied sync names=$PF_SECOND_COPIED_SYNC_NAMES blocked=$PF_SECOND_COPIED_SYNC_BLOCKED cleared=$PF_SECOND_COPIED_SYNC_CLEARED"
+    fi
+    pf_tls_detail=""
+    if [ -n "$PF_REJOIN_CATCHUP_TLS_VERSION" ]; then
+        pf_tls_detail="$pf_tls_detail; rejoin TLS walsender=$PF_REJOIN_CATCHUP_TLS_VERSION"
+    fi
+    if [ -n "$PF_SECOND_PROMOTE_POST_TLS_VERSION" ]; then
+        pf_tls_detail="$pf_tls_detail; second-promote client TLS=$PF_SECOND_PROMOTE_POST_TLS_VERSION"
+    fi
+    record_step "partition_failover" "PASS" "fresh partition-triggered failover chain (policy=$PF_FENCE_POLICY_ACTIVE; unfenced split-brain characterized, not resolved; automatic_failover=false automatic_fencing=false): dropped proxy blocked sync commit (SyncRep) until canceled without sync ack (C cancel completed row 802 locally=$PF_BLOCKED_LOCAL_COMMIT), old primary accepted local-only row(s) [$PF_LOCAL_ONLY_ROWS]; promoted s1 TLI $PF_OLD_PRIMARY_TIMELINE->$PF_PROMOTED_TIMELINE while old primary remained TLI $PF_OLD_PRIMARY_TIMELINE (diverged), acked rows=[$PF_ACKED_ROWS] checksum=$PF_ACKED_CHECKSUM preserved on promoted, local-only rows absent there; inherited sync names=$PF_COPIED_SYNC_NAMES blocked until cleared; old primary wiped and rebuilt from promoted s1 via official pg_basebackup/pg_verifybackup, rejoined async then sync (state=$PF_REJOIN_SYNC_STATE), local-only rows excluded, received timeline $PF_PROMOTED_TIMELINE, full checksum=$PF_REJOIN_CHECKSUM matched; new sync rows=[$PF_REJOIN_SYNC_ROWS] checksum=$PF_REJOIN_SYNC_CHECKSUM replicated; second promotion $PF_PROMOTED_TIMELINE->$PF_SECOND_PROMOTION_TIMELINE preserved acked rows=[$PF_SECOND_ACKED_ROWS] checksum=$PF_SECOND_PROMOTED_CHECKSUM$pf_second_copied_detail; post-second-promote rows=$PF_SECOND_POST_PROMOTE_ROWS$pf_tls_detail" "$(( $(now_ms) - t0 ))"
 fi
 
 CURRENT_STEP="drill_complete"

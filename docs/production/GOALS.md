@@ -1432,6 +1432,30 @@ Details: `docs/production/soak-linux-results.md` (“W133 24h Linux soak
   single-host evidence: no fencing/quorum/auto-failover, hours/24-72h soak, real
   multi-host network/netem, power-loss/fsync, external PKI/HSM/mTLS credential
   stores, x86_64/release, or hosted workflow dispatch.
+- **W159 sync-rep partition-triggered failover + split-brain + rejoin/rebuild
+  chain:** `sync_replication_drill.sh` adds `--partition-failover` (requires
+  `--partition-proxy`) + `--failover-fence-policy unfenced|stop`: fresh
+  disposable primary+s1 split-brain phase with proxy drop blocking sync commit
+  on `SyncRep` (canceled; C cancel completes row 802 locally without sync ack),
+  old-primary local-only rows while unfenced (or manually SIGSTOPped with
+  `stop`, still no automatic fencing), s1 `pg_promote(true, timeout)` to TLI2
+  while old primary stays TLI1, acked rows 800/801 + checksum preserved on
+  promoted and local-only rows absent, inherited `synchronous_standby_names`
+  block-until-cleared (row 803 cancel-local), old primary wiped/rebased from
+  promoted s1 via official `pg_basebackup`+`pg_verifybackup`, async then sync
+  rejoin with local-only rows excluded, new sync rows 820..822, and second
+  promotion to TLI3 preserving acked rows 800/801/820/821/822 + full checksum
+  (copied sync names block-until-cleared on rebuilt node, rows 824/825 after).
+  Report `partition_failover` block fail-closed validated by
+  `experimental_report.py`/workflow trust+TLS sync-rep runs (native unchanged);
+  65 offline tests. Live on reused W140 Linux aarch64 artifact under
+  `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w159-syncrep/`: trust 16 steps,
+  TLS/SCRAM+cert-rotation 18 steps, stop-policy 12 steps all PASS; TLS rejoin
+  walsender/second-promote client TLSv1.3; no Rust bug found. Remaining:
+  automatic fencing/quorum/leader election/auto-failover (manual stop policy
+  only), hours/24-72h soak, true power-loss/fsync faults, real multi-host
+  network/netem latency, external PKI/HSM/mTLS credential stores, arbitrary
+  chain lengths, x86_64/release/CI dispatch.
 - **W149 WALGEN publication/loader wiring + live PITR negatives:** logged
   columnar publishes now emit `XLOG_SMGR_TABLE_DIR_GEN` and write/replace
   `dir/WALGEN` via tmp + durable rename; `MANIFEST_RESERVED_WALGEN`
@@ -1703,6 +1727,28 @@ Details: `docs/production/soak-linux-results.md` (“W133 24h Linux soak
   88.294ms/avg 49.943ms, soak 237 acked/0 errors; TLS+cert-rotation+proxy
   50ms+chain+10s soak PASS 17 steps, rows 480/481/482, 20 commits p99
   152.191ms/avg 115.970ms, soak 91 acked/0 errors; 60 offline tests.
+- **W159 sync-rep partition-triggered failover/split-brain/rejoin chain:**
+  added `--partition-failover` (requires `--partition-proxy`) and
+  `--failover-fence-policy unfenced|stop` to `sync_replication_drill.sh`:
+  fresh disposable cluster, proxy drop blocks a sync commit on `SyncRep`
+  (canceled; C cancel completes row 802 locally without sync ack), old primary
+  accepts local-only row 810 and (unfenced) 811 or is manually SIGSTOPped
+  before promotion with `stop`, s1 `pg_promote` to TLI2 while old primary stays
+  TLI1 (timeline divergence), acked rows 800/801 checksum preserved and
+  local-only rows absent on promoted, inherited sync names cleared (row 803
+  cancel-local), old primary stopped/wiped/rebuilt from promoted s1 via
+  official `pg_basebackup`+`pg_verifybackup`, rebased async then sync with
+  local-only rows excluded, new sync rows 820/821/822, second promotion to
+  TLI3 preserving acked rows `800,801,820,821,822`/checksum and clearing copied
+  sync names (row 823 cancel-local, post rows 824/825). Live Linux arm64
+  `postgres:18` on reused W140 artifact: trust 16 steps, TLS/SCRAM+cert
+  rotation 18 steps, stop-policy 12 steps PASS; TLS rejoin walsender and
+  second-promote client TLSv1.3; report `partition_failover` fail-closed
+  validated by `experimental_report.py` and workflow trust/TLS sync-rep runs;
+  65 offline tests; no Rust bug found. Still experimental disposal
+  single-host characterization, not production HA/fencing/SLA (no automatic
+  fencing/quorum/auto-failover, hours soak, power-loss/fsync, real multi-host
+  network, arbitrary chain, external PKI/HSM/mTLS, or hosted workflow dispatch).
 - **W157 local Linux release dry-run equivalent:** built current 43a5936828
   Linux arm64 **dist** six-binary `main_main/full` artifact in digest-pinned
   Debian 12 `rust@sha256:a339861...` (359 s; 876-file share); all six
