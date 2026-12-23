@@ -34,7 +34,18 @@ so the next 24h/72h rerun fails closed on battery, closed lid/clamshell,
 missing wake-lock, or any host suspend gap; see the host wake-guard section
 and [`docs/runbooks/soak-host-wake-guard.md`](../runbooks/soak-host-wake-guard.md).
 Do not quote either W133 or W139 as a completed clean 24h/72h result; analyzer
-thresholds are unchanged and must not be relaxed to hide host gaps.
+thresholds are unchanged and must not be relaxed to hide host gaps. W171
+closes the cadence-reporting gap: `soak_report.py` now gates `sample_cadence`
+against `sample_interval_s` (default 0 allowed missed intervals, post-sample
+excluded) and emits a `cadence` summary object, so `connection_soak.sh`/
+`soak_long.sh` checkpoints and `--collect` fail closed on host/VM wall-time
+gaps. Re-analysis of a read-only copy of W139's in-progress CSV reports
+`[FAIL] sample_cadence` (`missed_intervals=681`, `max_gap_s=13349`, 3 gaps)
+while `per_connection_memory`/`rss_slope`/errors still PASS (evidence under
+`/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w171-long-soak-cadence/`). The
+already-running W139 automation still uses its old worktree scripts, so its
+final collect must still be recorded as gap-tainted manually; future runs use
+the gated analyzer.
 
 ## Why this exists
 
@@ -76,8 +87,10 @@ Files:
 - `scripts/soak/connection_soak.sh` — configurable soak driver (bash,
   `set -euo pipefail`, `--help`, `--dry-run`/`--plan`).
 - `scripts/soak/soak_report.py` — stdlib-only analyzer (linear RSS slope,
-  per-connection memory estimate, threshold checks, summary JSON,
-  `--self-test` with synthetic CSVs).
+  per-connection memory estimate, `sample_cadence` gap gate from
+  `--metadata` `sample_interval_s` or `--expected-sample-interval`,
+  `--max-missed-intervals` default 0, threshold checks, `cadence`/`checks`
+  summary JSON, `--self-test` with synthetic CSVs).
 - `scripts/soak/soak_long.sh` — 24–72h orchestrator around
   `connection_soak.sh`: `--duration`, periodic stable checkpoints,
   `--status`, `--collect`, wrapper metadata/exit propagation, `--dry-run`
@@ -139,8 +152,12 @@ scripts/soak/connection_soak.sh --idle-conns 1000 --active-conns 64 \
   --output-dir /var/tmp/soak-1k-64a
 
 # Analyze an existing CSV standalone (exit 0 pass, 1 fail, 2 input error).
+# Fail-closed cadence check needs the expected sample interval from metadata
+# (sample_interval_s) or --expected-sample-interval; missing it fails
+# sample_cadence instead of silently skipping the gap gate.
 python3 scripts/soak/soak_report.py --csv /var/tmp/soak-1k-24h/samples.csv \
   --summary-json /var/tmp/soak-1k-24h/summary.json \
+  --metadata /var/tmp/soak-1k-24h/run-meta.json \
   --target-conns 1064 --max-mb-per-conn 1.0 --max-slope-mb-per-hour 1.0
 
 # Synthetic analyzer unit tests (stdlib only, no server needed).
@@ -354,6 +371,19 @@ Outputs added under `--output-dir`:
   metadata fallback, launcher delegation); `soak_report.py --self-test` and
   the new test are wired into `scripts/ci/verify-all.sh --lane
   script-dry-runs`.
+- **W171 cadence gate:** `soak_long.sh` checkpoints and `--collect` pass
+  `--expected-sample-interval` from `run-meta.json`/`long-soak-meta.json` to
+  `soak_report.py` (which also derives it from `--metadata`). `summary.json`
+  includes `cadence` (`expected_interval_s`, `max_gap_s`, `missed_intervals`,
+  `gap_count`, `row_count`, `elapsed_row_count`, `allowed_missed_intervals`)
+  and a `sample_cadence` check; default allowed missed intervals is 0, and
+  missing expected interval/insufficient cadence rows fail closed. The final
+  `post` sample is excluded from cadence (consistent with bounded CI), while
+  memory/slope/error/timeout thresholds are unchanged. `--status` retains the
+  live cadence warning and its summary digest shows `[FAIL] sample_cadence`
+  after a gapped collect/checkpoint. Do not use `--max-missed-intervals` to
+  green a release claim (diagnostic only); W139 final collection remains
+  gap-tainted regardless of its old automation's summary.
 
 `connection_soak.sh` server-process discovery filters out wrapper processes
 (`soak_long.sh`, `linux_container_soak.sh`) as well as `connection_soak.sh`/
@@ -828,8 +858,17 @@ Minimum per run (summary JSON + CSV already capture most):
 A run passes only if all of these pass:
 
 1. `samples`: at least two valid RSS samples.
-2. `server_alive`: no sample shows the server process exited.
-3. `per_connection_memory`: `mb_per_conn <= --max-mb-per-conn` (default
+2. `sample_cadence`: `missed_intervals <= --max-missed-intervals` (default 0)
+   computed on adjacent non-`post` samples from the expected interval
+   (`--expected-sample-interval` or metadata `sample_interval_s`). Missing
+   expected interval, fewer than two elapsed rows, non-monotonic elapsed time,
+   or any gap above the allowed count fails closed; `summary.cadence` records
+   `expected_interval_s`/`max_gap_s`/`missed_intervals`/`gap_count`/counts.
+   Host/VM suspension or sampler stalls are gap-tainted/incomplete evidence,
+   never a clean 24h/72h PASS; the explicit `--max-missed-intervals` override
+   is for diagnostics only and must not be used to green a release claim.
+3. `server_alive`: no sample shows the server process exited.
+4. `per_connection_memory`: `mb_per_conn <= --max-mb-per-conn` (default
    `1.0` MB/conn, the G3 target). **Current known state**: the macOS campaign
    measured 3.46 warmed / 2.99 passivated fp MB/conn
    (`connection-scaling.md:15-39`), and the D4 Linux idle floor is ~6 MB/conn
@@ -837,15 +876,15 @@ A run passes only if all of these pass:
    **fail** this default gate until the floor work lands or the target is
    formally revised. Do not hide that by raising the threshold in a release
    report; record the threshold and exception explicitly.
-4. `rss_slope`: `slope_mb_per_hour <= --max-slope-mb-per-hour` (default
+5. `rss_slope`: `slope_mb_per_hour <= --max-slope-mb-per-hour` (default
    `1.0` MB/h). For the unresolved soak RSS-creep marker, tighten the release
    gate (e.g. `0.5` MB/h or near-zero within noise) once a baseline is
    established; record slope, R², and duration.
-5. `errors`: final `errors_total <= --max-errors` (default 0). Any non-zero
+6. `errors`: final `errors_total <= --max-errors` (default 0). Any non-zero
    count must be triaged from logs; expected queue-timeout scenario rows may
    set `--max-timeouts`/`--max-errors` explicitly and document why.
-6. `timeouts`: final `timeouts_total <= --max-timeouts` (default 0).
-7. Supplementary (not currently gated, inspect manually): `server_errors_total`
+7. `timeouts`: final `timeouts_total <= --max-timeouts` (default 0).
+8. Supplementary (not currently gated, inspect manually): `server_errors_total`
    and `query_cancels_total` zero for normal rows; `sampler_errors_total` zero
    (or explained); disk growth bounded; achieved connections equal target;
    `conns_admission_waiting` and queue counters consistent with the scenario.

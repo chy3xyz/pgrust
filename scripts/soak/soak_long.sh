@@ -9,7 +9,8 @@
 #   * wrapper metadata/status so completion and interruption are detectable;
 #   * read-only --status for a live/completed run directory;
 #   * --collect to (re)analyze samples.csv with thresholds recorded in
-#     run-meta.json and write summary.json;
+#     run-meta.json (or long-soak-meta.json fallback) and write summary.json;
+#     sample cadence gaps fail closed via soak_report.py sample_cadence;
 #   * --dry-run/--plan delegating prerequisite/tuning checks to
 #     connection_soak.sh --dry-run without contacting a server or writing.
 #
@@ -107,8 +108,9 @@ Long-soak options:
                            (read-only; no server connection)
   --collect                Snapshot samples.csv and run soak_report.py to
                            write DIR/summary.json using thresholds recorded in
-                           DIR/run-meta.json (refuses while driver is alive
-                           unless --force)
+                           DIR/run-meta.json (or DIR/long-soak-meta.json
+                           fallback); sample cadence gaps fail sample_cadence
+                           (refuses while driver is alive unless --force)
   --force                  With --collect only: allow analysis while driver alive
   --dry-run, --plan        Print the resolved plan (delegates prerequisite/
                            tuning checks to connection_soak.sh --dry-run)
@@ -157,14 +159,20 @@ Monitoring / completion:
   missing (killed/interrupted), run:
     scripts/soak/soak_long.sh --collect --output-dir DIR
   which writes DIR/summary.json from complete CSV rows using thresholds from
-  DIR/run-meta.json. An analyzer threshold failure (exit 1) is an honest FAIL
-  (e.g. measured MB/conn above --max-mb-per-conn); do not edit thresholds to
-  turn a run green.
+  DIR/run-meta.json (or DIR/long-soak-meta.json fallback). Analyzer checks
+  include sample_cadence (host/VM wall-time gaps fail closed with 0 allowed
+  missed intervals); an analyzer threshold/cadence failure (exit 1) is an
+  honest FAIL (e.g. measured MB/conn above --max-mb-per-conn or a sample gap);
+  do not edit thresholds or bypass cadence to turn a run green.
 
 Honesty notes:
   * Checkpoint slopes during the first hour include the connection ramp/burst
     and are diagnostic only; the final summary's hold-phase slope over the
     whole duration is the gated slope.
+  * The final summary also gates sample_cadence against sample_interval_s
+    (post-workload sample excluded); host/VM suspension or sampler stalls
+    make summary.pass=false with explicit missed_intervals/max_gap_s. Report
+    gap-tainted runs as incomplete evidence, not a clean 24h/72h PASS.
   * The 24h/72h soak does not by itself prove the <=1 MB/conn target; report
     steady RSS/PSS MB/conn and slope with duration and thresholds.
 
@@ -389,13 +397,17 @@ require_runtime_tools() {
 }
 
 build_analyzer_args() {
-    local csv_path="$1" summary_path="$2" include_meta="$3"
+    local csv_path="$1" summary_path="$2" include_meta="$3" expected
     ANALYZER_ARGS=(--csv "$csv_path" --summary-json "$summary_path"
         --target-conns "$TARGET_CONNS"
         --max-mb-per-conn "$MAX_MB_PER_CONN"
         --max-slope-mb-per-hour "$MAX_SLOPE_MB_PER_HOUR"
         --max-errors "$MAX_ERRORS"
         --max-timeouts "$MAX_TIMEOUTS")
+    expected="$(meta_value sample_interval_s "")"
+    if [ -n "$expected" ]; then
+        ANALYZER_ARGS+=(--expected-sample-interval "$expected")
+    fi
     if [ "$include_meta" = "1" ] && [ -s "$OUTDIR/run-meta.json" ]; then
         ANALYZER_ARGS+=(--metadata "$OUTDIR/run-meta.json")
     fi
@@ -1057,6 +1069,11 @@ with open(sys.argv[1], "r", encoding="utf-8", errors="replace", newline="") as h
     reader = csv.DictReader(handle)
     for sample in reader:
         all_samples.append(sample)
+        phase = (sample.get("phase") or "").strip().lower()
+        # The post-workload sample is excluded from continuous cadence, same
+        # as soak_report.py / soak_ci_report.py.
+        if phase == "post":
+            continue
         try:
             elapsed_values.append(float(sample.get("elapsed_s", "")))
         except (TypeError, ValueError):
@@ -1121,19 +1138,23 @@ PY
 }
 
 build_collect_flags() {
-    local flags="" target max_mb max_slope max_err max_to
+    local flags="" target max_mb max_slope max_err max_to expected
     TARGET_CONNS=$((IDLE_CONNS + ACTIVE_CONNS))
     target="$(meta_value target_conns "$TARGET_CONNS")"
     max_mb="$(meta_value max_mb_per_conn "$MAX_MB_PER_CONN")"
     max_slope="$(meta_value max_slope_mb_per_hour "$MAX_SLOPE_MB_PER_HOUR")"
     max_err="$(meta_value max_errors "$MAX_ERRORS")"
     max_to="$(meta_value max_timeouts "$MAX_TIMEOUTS")"
+    expected="$(meta_value sample_interval_s "")"
     is_pos_int "$target" || target="$TARGET_CONNS"
     is_number "$max_mb" || max_mb="$MAX_MB_PER_CONN"
     is_number "$max_slope" || max_slope="$MAX_SLOPE_MB_PER_HOUR"
     is_nonneg_int "$max_err" || max_err="$MAX_ERRORS"
     is_nonneg_int "$max_to" || max_to="$MAX_TIMEOUTS"
     flags="--target-conns ${target} --max-mb-per-conn ${max_mb} --max-slope-mb-per-hour ${max_slope} --max-errors ${max_err} --max-timeouts ${max_to}"
+    if [ -n "$expected" ]; then
+        flags="$flags --expected-sample-interval ${expected}"
+    fi
     if [ -s "$OUTDIR/run-meta.json" ]; then
         flags="$flags --metadata ${OUTDIR}/run-meta.json"
     fi
@@ -1141,7 +1162,7 @@ build_collect_flags() {
 }
 
 collect_mode() {
-    local snap target max_mb max_slope max_err max_to rc=0
+    local snap target max_mb max_slope max_err max_to expected rc=0
     if [ -z "$OUTDIR" ]; then usage_error "--collect requires --output-dir DIR"; fi
     if [ ! -d "$OUTDIR" ]; then fail_prereq "output directory not found: $OUTDIR"; fi
     require_runtime_tools
@@ -1160,6 +1181,7 @@ collect_mode() {
     max_slope="$(meta_value max_slope_mb_per_hour "$MAX_SLOPE_MB_PER_HOUR")"
     max_err="$(meta_value max_errors "$MAX_ERRORS")"
     max_to="$(meta_value max_timeouts "$MAX_TIMEOUTS")"
+    expected="$(meta_value sample_interval_s "")"
     is_pos_int "$target" || target="$TARGET_CONNS"
     is_number "$max_mb" || max_mb="$MAX_MB_PER_CONN"
     is_number "$max_slope" || max_slope="$MAX_SLOPE_MB_PER_HOUR"
@@ -1171,6 +1193,9 @@ collect_mode() {
         --max-slope-mb-per-hour "$max_slope"
         --max-errors "$max_err"
         --max-timeouts "$max_to")
+    if [ -n "$expected" ]; then
+        ANALYZER_ARGS+=(--expected-sample-interval "$expected")
+    fi
     if [ -s "$OUTDIR/run-meta.json" ]; then
         ANALYZER_ARGS+=(--metadata "$OUTDIR/run-meta.json")
     fi

@@ -528,7 +528,7 @@ lane_script_dry_runs() {
         echo "FAIL: scripts/soak/soak_report.py --self-test failed" >&2
         exit 1
     fi
-    if ! grep -q '^self-test OK: 6 cases passed$' <<< "$out"; then
+    if ! grep -q '^self-test OK: 10 cases passed$' <<< "$out"; then
         printf '%s\n' "$out" >&2
         echo "FAIL: scripts/soak/soak_report.py --self-test did not print its pass summary" >&2
         exit 1

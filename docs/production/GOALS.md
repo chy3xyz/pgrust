@@ -2062,6 +2062,38 @@ host `~/.cargo` not mounted writable):
   multi-node fencing/scale soak/x86_64/release, hosted Actions dispatch.
 
 
+### Item 6 follow-up W171 (2026-12-23)
+
+- **W171 long-soak final report cadence gap gate:** wired sample-cadence
+  analysis into `scripts/soak/soak_report.py` (used by
+  `connection_soak.sh`, `soak_long.sh` checkpoints/`--collect`): derives
+  expected `sample_interval_s` from `--metadata` or explicit
+  `--expected-sample-interval` (missing/fewer-than-two/non-monotonic elapsed
+  fails closed), excludes the post-workload sample, computes
+  missed intervals/max gap over full non-post CSV with default
+  `--max-missed-intervals 0`, emits `sample_cadence` check + top-level
+  `cadence` object (`expected_interval_s`, `max_gap_s`, `missed_intervals`,
+  `gap_count`, `row_count`, `elapsed_row_count`, `allowed_missed_intervals`),
+  and fails `summary.pass`/exits 1 on gaps while memory/slope/error/timeout
+  thresholds stay unchanged. `soak_long.sh` passes interval from
+  run-meta.json/long-soak-meta.json and keeps `--status` cadence warning (now
+  excluding post; summary digest shows `[FAIL] sample_cadence` after gapped
+  collect/checkpoint). Tests: `test_soak_long.sh` 117 checks (gapped collect
+  rc 1/pass false/exact cadence counts, missing metadata fail-closed, direct
+  override, status digest; existing CI gap test still passes),
+  `soak_report.py --self-test` 10 cases (regular/meta/gap/missing/short),
+  `soak_ci_report.py --self-test` 6 unchanged, verify-all self-test count
+  updated. Read-only W139 copy evidence
+  (`/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w171-long-soak-cadence/`):
+  `soak_report.py` and `soak_long.sh --collect --force` exit 1 with
+  `[FAIL] sample_cadence actual=681 limit=0` (`max_gap_s=13349`, 3 gaps)
+  while `per_connection_memory=0.982`, `rss_slope=0.431`, errors/timeouts 0
+  PASS; `--status` shows warning and after collect `summary: pass=false` +
+  `[FAIL] sample_cadence`. Remaining: W139 already-running automation uses
+  old worktree scripts, so its final collect still needs manual gap caveat
+  (gap-tainted/incomplete, not clean 24h); next clean 24h/72h rerun on
+  wake-safe host uses gated report and remains open; thresholds unchanged.
+
 ### Item 6 follow-up W170 (2026-12-23)
 
 - **W170 experimental automatic failover state machine characterization:**
