@@ -577,6 +577,51 @@ verify. It is not a verification pass.
   stay conservative refusals, no true power-loss/torn-write lab (dm-flakey
   absent), multi-node fencing/scale soak/x86_64/archive-offsite-encryption
   and hosted workflow dispatch remain open.
+- W188 update: extended offline publisher commit-status classification in
+  `crates/bin/pg_checksums/src/{xact,wal,walgen,repair,main}.rs` (Cargo deps
+  unchanged): (1) `DB_SHUTDOWNED_IN_RECOVERY` now trusts explicit complete
+  `pg_xact` `COMMITTED`/`ABORTED` statuses while keeping in-progress recovery
+  publishers `in-progress` fail-closed; (2) `wal.rs` validates and decodes
+  standard PG18 `RM_XACT_ID` `COMMIT`/`ABORT`/`PREPARE`/`COMMIT_PREPARED`/
+  `ABORT_PREPARED` records (payload layouts/subxacts/prepared header), fails
+  check/refuses repair on malformed records (`Bad WAL transaction records`),
+  and correlates bare 32-bit WAL xids only inside the full-xid `nextXid`/
+  `oldestXid` window, after the latest `TABLE_DIR_GEN` LSN for that publisher
+  fxid and (clean primary) at/before the shutdown checkpoint; terminal WAL
+  records supplement missing/truncated CLOG and resolve prepared files, while
+  CLOG-vs-WAL or WAL self-conflicts become explicit `unknown` failures;
+  (3) complete `pg_subtrans` pages resolve `SUB_COMMITTED` parent chains
+  (bounded/cycle-checked, committed/aborted/crash-abort; missing/truncated/
+  invalid/unknown fail closed); (4) `prepared-file`-only missing-CLOG status is
+  `in-progress`; all verdicts/errors/verbose ignored notes now include
+  `[evidence: CLOG|WAL|CLOG+WAL|prepared-file|none]`. Committed/in-progress/
+  prepared/unknown refusals, malformed/conflicting `TABLE_DIR_GEN` handling,
+  `WALGEN`/CURRENT binding and zero-write repair refusal semantics are
+  unchanged. Tests: `pg_checksums_cli` **68 CLI + 25 unit** on macOS
+  (**69 CLI + 25 unit** on Linux incl. cfg shim test; was 60/61 + 17), fmt/
+  clippy/security-ratchet pass; new CLI tests cover recovery state,
+  WAL/prepared/subxact resolution, conflicts, missing/truncated CLOG with WAL,
+  pg_subtrans resolved/missing, oldest/future fxids, malformed XACT check+
+  repair refusal, and WAL/recovery-proven repair rebuilds. Live Linux arm64
+  (`postgres:18 --network none`, W161 pgrust artifact + fresh `pg_checksums`
+  SHA-256 `45fbd59e491351fe2d59407f185735bf7b2797a3833f9bcd3dcede40510186f5`):
+  crash fixture (publisher 757, oldest 745/next 758, CLOG 0) check PASS
+  read-only 3 ignored `[evidence: CLOG]` + repair no-op; recovery-state copies
+  in-progress refusal, aborted ignored+repair no-op, committed refusal+zero-
+  write repair; synthetic prepared fail-closed (check+repair zero writes);
+  synthetic pg_subtrans committed refusal/aborted ignored/missing unknown;
+  fresh explicit-rollback fixture real WAL `RM_XACT ABORT` record proved
+  aborted with removed and truncated `pg_xact` (`[evidence: WAL]`), CLOG
+  committed vs WAL abort conflict failed closed, and WAL-only repair restored
+  the byte-identical effective `WALGEN`; `W188_LIVE_RESULT: PASS`, evidence
+  `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w188-pgchecksums-xact/`.
+  Remaining limits: recovery/standby used `DB_SHUTDOWNED_IN_RECOVERY`
+  state-patched copies of a real stopped PGDATA (no separately built live
+  hot-standby stop); recovery in-progress still fail-closed; WAL has no full
+  xid so correlation uses `nextXid`/`oldestXid` + LSN ordering and rejects
+  ambiguity; prepared-file contents/partial `pg_subtrans` pages are not
+  parsed; true power-loss/dm-flakey, multi-node fencing/scale soak, x86_64/
+  release and hosted Actions dispatch remain open.
 - W124 update: fixed two offline-tool correctness gaps and re-ran the W120 live
   Linux validation with rebuilt workspace binaries on the W109 arm64 artifact:
   `pg_checksums` now skips pgrust `pgrcolumnar` per-table directories

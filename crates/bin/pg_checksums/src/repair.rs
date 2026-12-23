@@ -260,6 +260,7 @@ fn plan_table(
             &locator,
             effective,
             &ignored_aborted,
+            oracle,
         ));
     }
     if !stamped {
@@ -480,11 +481,17 @@ pub(crate) fn repair_walgen(
     cf: &ControlFileData,
 ) -> Result<RepairSummary, RepairError> {
     let scan = wal::scan_wal_dirs(wal_dirs).map_err(RepairError::Refused)?;
-    let oracle = XactStatusOracle::new(datadir, cf);
+    let oracle = XactStatusOracle::with_wal(datadir, cf, &scan.xact, &scan.publisher_lsns);
     if !scan.malformed_generations.is_empty() {
         return Err(RepairError::Refused(format!(
             "provided WAL has malformed TABLE_DIR_GEN record(s): {}",
             scan.malformed_generations.join("; ")
+        )));
+    }
+    if !scan.malformed_xacts.is_empty() {
+        return Err(RepairError::Refused(format!(
+            "provided WAL has malformed RM_XACT transaction record(s): {}",
+            scan.malformed_xacts.join("; ")
         )));
     }
     let mut table_dirs: Vec<(String, u64)> = Vec::new();

@@ -163,16 +163,18 @@ pub(crate) fn ignored_aborted_note(
     locator: &str,
     effective: u64,
     ignored: &[&WalGenRecord],
+    oracle: &XactStatusOracle,
 ) -> String {
     let list = ignored
         .iter()
         .map(|rec| {
             format!(
-                "gen {} publisher fxid {} (LSN {}, timeline {})",
+                "gen {} publisher fxid {} (LSN {}, timeline {}; status {})",
                 rec.stamp.gen,
                 rec.stamp.publisher_fxid,
                 rec.lsn_text(),
-                rec.timeline
+                rec.timeline,
+                oracle.verdict(rec.stamp.publisher_fxid).describe()
             )
         })
         .collect::<Vec<_>>()
@@ -553,6 +555,7 @@ fn bind_table_with_stamp(
             &locator,
             effective,
             &ignored_aborted,
+            oracle,
         ));
     }
     if issues.is_empty() && has_active_records {
