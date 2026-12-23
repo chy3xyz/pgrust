@@ -1965,3 +1965,47 @@ provenance attestations; hosted dry-run/tag release unexecuted. Evidence:
   conservative refusals; the W161 filesystem drill was updated accordingly.
   Evidence:
   `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w161-powerloss/`.
+
+
+### W170 update (2026-12-23): experimental automatic failover state machine
+
+- Added `scripts/replication/ha_auto_failover_drill.sh` (gated
+  `--experimental-ha-auto-failover`, default exit 3 no temp dirs/artifacts,
+  `--check`/`--dry-run`, bounded `--lease-ms`/`--renew-ms`/
+  `--failure-timeout-ms`/`--timeout`, `--report`, reuse of pgrust artifact +
+  official PG18 tools in disposable `postgres:18 --network none`). State
+  machine `STABLE -> SUSPECT -> FENCING -> PROMOTING -> REJOIN` with terminal
+  `REFUSED`, 3 localhost Perl TCP witnesses + majority lease epoch/renewal
+  loop, bounded probes (SQL timeout, process table, lease renewal/expiry, sync
+  standby state), and **local process-stop fencing only**
+  (`fencing_kind=local_process_stop`; SIGCONT+SIGKILL old-primary tree +
+  process-table/write-probe confirmation; not STONITH/remote/hardware/storage
+  fencing). Negative B witness minority 1/3 + proxy partition: renewal
+  `NO_MAJORITY`, canceled SyncRep local-only row 902, epoch 2 promotion 1/3
+  `REFUSED NO_MAJORITY` (no fence/promote, standby recovery, no timeline 2),
+  stale epoch 1 0/3 `STALE_EPOCH`. Negative C epoch 2 majority 3/3 + injected
+  fence confirmation failure: `FENCE_UNCONFIRMED` refusal, no promote, old
+  primary alive, no dual-write. Positive A SIGSTOP primary + expired lease +
+  partition: bounded SQL probe failure, failure window, epoch 2 majority 3/3,
+  local process-stop fence confirmed before `pg_promote(true, timeout)`,
+  timeline 1->2, acked rows 900/901 checksum preserved, local-only 902 absent,
+  copied sync names cleared, row 904, no dual-writable rows; rejoin via
+  official `pg_basebackup`+`pg_verifybackup` async->sync with checksums
+  matched (lab failover RTO 3634 ms, single-host observation only not SLA).
+- Added `scripts/ci/experimental_report.py ha-auto-failover` fail-closed
+  validator + `scripts/replication/test_ha_auto_failover_report.py` (17 Python
+  report tests), extended `scripts/replication/test_replication_drills.sh`
+  (+11; 97 host/96 `postgres:18` where python3 report case is skipped), wired
+  Python report tests into `verify-all.sh --lane script-dry-runs`, and added
+  gated `ha_auto_failover` input/job in
+  `.github/workflows/experimental-live-drills.yml` (local actionlint PASS,
+  hosted dispatch pending). Live `postgres:18 --network none` on reused W140
+  artifact (`/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w170-ha-auto-failover/`):
+  drill PASS exit 0 (7 steps, 14 s), report validator PASS, 14 live-report
+  tamper mutations rejected exit 1; no pgrust Rust bug/fix.
+- Remaining: production HA/failure detector/consensus, multi-host
+  partitions/time skew/storage-level lease fencing, STONITH/hardware/remote
+  fencing, production RTO/RPO/SLA guarantees, autonomous reconciliation/
+  automatic rejoin, real power-loss/fsync faults, long-duration soak,
+  x86_64/release, hosted workflow dispatch, and pgrust promotion/failover
+  remains gated/experimental (native PG18 is source of truth).

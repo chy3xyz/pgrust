@@ -20,6 +20,9 @@ Kinds:
   split-brain        experimental HA split-brain/fencing characterization
   ha-quorum          experimental single-host quorum+fencing coordinator
                      characterization (disposable witness simulation)
+  ha-auto-failover   experimental single-host automatic failover state machine
+                     characterization (localhost witnesses + local process-stop
+                     fencing only; not production HA/STONITH/consensus)
   walgen-fault-repair experimental WALGEN publish fault-injection + offline
                      repair drill (error-return fault injection only)
   netns-partition    experimental real kernel network-namespace/netem/iptables
@@ -790,6 +793,532 @@ def render_ha_quorum(report, path):
              rejoin.get("new_sync_checksum"), rejoin.get("final_checksum")))
 
 
+
+def _transitions_for(transitions, scenario):
+    return [t for t in transitions if t.get("scenario") == scenario]
+
+
+def _require_transition_sequence(transitions, scenario, expected_pairs):
+    entries = _transitions_for(transitions, scenario)
+    check(len(entries) >= len(expected_pairs),
+          "HA auto-failover scenario %s must record transitions %r, got %r"
+          % (scenario, expected_pairs, [(t.get("from"), t.get("to")) for t in entries]))
+    # Ordered subsequence match on (from, to) pairs with monotonic timestamps.
+    idx = 0
+    last_at = -1
+    for expected in expected_pairs:
+        found = False
+        while idx < len(entries):
+            entry = entries[idx]
+            idx += 1
+            if (entry.get("from"), entry.get("to")) == expected:
+                at = entry.get("at_ms")
+                check(isinstance(at, int) and not isinstance(at, bool) and at >= last_at,
+                      "HA auto-failover scenario %s transitions must have monotonic at_ms timestamps" % scenario)
+                last_at = at
+                found = True
+                break
+        check(found, "HA auto-failover scenario %s missing ordered transition %s -> %s"
+              % (scenario, expected[0], expected[1]))
+    return entries
+
+
+def render_ha_auto_failover(report, path):
+    # Fail-closed validation of the W170 experimental automatic failover state
+    # machine drill. Single-host disposable witness + local process-stop
+    # fencing characterization only; never production HA/failure-detector/
+    # consensus/STONITH evidence.
+    check(report.get("drill") == "ha_auto_failover",
+          "HA auto-failover report has unexpected drill %r" % report.get("drill"))
+    check(report.get("status") == "PASS",
+          "HA auto-failover status must be PASS, got %r" % report.get("status"))
+    check(report.get("exit_code") == 0,
+          "HA auto-failover must record exit_code=0, got %r" % report.get("exit_code"))
+    check(report.get("experimental_ha_auto_failover") is True,
+          "HA auto-failover must report experimental_ha_auto_failover=true")
+    check(report.get("production_supported") is False,
+          "HA auto-failover must report production_supported=false")
+    check(report.get("automatic_failover") is True,
+          "HA auto-failover must report automatic_failover=true (positive path exercised)")
+    check(report.get("automatic_fencing") is True,
+          "HA auto-failover must report automatic_fencing=true for the local process-stop drill")
+    check(report.get("fencing_kind") == "local_process_stop",
+          "HA auto-failover fencing_kind must be local_process_stop, got %r"
+          % report.get("fencing_kind"))
+    check(report.get("consensus_simulation") is True,
+          "HA auto-failover must report consensus_simulation=true")
+    check(report.get("stonith_proof") is False,
+          "HA auto-failover must report stonith_proof=false")
+    check(report.get("production_fencing") is False,
+          "HA auto-failover must report production_fencing=false")
+    topology = str(report.get("topology", "")).lower()
+    for needle in ("single-host", "simulation", "local process-stop", "not",
+                   "consensus", "stonith", "production ha"):
+        check(needle in topology,
+              "HA auto-failover topology lost scope marker %r: %r"
+              % (needle, report.get("topology")))
+    gate = report.get("gate", {})
+    check(isinstance(gate, dict), "HA auto-failover gate block must be an object")
+    check(gate.get("flag") == "--experimental-ha-auto-failover",
+          "HA auto-failover gate flag must be --experimental-ha-auto-failover, got %r"
+          % gate.get("flag"))
+    check(gate.get("default_exit_code") == 3,
+          "HA auto-failover gate must record default_exit_code=3, got %r"
+          % gate.get("default_exit_code"))
+    check(gate.get("live_flag_enabled") is True,
+          "HA auto-failover gate must report live_flag_enabled=true")
+    check(gate.get("manual_gated_promotion") is False,
+          "HA auto-failover gate must report manual_gated_promotion=false")
+    check(gate.get("bounded_config") is True,
+          "HA auto-failover gate must report bounded_config=true")
+    cfg = report.get("config", {})
+    check(isinstance(cfg, dict), "HA auto-failover config block must be an object")
+    for key, lo, hi in (("lease_ms", 500, 60000), ("renew_ms", 50, 10000),
+                        ("failure_timeout_ms", 100, 30000), ("timeout_seconds", 1, 600)):
+        val = cfg.get(key)
+        check(isinstance(val, int) and not isinstance(val, bool) and lo <= val <= hi,
+              "HA auto-failover config.%s must be bounded integer %d..%d, got %r"
+              % (key, lo, hi, val))
+    check(cfg.get("renew_ms") <= cfg.get("lease_ms"),
+          "HA auto-failover renew_ms must be <= lease_ms")
+    check(cfg.get("bounded") is True, "HA auto-failover config must record bounded=true")
+    scope = str(cfg.get("rt0_scope", "")).lower()
+    check("single-host" in scope and "not production" in scope,
+          "HA auto-failover config.rt0_scope lost single-host/not-production marker: %r"
+          % cfg.get("rt0_scope"))
+    sm = report.get("state_machine", {})
+    check(isinstance(sm, dict), "HA auto-failover state_machine block must be an object")
+    check(sm.get("name") == "experimental_auto_failover_state_machine",
+          "HA auto-failover state_machine.name unexpected: %r" % sm.get("name"))
+    check(sm.get("states") == ["STABLE", "SUSPECT", "FENCING", "PROMOTING", "REJOIN"],
+          "HA auto-failover state_machine.states changed: %r" % sm.get("states"))
+    check(sm.get("terminal_refusal_state") == "REFUSED",
+          "HA auto-failover terminal refusal state must be REFUSED")
+    check(sm.get("bounded") is True, "HA auto-failover state_machine must be bounded")
+    transitions = sm.get("transitions", [])
+    check(isinstance(transitions, list) and transitions,
+          "HA auto-failover state_machine.transitions must be a non-empty list")
+    check(sm.get("transition_count") == len(transitions),
+          "HA auto-failover transition_count must match transitions length")
+    for entry in transitions:
+        check(isinstance(entry, dict), "HA auto-failover transition must be an object")
+        for field in ("scenario", "from", "to", "reason", "at_ms", "elapsed_ms"):
+            check(field in entry, "HA auto-failover transition missing %s: %r" % (field, entry))
+        check(entry.get("from") in ("STABLE", "SUSPECT", "FENCING", "PROMOTING", "REJOIN", "REFUSED"),
+              "HA auto-failover transition.from invalid: %r" % entry.get("from"))
+        check(entry.get("to") in ("STABLE", "SUSPECT", "FENCING", "PROMOTING", "REJOIN", "REFUSED"),
+              "HA auto-failover transition.to invalid: %r" % entry.get("to"))
+        for field in ("at_ms", "elapsed_ms"):
+            val = entry.get(field)
+            check(isinstance(val, int) and not isinstance(val, bool) and val >= 0,
+                  "HA auto-failover transition.%s invalid: %r" % (field, val))
+    pos = _require_transition_sequence(
+        transitions, "positive_auto_failover",
+        [("STABLE", "SUSPECT"), ("SUSPECT", "FENCING"),
+         ("FENCING", "PROMOTING"), ("PROMOTING", "REJOIN")])
+    check(all(t.get("to") != "REFUSED" for t in pos),
+          "HA auto-failover positive scenario must not enter REFUSED")
+    pos_suspect = [t for t in pos if t.get("to") == "SUSPECT"][0]
+    check("sql_probe" in str(pos_suspect.get("reason", "")).lower()
+          and "lease" in str(pos_suspect.get("reason", "")).lower(),
+          "HA auto-failover positive SUSPECT reason must cite SQL probe + lease expiry: %r"
+          % pos_suspect.get("reason"))
+    pos_fence = [t for t in pos if t.get("from") == "SUSPECT" and t.get("to") == "FENCING"][0]
+    check("quorum_majority=true" in str(pos_fence.get("reason", ""))
+          and "local_process_stop" in str(pos_fence.get("reason", "")),
+          "HA auto-failover positive FENCING transition must cite quorum majority + local process stop: %r"
+          % pos_fence.get("reason"))
+    pos_promote = [t for t in pos if t.get("from") == "FENCING" and t.get("to") == "PROMOTING"][0]
+    check("fence_confirmed=true" in str(pos_promote.get("reason", "")),
+          "HA auto-failover promotion gate must require fence_confirmed=true: %r"
+          % pos_promote.get("reason"))
+    pos_rejoin = [t for t in pos if t.get("from") == "PROMOTING" and t.get("to") == "REJOIN"][0]
+    check("promotion_performed=true" in str(pos_rejoin.get("reason", "")),
+          "HA auto-failover REJOIN transition must follow promotion_performed=true: %r"
+          % pos_rejoin.get("reason"))
+    neg = _require_transition_sequence(
+        transitions, "negative_minority",
+        [("STABLE", "SUSPECT"), ("SUSPECT", "REFUSED")])
+    check(all(t.get("to") not in ("FENCING", "PROMOTING") for t in neg),
+          "HA auto-failover negative minority scenario must not fence/promote")
+    neg_ref = [t for t in neg if t.get("to") == "REFUSED"][0]
+    check("NO_MAJORITY" in str(neg_ref.get("reason", "")),
+          "HA auto-failover negative minority refusal must cite NO_MAJORITY: %r"
+          % neg_ref.get("reason"))
+    negf = _require_transition_sequence(
+        transitions, "negative_fence_failure",
+        [("STABLE", "SUSPECT"), ("SUSPECT", "FENCING"), ("FENCING", "REFUSED")])
+    check(all(t.get("to") != "PROMOTING" for t in negf),
+          "HA auto-failover negative fence-failure scenario must not enter PROMOTING")
+    negf_ref = [t for t in negf if t.get("to") == "REFUSED"][0]
+    check("FENCE_UNCONFIRMED" in str(negf_ref.get("reason", "")),
+          "HA auto-failover negative fence refusal must cite FENCE_UNCONFIRMED: %r"
+          % negf_ref.get("reason"))
+    fd = report.get("failure_detection", {})
+    check(isinstance(fd, dict), "HA auto-failover failure_detection block must be an object")
+    check("bounded" in str(fd.get("model", "")).lower()
+          and "disposable" in str(fd.get("model", "")).lower(),
+          "HA auto-failover failure_detection model must be bounded/disposable: %r"
+          % fd.get("model"))
+    probes = fd.get("probes", [])
+    check(isinstance(probes, list), "HA auto-failover failure_detection.probes must be a list")
+    for probe in ("primary_sql_bounded", "old_primary_process_table",
+                  "lease_renewal_majority", "lease_expiry", "sync_standby_state"):
+        check(probe in probes, "HA auto-failover failure_detection missing probe %r" % probe)
+    fdm = fd.get("minority", {})
+    check(isinstance(fdm, dict) and fdm.get("detected") is True,
+          "HA auto-failover failure_detection.minority must record detected=true")
+    check("lease" in str(fdm.get("signal", "")).lower()
+          and "NO_MAJORITY" in str(fdm.get("signal", ""))
+          and fdm.get("refusal_code") == "NO_MAJORITY",
+          "HA auto-failover minority detection signal/code invalid: %r" % fdm)
+    fdp = fd.get("positive", {})
+    check(isinstance(fdp, dict) and fdp.get("detected") is True,
+          "HA auto-failover failure_detection.positive must record detected=true")
+    check(str(fdp.get("primary_sql_probe", "")) in ("timeout",) or
+          str(fdp.get("primary_sql_probe", "")).startswith("failed_rc="),
+          "HA auto-failover positive primary_sql_probe must show bounded failure: %r"
+          % fdp.get("primary_sql_probe"))
+    check(fdp.get("lease_expired") is True and fdp.get("replication_sync") is False,
+          "HA auto-failover positive detection must record lease_expired=true replication_sync=false")
+    check(fdp.get("failure_timeout_ms") == cfg.get("failure_timeout_ms"),
+          "HA auto-failover failure_detection failure_timeout_ms must match config")
+    check("sql" in str(fdp.get("signal", "")).lower()
+          and "lease" in str(fdp.get("signal", "")).lower(),
+          "HA auto-failover positive failure signal must cite SQL probe + lease expiry: %r"
+          % fdp.get("signal"))
+    fdf = fd.get("fence_failure", {})
+    check(isinstance(fdf, dict) and fdf.get("detected") is True
+          and fdf.get("lease_expired") is True and fdf.get("primary_sql_alive") is True,
+          "HA auto-failover fence_failure detection block invalid: %r" % fdf)
+    lease = report.get("lease", {})
+    check(isinstance(lease, dict), "HA auto-failover lease block must be an object")
+    check(lease.get("voters") == 3 and lease.get("majority") == 2,
+          "HA auto-failover lease voters/majority must be 3/2, got %r/%r"
+          % (lease.get("voters"), lease.get("majority")))
+    check(lease.get("model") == "single-host-localhost-tcp-witness-simulation",
+          "HA auto-failover lease model changed: %r" % lease.get("model"))
+    check(lease.get("initial_epoch") == 1 and lease.get("new_epoch") == 2,
+          "HA auto-failover lease epochs must be 1 -> 2, got %r -> %r"
+          % (lease.get("initial_epoch"), lease.get("new_epoch")))
+    check(lease.get("epochs_monotonic") is True,
+          "HA auto-failover lease.epochs_monotonic must be true")
+    loop = lease.get("renewal_loop", {})
+    check(isinstance(loop, dict) and loop.get("enabled") is True and loop.get("stopped") is True,
+          "HA auto-failover lease renewal loop must record enabled+stopped")
+    check(isinstance(loop.get("healthy_renewals"), int)
+          and not isinstance(loop.get("healthy_renewals"), bool)
+          and loop.get("healthy_renewals") >= 2,
+          "HA auto-failover renewal loop must observe >=2 healthy renewals, got %r"
+          % loop.get("healthy_renewals"))
+    check(isinstance(loop.get("last_good_ms"), int) and loop.get("last_good_ms") > 0,
+          "HA auto-failover renewal loop must record last_good_ms")
+    initial = lease.get("initial", {})
+    check(initial.get("epoch") == 1 and initial.get("candidate") == "primary"
+          and initial.get("majority") is True and initial.get("granted") is True
+          and (initial.get("grants") or 0) >= 2 and initial.get("votes_required") == 2,
+          "HA auto-failover initial lease invalid: %r" % initial)
+    healthy = lease.get("healthy_renewal", {})
+    check(healthy.get("epoch") == 1 and healthy.get("candidate") == "primary"
+          and healthy.get("majority") is True and healthy.get("granted") is True
+          and (healthy.get("grants") or 0) >= 2,
+          "HA auto-failover healthy renewal invalid: %r" % healthy)
+    mren = lease.get("minority_renewal", {})
+    check(mren.get("epoch") == 1 and mren.get("candidate") == "primary"
+          and mren.get("majority") is False and mren.get("granted") is False
+          and (mren.get("grants") or 0) <= 1 and mren.get("refusal_code") == "NO_MAJORITY"
+          and bool(mren.get("refusal_reason")),
+          "HA auto-failover minority renewal must fail with NO_MAJORITY: %r" % mren)
+    mpro = lease.get("minority_promotion_attempt", {})
+    check(mpro.get("epoch") == 2 and mpro.get("candidate") == "standby"
+          and mpro.get("majority") is False and mpro.get("granted") is False
+          and mpro.get("grants") == 1 and mpro.get("refusal_code") == "NO_MAJORITY"
+          and bool(mpro.get("refusal_reason")),
+          "HA auto-failover minority promotion attempt must be refused 1/3 NO_MAJORITY: %r" % mpro)
+    stale = lease.get("stale_epoch_promotion_attempt", {})
+    check(stale.get("epoch") == 1 and stale.get("candidate") == "standby"
+          and stale.get("majority") is False and stale.get("granted") is False
+          and stale.get("grants") == 0 and stale.get("refusal_code") == "STALE_EPOCH"
+          and bool(stale.get("refusal_reason")),
+          "HA auto-failover stale epoch attempt must be refused 0/3 STALE_EPOCH: %r" % stale)
+    ffq = lease.get("fence_failure_quorum_attempt", {})
+    check(ffq.get("epoch") == 2 and ffq.get("candidate") == "standby"
+          and ffq.get("majority") is True and ffq.get("granted") is True
+          and (ffq.get("grants") or 0) >= 2 and ffq.get("votes_required") == 2,
+          "HA auto-failover fence-failure quorum attempt must be majority epoch 2: %r" % ffq)
+    aq = lease.get("auto_failover_quorum_attempt", {})
+    check(aq.get("epoch") == 2 and aq.get("candidate") == "standby"
+          and aq.get("majority") is True and aq.get("granted") is True
+          and (aq.get("grants") or 0) >= 2 and aq.get("votes_required") == 2,
+          "HA auto-failover auto-failover quorum attempt must be majority epoch 2: %r" % aq)
+    votes = report.get("quorum_votes", [])
+    check(isinstance(votes, list) and len(votes) >= 18,
+          "HA auto-failover quorum_votes must record >=18 votes, got %r"
+          % (len(votes) if isinstance(votes, list) else type(votes).__name__))
+    by_scenario = {}
+    for vote in votes:
+        check(isinstance(vote, dict), "HA auto-failover vote must be an object")
+        for field in ("scenario", "epoch", "candidate", "witness", "port",
+                      "decision", "code", "response"):
+            check(field in vote, "HA auto-failover vote missing %s: %r" % (field, vote))
+        check(vote.get("decision") in ("GRANTED", "REFUSED", "UNAVAILABLE"),
+              "HA auto-failover vote decision invalid: %r" % vote.get("decision"))
+        by_scenario.setdefault(vote.get("scenario"), []).append(vote)
+    for scenario in ("initial_lease", "primary_renewal_healthy",
+                     "minority_promotion", "stale_epoch_promotion",
+                     "fence_failure_quorum", "auto_failover_quorum"):
+        entries = by_scenario.get(scenario, [])
+        check(len(entries) == 3,
+              "HA auto-failover vote scenario %s must record 3 witness votes, got %d"
+              % (scenario, len(entries)))
+    check(all(v.get("decision") == "GRANTED" and v.get("epoch") == 1
+              for v in by_scenario["initial_lease"]),
+          "HA auto-failover initial_lease votes must all be epoch 1 GRANTED")
+    check(all(v.get("decision") == "GRANTED" and v.get("epoch") == 1
+              for v in by_scenario["primary_renewal_healthy"]),
+          "HA auto-failover primary_renewal_healthy votes must all be epoch 1 GRANTED")
+    mpv = by_scenario["minority_promotion"]
+    check(all(v.get("epoch") == 2 and v.get("candidate") == "standby" for v in mpv)
+          and sum(1 for v in mpv if v.get("decision") == "GRANTED") == 1
+          and sum(1 for v in mpv if v.get("decision") == "UNAVAILABLE") == 2,
+          "HA auto-failover minority_promotion votes must be 1 GRANTED + 2 UNAVAILABLE")
+    sv = by_scenario["stale_epoch_promotion"]
+    check(all(v.get("epoch") == 1 and v.get("decision") == "REFUSED"
+              and v.get("code") == "STALE_EPOCH" for v in sv),
+          "HA auto-failover stale_epoch_promotion votes must all be REFUSED STALE_EPOCH")
+    for scenario in ("fence_failure_quorum", "auto_failover_quorum"):
+        ev = by_scenario[scenario]
+        check(all(v.get("epoch") == 2 and v.get("candidate") == "standby"
+                  and v.get("decision") == "GRANTED" for v in ev),
+              "HA auto-failover %s votes must all be epoch 2 GRANTED" % scenario)
+    nm = report.get("negative_minority", {})
+    check(isinstance(nm, dict), "HA auto-failover negative_minority block must be an object")
+    check(nm.get("injected") is True and bool(nm.get("scenario")),
+          "HA auto-failover negative_minority must record injected scenario")
+    check("lease" in str(nm.get("failure_signal", "")).lower()
+          and "partition" in str(nm.get("failure_signal", "")).lower(),
+          "HA auto-failover negative_minority failure_signal invalid: %r"
+          % nm.get("failure_signal"))
+    check(nm.get("refused") is True and nm.get("refusal_code") == "NO_MAJORITY",
+          "HA auto-failover negative_minority must refuse NO_MAJORITY")
+    check(nm.get("grants") == 1 and nm.get("votes_required") == 2,
+          "HA auto-failover negative_minority grants/required mismatch: %r" % nm)
+    check(nm.get("fence_attempted") is False and nm.get("fence_not_attempted") is True
+          and nm.get("promotion_attempted") is False
+          and nm.get("promotion_not_attempted") is True,
+          "HA auto-failover negative_minority must prove no fence/promotion attempt")
+    check(nm.get("standby_in_recovery") is True and nm.get("timeline_unchanged") is True,
+          "HA auto-failover negative_minority must prove standby in recovery + timeline unchanged")
+    check(nm.get("stale_epoch_refused") is True
+          and nm.get("stale_epoch_code") == "STALE_EPOCH"
+          and nm.get("stale_epoch_grants") == 0
+          and nm.get("stale_epoch_timeline_unchanged") is True
+          and nm.get("stale_epoch_standby_in_recovery") is True,
+          "HA auto-failover stale epoch refusal invalid: %r" % nm)
+    nf = report.get("negative_fence_failure", {})
+    check(isinstance(nf, dict), "HA auto-failover negative_fence_failure block must be an object")
+    check(nf.get("injected") is True and bool(nf.get("scenario")),
+          "HA auto-failover negative_fence_failure must record injected scenario")
+    check("fence" in str(nf.get("failure_signal", "")).lower()
+          or "lease" in str(nf.get("failure_signal", "")).lower(),
+          "HA auto-failover negative_fence_failure signal invalid: %r"
+          % nf.get("failure_signal"))
+    check(nf.get("quorum_granted") is True and nf.get("quorum_epoch") == 2
+          and (nf.get("quorum_grants") or 0) >= 2,
+          "HA auto-failover negative_fence_failure must record majority epoch 2 quorum")
+    check(nf.get("fence_attempted") is True and nf.get("fence_confirmed") is False
+          and "simulated" in str(nf.get("fence_action", "")).lower()
+          and bool(nf.get("fence_error")),
+          "HA auto-failover negative_fence_failure must record unconfirmed simulated fence")
+    check(nf.get("refused") is True and nf.get("refusal_code") == "FENCE_UNCONFIRMED"
+          and "FENCE_UNCONFIRMED" in str(nf.get("refusal_reason", ""))
+          and bool(nf.get("refusal_reason")),
+          "HA auto-failover negative_fence_failure must refuse FENCE_UNCONFIRMED")
+    check(nf.get("promotion_attempted") is False
+          and nf.get("promotion_not_attempted") is True
+          and nf.get("promotion_performed") is False
+          and nf.get("standby_in_recovery") is True
+          and nf.get("timeline_unchanged") is True,
+          "HA auto-failover fence-unconfirmed refusal must not promote and keep standby in recovery")
+    check(nf.get("old_primary_alive") is True and nf.get("no_dual_writable") is True,
+          "HA auto-failover negative_fence_failure must record old primary alive + no dual-write")
+    fence = report.get("fence", {})
+    check(isinstance(fence, dict), "HA auto-failover fence block must be an object")
+    check(fence.get("kind") == "local_process_stop",
+          "HA auto-failover fence.kind must be local_process_stop, got %r" % fence.get("kind"))
+    check(fence.get("production_fencing") is False and fence.get("stonith_proof") is False,
+          "HA auto-failover fence must record production_fencing=false stonith_proof=false")
+    check(fence.get("policy") == "automatic-local-process-stop",
+          "HA auto-failover fence policy must be automatic-local-process-stop, got %r"
+          % fence.get("policy"))
+    action = str(fence.get("action", ""))
+    check("SIGKILL" in action and "SIGCONT" in action,
+          "HA auto-failover fence action must be SIGCONT+SIGKILL local process stop: %r" % action)
+    check(fence.get("attempted") is True and fence.get("performed") is True
+          and fence.get("confirmed") is True,
+          "HA auto-failover fence must record attempted+performed+confirmed")
+    cm = str(fence.get("confirmation_method", "")).lower()
+    check("process-table" in cm and "write probe" in cm,
+          "HA auto-failover fence confirmation_method invalid: %r"
+          % fence.get("confirmation_method"))
+    check(isinstance(fence.get("process_count_before"), int)
+          and fence.get("process_count_before") >= 1
+          and fence.get("process_count_after") == 0,
+          "HA auto-failover fence process counts invalid: %r -> %r"
+          % (fence.get("process_count_before"), fence.get("process_count_after")))
+    check(fence.get("before_promotion") is True
+          and fence.get("old_primary_stopped_before_promotion") is True
+          and fence.get("fence_confirmed_before_promotion") is True,
+          "HA auto-failover fence must be confirmed before promotion")
+    check(bool(fence.get("post_fence_write_probe"))
+          and fence.get("old_primary_accepted_write_after_fence") is False,
+          "HA auto-failover fenced old primary must reject post-fence write probe")
+    check(bool(fence.get("post_promotion_write_probe"))
+          and fence.get("old_primary_accepted_write_after_promotion") is False,
+          "HA auto-failover fenced old primary must reject post-promotion write probe")
+    promo = report.get("promotion", {})
+    check(isinstance(promo, dict), "HA auto-failover promotion block must be an object")
+    check(promo.get("allowed") is True and promo.get("performed") is True,
+          "HA auto-failover promotion must record allowed+performed")
+    allowed_reason = str(promo.get("allowed_reason", "")).lower()
+    check("majority" in allowed_reason and "fenc" in allowed_reason
+          and "local process-stop" in allowed_reason,
+          "HA auto-failover promotion.allowed_reason must cite majority+local fence: %r"
+          % promo.get("allowed_reason"))
+    check(promo.get("pg_promote_result") == "t",
+          "HA auto-failover pg_promote_result must be t, got %r"
+          % promo.get("pg_promote_result"))
+    check(promo.get("fence_before_promote") is True
+          and promo.get("fence_confirmed_before_promote") is True,
+          "HA auto-failover promotion must require confirmed fence before promote")
+    check(promo.get("quorum_majority") is True and promo.get("quorum_epoch") == 2,
+          "HA auto-failover promotion must record epoch 2 majority")
+    check(promo.get("refused_minority") is True
+          and promo.get("refused_minority_reason") == "NO_MAJORITY",
+          "HA auto-failover promotion must record minority NO_MAJORITY refusal")
+    check(promo.get("refused_fence_unconfirmed") is True
+          and promo.get("refused_fence_unconfirmed_reason") == "FENCE_UNCONFIRMED",
+          "HA auto-failover promotion must record fence-unconfirmed refusal")
+    check(promo.get("copied_sync_names") == "s1"
+          and promo.get("copied_sync_names_cleared") is True,
+          "HA auto-failover promoted node must inherit+clear copied sync names")
+    check(bool(promo.get("post_promote_rows")),
+          "HA auto-failover must record post-promotion rows")
+    check(report.get("old_timeline") == 1 and report.get("new_timeline") == 2
+          and report.get("timeline_bumped") is True,
+          "HA auto-failover timeline must bump 1 -> 2, got %r -> %r"
+          % (report.get("old_timeline"), report.get("new_timeline")))
+    check(report.get("acked_rows") == "900,901",
+          "HA auto-failover acked_rows must be 900,901, got %r" % report.get("acked_rows"))
+    check(bool(report.get("acked_checksum")),
+          "HA auto-failover must record acked_checksum")
+    check(report.get("local_only_rows") == "902",
+          "HA auto-failover local_only_rows must be 902, got %r"
+          % report.get("local_only_rows"))
+    check(report.get("unacked_rows") == "",
+          "HA auto-failover unacked_rows must be empty (no silent ack/unacked row), got %r"
+          % report.get("unacked_rows"))
+    check(report.get("acked_rows_preserved") is True
+          and report.get("local_only_absent_on_promoted") is True
+          and report.get("no_dual_writable_rows") is True,
+          "HA auto-failover must preserve acked rows, exclude local-only row, prove no dual-writable rows")
+    blocked = report.get("blocked_sync", {})
+    check(isinstance(blocked, dict), "HA auto-failover blocked_sync block must be an object")
+    check(blocked.get("wait_event") == "SyncRep"
+          and blocked.get("canceled_without_sync_ack") is True
+          and blocked.get("local_commit_after_cancel") is True
+          and blocked.get("local_only_row") == 902,
+          "HA auto-failover canceled SyncRep wait must be characterized as local-only row 902: %r"
+          % blocked)
+    rejoin = report.get("rejoin", {})
+    check(isinstance(rejoin, dict), "HA auto-failover rejoin block must be an object")
+    for key in ("rebuilt_via_pg_basebackup", "pg_verifybackup", "timeline_replaced",
+                "caught_up", "acked_rows_preserved", "local_only_excluded",
+                "new_sync_rows_replicated"):
+        check(rejoin.get(key) is True, "HA auto-failover rejoin must record %s=true" % key)
+    check(rejoin.get("received_tli") == 2,
+          "HA auto-failover rebuilt old primary must receive timeline 2, got %r"
+          % rejoin.get("received_tli"))
+    check(rejoin.get("async_state") == "async" and rejoin.get("sync_state") == "sync",
+          "HA auto-failover rebuilt old primary must rejoin async then sync")
+    check(bool(rejoin.get("checksum")), "HA auto-failover rejoin must record checksum")
+    check(rejoin.get("new_sync_rows") == "910,911,912",
+          "HA auto-failover rejoin new_sync_rows must be 910,911,912, got %r"
+          % rejoin.get("new_sync_rows"))
+    check(bool(rejoin.get("new_sync_checksum")) and bool(rejoin.get("final_checksum")),
+          "HA auto-failover rejoin must record new sync and final checksums")
+    rto = report.get("rto_rpo", {})
+    check(isinstance(rto, dict), "HA auto-failover rto_rpo block must be an object")
+    rto_scope = str(rto.get("scope", "")).lower()
+    check("single-host" in rto_scope and "not production" in rto_scope,
+          "HA auto-failover rto_rpo scope must be single-host/not-production: %r"
+          % rto.get("scope"))
+    for key in ("failure_injected_at_ms", "failure_detected_at_ms",
+                "fence_completed_at_ms", "promotion_completed_at_ms", "failover_rto_ms"):
+        val = rto.get(key)
+        check(isinstance(val, int) and not isinstance(val, bool) and val > 0,
+              "HA auto-failover rto_rpo.%s must be a positive integer, got %r" % (key, val))
+    check(rto.get("failure_detected_at_ms") >= rto.get("failure_injected_at_ms"),
+          "HA auto-failover detection timestamp must be >= injection timestamp")
+    check(rto.get("fence_completed_at_ms") >= rto.get("failure_detected_at_ms"),
+          "HA auto-failover fence completion must follow failure detection")
+    check(rto.get("promotion_completed_at_ms") >= rto.get("fence_completed_at_ms"),
+          "HA auto-failover promotion completion must follow fence completion")
+    check(rto.get("failover_rto_ms") ==
+          rto.get("promotion_completed_at_ms") - rto.get("failure_injected_at_ms"),
+          "HA auto-failover failover_rto_ms must equal promotion_completed - failure_injected")
+    check(rto.get("acked_rpo_rows_lost") == 0
+          and rto.get("acked_rows_preserved") is True
+          and rto.get("local_only_rows_excluded_on_promoted") is True,
+          "HA auto-failover must record acked RPO=0/lost=0 + local-only excluded: %r" % rto)
+    steps = report.get("steps", [])
+    check(isinstance(steps, list) and steps, "HA auto-failover report must record steps")
+    step_status = {}
+    for step in steps:
+        if isinstance(step, dict) and "name" in step:
+            step_status[step.get("name")] = step.get("status")
+    for name in ("initial_lease", "cluster_sync_acked", "negative_minority_refusal",
+                 "negative_fence_unconfirmed_refusal", "auto_fence_promotion_tli_bump",
+                 "rebuild_rejoin_sync", "auto_failover_drill_complete"):
+        check(step_status.get(name) == "PASS",
+              "HA auto-failover step %s must be PASS, got %r"
+              % (name, step_status.get(name)))
+    summary_header("Experimental automatic failover state machine characterization (single-host local process-stop fencing only)", path)
+    print("- Result: **PASS** (exit_code=0); `experimental_ha_auto_failover=true`, `production_supported=false`, `automatic_failover=true` (positive path exercised), `automatic_fencing=true` **only** for `fencing_kind=local_process_stop`, `stonith_proof=false`, `production_fencing=false`, `consensus_simulation=true`; localhost witness simulation, **not** production HA/failure-detector/consensus/STONITH evidence.")
+    print("- State machine: states=%s; transitions=%s across positive/negative scenarios; bounded failure_timeout_ms=%s lease_ms=%s renew_ms=%s."
+          % ("->".join(sm.get("states")), len(transitions),
+             cfg.get("failure_timeout_ms"), cfg.get("lease_ms"), cfg.get("renew_ms")))
+    print("- Lease/quorum: voters=%s majority=%s epochs %s->%s monotonic=%s; renewal healthy=%s; minority renewal grants=%s (%s); minority epoch 2 promotion grants=%s (%s); stale epoch 1 grants=%s (%s); fence-failure epoch 2 grants=%s; auto-failover epoch 2 grants=%s."
+          % (lease.get("voters"), lease.get("majority"),
+             lease.get("initial_epoch"), lease.get("new_epoch"), lease.get("epochs_monotonic"),
+             loop.get("healthy_renewals"), mren.get("grants"), mren.get("refusal_code"),
+             mpro.get("grants"), mpro.get("refusal_code"),
+             stale.get("grants"), stale.get("refusal_code"),
+             ffq.get("grants"), aq.get("grants")))
+    print("- Refusals: negative minority `%s` (fence_attempted=%s promote_attempted=%s standby_in_recovery=%s timeline_unchanged=%s); negative fence-failure `%s` (fence_confirmed=%s promote_attempted=%s old_primary_alive=%s no_dual_writable=%s)."
+          % (nm.get("refusal_code"), nm.get("fence_attempted"),
+             nm.get("promotion_attempted"), nm.get("standby_in_recovery"),
+             nm.get("timeline_unchanged"), nf.get("refusal_code"),
+             nf.get("fence_confirmed"), nf.get("promotion_attempted"),
+             nf.get("old_primary_alive"), nf.get("no_dual_writable")))
+    print("- Fence/promotion: kind=%s policy=%s action=`%s` confirmed=%s (%s processes %s->%s, post_fence_probe=`%s`); fence_before_promote=%s; pg_promote=%s timeline %s->%s; acked_rows=%s checksum=`%s` preserved=%s; local_only_rows=%s absent_on_promoted=%s; no_dual_writable=%s; copied_sync_names=%s cleared=%s."
+          % (fence.get("kind"), fence.get("policy"), fence.get("action"),
+             fence.get("confirmed"), fence.get("confirmation_method"),
+             fence.get("process_count_before"), fence.get("process_count_after"),
+             fence.get("post_fence_write_probe"), fence.get("before_promotion"),
+             promo.get("pg_promote_result"), report.get("old_timeline"),
+             report.get("new_timeline"), report.get("acked_rows"),
+             report.get("acked_checksum"), report.get("acked_rows_preserved"),
+             report.get("local_only_rows"), report.get("local_only_absent_on_promoted"),
+             report.get("no_dual_writable_rows"), promo.get("copied_sync_names"),
+             promo.get("copied_sync_names_cleared")))
+    print("- Rejoin/RTO-RPO (single-host lab only, not SLA): basebackup=%s verifybackup=%s tli=%s async=%s sync=%s checksum=`%s` final_checksum=`%s`; failover_rto_ms=%s acked_rpo_rows_lost=%s."
+          % (rejoin.get("rebuilt_via_pg_basebackup"), rejoin.get("pg_verifybackup"),
+             rejoin.get("received_tli"), rejoin.get("async_state"), rejoin.get("sync_state"),
+             rejoin.get("checksum"), rejoin.get("final_checksum"),
+             rto.get("failover_rto_ms"), rto.get("acked_rpo_lost") if "acked_rpo_lost" in rto else rto.get("acked_rpo_rows_lost")))
+
+
 def render_netns_partition(report, path):
     # Fail-closed validation of the W167 experimental real kernel network
     # namespace / tc netem / iptables partition drill. Single-host disposable
@@ -1067,6 +1596,7 @@ RENDERERS = {
     "sync-rep-tls": render_sync_rep_tls,
     "split-brain": render_split_brain,
     "ha-quorum": render_ha_quorum,
+    "ha-auto-failover": render_ha_auto_failover,
     "walgen-fault-repair": render_walgen_fault_repair,
     "netns-partition": render_netns_partition,
 }
