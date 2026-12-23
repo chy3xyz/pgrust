@@ -39,7 +39,9 @@ name: Experimental live pgrust drills
 #     build artifact carries the compiled one-shot LD_PRELOAD fault shim, and
 #     scripts/ci/experimental_report.py walgen-fault-repair validates the JSON
 #     summary fail-closed (22 PASS stages, exact fault/repair case lists,
-#     experimental/error-return-only markers)
+#     experimental/error-return-only markers); W161 adds offline tests for
+#     scripts/ops/filesystem_fault_drill.sh (privileged loop/dm/ext4 live
+#     drill runs locally only; its offline tests are safe in the walgen job)
 #
 # Honesty/gating policy:
 #   - This workflow is opt-in/experimental: failures fail their job, and the
@@ -147,6 +149,8 @@ jobs:
           bash -n scripts/ops/walgen_fault_repair_drill.sh
           bash -n scripts/ops/test_walgen_fault_repair_drill.sh
           bash -n scripts/ops/test_walgen_fault_shim.sh
+          bash -n scripts/ops/filesystem_fault_drill.sh
+          bash -n scripts/ops/test_filesystem_fault_drill.sh
           python3 -m py_compile scripts/ci/experimental_report.py
 
       - name: Build pgrust binaries (fast-profile, --features main_main/full)
@@ -282,6 +286,16 @@ jobs:
           fi
           grep -Eq '^test_walgen_fault_repair_drill.sh: 23 passed, 0 failed$' "$out/test-walgen-fault-repair-drill.log"
           echo "offline WALGEN fault/repair drill tests passed in postgres:18"
+
+      - name: Run offline filesystem fault drill tests (no root/no devices)
+        shell: bash
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/walgen-out"
+          bash scripts/ops/test_filesystem_fault_drill.sh >"$out/test-filesystem-fault-drill.log" 2>&1
+          cat "$out/test-filesystem-fault-drill.log"
+          grep -Eq '^test_filesystem_fault_drill.sh: 23 passed, 0 failed$' "$out/test-filesystem-fault-drill.log"
+          echo "offline filesystem fault drill tests passed (W161; live loop/dm/ext4 drill is privileged-Docker experimental and not run here)"
 
       - name: Run live WALGEN publish fault-injection + offline repair drill (postgres:18)
         shell: bash

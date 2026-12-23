@@ -14,7 +14,50 @@
 //! have no `WALGEN` file and still loads; once a logged publish writes the stamp, the manifest bit requires the file
 //! and a removed or corrupt `WALGEN` fails the load.
 
+use std::collections::BTreeMap;
+
 pub use pgrc_format::wal::{WalGen, WALGEN_FILE_NAME, WALGEN_TMP_FILE_NAME};
+
+// D3150 recovery-only memory of the `TABLE_DIR_GEN` stamps redo replayed in this startup, keyed by table directory.
+// End-of-recovery cleanup uses it to restore `WALGEN` to the effective committed generation after an aborted
+// publisher (whose stamp redo wrote) is reclaimed; cleared at recovery startup and after cleanup.
+pgsync::process_global! {
+    static RECOVERY_STAMPS: pgsync::Mutex<BTreeMap<String, Vec<WalGen>>> =
+        pgsync::Mutex::new(BTreeMap::new());
+}
+
+pub fn clear_recovery_stamps() {
+    pgsync::lock(&RECOVERY_STAMPS).clear();
+}
+
+pub fn note_recovery_stamp(dir: &str, stamp: WalGen) {
+    let mut stamps = pgsync::lock(&RECOVERY_STAMPS);
+    let entries = stamps.entry(dir.to_string()).or_default();
+    if !entries.contains(&stamp) {
+        entries.push(stamp);
+    }
+}
+
+/// The replayed stamp for the committed effective generation `(gen, publisher, base_gen)`, if redo saw exactly one
+/// matching record. A conflicting duplicate returns `None` (cleanup leaves the live stamp unchanged).
+pub fn recovery_stamp_for(dir: &str, gen: u64, publisher: u64, base_gen: u64) -> Option<WalGen> {
+    let stamps = pgsync::lock(&RECOVERY_STAMPS);
+    let entries = stamps.get(dir)?;
+    let mut found: Option<WalGen> = None;
+    for &stamp in entries {
+        if stamp.gen != gen || stamp.publisher_fxid != publisher || stamp.base_gen != base_gen {
+            continue;
+        }
+        if stamp.base_gen != 0 && stamp.base_publisher_fxid == 0 {
+            continue;
+        }
+        if found.is_some_and(|prev| prev != stamp) {
+            return None;
+        }
+        found = Some(stamp);
+    }
+    found
+}
 
 /// The record's info byte under RM_SMGR_ID (storage_xlog's `XLOG_SMGR_TABLE_DIR_GEN`; pgrust-only, beside 0x70
 /// CREATE_TABLE_DIR). The publisher (pgrc_am) and redo (storage_xlog) both read it from here.

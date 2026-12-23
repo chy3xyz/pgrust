@@ -4,14 +4,15 @@ use pgrc_format::dirlayout::{
     self, manifest_file_name, parse_manifest_file_name, parse_part_file_name, CURRENT_FILE_NAME,
     CURRENT_TMP_FILE_NAME,
 };
-use pgrc_format::manifest::{CommitPointer, Manifest};
+use pgrc_format::manifest::{CommitPointer, Manifest, MANIFEST_RESERVED_WALGEN};
 use pgrc_format::sections::{manifest_crc, read_front_bytes};
 use pgrc_format::sidecar::SidecarKind;
+use pgrc_format::wal::{WalGen, WALGEN_FILE_NAME};
 use pgrc_format::wire::crc32c;
 use pgsync::Mutex;
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::plan::{read_manifest, write_current};
+use crate::plan::{read_manifest, write_current, write_dir_gen};
 use crate::publish::{effective_manifest, TxnProbe, TxnVerdict};
 use crate::walsink::WalSink;
 use crate::wvfs::WriteVfs;
@@ -24,6 +25,9 @@ pub struct CleanupReport {
     pub removed: Vec<String>,
     /// `CURRENT` was rewritten (or unlinked, for an empty table) because it named a generation this pass removes.
     pub current_repointed: bool,
+    /// `WALGEN` named an aborted publisher's generation above the effective one and was rewritten to the effective
+    /// committed generation's stamp.
+    pub walgen_normalized: bool,
 }
 
 fn full_path(dir: &str, name: &str) -> String {
@@ -248,6 +252,104 @@ fn normalize_current(
     Ok(true)
 }
 
+/// Rewrite a `WALGEN` stamp left naming an aborted publish's generation above the effective one back to the
+/// effective committed generation's stamp. A stamp naming an in-progress or committed generation, a corrupt stamp, or
+/// an effective stamp whose base publisher cannot be proven is left untouched.
+fn normalize_aborted_walgen(
+    vfs: &mut dyn WriteVfs,
+    sink: &mut dyn WalSink,
+    dir: &str,
+    eff: Option<&Manifest>,
+    eff_gen: u64,
+    probe: &dyn TxnProbe,
+    recovery_stamp: Option<WalGen>,
+) -> WriteResult<bool> {
+    let Some(eff_m) = eff else {
+        return Ok(false);
+    };
+    if eff_m.header.reserved & MANIFEST_RESERVED_WALGEN == 0 {
+        return Ok(false);
+    }
+    let path = full_path(dir, WALGEN_FILE_NAME);
+    let bytes = match vfs.read_full(&path) {
+        Ok(b) => b,
+        Err(WriteError::Io {
+            errno: libc::ENOENT,
+            ..
+        }) => return Ok(false),
+        Err(e) => return Err(e),
+    };
+    let Some(entries) = WalGen::decode_entries(&bytes) else {
+        return Ok(false);
+    };
+    let newest = entries.iter().map(|&(g, _)| g).max().unwrap_or(0);
+    if newest <= eff_gen {
+        return Ok(false);
+    }
+    if entries
+        .iter()
+        .any(|&(g, x)| g > eff_gen && probe.verdict(x) != TxnVerdict::Aborted)
+    {
+        return Ok(false);
+    }
+    let target = recovery_stamp.filter(|&stamp| {
+        stamp.gen == eff_gen
+            && stamp.publisher_fxid == eff_m.header.publisher_fxid
+            && stamp.base_gen == eff_m.header.prev_gen
+    });
+    let stamp = match target {
+        Some(s) => s,
+        None => {
+            let base_gen = eff_m.header.prev_gen;
+            let base_publisher_fxid = if base_gen == 0 {
+                0
+            } else {
+                match read_manifest(vfs, dir, base_gen) {
+                    Some(base_m) => base_m.header.publisher_fxid,
+                    None => return Ok(false),
+                }
+            };
+            WalGen {
+                gen: eff_gen,
+                publisher_fxid: eff_m.header.publisher_fxid,
+                base_gen,
+                base_publisher_fxid,
+            }
+        }
+    };
+    let check_entries = if stamp.base_gen == 0 {
+        vec![(stamp.gen, stamp.publisher_fxid)]
+    } else {
+        vec![
+            (stamp.base_gen, stamp.base_publisher_fxid),
+            (stamp.gen, stamp.publisher_fxid),
+        ]
+    };
+    if WalGen::check_entries(&check_entries).is_err() {
+        return Ok(false);
+    }
+    if stamp.gen != eff_gen
+        || stamp.publisher_fxid != eff_m.header.publisher_fxid
+        || stamp.base_gen != eff_m.header.prev_gen
+    {
+        return Ok(false);
+    }
+    if stamp.base_gen != 0 {
+        if let Some(base_m) = read_manifest(vfs, dir, stamp.base_gen) {
+            if base_m.header.publisher_fxid != stamp.base_publisher_fxid {
+                return Ok(false);
+            }
+        }
+    }
+    let target_bytes = stamp.encode();
+    if bytes == target_bytes.as_bytes() {
+        return Ok(false);
+    }
+    write_dir_gen(vfs, dir, &stamp)?;
+    sink.register(WALGEN_FILE_NAME)?;
+    Ok(true)
+}
+
 /// Remove dead writer temps, parts (and their sidecars) that neither the effective generation nor an in-progress
 /// (prepared) one names, DVs of dead compiles, generations whose publisher did not commit, their sections and stats planes, and
 /// `CURRENT.tmp`. Every change is registered through `sink` for the
@@ -270,6 +372,19 @@ pub fn cleanup_dir_keeping(
     dir: &str,
     probe: &dyn TxnProbe,
     held: &BTreeSet<u32>,
+) -> WriteResult<CleanupReport> {
+    cleanup_dir_keeping_with_stamp(vfs, sink, dir, probe, held, None)
+}
+
+/// [`cleanup_dir_keeping`] with the `WALGEN` stamp redo recorded for the effective committed generation, used to
+/// restore a stamp left above the effective generation by an aborted publish.
+pub fn cleanup_dir_keeping_with_stamp(
+    vfs: &mut dyn WriteVfs,
+    sink: &mut dyn WalSink,
+    dir: &str,
+    probe: &dyn TxnProbe,
+    held: &BTreeSet<u32>,
+    recovery_stamp: Option<WalGen>,
 ) -> WriteResult<CleanupReport> {
     refuse_unreadable_chain(vfs, dir, probe)?;
     let eff = effective_manifest(vfs, dir, probe, None)?;
@@ -377,5 +492,7 @@ pub fn cleanup_dir_keeping(
             report.removed.push(name.clone());
         }
     }
+    report.walgen_normalized =
+        normalize_aborted_walgen(vfs, sink, dir, eff.as_ref(), eff_gen, probe, recovery_stamp)?;
     Ok(report)
 }

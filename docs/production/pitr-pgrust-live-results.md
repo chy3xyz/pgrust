@@ -2336,6 +2336,98 @@ action only and cannot infer commit status across all publishers or
 reconstruct missing manifests/parts); hosted `experimental-live-drills.yml`
 dispatch.
 
+## W161 addendum — real filesystem/block-device fault lab + WALGEN recovery fix (2026-12-23)
+
+Status: W161 built and live-validated a **real loopback-ext4 + device-mapper
+block-layer fault lab** for pgrust WAL/WALGEN/checkpoint/columnar publish
+durability in disposable privileged Docker (`scripts/ops/
+filesystem_fault_drill.sh`, 23-case offline test, Dockerfile). It is **not**
+true power-loss evidence: the OrbStack Linux 7.2.12 aarch64 kernel's
+`dmsetup targets` exposes only `striped v1.7.0`, `linear v1.5.0`,
+`error v1.7.0` (driver 4.50.0, library 1.02.205); `dm-flakey` and
+`dm-delay` are absent, so dropped/torn unflushed writes are neither available
+nor faked. Real primitives used: loop devices, `dm-linear`/`dm-error`
+(block-layer EIO), real ext4 (small filesystem filled for ENOSPC, `e2fsck
+-fy`/remount after emergency-ro), and SIGKILL of the whole pgrust process
+group followed by loop/dm detach-reattach and ext4 remount.
+
+Live validation (fresh Linux arm64 fast-profile artifact built from current
+code with Rust 1.96.0 in `rust:1.96-bookworm`, offline registry; `postgres`
+SHA-256 `72d5f01e3bebefc82497ff85602c21922e4a3d11430e40b1ad77ed88fb59e140`,
+`pg_checksums` `035bc1ac92da7ea08b39ce587dac6d4e10bf3bfc8b3957973aaa3586874e6f4e`;
+`w161-powerloss-lab:local` = `postgres:18@sha256:5bf055c7...` + dmsetup
+2:1.02.205-2/e2fsprogs 1.47.2-3+b12/util-linux 2.41.5-0+deb13u1;
+`postgres:18 --network none --privileged`, container-local `--work-dir /tmp`,
+evidence bind `/out`): **6 PASS stages** + `FILESYSTEM_FAULT_DRILL_RESULT:
+PASS` (JSON PASS, `true_power_loss: false`, `dm_flakey_available: false`):
+
+- `probe-prereqs`: privileged loop + dm-linear/dm-error ext4 mounts work;
+  dm targets recorded; no torn/dropped block writes.
+- `enospc-publish`: real ext4 ENOSPC (avail=250880B): SQL rc=1 `could not
+  extend file "base/16384/16400": No space left on device`; failed row
+  absent, old WALGEN/CURRENT/table-dir unchanged (`pgrc-walgen 1|2 757|3 757|`);
+  free space + retry + clean restart rows=3:6; `pg_checksums --check
+  --wal-dir` read-only PASS.
+- `enospc-repair`: real ext4 ENOSPC (avail=0) during `--repair-walgen` on a
+  WALGEN-removed table: exit 1 headline
+  `WALGEN repair failed while writing WALGEN` + `No space left on device`,
+  no WALGEN/tmp created, PGDATA hash unchanged; free space -> exact stamp
+  restored (`WALGEN repaired: 1`), `--check` + server reload rows=3:6 PASS.
+- `block-eio-publish`: real `dm-error` EIO during columnar publish (SQL rc=2
+  connection dropped while the server PANIC/recovered on `Read-only file
+  system`); old WALGEN/CURRENT (`pgrc-walgen 1|5 758|6 758|`) intact;
+  dm-linear restored + offline `e2fsck -fy` rc=0 + rw remount; committed
+  rows=4:10 survived, failed row absent; retry publish gen 9 + clean restart
+  + read-only `--check` PASS.
+- `block-eio-checkpoint`: real block EIO during `CHECKPOINT` after committed
+  columnar+heap rows (SQL rc=2, checkpointer PANIC/EIO logged in
+  `block-eio-checkpoint` server log); e2fsck/remount; committed t=6:4013 and
+  heap=3:6 survived, failed h row absent; retry CHECKPOINT + clean restart +
+  read-only `--check` PASS (gen 12).
+- `crash-kill9-remount`: open transaction `BEGIN; INSERT 9001; SELECT
+  pgrc_flush(); SELECT pg_sleep(30)` published an uncommitted generation
+  (`pgrc-walgen 1|17 764|18 764|`, CURRENT 18); whole process group
+  SIGKILLed, loop/dm detached and recreated, ext4 remounted; recovery kept
+  committed t=7:6033 and heap=3:6, excluded row 9001, and normalized
+  `WALGEN/CURRENT` to `pgrc-walgen 1|14 763|15 763|` at gen 15. Offline
+  `--check --wal-dir` then typed-refused the aborted WAL publish record
+  (`missing_generation: ... WAL generation record gen 18 ... ahead of live
+  effective generation 15`; no WALGEN-stamp mismatch), `--repair-walgen`
+  refused exit 1 with `no files changed`, and a committed retry publish
+  (gen 18) made `--check --wal-dir` PASS read-only.
+
+Real pgrust bug fixed: the crash exposed that recovery cleanup left `WALGEN`
+naming an aborted publish generation above `CURRENT` (old artifact failed
+agreement with gen 18 vs CURRENT 15; an old-artifact probe on the same shape
+stale gen 6 vs effective 3 observed offline `--check --wal-dir` failing with
+`missing_generation: WALGEN stamp names generation 6 above effective
+generation 3` plus the aborted WAL-record-ahead error, and `--repair-walgen`
+refusing).
+`storage_xlog` redo now records replayed `TABLE_DIR_GEN` stamps in
+`pgrc_am::walgen::recovery_stamp_for`; `pgrc_wal::cleanup` passes the
+effective committed stamp to
+`pgrc_write::cleanup::cleanup_dir_keeping_with_stamp`, which rewrites
+`WALGEN` via its durable tmp+fsync+rename+dir-fsync path only when every
+stamp entry above effective belongs to an aborted publisher (base-manifest
+fallback; in-progress/committed/corrupt/mismatched stamps untouched).
+`pgrc_qa/tests/clog_fence.rs` adds three cleanup-normalization regression
+tests; host affected tests: pgrc_write 317 passed/1 ignored, pgrc_wal 22,
+pgrc_am 223/6 ignored, storage_xlog 3, pgrc_qa suite 46. Offline tests wired
+into `verify-all.sh --lane script-dry-runs` and the experimental `walgen`
+workflow job (offline only; privileged live job not wired; hosted Actions
+disabled, no hosted run claimed).
+
+Remaining: true power-loss / dropped-write / torn-sector lab needs a Linux
+host/VM with `dm-flakey`/`dm-delay` and a controlled power-cut/VM discard
+harness; offline `--check --wal-dir` still conservatively refuses aborted
+publish WAL records ahead of effective (offline tool cannot distinguish them
+from a committed publish with missing files; repair refuses safely; next
+committed publish clears); multi-node partition/fencing, scale soak,
+x86_64/release, archive/offsite/encryption, automatic repair remain open.
+Evidence: `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w161-powerloss/`
+(`README.md`, `env.txt`, `live-run.log`, `live-out/`, `logs/`).
+
+
 ## Related documents
 
 - `scripts/ops/pitr_drill.sh` (harness fix in W43, pgrust target in W111, concurrent-writer/after-target options in W119, experimental source-session GUC in W126, timeline/promotion options in W141, tablespace-relocation and long-running-transaction options in W143, `--verify-extension` in W146)
@@ -2344,6 +2436,7 @@ dispatch.
 - `scripts/replication/test_replication_drills.sh` (W152 adds 15 WALGEN drill offline cases; 49 total)
 - `scripts/ops/walgen_fault_shim.c` and `scripts/ops/test_walgen_fault_shim.sh` (W155/W158 one-shot LD_PRELOAD WALGEN publish fsync/rename/open/write/dir-fsync fault-injection shim + self-test)
 - `scripts/ops/walgen_fault_repair_drill.sh` and `scripts/ops/test_walgen_fault_repair_drill.sh` (W155/W158 live publish/repair-fault drill with `--check`/`--json-report` + 23 offline cases)
+- `scripts/ops/filesystem_fault_drill.sh`, `scripts/ops/test_filesystem_fault_drill.sh` and `scripts/ops/filesystem_fault_drill.Dockerfile` (W161 privileged-Docker loop/dm-linear/dm-error ext4 ENOSPC + block EIO + SIGKILL/detach-remount drill, 23 offline cases; WALGEN aborted-publish recovery normalization fix)
 - `crates/bin/pg_checksums/src/{main,repair,walgen,wal}.rs` (W154/W155/W158 WALGEN binding, `--repair-walgen` offline repair mode and write-fault hardening)
 - `scripts/ci/live-pgrust-drills.sh` (live harness; W116 `self-pitr` mode, W119 concurrent-writer and pgrcolumnar scenarios, W126 extra-database/DDL/sequence and pgrcolumnar by-reference scenarios, W141 multi-promotion timeline history and archive-corruption negatives, W143 extension/large-object/long-transaction/tablespace scenarios, W146 library-backed extension scenario and `--require-library-extensions`)
 - `scripts/ci/experimental_report.py` (W134 workflow report validators; W153 `self-pitr` full-feature library-extension coverage fail-closed check; W158 `walgen-fault-repair` report validator)

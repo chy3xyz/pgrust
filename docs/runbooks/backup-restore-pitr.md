@@ -91,6 +91,7 @@ Details and caveats:
 | `scripts/ci/live-pgrust-drills.sh --modes self-pitr --experimental-pgrust-pitr` | Built pgrust `postgres`/`initdb`/`psql` + share tree; official PG18 `pg_basebackup`, `pg_verifybackup`, `psql` | Experimental repeatable self-PITR harness (W119 adds concurrent-writer-during-basebackup and `pgrcolumnar` DML/flush/compaction scenarios; W126 adds extra-database/schema/sequence+DDL-during/after-backup and `pgrcolumnar` by-reference `pgrc_archive_parts` + missing-archive-part negative; W141 adds multi-promotion timeline history 1->2->3 via `--promote-archive`/`--target-timeline`/`--expect-timeline` plus corrupted `.pgrc` part, truncated/garbage WAL segment, and missing-timeline-history negatives; W143 adds in-tree SQL-only extension `intagg` create/use, large-object `lo_*` create/put/append, long-running transaction abort/commit-before-target/commit-after-target scenarios via `--long-transaction-sql`/`--long-transaction-outcome`, and a tablespace scenario with `--relocate-tablespaces` `pg_basebackup -T` mapping); requires `--bin-dir` (artifact) and `--pg-bin`/`PG_BIN` (or PG18 tools on `PATH`); default without `--experimental-pgrust-pitr` only checks the gate and SKIPs, and missing PG18 tools SKIP the experimental step with an explicit reason |
 | `scripts/replication/walgen_lifecycle_drill.sh` | pgrust artifact `postgres`/`initdb`/`pg_waldump`/`psql` + `share/postgres.bki`; official PG18 `psql`, `pg_basebackup`, `pg_verifybackup` | Disposable WALGEN lifecycle + hot-standby + failover drill (multi-table publish/DDL/TRUNCATE/rewrite/reclaim/drop, clean + SIGQUIT crash recovery, `pg_waldump` `TABLE_DIR_GEN`, hot-standby streaming, pause/SIGKILL restart, four WALGEN negatives, gated promotion). `--check` validates tools/ports/plan; `--no-promote` exits 0 after streaming/negatives; promotion requires `--experimental-pgrust-promote` (otherwise exit 3). 49 offline cases in `scripts/replication/test_replication_drills.sh` |
 | `scripts/ops/walgen_fault_repair_drill.sh` | pgrust `postgres`/`initdb`/`psql` + share; pgrust `pg_checksums` with `--repair-walgen`; prebuilt Linux `walgen_fault_shim.so` | Experimental disposable WALGEN publish fault-injection (one-shot shim EIO/ENOSPC/EACCES on fsync/open/rename/write/dir fsync) + offline `--repair-walgen` positive/negative/write-fault/stale-tmp drill; 22 PASS stages, optional `--json-report` validated by `scripts/ci/experimental_report.py walgen-fault-repair`; 23 offline cases in `scripts/ops/test_walgen_fault_repair_drill.sh` |
+| `scripts/ops/filesystem_fault_drill.sh` | root in a privileged Linux container with `dmsetup` (`linear`+`error`), `losetup`, `mkfs.ext4`, `mount`, `e2fsck`, `runuser`, `postgres` user; pgrust `postgres`/`initdb`/`psql` + share and `pg_checksums --repair-walgen`; disposable image `scripts/ops/filesystem_fault_drill.Dockerfile` | Experimental real loop+dm ext4 fault lab: real ENOSPC publish/repair, real block-layer EIO publish/CHECKPOINT, SIGKILL + detach/remount crash recovery; 6 PASS stages + JSON; `--work-dir` should be container-local (`/tmp`), mount artifact read-only and evidence writable; 23 offline cases; **not** true power-loss (dm-flakey absent on OrbStack kernel) |
 
 Common prerequisites: bash (the scripts are compatible with bash 3.2+), standard
 POSIX utilities (`find`, `awk`, `sed`, `mktemp`, `date`, `cp`, `rm`), and either
@@ -119,6 +120,20 @@ Docker equivalent 22 + 16 PASS stages recorded under
 `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w158-walgen-ci/`; hosted Actions
 remain disabled, so no hosted run is claimed). The repair mode is an explicit
 offline operator action on a stopped cluster, not automatic startup recovery.
+
+W161 note: `scripts/ops/filesystem_fault_drill.sh` adds real loopback-ext4 +
+`dm-linear`/`dm-error` fault scenarios in privileged Docker (real ENOSPC
+during publish/`--repair-walgen`, real block-layer EIO during publish and
+CHECKPOINT with offline `e2fsck -fy`/remount, SIGKILL of the pgrust process
+group with uncommitted publish flush + loop/dm detach/remount). It exposed
+and fixed recovery cleanup leaving `WALGEN` naming an aborted generation
+above effective `CURRENT`; after recovery `WALGEN/CURRENT` agree, but offline
+`pg_checksums --check --wal-dir` conservatively refuses aborted publish WAL
+records ahead of effective (`--repair-walgen` refuses exit 1 changing no
+files; the next committed publish makes `--check` pass). True power-loss
+/dropped/torn writes are not simulated: `dmsetup targets` on this host lacks
+`dm-flakey`/`dm-delay`; evidence is under
+`/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w161-powerloss/`.
 
 ## 3. Daily logical backup
 
