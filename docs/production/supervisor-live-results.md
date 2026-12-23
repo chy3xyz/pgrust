@@ -287,3 +287,48 @@ supervisor test above.
 All drill processes, sockets, temporary directories inside the container, and
 the `w43-ops` container were removed after capturing the excerpts above. No
 other running containers or host artifacts were modified.
+
+---
+
+## W180 update (2026-12-23): clean-host containment drill + supervisor fixes
+
+W180 reran the supervisor live drill in a fresh disposable Ubuntu 24.04 arm64
+container (`--network none`, non-root `postgres` uid 997) on the W168 pgrust
+0.4-beta arm64 release artifact (`f1f6ea6c2e`, tarball SHA-256
+`97b6218d0c84da25e627ee8958d7b70ed30c0198cf72b9e51327e8a3f28825ae`) using
+the new reusable `scripts/ops/supervisor_live_drill.sh` (private
+unix-socket-only cluster, official PG18.7 `psql` copied from `postgres:18`).
+All **37 checks passed**: normal start/PID file/current.log/run-log,
+SQL/healthcheck/`/proc` stack 67092480 bytes + `RUST_MIN_STACK=33554432` +
+uid 997, SIGHUP reload, graceful SIGTERM/SIGINT exit 0/no crash artifact/row
+intact, real process-tree SIGKILL crash loop (4 crash JSON + 4 ordered
+`crashes.jsonl` records, `exit_code=137`, `signal_number=9`,
+`signal_name=SIGKILL`, core/log fields, delays 1s/2s/2s, committed rows
+2/3/4/5 recovered), budget exhaustion (`will_restart=false`,
+`max_restarts_exceeded`, supervisor exit 1) with fresh recovery of all 5 rows,
+stale PID recovery, live duplicate/invalid PID refusal exit 2 without clobber,
+timeout subtree SIGKILL on stub parent+child, no orphan timer `sleep`, and no
+secret-sentinel leak.
+
+Two real supervisor bugs were fixed in `deploy/supervisor/pgrust-supervisor.sh`
+(no Rust changes): duplicate supervisor start previously overwrote
+`supervisor.pid`, clobbered `current.log` and wrote a crash artifact into the
+live instance before its child failed to bind; now PID file acquisition is
+atomic, live duplicate/invalid PIDs are refused (exit 2) before touching
+logs/artifacts/child, and stale dead-PID files are removed with a warning.
+Stop-timeout SIGKILL previously killed only the top-level pid (could orphan
+forked generations) and timer cancellation orphaned its `sleep <timeout>`
+helper; now the timeout kills the child descendant tree and the timer trap
+kills its sleep child. New 20-case offline
+`scripts/ops/test_supervisor_live_drill.sh` (bash 3.2 + shellcheck clean) is
+wired into `scripts/ci/verify-all.sh --lane script-dry-runs`. Clean-host
+installed-cluster validation (root-owned read-only `/opt/pgrust` + docs, 0700
+PGDATA, 0750 logs, root refusal, `deploy/security` hardening templates live
+with TLSv1.3+SCRAM, plaintext/wrong-password rejection, healthcheck healthy)
+also passed; real systemd 255 PID1 drill is recorded in
+`docs/production/systemd-live-results.md`. Details/commands/limitations and
+rollback are in `docs/runbooks/operations.md` §13; evidence
+`/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w180-supervisor/`. Still local
+single-container arm64 evidence; open gaps include real host/VM/OOM/power-loss,
+core dumps/systemd-coredump, HA/fencing, extension isolation, x86_64/hosted CI
+and release-tarball docs packaging.

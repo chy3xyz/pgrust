@@ -1214,7 +1214,7 @@ verify. It is not a verification pass.
 | `regress/isolation-overlay/` | Runner present since W30 (`scripts/regress/run-isolation-overlay.sh`; specs/expected/schedule data + vendored harness); `verify-all --lane isolation-overlay` still exits 78 as a documented lane-wiring GAP. W50 Linux full 510-test schedule passed 510/510; W53 wires the scheduled `linux-regress.yml` lane (not yet run on Actions). | Explicit GAP for the old `verify-all` lane (exits 78, nightly annotates a warning); new scheduled Linux lane is wired in `.github/workflows/linux-regress.yml` but unexecuted on GitHub Actions. |
 | Existing workspace PR lanes | `xtask` hygiene and the 8-crate `ci.yml` test subset | Re-run nightly; full workspace tests/sanitizers **not wired** |
 | Concurrency quality gates (W69/W72/W73/W79/W83/W84) | `scripts/ci/concurrency-quality-gates.sh` + `scripts/pagepool-tsan.sh`: 104 loom + 6 shuttle tests (W79 unblocked latch/pg_barrier/pgrc_read/runtime fast subset/pgrc_write), Miri 27 tests (`types_error`+`pg_errno`+`pg_qsort`+`secure_zero`, ~402 s dominated by `pg_qsort`), Docker ASan 6 (`pg_qsort`) + 26 pass/1 ignored (`waiter`), TSan 26 pass/1 ignored (`waiter`), and W84 pagepool-tsan 34 default targets / 109 test executions passing (126 s fresh Docker container; W84 fixed W83-F1/F2 and promoted pagepool_suite_a/global_alloc) | W69 hosted run 51038179057 green with original lanes; W72-extended Miri/ASan lanes, W73 six-model shuttle lane, W79 104-test loom lane, and W84 pagepool-tsan lane not yet dispatched on GitHub Actions; 10 slow runtime loom models, slow pagepool loom tests, no Rust UBSan, and remaining pagepool TSan exclusions (`realloc_guard` >120 s; fault-count/fork tests ignored under `cfg(pagepool_tsan)`; mimalloc benchmarks gated) remain tracked in `docs/production/concurrency-quality-gates.md` |
-| Operational scripts (`scripts/ops`, `scripts/replication`, `scripts/soak`, `scripts/bench`, `scripts/release`, `deploy/**`) | Static lint + offline help/dry-run/plan smoke; W174/W177 add `native_pg_migrate.sh` + `--globals`/`--metadata` fidelity/tablespace-slot-subscription guards and now 38-case offline `test_native_pg_migrate.sh` (wired into `script-dry-runs`), locally live-validating native PG18.7 <-> pgrust 0.4 logical migration (preflight native source, non-UTF8 refusal, columnar fail-closed/`--convert-columnar-to-heap`, roles/DB/object metadata); W179 adds optional streaming OpenSSL encryption + verified `--offsite-dir`/manifest/retention in `backup_logical.sh`, encrypted-dump `--passphrase-file` restore validation in `restore_drill.sh`, and 39 offline `test_backup_encryption.sh` cases (wired into `script-dry-runs`), locally live-validated on native PG18 (`postgres:18 --network none`, 8/8 negatives) with no key/secret leak; backup/restore/PITR and native-to-native replication drills run live in `native-pg18-drills` (Docker `postgres:18`); W111 experimental pgrust self-restore PITR passed live once on a Linux artifact; W116 added the gated `self-pitr` live harness mode (passed live on W109 Linux artifact incl missing-segment/archive-failure/early-target negatives; 29 offline `test_pitr_drill.sh` cases); W119 added concurrent-writer-during-basebackup and small `pgrcolumnar` DML/flush/compaction PITR scenarios (live PASS on W109; 38 offline cases; not CI-wired); W25/W125 recorded live pgrust logical subscriber, physical streaming, experimental Linux promotion/timeline/post-promote-write characterization, bounded reconnect/stress, and manual TLS/SCRAM; W127 added `--tls-scram` automated TLS/SCRAM promotion and gated split-brain/fencing characterization (unfenced old primary writable, timeline divergence, rebuild/cascade, injected-gap RPO 20 rows/3048 B + RTO ~126 ms; not production failover/fencing) and 13 offline `test_replication_drills.sh` cases; W140 added `sync_replication_drill.sh` and 6 more offline cases (19 total) with live sync-replication validation on a Linux artifact; W134 wires both offline test suites (`test_pitr_drill.sh` 79 cases now with W146, `test_replication_drills.sh` then-13 cases, now 34 with W142/W148/W150) into `script-dry-runs` and puts the experimental self-PITR / replication TLS-SCRAM promotion / HA split-brain drills in weekly+manual `.github/workflows/experimental-live-drills.yml` (W153 switches artifact build to `--features main_main/full` and self-PITR to `--require-library-extensions` with fail-closed report validation; local W153 workflow-step runs exit 0; hosted dispatch blocked by Actions disabled; not PR/production gates); W145 adds a bounded weekly+manual `.github/workflows/soak-ci.yml` lane (default 10m, 1k idle + 64 active, disposable `postgres:18` container, `soak_ci_report.py` report-only threshold policy by default; locally validated in Docker, hosted dispatch pending; explicitly not a 24h/72h replacement) | Gate: `script-lint` + `script-dry-runs` (now including both offline script test suites plus `test_soak_long.sh`/`soak_ci_report.py --self-test`) in nightly `script-gates`; native PG18 reference drills in `native-pg18-drills`; live pgrust drills in weekly `live-smoke` (`core,columnar,health,supervisor` only) plus experimental weekly `experimental-live-drills` (self-pitr, replication TLS/SCRAM promotion, split-brain; hosted run pending) and bounded weekly `soak-ci` (hosted run pending; not 24h/72h) |
+| Operational scripts (`scripts/ops`, `scripts/replication`, `scripts/soak`, `scripts/bench`, `scripts/release`, `deploy/**`) | Static lint + offline help/dry-run/plan smoke; W174/W177 add `native_pg_migrate.sh` + `--globals`/`--metadata` fidelity/tablespace-slot-subscription guards and now 38-case offline `test_native_pg_migrate.sh` (wired into `script-dry-runs`), locally live-validating native PG18.7 <-> pgrust 0.4 logical migration (preflight native source, non-UTF8 refusal, columnar fail-closed/`--convert-columnar-to-heap`, roles/DB/object metadata); W179 adds optional streaming OpenSSL encryption + verified `--offsite-dir`/manifest/retention in `backup_logical.sh`, encrypted-dump `--passphrase-file` restore validation in `restore_drill.sh`, and 39 offline `test_backup_encryption.sh` cases (wired into `script-dry-runs`), locally live-validated on native PG18 (`postgres:18 --network none`, 8/8 negatives) with no key/secret leak; backup/restore/PITR and native-to-native replication drills run live in `native-pg18-drills` (Docker `postgres:18`); W111 experimental pgrust self-restore PITR passed live once on a Linux artifact; W116 added the gated `self-pitr` live harness mode (passed live on W109 Linux artifact incl missing-segment/archive-failure/early-target negatives; 29 offline `test_pitr_drill.sh` cases); W119 added concurrent-writer-during-basebackup and small `pgrcolumnar` DML/flush/compaction PITR scenarios (live PASS on W109; 38 offline cases; not CI-wired); W25/W125 recorded live pgrust logical subscriber, physical streaming, experimental Linux promotion/timeline/post-promote-write characterization, bounded reconnect/stress, and manual TLS/SCRAM; W127 added `--tls-scram` automated TLS/SCRAM promotion and gated split-brain/fencing characterization (unfenced old primary writable, timeline divergence, rebuild/cascade, injected-gap RPO 20 rows/3048 B + RTO ~126 ms; not production failover/fencing) and 13 offline `test_replication_drills.sh` cases; W140 added `sync_replication_drill.sh` and 6 more offline cases (19 total) with live sync-replication validation on a Linux artifact; W134 wires both offline test suites (`test_pitr_drill.sh` 79 cases now with W146, `test_replication_drills.sh` then-13 cases, now 34 with W142/W148/W150) into `script-dry-runs` and puts the experimental self-PITR / replication TLS-SCRAM promotion / HA split-brain drills in weekly+manual `.github/workflows/experimental-live-drills.yml` (W153 switches artifact build to `--features main_main/full` and self-PITR to `--require-library-extensions` with fail-closed report validation; local W153 workflow-step runs exit 0; hosted dispatch blocked by Actions disabled; not PR/production gates); W145 adds a bounded weekly+manual `.github/workflows/soak-ci.yml` lane (default 10m, 1k idle + 64 active, disposable `postgres:18` container, `soak_ci_report.py` report-only threshold policy by default; locally validated in Docker, hosted dispatch pending; explicitly not a 24h/72h replacement); W180 adds `scripts/ops/supervisor_live_drill.sh` (`--check`/`--dry-run`, private unix-only cluster, 37/37 live checks on 0.4-beta arm64 artifact: start/SQL/healthcheck/SIGHUP/SIGTERM/SIGINT, SIGKILL crash JSON/JSONL backoff 1/2/2 + budget exit 1 + data recovery, stale/duplicate/invalid PID refusal, timeout descendant SIGKILL, secret scan) and 20-case offline `scripts/ops/test_supervisor_live_drill.sh` wired into `script-dry-runs`, plus fixed duplicate-PID clobber and timeout descendant/timer-sleep leaks in `deploy/supervisor/pgrust-supervisor.sh`; clean-host/systemd live drill recorded in `docs/runbooks/operations.md` §13 (real systemd 255 PID1 verify/security 4.1 OK/reload/kill-9 restart/StartLimit reset/clean stop, hardening templates TLSv1.3+SCRAM/root refusal/permissions, single local arm64 container; real host/VM/OOM/power-loss/HA/fencing/native extension isolation/x86_64/hosted CI remain open) | Gate: `script-lint` + `script-dry-runs` (now including both offline script test suites plus `test_soak_long.sh`/`soak_ci_report.py --self-test`) in nightly `script-gates`; native PG18 reference drills in `native-pg18-drills`; live pgrust drills in weekly `live-smoke` (`core,columnar,health,supervisor` only) plus experimental weekly `experimental-live-drills` (self-pitr, replication TLS/SCRAM promotion, split-brain; hosted run pending) and bounded weekly `soak-ci` (hosted run pending; not 24h/72h) |
 
 ## (a) Referenced-but-missing files, scripts, and docs
 
@@ -2473,3 +2473,81 @@ archiver failures), watcher `.prom` not scraped through actual `node_exporter`,
 SQL/log/drill alert rules tested with promtool synthetic series rather than
 Alertmanager notification or 2m live firing, no dashboards, optional
 `queries.sql` ext sections, pre-existing `_ms` naming lints, no hosted/x86_64.
+
+## W180 clean-host systemd/supervisor containment live drill (2026-12-23)
+
+Local Linux arm64 Docker drill (`ubuntu:24.04` + apt-installed systemd 255.4,
+dbus, procps/psmisc, iproute2, util-linux, openssl, python3; `--network none`,
+no host ports) on W168 pgrust 0.4-beta arm64 artifact (`f1f6ea6c2e`, tarball
+SHA-256 `97b6218d...825ae`, `main_main/full`, PostgreSQL 18.6 compatible),
+with official PostgreSQL 18.7 psql (from `postgres:18` + libs) for SQL/TLS.
+
+- **Clean-host baseline (`clean-host-validation.sh/log`):** root-owned 0755/0644
+  read-only `/opt/pgrust` release tree + installed `docs/runbooks/operations.md`
+  (tarball still omits docs), `/etc/pgrust/pgrust.env` 0640 root:postgres,
+  postgres account, PGDATA `/var/lib/pgrust` 0700 postgres:postgres,
+  `/run/pgrust` 0755, `/var/log/pgrust` 0750, `deploy/security` hardening
+  config/HBA templates + self-signed server.crt/key (key 0600). Verified no
+  write access for postgres to release/docs; root `postgres` and `initdb`
+  refused exit 1 (no leftovers); child stack limit 67092480 soft/hard bytes,
+  `RUST_MIN_STACK=33554432`, uid 997, `io_method=sync`,
+  `max_stack_depth=60000kB`, `ssl=on`, `password_encryption=scram-sha-256`,
+  `listen_addresses=localhost`, `data_checksums=on`; TLSv1.3+SCRAM auth
+  succeeded, plaintext TCP (`no encryption`) and wrong password rejected;
+  `healthcheck.sh --json` healthy exit 0; `ss` loopback-only TCP/unix socket;
+  supervisor stop exit 0, PID/socket removed, no crash artifact.
+- **Supervisor (`supervisor_live_drill.sh`):** **37 passed, 0 failed** on real
+  0.4-beta artifact (raw cases under evidence `live-work/`): normal start/PID
+  file/current.log/run log, SQL/healthcheck, `/proc` limits/env/non-root uid,
+  SIGHUP reload alive, graceful SIGTERM and SIGINT exit 0/no crash
+  artifact/committed row intact across restart; process-tree SIGKILL crash loop
+  (base 1s max 2s max_restarts 3 window 300s stable_uptime 60s) wrote 4 crash
+  JSON + 4 ordered JSONL records (`exit_code=137`, `signal_number=9`,
+  `signal_name=SIGKILL`, uptime/log/core notes, command GUCs), delays
+  1s/2s/2s, row counts 2/3/4/5 recovered, fourth crash `will_restart=false`
+  `restart_reason=max_restarts_exceeded` supervisor exit 1, fresh supervisor
+  recovered 5 rows; stale PID removed with warning, live duplicate and invalid
+  PID refused exit 2 without touching PID file/log/child/DB; stop-timeout stub
+  (ignores TERM/INT, forks child) SIGKILLed parent+descendant exit 0/no crash
+  artifact; no orphan stop-timer `sleep`; secret sentinel absent from all logs/
+  artifacts.
+- **Fixes (scripts/docs only, no Rust):** `deploy/supervisor/pgrust-supervisor.sh`
+  atomically acquires PID file and guards stale/live/invalid PID before
+  touching logs/current.log/crash artifacts (duplicate previously clobbered a
+  live instance), and stop-timeout SIGKILL now walks/kills child descendants
+  (previously top-level only could orphan forked generations) with timer-sleep
+  cleanup (previously orphaned `sleep 90`). New 20-case offline
+  `scripts/ops/test_supervisor_live_drill.sh` (bash 3.2/shellcheck clean) wired
+  into `verify-all.sh --lane script-dry-runs`.
+- **Real systemd 255 PID 1 (`systemd-live-validation.sh/log`):** privileged
+  `--network none` container booted `systemd` PID1 (`is-system-running=running`,
+  0 failed units); `systemd-analyze verify` exit 0/no diagnostics;
+  `systemd-analyze security --offline=yes` **4.1 OK** (MemoryDenyWriteExecute
+  false intentional for Gravity JIT); `systemctl enable --now pgrust`
+  active/running with journald; properties/kernel verified uid 997, stack
+  67092480/67092480, NOFILE 131072, core soft 0/hard unlimited, NoNewPrivs=1,
+  caps zero, Seccomp=2, UMask=0077, oom_score_adj=-500, TasksMax=65536,
+  ProtectSystem=strict with writable probes only `/var/lib/pgrust`,
+  `/var/log/pgrust`, `/run/pgrust` (denied `/opt/pgrust`, `/etc/pgrust`,
+  `/var/lib`, `/home`), Restart=on-failure/RestartSec=5s/StartLimitBurst=10/
+  KillMode=mixed/KillSignal=SIGINT; TLS/SCRAM SQL; `systemctl reload` SIGHUP
+  MainPID unchanged; `kill -9` restart NRestarts=1 after 5s/row intact;
+  9 additional kills -> StartLimit failed/NRestarts=10/`Start request repeated
+  too quickly`; `reset-failed`+start recovered row; `systemctl stop`
+  inactive/dead/ExecMainStatus=0/MainPID=0/socket removed/no processes (benign
+  container journal note `Unit process ... remains running after unit stopped`
+  during SIGKILL, process table clean; same as W63).
+- **Evidence/docs:** `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/
+  w180-supervisor/` (`README.md`, `env.txt`, `logs/*.log`, `live-work/`,
+  `clean-host-logs/`, validation scripts); `docs/runbooks/operations.md` §13,
+  `docs/production/{supervisor-live-results,systemd-live-results}.md`,
+  `docs/production/{GOALS,README,verification-gaps}.md`.
+- **Remaining gaps:** single local arm64 container, not real host/VM/hardware
+  boot or non-privileged systemd/AppArmor/SELinux; x86_64/hosted CI;
+  OOM-killer/cgroup memory pressure (property only); power loss/torn writes/
+  fsync; core dump/systemd-coredump (W63 file-core); multi-node HA/quorum/
+  fencing; native C extension isolation (no C extension ABI); long soak/
+  scheduled drills; release tarball docs packaging (clean-host installed docs
+  from repo); pgrust bundled psql lacks TLS client `sslmode` support (official
+  PG18 psql used); supervisor PID guard is per shared PID file while
+  postmaster.pid still guards data-dir bind conflicts.

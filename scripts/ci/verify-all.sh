@@ -121,6 +121,10 @@ plus the local-only concurrency-models lane):
                                       (39 cases; encrypted streaming backup,
                                       offsite replication/retention, encrypted
                                       restore validation and negatives),
+                                      scripts/ops/test_supervisor_live_drill.sh
+                                      (20 stub cases; supervisor PID guard,
+                                      signals, SIGKILL backoff/artifacts,
+                                      timeout descendant/timer cleanup),
                                       scripts/soak/test_soak_long.sh
                                       (dry-run/status/collect/interrupt/report),
                                       scripts/soak/test_host_wake_guard.sh
@@ -162,7 +166,8 @@ Not wired here (see docs/production/verification-gaps.md):
   - proofs/check-suite-names.py (runs `cargo kani list` across 75 families)
   - live-server crash-simulator / fuzzgen modes (DUT or two PostgreSQL servers)
   - live operational drills (ops backup/restore/PITR/upgrade, replication
-    logical/physical drills, soak/bench run modes, healthcheck/supervisor run);
+    logical/physical drills, soak/bench run modes, healthcheck run,
+    scripts/ops/supervisor_live_drill.sh live run);
     experimental gated pgrust self-PITR / replication / HA drills run only in
     .github/workflows/experimental-live-drills.yml (postgres:18 + built artifact)
   - full 943-member workspace test suite and sanitizer runs
@@ -701,6 +706,18 @@ lane_script_dry_runs() {
         exit 1
     fi
     echo "script-dry-runs: scripts/ops/test_observability_live_drill.sh offline tests OK"
+
+    if ! out="$(bash scripts/ops/test_supervisor_live_drill.sh 2>&1)"; then
+        printf '%s\n' "$out" >&2
+        echo "FAIL: scripts/ops/test_supervisor_live_drill.sh failed" >&2
+        exit 1
+    fi
+    if ! grep -Eq '^test_supervisor_live_drill.sh: [0-9]+ passed, 0 failed$' <<< "$out"; then
+        printf '%s\n' "$out" >&2
+        echo "FAIL: scripts/ops/test_supervisor_live_drill.sh did not print its pass summary" >&2
+        exit 1
+    fi
+    echo "script-dry-runs: scripts/ops/test_supervisor_live_drill.sh offline tests OK"
 
     bash deploy/supervisor/pgrust-supervisor.sh --help >/dev/null
     local tmp

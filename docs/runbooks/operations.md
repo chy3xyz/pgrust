@@ -155,6 +155,17 @@ Unit behavior and customization:
 - `Restart=on-failure`, `RestartSec=5s`, and `StartLimitIntervalSec=300` /
   `StartLimitBurst=10` bound whole-unit crash loops. After a start-limit hit,
   fix the cause, then `sudo systemctl reset-failed pgrust`.
+- **Live drill evidence (W180, 2026-12-23):** the unit was validated under real
+  systemd 255 PID 1 in a disposable Ubuntu 24.04 arm64 container on the current
+  pgrust 0.4-beta artifact (see §13): `systemd-analyze verify` exit 0,
+  `systemd-analyze security --offline=yes` 4.1 OK, `systemctl enable --now`,
+  `systemctl reload` (SIGHUP, MainPID unchanged), `kill -9` MainPID ->
+  `Restart=on-failure`/`RestartSec=5s` restart with committed row recovery,
+  start-limit exhaustion after 9 additional kills (`failed`, restart
+  counter 10) then `systemctl reset-failed` + start recovery, and
+  `systemctl stop` clean `inactive/dead`/`ExecMainStatus=0` with no processes
+  or socket left. This is local container evidence, not a production host/VM
+  or multi-node HA/fencing qualification; see §13.
 - `LimitNOFILE=131072` covers roughly 1,900 sessions at pgrust's ~68 fds/session
   reservation (162 sessions reserve ~10,962). Raise via a drop-in for larger
   `max_connections`; also verify `fs.nr_open`/`fs.file-max` and host memory.
@@ -235,11 +246,30 @@ sudo -u postgres env \
   volumes; keep `RUST_MIN_STACK`/stack limit in the container definition or
   rely on the supervisor's defaults. Do not run the server as PID 1 without
   the supervisor/init wrapper.
-- The supervisor writes its own PID to `PGRUST_PID_FILE` and removes it on
-  clean exit. Stop it with `kill -TERM "$(cat /run/pgrust/supervisor.pid)"`
-  (or SIGINT when running in the foreground); it forwards the signal to the
-  server and waits. If the child ignores the signal, it sends SIGKILL after
-  `PGRUST_STOP_TIMEOUT`.
+- The supervisor atomically acquires `PGRUST_PID_FILE` and removes it on
+  clean exit. If the file names a live process it refuses to start with exit 2
+  (duplicate-instance guard, before touching logs/current.log/crash artifacts);
+  a stale PID file whose process is gone is removed with a warning. An invalid
+  PID file is refused (exit 2) rather than overwritten; confirm no supervisor
+  is running and remove it.
+- Stop it with `kill -TERM "$(cat /run/pgrust/supervisor.pid)"` (or SIGINT
+  when running in the foreground); it forwards the signal to the server and
+  waits. If the child ignores the signal, it sends SIGKILL after
+  `PGRUST_STOP_TIMEOUT` to the child **and its descendant server processes**
+  (best effort via `ps`; install `procps`/a working `ps` on minimal hosts).
+  The timer is cancelled on a normal child exit without leaving an orphan
+  `sleep` process. The supervisor process inherits the caller's umask: run it
+  under `umask 077` (systemd uses `UMask=0077`) or keep the log directory
+  `0750 postgres` so run logs/artifacts are not readable by other users.
+- Reusable live drill (W180): `scripts/ops/supervisor_live_drill.sh --check`
+  validates the drill plan without files/server; a live run requires a
+  non-root user and a release `--bin-dir` (e.g.
+  `scripts/ops/supervisor_live_drill.sh --bin-dir /opt/pgrust/bin --psql psql --work-dir /tmp/w180-live --keep`)
+  and exercises start/SQL/healthcheck, SIGHUP, graceful SIGTERM/SIGINT,
+  real SIGKILL crash backoff/artifacts/data recovery, stale/duplicate PID,
+  and timeout subtree SIGKILL. Offline stub coverage is
+  `scripts/ops/test_supervisor_live_drill.sh` (20 tests, wired into
+  `verify-all.sh --lane script-dry-runs`).
 
 ## 5. Supervisor logs and crash artifacts
 
@@ -268,7 +298,15 @@ Restart policy:
 - If the child stayed up at least `PGRUST_STABLE_UPTIME` (default 60s), the
   restart budget/backoff resets.
 - Exit 0 is a clean shutdown: the supervisor exits 0 and does not restart.
-- Configuration errors exit 2 before starting the child.
+- Configuration/validation/PID-file errors exit 2 before starting the child.
+
+Live validation (W180) exercised SIGKILL of the real server process tree with
+`--restart-base-delay 1 --restart-max-delay 2 --max-restarts 3`: crash JSON/
+JSONL records captured `exit_code=137`, `signal_number=9`, `signal_name=SIGKILL`,
+log/core fields, and delays 1s/2s/2s; committed rows were intact after each
+restart; the fourth crash wrote `will_restart:false`,
+`restart_reason:"max_restarts_exceeded"` and exited 1; a fresh supervisor
+recovered all committed rows. See §13 for exact evidence and limitations.
 
 ## 6. Crash and restart interpretation
 
@@ -376,8 +414,12 @@ and make sure the hard limit allows it (`ulimit -H -c`); the supervisor applies
   `systemctl show pgrust -p ExecMainStatus` and journal for a clean exit.
 - **Supervisor:** `kill -TERM "$(cat /run/pgrust/supervisor.pid)"` (or SIGINT
   in the foreground). The supervisor forwards the same signal to the server,
-  waits up to `PGRUST_STOP_TIMEOUT` (default 90s), then SIGKILLs the child.
-  It exits 0 without writing a crash artifact.
+  waits up to `PGRUST_STOP_TIMEOUT` (default 90s), then SIGKILLs the child and
+  its descendant processes. It exits 0 without writing a crash artifact,
+  removes its PID file, and cancels the timeout timer without orphaning its
+  sleep helper. A second supervisor using the same PID file is refused with
+  exit 2 while the first is alive; stale PID files are replaced with a warning.
+  Live SIGTERM/SIGINT graceful stops passed on the current artifact (W180 §13).
 - **Direct/manual:** `kill -INT <postmaster pid>` is pgrust's fast shutdown
   (same as Ctrl-C; safe). Prefer systemd or the supervisor PID file so the
   restart logic is notified. Avoid `kill -9` except as a last resort; it
@@ -541,3 +583,168 @@ logs.
   `scripts/release/build_release.sh`, and `.github/workflows/release.yml`.
   GA-blocking TODOs (signing/notarization, SBOM, provenance, cargo-audit,
   Docker publish, glibc floor) are documented there.
+
+## 13. W180 clean-host/systemd/supervisor live drill (2026-12-23)
+
+Disposable local Linux **aarch64** Docker drill (`ubuntu:24.04` + apt-installed
+systemd 255.4-1ubuntu8.19, dbus, procps/psmisc, iproute2, util-linux, openssl,
+python3; no host package installs) on the W168 pgrust 0.4-beta arm64 release
+tarball (`f1f6ea6c2e`, tarball SHA-256
+`97b6218d0c84da25e627ee8958d7b70ed30c0198cf72b9e51327e8a3f28825ae`, build
+`main_main/full`; binaries show `PostgreSQL 18.6 compatible`). Official
+PostgreSQL 18.7 `psql` (copy of the `postgres:18` client plus its libs) was
+used for SQL/TLS/SCRAM checks; pgrust's own bundled `psql` is not used for TLS
+client tests because it lacks client `sslmode`/TLS option support. Evidence:
+`/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w180-supervisor/`
+(`README.md`, `env.txt`, `logs/`, `live-work/`, `clean-host-logs/`,
+`clean-host-validation.sh`, `systemd-live-validation.sh`). This is one local
+container drill on one build, not a production host/VM or HA certification.
+pgrust remains `v0.4-beta`.
+
+### Clean-host layout/hardening validation
+
+Installed root-owned read-only release tree `/opt/pgrust/{bin,bin/share,*.md}`
+plus read-only `docs/runbooks/operations.md` (the release tarball itself still
+omits `docs/`, so clean-host setup installed it from the repo for the unit's
+`Documentation=` path), `/etc/pgrust/pgrust.env` mode `0640 root:postgres`,
+`postgres` system account, PGDATA `/var/lib/pgrust` mode `0700
+postgres:postgres`, `/run/pgrust` `0755`, `/var/log/pgrust` `0750`, hardening
+GUCs from `deploy/security/postgresql.hardening.conf` and HBA from
+`deploy/security/pg_hba.conf.template` (local peer + `hostssl` SCRAM, explicit
+`hostnossl reject`), self-signed `server.crt`/`server.key` (`server.key` 0600).
+Validation passed (`clean-host-validation.log`): release/docs readable and not
+writable by `postgres`; root execution of both `postgres` and `initdb` refused
+(exit 1, no `postmaster.pid`/target left); installed supervisor start produced
+soft/hard `Max stack size 67092480` bytes (65520 KiB), `RUST_MIN_STACK=33554432`,
+uid 997, GUCs `io_method=sync`, `max_stack_depth=60000kB`, `ssl=on`,
+`password_encryption=scram-sha-256`, `listen_addresses=localhost`,
+`data_checksums=on`; TCP `PGSSLMODE=require` + password authenticated with
+`ssl=true version=TLSv1.3`; plaintext TCP rejected by `pg_hba.conf`
+(`no encryption`) and wrong password rejected (`password authentication failed`);
+`healthcheck.sh --json` healthy exit 0; `ss` showed loopback-only TCP
+`127.0.0.1:5432`/`[::1]:5432` + unix socket in a `--network none` container
+(no host ports); supervisor SIGTERM stop exit 0, PID file/socket gone, no
+crash artifact.
+
+### Supervisor live drill (`scripts/ops/supervisor_live_drill.sh`)
+
+`scripts/ops/supervisor_live_drill.sh` is a reusable disposable live drill
+(requires non-root, `--bin-dir`, `python3`; temp cluster with
+`listen_addresses=''`, unix socket only, private work dir, `--check`/`--dry-run`,
+`--evidence-dir`, `--keep`). Live run on the artifact passed **37 passed,
+0 failed** (`logs/supervisor-live-drill.log`, raw case logs/artifacts under
+`live-work/`):
+
+- Normal start: PID file == supervisor PID, `current.log` symlink + timestamped
+  run log readiness, `/proc` stack limit 67092480 bytes, `RUST_MIN_STACK=33554432`,
+  non-root uid 997, SQL `pgrust 0.4-beta`, `io_method=sync`,
+  `max_stack_depth=60000kB`, `data_checksums=on`, healthcheck JSON healthy;
+  seeded committed row.
+- SIGHUP forwarded (`forwarded SIGHUP`; server log `received SIGHUP, reloading
+  configuration files`) with supervisor/server/PID unchanged and SQL alive.
+- Graceful SIGTERM and SIGINT each exit 0, remove PID file/socket, write no
+  crash artifact, and leave the committed row intact across restart.
+- Real SIGKILL of the server process tree (top + generation) with
+  `--restart-base-delay 1 --restart-max-delay 2 --max-restarts 3
+  --restart-window 300 --stable-uptime 60`: four crashes produced four
+  `crash-<UTC>-runN.json` + four ordered `crashes.jsonl` records with
+  `exit_code=137`, `signal_number=9`, `signal_name=SIGKILL`, `uptime_seconds`,
+  last/supervisor log paths, core pattern/ulimit/note fields, `command` with
+  required GUCs; restart delays 1s/2s/2s and counts 1/2/3; committed row count
+  recovered after every restart (2/3/4/5 rows); fourth crash recorded
+  `will_restart:false`, `restart_delay_seconds:0`,
+  `restart_reason:"max_restarts_exceeded"` and supervisor exited 1; a fresh
+  supervisor recovered all 5 committed rows and stopped cleanly with no new
+  crash artifact.
+- Stale PID file (dead pid replaced with warning), live duplicate supervisor
+  refused exit 2 without touching PID file/supervisor.log/child/DB, invalid
+  PID file refused exit 2 without overwrite.
+- Stop-timeout SIGKILL escalation with a stub server that ignores
+  SIGTERM/SIGINT and forks a child: after `--stop-timeout 1`, supervisor sent
+  SIGKILL to child + descendant, exited 0 with no crash artifact; graceful
+  immediate exit with `--stop-timeout 47` left no orphan `sleep 47` process.
+- Secret sentinel exported into the supervisor/server environment absent from
+  all logs/crash artifacts.
+
+Bugs fixed during the drill (no Rust changes):
+
+1. `deploy/supervisor/pgrust-supervisor.sh`: duplicate supervisor previously
+   overwrote `supervisor.pid`, truncated/clobbered `current.log` and wrote a
+   crash artifact into a live instance before its child failed to bind. Now the
+   PID file is atomically created only after checking for a live PID, stale
+   files (dead PID) are removed with a log warning, invalid PID files and live
+   duplicates exit 2 before any logs/artifacts/child start.
+2. Stop-timeout SIGKILL previously killed only the top-level child pid (could
+   orphan forked generations) and cancelling the stop timer orphaned its
+   `sleep <timeout>` child. Now timeout kills the child and descendant tree
+   (best effort `ps` walk) and the timer trap cancels/kills its sleep helper;
+   graceful stops leave no timer sleep behind.
+
+Offline stub tests: `scripts/ops/test_supervisor_live_drill.sh` (20 passed,
+0 failed; bash 3.2 + shellcheck clean) cover help/dry-run/usage,
+normal/SIGHUP, SIGTERM/SIGINT, clean exit 0, nonzero exit artifact,
+SIGKILL backoff/budget, stop during backoff, stale/duplicate/invalid PID,
+stop-timeout subtree kill and timer cleanup. Wired into
+`scripts/ci/verify-all.sh --lane script-dry-runs`.
+
+### Real systemd PID1 drill
+
+Privileged disposable container (`--privileged --cgroupns=host --network none
+--tmpfs /run --tmpfs /run/lock --tmpfs /tmp --security-opt
+seccomp=unconfined --security-opt apparmor=unconfined --stop-signal=SIGRTMIN+3
+... /sbin/init`) booted systemd as PID 1 (`systemctl is-system-running =
+running`, 0 failed units; `logs/systemd-analyze.log`,
+`logs/systemd-live-validation.log`, `logs/systemd-journal.log`):
+
+- `systemd-analyze verify /etc/systemd/system/pgrust.service` exit 0 with no
+  diagnostics; `systemd-analyze security --offline=yes` overall exposure
+  **4.1 OK** (with `MemoryDenyWriteExecute=false` expected for Gravity JIT).
+- `systemctl enable --now pgrust`: active/running, journald capture, SQL over
+  `/run/pgrust` peer and TCP TLSv1.3+SCRAM; plaintext/wrong-password negatives
+  rejected; `systemctl show`/`/proc`: `User=postgres` uid 997, stack
+  67092480/67092480 bytes, NOFILE 131072, core soft 0/hard unlimited (unit does
+  not enable cores), `NoNewPrivs=1`, all capabilities zero,
+  `Seccomp=2`, `Umask=0077`, `oom_score_adj=-500`, `TasksMax=65536`,
+  `ProtectSystem=strict`, `ReadWritePaths=/var/lib/pgrust /var/log/pgrust
+  /run/pgrust`, `WorkingDirectory=/var/lib/pgrust`, `Restart=on-failure`,
+  `RestartSec=5s`, `StartLimitBurst=10`, `KillMode=mixed`, `KillSignal=SIGINT`
+  (`2`), `RUST_MIN_STACK=33554432`; `/` read-only and write probes succeeded
+  only in the three writable paths, failed in `/opt/pgrust`, `/etc/pgrust`,
+  `/var/lib`, `/home`.
+- `systemctl reload pgrust`: exit 0, MainPID unchanged, journal
+  `received SIGHUP, reloading configuration files`.
+- `kill -9` MainPID: systemd recorded `code=killed, status=9/KILL`, failed with
+  `result 'signal'`, auto-restart scheduled after 5s (`NRestarts=1`,
+  `ExecMainStatus=0`), WAL recovery ready, committed row intact.
+- Bounded start limit: 9 more SIGKILLs reached restart counter 10/`Start
+  request repeated too quickly` -> ActiveState=failed/SubState=failed
+  (`Result=signal`, `NRestarts=10`); `systemctl reset-failed pgrust` +
+  `systemctl start pgrust` recovered active/running with row intact.
+- `systemctl stop pgrust`: journal `received fast shutdown request` ->
+  `database system is shut down` -> `Deactivated successfully`; state
+  inactive/dead, `ExecMainStatus=0`, MainPID 0, socket removed, no pgrust
+  processes left. The known container-only journal note `Unit process ...
+  remains running after unit stopped` appeared during SIGKILL recovery, but
+  process-table/socket checks after each transition were clean (same benign
+  container/systemd observation recorded in W63).
+
+### Rollback and remaining gaps
+
+- W180 changed only `deploy/supervisor/pgrust-supervisor.sh`, new
+  `scripts/ops/supervisor_live_drill.sh` + `scripts/ops/test_supervisor_live_drill.sh`,
+  `scripts/ci/verify-all.sh` (wiring) and docs. `deploy/systemd/*` and
+  `deploy/security/*` templates were validated unchanged. Rollback is restoring
+  the prior supervisor script (the new PID guard and descendant SIGKILL are
+  backward compatible; keeping old artifacts/logs is safe). For release
+  rollback use the normal §3/§12 backup + previous tree procedure; W180 did not
+  exercise binary/format rollback (covered by W173/W174/W177).
+- Not covered: production host/VM/real hardware boot, non-privileged systemd
+  delegation/AppArmor/SELinux, x86_64 or hosted CI, OOM-killer/cgroup memory
+  pressure (only `OOMScoreAdjust=-500` property and SIGKILL recovery were
+  verified), hardware power loss/torn writes/fsync fault matrix, core
+  dump/`systemd-coredump` capture (W63 covers file cores), multi-node HA/
+  quorum/fencing, native C extension isolation (no C extension ABI), scheduled
+  long soak, and documentation packaging inside the release tarball (docs were
+  installed from the repo into `/opt/pgrust/docs` for this drill). The
+  supervisor PID guard only protects a shared PID file; separate data-dir
+  locking remains pgrust's own `postmaster.pid` check.
