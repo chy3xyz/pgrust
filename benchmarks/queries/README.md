@@ -65,14 +65,37 @@ PG_BIN=/usr/lib/postgresql/18/bin scripts/bench/reproducible_bench.sh \
   --scale 1 --warmups 2 --reps 5 --output bench-results/pg18-heap
 ```
 
-The driver:
+The driver (v1.1):
 
 1. Creates/drops only the explicitly named test schema when `--init` is passed.
 2. Loads `fixture.sql` with `psql -v table_am=... -v scale=... -v seed=...`.
 3. For each query file, executes it once for a deterministic result digest,
    then runs `warmups + reps` statements in one client session with `\timing on`.
-4. Reports wall time samples, min/mean/p50/p95/max/stdev, and the result
+   It verifies that stripping `Time:` lines from the timed output equals the
+   reference result repeated `warmups + reps` times (rejecting fast-but-wrong
+   results before reporting timings) and records the result row count.
+4. Reports wall time samples, min/mean/p50/p95/p99/max/stdev, and the result
    digest in `metadata.json`, `results.json`, and `results.csv`.
+5. OLTP `latency_p99_ms` is also reported; metadata distinguishes
+   `analytics_storage` from `oltp_storage=heap`.
+
+Golden outputs for scale=1 seed=w11-v1 live in
+`benchmarks/queries/expected-results/*.result` with SHA-256/row-count manifest
+`benchmarks/queries/expected-checksums.json`; the digests match W46 native
+PG18.7 heap and pgrust heap/columnar and are used fail-closed by
+`scripts/bench/bench_gate.sh`.
+
+For the full bounded gate (digest-pinned `postgres:18`, `--user postgres`,
+`--network none`, no host ports, fresh Unix-socket server, analytics columnar
++ heap + pgbench tpcb-like, JSON/Markdown report, optional baseline):
+
+```bash
+scripts/bench/bench_gate.sh --check
+scripts/bench/bench_gate.sh --dry-run
+bash scripts/bench/test_bench_gate.sh
+scripts/bench/bench_gate.sh --artifact-dir /path/to/artifact-or-tarball \
+  --evidence-dir bench-results/gate-run1
+```
 
 Manual use inside an empty schema:
 
