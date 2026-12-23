@@ -1922,6 +1922,119 @@ reconciliation/automatic rejoin, no true power-loss/fsync faults, no hours/
 disposable observations only, not guarantees. Promotion remains
 gated/experimental; native PostgreSQL 18 remains the source of truth.
 
+## W181 — experimental multi-container HA + quorum + container-stop fencing drill (Linux aarch64 containers)
+
+Date: 2026-12-23. Host: macOS arm64 + OrbStack Docker 29.8.2 (linux/arm64);
+pgrust Linux artifact from W168 (`commit f1f6ea6c2e23d1c32b43e26bc33e9bb0c806820b`,
+`pgrust 0.4-beta (PostgreSQL 18.6 compatible)`, tarball SHA-256
+`97b6218d0c84da25e627ee8958d7b70ed30c0198cf72b9e51327e8a3f28825ae`);
+official tools from local `postgres:18` image (`psql (PostgreSQL) 18.7
+(Debian 18.7-1.pgdg13+5)`, `pg_basebackup`, `pg_verifybackup`).
+
+- New gated drill `scripts/replication/ha_multicontainer_drill.sh` plus
+  container helper `scripts/replication/ha_multicontainer_node.sh`:
+  `--experimental-ha-multicontainer` required for live Docker execution
+  (default exit 3 without creating temp dirs/containers/networks/volumes;
+  `--check`/`--dry-run` validates artifact/options without contacting Docker;
+  bounded `--lease-ms` 500..60000, `--renew-ms` 50..10000 <= lease-ms,
+  `--failure-timeout-ms` 100..30000, `--timeout` 1..600; `--report`, `--keep`;
+  container-internal ports 5432 refused; no host ports). Helper runs database
+  servers as `postgres` (root entrypoint only chowns container-local volumes
+  then drops via `gosu`); pgrust binaries are bind-mounted read-only; official
+  `postgres:18` supplies tools and coordinator/psql client.
+- Live topology (single Docker host, isolated user-defined bridge network
+  `w181-ha-1798040467-48795-net`, subnet `192.168.147.0/24`, zero published
+  host ports): six separate containers with separate PID/network namespaces:
+  primary `w181-ha-1798040467-48795-primary` (192.168.147.6, pgrust),
+  standby `w181-ha-1798040467-48795-standby` (192.168.147.7, pgrust sync
+  standby `s1`), coordinator/tooling `w181-ha-1798040467-48795-coordinator`,
+  three independent Perl TCP witness containers
+  `w181-ha-1798040467-48795-w1/w2/w3` (`quorum_witness.pl` on port 7000 with
+  persistent per-witness state volumes), plus five named volumes.
+- Live command (default cleanup, no `--keep`):
+  `scripts/replication/ha_multicontainer_drill.sh --experimental-ha-multicontainer
+  --pgrust-artifact-tar .../w168-container/out/arm64/pgrust-0.4-beta-linux-aarch64.tar.gz
+  --pgrust-sha256 97b6218d...825ae --pg-image postgres:18 --lease-ms 2000
+  --renew-ms 200 --failure-timeout-ms 500 --timeout 30 --report report.json`.
+  Result: **PASS** exit 0, 9 steps (all PASS), validator PASS.
+- Positive A: initial lease epoch 1 (3/3), sync acked rows `900,901` checksum
+  `2:630ae18318c6127c910e2e6091bc1702` matched on both, timeline 1, three
+  healthy renewals (3/3). Failure injected by real `docker network disconnect`
+  of primary container (old IP 192.168.147.6; process still running);
+  bounded SQL probe timed out (`timeout`, detected 1068 ms after injection);
+  local-only row `902` committed via old-primary container-local Unix socket;
+  synchronous row `903` blocked on `SyncRep` and bounded client timeout
+  (`timeout 2`) left no ack and no commit (`unacked_rows=""`, `committed=false`,
+  no silent ack); failure window + lease expiry waited; witnesses granted
+  standby promotion epoch 2 majority 3/3; external **container_stop** fence
+  (`docker stop --timeout 5`) confirmed container not running (`running
+  true -> false`, exit 0) and post-fence write probe rejected
+  (`connect_failed_rc=2`) **before** `pg_promote(true, 30)=t`; timeline
+  1 -> 2; acked rows/checksum preserved; local-only row 902 absent; copied
+  `synchronous_standby_names='s1'` cleared; post-promotion row `904` committed;
+  post-promotion old-primary write probe rejected (`connect_failed_rc=2`); no
+  dual-writable accepted rows. Bounded host-orchestrated client retry loop to
+  standby container IP 192.168.147.7 succeeded on attempt 2 (1 failed attempt
+  read-only in recovery; elapsed 1686 ms). Observed lab failover RTO
+  6326 ms from failure injection to promotion completion (single-Docker-host
+  disposable observation, includes in-drill local-only/unacked
+  characterization; **not** a production SLA). Report flags:
+  `experimental_ha_multicontainer=true`, `production_supported=false`,
+  `automatic_failover=true` (positive path exercised),
+  `automatic_fencing=true`, `fencing_kind=container_stop`,
+  `fencing_scope=local_docker_daemon`, `multi_host=false`,
+  `consensus_simulation=true`, `stonith_proof=false`,
+  `production_fencing=false`.
+- Rejoin: stopped old primary container and its volume removed, fresh volume
+  recreated, rebuilt as standby from promoted container via official
+  `pg_basebackup` + `pg_verifybackup`; rejoined async (`received_tli=2`,
+  acked checksum preserved, local-only 902 excluded, full checksum
+  `4:9be9392bee8337f36a9b9d32cc2a6372`), then sync (`oldp`), replicated new
+  sync rows `910,911,912` checksum `3:f13045110ca89aebeca4da1b541c2c20`,
+  final full checksum `7:5875c2f0a55ea4f453755e87e533b242` matched on both at
+  timeline 2.
+- Negative B (after rejoin): stopped witness containers w2/w3 (majority
+  unavailable); current primary renewal epoch 2 got 1/3 `NO_MAJORITY`;
+  promotion attempt epoch 3 candidate primary got 1/3 `NO_MAJORITY` ->
+  refused, no fence/promote, standby in recovery, timeline stayed 2 with no
+  timeline 3 history; restarted witnesses, stale epoch 1 promotion attempt got
+  0/3 `STALE_EPOCH` refused, standby in recovery, timeline unchanged.
+- Negative C (after rejoin): current primary container network disconnected
+  (probe `timeout`) with witness majority epoch 4 3/3 available, container-stop
+  command failure injected by targeting a nonexistent container (rc=1
+  `No such container`); fence unconfirmed -> `FENCE_UNCONFIRMED` refusal, no
+  `pg_promote`, old primary container still running/alive, standby in recovery
+  and rejected write row `907` (read-only), timeline stayed 2 with no timeline
+  3 history, no dual-writable accepted rows; network restored, primary
+  reachable, sync replication resumed and full checksum matched.
+- Cleanup: default run removed all containers, network and 5 volumes, leftovers
+  0/0/0, no published host ports; validator `scripts/ci/experimental_report.py
+  ha-multicontainer` PASS; new `scripts/replication/test_ha_multicontainer_report.py`
+  15 Python report tests (offline, synthetic valid report + tamper rejection);
+  `scripts/replication/test_replication_drills.sh` 107 passed/0 failed (+10
+  offline cases for help/check/gate/5432/timing bounds/artifact validation);
+  wired into `scripts/ci/verify-all.sh --lane script-dry-runs`; no pgrust Rust
+  bug or Rust change found.
+- Evidence: `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w181-ha-multicontainer/`
+  (`report.json`, `drill-stdout.log`, `drill-stderr.log`,
+  `validator-summary.txt`, `validator-stderr.txt`).
+
+**Remaining gaps after W181.** Single Docker host and local Docker daemon
+only: separate containers/PID/network namespaces on a bridge network are
+**not** multi-host or physical network separation, not independent failure
+domains across machines, and no hosted/x86_64 evidence. Witnesses remain a
+simplified Perl TCP/file-backed lease simulation (no Raft/Paxos/Byzantine
+consensus, no production lease service, no durable quorum log). Fencing is
+`container_stop` via the local Docker daemon (`fencing_scope=local_docker_daemon`,
+`stonith_proof=false`, `production_fencing=false`; no out-of-band power/PDU/
+BMC/network/storage fencing, no storage-level lease enforcement against a
+stale writer, no partition-healing fencing of a reconnected old primary beyond
+fresh rebuild). Failure detection is bounded SQL probing only; RTO/RPO are
+single-host lab observations, not production SLA or guaranteed bounds; no
+autonomous continuous reconciliation/automatic rejoin, no multi-failover long
+soak, no power-loss/fsync faults. pgrust promotion/failover remains
+gated/experimental; native PostgreSQL 18 remains the source of truth.
+
 ## Related documents
 
 - `docs/runbooks/replication-failover.md`

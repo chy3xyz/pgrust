@@ -19,6 +19,8 @@ WALGEN="$SCRIPT_DIR/walgen_lifecycle_drill.sh"
 HAQUORUM="$SCRIPT_DIR/ha_quorum_drill.sh"
 HA_AUTO_FAILOVER="$SCRIPT_DIR/ha_auto_failover_drill.sh"
 NETNS_DRILL="$SCRIPT_DIR/network_partition_drill.sh"
+HA_MULTICONTAINER="$SCRIPT_DIR/ha_multicontainer_drill.sh"
+NODE_HELPER="$SCRIPT_DIR/ha_multicontainer_node.sh"
 NETNS_REPORT_TEST="$SCRIPT_DIR/test_netns_partition_report.py"
 WITNESS="$SCRIPT_DIR/quorum_witness.pl"
 PROXY_SCRIPT="$SCRIPT_DIR/tcp_partition_proxy.pl"
@@ -71,6 +73,14 @@ if [ ! -f "$NETNS_DRILL" ]; then
     printf '%s: error: missing script: %s\n' "$SCRIPT_NAME" "$NETNS_DRILL" >&2
     exit 1
 fi
+if [ ! -f "$HA_MULTICONTAINER" ]; then
+    printf '%s: error: missing script: %s\n' "$SCRIPT_NAME" "$HA_MULTICONTAINER" >&2
+    exit 1
+fi
+if [ ! -f "$NODE_HELPER" ]; then
+    printf '%s: error: missing script: %s\n' "$SCRIPT_NAME" "$NODE_HELPER" >&2
+    exit 1
+fi
 if [ ! -f "$NETNS_REPORT_TEST" ]; then
     printf '%s: error: missing script: %s\n' "$SCRIPT_NAME" "$NETNS_REPORT_TEST" >&2
     exit 1
@@ -98,6 +108,8 @@ unset HAAF_WITNESS1_PORT HAAF_WITNESS2_PORT HAAF_WITNESS3_PORT
 unset NETNS_WORK_DIR NETNS_REPORT_FILE NETNS_TIMEOUT NETNS_PRIMARY_PORT NETNS_STANDBY_PORT
 unset NETNS_DELAY_MS NETNS_COMMITS NETNS_BLOCK_HOLD_MS NETNS_PRIMARY_IP NETNS_STANDBY_IP
 unset NETNS_TOOLS_DIR NETNS_PG_USER
+unset HMC_WORK_DIR HMC_REPORT_FILE HMC_TIMEOUT HMC_LEASE_MS HMC_RENEW_MS HMC_FAILURE_TIMEOUT_MS
+unset HMC_PG_PORT HMC_WITNESS_PORT HMC_PG_IMAGE PGRUST_ARTIFACT_TAR PGRUST_SHA256 DOCKER_BIN
 
 TMPROOT=$(mktemp -d "${TMPDIR:-/tmp}/pgrust-repl-drill-test.XXXXXX")
 trap 'rm -rf "$TMPROOT"' EXIT HUP INT TERM
@@ -108,6 +120,14 @@ NET_TOOLS="$TMPROOT/nettools"
 EMPTY_NET_TOOLS="$TMPROOT/empty-nettools"
 WORK="$TMPROOT/work"
 mkdir -p "$PG_BIN" "$PGRUST_BIN/share" "$NET_TOOLS" "$EMPTY_NET_TOOLS" "$WORK"
+
+DOCKER_STUB="$TMPROOT/docker-stub"
+cat > "$DOCKER_STUB" <<'EOF'
+#!/usr/bin/env bash
+echo "stub docker must not run in offline ha_multicontainer tests" >&2
+exit 99
+EOF
+chmod +x "$DOCKER_STUB"
 
 PASS=0
 FAIL=0
@@ -1326,6 +1346,145 @@ if run_expect 1 "walgen pg17 tool rejected" bash "$WALGEN" --check \
     ok "walgen_lifecycle_drill requires official PostgreSQL 18 tools"
 else
     not_ok "walgen_lifecycle_drill pg-bin major validation" "$(cat "$ERR")"
+fi
+
+
+# --- ha_multicontainer_drill.sh offline (no Docker) -------------------------
+
+if run_expect 0 "ha_multicontainer --help" bash "$HA_MULTICONTAINER" --help \
+    && grep -q -- '--experimental-ha-multicontainer' "$OUT" \
+    && grep -q -- '--pgrust-artifact-tar' "$OUT" \
+    && grep -q -- '--lease-ms' "$OUT" \
+    && grep -q -- '--renew-ms' "$OUT" \
+    && grep -q -- '--failure-timeout-ms' "$OUT" \
+    && grep -q -- '--check' "$OUT" \
+    && grep -q -- '--report' "$OUT" \
+    && grep -q -- '--keep' "$OUT" \
+    && grep -q 'container_stop' "$OUT" \
+    && grep -q 'local_docker_daemon' "$OUT" \
+    && grep -q 'NOT production HA/consensus/STONITH' "$OUT"; then
+    ok "ha_multicontainer_drill --help documents gate, Docker topology, bounded options, container_stop scope and non-production limits"
+else
+    not_ok "ha_multicontainer_drill --help"
+fi
+
+if bash -n "$NODE_HELPER" && run_expect 0 "ha_multicontainer_node --help" bash "$NODE_HELPER" --help \
+    && grep -q 'Usage: ha_multicontainer_node.sh server primary|standby' "$OUT" \
+    && grep -q 'not a production supervisor or HA agent' "$OUT"; then
+    ok "ha_multicontainer_node.sh container helper passes bash -n and --help documents disposable subcommands"
+else
+    not_ok "ha_multicontainer_node.sh syntax/help"
+fi
+
+BEFORE_HMC_CHECK=$(find "$WORK" -mindepth 1 | wc -l | tr -d ' ')
+if run_expect 0 "ha_multicontainer --check" env DOCKER_BIN="$DOCKER_STUB" bash "$HA_MULTICONTAINER" --check \
+    --pgrust-bin "$PGRUST_BIN" --pgrust-share-dir "$PGRUST_BIN/share" \
+    --pg-image postgres:18 --lease-ms 2000 --renew-ms 200 --failure-timeout-ms 500 \
+    --timeout 30 --work-dir "$WORK" \
+    && grep -q 'ha_multicontainer_drill: check OK' "$OUT" \
+    && grep -q 'gate: --experimental-ha-multicontainer default_exit_code=3' "$OUT" \
+    && grep -q 'topology: single-Docker-host containers on isolated user-defined bridge network (no published host ports)' "$OUT" \
+    && grep -q 'ports: pg=55432 (container-internal only) witness=7000 (container-internal only) published_host_ports=none' "$OUT" \
+    && grep -q 'bounded: lease_ms=2000 renew_ms=200 failure_timeout_ms=500 timeout_seconds=30' "$OUT" \
+    && grep -q 'quorum: voters=3 majority=2 epochs initial=1 positive=2 minority_attempt=3 stale=1 fence_failure=4' "$OUT" \
+    && grep -q 'fence: kind=container_stop scope=local_docker_daemon' "$OUT" \
+    && grep -q 'stonith_proof=false production_fencing=false multi_host=false' "$OUT" \
+    && grep -q 'experimental_ha_multicontainer=0 (live requires --experimental-ha-multicontainer)' "$OUT"; then
+    AFTER_HMC_CHECK=$(find "$WORK" -mindepth 1 | wc -l | tr -d ' ')
+    if [ "$BEFORE_HMC_CHECK" = "$AFTER_HMC_CHECK" ]; then
+        ok "ha_multicontainer_drill --check validates options without contacting Docker or creating temp artifacts"
+    else
+        not_ok "ha_multicontainer_drill --check created temp artifacts"
+    fi
+else
+    not_ok "ha_multicontainer_drill --check" "$(cat "$ERR")"
+fi
+
+if run_expect 0 "ha_multicontainer --check --experimental" env DOCKER_BIN="$DOCKER_STUB" bash "$HA_MULTICONTAINER" --check \
+    --pgrust-bin "$PGRUST_BIN" --pgrust-share-dir "$PGRUST_BIN/share" \
+    --experimental-ha-multicontainer --lease-ms 4000 --renew-ms 250 --failure-timeout-ms 750 \
+    --work-dir "$WORK" \
+    && grep -q 'experimental_ha_multicontainer=1 (live Docker drill enabled; production_supported=false; multi_host=false; consensus_simulation=true)' "$OUT" \
+    && grep -q 'bounded: lease_ms=4000 renew_ms=250 failure_timeout_ms=750 timeout_seconds=60' "$OUT"; then
+    ok "ha_multicontainer_drill --check reports experimental gate and non-production single-Docker-host flags only"
+else
+    not_ok "ha_multicontainer_drill --check --experimental" "$(cat "$ERR")"
+fi
+
+BEFORE_HMC_GATE=$(find "$WORK" -mindepth 1 | wc -l | tr -d ' ')
+if run_expect 3 "ha_multicontainer default gate" env DOCKER_BIN="$DOCKER_STUB" bash "$HA_MULTICONTAINER" \
+    --pgrust-bin "$PGRUST_BIN" --pgrust-share-dir "$PGRUST_BIN/share" \
+    --work-dir "$WORK" && grep -q 'GATED' "$ERR"; then
+    AFTER_HMC_GATE=$(find "$WORK" -mindepth 1 | wc -l | tr -d ' ')
+    if [ "$BEFORE_HMC_GATE" = "$AFTER_HMC_GATE" ]; then
+        ok "ha_multicontainer_drill live run without --experimental-ha-multicontainer exits 3, no Docker call and no temp dirs"
+    else
+        not_ok "ha_multicontainer_drill gated run created temp artifacts"
+    fi
+else
+    not_ok "ha_multicontainer_drill default gate"
+fi
+
+if run_expect 2 "ha_multicontainer reserved 5432 rejected" bash "$HA_MULTICONTAINER" --check \
+    --pgrust-bin "$PGRUST_BIN" --pgrust-share-dir "$PGRUST_BIN/share" \
+    --pg-port 5432 --work-dir "$WORK" \
+    && grep -q 'pg port 5432 is refused' "$ERR" \
+    && run_expect 2 "ha_multicontainer witness 5432 rejected" bash "$HA_MULTICONTAINER" --check \
+    --pgrust-bin "$PGRUST_BIN" --pgrust-share-dir "$PGRUST_BIN/share" \
+    --witness-port 5432 --work-dir "$WORK" \
+    && grep -q 'witness port 5432 is refused' "$ERR"; then
+    ok "ha_multicontainer_drill refuses reserved container-internal port 5432 for pg and witness"
+else
+    not_ok "ha_multicontainer_drill 5432 rejection" "$(cat "$ERR")"
+fi
+
+if run_expect 2 "ha_multicontainer bad lease-ms rejected" bash "$HA_MULTICONTAINER" --check \
+    --pgrust-bin "$PGRUST_BIN" --pgrust-share-dir "$PGRUST_BIN/share" \
+    --lease-ms 100 --work-dir "$WORK" \
+    && grep -q -- '--lease-ms must be between 500 and 60000' "$ERR" \
+    && run_expect 2 "ha_multicontainer bad renew-ms rejected" bash "$HA_MULTICONTAINER" --check \
+    --pgrust-bin "$PGRUST_BIN" --pgrust-share-dir "$PGRUST_BIN/share" \
+    --renew-ms 10 --work-dir "$WORK" \
+    && grep -q -- '--renew-ms must be between 50 and 10000' "$ERR" \
+    && run_expect 2 "ha_multicontainer bad failure-timeout-ms rejected" bash "$HA_MULTICONTAINER" --check \
+    --pgrust-bin "$PGRUST_BIN" --pgrust-share-dir "$PGRUST_BIN/share" \
+    --failure-timeout-ms 1 --work-dir "$WORK" \
+    && grep -q -- '--failure-timeout-ms must be between 100 and 30000' "$ERR"; then
+    ok "ha_multicontainer_drill validates --lease-ms/--renew-ms/--failure-timeout-ms bounds"
+else
+    not_ok "ha_multicontainer_drill bounded timing validation" "$(cat "$ERR")"
+fi
+
+if run_expect 2 "ha_multicontainer renew > lease rejected" bash "$HA_MULTICONTAINER" --check \
+    --pgrust-bin "$PGRUST_BIN" --pgrust-share-dir "$PGRUST_BIN/share" \
+    --lease-ms 500 --renew-ms 1000 --work-dir "$WORK" \
+    && grep -q -- '--renew-ms (1000) must be <= --lease-ms (500)' "$ERR"; then
+    ok "ha_multicontainer_drill rejects renew interval greater than lease TTL"
+else
+    not_ok "ha_multicontainer_drill renew/lease relation validation"
+fi
+
+printf 'offline artifact placeholder\n' > "$TMPROOT/dummy-ha-artifact.tar.gz"
+if run_expect 2 "ha_multicontainer artifact sha mismatch" bash "$HA_MULTICONTAINER" --check \
+    --pgrust-artifact-tar "$TMPROOT/dummy-ha-artifact.tar.gz" \
+    --pgrust-sha256 0000000000000000000000000000000000000000000000000000000000000000 \
+    --work-dir "$WORK" \
+    && grep -q 'artifact SHA-256 mismatch' "$ERR"; then
+    ok "ha_multicontainer_drill validates --pgrust-artifact-tar SHA-256 pin"
+else
+    not_ok "ha_multicontainer_drill artifact sha validation" "$(cat "$ERR")"
+fi
+
+if run_expect 2 "ha_multicontainer missing artifact rejected" bash "$HA_MULTICONTAINER" --check \
+    --pgrust-artifact-tar "$TMPROOT/no-such-ha-artifact.tar.gz" --work-dir "$WORK" \
+    && grep -q 'not found or unreadable' "$ERR" \
+    && run_expect 2 "ha_multicontainer conflicting artifact options rejected" bash "$HA_MULTICONTAINER" --check \
+    --pgrust-artifact-tar "$TMPROOT/dummy-ha-artifact.tar.gz" \
+    --pgrust-bin "$PGRUST_BIN" --work-dir "$WORK" \
+    && grep -q 'mutually exclusive' "$ERR"; then
+    ok "ha_multicontainer_drill rejects missing artifact tar and conflicting --pgrust-bin"
+else
+    not_ok "ha_multicontainer_drill artifact option validation" "$(cat "$ERR")"
 fi
 
 printf '\n%s: %d passed, %d failed\n' "$SCRIPT_NAME" "$PASS" "$FAIL"

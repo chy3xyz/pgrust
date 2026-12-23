@@ -27,6 +27,10 @@ Kinds:
                      repair drill (error-return fault injection only)
   netns-partition    experimental real kernel network-namespace/netem/iptables
                      network-partition drill for sync replication
+  ha-multicontainer  experimental single-Docker-host multi-container HA +
+                     quorum + local Docker-daemon container-stop fencing
+                     automatic failover drill (not multi-host/STONITH/
+                     production consensus or HA)
 
 Exit codes: 0 valid report and summary printed, 1 validation failure,
 2 usage error.
@@ -1319,6 +1323,691 @@ def render_ha_auto_failover(report, path):
              rto.get("failover_rto_ms"), rto.get("acked_rpo_lost") if "acked_rpo_lost" in rto else rto.get("acked_rpo_rows_lost")))
 
 
+def render_ha_multicontainer(report, path):
+    # Fail-closed validation of the W181 experimental single-Docker-host
+    # multi-container HA/quorum/container-stop-fencing drill. Separate
+    # containers on an isolated bridge are NOT multi-host or physical network
+    # separation, NOT production consensus/STONITH/fencing/HA evidence.
+    check(report.get("drill") == "ha_multicontainer_failover",
+          "HA multi-container report has unexpected drill %r" % report.get("drill"))
+    check(report.get("status") == "PASS",
+          "HA multi-container status must be PASS, got %r" % report.get("status"))
+    check(report.get("exit_code") == 0,
+          "HA multi-container must record exit_code=0, got %r" % report.get("exit_code"))
+    check(report.get("error") == "",
+          "HA multi-container PASS report must have empty error, got %r" % report.get("error"))
+    for field, expected in (
+            ("experimental_ha_multicontainer", True),
+            ("production_supported", False),
+            ("automatic_failover", True),
+            ("automatic_fencing", True),
+            ("fencing_kind", "container_stop"),
+            ("fencing_scope", "local_docker_daemon"),
+            ("multi_host", False),
+            ("consensus_simulation", True),
+            ("stonith_proof", False),
+            ("production_fencing", False)):
+        actual = report.get(field)
+        if isinstance(expected, bool):
+            ok = actual is expected
+        else:
+            ok = isinstance(actual, str) and actual == expected
+        check(ok, "HA multi-container %s must be %r, got %r"
+              % (field, expected, actual))
+    topology = str(report.get("topology", "")).lower()
+    for needle in ("single-docker-host", "isolated", "bridge", "no published host ports",
+                   "not multi-host", "not production", "not stonith", "consensus"):
+        check(needle in topology,
+              "HA multi-container topology lost scope marker %r: %r"
+              % (needle, report.get("topology")))
+    gate = report.get("gate", {})
+    check(isinstance(gate, dict), "HA multi-container gate block must be an object")
+    check(gate.get("flag") == "--experimental-ha-multicontainer",
+          "HA multi-container gate flag must be --experimental-ha-multicontainer, got %r"
+          % gate.get("flag"))
+    check(gate.get("default_exit_code") == 3,
+          "HA multi-container gate must record default_exit_code=3, got %r"
+          % gate.get("default_exit_code"))
+    check(gate.get("live_flag_enabled") is True,
+          "HA multi-container gate must report live_flag_enabled=true")
+    check(gate.get("bounded_config") is True,
+          "HA multi-container gate must report bounded_config=true")
+    cfg = report.get("config", {})
+    check(isinstance(cfg, dict), "HA multi-container config block must be an object")
+    for key, lo, hi in (("timeout_seconds", 1, 600), ("lease_ms", 500, 60000),
+                        ("renew_ms", 50, 10000), ("failure_timeout_ms", 100, 30000)):
+        val = cfg.get(key)
+        check(isinstance(val, int) and not isinstance(val, bool) and lo <= val <= hi,
+              "HA multi-container config.%s must be bounded integer %d..%d, got %r"
+              % (key, lo, hi, val))
+    check(cfg.get("renew_ms") <= cfg.get("lease_ms"),
+          "HA multi-container config.renew_ms must be <= lease_ms")
+    check(cfg.get("bounded") is True,
+          "HA multi-container config must record bounded=true")
+    rto_scope = str(cfg.get("rto_scope", "")).lower()
+    check("single-docker-host" in rto_scope and "not production" in rto_scope,
+          "HA multi-container config.rto_scope lost single-docker-host/not-production marker: %r"
+          % cfg.get("rto_scope"))
+    docker = report.get("docker", {})
+    check(isinstance(docker, dict), "HA multi-container docker block must be an object")
+    check(isinstance(docker.get("network"), str) and docker.get("network"),
+          "HA multi-container docker.network must be non-empty")
+    check(docker.get("network_driver") == "bridge",
+          "HA multi-container docker.network_driver must be bridge, got %r"
+          % docker.get("network_driver"))
+    check(isinstance(docker.get("subnet"), str) and docker.get("subnet"),
+          "HA multi-container docker.subnet must be non-empty")
+    check(docker.get("published_host_ports") == [],
+          "HA multi-container must not publish host ports, got %r"
+          % docker.get("published_host_ports"))
+    check(docker.get("server_user") == "postgres",
+          "HA multi-container servers must run as postgres user, got %r"
+          % docker.get("server_user"))
+    check(docker.get("pgrust_bin_mount") == "read_only",
+          "HA multi-container pgrust binary mount must be read_only")
+    check(docker.get("single_docker_host") is True and docker.get("multi_host") is False,
+          "HA multi-container docker scope must be single_docker_host=true multi_host=false")
+    isolation = str(docker.get("container_isolation", "")).lower()
+    for needle in ("separate containers", "pid", "network", "bridge"):
+        check(needle in isolation,
+              "HA multi-container container_isolation lost marker %r: %r"
+              % (needle, docker.get("container_isolation")))
+    containers = docker.get("containers", {})
+    check(isinstance(containers, dict), "HA multi-container docker.containers must be an object")
+    names = []
+    for key in ("primary", "standby", "coordinator", "witness1", "witness2", "witness3"):
+        val = containers.get(key)
+        check(isinstance(val, str) and val, "HA multi-container docker.containers.%s invalid: %r" % (key, val))
+        names.append(val)
+    check(len(set(names)) == 6,
+          "HA multi-container containers must have 6 distinct names, got %r" % names)
+    ips = docker.get("container_ips", {})
+    check(isinstance(ips, dict) and ips.get("primary") and ips.get("standby")
+          and ips.get("primary") != ips.get("standby"),
+          "HA multi-container primary/standby container IPs must be distinct: %r" % ips)
+    volumes = docker.get("volumes")
+    check(isinstance(volumes, list) and len(volumes) == 5
+          and all(isinstance(v, str) and v for v in volumes)
+          and len(set(volumes)) == 5,
+          "HA multi-container must record 5 distinct container volumes, got %r" % volumes)
+    check("postgresql" in str(report.get("pg_tools_version", "")).lower()
+          and "18" in str(report.get("pg_tools_version", "")),
+          "HA multi-container must record official PG18 tools version: %r"
+          % report.get("pg_tools_version"))
+    check("pgrust" in str(report.get("pgrust_version", "")).lower(),
+          "HA multi-container must record pgrust version: %r" % report.get("pgrust_version"))
+    check("pgrust" in str(report.get("pgrust_initdb_version", "")).lower(),
+          "HA multi-container must record pgrust initdb version: %r"
+          % report.get("pgrust_initdb_version"))
+    witnesses = report.get("witnesses", {})
+    check(isinstance(witnesses, dict), "HA multi-container witnesses block must be an object")
+    check(witnesses.get("voters") == 3 and witnesses.get("majority") == 2,
+          "HA multi-container witnesses voters/majority must be 3/2, got %r/%r"
+          % (witnesses.get("voters"), witnesses.get("majority")))
+    check(witnesses.get("model") == "3-independent-container-perl-tcp-witnesses",
+          "HA multi-container witnesses model changed: %r" % witnesses.get("model"))
+    wport = witnesses.get("port")
+    check(isinstance(wport, int) and not isinstance(wport, bool)
+          and 1024 <= wport <= 65535 and wport != 5432,
+          "HA multi-container witnesses.port invalid: %r" % wport)
+    check(witnesses.get("persistent_state_volumes") is True,
+          "HA multi-container witnesses must use persistent state volumes")
+    lease = report.get("lease", {})
+    check(isinstance(lease, dict), "HA multi-container lease block must be an object")
+    check(lease.get("voters") == 3 and lease.get("majority") == 2,
+          "HA multi-container lease voters/majority must be 3/2, got %r/%r"
+          % (lease.get("voters"), lease.get("majority")))
+    check(lease.get("model") == "container-perl-tcp-witness-simulation",
+          "HA multi-container lease model changed: %r" % lease.get("model"))
+    for field, expected in (("initial_epoch", 1), ("new_epoch", 2),
+                            ("minority_attempt_epoch", 3), ("stale_epoch", 1),
+                            ("fence_failure_attempt_epoch", 4)):
+        check(lease.get(field) == expected,
+              "HA multi-container lease.%s must be %r, got %r"
+              % (field, expected, lease.get(field)))
+    check(lease.get("epochs_monotonic") is True,
+          "HA multi-container lease.epochs_monotonic must be true")
+    initial = lease.get("initial", {})
+    check(isinstance(initial, dict) and initial.get("epoch") == 1
+          and initial.get("candidate") == "primary"
+          and initial.get("grants") == 3 and initial.get("available") == 3
+          and initial.get("votes_required") == 2
+          and initial.get("majority") is True and initial.get("granted") is True,
+          "HA multi-container lease.initial invalid: %r" % initial)
+    loop = lease.get("renewal_loop", {})
+    check(isinstance(loop, dict) and loop.get("enabled") is True
+          and loop.get("stopped") is True
+          and isinstance(loop.get("healthy_renewals"), int)
+          and not isinstance(loop.get("healthy_renewals"), bool)
+          and loop.get("healthy_renewals") >= 2
+          and loop.get("renew_interval_ms") == cfg.get("renew_ms")
+          and isinstance(loop.get("last_good_ms"), int) and loop.get("last_good_ms") > 0,
+          "HA multi-container lease.renewal_loop invalid: %r" % loop)
+    healthy = lease.get("healthy_renewal", {})
+    check(isinstance(healthy, dict) and healthy.get("epoch") == 1
+          and healthy.get("candidate") == "primary"
+          and (healthy.get("grants") or 0) >= 2
+          and healthy.get("votes_required") == 2
+          and healthy.get("majority") is True and healthy.get("granted") is True,
+          "HA multi-container lease.healthy_renewal invalid: %r" % healthy)
+    posq = lease.get("positive_promotion_quorum", {})
+    check(isinstance(posq, dict) and posq.get("epoch") == 2
+          and posq.get("candidate") == "standby"
+          and (posq.get("grants") or 0) >= 2 and (posq.get("grants") or 0) <= 3
+          and posq.get("votes_required") == 2
+          and posq.get("majority") is True and posq.get("granted") is True,
+          "HA multi-container lease.positive_promotion_quorum invalid: %r" % posq)
+    mren = lease.get("minority_renewal", {})
+    check(isinstance(mren, dict) and mren.get("epoch") == 2
+          and mren.get("candidate") == "standby"
+          and mren.get("grants") == 1 and mren.get("available") == 1
+          and mren.get("votes_required") == 2
+          and mren.get("majority") is False and mren.get("granted") is False
+          and mren.get("refusal_code") == "NO_MAJORITY"
+          and bool(mren.get("refusal_reason")),
+          "HA multi-container lease.minority_renewal invalid: %r" % mren)
+    mpro = lease.get("minority_promotion_attempt", {})
+    check(isinstance(mpro, dict) and mpro.get("epoch") == 3
+          and mpro.get("candidate") == "primary"
+          and mpro.get("grants") == 1 and mpro.get("votes_required") == 2
+          and mpro.get("majority") is False and mpro.get("granted") is False
+          and mpro.get("refusal_code") == "NO_MAJORITY"
+          and bool(mpro.get("refusal_reason")),
+          "HA multi-container lease.minority_promotion_attempt invalid: %r" % mpro)
+    stale = lease.get("stale_epoch_promotion_attempt", {})
+    check(isinstance(stale, dict) and stale.get("epoch") == 1
+          and stale.get("candidate") == "standby"
+          and stale.get("grants") == 0 and stale.get("votes_required") == 2
+          and stale.get("majority") is False and stale.get("granted") is False
+          and stale.get("refusal_code") == "STALE_EPOCH"
+          and bool(stale.get("refusal_reason")),
+          "HA multi-container lease.stale_epoch_promotion_attempt invalid: %r" % stale)
+    ffq = lease.get("fence_failure_quorum", {})
+    check(isinstance(ffq, dict) and ffq.get("epoch") == 4
+          and ffq.get("candidate") == "primary"
+          and ffq.get("grants") == 3 and ffq.get("votes_required") == 2
+          and ffq.get("majority") is True and ffq.get("granted") is True,
+          "HA multi-container lease.fence_failure_quorum invalid: %r" % ffq)
+    votes = report.get("quorum_votes", [])
+    check(isinstance(votes, list) and len(votes) >= 21,
+          "HA multi-container quorum_votes must record >=21 votes, got %r"
+          % (len(votes) if isinstance(votes, list) else type(votes).__name__))
+    by_scenario = {}
+    for vote in votes:
+        check(isinstance(vote, dict), "HA multi-container vote must be an object")
+        for field in ("scenario", "epoch", "candidate", "witness", "port",
+                      "decision", "code", "response"):
+            check(field in vote, "HA multi-container vote missing %s: %r" % (field, vote))
+        check(vote.get("decision") in ("GRANTED", "REFUSED", "UNAVAILABLE"),
+              "HA multi-container vote decision invalid: %r" % vote.get("decision"))
+        check(vote.get("witness") in ("w1", "w2", "w3"),
+              "HA multi-container vote witness invalid: %r" % vote.get("witness"))
+        check(vote.get("port") == wport,
+              "HA multi-container vote port must match witnesses.port, got %r" % vote.get("port"))
+        by_scenario.setdefault(vote.get("scenario"), []).append(vote)
+    expected_counts = {
+        "initial_lease": 3,
+        "primary_renewal_healthy": None,
+        "positive_promotion_quorum": 3,
+        "minority_renewal": 3,
+        "minority_promotion": 3,
+        "stale_epoch_promotion": 3,
+        "fence_failure_quorum": 3,
+    }
+    for scenario, count in expected_counts.items():
+        entries = by_scenario.get(scenario, [])
+        if count is None:
+            check(len(entries) >= 3 and len(entries) % 3 == 0,
+                  "HA multi-container vote scenario %s must record full 3-witness renewals, got %d"
+                  % (scenario, len(entries)))
+        else:
+            check(len(entries) == count,
+                  "HA multi-container vote scenario %s must record %d witness votes, got %d"
+                  % (scenario, count, len(entries)))
+    check(all(v.get("decision") == "GRANTED" and v.get("epoch") == 1
+              and v.get("candidate") == "primary" for v in by_scenario["initial_lease"]),
+          "HA multi-container initial_lease votes must all be epoch 1 primary GRANTED")
+    check(all(v.get("decision") == "GRANTED" and v.get("epoch") == 1
+              and v.get("candidate") == "primary"
+              for v in by_scenario["primary_renewal_healthy"]),
+          "HA multi-container primary_renewal_healthy votes must all be epoch 1 primary GRANTED")
+    check(all(v.get("decision") == "GRANTED" and v.get("epoch") == 2
+              and v.get("candidate") == "standby"
+              for v in by_scenario["positive_promotion_quorum"]),
+          "HA multi-container positive_promotion_quorum votes must all be epoch 2 standby GRANTED")
+    for scenario, epoch, candidate in (("minority_renewal", 2, "standby"),
+                                       ("minority_promotion", 3, "primary")):
+        ev = by_scenario[scenario]
+        check(all(v.get("epoch") == epoch and v.get("candidate") == candidate for v in ev)
+              and sum(1 for v in ev if v.get("decision") == "GRANTED") == 1
+              and sum(1 for v in ev if v.get("decision") == "UNAVAILABLE") == 2,
+              "HA multi-container %s votes must be 1 GRANTED + 2 UNAVAILABLE" % scenario)
+    sv = by_scenario["stale_epoch_promotion"]
+    check(all(v.get("epoch") == 1 and v.get("candidate") == "standby"
+              and v.get("decision") == "REFUSED" and v.get("code") == "STALE_EPOCH"
+              for v in sv),
+          "HA multi-container stale_epoch_promotion votes must all be REFUSED STALE_EPOCH")
+    check(all(v.get("epoch") == 4 and v.get("candidate") == "primary"
+              and v.get("decision") == "GRANTED"
+              for v in by_scenario["fence_failure_quorum"]),
+          "HA multi-container fence_failure_quorum votes must all be epoch 4 primary GRANTED")
+    sm = report.get("state_machine", {})
+    check(isinstance(sm, dict), "HA multi-container state_machine block must be an object")
+    check(sm.get("name") == "experimental_multicontainer_failover_state_machine",
+          "HA multi-container state_machine.name unexpected: %r" % sm.get("name"))
+    check(sm.get("states") == ["STABLE", "SUSPECT", "FENCING", "PROMOTING", "REJOIN"],
+          "HA multi-container state_machine.states changed: %r" % sm.get("states"))
+    check(sm.get("terminal_refusal_state") == "REFUSED",
+          "HA multi-container terminal refusal state must be REFUSED")
+    check(sm.get("bounded") is True, "HA multi-container state_machine must be bounded")
+    transitions = sm.get("transitions", [])
+    check(isinstance(transitions, list) and transitions,
+          "HA multi-container state_machine.transitions must be non-empty")
+    check(sm.get("transition_count") == len(transitions),
+          "HA multi-container transition_count must match transitions length")
+    for entry in transitions:
+        check(isinstance(entry, dict), "HA multi-container transition must be an object")
+        for field in ("scenario", "from", "to", "reason", "at_ms", "elapsed_ms"):
+            check(field in entry, "HA multi-container transition missing %s: %r" % (field, entry))
+        check(entry.get("from") in ("STABLE", "SUSPECT", "FENCING", "PROMOTING", "REJOIN", "REFUSED"),
+              "HA multi-container transition.from invalid: %r" % entry.get("from"))
+        check(entry.get("to") in ("STABLE", "SUSPECT", "FENCING", "PROMOTING", "REJOIN", "REFUSED"),
+              "HA multi-container transition.to invalid: %r" % entry.get("to"))
+        for field in ("at_ms", "elapsed_ms"):
+            val = entry.get(field)
+            check(isinstance(val, int) and not isinstance(val, bool) and val >= 0,
+                  "HA multi-container transition.%s invalid: %r" % (field, val))
+    pos = _require_transition_sequence(
+        transitions, "positive_auto_failover",
+        [("STABLE", "SUSPECT"), ("SUSPECT", "FENCING"),
+         ("FENCING", "PROMOTING"), ("PROMOTING", "REJOIN"), ("REJOIN", "STABLE")])
+    check(all(t.get("to") != "REFUSED" for t in pos),
+          "HA multi-container positive scenario must not enter REFUSED")
+    pos_suspect = [t for t in pos if t.get("to") == "SUSPECT"][0]
+    check("sql_probe" in str(pos_suspect.get("reason", "")).lower()
+          and "lease" in str(pos_suspect.get("reason", "")).lower(),
+          "HA multi-container positive SUSPECT reason must cite sql probe + lease: %r"
+          % pos_suspect.get("reason"))
+    pos_fence = [t for t in pos if t.get("from") == "SUSPECT" and t.get("to") == "FENCING"][0]
+    check("quorum_majority=true" in str(pos_fence.get("reason", ""))
+          and "container_stop" in str(pos_fence.get("reason", "")),
+          "HA multi-container positive FENCING transition must cite quorum_majority + container_stop: %r"
+          % pos_fence.get("reason"))
+    pos_promote = [t for t in pos if t.get("from") == "FENCING" and t.get("to") == "PROMOTING"][0]
+    check("fence_confirmed=true" in str(pos_promote.get("reason", "")),
+          "HA multi-container positive promotion transition must require fence_confirmed=true: %r"
+          % pos_promote.get("reason"))
+    pos_rejoin = [t for t in pos if t.get("from") == "PROMOTING" and t.get("to") == "REJOIN"][0]
+    check("promotion_performed=true" in str(pos_rejoin.get("reason", "")),
+          "HA multi-container REJOIN transition must follow promotion_performed=true: %r"
+          % pos_rejoin.get("reason"))
+    pos_stable = [t for t in pos if t.get("to") == "STABLE"][0]
+    check("rejoin_complete=true" in str(pos_stable.get("reason", "")),
+          "HA multi-container final STABLE transition must cite rejoin_complete=true: %r"
+          % pos_stable.get("reason"))
+    neg = _require_transition_sequence(
+        transitions, "negative_minority",
+        [("STABLE", "SUSPECT"), ("SUSPECT", "REFUSED")])
+    check(all(t.get("to") not in ("FENCING", "PROMOTING") for t in neg),
+          "HA multi-container negative minority must not fence/promote")
+    neg_ref = [t for t in neg if t.get("to") == "REFUSED"][0]
+    check("NO_MAJORITY" in str(neg_ref.get("reason", "")),
+          "HA multi-container negative minority refusal must cite NO_MAJORITY: %r"
+          % neg_ref.get("reason"))
+    negf = _require_transition_sequence(
+        transitions, "negative_fence_failure",
+        [("STABLE", "SUSPECT"), ("SUSPECT", "FENCING"), ("FENCING", "REFUSED")])
+    check(all(t.get("to") != "PROMOTING" for t in negf),
+          "HA multi-container negative fence failure must not enter PROMOTING")
+    negf_ref = [t for t in negf if t.get("to") == "REFUSED"][0]
+    check("FENCE_UNCONFIRMED" in str(negf_ref.get("reason", "")),
+          "HA multi-container negative fence refusal must cite FENCE_UNCONFIRMED: %r"
+          % negf_ref.get("reason"))
+    fd = report.get("failure_detection", {})
+    check(isinstance(fd, dict), "HA multi-container failure_detection must be an object")
+    fd_model = str(fd.get("model", "")).lower()
+    check("bounded" in fd_model and "disposable" in fd_model,
+          "HA multi-container failure_detection.model must be bounded/disposable: %r"
+          % fd.get("model"))
+    probes = fd.get("probes", [])
+    check(isinstance(probes, list), "HA multi-container failure_detection.probes must be a list")
+    for probe in ("primary_sql_bounded", "primary_container_network_state",
+                  "lease_renewal_majority", "lease_expiry", "sync_standby_state",
+                  "container_running_state"):
+        check(probe in probes, "HA multi-container failure_detection missing probe %r" % probe)
+    fdp = fd.get("positive", {})
+    check(isinstance(fdp, dict) and fdp.get("detected") is True,
+          "HA multi-container failure_detection.positive must record detected=true")
+    probe_str = str(fdp.get("primary_sql_probe", ""))
+    check(probe_str == "timeout" or probe_str.startswith("failed_rc=")
+          or probe_str.startswith("connection_refused_rc="),
+          "HA multi-container positive SQL probe must show bounded failure: %r" % probe_str)
+    check(fdp.get("lease_expired") is True and fdp.get("replication_sync") is False,
+          "HA multi-container positive detection must record lease_expired=true replication_sync=false")
+    check(fdp.get("failure_timeout_ms") == cfg.get("failure_timeout_ms"),
+          "HA multi-container failure_detection failure_timeout_ms must match config")
+    check("sql" in str(fdp.get("signal", "")).lower()
+          and "lease" in str(fdp.get("signal", "")).lower(),
+          "HA multi-container positive failure signal must cite SQL probe + lease: %r"
+          % fdp.get("signal"))
+    fdm = fd.get("minority", {})
+    check(isinstance(fdm, dict) and fdm.get("detected") is True
+          and "lease" in str(fdm.get("signal", "")).lower()
+          and "NO_MAJORITY" in str(fdm.get("signal", ""))
+          and fdm.get("lease_grants") == 1
+          and fdm.get("refusal_code") == "NO_MAJORITY",
+          "HA multi-container failure_detection.minority invalid: %r" % fdm)
+    fdf = fd.get("fence_failure", {})
+    check(isinstance(fdf, dict) and fdf.get("detected") is True
+          and "fence" in str(fdf.get("signal", "")).lower()
+          and "sql" in str(fdf.get("signal", "")).lower()
+          and fdf.get("fence_injected_failure") is True,
+          "HA multi-container failure_detection.fence_failure invalid: %r" % fdf)
+    for field in ("failure_injected_at_ms", "detected_at_ms"):
+        val = fdf.get(field)
+        check(isinstance(val, int) and not isinstance(val, bool) and val > 0,
+              "HA multi-container failure_detection.fence_failure.%s invalid: %r" % (field, val))
+    check(fdf.get("detected_at_ms") >= fdf.get("failure_injected_at_ms"),
+          "HA multi-container negative fence detection must follow injection")
+    fence = report.get("fence", {})
+    check(isinstance(fence, dict), "HA multi-container fence block must be an object")
+    check(fence.get("kind") == "container_stop",
+          "HA multi-container fence.kind must be container_stop, got %r" % fence.get("kind"))
+    check(fence.get("scope") == "local_docker_daemon",
+          "HA multi-container fence.scope must be local_docker_daemon, got %r" % fence.get("scope"))
+    check(fence.get("policy") == "automatic-container-stop",
+          "HA multi-container fence.policy must be automatic-container-stop")
+    action = str(fence.get("action", ""))
+    check("docker stop" in action and "container" in action,
+          "HA multi-container fence action must be docker stop container: %r" % action)
+    check(fence.get("attempted") is True and fence.get("performed") is True
+          and fence.get("confirmed") is True,
+          "HA multi-container fence must record attempted+performed+confirmed")
+    cm = str(fence.get("confirmation_method", "")).lower()
+    check("docker inspect" in cm and "state.running=false" in cm and "write probe" in cm,
+          "HA multi-container fence confirmation_method invalid: %r"
+          % fence.get("confirmation_method"))
+    check(fence.get("container_running_before") is True
+          and fence.get("container_running_after") is False,
+          "HA multi-container fence container running state invalid: %r -> %r"
+          % (fence.get("container_running_before"), fence.get("container_running_after")))
+    check(fence.get("exit_code") == "0",
+          "HA multi-container fence exit_code must be 0, got %r" % fence.get("exit_code"))
+    check(fence.get("before_promotion") is True
+          and fence.get("fence_confirmed_before_promotion") is True,
+          "HA multi-container fence must be confirmed before promotion")
+    check(bool(fence.get("post_fence_write_probe"))
+          and fence.get("old_primary_accepted_write_after_fence") is False,
+          "HA multi-container fenced old primary must reject post-fence write probe")
+    check(bool(fence.get("post_promotion_write_probe"))
+          and fence.get("old_primary_accepted_write_after_promotion") is False,
+          "HA multi-container fenced old primary must reject post-promotion write probe")
+    promo = report.get("promotion", {})
+    check(isinstance(promo, dict), "HA multi-container promotion block must be an object")
+    check(promo.get("allowed") is True and promo.get("performed") is True,
+          "HA multi-container promotion must record allowed+performed")
+    allowed_reason = str(promo.get("allowed_reason", "")).lower()
+    check("majority" in allowed_reason and "container_stop" in allowed_reason
+          and "confirmed" in allowed_reason and "before promote" in allowed_reason,
+          "HA multi-container promotion.allowed_reason must cite majority+container_stop fence before promote: %r"
+          % promo.get("allowed_reason"))
+    check(promo.get("pg_promote_result") == "t",
+          "HA multi-container pg_promote_result must be t, got %r"
+          % promo.get("pg_promote_result"))
+    check(promo.get("fence_before_promote") is True
+          and promo.get("fence_confirmed_before_promote") is True,
+          "HA multi-container promotion must require confirmed fence before promote")
+    check(promo.get("quorum_majority") is True and promo.get("quorum_epoch") == 2,
+          "HA multi-container promotion must record epoch 2 majority")
+    check(promo.get("automatic_failover") is True,
+          "HA multi-container promotion must record automatic_failover=true")
+    check(promo.get("refused_minority") is True
+          and promo.get("refused_minority_reason") == "NO_MAJORITY",
+          "HA multi-container promotion must record minority NO_MAJORITY refusal")
+    check(promo.get("refused_fence_unconfirmed") is True
+          and promo.get("refused_fence_unconfirmed_reason") == "FENCE_UNCONFIRMED",
+          "HA multi-container promotion must record fence-unconfirmed refusal")
+    check(promo.get("refused_stale_epoch") is True
+          and promo.get("refused_stale_epoch_reason") == "STALE_EPOCH",
+          "HA multi-container promotion must record stale-epoch refusal")
+    check(promo.get("refused_attempt_created_timeline") is False,
+          "HA multi-container refused attempts must not create a timeline")
+    check(promo.get("copied_sync_names") == "s1"
+          and promo.get("copied_sync_names_cleared") is True,
+          "HA multi-container promoted node must inherit+clear copied sync names")
+    check(promo.get("post_promote_rows") == "904",
+          "HA multi-container post_promote_rows must be 904")
+    check(report.get("old_timeline") == 1 and report.get("new_timeline") == 2
+          and report.get("timeline_bumped") is True,
+          "HA multi-container timeline must bump 1 -> 2, got %r -> %r"
+          % (report.get("old_timeline"), report.get("new_timeline")))
+    check(report.get("acked_rows") == "900,901",
+          "HA multi-container acked_rows must be 900,901, got %r" % report.get("acked_rows"))
+    check(bool(report.get("acked_checksum")),
+          "HA multi-container must record acked_checksum")
+    check(report.get("local_only_rows") == "902",
+          "HA multi-container local_only_rows must be 902, got %r"
+          % report.get("local_only_rows"))
+    check(report.get("unacked_rows") == "",
+          "HA multi-container unacked_rows must be empty (no unacked commit), got %r"
+          % report.get("unacked_rows"))
+    check(report.get("acked_rows_preserved") is True
+          and report.get("local_only_absent_on_promoted") is True
+          and report.get("no_dual_writable_rows") is True,
+          "HA multi-container must preserve acked rows, exclude local-only row, prove no dual-writable rows")
+    unacked = report.get("unacked_sync_attempt", {})
+    check(isinstance(unacked, dict), "HA multi-container unacked_sync_attempt must be an object")
+    check(unacked.get("row") == 903 and unacked.get("wait_event") == "SyncRep"
+          and unacked.get("timed_out") is True and unacked.get("committed") is False
+          and unacked.get("no_silent_ack") is True and bool(unacked.get("output")),
+          "HA multi-container unacked sync attempt must prove SyncRep wait + no silent ack: %r"
+          % unacked)
+    blocked = report.get("blocked_sync", {})
+    check(isinstance(blocked, dict) and blocked.get("wait_event") == "SyncRep"
+          and blocked.get("unacked_row") == 903
+          and blocked.get("timeout_without_sync_ack") is True
+          and blocked.get("committed_after_timeout") is False
+          and blocked.get("local_only_row") == 902
+          and blocked.get("local_commit_after_partition") is True,
+          "HA multi-container blocked_sync characterization invalid: %r" % blocked)
+    nm = report.get("negative_minority", {})
+    check(isinstance(nm, dict), "HA multi-container negative_minority must be an object")
+    check(nm.get("injected") is True and bool(nm.get("scenario")),
+          "HA multi-container negative_minority must record injected scenario")
+    check("lease" in str(nm.get("failure_signal", "")).lower()
+          and "NO_MAJORITY" in str(nm.get("failure_signal", ""))
+          and "witness" in str(nm.get("failure_signal", "")).lower(),
+          "HA multi-container negative_minority failure_signal invalid: %r"
+          % nm.get("failure_signal"))
+    check(nm.get("refused") is True and nm.get("refusal_code") == "NO_MAJORITY",
+          "HA multi-container negative_minority must refuse NO_MAJORITY")
+    check(nm.get("grants") == 1 and nm.get("votes_required") == 2,
+          "HA multi-container negative_minority grants/required mismatch: %r" % nm)
+    check(nm.get("fence_attempted") is False and nm.get("fence_not_attempted") is True
+          and nm.get("promotion_attempted") is False
+          and nm.get("promotion_not_attempted") is True,
+          "HA multi-container negative_minority must prove no fence/promotion attempt")
+    check(nm.get("standby_in_recovery") is True and nm.get("timeline_unchanged") is True,
+          "HA multi-container negative_minority must prove standby in recovery + timeline unchanged")
+    check(nm.get("stale_epoch_refused") is True
+          and nm.get("stale_epoch_code") == "STALE_EPOCH"
+          and nm.get("stale_epoch_grants") == 0
+          and nm.get("stale_epoch_timeline_unchanged") is True
+          and nm.get("stale_epoch_standby_in_recovery") is True,
+          "HA multi-container stale epoch refusal invalid: %r" % nm)
+    nf = report.get("negative_fence_failure", {})
+    check(isinstance(nf, dict), "HA multi-container negative_fence_failure must be an object")
+    check(nf.get("injected") is True and bool(nf.get("scenario")),
+          "HA multi-container negative_fence_failure must record injected scenario")
+    nf_signal = str(nf.get("failure_signal", "")).lower()
+    check("sql" in nf_signal and "fence" in nf_signal and "container_stop" in nf_signal,
+          "HA multi-container negative_fence_failure signal invalid: %r"
+          % nf.get("failure_signal"))
+    check(nf.get("quorum_granted") is True and nf.get("quorum_epoch") == 4
+          and (nf.get("quorum_grants") or 0) >= 2,
+          "HA multi-container negative_fence_failure must record majority epoch 4 quorum")
+    check(nf.get("fence_attempted") is True and nf.get("fence_confirmed") is False
+          and "container_stop" in str(nf.get("fence_action", "")).lower()
+          and bool(nf.get("fence_error")),
+          "HA multi-container negative_fence_failure must record unconfirmed container_stop attempt")
+    check(nf.get("old_primary_running_after_fence") is True
+          and nf.get("old_primary_alive") is True,
+          "HA multi-container negative_fence_failure must record old primary alive/unstopped")
+    check(nf.get("refused") is True and nf.get("refusal_code") == "FENCE_UNCONFIRMED"
+          and "FENCE_UNCONFIRMED" in str(nf.get("refusal_reason", ""))
+          and bool(nf.get("refusal_reason")),
+          "HA multi-container negative_fence_failure must refuse FENCE_UNCONFIRMED")
+    check(nf.get("promotion_attempted") is False
+          and nf.get("promotion_not_attempted") is True
+          and nf.get("promotion_performed") is False
+          and nf.get("standby_in_recovery") is True
+          and nf.get("timeline_unchanged") is True,
+          "HA multi-container fence-unconfirmed refusal must not promote and keep standby in recovery")
+    check(nf.get("no_dual_writable") is True
+          and nf.get("standby_rejected_write_probe") is True,
+          "HA multi-container negative_fence_failure must prove no dual-writable accepted rows")
+    check(nf.get("restored") is True and nf.get("replication_resumed") is True,
+          "HA multi-container negative_fence_failure must restore network and resume replication")
+    cr = report.get("client_retry", {})
+    check(isinstance(cr, dict), "HA multi-container client_retry block must be an object")
+    check(bool(cr.get("from")) and bool(cr.get("target")) and cr.get("bounded") is True,
+          "HA multi-container client_retry must be bounded to standby target: %r" % cr)
+    attempts = cr.get("attempts")
+    failed_attempts = cr.get("failed_attempts")
+    check(isinstance(attempts, int) and not isinstance(attempts, bool)
+          and isinstance(failed_attempts, int) and not isinstance(failed_attempts, bool)
+          and attempts >= 2 and 1 <= failed_attempts < attempts,
+          "HA multi-container client_retry must observe failed attempts then success: %r" % cr)
+    elapsed = cr.get("elapsed_ms")
+    check(isinstance(elapsed, int) and not isinstance(elapsed, bool) and elapsed >= 0,
+          "HA multi-container client_retry.elapsed_ms invalid: %r" % elapsed)
+    check(cr.get("succeeded") is True and cr.get("row") == 904
+          and bool(cr.get("last_error")),
+          "HA multi-container client retry must succeed row 904 after transient error")
+    rejoin = report.get("rejoin", {})
+    check(isinstance(rejoin, dict), "HA multi-container rejoin block must be an object")
+    for key in ("rebuilt_via_pg_basebackup", "pg_verifybackup", "timeline_replaced",
+                "caught_up", "acked_rows_preserved", "local_only_excluded",
+                "new_sync_rows_replicated"):
+        check(rejoin.get(key) is True, "HA multi-container rejoin must record %s=true" % key)
+    check(rejoin.get("received_tli") == 2,
+          "HA multi-container rebuilt old primary must receive timeline 2, got %r"
+          % rejoin.get("received_tli"))
+    check(rejoin.get("async_state") == "async" and rejoin.get("sync_state") == "sync",
+          "HA multi-container rebuilt old primary must rejoin async then sync")
+    check(bool(rejoin.get("checksum")), "HA multi-container rejoin must record checksum")
+    check(rejoin.get("new_sync_rows") == "910,911,912",
+          "HA multi-container rejoin new_sync_rows must be 910,911,912, got %r"
+          % rejoin.get("new_sync_rows"))
+    check(bool(rejoin.get("new_sync_checksum")) and bool(rejoin.get("final_checksum")),
+          "HA multi-container rejoin must record new sync and final checksums")
+    check(rejoin.get("final_timeline") == 2,
+          "HA multi-container rejoin final_timeline must be 2, got %r"
+          % rejoin.get("final_timeline"))
+    rto = report.get("rto_rpo", {})
+    check(isinstance(rto, dict), "HA multi-container rto_rpo block must be an object")
+    rto_scope = str(rto.get("scope", "")).lower()
+    check("single-docker-host" in rto_scope and "not production" in rto_scope,
+          "HA multi-container rto_rpo.scope must be single-docker-host/not-production: %r"
+          % rto.get("scope"))
+    for key in ("failure_injected_at_ms", "failure_detected_at_ms",
+                "fence_completed_at_ms", "promotion_completed_at_ms", "failover_rto_ms"):
+        val = rto.get(key)
+        check(isinstance(val, int) and not isinstance(val, bool) and val > 0,
+              "HA multi-container rto_rpo.%s must be a positive integer, got %r" % (key, val))
+    check(rto.get("failure_detected_at_ms") >= rto.get("failure_injected_at_ms"),
+          "HA multi-container detection timestamp must be >= injection timestamp")
+    check(rto.get("failure_detected_at_ms") == fdp.get("detected_at_ms")
+          and rto.get("failure_injected_at_ms") == fdp.get("failure_injected_at_ms"),
+          "HA multi-container rto_rpo and failure_detection positive timestamps must match")
+    check(rto.get("fence_completed_at_ms") >= rto.get("failure_detected_at_ms"),
+          "HA multi-container fence completion must follow failure detection")
+    check(rto.get("promotion_completed_at_ms") >= rto.get("fence_completed_at_ms"),
+          "HA multi-container promotion completion must follow fence completion")
+    check(rto.get("failover_rto_ms") ==
+          rto.get("promotion_completed_at_ms") - rto.get("failure_injected_at_ms"),
+          "HA multi-container failover_rto_ms must equal promotion_completed - failure_injected")
+    client_reconnect = rto.get("client_reconnect_ms")
+    check(isinstance(client_reconnect, int) and not isinstance(client_reconnect, bool)
+          and client_reconnect >= 0,
+          "HA multi-container rto_rpo.client_reconnect_ms invalid: %r" % client_reconnect)
+    check(rto.get("acked_rpo_rows_lost") == 0
+          and rto.get("acked_rows_preserved") is True
+          and rto.get("local_only_rows_excluded_on_promoted") is True,
+          "HA multi-container must record acked RPO=0/lost=0 + local-only excluded: %r" % rto)
+    cleanup = report.get("cleanup", {})
+    check(isinstance(cleanup, dict), "HA multi-container cleanup block must be an object")
+    check(cleanup.get("performed") is True and cleanup.get("kept") is False,
+          "HA multi-container evidence report must prove cleanup performed without --keep: %r"
+          % cleanup)
+    check(cleanup.get("containers_removed") is True
+          and cleanup.get("network_removed") is True
+          and cleanup.get("volumes_removed") is True,
+          "HA multi-container cleanup must remove containers/network/volumes")
+    check(cleanup.get("published_host_ports") == []
+          and cleanup.get("leftover_containers") == 0
+          and cleanup.get("leftover_networks") == 0
+          and cleanup.get("leftover_volumes") == 0
+          and cleanup.get("error") == "",
+          "HA multi-container cleanup left resources/host ports: %r" % cleanup)
+    steps = report.get("steps", [])
+    check(isinstance(steps, list) and steps, "HA multi-container report must record steps")
+    step_status = {}
+    for step in steps:
+        if isinstance(step, dict) and "name" in step:
+            step_status[step.get("name")] = step.get("status")
+    for name in ("initial_lease", "cluster_sync_acked", "healthy_lease_renewal",
+                 "positive_container_fence_promotion", "client_reconnect_retry",
+                 "rebuild_rejoin_sync", "negative_minority_refusal",
+                 "negative_fence_unconfirmed_refusal",
+                 "ha_multicontainer_drill_complete"):
+        check(step_status.get(name) == "PASS",
+              "HA multi-container step %s must be PASS, got %r"
+              % (name, step_status.get(name)))
+    summary_header("Experimental single-Docker-host multi-container HA/quorum/container-stop fencing drill", path)
+    print("- Result: **PASS** (exit_code=0); `experimental_ha_multicontainer=true`, `production_supported=false`, `automatic_failover=true` (positive path exercised), `automatic_fencing=true` **only** for `fencing_kind=container_stop`, `fencing_scope=local_docker_daemon`, `multi_host=false`, `stonith_proof=false`, `production_fencing=false`, `consensus_simulation=true`; separate containers on an isolated bridge of a **single Docker host**, **not** multi-host/physical network separation, production consensus, STONITH/hardware fencing or HA/SLA evidence.")
+    print("- Topology: network=%s subnet=%s containers=%s volumes=5 published_host_ports=none; official tools `%s`; pgrust `%s` / `%s`."
+          % (docker.get("network"), docker.get("subnet"),
+             ", ".join("%s=%s" % (k, containers.get(k)) for k in
+                       ("primary", "standby", "coordinator", "witness1", "witness2", "witness3")),
+             report.get("pg_tools_version"), report.get("pgrust_version"),
+             report.get("pgrust_initdb_version")))
+    print("- Lease/quorum: voters=%s majority=%s epochs %s->%s (positive), minority_attempt=%s, stale=%s, fence_failure=%s; healthy_renewals=%s; positive epoch 2 grants=%s/3; minority renewal grants=%s/3 (%s); minority promotion grants=%s/3 (%s); stale epoch grants=%s/3 (%s); fence-failure epoch 4 grants=%s/3."
+          % (lease.get("voters"), lease.get("majority"), lease.get("initial_epoch"),
+             lease.get("new_epoch"), lease.get("minority_attempt_epoch"),
+             lease.get("stale_epoch"), lease.get("fence_failure_attempt_epoch"),
+             loop.get("healthy_renewals"), posq.get("grants"),
+             mren.get("grants"), mren.get("refusal_code"),
+             mpro.get("grants"), mpro.get("refusal_code"),
+             stale.get("grants"), stale.get("refusal_code"),
+             ffq.get("grants")))
+    print("- Positive failover/fence: detected probe=`%s`; container_stop `%s` confirmed=%s (running %s->%s exit=%s, post-fence probe=`%s`, post-promotion probe=`%s`); fence_before_promote=%s; pg_promote=%s timeline %s->%s; acked_rows=%s checksum=`%s` preserved=%s; local_only_rows=%s absent_on_promoted=%s; unacked row 903 SyncRep no_silent_ack=%s committed=%s; copied_sync_names=%s cleared=%s; post_promote_rows=%s; client retry attempts=%s failed=%s elapsed_ms=%s succeeded=%s; failover_rto_ms=%s (single-Docker-host lab observation, not SLA)."
+          % (fdp.get("primary_sql_probe"), fence.get("action"), fence.get("confirmed"),
+             fence.get("container_running_before"), fence.get("container_running_after"),
+             fence.get("exit_code"), fence.get("post_fence_write_probe"),
+             fence.get("post_promotion_write_probe"), fence.get("before_promotion"),
+             promo.get("pg_promote_result"), report.get("old_timeline"),
+             report.get("new_timeline"), report.get("acked_rows"),
+             report.get("acked_checksum"), report.get("acked_rows_preserved"),
+             report.get("local_only_rows"), report.get("local_only_absent_on_promoted"),
+             unacked.get("no_silent_ack"), unacked.get("committed"),
+             promo.get("copied_sync_names"), promo.get("copied_sync_names_cleared"),
+             promo.get("post_promote_rows"), cr.get("attempts"), cr.get("failed_attempts"),
+             cr.get("elapsed_ms"), cr.get("succeeded"), rto.get("failover_rto_ms")))
+    print("- Negatives: minority `%s` (fence_attempted=%s promote_attempted=%s timeline_unchanged=%s), stale epoch `%s` (grants=%s), fence failure `%s` (quorum_grants=%s fence_confirmed=%s old_primary_alive=%s no_dual_writable=%s restored=%s replication_resumed=%s)."
+          % (nm.get("refusal_code"), nm.get("fence_attempted"),
+             nm.get("promotion_attempted"), nm.get("timeline_unchanged"),
+             nm.get("stale_epoch_code"), nm.get("stale_epoch_grants"),
+             nf.get("refusal_code"), nf.get("quorum_grants"),
+             nf.get("fence_confirmed"), nf.get("old_primary_alive"),
+             nf.get("no_dual_writable"), nf.get("restored"),
+             nf.get("replication_resumed")))
+    print("- Rejoin/cleanup: pg_basebackup=%s pg_verifybackup=%s received_tli=%s async=%s sync=%s new_sync_rows=%s final_checksum=`%s`; cleanup performed=%s containers/network/volumes removed, leftovers=0/0/0, no host ports."
+          % (rejoin.get("rebuilt_via_pg_basebackup"), rejoin.get("pg_verifybackup"),
+             rejoin.get("received_tli"), rejoin.get("async_state"), rejoin.get("sync_state"),
+             rejoin.get("new_sync_rows"), rejoin.get("final_checksum"),
+             cleanup.get("performed")))
+
 def render_netns_partition(report, path):
     # Fail-closed validation of the W167 experimental real kernel network
     # namespace / tc netem / iptables partition drill. Single-host disposable
@@ -1599,6 +2288,7 @@ RENDERERS = {
     "ha-auto-failover": render_ha_auto_failover,
     "walgen-fault-repair": render_walgen_fault_repair,
     "netns-partition": render_netns_partition,
+    "ha-multicontainer": render_ha_multicontainer,
 }
 
 
