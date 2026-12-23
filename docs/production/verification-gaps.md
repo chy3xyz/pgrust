@@ -2131,7 +2131,7 @@ provenance attestations; hosted dry-run/tag release unexecuted. Evidence:
   `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w161-powerloss/`.
 
 
-### W171 update (2026-12-23): long-soak report cadence gap gate
+### W171 update (2026-12-23): long-soak report cadence gap gate W139 final collect 2026-12-23: old-analyzer PASS (2089 rows, 0.9834 MB/conn, slope +0.0697 MB/h, 0 errors) but **gap-tainted** (Clamshell Sleep 02:39Z-06:22Z; cadence `max_gap_s=13349 missed_intervals=799 gaps=4`; W171 gated analyzer on read-only copy exits 1 `[FAIL] sample_cadence`), not a clean 24h PASS; thresholds unchanged, clean rerun requires wake-safe host + W169 guard.
 
 - Added fail-closed sample-cadence gating to `scripts/soak/soak_report.py`
   via `--metadata` `sample_interval_s` or `--expected-sample-interval`,
