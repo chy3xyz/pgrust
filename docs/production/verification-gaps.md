@@ -1198,7 +1198,7 @@ verify. It is not a verification pass.
 | `regress/isolation-overlay/` | Runner present since W30 (`scripts/regress/run-isolation-overlay.sh`; specs/expected/schedule data + vendored harness); `verify-all --lane isolation-overlay` still exits 78 as a documented lane-wiring GAP. W50 Linux full 510-test schedule passed 510/510; W53 wires the scheduled `linux-regress.yml` lane (not yet run on Actions). | Explicit GAP for the old `verify-all` lane (exits 78, nightly annotates a warning); new scheduled Linux lane is wired in `.github/workflows/linux-regress.yml` but unexecuted on GitHub Actions. |
 | Existing workspace PR lanes | `xtask` hygiene and the 8-crate `ci.yml` test subset | Re-run nightly; full workspace tests/sanitizers **not wired** |
 | Concurrency quality gates (W69/W72/W73/W79/W83/W84) | `scripts/ci/concurrency-quality-gates.sh` + `scripts/pagepool-tsan.sh`: 104 loom + 6 shuttle tests (W79 unblocked latch/pg_barrier/pgrc_read/runtime fast subset/pgrc_write), Miri 27 tests (`types_error`+`pg_errno`+`pg_qsort`+`secure_zero`, ~402 s dominated by `pg_qsort`), Docker ASan 6 (`pg_qsort`) + 26 pass/1 ignored (`waiter`), TSan 26 pass/1 ignored (`waiter`), and W84 pagepool-tsan 34 default targets / 109 test executions passing (126 s fresh Docker container; W84 fixed W83-F1/F2 and promoted pagepool_suite_a/global_alloc) | W69 hosted run 51038179057 green with original lanes; W72-extended Miri/ASan lanes, W73 six-model shuttle lane, W79 104-test loom lane, and W84 pagepool-tsan lane not yet dispatched on GitHub Actions; 10 slow runtime loom models, slow pagepool loom tests, no Rust UBSan, and remaining pagepool TSan exclusions (`realloc_guard` >120 s; fault-count/fork tests ignored under `cfg(pagepool_tsan)`; mimalloc benchmarks gated) remain tracked in `docs/production/concurrency-quality-gates.md` |
-| Operational scripts (`scripts/ops`, `scripts/replication`, `scripts/soak`, `scripts/bench`, `scripts/release`, `deploy/**`) | Static lint + offline help/dry-run/plan smoke; W174 adds `native_pg_migrate.sh` + 26-case offline `test_native_pg_migrate.sh` (wired into `script-dry-runs`) and locally live-validates native PG18.7 <-> pgrust 0.4 logical migration (preflight native source, non-UTF8 refusal, columnar fail-closed/`--convert-columnar-to-heap`, `--globals`); backup/restore/PITR and native-to-native replication drills run live in `native-pg18-drills` (Docker `postgres:18`); W111 experimental pgrust self-restore PITR passed live once on a Linux artifact; W116 added the gated `self-pitr` live harness mode (passed live on W109 Linux artifact incl missing-segment/archive-failure/early-target negatives; 29 offline `test_pitr_drill.sh` cases); W119 added concurrent-writer-during-basebackup and small `pgrcolumnar` DML/flush/compaction PITR scenarios (live PASS on W109; 38 offline cases; not CI-wired); W25/W125 recorded live pgrust logical subscriber, physical streaming, experimental Linux promotion/timeline/post-promote-write characterization, bounded reconnect/stress, and manual TLS/SCRAM; W127 added `--tls-scram` automated TLS/SCRAM promotion and gated split-brain/fencing characterization (unfenced old primary writable, timeline divergence, rebuild/cascade, injected-gap RPO 20 rows/3048 B + RTO ~126 ms; not production failover/fencing) and 13 offline `test_replication_drills.sh` cases; W140 added `sync_replication_drill.sh` and 6 more offline cases (19 total) with live sync-replication validation on a Linux artifact; W134 wires both offline test suites (`test_pitr_drill.sh` 79 cases now with W146, `test_replication_drills.sh` then-13 cases, now 34 with W142/W148/W150) into `script-dry-runs` and puts the experimental self-PITR / replication TLS-SCRAM promotion / HA split-brain drills in weekly+manual `.github/workflows/experimental-live-drills.yml` (W153 switches artifact build to `--features main_main/full` and self-PITR to `--require-library-extensions` with fail-closed report validation; local W153 workflow-step runs exit 0; hosted dispatch blocked by Actions disabled; not PR/production gates); W145 adds a bounded weekly+manual `.github/workflows/soak-ci.yml` lane (default 10m, 1k idle + 64 active, disposable `postgres:18` container, `soak_ci_report.py` report-only threshold policy by default; locally validated in Docker, hosted dispatch pending; explicitly not a 24h/72h replacement) | Gate: `script-lint` + `script-dry-runs` (now including both offline script test suites plus `test_soak_long.sh`/`soak_ci_report.py --self-test`) in nightly `script-gates`; native PG18 reference drills in `native-pg18-drills`; live pgrust drills in weekly `live-smoke` (`core,columnar,health,supervisor` only) plus experimental weekly `experimental-live-drills` (self-pitr, replication TLS/SCRAM promotion, split-brain; hosted run pending) and bounded weekly `soak-ci` (hosted run pending; not 24h/72h) |
+| Operational scripts (`scripts/ops`, `scripts/replication`, `scripts/soak`, `scripts/bench`, `scripts/release`, `deploy/**`) | Static lint + offline help/dry-run/plan smoke; W174 adds `native_pg_migrate.sh` + offline `test_native_pg_migrate.sh` (wired into `script-dry-runs`) and locally live-validates native PG18.7 <-> pgrust 0.4 logical migration (preflight native source, non-UTF8 refusal, columnar fail-closed/`--convert-columnar-to-heap`, `--globals`); W177 extends both migration scripts with `--globals`/`--metadata` (roles/role settings, database owner/ACL/comment/settings, object owners/privileges/comments, publications) and fail-closed tablespace/slot/subscription guards, live-validated both directions with 38 offline cases, secret-redaction scans, and negative guards; backup/restore/PITR and native-to-native replication drills run live in `native-pg18-drills` (Docker `postgres:18`); W111 experimental pgrust self-restore PITR passed live once on a Linux artifact; W116 added the gated `self-pitr` live harness mode (passed live on W109 Linux artifact incl missing-segment/archive-failure/early-target negatives; 29 offline `test_pitr_drill.sh` cases); W119 added concurrent-writer-during-basebackup and small `pgrcolumnar` DML/flush/compaction PITR scenarios (live PASS on W109; 38 offline cases; not CI-wired); W25/W125 recorded live pgrust logical subscriber, physical streaming, experimental Linux promotion/timeline/post-promote-write characterization, bounded reconnect/stress, and manual TLS/SCRAM; W127 added `--tls-scram` automated TLS/SCRAM promotion and gated split-brain/fencing characterization (unfenced old primary writable, timeline divergence, rebuild/cascade, injected-gap RPO 20 rows/3048 B + RTO ~126 ms; not production failover/fencing) and 13 offline `test_replication_drills.sh` cases; W140 added `sync_replication_drill.sh` and 6 more offline cases (19 total) with live sync-replication validation on a Linux artifact; W134 wires both offline test suites (`test_pitr_drill.sh` 79 cases now with W146, `test_replication_drills.sh` then-13 cases, now 34 with W142/W148/W150) into `script-dry-runs` and puts the experimental self-PITR / replication TLS-SCRAM promotion / HA split-brain drills in weekly+manual `.github/workflows/experimental-live-drills.yml` (W153 switches artifact build to `--features main_main/full` and self-PITR to `--require-library-extensions` with fail-closed report validation; local W153 workflow-step runs exit 0; hosted dispatch blocked by Actions disabled; not PR/production gates); W145 adds a bounded weekly+manual `.github/workflows/soak-ci.yml` lane (default 10m, 1k idle + 64 active, disposable `postgres:18` container, `soak_ci_report.py` report-only threshold policy by default; locally validated in Docker, hosted dispatch pending; explicitly not a 24h/72h replacement) | Gate: `script-lint` + `script-dry-runs` (now including both offline script test suites plus `test_soak_long.sh`/`soak_ci_report.py --self-test`) in nightly `script-gates`; native PG18 reference drills in `native-pg18-drills`; live pgrust drills in weekly `live-smoke` (`core,columnar,health,supervisor` only) plus experimental weekly `experimental-live-drills` (self-pitr, replication TLS/SCRAM promotion, split-brain; hosted run pending) and bounded weekly `soak-ci` (hosted run pending; not 24h/72h) |
 
 ## (a) Referenced-but-missing files, scripts, and docs
 
@@ -2211,6 +2211,54 @@ provenance attestations; hosted dry-run/tag release unexecuted. Evidence:
   conversion path (refusal by design); v0.3 -> v0.4 pgrust upgrade and
   cross-version marker/catalog drills remain open.
 
+
+### W177 migration metadata/globals and tablespace/replication closure (2026-12-23)
+
+- **New/changed tooling:** `scripts/ops/logical_upgrade.sh` and
+  `scripts/ops/native_pg_migrate.sh` gained/improved `--globals`
+  (`pg_dumpall --globals-only` into mode-0600 dump-dir artifacts, bootstrap
+  superuser `CREATE/ALTER ROLE ... WITH` filtered, role attributes/settings
+  verified, contents never logged) and new `--metadata` (requires
+  `--globals`; restores without `--no-owner --no-privileges`, applies/verifies
+  database owner/ACL/comment/settings from `pg_database`/`pg_db_role_setting`
+  and verifies schema/table/view/sequence/function owners/effective ACLs/
+  comments and publications). Default behavior still restores with
+  `--no-owner --no-privileges --no-tablespaces` and now explicitly warns what
+  was not migrated. Both fail closed before dump/target creation on
+  non-default source tablespaces (`pg_tablespace.oid >= 16384`), replication
+  slots (`pg_replication_slots`) and subscriptions (`pg_subscription`).
+- **Live local drill (Linux arm64 Docker `postgres:18 --network none`,
+  non-root `postgres`, official PG18.7 tools, reused W168 pgrust 0.4 arm64
+  artifact `f1f6ea6c2e`/SHA-256 `97b6218d...825ae`):** native PG18.7 source
+  fixture (roles with passwords/`statement_timeout`, DB owner/ACL/comment/
+  settings, schema/table/view/sequence/function owners/grants/comments,
+  publication, LOs/extensions) -> `logical_upgrade.sh --globals --metadata`
+  exit 0 (3 DBs/7 tables/7 checksums; independent pgrust target matched all
+  metadata/data); pgrust 0.4 source (ordinary metadb + columnar appdb) ->
+  `native_pg_migrate.sh --globals --metadata` exit 0 (1 DB/4 tables/4
+  checksums/1 view/2 sequences/6 indexes/9 constraints/1 LO; independent
+  native target matched); columnar default refusal with metadata flags exit 1
+  (`appdb:public.events`, no dirs), `--convert-columnar-to-heap --globals
+  --metadata` exit 0 with heap AM/no `pgrcolumnar`, owner/grants/comments/DB
+  metadata/data verified. Negatives: tablespace refusal both source
+  flavors/scripts, slot refusal both flavors/scripts, subscription refusal
+  (`w177_sub`), non-UTF8 refusal, metadata-without-globals exit 2, non-empty
+  sentinel unchanged, overlapping datadir refused, post-restore `--verify-sql
+  false` failure leaves source logical snapshot unchanged and target/dumps
+  preserved; logs/meta/evidence secret scan clean, globals SQL mode `0600`.
+  Script-only fixes during live validation: `pg_db_role_setting` settings
+  capture, `relkind::text` and `acldefault(::"char")` SQL casts, PUBLIC ACL
+  revoke.
+- **Validation:** `test_native_pg_migrate.sh` **38 passed, 0 failed** (bash
+  3.2.57), bash -n/shellcheck changed scripts PASS, existing
+  `verify-all.sh --lane script-dry-runs` wiring unchanged, docs updated
+  (`upgrade-live-results.md` W177, `upgrade.md`,
+  `format-and-upgrade-policy.md`, `production/{GOALS,README,verification-gaps}.md`),
+  evidence `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w177-migration-metadata/`.
+- **Remaining:** tablespaces/slots/subscriptions refused not auto-migrated;
+  cross-DB snapshots; role password-login/rotation verification; production
+  cutover/TLS; large-scale/timing/x86_64/release/hosted CI; columnar
+  reloptions/partitioned conversion and v0.3 metadata rerun.
 
 ## W173 update (2026-12-23): real v0.3.1 -> v0.4 upgrade closure
 

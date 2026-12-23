@@ -367,15 +367,21 @@ auxiliary versions before relying on the freeze contract.
   artifacts. Logical migration tooling uses official PG18 client tools:
   `scripts/ops/logical_upgrade.sh` (source pgrust 0.4 or native PG18 UTF8 ->
   new pgrust target; refuses non-UTF8 source databases before dump/target
-  creation; live-validated for native PG18.7 -> pgrust 0.4 in W174) and
-  `scripts/ops/native_pg_migrate.sh` (pgrust 0.4 / PostgreSQL 18 source ->
-  brand-new native PG18 target, official `pg_dump`/`pg_restore`/`initdb`/
-  `psql`, optional `--globals` via `pg_dumpall`, fail-closed `pgrcolumnar`
-  refusal by default with explicit `--convert-columnar-to-heap` plain-SQL
-  heap conversion, unsupported-extension refusal, verification including
-  row counts/checksums/sequences/views/indexes/constraints/extensions/LOs/
-  roles; offline tests `scripts/ops/test_native_pg_migrate.sh` 26 cases,
-  live-validated in W174). `pg_checksums` (`crates/bin/pg_checksums`; package
+  creation; optional `--globals` via `pg_dumpall --globals-only` and
+  `--metadata` requiring `--globals` for database owners/ACLs/comments/
+  settings plus object owners/privileges/comments/publications; fail-closed
+  on non-default tablespaces, replication slots and subscriptions; default
+  warns when metadata/roles are not migrated; live-validated native PG18.7
+  -> pgrust 0.4 in W174/W177) and `scripts/ops/native_pg_migrate.sh`
+  (pgrust 0.4 / PostgreSQL 18 source -> brand-new native PG18 target, official
+  `pg_dump`/`pg_restore`/`initdb`/`psql`, optional `--globals` via
+  `pg_dumpall` and `--metadata` requiring `--globals`, fail-closed
+  `pgrcolumnar` refusal by default with explicit `--convert-columnar-to-heap`
+  plain-SQL heap conversion, unsupported-extension/table space/slot/
+  subscription refusals, verification including row counts/checksums/
+  sequences/views/indexes/constraints/extensions/LOs/roles and metadata;
+  offline tests `scripts/ops/test_native_pg_migrate.sh` 38 cases,
+  live-validated in W174/W177). `pg_checksums` (`crates/bin/pg_checksums`; package
   `pg_checksums_cli`) was added to the release tarball (W117),
   `pg_controldata` was added in W108 (integrated into `preflight_upgrade.sh`),
   and `pg_waldump` (`crates/bin/pg_waldump`; package `pg_waldump_cli`) was
@@ -531,9 +537,9 @@ Additional rules:
 | pgrust patch/hotfix, format tuple unchanged | Yes | In-place binary + `share/` swap on gracefully stopped data dir | Verify `--version`, `initdb --version`, share tree, format tuple; release notes must state format unchanged | Stop, restore old binary tree + share, restart same data dir (if no new format state written) |
 | pgrust minor, format tuple unchanged | Yes (conditional) | In-place binary + `share/` swap | Only when preflight/release notes show all format identifiers unchanged; test new release on disposable copy first | Old binary rollback until a new-format feature is used; otherwise pre-upgrade snapshot |
 | pgrust N → N+1 with any format change (including v0.3 → v0.4 columnar) | Via logical dump/restore only | New data dir with target `initdb`/`postgres`; official PG18 `pg_dump -Fc` from source server (W173 verified v0.3.1); verify checksums; manual cutover (`scripts/ops/logical_upgrade.sh`) | No native `pg_upgrade`; W173 verified v0.3.1 source (only `postgres` shipped; official PG18 initdb/psql/pg_dump) restores ordinary + v0.3 `pgrcolumnar` into fresh v0.4; in-place v0.4 refuses v0.3 columnar (`0A000`); target UTF8; globals/roles/tablespaces not covered by per-DB script | Old data dir and old binary retained untouched; W173 rollback restarted v0.3.1 on clean snapshot with data/columnar/role intact; restore snapshot/dump if old dir was modified |
-| Native PostgreSQL 18 → pgrust 0.4-beta | Yes for UTF8 logical migration (W174 live-validated on PG18.7 source -> pgrust 0.4); base format claim/possible in-place copy start remains unvalidated for production | Recommended: read-only `scripts/ops/preflight_upgrade.sh` (native flavor handled; missing `PGRUST_FORMAT` WARN; offline read-only manifest verified) then official PG18 `pg_dump -Fc`/`pg_restore` into new pgrust `initdb` cluster via `scripts/ops/logical_upgrade.sh --dry-run` then real run | Only UTF8 databases connect; non-UTF8 source DBs are WARNed by preflight and refused by `logical_upgrade.sh` before dump/target creation (convert to UTF8 first); pgrust extensions are in-tree replacements (native C extensions unavailable); roles/globals, tablespaces, database comments/settings/ACLs, slots/subscriptions not migrated by per-DB restore (manual); W174 verified types/enum/domain/JSONB/arrays/bytea/FKs/views/sequences/indexes/comments/LOs/pgcrypto+hstore+uuid-ossp | Keep native data dir/server untouched; pgrust is replica/query engine in current wedge; native PG18 remains source of truth; stop temp pgrust target and apply manual cutover/rollback per runbook |
-| pgrust 0.4-beta → native PostgreSQL 18 | Yes for logical migration (W174 live-validated to native PG18.7 target) | `scripts/ops/native_pg_migrate.sh` official PG18 `pg_dump -Fc`/`pg_restore` into new native `initdb` cluster (private socket/new port), optional `--globals` via `pg_dumpall --globals-only`, `--dry-run`/`--check`; verify counts/checksums/sequences/views/indexes/constraints/extensions/LOs/roles | `pgrcolumnar` tables fail closed by default before any dump/target write; `--convert-columnar-to-heap` explicitly converts plain columnar tables to native heap plain SQL (refuses columnar reloptions/partitioned columnar; manual export remains for those), never silently dropped; unsupported pgrust-only extensions fail closed (pgcrypto/hstore/uuid-ossp supported when target extension files exist); database owners/ACLs/comments/settings, tablespaces, slots/subscriptions not migrated; no knowledge of `RM_PGRC_ID = 150` WAL; never hand a pgrust data dir with pgrust objects to native PG18 | Keep pgrust data dir/old binaries untouched and exported dumps; stop temp native target; rollback by returning to pgrust copy or restoring pre-upgrade backup |
-| Any → any via logical dump/restore fallback | Yes, with caveats | Official PG18 `pg_dump -Fc` per database + `pg_restore` into a new target cluster (`scripts/ops/logical_upgrade.sh` for pgrust target; `scripts/ops/native_pg_migrate.sh` for native target); `pg_dumpall --globals-only` separately (or `--globals` on native target); verify counts/checksums/objects | RPO = dump snapshot per database; dump/restore does not carry database-level owners/ACLs/comments/settings, tablespaces, slots, or WAL; pgrust-specific columnar/extensions require policy above; maintenance window/quiesce writes for final cutover | Old data directory/binaries remain; always keep pre-upgrade snapshot and dumps until rollback window closes |
+| Native PostgreSQL 18 → pgrust 0.4-beta | Yes for UTF8 logical migration (W174/W177 live-validated on PG18.7 source -> pgrust 0.4); base format claim/possible in-place copy start remains unvalidated for production | Recommended: read-only `scripts/ops/preflight_upgrade.sh` (native flavor handled; missing `PGRUST_FORMAT` WARN; offline read-only manifest verified) then official PG18 `pg_dump -Fc`/`pg_restore` into new pgrust `initdb` cluster via `scripts/ops/logical_upgrade.sh --dry-run` then real run; optional `--globals --metadata` for roles/metadata | Only UTF8 databases connect; non-UTF8 source DBs are WARNed by preflight and refused by `logical_upgrade.sh` before dump/target creation (convert to UTF8 first); pgrust extensions are in-tree replacements (native C extensions unavailable); without `--globals --metadata` roles/database owners/ACLs/comments/settings are not migrated and scripts warn; with `--globals --metadata` W177 live-validated roles/role settings, DB owner/ACL/comment/settings, schema/table/view/sequence/function owners/grants/comments, publications, LOs/extensions; non-default tablespaces, slots and subscriptions are refused before dump/target writes; W174 verified types/enum/domain/JSONB/arrays/bytea/FKs/views/sequences/indexes/comments/LOs/pgcrypto+hstore+uuid-ossp | Keep native data dir/server untouched; pgrust is replica/query engine in current wedge; native PG18 remains source of truth; stop temp pgrust target and apply manual cutover/rollback per runbook |
+| pgrust 0.4-beta → native PostgreSQL 18 | Yes for logical migration (W174/W177 live-validated to native PG18.7 target) | `scripts/ops/native_pg_migrate.sh` official PG18 `pg_dump -Fc`/`pg_restore` into new native `initdb` cluster (private socket/new port), optional `--globals` via `pg_dumpall --globals-only` and `--metadata` requiring `--globals`, `--dry-run`/`--check`; verify counts/checksums/sequences/views/indexes/constraints/extensions/LOs/roles/metadata | `pgrcolumnar` tables fail closed by default before any dump/target write; `--convert-columnar-to-heap` explicitly converts plain columnar tables to native heap plain SQL (refuses columnar reloptions/partitioned columnar; manual export remains for those), never silently dropped, and preserves owners/grants when `--metadata`; unsupported pgrust-only extensions fail closed (pgcrypto/hstore/uuid-ossp supported when target extension files exist); without `--globals --metadata` database owners/ACLs/comments/settings and roles are not migrated and warn; with `--globals --metadata` W177 live-validated roles/role settings, DB owner/ACL/comment/settings, schema/table/view/sequence owners/grants/comments, publications; non-default tablespaces, slots and subscriptions refused; no knowledge of `RM_PGRC_ID = 150` WAL; never hand a pgrust data dir with pgrust objects to native PG18 | Keep pgrust data dir/old binaries untouched and exported dumps; stop temp native target; rollback by returning to pgrust copy or restoring pre-upgrade backup |
+| Any → any via logical dump/restore fallback | Yes, with caveats | Official PG18 `pg_dump -Fc` per database + `pg_restore` into a new target cluster (`scripts/ops/logical_upgrade.sh` for pgrust target; `scripts/ops/native_pg_migrate.sh` for native target); optional `--globals --metadata` on both scripts; verify counts/checksums/objects/metadata | RPO = dump snapshot per database; default restore uses `--no-owner --no-privileges --no-tablespaces` and warns; `--metadata` requires `--globals` and restores/verifies database owner/ACL/comment/settings and object owners/privileges/comments/publications; non-default tablespaces, replication slots and subscriptions are refused before any dump/target write (manual recreate); password hashes live only in mode-0600 globals SQL artifacts; pgrust-specific columnar/extensions require policy above; maintenance window/quiesce writes for final cutover | Old data directory/binaries remain; always keep pre-upgrade snapshot and dumps until rollback window closes |
 
 **Native PostgreSQL 18 baseline details:**
 
@@ -552,9 +558,11 @@ Additional rules:
   pgrust 0.4; pgrust 0.4 ordinary+columnar -> native PG18.7 with default
   columnar refusal and explicit heap conversion), including preflight
   native flavor/offline read-only manifest, roles via `--globals`, LO/UTF8/
-  extensions and non-UTF8 refusal; see
-  `docs/production/upgrade-live-results.md` W174. Production cutover,
-  scale/timing, x86_64/hosted CI, and non-UTF8 conversion remain open.
+  extensions and non-UTF8 refusal; W177 added/validated `--globals
+  --metadata` metadata fidelity and tablespace/slot/subscription fail-closed
+  guards; see `docs/production/upgrade-live-results.md` W174/W177. Production
+  cutover, scale/timing, x86_64/hosted CI, and non-UTF8 conversion remain
+  open.
 - Do **not** use native `pg_upgrade` against pgrust data directories. Although
   pgrust has binary-upgrade scaffolding and mimics `postgres -V`, no `pg_upgrade`
   binary is shipped and no drill validates cross-version handling of pgrust
@@ -676,8 +684,10 @@ General rules:
    question for UTF8 databases in both directions (official PG18
    `pg_dump`/`pg_restore` via `logical_upgrade.sh` / `native_pg_migrate.sh`,
    with non-UTF8 refusal, columnar fail-closed/default and explicit heap
-   conversion, and `--globals` on the native target); see
-   `docs/production/upgrade-live-results.md` W174. Still open: cross-reading
+   conversion, `--globals --metadata` roles/database/object metadata
+   fidelity on both tools, and tablespace/slot/subscription fail-closed
+   guards in W177); see `docs/production/upgrade-live-results.md` W174/W177.
+   Still open: cross-reading
    data dirs/WAL in production, custom `RM_PGRC_ID = 150` WAL and
    pgrcolumnar data remain pgrust-only; decide whether
    `pg_basebackup`/physical replication between native PG18 and pgrust is
@@ -698,9 +708,11 @@ General rules:
    partial restore, rollback); W174 native PG18.7 ↔ pgrust 0.4 UTF8 logical
    migration live (preflight read-only manifest, multiple DBs, types/JSONB/
    arrays/FKs/views/sequences/indexes/comments/LOs/pgcrypto/hstore/uuid-ossp,
-   roles via `--globals` on native target, non-UTF8 LATIN1 refusal, columnar
-   default refusal and explicit `--convert-columnar-to-heap` conversion
-   verified as heap AM). Still open: extension version-difference
+   roles/DB/object metadata via `--globals --metadata` on both targets
+   (W177 live-validated both directions, tablespace/slot/subscription
+   refusal), non-UTF8 LATIN1 refusal, columnar default refusal and explicit
+   `--convert-columnar-to-heap` conversion verified as heap AM). Still open:
+   extension version-difference
    `ALTER EXTENSION UPDATE` drill, `sorted_by`/reloption/partitioned columnar
    conversion or manual export drill, large-scale/timing/cutover, and hosted
    CI wiring.

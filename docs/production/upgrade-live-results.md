@@ -1117,3 +1117,175 @@ different v0.4 commits/build IDs, including new-format columnar data.
   v0.3->v0.4 columnar migration exists (logical dump/restore only); no large
   columnar/multi-segment reloption/extension-version upgrade drill; production
   cutover/TLS/service handoff not exercised; no hosted CI run.
+
+## W177 migration metadata/tablespace/replication closure (2026-12-23)
+
+Status: **live Linux aarch64 validation** in a disposable Docker
+`postgres:18 --network none` container as non-root `postgres` (uid 999,
+official PG18.7 tools `/usr/lib/postgresql/18/bin`) using the reused W168
+pgrust 0.4-beta arm64 artifact (`f1f6ea6c2e`, tarball SHA-256
+`97b6218d0c84da25e627ee8958d7b70ed30c0198cf72b9e51327e8a3f28825ae`).
+Closed the W174 metadata/replication fidelity gaps with explicit,
+backward-compatible flags and fail-closed guards; no pgrust Rust code or
+`Cargo.lock` changed (script/docs only). Evidence root:
+`/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w177-migration-metadata/`
+(`README.md`, `env.log`, `fixtures/`, `dumps/`, `logs/`, `evidence/`).
+
+### Options and semantics (both scripts)
+
+- `--globals` (existing on `native_pg_migrate.sh`, added to
+  `logical_upgrade.sh`): official PG18 `pg_dumpall --globals-only` from source
+  into `--dump-dir/globals_<UTC>.sql` + `.sha256` + `.meta` (all mode `0600`,
+  contents/password hashes never printed or logged; partial files cleaned on
+  failure). Restore runs before any database restore and skips only the
+  target bootstrap superuser's `CREATE ROLE <su>`/`ALTER ROLE <su> WITH ...`
+  statements, then verifies role names/login/superuser attributes and role
+  settings (`rolconfig`, e.g. `statement_timeout`). Without `--globals` both
+  scripts print an explicit warning that roles/globals were not migrated.
+- `--metadata` (new, both scripts; requires `--globals`, exit 2 otherwise):
+  runs `pg_restore` without `--no-owner --no-privileges` (still
+  `--no-tablespaces`; converted columnar plain SQL also keeps owners/grants),
+  then applies and verifies per-database owner, ACL (full `datacl` via
+  `REVOKE`/`GRANT` including PUBLIC reset), comment and database-level
+  settings (`pg_db_role_setting`, `setrole = 0`). Also verifies schema/
+  table/view/sequence/function owners, effective privileges
+  (`acldefault`/`aclexplode`), table/schema/column comments, and publications
+  (`pg_publication` owner + tables). Without `--metadata` default restore
+  keeps `--no-owner --no-privileges --no-tablespaces` and prints an explicit
+  warning listing what was not migrated.
+- Fail-closed source guards (before dump/target creation, including dry-run;
+  no dirs created): non-default source tablespaces (`pg_tablespace.oid >=
+  16384`), replication slots (`pg_replication_slots`), and subscriptions
+  (`pg_subscription`). Clear remediation/manual recreate guidance; never
+  silently dropped. Publications are included by `pg_dump` and verified with
+  `--metadata`.
+- Bugs found and fixed during live validation (script-only): PostgreSQL 18
+  stores database settings in `pg_db_role_setting` (not `pg_database.datconfig`);
+  relation metadata SQL needed `relkind::text` and `acldefault(...::"char")`
+  casts; database ACL apply needed an unconditional `REVOKE ALL ... FROM
+  PUBLIC` when source `datacl` is non-null.
+
+### Live results
+
+Commands (native source fixture; pgrust source analogous on port 55442):
+
+```bash
+bash /work/scripts/ops/logical_upgrade.sh \
+  --pg-bin /usr/lib/postgresql/18/bin \
+  --new-pgrust-bin /work/art/pgrust-0.4-beta-linux-aarch64/bin \
+  --share-dir /work/art/pgrust-0.4-beta-linux-aarch64/bin/share \
+  --host /work/art/run/native-source-sock --port 55440 --user postgres \
+  --db metadb --db analytics --db postgres \
+  --source-datadir /work/art/run/native-source \
+  --new-datadir /work/art/run/pgrust-target-5 \
+  --dump-dir /work/art/dumps/native-to-pgrust \
+  --new-port 55434 --globals --metadata --keep
+
+bash /work/scripts/ops/native_pg_migrate.sh \
+  --new-pg-bin /usr/lib/postgresql/18/bin \
+  --host /work/art/run/pgrust-source-sock --port 55442 --user postgres \
+  --db metadb \
+  --source-datadir /work/art/run/pgrust-source \
+  --new-datadir /work/art/run/native-target-1 \
+  --dump-dir /work/art/dumps/pgrust-to-native-metadata \
+  --new-port 55450 --globals --metadata --keep
+```
+
+1. **Native PG18.7 source -> pgrust 0.4 (`logical_upgrade.sh --globals
+   --metadata`):** exit 0,
+   `LOGICAL_UPGRADE_OK ... databases=3 tables=7 checksums=7 checksum_skipped=0
+   extensions_upgraded=0 verify_sql=0 globals=1 metadata=1`. Source fixture:
+   roles `app_owner`/`app_ro` with passwords (hashes in globals SQL only) and
+   `statement_timeout=45s/30s`; `metadb` owned by `app_owner`, comment,
+   `work_mem=8MB` + `idle_in_transaction_session_timeout=120s`, PUBLIC revoked,
+   `app_ro` grants (`CONNECT, TEMPORARY ... WITH GRANT OPTION`); schema `app`
+   owned by `app_owner` with `USAGE` to `app_ro`; tables/views/sequence/
+   function owned by `app_owner` with SELECT/INSERT/EXECUTE grants and
+   comments on table/column/function; types/domain/JSONB/arrays/hstore/bytea/
+   LO 43 B; extensions `hstore/pgcrypto/uuid-ossp`; publication `metadb_pub`;
+   `analytics` owner/comment/settings/grants; `postgres` reused. Script
+   verified metadata equality across all 3 DBs and roles. Independent target
+   inspection (`logs/pgrust-target-native-to-pgrust-inspect.txt`) confirmed:
+   `metadb|app_owner|app_owner=CTc/app_owner,app_ro=T*c*/app_owner|native
+   metadata database comment|idle_in_transaction_session_timeout=120s;
+   work_mem=8MB`; `analytics|app_owner|=Tc/app_owner,app_owner=CTc/app_owner,
+   app_ro=c/app_owner|...`; roles `app_owner`/`app_ro` restored with settings
+   and password_set=true; schema/table/view/sequence/function owners+ACLs+
+   comments match; `pub=metadb_pub|postgres|app.accounts,app.orders`;
+   accounts=3, orders=4, `order_seq=1002/true`, view=2, UTF-8/HStore/JSONB
+   values, LO len 43/md5 `dd4df424...7e2b`, extensions hstore 1.8/pgcrypto
+   1.4/plpgsql/uuid-ossp 1.1.
+2. **pgrust 0.4 source -> native PG18.7 (`native_pg_migrate.sh --globals
+   --metadata`):** exit 0, `NATIVE_PG_MIGRATE_OK ... databases=1 tables=4
+   checksums=4 checksum_skipped=0 views=1 sequences=2 indexes=6 constraints=9
+   large_objects=1 extensions_upgraded=0 columnar_converted=0 globals=1
+   metadata=1`. Independent target inspection
+   (`logs/native-target-pgrust-to-native-inspect.txt`) confirmed `metadb`
+   owner `app_owner`, ACL `app_owner=CTc/app_owner,app_ro=T*c*/app_owner`,
+   comment `pgrust metadata database comment`, settings
+   `idle_in_transaction_session_timeout=120s;work_mem=8MB`; roles/role
+   settings restored (`statement_timeout=45s/30s`, passwords present without
+   printing hashes); schema/table/view/sequence owners+ACLs+comments match;
+   publication `metadb_pub` with tables; accounts=3/orders=4/view=2/
+   `order_seq=1002/true`, UTF-8/JSONB/hstore/arrays, LO 43 B md5
+   `95786a16...6a63`, extensions hstore/pgcrypto/plpgsql/uuid-ossp.
+3. **Columnar policy with metadata enabled:** default `native_pg_migrate.sh
+   --db appdb --globals --metadata` exit 1 before dump/target creation
+   (`appdb:public.events`, remediation; no target/dump dirs); explicit
+   `--convert-columnar-to-heap --globals --metadata` exit 0
+   (`NATIVE_PG_MIGRATE_OK ... tables=3 checksums=3 views=1 indexes=3
+   constraints=3 columnar_converted=1 globals=1 metadata=1`). Independent
+   native target confirmed `appdb` comment/owner/settings (`work_mem=6MB`),
+   `events`/`event_categories`/`event_notes` owner `app_owner` + grants to
+   `app_ro` + table comment, all heap, `pg_am` has no `pgrcolumnar`, events
+   3 rows/sum values `1:alpha:1.5,2:beta:2.5,4:delta:5`, view
+   `alpha:1.5,beta:2.5,delta:5`, roles/settings restored.
+4. **Negatives/guards (all exit 1 with no dump/target dirs unless noted):**
+   - non-default tablespace: native source `CREATE TABLESPACE w177_ts` ->
+     `logical_upgrade.sh` refused listing `w177_ts`; pgrust source
+     `CREATE TABLESPACE w177_pg_ts` -> `native_pg_migrate.sh` refused listing
+     `w177_pg_ts`; both dropped after test.
+   - replication slot: native source physical slot `w177_slot` ->
+     `logical_upgrade.sh` refused `w177_slot|physical|`; pgrust source
+     physical slot `w177_pg_slot` -> `native_pg_migrate.sh` refused same; both
+     dropped after test.
+   - subscription: native source `analytics` subscription `w177_sub` ->
+     `logical_upgrade.sh` refused `source database 'analytics' has
+     subscription(s): w177_sub`; dropped after test.
+   - non-UTF8 `latin1db` -> `logical_upgrade.sh --globals --metadata` refused
+     before dump/target creation; `--metadata` without `--globals` exit 2 on
+     both scripts; default `logical_upgrade.sh` run without flags exit 0 with
+     explicit `globals/roles are NOT migrated` and `database-level owners/
+     ACLs/comments/settings ... not migrated` warnings
+     (`LOGICAL_UPGRADE_OK ... globals=0 metadata=0`).
+   - non-empty `--new-datadir` sentinel SHA-256 unchanged and no dump dir;
+     `--new-datadir` inside source datadir refused with no dirs created;
+     post-restore `--verify-sql 'SELECT false'` failed exit 1 while source
+     logical snapshot diff was empty and the partial new target datadir/dumps
+     remained for inspection.
+5. **Secret handling:** all `globals_*.sql` files are mode `0600`; metadata
+   and `.sha256` contain no password hashes; scan of all script logs/meta/
+   evidence for `SCRAM-SHA-256$` and fixture plaintext passwords found no
+   leaks (`NO_LEAK`/`LOGS_META_NO_SECRET_LEAK`). Globals SQL files are kept as
+   sensitive dump-dir artifacts (documented; purge/encrypt as needed).
+
+### Validation and remaining gaps
+
+- Offline: `bash scripts/ops/test_native_pg_migrate.sh` **38 passed, 0
+  failed** (extended with `--metadata` requires `--globals`, tablespace/slot/
+  subscription refusals on both scripts, metadata dry-run info, logical
+  `--globals` missing `pg_dumpall` refusal, metadata=disabled default
+  warning; bash 3.2.57 host); `bash -n` and `shellcheck` clean on
+  `logical_upgrade.sh`, `native_pg_migrate.sh`,
+  `test_native_pg_migrate.sh`; existing `script-dry-runs` wiring unchanged.
+- Docs: `docs/production/upgrade-live-results.md` (this section),
+  `docs/runbooks/upgrade.md`, `docs/architecture/format-and-upgrade-policy.md`,
+  `docs/production/{GOALS,README,verification-gaps}.md`.
+- Remaining: user tablespaces and replication slots/subscriptions are refused
+  rather than auto-migrated (manual recreate/rehearsal still required);
+  cross-database snapshot consistency; production cutover/rollback/TLS/SCRAM
+  handoff, role password-login validation/policy rotation, large-scale/timing,
+  x86_64/release/hosted CI; pgrust source `pg_dumpall` globals password hash
+  storage format is engine-specific (role restore/settings verified, login
+  password behavior not tested); columnar reloptions/partitioned conversion
+  and v0.3 `--globals --metadata` real rerun remain open.
