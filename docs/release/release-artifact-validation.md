@@ -1,4 +1,4 @@
-# Release artifact validation (Linux aarch64/x86_64 local evidence)
+# Release artifact validation (Linux aarch64/x86_64 + macOS arm64 local evidence)
 
 Status: local validation evidence for the release scaffold, 2026-12-22
 (W57). This records what was actually run on Linux **aarch64** against commit
@@ -461,8 +461,9 @@ comment to document the PostgreSQL 18 layout.
    GitHub Actions execution evidence (requires pushed tag / dispatch from a
    tag ref); the release draft job, artifact upload/download, and aggregate
    `MANIFEST.txt` generation are untested on Actions.
-2. **Linux x86_64 not built/validated** locally (only aarch64); no x86_64
-   ELF/glibc check or live smoke.
+2. **Linux x86_64 local validation added in W160 (§10):** local Docker
+   `--platform linux/amd64` dist build/packaging/SBOM/assembly/live smoke
+   PASS (all six max `GLIBC_2.34`); hosted x86_64 run remains pending.
 3. **glibc-floor/build-runner mismatch (workflow fixed in W60):** W60 moved
    release Linux builds from `ubuntu-24.04` (glibc 2.39; build.rs notes
    `GLIBC_2.38` symbols) into the digest-pinned Debian 12 container used in
@@ -470,8 +471,13 @@ comment to document the PostgreSQL 18 layout.
    validation and a hosted workflow run are still missing. `dist` was
    built/live-smoked outside Docker; a cold Docker `dist` build (~6–8 min
    estimate) and multi-arch buildx are not recorded here.
-4. **macOS signing/notarization** absent; current artifacts are ad-hoc signed
-   only. Apple Developer ID secrets/automation still TODO.
+4. **macOS build/smoke done locally (W166 §11); Developer ID
+   signing/notarization still pending:** W166 built and live-smoked the
+   macOS arm64 tarball natively (all six Mach-O arm64, system dylibs only,
+   linker ad-hoc signed, not notarized) and added locally tested
+   `sign_macos.sh`/`notarize_macos.sh` automation wired into `release.yml`.
+   Real Developer ID credentials/secrets, notarytool acceptance, stapling
+   decision, and hosted `macos-15` execution remain open GA blockers.
 5. **SBOM and signed provenance (workflow wired W93; hosted unvalidated):**
    W93 made source-SBOM generation/attachment required and added pinned
    `actions/attest-build-provenance` attestation + `gh attestation verify`
@@ -910,3 +916,129 @@ Docker publish/digests, remaining Action SHA pinning, and macOS build/signing/
 notarization. See `docs/release/supply-chain-baseline.md` §12,
 `docs/release/sbom-validation.md` §12, and
 `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w162-supplychain/`.
+
+## 11. W166 local macOS arm64 build/smoke + signing/notarization scaffolding (2026-12-23)
+
+Status: **local native macOS arm64 dist build + packaged-tarball live smoke
+PASS; Developer ID signing/notarization automation added and locally tested
+with offline shims + real ad-hoc codesign only.** Performed on branch
+`swarm/w166-macos-release` with binaries built/packaged from clean base commit
+`46e2a10abc1698d2236fdf116bce7f663f029fe4` (W166 then committed only
+`scripts/release/**`, `.github/workflows/release.yml`, release docs, and
+`RELEASE_CHECKLIST.md`; no Rust/crate/`Cargo.lock` changes). Host: macOS arm64
+(Darwin 27.2.0 / Apple Silicon), pinned `rustc 1.96.0 (ac68faa20 2026-05-25)`
+/ `cargo 1.96.0 (30a34c682 2026-05-25)`. GitHub Actions remains disabled
+(`HTTP 422`), no hosted run occurred, no tag/release was created, and no Apple
+Developer ID/notary credentials exist on the host
+(`security find-identity -v -p codesigning` → `0 valid identities found`).
+This is **local dry-run evidence only**; nothing here is Developer ID signed
+or notarized.
+
+- Host build setup (outside repo, no host package install): the host lacks
+  `brew re2`/`pkg-config`, so an isolated static `libre2.a` was built from
+  RE2 tag `2021-11-01` with clang++ into
+  `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w166-macos/re2-prefix/`
+  (`logs/re2-build.log` states RE2 2021-11-01) and a local `pkg-config` shim
+  reported that prefix to `crates/backend/utils/adt/regexp_alt/build.rs`.
+  This substitutes for the workflow's `brew install re2 pkg-config`; a hosted
+  `macos-15` run with Homebrew `re2` is still required to confirm that lane.
+  All Cargo caches/target/outputs live under
+  `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w166-macos/`; host
+  `~/.cargo` was used read-only as the offline registry cache.
+- Dist build:
+  `CARGO_INCREMENTAL=0 TZ=UTC LC_ALL=C PGRUST_BUILD_ID=46e2a10 cargo build
+  --profile dist --locked --offline --target aarch64-apple-darwin -p main_main
+  -p initdb -p psql -p pg_controldata_cli -p pg_checksums_cli -p pg_waldump_cli
+  --features main_main/full` — **526 s** (`8m46s`), exit 0, producing all six
+  binaries plus 876-file staged `share/` (`logs/dist-build.log`).
+- Binary checks (`logs/binary-checks.log`): all six are `Mach-O 64-bit
+  executable arm64`; sizes/SHA-256:
+  `postgres` 64,633,040 B
+  `4650fd7a223760b022ad82fa45d36c127957814cfe00d2313e066041de66b541`;
+  `initdb` 471,152 B
+  `e0b97dc2511010e28e6f0555261e2d0e95ec0a084e365cd623f64caf93d1e5a3`;
+  `psql` 1,331,008 B
+  `924e3c591b3f2f45ffdb3b7d3151f6433767f70f5f2a0f20adcdea9f828ba951`;
+  `pg_controldata` 555,120 B
+  `656da5da502bfde55e11edb2f502194486bd2edccc8139ca44f1f5a4b85abc77`;
+  `pg_checksums` 1,002,080 B
+  `9d45706bf760789ed9b271e039a876c928b53e51477a05cd6922c32260a888fa`;
+  `pg_waldump` 1,416,736 B
+  `29cb66db3851d59436c865f86cb45091fe75ff7f3bc75cd3739777089c09b08e`.
+  `otool -L` shows only system dylibs: `/usr/lib/libSystem.B.dylib` and
+  `/usr/lib/libiconv.2.dylib` for all six, plus `/usr/lib/libc++.1.dylib` for
+  `postgres`, `pg_checksums`, `pg_waldump` (no non-system/Homebrew dylibs).
+  All six `--version` outputs and `--help` for `pg_controldata`/
+  `pg_checksums`/`pg_waldump` pass; `codesign --verify --deep --strict`
+  passes. Baseline signatures are **linker ad-hoc only**:
+  `flags=0x20002(adhoc,linker-signed)`, `Signature=adhoc`,
+  `TeamIdentifier=not set`, no hardened runtime, no trusted timestamp, not
+  Developer ID, not notarized.
+- Packaging (`scripts/release/build_release.sh` from the clean base tree, no
+  `--allow-dirty`): `pgrust-0.4-beta-macos-arm64.tar.gz` is **32,620,645 B**,
+  SHA-256
+  `c3f475c1cbcbae0ea824d0c2b3929217d9b1f494de35928f99b83ee3395179ca`;
+  sidecar and aggregate `SHA256SUMS` SHA-256
+  `1aa2de4ca0d9288436150620617006f70828668e7548dd7248ebcac8cdeff63d`;
+  `BUILD_INFO.json` 647 B SHA-256
+  `e58be494f164fda489b11b57f6a99c1e06e9a55e4e57858335c14205e78a2c66`
+  (`commit 46e2a10abc1698d2236fdf116bce7f663f029fe4`, target
+  `aarch64-apple-darwin`, platform `macos-arm64`, profile `dist`, features
+  `main_main/full`, `dirty: false`, `source_date_epoch: 1798021678`
+  / `2026-12-23T10:27:58Z`, rustc/cargo 1.96.0, six-binary contract). Layout:
+  916 tar members, single top-level `pgrust-0.4-beta-macos-arm64/` with docs,
+  `BUILD_INFO.json`, `SHA256SUMS`, six `bin/` executables and `bin/share/`.
+  A second packaging run produced a **byte-identical** tarball (`cmp` OK).
+- Smoke: `scripts/release/smoke_release_tarball.sh --tarball
+  pgrust-0.4-beta-macos-arm64.tar.gz --version 0.4-beta --platform macos-arm64
+  --build-id 46e2a10` natively on macOS **PASS** (`SMOKE_OK`,
+  `logs/smoke.log`): sidecar + in-tarball `SHA256SUMS` all OK (BSD `shasum`
+  fallback), layout/docs, six-binary `--version`/`--help`, fresh `initdb`,
+  `pg_controldata` (`pg_control version number: 1800`, no stderr),
+  `pg_checksums --check` (0 bad, data checksum version 1, no stderr), live
+  server on a private unix socket reporting `PostgreSQL 18.6 (pgrust
+  0.4-beta, build 46e2a10) on aarch64-apple-darwin, 64-bit`, SQL +
+  `pgrcolumnar` assertions, clean SIGINT shutdown, and bounded `pg_waldump`
+  first-record + `--stats --limit 25` with no stderr. **No existing
+  `build_release.sh` or `smoke_release_tarball.sh` change was needed**; the
+  osx/BSD tar branch and `shasum` fallback worked natively.
+- Signing/notarization automation added:
+  `scripts/release/sign_macos.sh`, `scripts/release/notarize_macos.sh`,
+  `scripts/release/test_sign_macos.sh`; wired into
+  `.github/workflows/release.yml` `build-macos` (Developer ID sign before
+  packaging via temporary keychain, notarize a staged `ditto` zip of the
+  signed binaries/share after smoke; absent secrets keep prerelease ad-hoc
+  with warning and fail closed for non-prerelease/partial secret sets). Modes
+  and secret handling
+  are documented in `docs/release/process.md` §7.
+  `scripts/release/test_sign_macos.sh` passes offline (shim tests for
+  `--check`/`--dry-run`/sign/verify-only/import-cert cleanup/secret
+  non-disclosure/notarytool Accepted+rejected+staple/key-file/keychain
+  profile, plus a real ad-hoc codesign round trip on a tiny Mach-O).
+  Local real run of `sign_macos.sh --adhoc-test` on copies of the six built
+  binaries (`logs/adhoc-signing.log`, `out/adhoc-signing-report.json`) signed
+  with `-`, `--options runtime`, `--timestamp=none`, verified each with
+  `codesign --verify --deep --strict`, and produced
+  `flags=0x10002(adhoc,runtime)`/`Signature=adhoc`; report explicitly marks
+  `production: false`, `ad_hoc_test: true`, `notarized: false`,
+  "AD-HOC TEST SIGNATURE ONLY — NON-PRODUCTION; NOT Developer ID signed;
+  NOT notarized". The shipped tarball binaries were **not** modified by this
+  test (copies only; tarball remains linker-ad-hoc). `sign_macos.sh --check`
+  with a placeholder Developer ID on this host fails closed (identity not
+  found); `notarize_macos.sh --check` fails closed on tarball input and on
+  missing `APPLE_NOTARY_*` credentials (Xcode `xcrun notarytool` is present
+  on the host, but no notary credentials were exercised). **No real Developer
+  ID signing or Apple notarization happened.**
+- Evidence saved outside the repo under
+  `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w166-macos/` (`README.md`,
+  `logs/dist-build.log`, `logs/re2-build.log`, `logs/binary-checks.log`,
+  `logs/package.log`, `logs/smoke.log`, `logs/adhoc-signing.log`,
+  `logs/test-sign-macos.log`, `out/`, `out-rerun/`, `re2-prefix/`, `bin/`).
+- Remaining blockers after W166: Apple Developer ID Application certificate +
+  password + identity and App Store Connect notary API key secrets, first
+  real Developer ID signing + notarytool submission/Accepted verdict +
+  stapling decision/verification, hosted `macos-15` run with Homebrew `re2`
+  (Actions disabled `HTTP 422`), tag-triggered `release.yml` draft run +
+  provenance attestation verification (`gh attestation verify`), container
+  SBOM/Docker publish, remaining Action SHA pinning, and macOS x86_64/
+  universal/PGO artifacts.
