@@ -3,8 +3,9 @@
 Status: W43 deliverable plus W111 self-restore, W116 repeatable-mode, W119
 concurrent-writer/columnar, W126 extra-database/DDL/by-reference, W141
 multi-promotion timeline-history/archive-corruption, W143
-extension/large-object/long-transaction/tablespace, and W146 full-feature
-library-backed-extension addenda (2026-12-22/23). Live Linux **aarch64**
+extension/large-object/long-transaction/tablespace, W146 full-feature
+library-backed-extension, W149 WALGEN wiring, and W153 current-tree
+full-feature-extension/workflow addenda (2026-12-22/23). Live Linux **aarch64**
 container attempt of the gated experimental pgrust PITR/basebackup path in
 `scripts/ops/pitr_drill.sh --source-flavor pgrust --experimental-pgrust`,
 using the W42 fast-profile pgrust binaries
@@ -1873,11 +1874,140 @@ Recovery results (all in `out/live-run/`):
   remain open. WALGEN checks are experimental fail-loud validation, not a
   repair path.
 
+## W153 addendum — full-feature extension PITR on W149+ WALGEN tree and workflow full-artifact wiring (2026-12-23)
+
+Status: W153 reran the experimental full-feature extension `self-pitr` drill
+on a **fresh current Linux aarch64 artifact** built from base `afc16a8350`
+(which includes W149 WALGEN publish/loader wiring plus W150/W151). Result:
+experimental `self-pitr` **PASS** (4 PASS / 0 FAIL / 0 SKIP, 53 s,
+`self-pitr` 53 s) with `--experimental-pgrust-pitr
+--require-library-extensions`; default gate **PASS_WITH_SKIPS** (3 PASS /
+0 FAIL / 1 SKIP, `self-pitr` SKIP via `pitr_drill.sh` exit 3); dry-run
+**DRY_RUN** (1 PASS / 0 FAIL / 3 SKIP); `--require-library-extensions`
+without `--experimental-pgrust-pitr` exits 2 usage error; full
+`core,columnar,health,supervisor` smoke **PASS 11/0/0**; offline
+`scripts/ops/test_pitr_drill.sh` **79/79** inside `postgres:18`. **No pgrust
+extension/PITR/columnar-WALGEN bug was found and no Rust fix was required.**
+This remains experimental small-scale evidence and **not** production PITR.
+
+### Build and artifact (latest W149+ code)
+
+Docker `rust:1.96-bookworm` (`rustc 1.96.0`), isolated named cargo
+home/target volumes (host `~/.cargo` never mounted), apt `build-essential
+pkg-config libre2-dev libssl-dev python3 procps ca-certificates perl`:
+`cargo build --locked --profile fast-profile -p main_main -p initdb -p psql
+-p pg_controldata_cli -p pg_checksums_cli -p pg_waldump_cli --features
+main_main/full -j 12` -> `BUILD_RC=0`, 96 s (`Finished ... in 1m 36s`),
+48 staged extension controls. Artifact
+`/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w153-pitr-full/bin` hashes
+(`SHA256SUMS`): `postgres`
+`4818f18662c43a7640990f1891ea71932a00c1bfb58f7f2b49461cbcb863cd1a`,
+`initdb` `3466cc16ca00930acc2ceeb735a82e379f1f61ff1c0490405ccb58cabbdf18e6`,
+`psql` `6f227769604a157a556ad1a96635f1ff5d9214c077d3a57abd42d8c552848f6a`,
+`pg_controldata`
+`291ebb20698f5f60d3d89327574f636c19fda3fbd7208f88d7592c0c837bfc86`,
+`pg_checksums`
+`6b599a94f69de31d4949c55ebcfe6b9031d35eb49c76b77507d1c57b4a7fd93e`,
+`pg_waldump`
+`ab48e78c1c293334495620281418623fb615f87e4abd4c7e8e0201e13cbb259e`.
+
+Live container: `postgres:18` image
+`sha256:5bf055c7e002b432aea71501b03b09c53097f68e4456a87529efb48637fae579`
+(non-root `postgres`, `--network none`, official PG18.7 tools in
+`/usr/lib/postgresql/18/bin`, read-only repo/artifact mounts, evidence at
+`/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w153-pitr-full/`). Exact
+commands/results:
+
+```bash
+bash scripts/ops/test_pitr_drill.sh  # 79/79 PASS
+bash scripts/ci/live-pgrust-drills.sh \
+  --bin-dir /art --pg-bin /usr/lib/postgresql/18/bin --modes self-pitr \
+  --experimental-pgrust-pitr --require-library-extensions --timeout 60 --keep \
+  --report /out/self-pitr-report.md --json-report /out/self-pitr-report.json
+# exit 0, PASS 4/0/0, 53 s (self-pitr 53 s)
+bash scripts/ci/live-pgrust-drills.sh \
+  --bin-dir /art --pg-bin /usr/lib/postgresql/18/bin --modes self-pitr \
+  --timeout 60 --report /out/self-pitr-gate.md --json-report /out/self-pitr-gate.json
+# exit 0, PASS_WITH_SKIPS 3/0/1 (self-pitr SKIP via pitr_drill.sh exit 3)
+bash scripts/ci/live-pgrust-drills.sh \
+  --bin-dir /art --pg-bin /usr/lib/postgresql/18/bin --modes self-pitr \
+  --experimental-pgrust-pitr --require-library-extensions --dry-run \
+  --report /out/self-pitr-dry-run.md --json-report /out/self-pitr-dry-run.json
+# exit 0, DRY_RUN 1/0/3
+bash scripts/ci/live-pgrust-drills.sh \
+  --bin-dir /art --pg-bin /usr/lib/postgresql/18/bin \
+  --modes core,columnar,health,supervisor --timeout 180 \
+  --report /out/full-smoke.md --json-report /out/full-smoke.json
+# exit 0, PASS 11/0/0
+```
+
+Library extension sub-log highlights
+(`out/self-pitr-rundir/self-pitr/self-pitr-library-extensions.log`):
+`pg_verifybackup OK`; `table public.self_pitr_libext_items: rows=2 (expected
+OK)`; `table public.self_pitr_libext_after: rows=1 (expected OK)`;
+`--verify-sql #1..#12: OK`; `extension pgcrypto: version 1.4 (expected OK)`;
+`extension hstore: version 1.8 (expected OK)`; `extension uuid-ossp: version
+1.1 (expected OK)`; `PITR_DRILL_OK ... basebackup=fresh ... tables=2
+verify_sql=12 ... after_target_sql=1 ... timeline=2 ... extensions=3 ...`.
+The full run also passed intagg, large-object, three long-transaction
+outcomes, relocated tablespace, timeline 1->2->3, columnar/by-reference, and
+all expected negatives.
+
+WALGEN presence on the W149+ tree: the run's source data dirs and base
+backups contained WALGEN stamps from logged columnar publishes (for example
+`base/5/pgrc_16422/WALGEN` `pgrc-walgen 1` entries `8 780` / `9 782`,
+`base/5/pgrc_16492/WALGEN` entries `9 786` / `10 788`, and by-reference
+basebackup later `2 783` / `3 783`). Both `self_pitr_columnar` and
+`self_pitr_columnar_ref` recovered and verified rows/AM with no WALGEN load
+refusal. This revalidates W149 WALGEN publish/loader behavior on a
+full-feature build through the normal self-PITR harness (W149's dedicated
+preserve/rebuild/negative WALGEN drill remains separate).
+
+### Workflow/gating changes (W153)
+
+- `.github/workflows/experimental-live-drills.yml`: `build-artifact` now builds
+  all six binaries with `--features main_main/full`, fails closed if
+  `share/extension/{pgcrypto,hstore,uuid-ossp,intagg}.control` are missing
+  before/after staging, and uploads the same
+  `pgrust-fast-profile-experimental` artifact (shared by replication/sync-rep/
+  split-brain, which now also use full features; their commands are
+  unchanged). The experimental `self-pitr` container command now passes
+  `--require-library-extensions`; the default-gate step remains without the
+  experimental flag and must stay `PASS_WITH_SKIPS`/exit 3. Reports/logs are
+  still uploaded (`experimental-self-pitr-report`, 30 days).
+- `scripts/ci/experimental_report.py self-pitr` now fails closed if the step
+  detail says `library-backed extension PITR skipped` or lacks the
+  `library-backed extensions pgcrypto=1.4/hstore=1.8/uuid-ossp=1.1` coverage
+  marker. Validated: W153 full report accepted (exit 0), W149 default-feature
+  report rejected (exit 1) with the skipped-extension error.
+- Local validation: the workflow self-pitr container steps (offline tests,
+  default gate, experimental run with `--require-library-extensions`) were
+  executed against the fresh W153 artifact in Docker `postgres:18`;
+  `actionlint`, `bash -n`, `shellcheck`, `verify-all.sh` lanes
+  (`script-lint`, `script-dry-runs`, `doc-paths`, `security-ratchet`) and
+  `git diff --check` passed. **Hosted Actions dispatch remains blocked**
+  (`HTTP 422 Actions has been disabled for this repository`); no hosted run is
+  claimed.
+
+### Remaining gaps (W153)
+
+Still experimental small-scale evidence, **not production PITR**: WALGEN
+hot-standby/streaming failover, multi-table/DDL/TRUNCATE/rewrite and
+multi-generation crash/power-loss/fsync soak; other extensions (including
+`shared_preload_libraries` such as `pg_cron`/`pg_stat_statements` and upgrade
+scripts); multiple/large tablespaces; multi-GB/import-export LOs;
+high-volume/MVCC/columnar scale; prepared/two-phase transactions; archive
+retention/pruning/backlog monitoring; ENOSPC/EIO/fsync/power loss;
+offsite/encryption; x86_64/release builds; RTO/RPO policy; and hosted CI
+execution (Actions disabled for the repository). See the W153 evidence
+directory above. Native PostgreSQL 18 remains the supported PITR path.
+
 ## Related documents
 
 - `scripts/ops/pitr_drill.sh` (harness fix in W43, pgrust target in W111, concurrent-writer/after-target options in W119, experimental source-session GUC in W126, timeline/promotion options in W141, tablespace-relocation and long-running-transaction options in W143, `--verify-extension` in W146)
 - `scripts/ops/test_pitr_drill.sh` (W111 offline tests, extended by W116, W119, W126, W141, W143 and W146 to 79 cases)
 - `scripts/ci/live-pgrust-drills.sh` (live harness; W116 `self-pitr` mode, W119 concurrent-writer and pgrcolumnar scenarios, W126 extra-database/DDL/sequence and pgrcolumnar by-reference scenarios, W141 multi-promotion timeline history and archive-corruption negatives, W143 extension/large-object/long-transaction/tablespace scenarios, W146 library-backed extension scenario and `--require-library-extensions`)
+- `scripts/ci/experimental_report.py` (W134 workflow report validators; W153 `self-pitr` full-feature library-extension coverage fail-closed check)
 - `docs/runbooks/backup-restore-pitr.md`
 - `docs/production/GOALS.md` (G1, G7)
 - `docs/production/linux-build-live-results.md`

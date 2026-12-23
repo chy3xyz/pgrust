@@ -11,7 +11,8 @@ Usage:
 
 Kinds:
   self-pitr-gate     gated default self-pitr run (no experimental flag)
-  self-pitr          experimental pgrust -> pgrust self-PITR run
+  self-pitr          experimental pgrust -> pgrust self-PITR run (requires
+                     full-feature library-backed extension coverage)
   replication-gate   gated default pgrust physical failover run
   replication-tls    experimental TLS/SCRAM + pgrust promotion run
   sync-rep           synchronous replication live drill (trust/default path)
@@ -98,6 +99,14 @@ def render_self_pitr(report, path):
     detail = str(step.get("detail", ""))
     check("experimental pgrust self-PITR passed" in detail, "self-pitr detail lacks experimental pass marker: %s" % detail)
     check("NOT production evidence" in detail, "self-pitr detail lost the NOT-production-evidence marker")
+    # W153: the workflow stages a --features main_main/full artifact and runs
+    # self-pitr with --require-library-extensions. Fail closed if a future
+    # artifact/harness change silently skips the library-backed extension
+    # scenario (pgcrypto/hstore/uuid-ossp) instead of executing it.
+    check("library-backed extension PITR skipped" not in detail,
+          "self-pitr skipped library-backed extension PITR; full-feature artifact/--require-library-extensions not enforced: %s" % detail)
+    check("library-backed extensions pgcrypto=1.4/hstore=1.8/uuid-ossp=1.1" in detail,
+          "self-pitr detail lacks full-feature library-backed extension coverage: %s" % detail)
     summary_header("Experimental pgrust -> pgrust self-PITR drill", path)
     print("- Result: **PASS** (pass=%s fail=%s skip=%s, %ss); all experimental scenarios and expected negatives behaved as documented."
           % (report.get("pass"), report.get("fail"), report.get("skip"), report.get("duration_seconds")))
