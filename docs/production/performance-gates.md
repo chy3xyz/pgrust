@@ -1,13 +1,45 @@
 # Performance regression gates and claim verification
 
-Status: **procedure + scaffolding** (2026-12-22). No performance gate is wired
-into CI yet: `.github/workflows/ci.yml`, `.github/workflows/nightly.yml`, and
-`scripts/ci/verify-all.sh` have no benchmark lane, and no benchmark baselines
-or raw artifacts are checked in. A first local Linux arm64 container baseline
-against native PG18 is recorded in
-[`benchmark-baseline-results.md`](benchmark-baseline-results.md); it ran on a
-shared host with noisy OLTP/analytical samples and is advisory only (no gate
-enabled). The executable pieces added for this work are:
+Status: **procedure + local bounded gate** (2026-12-23, W189). The
+correctness/completeness/report gate is implemented and locally validated with
+offline tests and Docker runs; a dedicated performance runner, rolling
+calibrated baselines, and hosted CI dispatch are still missing. W189 adds:
+
+- `scripts/bench/bench_gate.sh` — reproducible bounded gate: digest-pinned
+  `postgres:18`, `--user postgres`, `--network none`, no published ports,
+  bounded `--duration`/`--iterations`/`--warmup`/`--transactions`, artifact
+  SHA-256 verification, optional baseline compare, deterministic
+  `pgrust-bench-gate-report-v1` JSON + Markdown + raw logs, `--help`/`--check`/
+  `--dry-run`/`--from-raw`, `--history`, `--keep`, and fail-closed artifact/
+  baseline/checksum errors.
+- `scripts/bench/bench_runner.sh` — in-container fresh Unix-socket pgrust
+  cluster driver (analytics columnar + heap + official pgbench tpcb-like),
+  peak RSS/cgroup capture, `runner.env`/logs; `bench_gate_report.py` validates
+  golden checksums/rows, raw results/times/repeated timed outputs, fixture row
+  counts, failed transactions, baseline schema/checksums, noise CV and
+  absolute floors.
+- Golden query outputs/manifest (`benchmarks/queries/expected-results/`,
+  `benchmarks/queries/expected-checksums.json`), local Observed reference
+  baseline (`benchmarks/baselines/linux-arm64-smoke.json`), offline fixture
+  tests (`scripts/bench/test_bench_gate.sh`, 76 cases, wired into
+  `verify-all.sh --lane script-dry-runs`), and gated/manual
+  `.github/workflows/performance-bench.yml` (actionlint/YAML validated
+  locally; **not dispatched** on hosted Actions).
+- `scripts/bench/reproducible_bench.sh` v1.1: p99 latency, result row counts,
+  verification that timed output equals the reference result repeated for all
+  runs, and explicit `oltp_storage=heap` metadata.
+
+W189 local Docker evidence (shared macOS/OrbStack arm64 host, W168 artifact
+`f1f6ea6c2e` tarball `97b6218d...`, two runs + an enforce replay) is recorded
+in [`benchmark-baseline-results.md`](benchmark-baseline-results.md) and
+outside the repo under `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w189-bench/`.
+The baseline is **local Observed reference only, not a production SLA**; Run 2
+showed 1.4–4.3x shared-host slowdown/noise on small queries, so performance
+comparison defaults to report-only and noisy/incomparable comparisons are
+skipped. The README ClickBench/ClickHouse/PGO claims remain **unverified**;
+the synthetic fixture is not ClickBench/TPC-H/TPC-DS/TPC-C.
+
+Original W11 executable pieces (still present):
 
 - `scripts/bench/reproducible_bench.sh` — local/CI-runnable driver with
   environment metadata, warmup/timed repetitions, JSON/CSV artifacts, and
@@ -17,8 +49,10 @@ enabled). The executable pieces added for this work are:
 - `benchmarks/README.md` — verified inventory of existing assets, gaps, and
   required metadata.
 
-Until a self-hosted runner, baselines, and a workflow are added and calibrated,
-performance numbers are **advisory only**.
+Until a dedicated self-hosted runner, calibrated rolling baselines, and a
+hosted workflow run exist, absolute performance numbers and README claims
+remain **advisory/unverified**; only the local smoke correctness gate is
+fail-capable now.
 
 ## README performance claims: verification status
 
@@ -47,18 +81,20 @@ run to a single opaque number.
 
 | Metric | Definition / capture | Primary use |
 |---|---|---|
-| Per-query wall time | Client-observed elapsed time around one statement (`psql \timing`, milliseconds) per repetition; report all samples, min/mean/p50/p95/max/stdev. | Analytical latency trend and PR gate. |
+| Per-query wall time | Client-observed elapsed time around one statement (`psql \timing`, milliseconds) per repetition; report all samples, min/avg/p50/p95/p99/max/stdev/CV (W189). | Analytical latency trend and PR gate. |
 | OLTP throughput | `pgbench` `tps` per timed run (transactions/s), with client/thread count, protocol, scale, and transaction count recorded. | Transactional regression trend. |
 | OLTP latency | `pgbench` `latency average` plus per-transaction latency log (`-l`) p50/p95 in ms. | Tail-latency regression. |
-| Correctness digest | SHA-256 of `psql -At` query output for each analytical query; `number of failed transactions` for pgbench. | Validity check; mismatch/errors always fail. |
+| Correctness digest | SHA-256 + row count of `psql -At` query output for each analytical query, compared to golden manifest and raw files; W189 also verifies timed output equals reference repeated for every run and fixture row counts; `number of failed transactions` for pgbench. | Validity check; mismatch/missing/errors always fail. |
 | Server CPU time / instructions | Server CPU seconds from `/proc/<pid>/stat` (Linux) or `ps aux`; **CPU instructions/cycles** via `perf stat -e instructions,cycles` when available and permitted. Record `unavailable` rather than estimating if `perf`/PMU is blocked (common in containers/VMs). | Microarchitectural regression signal; separates fewer instructions from faster clocks. |
-| Memory | Server peak RSS (`VmHWM` from `/proc/<pid>/status`, or cgroup `memory.peak`) and client peak RSS where practical. For pgrust’s thread model, report process RSS and note it includes all connections/buffers. | Detect memory regressions/leaks under benchmark load. |
+| Memory | Server peak RSS (`VmHWM`/`VmRSS` from `/proc/<pid>/status`) and cgroup `memory.peak` (W189 captures both inside the gate container); client peak RSS not yet captured. For pgrust’s thread model, report process RSS and note it includes all connections/buffers. | Detect memory regressions/leaks under benchmark load. |
 | Query latency distribution | p50 and p95 over timed repetitions (nearest-rank definition in the driver). | Stable statistic less sensitive to single-run jitter than min/max. |
 | Optional I/O / cache stats | Disk bytes via `/proc/diskstats` or `iostat`, buffer/cache hit counters if exposed, server log warnings. | Diagnose cold/warm or storage regressions. |
 
-The new driver records wall time, p50/p95, TPS/latency, result digests, and
-metadata. CPU instruction capture, server RSS/CPU time, and server-log
-collection are runner-side extensions to add in the nightly gate phase.
+The driver records wall time, p50/p95/p99, TPS/latency, result digests/rows,
+and metadata. W189 `bench_gate.sh` adds server peak RSS, cgroup limits/peak,
+server logs, artifact/image hashes, and raw logs. Still not captured: CPU
+instructions/cycles (`perf stat`), server CPU time, on-disk table bytes, disk
+I/O stats, client RSS, cold-cache control.
 
 ## Baselines vs native PostgreSQL 18
 
@@ -155,6 +191,7 @@ The absolute floor prevents noise from blocking sub-millisecond queries.
 | Analytical p95 regression | > 20% **and** > 2 ms | > 40% **and** > 5 ms **and** 2 of 3 runs exceed | Tail spikes often noisy; require repeat confirmation. |
 | OLTP TPS drop | > 5% | > 10% **and** 2 of 3 runs | Report latency alongside TPS. |
 | OLTP latency average / p95 increase | > 10% | > 20% **and** 2 of 3 runs | Use absolute floor of 0.5 ms for average latency. |
+| W189 implemented smoke comparator | report-only warning unless `--enforce-regression` | `--enforce-regression` only on dedicated matching runner | Default `--max-regression-pct 25`; absolute floors p50/avg 1 ms, p95/p99 2 ms, OLTP TPS 100 tps; CV > 10% comparisons are `inconclusive-noisy` and skipped; arch/image/kernel/CPU mismatch is `skipped-incomparable`; baseline format/checksum/config mismatch always fails. |
 | Server peak RSS increase | > 10% or > 32 MiB | > 25% and > 128 MiB confirmed in 2 runs | Separate leak/regression check; report absolute values. |
 | CPU instructions increase (`perf` available) | > 5% | > 10% confirmed in 2 runs | Only when hardware counters are available; if `perf` is unavailable record “unavailable” and skip this check (do not fail). |
 | Noise/invalid runner state (CV > 10%, fingerprint mismatch, co-tenancy detected) | Warn, mark inconclusive | — | Rerun on a quiet runner; never fail the code change for runner noise. |
@@ -242,11 +279,44 @@ Recommended CI storage:
 
 | Phase | Scope | Blocking behavior | Exit criteria |
 |---|---|---|---|
-| **0 — Now (this change)** | Driver + synthetic analytical suite + inventory + this methodology. Local/manual runs on disposable test DBs. | No CI gate; all README perf claims remain **unverified**. | `bash -n`/shellcheck clean, `--plan` works, fixture/queries run on native PG18 dry run, documented commands executable. |
-| **1 — Nightly advisory** | Add a benchmark lane on a dedicated self-hosted runner (later PR; not in this change’s write scope): build pgrust, run driver analytics (heap + columnar) and pgbench OLTP, plus native PG18 baseline on the same host; upload artifacts and publish trend table. | Advisory/warn only; no performance fail. | 10–20 stable nightly runs with recorded fingerprints; baseline CV/noise assessed; artifacts retained. |
+| **0 — Now (this change)** | W11 driver + synthetic analytical suite + inventory + methodology; W189 adds bounded correctness/report gate, local Observed reference baseline, 76 offline tests, and gated/manual workflow config. | Correctness/completeness/report fails closed in the gate; performance compare report-only by default; all README perf claims remain **unverified**; hosted workflow unexecuted. | `bash -n`/shellcheck/actionlint clean, `--check`/`--dry-run` work offline, self-tests pass, two local Docker runs recorded with honest variance. |
+| **1 — Nightly advisory** | Add a benchmark lane on a dedicated self-hosted runner (partially scaffolded by `performance-bench.yml`; hosted run pending): build pgrust, run analytics (heap + columnar) + pgbench OLTP, plus native PG18 baseline on the same host; upload artifacts and publish trend table. | Advisory/warn only; no performance fail. | 10–20 stable nightly runs with recorded fingerprints; baseline CV/noise assessed; artifacts retained. |
 | **2 — Warn gate + baseline calibration** | Establish rolling baseline per hardware fingerprint; enable warn thresholds (table above); add RSS/CPU/perf capture on runner; link trend dashboards. | Nightly warns on threshold exceedance; correctness/crash failures fail. | At least 2 weeks of stable runs; thresholds reviewed; flaky/noisy queries excluded or scaled up with rationale. |
 | **3 — PR blocking smoke** | Run a short fixed-runner smoke subset on relevant PRs (analytics scale 1 subset + pgbench short run) with correctness/crash and gross-regression checks. | Block on correctness/crash and confirmed gross regressions (e.g. > 25% p50 or > 15% TPS with repeat confirmation); full thresholds remain nightly. | Stable low false-positive rate over ≥ 20 PRs; clear rerun/inconclusive procedure. |
 | **4 — Claim verification** | Add pinned official benchmark runners (ClickBench, TPC-H/TPC-DS/TPC-C as appropriate, plus release PGO build scripts) with pinned data/licenses, versions, hardware, and raw artifacts. Re-measure both engines on the same host and update the claims table with evidence links. | Published claim gate: no README numeric claim without linked reproducible artifacts. | Each README performance claim either has reproducible evidence on pinned hardware or is removed/reworded as unverified; PGO binaries reproducible from manifest/corpus sha. |
+
+### W189 implemented gate commands (local; workflow `.github/workflows/performance-bench.yml` mirrors this)
+
+```bash
+# Offline: assets/golden files/baseline schema + plan (no Docker/server)
+scripts/bench/bench_gate.sh --check
+scripts/bench/bench_gate.sh --dry-run --artifact-dir /path/to/artifact
+bash scripts/bench/test_bench_gate.sh
+
+# Local live bounded gate (Docker postgres:18 digest-pinned, --network none, non-root postgres)
+scripts/bench/bench_gate.sh \
+  --artifact-dir /path/to/artifact-or-dir-containing-tarball \
+  --evidence-dir bench-results/gate-run1
+scripts/bench/bench_gate.sh \
+  --artifact-dir /path/to/artifact-or-dir-containing-tarball \
+  --evidence-dir bench-results/gate-run2 \
+  --baseline benchmarks/baselines/linux-arm64-smoke.json --require-baseline
+# Optional comparison enforcement (dedicated pinned matching runner only):
+#   --enforce-regression --max-regression-pct 25 --latency-floor-ms 1 --p95-floor-ms 2
+
+# Refresh a local Observed reference baseline from a passing report
+python3 scripts/bench/bench_gate_report.py emit-baseline \
+  --report bench-results/gate-run1/report.json \
+  --out benchmarks/baselines/linux-arm64-smoke.json \
+  --name linux-arm64-smoke --notes "LOCAL OBSERVED REFERENCE ONLY ..."
+```
+
+Exit codes: 0 pass (report-only regression warnings allowed), 1 fail-closed
+(runner error/timeout, missing artifact/raw data, checksum/row/fixture/timed
+output mismatch, failed transactions, malformed/missing required baseline,
+enforced regression), 2 usage error (including unpinned `--docker-image`).
+Cross-check against `benchmarks/README.md` and the W189 addendum in
+[`benchmark-baseline-results.md`](benchmark-baseline-results.md).
 
 ### CI integration sketch (for the later workflow-owning task)
 

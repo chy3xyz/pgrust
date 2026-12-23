@@ -303,3 +303,117 @@ or transaction failure occurred.
    `pgrust.dict_filter_cache`, `pgrust.zone_store`, parallel worker settings)
    against matched PG18 settings to attribute the heap/columnar speedups; do
    not claim README ClickBench/ClickHouse numbers from this synthetic suite.
+
+---
+
+## W189 addendum — bounded benchmark gate + local smoke baseline (2026-12-23, local arm64 Docker)
+
+Status: **local Observed reference evidence on the same shared macOS/OrbStack
+arm64 host, not a dedicated runner, not a production SLA, and not
+ClickBench/TPC-H/TPC-DS/TPC-C.** The README ClickBench/ClickHouse/PGO claims
+remain **unverified**. Evidence outside the repo:
+`/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w189-bench/` (`README.md`,
+`evidence-env.txt`, `SHA256SUMS`, `run1/`, `run2/`,
+`run2-enforce-replay/`, driver logs). Repo artifacts:
+`scripts/bench/bench_gate.sh`, `scripts/bench/bench_runner.sh`,
+`scripts/bench/bench_gate_report.py`, `scripts/bench/test_bench_gate.sh`
+(76 offline cases), `benchmarks/queries/expected-checksums.json`,
+`benchmarks/queries/expected-results/*.result`,
+`benchmarks/baselines/linux-arm64-smoke.json`, and
+`.github/workflows/performance-bench.yml` (locally actionlint/YAML validated;
+not dispatched on GitHub Actions because Actions is disabled here).
+
+### Artifact and environment
+
+- W168 full artifact `pgrust-0.4-beta-linux-aarch64.tar.gz`, tarball SHA-256
+  `97b6218d0c84da25e627ee8958d7b70ed30c0198cf72b9e51327e8a3f28825ae`,
+  `BUILD_INFO` commit `f1f6ea6c2e23d1c32b43e26bc33e9bb0c806820b` (profile
+  `dist`, features `main_main/full`, rustc 1.96.0, dirty=false); `postgres`
+  binary SHA-256 `f360a123...d01aa8`. W189 gate checkout commit
+  `c9721b643793c2a9b995ab7890a763dc7e91a231` based on main `053db1289d`;
+  after `f1f6ea6c2e` main changed only psql/scripts/docs (plus W184 service),
+  and W189 changed no server Rust, so the artifact server source is exact for
+  this gate.
+- Image `postgres@sha256:5bf055c7e002b432aea71501b03b09c53097f68e4456a87529efb48637fae579`
+  (multi-arch `postgres:18`), container `--user postgres --network none
+  --cpus 4 --memory 4g --memory-swap 4g`, no published ports. Server
+  `PostgreSQL 18.6 (pgrust 0.4-beta, build f1f6ea6) on
+  aarch64-unknown-linux-gnu, 64-bit`; official PG18.7 `psql`/`pgbench`.
+- Workload: fixed `w11-synthetic-smoke-v1`, scale=1 seed=w11-v1 (200,000
+  events / 2,000 tenants), 8 golden checksummed queries on `pgrcolumnar` and
+  heap, pgbench `tpcb-like` 1 client/1 thread simple protocol scale 1,
+  `--iterations 5 --warmup 2 --transactions 500`, warm-server/warm-cache
+  fresh cluster per run. Server VmHWM ~24,988 kB, cgroup memory.peak
+  584–643 MB, `RUNNER_WALL_SECONDS` 8 s (Run 1) / 12 s (Run 2).
+
+### Correctness and results (two live runs)
+
+Both runs passed fail-closed correctness: fixture rows 200,000/2,000; all 8
+query SHA-256 digests matched the golden manifest (and W46 PG18.7/pgrust
+digests) in both columnar and heap; raw result/times/timed-output repeat
+checks passed; pgbench failed transactions 0, client errors 0.
+
+Run 1 (baseline observation; report `run1/report.json`):
+
+- Columnar p50/p95/p99 range: q01 0.189/0.311/0.311 ms, q02
+  1.005/1.078/1.078, q03 1.925/2.024/2.024, q04 0.738/0.763/0.763, q05
+  0.235/0.314/0.314, q06 1.329/1.463/1.463, q07 0.170/0.204/0.204, q08
+  3.031/3.212/3.212; aggregate 919.6 queries/s.
+- Heap p50/p95/p99 range: q01 1.882/2.011/2.011, q02 4.219/4.434/4.434, q03
+  4.952/5.094/5.094, q04 2.489/2.610/2.610, q05 3.189/3.844/3.844, q06
+  2.839/2.948/2.948, q07 1.904/1.998/1.998, q08 18.507/19.817/19.817;
+  aggregate 198.3 queries/s.
+- OLTP: TPS p50 2089.0 (samples min 1845.2 / max 2294.1, CV 8.0%); latency
+  average p50 0.479 ms, p95 0.542 ms, p99 0.542 ms; latency p50 p50 0.389 ms;
+  latency p95 p50 1.112 ms (CV 23.1% noisy); latency p99 p50 1.630 ms.
+
+Repeatability / variance (Run 2 vs Run 1, same host/artifact, baseline
+compare report-only + history):
+
+- Run 2 was slower and noisier on the shared host (W139 soak running):
+  columnar p50 ratios 2.11x–4.25x (all columnar queries noisy, CV
+  11.2%–65.9%), heap p50 ratios 1.06x–2.08x, OLTP TPS p50 1534.1 (0.734x,
+  CV 28.6%).
+- Default report-only Run 2 **PASSED** with 43 warnings: 35 comparisons
+  skipped as `inconclusive-noisy`, 8 `regression-report-only` findings (heap
+  q03/q04/q05/q06), 0 enforced. Offline replay of Run 2 raw with
+  `--enforce-regression` (`run2-enforce-replay/report.json`) failed with
+  exit 1 and 8 enforced failures — proof enforcement works and proof the
+  shared-host baseline must not be enforced.
+
+### Baseline policy
+
+- `benchmarks/baselines/linux-arm64-smoke.json` is emitted from Run 1 with
+  `status: local-observed-reference` and explicit notes; it records exact
+  artifact/image/kernel/CPU config, fixture/query checksums, raw samples, and
+  thresholds. It is **not a universal SLA** and is valid only as a local
+  smoke reference.
+- `--baseline FILE` always validates structure, kind, fixed scale/seed/query
+  set, golden checksum equality, and fixture counts fail-closed; missing/
+  malformed baseline or `--require-baseline` failure exits nonzero before
+  Docker. Checksum mismatch against baseline always fails.
+- Performance comparison defaults to report-only (`--max-regression-pct 25`,
+  p50/avg absolute floor 1 ms, p95/p99 floor 2 ms, OLTP TPS floor 100 tps).
+  `--enforce-regression` only fails non-noisy (CV ≤ 10%) and comparable
+  (arch/image/kernel/CPU count match) comparisons; noisy comparisons are
+  `inconclusive-noisy` and skipped; hardware mismatch is
+  `skipped-incomparable`, per the policy above.
+- `.github/workflows/performance-bench.yml` runs on Ubuntu x86_64 with the
+  arm64 baseline validated fail-closed for format/checksums, performance
+  comparison reported incomparable (so no flaky cross-arch fail), offline
+  tests first, bounded inputs/timeouts, digest-pinned image, report artifact
+  upload; hosted dispatch pending.
+
+### Bugs/observations fixed vs W11/W46 baseline
+
+- `reproducible_bench.sh` v1.1 adds p99 stats, per-query result rows,
+  timed-output equality verification (stripped `Time:` lines must equal the
+  reference result repeated `warmups+reps` times), and `oltp_storage=heap`
+  metadata (W46 noted OLTP storage mislabel risk).
+- `benchmarks/queries/expected-results/` golden outputs make fast-but-wrong
+  answers fail even without a baseline; raw `*.result`/`*.times`/`*.timed.out`
+  and fixture counts are cross-checked by the reporter.
+- Runs still not covered/verified: ClickBench, ClickHouse comparison, TPC-H/
+  TPC-DS/TPC-C, PGO build reproduction, full TPC/OLTP concurrency scale,
+  dedicated Linux runner/x86_64 baseline, hosted Actions, perf/instructions/
+  CPU-time/disk-size capture, cold-cache control, and production SLA.

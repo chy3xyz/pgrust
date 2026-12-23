@@ -1,12 +1,16 @@
 # Benchmarks
 
-Status: **inventory + harness scaffolding** (2026-12-22). Nothing in this
-directory is a verified production performance result. The top-level README
-performance claims (ClickBench "up to 1,600x" vs PostgreSQL, "as much as 3x
-faster than ClickHouse") are recorded as **unverified** in
+Status: **inventory + local bounded smoke gate** (2026-12-23, W189). Nothing
+in this directory is a verified production performance result or production
+SLA. The top-level README performance claims (ClickBench "up to 1,600x" vs
+PostgreSQL, "as much as 3x faster than ClickHouse") are recorded as
+**unverified** in
 [`docs/production/performance-gates.md`](../docs/production/performance-gates.md);
 this repository does not currently contain the data, query text, runner, raw
-outputs, or pinned environment needed to reproduce them.
+outputs, or pinned environment needed to reproduce them. W189 adds a real
+bounded local benchmark gate, offline self-tests, a tiny local Observed
+reference baseline, and an unexecuted gated/manual workflow for the in-tree
+synthetic fixture only.
 
 ## Verified inventory of assets in this checkout
 
@@ -27,7 +31,14 @@ inventory.
 | `benchmarks/pgo/lint-training-overlap.sh` + `.awk` | Mechanical proof that training statements do not overlap the denylist (exact canonical form and column-blind skeletons), plus self-test. | Yes (bash + awk only). | Verified locally: default run prints `PROOF disjoint - 148 training statements (146 distinct canonical forms) ... 0 of 156 denied ...` and exits 0; `--self-test` prints `self-test PASS (6 cases)` and exits 0. |
 | `benchmarks/pgo/denylist/analytics-skeletons.sql`, `tpch-official.sql`, `tpcds-official.sql`, `oltp-official.sql`, `EXEMPTIONS.txt` | Column-blind skeletons / canonical-form sha256 hashes of published analytical, TPC-H (22 templates), TPC-DS (99 templates), and transactional statement vectors; exemptions currently empty. | Lint input only. | **Not runnable queries and not benchmark data**: the query text is deliberately not kept in this tree, and there is no data generator for TPC-H/TPC-DS/ClickBench. |
 | `benchmarks/queries/fixture.sql`, `benchmarks/queries/queries/*.sql`, `benchmarks/queries/README.md` | New small synthetic analytical suite (schema + deterministic `md5` fixture, 8 queries) for heap vs `pgrcolumnar` vs native PostgreSQL 18 comparisons. | Yes, with official PostgreSQL 18 `psql` and a disposable test server/database. | Self-contained and honest; **not** ClickBench/TPC-H/TPC-DS. See `benchmarks/queries/README.md`. |
-| `scripts/bench/reproducible_bench.sh` | New bash benchmark driver: configurable `PG_BIN`/connection, explicit test DB/schema safety checks, analytics suite setup/run via `psql \timing`, official `pgbench` OLTP suite, warmup + timed reps, metadata/JSON/CSV artifacts. | Yes (bash 3.2+; `--help`, `--plan`; requires `psql`/`pgbench` and a reachable server for run mode). | Only destructive mode is explicit `--init`, which drops/recreates only the validated test schema. |
+| `scripts/bench/reproducible_bench.sh` | Bash benchmark driver: configurable `PG_BIN`/connection, explicit test DB/schema safety checks, analytics suite setup/run via `psql \timing`, official `pgbench` OLTP suite, warmup + timed reps, metadata/JSON/CSV artifacts. W189 v1.1 adds p99 stats, per-query row counts, timed-output repeat verification, and explicit `oltp_storage`. | Yes (bash 3.2+; `--help`, `--plan`; requires `psql`/`pgbench` and a reachable server for run mode). | Only destructive mode is explicit `--init`, which drops/recreates only the validated test schema. |
+| `scripts/bench/bench_gate.sh` | Reproducible bounded gate: digest-pinned `postgres:18`, `--user postgres`, `--network none`, no host ports, bounded `--duration`/`--iterations`/`--warmup`, optional baseline compare/report-only vs `--enforce-regression`, deterministic report (`pgrust-bench-gate-report-v1`) + Markdown + raw logs. | Yes; `--help`, `--check`, `--dry-run`, `--from-raw` offline; default run needs Docker + artifact dir; `--check`/`--dry-run`/self-tests need no Docker. | Local smoke-v1 only (200k events/2k tenants, 8 queries columnar+heap, pgbench scale 1); checksums/rows/timed outputs fail closed. |
+| `scripts/bench/bench_runner.sh` | In-container runner used by `bench_gate.sh`: fresh initdb Unix-socket pgrust server, runs `reproducible_bench.sh` for analytics columnar/heap + pgbench OLTP, captures server peak RSS/cgroup limits, writes `runner.env`/logs. | Runs inside digest-pinned `postgres:18` as `postgres`; not intended on the host. | No TCP listener/host ports; ephemeral work dir cleaned by gate unless `--keep`. |
+| `scripts/bench/bench_gate_report.py` | Host-side stdlib reporter/validator: checks golden expected checksums/rows, raw result/times/timed-output integrity, fixture counts, pgbench failed transactions, baseline schema/config/comparability, noise CV threshold, absolute floors, report JSON/MD, history, `emit-baseline`. | Yes (Python 3 stdlib). | Bare-host baseline compare is report-only by default; noisy/incomparable comparisons are skipped, not failed. |
+| `benchmarks/queries/expected-checksums.json`, `benchmarks/queries/expected-results/*.result` | Golden `psql -At` outputs + SHA-256/row counts for the 8 synthetic queries at scale=1 seed=w11-v1. | Read by `bench_gate.sh --check` and report validation. | Same digests as W46 PG18.7 heap / pgrust heap+columnar; not published benchmark queries. |
+| `benchmarks/baselines/linux-arm64-smoke.json` | Local Observed reference baseline emitted from the W189 run1 report on the shared arm64 host + W168 artifact (`f1f6ea6c2e`, tarball `97b6218d...`). | Validated by `--check --baseline ...`; compared by `bench_gate.sh --baseline`. | **Local Observed reference only, not a universal SLA**; shared-host Run 2 variance was 1.4–4.3x on noisy queries, so default comparison is report-only. |
+| `scripts/bench/test_bench_gate.sh` + `test_bench_gate_fixtures.py` | Offline fixture/stub self-tests (76 cases) for help/check/dry-run, report schema, baseline compare/report-only/enforced/floor/noise/incomparable, tamper/error/missing/baseline failures, history, deterministic sections. | Yes, no Docker/PostgreSQL required; wired into `verify-all.sh --lane script-dry-runs`. | Synthetic raw fixtures only; live run evidence is external local Docker evidence recorded in docs, not hosted CI. |
+| `.github/workflows/performance-bench.yml` | Weekly+manual gated bounded benchmark workflow: build fast-profile artifact, offline tests, `postgres:18` digest-pinned benchmark with `--baseline ... --require-baseline`, report upload. | Config locally actionlint/YAML-validated; **not yet dispatched on GitHub Actions** (Actions disabled here). | Ubuntu x86_64 baseline mismatch => performance compare skipped as incomparable; correctness/checksums/baseline format fail closed. Not a production SLA gate. |
 | `crates/gravity/abi/benches/hostcall.rs` (`[[bench]]` in `crates/gravity/abi/Cargo.toml`) | In-tree ABI host-call microbenchmark (plain test with fixed iterations, not Criterion). | Requires Rust build (`cargo` bench/test target); not run in this task. | Microbenchmark only; no end-to-end server measurement and not wired into CI. |
 | `crates/gravity/fn/tests/hostcall.rs` | P7 host-call microbenchmark as a test with fixed iterations. | Requires Rust test build; not run here. | Internal microbenchmark; not a benchmark gate. |
 | `crates/gravity/backend/wasm/tests/bench.rs` | WebAssembly backend benchmark test. | Requires Rust/WASM test build; not run here. | Internal microbenchmark; not a benchmark gate. |
@@ -35,10 +46,12 @@ inventory.
 
 Related non-benchmark assets: `.github/workflows/ci.yml` has 5 jobs (xtask,
 check-fast, lint-fast, check-dev, core tests) and no benchmark/performance job;
-`.github/workflows/nightly.yml` mirrors `scripts/ci/verify-all.sh` and also has
-no benchmark lane; `scripts/ci/verify-all.sh` has no benchmark lane. There is no
-Criterion dependency or other `[[bench]]` target found beyond the ABI host-call
-target above.
+`.github/workflows/nightly.yml` mirrors `scripts/ci/verify-all.sh` (which now
+runs offline bench gate check/dry-run + fixture self-tests in
+`script-dry-runs` only) and has no live benchmark lane; W189 adds the separate
+gated/manual `.github/workflows/performance-bench.yml` (config validated
+locally, not yet executed on hosted Actions). There is no Criterion dependency
+or other `[[bench]]` target found beyond the ABI host-call target above.
 
 ## What can be run today
 
@@ -59,6 +72,24 @@ rm -rf "$tmp"
 # New benchmark driver: plan only (validates args, contacts nothing, writes nothing)
 scripts/bench/reproducible_bench.sh --plan \
   --database bench_test --schema w11_bench --suite analytics --storage heap
+
+# W189 bounded benchmark gate offline checks (no Docker/PostgreSQL)
+scripts/bench/bench_gate.sh --check
+scripts/bench/bench_gate.sh --dry-run
+scripts/bench/test_bench_gate.sh
+
+# W189 live gate in digest-pinned postgres:18 (Docker; artifact dir has bin/ or tarball)
+scripts/bench/bench_gate.sh \
+  --artifact-dir /path/to/pgrust-artifact-or-extracted-tarball \
+  --evidence-dir bench-results/gate-run1
+
+# Compare against the checked-in local Observed reference baseline (report-only by default)
+scripts/bench/bench_gate.sh \
+  --artifact-dir /path/to/pgrust-artifact-or-extracted-tarball \
+  --evidence-dir bench-results/gate-run2 \
+  --baseline benchmarks/baselines/linux-arm64-smoke.json --require-baseline \
+  --history bench-results/history.jsonl
+# Add --enforce-regression only on a dedicated pinned matching runner.
 
 # Driver analytics against native PostgreSQL 18 (disposable test DB/schema)
 scripts/bench/reproducible_bench.sh \
@@ -98,14 +129,21 @@ present.
   `scripts/release/linux-builder.sh`, and `scripts/release/pgo-train.sh` are
   referenced by `benchmarks/pgo/README.md` but do not exist in this checkout
   (`scripts/release/` is absent).
-- **CI gate**: no benchmark/performance workflow, no baseline storage, no
-  trend comparator, no runner-hardware fingerprint/self-hosted runner
-  configuration, no `perf`/RSS capture, and no gate script in `scripts/ci/`.
+- **Production benchmark CI gate**: W189 adds `.github/workflows/performance-bench.yml`
+  (gated/manual, locally validated only; hosted dispatch pending/Actions
+  disabled), a checked-in local Observed reference baseline (arm64 smoke only),
+  noise-aware report-only comparator, RSS capture, and offline tests. Still
+  missing: dedicated pinned Linux self-hosted runner/fingerprint calibration,
+  rolling nightly baseline/trend store, x86_64 baseline, hosted run evidence,
+  perf/instructions/server CPU time/on-disk-size capture, and cold-cache
+  control. Shared-host local baseline is **not** a production SLA.
 - **Protocol support**: no `pg_stat_statements`/server-side CPU/instruction
   capture in the driver and no cold-cache control (OS page cache drop/fresh
   restart) beyond the caller starting a fresh server.
-- **Test-DB lifecycle**: the driver does not create a database or start/stop a
-  server; the caller must provision a disposable test database/server.
+- **Test-DB lifecycle**: standalone `reproducible_bench.sh` still requires a
+  caller-provisioned disposable test database/server; W189 `bench_gate.sh` and
+  `bench_runner.sh` provision an ephemeral Unix-socket cluster/database inside
+  the container (never a host server).
 
 ## Required metadata for any published benchmark result
 
@@ -183,6 +221,15 @@ that they were not the same), keep GUCs equal where applicable, and prefer
 interleaved repeated runs. See
 [`docs/production/performance-gates.md`](../docs/production/performance-gates.md)
 for methodology, thresholds, runner requirements, and artifact storage.
+
+W189 local gate evidence (shared macOS/OrbStack arm64 host, W168 artifact
+`f1f6ea6c2e` tarball `97b6218d...`, digest-pinned `postgres:18`, two live runs)
+is recorded in `docs/production/benchmark-baseline-results.md` and outside the
+repo under `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w189-bench/`.
+Repeatability was honest but noisy (Run 2 p50 was 1.06–4.25x Run 1 on small
+queries; 35 noisy skips + 8 report-only heap regressions; enforcing would fail
+on the shared host). The baseline is labelled **local Observed reference
+only**; ClickBench/ClickHouse/PGO claims remain unverified.
 
 ## Rules for changing benchmark assets
 
