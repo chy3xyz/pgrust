@@ -1543,7 +1543,7 @@ Details: `docs/production/soak-linux-results.md` (“W133 24h Linux soak
   partition/fencing/automatic failover, scale soak, x86_64/release,
   scheduled CI wiring, WALGEN repair path.
 
-### Item 6 follow-up W152–W154 (2026-12-23)
+### Item 6 follow-up W152–W155 (2026-12-23)
 
 - **W152 WALGEN lifecycle + hot-standby/failover drill:** new
   `scripts/replication/walgen_lifecycle_drill.sh` (`--check`, gates,
@@ -1589,6 +1589,25 @@ Details: `docs/production/soak-linux-results.md` (“W133 24h Linux soak
   tests; live W149 artifact 14 TABLE_DIR_GEN final 1..14 bound (missing 0/bad
   0, PGDATA unchanged), missing/stale/tampered/corrupt and WAL ahead/behind
   negatives exit 1; enable/disable reject/unchanged.
+- **W155 WALGEN publish fault injection + offline repair:** new
+  `scripts/ops/walgen_fault_shim.c` one-shot `LD_PRELOAD` fsync/fdatasync/
+  rename/open/dir-fsync fault shim (`test_walgen_fault_shim.sh` PASS), live
+  `scripts/ops/walgen_fault_repair_drill.sh` (19 offline cases) and offline
+  `pg_checksums --repair-walgen` mode (`repair.rs`, candidate validation in
+  `walgen.rs`, 51 CLI + 13 unit tests; clippy/fmt/metadata/workspace-deps/
+  security-ratchet pass). Live Linux arm64 on W149 artifact + fresh
+  `pg_checksums` (`c4dddc2e...`) + shim (`a637e64b...`): 16 PASS stages —
+  fsync(WALGEN.tmp) EIO/ENOSPC, rename(WALGEN.tmp->WALGEN) EIO, table-dir
+  fsync EIO, open(WALGEN.tmp) EACCES each fired -> PANIC/SQL rc 2, failed row
+  absent, committed state safe, auto-recovery + retry publish + clean restart
+  aligned; final read-only `--check --wal-dir` 18 generations bound/0 bad;
+  repair of missing/corrupt/stale/tampered WALGEN restored exact `(8 758,9 758)`
+  stamp and `--check` + server reload passed; WAL ahead/behind and broken
+  CURRENT/manifest refused exit 1 with no file changes. W152 lifecycle
+  regression PASS (16 stages, `--no-promote`). Remaining: true power-loss/
+  torn-write/filesystem ENOSPC/dm-error lab, multi-node partition/fencing/
+  auto-failover, scale soak, x86_64/release, scheduled CI wiring, automatic
+  repair (explicit offline operator action only).
 - **W139 clean 24h soak intermediate:** container `w139-soak-24h-clean` Up 3h
   at 01:56Z; checkpoint elapsed 10500s/343 rows: `mb_per_conn=0.9751`, 0
   errors/timeouts/cancels/sampler/server errors, but `pass=false` due slope

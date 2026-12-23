@@ -112,6 +112,44 @@ fn read_stamp(table: &TableBinding) -> Result<Option<Vec<u8>>, String> {
 }
 
 fn bind_table(table: &TableBinding, records: &[&WalGenRecord]) -> (Vec<Issue>, Vec<String>) {
+    bind_table_with_stamp(table, records, None)
+}
+
+/// Validate a candidate on-disk `WALGEN` image against the same binding rules
+/// as [`bind_wal_generations`] without reading or writing the live file.
+pub(crate) fn check_candidate_stamp(
+    table: &TableBinding,
+    records: &[&WalGenRecord],
+    bytes: &[u8],
+) -> Result<(), Vec<String>> {
+    let (issues, _) = bind_table_with_stamp(table, records, Some(bytes));
+    if issues.is_empty() {
+        Ok(())
+    } else {
+        Err(issues.into_iter().map(|i| i.message).collect())
+    }
+}
+
+/// WAL generation records for one live table directory's locator.
+pub(crate) fn records_for_table<'a>(
+    records: &'a [WalGenRecord],
+    table: &TableBinding,
+) -> Vec<&'a WalGenRecord> {
+    records
+        .iter()
+        .filter(|r| {
+            r.dir.spc == table.spc
+                && r.dir.db == table.db
+                && u64::from(r.dir.relnumber) == table.relfilenumber
+        })
+        .collect()
+}
+
+fn bind_table_with_stamp(
+    table: &TableBinding,
+    records: &[&WalGenRecord],
+    stamp_override: Option<&[u8]>,
+) -> (Vec<Issue>, Vec<String>) {
     let mut issues: Vec<Issue> = Vec::new();
     let mut notes: Vec<String> = Vec::new();
     let locator = format!("{}/{}/{}", table.spc, table.db, table.relfilenumber);
@@ -129,9 +167,14 @@ fn bind_table(table: &TableBinding, records: &[&WalGenRecord]) -> (Vec<Issue>, V
         .any(|(m, _)| m.header.reserved & MANIFEST_RESERVED_WALGEN != 0);
     let has_records = !records.is_empty();
 
-    // Live WALGEN stamp: shape and manifest agreement.
+    // Live WALGEN stamp: shape and manifest agreement. In repair/candidate
+    // mode the supplied bytes stand in for the live stamp file.
     let mut stamp_entries: Option<Vec<(u64, u64)>> = None;
-    match read_stamp(table) {
+    let stamp_bytes = match stamp_override {
+        Some(bytes) => Ok(Some(bytes.to_vec())),
+        None => read_stamp(table),
+    };
+    match stamp_bytes {
         Err(why) => issues.push(err(format!("table \"{}\": {why}", table.dir_path))),
         Ok(None) => {
             if stamped {

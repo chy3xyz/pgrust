@@ -299,7 +299,14 @@ covering multi-table DDL/TRUNCATE/rewrite/reclaim, clean + SIGQUIT crash
 recovery, `pg_waldump` `TABLE_DIR_GEN` checks, hot-standby streaming,
 pause/SIGKILL restart, four typed WALGEN recovery negatives, and gated
 promotion; live Linux evidence passed, but fsync/power-loss fault injection and
-scheduled CI wiring remain open.
+scheduled CI wiring remain open. W155 adds deterministic one-shot `LD_PRELOAD`
+WALGEN publish fault injection (`fsync` tmp EIO/ENOSPC, `rename` EIO, table-dir
+`fsync` EIO, `open` tmp EACCES) and explicit offline
+`pg_checksums --repair-walgen` (provable missing/corrupt/stale/tampered stamp
+reconstruction; typed no-write refusals for ambiguous/missing chains); live
+Linux evidence passed (5 fault cases, 4 repair positives, 4 refusals, W152
+lifecycle regression), but true power-loss/ENOSPC filesystem labs, multi-node
+fencing/partition, scale soak, x86_64/release, and CI wiring remain open.
 
 - Start with the [production-readiness index](docs/production/README.md) and
   [goals/status](docs/production/GOALS.md).
