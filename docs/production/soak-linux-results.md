@@ -95,6 +95,35 @@ a completed clean 24h/72h PASS**; see “W139 24h Linux soak (clean
 wake-locked, in progress)” below for exact evidence and pending collection
 steps. Host `caffeinate` and the container remain running at session end.
 
+**W145 bounded soak CI lane (2026-12-23):** added
+`.github/workflows/soak-ci.yml` (weekly Sunday 04:47 UTC + `workflow_dispatch`)
+with `soak-offline` self-tests, a fast-profile artifact build, and a bounded
+disposable `postgres:18` container soak (default 10m, 1000 idle + 64 active
+read-only clients, 4×5s ramp, 15s samples, 120s checkpoints; inputs capped at
+30m / 1500 idle + 128 active). Hardened `soak_long.sh` (early-abort
+log/meta preservation, HUP=129, bounded TERM→SIGKILL escalation),
+`linux_container_soak.sh` (scoped cluster-only cleanup instead of broad
+`pkill -x postgres`, `stop_status`/`signaled_pids` in `server-stop.log`,
+`soak_summary`/`long_soak_meta` embedded in `container-meta.json`),
+`connection_soak.sh` (also filter wrapper `--pgrep-pattern` command lines from
+server discovery), and added `scripts/soak/soak_ci_report.py` (hard gate +
+honest report-only/`--enforce-thresholds` analyzer policy + Markdown/JSON
+report). Offline `test_soak_long.sh` grew to 101 checks (interrupt/early-abort/
+stuck-driver/report policy/cadence/missing artifacts) and
+`soak_ci_report.py --self-test` (6 cases) is wired into `script-dry-runs`.
+Local Docker validation of the same container command (using the W139 Linux
+arm64 fast-profile artifact read-only, 5m hold, 1000 idle + 64 active, 15s
+samples, 60s checkpoints) **PASSED**: container/soak rc 0, 24 rows / 317s,
+1064 connections / 1113 threads, 0 errors/timeouts/sampler/server/cancels,
+0.9888 MB/conn (peak 1.0273), short-window slope −199.4 MB/h (R² 0.0879,
+21 hold points; transient, not leak evidence), all 6 analyzer checks PASS,
+clean cadence `max_gap_s=15 missed_intervals=0`, report gate PASS, cleanup
+`stop_status=stopped signaled_pids=3`. Artifacts/logs under
+`/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w145-soak-ci/bounded-1k64-5m/`
+(and `run-local.sh`). This bounded lane is **NOT a 24h/72h replacement**; the
+workflow has not yet been dispatched on GitHub Actions, and the clean W139 24h
+run remains in progress.
+
 All three clean legs kept the server alive with zero client errors, zero
 admission-queue timeouts, zero server errors and zero query cancels, reached
 their full connection targets (1,000 / 5,000 / 5,064) on Linux, and produced
@@ -766,6 +795,111 @@ If the run dies/aborts early, inspect `container.log` and
 `$OUT/run/server.log`, then `bash scripts/soak/soak_long.sh --collect --force
 --output-dir "$OUT/run/soak"` and record it as incomplete/gap-tainted, not a
 24h PASS.
+
+## W145 bounded soak CI lane and local Docker validation
+
+Status: W145 added `.github/workflows/soak-ci.yml` (bounded hosted lane,
+**NOT** a 24h/72h replacement) and validated the same container command
+locally in Docker. Hosted dispatch is still pending; W139's clean 24h 5k-idle
+run remains in progress (see above) and is not a completed 24h PASS.
+
+### Workflow
+
+- Triggers: weekly Sunday 04:47 UTC schedule plus `workflow_dispatch` inputs
+  (`duration` default `10m`, `idle_conns` `1000`, `active_conns` `64`,
+  `sample_interval` `15`, `checkpoint_interval` `120`, `max_mb_per_conn`
+  `1.0`, `max_slope_mb_per_hour` `1.0`, `enforce_thresholds` false). Inputs
+  are validated before running (duration ≤30m, idle ≤1500, active ≤128,
+  idle+active ≤1500, sample 1–300s, checkpoint 10–1800s and ≥ sample).
+- Jobs:
+  - `soak-offline`: `bash -n` + `shellcheck -S warning scripts/soak/*.sh`,
+    `py_compile`, `soak_report.py --self-test`,
+    `soak_ci_report.py --self-test`, `test_soak_long.sh` (101 checks).
+  - `build-artifact`: `cargo build --locked --profile fast-profile -p
+    main_main -p initdb -p psql`, staged as `bin/{postgres,initdb,psql,share}`
+    with `SHA256SUMS` (same fast-profile default-feature build as
+    `live-smoke.yml`).
+  - `bounded-soak`: downloads the artifact, pulls `postgres:18`, installs
+    `python3` inside the disposable container, and runs
+    `linux_container_soak.sh --run-dir /out/run --artifact-dir /artifacts
+    --repo-dir /repo --duration <duration> --idle-conns <idle>
+    --active-conns <active> --ramp-steps 4 --ramp-interval 5
+    --sample-interval <sample> --checkpoint-interval <checkpoint>
+    -- --max-mb-per-conn <max_mb> --max-slope-mb-per-hour <max_slope>`
+    as unprivileged `postgres` under a 1500s container timeout; container
+    cleanup is forced in an `if: always()` step.
+- Threshold policy: analyzer thresholds stay at documented defaults and are
+  never raised to green a run. Hard failures always fail the job (missing or
+  incomplete artifacts, timeout/SIGKILL/runtime rc, non-completed metadata,
+  nonzero client/admission/sampler/server errors or query cancels, server
+  death, cadence gap, short duration, under-target connections, rc/summary
+  mismatch). Analyzer threshold failures are reported honestly; default
+  `enforce_thresholds=false` is report-only (warning in the report and job
+  summary, explicitly not a green memory/slope result), while
+  `enforce_thresholds=true` fails the job.
+- Artifacts: `soak-report` uploads `$RUNNER_TEMP/soak-out/soak-report.md`,
+  `soak-report.json`,
+  `soak-report.stdout.txt`, `container.log`, `container-rc.txt`,
+  `container-meta.json`, `initdb.log`, `server.log`, `server-stop.log`,
+  `soak-driver.stdout.log`, `samples.csv`, `summary.json`, `run-meta.json`,
+  `long-soak-meta.json`, `long-soak-command.txt`, `soak-long.driver.log`,
+  `checkpoints/checkpoints.log`, `latest.json/.txt` and numbered checkpoint
+  JSONs (`if: always()`).
+
+### Local Docker validation (workflow command proof)
+
+Command script:
+`/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w145-soak-ci/run-local.sh`.
+It mirrors the `bounded-soak` container command with the W139 Linux aarch64
+fast-profile artifact (`/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w139-soak`,
+mounted read-only; `postgres` SHA-256
+`32f380d99ed6233514fa81c72e27cdea01463f729855042a805963d3f357658c`, pgrust
+0.4-beta / PostgreSQL 18.6 compatible), W145 worktree mounted `/repo:ro`, and
+`postgres:18` (Debian trixie) with `python3` installed inside the container.
+Container `w145-soak-ci-local` was removed after exit; no host packages were
+installed. This local run used the existing W139 artifact (not a fresh build
+of the W145 commit) and a 5m hold / 60s checkpoints (shorter than the workflow
+defaults); hosted `build-artifact` builds fresh from the dispatched commit.
+
+Run parameters and result (output under
+`/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w145-soak-ci/bounded-1k64-5m/`):
+
+| Item | Value |
+| --- | --- |
+| Workload | 1000 idle + 64 active read-only (`SELECT 1;`), 4×5s ramp, 5m hold, 15s samples, 60s checkpoints |
+| Container/soak rc | `container_rc=0`, `soak_rc=0`, `long-soak-meta.status=completed`, `driver_rc=0`, elapsed 319s |
+| Samples/cadence | 24 rows, duration 317s, `max_gap_s=15 missed_intervals=0` |
+| Connections/threads | 1064/1064 target reached, 1113 threads, server alive in all samples |
+| Errors/timeouts | 0 client errors, 0 admission timeouts, 0 sampler/server errors, 0 query cancels |
+| Memory | baseline 438.86 MB, steady 1490.94 MB, peak 1531.86 MB, end 1082.16 MB; **0.9888 MB/conn** (peak-delta 1.0273) |
+| Slope | −199.41 MB/h over 21 hold points, R²=0.0879 (short-window transient; not leak evidence) |
+| Analyzer checks | all 6 PASS (`samples`, `server_alive`, `per_connection_memory`, `rss_slope`, `errors`, `timeouts`) |
+| Checkpoints | 6 written; 60s/120s transient FAIL (0.9991/1.0054 MB/conn), 180s–final PASS (0.9890→0.9888 MB/conn) |
+| Report gate | `soak_ci_report.py` Gate PASS (report-only policy; analyzer PASS, no failed checks) |
+| Cleanup | `server-stop.log`: `cleanup_rc=0 stop_status=stopped signaled_pids=3`; scoped to own cluster (no broad `pkill -x postgres`) |
+
+Recorded files include `soak-report.md/.json/.stdout.txt`, `container.log`,
+`container-rc.txt`, `run/container-meta.json` (with embedded `soak_summary`
+and `long_soak_meta`), `run/server.log`, `run/server-stop.log`,
+`run/soak/samples.csv`, `summary.json`, `run-meta.json`, `long-soak-meta.json`,
+`long-soak-command.txt`, `soak-long.driver.log`, `logs/`, `scripts/` and
+`checkpoints/checkpoint-000{1..6}.json` + `checkpoints.log`. The disposable
+cluster data dir was removed after archiving logs/artifacts.
+
+### Validation and remaining gaps
+
+- Local gates passed: `actionlint .github/workflows/*.yml` (12 workflows),
+  `bash -n` + `shellcheck` on `scripts/soak/*.sh`, `py_compile`,
+  `test_soak_long.sh` (101 checks), `soak_report.py --self-test` (6 cases),
+  `soak_ci_report.py --self-test` (6 cases), `verify-all.sh --lane
+  {script-lint,script-dry-runs,doc-paths,security-ratchet}`, and
+  `git diff --check`.
+- Remaining: first hosted dispatch of `soak-ci.yml` (fresh artifact build in
+  CI); clean 24h W139 run completion/collection (~2026-12-23T23:02Z expected)
+  and 72h G3 soak on a dedicated/wake-locked Linux host; this 5m lane does not
+  prove long-term RSS creep, passivated floor, or release/x86_64 numbers. The
+  default report-only policy does not turn a memory-threshold FAIL into green
+  evidence.
 
 ## Limitations
 

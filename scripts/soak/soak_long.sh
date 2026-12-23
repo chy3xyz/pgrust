@@ -75,6 +75,10 @@ STARTED_ISO=""
 NEXT_CKPT_EPOCH=0
 CP_INDEX=0
 INTERRUPTED=""
+SIGNAL_SENT_EPOCH=0
+KILL_SENT=0
+KILL_GRACE_SECONDS="${SOAK_LONG_KILL_GRACE_SECONDS:-30}"
+DRIVER_PID=""
 ORIG_ARGV=()
 CHILD_ARGS=()
 ANALYZER_ARGS=()
@@ -166,6 +170,8 @@ Honesty notes:
 
 Environment: PG_BIN, PGPASSWORD, PGSSLMODE, PGCONNECT_TIMEOUT and other
 libpq variables are honored by connection_soak.sh. No password option.
+SOAK_LONG_KILL_GRACE_SECONDS (default 30) bounds how long the wrapper waits
+after forwarding TERM before it SIGKILLs a stuck driver on interruption.
 
 See docs/production/soak-and-connection-testing.md for the 24-72h matrix.
 EOF
@@ -347,6 +353,9 @@ validate_config() {
     is_pos_int "$DURATION_SECONDS" || usage_error "--duration must be > 0"
     is_pos_int "$CHECKPOINT_INTERVAL" || usage_error "--checkpoint-interval must be > 0"
     is_pos_int "$SAMPLE_INTERVAL" || usage_error "--sample-interval must be > 0"
+    if ! is_pos_int "$KILL_GRACE_SECONDS"; then
+        usage_error "SOAK_LONG_KILL_GRACE_SECONDS must be a positive integer"
+    fi
     is_number "$MAX_MB_PER_CONN" || usage_error "--max-mb-per-conn must be a non-negative number"
     is_number "$MAX_SLOPE_MB_PER_HOUR" || usage_error "--max-slope-mb-per-hour must be a non-negative number"
     is_nonneg_int "$MAX_ERRORS" || usage_error "--max-errors must be a non-negative integer"
@@ -522,7 +531,7 @@ write_initial_meta() {
         "max_slope_mb_per_hour=$MAX_SLOPE_MB_PER_HOUR" \
         "max_errors=$MAX_ERRORS" \
         "max_timeouts=$MAX_TIMEOUTS" \
-        "driver_pid=$CHILD_PID" \
+        "driver_pid=${DRIVER_PID:-$CHILD_PID}" \
         "output_dir=$OUTDIR" \
         "command_file=long-soak-command.txt" \
         "driver_log=soak-long.driver.log" <<'PY'
@@ -695,9 +704,26 @@ run_partial_analysis() {
 forward_signal() {
     local sig="$1"
     INTERRUPTED="$sig"
+    if [ "$SIGNAL_SENT_EPOCH" -eq 0 ]; then
+        SIGNAL_SENT_EPOCH="$(date +%s)"
+    fi
     log_msg "received SIG${sig}; stopping driver pid=${CHILD_PID}"
     if [ -n "$CHILD_PID" ] && kill -0 "$CHILD_PID" 2>/dev/null; then
         kill -TERM "$CHILD_PID" 2>/dev/null || true
+    fi
+}
+
+maybe_kill_stuck_driver() {
+    local now="$1"
+    [ -n "$INTERRUPTED" ] || return 0
+    [ "$KILL_SENT" = "0" ] || return 0
+    [ -n "$CHILD_PID" ] || return 0
+    kill -0 "$CHILD_PID" 2>/dev/null || return 0
+    [ "$SIGNAL_SENT_EPOCH" -gt 0 ] || return 0
+    if [ $((now - SIGNAL_SENT_EPOCH)) -ge "$KILL_GRACE_SECONDS" ]; then
+        log_msg "driver pid=${CHILD_PID} still alive ${KILL_GRACE_SECONDS}s after SIG${INTERRUPTED}; sending SIGKILL"
+        kill -KILL "$CHILD_PID" 2>/dev/null || true
+        KILL_SENT=1
     fi
 }
 
@@ -733,6 +759,7 @@ run_soak_mode() {
     log_msg "starting long soak duration=${DURATION_RAW} (${DURATION_SECONDS}s) target=${TARGET_CONNS} sample=${SAMPLE_INTERVAL}s checkpoint=${CHECKPOINT_INTERVAL}s out=${OUTDIR}"
     bash "$CONNECTION_SOAK" "${CHILD_ARGS[@]}" >>"$TMP_LOG" 2>&1 &
     CHILD_PID=$!
+    DRIVER_PID="$CHILD_PID"
     tail -f "$TMP_LOG" >&2 &
     TAIL_PID=$!
 
@@ -752,6 +779,7 @@ run_soak_mode() {
 
     while kill -0 "$CHILD_PID" 2>/dev/null; do
         now="$(date +%s)"
+        maybe_kill_stuck_driver "$now"
         if [ "$now" -ge "$NEXT_CKPT_EPOCH" ]; then
             do_checkpoint periodic
             while [ "$NEXT_CKPT_EPOCH" -le "$now" ]; do
@@ -780,24 +808,33 @@ run_soak_mode() {
             write_initial_meta
         fi
         do_checkpoint final
-        if [ -f "$TMP_LOG" ]; then
-            cp "$TMP_LOG" "$OUTDIR/soak-long.driver.log" 2>/dev/null || true
-        fi
         if [ ! -f "$OUTDIR/summary.json" ]; then
             run_partial_analysis
         fi
+    elif [ -d "$OUTDIR" ] && [ ! -f "$OUTDIR/long-soak-meta.json" ]; then
+        # The driver failed before creating samples.csv (e.g. prerequisite or
+        # connection error). Preserve the wrapper/driver log and record the
+        # aborted status instead of leaving a bare output directory.
+        write_initial_meta
+    fi
+    if [ -n "$OUTDIR" ] && [ -d "$OUTDIR" ] && [ -f "$TMP_LOG" ]; then
+        cp "$TMP_LOG" "$OUTDIR/soak-long.driver.log" 2>/dev/null || true
     fi
 
     if [ -n "$INTERRUPTED" ]; then
         final_status="interrupted"
-        if [ "$INTERRUPTED" = "INT" ]; then rc=130; else rc=143; fi
+        case "$INTERRUPTED" in
+            INT) rc=130 ;;
+            HUP) rc=129 ;;
+            *) rc=143 ;;
+        esac
     elif [ "$rc" -eq 0 ] || [ "$rc" -eq 1 ]; then
         final_status="completed"
     else
         final_status="aborted"
     fi
 
-    if [ -e "$OUTDIR/samples.csv" ] || [ -f "$OUTDIR/long-soak-meta.json" ]; then
+    if [ -d "$OUTDIR" ] && { [ -e "$OUTDIR/samples.csv" ] || [ -f "$OUTDIR/long-soak-meta.json" ]; }; then
         write_final_meta "$final_status" "$rc"
     fi
     cleanup_temp

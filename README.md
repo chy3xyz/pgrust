@@ -284,6 +284,10 @@ Experimental gated self-PITR drills (W111/W116/W119/W126/W141) exercise
 small-scale pgrust restore, extra-database/DDL, concurrent-writer,
 `pgrcolumnar` by-reference archive-part, and multi-promotion timeline-history
 plus archive-corruption scenarios, but they are not production PITR evidence.
+W145 adds a bounded weekly+manual soak CI lane (`.github/workflows/soak-ci.yml`,
+default 10m 1k idle + 64 active in a disposable `postgres:18` container); it is
+locally validated only (hosted dispatch pending) and is **not** a 24–72h soak
+replacement.
 
 - Start with the [production-readiness index](docs/production/README.md) and
   [goals/status](docs/production/GOALS.md).
