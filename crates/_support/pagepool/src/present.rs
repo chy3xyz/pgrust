@@ -369,6 +369,7 @@ pub(crate) fn huge_in(at: usize, len: usize) -> Option<bool> {
 }
 
 #[cfg(not(all(target_os = "linux", not(miri))))]
+#[allow(dead_code)] // its only callers are in Linux/THP paths
 pub(crate) fn huge_in(_at: usize, _len: usize) -> Option<bool> {
     None
 }
