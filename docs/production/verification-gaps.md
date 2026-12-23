@@ -1730,9 +1730,21 @@ not changed by W53.
    (disposable `postgres:18` container, default 10m 1k idle + 64 active,
    `soak_ci_report.py` artifacts, report-only thresholds by default; locally
    validated in Docker, hosted dispatch pending) and wires the soak offline
-   tests into `script-dry-runs`; it is not a 24–72h replacement. Live server
-   coverage for backup/restore with PG18 tools, logical subscriber, upgrade,
-   long 24–72h soak, and bench against a built pgrust server remains unwired.
+   tests into `script-dry-runs`; it is not a 24–72h replacement. W139's
+   `w139-soak-24h-clean` 24h run is gap-tainted, not a clean PASS: `pmset -g
+   log` proves host Clamshell Sleep at 02:39:34Z–06:22:43Z (13,389s sleep
+   episode; `max_gap_s=13349 missed_intervals~453`) despite host `caffeinate`
+   (which cannot override lid-close sleep). W169 adds local host-awake
+   preflight/watch/verify-log tooling (`scripts/soak/host_wake_guard.sh` +
+   `host_wake_guard.py`; offline `test_host_wake_guard.sh` wired into
+   `script-dry-runs`) and `docs/runbooks/soak-host-wake-guard.md`; it is a
+   local host guard, not a CI/hosted 24–72h runner. Live server coverage for
+   backup/restore with PG18 tools, logical subscriber, upgrade, long 24–72h
+   soak, and bench against a built pgrust server remains unwired; clean
+   24h/72h evidence needs the owner to keep lid open+AC or manually
+   `sudo pmset -a disablesleep 1` or use a dedicated wake-safe Linux host and
+   rerun with preflight/guard/verify-log all clean (analyzer thresholds
+   unchanged).
 - W129 update: added a test-only, default-off `PGRUST_TEST_CHECKPOINT_HOLD`
   checkpointer hook (`crates/backend/postmaster/checkpointer/src/lib.rs`;
   marker/release handshake at a safe point before normal checkpoint start,
@@ -2009,3 +2021,42 @@ provenance attestations; hosted dry-run/tag release unexecuted. Evidence:
   automatic rejoin, real power-loss/fsync faults, long-duration soak,
   x86_64/release, hosted workflow dispatch, and pgrust promotion/failover
   remains gated/experimental (native PG18 is source of truth).
+
+## W169 host-awake guard / W139 gap root cause update (2026-12-23)
+
+- **W139 Clamshell Sleep root cause:** saved `pmset -g log` capture
+  `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w139-soak/pmset-sleep-wake-2026-12-23.log`
+  records `10:39:34 +0800` (`02:39:34Z`) `Entering DarkWake state due to
+  'Clamshell Sleep'` on AC, `10:39:39 +0800` `Entering Sleep state due to
+  'Clamshell Sleep' ... Using Batt (53%)`, periodic DarkWake/Maintenance
+  Sleep cycles, and `14:22:43 +0800` (`06:22:43Z`) `Wake from Deep Idle ...
+  Using BATT`. Host `caffeinate -dimsu -t 120000` PID 23344 had
+  `PreventSystemSleep`/idle assertions but cannot override clamshell sleep.
+  `host_wake_guard.sh --verify-log` on that capture reports max_sleep_s=13389
+  (3h43m09s), total_sleep_s=13329, clamshell_events=2, wake_events=1,
+  darkwake_events=12 and exits 1; status snapshot
+  `w139-soak/status-gap-check-0635z.txt` reports `max_gap_s=13349
+  missed_intervals~453`. W139 is incomplete/gap-tainted evidence, not a clean
+  24h PASS; analyzer thresholds are unchanged.
+- **W169 tooling:** `scripts/soak/host_wake_guard.sh` (`--check`,
+  `--preflight-file`, `--watch`/`--start`, `--status`, `--verify-log`;
+  `scripts/soak/host_wake_guard.py` helper) checks macOS AC/battery,
+  AppleClamshellState, caffeinate assertions and recent pmset events; Linux
+  sysfs power/lid + systemd-inhibit; monitors wall-clock gaps/lid/power/
+  caffeinate and pmset sleep events; verifies saved pmset or monitor logs with
+  default `--max-sleep-s 0` and any clamshell/incomplete sleep failing.
+  Offline 146-check `scripts/soak/test_host_wake_guard.sh` (PATH shims/fixture
+  including W139 clamshell gap, clean watch, gap/lid/battery/TERM/status) is
+  wired into `verify-all.sh --lane script-dry-runs`; `docs/runbooks/
+  soak-host-wake-guard.md` records the owner/run flow. Local validation
+  evidence is under
+  `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w169-soak-guard/`.
+- **Remaining gap / owner action:** guard does not and cannot prevent
+  clamshell sleep or change host power settings (no sudo/pmset writes). The
+  next clean 24h/72h rerun requires lid open on AC + caffeinate covering
+  hold+margin, owner-run `sudo pmset -a disablesleep 1` (restore after), or a
+  dedicated Linux host/VM configured never to suspend; pass preflight+watch
+  status+both verify-log checks (exit 0) before calling the run clean. Any
+  violation/gap means preserve/collect partial evidence honestly and rerun in
+  a fresh output directory. Bounded hosted soak lane still does not replace
+  24–72h host evidence.

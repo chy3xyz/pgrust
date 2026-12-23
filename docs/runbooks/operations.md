@@ -29,6 +29,9 @@ Owned elsewhere (handoff pointers, not duplicated here):
 - **Replication / failover validation:** `docs/runbooks/replication-failover.md`
   and `scripts/replication/` (W6); pgrust replication/failover paths remain
   **NEEDS-VERIFICATION** and native PostgreSQL 18 stays the source of truth.
+- **Clean 24–72h soak host wake guard:** `docs/runbooks/soak-host-wake-guard.md`
+  and `scripts/soak/host_wake_guard.sh` (W169) for host-awake preflight,
+  watch/guard, and pmset/monitor log verification before/after long soaks.
 - **Release / supply chain:** `docs/release/process.md`,
   `docs/release/supply-chain.md`, `RELEASE_CHECKLIST.md`,
   `scripts/release/build_release.sh`, and `.github/workflows/release.yml`
