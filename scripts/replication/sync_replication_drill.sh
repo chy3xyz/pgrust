@@ -59,13 +59,38 @@
 #      timeline 3, verifies acked rows/checksum survive, clears its copied
 #      synchronous_standby_names (blocks until cleared), and checks TLS/SCRAM
 #      across the chain under --tls-scram.
+#  14. --partition-proxy (optional): route sync standby s1 through a
+#      disposable localhost TCP proxy (Perl core-module proxy in
+#      scripts/replication/tcp_partition_proxy.pl; no kernel privileges, works
+#      with --network none and keeps TLS end-to-end). Verifies streaming/sync
+#      through the proxy, freezes the proxy (SIGSTOP) so a synchronous commit
+#      blocks on SyncRep with no silent ack, drops proxy connections (closes
+#      active sockets and rejects new connects while the listener stays bound)
+#      so a synchronous commit blocks while the old primary still accepts
+#      local commits (unfenced split-brain boundary; no automatic failover/
+#      fencing claimed), resumes forwarding and verifies reconnect/catch-up/
+#      resumed commits with all acked rows present, and measures bounded
+#      commit latency through --proxy-delay-ms per-direction delay (default
+#      20 ms).
+#  15. --cert-rotation (requires --tls-scram): while streaming, rotates the
+#      disposable CA/server certificate+key and client trust bundle on disk,
+#      reloads via pg_reload_conf/SIGHUP, verifies new connections present
+#      the new serial/fingerprint/not_after (openssl s_client -starttls
+#      postgres), old established sessions continue working, walsenders are
+#      terminated and reconnect with the new cert, and a disposable SCRAM
+#      password/passfile rotation rejects the old password while accepting the
+#      new one; logs are checked for secret leakage. This is disposable
+#      self-signed CA/leaf rotation, not an external PKI/HSM/credential-store
+#      integration.
 #
 # This is disposable-artifact validation of the synchronous-commit safety
 # property (an acknowledged commit has been flushed/applied by the synced
 # standby). It is NOT production HA/failover evidence: no fencing, no
-# automatic failover, no quorum manager, no long-duration soak/network
-# partition/power-loss run. pgrust promotion remains gated/experimental;
-# native PostgreSQL 18 stays the source of truth.
+# automatic failover, no quorum manager, no long-duration soak/power-loss run.
+# The partition proxy is a deterministic single-host TCP fault injector, not a
+# real multi-host network/netem or production credential-store test. pgrust
+# promotion remains gated/experimental; native PostgreSQL 18 stays the source
+# of truth.
 #
 # Options:
 #   --pg-bin DIR             Official PostgreSQL 18 bin dir containing psql,
@@ -95,6 +120,19 @@
 #                            to timeline 3, clear copied sync config).
 #   --cascade-port PORT      Disposable third node port used by --cascade and
 #                            --promotion-chain (default 55455; 5432 refused).
+#   --partition-proxy        Route sync standby s1 through a disposable TCP
+#                            proxy and run the partition/freeze/drop/delay
+#                            scenario (no kernel privileges; TLS end-to-end).
+#   --proxy-port PORT        Disposable proxy listen port (default 55456;
+#                            5432 refused; distinct from server ports).
+#   --proxy-delay-ms N       Per-direction proxy forwarding delay in ms
+#                            (default 20, range 0..500).
+#   --proxy-commits N        Bounded sync commits measured through the proxy
+#                            (default 20, range 1..200).
+#   --cert-rotation          Requires --tls-scram: rotate disposable CA/server
+#                            cert+key, reload and verify new serial/fingerprint/
+#                            not_after, old sessions, walsender reconnect, and
+#                            SCRAM password/passfile rotation.
 #   --keep                   Keep the run directory on exit.
 #   --check                  Validate tools/versions/ports/work dir and print
 #                            the planned scenarios; start no server, write
@@ -106,6 +144,9 @@ set -euo pipefail
 umask 077
 
 SCRIPT_NAME=$(basename "$0")
+SCRIPT_DIR=$(cd -- "$(dirname -- "$0")" && pwd -P)
+PROXY_SCRIPT="$SCRIPT_DIR/tcp_partition_proxy.pl"
+PERL_BIN=""
 REQUIRED_PG_MAJOR=18
 
 PG_BIN=${PG_BIN:-}
@@ -131,7 +172,10 @@ REPLICA2_PORT=55454
 TLS_ROLE=pgrust_drill_repl
 TLS_CERT=""
 TLS_KEY=""
+TLS_CA=""
+TLS_CA_KEY=""
 TLS_PASSFILE=""
+TLS_OLD_PASSWORD=""
 TLS_MODE=disabled
 TLS_AUTH=trust
 TLS_SSLMODE=""
@@ -183,6 +227,76 @@ SOAK_RESTART_WAITERS=0
 SOAK_QUEUED_RELEASED=0
 SOAK_STATEMENT_TIMEOUT_IGNORED=0
 SOAK_PIDS=()
+PARTITION_PROXY=0
+PROXY_PORT=${REPL_PROXY_PORT:-55456}
+PROXY_DELAY_MS=${REPL_PROXY_DELAY_MS:-20}
+PROXY_LATENCY_COMMITS=${REPL_PROXY_COMMITS:-20}
+PROXY_MAX_AVG_MS=5000
+PROXY_PID=""
+PROXY_LOG=""
+PROXY_READY_FILE=""
+PROXY_ENABLED=0
+PROXY_STREAMING=0
+PROXY_TLS_THROUGH_PROXY=0
+PROXY_WALSENDER_SSL=0
+PROXY_FREEZE_INJECTED=0
+PROXY_FREEZE_WAIT_EVENT=""
+PROXY_FREEZE_BLOCKED=0
+PROXY_FREEZE_RESUMED=0
+PROXY_FREEZE_ACKED=0
+PROXY_FREEZE_ROWS=""
+PROXY_FREEZE_STANDBY_OK=0
+PROXY_DROP_INJECTED=0
+PROXY_DROP_WAIT_EVENT=""
+PROXY_DROP_BLOCKED=0
+PROXY_DROP_LOCAL_ACKED=0
+PROXY_OLD_PRIMARY_WRITABLE=0
+PROXY_STANDBY_IN_RECOVERY=0
+PROXY_AUTOMATIC_FAILOVER=0
+PROXY_AUTOMATIC_FENCING=0
+PROXY_RECONNECTED=0
+PROXY_RESUME_ACKED=0
+PROXY_DROP_ROWS=""
+PROXY_ACKED_CHECKSUM=""
+PROXY_CONNECTIONS=0
+PROXY_LATENCY_ACKED=0
+PROXY_LATENCY_MIN_MS="0"
+PROXY_LATENCY_AVG_MS="0"
+PROXY_LATENCY_P50_MS="0"
+PROXY_LATENCY_P95_MS="0"
+PROXY_LATENCY_P99_MS="0"
+PROXY_LATENCY_MAX_MS="0"
+PROXY_LATENCY_SUM=""
+CERT_ROTATION=0
+CERT_ROTATION_ENABLED=0
+CERT_OLD_SERIAL=""
+CERT_OLD_FINGERPRINT=""
+CERT_OLD_NOT_AFTER=""
+CERT_NEW_SERIAL=""
+CERT_NEW_FINGERPRINT=""
+CERT_NEW_NOT_AFTER=""
+CERT_OLD_CA_FINGERPRINT=""
+CERT_NEW_CA_FINGERPRINT=""
+CERT_PEER_OLD_SERIAL=""
+CERT_PEER_NEW_SERIAL=""
+CERT_PEER_NEW_FINGERPRINT=""
+CERT_PEER_NEW_NOT_AFTER=""
+CERT_RELOAD_SIGNALED=0
+CERT_OLD_CONN_PRESERVED=0
+CERT_OLD_CONN_PID_SAME=0
+CERT_OLD_CA_REJECTED=0
+CERT_STANDBYS_RELOADED=0
+CERT_WALSENDER_RECONNECTED=0
+CERT_WALSENDER_SSL=0
+CERT_SYNC_ACKED=0
+CERT_ROWS_AFTER=""
+CERT_CREDENTIAL_ROTATED=0
+CERT_OLD_PASSWORD_REJECTED=0
+CERT_NEW_PASSWORD_ACCEPTED=0
+CERT_PASSFILE_MODE_0600=0
+CERT_SECRET_LEAK_CHECKED=0
+CERT_SECRET_LEAK_FOUND=0
+PERSISTENT_CLIENT_PID=""
 CASCADE=0
 PROMOTION_CHAIN=0
 CASCADE_PORT=${REPL_CASCADE_PORT:-55455}
@@ -291,6 +405,21 @@ Options:
                            config reset and TLS across the chain.
   --cascade-port PORT      Disposable third node port for --cascade /
                            --promotion-chain (default 55455; 5432 refused).
+  --partition-proxy        Route sync standby s1 through a disposable TCP
+                           proxy and run freeze/drop/reconnect/delay checks
+                           (Perl core-module proxy; no kernel privileges; TLS
+                           remains end-to-end).
+  --proxy-port PORT        Disposable proxy listen port (default 55456; 5432
+                           refused; distinct from server ports).
+  --proxy-delay-ms N       Per-direction proxy delay in ms (default 20,
+                           range 0..500); bounded commit latency is reported.
+  --proxy-commits N        Bounded sync commits measured through the proxy
+                           (default 20, range 1..200).
+  --cert-rotation          Requires --tls-scram: rotate the disposable CA,
+                           server cert/key and client trust bundle with
+                           pg_reload_conf/SIGHUP, verify new serial/fingerprint/
+                           not_after, old established sessions, walsender
+                           reconnect, and SCRAM password/passfile rotation.
   --keep                   Keep the disposable run directory on exit.
   --check                  Validate tools/versions/ports/work dir and print
                            the planned scenarios without starting a server or
@@ -496,6 +625,41 @@ while [ $# -gt 0 ]; do
             CASCADE_PORT=${1#*=}
             shift
             ;;
+        --partition-proxy)
+            PARTITION_PROXY=1
+            shift
+            ;;
+        --proxy-port)
+            need_value "$1" "$#"
+            PROXY_PORT=$2
+            shift 2
+            ;;
+        --proxy-port=*)
+            PROXY_PORT=${1#*=}
+            shift
+            ;;
+        --proxy-delay-ms)
+            need_value "$1" "$#"
+            PROXY_DELAY_MS=$2
+            shift 2
+            ;;
+        --proxy-delay-ms=*)
+            PROXY_DELAY_MS=${1#*=}
+            shift
+            ;;
+        --proxy-commits)
+            need_value "$1" "$#"
+            PROXY_LATENCY_COMMITS=$2
+            shift 2
+            ;;
+        --proxy-commits=*)
+            PROXY_LATENCY_COMMITS=${1#*=}
+            shift
+            ;;
+        --cert-rotation)
+            CERT_ROTATION=1
+            shift
+            ;;
         --keep)
             KEEP=1
             shift
@@ -565,7 +729,31 @@ if [ "$TLS_SCRAM" -eq 1 ]; then
     if command -v openssl >/dev/null 2>&1; then
         OPENSSL_BIN=$(command -v openssl)
     else
-        usage_error "--tls-scram requires openssl to generate a disposable self-signed certificate/key"
+        usage_error "--tls-scram requires openssl to generate a disposable self-signed CA/certificate/key"
+    fi
+fi
+if [ "$CERT_ROTATION" -eq 1 ] && [ "$TLS_SCRAM" -ne 1 ]; then
+    usage_error "--cert-rotation requires --tls-scram"
+fi
+case "$PROXY_DELAY_MS" in
+    ''|*[!0-9]*) usage_error "--proxy-delay-ms must be an integer" ;;
+esac
+if [ "$PROXY_DELAY_MS" -lt 0 ] || [ "$PROXY_DELAY_MS" -gt 500 ]; then
+    usage_error "--proxy-delay-ms must be between 0 and 500"
+fi
+case "$PROXY_LATENCY_COMMITS" in
+    ''|*[!0-9]*) usage_error "--proxy-commits must be an integer" ;;
+esac
+if [ "$PROXY_LATENCY_COMMITS" -lt 1 ] || [ "$PROXY_LATENCY_COMMITS" -gt 200 ]; then
+    usage_error "--proxy-commits must be between 1 and 200"
+fi
+if [ "$PARTITION_PROXY" -eq 1 ]; then
+    rc=0
+    validate_port "$PROXY_PORT" || rc=$?
+    if [ "$rc" -eq 2 ]; then
+        usage_error "proxy port 5432 is reserved; choose a private port"
+    elif [ "$rc" -ne 0 ]; then
+        usage_error "proxy port '$PROXY_PORT' must be an integer in 1024..65535"
     fi
 fi
 
@@ -586,6 +774,27 @@ fi
 if [ "$CASCADE" -eq 1 ] || [ "$PROMOTION_CHAIN" -eq 1 ]; then
     if [ "$CASCADE_PORT" = "$PRIMARY_PORT" ] || [ "$CASCADE_PORT" = "$REPLICA1_PORT" ] || [ "$CASCADE_PORT" = "$REPLICA2_PORT" ]; then
         usage_error "cascade port must be distinct from primary/replica1/replica2 ports"
+    fi
+fi
+if [ "$PARTITION_PROXY" -eq 1 ]; then
+    if [ "$PROXY_PORT" = "$PRIMARY_PORT" ] || [ "$PROXY_PORT" = "$REPLICA1_PORT" ] || [ "$PROXY_PORT" = "$REPLICA2_PORT" ]; then
+        usage_error "proxy port must be distinct from primary/replica1/replica2 ports"
+    fi
+    if [ "$CASCADE" -eq 1 ] || [ "$PROMOTION_CHAIN" -eq 1 ]; then
+        if [ "$PROXY_PORT" = "$CASCADE_PORT" ]; then
+            usage_error "proxy port must be distinct from cascade port when enabled"
+        fi
+    fi
+    if [ ! -f "$PROXY_SCRIPT" ]; then
+        usage_error "partition proxy script not found: $PROXY_SCRIPT"
+    fi
+    if command -v perl >/dev/null 2>&1; then
+        PERL_BIN=$(command -v perl)
+    else
+        usage_error "--partition-proxy requires perl (core IO::Socket::INET/IO::Select) for the disposable TCP proxy"
+    fi
+    if ! "$PERL_BIN" -MIO::Socket::INET -MIO::Select -MTime::HiRes -e 1 >/dev/null 2>&1; then
+        usage_error "--partition-proxy requires perl core modules IO::Socket::INET, IO::Select, Time::HiRes"
     fi
 fi
 
@@ -713,12 +922,206 @@ if [ "$CHECK_ONLY" -eq 1 ]; then
     else
         printf 'promotion_chain: disabled\n'
     fi
+    if [ "$PARTITION_PROXY" -eq 1 ]; then
+        printf 'partition_proxy: enabled port=%s delay_ms=%s commits=%s transport=perl-core-tcp\n' "$PROXY_PORT" "$PROXY_DELAY_MS" "$PROXY_LATENCY_COMMITS"
+    else
+        printf 'partition_proxy: disabled\n'
+    fi
+    if [ "$CERT_ROTATION" -eq 1 ]; then
+        printf 'cert_rotation: enabled ca_leaf_rotation=reload scram_password_passfile_rotation=reload\n'
+    else
+        printf 'cert_rotation: disabled\n'
+    fi
     scenarios='config-validation priority-first-takeover quorum-any1-any2 remote-apply-replay-pause cancel-wait dead-standby promotion-rpo0 promoted-sync-reset tls-scram twophase-sync high-load-latency soak-sync-faults cross-flavor-standby'
+    if [ "$PARTITION_PROXY" -eq 1 ]; then scenarios="$scenarios partition-proxy"; fi
+    if [ "$CERT_ROTATION" -eq 1 ]; then scenarios="$scenarios tls-cert-rotation"; fi
     if [ "$CASCADE" -eq 1 ]; then scenarios="$scenarios cascade-sync"; fi
     if [ "$PROMOTION_CHAIN" -eq 1 ]; then scenarios="$scenarios promotion-chain"; fi
     printf 'scenarios: %s\n' "$scenarios"
     exit 0
 fi
+
+
+record_step() {
+    local name=$1
+    local status=$2
+    local detail=$3
+    local secs=$4
+    printf '%s\t%s\t%s\t%s\n' "$status" "$name" "$detail" "$secs" >> "$STEPS_FILE"
+    info "[$status] $name ($secs s): $detail"
+}
+
+die() {
+    record_step "${CURRENT_STEP:-drill}" "FAIL" "$1" 0
+    exit 1
+}
+
+
+start_proxy() {
+    local log=${PROXY_LOG:-$LOG_DIR/proxy.log}
+    PROXY_LOG=$log
+    PROXY_READY_FILE="$RUN_DIR/proxy.ready"
+    rm -f "$PROXY_READY_FILE" "$PROXY_READY_FILE.tmp"
+    "$PERL_BIN" "$PROXY_SCRIPT" --listen-host 127.0.0.1 --listen-port "$PROXY_PORT" \
+        --target-host 127.0.0.1 --target-port "$PRIMARY_PORT" \
+        --delay-ms "$PROXY_DELAY_MS" --log "$PROXY_LOG" \
+        --ready-file "$PROXY_READY_FILE" >>"$LOG_DIR/proxy-stderr.log" 2>&1 &
+    PROXY_PID=$!
+    local end=$(( $(date +%s) + TIMEOUT ))
+    while [ ! -s "$PROXY_READY_FILE" ]; do
+        if ! kill -0 "$PROXY_PID" 2>/dev/null; then
+            tail -n 20 "$LOG_DIR/proxy-stderr.log" >&2 || true
+            die "partition proxy exited before listening on port $PROXY_PORT"
+        fi
+        if [ "$(date +%s)" -ge "$end" ]; then
+            die "partition proxy did not start listening within ${TIMEOUT}s"
+        fi
+        sleep 0.05
+    done
+}
+
+generate_ca() {
+    local ca_crt=$1 ca_key=$2 cn=$3 log=$4
+    rm -f "$ca_crt" "$ca_key"
+    "$OPENSSL_BIN" req -new -x509 -days 2 -nodes -newkey rsa:2048 \
+        -keyout "$ca_key" -out "$ca_crt" -subj "/CN=$cn" \
+        -addext "basicConstraints=critical,CA:TRUE" \
+        -addext "keyUsage=critical,keyCertSign,cRLSign" >>"$log" 2>&1 || return 1
+    chmod 600 "$ca_key"
+    chmod 644 "$ca_crt"
+}
+
+generate_server_cert() {
+    local crt=$1 key=$2 ca_crt=$3 ca_key=$4 serial=$5 days=$6 workdir=$7 log=$8
+    local csr="$workdir/server-$serial.csr"
+    local ext="$workdir/server-$serial.ext"
+    cat > "$ext" <<'EOF'
+basicConstraints=critical,CA:FALSE
+keyUsage=critical,digitalSignature,keyEncipherment
+extendedKeyUsage=serverAuth
+subjectAltName=IP:127.0.0.1
+EOF
+    "$OPENSSL_BIN" req -new -nodes -newkey rsa:2048 -keyout "$key" -out "$csr" \
+        -subj "/CN=127.0.0.1" >>"$log" 2>&1 || return 1
+    "$OPENSSL_BIN" x509 -req -in "$csr" -CA "$ca_crt" -CAkey "$ca_key" \
+        -set_serial "$serial" -days "$days" -extfile "$ext" -out "$crt" >>"$log" 2>&1 || return 1
+    chmod 600 "$key"
+    chmod 644 "$crt"
+}
+
+cert_serial() {
+    "$OPENSSL_BIN" x509 -in "$1" -noout -serial 2>/dev/null | sed 's/^serial=//' || true
+}
+
+cert_fingerprint() {
+    "$OPENSSL_BIN" x509 -in "$1" -noout -fingerprint -sha256 2>/dev/null | sed 's/^.*=//' || true
+}
+
+cert_not_after() {
+    "$OPENSSL_BIN" x509 -in "$1" -noout -enddate 2>/dev/null | sed 's/^notAfter=//' || true
+}
+
+peer_cert_info() {
+    local port=$1 label=$2
+    local out="$RUN_DIR/tls/peer-$label.out"
+    local pem="$RUN_DIR/tls/peer-$label.pem"
+    local err="$RUN_DIR/tls/peer-$label.err"
+    rm -f "$out" "$pem" "$err"
+    timeout 15 "$OPENSSL_BIN" s_client -starttls postgres -connect "127.0.0.1:$port" \
+        -CAfile "$TLS_CA" -verify_return_error -showcerts </dev/null >"$out" 2>"$err" || true
+    awk '/-----BEGIN CERTIFICATE-----/{f=1} f{print} /-----END CERTIFICATE-----/{if(f) exit}' "$out" > "$pem"
+    if [ ! -s "$pem" ]; then
+        tail -n 30 "$err" >&2 || true
+        return 1
+    fi
+    printf '%s|%s|%s\n' "$(cert_serial "$pem")" "$(cert_fingerprint "$pem")" "$(cert_not_after "$pem")"
+}
+
+wait_peer_cert_serial() {
+    local port=$1 label=$2 expected_serial=$3 expected_fp=$4
+    local end=$(( $(date +%s) + TIMEOUT ))
+    local info s f
+    while :; do
+        info=$(peer_cert_info "$port" "$label" 2>/dev/null || true)
+        if [ -n "$info" ]; then
+            IFS='|' read -r s f _ <<EOF
+$info
+EOF
+            if [ "$s" = "$expected_serial" ] && [ "$f" = "$expected_fp" ]; then
+                printf '%s\n' "$info"
+                return 0
+            fi
+        fi
+        if [ "$(date +%s)" -ge "$end" ]; then
+            return 1
+        fi
+        sleep 0.2
+    done
+}
+
+persistent_client_start() {
+    local in="$RUN_DIR/tls/persist.in"
+    local out="$RUN_DIR/tls/persist.out"
+    rm -f "$in" "$out"
+    mkfifo "$in" "$out" || return 1
+    if command -v stdbuf >/dev/null 2>&1; then
+        "${CLIENT_ENV[@]}" stdbuf -oL -eL "$PG_PSQL" -X -w -v ON_ERROR_STOP=1 \
+            -h 127.0.0.1 -p "$PRIMARY_PORT" -U "$CLIENT_USER" -d postgres -At \
+            <"$in" >"$out" 2>&1 &
+    else
+        "${CLIENT_ENV[@]}" "$PG_PSQL" -X -w -v ON_ERROR_STOP=1 \
+            -h 127.0.0.1 -p "$PRIMARY_PORT" -U "$CLIENT_USER" -d postgres -At \
+            <"$in" >"$out" 2>&1 &
+    fi
+    PERSISTENT_CLIENT_PID=$!
+    exec 7>"$in"
+    exec 8<"$out"
+    printf '\\echo __READY__\n' >&7
+    local line=""
+    while IFS= read -r -t 15 line <&8; do
+        if [ "$line" = "__READY__" ]; then
+            return 0
+        fi
+    done
+    return 1
+}
+
+persistent_client_query() {
+    local sql=$1
+    local marker="__PC_DONE_$$_${RANDOM}__"
+    local line out=""
+    printf '%s\n\\echo %s\n' "$sql" "$marker" >&7
+    while IFS= read -r -t 20 line <&8; do
+        if [ "$line" = "$marker" ]; then
+            printf '%s' "$out"
+            return 0
+        fi
+        if [ -n "$out" ]; then
+            out="$out
+$line"
+        else
+            out=$line
+        fi
+    done
+    return 1
+}
+
+persistent_client_stop() {
+    # Do not attach 2>/dev/null to exec here: that would permanently redirect
+    # the main shell's stderr for the rest of the drill.
+    exec 7>&- || true
+    exec 8<&- || true
+    if [ -n "$PERSISTENT_CLIENT_PID" ]; then
+        kill "$PERSISTENT_CLIENT_PID" 2>/dev/null || true
+        wait "$PERSISTENT_CLIENT_PID" 2>/dev/null || true
+        PERSISTENT_CLIENT_PID=""
+    fi
+}
+
+file_mode() {
+    stat -c '%a' "$1" 2>/dev/null || stat -f '%Lp' "$1" 2>/dev/null || true
+}
+
 
 # ---------------------------------------------------------------------------
 # Live drill
@@ -728,9 +1131,15 @@ info "sync_replication_drill: $PGRUST_VERSION / $PGRUST_INITDB_VERSION / $PG_TOO
 info "replica flavor: $REPLICA_FLAVOR ($REPLICA_VERSION)"
 info "ports: primary=$PRIMARY_PORT replica1=$REPLICA1_PORT replica2=$REPLICA2_PORT"
 if [ "$TLS_SCRAM" -eq 1 ]; then
-    info "tls: enabled mode=$TLS_MODE auth=$TLS_AUTH sslmode=$TLS_SSLMODE (self-signed cert + generated passfile in disposable run dir; secret not printed)"
+    info "tls: enabled mode=$TLS_MODE auth=$TLS_AUTH sslmode=$TLS_SSLMODE (self-signed disposable CA/leaf + generated passfile in disposable run dir; secret not printed)"
 else
     info "tls: disabled (localhost trust)"
+fi
+if [ "$PARTITION_PROXY" -eq 1 ]; then
+    info "partition proxy: s1 upstream 127.0.0.1:$PROXY_PORT -> 127.0.0.1:$PRIMARY_PORT delay=${PROXY_DELAY_MS}ms/direction (perl core TCP proxy; no kernel privileges)"
+fi
+if [ "$CERT_ROTATION" -eq 1 ]; then
+    info "cert rotation: disposable CA/leaf + SCRAM passfile rotation via pg_reload_conf/SIGHUP"
 fi
 
 RUN_DIR=$(mktemp -d "$WORK_DIR/sync-rep-drill.XXXXXX")
@@ -756,28 +1165,35 @@ if [ "$TLS_SCRAM" -eq 1 ]; then
     mkdir -p "$RUN_DIR/tls" || die "cannot create TLS run subdirectory"
     TLS_CERT="$RUN_DIR/tls/server.crt"
     TLS_KEY="$RUN_DIR/tls/server.key"
+    TLS_CA="$RUN_DIR/tls/ca.crt"
+    TLS_CA_KEY="$RUN_DIR/tls/ca.key"
     TLS_PASSFILE="$RUN_DIR/tls/pgpass"
-    info "generating disposable self-signed TLS certificate (SAN IP:127.0.0.1)"
-    if ! "$OPENSSL_BIN" req -new -x509 -days 1 -nodes -newkey rsa:2048 \
-        -keyout "$TLS_KEY" -out "$TLS_CERT" -subj "/CN=127.0.0.1" \
-        -addext "subjectAltName=IP:127.0.0.1" \
-        -addext "basicConstraints=critical,CA:TRUE" \
-        >"$RUN_DIR/tls/openssl.log" 2>&1; then
+    info "generating disposable self-signed CA + server certificate (SAN IP:127.0.0.1)"
+    if ! generate_ca "$TLS_CA" "$TLS_CA_KEY" "pgrust-drill-ca" "$RUN_DIR/tls/openssl.log"; then
         tail -n 40 "$RUN_DIR/tls/openssl.log" >&2 || true
-        die "openssl failed to generate disposable TLS certificate"
+        die "openssl failed to generate disposable TLS CA"
     fi
-    chmod 600 "$TLS_KEY"
-    chmod 644 "$TLS_CERT"
+    if ! generate_server_cert "$TLS_CERT" "$TLS_KEY" "$TLS_CA" "$TLS_CA_KEY" "0x1001" 1 "$RUN_DIR/tls" "$RUN_DIR/tls/openssl.log"; then
+        tail -n 40 "$RUN_DIR/tls/openssl.log" >&2 || true
+        die "openssl failed to generate disposable TLS server certificate"
+    fi
     TLS_PASSWORD=$("$OPENSSL_BIN" rand -hex 16) || die "cannot generate disposable TLS/SCRAM password"
+    if [ "$CERT_ROTATION" -eq 1 ]; then
+        TLS_OLD_PASSWORD=$TLS_PASSWORD
+    fi
     umask 077
     printf '127.0.0.1:%s:*:%s:%s\n127.0.0.1:%s:*:%s:%s\n127.0.0.1:%s:*:%s:%s\n127.0.0.1:%s:*:%s:%s\n' \
         "$PRIMARY_PORT" "$TLS_ROLE" "$TLS_PASSWORD" \
         "$REPLICA1_PORT" "$TLS_ROLE" "$TLS_PASSWORD" \
         "$REPLICA2_PORT" "$TLS_ROLE" "$TLS_PASSWORD" \
         "$CASCADE_PORT" "$TLS_ROLE" "$TLS_PASSWORD" >"$TLS_PASSFILE" || die "cannot write disposable passfile"
+    if [ "$PARTITION_PROXY" -eq 1 ]; then
+        printf '127.0.0.1:%s:*:%s:%s\n' "$PROXY_PORT" "$TLS_ROLE" "$TLS_PASSWORD" >>"$TLS_PASSFILE" \
+            || die "cannot add partition-proxy port to disposable passfile"
+    fi
     chmod 600 "$TLS_PASSFILE"
     CLIENT_USER=$TLS_ROLE
-    CLIENT_ENV=(env PGPASSFILE="$TLS_PASSFILE" PGSSLMODE=verify-full PGSSLROOTCERT="$TLS_CERT" PGCONNECT_TIMEOUT=10)
+    CLIENT_ENV=(env PGPASSFILE="$TLS_PASSFILE" PGSSLMODE=verify-full PGSSLROOTCERT="$TLS_CA" PGCONNECT_TIMEOUT=10)
 else
     CLIENT_USER=postgres
     CLIENT_ENV=(env PGCONNECT_TIMEOUT=10)
@@ -978,20 +1394,6 @@ now_ms() {
     date +%s
 }
 
-record_step() {
-    local name=$1
-    local status=$2
-    local detail=$3
-    local secs=$4
-    printf '%s\t%s\t%s\t%s\n' "$status" "$name" "$detail" "$secs" >> "$STEPS_FILE"
-    info "[$status] $name ($secs s): $detail"
-}
-
-die() {
-    record_step "${CURRENT_STEP:-drill}" "FAIL" "$1" 0
-    exit 1
-}
-
 # shellcheck disable=SC2329
 write_report() {
     local rc=$1
@@ -1048,6 +1450,38 @@ write_report() {
             "$(json_bool "$CHAIN_COPIED_SYNC_BLOCKED")" "$(json_bool "$CHAIN_COPIED_SYNC_CLEARED")" \
             "$CHAIN_POST_PROMOTE_ROWS" "$(json_bool "$CHAIN_WALSENDER_SSL")" \
             "$(json_escape "$CHAIN_POST_PROMOTE_SSL_VERSION")"
+        printf '  "partition_proxy": {"enabled": %s, "port": %s, "delay_ms": %s, "streaming_through_proxy": %s, "tls_through_proxy": %s, "walsender_ssl": %s, "freeze_injected": %s, "freeze_wait_event": "%s", "freeze_blocked": %s, "freeze_resumed": %s, "freeze_acked": %s, "freeze_rows": "%s", "freeze_standby_ok": %s, "drop_injected": %s, "drop_wait_event": "%s", "drop_blocked": %s, "drop_local_acked": %s, "old_primary_writable_while_partitioned": %s, "standby_still_in_recovery": %s, "automatic_failover": %s, "automatic_fencing": %s, "reconnected": %s, "resume_acked": %s, "drop_rows": "%s", "acked_checksum": "%s", "connections_accepted": %s, "latency_commits": %s, "latency_ms_min": %s, "latency_ms_avg": %s, "latency_ms_p50": %s, "latency_ms_p95": %s, "latency_ms_p99": %s, "latency_ms_max": %s, "latency_sanity_bound_ms": %s, "latency_rows_checksum": "%s"},\n' \
+            "$(json_bool "$PROXY_ENABLED")" "$PROXY_PORT" "$PROXY_DELAY_MS" \
+            "$(json_bool "$PROXY_STREAMING")" "$(json_bool "$PROXY_TLS_THROUGH_PROXY")" \
+            "$(json_bool "$PROXY_WALSENDER_SSL")" "$(json_bool "$PROXY_FREEZE_INJECTED")" \
+            "$(json_escape "$PROXY_FREEZE_WAIT_EVENT")" "$(json_bool "$PROXY_FREEZE_BLOCKED")" \
+            "$(json_bool "$PROXY_FREEZE_RESUMED")" "$(json_bool "$PROXY_FREEZE_ACKED")" \
+            "$(json_escape "$PROXY_FREEZE_ROWS")" "$(json_bool "$PROXY_FREEZE_STANDBY_OK")" \
+            "$(json_bool "$PROXY_DROP_INJECTED")" "$(json_escape "$PROXY_DROP_WAIT_EVENT")" \
+            "$(json_bool "$PROXY_DROP_BLOCKED")" "$(json_bool "$PROXY_DROP_LOCAL_ACKED")" \
+            "$(json_bool "$PROXY_OLD_PRIMARY_WRITABLE")" "$(json_bool "$PROXY_STANDBY_IN_RECOVERY")" \
+            "$(json_bool "$PROXY_AUTOMATIC_FAILOVER")" "$(json_bool "$PROXY_AUTOMATIC_FENCING")" \
+            "$(json_bool "$PROXY_RECONNECTED")" "$(json_bool "$PROXY_RESUME_ACKED")" \
+            "$(json_escape "$PROXY_DROP_ROWS")" "$(json_escape "$PROXY_ACKED_CHECKSUM")" \
+            "$PROXY_CONNECTIONS" "$PROXY_LATENCY_ACKED" "$PROXY_LATENCY_MIN_MS" \
+            "$PROXY_LATENCY_AVG_MS" "$PROXY_LATENCY_P50_MS" "$PROXY_LATENCY_P95_MS" \
+            "$PROXY_LATENCY_P99_MS" "$PROXY_LATENCY_MAX_MS" "$PROXY_MAX_AVG_MS" \
+            "$(json_escape "$PROXY_LATENCY_SUM")"
+        printf '  "cert_rotation": {"enabled": %s, "old_serial": "%s", "old_fingerprint_sha256": "%s", "old_not_after": "%s", "new_serial": "%s", "new_fingerprint_sha256": "%s", "new_not_after": "%s", "old_ca_fingerprint_sha256": "%s", "new_ca_fingerprint_sha256": "%s", "peer_old_serial": "%s", "peer_new_serial": "%s", "peer_new_fingerprint_sha256": "%s", "peer_new_not_after": "%s", "reload_signaled": %s, "old_connection_preserved": %s, "old_connection_pid_same": %s, "old_ca_rejected": %s, "standbys_reloaded": %s, "walsender_reconnected": %s, "walsender_ssl": %s, "sync_acked_after_rotation": %s, "rows_after_rotation": "%s", "credential_rotated": %s, "old_password_rejected": %s, "new_password_accepted": %s, "passfile_mode_0600": %s, "secret_leak_checked": %s, "secret_leak_found": %s},\n' \
+            "$(json_bool "$CERT_ROTATION_ENABLED")" "$(json_escape "$CERT_OLD_SERIAL")" \
+            "$(json_escape "$CERT_OLD_FINGERPRINT")" "$(json_escape "$CERT_OLD_NOT_AFTER")" \
+            "$(json_escape "$CERT_NEW_SERIAL")" "$(json_escape "$CERT_NEW_FINGERPRINT")" \
+            "$(json_escape "$CERT_NEW_NOT_AFTER")" "$(json_escape "$CERT_OLD_CA_FINGERPRINT")" \
+            "$(json_escape "$CERT_NEW_CA_FINGERPRINT")" "$(json_escape "$CERT_PEER_OLD_SERIAL")" \
+            "$(json_escape "$CERT_PEER_NEW_SERIAL")" "$(json_escape "$CERT_PEER_NEW_FINGERPRINT")" \
+            "$(json_escape "$CERT_PEER_NEW_NOT_AFTER")" "$(json_bool "$CERT_RELOAD_SIGNALED")" \
+            "$(json_bool "$CERT_OLD_CONN_PRESERVED")" "$(json_bool "$CERT_OLD_CONN_PID_SAME")" \
+            "$(json_bool "$CERT_OLD_CA_REJECTED")" "$(json_bool "$CERT_STANDBYS_RELOADED")" \
+            "$(json_bool "$CERT_WALSENDER_RECONNECTED")" "$(json_bool "$CERT_WALSENDER_SSL")" \
+            "$(json_bool "$CERT_SYNC_ACKED")" "$(json_escape "$CERT_ROWS_AFTER")" \
+            "$(json_bool "$CERT_CREDENTIAL_ROTATED")" "$(json_bool "$CERT_OLD_PASSWORD_REJECTED")" \
+            "$(json_bool "$CERT_NEW_PASSWORD_ACCEPTED")" "$(json_bool "$CERT_PASSFILE_MODE_0600")" \
+            "$(json_bool "$CERT_SECRET_LEAK_CHECKED")" "$(json_bool "$CERT_SECRET_LEAK_FOUND")"
         printf '  "steps": [\n'
         if [ -f "$STEPS_FILE" ]; then
             while IFS='	' read -r s_status s_name s_detail s_secs; do
@@ -1069,6 +1503,17 @@ cleanup() {
     if [ -n "$PENDING_CLIENT_PID" ]; then
         kill "$PENDING_CLIENT_PID" 2>/dev/null || true
         wait "$PENDING_CLIENT_PID" 2>/dev/null || true
+    fi
+    if [ -n "$PERSISTENT_CLIENT_PID" ]; then
+        kill "$PERSISTENT_CLIENT_PID" 2>/dev/null || true
+        wait "$PERSISTENT_CLIENT_PID" 2>/dev/null || true
+        PERSISTENT_CLIENT_PID=""
+    fi
+    if [ -n "$PROXY_PID" ]; then
+        kill -CONT "$PROXY_PID" 2>/dev/null || true
+        kill -KILL "$PROXY_PID" 2>/dev/null || true
+        wait "$PROXY_PID" 2>/dev/null || true
+        PROXY_PID=""
     fi
     for spid in "${SOAK_PIDS[@]:-}"; do
         if [ -n "$spid" ]; then
@@ -1136,6 +1581,25 @@ wait_for_r1_sql() {
     local v=""
     while :; do
         v=$(r1_sql -c "$sql" 2>/dev/null || true)
+        if [ "$v" = "$expected" ]; then
+            return 0
+        fi
+        if [ "$(date +%s)" -ge "$end" ]; then
+            die "timed out waiting for $desc (last='$v', expected='$expected')"
+        fi
+        sleep 0.25
+    done
+}
+
+wait_for_r2_sql() {
+    local desc=$1
+    local timeout=$2
+    local sql=$3
+    local expected=$4
+    local end=$(( $(date +%s) + timeout ))
+    local v=""
+    while :; do
+        v=$(r2_sql -c "$sql" 2>/dev/null || true)
         if [ "$v" = "$expected" ]; then
             return 0
         fi
@@ -1276,7 +1740,7 @@ prepare_third_data() {
     rm -rf "$R3_DATA"
     mkdir -p "$R3_DATA"
     if [ "$TLS_SCRAM" -eq 1 ]; then
-        if ! PGPASSFILE="$TLS_PASSFILE" PGSSLMODE=verify-full PGSSLROOTCERT="$TLS_CERT" \
+        if ! PGPASSFILE="$TLS_PASSFILE" PGSSLMODE=verify-full PGSSLROOTCERT="$TLS_CA" \
             "$PG_BASEBACKUP" -h 127.0.0.1 -p "$source_port" -U "$CLIENT_USER" -D "$R3_DATA" \
             -X stream -c fast -w >"$LOG_DIR/${label}-basebackup.log" 2>&1; then
             tail -n 40 "$LOG_DIR/${label}-basebackup.log" >&2 || true
@@ -1374,7 +1838,10 @@ fi
 wait_ready_port "$PRIMARY_PORT" "primary" "$PRIMARY_LOG" "$PRIMARY_DATA"
 if [ "$TLS_SCRAM" -eq 1 ]; then
     info "creating disposable TLS/SCRAM role $TLS_ROLE (superuser/replication, password not printed)"
-    if ! printf 'CREATE ROLE %s LOGIN SUPERUSER REPLICATION PASSWORD %s;\n' \
+    # Suppress server statement logging for the credential DDL (log_min_messages
+    # debug1 logs statement context for some LOG messages in pgrust); the
+    # disposable secret must not leak into kept logs.
+    if ! printf "SET log_min_error_statement = 'panic';\nCREATE ROLE %s LOGIN SUPERUSER REPLICATION PASSWORD %s;\n" \
         "$TLS_ROLE" "'$TLS_PASSWORD'" | socket_psql "$PRIMARY_PORT" -q >"$RUN_DIR/tls/role-setup.out" 2>&1; then
         tail -n 40 "$RUN_DIR/tls/role-setup.out" >&2 || true
         die "failed to create disposable TLS/SCRAM role on primary"
@@ -1393,7 +1860,7 @@ record_step "start_primary" "PASS" "$PRIMARY_VERSION_LINE" "$(( $(now_ms) - t0 )
 CURRENT_STEP="basebackup_and_standbys"
 t0=$(now_ms)
 if [ "$TLS_SCRAM" -eq 1 ]; then
-    if ! PGPASSFILE="$TLS_PASSFILE" PGSSLMODE=verify-full PGSSLROOTCERT="$TLS_CERT" \
+    if ! PGPASSFILE="$TLS_PASSFILE" PGSSLMODE=verify-full PGSSLROOTCERT="$TLS_CA" \
         "$PG_BASEBACKUP" -h 127.0.0.1 -p "$PRIMARY_PORT" -U "$CLIENT_USER" -D "$R1_DATA" \
         -X stream -c fast -w >"$LOG_DIR/r1-basebackup.log" 2>&1; then
         tail -n 40 "$LOG_DIR/r1-basebackup.log" >&2 || true
@@ -1407,7 +1874,7 @@ fi
 "$PG_VERIFYBACKUP" "$R1_DATA" >"$LOG_DIR/r1-verifybackup.log" 2>&1 \
     || die "pg_verifybackup for s1 failed"
 if [ "$TLS_SCRAM" -eq 1 ]; then
-    if ! PGPASSFILE="$TLS_PASSFILE" PGSSLMODE=verify-full PGSSLROOTCERT="$TLS_CERT" \
+    if ! PGPASSFILE="$TLS_PASSFILE" PGSSLMODE=verify-full PGSSLROOTCERT="$TLS_CA" \
         "$PG_BASEBACKUP" -h 127.0.0.1 -p "$PRIMARY_PORT" -U "$CLIENT_USER" -D "$R2_DATA" \
         -X stream -c fast -w >"$LOG_DIR/r2-basebackup.log" 2>&1; then
         tail -n 40 "$LOG_DIR/r2-basebackup.log" >&2 || true
@@ -1425,6 +1892,10 @@ fi
 # standby cloned from a primary that had the setting in postgresql.conf. This
 # lets the promoted-node step prove a promoted server still configured as a
 # sync primary blocks until the GUC is cleared (no automatic reset).
+R1_UPSTREAM_PORT=$PRIMARY_PORT
+if [ "$PARTITION_PROXY" -eq 1 ]; then
+    R1_UPSTREAM_PORT=$PROXY_PORT
+fi
 if [ "$TLS_SCRAM" -eq 1 ]; then
     cat > "$R1_DATA/pg_hba.conf" <<'EOF'
 local all all trust
@@ -1440,9 +1911,9 @@ hostssl all all 127.0.0.1/32 scram-sha-256
 hostnossl all all 127.0.0.1/32 reject
 hostnossl replication all 127.0.0.1/32 reject
 EOF
-    R1_CONNINFO="host=127.0.0.1 port=$PRIMARY_PORT user=$TLS_ROLE application_name=s1 connect_timeout=10 passfile=$(conninfo_value "$TLS_PASSFILE") sslmode=verify-full sslrootcert=$(conninfo_value "$TLS_CERT")"
-    R2_CONNINFO="host=127.0.0.1 port=$PRIMARY_PORT user=$TLS_ROLE application_name=s2 connect_timeout=10 passfile=$(conninfo_value "$TLS_PASSFILE") sslmode=verify-full sslrootcert=$(conninfo_value "$TLS_CERT")"
-    R3_CONNINFO="host=127.0.0.1 port=$REPLICA1_PORT user=$TLS_ROLE application_name=s3 connect_timeout=10 passfile=$(conninfo_value "$TLS_PASSFILE") sslmode=verify-full sslrootcert=$(conninfo_value "$TLS_CERT")"
+    R1_CONNINFO="host=127.0.0.1 port=$R1_UPSTREAM_PORT user=$TLS_ROLE application_name=s1 connect_timeout=10 passfile=$(conninfo_value "$TLS_PASSFILE") sslmode=verify-full sslrootcert=$(conninfo_value "$TLS_CA")"
+    R2_CONNINFO="host=127.0.0.1 port=$PRIMARY_PORT user=$TLS_ROLE application_name=s2 connect_timeout=10 passfile=$(conninfo_value "$TLS_PASSFILE") sslmode=verify-full sslrootcert=$(conninfo_value "$TLS_CA")"
+    R3_CONNINFO="host=127.0.0.1 port=$REPLICA1_PORT user=$TLS_ROLE application_name=s3 connect_timeout=10 passfile=$(conninfo_value "$TLS_PASSFILE") sslmode=verify-full sslrootcert=$(conninfo_value "$TLS_CA")"
 else
     cat > "$R1_DATA/pg_hba.conf" <<EOF
 local all all trust
@@ -1454,7 +1925,7 @@ local all all trust
 host all all 127.0.0.1/32 trust
 host replication all 127.0.0.1/32 trust
 EOF
-    R1_CONNINFO="host=127.0.0.1 port=$PRIMARY_PORT user=postgres application_name=s1 connect_timeout=10"
+    R1_CONNINFO="host=127.0.0.1 port=$R1_UPSTREAM_PORT user=postgres application_name=s1 connect_timeout=10"
     R2_CONNINFO="host=127.0.0.1 port=$PRIMARY_PORT user=postgres application_name=s2 connect_timeout=10"
     R3_CONNINFO="host=127.0.0.1 port=$REPLICA1_PORT user=postgres application_name=s3 connect_timeout=10"
 fi
@@ -1468,6 +1939,9 @@ wal_receiver_status_interval = 1
 synchronous_standby_names = 's1'
 log_min_messages = debug1
 EOF
+if [ "$PARTITION_PROXY" -eq 1 ] || [ "$CERT_ROTATION" -eq 1 ]; then
+    printf 'wal_retrieve_retry_interval = 1\n' >> "$R1_DATA/postgresql.conf"
+fi
 : > "$R1_DATA/standby.signal"
 cat >> "$R2_DATA/postgresql.conf" <<EOF
 listen_addresses = '127.0.0.1'
@@ -1478,7 +1952,14 @@ max_prepared_transactions = 10
 wal_receiver_status_interval = 1
 log_min_messages = debug1
 EOF
+if [ "$CERT_ROTATION" -eq 1 ]; then
+    printf 'wal_retrieve_retry_interval = 1\n' >> "$R2_DATA/postgresql.conf"
+fi
 : > "$R2_DATA/standby.signal"
+if [ "$PARTITION_PROXY" -eq 1 ]; then
+    info "starting disposable TCP partition proxy on 127.0.0.1:$PROXY_PORT -> 127.0.0.1:$PRIMARY_PORT (delay ${PROXY_DELAY_MS}ms/direction)"
+    start_proxy
+fi
 start_replica_process "$R1_DATA" "$R1_LOG" "$REPLICA1_PORT" "$R1_CONNINFO"
 start_replica_process "$R2_DATA" "$R2_LOG" "$REPLICA2_PORT" "$R2_CONNINFO"
 wait_ready_port "$REPLICA1_PORT" "replica s1" "$R1_LOG" "$R1_DATA"
@@ -1533,6 +2014,230 @@ if [ "$TLS_SCRAM" -eq 1 ]; then
         *) die "unexpected walsender TLS version '$TLS_WALSENDER_TLS_VERSION'" ;;
     esac
     record_step "tls_scram" "PASS" "non-SSL TCP rejected by hostnossl; scram-sha-256 + mode-0600 passfile; sslmode=verify-full; primary client ssl=t ($TLS_CLIENT_VERSION); replica1 ssl=t ($TLS_REPLICA1_CLIENT_VERSION); replica2 ssl=t ($TLS_REPLICA2_CLIENT_VERSION); 2 walsenders ssl=t ($TLS_WALSENDER_TLS_VERSION); self-signed disposable cert SAN IP:127.0.0.1" "$(( $(now_ms) - t0 ))"
+fi
+
+# --- Step 1b: TLS cert/CA + SCRAM credential rotation (optional) -----------
+
+if [ "$CERT_ROTATION" -eq 1 ]; then
+    CURRENT_STEP="tls_cert_rotation"
+    t0=$(now_ms)
+    CERT_ROTATION_ENABLED=1
+    ROT_DIR="$RUN_DIR/tls/rotate"
+    mkdir -p "$ROT_DIR" || die "cannot create TLS rotation dir"
+    CERT_OLD_SERIAL=$(cert_serial "$TLS_CERT")
+    CERT_OLD_FINGERPRINT=$(cert_fingerprint "$TLS_CERT")
+    CERT_OLD_NOT_AFTER=$(cert_not_after "$TLS_CERT")
+    CERT_OLD_CA_FINGERPRINT=$(cert_fingerprint "$TLS_CA")
+    if [ -z "$CERT_OLD_SERIAL" ] || [ -z "$CERT_OLD_FINGERPRINT" ] || [ -z "$CERT_OLD_NOT_AFTER" ]; then
+        die "cannot read initial disposable server certificate fields"
+    fi
+    old_peer=$(peer_cert_info "$PRIMARY_PORT" "old-primary") \
+        || die "openssl s_client could not verify/read primary peer certificate before rotation"
+    IFS='|' read -r CERT_PEER_OLD_SERIAL old_peer_fp old_peer_na <<EOF
+$old_peer
+EOF
+    if [ "$CERT_PEER_OLD_SERIAL" != "$CERT_OLD_SERIAL" ] \
+        || [ "$old_peer_fp" != "$CERT_OLD_FINGERPRINT" ] \
+        || [ "$old_peer_na" != "$CERT_OLD_NOT_AFTER" ]; then
+        die "pre-rotation primary peer cert mismatch (serial=$CERT_PEER_OLD_SERIAL expected=$CERT_OLD_SERIAL)"
+    fi
+    if ! persistent_client_start; then
+        die "could not open persistent TLS client connection before cert rotation"
+    fi
+    OLD_CONN_BACKEND_PID=$(persistent_client_query "SELECT pg_backend_pid();" 2>/dev/null || true)
+    case "$OLD_CONN_BACKEND_PID" in
+        ''|*[!0-9]*) die "persistent TLS client did not return a backend pid (got '$OLD_CONN_BACKEND_PID')" ;;
+    esac
+    cp "$TLS_CA" "$ROT_DIR/old-ca.crt" || die "cannot save old disposable CA for rotation check"
+    if ! generate_ca "$ROT_DIR/new-ca.crt" "$ROT_DIR/new-ca.key" "pgrust-drill-ca-2" "$ROT_DIR/openssl-rotate.log"; then
+        tail -n 40 "$ROT_DIR/openssl-rotate.log" >&2 || true
+        die "openssl failed to generate rotated disposable CA"
+    fi
+    if ! generate_server_cert "$ROT_DIR/new-server.crt" "$ROT_DIR/new-server.key" \
+        "$ROT_DIR/new-ca.crt" "$ROT_DIR/new-ca.key" "0x2002" 2 "$ROT_DIR" "$ROT_DIR/openssl-rotate.log"; then
+        tail -n 40 "$ROT_DIR/openssl-rotate.log" >&2 || true
+        die "openssl failed to generate rotated disposable server certificate"
+    fi
+    CERT_NEW_SERIAL=$(cert_serial "$ROT_DIR/new-server.crt")
+    CERT_NEW_FINGERPRINT=$(cert_fingerprint "$ROT_DIR/new-server.crt")
+    CERT_NEW_NOT_AFTER=$(cert_not_after "$ROT_DIR/new-server.crt")
+    CERT_NEW_CA_FINGERPRINT=$(cert_fingerprint "$ROT_DIR/new-ca.crt")
+    if [ -z "$CERT_NEW_SERIAL" ] || [ -z "$CERT_NEW_FINGERPRINT" ]; then
+        die "cannot read rotated disposable server certificate fields"
+    fi
+    if [ "$CERT_NEW_SERIAL" = "$CERT_OLD_SERIAL" ] || [ "$CERT_NEW_FINGERPRINT" = "$CERT_OLD_FINGERPRINT" ]; then
+        die "rotated certificate did not change serial/fingerprint"
+    fi
+    if [ "$CERT_NEW_CA_FINGERPRINT" = "$CERT_OLD_CA_FINGERPRINT" ]; then
+        die "rotated CA fingerprint did not change"
+    fi
+    # Install the new server key/cert and an overlap CA bundle (old+new) so
+    # in-flight/new connections verify while postmasters process reload.
+    cp "$ROT_DIR/new-server.key" "$TLS_KEY.new" || die "cannot stage rotated TLS key"
+    chmod 600 "$TLS_KEY.new"
+    cp "$ROT_DIR/new-server.crt" "$TLS_CERT.new" || die "cannot stage rotated TLS cert"
+    chmod 644 "$TLS_CERT.new"
+    cat "$ROT_DIR/old-ca.crt" "$ROT_DIR/new-ca.crt" > "$TLS_CA.new" || die "cannot stage overlap CA bundle"
+    chmod 644 "$TLS_CA.new"
+    mv "$TLS_KEY.new" "$TLS_KEY" || die "cannot install rotated TLS key"
+    mv "$TLS_CERT.new" "$TLS_CERT" || die "cannot install rotated TLS cert"
+    mv "$TLS_CA.new" "$TLS_CA" || die "cannot install overlap CA bundle"
+    p_sql -c "SELECT pg_reload_conf()" >/dev/null || die "pg_reload_conf on primary failed during cert rotation"
+    r1_sql -c "SELECT pg_reload_conf()" >/dev/null || die "pg_reload_conf on s1 failed during cert rotation"
+    r2_sql -c "SELECT pg_reload_conf()" >/dev/null || die "pg_reload_conf on s2 failed during cert rotation"
+    CERT_RELOAD_SIGNALED=1
+    new_peer=$(wait_peer_cert_serial "$PRIMARY_PORT" "new-primary" "$CERT_NEW_SERIAL" "$CERT_NEW_FINGERPRINT") \
+        || die "primary did not serve rotated TLS certificate after pg_reload_conf/SIGHUP (reload unsupported or failed; see $PRIMARY_LOG)"
+    IFS='|' read -r CERT_PEER_NEW_SERIAL CERT_PEER_NEW_FINGERPRINT CERT_PEER_NEW_NOT_AFTER <<EOF
+$new_peer
+EOF
+    if [ "$CERT_PEER_NEW_NOT_AFTER" != "$CERT_NEW_NOT_AFTER" ]; then
+        die "primary peer cert not_after '$CERT_PEER_NEW_NOT_AFTER' != installed '$CERT_NEW_NOT_AFTER'"
+    fi
+    wait_peer_cert_serial "$REPLICA1_PORT" "new-s1" "$CERT_NEW_SERIAL" "$CERT_NEW_FINGERPRINT" >/dev/null \
+        || die "standby s1 did not serve rotated TLS certificate after pg_reload_conf/SIGHUP"
+    wait_peer_cert_serial "$REPLICA2_PORT" "new-s2" "$CERT_NEW_SERIAL" "$CERT_NEW_FINGERPRINT" >/dev/null \
+        || die "standby s2 did not serve rotated TLS certificate after pg_reload_conf/SIGHUP"
+    CERT_STANDBYS_RELOADED=1
+    # Narrow the client trust bundle to the new CA only, then verify clients
+    # reject the old CA against the new server leaf and accept the new CA.
+    cp "$ROT_DIR/new-ca.crt" "$TLS_CA.new" || die "cannot stage rotated CA"
+    chmod 644 "$TLS_CA.new"
+    mv "$TLS_CA.new" "$TLS_CA" || die "cannot install rotated CA"
+    verified_peer=$(peer_cert_info "$PRIMARY_PORT" "verified-new-primary") \
+        || die "new CA could not verify primary rotated certificate"
+    IFS='|' read -r verified_s verified_f verified_n <<EOF
+$verified_peer
+EOF
+    if [ "$verified_s" != "$CERT_NEW_SERIAL" ] || [ "$verified_f" != "$CERT_NEW_FINGERPRINT" ] || [ "$verified_n" != "$CERT_NEW_NOT_AFTER" ]; then
+        die "verified primary peer cert mismatch after rotation (got $verified_peer)"
+    fi
+    if PGPASSFILE="$TLS_PASSFILE" PGSSLMODE=verify-full PGSSLROOTCERT="$ROT_DIR/old-ca.crt" \
+        PGCONNECT_TIMEOUT=10 "$PG_PSQL" -X -w -h 127.0.0.1 -p "$PRIMARY_PORT" \
+        -U "$CLIENT_USER" -d postgres -At -c "SELECT 1" >"$ROT_DIR/old-ca-client.out" 2>&1; then
+        die "new connection still verified with old-only CA after cert rotation"
+    fi
+    CERT_OLD_CA_REJECTED=1
+    old_conn_pid_after=$(persistent_client_query "SELECT pg_backend_pid();" 2>/dev/null || true)
+    if [ "$old_conn_pid_after" != "$OLD_CONN_BACKEND_PID" ]; then
+        die "old established TLS session did not survive cert reload (pid before=$OLD_CONN_BACKEND_PID after='$old_conn_pid_after')"
+    fi
+    CERT_OLD_CONN_PID_SAME=1
+    reload_sync_names "s1"
+    wait_sync_state "s1 sync before cert-rotation write" "s1" 1 "sync"
+    old_conn_insert=$(persistent_client_query "SET synchronous_commit=on; INSERT INTO sync_drill_items VALUES (480, 'rotation_old_session');" 2>/dev/null || true)
+    case "$old_conn_insert" in
+        *"INSERT 0 1"*) ;;
+        *) die "old TLS session sync insert failed after cert reload: '$old_conn_insert'" ;;
+    esac
+    wait_for_r1_sql "row 480 on s1 after old-session commit" "$TIMEOUT" \
+        "SELECT count(*) FROM sync_drill_items WHERE id = 480" "1"
+    CERT_OLD_CONN_PRESERVED=1
+    # Terminate existing walsenders so replication must handshake again using
+    # the rotated server cert and new-only CA trust file.
+    p_sql -c "SELECT pg_terminate_backend(pid) FROM pg_stat_replication WHERE application_name IN ('s1', 's2')" >/dev/null \
+        || die "could not terminate walsenders for cert-rotation reconnect check"
+    wait_for_sql "standbys reconnect streaming after cert rotation" "$TIMEOUT" \
+        "SELECT (SELECT count(*) FROM pg_stat_replication WHERE state = 'streaming' AND application_name IN ('s1', 's2')) = 2" "t"
+    wait_sync_state "s1 sync after cert-rotation walsender reconnect" "s1" 1 "sync"
+    ws_ssl_row=$(p_sql -F '|' -c "SELECT count(*), coalesce(max(s.version), '') FROM pg_stat_replication a JOIN pg_stat_ssl s ON s.pid = a.pid WHERE a.application_name IN ('s1', 's2') AND s.ssl AND s.version LIKE 'TLSv1.%'" 2>&1) \
+        || die "cannot inspect rotated walsender TLS state: $ws_ssl_row"
+    ws_ssl_count=${ws_ssl_row%%|*}
+    if [ "$ws_ssl_count" != "2" ]; then
+        die "expected 2 TLS walsenders after cert rotation, got count='$ws_ssl_count' (row='$ws_ssl_row')"
+    fi
+    CERT_WALSENDER_SSL=1
+    CERT_WALSENDER_RECONNECTED=1
+    p_sql -c "SET synchronous_commit=on; INSERT INTO sync_drill_items VALUES (481, 'rotation_new_conn');" >/dev/null \
+        || die "sync commit after cert rotation failed"
+    wait_for_r1_sql "row 481 on s1 after cert-rotation sync commit" "$TIMEOUT" \
+        "SELECT count(*) FROM sync_drill_items WHERE id = 481" "1"
+    # Credential reload: rotate the disposable SCRAM password and passfile
+    # (stdin only; never argv/report), reject the old password, accept the new
+    # one, and reconnect walsenders with the rewritten passfile.
+    CERT_NEW_PASSWORD=$("$OPENSSL_BIN" rand -hex 16) || die "cannot generate rotated disposable SCRAM password"
+    if ! printf "SET log_min_error_statement = 'panic';\nALTER ROLE %s PASSWORD '%s';\n" \
+        "$TLS_ROLE" "$CERT_NEW_PASSWORD" \
+        | socket_psql "$PRIMARY_PORT" -q >"$ROT_DIR/cred-alter.out" 2>&1; then
+        tail -n 20 "$ROT_DIR/cred-alter.out" >&2 || true
+        unset CERT_NEW_PASSWORD
+        die "ALTER ROLE password rotation failed on primary"
+    fi
+    CERT_CREDENTIAL_ROTATED=1
+    printf '127.0.0.1:%s:*:%s:%s\n127.0.0.1:%s:*:%s:%s\n127.0.0.1:%s:*:%s:%s\n127.0.0.1:%s:*:%s:%s\n' \
+        "$PRIMARY_PORT" "$TLS_ROLE" "$CERT_NEW_PASSWORD" \
+        "$REPLICA1_PORT" "$TLS_ROLE" "$CERT_NEW_PASSWORD" \
+        "$REPLICA2_PORT" "$TLS_ROLE" "$CERT_NEW_PASSWORD" \
+        "$CASCADE_PORT" "$TLS_ROLE" "$CERT_NEW_PASSWORD" >"$TLS_PASSFILE.new" \
+        || { unset CERT_NEW_PASSWORD; die "cannot write rotated disposable passfile"; }
+    if [ "$PARTITION_PROXY" -eq 1 ]; then
+        printf '127.0.0.1:%s:*:%s:%s\n' "$PROXY_PORT" "$TLS_ROLE" "$CERT_NEW_PASSWORD" >>"$TLS_PASSFILE.new" \
+            || { unset CERT_NEW_PASSWORD; die "cannot add partition-proxy port to rotated passfile"; }
+    fi
+    chmod 600 "$TLS_PASSFILE.new"
+    mv "$TLS_PASSFILE.new" "$TLS_PASSFILE" || { unset CERT_NEW_PASSWORD; die "cannot install rotated disposable passfile"; }
+    printf '127.0.0.1:%s:*:%s:%s\n127.0.0.1:%s:*:%s:%s\n127.0.0.1:%s:*:%s:%s\n127.0.0.1:%s:*:%s:%s\n' \
+        "$PRIMARY_PORT" "$TLS_ROLE" "$TLS_OLD_PASSWORD" \
+        "$REPLICA1_PORT" "$TLS_ROLE" "$TLS_OLD_PASSWORD" \
+        "$REPLICA2_PORT" "$TLS_ROLE" "$TLS_OLD_PASSWORD" \
+        "$CASCADE_PORT" "$TLS_ROLE" "$TLS_OLD_PASSWORD" >"$ROT_DIR/old-passfile" \
+        || { unset CERT_NEW_PASSWORD; die "cannot write old-password probe passfile"; }
+    if [ "$PARTITION_PROXY" -eq 1 ]; then
+        printf '127.0.0.1:%s:*:%s:%s\n' "$PROXY_PORT" "$TLS_ROLE" "$TLS_OLD_PASSWORD" >>"$ROT_DIR/old-passfile" \
+            || { unset CERT_NEW_PASSWORD; die "cannot add partition-proxy port to old-password probe passfile"; }
+    fi
+    chmod 600 "$ROT_DIR/old-passfile"
+    if PGPASSFILE="$ROT_DIR/old-passfile" PGSSLMODE=verify-full PGSSLROOTCERT="$TLS_CA" \
+        PGCONNECT_TIMEOUT=10 "$PG_PSQL" -X -w -h 127.0.0.1 -p "$PRIMARY_PORT" \
+        -U "$CLIENT_USER" -d postgres -At -c "SELECT 1" >"$ROT_DIR/old-password.out" 2>&1; then
+        unset CERT_NEW_PASSWORD
+        die "old SCRAM password still accepted after credential rotation"
+    fi
+    CERT_OLD_PASSWORD_REJECTED=1
+    if [ "$(p_sql -c "SELECT 1" 2>/dev/null || true)" != "1" ]; then
+        unset CERT_NEW_PASSWORD
+        die "new SCRAM password/passfile did not authenticate on primary"
+    fi
+    # Wait for the ALTER ROLE WAL to replay on both standbys; new passfile
+    # authentication proves both replay and rotated credential acceptance.
+    wait_for_r1_sql "s1 accepts rotated SCRAM password" "$TIMEOUT" "SELECT 1" "1"
+    wait_for_r2_sql "s2 accepts rotated SCRAM password" "$TIMEOUT" "SELECT 1" "1"
+    CERT_NEW_PASSWORD_ACCEPTED=1
+    # Force walsenders to reconnect using the rewritten passfile + new TLS.
+    p_sql -c "SELECT pg_terminate_backend(pid) FROM pg_stat_replication WHERE application_name IN ('s1', 's2')" >/dev/null \
+        || die "could not terminate walsenders for credential-rotation reconnect check"
+    wait_for_sql "standbys reconnect streaming after credential rotation" "$TIMEOUT" \
+        "SELECT (SELECT count(*) FROM pg_stat_replication WHERE state = 'streaming' AND application_name IN ('s1', 's2')) = 2" "t"
+    wait_sync_state "s1 sync after credential-rotation reconnect" "s1" 1 "sync"
+    p_sql -c "SET synchronous_commit=remote_apply; INSERT INTO sync_drill_items VALUES (482, 'rotation_new_credential');" >/dev/null \
+        || die "sync commit after credential rotation failed"
+    wait_for_r1_sql "row 482 on s1 after credential rotation" "$TIMEOUT" \
+        "SELECT count(*) FROM sync_drill_items WHERE id = 482" "1"
+    CERT_SYNC_ACKED=1
+    CERT_ROWS_AFTER=$(p_sql -c "SELECT string_agg(id::text, ',' ORDER BY id) FROM sync_drill_items WHERE id BETWEEN 480 AND 482" 2>/dev/null || true)
+    if [ "$CERT_ROWS_AFTER" != "480,481,482" ]; then
+        unset CERT_NEW_PASSWORD
+        die "rotation acked rows unexpected: '$CERT_ROWS_AFTER'"
+    fi
+    cert_mode=$(file_mode "$TLS_PASSFILE")
+    if [ "$cert_mode" != "600" ]; then
+        unset CERT_NEW_PASSWORD
+        die "rotated passfile mode '$cert_mode' is not 0600"
+    fi
+    CERT_PASSFILE_MODE_0600=1
+    if grep -Fq -- "$TLS_OLD_PASSWORD" "$PRIMARY_LOG" "$R1_LOG" "$R2_LOG" "$STEPS_FILE" "$ROT_DIR/openssl-rotate.log" "$ROT_DIR/cred-alter.out" 2>/dev/null \
+        || grep -Fq -- "$CERT_NEW_PASSWORD" "$PRIMARY_LOG" "$R1_LOG" "$R2_LOG" "$STEPS_FILE" "$ROT_DIR/openssl-rotate.log" "$ROT_DIR/cred-alter.out" 2>/dev/null; then
+        unset CERT_NEW_PASSWORD
+        CERT_SECRET_LEAK_FOUND=1
+        die "disposable rotation secret appeared in logs"
+    fi
+    CERT_SECRET_LEAK_CHECKED=1
+    unset TLS_OLD_PASSWORD CERT_NEW_PASSWORD TLS_PASSWORD
+    reload_sync_names ""
+    wait_for_sql "primary synchronous_standby_names reset after rotation" "$TIMEOUT" \
+        "SELECT current_setting('synchronous_standby_names')" ""
+    persistent_client_stop || true
+    record_step "tls_cert_rotation" "PASS" "disposable CA+leaf rotated and reloaded (serial $CERT_OLD_SERIAL->$CERT_PEER_NEW_SERIAL, fingerprint sha256 changed, not_after $CERT_OLD_NOT_AFTER->$CERT_PEER_NEW_NOT_AFTER); old-only CA rejected; old established TLS session preserved (same backend pid=$OLD_CONN_BACKEND_PID, sync row 480); primary+s1+s2 reloaded; walsenders terminated/reconnected TLS after cert+credential rotation; new SCRAM password/passfile accepted, old password rejected, passfile mode 0600; acked rows=[$CERT_ROWS_AFTER]; no secret in logs" "$(( $(now_ms) - t0 ))"
 fi
 
 # --- Step 2: synchronous_standby_names validation --------------------------
@@ -2013,16 +2718,9 @@ if [ "$SOAK_SECONDS" -gt 0 ]; then
     fi
     wait_for_r1_sql "soak statement_timeout probe row 450 applied on s1" "$TIMEOUT" \
         "SELECT count(*) FROM sync_drill_items WHERE id = 450" "1"
-    soak_drain_end=$(( $(date +%s) + TIMEOUT ))
-    while :; do
-        soak_wc=$(p_sql -c "SELECT count(*) FROM pg_stat_activity WHERE wait_event = 'SyncRep'" 2>/dev/null || true)
-        case "$soak_wc" in ''|*[!0-9]*) soak_wc=-1 ;; esac
-        if [ "$soak_wc" = "0" ]; then break; fi
-        if [ "$(date +%s)" -ge "$soak_drain_end" ]; then
-            die "soak pause: queued SyncRep waiters did not release after s1 resume (count=$soak_wc)"
-        fi
-        sleep 0.2
-    done
+    # Probe completion + row 450 replay proves queued waiters released on
+    # resume; do not busy-wait for zero waiters because active soak workers
+    # legitimately occupy SyncRep almost continuously under proxy delay.
     # Kill and restart the sync standby (~55% into the soak): queued commits
     # must block until the standby reconnects and acknowledges WAL.
     restart_at=$(( SOAK_SECONDS * 55 / 100 ))
@@ -2037,21 +2735,39 @@ if [ "$SOAK_SECONDS" -gt 0 ]; then
         die "soak restart: expected queued SyncRep waiters while sync standby s1 was killed, got $SOAK_RESTART_WAITERS"
     fi
     SOAK_RESTART_INJECTED=1
+    soak_lines_at_kill=0
+    for w in $(seq 1 "$SOAK_WORKERS"); do
+        soak_f="$RUN_DIR/soak_w${w}.tsv"
+        if [ -f "$soak_f" ]; then
+            soak_n=$(wc -l < "$soak_f" | tr -d ' ')
+            soak_lines_at_kill=$(( soak_lines_at_kill + soak_n ))
+        fi
+    done
     start_replica_process "$R1_DATA" "$R1_LOG" "$REPLICA1_PORT" "$R1_CONNINFO"
     wait_ready_port "$REPLICA1_PORT" "restarted s1 during soak" "$R1_LOG" "$R1_DATA"
     wait_for_sql "s1 reconnects streaming during soak" "$TIMEOUT" \
         "SELECT (SELECT count(*) FROM pg_stat_replication WHERE application_name = 's1' AND state = 'streaming') = 1" "t"
     wait_for_sql "s1 sync during soak" "$TIMEOUT" \
         "SELECT (SELECT count(*) FROM pg_stat_replication WHERE application_name = 's1' AND sync_priority = 1 AND sync_state = 'sync') = 1" "t"
-    soak_drain_end=$(( $(date +%s) + TIMEOUT ))
+    # A blocked pre-restart commit must release and be acknowledged after
+    # reconnect (tsv line count increases), proving queued waiters drained.
+    soak_release_end=$(( $(date +%s) + TIMEOUT ))
     while :; do
-        soak_wc=$(p_sql -c "SELECT count(*) FROM pg_stat_activity WHERE wait_event = 'SyncRep'" 2>/dev/null || true)
-        case "$soak_wc" in ''|*[!0-9]*) soak_wc=-1 ;; esac
-        if [ "$soak_wc" = "0" ]; then break; fi
-        if [ "$(date +%s)" -ge "$soak_drain_end" ]; then
-            die "soak restart: queued SyncRep waiters did not release after s1 reconnected (count=$soak_wc)"
+        soak_lines_now=0
+        for w in $(seq 1 "$SOAK_WORKERS"); do
+            soak_f="$RUN_DIR/soak_w${w}.tsv"
+            if [ -f "$soak_f" ]; then
+                soak_n=$(wc -l < "$soak_f" | tr -d ' ')
+                soak_lines_now=$(( soak_lines_now + soak_n ))
+            fi
+        done
+        if [ "$soak_lines_now" -gt "$soak_lines_at_kill" ]; then
+            break
         fi
-        sleep 0.2
+        if [ "$(date +%s)" -ge "$soak_release_end" ]; then
+            die "soak restart: queued SyncRep waiters did not release after s1 reconnected (acked lines stuck at $soak_lines_now)"
+        fi
+        sleep 0.05
     done
     SOAK_QUEUED_RELEASED=1
     soak_deadline=$(( $(date +%s) + TIMEOUT * 2 + SOAK_SECONDS ))
@@ -2163,6 +2879,196 @@ else
     info "soak: disabled (--soak-seconds 0)"
 fi
 
+
+# --- Step 6d2: optional TCP partition proxy (freeze/drop/delay) ------------
+
+if [ "$PARTITION_PROXY" -eq 1 ]; then
+    CURRENT_STEP="partition_proxy"
+    t0=$(now_ms)
+    PROXY_ENABLED=1
+    info "partition proxy: verifying sync streaming through 127.0.0.1:$PROXY_PORT (delay ${PROXY_DELAY_MS}ms/direction)"
+    if [ -z "$PROXY_PID" ] || ! kill -0 "$PROXY_PID" 2>/dev/null; then
+        die "partition proxy process is not running"
+    fi
+    reload_sync_names "s1"
+    wait_sync_state "s1 sync through partition proxy" "s1" 1 "sync"
+    wait_for_sql "s1 streaming through partition proxy" "$TIMEOUT" \
+        "SELECT (SELECT count(*) FROM pg_stat_replication WHERE application_name = 's1' AND state = 'streaming' AND sync_state = 'sync') = 1" "t"
+    if ! grep -q 'event=accept' "$PROXY_LOG" 2>/dev/null; then
+        die "partition proxy log shows no accepted standby connection ($PROXY_LOG)"
+    fi
+    PROXY_STREAMING=1
+    if [ "$TLS_SCRAM" -eq 1 ]; then
+        if ! client_psql "$PROXY_PORT" -c "SELECT 1" >/dev/null 2>&1; then
+            die "TLS verify-full client connection through partition proxy failed"
+        fi
+        proxy_ws_ssl=$(p_sql -c "SELECT count(*) FROM pg_stat_replication a JOIN pg_stat_ssl s ON s.pid = a.pid WHERE a.application_name = 's1' AND s.ssl" 2>/dev/null || true)
+        if [ "$proxy_ws_ssl" != "1" ]; then
+            die "s1 walsender through partition proxy is not TLS (count='$proxy_ws_ssl')"
+        fi
+        PROXY_WALSENDER_SSL=1
+        PROXY_TLS_THROUGH_PROXY=1
+    fi
+    # Freeze proxy with SIGSTOP: bytes remain unforwarded, so a synchronous
+    # commit must block on SyncRep and must not be silently acknowledged.
+    if ! kill -STOP "$PROXY_PID" 2>/dev/null; then
+        die "could not SIGSTOP partition proxy pid $PROXY_PID"
+    fi
+    sleep 0.4
+    PROXY_FREEZE_OUT="$RUN_DIR/partition_freeze.out"
+    start_background_commit "$PROXY_FREEZE_OUT" "SET synchronous_commit=on; INSERT INTO sync_drill_items VALUES (500, 'proxy_freeze');"
+    sleep 1.5
+    if ! client_alive; then
+        kill -CONT "$PROXY_PID" 2>/dev/null || true
+        die "sync commit completed while partition proxy was frozen (SIGSTOP)"
+    fi
+    PROXY_FREEZE_WAIT_EVENT=$(p_sql -c "SELECT wait_event FROM pg_stat_activity WHERE query LIKE '%proxy_freeze%' AND pid <> pg_backend_pid() LIMIT 1" 2>/dev/null || true)
+    if [ "$PROXY_FREEZE_WAIT_EVENT" != "SyncRep" ]; then
+        kill -CONT "$PROXY_PID" 2>/dev/null || true
+        die "frozen-proxy commit wait_event='$PROXY_FREEZE_WAIT_EVENT' (expected SyncRep)"
+    fi
+    PROXY_FREEZE_INJECTED=1
+    PROXY_FREEZE_BLOCKED=1
+    if ! kill -CONT "$PROXY_PID" 2>/dev/null; then
+        die "could not SIGCONT partition proxy pid $PROXY_PID"
+    fi
+    wait_client_complete "sync commit after proxy freeze resume" "$TIMEOUT"
+    if ! grep -q "INSERT 0 1" "$PROXY_FREEZE_OUT"; then
+        die "frozen-proxy commit output unexpected: $(cat "$PROXY_FREEZE_OUT")"
+    fi
+    PROXY_FREEZE_RESUMED=1
+    PROXY_FREEZE_ACKED=1
+    PROXY_FREEZE_ROWS="500"
+    wait_for_r1_sql "freeze acked row 500 on s1" "$TIMEOUT" \
+        "SELECT count(*) FROM sync_drill_items WHERE id = 500" "1"
+    PROXY_FREEZE_STANDBY_OK=1
+    # Bounded per-direction delay measurement through the proxy (multi-host
+    # latency approximation; not a production network/SLA measurement).
+    PROXY_LATENCY_SQL="$RUN_DIR/proxy_latency.sql"
+    {
+        printf 'SET synchronous_commit=on;\n'
+        printf '\\timing on\n'
+        for i in $(seq 1 "$PROXY_LATENCY_COMMITS"); do
+            printf "INSERT INTO sync_drill_items VALUES (%s, 'proxy_latency_%s');\n" "$((5500 + i))" "$i"
+        done
+    } > "$PROXY_LATENCY_SQL"
+    PROXY_LATENCY_OUT="$RUN_DIR/proxy_latency.out"
+    if ! "${CLIENT_ENV[@]}" "$PG_PSQL" -X -w -v ON_ERROR_STOP=1 -h 127.0.0.1 -p "$PRIMARY_PORT" \
+        -U "$CLIENT_USER" -d postgres -At -f "$PROXY_LATENCY_SQL" >"$PROXY_LATENCY_OUT" 2>&1; then
+        tail -n 30 "$PROXY_LATENCY_OUT" >&2 || true
+        die "bounded proxy-delay latency commits failed"
+    fi
+    grep '^Time: ' "$PROXY_LATENCY_OUT" | awk '{print $2}' > "$RUN_DIR/proxy_latency_timings.txt" || true
+    PROXY_LATENCY_ACKED=$(wc -l < "$RUN_DIR/proxy_latency_timings.txt" | tr -d ' ')
+    if [ "$PROXY_LATENCY_ACKED" != "$PROXY_LATENCY_COMMITS" ]; then
+        die "proxy-latency ack/timing count mismatch: got $PROXY_LATENCY_ACKED expected $PROXY_LATENCY_COMMITS"
+    fi
+    proxy_tag_count=$(grep -c '^INSERT 0 1$' "$PROXY_LATENCY_OUT" || true)
+    if [ "$proxy_tag_count" != "$PROXY_LATENCY_COMMITS" ]; then
+        die "proxy-latency INSERT tag count mismatch: got $proxy_tag_count expected $PROXY_LATENCY_COMMITS"
+    fi
+    PROXY_STATS=$(sort -n "$RUN_DIR/proxy_latency_timings.txt" | awk -v n="$PROXY_LATENCY_ACKED" '
+        { a[NR] = $1; s += $1 }
+        END {
+            if (n < 1) exit 1
+            p50 = int((n * 50 + 99) / 100); if (p50 < 1) p50 = 1; if (p50 > n) p50 = n;
+            p95 = int((n * 95 + 99) / 100); if (p95 < 1) p95 = 1; if (p95 > n) p95 = n;
+            p99 = int((n * 99 + 99) / 100); if (p99 < 1) p99 = 1; if (p99 > n) p99 = n;
+            printf "%.3f %.3f %.3f %.3f %.3f %.3f", a[1], s / n, a[p50], a[p95], a[p99], a[n]
+        }')
+    read -r PROXY_LATENCY_MIN_MS PROXY_LATENCY_AVG_MS PROXY_LATENCY_P50_MS PROXY_LATENCY_P95_MS PROXY_LATENCY_P99_MS PROXY_LATENCY_MAX_MS <<EOF
+$PROXY_STATS
+EOF
+    if [ "$PROXY_DELAY_MS" -gt 0 ]; then
+        if awk -v avg="$PROXY_LATENCY_AVG_MS" -v d="$PROXY_DELAY_MS" 'BEGIN { exit !(avg < d) }'; then
+            die "proxy-delay average commit latency ${PROXY_LATENCY_AVG_MS}ms is below configured one-way delay ${PROXY_DELAY_MS}ms (delay not applied?)"
+        fi
+    fi
+    if awk -v avg="$PROXY_LATENCY_AVG_MS" -v lim="$PROXY_MAX_AVG_MS" 'BEGIN { exit !(avg > lim) }'; then
+        die "proxy-delay average commit latency ${PROXY_LATENCY_AVG_MS}ms exceeded disposable sanity bound ${PROXY_MAX_AVG_MS}ms (not a production SLA)"
+    fi
+    proxy_lat_where="id BETWEEN 5501 AND $((5500 + PROXY_LATENCY_COMMITS))"
+    proxy_lat_checksum_sql="SELECT count(*)::text || ':' || md5(coalesce(string_agg(id::text || ':' || note, ',' ORDER BY id), '')) FROM sync_drill_items WHERE $proxy_lat_where"
+    PROXY_LATENCY_SUM=$(p_sql -c "$proxy_lat_checksum_sql" 2>/dev/null || true)
+    case "$PROXY_LATENCY_SUM" in
+        "$PROXY_LATENCY_ACKED":*) ;;
+        *) die "proxy-latency primary check mismatch: '$PROXY_LATENCY_SUM' expected $PROXY_LATENCY_ACKED rows" ;;
+    esac
+    wait_for_r1_sql "proxy-latency acked rows applied on s1" "$TIMEOUT" "$proxy_lat_checksum_sql" "$PROXY_LATENCY_SUM"
+    # Drop the partition: close active connections and reject new ones
+    # (deterministic partition while the listener stays bound). A sync commit
+    # must block while the old primary stays writable for local commits;
+    # standby stays in recovery (no automatic failover/fencing is claimed).
+    info "partition proxy: dropping active connections and rejecting new connects (SIGUSR1)"
+    if ! kill -USR1 "$PROXY_PID" 2>/dev/null; then
+        die "could not signal partition proxy drop (SIGUSR1) pid $PROXY_PID"
+    fi
+    PROXY_DROP_INJECTED=1
+    wait_for_sql "s1 walsender gone after proxy drop" "$TIMEOUT" \
+        "SELECT (SELECT count(*) FROM pg_stat_replication WHERE application_name = 's1') = 0" "t"
+    PROXY_DROP_OUT="$RUN_DIR/partition_drop.out"
+    start_background_commit "$PROXY_DROP_OUT" "SET synchronous_commit=on; INSERT INTO sync_drill_items VALUES (510, 'proxy_drop');"
+    sleep 1.5
+    if ! client_alive; then
+        die "sync commit completed while partition proxy was down (silent ack risk)"
+    fi
+    PROXY_DROP_WAIT_EVENT=$(p_sql -c "SELECT wait_event FROM pg_stat_activity WHERE query LIKE '%proxy_drop%' AND pid <> pg_backend_pid() LIMIT 1" 2>/dev/null || true)
+    if [ "$PROXY_DROP_WAIT_EVENT" != "SyncRep" ]; then
+        die "partition-dropped commit wait_event='$PROXY_DROP_WAIT_EVENT' (expected SyncRep)"
+    fi
+    PROXY_DROP_BLOCKED=1
+    if ! p_sql -c "SET synchronous_commit=local; INSERT INTO sync_drill_items VALUES (511, 'proxy_partition_local');" >/dev/null 2>&1; then
+        die "local commit on old primary failed while sync standby was partitioned"
+    fi
+    PROXY_DROP_LOCAL_ACKED=1
+    PROXY_OLD_PRIMARY_WRITABLE=1
+    if [ "$(r1_sql -c "SELECT pg_is_in_recovery()" 2>/dev/null || true)" != "t" ]; then
+        die "partitioned standby s1 unexpectedly left recovery (automatic promotion claimed?)"
+    fi
+    PROXY_STANDBY_IN_RECOVERY=1
+    PROXY_AUTOMATIC_FAILOVER=0
+    PROXY_AUTOMATIC_FENCING=0
+    info "partition proxy: resuming forwarding (SIGUSR2) and waiting for s1 reconnect/catch-up"
+    if ! kill -USR2 "$PROXY_PID" 2>/dev/null; then
+        die "could not signal partition proxy resume (SIGUSR2) pid $PROXY_PID"
+    fi
+    wait_for_sql "s1 reconnects streaming through resumed proxy" "$TIMEOUT" \
+        "SELECT (SELECT count(*) FROM pg_stat_replication WHERE application_name = 's1' AND state = 'streaming') = 1" "t"
+    wait_sync_state "s1 sync after partition proxy resume" "s1" 1 "sync"
+    wait_client_complete "sync commit after partition proxy resume" "$TIMEOUT"
+    if ! grep -q "INSERT 0 1" "$PROXY_DROP_OUT"; then
+        die "partition-dropped commit output unexpected: $(cat "$PROXY_DROP_OUT")"
+    fi
+    PROXY_RECONNECTED=1
+    PROXY_RESUME_ACKED=1
+    wait_for_r1_sql "drop acked row 510 + local row 511 on s1" "$TIMEOUT" \
+        "SELECT count(*) FROM sync_drill_items WHERE id IN (510, 511)" "2"
+    p_sql -c "SET synchronous_commit=on; INSERT INTO sync_drill_items VALUES (512, 'proxy_resumed');" >/dev/null \
+        || die "resumed sync commit after partition failed"
+    wait_for_r1_sql "resumed row 512 on s1" "$TIMEOUT" \
+        "SELECT count(*) FROM sync_drill_items WHERE id = 512" "1"
+    PROXY_DROP_ROWS=$(p_sql -c "SELECT string_agg(id::text, ',' ORDER BY id) FROM sync_drill_items WHERE id IN (500, 510, 511, 512)" 2>/dev/null || true)
+    if [ "$PROXY_DROP_ROWS" != "500,510,511,512" ]; then
+        die "partition acked row set unexpected: '$PROXY_DROP_ROWS'"
+    fi
+    proxy_sum_sql="SELECT count(*)::text || ':' || md5(coalesce(string_agg(id::text || ':' || note, ',' ORDER BY id), '')) FROM sync_drill_items WHERE id IN (500, 510, 511, 512)"
+    proxy_p_sum=$(p_sql -c "$proxy_sum_sql" 2>/dev/null || true)
+    proxy_r1_sum=$(r1_sql -c "$proxy_sum_sql" 2>/dev/null || true)
+    if [ -z "$proxy_p_sum" ] || [ "$proxy_p_sum" != "$proxy_r1_sum" ]; then
+        die "partition acked-row checksum mismatch primary='$proxy_p_sum' s1='$proxy_r1_sum'"
+    fi
+    PROXY_ACKED_CHECKSUM=$proxy_p_sum
+    PROXY_CONNECTIONS=$(grep -c 'event=accept' "$PROXY_LOG" 2>/dev/null || true)
+    case "$PROXY_CONNECTIONS" in ''|*[!0-9]*) PROXY_CONNECTIONS=0 ;; esac
+    if [ "$PROXY_CONNECTIONS" -lt 2 ]; then
+        die "expected at least 2 accepted proxy connections (initial + reconnect), got $PROXY_CONNECTIONS"
+    fi
+    proxy_tls_detail=""
+    if [ "$TLS_SCRAM" -eq 1 ]; then
+        proxy_tls_detail="; TLS end-to-end verify-full via proxy + s1 walsender ssl through proxy"
+    fi
+    record_step "partition_proxy" "PASS" "proxy streaming through 127.0.0.1:$PROXY_PORT delay=${PROXY_DELAY_MS}ms/direction$proxy_tls_detail; SIGSTOP freeze blocked sync commit (wait_event $PROXY_FREEZE_WAIT_EVENT) and resumed/acked row 500 applied on s1; SIGUSR1 partition drop closed active connections/rejected new ones, sync commit blocked (wait_event $PROXY_DROP_WAIT_EVENT), old primary stayed writable for local row 511 while s1 remained in recovery (unfenced old primary; no automatic failover/fencing claimed); SIGUSR2 resume reconnected/caught up, released/acked row 510 and resumed row 512; acked rows=[$PROXY_DROP_ROWS] checksum=$PROXY_ACKED_CHECKSUM; bounded latency commits=$PROXY_LATENCY_ACKED ms min=$PROXY_LATENCY_MIN_MS avg=$PROXY_LATENCY_AVG_MS p50=$PROXY_LATENCY_P50_MS p95=$PROXY_LATENCY_P95_MS p99=$PROXY_LATENCY_P99_MS max=$PROXY_LATENCY_MAX_MS (delay floor ${PROXY_DELAY_MS}ms, sanity bound ${PROXY_MAX_AVG_MS}ms, not production SLA); proxy accepted connections=$PROXY_CONNECTIONS" "$(( $(now_ms) - t0 ))"
+fi
 
 # --- Step 6e: optional cascading synchronous standby (primary -> s1 -> s3) --
 

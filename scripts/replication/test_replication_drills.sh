@@ -16,6 +16,7 @@ PHYSICAL="$SCRIPT_DIR/physical_failover_drill.sh"
 SPLITBRAIN="$SCRIPT_DIR/ha_splitbrain_drill.sh"
 SYNCREP="$SCRIPT_DIR/sync_replication_drill.sh"
 WALGEN="$SCRIPT_DIR/walgen_lifecycle_drill.sh"
+PROXY_SCRIPT="$SCRIPT_DIR/tcp_partition_proxy.pl"
 
 usage() {
     cat <<'EOF'
@@ -51,6 +52,10 @@ if [ ! -f "$SYNCREP" ]; then
 fi
 if [ ! -f "$WALGEN" ]; then
     printf '%s: error: missing script: %s\n' "$SCRIPT_NAME" "$WALGEN" >&2
+    exit 1
+fi
+if [ ! -f "$PROXY_SCRIPT" ]; then
+    printf '%s: error: missing script: %s\n' "$SCRIPT_NAME" "$PROXY_SCRIPT" >&2
     exit 1
 fi
 
@@ -425,6 +430,150 @@ if run_expect 2 "sync_replication missing pgrust rejected" bash "$SYNCREP" --che
     ok "sync_replication_drill refuses missing pgrust binaries"
 else
     not_ok "sync_replication_drill pgrust binary validation"
+fi
+
+if grep -q -- '--partition-proxy' <<< "$(bash "$SYNCREP" --help)" \
+    && grep -q -- '--proxy-delay-ms' <<< "$(bash "$SYNCREP" --help)" \
+    && grep -q -- '--proxy-commits' <<< "$(bash "$SYNCREP" --help)" \
+    && grep -q -- '--cert-rotation' <<< "$(bash "$SYNCREP" --help)"; then
+    ok "sync_replication_drill --help documents --partition-proxy/--proxy-* and --cert-rotation"
+else
+    not_ok "sync_replication_drill --help new options"
+fi
+
+if run_expect 0 "sync_replication --check --partition-proxy" bash "$SYNCREP" --check \
+    --pg-bin "$PG_BIN" --pgrust-bin "$PGRUST_BIN" --pgrust-share-dir "$PGRUST_BIN/share" \
+    --partition-proxy --proxy-port 55731 --proxy-delay-ms 30 --proxy-commits 5 \
+    --cascade --cascade-port 55735 \
+    --primary-port 55732 --replica1-port 55733 --replica2-port 55734 \
+    --work-dir "$WORK" \
+    && grep -q 'partition_proxy: enabled port=55731 delay_ms=30 commits=5 transport=perl-core-tcp' "$OUT" \
+    && grep -q 'cert_rotation: disabled' "$OUT" \
+    && grep -q 'cross-flavor-standby partition-proxy cascade-sync' "$OUT"; then
+    ok "sync_replication_drill --check plans partition proxy (no server)"
+else
+    not_ok "sync_replication_drill --check --partition-proxy" "$(cat "$ERR")"
+fi
+
+if run_expect 0 "sync_replication --check --tls-scram --cert-rotation" bash "$SYNCREP" --check \
+    --pg-bin "$PG_BIN" --pgrust-bin "$PGRUST_BIN" --pgrust-share-dir "$PGRUST_BIN/share" \
+    --tls-scram --cert-rotation --work-dir "$WORK" \
+    && grep -q 'cert_rotation: enabled ca_leaf_rotation=reload scram_password_passfile_rotation=reload' "$OUT" \
+    && grep -q 'cross-flavor-standby tls-cert-rotation' "$OUT"; then
+    ok "sync_replication_drill --check plans --tls-scram --cert-rotation"
+else
+    not_ok "sync_replication_drill --check --cert-rotation" "$(cat "$ERR")"
+fi
+
+if run_expect 2 "sync_replication cert-rotation requires tls" bash "$SYNCREP" --check \
+    --pg-bin "$PG_BIN" --pgrust-bin "$PGRUST_BIN" --pgrust-share-dir "$PGRUST_BIN/share" \
+    --cert-rotation --work-dir "$WORK" \
+    && grep -q -- '--cert-rotation requires --tls-scram' "$ERR"; then
+    ok "sync_replication_drill rejects --cert-rotation without --tls-scram"
+else
+    not_ok "sync_replication_drill --cert-rotation gating"
+fi
+
+if run_expect 2 "sync_replication bad proxy delay rejected" bash "$SYNCREP" --check \
+    --pg-bin "$PG_BIN" --pgrust-bin "$PGRUST_BIN" --pgrust-share-dir "$PGRUST_BIN/share" \
+    --partition-proxy --proxy-delay-ms 501 --work-dir "$WORK" \
+    && grep -q -- '--proxy-delay-ms must be between 0 and 500' "$ERR"; then
+    ok "sync_replication_drill validates --proxy-delay-ms"
+else
+    not_ok "sync_replication_drill --proxy-delay-ms validation"
+fi
+
+if run_expect 2 "sync_replication bad proxy commits rejected" bash "$SYNCREP" --check \
+    --pg-bin "$PG_BIN" --pgrust-bin "$PGRUST_BIN" --pgrust-share-dir "$PGRUST_BIN/share" \
+    --partition-proxy --proxy-commits 0 --work-dir "$WORK" \
+    && grep -q -- '--proxy-commits must be between 1 and 200' "$ERR"; then
+    ok "sync_replication_drill validates --proxy-commits"
+else
+    not_ok "sync_replication_drill --proxy-commits validation"
+fi
+
+if run_expect 2 "sync_replication proxy port 5432 rejected" bash "$SYNCREP" --check \
+    --pg-bin "$PG_BIN" --pgrust-bin "$PGRUST_BIN" --pgrust-share-dir "$PGRUST_BIN/share" \
+    --partition-proxy --proxy-port 5432 --work-dir "$WORK" \
+    && grep -q 'proxy port 5432 is reserved' "$ERR"; then
+    ok "sync_replication_drill refuses proxy port 5432"
+else
+    not_ok "sync_replication_drill proxy port 5432 rejection"
+fi
+
+if run_expect 2 "sync_replication duplicate proxy port rejected" bash "$SYNCREP" --check \
+    --pg-bin "$PG_BIN" --pgrust-bin "$PGRUST_BIN" --pgrust-share-dir "$PGRUST_BIN/share" \
+    --partition-proxy --proxy-port 55743 --primary-port 55742 --replica1-port 55743 --replica2-port 55744 \
+    --work-dir "$WORK" \
+    && grep -q 'proxy port must be distinct' "$ERR"; then
+    ok "sync_replication_drill rejects duplicate proxy port"
+else
+    not_ok "sync_replication_drill duplicate proxy port rejection"
+fi
+
+if run_expect 2 "sync_replication proxy/cascade port collision rejected" bash "$SYNCREP" --check \
+    --pg-bin "$PG_BIN" --pgrust-bin "$PGRUST_BIN" --pgrust-share-dir "$PGRUST_BIN/share" \
+    --partition-proxy --proxy-port 55755 --cascade --cascade-port 55755 \
+    --primary-port 55752 --replica1-port 55753 --replica2-port 55754 \
+    --work-dir "$WORK" \
+    && grep -q 'proxy port must be distinct from cascade port' "$ERR"; then
+    ok "sync_replication_drill rejects proxy/cascade port collision"
+else
+    not_ok "sync_replication_drill proxy/cascade collision rejection"
+fi
+
+if run_expect 0 "partition proxy syntax check" perl -c "$PROXY_SCRIPT"; then
+    ok "tcp_partition_proxy.pl compiles under perl"
+else
+    not_ok "tcp_partition_proxy.pl syntax"
+fi
+
+# Functional proxy forwarding smoke test (echo target + delay; no server).
+if command -v perl >/dev/null 2>&1; then
+    ECHO_PORT_FILE="$TMPROOT/echo.port"
+    ECHO_LOG="$TMPROOT/echo.log"
+    PROXY_TEST_PORT=$(perl -MIO::Socket::INET -e '
+        my $s = IO::Socket::INET->new(LocalAddr => "127.0.0.1", LocalPort => 0, Proto => "tcp", Listen => 1, ReuseAddr => 1) or die $!;
+        print $s->sockport;') || PROXY_TEST_PORT=""
+    perl -MIO::Socket::INET -e '
+        my $arg = shift;
+        my $s = IO::Socket::INET->new(LocalAddr => "127.0.0.1", LocalPort => 0, Proto => "tcp", Listen => 5, ReuseAddr => 1) or die $!;
+        open(my $f, ">", $arg) or die $!; print $f $s->sockport; close $f;
+        $SIG{CHLD} = "IGNORE";
+        while (my $c = $s->accept()) { my $l = <$c>; print $c "echo:$l" if defined $l; close $c; }' "$ECHO_PORT_FILE" >"$ECHO_LOG" 2>&1 &
+    ECHO_PID=$!
+    echo_i=0
+    while [ ! -s "$ECHO_PORT_FILE" ] && [ "$echo_i" -lt 100 ]; do sleep 0.05; echo_i=$((echo_i + 1)); done
+    TARGET_PORT=$(cat "$ECHO_PORT_FILE" 2>/dev/null || true)
+    PROXY_TEST_LOG="$TMPROOT/proxy-test.log"
+    PROXY_TEST_READY="$TMPROOT/proxy-test.ready"
+    if [ -n "$TARGET_PORT" ] && [ -n "$PROXY_TEST_PORT" ]; then
+        perl "$PROXY_SCRIPT" --listen-port "$PROXY_TEST_PORT" --target-port "$TARGET_PORT" \
+            --delay-ms 25 --log "$PROXY_TEST_LOG" --ready-file "$PROXY_TEST_READY" >"$TMPROOT/proxy-test.err" 2>&1 &
+        PROXY_TEST_PID=$!
+        proxy_i=0
+        while [ ! -s "$PROXY_TEST_READY" ] && [ "$proxy_i" -lt 100 ]; do sleep 0.05; proxy_i=$((proxy_i + 1)); done
+        PROXY_ECHO=$(perl -MIO::Socket::INET -e '
+            my ($port, $msg) = @ARGV;
+            my $s = IO::Socket::INET->new(PeerAddr => "127.0.0.1", PeerPort => $port, Proto => "tcp", Timeout => 5) or die $!;
+            print $s "$msg\n"; my $r = <$s>; print $r if defined $r;' "$PROXY_TEST_PORT" "ping" 2>/dev/null || true)
+        if [ "$PROXY_ECHO" = "echo:ping" ] \
+            && grep -q 'event=listening' "$PROXY_TEST_LOG" \
+            && grep -q 'event=accept' "$PROXY_TEST_LOG" \
+            && grep -q 'event=close' "$PROXY_TEST_LOG"; then
+            ok "tcp_partition_proxy.pl forwards traffic with delay and logs accept/close events"
+        else
+            not_ok "tcp_partition_proxy.pl forwarding" "out='$PROXY_ECHO' log=$(cat "$PROXY_TEST_LOG" 2>/dev/null || true) err=$(cat "$TMPROOT/proxy-test.err" 2>/dev/null || true)"
+        fi
+        kill "$PROXY_TEST_PID" 2>/dev/null || true
+        wait "$PROXY_TEST_PID" 2>/dev/null || true
+    else
+        not_ok "tcp_partition_proxy.pl forwarding setup" "target='$TARGET_PORT' proxy='$PROXY_TEST_PORT'"
+    fi
+    kill "$ECHO_PID" 2>/dev/null || true
+    wait "$ECHO_PID" 2>/dev/null || true
+else
+    not_ok "tcp_partition_proxy.pl forwarding smoke test requires perl"
 fi
 
 # --- ha_splitbrain_drill.sh -------------------------------------------------

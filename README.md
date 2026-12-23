@@ -299,7 +299,13 @@ covering multi-table DDL/TRUNCATE/rewrite/reclaim, clean + SIGQUIT crash
 recovery, `pg_waldump` `TABLE_DIR_GEN` checks, hot-standby streaming,
 pause/SIGKILL restart, four typed WALGEN recovery negatives, and gated
 promotion; live Linux evidence passed, but fsync/power-loss fault injection and
-scheduled CI wiring remain open.
+scheduled CI wiring remain open. W156 extends the experimental synchronous-
+replication drill with a privilege-free TCP partition/delay proxy (freeze/drop/
+reconnect, bounded latency) and disposable TLS CA/leaf + SCRAM credential
+rotation (reload, new cert serial/fingerprint/not_after, old-session survival,
+old password rejected); live Linux trust/TLS runs passed, but it remains
+single-host experimental evidence (no fencing/quorum/auto-failover, long soak,
+real multi-host network, power-loss, or external PKI/HSM/mTLS).
 
 - Start with the [production-readiness index](docs/production/README.md) and
   [goals/status](docs/production/GOALS.md).

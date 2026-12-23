@@ -638,7 +638,9 @@ jobs:
             --pg-bin /usr/lib/postgresql/18/bin \
             --pgrust-bin /art \
             --pgrust-share-dir /art/share \
-            --tls-scram --cascade --promotion-chain --cascade-port 55475 \
+            --tls-scram --cert-rotation \
+            --partition-proxy --proxy-delay-ms 20 --proxy-commits 10 \
+            --cascade --promotion-chain --cascade-port 55475 \
             --primary-port 55472 \
             --replica1-port 55473 \
             --replica2-port 55474 \
@@ -780,6 +782,38 @@ jobs:
                   assert cascade.get("walsender_ssl") is True, label
                   assert cascade.get("client_ssl_version"), label
                   assert cascade.get("walsender_tls_version"), label
+                  proxy = report.get("partition_proxy", {})
+                  assert proxy.get("enabled") is True, label
+                  assert proxy.get("streaming_through_proxy") is True, label
+                  assert proxy.get("tls_through_proxy") is True, label
+                  assert proxy.get("freeze_injected") is True, label
+                  assert proxy.get("freeze_wait_event") == "SyncRep", label
+                  assert proxy.get("freeze_acked") is True, label
+                  assert proxy.get("drop_injected") is True, label
+                  assert proxy.get("drop_wait_event") == "SyncRep", label
+                  assert proxy.get("old_primary_writable_while_partitioned") is True, label
+                  assert proxy.get("standby_still_in_recovery") is True, label
+                  assert proxy.get("automatic_failover") is False, label
+                  assert proxy.get("automatic_fencing") is False, label
+                  assert proxy.get("reconnected") is True, label
+                  assert proxy.get("drop_rows") == "500,510,511,512", label
+                  assert (proxy.get("latency_commits") or 0) >= 1, label
+                  assert (proxy.get("latency_ms_p99") or 0) > 0, label
+                  rotation = report.get("cert_rotation", {})
+                  assert rotation.get("enabled") is True, label
+                  assert rotation.get("old_serial") != rotation.get("new_serial"), label
+                  assert rotation.get("old_fingerprint_sha256") != rotation.get("new_fingerprint_sha256"), label
+                  assert rotation.get("peer_new_serial") == rotation.get("new_serial"), label
+                  assert rotation.get("peer_new_fingerprint_sha256") == rotation.get("new_fingerprint_sha256"), label
+                  assert rotation.get("old_connection_preserved") is True, label
+                  assert rotation.get("old_ca_rejected") is True, label
+                  assert rotation.get("standbys_reloaded") is True, label
+                  assert rotation.get("walsender_reconnected") is True, label
+                  assert rotation.get("old_password_rejected") is True, label
+                  assert rotation.get("new_password_accepted") is True, label
+                  assert rotation.get("rows_after_rotation") == "480,481,482", label
+                  assert rotation.get("secret_leak_checked") is True, label
+                  assert rotation.get("secret_leak_found") is False, label
               chain = report.get("promotion_chain", {})
               assert chain.get("enabled") is True, label
               assert chain.get("rebuilt_from_promoted") is True, label
@@ -794,7 +828,20 @@ jobs:
               if label == "tls":
                   assert chain.get("walsender_ssl") is True, label
                   assert chain.get("post_promote_ssl_version"), label
-              print("- %s (%s, replica_flavor=%s): acked=%s elapsed=%sms throughput=%s/s latency_ms min=%s avg=%s p50=%s p95=%s p99=%s max=%s; standby pause/restart queued waiters=%s/%s released=%s; all acked rows primary+standby=%s/%s sync_state=%s; worker_errors=%s; cascade async-only priority=%s state=%s rows=%s checksum=%s followed_timeline=%s; promotion chain rebuilt_from_promoted=%s timeline=%s->%s acked=%s checksum=%s copied_sync_blocked=%s cleared=%s."
+              extra = ""
+              if label == "tls":
+                  proxy = report.get("partition_proxy", {})
+                  rotation = report.get("cert_rotation", {})
+                  extra = ("; partition proxy delay=%sms freeze/drop_waited=%s/%s old_primary_writable=%s standby_in_recovery=%s reconnected=%s rows=%s latency_ms avg/p99=%s/%s; cert rotation serial=%s->%s old_conn_preserved=%s old_ca_rejected=%s standbys_reloaded=%s walsender_reconnected=%s credential_rotated=%s rows=%s secret_leak=%s"
+                           % (proxy.get("delay_ms"), proxy.get("freeze_wait_event"), proxy.get("drop_wait_event"),
+                              proxy.get("old_primary_writable_while_partitioned"), proxy.get("standby_still_in_recovery"),
+                              proxy.get("reconnected"), proxy.get("drop_rows"), proxy.get("latency_ms_avg"),
+                              proxy.get("latency_ms_p99"), rotation.get("old_serial"), rotation.get("peer_new_serial"),
+                              rotation.get("old_connection_preserved"), rotation.get("old_ca_rejected"),
+                              rotation.get("standbys_reloaded"), rotation.get("walsender_reconnected"),
+                              rotation.get("credential_rotated"), rotation.get("rows_after_rotation"),
+                              rotation.get("secret_leak_found")))
+              print("- %s (%s, replica_flavor=%s): acked=%s elapsed=%sms throughput=%s/s latency_ms min=%s avg=%s p50=%s p95=%s p99=%s max=%s; standby pause/restart queued waiters=%s/%s released=%s; all acked rows primary+standby=%s/%s sync_state=%s; worker_errors=%s; cascade async-only priority=%s state=%s rows=%s checksum=%s followed_timeline=%s; promotion chain rebuilt_from_promoted=%s timeline=%s->%s acked=%s checksum=%s copied_sync_blocked=%s cleared=%s%s."
                     % (label, path, report.get("replica_flavor"), soak.get("acked_commits"),
                        soak.get("elapsed_ms"), soak.get("commits_per_second"),
                        soak.get("latency_ms_min"), soak.get("latency_ms_avg"),
@@ -809,7 +856,7 @@ jobs:
                        chain.get("rebuilt_from_promoted"), chain.get("first_timeline"),
                        chain.get("second_timeline"), chain.get("acked_rows"),
                        chain.get("checksum"), chain.get("copied_sync_blocked"),
-                       chain.get("copied_sync_cleared")))
+                       chain.get("copied_sync_cleared"), extra))
           print("")
           print("- Label: experimental disposable-cluster safety/latency sanity check; **not** a production HA/failover/SLA claim.")
           PY

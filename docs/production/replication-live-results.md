@@ -1234,6 +1234,140 @@ dispatch still not run (GitHub Actions disabled; no hosted run ID claimed).
 `sync_replication_drill.sh` remains experimental/not a production HA claim;
 native PostgreSQL 18 remains the source of truth.
 
+## W156 — deterministic TCP partition proxy + TLS cert/credential rotation (Linux aarch64)
+
+Date: 2026-12-23 UTC. Scope: extend the disposable synchronous-replication drill
+with (a) `--partition-proxy` (route sync standby s1 through a privilege-free
+disposable TCP proxy, `scripts/replication/tcp_partition_proxy.pl`, for
+freeze/drop/reconnect and bounded per-direction delay) and (b)
+`--cert-rotation` (requires `--tls-scram`; rotate disposable CA/server
+cert+key/client trust bundle via reload and rotate SCRAM password/passfile).
+**Disposable single-host experimental safety/semantics evidence, NOT production
+HA/fencing/quorum-manager/SLA/multi-host-network or external PKI/HSM/
+credential-store evidence.** No pgrust Rust sync-rep/walsender/TLS bug was
+found (pgrust reloads TLS cert/key/CA on `pg_reload_conf`/SIGHUP, preserves
+existing established TLS sessions, and walsenders reconnect with the new
+cert/trust bundle).
+
+### Artifact / host
+
+- Reused W140/W150 Linux aarch64 `fast-profile` artifact copied to
+  `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w156-syncrep/bin/`; `postgres`
+  SHA-256 `6c3e8077fe7f5a5dba000f1b99c91467a40e12e25a6ac102dadc09e2f63094c7`.
+- Official PG18 tools/standby `PostgreSQL 18.7 (Debian 18.7-1.pgdg13+5)` from
+  `postgres:18`; containers run as user `postgres`, `--network none`, tmpfs
+  `/tmp`, repo/artifact read-only, `/out` writable; all run dirs/containers
+  removed, `work/` empty, evidence/logs under
+  `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w156-syncrep/`.
+- Proxy: Perl 5 core modules (`IO::Socket::INET`, `IO::Select`, `Time::HiRes`)
+  because the official `postgres:18` drill image has perl but no `python3`;
+  no kernel `tc netem`/iptables privileges, no payload logging, TLS stays
+  end-to-end. Freeze = SIGSTOP/SIGCONT; drop = SIGUSR1 closes active
+  connections + rejects new connects while listener stays bound; resume =
+  SIGUSR2.
+
+### Commands (inside disposable `postgres:18` container, `--network none`)
+
+```sh
+bash scripts/replication/test_replication_drills.sh
+
+# Trust + partition proxy (20 ms/direction) + cascade/chain + 10 s soak
+bash /repo/scripts/replication/sync_replication_drill.sh \
+  --pg-bin /usr/lib/postgresql/18/bin --pgrust-bin /art --pgrust-share-dir /art/share \
+  --partition-proxy --proxy-delay-ms 20 --proxy-commits 20 \
+  --cascade --promotion-chain --cascade-port 55455 \
+  --primary-port 55452 --replica1-port 55453 --replica2-port 55454 \
+  --soak-seconds 10 --soak-workers 2 --work-dir /out --timeout 90 \
+  --keep --report /out/sync-rep-trust-proxy-cascade-chain-10s.json
+
+# TLS/SCRAM + cert/credential rotation + partition proxy (50 ms/direction)
+# + cascade/chain + 10 s soak
+bash /repo/scripts/replication/sync_replication_drill.sh \
+  --pg-bin /usr/lib/postgresql/18/bin --pgrust-bin /art --pgrust-share-dir /art/share \
+  --tls-scram --cert-rotation \
+  --partition-proxy --proxy-delay-ms 50 --proxy-commits 20 --proxy-port 55476 \
+  --cascade --promotion-chain --cascade-port 55475 \
+  --primary-port 55472 --replica1-port 55473 --replica2-port 55474 \
+  --soak-seconds 10 --soak-workers 2 --work-dir /out --timeout 90 \
+  --keep --report /out/sync-rep-tls-rotation-proxy-cascade-chain-10s.json
+
+python3 scripts/ci/experimental_report.py sync-rep /out/evidence/...trust....json
+python3 scripts/ci/experimental_report.py sync-rep-tls /out/evidence/...tls....json
+```
+
+### Results
+
+| Run | Result | Evidence |
+|---|---|---|
+| Offline tests in `postgres:18 --network none` | PASS 60/60 (was 49; +options/validation/proxy forwarding) | `logs/offline-tests.log` |
+| Trust + partition proxy + cascade/chain + 10 s soak | PASS exit 0, 15 steps | `evidence/sync-rep-trust-proxy-cascade-chain-10s.json`, `logs/final-trust-proxy-cascade-chain-10s.log`, `logs/trust-proxy.log` |
+| TLS/SCRAM + cert rotation + partition proxy + cascade/chain + 10 s soak | PASS exit 0, 17 steps | `evidence/sync-rep-tls-rotation-proxy-cascade-chain-10s.json`, `logs/final-tls-rotation-proxy-cascade-chain-10s.log`, `logs/tls-proxy.log` |
+| `experimental_report.py sync-rep` / `sync-rep-tls` | PASS, fail-closed on new `partition_proxy`/`cert_rotation` fields | `logs/experimental-report.log` |
+| `script-lint` / `script-dry-runs` / `doc-paths` / `security-ratchet` / `git diff --check` | PASS | `logs/script-lint.log`, `logs/script-dry-runs.log`, `logs/doc-paths.log`, `logs/security-ratchet.log` |
+
+Partition proxy results (both runs):
+
+- Sync standby s1 streamed and stayed `sync_state=sync` through the proxy;
+  observed accepted connections 4 (trust) / 7 (TLS).
+- SIGSTOP freeze: synchronous_commit=on blocked on `SyncRep`; after SIGCONT
+  the commit completed (`INSERT 0 1`) and row 500 was present/replayed on s1.
+- SIGUSR1 partition drop closed the active walsender connection/rejected new
+  connects: walsender left `pg_stat_replication`, synchronous_commit=on blocked
+  on `SyncRep` (no silent ack), a local `synchronous_commit=local` commit row
+  511 succeeded on the old primary while s1 stayed in recovery (unfenced old
+  primary writable; `automatic_failover=false`, `automatic_fencing=false`; no
+  production fencing/auto-failover claim; see W127 split-brain characterization).
+- SIGUSR2 resume: s1 reconnected through the proxy, caught up, released/acked
+  row 510 (blocked during partition), replicated local row 511, and resumed
+  sync row 512; acked rows `500,510,511,512` checksum
+  `4:269fb4092f6d6c114573d317eac20ecf` matched primary+s1.
+- Bounded delay latency (client-observed `synchronous_commit=on`, 20 commits,
+  **not** a production SLA):
+  - Trust, 20 ms/direction: min/avg/p50/p95/p99/max =
+    `42.981/49.943/45.687/87.640/88.294/88.294` ms.
+  - TLS/SCRAM (verify-full through proxy + TLS walsender), 50 ms/direction:
+    min/avg/p50/p95/p99/max =
+    `103.089/115.970/108.339/150.468/152.191/152.191` ms.
+  - Latency row checksum `20:8cb28bba060ff15250837ee71c483d1d` matched on s1.
+- 10 s soak with proxy active: trust 237 acked / 0 worker errors; TLS 91 acked
+  / 0 worker errors; pause/restart queued SyncRep waiters 3/2 released; all
+  acked rows primary+s1; `sync_state=sync`; cascade/chain still PASS.
+
+TLS cert/credential rotation results (TLS run):
+
+- Disposable CA + server leaf rotated on disk (serial `1001 -> 2002`, SHA-256
+  fingerprint changed, `not_after` changed Dec 24 -> Dec 25 2026), overlap CA
+  bundle installed then narrowed to new CA; primary+s1+s2 reloaded via
+  `pg_reload_conf`/SIGHUP; `openssl s_client -starttls postgres` verified new
+  serial/fingerprint/not_after on primary (and s1/s2 reload).
+- New connections reject old-only CA; an established persistent TLS client
+  session survived reload (same backend pid, committed sync row 480).
+- Existing walsenders were terminated; s1+s2 reconnected with TLSv1.3 using the
+  rotated cert/trust bundle and new SCRAM passfile; sync rows 481/482 applied;
+  acked rows `480,481,482` present.
+- SCRAM password rotated on primary and replicated to s1/s2; mode-0600 passfile
+  rewritten with proxy-port entry; old password rejected, new password accepted
+  on primary+s1+s2; walsenders reconnected again; no disposable password/cert
+  secret found in server logs/steps (credential DDL suppresses
+  `log_min_error_statement` for statement logging in debug1 logs).
+- TLS/SCRAM + proxy passfile fix: standby connections through the proxy now use
+  a passfile entry for `--proxy-port`; `--cert-rotation` requires `--tls-scram`.
+- Soak drain monitor fixed to avoid busy-waiting for zero SyncRep waiters under
+  continuous proxy-delayed workers (probe completion/replay + acked-line
+  progress are the release signals).
+
+**Remaining gaps after W156.** Still disposable single-host experimental
+safety/semantics evidence, **not** production HA/failover/SLA: no
+fencing/quorum manager/leader election/automatic failover; no hours/24-72h
+soak; no real multi-host network/netem/cross-host latency (the proxy is a
+localhost deterministic TCP fault injector, not production network
+emulation); no power-loss/fsync fault injection; no external PKI/HSM/mTLS
+client-certificate auth or production credential-store integration (rotation
+here is self-signed disposable CA/leaf + passfile); x86_64/release/full-feature
+artifacts and hosted `experimental-live-drills` `sync-rep` dispatch remain
+unverified; pgrust promotion remains gated/experimental. Native PostgreSQL 18
+remains the source of truth.
+
 ## Related documents
 
 - `docs/runbooks/replication-failover.md`

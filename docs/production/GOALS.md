@@ -1407,6 +1407,31 @@ Details: `docs/production/soak-linux-results.md` (“W133 24h Linux soak
   multi-host, power-loss/fsync, x86_64/release, long chains, cert rotation/
   mTLS/credential stores and hosted workflows remain open.
 
+- **W156 sync-rep partition proxy + TLS cert/credential rotation:**
+  `sync_replication_drill.sh` adds `--partition-proxy` (+ `--proxy-port`
+  55456, `--proxy-delay-ms` 20, `--proxy-commits` 20) with a privilege-free
+  Perl-core TCP proxy `scripts/replication/tcp_partition_proxy.pl` (works under
+  `postgres:18 --network none`, TLS end-to-end) and `--cert-rotation` (requires
+  `--tls-scram`: disposable CA/leaf + client trust bundle reload via
+  SIGHUP/`pg_reload_conf`, `openssl s_client -starttls postgres` new
+  serial/fingerprint/not_after checks, old established session preserved,
+  old-only CA rejected, walsender reconnect, SCRAM password mode-0600 passfile
+  rotation old-rejected/new-accepted, logs scanned for secrets). Live on reused
+  W140/W150 Linux aarch64 artifact under
+  `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w156-syncrep/`: trust 20 ms
+  delay + cascade/chain + 10 s soak PASS 15 steps (acked proxy rows
+  `500,510,511,512` checksum `4:269fb4092f6d6c114573d317eac20ecf`, latency p99
+  88.3 ms, 237 soak acked/0 errors); TLS/SCRAM 50 ms delay + cert rotation +
+  proxy + cascade/chain + 10 s soak PASS 17 steps (serial `1001->2002`, old CA
+  rejected, old session preserved, old password rejected/new accepted, proxy
+  latency p99 152.2 ms, 91 soak acked/0 errors); offline tests **60**;
+  `experimental_report.py` and workflow TLS run fail-closed on new fields.
+  Script-only fixes: proxy-port passfile entry, secret statement-log
+  suppression, soak drain monitor; no pgrust Rust TLS/walsender/sync-rep bug
+  found (reload works, old sessions survive). Still experimental disposable
+  single-host evidence: no fencing/quorum/auto-failover, hours/24-72h soak, real
+  multi-host network/netem, power-loss/fsync, external PKI/HSM/mTLS credential
+  stores, x86_64/release, or hosted workflow dispatch.
 - **W149 WALGEN publication/loader wiring + live PITR negatives:** logged
   columnar publishes now emit `XLOG_SMGR_TABLE_DIR_GEN` and write/replace
   `dir/WALGEN` via tmp + durable rename; `MANIFEST_RESERVED_WALGEN`

@@ -73,9 +73,21 @@ timeline 3 preserving acked rows/checksum, clear copied
 verified across the chain). Live trust 120 s soak (87,435 acked, p50/p95/p99
 3.389/6.397/9.413 ms), TLS 60 s soak (45,992 acked, 3.117/5.974/8.908 ms) and
 native 30 s soak with cascade+chain PASS, 0 worker errors (34 offline tests).
+W156 adds `--partition-proxy` (deterministic localhost TCP proxy freeze/drop/
+reconnect + bounded per-direction delay) and `--cert-rotation` (requires
+`--tls-scram`; disposable CA/leaf + SCRAM password/passfile reload with new
+serial/fingerprint/not_after verification, old-session survival and walsender
+reconnect). Live trust 20 ms-delay proxy run (acked rows 500..512, latency p99
+88.3 ms, 10 s soak 237 acked) and TLS/SCRAM 50 ms-delay cert-rotation+proxy run
+(serial 1001->2002, old connection preserved, old CA rejected, old password
+rejected/new accepted, 10 s soak 91 acked, latency p99 152.2 ms) PASS on the
+reused Linux aarch64 artifact; 60 offline tests. Still disposable
+single-host experimental evidence, not production HA/fencing/SLA, real
+multi-host network emulation, long soak, or external PKI/HSM/mTLS credential
+stores.
 RPO=0 is the acknowledged-commit safety property under an active synchronous
 configuration; it is **not** a production HA or automatic-failover claim (see
-§6.4 and W140/W142/W148/W150 results in
+§6.4 and W140/W142/W148/W150/W156 results in
 `docs/production/replication-live-results.md`). Re-run the preflight matrix and drills against the
 exact pgrust binary and native PostgreSQL 18 build you deploy and archive the
 JSON reports as the evidence record.
@@ -494,6 +506,44 @@ scripts/replication/sync_replication_drill.sh \
   --cascade-port 55455 --soak-seconds 120 --timeout 90 --work-dir /tmp \
   --report /tmp/pgrust-sync-rep-cascade-report.json
 ```
+
+Optional deterministic partition/delay proxy and cert/credential rotation
+(disposable, opt-in; keep default behavior unchanged):
+
+```bash
+# Route sync standby s1 through a localhost TCP proxy (Perl core modules; no
+# kernel privileges, works with --network none, TLS end-to-end). SIGSTOP freeze
+# and SIGUSR1 drop/reject verify a synchronous commit blocks on SyncRep with no
+# silent ack, old primary local commit still works while s1 remains in recovery
+# (unfenced; no auto-failover/fencing claim), SIGUSR2 resume reconnects/catches
+# up, and --proxy-delay-ms N (default 20) reports bounded commit latency p99.
+scripts/replication/sync_replication_drill.sh \
+  --pg-bin "$PG_BIN" --pgrust-bin "$PGRUST_BIN_DIR" \
+  --pgrust-share-dir "$PGRUST_PGSHAREDIR" \
+  --partition-proxy --proxy-port 55456 --proxy-delay-ms 50 --proxy-commits 20 \
+  --primary-port 55452 --replica1-port 55453 --replica2-port 55454 \
+  --timeout 90 --work-dir /tmp --report /tmp/pgrust-sync-rep-proxy-report.json
+
+# Requires --tls-scram: rotate disposable CA/server cert+key/client trust
+# bundle on disk, reload via pg_reload_conf/SIGHUP, verify new serial/fingerprint/
+# not_after via openssl s_client, established session survival, walsender
+# reconnect, and SCRAM password/passfile rotation (old rejected, new accepted,
+# no secret in logs). Self-signed disposable only, not external PKI/HSM/mTLS.
+scripts/replication/sync_replication_drill.sh \
+  --pg-bin "$PG_BIN" --pgrust-bin "$PGRUST_BIN_DIR" \
+  --pgrust-share-dir "$PGRUST_PGSHAREDIR" --tls-scram --cert-rotation \
+  --primary-port 55472 --replica1-port 55473 --replica2-port 55474 \
+  --timeout 90 --work-dir /tmp --report /tmp/pgrust-sync-rep-rotation-report.json
+```
+
+`--partition-proxy` is a single-host deterministic TCP fault injector for
+synchronous-commit semantics, not a multi-host network/netem or production
+network-partition test; it does not add fencing, quorum management, or
+automatic failover. `--cert-rotation` uses disposable self-signed CA/leaf and
+SCRAM passfile files under the run dir (removed with the run dir unless
+`--keep`); it verifies reload semantics, not an external PKI/HSM or production
+credential store. Credential DDL in the drill suppresses statement logging so
+disposable secrets do not leak into kept debug logs.
 
 The high-load step is bounded (`--load-workers` default 4, max 8;
 `--load-commits` default 25, max 200, total <=1000; timeout `2*--timeout`;
