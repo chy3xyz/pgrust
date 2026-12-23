@@ -341,12 +341,30 @@ assert s["row_count"] == 4, s
 assert s["rss"]["target_conns"] == 100, s
 assert abs(s["rss"]["mb_per_conn"] - 0.5) < 1e-6, s
 assert s["thresholds"]["max_mb_per_conn"] == 1.0, s
+assert s["thresholds"]["max_missed_intervals"] == 0, s
+assert s["cadence"]["expected_interval_s"] == 30, s["cadence"]
+assert s["cadence"]["max_gap_s"] == 30, s["cadence"]
+assert s["cadence"]["missed_intervals"] == 0, s["cadence"]
+assert s["cadence"]["row_count"] == 4, s["cadence"]
+checks = {c["name"]: c for c in s["checks"]}
+assert checks["sample_cadence"]["passed"] is True, checks["sample_cadence"]
 PY
 then
     ok "collect summary JSON uses metadata thresholds and reports expected values"
 else
     not_ok "collect summary JSON assertions failed"
 fi
+check_contains "$OUT" "[PASS] sample_cadence" "collect prints PASS sample_cadence"
+
+# Direct analyzer CLI: metadata interval passes clean run; missing interval and
+# gapped run fail closed; explicit --max-missed-intervals override works.
+run_capture python3 "$REPORT" --csv "$STABLE/samples.csv" --metadata "$STABLE/run-meta.json"
+check_rc 0 "soak_report direct clean CSV with metadata interval"
+check_contains "$OUT" "[PASS] sample_cadence" "soak_report clean prints PASS sample_cadence"
+run_capture python3 "$REPORT" --csv "$STABLE/samples.csv"
+check_rc 1 "soak_report fails closed without expected sample interval"
+check_contains "$OUT" "[FAIL] sample_cadence" "soak_report missing interval fails sample_cadence"
+check_contains "$OUT" "missing expected sample interval" "soak_report explains missing expected sample interval"
 
 GAP_RUN="$TMPROOT/gap/run/soak"
 make_meta "$GAP_RUN" completed 0
@@ -355,6 +373,46 @@ run_capture bash "$SOAK_LONG" --status --output-dir "$GAP_RUN"
 check_rc 0 "soak_long --status on gapped synthetic run"
 check_contains "$OUT" "max_gap_s=120 missed_intervals~3" "status detects gap cadence"
 check_contains "$OUT" "WARNING: sample gap detected" "status warns on sample gap"
+run_capture bash "$SOAK_LONG" --collect --output-dir "$GAP_RUN"
+check_rc 1 "soak_long --collect fails closed on sample gap"
+check_contains "$OUT" "SOAK RESULT: FAIL" "gapped collect prints FAIL"
+check_contains "$OUT" "[FAIL] sample_cadence" "gapped collect names sample_cadence"
+if python3 - "$GAP_RUN/summary.json" <<'PY'
+import json
+import sys
+with open(sys.argv[1], "r", encoding="utf-8") as handle:
+    s = json.load(handle)
+assert s["pass"] is False, s
+assert s["cadence"]["expected_interval_s"] == 30, s["cadence"]
+assert s["cadence"]["max_gap_s"] == 120, s["cadence"]
+assert s["cadence"]["missed_intervals"] == 3, s["cadence"]
+assert s["cadence"]["gap_count"] == 1, s["cadence"]
+assert s["cadence"]["row_count"] == 5, s["cadence"]
+checks = {c["name"]: c for c in s["checks"]}
+assert checks["sample_cadence"]["passed"] is False, checks["sample_cadence"]
+assert checks["sample_cadence"]["actual"] == 3, checks["sample_cadence"]
+assert checks["sample_cadence"]["limit"] == 0, checks["sample_cadence"]
+assert checks["per_connection_memory"]["passed"] is True, checks["per_connection_memory"]
+assert checks["rss_slope"]["passed"] is True, checks["rss_slope"]
+assert checks["errors"]["passed"] is True, checks["errors"]
+assert checks["timeouts"]["passed"] is True, checks["timeouts"]
+PY
+then
+    ok "gapped collect summary is pass=false with exact sample_cadence counts"
+else
+    not_ok "gapped collect summary assertions failed"
+fi
+run_capture bash "$SOAK_LONG" --status --output-dir "$GAP_RUN"
+check_rc 0 "soak_long --status after gapped collect"
+check_contains "$OUT" "summary: pass=false" "gapped status digest reports pass=false"
+check_contains "$OUT" "[FAIL] sample_cadence" "gapped status digest reports FAIL sample_cadence"
+check_contains "$OUT" "WARNING: sample gap detected" "gapped status retains cadence warning"
+run_capture python3 "$REPORT" --csv "$GAP_RUN/samples.csv" \
+    --metadata "$GAP_RUN/run-meta.json" --max-missed-intervals 3
+check_rc 0 "soak_report explicit --max-missed-intervals diagnostic override"
+run_capture python3 "$REPORT" --csv "$GAP_RUN/samples.csv" \
+    --expected-sample-interval 30
+check_rc 1 "soak_report explicit interval still fails gapped CSV"
 
 FAIL_RUN="$TMPROOT/fail/run/soak"
 make_meta "$FAIL_RUN" completed 0
@@ -699,7 +757,7 @@ with open(path, "w", encoding="utf-8") as handle:
     json.dump(meta, handle)
 PY
 run_capture bash "$SOAK_LONG" --collect --output-dir "$CI_GAP/soak"
-check_rc 0 "prepare ci-gap summary"
+check_rc 1 "prepare ci-gap summary via gap-failing collect"
 cat > "$CI_GAP/container-meta.json" <<'EOF'
 {"status": "completed", "soak_rc": 0, "commit": "testcommit"}
 EOF

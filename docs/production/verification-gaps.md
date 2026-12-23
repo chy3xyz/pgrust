@@ -1979,6 +1979,24 @@ provenance attestations; hosted dry-run/tag release unexecuted. Evidence:
   `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w161-powerloss/`.
 
 
+### W171 update (2026-12-23): long-soak report cadence gap gate
+
+- Added fail-closed sample-cadence gating to `scripts/soak/soak_report.py`
+  via `--metadata` `sample_interval_s` or `--expected-sample-interval`,
+  `--max-missed-intervals` default 0, top-level `cadence` summary and
+  `sample_cadence` check (post sample excluded; missing expected interval/
+  insufficient or non-monotonic elapsed fails closed). `soak_long.sh`
+  checkpoints/`--collect` forward metadata-derived interval and keep
+  `--status` gap warning/digest; memory/slope/error/timeout thresholds
+  unchanged. Offline tests: `test_soak_long.sh` 117 checks and
+  `soak_report.py --self-test` 10 cases (verify-all expectation updated),
+  `soak_ci_report.py --self-test` 6 unchanged. Read-only copy of W139 running
+  snapshot under `w171-long-soak-cadence/` now fails `sample_cadence`
+  (`actual=681 limit=0`, `max_gap_s=13349`, 3 gaps) while
+  `per_connection_memory`/`rss_slope`/errors PASS; W139 final collection via
+  old worktree automation remains gap-tainted/incomplete (not a clean 24h
+  PASS), and clean 24h/72h evidence on a wake-safe host remains open.
+
 ### W170 update (2026-12-23): experimental automatic failover state machine
 
 - Added `scripts/replication/ha_auto_failover_drill.sh` (gated

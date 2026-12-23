@@ -29,7 +29,14 @@ and `.../pmset-sleep-wake-2026-12-23.log`; verified with `--verify-log`: max
 continuous sleep episode 13,389 s = 3h43m09s, 13,329 s total sleep-state time,
 2 clamshell events, 1 full wake, 12 darkwake events). The run is
 **gap-tainted/incomplete evidence, not a clean 24h result**. Analyzer/analyzer
-thresholds are unchanged and must not be relaxed to hide a host gap.
+thresholds are unchanged and must not be relaxed to hide a host gap. W171
+also gates sample cadence in `soak_report.py`/`soak_long.sh` (default 0
+allowed missed intervals): re-analysis of a read-only W139 copy fails
+`sample_cadence` (`missed_intervals=681`, `max_gap_s=13349`) while memory and
+slope checks still pass; evidence under
+`/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w171-long-soak-cadence/`. The
+already-running W139 automation still uses its old worktree scripts, so its
+final collect remains gap-tainted; rerun cleanly with this gate and the guard.
 
 ## Required owner actions before a clean run (macOS host)
 
@@ -128,7 +135,10 @@ Sleep` event, or an incomplete sleep episode.
 - Preflight/watch do not alter soak CSV/summary/thresholds. A guard/verify
   failure means the host window is not clean: do not report the run as a clean
   24h/72h PASS; collect/inspect soak artifacts honestly and rerun on a
-  wake-safe host.
+  wake-safe host. W171's `soak_report.py`/`soak_long.sh` cadence gate also
+  fails closed on host/VM gaps (`[FAIL] sample_cadence`, default 0 missed
+  intervals), so a gap-tainted collect cannot produce `summary.pass=true`;
+  thresholds remain unchanged.
 
 Linux example (dedicated host/VM; adapt output dirs):
 

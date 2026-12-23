@@ -6,6 +6,9 @@ Stdlib only. The analyzer computes:
   * baseline / peak / end RSS (and PSS when present),
   * steady-state (hold phase) RSS and MB-per-connection estimate,
   * linear RSS slope over the hold phase (MB/hour, R^2),
+  * sample cadence (expected interval from --metadata sample_interval_s or
+    --expected-sample-interval; missed intervals above --max-missed-intervals
+    fail sample_cadence, excluding the final post-workload sample),
   * client errors / admission timeouts / query cancels when recorded,
   * pass/fail against configurable thresholds.
 
@@ -257,9 +260,30 @@ def linear_slope(points):
     return slope, r2, n
 
 
+def _positive_number(value):
+    number = _to_number(value)
+    if number is None or number <= 0:
+        return None
+    return number
+
+
+def _derive_expected_interval(expected_sample_interval, metadata):
+    """Resolve the expected sample interval (explicit arg > metadata)."""
+    if expected_sample_interval is not None:
+        explicit = _positive_number(expected_sample_interval)
+        if explicit is not None:
+            return explicit, "arg"
+    if isinstance(metadata, dict):
+        from_meta = _positive_number(metadata.get("sample_interval_s"))
+        if from_meta is not None:
+            return from_meta, "metadata"
+    return None, "missing"
+
+
 def analyze(rows, target_conns_override=None, max_mb_per_conn=1.0,
             max_slope_mb_per_hour=1.0, max_errors=0, max_timeouts=0,
-            metadata=None):
+            metadata=None, expected_sample_interval=None,
+            max_missed_intervals=0):
     if not rows:
         raise ValueError("CSV contains no data rows")
 
@@ -369,12 +393,96 @@ def analyze(rows, target_conns_override=None, max_mb_per_conn=1.0,
     rss_sample_count = len(rss_rows)
     checks = []
 
+    expected_interval, expected_source = _derive_expected_interval(
+        expected_sample_interval, metadata
+    )
+    cadence_elapsed = []
+    cadence_non_monotonic = 0
+    for row in rows:
+        if row.get("phase") == "post":
+            # The post sample is taken after workload shutdown/grace and is not
+            # part of the continuous soak cadence (same policy as bounded CI).
+            continue
+        elapsed = _to_number(row.get("elapsed_s"))
+        if elapsed is not None:
+            cadence_elapsed.append(elapsed)
+
+    cadence = {
+        "expected_interval_s": _round(expected_interval, 4) if expected_interval is not None else None,
+        "max_gap_s": None,
+        "missed_intervals": None,
+        "gap_count": None,
+        "row_count": len(rows),
+        "elapsed_row_count": len(cadence_elapsed),
+        "allowed_missed_intervals": max_missed_intervals,
+        "expected_interval_source": expected_source,
+    }
+    if len(cadence_elapsed) >= 2:
+        deltas = [b - a for a, b in zip(cadence_elapsed, cadence_elapsed[1:])]
+        cadence_non_monotonic = sum(1 for delta in deltas if delta < 0)
+        nonneg_gaps = [delta for delta in deltas if delta >= 0]
+        max_gap = max(nonneg_gaps) if nonneg_gaps else 0.0
+        cadence["max_gap_s"] = round(max_gap, 3)
+        if expected_interval is not None:
+            missed_by_gap = [
+                max(0, int(round(gap / expected_interval)) - 1)
+                for gap in nonneg_gaps
+            ]
+            cadence["missed_intervals"] = sum(missed_by_gap)
+            cadence["gap_count"] = sum(1 for missed in missed_by_gap if missed > 0)
+
+    cadence_passed = False
+    cadence_detail = ""
+    if len(cadence_elapsed) < 2:
+        cadence_detail = (
+            "insufficient elapsed samples for cadence check "
+            f"(need >=2 non-post rows, got {len(cadence_elapsed)})"
+        )
+        notes.append("sample cadence not verified: " + cadence_detail)
+    elif expected_interval is None:
+        cadence_detail = (
+            "missing expected sample interval (provide --expected-sample-interval "
+            "or metadata sample_interval_s)"
+        )
+        notes.append("sample cadence not verified: " + cadence_detail)
+    elif cadence_non_monotonic > 0:
+        cadence_detail = (
+            f"non-monotonic elapsed_s in {cadence_non_monotonic} adjacent sample pair(s)"
+        )
+        notes.append("sample cadence check failed: " + cadence_detail)
+    else:
+        missed = cadence["missed_intervals"]
+        cadence_passed = missed <= max_missed_intervals
+        cadence_detail = (
+            f"rows={cadence['row_count']} elapsed_rows={len(cadence_elapsed)} "
+            f"expected_interval_s={_fmt(expected_interval)} "
+            f"max_gap_s={_fmt(cadence['max_gap_s'])} "
+            f"missed_intervals={missed} allowed={max_missed_intervals} "
+            f"gaps={cadence['gap_count']}"
+        )
+        if not cadence_passed:
+            notes.append(
+                "sample cadence gap detected: "
+                f"missed_intervals={missed} exceeds allowed={max_missed_intervals} "
+                f"(expected_interval_s={_fmt(expected_interval)}, "
+                f"max_gap_s={_fmt(cadence['max_gap_s'])}, "
+                f"gaps={cadence['gap_count']})"
+            )
+
     checks.append({
         "name": "samples",
         "passed": rss_sample_count >= 2,
         "actual": rss_sample_count,
         "limit": 2,
         "detail": "at least two RSS samples are required to assess stability",
+    })
+    checks.append({
+        "name": "sample_cadence",
+        "passed": cadence_passed,
+        "actual": cadence["missed_intervals"],
+        "limit": max_missed_intervals,
+        "unit": "missed intervals",
+        "detail": cadence_detail,
     })
     checks.append({
         "name": "server_alive",
@@ -465,7 +573,9 @@ def analyze(rows, target_conns_override=None, max_mb_per_conn=1.0,
             "max_slope_mb_per_hour": max_slope_mb_per_hour,
             "max_errors": max_errors,
             "max_timeouts": max_timeouts,
+            "max_missed_intervals": max_missed_intervals,
         },
+        "cadence": cadence,
         "checks": checks,
         "pass": passed,
         "notes": notes,
@@ -564,12 +674,18 @@ def _self_test():
             make_row(7211, "post", 149000),
         ])
         s1 = analyze(read_samples(path1), target_conns_override=100,
-                     max_mb_per_conn=1.0, max_slope_mb_per_hour=1.0)
+                     max_mb_per_conn=1.0, max_slope_mb_per_hour=1.0,
+                     expected_sample_interval=3600)
         assert s1["pass"] is True, s1
         assert s1["rss"]["slope_mb_per_hour"] == 0.0, s1["rss"]
         expected_mb = (150000 - 100000) / 1024.0 / 100.0
         assert abs(s1["rss"]["mb_per_conn"] - expected_mb) < 1e-3, s1["rss"]
         assert all(c["passed"] for c in s1["checks"]), s1["checks"]
+        assert s1["cadence"]["missed_intervals"] == 0, s1["cadence"]
+        assert s1["cadence"]["expected_interval_s"] == 3600.0, s1["cadence"]
+        # The post-workload row is excluded from continuous cadence.
+        assert s1["cadence"]["row_count"] == 5, s1["cadence"]
+        assert s1["cadence"]["elapsed_row_count"] == 4, s1["cadence"]
 
         # Case 2: RSS creep over the hold phase fails the slope threshold.
         path2 = os.path.join(tmp, "leak.csv")
@@ -580,7 +696,8 @@ def _self_test():
             make_row(7210, "hold", 200000),
         ])
         s2 = analyze(read_samples(path2), target_conns_override=100,
-                     max_mb_per_conn=1.0, max_slope_mb_per_hour=1.0)
+                     max_mb_per_conn=1.0, max_slope_mb_per_hour=1.0,
+                     expected_sample_interval=3600)
         assert s2["pass"] is False, s2
         checks2 = {c["name"]: c for c in s2["checks"]}
         assert checks2["rss_slope"]["passed"] is False, checks2["rss_slope"]
@@ -597,7 +714,8 @@ def _self_test():
             make_row(3610, "hold", 300000),
         ])
         s3 = analyze(read_samples(path3), target_conns_override=100,
-                     max_mb_per_conn=1.0, max_slope_mb_per_hour=1.0)
+                     max_mb_per_conn=1.0, max_slope_mb_per_hour=1.0,
+                     expected_sample_interval=3600)
         assert s3["pass"] is False, s3
         checks3 = {c["name"]: c for c in s3["checks"]}
         assert checks3["per_connection_memory"]["passed"] is False, checks3["per_connection_memory"]
@@ -612,7 +730,8 @@ def _self_test():
         ])
         s4 = analyze(read_samples(path4), target_conns_override=100,
                      max_mb_per_conn=1.0, max_slope_mb_per_hour=1.0,
-                     max_errors=0, max_timeouts=0)
+                     max_errors=0, max_timeouts=0,
+                     expected_sample_interval=3600)
         assert s4["pass"] is False, s4
         checks4 = {c["name"]: c for c in s4["checks"]}
         assert checks4["errors"]["passed"] is False, checks4["errors"]
@@ -631,7 +750,8 @@ def _self_test():
             {"timestamp": "t2", "elapsed_s": 3610, "phase": "hold", "rss_kb": 120000,
              "target_conns": 100, "server_alive": 0},
         ])
-        s5 = analyze(read_samples(path5), max_mb_per_conn=1.0, max_slope_mb_per_hour=1.0)
+        s5 = analyze(read_samples(path5), max_mb_per_conn=1.0,
+                     max_slope_mb_per_hour=1.0, expected_sample_interval=3600)
         assert s5["pass"] is False, s5
         checks5 = {c["name"]: c for c in s5["checks"]}
         assert checks5["server_alive"]["passed"] is False, checks5["server_alive"]
@@ -641,10 +761,104 @@ def _self_test():
 
         # Case 6: metadata embedding and JSON serializability.
         summary = analyze(read_samples(path1), target_conns_override=100,
-                          metadata={"host": "127.0.0.1", "db": "postgres"})
+                          metadata={"host": "127.0.0.1", "db": "postgres"},
+                          expected_sample_interval=3600)
         encoded = json.dumps(summary, allow_nan=False)
         assert '"metadata"' in encoded and '"pass": true' in encoded
-        print("self-test OK: 6 cases passed")
+        assert summary["cadence"]["missed_intervals"] == 0, summary["cadence"]
+
+        # Case 7: metadata-derived string sample_interval_s, regular non-post
+        # cadence, and a large excluded post sample pass.
+        path7 = os.path.join(tmp, "cadence-clean.csv")
+        _write_csv(path7, base_fields, [
+            make_row(0, "baseline", 100000),
+            make_row(30, "hold", 150000),
+            make_row(60, "hold", 150000),
+            make_row(90, "hold", 150000),
+            make_row(120, "hold", 150000),
+            make_row(900, "post", 149000),
+        ])
+        s7 = analyze(read_samples(path7), target_conns_override=100,
+                     metadata={"sample_interval_s": "30"})
+        assert s7["pass"] is True, s7
+        assert s7["cadence"]["expected_interval_s"] == 30.0, s7["cadence"]
+        assert s7["cadence"]["expected_interval_source"] == "metadata", s7["cadence"]
+        assert s7["cadence"]["missed_intervals"] == 0, s7["cadence"]
+        assert s7["cadence"]["max_gap_s"] == 30.0, s7["cadence"]
+        assert s7["cadence"]["row_count"] == 6, s7["cadence"]
+        assert s7["cadence"]["elapsed_row_count"] == 5, s7["cadence"]
+        checks7 = {c["name"]: c for c in s7["checks"]}
+        assert checks7["sample_cadence"]["passed"] is True, checks7["sample_cadence"]
+
+        # Case 8: a wall-time gap fails sample_cadence while memory/slope/error
+        # checks still pass. 150s gap at 30s interval misses 4 intervals.
+        path8 = os.path.join(tmp, "cadence-gap.csv")
+        _write_csv(path8, base_fields, [
+            make_row(0, "baseline", 100000),
+            make_row(30, "hold", 150000),
+            make_row(60, "hold", 150000),
+            make_row(210, "hold", 150000),
+            make_row(215, "post", 149000),
+        ])
+        s8 = analyze(read_samples(path8), target_conns_override=100,
+                     metadata={"sample_interval_s": 30})
+        assert s8["pass"] is False, s8
+        checks8 = {c["name"]: c for c in s8["checks"]}
+        assert checks8["sample_cadence"]["passed"] is False, checks8["sample_cadence"]
+        assert checks8["sample_cadence"]["actual"] == 4, checks8["sample_cadence"]
+        assert checks8["sample_cadence"]["limit"] == 0, checks8["sample_cadence"]
+        assert checks8["sample_cadence"]["unit"] == "missed intervals", checks8["sample_cadence"]
+        assert checks8["per_connection_memory"]["passed"] is True, checks8["per_connection_memory"]
+        assert checks8["rss_slope"]["passed"] is True, checks8["rss_slope"]
+        assert checks8["errors"]["passed"] is True, checks8["errors"]
+        assert s8["cadence"]["expected_interval_s"] == 30.0, s8["cadence"]
+        assert s8["cadence"]["max_gap_s"] == 150.0, s8["cadence"]
+        assert s8["cadence"]["missed_intervals"] == 4, s8["cadence"]
+        assert s8["cadence"]["gap_count"] == 1, s8["cadence"]
+        assert s8["cadence"]["row_count"] == 5, s8["cadence"]
+        assert s8["cadence"]["elapsed_row_count"] == 4, s8["cadence"]
+        assert any("sample cadence gap detected" in note for note in s8["notes"]), s8["notes"]
+        # Explicit diagnostic override can allow known gaps only when asked;
+        # default remains zero missed intervals.
+        s8_allowed = analyze(read_samples(path8), target_conns_override=100,
+                             metadata={"sample_interval_s": 30},
+                             max_missed_intervals=4)
+        checks8a = {c["name"]: c for c in s8_allowed["checks"]}
+        assert checks8a["sample_cadence"]["passed"] is True, checks8a["sample_cadence"]
+        assert checks8a["sample_cadence"]["limit"] == 4, checks8a["sample_cadence"]
+        assert s8_allowed["thresholds"]["max_missed_intervals"] == 4
+
+        # Case 9: missing expected sample interval fails closed, not pass.
+        path9 = os.path.join(tmp, "cadence-missing-interval.csv")
+        _write_csv(path9, base_fields, [
+            make_row(0, "baseline", 100000),
+            make_row(30, "hold", 150000),
+            make_row(60, "hold", 150000),
+        ])
+        s9 = analyze(read_samples(path9), target_conns_override=100)
+        assert s9["pass"] is False, s9
+        checks9 = {c["name"]: c for c in s9["checks"]}
+        assert checks9["sample_cadence"]["passed"] is False, checks9["sample_cadence"]
+        assert s9["cadence"]["expected_interval_s"] is None, s9["cadence"]
+        assert s9["cadence"]["expected_interval_source"] == "missing", s9["cadence"]
+        assert s9["cadence"]["missed_intervals"] is None, s9["cadence"]
+        assert any("missing expected sample interval" in note for note in s9["notes"]), s9["notes"]
+
+        # Case 10: fewer than two non-post cadence samples fails closed.
+        path10 = os.path.join(tmp, "cadence-short.csv")
+        _write_csv(path10, base_fields, [
+            make_row(0, "baseline", 100000),
+        ])
+        s10 = analyze(read_samples(path10), target_conns_override=100,
+                      metadata={"sample_interval_s": 30})
+        assert s10["pass"] is False, s10
+        checks10 = {c["name"]: c for c in s10["checks"]}
+        assert checks10["sample_cadence"]["passed"] is False, checks10["sample_cadence"]
+        assert checks10["samples"]["passed"] is False, checks10["samples"]
+        assert s10["cadence"]["elapsed_row_count"] == 1, s10["cadence"]
+        assert s10["cadence"]["missed_intervals"] is None, s10["cadence"]
+        assert any("insufficient elapsed samples" in note for note in s10["notes"]), s10["notes"]
+        print("self-test OK: 10 cases passed")
     return 0
 
 
@@ -666,6 +880,10 @@ def main(argv=None):
                         help="maximum allowed client error count (default: 0)")
     parser.add_argument("--max-timeouts", type=int, default=0,
                         help="maximum allowed admission queue timeout count (default: 0)")
+    parser.add_argument("--expected-sample-interval", type=float, default=None,
+                        help="expected sample interval in seconds (default: metadata sample_interval_s; required for sample_cadence)")
+    parser.add_argument("--max-missed-intervals", type=int, default=0,
+                        help="maximum allowed missed sample intervals before sample_cadence fails (default: 0)")
     parser.add_argument("--self-test", action="store_true",
                         help="run synthetic CSV unit tests and exit")
     args = parser.parse_args(argv)
@@ -674,6 +892,12 @@ def main(argv=None):
         return _self_test()
     if not args.csv:
         parser.error("--csv is required (or use --self-test)")
+    if args.expected_sample_interval is not None and (
+            not math.isfinite(args.expected_sample_interval)
+            or args.expected_sample_interval <= 0):
+        parser.error("--expected-sample-interval must be a positive number")
+    if args.max_missed_intervals < 0:
+        parser.error("--max-missed-intervals must be >= 0")
 
     metadata = None
     if args.metadata:
@@ -694,6 +918,8 @@ def main(argv=None):
             max_errors=args.max_errors,
             max_timeouts=args.max_timeouts,
             metadata=metadata,
+            expected_sample_interval=args.expected_sample_interval,
+            max_missed_intervals=args.max_missed_intervals,
         )
     except (OSError, ValueError) as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
