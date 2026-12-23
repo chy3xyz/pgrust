@@ -36,6 +36,7 @@
 
 mod binding;
 mod columnar;
+mod repair;
 mod wal;
 mod walgen;
 
@@ -71,6 +72,7 @@ enum Mode {
     Check,
     Disable,
     Enable,
+    RepairWalgen,
 }
 
 #[derive(Default)]
@@ -193,6 +195,9 @@ Options:
       --pgrc-spool=DIR     check pgrcolumnar spool entries under DIR (repeatable)
       --wal-dir=DIR        bind pgrcolumnar archive/spool files to FILE_REF
                            WAL records under DIR (repeatable)
+      --repair-walgen      rebuild missing/corrupt/stale WALGEN stamps only
+                           when provably matching manifests/WAL (offline;
+                           requires --wal-dir and a shut-down cluster)
   -N, --no-sync            do not wait for changes to be written safely to disk
   -P, --progress           show progress information
   -v, --verbose            output verbose messages
@@ -201,7 +206,8 @@ Options:
 
 If no data directory (DATADIR) is specified, the environment variable PGDATA
 is used. --check also validates PGDATA/pg_pgrc_spool when that directory exists;
---pgrc-archive/--pgrc-spool/--wal-dir are read-only and only valid with --check.
+--pgrc-archive/--pgrc-spool are read-only and only valid with --check;
+--wal-dir is read-only with --check and is also accepted with --repair-walgen.
 
 Report bugs to <pgsql-bugs@lists.postgresql.org>.
 PostgreSQL home page: <https://www.postgresql.org/>
@@ -235,7 +241,7 @@ fn skipfile(name: &str) -> bool {
 /// numbers, no leading zeroes) with the same flat directory vocabulary:
 /// columnar manifests, parts, sidecars, and row-ID state rather than 8 KiB
 /// heap pages.
-fn parse_pgrcolumnar_table_dir(name: &str) -> Option<(Option<u32>, u64)> {
+pub(crate) fn parse_pgrcolumnar_table_dir(name: &str) -> Option<(Option<u32>, u64)> {
     fn decimal_u64(s: &str) -> Option<u64> {
         if s.is_empty() || (s.len() > 1 && s.starts_with('0')) {
             return None;
@@ -437,6 +443,10 @@ fn parse_options(args: &[String]) -> ParsedOptions {
                 "enable" => {
                     reject_inline_value(name, &inline_val);
                     opt.mode = Mode::Enable;
+                }
+                "repair-walgen" => {
+                    reject_inline_value(name, &inline_val);
+                    opt.mode = Mode::RepairWalgen;
                 }
                 "no-sync" => {
                     reject_inline_value(name, &inline_val);
@@ -768,7 +778,7 @@ fn scan_file(ctx: &mut Context, fn_path: &str, segmentno: i32) {
                         write_block(&mut file, &buf, fn_path, blockno);
                     }
                 }
-                Mode::Disable => {}
+                Mode::Disable | Mode::RepairWalgen => {}
             }
         }
 
@@ -782,7 +792,7 @@ fn scan_file(ctx: &mut Context, fn_path: &str, segmentno: i32) {
         match ctx.mode {
             Mode::Check => log_info(&format!("checksums verified in file \"{fn_path}\"")),
             Mode::Enable => log_info(&format!("checksums enabled in file \"{fn_path}\"")),
-            Mode::Disable => {}
+            Mode::Disable | Mode::RepairWalgen => {}
         }
     }
 
@@ -1685,6 +1695,11 @@ fn main() {
         usage_hint();
         std::process::exit(1);
     }
+    if opt.mode == Mode::RepairWalgen && opt.wal_dirs.is_empty() {
+        log_error("option --repair-walgen requires at least one --wal-dir=DIR");
+        usage_hint();
+        std::process::exit(1);
+    }
     if opt.mode != Mode::Check {
         for (name, paths) in [
             ("--pgrc-archive", &opt.pgrc_archives),
@@ -1692,9 +1707,17 @@ fn main() {
             ("--wal-dir", &opt.wal_dirs),
         ] {
             if !paths.is_empty() {
-                log_error(&format!("option {name} can only be used with --check"));
-                usage_hint();
-                std::process::exit(1);
+                let allowed = name == "--wal-dir" && opt.mode == Mode::RepairWalgen;
+                if !allowed {
+                    let with = if name == "--wal-dir" {
+                        "--check or --repair-walgen"
+                    } else {
+                        "--check"
+                    };
+                    log_error(&format!("option {name} can only be used with {with}"));
+                    usage_hint();
+                    std::process::exit(1);
+                }
             }
         }
     }
@@ -1732,6 +1755,38 @@ fn main() {
     }
     if cf.data_checksum_version > 0 && opt.mode == Mode::Enable {
         pg_fatal("data checksums are already enabled in cluster");
+    }
+
+    if opt.mode == Mode::RepairWalgen {
+        if opt.wal_dirs.is_empty() {
+            log_error("option --repair-walgen requires at least one --wal-dir=DIR");
+            usage_hint();
+            std::process::exit(1);
+        }
+        match repair::repair_walgen(&datadir, &opt.wal_dirs) {
+            Ok(summary) => {
+                for line in &summary.repaired_dirs {
+                    log_info(&format!("repaired WALGEN: {line}"));
+                }
+                println!("WALGEN repaired: {}", summary.repaired);
+                println!("WALGEN already valid: {}", summary.already_valid);
+                println!("WALGEN legacy skipped: {}", summary.legacy_skipped);
+                if opt.verbose && summary.repaired > 0 {
+                    log_info(&format!(
+                        "WALGEN repair wrote {} file(s) with durable WALGEN.tmp->WALGEN replace",
+                        summary.repaired
+                    ));
+                }
+                std::process::exit(0);
+            }
+            Err(msg) => {
+                log_error("WALGEN repair refused (no files changed)");
+                for line in msg.lines() {
+                    log_error_detail(line);
+                }
+                std::process::exit(1);
+            }
+        }
     }
 
     let mut ctx = Context {

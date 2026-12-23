@@ -433,6 +433,39 @@ verify. It is not a verification pass.
   publishers, repair, full column decode, streaming validation, or `.partial`
   segment scanning; base links older than provided WAL and absent-locator
   records are ignored; summary counts are WAL generation records, not tables.
+- W155 update: added explicit offline `pg_checksums --repair-walgen` and
+  deterministic one-shot `LD_PRELOAD` WALGEN publish fault injection
+  (`scripts/ops/walgen_fault_shim.c`, offline test
+  `scripts/ops/test_walgen_fault_shim.sh`, live drill
+  `scripts/ops/walgen_fault_repair_drill.sh` + 19-case offline test
+  `scripts/ops/test_walgen_fault_repair_drill.sh`). `--repair-walgen` requires
+  a shut-down cluster and at least one `--wal-dir`; it plans all tables before
+  writing, validates CURRENT/manifests/parts through the existing binding,
+  validates the complete candidate stamp through `walgen::check_candidate_stamp`,
+  requires the effective stamped manifest's publisher/prev_gen and a provable
+  base-generation publisher (from held manifests and/or matching WAL
+  `TABLE_DIR_GEN` records), refuses WAL ahead/behind/conflicts/missing
+  intermediate chains and malformed or legacy-with-records directories without
+  changing files, skips legacy unstamped directories, and writes only WALGEN
+  via tmp+fsync+rename+dir-fsync. Live Linux arm64 (W149 artifact +
+  freshly built `pg_checksums` `c4dddc2e...` + shim `a637e64b...`): fault
+  cases fsync_tmp EIO/ENOSPC, rename EIO, fsync_dir EIO, open_tmp EACCES each
+  fired one-shot -> SQL rc 2 PANIC, failed row absent, previous committed
+  state safe, auto-recovery + retry publish + clean restart aligned; fsync_dir
+  failure left a structurally valid uncommitted-gen stamp above CURRENT that
+  the loader safely treats as uncommitted and retry replaces; final offline
+  `--check --wal-dir` read-only PASS (18 WAL gens bound, 0 bad). Repair live
+  cases missing/corrupt/stale/tampered WALGEN were refused typed by loader
+  first, then `--repair-walgen` restored exact `(8 758, 9 758)` stamp only,
+  `--check` + reload rows=5 passed; WAL ahead/behind, broken CURRENT, broken
+  manifest all refused exit 1 with zero files changed. `pg_checksums_cli`
+  51 CLI + 13 unit tests, clippy/fmt/metadata/workspace-deps/security-ratchet
+  pass; W152 lifecycle regression PASS (16 stages, `--no-promote`).
+  Remaining limits: error-return shim only (no true power-loss/torn-sector/
+  reordered-write/filesystem ENOSPC/dm-error lab), no multi-node partition/
+  fencing/quorum/auto-failover, no scale soak/x86_64/release, new tests/drill
+  not yet wired into scheduled CI, no automatic repair, and repair cannot
+  infer commit status or reconstruct missing manifests/parts.
 - W124 update: fixed two offline-tool correctness gaps and re-ran the W120 live
   Linux validation with rebuilt workspace binaries on the W109 arm64 artifact:
   `pg_checksums` now skips pgrust `pgrcolumnar` per-table directories

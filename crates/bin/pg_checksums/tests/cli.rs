@@ -692,6 +692,9 @@ Options:
       --pgrc-spool=DIR     check pgrcolumnar spool entries under DIR (repeatable)
       --wal-dir=DIR        bind pgrcolumnar archive/spool files to FILE_REF
                            WAL records under DIR (repeatable)
+      --repair-walgen      rebuild missing/corrupt/stale WALGEN stamps only
+                           when provably matching manifests/WAL (offline;
+                           requires --wal-dir and a shut-down cluster)
   -N, --no-sync            do not wait for changes to be written safely to disk
   -P, --progress           show progress information
   -v, --verbose            output verbose messages
@@ -700,7 +703,8 @@ Options:
 
 If no data directory (DATADIR) is specified, the environment variable PGDATA
 is used. --check also validates PGDATA/pg_pgrc_spool when that directory exists;
---pgrc-archive/--pgrc-spool/--wal-dir are read-only and only valid with --check.
+--pgrc-archive/--pgrc-spool are read-only and only valid with --check;
+--wal-dir is read-only with --check and is also accepted with --repair-walgen.
 
 Report bugs to <pgsql-bugs@lists.postgresql.org>.
 PostgreSQL home page: <https://www.postgresql.org/>
@@ -1875,15 +1879,43 @@ fn pgrc_archive_and_spool_options_validate() {
             assert_eq!(code, 1, "{mode} {opt}");
             assert_eq!(stdout, "", "{mode} {opt}");
             let name = opt.split('=').next().unwrap_or(opt);
+            let with = if name == "--wal-dir" {
+                "--check or --repair-walgen"
+            } else {
+                "--check"
+            };
             assert_eq!(
                 stderr,
                 format!(
-                    "pg_checksums: error: option {name} can only be used with --check\n\
+                    "pg_checksums: error: option {name} can only be used with {with}\n\
                      pg_checksums: hint: Try \"pg_checksums --help\" for more information.\n"
                 ),
                 "{mode} {opt}"
             );
         }
+    }
+    // --repair-walgen requires --wal-dir; archive/spool remain --check-only.
+    let (stdout, stderr, code) = run(&["--repair-walgen", "-D", "x"]);
+    assert_eq!(code, 1);
+    assert_eq!(stdout, "");
+    assert!(
+        stderr.contains("option --repair-walgen requires at least one --wal-dir=DIR"),
+        "{stderr}"
+    );
+    for opt in ["--pgrc-archive=/tmp/archive", "--pgrc-spool=/tmp/spool"] {
+        let (stdout, stderr, code) =
+            run(&["--repair-walgen", opt, "--wal-dir=/tmp/wal", "-D", "x"]);
+        assert_eq!(code, 1, "{opt}");
+        assert_eq!(stdout, "", "{opt}");
+        let name = opt.split('=').next().unwrap_or(opt);
+        assert_eq!(
+            stderr,
+            format!(
+                "pg_checksums: error: option {name} can only be used with --check\n\
+                 pg_checksums: hint: Try \"pg_checksums --help\" for more information.\n"
+            ),
+            "{opt}"
+        );
     }
     let dir = simple_valid_cluster("pgrc-archive-missing");
     for opt in [
@@ -3899,4 +3931,327 @@ fn wal_scan_handles_zero_tail_with_recycled_stale_pages_and_resumes_next_segment
         stderr.contains("error in WAL record at ") && stderr.contains("invalid record length at "),
         "{stderr}"
     );
+}
+
+// ---------------------------------------------------------------------------
+// Offline WALGEN repair tests (`--repair-walgen`).
+// ---------------------------------------------------------------------------
+
+fn expected_walgen_gen34() -> Vec<u8> {
+    WalGen {
+        gen: 3,
+        publisher_fxid: 9,
+        base_gen: 2,
+        base_publisher_fxid: 8,
+    }
+    .encode()
+    .into_bytes()
+}
+
+fn run_walgen_repair_in(dir: &Path, wal_dir: &Path) -> (String, String, i32) {
+    run(&[
+        "--repair-walgen",
+        "--wal-dir",
+        wal_dir.to_str().expect("wal path"),
+        dir.to_str().expect("pgdata path"),
+    ])
+}
+
+#[test]
+fn walgen_repair_rebuilds_missing_corrupt_and_stale_stamp_then_check_passes() {
+    let cases: Vec<(&str, Option<Vec<u8>>)> = vec![
+        ("walgen-repair-missing", None),
+        ("walgen-repair-corrupt", Some(b"pgrc-walgen 1\n3".to_vec())),
+        (
+            "walgen-repair-stale",
+            Some(
+                WalGen {
+                    gen: 2,
+                    publisher_fxid: 8,
+                    base_gen: 1,
+                    base_publisher_fxid: 7,
+                }
+                .encode()
+                .into_bytes(),
+            ),
+        ),
+        (
+            "walgen-repair-tampered",
+            Some(
+                WalGen {
+                    gen: 3,
+                    publisher_fxid: 99,
+                    base_gen: 2,
+                    base_publisher_fxid: 8,
+                }
+                .encode()
+                .into_bytes(),
+            ),
+        ),
+    ];
+    for (label, mutated) in cases {
+        let fx = walgen_fixture(label, true);
+        let stamp_path = fx.mdir.join(WALGEN_FILE_NAME);
+        match mutated {
+            None => std::fs::remove_file(&stamp_path).expect("remove WALGEN"),
+            Some(bytes) => write_file(&stamp_path, &bytes),
+        }
+        let before = snapshot_tree(fx.dir.path());
+        let (stdout, stderr, code) = run_walgen_repair_in(fx.dir.path(), &fx.wal_dir);
+        assert_eq!(code, 0, "{label}: {stderr}");
+        assert!(stdout.contains("WALGEN repaired: 1\n"), "{label}: {stdout}");
+        assert!(
+            stderr.contains("repaired WALGEN:")
+                && stderr.contains("gen 3 publisher 9 base 2 publisher 8"),
+            "{label}: {stderr}"
+        );
+        assert_eq!(
+            std::fs::read(&stamp_path).expect("read repaired WALGEN"),
+            expected_walgen_gen34(),
+            "{label}"
+        );
+        assert!(
+            !fx.mdir.join("WALGEN.tmp").exists(),
+            "{label}: WALGEN.tmp must be renamed away"
+        );
+        // Only WALGEN changed; no manifest/part/CURRENT was rewritten.
+        let after = snapshot_tree(fx.dir.path());
+        for (path, bytes) in &before {
+            if path == Path::new("base/5/pgrc_16393/WALGEN") {
+                continue;
+            }
+            let found = after.iter().find(|(p, _)| p == path).map(|(_, b)| b);
+            assert_eq!(
+                found,
+                Some(bytes),
+                "{label}: repair changed unrelated file {path:?}"
+            );
+        }
+        let (check_out, check_err, check_code) = run_walgen_check(&fx);
+        assert_eq!(check_code, 0, "{label} post-repair check: {check_err}");
+        assert_eq!(check_err, "", "{label} post-repair check");
+        assert!(
+            check_out.contains("Bad columnar WAL generations: 0\n"),
+            "{label}: {check_out}"
+        );
+
+        // Second repair is a no-op and reports the valid stamp.
+        let before_second = snapshot_tree(fx.dir.path());
+        let (stdout2, stderr2, code2) = run_walgen_repair_in(fx.dir.path(), &fx.wal_dir);
+        assert_eq!(code2, 0, "{label} second repair: {stderr2}");
+        assert!(
+            stdout2.contains("WALGEN repaired: 0\n")
+                && stdout2.contains("WALGEN already valid: 1\n"),
+            "{label}: {stdout2}"
+        );
+        assert_eq!(
+            before_second,
+            snapshot_tree(fx.dir.path()),
+            "{label}: second repair must be read-only"
+        );
+    }
+}
+
+#[test]
+fn walgen_repair_allows_legacy_unstamped_directory_without_writing() {
+    let dir = simple_valid_cluster("walgen-repair-legacy");
+    let mdir = dir.path().join("base/5/pgrc_16393");
+    write_minimal_pgrc_dir(&mdir, 16393, true);
+    assert!(!mdir.join(WALGEN_FILE_NAME).exists());
+    let wal_dir = dir.path().join("wal_input");
+    std::fs::create_dir_all(&wal_dir).expect("create wal_input");
+    let mut seg = TestWalSeg::new(1, 1);
+    let _ = seg.append(
+        SMGR_RMID,
+        SMGR_CREATE_TABLE_DIR,
+        0,
+        &wal_main_data_body(b"garbage"),
+    );
+    let _ = write_wal_segment(&wal_dir, 1, 1, &seg);
+    let before = snapshot_tree(dir.path());
+    let (stdout, stderr, code) = run_walgen_repair_in(dir.path(), &wal_dir);
+    assert_eq!(code, 0, "{stderr}");
+    assert_eq!(stderr, "");
+    assert!(
+        stdout.contains("WALGEN repaired: 0\n")
+            && stdout.contains("WALGEN already valid: 0\n")
+            && stdout.contains("WALGEN legacy skipped: 1\n"),
+        "{stdout}"
+    );
+    assert_eq!(
+        before,
+        snapshot_tree(dir.path()),
+        "legacy skip must not write"
+    );
+    assert!(!mdir.join(WALGEN_FILE_NAME).exists());
+}
+
+#[test]
+fn walgen_repair_refuses_wal_ahead_behind_conflict_and_missing_chain_without_writes() {
+    // WAL ahead of live effective generation 3 (gen4 base3 record).
+    let fx = walgen_fixture("walgen-repair-wal-ahead", true);
+    let wal_ahead = fx.dir.path().join("wal_ahead");
+    std::fs::create_dir_all(&wal_ahead).expect("create wal_ahead");
+    let mut seg = TestWalSeg::new(1, 1);
+    for (gen, pub_, base, base_pub) in [(1, 7, 0, 0), (2, 8, 1, 7), (3, 9, 2, 8), (4, 10, 3, 9)] {
+        let _ = append_table_dir_gen(
+            &mut seg,
+            REF_DIR,
+            &WalGen {
+                gen,
+                publisher_fxid: pub_,
+                base_gen: base,
+                base_publisher_fxid: base_pub,
+            },
+        );
+    }
+    let _ = write_wal_segment(&wal_ahead, 1, 1, &seg);
+    std::fs::remove_file(fx.mdir.join(WALGEN_FILE_NAME)).expect("remove WALGEN");
+    let before = snapshot_tree(fx.dir.path());
+    let (_, stderr, code) = run_walgen_repair_in(fx.dir.path(), &wal_ahead);
+    assert_eq!(code, 1);
+    assert!(
+        stderr.contains("WALGEN repair refused")
+            && stderr.contains("missing_generation")
+            && stderr.contains("ahead of live effective generation 3"),
+        "{stderr}"
+    );
+    assert_eq!(
+        before,
+        snapshot_tree(fx.dir.path()),
+        "ahead refusal must not write"
+    );
+
+    // WAL behind live effective generation 3 (only gens 1-2).
+    let fx = walgen_fixture("walgen-repair-wal-behind", true);
+    let wal_behind = fx.dir.path().join("wal_behind");
+    std::fs::create_dir_all(&wal_behind).expect("create wal_behind");
+    let mut seg = TestWalSeg::new(1, 1);
+    for (gen, pub_, base, base_pub) in [(1, 7, 0, 0), (2, 8, 1, 7)] {
+        let _ = append_table_dir_gen(
+            &mut seg,
+            REF_DIR,
+            &WalGen {
+                gen,
+                publisher_fxid: pub_,
+                base_gen: base,
+                base_publisher_fxid: base_pub,
+            },
+        );
+    }
+    let _ = write_wal_segment(&wal_behind, 1, 1, &seg);
+    std::fs::remove_file(fx.mdir.join(WALGEN_FILE_NAME)).expect("remove WALGEN");
+    let before = snapshot_tree(fx.dir.path());
+    let (_, stderr, code) = run_walgen_repair_in(fx.dir.path(), &wal_behind);
+    assert_eq!(code, 1);
+    assert!(
+        stderr.contains("WALGEN repair refused")
+            && stderr.contains("end at gen 2, behind live effective generation 3"),
+        "{stderr}"
+    );
+    assert_eq!(before, snapshot_tree(fx.dir.path()));
+
+    // Conflicting WAL record for effective gen3 (publisher 99 vs manifest 9).
+    let fx = walgen_fixture("walgen-repair-wal-conflict", true);
+    let wal_conflict = fx.dir.path().join("wal_conflict");
+    std::fs::create_dir_all(&wal_conflict).expect("create wal_conflict");
+    let mut seg = TestWalSeg::new(1, 1);
+    for (gen, pub_, base, base_pub) in [(1, 7, 0, 0), (2, 8, 1, 7), (3, 99, 2, 8)] {
+        let _ = append_table_dir_gen(
+            &mut seg,
+            REF_DIR,
+            &WalGen {
+                gen,
+                publisher_fxid: pub_,
+                base_gen: base,
+                base_publisher_fxid: base_pub,
+            },
+        );
+    }
+    let _ = write_wal_segment(&wal_conflict, 1, 1, &seg);
+    std::fs::remove_file(fx.mdir.join(WALGEN_FILE_NAME)).expect("remove WALGEN");
+    let before = snapshot_tree(fx.dir.path());
+    let (_, stderr, code) = run_walgen_repair_in(fx.dir.path(), &wal_conflict);
+    assert_eq!(code, 1);
+    assert!(
+        stderr.contains("WALGEN repair refused")
+            && stderr.contains("publisher 99 disagrees with effective manifest publisher 9"),
+        "{stderr}"
+    );
+    assert_eq!(before, snapshot_tree(fx.dir.path()));
+
+    // Missing intermediate generation 2 in the WAL chain (gen1 + gen3 base2).
+    let fx = walgen_fixture("walgen-repair-missing-intermediate", true);
+    let wal_gap = fx.dir.path().join("wal_gap");
+    std::fs::create_dir_all(&wal_gap).expect("create wal_gap");
+    let mut seg = TestWalSeg::new(1, 1);
+    for (gen, pub_, base, base_pub) in [(1, 7, 0, 0), (3, 9, 2, 8)] {
+        let _ = append_table_dir_gen(
+            &mut seg,
+            REF_DIR,
+            &WalGen {
+                gen,
+                publisher_fxid: pub_,
+                base_gen: base,
+                base_publisher_fxid: base_pub,
+            },
+        );
+    }
+    let _ = write_wal_segment(&wal_gap, 1, 1, &seg);
+    std::fs::remove_file(fx.mdir.join(WALGEN_FILE_NAME)).expect("remove WALGEN");
+    let before = snapshot_tree(fx.dir.path());
+    let (_, stderr, code) = run_walgen_repair_in(fx.dir.path(), &wal_gap);
+    assert_eq!(code, 1);
+    assert!(
+        stderr.contains("WALGEN repair refused")
+            && stderr.contains("missing_generation")
+            && stderr.contains("chains on base generation 2 which is missing"),
+        "{stderr}"
+    );
+    assert_eq!(before, snapshot_tree(fx.dir.path()));
+
+    // Missing base-generation proof: manifest-2 removed and WAL has no
+    // TABLE_DIR_GEN records for the locator.
+    let fx = walgen_fixture("walgen-repair-missing-base-evidence", false);
+    std::fs::remove_file(fx.mdir.join("manifest-2.pgrcm")).expect("remove manifest-2");
+    std::fs::remove_file(fx.mdir.join("sections-2.pgrcx")).expect("remove sections-2");
+    std::fs::remove_file(fx.mdir.join(WALGEN_FILE_NAME)).expect("remove WALGEN");
+    let before = snapshot_tree(fx.dir.path());
+    let (_, stderr, code) = run_walgen_repair_in(fx.dir.path(), &fx.wal_dir);
+    assert_eq!(code, 1);
+    assert!(
+        stderr.contains("WALGEN repair refused")
+            && stderr.contains("missing base generation publisher"),
+        "{stderr}"
+    );
+    assert_eq!(before, snapshot_tree(fx.dir.path()));
+
+    // Broken manifest chain/part: repair refuses before touching WALGEN.
+    let fx = walgen_fixture("walgen-repair-bad-manifest", true);
+    std::fs::remove_file(fx.mdir.join("manifest-3.pgrcm")).expect("remove manifest-3");
+    let before = snapshot_tree(fx.dir.path());
+    let (_, stderr, code) = run_walgen_repair_in(fx.dir.path(), &fx.wal_dir);
+    assert_eq!(code, 1);
+    assert!(
+        stderr.contains("WALGEN repair refused")
+            && (stderr.contains("missing manifest-3.pgrcm") || stderr.contains("manifest-3.pgrcm")),
+        "{stderr}"
+    );
+    assert_eq!(before, snapshot_tree(fx.dir.path()));
+}
+
+#[test]
+fn walgen_repair_can_use_manifest_chain_when_wal_has_no_locator_records() {
+    let fx = walgen_fixture("walgen-repair-manifest-only", false);
+    std::fs::remove_file(fx.mdir.join(WALGEN_FILE_NAME)).expect("remove WALGEN");
+    let (stdout, stderr, code) = run_walgen_repair_in(fx.dir.path(), &fx.wal_dir);
+    assert_eq!(code, 0, "{stderr}");
+    assert!(stdout.contains("WALGEN repaired: 1\n"), "{stdout}");
+    assert_eq!(
+        std::fs::read(fx.mdir.join(WALGEN_FILE_NAME)).expect("read repaired WALGEN"),
+        expected_walgen_gen34()
+    );
+    // Check accepts the manifest-reconstructed stamp even with no WAL records.
+    let (_, check_err, check_code) = run_walgen_check(&fx);
+    assert_eq!(check_code, 0, "{check_err}");
 }
