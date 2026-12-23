@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Offline tests for scripts/ops/pitr_drill.sh option validation, pgrust
 # gating, pgrust restore-target dry-run resolution, source-session GUC and
-# extra-database/DDL options, timeline/promotion options, archive validation
+# extra-database/DDL options, timeline/promotion options, tablespace
+# relocation and long-running transaction options, archive validation
 # failures, and stub-tool runtime failure paths.
 # Uses stub binaries and temporary WAL archives; no server, connection, or
 # Docker image is required. (Archive-failure, missing-segment,
@@ -97,6 +98,10 @@ for arg in "$@"; do
             ;;
         *server_version_num*)
             printf '%s\n' '180006|logical|on|100|8|10|0|64|PostgreSQL 18.6 on x86_64-pc-linux-gnu'
+            exit 0
+            ;;
+        *pg_tablespace_location*)
+            printf '%s\n' '16385|/tmp/pitr-src-tablespace'
             exit 0
             ;;
     esac
@@ -402,6 +407,55 @@ run_case promote-archive-dry-run 0 "would archive promoted target timeline histo
     --target-pg-bin "$PGRUST_BIN" --pg-bin "$PG_BIN" \
     "${COMMON_ARGS[@]}" --promote-archive "$PROMOTE_ARCH" \
     --after-promote-sql "SELECT 1" --target-timeline 2 --expect-timeline 3 --dry-run
+
+# --- Tablespace relocation and long-running transaction options -----------
+run_case help-relocate-tablespaces 0 "--relocate-tablespaces" --help
+run_case help-long-transaction 0 "--long-transaction-sql" --help
+run_case relocate-tablespaces-with-basebackup-rejected 2 "cannot be combined with --basebackup" \
+    --target-flavor pgrust --experimental-pgrust \
+    --target-pg-bin "$PGRUST_BIN" --pg-bin "$PG_BIN" \
+    "${COMMON_ARGS[@]}" --basebackup "$BASEBAD" \
+    --relocate-tablespaces --dry-run
+run_case relocate-tablespaces-dry-run 0 "would relocate 1 source tablespace(s)" \
+    --pg-bin "$PG_BIN" "${COMMON_ARGS[@]}" \
+    --relocate-tablespaces --dry-run
+run_case relocate-tablespaces-map-dry-run 0 "tablespace 16385 /tmp/pitr-src-tablespace -> <run-dir>/tablespaces/16385" \
+    --pg-bin "$PG_BIN" "${COMMON_ARGS[@]}" \
+    --relocate-tablespaces --dry-run
+run_case long-transaction-requires-experimental 2 "require --experimental-pgrust" \
+    --pg-bin "$PG_BIN" "${COMMON_ARGS[@]}" \
+    --long-transaction-sql "SELECT 1" --dry-run
+run_case long-transaction-outcome-requires-experimental 2 "require --experimental-pgrust" \
+    --pg-bin "$PG_BIN" "${COMMON_ARGS[@]}" \
+    --long-transaction-outcome abort --dry-run
+run_case long-transaction-empty 2 "--long-transaction-sql requires a non-empty SQL statement" \
+    --target-flavor pgrust --experimental-pgrust \
+    --target-pg-bin "$PGRUST_BIN" --pg-bin "$PG_BIN" \
+    "${COMMON_ARGS[@]}" --long-transaction-sql "" --dry-run
+run_case long-transaction-invalid-outcome 2 "--long-transaction-outcome must be abort, commit-before-target, or commit-after-target" \
+    --target-flavor pgrust --experimental-pgrust \
+    --target-pg-bin "$PGRUST_BIN" --pg-bin "$PG_BIN" \
+    "${COMMON_ARGS[@]}" --long-transaction-sql "SELECT 1" \
+    --long-transaction-outcome bogus --dry-run
+run_case long-transaction-outcome-without-sql 2 "--long-transaction-outcome requires --long-transaction-sql" \
+    --target-flavor pgrust --experimental-pgrust \
+    --target-pg-bin "$PGRUST_BIN" --pg-bin "$PG_BIN" \
+    "${COMMON_ARGS[@]}" --long-transaction-outcome abort --dry-run
+run_case long-transaction-with-basebackup-rejected 2 "cannot be combined with --basebackup" \
+    --target-flavor pgrust --experimental-pgrust \
+    --target-pg-bin "$PGRUST_BIN" --pg-bin "$PG_BIN" \
+    "${COMMON_ARGS[@]}" --basebackup "$BASEBAD" \
+    --long-transaction-sql "SELECT 1" --dry-run
+run_case long-transaction-dry-run 0 "would hold 1 long-running transaction SQL statement(s) in a background source session" \
+    --target-flavor pgrust --experimental-pgrust \
+    --target-pg-bin "$PGRUST_BIN" --pg-bin "$PG_BIN" \
+    "${COMMON_ARGS[@]}" --long-transaction-sql "INSERT INTO t VALUES (1);" \
+    --long-transaction-outcome commit-before-target --dry-run
+run_case long-transaction-outcome-dry-run 0 "outcome=commit-after-target" \
+    --target-flavor pgrust --experimental-pgrust \
+    --target-pg-bin "$PGRUST_BIN" --pg-bin "$PG_BIN" \
+    "${COMMON_ARGS[@]}" --long-transaction-sql "SELECT 1" \
+    --long-transaction-outcome commit-after-target --dry-run
 
 # --- Stub-tool runtime failures (no real server) ---------------------------
 # The stub pg_basebackup always fails; schema/tool/archive validation passes
