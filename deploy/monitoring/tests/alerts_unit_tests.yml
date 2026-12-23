@@ -1,0 +1,713 @@
+rule_files:
+  - ../alerts.yml
+evaluation_interval: 1m
+tests:
+  # PgrustInstanceDown: up{job="pgrust"} == 0
+  - interval: 1m
+    input_series:
+      - series: "up{job=\"pgrust\"}"
+        values: "0+0x5"
+    alert_rule_test:
+      - eval_time: 3m
+        alertname: PgrustInstanceDown
+        exp_alerts:
+          - exp_labels:
+              job: "pgrust"
+              service: "pgrust"
+              severity: "critical"
+            exp_annotations:
+              description: "Prometheus has failed to scrape the pgrust exporter job (up == 0) for 2 minutes. Verify the server process, systemd/supervisor state, socket/listener, and logs. This rule requires an external exporter."
+              summary: "pgrust scrape target is down"
+  # PgrustHealthcheckUnhealthy: pgrust_healthcheck_exit_code >= 2
+  - interval: 1m
+    input_series:
+      - series: "pgrust_healthcheck_exit_code"
+        values: "2+0x5"
+    alert_rule_test:
+      - eval_time: 3m
+        alertname: PgrustHealthcheckUnhealthy
+        exp_alerts:
+          - exp_labels:
+              service: "pgrust"
+              severity: "critical"
+            exp_annotations:
+              description: "deploy/monitoring/healthcheck.sh reported at least one critical check (process missing, socket/TCP not accepting, SELECT 1 failed, data directory not writable, disk/inode threshold, certificate expiry, or enabled optional probe failure). Run the health check manually for detail; do not restart a looping server blindly."
+              summary: "pgrust health check is unhealthy (exit 2)"
+  # PgrustHealthcheckDegraded: pgrust_healthcheck_exit_code == 1
+  - interval: 1m
+    input_series:
+      - series: "pgrust_healthcheck_exit_code"
+        values: "1+0x20"
+    alert_rule_test:
+      - eval_time: 16m
+        alertname: PgrustHealthcheckDegraded
+        exp_alerts:
+          - exp_labels:
+              service: "pgrust"
+              severity: "warning"
+            exp_annotations:
+              description: "healthcheck.sh has reported a warning for 15 minutes (disk/inode warning threshold, replica lag warning, archiver warning, or expiring certificate). Investigate before it becomes critical."
+              summary: "pgrust health check is degraded (exit 1)"
+  # PgrustSystemdUnitFailed: node_systemd_unit_state{name="pgrust.service",state="failed"} == 1
+  - interval: 1m
+    input_series:
+      - series: "node_systemd_unit_state{name=\"pgrust.service\",state=\"failed\"}"
+        values: "1+0x3"
+    alert_rule_test:
+      - eval_time: 2m
+        alertname: PgrustSystemdUnitFailed
+        exp_alerts:
+          - exp_labels:
+              name: "pgrust.service"
+              service: "pgrust"
+              severity: "critical"
+              state: "failed"
+            exp_annotations:
+              description: "systemd reports pgrust.service failed. This follows Restart=on-failure exhaustion (StartLimitBurst=10 in 300s) or an operator stop/failure. Fix the root cause, then reset-failed before starting."
+              summary: "pgrust systemd unit is in failed state"
+  # PgrustInstanceAuxNotReady: pgrust_instance_aux_ready == 0
+  - interval: 1m
+    input_series:
+      - series: "pgrust_instance_aux_ready"
+        values: "0+0x5"
+    alert_rule_test:
+      - eval_time: 3m
+        alertname: PgrustInstanceAuxNotReady
+        exp_alerts:
+          - exp_labels:
+              service: "pgrust"
+              severity: "critical"
+            exp_annotations:
+              description: "The instance aux /v1/status probes.ready.ok is false (or the ready probe returns HTTP 503) for 2 minutes. Check fenced state, liveness commits, write wedge, hot standby, and WAL receiver lag."
+              summary: "pgrust instance aux ready probe is failing"
+  # PgrustInstanceFenced: pgrust_instance_aux_fenced == 1
+  - interval: 1m
+    input_series:
+      - series: "pgrust_instance_aux_fenced"
+        values: "1+0x3"
+    alert_rule_test:
+      - eval_time: 2m
+        alertname: PgrustInstanceFenced
+        exp_alerts:
+          - exp_labels:
+              service: "pgrust"
+              severity: "critical"
+            exp_annotations:
+              description: "The instance aux reports fenced=true (fence_reason in /v1/status). The server refuses client connections until the lifecycle controller unfences/promotes it; verify the fence reason."
+              summary: "pgrust instance is fenced"
+  # PgrustCrashRestartLogged: increase(pgrust_crash_log_events_total[15m]) > 0
+  - interval: 1m
+    input_series:
+      - series: "pgrust_crash_log_events_total{source=\"server_log\"}"
+        values: "0 1"
+    alert_rule_test:
+      - eval_time: 1m
+        alertname: PgrustCrashRestartLogged
+        exp_alerts:
+          - exp_labels:
+              service: "pgrust"
+              severity: "critical"
+              source: "server_log"
+            exp_annotations:
+              description: "A crash or restart line was logged in the last 15 minutes: \"was terminated by signal\", \"all server processes terminated; reinitializing\", \"shutting down due to startup process failure\", or a new supervisor crash artifact. Capture the newest crash JSON, last log, core, and dmesg before restart loops overwrite context."
+              summary: "pgrust crash/restart event logged"
+  # PgrustAuxReportsCrashRestart: pgrust_instance_aux_crash_restart == 1
+  - interval: 1m
+    input_series:
+      - series: "pgrust_instance_aux_crash_restart"
+        values: "1+0x3"
+    alert_rule_test:
+      - eval_time: 2m
+        alertname: PgrustAuxReportsCrashRestart
+        exp_alerts:
+          - exp_labels:
+              service: "pgrust"
+              severity: "critical"
+            exp_annotations:
+              description: "/v1/status reports crash_restart=true (the postmaster supervisor is recovering from a fatal error or crash restart). Treat as a crash bug: preserve logs and artifacts and capture /v1/status."
+              summary: "pgrust instance aux reports crash_restart"
+  # PgrustDiskSpaceHigh: 100 * (1 - node_filesystem_avail_bytes{mountpoint="/var/lib/pgrust"} / node_filesystem_size_bytes{mountpoint="/var/lib/pgrust"}) > 80
+  - interval: 1m
+    input_series:
+      - series: "node_filesystem_avail_bytes{mountpoint=\"/var/lib/pgrust\"}"
+        values: "10+0x10"
+      - series: "node_filesystem_size_bytes{mountpoint=\"/var/lib/pgrust\"}"
+        values: "100+0x10"
+    alert_rule_test:
+      - eval_time: 6m
+        alertname: PgrustDiskSpaceHigh
+        exp_alerts:
+          - exp_labels:
+              mountpoint: "/var/lib/pgrust"
+              service: "pgrust"
+              severity: "warning"
+            exp_annotations:
+              description: "Filesystem for /var/lib/pgrust is over 80% used for 5 minutes. Check df -h and df -i for PGDATA, pg_wal, logs, artifacts, and core files. Do not delete WAL/data files manually; archive or expand."
+              summary: "pgrust data filesystem >80% used"
+  # PgrustDiskSpaceCritical: 100 * (1 - node_filesystem_avail_bytes{mountpoint="/var/lib/pgrust"} / node_filesystem_size_bytes{mountpoint="/var/lib/pgrust"}) > 90
+  - interval: 1m
+    input_series:
+      - series: "node_filesystem_avail_bytes{mountpoint=\"/var/lib/pgrust\"}"
+        values: "5+0x10"
+      - series: "node_filesystem_size_bytes{mountpoint=\"/var/lib/pgrust\"}"
+        values: "100+0x10"
+    alert_rule_test:
+      - eval_time: 3m
+        alertname: PgrustDiskSpaceCritical
+        exp_alerts:
+          - exp_labels:
+              mountpoint: "/var/lib/pgrust"
+              service: "pgrust"
+              severity: "critical"
+            exp_annotations:
+              description: "Filesystem for /var/lib/pgrust is over 90% used. Stop nonessential load, grow the volume, rotate/remove old rotated logs/artifacts/ cores, and archive/remove WAL only through supported procedures. Watch for \"No space left on device\" and crash loops."
+              summary: "pgrust data filesystem >90% used"
+  # PgrustInodesHigh: 100 * (1 - node_filesystem_files_free{mountpoint="/var/lib/pgrust"} / node_filesystem_files{mountpoint="/var/lib/pgrust"}) > 80
+  - interval: 1m
+    input_series:
+      - series: "node_filesystem_files_free{mountpoint=\"/var/lib/pgrust\"}"
+        values: "10+0x10"
+      - series: "node_filesystem_files{mountpoint=\"/var/lib/pgrust\"}"
+        values: "100+0x10"
+    alert_rule_test:
+      - eval_time: 6m
+        alertname: PgrustInodesHigh
+        exp_alerts:
+          - exp_labels:
+              mountpoint: "/var/lib/pgrust"
+              service: "pgrust"
+              severity: "warning"
+            exp_annotations:
+              description: "Inode usage for /var/lib/pgrust is over 80%. Check df -i; small files, temp relations, WAL segments, or logs may be consuming inodes."
+              summary: "pgrust data filesystem inodes >80% used"
+  # PgrustInodesCritical: 100 * (1 - node_filesystem_files_free{mountpoint="/var/lib/pgrust"} / node_filesystem_files{mountpoint="/var/lib/pgrust"}) > 90
+  - interval: 1m
+    input_series:
+      - series: "node_filesystem_files_free{mountpoint=\"/var/lib/pgrust\"}"
+        values: "5+0x10"
+      - series: "node_filesystem_files{mountpoint=\"/var/lib/pgrust\"}"
+        values: "100+0x10"
+    alert_rule_test:
+      - eval_time: 3m
+        alertname: PgrustInodesCritical
+        exp_alerts:
+          - exp_labels:
+              mountpoint: "/var/lib/pgrust"
+              service: "pgrust"
+              severity: "critical"
+            exp_annotations:
+              description: "Inode exhaustion is imminent on /var/lib/pgrust; new files/WAL can fail even with free bytes. Grow the filesystem or remove expired logs/artifacts/cores (never live data or WAL)."
+              summary: "pgrust data filesystem inodes >90% used"
+  # PgrustMemoryPressure: increase(pgrust_memory_watchdog_tier_events_total[10m]) > 0
+  - interval: 1m
+    input_series:
+      - series: "pgrust_memory_watchdog_tier_events_total{tier=\"80\",source=\"server_log\"}"
+        values: "0 1"
+    alert_rule_test:
+      - eval_time: 1m
+        alertname: PgrustMemoryPressure
+        exp_alerts:
+          - exp_labels:
+              service: "pgrust"
+              severity: "warning"
+              source: "server_log"
+              tier: "80"
+            exp_annotations:
+              description: "The memory watchdog logged memory use crossing a threshold tier (default 80/90/95% of pgrust.memory_watchdog_limit, cgroup v2 memory.max, or physical memory) in the last 10 minutes. Inspect the watchdog log lines and memory broker/account views; reduce load or raise host memory if sustained."
+              summary: "pgrust memory watchdog crossed a tier"
+  # PgrustMemoryPressureCritical: increase(pgrust_memory_watchdog_tier_events_total{tier=~"90|95"}[10m]) > 0
+  - interval: 1m
+    input_series:
+      - series: "pgrust_memory_watchdog_tier_events_total{tier=\"90\",source=\"server_log\"}"
+        values: "0 1"
+    alert_rule_test:
+      - eval_time: 1m
+        alertname: PgrustMemoryPressureCritical
+        exp_alerts:
+          - exp_labels:
+              service: "pgrust"
+              severity: "critical"
+              source: "server_log"
+              tier: "90"
+            exp_annotations:
+              description: "Memory use crossed the 90% or 95% watchdog tier (default tiers). This is the danger zone for query cancellations and kernel OOM kills; identify the largest statements via memory broker views or pg_stat_activity, and shed load. Adjust tier labels if pgrust.memory_watchdog_threshold was changed."
+              summary: "pgrust memory watchdog crossed 90/95% tier"
+  # PgrustMemoryGovernorRefusing: increase(pgrust_memory_governor_refused_total[10m]) > 0
+  - interval: 1m
+    input_series:
+      - series: "pgrust_memory_governor_refused_total{source=\"server_log\"}"
+        values: "0 1"
+    alert_rule_test:
+      - eval_time: 1m
+        alertname: PgrustMemoryGovernorRefusing
+        exp_alerts:
+          - exp_labels:
+              service: "pgrust"
+              severity: "warning"
+              source: "server_log"
+            exp_annotations:
+              description: "The memory governor logged refused allocations in the last 10 minutes (log line: \"memory watchdog: memory governor refused ...\"). This precedes statement failures/cancels; check memory pressure and the largest memory holders."
+              summary: "pgrust memory governor refused allocations"
+  # PgrustMemoryQueryCanceled: increase(pgrust_memory_cancel_events_total[10m]) > 0
+  - interval: 1m
+    input_series:
+      - series: "pgrust_memory_cancel_events_total{kind=\"cancel\",source=\"server_log\"}"
+        values: "0 1"
+    alert_rule_test:
+      - eval_time: 1m
+        alertname: PgrustMemoryQueryCanceled
+        exp_alerts:
+          - exp_labels:
+              kind: "cancel"
+              service: "pgrust"
+              severity: "critical"
+              source: "server_log"
+            exp_annotations:
+              description: "A running statement was canceled by the memory watchdog/ladder (pgrust.memory_cancel_threshold, default 90%, or the ladder R6 cancel), failing with an out-of-memory class error (SQLSTATE 53200). Capture the watchdog log line naming the victim pid and memory holders; reduce concurrency or memory-heavy queries."
+              summary: "pgrust canceled a statement for memory pressure"
+  # PgrustHostMemoryLow: node_memory_MemAvailable_bytes / node_memory_MemTotal_bytes < 0.10
+  - interval: 1m
+    input_series:
+      - series: "node_memory_MemAvailable_bytes"
+        values: "5+0x10"
+      - series: "node_memory_MemTotal_bytes"
+        values: "100+0x10"
+    alert_rule_test:
+      - eval_time: 6m
+        alertname: PgrustHostMemoryLow
+        exp_alerts:
+          - exp_labels:
+              service: "pgrust"
+              severity: "warning"
+            exp_annotations:
+              description: "Host MemAvailable is below 10% for 5 minutes. Check pgrust memory watchdog logs, cgroup limits, and other processes; the kernel OOM killer can take down the whole server process."
+              summary: "host available memory below 10%"
+  # PgrustHostMemoryCritical: node_memory_MemAvailable_bytes / node_memory_MemTotal_bytes < 0.05
+  - interval: 1m
+    input_series:
+      - series: "node_memory_MemAvailable_bytes"
+        values: "4+0x10"
+      - series: "node_memory_MemTotal_bytes"
+        values: "100+0x10"
+    alert_rule_test:
+      - eval_time: 3m
+        alertname: PgrustHostMemoryCritical
+        exp_alerts:
+          - exp_labels:
+              service: "pgrust"
+              severity: "critical"
+            exp_annotations:
+              description: "Host MemAvailable is below 5%; OOM kill risk is high. Shed load immediately and capture dmesg/journal OOM evidence if a kill occurs."
+              summary: "host available memory below 5%"
+  # PgrustConnectionsHigh: pgrust_connections_current / pgrust_connections_max > 0.80 and pgrust_connections_max > 0
+  - interval: 1m
+    input_series:
+      - series: "pgrust_connections_current"
+        values: "85+0x10"
+      - series: "pgrust_connections_max"
+        values: "100+0x10"
+    alert_rule_test:
+      - eval_time: 6m
+        alertname: PgrustConnectionsHigh
+        exp_alerts:
+          - exp_labels:
+              service: "pgrust"
+              severity: "warning"
+            exp_annotations:
+              description: "Current connections are over 80% of max_connections for 5 minutes. Inspect pg_stat_activity for idle/idle-in-transaction sessions and pooler behavior, and review max_active_queries / connection_queue_size if configured."
+              summary: "pgrust connections above 80% of max_connections"
+  # PgrustConnectionsCritical: pgrust_connections_current / pgrust_connections_max > 0.90 and pgrust_connections_max > 0
+  - interval: 1m
+    input_series:
+      - series: "pgrust_connections_current"
+        values: "95+0x10"
+      - series: "pgrust_connections_max"
+        values: "100+0x10"
+    alert_rule_test:
+      - eval_time: 3m
+        alertname: PgrustConnectionsCritical
+        exp_alerts:
+          - exp_labels:
+              service: "pgrust"
+              severity: "critical"
+            exp_annotations:
+              description: "Connection slots are nearly exhausted. New clients may fail with SQLSTATE 53300 or queue (if connection_queue_size > 0). Stop connection leaks/retry storms; remember superuser_reserved_connections."
+              summary: "pgrust connections above 90% of max_connections"
+  # PgrustAdmissionGateWaiting: pgrust_admission_gate_waiters > 0
+  - interval: 1m
+    input_series:
+      - series: "pgrust_admission_gate_waiters"
+        values: "1+0x10"
+    alert_rule_test:
+      - eval_time: 6m
+        alertname: PgrustAdmissionGateWaiting
+        exp_alerts:
+          - exp_labels:
+              service: "pgrust"
+              severity: "warning"
+            exp_annotations:
+              description: "Transactions are queued at the max_active_queries admission gate for 5 minutes (pg_stat_activity wait_event_type='Extension', wait_event='MaxActiveQueries'). Long transactions or a low gate limit are throttling admission; inspect active sessions and idle-in-transaction sessions."
+              summary: "pgrust admission gate has waiters"
+  # PgrustConnectionQueueWaiting: pgrust_connection_queue_depth > 0
+  - interval: 1m
+    input_series:
+      - series: "pgrust_connection_queue_depth"
+        values: "1+0x5"
+    alert_rule_test:
+      - eval_time: 3m
+        alertname: PgrustConnectionQueueWaiting
+        exp_alerts:
+          - exp_labels:
+              service: "pgrust"
+              severity: "warning"
+            exp_annotations:
+              description: "One or more clients are parked in the D6 connection admission queue for 2 minutes. Check connection churn, max_connections, and slow transaction completion; queue waiters fail on connection_queue_timeout."
+              summary: "pgrust connection admission queue is non-empty"
+  # PgrustConnectionQueueTimeouts: increase(pgrust_connection_queue_timeouts_total[5m]) > 0
+  - interval: 1m
+    input_series:
+      - series: "pgrust_connection_queue_timeouts_total{source=\"server_log\"}"
+        values: "0 1"
+    alert_rule_test:
+      - eval_time: 1m
+        alertname: PgrustConnectionQueueTimeouts
+        exp_alerts:
+          - exp_labels:
+              service: "pgrust"
+              severity: "critical"
+              source: "server_log"
+            exp_annotations:
+              description: "At least one connection hit connection_queue_timeout (default 5000 ms) and failed with SQLSTATE 53300 in the last 5 minutes. Correlate with connection_queue logs and active transaction duration."
+              summary: "pgrust connection admission queue timed out"
+  # PgrustChecksumFailure: increase(pgrust_checksum_failures_total[5m]) > 0
+  - interval: 1m
+    input_series:
+      - series: "pgrust_checksum_failures_total{datname=\"postgres\"}"
+        values: "0 1"
+    alert_rule_test:
+      - eval_time: 1m
+        alertname: PgrustChecksumFailure
+        exp_alerts:
+          - exp_labels:
+              datname: "postgres"
+              service: "pgrust"
+              severity: "critical"
+            exp_annotations:
+              description: "pg_stat_database.checksum_failures increased for database postgres. This indicates storage/page corruption or a bug; preserve logs (\"page verification failed, calculated checksum ...\" or \"invalid page in block ...\") and do not enable ignore_checksum_failure. Restore from a verified backup if needed."
+              summary: "pgrust checksum verification failure"
+  # PgrustWalArchiverFailing: pgrust_wal_archiver_failing == 1
+  - interval: 1m
+    input_series:
+      - series: "pgrust_wal_archiver_failing"
+        values: "1+0x10"
+    alert_rule_test:
+      - eval_time: 6m
+        alertname: PgrustWalArchiverFailing
+        exp_alerts:
+          - exp_labels:
+              service: "pgrust"
+              severity: "critical"
+            exp_annotations:
+              description: "pg_stat_archiver shows a failed archive attempt newer than the last success while archive_mode is enabled. Check archive_command, disk space, permissions, and log lines \"archive command failed\" / \"archive command was terminated by signal\"; WAL retention will grow until archiving succeeds."
+              summary: "pgrust WAL archiving is failing"
+  # PgrustReplicationLagHigh: pgrust_replication_lag_seconds > 30
+  - interval: 1m
+    input_series:
+      - series: "pgrust_replication_lag_seconds{application_name=\"standby-a\"}"
+        values: "31+0x5"
+    alert_rule_test:
+      - eval_time: 3m
+        alertname: PgrustReplicationLagHigh
+        exp_alerts:
+          - exp_labels:
+              application_name: "standby-a"
+              service: "pgrust"
+              severity: "warning"
+            exp_annotations:
+              description: "Standby standby-a replay lag is over 30s for 2 minutes according to pg_stat_replication.replay_lag. Check network throughput, standby I/O/recovery, and WAL generation rate."
+              summary: "pgrust replication replay lag >30s"
+  # PgrustReplicationLagCritical: pgrust_replication_lag_seconds > 300
+  - interval: 1m
+    input_series:
+      - series: "pgrust_replication_lag_seconds{application_name=\"standby-a\"}"
+        values: "301+0x10"
+    alert_rule_test:
+      - eval_time: 6m
+        alertname: PgrustReplicationLagCritical
+        exp_alerts:
+          - exp_labels:
+              application_name: "standby-a"
+              service: "pgrust"
+              severity: "critical"
+            exp_annotations:
+              description: "Standby standby-a replay lag exceeds 300s. Investigate replication break, standby disk pressure/recovery, or a long-running query on the standby. Failover readiness is at risk."
+              summary: "pgrust replication replay lag >300s"
+  # PgrustReplicationBroken: pgrust_replication_streaming_standbys < pgrust_replication_expected_standbys and pgrust_replication_expected_standbys > 0
+  - interval: 1m
+    input_series:
+      - series: "pgrust_replication_streaming_standbys"
+        values: "0+0x5"
+      - series: "pgrust_replication_expected_standbys"
+        values: "1+0x5"
+    alert_rule_test:
+      - eval_time: 3m
+        alertname: PgrustReplicationBroken
+        exp_alerts:
+          - exp_labels:
+              service: "pgrust"
+              severity: "critical"
+            exp_annotations:
+              description: "pg_stat_replication reports fewer streaming standbys than the exporter's expected count. Check walsender state, pg_hba/network, replication slots, and standby logs. Replication is in-tree but production failover validation is tracked as G3."
+              summary: "pgrust has fewer streaming standbys than expected"
+  # PgrustWalReceiverDown: pgrust_wal_receiver_connected == 0
+  - interval: 1m
+    input_series:
+      - series: "pgrust_wal_receiver_connected"
+        values: "0+0x5"
+    alert_rule_test:
+      - eval_time: 3m
+        alertname: PgrustWalReceiverDown
+        exp_alerts:
+          - exp_labels:
+              service: "pgrust"
+              severity: "critical"
+            exp_annotations:
+              description: "On a configured standby, pg_stat_wal_receiver.status is not 'streaming' for 2 minutes (or the view is empty). Check primary connectivity, primary_conninfo (do not paste it: it can contain a password), WAL sender, and standby logs."
+              summary: "pgrust standby WAL receiver not streaming"
+  # PgrustBackupFailed: pgrust_backup_last_exit_code != 0
+  - interval: 1m
+    input_series:
+      - series: "pgrust_backup_last_exit_code"
+        values: "1"
+    alert_rule_test:
+      - eval_time: 1m
+        alertname: PgrustBackupFailed
+        exp_alerts:
+          - exp_labels:
+              service: "pgrust"
+              severity: "critical"
+            exp_annotations:
+              description: "The latest backup/dump run exited non-zero (from the watcher's parsed backup report). Inspect the backup log and fix before the next retention window; verify an existing good backup is available."
+              summary: "pgrust backup job failed"
+  # PgrustBackupStale: time() - pgrust_backup_last_success_timestamp_seconds > 26 * 3600
+  - interval: 1m
+    input_series:
+      - series: "pgrust_backup_last_success_timestamp_seconds"
+        values: "-100000+0x20"
+    alert_rule_test:
+      - eval_time: 11m
+        alertname: PgrustBackupStale
+        exp_alerts:
+          - exp_labels:
+              service: "pgrust"
+              severity: "critical"
+            exp_annotations:
+              description: "The last successful backup timestamp is more than 26 hours old (adjust to your schedule). Data safety is at risk; check backup job scheduling, credentials, disk space, and logs. Requires the watcher + report file wiring in deploy/monitoring/README.md."
+              summary: "no successful pgrust backup in 26h"
+  # PgrustRestoreDrillFailed: pgrust_restore_drill_last_exit_code != 0
+  - interval: 1m
+    input_series:
+      - series: "pgrust_restore_drill_last_exit_code"
+        values: "1"
+    alert_rule_test:
+      - eval_time: 1m
+        alertname: PgrustRestoreDrillFailed
+        exp_alerts:
+          - exp_labels:
+              service: "pgrust"
+              severity: "critical"
+            exp_annotations:
+              description: "The latest restore drill exited non-zero (from the watcher's parsed restore report). A backup that has not been restored is unverified; record RTO/RPO and re-run the drill per docs/runbooks/backup-restore-pitr.md after fixing."
+              summary: "pgrust restore drill failed"
+  # PgrustRestoreDrillStale: time() - pgrust_restore_drill_last_success_timestamp_seconds > 8 * 86400
+  - interval: 1m
+    input_series:
+      - series: "pgrust_restore_drill_last_success_timestamp_seconds"
+        values: "-1000000+0x40"
+    alert_rule_test:
+      - eval_time: 31m
+        alertname: PgrustRestoreDrillStale
+        exp_alerts:
+          - exp_labels:
+              service: "pgrust"
+              severity: "warning"
+            exp_annotations:
+              description: "Restore drills are overdue (threshold assumes a weekly drill). Schedule a disposable restore drill against native PostgreSQL 18 and record the result. Requires the watcher + report wiring; metric is absent until a successful restore-drill report is parsed."
+              summary: "no successful pgrust restore drill in 8 days"
+  # PgrustPITRDrillFailed: pgrust_pitr_drill_last_exit_code != 0
+  - interval: 1m
+    input_series:
+      - series: "pgrust_pitr_drill_last_exit_code"
+        values: "1"
+    alert_rule_test:
+      - eval_time: 1m
+        alertname: PgrustPITRDrillFailed
+        exp_alerts:
+          - exp_labels:
+              service: "pgrust"
+              severity: "critical"
+            exp_annotations:
+              description: "The latest PITR drill (pitr_drill.sh) exited non-zero. Recovery capability is unverified; preserve the report/logs (re-run with --keep for diagnostics), fix the cause, and re-run the native PostgreSQL 18 reference drill per docs/runbooks/backup-restore-pitr.md before relying on PITR."
+              summary: "pgrust PITR drill failed"
+  # PgrustPITRDrillStale: time() - pgrust_pitr_drill_last_success_timestamp_seconds > 92 * 86400
+  - interval: 1m
+    input_series:
+      - series: "pgrust_pitr_drill_last_success_timestamp_seconds"
+        values: "-10000000+0x40"
+    alert_rule_test:
+      - eval_time: 31m
+        alertname: PgrustPITRDrillStale
+        exp_alerts:
+          - exp_labels:
+              service: "pgrust"
+              severity: "warning"
+            exp_annotations:
+              description: "No successful PITR drill report has been parsed for roughly a quarter (adjust threshold to your cadence). Schedule a disposable recovery drill with --basebackup or fresh pg_basebackup against native PostgreSQL 18, record measured RTO/RPO, and ensure the watcher report path is configured. Metric is absent until wired."
+              summary: "no successful pgrust PITR drill in 92 days"
+  # PgrustTLSCertExpiringSoon: pgrust_tls_cert_expiry_timestamp_seconds - time() < 14 * 86400
+  - interval: 1m
+    input_series:
+      - series: "pgrust_tls_cert_expiry_timestamp_seconds{cert=\"server\"}"
+        values: "100000+0x70"
+    alert_rule_test:
+      - eval_time: 61m
+        alertname: PgrustTLSCertExpiringSoon
+        exp_alerts:
+          - exp_labels:
+              cert: "server"
+              service: "pgrust"
+              severity: "warning"
+            exp_annotations:
+              description: "Certificate server expires in less than 14 days. Renew and reload certificates (pgrust.instance_aux_cert_file / pgrust.instance_aux_key_file for the aux endpoint, or ssl_cert_file / ssl_key_file for client TLS; SIGHUP/reload as supported). Check the openssl certificate chain and hostname."
+              summary: "pgrust TLS certificate expires within 14 days"
+  # PgrustTLSCertExpiringCritical: pgrust_tls_cert_expiry_timestamp_seconds - time() < 3 * 86400
+  - interval: 1m
+    input_series:
+      - series: "pgrust_tls_cert_expiry_timestamp_seconds{cert=\"server\"}"
+        values: "100000+0x20"
+    alert_rule_test:
+      - eval_time: 11m
+        alertname: PgrustTLSCertExpiringCritical
+        exp_alerts:
+          - exp_labels:
+              cert: "server"
+              service: "pgrust"
+              severity: "critical"
+            exp_annotations:
+              description: "Certificate server expires in less than 3 days. Renew and install it now; clients/controllers will fail to connect after expiry."
+              summary: "pgrust TLS certificate expires within 3 days"
+  # PgrustSlowQueriesLogged: increase(pgrust_slow_query_log_events_total[10m]) > 10
+  - interval: 1m
+    input_series:
+      - series: "pgrust_slow_query_log_events_total{source=\"server_log\"}"
+        values: "0 11"
+    alert_rule_test:
+      - eval_time: 1m
+        alertname: PgrustSlowQueriesLogged
+        exp_alerts:
+          - exp_labels:
+              service: "pgrust"
+              severity: "warning"
+              source: "server_log"
+            exp_annotations:
+              description: "More than 10 statements exceeded log_min_duration_statement in the last 10 minutes. Inspect the logged \"duration: N ms  statement: ...\" lines, pg_stat_activity, and pg_stat_statements if enabled. Tune the threshold to your SLO; check for missing indexes or lock waits."
+              summary: "pgrust slow query log events >10 in 10m"
+  # PgrustLongRunningQueries: pgrust_active_queries_over_60s > 0
+  - interval: 1m
+    input_series:
+      - series: "pgrust_active_queries_over_60s"
+        values: "1+0x10"
+    alert_rule_test:
+      - eval_time: 6m
+        alertname: PgrustLongRunningQueries
+        exp_alerts:
+          - exp_labels:
+              service: "pgrust"
+              severity: "warning"
+            exp_annotations:
+              description: "At least one active client query has run longer than 60 seconds for 5 minutes. Inspect pg_stat_activity for query, wait_event_type, wait_event, and state; check lock waits, memory waits, and query plans. Use statement_timeout/idle_in_transaction_session_timeout or cancel the session only after preserving evidence."
+              summary: "pgrust has active queries running >60s"
+  # Healthy baseline: representative live metrics stay below every threshold.
+  - interval: 1m
+    input_series:
+      - series: "up{job=\"pgrust\"}"
+        values: "1+0x25"
+      - series: "up{job=\"pgrust-aux\"}"
+        values: "1+0x25"
+      - series: "pgrust_healthcheck_exit_code"
+        values: "0+0x25"
+      - series: "pgrust_instance_aux_ready"
+        values: "1+0x25"
+      - series: "pgrust_instance_aux_fenced"
+        values: "0+0x25"
+      - series: "pgrust_instance_aux_crash_restart"
+        values: "0+0x25"
+      - series: "pgrust_connections_current"
+        values: "10+0x25"
+      - series: "pgrust_connections_max"
+        values: "100+0x25"
+      - series: "pgrust_admission_gate_waiters"
+        values: "0+0x25"
+      - series: "pgrust_connection_queue_depth"
+        values: "0+0x25"
+      - series: "pgrust_active_queries_over_60s"
+        values: "0+0x25"
+      - series: "pgrust_checksum_failures_total{datname=\"postgres\"}"
+        values: "0+0x25"
+      - series: "pgrust_wal_archiver_failing"
+        values: "0+0x25"
+      - series: "pgrust_replication_streaming_standbys"
+        values: "0+0x25"
+      - series: "pgrust_replication_expected_standbys"
+        values: "0+0x25"
+      - series: "pgrust_tls_cert_expiry_timestamp_seconds{cert=\"server\"}"
+        values: "1893456000+0x25"
+    alert_rule_test:
+      - eval_time: 20m
+        alertname: PgrustInstanceDown
+        exp_alerts: []
+      - eval_time: 20m
+        alertname: PgrustHealthcheckUnhealthy
+        exp_alerts: []
+      - eval_time: 20m
+        alertname: PgrustHealthcheckDegraded
+        exp_alerts: []
+      - eval_time: 20m
+        alertname: PgrustInstanceAuxNotReady
+        exp_alerts: []
+      - eval_time: 20m
+        alertname: PgrustInstanceFenced
+        exp_alerts: []
+      - eval_time: 20m
+        alertname: PgrustAuxReportsCrashRestart
+        exp_alerts: []
+      - eval_time: 20m
+        alertname: PgrustConnectionsHigh
+        exp_alerts: []
+      - eval_time: 20m
+        alertname: PgrustConnectionsCritical
+        exp_alerts: []
+      - eval_time: 20m
+        alertname: PgrustAdmissionGateWaiting
+        exp_alerts: []
+      - eval_time: 20m
+        alertname: PgrustConnectionQueueWaiting
+        exp_alerts: []
+      - eval_time: 20m
+        alertname: PgrustChecksumFailure
+        exp_alerts: []
+      - eval_time: 20m
+        alertname: PgrustWalArchiverFailing
+        exp_alerts: []
+      - eval_time: 20m
+        alertname: PgrustReplicationBroken
+        exp_alerts: []
+      - eval_time: 20m
+        alertname: PgrustTLSCertExpiringSoon
+        exp_alerts: []
+      - eval_time: 20m
+        alertname: PgrustTLSCertExpiringCritical
+        exp_alerts: []
+      - eval_time: 20m
+        alertname: PgrustLongRunningQueries
+        exp_alerts: []

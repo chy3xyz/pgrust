@@ -18,9 +18,12 @@ into the `pgrust_*` contract metrics referenced by
 | `pgrust_metrics_watcher.py` | Implementation: crash artifacts/log scan, admission-stats NOTICE gauge parsing, backup/restore/PITR reports, healthcheck execution, disk usage, TLS cert expiry. |
 | `pgrust_aux_bridge.sh` | Launcher for `pgrust_aux_bridge.py` (Python 3 stdlib). One-shot or daemon mTLS bridge scraping instance_aux `GET /v1/status` into Prometheus textfile metrics atomically (alternative to native `/metrics`). |
 | `pgrust_aux_bridge.py` | Implementation: HTTPS/mTLS `/v1/status` GET + JSON parse and `pgrust_instance_aux_*` metrics; fixture mode for offline validation. |
+| `live_observability_drill.sh` | Disposable Docker end-to-end drill (W178): default-off check, mTLS native `/metrics`/`/v1/status` + rejection paths, workload, live healthcheck/watcher/exporter/Prometheus, promtool config/rules/test-rules/metrics, and down-state alerts. Supports `--help`, `--check`, `--dry-run`, `--artifact-dir`, `--evidence-dir`, `--observe-seconds`, `--allow-pull`, `--keep`. |
+| `live_observability_check.sh` | In-container assertion phases used by the drill (mTLS HTTP, exporter, Prometheus API/query, down transitions). |
 | `pgrust-watcher.service`, `pgrust-watcher.timer` | Example systemd oneshot service + 30s timer for the watcher. |
 | `pgrust-aux-bridge.service`, `pgrust-aux-bridge.timer` | Example systemd oneshot service + 15s timer for the mTLS aux bridge. |
-| `tests/test_monitoring.py` | Stdlib unittest regression suite (fixture + local mTLS mock HTTPS server + watcher fixture/log tests). |
+| `tests/test_monitoring.py` | Stdlib unittest regression suite (fixture + local mTLS mock HTTPS server + watcher fixture/log + healthcheck process-selection tests). |
+| `tests/alerts_unit_tests.yml` | `promtool test rules` cases for all 39 alert expressions/labels/severities/annotations plus a healthy no-alert baseline (W178). |
 | `alerts.yml` | Prometheus alert rules with source/availability comments. |
 | `queries.sql` | Broader read-only observability SQL for `psql` / evidence capture. |
 
@@ -37,11 +40,16 @@ filesystem/memory/systemd alert rules).
 > `postgres_exporter` 0.21.1, Prometheus/promtool 3.17.0, live watcher /
 > healthcheck, and live opt-in `instance_aux` mTLS bridge) was then recorded
 > in `docs/production/observability-live-results.md`; no SQL or config fixes
-> were needed. W100 added the native read-only `instance_aux` `GET /metrics`
-> endpoint, covered by local Rust unit tests/compiled e2e tests; it has not yet
-> been live-scraped by Prometheus (see the W100 addendum in the live results
-> doc). Run the same checks on your scratch server before depending on
-> deployment-specific privileges, replication, or optional views.
+> were needed (plus a W178 healthcheck process-detection fix noted in §6).
+> W100 added the native read-only `instance_aux` `GET /metrics` endpoint
+> (local Rust unit/compiled-e2e tests); W178 then live-validated it with a real
+> Prometheus 3.17.0 mTLS scrape (26 gauges, stability window, 0 alerts), plus
+> default-off behavior, rejection paths, live healthcheck/watcher,
+> `postgres_exporter` ingestion, and `promtool test rules` for all 39 alerts
+> in the disposable `live_observability_drill.sh` workflow (see the W178
+> section in the live results doc). Run the same checks on your scratch server
+> before depending on deployment-specific privileges, replication, or optional
+> views.
 
 ---
 
@@ -159,6 +167,13 @@ are `pgrust_instance_aux_identity_info{cluster,instance,incarnation}`,
 `_scrape_timestamp_seconds` are not emitted natively (Prometheus records
 scrape time/`up`). Label values escape `\\`, `\"`, `\n` with other control
 characters replaced by spaces; booleans are 1/0; null fields are omitted.
+
+Prometheus reserves the `instance` target label. With the default
+`honor_labels: false`, the scraped
+`pgrust_instance_aux_identity_info{instance="<configured instance>"}` label is
+stored as `exported_instance`; set `honor_labels: true` on the `pgrust-aux`
+job to preserve the identity label (W178 validated this with Prometheus
+3.17.0; the generated `up` series still carries the target instance).
 
 `pgrust_aux_bridge` remains supported for `node_exporter` textfile deployments:
 it performs a read-only HTTPS GET of the opt-in `pgrust.instance_aux` endpoint
@@ -471,6 +486,7 @@ curl -sS --fail-with-body \
 ```yaml
 scrape_configs:
   - job_name: pgrust-aux
+    honor_labels: true   # keep identity_info{instance=...}; otherwise Prometheus renames it exported_instance
     scheme: https
     metrics_path: /metrics
     scrape_interval: 15s
@@ -492,7 +508,10 @@ as `up{job="pgrust-aux"} == 0` (and the gauges become stale/absent);
 `PgrustInstanceAuxNotReady` keys off `pgrust_instance_aux_ready`, so add an
 `up` alert for the aux job if you rely on the native endpoint for liveness. If
 Prometheus cannot hold client certificates (or you use the `node_exporter`
-textfile collector), use Option B.
+textfile collector), use Option B. W178 live-validated this direct mTLS scrape
+against pgrust 0.4-beta with Prometheus 3.17.0 (26 native gauges, six scrapes
+over 10 s, target up, 0 alerts; missing/foreign client certs, wrong CA,
+plaintext HTTP and POST were also checked).
 
 **Option B — bridge timer → Prometheus textfile.** Run one bridge cycle and
 inspect the metrics:
@@ -631,7 +650,11 @@ All alerts in `alerts.yml` are accounted for:
 bash -n deploy/monitoring/pgrust_metrics_watcher.sh
 bash -n deploy/monitoring/pgrust_aux_bridge.sh
 bash -n deploy/monitoring/healthcheck.sh
-shellcheck deploy/monitoring/pgrust_metrics_watcher.sh deploy/monitoring/pgrust_aux_bridge.sh   # if installed
+bash -n deploy/monitoring/live_observability_drill.sh
+bash -n deploy/monitoring/live_observability_check.sh
+shellcheck deploy/monitoring/pgrust_metrics_watcher.sh deploy/monitoring/pgrust_aux_bridge.sh \
+  deploy/monitoring/healthcheck.sh deploy/monitoring/live_observability_drill.sh \
+  deploy/monitoring/live_observability_check.sh   # if installed
 
 # Python syntax
 python3 -m py_compile deploy/monitoring/pgrust_metrics_watcher.py \
@@ -641,10 +664,24 @@ python3 -m py_compile deploy/monitoring/pgrust_metrics_watcher.py \
 ruby -ryaml -e 'YAML.load_file("deploy/monitoring/alerts.yml"); YAML.load_file("deploy/monitoring/postgres_exporter.yml"); puts "YAML OK"'
 python3 -c 'import yaml; [yaml.safe_load(open(p)) for p in ("deploy/monitoring/alerts.yml","deploy/monitoring/postgres_exporter.yml")]' 2>/dev/null || true
 
-# Bridge + watcher unit/fixture/mTLS-mock regressions (openssl needed for HTTPS test)
+# Bridge + watcher + healthcheck-process unit/fixture/mTLS-mock regressions
 python3 -m unittest discover -s deploy/monitoring/tests -p 'test_*.py' -v
 deploy/monitoring/pgrust_aux_bridge.sh --help
 deploy/monitoring/pgrust_metrics_watcher.sh --help
+
+# W178 offline tests + disposable Docker live drill (no host ports; pinned images)
+bash scripts/ops/test_observability_live_drill.sh
+deploy/monitoring/live_observability_drill.sh --check
+deploy/monitoring/live_observability_drill.sh --dry-run
+deploy/monitoring/live_observability_drill.sh \
+  --artifact-dir "${PGRUST_ARTIFACT_DIR:-/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w168-container/out/arm64}" \
+  --evidence-dir /tmp/pgrust-observability-evidence --observe-seconds 10
+
+# Alert unit tests (all 39 rules, firing cases + healthy baseline)
+docker run --rm --entrypoint /bin/promtool \
+  -v "$PWD:/repo:ro" \
+  prom/prometheus@sha256:a6f2ddb4d32d78318cb4b13444db5bc15121785be19b74599ae1067a9a20761c \
+  test rules /repo/deploy/monitoring/tests/alerts_unit_tests.yml
 
 # Native instance_aux /metrics endpoint (Rust unit tests; e2e needs PGRUST_BIN/PGBIN)
 cargo test --locked --offline -p instaux --lib
@@ -695,14 +732,17 @@ commands are in `docs/production/observability-live-results.md`.
 
 ## 6. Known gaps and limitations
 
-- **Live validation is a single disposable Linux server:** all 39 rules pass
-  `promtool check rules` and load in Prometheus 3.17.0, the exporter custom
-  SQL and least-privilege `pgrust_monitor` role work against pgrust 0.4-beta,
-  the watcher/healthcheck and opt-in `instance_aux` mTLS bridge work live
-  (see `docs/production/observability-live-results.md`), but replication
-  metrics on a real standby, alert firing/notification end-to-end, external
-  `node_exporter` scrape, and dashboards remain unvalidated here. Confirm
-  view population/privileges on your own scratch server.
+- **Live validation is a single disposable Linux primary:** all 39 rules pass
+  `promtool check rules` and load in Prometheus 3.17.0; W58/W101/W178
+  live-validated the exporter custom SQL, least-privilege `pgrust_monitor`
+  role, watcher/healthcheck, opt-in `instance_aux` mTLS bridge and native
+  `/metrics` scrape (26 gauges, 39 alert unit tests including firing/healthy
+  cases; see `docs/production/observability-live-results.md`). Still
+  unvalidated here: replication metrics on a real standby, Alertmanager
+  notification end-to-end, real node_exporter textfile scrape of the watcher
+  (watcher `.prom` was validated directly; exporter was scraped by live
+  Prometheus), dashboards, and x86_64/hosted CI. Confirm view
+  population/privileges on your own scratch server.
   `postgres_exporter` custom-query support is version-dependent; pin a version
   that still honors `--extend.query-path` (tested 0.21.1; deprecated upstream —
   or convert to an equivalent SQL exporter/recording rules if upstream removes
@@ -728,8 +768,9 @@ commands are in `docs/production/observability-live-results.md`.
   native/bridge TLS-expiry gauges are not a replacement for the watcher unless
   you map `pgrust_instance_aux_tls_not_after_timestamp_seconds` in
   dashboards/alerts. The native `/metrics` endpoint has local Rust
-  unit/compiled-e2e coverage but no live Prometheus scrape result yet; the
-  bridge was live-validated in W58.
+  unit/compiled-e2e coverage and W178 live Prometheus 3.17.0 mTLS scrape/API
+  coverage (`prometheus.yml` in the drill; `honor_labels: true` preserves
+  `identity_info{instance}`); the bridge was live-validated in W58.
 - **Drill alerts depend on operator report wiring.** Without
   `--backup-report`/`--report-dir`, drill metrics are absent (alerts silent).
   The watcher does not schedule backups/drills and does not verify report
@@ -743,7 +784,11 @@ commands are in `docs/production/observability-live-results.md`.
 - **Watcher healthcheck runs under the watcher's user.** Running as root makes
   `healthcheck.sh`'s PGDATA write test non-authoritative (detail notes it);
   run as `postgres` or the deployment's service user. Healthcheck exit 3
-  (usage/exec failure) counts as unhealthy for the `>=2` alert.
+  (usage/exec failure) counts as unhealthy for the `>=2` alert. W178 fixed
+  `healthcheck.sh`'s process fallback to skip inaccessible/zombie/wrapper
+  PIDs when scanning `pgrep` matches (a root-owned `su ... -D PGDATA` wrapper
+  could otherwise make the process check falsely critical under the postgres
+  user); regression test in `tests/test_monitoring.py`.
 - **TLS checks require `openssl`.** Missing `openssl` or an unreadable cert
   emits expiry `0`, intentionally tripping the critical alert. Certificate
   renewal/reload remains an operator procedure (see security runbook).
@@ -754,9 +799,11 @@ commands are in `docs/production/observability-live-results.md`.
   Linux); the watcher does not scrape host memory or unit state.
 - **`pgrust_replication_expected_standbys` is a literal in YAML** (default 0
   disables `PgrustReplicationBroken`); edit it per deployment/standby count.
-- **`promtool`/live Prometheus validation was run on 2026-12-22** (promtool
-  3.17.0: `check rules` 39 rules, `check config`, live scrape/query/rule load;
-  see `docs/production/observability-live-results.md`). The watcher textfile
+- **`promtool`/live Prometheus validation was run on 2026-12-22 (W58/W101)
+  and 2026-12-23 (W178)** (promtool 3.17.0: `check rules` 39 rules,
+  `check config`, `test rules` 40 cases, live mTLS native `/metrics` +
+  exporter scrape/query/rule load; see
+  `docs/production/observability-live-results.md`). The watcher textfile
   has one Prometheus naming-style lint (`pgrust_admission_stats_total_wait_ms`
   abbreviated unit; Prometheus scrapes it fine) and the exporter's default
   `pg_*` collectors have upstream naming lint warnings; re-run promtool with

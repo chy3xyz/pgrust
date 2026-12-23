@@ -664,6 +664,30 @@ lane_script_dry_runs() {
     bash deploy/monitoring/healthcheck.sh --help >/dev/null
     echo "script-dry-runs: deploy/monitoring/healthcheck.sh --help OK"
 
+    if ! out="$(python3 -m unittest discover -s deploy/monitoring/tests -p 'test_*.py' 2>&1)"; then
+        printf '%s\n' "$out" >&2
+        echo "FAIL: deploy/monitoring/tests unittest failed" >&2
+        exit 1
+    fi
+    if ! grep -q '^OK$' <<< "$out"; then
+        printf '%s\n' "$out" >&2
+        echo "FAIL: deploy/monitoring/tests unittest did not print OK" >&2
+        exit 1
+    fi
+    echo "script-dry-runs: deploy/monitoring/tests unittest OK"
+
+    if ! out="$(bash scripts/ops/test_observability_live_drill.sh 2>&1)"; then
+        printf '%s\n' "$out" >&2
+        echo "FAIL: scripts/ops/test_observability_live_drill.sh failed" >&2
+        exit 1
+    fi
+    if ! grep -Eq '^test_observability_live_drill.sh: [0-9]+ passed, 0 failed$' <<< "$out"; then
+        printf '%s\n' "$out" >&2
+        echo "FAIL: scripts/ops/test_observability_live_drill.sh did not print its pass summary" >&2
+        exit 1
+    fi
+    echo "script-dry-runs: scripts/ops/test_observability_live_drill.sh offline tests OK"
+
     bash deploy/supervisor/pgrust-supervisor.sh --help >/dev/null
     local tmp
     tmp="$(mktemp -d "${TMPDIR:-/tmp}/pgrust-supervisor-check.XXXXXX")"

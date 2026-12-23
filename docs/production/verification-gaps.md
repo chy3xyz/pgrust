@@ -1137,6 +1137,22 @@ verify. It is not a verification pass.
   yet executed on GitHub Actions**; local evidence remains W42/W48/W49/W50
   (Linux arm64 Docker only). Linux x86_64, runner disk/time limits, and the
   moving `postgres:18` tag vs the exact PGDG `libpq` pin remain unvalidated.
+- W178 update: added reusable disposable Docker observability drill
+  `deploy/monitoring/live_observability_drill.sh` + helper/offline tests
+  (`scripts/ops/test_observability_live_drill.sh`, 8 cases) and
+  `deploy/monitoring/tests/alerts_unit_tests.yml` (promtool unit tests for all
+  39 alerts + healthy baseline), wired the new shell test and
+  `deploy/monitoring/tests` unittests (12 tests) into
+  `verify-all.sh --lane script-dry-runs`. Live local Linux arm64 pass on the
+  W168 artifact validated default-off, mTLS native `/metrics`/`/v1/status`
+  with rejections, workload, healthcheck 0/2, watcher, `postgres_exporter`,
+  Prometheus 3.17.0 mTLS scrape/query/stability (26 native + 10 SQL names,
+  0 alerts, 39 rules loaded), down-state `up==0`/pending
+  `PgrustInstanceDown`, and fixed `healthcheck.sh` wrapper-PID selection;
+  evidence `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w178-observability/`
+  and `docs/production/observability-live-results.md` W178. Still local Docker
+  only: no real `node_exporter` textfile scrape, Alertmanager notification,
+  standby replication positive metrics, dashboards, x86_64 or hosted CI.
 - W175 update: reran the unmodified 112-test SQL selection in Linux Docker on
   current main binary code (reused W168 arm64 `main_main/full` dist artifact
   from `f1f6ea6c2e`; no crate changes to `c1b403aa53`): **99 PASS / 13 FAIL /
@@ -1493,7 +1509,8 @@ Remaining gaps: the operational scripts' real pgrust execution paths are not
 exercised in nightly/PR CI. In particular `scripts/ops` backup/restore/PITR/
 logical upgrade `--dry-run` validates a live source connection and PostgreSQL
 18 client tools, and the replication drills, soak/bench run modes, healthcheck,
-and supervisor run mode need live PostgreSQL 18 or pgrust servers. W174 added
+and supervisor run mode need live PostgreSQL 18 or pgrust servers. W178 added a
+local disposable observability live drill (not CI-wired) covering healthcheck/watcher/exporter/Prometheus/native mTLS metrics and 39 alert unit tests. W174 added
 offline `test_native_pg_migrate.sh` (26 cases) to `script-dry-runs` and
 locally live-validated native PG18 <-> pgrust logical migration (see W174
 section below), but no hosted or scheduled live upgrade job exists. W134 adds
@@ -2353,3 +2370,41 @@ provenance attestations; hosted dry-run/tag release unexecuted. Evidence:
   transport (S3/object lock/air-gap sync); HSM/KMS/envelope encryption, key
   rotation/re-encryption, AEAD; WAL archive/basebackup encryption/offsite
   retention; globals encryption/offsite; production-scale performance.
+
+
+## W178 live observability metrics/alert validation (2026-12-23)
+
+Local Linux arm64 Docker validation on the W168 pgrust 0.4-beta arm64 release
+tarball (`f1f6ea6c2e`, SHA-256 `97b6218d...825ae`) with digest-pinned
+`rust@sha256:a339861...`, `prom/prometheus@sha256:a6f2ddb4...` (3.17.0) and
+`prometheuscommunity/postgres-exporter@sha256:3b8e05a8...` (0.21.1). New
+`deploy/monitoring/live_observability_drill.sh` (`--help`/`--check`/`--dry-run`/
+`--artifact-dir`/`--evidence-dir`/`--observe-seconds`/`--allow-pull`/`--keep`)
+and `live_observability_check.sh` passed: default `pgrust.instance_aux=off`
+with closed aux port and healthy healthcheck; opt-in mTLS native
+`GET /metrics` 200 (26 gauges, `text/plain; version=0.0.4; charset=utf-8`) and
+`/v1/status` schema; missing/foreign client cert, wrong CA and plaintext HTTP
+rejected before HTTP 200; `POST /metrics` 405 JSON; live workload, rollback,
+errors, CHECKPOINT and optional `pgrcolumnar` PASS; `healthcheck.sh --json`
+healthy exit 0 and stopped exit 2; watcher telemetry incl. admission NOTICE
+queue/slow-query/TLS/disk gauges and healthcheck exit 2 after stop;
+`postgres_exporter` `pg_up 1`/load_error 0/10 `pgrust_*` samples; Prometheus
+targets up, 26 native + 10 SQL contract names queried with expected values, 39
+rules in 7 groups, 0 alerts, 10 s stability (6+6 scrapes), `honor_labels: true`
+preserves `identity_info{instance}`, promtool check config/rules/test rules
+(39 firing + healthy baseline cases) PASS, native metrics lint strict exit 0
+(default lint only two known `_ms` naming warnings); after stopping pgrust and
+exporter, both `up` series 0, `PgrustInstanceDown` pending (`for: 2m` firing
+covered by unit test), aux `/metrics` refused. Fixed real `healthcheck.sh`
+process-fallback bug (skip inaccessible/zombie/wrapper `pgrep` candidates;
+regression test added, `deploy/monitoring/tests` 12 tests OK); new
+`scripts/ops/test_observability_live_drill.sh` 8 passed/0 failed wired together
+with monitoring unittests into `verify-all.sh --lane script-dry-runs`
+(`script-lint`, `doc-paths`, `security-ratchet` also pass); no Rust changes.
+Evidence `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w178-observability/`;
+details in `docs/production/observability-live-results.md` W178. Remaining:
+single disposable primary (no real standby replication positive metrics/
+archiver failures), watcher `.prom` not scraped through actual `node_exporter`,
+SQL/log/drill alert rules tested with promtool synthetic series rather than
+Alertmanager notification or 2m live firing, no dashboards, optional
+`queries.sql` ext sections, pre-existing `_ms` naming lints, no hosted/x86_64.

@@ -529,6 +529,26 @@ run_sql() {
 # ---------------------------------------------------------------------------
 # Checks
 # ---------------------------------------------------------------------------
+process_pid_usable() {
+  local candidate="$1" stat comm
+  if ! kill -0 "$candidate" 2>/dev/null; then
+    return 1
+  fi
+  if command -v ps >/dev/null 2>&1; then
+    stat=$(ps -p "$candidate" -o stat= 2>/dev/null || true)
+    case "$stat" in
+      Z*) return 1 ;;
+    esac
+    comm=$(ps -p "$candidate" -o comm= 2>/dev/null || true)
+    comm="${comm##*/}"
+    comm=$(printf '%s' "$comm" | tr -d '[:space:]')
+    if [[ -n "$comm" && "$comm" != "$PROCESS_NAME" ]]; then
+      return 1
+    fi
+  fi
+  return 0
+}
+
 check_process() {
   local pid="" detail=""
   if [[ -n "$PID_FILE" ]]; then
@@ -558,12 +578,21 @@ check_process() {
   fi
 
   if command -v pgrep >/dev/null 2>&1; then
+    # A launcher/wrapper (su, env, a shell) may include "-D PGDATA" in its
+    # command line yet be owned by another user; pick the first matching
+    # accessible non-zombie process whose comm matches PROCESS_NAME instead of
+    # blindly taking pgrep's first hit (which can fail kill -0 with EPERM).
+    local candidates="" candidate=""
     if [[ -n "$DATA_DIR" ]]; then
-      pid=$(pgrep -f -- "-D ${DATA_DIR}" 2>/dev/null | head -n 1 || true)
+      candidates=$(pgrep -f -- "-D ${DATA_DIR}" 2>/dev/null || true)
     fi
-    if [[ -z "$pid" ]]; then
-      pid=$(pgrep -x "$PROCESS_NAME" 2>/dev/null | head -n 1 || true)
-    fi
+    candidates="${candidates} $(pgrep -x "$PROCESS_NAME" 2>/dev/null || true)"
+    for candidate in $candidates; do
+      if process_pid_usable "$candidate"; then
+        pid="$candidate"
+        break
+      fi
+    done
   else
     pid=$(ps -eo pid=,args= 2>/dev/null | awk -v d="$DATA_DIR" -v n="$PROCESS_NAME" 'index($0, "-D " d) && index($0, n) { print $1; exit }' || true)
   fi

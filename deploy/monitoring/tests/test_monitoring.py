@@ -635,5 +635,74 @@ class WatcherAdmissionStatsTests(unittest.TestCase):
         )
 
 
+class HealthcheckProcessSelectionTests(unittest.TestCase):
+    """healthcheck.sh must skip unusable/stale pgrep hits and wrapper PIDs."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.dir = Path(self.tmp.name)
+        self.fakebin = self.dir / "bin"
+        self.fakebin.mkdir()
+        self.data = self.dir / "data"
+        self.data.mkdir()
+        self.sock_dir = self.dir / "run"
+        self.sock_dir.mkdir()
+        self.sock_path = self.sock_dir / ".s.PGSQL.5432"
+        self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.sock.bind(str(self.sock_path))
+        self.sock.listen(1)
+        pgrep = self.fakebin / "pgrep"
+        pgrep.write_text(
+            "#!/bin/sh\nprintf '999999\\n%%d\\n' %d\n" % os.getpid(),
+            encoding="utf-8",
+        )
+        ps = self.fakebin / "ps"
+        ps.write_text(
+            "#!/bin/sh\ncase \"$*\" in\n  *stat=*) echo S ;;\n  *comm=*) echo postgres ;;\n  *) echo S ;;\nesac\n",
+            encoding="utf-8",
+        )
+        psql = self.fakebin / "psql"
+        psql.write_text("#!/bin/sh\nprintf '1\\n'\n", encoding="utf-8")
+        for path in (pgrep, ps, psql):
+            path.chmod(0o755)
+
+    def tearDown(self):
+        self.sock.close()
+        self.tmp.cleanup()
+
+    def test_skips_unusable_first_pgrep_candidate(self):
+        env = dict(os.environ)
+        env["PATH"] = str(self.fakebin) + os.pathsep + env.get("PATH", "")
+        result = subprocess.run(
+            [
+                "bash",
+                str(MONITORING_DIR / "healthcheck.sh"),
+                "--json",
+                "--data-dir",
+                str(self.data),
+                "--socket-dir",
+                str(self.sock_dir),
+                "--port",
+                "5432",
+                "--user",
+                "postgres",
+                "--database",
+                "postgres",
+                "--psql",
+                str(self.fakebin / "psql"),
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            env=env,
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        data = json.loads(result.stdout)
+        self.assertEqual(data["status"], "healthy")
+        process = [c for c in data["checks"] if c["name"] == "process"][0]
+        self.assertEqual(process["status"], "ok")
+        self.assertIn("pid %d alive" % os.getpid(), process["detail"])
+
+
 if __name__ == "__main__":
     unittest.main()
