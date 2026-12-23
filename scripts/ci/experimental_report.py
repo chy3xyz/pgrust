@@ -18,6 +18,8 @@ Kinds:
   sync-rep           synchronous replication live drill (trust/default path)
   sync-rep-tls       synchronous replication live drill (--tls-scram path)
   split-brain        experimental HA split-brain/fencing characterization
+  walgen-fault-repair experimental WALGEN publish fault-injection + offline
+                     repair drill (error-return fault injection only)
 
 Exit codes: 0 valid report and summary printed, 1 validation failure,
 2 usage error.
@@ -509,6 +511,34 @@ def render_split_brain(report, path):
              rpo_rto.get("rto_promote_call_ms"), rpo_rto.get("rto_write_probe_ms")))
 
 
+def render_walgen_fault_repair(report, path):
+    check(report.get("drill") == "walgen_fault_repair", "WALGEN fault/repair report has unexpected drill %r" % report.get("drill"))
+    check(report.get("status") == "PASS", "WALGEN fault/repair status must be PASS, got %r" % report.get("status"))
+    check(report.get("production_supported") is False, "WALGEN fault/repair must report production_supported=false")
+    check(report.get("experimental") is True, "WALGEN fault/repair must report experimental=true")
+    check(report.get("error_return_only") is True, "WALGEN fault/repair must report error_return_only=true")
+    check(report.get("pass_stages") == 22, "WALGEN fault/repair must record exactly 22 PASS stages, got %r" % report.get("pass_stages"))
+    check(report.get("fault_cases") == ["fsync_tmp-EIO", "fsync_tmp-ENOSPC", "rename-EIO", "fsync_dir-EIO", "open_tmp-EACCES"],
+          "WALGEN fault/repair publish fault case list changed or incomplete: %r" % report.get("fault_cases"))
+    check(report.get("repair_positives") == ["missing", "corrupt", "stale", "tampered"],
+          "WALGEN fault/repair positive case list changed or incomplete: %r" % report.get("repair_positives"))
+    check(report.get("repair_negatives") == ["wal-ahead", "wal-behind", "broken-current", "broken-manifest"],
+          "WALGEN fault/repair negative case list changed or incomplete: %r" % report.get("repair_negatives"))
+    check(report.get("repair_fault_cases") == ["open_tmp-EACCES", "write_tmp-EIO", "fsync_tmp-ENOSPC", "rename-EIO", "fsync_dir-EIO", "stale-tmp"],
+          "WALGEN fault/repair repair-fault case list changed or incomplete: %r" % report.get("repair_fault_cases"))
+    scope = str(report.get("scope", ""))
+    check("error-return" in scope and "not power-loss" in scope,
+          "WALGEN fault/repair report lost its error-return/not-power-loss scope marker: %s" % scope)
+    summary_header("Experimental WALGEN publish fault-injection + offline repair drill", path)
+    print("- Result: **PASS** (pass_stages=22); `production_supported=false`, `error_return_only=true`.")
+    print("- Publish fault cases: %s." % ", ".join(report.get("fault_cases", [])))
+    print("- Repair positives: %s; negatives: %s; repair write faults/stale tmp: %s."
+          % (", ".join(report.get("repair_positives", [])),
+             ", ".join(report.get("repair_negatives", [])),
+             ", ".join(report.get("repair_fault_cases", []))))
+    print("- Scope: %s" % scope)
+
+
 RENDERERS = {
     "self-pitr-gate": render_self_pitr_gate,
     "self-pitr": render_self_pitr,
@@ -517,6 +547,7 @@ RENDERERS = {
     "sync-rep": render_sync_rep,
     "sync-rep-tls": render_sync_rep_tls,
     "split-brain": render_split_brain,
+    "walgen-fault-repair": render_walgen_fault_repair,
 }
 
 

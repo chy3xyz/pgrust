@@ -23,8 +23,13 @@
 //! - all tables are planned before any write, so an ambiguous/missing
 //!   generation aborts the run without changing anything.
 //!
-//! Writing uses `WALGEN.tmp` -> fsync file -> rename to `WALGEN` -> fsync
-//! table directory, the same durable-replace shape as the publisher/redo.
+//! Writing uses `WALGEN.tmp` (create_new) -> write -> fsync file -> rename to
+//! `WALGEN` -> fsync table directory, the same durable-replace shape as the
+//! publisher/redo. Failure before the rename preserves the old `WALGEN`
+//! untouched and removes the tmp file (or reports it if cleanup fails); a
+//! pre-existing `WALGEN.tmp` leftover is refused before any write. A failure
+//! after the rename (directory fsync) is reported loud and a rerun is an
+//! idempotent no-op once the replaced stamp validates.
 
 use std::collections::BTreeSet;
 use std::fs::{self, OpenOptions};
@@ -37,6 +42,22 @@ use crate::binding::{self, TableBinding};
 use crate::columnar;
 use crate::wal::{self, WalGenRecord};
 use crate::walgen;
+
+#[derive(Debug)]
+pub(crate) enum RepairError {
+    /// Planning/validation refused before any file was written.
+    Refused(String),
+    /// A planned stamp write failed; earlier tables may already be repaired.
+    WriteFailed { message: String, repaired: i64 },
+}
+
+impl RepairError {
+    pub(crate) fn message(&self) -> &str {
+        match self {
+            RepairError::Refused(m) | RepairError::WriteFailed { message: m, .. } => m,
+        }
+    }
+}
 
 #[derive(Debug, Default)]
 pub(crate) struct RepairSummary {
@@ -157,6 +178,12 @@ fn load_table(
             // The stamp itself is validated by the repair planner/candidate
             // check; corrupt/missing WALGEN is what this mode repairs.
             walgen_bytes = Some(bytes);
+            continue;
+        }
+        if name == WALGEN_TMP_FILE_NAME {
+            errors.push(format!(
+                "stale WALGEN.tmp present in table directory \"{dir}\"; remove it after confirming no writer or interrupted repair is responsible"
+            ));
             continue;
         }
         if let Err(msg) = columnar::validate_file(&mut state, dir, &name, &bytes) {
@@ -365,55 +392,76 @@ fn plan_table(
     })
 }
 
+fn cleanup_tmp(tmp: &str, mut message: String) -> String {
+    match fs::remove_file(tmp) {
+        Ok(()) => message,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => message,
+        Err(e) => {
+            message.push_str(&format!(
+                "; additionally could not remove stale temporary file \"{tmp}\": {}",
+                io_text(&e)
+            ));
+            message
+        }
+    }
+}
+
 fn write_stamp(dir: &str, bytes: &[u8]) -> Result<(), String> {
     let tmp = format!("{dir}/{WALGEN_TMP_FILE_NAME}");
     let target = format!("{dir}/{WALGEN_FILE_NAME}");
+    // create_new refuses to overwrite a pre-existing tmp leftover or follow
+    // an unexpected symlink; planning already rejects stale tmp files.
     let mut f = OpenOptions::new()
         .write(true)
-        .create(true)
-        .truncate(true)
+        .create_new(true)
         .open(&tmp)
         .map_err(|e| format!("could not create \"{tmp}\": {}", io_text(&e)))?;
     if let Err(e) = f.write_all(bytes).and_then(|()| f.sync_all()) {
-        let _ = f.sync_all();
         drop(f);
-        let _ = fs::remove_file(&tmp);
-        return Err(format!("could not write/sync \"{tmp}\": {}", io_text(&e)));
+        let msg = format!("could not write/sync \"{tmp}\": {}", io_text(&e));
+        return Err(cleanup_tmp(&tmp, msg));
     }
     drop(f);
     if let Err(e) = fs::rename(&tmp, &target) {
-        let _ = fs::remove_file(&tmp);
-        return Err(format!(
+        let msg = format!(
             "could not rename \"{tmp}\" -> \"{target}\": {}",
             io_text(&e)
-        ));
+        );
+        return Err(cleanup_tmp(&tmp, msg));
     }
     let df = fs::File::open(dir).map_err(|e| {
         format!(
-            "could not open table directory \"{dir}\" for fsync: {}",
+            "replaced \"{target}\" but could not open table directory \"{dir}\" for fsync: {}",
             io_text(&e)
         )
     })?;
-    df.sync_all()
-        .map_err(|e| format!("could not fsync table directory \"{dir}\": {}", io_text(&e)))
+    df.sync_all().map_err(|e| {
+        format!(
+            "replaced \"{target}\" but could not fsync table directory \"{dir}\": {}",
+            io_text(&e)
+        )
+    })
 }
 
 /// Plan all table repairs before writing any stamp. Refuses (returns `Err`
 /// with all collected diagnostics) without changing files when validation or
 /// proof fails for any table.
-pub(crate) fn repair_walgen(datadir: &str, wal_dirs: &[String]) -> Result<RepairSummary, String> {
-    let scan = wal::scan_wal_dirs(wal_dirs)?;
+pub(crate) fn repair_walgen(
+    datadir: &str,
+    wal_dirs: &[String],
+) -> Result<RepairSummary, RepairError> {
+    let scan = wal::scan_wal_dirs(wal_dirs).map_err(RepairError::Refused)?;
     if !scan.malformed_generations.is_empty() {
-        return Err(format!(
+        return Err(RepairError::Refused(format!(
             "provided WAL has malformed TABLE_DIR_GEN record(s): {}",
             scan.malformed_generations.join("; ")
-        ));
+        )));
     }
     let mut table_dirs: Vec<(String, u64)> = Vec::new();
     for sub in ["global", "base", "pg_tblspc"] {
         let path = format!("{datadir}/{sub}");
         if fs::metadata(&path).is_ok() {
-            collect_table_dirs(&path, 0, &mut table_dirs)?;
+            collect_table_dirs(&path, 0, &mut table_dirs).map_err(RepairError::Refused)?;
         }
     }
     table_dirs.sort();
@@ -438,7 +486,7 @@ pub(crate) fn repair_walgen(datadir: &str, wal_dirs: &[String]) -> Result<Repair
         }
     }
     if !errors.is_empty() {
-        return Err(errors.join("\n"));
+        return Err(RepairError::Refused(errors.join("\n")));
     }
 
     for plan in plans {
@@ -450,8 +498,12 @@ pub(crate) fn repair_walgen(datadir: &str, wal_dirs: &[String]) -> Result<Repair
                 bytes,
                 details,
             } => {
-                write_stamp(&dir, &bytes)
-                    .map_err(|e| format!("could not repair WALGEN in \"{dir}\": {e}"))?;
+                if let Err(e) = write_stamp(&dir, &bytes) {
+                    return Err(RepairError::WriteFailed {
+                        message: format!("could not repair WALGEN in \"{dir}\": {e}"),
+                        repaired: summary.repaired,
+                    });
+                }
                 summary.repaired += 1;
                 summary.repaired_dirs.push(format!("{dir}: {details}"));
             }

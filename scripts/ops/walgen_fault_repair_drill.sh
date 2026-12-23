@@ -25,7 +25,12 @@
 #          prove the generation chain, then accepted by `--check` and reload;
 #        - ambiguous/missing generation cases (WAL ahead, WAL behind, missing
 #          base-manifest proof with no WAL record, broken manifest) refuse
-#          with exit 1 and change no files.
+#          with exit 1 and change no files;
+#        - repair write faults under the same one-shot shim (open tmp EACCES,
+#          partial write tmp EIO, fsync tmp ENOSPC, rename EIO, table-dir
+#          fsync EIO) preserve the old stamp until rename, clean tmp, fail
+#          loud, and rerun idempotently; a pre-existing stale WALGEN.tmp
+#          leftover is refused before any write.
 #
 # This is experimental small-scale error-return fault injection, not a
 # power-loss / filesystem-corruption lab: the shim does not simulate lost
@@ -46,6 +51,9 @@
 #                            or /tmp).
 #   --evidence-dir DIR       Keep logs/WALGEN snapshots/summaries here (created
 #                            at runtime; not created by --check).
+#   --json-report PATH       Write a PASS JSON summary (drill/status/flags/
+#                            stages/case lists) here for experimental_report.py
+#                            validation (not created by --check).
 #   --port PORT              Disposable port (default 55831; 5432 refused).
 #   --timeout SEC            Server readiness/query timeout (default 90).
 #   --keep                   Keep the disposable run directory on exit.
@@ -65,6 +73,7 @@ PG_CHECKSUMS=${PG_CHECKSUMS:-}
 SHIM=${WALGEN_FAULT_SHIM:-}
 WORK_DIR=${WALGEN_FAULT_WORK_DIR:-${TMPDIR:-/tmp}}
 EVIDENCE_DIR=${WALGEN_FAULT_EVIDENCE_DIR:-}
+JSON_REPORT=${WALGEN_FAULT_JSON_REPORT:-}
 PORT=${WALGEN_FAULT_PORT:-55831}
 TIMEOUT=${WALGEN_FAULT_TIMEOUT:-90}
 KEEP=0
@@ -92,6 +101,7 @@ TRIGGER=""
 FAULT_FAULT_LOG=""
 EXPECTED_COUNT=""
 EXPECTED_SUM=""
+PASS_STAGES=0
 
 usage_error() {
     printf '%s: error: %s\n' "$SCRIPT_NAME" "$*" >&2
@@ -114,6 +124,7 @@ log() {
 
 pass_step() {
     local name=$1 detail=$2 line
+    PASS_STAGES=$((PASS_STAGES + 1))
     line="PASS $name: $detail"
     printf 'WALGEN_FAULT_DRILL: %s\n' "$line"
     printf '%s\n' "$line" >> "$EVID/summary.txt"
@@ -135,6 +146,10 @@ Scenarios:
                      accepted by --check + server reload
   repair-negatives   WAL ahead/behind, corrupt CURRENT, broken manifest:
                      repair refuses with exit 1 and changes no files
+  repair-faults      one-shot LD_PRELOAD repair write faults (open_tmp EACCES,
+                     write_tmp EIO, fsync_tmp ENOSPC, rename EIO, fsync_dir
+                     EIO) + stale WALGEN.tmp refusal: old stamp preserved
+                     pre-rename, tmp cleaned, loud failure, idempotent rerun
 
 Options:
   --artifact-dir DIR       pgrust artifact dir (postgres, initdb, psql, share/)
@@ -145,6 +160,8 @@ Options:
   --work-dir DIR           Existing writable parent dir (or WALGEN_FAULT_WORK_DIR).
   --evidence-dir DIR       Keep logs/WALGEN snapshots/summary here (created at
                            runtime; not created by --check).
+  --json-report PATH       Write PASS JSON summary here for
+                           experimental_report.py (not created by --check).
   --port PORT              Disposable port (default 55831; 5432 refused).
   --timeout SEC            Server readiness timeout (default 90).
   --keep                   Keep the disposable run directory on exit.
@@ -210,6 +227,15 @@ while [ $# -gt 0 ]; do
             EVIDENCE_DIR=${1#*=}
             shift
             ;;
+        --json-report)
+            [ "$#" -ge 2 ] || usage_error "option $1 requires a value"
+            JSON_REPORT=$2
+            shift 2
+            ;;
+        --json-report=*)
+            JSON_REPORT=${1#*=}
+            shift
+            ;;
         --port)
             [ "$#" -ge 2 ] || usage_error "option $1 requires a value"
             PORT=$2
@@ -273,6 +299,15 @@ if [ -n "$EVIDENCE_DIR" ]; then
         die "evidence-dir parent is missing or not writable: $ev_parent"
     fi
 fi
+if [ -n "$JSON_REPORT" ]; then
+    if [ -d "$JSON_REPORT" ]; then
+        usage_error "--json-report is a directory: $JSON_REPORT"
+    fi
+    json_parent=$(dirname "$JSON_REPORT")
+    if [ ! -d "$json_parent" ] || [ ! -w "$json_parent" ]; then
+        die "json-report parent is missing or not writable: $json_parent"
+    fi
+fi
 
 PGRUST_POSTGRES="$ARTIFACT_DIR/postgres"
 PGRUST_INITDB="$ARTIFACT_DIR/initdb"
@@ -325,8 +360,8 @@ if [ "$CHECK_ONLY" -eq 1 ]; then
     info "artifact_dir=$ARTIFACT_DIR pgrust=$PGRUST_VERSION"
     info "pg_checksums=$PG_CHECKSUMS ($PG_CHECKSUMS_VERSION)"
     info "shim=$SHIM"
-    info "port=$PORT timeout=$TIMEOUT work_dir=$WORK_DIR evidence_dir=${EVIDENCE_DIR:-<none>}"
-    info "scenarios: fault-injection(fsync_tmp-EIO,fsync_tmp-ENOSPC,rename-EIO,fsync_dir-EIO,open_tmp-EACCES) repair-positives(missing,corrupt,stale,tampered) repair-negatives(wal-ahead,wal-behind,broken-current,broken-manifest)"
+    info "port=$PORT timeout=$TIMEOUT work_dir=$WORK_DIR evidence_dir=${EVIDENCE_DIR:-<none>} json_report=${JSON_REPORT:-<none>}"
+    info "scenarios: fault-injection(fsync_tmp-EIO,fsync_tmp-ENOSPC,rename-EIO,fsync_dir-EIO,open_tmp-EACCES) repair-positives(missing,corrupt,stale,tampered) repair-negatives(wal-ahead,wal-behind,broken-current,broken-manifest) repair-faults(open_tmp-EACCES,write_tmp-EIO,fsync_tmp-ENOSPC,rename-EIO,fsync_dir-EIO,stale-tmp)"
     exit 0
 fi
 
@@ -886,6 +921,131 @@ run_repair_positive stale stale "WALGEN is stale"
 run_repair_positive tampered tampered "disagrees with"
 cp "$RUN_DIR/repair-walgen.good" "$REPAIR_TABLE_DIR/WALGEN"
 
+# --- Phase 2b: repair write-path fault injection and stale-tmp refusal ------
+
+run_repair_fault_case() {
+    local label=$1 op=$2 errno_name=$3 errno_num=$4 expected_pattern=$5 replaced=$6
+    local wpath="$REPAIR_TABLE_DIR/WALGEN"
+    local trigger="$RUN_DIR/repair-fault-trigger"
+    local shim_log="$EVID/repair-fault-$label-shim.log"
+    local before_tree after_fault_tree rerun_tree rc=0
+    printf 'stale-old-walgen\n' > "$wpath"
+    rm -f "$trigger"
+    : > "$shim_log"
+    : > "$trigger"
+    before_tree=$(hash_tree "$REPAIR_DATA")
+    set +e
+    env LD_PRELOAD="$SHIM" \
+        WALGEN_FAULT_TRIGGER="$trigger" \
+        WALGEN_FAULT_OP="$op" \
+        WALGEN_FAULT_ERRNO="$errno_name" \
+        WALGEN_FAULT_PATH_MATCH="pgrc_${REPAIR_REL##*/}" \
+        WALGEN_FAULT_DIR_MATCH="pgrc_${REPAIR_REL##*/}" \
+        WALGEN_FAULT_LOG="$shim_log" \
+        "$PG_CHECKSUMS" --repair-walgen --wal-dir "$REPAIR_ARCHIVE" --wal-dir "$REPAIR_DATA/pg_wal" \
+        -D "$REPAIR_DATA" >"$EVID/repair-fault-$label.out" 2>"$EVID/repair-fault-$label.err"
+    rc=$?
+    set -e
+    [ "$rc" -eq 1 ] || { cat "$EVID/repair-fault-$label.err" >&2 || true; die "repair-fault-$label: expected exit 1, got $rc"; }
+    [ ! -e "$trigger" ] || die "repair-fault-$label: fault trigger not consumed"
+    grep -q "injected $op errno=$errno_num" "$shim_log" || {
+        cat "$shim_log" >&2 || true
+        die "repair-fault-$label: shim did not log injected $op errno=$errno_num"
+    }
+    grep -q 'WALGEN repair failed while writing WALGEN' "$EVID/repair-fault-$label.err" || {
+        cat "$EVID/repair-fault-$label.err" >&2
+        die "repair-fault-$label: missing write-failure headline"
+    }
+    grep -q 're-run --repair-walgen' "$EVID/repair-fault-$label.err" || {
+        cat "$EVID/repair-fault-$label.err" >&2
+        die "repair-fault-$label: missing rerun guidance"
+    }
+    grep -q "$expected_pattern" "$EVID/repair-fault-$label.err" || {
+        cat "$EVID/repair-fault-$label.err" >&2
+        die "repair-fault-$label: failure detail lacks '$expected_pattern'"
+    }
+    if grep -q 'no files changed' "$EVID/repair-fault-$label.err"; then
+        cat "$EVID/repair-fault-$label.err" >&2
+        die "repair-fault-$label: write failure falsely claimed no files changed"
+    fi
+    [ ! -e "$REPAIR_TABLE_DIR/WALGEN.tmp" ] || die "repair-fault-$label: WALGEN.tmp left after failed repair"
+    after_fault_tree=$(hash_tree "$REPAIR_DATA")
+    if [ "$replaced" = "1" ]; then
+        cmp -s "$wpath" "$RUN_DIR/repair-walgen.good" || die "repair-fault-$label: post-rename stamp differs from valid chain stamp"
+        local diff_lines
+        diff_lines=$(diff \
+            <(printf '%s\n' "$before_tree" | grep -v "pgrc_${REPAIR_REL##*/}/WALGEN$") \
+            <(printf '%s\n' "$after_fault_tree" | grep -v "pgrc_${REPAIR_REL##*/}/WALGEN$") || true)
+        [ -z "$diff_lines" ] || die "repair-fault-$label: dir-fsync fault changed files other than WALGEN"
+    else
+        [ "$(cat "$wpath")" = "stale-old-walgen" ] || die "repair-fault-$label: old WALGEN stamp was not preserved before rename"
+        [ "$before_tree" = "$after_fault_tree" ] || die "repair-fault-$label: pre-rename fault changed files"
+    fi
+    # Rerun without the fault: pre-rename faults repair once; post-rename
+    # dir-fsync fault rerun is an AlreadyValid no-op.
+    set +e
+    "$PG_CHECKSUMS" --repair-walgen --wal-dir "$REPAIR_ARCHIVE" --wal-dir "$REPAIR_DATA/pg_wal" \
+        -D "$REPAIR_DATA" >"$EVID/repair-fault-$label-rerun.out" 2>"$EVID/repair-fault-$label-rerun.err"
+    rc=$?
+    set -e
+    [ "$rc" -eq 0 ] || { cat "$EVID/repair-fault-$label-rerun.err" >&2 || true; die "repair-fault-$label: rerun exit $rc"; }
+    rerun_tree=$(hash_tree "$REPAIR_DATA")
+    if [ "$replaced" = "1" ]; then
+        grep -q '^WALGEN repaired: 0$' "$EVID/repair-fault-$label-rerun.out" || die "repair-fault-$label: rerun should repair 0"
+        grep -q '^WALGEN already valid: 1$' "$EVID/repair-fault-$label-rerun.out" || die "repair-fault-$label: rerun should report already valid"
+        [ "$after_fault_tree" = "$rerun_tree" ] || die "repair-fault-$label: idempotent rerun modified files"
+    else
+        grep -q '^WALGEN repaired: 1$' "$EVID/repair-fault-$label-rerun.out" || die "repair-fault-$label: rerun should repair exactly 1"
+        cmp -s "$wpath" "$RUN_DIR/repair-walgen.good" || die "repair-fault-$label: rerun stamp differs from valid chain stamp"
+        local diff_lines
+        diff_lines=$(diff \
+            <(printf '%s\n' "$before_tree" | grep -v "pgrc_${REPAIR_REL##*/}/WALGEN$") \
+            <(printf '%s\n' "$rerun_tree" | grep -v "pgrc_${REPAIR_REL##*/}/WALGEN$") || true)
+        [ -z "$diff_lines" ] || die "repair-fault-$label: rerun changed files other than WALGEN"
+    fi
+    [ ! -e "$REPAIR_TABLE_DIR/WALGEN.tmp" ] || die "repair-fault-$label: WALGEN.tmp left after rerun"
+    run_pg_checksums_check "$REPAIR_DATA" "$REPAIR_ARCHIVE" "$EVID/repair-fault-$label-check.out" || {
+        cat "$EVID/repair-fault-$label-check.out.err" >&2 || true
+        die "repair-fault-$label: --check failed after recovery"
+    }
+    pass_step "repair-fault-$label" "one-shot $op $errno_name fired during --repair-walgen (exit 1, $expected_pattern, no tmp leftover); $(if [ "$replaced" = "1" ]; then printf 'rename replaced WALGEN then dir fsync failed; idempotent rerun repaired 0/already valid 1'; else printf 'old stamp preserved unchanged; rerun repaired 1 exactly WALGEN'; fi); --check passed"
+}
+
+run_repair_fault_case open-tmp-eacces open_tmp EACCES 13 "could not create" 0
+run_repair_fault_case write-tmp-eio write_tmp EIO 5 "could not write/sync" 0
+run_repair_fault_case fsync-tmp-enospc fsync_tmp ENOSPC 28 "could not write/sync" 0
+run_repair_fault_case rename-eio rename EIO 5 "could not rename" 0
+run_repair_fault_case fsync-dir-eio fsync_dir EIO 5 "could not fsync table directory" 1
+
+# A pre-existing stale WALGEN.tmp must fail loud before any write and stay
+# byte-identical (operator must remove it after confirming no interrupted run).
+rm -f "$REPAIR_TABLE_DIR/WALGEN"
+printf 'stale-tmp-leftover' > "$REPAIR_TABLE_DIR/WALGEN.tmp"
+before_tree=$(hash_tree "$REPAIR_DATA")
+rc=0
+set +e
+"$PG_CHECKSUMS" --repair-walgen --wal-dir "$REPAIR_ARCHIVE" --wal-dir "$REPAIR_DATA/pg_wal" \
+    -D "$REPAIR_DATA" >"$EVID/repair-fault-stale-tmp.out" 2>"$EVID/repair-fault-stale-tmp.err"
+rc=$?
+set -e
+[ "$rc" -eq 1 ] || { cat "$EVID/repair-fault-stale-tmp.err" >&2 || true; die "repair-fault-stale-tmp: expected exit 1, got $rc"; }
+grep -q 'WALGEN repair refused (no files changed)' "$EVID/repair-fault-stale-tmp.err" || { cat "$EVID/repair-fault-stale-tmp.err" >&2; die "repair-fault-stale-tmp: missing refusal headline"; }
+grep -q 'stale WALGEN.tmp' "$EVID/repair-fault-stale-tmp.err" || { cat "$EVID/repair-fault-stale-tmp.err" >&2; die "repair-fault-stale-tmp: missing stale tmp diagnostic"; }
+[ "$before_tree" = "$(hash_tree "$REPAIR_DATA")" ] || die "repair-fault-stale-tmp: refusal modified files"
+rm -f "$REPAIR_TABLE_DIR/WALGEN.tmp"
+"$PG_CHECKSUMS" --repair-walgen --wal-dir "$REPAIR_ARCHIVE" --wal-dir "$REPAIR_DATA/pg_wal" \
+    -D "$REPAIR_DATA" >"$EVID/repair-fault-stale-tmp-recover.out" 2>"$EVID/repair-fault-stale-tmp-recover.err" || {
+    cat "$EVID/repair-fault-stale-tmp-recover.err" >&2 || true
+    die "repair-fault-stale-tmp: repair failed after removing stale tmp"
+}
+grep -q '^WALGEN repaired: 1$' "$EVID/repair-fault-stale-tmp-recover.out" || die "repair-fault-stale-tmp: expected one repaired WALGEN after cleanup"
+cmp -s "$REPAIR_TABLE_DIR/WALGEN" "$RUN_DIR/repair-walgen.good" || die "repair-fault-stale-tmp: repaired stamp differs from valid chain stamp"
+run_pg_checksums_check "$REPAIR_DATA" "$REPAIR_ARCHIVE" "$EVID/repair-fault-stale-tmp-check.out" || {
+    cat "$EVID/repair-fault-stale-tmp-check.out.err" >&2 || true
+    die "repair-fault-stale-tmp: --check failed after cleanup repair"
+}
+pass_step "repair-fault-stale-tmp" "pre-existing WALGEN.tmp refused exit 1/no files changed; removing leftover let repair restore exact WALGEN (repaired 1) and --check pass"
+
 run_repair_negative() {
     local label=$1 data_dir=$2 wal_args=$3 expected=$4
     local before_tree after_tree rc=0
@@ -944,6 +1104,23 @@ run_pg_checksums_check "$REPAIR_DATA" "$REPAIR_ARCHIVE" "$EVID/repair-final-chec
 }
 verify_loader_ok final
 cp "$REPAIR_TABLE_DIR/WALGEN" "$EVID/WALGEN-repair-final.txt"
+if [ -n "$JSON_REPORT" ]; then
+    cat > "$JSON_REPORT" <<EOF
+{
+  "drill": "walgen_fault_repair",
+  "status": "PASS",
+  "production_supported": false,
+  "experimental": true,
+  "error_return_only": true,
+  "pass_stages": $PASS_STAGES,
+  "fault_cases": ["fsync_tmp-EIO", "fsync_tmp-ENOSPC", "rename-EIO", "fsync_dir-EIO", "open_tmp-EACCES"],
+  "repair_positives": ["missing", "corrupt", "stale", "tampered"],
+  "repair_negatives": ["wal-ahead", "wal-behind", "broken-current", "broken-manifest"],
+  "repair_fault_cases": ["open_tmp-EACCES", "write_tmp-EIO", "fsync_tmp-ENOSPC", "rename-EIO", "fsync_dir-EIO", "stale-tmp"],
+  "scope": "experimental deterministic one-shot error-return LD_PRELOAD fault injection; not power-loss/torn-write/hardware evidence"
+}
+EOF
+fi
 printf 'WALGEN_FAULT_DRILL_RESULT: PASS\n' >> "$EVID/summary.txt"
 log "ALL WALGEN FAULT/REPAIR CHECKS PASSED"
 exit 0

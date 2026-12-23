@@ -27,6 +27,7 @@ DRILL="$SCRIPT_DIR/walgen_fault_repair_drill.sh"
 
 unset ARTIFACT_DIR ART PG_CHECKSUMS WALGEN_FAULT_SHIM WALGEN_FAULT_WORK_DIR
 unset WALGEN_FAULT_EVIDENCE_DIR WALGEN_FAULT_PORT WALGEN_FAULT_TIMEOUT
+unset WALGEN_FAULT_JSON_REPORT
 
 TMPROOT=$(mktemp -d "${TMPDIR:-/tmp}/walgen-fault-drill-test.XXXXXX")
 trap 'rm -rf "$TMPROOT"' EXIT HUP INT TERM
@@ -125,6 +126,7 @@ base_check() {
 
 if run_expect 0 "help" bash "$DRILL" --help \
     && grep -q -- '--pg-checksums' "$OUT" && grep -q -- '--shim' "$OUT" \
+    && grep -q -- '--json-report' "$OUT" && grep -q 'repair-faults' "$OUT" \
     && grep -q 'fault-injection' "$OUT" && grep -q 'repair-negatives' "$OUT"; then
     ok "--help documents options and scenarios"
 else
@@ -150,6 +152,30 @@ if run_expect 0 "check evidence not created" base_check --evidence-dir "$TMPROOT
     ok "--check does not create --evidence-dir"
 else
     not_ok "--check evidence-dir not created" "$(cat "$ERR")"
+fi
+if run_expect 0 "check json report not created" base_check --json-report "$TMPROOT/report.json" \
+    && [ ! -e "$TMPROOT/report.json" ] && grep -q 'json_report=' "$ERR"; then
+    ok "--check validates --json-report and does not create it"
+else
+    not_ok "--check json-report not created" "$(cat "$ERR")"
+fi
+if run_expect 2 "json report missing value" bash "$DRILL" --json-report \
+    && grep -q 'requires a value' "$ERR"; then
+    ok "--json-report requires a value"
+else
+    not_ok "--json-report missing value" "$(cat "$ERR")"
+fi
+if run_expect 2 "json report directory rejected" base_check --json-report "$TMPROOT" \
+    && grep -q 'is a directory' "$ERR"; then
+    ok "--json-report rejects a directory path"
+else
+    not_ok "--json-report directory" "$(cat "$ERR")"
+fi
+if run_expect 1 "json report missing parent" base_check --json-report "$TMPROOT/no-dir/report.json" \
+    && grep -q 'json-report parent is missing or not writable' "$ERR"; then
+    ok "--json-report rejects a missing parent directory"
+else
+    not_ok "--json-report missing parent" "$(cat "$ERR")"
 fi
 
 if run_expect 1 "missing default pg_checksums/shim in artifact" bash "$DRILL" --check \

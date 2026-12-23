@@ -1779,9 +1779,18 @@ fn main() {
                 }
                 std::process::exit(0);
             }
-            Err(msg) => {
-                log_error("WALGEN repair refused (no files changed)");
-                for line in msg.lines() {
+            Err(err) => {
+                match &err {
+                    repair::RepairError::Refused(_) => {
+                        log_error("WALGEN repair refused (no files changed)");
+                    }
+                    repair::RepairError::WriteFailed { repaired, .. } => {
+                        log_error(&format!(
+                            "WALGEN repair failed while writing WALGEN ({repaired} earlier table stamp(s) completed before failure; each stamp write is atomic, re-run --repair-walgen to verify/complete)"
+                        ));
+                    }
+                }
+                for line in err.message().lines() {
                     log_error_detail(line);
                 }
                 std::process::exit(1);

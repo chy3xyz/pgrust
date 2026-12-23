@@ -3,7 +3,7 @@
 # test_walgen_fault_shim.sh - offline self-test for walgen_fault_shim.c.
 #
 # Compiles the LD_PRELOAD WALGEN publish fault-injection shim in a disposable
-# temp directory and exercises one-shot fsync/fdatasync/open/rename/directory
+# temp directory and exercises one-shot fsync/fdatasync/open/rename/write/directory
 # fsync injection with EIO/ENOSPC/EACCES, path matching, trigger consumption
 # and pass-through after the trigger is consumed. Requires a C compiler.
 # Prints PASS/SKIP; exit 0 on PASS/SKIP, 1 on failure.
@@ -96,6 +96,16 @@ int main(int argc, char **argv)
         } else {
             rc = -1;
         }
+    } else if (strcmp(op, "write") == 0) {
+        fd = open(argv[2], O_WRONLY | O_CREAT | O_TRUNC, 0600);
+        if (fd < 0) {
+            printf("SETUP_ERR:%d\n", errno);
+            return 2;
+        }
+        n = write(fd, "abcdef", 6);
+        saved = errno;
+        close(fd);
+        rc = n == 6 ? 0 : -1;
     } else if (strcmp(op, "rename") == 0) {
         if (argc < 4) {
             return 2;
@@ -238,4 +248,21 @@ grep -q 'injected fsync_dir errno=5 path=.*pgrc_16393' "$log" || {
 }
 expect_ok fsyncdir "$table"
 
-printf 'PASS: walgen_fault_shim one-shot WALGEN fsync/rename/open/dir-fsync injection (EIO/ENOSPC/EACCES, filters, trigger consume)\n'
+# 7. write WALGEN.tmp partial + EIO: partial bytes land then error; retry writes full.
+reset_env
+export WALGEN_FAULT_OP=write_tmp WALGEN_FAULT_ERRNO=EIO
+expect_ok write "$tmp/other/data"
+[ "$(cat "$tmp/other/data")" = "abcdef" ] || { printf 'FAIL: unrelated write altered content\n' >&2; exit 1; }
+[ -f "$trigger" ] || { printf 'FAIL: unrelated write consumed trigger\n' >&2; exit 1; }
+printf 'old' > "$table/WALGEN"
+expect_err 5 write "$table/WALGEN.tmp"
+[ "$(cat "$table/WALGEN.tmp")" = "abc" ] || { printf 'FAIL: write_tmp did not leave partial tmp bytes\n' >&2; exit 1; }
+[ "$(cat "$table/WALGEN")" = "old" ] || { printf 'FAIL: failed write changed target WALGEN\n' >&2; exit 1; }
+grep -q 'injected write_tmp errno=5 path=.*/WALGEN.tmp' "$log" || {
+    printf 'FAIL: write_tmp log missing:\n' >&2; cat "$log" >&2; exit 1;
+}
+expect_ok write "$table/WALGEN.tmp"
+[ "$(cat "$table/WALGEN.tmp")" = "abcdef" ] || { printf 'FAIL: post-trigger write did not complete\n' >&2; exit 1; }
+rm -f "$table/WALGEN.tmp"
+
+printf 'PASS: walgen_fault_shim one-shot WALGEN fsync/rename/open/dir-fsync/write injection (EIO/ENOSPC/EACCES, filters, trigger consume)\n'

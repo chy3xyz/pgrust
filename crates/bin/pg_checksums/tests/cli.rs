@@ -3649,6 +3649,54 @@ fn walgen_check_detects_wal_generation_ahead_behind_base_and_publisher_mismatch(
 }
 
 #[test]
+fn walgen_check_binds_canonical_chain_and_ignores_aborted_duplicate_generation_records() {
+    // An aborted/failed publisher can leave a TABLE_DIR_GEN WAL record for a
+    // generation that a later publisher retries with a different publisher
+    // fxid. live manifests/WALGEN select the canonical chain; off-chain
+    // duplicates must not fail or inflate the bound count.
+    let fx = walgen_fixture("walgen-abandoned-dup", true);
+    let wal_dir2 = fx.dir.path().join("wal_abandoned");
+    std::fs::create_dir_all(&wal_dir2).expect("create wal_abandoned");
+    let mut seg = TestWalSeg::new(1, 1);
+    let stamps = [
+        (1, 7, 0, 0),
+        (2, 99, 1, 7), // abandoned aborted-publish branch for gen2
+        (2, 8, 1, 7),  // canonical committed gen2
+        (3, 9, 2, 8),  // canonical gen3 matching live manifest/WALGEN
+        (3, 77, 2, 8), // abandoned duplicate at the newest live gen
+    ];
+    for (gen, pub_, base, base_pub) in stamps {
+        let _ = append_table_dir_gen(
+            &mut seg,
+            REF_DIR,
+            &WalGen {
+                gen,
+                publisher_fxid: pub_,
+                base_gen: base,
+                base_publisher_fxid: base_pub,
+            },
+        );
+    }
+    let _ = write_wal_segment(&wal_dir2, 1, 1, &seg);
+    let (stdout, stderr, code) = run(&[
+        "--check",
+        "--verbose",
+        "--wal-dir",
+        wal_dir2.to_str().expect("wal path"),
+        fx.dir.path_str(),
+    ]);
+    assert_eq!(code, 0, "{stderr}");
+    assert!(
+        stdout.contains("Columnar WAL generations bound: 3\n"),
+        "{stdout}"
+    );
+    assert!(
+        stderr.contains("ignored 2 off-chain TABLE_DIR_GEN record(s)"),
+        "{stderr}"
+    );
+}
+
+#[test]
 fn walgen_check_detects_missing_intermediate_generation_in_wal_chain() {
     let fx = walgen_fixture("walgen-missing-intermediate", true);
     let wal_dir2 = fx.dir.path().join("wal_gap");
@@ -4254,4 +4302,312 @@ fn walgen_repair_can_use_manifest_chain_when_wal_has_no_locator_records() {
     // Check accepts the manifest-reconstructed stamp even with no WAL records.
     let (_, check_err, check_code) = run_walgen_check(&fx);
     assert_eq!(check_code, 0, "{check_err}");
+}
+
+#[test]
+fn walgen_repair_refuses_stale_tmp_and_non_shutdown_cluster_without_writes() {
+    // A leftover WALGEN.tmp from an interrupted writer/repair must fail loud
+    // during planning; nothing (including the tmp file) may be modified.
+    let fx = walgen_fixture("walgen-repair-stale-tmp", true);
+    let stamp_path = fx.mdir.join(WALGEN_FILE_NAME);
+    write_file(&stamp_path, b"old-stamp-before-repair\n");
+    let tmp_path = fx.mdir.join("WALGEN.tmp");
+    write_file(&tmp_path, b"partial-old-tmp");
+    let before = snapshot_tree(fx.dir.path());
+    let (_, stderr, code) = run_walgen_repair_in(fx.dir.path(), &fx.wal_dir);
+    assert_eq!(code, 1);
+    assert!(
+        stderr.contains("WALGEN repair refused")
+            && stderr.contains("stale WALGEN.tmp")
+            && stderr.contains("no files changed"),
+        "{stderr}"
+    );
+    assert_eq!(
+        before,
+        snapshot_tree(fx.dir.path()),
+        "stale tmp refusal must not modify any file"
+    );
+    assert_eq!(
+        std::fs::read(&tmp_path).expect("read leftover tmp"),
+        b"partial-old-tmp"
+    );
+
+    // A running/in-production cluster is refused before planning/writing.
+    let fx = walgen_fixture("walgen-repair-in-production", true);
+    let mut cf = sample_control_file(1);
+    cf.state = DB_IN_PRODUCTION;
+    write_control_file_data(fx.dir.path(), &cf);
+    std::fs::remove_file(fx.mdir.join(WALGEN_FILE_NAME)).expect("remove WALGEN");
+    let before = snapshot_tree(fx.dir.path());
+    let (_, stderr, code) = run_walgen_repair_in(fx.dir.path(), &fx.wal_dir);
+    assert_eq!(code, 1);
+    assert!(stderr.contains("cluster must be shut down"), "{stderr}");
+    assert_eq!(
+        before,
+        snapshot_tree(fx.dir.path()),
+        "non-shutdown refusal must not write"
+    );
+}
+
+#[test]
+fn walgen_repair_plan_failure_on_one_table_writes_no_other_table() {
+    // Table 16400 is repairable (missing WALGEN, stamped manifest chain only);
+    // table 16393 has a broken manifest chain. Planning must fail the whole
+    // run before any stamp is written, including the otherwise-repairable one.
+    let fx = walgen_fixture("walgen-repair-multi-plan-abort", true);
+    let mdir2 = fx.dir.path().join("base/5/pgrc_16400");
+    write_minimal_pgrc_dir(&mdir2, 16400, true);
+    let template = copy_file_bytes(&mdir2.join("manifest-1.pgrcm"));
+    write_walgen_generation(&mdir2, &template, 1, 0, 7, 0);
+    std::fs::remove_file(mdir2.join(WALGEN_FILE_NAME)).expect("remove table2 WALGEN");
+    std::fs::remove_file(fx.mdir.join("manifest-3.pgrcm")).expect("break table1 manifest");
+    let before = snapshot_tree(fx.dir.path());
+    let (_, stderr, code) = run_walgen_repair_in(fx.dir.path(), &fx.wal_dir);
+    assert_eq!(code, 1);
+    assert!(
+        stderr.contains("WALGEN repair refused") && stderr.contains("manifest-3.pgrcm"),
+        "{stderr}"
+    );
+    assert!(!mdir2.join(WALGEN_FILE_NAME).exists());
+    assert!(!mdir2.join("WALGEN.tmp").exists());
+    assert_eq!(
+        before,
+        snapshot_tree(fx.dir.path()),
+        "plan abort must write no table stamp"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn walgen_repair_permission_failure_preserves_old_stamp_and_leaves_no_tmp() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let fx = walgen_fixture("walgen-repair-permission-denied", true);
+    let stamp_path = fx.mdir.join(WALGEN_FILE_NAME);
+    let old_stamp = b"old-stamp-before-repair\n".to_vec();
+    write_file(&stamp_path, &old_stamp);
+    let original = std::fs::metadata(&fx.mdir)
+        .expect("metadata table dir")
+        .permissions();
+    let mut readonly = original.clone();
+    readonly.set_mode(0o555);
+    std::fs::set_permissions(&fx.mdir, readonly).expect("chmod 0555 table dir");
+    let probe = fx.mdir.join(".permission-probe");
+    if std::fs::write(&probe, b"x").is_ok() {
+        // Running as root (or ACL-bypassing filesystem): permission denial is
+        // not enforceable here; restore and skip.
+        let _ = std::fs::remove_file(&probe);
+        std::fs::set_permissions(&fx.mdir, original).expect("restore table dir mode");
+        return;
+    }
+    let before = snapshot_tree(fx.dir.path());
+    let (_, stderr, code) = run_walgen_repair_in(fx.dir.path(), &fx.wal_dir);
+    std::fs::set_permissions(&fx.mdir, original).expect("restore table dir mode");
+    assert_eq!(code, 1, "{stderr}");
+    assert!(
+        stderr.contains("WALGEN repair failed while writing WALGEN")
+            && stderr.contains("re-run --repair-walgen")
+            && stderr.contains("could not create")
+            && stderr.contains("WALGEN.tmp")
+            && !stderr.contains("no files changed"),
+        "{stderr}"
+    );
+    assert_eq!(
+        std::fs::read(&stamp_path).expect("read old WALGEN"),
+        old_stamp
+    );
+    assert!(!fx.mdir.join("WALGEN.tmp").exists());
+    assert_eq!(
+        before,
+        snapshot_tree(fx.dir.path()),
+        "failed tmp create must leave old stamp only"
+    );
+    // Re-running after permissions are restored completes idempotently.
+    let (stdout, stderr, code) = run_walgen_repair_in(fx.dir.path(), &fx.wal_dir);
+    assert_eq!(code, 0, "{stderr}");
+    assert!(stdout.contains("WALGEN repaired: 1\n"), "{stdout}");
+    assert_eq!(
+        std::fs::read(&stamp_path).expect("read repaired WALGEN"),
+        expected_walgen_gen34()
+    );
+    assert!(!fx.mdir.join("WALGEN.tmp").exists());
+}
+
+#[cfg(target_os = "linux")]
+fn compile_walgen_fault_shim(build: &TempDir) -> Option<PathBuf> {
+    let source = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../../scripts/ops/walgen_fault_shim.c"
+    );
+    if !Path::new(source).is_file() || std::fs::read_link("/proc/self/fd/0").is_err() {
+        return None;
+    }
+    let shim = build.path().join("walgen_fault_shim.so");
+    let candidates: Vec<String> = {
+        let mut v = Vec::new();
+        if let Ok(cc) = std::env::var("CC") {
+            if !cc.is_empty() {
+                v.push(cc);
+            }
+        }
+        v.extend(["cc", "gcc", "clang"].iter().map(|s| s.to_string()));
+        v
+    };
+    for cc in candidates {
+        let output = match Command::new(&cc)
+            .args(["-shared", "-fPIC", "-O2", "-Wall", "-Wextra", "-o"])
+            .arg(&shim)
+            .arg(source)
+            .arg("-ldl")
+            .output()
+        {
+            Ok(o) => o,
+            Err(_) => continue,
+        };
+        assert!(
+            output.status.success(),
+            "failed to compile WALGEN fault shim with {cc}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return Some(shim);
+    }
+    None
+}
+
+#[cfg(target_os = "linux")]
+fn run_walgen_repair_fault(
+    dir: &Path,
+    wal_dir: &Path,
+    shim: &Path,
+    trigger: &Path,
+    log: &Path,
+    op: &str,
+    errno_name: &str,
+) -> (String, String, i32) {
+    let mut cmd = Command::new(bin());
+    cmd.args([
+        "--repair-walgen",
+        "--wal-dir",
+        wal_dir.to_str().expect("wal path"),
+        dir.to_str().expect("pgdata path"),
+    ])
+    .env_remove("PGDATA")
+    .env("LC_ALL", "C")
+    .env("TZ", "UTC")
+    .env("LD_PRELOAD", shim)
+    .env("WALGEN_FAULT_TRIGGER", trigger)
+    .env("WALGEN_FAULT_OP", op)
+    .env("WALGEN_FAULT_ERRNO", errno_name)
+    .env("WALGEN_FAULT_PATH_MATCH", "pgrc_16393")
+    .env("WALGEN_FAULT_DIR_MATCH", "pgrc_16393")
+    .env("WALGEN_FAULT_LOG", log);
+    let out = cmd.output().expect("run pg_checksums under fault shim");
+    (
+        String::from_utf8_lossy(&out.stdout).into_owned(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+        out.status.code().expect("exit code"),
+    )
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn walgen_repair_tmp_faults_preserve_old_stamp_clean_tmp_and_rerun_idempotently() {
+    let build = TempDir::new("walgen-repair-shim-build");
+    let Some(shim) = compile_walgen_fault_shim(&build) else {
+        return;
+    };
+    let cases = [
+        ("open_tmp", "EACCES", 13, "could not create", false),
+        ("write_tmp", "EIO", 5, "could not write/sync", false),
+        ("fsync_tmp", "ENOSPC", 28, "could not write/sync", false),
+        ("rename", "EIO", 5, "could not rename", false),
+        (
+            "fsync_dir",
+            "EIO",
+            5,
+            "could not fsync table directory",
+            true,
+        ),
+    ];
+    let old_stamp = b"old-stamp-before-repair\n".to_vec();
+    for (idx, (op, errno_name, errno_num, expected_msg, replaced)) in cases.into_iter().enumerate()
+    {
+        let fx = walgen_fixture(&format!("walgen-repair-fault-{op}"), true);
+        let stamp_path = fx.mdir.join(WALGEN_FILE_NAME);
+        write_file(&stamp_path, &old_stamp);
+        let trigger = build.path().join(format!("trigger-{idx}"));
+        let log = build.path().join(format!("inject-{idx}.log"));
+        std::fs::write(&trigger, b"").expect("arm trigger");
+        let before = snapshot_tree(fx.dir.path());
+        let (_, stderr, code) = run_walgen_repair_fault(
+            fx.dir.path(),
+            &fx.wal_dir,
+            &shim,
+            &trigger,
+            &log,
+            op,
+            errno_name,
+        );
+        assert_eq!(code, 1, "{op}: {stderr}");
+        assert!(
+            stderr.contains("WALGEN repair failed while writing WALGEN")
+                && stderr.contains("re-run --repair-walgen")
+                && stderr.contains(expected_msg)
+                && !stderr.contains("no files changed"),
+            "{op}: {stderr}"
+        );
+        assert!(!trigger.exists(), "{op}: shim did not consume trigger");
+        let inject = std::fs::read_to_string(&log).expect("read shim log");
+        assert!(
+            inject.contains(&format!("injected {op} errno={errno_num} path=")),
+            "{op}: unexpected injection log: {inject}"
+        );
+        assert!(
+            !fx.mdir.join("WALGEN.tmp").exists(),
+            "{op}: WALGEN.tmp left behind after failed repair"
+        );
+        let stamp_after = std::fs::read(&stamp_path).expect("read WALGEN after fault");
+        if replaced {
+            assert_eq!(stamp_after, expected_walgen_gen34(), "{op}");
+            assert_ne!(
+                before,
+                snapshot_tree(fx.dir.path()),
+                "{op}: dir-fsync failure should occur after rename"
+            );
+        } else {
+            assert_eq!(stamp_after, old_stamp, "{op}: old stamp must be preserved");
+            assert_eq!(
+                before,
+                snapshot_tree(fx.dir.path()),
+                "{op}: failed pre-rename write must leave tree unchanged"
+            );
+        }
+        // Rerun without the fault: pre-rename failures repair once; a dir-fsync
+        // failure is an idempotent AlreadyValid no-op on the renamed stamp.
+        let (stdout, stderr, code) = run_walgen_repair_in(fx.dir.path(), &fx.wal_dir);
+        assert_eq!(code, 0, "{op} rerun: {stderr}");
+        if replaced {
+            assert!(
+                stdout.contains("WALGEN repaired: 0\n")
+                    && stdout.contains("WALGEN already valid: 1\n"),
+                "{op} rerun: {stdout}"
+            );
+            assert_eq!(
+                stamp_after,
+                std::fs::read(&stamp_path).expect("read WALGEN after idempotent rerun")
+            );
+        } else {
+            assert!(
+                stdout.contains("WALGEN repaired: 1\n"),
+                "{op} rerun: {stdout}"
+            );
+            assert_eq!(
+                std::fs::read(&stamp_path).expect("read repaired WALGEN"),
+                expected_walgen_gen34()
+            );
+        }
+        assert!(!fx.mdir.join("WALGEN.tmp").exists());
+        let (_, check_err, check_code) = run_walgen_check(&fx);
+        assert_eq!(check_code, 0, "{op} post-repair check: {check_err}");
+    }
 }

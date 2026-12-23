@@ -1818,3 +1818,41 @@ Details: `docs/production/soak-linux-results.md` (“W133 24h Linux soak
   SBOM/Docker publish still open. Evidence:
   `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w160-x86/` and
   `docs/release/release-artifact-validation.md` §10.
+
+### Item 6 follow-up W158 (2026-12-23)
+
+- **W158 WALGEN repair write-fault hardening + CI wiring:** `--repair-walgen`
+  write path now uses `WALGEN.tmp` `create_new`, preserves old `WALGEN` before
+  rename, removes tmp or reports cleanup failure loud, refuses pre-existing
+  stale `WALGEN.tmp` before writing, treats post-rename directory-fsync
+  failure as a loud replaced-stamp error with idempotent rerun, and separates
+  planning refusal from write failure (`WALGEN repair failed while writing
+  WALGEN`, no false "no files changed"). `walgen.rs` WAL binding selects the
+  canonical chain from newest record downward and ignores off-chain duplicate
+  `TABLE_DIR_GEN` records from abandoned/aborted publishes (real false-positive
+  conflict fixed). Shim adds one-shot `write_tmp` partial-write injection; CLI
+  tests add stale tmp/non-shutdown/multi-table plan-abort/permission/duplicate
+  chain + Linux `LD_PRELOAD` repair faults (`open_tmp` EACCES, `write_tmp`
+  EIO, `fsync_tmp` ENOSPC, `rename` EIO, `fsync_dir` EIO): Linux
+  `pg_checksums_cli` **56 CLI + 13 unit** passed (macOS 55 CLI + 13 unit).
+  Live drill adds six repair-fault/stale-tmp stages + `--json-report`
+  validated by `experimental_report.py walgen-fault-repair`; offline drill
+  test **23**.
+  `scripts/ci/verify-all.sh --lane script-dry-runs` runs the WALGEN offline
+  tests (shim self-test PASS on Linux / explicit SKIP on macOS without
+  `/proc/self/fd`) and corrects PITR 79/replication 65/WALGEN 23 counts.
+  `.github/workflows/experimental-live-drills.yml` stages the compiled shim in
+  the build artifact and adds gated `walgen` job (`walgen_fault_repair` input:
+  offline shim/drill tests, live fault/repair drill + fail-closed JSON
+  validation, W152 lifecycle `--no-promote` regression, artifact upload);
+  actionlint/YAML local pass. Local Linux arm64 Docker equivalent
+  (`postgres:18 --network none`, reused W149 artifact, fresh `pg_checksums`
+  `f2d0c252...` + shim `7f4f0065...`, evidence under
+  `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w158-walgen-ci/`): live drill
+  **22 PASS stages** (three consecutive runs), W152 **16 PASS stages**,
+  report validation PASS; no
+  pgrust server/WALGEN producer Rust bug found. Hosted Actions disabled
+  (HTTP 422): no hosted `walgen` run claimed. Remaining: true power-loss/
+  torn-write/ENOSPC filesystem lab, multi-node partition/fencing/auto-
+  failover, scale soak, x86_64/release, offsite/encryption, automatic repair
+  (intentionally unimplemented), hosted workflow dispatch.

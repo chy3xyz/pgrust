@@ -43,9 +43,11 @@ Lanes:
                       deploy/**; workflow YAML parse + actionlint; py_compile
   script-dry-runs     --help/--dry-run/--plan/--check smoke checks for ops,
                       replication, soak, bench, release, healthcheck, supervisor,
-                      plus offline self-tests for pitr_drill.sh, replication
-                      drills, soak_long/linux_container_soak, soak_report.py,
-                      and soak_ci_report.py
+                      plus offline self-tests for pitr_drill.sh (79 cases),
+                      replication drills (65), soak_long/linux_container_soak,
+                      soak_report.py, soak_ci_report.py, WALGEN fault shim
+                      (SKIP when /proc/self/fd or cc is unavailable) and WALGEN
+                      fault/repair drill (23 cases)
   security-ratchet    static unsafe/panic token ratchet vs committed baseline
                       scripts/ci/security-baseline.json (Python 3)
   doc-paths           markdown repo-relative path-citation gate vs
@@ -88,9 +90,14 @@ plus the local-only concurrency-models lane):
                                       python3 -m py_compile on all tracked *.py
   script-dry-runs    [gate]           --help on scripts/ops/*.sh and
                                       scripts/replication/*.sh; offline self-tests
-                                      scripts/ops/test_pitr_drill.sh (44 cases),
+                                      scripts/ops/test_pitr_drill.sh (79 cases),
                                       scripts/replication/test_replication_drills.sh
-                                      (13 cases), scripts/soak/test_soak_long.sh
+                                      (60 cases),
+                                      scripts/ops/test_walgen_fault_repair_drill.sh
+                                      (23 cases), scripts/ops/test_walgen_fault_shim.sh
+                                      (PASS on Linux with cc+/proc; explicit SKIP on
+                                      macOS where /proc/self/fd is unavailable),
+                                      scripts/soak/test_soak_long.sh
                                       (dry-run/status/collect/interrupt/report),
                                       scripts/soak/soak_report.py --self-test,
                                       and scripts/soak/soak_ci_report.py --self-test;
@@ -371,6 +378,41 @@ lane_script_dry_runs() {
     fi
     echo "script-dry-runs: scripts/replication/test_replication_drills.sh offline tests OK"
 
+    if ! out="$(bash scripts/ops/test_walgen_fault_repair_drill.sh 2>&1)"; then
+        printf '%s\n' "$out" >&2
+        echo "FAIL: scripts/ops/test_walgen_fault_repair_drill.sh failed" >&2
+        exit 1
+    fi
+    if ! grep -Eq '^test_walgen_fault_repair_drill.sh: 23 passed, 0 failed$' <<< "$out"; then
+        printf '%s\n' "$out" >&2
+        echo "FAIL: scripts/ops/test_walgen_fault_repair_drill.sh did not print its pass summary" >&2
+        exit 1
+    fi
+    echo "script-dry-runs: scripts/ops/test_walgen_fault_repair_drill.sh offline tests OK"
+
+    # The LD_PRELOAD shim self-test needs a C compiler and Linux /proc/self/fd
+    # for fd-path matching; on macOS it prints an explicit SKIP line. Accept
+    # only the documented PASS or SKIP shapes so failures cannot look green.
+    if ! out="$(bash scripts/ops/test_walgen_fault_shim.sh 2>&1)"; then
+        printf '%s\n' "$out" >&2
+        echo "FAIL: scripts/ops/test_walgen_fault_shim.sh failed" >&2
+        exit 1
+    fi
+    case "$out" in
+        PASS:*walgen_fault_shim*)
+            echo "script-dry-runs: scripts/ops/test_walgen_fault_shim.sh self-test PASS"
+            ;;
+        SKIP:*)
+            printf '%s\n' "$out"
+            echo "script-dry-runs: scripts/ops/test_walgen_fault_shim.sh SKIP (Linux /proc/self/fd or C compiler unavailable; covered in Linux CI)"
+            ;;
+        *)
+            printf '%s\n' "$out" >&2
+            echo "FAIL: scripts/ops/test_walgen_fault_shim.sh did not print PASS: or SKIP:" >&2
+            exit 1
+            ;;
+    esac
+
     out="$(bash scripts/soak/connection_soak.sh --dry-run)"
     if ! grep -q 'connection_soak.sh plan (dry-run' <<< "$out"; then
         echo "FAIL: connection_soak.sh --dry-run did not print the expected plan header" >&2
@@ -559,7 +601,7 @@ NOT A PASS — tracked verification gaps (docs/production/verification-gaps.md):
   - proofs full suite: serial 6 GiB protocol; per-commit rows alone have 15,695.7s (~4.36h) documented known time + 95 "?" rows
   - proofs harness-name check: needs `cargo kani list` across 75 families (compiles every family)
   - crash-simulator/fuzzgen live-server modes: need a DUT or two servers; nightly runs only offline tests, profile CLI, and sitediff dry-run
-  - live pgrust drills: ops/replication/soak/bench/healthcheck/supervisor scripts are linted and dry-run smoke-tested in nightly (plus offline test_pitr_drill.sh/test_replication_drills.sh); nightly native-pg18-drills runs native PG18 reference paths only; experimental gated self-PITR/replication/HA drills are wired in weekly experimental-live-drills.yml (not a production/PR gate; hosted run pending)
+  - live pgrust drills: ops/replication/soak/bench/healthcheck/supervisor scripts are linted and dry-run smoke-tested in nightly (plus offline test_pitr_drill.sh/test_replication_drills.sh/test_walgen_fault_shim.sh/test_walgen_fault_repair_drill.sh); nightly native-pg18-drills runs native PG18 reference paths only; experimental gated self-PITR/replication/HA/WALGEN fault+repair drills are wired in weekly experimental-live-drills.yml (not a production/PR gate; hosted run pending)
   - missing referenced docs/scripts: scripts/pg-regress-fast.sh, docs/verification/, notes/, crates/context/, proofs/TRIAGE.md, etc.; doc-path drift is gated by `doc-paths` with intentional documented-absent entries in scripts/ci/doc_path_allowlist.txt
   - scripts/check.sh is present as a shim over scripts/ci/verify-all.sh (no duplicate lane logic)
   - stale docs: proofs/README.md headline stats (corrected minimally); crates/README.md context/ refs; PG 18.3 vs locked 18.6 proof-target drift

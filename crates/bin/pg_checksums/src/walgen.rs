@@ -18,7 +18,10 @@
 //!   manifest's `prev_gen` and base publisher must match the held base
 //!   manifest when present.
 //! - WAL generation records for one locator must form a consistent base
-//!   chain: conflicting duplicate generations, a base publisher disagreeing
+//!   chain: after selecting the canonical chain from the newest WAL generation
+//!   down via `(base_gen, base_publisher_fxid)` (anchored by the live
+//!   effective manifest when newest is live), off-chain records from
+//!   abandoned/aborted publishes are ignored; a base publisher disagreeing
 //!   with the base record/manifest, or a referenced base generation missing
 //!   inside the observed WAL range are errors (`missing_generation`), while a
 //!   base older than the oldest provided WAL segment is allowed (old WAL
@@ -111,7 +114,7 @@ fn read_stamp(table: &TableBinding) -> Result<Option<Vec<u8>>, String> {
     Ok(Some(bytes))
 }
 
-fn bind_table(table: &TableBinding, records: &[&WalGenRecord]) -> (Vec<Issue>, Vec<String>) {
+fn bind_table(table: &TableBinding, records: &[&WalGenRecord]) -> (Vec<Issue>, Vec<String>, usize) {
     bind_table_with_stamp(table, records, None)
 }
 
@@ -122,7 +125,7 @@ pub(crate) fn check_candidate_stamp(
     records: &[&WalGenRecord],
     bytes: &[u8],
 ) -> Result<(), Vec<String>> {
-    let (issues, _) = bind_table_with_stamp(table, records, Some(bytes));
+    let (issues, _, _) = bind_table_with_stamp(table, records, Some(bytes));
     if issues.is_empty() {
         Ok(())
     } else {
@@ -149,7 +152,7 @@ fn bind_table_with_stamp(
     table: &TableBinding,
     records: &[&WalGenRecord],
     stamp_override: Option<&[u8]>,
-) -> (Vec<Issue>, Vec<String>) {
+) -> (Vec<Issue>, Vec<String>, usize) {
     let mut issues: Vec<Issue> = Vec::new();
     let mut notes: Vec<String> = Vec::new();
     let locator = format!("{}/{}/{}", table.spc, table.db, table.relfilenumber);
@@ -159,7 +162,7 @@ fn bind_table_with_stamp(
             "table \"{}\" has no CURRENT manifest-{effective}.pgrcm for WAL generation binding",
             table.dir_path
         )));
-        return (issues, notes);
+        return (issues, notes, 0);
     };
     let stamped = table
         .manifests
@@ -264,34 +267,53 @@ fn bind_table_with_stamp(
         }
     }
 
-    // WAL generation chain for this locator.
-    let mut by_gen: BTreeMap<u64, &WalGenRecord> = BTreeMap::new();
-    let mut conflict = false;
+    // WAL generation chain for this locator. A failed/aborted publish can
+    // leave a `TABLE_DIR_GEN` WAL record for a generation that a later
+    // publisher retries with a different publisher fxid, so multiple
+    // differing stamps can exist for one generation. Select the single
+    // canonical chain from the newest WAL generation downward, following each
+    // record's `(base_gen, base_publisher_fxid)` link (anchored by the live
+    // effective manifest when the newest generation is live); off-chain
+    // records are abandoned aborted-publish branches and are not bound.
+    let mut by_gen_all: BTreeMap<u64, Vec<&WalGenRecord>> = BTreeMap::new();
     for rec in records {
-        if let Some(prev) = by_gen.get(&rec.stamp.gen) {
-            if prev.stamp != rec.stamp {
-                conflict = true;
-                issues.push(err(format!(
-                    "table \"{}\" (locator {locator}): conflicting TABLE_DIR_GEN WAL records for generation {}: LSN {} (timeline {}) publisher {} base {} base publisher {} vs LSN {} (timeline {}) publisher {} base {} base publisher {}",
-                    table.dir_path,
-                    rec.stamp.gen,
-                    prev.lsn_text(),
-                    prev.timeline,
-                    prev.stamp.publisher_fxid,
-                    prev.stamp.base_gen,
-                    prev.stamp.base_publisher_fxid,
-                    rec.lsn_text(),
-                    rec.timeline,
-                    rec.stamp.publisher_fxid,
-                    rec.stamp.base_gen,
-                    rec.stamp.base_publisher_fxid
-                )));
-            }
+        by_gen_all.entry(rec.stamp.gen).or_default().push(*rec);
+    }
+    let mut by_gen: BTreeMap<u64, &WalGenRecord> = BTreeMap::new();
+    if let Some((&newest_gen, candidates)) = by_gen_all.iter().next_back() {
+        let anchor = if newest_gen == effective {
+            candidates
+                .iter()
+                .copied()
+                .find(|r| {
+                    r.stamp.publisher_fxid == effective_manifest.header.publisher_fxid
+                        && r.stamp.base_gen == effective_manifest.header.prev_gen
+                })
+                .unwrap_or(candidates[0])
         } else {
-            by_gen.insert(rec.stamp.gen, *rec);
+            candidates[0]
+        };
+        let mut current = anchor;
+        loop {
+            by_gen.insert(current.stamp.gen, current);
+            if current.stamp.base_gen == 0 {
+                break;
+            }
+            let Some(base_candidates) = by_gen_all.get(&current.stamp.base_gen) else {
+                break;
+            };
+            let expected_publisher = current.stamp.base_publisher_fxid;
+            current = base_candidates
+                .iter()
+                .copied()
+                .find(|r| {
+                    r.stamp.gen == current.stamp.base_gen
+                        && r.stamp.publisher_fxid == expected_publisher
+                })
+                .unwrap_or(base_candidates[0]);
         }
     }
-    let min_gen = by_gen.keys().next().copied();
+    let min_gen = by_gen_all.keys().next().copied();
     for (&gen, rec) in &by_gen {
         let s = rec.stamp;
         if s.base_gen != 0 {
@@ -331,7 +353,7 @@ fn bind_table_with_stamp(
         }
     }
 
-    if !conflict {
+    {
         if let Some((&latest_gen, &latest)) = by_gen.iter().next_back() {
             let latest_stamp = latest.stamp;
             if latest_gen > effective {
@@ -448,12 +470,19 @@ fn bind_table_with_stamp(
     if issues.is_empty() && has_records {
         let min = by_gen.keys().next().copied().unwrap_or(0);
         let max = by_gen.keys().next_back().copied().unwrap_or(0);
-        notes.push(format!(
+        let ignored = records.len().saturating_sub(by_gen.len());
+        let mut note = format!(
             "table \"{}\" (locator {locator}) WAL generations {min}..={max} bound to WALGEN stamp and CURRENT manifest-{effective}",
             table.dir_path
-        ));
+        );
+        if ignored > 0 {
+            note.push_str(&format!(
+                " (ignored {ignored} off-chain TABLE_DIR_GEN record(s) from abandoned/aborted publishes)"
+            ));
+        }
+        notes.push(note);
     }
-    (issues, notes)
+    (issues, notes, by_gen.len())
 }
 
 /// Bind decoded `XLOG_SMGR_TABLE_DIR_GEN` records to live table directories'
@@ -491,10 +520,10 @@ pub(crate) fn bind_wal_generations(
             ));
             continue;
         }
-        let (issues, notes) = bind_table(table, recs);
+        let (issues, notes, bound) = bind_table(table, recs);
         outcome.notes.extend(notes);
         if issues.is_empty() {
-            outcome.bound += recs.len() as i64;
+            outcome.bound += bound as i64;
         } else {
             for issue in issues {
                 if issue.missing {
