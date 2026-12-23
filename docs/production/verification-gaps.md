@@ -2945,6 +2945,29 @@ into `verify-all.sh --lane script-dry-runs`). Evidence
   extension isolation; power-loss/torn-write/fsync matrix; long soak/scheduled
   drills; no Rust changes.
 
+## W192 userspace-NBD volatile-cache power-cut drill (2026-12-24)
+
+- **Modelled power loss, real block faults:** `scripts/ops/powerloss_nbd_drill.sh`
+  + `nbd_powerloss_server.py` (FLUSH/FUA-honouring userspace NBD server,
+  ack-then-persist volatile cache) on a real kernel NBD device with real
+  ext4 + pgrust (W168 arm64, `f1f6ea6c2e`) in a privileged OrbStack
+  container. Three `--only` single-scenario runs PASS: drop (524288 B
+  dropped), tear (3072 B torn), acked-commits-reorder (214 acked commits
+  survived); committed survive / uncommitted absent / WALGEN==CURRENT /
+  retry publish / offline `pg_checksums` 0 bad / `e2fsck -fn` clean.
+  Offline `test_powerloss_nbd_drill.sh` (14 + 21 checks) wired into
+  `script-dry-runs`. NOT physical/VM power loss (`true_power_loss=false`).
+- **Remaining gaps:** no `/dev/kvm`/qemu on this host and no `dm-flakey`
+  (targets striped/linear/error only), so VM-reset/hardware torn-sector
+  lanes remain open; crashed ext4-mounted NBD pid never clears on the
+  7.2.12-orbstack kernel (reattach fake-handshakes, 0 IO) so scenarios
+  must run in fresh containers; `pg_checksums` segment-size discovery
+  rejects all-zero future WAL segments (`invalid WAL page magic 0x0000`)
+  — drill records+removes only future zero segments before the check,
+  proper `pg_checksums` fix tracked. Evidence
+  `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w192-powerloss/`;
+  detail `docs/production/fault-injection-lab.md` §9.
+
 ## W187 bundled psql client completeness (2026-12-24)
 
 - **Bundled psql client completeness:** new `crates/bin/psql/src/passfile.rs`
