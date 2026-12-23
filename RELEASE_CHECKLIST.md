@@ -72,9 +72,18 @@ release notes and checklist record.
       `bae53c94efb64576fa5887cb88c38eb6f3d0d336952ec6b2f16685ef6afe07e7`,
       deterministic assembly/`--verify-only`, and `postgres:18 --network none`
       live smoke PASS; evidence under
-      `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w160-x86/`). This is
-      local-only evidence; hosted dry-run + tag release, macOS
-      build/signing, and provenance attestations remain pending.
+      `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w160-x86/`). W166
+      (2026-12-23) added the local native **macOS arm64** equivalent on clean
+      `46e2a10abc` (dist six-binary build 526 s, all Mach-O arm64 linking only
+      system dylibs, `pgrust-0.4-beta-macos-arm64.tar.gz` SHA-256
+      `c3f475c1cbcbae0ea824d0c2b3929217d9b1f494de35928f99b83ee3395179ca`,
+      byte-identical rerun, packaged `smoke_release_tarball.sh` PASS with live
+      SQL/columnar; **linker ad-hoc signed only, NOT Developer ID signed or
+      notarized**; evidence under
+      `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w166-macos/`). This is
+      local-only evidence; hosted dry-run + tag release, real macOS
+      Developer ID signing/notarization, and provenance attestations remain
+      pending.
 - [ ] Supply-chain audit: release workflow `supply-chain` job green with
       pinned **fail-closed** gates: `cargo deny check advisories bans
       licenses sources` (cargo-deny `0.22.3`), `cargo audit` (cargo-audit
@@ -109,8 +118,10 @@ release notes and checklist record.
       is local-only audit evidence; hosted Actions remains disabled (`HTTP
       422`), no tag/signing/attestation/container SBOM/Docker publish exists.
 - [ ] GA-only gates confirmed before a non-prerelease tag: full release-gate
-      proofs, live crash/fuzz drills, broader tests/sanitizers, macOS
-      Developer ID signing + notarization, hosted draft validation of SBOM +
+      proofs, live crash/fuzz drills, broader tests/sanitizers, real macOS
+      Developer ID signing + notarization with Apple secrets (automation added
+      W166, locally shim/ad-hoc tested only; see `docs/release/process.md`
+      §7), hosted draft validation of SBOM +
       provenance attachment/verification, Docker image publish/digest
       recording + container SBOM/provenance, glibc floor claim verified with
       `objdump -T` against the documented floor (workflow now checks
@@ -221,7 +232,18 @@ build job; still independently verify the downloaded draft assets below.
 - [ ] macOS: check `codesign -dv --verbose=4`/`spctl` status; for beta,
       confirm release notes document ad-hoc signing + Gatekeeper quarantine
       workaround; for GA, confirm Developer ID signing + notarization passed
-      and `stapler validate`/`spctl -a -vv` where applicable.
+      and `stapler validate`/`spctl -a -vv` where applicable. W166 local
+      evidence: `pgrust-0.4-beta-macos-arm64.tar.gz` binaries are linker
+      ad-hoc signed (`flags=0x20002(adhoc,linker-signed)`), NOT Developer ID
+      signed/notarized; `scripts/release/sign_macos.sh --adhoc-test` passed
+      on copies only (NON-PRODUCTION, `production: false`,
+      `notarized: false`); `scripts/release/test_sign_macos.sh` PASS. When
+      Apple secrets are configured, `release.yml` runs
+      `sign_macos.sh --mode developer-id --import-cert` before packaging and
+      `notarize_macos.sh --submit` on a staged zip of the signed
+      binaries/share; record the
+      signing/notarization reports and any `.pkg`/`.dmg` `--staple`
+      verification.
 - [ ] SBOM/provenance: verify `pgrust-<version>-source.cdx.json` is attached
       and its SHA-256 matches `SHA256SUMS` and `MANIFEST.txt` (never accept
       placeholder/fake artifacts). Verify provenance for tarballs, SBOM,
@@ -268,11 +290,12 @@ build job; still independently verify the downloaded draft assets below.
 - Release dry-run run URL/report (`release-dry-run.yml`; evidence only, not a tag/release):
 - Local release dry-run fallback (W157 Linux aarch64, evidence only; no hosted run):
 - Local release dry-run fallback (W160 Linux x86_64, evidence only; no hosted run):
+- Local macOS release build/smoke fallback (W166 macOS arm64, evidence only; linker ad-hoc, not Developer ID signed/notarized; no hosted run):
 - Supply-chain audit run URL/versions (cargo-deny / cargo-audit):
 - Local supply-chain audit fallback (W162, evidence only; no hosted run):
 - Gate waivers/known gaps:
 - Artifact checksums (SHA-256):
 - Docker digest(s):
-- Signing/notarization status:
+- Signing/notarization status: (W166 automation in `scripts/release/sign_macos.sh` + `notarize_macos.sh`; real Developer ID/notarytool result/stapling required explicitly here)
 - SBOM/provenance status:
 - Operator/approver:

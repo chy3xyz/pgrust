@@ -444,6 +444,33 @@ tag/release/signing/attestation was created. Evidence is outside the repo at
 macOS build/smoke/signing, and tag-triggered `release.yml`/attestation
 verification remain pending (Actions disabled, `HTTP 422`).
 
+W166 local macOS equivalent (2026-12-23, no hosted dispatch): on a macOS
+arm64 host (Darwin 27.2.0, pinned Rust 1.96.0) the current-tree macOS
+**aarch64** path ran end-to-end from clean `46e2a10abc`: dist `main_main/full`
+build of all six binaries (526 s / 8m46s, `--locked --offline`, isolated
+target under the external W166 evidence dir; host lacks `brew re2`/pkg-config,
+so an isolated static RE2 2021-11-01 archive + local pkg-config shim stood in
+for `libre2-dev`/brew re2), reproducible tarball packaging
+`pgrust-0.4-beta-macos-arm64.tar.gz` (32,620,645 B, SHA-256
+`c3f475c1cbcbae0ea824d0c2b3929217d9b1f494de35928f99b83ee3395179ca`,
+byte-identical rerun, `dirty: false`), and packaged `smoke_release_tarball.sh`
+PASS (`SMOKE_OK`: sidecar + 888 in-tarball checksums, six-binary
+version/help, fresh `initdb`, `pg_controldata` 1800, `pg_checksums` 0
+bad/version 1, live SQL/columnar server `PostgreSQL 18.6 (pgrust 0.4-beta,
+build 46e2a10) on aarch64-apple-darwin, 64-bit`, clean SIGINT, bounded
+`pg_waldump`). All six binaries are Mach-O arm64 linking only system
+`libSystem.B.dylib`, `libiconv.2.dylib` and (for `postgres`, `pg_checksums`,
+`pg_waldump`) `libc++.1.dylib`; they are **linker-signed ad hoc**
+(`flags=0x20002(adhoc,linker-signed)`), not Developer ID signed, not
+notarized. No existing release script needed macOS fixes. W166 also added
+`scripts/release/sign_macos.sh` + `notarize_macos.sh` +
+`test_sign_macos.sh` and wired them into `release.yml` (see §7); offline tests
+and a real ad-hoc runtime-signing round trip on binary copies PASS, while
+real Developer ID signing/notarization could not run (host has
+`0 valid identities found`, no `APPLE_NOTARY_*` secrets, no hosted Actions).
+Evidence is outside the repo at
+`/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w166-macos/`.
+
 ## 5. Artifact matrix
 
 Baseline workflow matrix (`.github/workflows/release.yml`):
@@ -452,7 +479,7 @@ Baseline workflow matrix (`.github/workflows/release.yml`):
 | --- | --- | --- | --- | --- |
 | Linux x86_64 | `x86_64-unknown-linux-gnu` | `ubuntu-24.04` runner + digest-pinned Debian 12 `rust@sha256:a339861...` container | `pgrust-<version>-linux-x86_64.tar.gz` | README claims glibc 2.34+; workflow verifies max GLIBC symbol `<= 2.34` in the container. W160 local x86_64 dry-run PASS (max `GLIBC_2.34`, live smoke); hosted validation pending. |
 | Linux aarch64 | `aarch64-unknown-linux-gnu` | `ubuntu-24.04-arm` runner + same digest-pinned Debian 12 container | `pgrust-<version>-linux-aarch64.tar.gz` | Same glibc `<= 2.34` check; requires arm64 runner (public-repo hosted label or self-hosted). Local aarch64 validation in W57/W60. |
-| macOS arm64 | `aarch64-apple-darwin` | `macos-15` (hosted Apple Silicon) | `pgrust-<version>-macos-arm64.tar.gz` | README claims macOS 11+; currently ad-hoc signed, not notarized. |
+| macOS arm64 | `aarch64-apple-darwin` | `macos-15` (hosted Apple Silicon) | `pgrust-<version>-macos-arm64.tar.gz` | README claims macOS 11+; W166 local native build/smoke PASS (six Mach-O arm64, system dylibs only), currently linker/ad-hoc signed, not notarized. Developer ID + notarization automation added (W166) but secrets/hosted run pending. |
 
 Each tarball contains:
 
@@ -677,38 +704,56 @@ W60 section (§7).
 
 ### macOS
 
-Current state (`README.md`, "A note on Gatekeeper"): macOS binaries are
-signed **ad hoc**, not notarized. Downloads via `curl` do not get the
-quarantine flag so Gatekeeper stays out of the way; browser downloads are
-refused until the user clears quarantine or approves each binary. Do not
-describe current artifacts as "signed and notarized".
+Current state (`README.md`, "A note on Gatekeeper"): released macOS binaries
+are **ad-hoc signed, not notarized** (W166 local build confirms linker ad-hoc
+signatures `flags=0x20002(adhoc,linker-signed)` on all six Mach-O binaries).
+Downloads via `curl` do not get the quarantine flag so Gatekeeper stays out
+of the way; browser downloads are refused until the user clears quarantine or
+approves each binary. Do not describe current artifacts as "signed and
+notarized".
 
-Planned release flow (TODO; secrets-gated in `.github/workflows/release.yml`):
+Signing/notarization automation added in W166 (locally validated with
+offline shims + a real ad-hoc codesign round trip; **never executed against
+Apple with real Developer ID/notary credentials or on hosted Actions**):
 
-1. **Sign** each Mach-O binary (`bin/postgres`, `bin/initdb`, `bin/psql`,
-   `bin/pg_controldata`, `bin/pg_checksums`, `bin/pg_waldump`) with a Developer ID Application certificate:
-   `codesign --force --timestamp --options runtime --sign "$MACOS_SIGN_IDENTITY" <binary>`,
-   then verify with `codesign --verify --strict --verbose=2 <binary>` and
-   check hardened runtime. Signing must happen **before** packaging and
-   checksum generation so the tarball hashes cover the signed binaries.
-2. **Notarize** using `xcrun notarytool submit --wait` with an App Store
-   Connect API key (`APPLE_NOTARY_KEY_ID`, `APPLE_NOTARY_ISSUER_ID`,
-   `APPLE_NOTARY_KEY_P8_BASE64`), submitting a zip/pkg/dmg of the signed
-   artifacts. Tarballs and standalone Mach-O binaries cannot be stapled;
-   decide whether to ship a notarized `.pkg`/`.dmg` alongside the tarball or
-   document the online Gatekeeper check. Staple the chosen distributable
-   where supported and verify with `spctl -a -vv`.
-3. **Cleanup** the temporary keychain and notary key files in an
-   `always()` step; never print secret material.
+- `scripts/release/sign_macos.sh` signs the six Mach-O binaries
+  (`postgres`, `initdb`, `psql`, `pg_controldata`, `pg_checksums`,
+  `pg_waldump`) with `codesign --force --sign IDENTITY --options runtime
+  --timestamp[=URL]` plus optional `--entitlements`, then gates each binary
+  with `codesign --verify --deep --strict` and a `codesign -dv` check for
+  Developer ID authority, team identifier, hardened runtime and timestamp.
+  `--import-cert` imports `MACOS_SIGN_CERT_P12_BASE64` +
+  `MACOS_SIGN_CERT_PASSWORD` into a 0700 temporary keychain removed on exit;
+  `--check`/`--dry-run` make no changes; `--verify-only` re-checks existing
+  signatures; `--adhoc-test` signs with `-`, `--options runtime`,
+  `--timestamp=none` and labels output/report non-production / NOT notarized.
+  Signing must happen **before** packaging/checksums.
+- `scripts/release/notarize_macos.sh` submits a signed `.zip`/`.pkg`/`.dmg`
+  with `xcrun notarytool submit --wait --output-format json` using
+  `APPLE_NOTARY_KEY_ID`, `APPLE_NOTARY_ISSUER_ID`,
+  `APPLE_NOTARY_KEY_P8_BASE64` (or `--key-file`/`--keychain-profile`),
+  requires `"status": "Accepted"`, and optionally runs `xcrun stapler staple`
+  + `validate` for `.pkg`/`.dmg` (`--staple`; tarballs and zip archives cannot
+  be stapled). The API key secret is written to a 0600 temp file passed by
+  path and deleted on exit; secrets are never printed. Modes:
+  `--check`/`--dry-run`/`--submit`.
+- `scripts/release/test_sign_macos.sh` offline shim tests both scripts +
+  optional real ad-hoc codesign round trip; `release.yml` `build-macos` now
+  calls `sign_macos.sh` (Developer ID, import temp keychain) before packaging
+  and `notarize_macos.sh --submit` on a `ditto` zip of the signed `dist`
+  binaries/share (not build cache) after smoke. When all Apple secrets are absent, prerelease tags emit a
+  warning and ship the current ad-hoc-signed (not notarized) artifacts;
+  non-prerelease tags and partial secret configurations fail closed.
 
 Required GitHub Actions secrets (names are placeholders until configured in
 the repository/organization `release` environment; do not create fake
 values): `MACOS_SIGN_CERT_P12_BASE64`, `MACOS_SIGN_CERT_PASSWORD`,
 `MACOS_SIGN_IDENTITY`, `APPLE_NOTARY_KEY_ID`, `APPLE_NOTARY_ISSUER_ID`,
-`APPLE_NOTARY_KEY_P8_BASE64`. The scaffold step checks presence via env,
-emits a warning and proceeds ad-hoc signed for prereleases, and fails closed
-for non-prerelease tags. If secrets are present, the scaffold still refuses
-until the real signing/notarization implementation replaces the TODO block.
+`APPLE_NOTARY_KEY_P8_BASE64`. Real Developer ID signing, notarytool
+submission/acceptance, any pkg/dmg stapling decision, and hosted workflow
+execution remain open GA blockers. Note a zip of signed binaries is submitted
+by the workflow; if maintainers instead choose a `.pkg`/`.dmg`, wire
+`notarize_macos.sh --artifact ... --staple` and verify with `spctl -a -vv`.
 
 Key custody and rotation: see `docs/release/supply-chain.md` §"Signing keys
 and custody".
@@ -865,7 +910,8 @@ Release procedure (TODO to automate; manual until then):
 | --- | --- | --- |
 | Fix proof ledger; wire full release-gate proofs; regression/isolation runner; live crash-sim/fuzz; sanitizer lane | W1 | Open; beta waivers recorded, GA blocking |
 | Security policy, threat model, hardening baseline, `deny.toml` | W4 | On `main`; merge prerequisite for release workflow supply-chain job |
-| macOS Developer ID signing + notarization automation + Apple secrets | W12/release-eng | TODO, blocking for GA (and for removing README Gatekeeper caveat) |
+| macOS Developer ID signing + notarization automation + Apple secrets | W12/release-eng | W166 added `scripts/release/sign_macos.sh` + `notarize_macos.sh` + `test_sign_macos.sh` (offline shims + real ad-hoc codesign test PASS) and wired them into `release.yml` (secrets-gated; absent secrets keep prerelease ad-hoc with warning and fail closed for non-prerelease/partial secrets). **Still blocking GA**: real Apple Developer ID cert/notary API key secrets, notarytool submission/acceptance, stapling decision (zip vs pkg/dmg), hosted run validation, and removing README Gatekeeper caveat |
+| macOS arm64 local build/smoke | W166 | Local native dist build + packaged tarball smoke PASS on `46e2a10abc` (`pgrust-0.4-beta-macos-arm64.tar.gz` SHA-256 `c3f475c1cbcbae0ea824d0c2b3929217d9b1f494de35928f99b83ee3395179ca`, six Mach-O arm64, system dylibs only; linker ad-hoc, not notarized); evidence under `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w166-macos/`. Hosted `macos-15` run pending |
 | SBOM (CycloneDX via pinned cargo-cyclonedx/syft) + attachment | W12/release-eng | W93 wired required source SBOM (`source-sbom`), deterministic `assemble_release_assets.sh`, SBOM in `SHA256SUMS`/`MANIFEST.txt`, and draft-release attachment (locally validated only; hosted draft run pending); container SBOM/all-features SBOM/reproducibility path remain TODO, blocking GA |
 | SLSA-style provenance / Sigstore attestations | W12/release-eng | W93 wired least-privilege `attest` job (pinned `actions/attest-build-provenance`, exact 12 subjects) + fail-closed `gh attestation verify` in `release` job (locally validated only; hosted draft verification pending); existing Actions still major-tag pinned; container provenance TODO, blocking GA |
 | Pinned `cargo-audit` gate and scheduled online audit workflow | W12/W4/W54 | Online baseline green (W47/W52); W162 locally reran pinned cargo-deny 0.22.3 + cargo-audit 0.23.0 on current 1,161-package lockfile, green (0 findings); fail-closed workflow config wired (W54); GitHub Actions run evidence pending |

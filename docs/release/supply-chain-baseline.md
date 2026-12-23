@@ -1098,3 +1098,66 @@ macOS build/smoke/signing and container runtime SBOM/provenance remain GA
 blockers. W162 evidence:
 `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w162-supplychain/` (`README.md`,
 `logs/`, `out/`, `out/syft-archive-results/`, `cache/`).
+
+## 13. W166 local macOS arm64 release/signing scaffolding (2026-12-23)
+
+With hosted GitHub Actions still disabled (`HTTP 422`) and no Apple
+credentials configured (`security find-identity -v -p codesigning` → `0
+valid identities found`; no `APPLE_NOTARY_*` env), W166 validated the macOS
+release path locally on a macOS arm64 host with pinned Rust 1.96.0 and no
+host package installs:
+
+- Built from clean base commit `46e2a10abc1698d2236fdf116bce7f663f029fe4`
+  (`--profile dist --locked --offline --features main_main/full`, 526 s) all
+  six Mach-O arm64 binaries + 876-file `share/`; `otool -L` links only system
+  `libSystem.B.dylib`, `libiconv.2.dylib` and (for three binaries)
+  `libc++.1.dylib`. Host lacks `brew re2`/pkg-config, so an isolated static
+  RE2 2021-11-01 archive + local pkg-config shim satisfied `regexp_alt`'s
+  release-family RE2 requirement (workflow uses `brew install re2
+  pkg-config`; hosted confirmation still pending).
+- Packaged `pgrust-0.4-beta-macos-arm64.tar.gz` (32,620,645 B, SHA-256
+  `c3f475c1cbcbae0ea824d0c2b3929217d9b1f494de35928f99b83ee3395179ca`,
+  byte-identical rerun, `dirty: false`, `BUILD_INFO.json` SHA-256
+  `e58be494f164fda489b11b57f6a99c1e06e9a55e4e57858335c14205e78a2c66`) and
+  passed native `smoke_release_tarball.sh` (`SMOKE_OK`: checksum/layout,
+  six-binary version/help, fresh `initdb`, `pg_controldata` 1800,
+  `pg_checksums` 0 bad/version 1, live SQL/columnar server build `46e2a10`,
+  clean shutdown, bounded `pg_waldump`). Baseline signatures are linker ad
+  hoc (`flags=0x20002(adhoc,linker-signed)`), **not Developer ID signed and
+  not notarized**; no release/smoke script fixes were needed.
+- Added `scripts/release/sign_macos.sh`, `scripts/release/notarize_macos.sh`,
+  and `scripts/release/test_sign_macos.sh`, and wired signing before
+  packaging + notarization of a staged `ditto` zip of signed binaries/share
+  after smoke into `.github/workflows/release.yml` `build-macos`. `sign_macos.sh` supports
+  parameterized Developer ID identity/keychain/`--import-cert` temporary
+  keychain/entitlements/`--options runtime`/timestamp, `codesign --verify
+  --deep --strict` + authority/runtime/timestamp gate, and
+  `--check`/`--dry-run`/`--verify-only`/`--adhoc-test`; output/reports mark
+  ad-hoc tests non-production and NOT notarized. `notarize_macos.sh` uses
+  App Store Connect API key env (`APPLE_NOTARY_KEY_ID`,
+  `APPLE_NOTARY_ISSUER_ID`, `APPLE_NOTARY_KEY_P8_BASE64`) or
+  `--key-file`/`--keychain-profile`, writes secret key material only to a
+  0600 temp file passed by path (deleted on exit, never printed), requires
+  `"status": "Accepted"` from `xcrun notarytool submit --wait`, and supports
+  optional `.pkg`/`.dmg` `stapler staple`/`validate` while rejecting
+  tarball/zip stapling.
+- Local validation: `scripts/release/test_sign_macos.sh` offline shim suite
+  + real ad-hoc codesign round trip PASS; real `--adhoc-test` run on copies
+  of all six built binaries verified `flags=0x10002(adhoc,runtime)` /
+  `Signature=adhoc` and `codesign --verify --deep --strict` PASS
+  (`out/adhoc-signing-report.json` marks `ad_hoc_test: true`,
+  `notarized: false`; shipped tarball binaries were not modified). Host
+  `sign_macos.sh --check` developer-id fails closed (no identity);
+  `notarize_macos.sh --check` fails closed (tarball rejected; no
+  `APPLE_NOTARY_*` credentials configured; Xcode `xcrun notarytool` exists
+  but was never invoked with credentials). **No Developer ID signature or
+  Apple notarization was produced or faked**, and no
+  `Cargo.lock`/`deny.toml`/dependency changes were made.
+- Evidence: `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w166-macos/`
+  (`README.md`, `logs/`, `out/`, `out-rerun/`, `re2-prefix/`, `bin/`).
+- Remaining blockers after W166: real Apple Developer ID/notary secrets +
+  first real signing/notarytool acceptance + stapling/`spctl` verification,
+  hosted `macos-15` run (and Homebrew `re2` confirmation), tag-triggered
+  `release.yml` draft run + provenance attestation verification, container
+  SBOM/Docker publish, remaining Action SHA pinning, macOS x86_64/universal/
+  PGO artifacts.

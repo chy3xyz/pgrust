@@ -52,11 +52,16 @@ name: Release
 #     aggregate SHA256SUMS, and MANIFEST.txt
 #
 # What is NOT implemented yet (TODO / BLOCKING — do not fake):
-#   - hosted tag-run validation of this workflow (including the new SBOM
-#     attachment + attestation jobs): configs/scripts are locally validated
-#     only; a real draft hosted run must pass and be recorded before GA
-#   - macOS Developer ID signing + notarization (requires Apple secrets;
-#     currently binaries are ad-hoc signed only, see README Gatekeeper note)
+#   - hosted tag-run validation of this workflow (including the SBOM +
+#     attestation jobs and macOS Developer ID signing/notarization): configs/
+#     scripts are locally validated only; a real draft hosted run must pass and
+#     be recorded before GA
+#   - macOS Developer ID signing + notarization execution: the signing/
+#     notarization automation is wired via scripts/release/sign_macos.sh and
+#     notarize_macos.sh (locally tested with offline shims + ad-hoc codesign;
+#     no Apple credentials exercised). Requires Apple secrets; when absent,
+#     prerelease artifacts remain ad-hoc signed with a warning and
+#     non-prerelease tags fail closed (see README Gatekeeper note)
 #   - pinned syft container SBOM (must scan the immutable published image
 #     digest once Docker publish/digest recording exists; source SBOM is the
 #     shipped Cargo workspace graph only)
@@ -741,7 +746,7 @@ jobs:
           "$BIN_DIR/pg_checksums" --help >/dev/null
           "$BIN_DIR/pg_waldump" --version
           "$BIN_DIR/pg_waldump" --help >/dev/null
-      - name: "TODO: macOS Developer ID sign + notarize (BLOCKING for GA; gated on secrets)"
+      - name: Sign macOS binaries with Developer ID (gated on Apple secrets)
         env:
           MACOS_SIGN_CERT_P12_BASE64: ${{ secrets.MACOS_SIGN_CERT_P12_BASE64 }}
           MACOS_SIGN_CERT_PASSWORD: ${{ secrets.MACOS_SIGN_CERT_PASSWORD }}
@@ -752,31 +757,47 @@ jobs:
           PRERELEASE: ${{ needs.preflight.outputs.prerelease }}
         run: |
           set -euo pipefail
-          # TODO(release-eng): BLOCKING for non-prerelease macOS artifacts.
-          # Current state (README "A note on Gatekeeper"): binaries are signed
-          # ad hoc, not notarized. A real implementation must run here, BEFORE
-          # packaging/checksums so the tarball contains signed binaries:
-          #   1. import the Developer ID Application cert into a temporary
-          #      keychain (never print secrets)
-          #   2. codesign --timestamp --options runtime each of bin/postgres,
-          #      bin/initdb, bin/psql, bin/pg_controldata, bin/pg_checksums;
-          #      verify with codesign --verify --strict
-          #   3. xcrun notarytool submit --wait with an App Store Connect API
-          #      key; staple the chosen distributable (pkg/dmg; tarballs cannot
-          #      be stapled) and verify with spctl -a -vv
-          #   4. delete the temporary keychain in an always() cleanup step
-          # Secrets are never printed. If secrets are absent, prerelease ships
-          # ad-hoc signed with a warning; non-prerelease fails closed.
-          if [ -z "${MACOS_SIGN_CERT_P12_BASE64:-}" ] || [ -z "${APPLE_NOTARY_KEY_P8_BASE64:-}" ]; then
+          # BLOCKING for non-prerelease macOS artifacts. Sign each Mach-O
+          # binary with Developer ID + hardened runtime + trusted timestamp
+          # BEFORE packaging/checksums so the tarball hashes cover signed
+          # binaries. Cert/key material is imported into a temporary keychain
+          # that sign_macos.sh deletes on exit, and secrets are never printed.
+          HAVE_SIGN=1
+          if [ -z "${MACOS_SIGN_CERT_P12_BASE64:-}" ] || [ -z "${MACOS_SIGN_CERT_PASSWORD:-}" ] || [ -z "${MACOS_SIGN_IDENTITY:-}" ]; then
+            HAVE_SIGN=0
+          fi
+          HAVE_NOTARY=1
+          if [ -z "${APPLE_NOTARY_KEY_ID:-}" ] || [ -z "${APPLE_NOTARY_ISSUER_ID:-}" ] || [ -z "${APPLE_NOTARY_KEY_P8_BASE64:-}" ]; then
+            HAVE_NOTARY=0
+          fi
+          if [ "$HAVE_SIGN" -eq 0 ] && [ "$HAVE_NOTARY" -eq 0 ]; then
             if [ "${PRERELEASE:-}" = "true" ]; then
-              echo "::warning title=macOS artifacts are ad-hoc signed only::No Apple Developer ID/notarization secrets configured; prerelease artifacts remain ad-hoc signed (README Gatekeeper note). GA requires notarization."
+              echo "::warning title=macOS artifacts are ad-hoc signed only::No Apple Developer ID/notarization secrets configured; prerelease artifacts remain ad-hoc signed and are NOT notarized (README Gatekeeper note). GA requires signing/notarization."
               exit 0
             fi
-            echo "::error title=macOS signing/notarization required::Non-prerelease releases require MACOS_SIGN_CERT_P12_BASE64, MACOS_SIGN_CERT_PASSWORD, MACOS_SIGN_IDENTITY, and APPLE_NOTARY_* secrets." >&2
+            echo "::error title=macOS signing/notarization required::Non-prerelease releases require MACOS_SIGN_CERT_P12_BASE64, MACOS_SIGN_CERT_PASSWORD, MACOS_SIGN_IDENTITY, APPLE_NOTARY_KEY_ID, APPLE_NOTARY_ISSUER_ID, and APPLE_NOTARY_KEY_P8_BASE64." >&2
             exit 1
           fi
-          echo "::error title=macOS signing/notarization not implemented::Secrets are configured, but the signing/notarization automation is still a TODO in this scaffold; refusing to publish unverified artifacts." >&2
-          exit 1
+          if [ "$HAVE_SIGN" -ne 1 ] || [ "$HAVE_NOTARY" -ne 1 ]; then
+            echo "::error title=Incomplete macOS signing/notarization secrets::Configure all of MACOS_SIGN_CERT_P12_BASE64, MACOS_SIGN_CERT_PASSWORD, MACOS_SIGN_IDENTITY, APPLE_NOTARY_KEY_ID, APPLE_NOTARY_ISSUER_ID, and APPLE_NOTARY_KEY_P8_BASE64 (or none for a prerelease ad-hoc waiver)." >&2
+            exit 1
+          fi
+          scripts/release/sign_macos.sh \
+            --bin-dir "target/$TARGET/dist" \
+            --mode developer-id \
+            --identity "$MACOS_SIGN_IDENTITY" \
+            --import-cert \
+            --options runtime \
+            --timestamp default \
+            --report target/macos-signing-report.json
+          if [ -n "${GITHUB_STEP_SUMMARY:-}" ] && [ -f target/macos-signing-report.json ]; then
+            {
+              echo "### macOS Developer ID signing"
+              echo '```json'
+              cat target/macos-signing-report.json
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
       - name: Package release tarball, checksums, and build metadata
         run: |
           set -euo pipefail
@@ -988,6 +1009,55 @@ jobs:
             PGRUST_BUILD_ID="${PGRUST_BUILD_ID:-}" \
             bash "$SMOKE_SCRIPT"
           echo "::notice title=Tarball smoke::$(basename "$TARBALL") passed layout, checksum, pg_controldata/pg_checksums/pg_waldump, and live SQL/columnar smoke."
+      - name: Notarize signed macOS binaries (gated on Apple secrets)
+        env:
+          APPLE_NOTARY_KEY_ID: ${{ secrets.APPLE_NOTARY_KEY_ID }}
+          APPLE_NOTARY_ISSUER_ID: ${{ secrets.APPLE_NOTARY_ISSUER_ID }}
+          APPLE_NOTARY_KEY_P8_BASE64: ${{ secrets.APPLE_NOTARY_KEY_P8_BASE64 }}
+          PRERELEASE: ${{ needs.preflight.outputs.prerelease }}
+          VERSION: ${{ needs.preflight.outputs.version }}
+          PLATFORM: ${{ matrix.platform }}
+        run: |
+          set -euo pipefail
+          HAVE_NOTARY=1
+          if [ -z "${APPLE_NOTARY_KEY_ID:-}" ] || [ -z "${APPLE_NOTARY_ISSUER_ID:-}" ] || [ -z "${APPLE_NOTARY_KEY_P8_BASE64:-}" ]; then
+            HAVE_NOTARY=0
+          fi
+          if [ "$HAVE_NOTARY" -eq 0 ]; then
+            if [ "${PRERELEASE:-}" = "true" ]; then
+              echo "::warning title=macOS notarization skipped::No APPLE_NOTARY_* secrets configured; prerelease artifact is not notarized (ad-hoc signed only)."
+              exit 0
+            fi
+            echo "::error title=macOS notarization required::Non-prerelease releases require APPLE_NOTARY_KEY_ID, APPLE_NOTARY_ISSUER_ID, and APPLE_NOTARY_KEY_P8_BASE64." >&2
+            exit 1
+          fi
+          # Notarize a zip of ONLY the Developer ID-signed binaries/share tree
+          # (not build cache/deps). The .tar.gz release artifact itself cannot
+          # be stapled; this submission records Apple's notarization verdict
+          # for the exact signed binaries packaged into the tarball.
+          # Credentials stay in env; the API key is written to a 0600 temp file
+          # by notarize_macos.sh and deleted on exit.
+          rm -rf target/notarization
+          stage="target/notarization/pgrust-${VERSION}-${PLATFORM}"
+          archive="target/notarization/pgrust-${VERSION}-${PLATFORM}-notarization.zip"
+          mkdir -p "$stage"
+          for bin in postgres initdb psql pg_controldata pg_checksums pg_waldump; do
+            cp "target/$TARGET/dist/$bin" "$stage/$bin"
+          done
+          cp -R "target/$TARGET/dist/share" "$stage/share"
+          ditto -c -k --keepParent "$stage" "$archive"
+          scripts/release/notarize_macos.sh \
+            --artifact "$archive" \
+            --submit \
+            --report target/macos-notarization-report.json
+          if [ -n "${GITHUB_STEP_SUMMARY:-}" ] && [ -f target/macos-notarization-report.json ]; then
+            {
+              echo "### macOS notarization"
+              echo '```json'
+              cat target/macos-notarization-report.json
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
       - name: Upload platform release artifacts
         uses: actions/upload-artifact@v4
         with:
