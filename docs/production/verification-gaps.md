@@ -595,6 +595,25 @@ verify. It is not a verification pass.
   offsite/encryption, x86_64/release and RTO/RPO remain open; evidence under
   `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w153-pitr-full/`; see
   `docs/production/pitr-pgrust-live-results.md` (W153 addendum).
+- W152 update: added `scripts/replication/walgen_lifecycle_drill.sh` (with
+  `--check`/validation cases in `scripts/replication/test_replication_drills.sh`,
+  now 49 offline cases) and ran it live on Linux arm64 against the W149
+  artifact (`postgres` SHA-256 `7ed600e6...`). Live PASS (18 stages): 5-table
+  publish/flush/compact, ALTER ADD/DROP/RENAME COLUMN, TRUNCATE and ALTER TYPE
+  relfilenumber changes, VACUUM FULL renumber, 4-round reclaim + DROP, clean
+  and SIGQUIT crash restart (removed ddl_t WALGEN rebuilt by redo), 60
+  `TABLE_DIR_GEN` records across 7 dirs in archived WAL matching WALGEN,
+  official PG18 `pg_basebackup`/`pg_verifybackup` + pgrust hot-standby
+  streaming of DDL/TRUNCATE/rewrite/VACUUM FULL/create+drop, pause/resume,
+  SIGKILL/restart, four typed WALGEN recovery negatives (corrupt/removed/
+  stale/missing-generation on a post-CHECKPOINT recovery copy with primary
+  stopped; unaffected metrics readable), experimental promotion timeline 1->2
+  with post-promote WALGEN writes/restart, default gated exit 3 and
+  `--no-promote` exit 0. No pgrust Rust bug found; no Rust change. Still open:
+  fsync/EIO/ENOSPC/power-loss fault injection, multi-node partition/fencing/
+  automatic failover, scale soak, x86_64/release, scheduled CI wiring, WALGEN
+  repair path; see `docs/production/pitr-pgrust-live-results.md` (W152
+  addendum).
 - W125 update: extended `scripts/replication/physical_failover_drill.sh` to
   verify `data_checksums=on` on primary/replica, record replica
   `pg_stat_wal_receiver` fields on success, and verify the post-promotion

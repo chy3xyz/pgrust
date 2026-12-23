@@ -89,6 +89,7 @@ Details and caveats:
 | `scripts/ops/restore_drill.sh` (`--mode docker`) | Docker CLI and a locally present `postgres:18` image | The image must be pre-pulled/preloaded; the script never pulls images |
 | `scripts/ops/pitr_drill.sh` | `pg_basebackup`, `pg_verifybackup`, `psql`; native target also `postgres`; pgrust target uses pgrust `postgres` (optional `psql`) and share tree via `--target-pg-bin`/`--target-pgrust-sharedir` | Official PostgreSQL 18 tools via `PG_BIN`/`--pg-bin` or `PATH` for backup/verify/client; major 18 is enforced for native and pgrust target binaries |
 | `scripts/ci/live-pgrust-drills.sh --modes self-pitr --experimental-pgrust-pitr` | Built pgrust `postgres`/`initdb`/`psql` + share tree; official PG18 `pg_basebackup`, `pg_verifybackup`, `psql` | Experimental repeatable self-PITR harness (W119 adds concurrent-writer-during-basebackup and `pgrcolumnar` DML/flush/compaction scenarios; W126 adds extra-database/schema/sequence+DDL-during/after-backup and `pgrcolumnar` by-reference `pgrc_archive_parts` + missing-archive-part negative; W141 adds multi-promotion timeline history 1->2->3 via `--promote-archive`/`--target-timeline`/`--expect-timeline` plus corrupted `.pgrc` part, truncated/garbage WAL segment, and missing-timeline-history negatives; W143 adds in-tree SQL-only extension `intagg` create/use, large-object `lo_*` create/put/append, long-running transaction abort/commit-before-target/commit-after-target scenarios via `--long-transaction-sql`/`--long-transaction-outcome`, and a tablespace scenario with `--relocate-tablespaces` `pg_basebackup -T` mapping); requires `--bin-dir` (artifact) and `--pg-bin`/`PG_BIN` (or PG18 tools on `PATH`); default without `--experimental-pgrust-pitr` only checks the gate and SKIPs, and missing PG18 tools SKIP the experimental step with an explicit reason |
+| `scripts/replication/walgen_lifecycle_drill.sh` | pgrust artifact `postgres`/`initdb`/`pg_waldump`/`psql` + `share/postgres.bki`; official PG18 `psql`, `pg_basebackup`, `pg_verifybackup` | Disposable WALGEN lifecycle + hot-standby + failover drill (multi-table publish/DDL/TRUNCATE/rewrite/reclaim/drop, clean + SIGQUIT crash recovery, `pg_waldump` `TABLE_DIR_GEN`, hot-standby streaming, pause/SIGKILL restart, four WALGEN negatives, gated promotion). `--check` validates tools/ports/plan; `--no-promote` exits 0 after streaming/negatives; promotion requires `--experimental-pgrust-promote` (otherwise exit 3). 49 offline cases in `scripts/replication/test_replication_drills.sh` |
 
 Common prerequisites: bash (the scripts are compatible with bash 3.2+), standard
 POSIX utilities (`find`, `awk`, `sed`, `mktemp`, `date`, `cp`, `rm`), and either
@@ -101,6 +102,7 @@ POSIX utilities (`find`, `awk`, `sed`, `mktemp`, `date`, `cp`, `rm`), and either
 | `backup_logical.sh` | Consistent custom-format logical dump of one database, plus `.sha256` and `.meta`, optional compression and retention pruning | `--dry-run` / `--check`: validates arguments, tools, connection, server version, and output directory; no dump or prune | `0` success, `1` runtime/validation error, `2` usage error |
 | `restore_drill.sh` | Restore a custom-format dump into a brand-new disposable PostgreSQL 18 cluster (local or Docker), verify integrity/counts/checksums/SQL, then clean up | `--dry-run` / `--check`: validates arguments, tools, dump/checksum, and target safety; no server start | `0` success, `1` runtime/validation error, `2` usage error |
 | `pitr_drill.sh` | PITR drill: base backup plus archived WAL recovered to a target time or LSN in a disposable cluster, verify, then clean up. Default target is native PostgreSQL 18; experimental `--target-flavor pgrust --target-pg-bin DIR` recovers into pgrust itself | `--dry-run` / `--check`: validates arguments, tools, source connection, WAL archive, basebackup directory, target flavor/binaries/share, and target settings; no base backup, source SQL, recovery, or temp dirs | `0` success, `1` runtime/validation error, `2` usage error, `3` pgrust source/target path gated |
+| `walgen_lifecycle_drill.sh` | Disposable pgrcolumnar WALGEN lifecycle, hot-standby streaming, pause/SIGKILL failover and recovery-negative drill (official PG18 `pg_basebackup`/`pg_verifybackup` + pgrust standby); gated promotion via `--experimental-pgrust-promote` | `--check`/`--dry-run`: validates artifact/PG18 tools/versions/ports/work dir and prints plan; no server, writes nothing | `0` success (or `--check`/`--no-promote`), `1` runtime/validation error, `2` usage error, `3` promotion gated |
 
 Run `scripts/ops/<script>.sh --help` for the complete option list.
 
@@ -874,12 +876,17 @@ Both the pgrust source and pgrust target paths are gated:
   missing-generation check unwired at that time; W149 wired the publish
   producer (`XLOG_SMGR_TABLE_DIR_GEN` + `WALGEN`) and catalog loader, and
   live-validated preserve/rebuild plus removed/truncated/missing-generation/
-  removed-part negatives on a fresh fast-profile artifact; W153 reran the
-  full-feature library-extension self-PITR with `--require-library-extensions`
-  on a fresh current `main_main/full` artifact built from W149+ code (WALGEN
-  stamps present in source/basebackups and columnar PITR recovered them) and
-  wired the experimental workflow to build/use that full-feature artifact with
-  the fail-closed flag (still experimental, not production PITR). See
+  removed-part negatives on a fresh fast-profile artifact; W152 added the
+  repeatable `scripts/replication/walgen_lifecycle_drill.sh` and live-validated
+  WALGEN across multi-table DDL/TRUNCATE/rewrite/reclaim/drop, clean+SIGQUIT
+  crash recovery, hot-standby streaming/failover, and four WALGEN recovery
+  negatives; W153 reran the full-feature library-extension self-PITR with
+  `--require-library-extensions` on a fresh current `main_main/full` artifact
+  built from W149+ code (WALGEN stamps present in source/basebackups and
+  columnar PITR recovered them) and wired the experimental workflow to
+  build/use that full-feature artifact with the fail-closed flag (still
+  experimental, not production PITR; W152 fsync/power-loss fault injection
+  remains open). See
   `docs/production/pitr-pgrust-live-results.md`. These are experimental
   small-scale results, not production PITR evidence.
 - If the source reports a pgrust server version while `--source-flavor native`

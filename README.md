@@ -293,7 +293,13 @@ fault injection) and cross-flavor pgrust primary -> official PG18.7 standby
 validation; W150 adds a cascading async-only sync standby scenario and a
 repeated timeline 1->2->3 promotion chain (plus a 120 s bounded soak run); it
 remains disposable safety/semantics evidence, not production HA or
-long-duration soak evidence.
+long-duration soak evidence. W152 adds a disposable WALGEN lifecycle /
+hot-standby / failover drill (`scripts/replication/walgen_lifecycle_drill.sh`)
+covering multi-table DDL/TRUNCATE/rewrite/reclaim, clean + SIGQUIT crash
+recovery, `pg_waldump` `TABLE_DIR_GEN` checks, hot-standby streaming,
+pause/SIGKILL restart, four typed WALGEN recovery negatives, and gated
+promotion; live Linux evidence passed, but fsync/power-loss fault injection and
+scheduled CI wiring remain open.
 
 - Start with the [production-readiness index](docs/production/README.md) and
   [goals/status](docs/production/GOALS.md).

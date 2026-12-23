@@ -1514,3 +1514,31 @@ Details: `docs/production/soak-linux-results.md` (“W133 24h Linux soak
   fsync/power loss; offsite/encryption; x86_64/release; RTO/RPO; hosted CI
   blocked by repository Actions disabled. Experimental small-scale evidence,
   not production PITR; native PG18 remains source of truth.
+
+### Item 6 follow-up W152 (2026-12-23)
+
+- **W152 WALGEN lifecycle/hot-standby/failover drill:** added
+  `scripts/replication/walgen_lifecycle_drill.sh` (`--check`/gating/no-promote)
+  and 15 offline cases in `scripts/replication/test_replication_drills.sh`
+  (49 passed). Live Linux arm64 Docker `postgres:18` run on the reused W149
+  artifact (`postgres` SHA-256 `7ed600e6...`, official PG18.7 tools) passed 18
+  stages: 5-table publish/flush/compact; ALTER ADD/DROP/RENAME COLUMN;
+  TRUNCATE and ALTER TYPE relfilenumber changes; VACUUM FULL renumber; 4-round
+  reclaim + DROP; clean and SIGQUIT crash restart (removed `ddl_t/WALGEN`
+  rebuilt by `TABLE_DIR_GEN` redo); 60 `Storage TABLE_DIR_GEN` records across
+  7 table dirs matching WALGEN; official `pg_basebackup -X stream -c fast` +
+  `pg_verifybackup`; pgrust hot-standby streaming of post-backup DDL/
+  TRUNCATE/ALTER TYPE/VACUUM FULL/create+drop with matching checksums/WALGEN
+  and read-only enforcement; pause/resume; SIGKILL while paused + restart;
+  four typed WALGEN recovery negatives (corrupt/removed/stale/missing-
+  generation on a fresh post-CHECKPOINT recovery copy with primary stopped;
+  unaffected table still readable; restore recovers); experimental promotion
+  `pg_promote(true, 90)` timeline 1->2 with post-promote WALGEN publish/new
+  table + clean restart. Default gated run exited 3 and `--no-promote` exited
+  0 live; bash -n/ShellCheck/doc-paths/script-lint/script-dry-runs/
+  security-ratchet passed; **no pgrust Rust bug found, no Rust change**.
+  Evidence under `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w152-walgen/`;
+  details in `docs/production/pitr-pgrust-live-results.md` (W152 addendum).
+  Still open: fsync/EIO/ENOSPC/power-loss fault injection, multi-node
+  partition/fencing/automatic failover, scale soak, x86_64/release,
+  scheduled CI wiring, WALGEN repair path.
