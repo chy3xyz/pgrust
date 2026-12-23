@@ -1430,3 +1430,52 @@ Details: `docs/production/soak-linux-results.md` (“W133 24h Linux soak
   46 pg_checksums / 101 soak tests). Owner/GitHub must re-enable Actions before
   hosted CI/Wasm/Quality-gates/Release dry-run/Experimental live drills/Soak CI
   can run on the final commit.
+
+### Item 6 follow-up W149–W151 (2026-12-23)
+
+- **W149 WALGEN publisher/loader wiring:** columnar publish now emits
+  `XLOG_SMGR_TABLE_DIR_GEN` and writes/replaces `PGDATA/.../WALGEN` via
+  tmp+fsync+rename under crit section; `MANIFEST_RESERVED_WALGEN` marks stamped
+  generations; catalog loader reads/validates WALGEN against manifests/parts/
+  base chain with typed `missing_generation`/corrupt/mismatch refusals and
+  legacy unstamped dirs remain readable. Fresh Linux arm64 artifact
+  (`postgres` SHA-256 `7ed600e6...`, image rustc 1.96.1): `pg_waldump` showed
+  10 `Storage TABLE_DIR_GEN` records; PITR preserved WALGEN, deleted WALGEN
+  was rebuilt by redo, removed/truncated/mismatch/removed-part negatives exit
+  1 with typed errors; existing `columnar,self-pitr` harness PASS 5/0/0 (85s);
+  offline pgrc_write 317 / pgrc_am 223 / pgrc_wal 22 / pgrc_qa_suite 43 /
+  pgrc_format 174 etc green; ratchet lowered unwrap 13968->13967.
+- **W150 sync-rep cascading + promotion chain:** `--cascade` (primary -> sync
+  s1 -> cascading s3, cascading walsender async-only gate, acked rows/checksum,
+  paused s1 replay blocks remote_apply, dead s3 non-blocking/restart catch-up,
+  s3 follows promotion timeline 2) and `--promotion-chain` (rebuild s3 from
+  promoted s1 via official pg_basebackup+verify, ack 700..703, promote
+  timeline 3 preserving acked rows/checksum, inherited sync config blocks until
+  cleared; TLSv1.3 across chain). Live on reused W140 artifact: trust 120s x4
+  **87,435 acked, 729.4/s, p99 9.413ms**; TLS/SCRAM 60s x4 **45,992 acked,
+  771.9/s, p99 8.908ms**; native PG18.7 standbys 30s x4 **23,210 acked,
+  781.1/s, p99 7.055ms**; 0 errors, waiters released; 34 offline tests; no
+  Rust change.
+- **W151 pg_checksums manifest/generation binding:** with PGDATA columnar dirs
+  plus `--pgrc-archive`/`--wal-dir`, `--check` validates CURRENT->newest
+  manifest, every manifest vs live parts (names/lengths/footer offsets/rows/
+  geometry/grain/schema fingerprint/relfilenumber), DV, bankstats/sections/
+  stats runs/runrev, archive/spool binding to live manifest chain
+  (patch-aware part header/footer), and FILE_REF to live table dir+manifest;
+  missing/corrupt/stale CURRENT, missing/corrupt/swapped manifests, swapped
+  part, unreferenced extra archive part, WAL table mismatch all exit 1;
+  52 tests (13 unit + 39 CLI); live clean archive+WAL PASS (table bindings 1,
+  archive 7, WAL 7/7, 0 bad), spool 7/7 bound; `.partial` ignored/documented.
+- **W139 clean soak intermediate:** latest checkpoint 01:21:14Z / elapsed
+  8400s / 281 rows: `mb_per_conn=0.9740` and 0 errors/timeouts, but
+  `pass=false` due short-window slope +28.7 MB/h (R² 0.073) exceeding the
+  unchanged 1.0 MB/h threshold; container `w139-soak-24h-clean` still Up
+  ~2h20m, expected completion 2026-12-23T23:02Z; final 24h summary still
+  pending and must be reported honestly (do not raise thresholds).
+- **Hosted blocker persists:** `gh workflow run wasm.yml` still HTTP 422
+  `Actions has been disabled for this repository.` No hosted runs for commits
+  after c59b1b4758; last green hosted evidence remains 3728868c12 (CI
+  51198664451, QG 51198760908, Wasm 51198766958, Release dry-run 51198755039)
+  and experimental-live-drills 51173102611. Final tree d0a981836f local lanes
+  pass (doc-paths/script-lint/script-dry-runs/security-ratchet; pg_checksums
+  52 tests; pitr 79; replication 34; soak 101; pgrc_am 223 etc).
