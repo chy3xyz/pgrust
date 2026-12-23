@@ -2632,3 +2632,42 @@ reconnect behavior and the Unix-socket/plaintext paths intact.
   libpq's extra TLS detail rows; Linux arm64 fast-profile psql only (no
   x86_64/release artifact build and no hosted CI execution for this branch;
   server artifact reused from W168); `.github/workflows` and scripts untouched.
+
+- W185 update: added `scripts/ops/pitr_cadence.sh` for scheduled
+  PITR/WAL-archive cadence verification + recorded PITR drill RTO/RPO with
+  deterministic `pgrust-pitr-cadence-report-v1` JSON/Markdown and append-only
+  fsynced `pgrust-pitr-cadence-history-v1` JSONL history (mode 0600, existing
+  lines preserved), basebackup discovery + manifest verification (official
+  `pg_verifybackup -n` or built-in JSON/self-checksum/CRC32C/SHA helper with
+  `python3`), backup_label/WAL-Ranges parsing, age/RPO thresholds, WAL archive
+  naming/continuity/timeline-history/`pg_waldump` decode/read-only freshness
+  validation over one or more archive dirs, and optional full drill via the new
+  `pitr_drill.sh --offline` artifact-only native PG18 mode (no source
+  connection, `pg_verifybackup -n`, source-mutating options rejected);
+  `--verify-only`/`--check`/`--dry-run`/`--max-rto-seconds`/work-dir cleanup/
+  explicit assertions supported. Added hardened `deploy/backup/
+  pgrust-pitr-verify.service` + `.timer` (daily 03:40, `Persistent=true`,
+  `User=postgres`, `ProtectSystem=strict`/`ReadWritePaths`/`PrivateTmp`/
+  `NoNewPrivileges`, env/pointer-only) and non-secret `PITR_CADENCE_*`
+  env example vars; docs in `docs/runbooks/backup-restore-pitr.md` §5.5;
+  100-case offline `scripts/ops/test_pitr_cadence.sh` wired into
+  `script-dry-runs` (existing 79-case `test_pitr_drill.sh` still passes). Live
+  Linux arm64 Docker (`postgres:18 --network none`, non-root `postgres`,
+  official PG18.7): real archive_mode source + `pg_basebackup -X none`
+  (24.2 MB/978 files, manifest SHA-256 `a65e1c5f...fbf3`, 6-segment 96 MB
+  contiguous archive + `.backup` label, source stopped) -> verify-only PASS,
+  full PITR drill to marker target PASS (`public.marker` rows=2, before rows
+  present, after rows excluded; RTO 2 s/recovery 2 s; temp clean), early-target
+  drill PASS (rows=1; RTO 2 s/recovery 2 s), 15/15 fail-closed negatives
+  (stale, tampered/missing basebackup, missing manifest, WAL gap/zero/
+  truncated/corrupt/partial/unrecognized, missing timeline history, missing
+  archive dir, unreachable future target, wrong assertion, usage rc=2),
+  history pre-existing line preserved + PASS/FAIL at mode 0600; originals
+  unchanged; `systemd-analyze verify` PASS no warnings in disposable Debian
+  bookworm systemd 252.39 (units not installed/enabled/timer-fired). Evidence
+  `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w185-pitr-cadence/`. Still
+  open: external/immutable/object-lock offsite for basebackups/WAL,
+  WAL/basebackup/archive encryption/HSM/KMS/key rotation, archive retention
+  automation/monitoring, production-scale/large-archive RTO/RPO SLA, pgrust
+  self-PITR cadence (gated/experimental; `--mode pgrust` rejected), history
+  shipping/alerting integration, hosted CI/systemd timer firing/x86_64.

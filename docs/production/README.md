@@ -953,3 +953,86 @@ offsite transport, PITR/WAL-archive cadence + RTO/RPO history, HSM/KMS/envelope
 + key rotation/AEAD, WAL/basebackup/globals encryption/offsite, production-
 scale restore timing, central history shipping/alerting, hosted/x86_64 and
 timer execution; scripts/deploy/docs only, no pgrust Rust change needed.
+
+## W185 PITR/WAL-archive cadence verification + recorded PITR RTO/RPO (2026-12-24)
+
+New reusable `scripts/ops/pitr_cadence.sh` adds scheduled PITR/WAL-archive
+cadence verification and recorded PITR drill results (W182 gap: `pitr_drill.sh`
+remained manual). It discovers the newest `pg_basebackup` set under
+`--backup-dir` (plain dir or simple tar `base.tar[.gz]`/`pg_wal.tar`; tar sets
+with tablespace tars rejected closed), verifies `backup_manifest` with official
+`pg_verifybackup -n` (or a built-in JSON/`Manifest-Checksum`/CRC32C/SHA-224/
+256/384/512/extra-file/symlink helper when `pg_verifybackup` is unavailable and
+`python3` exists), parses `backup_label` `START WAL LOCATION`/`START TIME`/
+`START TIMELINE` and manifest `WAL-Ranges`, checks basebackup age/RPO
+(`--max-age-seconds`, default 86400) and archive freshness/RPO
+(`--max-rpo-seconds`, default 86400), and validates one or more read-only WAL
+archive dirs (`--wal-archive-dir`/`--archive-dir`, repeatable): exact 24-hex
+segments, `<8-hex>.history` (timeline >= 2, well-formed parent/LSN lines),
+`<24-hex>[.<8-hex>].backup` labels, ignored `archive_status/`, rejection of
+symlinks/`.partial`/temp/zero/unrecognized/conflicting duplicate entries,
+per-segment `pg_waldump` decode (all by default; `--max-wal-scan` bounded
+sampling always includes newest), per-timeline continuity/gap detection,
+manifest WAL-Ranges start/end segment presence, complete timeline history
+chain 2..max timeline, and archive stats (counts/bytes/oldest-newest
+timestamps/history and backup-label lists/timeline summary/aggregate
+`segments_sha256`). Full mode invokes `pitr_drill.sh --offline --basebackup
+... --wal-archive ...` (new `--offline` real fix: artifact-only native PG18
+drill with no source connection, requires `--basebackup`, keeps `max_*` from
+the backup, and uses `pg_verifybackup -n` so `pg_basebackup -X none` backups
+can restore from an external archive) into a disposable PG18 target on a
+private Unix socket, verifies repeatable `--table`/`--expect-rows`/
+`--expect-checksum`/`--verify-sql` assertions (generic PG18 catalog check when
+none supplied), measures wall-clock `drill.rto_seconds` plus parsed
+`recovery_seconds`, checks disposable temp cleanup, and enforces optional
+`--max-rto-seconds`. Targets `--target-time`/`--target-lsn` (aliases
+`--recovery-target*`; `now` rejected as source-mutating) or latest-archived-WAL
+heuristic (newest segment mtime + 1s) when unspecified; `--verify-only`
+skips the drill; `--check`/`--dry-run` validates and prints the plan without
+work dir/reports/history; `--work-dir`/`--keep-work` control logs/staging.
+Deterministic `pgrust-pitr-cadence-report-v1` JSON, Markdown summary, and
+append-only fsynced `pgrust-pitr-cadence-history-v1` JSONL (mode 0600,
+existing lines preserved incl. missing trailing newline), no secrets/passwords
+accepted or logged; exit 0 PASS, 1 failure, 2 usage. New hardened
+`deploy/backup/pgrust-pitr-verify.service` + `.timer` (daily
+`OnCalendar=*-*-* 03:40:00`, `Persistent=true`, `User=postgres`,
+`ProtectSystem=strict`, `ReadWritePaths=/var/lib/pgrust-backup`,
+`PrivateTmp`, `NoNewPrivileges`, env file/pointer-only, non-secret
+`PITR_CADENCE_*` vars/args in `pgrust-backup.env.example`), docs in
+`docs/runbooks/backup-restore-pitr.md` (§2/§4.6/§5.2/§5.5/§6/§9), and 100-case
+offline `scripts/ops/test_pitr_cadence.sh` (bash 3.2/shellcheck clean) wired
+into `scripts/ci/verify-all.sh --lane script-dry-runs`.
+
+Live validation: disposable `postgres:18 --network none`, non-root `postgres`,
+official PG18.7 on arm64: fresh source cluster with `archive_mode=on` and
+`archive_command='cp %p /work/wal/%f'`, `pg_basebackup -X none` (plain,
+24.2 MB/978 files, manifest SHA-256 `a65e1c5f...fbf3`, start segment
+`000000010000000000000002` at `0/2000028`), marker rows `before_backup`,
+`before_target`, `after_target`, `post_switch_1`, `post_switch_2` with explicit
+early/target timestamps between commits, WAL switches producing a 6-segment
+96 MB contiguous archive plus real `.backup` label; source stopped before
+cadence (offline artifact-only drill). `--check` PASS; `--verify-only` PASS
+(6 segments/100,663,296 bytes, base age 7 s, archive age/RPO 1 s, `pg_waldump`
+6/6, manifest verified by `pg_verifybackup`, history appended); full PITR
+drill to target time PASS with explicit assertions (`public.marker` rows=2,
+`before_backup=1`, `before_target=1`, `after_target=0`, post-switch rows=0;
+RTO 2 s / recovery 2 s; temp clean; history PASS); early-target drill PASS
+(rows=1, only `before_backup`; RTO 2 s / recovery 2 s). 15/15 negatives failed
+closed: stale age/RPO thresholds, tampered basebackup file, missing basebackup
+file, missing manifest, missing WAL gap, zero/truncated/corrupt segments,
+`.partial`, unrecognized archive file, timeline 2 segment without history,
+missing archive dir, unreachable future target (`recovery ended before
+configured recovery target was reached`), wrong early-target assertion, and
+`--target-time now` usage rc=2; original artifacts checksums unchanged,
+history preserved pre-existing line + PASS/FAIL records at mode 0600.
+`systemd-analyze verify` PASS with no warnings in disposable Debian bookworm
+(systemd 252.39) container for all six backup/restore/PITR units; units not
+installed/enabled or timer-fired. Evidence
+`/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w185-pitr-cadence/`
+(`README.md`, `live-run.log`, `live_validation.sh`, `live/`, reports/history/
+archive/basebackup inventories, `systemd-analyze-verify.log`). Remaining gaps:
+external/immutable/object-lock offsite for basebackups/WAL, WAL/basebackup/
+archive encryption/HSM/KMS/key rotation, production-scale/large-archive
+timing and RPO/RTO SLA, pgrust self-PITR cadence (still gated/experimental
+small-scale), history central shipping/alerting integration, hosted CI/systemd
+timer execution, x86_64; scripts/deploy/docs only, no pgrust Rust change.

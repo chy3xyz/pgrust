@@ -1,0 +1,93 @@
+# /etc/systemd/system/pgrust-pitr-verify.service
+#
+# Daily PITR/WAL-archive cadence verification and recorded PITR drill:
+# verifies the newest basebackup set under PITR_CADENCE_BACKUP_DIR
+# (backup_manifest via official pg_verifybackup, backup_label/age/RPO,
+# WAL-Ranges), validates the read-only WAL archive(s) under
+# PITR_CADENCE_WAL_ARCHIVE_DIR (24-hex names/continuity/pg_waldump decode/
+# timeline history/read-only freshness RPO), then runs scripts/ops/
+# pitr_cadence.sh in full mode to restore the newest basebackup + archive into
+# a disposable native PostgreSQL 18 target on a private Unix socket, verify
+# explicit assertions, measure wall-clock PITR RTO, check temp cleanup, and
+# append a JSONL history record.
+#
+# Install from deploy/backup/ (see pgrust-backup.env.example):
+#   install -m 0644 deploy/backup/pgrust-pitr-verify.service /etc/systemd/system/
+#   install -m 0644 deploy/backup/pgrust-pitr-verify.timer /etc/systemd/system/
+#   install -m 0640 -o root -g postgres deploy/backup/pgrust-backup.env.example /etc/pgrust/backup.env
+#   systemctl daemon-reload
+#   systemctl enable --now pgrust-pitr-verify.timer
+#
+# Configure PITR_CADENCE_BACKUP_DIR / PITR_CADENCE_WAL_ARCHIVE_DIR (and optional
+# PITR_CADENCE_ARGS assertions) in /etc/pgrust/backup.env. Environment files
+# hold non-secret paths/options only; no passwords or key material belong here.
+
+[Unit]
+Description=pgrust PITR/WAL-archive cadence verification and recorded PITR drill
+Documentation=file:/opt/pgrust/docs/runbooks/backup-restore-pitr.md
+After=network-online.target local-fs.target
+Wants=network-online.target
+RequiresMountsFor=/var/backups/pgrust /var/lib/pgrust-backup
+
+[Service]
+Type=oneshot
+User=postgres
+Group=postgres
+
+# Non-secret defaults; /etc/pgrust/backup.env overrides them. PITR drill reads
+# only backup artifacts/WAL archive and never connects to the source primary,
+# so no DB password/key is needed, logged, or passed in argv.
+Environment=PG_BIN=/usr/lib/postgresql/18/bin
+Environment=PITR_CADENCE_BACKUP_DIR=/var/backups/pgrust/basebackups
+Environment=PITR_CADENCE_WAL_ARCHIVE_DIR=/var/backups/pgrust/wal-archive
+Environment=PITR_CADENCE_MAX_AGE_SECONDS=90000
+Environment=PITR_CADENCE_MAX_RPO_SECONDS=90000
+Environment=PITR_CADENCE_PORT=55434
+Environment=PITR_CADENCE_TIMEOUT=300
+EnvironmentFile=-/etc/pgrust/backup.env
+
+# StateDirectory creates /var/lib/pgrust-backup (0700) for reports/history.
+StateDirectory=pgrust-backup
+StateDirectoryMode=0700
+WorkingDirectory=/var/lib/pgrust-backup
+UMask=0077
+
+# Backup and WAL archive directories are read-only inputs here. Reports,
+# history, and the disposable PITR work directory (PrivateTmp) are the only
+# writable paths. Explicit assertions can be appended through
+# PITR_CADENCE_ARGS in /etc/pgrust/backup.env; without them verification_mode
+# records a generic PG18 catalog/SQL reachability assertion.
+ExecStart=/opt/pgrust/scripts/ops/pitr_cadence.sh --report-json /var/lib/pgrust-backup/pitr-latest.json --report-markdown /var/lib/pgrust-backup/pitr-latest.md --history-file /var/lib/pgrust-backup/pitr-cadence-history.jsonl $PITR_CADENCE_ARGS
+
+TimeoutStartSec=4h
+Nice=10
+IOSchedulingClass=best-effort
+IOSchedulingPriority=7
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=pgrust-pitr-verify
+
+# Hardening baseline. Keep ReadWritePaths aligned with StateDirectory and
+# backup/archive paths in RequiresMountsFor if you relocate them.
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+ReadWritePaths=/var/lib/pgrust-backup
+NoNewPrivileges=true
+CapabilityBoundingSet=
+AmbientCapabilities=
+RestrictSUIDSGID=true
+RestrictRealtime=true
+LockPersonality=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
+ProtectControlGroups=true
+ProtectClock=true
+ProtectHostname=true
+SystemCallArchitectures=native
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+
+[Install]
+WantedBy=multi-user.target
