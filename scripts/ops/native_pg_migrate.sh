@@ -56,6 +56,30 @@ NO_CHECKSUMS=0
 GLOBALS=0
 METADATA=0
 CONVERT_COLUMNAR=0
+SLOT_MODE=refuse
+SUBSCRIPTION_MODE=refuse
+REPLICATION_PLAN=""
+REPLICATION_PLAN_CANON=""
+TABLESPACE_MAP_OLD=()
+TABLESPACE_MAP_NEW=()
+TABLESPACE_MAP_COUNT=0
+TABLESPACE_DIR_NEW=()
+TABLESPACE_DIR_PATH=()
+TABLESPACE_DIR_COUNT=0
+SRC_TS_NAME=()
+SRC_TS_TOKEN=()
+SRC_TS_OWNER=()
+SRC_TS_OWNER_TOKEN=()
+SRC_TS_COUNT=0
+TS_DIR_CANON=()
+TS_DIR_EXISTS=()
+SRC_DATA_DIR_CANON=""
+SLOTS_PRESENT=0
+SLOTS_COUNT=0
+SLOTS_META=""
+SUBS_PRESENT=0
+SUBS_COUNT=0
+SUBS_MANIFEST_LINES=""
 DRY_RUN=0
 KEEP=0
 
@@ -88,6 +112,7 @@ SOCKET_DIR=""
 SERVER_LOG=""
 SERVER_PID=""
 PARTIAL_FILE=""
+PLAN_PARTIAL=""
 RESTORE_SRC_DBS=()
 RESTORE_TGT_DBS=()
 RESTORE_DUMPS=()
@@ -201,6 +226,54 @@ Target cluster / output:
                             NATIVE_MIGRATE_EXTENSION_DIR). Default: derived
                             from --new-pg-bin/pg_config --sharedir or common
                             prefix/share/postgresql/18/extension layouts.
+  --tablespace-map OLD=NEW  Repeatable. Explicitly map a source non-default
+                            tablespace (pg_tablespace.oid >= 16384) to a NEW
+                            target tablespace name; every source non-default
+                            tablespace must be mapped exactly once with a unique
+                            target name (duplicates/unknown/conflicting maps
+                            are refused). Requires --tablespace-dir NEW=DIR for
+                            each target. Without any --tablespace-map, source
+                            non-default tablespaces remain refused before any
+                            dump/target write. With mappings, source DDL is
+                            rewritten to target tablespace names, target
+                            tablespaces are created on the fresh target and
+                            relation/index/partition/database placement and
+                            tablespace owners are verified.
+  --tablespace-dir NEW=DIR  Repeatable. Absolute canonical directory for
+                            creating target tablespace NEW on the fresh target
+                            cluster. DIR must not contain symlink components,
+                            must be owned by the current user, must have no
+                            group/other write permission (owner rwx required),
+                            and must be empty or not yet exist (script creates
+                            it mode 0700); non-empty/unsafe dirs and overlaps
+                            with source/target data directories are refused
+                            before dump/target writes. With --globals the
+                            globals dump uses pg_dumpall --roles-only and
+                            target tablespaces are created by this script (source
+                            tablespace paths are never reused).
+  --slot-mode refuse|manifest
+                            Handling for source replication slots (default
+                            refuse: fail closed before writes with names and
+                            remediation). manifest records full non-secret slot
+                            metadata (name, type, database, plugin, temporary,
+                            active, restart_lsn, confirmed_flush_lsn) into
+                            --replication-plan (mode 0600) and proceeds; slots
+                            are NOT copied to the target and must be recreated
+                            manually after cutover (LSN state resets; active
+                            slots/subscribers must stop and resync).
+  --subscription-mode refuse|manifest
+                            Handling for source subscriptions (default refuse).
+                            manifest records subscription name/database/owner/
+                            enabled/active/slotname/publications/binary/stream
+                            into --replication-plan with conninfo REDACTED
+                            (never stored/logged); subscriptions are NOT copied
+                            to the target and must be recreated manually with
+                            credentials from a secure source after cutover.
+  --replication-plan FILE   Required when either manifest mode is selected;
+                            must be a new (never overwritten), non-symlink file
+                            whose parent exists (or is --dump-dir, created with
+                            the dump). Written atomically mode 0600; contains no
+                            passwords/conninfo. Not created during --dry-run.
   --compress SPEC           Passed to pg_dump --compress (e.g. gzip:6, zstd:3).
   --checksum-row-limit N    Skip table checksums above N rows (default 0 = all
                             tables). Row counts are always verified.
@@ -248,16 +321,23 @@ Prerequisites and gaps (read before production use):
     extension control default_version (reported as an extension upgrade).
   - Non-default source tablespaces (pg_tablespace.oid >= 16384), replication
     slots (pg_replication_slots) and subscriptions (pg_subscription) are
-    detected before any dump/target creation and refused with remediation
-    (never silently dropped). Publications are included by pg_dump and
-    verified with --metadata. Cross-database snapshot consistency is not
-    provided; quiesce writes or take a maintenance window.
-  - Default restore runs with --no-owner --no-privileges --no-tablespaces (or
-    the equivalent plain-SQL pg_restore flags); database-level owners/ACLs/
-    comments/settings are NOT migrated unless --metadata (requires --globals)
-    is passed. Without --metadata roles/globals require --globals or separate
-    pg_dumpall handling. User tablespaces/slots/subscriptions remain manual
-    even with --metadata/--globals.
+    detected before any dump/target creation. By default they are refused with
+    remediation (never silently dropped). Tablespaces can be explicitly mapped
+    with --tablespace-map/--tablespace-dir; slots/subscriptions can be recorded
+    into a mode-0600 non-secret manual recreate plan with
+    --slot-mode/--subscription-mode manifest + --replication-plan (they are
+    never auto-copied; slot LSN state resets and subscribers must resync).
+    Publications are included by pg_dump and verified with --metadata.
+    Cross-database snapshot consistency is not provided (per-database dumps use
+    separate snapshots); quiesce writes or take a maintenance window.
+  - Default restore runs with --no-owner --no-privileges --no-tablespaces;
+    database-level owners/ACLs/comments/settings are NOT migrated unless
+    --metadata (requires --globals) is passed. Without --metadata roles/globals
+    require --globals or separate pg_dumpall handling. With explicit tablespace
+    mappings restore uses plain-SQL tablespace rewrite (never --no-tablespaces)
+    and verifies placement/owners; slots/subscriptions are never auto-copied
+    (only optional manual-recreate plan via manifest modes). Cross-database
+    snapshot consistency remains manual.
   - The temporary target uses trust auth on a private Unix socket and is
     stopped before exit. It does NOT switch over traffic, install production
     config, stop the old server, or delete old data. New data directory and
@@ -326,6 +406,143 @@ quote_table_sql() {
             printf '"%s"' "$table"
             ;;
     esac
+}
+
+
+is_valid_tablespace_name() {
+    local re='^[A-Za-z_][A-Za-z0-9_]*$'
+    [[ "$1" =~ $re ]] || return 1
+    [ "$1" != "pg_default" ] && [ "$1" != "pg_global" ]
+}
+
+add_tablespace_map() {
+    local spec=$1 old new i=0
+    case "$spec" in
+        *=*) ;;
+        *) usage_error "--tablespace-map expects OLD=NEW: '$spec'" ;;
+    esac
+    old=${spec%%=*}
+    new=${spec#*=}
+    case "$new" in
+        *=*) usage_error "--tablespace-map expects exactly one '=' (OLD=NEW): '$spec'" ;;
+    esac
+    if ! is_valid_tablespace_name "$old"; then
+        usage_error "invalid --tablespace-map source tablespace name '$old' (expected simple identifier, not pg_default/pg_global)"
+    fi
+    if ! is_valid_tablespace_name "$new"; then
+        usage_error "invalid --tablespace-map target tablespace name '$new' (expected simple identifier, not pg_default/pg_global)"
+    fi
+    i=0
+    while [ "$i" -lt "$TABLESPACE_MAP_COUNT" ]; do
+        if [ "${TABLESPACE_MAP_OLD[$i]}" = "$old" ]; then
+            usage_error "duplicate --tablespace-map source tablespace '$old' (conflicting/ambiguous mapping)"
+        fi
+        if [ "${TABLESPACE_MAP_NEW[$i]}" = "$new" ]; then
+            usage_error "duplicate --tablespace-map target tablespace '$new' (conflicting/ambiguous mapping)"
+        fi
+        i=$((i + 1))
+    done
+    TABLESPACE_MAP_OLD[TABLESPACE_MAP_COUNT]=$old
+    TABLESPACE_MAP_NEW[TABLESPACE_MAP_COUNT]=$new
+    TABLESPACE_MAP_COUNT=$((TABLESPACE_MAP_COUNT + 1))
+}
+
+add_tablespace_dir() {
+    local spec=$1 new dir i=0
+    case "$spec" in
+        *=*) ;;
+        *) usage_error "--tablespace-dir expects NEW=ABSOLUTE_DIR: '$spec'" ;;
+    esac
+    new=${spec%%=*}
+    dir=${spec#*=}
+    if ! is_valid_tablespace_name "$new"; then
+        usage_error "invalid --tablespace-dir target tablespace name '$new' (expected simple identifier, not pg_default/pg_global)"
+    fi
+    if [ -z "$dir" ]; then
+        usage_error "--tablespace-dir target directory must not be empty: '$spec'"
+    fi
+    case "$dir" in
+        /*) ;;
+        *) usage_error "--tablespace-dir path must be an absolute path: '$dir'" ;;
+    esac
+    i=0
+    while [ "$i" -lt "$TABLESPACE_DIR_COUNT" ]; do
+        if [ "${TABLESPACE_DIR_NEW[$i]}" = "$new" ]; then
+            usage_error "duplicate --tablespace-dir for target tablespace '$new'"
+        fi
+        if [ "${TABLESPACE_DIR_PATH[$i]}" = "$dir" ]; then
+            usage_error "duplicate --tablespace-dir path '$dir'"
+        fi
+        i=$((i + 1))
+    done
+    TABLESPACE_DIR_NEW[TABLESPACE_DIR_COUNT]=$new
+    TABLESPACE_DIR_PATH[TABLESPACE_DIR_COUNT]=$dir
+    TABLESPACE_DIR_COUNT=$((TABLESPACE_DIR_COUNT + 1))
+}
+
+has_symlink_component() {
+    local p=$1 rest prefix="" part
+    case "$p" in
+        /*) ;;
+        *) return 1 ;;
+    esac
+    rest=${p#/}
+    while [ -n "$rest" ]; do
+        part=${rest%%/*}
+        if [ "$part" = "$rest" ]; then
+            rest=""
+        else
+            rest=${rest#*/}
+        fi
+        [ -n "$part" ] || continue
+        prefix="$prefix/$part"
+        if [ -L "$prefix" ]; then
+            return 0
+        fi
+    done
+    return 1
+}
+
+path_mode() {
+    local p=$1
+    stat -c '%a' "$p" 2>/dev/null || stat -f '%Lp' "$p" 2>/dev/null
+}
+
+paths_overlap() {
+    local a=${1%/} b=${2%/}
+    [ -n "$a" ] && [ -n "$b" ] || return 1
+    case "$a/" in
+        "$b/"*) return 0 ;;
+    esac
+    case "$b/" in
+        "$a/"*) return 0 ;;
+    esac
+    return 1
+}
+
+map_tablespace_name() {
+    local name=$1 i=0
+    while [ "$i" -lt "$TABLESPACE_MAP_COUNT" ]; do
+        if [ "${TABLESPACE_MAP_OLD[$i]}" = "$name" ]; then
+            printf '%s\n' "${TABLESPACE_MAP_NEW[$i]}"
+            return 0
+        fi
+        i=$((i + 1))
+    done
+    printf '%s\n' "$name"
+    return 0
+}
+
+find_tablespace_dir_index() {
+    local new=$1 i=0
+    while [ "$i" -lt "$TABLESPACE_DIR_COUNT" ]; do
+        if [ "${TABLESPACE_DIR_NEW[$i]}" = "$new" ]; then
+            printf '%s\n' "$i"
+            return 0
+        fi
+        i=$((i + 1))
+    done
+    return 1
 }
 
 add_db() {
@@ -476,6 +693,51 @@ while [ $# -gt 0 ]; do
             METADATA=1
             shift
             ;;
+        --tablespace-map)
+            need_value "$1" "$#"
+            add_tablespace_map "$2"
+            shift 2
+            ;;
+        --tablespace-map=*)
+            add_tablespace_map "${1#*=}"
+            shift
+            ;;
+        --tablespace-dir)
+            need_value "$1" "$#"
+            add_tablespace_dir "$2"
+            shift 2
+            ;;
+        --tablespace-dir=*)
+            add_tablespace_dir "${1#*=}"
+            shift
+            ;;
+        --slot-mode)
+            need_value "$1" "$#"
+            SLOT_MODE=$2
+            shift 2
+            ;;
+        --slot-mode=*)
+            SLOT_MODE=${1#*=}
+            shift
+            ;;
+        --subscription-mode)
+            need_value "$1" "$#"
+            SUBSCRIPTION_MODE=$2
+            shift 2
+            ;;
+        --subscription-mode=*)
+            SUBSCRIPTION_MODE=${1#*=}
+            shift
+            ;;
+        --replication-plan)
+            need_value "$1" "$#"
+            REPLICATION_PLAN=$2
+            shift 2
+            ;;
+        --replication-plan=*)
+            REPLICATION_PLAN=${1#*=}
+            shift
+            ;;
         --convert-columnar-to-heap)
             CONVERT_COLUMNAR=1
             shift
@@ -613,6 +875,48 @@ if [ -n "$PASSWORD_FILE" ]; then
 fi
 if [ "$METADATA" -eq 1 ] && [ "$GLOBALS" -eq 0 ]; then
     usage_error "--metadata requires --globals (roles must be restored before database/object owners and ACLs)"
+fi
+case "$SLOT_MODE" in
+    refuse|manifest) ;;
+    *) usage_error "--slot-mode must be refuse or manifest (got '$SLOT_MODE')" ;;
+esac
+case "$SUBSCRIPTION_MODE" in
+    refuse|manifest) ;;
+    *) usage_error "--subscription-mode must be refuse or manifest (got '$SUBSCRIPTION_MODE')" ;;
+esac
+if [ "$SLOT_MODE" = "manifest" ] || [ "$SUBSCRIPTION_MODE" = "manifest" ]; then
+    [ -n "$REPLICATION_PLAN" ] || usage_error "--slot-mode manifest/--subscription-mode manifest requires --replication-plan FILE"
+else
+    if [ -n "$REPLICATION_PLAN" ]; then
+        usage_error "--replication-plan requires --slot-mode manifest or --subscription-mode manifest"
+    fi
+fi
+if [ "$TABLESPACE_DIR_COUNT" -gt 0 ] && [ "$TABLESPACE_MAP_COUNT" -eq 0 ]; then
+    usage_error "--tablespace-dir requires --tablespace-map OLD=NEW"
+fi
+if [ "$TABLESPACE_MAP_COUNT" -gt 0 ]; then
+    i=0
+    while [ "$i" -lt "$TABLESPACE_MAP_COUNT" ]; do
+        if ! find_tablespace_dir_index "${TABLESPACE_MAP_NEW[$i]}" >/dev/null 2>&1; then
+            usage_error "--tablespace-map target '${TABLESPACE_MAP_NEW[$i]}' requires --tablespace-dir ${TABLESPACE_MAP_NEW[$i]}=ABSOLUTE_DIR (create target tablespace on the fresh target cluster)"
+        fi
+        i=$((i + 1))
+    done
+    i=0
+    while [ "$i" -lt "$TABLESPACE_DIR_COUNT" ]; do
+        found=0
+        j=0
+        while [ "$j" -lt "$TABLESPACE_MAP_COUNT" ]; do
+            if [ "${TABLESPACE_MAP_NEW[$j]}" = "${TABLESPACE_DIR_NEW[$i]}" ]; then
+                found=1
+            fi
+            j=$((j + 1))
+        done
+        if [ "$found" -ne 1 ]; then
+            usage_error "--tablespace-dir target '${TABLESPACE_DIR_NEW[$i]}' is not referenced by any --tablespace-map OLD=NEW"
+        fi
+        i=$((i + 1))
+    done
 fi
 
 if [ "$(id -u)" -eq 0 ]; then
@@ -842,6 +1146,151 @@ if [ -d "$DUMP_DIR_CANON" ] && [ ! -w "$DUMP_DIR_CANON" ]; then
     die "--dump-dir is not writable: $DUMP_DIR_CANON"
 fi
 
+if [ -n "$REPLICATION_PLAN" ]; then
+    plan_raw=$REPLICATION_PLAN
+    case "$plan_raw" in
+        /*) ;;
+        *) plan_raw="$(pwd -P)/$plan_raw" ;;
+    esac
+    case "/$plan_raw/" in
+        *"/../"*|*"/./"*) die "--replication-plan path must not contain '.' or '..' components: $REPLICATION_PLAN" ;;
+    esac
+    case "$plan_raw" in
+        *"//"*) die "--replication-plan path must not contain empty '//' components: $REPLICATION_PLAN" ;;
+        */) die "--replication-plan must be a file path, not a directory: $REPLICATION_PLAN" ;;
+    esac
+    plan_parent=$(dirname "$plan_raw")
+    plan_base=$(basename "$plan_raw")
+    if [ -z "$plan_base" ] || [ "$plan_base" = "." ] || [ "$plan_base" = ".." ]; then
+        die "invalid --replication-plan file name: $REPLICATION_PLAN"
+    fi
+    if [ -L "$plan_raw" ]; then
+        die "refusing symlink --replication-plan path: $plan_raw"
+    fi
+    if [ -e "$plan_raw" ]; then
+        die "refusing existing --replication-plan path (never overwrite): $plan_raw"
+    fi
+    if has_symlink_component "$plan_parent"; then
+        die "--replication-plan parent path contains a symlink component: $plan_parent"
+    fi
+    if [ -d "$plan_parent" ]; then
+        if [ ! -w "$plan_parent" ]; then
+            die "--replication-plan parent directory is not writable: $plan_parent"
+        fi
+        plan_parent_canon=$(cd "$plan_parent" && pwd -P)
+    else
+        if ! plan_parent_missing_canon=$(resolve_dir_allow_missing "$plan_parent" 2>/dev/null); then
+            die "--replication-plan parent directory does not exist: $plan_parent (create it first)"
+        fi
+        if [ "$plan_parent_missing_canon" != "$DUMP_DIR_CANON" ]; then
+            die "--replication-plan parent directory does not exist: $plan_parent (only --dump-dir may be created with the plan)"
+        fi
+        plan_parent_canon=$plan_parent_missing_canon
+    fi
+    REPLICATION_PLAN_CANON="${plan_parent_canon%/}/$plan_base"
+    if [ -L "$REPLICATION_PLAN_CANON" ] || [ -e "$REPLICATION_PLAN_CANON" ]; then
+        die "refusing existing or symlink --replication-plan path (never overwrite): $REPLICATION_PLAN_CANON"
+    fi
+    case "$REPLICATION_PLAN_CANON/" in
+        "$NEW_DATADIR_CANON/"*) die "--replication-plan path must not be inside --new-datadir: $REPLICATION_PLAN_CANON" ;;
+    esac
+fi
+
+
+validate_target_tablespace_directories() {
+    local i=0 k=0 new j dir parent base canon exists mode last3 m overlap_path
+    TS_DIR_CANON=()
+    TS_DIR_EXISTS=()
+    while [ "$i" -lt "$TABLESPACE_MAP_COUNT" ]; do
+        new=${TABLESPACE_MAP_NEW[$i]}
+        if ! j=$(find_tablespace_dir_index "$new"); then
+            die "missing --tablespace-dir for mapped target tablespace '$new'"
+        fi
+        dir=${TABLESPACE_DIR_PATH[$j]}
+        case "$dir" in
+            */) die "--tablespace-dir path must not end with '/': $dir" ;;
+        esac
+        case "/$dir/" in
+            *"/../"*|*"/./"*) die "--tablespace-dir path must not contain '.' or '..' components: $dir" ;;
+        esac
+        case "$dir" in
+            *"//"*) die "--tablespace-dir path must not contain empty '//' components: $dir" ;;
+            *"'"*|*"\\"*) die "--tablespace-dir path contains unsupported quote/backslash characters: $dir" ;;
+        esac
+        if [ "$dir" = "/" ]; then
+            die "refusing dangerous --tablespace-dir path: /"
+        fi
+        if has_symlink_component "$dir"; then
+            die "refusing --tablespace-dir path with a symlink component: $dir (pass a canonical real path)"
+        fi
+        if [ -e "$dir" ]; then
+            [ -d "$dir" ] || die "--tablespace-dir exists but is not a directory: $dir"
+            if [ ! -O "$dir" ]; then
+                die "--tablespace-dir is not owned by the current user (service account): $dir"
+            fi
+            if ! mode=$(path_mode "$dir") || [ -z "$mode" ]; then
+                die "cannot determine permissions of --tablespace-dir: $dir"
+            fi
+            case "$mode" in
+                *[!0-7]*) die "unexpected permission mode '$mode' for --tablespace-dir: $dir" ;;
+            esac
+            last3=${mode: -3}
+            m=$((10#$last3))
+            if [ $(( (m / 100) % 10 & 7 )) -ne 7 ]; then
+                die "unsafe permissions on --tablespace-dir (owner rwx required, mode=$last3): $dir"
+            fi
+            if [ $(( (m / 10) % 10 & 2 )) -ne 0 ] || [ $(( m % 10 & 2 )) -ne 0 ]; then
+                die "unsafe permissions on --tablespace-dir (group/other writable, mode=$last3): $dir"
+            fi
+            if [ -n "$(ls -A -- "$dir" 2>/dev/null)" ]; then
+                die "refusing non-empty target tablespace directory: $dir"
+            fi
+            canon=$(cd "$dir" && pwd -P)
+            exists=1
+        else
+            parent=$(dirname "$dir")
+            base=$(basename "$dir")
+            if [ -z "$base" ] || [ "$base" = "." ] || [ "$base" = ".." ]; then
+                die "invalid --tablespace-dir path: $dir"
+            fi
+            if [ ! -d "$parent" ]; then
+                die "--tablespace-dir parent directory does not exist (create it first): $parent"
+            fi
+            if [ "$parent" != "/" ] && has_symlink_component "$parent"; then
+                die "--tablespace-dir parent path contains a symlink component: $parent"
+            fi
+            if [ ! -w "$parent" ]; then
+                die "--tablespace-dir parent directory is not writable: $parent"
+            fi
+            canon="$(cd "$parent" && pwd -P)/$base"
+            exists=0
+        fi
+        if [ "$canon" = "/" ] || { [ -n "${HOME:-}" ] && [ "$canon" = "$HOME" ]; }; then
+            die "refusing dangerous target tablespace directory: $canon"
+        fi
+        overlap_path=$canon
+        if paths_overlap "$overlap_path" "$NEW_DATADIR_CANON"; then
+            die "refusing --tablespace-dir $canon: overlaps --new-datadir $NEW_DATADIR_CANON"
+        fi
+        if [ -n "${OLD_DATADIR_GUARD:-}" ] && paths_overlap "$overlap_path" "$OLD_DATADIR_GUARD"; then
+            die "refusing --tablespace-dir $canon: overlaps old/source data directory $OLD_DATADIR_GUARD"
+        fi
+        if [ -n "${SRC_DATA_DIR_CANON:-}" ] && paths_overlap "$overlap_path" "$SRC_DATA_DIR_CANON"; then
+            die "refusing --tablespace-dir $canon: overlaps connected source data_directory $SRC_DATA_DIR_CANON"
+        fi
+        k=0
+        while [ "$k" -lt "$i" ]; do
+            if paths_overlap "$canon" "${TS_DIR_CANON[$k]}"; then
+                die "refusing --tablespace-dir $canon: overlaps another target tablespace directory ${TS_DIR_CANON[$k]}"
+            fi
+            k=$((k + 1))
+        done
+        TS_DIR_CANON[i]=$canon
+        TS_DIR_EXISTS[i]=$exists
+        i=$((i + 1))
+    done
+}
+
 # --- Source connection and validation ---------------------------------------
 
 if [ -n "$HOST" ]; then
@@ -910,28 +1359,129 @@ if [ "$SOURCE_FLAVOR" != "pgrust" ]; then
     warn "source version() does not identify as pgrust (flavor=$SOURCE_FLAVOR): $SOURCE_VERSION_BANNER; proceeding for PostgreSQL 18 compatible source"
 fi
 
+# --- Connected source data_directory guard + tablespace/slot policy --------
+
+SRC_DATA_DIR_CANON=""
+if src_data_dir=$(source_psql "${DBS[0]}" -c "SHOW data_directory" 2>/dev/null); then
+    src_data_dir=$(printf '%s' "$src_data_dir" | tr -d '\r\n')
+    if [ -n "$src_data_dir" ] && [ -d "$src_data_dir" ]; then
+        SRC_DATA_DIR_CANON=$(cd "$src_data_dir" && pwd -P)
+        case "$NEW_DATADIR_CANON/" in
+            "$SRC_DATA_DIR_CANON/"*)
+                die "refusing: --new-datadir ($NEW_DATADIR_CANON) overlaps the connected source server's data_directory ($SRC_DATA_DIR_CANON)"
+                ;;
+        esac
+    elif [ "$src_data_dir" = "$NEW_DATADIR_CANON" ]; then
+        die "refusing: --new-datadir is the connected source server's data_directory: $src_data_dir"
+    fi
+fi
+
 # Fail closed before any dump/target creation on source features that a
 # per-database logical dump cannot faithfully carry.
-if ! tablespaces_out=$(source_psql "${DBS[0]}" -c "SELECT spcname FROM pg_tablespace WHERE oid >= 16384 ORDER BY 1" 2>&1); then
-    die "could not check source tablespaces for database '${DBS[0]}': $(first_line "$tablespaces_out")"
+if ! tablespaces_raw=$(source_psql "${DBS[0]}" -c "SELECT spcname || '|' || quote_ident(spcname) || '|' || pg_get_userbyid(spcowner) || '|' || quote_ident(pg_get_userbyid(spcowner)) FROM pg_tablespace WHERE oid >= 16384 ORDER BY 1" 2>&1); then
+    die "could not check source tablespaces for database '${DBS[0]}': $(first_line "$tablespaces_raw")"
 fi
-tablespaces_out=$(printf '%s\n' "$tablespaces_out" | sed '/^[[:space:]]*$/d')
-if [ -n "$tablespaces_out" ]; then
-    die "refusing migration: source uses non-default tablespace(s): $(printf '%s' "$tablespaces_out" | tr '\n' ' '); per-database dumps use --no-tablespaces and would silently lose tablespace placement. Move objects to pg_default or migrate tablespace placement manually with matching target paths, then rerun; no dump or target was created"
+tablespaces_raw=$(printf '%s\n' "$tablespaces_raw" | sed '/^[[:space:]]*$/d')
+tablespace_names=$(printf '%s\n' "$tablespaces_raw" | awk -F'|' 'NF { printf "%s%s", (n++ ? " " : ""), $1 }')
+if [ "$TABLESPACE_MAP_COUNT" -eq 0 ]; then
+    if [ -n "$tablespace_names" ]; then
+        die "refusing migration: source uses non-default tablespace(s): $tablespace_names; per-database dumps use --no-tablespaces and would silently lose tablespace placement. Move objects to pg_default, or rerun with --tablespace-map OLD=NEW --tablespace-dir NEW=/absolute/empty/dir for every source tablespace (target tablespaces are created on the fresh target and placement is verified); no dump or target was created"
+    fi
+else
+    if [ -z "$tablespace_names" ]; then
+        die "refusing migration: --tablespace-map/--tablespace-dir were supplied but source has no non-default tablespaces (pg_tablespace.oid >= 16384); remove those options; no dump or target was created"
+    fi
+    SRC_TS_COUNT=0
+    SRC_TS_NAME=()
+    SRC_TS_TOKEN=()
+    SRC_TS_OWNER=()
+    SRC_TS_OWNER_TOKEN=()
+    while IFS= read -r ts_row; do
+        [ -n "$ts_row" ] || continue
+        IFS='|' read -r ts_name ts_token ts_owner ts_owner_token <<EOF
+$ts_row
+EOF
+        ts_token=${ts_token:-$ts_name}
+        ts_owner=${ts_owner:-$SUPERUSER}
+        ts_owner_token=${ts_owner_token:-$ts_owner}
+        if ! is_valid_tablespace_name "$ts_name"; then
+            die "refusing migration: source tablespace name '$ts_name' is not a simple SQL identifier ([A-Za-z_][A-Za-z0-9_]*) and cannot be mapped/rewritten safely; rename the tablespace or move objects to pg_default; no dump or target was created"
+        fi
+        SRC_TS_NAME[SRC_TS_COUNT]=$ts_name
+        SRC_TS_TOKEN[SRC_TS_COUNT]=$ts_token
+        SRC_TS_OWNER[SRC_TS_COUNT]=$ts_owner
+        SRC_TS_OWNER_TOKEN[SRC_TS_COUNT]=$ts_owner_token
+        SRC_TS_COUNT=$((SRC_TS_COUNT + 1))
+    done <<EOF
+$tablespaces_raw
+EOF
+    i=0
+    while [ "$i" -lt "$SRC_TS_COUNT" ]; do
+        src_ts=${SRC_TS_NAME[$i]}
+        found=0
+        j=0
+        while [ "$j" -lt "$TABLESPACE_MAP_COUNT" ]; do
+            if [ "${TABLESPACE_MAP_OLD[$j]}" = "$src_ts" ]; then
+                found=1
+            fi
+            j=$((j + 1))
+        done
+        if [ "$found" -ne 1 ]; then
+            die "refusing migration: source non-default tablespace '$src_ts' is not mapped; pass --tablespace-map $src_ts=NEW --tablespace-dir NEW=/absolute/empty/dir (source tablespaces: $tablespace_names); no dump or target was created"
+        fi
+        i=$((i + 1))
+    done
+    j=0
+    while [ "$j" -lt "$TABLESPACE_MAP_COUNT" ]; do
+        old_ts=${TABLESPACE_MAP_OLD[$j]}
+        found=0
+        i=0
+        while [ "$i" -lt "$SRC_TS_COUNT" ]; do
+            if [ "${SRC_TS_NAME[$i]}" = "$old_ts" ]; then
+                found=1
+            fi
+            i=$((i + 1))
+        done
+        if [ "$found" -ne 1 ]; then
+            die "refusing migration: --tablespace-map source tablespace '$old_ts' does not exist on source (source non-default tablespaces: $tablespace_names); no dump or target was created"
+        fi
+        j=$((j + 1))
+    done
+    if [ "$GLOBALS" -eq 0 ]; then
+        i=0
+        while [ "$i" -lt "$SRC_TS_COUNT" ]; do
+            if [ "${SRC_TS_OWNER[$i]}" != "$SUPERUSER" ]; then
+                die "refusing migration: source tablespace '${SRC_TS_NAME[$i]}' is owned by role '${SRC_TS_OWNER[$i]}' but --globals was not given so target bootstrap superuser '$SUPERUSER' cannot own it without changing ownership; rerun with --globals (restores roles) or transfer tablespace ownership before migration; no dump or target was created"
+            fi
+            i=$((i + 1))
+        done
+    fi
+    validate_target_tablespace_directories
 fi
-if ! slots_out=$(source_psql "${DBS[0]}" -c "SELECT slot_name || '|' || slot_type || '|' || coalesce(database, '') FROM pg_replication_slots ORDER BY 1" 2>&1); then
-    die "could not check source replication slots for database '${DBS[0]}': $(first_line "$slots_out")"
+SLOT_META_SQL="SELECT slot_name || '|' || slot_type || '|' || coalesce(database, '') || '|' || coalesce(plugin, '') || '|' || temporary::text || '|' || active::text || '|' || coalesce(restart_lsn::text, '') || '|' || coalesce(confirmed_flush_lsn::text, '') FROM pg_replication_slots ORDER BY 1"
+if ! slots_meta_raw=$(source_psql "${DBS[0]}" -c "$SLOT_META_SQL" 2>&1); then
+    die "could not check source replication slots for database '${DBS[0]}': $(first_line "$slots_meta_raw")"
 fi
-slots_out=$(printf '%s\n' "$slots_out" | sed '/^[[:space:]]*$/d')
-if [ -n "$slots_out" ]; then
-    die "refusing migration: source has replication slot(s): $(printf '%s' "$slots_out" | tr '\n' ' '); slots are cluster-global and not included in per-database dumps. Recreate them manually after cutover (or drop obsolete slots), then rerun; no dump or target was created"
+SLOTS_META=$(printf '%s\n' "$slots_meta_raw" | sed '/^[[:space:]]*$/d')
+SLOTS_PRESENT=0
+SLOTS_COUNT=0
+if [ -n "$SLOTS_META" ]; then
+    slots_summary=$(printf '%s\n' "$SLOTS_META" | awk -F'|' '{ printf "%s%s", (n++ ? " " : ""), $1 "|" $2 "|" $3 }')
+    if [ "$SLOT_MODE" = "refuse" ]; then
+        die "refusing migration: source has replication slot(s): $slots_summary; slots are cluster-global and not included in per-database dumps. Recreate them manually after cutover (or drop obsolete slots), then rerun, or pass --slot-mode manifest --replication-plan FILE to write a mode-0600 manual recreate plan (slot LSN state resets and subscribers must resync); no dump or target was created"
+    fi
+    SLOTS_PRESENT=1
+    SLOTS_COUNT=$(printf '%s\n' "$SLOTS_META" | awk 'NF { n++ } END { print n + 0 }')
 fi
+SUBS_META_SQL="SELECT s.subname || '|' || pg_get_userbyid(s.subowner) || '|' || s.subenabled::text || '|' || coalesce((SELECT bool_or(ps.pid IS NOT NULL)::text FROM pg_stat_subscription ps WHERE ps.subname = s.subname), 'false') || '|' || coalesce(s.subslotname, '') || '|' || coalesce(array_to_string(s.subpublications, ','), '') || '|' || s.subbinary::text || '|' || s.substream::text || '|' || 'REDACTED' FROM pg_subscription s WHERE s.subdbid = (SELECT oid FROM pg_database WHERE datname = current_database()) ORDER BY 1"
 
 TABLES_SQL="SELECT quote_ident(n.nspname) || '.' || quote_ident(c.relname) FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE c.relkind IN ('r','p') AND NOT c.relispartition AND n.nspname <> 'information_schema' AND n.nspname NOT LIKE 'pg_%' ORDER BY 1"
 TABLES_AM_SQL="SELECT quote_ident(n.nspname) || '.' || quote_ident(c.relname) || '|' || am.amname FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace JOIN pg_am am ON am.oid = c.relam WHERE c.relkind IN ('r','p') AND NOT c.relispartition AND n.nspname <> 'information_schema' AND n.nspname NOT LIKE 'pg_%' ORDER BY 1"
 COLUMNAR_SQL="SELECT quote_ident(n.nspname) || '.' || quote_ident(c.relname) || '|' || coalesce(array_to_string(c.reloptions, ','), '') || '|' || c.relkind::text FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace JOIN pg_am am ON am.oid = c.relam WHERE c.relkind IN ('r','p') AND am.amname = 'pgrcolumnar' AND n.nspname <> 'information_schema' AND n.nspname NOT LIKE 'pg_%' ORDER BY 1"
 COLUMNAR_NAMES_SQL="SELECT quote_ident(n.nspname) || '.' || quote_ident(c.relname) FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace JOIN pg_am am ON am.oid = c.relam WHERE c.relkind IN ('r','p') AND am.amname = 'pgrcolumnar' AND n.nspname <> 'information_schema' AND n.nspname NOT LIKE 'pg_%' ORDER BY 1"
 EXT_SQL="SELECT extname || '|' || extversion FROM pg_extension ORDER BY extname"
+PLACEMENTS_SQL="SELECT n.nspname || '.' || c.relname || '|' || c.relkind::text || '|' || CASE WHEN c.reltablespace = 0 THEN (SELECT t.spcname FROM pg_database d JOIN pg_tablespace t ON t.oid = d.dattablespace WHERE d.datname = current_database()) ELSE (SELECT spcname FROM pg_tablespace WHERE oid = c.reltablespace) END FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname NOT LIKE 'pg_%' AND n.nspname <> 'information_schema' AND c.relkind IN ('r','p','v','m','S','f','i','I','c') ORDER BY 1"
+TARGET_TABLESPACES_SQL="SELECT spcname || '|' || pg_get_userbyid(spcowner) FROM pg_tablespace WHERE oid >= 16384 ORDER BY 1"
 VIEWS_SQL="SELECT quote_ident(n.nspname) || '.' || quote_ident(c.relname) FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE c.relkind = 'v' AND n.nspname <> 'information_schema' AND n.nspname NOT LIKE 'pg_%' ORDER BY 1"
 SEQUENCES_SQL="SELECT quote_ident(n.nspname) || '.' || quote_ident(c.relname) FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE c.relkind = 'S' AND n.nspname <> 'information_schema' AND n.nspname NOT LIKE 'pg_%' ORDER BY 1"
 INDEXES_SQL="SELECT schemaname || '.' || indexname || '|' || tablename FROM pg_indexes WHERE schemaname NOT IN ('pg_catalog','information_schema','pg_toast') ORDER BY 1"
@@ -955,12 +1505,29 @@ while [ "$i" -lt "$DB_COUNT" ]; do
     if [ "$db_enc" != "UTF8" ]; then
         die "refusing non-UTF8 source database '$db' (encoding='${db_enc:-unknown}'); native target is initialized UTF8 and pgrust v0.4 accepts UTF8 only; convert the source to UTF8 first"
     fi
-    if ! subs_out=$(source_psql "$db" -c "SELECT subname FROM pg_subscription ORDER BY 1" 2>&1); then
-        die "could not check source subscriptions in database '$db': $(first_line "$subs_out")"
+    if ! subs_raw=$(source_psql "$db" -c "$SUBS_META_SQL" 2>&1); then
+        die "could not check source subscriptions in database '$db': $(first_line "$subs_raw")"
     fi
-    subs_out=$(printf '%s\n' "$subs_out" | sed '/^[[:space:]]*$/d')
-    if [ -n "$subs_out" ]; then
-        die "refusing migration: source database '$db' has subscription(s): $(printf '%s' "$subs_out" | tr '\n' ' '); subscriptions (and their credentials) are not included in per-database dumps. Recreate them manually after cutover, then rerun; no dump or target was created"
+    subs_raw=$(printf '%s\n' "$subs_raw" | sed '/^[[:space:]]*$/d')
+    if [ -n "$subs_raw" ]; then
+        subs_names=$(printf '%s\n' "$subs_raw" | awk -F'|' '{ printf "%s%s", (n++ ? " " : ""), $1 }')
+        if [ "$SUBSCRIPTION_MODE" = "refuse" ]; then
+            die "refusing migration: source database '$db' has subscription(s): $subs_names; subscriptions (and their credentials) are not included in per-database dumps. Recreate them manually after cutover, then rerun, or pass --subscription-mode manifest --replication-plan FILE to write a mode-0600 manual recreate plan (conninfo redacted; subscriptions are not auto-created); no dump or target was created"
+        fi
+        SUBS_PRESENT=1
+        subs_db_count=$(printf '%s\n' "$subs_raw" | awk 'NF { n++ } END { print n + 0 }')
+        SUBS_COUNT=$((SUBS_COUNT + subs_db_count))
+        while IFS= read -r sub_row; do
+            [ -n "$sub_row" ] || continue
+            if [ -n "$SUBS_MANIFEST_LINES" ]; then
+                SUBS_MANIFEST_LINES="${SUBS_MANIFEST_LINES}
+${db}|${sub_row}"
+            else
+                SUBS_MANIFEST_LINES="${db}|${sub_row}"
+            fi
+        done <<EOF
+$subs_raw
+EOF
     fi
 
     if ! col_out=$(source_psql "$db" -c "$COLUMNAR_SQL" 2>&1); then
@@ -1025,20 +1592,6 @@ if [ -n "$UNSUPPORTED_EXT_LIST" ]; then
     die "refusing migration: source extension(s) are not available in the native PostgreSQL 18 target (extension dir: ${TARGET_EXTENSION_DIR:-<not found>}):$UNSUPPORTED_EXT_LIST; install matching native extension control/library files or export those objects manually; no dump or target was created"
 fi
 
-if src_data_dir=$(source_psql "${DBS[0]}" -c "SHOW data_directory" 2>/dev/null); then
-    src_data_dir=$(printf '%s' "$src_data_dir" | tr -d '\r\n')
-    if [ -n "$src_data_dir" ] && [ -d "$src_data_dir" ]; then
-        src_data_dir_canon=$(cd "$src_data_dir" && pwd -P)
-        case "$NEW_DATADIR_CANON/" in
-            "$src_data_dir_canon/"*)
-                die "refusing: --new-datadir ($NEW_DATADIR_CANON) overlaps the connected source server's data_directory ($src_data_dir_canon)"
-                ;;
-        esac
-    elif [ "$src_data_dir" = "$NEW_DATADIR_CANON" ]; then
-        die "refusing: --new-datadir is the connected source server's data_directory: $src_data_dir"
-    fi
-fi
-
 if [ "$DRY_RUN" -eq 1 ]; then
     info "dry-run: validation OK"
     info "dry-run: target pg_bin=$NEW_PG_BIN postgres=$TARGET_POSTGRES_VERSION initdb=$TARGET_INITDB_VERSION"
@@ -1065,7 +1618,17 @@ if [ "$DRY_RUN" -eq 1 ]; then
     else
         info "dry-run: metadata=disabled (per-database owners/ACLs/comments/settings will NOT be migrated; pass --globals --metadata to include them)"
     fi
-    info "dry-run: source-feature guards: non-default tablespaces, replication slots/subscriptions refused; publications preserved/verified with --metadata"
+    if [ "$TABLESPACE_MAP_COUNT" -gt 0 ]; then
+        info "dry-run: tablespace-map=enabled maps=$TABLESPACE_MAP_COUNT (target tablespaces created from --tablespace-dir; placement/owner verified)"
+    else
+        info "dry-run: tablespace-map=disabled (non-default source tablespaces refused)"
+    fi
+    if [ "$SLOT_MODE" = "manifest" ] || [ "$SUBSCRIPTION_MODE" = "manifest" ]; then
+        info "dry-run: replication-plan=$REPLICATION_PLAN_CANON (mode 0600, not created in dry-run) slot-mode=$SLOT_MODE subscription-mode=$SUBSCRIPTION_MODE source_slots_present=$SLOTS_PRESENT source_subscriptions_present=$SUBS_PRESENT"
+    else
+        info "dry-run: slot-mode=$SLOT_MODE subscription-mode=$SUBSCRIPTION_MODE (slots/subscriptions refused; no plan file)"
+    fi
+    info "dry-run: source-feature guards: tablespaces mapped-or-refused, replication slots/subscriptions $SLOT_MODE/$SUBSCRIPTION_MODE, publications preserved/verified with --metadata"
     if [ "$NO_CHECKSUMS" -eq 1 ]; then
         info "dry-run: automatic table checksums disabled (--no-checksums)"
     elif [ "$CHECKSUM_ROW_LIMIT" -eq 0 ]; then
@@ -1079,6 +1642,73 @@ if [ "$DRY_RUN" -eq 1 ]; then
     info "dry-run: would dump custom-format archives to $DUMP_DIR_CANON, initdb a checksummed UTF8 native PG18 cluster at $NEW_DATADIR_CANON, start native postgres on port $NEW_PORT (private Unix socket), restore, verify, then stop the temporary server (no switchover)"
     exit 0
 fi
+
+
+write_replication_plan() {
+    local tmp row
+    local f1 f2 f3 f4 f5 f6 f7 f8 f9 f10
+    if [ -e "$REPLICATION_PLAN_CANON" ] || [ -L "$REPLICATION_PLAN_CANON" ]; then
+        die "refusing to overwrite existing or symlink --replication-plan path: $REPLICATION_PLAN_CANON"
+    fi
+    tmp=$(mktemp "${REPLICATION_PLAN_CANON}.partial.XXXXXX") || die "cannot create temporary replication plan in $(dirname "$REPLICATION_PLAN_CANON")"
+    PLAN_PARTIAL=$tmp
+    if ! {
+        printf 'format=pgrust-migration-replication-plan-v1\n'
+        printf 'script=%s\n' "$SCRIPT_NAME"
+        printf 'generated_at_utc=%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+        printf 'source_server_version=%s\n' "$SOURCE_VERSION"
+        printf 'source_server_version_num=%s\n' "$SOURCE_VERSION_NUM"
+        printf 'slot_mode=%s\n' "$SLOT_MODE"
+        printf 'subscription_mode=%s\n' "$SUBSCRIPTION_MODE"
+        printf 'slots_source_present=%s\n' "$([ "$SLOTS_PRESENT" -eq 1 ] && printf yes || printf no)"
+        printf 'slots_source_count=%s\n' "$SLOTS_COUNT"
+        printf 'subscriptions_source_present=%s\n' "$([ "$SUBS_PRESENT" -eq 1 ] && printf yes || printf no)"
+        printf 'subscriptions_source_count=%s\n' "$SUBS_COUNT"
+        printf '# manual recreate required: logical dump/restore does not copy replication slots or subscriptions.\n'
+        printf '# slots carry WAL positions that cannot move to a new cluster; LSN state resets and subscribers must resync.\n'
+        printf '# subscriptions require manual recreation with credentials from a secure source; conninfo is REDACTED and never logged.\n'
+        if [ -n "$SLOTS_META" ]; then
+            while IFS= read -r row; do
+                [ -n "$row" ] || continue
+                IFS='|' read -r f1 f2 f3 f4 f5 f6 f7 f8 <<EOF
+$row
+EOF
+                if [ "$(printf '%s' "$row" | awk -F'|' '{ print NF }')" -lt 8 ]; then
+                    die "internal error: unexpected replication slot metadata field count"
+                fi
+                printf 'slot=name=%s;type=%s;database=%s;plugin=%s;temporary=%s;active=%s;restart_lsn=%s;confirmed_flush_lsn=%s;migrated=false;manual_recreate=required\n' "$f1" "$f2" "$f3" "$f4" "$f5" "$f6" "$f7" "$f8"
+            done <<EOF
+$SLOTS_META
+EOF
+        fi
+        if [ -n "$SUBS_MANIFEST_LINES" ]; then
+            while IFS= read -r row; do
+                [ -n "$row" ] || continue
+                IFS='|' read -r f1 f2 f3 f4 f5 f6 f7 f8 f9 f10 <<EOF
+$row
+EOF
+                if [ "$(printf '%s' "$row" | awk -F'|' '{ print NF }')" -lt 10 ]; then
+                    die "internal error: unexpected subscription metadata field count"
+                fi
+                printf 'subscription=database=%s;name=%s;owner=%s;enabled=%s;active=%s;slotname=%s;publications=%s;binary=%s;stream=%s;conninfo=%s;migrated=false;manual_recreate=required\n' "$f1" "$f2" "$f3" "$f4" "$f5" "$f6" "$f7" "$f8" "$f9" "$f10"
+            done <<EOF
+$SUBS_MANIFEST_LINES
+EOF
+        fi
+    } > "$tmp"; then
+        rm -f -- "$tmp"
+        die "failed to write replication plan: $REPLICATION_PLAN_CANON"
+    fi
+    chmod 600 "$tmp" 2>/dev/null || { rm -f -- "$tmp"; PLAN_PARTIAL=""; die "cannot chmod 0600 replication plan: $tmp"; }
+    if [ -e "$REPLICATION_PLAN_CANON" ] || [ -L "$REPLICATION_PLAN_CANON" ]; then
+        rm -f -- "$tmp"
+        die "refusing to overwrite existing or symlink --replication-plan path: $REPLICATION_PLAN_CANON"
+    fi
+    mv -- "$tmp" "$REPLICATION_PLAN_CANON" || { rm -f -- "$tmp"; PLAN_PARTIAL=""; die "cannot move replication plan into place: $REPLICATION_PLAN_CANON"; }
+    PLAN_PARTIAL=""
+    chmod 600 "$REPLICATION_PLAN_CANON" 2>/dev/null || die "cannot chmod 0600 replication plan: $REPLICATION_PLAN_CANON"
+    info "wrote replication plan (mode 0600, conninfo redacted, manual recreate required): $REPLICATION_PLAN_CANON slots=$SLOTS_COUNT subscriptions=$SUBS_COUNT"
+}
 
 # --- Cleanup / server helpers ----------------------------------------------
 
@@ -1110,6 +1740,9 @@ cleanup() {
     stop_target_server
     if [ -n "${PARTIAL_FILE:-}" ] && [ -e "$PARTIAL_FILE" ]; then
         rm -f -- "$PARTIAL_FILE"
+    fi
+    if [ -n "${PLAN_PARTIAL:-}" ] && [ -e "$PLAN_PARTIAL" ]; then
+        rm -f -- "$PLAN_PARTIAL"
     fi
     if [ -n "${RUN_DIR:-}" ] && [ -d "$RUN_DIR" ]; then
         if [ "$KEEP" -eq 1 ]; then
@@ -1174,8 +1807,202 @@ control_default_version() {
     return 1
 }
 
+
+create_target_tablespaces() {
+    local i=0 j=0 new old dir owner owner_token owner_lit owner_exists
+    while [ "$i" -lt "$TABLESPACE_MAP_COUNT" ]; do
+        old=${TABLESPACE_MAP_OLD[$i]}
+        new=${TABLESPACE_MAP_NEW[$i]}
+        dir=${TS_DIR_CANON[$i]}
+        owner=""
+        owner_token=""
+        j=0
+        while [ "$j" -lt "$SRC_TS_COUNT" ]; do
+            if [ "${SRC_TS_NAME[$j]}" = "$old" ]; then
+                owner=${SRC_TS_OWNER[$j]}
+                owner_token=${SRC_TS_OWNER_TOKEN[$j]}
+            fi
+            j=$((j + 1))
+        done
+        if [ -z "$owner" ] || [ -z "$owner_token" ]; then
+            die "internal error: no source owner recorded for tablespace '$old'"
+        fi
+        if [ "${TS_DIR_EXISTS[$i]}" -ne 1 ]; then
+            if [ -e "$dir" ] || [ -L "$dir" ]; then
+                die "target tablespace directory appeared during migration: $dir"
+            fi
+            mkdir -- "$dir" || die "cannot create target tablespace directory: $dir"
+            chmod 700 "$dir" || die "cannot chmod 700 target tablespace directory: $dir"
+        fi
+        if [ -L "$dir" ] || [ ! -d "$dir" ]; then
+            die "target tablespace directory is not a real directory: $dir"
+        fi
+        if [ ! -O "$dir" ]; then
+            die "target tablespace directory is not owned by the current user: $dir"
+        fi
+        if [ -n "$(ls -A -- "$dir" 2>/dev/null)" ]; then
+            die "refusing non-empty target tablespace directory: $dir"
+        fi
+        owner_lit=$(printf '%s' "$owner" | sed "s/'/''/g")
+        if ! owner_exists=$(target_psql postgres -c "SELECT 1 FROM pg_roles WHERE rolname = '$owner_lit'" 2>&1); then
+            die "could not check target role for tablespace '$new': $(first_line "$owner_exists")"
+        fi
+        owner_exists=$(printf '%s' "$owner_exists" | tr -d '[:space:]')
+        if [ "$owner_exists" != "1" ]; then
+            die "cannot create target tablespace '$new': owner role '$owner' is missing on target (pass --globals to restore roles); no tablespace or database restore was attempted"
+        fi
+        if ! target_psql postgres -c "CREATE TABLESPACE \"$new\" OWNER $owner_token LOCATION '$dir'" >"$RUN_DIR/create_tablespace_${i}.log" 2>&1; then
+            tail -n 80 "$RUN_DIR/create_tablespace_${i}.log" >&2 || true
+            die "failed to create target tablespace '$new' at $dir (mapped from source '$old')"
+        fi
+        info "created target tablespace '$new' at $dir (mapped from source '$old', owner=$owner)"
+        i=$((i + 1))
+    done
+}
+
+normalize_roles_tablespaces() {
+    local data=$1 i=0 old new
+    while [ "$i" -lt "$TABLESPACE_MAP_COUNT" ]; do
+        old=${TABLESPACE_MAP_OLD[$i]}
+        new=${TABLESPACE_MAP_NEW[$i]}
+        data=$(printf '%s\n' "$data" | sed -e "s/default_tablespace=$old;/default_tablespace=$new;/g" -e "s/default_tablespace=$old\$/default_tablespace=$new/g")
+        i=$((i + 1))
+    done
+    printf '%s\n' "$data"
+}
+
+
+write_tablespace_rewrite_map() {
+    local out=$1 i=0 j=0 old new
+    : > "$out" || die "cannot create tablespace rewrite map: $out"
+    chmod 600 "$out" 2>/dev/null || true
+    while [ "$i" -lt "$SRC_TS_COUNT" ]; do
+        old=${SRC_TS_NAME[$i]}
+        j=0
+        while [ "$j" -lt "$TABLESPACE_MAP_COUNT" ]; do
+            if [ "${TABLESPACE_MAP_OLD[$j]}" = "$old" ]; then
+                new=${TABLESPACE_MAP_NEW[$j]}
+                printf '%s\t"%s"\t%s\t%s\n' "${SRC_TS_TOKEN[$i]}" "$new" "$old" "$new" >> "$out" || die "cannot write tablespace rewrite map: $out"
+            fi
+            j=$((j + 1))
+        done
+        i=$((i + 1))
+    done
+}
+
+rewrite_tablespace_sql() {
+    local in_file=$1 out_file=$2 map_file=$3
+    awk -v mapfile="$map_file" -F'\t' '
+        function replace_pat(line, pat, repl,    out, pos, before, after, c, prev, ok) {
+            out = ""
+            while ((pos = index(line, pat)) > 0) {
+                before = substr(line, 1, pos - 1)
+                after = substr(line, pos + length(pat))
+                prev = (before == "") ? "" : substr(before, length(before), 1)
+                c = substr(after, 1, 1)
+                ok = 1
+                if (prev != "" && prev ~ /[A-Za-z0-9_$]/) ok = 0
+                if (after != "" && c != ";" && c != " " && c != "\t" && c != "\r" && c != ")" && c != "'\''") ok = 0
+                if (ok) {
+                    out = out before repl
+                    line = after
+                } else {
+                    out = out substr(line, 1, pos - 1 + length(pat))
+                    line = after
+                }
+            }
+            return out line
+        }
+        BEGIN {
+            n = 0
+            while ((getline mline < mapfile) > 0) {
+                if (mline == "") continue
+                split(mline, a, "\t")
+                n++
+                oldtok[n] = a[1]
+                newtok[n] = a[2]
+                oldname[n] = a[3]
+                newname[n] = a[4]
+            }
+            close(mapfile)
+            in_copy = 0
+        }
+        /^COPY .* FROM stdin;$/ { in_copy = 1; print; next }
+        in_copy {
+            if ($0 == "\\.") in_copy = 0
+            print
+            next
+        }
+        /^--/ { print; next }
+        /^COMMENT ON / { print; next }
+        {
+            line = $0
+            for (i = 1; i <= n; i++) {
+                line = replace_pat(line, "TABLESPACE " oldtok[i], "TABLESPACE " newtok[i])
+                line = replace_pat(line, "default_tablespace = '\''" oldname[i] "'\''", "default_tablespace = '\''" newname[i] "'\''")
+                line = replace_pat(line, "default_tablespace TO '\''" oldname[i] "'\''", "default_tablespace TO '\''" newname[i] "'\''")
+                line = replace_pat(line, "default_tablespace = " oldtok[i], "default_tablespace = " newtok[i])
+                line = replace_pat(line, "default_tablespace TO " oldtok[i], "default_tablespace TO " newtok[i])
+            }
+            print line
+        }
+    ' "$in_file" > "$out_file" || die "tablespace SQL rewrite failed for $in_file"
+}
+
+check_tablespace_sql_rewritten() {
+    local in_file=$1 map_file=$2
+    awk -v mapfile="$map_file" -F'\t' '
+        function has_pat(line, pat,    pos, before, after, c, prev, ok) {
+            while ((pos = index(line, pat)) > 0) {
+                before = substr(line, 1, pos - 1)
+                after = substr(line, pos + length(pat))
+                prev = (before == "") ? "" : substr(before, length(before), 1)
+                c = substr(after, 1, 1)
+                ok = 1
+                if (prev != "" && prev ~ /[A-Za-z0-9_$]/) ok = 0
+                if (after != "" && c != ";" && c != " " && c != "\t" && c != "\r" && c != ")" && c != "'\''") ok = 0
+                if (ok) return 1
+                line = after
+            }
+            return 0
+        }
+        BEGIN {
+            n = 0
+            while ((getline mline < mapfile) > 0) {
+                if (mline == "") continue
+                split(mline, a, "\t")
+                n++
+                oldtok[n] = a[1]
+                oldname[n] = a[3]
+            }
+            close(mapfile)
+            in_copy = 0
+            bad = 0
+        }
+        /^COPY .* FROM stdin;$/ { in_copy = 1; next }
+        in_copy {
+            if ($0 == "\\.") in_copy = 0
+            next
+        }
+        /^--/ { next }
+        /^COMMENT ON / { next }
+        {
+            for (i = 1; i <= n; i++) {
+                if (has_pat($0, "TABLESPACE " oldtok[i]) || has_pat($0, "default_tablespace = '\''" oldname[i] "'\''") || has_pat($0, "default_tablespace TO '\''" oldname[i] "'\''") || has_pat($0, "default_tablespace = " oldtok[i]) || has_pat($0, "default_tablespace TO " oldtok[i])) {
+                    print $0
+                    bad = 1
+                }
+            }
+        }
+        END { exit bad ? 1 : 0 }
+    ' "$in_file"
+}
+
 if [ ! -d "$DUMP_DIR_CANON" ]; then
     mkdir -p -- "$DUMP_DIR_CANON" || die "cannot create --dump-dir: $DUMP_DIR_CANON"
+fi
+if [ "$SLOT_MODE" = "manifest" ] || [ "$SUBSCRIPTION_MODE" = "manifest" ]; then
+    write_replication_plan
 fi
 
 RUN_DIR=$(mktemp -d "${TMPDIR:-/tmp}/pgrust-native-pg.XXXXXX") || die "cannot create temporary run directory"
@@ -1207,7 +2034,7 @@ while [ "$idx" -lt "$DB_COUNT" ]; do
     partial_path=$PARTIAL_FILE
     info "dumping source database '$db' to $dump_path"
     dump_log="$RUN_DIR/pg_dump_${idx}.log"
-    set -- -Fc -w -f "$partial_path"
+    set -- -Fc -w --no-subscriptions -f "$partial_path"
     if [ -n "$COMPRESS" ]; then
         set -- "$@" "--compress=$COMPRESS"
     fi
@@ -1284,12 +2111,16 @@ if [ "$GLOBALS" -eq 1 ]; then
     partial_path=$PARTIAL_FILE
     info "dumping source globals/roles to $GLOBALS_DUMP"
     globals_log="$RUN_DIR/pg_dumpall_globals.log"
-    if ! "$PG_DUMPALL_BIN" -w --globals-only ${SRC_CONN_ARGS[@]+"${SRC_CONN_ARGS[@]}"} -f "$partial_path" >"$globals_log" 2>&1; then
+    globals_flag=--globals-only
+    if [ "$TABLESPACE_MAP_COUNT" -gt 0 ]; then
+        globals_flag=--roles-only
+    fi
+    if ! "$PG_DUMPALL_BIN" -w "$globals_flag" ${SRC_CONN_ARGS[@]+"${SRC_CONN_ARGS[@]}"} -f "$partial_path" >"$globals_log" 2>&1; then
         sanitize_sql_log "$globals_log"
-        die "pg_dumpall --globals-only failed"
+        die "pg_dumpall $globals_flag failed"
     fi
     if [ ! -s "$partial_path" ]; then
-        die "pg_dumpall --globals-only produced an empty file"
+        die "pg_dumpall $globals_flag produced an empty file"
     fi
     if ! GLOBALS_SHA=$(sha256_file "$partial_path"); then
         die "failed to compute sha256 of globals dump"
@@ -1393,6 +2224,18 @@ if [ "$GLOBALS" -eq 1 ]; then
         { print }
     ' "$GLOBALS_DUMP" > "$filtered_globals" || die "failed to filter globals SQL"
     chmod 600 "$filtered_globals" 2>/dev/null || true
+    if [ "$TABLESPACE_MAP_COUNT" -gt 0 ]; then
+        i=0
+        while [ "$i" -lt "$TABLESPACE_MAP_COUNT" ]; do
+            old_ts=${TABLESPACE_MAP_OLD[$i]}
+            new_ts=${TABLESPACE_MAP_NEW[$i]}
+            filtered_ts="$RUN_DIR/globals_filtered_ts.sql"
+            sed "s/default_tablespace = '$old_ts'/default_tablespace = '$new_ts'/g; s/default_tablespace TO '$old_ts'/default_tablespace TO '$new_ts'/g; s/default_tablespace='$old_ts'/default_tablespace='$new_ts'/g" "$filtered_globals" > "$filtered_ts" || die "failed to rewrite tablespace names in globals SQL"
+            chmod 600 "$filtered_ts" 2>/dev/null || true
+            mv -- "$filtered_ts" "$filtered_globals" || die "failed to replace rewritten globals SQL"
+            i=$((i + 1))
+        done
+    fi
     globals_restore_log="$RUN_DIR/globals_restore.log"
     info "restoring globals/roles into native target (bootstrap superuser '$SUPERUSER' CREATE/ALTER ... WITH skipped)"
     if ! env -u PGPASSWORD "$PSQL_BIN" -X -q -w -v ON_ERROR_STOP=1 \
@@ -1403,6 +2246,9 @@ if [ "$GLOBALS" -eq 1 ]; then
     fi
     GLOBALS_RESTORED=1
     info "globals restore exit code 0 (roles/role settings restored)"
+if [ "$TABLESPACE_MAP_COUNT" -gt 0 ]; then
+    create_target_tablespaces
+fi
 fi
 
 # --- Per-database metadata capture/apply/verify (--metadata) ----------------
@@ -1497,6 +2343,9 @@ verify_db_metadata() {
 
 # --- Restore phase ----------------------------------------------------------
 
+if [ "$TABLESPACE_MAP_COUNT" -gt 0 ]; then
+    write_tablespace_rewrite_map "$RUN_DIR/tablespace_rewrite_map.tsv"
+fi
 restore_idx=0
 while [ "$restore_idx" -lt "$RESTORE_COUNT" ]; do
     src_db=${RESTORE_SRC_DBS[$restore_idx]}
@@ -1532,15 +2381,44 @@ while [ "$restore_idx" -lt "$RESTORE_COUNT" ]; do
     else
         die "could not query target databases: $(first_line "$exists_out")"
     fi
+    db_target_ts=""
+    if [ "$TABLESPACE_MAP_COUNT" -gt 0 ]; then
+        if ! db_default_ts=$(source_psql "$src_db" -c "SELECT t.spcname FROM pg_database d JOIN pg_tablespace t ON t.oid = d.dattablespace WHERE d.datname = current_database()" 2>&1); then
+            die "could not query source database default tablespace for '$src_db': $(first_line "$db_default_ts")"
+        fi
+        db_default_ts=$(printf '%s' "$db_default_ts" | tr -d '[:space:]')
+        case "$db_default_ts" in
+            ''|pg_default|pg_global) ;;
+            *)
+                db_target_ts=$(map_tablespace_name "$db_default_ts")
+                if [ "$db_target_ts" = "$db_default_ts" ]; then
+                    die "internal error: source database '$src_db' default tablespace '$db_default_ts' has no mapping"
+                fi
+                ;;
+        esac
+    fi
     exists_out=$(printf '%s' "$exists_out" | tr -d '[:space:]')
     if [ "$exists_out" = "1" ]; then
         if [ "$target_db" != "postgres" ] || [ "$src_db" != "postgres" ]; then
             die "target database '$target_db' already exists in the new cluster (only the fresh cluster's built-in postgres database may be reused when the source database is also postgres)"
         fi
         info "using existing fresh-cluster database 'postgres' for source database 'postgres'"
+        if [ -n "$db_target_ts" ]; then
+            info "setting default tablespace of reused target database 'postgres' to mapped '$db_target_ts' (source '$db_default_ts')"
+            if ! target_psql postgres -c "ALTER DATABASE \"$target_db\" SET TABLESPACE \"$db_target_ts\"" >"$RUN_DIR/alter_db_ts_${restore_idx}.log" 2>&1; then
+                tail -n 80 "$RUN_DIR/alter_db_ts_${restore_idx}.log" >&2 || true
+                die "failed to set mapped default tablespace '$db_target_ts' on reused target database '$target_db'"
+            fi
+        fi
     else
-        info "creating target database '$target_db' (UTF8, template0)"
-        if ! target_psql postgres -c "CREATE DATABASE \"$target_db\" TEMPLATE template0 ENCODING 'UTF8'" >"$RUN_DIR/create_db_${restore_idx}.log" 2>&1; then
+        create_db_sql="CREATE DATABASE \"$target_db\" TEMPLATE template0 ENCODING 'UTF8'"
+        if [ -n "$db_target_ts" ]; then
+            create_db_sql="$create_db_sql TABLESPACE \"$db_target_ts\""
+            info "creating target database '$target_db' (UTF8, template0, mapped tablespace '$db_target_ts')"
+        else
+            info "creating target database '$target_db' (UTF8, template0)"
+        fi
+        if ! target_psql postgres -c "$create_db_sql" >"$RUN_DIR/create_db_${restore_idx}.log" 2>&1; then
             tail -n 80 "$RUN_DIR/create_db_${restore_idx}.log" >&2 || true
             die "failed to create target database '$target_db'"
         fi
@@ -1551,8 +2429,13 @@ while [ "$restore_idx" -lt "$RESTORE_COUNT" ]; do
     if [ "$convert_flag" -eq 1 ]; then
         raw_sql="$RUN_DIR/plain_${restore_idx}.sql"
         converted_sql="$RUN_DIR/converted_${restore_idx}.sql"
+        final_sql="$converted_sql"
         info "converting columnar archive for '$src_db' to native heap plain SQL (pgrcolumnar access method removed)"
-        convert_render_args=(--no-tablespaces -f "$raw_sql" "$dump_path")
+        if [ "$TABLESPACE_MAP_COUNT" -gt 0 ]; then
+            convert_render_args=(-f "$raw_sql" "$dump_path")
+        else
+            convert_render_args=(--no-tablespaces -f "$raw_sql" "$dump_path")
+        fi
         if [ "$METADATA" -eq 0 ]; then
             convert_render_args=(--no-owner --no-privileges "${convert_render_args[@]}")
         fi
@@ -1570,25 +2453,63 @@ while [ "$restore_idx" -lt "$RESTORE_COUNT" ]; do
         ' "$raw_sql" > "$converted_sql" || die "columnar SQL conversion failed for database '$src_db'"
         chmod 600 "$converted_sql" 2>/dev/null || true
         rm -f -- "$raw_sql"
+        if [ "$TABLESPACE_MAP_COUNT" -gt 0 ]; then
+            mapped_sql="$RUN_DIR/mapped_${restore_idx}.sql"
+            rewrite_tablespace_sql "$converted_sql" "$mapped_sql" "$RUN_DIR/tablespace_rewrite_map.tsv"
+            chmod 600 "$mapped_sql" 2>/dev/null || true
+            rm -f -- "$converted_sql"
+            final_sql="$mapped_sql"
+            if ! leftover_ts=$(check_tablespace_sql_rewritten "$mapped_sql" "$RUN_DIR/tablespace_rewrite_map.tsv" 2>&1); then
+                printf '%s\n' "$leftover_ts" | head -n 20 >&2 || true
+                die "tablespace mapping rewrite left unmapped source tablespace reference(s) for database '$src_db'; restore not attempted"
+            fi
+        fi
         if ! awk '
             /^COPY .* FROM stdin;$/ { in_copy=1; next }
             in_copy && $0 == "\\." { in_copy=0; next }
             !in_copy && /^(CREATE|ALTER|DROP|COMMENT|SET)[[:space:]].*pgrcolumnar/ { print; bad=1 }
             END { exit bad ? 1 : 0 }
-        ' "$converted_sql" >"$RUN_DIR/columnar_leftover_${restore_idx}.txt"; then
+        ' "$final_sql" >"$RUN_DIR/columnar_leftover_${restore_idx}.txt"; then
             {
                 printf '%s: converted SQL still contains pgrcolumnar DDL for database %s:\n' "$SCRIPT_NAME" "$src_db" >&2
                 cat "$RUN_DIR/columnar_leftover_${restore_idx}.txt" >&2 || true
             }
             die "columnar conversion left unsupported pgrcolumnar DDL for database '$src_db'"
         fi
-        conv_sha=$(sha256_file "$converted_sql")
+        conv_sha=$(sha256_file "$final_sql")
         info "restoring converted heap SQL for '$src_db' into database '$target_db' (sha256=$conv_sha)"
         if ! env -u PGPASSWORD "$PSQL_BIN" -X -q -w -v ON_ERROR_STOP=1 \
                 -h "$SOCKET_DIR" -p "$NEW_PORT" -U "$SUPERUSER" -d "$target_db" \
-                -f "$converted_sql" >"$restore_log" 2>&1; then
+                -f "$final_sql" >"$restore_log" 2>&1; then
             tail -n 80 "$restore_log" >&2 || true
             die "converted psql restore failed for source database '$src_db' -> target '$target_db'"
+        fi
+    elif [ "$TABLESPACE_MAP_COUNT" -gt 0 ]; then
+        raw_sql="$RUN_DIR/plain_${restore_idx}.sql"
+        mapped_sql="$RUN_DIR/mapped_${restore_idx}.sql"
+        info "rendering archive for '$src_db' to plain SQL with tablespace mapping enforced"
+        render_args=(-f "$raw_sql" "$dump_path")
+        if [ "$METADATA" -eq 0 ]; then
+            render_args=(--no-owner --no-privileges "${render_args[@]}")
+        fi
+        if ! "$PG_RESTORE_BIN" "${render_args[@]}" >"$restore_log" 2>&1; then
+            tail -n 80 "$restore_log" >&2 || true
+            die "pg_restore plain-SQL render failed for source database '$src_db'"
+        fi
+        chmod 600 "$raw_sql" 2>/dev/null || true
+        rewrite_tablespace_sql "$raw_sql" "$mapped_sql" "$RUN_DIR/tablespace_rewrite_map.tsv"
+        chmod 600 "$mapped_sql" 2>/dev/null || true
+        rm -f -- "$raw_sql"
+        if ! leftover_ts=$(check_tablespace_sql_rewritten "$mapped_sql" "$RUN_DIR/tablespace_rewrite_map.tsv" 2>&1); then
+            printf '%s\n' "$leftover_ts" | head -n 20 >&2 || true
+            die "tablespace mapping rewrite left unmapped source tablespace reference(s) for database '$src_db'; restore not attempted"
+        fi
+        info "restoring tablespace-mapped plain SQL for '$src_db' into database '$target_db'"
+        if ! env -u PGPASSWORD "$PSQL_BIN" -X -q -w -v ON_ERROR_STOP=1 \
+                -h "$SOCKET_DIR" -p "$NEW_PORT" -U "$SUPERUSER" -d "$target_db" \
+                -f "$mapped_sql" >"$restore_log" 2>&1; then
+            tail -n 80 "$restore_log" >&2 || true
+            die "tablespace-mapped restore failed for source database '$src_db' -> target '$target_db'"
         fi
     else
         info "restoring $dump_path into database '$target_db'"
@@ -1625,6 +2546,42 @@ while [ "$verify_idx" -lt "$RESTORE_COUNT" ]; do
     tgt_enc=$(printf '%s' "$tgt_enc" | tr -d '[:space:]')
     if [ "$tgt_enc" != "UTF8" ]; then
         die "target database '$tgt_db' encoding is '$tgt_enc', expected UTF8"
+    fi
+    src_default_ts=$(source_psql "$src_db" -c "SELECT t.spcname FROM pg_database d JOIN pg_tablespace t ON t.oid = d.dattablespace WHERE d.datname = current_database()" 2>&1) || die "could not query source database default tablespace for '$src_db': $(first_line "$src_default_ts")"
+    tgt_default_ts=$(target_psql "$tgt_db" -c "SELECT t.spcname FROM pg_database d JOIN pg_tablespace t ON t.oid = d.dattablespace WHERE d.datname = current_database()" 2>&1) || die "could not query target database default tablespace for '$tgt_db': $(first_line "$tgt_default_ts")"
+    src_default_ts=$(printf '%s' "$src_default_ts" | tr -d '[:space:]')
+    tgt_default_ts=$(printf '%s' "$tgt_default_ts" | tr -d '[:space:]')
+    expected_default_ts=$(map_tablespace_name "$src_default_ts")
+    if [ "$expected_default_ts" != "$tgt_default_ts" ]; then
+        die "database default tablespace mismatch for '$src_db' -> '$tgt_db': source='$src_default_ts' expected_target='$expected_default_ts' actual_target='$tgt_default_ts'"
+    fi
+    if ! src_placements=$(source_psql "$src_db" -c "$PLACEMENTS_SQL" 2>&1); then
+        die "failed to list source tablespace placements in database '$src_db': $(first_line "$src_placements")"
+    fi
+    if ! tgt_placements=$(target_psql "$tgt_db" -c "$PLACEMENTS_SQL" 2>&1); then
+        die "failed to list target tablespace placements in database '$tgt_db': $(first_line "$tgt_placements")"
+    fi
+    expected_placements=$src_placements
+    if [ "$TABLESPACE_MAP_COUNT" -gt 0 ] && [ -n "$src_placements" ]; then
+        expected_placements=""
+        while IFS= read -r prow; do
+            [ -n "$prow" ] || continue
+            relpart=${prow%|*}
+            spname=${prow##*|}
+            mapped_sp=$(map_tablespace_name "$spname")
+            if [ -n "$expected_placements" ]; then
+                expected_placements="${expected_placements}
+${relpart}|${mapped_sp}"
+            else
+                expected_placements="${relpart}|${mapped_sp}"
+            fi
+        done <<EOF
+$src_placements
+EOF
+    fi
+    if [ "$expected_placements" != "$tgt_placements" ]; then
+        show_list_diff "tablespace placement" "$expected_placements" "$tgt_placements"
+        die "tablespace placement mismatch for database '$src_db' -> '$tgt_db' (expected target tablespace names after mapping; no relation/index/partition may silently fall back to the default tablespace)"
     fi
 
     if ! target_pgrust_am=$(target_psql "$tgt_db" -c "SELECT count(*) FROM pg_am WHERE amname = 'pgrcolumnar'" 2>&1); then
@@ -1888,6 +2845,9 @@ if [ "$GLOBALS_RESTORED" -eq 1 ]; then
     if ! tgt_roles=$(target_psql postgres -c "$ROLES_SQL" 2>&1); then
         die "failed to list target roles for verification: $(first_line "$tgt_roles")"
     fi
+    if [ "$TABLESPACE_MAP_COUNT" -gt 0 ]; then
+        src_roles=$(normalize_roles_tablespaces "$src_roles")
+    fi
     if [ "$src_roles" != "$tgt_roles" ]; then
         show_list_diff "role list/attributes/settings" "$src_roles" "$tgt_roles"
         die "restored globals role list mismatch between source and native target"
@@ -1896,6 +2856,62 @@ if [ "$GLOBALS_RESTORED" -eq 1 ]; then
 fi
 
 info "verification OK: databases=$RESTORE_COUNT tables=$TOTAL_TABLES checksums=$TOTAL_CHECKSUMS checksum_skipped=$CHECKSUM_SKIPPED views=$TOTAL_VIEWS sequences=$TOTAL_SEQUENCES indexes=$TOTAL_INDEXES constraints=$TOTAL_CONSTRAINTS large_objects=$TOTAL_LOS extensions_upgraded=$EXT_UPGRADED columnar_converted=$COLUMNAR_CONVERTED_TOTAL globals=$GLOBALS_RESTORED metadata=$METADATA"
+
+expected_ts_list=""
+i=0
+while [ "$i" -lt "$SRC_TS_COUNT" ]; do
+    mapped_ts=$(map_tablespace_name "${SRC_TS_NAME[$i]}")
+    if [ -n "$expected_ts_list" ]; then
+        expected_ts_list="${expected_ts_list}
+${mapped_ts}|${SRC_TS_OWNER[$i]}"
+    else
+        expected_ts_list="${mapped_ts}|${SRC_TS_OWNER[$i]}"
+    fi
+    i=$((i + 1))
+done
+if [ -n "$expected_ts_list" ]; then
+    expected_ts_list=$(printf '%s\n' "$expected_ts_list" | LC_ALL=C sort)
+fi
+if ! tgt_ts_list=$(target_psql postgres -c "$TARGET_TABLESPACES_SQL" 2>&1); then
+    die "could not list target user tablespaces: $(first_line "$tgt_ts_list")"
+fi
+if [ -n "$tgt_ts_list" ]; then
+    tgt_ts_list=$(printf '%s\n' "$tgt_ts_list" | LC_ALL=C sort)
+fi
+if [ "$expected_ts_list" != "$tgt_ts_list" ]; then
+    show_list_diff "target user tablespace owner/list" "$expected_ts_list" "$tgt_ts_list"
+    die "target user tablespace list/owner mismatch after migration"
+fi
+if [ "$TABLESPACE_MAP_COUNT" -gt 0 ]; then
+    info "verified mapped target tablespaces/owners: $(printf '%s' "$tgt_ts_list" | tr '\n' ' ')"
+fi
+if [ "$SLOT_MODE" = "manifest" ] || [ "$SUBSCRIPTION_MODE" = "manifest" ]; then
+    if ! tgt_slot_count=$(target_psql postgres -c "SELECT count(*) FROM pg_replication_slots" 2>&1); then
+        die "could not verify target replication slots: $(first_line "$tgt_slot_count")"
+    fi
+    tgt_slot_count=$(printf '%s' "$tgt_slot_count" | tr -d '[:space:]')
+    if [ "$tgt_slot_count" != "0" ]; then
+        die "target unexpectedly contains replication slot(s) (count=$tgt_slot_count); slots must be recreated manually from the plan"
+    fi
+    tgt_sub_count=0
+    r=0
+    while [ "$r" -lt "$RESTORE_COUNT" ]; do
+        tdb=${RESTORE_TGT_DBS[$r]}
+        if ! sub_cnt=$(target_psql "$tdb" -c "SELECT count(*) FROM pg_subscription WHERE subdbid = (SELECT oid FROM pg_database WHERE datname = current_database())" 2>&1); then
+            die "could not verify target subscriptions in database '$tdb': $(first_line "$sub_cnt")"
+        fi
+        sub_cnt=$(printf '%s' "$sub_cnt" | tr -d '[:space:]')
+        case "$sub_cnt" in
+            ''|*[!0-9]*) die "unexpected target subscription count in database '$tdb': '$sub_cnt'" ;;
+        esac
+        tgt_sub_count=$((tgt_sub_count + sub_cnt))
+        r=$((r + 1))
+    done
+    if [ "$tgt_sub_count" -ne 0 ]; then
+        die "target unexpectedly contains subscription(s) (count=$tgt_sub_count); subscriptions must be recreated manually from the plan"
+    fi
+    info "verified replication plan: target slots=0 subscriptions=0; source slots=$SLOTS_COUNT subscriptions=$SUBS_COUNT were NOT migrated; manual recreate required (plan=$REPLICATION_PLAN_CANON)"
+fi
 
 # --- Stop temporary server and print manual cutover instructions ------------
 
@@ -1913,14 +2929,31 @@ fi
 if [ "$GLOBALS" -eq 0 ]; then
     warn "roles/globals were NOT migrated (no --globals); dump/recreate roles with official PG18 pg_dumpall --globals-only separately"
 fi
-if [ "$METADATA" -eq 0 ]; then
-    warn "not migrated by per-database dumps: database-level owners/ACLs/comments/settings and object owners/privileges (default --no-owner --no-privileges); pass --globals --metadata to migrate them. User tablespaces, replication slots/subscriptions and cross-database snapshot consistency always remain manual. Install production postgresql.conf/pg_hba.conf before cutover."
+plan_report=none
+if [ "$SLOT_MODE" = "manifest" ] || [ "$SUBSCRIPTION_MODE" = "manifest" ]; then
+    plan_report=$REPLICATION_PLAN_CANON
+fi
+if [ "$TABLESPACE_MAP_COUNT" -gt 0 ]; then
+    ts_summary="user tablespaces: $TABLESPACE_MAP_COUNT mapped/created/verified (preserve target tablespace directories across restarts/backups)"
 else
-    warn "not migrated by per-database dumps: user tablespaces, replication slots/subscriptions and cross-database snapshot consistency; recreate those manually. Install production postgresql.conf/pg_hba.conf before cutover."
+    ts_summary="user tablespaces: none on source or refused/manual without --tablespace-map/--tablespace-dir"
+fi
+if [ "$SLOT_MODE" = "manifest" ] || [ "$SUBSCRIPTION_MODE" = "manifest" ]; then
+    rep_summary="replication slots/subscriptions: NOT migrated (source slots=$SLOTS_COUNT subscriptions=$SUBS_COUNT); manual recreate required from plan $REPLICATION_PLAN_CANON (slot LSN state resets; subscribers must resync; conninfo redacted)"
+else
+    rep_summary="replication slots/subscriptions: refused/manual and none migrated (use --slot-mode/--subscription-mode manifest --replication-plan FILE to emit a manual recreate plan)"
+fi
+if [ "$METADATA" -eq 0 ]; then
+    warn "not migrated by per-database dumps: database-level owners/ACLs/comments/settings and object owners/privileges (default --no-owner --no-privileges); pass --globals --metadata to migrate them. $ts_summary. $rep_summary. Cross-database snapshot consistency remains manual (per-database dumps use separate snapshots). Install production postgresql.conf/pg_hba.conf before cutover."
+else
+    warn "not migrated by per-database dumps: $ts_summary. $rep_summary. Cross-database snapshot consistency remains manual (per-database dumps use separate snapshots). Install production postgresql.conf/pg_hba.conf before cutover."
+fi
+if [ "$SLOT_MODE" = "manifest" ] || [ "$SUBSCRIPTION_MODE" = "manifest" ]; then
+    warn "replication slots/subscriptions were NOT migrated; plans are informational only and target slots/subscriptions are absent. Recreate them manually after cutover from $REPLICATION_PLAN_CANON; slot LSN state resets and subscribers must resync (conninfo is redacted and never logged)."
 fi
 
 printf '\n'
-info "NATIVE_PG_MIGRATE_OK new_datadir=$NEW_DATADIR_CANON new_port=$NEW_PORT dump_dir=$DUMP_DIR_CANON databases=$RESTORE_COUNT tables=$TOTAL_TABLES checksums=$TOTAL_CHECKSUMS checksum_skipped=$CHECKSUM_SKIPPED views=$TOTAL_VIEWS sequences=$TOTAL_SEQUENCES indexes=$TOTAL_INDEXES constraints=$TOTAL_CONSTRAINTS large_objects=$TOTAL_LOS extensions_upgraded=$EXT_UPGRADED columnar_converted=$COLUMNAR_CONVERTED_TOTAL globals=$GLOBALS_RESTORED metadata=$METADATA"
+info "NATIVE_PG_MIGRATE_OK new_datadir=$NEW_DATADIR_CANON new_port=$NEW_PORT dump_dir=$DUMP_DIR_CANON databases=$RESTORE_COUNT tables=$TOTAL_TABLES checksums=$TOTAL_CHECKSUMS checksum_skipped=$CHECKSUM_SKIPPED views=$TOTAL_VIEWS sequences=$TOTAL_SEQUENCES indexes=$TOTAL_INDEXES constraints=$TOTAL_CONSTRAINTS large_objects=$TOTAL_LOS extensions_upgraded=$EXT_UPGRADED columnar_converted=$COLUMNAR_CONVERTED_TOTAL globals=$GLOBALS_RESTORED metadata=$METADATA tablespaces_mapped=$TABLESPACE_MAP_COUNT replication_plan=$plan_report replication_source_slots=$SLOTS_COUNT replication_source_subscriptions=$SUBS_COUNT"
 info "switchover was NOT performed; the source data directory and binaries were not modified."
 printf '%s: next manual steps (cutover):\n' "$SCRIPT_NAME"
 printf '  1. Freeze writes on the source and stop old clients/jobs; if writes occurred after the dump snapshot,\n'

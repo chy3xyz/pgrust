@@ -1289,3 +1289,215 @@ bash /work/scripts/ops/native_pg_migrate.sh \
   storage format is engine-specific (role restore/settings verified, login
   password behavior not tested); columnar reloptions/partitioned conversion
   and v0.3 `--globals --metadata` real rerun remain open.
+
+## W191 migration tablespace mapping and replication plans (2026-12-24)
+
+Status: **live Linux aarch64 validation** in a disposable Docker
+`postgres:18 --network none` container as non-root `postgres` (uid 999,
+official PG18.7 tools `/usr/lib/postgresql/18/bin`) using the reused W168
+pgrust 0.4-beta arm64 artifact (`f1f6ea6c2e`, tarball SHA-256
+`97b6218d0c84da25e627ee8958d7b70ed30c0198cf72b9e51327e8a3f28825ae`).
+Script/docs-only work; no pgrust Rust code or `Cargo.lock` changed. Evidence
+root: `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w191-migration-tablespaces/`
+(`env.log`, `README.md`, `fixtures/`, `dumps/`, `logs/`, `scripts/ops/`).
+
+### New options and fail-closed semantics (both scripts)
+
+- `--tablespace-map OLD=NEW` (repeatable) and `--tablespace-dir NEW=ABS_DIR`
+  (repeatable) explicitly migrate non-default source tablespaces
+  (`pg_tablespace.oid >= 16384`). Every source non-default tablespace must be
+  mapped once with a unique target name; duplicate/unknown/conflicting maps,
+  a target without `--tablespace-dir`, an unreferenced target dir, relative
+  paths, symlink components, non-empty dirs, dirs not owned by the service
+  user, owner-rwx violations, group/other-writable dirs, and overlaps with
+  source/old/new data directories are refused before dump/target writes. With
+  no map, source non-default tablespaces still fail closed with the same
+  remediation guidance. Target dirs are created mode `0700` when missing only
+  after validation and target startup; existing dirs must be empty.
+- With tablespaces mapped, target tablespaces are created on the fresh target
+  with the source owner (`CREATE TABLESPACE ... OWNER ... LOCATION ...`);
+  tablespace owners require `--globals` unless they equal the target bootstrap
+  superuser. `pg_dumpall --roles-only` is used instead of `--globals-only` so
+  source tablespace paths are never replayed; role `default_tablespace`
+  settings are remapped. Source DDL is rendered to plain SQL and rewritten to
+  target tablespace names (`TABLESPACE ...` and `SET default_tablespace =
+  ...`, quoted or unquoted), with a pre-restore leftover check; restore uses
+  `psql -v ON_ERROR_STOP=1` without `--no-tablespaces`. Database default
+  tablespace (`CREATE DATABASE ... TABLESPACE` / reused `postgres`), tables,
+  indexes, partitions and database-level ownership are preserved.
+- Verification now compares source vs mapped-target database default
+  tablespaces, every user relation/index/partition placement by tablespace
+  name, and target user tablespace list/owner; no object may silently stay in
+  the default tablespace.
+- `--slot-mode refuse|manifest` and `--subscription-mode refuse|manifest`
+  (default `refuse`), with `--replication-plan FILE` required for any manifest
+  mode. Default refusal text and fail-closed no-write behavior are preserved
+  and now name the manifest remediation. Manifest mode records full
+  non-secret slot metadata (`slot_name`, `slot_type`, `database`, `plugin`,
+  `temporary`, `active`, `restart_lsn`, `confirmed_flush_lsn`) and
+  subscription metadata (`database`, `subname`, `owner`, `enabled`, `active`,
+  `slotname`, `publications`, `binary`, `stream`) into a new, non-symlink,
+  mode-`0600` plan file written atomically (never overwritten; `--dry-run`
+  does not create it; parent must exist or be `--dump-dir`). Conninfo is
+  replaced server-side with `REDACTED` and never selected/logged.
+- Slots/subscriptions are **never auto-copied**: per-database `pg_dump` now
+  passes `--no-subscriptions` (PG18 `pg_dump` otherwise emits
+  `CREATE SUBSCRIPTION ... CONNECTION '...password...'`), and restore target
+  slots/subscriptions are verified to be 0; warnings and the OK summary
+  clearly report source counts, plan path and manual recreate required.
+  Explicit `manifest` mode allows recording active slots/subscriptions
+  (`active=true` in the plan; operator must stop the subscriber and resync).
+- Script-only defects found/fixed during live validation: PG18 `pg_dump`
+  emits unquoted `SET default_tablespace = <name>;` (rewrite handles both
+  quoted and unquoted); PG18 `pg_dump` includes subscriptions by default (added
+  `--no-subscriptions` to prevent secret conninfo in dumps/targets); PG18
+  `pg_subscription` is a shared catalog, so per-database subscription
+  detection/verification filters by `subdbid = current database oid`
+  (otherwise unrelated databases were falsely refused and multi-DB manifests
+  duplicated rows); placement verification SQL corrected to join
+  `pg_database.dattablespace` -> `pg_tablespace.spcname`.
+
+### Live results
+
+Commands (final scripts; native source port 55440, pgrust source 55442):
+
+```bash
+bash /work/art/scripts/ops/logical_upgrade.sh \
+  --pg-bin /usr/lib/postgresql/18/bin \
+  --new-pgrust-bin /work/art/pgrust-0.4-beta-linux-aarch64/bin \
+  --share-dir /work/art/pgrust-0.4-beta-linux-aarch64/bin/share \
+  --host /work/art/run/native-source-sock --port 55440 --user postgres \
+  --db appdb --source-datadir /work/art/run/native-source \
+  --new-datadir /work/art/run/pgrust-target-final \
+  --dump-dir /work/art/dumps/native-to-pgrust-final --new-port 55438 \
+  --globals --metadata \
+  --tablespace-map w191_ts=w191_pg_final \
+  --tablespace-dir w191_pg_final=/work/art/run/ts-pgrust-final \
+  --tablespace-map w191_ts2=w191_pg_final2 \
+  --tablespace-dir w191_pg_final2=/work/art/run/ts-pgrust-final-2 \
+  --slot-mode manifest --subscription-mode manifest \
+  --replication-plan /work/art/dumps/native-to-pgrust-final/replication-plan.txt
+
+bash /work/art/scripts/ops/native_pg_migrate.sh \
+  --new-pg-bin /usr/lib/postgresql/18/bin \
+  --host /work/art/run/pgrust-source-sock --port 55442 --user postgres \
+  --db appdb --source-datadir /work/art/run/pgrust-source \
+  --new-datadir /work/art/run/native-target-1 \
+  --dump-dir /work/art/dumps/pgrust-to-native-w191 --new-port 55450 \
+  --globals --metadata \
+  --tablespace-map w191_pg_src_ts=w191_native_ts \
+  --tablespace-dir w191_native_ts=/work/art/run/ts-native-w191 \
+  --slot-mode manifest \
+  --replication-plan /work/art/dumps/pgrust-to-native-w191/replication-plan.txt
+```
+
+1. **Native PG18.7 -> pgrust 0.4 with mapped tablespaces, slots/subscription
+   plan (`logical-w191-final-success.log`):** exit 0,
+   `LOGICAL_UPGRADE_OK ... tables=4 checksums=4 ... globals=1 metadata=1
+   tablespaces_mapped=2 replication_plan=... replication_source_slots=1
+   replication_source_subscriptions=1`. Source fixture: roles `app_owner`
+   (with `statement_timeout` and role `default_tablespace = w191_ts`) and
+   `app_ro` with test-only passwords; two user tablespaces owned by
+   `app_owner` (`w191_ts` used as `appdb` default + `w191_ts2` for partitioned
+   tables/table/index); `pg_default`/explicit placements across `plain_t`,
+   `part_t`/`part_t_p1`, `default_t`, `second_plain` and indexes; publication
+   `w191_pub`, `hstore`, inactive logical slot `w191_slot` (`test_decoding`),
+   and disabled subscription `w191_sub` with a test-only password in its
+   conninfo. Independent target inspection
+   (`logs/logical-target-final-inspect.txt`) confirmed target tablespaces
+   `w191_pg_final|app_owner` and `w191_pg_final2|app_owner`; `appdb` owner,
+   comment, DB default `w191_pg_final`; every table/index/partition in the
+   mapped target tablespace (none fell back to default); rows `3/2/2/2`,
+   UTF-8 text; role settings including remapped
+   `default_tablespace=w191_pg_final`; slots=0, subscriptions=0; `hstore`
+   extension and publication owner preserved. The plan file is mode `0600`
+   and records `slot=name=w191_slot;type=logical;database=appdb;
+   plugin=test_decoding;...;restart_lsn=0/1C18660;
+   confirmed_flush_lsn=0/1C18698;migrated=false;manual_recreate=required`
+   and `subscription=database=appdb;name=w191_sub;owner=app_owner;
+   enabled=false;active=false;slotname=w191_sub_slot;
+   publications=w191_pub;...;conninfo=REDACTED;...`.
+2. **pgrust 0.4 -> native PG18.7 with mapped tablespace and physical slot
+   plan (`native-w191-success.log`):** exit 0,
+   `NATIVE_PG_MIGRATE_OK ... tables=3 checksums=3 ... globals=1 metadata=1
+   tablespaces_mapped=1 replication_plan=... replication_source_slots=1
+   replication_source_subscriptions=0`. Source fixture: pgrust user
+   tablespace `w191_pg_src_ts` owned by `app_owner` (DB default and table/
+   index placements), role `app_owner` with
+   `default_tablespace = w191_pg_src_ts`, physical slot `w191_pg_slot`.
+   Independent native target inspection
+   (`logs/native-target-pgrust-to-native-inspect.txt`) confirmed tablespace
+   `w191_native_ts|app_owner|/work/art/run/ts-native-w191`, DB default mapped,
+   all three tables/indexes in the mapped tablespace, rows `3/2/2`, UTF-8,
+   role setting remapped to `w191_native_ts`, slots=0, subscriptions=0; plan
+   mode `0600` records `type=physical`, empty plugin/database/LSN fields,
+   `migrated=false;manual_recreate=required`.
+3. **Active slot behavior:** with an active `test_decoding` slot held by
+   `pg_recvlogical`, explicit manifest mode exit 0 and wrote
+   `active=true` in `dumps/active-plan/replication-plan.txt` alongside the
+   inactive slot/subscription; target verified slots=0/subscriptions=0 and
+   warnings repeated manual recreate/resync (`logical-w191-active-slot-success.log`).
+   The receiver was stopped and the slot dropped; default `refuse` still fails
+   closed on slots and subscriptions before dump/target/plan writes.
+4. **Role password login/rotation drill (`logs/auth-drill-summary.txt`):**
+   restored native-source SCRAM hashes in the pgrust target allowed the
+   original source password to log in over a local TCP `scram-sha-256`
+   `pg_hba.conf` rule (`app_owner`); a wrong password was rejected;
+   `ALTER ROLE ... PASSWORD` on the target succeeded; the old password was
+   then rejected and the rotated password logged in successfully. Password
+   values were test-only and never logged/printed by the scripts.
+5. **Extension version update drill (`logical-ext-upgrade.log`):** native
+   PG18 source database `extdb` with `pgcrypto` installed at older version
+   `1.3` and a table/2 rows was migrated by `logical_upgrade.sh --globals`
+   into fresh pgrust target with two mapped tablespaces and slot manifest;
+   exit 0 reported `extension 'pgcrypto' version changed 1.3 -> 1.4
+   (target default_version)` and `extensions_upgraded=1`; unrelated appdb
+   subscription was not falsely attributed to `extdb` after the shared-catalog
+   fix, and the plan was created inside the previously missing `--dump-dir`.
+6. **Negatives (all fail closed; no target/dump dirs created unless noted):**
+   - unmapped source tablespace refused both directions
+     (`logical-unmapped-refused.log`, `native-tablespace-unmapped-refused.log`);
+   - duplicate/conflicting mapping exit 2 (`logical-duplicate-map-refused.log`);
+     missing `--tablespace-dir` exit 2 (`logical-missing-dir-refused.log`);
+   - non-empty target tablespace dir refused with sentinel unchanged
+     (`logical-nonempty-dir-refused.log`); unsafe mode `777` dir refused
+     (`logical-unsafe-dir-refused.log`);
+   - default slot refusal includes remediation (`logical-slot-default-refused.log`,
+     `native-slot-default-refused.log`); default subscription refusal
+     (`logical-subscription-default-refused.log`); slot manifest with
+     subscription mode left `refuse` still refuses subscription before plan
+     write (`slot-manifest-still-refuses-subscriptions` offline case);
+   - dry-run with maps/manifest exit 0 creates no plan/dump/target dirs
+     (`logical-map-manifest-dryrun.log`).
+7. **Secret handling:** plan mode `0600`; `conninfo=REDACTED`; dumps built
+   with `--no-subscriptions`; scan of all logs, dumps, evidence and run dirs
+   for test-only plaintext passwords and the subscription conninfo string
+   found no leaks; only mode-`0600` `globals_*.sql`/filtered globals contain
+   SCRAM verifier hashes (documented sensitive artifacts, never printed).
+
+### Validation and remaining gaps
+
+- Offline: `bash scripts/ops/test_native_pg_migrate.sh` **68 passed, 0 failed**
+  (was 38; new cases cover tablespace map/dir validation/duplicates/unknowns/
+  symlink/non-empty/unsafe/overlap/owner-role/globals, manifest option guards,
+  manifest/active dry-runs, plan path overwrite/symlink/parent/dump-dir,
+  mixed refuse/manifest behavior, logical dry-runs). `bash -n` and
+  `shellcheck` clean on all three scripts; `verify-all.sh` lanes
+  `doc-paths`, `script-lint`, `script-dry-runs`, `security-ratchet` and
+  `git diff --check` recorded in the W191 commit/verification.
+- Docs: this section, `docs/runbooks/upgrade.md`,
+  `docs/architecture/format-and-upgrade-policy.md`,
+  `docs/production/{GOALS,README,verification-gaps}.md`.
+- Remaining: slots/subscriptions are planned for manual recreate, not
+  auto-recreated; LSN/decoding state resets and subscribers must resync;
+  active slots/subscriptions are recorded with `active=true` but require
+  operator stop/resync; conninfo is intentionally not stored in the plan
+  (operator must retain credentials securely); cross-database snapshot
+  consistency remains non-atomic (per-database dumps use separate snapshots;
+  quiesce writes); target tablespace directories are outside the target data
+  dir and must be preserved and backed up with it; mappings are
+  simple-identifier names `[A-Za-z_][A-Za-z0-9_]*` (other source tablespace
+  names fail closed); pgrust-generated `CREATE TABLESPACE`/mapped restore is
+  live-validated on arm64 Docker small fixtures only (no x86_64/release,
+  large-scale/perf, crash/power-loss during target creation, Windows/macOS
+  bash live validation); no Rust changes or engine fixes were needed.

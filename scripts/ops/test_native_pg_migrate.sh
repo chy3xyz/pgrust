@@ -17,6 +17,7 @@ if [ "${1:-}" = "--help" ] || [ "${1:-}" = "-h" ]; then
 fi
 
 TMPROOT=$(mktemp -d "${TMPDIR:-/tmp}/pgrust-native-migrate-test.XXXXXX")
+TMPROOT=$(cd "$TMPROOT" && pwd -P)
 trap 'rm -rf "$TMPROOT"' EXIT HUP INT TERM
 
 PASS_COUNT=0
@@ -588,5 +589,233 @@ run_expect "logical-globals-requires-pg-dumpall" 1 "required tool 'pg_dumpall' n
     --source-datadir "$SRC_DATADIR" --new-datadir "$NEWDATA" --dump-dir "$DUMPDIR" --new-port 55434 \
     --globals --dry-run
 assert_no_path "logical-globals-requires-pg-dumpall" "$NEWDATA" "$DUMPDIR"
+
+
+# --- Tests: W191 tablespace mapping and replication manifest semantics ------
+
+out=$(bash "$MIGRATE" --help)
+case "$out" in
+    *"--tablespace-map"*) ;;
+    *) fail "help-w191-native" "missing --tablespace-map in native_pg_migrate.sh help" ;;
+esac
+case "$out" in
+    *"--replication-plan"*) ;;
+    *) fail "help-w191-native" "missing --replication-plan in native_pg_migrate.sh help" ;;
+esac
+out=$(bash "$LOGICAL" --help)
+case "$out" in
+    *"--slot-mode"*"--subscription-mode"*"--tablespace-dir"*) ;;
+    *) fail "help-w191-logical" "missing W191 options in logical_upgrade.sh help" ;;
+esac
+pass "w191-help-options"
+
+TS_ROW='w191_ts|w191_ts|postgres|postgres'
+TS_ROW2='w191_ts2|w191_ts2|postgres|postgres'
+TS_OWNER_ROW='w191_ts|w191_ts|app_owner|app_owner'
+SLOT_ROW='w191_slot|logical|appdb|test_decoding|false|false|0/16B3748|0/16B3748'
+SLOT_ACTIVE_ROW='w191_act|logical|appdb|test_decoding|false|true|0/16B3800|0/16B3800'
+SUB_ROW='w191_sub|postgres|false|false|w191_slot|w191_pub|false|off|REDACTED'
+
+new_case "ts-map-unmapped-source"
+mkdir -p "$CASE_DIR/ts_dst"
+run_expect "ts-map-unmapped-source-refused" 1 "source non-default tablespace 'w191_ts2' is not mapped" -- \
+    env STUB_TABLESPACES="$(printf '%s\n%s' "$TS_ROW" "$TS_ROW2")" "$MIGRATE" "${BASE_ARGS[@]}" \
+    --tablespace-map w191_ts=w191_new --tablespace-dir "w191_new=$CASE_DIR/ts_dst" --dry-run
+assert_no_path "ts-map-unmapped-source-refused" "$NEWDATA" "$DUMPDIR"
+
+new_case "ts-map-unknown-source"
+mkdir -p "$CASE_DIR/ts_dst" "$CASE_DIR/ts_other"
+run_expect "ts-map-unknown-source-refused" 1 "--tablespace-map source tablespace 'w191_missing' does not exist on source" -- \
+    env STUB_TABLESPACES="$TS_ROW" "$MIGRATE" "${BASE_ARGS[@]}" \
+    --tablespace-map w191_ts=w191_new --tablespace-dir "w191_new=$CASE_DIR/ts_dst" \
+    --tablespace-map w191_missing=w191_other --tablespace-dir "w191_other=$CASE_DIR/ts_other" --dry-run
+assert_no_path "ts-map-unknown-source-refused" "$NEWDATA" "$DUMPDIR"
+
+new_case "ts-map-duplicate-source"
+mkdir -p "$CASE_DIR/ts_a" "$CASE_DIR/ts_b"
+run_expect "ts-map-duplicate-source-refused" 2 "duplicate --tablespace-map source tablespace 'w191_ts'" -- \
+    "$MIGRATE" "${BASE_ARGS[@]}" \
+    --tablespace-map w191_ts=w191_a --tablespace-map w191_ts=w191_b \
+    --tablespace-dir "w191_a=$CASE_DIR/ts_a" --tablespace-dir "w191_b=$CASE_DIR/ts_b" --dry-run
+assert_no_path "ts-map-duplicate-source-refused" "$NEWDATA" "$DUMPDIR"
+
+new_case "ts-map-duplicate-target"
+mkdir -p "$CASE_DIR/ts_a"
+run_expect "ts-map-duplicate-target-refused" 2 "duplicate --tablespace-map target tablespace 'w191_new'" -- \
+    env STUB_TABLESPACES="$(printf '%s\n%s' "$TS_ROW" "$TS_ROW2")" "$MIGRATE" "${BASE_ARGS[@]}" \
+    --tablespace-map w191_ts=w191_new --tablespace-map w191_ts2=w191_new \
+    --tablespace-dir "w191_new=$CASE_DIR/ts_a" --dry-run
+
+new_case "ts-dir-missing-target"
+run_expect "ts-map-missing-dir-refused" 2 "--tablespace-map target 'w191_new' requires --tablespace-dir" -- \
+    env STUB_TABLESPACES="$TS_ROW" "$MIGRATE" "${BASE_ARGS[@]}" \
+    --tablespace-map w191_ts=w191_new --dry-run
+
+new_case "ts-dir-unknown-target"
+mkdir -p "$CASE_DIR/ts_a" "$CASE_DIR/ts_b"
+run_expect "ts-dir-unknown-target-refused" 2 "--tablespace-dir target 'w191_other' is not referenced" -- \
+    env STUB_TABLESPACES="$TS_ROW" "$MIGRATE" "${BASE_ARGS[@]}" \
+    --tablespace-map w191_ts=w191_new --tablespace-dir "w191_new=$CASE_DIR/ts_a" \
+    --tablespace-dir "w191_other=$CASE_DIR/ts_b" --dry-run
+
+new_case "ts-dir-relative"
+run_expect "ts-dir-relative-refused" 2 "must be an absolute path" -- \
+    env STUB_TABLESPACES="$TS_ROW" "$MIGRATE" "${BASE_ARGS[@]}" \
+    --tablespace-map w191_ts=w191_new --tablespace-dir "w191_new=relative/dir" --dry-run
+
+new_case "ts-dir-nonempty"
+mkdir -p "$CASE_DIR/ts_dst"
+printf 'sentinel\n' > "$CASE_DIR/ts_dst/keep.txt"
+run_expect "ts-dir-nonempty-refused" 1 "refusing non-empty target tablespace directory" -- \
+    env STUB_TABLESPACES="$TS_ROW" "$MIGRATE" "${BASE_ARGS[@]}" \
+    --tablespace-map w191_ts=w191_new --tablespace-dir "w191_new=$CASE_DIR/ts_dst" --dry-run
+if [ "$(cat "$CASE_DIR/ts_dst/keep.txt" 2>/dev/null || true)" != "sentinel" ]; then
+    fail "ts-dir-nonempty-refused" "sentinel file changed"
+fi
+assert_no_path "ts-dir-nonempty-refused" "$NEWDATA" "$DUMPDIR"
+
+new_case "ts-dir-unsafe-mode"
+mkdir -p "$CASE_DIR/ts_dst"
+chmod 777 "$CASE_DIR/ts_dst"
+run_expect "ts-dir-unsafe-mode-refused" 1 "unsafe permissions on --tablespace-dir" -- \
+    env STUB_TABLESPACES="$TS_ROW" "$MIGRATE" "${BASE_ARGS[@]}" \
+    --tablespace-map w191_ts=w191_new --tablespace-dir "w191_new=$CASE_DIR/ts_dst" --dry-run
+chmod 700 "$CASE_DIR/ts_dst"
+assert_no_path "ts-dir-unsafe-mode-refused" "$NEWDATA" "$DUMPDIR"
+
+new_case "ts-dir-symlink"
+mkdir -p "$CASE_DIR/ts_real"
+ln -s "$CASE_DIR/ts_real" "$CASE_DIR/ts_link"
+run_expect "ts-dir-symlink-refused" 1 "symlink component" -- \
+    env STUB_TABLESPACES="$TS_ROW" "$MIGRATE" "${BASE_ARGS[@]}" \
+    --tablespace-map w191_ts=w191_new --tablespace-dir "w191_new=$CASE_DIR/ts_link" --dry-run
+assert_no_path "ts-dir-symlink-refused" "$NEWDATA" "$DUMPDIR"
+
+new_case "ts-dir-missing-parent"
+run_expect "ts-dir-missing-parent-refused" 1 "parent directory does not exist" -- \
+    env STUB_TABLESPACES="$TS_ROW" "$MIGRATE" "${BASE_ARGS[@]}" \
+    --tablespace-map w191_ts=w191_new --tablespace-dir "w191_new=$CASE_DIR/no-parent/ts_dst" --dry-run
+assert_no_path "ts-dir-missing-parent-refused" "$NEWDATA" "$DUMPDIR"
+
+new_case "ts-dir-overlap-newdatadir"
+run_expect "ts-dir-overlap-newdatadir-refused" 1 "overlaps --new-datadir" -- \
+    env STUB_TABLESPACES="$TS_ROW" "$MIGRATE" "${BASE_ARGS[@]}" \
+    --tablespace-map w191_ts=w191_new --tablespace-dir "w191_new=$NEWDATA" --dry-run
+assert_no_path "ts-dir-overlap-newdatadir-refused" "$NEWDATA" "$DUMPDIR"
+
+new_case "ts-owner-role-no-globals"
+mkdir -p "$CASE_DIR/ts_dst"
+run_expect "ts-owner-role-no-globals-refused" 1 "is owned by role 'app_owner' but --globals was not given" -- \
+    env STUB_TABLESPACES="$TS_OWNER_ROW" "$MIGRATE" "${BASE_ARGS[@]}" \
+    --tablespace-map w191_ts=w191_new --tablespace-dir "w191_new=$CASE_DIR/ts_dst" --dry-run
+assert_no_path "ts-owner-role-no-globals-refused" "$NEWDATA" "$DUMPDIR"
+
+new_case "ts-valid-missing-dir-dryrun"
+out=$(env STUB_TABLESPACES="$TS_ROW" "$MIGRATE" "${BASE_ARGS[@]}" \
+    --tablespace-map w191_ts=w191_new --tablespace-dir "w191_new=$CASE_DIR/ts_future" --dry-run 2>&1) || \
+    fail "ts-valid-map-dry-run-native" "expected exit 0"
+case "$out" in *"tablespace-map=enabled maps=1"*) ;; *) fail "ts-valid-map-dry-run-native" "missing tablespace-map info: $out" ;; esac
+pass "ts-valid-map-dry-run-native"
+assert_no_path "ts-valid-map-dry-run-native" "$NEWDATA" "$DUMPDIR" "$CASE_DIR/ts_future"
+
+new_case "ts-valid-existing-empty-dir-dryrun"
+mkdir -p "$CASE_DIR/ts_dst"
+chmod 700 "$CASE_DIR/ts_dst"
+out=$(env STUB_TABLESPACES="$TS_ROW" "$MIGRATE" "${BASE_ARGS[@]}" \
+    --tablespace-map w191_ts=w191_new --tablespace-dir "w191_new=$CASE_DIR/ts_dst" --dry-run 2>&1) || \
+    fail "ts-valid-map-existing-dir-dry-run-native" "expected exit 0"
+case "$out" in *"tablespace-map=enabled maps=1"*) ;; *) fail "ts-valid-map-existing-dir-dry-run-native" "missing tablespace-map info: $out" ;; esac
+pass "ts-valid-map-existing-dir-dry-run-native"
+assert_no_path "ts-valid-map-existing-dir-dry-run-native" "$NEWDATA" "$DUMPDIR"
+
+new_case "ts-valid-logical-dryrun"
+out=$(env STUB_TABLESPACES="$TS_OWNER_ROW" bash "$LOGICAL" "${LG_BASE_ARGS[@]}" \
+    --new-datadir "$NEWDATA" --dump-dir "$DUMPDIR" --globals \
+    --tablespace-map w191_ts=w191_new --tablespace-dir "w191_new=$CASE_DIR/ts_dst" --dry-run 2>&1) || \
+    fail "ts-valid-map-dry-run-logical" "expected exit 0"
+case "$out" in *"tablespace-map=enabled maps=1"*) ;; *) fail "ts-valid-map-dry-run-logical" "missing tablespace-map info: $out" ;; esac
+pass "ts-valid-map-dry-run-logical"
+assert_no_path "ts-valid-map-dry-run-logical" "$NEWDATA" "$DUMPDIR" "$CASE_DIR/ts_dst"
+
+new_case "slot-mode-invalid"
+run_expect "slot-mode-invalid-refused" 2 "--slot-mode must be refuse or manifest" -- \
+    "$MIGRATE" "${BASE_ARGS[@]}" --slot-mode bogus --dry-run
+new_case "subscription-mode-invalid"
+run_expect "subscription-mode-invalid-refused" 2 "--subscription-mode must be refuse or manifest" -- \
+    "$MIGRATE" "${BASE_ARGS[@]}" --subscription-mode bogus --dry-run
+new_case "manifest-plan-required"
+run_expect "slot-manifest-requires-plan" 2 "requires --replication-plan FILE" -- \
+    "$MIGRATE" "${BASE_ARGS[@]}" --slot-mode manifest --dry-run
+new_case "plan-requires-manifest"
+run_expect "plan-without-manifest-refused" 2 "--replication-plan requires --slot-mode manifest" -- \
+    "$MIGRATE" "${BASE_ARGS[@]}" --replication-plan "$CASE_DIR/plan.txt" --dry-run
+
+new_case "slot-manifest-dryrun"
+out=$(env STUB_SLOTS="$SLOT_ROW" "$MIGRATE" "${BASE_ARGS[@]}" \
+    --slot-mode manifest --replication-plan "$CASE_DIR/plan.txt" --dry-run 2>&1) || \
+    fail "slot-manifest-dry-run-native" "expected exit 0"
+case "$out" in *"slot-mode=manifest"*"source_slots_present=1"*) ;; *) fail "slot-manifest-dry-run-native" "missing manifest dry-run info: $out" ;; esac
+pass "slot-manifest-dry-run-native"
+assert_no_path "slot-manifest-dry-run-native" "$NEWDATA" "$DUMPDIR" "$CASE_DIR/plan.txt"
+
+new_case "slot-active-manifest-dryrun"
+out=$(env STUB_SLOTS="$SLOT_ACTIVE_ROW" "$MIGRATE" "${BASE_ARGS[@]}" \
+    --slot-mode manifest --replication-plan "$CASE_DIR/plan.txt" --dry-run 2>&1) || \
+    fail "slot-active-manifest-dry-run-native" "expected exit 0"
+case "$out" in *"source_slots_present=1"*) ;; *) fail "slot-active-manifest-dry-run-native" "missing active slot presence: $out" ;; esac
+pass "slot-active-manifest-dry-run-native"
+assert_no_path "slot-active-manifest-dry-run-native" "$NEWDATA" "$DUMPDIR" "$CASE_DIR/plan.txt"
+
+new_case "sub-manifest-dryrun"
+out=$(env STUB_SUBSCRIPTIONS="$SUB_ROW" "$MIGRATE" "${BASE_ARGS[@]}" \
+    --subscription-mode manifest --replication-plan "$CASE_DIR/plan.txt" --dry-run 2>&1) || \
+    fail "subscription-manifest-dry-run-native" "expected exit 0"
+case "$out" in *"subscription-mode=manifest"*"source_subscriptions_present=1"*) ;; *) fail "subscription-manifest-dry-run-native" "missing subscription manifest info: $out" ;; esac
+pass "subscription-manifest-dry-run-native"
+assert_no_path "subscription-manifest-dry-run-native" "$NEWDATA" "$DUMPDIR" "$CASE_DIR/plan.txt"
+
+new_case "sub-manifest-dryrun-logical"
+out=$(env STUB_SUBSCRIPTIONS="$SUB_ROW" bash "$LOGICAL" "${LG_BASE_ARGS[@]}" \
+    --new-datadir "$NEWDATA" --dump-dir "$DUMPDIR" \
+    --subscription-mode manifest --replication-plan "$CASE_DIR/plan.txt" --dry-run 2>&1) || \
+    fail "subscription-manifest-dry-run-logical" "expected exit 0"
+case "$out" in *"subscription-mode=manifest"*"source_subscriptions_present=1"*) ;; *) fail "subscription-manifest-dry-run-logical" "missing subscription manifest info: $out" ;; esac
+pass "subscription-manifest-dry-run-logical"
+assert_no_path "subscription-manifest-dry-run-logical" "$NEWDATA" "$DUMPDIR" "$CASE_DIR/plan.txt"
+
+new_case "plan-existing"
+printf 'sentinel\n' > "$CASE_DIR/plan.txt"
+run_expect "plan-existing-refused" 1 "refusing existing --replication-plan path" -- \
+    "$MIGRATE" "${BASE_ARGS[@]}" --slot-mode manifest --replication-plan "$CASE_DIR/plan.txt" --dry-run
+if [ "$(cat "$CASE_DIR/plan.txt" 2>/dev/null || true)" != "sentinel" ]; then
+    fail "plan-existing-refused" "existing plan file changed"
+fi
+assert_no_path "plan-existing-refused" "$NEWDATA" "$DUMPDIR"
+
+new_case "plan-symlink"
+printf 'sentinel\n' > "$CASE_DIR/real.txt"
+ln -s "$CASE_DIR/real.txt" "$CASE_DIR/plan.link"
+run_expect "plan-symlink-refused" 1 "refusing symlink --replication-plan path" -- \
+    "$MIGRATE" "${BASE_ARGS[@]}" --slot-mode manifest --replication-plan "$CASE_DIR/plan.link" --dry-run
+assert_no_path "plan-symlink-refused" "$NEWDATA" "$DUMPDIR"
+
+new_case "plan-parent-missing"
+run_expect "plan-parent-missing-refused" 1 "--replication-plan parent directory does not exist" -- \
+    "$MIGRATE" "${BASE_ARGS[@]}" --slot-mode manifest --replication-plan "$CASE_DIR/no-dir/plan.txt" --dry-run
+assert_no_path "plan-parent-missing-refused" "$NEWDATA" "$DUMPDIR"
+
+new_case "plan-inside-dumpdir"
+out=$(env STUB_SLOTS="$SLOT_ROW" STUB_SUBSCRIPTIONS="$SUB_ROW" "$MIGRATE" "${BASE_ARGS[@]}" \
+    --slot-mode manifest --subscription-mode manifest --replication-plan "$DUMPDIR/plan.txt" --dry-run 2>&1) || \
+    fail "plan-dumpdir-missing-allowed-dry-run" "expected exit 0"
+case "$out" in *"replication-plan=$DUMPDIR/plan.txt"*) ;; *) fail "plan-dumpdir-missing-allowed-dry-run" "missing plan path: $out" ;; esac
+pass "plan-dumpdir-missing-allowed-dry-run"
+assert_no_path "plan-dumpdir-missing-allowed-dry-run" "$NEWDATA" "$DUMPDIR"
+
+new_case "slot-manifest-sub-refuse"
+run_expect "slot-manifest-still-refuses-subscriptions" 1 "source database 'appdb' has subscription(s): w191_sub" -- \
+    env STUB_SLOTS="$SLOT_ROW" STUB_SUBSCRIPTIONS="$SUB_ROW" "$MIGRATE" "${BASE_ARGS[@]}" \
+    --slot-mode manifest --replication-plan "$CASE_DIR/plan.txt" --dry-run
+assert_no_path "slot-manifest-still-refuses-subscriptions" "$NEWDATA" "$DUMPDIR" "$CASE_DIR/plan.txt"
 
 printf '%s: %s passed, %s failed\n' "$SCRIPT_NAME" "$PASS_COUNT" "$FAIL_COUNT"

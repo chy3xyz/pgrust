@@ -364,6 +364,7 @@ and the release/signing workflow still have no executed-run evidence here.
 | W186 | SyncRep wait timeout/interrupt lost-wakeup fix: `WaitLatch`/`WaitLatchOrSocket` drain pending timeout handlers at entry before parking (old artifact 1/8 hang on 8000-savepoint `COMMIT PREPARED` `statement_timeout=1ms` with sync standby down; fixed 8/8 ~5-10ms), `SyncRepWaitForLSN` cancel cleanup on error; native PG18.7 vs pgrust matrix (normal commit statement_timeout ignored; cancel/terminate/disconnect/2PC timeout WARNING+local commit; timeout=0 blocks; checksum `7:c7c1a24dd67927e4f4d201563fad0fb4`); 27 latch + 10 syncrep tests, fresh arm64 dist artifact `c574af7f...d99e7`, main_main check/security-ratchet/doc-paths/script gates; evidence `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w186-syncrep-timeout/`; single-host arm64 only, no x86_64/hosted CI/production HA |
 | W193 | SyncRep timeout/cancel C semantics wired into repeatable multi-container HA drill gate: `ha_multicontainer_drill.sh` `syncrep_timeout_semantics` stage (standby container network disconnect; normal sync commit `statement_timeout=500ms` ignored/blocked 1366ms then `pg_cancel_backend` local 53ms; `COMMIT PREPARED` 500ms warning+local 571ms; `5x` 8000-savepoint `COMMIT PREPARED` `statement_timeout=1ms` all warning+local 51..58ms no hang, waiters/prepared 0; cancel/terminate/client-disconnect; pre-resume primary 9/standby 0 rows, post-resume sync+row 930, rows checksum `10:fe4fcb72...` full `18:79782577...` matched, no silent ack); strict `experimental_report.py ha-multicontainer` `syncrep_timeout` block validation (old reports rejected); `test_ha_multicontainer_report.py` 17 tests (+2), `test_replication_drills.sh` 114 (+7); full live drill PASS 32s on W186 arm64 artifact tar `b12554f3...e97662` + validator PASS + cleanup 0/0/0; no Rust/workflow change; evidence `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w193-syncrep-timeout-drill/`; single Docker host/arm64 only, no x86_64/hosted CI/production HA |
 | W177 | Migration metadata closure: `logical_upgrade.sh`/`native_pg_migrate.sh` `--globals`/`--metadata` roles + DB/object owners/ACLs/comments/settings/publications live-validated both directions, secret-safe globals mode `0600`, fail-closed tablespace/slot/subscription guards; 38 offline tests; evidence `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w177-migration-metadata/` (`docs/production/upgrade-live-results.md` W177) |
+| W191 | Migration tablespace mapping + replication plans: both scripts gain `--tablespace-map OLD=NEW --tablespace-dir NEW=ABS_DIR` (explicit placement/owner migration, fail-closed defaults) and `--slot-mode/--subscription-mode manifest --replication-plan FILE` (0600, conninfo redacted, never auto-copied); live-validated both directions native PG18.7 <-> pgrust 0.4 on W168 arm64 artifact incl. active-slot/extension-upgrade/SCRAM drills and negatives; 68 offline tests; evidence `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w191-migration-tablespaces/` (`docs/production/upgrade-live-results.md` W191) |
 | W173 | Real v0.3.1 → v0.4 cross-version upgrade drill: built v0.3.1 `1bc8065fa9` `postgres` (SHA-256 `ca214f2a...fad1334`), live `postgres:18 --network none` preflight positive V1_MAGIC scan + read-only proof, direct v0.4 startup (legacy absent `PGRUST_FORMAT` accepted on ordinary data; v0.3 columnar refused `0A000`; pg_checksums refuses V1_MAGIC), `logical_upgrade.sh --all-databases` restored 3 DBs incl. v0.3 `pgrcolumnar` into fresh v0.4 (identical snapshots/sequences/views, new `pgrc_*` layout), failed partial-restore safety, v0.3.1 snapshot rollback, and same-format swap f1f6ea6 ↔ 43a5936 preserving marker/data; preflight legacy current-initdb WARN fix + offline tests wired into `script-dry-runs`; evidence `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w173-upgrade/` (`docs/production/upgrade-live-results.md`) |
 | W27 | Live short connection soak validation + child log-flush fix (`docs/production/soak-live-results.md`) |
 | W28 | Experimental pgrust fault-injection results (`docs/production/fault-injection-pgrust-results.md`) |
@@ -803,7 +804,32 @@ details in `docs/production/upgrade-live-results.md` W177. Remaining: tablespace
 and slot/subscription automatic migration, role password-login/rotation
 checks, cross-DB snapshots, production cutover/TLS, large-scale/x86_64/hosted
 CI, columnar reloptions/partitioned conversion and prior-version metadata
-rehearsal.
+rehearsal. (Tablespace mapping and slot/subscription manifest plans added by
+W191 below.)
+
+## W191 migration tablespace mapping and replication plans (2026-12-24)
+
+Local Linux arm64 Docker (`postgres:18 --network none`, non-root `postgres`,
+official PG18.7 tools) live validation on the reused W168 pgrust 0.4-beta
+arm64 artifact (`f1f6ea6c2e`, tarball SHA-256 `97b6218d...825ae`): both
+`scripts/ops/logical_upgrade.sh` and `scripts/ops/native_pg_migrate.sh` gained
+repeatable `--tablespace-map OLD=NEW --tablespace-dir NEW=ABS_DIR` (explicit,
+fail-closed validation; unmapped/duplicate/unknown/non-empty/unsafe-dir
+refused before writes) and `--slot-mode/--subscription-mode refuse|manifest`
++ `--replication-plan FILE` (0600, conninfo redacted, never auto-copied,
+`pg_dump --no-subscriptions`). Native PG18.7 -> pgrust 0.4 with 2 mapped
+tablespaces + slot/subscription manifest exit 0 (placement/database-default/
+owner/role `default_tablespace` preserved, target slots=subscriptions=0);
+pgrust 0.4 -> native PG18.7 with 1 mapped tablespace + physical slot manifest
+exit 0. Active-slot, extension-upgrade (pgcrypto 1.3->1.4) and SCRAM
+login/rotation drills passed; negatives fail closed with no writes; secret
+scan clean outside test fixtures. Offline
+`scripts/ops/test_native_pg_migrate.sh` **68 passed, 0 failed**; no Rust
+changes. Evidence:
+`/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w191-migration-tablespaces/`;
+details in `docs/production/upgrade-live-results.md` W191. Remaining: slots/
+subscriptions manual recreate only (LSN reset/resync, conninfo not stored),
+cross-DB snapshots, large-scale/x86_64/hosted CI, production cutover/TLS.
 
 Repository-relative paths in this index were checked to exist in this checkout
 as part of the W14 docs sync; see `docs/production/verification-gaps.md` for
