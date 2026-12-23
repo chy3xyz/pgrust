@@ -16,6 +16,8 @@ PHYSICAL="$SCRIPT_DIR/physical_failover_drill.sh"
 SPLITBRAIN="$SCRIPT_DIR/ha_splitbrain_drill.sh"
 SYNCREP="$SCRIPT_DIR/sync_replication_drill.sh"
 WALGEN="$SCRIPT_DIR/walgen_lifecycle_drill.sh"
+HAQUORUM="$SCRIPT_DIR/ha_quorum_drill.sh"
+WITNESS="$SCRIPT_DIR/quorum_witness.pl"
 PROXY_SCRIPT="$SCRIPT_DIR/tcp_partition_proxy.pl"
 
 usage() {
@@ -54,6 +56,14 @@ if [ ! -f "$WALGEN" ]; then
     printf '%s: error: missing script: %s\n' "$SCRIPT_NAME" "$WALGEN" >&2
     exit 1
 fi
+if [ ! -f "$HAQUORUM" ]; then
+    printf '%s: error: missing script: %s\n' "$SCRIPT_NAME" "$HAQUORUM" >&2
+    exit 1
+fi
+if [ ! -f "$WITNESS" ]; then
+    printf '%s: error: missing script: %s\n' "$SCRIPT_NAME" "$WITNESS" >&2
+    exit 1
+fi
 if [ ! -f "$PROXY_SCRIPT" ]; then
     printf '%s: error: missing script: %s\n' "$SCRIPT_NAME" "$PROXY_SCRIPT" >&2
     exit 1
@@ -65,6 +75,8 @@ unset PHYSICAL_REPLICA_FLAVOR REPL_PRIMARY_MODE REPL_WORK_DIR REPL_REPORT_FILE
 unset SB_WORK_DIR SB_REPORT_FILE SB_SCHEMA SB_TIMEOUT
 unset ARTIFACT_DIR ART WALGEN_WORK_DIR WALGEN_EVIDENCE_DIR WALGEN_PRIMARY_PORT
 unset WALGEN_STANDBY_PORT WALGEN_ITERATIONS WALGEN_TIMEOUT
+unset HAQ_WORK_DIR HAQ_REPORT_FILE HAQ_TIMEOUT HAQ_PRIMARY_PORT
+unset HAQ_STANDBY_PORT HAQ_PROXY_PORT HAQ_WITNESS1_PORT HAQ_WITNESS2_PORT HAQ_WITNESS3_PORT
 
 TMPROOT=$(mktemp -d "${TMPDIR:-/tmp}/pgrust-repl-drill-test.XXXXXX")
 trap 'rm -rf "$TMPROOT"' EXIT HUP INT TERM
@@ -622,6 +634,161 @@ if command -v perl >/dev/null 2>&1; then
     wait "$ECHO_PID" 2>/dev/null || true
 else
     not_ok "tcp_partition_proxy.pl forwarding smoke test requires perl"
+fi
+
+# --- ha_quorum_drill.sh ----------------------------------------------------
+
+if run_expect 0 "ha_quorum --help" bash "$HAQUORUM" --help \
+    && grep -q -- '--experimental-ha-quorum' "$OUT" \
+    && grep -q -- '--check' "$OUT" \
+    && grep -q -- '--report' "$OUT" \
+    && grep -q -- '--standby-port' "$OUT" \
+    && grep -q -- '--witness1-port' "$OUT" \
+    && grep -q 'NOT production HA/fencing/quorum/consensus' "$OUT"; then
+    ok "ha_quorum_drill --help documents experimental gate, quorum simulation and report options"
+else
+    not_ok "ha_quorum_drill --help"
+fi
+
+if run_expect 0 "quorum witness syntax check" perl -c "$WITNESS"; then
+    ok "quorum_witness.pl compiles under perl"
+else
+    not_ok "quorum_witness.pl syntax"
+fi
+
+if command -v perl >/dev/null 2>&1; then
+    WSTATE="$TMPROOT/witness-state.txt"
+    WLOG="$TMPROOT/witness.log"
+    WREADY="$TMPROOT/witness.ready"
+    WPORT=$(perl -MIO::Socket::INET -e '
+        my $s = IO::Socket::INET->new(LocalAddr => "127.0.0.1", LocalPort => 0, Proto => "tcp", Listen => 1, ReuseAddr => 1) or die $!;
+        print $s->sockport;') || WPORT=""
+    witness_req() {
+        perl -MIO::Socket::INET -e '
+            my ($port, $req) = @ARGV;
+            my $s = IO::Socket::INET->new(PeerAddr => "127.0.0.1", PeerPort => $port, Proto => "tcp", Timeout => 3) or die $!;
+            print $s "$req\n";
+            my $r = <$s>; chomp $r if defined $r; print "$r\n";' "$1" "$2" 2>/dev/null || true
+    }
+    if [ -n "$WPORT" ]; then
+        rm -f "$WSTATE" "$WLOG" "$WREADY"
+        perl "$WITNESS" --listen-port "$WPORT" --state-file "$WSTATE" \
+            --log "$WLOG" --ready-file "$WREADY" >"$TMPROOT/witness-stderr.log" 2>&1 &
+        WPID=$!
+        wi=0
+        while [ ! -s "$WREADY" ] && [ "$wi" -lt 100 ]; do sleep 0.05; wi=$((wi + 1)); done
+        WR1=$(witness_req "$WPORT" "VOTE 1 primary 5000")
+        WR2=$(witness_req "$WPORT" "VOTE 1 standby 5000")
+        WR3=$(witness_req "$WPORT" "VOTE 2 standby 5000")
+        WR4=$(witness_req "$WPORT" "VOTE 1 standby 5000")
+        kill -TERM "$WPID" 2>/dev/null || true
+        wait "$WPID" 2>/dev/null || true
+        rm -f "$WREADY"
+        perl "$WITNESS" --listen-port "$WPORT" --state-file "$WSTATE" \
+            --log "$WLOG" --ready-file "$WREADY" >>"$TMPROOT/witness-stderr.log" 2>&1 &
+        WPID=$!
+        wi=0
+        while [ ! -s "$WREADY" ] && [ "$wi" -lt 100 ]; do sleep 0.05; wi=$((wi + 1)); done
+        WR5=$(witness_req "$WPORT" "VOTE 1 primary 5000")
+        WR6=$(witness_req "$WPORT" "STATUS")
+        kill -TERM "$WPID" 2>/dev/null || true
+        wait "$WPID" 2>/dev/null || true
+        if grep -q 'GRANTED term=1 candidate=primary renewal=0' <<< "$WR1" \
+            && grep -q 'REFUSED code=STALE_EPOCH' <<< "$WR2" \
+            && grep -q 'GRANTED term=2 candidate=standby renewal=0' <<< "$WR3" \
+            && grep -q 'REFUSED code=STALE_EPOCH' <<< "$WR4" \
+            && grep -q 'REFUSED code=STALE_EPOCH' <<< "$WR5" \
+            && grep -q 'term=2 holder=standby' <<< "$WR6"; then
+            ok "quorum_witness.pl grants monotonic terms, rejects stale/different-holder votes, persists state across restart"
+        else
+            not_ok "quorum_witness.pl vote/stale/restart smoke test" "r1='$WR1' r2='$WR2' r3='$WR3' r4='$WR4' r5='$WR5' r6='$WR6'"
+        fi
+    else
+        not_ok "quorum_witness.pl smoke test setup" "no free port"
+    fi
+else
+    not_ok "quorum_witness.pl smoke test requires perl"
+fi
+
+BEFORE_HAQ_CHECK=$(find "$WORK" -mindepth 1 | wc -l | tr -d ' ')
+if run_expect 0 "ha_quorum --check" bash "$HAQUORUM" --check \
+    --pg-bin "$PG_BIN" --pgrust-bin "$PGRUST_BIN" --pgrust-share-dir "$PGRUST_BIN/share" \
+    --primary-port 55632 --standby-port 55633 --proxy-port 55634 \
+    --witness1-port 55635 --witness2-port 55636 --witness3-port 55637 \
+    --work-dir "$WORK" \
+    && grep -q 'ha_quorum_drill: check OK' "$OUT" \
+    && grep -q 'ports: primary=55632 standby=55633 proxy=55634 witness1=55635 witness2=55636 witness3=55637' "$OUT" \
+    && grep -q 'quorum: voters=3 majority=2 lease_initial_epoch=1 lease_new_epoch=2' "$OUT" \
+    && grep -q 'fence: policy=manual-sigstop before_promotion=1 automatic_fencing=0' "$OUT" \
+    && grep -q 'experimental_ha_quorum=0 (live requires --experimental-ha-quorum)' "$OUT" \
+    && grep -q 'minority-quorum-refusal stale-epoch-refusal fenced-promotion-tli-bump rebuild-rejoin-sync' "$OUT"; then
+    AFTER_HAQ_CHECK=$(find "$WORK" -mindepth 1 | wc -l | tr -d ' ')
+    if [ "$BEFORE_HAQ_CHECK" = "$AFTER_HAQ_CHECK" ]; then
+        ok "ha_quorum_drill --check validates stubs/ports/work dir and creates no temp artifacts"
+    else
+        not_ok "ha_quorum_drill --check created temp artifacts"
+    fi
+else
+    not_ok "ha_quorum_drill --check" "$(cat "$ERR")"
+fi
+
+if run_expect 0 "ha_quorum --check --experimental-ha-quorum" bash "$HAQUORUM" --check \
+    --pg-bin "$PG_BIN" --pgrust-bin "$PGRUST_BIN" --pgrust-share-dir "$PGRUST_BIN/share" \
+    --experimental-ha-quorum --work-dir "$WORK" \
+    && grep -q 'experimental_ha_quorum=1 (live simulation enabled; production_supported=false)' "$OUT"; then
+    ok "ha_quorum_drill --check reports experimental gate enabled with production_supported=false"
+else
+    not_ok "ha_quorum_drill --check --experimental-ha-quorum" "$(cat "$ERR")"
+fi
+
+BEFORE_HAQ_GATE=$(find "$WORK" -mindepth 1 | wc -l | tr -d ' ')
+if run_expect 3 "ha_quorum default gate" bash "$HAQUORUM" \
+    --pg-bin "$PG_BIN" --pgrust-bin "$PGRUST_BIN" --pgrust-share-dir "$PGRUST_BIN/share" \
+    --work-dir "$WORK" && grep -q 'GATED' "$ERR"; then
+    AFTER_HAQ_GATE=$(find "$WORK" -mindepth 1 | wc -l | tr -d ' ')
+    if [ "$BEFORE_HAQ_GATE" = "$AFTER_HAQ_GATE" ]; then
+        ok "ha_quorum_drill live run without --experimental-ha-quorum exits 3 and creates no temp dirs"
+    else
+        not_ok "ha_quorum_drill gated run created temp artifacts"
+    fi
+else
+    not_ok "ha_quorum_drill default gate"
+fi
+
+if run_expect 2 "ha_quorum witness port 5432 rejected" bash "$HAQUORUM" --check \
+    --pg-bin "$PG_BIN" --pgrust-bin "$PGRUST_BIN" --pgrust-share-dir "$PGRUST_BIN/share" \
+    --witness2-port 5432 --work-dir "$WORK" \
+    && grep -q 'witness2 port 5432 is refused' "$ERR"; then
+    ok "ha_quorum_drill refuses witness port 5432"
+else
+    not_ok "ha_quorum_drill witness port 5432 rejection"
+fi
+
+if run_expect 2 "ha_quorum duplicate ports rejected" bash "$HAQUORUM" --check \
+    --pg-bin "$PG_BIN" --pgrust-bin "$PGRUST_BIN" --pgrust-share-dir "$PGRUST_BIN/share" \
+    --standby-port 55643 --witness1-port 55643 --work-dir "$WORK" \
+    && grep -q 'must all be distinct' "$ERR"; then
+    ok "ha_quorum_drill rejects duplicate standby/witness ports"
+else
+    not_ok "ha_quorum_drill duplicate port rejection"
+fi
+
+if run_expect 2 "ha_quorum bad witness port rejected" bash "$HAQUORUM" --check \
+    --pg-bin "$PG_BIN" --pgrust-bin "$PGRUST_BIN" --pgrust-share-dir "$PGRUST_BIN/share" \
+    --witness3-port 1023 --work-dir "$WORK" \
+    && grep -q "invalid witness3 port '1023'" "$ERR"; then
+    ok "ha_quorum_drill validates witness port format/range"
+else
+    not_ok "ha_quorum_drill witness port format validation"
+fi
+
+if run_expect 2 "ha_quorum bad timeout rejected" bash "$HAQUORUM" --check \
+    --pg-bin "$PG_BIN" --pgrust-bin "$PGRUST_BIN" --pgrust-share-dir "$PGRUST_BIN/share" \
+    --timeout 601 --work-dir "$WORK" \
+    && grep -q -- '--timeout must be between 1 and 600' "$ERR"; then
+    ok "ha_quorum_drill validates --timeout bounds"
+else
+    not_ok "ha_quorum_drill --timeout validation"
 fi
 
 # --- ha_splitbrain_drill.sh -------------------------------------------------

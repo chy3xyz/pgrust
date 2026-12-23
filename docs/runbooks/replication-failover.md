@@ -564,6 +564,40 @@ characterization only: no automatic failover/fencing/quorum manager, and
 canceling a `SyncRep` wait completes the already-flushed commit locally without
 sync ack (those local-only rows are verified absent after rebuild).
 
+Experimental quorum+fencing coordinator characterization (disposable, opt-in,
+separate gated script; NOT production HA/fencing/consensus evidence):
+
+```bash
+# Live requires --experimental-ha-quorum (without it exit 3 GATED, no temp dirs)
+scripts/replication/ha_quorum_drill.sh --experimental-ha-quorum \
+  --pg-bin "$PG_BIN" --pgrust-bin "$PGRUST_BIN_DIR" \
+  --pgrust-share-dir "$PGRUST_PGSHAREDIR" \
+  --primary-port 55452 --standby-port 55453 --proxy-port 55456 \
+  --witness1-port 55461 --witness2-port 55462 --witness3-port 55463 \
+  --timeout 90 --work-dir /tmp --report /tmp/pgrust-ha-quorum-report.json
+
+# Validate tools/ports/plan only, or test the default gate:
+scripts/replication/ha_quorum_drill.sh --check ...
+scripts/replication/ha_quorum_drill.sh ...   # exits 3 GATED
+```
+
+`ha_quorum_drill.sh` + `quorum_witness.pl` model three independent localhost
+TCP witnesses with file-backed state (single-host shared-localhost simulation,
+not Byzantine/network-partition consensus or a production lease service). It
+demonstrates lease epoch 1 majority, proxy-dropped sync commit blocking on
+`SyncRep` (cancel -> local-only commit, no sync ack), witness minority 1/3
+refusing lease renewal and epoch 2 promotion (`NO_MAJORITY`), stale epoch 1
+refused by all witnesses (`STALE_EPOCH`, no new timeline), epoch 2 2/3 majority
+grant, manual SIGSTOP fence of the old primary **before** `pg_promote` (manual
+policy, not automatic fencing), timeline 1 -> 2 preserving acked rows and
+excluding the local-only row, fenced old-primary write probes rejected, and
+rebuild/rejoin via official `pg_basebackup` + `pg_verifybackup` as a sync
+standby with new sync rows. Report validation fails closed via
+`scripts/ci/experimental_report.py ha-quorum`. There is **no** real multi-host
+network/quorum/consensus, STONITH/hardware fencing, automatic failover/fencing,
+multi-host latency, power-loss test, or production SLA/RTO claim; keep
+promotion gated and native PostgreSQL 18 as the source of truth.
+
 The high-load step is bounded (`--load-workers` default 4, max 8;
 `--load-commits` default 25, max 200, total <=1000; timeout `2*--timeout`;
 average-latency sanity bound 2000 ms). The soak step is also bounded

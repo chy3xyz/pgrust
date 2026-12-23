@@ -18,6 +18,8 @@ Kinds:
   sync-rep           synchronous replication live drill (trust/default path)
   sync-rep-tls       synchronous replication live drill (--tls-scram path)
   split-brain        experimental HA split-brain/fencing characterization
+  ha-quorum          experimental single-host quorum+fencing coordinator
+                     characterization (disposable witness simulation)
   walgen-fault-repair experimental WALGEN publish fault-injection + offline
                      repair drill (error-return fault injection only)
 
@@ -510,6 +512,281 @@ def render_split_brain(report, path):
           % (rpo_rto.get("rows_lost_observed"), rpo_rto.get("lag_bytes_at_promote"),
              rpo_rto.get("rto_promote_call_ms"), rpo_rto.get("rto_write_probe_ms")))
 
+def render_ha_quorum(report, path):
+    # Fail-closed validation of the W163 experimental quorum+fencing
+    # coordinator drill. This is a single-host disposable safety-property
+    # simulation, never production HA/consensus/fencing evidence.
+    check(report.get("drill") == "ha_quorum_fencing",
+          "HA quorum report has unexpected drill %r" % report.get("drill"))
+    check(report.get("status") == "PASS",
+          "HA quorum status must be PASS, got %r" % report.get("status"))
+    check(report.get("exit_code") == 0,
+          "HA quorum must record exit_code=0, got %r" % report.get("exit_code"))
+    check(report.get("experimental_ha_quorum") is True,
+          "HA quorum must report experimental_ha_quorum=true")
+    check(report.get("production_supported") is False,
+          "HA quorum must report production_supported=false")
+    check(report.get("automatic_failover") is False,
+          "HA quorum must not claim automatic failover")
+    check(report.get("automatic_fencing") is False,
+          "HA quorum must not claim automatic fencing")
+    check(report.get("consensus_simulation") is True,
+          "HA quorum must report consensus_simulation=true")
+    topology = str(report.get("topology", "")).lower()
+    check("simulation" in topology and "consensus" in topology
+          and "not byzantine/network-partition consensus" in topology
+          and "no stonith" in topology and "single-host" in topology,
+          "HA quorum report lost its single-host simulation/not-consensus/not-STONITH scope marker: %r"
+          % report.get("topology"))
+    gate = report.get("gate", {})
+    check(isinstance(gate, dict), "HA quorum gate block must be an object")
+    check(gate.get("flag") == "--experimental-ha-quorum",
+          "HA quorum gate flag must be --experimental-ha-quorum, got %r" % gate.get("flag"))
+    check(gate.get("default_exit_code") == 3,
+          "HA quorum gate must record default_exit_code=3, got %r" % gate.get("default_exit_code"))
+    check(gate.get("live_flag_enabled") is True,
+          "HA quorum gate must report live_flag_enabled=true")
+    check(gate.get("manual_gated_promotion") is True,
+          "HA quorum gate must report manual_gated_promotion=true")
+    quorum = report.get("quorum", {})
+    check(isinstance(quorum, dict), "HA quorum quorum block must be an object")
+    check(quorum.get("voters") == 3 and quorum.get("majority") == 2,
+          "HA quorum must model 3 voters with majority 2, got voters=%r majority=%r"
+          % (quorum.get("voters"), quorum.get("majority")))
+    check(quorum.get("model") == "single-host-localhost-tcp-witness-simulation",
+          "HA quorum model marker changed: %r" % quorum.get("model"))
+    check(quorum.get("normal_available_voters") == 3,
+          "HA quorum normal scenario must have 3 available voters, got %r"
+          % quorum.get("normal_available_voters"))
+    initial = quorum.get("initial_lease", {})
+    check(initial.get("epoch") == 1 and initial.get("candidate") == "primary",
+          "HA quorum initial lease must be epoch 1 for primary")
+    check(initial.get("majority") is True and initial.get("granted") is True
+          and (initial.get("grants") or 0) >= 2,
+          "HA quorum initial lease must be granted by majority, got %r" % initial)
+    check(initial.get("votes_required") == 2,
+          "HA quorum initial lease votes_required must be 2")
+    renewal = quorum.get("primary_renewal_minority", {})
+    check(renewal.get("majority") is False and renewal.get("granted") is False,
+          "HA quorum primary minority renewal must be refused")
+    check((renewal.get("grants") or 0) < 2,
+          "HA quorum primary minority renewal must have <2 grants, got %r" % renewal.get("grants"))
+    check(renewal.get("refusal_code") == "NO_MAJORITY" and bool(renewal.get("refusal_reason")),
+          "HA quorum primary minority renewal must record NO_MAJORITY reason")
+    minority = quorum.get("minority_promotion", {})
+    check(minority.get("epoch") == 2 and minority.get("candidate") == "standby",
+          "HA quorum minority promotion must request epoch 2 for standby")
+    check(minority.get("majority") is False and minority.get("granted") is False,
+          "HA quorum minority promotion must be refused")
+    check(minority.get("grants") == 1,
+          "HA quorum minority promotion must record exactly 1/3 grant, got %r" % minority.get("grants"))
+    check(minority.get("refusal_code") == "NO_MAJORITY" and bool(minority.get("refusal_reason")),
+          "HA quorum minority promotion must record NO_MAJORITY reason")
+    stale = quorum.get("stale_epoch_promotion", {})
+    check(stale.get("epoch") == 1 and stale.get("candidate") == "standby",
+          "HA quorum stale promotion must request epoch 1 for standby")
+    check(stale.get("majority") is False and stale.get("granted") is False,
+          "HA quorum stale epoch promotion must be refused")
+    check(stale.get("grants") == 0,
+          "HA quorum stale epoch promotion must record 0/3 grants, got %r" % stale.get("grants"))
+    check(stale.get("refusal_code") == "STALE_EPOCH" and bool(stale.get("refusal_reason")),
+          "HA quorum stale epoch promotion must record STALE_EPOCH reason")
+    majority = quorum.get("majority_promotion", {})
+    check(majority.get("epoch") == 2 and majority.get("candidate") == "standby",
+          "HA quorum majority promotion must request epoch 2 for standby")
+    check(majority.get("majority") is True and majority.get("granted") is True
+          and (majority.get("grants") or 0) >= 2,
+          "HA quorum majority promotion must be granted by majority, got %r" % majority)
+    check(majority.get("votes_required") == 2,
+          "HA quorum majority promotion votes_required must be 2")
+    lease = report.get("lease_epochs", {})
+    check(isinstance(lease, dict), "HA quorum lease_epochs must be an object")
+    check(lease.get("initial") == 1 and lease.get("new") == 2,
+          "HA quorum lease epochs must be 1 -> 2, got %r -> %r"
+          % (lease.get("initial"), lease.get("new")))
+    check(lease.get("monotonic") is True,
+          "HA quorum lease_epochs.monotonic must be true")
+    check(lease.get("primary_renewal_without_quorum") is True,
+          "HA quorum must characterize primary renewal loss without quorum")
+    check(lease.get("stale_epoch_rejected") is True,
+          "HA quorum must record stale epoch rejection")
+    votes = report.get("quorum_votes", [])
+    check(isinstance(votes, list) and len(votes) >= 12,
+          "HA quorum quorum_votes must be a list with vote records, got %r" % type(votes).__name__)
+    by_scenario = {}
+    for vote in votes:
+        check(isinstance(vote, dict), "HA quorum vote entry must be an object")
+        for field in ("scenario", "epoch", "candidate", "witness", "port", "decision", "code", "response"):
+            check(field in vote, "HA quorum vote entry missing %s: %r" % (field, vote))
+        check(vote.get("decision") in ("GRANTED", "REFUSED", "UNAVAILABLE"),
+              "HA quorum vote decision invalid: %r" % vote.get("decision"))
+        by_scenario.setdefault(vote.get("scenario"), []).append(vote)
+    for scenario in ("initial_lease", "primary_renewal_minority", "minority_promotion",
+                     "stale_epoch_promotion", "majority_promotion"):
+        entries = by_scenario.get(scenario, [])
+        check(len(entries) == 3,
+              "HA quorum scenario %s must record 3 witness votes, got %d" % (scenario, len(entries)))
+    initial_votes = by_scenario.get("initial_lease", [])
+    check(all(v.get("decision") == "GRANTED" for v in initial_votes),
+          "HA quorum initial lease votes must all be GRANTED")
+    check(all(v.get("epoch") == 1 for v in initial_votes),
+          "HA quorum initial lease votes must be epoch 1")
+    minority_votes = by_scenario.get("minority_promotion", [])
+    check(sum(1 for v in minority_votes if v.get("decision") == "GRANTED") == 1,
+          "HA quorum minority promotion must record exactly 1 GRANTED vote")
+    check(sum(1 for v in minority_votes if v.get("decision") == "UNAVAILABLE") == 2,
+          "HA quorum minority promotion must record 2 UNAVAILABLE witnesses")
+    stale_votes = by_scenario.get("stale_epoch_promotion", [])
+    check(len(stale_votes) == 3 and all(v.get("decision") == "REFUSED" for v in stale_votes),
+          "HA quorum stale epoch votes must all be REFUSED")
+    check(all(v.get("code") == "STALE_EPOCH" for v in stale_votes),
+          "HA quorum stale epoch votes must record code=STALE_EPOCH")
+    majority_votes = by_scenario.get("majority_promotion", [])
+    check(sum(1 for v in majority_votes if v.get("decision") == "GRANTED") >= 2,
+          "HA quorum majority promotion must record at least 2 GRANTED votes")
+    renewal_votes = by_scenario.get("primary_renewal_minority", [])
+    check(sum(1 for v in renewal_votes if v.get("decision") == "GRANTED") == 1,
+          "HA quorum primary minority renewal must record exactly 1 GRANTED vote")
+    mr = report.get("minority_refusal", {})
+    check(mr.get("attempted") is True and mr.get("refused") is True,
+          "HA quorum minority_refusal must record attempted+refused")
+    check(mr.get("grants") == 1 and mr.get("votes_required") == 2,
+          "HA quorum minority_refusal grants/required mismatch: %r" % mr)
+    check(mr.get("refusal_code") == "NO_MAJORITY" and bool(mr.get("refusal_reason")),
+          "HA quorum minority_refusal must record NO_MAJORITY reason")
+    check(mr.get("promotion_not_attempted") is True and mr.get("timeline_unchanged") is True
+          and mr.get("standby_in_recovery") is True,
+          "HA quorum minority refusal must prove promotion was gated and timeline unchanged")
+    sr = report.get("stale_epoch_rejection", {})
+    check(sr.get("attempted") is True and sr.get("refused") is True,
+          "HA quorum stale_epoch_rejection must record attempted+refused")
+    check(sr.get("grants") == 0 and sr.get("votes_required") == 2,
+          "HA quorum stale_epoch_rejection grants/required mismatch: %r" % sr)
+    check(sr.get("refusal_code") == "STALE_EPOCH" and bool(sr.get("refusal_reason")),
+          "HA quorum stale_epoch_rejection must record STALE_EPOCH reason")
+    check(sr.get("promotion_not_attempted") is True and sr.get("timeline_unchanged") is True
+          and sr.get("standby_in_recovery") is True,
+          "HA quorum stale epoch refusal must prove promotion was gated and timeline unchanged")
+    fence = report.get("fence", {})
+    check(isinstance(fence, dict), "HA quorum fence block must be an object")
+    check(fence.get("performed") is True, "HA quorum fence must be performed")
+    check(fence.get("action") == "SIGSTOP process tree",
+          "HA quorum fence action must be manual SIGSTOP process tree, got %r" % fence.get("action"))
+    check(fence.get("policy") == "manual-sigstop",
+          "HA quorum fence policy must be manual-sigstop, got %r" % fence.get("policy"))
+    check(fence.get("before_promotion") is True
+          and fence.get("old_primary_stopped_before_promotion") is True,
+          "HA quorum fence must happen before promotion")
+    check(fence.get("old_primary_stopped_after_fence") is True,
+          "HA quorum must record old primary stopped after fence")
+    check(bool(fence.get("post_fence_write_probe")),
+          "HA quorum must record post-fence write probe result")
+    check(fence.get("old_primary_accepted_write_after_fence") is False,
+          "HA quorum fenced old primary must not accept writes after fence")
+    check(bool(fence.get("post_promotion_write_probe")),
+          "HA quorum must record post-promotion old-primary write probe result")
+    check(fence.get("old_primary_accepted_write_after_promotion") is False,
+          "HA quorum fenced old primary must not accept writes after promotion")
+    promo = report.get("promotion", {})
+    check(isinstance(promo, dict), "HA quorum promotion block must be an object")
+    check(promo.get("allowed") is True and promo.get("performed") is True,
+          "HA quorum promotion must record allowed+performed")
+    allowed_reason = str(promo.get("allowed_reason", "")).lower()
+    check("majority" in allowed_reason and "fenc" in allowed_reason,
+          "HA quorum promotion.allowed_reason must cite quorum majority and fencing: %r"
+          % promo.get("allowed_reason"))
+    check(promo.get("pg_promote_result") == "t",
+          "HA quorum pg_promote_result must be t, got %r" % promo.get("pg_promote_result"))
+    check(promo.get("fence_before_promote") is True,
+          "HA quorum promotion must record fence_before_promote=true")
+    check(promo.get("quorum_majority") is True and promo.get("quorum_epoch") == 2,
+          "HA quorum promotion must record epoch 2 majority grant")
+    check(promo.get("refused_minority") is True
+          and promo.get("refused_minority_reason") == "NO_MAJORITY",
+          "HA quorum promotion must record minority NO_MAJORITY refusal")
+    check(promo.get("refused_stale_epoch") is True
+          and promo.get("refused_stale_epoch_reason") == "STALE_EPOCH",
+          "HA quorum promotion must record stale epoch STALE_EPOCH refusal")
+    check(promo.get("refused_attempt_created_timeline") is False,
+          "HA quorum refused/stale promotion attempts must not create a timeline")
+    check(promo.get("copied_sync_names") == "s1" and promo.get("copied_sync_names_cleared") is True,
+          "HA quorum promoted node must inherit and clear copied synchronous_standby_names")
+    check(bool(promo.get("post_promote_rows")),
+          "HA quorum must record post-promotion rows")
+    check(report.get("old_timeline") == 1 and report.get("new_timeline") == 2
+          and report.get("timeline_bumped") is True,
+          "HA quorum timeline must bump 1 -> 2, got old=%r new=%r"
+          % (report.get("old_timeline"), report.get("new_timeline")))
+    check(report.get("acked_rows") == "900,901",
+          "HA quorum acked_rows must be 900,901, got %r" % report.get("acked_rows"))
+    check(bool(report.get("acked_checksum")),
+          "HA quorum must record acked_checksum")
+    check(report.get("local_only_rows") == "902",
+          "HA quorum local_only_rows must be 902, got %r" % report.get("local_only_rows"))
+    check(report.get("acked_rows_preserved") is True
+          and report.get("local_only_absent_on_promoted") is True
+          and report.get("no_dual_writable_rows") is True,
+          "HA quorum must preserve acked rows, exclude local-only row, and prove no dual-writable rows")
+    blocked = report.get("blocked_sync", {})
+    check(isinstance(blocked, dict), "HA quorum blocked_sync block must be an object")
+    check(blocked.get("wait_event") == "SyncRep",
+          "HA quorum blocked sync wait_event must be SyncRep, got %r" % blocked.get("wait_event"))
+    check(blocked.get("canceled_without_sync_ack") is True
+          and blocked.get("local_commit_after_cancel") is True
+          and blocked.get("local_only_row") == 902,
+          "HA quorum canceled SyncRep wait must be characterized as local-only row 902")
+    rejoin = report.get("rejoin", {})
+    check(isinstance(rejoin, dict), "HA quorum rejoin block must be an object")
+    for key in ("rebuilt_via_pg_basebackup", "pg_verifybackup", "timeline_replaced",
+                "caught_up", "acked_rows_preserved", "local_only_excluded",
+                "new_sync_rows_replicated"):
+        check(rejoin.get(key) is True, "HA quorum rejoin must record %s=true" % key)
+    check(rejoin.get("received_tli") == 2,
+          "HA quorum rebuilt old primary must receive timeline 2, got %r" % rejoin.get("received_tli"))
+    check(rejoin.get("async_state") == "async" and rejoin.get("sync_state") == "sync",
+          "HA quorum rebuilt old primary must rejoin async then sync")
+    check(bool(rejoin.get("checksum")),
+          "HA quorum rejoin must record full checksum")
+    check(rejoin.get("new_sync_rows") == "910,911,912",
+          "HA quorum rejoin new_sync_rows must be 910,911,912, got %r" % rejoin.get("new_sync_rows"))
+    check(bool(rejoin.get("new_sync_checksum")) and bool(rejoin.get("final_checksum")),
+          "HA quorum rejoin must record new sync and final checksums")
+    steps = report.get("steps", [])
+    check(isinstance(steps, list) and steps, "HA quorum report must record steps")
+    step_status = {}
+    for step in steps:
+        if isinstance(step, dict) and "name" in step:
+            step_status[step.get("name")] = step.get("status")
+    for name in ("initial_lease", "cluster_sync_acked", "lease_loss_minority",
+                 "stale_epoch_refusal", "fence_old_primary",
+                 "fenced_promotion_tli_bump", "rebuild_rejoin_sync",
+                 "quorum_drill_complete"):
+        check(step_status.get(name) == "PASS",
+              "HA quorum step %s must be PASS, got %r" % (name, step_status.get(name)))
+    summary_header("Experimental quorum+fencing coordinator characterization (single-host simulation)", path)
+    print("- Result: **PASS** (exit_code=0); `experimental_ha_quorum=true`, `production_supported=false`, `automatic_failover=false`, `automatic_fencing=false`; single-host 3-voter localhost witness simulation, **not** consensus/production HA/fencing/STONITH evidence.")
+    print("- Lease/quorum: voters=%s majority=%s; initial lease epoch %s grants=%s; primary minority renewal grants=%s (%s); minority epoch %s promotion grants=%s (%s); stale epoch %s grants=%s (%s); majority epoch %s promotion grants=%s."
+          % (quorum.get("voters"), quorum.get("majority"),
+             initial.get("epoch"), initial.get("grants"),
+             renewal.get("grants"), renewal.get("refusal_code"),
+             minority.get("epoch"), minority.get("grants"), minority.get("refusal_code"),
+             stale.get("epoch"), stale.get("grants"), stale.get("refusal_code"),
+             majority.get("epoch"), majority.get("grants")))
+    print("- Fence/promotion: action=`%s` policy=%s before_promotion=%s old_primary_accepted_write_after_fence=%s after_promotion=%s; timeline %s->%s; acked_rows=%s checksum=`%s` preserved=%s; local_only_rows=%s absent_on_promoted=%s; no_dual_writable_rows=%s."
+          % (fence.get("action"), fence.get("policy"), fence.get("before_promotion"),
+             fence.get("old_primary_accepted_write_after_fence"),
+             fence.get("old_primary_accepted_write_after_promotion"),
+             report.get("old_timeline"), report.get("new_timeline"),
+             report.get("acked_rows"), report.get("acked_checksum"),
+             report.get("acked_rows_preserved"), report.get("local_only_rows"),
+             report.get("local_only_absent_on_promoted"), report.get("no_dual_writable_rows")))
+    print("- Rejoin: basebackup=%s verifybackup=%s received_tli=%s async=%s sync=%s caught_up=%s acked_preserved=%s local_only_excluded=%s new_sync_rows=%s checksum=`%s` full_checksum=`%s`."
+          % (rejoin.get("rebuilt_via_pg_basebackup"), rejoin.get("pg_verifybackup"),
+             rejoin.get("received_tli"), rejoin.get("async_state"), rejoin.get("sync_state"),
+             rejoin.get("caught_up"), rejoin.get("acked_rows_preserved"),
+             rejoin.get("local_only_excluded"), rejoin.get("new_sync_rows"),
+             rejoin.get("new_sync_checksum"), rejoin.get("final_checksum")))
+
 
 def render_walgen_fault_repair(report, path):
     check(report.get("drill") == "walgen_fault_repair", "WALGEN fault/repair report has unexpected drill %r" % report.get("drill"))
@@ -547,6 +824,7 @@ RENDERERS = {
     "sync-rep": render_sync_rep,
     "sync-rep-tls": render_sync_rep_tls,
     "split-brain": render_split_brain,
+    "ha-quorum": render_ha_quorum,
     "walgen-fault-repair": render_walgen_fault_repair,
 }
 
