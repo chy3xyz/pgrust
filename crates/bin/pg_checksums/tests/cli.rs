@@ -384,6 +384,54 @@ fn write_minimal_pgrc_dir(dir: &Path, relfilenumber: u64, with_run: bool) -> (i6
     (scanned, 0)
 }
 
+fn runrev_image(run_id: u64) -> Vec<u8> {
+    let page_len = pgrc_format::runrev::PAGE;
+    let mut page = vec![0u8; page_len];
+    let header = SidecarFileHeader {
+        part_uuid: [0u8; 16],
+        key_fingerprint: run_id,
+        payload_len: page_len as u64,
+        magic: SIDECAR_MAGIC,
+        kind: SidecarKind::RunReverse.as_u16(),
+        flags: 0,
+        version: FORMAT_VERSION,
+        pad: 0,
+    };
+    let mut hb = Vec::new();
+    header.encode_into(&mut hb);
+    assert_eq!(hb.len(), pgrc_format::sidecar::SIDECAR_FILE_HEADER_LEN);
+    page[..hb.len()].copy_from_slice(&hb);
+    let mut crc_input = Vec::with_capacity(page_len - 4 + 8);
+    crc_input.extend_from_slice(&page[..page_len - 4]);
+    crc_input.extend_from_slice(&0u64.to_le_bytes());
+    let crc = crc32c(&crc_input);
+    page[page_len - 4..].copy_from_slice(&crc.to_le_bytes());
+    page
+}
+
+fn copy_file_bytes(src: &Path) -> Vec<u8> {
+    std::fs::read(src).expect("read fixture source file")
+}
+
+/// Copy every completed file of a minimal pgrcolumnar table directory into
+/// `archive_dir` under valid `<24-hex-segment>.<8-hex-offset>.pgrc` archive
+/// names, returning the archive file names written.
+fn populate_archive_from_dir(source_dir: &Path, archive_dir: &Path, seg: &str) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(source_dir)
+        .expect("read source dir")
+        .map(|e| e.expect("entry").file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    let mut out = Vec::new();
+    for (i, name) in names.iter().enumerate() {
+        let archive_name = format!("{seg}.{:08X}.pgrc", 0x1000 + i * 0x100);
+        let bytes = copy_file_bytes(&source_dir.join(name));
+        write_file(&archive_dir.join(&archive_name), &bytes);
+        out.push(archive_name);
+    }
+    out
+}
+
 fn run(args: &[&str]) -> (String, String, i32) {
     run_with(args, None)
 }
@@ -447,6 +495,8 @@ Options:
   -d, --disable            disable data checksums
   -e, --enable             enable data checksums
   -f, --filenode=FILENODE  check only relation with specified filenode
+      --pgrc-archive=DIR   check archived pgrcolumnar parts under DIR (repeatable)
+      --pgrc-spool=DIR     check pgrcolumnar spool entries under DIR (repeatable)
   -N, --no-sync            do not wait for changes to be written safely to disk
   -P, --progress           show progress information
   -v, --verbose            output verbose messages
@@ -454,7 +504,8 @@ Options:
   -?, --help               show this help, then exit
 
 If no data directory (DATADIR) is specified, the environment variable PGDATA
-is used.
+is used. --check also validates PGDATA/pg_pgrc_spool when that directory exists;
+--pgrc-archive/--pgrc-spool are read-only and only valid with --check.
 
 Report bugs to <pgsql-bugs@lists.postgresql.org>.
 PostgreSQL home page: <https://www.postgresql.org/>
@@ -1599,5 +1650,444 @@ fn matches_official_pg_checksums_when_configured() {
     assert_eq!(
         read_control(ours_dir.path()).0.data_checksum_version,
         read_control(theirs_dir.path()).0.data_checksum_version
+    );
+}
+
+#[test]
+fn pgrc_archive_and_spool_options_validate() {
+    for (flag, opt) in [
+        ("--pgrc-archive", "--pgrc-archive"),
+        ("--pgrc-spool", "--pgrc-spool"),
+    ] {
+        let (stdout, stderr, code) = run(&[flag]);
+        assert_eq!(code, 1, "{flag}");
+        assert_eq!(stdout, "", "{flag}");
+        assert!(
+            stderr.starts_with(&format!(
+                "pg_checksums: option '{opt}' requires an argument\n"
+            )),
+            "{flag}: {stderr}"
+        );
+    }
+    for mode in ["--enable", "--disable"] {
+        for opt in ["--pgrc-archive=/tmp/archive", "--pgrc-spool=/tmp/spool"] {
+            let (stdout, stderr, code) = run(&[mode, opt, "-D", "x"]);
+            assert_eq!(code, 1, "{mode} {opt}");
+            assert_eq!(stdout, "", "{mode} {opt}");
+            let name = opt.split('=').next().unwrap_or(opt);
+            assert_eq!(
+                stderr,
+                format!(
+                    "pg_checksums: error: option {name} can only be used with --check\n\
+                     pg_checksums: hint: Try \"pg_checksums --help\" for more information.\n"
+                ),
+                "{mode} {opt}"
+            );
+        }
+    }
+    let dir = simple_valid_cluster("pgrc-archive-missing");
+    for opt in [
+        format!("{}/no-such-archive", dir.path_str()),
+        format!("{}/no-such-spool", dir.path_str()),
+    ] {
+        let flag = if opt.contains("archive") {
+            "--pgrc-archive"
+        } else {
+            "--pgrc-spool"
+        };
+        let (stdout, stderr, code) = run(&["--check", flag, &opt, dir.path_str()]);
+        assert_eq!(code, 1, "{opt}");
+        assert_eq!(stdout, "", "{opt}");
+        assert!(
+            stderr.starts_with(&format!(
+                "pg_checksums: error: could not open directory \"{opt}\": No such file or directory\n"
+            )),
+            "{opt}: {stderr}"
+        );
+    }
+}
+
+#[test]
+fn check_validates_archived_parts_and_skips_non_columnar_files() {
+    let dir = simple_valid_cluster("pgrc-archive-clean");
+    let (n, _) = write_minimal_pgrc_dir(&dir.path().join("base/5/pgrc_16393"), 16393, true);
+    let archive = dir.path().join("wal_archive");
+    let seg = "000000010000000000000001";
+    let mut archive_names =
+        populate_archive_from_dir(&dir.path().join("base/5/pgrc_16393"), &archive, seg);
+    // Synthetic runrev image is recognized by content even under an archive name.
+    let runrev_name = format!("{seg}.{:08X}.pgrc", 0x9000);
+    write_file(&archive.join(&runrev_name), &runrev_image(42));
+    archive_names.push(runrev_name);
+    // Non-columnar files in the archive directory must be ignored (no false failures).
+    write_file(
+        &archive.join("000000010000000000000001"),
+        b"WAL segment bytes",
+    );
+    write_file(
+        &archive.join("00000002.history"),
+        b"1\t0/0\tno recovery target\n",
+    );
+    write_file(
+        &archive.join("000000010000000000000001.00000028.backup"),
+        b"backup",
+    );
+    write_file(&archive.join("notes.txt"), b"not columnar");
+    write_file(&archive.join(".DS_Store"), b"mac");
+    // A nested archive subdirectory is scanned too.
+    let nested = archive.join("sub");
+    std::fs::create_dir_all(&nested).expect("nested archive dir");
+    write_file(
+        &nested.join(format!("{seg}.0000A000.pgrc")),
+        &copy_file_bytes(&dir.path().join("base/5/pgrc_16393/part-0.pgrc")),
+    );
+    archive_names.push(format!("sub/{seg}.0000A000.pgrc"));
+    let expected_archive = archive_names.len() as i64;
+    let before = snapshot_tree(dir.path());
+    let (stdout, stderr, code) = run(&[
+        "--check",
+        "--verbose",
+        "--pgrc-archive",
+        archive.to_str().expect("archive path"),
+        dir.path_str(),
+    ]);
+    assert_eq!(code, 0, "{stderr}");
+    assert_eq!(
+        stdout,
+        format!(
+            "Checksum operation completed\n\
+             Files scanned:   1\n\
+             Blocks scanned:  1\n\
+             Columnar files scanned: {n}\n\
+             Columnar files skipped: 0\n\
+             Columnar archive files scanned: {expected_archive}\n\
+             Columnar archive files skipped: 0\n\
+             Bad checksums:  0\n\
+             Bad columnar files: 0\n\
+             Bad columnar archive files: 0\n\
+             Data checksum version: 1\n"
+        )
+    );
+    for kind in [
+        "commit pointer",
+        "manifest",
+        "part",
+        "sections",
+        "sidecar",
+        "bankstats",
+        "stats run",
+        "run reverse",
+        "rowid",
+        "segext",
+    ] {
+        assert!(
+            stderr.contains(&format!("verified ({kind})")),
+            "missing {kind}: {stderr}"
+        );
+    }
+    assert!(!stderr.contains("notes.txt"), "{stderr}");
+    assert!(!stderr.contains("history"), "{stderr}");
+    assert_eq!(
+        before,
+        snapshot_tree(dir.path()),
+        "--check must not modify archive files"
+    );
+
+    // An archive directory containing only non-columnar files must not fail.
+    let other = simple_valid_cluster("pgrc-archive-noncolumnar");
+    let only_wal = other.path().join("wal_archive");
+    write_file(
+        &only_wal.join("000000010000000000000001"),
+        b"WAL segment bytes",
+    );
+    write_file(&only_wal.join("notes.txt"), b"not columnar");
+    let (stdout, stderr, code) = run(&[
+        "--check",
+        "--pgrc-archive",
+        only_wal.to_str().expect("archive path"),
+        other.path_str(),
+    ]);
+    assert_eq!(code, 0, "{stderr}");
+    assert_eq!(stderr, "");
+    assert!(
+        stdout.contains("Columnar archive files scanned: 0\n"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("Bad columnar archive files: 0\n"),
+        "{stdout}"
+    );
+}
+
+#[test]
+fn corrupt_or_truncated_archived_parts_fail_with_clear_paths() {
+    let dir = simple_valid_cluster("pgrc-archive-corrupt");
+    let (n, _) = write_minimal_pgrc_dir(&dir.path().join("base/5/pgrc_16393"), 16393, true);
+    let source = dir.path().join("base/5/pgrc_16393");
+    let archive = dir.path().join("wal_archive");
+    let seg = "000000010000000000000001";
+    let good_part_name = format!("{seg}.00001000.pgrc");
+    let mut part = copy_file_bytes(&source.join("part-0.pgrc"));
+    let mid = part.len() / 2;
+    part[mid] ^= 0x40;
+    write_file(&archive.join(&good_part_name), &part);
+    let part_path = archive.join(&good_part_name);
+    let before = snapshot_tree(dir.path());
+    let (stdout, stderr, code) = run(&[
+        "--check",
+        "--pgrc-archive",
+        archive.to_str().expect("archive path"),
+        dir.path_str(),
+    ]);
+    assert_eq!(code, 1);
+    assert_eq!(
+        stdout,
+        format!(
+            "Checksum operation completed\n\
+             Files scanned:   1\n\
+             Blocks scanned:  1\n\
+             Columnar files scanned: {n}\n\
+             Columnar files skipped: 0\n\
+             Columnar archive files scanned: 1\n\
+             Columnar archive files skipped: 0\n\
+             Bad checksums:  0\n\
+             Bad columnar files: 0\n\
+             Bad columnar archive files: 1\n\
+             Data checksum version: 1\n"
+        )
+    );
+    assert!(
+        stderr.contains(&format!(
+            "pg_checksums: error: columnar archive file \"{}\" failed integrity check:",
+            part_path.display()
+        )),
+        "{stderr}"
+    );
+    assert!(stderr.contains("crc mismatch"), "{stderr}");
+    assert_eq!(
+        before,
+        snapshot_tree(dir.path()),
+        "--check must not modify files"
+    );
+
+    // Truncated archive part.
+    let trunc_dir = simple_valid_cluster("pgrc-archive-trunc");
+    let (_, _) = write_minimal_pgrc_dir(&trunc_dir.path().join("base/5/pgrc_16393"), 16393, true);
+    let trunc_archive = trunc_dir.path().join("wal_archive");
+    let mut truncated = copy_file_bytes(&trunc_dir.path().join("base/5/pgrc_16393/part-0.pgrc"));
+    truncated.truncate(80);
+    let trunc_name = format!("{seg}.00002000.pgrc");
+    write_file(&trunc_archive.join(&trunc_name), &truncated);
+    let trunc_path = trunc_archive.join(&trunc_name);
+    let (stdout, stderr, code) = run(&[
+        "--check",
+        "--pgrc-archive",
+        trunc_archive.to_str().expect("archive path"),
+        trunc_dir.path_str(),
+    ]);
+    assert_eq!(code, 1);
+    assert!(
+        stdout.contains("Bad columnar archive files: 1\n"),
+        "{stdout}"
+    );
+    assert!(
+        stderr.contains(&format!(
+            "columnar archive file \"{}\" failed integrity check:",
+            trunc_path.display()
+        )),
+        "{stderr}"
+    );
+    assert!(stderr.contains("part file too short"), "{stderr}");
+
+    // Garbage under a valid archive name and a corrupt runrev page.
+    let bad_dir = simple_valid_cluster("pgrc-archive-garbage");
+    let (_, _) = write_minimal_pgrc_dir(&bad_dir.path().join("base/5/pgrc_16393"), 16393, true);
+    let bad_archive = bad_dir.path().join("wal_archive");
+    let garbage_name = format!("{seg}.00003000.pgrc");
+    write_file(
+        &bad_archive.join(&garbage_name),
+        b"garbage not a pgrc image",
+    );
+    let mut bad_runrev = runrev_image(7);
+    bad_runrev[100] ^= 0x01;
+    let runrev_name = format!("{seg}.00004000.pgrc");
+    write_file(&bad_archive.join(&runrev_name), &bad_runrev);
+    let (stdout, stderr, code) = run(&[
+        "--check",
+        "--pgrc-archive",
+        bad_archive.to_str().expect("archive path"),
+        bad_dir.path_str(),
+    ]);
+    assert_eq!(code, 1);
+    assert!(
+        stdout.contains("Bad columnar archive files: 2\n"),
+        "{stdout}"
+    );
+    assert!(
+        stderr.contains("unrecognized or truncated pgrcolumnar file content"),
+        "{stderr}"
+    );
+    assert!(stderr.contains("run reverse"), "{stderr}");
+    assert!(stderr.contains("crc mismatch"), "{stderr}");
+}
+
+#[test]
+fn check_validates_spool_entries_including_default_pgdata_spool() {
+    let dir = simple_valid_cluster("pgrc-spool-clean");
+    let (n, _) = write_minimal_pgrc_dir(&dir.path().join("base/5/pgrc_16393"), 16393, true);
+    let source = dir.path().join("base/5/pgrc_16393");
+    let spool = dir.path().join("pg_pgrc_spool");
+    let part_bytes = copy_file_bytes(&source.join("part-0.pgrc"));
+    let stats_bytes = copy_file_bytes(&source.join("part-0-stats-1.pgrcs"));
+    let manifest_bytes = copy_file_bytes(&source.join("manifest-1.pgrcm"));
+    // Final LSN entries: content sniffed (part/sidecar/manifest).
+    write_file(&spool.join("0000000000000001"), &part_bytes);
+    write_file(&spool.join("0000000000000002"), &stats_bytes);
+    write_file(&spool.join("0000000000000003"), &manifest_bytes);
+    // Pending links: name-driven validation for completed names; scratch names sniffed.
+    write_file(&spool.join("pending-1663-5-16393-part-0.pgrc"), &part_bytes);
+    write_file(
+        &spool.join("pending-1663-5-16393-tmp-7-0.pgrct"),
+        &part_bytes,
+    );
+    // In-progress receive and unknown auxiliary entries are skipped.
+    write_file(&spool.join("0000000000000004.recv"), b"partial stream");
+    write_file(&spool.join("README"), b"aux");
+    let before = snapshot_tree(dir.path());
+    // Default auto-scan of PGDATA/pg_pgrc_spool without --pgrc-spool.
+    let (stdout, stderr, code) = run(&["--check", "--verbose", dir.path_str()]);
+    assert_eq!(code, 0, "{stderr}");
+    assert_eq!(
+        stdout,
+        format!(
+            "Checksum operation completed\n\
+             Files scanned:   1\n\
+             Blocks scanned:  1\n\
+             Columnar files scanned: {n}\n\
+             Columnar files skipped: 0\n\
+             Columnar archive files scanned: 5\n\
+             Columnar archive files skipped: 2\n\
+             Bad checksums:  0\n\
+             Bad columnar files: 0\n\
+             Bad columnar archive files: 0\n\
+             Data checksum version: 1\n"
+        )
+    );
+    assert!(stderr.contains("columnar spool file \""), "{stderr}");
+    assert!(stderr.contains("verified (part)"), "{stderr}");
+    assert!(stderr.contains("verified (sidecar)"), "{stderr}");
+    assert!(stderr.contains("verified (manifest)"), "{stderr}");
+    assert!(
+        stderr.contains("skipped (in-progress receive file)"),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("skipped (unrecognized auxiliary file)"),
+        "{stderr}"
+    );
+    assert_eq!(
+        before,
+        snapshot_tree(dir.path()),
+        "--check must not modify spool files"
+    );
+
+    // Explicit --pgrc-spool pointing at the same default dir is not scanned twice.
+    let spool_arg = spool.to_str().expect("spool path");
+    let (stdout, stderr, code) = run(&["--check", "--pgrc-spool", spool_arg, dir.path_str()]);
+    assert_eq!(code, 0, "{stderr}");
+    assert!(
+        stdout.contains("Columnar archive files scanned: 5\n"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("Columnar archive files skipped: 2\n"),
+        "{stdout}"
+    );
+
+    // Corrupt spool entry fails with its path and is read-only.
+    let bad_dir = simple_valid_cluster("pgrc-spool-corrupt");
+    let (_, _) = write_minimal_pgrc_dir(&bad_dir.path().join("base/5/pgrc_16393"), 16393, true);
+    let bad_spool = bad_dir.path().join("pg_pgrc_spool");
+    let bad_bytes = copy_file_bytes(&bad_dir.path().join("base/5/pgrc_16393/part-0.pgrc"));
+    let mut bad_part = bad_bytes;
+    let mid = bad_part.len() / 2;
+    bad_part[mid] ^= 0x20;
+    let entry = bad_spool.join("0000000000000009");
+    write_file(&entry, &bad_part);
+    let before = snapshot_tree(bad_dir.path());
+    let (stdout, stderr, code) = run(&["--check", bad_dir.path_str()]);
+    assert_eq!(code, 1);
+    assert!(
+        stdout.contains("Bad columnar archive files: 1\n"),
+        "{stdout}"
+    );
+    assert!(
+        stderr.contains(&format!(
+            "pg_checksums: error: columnar spool file \"{}\" failed integrity check:",
+            entry.display()
+        )),
+        "{stderr}"
+    );
+    assert!(stderr.contains("crc mismatch"), "{stderr}");
+    assert_eq!(
+        before,
+        snapshot_tree(bad_dir.path()),
+        "--check must not modify files"
+    );
+}
+
+#[test]
+fn enable_and_disable_never_mutate_archived_parts_or_spool_entries() {
+    let dir = TempDir::new("pgrc-archive-enable");
+    write_control(dir.path(), 0);
+    let mut page = make_page(0, 31);
+    page[8..10].copy_from_slice(&0u16.to_ne_bytes());
+    write_file(&dir.path().join("base/5/12345"), &page);
+    let (_, _) = write_minimal_pgrc_dir(&dir.path().join("base/5/pgrc_16393"), 16393, true);
+    let source = dir.path().join("base/5/pgrc_16393");
+    let part_bytes = copy_file_bytes(&source.join("part-0.pgrc"));
+    write_file(
+        &dir.path()
+            .join("wal_archive/000000010000000000000001.00001000.pgrc"),
+        &part_bytes,
+    );
+    write_file(
+        &dir.path().join("pg_pgrc_spool/0000000000000001"),
+        &part_bytes,
+    );
+    let snap = |d: &TempDir| -> Vec<(PathBuf, Vec<u8>)> {
+        snapshot_tree(d.path())
+            .into_iter()
+            .filter(|(rel, _)| {
+                let s = rel.to_string_lossy();
+                s.starts_with("wal_archive/") || s.starts_with("pg_pgrc_spool/")
+            })
+            .collect()
+    };
+    let before = snap(&dir);
+    assert_eq!(before.len(), 2);
+    let (stdout, stderr, code) = run(&["--enable", "--no-sync", dir.path_str()]);
+    assert_eq!(code, 0, "{stderr}");
+    assert!(
+        stdout.contains("Checksums enabled in cluster\n"),
+        "{stdout}"
+    );
+    assert!(!stderr.contains("pgrc_"), "{stderr}");
+    assert_eq!(
+        before,
+        snap(&dir),
+        "--enable must not touch archived/spooled parts"
+    );
+    let (stdout, stderr, code) = run(&["--disable", "--no-sync", dir.path_str()]);
+    assert_eq!(code, 0, "{stderr}");
+    assert!(
+        stdout.contains("Checksums disabled in cluster\n"),
+        "{stdout}"
+    );
+    assert!(!stderr.contains("pgrc_"), "{stderr}");
+    assert_eq!(
+        before,
+        snap(&dir),
+        "--disable must not touch archived/spooled parts"
     );
 }

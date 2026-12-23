@@ -41,6 +41,7 @@ use std::io::{self, IsTerminal, Read, Seek, SeekFrom, Write};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use controldata_utils::{DB_SHUTDOWNED, DB_SHUTDOWNED_IN_RECOVERY, PG_CONTROL_VERSION};
+use pgrc_format::spool::{parse_archive_name, parse_pending_name, parse_spool_name, SPOOL_DIR};
 use types_core::BLCKSZ;
 
 /// The pg_checksums version whose behavior this port tracks.
@@ -77,6 +78,10 @@ struct Stats {
     columnar_files_skipped: i64,
     bad_columnar: i64,
     saw_columnar: bool,
+    archive_files_scanned: i64,
+    archive_files_skipped: i64,
+    bad_archive: i64,
+    saw_archive: bool,
     total_size: i64,
     current_size: i64,
     last_progress_report: i64,
@@ -98,6 +103,8 @@ struct ParsedOptions {
     do_sync: bool,
     showprogress: bool,
     verbose: bool,
+    pgrc_archives: Vec<String>,
+    pgrc_spools: Vec<String>,
     operands: Vec<String>,
 }
 
@@ -159,6 +166,8 @@ Options:
   -d, --disable            disable data checksums
   -e, --enable             enable data checksums
   -f, --filenode=FILENODE  check only relation with specified filenode
+      --pgrc-archive=DIR   check archived pgrcolumnar parts under DIR (repeatable)
+      --pgrc-spool=DIR     check pgrcolumnar spool entries under DIR (repeatable)
   -N, --no-sync            do not wait for changes to be written safely to disk
   -P, --progress           show progress information
   -v, --verbose            output verbose messages
@@ -166,7 +175,8 @@ Options:
   -?, --help               show this help, then exit
 
 If no data directory (DATADIR) is specified, the environment variable PGDATA
-is used.
+is used. --check also validates PGDATA/pg_pgrc_spool when that directory exists;
+--pgrc-archive/--pgrc-spool are read-only and only valid with --check.
 
 Report bugs to <pgsql-bugs@lists.postgresql.org>.
 PostgreSQL home page: <https://www.postgresql.org/>
@@ -364,6 +374,8 @@ fn parse_options(args: &[String]) -> ParsedOptions {
         do_sync: true,
         showprogress: false,
         verbose: false,
+        pgrc_archives: Vec::new(),
+        pgrc_spools: Vec::new(),
         operands: Vec::new(),
     };
     let mut i = 1usize;
@@ -448,6 +460,22 @@ fn parse_options(args: &[String]) -> ParsedOptions {
                     };
                     if !parse_sync_method(&value) {
                         std::process::exit(1);
+                    }
+                }
+                "pgrc-archive" | "pgrc-spool" => {
+                    let value = if let Some(v) = inline_val {
+                        v
+                    } else {
+                        i += 1;
+                        if i >= args.len() {
+                            option_requires_argument(name);
+                        }
+                        args[i].clone()
+                    };
+                    if name == "pgrc-archive" {
+                        opt.pgrc_archives.push(value);
+                    } else {
+                        opt.pgrc_spools.push(value);
                     }
                 }
                 _ => {
@@ -736,6 +764,239 @@ fn scan_file(ctx: &mut Context, fn_path: &str, segmentno: i32) {
         ctx.stats.files_written += 1;
         ctx.stats.blocks_written += blocks_written_in_file;
     }
+}
+
+fn read_checked_file(path: &str) -> Vec<u8> {
+    match File::open(path).and_then(|mut f| {
+        let mut b = Vec::new();
+        f.read_to_end(&mut b)?;
+        Ok(b)
+    }) {
+        Ok(b) => b,
+        Err(e) => pg_fatal(&format!("could not read file \"{path}\": {}", os_error(&e))),
+    }
+}
+
+/// Recursively collect recognized archived columnar part names
+/// (`<24-hex-segment>.<8-hex-offset>.pgrc`, the archive names the spool
+/// archiver writes) under `dir_path`. Non-columnar files (WAL segments,
+/// history/backup files, arbitrary files) and symlinks are ignored.
+fn collect_pgrc_archive_files(dir_path: &str, out: &mut Vec<(String, u64)>) {
+    let entries = match std::fs::read_dir(dir_path) {
+        Ok(d) => d,
+        Err(e) => pg_fatal(&format!(
+            "could not open directory \"{dir_path}\": {}",
+            os_error(&e)
+        )),
+    };
+    for entry_res in entries {
+        let entry = match entry_res {
+            Ok(e) => e,
+            Err(e) => pg_fatal(&format!(
+                "could not read directory \"{dir_path}\": {}",
+                os_error(&e)
+            )),
+        };
+        let os_name = entry.file_name();
+        let name = os_name.to_string_lossy().into_owned();
+        if name == "." || name == ".." || name == ".DS_Store" {
+            continue;
+        }
+        let path = format!("{dir_path}/{name}");
+        let meta = match std::fs::symlink_metadata(&path) {
+            Ok(m) => m,
+            Err(e) => pg_fatal(&format!("could not stat file \"{path}\": {}", os_error(&e))),
+        };
+        let ft = meta.file_type();
+        if ft.is_dir() {
+            collect_pgrc_archive_files(&path, out);
+        } else if ft.is_file() && parse_archive_name(&name).is_some() {
+            out.push((path, meta.len()));
+        }
+    }
+}
+
+/// Validate archived pgrcolumnar parts (`*.pgrc` archive names) read-only.
+/// Returns the total size of candidate files for `--progress`.
+fn scan_pgrc_archive_dir(ctx: &mut Context, dir_path: &str, sizeonly: bool) -> i64 {
+    let mut files: Vec<(String, u64)> = Vec::new();
+    collect_pgrc_archive_files(dir_path, &mut files);
+    files.sort_by(|a, b| a.0.cmp(&b.0));
+    if sizeonly {
+        return files.iter().map(|(_, len)| *len as i64).sum();
+    }
+    let mut total: i64 = 0;
+    for (path, _size) in files {
+        let bytes = read_checked_file(&path);
+        let len = bytes.len() as i64;
+        ctx.stats.current_size += len;
+        total += len;
+        match columnar::validate_archived_content(&bytes) {
+            Ok(columnar::FileCheck::Verified(kind)) => {
+                ctx.stats.archive_files_scanned += 1;
+                if ctx.verbose {
+                    log_info(&format!(
+                        "columnar archive file \"{path}\" verified ({kind})"
+                    ));
+                }
+            }
+            Ok(columnar::FileCheck::Skipped(reason)) => {
+                ctx.stats.archive_files_skipped += 1;
+                if ctx.verbose {
+                    log_info(&format!(
+                        "columnar archive file \"{path}\" skipped ({reason})"
+                    ));
+                }
+            }
+            Err(msg) => {
+                ctx.stats.archive_files_scanned += 1;
+                ctx.stats.bad_archive += 1;
+                log_error(&format!(
+                    "columnar archive file \"{path}\" failed integrity check: {msg}"
+                ));
+            }
+        }
+        if ctx.showprogress {
+            progress_report(&mut ctx.stats, false);
+        }
+    }
+    total
+}
+
+enum SpoolEntry<'a> {
+    Final,
+    Pending(&'a str),
+    Recv,
+    Aux,
+}
+
+fn classify_spool_entry(name: &str) -> SpoolEntry<'_> {
+    if parse_spool_name(name).is_some() {
+        return SpoolEntry::Final;
+    }
+    if let Some((_, inner)) = parse_pending_name(name) {
+        return SpoolEntry::Pending(inner);
+    }
+    if name
+        .strip_suffix(".recv")
+        .is_some_and(|stem| parse_spool_name(stem).is_some())
+    {
+        return SpoolEntry::Recv;
+    }
+    SpoolEntry::Aux
+}
+
+/// Validate pgrcolumnar spool entries (`<16-hex LSN>` final links,
+/// `pending-<spc>-<db>-<rel>-<file>` links, in-progress `.recv` staging files
+/// skipped) read-only. Returns candidate bytes for `--progress`.
+fn scan_pgrc_spool_dir(ctx: &mut Context, dir_path: &str, sizeonly: bool) -> i64 {
+    let entries = match std::fs::read_dir(dir_path) {
+        Ok(d) => d,
+        Err(e) => pg_fatal(&format!(
+            "could not open directory \"{dir_path}\": {}",
+            os_error(&e)
+        )),
+    };
+    let mut files: Vec<(String, u64)> = Vec::new();
+    for entry_res in entries {
+        let entry = match entry_res {
+            Ok(e) => e,
+            Err(e) => pg_fatal(&format!(
+                "could not read directory \"{dir_path}\": {}",
+                os_error(&e)
+            )),
+        };
+        let os_name = entry.file_name();
+        let name = os_name.to_string_lossy().into_owned();
+        if name == "." || name == ".." || name == ".DS_Store" {
+            continue;
+        }
+        let path = format!("{dir_path}/{name}");
+        let meta = match std::fs::symlink_metadata(&path) {
+            Ok(m) => m,
+            Err(e) => pg_fatal(&format!("could not stat file \"{path}\": {}", os_error(&e))),
+        };
+        if meta.file_type().is_file() {
+            files.push((name, meta.len()));
+        }
+    }
+    files.sort_by(|a, b| a.0.cmp(&b.0));
+    if sizeonly {
+        return files
+            .iter()
+            .filter(|(name, _)| {
+                matches!(
+                    classify_spool_entry(name),
+                    SpoolEntry::Final | SpoolEntry::Pending(_)
+                )
+            })
+            .map(|(_, len)| *len as i64)
+            .sum();
+    }
+    let mut total: i64 = 0;
+    for (name, _size) in files {
+        let path = format!("{dir_path}/{name}");
+        let entry = classify_spool_entry(&name);
+        match &entry {
+            SpoolEntry::Recv => {
+                ctx.stats.archive_files_skipped += 1;
+                if ctx.verbose {
+                    log_info(&format!(
+                        "columnar spool file \"{path}\" skipped (in-progress receive file)"
+                    ));
+                }
+                continue;
+            }
+            SpoolEntry::Aux => {
+                ctx.stats.archive_files_skipped += 1;
+                if ctx.verbose {
+                    log_info(&format!(
+                        "columnar spool file \"{path}\" skipped (unrecognized auxiliary file)"
+                    ));
+                }
+                continue;
+            }
+            SpoolEntry::Final | SpoolEntry::Pending(_) => {}
+        }
+        let bytes = read_checked_file(&path);
+        let len = bytes.len() as i64;
+        ctx.stats.current_size += len;
+        total += len;
+        let result = match &entry {
+            SpoolEntry::Pending(inner) => columnar::validate_named_archived_file(inner, &bytes),
+            SpoolEntry::Final => columnar::validate_archived_content(&bytes),
+            SpoolEntry::Recv | SpoolEntry::Aux => {
+                Ok(columnar::FileCheck::Skipped("unrecognized auxiliary file"))
+            }
+        };
+        match result {
+            Ok(columnar::FileCheck::Verified(kind)) => {
+                ctx.stats.archive_files_scanned += 1;
+                if ctx.verbose {
+                    log_info(&format!("columnar spool file \"{path}\" verified ({kind})"));
+                }
+            }
+            Ok(columnar::FileCheck::Skipped(reason)) => {
+                ctx.stats.archive_files_skipped += 1;
+                if ctx.verbose {
+                    log_info(&format!(
+                        "columnar spool file \"{path}\" skipped ({reason})"
+                    ));
+                }
+            }
+            Err(msg) => {
+                ctx.stats.archive_files_scanned += 1;
+                ctx.stats.bad_archive += 1;
+                log_error(&format!(
+                    "columnar spool file \"{path}\" failed integrity check: {msg}"
+                ));
+            }
+        }
+        if ctx.showprogress {
+            progress_report(&mut ctx.stats, false);
+        }
+    }
+    total
 }
 
 /// Validate one pgrcolumnar per-table directory (or only sum its file sizes
@@ -1091,6 +1352,18 @@ fn main() {
         usage_hint();
         std::process::exit(1);
     }
+    if opt.mode != Mode::Check {
+        for (name, paths) in [
+            ("--pgrc-archive", &opt.pgrc_archives),
+            ("--pgrc-spool", &opt.pgrc_spools),
+        ] {
+            if !paths.is_empty() {
+                log_error(&format!("option {name} can only be used with --check"));
+                usage_hint();
+                std::process::exit(1);
+            }
+        }
+    }
 
     /* Read the control file and check compatibility. */
     let (mut cf, crc_ok) = match controldata_utils::get_controlfile(&datadir) {
@@ -1136,18 +1409,47 @@ fn main() {
         stats: Stats::default(),
     };
 
+    let pgrc_archives = opt.pgrc_archives;
+    let mut pgrc_spools = opt.pgrc_spools;
+    if ctx.mode == Mode::Check {
+        let default_spool = format!("{datadir}/{SPOOL_DIR}");
+        if std::path::Path::new(&default_spool).is_dir() {
+            let trim = |p: &str| p.trim_end_matches('/').to_string();
+            let default_trimmed = trim(&default_spool);
+            if !pgrc_spools.iter().any(|p| trim(p) == default_trimmed) {
+                pgrc_spools.push(default_spool);
+            }
+        }
+    }
+
     /* Operate on all files if checking or enabling checksums. */
     if ctx.mode == Mode::Check || ctx.mode == Mode::Enable {
         if ctx.showprogress {
             let global = scan_directory(&mut ctx, &datadir, "global", true);
             let base = scan_directory(&mut ctx, &datadir, "base", true);
             let tblspc = scan_directory(&mut ctx, &datadir, PG_TBLSPC_DIR, true);
-            ctx.stats.total_size = global + base + tblspc;
+            let mut archives_size = 0;
+            for dir in &pgrc_archives {
+                archives_size += scan_pgrc_archive_dir(&mut ctx, dir, true);
+            }
+            for dir in &pgrc_spools {
+                archives_size += scan_pgrc_spool_dir(&mut ctx, dir, true);
+            }
+            ctx.stats.total_size = global + base + tblspc + archives_size;
         }
 
         scan_directory(&mut ctx, &datadir, "global", false);
         scan_directory(&mut ctx, &datadir, "base", false);
         scan_directory(&mut ctx, &datadir, PG_TBLSPC_DIR, false);
+
+        for dir in &pgrc_archives {
+            ctx.stats.saw_archive = true;
+            scan_pgrc_archive_dir(&mut ctx, dir, false);
+        }
+        for dir in &pgrc_spools {
+            ctx.stats.saw_archive = true;
+            scan_pgrc_spool_dir(&mut ctx, dir, false);
+        }
 
         if ctx.showprogress {
             progress_report(&mut ctx.stats, true);
@@ -1166,13 +1468,26 @@ fn main() {
                 ctx.stats.columnar_files_skipped
             );
         }
+        if ctx.stats.saw_archive {
+            println!(
+                "Columnar archive files scanned: {}",
+                ctx.stats.archive_files_scanned
+            );
+            println!(
+                "Columnar archive files skipped: {}",
+                ctx.stats.archive_files_skipped
+            );
+        }
         if ctx.mode == Mode::Check {
             println!("Bad checksums:  {}", ctx.stats.badblocks);
             if ctx.stats.saw_columnar {
                 println!("Bad columnar files: {}", ctx.stats.bad_columnar);
             }
+            if ctx.stats.saw_archive {
+                println!("Bad columnar archive files: {}", ctx.stats.bad_archive);
+            }
             println!("Data checksum version: {}", cf.data_checksum_version);
-            if ctx.stats.badblocks > 0 || ctx.stats.bad_columnar > 0 {
+            if ctx.stats.badblocks > 0 || ctx.stats.bad_columnar > 0 || ctx.stats.bad_archive > 0 {
                 std::process::exit(1);
             }
         } else if ctx.mode == Mode::Enable {

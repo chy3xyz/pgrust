@@ -42,21 +42,27 @@
 use std::collections::BTreeMap;
 use std::fmt::Display;
 
-use pgrc_format::bankstats::{decode_meta, ColPayloadRef, BANKSTATS_PARTIDENT_LEN};
+use pgrc_format::bankstats::{
+    decode_meta, ColPayloadRef, BANKSTATS_MAGIC, BANKSTATS_PARTIDENT_LEN,
+};
 use pgrc_format::dirlayout::{classify, FileClass};
 use pgrc_format::dml::DvReader;
-use pgrc_format::manifest::{self, CommitPointer, Manifest, CURRENT_MAGIC};
+use pgrc_format::manifest::{
+    self, CommitPointer, Manifest, COMMIT_POINTER_LEN, CURRENT_MAGIC, MANIFEST_MAGIC,
+};
 use pgrc_format::part::{
     ExtentRecord, FooterFixed, PartHeader, PartTail, SectionEntry, SectionKind, StreamEntry,
-    EXTENT_RECORD_LEN, FOOTER_FIXED_LEN, PART_HEADER_LEN, PART_TAIL_LEN, SECTION_ENTRY_LEN,
-    STREAM_ENTRY_LEN,
+    EXTENT_RECORD_LEN, FOOTER_FIXED_LEN, PART_HEADER_LEN, PART_MAGIC, PART_TAIL_LEN,
+    SECTION_ENTRY_LEN, STREAM_ENTRY_LEN,
 };
-use pgrc_format::rowid::{decode_rowid_file, decode_segext};
+use pgrc_format::rowid::{
+    decode_rowid_file, decode_segext, ROWID_FILE_LEN, ROWID_FILE_MAGIC, SEGEXT_MAGIC,
+};
 use pgrc_format::rowmap;
 use pgrc_format::runrev::{Page, PAGE as RUNREV_PAGE};
-use pgrc_format::sections::{manifest_crc, SectionsFile};
+use pgrc_format::sections::{manifest_crc, SectionsFile, SECTIONS_VERSION};
 use pgrc_format::sidecar::{
-    decode_stats_payload, SidecarFileHeader, SidecarKind, SIDECAR_FILE_HEADER_LEN,
+    decode_stats_payload, SidecarFileHeader, SidecarKind, SIDECAR_FILE_HEADER_LEN, SIDECAR_MAGIC,
 };
 use pgrc_format::statsrun::{RunFile, RunRef, RUN_MAGIC, RUN_VERSION, SECTION_RUN_PARTS};
 use pgrc_format::wire::{crc32c, Cur};
@@ -122,31 +128,31 @@ pub(crate) fn validate_file(
             Ok(FileCheck::Verified("commit pointer"))
         }
         FileClass::Manifest(gen) => {
-            validate_manifest(state, gen, bytes)?;
+            validate_manifest(Some(state), Some(gen), bytes)?;
             Ok(FileCheck::Verified("manifest"))
         }
         FileClass::Part(part_no) => {
-            validate_part(bytes, part_no)?;
+            validate_part(bytes, Some(part_no))?;
             Ok(FileCheck::Verified("part"))
         }
         FileClass::Sections(gen) => {
-            validate_sections(state, gen, bytes)?;
+            validate_sections(Some(state), Some(gen), bytes)?;
             Ok(FileCheck::Verified("sections"))
         }
         FileClass::Sidecar(part_no, kind, gen) => {
-            validate_sidecar(bytes, part_no, kind, gen)?;
+            validate_sidecar(bytes, Some((part_no, kind, gen)))?;
             Ok(FileCheck::Verified("sidecar"))
         }
         FileClass::BankStats(gen) => {
-            validate_bankstats(bytes, gen)?;
+            validate_bankstats(bytes, Some(gen))?;
             Ok(FileCheck::Verified("bankstats"))
         }
         FileClass::Run(gen, seq) => {
-            validate_stats_run(state, gen, seq, bytes)?;
+            validate_stats_run(Some(state), Some((gen, seq)), bytes)?;
             Ok(FileCheck::Verified("stats run"))
         }
         FileClass::RunRev(run_id) => {
-            validate_runrev(bytes, run_id)?;
+            validate_runrev(bytes, Some(run_id))?;
             Ok(FileCheck::Verified("run reverse"))
         }
         FileClass::Rowid => {
@@ -160,18 +166,22 @@ pub(crate) fn validate_file(
     }
 }
 
-fn validate_current(dir_path: &str, bytes: &[u8]) -> Result<(), String> {
-    if bytes.len() != pgrc_format::manifest::COMMIT_POINTER_LEN {
+fn decode_current_pointer(bytes: &[u8]) -> Result<CommitPointer, String> {
+    if bytes.len() != COMMIT_POINTER_LEN {
         return Err(format!(
-            "CommitPointer length {} (expected {})",
-            bytes.len(),
-            pgrc_format::manifest::COMMIT_POINTER_LEN
+            "CommitPointer length {} (expected {COMMIT_POINTER_LEN})",
+            bytes.len()
         ));
     }
     let p = CommitPointer::decode(bytes).map_err(err_text)?;
     if p.magic != CURRENT_MAGIC {
         return Err("CommitPointer magic mismatch".to_string());
     }
+    Ok(p)
+}
+
+fn validate_current(dir_path: &str, bytes: &[u8]) -> Result<(), String> {
+    let p = decode_current_pointer(bytes)?;
     let manifest_name = pgrc_format::dirlayout::manifest_file_name(p.gen);
     let manifest_path = format!("{dir_path}/{manifest_name}");
     let mbytes = std::fs::read(&manifest_path)
@@ -198,27 +208,36 @@ fn validate_current(dir_path: &str, bytes: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
-fn validate_manifest(state: &mut DirState, gen: u64, bytes: &[u8]) -> Result<(), String> {
+fn validate_manifest(
+    state: Option<&mut DirState>,
+    expected_gen: Option<u64>,
+    bytes: &[u8],
+) -> Result<(), String> {
     let m = Manifest::decode(bytes).map_err(err_text)?;
-    if m.header.gen != gen {
-        return Err(format!(
-            "manifest filename names generation {gen} but header.gen is {}",
-            m.header.gen
-        ));
+    if let Some(gen) = expected_gen {
+        if m.header.gen != gen {
+            return Err(format!(
+                "manifest filename names generation {gen} but header.gen is {}",
+                m.header.gen
+            ));
+        }
     }
     let _ = manifest::segments(&m).map_err(err_text)?;
     let _ = manifest::tombs(&m.ext).map_err(err_text)?;
-    if let Some(r) = manifest::stats_ref(&m).map_err(err_text)? {
-        state.run_refs.insert(r.key(), r);
+    let stats = manifest::stats_ref(&m).map_err(err_text)?;
+    if let (Some(state), Some(gen)) = (state, expected_gen) {
+        if let Some(r) = stats {
+            state.run_refs.insert(r.key(), r);
+        }
+        let crc = manifest_crc(bytes);
+        state
+            .manifests
+            .insert(gen, ManifestMeta { manifest: m, crc });
     }
-    let crc = manifest_crc(bytes);
-    state
-        .manifests
-        .insert(gen, ManifestMeta { manifest: m, crc });
     Ok(())
 }
 
-fn validate_part(bytes: &[u8], part_no: u32) -> Result<(), String> {
+fn validate_part(bytes: &[u8], part_no: Option<u32>) -> Result<(), String> {
     if bytes.len() < PART_HEADER_LEN + FOOTER_FIXED_LEN + PART_TAIL_LEN {
         return Err(format!(
             "part file too short ({} bytes; header+footer+tail minimum {})",
@@ -230,11 +249,13 @@ fn validate_part(bytes: &[u8], part_no: u32) -> Result<(), String> {
         .get(..PART_HEADER_LEN)
         .ok_or_else(|| "part header out of bounds".to_string())?;
     let header = PartHeader::decode(header_slice).map_err(err_text)?;
-    if header.part_no != part_no {
-        return Err(format!(
-            "part header part_no {} does not match filename part-{part_no}.pgrc",
-            header.part_no
-        ));
+    if let Some(part_no) = part_no {
+        if header.part_no != part_no {
+            return Err(format!(
+                "part header part_no {} does not match filename part-{part_no}.pgrc",
+                header.part_no
+            ));
+        }
     }
     let tail = PartTail::decode_at_eof(bytes).map_err(err_text)?;
     let footer_off = to_usize(tail.footer_off, "footer offset")?;
@@ -262,11 +283,13 @@ fn validate_part(bytes: &[u8], part_no: u32) -> Result<(), String> {
             header.part_no, footer.part_no
         ));
     }
-    if footer.part_no != part_no {
-        return Err(format!(
-            "footer part_no {} does not match filename part-{part_no}.pgrc",
-            footer.part_no
-        ));
+    if let Some(part_no) = part_no {
+        if footer.part_no != part_no {
+            return Err(format!(
+                "footer part_no {} does not match filename part-{part_no}.pgrc",
+                footer.part_no
+            ));
+        }
     }
     if footer.schema_fingerprint != header.schema_fingerprint {
         return Err("header/footer schema_fingerprint mismatch".to_string());
@@ -449,14 +472,17 @@ fn validate_part(bytes: &[u8], part_no: u32) -> Result<(), String> {
     Ok(())
 }
 
-fn validate_sidecar(bytes: &[u8], part_no: u32, kind: SidecarKind, gen: u64) -> Result<(), String> {
+fn validate_sidecar(bytes: &[u8], expected: Option<(u32, SidecarKind, u64)>) -> Result<(), String> {
     let (h, payload) = SidecarFileHeader::validate_file(bytes).map_err(err_text)?;
-    if h.kind != kind.as_u16() {
-        return Err(format!(
-            "sidecar header kind {} does not match filename kind {} for part {part_no} gen {gen}",
-            h.kind,
-            kind.as_u16()
-        ));
+    let kind = SidecarKind::from_u16(h.kind).map_err(err_text)?;
+    if let Some((part_no, kind_expected, gen)) = expected {
+        if h.kind != kind_expected.as_u16() {
+            return Err(format!(
+                "sidecar header kind {} does not match filename kind {} for part {part_no} gen {gen}",
+                h.kind,
+                kind_expected.as_u16()
+            ));
+        }
     }
     if h.pad != 0 {
         return Err(format!("sidecar header pad {} (expected 0)", h.pad));
@@ -481,38 +507,52 @@ fn validate_sidecar(bytes: &[u8], part_no: u32, kind: SidecarKind, gen: u64) -> 
     Ok(())
 }
 
-fn validate_sections(state: &DirState, gen: u64, bytes: &[u8]) -> Result<(), String> {
+fn validate_sections(
+    state: Option<&DirState>,
+    expected_gen: Option<u64>,
+    bytes: &[u8],
+) -> Result<(), String> {
     let file = SectionsFile::parse(bytes.to_vec()).map_err(err_text)?;
-    if file.gen != gen {
-        return Err(format!(
-            "sections filename names generation {gen} but header.gen is {}",
-            file.gen
-        ));
+    if let Some(gen) = expected_gen {
+        if file.gen != gen {
+            return Err(format!(
+                "sections filename names generation {gen} but header.gen is {}",
+                file.gen
+            ));
+        }
     }
     for i in 0..file.entries.len() {
         let _ = file.section(i).map_err(err_text)?;
     }
-    if let Some(meta) = state.manifests.get(&gen) {
-        if !file.names(&meta.manifest, meta.crc) {
-            return Err(format!(
-                "sections-{gen}.pgrcx does not name manifest-{gen}.pgrcm (gen/fxid/manifest crc mismatch)"
-            ));
+    if let (Some(state), Some(gen)) = (state, expected_gen) {
+        if let Some(meta) = state.manifests.get(&gen) {
+            if !file.names(&meta.manifest, meta.crc) {
+                return Err(format!(
+                    "sections-{gen}.pgrcx does not name manifest-{gen}.pgrcm (gen/fxid/manifest crc mismatch)"
+                ));
+            }
         }
     }
     Ok(())
 }
 
-fn validate_stats_run(state: &DirState, gen: u64, seq: u32, bytes: &[u8]) -> Result<(), String> {
+fn validate_stats_run(
+    state: Option<&DirState>,
+    expected: Option<(u64, u32)>,
+    bytes: &[u8],
+) -> Result<(), String> {
     let sections =
         SectionsFile::parse_with(bytes.to_vec(), RUN_MAGIC, RUN_VERSION).map_err(err_text)?;
     for i in 0..sections.entries.len() {
         let _ = sections.section(i).map_err(err_text)?;
     }
-    if sections.gen != gen {
-        return Err(format!(
-            "stats run filename names generation {gen} but header.gen is {}",
-            sections.gen
-        ));
+    if let Some((gen, _)) = expected {
+        if sections.gen != gen {
+            return Err(format!(
+                "stats run filename names generation {gen} but header.gen is {}",
+                sections.gen
+            ));
+        }
     }
     let parts_idx = sections
         .find(SECTION_RUN_PARTS, 0)
@@ -528,29 +568,31 @@ fn validate_stats_run(state: &DirState, gen: u64, seq: u32, bytes: &[u8]) -> Res
         .map_err(|_| "stats run part count overflows u32".to_string())?;
     let actual_crc = crc32c(bytes);
     let actual_len = bytes.len() as u64;
-    if let Some(expected) = state.run_refs.get(&(gen, seq)) {
-        if expected.len != actual_len {
-            return Err(format!(
-                "stats run length {actual_len} does not match manifest RunRef length {}",
-                expected.len
-            ));
-        }
-        if expected.crc != actual_crc {
-            return Err(format!(
-                "stats run crc mismatch against manifest RunRef: file {actual_crc:08X} manifest {:08X}",
-                expected.crc
-            ));
-        }
-        if expected.nparts != nparts {
-            return Err(format!(
-                "stats run part count {nparts} does not match manifest RunRef nparts {}",
-                expected.nparts
-            ));
+    if let (Some(state), Some((gen, seq))) = (state, expected) {
+        if let Some(expected) = state.run_refs.get(&(gen, seq)) {
+            if expected.len != actual_len {
+                return Err(format!(
+                    "stats run length {actual_len} does not match manifest RunRef length {}",
+                    expected.len
+                ));
+            }
+            if expected.crc != actual_crc {
+                return Err(format!(
+                    "stats run crc mismatch against manifest RunRef: file {actual_crc:08X} manifest {:08X}",
+                    expected.crc
+                ));
+            }
+            if expected.nparts != nparts {
+                return Err(format!(
+                    "stats run part count {nparts} does not match manifest RunRef nparts {}",
+                    expected.nparts
+                ));
+            }
         }
     }
     let want = RunRef {
-        gen,
-        seq,
+        gen: sections.gen,
+        seq: expected.map_or(0, |(_, seq)| seq),
         nparts,
         len: actual_len,
         crc: actual_crc,
@@ -562,7 +604,7 @@ fn validate_stats_run(state: &DirState, gen: u64, seq: u32, bytes: &[u8]) -> Res
     Ok(())
 }
 
-fn validate_runrev(bytes: &[u8], run_id: u64) -> Result<(), String> {
+fn validate_runrev(bytes: &[u8], expected_run_id: Option<u64>) -> Result<(), String> {
     if bytes.is_empty() || !bytes.len().is_multiple_of(RUNREV_PAGE) {
         return Err(format!(
             "run reverse length {} is not a positive multiple of {}",
@@ -585,11 +627,13 @@ fn validate_runrev(bytes: &[u8], run_id: u64) -> Result<(), String> {
             SidecarKind::RunReverse.as_u16()
         ));
     }
-    if h.key_fingerprint != run_id {
-        return Err(format!(
-            "run reverse header run id {} does not match filename runrev-{run_id}.pgrcv",
-            h.key_fingerprint
-        ));
+    if let Some(run_id) = expected_run_id {
+        if h.key_fingerprint != run_id {
+            return Err(format!(
+                "run reverse header run id {} does not match filename runrev-{run_id}.pgrcv",
+                h.key_fingerprint
+            ));
+        }
     }
     if h.part_uuid != [0u8; 16] {
         return Err("run reverse header part_uuid is not zero".to_string());
@@ -614,13 +658,15 @@ fn validate_runrev(bytes: &[u8], run_id: u64) -> Result<(), String> {
     Ok(())
 }
 
-fn validate_bankstats(bytes: &[u8], gen: u64) -> Result<(), String> {
+fn validate_bankstats(bytes: &[u8], expected_gen: Option<u64>) -> Result<(), String> {
     let (h, _parts, cols) = decode_meta(bytes).map_err(err_text)?;
-    if h.gen != gen {
-        return Err(format!(
-            "bankstats filename names generation {gen} but header.gen is {}",
-            h.gen
-        ));
+    if let Some(gen) = expected_gen {
+        if h.gen != gen {
+            return Err(format!(
+                "bankstats filename names generation {gen} but header.gen is {}",
+                h.gen
+            ));
+        }
     }
     let meta_len = to_usize(h.meta_len, "bankstats meta_len")?;
     for (ci, entry) in cols.iter().enumerate() {
@@ -644,6 +690,101 @@ fn validate_bankstats(bytes: &[u8], gen: u64) -> Result<(), String> {
     Ok(())
 }
 
+fn starts_with(bytes: &[u8], pat: &[u8]) -> bool {
+    bytes.len() >= pat.len() && &bytes[..pat.len()] == pat
+}
+
+/// Validate an archived/spooled pgrcolumnar file image whose original table
+/// file name is not known (`<segment>.<off>.pgrc`, spool LSN entries). The
+/// kind is recognized from the format's own magic/header; anything that is
+/// not a recognizable pgrcolumnar image is an error (archive/spool entries
+/// must hold referenced columnar bytes). Read-only; never mutates.
+pub(crate) fn validate_archived_content(bytes: &[u8]) -> Result<FileCheck, String> {
+    if bytes.is_empty() {
+        return Err("empty file (not a pgrcolumnar image)".to_string());
+    }
+    if starts_with(bytes, &crate::PGRC_V03_V1_MAGIC) {
+        return Err(
+            "pgrcolumnar v0.3 segment file (V1_MAGIC); v0.3 columnar data is not readable by this version and requires dump/restore with the v0.3 binary"
+                .to_string(),
+        );
+    }
+    if starts_with(bytes, &PART_MAGIC.to_le_bytes()) {
+        validate_part(bytes, None)?;
+        return Ok(FileCheck::Verified("part"));
+    }
+    if starts_with(bytes, &BANKSTATS_MAGIC.to_le_bytes()) {
+        validate_bankstats(bytes, None)?;
+        return Ok(FileCheck::Verified("bankstats"));
+    }
+    if starts_with(bytes, &RUN_MAGIC.to_le_bytes()) {
+        validate_stats_run(None, None, bytes)?;
+        return Ok(FileCheck::Verified("stats run"));
+    }
+    if starts_with(bytes, b"PRCS")
+        && bytes
+            .get(4..8)
+            .is_some_and(|v| v == SECTIONS_VERSION.to_le_bytes())
+    {
+        validate_sections(None, None, bytes)?;
+        return Ok(FileCheck::Verified("sections"));
+    }
+    if bytes.len() >= 20 && bytes[16..20] == CURRENT_MAGIC.to_le_bytes() {
+        let _ = decode_current_pointer(bytes)?;
+        return Ok(FileCheck::Verified("commit pointer"));
+    }
+    if starts_with(bytes, &SEGEXT_MAGIC.to_le_bytes()) {
+        decode_segext(bytes).map_err(err_text)?;
+        return Ok(FileCheck::Verified("segext"));
+    }
+    if bytes.len() == ROWID_FILE_LEN && bytes[8..12] == ROWID_FILE_MAGIC.to_le_bytes() {
+        decode_rowid_file(bytes).map_err(err_text)?;
+        return Ok(FileCheck::Verified("rowid"));
+    }
+    if bytes.len() >= 36 && bytes[32..36] == SIDECAR_MAGIC.to_le_bytes() {
+        let header_slice = bytes
+            .get(..SIDECAR_FILE_HEADER_LEN)
+            .ok_or_else(|| format!("truncated sidecar header ({} bytes)", bytes.len()))?;
+        let h = SidecarFileHeader::decode(header_slice).map_err(err_text)?;
+        if h.kind == SidecarKind::RunReverse.as_u16() {
+            validate_runrev(bytes, None)?;
+            return Ok(FileCheck::Verified("run reverse"));
+        }
+        validate_sidecar(bytes, None)?;
+        return Ok(FileCheck::Verified("sidecar"));
+    }
+    if bytes.len() >= 44 && bytes[40..44] == MANIFEST_MAGIC.to_le_bytes() {
+        validate_manifest(None, None, bytes)?;
+        return Ok(FileCheck::Verified("manifest"));
+    }
+    Err(format!(
+        "unrecognized or truncated pgrcolumnar file content ({} bytes; no known part/manifest/sidecar/bankstats/sections/stats-run/runrev/rowid/segext/commit-pointer header)",
+        bytes.len()
+    ))
+}
+
+/// Validate a pending spool entry whose original table file name is known
+/// from `pending-<spc>-<db>-<rel>-<file>`: use the name-driven validator when
+/// it carries a completed format, and content sniffing for writer scratch
+/// names (`tmp-*.pgrct`, staging names) that are referenced as complete files.
+pub(crate) fn validate_named_archived_file(name: &str, bytes: &[u8]) -> Result<FileCheck, String> {
+    match classify(name) {
+        Some(FileClass::Tmp { .. })
+        | Some(FileClass::CurrentTmp)
+        | Some(FileClass::RunTmp(_, _))
+        | Some(FileClass::BankStatsTmp(_)) => validate_archived_content(bytes),
+        Some(FileClass::Current) => {
+            let _ = decode_current_pointer(bytes)?;
+            Ok(FileCheck::Verified("commit pointer"))
+        }
+        Some(_) => {
+            let mut state = DirState::new();
+            validate_file(&mut state, "", name, bytes)
+        }
+        None => validate_archived_content(bytes),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -662,6 +803,19 @@ mod tests {
                 .expect("skip must not fail");
             assert_eq!(r, FileCheck::Skipped(reason), "{name}");
         }
+    }
+
+    #[test]
+    fn archived_content_rejects_unknown_and_empty_bytes() {
+        for bytes in [
+            b"".as_slice(),
+            b"garbage".as_slice(),
+            b"PGRC2FMT".as_slice(),
+        ] {
+            let r = validate_archived_content(bytes);
+            assert!(r.is_err(), "{bytes:?}");
+        }
+        assert!(validate_named_archived_file("part-0.pgrc", b"garbage").is_err());
     }
 
     #[test]

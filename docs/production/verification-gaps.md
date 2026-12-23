@@ -253,6 +253,51 @@ verify. It is not a verification pass.
   manifest `EXT_STATS` root ref when present and each run's sections/parse are
   still checked; no full column-space decode; each columnar file is read whole
   into memory (no streaming validation).
+- W144 update: closed the `pg_checksums` archived-part/spool gap with
+  read-only `--pgrc-archive=DIR` and `--pgrc-spool=DIR` (both repeatable,
+  `--check` only) plus automatic `PGDATA/pg_pgrc_spool` scanning when that
+  directory exists. `--pgrc-archive` recursively scans valid
+  `<24-hex-segment>.<8-hex-offset>.pgrc` archive-part names and ignores
+  non-columnar archive files (WAL segments/history/backup/arbitrary files);
+  `--pgrc-spool` validates final `<16-hex-LSN>` and
+  `pending-<spc>-<db>-<rel>-<file>` entries, skips `.recv` staging and
+  unrecognized auxiliary files. Archived/spooled bytes are recognized from
+  format headers (part/manifest/sidecar/bankstats/sections/stats-run/runrev/
+  rowid/segext/commit-pointer, including pre-publish `part_no=0` parts) and
+  validated through the same `pgrc_format` decoders/CRC chains; corrupt,
+  truncated, or unrecognized referenced bytes report file path + typed error
+  and exit 1; summary adds `Columnar archive files scanned/skipped` and `Bad
+  columnar archive files`; `--enable`/`--disable` reject archive/spool
+  options and never mutate columnar/archive/spool files. Synthetic tests
+  cover clean archived files of every format class, non-columnar skips,
+  corrupt/truncated/garbage archive parts, corrupt runrev, default/explicit
+  spool entries (final/pending/`.recv`/aux), option validation/help, missing
+  directories, read-only snapshots, and enable/disable preservation. Live
+  validation on the W128 Linux arm64 artifact (current branch, release
+  `pg_checksums`, script/evidence in
+  `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w144-pgchecksums/`): cluster
+  with heap+index, `pgrcolumnar` DML/flush/concat compaction, by-reference
+  `pgrc_archive_parts` (`reference`/`on`/`min_bytes=1`), and a
+  `sorted_by`/`sort_runs=on` table (16 full parts + `pgrc_compact(...,
+  'runpass')`, `PGRUST_PGRC_TEST_RUN=target=100`) produced 91 columnar files
+  including `srun-47-0.pgrcr`, `runrev-49.pgrcv`, and stats sidecars (no
+  `sections-*.pgrcx` emitted live; covered synthetically), 7 archived `.pgrc`
+  parts and 7 live spool entries (cleaned by shutdown checkpoint); default
+  `--check` PASS (994 files/2915 blocks/91 columnar/0 bad/0 archive),
+  `--verbose --pgrc-archive` PASS (7 archive files verified; 91 columnar
+  including stats run/run reverse), `--progress --pgrc-archive` PASS
+  (22/22 MB), live spool entries replayed into a copy verified 7/7; corrupt
+  archive part, truncated archive part, and corrupt live spool entry each
+  exited 1 with path + error (`Bad columnar archive files: 1`);
+  `--enable`/`--disable` with `--pgrc-archive` exited 1; disable/enable copy
+  round-trip rewrote 0 blocks and left all 91 `pgrc_*` files and archive
+  files SHA-256-identical. Remaining limits: no repair; no full column-space
+  decode; derived sidecar payloads are CRC/envelope-validated (stats/rowmap/DV
+  also structural, other derived kinds envelope-only); archived/spooled files
+  are validated standalone (archive names carry no table/part identity, so no
+  manifest/table-dir binding); missing archive/spool entries cannot be inferred
+  without a WAL scan; each columnar file is read whole into memory (no
+  streaming validation).
 - W124 update: fixed two offline-tool correctness gaps and re-ran the W120 live
   Linux validation with rebuilt workspace binaries on the W109 arm64 artifact:
   `pg_checksums` now skips pgrust `pgrcolumnar` per-table directories
