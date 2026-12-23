@@ -2060,3 +2060,48 @@ host `~/.cargo` not mounted writable):
   Remaining: true power-loss/dm-flakey lab, WAL commit/abort epoch
   correlation for PITR/standby in-progress, `pg_subtrans` offline resolution,
   multi-node fencing/scale soak/x86_64/release, hosted Actions dispatch.
+
+### Item 6 follow-up W168 (2026-12-23)
+
+- **W168 production container image packaging + local SBOM/digest/smoke
+  validation:** added `scripts/release/build_container_image.sh`,
+  `scripts/release/container/Dockerfile`,
+  `scripts/release/container/entrypoint-wrapper.sh`,
+  `scripts/release/smoke_container_image.sh`,
+  `scripts/release/generate_container_sbom.sh`, and offline
+  `scripts/release/test_build_container_image.sh` (40 hermetic checks, wired
+  into `scripts/ci/verify-all.sh --lane script-dry-runs`). The packager
+  validates a six-binary release tarball (sidecar/internal SHA256SUMS,
+  BUILD_INFO `dirty:false`/dist/main_main/full, ELF64 arch match, share
+  tree/docs) and packages it into a non-root (`USER postgres`, uid 999)
+  runtime image on digest-pinned
+  `postgres@sha256:5bf055c7e002b432aea71501b03b09c53097f68e4456a87529efb48637fae579`
+  (PostgreSQL 18.7-1.pgdg13+5, Debian 13.8), with OCI/`dev.pgrust.build.*`
+  labels, `pg_isready` healthcheck, PG18 PGDATA layout, and an entrypoint
+  wrapper that sources unchanged `docker/entrypoint.sh` while fixing pgrust
+  `psql`'s socket host to `/var/run/postgresql`. Local-only by design
+  (no push path; `--push` rejected). On clean base commit `f1f6ea6c2e`
+  (fresh dist builds including W165 pg_checksums; arm64 9m03s, x86_64
+  15m10s emulated, all six max `GLIBC_2.34`; tarballs SHA-256
+  `97b6218d...825ae` / `6b351668...75cb9`, byte-identical reruns):
+  arm64/x86_64 container builds (9 s / 11 s) produced byte-identical rerun
+  OCI archives (`083f74d1...ba9c1` 202,885,120 B / `151fbc71...8c53c`
+  206,508,032 B; manifest/config digests recorded in evidence metadata),
+  non-root direct + detached entrypoint/initdb/psql/`pg_isready`/SIGINT smoke
+  PASS on both arch (x86_64 under QEMU emulation, no host mounts/network,
+  clean cleanup), and container SBOMs via pinned `syft 1.58.0` (153
+  components each = 148 Debian OS packages + Debian 13.8 + 4 gosu Go modules;
+  stored SHA-256 `3fc83d0d...da86f` / `14ed985f...d6670`; pgrust binaries not
+  identified by syft — documented gap), compared with fresh source SBOM
+  (1,046 components, SHA-256 `909f50e7...27a7a`, overlap 0). Found/fixed
+  pgrust-psql entrypoint socket mismatch and smoke temp-server race.
+  Evidence under
+  `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w168-container/`.
+  Remaining GA blockers: no registry push/published immutable digest
+  recording, no hosted workflow container job/run (Actions disabled HTTP
+  422), no image signing (`cosign`/notation approval) or provenance/SBOM
+  attestation/upload/verification, base-image 18.7 client vs 18.6 pgrust
+  policy decision (and root `Dockerfile` still tag-pinned `RUST_IMAGE`/old
+  18.6 base), syft binary identification gap, native x86_64 host smoke, and
+  existing macOS signing/notarization, Action SHA pinning, and PGO/tuned/
+  universal artifact gaps.

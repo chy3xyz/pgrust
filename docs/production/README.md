@@ -499,6 +499,12 @@ See `docs/production/verification-gaps.md` for current gap state.
   [`scripts/release/generate_sbom.sh`](../../scripts/release/generate_sbom.sh),
   [`scripts/release/assemble_release_assets.sh`](../../scripts/release/assemble_release_assets.sh),
   [`scripts/release/smoke_release_tarball.sh`](../../scripts/release/smoke_release_tarball.sh),
+  [`scripts/release/build_container_image.sh`](../../scripts/release/build_container_image.sh),
+  [`scripts/release/container/Dockerfile`](../../scripts/release/container/Dockerfile),
+  [`scripts/release/container/entrypoint-wrapper.sh`](../../scripts/release/container/entrypoint-wrapper.sh),
+  [`scripts/release/smoke_container_image.sh`](../../scripts/release/smoke_container_image.sh),
+  [`scripts/release/generate_container_sbom.sh`](../../scripts/release/generate_container_sbom.sh),
+  [`scripts/release/test_build_container_image.sh`](../../scripts/release/test_build_container_image.sh),
   [`scripts/build-image.sh`](../../scripts/build-image.sh)
 - Observability helper: [`scripts/memory-broker-views.sql`](../../scripts/memory-broker-views.sql)
 - Reference-tree helpers: [`scripts/pg-reference.sh`](../../scripts/pg-reference.sh),
@@ -620,9 +626,26 @@ any production claim:
    packages covered; W157/W160 binary-only tarballs yield 0 syft components)
    — recorded in `docs/release/supply-chain-baseline.md` §12 and
    `docs/release/sbom-validation.md` §12, evidence under
-   `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w162-supplychain/`. Hosted
-   Actions remains disabled (`HTTP 422`); container-image SBOM/provenance,
-   Docker publish, signing/notarization, and hosted run evidence remain open.
+   `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w162-supplychain/`. W168
+   (2026-12-23) added a local prebuilt-tarball container packaging path
+   (`scripts/release/build_container_image.sh` + `scripts/release/container/`)
+   and locally validated it on clean base commit `f1f6ea6c2e`: fresh
+   aarch64/x86_64 dist tarballs (all six max `GLIBC_2.34`), byte-reproducible
+   OCI archives on digest-pinned `postgres@sha256:5bf055c7...` (arm64
+   `083f74d1...ba9c1`, x86_64 `151fbc71...8c53c`), non-root + entrypoint
+   live smoke PASS, and pinned `syft 1.58.0` container SBOMs (153 components
+   / 148 Debian OS packages each; arm64 `3fc83d0d...da86f`, x86_64
+   `14ed985f...d6670`; pgrust binaries not identified by syft, documented)
+   compared with fresh source SBOM (1,046 components, `909f50e7...27a7a`,
+   overlap 0) — recorded in
+   `docs/release/release-artifact-validation.md` §12,
+   `docs/release/sbom-validation.md` §13, and
+   `docs/release/supply-chain-baseline.md` §14, evidence under
+   `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w168-container/`. Hosted
+   Actions remains disabled (`HTTP 422`); container registry publish/immutable
+   digest recording, image signing/provenance attestation, base-image policy
+   review, Docker publish, macOS signing/notarization, and hosted run
+   evidence remain open.
 
 Repository-relative paths in this index were checked to exist in this checkout
 as part of the W14 docs sync; see `docs/production/verification-gaps.md` for

@@ -90,7 +90,10 @@ release notes and checklist record.
       `0.23.0`, RustSec DB), and the required CycloneDX source SBOM step
       (`cargo-cyclonedx 0.5.10`, `scripts/release/generate_sbom.sh`,
       artifact `source-sbom`; `vars.ENABLE_SBOM` is retired and no longer
-      consulted). Triage findings/exceptions with reasons and expiry. Record
+      consulted). W168 container-image SBOMs are currently a separate local
+      validation on locally built OCI archives; publishing/attaching the
+      registry-image SBOM + attestations remains a blocker. Triage
+      findings/exceptions with reasons and expiry. Record
       tool versions/output, SBOM SHA-256, and the run URL. Also run the
       weekly/manual `.github/workflows/supply-chain.yml` workflow against the
       release commit/branch (or record its latest scheduled run); these
@@ -260,6 +263,34 @@ build job; still independently verify the downloaded draft assets below.
       start, verify the PG18 data layout (`PGDATA=/var/lib/postgresql/18/docker`,
       `VOLUME /var/lib/postgresql`; mount `/var/lib/postgresql`), and confirm
       `latest` was not moved for a prerelease.
+- [ ] Prebuilt-tarball container validation (W168 local path; no registry
+      push): run `scripts/release/build_container_image.sh --tarball
+      pgrust-<version>-linux-<platform>.tar.gz --arch {arm64|x86_64} --tag
+      pgrust-local:<version>-{arm64|amd64} --load --output-oci <oci.tar>
+      --metadata-out <metadata.json>`, then
+      `scripts/release/smoke_container_image.sh --image <tag> --version
+      <version> --build-id <short-commit>` and
+      `scripts/release/generate_container_sbom.sh --archive <oci.tar>
+      --archive-format oci --version <version> --output
+      pgrust-<version>-container-linux-<platform>.cdx.json --source-sbom
+      pgrust-<version>-source.cdx.json`. Require non-root smoke PASS (uid 999
+      `postgres`), byte-identical OCI rebuild or documented variance, pinned
+      base `postgres@sha256:5bf055c7...`/policy review, container SBOM
+      validation (OS packages + root component; record SHA-256/counts and
+      note syft does not identify stripped pgrust binaries), and no fake
+      signing/attestation. W168 local clean-base `f1f6ea6c2e` arm64/x86_64
+      (x86_64 emulated) validated: OCI SHA-256
+      `083f74d12a7764913daa4cf8e8e8838bfb6ef753462ad2439996212587fba9c1`
+      (arm64) and
+      `151fbc711ae9ba48eb5f3a4b19fbdcab7f7242cd400a15c3ac971f97a348c53c`
+      (x86_64); see
+      `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w168-container/README.md`
+      and `docs/release/release-artifact-validation.md` §12; container SBOMs
+      153 components / 148 Debian OS packages each (`sbom-validation.md`
+      §13). **Still blocking GA:** registry publish + immutable digest
+      recording, hosted workflow job/evidence, cosign/provenance signing and
+      attestation approval, base-image policy, and existing macOS/release
+      blockers.
 
 ## 5. Publish and follow up
 
@@ -296,6 +327,8 @@ build job; still independently verify the downloaded draft assets below.
 - Gate waivers/known gaps:
 - Artifact checksums (SHA-256):
 - Docker digest(s):
+- Container image local validation (W168; local-only, no registry push):
+- Container SBOM status (source + container SHA-256/components):
 - Signing/notarization status: (W166 automation in `scripts/release/sign_macos.sh` + `notarize_macos.sh`; real Developer ID/notarytool result/stapling required explicitly here)
 - SBOM/provenance status:
 - Operator/approver:

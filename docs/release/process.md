@@ -40,7 +40,21 @@ script fix was needed; hosted Actions remains disabled (`HTTP 422`). W162
 on current tree with no Cargo.lock/script changes; hosted execution,
 container SBOM/provenance, Docker publish, and macOS signing remain open
 (`docs/release/supply-chain-baseline.md` §12,
-`docs/release/sbom-validation.md` §12).
+`docs/release/sbom-validation.md` §12). W168 (2026-12-23) added a local
+prebuilt-tarball container packaging path (`scripts/release/build_container_image.sh`,
+`scripts/release/container/Dockerfile`, `entrypoint-wrapper.sh`,
+`smoke_container_image.sh`, `generate_container_sbom.sh`,
+`test_build_container_image.sh`): validated release tarballs are packaged
+into a non-root (`USER postgres`) image on digest-pinned
+`postgres@sha256:5bf055c7...` (PostgreSQL 18.7, Debian 13.8), built as
+byte-reproducible OCI archives for Linux aarch64/amd64, smoke-tested live
+(non-root binaries + entrypoint/initdb/psql/pg_isready), and scanned with
+pinned `syft 1.58.0` (container SBOMs 153 components / 148 Debian OS
+packages; source SBOM comparison). Local-only evidence: no registry push,
+published digest, signing, or provenance attestation occurred; hosted
+Actions remains disabled (`HTTP 422`). See
+[`release-artifact-validation.md`](release-artifact-validation.md) §12 and
+[`sbom-validation.md`](sbom-validation.md) §13.
 
 Related documents:
 
@@ -58,6 +72,13 @@ Related documents:
 - [`CHANGELOG.md`](../../CHANGELOG.md) — Keep-a-Changelog release notes.
 - [`scripts/release/build_release.sh`](../../scripts/release/build_release.sh)
   — tarball/checksum/build-metadata packager.
+- [`scripts/release/build_container_image.sh`](../../scripts/release/build_container_image.sh),
+  [`scripts/release/container/Dockerfile`](../../scripts/release/container/Dockerfile),
+  [`scripts/release/container/entrypoint-wrapper.sh`](../../scripts/release/container/entrypoint-wrapper.sh),
+  [`scripts/release/smoke_container_image.sh`](../../scripts/release/smoke_container_image.sh),
+  [`scripts/release/generate_container_sbom.sh`](../../scripts/release/generate_container_sbom.sh)
+  — W168 local prebuilt-tarball container image packager, runtime image,
+  entrypoint wrapper, non-root/entrypoint smoke, and container SBOM generator.
 - [`docs/release/release-artifact-validation.md`](release-artifact-validation.md)
   — local Linux aarch64 validation of `build_release.sh` tarballs (fast-profile
   and release), unpacked live smoke, `release`/`dist` profile builds, glibc
@@ -100,6 +121,25 @@ What exists in this checkout:
   base is pinned to a `postgres@sha256:...` digest, while the build image
   `rust:1.96.0-bookworm` is still tag-pinned (TODO: pin by digest).
   `scripts/build-image.sh` is the local image builder.
+- W168 adds a separate **prebuilt-tarball** container packaging path:
+  `scripts/release/build_container_image.sh` + `scripts/release/container/`
+  validates a six-binary release tarball, packages it onto digest-pinned
+  `postgres@sha256:5bf055c7...` (PostgreSQL 18.7-1.pgdg13+5, Debian 13.8),
+  sets non-root `USER postgres` (uid 999), labels OCI/`dev.pgrust.build.*`
+  metadata, exports reproducible `type=oci,rewrite-timestamp=true` archives
+  (and optional `--load`/`--docker-archive`/`--metadata-out`), and never
+  pushes to a registry. `scripts/release/container/entrypoint-wrapper.sh`
+  sources `docker/entrypoint.sh` and sets `PGHOST=/var/run/postgresql` for
+  pgrust `psql` inside the entrypoint. `scripts/release/smoke_container_image.sh`
+  and `scripts/release/generate_container_sbom.sh` (pinned `syft 1.58.0`)
+  provide bounded live smoke and container SBOM validation; offline tests
+  run in `verify-all.sh --lane script-dry-runs`. Locally validated on
+  current commit `f1f6ea6c2e` for Linux aarch64 and x86_64 (emulated Docker)
+  with byte-identical OCI rebuilds and live non-root/entrypoint smoke PASS;
+  evidence under `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w168-container/`.
+  Still TODO: registry publish/digest recording, hosted workflow wiring,
+  signing/provenance attestations, and the existing root `Dockerfile` build
+  image digest pin.
 - `scripts/release/build_release.sh` (new in W12; `pg_controldata` added to
   the staged binary set in W108, `pg_checksums` in W117, and `pg_waldump` in
   W120) stages
@@ -315,7 +355,7 @@ and must be listed in the release notes/checklist as waivers for a beta.
 | Supply-chain audit (W4/W12/W54/W93) | `release.yml` `supply-chain` job: `cargo deny check advisories bans licenses sources` (cargo-deny 0.22.3) + `cargo audit` (cargo-audit 0.23.0) + required source SBOM (`source-sbom` artifact, cargo-cyclonedx 0.5.10), all fail closed using `deny.toml`/`Cargo.lock`; `attest` job with pinned `actions/attest-build-provenance`; `release` job with `assemble_release_assets.sh --verify-only` + `gh attestation verify`; weekly/manual `.github/workflows/supply-chain.yml` | Wired in workflow config only (no GitHub Actions run evidence yet); W52 online baseline run was green (see `docs/release/supply-chain-baseline.md`); W93 SBOM/attestation code locally tested only | Required green for all tags (SBOM + provenance no longer waived for prerelease); hosted draft run pending | **Blocking**: first hosted workflow run evidence, container SBOM/provenance, remaining Action SHA pinning, macOS signing/notarization |
 | Packaging + smoke | `scripts/release/build_release.sh`, release workflow smoke step | Staging, tarball layout, SHA256SUMS, BUILD_INFO.json, `--version` checks, unpacked `initdb` + server start + `psql` `SELECT version()` + SQL/columnar smoke with cleanup (W60); Linux glibc `<= 2.34` symbol check in build container; W108 added `bin/pg_controldata` staging, `--help`/`--version` smoke, and a read-only `pg_controldata -D <tmp>/data` check on the fresh cluster; W117 added `bin/pg_checksums` staging, `--help`/`--version` smoke, and a fresh-cluster `pg_checksums --check -D <tmp>/data` check; W120 added `bin/pg_waldump` staging, `--help`/`--version` smoke, glibc check, and post-shutdown bounded `pg_waldump` first-record/`--stats --limit 25` checks (workflow config and offline fixtures locally validated only) | Required green | Required green on all targets, including hosted execution (local x86_64/aarch64 dry-run PASS, W157/W160) |
 | macOS signing/notarization | release workflow gated TODO step | Currently ad-hoc signed only | Waiver (README Gatekeeper note); warning emitted | **Blocking**: Developer ID + hardened runtime + notarization verified |
-| Docker image | manual `scripts/build-image.sh` (no publish automation yet) | Root `Dockerfile` builds fork image. W57 validated a local release-profile `docker build` (176 s) and full image/entrypoint smoke (init scripts, pgcrypto, columnar, restart) plus runtime overlay; dist-profile Docker build/publish, digest recording, container SBOM/provenance, AGPL labels still TODO | Build/verify manually; record digest in notes | **Blocking**: automated multi-arch build/publish, digest recording, SBOM/provenance, AGPL source/labels |
+| Docker image | `scripts/release/build_container_image.sh` + prebuilt tarball (W168 local path); root `Dockerfile`/`scripts/build-image.sh` source-build fork path | W168 packages validated six-binary tarballs into a non-root (`USER postgres`) digest-pinned `postgres@sha256:5bf055c7...` (18.7/Debian 13.8) image with OCI `rewrite-timestamp=true` reproducible exports, non-root + entrypoint/initdb/psql smoke, container SBOM via pinned syft 1.58.0, and local-only metadata (no push). Local arm64 + x86_64 (emulated) OCI byte-identical reruns PASS; evidence under `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w168-container/`. Root `Dockerfile` source build still uses old pinned 18.6 base + unpinned `RUST_IMAGE` | Build/verify locally, record OCI/manifest/config digest + SBOM in notes | **Blocking**: registry multi-arch build/push + immutable digest recording, hosted workflow integration, signing/provenance attachments, AGPL/source metadata review, base image policy |
 | Release checklist | [`RELEASE_CHECKLIST.md`](../../RELEASE_CHECKLIST.md) | Manual operator review of draft release, notes, checksums, artifacts | Required | Required |
 
 Notes:
@@ -777,8 +817,66 @@ and custody".
 
 Current state: README documents published `malisper/pgrust` tags
 (`v0.4-beta`, `v0.4-beta-amd64`, `v0.4-beta-arm64`); the repository has the
-root `Dockerfile` and `scripts/build-image.sh` for building a fork image,
-but no automated publish workflow or digest recording.
+root `Dockerfile` and `scripts/build-image.sh` for building a fork image, and
+W168 added a local **prebuilt-tarball** packager
+(`scripts/release/build_container_image.sh` + `scripts/release/container/`)
+with reproducible OCI export, non-root live smoke, and container SBOM
+(`scripts/release/generate_container_sbom.sh`). There is still no automated
+publish workflow, registry push, registry digest recording, image signing,
+or provenance attestation.
+
+W168 local prebuilt-tarball validation (2026-12-23, clean base commit
+`f1f6ea6c2e`, Linux aarch64 + emulated x86_64; evidence under
+`/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w168-container/`):
+
+- Base: `postgres@sha256:5bf055c7e002b432aea71501b03b09c53097f68e4456a87529efb48637fae579`
+  (PostgreSQL 18.7-1.pgdg13+5, Debian 13.8, glibc 2.41). Six pgrust binaries
+  are copied to `/usr/local/bin/` with `bin/share/`; stock conflicting
+  binaries are removed; docs/LICENSE/NOTICE/BUILD_INFO/SHA256SUMS go to
+  `/usr/share/doc/pgrust/`. Runtime `USER postgres` (uid 999), healthcheck
+  `pg_isready -h /var/run/postgresql`, `STOPSIGNAL SIGINT`, PG18 PGDATA
+  `/var/lib/postgresql/18/docker`, `VOLUME /var/lib/postgresql`.
+- Entrypoint: `entrypoint-wrapper.sh` sources `docker/entrypoint.sh` and
+  sets `PGHOST=/var/run/postgresql` for the internal pgrust `psql` helper
+  (pgrust `psql` bare-socket default is `/tmp`); no change to
+  `docker/entrypoint.sh`.
+- Commands:
+  `scripts/release/build_container_image.sh --tarball <tarball> --arch
+  {arm64|x86_64} --tag pgrust-local:0.4-beta-{arm64|amd64} --load
+  --output-oci <oci.tar> --metadata-out <metadata.json>`, then
+  `scripts/release/smoke_container_image.sh --image <tag> --version 0.4-beta
+  --build-id f1f6ea6`, then `scripts/release/generate_container_sbom.sh
+  --archive <oci.tar> --archive-format oci --version 0.4-beta --output
+  <cdx.json> --source-sbom <source.cdx.json>`.
+- Image results (local tags only, no push):
+  - aarch64: OCI archive SHA-256
+    `083f74d12a7764913daa4cf8e8e8838bfb6ef753462ad2439996212587fba9c1`
+    (202,885,120 B), manifest/image ID
+    `sha256:ea26eb2a18d7a029168a3e567b11a484e32ce66bee20c7e11291ace3e4e2c1e5`,
+    config digest
+    `sha256:7c3c5d8c93676b1f0250c398a26615a3103ede115f647d0e31cef4a523f42c2d`,
+    806,186,378 B uncompressed, 17 layers.
+  - x86_64 (Docker `--platform linux/amd64` emulation): OCI archive SHA-256
+    `151fbc711ae9ba48eb5f3a4b19fbdcab7f7242cd400a15c3ac971f97a348c53c`
+    (206,508,032 B), manifest/image ID
+    `sha256:b358e83eb736dd16f3338c4d57f1645aad26af17a99a4b81f4d3ea89d5c9a7fd`,
+    config digest
+    `sha256:2473a153e0a2bac5ce626cd394da276e49fb3e447386accb661dc4e94dc53263`,
+    `793,818,782 B` uncompressed, 17 layers.
+  - Two builds per arch produced byte-identical OCI archives (reproducible
+    with `rewrite-timestamp=true` and `SOURCE_DATE_EPOCH=1798023154`).
+  - Non-root + entrypoint live smoke PASS on both arch (arm64 direct +
+    detached initdb/psql/`pg_isready`/SIGINT stop; x86_64 under emulation);
+    no host mounts, `--network none`, temp containers removed.
+  - Container SBOMs (syft 1.58.0): 153 components each (148 `pkg:deb` OS
+    packages, Debian 13.8 OS, 4 gosu Go modules), root `pgrust 0.4-beta`;
+    pgrust binaries are not individually identified by syft (stripped Rust
+    binaries; labels/BUILD_INFO cover identity) — see
+    `sbom-validation.md` §13.
+  - Fresh source SBOM at `f1f6ea6c2e`: 1,046 components, root
+    `main_main 0.1.0`, SHA-256
+    `909f50e74935b1a411dab65d6743da048824daf51d1c1a399e8c363173527a7a`;
+    overlap with container SBOM `(name,version)` = 0.
 
 Release procedure (TODO to automate; manual until then):
 
@@ -786,7 +884,13 @@ Release procedure (TODO to automate; manual until then):
    exact checkout with `PGRUST_CARGO_PROFILE=dist`, `PGRUST_BUILD_ID` =
    short commit, and `PGRUST_SOURCE_URL` set; pin `POSTGRES_BASE` to the
    `postgres@sha256:...` digest in `Dockerfile`/`scripts/build-image.sh`
-   (already pinned) and **TODO** pin `RUST_IMAGE` by digest.
+   (already pinned) and **TODO** pin `RUST_IMAGE` by digest. Alternatively
+   (W168) package the already-built release tarball locally with
+   `scripts/release/build_container_image.sh --tarball <tarball> --arch
+   {arm64|x86_64}`; this consumes the validated tarball (no in-image build),
+   uses the digest-pinned `postgres@sha256:5bf...` runtime base, and exports
+   a reproducible OCI archive/metadata without pushing. Registry publish is
+   still manual/TODO.
 2. Build multi-arch (`linux/amd64`, `linux/arm64`) with `docker buildx`
    (QEMU or native arm runners) and push by tag. Suggested tags:
    `malisper/pgrust:v<version>` (manifest list),
@@ -912,10 +1016,10 @@ Release procedure (TODO to automate; manual until then):
 | Security policy, threat model, hardening baseline, `deny.toml` | W4 | On `main`; merge prerequisite for release workflow supply-chain job |
 | macOS Developer ID signing + notarization automation + Apple secrets | W12/release-eng | W166 added `scripts/release/sign_macos.sh` + `notarize_macos.sh` + `test_sign_macos.sh` (offline shims + real ad-hoc codesign test PASS) and wired them into `release.yml` (secrets-gated; absent secrets keep prerelease ad-hoc with warning and fail closed for non-prerelease/partial secrets). **Still blocking GA**: real Apple Developer ID cert/notary API key secrets, notarytool submission/acceptance, stapling decision (zip vs pkg/dmg), hosted run validation, and removing README Gatekeeper caveat |
 | macOS arm64 local build/smoke | W166 | Local native dist build + packaged tarball smoke PASS on `46e2a10abc` (`pgrust-0.4-beta-macos-arm64.tar.gz` SHA-256 `c3f475c1cbcbae0ea824d0c2b3929217d9b1f494de35928f99b83ee3395179ca`, six Mach-O arm64, system dylibs only; linker ad-hoc, not notarized); evidence under `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w166-macos/`. Hosted `macos-15` run pending |
-| SBOM (CycloneDX via pinned cargo-cyclonedx/syft) + attachment | W12/release-eng | W93 wired required source SBOM (`source-sbom`), deterministic `assemble_release_assets.sh`, SBOM in `SHA256SUMS`/`MANIFEST.txt`, and draft-release attachment (locally validated only; hosted draft run pending); container SBOM/all-features SBOM/reproducibility path remain TODO, blocking GA |
-| SLSA-style provenance / Sigstore attestations | W12/release-eng | W93 wired least-privilege `attest` job (pinned `actions/attest-build-provenance`, exact 12 subjects) + fail-closed `gh attestation verify` in `release` job (locally validated only; hosted draft verification pending); existing Actions still major-tag pinned; container provenance TODO, blocking GA |
+| SBOM (CycloneDX via pinned cargo-cyclonedx/syft) + attachment | W12/release-eng | W93 wired required source SBOM (`source-sbom`), deterministic `assemble_release_assets.sh`, SBOM in `SHA256SUMS`/`MANIFEST.txt`, and draft-release attachment (locally validated only; hosted draft run pending). W168 added local container-image SBOM generation/validation (`scripts/release/generate_container_sbom.sh`, syft 1.58.0; 153 components/148 OS packages per arch) from locally built OCI archives, with per-run syft timestamp caveat and pgrust binary non-identification documented. Hosted SBOM upload/attachment, all-features SBOM, and registry-image SBOM remain TODO, blocking GA |
+| SLSA-style provenance / Sigstore attestations | W12/release-eng | W93 wired least-privilege `attest` job (pinned `actions/attest-build-provenance`, exact 12 subjects) + fail-closed `gh attestation verify` in `release` job (locally validated only; hosted draft verification pending); existing Actions still major-tag pinned; W168 local container SBOM/metadata only — no image signature/provenance attestation or cosign/signing approval, blocking GA |
 | Pinned `cargo-audit` gate and scheduled online audit workflow | W12/W4/W54 | Online baseline green (W47/W52); W162 locally reran pinned cargo-deny 0.22.3 + cargo-audit 0.23.0 on current 1,161-package lockfile, green (0 findings); fail-closed workflow config wired (W54); GitHub Actions run evidence pending |
-| Docker multi-arch build/publish workflow, digest recording, container SBOM/provenance | W12/release-eng | TODO; local release-profile image build/smoke PASS (W57), PG18 PGDATA/volume docs corrected (W60) |
+| Docker multi-arch build/publish workflow, digest recording, container SBOM/provenance | W12/release-eng | W168 added local prebuilt-tarball packager + Dockerfile + entrypoint wrapper + smoke + SBOM scripts; local Linux aarch64 and x86_64 (emulated) OCI builds are byte-reproducible, non-root/entrypoint live smoke and container SBOM validation PASS on base commit `f1f6ea6c2e`, evidence under `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w168-container/`. **Still blocking GA**: registry push + immutable digest recording, hosted workflow job/evidence, signing/provenance attestation, base-image policy review |
 | PGO/tuned/universal/x86_64-macOS artifacts and missing PGO builder scripts | W11/W12 | Gap vs README v0.4-beta claims |
 | Resolve glibc 2.34 vs GLIBC_2.38 discrepancy; pin build container/toolchain digests | W12/release-eng | W60 workflow now builds Linux in digest-pinned Debian 12 `rust@sha256:a339861...` container with Rust 1.96.0 and fail-closed `<= GLIBC_2.34` check; W157/W160 local aarch64/x86_64 dry-runs PASS (all six max `GLIBC_2.34`), hosted run remains |
 | Full unpacked initdb/start/psql smoke in release workflow | W12/release-eng | W60 added live SQL/columnar smoke to both workflow build jobs; local simulation PASS against W57 aarch64 release tarball; W137 added shared `scripts/release/smoke_release_tarball.sh` and dry-run workflow; hosted execution pending |
