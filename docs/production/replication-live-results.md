@@ -1,7 +1,8 @@
 # Live pgrust replication drill results
 
 Status: W25 deliverable (2026-12-22), extended by W125 (2026-12-23), W127
-(2026-12-23), W140 (2026-12-23), W142 (2026-12-23), and W148 (2026-12-23).
+(2026-12-23), W140 (2026-12-23), W142 (2026-12-23), W148 (2026-12-23), and
+W150 (2026-12-23).
 First recorded live pgrust-target runs of the replication harness
 in `scripts/replication/` were on macOS; W125 adds fresh Linux aarch64 evidence
 for the experimental pgrust promotion path (disposable native PG18.7 primary
@@ -1084,6 +1085,152 @@ artifacts remain unverified; pgrust cascading synchronous standby and repeated
 timeline/failover chains remain unverified; cert rotation/mTLS/credential
 stores unverified; hosted `experimental-live-drills` `sync-rep` dispatch has
 still not run (GitHub Actions disabled; no hosted run ID claimed).
+`sync_replication_drill.sh` remains experimental/not a production HA claim;
+native PostgreSQL 18 remains the source of truth.
+
+
+## W150 follow-up (2026-12-23): cascading sync standby, repeated promotion chain, 120 s soak
+
+**Scope.** Extend disposable synchronous-replication hardening with (a) a
+pgrust **cascading standby** scenario (`--cascade`): primary -> direct sync
+standby s1 -> cascading standby s3 served by s1's cascading walsender; (b) a
+**repeated promotion/timeline chain** (`--promotion-chain`): rebuild s3 from
+the promoted timeline-2 s1 with official `pg_basebackup`, attach it as the new
+sync standby, write acked rows, promote s3 to timeline 3, verify acked rows /
+full-table checksum / copied sync-config reset and TLS across the chain; and
+(c) a 120 s bounded soak run (expanded 5..120 option already in W148).
+Script/workflow/docs only: **no Rust change and no pgrust sync-rep/walsender/
+xact bug found.** Still disposable single-host experimental safety/semantics
+evidence, **not** production HA/failover/fencing/quorum-manager or a
+long-duration/production-SLA soak.
+
+**Artifact/host.** Reused the same W140 Linux aarch64 `fast-profile` artifact
+copied to `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w150-syncrep/bin/`
+(`postgres` SHA-256
+`6c3e8077fe7f5a5dba000f1b99c91467a40e12e25a6ac102dadc09e2f63094c7`, `initdb`
+`3466cc16ca00930acc2ceeb735a82e379f1f61ff1c0490405ccb58cabbdf18e6`, `psql`
+`6f227769604a157a556ad1a96635f1ff5d9214c077d3a57abd42d8c552848f6a`; pgrust
+`0.4-beta`, PostgreSQL 18.6 compatible). Official PG18 tools: `PostgreSQL
+18.7 (Debian 18.7-1.pgdg13+5)` from `postgres:18` image `5bf055c7e002`.
+Containers ran `postgres:18` as user `postgres`, `--network none`, tmpfs
+`/tmp`, repo/artifact read-only, `/out` writable; host macOS arm64/Docker
+OrbStack Linux 7.2.12 aarch64. All run dirs (including generated TLS
+cert/key/passfile) were removed after copying logs; `/out/work` is empty and
+evidence/logs are under
+`/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w150-syncrep/`.
+
+**Drill additions (`scripts/replication/sync_replication_drill.sh`).**
+
+- `--cascade` (+ `--cascade-port`, default 55455): basebackup a third node s3
+  and point it at s1 (not primary); assert s1 sees s3 streaming and primary
+  does not. Configuring s1 `synchronous_standby_names='s3'` still yields s3
+  `sync_priority=0`/`sync_state=async` in `pg_stat_replication` (C
+  `SyncRepGetStandbyPriority` `am_cascading_walsender` gate: synchronous
+  cascade is disallowed). Wraps acked `on`/`remote_write`/`remote_apply` rows
+  (600..604) through both s1 and s3 with matching checksum. Pauses s1 replay:
+  primary `remote_apply` blocks on `SyncRep` while cascading s3 receives and
+  applies received-not-replayed row 603 via `GetStandbyFlushRecPtr` and s1
+  does not see it; resume releases/commits. Kills s3 and verifies a primary
+  sync `on` commit (604) still succeeds via s1; restarts s3 and verifies
+  catch-up. Keeps s3 running through the first promotion and asserts it
+  follows promoted s1 to timeline 2 and applies post-promotion row 421.
+- `--promotion-chain`: captures promoted s1 timeline 2, kills/recreates s3
+  via official `pg_basebackup` + `pg_verifybackup` from promoted s1, starts it
+  with copied `synchronous_standby_names='s3'` config, sets s1 sync names
+  `s3`, waits for `sync_state=sync`, writes acked rows 700..703 and compares
+  full-table checksum on s1+s3. Kills s1, promotes s3 to timeline 3, verifies
+  timeline 2->3, acked rows and checksum preserved, `pg_stat_replication`
+  empty, copied sync names still set block row 704 on `SyncRep` until cleared,
+  then rows 704/705 commit. Under `--tls-scram`, also verifies TLSv1.3 on the
+  cascade client/cascading walsender, chain walsender and timeline-3 client.
+- Report adds `ports.cascade`, `cascade` fields (rows/checksum/priority/state/
+  pause wait/receive-while-paused/dead-cascade commit/catch-up/followed
+  promotion/timeline/TLS) and `promotion_chain` fields (rebuilt-from-promoted,
+  timelines, acked rows/checksum, sync state, copied-sync block/clear,
+  post-promote rows/TLS). `--check` prints cascade/promotion plan and optional
+  scenarios; offline tests extended 30 -> 34; `.github/workflows/experimental-live-drills.yml`
+  sync-rep trust/TLS/native runs pass `--cascade --promotion-chain`, and the
+  validation step + `scripts/ci/experimental_report.py` fail closed on the new
+  fields; workflow actionlint/YAML local PASS, hosted dispatch still pending.
+
+**Live commands (inside disposable `postgres:18` containers, `--network none`, user `postgres`, repo/artifact read-only, `/out` writable):**
+
+```sh
+bash scripts/replication/test_replication_drills.sh
+
+# Trust + cascade + repeated chain + 120 s bounded soak
+bash /repo/scripts/replication/sync_replication_drill.sh \
+  --pg-bin /usr/lib/postgresql/18/bin --pgrust-bin /art --pgrust-share-dir /art/share \
+  --cascade --promotion-chain --soak-seconds 120 --soak-workers 4 \
+  --primary-port 55452 --replica1-port 55453 --replica2-port 55454 --cascade-port 55455 \
+  --work-dir /out/work --timeout 90 --report /out/evidence/sync-rep-cascade-trust-120s.json
+
+# TLS/SCRAM + cascade + repeated chain + 60 s bounded soak
+bash /repo/scripts/replication/sync_replication_drill.sh \
+  --pg-bin /usr/lib/postgresql/18/bin --pgrust-bin /art --pgrust-share-dir /art/share \
+  --tls-scram --cascade --promotion-chain --soak-seconds 60 --soak-workers 4 \
+  --primary-port 55472 --replica1-port 55473 --replica2-port 55474 --cascade-port 55475 \
+  --work-dir /out/work --timeout 90 --report /out/evidence/sync-rep-cascade-tls-60s.json
+
+# Cross-flavor native standbys + cascade + repeated chain + 30 s bounded soak
+bash /repo/scripts/replication/sync_replication_drill.sh \
+  --pg-bin /usr/lib/postgresql/18/bin --pgrust-bin /art --pgrust-share-dir /art/share \
+  --replica-flavor native --cascade --promotion-chain --soak-seconds 30 --soak-workers 4 \
+  --primary-port 55492 --replica1-port 55493 --replica2-port 55494 --cascade-port 55495 \
+  --work-dir /out/work --timeout 90 --report /out/evidence/sync-rep-cascade-native-30s.json
+```
+
+**Results (W150).**
+
+| Run | Result | Key evidence |
+|---|---|---|
+| Offline tests in `postgres:18 --network none` | PASS 34/34 (was 30) | `logs/offline-tests.log` |
+| Trust cascade+chain, soak 120 s x 4 | PASS exit 0, 14 steps | `evidence/sync-rep-cascade-trust-120s.json`, `logs/final-cascade-trust-120s.log` |
+| TLS/SCRAM cascade+chain, soak 60 s x 4 | PASS exit 0, 15 steps | `evidence/sync-rep-cascade-tls-60s.json`, `logs/final-cascade-tls-60s.log` |
+| Native PG18.7 standbys cascade+chain, soak 30 s x 4 | PASS exit 0, 14 steps | `evidence/sync-rep-cascade-native-30s.json`, `logs/final-cascade-native-30s.log` |
+| `experimental_report.py sync-rep` / `sync-rep-tls` / `sync-rep` native | PASS (fail-closed cascade/chain validation) | `logs/experimental-report.log` |
+
+Bounded soak measurements (client-observed persistent-psql commit latency;
+single-host localhost, max includes injected pause/restart window, **not** a
+production SLA):
+
+| Run | Acked commits | Elapsed | Throughput | Latency ms min / avg / p50 / p95 / p99 / max | Soak checksum |
+|---|---|---|---|---|---|
+| Trust 120 s | 87,435 | 119,880 ms | 729.4/s | 1.458 / 3.866 / 3.389 / 6.397 / 9.413 / 1522.936 | `87435:0fdcb0fe55749f454e963b486061127f` |
+| TLS/SCRAM 60 s | 45,992 | 59,584 ms | 771.9/s | 1.595 / 3.689 / 3.117 / 5.974 / 8.908 / 1563.443 | `45992:86c8062dad8afdbdf35bccb9785e847c` |
+| Native PG18.7 standbys 30 s | 23,210 | 29,713 ms | 781.1/s | 1.514 / 3.698 / 3.018 / 5.064 / 7.055 / 1544.036 | `23210:20608407daeeacf11f99327966b5fa32` |
+
+All runs: `worker_errors=0`, all acked rows present primary+sync standby,
+`sync_standby_state=sync`, pause/restart queued `SyncRep` waiters 5/4 released,
+`statement_timeout` probe ignored during wait and applied row 450 on resume.
+Cascade in all runs: rows `600,601,602,603,604` checksum
+`5:51020af811a876a017378d48e5a69a6f`, s3 `sync_priority=0`/`sync_state=async`
+even with s1 sync names `s3`, remote_apply wait `SyncRep` while s1 replay
+paused and s3 received row 603, dead s3 did not block primary row 604, s3
+caught up, followed promoted s1 to timeline 2. Promotion chain in all runs:
+rebuilt s3 from promoted s1 via pg_basebackup+verify, s3 `sync_state=sync`,
+acked rows `700,701,702,703`, timeline 2->3, acked rows/checksum preserved,
+empty `pg_stat_replication`, copied sync names blocked row 704 on `SyncRep`
+until cleared then rows 704/705 committed; full-table checksums: trust
+`87562:0b00f064d42f86686f1019a5811aa52f`, TLS
+`46119:30d604d1ff43265abda8f64ea5f12453`, native
+`23337:f2699ecf420f8385d4927db091319a84`. TLS run verified TLSv1.3 on
+primary/replica1/replica2 clients, both initial walsenders, cascade
+client/cascading walsender, chain walsender and timeline-3 client; non-SSL
+rejected. Secret scan found no cert/key/passfile/password markers in evidence or
+logs (the TLS log only contains the non-secret disposable role name in its
+setup line). Cleanup verified `/out/work` empty.
+
+**Remaining gaps after W150.** Still disposable single-host experimental
+safety/semantics evidence, **not** production HA/failover or performance:
+no fencing/quorum manager/leader election/automatic failover; no
+long-duration (hours/24-72h) soak, real network partition/netem latency,
+multi-host latency, or power-loss/fsync fault injection; x86_64/release/
+full-feature artifacts remain unverified; cascading standby is async-only by
+C design (no cascaded synchronous durability); repeated chain covers two
+promotions (timeline 1->2->3) not arbitrary long chains; cert rotation/mTLS/
+credential stores unverified; hosted `experimental-live-drills` `sync-rep`
+dispatch still not run (GitHub Actions disabled; no hosted run ID claimed).
 `sync_replication_drill.sh` remains experimental/not a production HA claim;
 native PostgreSQL 18 remains the source of truth.
 

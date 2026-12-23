@@ -185,6 +185,8 @@ if run_expect 0 "sync_replication --help" bash "$SYNCREP" --help \
     && grep -q -- '--check' "$OUT" && grep -q -- '--tls-scram' "$OUT" \
     && grep -q -- '--load-workers' "$OUT" && grep -q -- '--soak-seconds' "$OUT" \
     && grep -q -- '--soak-workers' "$OUT" && grep -q -- '--replica-flavor' "$OUT" \
+    && grep -q -- '--cascade' "$OUT" && grep -q -- '--promotion-chain' "$OUT" \
+    && grep -q -- '--cascade-port' "$OUT" \
     && grep -q 'sync_replication_drill' "$OUT"; then
     ok "sync_replication_drill --help documents options and scenarios"
 else
@@ -201,6 +203,8 @@ if run_expect 0 "sync_replication --check" bash "$SYNCREP" --check \
     && grep -q 'replica_flavor: pgrust' "$OUT" \
     && grep -q 'load: workers=4 commits_per_worker=25 total=100' "$OUT" \
     && grep -q 'soak: seconds=30 workers=4 fault_injection=pause+restart' "$OUT" \
+    && grep -q 'cascade: disabled' "$OUT" \
+    && grep -q 'promotion_chain: disabled' "$OUT" \
     && grep -q 'scenarios: config-validation priority-first-takeover quorum-any1-any2 remote-apply-replay-pause cancel-wait dead-standby promotion-rpo0 promoted-sync-reset tls-scram twophase-sync high-load-latency soak-sync-faults cross-flavor-standby' "$OUT"; then
     AFTER_SYNC_CHECK=$(find "$WORK" -mindepth 1 | wc -l | tr -d ' ')
     if [ "$BEFORE_SYNC_CHECK" = "$AFTER_SYNC_CHECK" ]; then
@@ -314,6 +318,48 @@ if run_expect 2 "sync_replication oversized soak-seconds rejected" bash "$SYNCRE
     ok "sync_replication_drill validates --soak-seconds upper bound"
 else
     not_ok "sync_replication_drill --soak-seconds upper-bound validation"
+fi
+
+if run_expect 0 "sync_replication --check --cascade --promotion-chain" bash "$SYNCREP" --check \
+    --pg-bin "$PG_BIN" --pgrust-bin "$PGRUST_BIN" --pgrust-share-dir "$PGRUST_BIN/share" \
+    --cascade --promotion-chain --cascade-port 55715 \
+    --primary-port 55712 --replica1-port 55713 --replica2-port 55714 \
+    --work-dir "$WORK" \
+    && grep -q 'ports: primary=55712 replica1=55713 replica2=55714 cascade=55715' "$OUT" \
+    && grep -q 'cascade: enabled port=55715 cascading_standby=async-only' "$OUT" \
+    && grep -q 'promotion_chain: enabled rebuilt_from_promoted_timeline_2_to_3 port=55715' "$OUT" \
+    && grep -q 'cross-flavor-standby cascade-sync promotion-chain' "$OUT"; then
+    ok "sync_replication_drill --check plans cascade + promotion chain (no server)"
+else
+    not_ok "sync_replication_drill --check cascade + promotion chain" "$(cat "$ERR")"
+fi
+
+if run_expect 2 "sync_replication cascade port 5432 rejected" bash "$SYNCREP" --check \
+    --pg-bin "$PG_BIN" --pgrust-bin "$PGRUST_BIN" --pgrust-share-dir "$PGRUST_BIN/share" \
+    --cascade --cascade-port 5432 --work-dir "$WORK" \
+    && grep -q 'cascade port 5432 is reserved' "$ERR"; then
+    ok "sync_replication_drill refuses cascade port 5432"
+else
+    not_ok "sync_replication_drill cascade port 5432 rejection"
+fi
+
+if run_expect 2 "sync_replication duplicate cascade port rejected" bash "$SYNCREP" --check \
+    --pg-bin "$PG_BIN" --pgrust-bin "$PGRUST_BIN" --pgrust-share-dir "$PGRUST_BIN/share" \
+    --cascade --primary-port 55722 --replica1-port 55723 --replica2-port 55724 --cascade-port 55722 \
+    --work-dir "$WORK" \
+    && grep -q 'cascade port must be distinct' "$ERR"; then
+    ok "sync_replication_drill rejects duplicate cascade port when enabled"
+else
+    not_ok "sync_replication_drill duplicate cascade port rejection"
+fi
+
+if run_expect 2 "sync_replication bad cascade port rejected" bash "$SYNCREP" --check \
+    --pg-bin "$PG_BIN" --pgrust-bin "$PGRUST_BIN" --pgrust-share-dir "$PGRUST_BIN/share" \
+    --promotion-chain --cascade-port 1023 --work-dir "$WORK" \
+    && grep -q "cascade port '1023' must be an integer in 1024..65535" "$ERR"; then
+    ok "sync_replication_drill validates cascade port format"
+else
+    not_ok "sync_replication_drill cascade port format validation"
 fi
 
 if run_expect 2 "sync_replication bad soak-workers rejected" bash "$SYNCREP" --check \

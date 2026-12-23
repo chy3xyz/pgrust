@@ -14,7 +14,10 @@ name: Experimental live pgrust drills
 #     sync_replication_drill.sh default trust path, --tls-scram path, and
 #     pgrust primary -> native PG18 standby cross-flavor path
 #     (W140/W142/W148: TLS/SCRAM, 2PC sync waits, bounded high-load commits,
-#     bounded sustained soak with p50/p95/p99 and standby pause/restart faults)
+#     bounded sustained soak with p50/p95/p99 and standby pause/restart faults;
+#     W150: --cascade primary->s1->s3 cascading walsender async-only boundary
+#     and --promotion-chain rebuild from promoted timeline 2 -> promote to
+#     timeline 3 with copied sync-config reset)
 #   - split-brain: experimental HA split-brain/fencing characterization with
 #     scripts/replication/ha_splitbrain_drill.sh --experimental-split-brain
 #     (W127)
@@ -59,7 +62,7 @@ on:
         default: true
         type: boolean
       sync_rep:
-        description: "Run synchronous replication live drill (trust + TLS/SCRAM + native standby, 2PC, high-load, bounded soak)"
+        description: "Run synchronous replication live drill (trust + TLS/SCRAM + native standby, 2PC, high-load, bounded soak, cascade, promotion chain)"
         required: false
         default: true
         type: boolean
@@ -481,7 +484,7 @@ jobs:
           retention-days: 30
 
   sync-rep:
-    name: synchronous replication live drill (postgres:18, trust + TLS/SCRAM + native standby + soak, experimental)
+    name: synchronous replication live drill (postgres:18, trust + TLS/SCRAM + native standby + soak + cascade + promotion chain, experimental)
     needs: build-artifact
     if: ${{ github.event_name != 'workflow_dispatch' || inputs.sync_rep }}
     runs-on: ubuntu-24.04
@@ -563,6 +566,7 @@ jobs:
             --pg-bin /usr/lib/postgresql/18/bin \
             --pgrust-bin /art \
             --pgrust-share-dir /art/share \
+            --cascade --promotion-chain --cascade-port 55455 \
             --primary-port 55452 \
             --replica1-port 55453 \
             --replica2-port 55454 \
@@ -618,7 +622,7 @@ jobs:
             --pg-bin /usr/lib/postgresql/18/bin \
             --pgrust-bin /art \
             --pgrust-share-dir /art/share \
-            --tls-scram \
+            --tls-scram --cascade --promotion-chain --cascade-port 55475 \
             --primary-port 55472 \
             --replica1-port 55473 \
             --replica2-port 55474 \
@@ -677,7 +681,7 @@ jobs:
             --pg-bin /usr/lib/postgresql/18/bin \
             --pgrust-bin /art \
             --pgrust-share-dir /art/share \
-            --replica-flavor native \
+            --replica-flavor native --cascade --promotion-chain --cascade-port 55495 \
             --primary-port 55492 \
             --replica1-port 55493 \
             --replica2-port 55494 \
@@ -744,7 +748,37 @@ jobs:
               assert soak.get("queued_released") is True, label
               assert soak.get("statement_timeout_ignored") is True, label
               assert soak.get("latency_ms_avg", 1e9) <= soak.get("avg_latency_threshold_ms", 0), label
-              print("- %s (%s, replica_flavor=%s): acked=%s elapsed=%sms throughput=%s/s latency_ms min=%s avg=%s p50=%s p95=%s p99=%s max=%s; standby pause/restart queued waiters=%s/%s released=%s; all acked rows primary+standby=%s/%s sync_state=%s; worker_errors=%s."
+              cascade = report.get("cascade", {})
+              assert cascade.get("enabled") is True, label
+              assert cascade.get("standby_sync_priority") == 0, label
+              assert cascade.get("standby_sync_state") == "async", label
+              assert cascade.get("sync_names_on_standby_ignored") is True, label
+              assert cascade.get("remote_apply_wait_event") == "SyncRep", label
+              assert cascade.get("cascade_received_while_upstream_replay_paused") is True, label
+              assert cascade.get("dead_cascade_async_commit_acked") is True, label
+              assert cascade.get("caught_up") is True, label
+              assert cascade.get("followed_promotion") is True, label
+              assert (cascade.get("followed_timeline") or 0) >= 2, label
+              assert cascade.get("rows") and cascade.get("checksum"), label
+              if label == "tls":
+                  assert cascade.get("walsender_ssl") is True, label
+                  assert cascade.get("client_ssl_version"), label
+                  assert cascade.get("walsender_tls_version"), label
+              chain = report.get("promotion_chain", {})
+              assert chain.get("enabled") is True, label
+              assert chain.get("rebuilt_from_promoted") is True, label
+              assert chain.get("first_timeline") == 2, label
+              assert chain.get("second_timeline") == 3, label
+              assert chain.get("acked_rows") == "700,701,702,703", label
+              assert chain.get("checksum"), label
+              assert chain.get("sync_standby_state") == "sync", label
+              assert chain.get("copied_sync_blocked") is True, label
+              assert chain.get("copied_sync_cleared") is True, label
+              assert chain.get("post_promote_rows") == 2, label
+              if label == "tls":
+                  assert chain.get("walsender_ssl") is True, label
+                  assert chain.get("post_promote_ssl_version"), label
+              print("- %s (%s, replica_flavor=%s): acked=%s elapsed=%sms throughput=%s/s latency_ms min=%s avg=%s p50=%s p95=%s p99=%s max=%s; standby pause/restart queued waiters=%s/%s released=%s; all acked rows primary+standby=%s/%s sync_state=%s; worker_errors=%s; cascade async-only priority=%s state=%s rows=%s checksum=%s followed_timeline=%s; promotion chain rebuilt_from_promoted=%s timeline=%s->%s acked=%s checksum=%s copied_sync_blocked=%s cleared=%s."
                     % (label, path, report.get("replica_flavor"), soak.get("acked_commits"),
                        soak.get("elapsed_ms"), soak.get("commits_per_second"),
                        soak.get("latency_ms_min"), soak.get("latency_ms_avg"),
@@ -753,7 +787,13 @@ jobs:
                        soak.get("queued_waiters_during_pause"), soak.get("queued_waiters_during_restart"),
                        soak.get("queued_released"), soak.get("all_rows_present_primary"),
                        soak.get("all_rows_present_standby"), soak.get("sync_standby_state"),
-                       soak.get("worker_errors")))
+                       soak.get("worker_errors"), cascade.get("standby_sync_priority"),
+                       cascade.get("standby_sync_state"), cascade.get("rows"),
+                       cascade.get("checksum"), cascade.get("followed_timeline"),
+                       chain.get("rebuilt_from_promoted"), chain.get("first_timeline"),
+                       chain.get("second_timeline"), chain.get("acked_rows"),
+                       chain.get("checksum"), chain.get("copied_sync_blocked"),
+                       chain.get("copied_sync_cleared")))
           print("")
           print("- Label: experimental disposable-cluster safety/latency sanity check; **not** a production HA/failover/SLA claim.")
           PY

@@ -290,8 +290,10 @@ locally validated only (hosted dispatch pending) and is **not** a 24–72h soak
 replacement. W148 extends the experimental synchronous-replication drill with
 a bounded 30s soak (p50/p95/p99, acked-row verification, standby pause/restart
 fault injection) and cross-flavor pgrust primary -> official PG18.7 standby
-validation; it remains disposable safety/semantics evidence, not production HA
-or long-duration soak evidence.
+validation; W150 adds a cascading async-only sync standby scenario and a
+repeated timeline 1->2->3 promotion chain (plus a 120 s bounded soak run); it
+remains disposable safety/semantics evidence, not production HA or
+long-duration soak evidence.
 
 - Start with the [production-readiness index](docs/production/README.md) and
   [goals/status](docs/production/GOALS.md).
