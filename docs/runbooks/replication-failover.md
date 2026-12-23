@@ -93,10 +93,16 @@ rebuilt/rejoined from promoted s1 via official `pg_basebackup`/`pg_verifybackup`
 (async then sync), new sync rows replicated, and second promotion to TLI3
 preserving acked rows/checksum with copied sync names cleared. Live trust,
 TLS/SCRAM+cert-rotation and stop-policy runs PASS (65 offline tests;
-16/18/12 steps); no Rust bug found. Still disposable single-host experimental
-evidence, not production HA/fencing/SLA, real multi-host network emulation,
-long soak, power-loss/fsync, arbitrary chain lengths, or external PKI/HSM/mTLS
-credential stores.
+16/18/12 steps); no Rust bug found. W163 added the gated single-host
+quorum+fencing coordinator characterization (`ha_quorum_drill.sh`; localhost
+TCP witness simulation, not consensus/production HA). W167 added the gated
+real-kernel network-partition drill (`network_partition_drill.sh
+--experimental-netns-partition`; Linux network namespaces + veth + `tc netem`
+delay + `iptables` DROP in a privileged disposable container; single-host
+namespaces, not multi-host physical networking). These remain experimental
+disposable evidence, not production HA/fencing/SLA, multi-host network
+emulation, long soak, power-loss/fsync, arbitrary chain lengths, or external
+PKI/HSM/mTLS credential stores.
 RPO=0 is the acknowledged-commit safety property under an active synchronous
 configuration; it is **not** a production HA or automatic-failover claim (see
 §6.4 and W140/W142/W148/W150/W156/W159 results in
@@ -597,6 +603,56 @@ standby with new sync rows. Report validation fails closed via
 network/quorum/consensus, STONITH/hardware fencing, automatic failover/fencing,
 multi-host latency, power-loss test, or production SLA/RTO claim; keep
 promotion gated and native PostgreSQL 18 as the source of truth.
+
+Experimental real kernel network-namespace/netem/iptables partition drill
+(disposable privileged container, opt-in, separate gated script; NOT
+multi-host/production HA/fencing evidence):
+
+```bash
+# Build the disposable image from the digest-pinned PG18.7 base + iproute2/
+# iptables/nftables/procps (root inside container creates netns/veth/qdisc/
+# iptables then drops to postgres for DB processes).
+docker build -t pgrust-netns-partition:local \
+  -f scripts/replication/network_partition_image.Dockerfile scripts/replication
+
+# Live requires --experimental-netns-partition (without it exit 3 GATED, no
+# temp dirs/namespaces); run --privileged --network none inside disposable env.
+scripts/replication/network_partition_drill.sh --experimental-netns-partition \
+  --pg-bin "$PG_BIN" --pgrust-bin "$PGRUST_BIN_DIR" \
+  --pgrust-share-dir "$PGRUST_PGSHAREDIR" \
+  --primary-port 55482 --standby-port 55483 \
+  --commits 20 --delay-ms 25 --block-hold-ms 1000 --timeout 60 \
+  --work-dir /tmp --report /tmp/pgrust-netns-partition-report.json
+
+# Validate tools/options/ports/plan without root or side effects, or test gate:
+scripts/replication/network_partition_drill.sh --check ...
+scripts/replication/network_partition_drill.sh ...   # exits 3 GATED
+```
+
+`network_partition_drill.sh` creates two isolated network namespaces
+(`10.200.1.1/24` primary, `10.200.1.2/24` standby) linked by a real veth pair,
+verifies feasibility (netns/veth/loopback/`tc netem`/`iptables` probes),
+streams a pgrust synchronous standby `s1` over the veth, then runs bounded
+synchronous commits at baseline and under `tc netem delay` on both veth
+directions (latency min/avg/p50/p95/p99/max and qdisc packet counters),
+applies real `iptables` INPUT/OUTPUT DROP between the standby/primary IPs,
+confirms a synchronous commit blocks on `SyncRep` until `pg_cancel_backend`
+with the C SyncRep cancel warning (local commit characterized as
+unacknowledged/local-only; no silent sync ack), commits a local-only row while
+the standby stays in recovery and the walsender times out/disconnects, then
+removes the DROP rules and verifies new-walsender reconnect, catch-up
+(includes the local-only rows), preserved acked-row checksum, acked resumed
+`on`/`remote_apply` commits, final checksum match and complete cleanup
+(processes/netns/veth/qdisc/iptables). The JSON report is validated
+fail-closed by `scripts/ci/experimental_report.py netns-partition`; offline
+tests live in `test_replication_drills.sh` and
+`test_netns_partition_report.py`. This is **single-host Linux network
+namespaces inside a disposable privileged container/VM**, not multi-host
+physical networking, production latency/SLA benchmark, automatic
+failover/fencing, quorum/consensus, or production HA evidence
+(`production_supported=false`, `automatic_failover=false`,
+`automatic_fencing=false`); keep promotion gated and native PostgreSQL 18 as
+the source of truth.
 
 The high-load step is bounded (`--load-workers` default 4, max 8;
 `--load-commits` default 25, max 200, total <=1000; timeout `2*--timeout`;
@@ -1189,8 +1245,9 @@ the following remain **NEEDS-VERIFICATION** (not claims):
   official PG18.7 sync standby live validation (trust, TLS/SCRAM+2PC+soak,
   native standby; 30 offline tests; no Rust change/bug found). HA
   fencing/quorum manager/automatic failover/split-brain prevention,
-  long-duration (hours/24-72h) soak, real network partitions/power-loss,
-  multi-host latency, repeated multi-failover timeline chains, pgrust
+  long-duration (hours/24-72h) soak, power-loss/fsync faults, real
+  multi-host network/latency (W167 covers real single-host network
+  namespaces/veth/netem/iptables only), repeated multi-failover timeline chains, pgrust
   cascading sync standbys, production high-load and x86_64/release evidence,
   and hosted `sync-rep` CI dispatch remain unverified;
 - any pgrust columnar-table target or advanced logical features (row filters,

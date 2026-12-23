@@ -17,6 +17,8 @@ SPLITBRAIN="$SCRIPT_DIR/ha_splitbrain_drill.sh"
 SYNCREP="$SCRIPT_DIR/sync_replication_drill.sh"
 WALGEN="$SCRIPT_DIR/walgen_lifecycle_drill.sh"
 HAQUORUM="$SCRIPT_DIR/ha_quorum_drill.sh"
+NETNS_DRILL="$SCRIPT_DIR/network_partition_drill.sh"
+NETNS_REPORT_TEST="$SCRIPT_DIR/test_netns_partition_report.py"
 WITNESS="$SCRIPT_DIR/quorum_witness.pl"
 PROXY_SCRIPT="$SCRIPT_DIR/tcp_partition_proxy.pl"
 
@@ -60,6 +62,14 @@ if [ ! -f "$HAQUORUM" ]; then
     printf '%s: error: missing script: %s\n' "$SCRIPT_NAME" "$HAQUORUM" >&2
     exit 1
 fi
+if [ ! -f "$NETNS_DRILL" ]; then
+    printf '%s: error: missing script: %s\n' "$SCRIPT_NAME" "$NETNS_DRILL" >&2
+    exit 1
+fi
+if [ ! -f "$NETNS_REPORT_TEST" ]; then
+    printf '%s: error: missing script: %s\n' "$SCRIPT_NAME" "$NETNS_REPORT_TEST" >&2
+    exit 1
+fi
 if [ ! -f "$WITNESS" ]; then
     printf '%s: error: missing script: %s\n' "$SCRIPT_NAME" "$WITNESS" >&2
     exit 1
@@ -77,14 +87,19 @@ unset ARTIFACT_DIR ART WALGEN_WORK_DIR WALGEN_EVIDENCE_DIR WALGEN_PRIMARY_PORT
 unset WALGEN_STANDBY_PORT WALGEN_ITERATIONS WALGEN_TIMEOUT
 unset HAQ_WORK_DIR HAQ_REPORT_FILE HAQ_TIMEOUT HAQ_PRIMARY_PORT
 unset HAQ_STANDBY_PORT HAQ_PROXY_PORT HAQ_WITNESS1_PORT HAQ_WITNESS2_PORT HAQ_WITNESS3_PORT
+unset NETNS_WORK_DIR NETNS_REPORT_FILE NETNS_TIMEOUT NETNS_PRIMARY_PORT NETNS_STANDBY_PORT
+unset NETNS_DELAY_MS NETNS_COMMITS NETNS_BLOCK_HOLD_MS NETNS_PRIMARY_IP NETNS_STANDBY_IP
+unset NETNS_TOOLS_DIR NETNS_PG_USER
 
 TMPROOT=$(mktemp -d "${TMPDIR:-/tmp}/pgrust-repl-drill-test.XXXXXX")
 trap 'rm -rf "$TMPROOT"' EXIT HUP INT TERM
 
 PG_BIN="$TMPROOT/pgbin"
 PGRUST_BIN="$TMPROOT/pgrustbin"
+NET_TOOLS="$TMPROOT/nettools"
+EMPTY_NET_TOOLS="$TMPROOT/empty-nettools"
 WORK="$TMPROOT/work"
-mkdir -p "$PG_BIN" "$PGRUST_BIN/share" "$WORK"
+mkdir -p "$PG_BIN" "$PGRUST_BIN/share" "$NET_TOOLS" "$EMPTY_NET_TOOLS" "$WORK"
 
 PASS=0
 FAIL=0
@@ -149,6 +164,29 @@ exit 1
 EOF
 chmod +x "$PGRUST_BIN/pg_waldump"
 : > "$PGRUST_BIN/share/postgres.bki"
+
+for tool in ip tc; do
+    cat > "$NET_TOOLS/$tool" <<EOF
+#!/usr/bin/env bash
+if [ "\${1:-}" = "-V" ] || [ "\${1:-}" = "--version" ]; then
+    echo "$tool utility, iproute2-6.15.0"
+    exit 0
+fi
+echo "stub $tool must not run live" >&2
+exit 1
+EOF
+    chmod +x "$NET_TOOLS/$tool"
+done
+cat > "$NET_TOOLS/iptables" <<'EOF'
+#!/usr/bin/env bash
+if [ "${1:-}" = "--version" ]; then
+    echo "iptables v1.8.11 (nf_tables)"
+    exit 0
+fi
+echo "stub iptables must not run live" >&2
+exit 1
+EOF
+chmod +x "$NET_TOOLS/iptables"
 
 OUT="$TMPROOT/out"
 ERR="$TMPROOT/err"
@@ -853,6 +891,131 @@ if run_expect 2 "ha_splitbrain bad load batch rejected" bash "$SPLITBRAIN" --che
     ok "ha_splitbrain_drill validates --load-batch"
 else
     not_ok "ha_splitbrain_drill --load-batch validation"
+fi
+
+# --- network_partition_drill.sh --------------------------------------------
+
+if run_expect 0 "network_partition --help" bash "$NETNS_DRILL" --help \
+    && grep -q -- '--experimental-netns-partition' "$OUT" \
+    && grep -q -- '--check' "$OUT" \
+    && grep -q -- '--net-tools-dir' "$OUT" \
+    && grep -q -- '--delay-ms' "$OUT" \
+    && grep -q -- '--block-hold-ms' "$OUT" \
+    && grep -q 'NOT production HA/fencing/consensus/SLA' "$OUT"; then
+    ok "network_partition_drill --help documents experimental gate, netns tools, faults and report options"
+else
+    not_ok "network_partition_drill --help"
+fi
+
+BEFORE_NETNS_CHECK=$(find "$WORK" -mindepth 1 | wc -l | tr -d ' ')
+if run_expect 0 "network_partition --check" bash "$NETNS_DRILL" --check \
+    --pg-bin "$PG_BIN" --pgrust-bin "$PGRUST_BIN" --pgrust-share-dir "$PGRUST_BIN/share" \
+    --net-tools-dir "$NET_TOOLS" --primary-port 55492 --standby-port 55493 \
+    --work-dir "$WORK" \
+    && grep -q 'network_partition_drill: check OK' "$OUT" \
+    && grep -q 'ports: primary=55492 standby=55493' "$OUT" \
+    && grep -q 'ips=10.200.1.1/24,10.200.1.2/24' "$OUT" \
+    && grep -q 'netem-delay=25ms-per-direction' "$OUT" \
+    && grep -q 'experimental_netns_partition=0 (live requires --experimental-netns-partition)' "$OUT"; then
+    AFTER_NETNS_CHECK=$(find "$WORK" -mindepth 1 | wc -l | tr -d ' ')
+    if [ "$BEFORE_NETNS_CHECK" = "$AFTER_NETNS_CHECK" ]; then
+        ok "network_partition_drill --check validates stubs/ports/tools and creates no temp artifacts"
+    else
+        not_ok "network_partition_drill --check created temp artifacts"
+    fi
+else
+    not_ok "network_partition_drill --check" "$(cat "$ERR")"
+fi
+
+if run_expect 0 "network_partition --check --experimental" bash "$NETNS_DRILL" --check \
+    --pg-bin "$PG_BIN" --pgrust-bin "$PGRUST_BIN" --pgrust-share-dir "$PGRUST_BIN/share" \
+    --net-tools-dir "$NET_TOOLS" --experimental-netns-partition --delay-ms 40 \
+    --commits 5 --block-hold-ms 500 --work-dir "$WORK" \
+    && grep -q 'experimental_netns_partition=1 (live drill enabled; production_supported=false; automatic_failover=false; automatic_fencing=false)' "$OUT" \
+    && grep -q 'netem-delay=40ms-per-direction' "$OUT" \
+    && grep -q 'commits=5 block_hold_ms=500' "$OUT"; then
+    ok "network_partition_drill --check reports experimental gate enabled with production_supported=false"
+else
+    not_ok "network_partition_drill --check --experimental-netns-partition" "$(cat "$ERR")"
+fi
+
+BEFORE_NETNS_GATE=$(find "$WORK" -mindepth 1 | wc -l | tr -d ' ')
+if run_expect 3 "network_partition default gate" bash "$NETNS_DRILL" \
+    --pg-bin "$PG_BIN" --pgrust-bin "$PGRUST_BIN" --pgrust-share-dir "$PGRUST_BIN/share" \
+    --net-tools-dir "$NET_TOOLS" --work-dir "$WORK" && grep -q 'GATED' "$ERR"; then
+    AFTER_NETNS_GATE=$(find "$WORK" -mindepth 1 | wc -l | tr -d ' ')
+    if [ "$BEFORE_NETNS_GATE" = "$AFTER_NETNS_GATE" ]; then
+        ok "network_partition_drill live run without --experimental-netns-partition exits 3 and creates no temp dirs"
+    else
+        not_ok "network_partition_drill gated run created temp artifacts"
+    fi
+else
+    not_ok "network_partition_drill default gate"
+fi
+
+if run_expect 2 "network_partition missing ip tool rejected" bash "$NETNS_DRILL" --check \
+    --pg-bin "$PG_BIN" --pgrust-bin "$PGRUST_BIN" --pgrust-share-dir "$PGRUST_BIN/share" \
+    --net-tools-dir "$EMPTY_NET_TOOLS" --work-dir "$WORK" \
+    && grep -q "required kernel net tool 'ip' not found" "$ERR"; then
+    ok "network_partition_drill prereq handling rejects missing ip/tc/iptables tools"
+else
+    not_ok "network_partition_drill missing net tool handling" "$(cat "$ERR")"
+fi
+
+if run_expect 2 "network_partition port 5432 rejected" bash "$NETNS_DRILL" --check \
+    --pg-bin "$PG_BIN" --pgrust-bin "$PGRUST_BIN" --pgrust-share-dir "$PGRUST_BIN/share" \
+    --net-tools-dir "$NET_TOOLS" --standby-port 5432 --work-dir "$WORK" \
+    && grep -q 'standby port 5432 is refused' "$ERR"; then
+    ok "network_partition_drill refuses port 5432"
+else
+    not_ok "network_partition_drill 5432 rejection"
+fi
+
+if run_expect 2 "network_partition duplicate ports rejected" bash "$NETNS_DRILL" --check \
+    --pg-bin "$PG_BIN" --pgrust-bin "$PGRUST_BIN" --pgrust-share-dir "$PGRUST_BIN/share" \
+    --net-tools-dir "$NET_TOOLS" --primary-port 55512 --standby-port 55512 --work-dir "$WORK" \
+    && grep -q 'primary and standby ports must be distinct' "$ERR"; then
+    ok "network_partition_drill rejects duplicate ports"
+else
+    not_ok "network_partition_drill duplicate port rejection"
+fi
+
+if run_expect 2 "network_partition bad delay rejected" bash "$NETNS_DRILL" --check \
+    --pg-bin "$PG_BIN" --pgrust-bin "$PGRUST_BIN" --pgrust-share-dir "$PGRUST_BIN/share" \
+    --net-tools-dir "$NET_TOOLS" --delay-ms 0 --work-dir "$WORK" \
+    && grep -q -- '--delay-ms must be between 1 and 500' "$ERR"; then
+    ok "network_partition_drill validates --delay-ms bounds"
+else
+    not_ok "network_partition_drill --delay-ms validation"
+fi
+
+if run_expect 2 "network_partition bad block hold rejected" bash "$NETNS_DRILL" --check \
+    --pg-bin "$PG_BIN" --pgrust-bin "$PGRUST_BIN" --pgrust-share-dir "$PGRUST_BIN/share" \
+    --net-tools-dir "$NET_TOOLS" --block-hold-ms 100 --work-dir "$WORK" \
+    && grep -q -- '--block-hold-ms must be between 200 and 10000' "$ERR"; then
+    ok "network_partition_drill validates --block-hold-ms bounds"
+else
+    not_ok "network_partition_drill --block-hold-ms validation"
+fi
+
+if run_expect 2 "network_partition bad subnet IP rejected" bash "$NETNS_DRILL" --check \
+    --pg-bin "$PG_BIN" --pgrust-bin "$PGRUST_BIN" --pgrust-share-dir "$PGRUST_BIN/share" \
+    --net-tools-dir "$NET_TOOLS" --primary-ip 192.168.1.10 --work-dir "$WORK" \
+    && grep -q 'must be in 10.200.1.1-254' "$ERR"; then
+    ok "network_partition_drill validates isolated veth IP subnet"
+else
+    not_ok "network_partition_drill IP validation"
+fi
+
+if command -v python3 >/dev/null 2>&1; then
+    if run_expect 0 "network_partition synthetic report validator" \
+        python3 "$NETNS_REPORT_TEST" && { grep -q '^OK$' "$OUT" || grep -q '^OK$' "$ERR"; }; then
+        ok "network_partition report validator accepts synthetic report and rejects tampering"
+    else
+        not_ok "network_partition report validator tests" "$(cat "$ERR")"
+    fi
+else
+    printf '# skip - network_partition report validator tests require python3\n'
 fi
 
 # --- walgen_lifecycle_drill.sh ---------------------------------------------
