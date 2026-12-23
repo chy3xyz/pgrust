@@ -148,6 +148,12 @@ postgres}" ;;
         printf '%s\n' "${STUB_EXTENSIONS:-plpgsql|1.0}" ;;
     *"SHOW data_directory"*)
         printf '%s\n' "${STUB_DATADIR:-}" ;;
+    *pg_tablespace*)
+        printf '%s\n' "${STUB_TABLESPACES:-}" ;;
+    *pg_replication_slots*)
+        printf '%s\n' "${STUB_SLOTS:-}" ;;
+    *pg_subscription*)
+        printf '%s\n' "${STUB_SUBSCRIPTIONS:-}" ;;
     *)
         exit 1 ;;
 esac
@@ -250,6 +256,10 @@ case "$out" in
     *"--globals"*) ;;
     *) fail "help" "missing --globals" ;;
 esac
+case "$out" in
+    *"--metadata"*) ;;
+    *) fail "help" "missing --metadata" ;;
+esac
 pass "help"
 
 new_case "usage"
@@ -343,6 +353,7 @@ run_expect "ordinary-dry-run" 0 "dry-run: validation OK" -- \
 out=$(env STUB_DATADIR="$SRC_DATADIR" "$MIGRATE" "${BASE_ARGS[@]}" --dry-run 2>&1)
 case "$out" in *"dry-run: columnar=none"*) ;; *) fail "ordinary-dry-run" "missing columnar=none: $out" ;; esac
 case "$out" in *"dry-run: globals=disabled"*) ;; *) fail "ordinary-dry-run" "missing globals=disabled warning: $out" ;; esac
+case "$out" in *"dry-run: metadata=disabled"*) ;; *) fail "ordinary-dry-run" "missing metadata=disabled warning: $out" ;; esac
 case "$out" in *"dry-run: extensions=verified available"*) ;; *) fail "ordinary-dry-run" "missing extensions verified: $out" ;; esac
 assert_no_path "ordinary-dry-run" "$NEWDATA" "$DUMPDIR"
 
@@ -448,14 +459,31 @@ case "$sql" in
     *"SELECT 1"*)
         printf '1\n' ;;
     *pg_encoding_to_char*)
-        printf 'LATIN1\n' ;;
+        printf '%s\n' "${STUB_ENCODING:-UTF8}" ;;
     *"SHOW data_directory"*)
         printf '%s\n' "${STUB_DATADIR:-}" ;;
+    *pg_tablespace*)
+        printf '%s\n' "${STUB_TABLESPACES:-}" ;;
+    *pg_replication_slots*)
+        printf '%s\n' "${STUB_SLOTS:-}" ;;
+    *pg_subscription*)
+        printf '%s\n' "${STUB_SUBSCRIPTIONS:-}" ;;
     *)
         exit 1 ;;
 esac
 EOF
 chmod +x "$LG_PG/psql"
+cat > "$LG_PG/pg_dumpall" <<'EOF'
+#!/usr/bin/env bash
+if [ "${1:-}" = "--version" ]; then echo "pg_dumpall (PostgreSQL) 18.7 (Debian 18.7-1.pgdg13+5)"; exit 0; fi
+exit 1
+EOF
+chmod +x "$LG_PG/pg_dumpall"
+LG_PG_MISSING_DUMPALL="$TMPROOT/lg-pg-missing-dumpall/bin"
+mkdir -p "$LG_PG_MISSING_DUMPALL"
+for tool in pg_dump pg_restore psql; do
+    cp "$LG_PG/$tool" "$LG_PG_MISSING_DUMPALL/$tool"
+done
 cat > "$LG_PGRUST/postgres" <<'EOF'
 #!/usr/bin/env bash
 case "${1:-}" in
@@ -475,11 +503,90 @@ printf 'default_version = '\''1.0'\''\n' > "$LG_PGRUST/share/extension/plpgsql.c
 
 new_case "logical-nonutf8"
 run_expect "logical-non-utf8-refused" 1 "refusing non-UTF8 source database(s): latin1db=LATIN1" -- \
-    bash "$LOGICAL" \
+    env STUB_ENCODING=LATIN1 bash "$LOGICAL" \
     --pg-bin "$LG_PG" --new-pgrust-bin "$LG_PGRUST" --share-dir "$LG_PGRUST/share" \
     --host "$TMPROOT/source-sock" --port 55440 --user postgres \
     --db latin1db --source-datadir "$SRC_DATADIR" \
     --new-datadir "$NEWDATA" --dump-dir "$DUMPDIR" --new-port 55434 --dry-run
 assert_no_path "logical-non-utf8-refused" "$NEWDATA" "$DUMPDIR"
+
+# --- Tests: W177 globals/metadata/tablespace/slot/subscription guards ------
+
+out=$(bash "$LOGICAL" --help)
+case "$out" in
+    *"--globals"*"--metadata"*) ;;
+    *) fail "logical-help-w177" "missing --globals/--metadata in logical_upgrade.sh help" ;;
+esac
+pass "logical-help-w177"
+
+LG_BASE_ARGS=(
+    --pg-bin "$LG_PG" --new-pgrust-bin "$LG_PGRUST" --share-dir "$LG_PGRUST/share"
+    --host "$TMPROOT/source-sock" --port 55440 --user postgres
+    --db appdb --source-datadir "$SRC_DATADIR"
+    --new-port 55434
+)
+
+new_case "metadata-without-globals-native"
+run_expect "metadata-requires-globals-native" 2 "--metadata requires --globals" -- \
+    "$MIGRATE" "${BASE_ARGS[@]}" --metadata --dry-run
+new_case "metadata-without-globals-logical"
+run_expect "metadata-requires-globals-logical" 2 "--metadata requires --globals" -- \
+    bash "$LOGICAL" "${LG_BASE_ARGS[@]}" --new-datadir "$NEWDATA" --dump-dir "$DUMPDIR" --metadata --dry-run
+assert_no_path "metadata-requires-globals" "$NEWDATA" "$DUMPDIR"
+
+new_case "tablespace-native"
+run_expect "tablespace-refused-native" 1 "refusing migration: source uses non-default tablespace(s): ts_app" -- \
+    env STUB_TABLESPACES=ts_app "$MIGRATE" "${BASE_ARGS[@]}" --dry-run
+assert_no_path "tablespace-refused-native" "$NEWDATA" "$DUMPDIR"
+
+new_case "tablespace-logical"
+run_expect "tablespace-refused-logical" 1 "refusing migration: source uses non-default tablespace(s): ts_app" -- \
+    env STUB_TABLESPACES=ts_app bash "$LOGICAL" "${LG_BASE_ARGS[@]}" --new-datadir "$NEWDATA" --dump-dir "$DUMPDIR" --dry-run
+assert_no_path "tablespace-refused-logical" "$NEWDATA" "$DUMPDIR"
+
+new_case "slot-native"
+run_expect "slot-refused-native" 1 "refusing migration: source has replication slot(s): w177_slot|logical|appdb" -- \
+    env STUB_SLOTS="w177_slot|logical|appdb" "$MIGRATE" "${BASE_ARGS[@]}" --dry-run
+assert_no_path "slot-refused-native" "$NEWDATA" "$DUMPDIR"
+
+new_case "slot-logical"
+run_expect "slot-refused-logical" 1 "refusing migration: source has replication slot(s): w177_slot|logical|appdb" -- \
+    env STUB_SLOTS="w177_slot|logical|appdb" bash "$LOGICAL" "${LG_BASE_ARGS[@]}" --new-datadir "$NEWDATA" --dump-dir "$DUMPDIR" --dry-run
+assert_no_path "slot-refused-logical" "$NEWDATA" "$DUMPDIR"
+
+new_case "subscription-native"
+run_expect "subscription-refused-native" 1 "refusing migration: source database 'appdb' has subscription(s): sub1" -- \
+    env STUB_SUBSCRIPTIONS=sub1 "$MIGRATE" "${BASE_ARGS[@]}" --dry-run
+assert_no_path "subscription-refused-native" "$NEWDATA" "$DUMPDIR"
+
+new_case "subscription-logical"
+run_expect "subscription-refused-logical" 1 "refusing migration: source database 'appdb' has subscription(s): sub1" -- \
+    env STUB_SUBSCRIPTIONS=sub1 bash "$LOGICAL" "${LG_BASE_ARGS[@]}" --new-datadir "$NEWDATA" --dump-dir "$DUMPDIR" --dry-run
+assert_no_path "subscription-refused-logical" "$NEWDATA" "$DUMPDIR"
+
+new_case "metadata-dryrun-native"
+out=$(env STUB_COLUMNAR="" "$MIGRATE" "${BASE_ARGS[@]}" --globals --metadata --dry-run 2>&1) || \
+    fail "metadata-dry-run-native" "expected exit 0"
+case "$out" in *"metadata=enabled"*) ;; *) fail "metadata-dry-run-native" "missing metadata=enabled: $out" ;; esac
+case "$out" in *"globals=enabled"*) ;; *) fail "metadata-dry-run-native" "missing globals=enabled: $out" ;; esac
+pass "metadata-dry-run-native"
+assert_no_path "metadata-dry-run-native" "$NEWDATA" "$DUMPDIR"
+
+new_case "metadata-dryrun-logical"
+out=$(bash "$LOGICAL" "${LG_BASE_ARGS[@]}" --new-datadir "$NEWDATA" --dump-dir "$DUMPDIR" --globals --metadata --dry-run 2>&1) || \
+    fail "metadata-dry-run-logical" "expected exit 0"
+case "$out" in *"metadata=enabled"*) ;; *) fail "metadata-dry-run-logical" "missing metadata=enabled: $out" ;; esac
+case "$out" in *"globals=enabled"*) ;; *) fail "metadata-dry-run-logical" "missing globals=enabled: $out" ;; esac
+case "$out" in *"source-feature guards"*) ;; *) fail "metadata-dry-run-logical" "missing source-feature guards: $out" ;; esac
+pass "metadata-dry-run-logical"
+assert_no_path "metadata-dry-run-logical" "$NEWDATA" "$DUMPDIR"
+
+new_case "logical-globals-missing-pg-dumpall"
+run_expect "logical-globals-requires-pg-dumpall" 1 "required tool 'pg_dumpall' not found" -- \
+    bash "$LOGICAL" --pg-bin "$LG_PG_MISSING_DUMPALL" --new-pgrust-bin "$LG_PGRUST" --share-dir "$LG_PGRUST/share" \
+    --host "$TMPROOT/source-sock" --port 55440 --user postgres --db appdb \
+    --source-datadir "$SRC_DATADIR" --new-datadir "$NEWDATA" --dump-dir "$DUMPDIR" --new-port 55434 \
+    --globals --dry-run
+assert_no_path "logical-globals-requires-pg-dumpall" "$NEWDATA" "$DUMPDIR"
 
 printf '%s: %s passed, %s failed\n' "$SCRIPT_NAME" "$PASS_COUNT" "$FAIL_COUNT"

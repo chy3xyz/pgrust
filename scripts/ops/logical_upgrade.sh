@@ -53,6 +53,8 @@ CHECKSUM_ROW_LIMIT=0
 NO_CHECKSUMS=0
 DRY_RUN=0
 KEEP=0
+GLOBALS=0
+METADATA=0
 STARTUP_TIMEOUT=60
 STOP_TIMEOUT=90
 
@@ -72,6 +74,7 @@ VERIFY_SQL_COUNT=0
 SRC_CONN_ARGS=()
 PG_DUMP_BIN=""
 PG_RESTORE_BIN=""
+PG_DUMPALL_BIN=""
 PSQL_BIN=""
 POSTGRES_BIN=""
 INITDB_BIN=""
@@ -98,6 +101,9 @@ TOTAL_CHECKSUMS=0
 CHECKSUM_SKIPPED=0
 TOTAL_VERIFY_SQL=0
 EXT_UPGRADED=0
+GLOBALS_DUMP=""
+GLOBALS_SHA=""
+GLOBALS_RESTORED=0
 
 usage() {
     cat <<'EOF'
@@ -158,6 +164,28 @@ Target cluster / output:
                             postgres). Target uses temporary trust auth on the
                             private socket; install production pg_hba.conf and
                             postgresql.conf before cutover.
+  --globals                 Dump roles/globals with official PG18
+                            pg_dumpall --globals-only into --dump-dir and
+                            restore them into the new pgrust target before any
+                            database restore (skips only the target bootstrap
+                            superuser's CREATE/ALTER ROLE ... WITH statements;
+                            other roles, role settings/comments and memberships
+                            are restored and verified). Globals SQL contains
+                            role password hashes: written mode 0600, never
+                            printed/logged; treat it as a secret. Requires
+                            pg_dumpall in --pg-bin/PATH. Without --globals
+                            roles/globals are NOT migrated and a warning is
+                            printed.
+  --metadata                Migrate and verify per-database/object metadata:
+                            database owner, ACL, comment and database-level
+                            settings (ALTER DATABASE SET), plus schema/table/
+                            view/sequence/function owners, privileges, table/
+                            schema/column comments and publications. Runs
+                            pg_restore without --no-owner/--no-privileges after
+                            --globals has restored roles. Requires --globals.
+                            Without --metadata restore keeps --no-owner
+                            --no-privileges and a warning says database-level
+                            owners/ACLs/comments/settings were not migrated.
   --compress SPEC           Passed to pg_dump --compress (e.g. gzip:6, zstd:3).
   --checksum-row-limit N    Skip table checksums above N rows (default 0 = all
                             tables). Row counts are always verified.
@@ -198,11 +226,18 @@ Prerequisites and gaps (read before production use):
     (for example into a UTF8 source database using pg_dump -E UTF8 and verify)
     and rerun into a fresh target. SQL_ASCII is never safe to transcode
     implicitly.
-  - pg_restore runs with --exit-on-error --no-owner --no-privileges
-    --no-tablespaces. Roles/globals, tablespaces, database-level owners/ACLs/
-    settings, replication slots/subscriptions, and cross-database snapshot
-    consistency are NOT handled; dump globals separately with official PG18
-    pg_dumpall --globals-only and recreate metadata manually.
+  - Non-default source tablespaces (pg_tablespace.oid >= 16384), replication
+    slots (pg_replication_slots) and subscriptions (pg_subscription) are
+    detected before any dump/target creation and refused with remediation
+    (never silently dropped). Publications are included by pg_dump and
+    verified with --metadata. Cross-database snapshot consistency is not
+    provided; quiesce writes or take a maintenance window.
+  - Default restore runs with --exit-on-error --no-owner --no-privileges
+    --no-tablespaces. Database-level owners/ACLs/comments/settings are NOT
+    migrated unless --metadata (requires --globals) is passed. Without
+    --globals roles/globals are NOT migrated (dump/restore with official PG18
+    pg_dumpall --globals-only separately). User tablespaces/slots/subscriptions
+    remain manual even with --globals/--metadata.
   - Extensions are created at the target release's default_version. Version
     differences are verified against target extension control files; no
     extension downgrade is attempted.
@@ -235,6 +270,13 @@ info() {
 
 warn() {
     printf '%s: warning: %s\n' "$SCRIPT_NAME" "$*" >&2
+}
+
+sanitize_sql_log() {
+    local file=$1
+    if [ -r "$file" ]; then
+        sed -E "s/PASSWORD[[:space:]]+'[^']*'/PASSWORD '<redacted>'/g" "$file" 2>/dev/null | tail -n 40 >&2 || true
+    fi
 }
 
 need_value() {
@@ -498,6 +540,14 @@ while [ $# -gt 0 ]; do
             SUPERUSER=${1#*=}
             shift
             ;;
+        --globals)
+            GLOBALS=1
+            shift
+            ;;
+        --metadata)
+            METADATA=1
+            shift
+            ;;
         --compress)
             need_value "$1" "$#"
             COMPRESS=$2
@@ -711,6 +761,9 @@ if [ -n "$PASSWORD_FILE" ]; then
     fi
     export PGPASSWORD
 fi
+if [ "$METADATA" -eq 1 ] && [ "$GLOBALS" -eq 0 ]; then
+    usage_error "--metadata requires --globals (roles must be restored before database/object owners and ACLs)"
+fi
 
 if [ "$(id -u)" -eq 0 ]; then
     die "do not run as root; pgrust refuses to run as root and data files must be owned by the service user (e.g. postgres)"
@@ -764,6 +817,9 @@ require_pg_tool() {
 PG_DUMP_BIN=$(require_pg_tool pg_dump)
 PG_RESTORE_BIN=$(require_pg_tool pg_restore)
 PSQL_BIN=$(require_pg_tool psql)
+if [ "$GLOBALS" -eq 1 ]; then
+    PG_DUMPALL_BIN=$(require_pg_tool pg_dumpall)
+fi
 
 if [ ! -d "$NEW_PGRUST_BIN" ]; then
     die "--new-pgrust-bin directory does not exist: $NEW_PGRUST_BIN"
@@ -1073,6 +1129,35 @@ if [ -n "$NON_UTF8_SOURCE_LIST" ]; then
     die "refusing non-UTF8 source database(s):$NON_UTF8_SOURCE_LIST; pgrust v0.4 target accepts UTF8 only and automatic table checksums compare server-encoding bytes (pg_dump also emits source-encoding COPY data). Convert each source database to UTF8 first (e.g. create a UTF8 database from template0, load pg_dump -E UTF8 output, verify) and rerun into a fresh --new-datadir; no dump or target was created by this run"
 fi
 
+# Fail closed before any dump/target creation on source features that a
+# per-database logical dump cannot faithfully carry.
+if ! tablespaces_out=$(source_psql "${DBS[0]}" -c "SELECT spcname FROM pg_tablespace WHERE oid >= 16384 ORDER BY 1" 2>&1); then
+    die "could not check source tablespaces for database '${DBS[0]}': $(first_line "$tablespaces_out")"
+fi
+tablespaces_out=$(printf '%s\n' "$tablespaces_out" | sed '/^[[:space:]]*$/d')
+if [ -n "$tablespaces_out" ]; then
+    die "refusing migration: source uses non-default tablespace(s): $(printf '%s' "$tablespaces_out" | tr '\n' ' '); per-database dumps use --no-tablespaces and would silently lose tablespace placement. Move objects to pg_default or migrate tablespace placement manually with matching target paths, then rerun; no dump or target was created"
+fi
+if ! slots_out=$(source_psql "${DBS[0]}" -c "SELECT slot_name || '|' || slot_type || '|' || coalesce(database, '') FROM pg_replication_slots ORDER BY 1" 2>&1); then
+    die "could not check source replication slots for database '${DBS[0]}': $(first_line "$slots_out")"
+fi
+slots_out=$(printf '%s\n' "$slots_out" | sed '/^[[:space:]]*$/d')
+if [ -n "$slots_out" ]; then
+    die "refusing migration: source has replication slot(s): $(printf '%s' "$slots_out" | tr '\n' ' '); slots are cluster-global and not included in per-database dumps. Recreate them manually after cutover (or drop obsolete slots), then rerun; no dump or target was created"
+fi
+sub_idx=0
+while [ "$sub_idx" -lt "$DB_COUNT" ]; do
+    sub_db=${DBS[$sub_idx]}
+    if ! subs_out=$(source_psql "$sub_db" -c "SELECT subname FROM pg_subscription ORDER BY 1" 2>&1); then
+        die "could not check source subscriptions in database '$sub_db': $(first_line "$subs_out")"
+    fi
+    subs_out=$(printf '%s\n' "$subs_out" | sed '/^[[:space:]]*$/d')
+    if [ -n "$subs_out" ]; then
+        die "refusing migration: source database '$sub_db' has subscription(s): $(printf '%s' "$subs_out" | tr '\n' ' '); subscriptions (and their credentials) are not included in per-database dumps. Recreate them manually after cutover, then rerun; no dump or target was created"
+    fi
+    sub_idx=$((sub_idx + 1))
+done
+
 if src_data_dir=$(source_psql "${DBS[0]}" -c "SHOW data_directory" 2>/dev/null); then
     src_data_dir=$(printf '%s' "$src_data_dir" | tr -d '\r\n')
     if [ -n "$src_data_dir" ] && [ -d "$src_data_dir" ]; then
@@ -1095,6 +1180,17 @@ if [ "$DRY_RUN" -eq 1 ]; then
     info "dry-run: source host=${HOST:-<libpq-default>} port=${PORT:-<libpq-default>} user=${DBUSER:-<libpq-default>} version=$SOURCE_VERSION_LINE"
     info "dry-run: databases ($DB_COUNT): $(printf '%s ' "${DBS[@]}")"
     info "dry-run: new_datadir=$NEW_DATADIR_CANON dump_dir=$DUMP_DIR_CANON"
+    if [ "$GLOBALS" -eq 1 ]; then
+        info "dry-run: globals=enabled (pg_dumpall --globals-only into dump_dir mode 0600; bootstrap superuser '$SUPERUSER' CREATE/ALTER ... WITH skipped)"
+    else
+        info "dry-run: globals=disabled (roles/globals will NOT be migrated; pass --globals or restore pg_dumpall --globals-only manually)"
+    fi
+    if [ "$METADATA" -eq 1 ]; then
+        info "dry-run: metadata=enabled (database owner/ACL/comment/settings + object owners/privileges/comments/publications restored and verified)"
+    else
+        info "dry-run: metadata=disabled (per-database owners/ACLs/comments/settings will NOT be migrated; pass --globals --metadata to include them)"
+    fi
+    info "dry-run: source-feature guards: non-default tablespaces, replication slots/subscriptions refused; publications preserved/verified with --metadata"
     if [ "$NO_CHECKSUMS" -eq 1 ]; then
         info "dry-run: automatic table checksums disabled (--no-checksums)"
     elif [ "$CHECKSUM_ROW_LIMIT" -eq 0 ]; then
@@ -1159,7 +1255,7 @@ trap 'exit 143' TERM
 target_psql() {
     local db=$1
     shift
-    PGCONNECT_TIMEOUT=5 "$PSQL_BIN" -X -q -w -v ON_ERROR_STOP=1 -At \
+    PGCONNECT_TIMEOUT=5 env -u PGPASSWORD "$PSQL_BIN" -X -q -w -v ON_ERROR_STOP=1 -At \
         -h "$SOCKET_DIR" -p "$NEW_PORT" -U "$SUPERUSER" -d "$db" "$@"
 }
 
@@ -1272,6 +1368,55 @@ while [ "$idx" -lt "$DB_COUNT" ]; do
     idx=$((idx + 1))
 done
 
+# --- Optional globals dump --------------------------------------------------
+
+if [ "$GLOBALS" -eq 1 ]; then
+    globals_base="globals_${TS}.sql"
+    n=1
+    while [ -e "$DUMP_DIR_CANON/$globals_base" ] || [ -e "$DUMP_DIR_CANON/$globals_base.sha256" ] || [ -e "$DUMP_DIR_CANON/$globals_base.meta" ]; do
+        globals_base="globals_${TS}_${n}.sql"
+        n=$((n + 1))
+    done
+    GLOBALS_DUMP="$DUMP_DIR_CANON/$globals_base"
+    if ! PARTIAL_FILE=$(mktemp "$DUMP_DIR_CANON/.${globals_base}.partial.XXXXXX"); then
+        die "cannot create temporary globals file in $DUMP_DIR_CANON"
+    fi
+    partial_path=$PARTIAL_FILE
+    info "dumping source globals/roles to $GLOBALS_DUMP"
+    globals_log="$RUN_DIR/pg_dumpall_globals.log"
+    if ! "$PG_DUMPALL_BIN" -w --globals-only ${SRC_CONN_ARGS[@]+"${SRC_CONN_ARGS[@]}"} -f "$partial_path" >"$globals_log" 2>&1; then
+        sanitize_sql_log "$globals_log"
+        die "pg_dumpall --globals-only failed"
+    fi
+    if [ ! -s "$partial_path" ]; then
+        die "pg_dumpall --globals-only produced an empty file"
+    fi
+    if ! GLOBALS_SHA=$(sha256_file "$partial_path"); then
+        die "failed to compute sha256 of globals dump"
+    fi
+    chmod 600 "$partial_path" 2>/dev/null || true
+    mv -- "$partial_path" "$GLOBALS_DUMP" || die "cannot move globals dump into place: $GLOBALS_DUMP"
+    chmod 600 "$GLOBALS_DUMP" 2>/dev/null || true
+    PARTIAL_FILE=""
+    printf '%s  %s\n' "$GLOBALS_SHA" "$globals_base" > "$GLOBALS_DUMP.sha256" || die "cannot write globals checksum file"
+    chmod 600 "$GLOBALS_DUMP.sha256" 2>/dev/null || true
+    {
+        printf 'format=pgrust-logical-upgrade-globals-v1\n'
+        printf 'globals_file=%s\n' "$globals_base"
+        printf 'globals_path=%s\n' "$GLOBALS_DUMP"
+        printf 'source_server_version=%s\n' "$SOURCE_VERSION"
+        printf 'source_server_version_num=%s\n' "$SOURCE_VERSION_NUM"
+        printf 'created_at_utc=%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+        printf 'pg_dumpall_version=%s\n' "$("$PG_DUMPALL_BIN" --version 2>/dev/null | tr '\n' ' ' | sed 's/[[:space:]]*$//')"
+        printf 'sha256=%s\n' "$GLOBALS_SHA"
+        printf 'contains_password_hashes=yes-file-mode-0600-never-logged\n'
+    } > "$GLOBALS_DUMP.meta" || die "cannot write globals metadata file"
+    chmod 600 "$GLOBALS_DUMP.meta" 2>/dev/null || true
+    info "globals dump complete: $GLOBALS_DUMP (sha256=$GLOBALS_SHA; mode 0600, contents never printed)"
+else
+    warn "globals/roles are NOT migrated without --globals; dump/recreate roles with official PG18 pg_dumpall --globals-only separately"
+fi
+
 # --- Initialize and start new pgrust cluster --------------------------------
 
 info "initializing new pgrust cluster at $NEW_DATADIR_CANON (UTF8, data checksums, temporary trust auth)"
@@ -1347,6 +1492,122 @@ if target_dd=$(target_psql postgres -c "SHOW data_directory" 2>/dev/null); then
 fi
 info "target server ready: version=$tv_ver ($tv_banner), data_checksums=$dc_out"
 
+# --- Restore globals (optional) ---------------------------------------------
+
+if [ "$GLOBALS" -eq 1 ]; then
+    if [ ! -r "$GLOBALS_DUMP" ]; then
+        die "globals dump is not readable: $GLOBALS_DUMP"
+    fi
+    filtered_globals="$RUN_DIR/globals_filtered.sql"
+    awk -v su="$SUPERUSER" '
+        $0 == "CREATE ROLE " su ";" { next }
+        $0 ~ ("^CREATE ROLE " su " WITH .*;$") { next }
+        index($0, "ALTER ROLE " su " WITH ") == 1 { next }
+        { print }
+    ' "$GLOBALS_DUMP" > "$filtered_globals" || die "failed to filter globals SQL"
+    chmod 600 "$filtered_globals" 2>/dev/null || true
+    globals_restore_log="$RUN_DIR/globals_restore.log"
+    info "restoring globals/roles into native target (bootstrap superuser '$SUPERUSER' CREATE/ALTER ... WITH skipped)"
+    if ! env -u PGPASSWORD "$PSQL_BIN" -X -q -w -v ON_ERROR_STOP=1 \
+            -h "$SOCKET_DIR" -p "$NEW_PORT" -U "$SUPERUSER" -d postgres \
+            -f "$filtered_globals" >"$globals_restore_log" 2>&1; then
+        sanitize_sql_log "$globals_restore_log"
+        die "restoring globals into new native target failed (filtered SQL kept only in run dir; use --keep to inspect; error log redacted)"
+    fi
+    GLOBALS_RESTORED=1
+    info "globals restore exit code 0 (roles/role settings restored)"
+fi
+
+# --- Per-database metadata capture/apply/verify (--metadata) ----------------
+
+DB_OWNER_SQL="SELECT pg_get_userbyid(datdba) FROM pg_database WHERE datname = current_database()"
+DB_COMMENT_SQL="SELECT coalesce(shobj_description(oid, 'pg_database'), '<null>') FROM pg_database WHERE datname = current_database()"
+DB_SETTINGS_SQL="SELECT coalesce(string_agg(cfg, E'\n' ORDER BY cfg), '') FROM pg_db_role_setting s, LATERAL unnest(coalesce(s.setconfig, ARRAY[]::text[])) AS cfg WHERE s.setdatabase = (SELECT oid FROM pg_database WHERE datname = current_database()) AND s.setrole = 0"
+DB_ACL_SQL="SELECT coalesce(string_agg(x, E'\n' ORDER BY x), '') FROM (SELECT CASE WHEN a.grantee = 0 THEN 'PUBLIC' ELSE pg_get_userbyid(a.grantee) END || '|' || a.privilege_type || '|' || a.is_grantable::text AS x FROM pg_database d, LATERAL aclexplode(coalesce(d.datacl, acldefault('d', d.datdba))) a WHERE d.datname = current_database()) s"
+DB_OWNER_META_APPLY_SQL="SELECT format('ALTER DATABASE __PGRUST_TARGET_DB__ OWNER TO %I;', pg_get_userbyid(datdba)) FROM pg_database WHERE datname = current_database()"
+DB_COMMENT_META_APPLY_SQL="SELECT format('COMMENT ON DATABASE __PGRUST_TARGET_DB__ IS %L;', shobj_description(oid, 'pg_database')) FROM pg_database WHERE datname = current_database()"
+DB_BAD_SETTINGS_SQL="SELECT count(*) FROM pg_db_role_setting s, LATERAL unnest(coalesce(s.setconfig, ARRAY[]::text[])) AS cfg WHERE s.setdatabase = (SELECT oid FROM pg_database WHERE datname = current_database()) AND s.setrole = 0 AND split_part(cfg, '=', 1) !~ '^[A-Za-z_][A-Za-z0-9_.]*$'"
+DB_SETTINGS_META_APPLY_SQL="SELECT format('ALTER DATABASE __PGRUST_TARGET_DB__ SET %s = %L;', split_part(cfg, '=', 1), substr(cfg, strpos(cfg, '=') + 1)) FROM pg_db_role_setting s, LATERAL unnest(coalesce(s.setconfig, ARRAY[]::text[])) AS cfg WHERE s.setdatabase = (SELECT oid FROM pg_database WHERE datname = current_database()) AND s.setrole = 0 AND split_part(cfg, '=', 1) ~ '^[A-Za-z_][A-Za-z0-9_.]*$' ORDER BY 1"
+DB_ACL_REVOKE_PUBLIC_META_SQL="SELECT format('REVOKE ALL ON DATABASE __PGRUST_TARGET_DB__ FROM PUBLIC;') FROM pg_database WHERE datname = current_database() AND datacl IS NOT NULL"
+DB_ACL_REVOKE_META_SQL="SELECT DISTINCT format('REVOKE ALL ON DATABASE __PGRUST_TARGET_DB__ FROM %s;', CASE WHEN a.grantee = 0 THEN 'PUBLIC' ELSE quote_ident(pg_get_userbyid(a.grantee)) END) FROM pg_database d, LATERAL aclexplode(coalesce(d.datacl, acldefault('d', d.datdba))) a WHERE d.datname = current_database() AND d.datacl IS NOT NULL ORDER BY 1"
+DB_ACL_GRANT_META_SQL="SELECT format('GRANT %s ON DATABASE __PGRUST_TARGET_DB__ TO %s%s;', a.privilege_type, CASE WHEN a.grantee = 0 THEN 'PUBLIC' ELSE quote_ident(pg_get_userbyid(a.grantee)) END, CASE WHEN a.is_grantable THEN ' WITH GRANT OPTION' ELSE '' END) FROM pg_database d, LATERAL aclexplode(coalesce(d.datacl, acldefault('d', d.datdba))) a WHERE d.datname = current_database() AND d.datacl IS NOT NULL ORDER BY a.grantee, a.privilege_type"
+SCHEMA_META_SQL="SELECT coalesce(string_agg(x, E'\n' ORDER BY x), '') FROM (SELECT n.nspname || '|' || pg_get_userbyid(n.nspowner) || '|' || coalesce(obj_description(n.oid, 'pg_namespace'), '') || '|' || coalesce((SELECT string_agg(y, ',' ORDER BY y) FROM (SELECT CASE WHEN a.grantee = 0 THEN 'PUBLIC' ELSE pg_get_userbyid(a.grantee) END || ':' || a.privilege_type || CASE WHEN a.is_grantable THEN '!' ELSE '' END AS y FROM aclexplode(coalesce(n.nspacl, acldefault('n', n.nspowner))) a) s2), '') AS x FROM pg_namespace n WHERE n.nspname NOT LIKE 'pg_%' AND n.nspname <> 'information_schema' AND n.nspname <> 'public') s"
+PUBLIC_SCHEMA_META_SQL="SELECT 'public|' || pg_get_userbyid(n.nspowner) || '|' || coalesce(obj_description(n.oid, 'pg_namespace'), '') || '|' || coalesce((SELECT string_agg(y, ',' ORDER BY y) FROM (SELECT CASE WHEN a.grantee = 0 THEN 'PUBLIC' ELSE pg_get_userbyid(a.grantee) END || ':' || a.privilege_type || CASE WHEN a.is_grantable THEN '!' ELSE '' END AS y FROM aclexplode(coalesce(n.nspacl, acldefault('n', n.nspowner))) a) s2), '') FROM pg_namespace n WHERE n.nspname = 'public' AND EXISTS (SELECT 1 FROM pg_namespace WHERE nspname = 'public')"
+REL_META_SQL="SELECT coalesce(string_agg(x, E'\n' ORDER BY x), '') FROM (SELECT n.nspname || '.' || c.relname || '|' || c.relkind::text || '|' || pg_get_userbyid(c.relowner) || '|' || coalesce(obj_description(c.oid, 'pg_class'), '') || '|' || coalesce((SELECT string_agg(y, ',' ORDER BY y) FROM (SELECT CASE WHEN a.grantee = 0 THEN 'PUBLIC' ELSE pg_get_userbyid(a.grantee) END || ':' || a.privilege_type || CASE WHEN a.is_grantable THEN '!' ELSE '' END AS y FROM aclexplode(coalesce(c.relacl, acldefault((CASE WHEN c.relkind = 'S' THEN 's' ELSE 'r' END)::\"char\", c.relowner))) a) s2), '') AS x FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE c.relkind IN ('r','p','v','m','S','f') AND n.nspname NOT LIKE 'pg_%' AND n.nspname <> 'information_schema' AND NOT EXISTS (SELECT 1 FROM pg_depend d WHERE d.objid = c.oid AND d.deptype = 'e')) s"
+COL_COMMENT_META_SQL="SELECT coalesce(string_agg(x, E'\n' ORDER BY x), '') FROM (SELECT n.nspname || '.' || c.relname || '.' || att.attnum || '|' || coalesce(col_description(c.oid, att.attnum), '') AS x FROM pg_attribute att JOIN pg_class c ON c.oid = att.attrelid JOIN pg_namespace n ON n.oid = c.relnamespace WHERE att.attnum > 0 AND NOT att.attisdropped AND c.relkind IN ('r','p','v','m','f') AND n.nspname NOT LIKE 'pg_%' AND n.nspname <> 'information_schema' AND col_description(c.oid, att.attnum) IS NOT NULL) s"
+FUNC_META_SQL="SELECT coalesce(string_agg(x, E'\n' ORDER BY x), '') FROM (SELECT n.nspname || '.' || p.proname || '(' || pg_get_function_identity_arguments(p.oid) || ')|' || pg_get_userbyid(p.proowner) || '|' || coalesce(obj_description(p.oid, 'pg_proc'), '') || '|' || coalesce((SELECT string_agg(y, ',' ORDER BY y) FROM (SELECT CASE WHEN a.grantee = 0 THEN 'PUBLIC' ELSE pg_get_userbyid(a.grantee) END || ':' || a.privilege_type || CASE WHEN a.is_grantable THEN '!' ELSE '' END AS y FROM aclexplode(coalesce(p.proacl, acldefault('f', p.proowner))) a) s2), '') AS x FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace WHERE n.nspname NOT LIKE 'pg_%' AND n.nspname <> 'information_schema' AND NOT EXISTS (SELECT 1 FROM pg_depend d WHERE d.objid = p.oid AND d.deptype = 'e')) s"
+PUBLICATIONS_SQL="SELECT coalesce(string_agg(x, E'\n' ORDER BY x), '') FROM (SELECT p.pubname || '|' || pg_get_userbyid(p.pubowner) || '|' || p.puballtables::text || '|' || coalesce((SELECT string_agg(schemaname || '.' || tablename, ',' ORDER BY schemaname, tablename) FROM pg_publication_tables pt WHERE pt.pubname = p.pubname), '') AS x FROM pg_publication p) s"
+
+capture_db_metadata_sql() {
+    local src_db=$1 out=$2 q outval
+    : > "$out" || die "cannot create metadata SQL file: $out"
+    chmod 600 "$out" 2>/dev/null || true
+    if ! bad_settings=$(source_psql "$src_db" -c "$DB_BAD_SETTINGS_SQL" 2>&1); then
+        die "could not validate source database settings for '$src_db': $(first_line "$bad_settings")"
+    fi
+    bad_settings=$(printf '%s' "$bad_settings" | tr -d '[:space:]')
+    if [ "$bad_settings" != "0" ]; then
+        die "refusing metadata migration: source database '$src_db' has an unsupported database-level setting name"
+    fi
+    for q in "$DB_OWNER_META_APPLY_SQL" "$DB_COMMENT_META_APPLY_SQL" "$DB_SETTINGS_META_APPLY_SQL" "$DB_ACL_REVOKE_PUBLIC_META_SQL" "$DB_ACL_REVOKE_META_SQL" "$DB_ACL_GRANT_META_SQL"; do
+        if ! outval=$(source_psql "$src_db" -c "$q" 2>&1); then
+            die "could not read source database metadata for '$src_db': $(first_line "$outval")"
+        fi
+        if [ -n "$outval" ]; then
+            printf '%s\n' "$outval" >> "$out"
+        fi
+    done
+    if [ ! -s "$out" ]; then
+        die "internal error: captured empty metadata SQL for database '$src_db'"
+    fi
+}
+
+apply_db_metadata() {
+    local src_db=$1 tgt_db=$2 idx=$3
+    local meta_raw="$RUN_DIR/dbmeta_raw_${idx}.sql"
+    local meta_applied="$RUN_DIR/dbmeta_apply_${idx}.sql"
+    local meta_log="$RUN_DIR/dbmeta_apply_${idx}.log"
+    capture_db_metadata_sql "$src_db" "$meta_raw"
+    sed "s/__PGRUST_TARGET_DB__/\"${tgt_db}\"/g" "$meta_raw" > "$meta_applied" || die "failed to render metadata SQL for '$tgt_db'"
+    chmod 600 "$meta_applied" 2>/dev/null || true
+    if ! env -u PGPASSWORD "$PSQL_BIN" -X -q -w -v ON_ERROR_STOP=1 \
+            -h "$SOCKET_DIR" -p "$NEW_PORT" -U "$SUPERUSER" -d postgres \
+            -f "$meta_applied" >"$meta_log" 2>&1; then
+        tail -n 80 "$meta_log" >&2 || true
+        die "applying per-database metadata failed for '$src_db' -> '$tgt_db'"
+    fi
+    info "applied per-database metadata (owner/ACL/comment/settings) for '$src_db' -> '$tgt_db'"
+}
+
+compare_meta_query() {
+    local label=$1 src_db=$2 tgt_db=$3 sql=$4
+    local src_val tgt_val
+    if ! src_val=$(source_psql "$src_db" -c "$sql" 2>&1); then
+        die "could not read source $label for '$src_db': $(first_line "$src_val")"
+    fi
+    if ! tgt_val=$(target_psql "$tgt_db" -c "$sql" 2>&1); then
+        die "could not read target $label for '$tgt_db': $(first_line "$tgt_val")"
+    fi
+    if [ "$src_val" != "$tgt_val" ]; then
+        show_list_diff "$label" "$src_val" "$tgt_val"
+        die "metadata mismatch ($label) for database '$src_db' -> '$tgt_db'"
+    fi
+}
+
+verify_db_metadata() {
+    local src_db=$1 tgt_db=$2
+    compare_meta_query "database owner" "$src_db" "$tgt_db" "$DB_OWNER_SQL"
+    compare_meta_query "database comment" "$src_db" "$tgt_db" "$DB_COMMENT_SQL"
+    compare_meta_query "database settings" "$src_db" "$tgt_db" "$DB_SETTINGS_SQL"
+    compare_meta_query "database ACL" "$src_db" "$tgt_db" "$DB_ACL_SQL"
+    compare_meta_query "schema owner/comment/ACL" "$src_db" "$tgt_db" "$SCHEMA_META_SQL"
+    compare_meta_query "public schema owner/comment/ACL" "$src_db" "$tgt_db" "$PUBLIC_SCHEMA_META_SQL"
+    compare_meta_query "relation owner/comment/ACL" "$src_db" "$tgt_db" "$REL_META_SQL"
+    compare_meta_query "column comments" "$src_db" "$tgt_db" "$COL_COMMENT_META_SQL"
+    compare_meta_query "function owner/comment/ACL" "$src_db" "$tgt_db" "$FUNC_META_SQL"
+    compare_meta_query "publications" "$src_db" "$tgt_db" "$PUBLICATIONS_SQL"
+}
+
 # --- Restore phase ----------------------------------------------------------
 
 restore_idx=0
@@ -1404,11 +1665,16 @@ while [ "$restore_idx" -lt "$RESTORE_COUNT" ]; do
     restore_start=$(date +%s)
     info "restoring $dump_path into database '$target_db'"
     restore_log="$RUN_DIR/pg_restore_${restore_idx}.log"
-    if ! "$PG_RESTORE_BIN" --exit-on-error --no-owner --no-privileges --no-tablespaces \
-            -w -h "$SOCKET_DIR" -p "$NEW_PORT" -U "$SUPERUSER" -d "$target_db" \
-            "$dump_path" >"$restore_log" 2>&1; then
+    restore_args=(--exit-on-error --no-tablespaces -w -h "$SOCKET_DIR" -p "$NEW_PORT" -U "$SUPERUSER" -d "$target_db" "$dump_path")
+    if [ "$METADATA" -eq 0 ]; then
+        restore_args=(--no-owner --no-privileges "${restore_args[@]}")
+    fi
+    if ! env -u PGPASSWORD "$PG_RESTORE_BIN" "${restore_args[@]}" >"$restore_log" 2>&1; then
         tail -n 80 "$restore_log" >&2 || true
         die "pg_restore failed for source database '$src_db' -> target '$target_db'"
+    fi
+    if [ "$METADATA" -eq 1 ]; then
+        apply_db_metadata "$src_db" "$target_db" "$restore_idx"
     fi
     restore_end=$(date +%s)
     restore_seconds=$((restore_end - restore_start))
@@ -1420,6 +1686,7 @@ done
 # --- Verification phase -----------------------------------------------------
 
 TABLES_SQL="SELECT quote_ident(n.nspname) || '.' || quote_ident(c.relname) FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE c.relkind IN ('r','p') AND NOT c.relispartition AND n.nspname <> 'information_schema' AND n.nspname NOT LIKE 'pg_%' ORDER BY 1"
+ROLES_SQL="SELECT rolname || '|' || rolcanlogin::text || '|' || rolsuper::text || '|' || coalesce(array_to_string(rolconfig, ';'), '') FROM pg_roles WHERE rolname NOT LIKE 'pg_%' ORDER BY 1"
 COLUMNAR_SQL="SELECT quote_ident(n.nspname) || '.' || quote_ident(c.relname) FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace JOIN pg_am am ON am.oid = c.relam WHERE c.relkind IN ('r','p') AND am.amname = 'pgrcolumnar' AND n.nspname <> 'information_schema' AND n.nspname NOT LIKE 'pg_%' ORDER BY 1"
 EXT_SQL="SELECT extname || '|' || extversion FROM pg_extension ORDER BY extname"
 
@@ -1637,11 +1904,28 @@ EOF
         v=$((v + 1))
     done
 
-    info "verified database '$src_db' -> '$tgt_db': tables=$db_tables checksums=$db_checksums checksum_skipped=$db_skipped columnar=$(printf '%s\n' "$src_col" | awk 'NF { n++ } END { print n + 0 }')"
+    if [ "$METADATA" -eq 1 ]; then
+        verify_db_metadata "$src_db" "$tgt_db"
+    fi
+    info "verified database '$src_db' -> '$tgt_db': tables=$db_tables checksums=$db_checksums checksum_skipped=$db_skipped columnar=$(printf '%s\n' "$src_col" | awk 'NF { n++ } END { print n + 0 }') metadata=$METADATA"
     verify_idx=$((verify_idx + 1))
 done
 
-info "verification OK: databases=$RESTORE_COUNT tables=$TOTAL_TABLES checksums=$TOTAL_CHECKSUMS checksum_skipped=$CHECKSUM_SKIPPED extensions_upgraded=$EXT_UPGRADED verify_sql=$TOTAL_VERIFY_SQL"
+if [ "$GLOBALS_RESTORED" -eq 1 ]; then
+    if ! src_roles=$(source_psql postgres -c "$ROLES_SQL" 2>&1); then
+        die "failed to list source roles for verification: $(first_line "$src_roles")"
+    fi
+    if ! tgt_roles=$(target_psql postgres -c "$ROLES_SQL" 2>&1); then
+        die "failed to list target roles for verification: $(first_line "$tgt_roles")"
+    fi
+    if [ "$src_roles" != "$tgt_roles" ]; then
+        show_list_diff "role list/attributes/settings" "$src_roles" "$tgt_roles"
+        die "restored globals role list mismatch between source and pgrust target"
+    fi
+    info "verified globals/roles: source and target role names/attributes/settings match"
+fi
+
+info "verification OK: databases=$RESTORE_COUNT tables=$TOTAL_TABLES checksums=$TOTAL_CHECKSUMS checksum_skipped=$CHECKSUM_SKIPPED extensions_upgraded=$EXT_UPGRADED verify_sql=$TOTAL_VERIFY_SQL globals=$GLOBALS_RESTORED metadata=$METADATA"
 
 # --- Stop temporary server and print manual cutover instructions ------------
 
@@ -1656,8 +1940,17 @@ if [ -f "$RUN_DIR/postgres.log" ] && [ -s "$RUN_DIR/postgres.log" ]; then
     fi
 fi
 
+if [ "$GLOBALS" -eq 0 ]; then
+    warn "roles/globals were NOT migrated (no --globals); dump/recreate roles with official PG18 pg_dumpall --globals-only separately"
+fi
+if [ "$METADATA" -eq 0 ]; then
+    warn "not migrated by per-database dumps: database-level owners/ACLs/comments/settings and object owners/privileges (default --no-owner --no-privileges); pass --globals --metadata to migrate them. User tablespaces, replication slots/subscriptions and cross-database snapshot consistency always remain manual. Install production postgresql.conf/pg_hba.conf before cutover."
+else
+    warn "not migrated by per-database dumps: user tablespaces, replication slots/subscriptions and cross-database snapshot consistency; recreate those manually. Install production postgresql.conf/pg_hba.conf before cutover."
+fi
+
 printf '\n'
-info "LOGICAL_UPGRADE_OK new_datadir=$NEW_DATADIR_CANON new_port=$NEW_PORT dump_dir=$DUMP_DIR_CANON databases=$RESTORE_COUNT tables=$TOTAL_TABLES checksums=$TOTAL_CHECKSUMS checksum_skipped=$CHECKSUM_SKIPPED extensions_upgraded=$EXT_UPGRADED verify_sql=$TOTAL_VERIFY_SQL"
+info "LOGICAL_UPGRADE_OK new_datadir=$NEW_DATADIR_CANON new_port=$NEW_PORT dump_dir=$DUMP_DIR_CANON databases=$RESTORE_COUNT tables=$TOTAL_TABLES checksums=$TOTAL_CHECKSUMS checksum_skipped=$CHECKSUM_SKIPPED extensions_upgraded=$EXT_UPGRADED verify_sql=$TOTAL_VERIFY_SQL globals=$GLOBALS_RESTORED metadata=$METADATA"
 info "switchover was NOT performed; the source data directory and any old binaries were not modified."
 printf '%s: next manual steps (cutover):\n' "$SCRIPT_NAME"
 printf '  1. Freeze writes on the source and stop old clients/jobs; if writes occurred after the dump snapshot,\n'

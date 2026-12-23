@@ -325,6 +325,7 @@ and the release/signing workflow still have no executed-run evidence here.
 | W26 | Live pgrust upgrade/preflight validation results + logical-upgrade log-scan fix |
 | W174 | Native PG18 <-> pgrust logical migration drill (`logical_upgrade.sh` native source + non-UTF8 early refusal; new `native_pg_migrate.sh` pgrust->native with `--globals`, columnar fail-closed default/`--convert-columnar-to-heap`, 26 offline tests wired into `script-dry-runs`) |
 | W179 | Optional streaming OpenSSL AES-256-CBC encrypted logical backups (`.dump.enc` + ciphertext `.sha256`/`.meta`, no plaintext dump/temp, `--passphrase-file`/env never in argv/logs/meta), verified `--offsite-dir` copy + `offsite-manifest.tsv` + `--offsite-keep`, mixed plain/encrypted sidecar retention, and encrypted `.dump.enc` restore validation (checksum before decrypt, private temp cleanup, fail-closed negatives); 39 offline `test_backup_encryption.sh` cases wired into `script-dry-runs`; one native PG18 live roundtrip/offsite/retention/restore + 8 negatives (`/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w179-backup/`); scripts/docs only |
+| W177 | Migration metadata closure: `logical_upgrade.sh`/`native_pg_migrate.sh` `--globals`/`--metadata` roles + DB/object owners/ACLs/comments/settings/publications live-validated both directions, secret-safe globals mode `0600`, fail-closed tablespace/slot/subscription guards; 38 offline tests; evidence `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w177-migration-metadata/` (`docs/production/upgrade-live-results.md` W177) |
 | W173 | Real v0.3.1 → v0.4 cross-version upgrade drill: built v0.3.1 `1bc8065fa9` `postgres` (SHA-256 `ca214f2a...fad1334`), live `postgres:18 --network none` preflight positive V1_MAGIC scan + read-only proof, direct v0.4 startup (legacy absent `PGRUST_FORMAT` accepted on ordinary data; v0.3 columnar refused `0A000`; pg_checksums refuses V1_MAGIC), `logical_upgrade.sh --all-databases` restored 3 DBs incl. v0.3 `pgrcolumnar` into fresh v0.4 (identical snapshots/sequences/views, new `pgrc_*` layout), failed partial-restore safety, v0.3.1 snapshot rollback, and same-format swap f1f6ea6 ↔ 43a5936 preserving marker/data; preflight legacy current-initdb WARN fix + offline tests wired into `script-dry-runs`; evidence `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w173-upgrade/` (`docs/production/upgrade-live-results.md`) |
 | W27 | Live short connection soak validation + child log-flush fix (`docs/production/soak-live-results.md`) |
 | W28 | Experimental pgrust fault-injection results (`docs/production/fault-injection-pgrust-results.md`) |
@@ -720,6 +721,39 @@ RTO-RPO cadence, external/immutable offsite transport, HSM/KMS/envelope +
 key rotation/AEAD, WAL archive/basebackup encryption/offsite, globals
 encryption/offsite, production-scale timing; scripts/docs only, no pgrust Rust
 change needed.
+
+## W177 migration metadata/globals and tablespace/replication guards (2026-12-23)
+
+Local Linux arm64 Docker (`postgres:18 --network none`, non-root `postgres`,
+official PG18.7 tools) live validation using the reused W168 pgrust 0.4 arm64
+artifact: both `scripts/ops/logical_upgrade.sh` and
+`scripts/ops/native_pg_migrate.sh` now support `--globals` and `--metadata`
+(`--metadata` requires `--globals`). Native PG18.7 -> pgrust 0.4
+`logical_upgrade.sh --globals --metadata` exit 0 (3 DBs/7 tables/7 checksums)
+and pgrust 0.4 -> native PG18.7 `native_pg_migrate.sh --globals --metadata`
+exit 0 (1 DB/4 tables/4 checksums/1 view/2 sequences/6 indexes/9 constraints/
+1 LO); independent target inspection verified roles + role settings
+(`statement_timeout`), database owner/ACL/comment/settings (`work_mem` etc.),
+schema/table/view/sequence/function owners + grants + comments, publications,
+large objects, extensions and data. Columnar default refusal still exits 1
+with metadata flags (no dirs), and `--convert-columnar-to-heap --globals
+--metadata` restores heap tables with owner/grants/comment/DB metadata and no
+`pgrcolumnar` AM. Negatives: non-default tablespaces and replication slots
+refused on both source flavors/scripts, subscription refused, non-UTF8
+refused, metadata-without-globals exit 2, non-empty sentinel unchanged,
+overlapping datadir refused, post-restore `--verify-sql false` leaves source
+snapshot unchanged. Globals SQL mode `0600`, never logged; no password hash/
+plaintext leak found in logs/meta/evidence. Offline
+`scripts/ops/test_native_pg_migrate.sh` **38 passed, 0 failed**. Script-only
+fixes during live validation: `pg_db_role_setting` settings capture, relation
+`relkind::text` and `acldefault(::"char")` casts, PUBLIC ACL revoke. No pgrust
+Rust code changed. Evidence:
+`/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w177-migration-metadata/`;
+details in `docs/production/upgrade-live-results.md` W177. Remaining: tablespace
+and slot/subscription automatic migration, role password-login/rotation
+checks, cross-DB snapshots, production cutover/TLS, large-scale/x86_64/hosted
+CI, columnar reloptions/partitioned conversion and prior-version metadata
+rehearsal.
 
 Repository-relative paths in this index were checked to exist in this checkout
 as part of the W14 docs sync; see `docs/production/verification-gaps.md` for
