@@ -2746,3 +2746,68 @@ TLS client options.
   production-scale restore timing, history shipping/alerting integration,
   hosted CI/systemd timer execution, x86_64; scripts/deploy/docs only, no
   pgrust Rust change needed.
+
+### Item 6 follow-up W185 (2026-12-24)
+
+- **W185 PITR/WAL-archive cadence verification + recorded PITR RTO/RPO:**
+  new `scripts/ops/pitr_cadence.sh` (`--help`/`--check`/`--dry-run`/
+  `--verify-only`, `--backup-dir`, repeatable `--wal-archive-dir`/`--archive-dir`,
+  `--max-age-seconds`/`--max-rpo-seconds` default 86400, optional
+  `--max-rto-seconds`, `--max-wal-scan`/`--wal-segment-size`, `--target-time`/
+  `--target-lsn`/`--recovery-target*`/`--target-timeline`/`--expect-timeline`,
+  `--table`/`--expect-rows`/`--expect-checksum`/`--verify-sql`, `--pg-bin`,
+  `--port`/`--timeout`/`--archive-wait`, `--work-dir`/`--keep-work`,
+  `--report-json`/`--report-markdown`/`--output`/`--history-file`/`--history`,
+  `--now-epoch`, `--mode native`) discovers the newest plain/tar basebackup
+  set, verifies `backup_manifest` (official `pg_verifybackup -n`, or built-in
+  JSON/Manifest-Checksum/CRC32C/SHA/missing/extra/symlink helper with
+  `python3`), parses `backup_label` and `WAL-Ranges`, checks basebackup and
+  archive age/RPO, validates WAL archives (exact 24-hex segments,
+  `.history`/`<24hex>[.<8hex>].backup` allowed, `archive_status/` ignored,
+  reject symlinks/`.partial`/temp/zero/unrecognized/conflicting duplicates,
+  `pg_waldump` decode all or bounded sample, per-timeline continuity/gaps,
+  manifest start/end segments, timeline history chain, archive stats and
+  aggregate SHA-256), and in full mode invokes `pitr_drill.sh --offline`
+  (new artifact-only native PG18 mode requiring `--basebackup`, skipping source
+  connection, keeping source `max_*` from backup and using `pg_verifybackup
+  -n` for `-X none` backups; rejects source-mutating/querying options) into a
+  private disposable target to verify assertions, measure wall-clock RTO,
+  check temp cleanup, and emit `pgrust-pitr-cadence-report-v1` JSON/Markdown +
+  append-only fsynced `pgrust-pitr-cadence-history-v1` JSONL (0600, existing
+  lines preserved, PASS/FAIL records, no secrets). New hardened
+  `deploy/backup/pgrust-pitr-verify.service` + `.timer` (daily 03:40
+  `OnCalendar=*-*-* 03:40:00`, `Persistent=true`, `User=postgres`,
+  `ProtectSystem=strict`, `ReadWritePaths`, `PrivateTmp`, `NoNewPrivileges`,
+  env file/pointers only) and non-secret `PITR_CADENCE_*` variables/args in
+  `deploy/backup/pgrust-backup.env.example`; runbook §5.5 and related sections
+  in `docs/runbooks/backup-restore-pitr.md`. Offline
+  `scripts/ops/test_pitr_cadence.sh` **100 passed, 0 failed** wired into
+  `scripts/ci/verify-all.sh --lane script-dry-runs`; existing
+  `test_pitr_drill.sh` 79 cases still pass.
+- **Live validation:** disposable `postgres:18 --network none` non-root
+  `postgres` arm64 run with official PG18.7: fresh archive_mode=on source,
+  `pg_basebackup -X none` (plain, 24.2 MB/978 files, manifest SHA-256
+  `a65e1c5f...fbf3`, start segment `000000010000000000000002`/`0/2000028`),
+  marker rows `before_backup`/`before_target`/`after_target`/post-switch rows
+  with early and target timestamps between commits, 6-segment 96 MB contiguous
+  archive plus `.backup` label, source stopped before cadence; verify-only PASS
+  (RPO/archive age 1 s, `pg_waldump` 6/6, history line), full recorded drill
+  PASS to target time (rows=2, before rows present, after/post-switch rows
+  absent; RTO 2 s/recovery 2 s; temp clean), early-target drill PASS (rows=1;
+  RTO 2 s/recovery 2 s), 15/15 negatives fail closed (stale RPO, tampered/
+  missing basebackup file, missing manifest, WAL gap/zero/truncated/corrupt/
+  partial/unrecognized, missing timeline history, missing archive dir,
+  unreachable future target `recovery ended before configured recovery target
+  was reached`, wrong early assertion, usage error rc=2), history preserved
+  pre-existing line + PASS/FAIL records mode 0600, source artifacts unchanged.
+  `systemd-analyze verify` PASS no warnings in disposable Debian bookworm
+  (systemd 252.39) container for all six units (not installed/enabled/
+  timer-fired). Evidence
+  `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w185-pitr-cadence/`.
+- **Remaining gaps:** external/versioned/immutable offsite transport and
+  archive/basebackup encryption/HSM/KMS/key rotation; WAL archive retention
+  automation/monitoring and off-host copy verification; production-scale/
+  large-archive RTO/RPO SLA (live numbers are tiny-fixture observations);
+  pgrust self-PITR cadence remains gated/experimental (`--mode pgrust`
+  rejected); history shipping/alerting integration; hosted CI/systemd timer
+  firing and x86_64; scripts/deploy/docs only, no pgrust Rust change.

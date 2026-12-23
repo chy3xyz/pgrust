@@ -41,6 +41,7 @@ TIMEOUT=300
 ARCHIVE_WAIT=60
 KEEP=0
 DRY_RUN=0
+OFFLINE=0
 SWITCH_WAL=0
 VERIFY_DB=""
 AFTER_BACKUP_SQLS=()
@@ -176,6 +177,13 @@ Base backup / WAL:
   --basebackup DIR        Optional existing plain-format pg_basebackup directory
                           to copy into the disposable work dir and verify
                           instead of running a fresh pg_basebackup.
+  --offline               Artifact-only native PG18 drill: requires
+                          --basebackup DIR and skips the source connection
+                          (useful when the primary is unavailable). Rejects
+                          source-flavor pgrust, pgrust targets, and any
+                          source-mutating/querying option. Keeps max_*
+                          settings from the base backup instead of pinning
+                          them from a live source.
   --after-backup-sql SQL  Repeatable. Run SQL on the source after the base
                           backup (and before recovery) to generate post-backup
                           WAL/workload. Mutates the source: use only on a test
@@ -695,6 +703,10 @@ while [ $# -gt 0 ]; do
             DRY_RUN=1
             shift
             ;;
+        --offline)
+            OFFLINE=1
+            shift
+            ;;
         --switch-wal)
             SWITCH_WAL=1
             shift
@@ -891,6 +903,20 @@ fi
 if [ "$CONCURRENT_WRITER_SQL_COUNT" -gt 0 ] || [ "$AFTER_TARGET_SQL_COUNT" -gt 0 ] || [ "$AFTER_PROMOTE_SQL_COUNT" -gt 0 ] || [ -n "$PROMOTE_ARCHIVE" ] || [ "$SOURCE_GUC_COUNT" -gt 0 ] || [ "$LONG_TX_SQL_COUNT" -gt 0 ] || [ "$LONG_TX_OUTCOME_SET" -eq 1 ]; then
     if [ "$EXPERIMENTAL_PGRUST" -ne 1 ]; then
         usage_error "--concurrent-writer-sql/--after-target-sql/--after-promote-sql/--promote-archive/--source-guc/--long-transaction-sql/--long-transaction-outcome are experimental and require --experimental-pgrust with a pgrust source/target"
+    fi
+fi
+if [ "$OFFLINE" -eq 1 ]; then
+    if [ -z "$BASEBACKUP_DIR" ]; then
+        usage_error "--offline requires --basebackup DIR"
+    fi
+    if [ "$SOURCE_FLAVOR" != native ] || [ "$TARGET_FLAVOR" != native ]; then
+        usage_error "--offline supports native source and native target flavors only"
+    fi
+    if [ "$EXPERIMENTAL_PGRUST" -eq 1 ]; then
+        usage_error "--offline cannot be combined with --experimental-pgrust"
+    fi
+    if [ "$AFTER_BACKUP_SQL_COUNT" -gt 0 ] || [ "$AFTER_TARGET_SQL_COUNT" -gt 0 ] || [ "$AFTER_PROMOTE_SQL_COUNT" -gt 0 ] || [ "$CONCURRENT_WRITER_SQL_COUNT" -gt 0 ] || [ "$LONG_TX_SQL_COUNT" -gt 0 ] || [ "$SOURCE_GUC_COUNT" -gt 0 ] || [ "$RELOCATE_TABLESPACES" -eq 1 ] || [ -n "$PROMOTE_ARCHIVE" ] || [ "$SWITCH_WAL" -eq 1 ]; then
+        usage_error "--offline cannot be combined with source-querying or source-mutating options (--after-backup-sql/--after-target-sql/--after-promote-sql/--concurrent-writer-sql/--long-transaction-sql/--source-guc/--relocate-tablespaces/--promote-archive/--switch-wal)"
     fi
 fi
 if [ "$CONCURRENT_WRITER_SQL_COUNT" -gt 0 ] && [ -n "$BASEBACKUP_DIR" ]; then
@@ -1190,6 +1216,12 @@ source_psql() {
     fi
 }
 
+if [ "$OFFLINE" -eq 1 ]; then
+    SOURCE_VERSION_NUM="offline"
+    SOURCE_VERSION="offline-artifact-drill"
+    SOURCE_WAL_LEVEL="offline"
+    SOURCE_ARCHIVE_MODE="offline"
+else
 SOURCE_META=""
 if ! SOURCE_META=$(source_psql -At -F '|' \
         -c "SELECT current_setting('server_version_num'), current_setting('wal_level'), current_setting('archive_mode'), current_setting('max_connections'), current_setting('max_worker_processes'), current_setting('max_wal_senders'), current_setting('max_prepared_transactions'), current_setting('max_locks_per_transaction'), version()" 2>/dev/null); then
@@ -1262,6 +1294,7 @@ fi
 if [ "$TARGET_FLAVOR" = pgrust ]; then
     warn "experimental pgrust restore target enabled: pgrust self-restore PITR with '$TARGET_POSTGRES_BIN' is not production-validated and is not evidence of production PITR readiness"
 fi
+fi
 
 if [ "$RELOCATE_TABLESPACES" -eq 1 ]; then
     if ! TS_LIST_OUT=$(source_psql -At -F '|' \
@@ -1290,7 +1323,11 @@ fi
 
 if [ "$DRY_RUN" -eq 1 ]; then
     info "dry-run: validation OK"
-    info "dry-run: source=$SOURCE_FLAVOR $SOURCE_HOST:$SOURCE_PORT/$SOURCE_DB user=$SOURCE_USER wal_level=$SOURCE_WAL_LEVEL archive_mode=$SOURCE_ARCHIVE_MODE"
+    if [ "$OFFLINE" -eq 1 ]; then
+        info "dry-run: source=offline basebackup=$BASEBACKUP_DIR wal_level=n/a archive_mode=n/a"
+    else
+        info "dry-run: source=$SOURCE_FLAVOR $SOURCE_HOST:$SOURCE_PORT/$SOURCE_DB user=$SOURCE_USER wal_level=$SOURCE_WAL_LEVEL archive_mode=$SOURCE_ARCHIVE_MODE"
+    fi
     if [ "$TARGET_FLAVOR" = pgrust ]; then
         info "dry-run: target_flavor=pgrust target_bin=$TARGET_POSTGRES_BIN target_psql=$TARGET_PSQL_BIN target_sharedir=$TARGET_PGRUST_SHAREDIR target_tzdir=$TARGET_PGRUST_TZDIR"
     fi
@@ -1657,9 +1694,20 @@ fi
 chmod 700 "$DATA_DIR" || true
 
 info "verifying base backup with pg_verifybackup"
-if ! "$PG_VERIFYBACKUP_BIN" "$DATA_DIR" >"$RUN_DIR/verifybackup.log" 2>&1; then
-    tail -n 60 "$RUN_DIR/verifybackup.log" >&2 || true
-    die "pg_verifybackup failed"
+if [ "$OFFLINE" -eq 1 ]; then
+    # Offline artifact-only drills restore from an external WAL archive and
+    # the base backup may have been taken with pg_basebackup -X none (no WAL
+    # segments inside pg_wal). Skip WAL parsing here; the archive/WAL segments
+    # are validated by the caller and by recovery itself.
+    if ! "$PG_VERIFYBACKUP_BIN" -n "$DATA_DIR" >"$RUN_DIR/verifybackup.log" 2>&1; then
+        tail -n 60 "$RUN_DIR/verifybackup.log" >&2 || true
+        die "pg_verifybackup failed"
+    fi
+else
+    if ! "$PG_VERIFYBACKUP_BIN" "$DATA_DIR" >"$RUN_DIR/verifybackup.log" 2>&1; then
+        tail -n 60 "$RUN_DIR/verifybackup.log" >&2 || true
+        die "pg_verifybackup failed"
+    fi
 fi
 info "pg_verifybackup OK"
 
@@ -1810,11 +1858,13 @@ rm -f -- "$DATA_DIR/standby.signal" "$DATA_DIR/postmaster.pid"
     # example pgrust defaults max_worker_processes=16 while native PG18
     # defaults to 8), so pin these to the source's values on the disposable
     # target after any copied settings.
-    printf 'max_connections = %s\n' "$SOURCE_MAX_CONNECTIONS"
-    printf 'max_worker_processes = %s\n' "$SOURCE_MAX_WORKER_PROCESSES"
-    printf 'max_wal_senders = %s\n' "$SOURCE_MAX_WAL_SENDERS"
-    printf 'max_prepared_transactions = %s\n' "$SOURCE_MAX_PREPARED_TRANSACTIONS"
-    printf 'max_locks_per_transaction = %s\n' "$SOURCE_MAX_LOCKS_PER_TRANSACTION"
+    if [ "$OFFLINE" -eq 0 ]; then
+        printf 'max_connections = %s\n' "$SOURCE_MAX_CONNECTIONS"
+        printf 'max_worker_processes = %s\n' "$SOURCE_MAX_WORKER_PROCESSES"
+        printf 'max_wal_senders = %s\n' "$SOURCE_MAX_WAL_SENDERS"
+        printf 'max_prepared_transactions = %s\n' "$SOURCE_MAX_PREPARED_TRANSACTIONS"
+        printf 'max_locks_per_transaction = %s\n' "$SOURCE_MAX_LOCKS_PER_TRANSACTION"
+    fi
 } >> "$DATA_DIR/postgresql.conf"
 
 # --- Start recovery and wait for promotion ---------------------------------
@@ -2099,7 +2149,7 @@ else
     TARGET_DESC="time:$TARGET_TIME"
 fi
 info "recovered_server=$RECOVERED_VERSION"
-PITR_EXTRA="timeline=$ACTUAL_TIMELINE after_promote_sql=$AFTER_PROMOTE_SQL_COUNT extensions=$VERIFY_EXTENSION_COUNT tablespaces=$TS_COUNT long_transaction_sql=$LONG_TX_SQL_COUNT"
+PITR_EXTRA="timeline=$ACTUAL_TIMELINE offline=$OFFLINE after_promote_sql=$AFTER_PROMOTE_SQL_COUNT extensions=$VERIFY_EXTENSION_COUNT tablespaces=$TS_COUNT long_transaction_sql=$LONG_TX_SQL_COUNT"
 if [ "$LONG_TX_SQL_COUNT" -gt 0 ]; then
     PITR_EXTRA="$PITR_EXTRA long_transaction_outcome=$LONG_TX_OUTCOME"
 fi
