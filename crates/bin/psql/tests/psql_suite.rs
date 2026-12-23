@@ -16,3 +16,5 @@ mod t_registered;
 mod t_sigpipe;
 #[path = "small_meta.rs"]
 mod t_small_meta;
+#[path = "tls.rs"]
+mod t_tls;

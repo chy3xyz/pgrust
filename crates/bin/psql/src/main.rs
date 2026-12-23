@@ -8,6 +8,7 @@
 mod args;
 mod auth;
 mod commands;
+mod conninfo;
 mod describe;
 mod errmsg;
 mod help;
@@ -15,6 +16,8 @@ mod input;
 mod lexer;
 mod print;
 mod proto;
+#[cfg(not(target_family = "wasm"))]
+mod secure;
 
 use std::collections::HashMap;
 use std::io::{IsTerminal, Read, Write};
@@ -29,12 +32,18 @@ pub const PSQL_VERSION: &str = "18.6";
 
 pub struct ConnParams {
     pub host: String,
+    /// hostaddr= option: dial this address while keeping `host` for SNI /
+    /// verify-full name matching (libpq fe-connect.c).
+    pub hostaddr: String,
     pub port: String,
     pub user: String,
     pub dbname: String,
     pub password: Option<String>,
     /// get_progname(argv[0]) (startup.c:152), sent as the application name.
     pub progname: String,
+    /// Resolved libpq connection options (explicit > service > env >
+    /// compiled defaults), including TLS settings for reconnect (\c).
+    pub opts: Vec<(String, String)>,
 }
 
 /// Query result output stream selected by \o (and closed/swapped on each \o).
@@ -277,7 +286,7 @@ fn env_or(name: &str, def: &str) -> String {
         .unwrap_or_else(|| def.to_string())
 }
 
-fn os_user() -> String {
+pub(crate) fn os_user() -> String {
     #[cfg(not(target_family = "wasm"))]
     unsafe {
         let pw = libc::getpwuid(libc::geteuid());
@@ -290,17 +299,140 @@ fn os_user() -> String {
     env_or("USER", "postgres")
 }
 
-/// Open a transport + run startup for the given params. Returns the live
-/// conn or a libpq-shaped error message.
+/// Build ConnParams from a resolved option array (after validation). Shared
+/// by the CLI startup path and \connect so \c keeps TLS options / re-resolves
+/// conninfo strings the same way.
+pub(crate) fn params_from_resolved(
+    opts: Vec<(String, String)>,
+    progname: String,
+) -> Result<ConnParams, String> {
+    conninfo::check_transport_options(&opts)?;
+    let host_raw = conninfo::opt(&opts, "host").unwrap_or("").to_string();
+    let hostaddr = conninfo::opt(&opts, "hostaddr").unwrap_or("").to_string();
+    let host = if host_raw.is_empty() && hostaddr.is_empty() {
+        DEFAULT_PGSOCKET_DIR.to_string()
+    } else {
+        host_raw
+    };
+    let port_raw = conninfo::opt(&opts, "port").unwrap_or("5432");
+    let port = if port_raw.is_empty() {
+        "5432".to_string()
+    } else {
+        port_raw.to_string()
+    };
+    if port.parse::<u16>().is_err() {
+        return Err(format!(
+            "invalid integer value \"{port}\" for connection option \"port\""
+        ));
+    }
+    let user = conninfo::opt(&opts, "user")
+        .filter(|v| !v.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(os_user);
+    let dbname = conninfo::opt(&opts, "dbname")
+        .filter(|v| !v.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| user.clone());
+    let password = conninfo::opt(&opts, "password")
+        .filter(|v| !v.is_empty())
+        .map(str::to_string);
+    Ok(ConnParams {
+        host,
+        hostaddr,
+        port,
+        user,
+        dbname,
+        password,
+        progname,
+        opts,
+    })
+}
+
+/// Resolve explicit options through the libpq defaults ladder and build
+/// validated connection parameters.
+pub(crate) fn resolve_params(
+    explicit: Vec<(String, String)>,
+    progname: String,
+) -> Result<ConnParams, String> {
+    let opts = conninfo::resolve_options(explicit)?;
+    params_from_resolved(opts, progname)
+}
+
+fn startup_params(p: &ConnParams) -> Vec<(&str, &str)> {
+    let mut params: Vec<(&str, &str)> =
+        vec![("user", p.user.as_str()), ("database", p.dbname.as_str())];
+    let app = conninfo::opt(&p.opts, "application_name")
+        .filter(|v| !v.is_empty())
+        .unwrap_or(&p.progname);
+    params.push(("application_name", app));
+    if let Some(enc) = conninfo::opt(&p.opts, "client_encoding").filter(|v| !v.is_empty()) {
+        params.push(("client_encoding", enc));
+    }
+    if let Some(opts) = conninfo::opt(&p.opts, "options").filter(|v| !v.is_empty()) {
+        params.push(("options", opts));
+    }
+    params
+}
+
+fn attach_notice_hook(conn: &mut Conn) {
+    conn.notice_hook = Box::new(|f| {
+        let msg = errmsg::build_message(f, None, false);
+        eprint!("{msg}");
+        let _ = std::io::stderr().flush();
+    });
+}
+
+fn run_startup(
+    mut conn: Conn,
+    p: &ConnParams,
+    channel_binding: conninfo::ChannelBinding,
+    sslcertmode_require: bool,
+    prefix: &str,
+) -> Result<Conn, String> {
+    attach_notice_hook(&mut conn);
+    let params = startup_params(p);
+    conn.startup(
+        &params,
+        &p.user,
+        p.password.as_deref(),
+        channel_binding,
+        sslcertmode_require,
+    )
+    .map_err(|e| format!("{prefix}{e}"))?;
+    Ok(conn)
+}
+
+/// Open a transport + TLS negotiate (when enabled) + run startup for the
+/// given params. Returns the live conn or a libpq-shaped error message.
 pub fn do_connect(st: &PsqlState, p: &ConnParams) -> Result<Conn, String> {
-    let transport: Box<dyn proto::Transport> = if let Some((rfd, wfd)) = st.fd_transport {
-        Box::new(proto::FdTransport::new(rfd, wfd))
-    } else if p.host.starts_with('/') {
+    let channel_binding = conninfo::check_transport_options(&p.opts)?;
+    let sslcertmode_require = conninfo::opt(&p.opts, "sslcertmode") == Some("require");
+
+    if let Some((rfd, wfd)) = st.fd_transport {
+        let conn = Conn::new(Box::new(proto::FdTransport::new(rfd, wfd)));
+        let prefix = if p.host.starts_with('/') {
+            format!(
+                "connection to server on socket \"{}/.s.PGSQL.{}\" failed: ",
+                p.host, p.port
+            )
+        } else {
+            format!(
+                "connection to server at \"{}\", port {} failed: ",
+                p.host, p.port
+            )
+        };
+        return run_startup(conn, p, channel_binding, sslcertmode_require, &prefix);
+    }
+    if p.host.starts_with('/') {
         #[cfg(unix)]
         {
             let path = format!("{}/.s.PGSQL.{}", p.host, p.port);
             match std::os::unix::net::UnixStream::connect(&path) {
-                Ok(s) => Box::new(proto::UnixTransport(s)),
+                Ok(s) => {
+                    let conn = Conn::new(Box::new(proto::UnixTransport(s)));
+                    let prefix = format!("connection to server on socket \"{path}\" failed: ");
+                    return run_startup(conn, p, channel_binding, sslcertmode_require, &prefix);
+                }
                 Err(e) => {
                     return Err(format!(
                         "connection to server on socket \"{path}\" failed: {e}"
@@ -312,55 +444,171 @@ pub fn do_connect(st: &PsqlState, p: &ConnParams) -> Result<Conn, String> {
         {
             return Err("unix-domain sockets are not supported on this platform".into());
         }
+    }
+
+    let methods = conninfo::encryption_methods(&p.opts, false);
+    let port: u16 = p.port.parse().unwrap_or(5432u16);
+    let dial_host = if !p.hostaddr.is_empty() {
+        p.hostaddr.as_str()
     } else {
-        match std::net::TcpStream::connect((p.host.as_str(), p.port.parse().unwrap_or(5432u16))) {
-            Ok(s) => {
-                let _ = s.set_nodelay(true);
-                Box::new(proto::TcpTransport(s))
-            }
+        p.host.as_str()
+    };
+    let display_host = if !p.host.is_empty() {
+        p.host.as_str()
+    } else {
+        p.hostaddr.as_str()
+    };
+    let prefix = format!(
+        "connection to server at \"{display_host}\", port {} failed: ",
+        p.port
+    );
+    let direct = conninfo::opt(&p.opts, "sslnegotiation") == Some("direct");
+    let mut errs = String::new();
+    let mut idx = 0usize;
+    while idx < methods.len() {
+        let method = methods[idx];
+        idx += 1;
+        let mut stream = match std::net::TcpStream::connect((dial_host, port)) {
+            Ok(s) => s,
             Err(e) => {
-                return Err(format!(
-                    "connection to server at \"{}\", port {} failed: {e}",
-                    p.host, p.port
-                ))
+                let msg = format!("{prefix}{e}");
+                if errs.is_empty() {
+                    return Err(msg);
+                }
+                errs.push('\n');
+                errs.push_str(&msg);
+                return Err(errs);
+            }
+        };
+        let _ = stream.set_nodelay(true);
+        let mut use_tls = false;
+        #[cfg(not(target_family = "wasm"))]
+        if method == conninfo::Encryption::Ssl {
+            if !direct {
+                let req: [u8; 8] = [0, 0, 0, 8, 0x04, 0xd2, 0x16, 0x2f];
+                if let Err(e) = stream.write_all(&req) {
+                    let msg = format!("{prefix}could not send SSL negotiation packet: {e}");
+                    if errs.is_empty() {
+                        return Err(msg);
+                    }
+                    errs.push('\n');
+                    errs.push_str(&msg);
+                    return Err(errs);
+                }
+                let mut response = [0u8; 1];
+                if let Err(e) = stream.read_exact(&mut response) {
+                    let msg = format!("{prefix}{e}");
+                    if errs.is_empty() {
+                        return Err(msg);
+                    }
+                    errs.push('\n');
+                    errs.push_str(&msg);
+                    return Err(errs);
+                }
+                match response[0] {
+                    b'S' => use_tls = true,
+                    b'N' => {
+                        if methods.get(idx) == Some(&conninfo::Encryption::Plain) {
+                            // Fall back to plaintext on the same connection
+                            // (prefer: server said no to SSLRequest).
+                            idx += 1;
+                            use_tls = false;
+                        } else {
+                            let msg = format!(
+                                "{prefix}server does not support SSL, but SSL was required"
+                            );
+                            if errs.is_empty() {
+                                return Err(msg);
+                            }
+                            errs.push('\n');
+                            errs.push_str(&msg);
+                            return Err(errs);
+                        }
+                    }
+                    b'E' => {
+                        return Err(format!(
+                            "{prefix}server sent an error response during SSL exchange"
+                        ))
+                    }
+                    other => {
+                        return Err(format!(
+                            "{prefix}received invalid response to SSL negotiation: {}",
+                            other as char
+                        ))
+                    }
+                }
+            } else {
+                use_tls = true;
             }
         }
-    };
-    let mut conn = Conn::new(transport);
-    conn.notice_hook = Box::new(|f| {
-        let msg = errmsg::build_message(f, None, false);
-        eprint!("{msg}");
-        let _ = std::io::stderr().flush();
-    });
-    let mut params: Vec<(&str, &str)> = vec![
-        ("user", &p.user),
-        ("database", &p.dbname),
-        ("application_name", &p.progname),
-    ];
-    let enc = std::env::var("PGCLIENTENCODING")
-        .ok()
-        .filter(|v| !v.is_empty());
-    if let Some(e) = enc.as_deref() {
-        params.push(("client_encoding", e));
+        #[cfg(target_family = "wasm")]
+        let _ = method;
+
+        let transport: Box<dyn proto::Transport> = if use_tls {
+            #[cfg(not(target_family = "wasm"))]
+            {
+                match secure::connect(stream, &p.opts, &p.host, direct) {
+                    Ok(t) => Box::new(t),
+                    Err(e) => {
+                        let msg = format!("{prefix}{e}");
+                        if idx < methods.len() {
+                            if !errs.is_empty() {
+                                errs.push('\n');
+                            }
+                            errs.push_str(&msg);
+                            continue;
+                        }
+                        if errs.is_empty() {
+                            return Err(msg);
+                        }
+                        errs.push('\n');
+                        errs.push_str(&msg);
+                        return Err(errs);
+                    }
+                }
+            }
+            #[cfg(target_family = "wasm")]
+            {
+                return Err("TLS is not supported on this platform".into());
+            }
+        } else {
+            Box::new(proto::TcpTransport(stream))
+        };
+
+        let mut conn = Conn::new(transport);
+        attach_notice_hook(&mut conn);
+        let params = startup_params(p);
+        match conn.startup(
+            &params,
+            &p.user,
+            p.password.as_deref(),
+            channel_binding,
+            sslcertmode_require,
+        ) {
+            Ok(()) => return Ok(conn),
+            Err(e) => {
+                let msg = format!("{prefix}{e}");
+                if idx < methods.len() {
+                    if !errs.is_empty() {
+                        errs.push('\n');
+                    }
+                    errs.push_str(&msg);
+                    continue;
+                }
+                if errs.is_empty() {
+                    return Err(msg);
+                }
+                errs.push('\n');
+                errs.push_str(&msg);
+                return Err(errs);
+            }
+        }
     }
-    conn.startup(&params, &p.user, p.password.as_deref())
-        .map_err(|e| {
-            let prefix = if p.host.starts_with('/') {
-                format!(
-                    "connection to server on socket \"{}/.s.PGSQL.{}\" failed: ",
-                    p.host, p.port
-                )
-            } else {
-                format!(
-                    "connection to server at \"{}\", port {} failed: ",
-                    p.host, p.port
-                )
-            };
-            // Server-sent errors already carry "FATAL:" etc.; put them on the
-            // libpq shape.
-            format!("{prefix}{e}")
-        })?;
-    Ok(conn)
+    if errs.is_empty() {
+        Err(format!("{prefix}could not establish connection"))
+    } else {
+        Err(errs)
+    }
 }
 
 // ------------------------------------------------------------ query results
@@ -1938,10 +2186,12 @@ fn main() {
     }
     let mut args = std::env::args();
     let progname = pg_path::get_progname(&args.next().unwrap_or_default()).to_string();
-    let mut host = env_or("PGHOST", DEFAULT_PGSOCKET_DIR);
-    let mut port = env_or("PGPORT", "5432");
-    let mut user = env_or("PGUSER", &os_user());
-    let mut dbname = std::env::var("PGDATABASE").ok().filter(|v| !v.is_empty());
+    // Explicit CLI values are merged after any conninfo/URI operand; unset
+    // fields then fall through to environment defaults in conninfo.rs.
+    let mut cli_host: Option<String> = None;
+    let mut cli_port: Option<String> = None;
+    let mut cli_user: Option<String> = None;
+    let mut cli_dbname: Option<String> = None;
     let mut commands: Vec<String> = Vec::new();
     let mut files: Vec<String> = Vec::new();
     let mut quiet = false;
@@ -1971,10 +2221,10 @@ fn main() {
         // getopt_long hands every argument-taking option its argument.
         let mut need = || val.take().unwrap_or_default();
         match a.as_str() {
-            "-h" | "--host" => host = need(),
-            "-p" | "--port" => port = need(),
-            "-U" | "--username" => user = need(),
-            "-d" | "--dbname" => dbname = Some(need()),
+            "-h" | "--host" => cli_host = Some(need()),
+            "-p" | "--port" => cli_port = Some(need()),
+            "-U" | "--username" => cli_user = Some(need()),
+            "-d" | "--dbname" => cli_dbname = Some(need()),
             "-c" | "--command" => commands.push(need()),
             "-f" | "--file" => files.push(need()),
             "-X" | "--no-psqlrc" => {}
@@ -2096,14 +2346,13 @@ title, tuples_only, unicode_*_linestyle, xheader_width (full|column|page|N)."
         }
     }
     if let Some(p) = positional.first() {
-        if dbname.is_none() {
-            dbname = Some(p.clone());
+        if cli_dbname.is_none() {
+            cli_dbname = Some(p.clone());
         }
     }
     if let Some(p) = positional.get(1) {
-        user = p.clone();
+        cli_user = Some(p.clone());
     }
-    let dbname = dbname.unwrap_or_else(|| user.clone());
 
     if password_prompt {
         eprintln!(
@@ -2118,13 +2367,42 @@ title, tuples_only, unicode_*_linestyle, xheader_width (full|column|page|N)."
     #[cfg(target_family = "wasm")]
     let fd_transport = Some(fd_transport.unwrap_or((4, 5)));
 
-    let cparams = ConnParams {
-        host,
-        port,
-        user,
-        dbname,
-        password: std::env::var("PGPASSWORD").ok().filter(|v| !v.is_empty()),
-        progname,
+    let mut explicit: Vec<(String, String)> = Vec::new();
+    if let Some(db) = cli_dbname.as_deref() {
+        if conninfo::is_conninfo_string(db) {
+            match conninfo::parse_conninfo(db) {
+                Ok(opts) => explicit = opts,
+                Err(e) => {
+                    eprintln!("psql: error: {e}");
+                    std::process::exit(2);
+                }
+            }
+        } else {
+            explicit.push(("dbname".to_string(), db.to_string()));
+        }
+    }
+    let has_opt = |opts: &[(String, String)], key: &str| conninfo::opt(opts, key).is_some();
+    if let Some(h) = cli_host {
+        if !has_opt(&explicit, "host") {
+            explicit.push(("host".to_string(), h));
+        }
+    }
+    if let Some(p) = cli_port {
+        if !has_opt(&explicit, "port") {
+            explicit.push(("port".to_string(), p));
+        }
+    }
+    if let Some(u) = cli_user {
+        if !has_opt(&explicit, "user") {
+            explicit.push(("user".to_string(), u));
+        }
+    }
+    let cparams = match resolve_params(explicit, progname) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("psql: error: {e}");
+            std::process::exit(2);
+        }
     };
 
     // PSQL_INTERACTIVE overrides isatty where the host's fd report is absent

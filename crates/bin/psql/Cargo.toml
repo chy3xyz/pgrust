@@ -26,3 +26,9 @@ saslprep = { path = "../../common/saslprep" }
 scram_common = { path = "../../common/scram_common" }
 timingsafe_bcmp = { path = "../../port/timingsafe_bcmp" }
 wchar = { path = "../../common/wchar" }
+
+# Client TLS uses the same rust-openssl crate as pgclient (no vendored
+# OpenSSL feature here; the workspace full/dist build turns it on).
+[target.'cfg(not(target_family = "wasm"))'.dependencies]
+openssl = { workspace = true }
+openssl-sys = { workspace = true }

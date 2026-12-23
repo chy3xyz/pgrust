@@ -263,13 +263,24 @@ enum EditResult {
 }
 
 #[cfg(unix)]
+fn read_stdin_fd(fd: i32, buf: &mut [u8]) -> isize {
+    // SAFETY: buf is a valid writable slice; fd is the stdin descriptor.
+    unsafe { libc::read(fd, buf.as_mut_ptr().cast(), buf.len()) }
+}
+
+#[cfg(unix)]
 #[allow(clippy::ptr_arg)]
 fn read_line_edited(prompt: &str, history: &mut Vec<String>) -> Option<EditResult> {
     use std::os::fd::AsRawFd;
     let stdin_fd = std::io::stdin().as_raw_fd();
     // Raw mode.
-    let mut orig: libc::termios = unsafe { std::mem::zeroed() };
-    if unsafe { libc::tcgetattr(stdin_fd, &mut orig) } != 0 {
+    // SAFETY: zeroed termios and tcgetattr on the valid stdin fd.
+    let (orig, term_rc) = unsafe {
+        let mut o: libc::termios = std::mem::zeroed();
+        let rc = libc::tcgetattr(stdin_fd, &mut o);
+        (o, rc)
+    };
+    if term_rc != 0 {
         // Not a tty after all: plain read.
         print!("{prompt}");
         let _ = std::io::stdout().flush();
@@ -313,7 +324,7 @@ fn read_line_edited(prompt: &str, history: &mut Vec<String>) -> Option<EditResul
     let mut byte = [0u8; 1];
     let mut pending: Vec<u8> = Vec::new();
     loop {
-        let n = unsafe { libc::read(stdin_fd, byte.as_mut_ptr().cast(), 1) };
+        let n = read_stdin_fd(stdin_fd, &mut byte);
         if n <= 0 {
             restore(&orig);
             let _ = writeln!(out);
@@ -373,14 +384,14 @@ fn read_line_edited(prompt: &str, history: &mut Vec<String>) -> Option<EditResul
             0x1b => {
                 // Escape sequence: read [ + final byte.
                 let mut b2 = [0u8; 1];
-                if unsafe { libc::read(stdin_fd, b2.as_mut_ptr().cast(), 1) } <= 0 {
+                if read_stdin_fd(stdin_fd, &mut b2) <= 0 {
                     continue;
                 }
                 if b2[0] != b'[' {
                     continue;
                 }
                 let mut b3 = [0u8; 1];
-                if unsafe { libc::read(stdin_fd, b3.as_mut_ptr().cast(), 1) } <= 0 {
+                if read_stdin_fd(stdin_fd, &mut b3) <= 0 {
                     continue;
                 }
                 match b3[0] {
@@ -423,7 +434,7 @@ fn read_line_edited(prompt: &str, history: &mut Vec<String>) -> Option<EditResul
                     b'3' => {
                         // Delete key: consume '~'.
                         let mut b4 = [0u8; 1];
-                        let _ = unsafe { libc::read(stdin_fd, b4.as_mut_ptr().cast(), 1) };
+                        let _ = read_stdin_fd(stdin_fd, &mut b4);
                         if pos < buf.len() {
                             buf.remove(pos);
                             redraw(&mut out, &buf, pos);

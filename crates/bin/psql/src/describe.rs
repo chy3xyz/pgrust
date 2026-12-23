@@ -3429,7 +3429,10 @@ pub fn conninfo(st: &mut PsqlState) {
     ));
     rows.push(("GSSAPI Authenticated".into(), "false".into()));
     rows.push(("Backend PID".into(), conn.be_pid.to_string()));
-    rows.push(("SSL Connection".into(), "false".into()));
+    rows.push((
+        "SSL Connection".into(),
+        if conn.ssl_in_use() { "true" } else { "false" }.into(),
+    ));
     rows.push((
         "Superuser".into(),
         conn.parameter_status("is_superuser")

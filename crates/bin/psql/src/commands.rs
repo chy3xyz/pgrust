@@ -286,7 +286,7 @@ fn expand_tilde(filename: &str) -> String {
     }
 }
 
-fn home_dir() -> Option<String> {
+pub(crate) fn home_dir() -> Option<String> {
     if let Ok(h) = std::env::var("HOME") {
         if !h.is_empty() {
             return Some(h);
@@ -3225,22 +3225,20 @@ fn dispatch(
 
 fn do_connect_meta(st: &mut PsqlState, opts: &[String]) {
     // \c [dbname [user [host [port]]]]; '-' keeps the current value.
+    // A single conninfo / postgresql:// operand is expanded like libpq's
+    // dbname conninfo form (and keeps/changes TLS options accordingly).
     let cur = &st.cparams;
-    let pick = |i: usize, cur: &str| -> String {
-        match opts.get(i).map(|s| s.as_str()) {
-            None | Some("-") => cur.to_string(),
-            Some(v) => v.trim_matches('"').to_string(),
+    let newp_res: Result<ConnParams, String> = if opts.len() == 1 {
+        let arg = opts[0].trim_matches('"');
+        if crate::conninfo::is_conninfo_string(arg) {
+            crate::conninfo::parse_conninfo(arg)
+                .and_then(|explicit| crate::resolve_params(explicit, cur.progname.clone()))
+        } else {
+            connect_params_from_parts(cur, opts)
         }
+    } else {
+        connect_params_from_parts(cur, opts)
     };
-    let newp = ConnParams {
-        dbname: pick(0, &cur.dbname),
-        user: pick(1, &cur.user),
-        host: pick(2, &cur.host),
-        port: pick(3, &cur.port),
-        password: cur.password.clone(),
-        progname: cur.progname.clone(),
-    };
-    let host_changed = newp.host != cur.host || newp.port != cur.port;
     // Raw-fd (wasm) transport: there is only ONE pipe pair to the server, so
     // the old session must Terminate BEFORE the new startup goes out (the
     // host respawns a server instance on the same VFS). psql's native order
@@ -3251,6 +3249,24 @@ fn do_connect_meta(st: &mut PsqlState, opts: &[String]) {
             old.terminate();
         }
     }
+    let newp = match newp_res {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("\\connect: {e}");
+            st.last_error = true;
+            if !st.interactive {
+                st.quit = true;
+                st.exit_code = 2;
+                if let Some(mut old) = st.conn.take() {
+                    old.terminate();
+                }
+            } else {
+                eprintln!("Previous connection kept");
+            }
+            return;
+        }
+    };
+    let host_changed = newp.host != cur.host || newp.port != cur.port;
     match do_connect(st, &newp) {
         Ok(conn) => {
             if let Some(mut old) = st.conn.take() {
@@ -3298,11 +3314,13 @@ fn do_connect_meta(st: &mut PsqlState, opts: &[String]) {
                 // state on the shared VFS).
                 let orig = ConnParams {
                     host: st.cparams.host.clone(),
+                    hostaddr: st.cparams.hostaddr.clone(),
                     port: st.cparams.port.clone(),
                     user: st.cparams.user.clone(),
                     dbname: st.cparams.dbname.clone(),
                     password: st.cparams.password.clone(),
                     progname: st.cparams.progname.clone(),
+                    opts: st.cparams.opts.clone(),
                 };
                 match do_connect(st, &orig) {
                     Ok(conn) => {
@@ -3316,6 +3334,33 @@ fn do_connect_meta(st: &mut PsqlState, opts: &[String]) {
             }
         }
     }
+}
+
+fn set_opt(opts: &mut Vec<(String, String)>, key: &str, val: &str) {
+    opts.retain(|(k, _)| k != key);
+    opts.push((key.to_string(), val.to_string()));
+}
+
+fn connect_params_from_parts(cur: &ConnParams, opts: &[String]) -> Result<ConnParams, String> {
+    let pick = |i: usize, cur: &str| -> String {
+        match opts.get(i).map(|s| s.as_str()) {
+            None | Some("-") => cur.to_string(),
+            Some(v) => v.trim_matches('"').to_string(),
+        }
+    };
+    let dbname = pick(0, &cur.dbname);
+    let user = pick(1, &cur.user);
+    let host = pick(2, &cur.host);
+    let port = pick(3, &cur.port);
+    let mut opts_new = cur.opts.clone();
+    set_opt(&mut opts_new, "dbname", &dbname);
+    set_opt(&mut opts_new, "user", &user);
+    set_opt(&mut opts_new, "host", &host);
+    set_opt(&mut opts_new, "port", &port);
+    if host != cur.host {
+        opts_new.retain(|(k, _)| k != "hostaddr");
+    }
+    crate::params_from_resolved(opts_new, cur.progname.clone())
 }
 
 #[cfg(test)]

@@ -17192,6 +17192,8 @@ version = "0.1.0"
 dependencies = [
  "libc",
  "mcx",
+ "openssl",
+ "openssl-sys",
  "pg_b64",
  "pg_hmac",
  "pg_md5",

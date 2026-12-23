@@ -2746,3 +2746,48 @@ TLS client options.
   production-scale restore timing, history shipping/alerting integration,
   hosted CI/systemd timer execution, x86_64; scripts/deploy/docs only, no
   pgrust Rust change needed.
+
+### Item 6 follow-up W183 (2026-12-23)
+
+- **Bundled psql TLS/sslmode compatibility:** added client TLS to
+  `crates/bin/psql` behind the existing `Transport` trait without changing
+  psql's wire protocol/query/COPY/pipeline/reconnect paths. New
+  `crates/bin/psql/src/secure.rs` (safe rust-openssl `SslStream` with minimal
+  openssl-sys cert callback, adapted from pgclient) implements SSLRequest/
+  `N`/`S` and `sslnegotiation=direct` ALPN, all six `sslmode` values with
+  libpq fallback/order semantics, CA file/`sslrootcert=system`, CRL/CRL dir,
+  client cert/key with 0600 permission checks and `sslpassword` via
+  conninfo/service file, SNI, TLS version bounds, and verify-full hostname/IP
+  SAN checks with `hostaddr`. New `conninfo.rs` ports libpq keyword=value/URI,
+  service-file and `PG*` defaults/validation; `auth.rs` adds
+  SCRAM-SHA-256-PLUS (`tls-server-end-point`) and `channel_binding`/`sslcertmode`
+  enforcement; `\c` preserves TLS options and accepts conninfo/URI;
+  `\conninfo` reports SSL state. Unsupported security options
+  (`require_auth`, `requirepeer`, SCRAM pass-through keys, multi-host lists,
+  non-default load-balance/target-session-options) and invalid ports fail
+  closed; wasm remains no-TLS and rejects SSL-requiring modes.
+- **Validation:** 4 new TLS integration tests (`crates/bin/psql/tests/tls.rs`)
+  cover the sslmode matrix/negatives, CA/hostname/cert/key permissions, full
+  SCRAM-PLUS/channel binding, COPY and URI/env paths; psql passes 123 unit +
+  109 integration tests, clippy reports only pre-existing warnings, security
+  ratchet passes with psql unsafe decreased; pgclient unchanged (113/114 tests
+  pass; the one failure is the pre-existing environment DNS resolution of
+  `no-such-host.invalid`). Linux arm64 fast-profile bundled psql
+  (SHA-256 `2d157d841ce3693d1fb27bf99052d23fc7caef07447e4441c758cc166dfa7a3f`)
+  live-validated in disposable `postgres:18 --network none` containers against
+  both the W168 pgrust 0.4-beta arm64 TLS server (`f1f6ea6c2e`) and official
+  PostgreSQL 18.7: **45/45 checks pass on each**, covering verify-full/verify-ca/
+  require/allow/prefer/disable, direct negotiation, TLSv1.3 bounds,
+  CA/CRL/CRL-dir, cert auth/encrypted key service file/key permissions,
+  SCRAM PLUS/channel binding, wrong CA/hostname/password fails, plaintext
+  rejection/fail-closed modes, and a combined COPY+error+pipeline+describe+
+  `\c` reconnect script. Evidence
+  `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w183-psql-tls/`.
+- **Remaining gaps:** `.pgpass`/`passfile` lookup; interactive `-W` password
+  and encrypted-key prompting (env/service-file only); GSSAPI/SSPI/OAuth and
+  `require_auth`/`requirepeer` enforcement (explicit requests fail closed);
+  multi-host lists/`connect_timeout`/keepalive/`target_session_attrs`
+  behavior; CRL revocation live-negative and `sslkeylogfile` output not
+  live-tested; `\conninfo` lacks libpq's extra TLS detail rows; no x86_64/
+  release artifact build or hosted CI run for this branch (arm64 fast-profile
+  psql only; server artifact reused from W168).
