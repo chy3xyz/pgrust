@@ -1542,3 +1542,63 @@ Details: `docs/production/soak-linux-results.md` (“W133 24h Linux soak
   Still open: fsync/EIO/ENOSPC/power-loss fault injection, multi-node
   partition/fencing/automatic failover, scale soak, x86_64/release,
   scheduled CI wiring, WALGEN repair path.
+
+### Item 6 follow-up W152–W154 (2026-12-23)
+
+- **W152 WALGEN lifecycle + hot-standby/failover drill:** new
+  `scripts/replication/walgen_lifecycle_drill.sh` (`--check`, gates,
+  `--no-promote`, evidence-dir) + 15 offline cases (replication tests now
+  **49**). Live Linux aarch64 Docker `postgres:18` on W149 artifact
+  (`postgres` SHA-256 `7ed600e6...`): 18 stages PASS — 5-table
+  publish/flush/compact; ALTER ADD/DROP/RENAME COLUMN; TRUNCATE and ALTER TYPE
+  relfilenumber changes; VACUUM FULL renumber; 4-round reclaim+DROP; clean and
+  SIGQUIT crash restart (deleted `ddl_t/WALGEN` rebuilt by TABLE_DIR_GEN redo);
+  `pg_waldump` 60 TABLE_DIR_GEN records across 7 dirs; official
+  `pg_basebackup`/`pg_verifybackup` + pgrust hot-standby streaming of DDL/
+  TRUNCATE/ALTER TYPE/VACUUM FULL/create+drop with matching checksums/WALGEN
+  and read-only enforcement; pause/resume; SIGKILL/restart catch-up; four
+  typed WALGEN recovery negatives (corrupt/removed/stale/missing-generation on
+  post-CHECKPOINT recovery copy with primary stopped; unaffected table readable,
+  restore recovers); experimental promotion timeline 1->2 with post-promote
+  WALGEN writes/restart; default gate exit 3 / `--no-promote` exit 0. No Rust
+  change/bug found; still open: fsync/EIO/ENOSPC/power-loss fault injection,
+  multi-node partition/fencing/auto-failover, scale/soak, x86_64/release, CI
+  wiring, WALGEN repair path.
+- **W153 full-feature extension PITR on W149+ WALGEN tree + workflow:** built
+  fresh current `main_main/full` Linux arm64 artifact (`postgres` SHA-256
+  `4818f186...`, all six binaries, 48 extension controls, 96 s); live Docker
+  `postgres:18 --network none`: `self-pitr --experimental-pgrust-pitr
+  --require-library-extensions` PASS 4/0/0 (53 s) with pgcrypto 1.4/hstore
+  1.8/uuid-ossp 1.1 extensions=3 + 12 verify-SQL + intagg/LO/long-tx/
+  tablespace/timeline/columnar/by-reference; default gate PASS_WITH_SKIPS
+  3/0/1 (exit 3), dry-run DRY_RUN 1/0/3, require-without-experimental exit 2,
+  full smoke PASS 11/0/0, offline 79/79; `.github/workflows/experimental-live-drills.yml`
+  build-artifact now builds six binaries with `main_main/full`, checks extension
+  controls, self-pitr requires library extensions, and `experimental_report.py`
+  fails closed on skipped extension coverage; WALGEN stamps present in
+  source/basebackups and recovered by columnar PITR; no Rust change needed.
+- **W154 pg_checksums WALGEN record binding:** `--check --wal-dir` decodes
+  `RM_SMGR_ID` info `0x80` (`XLOG_SMGR_TABLE_DIR_GEN`: 12B locator + 32B
+  `WalGen`) and binds each live table's WAL generation chain to live WALGEN
+  entries, CURRENT/held manifest generations/publishers/prev_gen/
+  MANIFEST_RESERVED_WALGEN and newest WAL gen/base/publisher; detects malformed
+  records, missing/stale/tampered/corrupt WALGEN, WAL ahead/behind, base/
+  publisher mismatch, missing intermediate generation, duplicate conflicts,
+  held-manifest stamp divergence; legacy unstamped dirs allowed, absent locator
+  records ignored; fixed recycled/stale-page zero-tail scan; 47 CLI + 13 unit
+  tests; live W149 artifact 14 TABLE_DIR_GEN final 1..14 bound (missing 0/bad
+  0, PGDATA unchanged), missing/stale/tampered/corrupt and WAL ahead/behind
+  negatives exit 1; enable/disable reject/unchanged.
+- **W139 clean 24h soak intermediate:** container `w139-soak-24h-clean` Up 3h
+  at 01:56Z; checkpoint elapsed 10500s/343 rows: `mb_per_conn=0.9751`, 0
+  errors/timeouts/cancels/sampler/server errors, but `pass=false` due slope
+  +43.3 MB/h (R² 0.24) exceeding unchanged 1.0 MB/h threshold; expected
+  completion 2026-12-23T23:02Z; `w139-soak-clean` worktree retained for mount.
+- **Local final verify on adac8d3110:** lanes `proofs-manifest`,
+  `workspace-hygiene`, `script-lint`, `script-dry-runs`, `security-ratchet`,
+  `doc-paths`, `gaps` all rc=0; tests `pg_checksums_cli` 47 CLI (13 unit),
+  `pgrc_am` 223/6 ignored, `pgrc_wal` 22, replication offline 49, PITR offline
+  79, soak 101 all pass. Hosted Actions still disabled (`HTTP 422 Actions has
+  been disabled for this repository`); last green hosted evidence remains
+  3728868c12 (CI 51198664451, QG 51198760908, Wasm 51198766958, Release
+  dry-run 51198755039) and experimental-live-drills 51173102611.
