@@ -95,7 +95,11 @@ preserving acked rows/checksum with copied sync names cleared. Live trust,
 TLS/SCRAM+cert-rotation and stop-policy runs PASS (65 offline tests;
 16/18/12 steps); no Rust bug found. W163 added the gated single-host
 quorum+fencing coordinator characterization (`ha_quorum_drill.sh`; localhost
-TCP witness simulation, not consensus/production HA). W167 added the gated
+TCP witness simulation, not consensus/production HA). W170 added the gated
+automatic failover state machine characterization
+(`ha_auto_failover_drill.sh`; bounded STABLE->SUSPECT->FENCING->PROMOTING->
+REJOIN with local process-stop fencing only, not production HA/STONITH).
+W167 added the gated
 real-kernel network-partition drill (`network_partition_drill.sh
 --experimental-netns-partition`; Linux network namespaces + veth + `tc netem`
 delay + `iptables` DROP in a privileged disposable container; single-host
@@ -602,6 +606,51 @@ standby with new sync rows. Report validation fails closed via
 `scripts/ci/experimental_report.py ha-quorum`. There is **no** real multi-host
 network/quorum/consensus, STONITH/hardware fencing, automatic failover/fencing,
 multi-host latency, power-loss test, or production SLA/RTO claim; keep
+promotion gated and native PostgreSQL 18 as the source of truth.
+
+Experimental automatic failover state machine characterization (disposable,
+opt-in, separate gated script; NOT production HA/failure-detector/consensus/
+STONITH/fencing evidence):
+
+```bash
+# Live requires --experimental-ha-auto-failover (without it exit 3 GATED, no
+# temp dirs). Reuses a pgrust artifact + official PG18 tools; bounded options
+# default lease-ms=3000 renew-ms=300 failure-timeout-ms=1000 timeout=60.
+scripts/replication/ha_auto_failover_drill.sh --experimental-ha-auto-failover \
+  --pg-bin "$PG_BIN" --pgrust-bin "$PGRUST_BIN_DIR" \
+  --pgrust-share-dir "$PGRUST_PGSHAREDIR" \
+  --primary-port 55502 --standby-port 55503 --proxy-port 55506 \
+  --witness1-port 55511 --witness2-port 55512 --witness3-port 55513 \
+  --work-dir /tmp --report /tmp/pgrust-ha-auto-failover-report.json
+
+# Validate tools/ports/bounds/plan only, or test the default gate:
+scripts/replication/ha_auto_failover_drill.sh --check ...
+scripts/replication/ha_auto_failover_drill.sh ...   # exits 3 GATED
+```
+
+`ha_auto_failover_drill.sh` + `quorum_witness.pl` exercise a **bounded
+single-host state machine** `STABLE -> SUSPECT -> FENCING -> PROMOTING ->
+REJOIN` (terminal refusal `REFUSED`) around a disposable pgrust sync pair:
+majority lease epoch 1 + renewal loop; negative B witness minority + proxy
+partition -> renewal loses majority, bounded SyncRep row canceled locally
+(no sync ack), coordinator refuses promotion at quorum check with
+`NO_MAJORITY` (no fence/promote, standby in recovery, timeline unchanged) and
+stale epoch 1 refused `STALE_EPOCH`; negative C with majority reachable but
+injected fence-command confirmation failure -> `FENCE_UNCONFIRMED` refusal
+(no promote, no dual-write); positive A with SIGSTOP old primary + expired
+lease + partitioned replication -> bounded probe failure, failure window,
+epoch 2 majority 3/3, **automatic local process-stop fence only**
+(`fencing_kind=local_process_stop`: SIGCONT+SIGKILL old-primary tree,
+confirmation via empty process table + rejected write probe) **before**
+`pg_promote`, timeline 1 -> 2, acked rows preserved, local-only row 902
+absent, copied sync names cleared, post-promotion row, no dual-writable
+rows; then rebuild/rejoin via official `pg_basebackup` + `pg_verifybackup`
+async -> sync with new sync rows/checksums. Report validation is fail-closed
+via `scripts/ci/experimental_report.py ha-auto-failover`. There is **no**
+multi-host quorum/network model, consensus, STONITH/hardware/remote fencing,
+storage-level lease fencing, production failure detector, autonomous
+reconciliation, SLA/RTO/RPO guarantee, or auto-failover production support;
+lab RTO/RPO numbers are single-host disposable observations only. Keep
 promotion gated and native PostgreSQL 18 as the source of truth.
 
 Experimental real kernel network-namespace/netem/iptables partition drill

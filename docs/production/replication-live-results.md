@@ -1834,6 +1834,94 @@ hosted-drill dispatch (new `netns-partition` workflow job locally validated
 with actionlint only; hosted Actions run pending). pgrust promotion remains
 gated/experimental; native PostgreSQL 18 remains the source of truth.
 
+### W170 experimental automatic failover state machine characterization (2026-12-23)
+
+- `scripts/replication/ha_auto_failover_drill.sh`: gated
+  `--experimental-ha-auto-failover` (default exit 3, no temp dirs), `--check`/
+  `--dry-run`, bounded `--lease-ms`/`--renew-ms`/`--failure-timeout-ms`/
+  `--timeout`, `--report`, reuse of W140 pgrust artifact + official PG18 tools
+  in disposable `postgres:18 --network none`. Models a bounded automatic state
+  machine `STABLE -> SUSPECT -> FENCING -> PROMOTING -> REJOIN` (terminal
+  refusal `REFUSED`) with 3 localhost Perl TCP witnesses
+  (`scripts/replication/quorum_witness.pl`), majority lease epoch + renewal
+  loop, bounded probes (primary SQL timeout, old-primary process table, lease
+  renewal majority/expiry, sync standby state), and **local process-stop
+  fencing only** (`fencing_kind=local_process_stop`: SIGCONT+SIGKILL old
+  primary process tree with process-table + write-probe confirmation).
+- Negative B (witness minority 1/3 + proxy-dropped primary partition): renewal
+  refused `NO_MAJORITY`; bounded SyncRep row 902 canceled without sync ack
+  (local-only); coordinator enters `SUSPECT`, waits failure timeout, epoch 2
+  standby grant gets 1/3 -> `REFUSED` at quorum check with `NO_MAJORITY`, no
+  fence, no `pg_promote`, standby stays in recovery, timeline unchanged.
+  Restarted witnesses refuse stale epoch 1 by 3/3 (`STALE_EPOCH`).
+- Negative C (ambiguous fence confirmation / fence-command failure shim, old
+  primary alive, majority reachable, lease expired): coordinator gets epoch 2
+  majority 3/3 then enters `FENCING`; injected local fence failure yields
+  `REFUSED` with `FENCE_UNCONFIRMED`, no promotion attempted, standby in
+  recovery, timeline unchanged, no dual-writable rows.
+- Positive A (SIGSTOP old primary + expired lease + partitioned replication,
+  majority witnesses reachable + sync standby): bounded SQL failure detected
+  (`failed_rc=2`), failure window 1000 ms re-confirmed, epoch 2 majority 3/3,
+  automatic local process-stop fence confirmed (2 -> 0 processes, post-fence
+  probe `connection_failed_rc=2`) **before** `pg_promote(true, 90)` returned
+  `t`, timeline 1 -> 2, acked rows `900,901` checksum
+  `2:850c772cd103294627846cf1521af5f9` preserved, local-only row 902 absent,
+  copied `synchronous_standby_names='s1'` cleared, post-promotion row 904,
+  post-promotion old-primary write probe rejected, no dual-writable accepted
+  rows. Lab failure-injected-to-promotion-complete latency 3634 ms (single-host
+  disposable observation only, not an SLA). Rejoin wipes the dead old primary,
+  rebuilds from the promoted node via official `pg_basebackup` +
+  `pg_verifybackup`, attaches async then sync (`received_tli=2`, local-only row
+  902 excluded, acked checksum matched, full checksum
+  `4:026463d53ad1d1f98bf57bfae846c497`), replicates new sync rows
+  `910,911,912` checksum `3:746c7b644154d539b00e6e8d17e1ce13`, final checksum
+  `7:7d804ec50ad782e8721b8baf388e03ff` matched. Report flags
+  `experimental_ha_auto_failover=true`, `production_supported=false`,
+  `automatic_failover=true` (positive path exercised),
+  `automatic_fencing=true` only for `fencing_kind=local_process_stop`,
+  `consensus_simulation=true`, `stonith_proof=false`,
+  `production_fencing=false`.
+- `scripts/ci/experimental_report.py ha-auto-failover`: fail-closed validator
+  requiring the exact flags/gate/bounded config, state machine states and
+  per-scenario transition order/reasons, positive fence-confirmed-before-
+  promotion, both negative refusals (`NO_MAJORITY`, `FENCE_UNCONFIRMED`),
+  stale-epoch refusal, healthy/minority leases/votes, fence confirmation +
+  protections, acked/local-only/blocked-sync invariants, rejoin checksums and
+  bounded lab RTO/RPO; rejects production/consensus/STONITH claim tampering.
+  `scripts/replication/test_ha_auto_failover_report.py`: 17 Python report
+  tests. `scripts/replication/test_replication_drills.sh` adds 11 offline
+  cases (help, check dry-run no temp artifacts, experimental check flags,
+  default exit-3 gate, port 5432/duplicates, lease/renew/failure-timeout
+  bounds and renew<=lease, missing pgrust binary). Offline: **97 passed** on
+  host, **96 passed** in `postgres:18` (Python report case skipped without
+  python3). Static local validation updated in `scripts/ci/verify-all.sh`
+  (`script-dry-runs` runs the new Python report tests) and the gated
+  `ha_auto_failover` dispatch input/job in
+  `.github/workflows/experimental-live-drills.yml` (actionlint PASS; hosted
+  dispatch pending).
+- Live validation in `postgres:18 --network none` on reused W140 Linux arm64
+  artifact (`bin/postgres` SHA-256
+  `6c3e8077fe7f5a5dba000f1b99c91467a40e12e25a6ac102dadc09e2f63094c7`,
+  official PG18.7 tools): live drill PASS exit 0 (7 steps, 14 s);
+  `experimental_report.py ha-auto-failover` PASS; 14 live-report tamper
+  mutations all rejected exit 1. Evidence:
+  `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w170-ha-auto-failover/`
+  (`evidence/ha-auto-failover.json`, `logs/live-run.log`,
+  `logs/offline-tests*.log`, `logs/python-report-tests.log`,
+  `logs/experimental-report.log`, `logs/tamper-tests.log`, `logs/run/`).
+  No pgrust Rust bug/fix found.
+
+**Remaining gaps after W170.** Still single-host disposable localhost witness
+simulation + local process-stop fencing only: **not** production HA, not
+Byzantine/Raft/Paxos consensus, not STONITH/hardware/platform fencing, no
+remote power/network/IO fencing, no storage-level lease enforcement against a
+stale writer, no multi-host partitions/asymmetric links/clock skew, no
+production failure detector or guaranteed bounds, no autonomous continuous
+reconciliation/automatic rejoin, no true power-loss/fsync faults, no hours/
+24–72h soak, no x86_64/release or hosted workflow dispatch. Lab RTO/RPO are
+disposable observations only, not guarantees. Promotion remains
+gated/experimental; native PostgreSQL 18 remains the source of truth.
+
 ## Related documents
 
 - `docs/runbooks/replication-failover.md`

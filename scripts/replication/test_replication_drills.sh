@@ -17,6 +17,7 @@ SPLITBRAIN="$SCRIPT_DIR/ha_splitbrain_drill.sh"
 SYNCREP="$SCRIPT_DIR/sync_replication_drill.sh"
 WALGEN="$SCRIPT_DIR/walgen_lifecycle_drill.sh"
 HAQUORUM="$SCRIPT_DIR/ha_quorum_drill.sh"
+HA_AUTO_FAILOVER="$SCRIPT_DIR/ha_auto_failover_drill.sh"
 NETNS_DRILL="$SCRIPT_DIR/network_partition_drill.sh"
 NETNS_REPORT_TEST="$SCRIPT_DIR/test_netns_partition_report.py"
 WITNESS="$SCRIPT_DIR/quorum_witness.pl"
@@ -62,6 +63,10 @@ if [ ! -f "$HAQUORUM" ]; then
     printf '%s: error: missing script: %s\n' "$SCRIPT_NAME" "$HAQUORUM" >&2
     exit 1
 fi
+if [ ! -f "$HA_AUTO_FAILOVER" ]; then
+    printf '%s: error: missing script: %s\n' "$SCRIPT_NAME" "$HA_AUTO_FAILOVER" >&2
+    exit 1
+fi
 if [ ! -f "$NETNS_DRILL" ]; then
     printf '%s: error: missing script: %s\n' "$SCRIPT_NAME" "$NETNS_DRILL" >&2
     exit 1
@@ -87,6 +92,9 @@ unset ARTIFACT_DIR ART WALGEN_WORK_DIR WALGEN_EVIDENCE_DIR WALGEN_PRIMARY_PORT
 unset WALGEN_STANDBY_PORT WALGEN_ITERATIONS WALGEN_TIMEOUT
 unset HAQ_WORK_DIR HAQ_REPORT_FILE HAQ_TIMEOUT HAQ_PRIMARY_PORT
 unset HAQ_STANDBY_PORT HAQ_PROXY_PORT HAQ_WITNESS1_PORT HAQ_WITNESS2_PORT HAQ_WITNESS3_PORT
+unset HAAF_WORK_DIR HAAF_REPORT_FILE HAAF_TIMEOUT HAAF_LEASE_MS HAAF_RENEW_MS
+unset HAAF_FAILURE_TIMEOUT_MS HAAF_PRIMARY_PORT HAAF_STANDBY_PORT HAAF_PROXY_PORT
+unset HAAF_WITNESS1_PORT HAAF_WITNESS2_PORT HAAF_WITNESS3_PORT
 unset NETNS_WORK_DIR NETNS_REPORT_FILE NETNS_TIMEOUT NETNS_PRIMARY_PORT NETNS_STANDBY_PORT
 unset NETNS_DELAY_MS NETNS_COMMITS NETNS_BLOCK_HOLD_MS NETNS_PRIMARY_IP NETNS_STANDBY_IP
 unset NETNS_TOOLS_DIR NETNS_PG_USER
@@ -827,6 +835,132 @@ if run_expect 2 "ha_quorum bad timeout rejected" bash "$HAQUORUM" --check \
     ok "ha_quorum_drill validates --timeout bounds"
 else
     not_ok "ha_quorum_drill --timeout validation"
+fi
+
+# --- ha_auto_failover_drill.sh ---------------------------------------------
+
+if run_expect 0 "ha_auto_failover --help" bash "$HA_AUTO_FAILOVER" --help \
+    && grep -q -- '--experimental-ha-auto-failover' "$OUT" \
+    && grep -q -- '--lease-ms' "$OUT" \
+    && grep -q -- '--renew-ms' "$OUT" \
+    && grep -q -- '--failure-timeout-ms' "$OUT" \
+    && grep -q -- '--check' "$OUT" \
+    && grep -q 'STABLE -> SUSPECT -> FENCING' "$OUT" \
+    && grep -q 'fencing_kind=local_process_stop' "$OUT" \
+    && grep -q 'NOT production HA/failure-detector/consensus/STONITH' "$OUT"; then
+    ok "ha_auto_failover_drill --help documents gate, state machine, fencing scope and bounded options"
+else
+    not_ok "ha_auto_failover_drill --help"
+fi
+
+BEFORE_HAAF_CHECK=$(find "$WORK" -mindepth 1 | wc -l | tr -d ' ')
+if run_expect 0 "ha_auto_failover --check" bash "$HA_AUTO_FAILOVER" --check \
+    --pg-bin "$PG_BIN" --pgrust-bin "$PGRUST_BIN" --pgrust-share-dir "$PGRUST_BIN/share" \
+    --primary-port 55662 --standby-port 55663 --proxy-port 55664 \
+    --witness1-port 55665 --witness2-port 55666 --witness3-port 55667 \
+    --work-dir "$WORK" \
+    && grep -q 'ha_auto_failover_drill: check OK' "$OUT" \
+    && grep -q 'ports: primary=55662 standby=55663 proxy=55664 witness1=55665 witness2=55666 witness3=55667' "$OUT" \
+    && grep -q 'state-machine: states=STABLE,SUSPECT,FENCING,PROMOTING,REJOIN terminal_refusal=REFUSED' "$OUT" \
+    && grep -q 'lease_ms=3000 renew_ms=300' "$OUT" \
+    && grep -q 'fence: policy=automatic-local-process-stop kind=local_process_stop before_promotion=1 stonith=0 production_fencing=0' "$OUT" \
+    && grep -q 'experimental_ha_auto_failover=0 (live requires --experimental-ha-auto-failover)' "$OUT"; then
+    AFTER_HAAF_CHECK=$(find "$WORK" -mindepth 1 | wc -l | tr -d ' ')
+    if [ "$BEFORE_HAAF_CHECK" = "$AFTER_HAAF_CHECK" ]; then
+        ok "ha_auto_failover_drill --check validates stubs/ports/state machine and creates no temp artifacts"
+    else
+        not_ok "ha_auto_failover_drill --check created temp artifacts"
+    fi
+else
+    not_ok "ha_auto_failover_drill --check" "$(cat "$ERR")"
+fi
+
+if run_expect 0 "ha_auto_failover --check --experimental" bash "$HA_AUTO_FAILOVER" --check \
+    --pg-bin "$PG_BIN" --pgrust-bin "$PGRUST_BIN" --pgrust-share-dir "$PGRUST_BIN/share" \
+    --experimental-ha-auto-failover --lease-ms 4000 --renew-ms 250 \
+    --failure-timeout-ms 500 --work-dir "$WORK" \
+    && grep -q 'experimental_ha_auto_failover=1 (live drill enabled; production_supported=false; automatic_failover=true; automatic_fencing=true; fencing_kind=local_process_stop)' "$OUT" \
+    && grep -q 'lease_ms=4000 renew_ms=250' "$OUT" \
+    && grep -q 'bounded_failure_timeout_ms=500' "$OUT"; then
+    ok "ha_auto_failover_drill --check reports experimental gate + bounded local-process-stop flags only"
+else
+    not_ok "ha_auto_failover_drill --check --experimental-ha-auto-failover" "$(cat "$ERR")"
+fi
+
+BEFORE_HAAF_GATE=$(find "$WORK" -mindepth 1 | wc -l | tr -d ' ')
+if run_expect 3 "ha_auto_failover default gate" bash "$HA_AUTO_FAILOVER" \
+    --pg-bin "$PG_BIN" --pgrust-bin "$PGRUST_BIN" --pgrust-share-dir "$PGRUST_BIN/share" \
+    --work-dir "$WORK" && grep -q 'GATED' "$ERR"; then
+    AFTER_HAAF_GATE=$(find "$WORK" -mindepth 1 | wc -l | tr -d ' ')
+    if [ "$BEFORE_HAAF_GATE" = "$AFTER_HAAF_GATE" ]; then
+        ok "ha_auto_failover_drill live run without --experimental-ha-auto-failover exits 3 and creates no temp dirs"
+    else
+        not_ok "ha_auto_failover_drill gated run created temp artifacts"
+    fi
+else
+    not_ok "ha_auto_failover_drill default gate"
+fi
+
+if run_expect 2 "ha_auto_failover 5432 rejected" bash "$HA_AUTO_FAILOVER" --check \
+    --pg-bin "$PG_BIN" --pgrust-bin "$PGRUST_BIN" --pgrust-share-dir "$PGRUST_BIN/share" \
+    --witness3-port 5432 --work-dir "$WORK" \
+    && grep -q 'witness3 port 5432 is refused' "$ERR"; then
+    ok "ha_auto_failover_drill refuses reserved port 5432"
+else
+    not_ok "ha_auto_failover_drill 5432 rejection"
+fi
+
+if run_expect 2 "ha_auto_failover duplicate ports rejected" bash "$HA_AUTO_FAILOVER" --check \
+    --pg-bin "$PG_BIN" --pgrust-bin "$PGRUST_BIN" --pgrust-share-dir "$PGRUST_BIN/share" \
+    --primary-port 55672 --standby-port 55672 --work-dir "$WORK" \
+    && grep -q 'must all be distinct' "$ERR"; then
+    ok "ha_auto_failover_drill rejects duplicate primary/standby ports"
+else
+    not_ok "ha_auto_failover_drill duplicate port rejection"
+fi
+
+if run_expect 2 "ha_auto_failover bad lease-ms rejected" bash "$HA_AUTO_FAILOVER" --check \
+    --pg-bin "$PG_BIN" --pgrust-bin "$PGRUST_BIN" --pgrust-share-dir "$PGRUST_BIN/share" \
+    --lease-ms 100 --work-dir "$WORK" \
+    && grep -q -- '--lease-ms must be between 500 and 60000' "$ERR"; then
+    ok "ha_auto_failover_drill validates --lease-ms bounds"
+else
+    not_ok "ha_auto_failover_drill --lease-ms validation"
+fi
+
+if run_expect 2 "ha_auto_failover bad renew-ms rejected" bash "$HA_AUTO_FAILOVER" --check \
+    --pg-bin "$PG_BIN" --pgrust-bin "$PGRUST_BIN" --pgrust-share-dir "$PGRUST_BIN/share" \
+    --renew-ms 10 --work-dir "$WORK" \
+    && grep -q -- '--renew-ms must be between 50 and 10000' "$ERR"; then
+    ok "ha_auto_failover_drill validates --renew-ms bounds"
+else
+    not_ok "ha_auto_failover_drill --renew-ms validation"
+fi
+
+if run_expect 2 "ha_auto_failover bad failure-timeout rejected" bash "$HA_AUTO_FAILOVER" --check \
+    --pg-bin "$PG_BIN" --pgrust-bin "$PGRUST_BIN" --pgrust-share-dir "$PGRUST_BIN/share" \
+    --failure-timeout-ms 1 --work-dir "$WORK" \
+    && grep -q -- '--failure-timeout-ms must be between 100 and 30000' "$ERR"; then
+    ok "ha_auto_failover_drill validates --failure-timeout-ms bounds"
+else
+    not_ok "ha_auto_failover_drill --failure-timeout-ms validation"
+fi
+
+if run_expect 2 "ha_auto_failover renew > lease rejected" bash "$HA_AUTO_FAILOVER" --check \
+    --pg-bin "$PG_BIN" --pgrust-bin "$PGRUST_BIN" --pgrust-share-dir "$PGRUST_BIN/share" \
+    --lease-ms 500 --renew-ms 1000 --work-dir "$WORK" \
+    && grep -q -- '--renew-ms (1000) must be <= --lease-ms (500)' "$ERR"; then
+    ok "ha_auto_failover_drill rejects renew interval greater than lease TTL"
+else
+    not_ok "ha_auto_failover_drill renew/lease relation validation"
+fi
+
+if run_expect 2 "ha_auto_failover missing pgrust binary rejected" bash "$HA_AUTO_FAILOVER" --check \
+    --pg-bin "$PG_BIN" --pgrust-bin "$TMPROOT/no-such-pgrust-bin" --work-dir "$WORK" \
+    && grep -q 'pgrust postgres binary not found or not executable' "$ERR"; then
+    ok "ha_auto_failover_drill refuses missing pgrust artifact binaries"
+else
+    not_ok "ha_auto_failover_drill missing pgrust binary validation"
 fi
 
 # --- ha_splitbrain_drill.sh -------------------------------------------------

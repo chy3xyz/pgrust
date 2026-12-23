@@ -33,6 +33,16 @@ name: Experimental live pgrust drills
 #     gated semantics and fail-closed report validation via
 #     scripts/ci/experimental_report.py ha-quorum; not production HA/consensus
 #     evidence and no multi-host/STONITH claim
+#   - ha-auto-failover: experimental disposable single-host automatic failover
+#     state machine characterization (scripts/replication/ha_auto_failover_drill.sh
+#     --experimental-ha-auto-failover; W170): bounded STABLE->SUSPECT->FENCING->
+#     PROMOTING->REJOIN with localhost 3-witness quorum lease+renewal loop,
+#     automatic local process-stop fencing ONLY (fencing_kind=local_process_stop,
+#     not STONITH/production fencing), NO_MAJORITY/stale-epoch/FENCE_UNCONFIRMED
+#     refusals, fence-confirmed-before-promote timeline 1->2, acked-row preserve/
+#     local-only exclude, rebuild/rejoin; fail-closed validation via
+#     scripts/ci/experimental_report.py ha-auto-failover; single-host lab only,
+#     not production HA/failure-detector/consensus evidence
 #   - netns-partition: experimental real kernel Linux network-namespace drill
 #     (scripts/replication/network_partition_drill.sh
 #     --experimental-netns-partition; W167) in a privileged disposable
@@ -105,6 +115,11 @@ on:
         required: false
         default: true
         type: boolean
+      ha_auto_failover:
+        description: "Run the experimental single-host automatic failover state machine drill (local process-stop fencing only, gated)"
+        required: false
+        default: true
+        type: boolean
       netns_partition:
         description: "Run the experimental real netns/veth/netem/iptables network-partition drill (privileged disposable container, gated)"
         required: false
@@ -156,11 +171,13 @@ jobs:
           bash -n scripts/replication/ha_splitbrain_drill.sh
           bash -n scripts/replication/sync_replication_drill.sh
           bash -n scripts/replication/ha_quorum_drill.sh
+          bash -n scripts/replication/ha_auto_failover_drill.sh
           bash -n scripts/replication/network_partition_drill.sh
           perl -c scripts/replication/quorum_witness.pl
           bash -n scripts/replication/test_replication_drills.sh
           python3 scripts/replication/test_ha_quorum_report.py
           python3 scripts/replication/test_netns_partition_report.py
+          python3 scripts/replication/test_ha_auto_failover_report.py
           bash -n scripts/ops/walgen_fault_repair_drill.sh
           bash -n scripts/ops/test_walgen_fault_repair_drill.sh
           bash -n scripts/ops/test_walgen_fault_shim.sh
@@ -1255,6 +1272,135 @@ jobs:
         with:
           name: experimental-ha-quorum-report
           path: ${{ runner.temp }}/ha-quorum-out
+          if-no-files-found: warn
+          retention-days: 30
+
+  ha-auto-failover:
+    name: experimental automatic failover state machine characterization (postgres:18, local process-stop fencing only, experimental)
+    needs: build-artifact
+    if: ${{ github.event_name != 'workflow_dispatch' || inputs.ha_auto_failover }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: pgrust-fast-profile-experimental
+          path: ${{ runner.temp }}/pgrust-artifact
+
+      - name: Prepare artifact permissions and disposable output directories
+        shell: bash
+        run: |
+          set -euo pipefail
+          art="$RUNNER_TEMP/pgrust-artifact"
+          out="$RUNNER_TEMP/ha-auto-failover-out"
+          for bin in postgres initdb; do
+            test -f "$art/$bin"
+            chmod a+rx "$art/$bin"
+          done
+          test -f "$art/share/postgres.bki"
+          chmod -R a+rX "$art"
+          rm -rf "$out"
+          mkdir -p "$out/work" "$out/logs"
+          chmod 0777 "$out" "$out/work"
+          docker pull postgres:18
+
+      - name: Run gated ha-auto-failover state machine drill (single-host witnesses + local process-stop fence)
+        shell: bash
+        run: |
+          set -euo pipefail
+          art="$RUNNER_TEMP/pgrust-artifact"
+          out="$RUNNER_TEMP/ha-auto-failover-out"
+          rm -rf "$out/work"
+          mkdir -p "$out/work"
+          chmod 0777 "$out/work"
+          set +e
+          docker run --rm -i \
+            --user postgres \
+            --network none \
+            --tmpfs /tmp:rw,exec,nosuid,nodev,size=2g \
+            -e HOME=/tmp \
+            -e TMPDIR=/tmp \
+            -v "$GITHUB_WORKSPACE:/repo:ro" \
+            -v "$art:/art:ro" \
+            -v "$out:/out:rw" \
+            -w /repo \
+            postgres:18 bash -s >"$out/ha-auto-failover.log" 2>&1 <<'CONTAINER'
+          bash /repo/scripts/replication/ha_auto_failover_drill.sh \
+            --experimental-ha-auto-failover \
+            --pg-bin /usr/lib/postgresql/18/bin \
+            --pgrust-bin /art \
+            --pgrust-share-dir /art/share \
+            --primary-port 55502 \
+            --standby-port 55503 \
+            --proxy-port 55506 \
+            --witness1-port 55511 \
+            --witness2-port 55512 \
+            --witness3-port 55513 \
+            --work-dir /out/work \
+            --report /out/ha-auto-failover.json \
+            --timeout 90 \
+            --keep
+          rc=$?
+          if [ -d /out/work ]; then
+            mkdir -p /out/logs
+            while IFS= read -r -d '' f; do
+              cp "$f" "/out/logs/auto-failover-$(basename "$f")"
+            done < <(find /out/work -type f -name '*.log' -print0)
+            rm -rf /out/work
+          fi
+          chmod 0755 /out/logs 2>/dev/null || true
+          chmod 0644 /out/logs/* /out/*.json 2>/dev/null || true
+          exit "$rc"
+          CONTAINER
+          rc=$?
+          set -e
+          cat "$out/ha-auto-failover.log"
+          if [ "$rc" -ne 0 ]; then
+            echo "::error title=Experimental ha-auto-failover drill failed::ha_auto_failover_drill.sh exited $rc"
+            exit "$rc"
+          fi
+          test -f "$out/ha-auto-failover.json"
+          python3 scripts/ci/experimental_report.py ha-auto-failover \
+            "$out/ha-auto-failover.json" | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Validate auto-failover report tamper rejection and offline report tests (experimental)
+        shell: bash
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/ha-auto-failover-out"
+          python3 scripts/replication/test_ha_auto_failover_report.py
+          python3 - "$out/ha-auto-failover.json" <<'PY'
+          import copy, json, subprocess, sys, tempfile
+          report_path = sys.argv[1]
+          with open(report_path, encoding="utf-8") as handle:
+              report = json.load(handle)
+          assert report.get("drill") == "ha_auto_failover"
+          tampered = copy.deepcopy(report)
+          tampered["production_supported"] = True
+          tampered["stonith_proof"] = True
+          tampered["production_fencing"] = True
+          tampered["fencing_kind"] = "stonith"
+          with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as handle:
+              json.dump(tampered, handle)
+              bad_path = handle.name
+          proc = subprocess.run(
+              [sys.executable, "scripts/ci/experimental_report.py",
+               "ha-auto-failover", bad_path],
+              stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+          assert proc.returncode == 1, (proc.returncode, proc.stderr)
+          print("### HA auto-failover report fail-closed validation (EXPERIMENTAL — not production evidence)")
+          print("")
+          print("- Tampered report (production_supported/stonith_proof/production_fencing/fencing_kind=stonith) correctly rejected with exit 1.")
+          PY
+
+      - name: Upload ha-auto-failover experimental reports and logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: experimental-ha-auto-failover-report
+          path: ${{ runner.temp }}/ha-auto-failover-out
           if-no-files-found: warn
           retention-days: 30
 
