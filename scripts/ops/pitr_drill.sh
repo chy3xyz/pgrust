@@ -81,6 +81,9 @@ EXPECT_CHECKSUMS=()
 EXPECT_CHECKSUM_COUNT=0
 VERIFY_SQLS=()
 VERIFY_SQL_COUNT=0
+VERIFY_EXTENSIONS=()
+VERIFY_EXTENSION_VERSIONS=()
+VERIFY_EXTENSION_COUNT=0
 
 RUN_DIR=""
 DATA_DIR=""
@@ -125,6 +128,10 @@ Required:
                           timeline history file(s) in its pg_wal directory.
   --verify-sql SQL        Repeatable. SQL returning a single truthy scalar
                           (t/true/1/ok/yes) run against the recovered cluster.
+  --verify-extension NAME[=VERSION]
+                          Repeatable. Assert the recovered cluster has the named
+                          extension installed (optionally at VERSION), e.g.
+                          --verify-extension pgcrypto=1.4.
   --table TABLE           Repeatable. Table to verify in the recovered cluster
                           (with optional --expect-rows/--expect-checksum).
   --expect-rows T=N       Assert TABLE has N rows.
@@ -397,6 +404,35 @@ add_verify_sql() {
     fi
     VERIFY_SQLS[VERIFY_SQL_COUNT]=$1
     VERIFY_SQL_COUNT=$((VERIFY_SQL_COUNT + 1))
+}
+
+add_verify_extension() {
+    local spec=$1 name version
+    if [ -z "$spec" ]; then
+        usage_error "--verify-extension requires a non-empty extension name"
+    fi
+    case "$spec" in
+        *=*)
+            name=${spec%%=*}
+            version=${spec#*=}
+            if [ -z "$version" ]; then
+                usage_error "invalid --verify-extension version: empty version in '$spec'"
+            fi
+            ;;
+        *)
+            name=$spec
+            version=""
+            ;;
+    esac
+    if [[ ! "$name" =~ ^[A-Za-z_][A-Za-z0-9_-]*$ ]]; then
+        usage_error "invalid --verify-extension name '$name' (expected extension name, optional =VERSION)"
+    fi
+    if [ -n "$version" ] && [[ ! "$version" =~ ^[A-Za-z0-9._-]+$ ]]; then
+        usage_error "invalid --verify-extension version '$version' for '$name'"
+    fi
+    VERIFY_EXTENSIONS[VERIFY_EXTENSION_COUNT]=$name
+    VERIFY_EXTENSION_VERSIONS[VERIFY_EXTENSION_COUNT]=$version
+    VERIFY_EXTENSION_COUNT=$((VERIFY_EXTENSION_COUNT + 1))
 }
 
 add_after_backup_sql() {
@@ -706,6 +742,15 @@ while [ $# -gt 0 ]; do
             ;;
         --verify-sql=*)
             add_verify_sql "${1#*=}"
+            shift
+            ;;
+        --verify-extension)
+            need_value "$1" "$#"
+            add_verify_extension "$2"
+            shift 2
+            ;;
+        --verify-extension=*)
+            add_verify_extension "${1#*=}"
             shift
             ;;
         --after-backup-sql)
@@ -1270,6 +1315,17 @@ if [ "$DRY_RUN" -eq 1 ]; then
         i=0
         while [ "$i" -lt "$SOURCE_GUC_COUNT" ]; do
             info "dry-run: would set source session GUC ${SOURCE_GUCS[$i]}"
+            i=$((i + 1))
+        done
+    fi
+    if [ "$VERIFY_EXTENSION_COUNT" -gt 0 ]; then
+        i=0
+        while [ "$i" -lt "$VERIFY_EXTENSION_COUNT" ]; do
+            if [ -n "${VERIFY_EXTENSION_VERSIONS[$i]}" ]; then
+                info "dry-run: would verify extension ${VERIFY_EXTENSIONS[$i]}=${VERIFY_EXTENSION_VERSIONS[$i]}"
+            else
+                info "dry-run: would verify extension ${VERIFY_EXTENSIONS[$i]}"
+            fi
             i=$((i + 1))
         done
     fi
@@ -2007,6 +2063,28 @@ while [ "$i" -lt "$VERIFY_SQL_COUNT" ]; do
     i=$((i + 1))
 done
 
+i=0
+while [ "$i" -lt "$VERIFY_EXTENSION_COUNT" ]; do
+    ext=${VERIFY_EXTENSIONS[$i]}
+    want_version=${VERIFY_EXTENSION_VERSIONS[$i]}
+    if ! ext_out=$(psql_recovered -At -c "SELECT extversion FROM pg_extension WHERE extname = '$ext'" 2>/dev/null); then
+        die "extension verification failed: cannot query pg_extension for '$ext'"
+    fi
+    ext_out=$(printf '%s' "$ext_out" | tr -d '[:space:]')
+    if [ -z "$ext_out" ]; then
+        die "extension '$ext' is not installed on recovered target"
+    fi
+    if [ -n "$want_version" ] && [ "$ext_out" != "$want_version" ]; then
+        die "extension '$ext' version mismatch: expected $want_version, recovered $ext_out"
+    fi
+    if [ -n "$want_version" ]; then
+        info "extension $ext: version $ext_out (expected OK)"
+    else
+        info "extension $ext: version $ext_out"
+    fi
+    i=$((i + 1))
+done
+
 if [ "$LONG_TX_SQL_COUNT" -gt 0 ] && [ "$LONG_TX_OUTCOME" = abort ]; then
     send_long_transaction_command ROLLBACK "idle after ROLLBACK"
     info "rolled back uncommitted long-running transaction on source after verification"
@@ -2021,7 +2099,7 @@ else
     TARGET_DESC="time:$TARGET_TIME"
 fi
 info "recovered_server=$RECOVERED_VERSION"
-PITR_EXTRA="timeline=$ACTUAL_TIMELINE after_promote_sql=$AFTER_PROMOTE_SQL_COUNT tablespaces=$TS_COUNT long_transaction_sql=$LONG_TX_SQL_COUNT"
+PITR_EXTRA="timeline=$ACTUAL_TIMELINE after_promote_sql=$AFTER_PROMOTE_SQL_COUNT extensions=$VERIFY_EXTENSION_COUNT tablespaces=$TS_COUNT long_transaction_sql=$LONG_TX_SQL_COUNT"
 if [ "$LONG_TX_SQL_COUNT" -gt 0 ]; then
     PITR_EXTRA="$PITR_EXTRA long_transaction_outcome=$LONG_TX_OUTCOME"
 fi

@@ -408,6 +408,28 @@ run_case promote-archive-dry-run 0 "would archive promoted target timeline histo
     "${COMMON_ARGS[@]}" --promote-archive "$PROMOTE_ARCH" \
     --after-promote-sql "SELECT 1" --target-timeline 2 --expect-timeline 3 --dry-run
 
+# --- Extension verification options ---------------------------------------
+run_case help-verify-extension 0 "--verify-extension" --help
+run_case verify-extension-empty 2 "--verify-extension requires a non-empty extension name" \
+    --pg-bin "$PG_BIN" "${COMMON_ARGS[@]}" --verify-extension "" --dry-run
+run_case verify-extension-invalid-name 2 "invalid --verify-extension name" \
+    --pg-bin "$PG_BIN" "${COMMON_ARGS[@]}" --verify-extension "bad name" --dry-run
+run_case verify-extension-invalid-version 2 "invalid --verify-extension version" \
+    --pg-bin "$PG_BIN" "${COMMON_ARGS[@]}" --verify-extension "pgcrypto=1 4" --dry-run
+run_case verify-extension-empty-version 2 "invalid --verify-extension version" \
+    --pg-bin "$PG_BIN" "${COMMON_ARGS[@]}" --verify-extension "pgcrypto=" --dry-run
+run_case verify-extension-missing-value 2 "--verify-extension requires a value" \
+    --pg-bin "$PG_BIN" "${COMMON_ARGS[@]}" --verify-extension
+run_case verify-extension-dry-run 0 "would verify extension pgcrypto=1.4" \
+    --target-flavor pgrust --experimental-pgrust \
+    --target-pg-bin "$PGRUST_BIN" --pg-bin "$PG_BIN" \
+    "${COMMON_ARGS[@]}" --verify-extension "pgcrypto=1.4" \
+    --verify-extension hstore --verify-extension=uuid-ossp=1.1 --dry-run
+run_case verify-extension-hyphen-dry-run 0 "would verify extension uuid-ossp=1.1" \
+    --target-flavor pgrust --experimental-pgrust \
+    --target-pg-bin "$PGRUST_BIN" --pg-bin "$PG_BIN" \
+    "${COMMON_ARGS[@]}" --verify-extension "uuid-ossp=1.1" --dry-run
+
 # --- Tablespace relocation and long-running transaction options -----------
 run_case help-relocate-tablespaces 0 "--relocate-tablespaces" --help
 run_case help-long-transaction 0 "--long-transaction-sql" --help

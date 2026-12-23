@@ -360,7 +360,9 @@ verify. It is not a verification pass.
   x86_64/release, and scheduled CI drills remain open (W141 later closed the
   multi-promotion/timeline-history and corrupted-part/truncated+garbage-WAL
   gaps and extended offline tests to 58 cases; WALGEN-stamp missing-generation
-  remains open); see `docs/production/pitr-pgrust-live-results.md`.
+  remains open and W143/W146 later closed the objects/tablespace/long-tx and
+  full-feature library-extension gaps and extended offline tests to 79 cases);
+  see `docs/production/pitr-pgrust-live-results.md`.
 - W141 update: extended `scripts/ops/pitr_drill.sh` with `--target-timeline
   latest|N`, `--expect-timeline N` (verifies promoted timeline via
   `pg_walfile_name` and recovered history file(s)), experimental
@@ -385,6 +387,30 @@ verify. It is not a verification pass.
   generation negative, high-volume/MVCC/columnar loads, fsync/power loss,
   archive retention/offsite/encryption, x86_64/release, and scheduled CI
   drills remain open; see `docs/production/pitr-pgrust-live-results.md`.
+- W143/W146 update: W143 extended experimental self-PITR with in-tree SQL-only
+  extension `intagg`, large objects, long-running transactions, and relocated
+  tablespace on a fresh default-feature Linux arm64 artifact (71 offline
+  cases); W146 built a fresh `--features main_main/full` fast-profile artifact
+  (`postgres` SHA-256 `bd9fc673...`) and added library-backed extension PITR
+  (`pgcrypto` 1.4, `hstore` 1.8, `uuid-ossp` 1.1; table/custom function/btree+
+  GIN indexes/post-target exclusion) plus `pitr_drill.sh
+  --verify-extension NAME[=VERSION]` and `live-pgrust-drills.sh
+  --require-library-extensions` (fail-closed; default artifact skips with
+  exact `could not access file` detail). Full live `self-pitr` PASS 4/0/0
+  (79 s), gate `PASS_WITH_SKIPS` 3/0/1, dry-run `DRY_RUN`, full
+  `core,columnar,health,supervisor` smoke PASS 11/0/0, offline tests **79/79**
+  (host and container); no pgrust Rust fix needed. W146 also investigated the
+  WALGEN-stamp missing-generation negative and found `WalGen`/
+  `missing_generation` + `XLOG_SMGR_TABLE_DIR_GEN` redo/description exist but
+  no publish producer emits the record and no catalog loader reads `WALGEN`,
+  so the fail-loud check is unwired/dead code in this tree and the live
+  negative remains open. Still experimental small-scale evidence, not
+  production PITR: other/`shared_preload_libraries` extensions, multiple/large
+  tablespaces, multi-GB/import-export LOs, WALGEN producer/loader wiring,
+  high-volume/MVCC/columnar scale, fsync/power loss, archive retention/
+  offsite/encryption, x86_64/release, hosted CI wiring (weekly experimental
+  workflow still default-feature artifact), and RTO/RPO remain open; see
+  `docs/production/pitr-pgrust-live-results.md` (W143/W146 addenda).
 - W125 update: extended `scripts/replication/physical_failover_drill.sh` to
   verify `data_checksums=on` on primary/replica, record replica
   `pg_stat_wal_receiver` fields on success, and verify the post-promotion

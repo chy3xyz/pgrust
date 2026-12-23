@@ -323,6 +323,12 @@ source or an approved reference snapshot:
   `t`, `true`, `1`, `ok`, `yes`, or `y` (case-insensitive, surrounding
   whitespace ignored). A nonzero `psql` exit or any other value fails the drill.
   Example: `--verify-sql "SELECT count(*) = 42 FROM public.my_table"`.
+- extension checks (`--verify-extension NAME[=VERSION]`, repeatable) assert the
+  recovered target's `pg_extension` catalog has the extension installed,
+  optionally at the exact version (for example
+  `--verify-extension pgcrypto=1.4`). `--dry-run` lists each planned check and
+  `PITR_DRILL_OK` reports `extensions=N`; pair with a table or SQL assertion as
+  above.
 
 `--expect-rows` and `--expect-checksum` must reference a table listed with
 `--table`. Every `--table` is checked for existence and row count; add
@@ -770,7 +776,15 @@ Gating and SKIP behavior:
   `intagg` without `module_pathname`/`LANGUAGE C`, while library-backed
   extensions such as `pgcrypto`, `hstore`, and `uuid-ossp` fail with
   `could not access file` because contrib runtime builtins are only compiled
-  under the `full` feature build; (9) a large-object scenario
+  under the `full` feature build; (8b) a library-backed extension scenario
+  (`CREATE EXTENSION pgcrypto/hstore/"uuid-ossp"`, table with `hstore`/`uuid`/
+  `bytea` columns, custom SQL wrapper function, btree + GIN `hstore` indexes,
+  post-backup row/index/table, post-target exclusion, recovered extension
+  versions via `--verify-extension`, digest/hmac/AES decrypt/hstore operators/
+  `uuid_generate_v5` checks). On a non-full artifact this scenario records an
+  explicit SKIP detail with the exact `could not access file` error; pass
+  `--require-library-extensions` (requires `--experimental-pgrust-pitr`) to
+  make missing contrib runtime a hard FAIL; (9) a large-object scenario
   (`lo_create`/`lo_put`/`lo_get`/`lo_from_bytea`, multi-page pre-backup bytes,
   post-backup append and new LO, post-target LO excluded, references table and
   `pg_largeobject_metadata` verified); (10) long-running transaction scenarios:
@@ -800,13 +814,14 @@ Gating and SKIP behavior:
   not wired into the weekly `live-smoke` workflow or PR mandatory gates (the
   `ubuntu-24.04` job does not install official PG18 tools); run it locally or
   in an explicit `postgres:18` container with a built artifact. Offline
-  `scripts/ops/test_pitr_drill.sh` covers 71 option/validation/stub-failure
+  `scripts/ops/test_pitr_drill.sh` covers 79 option/validation/stub-failure
   cases including missing/empty archive validation, concurrent-writer,
   after-promote/promote-archive and source-GUC gating/validation, timeline
   validation/dry-run, extra-database/verify-db and post-backup DDL dry-run
   cases, `--relocate-tablespaces` conflict/dry-run mapping, long-transaction
-  gating/outcome/conflict/dry-run validation, and unsupported flags. W116,
-  W119, W126, W141 and W143 live results are recorded in
+  gating/outcome/conflict/dry-run validation, `--verify-extension`
+  validation/dry-run cases, and unsupported flags. W116, W119, W126, W141,
+  W143 and W146 live results are recorded in
   `docs/production/pitr-pgrust-live-results.md`.
 
 ### 5.3 pgrust-specific PITR path is gated
@@ -848,7 +863,14 @@ Both the pgrust source and pgrust target paths are gated:
   objects (`lo_*`), long-running transactions (abort/commit-before-target/
   commit-after-target via `--long-transaction-sql`/`--long-transaction-outcome`),
   and tablespace relocation via `--relocate-tablespaces`, live-passing on a
-  fresh W143 fast-profile artifact (again no pgrust Rust change needed). See
+  fresh W143 fast-profile artifact (again no pgrust Rust change needed); W146
+  added library-backed extension PITR (`pgcrypto` 1.4, `hstore` 1.8,
+  `uuid-ossp` 1.1) with `--verify-extension` and
+  `--require-library-extensions`, live-passing on a fresh
+  `--features main_main/full` fast-profile artifact (79 offline cases; no
+  pgrust Rust fix needed). W146 also found the documented WALGEN
+  missing-generation check is not wired end-to-end in this tree (no publish
+  record producer and no `WALGEN` loader check). See
   `docs/production/pitr-pgrust-live-results.md`. These are experimental
   small-scale results, not production PITR evidence.
 - If the source reports a pgrust server version while `--source-flavor native`
@@ -864,18 +886,20 @@ For the current wedge (pgrust as read-only analytical replica/query engine with
 native PostgreSQL 18 as source of truth), run PITR drills against the native
 PostgreSQL 18 primary. Do not claim production pgrust PITR or self-restore
 capability based on the experimental cross-check/self-restore drills; larger
-scale, library-backed extension runtime code requiring a `full` feature build
-(for example `pgcrypto`/`hstore`/`uuid-ossp`, not merely SQL-only `intagg`),
-high-volume/MVCC/columnar workloads, WALGEN-stamp missing-generation checks,
-fsync/power loss, offsite/encryption, archive retention/backlog monitoring,
-supported native tooling, and scheduled CI drills remain open. The `self-pitr`
-harness mode covers small-table heap time/LSN, a small concurrent-writer
-window, a small `pgrcolumnar` DML/flush/compaction table, a small extra
-database with schema/sequence and DDL during/after backup, a small
-`pgrcolumnar` by-reference `pgrc_archive_parts` table, a small two-promotion
-timeline-history chain (timeline 1 -> 2 -> 3), a small SQL-only extension,
-large objects, three bounded long-running-transaction outcomes, a single
-relocated tablespace, and the archive-failure/missing-segment/early-target/
+scale, other/`shared_preload_libraries` extensions (for example `pg_cron`/
+`pg_stat_statements`), high-volume/MVCC/columnar workloads, WALGEN-stamp
+missing-generation checks (unwired mechanism in this tree), fsync/power loss,
+offsite/encryption, archive retention/backlog monitoring, supported native
+tooling, and scheduled CI drills remain open. The `self-pitr` harness mode
+covers small-table heap time/LSN, a small concurrent-writer window, a small
+`pgrcolumnar` DML/flush/compaction table, a small extra database with
+schema/sequence and DDL during/after backup, a small `pgrcolumnar` by-reference
+`pgrc_archive_parts` table, a small two-promotion timeline-history chain
+(timeline 1 -> 2 -> 3), a small SQL-only extension (`intagg`), library-backed
+extensions (`pgcrypto`/`hstore`/`uuid-ossp` on full-feature builds; skipped
+explicitly or failed with `--require-library-extensions` otherwise), large
+objects, three bounded long-running-transaction outcomes, a single relocated
+tablespace, and the archive-failure/missing-segment/early-target/
 missing-archive-part/corrupted-archive-part/truncated-segment/garbage-segment/
 missing-timeline-history negatives.
 
@@ -1151,11 +1175,13 @@ Rules for every branch:
   truncated/garbage WAL-segment, and missing-timeline-history negatives, also
   live-passing on the same artifact; W143 added in-tree SQL-only extension
   `intagg`, large objects, long-running transactions, and a relocated
-  tablespace scenario, live-passing on a fresh W143 fast-profile artifact
-  (`docs/production/pitr-pgrust-live-results.md`). Those remain experimental
-  small-scale runs, not production PITR readiness or scale/library-extension/
-  high-volume-MVCC/WALGEN-stamp/fsync/offsite validation, and the mode is not
-  wired into the weekly CI job.
+  tablespace scenario, live-passing on a fresh W143 fast-profile artifact; W146
+  added library-backed extension PITR (`pgcrypto`/`hstore`/`uuid-ossp`) with
+  `--verify-extension`/`--require-library-extensions`, live-passing on a fresh
+  `main_main/full` fast-profile artifact (`docs/production/pitr-pgrust-live-results.md`).
+  Those remain experimental small-scale runs, not production PITR readiness or
+  scale/other-extension/high-volume-MVCC/WALGEN-stamp/fsync/offsite
+  validation, and the mode is not wired into the weekly CI job.
   pgrust v0.4-beta is not recommended as a production primary; keep native
   PostgreSQL 18 as source of truth for data you cannot afford to lose.
 - **Logical dump/restore compatibility caveats.** `restore_drill.sh` targets a
