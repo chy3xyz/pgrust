@@ -11,8 +11,10 @@ name: Experimental live pgrust drills
 #     physical failover with --replica-flavor pgrust --experimental-pgrust-promote
 #     --tls-scram (W125/W127), and a separate gated-default exit-3 check
 #   - sync-rep: offline scripts/replication/test_replication_drills.sh plus
-#     sync_replication_drill.sh default trust path and --tls-scram path
-#     (W140/W142: TLS/SCRAM, 2PC sync waits, bounded high-load sync commits)
+#     sync_replication_drill.sh default trust path, --tls-scram path, and
+#     pgrust primary -> native PG18 standby cross-flavor path
+#     (W140/W142/W148: TLS/SCRAM, 2PC sync waits, bounded high-load commits,
+#     bounded sustained soak with p50/p95/p99 and standby pause/restart faults)
 #   - split-brain: experimental HA split-brain/fencing characterization with
 #     scripts/replication/ha_splitbrain_drill.sh --experimental-split-brain
 #     (W127)
@@ -57,7 +59,7 @@ on:
         default: true
         type: boolean
       sync_rep:
-        description: "Run synchronous replication live drill (trust + TLS/SCRAM, 2PC, bounded high-load)"
+        description: "Run synchronous replication live drill (trust + TLS/SCRAM + native standby, 2PC, high-load, bounded soak)"
         required: false
         default: true
         type: boolean
@@ -479,7 +481,7 @@ jobs:
           retention-days: 30
 
   sync-rep:
-    name: synchronous replication live drill (postgres:18, trust + TLS/SCRAM, experimental)
+    name: synchronous replication live drill (postgres:18, trust + TLS/SCRAM + native standby + soak, experimental)
     needs: build-artifact
     if: ${{ github.event_name != 'workflow_dispatch' || inputs.sync_rep }}
     runs-on: ubuntu-24.04
@@ -649,6 +651,112 @@ jobs:
           test -f "$out/sync-rep-tls.json"
           python3 scripts/ci/experimental_report.py sync-rep-tls \
             "$out/sync-rep-tls.json" | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Run cross-flavor pgrust primary -> native PG18 synchronous standby drill
+        shell: bash
+        run: |
+          set -euo pipefail
+          art="$RUNNER_TEMP/pgrust-artifact"
+          out="$RUNNER_TEMP/sync-rep-out"
+          rm -rf "$out/work"
+          mkdir -p "$out/work"
+          chmod 0777 "$out/work"
+          set +e
+          docker run --rm -i \
+            --user postgres \
+            --network none \
+            --tmpfs /tmp:rw,exec,nosuid,nodev,size=2g \
+            -e HOME=/tmp \
+            -e TMPDIR=/tmp \
+            -v "$GITHUB_WORKSPACE:/repo:ro" \
+            -v "$art:/art:ro" \
+            -v "$out:/out:rw" \
+            -w /repo \
+            postgres:18 bash -s >"$out/sync-rep-native.log" 2>&1 <<'CONTAINER'
+          bash /repo/scripts/replication/sync_replication_drill.sh \
+            --pg-bin /usr/lib/postgresql/18/bin \
+            --pgrust-bin /art \
+            --pgrust-share-dir /art/share \
+            --replica-flavor native \
+            --primary-port 55492 \
+            --replica1-port 55493 \
+            --replica2-port 55494 \
+            --work-dir /out/work \
+            --report /out/sync-rep-native.json \
+            --timeout 90 \
+            --keep
+          rc=$?
+          if [ -d /out/work ]; then
+            mkdir -p /out/logs
+            while IFS= read -r -d '' f; do
+              cp "$f" "/out/logs/native-$(basename "$f")"
+            done < <(find /out/work -type f -name '*.log' -print0)
+            rm -rf /out/work
+          fi
+          chmod 0755 /out/logs 2>/dev/null || true
+          chmod 0644 /out/logs/* /out/*.json 2>/dev/null || true
+          exit "$rc"
+          CONTAINER
+          rc=$?
+          set -e
+          cat "$out/sync-rep-native.log"
+          if [ "$rc" -ne 0 ]; then
+            echo "::error title=Cross-flavor native sync replication drill failed::sync_replication_drill.sh exited $rc"
+            exit "$rc"
+          fi
+          test -f "$out/sync-rep-native.json"
+          python3 scripts/ci/experimental_report.py sync-rep \
+            "$out/sync-rep-native.json" | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Validate sync-rep soak and cross-flavor evidence (experimental)
+        shell: bash
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/sync-rep-out"
+          python3 - "$out/sync-rep-trust.json" "$out/sync-rep-tls.json" "$out/sync-rep-native.json" <<'PY'
+          import json, sys
+          paths = {
+              "trust": sys.argv[1],
+              "tls": sys.argv[2],
+              "native": sys.argv[3],
+          }
+          print("### Synchronous replication bounded soak evidence (EXPERIMENTAL — not production evidence)")
+          print("")
+          for label, path in paths.items():
+              with open(path, encoding="utf-8") as handle:
+                  report = json.load(handle)
+              assert report.get("drill") == "sync_replication", label
+              assert report.get("status") == "PASS", label
+              assert report.get("production_supported") is False, label
+              expected_flavor = "native" if label == "native" else "pgrust"
+              assert report.get("replica_flavor") == expected_flavor, (label, report.get("replica_flavor"))
+              soak = report.get("soak", {})
+              assert soak.get("enabled") is True, label
+              assert (soak.get("acked_commits") or 0) >= 1, label
+              assert soak.get("worker_errors") == 0, label
+              assert soak.get("all_rows_present_primary") is True, label
+              assert soak.get("all_rows_present_standby") is True, label
+              assert soak.get("sync_standby_state") == "sync", label
+              assert soak.get("standby_pause_injected") is True, label
+              assert soak.get("standby_restart_injected") is True, label
+              assert (soak.get("queued_waiters_during_pause") or 0) >= 1, label
+              assert (soak.get("queued_waiters_during_restart") or 0) >= 1, label
+              assert soak.get("queued_released") is True, label
+              assert soak.get("statement_timeout_ignored") is True, label
+              assert soak.get("latency_ms_avg", 1e9) <= soak.get("avg_latency_threshold_ms", 0), label
+              print("- %s (%s, replica_flavor=%s): acked=%s elapsed=%sms throughput=%s/s latency_ms min=%s avg=%s p50=%s p95=%s p99=%s max=%s; standby pause/restart queued waiters=%s/%s released=%s; all acked rows primary+standby=%s/%s sync_state=%s; worker_errors=%s."
+                    % (label, path, report.get("replica_flavor"), soak.get("acked_commits"),
+                       soak.get("elapsed_ms"), soak.get("commits_per_second"),
+                       soak.get("latency_ms_min"), soak.get("latency_ms_avg"),
+                       soak.get("latency_ms_p50"), soak.get("latency_ms_p95"),
+                       soak.get("latency_ms_p99"), soak.get("latency_ms_max"),
+                       soak.get("queued_waiters_during_pause"), soak.get("queued_waiters_during_restart"),
+                       soak.get("queued_released"), soak.get("all_rows_present_primary"),
+                       soak.get("all_rows_present_standby"), soak.get("sync_standby_state"),
+                       soak.get("worker_errors")))
+          print("")
+          print("- Label: experimental disposable-cluster safety/latency sanity check; **not** a production HA/failover/SLA claim.")
+          PY
 
       - name: Upload sync-rep experimental reports and logs
         if: always()

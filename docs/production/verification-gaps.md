@@ -488,6 +488,55 @@ verify. It is not a verification pass.
   open; evidence outside repo under
   `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w142-syncrep/`; see
   `docs/production/replication-live-results.md`.
+- W148 update: extended `scripts/replication/sync_replication_drill.sh` with a
+  bounded sustained soak (`--soak-seconds` default 30, 0 disables or 5..120;
+  `--soak-workers` default 4, 1..8) that runs concurrent persistent-psql
+  `synchronous_commit=on` workers, records client per-commit latency
+  min/avg/p50/p95/p99/max and throughput, fails on worker errors/timeouts,
+  and verifies every acknowledged row on primary + sync standby with matching
+  count/checksum and `sync_state=sync`. During the soak it injects a sync
+  standby `SIGSTOP` pause and a kill/restart, requiring queued `SyncRep`
+  waiters to release without losing acked rows, and asserts a
+  `statement_timeout='200ms'` commit probe still blocks on `SyncRep` per C
+  semantics before committing/applying on resume. Added `--replica-flavor
+  native` (official PG18 standby binaries from `--pg-bin`; pgrust primary ->
+  native PG18.7 synchronous standby) with native recovery GUCs
+  (`max_worker_processes=32`, `max_wal_senders=10`, `max_replication_slots=10`,
+  `max_prepared_transactions=10` because the pgrust primary's pg_control
+  records `max_worker_processes=16`) and descendant-inclusive `pids_of` so
+  native child processes that rewrite argv (e.g. `walreceiver`) are
+  paused/killed with the postmaster. Report adds `replica_flavor`,
+  `replica_version`, and `soak` fields; `--check` prints the flavor/soak plan.
+  Offline tests extended to 30 (was 23). `.github/workflows/experimental-live-drills.yml`
+  sync-rep job adds a cross-flavor native standby run and a fail-closed soak /
+  cross-flavor evidence validation step (actionlint/YAML local PASS; hosted
+  dispatch still blocked/not run). Live on the reused W140 Linux aarch64
+  artifact copied to `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w148-syncrep/`
+  (official PG18.7, no Rust change/bug found): offline 30/30 in `postgres:18
+  --network none`; default trust drill PASS exit 0 (11 steps; soak 30s x 4 =
+  21,976 acked, 29,195 ms, 752.7/s, latency ms min 1.561/avg 3.829/p50
+  3.189/p95 4.931/p99 6.560/max 1536.407, checksum
+  `21976:13d04245c26242cdd10bfe20f07311d1`); `--tls-scram` drill PASS exit 0
+  (12 steps, TLSv1.3 everywhere + 2PC + soak: 23,727 acked, 29,521 ms,
+  803.7/s, min 1.534/avg 3.597/p50 2.971/p95 4.757/p99 6.245/max 1560.926,
+  checksum `23727:49d22484471db0e63dd93aa7ec3a3434`); `--replica-flavor
+  native` PASS exit 0 (11 steps, pgrust primary -> PG18.7 standby: 18,711
+  acked, 29,811 ms, 627.7/s, min 1.642/avg 4.654/p50 3.767/p95 7.185/p99
+  9.567/max 1524.626, checksum `18711:228eb0060d67bc7c2cb3050e140ef76b`);
+  all runs had `worker_errors=0`, queued SyncRep waiters 5 (pause) / 4
+  (kill/restart) released, `statement_timeout_ignored=true`, all acked rows
+  present primary+standby, `sync_state=sync`, and prior scenarios still PASS.
+  Script-only fixes (no pgrust Rust bug): native recovery GUCs, descendant
+  `pids_of`, soak marker escaping (`\echo` turned into ESC by double-quoted
+  printf), statement_timeout probe. Still experimental disposable
+  safety/semantics evidence, **not** production HA/failover or SLA evidence:
+  HA fencing/quorum manager/automatic failover, long-duration (hours/24-72h)
+  soak, real network partitions/netem/multi-host latency, power-loss/fsync
+  fault injection, x86_64/release/full-feature artifacts, pgrust cascading
+  sync standby, repeated timeline/failover chains, cert rotation/mTLS, and
+  hosted `sync-rep` CI dispatch remain open; evidence under
+  `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w148-syncrep/`; see
+  `docs/production/replication-live-results.md`.
 - W140 update: live-validated synchronous replication on a fresh Linux
   aarch64 `fast-profile` artifact (official PG18.7 tools, artifact under
   `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w140-syncrep/`): pgrust
@@ -898,8 +947,8 @@ The nightly `script-gates` job (Ubuntu 24.04, 30 min) runs two new
 - `script-dry-runs`: `--help` for every `scripts/ops/*.sh` and
   `scripts/replication/*.sh`; offline stub-binary self-tests
   `scripts/ops/test_pitr_drill.sh` (58 cases, W126/W134/W141) and
-  `scripts/replication/test_replication_drills.sh` (23 cases W127/W134/W140/
-  W142, including `sync_replication_drill.sh` offline tests);
+  `scripts/replication/test_replication_drills.sh` (30 cases W127/W134/W140/
+  W142/W148, including `sync_replication_drill.sh` offline tests);
   `scripts/soak/connection_soak.sh --dry-run`;
   `scripts/bench/reproducible_bench.sh --plan --database bench_test --schema
   w11_bench`; `scripts/release/build_release.sh --help`;
