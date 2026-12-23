@@ -84,8 +84,8 @@ Details and caveats:
 
 | Script | Required binaries | Where they must come from |
 |---|---|---|
-| `scripts/ops/backup_logical.sh` | `pg_dump`, `psql` | Official PostgreSQL 18 client tools via `PG_BIN`/`--pg-bin` or `PATH`; major 18 is enforced |
-| `scripts/ops/restore_drill.sh` (`--mode local`) | `initdb`, `postgres`, `pg_restore`, `psql` | Official PostgreSQL 18 server+client tools via `PG_BIN`/`--pg-bin` or `PATH`; major 18 is enforced |
+| `scripts/ops/backup_logical.sh` | `pg_dump`, `psql`; `openssl` when `--encrypt` is enabled | Official PostgreSQL 18 client tools via `PG_BIN`/`--pg-bin` or `PATH`; major 18 is enforced. `openssl` from `PATH` or `OPENSSL_BIN` |
+| `scripts/ops/restore_drill.sh` (`--mode local`) | `initdb`, `postgres`, `pg_restore`, `psql`; `openssl` for encrypted `.dump.enc` dumps | Official PostgreSQL 18 server+client tools via `PG_BIN`/`--pg-bin` or `PATH`; major 18 is enforced. `openssl` from `PATH` or `OPENSSL_BIN` |
 | `scripts/ops/restore_drill.sh` (`--mode docker`) | Docker CLI and a locally present `postgres:18` image | The image must be pre-pulled/preloaded; the script never pulls images |
 | `scripts/ops/pitr_drill.sh` | `pg_basebackup`, `pg_verifybackup`, `psql`; native target also `postgres`; pgrust target uses pgrust `postgres` (optional `psql`) and share tree via `--target-pg-bin`/`--target-pgrust-sharedir` | Official PostgreSQL 18 tools via `PG_BIN`/`--pg-bin` or `PATH` for backup/verify/client; major 18 is enforced for native and pgrust target binaries |
 | `scripts/ci/live-pgrust-drills.sh --modes self-pitr --experimental-pgrust-pitr` | Built pgrust `postgres`/`initdb`/`psql` + share tree; official PG18 `pg_basebackup`, `pg_verifybackup`, `psql` | Experimental repeatable self-PITR harness (W119 adds concurrent-writer-during-basebackup and `pgrcolumnar` DML/flush/compaction scenarios; W126 adds extra-database/schema/sequence+DDL-during/after-backup and `pgrcolumnar` by-reference `pgrc_archive_parts` + missing-archive-part negative; W141 adds multi-promotion timeline history 1->2->3 via `--promote-archive`/`--target-timeline`/`--expect-timeline` plus corrupted `.pgrc` part, truncated/garbage WAL segment, and missing-timeline-history negatives; W143 adds in-tree SQL-only extension `intagg` create/use, large-object `lo_*` create/put/append, long-running transaction abort/commit-before-target/commit-after-target scenarios via `--long-transaction-sql`/`--long-transaction-outcome`, and a tablespace scenario with `--relocate-tablespaces` `pg_basebackup -T` mapping); requires `--bin-dir` (artifact) and `--pg-bin`/`PG_BIN` (or PG18 tools on `PATH`); default without `--experimental-pgrust-pitr` only checks the gate and SKIPs, and missing PG18 tools SKIP the experimental step with an explicit reason |
@@ -101,8 +101,8 @@ POSIX utilities (`find`, `awk`, `sed`, `mktemp`, `date`, `cp`, `rm`), and either
 
 | Script | Purpose | Dry-run/check | Exit codes |
 |---|---|---|---|
-| `backup_logical.sh` | Consistent custom-format logical dump of one database, plus `.sha256` and `.meta`, optional compression and retention pruning | `--dry-run` / `--check`: validates arguments, tools, connection, server version, and output directory; no dump or prune | `0` success, `1` runtime/validation error, `2` usage error |
-| `restore_drill.sh` | Restore a custom-format dump into a brand-new disposable PostgreSQL 18 cluster (local or Docker), verify integrity/counts/checksums/SQL, then clean up | `--dry-run` / `--check`: validates arguments, tools, dump/checksum, and target safety; no server start | `0` success, `1` runtime/validation error, `2` usage error |
+| `backup_logical.sh` | Consistent custom-format logical dump of one database, plus `.sha256` and `.meta`, optional compression, streaming OpenSSL AES-256-CBC encryption (`.dump.enc`), verified offsite directory replication/manifest, and local/offsite retention pruning | `--dry-run` / `--check`: validates arguments, tools, connection, server version, and output directory; no dump or prune | `0` success, `1` runtime/validation error, `2` usage error |
+| `restore_drill.sh` | Restore a custom-format dump (including encrypted `.dump.enc` with `--passphrase-file`; ciphertext checksum verified before decrypting into a private 0700 temp dir) into a brand-new disposable PostgreSQL 18 cluster (local or Docker), verify integrity/counts/checksums/SQL, then clean up | `--dry-run` / `--check`: validates arguments, tools, dump/checksum, and target safety; no server start | `0` success, `1` runtime/validation error, `2` usage error |
 | `pitr_drill.sh` | PITR drill: base backup plus archived WAL recovered to a target time or LSN in a disposable cluster, verify, then clean up. Default target is native PostgreSQL 18; experimental `--target-flavor pgrust --target-pg-bin DIR` recovers into pgrust itself | `--dry-run` / `--check`: validates arguments, tools, source connection, WAL archive, basebackup directory, target flavor/binaries/share, and target settings; no base backup, source SQL, recovery, or temp dirs | `0` success, `1` runtime/validation error, `2` usage error, `3` pgrust source/target path gated |
 | `walgen_lifecycle_drill.sh` | Disposable pgrcolumnar WALGEN lifecycle, hot-standby streaming, pause/SIGKILL failover and recovery-negative drill (official PG18 `pg_basebackup`/`pg_verifybackup` + pgrust standby); gated promotion via `--experimental-pgrust-promote` | `--check`/`--dry-run`: validates artifact/PG18 tools/versions/ports/work dir and prints plan; no server, writes nothing | `0` success (or `--check`/`--no-promote`), `1` runtime/validation error, `2` usage error, `3` promotion gated |
 | `walgen_fault_repair_drill.sh` | Disposable pgrust WALGEN publish fault-injection + offline `--repair-walgen` drill (fault shim one-shot errors; old stamp preserved pre-rename, tmp cleanup/stale-tmp refusal, post-rename dir-fsync rerun idempotent; JSON report validated fail-closed) | `--check`/`--dry-run`: validates options/artifact/pg_checksums `--repair-walgen`/shim/ports/work dir/JSON report path and prints plan; no server, writes nothing | `0` success (or `--check`), `1` runtime/validation failure, `2` usage error |
@@ -159,11 +159,18 @@ evidence under `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w165-walgen-offline
 one database. It writes:
 
 - `<safe_db>_<YYYYMMDDTHHMMSSZ>[_n].dump` — the custom-format dump, mode `0600`
-  under the script's `umask 077`;
-- `<dump>.sha256` — standard `<64-hex>  <basename>` checksum;
+  under the script's `umask 077`; with `--encrypt openssl-aes-256-cbc` (or
+  `auto` with a passphrase file) the artifact is named `...dump.enc` and is
+  the AES-256-CBC ciphertext produced by streaming `pg_dump` through OpenSSL
+  (no unencrypted dump is written to disk);
+- `<dump>.sha256` — standard `<64-hex>  <basename>` checksum over the published
+  artifact (ciphertext for encrypted backups);
 - `<dump>.meta` — key/value metadata (backup file/path, UTC timestamps, duration,
   database, host/port/user, server version, `pg_dump` version/path, compression,
-  byte count, SHA-256). It never contains a password.
+  byte count, SHA-256; encrypted backups also record `encryption=`,
+  `cipher=aes-256-cbc`, `kdf=pbkdf2`, `kdf_iter=200000`,
+  `kdf_digest=sha256`, `salted=yes`, `plaintext_format=pg_dump-custom`). It
+  never contains a password or the encryption passphrase.
 
 The dump is written to a temporary partial file in the output directory, its
 SHA-256 is computed and self-checked, and only then is it moved into place. A
@@ -245,6 +252,62 @@ Notes on options and retention:
 - Run one invocation per database. For example, a scheduler loop over database
   names should call the script once per database with its own output directory
   or retention policy; do not concatenate multiple databases into one dump.
+- `--encrypt none|openssl-aes-256-cbc|auto` (or `BACKUP_ENCRYPT`) selects
+  encryption; the default is `none`, preserving plain backups. `auto` resolves
+  to `openssl-aes-256-cbc` when a passphrase file is configured and fails if
+  none is. `--passphrase-file FILE` (or
+  `BACKUP_ENCRYPT_PASSPHRASE_FILE`) is required for encryption; only the first
+  line is used. OpenSSL reads the file via `-pass file:<path>`, so the
+  passphrase never appears in argv, logs, or metadata. Keep the key file mode
+  `0600`, outside backup/output directories, and store it separately from the
+  backups (the script warns if group/other permission bits are set).
+- `--offsite-dir DIR` (or `BACKUP_OFFSITE_DIR`) copies the published dump and
+  its `.sha256`/`.meta` sidecars into a second directory after the local
+  artifact is complete: each file is staged in `DIR`, fsynced, SHA-256
+  verified, then atomically renamed; an existing differing file is never
+  overwritten (identical retries are accepted). A `status=verified` record is
+  appended to `DIR/offsite-manifest.tsv`. `DIR` must differ from
+  `--output-dir`. Offsite copy/verification failure exits nonzero before any
+  pruning.
+- `--offsite-keep N` (or `BACKUP_OFFSITE_KEEP`) keeps the `N` newest timestamped
+  backups for this database prefix in `--offsite-dir` (plain and encrypted
+  names plus sidecars) and prunes older ones after successful verified
+  replication. It requires `--offsite-dir`. Local and offsite pruning both
+  count `.dump` and `.dump.enc` backups and remove the matching sidecars;
+  unrelated files are untouched.
+
+Encrypted backup with verified offsite copy and retention:
+
+```bash
+umask 077
+scripts/ops/backup_logical.sh \
+  --pg-bin "$PG_BIN" \
+  --db appdb \
+  --output-dir "$BACKUP_DIR" \
+  --encrypt openssl-aes-256-cbc \
+  --passphrase-file /etc/pgrust-backup/backup-passphrase \
+  --offsite-dir /var/backups/pgrust/offsite-staging \
+  --compress gzip:6 \
+  --keep 14 --offsite-keep 14
+```
+
+Equivalent environment-driven form (or set `BACKUP_ENCRYPT=auto` with
+`BACKUP_ENCRYPT_PASSPHRASE_FILE` and `BACKUP_OFFSITE_DIR`):
+
+```bash
+PGDATABASE=appdb BACKUP_DIR=/var/backups/pgrust/logical \
+BACKUP_ENCRYPT=openssl-aes-256-cbc \
+BACKUP_ENCRYPT_PASSPHRASE_FILE=/etc/pgrust-backup/backup-passphrase \
+BACKUP_OFFSITE_DIR=/var/backups/pgrust/offsite-staging \
+BACKUP_KEEP=14 BACKUP_OFFSITE_KEEP=14 \
+scripts/ops/backup_logical.sh --pg-bin "$PG_BIN"
+```
+
+`--dry-run` prints the planned encryption/offsite/prune actions without creating
+directories, dumping, or pruning. `--offsite-dir` is a verified second directory
+(typically a separate volume/host staging point), **not** an upload client:
+external replication to versioned/immutable object storage, key management, and
+WAL archive encryption/offsite remain operator responsibilities (see §3.4).
 
 Verify the published files before copying them offsite:
 
@@ -272,29 +335,51 @@ them like dumps, and include them in the same offsite retention policy.
 
 ### 3.4 Offsite, encryption, and retention policy
 
-The scripts do **not** encrypt or upload files. Operators must add encryption,
-offsite replication, and immutability. A recommended baseline policy (adjust to
-business/regulatory requirements and record the approved values):
+`backup_logical.sh` can encrypt dumps locally while streaming `pg_dump` through
+OpenSSL AES-256-CBC with salted PBKDF2-HMAC-SHA256 (200000 iterations), so no
+plaintext dump is written to the backup/offsite output directories. It can also
+copy the dump plus `.sha256`/`.meta` to `--offsite-dir` with fsync, hash
+verification, atomic rename, no-overwrite protection, a replication manifest
+(`offsite-manifest.tsv`, `status=verified`), and matching `--offsite-keep`
+retention. The scripts still do **not** upload to remote object storage or
+provide immutability, key management/rotation, HSM/KMS, authenticated
+encryption (OpenSSL `enc` CBC + checksums is not AEAD), or WAL archive
+encryption/offsite; operators must add those layers. A recommended baseline
+policy (adjust to business/regulatory requirements and record the approved
+values):
 
 - **3-2-1 copies:** keep at least three copies (production data plus at least
   two backups), on two media/locations, with at least one offsite and
-  preferably versioned/immutable (object lock or append-only storage).
+  preferably versioned/immutable (object lock or append-only storage). Use
+  `--offsite-dir` to produce a verified offsite staging copy, then sync it with
+  a versioned/immutable remote store and verify remote checksums before relying
+  on it.
 - **Local retention:** keep enough recent local backups for fast restores;
   example: 14 daily logical backups per database (`--keep 14`). Local backups
   are a cache, not the disaster-recovery copy.
 - **Offsite retention:** example grandfather-father-son policy: daily copies for
   14 days, weekly copies for 8 weeks, monthly copies for 12 months. Retain at
   least one verified restore point for every required recovery window.
+  `--offsite-keep N` mirrors the local count-based window in `--offsite-dir`.
 - **PITR retention:** retain every WAL segment needed by the oldest base backup
   you keep, plus the agreed PITR window. Never prune WAL that covers a retained
-  base backup; keep an offsite copy of the WAL archive.
-- **Encryption:** encrypt dumps and globals before offsite transfer (for example
-  `age` or `gpg`). Keep decryption keys in a secret manager/KMS or an
-  offline-protected identity file, separate from backup storage. Test decryption
-  during restore drills. Do not pass passphrases in argv or log them.
+  base backup; keep an offsite copy of the WAL archive. `pitr_drill.sh` reads a
+  local `--wal-archive` read-only and does not encrypt or replicate WAL.
+- **Encryption and key handling:** use `--encrypt openssl-aes-256-cbc` with
+  `--passphrase-file`/`BACKUP_ENCRYPT_PASSPHRASE_FILE` (or an external tool such
+  as `age`/`gpg`/KMS envelope encryption with authenticated encryption). Keep
+  passphrases/keys in a secret manager/KMS or an offline-protected file with
+  mode `0600`/`0400`, separate from backup storage. Never put passphrases in
+  argv, shell history, environment visible to other users, logs, or `.meta`.
+  Prefer systemd credentials or a root/backup-user-only key file. The built-in
+  OpenSSL passphrase mode has no key rotation/re-encryption workflow and is not
+  AEAD: a wrong key or tampered ciphertext is caught by decrypt/archive
+  validation and the ciphertext SHA-256 sidecar, so retain and verify `.sha256`
+  and use `restore_drill.sh --require-checksum`. Test decryption during restore
+  drills.
 
-Example encryption and upload staging with `age` (replace recipients/paths;
-never print the identity or passphrase):
+Manual `age` example (alternative to built-in OpenSSL mode; replace
+recipients/paths and never print the identity):
 
 ```bash
 umask 077
@@ -320,24 +405,33 @@ age -d -i "$AGE_IDENTITY" -o "$SCRATCH/appdb.dump" "$STAGE/appdb_20261222T020000
 
 For `gpg`, use `gpg --batch --encrypt --recipient ... --output ...` and decrypt
 with `gpg --batch --decrypt --output ...`; use key files/agents rather than
-putting passphrases on the command line. If using a tool other than `age`/`gpg`,
-preserve authenticated encryption, key separation, and checksum verification of
-both the encrypted object and the decrypted dump.
+putting passphrases on the command line. If using a tool other than
+`age`/`gpg`/built-in OpenSSL, preserve authenticated encryption, key
+separation, and checksum verification of both the encrypted object and the
+decrypted dump.
 
-Because `backup_logical.sh` prunes at the end of the same successful backup run,
-ensure offsite replication runs frequently enough that the local `--keep`
-window exceeds the worst-case replication/upload delay, or keep a larger local
-window and let a separate archival process apply the longer retention. Never
-let local pruning delete the only copy of a backup; confirm offsite checksum
-verification and retention before relying on pruning.
+Because `backup_logical.sh` prunes at the end of the same successful backup run
+(after offsite copy/verification when `--offsite-dir` is used), ensure remote
+replication runs frequently enough that the local/offsite staging `--keep`
+window exceeds the worst-case replication/upload delay, or keep a larger window
+and let a separate archival process apply the longer retention. Never let local
+or offsite-staging pruning delete the only copy of a backup; confirm external
+offsite checksum verification and retention before relying on pruning.
 
 ### 3.5 Failure handling
 
 - A nonzero exit means no new dump was published; temporary partial files are
   removed by the cleanup trap. Fix the connection, tool, permission, or disk
   error and rerun.
-- Pruning runs only after a successful backup, so a failed backup does not
-  remove older good backups.
+- If encryption or `pg_dump` streaming fails, the partial ciphertext is removed
+  and no `.dump.enc`/sidecars are published. No unencrypted dump is left in the
+  output directory.
+- If offsite copy/verification fails (target missing/not a directory/unwritable,
+  checksum mismatch, refused overwrite of a differing existing file), the
+  command exits nonzero and records no verified manifest row; local pruning
+  and offsite pruning are skipped so existing good backups are not removed.
+- Pruning runs only after a successful backup (and verified offsite copy when
+  configured), so a failed backup does not remove older good backups.
 - Alert on backup failure, missing backup for the expected interval, checksum
   mismatch, and low disk space. Investigate before the next retention window.
 
@@ -416,6 +510,18 @@ scripts/ops/restore_drill.sh \
   --expect-rows public.my_table=42 \
   --expect-checksum public.my_table=0123456789abcdef0123456789abcdef \
   --verify-sql "SELECT count(*) = 42 FROM public.my_table"
+
+# Encrypted weekly drill from the verified offsite copy (ciphertext checksum
+# verified, decrypted in a private temp dir, temp removed on exit)
+scripts/ops/restore_drill.sh \
+  --pg-bin "$PG_BIN" \
+  --dump /var/backups/pgrust/offsite-staging/appdb_20261222T020000Z.dump.enc \
+  --require-checksum \
+  --passphrase-file /etc/pgrust-backup/backup-passphrase \
+  --table public.my_table \
+  --expect-rows public.my_table=42 \
+  --expect-checksum public.my_table=0123456789abcdef0123456789abcdef \
+  --verify-sql "SELECT count(*) = 42 FROM public.my_table"
 ```
 
 Details and safety behavior:
@@ -426,6 +532,17 @@ Details and safety behavior:
   `--checksum-file FILE` selects an explicit SHA-256 file; `--require-checksum`
   fails if no checksum file is found. The checksum file must start with a
   64-hex-character SHA-256. Use `--require-checksum` in scheduled drills.
+- Encrypted dumps (`*.dump.enc`, or `.meta` with
+  `encryption=openssl-aes-256-cbc`) require `--passphrase-file FILE` or
+  `BACKUP_ENCRYPT_PASSPHRASE_FILE` and a checksum sidecar (the script enforces
+  `--require-checksum`). The ciphertext SHA-256 is verified **before**
+  decryption; OpenSSL decrypts via `-pass file:<path>` into a private `0700`
+  temporary directory (file mode `0600`), which is removed on exit even with
+  `--keep`. A wrong passphrase, truncated/corrupt ciphertext, or checksum
+  mismatch fails closed before any server starts. `.meta` is checked for a
+  conflicting/unsupported `encryption=`, `cipher=`, `kdf=`, `kdf_iter=`, or
+  `kdf_digest=`; the passphrase is never printed or logged. Plain dumps keep
+  the existing behavior.
 - `--target-db NAME` (default `restore_drill`) is created in the disposable
   cluster. `--timeout SECONDS` bounds startup/readiness (default 60).
 - `--data-dir DIR` is local-mode only. It must not exist or must be an empty
@@ -477,7 +594,11 @@ restore_drill.sh: RESTORE_DRILL_OK mode=local dump=appdb_20261222T020000Z.dump t
 ```
 
 Record the drill result, backup artifact/checksum, verification assertions, and
-measured RTO in the drill log template in Section 7. If the drill fails:
+measured RTO in the drill log template in Section 7. Encrypted restores also log
+`decrypted encrypted dump in private temporary directory (ciphertext checksum
+OK)` and `encrypted_backup=yes`. This runbook provides manual commands and
+recording guidance only; a scheduled/automated restore-drill RTO/RPO cadence
+and historical record are not wired in this checkout. If the drill fails:
 
 1. Re-run with `--keep` (and a fresh empty `--data-dir` or default temp dir) to
    preserve logs and the disposable data directory.
@@ -547,7 +668,10 @@ Retention rule: a base backup is usable only while every WAL segment from its
 backup start/end through the PITR target is present in the archive. Retain WAL
 from the oldest retained base backup onward, plus an offsite copy. Do not delete
 WAL merely because a newer base backup exists until the older base backup is
-also retired.
+also retired. The logical-backup encryption/offsite directory flow in §3.4 does
+not encrypt or replicate WAL archives or base backups; `pitr_drill.sh` reads a
+local `--wal-archive` read-only, so WAL archive encryption/offsite and retention
+tooling remain external/operator-managed.
 
 ### 5.2 Reference PITR drill (`pitr_drill.sh`)
 
