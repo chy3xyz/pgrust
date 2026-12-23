@@ -2428,6 +2428,100 @@ Evidence: `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w161-powerloss/`
 (`README.md`, `env.txt`, `live-run.log`, `live-out/`, `logs/`).
 
 
+## W165 addendum — offline pg_checksums commit-status awareness for aborted publish WAL records (2026-12-23)
+
+Status: W165 added conservative offline publisher transaction-status awareness
+to `pg_checksums --check --wal-dir` and `--repair-walgen` (new
+`crates/bin/pg_checksums/src/xact.rs`; `walgen.rs`/`repair.rs`/`main.rs`
+changes). It closes the W161 typed-refusal limitation for a crash-killed or
+explicitly aborted publish whose `TABLE_DIR_GEN` WAL record remains ahead of
+the effective `CURRENT` generation, without weakening checks for committed
+or unproven publishers.
+
+Offline evidence source: the stopped cluster's `pg_xact` CLOG SLRU segments
+(2 bits/xid, `BLCKSZ*4` xids/page, 32 pages/segment, `{:04X}` segment names)
+plus the shutdown checkpoint's `pg_control` `checkPointCopy.nextXid`. A
+64-bit `publisher_fxid` is trusted only when below `nextXid` and equal to the
+reconstructed `FullTransactionIdFromAllowableAt(nextXid, xid)` (recycled /
+older-epoch slots are `unknown`). `pg_xact` `COMMITTED` is committed;
+`ABORTED` is aborted; `SUB_COMMITTED` is unknown (no offline pg_subtrans walk);
+missing/truncated segment or page is unknown. `IN_PROGRESS` is treated as a
+proven crash-implicit abort only when `pg_control` state is a clean primary
+`DB_SHUTDOWNED` shutdown, the xid is in the recent-past window below
+`nextXid`, and no matching prepared-transaction file
+`pg_twophase/<epoch:08X><xid:08X>` exists; `DB_SHUTDOWNED_IN_RECOVERY`
+(standby/PITR image, publisher could still commit upstream), prepared
+transactions, and unknown/ambiguous evidence stay `in_progress`/`unknown`
+and fail closed. WAL commit/abort records were not chosen as the primary
+source: `RM_XACT` records carry a bare 32-bit `xl_xid` without epoch and a
+crash-killed publisher has no abort record at all.
+
+Semantics:
+
+- Ahead-of-effective `TABLE_DIR_GEN` records whose publisher is provably
+  aborted are ignored and counted (`Columnar WAL aborted generation records
+  ignored: N`; verbose per-table note with gen/publisher/LSN/timeline; repair
+  prints `WALGEN aborted WAL generation records ignored: N` and verbose notes).
+- Committed ahead records still fail typed `missing_generation` with
+  `publisher fxid ... status committed`; in-progress/recovery/prepared/unknown
+  ahead records still fail typed with their status reason. Malformed,
+  structurally invalid, and conflicting same-LSN duplicate records still fail
+  in the WAL scanner before status handling. `WALGEN` vs `CURRENT` stamp
+  binding and `MANIFEST_RESERVED_WALGEN` checks are unchanged (a stamp naming
+  an ahead generation still errors).
+- `--repair-walgen` plans from the active chain after ignoring only provably
+  aborted ahead records (valid stamp is an idempotent no-op, missing/corrupt
+  stamp reconstructs from the valid effective chain), and still refuses with
+  zero writes when an ahead publisher is committed, in-progress/prepared, or
+  unknown.
+
+Tests: `cargo test --locked --offline -p pg_checksums_cli` on macOS:
+**60 CLI + 17 unit** pass (Linux cfg adds the Linux-only shim test: **61 CLI
++ 17 unit**); fmt and `cargo clippy --locked --offline -p pg_checksums_cli
+--all-targets -- -D warnings` pass; `security_ratchet.py --check` pass.
+Added CLI tests cover explicit CLOG-aborted and crash-implicit in-progress
+ahead records ignored with read-only check/summary/verbose note, committed
+ahead refusal, recovery-state in-progress refusal, prepared-file refusal,
+missing/truncated/epoch-aliased CLOG unknown refusal, aborted-vs-committed
+same-generation conflict, malformed/conflicting-duplicate non-masking, and
+repair safe paths/refusals; unit tests cover full-xid epoch reconstruction,
+CLOG location math, and fail-closed status classification.
+
+Live validation in disposable `postgres:18 --network none --user postgres`
+using the W161 Linux arm64 pgrust artifact (`postgres`/`initdb`/`psql` +
+share) and a fresh fast-profile `pg_checksums` built from current code in
+`rust:1.96-bookworm` with the offline registry (SHA-256
+`805e491af772d01ea86edba79c8647466d394a5361ce31674dc636ba679a8a6e`): real
+`initdb`, columnar publish committed gen 3, an open transaction
+`BEGIN; INSERT 9001; SELECT pgrc_flush('t');` flushed uncommitted gen 6
+(`WALGEN pgrc-walgen 1|5 758|6 758|`, CURRENT 6), SIGKILL of the client and
+server process group, crash recovery normalized `WALGEN/CURRENT` back to gen
+3 and excluded row 9001, and `pg_xact` status for publisher fxid 758 was
+observed as `0` (in-progress/crash-implicit abort). Offline
+`--check --verbose --wal-dir ARCH --wal-dir pg_wal -D PGDATA` exited 0
+read-only with 6 records, 3 bound, 0 missing, **3 aborted ignored**
+(`Columnar WAL aborted generation records ignored: 3`; verbose listed gen
+4/5/6 publisher 758 ahead of effective gen 3; PGDATA hash unchanged);
+`--repair-walgen --verbose` exited 0 with `WALGEN repaired: 0`, `already
+valid: 1`, `ignored: 3`, no files changed. Negative copies of that real
+stopped PGDATA: CLOG slot flipped to committed -> exit 1 `missing_generation`
+with `status committed` and ignored 0; added prepared-transaction file ->
+`status in-progress` and check/repair refusal (no files changed); removed
+`pg_xact` -> `status unknown` and ignored 0. A later committed publish (gen
+6) + clean shutdown passed read-only `--check --wal-dir` with 0 bad
+generations (rows 3:2024). Result `W165_LIVE_RESULT: PASS`. Evidence:
+`/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w165-walgen-offline/`
+(`README.md`, `env.txt`, `logs/`, `out/`, `live/run.sh`, `evidence/`).
+
+Remaining limits: offline status relies on a cleanly stopped primary's
+`pg_xact` + shutdown `pg_control`; `DB_SHUTDOWNED_IN_RECOVERY`/standby/PITR
+in-progress publishers still fail closed (WAL commit/abort record epoch
+correlation not implemented), subcommitted xids via `pg_subtrans` are not
+resolved, and prepared/ambiguous publishers are not auto-ignored or repaired.
+True power-loss/dropped/torn block writes (dm-flakey absent), multi-node
+partition/fencing, scale soak, x86_64/release, archive/offsite/encryption,
+and hosted Actions dispatch remain open.
+
 ## Related documents
 
 - `scripts/ops/pitr_drill.sh` (harness fix in W43, pgrust target in W111, concurrent-writer/after-target options in W119, experimental source-session GUC in W126, timeline/promotion options in W141, tablespace-relocation and long-running-transaction options in W143, `--verify-extension` in W146)
@@ -2437,7 +2531,7 @@ Evidence: `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w161-powerloss/`
 - `scripts/ops/walgen_fault_shim.c` and `scripts/ops/test_walgen_fault_shim.sh` (W155/W158 one-shot LD_PRELOAD WALGEN publish fsync/rename/open/write/dir-fsync fault-injection shim + self-test)
 - `scripts/ops/walgen_fault_repair_drill.sh` and `scripts/ops/test_walgen_fault_repair_drill.sh` (W155/W158 live publish/repair-fault drill with `--check`/`--json-report` + 23 offline cases)
 - `scripts/ops/filesystem_fault_drill.sh`, `scripts/ops/test_filesystem_fault_drill.sh` and `scripts/ops/filesystem_fault_drill.Dockerfile` (W161 privileged-Docker loop/dm-linear/dm-error ext4 ENOSPC + block EIO + SIGKILL/detach-remount drill, 23 offline cases; WALGEN aborted-publish recovery normalization fix)
-- `crates/bin/pg_checksums/src/{main,repair,walgen,wal}.rs` (W154/W155/W158 WALGEN binding, `--repair-walgen` offline repair mode and write-fault hardening)
+- `crates/bin/pg_checksums/src/{main,repair,walgen,wal,xact}.rs` (W154/W155/W158/W165 WALGEN binding, `--repair-walgen` offline repair mode/write-fault hardening, offline `pg_xact`+`pg_control` aborted-publisher classification)
 - `scripts/ci/live-pgrust-drills.sh` (live harness; W116 `self-pitr` mode, W119 concurrent-writer and pgrcolumnar scenarios, W126 extra-database/DDL/sequence and pgrcolumnar by-reference scenarios, W141 multi-promotion timeline history and archive-corruption negatives, W143 extension/large-object/long-transaction/tablespace scenarios, W146 library-backed extension scenario and `--require-library-extensions`)
 - `scripts/ci/experimental_report.py` (W134 workflow report validators; W153 `self-pitr` full-feature library-extension coverage fail-closed check; W158 `walgen-fault-repair` report validator)
 - `docs/runbooks/backup-restore-pitr.md`

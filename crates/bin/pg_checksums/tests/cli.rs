@@ -3907,6 +3907,385 @@ fn walgen_check_rejects_malformed_and_structurally_invalid_records() {
     );
 }
 
+// W165 offline publisher commit-status awareness (pg_xact + shutdown
+// pg_control nextXid) tests.
+const T_CLOG_XACTS_PER_PAGE: u32 = BLCKSZ as u32 * 4;
+const T_CLOG_PAGES_PER_SEGMENT: u32 = 32;
+
+fn set_control_next_xid(dir: &Path, next_xid: u64) {
+    let (mut cf, crc_ok) = read_control(dir);
+    assert!(crc_ok, "fixture control crc");
+    cf.checkPointCopy.nextXid = types_core::FullTransactionId::from_u64(next_xid);
+    write_control_file_data(dir, &cf);
+}
+
+fn set_control_state(dir: &Path, state: i32) {
+    let (mut cf, crc_ok) = read_control(dir);
+    assert!(crc_ok, "fixture control crc");
+    cf.state = state;
+    write_control_file_data(dir, &cf);
+}
+
+fn set_pg_xact_status(dir: &Path, xid: u32, status: u8) {
+    let page = xid / T_CLOG_XACTS_PER_PAGE;
+    let segno = page / T_CLOG_PAGES_PER_SEGMENT;
+    let rpageno = (page % T_CLOG_PAGES_PER_SEGMENT) as usize;
+    let path = dir.join(format!("pg_xact/{segno:04X}"));
+    let mut bytes = match std::fs::read(&path) {
+        Ok(b) => b,
+        Err(_) => vec![0u8; (rpageno + 1) * BLCKSZ],
+    };
+    let need = (rpageno + 1) * BLCKSZ;
+    if bytes.len() < need {
+        bytes.resize(need, 0);
+    }
+    let byte = ((xid % T_CLOG_XACTS_PER_PAGE) / 4) as usize;
+    let shift = (xid % 4) * 2;
+    let idx = rpageno * BLCKSZ + byte;
+    bytes[idx] = (bytes[idx] & !(0b11u8 << shift)) | (status << shift);
+    write_file(&path, &bytes);
+}
+
+fn write_walgen_segment(dir: &Path, subdir: &str, stamps: &[(u64, u64, u64, u64)]) -> PathBuf {
+    let wal_dir = dir.join(subdir);
+    std::fs::create_dir_all(&wal_dir).expect("create wal dir");
+    let mut seg = TestWalSeg::new(1, 1);
+    for &(gen, pub_, base, base_pub) in stamps {
+        let _ = append_table_dir_gen(
+            &mut seg,
+            REF_DIR,
+            &WalGen {
+                gen,
+                publisher_fxid: pub_,
+                base_gen: base,
+                base_publisher_fxid: base_pub,
+            },
+        );
+    }
+    let _ = write_wal_segment(&wal_dir, 1, 1, &seg);
+    wal_dir
+}
+
+fn canonical_plus_ahead(ahead_publisher: u64) -> Vec<(u64, u64, u64, u64)> {
+    vec![
+        (1, 7, 0, 0),
+        (2, 8, 1, 7),
+        (3, 9, 2, 8),
+        (4, ahead_publisher, 3, 9),
+    ]
+}
+
+fn run_check_wal(dir: &Path, wal_dir: &Path, verbose: bool) -> (String, String, i32) {
+    let mut args = vec!["--check"];
+    if verbose {
+        args.push("--verbose");
+    }
+    args.extend([
+        "--wal-dir",
+        wal_dir.to_str().expect("wal path"),
+        dir.to_str().expect("pgdata path"),
+    ]);
+    run(&args)
+}
+
+#[test]
+fn walgen_check_ignores_ahead_aborted_publisher_records_with_diagnostics() {
+    for (label, clog_status, state, prepared) in [
+        ("walgen-aborted-explicit", 2u8, DB_SHUTDOWNED, false),
+        ("walgen-aborted-crash-implicit", 0u8, DB_SHUTDOWNED, false),
+    ] {
+        let fx = walgen_fixture(label, true);
+        let wal_dir = write_walgen_segment(
+            fx.dir.path(),
+            "wal_aborted_ahead",
+            &[
+                (1, 7, 0, 0),
+                (2, 8, 1, 7),
+                (3, 9, 2, 8),
+                (4, 10, 3, 9),
+                (5, 10, 4, 10),
+            ],
+        );
+        set_control_state(fx.dir.path(), state);
+        set_control_next_xid(fx.dir.path(), 20);
+        set_pg_xact_status(fx.dir.path(), 10, clog_status);
+        if prepared {
+            write_file(
+                &fx.dir.path().join("pg_twophase/000000000000000A"),
+                b"prepared",
+            );
+        }
+        let before = snapshot_tree(fx.dir.path());
+        let (stdout, stderr, code) = run_check_wal(fx.dir.path(), &wal_dir, false);
+        assert_eq!(code, 0, "{label}: {stderr}");
+        assert_eq!(stderr, "", "{label}: non-verbose stderr");
+        assert!(
+            stdout.contains("Columnar WAL generation records: 5\n"),
+            "{label}: {stdout}"
+        );
+        assert!(
+            stdout.contains("Columnar WAL generations bound: 3\n"),
+            "{label}: {stdout}"
+        );
+        assert!(
+            stdout.contains("Columnar WAL generations missing: 0\n"),
+            "{label}: {stdout}"
+        );
+        assert!(
+            stdout.contains("Columnar WAL aborted generation records ignored: 2\n"),
+            "{label}: {stdout}"
+        );
+        assert!(
+            stdout.contains("Bad columnar WAL generations: 0\n"),
+            "{label}: {stdout}"
+        );
+        assert_eq!(
+            before,
+            snapshot_tree(fx.dir.path()),
+            "{label}: --check with aborted ahead records must be read-only"
+        );
+
+        let (_, verbose_err, verbose_code) = run_check_wal(fx.dir.path(), &wal_dir, true);
+        assert_eq!(verbose_code, 0, "{label}: {verbose_err}");
+        assert!(
+            verbose_err.contains(
+                "ignored 2 TABLE_DIR_GEN WAL record(s) from provably aborted publisher(s) ahead of effective generation 3"
+            ) && verbose_err.contains("gen 4 publisher fxid 10")
+                && verbose_err.contains("gen 5 publisher fxid 10"),
+            "{label}: {verbose_err}"
+        );
+    }
+}
+
+#[test]
+fn walgen_check_refuses_ahead_committed_in_progress_prepared_or_unknown_publishers() {
+    // Committed publisher ahead of effective: still missing published files.
+    let fx = walgen_fixture("walgen-ahead-committed", true);
+    let wal_dir = write_walgen_segment(
+        fx.dir.path(),
+        "wal_ahead_committed",
+        &canonical_plus_ahead(10),
+    );
+    set_control_next_xid(fx.dir.path(), 20);
+    set_pg_xact_status(fx.dir.path(), 10, 1);
+    let (stdout, stderr, code) = run_check_wal(fx.dir.path(), &wal_dir, false);
+    assert_eq!(code, 1);
+    assert!(
+        stderr.contains("missing_generation")
+            && stderr.contains("gen 4")
+            && stderr.contains("is ahead of live effective generation 3")
+            && stderr.contains("publisher fxid 10 status committed")
+            && stderr.contains("pg_xact marks xid 10 committed"),
+        "{stderr}"
+    );
+    assert!(
+        stdout.contains("Columnar WAL aborted generation records ignored: 0\n"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("Columnar WAL generations missing: 1\n"),
+        "{stdout}"
+    );
+    assert!(!stdout.contains("Bad columnar WAL generations: 0\n"));
+
+    // In-progress CLOG status in a recovery/standby shutdown image could still
+    // commit upstream: fail closed.
+    let fx = walgen_fixture("walgen-ahead-in-progress-recovery", true);
+    let wal_dir = write_walgen_segment(
+        fx.dir.path(),
+        "wal_ahead_in_progress",
+        &canonical_plus_ahead(10),
+    );
+    set_control_state(fx.dir.path(), DB_SHUTDOWNED_IN_RECOVERY);
+    set_control_next_xid(fx.dir.path(), 20);
+    set_pg_xact_status(fx.dir.path(), 10, 0);
+    let (stdout, stderr, code) = run_check_wal(fx.dir.path(), &wal_dir, false);
+    assert_eq!(code, 1);
+    assert!(
+        stderr.contains("is ahead of live effective generation 3")
+            && stderr.contains("publisher fxid 10 status in-progress")
+            && stderr.contains("not a clean primary shutdown"),
+        "{stderr}"
+    );
+    assert!(
+        stdout.contains("Columnar WAL aborted generation records ignored: 0\n"),
+        "{stdout}"
+    );
+
+    // Prepared transaction: in-progress status is ambiguous (could commit).
+    let fx = walgen_fixture("walgen-ahead-prepared", true);
+    let wal_dir = write_walgen_segment(
+        fx.dir.path(),
+        "wal_ahead_prepared",
+        &canonical_plus_ahead(10),
+    );
+    set_control_state(fx.dir.path(), DB_SHUTDOWNED);
+    set_control_next_xid(fx.dir.path(), 20);
+    set_pg_xact_status(fx.dir.path(), 10, 0);
+    write_file(
+        &fx.dir.path().join("pg_twophase/000000000000000A"),
+        b"prepared",
+    );
+    let (stdout, stderr, code) = run_check_wal(fx.dir.path(), &wal_dir, false);
+    assert_eq!(code, 1);
+    assert!(
+        stderr.contains("publisher fxid 10 status in-progress")
+            && stderr.contains("prepared-transaction state file exists"),
+        "{stderr}"
+    );
+    assert!(
+        stdout.contains("Columnar WAL aborted generation records ignored: 0\n"),
+        "{stdout}"
+    );
+
+    // No pg_xact evidence (session evidence still required): fail closed.
+    let fx = walgen_fixture("walgen-ahead-no-clog", true);
+    let wal_dir = write_walgen_segment(
+        fx.dir.path(),
+        "wal_ahead_no_clog",
+        &canonical_plus_ahead(10),
+    );
+    set_control_next_xid(fx.dir.path(), 20);
+    let (stdout, stderr, code) = run_check_wal(fx.dir.path(), &wal_dir, false);
+    assert_eq!(code, 1);
+    assert!(
+        stderr.contains("publisher fxid 10 status unknown")
+            && stderr.contains("pg_xact status for xid 10 unavailable"),
+        "{stderr}"
+    );
+    assert!(
+        stdout.contains("Columnar WAL aborted generation records ignored: 0\n"),
+        "{stdout}"
+    );
+
+    // Truncated CLOG page (crash during SLRU write/truncation) is unknown.
+    let fx = walgen_fixture("walgen-ahead-truncated-clog", true);
+    let wal_dir = write_walgen_segment(
+        fx.dir.path(),
+        "wal_ahead_truncated_clog",
+        &canonical_plus_ahead(10),
+    );
+    set_control_next_xid(fx.dir.path(), 20);
+    write_file(&fx.dir.path().join("pg_xact/0000"), &[0u8; 7]);
+    let (stdout, stderr, code) = run_check_wal(fx.dir.path(), &wal_dir, false);
+    assert_eq!(code, 1);
+    assert!(
+        stderr.contains("publisher fxid 10 status unknown")
+            && stderr.contains("could not read full SLRU page"),
+        "{stderr}"
+    );
+    assert!(
+        stdout.contains("Columnar WAL aborted generation records ignored: 0\n"),
+        "{stdout}"
+    );
+
+    // Recycled epoch/fxid not matching pg_control nextXid is unknown even if
+    // the reused CLOG slot says aborted.
+    let fx = walgen_fixture("walgen-ahead-epoch-aliased", true);
+    let aliased_publisher = 0x0000_0001_0000_000A;
+    let wal_dir = write_walgen_segment(
+        fx.dir.path(),
+        "wal_ahead_epoch",
+        &canonical_plus_ahead(aliased_publisher),
+    );
+    set_control_next_xid(fx.dir.path(), 20);
+    set_pg_xact_status(fx.dir.path(), 10, 2);
+    let (stdout, stderr, code) = run_check_wal(fx.dir.path(), &wal_dir, false);
+    assert_eq!(code, 1);
+    assert!(
+        stderr.contains("status unknown")
+            && stderr.contains("not below pg_control checkpoint nextXid"),
+        "{stderr}"
+    );
+    assert!(
+        stdout.contains("Columnar WAL aborted generation records ignored: 0\n"),
+        "{stdout}"
+    );
+
+    // An aborted ahead record must not mask a conflicting committed ahead
+    // record at the same generation.
+    let fx = walgen_fixture("walgen-ahead-aborted-plus-committed", true);
+    let wal_dir = write_walgen_segment(
+        fx.dir.path(),
+        "wal_ahead_conflict",
+        &[
+            (1, 7, 0, 0),
+            (2, 8, 1, 7),
+            (3, 9, 2, 8),
+            (4, 10, 3, 9), // aborted ahead branch
+            (4, 11, 3, 9), // committed ahead branch
+        ],
+    );
+    set_control_next_xid(fx.dir.path(), 20);
+    set_pg_xact_status(fx.dir.path(), 10, 2);
+    set_pg_xact_status(fx.dir.path(), 11, 1);
+    let (stdout, stderr, code) = run_check_wal(fx.dir.path(), &wal_dir, false);
+    assert_eq!(code, 1);
+    assert!(
+        stderr.contains("publisher fxid 11 status committed")
+            && stderr.contains("is ahead of live effective generation 3"),
+        "{stderr}"
+    );
+    assert!(
+        stdout.contains("Columnar WAL aborted generation records ignored: 1\n"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("Columnar WAL generations missing: 1\n"),
+        "{stdout}"
+    );
+}
+
+#[test]
+fn walgen_check_aborted_ahead_does_not_mask_malformed_or_conflicting_duplicate_records() {
+    // Malformed record alongside a provably aborted ahead record still fails.
+    let fx = walgen_fixture("walgen-aborted-plus-malformed", true);
+    let wal_dir = write_walgen_segment(
+        fx.dir.path(),
+        "wal_aborted_malformed",
+        &canonical_plus_ahead(10),
+    );
+    let mut seg = TestWalSeg::new(1, 2);
+    let _ = append_raw_table_dir_gen(&mut seg, &[0xAB; 10]);
+    let _ = write_wal_segment(&wal_dir, 1, 2, &seg);
+    set_control_next_xid(fx.dir.path(), 20);
+    set_pg_xact_status(fx.dir.path(), 10, 2);
+    let (stdout, stderr, code) = run_check_wal(fx.dir.path(), &wal_dir, false);
+    assert_eq!(code, 1);
+    assert!(
+        stderr.contains("malformed SMGR TABLE_DIR_GEN record at LSN ")
+            && stderr.contains("payload is 10 bytes (expected 44"),
+        "{stderr}"
+    );
+    assert!(
+        stdout.contains("Bad columnar WAL generations: 1\n"),
+        "{stdout}"
+    );
+
+    // Conflicting duplicate TABLE_DIR_GEN records at the same LSN in two WAL
+    // directories still fail in the scanner even with aborted publisher
+    // evidence present.
+    let fx = walgen_fixture("walgen-aborted-conflicting-dup", true);
+    let wal_a = write_walgen_segment(fx.dir.path(), "wal_conflict_a", &canonical_plus_ahead(10));
+    let wal_b = write_walgen_segment(fx.dir.path(), "wal_conflict_b", &canonical_plus_ahead(11));
+    set_control_next_xid(fx.dir.path(), 20);
+    set_pg_xact_status(fx.dir.path(), 10, 2);
+    set_pg_xact_status(fx.dir.path(), 11, 2);
+    let (_, stderr, code) = run(&[
+        "--check",
+        "--wal-dir",
+        wal_a.to_str().expect("wal path"),
+        "--wal-dir",
+        wal_b.to_str().expect("wal path"),
+        fx.dir.path_str(),
+    ]);
+    assert_eq!(code, 1);
+    assert!(
+        stderr.contains("conflicting duplicate SMGR TABLE_DIR_GEN record at LSN "),
+        "{stderr}"
+    );
+}
+
 #[test]
 fn wal_scan_handles_zero_tail_with_recycled_stale_pages_and_resumes_next_segment() {
     let dir = simple_valid_cluster("wal-recycled-tail");
@@ -4347,6 +4726,153 @@ fn walgen_repair_refuses_stale_tmp_and_non_shutdown_cluster_without_writes() {
         snapshot_tree(fx.dir.path()),
         "non-shutdown refusal must not write"
     );
+}
+
+#[test]
+fn walgen_repair_ignores_provably_aborted_ahead_records_and_repairs_safely() {
+    // Already-valid WALGEN with an aborted ahead WAL record: safe no-op.
+    let fx = walgen_fixture("walgen-repair-aborted-ahead-valid", true);
+    let wal_dir = write_walgen_segment(
+        fx.dir.path(),
+        "wal_aborted_ahead",
+        &canonical_plus_ahead(10),
+    );
+    set_control_state(fx.dir.path(), DB_SHUTDOWNED);
+    set_control_next_xid(fx.dir.path(), 20);
+    set_pg_xact_status(fx.dir.path(), 10, 0); // crash-implicit abort
+    let before = snapshot_tree(fx.dir.path());
+    let (stdout, stderr, code) = run_walgen_repair_in(fx.dir.path(), &wal_dir);
+    assert_eq!(code, 0, "{stderr}");
+    assert!(
+        stdout.contains("WALGEN repaired: 0\n")
+            && stdout.contains("WALGEN already valid: 1\n")
+            && stdout.contains("WALGEN aborted WAL generation records ignored: 1\n"),
+        "{stdout}"
+    );
+    assert_eq!(
+        before,
+        snapshot_tree(fx.dir.path()),
+        "already-valid repair must not modify files"
+    );
+    let (_, verbose_err, verbose_code) = run(&[
+        "--repair-walgen",
+        "--verbose",
+        "--wal-dir",
+        wal_dir.to_str().expect("wal path"),
+        fx.dir.path_str(),
+    ]);
+    assert_eq!(verbose_code, 0, "{verbose_err}");
+    assert!(
+        verbose_err.contains(
+            "ignored 1 TABLE_DIR_GEN WAL record(s) from provably aborted publisher(s) ahead of effective generation 3"
+        ),
+        "{verbose_err}"
+    );
+
+    // Missing/corrupt WALGEN with an explicitly aborted ahead record can be
+    // reconstructed from the valid effective chain only.
+    for (label, clog_status, mutated) in [
+        ("walgen-repair-aborted-ahead-missing", 2u8, false),
+        ("walgen-repair-aborted-ahead-corrupt", 2u8, true),
+    ] {
+        let fx = walgen_fixture(label, true);
+        let wal_dir = write_walgen_segment(
+            fx.dir.path(),
+            "wal_aborted_ahead",
+            &canonical_plus_ahead(10),
+        );
+        set_control_state(fx.dir.path(), DB_SHUTDOWNED);
+        set_control_next_xid(fx.dir.path(), 20);
+        set_pg_xact_status(fx.dir.path(), 10, clog_status);
+        let stamp_path = fx.mdir.join(WALGEN_FILE_NAME);
+        if mutated {
+            write_file(&stamp_path, b"pgrc-walgen 1\n3");
+        } else {
+            std::fs::remove_file(&stamp_path).expect("remove WALGEN");
+        }
+        let (stdout, stderr, code) = run_walgen_repair_in(fx.dir.path(), &wal_dir);
+        assert_eq!(code, 0, "{label}: {stderr}");
+        assert!(
+            stdout.contains("WALGEN repaired: 1\n")
+                && stdout.contains("WALGEN aborted WAL generation records ignored: 1\n"),
+            "{label}: {stdout}"
+        );
+        assert_eq!(
+            std::fs::read(&stamp_path).expect("read repaired WALGEN"),
+            expected_walgen_gen34(),
+            "{label}"
+        );
+        assert!(!fx.mdir.join("WALGEN.tmp").exists(), "{label}");
+        let (_, check_err, check_code) = run_check_wal(fx.dir.path(), &wal_dir, false);
+        assert_eq!(check_code, 0, "{label} post-repair check: {check_err}");
+    }
+}
+
+#[test]
+fn walgen_repair_refuses_ahead_records_without_provable_abort() {
+    let cases: Vec<(&str, i32, Option<u8>, bool, &str)> = vec![
+        (
+            "walgen-repair-ahead-committed",
+            DB_SHUTDOWNED,
+            Some(1),
+            false,
+            "status committed",
+        ),
+        (
+            "walgen-repair-ahead-recovery-in-progress",
+            DB_SHUTDOWNED_IN_RECOVERY,
+            Some(0),
+            false,
+            "status in-progress",
+        ),
+        (
+            "walgen-repair-ahead-prepared",
+            DB_SHUTDOWNED,
+            Some(0),
+            true,
+            "prepared-transaction state file exists",
+        ),
+        (
+            "walgen-repair-ahead-unknown",
+            DB_SHUTDOWNED,
+            None,
+            false,
+            "status unknown",
+        ),
+    ];
+    for (label, state, clog_status, prepared, expected) in cases {
+        let fx = walgen_fixture(label, true);
+        let wal_dir =
+            write_walgen_segment(fx.dir.path(), "wal_ahead_refuse", &canonical_plus_ahead(10));
+        set_control_state(fx.dir.path(), state);
+        set_control_next_xid(fx.dir.path(), 20);
+        if let Some(status) = clog_status {
+            set_pg_xact_status(fx.dir.path(), 10, status);
+        }
+        if prepared {
+            write_file(
+                &fx.dir.path().join("pg_twophase/000000000000000A"),
+                b"prepared",
+            );
+        }
+        std::fs::remove_file(fx.mdir.join(WALGEN_FILE_NAME)).expect("remove WALGEN");
+        let before = snapshot_tree(fx.dir.path());
+        let (_, stderr, code) = run_walgen_repair_in(fx.dir.path(), &wal_dir);
+        assert_eq!(code, 1, "{label}: {stderr}");
+        assert!(
+            stderr.contains("WALGEN repair refused")
+                && stderr.contains("missing_generation")
+                && stderr.contains("ahead of live effective generation 3")
+                && stderr.contains(expected),
+            "{label}: {stderr}"
+        );
+        assert_eq!(
+            before,
+            snapshot_tree(fx.dir.path()),
+            "{label}: refusal must not modify files"
+        );
+        assert!(!fx.mdir.join("WALGEN.tmp").exists(), "{label}");
+    }
 }
 
 #[test]

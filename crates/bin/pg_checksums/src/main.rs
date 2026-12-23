@@ -39,6 +39,7 @@ mod columnar;
 mod repair;
 mod wal;
 mod walgen;
+mod xact;
 
 use std::collections::BTreeMap;
 use std::fs::{File, OpenOptions};
@@ -98,6 +99,7 @@ struct Stats {
     wal_gen_records: i64,
     wal_gen_bound: i64,
     wal_gen_missing: i64,
+    wal_gen_aborted_ignored: i64,
     bad_wal_generations: i64,
     saw_wal_generations: bool,
     manifest_table_bindings: i64,
@@ -1763,7 +1765,7 @@ fn main() {
             usage_hint();
             std::process::exit(1);
         }
-        match repair::repair_walgen(&datadir, &opt.wal_dirs) {
+        match repair::repair_walgen(&datadir, &opt.wal_dirs, &cf) {
             Ok(summary) => {
                 for line in &summary.repaired_dirs {
                     log_info(&format!("repaired WALGEN: {line}"));
@@ -1771,6 +1773,15 @@ fn main() {
                 println!("WALGEN repaired: {}", summary.repaired);
                 println!("WALGEN already valid: {}", summary.already_valid);
                 println!("WALGEN legacy skipped: {}", summary.legacy_skipped);
+                println!(
+                    "WALGEN aborted WAL generation records ignored: {}",
+                    summary.aborted_ignored
+                );
+                if opt.verbose {
+                    for note in &summary.notes {
+                        log_info(note);
+                    }
+                }
                 if opt.verbose && summary.repaired > 0 {
                     log_info(&format!(
                         "WALGEN repair wrote {} file(s) with durable WALGEN.tmp->WALGEN replace",
@@ -1878,9 +1889,11 @@ fn main() {
                 || !scan.malformed_generations.is_empty()
             {
                 ctx.stats.saw_wal_generations = true;
-                let outcome = walgen::bind_wal_generations(&ctx.tables, &scan.generations);
+                let oracle = xact::XactStatusOracle::new(&datadir, &cf);
+                let outcome = walgen::bind_wal_generations(&ctx.tables, &scan.generations, &oracle);
                 ctx.stats.wal_gen_bound += outcome.bound;
                 ctx.stats.wal_gen_missing += outcome.missing;
+                ctx.stats.wal_gen_aborted_ignored += outcome.aborted_ignored;
                 ctx.stats.bad_wal_generations += outcome.bad;
                 for msg in outcome.errors {
                     log_error(&msg);
@@ -1953,6 +1966,10 @@ fn main() {
             println!(
                 "Columnar WAL generations missing: {}",
                 ctx.stats.wal_gen_missing
+            );
+            println!(
+                "Columnar WAL aborted generation records ignored: {}",
+                ctx.stats.wal_gen_aborted_ignored
             );
         }
         if ctx.mode == Mode::Check {

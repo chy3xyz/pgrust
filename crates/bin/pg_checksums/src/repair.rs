@@ -15,7 +15,10 @@
 //!   `prev_gen` must agree with the reconstructed stamp;
 //! - if WAL generation records are supplied for the locator, the newest WAL
 //!   generation must equal the live effective generation and all observed
-//!   records/base links must agree;
+//!   records/base links must agree; records ahead of the effective generation
+//!   whose `publisher_fxid` is provably aborted from offline `pg_xact` +
+//!   shutdown `pg_control` evidence are ignored and counted (committed,
+//!   prepared, in-progress, unknown, or ambiguous ahead records still refuse);
 //! - a non-zero base generation needs a base publisher from a held base
 //!   manifest and/or WAL records, and every available source must agree;
 //! - the complete candidate `WALGEN` image is validated through the same
@@ -38,10 +41,13 @@ use std::io::Write;
 use pgrc_format::manifest::MANIFEST_RESERVED_WALGEN;
 use pgrc_format::wal::{WalGen, WALGEN_FILE_NAME, WALGEN_TMP_FILE_NAME};
 
+use controldata_utils::ControlFileData;
+
 use crate::binding::{self, TableBinding};
 use crate::columnar;
 use crate::wal::{self, WalGenRecord};
 use crate::walgen;
+use crate::xact::XactStatusOracle;
 
 #[derive(Debug)]
 pub(crate) enum RepairError {
@@ -64,7 +70,9 @@ pub(crate) struct RepairSummary {
     pub(crate) repaired: i64,
     pub(crate) already_valid: i64,
     pub(crate) legacy_skipped: i64,
+    pub(crate) aborted_ignored: i64,
     pub(crate) repaired_dirs: Vec<String>,
+    pub(crate) notes: Vec<String>,
 }
 
 enum TablePlan {
@@ -230,7 +238,8 @@ fn plan_table(
     table: &TableBinding,
     current: Option<&[u8]>,
     all_records: &[WalGenRecord],
-) -> Result<TablePlan, String> {
+    oracle: &XactStatusOracle,
+) -> Result<(TablePlan, i64, Vec<String>), String> {
     let locator = format!("{}/{}/{}", table.spc, table.db, table.relfilenumber);
     let records = walgen::records_for_table(all_records, table);
     let effective = table.current.gen;
@@ -243,9 +252,19 @@ fn plan_table(
         .manifests
         .values()
         .any(|(m, _)| m.header.reserved & MANIFEST_RESERVED_WALGEN != 0);
+    let (records, ignored_aborted) = walgen::partition_aborted_ahead(&records, effective, oracle);
+    let mut notes = Vec::new();
+    if !ignored_aborted.is_empty() {
+        notes.push(walgen::ignored_aborted_note(
+            &table.dir_path,
+            &locator,
+            effective,
+            &ignored_aborted,
+        ));
+    }
     if !stamped {
-        if current.is_none() && records.is_empty() {
-            return Ok(TablePlan::Legacy);
+        if current.is_none() && records.is_empty() && ignored_aborted.is_empty() {
+            return Ok((TablePlan::Legacy, 0, notes));
         }
         return Err(format!(
             "legacy unstamped directory for locator {locator} has WALGEN or WAL generation records; refusing automatic repair"
@@ -259,10 +278,14 @@ fn plan_table(
 
     // If WAL covers this locator at all, it must cover the newest publish:
     // ahead means files are missing; behind means WAL is incomplete.
-    if let Some(latest) = records.iter().map(|r| r.stamp.gen).max() {
+    if let Some(latest_rec) = records.iter().copied().max_by_key(|r| r.stamp.gen) {
+        let latest = latest_rec.stamp.gen;
         if latest > effective {
+            let verdict = oracle.verdict(latest_rec.stamp.publisher_fxid);
             return Err(format!(
-                "missing_generation: WAL generation record gen {latest} for locator {locator} is ahead of live effective generation {effective}; its published files are missing"
+                "missing_generation: WAL generation record gen {latest} for locator {locator} is ahead of live effective generation {effective}; its published files are missing (publisher fxid {} status {})",
+                latest_rec.stamp.publisher_fxid,
+                verdict.describe()
             ));
         }
         if latest < effective {
@@ -323,6 +346,7 @@ fn plan_table(
         }
     }
 
+    let ignored_count = ignored_aborted.len() as i64;
     let base_publisher = if base_gen == 0 {
         0
     } else {
@@ -365,14 +389,14 @@ fn plan_table(
         ));
     }
     let bytes = stamp.encode().into_bytes();
-    if let Err(issues) = walgen::check_candidate_stamp(table, &records, &bytes) {
+    if let Err(issues) = walgen::check_candidate_stamp(table, &records, &bytes, oracle) {
         return Err(format!(
             "reconstructed WALGEN for locator {locator} failed binding validation: {}",
             issues.join("; ")
         ));
     }
     if current == Some(bytes.as_slice()) {
-        return Ok(TablePlan::AlreadyValid);
+        return Ok((TablePlan::AlreadyValid, ignored_count, notes));
     }
     let details = if base_gen == 0 {
         format!(
@@ -385,11 +409,15 @@ fn plan_table(
             records.len()
         )
     };
-    Ok(TablePlan::Repair {
-        dir: table.dir_path.clone(),
-        bytes,
-        details,
-    })
+    Ok((
+        TablePlan::Repair {
+            dir: table.dir_path.clone(),
+            bytes,
+            details,
+        },
+        ignored_count,
+        notes,
+    ))
 }
 
 fn cleanup_tmp(tmp: &str, mut message: String) -> String {
@@ -449,8 +477,10 @@ fn write_stamp(dir: &str, bytes: &[u8]) -> Result<(), String> {
 pub(crate) fn repair_walgen(
     datadir: &str,
     wal_dirs: &[String],
+    cf: &ControlFileData,
 ) -> Result<RepairSummary, RepairError> {
     let scan = wal::scan_wal_dirs(wal_dirs).map_err(RepairError::Refused)?;
+    let oracle = XactStatusOracle::new(datadir, cf);
     if !scan.malformed_generations.is_empty() {
         return Err(RepairError::Refused(format!(
             "provided WAL has malformed TABLE_DIR_GEN record(s): {}",
@@ -480,8 +510,12 @@ pub(crate) fn repair_walgen(
                 continue;
             }
         };
-        match plan_table(&table, current.as_deref(), &scan.generations) {
-            Ok(plan) => plans.push(plan),
+        match plan_table(&table, current.as_deref(), &scan.generations, &oracle) {
+            Ok((plan, ignored, notes)) => {
+                summary.aborted_ignored += ignored;
+                summary.notes.extend(notes);
+                plans.push(plan);
+            }
             Err(why) => errors.push(format!("table \"{dir}\": {why}")),
         }
     }

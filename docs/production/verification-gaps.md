@@ -498,6 +498,48 @@ verify. It is not a verification pass.
   runs), W152 16 PASS stages, JSON report PASS; evidence under
   `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w158-walgen-ci/`. Hosted CI
   Actions remain disabled (HTTP 422); no hosted run claimed.
+- W165 update: added conservative offline commit-status awareness to
+  `pg_checksums --check --wal-dir` and `--repair-walgen` (new
+  `crates/bin/pg_checksums/src/xact.rs`; `walgen.rs`/`repair.rs`/`main.rs`):
+  publisher fxids are classified from the stopped PGDATA's `pg_xact` CLOG
+  (2-bit SLRU layout, full `BLCKSZ` page required; missing/truncated is
+  unknown) plus shutdown `pg_control` `checkPointCopy.nextXid` (fxid must be
+  below `nextXid` and match `FullTransactionIdFromAllowableAt(nextXid, xid)`;
+  recycled/older-epoch slots unknown). CLOG `ABORTED` is aborted, `COMMITTED`
+  committed, `SUB_COMMITTED` unknown; `IN_PROGRESS` is a crash-implicit abort
+  only for clean primary `DB_SHUTDOWNED` shutdown in-window with no
+  `pg_twophase/<epoch:08X><xid:08X>` file (recovery/standby state or prepared
+  state stays in-progress and fails closed). Ahead-of-effective
+  `TABLE_DIR_GEN` records from provably aborted publishers are ignored and
+  counted (`Columnar WAL aborted generation records ignored`; repair
+  `WALGEN aborted WAL generation records ignored`; verbose per-table note);
+  committed/in-progress/prepared/unknown ahead still fail typed
+  `missing_generation` with status reason, malformed/conflicting duplicates
+  still fail, and `WALGEN`/CURRENT stamp binding is unchanged. Repair plans
+  from the active chain after ignored aborted ahead records (valid stamp
+  no-op, missing/corrupt rebuilt from effective chain) and refuses unproven
+  ahead records without writes. Tests: `pg_checksums_cli` **60 CLI + 17 unit**
+  on macOS (**61 CLI + 17 unit** on Linux including the cfg-gated shim test;
+  was 55/56 + 13), fmt/clippy/security-ratchet pass; new CLI tests cover
+  explicit/crash-implicit abort pass + diagnostics, committed/recovery-
+  in-progress/prepared/unknown/truncated/epoch-aliased refusal, aborted
+  non-masking of committed/malformed/conflicting duplicates, and repair
+  safe/refusal paths. Live Linux arm64 (`postgres:18 --network none`, W161
+  pgrust artifact + fresh `pg_checksums` SHA-256
+  `805e491af772d01ea86edba79c8647466d394a5361ce31674dc636ba679a8a6e`): real
+  crash-killed uncommitted publish (committed gen 3, uncommitted gen 4..6
+  publisher 758, `pg_xact` status 0 in-progress) after recovery; offline
+  check exited 0 read-only with 3 aborted records ignored/3 bound/0 missing/
+  0 bad, repair no-op exited 0 with ignored 3 and zero file changes; CLOG
+  committed flip, prepared file, and missing `pg_xact` copies exited 1 typed
+  with ignored 0; committed retry gen 6 check PASS; `W165_LIVE_RESULT: PASS`,
+  evidence `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w165-walgen-offline/`.
+  Remaining limits: relies on cleanly stopped primary PGDATA `pg_xact` +
+  `pg_control` (no WAL commit/abort epoch correlation), standby/PITR
+  `DB_SHUTDOWNED_IN_RECOVERY` in-progress and prepared/subcommitted publishers
+  stay conservative refusals, no true power-loss/torn-write lab (dm-flakey
+  absent), multi-node fencing/scale soak/x86_64/archive-offsite-encryption
+  and hosted workflow dispatch remain open.
 - W124 update: fixed two offline-tool correctness gaps and re-ran the W120 live
   Linux validation with rebuilt workspace binaries on the W109 arm64 artifact:
   `pg_checksums` now skips pgrust `pgrcolumnar` per-table directories
