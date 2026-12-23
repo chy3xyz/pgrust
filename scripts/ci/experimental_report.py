@@ -179,6 +179,41 @@ def require_sync_report(report, label):
     check(load.get("latency_ms_avg", 0) <= load.get("avg_latency_threshold_ms", 0), "%s high-load average latency exceeded its sanity bound" % label)
     check(load.get("elapsed_ms", 0) > 0, "%s high-load must record elapsed_ms" % label)
     tls = report.get("tls", {})
+    cascade = report.get("cascade", {})
+    chain = report.get("promotion_chain", {})
+    if cascade.get("enabled") is True:
+        step = step_by_name(report, "cascade_sync")
+        check(step.get("status") == "PASS", "%s cascade_sync step must be PASS" % label)
+        check(bool(cascade.get("rows")), "%s cascade must record acked cascade rows" % label)
+        check(bool(cascade.get("checksum")), "%s cascade must record acked-row checksum" % label)
+        check(cascade.get("standby_sync_priority") == 0, "%s cascading walsender sync_priority must be 0" % label)
+        check(cascade.get("standby_sync_state") == "async", "%s cascading walsender sync_state must be async" % label)
+        check(cascade.get("sync_names_on_standby_ignored") is True, "%s cascade must show sync names on standby are ignored for cascading sender" % label)
+        check(cascade.get("remote_apply_wait_event") == "SyncRep", "%s cascade remote_apply wait event must be SyncRep" % label)
+        check(cascade.get("cascade_received_while_upstream_replay_paused") is True, "%s cascade must receive WAL while upstream replay is paused" % label)
+        check(cascade.get("dead_cascade_async_commit_acked") is True, "%s dead cascaded standby must not block primary sync commits" % label)
+        check(cascade.get("caught_up") is True, "%s restarted cascaded standby must catch up" % label)
+        check(cascade.get("followed_promotion") is True, "%s cascaded standby must follow promotion" % label)
+        check((cascade.get("followed_timeline") or 0) >= 2, "%s cascaded standby must report followed timeline >= 2" % label)
+        if label.endswith("TLS/SCRAM"):
+            check(bool(cascade.get("client_ssl_version")), "sync-rep-tls cascade must record client TLS version")
+            check(cascade.get("walsender_ssl") is True, "sync-rep-tls cascade must observe TLS cascading walsender")
+            check(bool(cascade.get("walsender_tls_version")), "sync-rep-tls cascade must record cascading walsender TLS version")
+    if chain.get("enabled") is True:
+        step = step_by_name(report, "promotion_chain")
+        check(step.get("status") == "PASS", "%s promotion_chain step must be PASS" % label)
+        check(chain.get("rebuilt_from_promoted") is True, "%s chain must rebuild standby from promoted node" % label)
+        check((chain.get("first_timeline") or 0) >= 2, "%s chain first timeline must be >= 2" % label)
+        check(chain.get("second_timeline") == (chain.get("first_timeline") or 0) + 1, "%s chain timeline must bump by 1" % label)
+        check(bool(chain.get("acked_rows")), "%s chain must record acked rows" % label)
+        check(bool(chain.get("checksum")), "%s chain must record checksum" % label)
+        check(chain.get("sync_standby_state") == "sync", "%s rebuilt standby must be sync" % label)
+        check(chain.get("copied_sync_blocked") is True, "%s chain copied sync names must block until cleared" % label)
+        check(chain.get("copied_sync_cleared") is True, "%s chain copied sync names must be cleared and wake waiter" % label)
+        check((chain.get("post_promote_rows") or 0) >= 1, "%s chain must commit rows after clearing sync names" % label)
+        if label.endswith("TLS/SCRAM"):
+            check(chain.get("walsender_ssl") is True, "sync-rep-tls chain must observe TLS chain walsender")
+            check(bool(chain.get("post_promote_ssl_version")), "sync-rep-tls chain must record post-promote TLS version")
     if label.endswith("TLS/SCRAM"):
         step = step_by_name(report, "tls_scram")
         check(step.get("status") == "PASS", "sync-rep-tls tls_scram step must be PASS")
@@ -194,11 +229,11 @@ def require_sync_report(report, label):
             check(bool(tls.get(key)), "sync-rep-tls must record %s" % key)
     else:
         check(tls.get("enabled") is False, "sync-rep default run must report tls.enabled=false")
-    return load, two_phase, tls
+    return load, two_phase, tls, cascade, chain
 
 
 def render_sync_rep(report, path):
-    load, two_phase, tls = require_sync_report(report, "sync-rep")
+    load, two_phase, tls, cascade, chain = require_sync_report(report, "sync-rep")
     summary_header("Synchronous replication live drill (default trust path)", path)
     print("- Result: **PASS** (exit_code=0); disposable pgrust primary + two standbys; `production_supported=false`; not production HA/failover evidence.")
     print("- 2PC: PREPARE waited=%s (%s), COMMIT PREPARED waited=%s (%s), dead-standby PREPARE waited=%s, rows_applied=%s."
@@ -213,10 +248,23 @@ def render_sync_rep(report, path):
              load.get("all_rows_present_primary"), load.get("all_rows_present_standby"),
              load.get("sync_standby_state")))
     print("- TLS: enabled=%s (default trust path)." % tls.get("enabled"))
+    if cascade.get("enabled") is True:
+        print("- Cascade (primary -> s1 -> s3): rows=%s checksum=%s; cascading walsender priority=%s state=%s; upstream replay paused with remote_apply wait=%s and cascade received WAL=%s; dead cascade commit acked=%s; caught_up=%s; followed_promotion=%s timeline=%s."
+              % (cascade.get("rows"), cascade.get("checksum"), cascade.get("standby_sync_priority"),
+                 cascade.get("standby_sync_state"), cascade.get("remote_apply_wait_event"),
+                 cascade.get("cascade_received_while_upstream_replay_paused"),
+                 cascade.get("dead_cascade_async_commit_acked"), cascade.get("caught_up"),
+                 cascade.get("followed_promotion"), cascade.get("followed_timeline")))
+    if chain.get("enabled") is True:
+        print("- Promotion chain: rebuilt_from_promoted=%s timeline=%s->%s; acked_rows=%s checksum=%s; sync_state=%s; copied_sync blocked=%s cleared=%s; post_promote_rows=%s."
+              % (chain.get("rebuilt_from_promoted"), chain.get("first_timeline"),
+                 chain.get("second_timeline"), chain.get("acked_rows"), chain.get("checksum"),
+                 chain.get("sync_standby_state"), chain.get("copied_sync_blocked"),
+                 chain.get("copied_sync_cleared"), chain.get("post_promote_rows")))
 
 
 def render_sync_rep_tls(report, path):
-    load, two_phase, tls = require_sync_report(report, "sync-rep-tls TLS/SCRAM")
+    load, two_phase, tls, cascade, chain = require_sync_report(report, "sync-rep-tls TLS/SCRAM")
     summary_header("Synchronous replication live drill (--tls-scram path)", path)
     print("- Result: **PASS** (exit_code=0); disposable pgrust primary + two standbys over TLS/SCRAM; `production_supported=false`; not production HA/failover evidence.")
     print("- TLS/SCRAM: enabled=%s mode=%s auth=%s sslmode=%s nonssl_rejected=%s client=%s replica1=%s replica2=%s walsender=%s post_promote=%s."
@@ -235,6 +283,21 @@ def render_sync_rep_tls(report, path):
              load.get("latency_ms_max"), load.get("avg_latency_threshold_ms"),
              load.get("all_rows_present_primary"), load.get("all_rows_present_standby"),
              load.get("sync_standby_state")))
+    if cascade.get("enabled") is True:
+        print("- Cascade (primary -> s1 -> s3): rows=%s checksum=%s; cascading walsender priority=%s state=%s; upstream replay paused with remote_apply wait=%s and cascade received WAL=%s; dead cascade commit acked=%s; caught_up=%s; followed_promotion=%s timeline=%s; TLS client=%s walsender=%s."
+              % (cascade.get("rows"), cascade.get("checksum"), cascade.get("standby_sync_priority"),
+                 cascade.get("standby_sync_state"), cascade.get("remote_apply_wait_event"),
+                 cascade.get("cascade_received_while_upstream_replay_paused"),
+                 cascade.get("dead_cascade_async_commit_acked"), cascade.get("caught_up"),
+                 cascade.get("followed_promotion"), cascade.get("followed_timeline"),
+                 cascade.get("client_ssl_version"), cascade.get("walsender_tls_version")))
+    if chain.get("enabled") is True:
+        print("- Promotion chain: rebuilt_from_promoted=%s timeline=%s->%s; acked_rows=%s checksum=%s; sync_state=%s; copied_sync blocked=%s cleared=%s; post_promote_rows=%s; walsender_ssl=%s post_promote_tls=%s."
+              % (chain.get("rebuilt_from_promoted"), chain.get("first_timeline"),
+                 chain.get("second_timeline"), chain.get("acked_rows"), chain.get("checksum"),
+                 chain.get("sync_standby_state"), chain.get("copied_sync_blocked"),
+                 chain.get("copied_sync_cleared"), chain.get("post_promote_rows"),
+                 chain.get("walsender_ssl"), chain.get("post_promote_ssl_version")))
 
 
 def render_split_brain(report, path):

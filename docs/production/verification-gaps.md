@@ -610,6 +610,44 @@ verify. It is not a verification pass.
   hosted `sync-rep` CI dispatch remain open; evidence under
   `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w148-syncrep/`; see
   `docs/production/replication-live-results.md`.
+- W150 update: extended `scripts/replication/sync_replication_drill.sh` with
+  `--cascade` (+ `--cascade-port`, default 55455; primary -> sync s1 ->
+  cascading s3 served by s1's walsender) and `--promotion-chain` (rebuild s3
+  from promoted timeline-2 s1 with official `pg_basebackup`+`pg_verifybackup`,
+  attach as sync standby, write acked rows, promote s3 to timeline 3, verify
+  acked rows/full-table checksum preserved, clear copied sync names, verify
+  TLS across the chain). Live on the reused W140 Linux aarch64 artifact
+  (`/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w150-syncrep/`, official
+  PG18.7, no Rust change/bug found): offline tests **34/34** in `postgres:18
+  --network none`; trust 120 s soak x4 **87,435 acked, 729.4/s, p50/p95/p99
+  3.389/6.397/9.413 ms**; TLS/SCRAM 60 s soak x4 **45,992 acked, 771.9/s,
+  p50/p95/p99 3.117/5.974/8.908 ms**; native PG18.7 standbys 30 s soak x4
+  **23,210 acked, 781.1/s, p50/p95/p99 3.018/5.064/7.055 ms**; all 0 worker
+  errors, all acked rows primary+sync standby, pause/restart SyncRep waiters
+  5/4 released, statement_timeout ignored. Cascade in all runs: s3 streaming
+  from s1 not primary; s1 sync names `s3` still yields cascading walsender
+  `sync_priority=0`/`sync_state=async` (C synchronous cascade disallowed);
+  acked rows `600..604` checksum
+  `5:51020af811a876a017378d48e5a69a6f`; s1 replay paused -> primary
+  `remote_apply` blocked on `SyncRep` while s3 received/applied row 603 and s1
+  did not; dead s3 did not block primary sync row 604; restarted s3 caught up;
+  s3 followed promoted s1 to timeline 2 and applied row 421. Promotion chain:
+  rebuilt s3 from promoted s1, `sync_state=sync`, acked rows `700..703`,
+  timeline 2->3, checksum preserved (trust
+  `87562:0b00f064d42f86686f1019a5811aa52f`, TLS
+  `46119:30d604d1ff43265abda8f64ea5f12453`, native
+  `23337:f2699ecf420f8385d4927db091319a84`), copied sync names blocked row
+  704 on `SyncRep` until cleared then rows 704/705 committed; TLSv1.3
+  verified on cascade client/cascading walsender, chain walsender and
+  timeline-3 client. Report adds `cascade`/`promotion_chain` fields;
+  `experimental_report.py` sync-rep/sync-rep-tls fail-closed validators and
+  `.github/workflows/experimental-live-drills.yml` sync-rep trust/TLS/native
+  runs updated for cascade+chain (actionlint/YAML local PASS; hosted dispatch
+  still pending). Script-only change; no pgrust Rust bug found. Remaining:
+  HA fencing/quorum manager/automatic failover, hours/24-72h soak, real
+  partitions/netem/multi-host latency, power-loss/fsync faults,
+  x86_64/release/full-feature artifacts, arbitrary-length promotion chains,
+  cert rotation/mTLS/credential stores, hosted `sync-rep` dispatch.
 - W140 update: live-validated synchronous replication on a fresh Linux
   aarch64 `fast-profile` artifact (official PG18.7 tools, artifact under
   `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w140-syncrep/`): pgrust
@@ -1020,8 +1058,8 @@ The nightly `script-gates` job (Ubuntu 24.04, 30 min) runs two new
 - `script-dry-runs`: `--help` for every `scripts/ops/*.sh` and
   `scripts/replication/*.sh`; offline stub-binary self-tests
   `scripts/ops/test_pitr_drill.sh` (58 cases, W126/W134/W141) and
-  `scripts/replication/test_replication_drills.sh` (30 cases W127/W134/W140/
-  W142/W148, including `sync_replication_drill.sh` offline tests);
+  `scripts/replication/test_replication_drills.sh` (34 cases W127/W134/W140/
+  W142/W148/W150, including `sync_replication_drill.sh` offline tests);
   `scripts/soak/connection_soak.sh --dry-run`;
   `scripts/bench/reproducible_bench.sh --plan --database bench_test --schema
   w11_bench`; `scripts/release/build_release.sh --help`;

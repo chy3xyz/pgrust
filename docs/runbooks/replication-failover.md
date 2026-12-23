@@ -60,9 +60,22 @@ SIGSTOP pause and kill/restart fault injection and a `statement_timeout`
 C-semantics probe) and `--replica-flavor native` for pgrust primary ->
 official PG18.7 synchronous standbys; live trust, TLS/SCRAM+2PC+soak, and
 cross-flavor native runs PASSed on the reused Linux aarch64 artifact (no Rust
-change/bug found). RPO=0 is the acknowledged-commit safety property under an
-active synchronous configuration; it is **not** a production HA or
-automatic-failover claim (see §6.4 and W140/W142/W148 results in
+change/bug found). W150 added `--cascade` (primary -> sync s1 -> cascading s3:
+a cascading walsender is never a synchronous candidate, `sync_priority=0`/
+`sync_state=async` even when s1's `synchronous_standby_names` names s3;
+acked rows flow through the cascade; with s1 replay paused primary
+`remote_apply` waits on `SyncRep` while s3 receives received-not-replayed WAL;
+dead s3 does not block primary sync commits; s3 follows s1 promotion to
+timeline 2) and `--promotion-chain` (rebuild s3 from promoted s1 with official
+`pg_basebackup`, attach as sync standby, write acked rows, promote s3 to
+timeline 3 preserving acked rows/checksum, clear copied
+`synchronous_standby_names` with the same block-until-cleared behavior; TLS
+verified across the chain). Live trust 120 s soak (87,435 acked, p50/p95/p99
+3.389/6.397/9.413 ms), TLS 60 s soak (45,992 acked, 3.117/5.974/8.908 ms) and
+native 30 s soak with cascade+chain PASS, 0 worker errors (34 offline tests).
+RPO=0 is the acknowledged-commit safety property under an active synchronous
+configuration; it is **not** a production HA or automatic-failover claim (see
+§6.4 and W140/W142/W148/W150 results in
 `docs/production/replication-live-results.md`). Re-run the preflight matrix and drills against the
 exact pgrust binary and native PostgreSQL 18 build you deploy and archive the
 JSON reports as the evidence record.
@@ -468,6 +481,20 @@ scripts/replication/sync_replication_drill.sh \
   --timeout 30 --work-dir /tmp --report /tmp/pgrust-sync-rep-native-report.json
 ```
 
+Optional cascade and repeated-promotion scenarios (disposable only; opt-in,
+using `--cascade-port`, default 55455):
+
+```bash
+# Cascading sync standby primary -> s1 (sync) -> s3 (cascading, async-only)
+# plus repeated promotion chain (rebuild s3 from promoted s1, promote to tli 3)
+scripts/replication/sync_replication_drill.sh \
+  --pg-bin "$PG_BIN" --pgrust-bin "$PGRUST_BIN_DIR" \
+  --pgrust-share-dir "$PGRUST_PGSHAREDIR" --cascade --promotion-chain \
+  --primary-port 55452 --replica1-port 55453 --replica2-port 55454 \
+  --cascade-port 55455 --soak-seconds 120 --timeout 90 --work-dir /tmp \
+  --report /tmp/pgrust-sync-rep-cascade-report.json
+```
+
 The high-load step is bounded (`--load-workers` default 4, max 8;
 `--load-commits` default 25, max 200, total <=1000; timeout `2*--timeout`;
 average-latency sanity bound 2000 ms). The soak step is also bounded
@@ -492,7 +519,15 @@ Operational rules:
   assuming synchronous durability.
 - After promoting a pgrust/native standby that inherited
   `synchronous_standby_names`, clear it and reload before new writes;
-  `pg_stat_replication` should be empty and `sync_state` no longer applies.
+  `pg_stat_replication` should be empty (except any intentionally connected
+  cascading standby) and `sync_state` no longer applies. Repeat the same clear
+  on every subsequent promoted node in a multi-failover timeline chain.
+- A cascading standby is **not** a synchronous candidate in PostgreSQL/pgrust
+  (`am_cascading_walsender` forces `sync_priority=0`); listing it in
+  `synchronous_standby_names` does not make commits wait for it. Only name
+  direct standbys; a dead cascaded standby is async and must not gate primary
+  commits, and cascaded WAL can lag or receive received-not-replayed WAL
+  independently of the direct sync standby's replay.
 - Monitor `pg_stat_replication.sync_state`/`sync_priority`, lag, and
   `pg_stat_activity` `SyncRep` waiters; alert on lost sync standbys.
 
@@ -926,8 +961,9 @@ without starting a server; `test_replication_drills.sh` runs offline tests.
   standby names change (and periodically); record its JSON report and archive
   it with the failover drills (disposable sync semantics, not production HA).
   The weekly experimental workflow runs the trust and `--tls-scram` sync drill
-  in the `sync-rep` job (plus 23 offline replication tests); hosted dispatch
-  is pending and this is not a production/PR gate.
+  in the `sync-rep` job with `--cascade --promotion-chain` on trust/TLS/native
+  runs (plus 34 offline replication tests); hosted dispatch is pending and
+  this is not a production/PR gate.
 - Run the native PG18 reference `--replica-flavor native` promotion drill at
   least quarterly and after PostgreSQL minor upgrades or failover-procedure
   changes (or monthly for critical services); record measured RPO/RTO and

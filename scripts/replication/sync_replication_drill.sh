@@ -43,6 +43,22 @@
 #  11. --replica-flavor native: standbys are official PostgreSQL 18 servers
 #      (pgrust primary -> native PG18 synchronous standby cross-flavor mode);
 #      the same scenarios run against the native standby binaries.
+#  12. --cascade (optional): cascading standby scenario primary -> s1 -> s3
+#      on --cascade-port. s1 is the direct sync standby; s3 is a cascading
+#      receiver/sender served by s1's walsender. Verifies a cascading walsender
+#      is never a synchronous candidate (sync_priority=0/async even when s1's
+#      synchronous_standby_names names s3, matching C), acked rows replicate
+#      through the cascade, remote_apply waits on s1 replay while s3 can receive
+#      received-but-not-replayed WAL via the cascading sender's standby flush
+#      pointer, a dead cascaded standby does not block primary synchronous
+#      commits, and s3 follows s1 across promotion to timeline 2.
+#  13. --promotion-chain (optional): repeated promotion/timeline chain. After
+#      the first promotion (s1, timeline 2), rebuilds the third node from the
+#      promoted s1 with pg_basebackup, attaches it as a new sync standby,
+#      writes/verifies acked rows and table checksum, promotes that node to
+#      timeline 3, verifies acked rows/checksum survive, clears its copied
+#      synchronous_standby_names (blocks until cleared), and checks TLS/SCRAM
+#      across the chain under --tls-scram.
 #
 # This is disposable-artifact validation of the synchronous-commit safety
 # property (an acknowledged commit has been flushed/applied by the synced
@@ -72,6 +88,13 @@
 #   --soak-workers N         Concurrent soak commit workers (default 4, 1..8).
 #   --replica-flavor FLAVOR  Standby server flavor: pgrust (default) or native
 #                            (official PG18 postgres binaries from --pg-bin).
+#   --cascade                Add the cascading synchronous standby scenario
+#                            (primary -> s1 -> s3 on --cascade-port).
+#   --promotion-chain        Add the repeated promotion/timeline chain
+#                            (rebuild s3 from promoted s1, sync-write, promote
+#                            to timeline 3, clear copied sync config).
+#   --cascade-port PORT      Disposable third node port used by --cascade and
+#                            --promotion-chain (default 55455; 5432 refused).
 #   --keep                   Keep the run directory on exit.
 #   --check                  Validate tools/versions/ports/work dir and print
 #                            the planned scenarios; start no server, write
@@ -160,6 +183,36 @@ SOAK_RESTART_WAITERS=0
 SOAK_QUEUED_RELEASED=0
 SOAK_STATEMENT_TIMEOUT_IGNORED=0
 SOAK_PIDS=()
+CASCADE=0
+PROMOTION_CHAIN=0
+CASCADE_PORT=${REPL_CASCADE_PORT:-55455}
+CASCADE_ENABLED=0
+CASCADE_ROWS=""
+CASCADE_CHECKSUM=""
+CASCADE_SYNC_PRIORITY=0
+CASCADE_SYNC_STATE=""
+CASCADE_SYNC_NAMES_IGNORED=0
+CASCADE_PAUSE_WAIT_EVENT=""
+CASCADE_PAUSE_RECEIVED=0
+CASCADE_DEAD_STANDBY_ACKED=0
+CASCADE_CAUGHT_UP=0
+CASCADE_FOLLOWED_PROMOTION=0
+CASCADE_FOLLOWED_TIMELINE=0
+CASCADE_TLS_VERSION=""
+CASCADE_WALSENDER_SSL=0
+CASCADE_WALSENDER_TLS_VERSION=""
+PROMOTION_CHAIN_ENABLED=0
+CHAIN_REBUILT_FROM_PROMOTED=0
+CHAIN_FIRST_TIMELINE=0
+CHAIN_SECOND_TIMELINE=0
+CHAIN_ACKED_ROWS=""
+CHAIN_CHECKSUM=""
+CHAIN_SYNC_STATE=""
+CHAIN_COPIED_SYNC_BLOCKED=0
+CHAIN_COPIED_SYNC_CLEARED=0
+CHAIN_POST_PROMOTE_ROWS=0
+CHAIN_POST_PROMOTE_SSL_VERSION=""
+CHAIN_WALSENDER_SSL=0
 
 PG_PSQL=""
 PG_BASEBACKUP=""
@@ -190,8 +243,10 @@ remote_apply vs on with replay paused, SyncRep cancel, dead-standby blocking,
 promotion RPO=0 for acked commits, clearing sync config on the promoted node,
 optional --tls-scram TLS/SCRAM verification, 2PC (PREPARE/COMMIT PREPARED)
 sync waits, a bounded concurrent high-load commit latency/throughput sanity
-check, and a bounded sustained soak with p50/p95/p99 latency plus standby
-pause/reconnect/restart fault injection.
+check, a bounded sustained soak with p50/p95/p99 latency plus standby
+pause/reconnect/restart fault injection, optional cascading synchronous
+standby (--cascade), and an optional repeated promotion/timeline chain
+(--promotion-chain).
 
 Options:
   --pg-bin DIR             Official PostgreSQL 18 bin dir with psql,
@@ -223,6 +278,19 @@ Options:
                            (official PostgreSQL 18 postgres from --pg-bin).
                            native exercises pgrust primary -> native PG18
                            synchronous standby cross-flavor streaming.
+  --cascade                Add cascading sync standby primary -> s1 -> s3:
+                           s3 streams from s1; cascading walsender is never a
+                           sync candidate (priority 0), acked rows reach s3,
+                           remote_apply blocks on s1 replay while s3 can receive
+                           received-not-replayed WAL, dead s3 does not block
+                           primary sync commits, and s3 follows s1 promotion.
+  --promotion-chain        After promotion to timeline 2, rebuild s3 from the
+                           promoted s1 with pg_basebackup, attach it as a new
+                           synchronous standby, write acked rows, promote s3
+                           to timeline 3, verify rows/checksum/copied sync
+                           config reset and TLS across the chain.
+  --cascade-port PORT      Disposable third node port for --cascade /
+                           --promotion-chain (default 55455; 5432 refused).
   --keep                   Keep the disposable run directory on exit.
   --check                  Validate tools/versions/ports/work dir and print
                            the planned scenarios without starting a server or
@@ -238,6 +306,9 @@ Notes:
     evidence: no fencing, no automatic failover, no quorum manager, no
     long-duration soak/network-partition/power-loss test. The bounded soak is
     a disposable safety/latency sanity check, not a production SLA/soak gate.
+    Cascading synchronous standby is impossible by design (C sets cascading
+    walsender sync priority 0); --cascade validates that boundary and cascaded
+    streaming/sync behavior without claiming cascaded synchronous durability.
   - By default no passwords are used; disposable clusters use trust on
     127.0.0.1. With --tls-scram a random disposable SCRAM password is
     generated and kept only in a mode-0600 passfile inside the run dir.
@@ -408,6 +479,23 @@ while [ $# -gt 0 ]; do
             REPLICA_FLAVOR=${1#*=}
             shift
             ;;
+        --cascade)
+            CASCADE=1
+            shift
+            ;;
+        --promotion-chain)
+            PROMOTION_CHAIN=1
+            shift
+            ;;
+        --cascade-port)
+            need_value "$1" "$#"
+            CASCADE_PORT=$2
+            shift 2
+            ;;
+        --cascade-port=*)
+            CASCADE_PORT=${1#*=}
+            shift
+            ;;
         --keep)
             KEEP=1
             shift
@@ -463,6 +551,13 @@ case "$REPLICA_FLAVOR" in
     pgrust|native) ;;
     *) usage_error "--replica-flavor must be pgrust or native" ;;
 esac
+rc=0
+validate_port "$CASCADE_PORT" || rc=$?
+if [ "$rc" -eq 2 ]; then
+    usage_error "cascade port 5432 is reserved; choose a private port"
+elif [ "$rc" -ne 0 ]; then
+    usage_error "cascade port '$CASCADE_PORT' must be an integer in 1024..65535"
+fi
 if [ "$TLS_SCRAM" -eq 1 ]; then
     TLS_MODE="self-signed-disposable"
     TLS_AUTH="scram-sha-256"
@@ -487,6 +582,11 @@ for spec in "primary:$PRIMARY_PORT" "replica1:$REPLICA1_PORT" "replica2:$REPLICA
 done
 if [ "$PRIMARY_PORT" = "$REPLICA1_PORT" ] || [ "$PRIMARY_PORT" = "$REPLICA2_PORT" ] || [ "$REPLICA1_PORT" = "$REPLICA2_PORT" ]; then
     usage_error "primary/replica1/replica2 ports must be distinct"
+fi
+if [ "$CASCADE" -eq 1 ] || [ "$PROMOTION_CHAIN" -eq 1 ]; then
+    if [ "$CASCADE_PORT" = "$PRIMARY_PORT" ] || [ "$CASCADE_PORT" = "$REPLICA1_PORT" ] || [ "$CASCADE_PORT" = "$REPLICA2_PORT" ]; then
+        usage_error "cascade port must be distinct from primary/replica1/replica2 ports"
+    fi
 fi
 
 if [ ! -d "$WORK_DIR" ] || [ ! -w "$WORK_DIR" ]; then
@@ -590,7 +690,7 @@ if [ "$CHECK_ONLY" -eq 1 ]; then
     printf 'pgrust_initdb: %s\n' "$PGRUST_INITDB_VERSION"
     printf 'pgrust_share: %s\n' "$PGRUST_SHARE"
     printf 'replica_flavor: %s (%s)\n' "$REPLICA_FLAVOR" "$REPLICA_VERSION"
-    printf 'ports: primary=%s replica1=%s replica2=%s\n' "$PRIMARY_PORT" "$REPLICA1_PORT" "$REPLICA2_PORT"
+    printf 'ports: primary=%s replica1=%s replica2=%s cascade=%s\n' "$PRIMARY_PORT" "$REPLICA1_PORT" "$REPLICA2_PORT" "$CASCADE_PORT"
     printf 'work_dir: %s\n' "$WORK_DIR"
     if [ "$TLS_SCRAM" -eq 1 ]; then
         printf 'tls: enabled mode=%s auth=%s sslmode=%s\n' "$TLS_MODE" "$TLS_AUTH" "$TLS_SSLMODE"
@@ -603,7 +703,20 @@ if [ "$CHECK_ONLY" -eq 1 ]; then
     else
         printf 'soak: seconds=%s workers=%s fault_injection=pause+restart\n' "$SOAK_SECONDS" "$SOAK_WORKERS"
     fi
-    printf 'scenarios: config-validation priority-first-takeover quorum-any1-any2 remote-apply-replay-pause cancel-wait dead-standby promotion-rpo0 promoted-sync-reset tls-scram twophase-sync high-load-latency soak-sync-faults cross-flavor-standby\n'
+    if [ "$CASCADE" -eq 1 ]; then
+        printf 'cascade: enabled port=%s cascading_standby=async-only\n' "$CASCADE_PORT"
+    else
+        printf 'cascade: disabled\n'
+    fi
+    if [ "$PROMOTION_CHAIN" -eq 1 ]; then
+        printf 'promotion_chain: enabled rebuilt_from_promoted_timeline_2_to_3 port=%s\n' "$CASCADE_PORT"
+    else
+        printf 'promotion_chain: disabled\n'
+    fi
+    scenarios='config-validation priority-first-takeover quorum-any1-any2 remote-apply-replay-pause cancel-wait dead-standby promotion-rpo0 promoted-sync-reset tls-scram twophase-sync high-load-latency soak-sync-faults cross-flavor-standby'
+    if [ "$CASCADE" -eq 1 ]; then scenarios="$scenarios cascade-sync"; fi
+    if [ "$PROMOTION_CHAIN" -eq 1 ]; then scenarios="$scenarios promotion-chain"; fi
+    printf 'scenarios: %s\n' "$scenarios"
     exit 0
 fi
 
@@ -626,12 +739,14 @@ STEPS_FILE="$RUN_DIR/steps.tsv"
 PRIMARY_DATA="$RUN_DIR/primary"
 R1_DATA="$RUN_DIR/r1"
 R2_DATA="$RUN_DIR/r2"
+R3_DATA="$RUN_DIR/r3"
 SOCKET_DIR="$RUN_DIR/sock"
 LOG_DIR="$RUN_DIR/logs"
 mkdir -p "$PRIMARY_DATA" "$R1_DATA" "$R2_DATA" "$SOCKET_DIR" "$LOG_DIR"
 PRIMARY_LOG="$LOG_DIR/primary.log"
 R1_LOG="$LOG_DIR/r1.log"
 R2_LOG="$LOG_DIR/r2.log"
+R3_LOG="$LOG_DIR/r3.log"
 
 export PGRUST_PGSHAREDIR="$PGRUST_SHARE"
 export RUST_MIN_STACK=${RUST_MIN_STACK:-33554432}
@@ -655,10 +770,11 @@ if [ "$TLS_SCRAM" -eq 1 ]; then
     chmod 644 "$TLS_CERT"
     TLS_PASSWORD=$("$OPENSSL_BIN" rand -hex 16) || die "cannot generate disposable TLS/SCRAM password"
     umask 077
-    printf '127.0.0.1:%s:*:%s:%s\n127.0.0.1:%s:*:%s:%s\n127.0.0.1:%s:*:%s:%s\n' \
+    printf '127.0.0.1:%s:*:%s:%s\n127.0.0.1:%s:*:%s:%s\n127.0.0.1:%s:*:%s:%s\n127.0.0.1:%s:*:%s:%s\n' \
         "$PRIMARY_PORT" "$TLS_ROLE" "$TLS_PASSWORD" \
         "$REPLICA1_PORT" "$TLS_ROLE" "$TLS_PASSWORD" \
-        "$REPLICA2_PORT" "$TLS_ROLE" "$TLS_PASSWORD" >"$TLS_PASSFILE" || die "cannot write disposable passfile"
+        "$REPLICA2_PORT" "$TLS_ROLE" "$TLS_PASSWORD" \
+        "$CASCADE_PORT" "$TLS_ROLE" "$TLS_PASSWORD" >"$TLS_PASSFILE" || die "cannot write disposable passfile"
     chmod 600 "$TLS_PASSFILE"
     CLIENT_USER=$TLS_ROLE
     CLIENT_ENV=(env PGPASSFILE="$TLS_PASSFILE" PGSSLMODE=verify-full PGSSLROOTCERT="$TLS_CERT" PGCONNECT_TIMEOUT=10)
@@ -685,6 +801,9 @@ r1_sql() {
 }
 r2_sql() {
     client_psql "$REPLICA2_PORT" "$@"
+}
+r3_sql() {
+    client_psql "$CASCADE_PORT" "$@"
 }
 
 conninfo_value() {
@@ -890,7 +1009,7 @@ write_report() {
         printf '  "replica_flavor": "%s",\n' "$(json_escape "$REPLICA_FLAVOR")"
         printf '  "replica_version": "%s",\n' "$(json_escape "$REPLICA_VERSION")"
         printf '  "production_supported": false,\n'
-        printf '  "ports": {"primary": %s, "replica1": %s, "replica2": %s},\n' "$PRIMARY_PORT" "$REPLICA1_PORT" "$REPLICA2_PORT"
+        printf '  "ports": {"primary": %s, "replica1": %s, "replica2": %s, "cascade": %s},\n' "$PRIMARY_PORT" "$REPLICA1_PORT" "$REPLICA2_PORT" "$CASCADE_PORT"
         printf '  "tls": {"enabled": %s, "mode": "%s", "auth": "%s", "sslmode": "%s", "nonssl_rejected": %s, "client_ssl_version": "%s", "replica1_client_ssl_version": "%s", "replica2_client_ssl_version": "%s", "walsender_ssl": %s, "walsender_tls_version": "%s", "post_promote_ssl_version": "%s"},\n' \
             "$(json_bool "$TLS_SCRAM")" "$(json_escape "$TLS_MODE")" "$(json_escape "$TLS_AUTH")" \
             "$(json_escape "$TLS_SSLMODE")" "$(json_bool "$TLS_NONSSL_REJECTED")" \
@@ -914,6 +1033,21 @@ write_report() {
             "$SOAK_ERRORS" "$(json_bool "$SOAK_PAUSE_INJECTED")" "$(json_bool "$SOAK_RESTART_INJECTED")" \
             "$SOAK_PAUSE_WAITERS" "$SOAK_RESTART_WAITERS" "$(json_bool "$SOAK_QUEUED_RELEASED")" \
             "$(json_bool "$SOAK_STATEMENT_TIMEOUT_IGNORED")"
+        printf '  "cascade": {"enabled": %s, "rows": "%s", "checksum": "%s", "standby_sync_priority": %s, "standby_sync_state": "%s", "sync_names_on_standby_ignored": %s, "remote_apply_wait_event": "%s", "cascade_received_while_upstream_replay_paused": %s, "dead_cascade_async_commit_acked": %s, "caught_up": %s, "followed_promotion": %s, "followed_timeline": %s, "client_ssl_version": "%s", "walsender_ssl": %s, "walsender_tls_version": "%s"},\n' \
+            "$(json_bool "$CASCADE_ENABLED")" "$(json_escape "$CASCADE_ROWS")" "$(json_escape "$CASCADE_CHECKSUM")" \
+            "$CASCADE_SYNC_PRIORITY" "$(json_escape "$CASCADE_SYNC_STATE")" "$(json_bool "$CASCADE_SYNC_NAMES_IGNORED")" \
+            "$(json_escape "$CASCADE_PAUSE_WAIT_EVENT")" "$(json_bool "$CASCADE_PAUSE_RECEIVED")" \
+            "$(json_bool "$CASCADE_DEAD_STANDBY_ACKED")" "$(json_bool "$CASCADE_CAUGHT_UP")" \
+            "$(json_bool "$CASCADE_FOLLOWED_PROMOTION")" "$CASCADE_FOLLOWED_TIMELINE" \
+            "$(json_escape "$CASCADE_TLS_VERSION")" "$(json_bool "$CASCADE_WALSENDER_SSL")" \
+            "$(json_escape "$CASCADE_WALSENDER_TLS_VERSION")"
+        printf '  "promotion_chain": {"enabled": %s, "rebuilt_from_promoted": %s, "first_timeline": %s, "second_timeline": %s, "acked_rows": "%s", "checksum": "%s", "sync_standby_state": "%s", "copied_sync_blocked": %s, "copied_sync_cleared": %s, "post_promote_rows": %s, "walsender_ssl": %s, "post_promote_ssl_version": "%s"},\n' \
+            "$(json_bool "$PROMOTION_CHAIN_ENABLED")" "$(json_bool "$CHAIN_REBUILT_FROM_PROMOTED")" \
+            "$CHAIN_FIRST_TIMELINE" "$CHAIN_SECOND_TIMELINE" "$(json_escape "$CHAIN_ACKED_ROWS")" \
+            "$(json_escape "$CHAIN_CHECKSUM")" "$(json_escape "$CHAIN_SYNC_STATE")" \
+            "$(json_bool "$CHAIN_COPIED_SYNC_BLOCKED")" "$(json_bool "$CHAIN_COPIED_SYNC_CLEARED")" \
+            "$CHAIN_POST_PROMOTE_ROWS" "$(json_bool "$CHAIN_WALSENDER_SSL")" \
+            "$(json_escape "$CHAIN_POST_PROMOTE_SSL_VERSION")"
         printf '  "steps": [\n'
         if [ -f "$STEPS_FILE" ]; then
             while IFS='	' read -r s_status s_name s_detail s_secs; do
@@ -953,7 +1087,9 @@ cleanup() {
     if [ -n "$RUN_DIR" ]; then
         cont_tree "$R1_DATA" 2>/dev/null || true
         cont_tree "$R2_DATA" 2>/dev/null || true
+        cont_tree "$R3_DATA" 2>/dev/null || true
         cont_tree "$PRIMARY_DATA" 2>/dev/null || true
+        term_tree "$R3_DATA" 2>/dev/null || true
         term_tree "$R2_DATA" 2>/dev/null || true
         term_tree "$R1_DATA" 2>/dev/null || true
         term_tree "$PRIMARY_DATA" 2>/dev/null || true
@@ -1010,6 +1146,25 @@ wait_for_r1_sql() {
     done
 }
 
+wait_for_r3_sql() {
+    local desc=$1
+    local timeout=$2
+    local sql=$3
+    local expected=$4
+    local end=$(( $(date +%s) + timeout ))
+    local v=""
+    while :; do
+        v=$(r3_sql -c "$sql" 2>/dev/null || true)
+        if [ "$v" = "$expected" ]; then
+            return 0
+        fi
+        if [ "$(date +%s)" -ge "$end" ]; then
+            die "timed out waiting for $desc (last='$v', expected='$expected')"
+        fi
+        sleep 0.25
+    done
+}
+
 wait_ready_port() {
     local port=$1
     local desc=$2
@@ -1032,12 +1187,19 @@ wait_ready_port() {
     done
 }
 
+start_background_commit_port() {
+    local port=$1
+    local out=$2
+    local sql=$3
+    "${CLIENT_ENV[@]}" "$PG_PSQL" -X -w -h 127.0.0.1 -p "$port" -U "$CLIENT_USER" -d postgres -At \
+        -c "$sql" >"$out" 2>&1 &
+    PENDING_CLIENT_PID=$!
+}
+
 start_background_commit() {
     local out=$1
     local sql=$2
-    "${CLIENT_ENV[@]}" "$PG_PSQL" -X -w -h 127.0.0.1 -p "$PRIMARY_PORT" -U "$CLIENT_USER" -d postgres -At \
-        -c "$sql" >"$out" 2>&1 &
-    PENDING_CLIENT_PID=$!
+    start_background_commit_port "$PRIMARY_PORT" "$out" "$sql"
 }
 
 client_alive() {
@@ -1104,6 +1266,60 @@ start_replica_process() {
         cd "$RUN_DIR"
         exec "$REPLICA_POSTGRES" "${args[@]}"
     ) >>"$log" 2>&1 &
+}
+
+
+prepare_third_data() {
+    local source_port=$1
+    local label=$2
+    local copied_sync=${3:-}
+    rm -rf "$R3_DATA"
+    mkdir -p "$R3_DATA"
+    if [ "$TLS_SCRAM" -eq 1 ]; then
+        if ! PGPASSFILE="$TLS_PASSFILE" PGSSLMODE=verify-full PGSSLROOTCERT="$TLS_CERT" \
+            "$PG_BASEBACKUP" -h 127.0.0.1 -p "$source_port" -U "$CLIENT_USER" -D "$R3_DATA" \
+            -X stream -c fast -w >"$LOG_DIR/${label}-basebackup.log" 2>&1; then
+            tail -n 40 "$LOG_DIR/${label}-basebackup.log" >&2 || true
+            die "pg_basebackup for third node ($label) from port $source_port failed"
+        fi
+    else
+        if ! "$PG_BASEBACKUP" -h 127.0.0.1 -p "$source_port" -U postgres -D "$R3_DATA" \
+            -X stream -c fast -w >"$LOG_DIR/${label}-basebackup.log" 2>&1; then
+            tail -n 40 "$LOG_DIR/${label}-basebackup.log" >&2 || true
+            die "pg_basebackup for third node ($label) from port $source_port failed"
+        fi
+    fi
+    "$PG_VERIFYBACKUP" "$R3_DATA" >"$LOG_DIR/${label}-verifybackup.log" 2>&1 \
+        || die "pg_verifybackup for third node ($label) failed"
+    if [ "$TLS_SCRAM" -eq 1 ]; then
+        cat > "$R3_DATA/pg_hba.conf" <<'EOF'
+local all all trust
+hostssl replication all 127.0.0.1/32 scram-sha-256
+hostssl all all 127.0.0.1/32 scram-sha-256
+hostnossl all all 127.0.0.1/32 reject
+hostnossl replication all 127.0.0.1/32 reject
+EOF
+    else
+        cat > "$R3_DATA/pg_hba.conf" <<EOF
+local all all trust
+host all all 127.0.0.1/32 trust
+host replication all 127.0.0.1/32 trust
+EOF
+    fi
+    rm -f "$R3_DATA/postgresql.auto.conf"
+    cat >> "$R3_DATA/postgresql.conf" <<EOF
+listen_addresses = '127.0.0.1'
+port = $CASCADE_PORT
+unix_socket_directories = '$SOCKET_DIR'
+hot_standby = on
+max_prepared_transactions = 10
+wal_receiver_status_interval = 1
+log_min_messages = debug1
+EOF
+    if [ -n "$copied_sync" ]; then
+        printf "synchronous_standby_names = '%s'\n" "$copied_sync" >> "$R3_DATA/postgresql.conf"
+    fi
+    : > "$R3_DATA/standby.signal"
 }
 
 # --- Step 1: create disposable primary + basebackup ------------------------
@@ -1226,6 +1442,7 @@ hostnossl replication all 127.0.0.1/32 reject
 EOF
     R1_CONNINFO="host=127.0.0.1 port=$PRIMARY_PORT user=$TLS_ROLE application_name=s1 connect_timeout=10 passfile=$(conninfo_value "$TLS_PASSFILE") sslmode=verify-full sslrootcert=$(conninfo_value "$TLS_CERT")"
     R2_CONNINFO="host=127.0.0.1 port=$PRIMARY_PORT user=$TLS_ROLE application_name=s2 connect_timeout=10 passfile=$(conninfo_value "$TLS_PASSFILE") sslmode=verify-full sslrootcert=$(conninfo_value "$TLS_CERT")"
+    R3_CONNINFO="host=127.0.0.1 port=$REPLICA1_PORT user=$TLS_ROLE application_name=s3 connect_timeout=10 passfile=$(conninfo_value "$TLS_PASSFILE") sslmode=verify-full sslrootcert=$(conninfo_value "$TLS_CERT")"
 else
     cat > "$R1_DATA/pg_hba.conf" <<EOF
 local all all trust
@@ -1239,6 +1456,7 @@ host replication all 127.0.0.1/32 trust
 EOF
     R1_CONNINFO="host=127.0.0.1 port=$PRIMARY_PORT user=postgres application_name=s1 connect_timeout=10"
     R2_CONNINFO="host=127.0.0.1 port=$PRIMARY_PORT user=postgres application_name=s2 connect_timeout=10"
+    R3_CONNINFO="host=127.0.0.1 port=$REPLICA1_PORT user=postgres application_name=s3 connect_timeout=10"
 fi
 cat >> "$R1_DATA/postgresql.conf" <<EOF
 listen_addresses = '127.0.0.1'
@@ -1945,6 +2163,140 @@ else
     info "soak: disabled (--soak-seconds 0)"
 fi
 
+
+# --- Step 6e: optional cascading synchronous standby (primary -> s1 -> s3) --
+
+if [ "$CASCADE" -eq 1 ]; then
+    CURRENT_STEP="cascade_sync"
+    t0=$(now_ms)
+    CASCADE_ENABLED=1
+    reload_sync_names "s1"
+    wait_sync_state "s1 sync before cascade" "s1" 1 "sync"
+    info "cascade: creating cascaded standby s3 via pg_basebackup from primary; s3 streams from s1 on port $CASCADE_PORT"
+    prepare_third_data "$PRIMARY_PORT" "r3-cascade" ""
+    start_replica_process "$R3_DATA" "$R3_LOG" "$CASCADE_PORT" "$R3_CONNINFO"
+    wait_ready_port "$CASCADE_PORT" "cascaded standby s3" "$R3_LOG" "$R3_DATA"
+    if [ "$(r3_sql -c "SELECT pg_is_in_recovery()" 2>/dev/null || true)" != "t" ]; then
+        die "cascaded s3 is not in recovery"
+    fi
+    wait_for_r1_sql "cascaded s3 streaming from s1" "$TIMEOUT" \
+        "SELECT (SELECT count(*) FROM pg_stat_replication WHERE application_name = 's3' AND state = 'streaming') = 1" "t"
+    if [ "$(p_sql -c "SELECT count(*) FROM pg_stat_replication WHERE application_name = 's3'" 2>/dev/null || true)" != "0" ]; then
+        die "cascaded s3 unexpectedly connected directly to primary"
+    fi
+    # C syncrep.c: cascading walsenders are never sync standbys (priority 0).
+    r1_sql -c "ALTER SYSTEM SET synchronous_standby_names = 's3';" >/dev/null \
+        || die "ALTER SYSTEM synchronous_standby_names='s3' on s1 failed"
+    r1_sql -c "SELECT pg_reload_conf();" >/dev/null || die "pg_reload_conf on s1 failed"
+    wait_for_r1_sql "cascading walsender stays async priority 0 despite s1 sync names" "$TIMEOUT" \
+        "SELECT (SELECT count(*) FROM pg_stat_replication WHERE application_name = 's3' AND sync_priority = 0 AND sync_state = 'async') = 1" "t"
+    CASCADE_SYNC_PRIORITY=$(r1_sql -c "SELECT sync_priority FROM pg_stat_replication WHERE application_name = 's3'" 2>/dev/null || true)
+    CASCADE_SYNC_STATE=$(r1_sql -c "SELECT sync_state FROM pg_stat_replication WHERE application_name = 's3'" 2>/dev/null || true)
+    if [ "$CASCADE_SYNC_PRIORITY" != "0" ] || [ "$CASCADE_SYNC_STATE" != "async" ]; then
+        die "cascading s3 priority/state unexpected: priority='$CASCADE_SYNC_PRIORITY' state='$CASCADE_SYNC_STATE'"
+    fi
+    CASCADE_SYNC_NAMES_IGNORED=1
+    r1_sql -c "ALTER SYSTEM RESET synchronous_standby_names;" >/dev/null \
+        || die "ALTER SYSTEM RESET synchronous_standby_names on s1 failed"
+    r1_sql -c "SELECT pg_reload_conf();" >/dev/null || die "pg_reload_conf on s1 after reset failed"
+    wait_for_r1_sql "s1 restored synchronous_standby_names=s1" "$TIMEOUT" \
+        "SELECT current_setting('synchronous_standby_names')" "s1"
+    # Acked rows flow through the cascade; primary's sync standby is s1.
+    p_sql -c "SET synchronous_commit=on; INSERT INTO sync_drill_items VALUES (600, 'cascade_on');" >/dev/null \
+        || die "cascade synchronous_commit=on commit failed"
+    p_sql -c "SET synchronous_commit=remote_write; INSERT INTO sync_drill_items VALUES (601, 'cascade_write');" >/dev/null \
+        || die "cascade synchronous_commit=remote_write commit failed"
+    p_sql -c "SET synchronous_commit=remote_apply; INSERT INTO sync_drill_items VALUES (602, 'cascade_apply');" >/dev/null \
+        || die "cascade synchronous_commit=remote_apply commit failed"
+    wait_for_r1_sql "cascade rows 600..602 on s1" "$TIMEOUT" \
+        "SELECT count(*) FROM sync_drill_items WHERE id BETWEEN 600 AND 602" "3"
+    wait_for_r3_sql "cascade rows 600..602 on s3" "$TIMEOUT" \
+        "SELECT count(*) FROM sync_drill_items WHERE id BETWEEN 600 AND 602" "3"
+    cascade_r1_rows=$(r1_sql -c "SELECT string_agg(id::text, ',' ORDER BY id) FROM sync_drill_items WHERE id BETWEEN 600 AND 602" 2>/dev/null || true)
+    cascade_r3_rows=$(r3_sql -c "SELECT string_agg(id::text, ',' ORDER BY id) FROM sync_drill_items WHERE id BETWEEN 600 AND 602" 2>/dev/null || true)
+    if [ "$cascade_r1_rows" != "600,601,602" ] || [ "$cascade_r3_rows" != "$cascade_r1_rows" ]; then
+        die "cascade rows mismatch s1='$cascade_r1_rows' s3='$cascade_r3_rows'"
+    fi
+    # Pause direct sync standby s1 replay: remote_apply must block on primary
+    # while the cascading sender still serves received-not-replayed WAL to s3.
+    r1_sql -c "SELECT pg_wal_replay_pause()" >/dev/null || die "pg_wal_replay_pause on s1 failed (cascade)"
+    if [ "$(r1_sql -c "SELECT pg_is_wal_replay_paused()" 2>/dev/null || true)" != "t" ]; then
+        die "s1 did not report replay paused (cascade)"
+    fi
+    start_background_commit "$RUN_DIR/cascade_paused_apply.out" \
+        "SET synchronous_commit=remote_apply; INSERT INTO sync_drill_items VALUES (603, 'cascade_paused_apply');"
+    sleep 1.5
+    if ! client_alive; then
+        die "remote_apply commit did not block on primary while direct sync standby s1 replay was paused (cascade)"
+    fi
+    CASCADE_PAUSE_WAIT_EVENT=$(p_sql -c "SELECT wait_event FROM pg_stat_activity WHERE query LIKE '%cascade_paused_apply%' AND pid <> pg_backend_pid() LIMIT 1" 2>/dev/null || true)
+    if [ "$CASCADE_PAUSE_WAIT_EVENT" != "SyncRep" ]; then
+        die "cascade remote_apply wait_event='$CASCADE_PAUSE_WAIT_EVENT' (expected SyncRep)"
+    fi
+    wait_for_r3_sql "cascaded s3 receives row 603 while s1 replay paused" "$TIMEOUT" \
+        "SELECT count(*) FROM sync_drill_items WHERE id = 603" "1"
+    if [ "$(r1_sql -c "SELECT count(*) FROM sync_drill_items WHERE id = 603" 2>/dev/null || true)" != "0" ]; then
+        die "row 603 unexpectedly visible on s1 while replay paused"
+    fi
+    CASCADE_PAUSE_RECEIVED=1
+    r1_sql -c "SELECT pg_wal_replay_resume()" >/dev/null || die "pg_wal_replay_resume on s1 failed (cascade)"
+    wait_client_complete "cascade remote_apply after s1 replay resume" "$TIMEOUT"
+    if ! grep -q "INSERT 0 1" "$RUN_DIR/cascade_paused_apply.out"; then
+        die "cascade remote_apply commit output unexpected: $(cat "$RUN_DIR/cascade_paused_apply.out")"
+    fi
+    wait_for_r1_sql "cascade row 603 on s1 after resume" "$TIMEOUT" \
+        "SELECT count(*) FROM sync_drill_items WHERE id = 603" "1"
+    wait_for_r3_sql "cascade row 603 on s3 after resume" "$TIMEOUT" \
+        "SELECT count(*) FROM sync_drill_items WHERE id = 603" "1"
+    # A dead cascaded standby must not block primary synchronous commits
+    # (sync_standby_names on primary is only s1).
+    kill_tree "$R3_DATA"
+    sleep 0.8
+    p_sql -c "SET synchronous_commit=on; INSERT INTO sync_drill_items VALUES (604, 'cascade_dead_async');" >/dev/null \
+        || die "primary sync commit blocked/failed while cascaded s3 was dead"
+    CASCADE_DEAD_STANDBY_ACKED=1
+    wait_for_r1_sql "cascade row 604 on s1 while s3 dead" "$TIMEOUT" \
+        "SELECT count(*) FROM sync_drill_items WHERE id = 604" "1"
+    start_replica_process "$R3_DATA" "$R3_LOG" "$CASCADE_PORT" "$R3_CONNINFO"
+    wait_ready_port "$CASCADE_PORT" "restarted cascaded s3" "$R3_LOG" "$R3_DATA"
+    wait_for_r1_sql "s3 reconnects streaming on s1" "$TIMEOUT" \
+        "SELECT (SELECT count(*) FROM pg_stat_replication WHERE application_name = 's3' AND state = 'streaming') = 1" "t"
+    wait_for_r3_sql "cascaded s3 catches up rows 600..604" "$TIMEOUT" \
+        "SELECT count(*) FROM sync_drill_items WHERE id BETWEEN 600 AND 604" "5"
+    CASCADE_CAUGHT_UP=1
+    cascade_checksum_sql="SELECT count(*)::text || ':' || md5(coalesce(string_agg(id::text || ':' || note, ',' ORDER BY id), '')) FROM sync_drill_items WHERE id BETWEEN 600 AND 604"
+    cascade_p_sum=$(p_sql -c "$cascade_checksum_sql" 2>/dev/null || true)
+    cascade_r1_sum=$(r1_sql -c "$cascade_checksum_sql" 2>/dev/null || true)
+    cascade_r3_sum=$(r3_sql -c "$cascade_checksum_sql" 2>/dev/null || true)
+    if [ -z "$cascade_p_sum" ] || [ "$cascade_p_sum" != "$cascade_r1_sum" ] || [ "$cascade_p_sum" != "$cascade_r3_sum" ]; then
+        die "cascade acked-row checksum mismatch primary='$cascade_p_sum' s1='$cascade_r1_sum' s3='$cascade_r3_sum'"
+    fi
+    CASCADE_ROWS=$(p_sql -c "SELECT string_agg(id::text, ',' ORDER BY id) FROM sync_drill_items WHERE id BETWEEN 600 AND 604" 2>/dev/null || true)
+    CASCADE_CHECKSUM=$cascade_p_sum
+    if [ "$TLS_SCRAM" -eq 1 ]; then
+        cascade_client_row=$(r3_sql -F '|' -c "SELECT ssl, version FROM pg_stat_ssl WHERE pid = pg_backend_pid()" 2>&1) \
+            || die "cannot inspect cascaded s3 client TLS state: $cascade_client_row"
+        cascade_client_ssl=${cascade_client_row%%|*}
+        CASCADE_TLS_VERSION=${cascade_client_row#*|}
+        if [ "$cascade_client_ssl" != "t" ] || [ -z "$CASCADE_TLS_VERSION" ]; then
+            die "cascaded s3 client connection is not using TLS (got '$cascade_client_row')"
+        fi
+        cascade_walsender_row=$(r1_sql -F '|' -c "SELECT count(*), coalesce(max(s.version), '') FROM pg_stat_replication a JOIN pg_stat_ssl s ON s.pid = a.pid WHERE a.application_name = 's3' AND s.ssl" 2>&1) \
+            || die "cannot inspect cascaded walsender TLS state: $cascade_walsender_row"
+        cascade_walsender_count=${cascade_walsender_row%%|*}
+        CASCADE_WALSENDER_TLS_VERSION=${cascade_walsender_row#*|}
+        if [ "$cascade_walsender_count" != "1" ]; then
+            die "expected 1 TLS cascading walsender on s1, got count='$cascade_walsender_count' (row='$cascade_walsender_row')"
+        fi
+        case "$CASCADE_WALSENDER_TLS_VERSION" in
+            TLSv1.2*|TLSv1.3*) ;;
+            *) die "unexpected cascaded walsender TLS version '$CASCADE_WALSENDER_TLS_VERSION'" ;;
+        esac
+        CASCADE_WALSENDER_SSL=1
+    fi
+    record_step "cascade_sync" "PASS" "cascade: s3 pg_basebackup verified, streaming from s1 (not primary); s1 sync names='s3' still yields cascading walsender sync_priority=$CASCADE_SYNC_PRIORITY state=$CASCADE_SYNC_STATE (C synchronous cascade disallowed); acked on/remote_write/remote_apply rows=[$CASCADE_ROWS]; s1 replay paused: primary remote_apply blocked (wait_event $CASCADE_PAUSE_WAIT_EVENT) while s3 received/applied row 603 and s1 did not; resume released/committed; dead s3 did not block primary on row 604; restarted s3 caught up all rows checksum=$CASCADE_CHECKSUM${CASCADE_TLS_VERSION:+; cascade TLS client=$CASCADE_TLS_VERSION walsender=$CASCADE_WALSENDER_TLS_VERSION}" "$(( $(now_ms) - t0 ))"
+fi
+
 # --- Step 7: dead standby, promotion RPO=0, promoted sync reset ------------
 
 CURRENT_STEP="promotion_rpo0"
@@ -2031,8 +2383,12 @@ if [ "$promoted_ids" != "$acked_ids" ]; then
     die "acked rows lost on promotion: expected '$acked_ids' got '$promoted_ids'"
 fi
 promoted_repl=$(r1_sql -c "SELECT count(*) FROM pg_stat_replication" 2>/dev/null || true)
-if [ "$promoted_repl" != "0" ]; then
-    die "promoted pg_stat_replication not empty (count=$promoted_repl)"
+expected_promoted_repl=0
+if [ "$CASCADE" -eq 1 ]; then
+    expected_promoted_repl=1
+fi
+if [ "$promoted_repl" != "$expected_promoted_repl" ]; then
+    die "promoted pg_stat_replication count=$promoted_repl expected=$expected_promoted_repl (cascade=$CASCADE)"
 fi
 promoted_sync=$(r1_sql -c "SHOW synchronous_standby_names" 2>/dev/null || true)
 if [ "$promoted_sync" != "s1" ]; then
@@ -2070,7 +2426,164 @@ fi
 if [ "$(r1_sql -c "SELECT count(*) FROM sync_drill_items WHERE id = 421" 2>/dev/null || true)" != "1" ]; then
     die "row 421 missing on promoted node"
 fi
-record_step "promotion_rpo0" "PASS" "dead sync standby s2 blocked on commit (wait_event SyncRep) until canceled; local commit succeeded; promoted s1 with acked rows=[$promoted_ids], timeline $primary_tli->$promoted_tli, pg_stat_replication empty${TLS_POST_PROMOTE_VERSION:+; promoted TLS client ssl=t ($TLS_POST_PROMOTE_VERSION)}; copied sync names still set blocked row 420 until cleared, then waking commit + row 421 succeeded" "$(( $(now_ms) - t0 ))"
+if [ "$CASCADE" -eq 1 ]; then
+    promoted_repl_detail="pg_stat_replication has 1 cascading s3 walsender (cascaded standby follows promotion)"
+else
+    promoted_repl_detail="pg_stat_replication empty"
+fi
+record_step "promotion_rpo0" "PASS" "dead sync standby s2 blocked on commit (wait_event SyncRep) until canceled; local commit succeeded; promoted s1 with acked rows=[$promoted_ids], timeline $primary_tli->$promoted_tli, $promoted_repl_detail${TLS_POST_PROMOTE_VERSION:+; promoted TLS client ssl=t ($TLS_POST_PROMOTE_VERSION)}; copied sync names still set blocked row 420 until cleared, then waking commit + row 421 succeeded" "$(( $(now_ms) - t0 ))"
+
+
+# --- Step 7b: optional cascade follow across promotion + promotion chain ----
+
+if [ "$CASCADE" -eq 1 ]; then
+    CURRENT_STEP="cascade_promotion"
+    t0=$(now_ms)
+    wait_for_r3_sql "cascaded s3 follows promoted s1 timeline 2" "$TIMEOUT" \
+        "SELECT received_tli FROM pg_stat_wal_receiver" "2"
+    wait_for_r3_sql "cascaded s3 applies row 421 after promoted s1 write" "$TIMEOUT" \
+        "SELECT count(*) FROM sync_drill_items WHERE id = 421" "1"
+    CASCADE_FOLLOWED_TIMELINE=$(r3_sql -c "SELECT received_tli FROM pg_stat_wal_receiver" 2>/dev/null || true)
+    if [ "$CASCADE_FOLLOWED_TIMELINE" != "2" ]; then
+        die "cascaded s3 received_tli after promotion='$CASCADE_FOLLOWED_TIMELINE' (expected 2)"
+    fi
+    CASCADE_FOLLOWED_PROMOTION=1
+    record_step "cascade_promotion" "PASS" "cascaded s3 followed promoted s1 across timeline switch to timeline 2 and applied post-promotion row 421 (received_tli=$CASCADE_FOLLOWED_TIMELINE)" "$(( $(now_ms) - t0 ))"
+fi
+
+if [ "$PROMOTION_CHAIN" -eq 1 ]; then
+    CURRENT_STEP="promotion_chain"
+    t0=$(now_ms)
+    PROMOTION_CHAIN_ENABLED=1
+    chain_tli1_hex=$(r1_sql -c "SELECT substr(pg_walfile_name(pg_current_wal_lsn()), 1, 8)" 2>/dev/null || true)
+    case "$chain_tli1_hex" in
+        [0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f]) ;;
+        *) die "unexpected promoted s1 timeline hex '$chain_tli1_hex' before chain" ;;
+    esac
+    CHAIN_FIRST_TIMELINE=$((16#$chain_tli1_hex))
+    if [ "$CHAIN_FIRST_TIMELINE" -ne 2 ]; then
+        die "promotion chain expected timeline 2 before rebuild, got $CHAIN_FIRST_TIMELINE"
+    fi
+    kill_tree "$R3_DATA"
+    sleep 0.8
+    info "promotion chain: rebuilding s3 from promoted s1 (port $REPLICA1_PORT, timeline $CHAIN_FIRST_TIMELINE) via pg_basebackup"
+    prepare_third_data "$REPLICA1_PORT" "r3-chain" "s3"
+    start_replica_process "$R3_DATA" "$R3_LOG" "$CASCADE_PORT" "$R3_CONNINFO"
+    wait_ready_port "$CASCADE_PORT" "rebuilt chain standby s3" "$R3_LOG" "$R3_DATA"
+    if [ "$(r3_sql -c "SELECT pg_is_in_recovery()" 2>/dev/null || true)" != "t" ]; then
+        die "rebuilt s3 is not in recovery"
+    fi
+    CHAIN_REBUILT_FROM_PROMOTED=1
+    r1_sql -c "ALTER SYSTEM SET synchronous_standby_names = 's3';" >/dev/null \
+        || die "ALTER SYSTEM synchronous_standby_names='s3' on promoted s1 failed"
+    r1_sql -c "SELECT pg_reload_conf();" >/dev/null || die "pg_reload_conf on promoted s1 failed"
+    wait_for_r1_sql "rebuilt s3 sync on promoted s1" "$TIMEOUT" \
+        "SELECT (SELECT count(*) FROM pg_stat_replication WHERE application_name = 's3' AND sync_priority = 1 AND sync_state = 'sync' AND state = 'streaming') = 1" "t"
+    CHAIN_SYNC_STATE=$(r1_sql -c "SELECT sync_state FROM pg_stat_replication WHERE application_name = 's3'" 2>/dev/null || true)
+    if [ "$CHAIN_SYNC_STATE" != "sync" ]; then
+        die "rebuilt s3 sync_state='$CHAIN_SYNC_STATE' on promoted s1 (expected sync)"
+    fi
+    r1_sql -c "SET synchronous_commit=on; INSERT INTO sync_drill_items VALUES (700, 'chain_on');" >/dev/null \
+        || die "chain synchronous_commit=on commit on promoted s1 failed"
+    r1_sql -c "SET synchronous_commit=remote_write; INSERT INTO sync_drill_items VALUES (701, 'chain_write');" >/dev/null \
+        || die "chain synchronous_commit=remote_write commit on promoted s1 failed"
+    r1_sql -c "SET synchronous_commit=remote_apply; INSERT INTO sync_drill_items VALUES (702, 'chain_apply');" >/dev/null \
+        || die "chain synchronous_commit=remote_apply commit on promoted s1 failed"
+    r1_sql -c "SET synchronous_commit=remote_apply; INSERT INTO sync_drill_items VALUES (703, 'chain_marker');" >/dev/null \
+        || die "chain synchronous_commit=remote_apply marker on promoted s1 failed"
+    wait_for_r3_sql "chain rows 700..703 on rebuilt s3" "$TIMEOUT" \
+        "SELECT count(*) FROM sync_drill_items WHERE id BETWEEN 700 AND 703" "4"
+    chain_checksum_sql="SELECT count(*)::text || ':' || md5(coalesce(string_agg(id::text || ':' || note, ',' ORDER BY id), '')) FROM sync_drill_items"
+    chain_s1_sum=$(r1_sql -c "$chain_checksum_sql" 2>/dev/null || true)
+    chain_r3_sum=$(r3_sql -c "$chain_checksum_sql" 2>/dev/null || true)
+    if [ -z "$chain_s1_sum" ] || [ "$chain_s1_sum" != "$chain_r3_sum" ]; then
+        die "chain pre-promotion checksum mismatch s1='$chain_s1_sum' s3='$chain_r3_sum'"
+    fi
+    CHAIN_CHECKSUM=$chain_s1_sum
+    CHAIN_ACKED_ROWS=$(r1_sql -c "SELECT string_agg(id::text, ',' ORDER BY id) FROM sync_drill_items WHERE id BETWEEN 700 AND 703" 2>/dev/null || true)
+    if [ "$CHAIN_ACKED_ROWS" != "700,701,702,703" ]; then
+        die "chain acked row set unexpected: '$CHAIN_ACKED_ROWS'"
+    fi
+    if [ "$TLS_SCRAM" -eq 1 ]; then
+        chain_ws_row=$(r1_sql -F '|' -c "SELECT count(*), coalesce(max(s.version), '') FROM pg_stat_replication a JOIN pg_stat_ssl s ON s.pid = a.pid WHERE a.application_name = 's3' AND s.ssl" 2>&1) \
+            || die "cannot inspect chain walsender TLS state: $chain_ws_row"
+        chain_ws_count=${chain_ws_row%%|*}
+        if [ "$chain_ws_count" != "1" ]; then
+            die "expected 1 TLS chain walsender, got count='$chain_ws_count' (row='$chain_ws_row')"
+        fi
+        CHAIN_WALSENDER_SSL=1
+    fi
+    # Kill the promoted s1 and promote rebuilt s3 to timeline 3.
+    kill_tree "$R1_DATA"
+    sleep 1
+    promote_out=$(r3_sql -c "SELECT pg_promote(true, 60)" 2>&1 || true)
+    if [ "$promote_out" != "t" ]; then
+        die "pg_promote on chain s3 failed: $promote_out"
+    fi
+    wait_for_r3_sql "chain s3 out of recovery" "$TIMEOUT" "SELECT NOT pg_is_in_recovery()" "t"
+    chain_tli2_hex=$(r3_sql -c "SELECT substr(pg_walfile_name(pg_current_wal_lsn()), 1, 8)" 2>/dev/null || true)
+    case "$chain_tli2_hex" in
+        [0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f]) ;;
+        *) die "unexpected chain timeline hex '$chain_tli2_hex'" ;;
+    esac
+    CHAIN_SECOND_TIMELINE=$((16#$chain_tli2_hex))
+    if [ "$CHAIN_SECOND_TIMELINE" -ne $((CHAIN_FIRST_TIMELINE + 1)) ]; then
+        die "chain timeline did not bump: first=$CHAIN_FIRST_TIMELINE second=$CHAIN_SECOND_TIMELINE"
+    fi
+    chain_promoted_rows=$(r3_sql -c "SELECT string_agg(id::text, ',' ORDER BY id) FROM sync_drill_items WHERE id BETWEEN 700 AND 703" 2>/dev/null || true)
+    if [ "$chain_promoted_rows" != "$CHAIN_ACKED_ROWS" ]; then
+        die "chain acked rows lost on second promotion: expected '$CHAIN_ACKED_ROWS' got '$chain_promoted_rows'"
+    fi
+    chain_promoted_sum=$(r3_sql -c "$chain_checksum_sql" 2>/dev/null || true)
+    if [ "$chain_promoted_sum" != "$CHAIN_CHECKSUM" ]; then
+        die "chain checksum mismatch after timeline 3 promotion: expected '$CHAIN_CHECKSUM' got '$chain_promoted_sum'"
+    fi
+    if [ "$(r3_sql -c "SELECT count(*) FROM pg_stat_replication" 2>/dev/null || true)" != "0" ]; then
+        die "chain promoted timeline-3 pg_stat_replication not empty"
+    fi
+    chain_copied_sync=$(r3_sql -c "SHOW synchronous_standby_names" 2>/dev/null || true)
+    if [ "$chain_copied_sync" != "s3" ]; then
+        die "chain promoted node did not retain copied synchronous_standby_names='s3' (got '$chain_copied_sync')"
+    fi
+    start_background_commit_port "$CASCADE_PORT" "$RUN_DIR/chain_copied_sync.out" \
+        "SET synchronous_commit=on; INSERT INTO sync_drill_items VALUES (704, 'chain_copied_sync');"
+    sleep 1.2
+    if ! client_alive; then
+        die "chain promoted node commit with copied sync names still set did not block"
+    fi
+    chain_wait=$(r3_sql -c "SELECT wait_event FROM pg_stat_activity WHERE query LIKE '%chain_copied_sync%' AND pid <> pg_backend_pid() LIMIT 1" 2>/dev/null || true)
+    if [ "$chain_wait" != "SyncRep" ]; then
+        die "chain copied sync wait_event='$chain_wait' (expected SyncRep)"
+    fi
+    CHAIN_COPIED_SYNC_BLOCKED=1
+    r3_sql -c "ALTER SYSTEM SET synchronous_standby_names = '';" >/dev/null \
+        || die "ALTER SYSTEM clear sync names on chain timeline-3 node failed"
+    r3_sql -c "SELECT pg_reload_conf();" >/dev/null || die "pg_reload_conf on chain timeline-3 node failed"
+    wait_client_complete "chain commit after clearing copied sync names" "$TIMEOUT"
+    if ! grep -q "INSERT 0 1" "$RUN_DIR/chain_copied_sync.out"; then
+        die "chain post-promote commit output unexpected: $(cat "$RUN_DIR/chain_copied_sync.out")"
+    fi
+    CHAIN_COPIED_SYNC_CLEARED=1
+    if [ -n "$(r3_sql -c "SHOW synchronous_standby_names" 2>/dev/null || true)" ]; then
+        die "chain timeline-3 sync names not cleared"
+    fi
+    r3_sql -c "SET synchronous_commit=on; INSERT INTO sync_drill_items VALUES (705, 'chain_cleared');" >/dev/null \
+        || die "chain post-clear write failed"
+    if [ "$(r3_sql -c "SELECT count(*) FROM sync_drill_items WHERE id IN (704, 705)" 2>/dev/null || true)" != "2" ]; then
+        die "chain post-promote rows 704/705 missing on timeline-3 node"
+    fi
+    CHAIN_POST_PROMOTE_ROWS=2
+    if [ "$TLS_SCRAM" -eq 1 ]; then
+        chain_client_row=$(r3_sql -F '|' -c "SELECT ssl, version FROM pg_stat_ssl WHERE pid = pg_backend_pid()" 2>&1) \
+            || die "cannot inspect chain timeline-3 client TLS state: $chain_client_row"
+        chain_client_ssl=${chain_client_row%%|*}
+        CHAIN_POST_PROMOTE_SSL_VERSION=${chain_client_row#*|}
+        if [ "$chain_client_ssl" != "t" ] || [ -z "$CHAIN_POST_PROMOTE_SSL_VERSION" ]; then
+            die "chain timeline-3 client connection is not using TLS (got '$chain_client_row')"
+        fi
+    fi
+    record_step "promotion_chain" "PASS" "repeated chain: rebuilt s3 from promoted s1 via official pg_basebackup (pg_verifybackup PASS); s3 became sync standby (state=$CHAIN_SYNC_STATE); acked rows=[$CHAIN_ACKED_ROWS] and full-table checksum=$CHAIN_CHECKSUM matched on s1+s3; promoted s3 timeline $CHAIN_FIRST_TIMELINE->$CHAIN_SECOND_TIMELINE; acked rows+checksum preserved; pg_stat_replication empty; copied synchronous_standby_names='s3' blocked row 704 on SyncRep until cleared, then rows 704/705 committed${CHAIN_POST_PROMOTE_SSL_VERSION:+; chain walsender/client TLS=$CHAIN_POST_PROMOTE_SSL_VERSION}" "$(( $(now_ms) - t0 ))"
+fi
 
 CURRENT_STEP="drill_complete"
 exit 0
