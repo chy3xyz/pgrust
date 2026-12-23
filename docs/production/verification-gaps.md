@@ -971,6 +971,45 @@ verify. It is not a verification pass.
   fencing/automatic failover/quorum manager, no power-loss/fsync faults,
   hours/24-72h soak, real multi-host latency, external PKI/HSM/mTLS,
   x86_64/release or hosted workflow dispatch.
+- W167 update: added `scripts/replication/network_partition_drill.sh` (gated
+  `--experimental-netns-partition`, default exit 3 no temp dirs/namespaces,
+  `--check`, bounded timeouts/cleanup of processes/iptables/qdisc/netns/veth,
+  JSON report), `scripts/replication/network_partition_image.Dockerfile`
+  (digest-pinned PG18.7 `postgres@sha256:5bf055c7...` + `iproute2` 6.15.0,
+  `iptables` 1.8.11 nf_tables, `nftables` 1.1.3, `procps` 4.0.4),
+  `scripts/ci/experimental_report.py netns-partition` fail-closed validator,
+  `scripts/replication/test_netns_partition_report.py` 10 Python report tests,
+  +11 offline tests in `test_replication_drills.sh` (86 host/85 container;
+  Python report case skipped in image without python3), and optional gated
+  `netns_partition` input/job in `.github/workflows/experimental-live-drills.yml`
+  (actionlint PASS; hosted dispatch pending). Feasibility probe on privileged
+  OrbStack kernel 7.2.12-orbstack aarch64: `ip netns add`, veth across netns,
+  loopback, `tc netem delay/loss/reorder`, `iptables` (nf_tables) and `nft`
+  DROP all work; stock `postgres:18` lacks ip/tc/iptables/nft; `--user
+  postgres --cap-add SYS_ADMIN/NET_ADMIN` has `CapEff=0` and netns/veth denied,
+  so container runs privileged root for netns/qdisc/iptables then drops to
+  postgres via `setpriv` for DB processes. Live reused W140 Linux aarch64
+  artifact (`/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w167-netns/`):
+  baseline sync rows 100..119 checksum `20:090506...` avg 1.367 ms; netem
+  25 ms bidirectional rows 200..219 checksum `20:8686b8...` latency
+  min/avg/p50/p95/p99/max 51.904/54.934/54.187/60.002/61.317/61.317 ms
+  (delta +53.567 ms, qdisc packets 47/63); iptables INPUT/OUTPUT DROP rules
+  blocked standby TCP (probe timeout), sync row 300 waited 1029 ms on
+  `SyncRep`, canceled with C warning and local-only commit (no silent ack),
+  local-only row 301 committed while standby in recovery, walsender timed out
+  pid 1064; restore reconnected new pid 1090 in 1054 ms, catch-up 11 ms,
+  acked rows `40:f1e6d8...` preserved, local-only `300,301` replicated
+  `2:c71257...`, resumed sync rows `400,401` `2:538d20...` acked, final
+  checksum `45:78929e...` over 45 rows matched, cleanup complete. Report
+  validator PASS, 15 tamper mutations rejected exit 1; no pgrust Rust bug/fix.
+  Remaining production gap: this is single-host Linux network namespaces
+  inside a disposable privileged container/VM only — not multi-host physical
+  network/clocks/asymmetric routes, not production latency/SLA, no long
+  loss/corruption/reorder/blackhole soak, no automatic failover/fencing/
+  quorum/multi-host consensus, no power-loss/fsync, external PKI/HSM/mTLS,
+  arbitrary chains, x86_64/release or hosted workflow dispatch; promotion
+  remains gated/experimental and native PostgreSQL 18 remains the source of
+  truth.
 - W159 update: extended `scripts/replication/sync_replication_drill.sh` with
   `--partition-failover` (requires `--partition-proxy`) and
   `--failover-fence-policy unfenced|stop`: fresh partition-triggered

@@ -22,6 +22,8 @@ Kinds:
                      characterization (disposable witness simulation)
   walgen-fault-repair experimental WALGEN publish fault-injection + offline
                      repair drill (error-return fault injection only)
+  netns-partition    experimental real kernel network-namespace/netem/iptables
+                     network-partition drill for sync replication
 
 Exit codes: 0 valid report and summary printed, 1 validation failure,
 2 usage error.
@@ -788,6 +790,246 @@ def render_ha_quorum(report, path):
              rejoin.get("new_sync_checksum"), rejoin.get("final_checksum")))
 
 
+def render_netns_partition(report, path):
+    # Fail-closed validation of the W167 experimental real kernel network
+    # namespace / tc netem / iptables partition drill. Single-host disposable
+    # namespaces inside a privileged container only; not production HA,
+    # multi-host network, automatic failover or fencing evidence.
+    check(report.get("drill") == "netns_partition",
+          "netns partition report has unexpected drill %r" % report.get("drill"))
+    check(report.get("status") == "PASS",
+          "netns partition status must be PASS, got %r" % report.get("status"))
+    check(report.get("exit_code") == 0,
+          "netns partition must record exit_code=0, got %r" % report.get("exit_code"))
+    check(report.get("experimental_netns_partition") is True,
+          "netns partition must report experimental_netns_partition=true")
+    check(report.get("production_supported") is False,
+          "netns partition must report production_supported=false")
+    check(report.get("automatic_failover") is False,
+          "netns partition must not claim automatic failover")
+    check(report.get("automatic_fencing") is False,
+          "netns partition must not claim automatic fencing")
+    topology = str(report.get("topology", "")).lower()
+    for needle in ("single-host", "network namespace", "not multi-host",
+                   "not ha consensus", "no automatic failover", "fencing"):
+        check(needle in topology,
+              "netns partition topology lost scope marker %r: %r"
+              % (needle, report.get("topology")))
+    gate = report.get("gate", {})
+    check(isinstance(gate, dict), "netns partition gate block must be an object")
+    check(gate.get("flag") == "--experimental-netns-partition",
+          "netns partition gate flag must be --experimental-netns-partition, got %r"
+          % gate.get("flag"))
+    check(gate.get("default_exit_code") == 3,
+          "netns partition gate must record default_exit_code=3, got %r"
+          % gate.get("default_exit_code"))
+    check(gate.get("live_flag_enabled") is True,
+          "netns partition gate must report live_flag_enabled=true")
+    feasibility = report.get("feasibility", {})
+    check(isinstance(feasibility, dict), "netns partition feasibility block must be an object")
+    check(feasibility.get("root") is True,
+          "netns partition feasibility must report root=true for netns setup")
+    check(feasibility.get("privilege_drop") is True and bool(feasibility.get("dropped_to_user")),
+          "netns partition feasibility must record root->postgres privilege drop")
+    for key in ("netns", "veth", "loopback", "netem", "iptables"):
+        check(feasibility.get(key) is True,
+              "netns partition feasibility must prove real kernel %s=true, got %r"
+              % (key, feasibility.get(key)))
+    for key in ("kernel", "ip_version", "tc_version", "iptables_version"):
+        check(bool(feasibility.get(key)),
+              "netns partition feasibility missing %s" % key)
+    check("18" in str(report.get("pg_tools_version", "")),
+          "netns partition report lost official PG18 tools version")
+    check("pgrust" in str(report.get("pgrust_version", "")).lower(),
+          "netns partition report lost pgrust version marker")
+    network = report.get("network", {})
+    check(isinstance(network, dict), "netns partition network block must be an object")
+    for key in ("primary_namespace", "standby_namespace", "primary_veth", "standby_veth",
+                "primary_ip", "standby_ip"):
+        check(bool(network.get(key)), "netns partition network missing %s" % key)
+    check(network.get("primary_namespace") != network.get("standby_namespace"),
+          "netns partition primary/standby namespaces must differ")
+    check(network.get("primary_veth") != network.get("standby_veth"),
+          "netns partition primary/standby veth names must differ")
+    check(network.get("primary_ip") != network.get("standby_ip"),
+          "netns partition primary/standby IPs must differ")
+    check(network.get("prefix_len") == 24,
+          "netns partition network prefix_len must be 24, got %r" % network.get("prefix_len"))
+    check(network.get("veth_pair") is True and network.get("loopback_up") is True,
+          "netns partition network must prove veth_pair and loopback_up")
+    netem = report.get("netem", {})
+    check(isinstance(netem, dict), "netns partition netem block must be an object")
+    check(netem.get("applied") is True and netem.get("removed") is True,
+          "netns partition netem must be applied and removed")
+    check(netem.get("direction") == "bidirectional",
+          "netns partition netem direction must be bidirectional, got %r" % netem.get("direction"))
+    delay_ms = netem.get("delay_ms")
+    check(isinstance(delay_ms, int) and not isinstance(delay_ms, bool) and delay_ms >= 1,
+          "netns partition netem delay_ms must be a positive integer, got %r" % delay_ms)
+    for key in ("primary_qdisc", "standby_qdisc"):
+        check("netem" in str(netem.get(key, "")),
+              "netns partition netem %s does not show a real netem qdisc" % key)
+    for key in ("primary_packets_sent", "standby_packets_sent"):
+        val = netem.get(key)
+        check(isinstance(val, int) and not isinstance(val, bool) and val > 0,
+              "netns partition netem %s must prove packets traversed the qdisc, got %r"
+              % (key, val))
+    latency = report.get("latency", {})
+    check(isinstance(latency, dict), "netns partition latency block must be an object")
+    base_lat = latency.get("baseline", {})
+    delayed_lat = latency.get("delayed", {})
+    check(isinstance(base_lat, dict) and isinstance(delayed_lat, dict),
+          "netns partition baseline/delayed latency must be objects")
+    for label, stats in (("baseline", base_lat), ("delayed", delayed_lat)):
+        commits = stats.get("commits")
+        check(isinstance(commits, int) and not isinstance(commits, bool) and commits >= 1,
+              "netns partition %s latency commits must be >=1, got %r" % (label, commits))
+        for key in ("min_ms", "avg_ms", "p50_ms", "p95_ms", "p99_ms", "max_ms"):
+            val = stats.get(key)
+            check(isinstance(val, (int, float)) and not isinstance(val, bool) and val >= 0,
+                  "netns partition %s latency %s invalid: %r" % (label, key, val))
+        check(stats["min_ms"] <= stats["avg_ms"] <= stats["max_ms"],
+              "netns partition %s latency min/avg/max ordering invalid: %r" % (label, stats))
+        check(stats["p50_ms"] <= stats["p95_ms"] <= stats["p99_ms"] <= stats["max_ms"],
+              "netns partition %s latency percentiles invalid: %r" % (label, stats))
+    check(base_lat.get("commits") == delayed_lat.get("commits"),
+          "netns partition baseline/delayed commit counts must match")
+    check(latency.get("delay_observed") is True,
+          "netns partition must observe netem delay in sync commit latency")
+    delta = latency.get("delta_avg_ms")
+    check(isinstance(delta, (int, float)) and not isinstance(delta, bool),
+          "netns partition delta_avg_ms must be numeric")
+    actual_delta = float(delayed_lat.get("avg_ms", 0)) - float(base_lat.get("avg_ms", 0))
+    check(delta > 0 and abs(float(delta) - actual_delta) <= 0.05,
+          "netns partition delta_avg_ms %r does not match delayed-baseline avg %.3f"
+          % (delta, actual_delta))
+    check(float(delta) >= float(delay_ms) * 0.8,
+          "netns partition observed delay %.3fms is too small for netem %sms"
+          % (float(delta), delay_ms))
+    baseline = report.get("baseline", {})
+    delayed = report.get("delayed", {})
+    check(isinstance(baseline, dict) and isinstance(delayed, dict),
+          "netns partition baseline/delayed blocks must be objects")
+    for label, block in (("baseline", baseline), ("delayed", delayed)):
+        check(bool(block.get("rows")), "netns partition %s rows missing" % label)
+        check(bool(block.get("checksum")), "netns partition %s checksum missing" % label)
+        check(block.get("sync_state") == "sync" and block.get("sync_priority") == 1,
+              "netns partition %s must record sync_state=sync sync_priority=1" % label)
+        check(block.get("checksum_match") is True,
+              "netns partition %s checksum_match must be true" % label)
+        check(block.get("commits") == base_lat.get("commits"),
+              "netns partition %s commits mismatch with latency" % label)
+    check(baseline.get("standby_in_recovery") is True,
+          "netns partition baseline must record standby_in_recovery=true")
+    base_rows = [r for r in str(baseline.get("rows", "")).split(",") if r]
+    delayed_rows = [r for r in str(delayed.get("rows", "")).split(",") if r]
+    check(len(base_rows) == base_lat.get("commits") and len(delayed_rows) == base_lat.get("commits"),
+          "netns partition acked row lists do not match commit counts")
+    partition = report.get("partition", {})
+    check(isinstance(partition, dict), "netns partition partition block must be an object")
+    rules = partition.get("rules")
+    check(isinstance(rules, list) and len(rules) >= 2 and all(isinstance(r, str) for r in rules),
+          "netns partition partition.rules must record iptables rules")
+    standby_ip = str(network.get("standby_ip"))
+    check(any("-A INPUT" in r and standby_ip in r and "DROP" in r for r in rules)
+          and any("-A OUTPUT" in r and standby_ip in r and "DROP" in r for r in rules),
+          "netns partition partition.rules must prove INPUT/OUTPUT DROP rules against standby IP")
+    for key in ("applied", "restored", "probe_blocked", "blocked_canceled",
+                "c_cancel_warning", "local_commit_after_cancel",
+                "local_only_commit_while_partitioned", "standby_in_recovery",
+                "no_silent_ack", "old_primary_writable", "walsender_disconnected"):
+        check(partition.get(key) is True,
+              "netns partition partition.%s must be true, got %r" % (key, partition.get(key)))
+    check(partition.get("blocked_wait_event") == "SyncRep",
+          "netns partition blocked wait event must be SyncRep, got %r"
+          % partition.get("blocked_wait_event"))
+    check(partition.get("blocked_row") == 300,
+          "netns partition blocked row must be 300, got %r" % partition.get("blocked_row"))
+    wait_ms = partition.get("blocked_wait_ms")
+    check(isinstance(wait_ms, int) and not isinstance(wait_ms, bool) and wait_ms >= 200,
+          "netns partition blocked_wait_ms must prove a bounded SyncRep wait, got %r" % wait_ms)
+    check(partition.get("local_only_rows") == "300,301",
+          "netns partition local_only_rows must be 300,301, got %r"
+          % partition.get("local_only_rows"))
+    old_pid = str(partition.get("old_walsender_pid", ""))
+    new_pid = str(partition.get("new_walsender_pid", ""))
+    check(old_pid.isdigit() and new_pid.isdigit() and old_pid != new_pid,
+          "netns partition must prove walsender reconnect with different pids: old=%r new=%r"
+          % (old_pid, new_pid))
+    recovery = report.get("recovery", {})
+    check(isinstance(recovery, dict), "netns partition recovery block must be an object")
+    for key in ("network_restored", "iptables_rules_removed", "walsender_reconnected",
+                "acked_rows_preserved", "acked_checksum_match",
+                "local_only_rows_replicated", "local_only_checksum_match",
+                "resumed_sync_ack", "resumed_sync_checksum_match",
+                "standby_in_recovery", "final_checksum_match"):
+        check(recovery.get(key) is True,
+              "netns partition recovery.%s must be true, got %r" % (key, recovery.get(key)))
+    check(recovery.get("sync_state") == "sync",
+          "netns partition recovery sync_state must be sync, got %r"
+          % recovery.get("sync_state"))
+    for key in ("reconnect_ms", "catch_up_ms"):
+        val = recovery.get(key)
+        check(isinstance(val, int) and not isinstance(val, bool) and val >= 0,
+              "netns partition recovery.%s invalid: %r" % (key, val))
+    acked_rows = [r for r in str(recovery.get("acked_rows", "")).split(",") if r]
+    check(acked_rows == base_rows + delayed_rows,
+          "netns partition recovery acked_rows must contain baseline+delayed rows")
+    check(bool(recovery.get("acked_checksum")),
+          "netns partition recovery acked_checksum missing")
+    check(bool(recovery.get("local_only_checksum")),
+          "netns partition recovery local_only_checksum missing")
+    check(recovery.get("resumed_sync_rows") == "400,401",
+          "netns partition resumed_sync_rows must be 400,401, got %r"
+          % recovery.get("resumed_sync_rows"))
+    check(bool(recovery.get("resumed_sync_checksum")),
+          "netns partition resumed_sync_checksum missing")
+    check(bool(recovery.get("final_checksum")),
+          "netns partition final_checksum missing")
+    expected_rows = 2 * base_lat.get("commits") + 5
+    check(recovery.get("final_rows_count") == expected_rows,
+          "netns partition final_rows_count must be %d (seed+acked+local-only+resumed), got %r"
+          % (expected_rows, recovery.get("final_rows_count")))
+    steps = report.get("steps", [])
+    check(isinstance(steps, list) and steps, "netns partition report must record steps")
+    step_status = {}
+    for step in steps:
+        if isinstance(step, dict) and "name" in step:
+            step_status[step.get("name")] = step.get("status")
+    for name in ("feasibility_probe", "baseline_veth_sync", "netem_delay_sync",
+                 "iptables_partition_sync_block", "restore_reconnect_catchup",
+                 "netns_partition_drill_complete"):
+        check(step_status.get(name) == "PASS",
+              "netns partition step %s must be PASS, got %r" % (name, step_status.get(name)))
+    cleanup = report.get("cleanup", {})
+    check(isinstance(cleanup, dict), "netns partition cleanup block must be an object")
+    for key in ("performed", "processes_stopped", "netns_removed", "veth_removed",
+                "qdisc_removed", "iptables_removed"):
+        check(cleanup.get(key) is True,
+              "netns partition cleanup.%s must be true, got %r" % (key, cleanup.get(key)))
+    summary_header("Experimental real kernel netns/netem/iptables network-partition drill (single-host namespaces)", path)
+    print("- Result: **PASS** (exit_code=0); `experimental_netns_partition=true`, `production_supported=false`, `automatic_failover=false`, `automatic_fencing=false`; single-host Linux network namespaces in a disposable privileged container, **not** multi-host physical network/HA consensus/fencing evidence.")
+    print("- Feasibility: kernel=%s; netns=%s veth=%s loopback=%s netem=%s iptables=%s; root dropped to `%s`; ip=`%s` tc=`%s` iptables=`%s`."
+          % (feasibility.get("kernel"), feasibility.get("netns"), feasibility.get("veth"),
+             feasibility.get("loopback"), feasibility.get("netem"), feasibility.get("iptables"),
+             feasibility.get("dropped_to_user"), feasibility.get("ip_version"),
+             feasibility.get("tc_version"), feasibility.get("iptables_version")))
+    print("- Netem delay: %sms per direction (qdisc packets sent primary=%s standby=%s); latency baseline avg=%.3fms/%s commits, delayed avg=%.3fms/%s commits, p95 %.3f->%.3fms, delta avg=%.3fms."
+          % (delay_ms, netem.get("primary_packets_sent"), netem.get("standby_packets_sent"),
+             base_lat.get("avg_ms"), base_lat.get("commits"),
+             delayed_lat.get("avg_ms"), delayed_lat.get("commits"),
+             base_lat.get("p95_ms"), delayed_lat.get("p95_ms"), delta))
+    print("- Partition: iptables DROP blocks standby TCP; sync commit row %s waited %sms on `%s`, canceled with C warning, local-only rows `%s` committed while standby in recovery, no silent ack; walsender pid %s -> %s after restore."
+          % (partition.get("blocked_row"), wait_ms, partition.get("blocked_wait_event"),
+             partition.get("local_only_rows"), old_pid, new_pid))
+    print("- Recovery: reconnect %sms, catch-up %sms; acked rows `%s` checksum `%s` preserved; local-only checksum `%s` replicated; resumed sync rows `%s` checksum `%s`; final checksum `%s` rows=%s; cleanup complete."
+          % (recovery.get("reconnect_ms"), recovery.get("catch_up_ms"),
+             recovery.get("acked_rows"), recovery.get("acked_checksum"),
+             recovery.get("local_only_checksum"), recovery.get("resumed_sync_rows"),
+             recovery.get("resumed_sync_checksum"), recovery.get("final_checksum"),
+             recovery.get("final_rows_count")))
+
+
 def render_walgen_fault_repair(report, path):
     check(report.get("drill") == "walgen_fault_repair", "WALGEN fault/repair report has unexpected drill %r" % report.get("drill"))
     check(report.get("status") == "PASS", "WALGEN fault/repair status must be PASS, got %r" % report.get("status"))
@@ -826,6 +1068,7 @@ RENDERERS = {
     "split-brain": render_split_brain,
     "ha-quorum": render_ha_quorum,
     "walgen-fault-repair": render_walgen_fault_repair,
+    "netns-partition": render_netns_partition,
 }
 
 

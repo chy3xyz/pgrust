@@ -33,6 +33,14 @@ name: Experimental live pgrust drills
 #     gated semantics and fail-closed report validation via
 #     scripts/ci/experimental_report.py ha-quorum; not production HA/consensus
 #     evidence and no multi-host/STONITH claim
+#   - netns-partition: experimental real kernel Linux network-namespace drill
+#     (scripts/replication/network_partition_drill.sh
+#     --experimental-netns-partition; W167) in a privileged disposable
+#     container built from digest-pinned postgres:18 plus iproute2/iptables/
+#     nftables/procps; real veth + tc netem delay + iptables DROP SyncRep
+#     block/cancel/catch-up, fail-closed validation via
+#     scripts/ci/experimental_report.py netns-partition; single-host
+#     namespaces only, not multi-host/production HA/fencing evidence
 #   - walgen: WALGEN publish fault-injection + offline repair drill
 #     (scripts/ops/walgen_fault_repair_drill.sh, W155/W158) plus offline shim/
 #     drill tests and W152 WALGEN lifecycle regression (--no-promote); the
@@ -97,6 +105,11 @@ on:
         required: false
         default: true
         type: boolean
+      netns_partition:
+        description: "Run the experimental real netns/veth/netem/iptables network-partition drill (privileged disposable container, gated)"
+        required: false
+        default: true
+        type: boolean
       walgen_fault_repair:
         description: "Run WALGEN fault injection/repair drill + offline tests + lifecycle regression"
         required: false
@@ -143,9 +156,11 @@ jobs:
           bash -n scripts/replication/ha_splitbrain_drill.sh
           bash -n scripts/replication/sync_replication_drill.sh
           bash -n scripts/replication/ha_quorum_drill.sh
+          bash -n scripts/replication/network_partition_drill.sh
           perl -c scripts/replication/quorum_witness.pl
           bash -n scripts/replication/test_replication_drills.sh
           python3 scripts/replication/test_ha_quorum_report.py
+          python3 scripts/replication/test_netns_partition_report.py
           bash -n scripts/ops/walgen_fault_repair_drill.sh
           bash -n scripts/ops/test_walgen_fault_repair_drill.sh
           bash -n scripts/ops/test_walgen_fault_shim.sh
@@ -1240,6 +1255,131 @@ jobs:
         with:
           name: experimental-ha-quorum-report
           path: ${{ runner.temp }}/ha-quorum-out
+          if-no-files-found: warn
+          retention-days: 30
+
+  netns-partition:
+    name: experimental real netns/veth/netem/iptables network-partition drill (privileged disposable container, experimental)
+    needs: build-artifact
+    if: ${{ github.event_name != 'workflow_dispatch' || inputs.netns_partition }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: pgrust-fast-profile-experimental
+          path: ${{ runner.temp }}/pgrust-artifact
+
+      - name: Prepare artifact permissions, output dirs and privileged netns tools image
+        shell: bash
+        run: |
+          set -euo pipefail
+          art="$RUNNER_TEMP/pgrust-artifact"
+          out="$RUNNER_TEMP/netns-partition-out"
+          for bin in postgres initdb; do
+            test -f "$art/$bin"
+            chmod a+rx "$art/$bin"
+          done
+          test -f "$art/share/postgres.bki"
+          chmod -R a+rX "$art"
+          rm -rf "$out"
+          mkdir -p "$out/work" "$out/logs"
+          chmod 0777 "$out" "$out/work"
+          docker build -t pgrust-netns-partition:local \
+            -f scripts/replication/network_partition_image.Dockerfile \
+            scripts/replication
+
+      - name: Run gated real netns/netem/iptables network-partition drill
+        shell: bash
+        run: |
+          set -euo pipefail
+          art="$RUNNER_TEMP/pgrust-artifact"
+          out="$RUNNER_TEMP/netns-partition-out"
+          set +e
+          docker run --rm -i \
+            --privileged \
+            --network none \
+            --tmpfs /tmp:rw,exec,nosuid,nodev,size=2g \
+            -e HOME=/tmp \
+            -e TMPDIR=/tmp \
+            -v "$GITHUB_WORKSPACE:/repo:ro" \
+            -v "$art:/art:ro" \
+            -v "$out:/out:rw" \
+            -w /repo \
+            pgrust-netns-partition:local bash -s >"$out/netns-partition.log" 2>&1 <<'CONTAINER'
+          bash /repo/scripts/replication/network_partition_drill.sh \
+            --experimental-netns-partition \
+            --pg-bin /usr/lib/postgresql/18/bin \
+            --pgrust-bin /art \
+            --pgrust-share-dir /art/share \
+            --primary-port 55482 \
+            --standby-port 55483 \
+            --delay-ms 25 \
+            --commits 20 \
+            --block-hold-ms 1000 \
+            --work-dir /out/work \
+            --report /out/netns-partition.json \
+            --timeout 90 \
+            --keep
+          rc=$?
+          if [ -d /out/work ]; then
+            mkdir -p /out/logs
+            while IFS= read -r -d '' f; do
+              cp "$f" "/out/logs/$(basename "$f")"
+            done < <(find /out/work -type f -name '*.log' -print0)
+            rm -rf /out/work
+          fi
+          chmod 0755 /out/logs 2>/dev/null || true
+          chmod 0644 /out/logs/* /out/*.json 2>/dev/null || true
+          exit "$rc"
+          CONTAINER
+          rc=$?
+          set -e
+          cat "$out/netns-partition.log"
+          if [ "$rc" -ne 0 ]; then
+            echo "::error title=Experimental netns partition drill failed::network_partition_drill.sh exited $rc"
+            exit "$rc"
+          fi
+          test -f "$out/netns-partition.json"
+          python3 scripts/ci/experimental_report.py netns-partition \
+            "$out/netns-partition.json" | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Validate netns partition report tamper rejection and offline report tests (experimental)
+        shell: bash
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/netns-partition-out"
+          python3 scripts/replication/test_netns_partition_report.py
+          python3 - "$out/netns-partition.json" <<'PY'
+          import copy, json, subprocess, sys, tempfile
+          report_path = sys.argv[1]
+          with open(report_path, encoding="utf-8") as handle:
+              report = json.load(handle)
+          assert report.get("drill") == "netns_partition"
+          tampered = copy.deepcopy(report)
+          tampered["production_supported"] = True
+          tampered["automatic_failover"] = True
+          tampered["feasibility"]["netem"] = False
+          with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as handle:
+              json.dump(tampered, handle)
+              bad_path = handle.name
+          proc = subprocess.run(
+              [sys.executable, "scripts/ci/experimental_report.py", "netns-partition", bad_path],
+              stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+          assert proc.returncode == 1, (proc.returncode, proc.stderr)
+          print("### Netns partition report fail-closed validation (EXPERIMENTAL — not production evidence)")
+          print("")
+          print("- Tampered report (production_supported/automatic_failover=true, feasibility.netem=false) correctly rejected with exit 1.")
+          PY
+
+      - name: Upload netns-partition experimental report and logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: experimental-netns-partition-report
+          path: ${{ runner.temp }}/netns-partition-out
           if-no-files-found: warn
           retention-days: 30
 

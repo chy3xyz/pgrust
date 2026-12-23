@@ -1656,6 +1656,184 @@ promotion chain or x86_64/release/hosted workflow dispatch evidence; pgrust
 promotion/failover remains gated/experimental. Native PostgreSQL 18 remains
 the source of truth.
 
+## W167 — real kernel network namespaces + veth + tc netem + iptables DROP partition drill (Linux aarch64)
+
+Date: 2026-12-23 UTC. Scope: first **real kernel network fault** drill for
+pgrust synchronous replication — two disposable pgrust servers in separate
+Linux network namespaces connected by a veth pair, with `tc netem delay` on
+both veth directions and `iptables` (`nf_tables`) INPUT/OUTPUT DROP between
+the namespaces for a real kernel partition. No pgrust Rust bug was found and
+no Rust files changed. This remains **experimental single-host characterization
+inside a disposable privileged container**, not multi-host physical networking,
+production latency/SLA evidence, automatic failover/fencing, quorum/consensus,
+or production HA evidence. `production_supported=false`,
+`automatic_failover=false`, `automatic_fencing=false`. Native PostgreSQL 18
+remains the source of truth.
+
+### Feasibility probe (exact commands/output)
+
+Host: macOS arm64, Docker 29.8.2, OrbStack kernel
+`Linux 7.2.12-orbstack-00394-gbecdd6130068` (aarch64); official
+`postgres@sha256:5bf055c7e002b432aea71501b03b09c53097f68e4456a87529efb48637fae579`
+(PG 18.7, Debian 13 trixie). The stock `postgres:18` image has `unshare` but
+**no** `ip`, `tc`, `iptables`, `nft`, `capsh`; `/lib/modules` does not exist.
+A disposable image was built from that digest with apt
+`iproute2` 6.15.0-1 (`ip utility, iproute2-6.15.0, libbpf 1.5.0`; same `tc`),
+`iptables` 1.8.11-2 (`iptables v1.8.11 (nf_tables)`), `nftables` 1.1.3-1
+(`nftables v1.1.3`) and `procps` 4.0.4.
+
+Probe results in `docker run --privileged --network none` (root, full caps
+`CapEff: 000001ffffffffff`):
+
+| Probe command | Result |
+|---|---|
+| `ip netns add pgns1; ip netns add pgns2` | rc 0; `ip netns list` shows both |
+| `ip link add veth-p type veth peer name veth-s` + move endpoints into netns + `10.200.1.1/24` / `10.200.1.2/24` + up | rc 0; both veth/loopback UP; namespace-to-namespace ping 0.774 ms |
+| `ip netns exec pgns1 tc qdisc add dev veth-p root netem delay 50ms` | rc 0; qdisc `netem 8004: root refcnt 19 limit 1000 delay 50ms`; 3 pings 51.3/54.0/55.1 ms avg 53.467 ms |
+| `tc qdisc ... netem delay 20ms loss 100%` | rc 0; `ping -c 2 -W 1`: 2 transmitted, 0 received, 100% packet loss rc 1 |
+| `tc qdisc ... netem delay 20ms loss 10% reorder 25% 50%` | rc 0; qdisc accepted/listed |
+| `ip netns exec pgns1 iptables -A OUTPUT -d 10.200.1.2 -p tcp --dport 5432 -j DROP` | rc 0; `iptables -S` shows `-A OUTPUT -d 10.200.1.2/32 -p tcp -m tcp --dport 5432 -j DROP`; ICMP still passed; delete rc 0 |
+| `ip netns exec pgns1 nft add table/chain/rule ... drop` | rc 0; `nft list ruleset` shows rule; delete table rc 0 |
+| `modprobe sch_netem` / `modprobe ifb` | rc 1 (`Module ... not found in directory /lib/modules/7.2.12-orbstack-...`) but netem/ifb are built into the OrbStack kernel; netem worked without loading a module |
+| `docker run --user postgres --cap-add SYS_ADMIN --cap-add NET_ADMIN` | `CapEff: 0000000000000000`; `ip netns add` fails `mkdir /run/netns failed: Permission denied` rc 1; `ip link add ... veth` fails `RTNETLINK answers: Operation not permitted` rc 2 |
+
+Because `--user postgres` loses effective capabilities even with
+`--cap-add`, the drill runs the container as root (`--privileged --network
+none`) for netns/veth/qdisc/iptables setup and uses
+`setpriv --reuid=postgres --regid=postgres --init-groups` to drop to uid 999
+(`postgres`) for `initdb`, `postgres`, `pg_basebackup`, `verifybackup` and
+`psql` processes; feasibility confirms `root -> postgres` privilege drop.
+
+### Script / test / workflow changes
+
+- `scripts/replication/network_partition_drill.sh` (gated: live execution
+  requires `--experimental-netns-partition`, otherwise exit 3 GATED without
+  creating temp dirs/namespaces; `--check`/`--dry-run` validates tools/ports/
+  options without root or side effects; bounded `--timeout`, `--commits`,
+  `--delay-ms`, `--block-hold-ms`; trap cleanup of processes, iptables rules,
+  qdiscs, namespaces/veth and report JSON): creates two netns
+  (`w167p<pid>-p/-s`), veth pair (`vp<pid>`/`vs<pid>`, `10.200.1.1/24` /
+  `10.200.1.2/24`), runs feasibility probes (netns/veth/loopback/netem/
+  iptables), starts pgrust primary + synchronous standby `s1` over the real
+  veth, then runs baseline sync commits, bidirectional netem delay sync
+  commits with latency min/avg/p50/p95/p99/max + qdisc packet stats, iptables
+  DROP partition with SyncRep wait/cancel (C warning), local-only commit while
+  standby is in recovery and walsender timeout/disconnect, restore/reconnect
+  (new walsender pid) + catch-up, resumed `on`/`remote_apply` sync commits, and
+  final checksum comparison. Report includes feasibility/network/netem/latency/
+  baseline/delayed/partition/recovery/steps/cleanup proof fields with
+  `experimental_netns_partition=true`,
+  `production_supported=false`, `automatic_failover=false`,
+  `automatic_fencing=false` and a single-host-namespaces scope marker.
+- `scripts/replication/network_partition_image.Dockerfile`: digest-pinned
+  `postgres@sha256:5bf055c7...` + `iproute2`, `iptables`, `nftables`, `procps`
+  for the privileged disposable drill image; prints tool versions at build.
+- `scripts/ci/experimental_report.py netns-partition`: fail-closed validator
+  requiring PASS/exit 0, experimental flag/production/failover/fencing false,
+  single-host-namespaces topology marker, real netns/veth/loopback/netem/
+  iptables feasibility + tool versions + privilege drop, netem applied/removed
+  with qdisc packet counts >0, latency ordering/delta/observed-delay checks,
+  baseline/delayed sync checksum matches, iptables DROP rules for standby IP,
+  blocked wait event `SyncRep`, bounded wait, C cancel warning, local-only
+  `300,301`, no silent ack, old/new walsender pids, restore/reconnect/
+  catch-up/acked checksum/local-only replication/resumed sync/final checksum
+  and rows count `2*commits+5`, required PASS steps, and complete cleanup.
+- `scripts/replication/test_netns_partition_report.py`: 10 Python report
+  tests (valid synthetic report + tamper rejection across production claims,
+  gate, feasibility, network, netem, latency, partition, recovery, steps and
+  cleanup). `scripts/replication/test_replication_drills.sh` adds 11 offline
+  cases (help, check dry-run, check with experimental flag, default exit-3
+  gate with no temp dirs, missing net-tool prereq, port 5432/duplicates,
+  delay-ms/block-hold-ms bounds, isolated-subnet IP validation, Python report
+  validator when python3 is available), now **86 offline tests** on host
+  (85 in the postgres image where python3 is absent and the Python report case
+  is skipped). `.github/workflows/experimental-live-drills.yml` adds a
+  gated `netns_partition` dispatch input (default true) and a `netns-partition`
+  job building the disposable netns-tools image, running the drill in
+  `docker run --privileged --network none`, validating the report +
+  tamper-rejection on the host, and uploading logs/report; local `actionlint`
+  PASS. Hosted dispatch remains pending.
+
+### Commands / results (`postgres:18` digest + apt tools image, reused W140 artifact)
+
+```sh
+docker build -t pgrust-netns-partition:local \
+  -f scripts/replication/network_partition_image.Dockerfile scripts/replication
+docker run --rm --privileged --network none \
+  --tmpfs /tmp:rw,exec,nosuid,nodev,size=2g -e HOME=/tmp -e TMPDIR=/tmp \
+  -v /repo:/repo:ro -v /art:/art:ro -v /out:/out:rw -w /repo \
+  pgrust-netns-partition:local bash /repo/scripts/replication/network_partition_drill.sh \
+  --experimental-netns-partition --pg-bin /usr/lib/postgresql/18/bin \
+  --pgrust-bin /art --pgrust-share-dir /art/share \
+  --primary-port 55482 --standby-port 55483 --commits 20 --delay-ms 25 \
+  --block-hold-ms 1000 --timeout 60 --work-dir /out/work \
+  --report /out/evidence/netns-partition.json --keep
+
+python3 scripts/ci/experimental_report.py netns-partition \
+  /Users/nx3/ws_outrepo/pgrust-linux-artifacts/w167-netns/evidence/netns-partition.json
+python3 scripts/replication/test_netns_partition_report.py
+bash scripts/replication/test_replication_drills.sh
+```
+
+Reused artifact `bin/postgres` SHA-256
+`6c3e8077fe7f5a5dba000f1b99c91467a40e12e25a6ac102dadc09e2f63094c7`
+(pgrust `0.4-beta (PostgreSQL 18.6 compatible) / initdb (pgrust) 18.6`,
+official PG `psql (PostgreSQL) 18.7 (Debian 18.7-1.pgdg13+5)`). Evidence:
+`/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w167-netns/`
+(`probe/`, `evidence/netns-partition.json`, `logs/final/`, `scripts/`,
+`README.md`).
+
+| Run | Result | Evidence |
+|---|---|---|
+| Offline tests on host | PASS 86/86 | `logs/offline-tests-host.log` |
+| Offline tests in disposable image (`--network none`) | PASS 85/85 (Python report case skipped: no python3) | `logs/offline-tests-container.log` |
+| Python `netns-partition` report tests | PASS 10/10 | `logs/python-report-tests.log` |
+| Live real netns/netem/iptables drill (`--experimental-netns-partition`) | PASS exit 0, 6 steps | `evidence/netns-partition.json`, `logs/final/stderr.log`, `logs/final/*.log` |
+| `experimental_report.py netns-partition` on live report | PASS | `logs/experimental-report-netns-partition.log` |
+| Tamper rejection (15 live-report mutations) | all exit 1 rejected | `logs/tamper-tests.log` |
+
+Live highlights (default 20 commits, 25 ms netem per direction, 1000 ms block
+hold):
+
+- Feasibility: netns/veth/loopback/netem/iptables all true; kernel
+  `Linux 7.2.12-orbstack-00394-gbecdd6130068`; root -> `postgres` uid drop.
+- Baseline over veth: sync acked rows `100..119` checksum
+  `20:090506079bd2258d142349db85cc7e97` matched primary+standby; latency
+  min/avg/p50/p95/p99/max `0.698/1.367/0.828/1.229/11.118/11.118` ms.
+- `tc netem delay 25ms` on both veth ends: sync acked rows `200..219`
+  checksum `20:8686b8e3706f356ff398d714c4cf7278` matched; qdisc sent packets
+  primary=47, standby=63 (dropped/overlimits/requeues 0); latency
+  min/avg/p50/p95/p99/max `51.904/54.934/54.187/60.002/61.317/61.317` ms;
+  delta avg `+53.567` ms; qdisc removed.
+- `iptables` partition rules `-A INPUT -s 10.200.1.2/32 -j DROP` and
+  `-A OUTPUT -d 10.200.1.2/32 -j DROP` in primary netns; standby->primary TCP
+  probe failed `timeout expired` (probe exit 2). Sync commit row `300` blocked
+  `1029` ms on wait event `SyncRep`, canceled via `pg_cancel_backend`, emitted
+  C warning `canceling wait for synchronous replication due to user request`,
+  and completed locally per C SyncRep cancel semantics (no silent sync ack);
+  local-only row `301` (`synchronous_commit=local`) committed while standby
+  remained in recovery; local-only rows `300,301` absent from standby during
+  partition; walsender pid `1064` disconnected after `wal_sender_timeout`.
+- Restore: DROP rules removed; walsender reconnected new pid `1090` in
+  `1054` ms; standby caught up in `11` ms; acked rows `100..119,200..219`
+  checksum `40:f1e6d80e8c81e72751f908ade34f42d8` preserved; local-only rows
+  `300,301` replicated checksum `2:c712576b4ad27898b146a0967b8ebabb`;
+  resumed sync rows `400` (`on`), `401` (`remote_apply`) checksum
+  `2:538d205933a057eb2bec9dcb39f47426` acked; final checksum
+  `45:78929e0a25af4eff7d1d6d506f19efb3` over 45 rows matched; cleanup
+  processes/netns/veth/qdisc/iptables all removed.
+
+**Remaining gaps after W167.** Still disposable single-host Linux network
+namespaces inside a privileged container/VM: not multi-host physical network,
+multi-host clocks/asymmetric routes, bandwidth/latency production SLAs,
+long-running packet loss/corruption/reorder/blackhole beyond bounded delay and
+DROP, no hours/24–72h soak, no true power-loss/fsync faults, no automatic
+failover/fencing/quorum manager or multi-host HA consensus, no external
+PKI/HSM/mTLS credential stores, no arbitrary promotion chains or x86_64/release
+hosted-drill dispatch (new `netns-partition` workflow job locally validated
+with actionlint only; hosted Actions run pending). pgrust promotion remains
+gated/experimental; native PostgreSQL 18 remains the source of truth.
+
 ## Related documents
 
 - `docs/runbooks/replication-failover.md`
