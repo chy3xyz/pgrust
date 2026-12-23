@@ -476,4 +476,166 @@ if not meta.get("pg_waldump_version", "").startswith("pg_waldump (PostgreSQL) 18
 PY
 printf 'PASS case=checksums-disabled optional-tools=PASS warning=updated\n'
 
-echo "$SCRIPT_NAME: all preflight PGRUST_FORMAT/CRC tests passed (7 marker + 7 CRC + 2 optional-tool failure + 1 checksum-disabled cases)"
+# Legacy v0.3.x current binary directory: the release shipped only postgres
+# (no pgrust initdb); preflight must WARN for current initdb (not FAIL) while
+# the target --pgrust-bin still requires pgrust initdb.
+LEGACY_CURRENT_BIN="$TMPROOT/legacy-current"
+TARGET_NOINITDB="$TMPROOT/pgrustbin-noinitdb"
+mkdir -p "$LEGACY_CURRENT_BIN" "$TARGET_NOINITDB"
+cat > "$LEGACY_CURRENT_BIN/postgres" <<'EOF'
+#!/usr/bin/env bash
+case "${1:-}" in
+    --version) echo "pgrust 0.3.1 (PostgreSQL 18.6 compatible)" ;;
+    -V) echo "postgres (PostgreSQL) 18.6" ;;
+    *) exit 1 ;;
+esac
+EOF
+chmod +x "$LEGACY_CURRENT_BIN/postgres"
+cp "$PGRUST_BIN/postgres" "$TARGET_NOINITDB/postgres"
+
+make_datadir "$TMPROOT/legacy-current.datadir"
+write_valid_marker "$TMPROOT/legacy-current.datadir/PGRUST_FORMAT"
+set +e
+"$PREFLIGHT" \
+    --data-dir "$TMPROOT/legacy-current.datadir" \
+    --pgrust-bin "$PGRUST_BIN" \
+    --current-pgrust-bin "$LEGACY_CURRENT_BIN" \
+    --pg-bin "$PG_BIN" \
+    --share-dir "$SHARE_DIR" \
+    --offline --min-free-mb 0 --json > "$TMPROOT/legacy-current.json" \
+    2> "$TMPROOT/legacy-current.err"
+rc=$?
+set -e
+if [ "$rc" -ne 0 ]; then
+    echo "$SCRIPT_NAME: FAIL case=legacy-current exit=$rc expected=0" >&2
+    cat "$TMPROOT/legacy-current.err" >&2
+    cat "$TMPROOT/legacy-current.json" >&2
+    exit 1
+fi
+python3 - "$TMPROOT/legacy-current.json" <<'PY'
+import json
+import sys
+
+with open(sys.argv[1], encoding='utf-8') as f:
+    data = json.load(f)
+checks = {c["id"]: c for c in data["checks"]}
+cur = checks.get("binary.current.postgres")
+if not cur or cur["status"] != "PASS" or "pgrust=0.3.1" not in cur["detail"]:
+    raise SystemExit(f"legacy-current: unexpected binary.current.postgres: {cur}")
+initdb = checks.get("binary.current.initdb")
+if not initdb or initdb["status"] != "WARN":
+    raise SystemExit(f"legacy-current: binary.current.initdb != WARN: {initdb}")
+if "shipped only the server binary" not in initdb["detail"] or "official PostgreSQL 18 initdb" not in initdb["detail"]:
+    raise SystemExit(f"legacy-current: initdb WARN detail missing legacy explanation: {initdb}")
+pair = checks.get("binary.upgrade_pair")
+if not pair or pair["status"] != "PASS" or "current=0.3.1 target=0.4-beta" not in pair["detail"]:
+    raise SystemExit(f"legacy-current: unexpected binary.upgrade_pair: {pair}")
+if data["summary"].get("fail") != 0:
+    raise SystemExit(f"legacy-current: expected 0 FAIL, got {data['summary']}")
+PY
+printf 'PASS case=legacy-current missing-current-initdb=WARN upgrade-pair=PASS exit=%s\n' "$rc"
+
+set +e
+"$PREFLIGHT" \
+    --data-dir "$TMPROOT/legacy-current.datadir" \
+    --pgrust-bin "$TARGET_NOINITDB" \
+    --current-pgrust-bin "$LEGACY_CURRENT_BIN" \
+    --pg-bin "$PG_BIN" \
+    --share-dir "$SHARE_DIR" \
+    --offline --min-free-mb 0 --json > "$TMPROOT/target-noinitdb.json" \
+    2> "$TMPROOT/target-noinitdb.err"
+rc=$?
+set -e
+if [ "$rc" -ne 1 ]; then
+    echo "$SCRIPT_NAME: FAIL case=target-noinitdb exit=$rc expected=1" >&2
+    cat "$TMPROOT/target-noinitdb.err" >&2
+    cat "$TMPROOT/target-noinitdb.json" >&2
+    exit 1
+fi
+python3 - "$TMPROOT/target-noinitdb.json" <<'PY'
+import json
+import sys
+
+with open(sys.argv[1], encoding='utf-8') as f:
+    data = json.load(f)
+checks = {c["id"]: c for c in data["checks"]}
+target = checks.get("binary.target.initdb")
+if not target or target["status"] != "FAIL" or "missing executable" not in target["detail"]:
+    raise SystemExit(f"target-noinitdb: binary.target.initdb != FAIL: {target}")
+cur = checks.get("binary.current.initdb")
+if not cur or cur["status"] != "WARN":
+    raise SystemExit(f"target-noinitdb: binary.current.initdb != WARN: {cur}")
+PY
+printf 'PASS case=target-noinitdb target-initdb=FAIL exit=%s\n' "$rc"
+
+# --scan-v03-columnar positive/negative synthetic fixtures (real v0.3 magic
+# 0x6362_7374_6f72_6531 is stored little-endian: 31 65 72 6f 74 73 62 63).
+make_datadir "$TMPROOT/scan-v03-positive.datadir"
+write_valid_marker "$TMPROOT/scan-v03-positive.datadir/PGRUST_FORMAT"
+python3 - "$TMPROOT/scan-v03-positive.datadir" <<'PY'
+import os
+import sys
+
+base = os.path.join(sys.argv[1], "base", "12345")
+os.makedirs(base, exist_ok=True)
+with open(os.path.join(base, "16387"), "wb") as f:
+    f.write(bytes.fromhex("3165726f74736263") + b"\x08\x00\x00\x00" + b"\x00" * 16)
+with open(os.path.join(base, "16388"), "wb") as f:
+    f.write(b"ordinary heap page data")
+PY
+"$PREFLIGHT" \
+    --data-dir "$TMPROOT/scan-v03-positive.datadir" \
+    --pgrust-bin "$PGRUST_BIN" \
+    --pg-bin "$PG_BIN" \
+    --share-dir "$SHARE_DIR" \
+    --offline --min-free-mb 0 --scan-v03-columnar --json \
+    > "$TMPROOT/scan-v03-positive.json" 2> "$TMPROOT/scan-v03-positive.err"
+python3 - "$TMPROOT/scan-v03-positive.json" <<'PY'
+import json
+import sys
+
+with open(sys.argv[1], encoding='utf-8') as f:
+    data = json.load(f)
+checks = {c["id"]: c for c in data["checks"]}
+scan = checks.get("datadir.columnar_v03")
+if not scan or scan["status"] != "WARN":
+    raise SystemExit(f"scan-v03-positive: datadir.columnar_v03 != WARN: {scan}")
+if "found 1 v0.3.x pgrcolumnar main-fork segment(s) (V1_MAGIC) among 2 base/* files scanned: 16387" not in scan["detail"]:
+    raise SystemExit(f"scan-v03-positive: unexpected detail: {scan}")
+PY
+printf 'PASS case=scan-v03-positive hits=1 WARN exit=0\n'
+
+make_datadir "$TMPROOT/scan-v03-negative.datadir"
+write_valid_marker "$TMPROOT/scan-v03-negative.datadir/PGRUST_FORMAT"
+python3 - "$TMPROOT/scan-v03-negative.datadir" <<'PY'
+import os
+import sys
+
+base = os.path.join(sys.argv[1], "base", "12345")
+os.makedirs(base, exist_ok=True)
+with open(os.path.join(base, "16388"), "wb") as f:
+    f.write(b"ordinary heap page data")
+PY
+"$PREFLIGHT" \
+    --data-dir "$TMPROOT/scan-v03-negative.datadir" \
+    --pgrust-bin "$PGRUST_BIN" \
+    --pg-bin "$PG_BIN" \
+    --share-dir "$SHARE_DIR" \
+    --offline --min-free-mb 0 --scan-v03-columnar --json \
+    > "$TMPROOT/scan-v03-negative.json" 2> "$TMPROOT/scan-v03-negative.err"
+python3 - "$TMPROOT/scan-v03-negative.json" <<'PY'
+import json
+import sys
+
+with open(sys.argv[1], encoding='utf-8') as f:
+    data = json.load(f)
+checks = {c["id"]: c for c in data["checks"]}
+scan = checks.get("datadir.columnar_v03")
+if not scan or scan["status"] != "PASS":
+    raise SystemExit(f"scan-v03-negative: datadir.columnar_v03 != PASS: {scan}")
+if "no v0.3 pgrcolumnar V1_MAGIC main-fork segment found among 1 base/* files scanned" not in scan["detail"]:
+    raise SystemExit(f"scan-v03-negative: unexpected detail: {scan}")
+PY
+printf 'PASS case=scan-v03-negative hits=0 PASS exit=0\n'
+
+echo "$SCRIPT_NAME: all preflight PGRUST_FORMAT/CRC/scan-v03/legacy-current tests passed (7 marker + 7 CRC + 2 optional-tool failure + 1 checksum-disabled + 2 legacy-current + 2 scan-v03 cases)"

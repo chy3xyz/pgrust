@@ -2210,3 +2210,49 @@ provenance attestations; hosted dry-run/tag release unexecuted. Evidence:
   reloptions/partitioned conversion and manual-export rehearsal; non-UTF8
   conversion path (refusal by design); v0.3 -> v0.4 pgrust upgrade and
   cross-version marker/catalog drills remain open.
+
+
+## W173 update (2026-12-23): real v0.3.1 -> v0.4 upgrade closure
+
+- **Closed:** real cross-version pgrust upgrade from git commit `1bc8065fa9`
+  (`v0.3.1`) to current `v0.4-beta` was built and executed live on Linux
+  aarch64 in disposable `postgres:18 --network none` as non-root `postgres`
+  with official PG18.7 tools. v0.3.1 shipped only `postgres`
+  (SHA-256 `ca214f2a...fad1334`; `pgrust 0.3.1 (PostgreSQL 18.6 compatible)`)
+  and used official PG18 initdb/psql/share. Covered: fresh v0.3.1 cluster with
+  ordinary tables/PK/FK/checks/unique+nonunique indexes/sequences/views/jsonb/
+  UTF-8/role plus a real v0.3 `pgrcolumnar` table (single main-fork segment
+  `base/16385/16455`, first 8 bytes `3165726f74736263` little-endian
+  `V1_MAGIC`, old `CB_VERSION=8`); online/offline `preflight_upgrade.sh`
+  positive `--scan-v03-columnar` detection (1 hit/1515 files, WARN) with
+  zero-mutation read-only manifest proof and online `online.roles` warning;
+  direct v0.4 startup accepting legacy absent `PGRUST_FORMAT` on ordinary data
+  (marker remains absent) and refusing v0.3 columnar SELECT/INSERT/UPDATE/DELETE
+  with typed `0A000` (old file unchanged; v0.4 `pg_checksums --check` refuses
+  `V1_MAGIC` read-only); `logical_upgrade.sh --all-databases` restoring 3
+  databases including `CREATE ACCESS METHOD pgrcolumnar` + v0.3 columnar data
+  into fresh v0.4 format (`LOGICAL_UPGRADE_OK databases=3 tables=5 checksums=5
+  columnar=1`; identical source/target snapshots/sequences/views/UTF-8/jsonb;
+  marker valid; new `pgrc_*` layout, no V1_MAGIC); source `base/` and columnar
+  hash unchanged; failed partial-restore safety (injected pg_restore failure:
+  exit 1, temp run cleaned, partial target schema/0 rows preserved, source
+  intact); v0.3.1 snapshot rollback intact; same-format swap between v0.4
+  builds `f1f6ea6` and `43a5936` preserving 162-byte `PGRUST_FORMAT` and
+  ordinary/columnar data across A→B→A. Evidence:
+  `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w173-upgrade/`;
+  `docs/production/upgrade-live-results.md` W173; `docs/runbooks/upgrade.md`;
+  `docs/architecture/format-and-upgrade-policy.md`.
+- **Script/test changes:** `scripts/ops/preflight_upgrade.sh` now WARNs (not
+  FAILs) for a missing `initdb` in `--current-pgrust-bin` (legacy v0.3.x
+  shipped only `postgres`; target still FAILs if initdb missing);
+  `scripts/ops/test_preflight_upgrade.sh` adds legacy-current/target-noinitdb
+  plus positive/negative `--scan-v03-columnar` tests and is wired into
+  `scripts/ci/verify-all.sh --lane script-dry-runs`; help text in preflight/
+  logical_upgrade updated for the verified v0.3.1 server + official PG18
+  `pg_dump` path. No Rust engine bug or logical-upgrade logic change needed.
+- **Still open:** native PostgreSQL 18 interop/source-target upgrade drill
+  (separate workstream); globals/roles (`app_ro`)/tablespaces/owners/ACLs/
+  database settings not restored by per-DB logical script (manual globals SQL
+  + metadata apply required); v0.3.1 columnar UPDATE/DELETE/flush helpers
+  absent; large/multi-segment columnar, reloptions/`sorted_by`, extension
+  version changes; production cutover/TLS/service handoff; hosted CI.

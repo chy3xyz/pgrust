@@ -17,10 +17,13 @@ Related documents:
 - `docs/architecture/format-and-upgrade-policy.md` — format versions, upgrade
   path matrix, downgrade stance, open questions.
 - `docs/production/upgrade-live-results.md` — live validation of
-  `preflight_upgrade.sh` and `logical_upgrade.sh` (W26 same-release pgrust 0.4
-  macOS round-trip; W174 local Linux Docker native PG18.7 -> pgrust 0.4 and
-  pgrust 0.4 -> native PG18.7 drills with `native_pg_migrate.sh`; cross-version
-  pgrust and production cutover still NEEDS-VERIFICATION).
+  `preflight_upgrade.sh` and `logical_upgrade.sh`: W26 same-release pgrust 0.4
+  round-trip, W101 marker refusal, W173 real v0.3.1 → v0.4 cross-version
+  logical upgrade, columnar handling, direct-start refusal, failed-restore
+  safety, and same-format swap/rollback; W174 local Linux Docker native PG18.7
+  -> pgrust 0.4 and pgrust 0.4 -> native PG18.7 drills with
+  `native_pg_migrate.sh`; production cutover/globals/tablespaces/large scale
+  remain NEEDS-VERIFICATION.
 - `docs/runbooks/backup-restore-pitr.md` — logical backup, restore drill, PITR,
   rollback decision tree and drill log template.
 - `docs/runbooks/operations.md` — runtime baseline, systemd/supervisor,
@@ -49,6 +52,10 @@ Related documents:
    `preflight_upgrade.sh` also reports packaged `pg_checksums`/`pg_waldump`
    availability and version beside `--pgrust-bin` (or explicit
    `--pg-checksums`/`--pg-waldump`; optional, never run by preflight).
+   The released v0.3.1 artifact shipped only the `postgres` binary (no
+   `initdb`/`psql`/`pg_dump`); preflight records a **WARN** when
+   `--current-pgrust-bin` lacks `initdb` (legacy release using official PG18
+   initdb) while still failing a missing target `initdb`.
 3. **Do not use native `pg_upgrade` against pgrust.** Binary-upgrade
    scaffolding exists in the server, but no pgrust `pg_upgrade` or validated
    drill exists. Use in-place binary swap only when the format tuple is
@@ -200,11 +207,18 @@ Also record:
    --expect-rows ... --verify-sql ...`). Record measured restore RTO and any
    failed assertions. For pgrust/columnar data, also rehearse the target
    restore path (`logical_upgrade.sh --dry-run`, then a disposable full run).
-6. For `v0.3` → `v0.4` columnar data: v0.4 refuses `v0.3.x` columnar tables
-   (`0A000`) and README requires dumping them with the v0.3 tooling before
-   restoring into v0.4. Confirm the v0.3 dump tooling available to you (see
-   the open question in the format policy) and rehearse the full dump/restore
-   into a disposable v0.4 cluster, verifying every columnar table.
+6. For `v0.3` → `v0.4` columnar data: pgrust v0.3.1 shipped only `postgres`
+   (no `initdb`/`psql`/`pg_dump`). Start the v0.3.1 server on an official PG18
+   initdb cluster/share and use official PG18 `pg_dump`/`pg_restore` via
+   `logical_upgrade.sh` (or per-database equivalents). W173 live-validated this
+   path for ordinary data and a v0.3 `pgrcolumnar` table into a fresh v0.4
+   target (new v0.4 `pgrc_*` columnar layout; counts/checksums/sequences/
+   views matched). Do **not** start v0.4 in place on a v0.3 columnar data
+   directory: it starts and reads ordinary tables, but v0.3 columnar
+   reads/INSERT/UPDATE/DELETE are refused with SQLSTATE `0A000` (`V1_MAGIC`)
+   and `pg_checksums --check` refuses the old file read-only. Keep the v0.3.1
+   binary and a clean stopped snapshot for rollback and rehearse every
+   columnar table.
 
 ## 4. Preflight gate
 
@@ -357,10 +371,15 @@ Notes and interpretation:
 - **In-place binary swap (format tuple unchanged):** go to Section 6. This is
   valid only for same-format patch/minor releases (or a rebuild), verified by
   release notes + preflight constants. It is **not** valid for `v0.3` → `v0.4`
-  columnar or any catalog/control/WAL/columnar format bump.
+  columnar or any catalog/control/WAL/columnar format bump. W173 live-validated
+  same-format swap between two v0.4 builds (commits `f1f6ea6c2e` and
+  `43a5936828`, build IDs `f1f6ea6`/`43a5936`): identical 162-byte
+  `PGRUST_FORMAT`, ordinary + v0.4 columnar data and a B-written row survived
+  A→B→A.
 - **Logical dump/restore:** go to Section 7. Required for any format change,
-  `v0.3` → `v0.4` columnar (with v0.3 dump tooling), native PG18 ↔ pgrust
-  migration in production, or whenever format compatibility is uncertain.
+  `v0.3` → `v0.4` columnar (v0.3.1 server + official PG18 `pg_dump`, verified
+  W173), native PG18 ↔ pgrust migration in production, or whenever format
+  compatibility is uncertain.
 - **Never** run native `pg_upgrade`.
 
 ## 6. In-place binary swap (same format only)
@@ -422,9 +441,12 @@ release notes and preflight show all format identifiers unchanged.
      dumped by PG18 `pg_dump`; target pgrust recognizes it by name). If any
      object is unsupported, follow the release export path/documented gap
      before the window;
-   - for `v0.3` columnar tables: use the v0.3 dump/restore path documented in
-     README and the format policy (v0.4 refuses v0.3 columnar tables). Do not
-     assume this script replaces v0.3 tooling; rehearse separately.
+   - for `v0.3` columnar tables: run `logical_upgrade.sh` against the live
+     v0.3.1 server with official PG18 `pg_dump`/`pg_restore` (v0.3.1 shipped
+     only `postgres`, no `pg_dump`). W173 verified v0.3 `pgrcolumnar` tables
+     restore into the new v0.4 format (row counts/checksums/values); in-place
+     v0.4 reads/DML on v0.3 columnar files are refused `0A000`, so never
+     binary-swap a columnar-bearing v0.3 data directory.
    - for native PG18 non-UTF8 databases: pgrust accepts UTF8 only; target
      databases are created UTF8 from `template0`. `logical_upgrade.sh`
      refuses non-UTF8 source databases before dumping or writing the target
@@ -825,8 +847,10 @@ Run after cutover (and on the rehearsal target before cutover):
 The scripts deliberately do **not** do the following; plan and assign owners:
 
 - native `pg_upgrade` or binary in-place format migration (not supported);
-- `v0.3` columnar dump tooling acquisition/execution (v0.3→v0.4 requires the
-  v0.3 dump path; see policy open question);
+- `v0.3` columnar dump/restore: verified in W173 with the v0.3.1 server plus
+  official PG18 `pg_dump`/`pg_restore` (v0.3.1 shipped no `pg_dump`); roles/
+  globals/tablespaces remain manual and in-place v0.4 startup refuses v0.3
+  columnar data (`0A000`) — logical dump/restore is required;
 - roles/globals/password hashes, tablespaces, database-level owners/ACLs/
   settings/comments, replication slots/subscriptions/logical-decoding state;
 - final delta capture between dump snapshot and write freeze (freeze before the
