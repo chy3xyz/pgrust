@@ -182,7 +182,8 @@ fi
 # --- sync_replication_drill.sh ---------------------------------------------
 
 if run_expect 0 "sync_replication --help" bash "$SYNCREP" --help \
-    && grep -q -- '--check' "$OUT" && grep -q 'sync_replication_drill' "$OUT"; then
+    && grep -q -- '--check' "$OUT" && grep -q -- '--tls-scram' "$OUT" \
+    && grep -q -- '--load-workers' "$OUT" && grep -q 'sync_replication_drill' "$OUT"; then
     ok "sync_replication_drill --help documents options and scenarios"
 else
     not_ok "sync_replication_drill --help"
@@ -194,7 +195,9 @@ if run_expect 0 "sync_replication --check" bash "$SYNCREP" --check \
     --primary-port 55652 --replica1-port 55653 --replica2-port 55654 \
     --work-dir "$WORK" \
     && grep -q 'sync_replication_drill: check OK' "$OUT" \
-    && grep -q 'scenarios: config-validation priority-first-takeover quorum-any1-any2 remote-apply-replay-pause cancel-wait dead-standby promotion-rpo0 promoted-sync-reset' "$OUT"; then
+    && grep -q 'tls: disabled (localhost trust)' "$OUT" \
+    && grep -q 'load: workers=4 commits_per_worker=25 total=100' "$OUT" \
+    && grep -q 'scenarios: config-validation priority-first-takeover quorum-any1-any2 remote-apply-replay-pause cancel-wait dead-standby promotion-rpo0 promoted-sync-reset tls-scram twophase-sync high-load-latency' "$OUT"; then
     AFTER_SYNC_CHECK=$(find "$WORK" -mindepth 1 | wc -l | tr -d ' ')
     if [ "$BEFORE_SYNC_CHECK" = "$AFTER_SYNC_CHECK" ]; then
         ok "sync_replication_drill --check validates stubs/ports/work dir and creates no temp artifacts"
@@ -203,6 +206,52 @@ if run_expect 0 "sync_replication --check" bash "$SYNCREP" --check \
     fi
 else
     not_ok "sync_replication_drill --check" "$(cat "$ERR")"
+fi
+
+BEFORE_TLS_CHECK=$(find "$WORK" -mindepth 1 | wc -l | tr -d ' ')
+if run_expect 0 "sync_replication --check --tls-scram" bash "$SYNCREP" --check \
+    --pg-bin "$PG_BIN" --pgrust-bin "$PGRUST_BIN" --pgrust-share-dir "$PGRUST_BIN/share" \
+    --tls-scram --load-workers 2 --load-commits 10 \
+    --primary-port 55682 --replica1-port 55683 --replica2-port 55684 \
+    --work-dir "$WORK" \
+    && grep -q 'tls: enabled mode=self-signed-disposable auth=scram-sha-256 sslmode=verify-full' "$OUT" \
+    && grep -q 'load: workers=2 commits_per_worker=10 total=20' "$OUT" \
+    && grep -q 'twophase-sync high-load-latency' "$OUT"; then
+    AFTER_TLS_CHECK=$(find "$WORK" -mindepth 1 | wc -l | tr -d ' ')
+    if [ "$BEFORE_TLS_CHECK" = "$AFTER_TLS_CHECK" ]; then
+        ok "sync_replication_drill --check --tls-scram reports verify-full + load plan and creates no temp artifacts"
+    else
+        not_ok "sync_replication_drill --check --tls-scram created temp artifacts"
+    fi
+else
+    not_ok "sync_replication_drill --check --tls-scram" "$(cat "$ERR")"
+fi
+
+if run_expect 2 "sync_replication bad load-workers rejected" bash "$SYNCREP" --check \
+    --pg-bin "$PG_BIN" --pgrust-bin "$PGRUST_BIN" --pgrust-share-dir "$PGRUST_BIN/share" \
+    --load-workers 0 --work-dir "$WORK" \
+    && grep -q -- '--load-workers must be between 1 and 8' "$ERR"; then
+    ok "sync_replication_drill validates --load-workers"
+else
+    not_ok "sync_replication_drill --load-workers validation"
+fi
+
+if run_expect 2 "sync_replication bad load-commits rejected" bash "$SYNCREP" --check \
+    --pg-bin "$PG_BIN" --pgrust-bin "$PGRUST_BIN" --pgrust-share-dir "$PGRUST_BIN/share" \
+    --load-commits 201 --work-dir "$WORK" \
+    && grep -q -- '--load-commits must be between 1 and 200' "$ERR"; then
+    ok "sync_replication_drill validates --load-commits"
+else
+    not_ok "sync_replication_drill --load-commits validation"
+fi
+
+if run_expect 2 "sync_replication oversized load rejected" bash "$SYNCREP" --check \
+    --pg-bin "$PG_BIN" --pgrust-bin "$PGRUST_BIN" --pgrust-share-dir "$PGRUST_BIN/share" \
+    --load-workers 8 --load-commits 200 --work-dir "$WORK" \
+    && grep -q -- '--load-workers \* --load-commits must be <= 1000' "$ERR"; then
+    ok "sync_replication_drill bounds total high-load commits"
+else
+    not_ok "sync_replication_drill high-load total bound"
 fi
 
 if run_expect 2 "sync_replication 5432 rejected" bash "$SYNCREP" --check \

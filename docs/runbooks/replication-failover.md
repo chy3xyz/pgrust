@@ -49,9 +49,13 @@ takeover, `ANY` quorum, `remote_apply`/`on`/`remote_write` wait semantics with
 replay paused, `SyncRep` wait event and `pg_cancel_backend` warning, dead sync
 standby blocking (no silent RPO>0 success), and promotion preserving acked
 commits (timeline bump, empty `pg_stat_replication`, clearing copied sync
-config on the promoted node). RPO=0 is the acknowledged-commit safety property
-under an active synchronous configuration; it is **not** a production HA or
-automatic-failover claim (see §6.4 and W140 results in
+config on the promoted node). W142 extended that drill with `--tls-scram`
+(TLS verify-full/SCRAM on clients, walsenders, and post-promote),
+prepared-transaction (`PREPARE TRANSACTION`/`COMMIT PREPARED`) SyncRep waits
+plus dead-standby boundary, a bounded concurrent high-load commit sanity check,
+and experimental CI wiring (`sync-rep` job). RPO=0 is the acknowledged-commit
+safety property under an active synchronous configuration; it is **not** a
+production HA or automatic-failover claim (see §6.4 and W140/W142 results in
 `docs/production/replication-live-results.md`). Re-run the preflight matrix and drills against the
 exact pgrust binary and native PostgreSQL 18 build you deploy and archive the
 JSON reports as the evidence record.
@@ -423,8 +427,11 @@ SELECT pg_wal_replay_resume();
 
 Use the disposable two-standby sync drill (it validates `FIRST` takeover,
 `ANY 1` vs `ANY 2`, replay-pause `remote_apply` vs `on`, cancel warning, dead
-standby blocking, promotion acked-commit preservation, timeline bump, and
-clearing copied sync config on the promoted node):
+standby blocking, promotion acked-commit preservation, timeline bump,
+clearing copied sync config on the promoted node, 2PC `PREPARE TRANSACTION`/
+`COMMIT PREPARED` SyncRep waits + dead-standby boundary, and a bounded
+concurrent high-load commit sanity check; `--tls-scram` adds disposable
+self-signed TLS/SCRAM with verify-full and pg_stat_ssl checks):
 
 ```bash
 scripts/replication/sync_replication_drill.sh \
@@ -432,7 +439,21 @@ scripts/replication/sync_replication_drill.sh \
   --pgrust-share-dir "$PGRUST_PGSHAREDIR" \
   --primary-port 55452 --replica1-port 55453 --replica2-port 55454 \
   --timeout 30 --work-dir /tmp --report /tmp/pgrust-sync-rep-report.json
+
+# Disposable TLS + SCRAM variant (requires openssl; secret stays in mode-0600
+# passfile inside the run dir and is removed with it unless --keep):
+scripts/replication/sync_replication_drill.sh \
+  --pg-bin "$PG_BIN" --pgrust-bin "$PGRUST_BIN_DIR" \
+  --pgrust-share-dir "$PGRUST_PGSHAREDIR" --tls-scram \
+  --primary-port 55472 --replica1-port 55473 --replica2-port 55474 \
+  --timeout 30 --work-dir /tmp --report /tmp/pgrust-sync-rep-tls-report.json
 ```
+
+The high-load step is bounded (`--load-workers` default 4, max 8;
+`--load-commits` default 25, max 200, total <=1000; timeout `2*--timeout`;
+average-latency sanity bound 2000 ms). Treat its latency/throughput numbers
+as a disposable localhost sanity check, not a production SLA or benchmark.
+`--check` validates the TLS/load plan without creating temp dirs.
 
 Operational rules:
 
@@ -879,6 +900,9 @@ without starting a server; `test_replication_drills.sh` runs offline tests.
   whenever `synchronous_standby_names`/`synchronous_commit` policies or
   standby names change (and periodically); record its JSON report and archive
   it with the failover drills (disposable sync semantics, not production HA).
+  The weekly experimental workflow runs the trust and `--tls-scram` sync drill
+  in the `sync-rep` job (plus 23 offline replication tests); hosted dispatch
+  is pending and this is not a production/PR gate.
 - Run the native PG18 reference `--replica-flavor native` promotion drill at
   least quarterly and after PostgreSQL minor upgrades or failover-procedure
   changes (or monthly for critical services); record measured RPO/RTO and
@@ -937,7 +961,10 @@ Copy into the drill/change record and mark each item:
       and accepted probe write/read.
 - [ ] If TLS/SCRAM was requested: `--tls-scram` report shows `tls.enabled=true`,
       `sslmode=verify-full`, `nonssl_rejected=true`, and TLS versions on
-      client/replica/walsender/post-promote; no secret in report/logs/argv. If
+      client/replica/walsender/post-promote (sync drill: `tls` fields on
+      primary/replica1/replica2 clients, both walsenders, and post-promote;
+      `two_phase` SyncRep waits; `high_load` acked rows/checksum/sync state);
+      no secret in report/logs/argv and cert/key/passfile removed with run dir. If
       split-brain/fencing characterization was run: report is
       `experimental_split_brain=true`/`production_supported=false`, records
       old-primary writability/no fencing, timeline divergence, RPO/RTO, and
@@ -988,10 +1015,17 @@ the following remain **NEEDS-VERIFICATION** (not claims):
   dead sync standby blocking with no silent RPO>0 success, acked-commit RPO=0
   across promotion (timeline bump, empty `pg_stat_replication`, clearing
   copied sync config on the promoted node), and native PG18 primary -> pgrust
-  synchronous standby. HA fencing/quorum manager/automatic failover/
-  split-brain prevention, repeated multi-failover timeline chains, pgrust
-  cascading standbys, production high-load/soak and x86_64/release evidence
-  remain unverified;
+  synchronous standby. W142 added `--tls-scram` sync drill, 2PC
+  `PREPARE TRANSACTION`/`COMMIT PREPARED` SyncRep waits + dead-standby
+  boundary, bounded concurrent high-load commit sanity check, and experimental
+  workflow `sync-rep` wiring (23 offline replication tests; live trust/TLS
+  runs PASS on the reused W140 Linux artifact; see
+  `docs/production/replication-live-results.md`). HA fencing/quorum manager/
+  automatic failover/split-brain prevention, long soak/network partitions/
+  power-loss, repeated multi-failover timeline chains, pgrust cascading
+  standbys, pgrust primary -> native PG18 sync standby, production high-load
+  and x86_64/release evidence, and hosted `sync-rep` CI dispatch remain
+  unverified;
 - any pgrust columnar-table target or advanced logical features (row filters,
   partitioned tables, generated columns, binary COPY) beyond the tablesync
   subset;
