@@ -193,7 +193,12 @@ pub fn smgr_redo(record: &mut XLogReaderState) -> PgResult<()> {
         );
         let stamp =
             pgrc_am::walgen::WalGen::from_payload(&xlrec[12..]).expect("length checked above");
-        redo_table_dir_gen(locator, stamp)
+        redo_table_dir_gen(locator, stamp)?;
+        // End-of-recovery cleanup restores WALGEN to the effective committed generation when an aborted publisher's
+        // stamp was the last one replayed; remember every replayed stamp for that decision.
+        let dir = table_dir_of(locator);
+        pgrc_am::walgen::note_recovery_stamp(&dir, stamp);
+        Ok(())
     } else {
         // storage.c:1094: elog(PANIC, "smgr_redo: unknown op code %u", info) —
         // a PANIC-level XX000 report the recovery error path owns, never a

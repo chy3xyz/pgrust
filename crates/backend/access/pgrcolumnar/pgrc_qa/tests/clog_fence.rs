@@ -9,6 +9,7 @@
 
 use pgrc_format::dirlayout::{manifest_file_name, part_file_name};
 use pgrc_format::manifest::Manifest;
+use pgrc_format::wal::{WalGen, WALGEN_FILE_NAME};
 use pgrc_qa::adapters::{memdir_of, Probe};
 use pgrc_qa::corpus::{
     append_fixture_rows, finish, int8_fixture, open_writer, verify_manifest, Fixture,
@@ -17,12 +18,13 @@ use pgrc_qa::simvfs::SimVfs;
 use pgrc_qa::walmodel::replay;
 use pgrc_qa::XorShift;
 use pgrc_read::manifest_walk::{resolve_effective, TableExpect};
-use pgrc_write::cleanup::cleanup_dir;
+use pgrc_write::cleanup::{cleanup_dir, cleanup_dir_keeping_with_stamp};
 use pgrc_write::publish::{effective_manifest, TxnVerdict};
 use pgrc_write::walmodel::{RecordingSink, SharedLog, WalLog};
 use pgrc_write::writer::{PartCutPolicy, TableWriter};
 use pgrc_write::wvfs::WriteVfs;
 use pgsync::lock;
+use std::collections::BTreeSet;
 
 const N: u64 = 700;
 
@@ -215,6 +217,119 @@ fn recycled_xid_cannot_resurrect_and_name_is_reclaimed() {
     );
     let rows = verify_manifest(&files, &eff, &fx).expect("decode");
     assert_eq!(rows, 2 * N);
+}
+
+#[test]
+fn cleanup_normalizes_walgen_past_an_aborted_publish() {
+    let fx = fence_fixture();
+    let (mut vfs, log) = dead_publish_state(&fx);
+    let probe = Probe::new(TxnVerdict::Aborted).set(FXID_GEN1, TxnVerdict::Committed);
+    let before = vfs
+        .read_full(&format!("{}/{}", fx.dir, WALGEN_FILE_NAME))
+        .expect("WALGEN before cleanup");
+    assert_eq!(
+        WalGen::decode_entries(&before),
+        Some(vec![(1, FXID_GEN1), (2, FXID_DEAD)]),
+        "test premise: the aborted publish's stamp is on disk"
+    );
+    let stamp = WalGen {
+        gen: 1,
+        publisher_fxid: FXID_GEN1,
+        base_gen: 0,
+        base_publisher_fxid: 0,
+    };
+    let report = cleanup_dir_keeping_with_stamp(
+        &mut vfs,
+        &mut RecordingSink::new(&fx.dir, log.clone()),
+        &fx.dir,
+        &probe,
+        &BTreeSet::new(),
+        Some(stamp),
+    )
+    .expect("cleanup");
+    assert!(report.walgen_normalized, "stale WALGEN not normalized");
+    let after = vfs
+        .read_full(&format!("{}/{}", fx.dir, WALGEN_FILE_NAME))
+        .expect("WALGEN after cleanup");
+    assert_eq!(after, stamp.encode().into_bytes());
+    assert_eq!(WalGen::decode_entries(&after), Some(vec![(1, FXID_GEN1)]));
+    // The cleanup is idempotent: a second pass leaves the normalized stamp alone.
+    let again = cleanup_dir_keeping_with_stamp(
+        &mut vfs,
+        &mut RecordingSink::new(&fx.dir, log),
+        &fx.dir,
+        &probe,
+        &BTreeSet::new(),
+        Some(stamp),
+    )
+    .expect("second cleanup");
+    assert!(!again.walgen_normalized);
+    assert_eq!(
+        vfs.read_full(&format!("{}/{}", fx.dir, WALGEN_FILE_NAME))
+            .expect("WALGEN"),
+        stamp.encode().into_bytes()
+    );
+}
+
+#[test]
+fn cleanup_derives_normalized_walgen_without_replayed_stamp() {
+    let fx = fence_fixture();
+    let (mut vfs, log) = dead_publish_state(&fx);
+    let probe = Probe::new(TxnVerdict::Aborted).set(FXID_GEN1, TxnVerdict::Committed);
+    let report = cleanup_dir_keeping_with_stamp(
+        &mut vfs,
+        &mut RecordingSink::new(&fx.dir, log),
+        &fx.dir,
+        &probe,
+        &BTreeSet::new(),
+        None,
+    )
+    .expect("cleanup");
+    assert!(report.walgen_normalized);
+    let stamp = WalGen {
+        gen: 1,
+        publisher_fxid: FXID_GEN1,
+        base_gen: 0,
+        base_publisher_fxid: 0,
+    };
+    assert_eq!(
+        vfs.read_full(&format!("{}/{}", fx.dir, WALGEN_FILE_NAME))
+            .expect("WALGEN"),
+        stamp.encode().into_bytes()
+    );
+}
+
+#[test]
+fn cleanup_keeps_walgen_for_an_in_progress_generation() {
+    let fx = fence_fixture();
+    let (mut vfs, log) = dead_publish_state(&fx);
+    let probe = Probe::new(TxnVerdict::Aborted)
+        .set(FXID_GEN1, TxnVerdict::Committed)
+        .set(FXID_DEAD, TxnVerdict::InProgress);
+    let before = vfs
+        .read_full(&format!("{}/{}", fx.dir, WALGEN_FILE_NAME))
+        .expect("WALGEN before cleanup");
+    let stamp = WalGen {
+        gen: 1,
+        publisher_fxid: FXID_GEN1,
+        base_gen: 0,
+        base_publisher_fxid: 0,
+    };
+    let report = cleanup_dir_keeping_with_stamp(
+        &mut vfs,
+        &mut RecordingSink::new(&fx.dir, log),
+        &fx.dir,
+        &probe,
+        &BTreeSet::new(),
+        Some(stamp),
+    )
+    .expect("cleanup");
+    assert!(!report.walgen_normalized);
+    assert_eq!(
+        vfs.read_full(&format!("{}/{}", fx.dir, WALGEN_FILE_NAME))
+            .expect("WALGEN"),
+        before
+    );
 }
 
 #[test]

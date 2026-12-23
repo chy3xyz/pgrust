@@ -1856,3 +1856,50 @@ Details: `docs/production/soak-linux-results.md` (“W133 24h Linux soak
   torn-write/ENOSPC filesystem lab, multi-node partition/fencing/auto-
   failover, scale soak, x86_64/release, offsite/encryption, automatic repair
   (intentionally unimplemented), hosted workflow dispatch.
+
+
+### Item 6 follow-up W161 (2026-12-23)
+
+- **W161 real filesystem/block-device fault lab + WALGEN recovery fix:**
+  new `scripts/ops/filesystem_fault_drill.sh` (+ 23-case offline
+  `scripts/ops/test_filesystem_fault_drill.sh`, `scripts/ops/
+  filesystem_fault_drill.Dockerfile`) runs in privileged Docker on loopback
+  disks with `dm-linear`/`dm-error` ext4 mounts and real pgrust binaries.
+  Feasibility probe on this host's Linux 7.2.12-orbstack aarch64 kernel:
+  `dmsetup targets` exposes only `striped v1.7.0`, `linear v1.5.0`,
+  `error v1.7.0`; `dm-flakey`/`dm-delay` are unavailable, so no dropped or
+  torn block writes are simulated and the drill is **not** true power-loss
+  evidence. Implemented and live-validated (6 PASS stages + JSON PASS):
+  real ext4 ENOSPC during columnar publish (SQL rc=1 `No space left on
+  device`, old WALGEN/CURRENT/table-dir unchanged, free+retry/restart/check
+  rows=3:6); real ext4 ENOSPC during `pg_checksums --repair-walgen` (exit 1
+  write-failure + ENOSPC, no tmp/no PGDATA change, free space restores exact
+  WALGEN, reload rows=3:6); real `dm-error` block EIO during publish (rc=1
+  until EOF, Read-only file system/PANIC, offline `e2fsck -fy` + remount,
+  old WALGEN/CURRENT intact, committed rows=4:10 survived, failed row absent,
+  retry gen 9 + checks pass); real block EIO during CHECKPOINT (checkpointer
+  PANIC/EIO, e2fsck/remount, committed t=6:4013/heap=3:6 survived, failed row
+  absent, retry checkpoint + checks pass gen 12); SIGKILL of the whole pgrust
+  process group during an open transaction that flushed an uncommitted
+  publish, then loop/dm detach-reattach and ext4 remount (committed
+  t=7:6033/heap=3:6 survived, uncommitted row absent). The crash exposed and
+  fixed a real WALGEN recovery gap: recovery cleanup now rewrites a `WALGEN`
+  stamp naming an aborted publisher's generation above effective `CURRENT`
+  back to the effective committed generation (using replayed
+  `TABLE_DIR_GEN` stamps recorded by `storage_xlog` redo, or the base
+  manifest fallback), so `WALGEN/CURRENT` agree after recovery (normalized
+  `pgrc-walgen 1|14 763|15 763|` at gen 15 vs pre-fix stale gen 18); offline
+  `--check --wal-dir` still conservatively refuses the aborted WAL publish
+  record typed (`missing_generation` WAL generation record ahead),
+  `--repair-walgen` refuses exit 1 changing no files, and a committed retry
+  publish (gen 18) makes `--check` pass. Tests: pgrc_write 317/1 ignored,
+  pgrc_wal 22, pgrc_am 223/6 ignored, storage_xlog 3, pgrc_qa suite 46; new
+  cleanup regression tests in `pgrc_qa/tests/clog_fence.rs`. Offline tests
+  wired into `verify-all.sh --lane script-dry-runs` and the experimental
+  `walgen` workflow job (offline only; privileged live job not wired; hosted
+  Actions disabled). Evidence under
+  `/Users/nx3/ws_outrepo/pgrust-linux-artifacts/w161-powerloss/`. Remaining:
+  true power-loss/dropped/torn block writes need a Linux host/VM with
+  dm-flakey+power-cut harness, plus offline commit-status awareness for
+  aborted WAL publish records, multi-node partition/fencing, scale soak,
+  hosted workflow dispatch.
